@@ -1,0 +1,1102 @@
+namespace instantwm
+
+// Named action catalog + execution. Ported from Rust src/actions/named.rs,
+// src/actions/named/behavior.rs, src/actions/dispatch.rs.
+//
+// Every action name the Rust WM accepts is listed in `action_catalog`.
+// Execution covers the core behaviours; actions that need backend UI (menus,
+// property editors, monitor policy applies) return effects for the backend.
+
+// ---------------------------------------------------------------------------
+// Overview policy per action
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum OverviewPolicy { Confirm, Preserve, Cancel }
+
+pub fn action_overview_policy(name: str) -> OverviewPolicy {
+    match name {
+        // navigation/cosmetic inside overview
+        "focus_next" | "focus_prev" | "focus_up" | "focus_down" | "focus_left" | "focus_right"
+        | "focus_last" | "down_key" | "up_key" | "window_menu" | "window_menu_reverse"
+        | "placement_left" | "placement_right" | "placement_up" | "placement_down"
+        | "placement_swap_left" | "placement_swap_right" | "placement_swap_up" | "placement_swap_down"
+        | "placement_resize_left" | "placement_resize_right" | "placement_resize_up" | "placement_resize_down"
+        | "placement_next" | "placement_previous" | "placement_center"
+        | "layout_menu" | "toggle_bar" | "toggle_bottom_bar" | "edge_scratchpad_toggle"
+        | "edge_scratchpad_show" | "edge_scratchpad_hide" | "edge_scratchpad_direction_up"
+        | "edge_scratchpad_direction_down" | "edge_scratchpad_direction_left" | "edge_scratchpad_direction_right"
+        | "spawn" | "terminal" | "terminal_file_manager" | "terminal_exec" | "warp_focus"
+        | "config_set" | "config_toggle" | "next_keyboard_layout" | "keyboard_layout"
+        | "toggle_overview" | "cancel_overview" | "window_properties" | "draw_window" => .Preserve,
+        // explicit cancels
+        "last_view" | "scroll_left" | "scroll_right" | "shift_view_left" | "shift_view_right"
+        | "view_all" | "view_tag" | "focus_mon" | "focus_stack" => .Cancel,
+        _ => .Confirm,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Action execution
+// ---------------------------------------------------------------------------
+
+fn focus_action(mut s: CoreState, dir: Direction) -> Vec<Effect> {
+    let mon_id = s.model.selected_mon
+    let (fx, outcome) = focus_direction(
+        mut s.model, mon_id, dir,
+        s.config.focus.horizontal_edge, s.config.focus.vertical_edge,
+    )
+    match outcome {
+        .ScrollTag(d) => {
+            let delta: i64 = if d == .Left || d == .Up { -1 } else { 1 }
+            let _ = scroll_view(mut s.model, mon_id, delta, s.config.tags.count)
+            []
+        }
+        _ => fx,
+    }
+}
+
+/// Select the monitor adjacent in spatial wrap order.
+pub fn select_monitor(mut s: CoreState, dir: MonitorDirection) -> Vec<Effect> {
+    let n = s.model.monitors.len()
+    if n < 2 { return [] }
+    let cur = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return [] }
+    let next = match dir {
+        .Next => (cur + 1) % n,
+        .Previous => if cur == 0 { n - 1 } else { cur - 1 },
+    }
+    let mon = match s.model.monitors.get_cloned(next) { .Some(x) => x, .None => return [] }
+    let mon_id = mon.id
+    let rect = mon.rect
+    s.model.selected_mon = mon_id
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), next, mon)
+    let fx: Vec<Effect> = [.WarpPointer { x: Rect.center_x(rect), y: Rect.center_y(rect) }]
+    let (_, ffx) = focus_commit(mut s.model, mon_id, .None)
+    for e in ffx.view_of() { fx.push(e.clone()) }
+    fx
+}
+
+fn spawn_cmd(move argv: Vec<str>) -> Vec<Effect> {
+    if argv.is_empty() { [] } else { [.Spawn { argv }] }
+}
+
+fn terminal_spawn() -> Vec<Effect> {
+    // backend/alias resolution happens at runtime; default to instantterminal
+    spawn_cmd(["instantterminal"])
+}
+
+fn set_mode(mut s: CoreState, name: str) -> Vec<Effect> {
+    let lower = name.lower()
+    match lower {
+        "" | "default" => {
+            if s.mode == .Overview {
+                let _ = CoreState.exit_overview(mut s, .RestorePrevious)
+            }
+            s.mode = .Default
+            []
+        }
+        "overview" => CoreState.enter_overview(mut s),
+        "placement" => {
+            // reserved: entering placement is begin_tree_placement
+            []
+        }
+        _ => {
+            if s.config.modes.lookup(name.clone()).is_some() {
+                s.mode = .Named(name.clone())
+                [.SetActiveMode { name: name.clone() }]
+            } else {
+                []
+            }
+        }
+    }
+}
+
+fn mode_toggle(mut s: CoreState, name: str) -> Vec<Effect> {
+    if ActiveMode.name(s.mode.clone()) == name {
+        set_mode(mut s, "default")
+    } else {
+        set_mode(mut s, name)
+    }
+}
+
+fn toggle_tag_client(mut s: CoreState, tag_idx0: u32, follow: bool) {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return }
+    let mask = tag_from_index(tag_idx0)
+    let _ = toggle_client_tags(mut s.model, win, mask, s.config.tags.count)
+    if follow {
+        let _ = view_tags(mut s.model, s.model.selected_mon, mask, s.config.tags.count)
+    }
+}
+
+fn set_client_tag(mut s: CoreState, tag_idx0: u32, follow: bool) {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return }
+    let mask = tag_from_index(tag_idx0)
+    let _ = set_client_tags(mut s.model, win, mask, s.config.tags.count)
+    if follow {
+        let _ = view_tags(mut s.model, s.model.selected_mon, mask, s.config.tags.count)
+    }
+}
+
+fn move_client_dir(mut s: CoreState, right: bool) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    if shift_client_tag(mut s.model, win, right) {
+        let wanted = match CoreState.client(s, win) { .Some(c) => c.tags, .None => 0 }
+        if wanted != 0 {
+            let _ = view_tags(mut s.model, s.model.selected_mon, wanted, s.config.tags.count)
+        }
+    }
+    []
+}
+
+fn last_view(mut s: CoreState) -> Vec<Effect> {
+    let mon = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
+    let prev = mon.prev_tag
+    match prev {
+        .Some(p) => {
+            let current_single = tag_number_of_single(Monitor.selected_tags(mon))
+            if current_single == p {
+                // same tag: focus last client
+                return focus_last_client(mut s)
+            }
+            let _ = view_tags(mut s.model, s.model.selected_mon, tag_single(p), s.config.tags.count)
+            []
+        }
+        .None => [],
+    }
+}
+
+fn focus_last_client(mut s: CoreState) -> Vec<Effect> {
+    match s.last_client {
+        .Some(win) => {
+            if s.model.client_location(win).is_some() {
+                activate_client(mut s.model, win)
+            } else { [] }
+        }
+        .None => [],
+    }
+}
+
+fn win_view(mut s: CoreState) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    let c = match CoreState.client(s, win) { .Some(c) => c, .None => return [] }
+    let mask = if Client.is_scratchpad(c) {
+        let mon = CoreState.selected_monitor(s) ?? return []
+        Monitor.selected_tags(mon)
+    } else {
+        tag_raw(tag_without_scratchpad(c.tags))
+    }
+    if mask != 0 {
+        let _ = view_tags(mut s.model, s.model.selected_mon, mask, s.config.tags.count)
+    }
+    let (_, fx) = focus_commit(mut s.model, s.model.selected_mon, .Some(win))
+    fx
+}
+
+fn follow_view(mut s: CoreState) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    let mon = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
+    let target = match mon.prev_tag {
+        .Some(p) => tag_single(p),
+        .None => return [],
+    }
+    let _ = set_client_tags(mut s.model, win, target, s.config.tags.count)
+    let _ = view_tags(mut s.model, s.model.selected_mon, target, s.config.tags.count)
+    []
+}
+
+fn close_selected(mut s: CoreState) -> Vec<Effect> {
+    match CoreState.selected_window(s) {
+        .Some(win) => {
+            if Model.client_is_closable(s.model, win) { [.CloseGraceful(win)] } else { [] }
+        }
+        .None => [],
+    }
+}
+
+fn shutdown_or_kill(mut s: CoreState) -> Vec<Effect> {
+    match CoreState.selected_window(s) {
+        .Some(win) => {
+            if Model.client_is_closable(s.model, win) { [.CloseGraceful(win)] } else { [] }
+        }
+        .None => {
+            let mon = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
+            if mon.clients.is_empty() { spawn_cmd(["instantshutdown"]) } else { [] }
+        }
+    }
+}
+
+fn toggle_bar(mut s: CoreState) -> Vec<Effect> {
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let sel = Monitor.selected_tags(mon)
+    let pt = Monitor.per_tag_for(mut mon, sel)
+    let cur = match pt.show_bar { .Some(b) => b, .None => mon.bar_default_show }
+    pt.show_bar = .Some(!cur)
+    mon.per_tag.insert(sel, pt)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    []
+}
+
+fn toggle_bottom_bar(mut s: CoreState) -> Vec<Effect> {
+    let show = !s.config.bar.show_bottom
+    s.config.bar.show_bottom = show
+    let mons = s.model.monitors.clone()
+    let mi: u64 = 0
+    for mon in mons.view_of() {
+        let mon2 = mon.clone()
+        mon2.show_bottom_bar = show
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
+        mi += 1
+    }
+    []
+}
+
+fn scratchpad_toggle(mut s: CoreState) -> Vec<Effect> {
+    let content = CoreState.visible_content_rect(s)
+    match s.model.scratchpad_find(DEFAULT_SCRATCHPAD_NAME.clone()) {
+        .Some(win) => {
+            let (fx, _) = toggle_scratchpad_visible(mut s.model, win, content)
+            fx
+        }
+        .None => {
+            // create from focused window, initially shown
+            let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+            let fx = promote_to_scratchpad(mut s.model, win, DEFAULT_SCRATCHPAD_NAME.clone(), .None, content)
+            fx
+        }
+    }
+}
+
+fn edge_scratchpad_toggle(mut s: CoreState) -> Vec<Effect> {
+    let content = CoreState.visible_content_rect(s)
+    match s.model.scratchpad_find(DEFAULT_EDGE_SCRATCHPAD_NAME.clone()) {
+        .Some(win) => {
+            let (fx, _) = toggle_scratchpad_visible(mut s.model, win, content)
+            fx
+        }
+        .None => {
+            let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+            promote_to_scratchpad(mut s.model, win, DEFAULT_EDGE_SCRATCHPAD_NAME.clone(), .Some(.Top), content)
+        }
+    }
+}
+
+/// edge_scratchpad_create quirk: if one exists, restore it to ordinary;
+/// else create the default edge scratchpad from the focused window.
+fn edge_scratchpad_create(mut s: CoreState) -> Vec<Effect> {
+    let content = CoreState.visible_content_rect(s)
+    match s.model.scratchpad_find(DEFAULT_EDGE_SCRATCHPAD_NAME.clone()) {
+        .Some(win) => restore_scratchpad_to_tags(
+            mut s.model, win, .None, Monitor.selected_tags(CoreState.selected_monitor(s) ?? Monitor.new(0, 0, "", Rect { x: 0, y: 0, w: 1, h: 1 }, [])),
+            s.config.tags.count,
+        ),
+        .None => {
+            let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+            promote_to_scratchpad(mut s.model, win, DEFAULT_EDGE_SCRATCHPAD_NAME.clone(), .Some(.Top), content)
+        }
+    }
+}
+
+fn scratchpad_restore(mut s: CoreState) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    let c = match CoreState.client(s, win) { .Some(c) => c, .None => return [] }
+    if !Client.is_scratchpad(c) { return [] }
+    let fallback = match CoreState.selected_monitor(s) {
+        .Some(mon) => Monitor.selected_tags(mon),
+        .None => tag_raw(tag_single(1)),
+    }
+    restore_scratchpad_to_tags(mut s.model, win, .None, fallback, s.config.tags.count)
+}
+
+fn edge_scratchpad_direction(mut s: CoreState, dir: EdgeDirection) -> Vec<Effect> {
+    let win = match s.model.scratchpad_find(DEFAULT_EDGE_SCRATCHPAD_NAME.clone()) { .Some(w) => w, .None => return [] }
+    let (mi, ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return [] }
+    match c.scratchpad.clone() {
+        .Some(sp0) => {
+            let sp = sp0
+            sp.direction = .Some(dir)
+            c.scratchpad = .Some(sp)
+            c.is_locked = true
+            c.border_width = 0
+            let content = Rect { x: mon.rect.x, y: mon.rect.y, w: mon.rect.w, h: mon.rect.h }
+            let r = edge_shown_rect(content, dir, 0)
+            Client.update_geometry(mut c, r)
+            mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+            s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+            [.Configure { win, rect: r }]
+        }
+        .None => [],
+    }
+}
+
+fn begin_placement(mut s: CoreState) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    let c = match CoreState.client(s, win) { .Some(c) => c, .None => return [] }
+    if !ClientMode.is_normal_tiling(c.mode) || s.mode == .Overview { return [] }
+    let mon = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
+    let sel = Monitor.selected_tags(mon)
+    let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+    if pt.presentation != .Tiled { return [] }
+    let work = Monitor.work_rect(mon)
+    let slots = pt.tree.assign(work)
+    let targets: Vec<PlacementTarget> = []
+    for (w, _) in slots.view_of() {
+        if w.clone() != win { targets.push(PlacementTarget { target: w.clone(), side: .None }) }
+    }
+    if targets.is_empty() { return [] }
+    s.placement = .Some(PlacementSession { source: win, monitor_id: mon.id, tags: sel, targets, selected: 0 })
+    s.mode = .PlacementSession
+    []
+}
+
+fn placement_select(mut s: CoreState, dir: Direction) -> Vec<Effect> {
+    let sess = match s.placement.clone() { .Some(x) => x, .None => return [] }
+    if sess.targets.is_empty() { return [] }
+    // choose the target whose slot center is furthest in `dir` from the
+    // source center; wrap to the opposite edge when none is found.
+    let mon = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
+    let work = Monitor.work_rect(mon)
+    let sel = Monitor.selected_tags(mon)
+    let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+    let slots = pt.tree.assign(work)
+    let src = work
+    for (w, r) in slots.view_of() { if w.clone() == sess.source { src = r.clone() } }
+    let best: i64 = -1
+    let best_score: f64 = 0.0
+    let idx: i64 = 0
+    for t in sess.targets.view_of() {
+        let tr = work
+        for (w, r) in slots.view_of() { if w.clone() == t.target { tr = r.clone() } }
+        let dx = (Rect.center_x(tr) - Rect.center_x(src)).to_f64()
+        let dy = (Rect.center_y(tr) - Rect.center_y(src)).to_f64()
+        let (primary, cross) = match dir {
+            .Right => (dx, dy),
+            .Left => (-dx, dy),
+            .Down => (dy, dx),
+            .Up => (-dy, dx),
+        }
+        if primary <= 0.0 { idx += 1; continue }
+        let adx = if cross < 0.0 { -cross } else { cross }
+        let score = primary + 2.0 * adx + adx * adx / (primary + 1.0)
+        if best < 0 || score < best_score {
+            best = idx
+            best_score = score
+        }
+        idx += 1
+    }
+    if best >= 0 { sess.selected = best.to_u64() }
+    s.placement = .Some(sess)
+    []
+}
+
+fn placement_apply(mut s: CoreState) -> Vec<Effect> {
+    let sess = match s.placement.clone() { .Some(x) => x, .None => return [] }
+    let tgt = match sess.targets.get_cloned(sess.selected) { .Some(t) => t, .None => return [] }
+    let mi = match Model.monitor_index(s.model, sess.monitor_id) { .Some(i) => i, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let pt = Monitor.per_tag_for(mut mon, sess.tags)
+    let work = Monitor.work_rect(mon)
+    match tgt.side {
+        .Some(side) => {
+            let axis = Side.axis(side)
+            let sid = pt.tree.next_split_id
+            match pt.tree.root.clone() {
+                .Some(root) => pt.tree.root = .Some(Node.split_leaf(root, tgt.target, sess.source, axis, sid)),
+                .None => {}
+            }
+        }
+        .None => {
+            let leaves = pt.tree.leaves()
+            pt.tree = pt.tree.reconcile(leaves, work, Map.new())
+            // swap source and target occupants
+            let t1 = pt.tree.replace_leaf(tgt.target, 4294967295u32)
+            let t2 = t1.replace_leaf(sess.source, tgt.target)
+            pt.tree = t2.replace_leaf(4294967295u32, sess.source)
+        }
+    }
+    mon.per_tag.insert(sess.tags, pt)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    s.placement = .None
+    s.mode = .Default
+    let (_, fx) = focus_commit(mut s.model, sess.monitor_id, .Some(sess.source))
+    fx
+}
+
+fn placement_cancel(mut s: CoreState) -> Vec<Effect> {
+    let sess = match s.placement.clone() { .Some(x) => x, .None => return [] }
+    s.placement = .None
+    s.mode = .Default
+    let (_, fx) = focus_commit(mut s.model, sess.monitor_id, .Some(sess.source))
+    fx
+}
+
+fn layout_menu(mut s: CoreState) -> Vec<Effect> {
+    // Backend opens the bar layout chooser; represented as an effect.
+    [.Spawn { argv: ["instantwm-layout-menu"] }]
+}
+
+fn set_border_selected(mut s: CoreState, width: i32) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    let (mi, ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return [] }
+    c.border_width = width
+    c.old_border_width = width
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    [.SetBorder { win, width }]
+}
+
+fn config_set_runtime(mut s: CoreState, key: str, value: str) -> Vec<Effect> {
+    // Minimal runtime subset; the full engine lives in config_runtime.blood.
+    let _ = config_apply_runtime(mut s.config, key.clone(), value.clone())
+    []
+}
+
+fn config_toggle_runtime(mut s: CoreState, key: str) -> Vec<Effect> {
+    let cur = config_get_runtime(s.config, key.clone())
+    let next = match cur {
+        .Some(v) => {
+            if v == "true" { "false" } else if v == "enabled" { "disabled" } else if v == "false" { "true" } else { "true" }
+        }
+        .None => "true",
+    }
+    let _ = config_apply_runtime(mut s.config, key.clone(), next.clone())
+    []
+}
+
+fn current_keyboard_layout(s: CoreState) -> u64 {
+    // the runtime tracks the active layout index; 0 here
+    0
+}
+
+fn next_keyboard_layout(mut s: CoreState) -> Vec<Effect> {
+    let n = s.config.keyboard.layouts.len()
+    if n < 2 { return [] }
+    let cur = current_keyboard_layout(s)
+    let next = (cur + 1) % n
+    let l = s.config.keyboard.layouts.get(next) ?? KeyboardLayout { name: "us", variant: .None }
+    [.Spawn { argv: ["instantwm-kbd-apply", l.name.clone()] }]
+}
+
+fn prev_keyboard_layout(mut s: CoreState) -> Vec<Effect> {
+    let n = s.config.keyboard.layouts.len()
+    if n < 2 { return [] }
+    let cur = current_keyboard_layout(s)
+    let next = if cur == 0 { n - 1 } else { cur - 1 }
+    let l = s.config.keyboard.layouts.get(next) ?? KeyboardLayout { name: "us", variant: .None }
+    [.Spawn { argv: ["instantwm-kbd-apply", l.name.clone()] }]
+}
+
+fn set_keyboard_layout_by_name(mut s: CoreState, arg: str) -> Vec<Effect> {
+    // name[(variant)]
+    let l = if arg.contains("(") {
+        let open = arg.find("(") ?? 0
+        let close = arg.find(")") ?? arg.len()
+        KeyboardLayout { name: arg[..open].clone(), variant: .Some(arg[open + 1..close].clone()) }
+    } else {
+        KeyboardLayout { name: arg.clone(), variant: .None }
+    }
+    [.Spawn { argv: ["instantwm-kbd-apply", l.name.clone()] }]
+}
+
+fn warp_focus(mut s: CoreState) -> Vec<Effect> {
+    match CoreState.selected_client(s) {
+        .Some(c) => [.WarpPointer { x: Rect.center_x(c.geo), y: Rect.center_y(c.geo) }],
+        .None => [],
+    }
+}
+
+fn send_to_monitor(mut s: CoreState, dir: MonitorDirection, follow: bool) -> Vec<Effect> {
+    let n = s.model.monitors.len()
+    if n < 2 { return [] }
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    let cur = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return [] }
+    let next = match dir {
+        .Next => (cur + 1) % n,
+        .Previous => if cur == 0 { n - 1 } else { cur - 1 },
+    }
+    let target = match s.model.monitors.get_cloned(next) { .Some(x) => x.id, .None => return [] }
+    let _ = Model.move_client_to_monitor(mut s.model, win, target)
+    if follow {
+        select_monitor(mut s, dir)
+    } else {
+        []
+    }
+}
+
+/// Execute one named action (after arg parsing).
+pub fn execute_named(mut s: CoreState, call: NamedCall) -> Vec<Effect> {
+    let name = call.name.clone()
+    let args = call.args.clone()
+    let arg0: str = if args.is_empty() { "" } else { args[0].clone() }
+    let arg_int: i32 = if args.is_empty() { 0 } else {
+        let parsed: Option<i64> = try { .Some(std.num.parse_i64(args[0].clone())?) } catch { _ => .None }
+        match parsed { .Some(n) => n.to_i32(), .None => 0 }
+    }
+    let mon_id = s.model.selected_mon
+    let sel_win = CoreState.selected_window(s)
+    let step = s.config.layout.keyboard_resize_step
+    let minw = s.config.layout.minimum_weight
+    match name {
+        // ---- lifecycle / focus ----
+        "zoom" => { match sel_win { .Some(w) => zoom_window(mut s.model, w), .None => {} }; [] }
+        "kill" => close_selected(mut s),
+        "shut_kill" => shutdown_or_kill(mut s),
+        "quit" => { s.running = false; [] }
+        "focus_next" => focus_stack(mut s.model, mon_id, .Next),
+        "focus_prev" => focus_stack(mut s.model, mon_id, .Previous),
+        "focus_last" => focus_last_client(mut s),
+        "focus_stack" => {
+            let dir = StackDirection.parse(arg0.clone()) ?? .Next
+            focus_stack(mut s.model, mon_id, dir)
+        }
+        "down_key" => focus_stack(mut s.model, mon_id, .Next),
+        "up_key" => focus_stack(mut s.model, mon_id, .Previous),
+        "focus_up" => focus_action(mut s, .Up),
+        "focus_down" => focus_action(mut s, .Down),
+        "focus_left" => focus_action(mut s, .Left),
+        "focus_right" => focus_action(mut s, .Right),
+        // ---- layout ----
+        "layout_float" => {
+            let mi = mon_id
+            let mon: Option<Monitor> = match Model.monitor_index(s.model, mi) { .Some(i) => s.model.monitors.get_cloned(i), .None => Option<Monitor>.None }
+            match mon {
+                .Some(mn) => {
+                    let sel = Monitor.selected_tags(mn)
+                    let pt = match mn.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+                    let target = if pt.presentation == .Floating { LayoutCommand.Tile } else { LayoutCommand.Floating }
+                    let _ = set_layout(mut s.model, mi, target, Monitor.work_rect(mn), Map.new())
+                }
+                .None => {}
+            }
+            []
+        }
+        "toggle_tiling_maximized" => {
+            let mon = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
+            let sel = Monitor.selected_tags(mon)
+            let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+            let target = if pt.presentation == .Maximized || pt.presentation == .Floating {
+                LayoutCommand.Tile
+            } else {
+                LayoutCommand.Maximized
+            }
+            let _ = set_layout(mut s.model, mon_id, target, Monitor.work_rect(mon), Map.new())
+            []
+        }
+        "cycle_layout_next" => { let _ = cycle_layout(mut s.model, mon_id, true); [] }
+        "cycle_layout_prev" => { let _ = cycle_layout(mut s.model, mon_id, false); [] }
+        "inc_master_count" => {
+            let delta = if args.is_empty() { 1 } else { arg_int }
+            let _ = inc_master_count(mut s.model, mon_id, delta)
+            []
+        }
+        "inc_gaps" => {
+            let delta = if args.is_empty() { 2 } else { arg_int }
+            let _ = adjust_gaps(mut s.config, delta)
+            []
+        }
+        "dec_gaps" => {
+            let delta = if args.is_empty() { 2 } else { arg_int }
+            let _ = adjust_gaps(mut s.config, -delta)
+            []
+        }
+        "set_layout" => {
+            match LayoutCommand.parse(arg0.clone()) {
+                .Some(cmd) => {
+                    let work = CoreState.work_rect(s)
+                    let _ = set_layout(mut s.model, mon_id, cmd, work, Map.new())
+                }
+                .None => {}
+            }
+            []
+        }
+        "reset_layout" => { let _ = reset_layout(mut s.model, mon_id); [] }
+        "reset_layout_to" => {
+            match LayoutCommand.parse(arg0.clone()) {
+                .Some(cmd) => {
+                    if LayoutCommand.is_lens(cmd) { return [] }
+                    let work = CoreState.work_rect(s)
+                    let _ = set_layout(mut s.model, mon_id, cmd, work, Map.new())
+                    let _ = reset_layout(mut s.model, mon_id)
+                }
+                .None => {}
+            }
+            []
+        }
+        "layout_menu" => layout_menu(mut s),
+        // ---- resize / move ----
+        "key_resize_up" => { match sel_win { .Some(w) => key_resize(mut s.model, w, .Top, step, minw), .None => [] } }
+        "key_resize_down" => { match sel_win { .Some(w) => key_resize(mut s.model, w, .Bottom, step, minw), .None => [] } }
+        "key_resize_left" => { match sel_win { .Some(w) => key_resize(mut s.model, w, .Left, step, minw), .None => [] } }
+        "key_resize_right" => { match sel_win { .Some(w) => key_resize(mut s.model, w, .Right, step, minw), .None => [] } }
+        "key_move_up" => { match sel_win { .Some(w) => { let _ = key_move(mut s.model, w, .Up); [] }, .None => [] } }
+        "key_move_down" => { match sel_win { .Some(w) => { let _ = key_move(mut s.model, w, .Down); [] }, .None => [] } }
+        "key_move_left" => {
+            match sel_win {
+                .Some(w) => match key_move(mut s.model, w, .Left) {
+                    .Some(_) => move_client_dir(mut s, false),
+                    .None => [],
+                },
+                .None => [],
+            }
+        }
+        "key_move_right" => {
+            match sel_win {
+                .Some(w) => match key_move(mut s.model, w, .Right) {
+                    .Some(_) => move_client_dir(mut s, true),
+                    .None => [],
+                },
+                .None => [],
+            }
+        }
+        "tree_grow" => { match sel_win { .Some(w) => tree_grow_shrink(mut s.model, w, true, step, minw), .None => [] } }
+        "tree_shrink" => { match sel_win { .Some(w) => tree_grow_shrink(mut s.model, w, false, step, minw), .None => [] } }
+        "push_up" => { match sel_win { .Some(w) => { let _ = key_move(mut s.model, w, .Up); [] }, .None => [] } }
+        "push_down" => { match sel_win { .Some(w) => { let _ = key_move(mut s.model, w, .Down); [] }, .None => [] } }
+        "center_window" => { match sel_win { .Some(w) => center_window(mut s.model, w), .None => [] } }
+        "draw_window" => {
+            match sel_win {
+                .Some(w) => {
+                    let c = CoreState.client(s, w) ?? return []
+                    if ClientMode.is_normal_tiling(c.mode) || ClientMode.is_normal_floating(c.mode) {
+                        [.Configure { win: w, rect: c.geo }]
+                    } else { [] }
+                }
+                .None => [],
+            }
+        }
+        "set_border" => {
+            let width = if args.is_empty() { BORDER_PX } else { arg_int }
+            set_border_selected(mut s, width)
+        }
+        // ---- tags ----
+        "last_view" => last_view(mut s),
+        "follow_view" => follow_view(mut s),
+        "win_view" => win_view(mut s),
+        "scroll_left" => { let _ = scroll_view(mut s.model, mon_id, -1, s.config.tags.count); [] }
+        "scroll_right" => { let _ = scroll_view(mut s.model, mon_id, 1, s.config.tags.count); [] }
+        "move_client_left" => move_client_dir(mut s, false),
+        "move_client_right" => move_client_dir(mut s, true),
+        "shift_tag_left" => { match sel_win { .Some(w) => { let _ = shift_client_tag(mut s.model, w, false); [] }, .None => [] } }
+        "shift_tag_right" => { match sel_win { .Some(w) => { let _ = shift_client_tag(mut s.model, w, true); [] }, .None => [] } }
+        "shift_view_left" => { let _ = shift_view(mut s.model, mon_id, false, s.config.tags.count); [] }
+        "shift_view_right" => { let _ = shift_view(mut s.model, mon_id, true, s.config.tags.count); [] }
+        "view_all" => { let _ = view_all(mut s.model, mon_id, s.config.tags.count); [] }
+        "tag_all" => { match sel_win { .Some(w) => { let _ = set_client_tags(mut s.model, w, tag_all_bits(), s.config.tags.count); [] }, .None => [] } }
+        "distribute_clients" => { distribute_clients(mut s.model, mon_id, s.config.tags.count); [] }
+        // ---- floating / scratchpad ----
+        "toggle_floating" => { match sel_win { .Some(w) => toggle_floating(mut s.model, w), .None => [] } }
+        "toggle_fake_fullscreen" => { match sel_win { .Some(w) => toggle_fake_fullscreen(mut s.model, w), .None => [] } }
+        "toggle_sticky" => { match sel_win { .Some(w) => { let _ = toggle_sticky(mut s.model, w); [] }, .None => [] } }
+        "toggle_locked" => {
+            match sel_win {
+                .Some(w) => {
+                    let (mi, ci) = match Model.client_location(s.model, w) { .Some(v) => v, .None => return [] }
+                    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+                    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return [] }
+                    c.is_locked = !c.is_locked
+                    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+                    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+                    []
+                }
+                .None => [],
+            }
+        }
+        "hide" => {
+            match sel_win {
+                .Some(w) => {
+                    let (mi, ci) = match Model.client_location(s.model, w) { .Some(v) => v, .None => return [] }
+                    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+                    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return [] }
+                    c.is_hidden = true
+                    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+                    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+                    [.UnmapWin(w)]
+                }
+                .None => [],
+            }
+        }
+        "unhide_all" => {
+            let mons = s.model.monitors.clone()
+            let mi: u64 = 0
+            for mon in mons.view_of() {
+                let mon2 = mon.clone()
+                let ci: u64 = 0
+                for c in mon.clients.view_of() {
+                    if !Client.is_scratchpad(c.clone()) && c.is_hidden {
+                        let cc = c.clone()
+                        cc.is_hidden = false
+                        mon2.clients = clients_replace_at(std.mem.take(mut mon2.clients), ci, cc)
+                    }
+                    ci += 1
+                }
+                s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
+                mi += 1
+            }
+            []
+        }
+        "scratchpad_toggle" => scratchpad_toggle(mut s),
+        "scratchpad_restore" => scratchpad_restore(mut s),
+        "edge_scratchpad_toggle" => edge_scratchpad_toggle(mut s),
+        "edge_scratchpad_show" => {
+            let content = CoreState.visible_content_rect(s)
+            match s.model.scratchpad_find(DEFAULT_EDGE_SCRATCHPAD_NAME.clone()) {
+                .Some(w) => show_scratchpad(mut s.model, w, content),
+                .None => [],
+            }
+        }
+        "edge_scratchpad_hide" => {
+            match s.model.scratchpad_find(DEFAULT_EDGE_SCRATCHPAD_NAME.clone()) {
+                .Some(w) => hide_scratchpad(mut s.model, w),
+                .None => [],
+            }
+        }
+        "edge_scratchpad_create" => edge_scratchpad_create(mut s),
+        "edge_scratchpad_direction_up" => edge_scratchpad_direction(mut s, .Top),
+        "edge_scratchpad_direction_down" => edge_scratchpad_direction(mut s, .Bottom),
+        "edge_scratchpad_direction_left" => edge_scratchpad_direction(mut s, .Left),
+        "edge_scratchpad_direction_right" => edge_scratchpad_direction(mut s, .Right),
+        // ---- bar / modes ----
+        "toggle_bar" => toggle_bar(mut s),
+        "toggle_bottom_bar" => toggle_bottom_bar(mut s),
+        "toggle_overview" => {
+            if s.mode == .Overview {
+                CoreState.exit_overview(mut s, .RestorePrevious)
+            } else {
+                CoreState.enter_overview(mut s)
+            }
+        }
+        "cancel_overview" => CoreState.exit_overview(mut s, .RestorePrevious),
+        "set_mode" => set_mode(mut s, arg0.clone()),
+        "mode_toggle" => mode_toggle(mut s, arg0.clone()),
+        "config_set" => {
+            if args.len() >= 2 {
+                config_set_runtime(mut s, args[0].clone(), args[1].clone())
+            } else { [] }
+        }
+        "config_toggle" => config_toggle_runtime(mut s, arg0.clone()),
+        "next_keyboard_layout" => next_keyboard_layout(mut s),
+        "prev_keyboard_layout" => prev_keyboard_layout(mut s),
+        "keyboard_layout" => set_keyboard_layout_by_name(mut s, arg0.clone()),
+        // ---- placement ----
+        "begin_tree_placement" => begin_placement(mut s),
+        "placement_left" => placement_select(mut s, .Left),
+        "placement_right" => placement_select(mut s, .Right),
+        "placement_up" => placement_select(mut s, .Up),
+        "placement_down" => placement_select(mut s, .Down),
+        "placement_swap_left" => placement_swap_or_resize(mut s, .Left, false),
+        "placement_swap_right" => placement_swap_or_resize(mut s, .Right, false),
+        "placement_swap_up" => placement_swap_or_resize(mut s, .Up, false),
+        "placement_swap_down" => placement_swap_or_resize(mut s, .Down, false),
+        "placement_resize_left" => placement_swap_or_resize(mut s, .Left, true),
+        "placement_resize_right" => placement_swap_or_resize(mut s, .Right, true),
+        "placement_resize_up" => placement_swap_or_resize(mut s, .Up, true),
+        "placement_resize_down" => placement_swap_or_resize(mut s, .Down, true),
+        "placement_next" => placement_cycle(mut s, true),
+        "placement_previous" => placement_cycle(mut s, false),
+        "placement_center" => placement_center(mut s),
+        "placement_apply" => placement_apply(mut s),
+        "placement_cancel" => placement_cancel(mut s),
+        // ---- spawning / menus ----
+        "spawn" => spawn_cmd(args.clone()),
+        "terminal" => terminal_spawn(),
+        "terminal_file_manager" => spawn_cmd(["instantterminal", "--filemanager"]),
+        "terminal_exec" => {
+            let argv: Vec<str> = ["instantterminal", "-e"]
+            for a in args.view_of() { argv.push(a.clone()) }
+            spawn_cmd(move argv)
+        }
+        "window_menu" => [.Spawn { argv: ["instantwm-window-menu"] }],
+        "window_menu_reverse" => [.Spawn { argv: ["instantwm-window-menu", "--reverse"] }],
+        "window_properties" => [.Spawn { argv: ["instantwm-window-properties"] }],
+        "warp_focus" => warp_focus(mut s),
+        "focus_mon" => {
+            let dir = MonitorDirection.parse(arg0.clone()) ?? .Next
+            select_monitor(mut s, dir)
+        }
+        "send_mon" => {
+            let dir = MonitorDirection.parse(arg0.clone()) ?? .Next
+            send_to_monitor(mut s, dir, false)
+        }
+        "follow_mon" => {
+            let dir = MonitorDirection.parse(arg0.clone()) ?? .Next
+            send_to_monitor(mut s, dir, true)
+        }
+        _ => [],
+    }
+}
+
+/// Typed tag actions and sequences from KeyAction.
+pub fn execute_action(mut s: CoreState, a: KeyAction) -> Vec<Effect> {
+    match a {
+        .Named(call) => execute_named(mut s, call),
+        .ViewTag(n) => { let _ = view_tags(mut s.model, s.model.selected_mon, tag_single(n), s.config.tags.count); [] }
+        .ToggleViewTag(n) => { let _ = toggle_view_tags(mut s.model, s.model.selected_mon, tag_single(n), s.config.tags.count); [] }
+        .SetClientTag(n) => { set_client_tag(mut s, n - 1, false); [] }
+        .FollowClientTag(n) => { set_client_tag(mut s, n - 1, true); [] }
+        .ToggleClientTag(n) => { toggle_tag_client(mut s, n - 1, false); [] }
+        .SwapTags(n) => { let _ = swap_tags(mut s.model, s.model.selected_mon, tag_single(n), s.config.tags.count); [] }
+        .Sequence(parts) => {
+            let fx: Vec<Effect> = []
+            for p in parts.view_of() {
+                for e in execute_action(mut s, p.clone()).view_of() { fx.push(e.clone()) }
+            }
+            fx
+        }
+        .None => [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Placement session helpers
+// ---------------------------------------------------------------------------
+
+fn placement_swap_or_resize(mut s: CoreState, dir: Direction, resize: bool) -> Vec<Effect> {
+    let sess = match s.placement.clone() { .Some(x) => x, .None => return [] }
+    let mi = match Model.monitor_index(s.model, sess.monitor_id) { .Some(i) => i, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let pt = match mon.per_tag.lookup(sess.tags) { .Some(p) => p, .None => PerTagState.new() }
+    let work = Monitor.work_rect(mon)
+    let side: Side = match dir { .Left => .Left, .Right => .Right, .Up => .Top, .Down => .Bottom }
+    let step = s.config.layout.keyboard_resize_step
+    let minw = s.config.layout.minimum_weight
+    let tree = pt.tree.clone()
+    if resize {
+        tree = tree.resize(sess.source, side, step, minw)
+    } else {
+        tree = tree.swap_neighbor(sess.source, dir, work)
+    }
+    let mon2 = mon
+    let pt2 = pt
+    pt2.tree = move tree
+    mon2.per_tag.insert(sess.tags, pt2)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
+    []
+}
+
+fn placement_cycle(mut s: CoreState, forward: bool) -> Vec<Effect> {
+    let sess = match s.placement.clone() { .Some(x) => x, .None => return [] }
+    let n = sess.targets.len()
+    if n == 0 { return [] }
+    let next = if forward { (sess.selected + 1) % n } else { if sess.selected == 0 { n - 1 } else { sess.selected - 1 } }
+    let sess2 = sess
+    sess2.selected = next
+    s.placement = .Some(sess2)
+    []
+}
+
+fn placement_center(mut s: CoreState) -> Vec<Effect> {
+    let sess = match s.placement.clone() { .Some(x) => x, .None => return [] }
+    if sess.targets.is_empty() { return [] }
+    let mon = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
+    let work = Monitor.work_rect(mon)
+    let sel = Monitor.selected_tags(mon)
+    let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+    let slots = pt.tree.assign(work)
+    let src = work
+    for (w, r) in slots.view_of() { if w.clone() == sess.source { src = r.clone() } }
+    let scx = Rect.center_x(src)
+    let scy = Rect.center_y(src)
+    let best: i64 = -1
+    let best_dist: i64 = 0
+    let idx: i64 = 0
+    for t in sess.targets.view_of() {
+        let tr = work
+        for (w, r) in slots.view_of() { if w.clone() == t.target { tr = r.clone() } }
+        let dx = (Rect.center_x(tr) - scx).to_i64()
+        let dy = (Rect.center_y(tr) - scy).to_i64()
+        let dist = dx * dx + dy * dy
+        if best < 0 || dist < best_dist { best = idx; best_dist = dist }
+        idx += 1
+    }
+    if best >= 0 {
+        let sess2 = sess
+        sess2.selected = best.to_u64()
+        s.placement = .Some(sess2)
+    }
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Catalog: every named action, its argument syntax and a one-line description.
+// Drives --list-actions, `NamedAction::parse` validation and IPC RunAction.
+// ---------------------------------------------------------------------------
+
+pub struct ActionDoc { pub name: str, pub args: str, pub description: str, pub overview: OverviewPolicy }
+
+fn ad(name: str, args: str, description: str) -> ActionDoc {
+    ActionDoc { name: name.clone(), args: args.clone(), description: description.clone(), overview: action_overview_policy(name) }
+}
+
+pub fn action_catalog() -> Vec<ActionDoc> {
+    [
+        ad("zoom", "", "promote the selected window to master (or swap when already master)"),
+        ad("kill", "", "gracefully close the selected window"),
+        ad("shut_kill", "", "close the selected window, or open the power menu when the monitor is empty"),
+        ad("quit", "", "quit the window manager"),
+        ad("focus_next", "", "focus the next window in cycle order"),
+        ad("focus_prev", "", "focus the previous window in cycle order"),
+        ad("focus_last", "", "focus the previously focused window"),
+        ad("focus_up", "", "focus the window above"),
+        ad("focus_down", "", "focus the window below"),
+        ad("focus_left", "", "focus the window to the left"),
+        ad("focus_right", "", "focus the window to the right"),
+        ad("focus_stack", "<next|prev>", "focus the next/previous window in cycle order"),
+        ad("down_key", "", "advance the MRU switcher"),
+        ad("up_key", "", "retreat the MRU switcher"),
+        ad("layout_float", "", "toggle the floating layout lens"),
+        ad("toggle_tiling_maximized", "", "toggle the maximized layout lens"),
+        ad("cycle_layout_next", "", "cycle to the next layout"),
+        ad("cycle_layout_prev", "", "cycle to the previous layout"),
+        ad("inc_master_count", "[N]", "increase the master count by N (default 1)"),
+        ad("inc_gaps", "[N]", "increase inner and outer gaps by N (default 2)"),
+        ad("dec_gaps", "[N]", "decrease inner and outer gaps by N (default 2)"),
+        ad("set_layout", "<tile|grid|floating|maximized|bottom-stack>", "activate a layout"),
+        ad("reset_layout_to", "<tiling-layout>", "force-reset a tiling layout"),
+        ad("reset_layout", "", "reapply the active layout"),
+        ad("layout_menu", "", "open the layout chooser"),
+        ad("key_resize_up", "", "resize the selected window's tree slot upward"),
+        ad("key_resize_down", "", "resize the selected window's tree slot downward"),
+        ad("key_resize_left", "", "resize the selected window's tree slot left"),
+        ad("key_resize_right", "", "resize the selected window's tree slot right"),
+        ad("key_move_up", "", "move the selected window up"),
+        ad("key_move_down", "", "move the selected window down"),
+        ad("key_move_left", "", "move the selected window left"),
+        ad("key_move_right", "", "move the selected window right"),
+        ad("tree_grow", "", "grow the selected window along its local split"),
+        ad("tree_shrink", "", "shrink the selected window along its local split"),
+        ad("push_up", "", "swap the selected window upward"),
+        ad("push_down", "", "swap the selected window downward"),
+        ad("center_window", "", "center the selected floating window"),
+        ad("draw_window", "", "interactively move/resize the selected window"),
+        ad("set_border", "[N]", "set the selected window's border width (default 3)"),
+        ad("last_view", "", "return to the previous tag view"),
+        ad("follow_view", "", "send the selected window to the previous view"),
+        ad("win_view", "", "view the selected window's tags"),
+        ad("scroll_left", "", "scroll to the previous tag"),
+        ad("scroll_right", "", "scroll to the next tag"),
+        ad("move_client_left", "", "move the selected window a tag left and follow"),
+        ad("move_client_right", "", "move the selected window a tag right and follow"),
+        ad("shift_tag_left", "", "shift the selected window's tag bits left"),
+        ad("shift_tag_right", "", "shift the selected window's tag bits right"),
+        ad("shift_view_left", "", "rotate the view to the previous occupied tag"),
+        ad("shift_view_right", "", "rotate the view to the next occupied tag"),
+        ad("view_all", "", "view all tags"),
+        ad("tag_all", "", "tag the selected window on all tags"),
+        ad("distribute_clients", "", "distribute windows round-robin over tags"),
+        ad("toggle_floating", "", "toggle the selected window between tiling and floating"),
+        ad("toggle_fake_fullscreen", "", "toggle fake fullscreen for the selected window"),
+        ad("toggle_sticky", "", "toggle stickiness"),
+        ad("toggle_locked", "", "lock or unlock the selected window"),
+        ad("hide", "", "hide the selected window"),
+        ad("unhide_all", "", "unhide every hidden window"),
+        ad("scratchpad_toggle", "", "toggle the default scratchpad"),
+        ad("scratchpad_restore", "", "restore a scratchpad to an ordinary window"),
+        ad("edge_scratchpad_toggle", "", "toggle the default edge scratchpad"),
+        ad("edge_scratchpad_show", "", "show the default edge scratchpad"),
+        ad("edge_scratchpad_hide", "", "hide the default edge scratchpad"),
+        ad("edge_scratchpad_create", "", "create (or restore) the default edge scratchpad"),
+        ad("edge_scratchpad_direction_up", "", "anchor the edge scratchpad to the top"),
+        ad("edge_scratchpad_direction_down", "", "anchor the edge scratchpad to the bottom"),
+        ad("edge_scratchpad_direction_left", "", "anchor the edge scratchpad to the left"),
+        ad("edge_scratchpad_direction_right", "", "anchor the edge scratchpad to the right"),
+        ad("toggle_bar", "", "toggle the bar for the current tag view"),
+        ad("toggle_bottom_bar", "[toggle|on|off]", "toggle the bottom gesture strip"),
+        ad("toggle_overview", "", "enter or leave overview"),
+        ad("cancel_overview", "", "leave overview restoring the previous view"),
+        ad("set_mode", "<NAME>", "switch to a named mode"),
+        ad("mode_toggle", "<NAME>", "toggle a named mode"),
+        ad("config_set", "<KEY> <VALUE>", "set a config value at runtime"),
+        ad("config_toggle", "<KEY>", "toggle a boolean config value"),
+        ad("next_keyboard_layout", "", "switch to the next keyboard layout"),
+        ad("prev_keyboard_layout", "", "switch to the previous keyboard layout"),
+        ad("keyboard_layout", "<name[(variant)]>", "switch to a keyboard layout by name"),
+        ad("begin_tree_placement", "", "start keyboard tree placement"),
+        ad("placement_left", "", "select the target left of the window"),
+        ad("placement_right", "", "select the target right of the window"),
+        ad("placement_up", "", "select the target above the window"),
+        ad("placement_down", "", "select the target below the window"),
+        ad("placement_swap_left", "", "swap the window with the target left"),
+        ad("placement_swap_right", "", "swap the window with the target right"),
+        ad("placement_swap_up", "", "swap the window with the target above"),
+        ad("placement_swap_down", "", "swap the window with the target below"),
+        ad("placement_resize_left", "", "resize the window toward the left"),
+        ad("placement_resize_right", "", "resize the window toward the right"),
+        ad("placement_resize_up", "", "resize the window toward the top"),
+        ad("placement_resize_down", "", "resize the window toward the bottom"),
+        ad("placement_next", "", "select the next placement target"),
+        ad("placement_previous", "", "select the previous placement target"),
+        ad("placement_center", "", "select the centered placement target"),
+        ad("placement_apply", "", "apply the placement"),
+        ad("placement_cancel", "", "cancel the placement"),
+        ad("spawn", "<CMD...>", "run a command"),
+        ad("terminal", "", "open the default terminal"),
+        ad("terminal_file_manager", "", "open the terminal file manager"),
+        ad("terminal_exec", "<CMD...>", "run a command in the terminal"),
+        ad("window_menu", "", "open the window switcher"),
+        ad("window_menu_reverse", "", "open the window switcher in reverse"),
+        ad("window_properties", "", "inspect or edit window properties"),
+        ad("warp_focus", "", "warp the pointer to the focused window"),
+        ad("focus_mon", "<next|prev>", "focus the adjacent monitor"),
+        ad("send_mon", "<next|prev>", "send the window to the adjacent monitor"),
+        ad("follow_mon", "<next|prev>", "send the window and follow it to the adjacent monitor"),
+    ]
+}
+
+pub fn action_is_known(name: str) -> bool {
+    for d in action_catalog().view_of() {
+        if d.name == name { return true }
+    }
+    false
+}
+
+/// Validate and parse a named action with its args (typed args are checked by
+/// execute_named; this validates the name and arity classes).
+pub fn parse_named_action(name: str, args: Vec<str>) -> Option<NamedCall> {
+    let doc: Option<ActionDoc> = .None
+    for d in action_catalog().view_of() {
+        if d.name == name { doc = .Some(d.clone()) }
+    }
+    match doc {
+        .None => .None,
+        .Some(d) => {
+            let spec = d.args.clone()
+            if spec.is_empty() && !args.is_empty() { return .None }
+            let needs_arg = spec.starts_with("<") && !spec.starts_with("<CMD")
+            if needs_arg && args.is_empty() { return .None }
+            .Some(NamedCall { name: name.clone(), args: args.clone() })
+        }
+    }
+}
+
+/// --list-actions: aligned ACTION | ARGUMENTS | DESCRIPTION table sorted by name.
+pub fn format_action_list() -> str {
+    let docs = action_catalog()
+    let sorted = docs
+    let names: Vec<str> = []
+    for d in sorted.view_of() { names.push(d.name.clone()) }
+    names.sort()
+    let name_w: u64 = 0
+    let arg_w: u64 = 0
+    for d in docs.view_of() {
+        if d.name.len() > name_w { name_w = d.name.len() }
+        if d.args.len() > arg_w { arg_w = d.args.len() }
+    }
+    let out = ""
+    for n in names.view_of() {
+        for d in docs.view_of() {
+            if d.name == n.clone() {
+                out.push(n.clone())
+                for _ in n.len()..name_w + 2 { out.push(" ") }
+                out.push(d.args.clone())
+                for _ in d.args.len()..arg_w + 2 { out.push(" ") }
+                out.push(d.description.clone())
+                out.push("\n")
+            }
+        }
+    }
+    out
+}

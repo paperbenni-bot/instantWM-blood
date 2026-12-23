@@ -1,0 +1,157 @@
+namespace instantwm
+
+// Session state above the model: modes, focus memory, placement session,
+// pending hides. Ported from Rust src/core_state.rs + core_state/mode.rs.
+
+@derive(std.Eq, std.Show)
+pub enum ActiveMode {
+    Default,
+    Overview,
+    PlacementSession,
+    Named(str),
+}
+
+pub fn ActiveMode.name(a: ActiveMode) -> str {
+    match a {
+        .Default => "default",
+        .Overview => "overview",
+        .PlacementSession => "placement",
+        .Named(n) => n.clone(),
+    }
+}
+
+pub fn ActiveMode.is_transient(a: ActiveMode) -> bool {
+    match a { .PlacementSession => false, _ => false }
+}
+
+pub struct PlacementSession {
+    pub source: u32,
+    pub monitor_id: u64,
+    pub tags: u32,
+    pub targets: Vec<PlacementTarget>,
+    pub selected: u64,
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct PlacementTarget {
+    pub target: u32,
+    pub side: Option<Side>,
+}
+
+pub struct CoreState {
+    pub model: Model,
+    pub config: EffectiveConfig,
+    pub mode: ActiveMode,
+    pub running: bool,
+    pub last_client: Option<u32>,
+    pub placement: Option<PlacementSession>,
+    /// Windows whose logical hide awaits the backend's slide-out animation.
+    pub pending_hides: Vec<u32>,
+    pub ipc_status_text: Option<str>,
+    pub overview_saved_view: Option<u32>,
+}
+
+pub fn CoreState.new(move model: Model, move cfg: EffectiveConfig) -> CoreState {
+    CoreState {
+        model,
+        config: cfg,
+        mode: .Default,
+        running: true,
+        last_client: .None,
+        placement: .None,
+        pending_hides: [],
+        ipc_status_text: .None,
+        overview_saved_view: .None,
+    }
+}
+
+pub fn CoreState.num_tags(s: CoreState) -> u32 { s.config.tags.count }
+
+pub fn CoreState.selected_mon_id(s: CoreState) -> u64 { s.model.selected_mon }
+
+pub fn CoreState.selected_monitor(s: CoreState) -> Option<Monitor> {
+    s.model.selected_monitor()
+}
+
+pub fn CoreState.selected_window(s: CoreState) -> Option<u32> {
+    match CoreState.selected_monitor(s) {
+        .Some(mon) => mon.selected,
+        .None => .None,
+    }
+}
+
+pub fn CoreState.selected_client(s: CoreState) -> Option<Client> {
+    let win = CoreState.selected_window(s)?
+    match Model.client_location(s.model, win) {
+        .Some((mi, ci)) => match s.model.monitors.get_cloned(mi) {
+            .Some(mon) => mon.clients.get_cloned(ci),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn CoreState.client(s: CoreState, win: u32) -> Option<Client> {
+    match Model.client_location(s.model, win) {
+        .Some((mi, ci)) => match s.model.monitors.get_cloned(mi) {
+            .Some(mon) => mon.clients.get_cloned(ci),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// The visible tags of the selected monitor (overview-aware).
+pub fn CoreState.visible_tags(s: CoreState) -> u32 {
+    match CoreState.selected_monitor(s) {
+        .Some(mon) => Monitor.visible_tags(mon),
+        .None => tag_raw(tag_single(1)),
+    }
+}
+
+/// The work rect of the selected monitor.
+pub fn CoreState.work_rect(s: CoreState) -> Rect {
+    match CoreState.selected_monitor(s) {
+        .Some(mon) => Monitor.work_rect(mon),
+        .None => Rect { x: 0, y: 0, w: 1920, h: 1080 },
+    }
+}
+
+pub fn CoreState.visible_content_rect(s: CoreState) -> Rect {
+    match CoreState.selected_monitor(s) {
+        .Some(mon) => Monitor.visible_content_rect(mon),
+        .None => Rect { x: 0, y: 0, w: 1920, h: 1080 },
+    }
+}
+
+/// Overview: save the current view, project all tags, on the selected monitor.
+pub fn CoreState.enter_overview(mut s: CoreState) -> Vec<Effect> {
+    if s.mode == .Overview { return [] }
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    if mon.overview.is_some() { return [] }
+    s.overview_saved_view = .Some(Monitor.selected_tags(mon))
+    mon.overview = .Some(OverviewState { saved_tags: Monitor.selected_tags(mon), saved_selected: mon.selected })
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    s.mode = .Overview
+    []
+}
+
+pub enum OverviewExit { RestorePrevious, ToSelectedWindow }
+
+pub fn CoreState.exit_overview(mut s: CoreState, how: OverviewExit) -> Vec<Effect> {
+    if s.mode != .Overview { return [] }
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let ov = match mon.overview { .Some(o) => o, .None => return [] }
+    mon.overview = .None
+    match how {
+        .RestorePrevious => {
+            mon.set_selected_tags_with_history(ov.saved_tags)
+        }
+        .ToSelectedWindow => {}
+    }
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    s.mode = .Default
+    []
+}

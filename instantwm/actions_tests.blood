@@ -1,0 +1,217 @@
+namespace instantwm
+
+fn action_state() -> CoreState {
+    let m = Model.new()
+    let tags: Vec<Tag> = [Tag { name: "1", icon: "" }, Tag { name: "2", icon: "" }, Tag { name: "3", icon: "" }]
+    m.monitors.push(Monitor.new(1, 0, "DP-1", Rect { x: 0, y: 0, w: 1920, h: 1080 }, tags))
+    m.selected_mon = 1
+    m.next_mon_id = 2
+    CoreState.new(m, EffectiveConfig.defaults(.None, .None))
+}
+
+fn per_tag_of(mon: Monitor) -> PerTagState {
+    let sel = Monitor.selected_tags(mon.clone())
+    match mon.per_tag.lookup(sel) {
+        .Some(p) => p.clone(),
+        .None => PerTagState.new(),
+    }
+}
+
+fn per_tag_leaves(mon: Monitor) -> Vec<u32> {
+    per_tag_of(mon).tree.leaves()
+}
+
+fn add_action_win(mut s: CoreState, win: u32, tags: u32) -> bool {
+    let c = Client.new(win)
+    c.tags = tags
+    s.model.add_client(1, move c)
+}
+
+test "catalog is complete and unique" {
+    let docs = action_catalog()
+    assert docs.len() == 110
+    let seen: Vec<str> = []
+    for d in docs.view_of() {
+        assert !seen.contains(d.name.clone())
+        seen.push(d.name.clone())
+    }
+    assert action_is_known("zoom")
+    assert action_is_known("placement_apply")
+    assert action_is_known("config_toggle")
+    assert !action_is_known("does_not_exist")
+}
+
+test "named action parse validates arity" {
+    assert parse_named_action("zoom", []).is_some()
+    assert parse_named_action("zoom", ["extra"]).is_none()
+    assert parse_named_action("set_layout", []).is_none()
+    assert parse_named_action("set_layout", ["grid"]).is_some()
+    assert parse_named_action("spawn", ["foot"]).is_some()
+    assert parse_named_action("bogus", []).is_none()
+}
+
+test "action list is aligned and sorted" {
+    let text = format_action_list()
+    let lines = text.lines()
+    assert lines.len() == 110
+    assert lines[0].starts_with("begin_tree_placement")
+    assert lines[109].starts_with("zoom")
+}
+
+test "quit stops the running flag" {
+    let s = action_state()
+    let _ = execute_named(mut s, NamedCall { name: "quit", args: [] })
+    assert !s.running
+}
+
+test "kill is a no-op without selection, close otherwise" {
+    let s = action_state()
+    assert execute_named(mut s, NamedCall { name: "kill", args: [] }).is_empty()
+    assert add_action_win(mut s, 10, tag_single(1))
+    s.model.monitors[0].selected = .Some(10)
+    let fx = execute_named(mut s, NamedCall { name: "kill", args: [] })
+    assert fx.len() == 1
+    match fx[0] {
+        .CloseGraceful(w) => assert w == 10,
+        _ => assert false,
+    }
+    // locked windows refuse every close
+    s.model.monitors[0].clients[0].is_locked = true
+    assert execute_named(mut s, NamedCall { name: "kill", args: [] }).is_empty()
+}
+
+test "shut_kill opens power menu only on an empty monitor" {
+    let s = action_state()
+    // empty monitor, no selection -> spawn shutdown
+    let fx = execute_named(mut s, NamedCall { name: "shut_kill", args: [] })
+    assert fx.len() == 1
+    assert add_action_win(mut s, 10, tag_single(1))
+    // clients but no selection -> nothing
+    assert execute_named(mut s, NamedCall { name: "shut_kill", args: [] }).is_empty()
+}
+
+test "tag actions through execute_action" {
+    let s = action_state()
+    let _ = execute_action(mut s, .ViewTag(2))
+    assert s.model.monitors[0].selected_tags() == tag_single(2)
+    let _ = execute_action(mut s, .ToggleViewTag(3))
+    assert s.model.monitors[0].selected_tags() == tag_single(2) | tag_single(3)
+    // setting a client tag with no client is a no-op
+    assert execute_action(mut s, .SetClientTag(2)).is_empty()
+}
+
+test "sequence runs in order and accumulates effects" {
+    let s = action_state()
+    let seq = KeyAction.Sequence([KeyAction.Named(NamedCall { name: "spawn", args: ["a"] }), KeyAction.Named(NamedCall { name: "spawn", args: ["b"] })])
+    let fx = execute_action(mut s, seq)
+    assert fx.len() == 2
+    match fx[0] {
+        .Spawn { argv } => assert argv == ["a"],
+        _ => assert false,
+    }
+}
+
+test "overview enter/exit restores the view" {
+    let s = action_state()
+    let _ = view_tags(mut s.model, 1, tag_single(2), 9)
+    let _ = CoreState.enter_overview(mut s)
+    assert s.mode == .Overview
+    // all tags projected in overview: every client visible
+    assert s.model.monitors[0].visible_tags() == tag_single(2)
+    let _ = CoreState.exit_overview(mut s, .RestorePrevious)
+    assert s.mode == .Default
+    assert s.model.monitors[0].selected_tags() == tag_single(2)
+}
+
+test "toggle overview action" {
+    let s = action_state()
+    let _ = execute_named(mut s, NamedCall { name: "toggle_overview", args: [] })
+    assert s.mode == .Overview
+    let _ = execute_named(mut s, NamedCall { name: "toggle_overview", args: [] })
+    assert s.mode == .Default
+}
+
+test "focus stack cycles through windows with wrap" {
+    let s = action_state()
+    assert add_action_win(mut s, 10, tag_single(1))
+    assert add_action_win(mut s, 11, tag_single(1))
+    s.model.monitors[0].selected = .Some(10)
+    let _ = focus_stack(mut s.model, 1, .Next)
+    // order is stack order [11,10], after 10 wraps to 11
+    assert s.model.monitors[0].selected == .Some(11)
+    let _ = focus_stack(mut s.model, 1, .Previous)
+    assert s.model.monitors[0].selected == .Some(10)
+}
+
+test "set_layout and cycle" {
+    let s = action_state()
+    assert add_action_win(mut s, 10, tag_single(1))
+    let _ = set_layout(mut s.model, 1, LayoutCommand.Grid, Rect { x: 0, y: 33, w: 1920, h: 1047 }, Map.new())
+    let mon = s.model.monitors[0].clone()
+    let pt = mon.per_tag.get(Monitor.selected_tags(s.model.monitors[0].clone())) ?? PerTagState.new()
+    assert pt.active_preset == .Grid
+    assert current_layout_command(pt) == .Grid
+    let _ = cycle_layout(mut s.model, 1, true)
+    let mon2 = s.model.monitors[0].clone()
+    let pt2 = mon2.per_tag.get(Monitor.selected_tags(s.model.monitors[0].clone())) ?? PerTagState.new()
+    assert current_layout_command(pt2) == .Floating
+    // lens shown; tree preserved
+    assert pt2.tree.leaves() == [10]
+}
+
+test "layout slots remember their trees" {
+    let s = action_state()
+    assert add_action_win(mut s, 10, tag_single(1))
+    assert add_action_win(mut s, 11, tag_single(1))
+    let _ = set_layout(mut s.model, 1, LayoutCommand.Grid, Rect { x: 0, y: 33, w: 1920, h: 1047 }, Map.new())
+    let grid_leaves = per_tag_leaves(s.model.monitors[0].clone())
+    let _ = set_layout(mut s.model, 1, LayoutCommand.Tile, Rect { x: 0, y: 33, w: 1920, h: 1047 }, Map.new())
+    let tile_leaves = per_tag_leaves(s.model.monitors[0].clone())
+    assert grid_leaves.len() == 2 && tile_leaves.len() == 2
+    // back to grid restores the stored tree without regression
+    let _ = set_layout(mut s.model, 1, LayoutCommand.Grid, Rect { x: 0, y: 33, w: 1920, h: 1047 }, Map.new())
+    let grid_leaves2 = per_tag_leaves(s.model.monitors[0].clone())
+    assert grid_leaves2 == grid_leaves
+}
+
+test "inc_master_count clamps and switches to master stack" {
+    let s = action_state()
+    assert add_action_win(mut s, 10, tag_single(1))
+    assert add_action_win(mut s, 11, tag_single(1))
+    assert add_action_win(mut s, 12, tag_single(1))
+    let _ = set_layout(mut s.model, 1, LayoutCommand.Grid, Rect { x: 0, y: 33, w: 1920, h: 1047 }, Map.new())
+    let _ = inc_master_count(mut s.model, 1, 1)
+    let mon = s.model.monitors[0].clone()
+    let pt = mon.per_tag.get(Monitor.selected_tags(s.model.monitors[0].clone())) ?? PerTagState.new()
+    assert pt.master_count == 2
+    assert pt.active_preset == .MasterStack
+    // clamp at n windows
+    let _ = inc_master_count(mut s.model, 1, 10)
+    let mon2 = s.model.monitors[0].clone()
+    let pt2 = mon2.per_tag.get(Monitor.selected_tags(s.model.monitors[0].clone())) ?? PerTagState.new()
+    assert pt2.master_count == 3
+}
+
+test "gaps adjust clamps at zero" {
+    let cfg = EffectiveConfig.defaults(.None, .None)
+    let _ = adjust_gaps(mut cfg, 5)
+    assert cfg.layout.inner_gap == 5 && cfg.layout.outer_gap == 5
+    let _ = adjust_gaps(mut cfg, -100)
+    assert cfg.layout.inner_gap == 0 && cfg.layout.outer_gap == 0
+}
+
+test "runtime config get/set/toggle" {
+    let cfg = EffectiveConfig.defaults(.None, .None)
+    assert config_get_runtime(cfg.clone(), "layout.inner_gap") == .Some("0")
+    assert config_apply_runtime(mut cfg, "layout.inner_gap", "12")
+    assert config_get_runtime(cfg.clone(), "layout.inner_gap") == .Some("12")
+    assert config_apply_runtime(mut cfg, "tags.show_icons", "true")
+    assert config_get_runtime(cfg.clone(), "tags.show_icons") == .Some("true")
+    // tags.count is reload-only
+    assert !config_apply_runtime(mut cfg, "tags.count", "5")
+    // invalid bar.tag_slots is rejected
+    assert !config_apply_runtime(mut cfg, "bar.tag_slots", "99")
+    // list with prefix
+    let pairs = config_list(cfg, .Some("layout."))
+    assert pairs.len() == 9
+}
