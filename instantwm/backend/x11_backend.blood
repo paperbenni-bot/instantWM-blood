@@ -676,6 +676,193 @@ pub fn grant_configure_request(handle: u64, ev: WmEvent) needs { XcbHost } {
 }
 
 // ---------------------------------------------------------------------------
+// RandR configuration helpers (pure mapping + host reads)
+// ---------------------------------------------------------------------------
+
+/// XCB_NONE for RandR ids (output/crtc/mode).
+pub const RANDR_NONE: u32 = 4294967295u32
+
+/// Every RandR output with its CRTC/mode ids (connected or not).
+pub fn x11_randr_outputs(handle: u64) -> Vec<WmRandrOutput> needs { XcbHost } {
+    let raw: [WmRandrOutput; 16] = [WmRandrOutput.zero(); 16]
+    let total = XcbHost.randr_outputs(handle, mut raw)
+    let out: Vec<WmRandrOutput> = []
+    let n = prop_len(total, 16u64)
+    let i: u64 = 0
+    while i < n {
+        out.push(raw[i])
+        i += 1
+    }
+    out
+}
+
+/// Advertised modes of one output.
+pub fn x11_output_modes(handle: u64, output: u32) -> Vec<WmModeInfo> needs { XcbHost } {
+    let raw: [WmModeInfo; 64] = [WmModeInfo.zero(); 64]
+    let total = XcbHost.output_modes(handle, output, mut raw)
+    let out: Vec<WmModeInfo> = []
+    let n = prop_len(total, 64u64)
+    let i: u64 = 0
+    while i < n {
+        out.push(raw[i])
+        i += 1
+    }
+    out
+}
+
+/// Active (else connected) outputs, falling back to the root screen, exactly
+/// like the Rust backend.
+pub fn x11_backend_outputs(handle: u64) -> Vec<BackendOutput> needs { XcbHost } {
+    let raw: [WmOutput; 16] = [WmOutput.zero(); 16]
+    let total = XcbHost.outputs(handle, mut raw)
+    let out: Vec<BackendOutput> = []
+    let n = prop_len(total, 16u64)
+    let i: u64 = 0
+    while i < n {
+        let o = raw[i].to_output()
+        if o.active && o.rect.w > 0i32 && o.rect.h > 0i32 {
+            out.push(BackendOutput.new(o.name.clone(), o.rect))
+        }
+        i += 1
+    }
+    if !out.is_empty() { return out }
+    // No active CRTC (or no RandR): fall back to connected outputs, then
+    // to the root screen, exactly like the Rust backend.
+    i = 0
+    while i < n {
+        let o = raw[i].to_output()
+        if o.connected && o.rect.w > 0i32 && o.rect.h > 0i32 {
+            out.push(BackendOutput.new(o.name.clone(), o.rect))
+        }
+        i += 1
+    }
+    if !out.is_empty() { return out }
+    out.push(BackendOutput.new("", screen_rect_of(handle)))
+    out
+}
+
+/// The `(w, h, refresh)` triples plan_outputs matches requested resolutions
+/// against.
+pub fn randr_modes_for_plan(modes: Vec<WmModeInfo>) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = []
+    for m in modes.view_of() { out.push((m.w, m.h, m.refresh_milli)) }
+    out
+}
+
+/// RandR rotation bit for a monitor transform name (RR_Rotate_0 = 1).
+pub fn transform_rotation(transform: str) -> u32 {
+    match transform {
+        "90" => 2u32,
+        "180" => 4u32,
+        "270" => 8u32,
+        "flipped" => 16u32,
+        "flipped-90" => 18u32,
+        "flipped-180" => 20u32,
+        "flipped-270" => 24u32,
+        _ => 1u32,
+    }
+}
+
+/// Pick the mode for a planned size: the current mode when it already has the
+/// size, else the fastest exact-size mode, else none.
+pub fn pick_output_mode(modes: Vec<WmModeInfo>, w: u32, h: u32, current: u32) -> Option<u32> {
+    for m in modes.view_of() {
+        if m.id == current && m.w == w && m.h == h { return .Some(current) }
+    }
+    let best: Option<WmModeInfo> = .None
+    for m in modes.view_of() {
+        if m.w != w || m.h != h { continue }
+        match best {
+            .Some(b) => if m.refresh_milli > b.refresh_milli { best = .Some(m.clone()) },
+            .None => best = .Some(m.clone()),
+        }
+    }
+    match best {
+        .Some(m) => .Some(m.id),
+        .None => .None,
+    }
+}
+
+fn randr_output_by_name(outputs: Vec<WmRandrOutput>, name: str) -> Option<WmRandrOutput> {
+    for o in outputs.view_of() {
+        if o.name() == name { return .Some(o.clone()) }
+    }
+    .None
+}
+
+fn randr_output_by_id(outputs: Vec<WmRandrOutput>, id: u32) -> Option<WmRandrOutput> {
+    for o in outputs.view_of() {
+        if o.output == id { return .Some(o.clone()) }
+    }
+    .None
+}
+
+/// Whether every request already matches the server state. Applying an
+/// unchanged configuration still makes RandR emit notify events, which feed
+/// the change handler again, so the caller skips the apply entirely.
+pub fn requests_are_current(reqs: Vec<WmRandrCrtc>, outputs: Vec<WmRandrOutput>) -> bool {
+    if reqs.is_empty() { return true }
+    for r in reqs.view_of() {
+        let cur = match randr_output_by_id(outputs.clone(), r.output) {
+            .Some(o) => o,
+            .None => return false,
+        }
+        let same = if r.mode == 0u32 {
+            cur.mode == RANDR_NONE
+        } else {
+            cur.crtc == r.crtc && cur.mode == r.mode && cur.x == r.x && cur.y == r.y
+                && cur.rotation == r.rotation
+        }
+        if !same { return false }
+    }
+    true
+}
+
+/// Map planned assignments onto `SetCrtcConfig` requests: one CRTC per
+/// enabled output with the matching mode at the planned position, or a
+/// disable request (mode 0) for a disabled head. Outputs without a usable
+/// CRTC and duplicate CRTC claims are dropped.
+pub fn monitor_apply_requests(
+    assignments: Vec<OutputAssignment>,
+    outputs: Vec<WmRandrOutput>,
+    modes: Map<str, Vec<WmModeInfo>>,
+) -> Vec<WmRandrCrtc> {
+    let reqs: Vec<WmRandrCrtc> = []
+    let used: Vec<u32> = []
+    for a in assignments.view_of() {
+        let o = match randr_output_by_name(outputs.clone(), a.name.clone()) {
+            .Some(o) => o,
+            .None => continue,
+        }
+        if o.crtc == RANDR_NONE { continue }
+        if used.contains(o.crtc.clone()) { continue }
+        used.push(o.crtc.clone())
+        let mode = if a.enabled {
+            let info = modes.lookup(a.name.clone()) ?? []
+            match pick_output_mode(info, a.rect.w.to_u32(), a.rect.h.to_u32(), o.mode) {
+                .Some(m) => m,
+                // No advertised mode matches: keep the current mode rather
+                // than disabling the head.
+                .None => o.mode,
+            }
+        } else {
+            0u32
+        };
+        reqs.push(WmRandrCrtc {
+            crtc: o.crtc,
+            output: o.output,
+            mode,
+            x: if a.enabled { a.rect.x } else { 0i32 },
+            y: if a.enabled { a.rect.y } else { 0i32 },
+            w: if a.enabled { a.rect.w.to_u32() } else { 0u32 },
+            h: if a.enabled { a.rect.h.to_u32() } else { 0u32 },
+            rotation: if a.enabled { transform_rotation(a.transform.clone()) } else { 1u32 },
+        })
+    }
+    reqs
+}
+
+// ---------------------------------------------------------------------------
 // The layer
 // ---------------------------------------------------------------------------
 
@@ -755,33 +942,36 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         screen_rect_of(handle)
     }
 
-    fn outputs() -> Vec<BackendOutput> {
-        let raw: [WmOutput; 16] = [WmOutput.zero(); 16]
-        let total = XcbHost.outputs(handle, mut raw)
-        let out: Vec<BackendOutput> = []
-        let n = prop_len(total, 16u64)
-        let i: u64 = 0
-        while i < n {
-            let o = raw[i].to_output()
-            if o.active && o.rect.w > 0i32 && o.rect.h > 0i32 {
-                out.push(BackendOutput.new(o.name.clone(), o.rect))
-            }
-            i += 1
+    fn outputs() -> Vec<BackendOutput> { x11_backend_outputs(handle) }
+
+    /// Monitor configuration policy: resolve the `[monitors]` patches against
+    /// the connected outputs, write the CRTC assignments, and report the
+    /// geometry the server now has. The Backend interface gives this a default
+    /// no-op, so only the X11 backend applies it.
+    fn apply_monitor_config(patches: Map<str, MonitorCfgPatch>) -> Vec<BackendOutput> {
+        let outs = x11_randr_outputs(handle)
+        if outs.is_empty() { return [] }
+        let mode_infos: Map<str, Vec<WmModeInfo>> = Map.new()
+        let plan_modes: Map<str, Vec<(u32, u32, u32)>> = Map.new()
+        for o in outs.view_of() {
+            let infos = x11_output_modes(handle, o.output)
+            plan_modes.insert(o.name(), randr_modes_for_plan(infos.clone()))
+            mode_infos.insert(o.name(), infos)
         }
-        if !out.is_empty() { return out }
-        // No active CRTC (or no RandR): fall back to connected outputs, then
-        // to the root screen, exactly like the Rust backend.
-        i = 0
-        while i < n {
-            let o = raw[i].to_output()
-            if o.connected && o.rect.w > 0i32 && o.rect.h > 0i32 {
-                out.push(BackendOutput.new(o.name.clone(), o.rect))
+        let connected: Vec<BackendOutput> = []
+        for o in outs.view_of() {
+            if o.connected != 0u8 {
+                connected.push(BackendOutput.new(
+                    o.name(),
+                    Rect { x: o.x, y: o.y, w: o.w.to_i32(), h: o.h.to_i32() },
+                ))
             }
-            i += 1
         }
-        if !out.is_empty() { return out }
-        out.push(BackendOutput.new("", screen_rect_of(handle)))
-        out
+        let assignments = plan_outputs(connected, patches, plan_modes)
+        let reqs = monitor_apply_requests(assignments, outs.clone(), mode_infos)
+        if requests_are_current(reqs.clone(), outs) { return x11_backend_outputs(handle) }
+        let _ = XcbHost.randr_apply(handle, reqs.view_of())
+        x11_backend_outputs(handle)
     }
 
     fn apply(one: Effect) {

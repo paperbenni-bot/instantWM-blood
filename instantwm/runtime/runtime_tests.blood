@@ -608,3 +608,278 @@ test "a bar enter does not disable desktop keybinds" {
         Runtime.close(move rt)
     }
 }
+
+// ---------------------------------------------------------------------------
+// WM-owned menus (window switcher, layout chooser, property editor)
+// ---------------------------------------------------------------------------
+
+fn rtt_menu_state() -> CoreState {
+    let s = rtt_state()
+    rtt_add_client(mut s, 5u32, tag_raw(tag_single(1)))
+    rtt_add_client(mut s, 7u32, tag_raw(tag_single(1)))
+    rtt_select(mut s, 7u32)
+    s
+}
+
+fn rtt_prop_state() -> CoreState {
+    let s = rtt_state()
+    let c = Client.new(42u32)
+    c.title = "Editor".clone()
+    c.tags = tag_raw(tag_single(1))
+    c.is_sticky = true
+    c.is_locked = true
+    c.border_width = 4i32
+    let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+    rtt_select(mut s, 42u32)
+    s
+}
+
+test "menu actions resolve to the four in-process choosers" {
+    assert wm_menu_kind_for_action("window_menu") == Option<WmMenuKind>.Some(.WindowSwitcher)
+    assert wm_menu_kind_for_action("window_menu_reverse") == Option<WmMenuKind>.Some(.WindowSwitcherReverse)
+    assert wm_menu_kind_for_action("layout_menu") == Option<WmMenuKind>.Some(.LayoutChooser)
+    assert wm_menu_kind_for_action("window_properties") == Option<WmMenuKind>.Some(.WindowProperties)
+    assert wm_menu_kind_for_action("focus_next").is_none()
+
+    // The spawn interception recognises the helper argv forms the action
+    // dispatcher emits (and nothing else).
+    assert wm_menu_kind_for_argv(["instantwm-window-menu"]).is_some()
+    assert wm_menu_kind_for_argv(["instantwm-window-menu", "--reverse"])
+        == Option<WmMenuKind>.Some(.WindowSwitcherReverse)
+    assert wm_menu_kind_for_argv(["instantwm-layout-menu"])
+        == Option<WmMenuKind>.Some(.LayoutChooser)
+    assert wm_menu_kind_for_argv(["instantwm-window-properties"])
+        == Option<WmMenuKind>.Some(.WindowProperties)
+    assert wm_menu_kind_for_argv(["xterm"]).is_none()
+    assert wm_menu_kind_for_argv([]).is_none()
+}
+
+test "layout menu values map to named actions" {
+    match layout_menu_key_action("grid") {
+        .Named(call) => assert call.name == "set_layout" && call.args == ["grid"],
+        _ => assert false,
+    }
+    match layout_menu_key_action("reset-tile") {
+        .Named(call) => assert call.name == "reset_layout_to" && call.args == ["tile"],
+        _ => assert false,
+    }
+    match layout_menu_key_action("preset-grid") {
+        .Named(call) => assert call.name == "set_layout" && call.args == ["grid"],
+        _ => assert false,
+    }
+}
+
+test "window menu fills from the window list, navigates and confirms focus" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_menu_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = wm_menu_open(mut rt, .WindowSwitcher)
+        match rt.wm_menu.clone() {
+            .Some(st) => {
+                assert st.kind == WmMenuKind.WindowSwitcher
+                assert st.menu.title == "windows"
+                // Selected window first, then the other client.
+                assert st.menu.items.len() == 2u64
+                assert st.menu.items[0].action == "7"
+                assert st.menu.items[1].action == "5"
+                assert st.menu.selected == 0u64
+            }
+            .None => assert false,
+        }
+        let _ = wm_menu_key(mut rt, XK_DOWN)
+        match rt.wm_menu.clone() {
+            .Some(st) => assert st.menu.selected == 1u64,
+            .None => assert false,
+        }
+        let _ = wm_menu_key(mut rt, XK_RETURN)
+        assert rt.wm_menu.is_none()
+        assert rt.state.selected_window() == Option<u32>.Some(5u32)
+        Runtime.close(move rt)
+    }
+}
+
+test "reverse window menu starts at the last candidate and cancels" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_menu_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = wm_menu_open(mut rt, .WindowSwitcherReverse)
+        match rt.wm_menu.clone() {
+            .Some(st) => {
+                assert st.kind == WmMenuKind.WindowSwitcherReverse
+                assert st.menu.selected == 1u64
+            }
+            .None => assert false,
+        }
+        let _ = wm_menu_key(mut rt, XK_ESCAPE)
+        assert rt.wm_menu.is_none()
+        // Cancel keeps the previous focus.
+        assert rt.state.selected_window() == Option<u32>.Some(7u32)
+        Runtime.close(move rt)
+    }
+}
+
+test "layout menu navigates and confirms a layout" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = wm_menu_open(mut rt, .LayoutChooser)
+        match rt.wm_menu.clone() {
+            .Some(st) => assert st.menu.items.len() == layout_menu_entries().len(),
+            .None => assert false,
+        }
+        // Row 1 is Grid.
+        let _ = wm_menu_key(mut rt, XK_DOWN)
+        let _ = wm_menu_key(mut rt, XK_RETURN)
+        assert rt.wm_menu.is_none()
+        let mon = rt.state.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        let pt = mon.per_tag.lookup(Monitor.selected_tags(mon)) ?? PerTagState.new()
+        assert current_layout_command(pt) == LayoutCommand.Grid
+        Runtime.close(move rt)
+    }
+}
+
+test "property editor lists the selected window and confirms an edit" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_prop_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = wm_menu_open(mut rt, .WindowProperties)
+        match rt.wm_menu.clone() {
+            .Some(st) => {
+                assert st.menu.items[0].label == "Editor"
+                assert !st.menu.items[0].enabled
+                // First enabled row is the tags row; rows 1..: tags, mode, sticky.
+                assert st.menu.selected == 1u64
+                assert st.menu.items[3].action == "toggle_sticky"
+            }
+            .None => assert false,
+        }
+        let _ = wm_menu_key(mut rt, XK_DOWN)
+        let _ = wm_menu_key(mut rt, XK_DOWN)
+        let _ = wm_menu_key(mut rt, XK_RETURN)
+        assert rt.wm_menu.is_none()
+        let c = rt.state.client(42u32) ?? Client.new(0u32)
+        assert !c.is_sticky
+        Runtime.close(move rt)
+    }
+}
+
+test "alt tab opens the window menu and the menu owns the keyboard" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_menu_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .KeyPress { keysym: XK_TAB, mods: MOD_ALT, code: 23u8 })
+        match rt.wm_menu.clone() {
+            .Some(st) => assert st.kind == WmMenuKind.WindowSwitcher,
+            .None => assert false,
+        }
+        let before = match rt.wm_menu.clone() { .Some(st) => st.menu.selected, .None => 0u64 }
+        // Down is routed into the menu, not into the WM's focus binding.
+        let _ = handle_event(mut rt, .KeyPress { keysym: XK_DOWN, mods: 0u16, code: 116u8 })
+        match rt.wm_menu.clone() {
+            .Some(st) => assert st.menu.selected != before,
+            .None => assert false,
+        }
+        let _ = handle_event(mut rt, .KeyPress { keysym: XK_ESCAPE, mods: 0u16, code: 9u8 })
+        assert rt.wm_menu.is_none()
+        Runtime.close(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Monitor reconciliation and reload side effects
+// ---------------------------------------------------------------------------
+
+test "monitor config fingerprint tracks patch changes" {
+    let empty: Map<str, MonitorCfgPatch> = Map.new()
+    assert monitor_config_fingerprint(empty) == ""
+
+    let patches: Map<str, MonitorCfgPatch> = Map.new()
+    let p = MonitorCfgPatch.new()
+    p.position = Option<MonitorPosition>.Some(.Absolute { x: 10i32, y: 20i32 })
+    patches.insert("DP-1", p)
+    let fp = monitor_config_fingerprint(patches.clone())
+    assert fp != ""
+
+    // Same config: same fingerprint.
+    assert monitor_config_fingerprint(patches.clone()) == fp
+
+    // A changed field changes it.
+    let moved: Map<str, MonitorCfgPatch> = Map.new()
+    let p2 = MonitorCfgPatch.new()
+    p2.position = Option<MonitorPosition>.Some(.Relative { relation: "right-of".clone(), output: "HDMI-1".clone() })
+    moved.insert("DP-1", p2)
+    assert monitor_config_fingerprint(moved) != fp
+}
+
+test "reconcile updates monitor rects from backend outputs" {
+    provide { std.sys.Host, DbusHost } {
+        let s = rtt_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let outs: Vec<BackendOutput> = [
+            BackendOutput.new("DP-1", Rect { x: 0i32, y: 0i32, w: 1600i32, h: 900i32 }),
+        ]
+        let _ = reconcile_monitors(mut rt, outs)
+        let mon = rt.state.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        assert mon.rect == Rect { x: 0i32, y: 0i32, w: 1600i32, h: 900i32 }
+        assert mon.available == Rect { x: 0i32, y: 0i32, w: 1600i32, h: 900i32 }
+        Runtime.close(move rt)
+    }
+}
+
+test "reload reseeds bar policy, clears overrides and re-runs exec" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let mon = rt.state.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        mon.bar_default_show = false
+        mon.show_bottom_bar = false
+        let pt = PerTagState.new()
+        pt.show_bar = Option<bool>.Some(false)
+        mon.per_tag.insert(tag_raw(tag_single(1)), pt)
+        let pt3 = PerTagState.new()
+        pt3.show_bar = Option<bool>.Some(false)
+        mon.per_tag.insert(tag_raw(tag_single(3)), pt3)
+        rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), 0u64, mon)
+
+        rt.state.config.bar.show = true
+        rt.state.config.bar.show_bottom = true
+        rt.state.config.tags.count = 2u32
+        rt.state.config.exec = ["notify-send reloaded"]
+
+        let fx = apply_reload_side_effects(mut rt, true)
+        assert fx.len() == 1u64
+        match fx[0].clone() {
+            .ShellSpawn { command } => assert command == "notify-send reloaded",
+            _ => assert false,
+        }
+        let mon2 = rt.state.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        assert mon2.bar_default_show
+        assert mon2.show_bottom_bar
+        assert mon2.tags.len() == 2u64
+        // The tag-1 override is cleared while its per-tag state survives;
+        // the removed tag-3 state is pruned.
+        match mon2.per_tag.lookup(tag_raw(tag_single(1))) {
+            .Some(p) => assert p.show_bar.is_none(),
+            .None => assert false,
+        }
+        assert mon2.per_tag.lookup(tag_raw(tag_single(3))).is_none()
+        Runtime.close(move rt)
+    }
+}
+
+test "every chooser cancels with escape" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_menu_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let kinds: Vec<WmMenuKind> = [
+            .WindowSwitcher, .WindowSwitcherReverse, .LayoutChooser, .WindowProperties,
+        ]
+        for kind in kinds.view_of() {
+            let _ = wm_menu_open(mut rt, kind.clone())
+            assert rt.wm_menu.is_some()
+            let _ = wm_menu_key(mut rt, XK_ESCAPE)
+            assert rt.wm_menu.is_none()
+        }
+        Runtime.close(move rt)
+    }
+}

@@ -50,6 +50,10 @@ pub struct Runtime {
     pub tray_menu_owner: Option<TrayMenuOwner>,
     /// Tray-menu work deferred to the run loop (which holds DbusHost).
     pub pending_tray_menu: Vec<TrayMenuCommand>,
+    /// Open WM-owned chooser (window switcher, layout chooser, property editor).
+    pub wm_menu: Option<WmMenuState>,
+    /// Fingerprint of the monitor config last applied to the outputs.
+    pub monitor_config_fp: str,
 }
 
 /// Runtime wired to a status producer and an IPC server. Both may be empty
@@ -104,6 +108,8 @@ pub fn Runtime.new_with_dbus(
         tray_menu: Option<Menu>.None,
         tray_menu_owner: Option<TrayMenuOwner>.None,
         pending_tray_menu: [],
+        wm_menu: Option<WmMenuState>.None,
+        monitor_config_fp: "".clone(),
     }
 }
 
@@ -114,6 +120,50 @@ pub fn Runtime.close(move rt: Runtime) needs { std.sys.Process, std.sys.Net, std
     StatusSource.close(move rt.status_source)
     IpcServer.close(move rt.ipc_server)
     DbusRuntime.close(move rt.dbus)
+}
+
+/// Side effects of a successful reload (Rust src/reload.rs): re-seed the bar
+/// policy per monitor, drop per-tag bar overrides, retain tag counts, re-grab
+/// the key bindings and optionally re-run `exec` commands.
+///
+/// The IPC reload already emits the `exec` commands as effects, so the run
+/// loop passes `rerun_exec = false` there; other reload callers ask here.
+pub fn apply_reload_side_effects(mut rt: Runtime, rerun_exec: bool) -> Vec<Effect> needs { Backend } {
+    let show = rt.state.config.bar.show
+    let show_bottom = rt.state.config.bar.show_bottom
+    let count = rt.state.config.tags.count
+    let template = tag_template(rt.state.config.tags.clone())
+    let i: u64 = 0
+    while i < rt.state.model.monitors.len() {
+        let mon = match rt.state.model.monitors.get_cloned(i) { .Some(m) => m, .None => break }
+        // Re-seed the global bar policy; per-tag overrides are dropped so
+        // every tag follows it again (per-tag layout trees stay).
+        mon.bar_default_show = show
+        mon.show_bottom_bar = show_bottom
+        let per_tag: Map<u32, PerTagState> = Map.new()
+        mon.per_tag.for_each { (mask: u32, pt: PerTagState) -> () =>
+            let pt2 = pt.clone()
+            pt2.show_bar = Option<bool>.None
+            per_tag.insert(mask, pt2)
+        }
+        mon.per_tag = move per_tag
+        // Tag-count reduction was validated by the reload; keep the
+        // surviving views and re-seed the template.
+        Monitor.retain_tag_count(mut mon, count)
+        mon.tags = template.clone()
+        rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), i, mon)
+        i += 1
+    }
+    // Re-install the passive grabs for the new binding table.
+    let binds = passive_bindings(rt.state.config.clone(), rt.state.selected_window(), rt.state.mode.clone())
+    Backend.grab_bindings(binds, compiled_mouse_binds())
+    let fx: Vec<Effect> = []
+    if rerun_exec {
+        for command in rt.state.config.exec.view_of() {
+            fx.push(.ShellSpawn { command: command.clone() })
+        }
+    }
+    fx
 }
 
 /// Apply an effect list: spawns go to the process service, everything else
@@ -198,11 +248,16 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
             } else if rt.tray_menu.is_some() {
                 // The open tray menu owns the keyboard until it closes.
                 tray_menu_key(mut rt, keysym)
+            } else if rt.wm_menu.is_some() {
+                // The open WM chooser owns the keyboard until it closes.
+                for e in wm_menu_key(mut rt, keysym).view_of() { fx.push(e.clone()) }
             } else if !gesture_active && try_start_draw(mut rt, keysym, mods) {
                 // draw_window took the pointer; the action itself is a no-op.
             } else {
                 let (consumed, out) = handle_keysym(mut rt.state, keysym, mods, rt.numlock)
-                for e in out.view_of() { fx.push(e.clone()) }
+                // `window_menu` & co. spawn helper binaries that do not exist:
+                // open the in-process chooser instead.
+                for e in intercept_menu_spawns(mut rt, out).view_of() { fx.push(e.clone()) }
                 let _ = consumed
                 rt.dirty_layout = true
                 rt.dirty_bar = true
@@ -214,7 +269,9 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
         }
         .ButtonPress { target, button, x, y, mods } => {
             let out = handle_button_press(mut rt, target, button, x, y, mods)
-            for e in out.view_of() { fx.push(e.clone()) }
+            // The bar's layout symbol opens `layout_menu` through the same
+            // action table; intercept its helper spawn like the key path.
+            for e in intercept_menu_spawns(mut rt, out).view_of() { fx.push(e.clone()) }
             rt.dirty_layout = true
             rt.dirty_bar = true
         }
@@ -269,6 +326,12 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
             }
         }
         .Destroy { win } => {
+            // A destroyed menu window (closed by us or by the server) drops
+            // the menu state with it.
+            match rt.wm_menu.clone() {
+                .Some(st) => if st.win == win.to_u64() { rt.wm_menu = Option<WmMenuState>.None },
+                .None => {}
+            }
             let out = unmanage_client(mut rt.state, win)
             for e in out.view_of() { fx.push(e.clone()) }
             AnimationQueue.forget(mut rt.animations, win)
@@ -320,7 +383,11 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
             Backend.grab_bindings(binds, buttons)
         }
         .Expose { win } => {
-            let _ = win
+            // The menu window is not a bar: repaint it from its own model.
+            match rt.wm_menu.clone() {
+                .Some(st) => if st.win == win.to_u64() { wm_menu_repaint(mut rt) },
+                .None => {}
+            }
             rt.dirty_bar = true
         }
         .TouchBegin { win } => {
@@ -558,6 +625,187 @@ fn tray_menu_run(mut rt: Runtime, cmd: TrayMenuCommand) needs { DbusHost } {
         .Close => { rt.tray_menu = Option<Menu>.None },
     }
     rt.dirty_bar = true
+}
+
+// ---------------------------------------------------------------------------
+// WM-owned menus (window switcher, layout chooser, property editor)
+// ---------------------------------------------------------------------------
+//
+// The named actions `window_menu`, `window_menu_reverse`, `layout_menu` and
+// `window_properties` used to spawn helper binaries that exist nowhere. The
+// runtime intercepts those spawns, fills the menus.blood model from the window
+// list / layout entries / property rows, paints it through menu_ui into a WM
+// window, and owns the keyboard until the menu closes. Confirm dispatches the
+// selected action, cancel drops it.
+
+/// Which in-process chooser is open.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum WmMenuKind { WindowSwitcher, WindowSwitcherReverse, LayoutChooser, WindowProperties }
+
+/// An open chooser: the menu model, its WM window and the screen rectangle it
+/// was laid out in.
+pub struct WmMenuState {
+    pub kind: WmMenuKind,
+    pub menu: Menu,
+    pub win: u64,
+    pub rect: Rect,
+}
+
+/// Map a spawn request from the action dispatcher onto a built-in menu. The
+/// helper binaries are not part of either repository; anything else stays a
+/// real spawn.
+pub fn wm_menu_kind_for_argv(argv: Vec<str>) -> Option<WmMenuKind> {
+    if argv.is_empty() { return .None }
+    let prog = argv[0].clone()
+    if prog == "instantwm-window-menu" {
+        if argv.len() > 1u64 && argv[1] == "--reverse" { return .Some(.WindowSwitcherReverse) }
+        return .Some(.WindowSwitcher)
+    }
+    if prog == "instantwm-layout-menu" { return .Some(.LayoutChooser) }
+    if prog == "instantwm-window-properties" { return .Some(.WindowProperties) }
+    .None
+}
+
+/// Resolve the menu kind of an action name (`window_menu`, ...), for callers
+/// that dispatch actions directly (IPC, tests).
+pub fn wm_menu_kind_for_action(name: str) -> Option<WmMenuKind> {
+    match name {
+        "window_menu" => .Some(.WindowSwitcher),
+        "window_menu_reverse" => .Some(.WindowSwitcherReverse),
+        "layout_menu" => .Some(.LayoutChooser),
+        "window_properties" => .Some(.WindowProperties),
+        _ => .None,
+    }
+}
+
+/// Fill the menu model for one chooser from the live state.
+pub fn wm_menu_model(s: CoreState, kind: WmMenuKind) -> Menu {
+    match kind {
+        .WindowSwitcher => window_switcher_menu(s.model, false),
+        .WindowSwitcherReverse => window_switcher_menu(s.model, true),
+        .LayoutChooser => layout_chooser_menu(),
+        .WindowProperties => window_properties_menu(s),
+    }
+}
+
+/// Open a chooser: fill it, lay it out on the requested screen, create the WM
+/// window and paint it. Returns the effects that present the window.
+pub fn wm_menu_open(mut rt: Runtime, kind: WmMenuKind) -> Vec<Effect> needs { Backend } {
+    // Replacing an open menu must not leak its window.
+    let fx = wm_menu_close(mut rt)
+    let menu = wm_menu_model(rt.state, kind.clone())
+    let screen = Backend.screen_rect()
+    let rect = menu_default_rect(menu.clone(), screen)
+    // A menu is a popup like the tray menu: any tray menu still open closes.
+    rt.tray_menu = Option<Menu>.None
+    let win = Backend.create_bar(OVERLAY_MONITOR, rect).to_u64()
+    if win != 0u64 {
+        Backend.paint_bar(win.to_u32(), paint_menu(menu.clone(), rect))
+        fx.push(.MapWin(win.to_u32()))
+    }
+    rt.wm_menu = Option<WmMenuState>.Some(WmMenuState { kind, menu, win, rect })
+    fx
+}
+
+/// Repaint the open menu after its model changed.
+fn wm_menu_repaint(mut rt: Runtime) needs { Backend } {
+    match rt.wm_menu.clone() {
+        .Some(st) => {
+            if st.win != 0u64 {
+                Backend.paint_bar(st.win.to_u32(), paint_menu(st.menu, st.rect))
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Close the open menu, destroying its window.
+pub fn wm_menu_close(mut rt: Runtime) -> Vec<Effect> {
+    let fx: Vec<Effect> = []
+    match rt.wm_menu.clone() {
+        .Some(st) => if st.win != 0u64 { fx.push(.KillWin(st.win.to_u32())) },
+        .None => {}
+    }
+    rt.wm_menu = Option<WmMenuState>.None
+    fx
+}
+
+/// Parse a window id out of a switcher row's action string.
+fn wm_menu_window_id(action: str) -> Option<u32> {
+    try { Option<u32>.Some(std.num.parse_u64(action)?.to_u32()) } catch { _ => Option<u32>.None }
+}
+
+/// Map a layout chooser value (`grid`, `reset-grid`, `preset-...`) onto the
+/// named action the dispatcher understands.
+pub fn layout_menu_key_action(value: str) -> KeyAction {
+    if value.starts_with("reset-") {
+        let name = value["reset-".len()..].clone()
+        named_action_args("reset_layout_to", [name])
+    } else if value.starts_with("preset-") {
+        let name = value["preset-".len()..].clone()
+        named_action_args("set_layout", [name])
+    } else {
+        named_action_args("set_layout", [value.clone()])
+    }
+}
+
+/// Turn a confirmed menu row into its action.
+fn wm_menu_dispatch(mut rt: Runtime, kind: WmMenuKind, action: str) -> Vec<Effect> {
+    match kind {
+        .WindowSwitcher | .WindowSwitcherReverse => {
+            match wm_menu_window_id(action) {
+                .Some(win) => activate_client(mut rt.state.model, win),
+                .None => [],
+            }
+        }
+        .LayoutChooser => {
+            let key = layout_menu_key_action(action)
+            execute_action(mut rt.state, key)
+        }
+        .WindowProperties => {
+            match parse_action_spec(action) {
+                .Some(key) => execute_action(mut rt.state, key),
+                .None => [],
+            }
+        }
+    }
+}
+
+/// Route one key to the open menu: navigate, confirm (dispatch and close) or
+/// cancel. Every key is consumed while a menu is open.
+pub fn wm_menu_key(mut rt: Runtime, keysym: u32) -> Vec<Effect> needs { Backend } {
+    let st = match rt.wm_menu.clone() { .Some(s) => s, .None => return [] }
+    match menu_key(st.menu.clone(), keysym) {
+        .Continue(m) => {
+            st.menu = m
+            rt.wm_menu = Option<WmMenuState>.Some(st)
+            wm_menu_repaint(mut rt)
+            []
+        }
+        .Confirm(action) => {
+            let fx = wm_menu_close(mut rt)
+            for e in wm_menu_dispatch(mut rt, st.kind.clone(), action).view_of() {
+                fx.push(e.clone())
+            }
+            fx
+        }
+        .Cancel => wm_menu_close(mut rt),
+    }
+}
+
+/// Replace helper-menu spawns in an effect list with the in-process menu.
+fn intercept_menu_spawns(mut rt: Runtime, fx: Vec<Effect>) -> Vec<Effect> needs { Backend } {
+    let out: Vec<Effect> = []
+    for e in fx.view_of() {
+        match e.clone() {
+            .Spawn { argv } => match wm_menu_kind_for_argv(argv.clone()) {
+                .Some(kind) => for o in wm_menu_open(mut rt, kind).view_of() { out.push(o.clone()) },
+                .None => out.push(e.clone()),
+            },
+            other => out.push(other.clone()),
+        }
+    }
+    out
 }
 
 /// Button press routing: bar windows first, then client title/interaction
@@ -909,11 +1157,83 @@ fn net_wm_state(mut rt: Runtime, win: u32, action: u32, first: u32, second: u32)
 // small helper kept so net_wm_state can flag a relayout
 pub fn Runtime.dirty_layout_mark(mut rt: Runtime) { rt.dirty_layout = true }
 
-/// Monitor hotplug reconciliation: diff backend outputs against the model by
-/// name; keep stable ids for surviving outputs, rehome removed monitors'
-/// clients to the selected survivor.
+fn monitor_position_fp(p: MonitorPosition) -> str {
+    match p {
+        .Absolute { x, y } => "${x},${y}",
+        .Relative { relation, output } => "${relation}:${output}",
+    }
+}
+
+fn option_size_fp(s: Option<Size>) -> str {
+    match s { .Some(v) => "${v.w}x${v.h}", .None => "-" }
+}
+
+fn option_f64_fp(v: Option<f64>) -> str {
+    match v { .Some(n) => std.text.show(n), .None => "-" }
+}
+
+fn option_str_fp(v: Option<str>) -> str {
+    match v { .Some(s) => s.clone(), .None => "-" }
+}
+
+fn option_bool_fp(v: Option<bool>) -> str {
+    match v { .Some(b) => if b { "1" } else { "0" }, .None => "-" }
+}
+
+fn option_u32_fp(v: Option<u32>) -> str {
+    match v { .Some(n) => std.text.show(n), .None => "-" }
+}
+
+/// Stable text fingerprint of the monitor configuration, used to notice a
+/// `Monitor Set` (or any other config change) without an Eq instance on the
+/// patch records.
+pub fn monitor_config_fingerprint(patches: Map<str, MonitorCfgPatch>) -> str {
+    let out = ""
+    patches.for_each { (name: str, p: MonitorCfgPatch) -> () =>
+        out.push(name.clone())
+        out.push("|")
+        out.push(option_size_fp(p.resolution))
+        out.push("|")
+        out.push(option_f64_fp(p.refresh_rate))
+        out.push("|")
+        match p.position {
+            .Some(pos) => out.push(monitor_position_fp(pos)),
+            .None => out.push("-"),
+        }
+        out.push("|")
+        out.push(option_f64_fp(p.scale))
+        out.push("|")
+        out.push(option_str_fp(p.transform))
+        out.push("|")
+        out.push(option_bool_fp(p.enable))
+        out.push("|")
+        out.push(option_bool_fp(p.vrr))
+        out.push("|")
+        out.push(if p.has_mirror_key { "1" } else { "0" })
+        out.push("|")
+        out.push(option_str_fp(p.mirror))
+        out.push("|")
+        out.push(option_str_fp(p.mirror_fit))
+        out.push("|")
+        out.push(option_u32_fp(p.tag_slots))
+        out.push(";")
+    }
+    out
+}
+
+/// Monitor hotplug reconciliation: apply the `[monitors]` policy to the
+/// outputs first (backend-side where supported), then diff the resulting
+/// outputs against the model by name.
 pub fn reconcile_outputs(mut rt: Runtime) -> Vec<Effect> needs { Backend } {
-    let outs = Backend.outputs()
+    let applied = Backend.apply_monitor_config(rt.state.config.monitors.clone())
+    let outs = if applied.is_empty() { Backend.outputs() } else { applied }
+    reconcile_monitors(mut rt, outs)
+}
+
+/// Model half of monitor reconciliation: keep stable ids for surviving
+/// outputs (updating their rects from the backend), rehome removed monitors'
+/// clients to the selected survivor.
+pub fn reconcile_monitors(mut rt: Runtime, outs: Vec<BackendOutput>) -> Vec<Effect> {
     let existing_names: Vec<str> = []
     for mon in rt.state.model.monitors.view_of() { existing_names.push(mon.name.clone()) }
     let seen: Vec<str> = []
@@ -1101,6 +1421,22 @@ pub fn run(mut rt: Runtime) needs {
             rt.ipc_server.pending_config_changed = false
             dbus_rebind(mut rt.dbus, rt.state.config.clone())
             rt.shortcut_table = shortcut_table_from_config(rt.state.config.clone())
+            // Bar policy, per-tag overrides, key grabs and tag counts follow
+            // the new config (Rust reload.rs). `exec` commands were already
+            // re-emitted by the reload command itself.
+            let exec = apply_reload_side_effects(mut rt, false)
+            apply_effects(exec)
+        }
+
+        // Monitor configuration changed (Monitor Set over IPC, reload or a
+        // direct config edit): apply the output policy and sync the model.
+        let monitor_fp = monitor_config_fingerprint(rt.state.config.monitors.clone())
+        if monitor_fp != rt.monitor_config_fp {
+            rt.monitor_config_fp = monitor_fp
+            let fx = reconcile_outputs(mut rt)
+            apply_effects(fx)
+            rt.dirty_layout = true
+            rt.dirty_bar = true
         }
 
         // Tray clicks recorded by the bar hit test run against the live bus.
@@ -1157,13 +1493,23 @@ fn monitor_hook_tick(mut rt: Runtime) -> Vec<HookRun> {
     hook_dispatch(rt.state.config.clone(), events, monitors)
 }
 
-/// Paint every bar with the runtime's current pointer hover and tray items.
+/// Paint every bar with the runtime's current pointer hover and tray items,
+/// then the open WM menu (mapped earlier in the same tick, so its contents
+/// survive the map).
 fn paint_runtime_bars(mut rt: Runtime) needs { Backend, TextMetrics } {
     let tray = rt.tray_items.clone()
     let tray_menu = rt.tray_menu.clone()
     match rt.bar_hover {
         .Some(h) => paint_bars_tray(mut rt.state, h.monitor_id, h.hover, tray, tray_menu),
         .None => paint_bars_tray(mut rt.state, 0u64, BarHover.new(.None), tray, tray_menu),
+    }
+    match rt.wm_menu.clone() {
+        .Some(st) => {
+            if st.win != 0u64 {
+                Backend.paint_bar(st.win.to_u32(), paint_menu(st.menu, st.rect))
+            }
+        }
+        .None => {}
     }
 }
 

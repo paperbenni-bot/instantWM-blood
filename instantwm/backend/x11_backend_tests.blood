@@ -918,3 +918,220 @@ test "x11 backend tiled drag reorders the tree" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Monitor configuration mapping (pure) and RandR apply (native)
+// ---------------------------------------------------------------------------
+
+fn x11_test_output_name(name: str) -> [u8; 32] {
+    let raw: [u8; 32] = [0u8; 32]
+    let bytes = std.bytes.of_str(name)
+    let i: u64 = 0
+    while i < bytes.len() && i < 32u64 {
+        raw[i] = bytes[i]
+        i += 1
+    }
+    raw
+}
+
+fn x11_test_mode(id: u32, w: u32, h: u32, refresh: u32) -> WmModeInfo {
+    WmModeInfo { id, w, h, refresh_milli: refresh }
+}
+
+test "x11 backend maps planned assignments onto CRTC requests" {
+    let outs: Vec<WmRandrOutput> = [
+        WmRandrOutput {
+            name: x11_test_output_name("DP-1"),
+            output: 11u32, crtc: 4u32, mode: 100u32,
+            x: 0i32, y: 0i32, w: 800u32, h: 600u32, rotation: 1u32,
+            connected: 1u8, active: 1u8,
+            ..WmRandrOutput.zero()
+        },
+        WmRandrOutput {
+            name: x11_test_output_name("HDMI-1"),
+            output: 12u32, crtc: 5u32, mode: 200u32,
+            x: 800i32, y: 0i32, w: 1024u32, h: 768u32, rotation: 1u32,
+            connected: 1u8, active: 1u8,
+            ..WmRandrOutput.zero()
+        },
+    ]
+    let modes: Map<str, Vec<WmModeInfo>> = Map.new()
+    modes.insert("DP-1", [
+        x11_test_mode(101u32, 1024u32, 768u32, 60000u32),
+        x11_test_mode(100u32, 800u32, 600u32, 60000u32),
+    ])
+    modes.insert("HDMI-1", [x11_test_mode(200u32, 1024u32, 768u32, 60000u32)])
+
+    let assignments: Vec<OutputAssignment> = [
+        OutputAssignment {
+            name: "DP-1".clone(),
+            rect: Rect { x: 100i32, y: 50i32, w: 1024i32, h: 768i32 },
+            enabled: true, mirror_of: Option<str>.None, scale: 1.0, transform: "90".clone(),
+        },
+        OutputAssignment {
+            name: "HDMI-1".clone(),
+            rect: Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 },
+            enabled: false, mirror_of: Option<str>.None, scale: 1.0, transform: "normal".clone(),
+        },
+    ]
+    let reqs = monitor_apply_requests(assignments, outs, modes)
+    assert reqs.len() == 2u64
+    // Enabled head: matching mode, planned position, rotated transform.
+    assert reqs[0].crtc == 4u32
+    assert reqs[0].output == 11u32
+    assert reqs[0].mode == 101u32
+    assert reqs[0].x == 100i32 && reqs[0].y == 50i32
+    assert reqs[0].w == 1024u32 && reqs[0].h == 768u32
+    assert reqs[0].rotation == 2u32
+    // Disabled head: mode 0 (SetCrtcConfig with no output).
+    assert reqs[1].crtc == 5u32
+    assert reqs[1].mode == 0u32
+}
+
+test "x11 backend mode picking prefers the current mode and the fastest match" {
+    let modes: Vec<WmModeInfo> = [
+        x11_test_mode(1u32, 800u32, 600u32, 50000u32),
+        x11_test_mode(2u32, 800u32, 600u32, 75000u32),
+        x11_test_mode(3u32, 640u32, 480u32, 60000u32),
+    ]
+    // Current mode already has the size: keep it even if slower.
+    assert pick_output_mode(modes.clone(), 800u32, 600u32, 1u32) == Option<u32>.Some(1u32)
+    // Otherwise the fastest exact-size mode wins.
+    assert pick_output_mode(modes.clone(), 800u32, 600u32, 9u32) == Option<u32>.Some(2u32)
+    // No exact size: none, so the caller keeps the current mode.
+    assert pick_output_mode(modes, 1280u32, 1024u32, 3u32).is_none()
+}
+
+test "x11 backend transform names map to RandR rotation bits" {
+    assert transform_rotation("normal".clone()) == 1u32
+    assert transform_rotation("90".clone()) == 2u32
+    assert transform_rotation("180".clone()) == 4u32
+    assert transform_rotation("270".clone()) == 8u32
+    assert transform_rotation("flipped".clone()) == 16u32
+    assert transform_rotation("flipped-90".clone()) == 18u32
+    assert transform_rotation("bogus".clone()) == 1u32
+}
+
+test "x11 backend drops duplicate CRTC claims" {
+    let outs: Vec<WmRandrOutput> = [
+        WmRandrOutput {
+            name: x11_test_output_name("A"),
+            output: 1u32, crtc: 7u32, mode: 70u32,
+            w: 800u32, h: 600u32, rotation: 1u32, connected: 1u8, active: 1u8,
+            ..WmRandrOutput.zero()
+        },
+        WmRandrOutput {
+            name: x11_test_output_name("B"),
+            output: 2u32, crtc: 7u32, mode: 70u32,
+            w: 800u32, h: 600u32, rotation: 1u32, connected: 1u8, active: 1u8,
+            ..WmRandrOutput.zero()
+        },
+    ]
+    let assignments: Vec<OutputAssignment> = [
+        OutputAssignment {
+            name: "A".clone(), rect: Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 },
+            enabled: true, mirror_of: Option<str>.None, scale: 1.0, transform: "normal".clone(),
+        },
+        OutputAssignment {
+            name: "B".clone(), rect: Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 },
+            enabled: true, mirror_of: Option<str>.None, scale: 1.0, transform: "normal".clone(),
+        },
+    ]
+    let reqs = monitor_apply_requests(assignments, outs, Map.new())
+    assert reqs.len() == 1u64
+}
+
+test "x11 backend randr apply roundtrip under Xvfb" {
+    provide { XcbHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return } // no DISPLAY: nothing to test
+        defer { XcbHost.close(h) }
+        let outs = x11_randr_outputs(h)
+        assert !outs.is_empty()
+        assert outs[0].output != RANDR_NONE
+        let modes = x11_output_modes(h, outs[0].output)
+        assert !modes.is_empty()
+
+        // Plan with no patches: every connected output is placed at its
+        // current size. Applying it must be accepted without X errors.
+        let connected = x11_backend_outputs(h)
+        let plan_modes: Map<str, Vec<(u32, u32, u32)>> = Map.new()
+        let mode_infos: Map<str, Vec<WmModeInfo>> = Map.new()
+        for o in outs.view_of() {
+            let list = x11_output_modes(h, o.output)
+            plan_modes.insert(o.name(), randr_modes_for_plan(list.clone()))
+            mode_infos.insert(o.name(), list)
+        }
+        let assignments = plan_outputs(connected, Map.new(), plan_modes)
+        let reqs = monitor_apply_requests(assignments, outs.clone(), mode_infos)
+        assert !reqs.is_empty()
+        assert XcbHost.randr_apply(h, reqs.view_of()) == reqs.len().to_i32()
+        assert XcbHost.error_count(h) == 0u32
+
+        // Toggling enable/position is only observable when the host offers a
+        // spare mode and CRTC. Xvfb has one fixed output, so the geometry
+        // assertions are skipped there but run on a real multi-mode server.
+        let o = outs[0]
+        let smaller: Option<WmModeInfo> = .None
+        for m in modes.view_of() {
+            if m.w < o.w && m.h < o.h { smaller = .Some(m.clone()) }
+        }
+        match smaller {
+            .Some(m) => {
+                let disable: Vec<WmRandrCrtc> = [WmRandrCrtc {
+                    crtc: o.crtc, output: o.output, mode: 0u32,
+                    x: 0i32, y: 0i32, w: 0u32, h: 0u32, rotation: 1u32,
+                }]
+                assert XcbHost.randr_apply(h, disable.view_of()) == 1i32
+                let shrink: Vec<WmRandrCrtc> = [WmRandrCrtc {
+                    crtc: o.crtc, output: o.output, mode: m.id,
+                    x: 0i32, y: 0i32, w: m.w, h: m.h, rotation: 1u32,
+                }]
+                assert XcbHost.randr_apply(h, shrink.view_of()) == 1i32
+                let after = x11_randr_outputs(h)
+                let same = match randr_output_by_name(after.clone(), o.name()) {
+                    .Some(n) => n.w == m.w && n.h == m.h,
+                    .None => false,
+                }
+                assert same
+                // Restore the full-size mode for the rest of the suite.
+                let restore: Vec<WmRandrCrtc> = [WmRandrCrtc {
+                    crtc: o.crtc, output: o.output, mode: o.mode,
+                    x: 0i32, y: 0i32, w: o.w, h: o.h, rotation: 1u32,
+                }]
+                let _ = XcbHost.randr_apply(h, restore.view_of())
+            }
+            .None => {}
+        }
+    }
+}
+
+test "x11 backend skips requests that would not change the server" {
+    let outs: Vec<WmRandrOutput> = [
+        WmRandrOutput {
+            name: x11_test_output_name("DP-1"),
+            output: 11u32, crtc: 4u32, mode: 100u32,
+            x: 10i32, y: 20i32, w: 800u32, h: 600u32, rotation: 1u32,
+            connected: 1u8, active: 1u8,
+            ..WmRandrOutput.zero()
+        },
+    ]
+    let same = WmRandrCrtc {
+        crtc: 4u32, output: 11u32, mode: 100u32,
+        x: 10i32, y: 20i32, w: 800u32, h: 600u32, rotation: 1u32,
+    }
+    assert requests_are_current([same.clone()], outs.clone())
+    // Moving the head or changing its mode is a real change.
+    assert !requests_are_current([WmRandrCrtc { x: 11i32, ..same.clone() }], outs.clone())
+    assert !requests_are_current([WmRandrCrtc { mode: 101u32, ..same.clone() }], outs.clone())
+    // Disabling an enabled head is a change; disabling a disabled one is not.
+    let off = WmRandrCrtc {
+        crtc: 4u32, output: 11u32, mode: 0u32,
+        x: 0i32, y: 0i32, w: 0u32, h: 0u32, rotation: 1u32,
+    }
+    assert !requests_are_current([off.clone()], outs.clone())
+    let off_out: Vec<WmRandrOutput> = [WmRandrOutput { mode: RANDR_NONE, ..outs[0] }]
+    assert requests_are_current([off], off_out)
+    // Nothing to do is current.
+    assert requests_are_current([], outs)
+}
