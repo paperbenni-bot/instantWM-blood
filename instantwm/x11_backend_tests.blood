@@ -1,0 +1,679 @@
+namespace instantwm
+
+// Tests for the X11 backend layer.
+//
+// VM-safe tests cover the pure translations (properties, atoms, events,
+// paint/cursor conversion) against hand-built `WmEvent`/property arrays, so
+// they run with `blood test --engine vm`.
+//
+// The two integration tests talk to a real X server through XcbHost. They run
+// under `xvfb-run -a -s "-screen 0 1280x800x24" blood test --release --engine
+// native`; the VM engine refuses them ("host effects require native
+// execution") and they return early when no DISPLAY is reachable.
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+test "x11 backend text property trims at NUL and capacity" {
+    let raw: [u8; 8] = [72u8, 105u8, 0u8, 88u8, 0u8, 0u8, 0u8, 0u8] // "Hi\0X"
+    assert text_at(raw, 4u32) == "Hi"
+    assert text_at(raw, 0u32) == ""
+    // A reported length larger than the buffer only reads the buffer.
+    assert text_at(raw, 100u32) == "Hi"
+    let none: [u8; 4] = [0u8; 4]
+    assert text_at(none, 4u32) == ""
+}
+
+test "x11 backend WM_CLASS splits instance and class" {
+    let raw: [u8; 24] = [0u8; 24]
+    let text = b"xterm\0XTerm\0"
+    let i: u64 = 0
+    while i < text.len() {
+        raw[i] = text[i]
+        i += 1
+    }
+    let (instance, class) = wm_class_at(raw, 12u32)
+    assert instance == "xterm"
+    assert class == "XTerm"
+    // Missing class: empty, never a trap.
+    let (i2, c2) = wm_class_at(raw, 6u32)
+    assert i2 == "xterm"
+    assert c2 == ""
+    let empty: [u8; 4] = [0u8; 4]
+    let (i3, c3) = wm_class_at(empty, 0u32)
+    assert i3 == "" && c3 == ""
+}
+
+test "x11 backend size hints parse the 18-word array" {
+    let words: [u32; 18] = [0u32; 18]
+    // PMinSize | PMaxSize | PResizeInc | PBaseSize
+    words[0] = 16u32 | 32u32 | 64u32 | 256u32
+    words[5] = 100u32 // min w
+    words[6] = 80u32 // min h
+    words[7] = 800u32 // max w
+    words[8] = 600u32 // max h
+    words[9] = 5u32 // inc w
+    words[10] = 7u32 // inc h
+    words[15] = 10u32 // base w
+    words[16] = 12u32 // base h
+    let (hints, valid) = size_hints_at(words, 18u32)
+    assert valid
+    assert hints.min_width == 100i32 && hints.min_height == 80i32
+    assert hints.max_width == 800i32 && hints.max_height == 600i32
+    assert hints.width_inc == 5i32 && hints.height_inc == 7i32
+    assert hints.base_width == 10i32 && hints.base_height == 12i32
+    // Flags gate fields: without PMinSize the words are ignored.
+    let words2: [u32; 18] = [0u32; 18]
+    words2[5] = 100u32
+    let (h2, v2) = size_hints_at(words2, 18u32)
+    assert !v2
+    assert h2.min_width == 0i32
+    // No property at all: defaults.
+    let (h3, v3) = size_hints_at(words, 0u32)
+    assert !v3
+    assert h3 == SizeHints.empty()
+}
+
+test "x11 backend WM_HINTS urgency and never-focus" {
+    let words: [u32; 9] = [0u32; 9]
+    words[0] = 1u32 | 256u32 // InputHint | UrgencyHint
+    words[1] = 0u32 // input = false
+    let (never, urgent) = wm_hints_at(words, 9u32)
+    assert never
+    assert urgent
+    // InputHint absent: input defaults to true.
+    let words2: [u32; 9] = [0u32; 9]
+    words2[0] = 256u32
+    let (never2, urgent2) = wm_hints_at(words2, 9u32)
+    assert !never2
+    assert urgent2
+    // Empty property.
+    let (never3, urgent3) = wm_hints_at(words, 0u32)
+    assert !never3 && !urgent3
+}
+
+test "x11 backend desktop hint preserves all-desktops" {
+    let words: [u32; 8] = [0u32; 8]
+    words[0] = 4294967295u32
+    assert desktop_at(words, 1u32) == Option<i64>.Some(4294967295i64)
+    words[0] = 3u32
+    assert desktop_at(words, 1u32) == Option<i64>.Some(3i64)
+    assert desktop_at(words, 0u32) == Option<i64>.None
+}
+
+test "x11 backend window type atom list" {
+    let words: [u32; 16] = [0u32; 16]
+    words[0] = 7u32
+    words[1] = 42u32
+    words[2] = 9u32
+    assert atom_list_has(words, 3u32, 42u64)
+    assert !atom_list_has(words, 3u32, 8u64)
+    // Zero atom never matches, even if the list contains 0.
+    let zeros: [u32; 16] = [0u32; 16]
+    assert !atom_list_has(zeros, 3u32, 0u64)
+    // Count beyond capacity is clamped.
+    assert !atom_list_has(words, 100u32, 99u64)
+}
+
+test "x11 backend motif decorations control the border" {
+    let words: [u32; 5] = [0u32; 5]
+    words[0] = 2u32 // MWM_HINTS_DECORATIONS
+    words[2] = 0u32 // no decorations
+    assert motif_border_at(words, 5u32, 3i32) == 0i32
+    words[2] = 2u32 // border
+    assert motif_border_at(words, 5u32, 3i32) == 3i32
+    // Flag absent: keep the fallback.
+    words[0] = 0u32
+    assert motif_border_at(words, 5u32, 3i32) == 3i32
+    // Short property: keep the fallback.
+    assert motif_border_at(words, 1u32, 5i32) == 5i32
+}
+
+test "x11 backend net wm state atom slots" {
+    let a = X11Atoms.empty()
+    a.net_wm_state_modal = 10u64
+    a.net_wm_state_max_vert = 11u64
+    a.net_wm_state_max_horz = 12u64
+    a.net_wm_state_fullscreen = 13u64
+    assert net_wm_state_slot(10u32, a) == 1u32
+    assert net_wm_state_slot(11u32, a) == 2u32
+    assert net_wm_state_slot(12u32, a) == 3u32
+    assert net_wm_state_slot(13u32, a) == 4u32
+    assert net_wm_state_slot(99u32, a) == 0u32
+    // Unbound atoms (0) never match a slot.
+    let empty = X11Atoms.empty()
+    assert net_wm_state_slot(0u32, empty) == 0u32
+}
+
+test "x11 backend button targets" {
+    let bars = BarList.empty()
+    let with_bar = BarList.push(bars, 55u32)
+    assert button_target_of(55u64, 100u32, with_bar) == ButtonTarget.Bar(55u32)
+    assert button_target_of(77u64, 100u32, with_bar) == ButtonTarget.Client(77u32)
+    assert button_target_of(100u64, 100u32, with_bar) == ButtonTarget.Root
+    // A list without that window routes to the client instead.
+    let no_bars = BarList.empty()
+    assert button_target_of(55u64, 100u32, no_bars) == ButtonTarget.Client(55u32)
+}
+
+test "x11 backend pending unmap suppression set" {
+    let p = PendingUnmaps.empty()
+    assert !PendingUnmaps.contains(p, 7u32)
+    p = PendingUnmaps.add(p, 7u32)
+    p = PendingUnmaps.add(p, 7u32) // idempotent
+    p = PendingUnmaps.add(p, 9u32)
+    assert PendingUnmaps.contains(p, 7u32)
+    assert PendingUnmaps.contains(p, 9u32)
+    assert p.count == 2u64
+    p = PendingUnmaps.remove(p, 7u32)
+    assert !PendingUnmaps.contains(p, 7u32)
+    assert PendingUnmaps.contains(p, 9u32)
+    assert p.count == 1u64
+    // Capacity is bounded, never a trap.
+    let big = PendingUnmaps.empty()
+    for i in 0u64..40u64 {
+        big = PendingUnmaps.add(big, i.to_u32() + 1u32)
+    }
+    assert big.count == 32u64
+}
+
+test "x11 backend client message decoding" {
+    let a = X11Atoms.empty()
+    a.net_wm_state = 10u64
+    a.net_wm_state_modal = 20u64
+    a.net_wm_state_max_vert = 21u64
+    a.net_wm_state_max_horz = 22u64
+    a.net_wm_state_fullscreen = 23u64
+    a.net_active_window = 11u64
+    a.net_wm_desktop = 12u64
+    a.net_current_desktop = 13u64
+    a.net_system_tray_opcode = 14u64
+
+    let state = WmEvent {
+        kind: EV_CLIENT_MESSAGE, win: 77u64, atom: 10u64,
+        data: [1i64, 21i64, 23i64, 0i64, 0i64],
+        ..WmEvent.zero()
+    }
+    assert client_message_of(state, a) == Option<ClientMsgKind>.Some(
+        ClientMsgKind.NetWmState { action: 1u32, first: 2u32, second: 4u32 },
+    )
+
+    let active = WmEvent {
+        kind: EV_CLIENT_MESSAGE, win: 77u64, atom: 11u64,
+        data: [88i64, 0i64, 0i64, 0i64, 0i64], ..WmEvent.zero()
+    }
+    assert client_message_of(active, a) == Option<ClientMsgKind>.Some(
+        ClientMsgKind.NetActiveWindow { win: 88u32 },
+    )
+
+    let desktop = WmEvent {
+        kind: EV_CLIENT_MESSAGE, win: 77u64, atom: 12u64,
+        data: [4294967295i64, 0i64, 0i64, 0i64, 0i64], ..WmEvent.zero()
+    }
+    assert client_message_of(desktop, a) == Option<ClientMsgKind>.Some(
+        ClientMsgKind.NetWmDesktop { win: 77u32, desktop: 4294967295i64 },
+    )
+
+    let current = WmEvent {
+        kind: EV_CLIENT_MESSAGE, win: 100u64, atom: 13u64,
+        data: [4i64, 0i64, 0i64, 0i64, 0i64], ..WmEvent.zero()
+    }
+    assert client_message_of(current, a) == Option<ClientMsgKind>.Some(
+        ClientMsgKind.NetCurrentDesktop { desktop: 4u32 },
+    )
+
+    let tray = WmEvent {
+        kind: EV_CLIENT_MESSAGE, win: 200u64, atom: 14u64,
+        data: [0i64, 0i64, 333i64, 0i64, 0i64], ..WmEvent.zero()
+    }
+    assert client_message_of(tray, a) == Option<ClientMsgKind>.Some(
+        ClientMsgKind.TrayRequest { win: 333u32 },
+    )
+
+    // Unknown message type: dropped.
+    let unknown = WmEvent {
+        kind: EV_CLIENT_MESSAGE, win: 77u64, atom: 999u64, ..WmEvent.zero()
+    }
+    assert client_message_of(unknown, a) == Option<ClientMsgKind>.None
+}
+
+test "x11 backend event translation" {
+    let a = X11Atoms.empty()
+    let bars = BarList.empty()
+    let root: u32 = 100u32
+
+    let key = WmEvent {
+        kind: EV_KEY_PRESS, win: 7u64, keycode: 38u8, mods: MOD_SUPER,
+        keysym: 116u32, ..WmEvent.zero()
+    }
+    match translate_wm_event(key, a, root, bars) {
+        .Some(.KeyPress { keysym, mods, code }) => {
+            assert keysym == 116u32
+            assert mods == MOD_SUPER
+            assert code == 38u8
+        }
+        _ => assert false,
+    }
+
+    let release = WmEvent { kind: EV_KEY_RELEASE, keycode: 9u8, ..WmEvent.zero() }
+    match translate_wm_event(release, a, root, bars) {
+        .Some(.KeyRelease { code }) => assert code == 9u8,
+        _ => assert false,
+    }
+
+    let motion = WmEvent {
+        kind: EV_MOTION, x: 1i32, y: 2i32, w: 120i32, h: 34i32, ..WmEvent.zero()
+    }
+    match translate_wm_event(motion, a, root, bars) {
+        // Pointer events carry root coordinates.
+        .Some(.Motion { x, y }) => { assert x == 120i32; assert y == 34i32 },
+        _ => assert false,
+    }
+
+    let press = WmEvent {
+        kind: EV_BUTTON_PRESS, win: 55u64, button: 1u8, mods: MOD_SUPER,
+        w: 11i32, h: 22i32, ..WmEvent.zero()
+    }
+    match translate_wm_event(press, a, root, BarList.push(bars, 55u32)) {
+        .Some(.ButtonPress { target, button, x, y, mods }) => {
+            assert target == ButtonTarget.Bar(55u32)
+            assert button == 1u8
+            assert x == 11i32 && y == 22i32
+            assert mods == MOD_SUPER
+        }
+        _ => assert false,
+    }
+
+    let map = WmEvent { kind: EV_MAP_REQUEST, win: 42u64, ..WmEvent.zero() }
+    match translate_wm_event(map, a, root, bars) {
+        .Some(.MapRequest { win }) => assert win == 42u32,
+        _ => assert false,
+    }
+
+    let unmap = WmEvent {
+        kind: EV_UNMAP_NOTIFY, win: 43u64, synthetic: 1u8, ..WmEvent.zero()
+    }
+    match translate_wm_event(unmap, a, root, bars) {
+        .Some(.Unmap { win, synthetic }) => { assert win == 43u32; assert synthetic },
+        _ => assert false,
+    }
+
+    let prop = WmEvent { kind: EV_PROPERTY_NOTIFY, win: 44u64, atom: 55u64, ..WmEvent.zero() }
+    match translate_wm_event(prop, a, root, bars) {
+        .Some(.Property { win, atom }) => { assert win == 44u32; assert atom == 55u32 },
+        _ => assert false,
+    }
+
+    let randr = WmEvent { kind: EV_RANDR_NOTIFY, ..WmEvent.zero() }
+    match translate_wm_event(randr, a, root, bars) {
+        .Some(.RandrChanged) => {}
+        _ => assert false,
+    }
+
+    let focus = WmEvent { kind: EV_FOCUS_IN, win: 45u64, mode: NOTIFY_GRAB, ..WmEvent.zero() }
+    match translate_wm_event(focus, a, root, bars) {
+        .Some(.FocusIn { win, mode }) => { assert win == 45u32; assert mode == NOTIFY_GRAB },
+        _ => assert false,
+    }
+
+    let mapping = WmEvent { kind: EV_MAPPING_NOTIFY, ..WmEvent.zero() }
+    match translate_wm_event(mapping, a, root, bars) {
+        .Some(.MappingNotify) => {}
+        _ => assert false,
+    }
+
+    let expose = WmEvent { kind: EV_EXPOSE, win: 46u64, ..WmEvent.zero() }
+    match translate_wm_event(expose, a, root, bars) {
+        .Some(.Expose { win }) => assert win == 46u32,
+        _ => assert false,
+    }
+
+    let raw = WmEvent { kind: EV_XI_RAW_MOTION, ..WmEvent.zero() }
+    match translate_wm_event(raw, a, root, bars) {
+        .Some(.RawMotion) => {}
+        _ => assert false,
+    }
+
+    // Kinds the Backend vocabulary has no event for are dropped.
+    let notify = WmEvent { kind: EV_MAP_NOTIFY, win: 46u64, ..WmEvent.zero() }
+    match translate_wm_event(notify, a, root, bars) {
+        .None => {},
+        .Some(_) => assert false,
+    }
+}
+
+test "x11 backend paint and cursor conversion" {
+    let c = PaintColor { r: 0x12u8, g: 0x34u8, b: 0x56u8, a: 0xFFu8 }
+    assert color_pixel(c) == 0x123456u32
+    let clear = PaintColor { r: 1u8, g: 2u8, b: 3u8, a: 0x00u8 }
+    assert color_pixel(clear) == 0x010203u32
+
+    assert cursor_x11_shape(CURSOR_LEFT_PTR) == 68u32
+    assert cursor_x11_shape(CURSOR_CROSSHAIR) == 34u32
+    assert cursor_x11_shape(CURSOR_FLEUR) == 52u32
+    assert cursor_x11_shape(CURSOR_HAND1) == 60u32
+    assert cursor_x11_shape(CURSOR_SB_V) == 116u32
+    assert cursor_x11_shape(CURSOR_SB_H) == 108u32
+    // Unknown shapes fall back to the left pointer.
+    assert cursor_x11_shape(999u32) == 68u32
+}
+
+// ---------------------------------------------------------------------------
+// Native integration (Xvfb)
+// ---------------------------------------------------------------------------
+
+/// Drain every queued backend event once, up to a bound. Returns the number of
+/// events consumed.
+fn drain_backend(max: u64) -> u64 needs { Backend } {
+    let n: u64 = 0
+    loop {
+        match Backend.next_event() {
+            .Some(_) => { n += 1 },
+            .None => break,
+        }
+        if n >= max { break }
+    }
+    n
+}
+
+test "x11 backend native host roundtrip" {
+    provide { XcbHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return } // no DISPLAY: nothing to test
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        assert XcbHost.screen(h, mut scr) == 1
+        assert scr.root != 0u32
+        assert XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK) == 1
+
+        provide { X11Backend(h) } {
+            assert Backend.fd() == XcbHost.fd(h)
+            let screen = Backend.screen_rect()
+            assert screen.w == scr.width && screen.h == scr.height
+            assert Backend.outputs().len() >= 1u64
+
+            let win = Backend.create_bar(1u64, Rect { x: 40i32, y: 30i32, w: 200i32, h: 24i32 })
+            assert win != 0u32
+            Backend.apply(.MapWin(win))
+            Backend.flush()
+
+            // A round trip orders the queue: after the geometry reply the map
+            // (and its Expose) must be on the wire.
+            let exposed = false
+            let tries: u64 = 0
+            while tries < 8u64 && !exposed {
+                let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+                let _ = XcbHost.get_geometry(win.to_u64(), mut g)
+                let guard: u64 = 0
+                loop {
+                    match Backend.next_event() {
+                        .Some(ev) => match ev {
+                            .Expose { win: w } => { if w == win { exposed = true } },
+                            _ => {}
+                        },
+                        .None => break,
+                    }
+                    guard += 1
+                    if guard > 256u64 { break }
+                }
+                tries += 1
+            }
+            assert exposed
+
+            // Configure goes through the effect service and lands on the wire.
+            let rect = Rect { x: 10i32, y: 20i32, w: 220i32, h: 30i32 }
+            Backend.apply(.Configure { win, rect })
+            let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            assert XcbHost.get_geometry(win.to_u64(), mut g) == 1
+            assert g.x == 10i32 && g.y == 20i32
+            assert g.w == 220i32 && g.h == 30i32
+
+            // SetBorder keeps the geometry and changes only the border.
+            Backend.apply(.SetBorder { win, width: 2i32 })
+            assert XcbHost.get_geometry(win.to_u64(), mut g) == 1
+            assert g.border == 2i32
+            assert g.w == 220i32
+            Backend.apply(.SetBorder { win, width: 0i32 })
+            assert XcbHost.get_geometry(win.to_u64(), mut g) == 1
+            assert g.border == 0i32
+
+            // Painting: font loading may fail on a bare host, but drawing a
+            // rect + present must not raise X errors.
+            let _ = XcbHost.fonts_load(b"DejaVu Sans Mono", 120i32, b"DejaVu Sans", 120i32)
+            let list = PaintList.new(220i32, 30i32)
+            list.items.push(.Rect {
+                x: 0i32, y: 0i32, w: 220i32, h: 30i32,
+                color: PaintColor { r: 0x20u8, g: 0x30u8, b: 0x40u8, a: 0xFFu8 },
+            })
+            list.items.push(.Text {
+                x: 4i32, y: 18i32, text: "x11",
+                color: PaintColor { r: 0xEEu8, g: 0xEEu8, b: 0xEEu8, a: 0xFFu8 },
+                bg: Option<PaintColor>.None, role: .Text, clip_w: 100i32,
+            })
+            let rgba: Vec<u8> = []
+            for i in 0u64..16u64 {
+                rgba.push(if i % 4u64 == 3u64 { 128u8 } else { 200u8 })
+            }
+            list.items.push(.Blit { x: 2i32, y: 2i32, w: 2i32, h: 2i32, rgba })
+            Backend.paint_bar(win, list)
+            assert XcbHost.error_count(h) == 0u32
+
+            // Pointer / cursor / numlock.
+            match Backend.pointer_location() {
+                .Some(_) => {},
+                .None => assert false,
+            }
+            Backend.set_cursor(CURSOR_LEFT_PTR)
+            Backend.set_cursor(CURSOR_FLEUR)
+            let _ = Backend.numlock_mask()
+
+            // Passive grabs: install one binding for a keycode that exists,
+            // then release it again.
+            let keymap: [u32; 2048] = [0u32; 2048]
+            let meta = XcbHost.get_keymap(mut keymap)
+            assert meta != 0u32
+            if keymap[0] != 0u32 {
+                let binds: Vec<Keybind> = []
+                binds.push(Keybind {
+                    mods: MOD_SUPER, keysym: keymap[0],
+                    action: KeyAction.None, origin: BindingOrigin.CompiledDefault,
+                })
+                Backend.grab_bindings(binds, [])
+                Backend.grab_bindings([], [])
+            }
+            assert XcbHost.error_count(h) == 0u32
+
+            // Interactive drag: begin grabs the pointer, then a warp generates
+            // motion that the layer turns into a window move. Motion delivery is
+            // asynchronous (the server compresses pointer motion), so retry with
+            // bounded round trips until the window moved.
+            let start: WmPoint = WmPoint { x: 0i32, y: 0i32 }
+            assert XcbHost.query_pointer(mut start) == 1
+            let tx = if start.x > scr.width / 2i32 { start.x - 40i32 } else { start.x + 40i32 }
+            let ty = if start.y > scr.height / 2i32 { start.y - 40i32 } else { start.y + 40i32 }
+            let before: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            assert XcbHost.get_geometry(win.to_u64(), mut before) == 1
+            Backend.begin_interactive(win, false)
+            let _ = XcbHost.warp_pointer(tx, ty)
+            let after: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            let moved = false
+            let attempts: u64 = 0
+            while attempts < 32u64 && !moved {
+                let _ = XcbHost.get_geometry(win.to_u64(), mut after)
+                let _ = drain_backend(64u64)
+                let _ = XcbHost.get_geometry(win.to_u64(), mut after)
+                if after.x != before.x || after.y != before.y { moved = true }
+                attempts += 1
+            }
+            assert moved
+            assert after.x == before.x + (tx - start.x)
+            assert after.y == before.y + (ty - start.y)
+            let _ = XcbHost.ungrab_pointer()
+
+            // An unmap the WM itself requested is swallowed: the runtime must
+            // not unmanage a client just because it hid it.
+            Backend.apply(.UnmapWin(win))
+            Backend.flush()
+            let self_seen = false
+            let tries2: u64 = 0
+            while tries2 < 8u64 && !self_seen {
+                let g2: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+                let _ = XcbHost.get_geometry(win.to_u64(), mut g2)
+                let guard: u64 = 0
+                loop {
+                    match Backend.next_event() {
+                        .Some(ev) => match ev {
+                            .Unmap { win: w, .. } => { if w == win { self_seen = true } },
+                            _ => {}
+                        },
+                        .None => break,
+                    }
+                    guard += 1
+                    if guard > 256u64 { break }
+                }
+                tries2 += 1
+            }
+            assert !self_seen
+
+            // A real (application) unmap is still reported after re-mapping.
+            Backend.apply(.MapWin(win))
+            Backend.flush()
+            let g3: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            let _ = XcbHost.get_geometry(win.to_u64(), mut g3)
+            let _ = drain_backend(64u64)
+            let _ = XcbHost.unmap(win.to_u64())
+            let seen_unmap = false
+            let tries3: u64 = 0
+            while tries3 < 8u64 && !seen_unmap {
+                let g4: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+                let _ = XcbHost.get_geometry(win.to_u64(), mut g4)
+                let guard: u64 = 0
+                loop {
+                    match Backend.next_event() {
+                        .Some(ev) => match ev {
+                            .Unmap { win: w, synthetic } => {
+                                if w == win && !synthetic { seen_unmap = true }
+                            },
+                            _ => {}
+                        },
+                        .None => break,
+                    }
+                    guard += 1
+                    if guard > 256u64 { break }
+                }
+                tries3 += 1
+            }
+            assert seen_unmap
+        }
+    }
+}
+
+/// Best-effort SIGTERM for the spawned test client.
+fn kill_test_child(pid: u64) needs { std.sys.Process } {
+    let _ = try { std.sys.Process.kill(pid, 15i32)? } catch { std.os.Errno { .. } => () }
+}
+
+test "x11 backend adopts a mapped client" {
+    provide { XcbHost, std.sys.Host } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+
+        provide { X11Backend(h) } {
+            let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+            let model = Model.new()
+            let outs = Backend.outputs()
+            let num: i32 = 0
+            for o in outs.view_of() {
+                let tags = tag_template(cfg.tags.clone())
+                model.monitors.push(Monitor.new(num.to_u64() + 1u64, num, o.name.clone(), o.rect, tags))
+                num += 1
+            }
+            if model.monitors.is_empty() { return }
+            model.selected_mon = model.monitors[0].id
+            model.next_mon_id = num.to_u64() + 1u64
+            let state = CoreState.new(move model, move cfg)
+            let rt = Runtime.new(move state)
+            rt.numlock = Backend.numlock_mask()
+
+            // A real client: xmessage maps a normal (non-override-redirect)
+            // window, which the root subscription turns into a MapRequest.
+            let cmd = std.sys.command("xmessage")
+            std.sys.arg(mut cmd, "-geometry")
+            std.sys.arg(mut cmd, "80x40+11+13")
+            std.sys.arg(mut cmd, "blood")
+            let opts = std.sys.SpawnOptions.piped()
+            let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return }
+            let pid = match std.sys.IoChild.detach(move child) {
+                .Ok(p) => p,
+                .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                    std.sys.IoChild.abort(move leaked)
+                    0u32
+                },
+            }
+            defer { kill_test_child(pid.to_u64()) }
+
+            // Bounded wait: sleep, then drain every queued event through the
+            // runtime, remembering the Configure the layout asked for, until a
+            // client is adopted.
+            let rounds: u64 = 0
+            let configured: Rect = Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+            let saw_configure = false
+            while rounds < 400u64 && Model.client_count(rt.state.model) == 0u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                let guard: u64 = 0
+                loop {
+                    match Backend.next_event() {
+                        .Some(ev) => {
+                            let fx = handle_event(mut rt, ev)
+                            for e in fx.view_of() {
+                                match e.clone() {
+                                    .Configure { win: w, rect } => if w != 0u32 {
+                                        configured = rect
+                                        saw_configure = true
+                                    },
+                                    _ => {}
+                                }
+                            }
+                            apply_effects(fx)
+                        }
+                        .None => break,
+                    }
+                    guard += 1
+                    if guard > 512u64 { break }
+                }
+                rounds += 1
+            }
+            assert Model.client_count(rt.state.model) > 0u64
+
+            // The adopted client was configured to its layout slot: the
+            // server geometry is exactly the rect of the Configure effect.
+            let win: u32 = 0
+            for mon in rt.state.model.monitors.view_of() {
+                for c in mon.clients.view_of() {
+                    if win == 0u32 { win = c.win }
+                }
+            }
+            assert win != 0u32
+            assert saw_configure
+            let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            assert XcbHost.get_geometry(win.to_u64(), mut g) == 1
+            assert g.x == configured.x && g.y == configured.y
+            assert g.w == configured.w && g.h == configured.h
+            // The slot is inside the monitor it was laid out on.
+            assert configured.w > 0i32 && configured.h > 0i32
+
+            // Clean up the client through the runtime's unmanage path, unmap
+            // it, and leave the spawned process to the deferred SIGTERM.
+            let fx2 = unmanage_client(mut rt.state, win)
+            apply_effects(fx2)
+            assert Model.client_count(rt.state.model) == 0u64
+            Backend.apply(.UnmapWin(win))
+            Backend.flush()
+        }
+    }
+}

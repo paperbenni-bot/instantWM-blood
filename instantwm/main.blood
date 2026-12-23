@@ -33,8 +33,114 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let wayland = std.sys.Env.var("WAYLAND_DISPLAY")
     let x_display = std.sys.Env.var("DISPLAY")
     let backend = resolve_backend(cli.backend.clone(), wayland, x_display)
-    let _ = std.sys.Stdio.eprintln("instantwm: backend ${backend} is wired by the host layer\n")
-    // The backend host is provided by x11.blood (X11) or the Wayland host.
-    // Until a host is linked in, exit cleanly.
-    0
+    match backend {
+        "x11" => provide { XcbHost } { x11_session() },
+        "nested" => {
+            let _ = std.sys.Stdio.eprintln(
+                "instantwm: the Wayland nested backend is not implemented yet\n",
+            )
+            1
+        }
+        "drm" => {
+            let _ = std.sys.Stdio.eprintln(
+                "instantwm: the Wayland DRM backend is not implemented yet\n",
+            )
+            1
+        }
+        _ => {
+            let _ = std.sys.Stdio.eprintln("instantwm: unknown backend '${backend}'\n")
+            1
+        }
+    }
+}
+
+/// Open the X connection, run the WM, and always close it again. XcbHost is
+/// provided by the `main` root around this call.
+fn x11_session() -> u8 needs { XcbHost, std.sys.Host } {
+    let display = std.sys.Env.var("DISPLAY")
+    let handle: u64 = match display {
+        .Some(d) => XcbHost.open(d),
+        .None => XcbHost.open(b""),
+    }
+    if handle == 0u64 {
+        let _ = std.sys.Stdio.eprintln("instantwm: cannot open the X display\n")
+        1u8
+    } else {
+        let code = run_x11(handle)
+        XcbHost.close(handle)
+        code
+    }
+}
+
+/// Read the user config file, or "" (defaults) when unset/unreadable.
+fn load_config_text() -> str needs { std.sys.Host } {
+    let path = config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
+    match path {
+        .Some(p) => {
+            try { std.sys.Fs.read_text(p)? } catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
+        }
+        .None => "",
+    }
+}
+
+/// The X11 session proper: root subscriptions, config, monitor model, event
+/// loop. `handle` is an open XcbHost connection owned by the caller.
+fn run_x11(handle: u64) -> u8 needs { XcbHost, std.sys.Host } {
+    let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+    if XcbHost.screen(handle, mut scr) != 1 { return 1 }
+
+    // Become the window manager: SubstructureRedirect is what turns mapped
+    // client windows into MapRequests. It fails with BadAccess when another
+    // window manager already owns the display.
+    if XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK) != 1 {
+        let _ = std.sys.Stdio.eprintln(
+            "instantwm: cannot become the window manager (is another WM running?)\n",
+        )
+        return 1
+    }
+
+    let loaded = parse_config(
+        load_config_text(),
+        std.sys.Env.var("XKB_DEFAULT_LAYOUT"),
+        std.sys.Env.var("XKB_DEFAULT_VARIANT"),
+    )
+    let cfg = loaded.config
+    for err in loaded.errors.view_of() {
+        let _ = std.sys.Stdio.eprintln("instantwm: config: ${err}\n")
+    }
+
+    // Fonts for bar drawing; sizes are tenths of a pixel.
+    let _ = XcbHost.fonts_load(
+        cfg.fonts.text_family,
+        (cfg.fonts.text_size * 10.0).to_i32(),
+        cfg.fonts.icon_family,
+        (cfg.fonts.icon_size * 10.0).to_i32(),
+    )
+
+    provide { X11Backend(handle) } {
+        let outs = Backend.outputs()
+        let model = Model.new()
+        let num: i32 = 0
+        for o in outs.view_of() {
+            let tags = tag_template(cfg.tags.clone())
+            model.monitors.push(Monitor.new(num.to_u64() + 1u64, num, o.name.clone(), o.rect, tags))
+            num += 1
+        }
+        if !model.monitors.is_empty() { model.selected_mon = model.monitors[0].id }
+        model.next_mon_id = num.to_u64() + 1u64
+
+        // Passive key grabs for the default binding set, and the pointer.
+        let binds = passive_bindings(cfg.clone(), Option<u32>.None, ActiveMode.Default)
+        Backend.grab_bindings(binds, [])
+        Backend.set_cursor(CURSOR_LEFT_PTR)
+
+        let state = CoreState.new(move model, move cfg)
+        let rt = Runtime.new(move state)
+        rt.numlock = Backend.numlock_mask()
+        let _ = try { run(mut rt)? } catch { std.sys.IoError { .. } => () }
+    }
+    0u8
 }

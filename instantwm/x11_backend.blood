@@ -1,0 +1,969 @@
+namespace instantwm
+
+// X11 implementation of the backend-neutral `Backend` effect service.
+//
+// Everything X11-specific goes through the `XcbHost` extern service declared
+// in x11.blood; this layer is the only place that translates between the flat
+// X event record and `BackendEvent`, and between `Effect` and X requests.
+//
+// Layer state:
+// - `atoms`: interned atom ids for every property the backend reads or writes.
+//   Interned once when the layer is provided (the C side also caches them).
+// - `bars`: the bar windows this layer created, so a button press on one is
+//   routed to `ButtonTarget.Bar` instead of `Client`.
+// - `grabs`: the passive key/button grabs currently installed, so a later
+//   `grab_bindings` can release exactly the previous set before installing the
+//   new one.
+// - `drag`: WM-driven pointer move/resize state (set by `begin_interactive`,
+//   advanced by the Motion events the active grab delivers).
+//
+// State that must change from inside an op is held in `std.cell.Cell`
+// (interior mutability for a non-shareable service layer - a captured layer
+// `let` is an immutable borrow).
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Root window event mask a window manager needs: SubstructureRedirect (the
+/// only way to receive MapRequest/ConfigureRequest), SubstructureNotify,
+/// StructureNotify, PropertyChange, FocusChange, key/button/enter/leave and
+/// the core pointer-motion fallback.
+pub const ROOT_EVENT_MASK: u32 = 0x00000001u32 // KeyPress
+    | 0x00000002u32 // KeyRelease
+    | 0x00000004u32 // ButtonPress
+    | 0x00000010u32 // EnterWindow
+    | 0x00000020u32 // LeaveWindow
+    | 0x00000040u32 // PointerMotion (fallback when XI2 raw motion is absent)
+    | 0x00020000u32 // StructureNotify
+    | 0x00080000u32 // SubstructureNotify
+    | 0x00100000u32 // SubstructureRedirect
+    | 0x00200000u32 // FocusChange
+    | 0x00400000u32 // PropertyChange
+
+/// Event mask selected on managed client windows: lifecycle, properties and
+/// focus changes the WM has to observe.
+pub const CLIENT_EVENT_MASK: u32 = 0x00020000u32 // StructureNotify
+    | 0x00200000u32 // FocusChange
+    | 0x00400000u32 // PropertyChange
+
+/// The X atom type `ATOM` (predefined atom 4), used for atom-list properties.
+pub const XA_ATOM: u64 = 4u64
+
+/// Pixel used for bar backgrounds: the status background of the default
+/// theme (catppuccin-mocha `#1e1e2e`). The `Backend` interface does not carry
+/// the color scheme yet, so the layer cannot see the effective config.
+pub const BAR_BG_PIXEL: u32 = 0x1E1E2Eu32
+
+/// Pixel used for window borders: the focused tile accent of the default
+/// theme (catppuccin-mocha primary `#89b4fa`).
+pub const BORDER_PIXEL: u32 = 0x89B4FAu32
+
+// ---------------------------------------------------------------------------
+// Atom table
+// ---------------------------------------------------------------------------
+
+/// Every atom the X11 backend compares against or writes.
+@derive(Copy)
+pub struct X11Atoms {
+    pub wm_class: u64,
+    pub wm_name: u64,
+    pub net_wm_name: u64,
+    pub utf8_string: u64,
+    pub wm_protocols: u64,
+    pub wm_delete: u64,
+    pub wm_hints: u64,
+    pub wm_normal_hints: u64,
+    pub wm_transient_for: u64,
+    pub wm_state: u64,
+    pub net_wm_pid: u64,
+    pub net_startup_id: u64,
+    pub net_wm_window_type: u64,
+    pub net_wm_window_type_dialog: u64,
+    pub net_wm_desktop: u64,
+    pub net_wm_state: u64,
+    pub net_wm_state_modal: u64,
+    pub net_wm_state_max_vert: u64,
+    pub net_wm_state_max_horz: u64,
+    pub net_wm_state_fullscreen: u64,
+    pub net_active_window: u64,
+    pub net_current_desktop: u64,
+    pub net_system_tray_opcode: u64,
+    pub motif_wm_hints: u64,
+}
+
+pub fn X11Atoms.empty() -> X11Atoms {
+    X11Atoms {
+        wm_class: 0u64, wm_name: 0u64, net_wm_name: 0u64, utf8_string: 0u64,
+        wm_protocols: 0u64, wm_delete: 0u64, wm_hints: 0u64, wm_normal_hints: 0u64,
+        wm_transient_for: 0u64, wm_state: 0u64, net_wm_pid: 0u64, net_startup_id: 0u64,
+        net_wm_window_type: 0u64, net_wm_window_type_dialog: 0u64,
+        net_wm_desktop: 0u64, net_wm_state: 0u64, net_wm_state_modal: 0u64,
+        net_wm_state_max_vert: 0u64, net_wm_state_max_horz: 0u64,
+        net_wm_state_fullscreen: 0u64, net_active_window: 0u64,
+        net_current_desktop: 0u64, net_system_tray_opcode: 0u64,
+        motif_wm_hints: 0u64,
+    }
+}
+
+/// Intern every atom the backend uses. Called once when the layer is provided.
+pub fn X11Atoms.new(handle: u64) -> X11Atoms needs { XcbHost } {
+    let a = X11Atoms.empty()
+    a.wm_class = XcbHost.intern_atom(handle, b"WM_CLASS")
+    a.wm_name = XcbHost.intern_atom(handle, b"WM_NAME")
+    a.net_wm_name = XcbHost.intern_atom(handle, b"_NET_WM_NAME")
+    a.utf8_string = XcbHost.intern_atom(handle, b"UTF8_STRING")
+    a.wm_protocols = XcbHost.intern_atom(handle, b"WM_PROTOCOLS")
+    a.wm_delete = XcbHost.intern_atom(handle, b"WM_DELETE_WINDOW")
+    a.wm_hints = XcbHost.intern_atom(handle, b"WM_HINTS")
+    a.wm_normal_hints = XcbHost.intern_atom(handle, b"WM_NORMAL_HINTS")
+    a.wm_transient_for = XcbHost.intern_atom(handle, b"WM_TRANSIENT_FOR")
+    a.wm_state = XcbHost.intern_atom(handle, b"WM_STATE")
+    a.net_wm_pid = XcbHost.intern_atom(handle, b"_NET_WM_PID")
+    a.net_startup_id = XcbHost.intern_atom(handle, b"_NET_STARTUP_ID")
+    a.net_wm_window_type = XcbHost.intern_atom(handle, b"_NET_WM_WINDOW_TYPE")
+    a.net_wm_window_type_dialog = XcbHost.intern_atom(handle, b"_NET_WM_WINDOW_TYPE_DIALOG")
+    a.net_wm_desktop = XcbHost.intern_atom(handle, b"_NET_WM_DESKTOP")
+    a.net_wm_state = XcbHost.intern_atom(handle, b"_NET_WM_STATE")
+    a.net_wm_state_modal = XcbHost.intern_atom(handle, b"_NET_WM_STATE_MODAL")
+    a.net_wm_state_max_vert = XcbHost.intern_atom(handle, b"_NET_WM_STATE_MAXIMIZED_VERT")
+    a.net_wm_state_max_horz = XcbHost.intern_atom(handle, b"_NET_WM_STATE_MAXIMIZED_HORZ")
+    a.net_wm_state_fullscreen = XcbHost.intern_atom(handle, b"_NET_WM_STATE_FULLSCREEN")
+    a.net_active_window = XcbHost.intern_atom(handle, b"_NET_ACTIVE_WINDOW")
+    a.net_current_desktop = XcbHost.intern_atom(handle, b"_NET_CURRENT_DESKTOP")
+    a.net_system_tray_opcode = XcbHost.intern_atom(handle, b"_NET_SYSTEM_TRAY_OPCODE")
+    a.motif_wm_hints = XcbHost.intern_atom(handle, b"_MOTIF_WM_HINTS")
+    a
+}
+
+// ---------------------------------------------------------------------------
+// Small state records
+// ---------------------------------------------------------------------------
+
+/// Bar windows created by this layer (fixed capacity: one per monitor).
+@derive(Copy)
+pub struct BarList {
+    pub wins: [u32; 16],
+    pub count: u64,
+}
+
+pub fn BarList.empty() -> BarList { BarList { wins: [0u32; 16], count: 0u64 } }
+
+pub fn BarList.contains(bars: BarList, win: u32) -> bool {
+    let i: u64 = 0
+    while i < bars.count && i < 16u64 {
+        if bars.wins[i] == win { return true }
+        i += 1
+    }
+    false
+}
+
+/// Copy `bars` with `win` appended (no-op at capacity). Takes a read borrow so
+/// callers keep their list.
+pub fn BarList.push(bars: BarList, win: u32) -> BarList {
+    let out = bars
+    if out.count < 16u64 {
+        out.wins[out.count] = win
+        out.count += 1
+    }
+    out
+}
+
+/// Passive grabs installed by the last `grab_bindings`.
+///
+/// Keys are packed `mods << 8 | keycode`; buttons `window << 32 | mods << 8 |
+/// button`. Fixed capacity keeps the state `Copy` so it can live in a
+/// `std.cell.Cell`.
+@derive(Copy)
+pub struct GrabState {
+    pub keys: [u64; 1024],
+    pub key_count: u64,
+    pub buttons: [u64; 64],
+    pub button_count: u64,
+}
+
+pub fn GrabState.empty() -> GrabState {
+    GrabState { keys: [0u64; 1024], key_count: 0u64, buttons: [0u64; 64], button_count: 0u64 }
+}
+
+pub fn pack_key(mods: u16, code: u8) -> u64 { mods.to_u64() << 8 | code.to_u64() }
+pub fn unpack_key_mods(packed: u64) -> u16 { (packed >> 8).to_u16() }
+pub fn unpack_key_code(packed: u64) -> u8 { (packed & 0xFFu64).to_u8() }
+
+pub fn pack_button(win: u64, mods: u16, button: u8) -> u64 {
+    (win << 32) | (mods.to_u64() << 8) | button.to_u64()
+}
+pub fn unpack_button_win(packed: u64) -> u64 { packed >> 32 }
+pub fn unpack_button_mods(packed: u64) -> u16 { ((packed >> 8) & 0xFFFFu64).to_u16() }
+pub fn unpack_button_button(packed: u64) -> u8 { (packed & 0xFFu64).to_u8() }
+
+/// WM-driven pointer drag. `last_*` are root coordinates of the previous
+/// motion event so each Motion advances the window by the pointer delta.
+@derive(Copy)
+pub struct DragState {
+    pub active: bool,
+    pub resize: bool,
+    pub win: u32,
+    pub last_x: i32,
+    pub last_y: i32,
+}
+
+pub fn DragState.empty() -> DragState {
+    DragState { active: false, resize: false, win: 0u32, last_x: 0i32, last_y: 0i32 }
+}
+
+/// Windows this WM unmapped itself. X delivers an UnmapNotify both to the
+/// window (StructureNotify) and to the root (SubstructureNotify) for every
+/// unmap, including ours; `runtime.blood` unmanages a client on any
+/// non-synthetic Unmap, so the backend must swallow the notifications its own
+/// `UnmapWin` caused (the Rust backend does the same by temporarily
+/// suppressing its event masks around `unmap_window`).
+///
+/// An entry lives until the window is mapped again, covering both duplicate
+/// notifications.
+@derive(Copy)
+pub struct PendingUnmaps {
+    pub wins: [u32; 32],
+    pub count: u64,
+}
+
+pub fn PendingUnmaps.empty() -> PendingUnmaps {
+    PendingUnmaps { wins: [0u32; 32], count: 0u64 }
+}
+
+pub fn PendingUnmaps.contains(p: PendingUnmaps, win: u32) -> bool {
+    let i: u64 = 0
+    while i < p.count && i < 32u64 {
+        if p.wins[i] == win { return true }
+        i += 1
+    }
+    false
+}
+
+/// Copy `p` with `win` recorded (idempotent, no-op at capacity).
+pub fn PendingUnmaps.add(p: PendingUnmaps, win: u32) -> PendingUnmaps {
+    let out = p
+    if PendingUnmaps.contains(out, win) { return out }
+    if out.count < 32u64 {
+        out.wins[out.count] = win
+        out.count += 1
+    }
+    out
+}
+
+/// Copy `p` without `win` (the window is mapped again).
+pub fn PendingUnmaps.remove(p: PendingUnmaps, win: u32) -> PendingUnmaps {
+    let out = PendingUnmaps.empty()
+    let i: u64 = 0
+    while i < p.count && i < 32u64 {
+        if p.wins[i] != win {
+            out.wins[out.count] = p.wins[i]
+            out.count += 1
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Property decoding (pure: unit-testable without an X server)
+// ---------------------------------------------------------------------------
+
+/// Clamp a reported property element count to the capacity of the buffer the
+/// C shim filled.
+fn prop_len(total: u32, cap: u64) -> u64 {
+    let n = total.to_u64()
+    if n > cap { cap } else { n }
+}
+
+/// A UTF-8 property value: bytes up to the reported length and the first NUL.
+pub fn text_at(raw: [u8], total: u32) -> str {
+    let n = prop_len(total, raw.len())
+    let end: u64 = 0
+    while end < n && raw[end] != 0u8 { end += 1 }
+    if end == 0u64 { return "" }
+    std.text.from_utf8_lossy(raw[0..end])
+}
+
+/// `WM_CLASS`: NUL-separated `instance` then `class` (ICCCM 4.1.2.5).
+/// Returns `(instance, class)`; missing parts are empty strings.
+pub fn wm_class_at(raw: [u8], total: u32) -> (str, str) {
+    let n = prop_len(total, raw.len())
+    let instance = ""
+    let class = ""
+    let part: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        let at_end = i == n
+        if at_end || raw[i] == 0u8 {
+            if i > start {
+                let piece = std.text.from_utf8_lossy(raw[start..i])
+                if part == 0u64 { instance = piece } else if part == 1u64 { class = piece }
+                part += 1
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    (instance, class)
+}
+
+/// `WM_NORMAL_HINTS` flags (ICCCM 4.1.2.3).
+pub const HINT_US_POSITION: u32 = 1u32
+pub const HINT_US_SIZE: u32 = 2u32
+pub const HINT_P_POSITION: u32 = 4u32
+pub const HINT_P_SIZE: u32 = 8u32
+pub const HINT_P_MIN_SIZE: u32 = 16u32
+pub const HINT_P_MAX_SIZE: u32 = 32u32
+pub const HINT_P_RESIZE_INC: u32 = 64u32
+pub const HINT_P_ASPECT: u32 = 128u32
+pub const HINT_P_BASE_SIZE: u32 = 256u32
+pub const HINT_P_WIN_GRAVITY: u32 = 512u32
+
+/// The 18-word `WM_NORMAL_HINTS` array: flags, x, y, width, height, min_w,
+/// min_h, max_w, max_h, inc_w, inc_h, min_aspect_x/y, max_aspect_x/y, base_w,
+/// base_h, gravity. Fields are only taken when their flag is set.
+pub fn size_hints_at(words: [u32; 18], total: u32) -> (SizeHints, bool) {
+    let hints = SizeHints.empty()
+    let count = prop_len(total, 18u64)
+    if count == 0u64 { return (hints, false) }
+    let flags = words[0]
+    if count > 6u64 && flags & HINT_P_MIN_SIZE != 0u32 {
+        hints.min_width = words[5].to_i32()
+        hints.min_height = words[6].to_i32()
+    }
+    if count > 8u64 && flags & HINT_P_MAX_SIZE != 0u32 {
+        hints.max_width = words[7].to_i32()
+        hints.max_height = words[8].to_i32()
+    }
+    if count > 10u64 && flags & HINT_P_RESIZE_INC != 0u32 {
+        hints.width_inc = words[9].to_i32()
+        hints.height_inc = words[10].to_i32()
+    }
+    if count > 16u64 && flags & HINT_P_BASE_SIZE != 0u32 {
+        hints.base_width = words[15].to_i32()
+        hints.base_height = words[16].to_i32()
+    }
+    let size_flags = HINT_P_MIN_SIZE | HINT_P_MAX_SIZE | HINT_P_RESIZE_INC | HINT_P_BASE_SIZE
+    (hints, flags & size_flags != 0u32)
+}
+
+/// `WM_HINTS` (ICCCM 4.1.2.4): flags, input, initial_state, icon_pixmap,
+/// icon_window, icon_x, icon_y, icon_mask, window_group.
+/// Returns `(never_focus, urgent)`:
+/// - never_focus when InputHint is set and input is 0,
+/// - urgent when the UrgencyHint bit (1 << 8) is set.
+pub fn wm_hints_at(words: [u32; 9], total: u32) -> (bool, bool) {
+    let count = prop_len(total, 9u64)
+    if count == 0u64 { return (false, false) }
+    let flags = words[0]
+    let input = if count > 1u64 { words[1] } else { 1u32 }
+    let never_focus = flags & 1u32 != 0u32 && input == 0u32
+    let urgent = flags & 256u32 != 0u32
+    (never_focus, urgent)
+}
+
+/// `_NET_WM_DESKTOP`: the first word as a signed value. `0xFFFFFFFF`
+/// ("all desktops") is preserved as `4294967295` for the sticky path.
+pub fn desktop_at(words: [u32; 8], total: u32) -> Option<i64> {
+    if prop_len(total, 8u64) == 0u64 { return Option<i64>.None }
+    Option<i64>.Some(words[0].to_i64())
+}
+
+/// Whether an ATOM-list property contains `atom` (0 never matches).
+pub fn atom_list_has(words: [u32; 16], total: u32, atom: u64) -> bool {
+    if atom == 0u64 { return false }
+    let n = prop_len(total, 16u64)
+    let i: u64 = 0
+    while i < n {
+        if words[i].to_u64() == atom { return true }
+        i += 1
+    }
+    false
+}
+
+/// `_MOTIF_WM_HINTS` decoration field: returns `0` when the hints explicitly
+/// ask for no border/title decorations, else `fallback`.
+pub fn motif_border_at(words: [u32; 5], total: u32, fallback: i32) -> i32 {
+    if prop_len(total, 5u64) < 3u64 { return fallback }
+    let flags = words[0]
+    let decorations = words[2]
+    if flags & 2u32 == 0u32 { return fallback }
+    // MWM_DECOR_ALL(1) | MWM_DECOR_BORDER(2) | MWM_DECOR_TITLE(8)
+    if decorations & (1u32 | 2u32 | 8u32) == 0u32 { 0i32 } else { fallback }
+}
+
+/// Semantic slot `runtime.blood` expects for `_NET_WM_STATE` atoms:
+/// 1 modal, 2 maximized vertical, 3 maximized horizontal, 4 fullscreen,
+/// 0 anything else (ignored by the runtime).
+pub fn net_wm_state_slot(atom: u32, atoms: X11Atoms) -> u32 {
+    if atom == 0u32 { return 0u32 }
+    let a = atom.to_u64()
+    if a == atoms.net_wm_state_modal { 1u32 }
+    else if a == atoms.net_wm_state_max_vert { 2u32 }
+    else if a == atoms.net_wm_state_max_horz { 3u32 }
+    else if a == atoms.net_wm_state_fullscreen { 4u32 }
+    else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Event translation (pure)
+// ---------------------------------------------------------------------------
+
+/// Where a pointer event happened. Bar windows are tracked by the layer; any
+/// other non-root window is a client; the root window is the desktop.
+pub fn button_target_of(win: u64, root: u32, bars: BarList) -> ButtonTarget {
+    let w = win.to_u32()
+    if BarList.contains(bars, w) { return ButtonTarget.Bar(w) }
+    if w != root { return ButtonTarget.Client(w) }
+    ButtonTarget.Root
+}
+
+/// Decode an EWMH client message. Atom ids are resolved against the interned
+/// table; unknown message types return `None`.
+pub fn client_message_of(ev: WmEvent, atoms: X11Atoms) -> Option<ClientMsgKind> {
+    if ev.atom == atoms.net_wm_state {
+        let action = ev.data[0].to_u32()
+        let first = net_wm_state_slot(ev.data[1].to_u32(), atoms)
+        let second = net_wm_state_slot(ev.data[2].to_u32(), atoms)
+        return Option<ClientMsgKind>.Some(.NetWmState { action, first, second })
+    }
+    if ev.atom == atoms.net_active_window {
+        return Option<ClientMsgKind>.Some(.NetActiveWindow { win: ev.data[0].to_u32() })
+    }
+    if ev.atom == atoms.net_wm_desktop {
+        return Option<ClientMsgKind>.Some(.NetWmDesktop { win: ev.win.to_u32(), desktop: ev.data[0] })
+    }
+    if ev.atom == atoms.net_current_desktop {
+        return Option<ClientMsgKind>.Some(.NetCurrentDesktop { desktop: ev.data[0].to_u32() })
+    }
+    if ev.atom == atoms.net_system_tray_opcode {
+        // XEMBED: data[1] = opcode, data[2] = the icon window for REQUEST_DOCK.
+        return Option<ClientMsgKind>.Some(.TrayRequest { win: ev.data[2].to_u32() })
+    }
+    Option<ClientMsgKind>.None
+}
+
+/// Translate one flat X event into the backend-neutral vocabulary.
+///
+/// Pointer coordinates are root coordinates (`WmEvent.w/h`): the runtime hit
+/// tests monitors and clients against them. Events the Backend effect service
+/// has no representation for (configure/map/reparent/create notify, selection
+/// traffic, server errors) are dropped here.
+pub fn translate_wm_event(
+    ev: WmEvent, atoms: X11Atoms, root: u32, bars: BarList,
+) -> Option<BackendEvent> {
+    match ev.kind {
+        EV_KEY_PRESS => Option<BackendEvent>.Some(
+            .KeyPress { keysym: ev.keysym, mods: ev.mods, code: ev.keycode },
+        ),
+        EV_KEY_RELEASE => Option<BackendEvent>.Some(.KeyRelease { code: ev.keycode }),
+        EV_BUTTON_PRESS => Option<BackendEvent>.Some(.ButtonPress {
+            target: button_target_of(ev.win, root, bars),
+            button: ev.button,
+            x: ev.w,
+            y: ev.h,
+            mods: ev.mods,
+        }),
+        EV_BUTTON_RELEASE => Option<BackendEvent>.Some(.ButtonRelease {
+            target: button_target_of(ev.win, root, bars),
+            button: ev.button,
+            x: ev.w,
+            y: ev.h,
+        }),
+        EV_MOTION => Option<BackendEvent>.Some(.Motion { x: ev.w, y: ev.h }),
+        EV_ENTER => Option<BackendEvent>.Some(.Enter { win: ev.win.to_u32() }),
+        EV_LEAVE => Option<BackendEvent>.Some(.Leave { win: ev.win.to_u32() }),
+        EV_MAP_REQUEST => Option<BackendEvent>.Some(.MapRequest { win: ev.win.to_u32() }),
+        EV_CONFIGURE_REQUEST => Option<BackendEvent>.Some(.ConfigureRequest {
+            win: ev.win.to_u32(),
+            x: ev.x,
+            y: ev.y,
+            w: ev.w,
+            h: ev.h,
+            border: ev.border,
+        }),
+        EV_DESTROY_NOTIFY => Option<BackendEvent>.Some(.Destroy { win: ev.win.to_u32() }),
+        EV_UNMAP_NOTIFY => Option<BackendEvent>.Some(.Unmap {
+            win: ev.win.to_u32(),
+            synthetic: ev.synthetic != 0u8,
+        }),
+        EV_PROPERTY_NOTIFY => Option<BackendEvent>.Some(.Property {
+            win: ev.win.to_u32(),
+            atom: ev.atom.to_u32(),
+        }),
+        EV_CLIENT_MESSAGE => {
+            match client_message_of(ev, atoms) {
+                .Some(kind) => Option<BackendEvent>.Some(.ClientMessage { win: ev.win.to_u32(), kind }),
+                .None => Option<BackendEvent>.None,
+            }
+        }
+        EV_RANDR_SCREEN_CHANGE | EV_RANDR_NOTIFY => Option<BackendEvent>.Some(.RandrChanged),
+        EV_FOCUS_IN => Option<BackendEvent>.Some(.FocusIn { win: ev.win.to_u32(), mode: ev.mode }),
+        EV_FOCUS_OUT => Option<BackendEvent>.Some(.FocusOut { win: ev.win.to_u32(), mode: ev.mode }),
+        EV_MAPPING_NOTIFY => Option<BackendEvent>.Some(.MappingNotify),
+        EV_EXPOSE => Option<BackendEvent>.Some(.Expose { win: ev.win.to_u32() }),
+        EV_XI_RAW_MOTION => Option<BackendEvent>.Some(.RawMotion),
+        _ => Option<BackendEvent>.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paint / cursor conversion (pure)
+// ---------------------------------------------------------------------------
+
+/// Solid X pixel for a paint color: `0xRRGGBB` (the X server has no alpha in
+/// a background pixel; the drawing path keeps alpha separately).
+pub fn color_pixel(c: PaintColor) -> u32 {
+    c.r.to_u32() << 16 | c.g.to_u32() << 8 | c.b.to_u32()
+}
+
+/// Map the backend-neutral cursor vocabulary to X cursor font shapes.
+pub fn cursor_x11_shape(shape: u32) -> u32 {
+    if shape == CURSOR_CROSSHAIR { 34u32 } // XC_crosshair
+    else if shape == CURSOR_FLEUR { 52u32 } // XC_fleur
+    else if shape == CURSOR_HAND1 { 60u32 } // XC_hand1
+    else if shape == CURSOR_SB_V { 116u32 } // XC_sb_v_double_arrow
+    else if shape == CURSOR_SB_H { 108u32 } // XC_sb_h_double_arrow
+    else { 68u32 } // XC_left_ptr
+}
+
+// ---------------------------------------------------------------------------
+// Query helpers
+// ---------------------------------------------------------------------------
+
+fn screen_of(handle: u64) -> WmScreen needs { XcbHost } {
+    let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+    if XcbHost.screen(handle, mut scr) != 1 {
+        return WmScreen { root: 0u32, width: 1i32, height: 1i32 }
+    }
+    scr
+}
+
+/// Root-relative screen rectangle (origin at 0,0).
+pub fn screen_rect_of(handle: u64) -> Rect needs { XcbHost } {
+    let scr = screen_of(handle)
+    Rect { x: 0i32, y: 0i32, w: scr.width, h: scr.height }
+}
+
+fn geometry_of(win: u32) -> Option<WmGeometry> needs { XcbHost } {
+    let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+    if XcbHost.get_geometry(win.to_u64(), mut g) == 1 {
+        Option<WmGeometry>.Some(g)
+    } else {
+        Option<WmGeometry>.None
+    }
+}
+
+/// Move/resize a window by the drag delta. Resize grows the inner size;
+/// move shifts the outer position. The current geometry is the source of
+/// truth, so a lost event cannot drift the window.
+fn drag_step(drag: DragState, dx: i32, dy: i32) needs { XcbHost } {
+    let g = match geometry_of(drag.win) {
+        .Some(g) => g,
+        .None => return,
+    }
+    if drag.resize {
+        let nw = if g.w + dx < 1i32 { 1i32 } else { g.w + dx }
+        let nh = if g.h + dy < 1i32 { 1i32 } else { g.h + dy }
+        let _ = XcbHost.configure(drag.win.to_u64(), g.x, g.y, nw, nh, g.border)
+    } else {
+        let _ = XcbHost.configure(drag.win.to_u64(), g.x + dx, g.y + dy, g.w, g.h, g.border)
+    }
+}
+
+/// Add/remove `_NET_WM_STATE` atoms, preserving every other entry.
+fn wm_state_update(win: u32, add: Vec<u32>, remove: Vec<u32>, atoms: X11Atoms) needs { XcbHost } {
+    let cur: [u32; 64] = [0u32; 64]
+    let total = XcbHost.get_property32(win.to_u64(), atoms.net_wm_state, mut cur)
+    let out: Vec<u32> = []
+    let n = prop_len(total, 64u64)
+    let i: u64 = 0
+    while i < n {
+        let a = cur[i]
+        if !remove.contains(a.clone()) { out.push(a) }
+        i += 1
+    }
+    for a in add.view_of() {
+        if !out.contains(a.clone()) { out.push(a.clone()) }
+    }
+    let _ = XcbHost.change_property32(win.to_u64(), atoms.net_wm_state, XA_ATOM, out.view_of())
+}
+
+/// Set or clear the urgency bit of `WM_HINTS` (ICCCM: flag bit 1 << 8).
+fn urgency_update(win: u32, urgent: bool, atoms: X11Atoms) needs { XcbHost } {
+    let hints: [u32; 9] = [0u32; 9]
+    let total = XcbHost.get_property32(win.to_u64(), atoms.wm_hints, mut hints)
+    if total == 0u32 && !urgent { return }
+    let flags = hints[0]
+    hints[0] = if urgent { flags | 256u32 } else { flags & (4294967295u32 ^ 256u32) }
+    let _ = XcbHost.change_property32(win.to_u64(), atoms.wm_hints, atoms.wm_hints, hints)
+}
+
+// ---------------------------------------------------------------------------
+// The layer
+// ---------------------------------------------------------------------------
+
+pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
+    let atoms: X11Atoms = X11Atoms.new(handle)
+    let bars: std.cell.Cell<BarList> = std.cell.Cell.new(BarList.empty())
+    let grabs: std.cell.Cell<GrabState> = std.cell.Cell.new(GrabState.empty())
+    let drag: std.cell.Cell<DragState> = std.cell.Cell.new(DragState.empty())
+    let pending_unmaps: std.cell.Cell<PendingUnmaps> = std.cell.Cell.new(PendingUnmaps.empty())
+
+    fn fd() -> i32 { XcbHost.fd(handle) }
+
+    fn next_event() -> Option<BackendEvent> {
+        let ev: WmEvent = WmEvent.zero()
+        if XcbHost.poll_event(handle, mut ev) != 1 {
+            return Option<BackendEvent>.None
+        }
+        // The C shim fills `keysym` from its mapping cache; fall back to a
+        // per-code lookup when the cache was not primed yet.
+        if ev.kind == EV_KEY_PRESS && ev.keysym == 0u32 {
+            ev.keysym = XcbHost.keysym_from_code(handle, ev.keycode, 0u8)
+        }
+        // Swallow the UnmapNotify our own UnmapWin caused (both the window's
+        // and the root's copy) so the runtime does not unmanage the client.
+        if ev.kind == EV_UNMAP_NOTIFY && ev.synthetic == 0u8
+            && PendingUnmaps.contains(std.cell.Cell.get(pending_unmaps), ev.win.to_u32()) {
+            return Option<BackendEvent>.None
+        }
+        // An active WM drag consumes motion: move/resize the captured window
+        // and end on the release the grab delivers.
+        let ds = std.cell.Cell.get(drag)
+        if ds.active {
+            if ev.kind == EV_MOTION {
+                drag_step(ds, ev.w - ds.last_x, ev.h - ds.last_y)
+                std.cell.Cell.set(drag, DragState { last_x: ev.w, last_y: ev.h, ..ds })
+            } else if ev.kind == EV_BUTTON_RELEASE {
+                let _ = XcbHost.ungrab_pointer()
+                std.cell.Cell.set(drag, DragState.empty())
+            }
+        }
+        let root = screen_of(handle).root
+        translate_wm_event(ev, atoms, root, std.cell.Cell.get(bars))
+    }
+
+    fn flush() { let _ = XcbHost.flush(handle) }
+
+    fn screen_rect() -> Rect {
+        screen_rect_of(handle)
+    }
+
+    fn outputs() -> Vec<BackendOutput> {
+        let raw: [WmOutput; 16] = [WmOutput.zero(); 16]
+        let total = XcbHost.outputs(handle, mut raw)
+        let out: Vec<BackendOutput> = []
+        let n = prop_len(total, 16u64)
+        let i: u64 = 0
+        while i < n {
+            let o = raw[i].to_output()
+            if o.active && o.rect.w > 0i32 && o.rect.h > 0i32 {
+                out.push(BackendOutput.new(o.name.clone(), o.rect))
+            }
+            i += 1
+        }
+        if !out.is_empty() { return out }
+        // No active CRTC (or no RandR): fall back to connected outputs, then
+        // to the root screen, exactly like the Rust backend.
+        i = 0
+        while i < n {
+            let o = raw[i].to_output()
+            if o.connected && o.rect.w > 0i32 && o.rect.h > 0i32 {
+                out.push(BackendOutput.new(o.name.clone(), o.rect))
+            }
+            i += 1
+        }
+        if !out.is_empty() { return out }
+        out.push(BackendOutput.new("", screen_rect_of(handle)))
+        out
+    }
+
+    fn apply(one: Effect) {
+        match one {
+            .Configure { win, rect } => {
+                let border = match geometry_of(win) {
+                    .Some(g) => g.border,
+                    .None => BORDER_PX,
+                }
+                let _ = XcbHost.configure(win.to_u64(), rect.x, rect.y, rect.w, rect.h, border)
+            }
+            .SetBorder { win, width } => {
+                // The host has no border-only request: re-apply the current
+                // geometry with the new border width, then color it.
+                match geometry_of(win) {
+                    .Some(g) => { let _ = XcbHost.configure(win.to_u64(), g.x, g.y, g.w, g.h, width) }
+                    .None => {}
+                }
+                let _ = XcbHost.set_border_color(win.to_u64(), BORDER_PIXEL)
+            }
+            .MapWin(win) => {
+                std.cell.Cell.set(pending_unmaps, PendingUnmaps.remove(std.cell.Cell.get(pending_unmaps), win))
+                let _ = XcbHost.select_input(win.to_u64(), CLIENT_EVENT_MASK)
+                let _ = XcbHost.map(win.to_u64())
+            }
+            .UnmapWin(win) => {
+                std.cell.Cell.set(pending_unmaps, PendingUnmaps.add(std.cell.Cell.get(pending_unmaps), win))
+                let _ = XcbHost.unmap(win.to_u64())
+            }
+            .RaiseWin(win) => { let _ = XcbHost.raise(win.to_u64()) }
+            .FocusWin(win) => {
+                let _ = XcbHost.focus(win.to_u64())
+                let _ = XcbHost.set_active_window(win.to_u64())
+            }
+            .UnfocusWin(win) => {
+                let _ = win
+                // 0 => PointerRoot, the ICCCM hand-back when nothing is focused.
+                let _ = XcbHost.focus(0u64)
+                let _ = XcbHost.set_active_window(0u64)
+            }
+            .KillWin(win) => { let _ = XcbHost.kill(win.to_u64()) }
+            .CloseGraceful(win) => { let _ = XcbHost.send_wm_delete(win.to_u64()) }
+            .WarpPointer { x, y } => { let _ = XcbHost.warp_pointer(x, y) }
+            .SetFullscreenAtom { win, on } => {
+                let add: Vec<u32> = []
+                let remove: Vec<u32> = []
+                if on { add.push(atoms.net_wm_state_fullscreen.to_u32()) }
+                else { remove.push(atoms.net_wm_state_fullscreen.to_u32()) }
+                wm_state_update(win, add, remove, atoms)
+            }
+            .SetMaximizedAtom { win, vert, horz } => {
+                let add: Vec<u32> = []
+                let remove: Vec<u32> = []
+                if vert { add.push(atoms.net_wm_state_max_vert.to_u32()) }
+                else { remove.push(atoms.net_wm_state_max_vert.to_u32()) }
+                if horz { add.push(atoms.net_wm_state_max_horz.to_u32()) }
+                else { remove.push(atoms.net_wm_state_max_horz.to_u32()) }
+                wm_state_update(win, add, remove, atoms)
+            }
+            .SetUrgency { win, urgent } => urgency_update(win, urgent, atoms),
+            // Process effects are handled by runtime.apply_effects before they
+            // reach the backend; they never become X requests.
+            .Spawn { argv } => { let _ = argv }
+            .ShellSpawn { command } => { let _ = command }
+            .SetActiveMode { name } => { let _ = name }
+        }
+    }
+
+    fn read_props(win: u32) -> WindowProps {
+        let props = WindowProps.new(win)
+        let attrs: WmWinAttrs = WmWinAttrs {
+            class: 0i32, override_redirect: 0u8, mapped: 0u8, pad: [0u8; 2],
+        }
+        if XcbHost.get_window_attributes(win.to_u64(), mut attrs) == 1 {
+            props.override_redirect = attrs.override_redirect != 0u8
+        }
+        let geo: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+        if XcbHost.get_geometry(win.to_u64(), mut geo) == 1 {
+            props.geo = Rect { x: geo.x, y: geo.y, w: geo.w, h: geo.h }
+            props.border_width = geo.border
+        }
+        // WM_CLASS: instance then class.
+        let cls: [u8; 256] = [0u8; 256]
+        let cn = XcbHost.get_property8(win.to_u64(), atoms.wm_class, mut cls)
+        let (instance, class) = wm_class_at(cls, cn)
+        props.instance = instance
+        props.class_name = class
+        // Title: _NET_WM_NAME (UTF-8) wins over legacy WM_NAME.
+        let title_buf: [u8; 512] = [0u8; 512]
+        let tn = XcbHost.get_property8(win.to_u64(), atoms.net_wm_name, mut title_buf)
+        let title = text_at(title_buf, tn)
+        if title.is_empty() {
+            let tn2 = XcbHost.get_property8(win.to_u64(), atoms.wm_name, mut title_buf)
+            title = text_at(title_buf, tn2)
+        }
+        props.title = title
+        // _NET_WM_PID
+        let one: [u32; 8] = [0u32; 8]
+        let pn = XcbHost.get_property32(win.to_u64(), atoms.net_wm_pid, mut one)
+        if pn > 0u32 { props.pid = one[0] }
+        // _NET_STARTUP_ID
+        let sid: [u8; 128] = [0u8; 128]
+        let sn = XcbHost.get_property8(win.to_u64(), atoms.net_startup_id, mut sid)
+        let sid_text = text_at(sid, sn)
+        if !sid_text.is_empty() { props.startup_id = Option<str>.Some(sid_text) }
+        // WM_TRANSIENT_FOR
+        let tr: [u32; 1] = [0u32; 1]
+        let trn = XcbHost.get_property32(win.to_u64(), atoms.wm_transient_for, mut tr)
+        if trn > 0u32 && tr[0] != 0u32 { props.transient_for = Option<u32>.Some(tr[0]) }
+        // WM_STATE: iconic (3) windows are adopted without being mapped.
+        let st: [u32; 2] = [0u32; 2]
+        let stn = XcbHost.get_property32(win.to_u64(), atoms.wm_state, mut st)
+        if stn > 0u32 && st[0] == 3u32 { props.wm_state_iconic = true }
+        // WM_NORMAL_HINTS
+        let nh: [u32; 18] = [0u32; 18]
+        let nhn = XcbHost.get_property32(win.to_u64(), atoms.wm_normal_hints, mut nh)
+        let (hints, hints_valid) = size_hints_at(nh, nhn)
+        props.size_hints = hints
+        props.size_hints_valid = hints_valid
+        // WM_HINTS
+        let wh: [u32; 9] = [0u32; 9]
+        let whn = XcbHost.get_property32(win.to_u64(), atoms.wm_hints, mut wh)
+        let (never_focus, urgent) = wm_hints_at(wh, whn)
+        props.never_focus = never_focus
+        props.urgent = urgent
+        // _NET_WM_WINDOW_TYPE
+        let wt: [u32; 16] = [0u32; 16]
+        let wtn = XcbHost.get_property32(win.to_u64(), atoms.net_wm_window_type, mut wt)
+        props.dialog_type = atom_list_has(wt, wtn, atoms.net_wm_window_type_dialog)
+        // _MOTIF_WM_HINTS may remove the frame border.
+        let mh: [u32; 5] = [0u32; 5]
+        let mhn = XcbHost.get_property32(win.to_u64(), atoms.motif_wm_hints, mut mh)
+        props.border_width = motif_border_at(mh, mhn, props.border_width)
+        // _NET_WM_DESKTOP (0xFFFFFFFF stays 4294967295)
+        let dh: [u32; 8] = [0u32; 8]
+        let dhn = XcbHost.get_property32(win.to_u64(), atoms.net_wm_desktop, mut dh)
+        props.desktop_hint = desktop_at(dh, dhn)
+        props
+    }
+
+    fn create_bar(mon_id: u64, rect: Rect) -> u32 {
+        let _ = mon_id
+        let win = XcbHost.create_bar_window(rect.x, rect.y, rect.w, rect.h, BAR_BG_PIXEL)
+        if win == 0u64 { return 0u32 }
+        let w = win.to_u32()
+        std.cell.Cell.set(bars, BarList.push(std.cell.Cell.get(bars), w))
+        // The runtime has no separate bar-map effect: a created bar is shown.
+        let _ = XcbHost.map(win)
+        w
+    }
+
+    fn paint_bar(win: u32, list: PaintList) {
+        if XcbHost.draw_begin(win.to_u64(), list.width, list.height) != 1 { return }
+        for item in list.items.view_of() {
+            match item {
+                .Rect { x, y, w, h, color } => {
+                    let _ = XcbHost.draw_rect(x, y, w, h, paint_argb(color))
+                }
+                .Text { x, y, text, color, bg, role, clip_w } => {
+                    let _ = bg
+                    let role_num = match role {
+                        .Text => 0u32,
+                        .Icon => 1u32,
+                    }
+                    let _ = XcbHost.draw_text(x, y, text, paint_argb(color), role_num, clip_w)
+                }
+                .Blit { x, y, w, h, rgba } => {
+                    let _ = XcbHost.draw_image(rgba.view_of(), x, y, w, h)
+                }
+            }
+        }
+        let _ = XcbHost.draw_present(win.to_u64())
+    }
+
+    fn grab_bindings(binds: Vec<Keybind>, buttons: Vec<MouseBind>) {
+        // Release the previous set exactly: the state remembers what the
+        // server confirmed.
+        let old = std.cell.Cell.get(grabs)
+        let i: u64 = 0
+        while i < old.key_count && i < 1024u64 {
+            let packed = old.keys[i]
+            let _ = XcbHost.ungrab_key(unpack_key_mods(packed), unpack_key_code(packed))
+            i += 1
+        }
+        i = 0
+        while i < old.button_count && i < 64u64 {
+            let packed = old.buttons[i]
+            let _ = XcbHost.ungrab_button(unpack_button_win(packed), unpack_button_button(packed), unpack_button_mods(packed))
+            i += 1
+        }
+        std.cell.Cell.set(grabs, GrabState.empty())
+
+        let locks: [u16; 4] = [0u16, MOD_CAPS, XcbHost.numlock_mask(handle), MOD_CAPS | XcbHost.numlock_mask(handle)]
+
+        // Keys: resolve each binding's keysym to every keycode producing it in
+        // column 0, then grab each lock variant (the CapsLock/NumLock dance).
+        if !binds.is_empty() {
+            let keymap: [u32; 2048] = [0u32; 2048]
+            let meta = XcbHost.get_keymap(mut keymap)
+            if meta != 0u32 {
+                let min = (meta & 0xFFu32).to_u64()
+                let max = ((meta >> 8) & 0xFFu32).to_u64()
+                let per = ((meta >> 16) & 0xFFu32).to_u64()
+                if per > 0u64 {
+                    for bind in binds.view_of() {
+                        let want = keysym_for_binding(bind.keysym)
+                        let code = min
+                        while code <= max {
+                            let idx = (code - min) * per
+                            if idx < 2048u64 && keysym_for_binding(keymap[idx]) == want {
+                                for lock in locks {
+                                    let mods = bind.mods | lock.clone()
+                                    if XcbHost.grab_key(mods, code.to_u8()) == 1 {
+                                        let g = std.cell.Cell.get(grabs)
+                                        if g.key_count < 1024u64 {
+                                            g.keys[g.key_count] = pack_key(mods, code.to_u8())
+                                            g.key_count += 1
+                                        }
+                                        std.cell.Cell.set(grabs, g)
+                                    }
+                                }
+                            }
+                            code += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // Buttons: root and bar windows (client-window grabs would need the
+        // managed window list, which the Backend interface does not expose).
+        let root = screen_of(handle).root
+        for bind in buttons.view_of() {
+            let wins: Vec<u32> = []
+            if bind.target == .ClientWin || bind.target == .Root {
+                wins.push(root)
+            } else {
+                let bars_now = std.cell.Cell.get(bars)
+                let bi: u64 = 0
+                while bi < bars_now.count && bi < 16u64 {
+                    wins.push(bars_now.wins[bi])
+                    bi += 1
+                }
+            }
+            for w in wins.view_of() {
+                for lock in locks {
+                    let mods = bind.mods | lock.clone()
+                    if XcbHost.grab_button(w.to_u64(), bind.button, mods, 0u32) == 1 {
+                        let g = std.cell.Cell.get(grabs)
+                        if g.button_count < 64u64 {
+                            g.buttons[g.button_count] = pack_button(w.to_u64(), mods, bind.button)
+                            g.button_count += 1
+                        }
+                        std.cell.Cell.set(grabs, g)
+                    }
+                }
+            }
+        }
+        let _ = XcbHost.flush(handle)
+    }
+
+    fn numlock_mask() -> u16 { XcbHost.numlock_mask(handle) }
+
+    fn pointer_location() -> Option<Point> {
+        let pt: WmPoint = WmPoint { x: 0i32, y: 0i32 }
+        if XcbHost.query_pointer(mut pt) == 1 {
+            Option<Point>.Some(Point { x: pt.x, y: pt.y })
+        } else {
+            Option<Point>.None
+        }
+    }
+
+    fn set_cursor(shape: u32) { let _ = XcbHost.set_cursor(cursor_x11_shape(shape)) }
+
+    fn grab_server() { let _ = XcbHost.grab_server() }
+
+    fn ungrab_server() { let _ = XcbHost.ungrab_server() }
+
+    fn begin_interactive(win: u32, resize: bool) {
+        if XcbHost.grab_pointer(win.to_u64()) != 1 { return }
+        let _ = XcbHost.set_cursor(cursor_x11_shape(CURSOR_FLEUR))
+        let pt: WmPoint = WmPoint { x: 0i32, y: 0i32 }
+        let _ = XcbHost.query_pointer(mut pt)
+        std.cell.Cell.set(drag, DragState {
+            active: true, resize, win, last_x: pt.x, last_y: pt.y,
+        })
+    }
+}
