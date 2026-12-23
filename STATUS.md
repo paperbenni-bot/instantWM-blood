@@ -37,6 +37,12 @@ Rewrite of instantWM (Rust, `../instantWM`) in Blood. Package: `instantwm/`
   button grabs, pointer drags. A real client is adopted and tiled under Xvfb.
 - **Bar** (`bar.blood`): snapshot model, tag/window schemes, i3bar block
   parsing, paint list, exact hit-test order.
+- **D-Bus** (`dbus.blood`, `dbus_host.c`, `sni.blood`, `portal.blood`):
+  StatusNotifierItem tray model/watcher/icons/menus and the GlobalShortcuts
+  portal state machine (Unix-fd passing and themed icon lookup are TODO).
+- **DRM/KMS session** (`wayland_drm.blood`): libseat, udev discovery,
+  libinput, GBM/EGL, atomic flips and VT switching. Hardware paths are
+  `TODO(hw)`: this machine has no GPU, so only the policy is unit-tested.
 - **IPC** (`ipc.blood`): request/response types over std.Json, pure query
   dispatcher, socket path rules; `ipc_server.blood` binds/accepts/routes.
 - **Bar runtime** (`bar_runtime.blood`), **status source** (`status_source.blood`,
@@ -55,15 +61,17 @@ under `xvfb-run` for the host tests, plus property tests in `verify_tests.blood`
 
 ## Not done yet
 
-- Runtime wiring of desktop integration: `run_exec_once`/autostart/hooks/
-  wallpaper spawns, IPC `reload` -> `reload_config`, `INSTANTWM_SOCKET` export.
+- Wallpaper spawn (no config field yet) and `INSTANTWM_SOCKET` export (Host
+  Env has no setter; needs a `setenv` FFI symbol).
 - `instantwmctl` needs a second binary entry (single `entry` per package).
 - Systray (XEmbed), layout/window menu and property editor UI presentation,
   animations, monitor configuration policy, mouse workflows beyond drags
   (resize edges, tag dragging, slop drawing).
-- Wayland: no DRM/libinput session (nested only), clipboard transfer,
-  popup constraint math, layer exclusive zones, screenshots, systray;
-  XWayland absent.
+- Wayland: clipboard transfer, popup constraint math, layer exclusive
+  zones, screenshots, XWayland absent; the DRM session needs hardware
+  verification.
+- Systray: StatusNotifier integration into the bar (model exists), themed
+  icon lookup, D-Bus menu presentation; XEmbed tray wired only in part.
 - Bar text measurement uses a 7px/byte fallback until backend metrics flow.
 - `focus in overview`/hover polish and per-feature tests keep growing.
 
