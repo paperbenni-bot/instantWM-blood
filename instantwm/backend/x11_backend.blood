@@ -265,6 +265,51 @@ pub fn PendingUnmaps.remove(p: PendingUnmaps, win: u32) -> PendingUnmaps {
     out
 }
 
+/// Windows this WM has mapped through `MapWin` and not yet seen destroyed or
+/// withdrawn. A ConfigureRequest from anything else is not ours to answer:
+/// ICCCM 4.1.5 says the WM must honor it exactly like the X server would.
+@derive(Copy)
+pub struct ManagedWins {
+    pub wins: [u32; 128],
+    pub count: u64,
+}
+
+pub fn ManagedWins.empty() -> ManagedWins { ManagedWins { wins: [0u32; 128], count: 0u64 } }
+
+pub fn ManagedWins.contains(m: ManagedWins, win: u32) -> bool {
+    let i: u64 = 0
+    while i < m.count && i < 128u64 {
+        if m.wins[i] == win { return true }
+        i += 1
+    }
+    false
+}
+
+/// Copy `m` with `win` recorded (idempotent, no-op at capacity).
+pub fn ManagedWins.add(m: ManagedWins, win: u32) -> ManagedWins {
+    let out = m
+    if ManagedWins.contains(out, win) { return out }
+    if out.count < 128u64 {
+        out.wins[out.count] = win
+        out.count += 1
+    }
+    out
+}
+
+/// Copy `m` without `win`.
+pub fn ManagedWins.remove(m: ManagedWins, win: u32) -> ManagedWins {
+    let out = ManagedWins.empty()
+    let i: u64 = 0
+    while i < m.count && i < 128u64 {
+        if m.wins[i] != win {
+            out.wins[out.count] = m.wins[i]
+            out.count += 1
+        }
+        i += 1
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Property decoding (pure: unit-testable without an X server)
 // ---------------------------------------------------------------------------
@@ -601,6 +646,29 @@ fn urgency_update(win: u32, urgent: bool, atoms: X11Atoms) needs { XcbHost } {
     let _ = XcbHost.change_property32(win.to_u64(), atoms.wm_hints, atoms.wm_hints, hints)
 }
 
+/// Apply an unmanaged window's ConfigureRequest the way the bare X server
+/// would have (ICCCM 4.1.5): only the fields the client asked for change,
+/// the rest keep their current values. Stacking requests for `Above` are
+/// honored with a raise; other stack modes are dropped.
+pub fn grant_configure_request(handle: u64, ev: WmEvent) needs { XcbHost } {
+    let win = ev.win.to_u32()
+    let g = match geometry_of(win) {
+        .Some(g) => g,
+        .None => return,
+    }
+    let mask = ev.mode.to_u32()
+    let x = if mask & 1u32 != 0u32 { ev.x } else { g.x }
+    let y = if mask & 2u32 != 0u32 { ev.y } else { g.y }
+    let w = if mask & 4u32 != 0u32 { ev.w } else { g.w }
+    let h = if mask & 8u32 != 0u32 { ev.h } else { g.h }
+    let b = if mask & 16u32 != 0u32 { ev.border } else { g.border }
+    let _ = XcbHost.configure(win.to_u64(), x, y, w, h, b)
+    if mask & 64u32 != 0u32 && ev.data[3] == 0i64 {
+        let _ = XcbHost.raise(win.to_u64())
+    }
+    let _ = XcbHost.flush(handle)
+}
+
 // ---------------------------------------------------------------------------
 // The layer
 // ---------------------------------------------------------------------------
@@ -611,6 +679,7 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     let grabs: std.cell.Cell<GrabState> = std.cell.Cell.new(GrabState.empty())
     let drag: std.cell.Cell<DragState> = std.cell.Cell.new(DragState.empty())
     let pending_unmaps: std.cell.Cell<PendingUnmaps> = std.cell.Cell.new(PendingUnmaps.empty())
+    let managed: std.cell.Cell<ManagedWins> = std.cell.Cell.new(ManagedWins.empty())
     // Desired border width per window, so Configure never resurrects the
     // server's original (often zero) border.
     let borders: std.cell.Cell<BorderState> = std.cell.Cell.new(BorderState.empty())
@@ -631,6 +700,22 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         // and the root's copy) so the runtime does not unmanage the client.
         if ev.kind == EV_UNMAP_NOTIFY && ev.synthetic == 0u8
             && PendingUnmaps.contains(std.cell.Cell.get(pending_unmaps), ev.win.to_u32()) {
+            return Option<BackendEvent>.None
+        }
+        // Management tracking: a destroyed or withdrawn window stops being
+        // ours (our own unmaps were already swallowed above).
+        if ev.kind == EV_DESTROY_NOTIFY
+            || (ev.kind == EV_UNMAP_NOTIFY && ev.synthetic == 0u8) {
+            std.cell.Cell.set(managed,
+                ManagedWins.remove(std.cell.Cell.get(managed), ev.win.to_u32()))
+        }
+        // ICCCM 4.1.5: windows we do not manage get their ConfigureRequest
+        // granted verbatim. Swallowing it would stall clients that wait for
+        // the configure (xterm's Xt geometry negotiation) or leave them at
+        // their initial 1x1 size.
+        if ev.kind == EV_CONFIGURE_REQUEST
+            && !ManagedWins.contains(std.cell.Cell.get(managed), ev.win.to_u32()) {
+            grant_configure_request(handle, ev)
             return Option<BackendEvent>.None
         }
         // An active WM drag consumes motion: move/resize the captured window
@@ -704,6 +789,7 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
             }
             .MapWin(win) => {
                 std.cell.Cell.set(pending_unmaps, PendingUnmaps.remove(std.cell.Cell.get(pending_unmaps), win))
+                std.cell.Cell.set(managed, ManagedWins.add(std.cell.Cell.get(managed), win))
                 let _ = XcbHost.select_input(win.to_u64(), CLIENT_EVENT_MASK)
                 let _ = XcbHost.map(win.to_u64())
             }
@@ -761,7 +847,10 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         let geo: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
         if XcbHost.get_geometry(win.to_u64(), mut geo) == 1 {
             props.geo = Rect { x: geo.x, y: geo.y, w: geo.w, h: geo.h }
-            props.border_width = geo.border
+            // geo.border is the client's pre-WM server border (xclock and
+            // xterm ship 1), not a decoration preference: the WM owns the
+            // border and decides it from config + _MOTIF_WM_HINTS. Adopting
+            // it here would make old_border_width stick at 1 forever.
         }
         // WM_CLASS: instance then class.
         let cls: [u8; 256] = [0u8; 256]
