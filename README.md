@@ -8,16 +8,16 @@ language with typed effects.
 
 Captured on Xvfb (1600×900) with the X11 backend:
 
-![tiling](https://raw.githubusercontent.com/paperbenni-bot/instantWM-blood-assets/main/tiling-3.png)
+![tiling](https://raw.githubusercontent.com/paperbenni-bot/instantWM-blood-assets/main/tiling.png)
 *Tiled clients with the bar.*
 
-![floating](https://raw.githubusercontent.com/paperbenni-bot/instantWM-blood-assets/main/floating-3.png)
+![floating](https://raw.githubusercontent.com/paperbenni-bot/instantWM-blood-assets/main/floating.png)
 *Floating dialog over tiled windows.*
 
-![tags](https://raw.githubusercontent.com/paperbenni-bot/instantWM-blood-assets/main/tags-3.png)
+![tags](https://raw.githubusercontent.com/paperbenni-bot/instantWM-blood-assets/main/tags.png)
 *Second tag occupied while the first stays in the bar.*
 
-![overview](https://raw.githubusercontent.com/paperbenni-bot/instantWM-blood-assets/main/overview-3.png)
+![overview](https://raw.githubusercontent.com/paperbenni-bot/instantWM-blood-assets/main/overview.png)
 *Overview mode.*
 
 ## Layout
