@@ -1,0 +1,347 @@
+namespace instantwm
+
+// Tests for mouse_runtime.blood: floating resize edges, bar hit geometry, the
+// compiled bar button map and the tag click/drag release policy. All pure.
+
+fn mrt_config() -> EffectiveConfig {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 3u32
+    cfg.window.snap_threshold = 8i32
+    cfg
+}
+
+fn mrt_monitor(cfg: EffectiveConfig) -> Monitor {
+    let mon = Monitor.new(1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }, tag_template(cfg.tags.clone()))
+    mon.bar_height = 30i32
+    mon.bottom_bar_height = 20i32
+    mon.horizontal_padding = 20i32
+    mon.startmenu_size = 30i32
+    mon.show_bottom_bar = true
+    mon
+}
+
+fn mrt_state() -> CoreState {
+    let cfg = mrt_config()
+    let model = Model.new()
+    model.monitors.push(mrt_monitor(cfg.clone()))
+    model.selected_mon = 1u64
+    CoreState.new(move model, move cfg)
+}
+
+fn mrt_add_floating(mut s: CoreState, win: u32, rect: Rect) {
+    let c = Client.new(win)
+    c.mode.placement = .Floating
+    c.geo = rect
+    c.tags = tag_raw(tag_single(1))
+    let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+}
+
+// ---------------------------------------------------------------------------
+// Floating resize edges
+// ---------------------------------------------------------------------------
+
+test "edge hit finds every corner" {
+    let r = Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 }
+    let tl = edge_hit(r, Point { x: 101i32, y: 101i32 }, 8i32)
+    assert tl.left && tl.top && !tl.right && !tl.bottom
+    let br = edge_hit(r, Point { x: 299i32, y: 199i32 }, 8i32)
+    assert br.right && br.bottom && !br.left && !br.top
+    let tr = edge_hit(r, Point { x: 299i32, y: 100i32 }, 8i32)
+    assert tr.right && tr.top && !tr.left && !tr.bottom
+    let bl = edge_hit(r, Point { x: 100i32, y: 199i32 }, 8i32)
+    assert bl.left && bl.bottom && !bl.right && !bl.top
+}
+
+test "edge hit finds single sides" {
+    let r = Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 }
+    let left = edge_hit(r, Point { x: 102i32, y: 150i32 }, 8i32)
+    assert left.left && !left.right && !left.top && !left.bottom
+    let right = edge_hit(r, Point { x: 298i32, y: 150i32 }, 8i32)
+    assert right.right && !right.left
+    let top = edge_hit(r, Point { x: 200i32, y: 102i32 }, 8i32)
+    assert top.top && !top.bottom
+    let bottom = edge_hit(r, Point { x: 200i32, y: 198i32 }, 8i32)
+    assert bottom.bottom && !bottom.top
+}
+
+test "edge hit is empty in the middle and outside the threshold band" {
+    let r = Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 }
+    assert !ResizeEdges.any(edge_hit(r, Point { x: 200i32, y: 150i32 }, 8i32))
+    assert !ResizeEdges.any(edge_hit(r, Point { x: 50i32, y: 150i32 }, 8i32))
+    assert !ResizeEdges.any(edge_hit(r, Point { x: 200i32, y: 400i32 }, 8i32))
+}
+
+test "edge hit counts the band just outside the border" {
+    let r = Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 }
+    // Right border is at x = 300; the band reaches 8 px past it.
+    let just_out = edge_hit(r, Point { x: 304i32, y: 150i32 }, 8i32)
+    assert just_out.right
+    let past = edge_hit(r, Point { x: 309i32, y: 150i32 }, 8i32)
+    assert !ResizeEdges.any(past)
+}
+
+test "edge hit with zero threshold only matches the exact border" {
+    let r = Rect { x: 0i32, y: 0i32, w: 10i32, h: 10i32 }
+    let on = edge_hit(r, Point { x: 0i32, y: 5i32 }, 0i32)
+    assert on.left
+    let inside = edge_hit(r, Point { x: 5i32, y: 5i32 }, 0i32)
+    assert !ResizeEdges.any(inside)
+}
+
+test "edge cursor picks the axis or a fleur for corners" {
+    assert edge_cursor(ResizeEdges.none()) == CURSOR_LEFT_PTR
+    assert edge_cursor(ResizeEdges { left: true, right: false, top: false, bottom: false }) == CURSOR_SB_H
+    assert edge_cursor(ResizeEdges { left: false, right: false, top: true, bottom: false }) == CURSOR_SB_V
+    assert edge_cursor(ResizeEdges { left: true, right: false, top: true, bottom: false }) == CURSOR_FLEUR
+    assert edge_cursor(ResizeEdges { left: false, right: true, top: false, bottom: true }) == CURSOR_FLEUR
+}
+
+test "floating edges resolve only visible floating clients" {
+    let s = mrt_state()
+    mrt_add_floating(mut s, 7u32, Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 })
+    assert ResizeEdges.any(floating_edges_at(s, Point { x: 101i32, y: 150i32 }))
+    assert !ResizeEdges.any(floating_edges_at(s, Point { x: 200i32, y: 150i32 }))
+    // Tiled clients do not offer edges.
+    let tiled = Client.new(8u32)
+    tiled.geo = Rect { x: 100i32, y: 300i32, w: 200i32, h: 100i32 }
+    tiled.tags = tag_raw(tag_single(1))
+    let _ = Model.add_client(mut s.model, s.model.selected_mon, move tiled)
+    assert !ResizeEdges.any(floating_edges_at(s, Point { x: 101i32, y: 350i32 }))
+}
+
+// ---------------------------------------------------------------------------
+// Bar geometry
+// ---------------------------------------------------------------------------
+
+test "bar local point subtracts the top bar origin" {
+    let cfg = mrt_config()
+    let mon = mrt_monitor(cfg)
+    // A monitor offset from the root origin.
+    mon.rect.x = 800i32
+    let p = bar_local_point(mon, false, 810i32, 15i32)
+    assert p.x == 10i32
+    assert p.y == 15i32
+}
+
+test "bar local point subtracts the bottom bar origin" {
+    let cfg = mrt_config()
+    let mon = mrt_monitor(cfg)
+    mon.rect.x = 800i32
+    // Bottom bar: y = 600 - 20 = 580.
+    let p = bar_local_point(mon, true, 805i32, 585i32)
+    assert p.x == 5i32
+    assert p.y == 5i32
+}
+
+test "bar owner finds top and bottom bar windows" {
+    let cfg = mrt_config()
+    let mon = mrt_monitor(cfg.clone())
+    mon.bar_win = 10u32
+    mon.bottom_bar_win = 11u32
+    let model = Model.new()
+    model.monitors.push(mon)
+    match bar_owner(model, 10u32) {
+        .Some(owner) => assert !owner.1,
+        .None => assert false,
+    }
+    let model2 = Model.new()
+    let mon2 = mrt_monitor(cfg)
+    mon2.bar_win = 10u32
+    mon2.bottom_bar_win = 11u32
+    model2.monitors.push(mon2)
+    match bar_owner(model2, 11u32) {
+        .Some(owner) => assert owner.1,
+        .None => assert false,
+    }
+}
+
+test "bar hit test resolves start menu, tag cells and root" {
+    let s = mrt_state()
+    let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+    // Start menu occupies x < 30.
+    assert bar_position_on_monitor(s, mon.clone(), false, 5i32, 5i32) == BarPosition.StartMenu
+    // First tag cell: 30 .. 30 + (7 + 20).
+    assert bar_position_on_monitor(s, mon.clone(), false, 35i32, 5i32) == BarPosition.Tag(0u64)
+    // Second tag cell follows the first.
+    assert bar_position_on_monitor(s, mon.clone(), false, 65i32, 5i32) == BarPosition.Tag(1u64)
+    // Way right of every control is root.
+    assert bar_position_on_monitor(s, mon, false, 790i32, 5i32) == BarPosition.Root
+}
+
+test "tag index at root returns only tag cells" {
+    let s = mrt_state()
+    let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+    let bar_win = 5u32
+    mon.bar_win = bar_win
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), 0u64, mon)
+    assert tag_index_at_root(s, 35i32, 5i32) == Option<u64>.Some(0u64)
+    assert tag_index_at_root(s, 5i32, 5i32) == Option<u64>.None
+    assert tag_index_at_root(s, 200i32, 400i32) == Option<u64>.None
+}
+
+// ---------------------------------------------------------------------------
+// Compiled bar button map
+// ---------------------------------------------------------------------------
+
+test "tag left arms a drag and right toggles the view" {
+    assert bar_press_for(BarPosition.Tag(2u64), 1u8, 0u16) == BarPress.DragTag(2u64)
+    assert bar_press_for(BarPosition.Tag(2u64), 3u8, 0u16) == BarPress.Key(KeyAction.ToggleViewTag(3u32))
+    assert bar_press_for(BarPosition.Tag(2u64), 1u8, MOD_ALT) == BarPress.DragTag(2u64)
+    assert bar_press_for(BarPosition.Tag(2u64), 1u8, MOD_SHIFT) == BarPress.DragTag(2u64)
+}
+
+test "tag super chords move the selected client" {
+    assert bar_press_for(BarPosition.Tag(0u64), 1u8, MOD_SUPER) == BarPress.Key(KeyAction.SetClientTag(1u32))
+    assert bar_press_for(BarPosition.Tag(0u64), 3u8, MOD_SUPER) == BarPress.Key(KeyAction.ToggleClientTag(1u32))
+}
+
+test "tag wheel scrolls or shifts the view" {
+    assert bar_press_for(BarPosition.Tag(0u64), 4u8, 0u16) == BarPress.Key(named_action("scroll_left"))
+    assert bar_press_for(BarPosition.Tag(0u64), 5u8, 0u16) == BarPress.Key(named_action("scroll_right"))
+    assert bar_press_for(BarPosition.Tag(0u64), 4u8, MOD_SUPER) == BarPress.Key(named_action("shift_view_left"))
+    assert bar_press_for(BarPosition.Tag(0u64), 5u8, MOD_SUPER) == BarPress.Key(named_action("shift_view_right"))
+}
+
+test "layout symbol buttons map to the layout actions" {
+    assert bar_press_for(BarPosition.LayoutSymbol, 1u8, 0u16) == BarPress.Key(named_action("layout_menu"))
+    assert bar_press_for(BarPosition.LayoutSymbol, 2u8, 0u16) == BarPress.Key(named_action("reset_layout"))
+    assert bar_press_for(BarPosition.LayoutSymbol, 3u8, 0u16) == BarPress.Key(named_action("cycle_layout_next"))
+    assert bar_press_for(BarPosition.LayoutSymbol, 4u8, 0u16) == BarPress.None
+}
+
+test "title cells focus, close and spawn" {
+    assert bar_press_for(BarPosition.WinTitle(7u32), 1u8, 0u16) == BarPress.FocusWindow(7u32)
+    assert bar_press_for(BarPosition.WinTitle(7u32), 2u8, 0u16) == BarPress.CloseWindow(7u32)
+    assert bar_press_for(BarPosition.WinTitle(7u32), 3u8, 0u16) == BarPress.FocusWindow(7u32)
+    assert bar_press_for(BarPosition.WinTitle(7u32), 1u8, MOD_SUPER) == BarPress.Key(named_action("edge_scratchpad_toggle"))
+    assert bar_press_for(BarPosition.WinTitle(7u32), 3u8, MOD_SUPER) == BarPress.Spawn(["instantnotify"])
+    assert bar_press_for(BarPosition.WinTitle(7u32), 4u8, 0u16) == BarPress.Key(named_action("focus_prev"))
+    assert bar_press_for(BarPosition.WinTitle(7u32), 5u8, 0u16) == BarPress.Key(named_action("focus_next"))
+    // Reorder/scale are not in the action catalog yet.
+    assert bar_press_for(BarPosition.WinTitle(7u32), 4u8, MOD_SHIFT) == BarPress.None
+    assert bar_press_for(BarPosition.WinTitle(7u32), 5u8, MOD_CONTROL) == BarPress.None
+}
+
+test "close and resize widgets map to window operations" {
+    assert bar_press_for(BarPosition.CloseButton(9u32), 1u8, 0u16) == BarPress.CloseWindow(9u32)
+    assert bar_press_for(BarPosition.CloseButton(9u32), 3u8, 0u16) == BarPress.ToggleLockWindow(9u32)
+    assert bar_press_for(BarPosition.ResizeWidget(9u32), 1u8, 0u16) == BarPress.DrawWindow
+    assert bar_press_for(BarPosition.ResizeWidget(9u32), 2u8, 0u16) == BarPress.None
+}
+
+test "status text buttons spawn the configured helpers" {
+    assert bar_press_for(BarPosition.StatusText, 1u8, 0u16) == BarPress.Spawn(["ins", "launch"])
+    assert bar_press_for(BarPosition.StatusText, 2u8, 0u16) == BarPress.Key(named_action("terminal"))
+    assert bar_press_for(BarPosition.StatusText, 4u8, 0u16) == BarPress.Spawn(["ins", "assist", "volume", "+"])
+    assert bar_press_for(BarPosition.StatusText, 1u8, MOD_SUPER) == BarPress.Spawn(["ins", "settings", "--gui"])
+    assert bar_press_for(BarPosition.StatusText, 1u8, MOD_SUPER | MOD_SHIFT) == BarPress.Spawn(["pavucontrol"])
+    assert bar_press_for(BarPosition.StatusText, 1u8, MOD_SUPER | MOD_CONTROL) == BarPress.Spawn(["instantnotify"])
+}
+
+test "start menu and shutdown buttons spawn their programs" {
+    assert bar_press_for(BarPosition.StartMenu, 1u8, 0u16) == BarPress.Spawn(["instantstartmenu"])
+    assert bar_press_for(BarPosition.StartMenu, 3u8, 0u16) == BarPress.Spawn(["quickmenu"])
+    assert bar_press_for(BarPosition.StartMenu, 1u8, MOD_SHIFT) == BarPress.Key(named_action_args("mode_toggle", ["prefix"]))
+    assert bar_press_for(BarPosition.ShutDown, 1u8, 0u16) == BarPress.Spawn(["instantshutdown"])
+    assert bar_press_for(BarPosition.ShutDown, 2u8, 0u16) == BarPress.Spawn(["instantlock", "-o"])
+}
+
+test "unknown bar regions have no press action" {
+    assert bar_press_for(BarPosition.Root, 1u8, 0u16) == BarPress.None
+    assert bar_press_for(BarPosition.SystrayItem(0u64), 1u8, 0u16) == BarPress.None
+    assert bar_press_for(BarPosition.SystrayMenuItem(0u64), 1u8, 0u16) == BarPress.None
+}
+
+test "compiled mouse binds cover client move, resize and floating" {
+    let binds = compiled_mouse_binds()
+    assert !binds.is_empty()
+    let moves = 0u64
+    let resizes = 0u64
+    for b in binds.view_of() {
+        if b.target == ButtonBindTarget.ClientWin && b.button == 1u8 { moves += 1 }
+        if b.target == ButtonBindTarget.ClientWin && b.button == 3u8 { resizes += 1 }
+    }
+    assert moves >= 1u64
+    assert resizes >= 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Tag click / drag policy
+// ---------------------------------------------------------------------------
+
+test "manhattan distance adds both axes" {
+    assert manhattan(Point { x: 0i32, y: 0i32 }, Point { x: 3i32, y: 4i32 }) == 7i32
+    assert manhattan(Point { x: 5i32, y: 5i32 }, Point { x: 5i32, y: 5i32 }) == 0i32
+    assert manhattan(Point { x: -2i32, y: 1i32 }, Point { x: 3i32, y: 1i32 }) == 5i32
+}
+
+test "tag drag promotes only past the threshold" {
+    let d = TagDragState.new(1u64, 0u64, Point { x: 10i32, y: 10i32 }, 1u8)
+    let near = d.clone()
+    let small = tag_drag_motion(mut near, Point { x: 12i32, y: 11i32 }, Option<u64>.Some(0u64), DRAG_THRESHOLD)
+    assert !small.dragging
+    assert small.last_tag_index == Option<u64>.Some(0u64)
+    let far = d.clone()
+    let big = tag_drag_motion(mut far, Point { x: 30i32, y: 10i32 }, Option<u64>.Some(2u64), DRAG_THRESHOLD)
+    assert big.dragging
+    assert big.last_tag_index == Option<u64>.Some(2u64)
+}
+
+test "a plain tag click views the clicked tag" {
+    let d = TagDragState.new(1u64, 2u64, Point { x: 0i32, y: 0i32 }, 1u8)
+    assert resolve_tag_release(d.clone(), Option<u32>.None, Option<u32>.Some(tag_from_index(2u32)), 0u16) == TagRelease.View(tag_from_index(2u32))
+    // A selected window does not change a plain click.
+    assert resolve_tag_release(d, Option<u32>.Some(7u32), Option<u32>.None, 0u16) == TagRelease.View(tag_from_index(2u32))
+}
+
+test "a tag drag drops the focused window without following" {
+    let d = TagDragState.new(1u64, 0u64, Point { x: 0i32, y: 0i32 }, 1u8)
+    let dragged = tag_drag_motion(mut d, Point { x: 100i32, y: 0i32 }, Option<u64>.Some(1u64), DRAG_THRESHOLD)
+    let target = tag_from_index(1u32)
+    assert resolve_tag_release(dragged.clone(), Option<u32>.Some(7u32), Option<u32>.Some(target), 0u16)
+        == TagRelease.DropWindow { win: 7u32, tags: target, follow: false }
+    assert resolve_tag_release(dragged, Option<u32>.Some(7u32), Option<u32>.Some(target), MOD_ALT)
+        == TagRelease.DropWindow { win: 7u32, tags: target, follow: true }
+}
+
+test "a drag without a target or selected window does nothing" {
+    let d = TagDragState.new(1u64, 0u64, Point { x: 0i32, y: 0i32 }, 1u8)
+    let dragged = tag_drag_motion(mut d, Point { x: 100i32, y: 0i32 }, Option<u64>.None, DRAG_THRESHOLD)
+    assert resolve_tag_release(dragged.clone(), Option<u32>.Some(7u32), Option<u32>.None, 0u16) == TagRelease.None
+    assert resolve_tag_release(dragged, Option<u32>.None, Option<u32>.Some(tag_from_index(1u32)), 0u16) == TagRelease.None
+}
+
+test "alt and shift clicks move the focused window to the clicked tag" {
+    let d = TagDragState.new(1u64, 3u64, Point { x: 0i32, y: 0i32 }, 1u8)
+    let tags = tag_from_index(3u32)
+    assert resolve_tag_release(d.clone(), Option<u32>.Some(7u32), Option<u32>.None, MOD_ALT)
+        == TagRelease.DropWindow { win: 7u32, tags, follow: true }
+    assert resolve_tag_release(d.clone(), Option<u32>.Some(7u32), Option<u32>.None, MOD_SHIFT)
+        == TagRelease.DropWindow { win: 7u32, tags, follow: false }
+    // Shift without a window does not fall back to viewing.
+    assert resolve_tag_release(d, Option<u32>.None, Option<u32>.None, MOD_SHIFT) == TagRelease.None
+}
+
+test "selected window lookup is per monitor" {
+    let s = mrt_state()
+    let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+    mon.selected = Option<u32>.Some(42u32)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), 0u64, mon)
+    assert selected_window_on(s.model, 1u64) == Option<u32>.Some(42u32)
+    assert selected_window_on(s.model, 99u64) == Option<u32>.None
+}
+
+test "client at root finds the topmost visible client" {
+    let s = mrt_state()
+    mrt_add_floating(mut s, 7u32, Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 })
+    assert client_at_root(s, Point { x: 150i32, y: 120i32 }) == Option<u32>.Some(7u32)
+    assert client_at_root(s, Point { x: 10i32, y: 10i32 }) == Option<u32>.None
+}
+
+test "stacked clients resolve topmost first" {
+    let s = mrt_state()
+    mrt_add_floating(mut s, 7u32, Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 })
+    mrt_add_floating(mut s, 8u32, Rect { x: 120i32, y: 120i32, w: 200i32, h: 100i32 })
+    // 8 was added last, so it sits above 7 in the z order.
+    assert client_at_root(s, Point { x: 150i32, y: 130i32 }) == Option<u32>.Some(8u32)
+}

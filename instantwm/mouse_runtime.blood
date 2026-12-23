@@ -1,0 +1,597 @@
+namespace instantwm
+
+// Mouse workflows for the runtime: bar hit testing and the compiled button
+// map, tag click/drag state, and floating resize edges.
+// Ported from the Rust original:
+//   src/bar/model.rs          hit_test (used through bar.blood)
+//   src/config/buttons.rs     default button bindings
+//   src/mouse/drag/tag.rs      tag click/drag release policy
+//   src/mouse/resize.rs       resize direction from a hit point
+//   src/types/input.rs        ResizeDirection
+//
+// Everything here is pure policy: geometry, hit resolution and state
+// transitions. The runtime in runtime.blood applies the results (view tags,
+// move clients, ask the backend to begin an interactive drag).
+
+/// Pointer travel (Manhattan distance) before an armed tag click becomes a
+/// drag (Rust src/mouse/constants.rs).
+pub const DRAG_THRESHOLD: i32 = 5
+
+pub fn i32_abs(v: i32) -> i32 {
+    if v < 0 { 0 - v } else { v }
+}
+
+pub fn manhattan(a: Point, b: Point) -> i32 {
+    i32_abs(a.x - b.x) + i32_abs(a.y - b.y)
+}
+
+// ---------------------------------------------------------------------------
+// Floating resize edges
+// ---------------------------------------------------------------------------
+
+/// Which window edges the pointer is near. A corner sets two sides.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct ResizeEdges { pub left: bool, pub right: bool, pub top: bool, pub bottom: bool }
+
+pub fn ResizeEdges.none() -> ResizeEdges {
+    ResizeEdges { left: false, right: false, top: false, bottom: false }
+}
+
+pub fn ResizeEdges.any(e: ResizeEdges) -> bool {
+    e.left || e.right || e.top || e.bottom
+}
+
+pub fn ResizeEdges.horizontal(e: ResizeEdges) -> bool { e.left || e.right }
+
+pub fn ResizeEdges.vertical(e: ResizeEdges) -> bool { e.top || e.bottom }
+
+/// Edges of `rect` within `threshold` pixels of `p`, or none when the point is
+/// away from every border. Points outside the rect but inside the threshold
+/// band still count (the pointer may sit just past the border).
+pub fn edge_hit(rect: Rect, p: Point, threshold: i32) -> ResizeEdges {
+    let t = if threshold < 0 { 0 } else { threshold }
+    let none = ResizeEdges.none()
+    if p.x < rect.x - t || p.x >= rect.x + rect.w + t { return none }
+    if p.y < rect.y - t || p.y >= rect.y + rect.h + t { return none }
+    ResizeEdges {
+        left: p.x <= rect.x + t,
+        right: p.x >= rect.x + rect.w - t,
+        top: p.y <= rect.y + t,
+        bottom: p.y >= rect.y + rect.h - t,
+    }
+}
+
+/// Cursor shape for an edge hit: double arrows along the free axis, a fleur
+/// for corners (Rust maps these to XC_left_ptr / XC_sb_h_double_arrow /
+/// XC_sb_v_double_arrow / XC_fleur).
+pub fn edge_cursor(e: ResizeEdges) -> u32 {
+    if !ResizeEdges.any(e) { return CURSOR_LEFT_PTR }
+    if (e.left && (e.top || e.bottom)) || (e.right && (e.top || e.bottom)) { return CURSOR_FLEUR }
+    if ResizeEdges.horizontal(e) { return CURSOR_SB_H }
+    if ResizeEdges.vertical(e) { return CURSOR_SB_V }
+    CURSOR_LEFT_PTR
+}
+
+// ---------------------------------------------------------------------------
+// Bar geometry
+// ---------------------------------------------------------------------------
+
+/// The monitor that owns a bar window, and whether it is the bottom bar.
+pub fn bar_owner(m: Model, win: u32) -> Option<(Monitor, bool)> {
+    for mon in m.monitors.view_of() {
+        if mon.bar_win == win && win != 0u32 {
+            return Option<(Monitor, bool)>.Some((mon.clone(), false))
+        }
+        if (mon.bottom_bar_win == win || mon.bottom_indicator_win == win) && win != 0u32 {
+            return Option<(Monitor, bool)>.Some((mon.clone(), true))
+        }
+    }
+    Option<(Monitor, bool)>.None
+}
+
+/// Root coordinates translated into a bar's local space (origin top-left of
+/// that bar).
+pub fn bar_local_point(mon: Monitor, is_bottom: bool, x: i32, y: i32) -> Point {
+    let bar = if is_bottom { bar_bottom_rect(mon) } else { bar_top_rect(mon) }
+    Point { x: x - bar.x, y: y - bar.y }
+}
+
+fn bar_rect_of(mon: Monitor, is_bottom: bool) -> Rect {
+    if is_bottom { bar_bottom_rect(mon) } else { bar_top_rect(mon) }
+}
+
+/// Hit test one monitor's bar at root coordinates. `is_bottom` picks the bar
+/// window the event came from. Uses the Widths fallback (7 px/byte), which is
+/// exactly what `TextMetrics.Approx` paints with; a backend with real metrics
+/// must later thread the painted Widths through here too.
+pub fn bar_position_on_monitor(
+    s: CoreState, mon: Monitor, is_bottom: bool, x: i32, y: i32,
+) -> BarPosition {
+    let rect = bar_rect_of(mon, is_bottom)
+    let local = bar_local_point(mon, is_bottom, x, y)
+    let snap = bar_snapshot_for_monitor(s, mon, rect)
+    hit_test(snap, local.x, local.y, Option<BarHover>.None)
+}
+
+/// Resolve root coordinates against every monitor's bar rects. Returns the
+/// monitor id, whether it was the bottom bar, and the bar position.
+pub fn bar_position_at_root(s: CoreState, x: i32, y: i32) -> Option<(u64, bool, BarPosition)> {
+    let p = Point { x, y }
+    for mon in s.model.monitors.view_of() {
+        if s.config.bar.show && Monitor.shows_bar(mon) && Rect.contains_point(bar_top_rect(mon), p) {
+            let pos = bar_position_on_monitor(s, mon.clone(), false, x, y)
+            return Option<(u64, bool, BarPosition)>.Some((mon.id, false, pos))
+        }
+        if s.config.bar.show && mon.show_bottom_bar && Rect.contains_point(bar_bottom_rect(mon), p) {
+            let pos = bar_position_on_monitor(s, mon.clone(), true, x, y)
+            return Option<(u64, bool, BarPosition)>.Some((mon.id, true, pos))
+        }
+    }
+    Option<(u64, bool, BarPosition)>.None
+}
+
+/// Topmost visible client under a root point (grabbed button events are
+/// reported on the root window, so the press handler resolves the client).
+pub fn client_at_root(s: CoreState, p: Point) -> Option<u32> {
+    for mon in s.model.monitors.view_of() {
+        if !Rect.contains_point(mon.rect, p) { continue }
+        let sel = Monitor.visible_tags(mon.clone())
+        let z = mon.z_order.clone()
+        let i = z.len()
+        while i > 0 {
+            i -= 1
+            let w = z.get(i) ?? 0u32
+            for c in mon.clients.view_of() {
+                if c.win == w && Client.is_visible(c.clone(), sel) && Rect.contains_point(c.geo, p) {
+                    return Option<u32>.Some(w)
+                }
+            }
+        }
+    }
+    Option<u32>.None
+}
+
+/// The tag cell under root coordinates, as a 0-based tag index.
+pub fn tag_index_at_root(s: CoreState, x: i32, y: i32) -> Option<u64> {
+    match bar_position_at_root(s, x, y) {
+        .Some(hit) => match hit.2 {
+            .Tag(idx) => Option<u64>.Some(idx),
+            _ => Option<u64>.None,
+        },
+        .None => Option<u64>.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compiled button map (src/config/buttons.rs)
+// ---------------------------------------------------------------------------
+
+/// What a bar button press asks the runtime to do. Most entries become a
+/// regular `KeyAction`; the rest need runtime state (drag, window identity).
+@derive(std.Eq, std.Show)
+pub enum BarPress {
+    None,
+    Key(KeyAction),
+    /// Arm a tag click/drag for this 0-based tag index.
+    DragTag(u64),
+    FocusWindow(u32),
+    CloseWindow(u32),
+    ToggleLockWindow(u32),
+    Spawn(Vec<str>),
+    /// Draw the selected window interactively (resize).
+    DrawWindow,
+}
+
+fn bar_spawn(move argv: Vec<str>) -> BarPress { BarPress.Spawn(argv) }
+
+fn bar_tag_press(idx: u64, button: u8, mods: u16) -> BarPress {
+    let tag = idx.to_u32() + 1u32
+    match button {
+        1u8 => {
+            if mods & MOD_SUPER != 0u16 { return BarPress.Key(.SetClientTag(tag)) }
+            // Plain, Alt and Shift left all arm the drag; release decides.
+            BarPress.DragTag(idx)
+        }
+        3u8 => {
+            if mods & MOD_SUPER != 0u16 { BarPress.Key(.ToggleClientTag(tag)) }
+            else { BarPress.Key(.ToggleViewTag(tag)) }
+        }
+        4u8 => {
+            if mods & MOD_SUPER != 0u16 { BarPress.Key(named_action("shift_view_left")) }
+            else { BarPress.Key(named_action("scroll_left")) }
+        }
+        5u8 => {
+            if mods & MOD_SUPER != 0u16 { BarPress.Key(named_action("shift_view_right")) }
+            else { BarPress.Key(named_action("scroll_right")) }
+        }
+        _ => BarPress.None,
+    }
+}
+
+fn bar_layout_press(button: u8) -> BarPress {
+    match button {
+        1u8 => BarPress.Key(named_action("layout_menu")),
+        2u8 => BarPress.Key(named_action("reset_layout")),
+        3u8 => BarPress.Key(named_action("cycle_layout_next")),
+        _ => BarPress.None,
+    }
+}
+
+fn bar_title_press(win: u32, button: u8, mods: u16) -> BarPress {
+    match button {
+        1u8 => if mods & MOD_SUPER != 0u16 {
+            BarPress.Key(named_action("edge_scratchpad_toggle"))
+        } else {
+            BarPress.FocusWindow(win)
+        },
+        2u8 => BarPress.CloseWindow(win),
+        3u8 => if mods & MOD_SUPER != 0u16 {
+            bar_spawn(["instantnotify"])
+        } else {
+            BarPress.FocusWindow(win)
+        },
+        4u8 => if mods & MOD_SHIFT != 0u16 {
+            BarPress.None // reorder is not in the action catalog yet
+        } else if mods & MOD_CONTROL != 0u16 {
+            BarPress.None // aspect scale is not in the action catalog yet
+        } else {
+            BarPress.Key(named_action("focus_prev"))
+        },
+        5u8 => if mods & MOD_SHIFT != 0u16 {
+            BarPress.None
+        } else if mods & MOD_CONTROL != 0u16 {
+            BarPress.None
+        } else {
+            BarPress.Key(named_action("focus_next"))
+        },
+        _ => BarPress.None,
+    }
+}
+
+fn bar_status_press(button: u8, mods: u16) -> BarPress {
+    let super_held = mods & MOD_SUPER != 0u16
+    let shift_held = mods & MOD_SHIFT != 0u16
+    let ctrl_held = mods & MOD_CONTROL != 0u16
+    match button {
+        1u8 => if super_held && ctrl_held {
+            bar_spawn(["instantnotify"])
+        } else if super_held && shift_held {
+            bar_spawn(["pavucontrol"])
+        } else if super_held {
+            bar_spawn(["ins", "settings", "--gui"])
+        } else {
+            bar_spawn(["ins", "launch"])
+        },
+        2u8 => if super_held {
+            bar_spawn(["ins", "assist", "volume", "mute"])
+        } else {
+            BarPress.Key(named_action("terminal"))
+        },
+        3u8 => if super_held {
+            bar_spawn(["spoticli", "m"])
+        } else {
+            // Rust ROFI_WINDOW_SWITCH (src/config/commands_common.rs).
+            bar_spawn([
+                "rofi", "-show", "window",
+                "-kb-row-down", "Alt+Tab,Down",
+                "-kb-row-up", "Alt+Ctrl+Tab,Up",
+                "-kb-accept-entry", "!Alt_L,!Alt+Tab,Return",
+                "-me-select-entry", "",
+                "-me-accept-entry", "MousePrimary",
+                "-theme", "/usr/share/instantdotfiles/rootconfig/rofi/appmenu.rasi",
+            ])
+        },
+        4u8 => if super_held {
+            bar_spawn(["ins", "assist", "bright", "+"])
+        } else {
+            bar_spawn(["ins", "assist", "volume", "+"])
+        },
+        5u8 => if super_held {
+            bar_spawn(["ins", "assist", "bright", "-"])
+        } else {
+            bar_spawn(["ins", "assist", "volume", "-"])
+        },
+        _ => BarPress.None,
+    }
+}
+
+fn bar_startmenu_press(button: u8, mods: u16) -> BarPress {
+    match button {
+        1u8 => if mods & MOD_SHIFT != 0u16 {
+            BarPress.Key(named_action_args("mode_toggle", ["prefix"]))
+        } else {
+            bar_spawn(["instantstartmenu"])
+        },
+        3u8 => bar_spawn(["quickmenu"]),
+        _ => BarPress.None,
+    }
+}
+
+fn bar_shutdown_press(button: u8) -> BarPress {
+    match button {
+        1u8 => bar_spawn(["instantshutdown"]),
+        2u8 => bar_spawn(["instantlock", "-o"]),
+        3u8 => bar_spawn([".config/instantos/default/lockscreen"]),
+        _ => BarPress.None,
+    }
+}
+
+/// Map a bar position plus button/modifiers to the compiled default action.
+/// `mods` must already be cleaned of CapsLock/numlock.
+pub fn bar_press_for(pos: BarPosition, button: u8, mods: u16) -> BarPress {
+    match pos {
+        .StartMenu => bar_startmenu_press(button, mods),
+        .Tag(idx) => bar_tag_press(idx, button, mods),
+        .LayoutSymbol => bar_layout_press(button),
+        .WinTitle(win) => bar_title_press(win, button, mods),
+        .CloseButton(win) => match button {
+            1u8 => BarPress.CloseWindow(win),
+            3u8 => BarPress.ToggleLockWindow(win),
+            _ => BarPress.None,
+        },
+        .ResizeWidget(_) => if button == 1u8 { BarPress.DrawWindow } else { BarPress.None },
+        .StatusText => bar_status_press(button, mods),
+        .ShutDown => bar_shutdown_press(button),
+        // The systray host owns its own items; the WM has no tray model here.
+        .SystrayItem(_) => BarPress.None,
+        .SystrayMenuItem(_) => BarPress.None,
+        .Root => BarPress.None,
+    }
+}
+
+/// Button grabs the runtime asks the backend for. Bar bindings arrive without
+/// grabs (the bar window selects button events itself); client and root chords
+/// need a passive grab to reach the WM at all.
+pub fn compiled_mouse_binds() -> Vec<MouseBind> {
+    [
+        MouseBind { target: .ClientWin, mods: MOD_SUPER, button: 1u8 },
+        MouseBind { target: .ClientWin, mods: MOD_SUPER, button: 2u8 },
+        MouseBind { target: .ClientWin, mods: MOD_SUPER, button: 3u8 },
+        MouseBind { target: .ClientWin, mods: MOD_SUPER | MOD_SHIFT, button: 1u8 },
+        MouseBind { target: .ClientWin, mods: MOD_SUPER | MOD_ALT, button: 3u8 },
+        MouseBind { target: .Root, mods: MOD_SUPER, button: 1u8 },
+        MouseBind { target: .Root, mods: MOD_SUPER, button: 3u8 },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Tag click / drag (src/mouse/drag/tag.rs)
+// ---------------------------------------------------------------------------
+
+/// Armed tag interaction: a click stays armed until release so modifiers act
+/// the same on X11 and Wayland; motion past DRAG_THRESHOLD promotes it to a
+/// drag.
+@derive(std.Eq, std.Show)
+pub struct TagDragState {
+    pub initial_tag: u32,
+    pub initial_index: u64,
+    pub start: Point,
+    pub last: Point,
+    pub dragging: bool,
+    pub monitor_id: u64,
+    pub last_tag_index: Option<u64>,
+    pub button: u8,
+}
+
+pub fn TagDragState.new(monitor_id: u64, tag_index: u64, start: Point, button: u8) -> TagDragState {
+    TagDragState {
+        initial_tag: tag_from_index(tag_index.to_u32()),
+        initial_index: tag_index,
+        start,
+        last: start,
+        dragging: false,
+        monitor_id,
+        last_tag_index: Option<u64>.Some(tag_index),
+        button,
+    }
+}
+
+/// Feed one pointer position to an armed drag: record it, promote to dragging
+/// past the threshold, and remember the tag cell under the pointer.
+pub fn tag_drag_motion(mut d: TagDragState, p: Point, tag_hit: Option<u64>, threshold: i32) -> TagDragState {
+    d.last = p
+    if !d.dragging && manhattan(d.start, p) > threshold {
+        d.dragging = true
+    }
+    d.last_tag_index = tag_hit
+    d
+}
+
+/// What a tag release should do. The basic port covers views and moving one
+/// window; bulk tag transfers (Shift/Ctrl drag) are not wired yet.
+@derive(std.Eq, std.Show)
+pub enum TagRelease {
+    None,
+    View(u32),
+    DropWindow { win: u32, tags: u32, follow: bool },
+}
+
+/// Release policy from the Rust original: a plain click views the tag, a
+/// drag drops the focused window on the target tag, Alt follows it, and
+/// Alt/Shift clicks move the focused window to the clicked tag.
+pub fn resolve_tag_release(
+    d: TagDragState, selected: Option<u32>, final_tag: Option<u32>, mods: u16,
+) -> TagRelease {
+    let alt = mods & MOD_ALT != 0u16
+    if d.dragging {
+        let tags = match final_tag { .Some(t) => t, .None => return TagRelease.None }
+        match selected {
+            .Some(win) => TagRelease.DropWindow { win, tags, follow: alt },
+            .None => TagRelease.None,
+        }
+    } else if alt {
+        match selected {
+            .Some(win) => TagRelease.DropWindow { win, tags: d.initial_tag, follow: true },
+            .None => TagRelease.View(d.initial_tag),
+        }
+    } else if mods & MOD_SHIFT != 0u16 {
+        match selected {
+            .Some(win) => TagRelease.DropWindow { win, tags: d.initial_tag, follow: false },
+            .None => TagRelease.None,
+        }
+    } else {
+        TagRelease.View(d.initial_tag)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime glue (applied by runtime.blood)
+// ---------------------------------------------------------------------------
+
+/// Pointer hover over one bar, for painting.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct BarHoverState { pub monitor_id: u64, pub hover: BarHover }
+
+/// The selected window of one monitor, if any.
+pub fn selected_window_on(m: Model, mon_id: u64) -> Option<u32> {
+    match Model.monitor_index(m, mon_id) {
+        .Some(mi) => match m.monitors.get_cloned(mi) { .Some(mon) => mon.selected, .None => Option<u32>.None },
+        .None => Option<u32>.None,
+    }
+}
+
+/// Execute one resolved bar press. `mods` is already cleaned.
+pub fn apply_bar_press(
+    mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, mods: u16,
+) -> Vec<Effect> needs { Backend } {
+    let _ = win
+    match bar_position_at_root(rt.state, x, y) {
+        .Some(hit) => apply_bar_position(mut rt, hit.0, hit.2, button, x, y, mods),
+        .None => [],
+    }
+}
+
+/// Execute a press already resolved to a bar control (shared by real bar
+/// events and grabbed root events that land over a bar).
+pub fn apply_bar_position(
+    mut rt: Runtime, mon_id: u64, pos: BarPosition, button: u8, x: i32, y: i32, mods: u16,
+) -> Vec<Effect> needs { Backend } {
+    // Bar actions act on the monitor the bar belongs to.
+    rt.state.model.selected_mon = mon_id
+    rt.bar_hover = Option<BarHoverState>.Some(BarHoverState {
+        monitor_id: mon_id,
+        hover: BarHover.new(BarPosition.to_gesture(pos.clone())),
+    })
+    rt.dirty_bar = true
+    match bar_press_for(pos, button, mods) {
+        .None => [],
+        .Key(a) => execute_action(mut rt.state, a),
+        .DragTag(idx) => {
+            rt.tag_drag = Option<TagDragState>.Some(
+                TagDragState.new(mon_id, idx, Point { x, y }, button),
+            )
+            []
+        }
+        .FocusWindow(w) => {
+            let (_, fx) = focus_commit(mut rt.state.model, mon_id, Option<u32>.Some(w))
+            fx
+        }
+        .CloseWindow(w) => {
+            if Model.client_is_closable(rt.state.model, w) { [.CloseGraceful(w)] } else { [] }
+        }
+        .ToggleLockWindow(w) => toggle_lock_window(mut rt, w, mon_id),
+        .Spawn(argv) => [.Spawn { argv }],
+        .DrawWindow => {
+            match rt.state.selected_window() {
+                .Some(w) => { Backend.begin_interactive(w, true); [] },
+                .None => [],
+            }
+        }
+    }
+}
+
+/// Focus `win` on `mon_id`, then run the selected-window lock toggle on it.
+fn toggle_lock_window(mut rt: Runtime, win: u32, mon_id: u64) -> Vec<Effect> {
+    let (_, fx) = focus_commit(mut rt.state.model, mon_id, Option<u32>.Some(win))
+    let out = fx
+    for e in execute_action(mut rt.state, named_action("toggle_locked")).view_of() { out.push(e.clone()) }
+    out
+}
+
+/// Finish an armed tag click/drag at the release position.
+pub fn apply_bar_release(mut rt: Runtime, button: u8, x: i32, y: i32) -> Vec<Effect> {
+    let drag = match rt.tag_drag.clone() {
+        .Some(d) => d,
+        .None => return [],
+    }
+    if drag.button != button { return [] }
+    rt.tag_drag = Option<TagDragState>.None
+    let final_tag = match tag_index_at_root(rt.state, x, y) {
+        .Some(i) => Option<u32>.Some(tag_from_index(i.to_u32())),
+        .None => Option<u32>.None,
+    }
+    let selected = selected_window_on(rt.state.model, drag.monitor_id)
+    match resolve_tag_release(drag, selected, final_tag, rt.last_mods) {
+        .None => [],
+        .View(mask) => {
+            let _ = view_tags(mut rt.state.model, rt.state.model.selected_mon, mask, rt.state.config.tags.count)
+            rt.dirty_layout = true
+            []
+        }
+        .DropWindow { win, tags, follow } => {
+            let _ = set_client_tags(mut rt.state.model, win, tags, rt.state.config.tags.count)
+            if follow {
+                let _ = view_tags(mut rt.state.model, rt.state.model.selected_mon, tags, rt.state.config.tags.count)
+            }
+            rt.dirty_layout = true
+            []
+        }
+    }
+}
+
+/// Track an armed tag drag: record the pointer, promote past the threshold
+/// and remember the tag cell under it.
+pub fn update_tag_drag(mut rt: Runtime, x: i32, y: i32) {
+    let drag = match rt.tag_drag.clone() {
+        .Some(d) => d,
+        .None => return,
+    }
+    let hit = tag_index_at_root(rt.state, x, y)
+    rt.tag_drag = Option<TagDragState>.Some(
+        tag_drag_motion(mut drag, Point { x, y }, hit, DRAG_THRESHOLD),
+    )
+}
+
+/// Recompute the bar hover from root coordinates. Returns whether it changed.
+pub fn update_bar_hover(mut rt: Runtime, x: i32, y: i32) -> bool {
+    let drag_active = match rt.tag_drag.clone() {
+        .Some(d) => d.dragging,
+        .None => false,
+    }
+    let next = match bar_position_at_root(rt.state, x, y) {
+        .Some(hit) => Option<BarHoverState>.Some(BarHoverState {
+            monitor_id: hit.0,
+            hover: BarHover { gesture: BarPosition.to_gesture(hit.2), drag_active },
+        }),
+        .None => Option<BarHoverState>.None,
+    }
+    let changed = next != rt.bar_hover
+    rt.bar_hover = next
+    changed
+}
+
+/// The resize edges of the topmost visible floating window near `p`, if any.
+pub fn floating_edges_at(s: CoreState, p: Point) -> ResizeEdges {
+    let threshold = s.config.window.snap_threshold
+    for mon in s.model.monitors.view_of() {
+        let sel = Monitor.visible_tags(mon.clone())
+        for c in mon.clients.view_of() {
+            if c.mode.placement != .Floating { continue }
+            if !Client.is_visible(c.clone(), sel) { continue }
+            let edges = edge_hit(c.geo, p, threshold)
+            if ResizeEdges.any(edges) { return edges }
+        }
+    }
+    ResizeEdges.none()
+}
+
+/// Set the cursor for the floating edge under the pointer (only when it
+/// changes, so a motion burst does not flood the backend).
+pub fn update_resize_cursor(mut rt: Runtime, x: i32, y: i32) needs { Backend } {
+    let edges = floating_edges_at(rt.state, Point { x, y })
+    let shape = edge_cursor(edges)
+    if shape != rt.last_cursor {
+        rt.last_cursor = shape
+        Backend.set_cursor(shape)
+    }
+}

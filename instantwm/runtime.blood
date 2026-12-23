@@ -14,6 +14,18 @@ pub struct Runtime {
     pub status_source: StatusSource,
     /// Control socket server.
     pub ipc_server: IpcServer,
+    /// Pointer hover over a bar (monitor id + gesture/drag flag).
+    pub bar_hover: Option<BarHoverState>,
+    /// Armed tag click/drag, if any.
+    pub tag_drag: Option<TagDragState>,
+    /// Modifier mask of the last button press (releases carry no modifiers).
+    pub last_mods: u16,
+    /// Last cursor shape requested, to avoid redundant backend calls.
+    pub last_cursor: u32,
+    /// Interpolated geometry transitions (poll-timeout driven).
+    pub animations: AnimationQueue,
+    /// Monitor topology seen by the hook dispatcher.
+    pub hook_tracker: HookTracker,
 }
 
 /// Runtime wired to a status producer and an IPC server. Both may be empty
@@ -35,6 +47,12 @@ pub fn Runtime.new(
         exiting: false,
         status_source,
         ipc_server,
+        bar_hover: Option<BarHoverState>.None,
+        tag_drag: Option<TagDragState>.None,
+        last_mods: 0u16,
+        last_cursor: CURSOR_LEFT_PTR,
+        animations: AnimationQueue.new(),
+        hook_tracker: HookTracker.new(),
     }
 }
 
@@ -50,17 +68,7 @@ pub fn Runtime.close(move rt: Runtime) needs { std.sys.Process, std.sys.Net, std
 pub fn apply_effects(fx: Vec<Effect>) needs { Backend, std.sys.Process } {
     for e in fx.view_of() {
         match e.clone() {
-            .Spawn { argv } => {
-                if argv.is_empty() { continue }
-                let prog = argv[0].clone()
-                let cmd = std.sys.command(prog)
-                let i: u64 = 1
-                while i < argv.len() {
-                    std.sys.arg(mut cmd, argv[i].clone())
-                    i += 1
-                }
-                spawn_child(cmd)
-            }
+            .Spawn { argv } => spawn_argv(argv),
             .ShellSpawn { command } => {
                 let cmd = std.sys.command("sh")
                 std.sys.arg(mut cmd, "-c")
@@ -71,6 +79,19 @@ pub fn apply_effects(fx: Vec<Effect>) needs { Backend, std.sys.Process } {
             other => Backend.apply(other),
         }
     }
+}
+
+/// Spawn one argv detached from the WM (empty argv is a no-op).
+pub fn spawn_argv(argv: Vec<str>) needs { std.sys.Process } {
+    if argv.is_empty() { return }
+    let prog = argv[0].clone()
+    let cmd = std.sys.command(prog)
+    let i: u64 = 1
+    while i < argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+        i += 1
+    }
+    spawn_child(cmd)
 }
 
 /// Launch a detached child, ignoring failures (a WM keeps running when an
@@ -113,7 +134,9 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
             rt.dirty_bar = true
         }
         .ButtonRelease { target, button, x, y } => {
-            let _ = (target, button, x, y)
+            let out = handle_button_release(mut rt, target, button, x, y)
+            for e in out.view_of() { fx.push(e.clone()) }
+            rt.dirty_bar = true
         }
         .Motion { x, y } => {
             if rt.state.mode == .Overview {
@@ -133,8 +156,12 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
             for e in out.view_of() { fx.push(e.clone()) }
         }
         .Leave { win } => {
-            let _ = win
             rt.hover_win = .None
+            // Leaving a bar window drops its hover gesture.
+            if bar_owner(rt.state.model, win).is_some() {
+                rt.bar_hover = Option<BarHoverState>.None
+                rt.dirty_bar = true
+            }
         }
         .MapRequest { win } => {
             let props = Backend.read_props(win)
@@ -159,12 +186,14 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
         .Destroy { win } => {
             let out = unmanage_client(mut rt.state, win)
             for e in out.view_of() { fx.push(e.clone()) }
+            AnimationQueue.forget(mut rt.animations, win)
             rt.dirty_layout = true
         }
         .Unmap { win, synthetic } => {
             if !synthetic {
                 let out = unmanage_client(mut rt.state, win)
                 for e in out.view_of() { fx.push(e.clone()) }
+                AnimationQueue.forget(mut rt.animations, win)
                 rt.dirty_layout = true
             }
         }
@@ -250,55 +279,92 @@ fn bar_win_of(m: Model, win: u32) -> Option<u64> {
 
 /// Button press routing: bar windows first, then client title/interaction
 /// areas, then root bindings.
-fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32, mods: u16) -> Vec<Effect> {
+fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32, mods: u16) -> Vec<Effect> needs { Backend } {
     let cleaned = mod_clean(mods, rt.numlock)
+    rt.last_mods = cleaned
     match target {
-        .Bar(win) => {
-            // bar hit-testing lives in bar.blood; without it, map common
-            // chords: left on a tag cell toggles the view.
-            let _ = (win, x, y)
-            []
-        }
-        .Client(win) => {
-            let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
-            let key = chord_action(rt.state.config.clone(), .ClientWin, cleaned, button)
-            match key {
-                .Some(a) => execute_action(mut rt.state, a),
-                .None => {
-                    // focus + raise on click
-                    let (_, fx) = focus_commit(mut rt.state.model, rt.state.model.selected_mon, .Some(win))
-                    if rt.state.config.window.raise_floating_on_click && c.mode.placement == .Floating {
-                        let out = fx
-                        out.push(.RaiseWin(win))
-                        out
-                    } else {
-                        fx
-                    }
-                }
-            }
-        }
+        .Bar(win) => apply_bar_press(mut rt, win, button, x, y, cleaned),
+        .Client(win) => client_press(mut rt, win, button, x, y, cleaned),
         .Root => {
-            let key = chord_action(rt.state.config.clone(), .Root, cleaned, button)
-            match key {
-                .Some(a) => execute_action(mut rt.state, a),
-                .None => {
-                    // clicking an empty monitor area selects that monitor
-                    let target_mon: Option<u64> = .None
-                    for mon in rt.state.model.monitors.view_of() {
-                        if Rect.contains_point(mon.rect, Point { x, y }) { target_mon = .Some(mon.id) }
-                    }
-                    match target_mon {
-                        .Some(id) => {
-                            rt.state.model.selected_mon = id
-                            let (_, fx) = focus_commit(mut rt.state.model, id, .None)
-                            fx
+            // Grabbed button events are reported on the root window even when
+            // the pointer is over a bar or a client, so resolve those first.
+            match bar_position_at_root(rt.state, x, y) {
+                .Some(hit) => apply_bar_position(mut rt, hit.0, hit.2, button, x, y, cleaned),
+                .None => match client_at_root(rt.state, Point { x, y }) {
+                    .Some(win) => client_press(mut rt, win, button, x, y, cleaned),
+                    .None => {
+                        let key = chord_action(rt.state.config.clone(), .Root, cleaned, button)
+                        match key {
+                            .Some(a) => execute_action(mut rt.state, a),
+                            .None => {
+                                // clicking an empty monitor area selects that monitor
+                                let target_mon: Option<u64> = .None
+                                for mon in rt.state.model.monitors.view_of() {
+                                    if Rect.contains_point(mon.rect, Point { x, y }) { target_mon = .Some(mon.id) }
+                                }
+                                match target_mon {
+                                    .Some(id) => {
+                                        rt.state.model.selected_mon = id
+                                        let (_, fx) = focus_commit(mut rt.state.model, id, .None)
+                                        fx
+                                    }
+                                    .None => [],
+                                }
+                            }
                         }
-                        .None => [],
                     }
-                }
+                },
             }
         }
     }
+}
+
+/// Press on a client: floating-edge resize, Super+drag move/resize, compiled
+/// chord, or plain focus+raise. Title-bar drags are not modeled: this backend
+/// has no title area on clients, so Super+LMB anywhere on the client moves.
+fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: u16) -> Vec<Effect> needs { Backend } {
+    let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
+    let p = Point { x, y }
+    let threshold = rt.state.config.window.snap_threshold
+    // Floating window border: a press on the edge starts a resize.
+    if button == 1u8 && cleaned == 0u16 && c.mode.placement == .Floating
+        && ResizeEdges.any(edge_hit(c.geo, p, threshold)) {
+        Backend.begin_interactive(win, true)
+        return []
+    }
+    // Super+drag: interactive move (LMB) / resize (RMB).
+    if cleaned & MOD_SUPER != 0u16 {
+        if button == 1u8 {
+            Backend.begin_interactive(win, false)
+            return []
+        }
+        if button == 3u8 {
+            Backend.begin_interactive(win, true)
+            return []
+        }
+    }
+    let key = chord_action(rt.state.config.clone(), .ClientWin, cleaned, button)
+    match key {
+        .Some(a) => execute_action(mut rt.state, a),
+        .None => {
+            // focus + raise on click
+            let (_, fx) = focus_commit(mut rt.state.model, rt.state.model.selected_mon, .Some(win))
+            if rt.state.config.window.raise_floating_on_click && c.mode.placement == .Floating {
+                let out = fx
+                out.push(.RaiseWin(win))
+                out
+            } else {
+                fx
+            }
+        }
+    }
+}
+
+/// Button release: finish an armed tag click/drag. Releases carry no modifier
+/// state in the backend event, so the press-time mask is used.
+fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32) -> Vec<Effect> {
+    let _ = target
+    apply_bar_release(mut rt, button, x, y)
 }
 
 /// Compiled default button bindings (subset of buttons.rs).
@@ -311,11 +377,18 @@ fn chord_action(cfg: EffectiveConfig, target: ButtonBindTarget, mods: u16, butto
         (ButtonBindTarget.ClientWin, m, 1) if m == MOD_SUPER | MOD_SHIFT => .Some(named_action("toggle_floating")),
         (ButtonBindTarget.Root, m, 1) if m == 0 => .Some(named_action("spawn")),
         (ButtonBindTarget.Root, m, 3) if m == 0 => .Some(named_action("window_menu")),
+        (ButtonBindTarget.Root, m, 1) if m == MOD_SUPER => .Some(named_action("edge_scratchpad_toggle")),
+        (ButtonBindTarget.Root, m, 3) if m == MOD_SUPER => .Some(named_action_args("spawn", ["instantnotify"])),
         _ => Option<KeyAction>.None,
     }
 }
 
-fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> {
+fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend } {
+    // Bar hover, armed tag drag tracking and floating-edge cursors.
+    update_tag_drag(mut rt, x, y)
+    if update_bar_hover(mut rt, x, y) { rt.dirty_bar = true }
+    update_resize_cursor(mut rt, x, y)
+
     // hover selection: pointer over a monitor selects it (focus follows
     // mouse policy gates client focusing, not monitor selection).
     for mon in rt.state.model.monitors.view_of() {
@@ -325,6 +398,9 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> {
             }
         }
     }
+    // A tag drag or a bar hover owns the pointer until release/leave.
+    if rt.tag_drag.is_some() { return [] }
+    if rt.bar_hover.is_some() { return [] }
     // hover focus
     if rt.state.config.window.ffm == .Off { return [] }
     let hovered: Option<u32> = .None
@@ -532,8 +608,7 @@ pub fn reconcile_outputs(mut rt: Runtime) -> Vec<Effect> needs { Backend } {
 /// events per tick, applies effects, ticks the status source and IPC server,
 /// repaints dirty bars and flushes. Stops when the state says so.
 pub fn run(mut rt: Runtime) needs {
-    Backend, std.sys.Poll, std.sys.Clock, std.sys.Process,
-    std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env,
+    Backend, TextMetrics, std.sys.Host,
 } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     let fd = Backend.fd()
@@ -546,26 +621,55 @@ pub fn run(mut rt: Runtime) needs {
         }
         .None => {}
     }
-    // initial arrangement + first paint
+    // Startup integration (exec/exec_once, aliases, autostart).
+    run_startup(mut rt)
+
+    // Initial arrangement + first paint. Nothing is displayed yet, so every
+    // Configure applies immediately.
+    let now = std.sys.Clock.now()
     let initial = layout_all(mut rt.state)
-    apply_effects(initial)
-    paint_bars(mut rt.state)
+    apply_effects(enqueue_animations(mut rt, initial, now))
+    paint_runtime_bars(mut rt)
     Backend.flush()
     loop {
         if rt.state.running == false { break }
+        // Animation frames need a short poll timeout; otherwise stay idle.
+        let timeout = if AnimationQueue.is_active(rt.animations) { ANIMATION_FRAME_NS } else { IDLE_POLL_NS }
         let events: Vec<std.sys.PollEvent> = []
-        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(50000000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(timeout))? } catch { std.sys.IoError { .. } => 0u64 }
         let guard: u64 = 0
         loop {
             match Backend.next_event() {
                 .Some(ev) => {
                     let fx = handle_event(mut rt, ev)
-                    apply_effects(fx)
+                    let now = std.sys.Clock.now()
+                    apply_effects(enqueue_animations(mut rt, fx, now))
                     guard += 1
                     if guard > 10000 { break }
                 }
                 .None => break,
             }
+        }
+
+        // Monitor hooks: topology diff -> configured actions. The Rust
+        // original exports INSTANTWM_HOOK_EVENT/MONITOR(S) around the spawn;
+        // Host Env has no setter, so the actions run without those variables
+        // (see run_startup's notes).
+        let hooks = monitor_hook_tick(mut rt)
+        if !hooks.is_empty() {
+            for hook in hooks.view_of() {
+                let fx = execute_action(mut rt.state, hook.action.clone())
+                apply_effects(fx)
+            }
+            rt.dirty_layout = true
+            rt.dirty_bar = true
+        }
+
+        // Animation frames: one Configure per active window per tick.
+        let frames = AnimationQueue.tick(mut rt.animations, std.sys.Clock.now())
+        if !frames.is_empty() {
+            apply_effects(frames)
+            rt.dirty_bar = true
         }
 
         // Status producer: at most one bounded read/timer step.
@@ -602,17 +706,57 @@ pub fn run(mut rt: Runtime) needs {
 
         if rt.dirty_layout {
             let fx = layout_all(mut rt.state)
-            apply_effects(fx)
+            let now = std.sys.Clock.now()
+            apply_effects(enqueue_animations(mut rt, fx, now))
             rt.dirty_layout = false
             rt.dirty_bar = true
         }
         if rt.dirty_bar {
-            paint_bars(mut rt.state)
+            paint_runtime_bars(mut rt)
             rt.dirty_bar = false
         }
         Backend.flush()
     }
     let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Startup work of the Rust original (runtime.rs run_startup_commands):
+/// default application aliases, autostart unless INSTANTWM_AUTOSTART=0, then
+/// exec_once and exec commands.
+///
+/// Two startup pieces stay unwired, deliberately:
+/// - INSTANTWM_SOCKET cannot be exported to children: Host Env has no setter,
+///   and reaching libc's setenv would need a `setenv` entry in package.blood's
+///   ffi symbol list.
+/// - The wallpaper is not spawned: EffectiveConfig has no wallpaper field
+///   (the Rust original sets it through the IPC `wallpaper` command).
+fn run_startup(mut rt: Runtime) needs { std.sys.Process, std.sys.Env } {
+    spawn_argv(ensure_default_aliases_argv())
+    let autostart = autostart_enabled(std.sys.Env.var("INSTANTWM_AUTOSTART"))
+    spawn_argv(autostart_argv(autostart))
+    run_exec_once(rt.state.config.exec_once.clone())
+    run_exec(rt.state.config.exec.clone())
+}
+
+/// One monitor-hook step: snapshot the topology, let the tracker diff it, and
+/// resolve matching hooks into actions (with the env pairs the runtime cannot
+/// currently export).
+fn monitor_hook_tick(mut rt: Runtime) -> Vec<HookRun> {
+    let snaps = snapshot_monitors(rt.state.model)
+    if snaps.is_empty() { return [] }
+    let events = HookTracker.tick(mut rt.hook_tracker, snaps.clone())
+    if events.is_empty() { return [] }
+    let monitors: Vec<str> = []
+    for m in snaps.view_of() { if !m.name.is_empty() { monitors.push(m.name.clone()) } }
+    hook_dispatch(rt.state.config.clone(), events, monitors)
+}
+
+/// Paint every bar with the runtime's current pointer hover.
+fn paint_runtime_bars(mut rt: Runtime) needs { Backend, TextMetrics } {
+    match rt.bar_hover {
+        .Some(h) => paint_bars_with(mut rt.state, h.monitor_id, h.hover),
+        .None => paint_bars(mut rt.state),
+    }
 }
 
 fn net_wm_state_apply(mut rt: Runtime, win: u32, first: u32, second: u32, on: bool) -> Vec<Effect> {
@@ -659,3 +803,187 @@ fn net_wm_state_apply(mut rt: Runtime, win: u32, first: u32, second: u32, on: bo
         fx
     }
 
+// ---------------------------------------------------------------------------
+// Animation queue
+// ---------------------------------------------------------------------------
+//
+// Minimal geometry-transition engine: layout asks for a target Configure, the
+// queue interpolates from the last displayed rectangle and the poll timeout
+// drives the frames. Ported from Rust src/animation.rs (ease-out cubic,
+// duration policy, distance threshold) and src/constants/animation.rs.
+
+/// Default animation duration in milliseconds (Rust DEFAULT_ANIMATION_MILLIS).
+pub const DEFAULT_ANIMATION_MS: u64 = 167
+
+/// Below this maximum axis delta a move is not worth animating
+/// (Rust DISTANCE_THRESHOLD).
+pub const ANIMATION_DISTANCE_THRESHOLD: i32 = 5
+
+/// Poll timeout while frames are pending (~60 Hz).
+pub const ANIMATION_FRAME_NS: u64 = 16000000
+
+/// Idle poll timeout.
+pub const IDLE_POLL_NS: u64 = 50000000
+
+/// Cap on tracked displayed rectangles; past it the cache restarts (window
+/// ids are recycled rarely, so this only guards against unbounded growth).
+pub const ANIMATION_DISPLAYED_CAP: u64 = 1024
+
+/// One in-flight geometry transition.
+pub struct WindowAnimation {
+    pub win: u32,
+    pub from: Rect,
+    pub to: Rect,
+    pub started_ns: u64,
+    pub duration_ns: u64,
+}
+
+/// Geometry animations plus the last displayed rectangle per window (the
+/// origin a retarget continues from).
+pub struct AnimationQueue {
+    pub entries: Vec<WindowAnimation>,
+    pub displayed: Map<u32, Rect>,
+}
+
+pub fn AnimationQueue.new() -> AnimationQueue {
+    AnimationQueue { entries: [], displayed: Map.new() }
+}
+
+pub fn AnimationQueue.is_active(q: AnimationQueue) -> bool { !q.entries.is_empty() }
+
+/// The last rectangle shown for `win`, if any.
+pub fn AnimationQueue.displayed_rect(q: AnimationQueue, win: u32) -> Option<Rect> {
+    q.displayed.lookup(win)
+}
+
+/// Rust ease_out_cubic: `1 + (t - 1)^3`.
+pub fn ease_out_cubic(t: f64) -> f64 {
+    let p = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let u = p - 1.0
+    1.0 + u * u * u
+}
+
+/// Rust f64::round (half away from zero) without relying on the cast mode.
+fn animation_round(v: f64) -> i32 {
+    if v >= 0.0 { (v + 0.5).to_i32() } else { 0 - (0.0 - v + 0.5).to_i32() }
+}
+
+fn animation_lerp(from: i32, to: i32, eased: f64) -> i32 {
+    animation_round(from.to_f64() + (to - from).to_f64() * eased)
+}
+
+/// Interpolate a rectangle using the animation's easing and rounding.
+pub fn interpolate_rect(from: Rect, to: Rect, linear_progress: f64) -> Rect {
+    let eased = ease_out_cubic(linear_progress)
+    Rect {
+        x: animation_lerp(from.x, to.x, eased),
+        y: animation_lerp(from.y, to.y, eased),
+        w: animation_lerp(from.w, to.w, eased),
+        h: animation_lerp(from.h, to.h, eased),
+    }
+}
+
+/// Largest per-axis delta between two rectangles.
+pub fn rect_max_delta(a: Rect, b: Rect) -> i32 {
+    let d = i32_abs(a.x - b.x)
+    if i32_abs(a.y - b.y) > d { d = i32_abs(a.y - b.y) }
+    if i32_abs(a.w - b.w) > d { d = i32_abs(a.w - b.w) }
+    if i32_abs(a.h - b.h) > d { d = i32_abs(a.h - b.h) }
+    d
+}
+
+/// Duration policy: no animation when disabled, when the transition is
+/// shorter than the distance threshold, or for a non-positive speed. Speed
+/// scales the default duration (2x speed = half the time).
+pub fn animation_duration_ns(cfg: AnimationsCfg, from: Rect, to: Rect) -> u64 {
+    if !cfg.enabled { return 0u64 }
+    if rect_max_delta(from, to) <= ANIMATION_DISTANCE_THRESHOLD { return 0u64 }
+    if cfg.speed <= 0.0 { return 0u64 }
+    let ms = DEFAULT_ANIMATION_MS.to_f64() / cfg.speed
+    if ms <= 0.0 { return 0u64 }
+    (ms * 1000000.0).to_u64()
+}
+
+/// Record a rectangle as displayed, bounding the cache.
+pub fn AnimationQueue.remember(mut q: AnimationQueue, win: u32, rect: Rect) {
+    q.displayed.insert(win, rect)
+    if q.displayed.len() > ANIMATION_DISPLAYED_CAP { q.displayed = Map.new() }
+}
+
+/// Forget a destroyed/unmapped window.
+pub fn AnimationQueue.forget(mut q: AnimationQueue, win: u32) {
+    let kept: Vec<WindowAnimation> = []
+    let entries = std.mem.take(mut q.entries)
+    for a in entries.view_of() { if a.win != win { kept.push(a.clone()) } }
+    q.entries = move kept
+}
+
+/// Arm a transition to `to`. Returns true when it was queued (the caller must
+/// not apply the target Configure now); false means apply it immediately.
+pub fn AnimationQueue.start(
+    mut q: AnimationQueue, win: u32, to: Rect, now_ns: u64, cfg: AnimationsCfg,
+) -> bool {
+    let from = match q.displayed.lookup(win) {
+        .Some(r) => r,
+        .None => {
+            // First sight of this window: no origin to animate from.
+            AnimationQueue.remember(mut q, win, to)
+            return false
+        }
+    }
+    if from == to { return false }
+    let duration = animation_duration_ns(cfg, from, to)
+    if duration == 0u64 {
+        AnimationQueue.remember(mut q, win, to)
+        return false
+    }
+    // Retarget: keep the newest transition only.
+    let kept: Vec<WindowAnimation> = []
+    let entries = std.mem.take(mut q.entries)
+    for a in entries.view_of() { if a.win != win { kept.push(a.clone()) } }
+    q.entries = move kept
+    q.entries.push(WindowAnimation { win, from, to, started_ns: now_ns, duration_ns: duration })
+    true
+}
+
+/// One frame per active transition, dropping finished ones.
+pub fn AnimationQueue.tick(mut q: AnimationQueue, now_ns: u64) -> Vec<Effect> {
+    let fx: Vec<Effect> = []
+    let keep: Vec<WindowAnimation> = []
+    let entries = std.mem.take(mut q.entries)
+    for a in entries.view_of() {
+        let elapsed = if now_ns > a.started_ns { now_ns - a.started_ns } else { 0u64 }
+        let t = if a.duration_ns == 0u64 {
+            1.0
+        } else {
+            let raw = elapsed.to_f64() / a.duration_ns.to_f64()
+            if raw > 1.0 { 1.0 } else { raw }
+        }
+        let rect = interpolate_rect(a.from, a.to, t)
+        fx.push(.Configure { win: a.win, rect })
+        if t < 1.0 {
+            keep.push(a.clone())
+            q.displayed.insert(a.win, rect)
+        } else {
+            q.displayed.insert(a.win, a.to)
+        }
+    }
+    q.entries = move keep
+    fx
+}
+
+/// Route Configure effects through the queue, returning what to apply now.
+pub fn enqueue_animations(mut rt: Runtime, fx: Vec<Effect>, now_ns: u64) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    for e in fx.view_of() {
+        match e.clone() {
+            .Configure { win, rect } => {
+                if !AnimationQueue.start(mut rt.animations, win, rect, now_ns, rt.state.config.animations.clone()) {
+                    out.push(e.clone())
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}

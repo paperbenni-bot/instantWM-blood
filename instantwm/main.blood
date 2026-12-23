@@ -4,9 +4,9 @@ namespace instantwm
 // window manager on the resolved backend.
 //
 // Backend hosting note: the X11 backend runs through the XcbHost extern
-// service (see x11.blood) and the Wayland backend through a wlroots host;
-// both implement the Backend effect service that the runtime is written
-// against.
+// service (see x11.blood) and the Wayland backend through the WlHost extern
+// service (see wayland.blood); both implement the Backend effect service that
+// the runtime is written against.
 
 pub fn main_core(args: Vec<str>) -> Vec<str> {
     // Pure part of main: returns the lines to print before any backend work.
@@ -35,12 +35,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let backend = resolve_backend(cli.backend.clone(), wayland, x_display)
     match backend {
         "x11" => provide { XcbHost } { x11_session() },
-        "nested" => {
-            let _ = std.sys.Stdio.eprintln(
-                "instantwm: the Wayland nested backend is not implemented yet\n",
-            )
-            1
-        }
+        "nested" => provide { WlHost } { wayland_session() },
         "drm" => {
             let _ = std.sys.Stdio.eprintln(
                 "instantwm: the Wayland DRM backend is not implemented yet\n",
@@ -53,6 +48,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
 
 /// Open the X connection, run the WM, and always close it again. XcbHost is
 /// provided by the `main` root around this call.
@@ -72,6 +71,23 @@ fn x11_session() -> u8 needs { XcbHost, std.sys.Host } {
     }
 }
 
+/// Open the parent Wayland display for the nested backend and run the same
+/// session loop as X11. WlHost is provided by the `main` root.
+///
+/// The host connects to the parent through $WAYLAND_DISPLAY itself and picks
+/// its own socket name, so the open argument stays empty.
+fn wayland_session() -> u8 needs { WlHost, std.sys.Host } {
+    let handle = WlHost.open(b"")
+    if handle == 0u64 {
+        let _ = std.sys.Stdio.eprintln("instantwm: cannot open the Wayland display\n")
+        1u8
+    } else {
+        let code = run_wayland(handle)
+        WlHost.close(handle)
+        code
+    }
+}
+
 /// Read the user config file, or "" (defaults) when unset/unreadable.
 fn load_config_text() -> str needs { std.sys.Host } {
     let path = config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
@@ -84,6 +100,19 @@ fn load_config_text() -> str needs { std.sys.Host } {
         }
         .None => "",
     }
+}
+
+/// Parse the config file with the XKB env overrides and report errors.
+fn load_effective_config() -> EffectiveConfig needs { std.sys.Host } {
+    let loaded = parse_config(
+        load_config_text(),
+        std.sys.Env.var("XKB_DEFAULT_LAYOUT"),
+        std.sys.Env.var("XKB_DEFAULT_VARIANT"),
+    )
+    for err in loaded.errors.view_of() {
+        let _ = std.sys.Stdio.eprintln("instantwm: config: ${err}\n")
+    }
+    loaded.config
 }
 
 /// The X11 session proper: root subscriptions, config, monitor model, event
@@ -102,15 +131,7 @@ fn run_x11(handle: u64) -> u8 needs { XcbHost, std.sys.Host } {
         return 1
     }
 
-    let loaded = parse_config(
-        load_config_text(),
-        std.sys.Env.var("XKB_DEFAULT_LAYOUT"),
-        std.sys.Env.var("XKB_DEFAULT_VARIANT"),
-    )
-    let cfg = loaded.config
-    for err in loaded.errors.view_of() {
-        let _ = std.sys.Stdio.eprintln("instantwm: config: ${err}\n")
-    }
+    let cfg = load_effective_config()
 
     // Fonts for bar drawing; sizes are tenths of a pixel.
     let _ = XcbHost.fonts_load(
@@ -120,42 +141,69 @@ fn run_x11(handle: u64) -> u8 needs { XcbHost, std.sys.Host } {
         (cfg.fonts.icon_size * 10.0).to_i32(),
     )
 
-    provide { X11Backend(handle) } {
-        let outs = Backend.outputs()
-        let model = Model.new()
-        let bar_h = bar_height_for_fonts(cfg.fonts, cfg.bar.height)
-        let num: i32 = 0
-        for o in outs.view_of() {
-            let tags = tag_template(cfg.tags.clone())
-            let mon = Monitor.new(num.to_u64() + 1u64, num, o.name.clone(), o.rect, tags)
-            mon.bar_height = bar_h
-            mon.show_bottom_bar = cfg.bar.show_bottom
-            mon.startmenu_size = cfg.bar.startmenu_size
-            model.monitors.push(mon)
-            num += 1
-        }
-        if !model.monitors.is_empty() { model.selected_mon = model.monitors[0].id }
-        model.next_mon_id = num.to_u64() + 1u64
-
-        // Passive key grabs for the default binding set, and the pointer.
-        let binds = passive_bindings(cfg.clone(), Option<u32>.None, ActiveMode.Default)
-        Backend.grab_bindings(binds, [])
-        Backend.set_cursor(CURSOR_LEFT_PTR)
-
-        // Status producer (configured command > i3status-rs > built-in clock)
-        // and the IPC control socket. Both are owned by the runtime from here.
-        let status_source = status_source_from_config(cfg.status_command.clone())
-        start_status(mut status_source)
-        let ipc_server = IpcServer.bind(std.os.current_euid() ?? 0u32)
-        if !IpcServer.is_bound(ipc_server) {
-            let _ = std.sys.Stdio.eprintln("instantwm: could not bind the IPC socket\n")
-        }
-
-        let state = CoreState.new(move model, move cfg)
-        let rt = Runtime.new(move state, move status_source, move ipc_server)
-        rt.numlock = Backend.numlock_mask()
-        let _ = try { run(mut rt)? } catch { std.sys.IoError { .. } => () }
-        Runtime.close(move rt)
+    provide { TextMetrics.Approx, X11Backend(handle) } {
+        run_session(move cfg)
     }
+}
+
+/// The Wayland nested session: the host owns the compositor and bar overlays.
+fn run_wayland(handle: u64) -> u8 needs { WlHost, std.sys.Host } {
+    let cfg = load_effective_config()
+    let _ = WlHost.fonts_load(
+        handle,
+        cfg.fonts.text_family,
+        (cfg.fonts.text_size * 10.0).to_i32(),
+        cfg.fonts.icon_family,
+        (cfg.fonts.icon_size * 10.0).to_i32(),
+    )
+    provide { TextMetrics.Approx, WaylandBackend(handle) } {
+        run_session(move cfg)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared session
+// ---------------------------------------------------------------------------
+
+/// Backend-neutral session setup and event loop, shared by X11 and Wayland:
+/// monitor model from the backend's outputs, passive grabs, status producer,
+/// IPC server and the runtime loop.
+fn run_session(move cfg: EffectiveConfig) -> u8 needs { Backend, TextMetrics, std.sys.Host } {
+    let outs = Backend.outputs()
+    let model = Model.new()
+    let bar_h = bar_height_for_fonts(cfg.fonts, cfg.bar.height)
+    let num: i32 = 0
+    for o in outs.view_of() {
+        let tags = tag_template(cfg.tags.clone())
+        let mon = Monitor.new(num.to_u64() + 1u64, num, o.name.clone(), o.rect, tags)
+        mon.bar_height = bar_h
+        mon.show_bottom_bar = cfg.bar.show_bottom
+        mon.startmenu_size = cfg.bar.startmenu_size
+        model.monitors.push(mon)
+        num += 1
+    }
+    if !model.monitors.is_empty() { model.selected_mon = model.monitors[0].id }
+    model.next_mon_id = num.to_u64() + 1u64
+
+    // Passive key grabs for the default binding set, pointer for the
+    // compiled mouse map, and the pointer.
+    let binds = passive_bindings(cfg.clone(), Option<u32>.None, ActiveMode.Default)
+    Backend.grab_bindings(binds, compiled_mouse_binds())
+    Backend.set_cursor(CURSOR_LEFT_PTR)
+
+    // Status producer (configured command > i3status-rs > built-in clock)
+    // and the IPC control socket. Both are owned by the runtime from here.
+    let status_source = status_source_from_config(cfg.status_command.clone())
+    start_status(mut status_source)
+    let ipc_server = IpcServer.bind(std.os.current_euid() ?? 0u32)
+    if !IpcServer.is_bound(ipc_server) {
+        let _ = std.sys.Stdio.eprintln("instantwm: could not bind the IPC socket\n")
+    }
+
+    let state = CoreState.new(move model, move cfg)
+    let rt = Runtime.new(move state, move status_source, move ipc_server)
+    rt.numlock = Backend.numlock_mask()
+    let _ = try { run(mut rt)? } catch { std.sys.IoError { .. } => () }
+    Runtime.close(move rt)
     0u8
 }

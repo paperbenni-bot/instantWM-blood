@@ -62,3 +62,314 @@ test "a key press marks layout and bar dirty then clears layout" {
         Runtime.close(move rt)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Animation queue (runtime.blood)
+// ---------------------------------------------------------------------------
+
+fn rtt_anim_cfg() -> AnimationsCfg {
+    let cfg = AnimationsCfg.default()
+    cfg.speed = 1.0
+    cfg
+}
+
+fn rtt_rect_a() -> Rect { Rect { x: 0i32, y: 0i32, w: 100i32, h: 50i32 } }
+fn rtt_rect_b() -> Rect { Rect { x: 200i32, y: 100i32, w: 300i32, h: 150i32 } }
+
+test "ease out cubic has fixed endpoints and decelerates" {
+    assert ease_out_cubic(0.0) == 0.0
+    assert ease_out_cubic(1.0) == 1.0
+    assert ease_out_cubic(0.5) == 0.875
+    // Clamped outside the unit interval.
+    assert ease_out_cubic(-2.0) == 0.0
+    assert ease_out_cubic(3.0) == 1.0
+    // Ahead of linear in the middle (ease-out).
+    assert ease_out_cubic(0.25) > 0.25
+}
+
+test "interpolate rect hits both endpoints exactly" {
+    let a = rtt_rect_a()
+    let b = rtt_rect_b()
+    assert interpolate_rect(a, b, 0.0) == a
+    assert interpolate_rect(a, b, 1.0) == b
+    assert interpolate_rect(a, b, -1.0) == a
+    assert interpolate_rect(a, b, 2.0) == b
+}
+
+test "interpolate rect moves every axis monotonically" {
+    let a = rtt_rect_a()
+    let b = rtt_rect_b()
+    let mid = interpolate_rect(a, b, 0.5)
+    assert mid.x > a.x && mid.x < b.x
+    assert mid.y > a.y && mid.y < b.y
+    assert mid.w > a.w && mid.w < b.w
+    assert mid.h > a.h && mid.h < b.h
+    // Eased progress at the halfway point is 87.5%.
+    assert mid.x == 175i32
+}
+
+test "rect max delta picks the largest axis change" {
+    assert rect_max_delta(rtt_rect_a(), rtt_rect_a()) == 0i32
+    assert rect_max_delta(rtt_rect_a(), rtt_rect_b()) == 200i32
+    let shifted = Rect { x: 0i32, y: 3i32, w: 100i32, h: 50i32 }
+    assert rect_max_delta(rtt_rect_a(), shifted) == 3i32
+}
+
+test "animation duration follows enable, distance and speed" {
+    let a = rtt_rect_a()
+    let b = rtt_rect_b()
+    let cfg = rtt_anim_cfg()
+    assert animation_duration_ns(cfg, a, b) == DEFAULT_ANIMATION_MS * 1000000u64
+
+    let off = rtt_anim_cfg()
+    off.enabled = false
+    assert animation_duration_ns(off, a, b) == 0u64
+
+    // Below the distance threshold nothing is animated.
+    let near = Rect { x: 2i32, y: 1i32, w: 100i32, h: 50i32 }
+    assert animation_duration_ns(cfg, a, near) == 0u64
+
+    // Speed scales the duration; 2x is half the time.
+    let fast = rtt_anim_cfg()
+    fast.speed = 2.0
+    assert animation_duration_ns(fast, a, b) == (DEFAULT_ANIMATION_MS * 1000000u64) / 2u64
+
+    // Non-positive speed disables animation.
+    let stalled = rtt_anim_cfg()
+    stalled.speed = 0.0
+    assert animation_duration_ns(stalled, a, b) == 0u64
+}
+
+test "animation queue applies the first configure immediately" {
+    let q = AnimationQueue.new()
+    let queued = AnimationQueue.start(mut q, 7u32, rtt_rect_a(), 0u64, rtt_anim_cfg())
+    assert !queued
+    assert AnimationQueue.displayed_rect(q, 7u32) == Option<Rect>.Some(rtt_rect_a())
+    assert !AnimationQueue.is_active(q)
+}
+
+test "animation queue interpolates and then drops the finished entry" {
+    let q = AnimationQueue.new()
+    let _ = AnimationQueue.start(mut q, 7u32, rtt_rect_a(), 0u64, rtt_anim_cfg())
+    let queued = AnimationQueue.start(mut q, 7u32, rtt_rect_b(), 0u64, rtt_anim_cfg())
+    assert queued
+    assert AnimationQueue.is_active(q)
+
+    let half = DEFAULT_ANIMATION_MS * 1000000u64 / 2u64
+    let frames = AnimationQueue.tick(mut q, half)
+    assert frames.len() == 1u64
+    match frames[0].clone() {
+        .Configure { win, rect } => {
+            assert win == 7u32
+            assert rect.x > 0i32 && rect.x < 200i32
+        }
+        _ => assert false,
+    }
+    assert AnimationQueue.is_active(q)
+
+    let last = AnimationQueue.tick(mut q, DEFAULT_ANIMATION_MS * 1000000u64)
+    assert last.len() == 1u64
+    match last[0].clone() {
+        .Configure { rect, .. } => assert rect == rtt_rect_b(),
+        _ => assert false,
+    }
+    assert !AnimationQueue.is_active(q)
+    assert AnimationQueue.displayed_rect(q, 7u32) == Option<Rect>.Some(rtt_rect_b())
+}
+
+test "animation queue retargets from the currently displayed rectangle" {
+    let q = AnimationQueue.new()
+    let _ = AnimationQueue.start(mut q, 7u32, rtt_rect_a(), 0u64, rtt_anim_cfg())
+    let _ = AnimationQueue.start(mut q, 7u32, rtt_rect_b(), 0u64, rtt_anim_cfg())
+    let half = DEFAULT_ANIMATION_MS * 1000000u64 / 2u64
+    let frames = AnimationQueue.tick(mut q, half)
+    let shown = match frames[0].clone() { .Configure { rect, .. } => rect, _ => rtt_rect_a() }
+
+    let third = Rect { x: 400i32, y: 0i32, w: 100i32, h: 50i32 }
+    let queued = AnimationQueue.start(mut q, 7u32, third, half, rtt_anim_cfg())
+    assert queued
+    let first_frame = AnimationQueue.tick(mut q, half)
+    match first_frame[0].clone() {
+        .Configure { rect, .. } => assert rect == shown,
+        _ => assert false,
+    }
+}
+
+test "animation queue emits at most one frame per window per tick" {
+    let q = AnimationQueue.new()
+    let _ = AnimationQueue.start(mut q, 1u32, rtt_rect_a(), 0u64, rtt_anim_cfg())
+    let _ = AnimationQueue.start(mut q, 1u32, rtt_rect_b(), 0u64, rtt_anim_cfg())
+    let _ = AnimationQueue.start(mut q, 2u32, rtt_rect_a(), 0u64, rtt_anim_cfg())
+    let _ = AnimationQueue.start(mut q, 2u32, rtt_rect_b(), 0u64, rtt_anim_cfg())
+    let frames = AnimationQueue.tick(mut q, 0u64)
+    assert frames.len() == 2u64
+}
+
+test "animation queue forget drops a destroyed window's transition" {
+    let q = AnimationQueue.new()
+    let _ = AnimationQueue.start(mut q, 7u32, rtt_rect_a(), 0u64, rtt_anim_cfg())
+    let _ = AnimationQueue.start(mut q, 7u32, rtt_rect_b(), 0u64, rtt_anim_cfg())
+    assert AnimationQueue.is_active(q)
+    AnimationQueue.forget(mut q, 7u32)
+    assert !AnimationQueue.is_active(q)
+}
+
+test "enqueue animations passes non-configure effects through" {
+    provide { FakeBackendLive, std.sys.Host } {
+        let s = rtt_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let fx: Vec<Effect> = [.FocusWin(3u32), .RaiseWin(3u32)]
+        let out = enqueue_animations(mut rt, fx, 0u64)
+        assert out.len() == 2u64
+        match out[0].clone() { .FocusWin(w) => assert w == 3u32, _ => assert false }
+        Runtime.close(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mouse integration (bar press/release, hover, resize cursor)
+// ---------------------------------------------------------------------------
+
+fn rtt_bar_state() -> CoreState {
+    let s = rtt_state()
+    let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return s }
+    mon.bar_win = 10u32
+    mon.bar_height = 30i32
+    mon.horizontal_padding = 20i32
+    mon.startmenu_size = 30i32
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), 0u64, mon)
+    s
+}
+
+fn rtt_add_client(mut s: CoreState, win: u32, tags: u32) {
+    let c = Client.new(win)
+    c.tags = tags
+    let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+}
+
+fn rtt_select(mut s: CoreState, win: u32) {
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return }
+    mon.selected = Option<u32>.Some(win)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+}
+
+test "bar tag press arms a drag and release views the tag" {
+    provide { FakeBackendLive, std.sys.Host } {
+        let s = rtt_bar_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        // Second tag cell: 30 + 27 = 57 .. 84.
+        let _ = apply_bar_press(mut rt, 10u32, 1u8, 65i32, 5i32, 0u16)
+        assert rt.tag_drag.is_some()
+        let _ = apply_bar_release(mut rt, 1u8, 65i32, 5i32)
+        assert rt.tag_drag.is_none()
+        let mon = rt.state.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        assert Monitor.selected_tags(mon) == tag_raw(tag_single(2))
+        Runtime.close(move rt)
+    }
+}
+
+test "dragging a tag cell moves the focused client" {
+    provide { FakeBackendLive, std.sys.Host } {
+        let s = rtt_bar_state()
+        rtt_add_client(mut s, 7u32, tag_raw(tag_single(1)))
+        rtt_select(mut s, 7u32)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        // Press on tag 1, drag to tag 2, release.
+        let _ = apply_bar_press(mut rt, 10u32, 1u8, 35i32, 5i32, 0u16)
+        update_tag_drag(mut rt, 65i32, 5i32)
+        match rt.tag_drag.clone() {
+            .Some(d) => {
+                assert d.dragging
+                assert d.last_tag_index == Option<u64>.Some(1u64)
+            }
+            .None => assert false,
+        }
+        let _ = apply_bar_release(mut rt, 1u8, 65i32, 5i32)
+        let (mi, ci) = Model.client_location(rt.state.model, 7u32) ?? (0u64, 0u64)
+        let mon = rt.state.model.monitors.get_cloned(mi) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        let c = mon.clients.get_cloned(ci) ?? Client.new(0u32)
+        assert c.win == 7u32
+        assert c.tags == tag_raw(tag_single(2))
+        Runtime.close(move rt)
+    }
+}
+
+test "bar hover follows the pointer and clears off the bar" {
+    provide { FakeBackendLive, std.sys.Host } {
+        let s = rtt_bar_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        assert update_bar_hover(mut rt, 35i32, 5i32)
+        match rt.bar_hover {
+            .Some(h) => {
+                assert h.monitor_id == 1u64
+                assert h.hover.gesture == BarGesture.Tag(0u64)
+                assert !h.hover.drag_active
+            }
+            .None => assert false,
+        }
+        assert update_bar_hover(mut rt, 400i32, 400i32)
+        assert rt.bar_hover.is_none()
+        Runtime.close(move rt)
+    }
+}
+
+test "resize cursor tracks floating edges only" {
+    provide { FakeBackendLive, std.sys.Host } {
+        let s = rtt_state()
+        let c = Client.new(9u32)
+        c.mode.placement = .Floating
+        c.geo = Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 }
+        c.tags = tag_raw(tag_single(1))
+        let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        update_resize_cursor(mut rt, 101i32, 150i32)
+        assert rt.last_cursor == CURSOR_SB_H
+        update_resize_cursor(mut rt, 200i32, 150i32)
+        assert rt.last_cursor == CURSOR_LEFT_PTR
+        Runtime.close(move rt)
+    }
+}
+
+test "monitor hook tick stays silent until the topology changes" {
+    provide { std.sys.Host } {
+        let s = rtt_state()
+        s.config.hooks = [Hook {
+            event: "monitor_connected",
+            monitor: Option<str>.None,
+            action: named_action("focus_next"),
+        }]
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        // First snapshot is recorded silently (startup work is exec's job).
+        assert monitor_hook_tick(mut rt).is_empty()
+        let tags = tag_template(rt.state.config.tags.clone())
+        rt.state.model.monitors.push(Monitor.new(
+            2u64, 1i32, "HDMI-1", Rect { x: 800i32, y: 0i32, w: 800i32, h: 600i32 }, move tags,
+        ))
+        let runs = monitor_hook_tick(mut rt)
+        assert runs.len() == 1u64
+        match runs[0].action.clone() {
+            .Named(call) => assert call.name == "focus_next",
+            _ => assert false,
+        }
+        // No further change, no further runs.
+        assert monitor_hook_tick(mut rt).is_empty()
+        Runtime.close(move rt)
+    }
+}
+
+test "grabbed root press over a bar routes to the bar" {
+    provide { FakeBackendLive, std.sys.Host } {
+        let s = rtt_bar_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        // Root-target events happen because grabs redirect child clicks to
+        // the root window; over a bar the bar map must win over root chords.
+        let _ = handle_button_press(mut rt, ButtonTarget.Root, 1u8, 65i32, 5i32, MOD_SUPER)
+        match rt.bar_hover {
+            .Some(h) => assert h.hover.gesture == BarGesture.Tag(1u64),
+            .None => assert false,
+        }
+        assert rt.tag_drag.is_none()
+        Runtime.close(move rt)
+    }
+}

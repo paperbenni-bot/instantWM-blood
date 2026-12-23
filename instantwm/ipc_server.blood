@@ -212,7 +212,7 @@ fn send_response(fd: std.os.Fd, move resp: Response) needs { std.sys.Net } {
 /// Accept, read and answer connections. Returns the responses that were sent
 /// (also useful to tests). State changes land in `s`; effects and status
 /// overrides land in `srv` for the runtime to apply.
-pub fn ipc_poll(mut srv: IpcServer, mut s: CoreState, now_ns: u64) -> Vec<Response> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env } {
+pub fn ipc_poll(mut srv: IpcServer, mut s: CoreState, now_ns: u64) -> Vec<Response> needs { std.sys.Host } {
     let responses: Vec<Response> = []
     prune_pending(mut srv, now_ns)
     accept_all(mut srv, now_ns)
@@ -238,7 +238,7 @@ pub fn ipc_poll(mut srv: IpcServer, mut s: CoreState, now_ns: u64) -> Vec<Respon
     responses
 }
 
-fn process_request(mut srv: IpcServer, mut s: CoreState, text: str) -> Response needs { std.sys.Fs, std.sys.Env } {
+fn process_request(mut srv: IpcServer, mut s: CoreState, text: str) -> Response needs { std.sys.Host } {
     if text.trim().is_empty() { return Response.err("empty request") }
     let req = match decode_request(text) {
         .Ok(r) => r,
@@ -249,7 +249,6 @@ fn process_request(mut srv: IpcServer, mut s: CoreState, text: str) -> Response 
         .Ok(_) => {},
     }
     match req.command {
-        .Reload => ipc_reload(mut s),
         .UpdateStatus(status) => {
             // The runtime owns the status source; it applies this after poll.
             srv.pending_status = Option<str>.Some(status)
@@ -343,10 +342,25 @@ fn close_window(mut s: CoreState, target: Option<u32>) -> (Response, Vec<Effect>
 ///
 /// Read-only commands go through handle_query with a snapshot built from the
 /// live state. Mutating commands are mapped onto the same action/model
-/// entry points the keyboard uses. Reload is handled by ipc_poll (it needs
-/// disk access); everything left over answers "unsupported".
-pub fn route_command(mut s: CoreState, cmd: IpcCommand) -> (Response, Vec<Effect>) {
+/// entry points the keyboard uses. Reload re-reads the config file through
+/// desktop.blood and re-emits the `exec` commands as shell effects; everything
+/// left over answers "unsupported".
+pub fn route_command(mut s: CoreState, cmd: IpcCommand) -> (Response, Vec<Effect>) needs { std.sys.Host } {
     match cmd {
+        // Reload goes through desktop.blood's reload_config so validation,
+        // tag-count checks and mode normalization match the startup path.
+        // `exec` commands re-run on a successful reload (Rust reload.rs).
+        .Reload => {
+            if reload_config(mut s) {
+                let fx: Vec<Effect> = []
+                for command in s.config.exec.view_of() {
+                    fx.push(.ShellSpawn { command: command.clone() })
+                }
+                (Response.ok(), move fx)
+            } else {
+                (Response.err("reload failed"), [])
+            }
+        }
         .RunAction { name, args } => match parse_named_action(name.clone(), args) {
             .Some(call) => {
                 let fx = execute_named(mut s, call)
