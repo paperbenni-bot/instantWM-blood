@@ -1,7 +1,7 @@
 # instantWM in Blood — implementation status
 
 Rewrite of instantWM (Rust, `../instantWM`) in Blood. Package: `instantwm/`
-(entry `instantwm.main`). Built with Blood 0.0.19; `BLOOD_CC=clang-19`
+(entry `instantwm.main`). Built with Blood 0.0.20; `BLOOD_CC=clang-19`
 (debug native linking currently needs `--release`; VM tests work in debug).
 
 ## Done
@@ -31,7 +31,7 @@ Rewrite of instantWM (Rust, `../instantWM`) in Blood. Package: `instantwm/`
   with a `FakeBackend` layer for tests.
 - **Runtime** (`runtime.blood`): event loop, effect application, EWMH
   messages, output reconciliation.
-- **X11 backend** (`x11.blood`, `x11_host.c`, `x11_backend.blood`): 63-method
+- **X11 backend** (`x11.blood`, `x11_host.h`, `x11_backend.blood`): 75-method
   flat `XcbHost` extern service over one xcb connection, Xft drawing in C;
   `X11Backend` layer translating events/effects, property decoding, key and
   button grabs, pointer drags. A real client is adopted and tiled under Xvfb.
@@ -50,7 +50,7 @@ Rewrite of instantWM (Rust, `../instantWM`) in Blood. Package: `instantwm/`
 - **Overview** (`overview.blood`), **menus** (`menus.blood`), **desktop
   integration** (`desktop.blood`: hooks, autostart, persist-config, reload),
   **ctl client** (`ctl.blood`).
-- **Wayland backend** (`wayland_host.c` ~3.9k lines, `wayland.blood`,
+- **Wayland backend** (`wayland_*.c`, `wayland.blood`,
   `wayland_backend.blood`): nested compositor over libwayland-server with a
   parent-side host window, EGL/GLES2 composition, xdg-shell + layer-shell,
   shm buffers, seat input via xkbcommon, headless mode for tests.
@@ -75,7 +75,8 @@ under `xvfb-run` for the host tests, plus property tests in `verify_tests.blood`
 - Bar text measurement uses a 7px/byte fallback until backend metrics flow.
 - `focus in overview`/hover polish and per-feature tests keep growing.
 
-Tests: 259 pass on the VM engine; 285 pass natively (under Xvfb).
+Tests: 666 pass on the VM engine; 889 pass natively under Xvfb (the 12
+VM-only fuzz/tape tests are refused natively). Counts move as tests are added.
 
 ## Known issues found while capturing screenshots
 

@@ -83,7 +83,7 @@ events, with vsync disabled).
 Paint time is the full bar raster (snapshot + Xft width of every string + every
 cell + present). It is ~1.5 % of the hover cost; the swaps are the rest.
 
-### Where `next_event()` goes (8b71d22, `INSTANTWM_PERF_PUMP=1`)
+### Where `next_event()` goes (8b71d22, temporary C instrumentation `INSTANTWM_PERF_PUMP=1`, since removed)
 
 871 `pump()` calls took > 1 ms:
 

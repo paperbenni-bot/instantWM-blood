@@ -229,18 +229,10 @@ pub fn hook_dispatch(
 
 /// Patch a TOML document in place, preserving comments and formatting.
 /// Each edit is `(dotted path, raw TOML value literal)`; later edits see the
-/// result of earlier ones. Only the main document is patched - never a
-/// serialization of the effective configuration.
+/// result of earlier ones. Delegates to the removal-aware pipeline
+/// (`apply_persist_edits`, ipc_server.blood) so there is one TOML editor.
 pub fn persist_config_edit(text: str, edits: Vec<(str, str)>) -> Result<str, str> {
-    let out = text.clone()
-    for (path, value) in edits.view_of() {
-        out = try {
-            toml.set_value(out, path.clone(), value.clone())?
-        } catch {
-            _ => return Result.Err("invalid TOML edit for '${path}'"),
-        }
-    }
-    Result.Ok(out)
+    apply_persist_edits(text, edits)
 }
 
 /// Quote a string as a TOML basic string literal (for persist edits).
@@ -257,7 +249,8 @@ pub fn write_atomic(path: str, content: str) needs { std.sys.Fs } fails { std.sy
 
 /// Read-modify-write with a concurrent-change guard: the file must still hold
 /// `old_text` when the edit is applied, and the new document is written
-/// atomically.
+/// atomically. The edit application and the guard are the same ones the IPC
+/// persist path uses (`apply_persist_edits` / `persist_write_checked`).
 pub fn persist_checked(
     path: str, old_text: str, edits: Vec<(str, str)>,
 ) -> Result<str, str> needs { std.sys.Fs } {
@@ -265,14 +258,8 @@ pub fn persist_checked(
         std.sys.IoError { .. } => return Result.Err("cannot read configuration: ${path}"),
         std.Malformed { .. } => return Result.Err("configuration is not UTF-8: ${path}"),
     }
-    if current != old_text {
-        return Result.Err("configuration changed during edit, retry")
-    }
-    let updated = persist_config_edit(current, edits)?
-    try { write_atomic(path, updated.clone())? } catch {
-        std.sys.IoError { .. } => return Result.Err("cannot write configuration: ${path}"),
-    }
-    Result.Ok(updated)
+    let updated = apply_persist_edits(current, edits)?
+    persist_write_checked(path, old_text, move updated)
 }
 
 // ---------------------------------------------------------------------------
@@ -296,12 +283,12 @@ pub fn Monitor.retain_tag_count(mut m: Monitor, count: u32) {
     }
     let per_tag: Map<u32, PerTagState> = Map.new()
     m.per_tag.for_each { (mask: u32, state: PerTagState) -> () =>
-        if mask & (4294967295u32 ^ allowed) == 0 { per_tag.insert(mask, state.clone()) }
+        if mask & tag_complement(allowed) == 0 { per_tag.insert(mask, state.clone()) }
     }
     m.per_tag = move per_tag
     let history: Map<u32, Vec<u32>> = Map.new()
     m.focus_history.for_each { (mask: u32, wins: Vec<u32>) -> () =>
-        if mask & (4294967295u32 ^ allowed) == 0 { history.insert(mask, wins.clone()) }
+        if mask & tag_complement(allowed) == 0 { history.insert(mask, wins.clone()) }
     }
     m.focus_history = move history
     match m.overview {
@@ -328,12 +315,12 @@ pub fn apply_config_to_state(mut s: CoreState, next: EffectiveConfig) -> Result<
                 .Some(sp) => sp.restore.tags,
                 .None => c.tags,
             }
-            if ordinary & (4294967295u32 ^ allowed) != 0 {
+            if ordinary & tag_complement(allowed) != 0 {
                 let detail = if Client.is_scratchpad(c) { "saved scratchpad tags" } else { "tags" }
                 return Result.Err("cannot reduce tags.count to ${new_count}: window ${c.win} has removed ${detail}")
             }
         }
-        if Monitor.selected_tags(mon) & (4294967295u32 ^ allowed) != 0 {
+        if Monitor.selected_tags(mon) & tag_complement(allowed) != 0 {
             return Result.Err("cannot reduce tags.count to ${new_count}: output '${mon.name}' has a removed tag selected")
         }
     }

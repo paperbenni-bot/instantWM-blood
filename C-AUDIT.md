@@ -145,10 +145,10 @@ below equally pure functions used on rare events (layer reserves, popups).
 | `wayland_toplevel_ext.c` | 320 | 305 | 15 |
 | `wayland_output_ext.c` | 374 | 349 | 25 |
 | `wayland_protocols.c` | 464 | 464 | 0 |
-| `wayland_tests.c` | 2,689 | 2,689 | 0 |
-| `wayland_host.h` | 1,261 | 1,261 | 0 |
+| `wayland_tests.c` | 2,757 | 2,757 | 0 |
+| `wayland_host.h` | 1,279 | 1,279 | 0 |
 | `dbus_host.c` | 844 | 844 | 0 |
-| **Total** | **21,385** | **19,157** | **2,228** |
+| **Total** | **21,471** | **19,243** | **2,228** |
 
 ---
 
@@ -269,7 +269,7 @@ Legend: `P` plumbing, `M` movable, `S` suspicious (may be combined, e.g.
 
 ### 4.2 Wayland host
 
-#### `wayland_host.h` (1,261) - all P
+#### `wayland_host.h` (1,279) - all P
 
 Protocol interfaces, `WmwlSurface`/`WmwlBuffer`/`WmwlHost`/`Xwl` state,
 `WM_EVENT_*`/`WM_PROP_*`/role/`WM_BUF_*`/`WM_DRAW_*` enums, and the
@@ -782,7 +782,7 @@ Movable: ~25.
 Generated wayland-scanner interface tables (`primary-selection`, `idle-inhibit`,
 `idle-notify`, `session-lock`, `screencopy`). "Do not edit by hand." Not logic.
 
-#### `wayland_tests.c` (2,689) - all P
+#### `wayland_tests.c` (2,757) - all P
 
 The native test harness: in-process clients exercising the server protocol
 (`wmwl_selftest`, clipboard, popup placement, offset buffer, window geometry,

@@ -349,9 +349,9 @@ pub fn apply_persist_edits(text: str, edits: Vec<(str, str)>) -> Result<str, str
 }
 
 /// Read-modify-write with the concurrent-change guard: the file must still
-/// hold `old_text`, then `updated` is written atomically. The removal-aware
-/// sibling of desktop.blood's `persist_checked` (which only sets values).
-fn persist_write_checked(path: str, old_text: str, move updated: str) -> Result<str, str> needs { std.sys.Fs } {
+/// hold `old_text`, then `updated` is written atomically. Shared by the IPC
+/// persist path and desktop.blood's `persist_checked`.
+pub fn persist_write_checked(path: str, old_text: str, move updated: str) -> Result<str, str> needs { std.sys.Fs } {
     let current = try { std.sys.Fs.read_text(path.clone())? } catch {
         std.sys.IoError { .. } => return Result.Err("cannot read configuration: ${path}"),
         std.Malformed { .. } => return Result.Err("configuration is not UTF-8: ${path}"),
@@ -1034,18 +1034,6 @@ fn ipc_unhide_window(mut s: CoreState, win: u32) -> Vec<Effect> {
 // Scratchpads (wm/floating.blood API)
 // ---------------------------------------------------------------------------
 
-fn ipc_scratchpad_windows(s: CoreState, visible: bool) -> Vec<u32> {
-    let out: Vec<u32> = []
-    for mon in s.model.monitors.view_of() {
-        for c in mon.clients.view_of() {
-            if Client.is_scratchpad(c.clone()) && Client.is_scratchpad_visible(c.clone()) == visible {
-                out.push(c.win)
-            }
-        }
-    }
-    out
-}
-
 fn ipc_content_for_window(s: CoreState, win: u32) -> Rect {
     match Model.monitor_of_client(s.model, win) {
         .Some(id) => match Model.monitor_index(s.model, id) {
@@ -1084,7 +1072,7 @@ fn ipc_scratchpad_show(mut s: CoreState, name: str, all: bool) -> (Response, Vec
     let fx: Vec<Effect> = []
     if all {
         let shown: u64 = 0
-        let wins = ipc_scratchpad_windows(s, false)
+        let wins = Model.scratchpad_windows(s.model, false)
         for win in wins.view_of() {
             for e in ipc_show_scratchpad(mut s, win.clone()).view_of() { fx.push(e.clone()) }
             shown += 1
@@ -1117,7 +1105,7 @@ fn ipc_scratchpad_hide(mut s: CoreState, name: str, all: bool) -> (Response, Vec
     let fx: Vec<Effect> = []
     if all {
         let hidden: u64 = 0
-        let wins = ipc_scratchpad_windows(s, true)
+        let wins = Model.scratchpad_windows(s.model, true)
         for win in wins.view_of() {
             for e in hide_scratchpad_pending(mut s, win.clone()).view_of() { fx.push(e.clone()) }
             hidden += 1
@@ -1155,28 +1143,6 @@ fn ipc_scratchpad_toggle(mut s: CoreState, name: str) -> (Response, Vec<Effect>)
     }
 }
 
-/// Regular-scratchpad rectangle for arbitrary percentages (the Rust
-/// floating/scratchpad.rs regular_scratchpad_rect; floating.blood only exposes
-/// the fixed 50x60 variant).
-fn ipc_scratchpad_rect(content: Rect, border_in: i32, width_percent: u32, height_percent: u32) -> Rect {
-    let border = if border_in < 0 { 0i32 } else { border_in }
-    let total_w = content.w.to_i64() * width_percent.to_i64() / 100i64
-    let total_h = content.h.to_i64() * height_percent.to_i64() / 100i64
-    let min_w = (2i64 * border.to_i64() + 1i64)
-    let tw = if total_w < min_w { min_w } else { total_w }
-    let th = if total_h < min_w { min_w } else { total_h }
-    let tw2 = if tw > content.w.to_i64() { content.w.to_i64() } else { tw }
-    let th2 = if th > content.h.to_i64() { content.h.to_i64() } else { th }
-    let w = tw2.to_i32() - 2 * border
-    let h = th2.to_i32() - 2 * border
-    Rect {
-        x: content.x + (content.w - tw2.to_i32()) / 2,
-        y: content.y + (content.h - th2.to_i32()) / 2,
-        w: if w < 1 { 1 } else { w },
-        h: if h < 1 { 1 } else { h },
-    }
-}
-
 fn ipc_set_client_rect(mut m: Model, win: u32, rect: Rect) -> bool {
     let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return false }
     let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
@@ -1209,7 +1175,10 @@ fn ipc_scratchpad_resize(mut s: CoreState, name: str, width: u32, height: u32) -
         return (Response.err("scratchpad width and height must be between 1 and 100 percent"), [])
     }
     let content = ipc_content_for_window(s, win)
-    let rect = ipc_scratchpad_rect(content, c.border_width, width, height)
+    let rect = match regular_scratchpad_rect(content, c.border_width, width, height) {
+        .Ok(r) => r,
+        .Err(e) => return (Response.err(e), []),
+    }
     let _ = ipc_set_client_rect(mut s.model, win, rect)
     (Response.Message("resized scratchpad '${name}' to ${width}% x ${height}%"), [.Configure { win, rect }])
 }
