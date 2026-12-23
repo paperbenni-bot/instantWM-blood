@@ -1,0 +1,543 @@
+namespace instantwm
+
+// Backend-neutral value types. Mirrors instantWM (Rust) src/types/:
+// geometry.rs, tag_types.rs, input.rs, color.rs, modifier.rs, keysym.rs.
+
+// ---------------------------------------------------------------------------
+// Refinement types (Blood advantage over the Rust original: invalid tags and
+// percentages are unrepresentable at API boundaries instead of runtime checks)
+// ---------------------------------------------------------------------------
+
+/// A 1-based ordinary tag number, 1..=21 (bit 20 is the scratchpad tag).
+pub type TagNumber = u32 where self >= 1 && self <= 21
+
+/// A 1-based tag slot for the configured tag list, 1..=20.
+pub type TagSlot = u32 where self >= 1 && self <= 20
+
+/// A percentage in 1..=100 (IPC scratchpad resize, window scale).
+pub type Percent = u32 where self >= 1 && self <= 100
+
+pub fn percent_or(n: u32, fallback: Percent) -> Percent {
+    Percent.check(n) ?? fallback
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct Point { pub x: i32, pub y: i32 }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct Size { pub w: i32, pub h: i32 }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct Insets { pub top: i32, pub right: i32, pub bottom: i32, pub left: i32 }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+pub fn Rect.new(x: i32, y: i32, w: i32, h: i32) -> Rect { Rect { x, y, w, h } }
+pub fn Rect.right(r: Rect) -> i32 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> i32 { r.y + r.h }
+pub fn Rect.is_empty(r: Rect) -> bool { r.w <= 0 || r.h <= 0 }
+pub fn Rect.total_width(r: Rect, border: i32) -> i32 { r.w + 2 * border }
+pub fn Rect.total_height(r: Rect, border: i32) -> i32 { r.h + 2 * border }
+pub fn Rect.center_x(r: Rect) -> i32 { r.x + if r.w >= 0 { r.w / 2 } else { r.w / 2 } }
+pub fn Rect.center_y(r: Rect) -> i32 { r.y + r.h / 2 }
+pub fn Rect.contains_point(r: Rect, p: Point) -> bool {
+    p.x >= r.x && p.x < Rect.right(r) && p.y >= r.y && p.y < Rect.bottom(r)
+}
+pub fn Rect.center(r: Rect) -> Point { Point { x: Rect.center_x(r), y: Rect.center_y(r) } }
+
+/// Shrink a rect by insets, clamping the result to at least 1x1.
+pub fn Rect.inset(r: Rect, top: i32, right: i32, bottom: i32, left: i32) -> Rect {
+    let w = r.w - left - right
+    let h = r.h - top - bottom
+    Rect {
+        x: r.x + left,
+        y: r.y + top,
+        w: if w < 1 { 1 } else { w },
+        h: if h < 1 { 1 } else { h },
+    }
+}
+
+pub fn Rect.intersects(a: Rect, b: Rect) -> bool {
+    a.x < Rect.right(b) && b.x < Rect.right(a) && a.y < Rect.bottom(b) && b.y < Rect.bottom(a)
+}
+
+// ---------------------------------------------------------------------------
+// Tags
+// ---------------------------------------------------------------------------
+
+pub const MAX_TAGS: u32 = 21
+pub const SCRATCHPAD_TAG: u32 = 20
+pub const SCRATCHPAD_MASK: u32 = 1 << 20
+pub const SCRATCHPAD_NAME_LEN: u64 = 64
+pub const MAX_TAG_NAME_BYTES: u64 = 16
+pub const DEFAULT_TAG_SLOTS: u32 = 9
+
+/// A tag bitmask over bits 0..20. Bit 20 is reserved for the scratchpad.
+pub type TagMask = u32 where self >= 0
+
+pub fn tag_empty() -> TagMask { 0 }
+pub fn tag_scratchpad() -> TagMask { SCRATCHPAD_MASK }
+pub fn tag_all_bits() -> TagMask { 4294967295u32 }
+
+/// Single tag for a 1-based tag number. Returns EMPTY for out-of-range input;
+/// callers at trust boundaries should use `TagNumber.check` first.
+pub fn tag_single(n: u32) -> TagMask {
+    if n >= 1 && n <= 21 { 1 << (n - 1) } else { 0 }
+}
+
+pub fn tag_from_index(i: u32) -> TagMask { tag_single(i + 1) }
+
+/// Mask to the low 21 bits.
+pub fn tag_from_bits(bits: u32) -> TagMask { bits & 2097151u32 }
+
+/// Mask covering the first `count` tags (count clamped to 21).
+pub fn tag_all(count: u32) -> TagMask {
+    let c = if count > 21 { 21 } else { count }
+    if c >= 21 { 2097151u32 } else if c == 0 { 0 } else { (1 << c) - 1 }
+}
+
+pub fn tag_without_scratchpad(m: TagMask) -> TagMask { m & (4294967295u32 ^ SCRATCHPAD_MASK) }
+pub fn tag_is_scratchpad_only(m: TagMask) -> bool { m == SCRATCHPAD_MASK }
+pub fn tag_intersects(a: TagMask, b: TagMask) -> bool { a & b != 0 }
+
+/// 1-based number of the sole tag in a single-bit mask, or 0.
+pub fn tag_number_of_single(m: TagMask) -> u32 {
+    if m == 0 || m & (m - 1) != 0 { return 0 }
+    let b0 = m
+    loop (i: u32 = 0, b: u32 = b0) {
+        if i >= 21 { break 0 }
+        if b & 1 == 1 { break i + 1 }
+        continue(i + 1, b >> 1)
+    }
+}
+
+/// Rotate a mask left within the low `count` bits.
+pub fn tag_rotate_left(m: TagMask, count: u32, steps: u32) -> TagMask {
+    let c = if count == 0 || count > 21 { 21 } else { count }
+    let s = steps % c
+    if s == 0 { return m & tag_all(c) }
+    let bits = m & tag_all(c)
+    tag_from_bits(((bits << s) & tag_all(c)) | (bits >> (c - s)))
+}
+
+pub fn tag_rotate_right(m: TagMask, count: u32, steps: u32) -> TagMask {
+    let c = if count == 0 || count > 21 { 21 } else { count }
+    let s = steps % c
+    if s == 0 { return m & tag_all(c) }
+    tag_rotate_left(m, c, c - s)
+}
+
+@derive(std.Eq, std.Show)
+pub struct Tag { pub name: str, pub icon: str }
+
+pub fn Tag.display_label(t: Tag, show_icons: bool) -> str {
+    if show_icons && !t.icon.is_empty() { t.icon.clone() } else { t.name.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Directions, snap positions, edges
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum Direction { Up, Down, Left, Right }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum EdgeDirection { Top, Right, Bottom, Left }
+
+pub fn EdgeDirection.as_str(d: EdgeDirection) -> str {
+    match d { .Top => "top", .Right => "right", .Bottom => "bottom", .Left => "left" }
+}
+
+pub fn EdgeDirection.parse(s: str) -> Option<EdgeDirection> {
+    match s {
+        "top" => .Some(.Top),
+        "right" => .Some(.Right),
+        "bottom" => .Some(.Bottom),
+        "left" => .Some(.Left),
+        _ => .None,
+    }
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum SnapPosition {
+    None, Top, TopRight, Right, BottomRight, Bottom, BottomLeft, Left, TopLeft, Maximized,
+}
+
+/// Snap-position transition graph. Copied verbatim from the Rust original
+/// (src/types/input.rs); this table is load-bearing behaviour.
+pub fn SnapPosition.next(s: SnapPosition, d: Direction) -> SnapPosition {
+    match s {
+        .None => match d { .Up => .Top, .Right => .Right, .Down => .Bottom, .Left => .Left },
+        .Top => match d {
+            .Up => .None, .Right => .TopRight, .Down => .Maximized, .Left => .TopLeft,
+        },
+        .TopRight => match d {
+            .Up => .Right, .Right => .Maximized, .Down => .Top, .Left => .Top,
+        },
+        .Right => match d {
+            .Up => .TopRight, .Right => .Maximized, .Down => .BottomRight, .Left => .None,
+        },
+        .BottomRight => match d {
+            .Up => .Right, .Right => .Maximized, .Down => .Bottom, .Left => .Bottom,
+        },
+        .Bottom => match d {
+            .Up => .Maximized, .Right => .BottomRight, .Down => .None, .Left => .BottomLeft,
+        },
+        .BottomLeft => match d {
+            .Up => .Left, .Right => .Bottom, .Down => .Maximized, .Left => .Bottom,
+        },
+        .Left => match d {
+            .Up => .TopLeft, .Right => .None, .Down => .BottomLeft, .Left => .Maximized,
+        },
+        .TopLeft => match d {
+            .Up => .Top, .Right => .Top, .Down => .Left, .Left => .Maximized,
+        },
+        .Maximized => match d {
+            .Up => .Top, .Right => .Right, .Down => .Bottom, .Left => .Left,
+        },
+    }
+}
+
+/// Target rect for a snap position inside a work area, minus borders.
+pub fn SnapPosition.target_rect(s: SnapPosition, border: i32, work: Rect) -> Option<Rect> {
+    let hw = work.w / 2
+    let hh = work.h / 2
+    let base = match s {
+        .None => return .None,
+        .Top => Rect { x: work.x, y: work.y, w: work.w, h: hh },
+        .TopRight => Rect { x: work.x + hw, y: work.y, w: work.w - hw, h: hh },
+        .Right => Rect { x: work.x + hw, y: work.y, w: work.w - hw, h: work.h },
+        .BottomRight => Rect { x: work.x + hw, y: work.y + hh, w: work.w - hw, h: work.h - hh },
+        .Bottom => Rect { x: work.x, y: work.y + hh, w: work.w, h: work.h - hh },
+        .BottomLeft => Rect { x: work.x, y: work.y + hh, w: hw, h: work.h - hh },
+        .Left => Rect { x: work.x, y: work.y, w: hw, h: work.h },
+        .TopLeft => Rect { x: work.x, y: work.y, w: hw, h: hh },
+        .Maximized => work,
+    }
+    .Some(Rect {
+        x: base.x + border,
+        y: base.y + border,
+        w: if base.w - 2 * border < 1 { 1 } else { base.w - 2 * border },
+        h: if base.h - 2 * border < 1 { 1 } else { base.h - 2 * border },
+    })
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum StackDirection { Next, Previous }
+
+pub fn StackDirection.parse(s: str) -> Option<StackDirection> {
+    match s {
+        "next" | "down" | "forward" => .Some(.Next),
+        "prev" | "previous" | "up" | "backward" => .Some(.Previous),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modifiers and keysyms
+// ---------------------------------------------------------------------------
+
+/// Modifier bits in X11 order: Shift=1, Lock(Caps)=2, Control=4, Mod1=8,
+/// Mod2=16, Mod3=32, Mod4(Super)=64, Mod5=128.
+pub type ModMask = u16 where self >= 0
+
+pub const MOD_SHIFT: u16 = 1
+pub const MOD_CAPS: u16 = 2
+pub const MOD_CONTROL: u16 = 4
+pub const MOD_ALT: u16 = 8
+pub const MOD2: u16 = 16
+pub const MOD3: u16 = 32
+pub const MOD_SUPER: u16 = 64
+pub const MOD5: u16 = 128
+
+/// Drop CapsLock and the numlock bit, mask to the 8 modifier bits.
+/// Binding matching must use cleaned masks.
+pub fn mod_clean(mask: u16, numlock_mask: u16) -> u16 {
+    (mask ^ (MOD_CAPS | numlock_mask)) & mask & 255u16
+}
+
+/// Canonical modifier names in display order: Super, Control, Shift, Alt,
+/// Mod2, Mod3, Mod5, CapsLock. Case-insensitive parse, no aliases.
+pub fn mod_parse(name: str) -> Option<u16> {
+    let lower = name.lower()
+    match lower {
+        "super" => .Some(MOD_SUPER),
+        "control" => .Some(MOD_CONTROL),
+        "shift" => .Some(MOD_SHIFT),
+        "alt" => .Some(MOD_ALT),
+        "mod2" => .Some(MOD2),
+        "mod3" => .Some(MOD3),
+        "mod5" => .Some(MOD5),
+        "capslock" => .Some(MOD_CAPS),
+        _ => .None,
+    }
+}
+
+/// Parse a chord such as "super+shift" or "Super Ctrl".
+pub fn mod_parse_chord(s: str) -> Option<u16> {
+    let mask: u16 = 0
+    let parts = s.split("+")
+    for p in parts.view_of() {
+        let t = p.trim()
+        if t.is_empty() { continue }
+        // also allow space-separated tokens inside a +-part
+        let toks = t.split(" ")
+        for tok in toks.view_of() {
+            let tt = tok.trim()
+            if tt.is_empty() { continue }
+            let m = mod_parse(tt)?
+            mask = mask | m
+        }
+    }
+    .Some(mask)
+}
+
+pub fn mod_display_names(mask: u16) -> Vec<str> {
+    let out: Vec<str> = []
+    if mask & MOD_SUPER != 0 { out.push("Super") }
+    if mask & MOD_CONTROL != 0 { out.push("Control") }
+    if mask & MOD_SHIFT != 0 { out.push("Shift") }
+    if mask & MOD_ALT != 0 { out.push("Alt") }
+    if mask & MOD2 != 0 { out.push("Mod2") }
+    if mask & MOD3 != 0 { out.push("Mod3") }
+    if mask & MOD5 != 0 { out.push("Mod5") }
+    if mask & MOD_CAPS != 0 { out.push("CapsLock") }
+    out
+}
+
+/// i3-style modifier names for i3bar click events.
+pub fn mod_i3_names(mask: u16) -> Vec<str> {
+    let out: Vec<str> = []
+    if mask & MOD_SHIFT != 0 { out.push("Shift") }
+    if mask & MOD_CAPS != 0 { out.push("Lock") }
+    if mask & MOD_CONTROL != 0 { out.push("Control") }
+    if mask & MOD_ALT != 0 { out.push("Mod1") }
+    if mask & MOD2 != 0 { out.push("Mod2") }
+    if mask & MOD3 != 0 { out.push("Mod3") }
+    if mask & MOD_SUPER != 0 { out.push("Mod4") }
+    if mask & MOD5 != 0 { out.push("Mod5") }
+    out
+}
+
+pub type Keysym = u32 where self >= 0
+
+/// Fold ASCII A-Z to a-z for binding comparison (matches Rust `for_binding`).
+pub fn keysym_for_binding(k: Keysym) -> Keysym {
+    if k >= 65 && k <= 90 { k + 32 } else { k }
+}
+
+// ---------------------------------------------------------------------------
+// Size hints
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct SizeHints {
+    pub base_width: i32,
+    pub base_height: i32,
+    pub width_inc: i32,
+    pub height_inc: i32,
+    pub max_width: i32,
+    pub max_height: i32,
+    pub min_width: i32,
+    pub min_height: i32,
+}
+
+pub fn SizeHints.empty() -> SizeHints {
+    SizeHints {
+        base_width: 0, base_height: 0, width_inc: 0, height_inc: 0,
+        max_width: 0, max_height: 0, min_width: 0, min_height: 0,
+    }
+}
+
+pub fn SizeHints.is_fixed_size(h: SizeHints) -> bool {
+    h.min_width > 0 && h.min_height > 0
+        && (h.min_width == h.max_width || h.min_height == h.max_height)
+}
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Constrain a size to the hints, in the original order: subtract base
+/// (unless base==min) -> aspect [skipped: aspect needs float aspects handled
+/// by caller via min/max here] -> snap increments -> re-add base ->
+/// clamp [min, max(if !=0)]. Aspect limiting lives in `constrain_with_aspect`.
+pub fn SizeHints.constrain(hints: SizeHints, w_in: i32, h_in: i32) -> Size {
+    let w = w_in
+    let h = h_in
+    let sub_w = if hints.base_width == hints.min_width { 0 } else { hints.base_width }
+    let sub_h = if hints.base_height == hints.min_height { 0 } else { hints.base_height }
+    w -= sub_w
+    h -= sub_h
+    if hints.base_width == hints.min_width {
+        w -= hints.base_width
+        h -= hints.base_height
+    }
+    if hints.width_inc > 0 && w > 0 { w = w - (w % hints.width_inc) }
+    if hints.height_inc > 0 && h > 0 { h = h - (h % hints.height_inc) }
+    w += sub_w
+    h += sub_h
+    if hints.base_width == hints.min_width {
+        w += hints.base_width
+        h += hints.base_height
+    }
+    if hints.min_width > 0 && w < hints.min_width { w = hints.min_width }
+    if hints.min_height > 0 && h < hints.min_height { h = hints.min_height }
+    if hints.max_width > 0 && w > hints.max_width { w = hints.max_width }
+    if hints.max_height > 0 && h > hints.max_height { h = hints.max_height }
+    if w < 1 { w = 1 }
+    if h < 1 { h = 1 }
+    Size { w, h }
+}
+
+// ---------------------------------------------------------------------------
+// Colors
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct Rgba { pub r: f32, pub g: f32, pub b: f32, pub a: f32 }
+
+pub fn Rgba.new(r: f32, g: f32, b: f32, a: f32) -> Rgba {
+    Rgba {
+        r: clamp01(r), g: clamp01(g), b: clamp01(b), a: clamp01(a),
+    }
+}
+
+fn clamp01(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+pub fn Rgba.to_rgba8(c: Rgba) -> [u8; 4] {
+    [
+        (clamp01(c.r) * 255.0 + 0.5).to_u8(),
+        (clamp01(c.g) * 255.0 + 0.5).to_u8(),
+        (clamp01(c.b) * 255.0 + 0.5).to_u8(),
+        (clamp01(c.a) * 255.0 + 0.5).to_u8(),
+    ]
+}
+
+/// Parse `#RRGGBB` or `#RRGGBBAA`.
+pub fn Rgba.parse(s: str) -> Option<Rgba> {
+    if !s.starts_with("#") { return .None }
+    let hex = s[1..]
+    if hex.len() != 6 && hex.len() != 8 { return .None }
+    let b: [u8] = hex
+    let _bb = b.len()
+    let r = hex_byte(hex, 0)?
+    let g = hex_byte(hex, 2)?
+    let bl = hex_byte(hex, 4)?
+    let a = if hex.len() == 8 { hex_byte(hex, 6)? } else { 255 }
+    .Some(Rgba {
+        r: r.to_f32() / 255.0,
+        g: g.to_f32() / 255.0,
+        b: bl.to_f32() / 255.0,
+        a: a.to_f32() / 255.0,
+    })
+}
+
+fn hex_val(c: u8) -> Option<u32> {
+    if c >= 48 && c <= 57 { .Some((c - 48).to_u32()) }
+    else if c >= 97 && c <= 102 { .Some((c - 97).to_u32() + 10) }
+    else if c >= 65 && c <= 70 { .Some((c - 65).to_u32() + 10) }
+    else { .None }
+}
+
+fn hex_byte(s: str, i: u64) -> Option<u32> {
+    let b: [u8] = s
+    let hi = hex_val(b[i])?
+    let lo = hex_val(b[i + 1])?
+    .Some(hi * 16 + lo)
+}
+
+/// Format as `#RRGGBB`, or `#RRGGBBAA` when alpha is not opaque.
+pub fn Rgba.format(c: Rgba) -> str {
+    let v = Rgba.to_rgba8(c)
+    if v[3] == 255 {
+        "#${hex2(v[0])}${hex2(v[1])}${hex2(v[2])}"
+    } else {
+        "#${hex2(v[0])}${hex2(v[1])}${hex2(v[2])}${hex2(v[3])}"
+    }
+}
+
+fn hex_digit(n: u8) -> str {
+    match n {
+        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3", 4u8 => "4",
+        5u8 => "5", 6u8 => "6", 7u8 => "7", 8u8 => "8", 9u8 => "9",
+        10u8 => "a", 11u8 => "b", 12u8 => "c", 13u8 => "d", 14u8 => "e",
+        _ => "f",
+    }
+}
+
+fn hex2(v: u8) -> str {
+    "${hex_digit(v >> 4)}${hex_digit(v & 15u8)}"
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct ColorScheme { pub foreground: Rgba, pub background: Rgba, pub detail: Rgba }
+
+@derive(std.Eq, std.Show)
+pub struct TagColorSet {
+    pub inactive: Rgba, pub filled: Rgba, pub focus: Rgba,
+    pub nofocus: Rgba, pub empty: Rgba, pub urgent: Rgba,
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct WindowColorSet {
+    pub focus: Rgba, pub normal: Rgba, pub minimized: Rgba, pub sticky: Rgba,
+    pub sticky_focus: Rgba, pub edge_scratchpad: Rgba, pub edge_scratchpad_focus: Rgba,
+    pub urgent: Rgba,
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct CloseButtonColorSet { pub normal: Rgba, pub locked: Rgba, pub fullscreen: Rgba }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct BorderColorConfig {
+    pub normal: Rgba, pub tile_focus: Rgba, pub float_focus: Rgba, pub snap: Rgba,
+}
+
+// ---------------------------------------------------------------------------
+// Monitor position (config parsing)
+// ---------------------------------------------------------------------------
+
+pub enum MonitorPosition {
+    Absolute { x: i32, y: i32 },
+    Relative { relation: str, output: str },
+}
+
+/// Parse "X,Y" or "left-of:NAME" / "right-of:" / "above:" / "below:".
+pub fn MonitorPosition.parse(s: str) -> Option<MonitorPosition> {
+    let t = s.trim()
+    for rel in ["left-of", "right-of", "above", "below"] {
+        let prefix = "${rel}:"
+        if t.starts_with(prefix) {
+            return .Some(.Relative { relation: rel.clone(), output: t[prefix.len()..].clone() })
+        }
+    }
+    let parts = t.split(",")
+    if parts.len() != 2 { return .None }
+    let x = parts[0].trim()
+    let y = parts[1].trim()
+    let xi = std.num.parse_i64(x) ?? 3000000000i64
+    let yi = std.num.parse_i64(y) ?? 3000000000i64
+    if xi > 2000000000i64 || xi < -2000000000i64 || yi > 2000000000i64 || yi < -2000000000i64 {
+        return .None
+    }
+    .Some(.Absolute { x: xi.to_i32(), y: yi.to_i32() })
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum MonitorDirection { Next, Previous }
+
+pub fn MonitorDirection.parse(s: str) -> Option<MonitorDirection> {
+    match s.lower() {
+        "next" => .Some(.Next),
+        "prev" | "previous" => .Some(.Previous),
+        _ => .None,
+    }
+}
