@@ -1,0 +1,678 @@
+/*
+ * wayland_hostwin.c - parent (outer compositor) window side: registry, seat, pointer/keyboard, EGL host surface, cursor.
+ *
+ * Split from wayland_host.c; behaviour is unchanged. The private
+ * interface shared with the other modules is wayland_host.h.
+ */
+
+#define _GNU_SOURCE
+#include "wayland_host.h"
+
+/* ------------------------------------------------------------------------- */
+/* Extra protocol globals                                                     */
+/* ------------------------------------------------------------------------- */
+/*
+ * Protocol surface that toolkits (foot, GTK, Qt) probe for and warn about
+ * when absent. Each global is a small server-side implementation:
+ *
+ * - xdg-decoration-unstable-v1: decoration negotiation. The WM draws its own
+ *   borders (no SSD), so every request is answered with CLIENT_SIDE.
+ * - xdg-activation-v1: activation tokens. A committed token is remembered
+ *   with its target surface; `activate` turns it into a NetActiveWindow event
+ *   for the WM, which decides whether to focus.
+ * - cursor-shape-v1: shape names mapped onto this host's small cursor set
+ *   (arrow/crosshair/move/hand/v-arrows/h-arrows).
+ * - fractional-scale-v1: preferred_scale = output scale * 120 (the protocol's
+ *   fixed-point unit), refreshed when the parent output scale changes.
+ * - text-input-v3: a stub. The manager and objects are advertised, enable/
+ *   disable/commit are tracked and enter/leave/done are sent so IME-aware
+ *   clients do not warn; actual IME processing (preedit/commit) is not
+ *   implemented (TODO).
+ * - xdg-toplevel-icon-v1: accepted (icon name/buffers) but icons are not
+ *   displayed anywhere yet.
+ *
+ * The Rust original gets these from Smithay delegates
+ * (src/backend/wayland/compositor/state.rs): XdgDecorationState (answered by
+ * xdg_shell.rs::apply_xdg_decoration_mode), XdgActivationState
+ * (XdgActivationHandler in xdg_shell.rs), CursorShapeManagerState,
+ * FractionalScaleManagerState (handlers.rs) and TextInputManagerState
+ * (TextInputActivation). xdg-toplevel-icon has no Rust counterpart yet.
+ */
+
+/* Defined below (parent-side cursor image update). */
+void host_ensure_cursor(WmwlHost *h);
+
+/* ------------------------------------------------------------------------- */
+/* Parent (host window) side                                                  */
+/* ------------------------------------------------------------------------- */
+
+static void host_pump_once(WmwlHost *h, int timeout_ms) {
+    if (h->host_display == NULL) return;
+    wl_display_flush(h->host_display);
+    if (wl_display_prepare_read(h->host_display) == 0) {
+        struct pollfd pfd = { wl_display_get_fd(h->host_display), POLLIN, 0 };
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr > 0) {
+            wl_display_read_events(h->host_display);
+            wl_display_dispatch_pending(h->host_display);
+        } else {
+            wl_display_cancel_read(h->host_display);
+        }
+    } else {
+        wl_display_dispatch_pending(h->host_display);
+    }
+}
+
+/* Defined with the parent input listeners below; installed at bind time. */
+static const struct wl_seat_listener host_seat_listener;
+static const struct wl_output_listener host_output_listener;
+
+static void host_registry_global(void *data, struct wl_registry *reg, uint32_t name,
+                                 const char *iface, uint32_t version) {
+    WmwlHost *h = data;
+    if (strcmp(iface, wl_compositor_interface.name) == 0) {
+        h->host_compositor = wl_registry_bind(reg, name, &wl_compositor_interface, version < 4 ? version : 4);
+    } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
+        h->host_xdg_wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, version < 2 ? version : 2);
+    } else if (strcmp(iface, wl_shm_interface.name) == 0) {
+        h->host_shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
+    } else if (strcmp(iface, wl_seat_interface.name) == 0) {
+        h->host_seat = wl_registry_bind(reg, name, &wl_seat_interface, version < 5 ? version : 5);
+        /* The parent sends wl_seat.capabilities right after the bind. Install
+         * the listener NOW: an event dispatched without an implementation is
+         * dropped by libwayland and never replayed, which would leave the
+         * nested session with no pointer and no keyboard at all. */
+        wl_seat_add_listener(h->host_seat, &host_seat_listener, h);
+    } else if (strcmp(iface, wl_output_interface.name) == 0) {
+        /* First output only: the nested host has one output. Scale events
+         * arrive on it and are forwarded to our clients. */
+        if (h->host_output == NULL) {
+            h->host_output = wl_registry_bind(reg, name, &wl_output_interface, version < 2 ? version : 2);
+            wl_output_add_listener(h->host_output, &host_output_listener, h);
+        }
+    }
+}
+
+static void host_registry_global_remove(void *data, struct wl_registry *reg, uint32_t name) {
+    (void)data; (void)reg; (void)name;
+}
+
+static const struct wl_registry_listener host_registry_listener = {
+    .global = host_registry_global,
+    .global_remove = host_registry_global_remove,
+};
+
+static void make_cursor_pixels(uint32_t *px, int sz, uint32_t shape) {
+    for (int i = 0; i < sz * sz; i++) px[i] = 0;
+    uint32_t fg = 0xFFFFFFFFu, outline = 0xFF000000u;
+    if (shape == 1u) { /* crosshair */
+        for (int i = 2; i < sz - 2; i++) { px[(sz / 2) * sz + i] = outline; px[i * sz + sz / 2] = outline; }
+        for (int i = 3; i < sz - 3; i++) { px[(sz / 2) * sz + i] = fg; px[i * sz + sz / 2] = fg; }
+        return;
+    }
+    if (shape == 2u || shape == 4u || shape == 5u) { /* fleur / v / h double arrows */
+        int c = sz / 2;
+        for (int i = 1; i < sz - 1; i++) { px[c * sz + i] = fg; px[i * sz + c] = fg; }
+        for (int i = 0; i < 5; i++) {
+            if (shape != 5u) { px[(c - i) * sz + c - 4 + i] = fg; px[(c - i) * sz + c + 4 - i] = fg; }
+            if (shape != 4u) { px[(c - 4 + i) * sz + c - i] = fg; px[(c + 4 - i) * sz + c - i] = fg; }
+        }
+        return;
+    }
+    /* default arrow */
+    for (int y = 0; y < sz - 2; y++) {
+        int width = y / 2 + 1;
+        for (int x = 0; x < width && x < sz; x++) px[y * sz + x] = (x == 0 || x == width - 1) ? outline : fg;
+    }
+}
+
+/* Attach `buf` to the host cursor surface and set it on the parent pointer at
+ * the given hotspot. */
+static void host_cursor_apply(WmwlHost *h, struct wl_buffer *buf, int32_t hot_x, int32_t hot_y,
+                              int32_t w, int32_t ht) {
+    wl_surface_attach(h->host_cursor_surface, buf, 0, 0);
+    wl_surface_damage(h->host_cursor_surface, 0, 0, w, ht);
+    wl_surface_commit(h->host_cursor_surface);
+    if (h->host_pointer != NULL && h->host_pointer_enter_serial != 0u) {
+        wl_pointer_set_cursor(h->host_pointer, h->host_pointer_enter_serial,
+                              h->host_cursor_surface, hot_x, hot_y);
+    }
+}
+
+void host_ensure_cursor(WmwlHost *h) {
+    if (h->host_shm == NULL || h->host_compositor == NULL || h->host_pointer == NULL) return;
+    if (h->host_cursor_surface == NULL) {
+        h->host_cursor_surface = wl_compositor_create_surface(h->host_compositor);
+    }
+    /* The user's xcursor theme first ($XCURSOR_THEME/$XCURSOR_SIZE, Adwaita
+     * at 24 by default). The WM used to draw a fixed six-shape set, so a text
+     * cursor looked like a crosshair and the arrow did not match the desktop. */
+    if (!h->cursor_theme_tried) {
+        h->cursor_theme_tried = 1;
+        const char *name = getenv("XCURSOR_THEME");
+        if (name == NULL || name[0] == 0) name = "Adwaita";
+        snprintf(h->cursor_theme_name, sizeof h->cursor_theme_name, "%s", name);
+        int32_t size = 24;
+        const char *sz = getenv("XCURSOR_SIZE");
+        if (sz != NULL && atoi(sz) > 0) size = atoi(sz);
+        if (size < 1) size = 1;
+        h->cursor_theme_size = size;
+        h->cursor_theme = wl_cursor_theme_load(h->cursor_theme_name, (int)size, h->host_shm);
+        NESTED_DEBUG("cursor theme %s@%d -> %p\n", h->cursor_theme_name, (int)size,
+                     (void *)h->cursor_theme);
+    }
+    if (h->cursor_theme != NULL) {
+        const char *const *names = wcursor_names[cursor_kind_clamp(h->cursor_kind)];
+        for (int i = 0; names[i] != NULL; i++) {
+            struct wl_cursor *cur = wl_cursor_theme_get_cursor(h->cursor_theme, names[i]);
+            if (cur == NULL || cur->image_count == 0) continue;
+            struct wl_cursor_image *img = cur->images[0];
+            struct wl_buffer *buf = wl_cursor_image_get_buffer(img);
+            if (buf == NULL) continue;
+            if (h->host_cursor_buffer != NULL && h->cursor_buffer_owned) {
+                wl_buffer_destroy(h->host_cursor_buffer);
+            }
+            h->host_cursor_buffer = buf;
+            h->cursor_buffer_owned = 0;
+            host_cursor_apply(h, buf, (int32_t)img->hotspot_x, (int32_t)img->hotspot_y,
+                              (int32_t)img->width, (int32_t)img->height);
+            return;
+        }
+    }
+
+    /* Fallback: the built-in hand-drawn set (kept for systems without any
+     * cursor theme installed). */
+    int sz = 16;
+    size_t stride = (size_t)sz * 4u, size = stride * (size_t)sz;
+    int fd = memfd_create("instantwm-cursor", MFD_CLOEXEC);
+    if (fd < 0) return;
+    if (ftruncate(fd, (off_t)size) != 0) { close(fd); return; }
+    uint32_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (px == MAP_FAILED) { close(fd); return; }
+    make_cursor_pixels(px, sz, h->cursor_shape);
+    struct wl_shm_pool *pool = wl_shm_create_pool(h->host_shm, fd, (int32_t)size);
+    if (h->host_cursor_buffer != NULL && h->cursor_buffer_owned) {
+        wl_buffer_destroy(h->host_cursor_buffer);
+    }
+    h->host_cursor_buffer = wl_shm_pool_create_buffer(pool, 0, sz, sz, (int32_t)stride, WL_SHM_FORMAT_ARGB8888);
+    h->cursor_buffer_owned = 1;
+    wl_shm_pool_destroy(pool);
+    munmap(px, size);
+    close(fd);
+    host_cursor_apply(h, h->host_cursor_buffer, 0, 0, sz, sz);
+}
+void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
+    if (h->xkb_state == NULL) return;
+    xkb_keycode_t kc = evdev + 8u;
+    xkb_state_update_key(h->xkb_state, kc, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
+    uint32_t mods = x11_mods_of(h->xkb_state);
+    idle_activity(h);
+    /* While locked, the lock client owns the keyboard: forward only. */
+    if (h->session_lock != NULL) {
+        key_send_to_focus(h, evdev, pressed);
+        return;
+    }
+    if (h->popup_grab != NULL && pressed) {
+        xkb_keysym_t sym = xkb_state_key_get_one_sym(h->xkb_state, kc);
+        if (sym == 0xFF1Bu) { /* Escape dismisses a popup grab */
+            popup_grab_end(h, 1);
+            return;
+        }
+    }
+    if (pressed) {
+        xkb_keysym_t sym = xkb_state_key_get_one_sym(h->xkb_state, kc);
+        WmwlEvent ev = event_new(WM_EVENT_KEY_PRESS, 0);
+        ev.keysym = (uint32_t)sym;
+        ev.mods = mods;
+        ev.code = evdev;
+        ev.serial = wl_display_next_serial(h->display);
+        NESTED_DEBUG("key press code=%u keysym=0x%x mods=0x%x\n", evdev, ev.keysym, mods);
+        push_event(h, ev);
+    } else {
+        WmwlEvent ev = event_new(WM_EVENT_KEY_RELEASE, 0);
+        ev.mods = mods;
+        ev.code = evdev;
+        push_event(h, ev);
+    }
+    key_send_to_focus(h, evdev, pressed);
+}
+
+void host_pointer_motion(WmwlHost *h, double x, double y) {
+    h->pointer_x = x;
+    h->pointer_y = y;
+    idle_activity(h);
+    NESTED_DEBUG("motion %.1f,%.1f\n", x, y);
+    if (h->session_lock == NULL) {
+        WmwlEvent ev = event_new(WM_EVENT_MOTION, 0);
+        ev.x = (int32_t)x;
+        ev.y = (int32_t)y;
+        /* Coalesce: if the newest queued event is also a MOTION, overwrite it.
+         * The runtime can always re-read the position via pointer_location(). */
+        if (h->ev_head != h->ev_tail) {
+            uint32_t last = (h->ev_head + WM_EVENT_CAP - 1u) % WM_EVENT_CAP;
+            if (h->events[last].kind == WM_EVENT_MOTION) {
+                h->events[last] = ev;
+            } else {
+                push_event(h, ev);
+            }
+        } else {
+            push_event(h, ev);
+        }
+        uint32_t win = window_at(h, (int32_t)x, (int32_t)y);
+        if (win != h->hover_win) {
+            if (h->hover_win != 0) push_event(h, event_new(WM_EVENT_LEAVE, h->hover_win));
+            if (win != 0) push_event(h, event_new(WM_EVENT_ENTER, win));
+            h->hover_win = win;
+        }
+    }
+    pointer_focus_update(h, 1);
+    if (h->drag_active) drag_motion(h);
+}
+
+/* Linux evdev button code -> X11 button detail, the numbering the WM core
+ * matches bindings against (1 left, 2 middle, 3 right, 8/9 side, wheel 4/5).
+ * libinput and wl_pointer both report evdev codes (BTN_LEFT = 0x110). */
+uint32_t x11_button_of(uint32_t evdev) {
+    switch (evdev) {
+    case BTN_LEFT: return 1u;
+    case BTN_MIDDLE: return 2u;
+    case BTN_RIGHT: return 3u;
+    case BTN_SIDE: return 8u;
+    case BTN_EXTRA: return 9u;
+    default: {
+        if (evdev >= BTN_MOUSE && evdev < BTN_JOYSTICK) {
+            uint32_t n = evdev - BTN_MOUSE + 1u;
+            return n > 255u ? 255u : n;
+        }
+        return evdev > 255u ? 255u : evdev;
+    }
+    }
+}
+
+void host_pointer_button(WmwlHost *h, uint32_t button, int pressed) {
+    idle_activity(h);
+    if (h->drag_active && !pressed) { drag_drop(h); return; }
+    /* An active popup grab owns the pointer: a press outside its tree
+     * dismisses it (and is swallowed, like a menu click), anything else is
+     * delivered to the grab's client. */
+    if (h->popup_grab != NULL) {
+        if (pressed) {
+            WmwlSurface *under = surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
+            if (!popup_within_grab(h, under)) {
+                popup_grab_end(h, 1);
+                return;
+            }
+        }
+        pointer_button_send(h, button, pressed);
+        return;
+    }
+    uint32_t win = window_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
+    if (h->session_lock == NULL) {
+        WmwlEvent ev = event_new(pressed ? WM_EVENT_BUTTON_PRESS : WM_EVENT_BUTTON_RELEASE, win);
+        ev.x = (int32_t)h->pointer_x;
+        ev.y = (int32_t)h->pointer_y;
+        ev.button = x11_button_of(button);
+        ev.mods = x11_mods_of(h->xkb_state);
+        ev.serial = wl_display_next_serial(h->display);
+        NESTED_DEBUG("button %u -> %u %s at %d,%d win=%u\n", button, ev.button,
+                     pressed ? "press" : "release", ev.x, ev.y, win);
+        push_event(h, ev);
+    }
+    pointer_button_send(h, button, pressed);
+}
+
+/* --- parent keyboard/pointer listeners --- */
+
+static void host_kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int fd, uint32_t size) {
+    (void)kb;
+    WmwlHost *h = data;
+    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size == 0) {
+        close(fd);
+        return;
+    }
+    char *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return;
+    struct xkb_keymap *km = xkb_keymap_new_from_string(h->xkb_ctx, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    munmap(map, size);
+    if (km != NULL) {
+        keymap_set(h, km);
+        /* clients need the new keymap too */
+        WmwlKbd *k;
+        wl_list_for_each(k, &h->keyboard_resources, link) send_keymap_to(h, k->resource);
+    }
+}
+
+static void host_kb_enter(void *data, struct wl_keyboard *kb, uint32_t serial,
+                          struct wl_surface *surface, struct wl_array *keys) {
+    (void)data; (void)kb; (void)serial; (void)surface; (void)keys;
+}
+
+static void host_kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *surface) {
+    (void)data; (void)kb; (void)serial; (void)surface;
+}
+
+static void host_kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time,
+                        uint32_t key, uint32_t state) {
+    (void)kb; (void)serial; (void)time;
+    WmwlHost *h = data;
+    host_key(h, key, state == WL_KEYBOARD_KEY_STATE_PRESSED);
+}
+
+static void host_kb_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
+                              uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
+    (void)kb; (void)serial;
+    WmwlHost *h = data;
+    h->mods_depressed = depressed;
+    h->mods_latched = latched;
+    h->mods_locked = locked;
+    h->mods_group = group;
+    if (h->xkb_state != NULL) {
+        xkb_state_update_mask(h->xkb_state, depressed, latched, locked, 0, 0, group);
+    }
+    modifiers_send(h);
+}
+
+static void host_kb_repeat_info(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay) {
+    (void)kb;
+    WmwlHost *h = data;
+    h->repeat_rate = rate;
+    h->repeat_delay = delay;
+}
+
+static const struct wl_keyboard_listener host_keyboard_listener = {
+    .keymap = host_kb_keymap,
+    .enter = host_kb_enter,
+    .leave = host_kb_leave,
+    .key = host_kb_key,
+    .modifiers = host_kb_modifiers,
+    .repeat_info = host_kb_repeat_info,
+};
+
+static void host_ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
+                           struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy) {
+    (void)ptr;
+    (void)surface;
+    WmwlHost *h = data;
+    h->host_pointer_enter_serial = serial;
+    host_ensure_cursor(h);
+    host_pointer_motion(h, wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+}
+
+static void host_ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial, struct wl_surface *surface) {
+    (void)data; (void)ptr; (void)serial; (void)surface;
+}
+
+static void host_ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time, wl_fixed_t sx, wl_fixed_t sy) {
+    (void)ptr; (void)time;
+    WmwlHost *h = data;
+    host_pointer_motion(h, wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+}
+
+static void host_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint32_t time,
+                            uint32_t button, uint32_t state) {
+    (void)ptr; (void)serial; (void)time;
+    WmwlHost *h = data;
+    host_pointer_button(h, button, state == WL_POINTER_BUTTON_STATE_PRESSED);
+}
+
+static void host_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis, wl_fixed_t value) {
+    (void)data; (void)ptr; (void)time; (void)axis; (void)value; /* TODO: wheel bindings */
+}
+
+static void host_ptr_frame(void *data, struct wl_pointer *ptr) { (void)data; (void)ptr; }
+static void host_ptr_axis_source(void *data, struct wl_pointer *ptr, uint32_t src) { (void)data; (void)ptr; (void)src; }
+static void host_ptr_axis_stop(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis) { (void)data; (void)ptr; (void)time; (void)axis; }
+static void host_ptr_axis_discrete(void *data, struct wl_pointer *ptr, uint32_t axis, int32_t discrete) { (void)data; (void)ptr; (void)axis; (void)discrete; }
+
+static const struct wl_pointer_listener host_pointer_listener = {
+    .enter = host_ptr_enter,
+    .leave = host_ptr_leave,
+    .motion = host_ptr_motion,
+    .button = host_ptr_button,
+    .axis = host_ptr_axis,
+    .frame = host_ptr_frame,
+    .axis_source = host_ptr_axis_source,
+    .axis_stop = host_ptr_axis_stop,
+    .axis_discrete = host_ptr_axis_discrete,
+};
+
+static void host_output_geometry(void *data, struct wl_output *o, int32_t x, int32_t y,
+                                 int32_t pw, int32_t ph, int32_t subpixel,
+                                 const char *make, const char *model, int32_t transform) {
+    (void)data; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)subpixel;
+    (void)make; (void)model; (void)transform;
+}
+
+static void host_output_mode(void *data, struct wl_output *o, uint32_t flags,
+                             int32_t w, int32_t ht, int32_t refresh) {
+    (void)data; (void)o; (void)flags; (void)w; (void)ht; (void)refresh;
+}
+
+static void host_output_done(void *data, struct wl_output *o) { (void)data; (void)o; }
+
+/* The parent output's scale is our output's scale: clients render at it and
+ * the host window surface advertises it to the parent. */
+static void host_output_scale(void *data, struct wl_output *o, int32_t factor) {
+    (void)o;
+    WmwlHost *h = data;
+    if (factor < 1) factor = 1;
+    if (factor == h->scale) return;
+    h->scale = factor;
+    if (h->host_surface != NULL) wl_surface_set_buffer_scale(h->host_surface, factor);
+    /* fractional-scale clients see the scale in 120ths. */
+    fractional_scale_update_all(h);
+    WmwlOutputRes *or;
+    wl_list_for_each(or, &h->output_resources, link) {
+        if (wl_resource_get_version(or->resource) >= 2) {
+            wl_output_send_scale(or->resource, factor);
+            wl_output_send_done(or->resource);
+        }
+    }
+    mark_dirty(h);
+}
+
+static void host_output_name(void *data, struct wl_output *o, const char *name) { (void)data; (void)o; (void)name; }
+static void host_output_description(void *data, struct wl_output *o, const char *d) { (void)data; (void)o; (void)d; }
+
+static const struct wl_output_listener host_output_listener = {
+    .geometry = host_output_geometry,
+    .mode = host_output_mode,
+    .done = host_output_done,
+    .scale = host_output_scale,
+    .name = host_output_name,
+    .description = host_output_description,
+};
+
+static void host_seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
+    WmwlHost *h = data;
+    h->host_seat_caps = caps;
+    NESTED_DEBUG("seat capabilities 0x%x (keyboard=%d pointer=%d)\n", caps,
+                 (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0, (caps & WL_SEAT_CAPABILITY_POINTER) != 0);
+    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && h->host_keyboard == NULL) {
+        h->host_keyboard = wl_seat_get_keyboard(seat);
+        wl_keyboard_add_listener(h->host_keyboard, &host_keyboard_listener, h);
+    }
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && h->host_pointer == NULL) {
+        h->host_pointer = wl_seat_get_pointer(seat);
+        wl_pointer_add_listener(h->host_pointer, &host_pointer_listener, h);
+    }
+}
+
+static void host_seat_name(void *data, struct wl_seat *seat, const char *name) {
+    (void)data; (void)seat; (void)name;
+}
+
+static const struct wl_seat_listener host_seat_listener = {
+    .capabilities = host_seat_capabilities,
+    .name = host_seat_name,
+};
+
+/* --- parent xdg window --- */
+
+static void host_xdg_wm_base_ping(void *data, struct xdg_wm_base *base, uint32_t serial) {
+    (void)data;
+    xdg_wm_base_pong(base, serial);
+}
+
+static const struct xdg_wm_base_listener host_xdg_wm_base_listener = {
+    .ping = host_xdg_wm_base_ping,
+};
+
+static void host_xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
+    WmwlHost *h = data;
+    xdg_surface_ack_configure(xs, serial);
+    h->host_configured = 1;
+}
+
+static const struct xdg_surface_listener host_xdg_surface_listener = {
+    .configure = host_xdg_surface_configure,
+};
+
+static void host_xdg_toplevel_configure(void *data, struct xdg_toplevel *tl, int32_t w, int32_t ht,
+                                       struct wl_array *states) {
+    (void)tl; (void)states;
+    WmwlHost *h = data;
+    int32_t nw = w > 0 ? w : (h->width > 0 ? h->width : 1280);
+    int32_t nh = ht > 0 ? ht : (h->height > 0 ? h->height : 720);
+    if (nw < 64) nw = 64;
+    if (nh < 64) nh = 64;
+    if (nw == h->width && nh == h->height && h->width > 0) return;
+    h->width = nw;
+    h->height = nh;
+    if (h->host_egl_window != NULL) wl_egl_window_resize(h->host_egl_window, nw, nh, 0, 0);
+    output_send_mode(h);
+    WmwlEvent ev = event_new(WM_EVENT_RANDR_NOTIFY, 0);
+    ev.w = nw;
+    ev.h = nh;
+    push_event(h, ev);
+    mark_dirty(h);
+}
+
+static void host_xdg_toplevel_close(void *data, struct xdg_toplevel *tl) {
+    (void)tl;
+    WmwlHost *h = data;
+    /* TODO: no BackendEvent represents "host window closed"; the runtime has
+     * no quit path from the backend yet. Stop rendering into it. */
+    h->host_closed = 1;
+}
+
+static void host_xdg_toplevel_configure_bounds(void *data, struct xdg_toplevel *tl, int32_t w, int32_t h) {
+    (void)data; (void)tl; (void)w; (void)h;
+}
+
+static void host_xdg_toplevel_wm_capabilities(void *data, struct xdg_toplevel *tl, struct wl_array *caps) {
+    (void)data; (void)tl; (void)caps;
+}
+
+static const struct xdg_toplevel_listener host_xdg_toplevel_listener = {
+    .configure = host_xdg_toplevel_configure,
+    .close = host_xdg_toplevel_close,
+    .configure_bounds = host_xdg_toplevel_configure_bounds,
+    .wm_capabilities = host_xdg_toplevel_wm_capabilities,
+};
+
+/* --- event loop integration for the host display fd --- */
+
+static int host_fd_cb(int fd, uint32_t mask, void *data) {
+    (void)fd;
+    WmwlHost *h = data;
+    if (h->host_display == NULL) return 0;
+    if (mask & WL_EVENT_READABLE) {
+        if (wl_display_prepare_read(h->host_display) == 0) {
+            wl_display_read_events(h->host_display);
+            wl_display_dispatch_pending(h->host_display);
+        } else {
+            wl_display_dispatch_pending(h->host_display);
+        }
+    }
+    wl_display_flush(h->host_display);
+    mark_dirty(h);
+    return 0;
+}
+
+int host_connect(WmwlHost *h) {
+    if (h->host_display == NULL) return 0; /* the parent connection is opened first */
+    h->host_registry = wl_display_get_registry(h->host_display);
+    wl_registry_add_listener(h->host_registry, &host_registry_listener, h);
+    wl_display_roundtrip(h->host_display);
+    wl_display_roundtrip(h->host_display);
+    if (h->host_compositor == NULL || h->host_xdg_wm_base == NULL || h->host_shm == NULL) return 0;
+    NESTED_DEBUG("registry ready\n");
+
+    xdg_wm_base_add_listener(h->host_xdg_wm_base, &host_xdg_wm_base_listener, h);
+    h->host_surface = wl_compositor_create_surface(h->host_compositor);
+    if (h->host_surface == NULL) return 0;
+    if (h->scale > 1) wl_surface_set_buffer_scale(h->host_surface, h->scale);
+    h->host_xdg_surface = xdg_wm_base_get_xdg_surface(h->host_xdg_wm_base, h->host_surface);
+    if (h->host_xdg_surface == NULL) return 0;
+    xdg_surface_add_listener(h->host_xdg_surface, &host_xdg_surface_listener, h);
+    h->host_toplevel = xdg_surface_get_toplevel(h->host_xdg_surface);
+    if (h->host_toplevel == NULL) return 0;
+    xdg_toplevel_add_listener(h->host_toplevel, &host_xdg_toplevel_listener, h);
+    xdg_toplevel_set_title(h->host_toplevel, "instantWM nested");
+    xdg_toplevel_set_app_id(h->host_toplevel, "instantwm");
+    wl_surface_commit(h->host_surface);
+    NESTED_DEBUG("host surface committed\n");
+
+    int tries = 0;
+    while (!h->host_configured && !h->host_closed && tries < 200) {
+        host_pump_once(h, 50);
+        tries++;
+    }
+    if (!h->host_configured) return 0;
+    NESTED_DEBUG("host configured %dx%d\n", h->width, h->height);
+    if (h->width <= 0) h->width = 1280;
+    if (h->height <= 0) h->height = 720;
+
+    h->host_egl_window = wl_egl_window_create(h->host_surface, h->width, h->height);
+    if (h->host_egl_window == NULL) return 0;
+    NESTED_DEBUG("egl window ready\n");
+
+    h->egl_display = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, h->host_display, NULL);
+    if (h->egl_display == EGL_NO_DISPLAY) h->egl_display = eglGetDisplay((EGLNativeDisplayType)h->host_display);
+    if (h->egl_display == EGL_NO_DISPLAY) return 0;
+    NESTED_DEBUG("egl display %p\n", (void *)h->egl_display);
+    EGLint major = 0, minor = 0;
+    if (!eglInitialize(h->egl_display, &major, &minor)) return 0;
+    NESTED_DEBUG("egl initialized %d.%d\n", (int)major, (int)minor);
+    if (!eglBindAPI(EGL_OPENGL_ES_API)) return 0;
+    EGLint cfg_attr[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_NONE,
+    };
+    EGLint ncfg = 0;
+    if (!eglChooseConfig(h->egl_display, cfg_attr, &h->egl_config, 1, &ncfg) || ncfg < 1) return 0;
+    NESTED_DEBUG("egl config chosen\n");
+    h->egl_surface = eglCreateWindowSurface(h->egl_display, h->egl_config,
+                                           (EGLNativeWindowType)h->host_egl_window, NULL);
+    if (h->egl_surface == EGL_NO_SURFACE) return 0;
+    NESTED_DEBUG("egl surface ready\n");
+    EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+    h->egl_context = eglCreateContext(h->egl_display, h->egl_config, EGL_NO_CONTEXT, ctx_attr);
+    if (h->egl_context == EGL_NO_CONTEXT) return 0;
+    NESTED_DEBUG("egl context ready\n");
+    if (!eglMakeCurrent(h->egl_display, h->egl_surface, h->egl_surface, h->egl_context)) return 0;
+    /* Never block the loop on the parent's frame: presentation is paced by
+     * render() against a monotonic clock instead. The DRM path keeps its
+     * page-flip semantics (this is the nested host display only). */
+    eglSwapInterval(h->egl_display, 0);
+    NESTED_DEBUG("egl current\n");
+    if (!gl_init(h)) return 0;
+    NESTED_DEBUG("gl ready\n");
+
+    h->host_source = wl_event_loop_add_fd(h->loop, wl_display_get_fd(h->host_display),
+                                         WL_EVENT_READABLE, host_fd_cb, h);
+    return 1;
+}
+
+int32_t wmwl_set_cursor(uint64_t handle, uint32_t shape) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    h->cursor_shape = shape;
+    h->cursor_kind = cursor_kind_builtin(shape);
+    if (h->host_display != NULL) host_ensure_cursor(h);
+    return 1;
+}

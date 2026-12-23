@@ -1,0 +1,212 @@
+/*
+ * wayland_window.c - flat per-window ABI shared by Wayland surfaces and X11 windows.
+ *
+ * Split from wayland_host.c; behaviour is unchanged. The private
+ * interface shared with the other modules is wayland_host.h.
+ */
+
+#define _GNU_SOURCE
+#include "wayland_host.h"
+
+/* --- window management --- */
+
+int32_t wmwl_configure(uint64_t handle, uint32_t win, int32_t x, int32_t y, int32_t w, int32_t ht) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    XwlWindow *xw = xwl_win_by_id(h, win);
+    if (xw != NULL) return xwl_configure_win(h, xw, x, y, w, ht);
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s == NULL) return 0;
+    s->sx = x;
+    s->sy = y;
+    /* The compositor positions the window itself; the client only needs a
+     * configure when its *size* changed (or for state changes elsewhere). */
+    int changed = 0;
+    if (w > 0 && w != s->sw) { s->sw = w; changed = 1; }
+    if (ht > 0 && ht != s->sh) { s->sh = ht; changed = 1; }
+    if (changed && s->xdg_toplevel != NULL && s->wm_mapped) toplevel_configure_send(s);
+    if (s->layer_surface != NULL && s->layer_configured) layer_surface_configure_send(s);
+    mark_dirty(h);
+    return 1;
+}
+
+int32_t wmwl_map(uint64_t handle, uint32_t win) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    XwlWindow *xw = xwl_win_by_id(h, win);
+    if (xw != NULL) return xwl_map_win(h, xw);
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s == NULL || s->xdg_toplevel == NULL) return 0;
+    if (!s->wm_mapped) {
+        s->wm_mapped = 1;
+        if (!s->in_stack) {
+            wl_list_insert(&h->stack, &s->link_stack);
+            s->in_stack = 1;
+        }
+        /* A client that attached its buffer before the WM mapped it becomes
+         * drawable now: report the expose the commit path would have. */
+        if (s->buffer != NULL && !s->drawable) {
+            s->drawable = 1;
+            struct wl_resource *out_res = output_res_for_client(h, surface_client(s));
+            if (out_res != NULL) wl_surface_send_enter(s->resource, out_res);
+            push_event(h, event_new(WM_EVENT_EXPOSE, s->id));
+        }
+    }
+    toplevel_configure_send(s);
+    mark_dirty(h);
+    return 1;
+}
+
+int32_t wmwl_unmap(uint64_t handle, uint32_t win) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    XwlWindow *xw = xwl_win_by_id(h, win);
+    if (xw != NULL) return xwl_unmap_win(h, xw);
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s == NULL) return 0;
+    stack_remove(s);
+    s->wm_mapped = 0;
+    s->drawable = 0;
+    focus_clear_if(h, s);
+    mark_dirty(h);
+    return 1;
+}
+
+int32_t wmwl_raise(uint64_t handle, uint32_t win) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    XwlWindow *xw = xwl_win_by_id(h, win);
+    if (xw != NULL) return xwl_raise_win(h, xw);
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s == NULL) return 0;
+    if (s->in_stack) {
+        wl_list_remove(&s->link_stack);
+        wl_list_insert(&h->stack, &s->link_stack);
+    }
+    if (!wl_list_empty(&s->link_popup)) {
+        wl_list_remove(&s->link_popup);
+        wl_list_insert(&h->popups, &s->link_popup);
+    }
+    mark_dirty(h);
+    return 1;
+}
+
+int32_t wmwl_focus(uint64_t handle, uint32_t win) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    /* While locked the lock client owns keyboard focus; WM requests are
+     * rejected (the Rust original's sticky-grab-proof focus path). */
+    if (h->session_lock != NULL && h->session_lock->active) return 0;
+    XwlWindow *xw = xwl_win_by_id(h, win);
+    if (xw != NULL) return xwl_focus_win(h, xw);
+    WmwlSurface *s = win == 0 ? NULL : surface_by_id(h, win);
+    if (win != 0 && s == NULL) return 0;
+    /* Focusing a non-X11 target drops the X input focus so X clients stop
+     * receiving keys. */
+    if (h->xwl.ready) xwl_set_input_focus(h, XCB_NONE);
+    if (h->focused == s) return 1;
+    WmwlSurface *old = h->focused;
+    if (old != NULL) {
+        old->state_activated = 0;
+        if (old->xdg_toplevel != NULL) toplevel_configure_send(old);
+    }
+    h->focused = s;
+    if (s != NULL) {
+        s->state_activated = 1;
+        if (s->xdg_toplevel != NULL) toplevel_configure_send(s);
+    }
+    keyboard_focus_update(h);
+    return 1;
+}
+
+int32_t wmwl_kill(uint64_t handle, uint32_t win) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    XwlWindow *xw = xwl_win_by_id(h, win);
+    if (xw != NULL) return xwl_kill_win(h, xw);
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s == NULL || s->resource == NULL) return 0;
+    struct wl_client *client = surface_client(s);
+    if (client == NULL) return 0;
+    wl_client_destroy(client);
+    return 1;
+}
+
+int32_t wmwl_close_win(uint64_t handle, uint32_t win) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    XwlWindow *xw = xwl_win_by_id(h, win);
+    if (xw != NULL) return xwl_close_win(h, xw);
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s == NULL || s->xdg_toplevel == NULL) return 0;
+    xdg_toplevel_send_close(s->xdg_toplevel);
+    return 1;
+}
+
+int32_t wmwl_set_fullscreen(uint64_t handle, uint32_t win, int32_t on) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    XwlWindow *xw = xwl_win_by_id(h, win);
+    if (xw != NULL) return xwl_set_fullscreen_win(h, xw, on);
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s == NULL) return 0;
+    s->state_fullscreen = on != 0;
+    if (s->xdg_toplevel != NULL && s->wm_mapped) toplevel_configure_send(s);
+    return 1;
+}
+
+int32_t wmwl_set_maximized(uint64_t handle, uint32_t win, int32_t vert, int32_t horz) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    XwlWindow *xw = xwl_win_by_id(h, win);
+    if (xw != NULL) return xwl_set_maximized_win(h, xw, vert, horz);
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s == NULL) return 0;
+    s->state_maximized_v = vert != 0;
+    s->state_maximized_h = horz != 0;
+    if (s->xdg_toplevel != NULL && s->wm_mapped) toplevel_configure_send(s);
+    return 1;
+}
+
+int32_t wmwl_set_border(uint64_t handle, uint32_t win, int32_t width, uint32_t argb) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    XwlWindow *xw = xwl_win_by_id(h, win);
+    if (xw != NULL) return xwl_set_border_win(h, xw, width, argb);
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s == NULL) return 0;
+    s->border_w = width;
+    s->border_argb = argb;
+    mark_dirty(h);
+    return 1;
+}
+
+int32_t wmwl_read_props(uint64_t handle, uint32_t win, WmwlProps *out) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || out == NULL) return 0;
+    XwlWindow *xw = xwl_win_by_id(h, win);
+    if (xw != NULL) return xwl_read_props_win(h, xw, out);
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s == NULL) return 0;
+    memset(out, 0, sizeof *out);
+    out->win = s->id;
+    out->parent = s->parent_id;
+    out->x = s->sx;
+    out->y = s->sy;
+    out->w = surface_logical_w(s);
+    out->h = surface_logical_h(s);
+    out->min_w = s->min_w;
+    out->min_h = s->min_h;
+    out->max_w = s->max_w;
+    out->max_h = s->max_h;
+    if (s->drawable) out->flags |= WM_PROP_MAPPED;
+    if (s->configured) out->flags |= WM_PROP_CONFIGURED;
+    if (s->state_fullscreen) out->flags |= WM_PROP_FULLSCREEN;
+    if (s->state_maximized_v && s->state_maximized_h) out->flags |= WM_PROP_MAXIMIZED;
+    if (s->parent_id != 0) out->flags |= WM_PROP_TRANSIENT;
+    if (s->state_activated) out->flags |= WM_PROP_ACTIVATED;
+    out->pid = 0; /* no _NET_WM_PID equivalent on Wayland */
+    if (s->title != NULL) snprintf((char *)out->title, sizeof out->title, "%s", s->title);
+    if (s->app_id != NULL) snprintf((char *)out->app_id, sizeof out->app_id, "%s", s->app_id);
+    return 1;
+}

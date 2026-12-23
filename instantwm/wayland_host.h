@@ -1,0 +1,1023 @@
+/*
+ * wayland_host.c - flat C host layer for the instantWM Wayland (nested) backend.
+ *
+ * Why this file exists
+ * --------------------
+ * The Blood side never touches libwayland structs. This shim owns two protocol
+ * connections and the compositor state between them:
+ *
+ *   parent compositor  <--(client: host window, seat, EGL)-->  this process
+ *   our clients        <--(server: wl_display + globals)----->  this process
+ *
+ * It is the nested-first counterpart of the Rust Smithay backend: a small
+ * compositor that displays inside a host window instead of owning DRM. It is
+ * deliberately not a port of the whole Smithay tree - only the protocols the
+ * WM needs (compositor, subcompositor, shm, seat, output, xdg-shell,
+ * layer-shell, data-device + primary selection, idle inhibit/notify, session
+ * lock, screencopy) plus a GLES2 compositor and a compositor-drawn bar
+ * overlay.
+ *
+ * Ownership / lifetime
+ * --------------------
+ * Single instance, single threaded: one process-global `g_host`; the u64
+ * handle returned by wmwl_open is a pointer to it (non-zero on success).
+ * That global C state is why instantwm.WlHost is a non-shareable extern
+ * service on the Blood side. wmwl_close releases every resource.
+ *
+ * Modes
+ * -----
+ * - nested:   wmwl_open creates a host window on $WAYLAND_DISPLAY (xdg-shell +
+ *             wl_shm cursor + EGL/GLES2) and drives the event loop from it.
+ * - headless: wmwl_open_headless creates the display and globals only, no host
+ *             window and no GL. Used by tests (and by a future DRM port that
+ *             would supply its own output backend). wmwl_selftest exercises the
+ *             server side end to end in this mode.
+ *
+ * Conventions
+ * -----------
+ * - `[u8]`/`[u32]` arguments arrive as (pointer, length).
+ * - Out parameters arrive as pointers to @repr(C) structs declared in
+ *   wayland.blood; keep both sides in sync.
+ * - Functions returning int32 answer 1/0 (ok/failed) unless documented.
+ *
+ * Protocol sources
+ * ----------------
+ * xdg-shell.xml (from wayland-protocols) and wlr-layer-shell-unstable-v1.xml
+ * (from wlroots) are vendored next to this file; the generated protocol
+ * sources/headers are produced with:
+ *
+ *   wayland-scanner server-header xdg-shell.xml xdg-shell-server-protocol.h
+ *   wayland-scanner client-header xdg-shell.xml xdg-shell-client-protocol.h
+ *   wayland-scanner private-code  xdg-shell.xml xdg-shell-protocol.c
+ *   wayland-scanner server-header wlr-layer-shell-unstable-v1.xml \
+ *       wlr-layer-shell-unstable-v1-server-protocol.h
+ *   wayland-scanner private-code  wlr-layer-shell-unstable-v1.xml \
+ *       wlr-layer-shell-unstable-v1-protocol.c
+ *
+ * The client header is only used for the parent-side host window; the
+ * interface symbols it declares are defined by xdg-shell-protocol.c.
+ *
+ * Known limitations (documented TODOs in place):
+ * - No DRM/libinput session here; input comes from the parent seat only (the
+ *   bare-metal session lives at the bottom of this file).
+ * - Drag-and-drop icons are not composited and the drop is completed eagerly;
+ *   the WM-owned selection covers the clipboard only (primary stays owned by
+ *   clients).
+ * - Client cursor surfaces are ignored; the host cursor is built in.
+ * - Layer-shell keyboard interactivity is not implemented.
+ * - wl_surface buffer transforms are ignored (buffer scale is applied).
+ * - wl_shm formats are limited to ARGB8888/XRGB8888.
+ * - No server-side decorations: the WM draws borders itself.
+ * - XWayland (nested host): the XWM is a focused subset. No keyboard-grab
+ *   protocol (zwp_xwayland_keyboard_grab_manager_v1), no X11 <-> Wayland
+ *   drag-and-drop, a text-only eager clipboard bridge, and no XI2, tablet or
+ *   touch forwarding from Xwayland. See the XWayland section for details.
+ * - Extra compatibility globals are minimal implementations: xdg-decoration
+ *   always answers client-side, text-input-v3 is a stub, xdg-toplevel-icon is
+ *   accepted but not displayed, and fractional scaling only reaches clients
+ *   that also have wp_viewporter (not advertised).
+ * Module map
+ * ----------
+ * wayland_host.c was split into one translation unit per subsystem;
+ * this header is the only thing they share. The split is mechanical:
+ * moved code is textually identical except for `static` removal on
+ * cross-module functions (prototyped below) and per-file includes.
+ *
+ *   wayland_core.c           host state, display/socket setup, event loop, lifecycle, output bind
+ *   wayland_hostwin.c        parent (outer compositor) window side: registry, seat, pointer/keyboard, EGL host surface, cursor
+ *   wayland_surface.c        wl_surface/compositor/region state plus subcompositor/subsurfaces
+ *   wayland_xdg.c            xdg-shell server side: wm_base, surface, toplevel, popup, positioner
+ *   wayland_input.c          xkb keymap/state, seat, focus routing, keyboard/pointer/touch event senders
+ *   wayland_desktop.c        layer-shell, idle inhibit/notify, session lock, screencopy
+ *   wayland_data.c           data device manager: clipboard, primary selection and drag-and-drop
+ *   wayland_extra.c          compatibility globals: xdg-decoration, xdg-activation, cursor-shape, fractional-scale, text-input-v3, toplevel-icon
+ *   wayland_render.c         wl_shm buffers, GLES2 scene renderer (shaders, textures, capture FBO)
+ *   wayland_bar.c            compositor-drawn bar overlay: fonts/fallback faces, text and fill, draw entry points
+ *   wayland_xwayland.c       XWayland display reservation, XWM over xcb, xwayland-shell, X11 clipboard bridge
+ *   wayland_window.c         flat per-window ABI shared by Wayland surfaces and X11 windows
+ *   wayland_tests.c          selftest and per-feature protocol tests (in-process clients)
+ *   wayland_drm.c            DRM/KMS bare-metal session host (wayland_drm.blood)
+ *   wayland_protocols.c      embedded generated protocol bindings (private code + server headers)
+ */
+
+#ifndef INSTANTWM_WAYLAND_HOST_H
+#define INSTANTWM_WAYLAND_HOST_H
+
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <signal.h>
+
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+
+#include <xcb/xcb.h>
+#include <xcb/composite.h>
+
+#include <linux/input.h>
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+
+#include <wayland-client.h>
+#include <wayland-cursor.h>
+#include <wayland-egl.h>
+#include <wayland-server-core.h>
+#include <wayland-server-protocol.h>
+
+#include <xkbcommon/xkbcommon.h>
+
+#include <fontconfig/fontconfig.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+/* Protocol code generated by wayland-scanner from the vendored XMLs.
+ * The client header is only used for the host-window side (xdg-shell);
+ * the interface symbols it references are defined in xdg-shell-protocol.c. */
+#include "xdg-shell-client-protocol.h"
+#include "xdg-shell-server-protocol.h"
+#include "wlr-layer-shell-unstable-v1-server-protocol.h"
+#include "xwayland-shell-v1-server-protocol.h"
+#include "xdg-decoration-unstable-v1-server-protocol.h"
+#include "xdg-activation-v1-server-protocol.h"
+#include "cursor-shape-v1-server-protocol.h"
+#include "fractional-scale-v1-server-protocol.h"
+#include "text-input-unstable-v3-server-protocol.h"
+#include "xdg-toplevel-icon-v1-server-protocol.h"
+/* Embedded protocol bindings (generated by wayland-scanner from the
+ * vendored XMLs; kept inside this file because the package only compiles
+ * the C sources it lists). Server-side interfaces only:
+ *   wp_primary_selection_unstable_v1, zwp_idle_inhibit_manager_v1,
+ *   ext_idle_notifier_v1, ext_session_lock_v1, zwlr_screencopy_manager_v1
+ */
+#include "wayland_protocols.h"
+
+/* ------------------------------------------------------------------------- */
+/* Wire structs shared with wayland.blood (keep the two in sync)              */
+/* ------------------------------------------------------------------------- */
+
+typedef struct WmwlEvent {
+    uint32_t kind;
+    uint32_t win;
+    int32_t x, y, w, h;
+    uint32_t keysym;
+    uint32_t code;      /* evdev keycode (keyboard) */
+    uint32_t button;    /* X11-style button detail (pointer): 1/2/3/8/9 */
+    uint32_t mods;      /* X11-style modifier mask */
+    uint32_t mode;      /* sub-code, meaning depends on kind */
+    uint64_t serial;
+    int64_t data[4];
+} WmwlEvent;
+
+typedef struct WmwlScreen {
+    int32_t width, height;
+} WmwlScreen;
+
+typedef struct WmwlPoint {
+    int32_t x, y;
+} WmwlPoint;
+
+typedef struct WmwlRect {
+    int32_t x, y, w, h;
+} WmwlRect;
+
+/* One layer surface's exclusive-zone reservation (edge bits 1 top, 2 bottom,
+ * 4 left, 8 right). Mirrors WmwlReserve in wayland.blood. */
+typedef struct WmwlReserve {
+    uint32_t edge;
+    int32_t amount;
+} WmwlReserve;
+
+typedef struct WmwlProps {
+    uint32_t win;
+    uint32_t parent;
+    int32_t x, y, w, h;
+    int32_t min_w, min_h, max_w, max_h;
+    uint32_t flags;
+    uint32_t pid;
+    uint8_t title[256];
+    uint8_t app_id[128];
+} WmwlProps;
+
+/* Same layout as WmOutput in x11_host.c so the Blood side can reuse the
+ * WmOutput wire struct and its output conversion. */
+typedef struct WmwlOutput {
+    uint8_t name[32];
+    int32_t x, y, w, h;
+    uint8_t connected;
+    uint8_t active;
+    uint8_t primary;
+    uint8_t pad;
+    uint32_t refresh_milli;
+} WmwlOutput;
+
+/* Event kinds mirror the X11 WM_EVENT_* vocabulary (see wayland.blood). */
+enum {
+    WM_EVENT_NONE = 0,
+    WM_EVENT_BUTTON_PRESS = 1,
+    WM_EVENT_BUTTON_RELEASE = 2,
+    WM_EVENT_MOTION = 3,
+    WM_EVENT_KEY_PRESS = 4,
+    WM_EVENT_KEY_RELEASE = 5,
+    WM_EVENT_MAP_REQUEST = 6,
+    WM_EVENT_CONFIGURE_REQUEST = 7,
+    WM_EVENT_DESTROY_NOTIFY = 8,
+    WM_EVENT_UNMAP_NOTIFY = 9,
+    WM_EVENT_PROPERTY_NOTIFY = 10,
+    WM_EVENT_CLIENT_MESSAGE = 11,
+    WM_EVENT_FOCUS_IN = 12,
+    WM_EVENT_FOCUS_OUT = 13,
+    WM_EVENT_ENTER = 14,
+    WM_EVENT_LEAVE = 15,
+    WM_EVENT_EXPOSE = 16,
+    WM_EVENT_MAPPING_NOTIFY = 17,
+    WM_EVENT_RANDR_SCREEN_CHANGE = 18,
+    WM_EVENT_RANDR_NOTIFY = 19,
+    WM_EVENT_RAW_MOTION = 20,
+};
+
+/* Props flags (WM_PROP_* in wayland.blood). */
+enum {
+    WM_PROP_MAPPED = 1u,
+    WM_PROP_CONFIGURED = 2u,
+    WM_PROP_FULLSCREEN = 4u,
+    WM_PROP_MAXIMIZED = 8u,
+    WM_PROP_TRANSIENT = 16u,
+    WM_PROP_ACTIVATED = 32u,
+};
+
+/* Property ids carried in WmwlEvent.mode for WM_EVENT_PROPERTY_NOTIFY. */
+enum {
+    WM_PROP_ID_TITLE = 1,
+    WM_PROP_ID_APP_ID = 2,
+    WM_PROP_ID_PARENT = 3,
+    WM_PROP_ID_SIZE = 4,
+};
+
+/* Configure-request kinds carried in WmwlEvent.mode. */
+enum {
+    WM_CONFIGURE_FULLSCREEN = 1,
+    WM_CONFIGURE_MAXIMIZE = 2,
+    WM_CONFIGURE_MINIMIZE = 3,
+};
+
+/* Roles a wl_surface can have. */
+enum {
+    WM_ROLE_NONE = 0,
+    WM_ROLE_TOPLEVEL,
+    WM_ROLE_POPUP,
+    WM_ROLE_LAYER,
+    WM_ROLE_SUBSURFACE,
+    WM_ROLE_LOCK,
+};
+
+#define WM_EVENT_CAP 1024
+#define WM_MAX_BARS 16
+/* Font fallback caches: faces resolved per codepoint, and codepoints known
+ * to be covered by no installed font (both bounded, FIFO eviction). */
+#define WM_FALLBACK_FACES 16
+#define WM_NOMATCH_CPS 64
+
+/* ------------------------------------------------------------------------- */
+/* Structures                                                                 */
+/* ------------------------------------------------------------------------- */
+
+typedef struct WmwlHost WmwlHost;
+typedef struct WmwlSurface WmwlSurface;
+typedef struct WmwlBuffer WmwlBuffer;
+/* Completed where their protocol machinery lives; the host only holds
+ * pointers and lists to them. */
+typedef struct WmwlDataSource WmwlDataSource;
+typedef struct WmwlSessionLock WmwlSessionLock;
+
+typedef struct WmwlShmPool {
+    int refs;      /* 1 for the resource + 1 per live buffer */
+    void *data;
+    size_t size;
+    int fd;        /* dup of the client fd, kept for resize */
+} WmwlShmPool;
+
+struct WmwlBuffer {
+    struct wl_resource *resource;
+    WmwlShmPool *pool;
+    int32_t offset;           /* byte offset into the pool's mapping */
+    int32_t w, h, stride;
+    uint32_t format;
+    int busy;                 /* attached to a surface: a release is owed */
+    WmwlSurface *attached_to;
+    GLuint tex;
+    int tex_valid;
+    struct wl_list link;       /* host->buffers */
+};
+
+
+/* One xdg_positioner's state (see the pure solver in the xdg section). */
+typedef struct WmwlPositioner {
+    int32_t width, height;
+    int32_t anchor_x, anchor_y, anchor_w, anchor_h;
+    uint32_t anchor, gravity, constraint;
+    int32_t offset_x, offset_y;
+    int32_t parent_w, parent_h;
+    uint32_t parent_configure;
+    int reactive;
+} WmwlPositioner;
+
+/* Session lock state. Defined here because the renderer draws lock surfaces
+ * instead of the normal scene while a lock is active. */
+typedef struct WmwlLockSurface {
+    struct wl_resource *resource;
+    struct wl_list link;
+    WmwlSurface *surface;
+    uint32_t serial;
+    int configured;
+} WmwlLockSurface;
+
+struct WmwlSessionLock {
+    struct wl_resource *resource;
+    struct wl_list surfaces; /* WmwlLockSurface, one per output */
+    int active;
+};
+
+struct WmwlSurface {
+    struct wl_resource *resource;
+    WmwlHost *host;
+    struct wl_list link;       /* host->surfaces */
+
+    uint32_t id;
+    int role;
+
+    WmwlBuffer *buffer;       /* attached, holds the busy ref */
+    int32_t bw, bh;           /* buffer size */
+    int32_t buffer_scale;
+
+    int32_t sx, sy, sw, sh;    /* WM geometry (logical pixels) */
+    int32_t configure_w, configure_h;
+    uint32_t configure_serial;
+    int configured;           /* acked at least one configure */
+    int ever_committed;
+    int map_requested;
+    int wm_mapped;
+    int drawable;             /* buffer attached while wm-mapped */
+    int destroy_emitted;
+
+    /* xdg_surface.set_window_geometry: the client-visible bounds inside its
+     * buffer, in surface-local coordinates. Double-buffered like every other
+     * surface state: set_window_geometry fills the pending fields and commit
+     * applies them. Composition offsets by (geo_x, geo_y) so the window's
+     * top-left lands on the WM rect, and the WM sees geo_w x geo_h as the
+     * window's logical size (bar titles, props) instead of the raw buffer. */
+    int has_geometry;
+    int32_t geo_x, geo_y, geo_w, geo_h;
+    int geo_pending_valid;
+    int32_t geo_pending_x, geo_pending_y, geo_pending_w, geo_pending_h;
+
+    struct wl_list frame_callbacks;
+    struct wl_list subsurfaces; /* children (WM_ROLE_SUBSURFACE) */
+    struct wl_list link_sub;    /* sibling list of the parent */
+
+    /* xdg roles */
+    struct wl_resource *xdg_surface;
+    struct wl_resource *xdg_toplevel;
+    struct wl_resource *xdg_popup;
+    struct wl_resource *layer_surface;
+
+    char *title;
+    char *app_id;
+    uint32_t parent_id;
+    int state_fullscreen, state_maximized_v, state_maximized_h, state_activated;
+    int32_t min_w, min_h, max_w, max_h;
+
+    /* stacking */
+    struct wl_list link_stack; /* host->stack (toplevels) */
+    int in_stack;
+    struct wl_list link_popup;  /* host->popups */
+    struct wl_list link_layer;  /* host->layers[layer] */
+    uint32_t layer;
+    uint32_t anchor;
+    int32_t margin_top, margin_right, margin_bottom, margin_left;
+    int32_t exclusive;
+    uint32_t kb_interactivity;
+    int layer_configured;
+    int layer_mapped;
+
+    /* popup */
+    int32_t popup_x, popup_y, popup_w, popup_h;
+    WmwlSurface *popup_parent;   /* toplevel, layer or parent popup */
+    WmwlPositioner positioner;   /* copied at get_popup / reposition */
+    int popup_grabbed;
+    int popup_configured;
+
+    /* subsurface */
+    WmwlSurface *parent;
+    int32_t sub_x, sub_y;
+
+    /* WM-drawn border */
+    int32_t border_w;
+    uint32_t border_argb;
+
+    /* xwayland_shell_v1 association: the serial is double-buffered (applied
+     * on commit) and matched against WL_SURFACE_SERIAL on an X11 window. */
+    uint64_t xwl_serial;
+    uint64_t xwl_serial_pending;
+    int xwl_serial_valid;
+    int xwl_serial_pending_valid;
+    struct wl_resource *xwl_surface_res;
+
+    /* protocol role objects owned by this surface */
+    struct wl_resource *decoration_res;
+    struct wl_resource *fractional_scale_res;
+};
+
+typedef struct WmwlBar {
+    uint32_t id;
+    int32_t x, y, w, h;
+    uint32_t *pixels; /* ARGB (0xAARRGGBB), opaque unless alpha-blended */
+    GLuint tex;
+    int tex_valid;
+} WmwlBar;
+
+typedef struct WmwlKbd {
+    struct wl_resource *resource;
+    struct wl_list link;
+    WmwlSurface *focused;
+} WmwlKbd;
+
+typedef struct WmwlPtr {
+    struct wl_resource *resource;
+    struct wl_list link;
+    WmwlSurface *focused;
+    double sx, sy;
+} WmwlPtr;
+
+typedef struct WmwlTouch {
+    struct wl_resource *resource;
+    struct wl_list link;
+} WmwlTouch;
+
+typedef struct WmwlOutputRes {
+    struct wl_resource *resource;
+    struct wl_list link;
+} WmwlOutputRes;
+
+/* ------------------------------------------------------------------------- */
+/* XWayland                                                                  */
+/* ------------------------------------------------------------------------- */
+/*
+ * XWayland is a client of this compositor: it creates one wl_surface per X11
+ * window, backed by wl_shm buffers (no wl_drm/linux-dmabuf global is
+ * advertised, so Xwayland falls back to shared memory). The WM plays the X11
+ * window manager over a second xcb connection to the Xwayland server (the
+ * socket passed as `-wm`). X11 windows are exposed to the WM as ordinary u32
+ * window ids from the same counter as Wayland surfaces, so the
+ * backend-neutral WM manages both kinds through the same Backend operations.
+ *
+ * Display reservation: an X11 display (:N, lock file plus listening sockets)
+ * is reserved when the host opens, so DISPLAY can be exported to children
+ * before any Xwayland process exists. The first connection to the reserved
+ * sockets starts Xwayland (`-displayfd`, `-listenfd`, `-wm`); when the server
+ * exits (idle termination included) the reservation survives and the next
+ * connection starts a fresh instance.
+ *
+ * Known limitations (see the section implementation comments for details):
+ * - zwp_xwayland_keyboard_grab_manager_v1 is not advertised: X11 grabs are
+ *   only honoured inside the X server (anti-re-grab policy is the seat's
+ *   normal "WM sees every key, client sees keys while focused" rule).
+ * - Drag-and-drop between X11 and Wayland clients is not bridged; the
+ *   clipboard bridge is text-only and eager (one MIME type, no INCR).
+ * - XI2, tablet and touch input from Xwayland are not forwarded.
+ * - The server runs with -ac (no X access control): an Xauthority cookie is
+ *   TODO, so any local user can connect to the nested display.
+ * - WM_TAKE_FOCUS is not sent; focus is set with XSetInputFocus directly.
+ */
+
+#define XWL_MAX_WINDOWS 512
+
+/* Atoms interned on the XWM connection. */
+enum {
+    XWL_A_WM_PROTOCOLS, XWL_A_WM_DELETE_WINDOW, XWL_A_WM_STATE, XWL_A_WM_CHANGE_STATE,
+    XWL_A_WM_TAKE_FOCUS, XWL_A_WM_NAME, XWL_A_NET_WM_NAME, XWL_A_UTF8_STRING,
+    XWL_A_WM_CLASS, XWL_A_WM_TRANSIENT_FOR, XWL_A_WM_NORMAL_HINTS, XWL_A_WM_HINTS,
+    XWL_A_NET_WM_WINDOW_TYPE, XWL_A_NET_WM_STATE, XWL_A_NET_WM_STATE_FULLSCREEN,
+    XWL_A_NET_WM_STATE_MAXIMIZED_VERT, XWL_A_NET_WM_STATE_MAXIMIZED_HORZ,
+    XWL_A_NET_WM_STATE_HIDDEN, XWL_A_NET_ACTIVE_WINDOW, XWL_A_NET_CLOSE_WINDOW,
+    XWL_A_WL_SURFACE_ID, XWL_A_NET_WM_PID, XWL_A_NET_WM_DESKTOP,
+    XWL_A_CLIPBOARD, XWL_A_TARGETS, XWL_A_TIMESTAMP, XWL_A_TEXT, XWL_A_INCR,
+    XWL_A_INSTANTWM_SELECTION, XWL_A_WM_S0, XWL_A_WL_SURFACE_SERIAL,
+    XWL_A_COUNT
+};
+
+/* WM_STATE values (ICCCM 4.1.3.1). */
+#define XWL_WM_STATE_WITHDRAWN 0u
+#define XWL_WM_STATE_NORMAL 1u
+#define XWL_WM_STATE_ICONIC 3u
+
+/* One X11 window tracked by the XWM. */
+typedef struct XwlWindow {
+    uint32_t id;              /* WM-visible id (shared counter with surfaces) */
+    xcb_window_t xid;
+    WmwlSurface *surface;     /* associated Xwayland wl_surface, may be NULL */
+    int32_t x, y, w, h;
+    int override_redirect;
+    int managed;              /* delivered to the WM as a client */
+    int mapped;               /* the WM mapped it (X MapWindow sent) */
+    int map_requested;        /* a map event was already delivered */
+    int ignore_unmap;         /* our own XUnmapWindow generated an UnmapNotify */
+    uint32_t wm_state;
+    uint32_t parent_xid;
+    int state_fullscreen, state_max_v, state_max_h;
+    int32_t min_w, min_h, max_w, max_h;
+    uint32_t pid;
+    uint64_t serial;          /* WL_SURFACE_SERIAL client message */
+    int serial_valid;
+    char title[256];
+    char app_id[128];
+} XwlWindow;
+
+/* XWayland host state, owned by WmwlHost. */
+typedef struct Xwl {
+    int inited;
+    int available;            /* a display reservation exists */
+    int display_number;       /* :N, -1 when none */
+    char lock_path[64];
+    int lock_fd;
+    int listen_fd[2];
+    int listen_count;
+    struct wl_event_source *listen_src[2];
+    int started;              /* an Xwayland process was spawned */
+    int ready;                /* the XWM connection is up */
+    pid_t pid;
+    int wm_fd;
+    int displayfd[2];
+    struct wl_event_source *displayfd_src;
+    struct wl_event_source *wm_src;
+    struct wl_event_source *xcb_src;
+    struct wl_event_source *sel_timer;
+    xcb_connection_t *conn;
+    xcb_window_t root;
+    xcb_atom_t atoms[XWL_A_COUNT];
+    xcb_window_t sel_window;  /* proxy clipboard owner/requestor */
+    xcb_atom_t sel_prop;
+    /* Clipboard bridge: the X11 owner changed (check it), or the Wayland
+     * selection changed (push it into X11) at the next safe point. */
+    int sel_check_x11;
+    int sel_push_wayland;
+    int sel_syncing;
+    xcb_window_t sel_last_owner;
+    char *sel_mime;
+    uint8_t *sel_data;
+    size_t sel_len;
+    int sel_owned;
+    int32_t focused_xid;
+    int ignore_focus;
+    int failures;
+    XwlWindow wins[XWL_MAX_WINDOWS];
+    int win_count;
+} Xwl;
+
+/* One committed xdg-activation token (bounded ring). */
+#define WM_ACTIVATION_TOKENS 64
+typedef struct WmwlActivationToken {
+    char token[48];
+    uint32_t surface_id;
+    int valid;
+} WmwlActivationToken;
+
+/* One lazily loaded fallback face covering a single codepoint. */
+typedef struct WmwlFallbackFace {
+    FT_Face face;
+    uint32_t cp;
+} WmwlFallbackFace;
+
+struct WmwlHost {
+    int open;
+    int nested;
+
+    /* our display (server) */
+    struct wl_display *display;
+    struct wl_event_loop *loop;
+    char socket[108];
+
+    struct wl_global *compositor_global;
+    struct wl_global *subcompositor_global;
+    struct wl_global *shm_global;
+    struct wl_global *seat_global;
+    struct wl_global *output_global;
+    struct wl_global *xdg_wm_base_global;
+    struct wl_global *layer_shell_global;
+    struct wl_global *data_device_manager_global;
+    struct wl_global *primary_selection_global;
+    struct wl_global *idle_inhibit_global;
+    struct wl_global *idle_notify_global;
+    struct wl_global *session_lock_global;
+    struct wl_global *screencopy_global;
+    struct wl_global *xwayland_shell_global;
+    struct wl_global *decoration_global;
+    struct wl_global *activation_global;
+    struct wl_global *cursor_shape_global;
+    struct wl_global *fractional_scale_global;
+    struct wl_global *text_input_global;
+    struct wl_global *toplevel_icon_global;
+
+    /* xdg-activation tokens: committed tokens with their target surface. */
+    WmwlActivationToken activation_tokens[WM_ACTIVATION_TOKENS];
+    uint32_t activation_next;
+    uint64_t activation_counter;
+
+    struct wl_list surfaces;
+    struct wl_list stack;       /* toplevels, head = topmost */
+    struct wl_list popups;
+    struct wl_list layers[4];
+    struct wl_list buffers;
+    struct wl_list keyboard_resources;
+    struct wl_list pointer_resources;
+    struct wl_list output_resources;
+    struct wl_list touch_resources;
+
+    /* clipboard / primary selection / drag-and-drop */
+    struct wl_list data_sources;
+    struct wl_list data_devices;
+    struct wl_list primary_sources;
+    struct wl_list primary_devices;
+    struct wl_list offers;
+    WmwlDataSource *selection_source;
+    WmwlDataSource *primary_source;
+    WmwlDataSource *drag_source;
+    WmwlSurface *drag_origin;
+    WmwlSurface *drag_focus;
+    int drag_active;
+    uint32_t drag_serial;
+    char *wm_clip_mime;
+    uint8_t *wm_clip_data;
+    size_t wm_clip_len;
+    int wm_clip_primary;
+    int wm_clip_owned;
+
+    /* idle inhibit / idle notify */
+    struct wl_list idle_inhibitors;
+    struct wl_list idle_notifications;
+    uint64_t idle_last_activity;
+    int idle_inhibited;
+
+    /* session lock */
+    WmwlSessionLock *session_lock;
+
+    /* popup grab (keyboard/pointer redirection until dismissed) */
+    WmwlSurface *popup_grab;
+    struct wl_resource *popup_grab_seat;
+
+    /* advertised output scale and the parent output it came from */
+    int32_t scale;
+    struct wl_output *host_output;
+
+    /* wlr-screencopy frames */
+    struct wl_list copy_frames;
+
+    int32_t width, height;
+
+    WmwlSurface *focused;
+    WmwlSurface *lock_focus;   /* keyboard/pointer target while locked */
+
+    double pointer_x, pointer_y;
+    uint32_t hover_win;
+    uint32_t last_pointer_serial;
+    uint32_t last_key_serial;
+
+    WmwlEvent events[WM_EVENT_CAP];
+    uint32_t ev_head, ev_tail;
+    uint32_t dropped_events;
+
+    uint32_t next_win;
+    uint32_t next_bar;
+
+    WmwlBar bars[WM_MAX_BARS];
+    int bar_count;
+    WmwlBar *draw_bar;
+    int32_t draw_w, draw_h;
+
+    /* xkb */
+    struct xkb_context *xkb_ctx;
+    struct xkb_keymap *xkb_keymap;
+    struct xkb_state *xkb_state;
+    char *keymap_str;
+    size_t keymap_size;
+    uint32_t mods_depressed, mods_latched, mods_locked, mods_group;
+
+    /* parent (host window) side */
+    struct wl_display *host_display;
+    struct wl_event_source *host_source;
+    struct wl_registry *host_registry;
+    struct wl_compositor *host_compositor;
+    struct xdg_wm_base *host_xdg_wm_base;
+    struct wl_shm *host_shm;
+    struct wl_seat *host_seat;
+    struct wl_keyboard *host_keyboard;
+    struct wl_pointer *host_pointer;
+    uint32_t host_seat_caps;
+    struct wl_surface *host_surface;
+    struct xdg_surface *host_xdg_surface;
+    struct xdg_toplevel *host_toplevel;
+    struct wl_egl_window *host_egl_window;
+    int host_configured;
+    int host_closed;
+    uint32_t host_pointer_enter_serial;
+    struct wl_surface *host_cursor_surface;
+    struct wl_buffer *host_cursor_buffer;
+    int32_t repeat_rate, repeat_delay;
+
+    EGLDisplay egl_display;
+    EGLContext egl_context;
+    EGLSurface egl_surface;
+    EGLConfig egl_config;
+
+    GLuint program;
+    GLuint attr_pos, attr_uv;
+    GLint uni_size, uni_color, uni_tex, uni_mode;
+    GLuint vbo;
+    int gl_ready;
+
+    /* text rendering */
+    FT_Library ft;
+    FT_Face ft_text;
+    FT_Face ft_icon;
+    FcPattern *ft_text_pattern; /* matched pattern, anchor for fallback */
+    FcPattern *ft_icon_pattern;
+    /* Per-codepoint fallback faces (fontconfig charset match), bounded. */
+    WmwlFallbackFace fallbacks[WM_FALLBACK_FACES];
+    int fallback_count;
+    uint32_t nomatch_cps[WM_NOMATCH_CPS];
+    int nomatch_count;
+
+    /* XWayland display reservation, XWM connection and window table. */
+    Xwl xwl;
+
+    int dirty;
+    /* Host presentation pacing: one frame in flight at a time, driven by the
+     * parent compositor's frame callback. */
+    int host_frame_pending;
+    uint64_t host_frame_requested_ns;
+    uint64_t last_present_ns;
+    uint32_t cursor_shape;      /* built-in fallback set index (0..5) */
+    uint32_t cursor_kind;       /* WCUR_*: semantic shape for theme lookup */
+    struct wl_cursor_theme *cursor_theme;
+    int cursor_theme_tried;
+    char cursor_theme_name[64];
+    int32_t cursor_theme_size;
+    int cursor_buffer_owned;    /* buffer came from the theme: never destroy */
+    /* Test counter: a leave that would have marshalled a NULL surface was
+     * suppressed (see wmwl_test_leave_once). */
+    int32_t leave_null_attempts;
+};
+
+#define NESTED_DEBUG(...) do { \
+    if (nested_debug_enabled()) fprintf(stderr, "instantwm[nested]: " __VA_ARGS__); \
+} while (0)
+
+struct WmwlDataSource {
+    struct wl_resource *resource;
+    struct wl_list link;
+    char **mimes;
+    int mime_count, mime_cap;
+    uint32_t actions;
+    uint32_t preferred;
+    int primary;
+    int alive;
+};
+
+/* ------------------------------------------------------------------------- */
+/* Shared globals                                                            */
+/* ------------------------------------------------------------------------- */
+
+/* The single process-global host instance (defined in wayland_core.c). */
+extern WmwlHost g_host;
+extern const char *const wcursor_names[][4];
+
+/* ------------------------------------------------------------------------- */
+/* Cross-module prototypes                                                   */
+/* ------------------------------------------------------------------------- */
+
+/* --- wayland_core.c: host state, display/socket setup, event loop, lifecycle, output bind --- */
+uint64_t host_handle(void);
+WmwlHost *host_of(uint64_t handle);
+uint32_t now_ms(void);
+uint64_t now_ns(void);
+void mark_dirty(WmwlHost *h);
+int nested_debug_enabled(void);
+void push_event(WmwlHost *h, WmwlEvent ev);
+int pop_event(WmwlHost *h, WmwlEvent *out);
+WmwlEvent event_new(uint32_t kind, uint32_t win);
+const char *cstr_arg(const uint8_t *data, size_t len, char *buf, size_t cap);
+WmwlSurface *surface_by_id(WmwlHost *h, uint32_t id);
+WmwlBar *bar_by_id(WmwlHost *h, uint32_t id);
+struct wl_client *surface_client(WmwlSurface *s);
+WmwlSurface *surface_at(WmwlHost *h, int32_t x, int32_t y);
+uint32_t window_at(WmwlHost *h, int32_t x, int32_t y);
+struct wl_resource *output_res_for_client(WmwlHost *h, struct wl_client *client);
+void output_send_mode(WmwlHost *h);
+uint64_t wmwl_open(const uint8_t *name, size_t name_len);
+uint64_t wmwl_open_headless(const uint8_t *name, size_t name_len, int32_t width, int32_t height);
+void wmwl_close(uint64_t handle);
+int32_t wmwl_fd(uint64_t handle);
+int32_t wmwl_flush(uint64_t handle);
+int32_t wmwl_socket_name(uint64_t handle, uint8_t *out, size_t cap);
+int32_t wmwl_screen(uint64_t handle, WmwlScreen *out);
+int32_t wmwl_poll_event(uint64_t handle, WmwlEvent *ev);
+int32_t wmwl_output_scale(uint64_t handle);
+uint32_t wmwl_outputs(uint64_t handle, WmwlOutput *out, size_t out_len);
+int32_t wmwl_test_child_env(uint64_t handle);
+
+/* --- wayland_hostwin.c: parent (outer compositor) window side: registry, seat, pointer/keyboard, EGL host surface, cursor --- */
+void host_ensure_cursor(WmwlHost *h);
+void host_key(WmwlHost *h, uint32_t evdev, int pressed);
+void host_pointer_motion(WmwlHost *h, double x, double y);
+uint32_t x11_button_of(uint32_t evdev);
+void host_pointer_button(WmwlHost *h, uint32_t button, int pressed);
+int host_connect(WmwlHost *h);
+int32_t wmwl_set_cursor(uint64_t handle, uint32_t shape);
+
+/* --- wayland_surface.c: wl_surface/compositor/region state plus subcompositor/subsurfaces --- */
+void surface_send_frame_done(WmwlSurface *s, uint32_t time);
+void stack_remove(WmwlSurface *s);
+void layer_remove(WmwlSurface *s);
+void popup_remove(WmwlSurface *s);
+void focus_clear_if(WmwlHost *h, WmwlSurface *s);
+void surface_emit_destroy(WmwlSurface *s);
+void layer_surface_configure_send(WmwlSurface *s);
+int32_t surface_scale(WmwlSurface *s);
+int32_t surface_geo_x(WmwlSurface *s);
+int32_t surface_geo_y(WmwlSurface *s);
+int32_t surface_logical_w(WmwlSurface *s);
+int32_t surface_logical_h(WmwlSurface *s);
+void compositor_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void subcompositor_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+int32_t wmwl_test_geometry_select(int32_t has_geometry, int32_t geo, int32_t buffer_len, int32_t scale, int32_t fallback);
+
+/* --- wayland_xdg.c: xdg-shell server side: wm_base, surface, toplevel, popup, positioner --- */
+void toplevel_configure_send(WmwlSurface *s);
+void popup_place(WmwlSurface *s);
+void popup_configure_send(WmwlSurface *s);
+int popup_within_grab(WmwlHost *h, WmwlSurface *s);
+void popup_grab_end(WmwlHost *h, int dismissed);
+void popup_grab_forget(WmwlHost *h, WmwlSurface *s);
+void popup_dismiss_tree(WmwlHost *h, WmwlSurface *root);
+void xdg_wm_base_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+int32_t wmwl_test_positioner_solve(int32_t width, int32_t height, int32_t ax, int32_t ay, int32_t aw, int32_t ah, uint32_t anchor, uint32_t gravity, uint32_t constraint, int32_t ox, int32_t oy, int32_t tx, int32_t ty, int32_t tw, int32_t th, WmwlRect *out);
+
+/* --- wayland_input.c: xkb keymap/state, seat, focus routing, keyboard/pointer/touch event senders --- */
+uint16_t x11_mods_of(struct xkb_state *st);
+void keymap_set(WmwlHost *h, struct xkb_keymap *km);
+void xkb_init_default(WmwlHost *h);
+void send_keymap_to(WmwlHost *h, struct wl_resource *kbd);
+void surface_focus_leave(WmwlHost *h, WmwlSurface *s);
+void keyboard_focus_update(WmwlHost *h);
+void pointer_focus_update(WmwlHost *h, int motion);
+void pointer_button_send(WmwlHost *h, uint32_t button, int pressed);
+void key_send_to_focus(WmwlHost *h, uint32_t evdev_code, int pressed);
+void modifiers_send(WmwlHost *h);
+void seat_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void xkb_teardown(WmwlHost *h);
+int32_t wmwl_pointer_location(uint64_t handle, WmwlPoint *out);
+uint32_t wmwl_numlock_mask(uint64_t handle);
+int32_t wmwl_warp_pointer(uint64_t handle, int32_t x, int32_t y);
+int32_t wmwl_test_inject_key(uint64_t handle, uint32_t keycode, int32_t pressed);
+int32_t wmwl_test_inject_pointer(uint64_t handle, int32_t x, int32_t y, uint32_t button, int32_t pressed);
+uint32_t wmwl_test_seat_caps(uint64_t handle);
+
+/* --- wayland_desktop.c: layer-shell, idle inhibit/notify, session lock, screencopy --- */
+void layer_shell_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void idle_activity(WmwlHost *h);
+void idle_surface_gone(struct wl_resource *surface);
+void idle_inhibit_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void idle_notifier_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void session_lock_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void screencopy_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+uint32_t wmwl_exclusive_reserves(uint64_t handle, WmwlReserve *out, size_t out_len);
+int32_t wmwl_session_locked(uint64_t handle);
+int32_t wmwl_idle_inhibited(uint64_t handle);
+
+/* --- wayland_data.c: data device manager: clipboard, primary selection and drag-and-drop --- */
+void data_source_cancelled(WmwlDataSource *src);
+void wm_selection_clear(WmwlHost *h);
+void selection_broadcast(WmwlHost *h, int primary, struct wl_client *except);
+void drag_motion(WmwlHost *h);
+void drag_drop(WmwlHost *h);
+void data_device_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void primary_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+uint32_t wmwl_selection_owner(uint64_t handle, int32_t primary);
+int32_t wmwl_selection_mimes(uint64_t handle, int32_t primary, uint8_t *out, size_t cap);
+int32_t selection_transfer(WmwlHost *h, WmwlDataSource *src, const char *mime, uint8_t *out, size_t cap);
+int32_t wmwl_selection_read(uint64_t handle, int32_t primary, const uint8_t *mime, size_t mime_len, uint8_t *out, size_t out_len);
+int32_t wmwl_selection_write(uint64_t handle, int32_t primary, const uint8_t *mime, size_t mime_len, const uint8_t *data, size_t data_len);
+
+/* --- wayland_extra.c: compatibility globals: xdg-decoration, xdg-activation, cursor-shape, fractional-scale, text-input-v3, toplevel-icon --- */
+void decoration_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void activation_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+uint32_t cursor_kind_clamp(uint32_t kind);
+uint32_t cursor_kind_builtin(uint32_t shape);
+void cursor_shape_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void fractional_scale_update_all(WmwlHost *h);
+void fractional_scale_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void text_input_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void toplevel_icon_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+int32_t wmwl_test_cursor_shape(uint32_t shape);
+uint32_t wmwl_test_cursor_kind(uint32_t shape);
+int32_t wmwl_test_cursor_name(uint32_t shape, uint8_t *out, size_t cap);
+int32_t wmwl_test_cursor_theme(uint64_t handle);
+int32_t wmwl_test_fractional_scale(int32_t scale);
+
+/* --- wayland_render.c: wl_shm buffers, GLES2 scene renderer (shaders, textures, capture FBO) --- */
+void buffer_send_release(WmwlBuffer *b);
+int shm_buffer_fits(size_t pool_size, int32_t offset, int32_t stride, int32_t height);
+void shm_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+int gl_init(WmwlHost *h);
+void draw_quad(WmwlHost *h, float x, float y, float w, float ht, GLuint tex, int mode, float r, float g, float b, float a, int scissor, int scx, int scy, int scw, int sch);
+void draw_surface_tree(WmwlHost *h, WmwlSurface *s);
+void render(WmwlHost *h);
+int32_t wmwl_capture_rgba(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out, size_t len);
+int32_t wmwl_test_shm_buffer_bounds(int32_t offset, int32_t stride, int32_t height, int32_t pool_size);
+int capture_scene_rgba(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out);
+
+/* --- wayland_bar.c: compositor-drawn bar overlay: fonts/fallback faces, text and fill, draw entry points --- */
+void fallbacks_clear(WmwlHost *h);
+uint32_t wmwl_create_bar(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t h);
+int32_t wmwl_draw_begin(uint64_t handle, uint32_t bar, int32_t w, int32_t h);
+int32_t wmwl_draw_rect(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t argb);
+int32_t wmwl_draw_text(uint64_t handle, int32_t x, int32_t baseline, const uint8_t *text, size_t text_len, uint32_t argb, uint32_t role, int32_t clip_w);
+int32_t wmwl_draw_image(uint64_t handle, const uint8_t *rgba, size_t rgba_len, int32_t x, int32_t y, int32_t w, int32_t h);
+int32_t wmwl_draw_present(uint64_t handle, uint32_t bar);
+int32_t wmwl_fonts_load(uint64_t handle, const uint8_t *text_family, size_t text_family_len, int32_t text_size_x10, const uint8_t *icon_family, size_t icon_family_len, int32_t icon_size_x10);
+int32_t wmwl_text_width(uint64_t handle, const uint8_t *text, size_t text_len, uint32_t role);
+int32_t wmwl_font_height(uint64_t handle, uint32_t role);
+int32_t wmwl_font_ascent(uint64_t handle, uint32_t role);
+uint32_t wmwl_test_glyph_index(uint64_t handle, uint32_t role, uint32_t cp);
+int32_t wmwl_test_font_available(uint32_t cp);
+
+/* --- wayland_xwayland.c: XWayland display reservation, XWM over xcb, xwayland-shell, X11 clipboard bridge --- */
+XwlWindow *xwl_win_by_id(WmwlHost *h, uint32_t id);
+void xwl_surface_gone(WmwlHost *h, WmwlSurface *s);
+void xwayland_shell_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void xwl_surface_serial_committed(WmwlHost *h, WmwlSurface *s);
+void xwl_set_input_focus(WmwlHost *h, xcb_window_t xid);
+void xwl_process_pending(WmwlHost *h);
+int xwl_init(WmwlHost *h);
+void xwl_shutdown(WmwlHost *h);
+int32_t xwl_configure_win(WmwlHost *h, XwlWindow *w, int32_t x, int32_t y, int32_t width, int32_t height);
+int32_t xwl_map_win(WmwlHost *h, XwlWindow *w);
+int32_t xwl_unmap_win(WmwlHost *h, XwlWindow *w);
+int32_t xwl_raise_win(WmwlHost *h, XwlWindow *w);
+int32_t xwl_focus_win(WmwlHost *h, XwlWindow *w);
+int32_t xwl_kill_win(WmwlHost *h, XwlWindow *w);
+int32_t xwl_close_win(WmwlHost *h, XwlWindow *w);
+int32_t xwl_set_fullscreen_win(WmwlHost *h, XwlWindow *w, int on);
+int32_t xwl_set_maximized_win(WmwlHost *h, XwlWindow *w, int vert, int horz);
+int32_t xwl_set_border_win(WmwlHost *h, XwlWindow *w, int32_t width, uint32_t argb);
+int32_t xwl_read_props_win(WmwlHost *h, XwlWindow *w, WmwlProps *out);
+int32_t wmwl_x11_display(uint64_t handle);
+int32_t wmwl_x11_ready(uint64_t handle);
+int32_t wmwl_x11_start(uint64_t handle);
+int32_t wmwl_x11_stop(uint64_t handle);
+int32_t wmwl_test_xwayland_clipboard(uint64_t handle);
+int32_t wmwl_test_xwayland_input(uint64_t handle);
+int32_t wmwl_test_xwayland_restart(uint64_t handle);
+
+/* --- wayland_window.c: flat per-window ABI shared by Wayland surfaces and X11 windows --- */
+int32_t wmwl_configure(uint64_t handle, uint32_t win, int32_t x, int32_t y, int32_t w, int32_t ht);
+int32_t wmwl_map(uint64_t handle, uint32_t win);
+int32_t wmwl_unmap(uint64_t handle, uint32_t win);
+int32_t wmwl_raise(uint64_t handle, uint32_t win);
+int32_t wmwl_focus(uint64_t handle, uint32_t win);
+int32_t wmwl_kill(uint64_t handle, uint32_t win);
+int32_t wmwl_close_win(uint64_t handle, uint32_t win);
+int32_t wmwl_set_fullscreen(uint64_t handle, uint32_t win, int32_t on);
+int32_t wmwl_set_maximized(uint64_t handle, uint32_t win, int32_t vert, int32_t horz);
+int32_t wmwl_set_border(uint64_t handle, uint32_t win, int32_t width, uint32_t argb);
+int32_t wmwl_read_props(uint64_t handle, uint32_t win, WmwlProps *out);
+
+/* --- wayland_tests.c: selftest and per-feature protocol tests (in-process clients) --- */
+int32_t wmwl_test_capture(uint64_t handle, uint8_t *out, size_t len);
+int32_t wmwl_selftest(uint64_t handle);
+int32_t wmwl_test_clipboard(uint64_t handle);
+int32_t wmwl_test_popup_placement(uint64_t handle, WmwlRect *out);
+int32_t wmwl_test_offset_buffer(uint64_t handle);
+int32_t wmwl_test_window_geometry(uint64_t handle);
+int32_t wmwl_test_leave_once(uint64_t handle);
+int32_t wmwl_test_layer_zone(uint64_t handle);
+int32_t wmwl_test_idle_cycle(uint64_t handle);
+int32_t wmwl_test_session_lock(uint64_t handle);
+int32_t wmwl_test_spawn_client(uint64_t handle);
+int32_t wmwl_test_extra_globals(uint64_t handle);
+int32_t wmwl_test_screencopy(uint64_t handle);
+
+#endif /* INSTANTWM_WAYLAND_HOST_H */

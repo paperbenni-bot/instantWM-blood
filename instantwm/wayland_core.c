@@ -1,0 +1,593 @@
+/*
+ * wayland_core.c - host state, display/socket setup, event loop, lifecycle, output bind.
+ *
+ * Split from wayland_host.c; behaviour is unchanged. The private
+ * interface shared with the other modules is wayland_host.h.
+ */
+
+#define _GNU_SOURCE
+#include "wayland_host.h"
+WmwlHost g_host;
+
+/* ------------------------------------------------------------------------- */
+/* Small helpers                                                              */
+/* ------------------------------------------------------------------------- */
+
+uint64_t host_handle(void) { return (uint64_t)(uintptr_t)&g_host; }
+
+WmwlHost *host_of(uint64_t handle) {
+    if (!g_host.open) return NULL;
+    if (handle != host_handle()) return NULL;
+    return &g_host;
+}
+
+uint32_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
+}
+
+uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+void mark_dirty(WmwlHost *h) { h->dirty = 1; }
+
+/* Opt-in trace of the parent input path (INSTANTWM_NESTED_DEBUG=1). */
+int nested_debug_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("INSTANTWM_NESTED_DEBUG");
+        cached = (v != NULL && v[0] != 0 && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return cached;
+}
+void push_event(WmwlHost *h, WmwlEvent ev) {
+    uint32_t next = (h->ev_head + 1u) % WM_EVENT_CAP;
+    if (next == h->ev_tail) {
+        /* Queue full: drop the newest. The WM re-reads state on demand, so a
+         * lost notification is recoverable; the counter makes it visible. */
+        h->dropped_events++;
+        return;
+    }
+    h->events[h->ev_head] = ev;
+    h->ev_head = next;
+}
+
+int pop_event(WmwlHost *h, WmwlEvent *out) {
+    if (h->ev_tail == h->ev_head) return 0;
+    *out = h->events[h->ev_tail];
+    h->ev_tail = (h->ev_tail + 1u) % WM_EVENT_CAP;
+    return 1;
+}
+
+WmwlEvent event_new(uint32_t kind, uint32_t win) {
+    WmwlEvent ev;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = kind;
+    ev.win = win;
+    return ev;
+}
+
+/* NUL-terminated copy of an FFI string argument, or NULL for an empty span. */
+const char *cstr_arg(const uint8_t *data, size_t len, char *buf, size_t cap) {
+    if (data == NULL || len == 0 || cap == 0) return NULL;
+    size_t n = len < cap - 1 ? len : cap - 1;
+    memcpy(buf, data, n);
+    buf[n] = 0;
+    return buf;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Lookups and hit testing                                                    */
+/* ------------------------------------------------------------------------- */
+
+WmwlSurface *surface_by_id(WmwlHost *h, uint32_t id) {
+    if (id == 0) return NULL;
+    WmwlSurface *s;
+    wl_list_for_each(s, &h->surfaces, link) {
+        if (s->id == id) return s;
+    }
+    return NULL;
+}
+
+WmwlBar *bar_by_id(WmwlHost *h, uint32_t id) {
+    for (int i = 0; i < h->bar_count; i++) {
+        if (h->bars[i].id == id && id != 0) return &h->bars[i];
+    }
+    return NULL;
+}
+
+struct wl_client *surface_client(WmwlSurface *s) {
+    return s->resource ? wl_resource_get_client(s->resource) : NULL;
+}
+
+static WmwlBar *bar_at(WmwlHost *h, int32_t x, int32_t y) {
+    for (int i = 0; i < h->bar_count; i++) {
+        WmwlBar *b = &h->bars[i];
+        if (x >= b->x && x < b->x + b->w && y >= b->y && y < b->y + b->h) return b;
+    }
+    return NULL;
+}
+
+static int surface_visible_at(WmwlSurface *s, int32_t x, int32_t y) {
+    if (!s->wm_mapped && !s->layer_mapped && s->role != WM_ROLE_POPUP && s->role != WM_ROLE_LOCK) return 0;
+    if (!s->buffer) return 0;
+    int32_t w = s->sw > 0 ? s->sw : s->bw;
+    int32_t ht = s->sh > 0 ? s->sh : s->bh;
+    return x >= s->sx && x < s->sx + w && y >= s->sy && y < s->sy + ht;
+}
+
+/* Topmost client surface under the point, or NULL. Bars occlude clients. */
+WmwlSurface *surface_at(WmwlHost *h, int32_t x, int32_t y) {
+    if (bar_at(h, x, y) != NULL) return NULL;
+    WmwlSurface *s;
+    /* overlay, top layers first */
+    for (int l = 3; l >= 2; l--) {
+        wl_list_for_each(s, &h->layers[l], link_layer) {
+            if (surface_visible_at(s, x, y)) return s;
+        }
+    }
+    /* toplevels, topmost first */
+    for (s = wl_container_of(h->stack.next, s, link_stack); &s->link_stack != &h->stack; s = wl_container_of(s->link_stack.next, s, link_stack)) {
+        if (surface_visible_at(s, x, y)) return s;
+    }
+    /* popups on top of toplevels, newest first */
+    wl_list_for_each_reverse(s, &h->popups, link_popup) {
+        if (surface_visible_at(s, x, y)) return s;
+    }
+    /* bottom, background layers */
+    for (int l = 1; l >= 0; l--) {
+        wl_list_for_each(s, &h->layers[l], link_layer) {
+            if (surface_visible_at(s, x, y)) return s;
+        }
+    }
+    return NULL;
+}
+
+uint32_t window_at(WmwlHost *h, int32_t x, int32_t y) {
+    WmwlBar *b = bar_at(h, x, y);
+    if (b != NULL) return b->id;
+    WmwlSurface *s = surface_at(h, x, y);
+    return s != NULL ? s->id : 0u;
+}
+
+struct wl_resource *output_res_for_client(WmwlHost *h, struct wl_client *client) {
+    WmwlOutputRes *o;
+    wl_list_for_each(o, &h->output_resources, link) {
+        if (wl_resource_get_client(o->resource) == client) return o->resource;
+    }
+    return NULL;
+}
+void output_send_mode(WmwlHost *h) {
+    WmwlOutputRes *o;
+    wl_list_for_each(o, &h->output_resources, link) {
+        wl_output_send_mode(o->resource,
+                            WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+                            h->width, h->height, 60000);
+        if (wl_resource_get_version(o->resource) >= 2) wl_output_send_done(o->resource);
+    }
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* Output                                                                     */
+/* ------------------------------------------------------------------------- */
+
+static void output_release_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct wl_output_interface output_impl = {
+    .release = output_release_req,
+};
+
+static void output_resource_destroy(struct wl_resource *res) {
+    WmwlOutputRes *o = wl_resource_get_user_data(res);
+    if (o == NULL) return;
+    wl_list_remove(&o->link);
+    free(o);
+}
+
+static void output_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    WmwlHost *h = data;
+    struct wl_resource *res = wl_resource_create(client, &wl_output_interface, version, id);
+    if (res == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    WmwlOutputRes *o = calloc(1, sizeof *o);
+    if (o == NULL) {
+        wl_resource_destroy(res);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    o->resource = res;
+    wl_list_insert(&h->output_resources, &o->link);
+    wl_resource_set_implementation(res, &output_impl, o, output_resource_destroy);
+    wl_output_send_geometry(res, 0, 0, 300, 200, WL_OUTPUT_SUBPIXEL_UNKNOWN,
+                           "instantWM", "nested", WL_OUTPUT_TRANSFORM_NORMAL);
+    wl_output_send_mode(res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+                        h->width, h->height, 60000);
+    if (version >= 2) wl_output_send_scale(res, h->scale > 0 ? h->scale : 1);
+    if (version >= 4) {
+        wl_output_send_name(res, "WL-1");
+        wl_output_send_description(res, "instantWM nested output");
+    }
+    if (version >= 2) wl_output_send_done(res);
+}
+static void host_disconnect(WmwlHost *h) {
+    if (h->host_source != NULL) { wl_event_source_remove(h->host_source); h->host_source = NULL; }
+    if (h->gl_ready) {
+        for (int i = 0; i < h->bar_count; i++) {
+            if (h->bars[i].tex != 0) glDeleteTextures(1, &h->bars[i].tex);
+            h->bars[i].tex = 0;
+        }
+        if (h->vbo != 0) glDeleteBuffers(1, &h->vbo);
+        if (h->program != 0) glDeleteProgram(h->program);
+        h->vbo = 0;
+        h->program = 0;
+        h->gl_ready = 0;
+    }
+    if (h->egl_display != EGL_NO_DISPLAY && h->egl_display != NULL) {
+        eglMakeCurrent(h->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (h->egl_context != EGL_NO_CONTEXT) eglDestroyContext(h->egl_display, h->egl_context);
+        if (h->egl_surface != EGL_NO_SURFACE) eglDestroySurface(h->egl_display, h->egl_surface);
+        eglTerminate(h->egl_display);
+    }
+    h->egl_context = EGL_NO_CONTEXT;
+    h->egl_surface = EGL_NO_SURFACE;
+    h->egl_display = EGL_NO_DISPLAY;
+    if (h->host_egl_window != NULL) { wl_egl_window_destroy(h->host_egl_window); h->host_egl_window = NULL; }
+    if (h->host_cursor_surface != NULL) { wl_surface_destroy(h->host_cursor_surface); h->host_cursor_surface = NULL; }
+    /* Theme buffers belong to the theme and must not be destroyed by hand. */
+    if (h->host_cursor_buffer != NULL && h->cursor_buffer_owned) wl_buffer_destroy(h->host_cursor_buffer);
+    h->host_cursor_buffer = NULL;
+    h->cursor_buffer_owned = 0;
+    if (h->cursor_theme != NULL) { wl_cursor_theme_destroy(h->cursor_theme); h->cursor_theme = NULL; }
+    if (h->host_toplevel != NULL) { xdg_toplevel_destroy(h->host_toplevel); h->host_toplevel = NULL; }
+    if (h->host_xdg_surface != NULL) { xdg_surface_destroy(h->host_xdg_surface); h->host_xdg_surface = NULL; }
+    if (h->host_surface != NULL) { wl_surface_destroy(h->host_surface); h->host_surface = NULL; }
+    if (h->host_pointer != NULL) { wl_pointer_destroy(h->host_pointer); h->host_pointer = NULL; }
+    if (h->host_keyboard != NULL) { wl_keyboard_destroy(h->host_keyboard); h->host_keyboard = NULL; }
+    if (h->host_seat != NULL) { wl_seat_destroy(h->host_seat); h->host_seat = NULL; }
+    if (h->host_output != NULL) { wl_output_destroy(h->host_output); h->host_output = NULL; }
+    if (h->host_registry != NULL) { wl_registry_destroy(h->host_registry); h->host_registry = NULL; }
+    if (h->host_shm != NULL) { wl_shm_destroy(h->host_shm); h->host_shm = NULL; }
+    if (h->host_xdg_wm_base != NULL) { xdg_wm_base_destroy(h->host_xdg_wm_base); h->host_xdg_wm_base = NULL; }
+    if (h->host_compositor != NULL) { wl_compositor_destroy(h->host_compositor); h->host_compositor = NULL; }
+    if (h->host_display != NULL) { wl_display_disconnect(h->host_display); h->host_display = NULL; }
+}
+static int display_setup(WmwlHost *h, const char *sock_name) {
+    h->display = wl_display_create();
+    if (h->display == NULL) return 0;
+    h->loop = wl_display_get_event_loop(h->display);
+    h->compositor_global = wl_global_create(h->display, &wl_compositor_interface, 4, h, compositor_bind);
+    h->subcompositor_global = wl_global_create(h->display, &wl_subcompositor_interface, 1, h, subcompositor_bind);
+    h->shm_global = wl_global_create(h->display, &wl_shm_interface, 1, h, shm_bind);
+    h->seat_global = wl_global_create(h->display, &wl_seat_interface, 5, h, seat_bind);
+    h->output_global = wl_global_create(h->display, &wl_output_interface, 4, h, output_bind);
+    h->xdg_wm_base_global = wl_global_create(h->display, &xdg_wm_base_interface, 2, h, xdg_wm_base_bind);
+    h->layer_shell_global = wl_global_create(h->display, &zwlr_layer_shell_v1_interface, 1, h, layer_shell_bind);
+    h->data_device_manager_global = wl_global_create(h->display, &wl_data_device_manager_interface, 3, h, data_device_manager_bind);
+    h->primary_selection_global = wl_global_create(h->display, &zwp_primary_selection_device_manager_v1_interface, 1, h, primary_manager_bind);
+    h->idle_inhibit_global = wl_global_create(h->display, &zwp_idle_inhibit_manager_v1_interface, 1, h, idle_inhibit_bind);
+    h->idle_notify_global = wl_global_create(h->display, &ext_idle_notifier_v1_interface, 1, h, idle_notifier_bind);
+    h->session_lock_global = wl_global_create(h->display, &ext_session_lock_manager_v1_interface, 1, h, session_lock_bind);
+    h->screencopy_global = wl_global_create(h->display, &zwlr_screencopy_manager_v1_interface, 3, h, screencopy_manager_bind);
+    h->xwayland_shell_global = wl_global_create(h->display, &xwayland_shell_v1_interface, 1, h, xwayland_shell_bind);
+    h->decoration_global = wl_global_create(h->display, &zxdg_decoration_manager_v1_interface, 1, h, decoration_manager_bind);
+    h->activation_global = wl_global_create(h->display, &xdg_activation_v1_interface, 1, h, activation_bind);
+    h->cursor_shape_global = wl_global_create(h->display, &wp_cursor_shape_manager_v1_interface, 1, h, cursor_shape_bind);
+    h->fractional_scale_global = wl_global_create(h->display, &wp_fractional_scale_manager_v1_interface, 1, h, fractional_scale_bind);
+    h->text_input_global = wl_global_create(h->display, &zwp_text_input_manager_v3_interface, 1, h, text_input_bind);
+    h->toplevel_icon_global = wl_global_create(h->display, &xdg_toplevel_icon_manager_v1_interface, 1, h, toplevel_icon_bind);
+    if (h->compositor_global == NULL || h->shm_global == NULL || h->seat_global == NULL
+        || h->output_global == NULL || h->xdg_wm_base_global == NULL) return 0;
+
+    const char *sock = NULL;
+    int added = -1;
+    if (sock_name != NULL && sock_name[0] != 0) added = wl_display_add_socket(h->display, sock_name);
+    if (added == 0) sock = sock_name;
+    else sock = wl_display_add_socket_auto(h->display);
+    if (sock != NULL) {
+        snprintf(h->socket, sizeof h->socket, "%s", sock);
+    } else {
+        /* No XDG_RUNTIME_DIR: nested mode still works without clients. */
+        h->socket[0] = 0;
+    }
+    return 1;
+}
+
+static void display_teardown(WmwlHost *h) {
+    if (h->display == NULL) return;
+    wl_display_destroy_clients(h->display);
+    wl_display_destroy(h->display);
+    h->display = NULL;
+    h->loop = NULL;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Public API                                                                 */
+/* ------------------------------------------------------------------------- */
+
+static void host_reset(WmwlHost *h) {
+    memset(h, 0, sizeof *h);
+    h->egl_display = EGL_NO_DISPLAY;
+    h->egl_context = EGL_NO_CONTEXT;
+    h->egl_surface = EGL_NO_SURFACE;
+    h->cursor_shape = 0;
+    h->repeat_rate = 25;
+    h->repeat_delay = 600;
+    h->next_win = 1;
+    h->next_bar = 0x40000000u;
+    h->xwl.display_number = -1;
+    h->xwl.lock_fd = -1;
+    h->xwl.pid = -1;
+    h->xwl.wm_fd = -1;
+    h->xwl.displayfd[0] = -1;
+    h->xwl.displayfd[1] = -1;
+    wl_list_init(&h->surfaces);
+    wl_list_init(&h->stack);
+    wl_list_init(&h->popups);
+    for (int i = 0; i < 4; i++) wl_list_init(&h->layers[i]);
+    wl_list_init(&h->buffers);
+    wl_list_init(&h->keyboard_resources);
+    wl_list_init(&h->pointer_resources);
+    wl_list_init(&h->output_resources);
+    wl_list_init(&h->touch_resources);
+    wl_list_init(&h->data_sources);
+    wl_list_init(&h->data_devices);
+    wl_list_init(&h->primary_sources);
+    wl_list_init(&h->primary_devices);
+    wl_list_init(&h->offers);
+    wl_list_init(&h->idle_inhibitors);
+    wl_list_init(&h->idle_notifications);
+    wl_list_init(&h->copy_frames);
+    h->scale = 1;
+    h->idle_last_activity = now_ms();
+}
+
+
+/* defined below (used by the open paths) */
+void wmwl_close(uint64_t handle);
+
+/* --- child environment -------------------------------------------------
+ * Spawned clients (launchers, menus) must land inside this nested
+ * compositor, not in the parent session: while the host is open,
+ * WAYLAND_DISPLAY points at our socket and DISPLAY is cleared (there is no
+ * XWayland yet). wmwl_close restores both, which also keeps the test process
+ * usable for later X11/nested tests. Only wmwl_open (a real nested session)
+ * does this; headless test instances leave the environment alone.
+ */
+static char *saved_wl_display;
+static int saved_wl_display_set;
+static char *saved_display;
+static int saved_display_set;
+static int child_env_active;
+
+static void child_env_apply(WmwlHost *h) {
+    if (h->socket[0] == 0 || child_env_active) return;
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    const char *xd = getenv("DISPLAY");
+    free(saved_wl_display);
+    free(saved_display);
+    saved_wl_display = wl != NULL ? strdup(wl) : NULL;
+    saved_wl_display_set = wl != NULL;
+    saved_display = xd != NULL ? strdup(xd) : NULL;
+    saved_display_set = xd != NULL;
+    setenv("WAYLAND_DISPLAY", h->socket, 1);
+    if (h->xwl.available && h->xwl.display_number >= 0) {
+        char disp[32];
+        snprintf(disp, sizeof disp, ":%d", h->xwl.display_number);
+        setenv("DISPLAY", disp, 1);
+    } else {
+        unsetenv("DISPLAY");
+    }
+    child_env_active = 1;
+}
+
+static void child_env_restore(void) {
+    if (!child_env_active) return;
+    child_env_active = 0;
+    if (saved_wl_display_set) setenv("WAYLAND_DISPLAY", saved_wl_display != NULL ? saved_wl_display : "", 1);
+    else unsetenv("WAYLAND_DISPLAY");
+    if (saved_display_set) setenv("DISPLAY", saved_display != NULL ? saved_display : "", 1);
+    else unsetenv("DISPLAY");
+    free(saved_wl_display);
+    free(saved_display);
+    saved_wl_display = NULL;
+    saved_display = NULL;
+    saved_wl_display_set = 0;
+    saved_display_set = 0;
+}
+
+uint64_t wmwl_open(const uint8_t *name, size_t name_len) {
+    if (g_host.open) wmwl_close(host_handle());
+    host_reset(&g_host);
+    WmwlHost *h = &g_host;
+    h->nested = 1;
+    char namebuf[256];
+    const char *sock_name = cstr_arg(name, name_len, namebuf, sizeof namebuf);
+
+    /* Connect to the parent compositor FIRST: binding our own socket before
+     * this would make wl_display_connect() above connect to ourselves and
+     * deadlock. */
+    h->host_display = wl_display_connect(NULL);
+    if (h->host_display == NULL) {
+        memset(h, 0, sizeof *h);
+        return 0;
+    }
+
+    if (!display_setup(h, sock_name)) goto fail;
+    xkb_init_default(h);
+    xwl_init(h);
+    h->width = 1280;
+    h->height = 720;
+    if (!host_connect(h)) goto fail;
+    /* Point spawned children at us only after EGL/GL init: Mesa's EGL
+     * driver loading opens WAYLAND_DISPLAY on its own, so switching it to
+     * our socket earlier would make it connect back to this process and
+     * deadlock inside eglInitialize. */
+    child_env_apply(h);
+
+    h->open = 1;
+    return host_handle();
+fail:
+    child_env_restore();
+    xwl_shutdown(h);
+    host_disconnect(h);
+    display_teardown(h);
+    xkb_teardown(h);
+    memset(h, 0, sizeof *h);
+    return 0;
+}
+
+uint64_t wmwl_open_headless(const uint8_t *name, size_t name_len, int32_t width, int32_t height) {
+    if (g_host.open) wmwl_close(host_handle());
+    host_reset(&g_host);
+    WmwlHost *h = &g_host;
+    h->nested = 0;
+    h->width = width > 0 ? width : 1280;
+    h->height = height > 0 ? height : 720;
+    char namebuf[256];
+    const char *sock_name = cstr_arg(name, name_len, namebuf, sizeof namebuf);
+    if (!display_setup(h, sock_name)) goto fail;
+    xkb_init_default(h);
+    xwl_init(h);
+    h->open = 1;
+    return host_handle();
+fail:
+    xwl_shutdown(h);
+    display_teardown(h);
+    xkb_teardown(h);
+    memset(h, 0, sizeof *h);
+    return 0;
+}
+
+void wmwl_close(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return;
+    h->open = 0;
+
+    /* Clients' surfaces die with wl_display_destroy_clients below; bars are
+     * ours to free. */
+    for (int i = 0; i < h->bar_count; i++) {
+        free(h->bars[i].pixels);
+        h->bars[i].pixels = NULL;
+        h->bars[i].tex = 0;
+    }
+    h->bar_count = 0;
+
+    fallbacks_clear(h);
+    if (h->ft_text_pattern != NULL) { FcPatternDestroy(h->ft_text_pattern); h->ft_text_pattern = NULL; }
+    if (h->ft_icon_pattern != NULL) { FcPatternDestroy(h->ft_icon_pattern); h->ft_icon_pattern = NULL; }
+    if (h->ft_text != NULL) FT_Done_Face(h->ft_text);
+    if (h->ft_icon != NULL) FT_Done_Face(h->ft_icon);
+    if (h->ft != NULL) FT_Done_FreeType(h->ft);
+    h->ft_text = NULL;
+    h->ft_icon = NULL;
+    h->ft = NULL;
+
+    xwl_shutdown(h);
+    host_disconnect(h);
+    display_teardown(h);
+    xkb_teardown(h);
+    wm_selection_clear(h);
+    child_env_restore();
+
+    memset(h, 0, sizeof *h);
+}
+
+int32_t wmwl_fd(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->loop == NULL) return -1;
+    return wl_event_loop_get_fd(h->loop);
+}
+
+int32_t wmwl_flush(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    if (h->dirty) render(h);
+    wl_display_flush_clients(h->display);
+    if (h->host_display != NULL) wl_display_flush(h->host_display);
+    return 1;
+}
+
+int32_t wmwl_socket_name(uint64_t handle, uint8_t *out, size_t cap) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || out == NULL || cap == 0) return 0;
+    size_t n = strlen(h->socket);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, h->socket, n);
+    out[n] = 0;
+    return (int32_t)n;
+}
+
+int32_t wmwl_screen(uint64_t handle, WmwlScreen *out) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || out == NULL) return 0;
+    out->width = h->width;
+    out->height = h->height;
+    return 1;
+}
+
+static void pump(WmwlHost *h) {
+    if (h->display != NULL) wl_event_loop_dispatch(h->loop, 0);
+    if (h->host_display != NULL) wl_display_flush(h->host_display);
+    /* No rendering here: event fetching must never wait on a vsync swap.
+     * Marking dirty is enough; wmwl_flush() presents once per loop tick. */
+    if (h->display != NULL) wl_display_flush_clients(h->display);
+}
+
+int32_t wmwl_poll_event(uint64_t handle, WmwlEvent *ev) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || ev == NULL) return 0;
+    pump(h);
+    xwl_process_pending(h);
+    return pop_event(h, ev);
+}
+int32_t wmwl_output_scale(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 1;
+    return h->scale > 0 ? h->scale : 1;
+}
+
+uint32_t wmwl_outputs(uint64_t handle, WmwlOutput *out, size_t out_len) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || out == NULL || out_len == 0) return 0;
+    memset(&out[0], 0, sizeof out[0]);
+    snprintf((char *)out[0].name, sizeof out[0].name, "%s", "WL-1");
+    out[0].x = 0;
+    out[0].y = 0;
+    out[0].w = h->width;
+    out[0].h = h->height;
+    out[0].connected = 1;
+    out[0].active = 1;
+    out[0].primary = 1;
+    out[0].refresh_milli = 60000;
+    return 1;
+}
+
+
+/* --- test hooks --- */
+
+/* Parent-compositor environment for spawned clients: set while a nested host
+ * is open (WAYLAND_DISPLAY ours, DISPLAY cleared), restored at close. */
+int32_t wmwl_test_child_env(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return 0;
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    if (wl == NULL || strcmp(wl, h->socket) != 0) return 0;
+    const char *xd = getenv("DISPLAY");
+    if (h->xwl.available && h->xwl.display_number >= 0) {
+        char want[32];
+        snprintf(want, sizeof want, ":%d", h->xwl.display_number);
+        if (xd == NULL || strcmp(xd, want) != 0) return 0;
+    } else if (xd != NULL) {
+        return 0;
+    }
+    return 1;
+}

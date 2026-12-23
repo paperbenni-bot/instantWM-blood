@@ -1,0 +1,738 @@
+/*
+ * wayland_desktop.c - layer-shell, idle inhibit/notify, session lock, screencopy.
+ *
+ * Split from wayland_host.c; behaviour is unchanged. The private
+ * interface shared with the other modules is wayland_host.h.
+ */
+
+#define _GNU_SOURCE
+#include "wayland_host.h"
+/* Defined with the idle machinery below. */
+void idle_surface_gone(struct wl_resource *surface);
+
+/* ------------------------------------------------------------------------- */
+/* Layer shell (server side)                                                  */
+/* ------------------------------------------------------------------------- */
+
+static void layer_surface_set_size(struct wl_client *client, struct wl_resource *res, uint32_t w, uint32_t h) {
+    (void)client;
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s == NULL) return;
+    s->sw = (int32_t)w;
+    s->sh = (int32_t)h;
+}
+
+static void layer_surface_set_anchor(struct wl_client *client, struct wl_resource *res, uint32_t anchor) {
+    (void)client;
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s != NULL) s->anchor = anchor;
+}
+
+static void layer_surface_set_exclusive_zone(struct wl_client *client, struct wl_resource *res, int32_t zone) {
+    (void)client;
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s != NULL) s->exclusive = zone; /* TODO: reserve the zone for tiled windows */
+}
+
+static void layer_surface_set_margin(struct wl_client *client, struct wl_resource *res,
+                                    int32_t top, int32_t right, int32_t bottom, int32_t left) {
+    (void)client;
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s == NULL) return;
+    s->margin_top = top;
+    s->margin_right = right;
+    s->margin_bottom = bottom;
+    s->margin_left = left;
+}
+
+static void layer_surface_set_keyboard_interactivity(struct wl_client *client, struct wl_resource *res, uint32_t ki) {
+    (void)client;
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s != NULL) s->kb_interactivity = ki; /* TODO: give exclusive layers keyboard focus */
+}
+
+static void layer_surface_get_popup(struct wl_client *client, struct wl_resource *res, struct wl_resource *popup) {
+    (void)client;
+    WmwlSurface *layer = wl_resource_get_user_data(res);
+    WmwlSurface *ps = popup != NULL ? wl_resource_get_user_data(popup) : NULL;
+    if (layer == NULL || ps == NULL) return;
+    if (ps->role != WM_ROLE_POPUP) return;
+    ps->popup_parent = layer;
+    popup_place(ps);
+}
+
+static void layer_surface_ack_configure(struct wl_client *client, struct wl_resource *res, uint32_t serial) {
+    (void)client; (void)serial;
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s != NULL) s->configured = 1;
+}
+
+static void layer_surface_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static void layer_surface_set_layer(struct wl_client *client, struct wl_resource *res, uint32_t layer) {
+    (void)client;
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s != NULL && layer < 4u) s->layer = layer;
+}
+
+static const struct zwlr_layer_surface_v1_interface layer_surface_impl = {
+    .set_size = layer_surface_set_size,
+    .set_anchor = layer_surface_set_anchor,
+    .set_exclusive_zone = layer_surface_set_exclusive_zone,
+    .set_margin = layer_surface_set_margin,
+    .set_keyboard_interactivity = layer_surface_set_keyboard_interactivity,
+    .get_popup = layer_surface_get_popup,
+    .ack_configure = layer_surface_ack_configure,
+    .destroy = layer_surface_destroy_req,
+    .set_layer = layer_surface_set_layer,
+};
+
+static void layer_surface_resource_destroy(struct wl_resource *res) {
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s == NULL) return;
+    s->layer_surface = NULL;
+    layer_remove(s);
+    if (s->role == WM_ROLE_LAYER) s->role = WM_ROLE_NONE;
+}
+
+static void layer_shell_get_layer_surface(struct wl_client *client, struct wl_resource *res,
+                                         uint32_t id, struct wl_resource *surface_res,
+                                         struct wl_resource *output_res, uint32_t layer,
+                                         const char *namespace_) {
+    (void)output_res; (void)namespace_;
+    WmwlSurface *s = wl_resource_get_user_data(surface_res);
+    if (s == NULL) return;
+    if (s->role != WM_ROLE_NONE) {
+        wl_resource_post_error(res, ZWLR_LAYER_SHELL_V1_ERROR_ROLE, "surface already has a role");
+        return;
+    }
+    s->role = WM_ROLE_LAYER;
+    s->id = g_host.next_win++;
+    s->layer = layer < 4u ? layer : 2u;
+    struct wl_resource *r = wl_resource_create(client, &zwlr_layer_surface_v1_interface,
+                                              wl_resource_get_version(res), id);
+    if (r == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    s->layer_surface = r;
+    wl_resource_set_implementation(r, &layer_surface_impl, s, layer_surface_resource_destroy);
+}
+
+static void layer_shell_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct zwlr_layer_shell_v1_interface layer_shell_impl = {
+    .get_layer_surface = layer_shell_get_layer_surface,
+    .destroy = layer_shell_destroy_req,
+};
+
+void layer_shell_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    (void)data;
+    struct wl_resource *res = wl_resource_create(client, &zwlr_layer_shell_v1_interface, version, id);
+    if (res == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &layer_shell_impl, NULL, NULL);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Idle inhibit (zwp_idle_inhibit_manager_v1) and idle notify                 */
+/* (ext_idle_notifier_v1)                                                     */
+/* ------------------------------------------------------------------------- */
+/*
+ * An inhibitor marks a surface as "in use" (video, presentation) and
+ * suppresses idle notifications. The notifier tracks the last input activity
+ * and each notification's timeout; the decision is the pure idle_step in
+ * wayland.blood, mirrored here for the timer callback. Like the Rust original
+ * (compositor/state.rs::sync_idle_inhibitors), inhibitors are mirrored into
+ * the notifier: while any live inhibitor exists, notification timers are
+ * disarmed and no idled event is sent.
+ */
+
+typedef struct WmwlIdleInhibitor {
+    struct wl_resource *resource;
+    struct wl_list link;
+    struct wl_resource *surface; /* NULL once the surface is gone */
+} WmwlIdleInhibitor;
+
+typedef struct WmwlIdleNotification {
+    struct wl_resource *resource;
+    struct wl_list link;
+    uint32_t timeout_ms;
+    struct wl_event_source *timer;
+    int idled;
+} WmwlIdleNotification;
+
+static uint64_t idle_elapsed(WmwlHost *h, uint64_t now) {
+    return now > h->idle_last_activity ? now - h->idle_last_activity : 0u;
+}
+
+static void idle_timer_arm(WmwlIdleNotification *n) {
+    WmwlHost *h = &g_host;
+    if (n->timer == NULL || h->idle_inhibited) return;
+    uint64_t elapsed = idle_elapsed(h, now_ms());
+    uint64_t remaining = elapsed >= n->timeout_ms ? 0u : n->timeout_ms - elapsed;
+    wl_event_source_timer_update(n->timer, (int)(remaining > 0u ? remaining : 1u));
+}
+
+static int idle_timer_cb(void *data) {
+    WmwlIdleNotification *n = data;
+    WmwlHost *h = &g_host;
+    if (n->resource == NULL || h->idle_inhibited) return 0;
+    uint64_t elapsed = idle_elapsed(h, now_ms());
+    if (elapsed >= n->timeout_ms) {
+        if (!n->idled) {
+            ext_idle_notification_v1_send_idled(n->resource);
+            n->idled = 1;
+        }
+    } else {
+        idle_timer_arm(n);
+    }
+    return 0;
+}
+
+/* Any input: reset activity, resume idled notifications, rearm timers. */
+void idle_activity(WmwlHost *h) {
+    h->idle_last_activity = now_ms();
+    WmwlIdleNotification *n;
+    wl_list_for_each(n, &h->idle_notifications, link) {
+        if (n->idled) {
+            ext_idle_notification_v1_send_resumed(n->resource);
+            n->idled = 0;
+        }
+        idle_timer_arm(n);
+    }
+}
+
+static void idle_sync(WmwlHost *h) {    int count = 0;
+    WmwlIdleInhibitor *in;
+    wl_list_for_each(in, &h->idle_inhibitors, link) {
+        if (in->surface != NULL) count++;
+    }
+    int inhibited = count > 0;
+    if (inhibited == h->idle_inhibited) return;
+    h->idle_inhibited = inhibited;
+    WmwlIdleNotification *n;
+    wl_list_for_each(n, &h->idle_notifications, link) {
+        if (inhibited) {
+            if (n->timer != NULL) wl_event_source_timer_update(n->timer, 0);
+        } else {
+            idle_timer_arm(n);
+        }
+    }
+}
+
+/* A wl_surface went away: its inhibitors stop counting (clients may die
+ * without destroying the inhibitor object, which the protocol allows). */
+void idle_surface_gone(struct wl_resource *surface) {
+    WmwlHost *h = &g_host;
+    if (!h->open) return;
+    int changed = 0;
+    WmwlIdleInhibitor *in;
+    wl_list_for_each(in, &h->idle_inhibitors, link) {
+        if (in->surface == surface) { in->surface = NULL; changed = 1; }
+    }
+    if (changed) idle_sync(h);
+}
+
+static void idle_inhibitor_destroy_req(struct wl_client *client, struct wl_resource *res) {    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct zwp_idle_inhibitor_v1_interface idle_inhibitor_impl = {
+    .destroy = idle_inhibitor_destroy_req,
+};
+
+static void idle_inhibitor_resource_destroy(struct wl_resource *res) {
+    WmwlIdleInhibitor *in = wl_resource_get_user_data(res);
+    if (in == NULL) return;
+    wl_list_remove(&in->link);
+    free(in);
+    idle_sync(&g_host);
+}
+
+static void idle_inhibit_create(struct wl_client *client, struct wl_resource *res,
+                                uint32_t id, struct wl_resource *surface) {
+    struct wl_resource *r = wl_resource_create(client, &zwp_idle_inhibitor_v1_interface,
+                                              wl_resource_get_version(res), id);
+    if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlIdleInhibitor *in = calloc(1, sizeof *in);
+    if (in == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    in->resource = r;
+    in->surface = surface;
+    wl_list_insert(&g_host.idle_inhibitors, &in->link);
+    wl_resource_set_implementation(r, &idle_inhibitor_impl, in, idle_inhibitor_resource_destroy);
+    idle_sync(&g_host);
+}
+
+static void idle_inhibit_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct zwp_idle_inhibit_manager_v1_interface idle_inhibit_impl = {
+    .create_inhibitor = idle_inhibit_create,
+    .destroy = idle_inhibit_destroy_req,
+};
+
+void idle_inhibit_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    (void)data;
+    struct wl_resource *res = wl_resource_create(client, &zwp_idle_inhibit_manager_v1_interface, version, id);
+    if (res == NULL) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(res, &idle_inhibit_impl, NULL, NULL);
+}
+
+static void idle_notification_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct ext_idle_notification_v1_interface idle_notification_impl = {
+    .destroy = idle_notification_destroy_req,
+};
+
+static void idle_notification_resource_destroy(struct wl_resource *res) {
+    WmwlIdleNotification *n = wl_resource_get_user_data(res);
+    if (n == NULL) return;
+    if (n->timer != NULL) wl_event_source_remove(n->timer);
+    wl_list_remove(&n->link);
+    free(n);
+}
+
+static void idle_notifier_get_notification(struct wl_client *client, struct wl_resource *res,
+                                           uint32_t id, uint32_t timeout_ms, struct wl_resource *seat) {
+    (void)seat;
+    struct wl_resource *r = wl_resource_create(client, &ext_idle_notification_v1_interface,
+                                              wl_resource_get_version(res), id);
+    if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlIdleNotification *n = calloc(1, sizeof *n);
+    if (n == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    n->resource = r;
+    n->timeout_ms = timeout_ms;
+    n->timer = wl_event_loop_add_timer(g_host.loop, idle_timer_cb, n);
+    wl_list_insert(&g_host.idle_notifications, &n->link);
+    wl_resource_set_implementation(r, &idle_notification_impl, n, idle_notification_resource_destroy);
+    idle_timer_arm(n);
+}
+
+static void idle_notifier_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+/* v2 adds get_input_idle_notification; the global is bound at v1, so only the
+ * v1 request set is implemented (the interface struct still needs the field). */
+static const struct ext_idle_notifier_v1_interface idle_notifier_impl = {
+    .destroy = idle_notifier_destroy_req,
+    .get_idle_notification = idle_notifier_get_notification,
+};
+
+void idle_notifier_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    (void)data;
+    struct wl_resource *res = wl_resource_create(client, &ext_idle_notifier_v1_interface, version, id);
+    if (res == NULL) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(res, &idle_notifier_impl, NULL, NULL);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Session lock (ext_session_lock_v1)                                        */
+/* ------------------------------------------------------------------------- */
+/*
+ * A lock client takes over the session: only its lock surfaces are rendered
+ * and focused, the WM's focus requests are rejected, and touch sequences are
+ * cancelled. The lock stays active until the client unlocks or dies; a
+ * replacement client is refused with `finished` while one is active. Structs
+ * live in the Structures section (the renderer needs them).
+ */
+
+static void lock_update_focus(WmwlHost *h) {
+    WmwlSurface *want = NULL;
+    if (h->session_lock != NULL && h->session_lock->active) {
+        WmwlLockSurface *ls;
+        wl_list_for_each(ls, &h->session_lock->surfaces, link) {
+            if (ls->surface != NULL && ls->surface->resource != NULL) { want = ls->surface; break; }
+        }
+    }
+    h->lock_focus = want;
+    keyboard_focus_update(h);
+    pointer_focus_update(h, 0);
+}
+
+static void touch_cancel_all(WmwlHost *h) {
+    WmwlTouch *t;
+    wl_list_for_each(t, &h->touch_resources, link) {
+        wl_touch_send_cancel(t->resource);
+    }
+}
+
+static void session_lock_enter(WmwlHost *h) {
+    /* A popup grab and a drag never survive a lock. */
+    popup_grab_end(h, 1);
+    if (h->drag_active) {
+        if (h->drag_source != NULL) {
+            if (h->drag_source->primary) zwp_primary_selection_source_v1_send_cancelled(h->drag_source->resource);
+            else wl_data_source_send_cancelled(h->drag_source->resource);
+        }
+        h->drag_active = 0;
+        h->drag_source = NULL;
+        h->drag_focus = NULL;
+    }
+    touch_cancel_all(h);
+    lock_update_focus(h);
+    NESTED_DEBUG("session locked\n");
+}
+
+static void session_lock_leave(WmwlHost *h, WmwlSessionLock *lock) {
+    if (!lock->active) return;
+    lock->active = 0;
+    if (h->session_lock == lock) h->session_lock = NULL;
+    WmwlLockSurface *ls, *tmp;
+    wl_list_for_each_safe(ls, tmp, &lock->surfaces, link) {
+        wl_resource_destroy(ls->resource);
+    }
+    touch_cancel_all(h);
+    lock_update_focus(h);
+    NESTED_DEBUG("session unlocked\n");
+}
+
+static void lock_surface_ack_configure(struct wl_client *client, struct wl_resource *res, uint32_t serial) {
+    (void)client;
+    WmwlLockSurface *ls = wl_resource_get_user_data(res);
+    if (ls == NULL) return;
+    if (serial != ls->serial) {
+        wl_resource_post_error(res, EXT_SESSION_LOCK_SURFACE_V1_ERROR_INVALID_SERIAL, "invalid configure serial");
+        return;
+    }
+    ls->configured = 1;
+}
+
+static void lock_surface_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct ext_session_lock_surface_v1_interface lock_surface_impl = {
+    .ack_configure = lock_surface_ack_configure,
+    .destroy = lock_surface_destroy_req,
+};
+
+static void lock_surface_resource_destroy(struct wl_resource *res) {
+    WmwlLockSurface *ls = wl_resource_get_user_data(res);
+    if (ls == NULL) return;
+    wl_list_remove(&ls->link);
+    if (ls->surface != NULL && ls->surface->role == WM_ROLE_LOCK) {
+        ls->surface->role = WM_ROLE_NONE;
+    }
+    WmwlHost *h = &g_host;
+    free(ls);
+    lock_update_focus(h);
+}
+
+static void session_lock_get_surface(struct wl_client *client, struct wl_resource *res,
+                                     uint32_t id, struct wl_resource *surface_res,
+                                     struct wl_resource *output_res) {
+    (void)output_res;
+    WmwlHost *h = &g_host;
+    WmwlSessionLock *lock = wl_resource_get_user_data(res);
+    if (lock == NULL || !lock->active) {
+        wl_resource_post_error(res, EXT_SESSION_LOCK_V1_ERROR_INVALID_UNLOCK, "lock is not active");
+        return;
+    }
+    WmwlSurface *s = wl_resource_get_user_data(surface_res);
+    if (s == NULL) return;
+    if (s->role != WM_ROLE_NONE) {
+        wl_resource_post_error(res, EXT_SESSION_LOCK_V1_ERROR_ROLE, "surface already has a role");
+        return;
+    }
+    if (!wl_list_empty(&lock->surfaces)) {
+        /* One lock surface per output, and this host has one output. */
+        wl_resource_post_error(res, EXT_SESSION_LOCK_V1_ERROR_DUPLICATE_OUTPUT,
+                               "a lock surface already exists for this output");
+        return;
+    }
+    struct wl_resource *r = wl_resource_create(client, &ext_session_lock_surface_v1_interface,
+                                              wl_resource_get_version(res), id);
+    if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlLockSurface *ls = calloc(1, sizeof *ls);
+    if (ls == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    s->role = WM_ROLE_LOCK;
+    s->id = h->next_win++;
+    ls->resource = r;
+    ls->surface = s;
+    wl_list_insert(&lock->surfaces, &ls->link);
+    wl_resource_set_implementation(r, &lock_surface_impl, ls, lock_surface_resource_destroy);
+    ls->serial = wl_display_next_serial(h->display);
+    ext_session_lock_surface_v1_send_configure(r, ls->serial, (uint32_t)h->width, (uint32_t)h->height);
+    lock_update_focus(h);
+}
+
+static void session_lock_unlock_and_destroy(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    WmwlSessionLock *lock = wl_resource_get_user_data(res);
+    if (lock != NULL) session_lock_leave(&g_host, lock);
+    wl_resource_destroy(res);
+}
+
+static void session_lock_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct ext_session_lock_v1_interface session_lock_impl = {
+    .destroy = session_lock_destroy_req,
+    .get_lock_surface = session_lock_get_surface,
+    .unlock_and_destroy = session_lock_unlock_and_destroy,
+};
+
+static void session_lock_resource_destroy(struct wl_resource *res) {
+    WmwlSessionLock *lock = wl_resource_get_user_data(res);
+    if (lock == NULL) return;
+    if (lock->active) session_lock_leave(&g_host, lock);
+    free(lock);
+}
+
+static void session_lock_manager_lock(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    WmwlHost *h = &g_host;
+    struct wl_resource *r = wl_resource_create(client, &ext_session_lock_v1_interface,
+                                              wl_resource_get_version(res), id);
+    if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlSessionLock *lock = calloc(1, sizeof *lock);
+    if (lock == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    lock->resource = r;
+    wl_list_init(&lock->surfaces);
+    wl_resource_set_implementation(r, &session_lock_impl, lock, session_lock_resource_destroy);
+    if (h->session_lock != NULL && h->session_lock->active) {
+        /* One lock at a time: refuse the newcomer. */
+        ext_session_lock_v1_send_finished(r);
+        return;
+    }
+    h->session_lock = lock;
+    lock->active = 1;
+    ext_session_lock_v1_send_locked(r);
+    session_lock_enter(h);
+}
+
+static void session_lock_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct ext_session_lock_manager_v1_interface session_lock_manager_impl = {
+    .destroy = session_lock_manager_destroy_req,
+    .lock = session_lock_manager_lock,
+};
+
+void session_lock_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    (void)data;
+    struct wl_resource *res = wl_resource_create(client, &ext_session_lock_manager_v1_interface, version, id);
+    if (res == NULL) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(res, &session_lock_manager_impl, NULL, NULL);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Screencopy (zwlr_screencopy_manager_v1)                                    */
+/* ------------------------------------------------------------------------- */
+/*
+ * Captures the composited scene (or a region of it) into a client shm buffer,
+ * so screenshots and region selection work inside the nested session. The
+ * WM's own path is wmwl_capture_rgba, which returns RGBA directly.
+ *
+ * Cursor overlay is ignored: the host cursor is a parent-session object and
+ * is not part of our scene.
+ */
+
+typedef struct WmwlCopyFrame {
+    struct wl_resource *resource;
+    struct wl_list link;
+    int32_t x, y, w, h;
+    int used;
+    int with_damage;
+} WmwlCopyFrame;
+
+static void screencopy_frame_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct zwlr_screencopy_frame_v1_interface screencopy_frame_impl;
+
+static void screencopy_copy_common(struct wl_resource *res, struct wl_resource *buffer_res, int with_damage) {
+    WmwlCopyFrame *f = wl_resource_get_user_data(res);
+    WmwlHost *h = &g_host;
+    if (f == NULL) return;
+    if (f->used) {
+        wl_resource_post_error(res, ZWLR_SCREENCOPY_FRAME_V1_ERROR_ALREADY_USED, "frame already used");
+        return;
+    }
+    f->used = 1;
+    WmwlBuffer *b = buffer_res != NULL ? wl_resource_get_user_data(buffer_res) : NULL;
+    if (b == NULL || b->pool == NULL || b->pool->data == NULL
+        || b->w != f->w || b->h != f->h || b->stride != f->w * 4
+        || !shm_buffer_fits(b->pool->size, b->offset, b->stride, b->h)
+        || (b->format != WL_SHM_FORMAT_ARGB8888 && b->format != WL_SHM_FORMAT_XRGB8888)) {
+        zwlr_screencopy_frame_v1_send_failed(res);
+        return;
+    }
+    size_t len = (size_t)f->w * (size_t)f->h * 4u;
+    uint8_t *rgba = malloc(len);
+    if (rgba == NULL || !capture_scene_rgba(h, f->x, f->y, f->w, f->h, rgba)) {
+        free(rgba);
+        zwlr_screencopy_frame_v1_send_failed(res);
+        return;
+    }
+    /* RGBA rows -> the client's ARGB8888 shm rows (memory order B,G,R,A). */
+    uint8_t *dst = (uint8_t *)b->pool->data + b->offset;
+    for (int32_t row = 0; row < f->h; row++) {
+        const uint8_t *src = rgba + (size_t)row * (size_t)f->w * 4u;
+        uint8_t *drow = dst + (size_t)row * (size_t)b->stride;
+        for (int32_t col = 0; col < f->w; col++) {
+            drow[col * 4 + 0] = src[col * 4 + 2];
+            drow[col * 4 + 1] = src[col * 4 + 1];
+            drow[col * 4 + 2] = src[col * 4 + 0];
+            drow[col * 4 + 3] = src[col * 4 + 3];
+        }
+    }
+    free(rgba);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (with_damage) zwlr_screencopy_frame_v1_send_damage(res, 0, 0, (uint32_t)f->w, (uint32_t)f->h);
+    zwlr_screencopy_frame_v1_send_ready(res, (uint32_t)((uint64_t)ts.tv_sec >> 32),
+                                       (uint32_t)((uint64_t)ts.tv_sec & 0xFFFFFFFFu),
+                                       (uint32_t)ts.tv_nsec);
+}
+
+static void screencopy_copy(struct wl_client *client, struct wl_resource *res, struct wl_resource *buffer) {
+    (void)client;
+    screencopy_copy_common(res, buffer, 0);
+}
+
+static void screencopy_copy_with_damage(struct wl_client *client, struct wl_resource *res, struct wl_resource *buffer) {
+    (void)client;
+    screencopy_copy_common(res, buffer, 1);
+}
+
+static const struct zwlr_screencopy_frame_v1_interface screencopy_frame_impl = {
+    .copy = screencopy_copy,
+    .destroy = screencopy_frame_destroy_req,
+    .copy_with_damage = screencopy_copy_with_damage,
+};
+
+static void screencopy_frame_resource_destroy(struct wl_resource *res) {
+    WmwlCopyFrame *f = wl_resource_get_user_data(res);
+    if (f == NULL) return;
+    wl_list_remove(&f->link);
+    free(f);
+}
+
+static void screencopy_start(struct wl_client *client, struct wl_resource *manager,
+                             uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h) {
+    WmwlHost *host = &g_host;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x > host->width) x = host->width;
+    if (y > host->height) y = host->height;
+    if (w <= 0 || x + w > host->width) w = host->width - x;
+    if (h <= 0 || y + h > host->height) h = host->height - y;
+    if (w <= 0 || h <= 0) {
+        wl_resource_post_error(manager, WL_DISPLAY_ERROR_INVALID_OBJECT, "empty capture region");
+        return;
+    }
+    struct wl_resource *r = wl_resource_create(client, &zwlr_screencopy_frame_v1_interface,
+                                              wl_resource_get_version(manager), id);
+    if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlCopyFrame *f = calloc(1, sizeof *f);
+    if (f == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    f->resource = r;
+    f->x = x;
+    f->y = y;
+    f->w = w;
+    f->h = h;
+    wl_list_insert(&host->copy_frames, &f->link);
+    wl_resource_set_implementation(r, &screencopy_frame_impl, f, screencopy_frame_resource_destroy);
+    zwlr_screencopy_frame_v1_send_buffer(r, WL_SHM_FORMAT_ARGB8888, (uint32_t)w, (uint32_t)h,
+                                        (uint32_t)(w * 4));
+    /* Contents are top-down, so no Y_INVERT flag. */
+    zwlr_screencopy_frame_v1_send_flags(r, 0);
+    if (wl_resource_get_version(manager) >= 3) {
+        zwlr_screencopy_frame_v1_send_buffer_done(r);
+    }
+}
+
+static void screencopy_capture_output(struct wl_client *client, struct wl_resource *res,
+                                      uint32_t id, int32_t overlay_cursor, struct wl_resource *output) {
+    (void)overlay_cursor; (void)output;
+    screencopy_start(client, res, id, 0, 0, g_host.width, g_host.height);
+}
+
+static void screencopy_capture_output_region(struct wl_client *client, struct wl_resource *res,
+                                             uint32_t id, int32_t overlay_cursor, struct wl_resource *output,
+                                             int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)overlay_cursor; (void)output;
+    screencopy_start(client, res, id, x, y, w, h);
+}
+
+static void screencopy_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct zwlr_screencopy_manager_v1_interface screencopy_manager_impl = {
+    .capture_output = screencopy_capture_output,
+    .capture_output_region = screencopy_capture_output_region,
+    .destroy = screencopy_manager_destroy_req,
+};
+
+void screencopy_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    (void)data;
+    struct wl_resource *res = wl_resource_create(client, &zwlr_screencopy_manager_v1_interface, version, id);
+    if (res == NULL) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(res, &screencopy_manager_impl, NULL, NULL);
+}
+/* Defined with the idle machinery below. */
+void idle_activity(WmwlHost *h);
+uint32_t wmwl_exclusive_reserves(uint64_t handle, WmwlReserve *out, size_t out_len) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || out == NULL || out_len == 0) return 0;
+    uint32_t n = 0;
+    for (int l = 0; l < 4 && n < out_len; l++) {
+        WmwlSurface *s;
+        wl_list_for_each(s, &h->layers[l], link_layer) {
+            if (n >= out_len) break;
+            if (!s->layer_mapped || s->exclusive == 0) continue;
+            uint32_t edge = 0;
+            int32_t amount = 0;
+            if (s->exclusive > 0) amount = s->exclusive;
+            else if (s->exclusive < 0) amount = 0; /* resolved below from the surface size */
+            /* Same edge priority as layer_reserve_edge in wayland.blood. */
+            if (s->anchor & 1u) { edge = 1u; amount = s->exclusive > 0 ? s->exclusive : s->sh; amount += s->margin_top; }
+            else if (s->anchor & 2u) { edge = 2u; amount = s->exclusive > 0 ? s->exclusive : s->sh; amount += s->margin_bottom; }
+            else if (s->anchor & 4u) { edge = 4u; amount = s->exclusive > 0 ? s->exclusive : s->sw; amount += s->margin_left; }
+            else if (s->anchor & 8u) { edge = 8u; amount = s->exclusive > 0 ? s->exclusive : s->sw; amount += s->margin_right; }
+            if (edge == 0) continue;
+            out[n].edge = edge;
+            out[n].amount = amount;
+            n++;
+        }
+    }
+    return n;
+}
+
+int32_t wmwl_session_locked(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->session_lock == NULL) return 0;
+    return h->session_lock->active ? 1 : 0;
+}
+
+int32_t wmwl_idle_inhibited(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    return h->idle_inhibited;
+}
+

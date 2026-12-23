@@ -492,6 +492,36 @@ test "wayland scale conversions" {
 }
 
 // ---------------------------------------------------------------------------
+// shm buffer bounds and window geometry selection
+// ---------------------------------------------------------------------------
+
+test "wayland shm buffer bounds" {
+    // A buffer at a nonzero offset is valid exactly while all its rows fit.
+    assert shm_buffer_fits(1024i64, 0i32, 16i32, 4i32)
+    assert shm_buffer_fits(1024i64, 960i32, 16i32, 4i32)
+    assert !shm_buffer_fits(1024i64, 961i32, 16i32, 4i32)
+    // Negative offsets and empty dimensions are rejected.
+    assert !shm_buffer_fits(1024i64, -1i32, 16i32, 4i32)
+    assert !shm_buffer_fits(1024i64, 0i32, 0i32, 4i32)
+    assert !shm_buffer_fits(1024i64, 0i32, 16i32, 0i32)
+    // Nothing fits in an empty pool.
+    assert !shm_buffer_fits(0i64, 0i32, 4i32, 1i32)
+}
+
+test "wayland window geometry selection" {
+    // Geometry wins over the buffer and is not scaled (it is logical).
+    assert wm_logical_size(true, 800i32, 1600i32, 2i32, 1i32) == 800i32
+    // Without geometry the buffer is divided by the scale.
+    assert wm_logical_size(false, 800i32, 1600i32, 2i32, 1i32) == 800i32
+    assert wm_logical_size(false, 0i32, 1600i32, 0i32, 1i32) == 1600i32
+    // No buffer: the WM fallback, at least one.
+    assert wm_logical_size(false, 0i32, 0i32, 1i32, 640i32) == 640i32
+    assert wm_logical_size(false, 0i32, 0i32, 1i32, 0i32) == 1i32
+    // Invalid geometry (<= 0) falls through to the buffer.
+    assert wm_logical_size(true, 0i32, 320i32, 1i32, 1i32) == 320i32
+}
+
+// ---------------------------------------------------------------------------
 // Clipboard MIME matching
 // ---------------------------------------------------------------------------
 
@@ -889,6 +919,86 @@ test "wayland capture op returns the requested region" {
     }
 }
 
+test "wayland shm buffer at a nonzero pool offset uploads real pixels" {
+    // Regression: WmwlBuffer dropped the wl_shm pool offset and uploaded from
+    // the pool base, so foot's content buffer (at +128 MiB) was all zeros and
+    // blended fully transparent.
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlHost.test_offset_buffer(h)
+        if rc < 0i32 { return } // no GL driver: skip
+        assert rc == 1i32
+    }
+}
+
+test "wayland window geometry drives props, placement and pointer" {
+    // Regression: set_window_geometry was ignored, so props and composition
+    // used the raw buffer size and ignored the client's visible bounds.
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlHost.test_window_geometry(h)
+        if rc < 0i32 { return } // no GL driver: skip
+        assert rc == 1i32
+    }
+}
+
+test "wayland focus leave is sent once with a real surface" {
+    // Regression: destroying a focused surface marshalled wl_keyboard and
+    // wl_pointer.leave with a NULL surface (resource nulled before the role
+    // destructors cleared focus).
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        assert WlHost.test_leave_once(h) == 1i32
+    }
+}
+
+test "wayland host mirrors shm bounds and geometry selection" {
+    // The C host and the Blood helpers implement the same policy; compare
+    // them over a grid so they cannot drift silently.
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 64i32, 48i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let offsets: [i32; 7] = [-1i32, 0i32, 1i32, 64i32, 4096i32, 65535i32, 65536i32]
+        let strides: [i32; 5] = [-4i32, 0i32, 4i32, 16i32, 5120i32]
+        let heights: [i32; 5] = [-1i32, 0i32, 1i32, 4i32, 661i32]
+        let pools: [i32; 5] = [0i32, 1i32, 1024i32, 65536i32, 134217728i32]
+        for offset in offsets {
+            for stride in strides {
+                for height in heights {
+                    for pool in pools {
+                        let c = WlHost.test_shm_buffer_bounds(offset, stride, height, pool) == 1i32
+                        assert c == shm_buffer_fits(pool.to_i64(), offset, stride, height)
+                    }
+                }
+            }
+        }
+        let hases: [i32; 2] = [0i32, 1i32]
+        let geos: [i32; 5] = [-10i32, 0i32, 1i32, 100i32, 1280i32]
+        let bufs: [i32; 4] = [0i32, 1i32, 660i32, 1280i32]
+        let scales: [i32; 4] = [-1i32, 0i32, 1i32, 2i32]
+        let fallbacks: [i32; 3] = [0i32, 1i32, 687i32]
+        for has in hases {
+            for geo in geos {
+                for buf in bufs {
+                    for scale in scales {
+                        for fallback in fallbacks {
+                            let c = WlHost.test_geometry_select(has, geo, buf, scale, fallback)
+                            assert c == wm_logical_size(has == 1i32, geo, buf, scale, fallback)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "wayland output scale defaults to one" {
     provide { WlHost } {
         let h = WlHost.open_headless(b"", 100i32, 80i32)
@@ -1047,6 +1157,54 @@ test "wayland cursor shape mapping matches the host" {
         }
         assert WlHost.test_fractional_scale(2i32) == fractional_scale_value(2i32)
         assert WlHost.test_fractional_scale(0i32) == fractional_scale_value(0i32)
+    }
+}
+
+test "wayland cursor kind names" {
+    // Text is the theme's text cursor, not a crosshair.
+    assert cursor_kind(9u32) == WCUR_TEXT
+    assert cursor_kind_name(cursor_kind(9u32)) == "text"
+    assert cursor_kind_name(cursor_kind(10u32)) == "text"
+    assert cursor_kind(8u32) == WCUR_CROSSHAIR
+    assert cursor_kind_name(cursor_kind(8u32)) == "crosshair"
+    // Default and unknown shapes are the standard arrow.
+    assert cursor_kind(1u32) == WCUR_DEFAULT
+    assert cursor_kind_name(cursor_kind(1u32)) == "left_ptr"
+    assert cursor_kind(999u32) == WCUR_DEFAULT
+    assert cursor_kind_name(WCUR_COUNT) == "left_ptr"
+    // Resize directions keep their own names.
+    assert cursor_kind_name(cursor_kind(27u32)) == "ns-resize"
+    assert cursor_kind_name(cursor_kind(26u32)) == "ew-resize"
+    assert cursor_kind_name(cursor_kind(29u32)) == "nwse-resize"
+    assert cursor_kind_name(cursor_kind(28u32)) == "nesw-resize"
+    assert cursor_kind_name(cursor_kind(4u32)) == "pointer"
+    assert cursor_kind_name(cursor_kind(16u32)) == "grab"
+    assert cursor_kind_name(cursor_kind(17u32)) == "grabbing"
+}
+
+test "wayland cursor kind and xcursor names match the host" {
+    provide { WlHost } {
+        let shape: u32 = 0u32
+        while shape <= 40u32 {
+            assert WlHost.test_cursor_kind(shape) == cursor_kind(shape)
+            let buf: [u8; 64] = [0u8; 64]
+            assert WlHost.test_cursor_name(shape, mut buf) > 0i32
+            assert cstr_at(buf) == cursor_kind_name(cursor_kind(shape))
+            shape += 1u32
+        }
+    }
+}
+
+test "wayland cursor theme resolves standard icons" {
+    // Runs in a nested session (a parent compositor provides wl_shm); the
+    // Xvfb-only native suite skips it.
+    provide { WlHost } {
+        let h = WlHost.open(b"")
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlHost.test_cursor_theme(h)
+        if rc < 0i32 { return } // no cursor theme installed: skip
+        assert rc == 1i32
     }
 }
 

@@ -1,0 +1,661 @@
+/*
+ * wayland_render.c - wl_shm buffers, GLES2 scene renderer (shaders, textures, capture FBO).
+ *
+ * Split from wayland_host.c; behaviour is unchanged. The private
+ * interface shared with the other modules is wayland_host.h.
+ */
+
+#define _GNU_SOURCE
+#include "wayland_host.h"
+
+/* One parent refresh period at 60 Hz. Presentation is paced at half of it:
+ * a frame that arrives sooner is left dirty and shown on the next tick. */
+#define WM_HOST_FRAME_NS 16666666ull
+/* A frame callback that has not arrived by then is treated as lost, so a
+ * misbehaving parent can never freeze the nested output. */
+#define WM_HOST_FRAME_TIMEOUT_NS 100000000ull
+
+
+/* ------------------------------------------------------------------------- */
+/* shm buffers                                                                */
+/* ------------------------------------------------------------------------- */
+
+/* Tell the client it may reuse the buffer. It stays attached to the surface
+ * (which keeps composing our cached texture) until the client attaches a new
+ * one: clearing the surface's buffer here made windows blink out between the
+ * release and the next commit - very visible with single-buffered clients
+ * (GTK4/ghostty reuses one wl_buffer for every frame). */
+void buffer_send_release(WmwlBuffer *b) {
+    if (!b->busy) return;
+    b->busy = 0;
+    if (b->resource != NULL) wl_buffer_send_release(b->resource);
+}
+
+static void buffer_gl_free(WmwlBuffer *b) {
+    if (b->tex != 0 && g_host.gl_ready) {
+        glDeleteTextures(1, &b->tex);
+    }
+    b->tex = 0;
+    b->tex_valid = 0;
+}
+
+static void pool_unref(WmwlShmPool *pool) {
+    if (pool == NULL) return;
+    pool->refs--;
+    if (pool->refs <= 0) {
+        if (pool->data != NULL && pool->size > 0) munmap(pool->data, pool->size);
+        if (pool->fd >= 0) close(pool->fd);
+        free(pool);
+    }
+}
+
+static void buffer_resource_destroy(struct wl_resource *res) {
+    WmwlBuffer *b = wl_resource_get_user_data(res);
+    if (b == NULL) return;
+    b->resource = NULL;
+    if (b->attached_to != NULL) {
+        if (b->attached_to->buffer == b) b->attached_to->buffer = NULL;
+        b->attached_to = NULL;
+    }
+    buffer_gl_free(b);
+    wl_list_remove(&b->link);
+    WmwlShmPool *pool = b->pool;
+    free(b);
+    pool_unref(pool);
+}
+
+static void buffer_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct wl_buffer_interface buffer_impl = {
+    .destroy = buffer_destroy_req,
+};
+
+static void shm_pool_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+/* Runs on both the destroy request and client disconnect. */
+static void shm_pool_resource_destroy(struct wl_resource *res) {
+    WmwlShmPool *pool = wl_resource_get_user_data(res);
+    pool_unref(pool);
+}
+
+/* Whether [offset, offset + stride*height) stays inside the pool mapping.
+ * Shared by create_buffer and the render/copy paths (a pool can be resized
+ * after its buffers were created), and mirrored by a pure Blood helper that
+ * the native test compares against the C hook. */
+int shm_buffer_fits(size_t pool_size, int32_t offset, int32_t stride, int32_t height) {
+    if (offset < 0 || stride <= 0 || height <= 0) return 0;
+    size_t off = (size_t)offset;
+    size_t len = (size_t)stride * (size_t)height;
+    if (len / (size_t)stride != (size_t)height) return 0; /* overflow */
+    return off <= pool_size && len <= pool_size - off;
+}
+
+static void shm_pool_create_buffer(struct wl_client *client, struct wl_resource *res,
+                                  uint32_t id, int32_t offset, int32_t width, int32_t height,
+                                  int32_t stride, uint32_t format) {
+    WmwlShmPool *pool = wl_resource_get_user_data(res);
+    if (pool == NULL) return;
+    if (width <= 0 || height <= 0) {
+        wl_resource_post_error(res, WL_SHM_ERROR_INVALID_STRIDE, "invalid buffer size");
+        return;
+    }
+    if (stride < width * 4) {
+        wl_resource_post_error(res, WL_SHM_ERROR_INVALID_STRIDE, "stride too small");
+        return;
+    }
+    if (!shm_buffer_fits(pool->size, offset, stride, height)) {
+        wl_resource_post_error(res, WL_SHM_ERROR_INVALID_FD, "buffer outside pool");
+        return;
+    }
+    if (format != WL_SHM_FORMAT_ARGB8888 && format != WL_SHM_FORMAT_XRGB8888) {
+        wl_resource_post_error(res, WL_SHM_ERROR_INVALID_FORMAT, "unsupported format");
+        return;
+    }
+    struct wl_resource *bres = wl_resource_create(client, &wl_buffer_interface,
+                                                 wl_resource_get_version(res), id);
+    if (bres == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    WmwlBuffer *b = calloc(1, sizeof *b);
+    if (b == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    b->resource = bres;
+    b->pool = pool;
+    b->offset = offset;
+    b->w = width;
+    b->h = height;
+    b->stride = stride;
+    b->format = format;
+    pool->refs++;
+    wl_list_insert(&g_host.buffers, &b->link);
+    wl_resource_set_implementation(bres, &buffer_impl, b, buffer_resource_destroy);
+}
+
+static void shm_pool_resize(struct wl_client *client, struct wl_resource *res, int32_t size) {
+    (void)client;
+    WmwlShmPool *pool = wl_resource_get_user_data(res);
+    if (pool == NULL || size <= 0) return;
+    if (ftruncate(pool->fd, (off_t)size) != 0) return;
+    void *p = mremap(pool->data, pool->size, (size_t)size, MREMAP_MAYMOVE);
+    if (p == MAP_FAILED) return;
+    pool->data = p;
+    pool->size = (size_t)size;
+}
+
+static const struct wl_shm_pool_interface shm_pool_impl = {
+    .create_buffer = shm_pool_create_buffer,
+    .destroy = shm_pool_destroy_req,
+    .resize = shm_pool_resize,
+};
+
+static void shm_create_pool(struct wl_client *client, struct wl_resource *res, uint32_t id, int32_t fd, int32_t size) {
+    NESTED_DEBUG("shm pool client=%p size=%d\n", (void *)client, (int)size);
+    if (size <= 0) {
+        close(fd);
+        wl_resource_post_error(res, WL_SHM_ERROR_INVALID_FD, "invalid pool size");
+        return;
+    }
+    /* Writable when the client's fd allows it (screencopy writes into client
+     * buffers); fall back to read-only for O_RDONLY pools. */
+    void *data = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (data == MAP_FAILED) data = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, fd, 0);
+    if (data == MAP_FAILED) {
+        close(fd);
+        wl_resource_post_error(res, WL_SHM_ERROR_INVALID_FD, "mmap failed");
+        return;
+    }
+    WmwlShmPool *pool = calloc(1, sizeof *pool);
+    if (pool == NULL) {
+        munmap(data, (size_t)size);
+        close(fd);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    pool->refs = 1;
+    pool->data = data;
+    pool->size = (size_t)size;
+    pool->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    close(fd);
+    struct wl_resource *pres = wl_resource_create(client, &wl_shm_pool_interface,
+                                                 wl_resource_get_version(res), id);
+    if (pres == NULL) {
+        munmap(data, (size_t)size);
+        if (pool->fd >= 0) close(pool->fd);
+        free(pool);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(pres, &shm_pool_impl, pool, shm_pool_resource_destroy);
+}
+
+static const struct wl_shm_interface shm_impl = {
+    .create_pool = shm_create_pool,
+};
+
+void shm_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    (void)data;
+    struct wl_resource *res = wl_resource_create(client, &wl_shm_interface, version, id);
+    if (res == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &shm_impl, NULL, NULL);
+    wl_shm_send_format(res, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_send_format(res, WL_SHM_FORMAT_XRGB8888);
+}
+/* Defined with the public capture API below. */
+int capture_scene_rgba(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out);
+
+
+/* ------------------------------------------------------------------------- */
+/* GLES2 renderer                                                             */
+/* ------------------------------------------------------------------------- */
+
+static const char *VS_SRC =
+    "attribute vec2 a_pos;\n"
+    "attribute vec2 a_uv;\n"
+    "uniform vec2 u_size;\n"
+    "varying vec2 v_uv;\n"
+    "void main() {\n"
+    "  vec2 p = a_pos / u_size * 2.0 - 1.0;\n"
+    "  gl_Position = vec4(p.x, -p.y, 0.0, 1.0);\n"
+    "  v_uv = a_uv;\n"
+    "}\n";
+
+static const char *FS_SRC =
+    "precision mediump float;\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec4 u_color;\n"
+    "uniform int u_mode;\n"
+    "void main() {\n"
+    "  if (u_mode == 0) { gl_FragColor = u_color; }\n"
+    "  else {\n"
+    "    vec4 c = texture2D(u_tex, v_uv);\n"
+    "    vec4 rgba = vec4(c.b, c.g, c.r, c.a);\n"
+    "    if (u_mode == 2) rgba.a = 1.0;\n"
+    "    gl_FragColor = rgba * u_color;\n"
+    "  }\n"
+    "}\n";
+
+static GLuint compile_shader(GLenum type, const char *src) {
+    GLuint sh = glCreateShader(type);
+    glShaderSource(sh, 1, &src, NULL);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetShaderInfoLog(sh, sizeof log, NULL, log);
+        fprintf(stderr, "instantwm: wayland shader compile failed: %s\n", log);
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+int gl_init(WmwlHost *h) {
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, VS_SRC);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, FS_SRC);
+    if (vs == 0 || fs == 0) {
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        return 0;
+    }
+    h->program = glCreateProgram();
+    glAttachShader(h->program, vs);
+    glAttachShader(h->program, fs);
+    glLinkProgram(h->program);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok = 0;
+    glGetProgramiv(h->program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetProgramInfoLog(h->program, sizeof log, NULL, log);
+        fprintf(stderr, "instantwm: wayland shader link failed: %s\n", log);
+        glDeleteProgram(h->program);
+        h->program = 0;
+        return 0;
+    }
+    h->attr_pos = (GLuint)glGetAttribLocation(h->program, "a_pos");
+    h->attr_uv = (GLuint)glGetAttribLocation(h->program, "a_uv");
+    h->uni_size = glGetUniformLocation(h->program, "u_size");
+    h->uni_color = glGetUniformLocation(h->program, "u_color");
+    h->uni_tex = glGetUniformLocation(h->program, "u_tex");
+    h->uni_mode = glGetUniformLocation(h->program, "u_mode");
+    glGenBuffers(1, &h->vbo);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    h->gl_ready = 1;
+    return 1;
+}
+
+/* Give the headless host a GL context for pixel-level tests: a surfaceless
+ * EGL display (Mesa) with a 1x1 pbuffer, so render_scene can be pointed at an
+ * offscreen framebuffer. Returns 0 when EGL/GLES2 is unavailable - the test
+ * then skips, it never fails the suite on machines without a GL driver. */
+static int gl_init_headless(WmwlHost *h) {
+    if (h->gl_ready) return 1;
+    PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform =
+        (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    EGLDisplay dpy = EGL_NO_DISPLAY;
+    if (get_platform != NULL) {
+        dpy = get_platform(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+    }
+    if (dpy == EGL_NO_DISPLAY) dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (dpy == EGL_NO_DISPLAY) return 0;
+    EGLint major = 0, minor = 0;
+    if (!eglInitialize(dpy, &major, &minor)) return 0;
+    if (!eglBindAPI(EGL_OPENGL_ES_API)) { eglTerminate(dpy); return 0; }
+    EGLint cfg_attr[] = {
+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_NONE,
+    };
+    EGLConfig cfg;
+    EGLint ncfg = 0;
+    if (!eglChooseConfig(dpy, cfg_attr, &cfg, 1, &ncfg) || ncfg < 1) { eglTerminate(dpy); return 0; }
+    EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+    EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attr);
+    if (ctx == EGL_NO_CONTEXT) { eglTerminate(dpy); return 0; }
+    EGLint pb_attr[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+    EGLSurface pb = eglCreatePbufferSurface(dpy, cfg, pb_attr);
+    if (pb == EGL_NO_SURFACE) { eglDestroyContext(dpy, ctx); eglTerminate(dpy); return 0; }
+    if (!eglMakeCurrent(dpy, pb, pb, ctx)) {
+        eglDestroySurface(dpy, pb);
+        eglDestroyContext(dpy, ctx);
+        eglTerminate(dpy);
+        return 0;
+    }
+    /* Stored in the same fields as the nested host so wmwl_close /
+     * host_disconnect release them unchanged. */
+    h->egl_display = dpy;
+    h->egl_context = ctx;
+    h->egl_surface = pb;
+    h->egl_config = cfg;
+    return gl_init(h);
+}
+
+void draw_quad(WmwlHost *h, float x, float y, float w, float ht,
+                      GLuint tex, int mode, float r, float g, float b, float a,
+                      int scissor, int scx, int scy, int scw, int sch) {
+    if (!h->gl_ready) return;
+    /* Only a *requested* scissor needs a non-empty rectangle. Calls that pass
+     * scissor=0 (solid fills, the bar overlay) have no clip and must draw. */
+    if (scissor && (scw <= 0 || sch <= 0)) return;
+    float vp_w = (float)h->width;
+    float vp_h = (float)h->height;
+    float x0 = x, y0 = y, x1 = x + w, y1 = y + ht;
+    GLfloat verts[24] = {
+        x0, y0, 0.0f, 0.0f,
+        x1, y0, 1.0f, 0.0f,
+        x1, y1, 1.0f, 1.0f,
+        x0, y0, 0.0f, 0.0f,
+        x1, y1, 1.0f, 1.0f,
+        x0, y1, 0.0f, 1.0f,
+    };
+    glUseProgram(h->program);
+    glUniform2f(h->uni_size, vp_w, vp_h);
+    glUniform4f(h->uni_color, r, g, b, a);
+    glUniform1i(h->uni_mode, mode);
+    glUniform1i(h->uni_tex, 0);
+    if (mode != 0) {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex);
+    }
+    if (scissor) {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(scx, (GLint)vp_h - (scy + sch), scw, sch);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, h->vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof verts, verts, GL_STREAM_DRAW);
+    glEnableVertexAttribArray(h->attr_pos);
+    glVertexAttribPointer(h->attr_pos, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void *)0);
+    glEnableVertexAttribArray(h->attr_uv);
+    glVertexAttribPointer(h->attr_uv, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (void *)(2 * sizeof(GLfloat)));
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisableVertexAttribArray(h->attr_pos);
+    glDisableVertexAttribArray(h->attr_uv);
+    if (scissor) glDisable(GL_SCISSOR_TEST);
+}
+
+static void draw_solid(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht, uint32_t argb) {
+    float a = (float)((argb >> 24) & 0xFFu) / 255.0f;
+    float r = (float)((argb >> 16) & 0xFFu) / 255.0f;
+    float g = (float)((argb >> 8) & 0xFFu) / 255.0f;
+    float b = (float)(argb & 0xFFu) / 255.0f;
+    draw_quad(h, (float)x, (float)y, (float)w, (float)ht, 0, 0, r, g, b, a, 0, 0, 0, 0, 0);
+}
+
+static GLuint buffer_texture(WmwlBuffer *b) {
+    if (b->pool == NULL || b->pool->data == NULL) return 0;
+    if (b->tex_valid) return b->tex;
+    /* The pool can be resized (even shrunk) after the buffer was created:
+     * re-check the range before reading through the offset. */
+    if (!shm_buffer_fits(b->pool->size, b->offset, b->stride, b->h)) return 0;
+    if (b->tex == 0) glGenTextures(1, &b->tex);
+    glBindTexture(GL_TEXTURE_2D, b->tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    /* The client's pixels start at the buffer's pool offset, not the pool
+     * base (foot keeps its content buffer at 128 MiB into a 512 MiB pool). */
+    const uint8_t *base = (const uint8_t *)b->pool->data + b->offset;
+    if ((size_t)b->stride == (size_t)b->w * 4u) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, b->w, b->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, base);
+    } else {
+        uint8_t *packed = malloc((size_t)b->w * (size_t)b->h * 4u);
+        if (packed == NULL) return 0;
+        for (int32_t row = 0; row < b->h; row++) {
+            memcpy(packed + (size_t)row * (size_t)b->w * 4u,
+                   base + (size_t)row * (size_t)b->stride,
+                   (size_t)b->w * 4u);
+        }
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, b->w, b->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, packed);
+        free(packed);
+    }
+    b->tex_valid = 1;
+    return b->tex;
+}
+
+static void draw_surface_quad(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y) {
+    if (s->buffer == NULL) return;
+    GLuint tex = buffer_texture(s->buffer);
+    if (tex == 0) return;
+    int scale = surface_scale(s);
+    int32_t w = s->bw / scale;
+    int32_t ht = s->bh / scale;
+    int xrgb = s->buffer->format == WL_SHM_FORMAT_XRGB8888;
+    int32_t dx = x, dy = y;
+    int32_t scx = x, scy = y, cw, ch;
+    if (s->role == WM_ROLE_SUBSURFACE) {
+        /* Subsurfaces have no WM-assigned rectangle: sw/sh are still the 1x1
+         * defaults from compositor_create_surface. Clip to their own buffer
+         * (foot's CSD titlebar is 1290x5 at y=-26). */
+        cw = w;
+        ch = ht;
+    } else {
+        /* Window geometry offsets the buffer so the window's top-left lands
+         * on the WM rect (foot's geometry starts 26 px above its content). */
+        dx -= surface_geo_x(s);
+        dy -= surface_geo_y(s);
+        /* Clip to the WM-assigned rectangle so uncooperative clients cannot
+         * draw outside their tile. */
+        cw = s->sw > 0 ? s->sw : w;
+        ch = s->sh > 0 ? s->sh : ht;
+        scx = s->sx;
+        scy = s->sy;
+    }
+    draw_quad(h, (float)dx, (float)dy, (float)w, (float)ht, tex, xrgb ? 2 : 1,
+              1.0f, 1.0f, 1.0f, 1.0f, 1, scx, scy, cw, ch);
+}
+
+void draw_surface_tree(WmwlHost *h, WmwlSurface *s) {
+    if (s->wm_mapped || s->layer_mapped || s->role == WM_ROLE_POPUP) {
+        if (s->border_w > 0 && s->wm_mapped) {
+            draw_solid(h, s->sx - s->border_w, s->sy - s->border_w,
+                       (s->sw > 0 ? s->sw : s->bw) + 2 * s->border_w,
+                       (s->sh > 0 ? s->sh : s->bh) + 2 * s->border_w, s->border_argb);
+        }
+        draw_surface_quad(h, s, s->sx, s->sy);
+        WmwlSurface *child;
+        wl_list_for_each(child, &s->subsurfaces, link_sub) {
+            draw_surface_quad(h, child, s->sx + child->sub_x, s->sy + child->sub_y);
+        }
+    }
+}
+
+/* Draw the whole scene (layer/toplevel/popup/border/bar quads) into whatever
+ * framebuffer is currently bound. No presentation: render() swaps the host
+ * window surface, and the test capture hook renders into an offscreen FBO. */
+static void render_scene(WmwlHost *h) {
+    glViewport(0, 0, h->width, h->height);
+    glClearColor(0.09f, 0.10f, 0.13f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    /* Session lock: only the lock surfaces are shown, one fullscreen quad per
+     * output; bars, toplevels and popups are hidden until unlock. */
+    if (h->session_lock != NULL && h->session_lock->active) {
+        WmwlLockSurface *ls;
+        wl_list_for_each(ls, &h->session_lock->surfaces, link) {
+            if (ls->surface == NULL || ls->surface->buffer == NULL || !ls->configured) continue;
+            draw_surface_quad(h, ls->surface, 0, 0);
+        }
+        return;
+    }
+
+    WmwlSurface *s;
+    for (int l = 0; l <= 1; l++) {
+        wl_list_for_each(s, &h->layers[l], link_layer) draw_surface_tree(h, s);
+    }
+    for (s = wl_container_of(h->stack.prev, s, link_stack); &s->link_stack != &h->stack; s = wl_container_of(s->link_stack.prev, s, link_stack)) {
+        draw_surface_tree(h, s);
+    }
+    wl_list_for_each(s, &h->popups, link_popup) draw_surface_tree(h, s);
+    for (int l = 2; l <= 3; l++) {
+        wl_list_for_each(s, &h->layers[l], link_layer) draw_surface_tree(h, s);
+    }
+
+    /* bar overlay: compositor-drawn, above everything */
+    for (int i = 0; i < h->bar_count; i++) {
+        WmwlBar *b = &h->bars[i];
+        if (b->pixels == NULL || b->w <= 0 || b->h <= 0) continue;
+        if (!b->tex_valid) {
+            if (b->tex == 0) glGenTextures(1, &b->tex);
+            glBindTexture(GL_TEXTURE_2D, b->tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, b->w, b->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, b->pixels);
+            b->tex_valid = 1;
+        }
+        draw_quad(h, (float)b->x, (float)b->y, (float)b->w, (float)b->h, b->tex, 1,
+                  1.0f, 1.0f, 1.0f, 1.0f, 0, 0, 0, 0, 0);
+    }
+}
+
+static void host_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
+    WmwlHost *h = data;
+    (void)time;
+    wl_callback_destroy(cb);
+    h->host_frame_pending = 0;
+}
+
+static const struct wl_callback_listener host_frame_listener = { host_frame_done };
+
+void render(WmwlHost *h) {
+    if (h->host_display == NULL) {
+        /* Headless: no pixels, but frame callbacks still complete so hosted
+         * clients do not stall in tests. */
+        WmwlSurface *s;
+        wl_list_for_each(s, &h->surfaces, link) surface_send_frame_done(s, now_ms());
+        h->dirty = 0;
+        return;
+    }
+    if (h->egl_surface == EGL_NO_SURFACE || !h->gl_ready) return;
+
+    uint64_t now = now_ns();
+    /* At most one frame in flight: the parent's frame callback paces us, so
+     * a burst of events coalesces into one present instead of a vsync wait
+     * per event. The swap itself is non-blocking (swap interval 0). */
+    if (h->host_frame_pending) {
+        if (now - h->host_frame_requested_ns < WM_HOST_FRAME_TIMEOUT_NS) return;
+        h->host_frame_pending = 0; /* callback lost: do not stall forever */
+    }
+    /* Rate limit even without callbacks: a skipped frame stays dirty and the
+     * next tick presents the latest state. */
+    if (h->last_present_ns != 0 && now - h->last_present_ns < WM_HOST_FRAME_NS / 2ull) return;
+
+    /* The callback must be requested before the swap commits the surface. */
+    if (h->host_surface != NULL) {
+        struct wl_callback *cb = wl_surface_frame(h->host_surface);
+        if (cb != NULL) {
+            wl_callback_add_listener(cb, &host_frame_listener, h);
+            h->host_frame_pending = 1;
+            h->host_frame_requested_ns = now;
+        }
+    }
+
+    render_scene(h);
+
+    eglSwapBuffers(h->egl_display, h->egl_surface);
+    h->last_present_ns = now;
+
+    WmwlSurface *s;
+    wl_list_for_each(s, &h->surfaces, link) surface_send_frame_done(s, now_ms());
+
+    WmwlBuffer *b;
+    wl_list_for_each(b, &h->buffers, link) {
+        if (b->busy && b->attached_to != NULL && b->attached_to->buffer == b) buffer_send_release(b);
+    }
+    h->dirty = 0;
+}
+int32_t wmwl_capture_rgba(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t ht,
+                         uint8_t *out, size_t len) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || out == NULL || w <= 0 || ht <= 0) return 0;
+    if (len < (size_t)w * 4u * (size_t)ht) return 0;
+    return capture_scene_rgba(h, x, y, w, ht, out) ? 1 : 0;
+}
+
+
+/* Pure mirror of the shm buffer bounds check (shm_buffer_fits above), so the
+ * native test can compare it with shm_buffer_fits in wayland.blood. */
+int32_t wmwl_test_shm_buffer_bounds(int32_t offset, int32_t stride, int32_t height,
+                                   int32_t pool_size) {
+    if (pool_size < 0) return 0;
+    return shm_buffer_fits((size_t)pool_size, offset, stride, height) ? 1 : 0;
+}
+/* Composite the scene into an offscreen RGBA framebuffer and copy it to `out`
+ * (top-down rows, 4 bytes per pixel, h->width * h->height pixels). Works in
+ * headless mode through gl_init_headless; returns 0 when GL is unavailable or
+ * the buffer is too small. */
+/* Render the scene into an offscreen RGBA framebuffer and copy the region
+ * (x, y, w, ht), top-down, into `out`. Works nested (EGL surface current) and
+ * headless (surfaceless EGL context created on demand). */
+int capture_scene_rgba(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out) {
+    if (h == NULL || out == NULL) return 0;
+    if (h->width <= 0 || h->height <= 0) return 0;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (w <= 0 || x + w > h->width) w = h->width - x;
+    if (ht <= 0 || y + ht > h->height) ht = h->height - y;
+    if (w <= 0 || ht <= 0) return 0;
+    if (!h->gl_ready && !gl_init_headless(h)) return 0;
+
+    GLuint tex = 0, fbo = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, h->width, h->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &tex);
+        return 0;
+    }
+
+    render_scene(h);
+
+    size_t full = (size_t)h->width * 4u * (size_t)h->height;
+    uint8_t *tmp = malloc(full);
+    if (tmp == NULL) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &tex);
+        return 0;
+    }
+    glReadPixels(0, 0, h->width, h->height, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+    /* GL rows are bottom-up; hand the caller a top-down image. */
+    for (int32_t row = 0; row < ht; row++) {
+        int32_t src = h->height - 1 - (y + row);
+        memcpy(out + (size_t)row * (size_t)w * 4u,
+               tmp + (size_t)src * (size_t)h->width * 4u + (size_t)x * 4u,
+               (size_t)w * 4u);
+    }
+    free(tmp);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+    return 1;
+}
+
