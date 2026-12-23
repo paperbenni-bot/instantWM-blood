@@ -155,6 +155,14 @@ pub struct WmwlPoint {
     pub y: i32,
 }
 
+@repr(C) @derive(Copy)
+pub struct WmwlRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
 /// Backend-supplied window snapshot. All strings are NUL-padded fixed fields.
 @repr(C) @derive(Copy)
 pub struct WmwlProps {
@@ -324,8 +332,391 @@ pub fn wmwl_props_to_window_props(raw: WmwlProps) -> WindowProps {
 }
 
 // ---------------------------------------------------------------------------
-// The extern service
+// xdg_positioner constraint solving (pure)
 // ---------------------------------------------------------------------------
+//
+// Port of the Rust original's popup placement (Smithay
+// `PositionerState::get_unconstrained_geometry`, used by
+// compositor/xdg_shell.rs::unconstrain_popup). The wire enums below are *not*
+// bitfields: xdg-shell defines them as an ordered enum (0..8).
+//
+// wayland_host.c implements the same solver for live protocol dispatch; the
+// native test `wayland positioner solver matches the host` cross-checks both
+// implementations over a grid of cases, so they cannot drift silently.
+
+pub const XDG_ANCHOR_NONE: u32 = 0
+pub const XDG_ANCHOR_TOP: u32 = 1
+pub const XDG_ANCHOR_BOTTOM: u32 = 2
+pub const XDG_ANCHOR_LEFT: u32 = 3
+pub const XDG_ANCHOR_RIGHT: u32 = 4
+pub const XDG_ANCHOR_TOP_LEFT: u32 = 5
+pub const XDG_ANCHOR_BOTTOM_LEFT: u32 = 6
+pub const XDG_ANCHOR_TOP_RIGHT: u32 = 7
+pub const XDG_ANCHOR_BOTTOM_RIGHT: u32 = 8
+
+pub const XDG_GRAVITY_NONE: u32 = 0
+pub const XDG_GRAVITY_TOP: u32 = 1
+pub const XDG_GRAVITY_BOTTOM: u32 = 2
+pub const XDG_GRAVITY_LEFT: u32 = 3
+pub const XDG_GRAVITY_RIGHT: u32 = 4
+pub const XDG_GRAVITY_TOP_LEFT: u32 = 5
+pub const XDG_GRAVITY_BOTTOM_LEFT: u32 = 6
+pub const XDG_GRAVITY_TOP_RIGHT: u32 = 7
+pub const XDG_GRAVITY_BOTTOM_RIGHT: u32 = 8
+
+pub const XDG_CONSTRAINT_NONE: u32 = 0
+pub const XDG_CONSTRAINT_SLIDE_X: u32 = 1
+pub const XDG_CONSTRAINT_SLIDE_Y: u32 = 2
+pub const XDG_CONSTRAINT_FLIP_X: u32 = 4
+pub const XDG_CONSTRAINT_FLIP_Y: u32 = 8
+pub const XDG_CONSTRAINT_RESIZE_X: u32 = 16
+pub const XDG_CONSTRAINT_RESIZE_Y: u32 = 32
+
+/// One xdg_positioner's state, in surface-local coordinates of the parent.
+@derive(Copy)
+pub struct XdgPositioner {
+    pub width: i32,
+    pub height: i32,
+    pub anchor_x: i32,
+    pub anchor_y: i32,
+    pub anchor_w: i32,
+    pub anchor_h: i32,
+    pub anchor: u32,
+    pub gravity: u32,
+    pub constraint: u32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+}
+
+pub fn XdgPositioner.new() -> XdgPositioner {
+    XdgPositioner {
+        width: 0i32, height: 0i32,
+        anchor_x: 0i32, anchor_y: 0i32, anchor_w: 0i32, anchor_h: 0i32,
+        anchor: XDG_ANCHOR_NONE, gravity: XDG_GRAVITY_NONE, constraint: XDG_CONSTRAINT_NONE,
+        offset_x: 0i32, offset_y: 0i32,
+    }
+}
+
+/// Whether a positioner is complete: non-zero size and anchor rectangle and
+/// known enum values. An incomplete positioner is an invalid_positioner error
+/// at get_popup time.
+pub fn XdgPositioner.valid(p: XdgPositioner) -> bool {
+    p.width > 0i32 && p.height > 0i32 && p.anchor_w > 0i32 && p.anchor_h > 0i32
+        && p.anchor <= XDG_ANCHOR_BOTTOM_RIGHT && p.gravity <= XDG_GRAVITY_BOTTOM_RIGHT
+        && (p.constraint & 0xFFFFFFC0u32) == 0u32
+}
+
+/// Does `anchor` (or `gravity`, same enum) include `edge`?
+pub fn xdg_has_edge(value: u32, edge: u32) -> bool {
+    match edge {
+        XDG_ANCHOR_TOP => value == XDG_ANCHOR_TOP || value == XDG_ANCHOR_TOP_LEFT || value == XDG_ANCHOR_TOP_RIGHT,
+        XDG_ANCHOR_BOTTOM => value == XDG_ANCHOR_BOTTOM || value == XDG_ANCHOR_BOTTOM_LEFT || value == XDG_ANCHOR_BOTTOM_RIGHT,
+        XDG_ANCHOR_LEFT => value == XDG_ANCHOR_LEFT || value == XDG_ANCHOR_TOP_LEFT || value == XDG_ANCHOR_BOTTOM_LEFT,
+        XDG_ANCHOR_RIGHT => value == XDG_ANCHOR_RIGHT || value == XDG_ANCHOR_TOP_RIGHT || value == XDG_ANCHOR_BOTTOM_RIGHT,
+        _ => false,
+    }
+}
+
+pub fn xdg_invert_x(value: u32) -> u32 {
+    match value {
+        XDG_ANCHOR_LEFT => XDG_ANCHOR_RIGHT,
+        XDG_ANCHOR_RIGHT => XDG_ANCHOR_LEFT,
+        XDG_ANCHOR_TOP_LEFT => XDG_ANCHOR_TOP_RIGHT,
+        XDG_ANCHOR_TOP_RIGHT => XDG_ANCHOR_TOP_LEFT,
+        XDG_ANCHOR_BOTTOM_LEFT => XDG_ANCHOR_BOTTOM_RIGHT,
+        XDG_ANCHOR_BOTTOM_RIGHT => XDG_ANCHOR_BOTTOM_LEFT,
+        _ => value,
+    }
+}
+
+pub fn xdg_invert_y(value: u32) -> u32 {
+    match value {
+        XDG_ANCHOR_TOP => XDG_ANCHOR_BOTTOM,
+        XDG_ANCHOR_BOTTOM => XDG_ANCHOR_TOP,
+        XDG_ANCHOR_TOP_LEFT => XDG_ANCHOR_BOTTOM_LEFT,
+        XDG_ANCHOR_BOTTOM_LEFT => XDG_ANCHOR_TOP_LEFT,
+        XDG_ANCHOR_TOP_RIGHT => XDG_ANCHOR_BOTTOM_RIGHT,
+        XDG_ANCHOR_BOTTOM_RIGHT => XDG_ANCHOR_TOP_RIGHT,
+        _ => value,
+    }
+}
+
+/// Popup rectangle for a positioner, before constraint adjustment: the anchor
+/// point on the anchor rectangle shifted by gravity, plus the offset.
+pub fn xdg_positioner_geometry(p: XdgPositioner) -> Rect {
+    let ax = if xdg_has_edge(p.anchor, XDG_ANCHOR_LEFT) { p.anchor_x }
+        else if xdg_has_edge(p.anchor, XDG_ANCHOR_RIGHT) { p.anchor_x + p.anchor_w }
+        else { p.anchor_x + p.anchor_w / 2 }
+    let ay = if xdg_has_edge(p.anchor, XDG_ANCHOR_TOP) { p.anchor_y }
+        else if xdg_has_edge(p.anchor, XDG_ANCHOR_BOTTOM) { p.anchor_y + p.anchor_h }
+        else { p.anchor_y + p.anchor_h / 2 }
+    let geo = Rect { x: p.offset_x + ax, y: p.offset_y + ay, w: p.width, h: p.height }
+    if xdg_has_edge(p.gravity, XDG_ANCHOR_TOP) { geo.y = geo.y - geo.h }
+    else if !xdg_has_edge(p.gravity, XDG_ANCHOR_BOTTOM) { geo.y = geo.y - geo.h / 2 }
+    if xdg_has_edge(p.gravity, XDG_ANCHOR_LEFT) { geo.x = geo.x - geo.w }
+    else if !xdg_has_edge(p.gravity, XDG_ANCHOR_RIGHT) { geo.x = geo.x - geo.w / 2 }
+    geo
+}
+
+/// (left, right, top, bottom) overflow of `popup` outside `target`; positive
+/// means the popup sticks out on that side.
+pub fn xdg_popup_offsets(target: Rect, popup: Rect) -> (i32, i32, i32, i32) {
+    (target.x - popup.x,
+     (popup.x + popup.w) - (target.x + target.w),
+     target.y - popup.y,
+     (popup.y + popup.h) - (target.y + target.h))
+}
+
+/// Positioner geometry constrained to `target` (the usable area in the same
+/// parent-relative coordinate space): flip, then slide, then resize, each
+/// adjustment only when it is requested and the popup is constrained.
+pub fn xdg_positioner_solve(p: XdgPositioner, target: Rect) -> Rect {
+    let cur = p
+    let geo = xdg_positioner_geometry(cur)
+    let offsets = xdg_popup_offsets(target, geo)
+    let off_l = offsets.0
+    let off_r = offsets.1
+    let off_t = offsets.2
+    let off_b = offsets.3
+
+    // Flip horizontally, keeping it only when it removes the constraint.
+    if (off_l > 0i32 || off_r > 0i32) && (cur.constraint & XDG_CONSTRAINT_FLIP_X) != 0u32 {
+        let flipped = cur
+        flipped.anchor = xdg_invert_x(cur.anchor)
+        flipped.gravity = xdg_invert_x(cur.gravity)
+        let new_geo = xdg_positioner_geometry(flipped)
+        let (nl, nr, _, _) = xdg_popup_offsets(target, new_geo)
+        if nl <= 0i32 && nr <= 0i32 {
+            cur = flipped
+            geo = new_geo
+            off_l = 0i32
+            off_r = 0i32
+        }
+    }
+
+    // Flip vertically.
+    if (off_t > 0i32 || off_b > 0i32) && (cur.constraint & XDG_CONSTRAINT_FLIP_Y) != 0u32 {
+        let flipped = cur
+        flipped.anchor = xdg_invert_y(cur.anchor)
+        flipped.gravity = xdg_invert_y(cur.gravity)
+        let new_geo = xdg_positioner_geometry(flipped)
+        let (_, _, nt, nb) = xdg_popup_offsets(target, new_geo)
+        if nt <= 0i32 && nb <= 0i32 {
+            cur = flipped
+            geo = new_geo
+            off_t = 0i32
+            off_b = 0i32
+        }
+    }
+
+    // Slide horizontally.
+    if (off_l > 0i32 || off_r > 0i32) && (cur.constraint & XDG_CONSTRAINT_SLIDE_X) != 0u32 {
+        if off_l > 0i32 { geo.x = geo.x + off_l }
+        else if off_r > 0i32 { geo.x = geo.x - std.num.min(off_r, -off_l) }
+        let (nl, nr, _, _) = xdg_popup_offsets(target, geo)
+        off_l = nl
+        off_r = nr
+    }
+
+    // Slide vertically.
+    if (off_t > 0i32 || off_b > 0i32) && (cur.constraint & XDG_CONSTRAINT_SLIDE_Y) != 0u32 {
+        if off_t > 0i32 { geo.y = geo.y + off_t }
+        else if off_b > 0i32 { geo.y = geo.y - std.num.min(off_b, -off_t) }
+        let (_, _, nt, nb) = xdg_popup_offsets(target, geo)
+        off_t = nt
+        off_b = nb
+    }
+
+    // Resize horizontally by clamping the overflowing edges.
+    if (cur.constraint & XDG_CONSTRAINT_RESIZE_X) != 0u32 {
+        if off_l > 0i32 && off_l < geo.w { geo.x = geo.x + off_l; geo.w = geo.w - off_l }
+        if off_r > 0i32 && off_r < geo.w { geo.w = geo.w - off_r }
+    }
+
+    // Resize vertically.
+    if (cur.constraint & XDG_CONSTRAINT_RESIZE_Y) != 0u32 {
+        if off_t > 0i32 && off_t < geo.h { geo.y = geo.y + off_t; geo.h = geo.h - off_t }
+        if off_b > 0i32 && off_b < geo.h { geo.h = geo.h - off_b }
+    }
+
+    geo
+}
+
+// ---------------------------------------------------------------------------
+// Layer-shell exclusive zones (pure)
+// ---------------------------------------------------------------------------
+//
+// wayland_host.c tracks live layer surfaces and exposes their reservations;
+// the work area itself is computed here so the policy is testable on the VM
+// engine. Semantics follow wlroots' arrange_layers: for each surface with an
+// exclusive zone, the first anchored edge in top, bottom, left, right order
+// reserves space (a surface anchored to opposite edges does not reserve).
+
+pub const WM_EDGE_TOP: u32 = 1
+pub const WM_EDGE_BOTTOM: u32 = 2
+pub const WM_EDGE_LEFT: u32 = 4
+pub const WM_EDGE_RIGHT: u32 = 8
+
+/// One layer surface's reservation: the edge it reserves on and how many
+/// logical pixels. `exclusive_zone == -1` is already resolved to the surface
+/// size by the host.
+@repr(C) @derive(Copy)
+pub struct WmwlReserve {
+    pub edge: u32,
+    pub amount: i32,
+}
+
+pub fn WmwlReserve.zero() -> WmwlReserve { WmwlReserve { edge: 0u32, amount: 0i32 } }
+
+/// The edge a layer surface reserves on from its anchor bits: top, then
+/// bottom, then left, then right; 0 when it cannot reserve.
+pub fn layer_reserve_edge(anchor: u32) -> u32 {
+    if anchor & WM_EDGE_TOP != 0u32 { return WM_EDGE_TOP }
+    if anchor & WM_EDGE_BOTTOM != 0u32 { return WM_EDGE_BOTTOM }
+    if anchor & WM_EDGE_LEFT != 0u32 { return WM_EDGE_LEFT }
+    if anchor & WM_EDGE_RIGHT != 0u32 { return WM_EDGE_RIGHT }
+    0u32
+}
+
+/// Apply a sequence of reservations to an output rectangle. The result never
+/// collapses below 1x1.
+pub fn layer_work_area(rect: Rect, reserves: [WmwlReserve], count: u64) -> Rect {
+    let out = rect
+    let i: u64 = 0
+    while i < count && i < reserves.len() {
+        let r = reserves[i]
+        let amount = if r.amount > 0i32 { r.amount } else { 0i32 }
+        if r.edge == WM_EDGE_TOP { out.y = out.y + amount; out.h = out.h - amount }
+        else if r.edge == WM_EDGE_BOTTOM { out.h = out.h - amount }
+        else if r.edge == WM_EDGE_LEFT { out.x = out.x + amount; out.w = out.w - amount }
+        else if r.edge == WM_EDGE_RIGHT { out.w = out.w - amount }
+        i += 1
+    }
+    if out.w < 1i32 { out.w = 1i32 }
+    if out.h < 1i32 { out.h = 1i32 }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Idle inhibit / idle notify (pure decision)
+// ---------------------------------------------------------------------------
+//
+// The host owns the timers and protocol objects; this is the decision they
+// apply, kept pure for tests (and for the WM's own idle policy later).
+
+pub const IDLE_ACTION_NONE: u32 = 0
+pub const IDLE_ACTION_NOTIFY: u32 = 1
+pub const IDLE_ACTION_RESUME: u32 = 2
+
+/// What an idle notification should do right now. While inhibited nothing is
+/// sent (the Rust original mirrors inhibitors into the notifier and stops its
+/// timers); activity always resumes an idled notification.
+pub fn idle_step(now_ms: u64, last_activity_ms: u64, timeout_ms: u64, inhibited: bool, idled: bool) -> u32 {
+    if inhibited { return IDLE_ACTION_NONE }
+    let elapsed = if now_ms > last_activity_ms { now_ms - last_activity_ms } else { 0u64 }
+    if elapsed >= timeout_ms {
+        if idled { IDLE_ACTION_NONE } else { IDLE_ACTION_NOTIFY }
+    } else {
+        if idled { IDLE_ACTION_RESUME } else { IDLE_ACTION_NONE }
+    }
+}
+
+/// Milliseconds until the notification would fire (0 when already due).
+pub fn idle_remaining(now_ms: u64, last_activity_ms: u64, timeout_ms: u64) -> u64 {
+    let elapsed = if now_ms > last_activity_ms { now_ms - last_activity_ms } else { 0u64 }
+    if elapsed >= timeout_ms { 0u64 } else { timeout_ms - elapsed }
+}
+
+// ---------------------------------------------------------------------------
+// Session lock focus policy (pure)
+// ---------------------------------------------------------------------------
+//
+// While a session lock is active, only a lock surface may hold keyboard
+// focus: the locked client owns the session keyboard, and with no lock
+// surface yet the seat must focus no client at all rather than leak keys into
+// the locked session (the Rust original's `locked_keyboard_focus`).
+
+/// The surface the keyboard may focus: the requested surface when unlocked,
+/// the current lock surface (if any) while locked, else none.
+pub fn lock_keyboard_target(locked: bool, lock_surface: u32, requested: u32) -> u32 {
+    if locked { lock_surface } else { requested }
+}
+
+/// Whether a focus request may reach the seat at all. A lock client's request
+/// is only valid for its own lock surface.
+pub fn lock_focus_allowed(locked: bool, lock_surface: u32, requested: u32) -> bool {
+    if !locked { return true }
+    lock_surface != 0u32 && requested == lock_surface
+}
+
+// ---------------------------------------------------------------------------
+// Capture buffer layout (pure)
+// ---------------------------------------------------------------------------
+
+/// Byte stride of a wl_shm RGBA/ARGB capture buffer (4 bytes per pixel).
+pub fn capture_stride(width: i32) -> i32 { width * 4i32 }
+
+/// Offset of a destination row in a top-down shm buffer. GL rows are
+/// bottom-up, so `gl_row` is flipped when `y_invert` is requested (the
+/// wlr-screencopy Y_INVERT flag means the opposite: the client wants
+/// top-down, which is what we produce, so the flag is only reported, never
+/// needed).
+pub fn capture_row_offset(gl_row: i32, height: i32, stride: i32, y_invert: bool) -> u64 {
+    let row = if y_invert { gl_row } else { height - 1i32 - gl_row }
+    if row < 0i32 || row >= height { return 0u64 }
+    (row.to_i64() * stride.to_i64()).to_u64()
+}
+
+/// Pack one RGBA quad (as GL reads it) into a little-endian ARGB8888 word
+/// (0xAARRGGBB), the wl_shm format wlr-screencopy clients expect.
+pub fn capture_argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    (a.to_u32() << 24) | (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Output scale (pure)
+// ---------------------------------------------------------------------------
+
+/// Clamp a scale factor to the protocol's valid range (>= 1).
+pub fn wl_scale_clamp(scale: i32) -> i32 { if scale < 1i32 { 1i32 } else { scale } }
+
+/// Logical surface coordinate -> buffer coordinate.
+pub fn wl_scale_len(v: i32, scale: i32) -> i32 { v * wl_scale_clamp(scale) }
+
+/// Buffer coordinate -> logical surface coordinate (rounds down, like the
+/// compositor's surface extents).
+pub fn wl_unscale_len(v: i32, scale: i32) -> i32 { v / wl_scale_clamp(scale) }
+
+pub fn wl_scale_rect(r: Rect, scale: i32) -> Rect {
+    Rect { x: wl_scale_len(r.x, scale), y: wl_scale_len(r.y, scale),
+           w: wl_scale_len(r.w, scale), h: wl_scale_len(r.h, scale) }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard MIME matching (pure)
+// ---------------------------------------------------------------------------
+
+/// Whether an offered MIME type satisfies a requested one: exact match, or
+/// the same media type with the offered parameters (text/plain offered,
+/// text/plain;charset=utf-8 requested). `*` never matches: the offer list is
+/// what the source can actually produce.
+pub fn mime_matches(offered: str, requested: str) -> bool {
+    if offered == requested { return true }
+    let of = offered.split(";")
+    let rf = requested.split(";")
+    if of.is_empty() || rf.is_empty() { return false }
+    of[0] == rf[0]
+}
+
+/// The first offered MIME that satisfies `requested`, if any.
+pub fn mime_pick(offered: Vec<str>, requested: str) -> Option<str> {
+    for m in offered.view_of() {
+        if mime_matches(m.clone(), requested.clone()) { return Option<str>.Some(m.clone()) }
+    }
+    Option<str>.None
+}
+
+
 
 pub extern service WlHost {
     // Lifecycle. open returns 0 when no parent compositor is reachable;
@@ -378,6 +769,33 @@ pub extern service WlHost {
     fn font_height(handle: u64, role: u32) -> i32 = "wmwl_font_height"
     fn font_ascent(handle: u64, role: u32) -> i32 = "wmwl_font_ascent"
 
+    // Clipboard / selection, WM side. Clients use wl_data_device_manager and
+    // wp_primary_selection; these expose the selection to the WM (IPC later).
+    /// Who owns the selection: 0 none, 1 a client source, 2 the WM.
+    fn selection_owner(handle: u64, primary: i32) -> u32 = "wmwl_selection_owner"
+    /// MIME types offered by the current selection as NUL-separated text;
+    /// returns the number of bytes written.
+    fn selection_mimes(handle: u64, primary: i32, mut out: [u8]) -> i32 = "wmwl_selection_mimes"
+    /// Read the selection for `mime` into `out`, pumping the client that
+    /// serves the transfer; returns bytes read or -1.
+    fn selection_read(handle: u64, primary: i32, mime: [u8], mut out: [u8]) -> i32 = "wmwl_selection_read"
+    /// Offer `data` as the selection: the WM becomes the source.
+    fn selection_write(handle: u64, primary: i32, mime: [u8], data: [u8]) -> i32 = "wmwl_selection_write"
+
+    // Compositor state the WM can query.
+    /// Layer-shell reservations currently active, in stacking order; feed
+    /// them to `layer_work_area` for the usable rectangle.
+    fn exclusive_reserves(handle: u64, mut out: [WmwlReserve]) -> u32 = "wmwl_exclusive_reserves"
+    /// Output scale advertised to clients (>= 1).
+    fn output_scale(handle: u64) -> i32 = "wmwl_output_scale"
+    /// 1 while a session lock client holds the session.
+    fn session_locked(handle: u64) -> i32 = "wmwl_session_locked"
+    /// 1 while any idle inhibitor is active.
+    fn idle_inhibited(handle: u64) -> i32 = "wmwl_idle_inhibited"
+    /// Composite the scene, or the given region of it, into top-down RGBA
+    /// (width*height*4 bytes). This is the WM's screenshot path.
+    fn capture_rgba(handle: u64, x: i32, y: i32, w: i32, h: i32, mut out: [u8]) -> i32 = "wmwl_capture_rgba"
+
     // Test hooks: drive input and a client roundtrip without a parent
     // compositor (headless mode).
     fn selftest(handle: u64) -> i32 = "wmwl_selftest"
@@ -393,6 +811,35 @@ pub extern service WlHost {
     /// bytes) and return 1, or 0 when GL is unavailable. Headless-safe: it
     /// creates a surfaceless EGL context when the host has no parent window.
     fn test_capture(handle: u64, mut out: [u8]) -> i32 = "wmwl_test_capture"
+    // Per-feature protocol roundtrips driven by real in-process clients.
+    /// Two clients exchange a clipboard selection through the server.
+    fn test_clipboard(handle: u64) -> i32 = "wmwl_test_clipboard"
+    /// Pure C positioner solver (no host needed); compared against
+    /// xdg_positioner_solve in the native test.
+    fn test_positioner_solve(width: i32, height: i32,
+                             ax: i32, ay: i32, aw: i32, ah: i32,
+                             anchor: u32, gravity: u32, constraint: u32,
+                             ox: i32, oy: i32,
+                             tx: i32, ty: i32, tw: i32, th: i32,
+                             mut out: WmwlRect) -> i32 = "wmwl_test_positioner_solve"
+    /// Popup placement through a real client: the solved geometry the popup
+    /// was configured with.
+    fn test_popup_placement(handle: u64, mut out: WmwlRect) -> i32 = "wmwl_test_popup_placement"
+    /// A client maps top/bottom exclusive layer surfaces; returns the work
+    /// area as the host-derived reservations produce it.
+    fn test_layer_zone(handle: u64) -> i32 = "wmwl_test_layer_zone"
+    /// Idle inhibitor + idle notification lifecycle (needs a short real wait).
+    fn test_idle_cycle(handle: u64) -> i32 = "wmwl_test_idle_cycle"
+    /// Session lock: lock, lock surface configure, focus lockdown, unlock.
+    fn test_session_lock(handle: u64) -> i32 = "wmwl_test_session_lock"
+    /// wlr-screencopy capture into a client shm buffer, with pixel checks.
+    fn test_screencopy(handle: u64) -> i32 = "wmwl_test_screencopy"
+    /// The parent-compositor environment for spawned clients: WAYLAND_DISPLAY
+    /// is this host's socket and DISPLAY is cleared while the host is open.
+    fn test_child_env(handle: u64) -> i32 = "wmwl_test_child_env"
+    /// Run weston-simple-shm from this process's environment and check that it
+    /// maps in *our* display (nested only; -1 when not nested).
+    fn test_spawn_client(handle: u64) -> i32 = "wmwl_test_spawn_client"
 
     // --- DRM/KMS session host (wayland_drm.blood; C at the end of wayland_host.c) ---
     /// Open the bare-metal session: $SEAT seat -> udev DRM device -> KMS/GBM/

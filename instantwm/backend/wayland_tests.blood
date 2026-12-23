@@ -270,6 +270,252 @@ test "wayland paint packing" {
 }
 
 // ---------------------------------------------------------------------------
+// xdg_positioner constraint solving
+// ---------------------------------------------------------------------------
+
+fn positioner(width: i32, height: i32, ax: i32, ay: i32, aw: i32, ah: i32,
+              anchor: u32, gravity: u32, constraint: u32, ox: i32, oy: i32) -> XdgPositioner {
+    let p = XdgPositioner.new()
+    p.width = width
+    p.height = height
+    p.anchor_x = ax
+    p.anchor_y = ay
+    p.anchor_w = aw
+    p.anchor_h = ah
+    p.anchor = anchor
+    p.gravity = gravity
+    p.constraint = constraint
+    p.offset_x = ox
+    p.offset_y = oy
+    p
+}
+
+test "wayland positioner validity" {
+    let p = XdgPositioner.new()
+    assert !XdgPositioner.valid(p) // nothing set
+    p.width = 10i32
+    p.height = 10i32
+    assert !XdgPositioner.valid(p) // anchor rect still empty
+    p.anchor_w = 4i32
+    p.anchor_h = 4i32
+    assert XdgPositioner.valid(p)
+    p.width = 0i32
+    assert !XdgPositioner.valid(p)
+    p.width = 10i32
+    p.anchor = 9u32 // not in the anchor enum
+    assert !XdgPositioner.valid(p)
+    p.anchor = XDG_ANCHOR_TOP_LEFT
+    p.constraint = 0x80u32 // unknown adjustment bit
+    assert !XdgPositioner.valid(p)
+}
+
+test "wayland positioner geometry follows anchor and gravity" {
+    // No anchor/gravity: centered on the anchor rect's center.
+    let p = positioner(100, 80, 10, 20, 40, 20, XDG_ANCHOR_NONE, XDG_GRAVITY_NONE, 0u32, 0, 0)
+    let g = xdg_positioner_geometry(p)
+    assert g == Rect { x: -20i32, y: -10i32, w: 100i32, h: 80i32 }
+    // Bottom-right anchor with bottom-right gravity: below/right of the corner.
+    p.anchor = XDG_ANCHOR_BOTTOM_RIGHT
+    p.gravity = XDG_GRAVITY_BOTTOM_RIGHT
+    p.offset_x = 5i32
+    p.offset_y = 7i32
+    let g2 = xdg_positioner_geometry(p)
+    assert g2 == Rect { x: 55i32, y: 47i32, w: 100i32, h: 80i32 }
+    // Top-left anchor and gravity: above/left of the corner.
+    p.anchor = XDG_ANCHOR_TOP_LEFT
+    p.gravity = XDG_GRAVITY_TOP_LEFT
+    p.offset_x = 0i32
+    p.offset_y = 0i32
+    let g3 = xdg_positioner_geometry(p)
+    assert g3 == Rect { x: -90i32, y: -60i32, w: 100i32, h: 80i32 }
+}
+
+test "wayland positioner flips when constrained" {
+    // Parent at (400,300) on a 640x480 output: the target in parent coordinates
+    // is (-400, -300, 640, 480). The popup at the parent's bottom-right would
+    // overflow, so flip_x and flip_y mirror it to (80, 12).
+    let p = positioner(100, 80, 180, 92, 20, 10, XDG_ANCHOR_BOTTOM_RIGHT,
+                       XDG_GRAVITY_BOTTOM_RIGHT,
+                       XDG_CONSTRAINT_FLIP_X | XDG_CONSTRAINT_FLIP_Y, 0, 0)
+    let target = Rect { x: -400i32, y: -300i32, w: 640i32, h: 480i32 }
+    let g = xdg_positioner_solve(p, target)
+    assert g == Rect { x: 80i32, y: 12i32, w: 100i32, h: 80i32 }
+    // Without flip bits the popup stays where the client asked.
+    p.constraint = XDG_CONSTRAINT_NONE
+    let g2 = xdg_positioner_solve(p, target)
+    assert g2 == Rect { x: 200i32, y: 102i32, w: 100i32, h: 80i32 }
+}
+
+test "wayland positioner slides and resizes" {
+    let p = positioner(100, 80, -50, -60, 10, 10, XDG_ANCHOR_TOP_LEFT,
+                       XDG_GRAVITY_TOP_LEFT, XDG_CONSTRAINT_SLIDE_X | XDG_CONSTRAINT_SLIDE_Y, 0, 0)
+    let target = Rect { x: 0i32, y: 0i32, w: 100i32, h: 100i32 }
+    let g = xdg_positioner_solve(p, target)
+    // -150,-140 slid into the target.
+    assert g == Rect { x: 0i32, y: 0i32, w: 100i32, h: 80i32 }
+    // Resize: a 200-wide popup anchored at x=50 overflows the left edge by
+    // 150, which is < its width, so it is clamped to x=0, w=50.
+    let q = positioner(200, 80, 50, 30, 10, 10, XDG_ANCHOR_TOP_LEFT,
+                       XDG_GRAVITY_TOP_LEFT, XDG_CONSTRAINT_RESIZE_X | XDG_CONSTRAINT_RESIZE_Y, 0, 0)
+    let g2 = xdg_positioner_solve(q, target)
+    assert g2 == Rect { x: 0i32, y: 0i32, w: 50i32, h: 30i32 }
+    // A popup larger than the target and anchored off-screen keeps its origin
+    // when the overflow exceeds its size (no zero-sized geometry).
+    let r = positioner(50, 50, -500, -500, 10, 10, XDG_ANCHOR_TOP_LEFT,
+                       XDG_GRAVITY_TOP_LEFT, XDG_CONSTRAINT_RESIZE_X, 0, 0)
+    let g3 = xdg_positioner_solve(r, target)
+    assert g3.w == 50i32
+}
+
+// ---------------------------------------------------------------------------
+// Layer-shell exclusive zones
+// ---------------------------------------------------------------------------
+
+fn reserve(edge: u32, amount: i32) -> WmwlReserve {
+    WmwlReserve { edge, amount }
+}
+
+test "wayland layer reserve edges follow wlroots priority" {
+    assert layer_reserve_edge(0u32) == 0u32
+    assert layer_reserve_edge(WM_EDGE_TOP) == WM_EDGE_TOP
+    assert layer_reserve_edge(WM_EDGE_BOTTOM) == WM_EDGE_BOTTOM
+    assert layer_reserve_edge(WM_EDGE_LEFT) == WM_EDGE_LEFT
+    assert layer_reserve_edge(WM_EDGE_RIGHT) == WM_EDGE_RIGHT
+    // Top wins over bottom, left over right, when both are anchored.
+    assert layer_reserve_edge(WM_EDGE_TOP | WM_EDGE_BOTTOM) == WM_EDGE_TOP
+    assert layer_reserve_edge(WM_EDGE_LEFT | WM_EDGE_RIGHT) == WM_EDGE_LEFT
+    assert layer_reserve_edge(WM_EDGE_BOTTOM | WM_EDGE_RIGHT) == WM_EDGE_BOTTOM
+}
+
+test "wayland layer work area reserves anchored edges" {
+    let full = Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 }
+    let top: [WmwlReserve; 1] = [reserve(WM_EDGE_TOP, 30)]
+    assert layer_work_area(full, top, 0u64) == full
+    assert layer_work_area(full, top, 1u64) == Rect { x: 0i32, y: 30i32, w: 1920i32, h: 1050i32 }
+    let tb: [WmwlReserve; 2] = [reserve(WM_EDGE_TOP, 30), reserve(WM_EDGE_BOTTOM, 40)]
+    assert layer_work_area(full, tb, 2u64) == Rect { x: 0i32, y: 30i32, w: 1920i32, h: 1010i32 }
+    let lr: [WmwlReserve; 2] = [reserve(WM_EDGE_LEFT, 100), reserve(WM_EDGE_RIGHT, 50)]
+    assert layer_work_area(full, lr, 2u64) == Rect { x: 100i32, y: 0i32, w: 1770i32, h: 1080i32 }
+    // Reservations compose in order.
+    let seq: [WmwlReserve; 2] = [reserve(WM_EDGE_TOP, 20), reserve(WM_EDGE_LEFT, 10)]
+    assert layer_work_area(full, seq, 2u64) == Rect { x: 10i32, y: 20i32, w: 1910i32, h: 1060i32 }
+    // Over-reserving clamps to a positive area, never a negative size.
+    let huge: [WmwlReserve; 2] = [reserve(WM_EDGE_BOTTOM, 5000), reserve(WM_EDGE_TOP, 5000)]
+    let clamped = layer_work_area(full, huge, 2u64)
+    assert clamped.w == 1920i32
+    assert clamped.h == 1i32
+    // No reservation when there are no surfaces, even with a filled array.
+    assert layer_work_area(full, top, 0u64) == full
+}
+
+// ---------------------------------------------------------------------------
+// Idle inhibit / idle notify
+// ---------------------------------------------------------------------------
+
+test "wayland idle decision" {
+    // Due and not yet notified.
+    assert idle_step(100u64, 0u64, 50u64, false, false) == IDLE_ACTION_NOTIFY
+    // Not due.
+    assert idle_step(40u64, 0u64, 50u64, false, false) == IDLE_ACTION_NONE
+    // Already notified: no duplicate event.
+    assert idle_step(100u64, 0u64, 50u64, false, true) == IDLE_ACTION_NONE
+    // Activity after idling resumes.
+    assert idle_step(100u64, 90u64, 50u64, false, true) == IDLE_ACTION_RESUME
+    // Inhibited: nothing at all.
+    assert idle_step(100u64, 0u64, 50u64, true, false) == IDLE_ACTION_NONE
+    assert idle_step(100u64, 0u64, 50u64, true, true) == IDLE_ACTION_NONE
+    // Clock going backwards is treated as no elapsed time.
+    assert idle_step(10u64, 100u64, 50u64, false, false) == IDLE_ACTION_NONE
+}
+
+test "wayland idle remaining" {
+    assert idle_remaining(0u64, 0u64, 50u64) == 50u64
+    assert idle_remaining(20u64, 0u64, 50u64) == 30u64
+    assert idle_remaining(80u64, 0u64, 50u64) == 0u64
+    assert idle_remaining(10u64, 100u64, 50u64) == 50u64
+}
+
+// ---------------------------------------------------------------------------
+// Session lock focus rules
+// ---------------------------------------------------------------------------
+
+test "wayland lock focus rules" {
+    // Unlocked: the request wins.
+    assert lock_keyboard_target(false, 0u32, 7u32) == 7u32
+    assert lock_keyboard_target(false, 3u32, 7u32) == 7u32
+    // Locked with a lock surface: only it can hold the keyboard.
+    assert lock_keyboard_target(true, 3u32, 7u32) == 3u32
+    assert lock_keyboard_target(true, 3u32, 3u32) == 3u32
+    // Locked without one: no focus at all (keys must not leak).
+    assert lock_keyboard_target(true, 0u32, 7u32) == 0u32
+    // Permission: everything while unlocked, only the lock surface while locked.
+    assert lock_focus_allowed(false, 0u32, 7u32)
+    assert !lock_focus_allowed(true, 0u32, 7u32)
+    assert !lock_focus_allowed(true, 3u32, 7u32)
+    assert lock_focus_allowed(true, 3u32, 3u32)
+}
+
+// ---------------------------------------------------------------------------
+// Capture buffer layout
+// ---------------------------------------------------------------------------
+
+test "wayland capture layout" {
+    assert capture_stride(100i32) == 400i32
+    // GL row 0 is the bottom scanline; a top-down buffer puts it last.
+    assert capture_row_offset(0i32, 10i32, 400i32, false) == 3600u64
+    assert capture_row_offset(9i32, 10i32, 400i32, false) == 0u64
+    // A y-inverted request keeps GL order.
+    assert capture_row_offset(0i32, 10i32, 400i32, true) == 0u64
+    assert capture_row_offset(9i32, 10i32, 400i32, true) == 3600u64
+    // Out of range rows clamp to the first byte instead of indexing out.
+    assert capture_row_offset(-1i32, 10i32, 400i32, false) == 0u64
+    assert capture_row_offset(10i32, 10i32, 400i32, false) == 0u64
+    // RGBA quad -> little-endian ARGB8888 word.
+    assert capture_argb(0xFFu8, 0u8, 0u8, 0xFFu8) == 0xFFFF0000u32
+    assert capture_argb(0u8, 0x10u8, 0x20u8, 0x30u8) == 0x30001020u32
+}
+
+// ---------------------------------------------------------------------------
+// Output scale
+// ---------------------------------------------------------------------------
+
+test "wayland scale conversions" {
+    assert wl_scale_clamp(0i32) == 1i32
+    assert wl_scale_clamp(-3i32) == 1i32
+    assert wl_scale_clamp(2i32) == 2i32
+    assert wl_scale_len(10i32, 2i32) == 20i32
+    assert wl_scale_len(10i32, 0i32) == 10i32 // clamped to 1
+    assert wl_unscale_len(21i32, 2i32) == 10i32
+    assert wl_unscale_len(21i32, 0i32) == 21i32
+    let r = wl_scale_rect(Rect { x: 1i32, y: 2i32, w: 10i32, h: 20i32 }, 2i32)
+    assert r == Rect { x: 2i32, y: 4i32, w: 20i32, h: 40i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard MIME matching
+// ---------------------------------------------------------------------------
+
+test "wayland mime matching" {
+    assert mime_matches("text/plain", "text/plain")
+    // Parameters on either side fall back to the media type.
+    assert mime_matches("text/plain;charset=utf-8", "text/plain")
+    assert mime_matches("text/plain", "text/plain;charset=utf-8")
+    assert mime_matches("text/plain;charset=utf-8", "text/plain;charset=iso-8859-1")
+    assert !mime_matches("text/html", "text/plain")
+    assert !mime_matches("image/png", "text/plain")
+    assert !mime_matches("*", "text/plain")
+    let offered: Vec<str> = ["image/png", "text/plain;charset=utf-8", "UTF8_STRING"]
+    match mime_pick(offered, "text/plain") {
+        .Some(m) => assert m == "text/plain;charset=utf-8",
+        .None => assert false,
+    }
+    match mime_pick(offered, "application/json") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Native integration tests (refused by the VM engine)
 // ---------------------------------------------------------------------------
 
@@ -491,6 +737,188 @@ test "wayland nested host roundtrip" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Native protocol tests for the ported server features
+// ---------------------------------------------------------------------------
+
+test "wayland positioner solver matches the host" {
+    // The live protocol path solves in C; the WM-side helpers solve in Blood.
+    // Compare both implementations over a grid so they cannot drift.
+    provide { WlHost } {
+        let anchors: [u32; 9] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32]
+        let gravities: [u32; 9] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32]
+        let constraints: [u32; 4] = [0u32, 3u32, 12u32, 63u32]
+        let targets: [Rect; 2] = [
+            Rect { x: 0i32, y: 0i32, w: 100i32, h: 100i32 },
+            Rect { x: -400i32, y: -300i32, w: 640i32, h: 480i32 },
+        ]
+        let checked: u64 = 0
+        for anchor in anchors {
+            for gravity in gravities {
+                for constraint in constraints {
+                    for target in targets {
+                        let p = positioner(100, 80, 180, 92, 20, 10, anchor, gravity, constraint, 5, -7)
+                        let ours = xdg_positioner_solve(p, target)
+                        let host = WmwlRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+                        assert WlHost.test_positioner_solve(
+                            100i32, 80i32, 180i32, 92i32, 20i32, 10i32,
+                            anchor, gravity, constraint, 5i32, -7i32,
+                            target.x, target.y, target.w, target.h, mut host) == 1i32
+                        assert host.x == ours.x && host.y == ours.y
+                        assert host.w == ours.w && host.h == ours.h
+                        checked += 1
+                    }
+                }
+            }
+        }
+        assert checked == 648u64
+    }
+}
+
+test "wayland popup placement through a real client" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let r = WmwlRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+        let rc = WlHost.test_popup_placement(h, mut r)
+        if rc < 0i32 { return } // no socket: nothing to test
+        assert rc == 1i32
+        // Parent at (400,300) on 640x480; anchor at its bottom-right.
+        // Unconstrained the popup would start at (200,102) and overflow, so
+        // flip_x/flip_y mirror it to (80,12).
+        assert r.x == 80i32 && r.y == 12i32
+        assert r.w == 100i32 && r.h == 80i32
+    }
+}
+
+test "wayland clipboard roundtrip between two clients" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlHost.test_clipboard(h)
+        if rc < 0i32 { return }
+        assert rc == 1i32
+        // Querying the selection never traps even once the source is gone.
+        let mimes: [u8; 256] = [0u8; 256]
+        let _ = WlHost.selection_mimes(h, 0i32, mut mimes)
+    }
+}
+
+test "wayland WM-owned selection is served to clients" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        assert WlHost.selection_write(h, 0i32, b"text/plain", b"wm owns this") == 1i32
+        assert WlHost.selection_owner(h, 0i32) == 2u32
+        let out: [u8; 64] = [0u8; 64]
+        let n = WlHost.selection_read(h, 0i32, b"text/plain", mut out)
+        assert n == 12i32
+        assert std.text.from_utf8_lossy(out[0..12u64]) == "wm owns this"
+        // Primary is client-owned only.
+        assert WlHost.selection_write(h, 1i32, b"text/plain", b"x") == 0i32
+    }
+}
+
+test "wayland layer exclusive zones reach the WM" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlHost.test_layer_zone(h)
+        if rc < 0i32 { return }
+        assert rc == 1i32
+    }
+}
+
+test "wayland idle inhibit and notify" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlHost.test_idle_cycle(h)
+        if rc < 0i32 { return }
+        assert rc == 1i32
+        // The inhibitor is gone: idle is no longer suppressed.
+        assert WlHost.idle_inhibited(h) == 0i32
+    }
+}
+
+test "wayland session lock takes and releases the session" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        assert WlHost.session_locked(h) == 0i32
+        let rc = WlHost.test_session_lock(h)
+        if rc < 0i32 { return }
+        assert rc == 1i32
+        assert WlHost.session_locked(h) == 0i32
+    }
+}
+
+test "wayland screencopy captures the composed scene" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlHost.test_screencopy(h)
+        if rc < 0i32 { return } // no GL driver: skip
+        assert rc == 1i32
+    }
+}
+
+test "wayland capture op returns the requested region" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 64i32, 48i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let bar = WlHost.create_bar(h, 0i32, 0i32, 64i32, 10i32)
+        assert bar != 0u32
+        assert WlHost.draw_begin(h, bar, 64i32, 10i32) == 1i32
+        assert WlHost.draw_rect(h, 0i32, 0i32, 64i32, 10i32, 0xFF00FF00u32) == 1i32
+        assert WlHost.draw_present(h, bar) == 1i32
+        let px: [u8; 512] = [0u8; 512] // 16x8 region
+        if WlHost.capture_rgba(h, 0i32, 0i32, 16i32, 8i32, mut px) != 1i32 { return }
+        let i = (2u64 * 16u64 + 2u64) * 4u64
+        assert px[i + 1u64] > 200u8 // green bar
+        assert px[i] < 60u8
+    }
+}
+
+test "wayland output scale defaults to one" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 100i32, 80i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        assert WlHost.output_scale(h) == 1i32
+    }
+}
+
+test "wayland nested session points spawned clients at its socket" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_none() { return }
+    }
+    provide { WlHost } {
+        let h = WlHost.open(b"")
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        // wmwl_open sets WAYLAND_DISPLAY to our socket and clears DISPLAY so
+        // launchers and menus open inside the nested session, not the parent.
+        assert WlHost.test_child_env(h) == 1i32
+        let sock: [u8; 108] = [0u8; 108]
+        assert WlHost.socket_name(h, mut sock) > 0i32
+        // A real client spawned from this environment maps in our display.
+        let rc = WlHost.test_spawn_client(h)
+        if rc < 0i32 { return }
+        assert rc == 1i32
+    }
+}
+
+
 
 // ---------------------------------------------------------------------------
 // Icon font resolution (fontconfig charset fallback)
