@@ -53,6 +53,7 @@ int32_t wmwl_map(uint64_t handle, uint32_t win) {
         }
     }
     toplevel_configure_send(s);
+    toplevel_ext_map(s);
     mark_dirty(h);
     return 1;
 }
@@ -67,6 +68,7 @@ int32_t wmwl_unmap(uint64_t handle, uint32_t win) {
     stack_remove(s);
     s->wm_mapped = 0;
     s->drawable = 0;
+    toplevel_ext_unmap(s);
     focus_clear_if(h, s);
     mark_dirty(h);
     return 1;
@@ -109,11 +111,13 @@ int32_t wmwl_focus(uint64_t handle, uint32_t win) {
     if (old != NULL) {
         old->state_activated = 0;
         if (old->xdg_toplevel != NULL) toplevel_configure_send(old);
+        toplevel_ext_state(old);
     }
     h->focused = s;
     if (s != NULL) {
         s->state_activated = 1;
         if (s->xdg_toplevel != NULL) toplevel_configure_send(s);
+        toplevel_ext_state(s);
     }
     keyboard_focus_update(h);
     return 1;
@@ -152,6 +156,7 @@ int32_t wmwl_set_fullscreen(uint64_t handle, uint32_t win, int32_t on) {
     if (s == NULL) return 0;
     s->state_fullscreen = on != 0;
     if (s->xdg_toplevel != NULL && s->wm_mapped) toplevel_configure_send(s);
+    toplevel_ext_state(s);
     return 1;
 }
 
@@ -165,6 +170,7 @@ int32_t wmwl_set_maximized(uint64_t handle, uint32_t win, int32_t vert, int32_t 
     s->state_maximized_v = vert != 0;
     s->state_maximized_h = horz != 0;
     if (s->xdg_toplevel != NULL && s->wm_mapped) toplevel_configure_send(s);
+    toplevel_ext_state(s);
     return 1;
 }
 
@@ -205,6 +211,7 @@ int32_t wmwl_read_props(uint64_t handle, uint32_t win, WmwlProps *out) {
     if (s->state_maximized_v && s->state_maximized_h) out->flags |= WM_PROP_MAXIMIZED;
     if (s->parent_id != 0) out->flags |= WM_PROP_TRANSIENT;
     if (s->state_activated) out->flags |= WM_PROP_ACTIVATED;
+    if (s->dialog_hint) out->flags |= WM_PROP_DIALOG;
     out->pid = 0; /* no _NET_WM_PID equivalent on Wayland */
     if (s->title != NULL) snprintf((char *)out->title, sizeof out->title, "%s", s->title);
     if (s->app_id != NULL) snprintf((char *)out->app_id, sizeof out->app_id, "%s", s->app_id);

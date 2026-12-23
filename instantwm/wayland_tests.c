@@ -7,6 +7,36 @@
 
 #define _GNU_SOURCE
 #include "wayland_host.h"
+
+#include <gbm.h>
+#include <xf86drm.h>
+
+#include "linux-dmabuf-v1-client-protocol.h"
+#include "linux-drm-syncobj-v1-client-protocol.h"
+#include "pointer-constraints-unstable-v1-client-protocol.h"
+#include "relative-pointer-unstable-v1-client-protocol.h"
+#include "pointer-warp-v1-client-protocol.h"
+#include "keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
+#include "virtual-keyboard-unstable-v1-client-protocol.h"
+#include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
+#include "presentation-time-client-protocol.h"
+#include "viewporter-client-protocol.h"
+#include "single-pixel-buffer-v1-client-protocol.h"
+#include "alpha-modifier-v1-client-protocol.h"
+#include "content-type-v1-client-protocol.h"
+#include "fifo-v1-client-protocol.h"
+#include "commit-timing-v1-client-protocol.h"
+#include "tearing-control-v1-client-protocol.h"
+#include "xdg-output-unstable-v1-client-protocol.h"
+#include "xdg-dialog-v1-client-protocol.h"
+#include "xdg-foreign-unstable-v1-client-protocol.h"
+#include "xdg-foreign-unstable-v2-client-protocol.h"
+#include "ext-data-control-v1-client-protocol.h"
+#include "wlr-data-control-unstable-v1-client-protocol.h"
+#include "ext-foreign-toplevel-list-v1-client-protocol.h"
+#include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
+#include "wlr-output-management-unstable-v1-client-protocol.h"
+#include "wlr-output-power-management-unstable-v1-client-protocol.h"
 int32_t wmwl_test_capture(uint64_t handle, uint8_t *out, size_t len) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || out == NULL) return 0;
@@ -207,7 +237,11 @@ typedef struct TClient {
     wl_fixed_t last_ptr_x, last_ptr_y;
     /* Every global the registry announced (name list for capability tests). */
     char seen[64][64];
+    uint32_t seen_name[64];
+    uint32_t seen_version[64];
     int seen_count;
+    int kb_key_count;
+    int ptr_button_count;
 } TClient;
 
 static void tc_registry_global(void *data, struct wl_registry *reg, uint32_t name,
@@ -215,6 +249,8 @@ static void tc_registry_global(void *data, struct wl_registry *reg, uint32_t nam
     TClient *tc = data;
     if (tc->seen_count < 64) {
         snprintf(tc->seen[tc->seen_count], sizeof tc->seen[0], "%s", iface);
+        tc->seen_name[tc->seen_count] = name;
+        tc->seen_version[tc->seen_count] = version;
         tc->seen_count++;
     }
     if (strcmp(iface, wl_compositor_interface.name) == 0) {
@@ -588,6 +624,7 @@ static void tc_kb_leave(void *data, struct wl_keyboard *k, uint32_t serial, stru
 }
 static void tc_kb_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time,
                       uint32_t key, uint32_t state) {
+    ((TClient *)data)->kb_key_count++;
     (void)data; (void)k; (void)serial; (void)time; (void)key; (void)state;
 }
 static void tc_kb_modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t dep,
@@ -1315,6 +1352,1123 @@ int32_t wmwl_test_screencopy(uint64_t handle) {
     munmap(fr.data, (size_t)fr.stride * (size_t)fr.h);
     wl_buffer_destroy(fr.buffer);
 out:
+    tc_close(c);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Registry helper for the newer protocol tests                               */
+/* ------------------------------------------------------------------------- */
+
+static void *tc_bind(TClient *c, const char *iface, const struct wl_interface *i, uint32_t maxv) {
+    for (int k = 0; k < c->seen_count; k++) {
+        if (strcmp(c->seen[k], iface) != 0) continue;
+        uint32_t v = c->seen_version[k];
+        if (maxv != 0 && v > maxv) v = maxv;
+        return wl_registry_bind(c->registry, c->seen_name[k], i, v);
+    }
+    fprintf(stderr, "instantwm[test]: global %s not announced (seen %d)\n", iface, c->seen_count);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------------- */
+/* linux-dmabuf-v1: feedback and params state machine                         */
+/* ------------------------------------------------------------------------- */
+
+typedef struct TDmabuf {
+    int feedback_done, tranche_done;
+    int have_main_device, tranche_formats, table_entries, have_table;
+    uint32_t table_format;
+    uint64_t table_modifier;
+    int created, failed;
+    struct wl_buffer *buffer;
+} TDmabuf;
+
+static void tdm_format_table(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb,
+                             int32_t fd, uint32_t size) {
+    (void)fb;
+    TDmabuf *d = data;
+    d->table_entries = (int)(size / 16u);
+    if (size >= 16u) {
+        uint8_t ent[16];
+        if (pread(fd, ent, sizeof ent, 0) == (ssize_t)sizeof ent) {
+            memcpy(&d->table_format, ent, 4);
+            memcpy(&d->table_modifier, ent + 8, 8);
+            d->have_table = 1;
+        }
+    }
+    close(fd);
+}
+
+static void tdm_main_device(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb, struct wl_array *device) {
+    (void)fb;
+    if (device->size == sizeof(dev_t)) ((TDmabuf *)data)->have_main_device = 1;
+}
+
+static void tdm_tranche_target(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb, struct wl_array *device) {
+    (void)data; (void)fb; (void)device;
+}
+
+static void tdm_tranche_formats(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb, struct wl_array *indices) {
+    (void)fb;
+    TDmabuf *d = data;
+    uint16_t *ix = indices->data;
+    int n = (int)(indices->size / 2u);
+    int ok = 1;
+    for (int i = 0; i < n; i++) if ((int)ix[i] >= d->table_entries) ok = 0;
+    if (n > 0 && ok) d->tranche_formats = n;
+}
+
+static void tdm_tranche_flags(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb, uint32_t flags) {
+    (void)data; (void)fb; (void)flags;
+}
+
+static void tdm_tranche_done(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb) {
+    (void)fb;
+    ((TDmabuf *)data)->tranche_done = 1;
+}
+
+static void tdm_done(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb) {
+    (void)fb;
+    ((TDmabuf *)data)->feedback_done = 1;
+}
+
+static const struct zwp_linux_dmabuf_feedback_v1_listener tdm_feedback_listener = {
+    .format_table = tdm_format_table,
+    .main_device = tdm_main_device,
+    .tranche_target_device = tdm_tranche_target,
+    .tranche_formats = tdm_tranche_formats,
+    .tranche_flags = tdm_tranche_flags,
+    .tranche_done = tdm_tranche_done,
+    .done = tdm_done,
+};
+
+static void tdm_created(void *data, struct zwp_linux_buffer_params_v1 *p, struct wl_buffer *buf) {
+    (void)p;
+    TDmabuf *d = data;
+    d->created = 1;
+    d->buffer = buf;
+}
+
+static void tdm_failed(void *data, struct zwp_linux_buffer_params_v1 *p) {
+    (void)p;
+    ((TDmabuf *)data)->failed = 1;
+}
+
+static const struct zwp_linux_buffer_params_v1_listener tdm_params_listener = {
+    .created = tdm_created,
+    .failed = tdm_failed,
+};
+
+int32_t wmwl_test_dmabuf(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    TDmabuf d;
+    memset(&d, 0, sizeof d);
+    struct zwp_linux_dmabuf_v1 *dm = tc_bind(c, "zwp_linux_dmabuf_v1", &zwp_linux_dmabuf_v1_interface, 4);
+    if (dm == NULL) goto out;
+    struct zwp_linux_dmabuf_feedback_v1 *fb = zwp_linux_dmabuf_v1_get_default_feedback(dm);
+    zwp_linux_dmabuf_feedback_v1_add_listener(fb, &tdm_feedback_listener, &d);
+    tc_pump(c, 12);
+    if (!d.feedback_done || !d.tranche_done) goto out;
+    if (d.have_table && d.tranche_formats <= 0) goto out; /* advertised table must be indexed */
+
+    struct zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(dm);
+    int fd = memfd_create("instantwm-dmabuf-test", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, 64 * 64 * 4) != 0) {
+        if (fd >= 0) close(fd);
+        zwp_linux_buffer_params_v1_destroy(params);
+        goto out;
+    }
+    uint32_t fmt = d.have_table ? d.table_format : 0x34325241u; /* ARGB8888 */
+    uint64_t mod = d.have_table ? d.table_modifier : 0u;
+    zwp_linux_buffer_params_v1_add(params, fd, 0, 0, 64 * 4,
+                                  (uint32_t)(mod >> 32), (uint32_t)mod);
+    zwp_linux_buffer_params_v1_add_listener(params, &tdm_params_listener, &d);
+    zwp_linux_buffer_params_v1_create(params, 64, 64, fmt, 0);
+    tc_pump(c, 12);
+    /* Exactly one outcome: created (lazy import) or failed (unsupported). */
+    if (d.created != d.failed) rc = 1;
+    if (d.buffer != NULL) wl_buffer_destroy(d.buffer);
+    zwp_linux_buffer_params_v1_destroy(params);
+    zwp_linux_dmabuf_feedback_v1_destroy(fb);
+    zwp_linux_dmabuf_v1_destroy(dm);
+out:
+    tc_close(c);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Explicit sync: acquire point gates composition, release point is signalled */
+/* ------------------------------------------------------------------------- */
+
+int32_t wmwl_test_explicit_sync(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    if (h->drm_fd < 0) return -1; /* no render node: cannot create syncobjs */
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    int stage = 0;
+    TMapWin mw;
+    struct wp_linux_drm_syncobj_manager_v1 *mgr = NULL;
+    struct wp_linux_drm_syncobj_surface_v1 *ss = NULL;
+    struct wp_linux_drm_syncobj_timeline_v1 *tl = NULL;
+    uint32_t obj = 0;
+    int obj_fd = -1;
+    struct wl_buffer *buf = NULL;
+    if (!tc_map_toplevel(c, 0, 0, 100, 100, &mw)) goto out;
+    stage = 1;
+    if (!wmwl_focus(handle, mw.win)) goto out;
+    mgr = tc_bind(c, "wp_linux_drm_syncobj_manager_v1", &wp_linux_drm_syncobj_manager_v1_interface, 1);
+    if (mgr == NULL) goto out;
+    stage = 2;
+    if (drmSyncobjCreate(h->drm_fd, 0, &obj) != 0) goto out;
+    if (drmSyncobjHandleToFD(h->drm_fd, obj, &obj_fd) != 0) goto out;
+    stage = 3;
+    ss = wp_linux_drm_syncobj_manager_v1_get_surface(mgr, mw.surf);
+    tl = wp_linux_drm_syncobj_manager_v1_import_timeline(mgr, obj_fd);
+    obj_fd = -1; /* owned by the protocol object now */
+    buf = tc_shm_buffer(c, 100, 100, NULL);
+    if (buf == NULL) goto out;
+    wl_surface_attach(mw.surf, buf, 0, 0);
+    wp_linux_drm_syncobj_surface_v1_set_acquire_point(ss, tl, 0, 1);
+    wp_linux_drm_syncobj_surface_v1_set_release_point(ss, tl, 0, 2);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 8);
+    wmwl_flush(handle);
+    /* acquire point 1 not signalled yet: release point 2 must not be either */
+    uint64_t p2 = 2;
+    uint32_t hd = obj;
+    if (drmSyncobjTimelineWait(h->drm_fd, &hd, &p2, 1, 0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL) != 0) {
+        stage = 4;
+        uint64_t p1 = 1;
+        drmSyncobjTimelineSignal(h->drm_fd, &hd, &p1, 1);
+        tc_pump(c, 8);
+        wmwl_flush(handle);
+        rc = drmSyncobjTimelineWait(h->drm_fd, &hd, &p2, 1, 0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL) == 0 ? 1 : 0;
+        if (rc != 1) stage = 5;
+    }
+out:
+    if (rc != 1) fprintf(stderr, "instantwm[test]: explicit sync failed at stage %d\n", stage);
+    if (buf != NULL) wl_buffer_destroy(buf);
+    if (mgr != NULL) wp_linux_drm_syncobj_manager_v1_destroy(mgr);
+    if (obj_fd >= 0) close(obj_fd);
+    if (obj != 0) drmSyncobjDestroy(h->drm_fd, obj);
+    tc_map_win_destroy(&mw);
+    tc_close(c);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Input protocols: relative pointer, constraints, shortcuts inhibit,        */
+/* virtual keyboard/pointer                                                  */
+/* ------------------------------------------------------------------------- */
+
+typedef struct TInput {
+    TClient *tc;
+    struct zwp_relative_pointer_v1 *rel;
+    struct zwp_locked_pointer_v1 *lock;
+    struct zwp_confined_pointer_v1 *confine;
+    struct zwp_keyboard_shortcuts_inhibitor_v1 *inhibitor;
+    struct zwp_virtual_keyboard_v1 *vkbd;
+    struct zwlr_virtual_pointer_v1 *vptr;
+    int rel_count;
+    double rel_dx, rel_dy;
+    int locked_ev, confined_ev;
+} TInput;
+
+static void tin_rel_motion(void *data, struct zwp_relative_pointer_v1 *r,
+                           uint32_t utime_hi, uint32_t utime_lo,
+                           wl_fixed_t dx, wl_fixed_t dy,
+                           wl_fixed_t dx_unaccel, wl_fixed_t dy_unaccel) {
+    (void)r; (void)utime_hi; (void)utime_lo; (void)dx_unaccel; (void)dy_unaccel;
+    TInput *t = data;
+    t->rel_count++;
+    t->rel_dx = wl_fixed_to_double(dx);
+    t->rel_dy = wl_fixed_to_double(dy);
+}
+
+static const struct zwp_relative_pointer_v1_listener tin_rel_listener = {
+    .relative_motion = tin_rel_motion,
+};
+
+static void tin_locked(void *data, struct zwp_locked_pointer_v1 *p) { (void)p; ((TInput *)data)->locked_ev = 1; }
+static void tin_unlocked(void *data, struct zwp_locked_pointer_v1 *p) { (void)p; ((TInput *)data)->locked_ev = 2; }
+static const struct zwp_locked_pointer_v1_listener tin_lock_listener = {
+    .locked = tin_locked,
+    .unlocked = tin_unlocked,
+};
+
+static void tin_confined(void *data, struct zwp_confined_pointer_v1 *p) { (void)p; ((TInput *)data)->confined_ev = 1; }
+static void tin_unconfined(void *data, struct zwp_confined_pointer_v1 *p) { (void)p; ((TInput *)data)->confined_ev = 2; }
+static const struct zwp_confined_pointer_v1_listener tin_confine_listener = {
+    .confined = tin_confined,
+    .unconfined = tin_unconfined,
+};
+
+/* Drain the WM event queue and report whether a key press was seen. */
+static int wm_saw_key(WmwlHost *h) {
+    WmwlEvent ev;
+    int seen = 0;
+    while (pop_event(h, &ev)) {
+        if (ev.kind == WM_EVENT_KEY_PRESS) seen = 1;
+    }
+    return seen;
+}
+
+int32_t wmwl_test_input_protocols(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    int stage = 0;
+    TInput t;
+    memset(&t, 0, sizeof t);
+    t.tc = c;
+    TMapWin mw;
+    memset(&mw, 0, sizeof mw);
+    struct zwp_relative_pointer_manager_v1 *relmgr = NULL;
+    struct zwp_pointer_constraints_v1 *cons = NULL;
+    struct zwp_keyboard_shortcuts_inhibit_manager_v1 *inh = NULL;
+    struct zwp_virtual_keyboard_manager_v1 *vkm = NULL;
+    struct zwlr_virtual_pointer_manager_v1 *vpm = NULL;
+    struct wl_region *region = NULL;
+    if (c->seat == NULL || c->compositor == NULL || !tc_map_toplevel(c, 0, 0, 200, 200, &mw)) goto out;
+    tc_get_input(c);
+    if (c->pointer == NULL || c->keyboard == NULL) goto out;
+    if (!wmwl_focus(handle, mw.win)) goto out;
+    wl_surface_attach(mw.surf, tc_shm_buffer(c, 200, 200, NULL), 0, 0);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 6);
+    wmwl_test_inject_pointer(handle, 100, 100, 0, 0);
+    tc_pump(c, 4);
+    WmwlPoint pt;
+
+    /* relative pointer: deltas of absolute motion are forwarded */
+    relmgr = tc_bind(c, "zwp_relative_pointer_manager_v1", &zwp_relative_pointer_manager_v1_interface, 1);
+    stage = 1;
+    if (relmgr == NULL) goto out;
+    t.rel = zwp_relative_pointer_manager_v1_get_relative_pointer(relmgr, c->pointer);
+    zwp_relative_pointer_v1_add_listener(t.rel, &tin_rel_listener, &t);
+    tc_pump(c, 4);
+    wmwl_test_inject_pointer(handle, 110, 125, 0, 0);
+    tc_pump(c, 4);
+    stage = 2;
+    if (t.rel_count < 1 || t.rel_dx < 9.0 || t.rel_dx > 11.0 || t.rel_dy < 24.0 || t.rel_dy > 26.0) goto out;
+
+    /* confine: the pointer is clamped into the region (surface at 0,0) */
+    cons = tc_bind(c, "zwp_pointer_constraints_v1", &zwp_pointer_constraints_v1_interface, 1);
+    stage = 3;
+    if (cons == NULL) goto out;
+    region = wl_compositor_create_region(c->compositor);
+    wl_region_add(region, 0, 0, 100, 100);
+    t.confine = zwp_pointer_constraints_v1_confine_pointer(cons, mw.surf, c->pointer, region,
+                                                           ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+    zwp_confined_pointer_v1_add_listener(t.confine, &tin_confine_listener, &t);
+    tc_pump(c, 4);
+    wmwl_test_inject_pointer(handle, 300, 300, 0, 0);
+    tc_pump(c, 4);
+    if (!wmwl_pointer_location(handle, &pt)) goto out;
+    stage = 4;
+    if (pt.x != 99 || pt.y != 99) goto out;
+
+    /* lock: the position freezes, relative motion keeps flowing */
+    t.lock = zwp_pointer_constraints_v1_lock_pointer(cons, mw.surf, c->pointer, NULL,
+                                                    ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+    zwp_locked_pointer_v1_add_listener(t.lock, &tin_lock_listener, &t);
+    tc_pump(c, 4);
+    int rel_before = t.rel_count;
+    wmwl_test_inject_pointer(handle, 150, 150, 0, 0);
+    tc_pump(c, 4);
+    stage = 5;
+    if (!wmwl_pointer_location(handle, &pt)) goto out;
+    if (pt.x != 99 || pt.y != 99) goto out;
+    if (t.rel_count <= rel_before) goto out;
+    stage = 6;
+    if (t.locked_ev != 1 || t.confined_ev != 1) goto out;
+    zwp_locked_pointer_v1_destroy(t.lock);
+    t.lock = NULL;
+    zwp_confined_pointer_v1_destroy(t.confine);
+    t.confine = NULL;
+
+    /* shortcuts inhibit: the WM stops seeing keys, the client still gets them */
+    inh = tc_bind(c, "zwp_keyboard_shortcuts_inhibit_manager_v1",
+                  &zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1);
+    stage = 7;
+    if (inh == NULL) goto out;
+    t.inhibitor = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(inh, mw.surf, c->seat);
+    tc_pump(c, 4);
+    wmwl_test_inject_key(handle, 30, 1);
+    wmwl_test_inject_key(handle, 30, 0);
+    tc_pump(c, 4);
+    stage = 8;
+    if (wm_saw_key(h)) goto out;
+    stage = 9;
+    if (c->kb_key_count < 2) goto out;
+    zwp_keyboard_shortcuts_inhibitor_v1_destroy(t.inhibitor);
+    t.inhibitor = NULL;
+
+    /* virtual keyboard: injects through the same seat path */
+    vkm = tc_bind(c, "zwp_virtual_keyboard_manager_v1", &zwp_virtual_keyboard_manager_v1_interface, 1);
+    stage = 10;
+    if (vkm == NULL) goto out;
+    t.vkbd = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(vkm, c->seat);
+    tc_pump(c, 4);
+    zwp_virtual_keyboard_v1_key(t.vkbd, 0, 30, WL_KEYBOARD_KEY_STATE_PRESSED);
+    zwp_virtual_keyboard_v1_key(t.vkbd, 0, 30, WL_KEYBOARD_KEY_STATE_RELEASED);
+    tc_pump(c, 4);
+    stage = 11;
+    if (!wm_saw_key(h)) goto out;
+
+    /* virtual pointer: absolute motion maps onto the output */
+    vpm = tc_bind(c, "zwlr_virtual_pointer_manager_v1", &zwlr_virtual_pointer_manager_v1_interface, 1);
+    stage = 12;
+    if (vpm == NULL) goto out;
+    t.vptr = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(vpm, NULL);
+    tc_pump(c, 4);
+    zwlr_virtual_pointer_v1_motion_absolute(t.vptr, 0, 160, 120, 320, 240);
+    zwlr_virtual_pointer_v1_frame(t.vptr);
+    tc_pump(c, 4);
+    if (!wmwl_pointer_location(handle, &pt)) goto out;
+    stage = 13;
+    if (pt.x != h->width / 2 || pt.y != h->height / 2) goto out;
+    rc = 1;
+out:
+    if (rc != 1) fprintf(stderr, "instantwm[test]: input protocols failed at stage %d\n", stage);
+    if (t.vptr != NULL) zwlr_virtual_pointer_v1_destroy(t.vptr);
+    if (t.vkbd != NULL) zwp_virtual_keyboard_v1_destroy(t.vkbd);
+    if (t.inhibitor != NULL) zwp_keyboard_shortcuts_inhibitor_v1_destroy(t.inhibitor);
+    if (t.lock != NULL) zwp_locked_pointer_v1_destroy(t.lock);
+    if (t.confine != NULL) zwp_confined_pointer_v1_destroy(t.confine);
+    if (t.rel != NULL) zwp_relative_pointer_v1_destroy(t.rel);
+    if (region != NULL) wl_region_destroy(region);
+    if (relmgr != NULL) zwp_relative_pointer_manager_v1_destroy(relmgr);
+    if (cons != NULL) zwp_pointer_constraints_v1_destroy(cons);
+    if (inh != NULL) zwp_keyboard_shortcuts_inhibit_manager_v1_destroy(inh);
+    if (vkm != NULL) zwp_virtual_keyboard_manager_v1_destroy(vkm);
+    if (vpm != NULL) zwlr_virtual_pointer_manager_v1_destroy(vpm);
+    tc_map_win_destroy(&mw);
+    tc_close(c);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* presentation-time, viewporter + single-pixel + alpha, xdg-output,          */
+/* xdg-foreign, data-control, foreign-toplevel                                 */
+/* ------------------------------------------------------------------------- */
+
+typedef struct TPresent {
+    int done, discarded;
+    uint32_t clock, refresh, seq;
+    uint64_t sec, nsec;
+} TPresent;
+
+static void tp_presented(void *data, struct wp_presentation_feedback *f, uint32_t tv_sec_hi,
+                         uint32_t tv_sec_lo, uint32_t tv_nsec, uint32_t refresh,
+                         uint32_t seq_hi, uint32_t seq_lo, uint32_t flags) {
+    (void)f; (void)flags;
+    TPresent *p = data;
+    p->done = 1;
+    p->sec = ((uint64_t)tv_sec_hi << 32) | tv_sec_lo;
+    p->nsec = tv_nsec;
+    p->refresh = refresh;
+    p->seq = (seq_hi << 16) ^ seq_lo;
+}
+
+static void tp_discarded(void *data, struct wp_presentation_feedback *f) {
+    (void)f;
+    ((TPresent *)data)->discarded = 1;
+}
+
+static const struct wp_presentation_feedback_listener tp_listener = {
+    .presented = tp_presented,
+    .discarded = tp_discarded,
+};
+
+static void tp_clock_id(void *data, struct wp_presentation *p, uint32_t clk) {
+    (void)p;
+    ((TPresent *)data)->clock = clk;
+}
+
+static const struct wp_presentation_listener tp_clock_listener = {
+    .clock_id = tp_clock_id,
+};
+
+int32_t wmwl_test_presentation(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    TMapWin mw;
+    memset(&mw, 0, sizeof mw);
+    TPresent p;
+    memset(&p, 0, sizeof p);
+    struct wp_presentation *pres = tc_bind(c, "wp_presentation", &wp_presentation_interface, 1);
+    if (pres == NULL) goto out;
+    wp_presentation_add_listener(pres, &tp_clock_listener, &p);
+    if (!tc_map_toplevel(c, 0, 0, 80, 60, &mw)) goto out;
+    struct wl_buffer *buf = tc_shm_buffer(c, 80, 60, NULL);
+    if (buf == NULL) goto out;
+    struct wp_presentation_feedback *fb = wp_presentation_feedback(pres, mw.surf);
+    wp_presentation_feedback_add_listener(fb, &tp_listener, &p);
+    wl_surface_attach(mw.surf, buf, 0, 0);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 6);
+    wmwl_flush(handle);
+    tc_pump(c, 6);
+    /* The protocol's clock id event uses CLOCK_MONOTONIC's value. */
+    if (p.done && !p.discarded && p.refresh > 0 && p.clock == (uint32_t)CLOCK_MONOTONIC) rc = 1;
+    wl_buffer_destroy(buf);
+out:
+    if (pres != NULL) wp_presentation_destroy(pres);
+    tc_map_win_destroy(&mw);
+    tc_close(c);
+    return rc;
+}
+
+int32_t wmwl_test_viewport(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    TMapWin mw;
+    memset(&mw, 0, sizeof mw);
+    struct wp_single_pixel_buffer_manager_v1 *spm = NULL;
+    struct wp_viewporter *vpm = NULL;
+    struct wp_viewport *vp = NULL;
+    struct wp_alpha_modifier_v1 *am = NULL;
+    struct wp_alpha_modifier_surface_v1 *ams = NULL;
+    struct wp_content_type_manager_v1 *ctm = NULL;
+    struct wp_content_type_v1 *ct = NULL;
+    struct wp_tearing_control_manager_v1 *tcm = NULL;
+    struct wp_tearing_control_v1 *tc = NULL;
+    if (!tc_map_toplevel(c, 0, 0, 100, 100, &mw)) goto out;
+    spm = tc_bind(c, "wp_single_pixel_buffer_manager_v1", &wp_single_pixel_buffer_manager_v1_interface, 1);
+    vpm = tc_bind(c, "wp_viewporter", &wp_viewporter_interface, 1);
+    am = tc_bind(c, "wp_alpha_modifier_v1", &wp_alpha_modifier_v1_interface, 1);
+    ctm = tc_bind(c, "wp_content_type_manager_v1", &wp_content_type_manager_v1_interface, 1);
+    tcm = tc_bind(c, "wp_tearing_control_manager_v1", &wp_tearing_control_manager_v1_interface, 1);
+    if (spm == NULL || vpm == NULL || am == NULL || ctm == NULL || tcm == NULL) goto out;
+    struct wl_buffer *solid = wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(
+        spm, 0xFFFFFFFFu, 0u, 0u, 0xFFFFFFFFu);
+    if (solid == NULL) goto out;
+    vp = wp_viewporter_get_viewport(vpm, mw.surf);
+    ams = wp_alpha_modifier_v1_get_surface(am, mw.surf);
+    ct = wp_content_type_manager_v1_get_surface_content_type(ctm, mw.surf);
+    tc = wp_tearing_control_manager_v1_get_tearing_control(tcm, mw.surf);
+    wp_viewport_set_destination(vp, 50, 50);
+    wp_alpha_modifier_surface_v1_set_multiplier(ams, 0x8000u);
+    wp_content_type_v1_set_content_type(ct, WP_CONTENT_TYPE_V1_TYPE_PHOTO);
+    wp_tearing_control_v1_set_presentation_hint(tc, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
+    wl_surface_attach(mw.surf, solid, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 100, 100);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 6);
+    size_t len = (size_t)h->width * 4u * (size_t)h->height;
+    uint8_t *px = malloc(len);
+    if (px != NULL) {
+        if (wmwl_capture_rgba(handle, 0, 0, h->width, h->height, px, len)) {
+            size_t i = (25u * (size_t)h->width + 25u) * 4u;
+            size_t j = (75u * (size_t)h->width + 75u) * 4u;
+            /* inside the viewport: red at half alpha over the background;
+             * outside: untouched background. */
+            if (px[i] > 100u && px[i + 1] < 50u && px[j] < 60u && px[j + 1] < 60u) rc = 1;
+        } else {
+            rc = -1; /* no GL: skip */
+        }
+        free(px);
+    }
+    wl_buffer_destroy(solid);
+out:
+    if (vp != NULL) wp_viewport_destroy(vp);
+    if (ams != NULL) wp_alpha_modifier_surface_v1_destroy(ams);
+    if (ct != NULL) wp_content_type_v1_destroy(ct);
+    if (tc != NULL) wp_tearing_control_v1_destroy(tc);
+    if (spm != NULL) wp_single_pixel_buffer_manager_v1_destroy(spm);
+    if (vpm != NULL) wp_viewporter_destroy(vpm);
+    if (am != NULL) wp_alpha_modifier_v1_destroy(am);
+    if (ctm != NULL) wp_content_type_manager_v1_destroy(ctm);
+    if (tcm != NULL) wp_tearing_control_manager_v1_destroy(tcm);
+    tc_map_win_destroy(&mw);
+    tc_close(c);
+    return rc;
+}
+
+typedef struct TXdgOutput {
+    int32_t x, y, w, h;
+    int done, sized;
+    char name[64];
+} TXdgOutput;
+
+static void txo_position(void *data, struct zxdg_output_v1 *o, int32_t x, int32_t y) {
+    (void)o;
+    TXdgOutput *t = data;
+    t->x = x; t->y = y;
+}
+static void txo_size(void *data, struct zxdg_output_v1 *o, int32_t w, int32_t h) {
+    (void)o;
+    TXdgOutput *t = data;
+    t->w = w; t->h = h; t->sized = 1;
+}
+static void txo_done(void *data, struct zxdg_output_v1 *o) { (void)o; ((TXdgOutput *)data)->done = 1; }
+static void txo_name(void *data, struct zxdg_output_v1 *o, const char *name) {
+    (void)o;
+    snprintf(((TXdgOutput *)data)->name, 64, "%s", name);
+}
+static void txo_desc(void *data, struct zxdg_output_v1 *o, const char *d) { (void)data; (void)o; (void)d; }
+static const struct zxdg_output_v1_listener txo_listener = {
+    .logical_position = txo_position,
+    .logical_size = txo_size,
+    .done = txo_done,
+    .name = txo_name,
+    .description = txo_desc,
+};
+
+int32_t wmwl_test_xdg_output(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    TXdgOutput t;
+    memset(&t, 0, sizeof t);
+    struct zxdg_output_manager_v1 *mgr = tc_bind(c, "zxdg_output_manager_v1", &zxdg_output_manager_v1_interface, 3);
+    if (mgr == NULL || c->output == NULL) goto out;
+    struct zxdg_output_v1 *xo = zxdg_output_manager_v1_get_xdg_output(mgr, c->output);
+    zxdg_output_v1_add_listener(xo, &txo_listener, &t);
+    tc_pump(c, 6);
+    if (t.sized && t.w == h->width && t.h == h->height && strcmp(t.name, "WL-1") == 0) rc = 1;
+    zxdg_output_v1_destroy(xo);
+out:
+    if (mgr != NULL) zxdg_output_manager_v1_destroy(mgr);
+    tc_close(c);
+    return rc;
+}
+
+typedef struct TForeign {
+    int exported;
+    char handle[64];
+    int imported_destroyed;
+} TForeign;
+
+static void tf_handle(void *data, struct zxdg_exported_v1 *e, const char *handle) {
+    (void)e;
+    TForeign *t = data;
+    snprintf(t->handle, sizeof t->handle, "%s", handle);
+    t->exported = 1;
+}
+static const struct zxdg_exported_v1_listener tf_exported_listener = { .handle = tf_handle };
+static void tf_imported_destroyed(void *data, struct zxdg_imported_v1 *i) {
+    (void)i;
+    ((TForeign *)data)->imported_destroyed = 1;
+}
+static const struct zxdg_imported_v1_listener tf_imported_listener = { .destroyed = tf_imported_destroyed };
+
+int32_t wmwl_test_xdg_foreign(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    TForeign t;
+    memset(&t, 0, sizeof t);
+    TMapWin a, b;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    struct zxdg_exporter_v1 *exp = NULL;
+    struct zxdg_importer_v1 *imp = NULL;
+    struct zxdg_exported_v1 *exported = NULL;
+    struct zxdg_imported_v1 *imported = NULL;
+    if (!tc_map_toplevel(c, 0, 0, 100, 100, &a)) goto out;
+    if (!tc_map_toplevel(c, 200, 0, 100, 100, &b)) goto out;
+    exp = tc_bind(c, "zxdg_exporter_v1", &zxdg_exporter_v1_interface, 1);
+    imp = tc_bind(c, "zxdg_importer_v1", &zxdg_importer_v1_interface, 1);
+    if (exp == NULL || imp == NULL) goto out;
+    exported = zxdg_exporter_v1_export(exp, a.surf);
+    zxdg_exported_v1_add_listener(exported, &tf_exported_listener, &t);
+    tc_pump(c, 6);
+    if (!t.exported || t.handle[0] == 0) goto out;
+    imported = zxdg_importer_v1_import(imp, t.handle);
+    zxdg_imported_v1_add_listener(imported, &tf_imported_listener, &t);
+    zxdg_imported_v1_set_parent_of(imported, b.surf);
+    tc_pump(c, 6);
+    WmwlProps props;
+    if (wmwl_read_props(handle, b.win, &props) && props.parent == a.win) rc = 1;
+out:
+    if (imported != NULL) zxdg_imported_v1_destroy(imported);
+    if (exported != NULL) zxdg_exported_v1_destroy(exported);
+    if (exp != NULL) zxdg_exporter_v1_destroy(exp);
+    if (imp != NULL) zxdg_importer_v1_destroy(imp);
+    tc_map_win_destroy(&a);
+    tc_map_win_destroy(&b);
+    tc_close(c);
+    return rc;
+}
+
+typedef struct TDc {
+    int offer_mimes;
+    int got_data;
+    char data[64];
+} TDc;
+
+static void tdc_source_send(void *data, struct ext_data_control_source_v1 *src, const char *mime, int32_t fd) {
+    (void)src;
+    TDc *t = data;
+    const char *txt = "data-control-ok";
+    if (mime != NULL && strncmp(mime, "text/plain", 10) == 0) {
+        if (write(fd, txt, strlen(txt)) > 0) t->got_data = 1;
+    }
+    close(fd);
+}
+static void tdc_source_cancelled(void *data, struct ext_data_control_source_v1 *src) { (void)data; (void)src; }
+static const struct ext_data_control_source_v1_listener tdc_source_listener = {
+    .send = tdc_source_send,
+    .cancelled = tdc_source_cancelled,
+};
+
+static void tdc_device_offer(void *data, struct ext_data_control_device_v1 *dev, struct ext_data_control_offer_v1 *offer) {
+    (void)dev; (void)offer;
+    ((TDc *)data)->offer_mimes++;
+}
+static void tdc_device_selection(void *data, struct ext_data_control_device_v1 *dev, struct ext_data_control_offer_v1 *offer) {
+    (void)dev; (void)offer;
+    ((TDc *)data)->offer_mimes++;
+}
+static void tdc_device_primary(void *data, struct ext_data_control_device_v1 *dev, struct ext_data_control_offer_v1 *offer) {
+    (void)data; (void)dev; (void)offer;
+}
+static void tdc_device_finished(void *data, struct ext_data_control_device_v1 *dev) { (void)data; (void)dev; }
+static const struct ext_data_control_device_v1_listener tdc_device_listener = {
+    .data_offer = tdc_device_offer,
+    .selection = tdc_device_selection,
+    .primary_selection = tdc_device_primary,
+    .finished = tdc_device_finished,
+};
+
+int32_t wmwl_test_data_control(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *a = tc_open(h);
+    TClient *b = tc_open(h);
+    if (a == NULL || b == NULL) { tc_close(a); tc_close(b); return 0; }
+    int32_t rc = 0;
+    TDc t;
+    memset(&t, 0, sizeof t);
+    struct ext_data_control_manager_v1 *mgr = NULL;
+    struct ext_data_control_device_v1 *dev = NULL;
+    struct ext_data_control_source_v1 *src = NULL;
+    if (a->seat == NULL || b->ddm == NULL) goto out;
+    mgr = tc_bind(a, "ext_data_control_manager_v1", &ext_data_control_manager_v1_interface, 1);
+    if (mgr == NULL) goto out;
+    dev = ext_data_control_manager_v1_get_data_device(mgr, a->seat);
+    ext_data_control_device_v1_add_listener(dev, &tdc_device_listener, &t);
+    b->data_device = wl_data_device_manager_get_data_device(b->ddm, b->seat);
+    wl_data_device_add_listener(b->data_device, &tc_dd_listener, b);
+    src = ext_data_control_manager_v1_create_data_source(mgr);
+    ext_data_control_source_v1_add_listener(src, &tdc_source_listener, &t);
+    ext_data_control_source_v1_offer(src, "text/plain;charset=utf-8");
+    ext_data_control_device_v1_set_selection(dev, src);
+    tc_pump(a, 8);
+    tc_pump(b, 8);
+    int mime_ok = 0;
+    for (int i = 0; i < b->offer_mime_count; i++) {
+        if (strcmp(b->offer_mimes[i], "text/plain;charset=utf-8") == 0) mime_ok = 1;
+    }
+    if (b->offer != NULL && mime_ok && b->selection_count > 0) {
+        int fds[2];
+        if (pipe(fds) == 0) {
+            wl_data_offer_receive(b->offer, "text/plain;charset=utf-8", fds[1]);
+            close(fds[1]);
+            fcntl(fds[0], F_SETFL, O_NONBLOCK);
+            size_t got = 0;
+            uint64_t deadline = (uint64_t)now_ms() + 2000u;
+            char buf[64];
+            while (got < sizeof buf - 1 && (uint64_t)now_ms() < deadline) {
+                tc_pump(a, 2);
+                tc_pump(b, 1);
+                ssize_t n = read(fds[0], buf + got, sizeof buf - 1 - got);
+                if (n > 0) got += (size_t)n;
+                else if (n == 0) break;
+                else if (errno != EAGAIN) break;
+            }
+            close(fds[0]);
+            buf[got] = 0;
+            if (strcmp(buf, "data-control-ok") == 0) rc = 1;
+        }
+    }
+out:
+    if (src != NULL) ext_data_control_source_v1_destroy(src);
+    if (dev != NULL) ext_data_control_device_v1_destroy(dev);
+    if (mgr != NULL) ext_data_control_manager_v1_destroy(mgr);
+    tc_close(a);
+    tc_close(b);
+    return rc;
+}
+
+typedef struct TToplevel {
+    int toplevels;
+    int title_seen, app_id_seen, done;
+    char title[128];
+    struct zwlr_foreign_toplevel_handle_v1 *handle;
+} TToplevel;
+
+static const struct zwlr_foreign_toplevel_handle_v1_listener ttl_handle_listener;
+
+static void ttl_manager_toplevel(void *data, struct zwlr_foreign_toplevel_manager_v1 *m,
+                                 struct zwlr_foreign_toplevel_handle_v1 *h) {
+    (void)m;
+    TToplevel *t = data;
+    t->toplevels++;
+    t->handle = h;
+    /* Events sent right after toplevel are dropped without a listener. */
+    zwlr_foreign_toplevel_handle_v1_add_listener(h, &ttl_handle_listener, t);
+}
+static void ttl_manager_finished(void *data, struct zwlr_foreign_toplevel_manager_v1 *m) { (void)data; (void)m; }
+static const struct zwlr_foreign_toplevel_manager_v1_listener ttl_manager_listener = {
+    .toplevel = ttl_manager_toplevel,
+    .finished = ttl_manager_finished,
+};
+static void ttl_title(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, const char *title) {
+    (void)h;
+    TToplevel *t = data;
+    snprintf(t->title, sizeof t->title, "%s", title);
+    t->title_seen = 1;
+}
+static void ttl_app_id(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, const char *app_id) {
+    (void)h; (void)app_id;
+    ((TToplevel *)data)->app_id_seen = 1;
+}
+static void ttl_output_enter(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_output *o) { (void)data; (void)h; (void)o; }
+static void ttl_output_leave(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_output *o) { (void)data; (void)h; (void)o; }
+static void ttl_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_array *st) { (void)data; (void)h; (void)st; }
+static void ttl_done(void *data, struct zwlr_foreign_toplevel_handle_v1 *h) { (void)h; ((TToplevel *)data)->done = 1; }
+static void ttl_closed(void *data, struct zwlr_foreign_toplevel_handle_v1 *h) { (void)data; (void)h; }
+static void ttl_parent(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct zwlr_foreign_toplevel_handle_v1 *p) { (void)data; (void)h; (void)p; }
+static const struct zwlr_foreign_toplevel_handle_v1_listener ttl_handle_listener = {
+    .title = ttl_title,
+    .app_id = ttl_app_id,
+    .output_enter = ttl_output_enter,
+    .output_leave = ttl_output_leave,
+    .state = ttl_state,
+    .done = ttl_done,
+    .closed = ttl_closed,
+    .parent = ttl_parent,
+};
+
+int32_t wmwl_test_foreign_toplevel(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    TToplevel t;
+    memset(&t, 0, sizeof t);
+    TMapWin mw;
+    memset(&mw, 0, sizeof mw);
+    struct zwlr_foreign_toplevel_manager_v1 *mgr = NULL;
+    struct ext_foreign_toplevel_list_v1 *list = NULL;
+    if (!tc_map_toplevel(c, 0, 0, 120, 90, &mw)) goto out;
+    xdg_toplevel_set_title(mw.tl, "foreign-test");
+    xdg_toplevel_set_app_id(mw.tl, "test.foreign");
+    tc_pump(c, 6);
+    mgr = tc_bind(c, "zwlr_foreign_toplevel_manager_v1", &zwlr_foreign_toplevel_manager_v1_interface, 3);
+    list = tc_bind(c, "ext_foreign_toplevel_list_v1", &ext_foreign_toplevel_list_v1_interface, 1);
+    if (mgr == NULL || list == NULL) goto out;
+    zwlr_foreign_toplevel_manager_v1_add_listener(mgr, &ttl_manager_listener, &t);
+    tc_pump(c, 8);
+    if (t.toplevels < 1 || t.handle == NULL) goto out;
+    tc_pump(c, 8);
+    if (!t.title_seen || !t.app_id_seen || !t.done) goto out;
+    if (strcmp(t.title, "foreign-test") != 0) goto out;
+    rc = 1;
+out:
+    if (mgr != NULL) zwlr_foreign_toplevel_manager_v1_destroy(mgr);
+    if (list != NULL) ext_foreign_toplevel_list_v1_destroy(list);
+    tc_map_win_destroy(&mw);
+    tc_close(c);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* fifo + commit-timing: a held commit keeps the old content until the        */
+/* refresh/timestamp constraint clears                                          */
+/* ------------------------------------------------------------------------- */
+
+static uint8_t test_pixel_red(WmwlHost *h, int32_t x, int32_t y) {
+    size_t len = (size_t)h->width * 4u * (size_t)h->height;
+    uint8_t *px = malloc(len);
+    uint8_t r = 0;
+    if (px != NULL && wmwl_capture_rgba(host_handle(), 0, 0, h->width, h->height, px, len)) {
+        r = px[((size_t)y * (size_t)h->width + (size_t)x) * 4u];
+    }
+    free(px);
+    return r;
+}
+
+int32_t wmwl_test_fifo(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    int stage = 0;
+    TMapWin mw;
+    memset(&mw, 0, sizeof mw);
+    struct wp_fifo_manager_v1 *fm = NULL;
+    struct wp_commit_timing_manager_v1 *ctm = NULL;
+    struct wp_fifo_v1 *fifo = NULL;
+    struct wp_commit_timer_v1 *timer = NULL;
+    uint8_t *adata = NULL, *bdata = NULL, *cdata = NULL;
+    if (!tc_map_toplevel(c, 0, 0, 64, 64, &mw)) goto out;
+    fm = tc_bind(c, "wp_fifo_manager_v1", &wp_fifo_manager_v1_interface, 1);
+    ctm = tc_bind(c, "wp_commit_timing_manager_v1", &wp_commit_timing_manager_v1_interface, 1);
+    if (fm == NULL || ctm == NULL) goto out;
+    fifo = wp_fifo_manager_v1_get_fifo(fm, mw.surf);
+    timer = wp_commit_timing_manager_v1_get_timer(ctm, mw.surf);
+    struct wl_buffer *a = tc_shm_buffer(c, 64, 64, &adata);
+    struct wl_buffer *b = tc_shm_buffer(c, 64, 64, &bdata);
+    struct wl_buffer *d = tc_shm_buffer(c, 64, 64, &cdata);
+    if (a == NULL || b == NULL || d == NULL) goto out;
+    /* memory is BGRA (the shader swaps r/b): red, green, blue */
+    for (size_t i = 0; i < 64u * 64u; i++) {
+        adata[i * 4 + 0] = 0; adata[i * 4 + 1] = 0; adata[i * 4 + 2] = 255; adata[i * 4 + 3] = 255;
+        bdata[i * 4 + 0] = 0; bdata[i * 4 + 1] = 255; bdata[i * 4 + 2] = 0; bdata[i * 4 + 3] = 255;
+        cdata[i * 4 + 0] = 255; cdata[i * 4 + 1] = 255; cdata[i * 4 + 2] = 255; cdata[i * 4 + 3] = 255;
+    }
+    wl_surface_attach(mw.surf, a, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 6);
+    stage = 1;
+    if (test_pixel_red(h, 10, 10) < 200) goto out;  /* red shown */
+    /* fifo: set the barrier, then a commit that must wait for it */
+    wp_fifo_v1_set_barrier(fifo);
+    wl_surface_attach(mw.surf, b, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wp_fifo_v1_wait_barrier(fifo);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 6);
+    stage = 2;
+    if (test_pixel_red(h, 10, 10) < 200) goto out;  /* green still held: red */
+    wmwl_flush(handle);                             /* a present clears the barrier */
+    tc_pump(c, 4);
+    stage = 3;
+    if (test_pixel_red(h, 10, 10) > 60) goto out;   /* green now shown */
+    /* commit-timing: a future timestamp holds the commit until it expires */
+    uint64_t when = now_ns() + 30000000ull;
+    uint64_t sec = when / 1000000000ull;
+    wp_commit_timer_v1_set_timestamp(timer, (uint32_t)(sec >> 32), (uint32_t)sec,
+                                    (uint32_t)(when % 1000000000ull));
+    wl_surface_attach(mw.surf, d, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 6);
+    stage = 4;
+    if (test_pixel_red(h, 10, 10) > 60) goto out;   /* blue held: still green */
+    tc_pump_wait(c, 80);
+    stage = 5;
+    if (test_pixel_red(h, 10, 10) < 200) goto out;  /* blue now shown (R=255) */
+    rc = 1;
+out:
+    if (rc != 1) fprintf(stderr, "instantwm[test]: fifo failed at stage %d\n", stage);
+    if (adata != NULL) munmap(adata, 64u * 64u * 4u);
+    if (bdata != NULL) munmap(bdata, 64u * 64u * 4u);
+    if (cdata != NULL) munmap(cdata, 64u * 64u * 4u);
+    if (fifo != NULL) wp_fifo_v1_destroy(fifo);
+    if (timer != NULL) wp_commit_timer_v1_destroy(timer);
+    if (fm != NULL) wp_fifo_manager_v1_destroy(fm);
+    if (ctm != NULL) wp_commit_timing_manager_v1_destroy(ctm);
+    tc_map_win_destroy(&mw);
+    tc_close(c);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* wlr-output-management + wlr-output-power-management                        */
+/* ------------------------------------------------------------------------- */
+
+typedef struct TOutMgmt {
+    int head_seen, name_seen, enabled_seen, mode_seen, done_seen;
+    int32_t mode_w, mode_h;
+    uint32_t serial;
+    struct zwlr_output_head_v1 *head;
+    int succeeded, failed;
+    int power_mode, power_seen;
+} TOutMgmt;
+
+static void tom_mode_size(void *data, struct zwlr_output_mode_v1 *m, int32_t w, int32_t h) {
+    (void)m;
+    TOutMgmt *t = data;
+    t->mode_seen = 1;
+    t->mode_w = w;
+    t->mode_h = h;
+}
+static void tom_mode_refresh(void *data, struct zwlr_output_mode_v1 *m, int32_t r) { (void)data; (void)m; (void)r; }
+static void tom_mode_preferred(void *data, struct zwlr_output_mode_v1 *m) { (void)data; (void)m; }
+static void tom_mode_finished(void *data, struct zwlr_output_mode_v1 *m) { (void)data; (void)m; }
+static const struct zwlr_output_mode_v1_listener tom_mode_listener = {
+    .size = tom_mode_size, .refresh = tom_mode_refresh,
+    .preferred = tom_mode_preferred, .finished = tom_mode_finished,
+};
+
+static void tom_head_name(void *data, struct zwlr_output_head_v1 *h, const char *name) {
+    (void)h; (void)name;
+    ((TOutMgmt *)data)->name_seen = 1;
+}
+static void tom_head_desc(void *data, struct zwlr_output_head_v1 *h, const char *d) { (void)data; (void)h; (void)d; }
+static void tom_head_phys(void *data, struct zwlr_output_head_v1 *h, int32_t w, int32_t ht) { (void)data; (void)h; (void)w; (void)ht; }
+static void tom_head_mode(void *data, struct zwlr_output_head_v1 *h, struct zwlr_output_mode_v1 *m) {
+    (void)h;
+    zwlr_output_mode_v1_add_listener(m, &tom_mode_listener, data);
+}
+static void tom_head_enabled(void *data, struct zwlr_output_head_v1 *h, int32_t e) {
+    (void)h; (void)e;
+    ((TOutMgmt *)data)->enabled_seen = 1;
+}
+static void tom_head_current_mode(void *data, struct zwlr_output_head_v1 *h, struct zwlr_output_mode_v1 *m) { (void)data; (void)h; (void)m; }
+static void tom_head_position(void *data, struct zwlr_output_head_v1 *h, int32_t x, int32_t y) { (void)data; (void)h; (void)x; (void)y; }
+static void tom_head_transform(void *data, struct zwlr_output_head_v1 *h, int32_t tr) { (void)data; (void)h; (void)tr; }
+static void tom_head_scale(void *data, struct zwlr_output_head_v1 *h, wl_fixed_t sc) { (void)data; (void)h; (void)sc; }
+static void tom_head_finished(void *data, struct zwlr_output_head_v1 *h) { (void)data; (void)h; }
+static void tom_head_make(void *data, struct zwlr_output_head_v1 *h, const char *m) { (void)data; (void)h; (void)m; }
+static void tom_head_model(void *data, struct zwlr_output_head_v1 *h, const char *m) { (void)data; (void)h; (void)m; }
+static void tom_head_serial(void *data, struct zwlr_output_head_v1 *h, const char *sn) { (void)data; (void)h; (void)sn; }
+static const struct zwlr_output_head_v1_listener tom_head_listener = {
+    .name = tom_head_name, .description = tom_head_desc, .physical_size = tom_head_phys,
+    .mode = tom_head_mode, .enabled = tom_head_enabled, .current_mode = tom_head_current_mode,
+    .position = tom_head_position, .transform = tom_head_transform, .scale = tom_head_scale,
+    .finished = tom_head_finished, .make = tom_head_make, .model = tom_head_model,
+    .serial_number = tom_head_serial,
+};
+
+static void tom_manager_head(void *data, struct zwlr_output_manager_v1 *m, struct zwlr_output_head_v1 *h) {
+    (void)m;
+    TOutMgmt *t = data;
+    t->head_seen = 1;
+    t->head = h;
+    /* Head events follow immediately: the listener must exist first. */
+    zwlr_output_head_v1_add_listener(h, &tom_head_listener, t);
+}
+static void tom_manager_done(void *data, struct zwlr_output_manager_v1 *m, uint32_t serial) {
+    (void)m;
+    TOutMgmt *t = data;
+    t->serial = serial;
+    t->done_seen = 1;
+}
+static void tom_manager_finished(void *data, struct zwlr_output_manager_v1 *m) { (void)data; (void)m; }
+static const struct zwlr_output_manager_v1_listener tom_manager_listener = {
+    .head = tom_manager_head, .done = tom_manager_done, .finished = tom_manager_finished,
+};
+
+static void tom_cfg_succeeded(void *data, struct zwlr_output_configuration_v1 *cfg) { (void)cfg; ((TOutMgmt *)data)->succeeded = 1; }
+static void tom_cfg_failed(void *data, struct zwlr_output_configuration_v1 *cfg) { (void)cfg; ((TOutMgmt *)data)->failed = 1; }
+static const struct zwlr_output_configuration_v1_listener tom_config_listener = {
+    .succeeded = tom_cfg_succeeded, .failed = tom_cfg_failed,
+};
+
+int32_t wmwl_test_output_management(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    int stage = 0;
+    TOutMgmt t;
+    memset(&t, 0, sizeof t);
+    struct zwlr_output_manager_v1 *mgr = NULL;
+    struct zwlr_output_configuration_v1 *cfg = NULL;
+    stage = 1;
+    if (c->output == NULL) goto out;
+    mgr = tc_bind(c, "zwlr_output_manager_v1", &zwlr_output_manager_v1_interface, 4);
+    stage = 2;
+    if (mgr == NULL) goto out;
+    zwlr_output_manager_v1_add_listener(mgr, &tom_manager_listener, &t);
+    tc_pump(c, 8);
+    stage = 3;
+    if (!t.head_seen || !t.name_seen || !t.enabled_seen || !t.mode_seen || !t.done_seen) goto out;
+    stage = 4;
+    if (t.mode_w != h->width || t.mode_h != h->height) goto out;
+    cfg = zwlr_output_manager_v1_create_configuration(mgr, t.serial);
+    zwlr_output_configuration_v1_add_listener(cfg, &tom_config_listener, &t);
+    struct zwlr_output_configuration_head_v1 *ch = zwlr_output_configuration_v1_enable_head(cfg, t.head);
+    zwlr_output_configuration_head_v1_set_custom_mode(ch, 200, 150, 60000);
+    zwlr_output_configuration_v1_apply(cfg);
+    tc_pump(c, 8);
+    stage = 5;
+    if (!t.succeeded) goto out;
+    WmwlScreen scr;
+    stage = 6;
+    if (!wmwl_screen(handle, &scr)) goto out;
+    stage = 7;
+    if (scr.width != 200 || scr.height != 150) goto out;
+    rc = 1;
+out:
+    if (rc != 1) fprintf(stderr, "instantwm[test]: output management failed at stage %d (mode %dx%d, screen %dx%d, succ %d failed %d, disp err %d)\n", stage, t.mode_w, t.mode_h, h->width, h->height, t.succeeded, t.failed, wl_display_get_error(c->display));
+    if (cfg != NULL) zwlr_output_configuration_v1_destroy(cfg);
+    if (mgr != NULL) zwlr_output_manager_v1_destroy(mgr);
+    tc_close(c);
+    return rc;
+}
+
+static void top_mode(void *data, struct zwlr_output_power_v1 *p, uint32_t mode) {
+    (void)p;
+    TOutMgmt *t = data;
+    t->power_mode = (int)mode;
+    t->power_seen = 1;
+}
+static void top_failed(void *data, struct zwlr_output_power_v1 *p) { (void)data; (void)p; }
+static const struct zwlr_output_power_v1_listener top_listener = {
+    .mode = top_mode, .failed = top_failed,
+};
+
+int32_t wmwl_test_output_power(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    TOutMgmt t;
+    memset(&t, 0, sizeof t);
+    struct zwlr_output_power_manager_v1 *pm = NULL;
+    struct zwlr_output_power_v1 *pw = NULL;
+    if (c->output == NULL) goto out;
+    pm = tc_bind(c, "zwlr_output_power_manager_v1", &zwlr_output_power_manager_v1_interface, 1);
+    if (pm == NULL) goto out;
+    pw = zwlr_output_power_manager_v1_get_output_power(pm, c->output);
+    zwlr_output_power_v1_add_listener(pw, &top_listener, &t);
+    tc_pump(c, 6);
+    if (!t.power_seen || t.power_mode != ZWLR_OUTPUT_POWER_V1_MODE_ON) goto out;
+    zwlr_output_power_v1_set_mode(pw, ZWLR_OUTPUT_POWER_V1_MODE_OFF);
+    tc_pump(c, 6);
+    if (t.power_mode != ZWLR_OUTPUT_POWER_V1_MODE_OFF) goto out;
+    size_t len = (size_t)h->width * 4u * (size_t)h->height;
+    uint8_t *px = malloc(len);
+    if (px == NULL) goto out;
+    if (!wmwl_capture_rgba(handle, 0, 0, h->width, h->height, px, len)) {
+        free(px);
+        rc = -1; /* no GL: skip */
+        goto out;
+    }
+    int black = 1;
+    for (size_t i = 0; i < len; i += 4) {
+        if (px[i] != 0 || px[i + 1] != 0 || px[i + 2] != 0) { black = 0; break; }
+    }
+    free(px);
+    if (!black) goto out;
+    zwlr_output_power_v1_set_mode(pw, ZWLR_OUTPUT_POWER_V1_MODE_ON);
+    tc_pump(c, 6);
+    if (t.power_mode != ZWLR_OUTPUT_POWER_V1_MODE_ON) goto out;
+    rc = 1;
+out:
+    if (pw != NULL) zwlr_output_power_v1_destroy(pw);
+    if (pm != NULL) zwlr_output_power_manager_v1_destroy(pm);
     tc_close(c);
     return rc;
 }

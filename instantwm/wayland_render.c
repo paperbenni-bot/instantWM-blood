@@ -49,7 +49,7 @@ static void pool_unref(WmwlShmPool *pool) {
     }
 }
 
-static void buffer_resource_destroy(struct wl_resource *res) {
+void buffer_resource_destroy(struct wl_resource *res) {
     WmwlBuffer *b = wl_resource_get_user_data(res);
     if (b == NULL) return;
     b->resource = NULL;
@@ -58,6 +58,7 @@ static void buffer_resource_destroy(struct wl_resource *res) {
         b->attached_to = NULL;
     }
     buffer_gl_free(b);
+    dmabuf_buffer_cleanup(b);
     wl_list_remove(&b->link);
     WmwlShmPool *pool = b->pool;
     free(b);
@@ -69,7 +70,7 @@ static void buffer_destroy_req(struct wl_client *client, struct wl_resource *res
     wl_resource_destroy(res);
 }
 
-static const struct wl_buffer_interface buffer_impl = {
+const struct wl_buffer_interface buffer_impl = {
     .destroy = buffer_destroy_req,
 };
 
@@ -347,9 +348,10 @@ static int gl_init_headless(WmwlHost *h) {
     return gl_init(h);
 }
 
-void draw_quad(WmwlHost *h, float x, float y, float w, float ht,
-                      GLuint tex, int mode, float r, float g, float b, float a,
-                      int scissor, int scx, int scy, int scw, int sch) {
+void draw_quad_uv(WmwlHost *h, float x, float y, float w, float ht,
+                  GLuint tex, int mode, float r, float g, float b, float a,
+                  float u0, float v0, float u1, float v1,
+                  int scissor, int scx, int scy, int scw, int sch) {
     if (!h->gl_ready) return;
     /* Only a *requested* scissor needs a non-empty rectangle. Calls that pass
      * scissor=0 (solid fills, the bar overlay) have no clip and must draw. */
@@ -358,12 +360,12 @@ void draw_quad(WmwlHost *h, float x, float y, float w, float ht,
     float vp_h = (float)h->height;
     float x0 = x, y0 = y, x1 = x + w, y1 = y + ht;
     GLfloat verts[24] = {
-        x0, y0, 0.0f, 0.0f,
-        x1, y0, 1.0f, 0.0f,
-        x1, y1, 1.0f, 1.0f,
-        x0, y0, 0.0f, 0.0f,
-        x1, y1, 1.0f, 1.0f,
-        x0, y1, 0.0f, 1.0f,
+        x0, y0, u0, v0,
+        x1, y0, u1, v0,
+        x1, y1, u1, v1,
+        x0, y0, u0, v0,
+        x1, y1, u1, v1,
+        x0, y1, u0, v1,
     };
     glUseProgram(h->program);
     glUniform2f(h->uni_size, vp_w, vp_h);
@@ -390,6 +392,13 @@ void draw_quad(WmwlHost *h, float x, float y, float w, float ht,
     if (scissor) glDisable(GL_SCISSOR_TEST);
 }
 
+void draw_quad(WmwlHost *h, float x, float y, float w, float ht,
+               GLuint tex, int mode, float r, float g, float b, float a,
+               int scissor, int scx, int scy, int scw, int sch) {
+    draw_quad_uv(h, x, y, w, ht, tex, mode, r, g, b, a, 0.0f, 0.0f, 1.0f, 1.0f,
+                 scissor, scx, scy, scw, sch);
+}
+
 static void draw_solid(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht, uint32_t argb) {
     float a = (float)((argb >> 24) & 0xFFu) / 255.0f;
     float r = (float)((argb >> 16) & 0xFFu) / 255.0f;
@@ -399,6 +408,29 @@ static void draw_solid(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht,
 }
 
 static GLuint buffer_texture(WmwlBuffer *b) {
+    if (b->kind == WM_BUF_DMABUF) return dmabuf_texture(b);
+    if (b->kind == WM_BUF_SOLID) {
+        /* wp_single_pixel_buffer_v1: a 1x1 texture of the requested colour,
+         * stretched to the surface by the caller. The shader swaps red and
+         * blue (shm ARGB is BGRA in memory), so store B,G,R,A. */
+        if (b->tex_valid) return b->tex;
+        if (b->tex == 0) glGenTextures(1, &b->tex);
+        glBindTexture(GL_TEXTURE_2D, b->tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        uint8_t px[4] = {
+            (uint8_t)(b->solid_argb & 0xFFu),
+            (uint8_t)((b->solid_argb >> 8) & 0xFFu),
+            (uint8_t)((b->solid_argb >> 16) & 0xFFu),
+            (uint8_t)((b->solid_argb >> 24) & 0xFFu),
+        };
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        b->tex_valid = 1;
+        return b->tex;
+    }
     if (b->pool == NULL || b->pool->data == NULL) return 0;
     if (b->tex_valid) return b->tex;
     /* The pool can be resized (even shrunk) after the buffer was created:
@@ -438,7 +470,20 @@ static void draw_surface_quad(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y)
     int scale = surface_scale(s);
     int32_t w = s->bw / scale;
     int32_t ht = s->bh / scale;
-    int xrgb = s->buffer->format == WL_SHM_FORMAT_XRGB8888;
+    int opaque = buffer_opaque(s->buffer);
+    /* wp_viewporter: destination size overrides the buffer size, source rect
+     * selects a sub-rectangle (in surface coordinates, so scaled by the
+     * buffer scale to reach texel space). */
+    if (s->buffer->kind == WM_BUF_SOLID && s->sw > 0) { w = s->sw; ht = s->sh > 0 ? s->sh : s->sw; }
+    if (s->vp_dst_set) { w = s->vp_dst_w; ht = s->vp_dst_h; }
+    float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+    if (s->vp_src_set && s->bw > 0 && s->bh > 0) {
+        u0 = (float)(s->vp_src_x * (double)scale / (double)s->bw);
+        v0 = (float)(s->vp_src_y * (double)scale / (double)s->bh);
+        u1 = (float)((s->vp_src_x + s->vp_src_w) * (double)scale / (double)s->bw);
+        v1 = (float)((s->vp_src_y + s->vp_src_h) * (double)scale / (double)s->bh);
+    }
+    float alpha = (float)s->alpha_modifier / 65536.0f;
     int32_t dx = x, dy = y;
     int32_t scx = x, scy = y, cw, ch;
     if (s->role == WM_ROLE_SUBSURFACE) {
@@ -459,11 +504,17 @@ static void draw_surface_quad(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y)
         scx = s->sx;
         scy = s->sy;
     }
-    draw_quad(h, (float)dx, (float)dy, (float)w, (float)ht, tex, xrgb ? 2 : 1,
-              1.0f, 1.0f, 1.0f, 1.0f, 1, scx, scy, cw, ch);
+    draw_quad_uv(h, (float)dx, (float)dy, (float)w, (float)ht, tex, opaque ? 2 : 1,
+                 1.0f, 1.0f, 1.0f, alpha, u0, v0, u1, v1, 1, scx, scy, cw, ch);
 }
 
 void draw_surface_tree(WmwlHost *h, WmwlSurface *s) {
+    /* Explicit sync: never sample the buffer before its acquire point is
+     * signalled; the syncobj fd wakes the loop and the frame retries. */
+    if (!sync_surface_ready(s)) {
+        h->sync_blocked = 1;
+        return;
+    }
     if (s->wm_mapped || s->layer_mapped || s->role == WM_ROLE_POPUP) {
         if (s->border_w > 0 && s->wm_mapped) {
             draw_solid(h, s->sx - s->border_w, s->sy - s->border_w,
@@ -483,6 +534,13 @@ void draw_surface_tree(WmwlHost *h, WmwlSurface *s) {
  * window surface, and the test capture hook renders into an offscreen FBO. */
 static void render_scene(WmwlHost *h) {
     glViewport(0, 0, h->width, h->height);
+    /* Output power management "off" (or a disabled head) blanks the output:
+     * black, no scene. */
+    if (h->output_power_off || !h->output_enabled) {
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        return;
+    }
     glClearColor(0.09f, 0.10f, 0.13f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
@@ -541,9 +599,15 @@ static const struct wl_callback_listener host_frame_listener = { host_frame_done
 void render(WmwlHost *h) {
     if (h->host_display == NULL) {
         /* Headless: no pixels, but frame callbacks still complete so hosted
-         * clients do not stall in tests. */
+         * clients do not stall in tests. A logical present also satisfies
+         * explicit-sync points, fifo barriers and presentation feedback. */
         WmwlSurface *s;
-        wl_list_for_each(s, &h->surfaces, link) surface_send_frame_done(s, now_ms());
+        wl_list_for_each(s, &h->surfaces, link) {
+            surface_send_frame_done(s, now_ms());
+            sync_surface_presented(s);
+            surface_ext_presented(s);
+        }
+        presentation_present(h);
         h->dirty = 0;
         return;
     }
@@ -552,14 +616,18 @@ void render(WmwlHost *h) {
     uint64_t now = now_ns();
     /* At most one frame in flight: the parent's frame callback paces us, so
      * a burst of events coalesces into one present instead of a vsync wait
-     * per event. The swap itself is non-blocking (swap interval 0). */
-    if (h->host_frame_pending) {
-        if (now - h->host_frame_requested_ns < WM_HOST_FRAME_TIMEOUT_NS) return;
-        h->host_frame_pending = 0; /* callback lost: do not stall forever */
+     * per event. The swap itself is non-blocking (swap interval 0). A client
+     * that asked for tearing (wp_tearing_control_v1 async hint) bypasses the
+     * pacing. */
+    if (!h->tearing_async) {
+        if (h->host_frame_pending) {
+            if (now - h->host_frame_requested_ns < WM_HOST_FRAME_TIMEOUT_NS) return;
+            h->host_frame_pending = 0; /* callback lost: do not stall forever */
+        }
+        /* Rate limit even without callbacks: a skipped frame stays dirty and
+         * the next tick presents the latest state. */
+        if (h->last_present_ns != 0 && now - h->last_present_ns < WM_HOST_FRAME_NS / 2ull) return;
     }
-    /* Rate limit even without callbacks: a skipped frame stays dirty and the
-     * next tick presents the latest state. */
-    if (h->last_present_ns != 0 && now - h->last_present_ns < WM_HOST_FRAME_NS / 2ull) return;
 
     /* The callback must be requested before the swap commits the surface. */
     if (h->host_surface != NULL) {
@@ -576,14 +644,23 @@ void render(WmwlHost *h) {
     eglSwapBuffers(h->egl_display, h->egl_surface);
     h->last_present_ns = now;
 
+    int blocked = h->sync_blocked;
+    h->sync_blocked = 0;
     WmwlSurface *s;
-    wl_list_for_each(s, &h->surfaces, link) surface_send_frame_done(s, now_ms());
+    wl_list_for_each(s, &h->surfaces, link) {
+        surface_send_frame_done(s, now_ms());
+        /* A presented frame satisfies the explicit-sync points it carried and
+         * clears fifo barriers (a latching deadline passed). */
+        sync_surface_presented(s);
+        surface_ext_presented(s);
+    }
+    presentation_present(h);
 
     WmwlBuffer *b;
     wl_list_for_each(b, &h->buffers, link) {
         if (b->busy && b->attached_to != NULL && b->attached_to->buffer == b) buffer_send_release(b);
     }
-    h->dirty = 0;
+    h->dirty = blocked ? 1 : 0;
 }
 int32_t wmwl_capture_rgba(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t ht,
                          uint8_t *out, size_t len) {

@@ -219,6 +219,15 @@ void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
             return;
         }
     }
+    /* keyboard-shortcuts-inhibit: an inhibited focused surface gets every key,
+     * the WM sees none of them (its bindings are suppressed). */
+    {
+        WmwlSurface *target = h->popup_grab != NULL ? h->popup_grab : h->focused;
+        if (target != NULL && target->shortcuts_inhibited > 0 && h->popup_grab == NULL) {
+            key_send_to_focus(h, evdev, pressed);
+            return;
+        }
+    }
     if (pressed) {
         xkb_keysym_t sym = xkb_state_key_get_one_sym(h->xkb_state, kc);
         WmwlEvent ev = event_new(WM_EVENT_KEY_PRESS, 0);
@@ -238,11 +247,16 @@ void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
 }
 
 void host_pointer_motion(WmwlHost *h, double x, double y) {
-    h->pointer_x = x;
-    h->pointer_y = y;
+    double ox = h->pointer_x, oy = h->pointer_y;
+    int locked = 0;
+    pointer_constraints_filter(h, &x, &y, &locked);
+    if (!locked) {
+        h->pointer_x = x;
+        h->pointer_y = y;
+    }
     idle_activity(h);
-    NESTED_DEBUG("motion %.1f,%.1f\n", x, y);
-    if (h->session_lock == NULL) {
+    NESTED_DEBUG("motion %.1f,%.1f%s\n", x, y, locked ? " (locked)" : "");
+    if (!locked && h->session_lock == NULL) {
         WmwlEvent ev = event_new(WM_EVENT_MOTION, 0);
         ev.x = (int32_t)x;
         ev.y = (int32_t)y;
@@ -265,7 +279,8 @@ void host_pointer_motion(WmwlHost *h, double x, double y) {
             h->hover_win = win;
         }
     }
-    pointer_focus_update(h, 1);
+    pointer_focus_update(h, locked ? 0 : 1);
+    relative_motion_send(h, x - ox, y - oy);
     if (h->drag_active) drag_motion(h);
 }
 
@@ -542,6 +557,7 @@ static void host_xdg_toplevel_configure(void *data, struct xdg_toplevel *tl, int
     h->height = nh;
     if (h->host_egl_window != NULL) wl_egl_window_resize(h->host_egl_window, nw, nh, 0, 0);
     output_send_mode(h);
+    xdg_outputs_update(h);
     WmwlEvent ev = event_new(WM_EVENT_RANDR_NOTIFY, 0);
     ev.w = nw;
     ev.h = nh;

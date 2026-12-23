@@ -284,6 +284,12 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     h->fractional_scale_global = wl_global_create(h->display, &wp_fractional_scale_manager_v1_interface, 1, h, fractional_scale_bind);
     h->text_input_global = wl_global_create(h->display, &zwp_text_input_manager_v3_interface, 1, h, text_input_bind);
     h->toplevel_icon_global = wl_global_create(h->display, &xdg_toplevel_icon_manager_v1_interface, 1, h, toplevel_icon_bind);
+    dmabuf_register(h);
+    input_ext_register(h);
+    desktop_ext_register(h);
+    data_control_register(h);
+    toplevel_ext_register(h);
+    output_ext_register(h);
     if (h->compositor_global == NULL || h->shm_global == NULL || h->seat_global == NULL
         || h->output_global == NULL || h->xdg_wm_base_global == NULL) return 0;
 
@@ -338,6 +344,7 @@ static void host_reset(WmwlHost *h) {
     wl_list_init(&h->pointer_resources);
     wl_list_init(&h->output_resources);
     wl_list_init(&h->touch_resources);
+    wl_list_init(&h->relative_pointers);
     wl_list_init(&h->data_sources);
     wl_list_init(&h->data_devices);
     wl_list_init(&h->primary_sources);
@@ -346,6 +353,12 @@ static void host_reset(WmwlHost *h) {
     wl_list_init(&h->idle_inhibitors);
     wl_list_init(&h->idle_notifications);
     wl_list_init(&h->copy_frames);
+    wl_list_init(&h->xdg_outputs);
+    wl_list_init(&h->foreign_exports);
+    wl_list_init(&h->foreign_managers);
+    wl_list_init(&h->foreign_handles);
+    wl_list_init(&h->output_heads);
+    h->output_enabled = 1;
     h->scale = 1;
     h->idle_last_activity = now_ms();
 }
@@ -495,6 +508,7 @@ void wmwl_close(uint64_t handle) {
     host_disconnect(h);
     display_teardown(h);
     xkb_teardown(h);
+    syncobj_teardown(h);
     wm_selection_clear(h);
     child_env_restore();
 
@@ -510,6 +524,8 @@ int32_t wmwl_fd(uint64_t handle) {
 int32_t wmwl_flush(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 0;
+    /* Wake the frame for explicit-sync points the client's GPU has finished. */
+    sync_pump(h);
     if (h->dirty) render(h);
     wl_display_flush_clients(h->display);
     if (h->host_display != NULL) wl_display_flush(h->host_display);

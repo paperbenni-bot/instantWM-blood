@@ -257,6 +257,7 @@ enum {
     WM_PROP_MAXIMIZED = 8u,
     WM_PROP_TRANSIENT = 16u,
     WM_PROP_ACTIVATED = 32u,
+    WM_PROP_DIALOG = 64u,
 };
 
 /* Property ids carried in WmwlEvent.mode for WM_EVENT_PROPERTY_NOTIFY. */
@@ -310,12 +311,30 @@ typedef struct WmwlShmPool {
     int fd;        /* dup of the client fd, kept for resize */
 } WmwlShmPool;
 
+/* Buffer kinds: a shm pool mapping, an imported linux-dmabuf plane set, or
+ * the colour-only wp_single_pixel_buffer_v1. */
+enum {
+    WM_BUF_SHM = 0,
+    WM_BUF_DMABUF,
+    WM_BUF_SOLID,
+};
+
 struct WmwlBuffer {
     struct wl_resource *resource;
     WmwlShmPool *pool;
+    int kind;                 /* WM_BUF_* */
     int32_t offset;           /* byte offset into the pool's mapping */
     int32_t w, h, stride;
     uint32_t format;
+    /* dmabuf planes (fds owned by this buffer, closed on destroy) */
+    uint64_t modifier;
+    int nplanes;
+    int plane_fd[4];
+    uint32_t plane_offset[4];
+    uint32_t plane_stride[4];
+    EGLImageKHR egl_image;
+    /* single-pixel-buffer */
+    uint32_t solid_argb;
     int busy;                 /* attached to a surface: a release is owed */
     WmwlSurface *attached_to;
     GLuint tex;
@@ -323,6 +342,16 @@ struct WmwlBuffer {
     struct wl_list link;       /* host->buffers */
 };
 
+
+/* A wl_region's rectangle list (input regions, pointer confinement). */
+typedef struct WmwlRegionRect {
+    int32_t x, y, w, h;
+} WmwlRegionRect;
+
+typedef struct WmwlRegion {
+    int count, cap;
+    WmwlRegionRect *rects;
+} WmwlRegion;
 
 /* One xdg_positioner's state (see the pure solver in the xdg section). */
 typedef struct WmwlPositioner {
@@ -439,6 +468,81 @@ struct WmwlSurface {
     /* protocol role objects owned by this surface */
     struct wl_resource *decoration_res;
     struct wl_resource *fractional_scale_res;
+
+    /* explicit synchronization (linux-drm-syncobj-v1) */
+    struct wl_resource *syncobj_res;
+    int acquire_handle;       /* imported drm syncobj handle, -1 when unset */
+    uint64_t acquire_point;
+    int acquire_set;
+    int release_handle;
+    uint64_t release_point;
+    int release_set;
+    struct wl_event_source *acquire_source;
+    int pending_acquire_set, pending_release_set;
+    int pending_acquire_handle, pending_release_handle;
+    uint64_t pending_acquire_point, pending_release_point;
+    int attach_pending;       /* a wl_surface.attach happened since commit */
+
+    /* pointer constraints: at most one lock and one confine per surface */
+    struct wl_resource *lock_res;
+    struct wl_resource *confine_res;
+    int confine_count;
+    WmwlRegionRect confine_rects[16];
+
+    /* keyboard-shortcuts-inhibit: >0 while an inhibitor for this surface
+     * exists. Input then bypasses the WM (keys go straight to the client). */
+    int shortcuts_inhibited;
+
+    /* wp_viewporter: source rect (surface coordinates) and destination size,
+     * double-buffered (pending fields latched at commit). */
+    struct wl_resource *viewport_res;
+    int vp_src_set, vp_dst_set;
+    int vp_pending_src, vp_pending_dst;
+    int vp_psrc_valid, vp_pdst_valid;
+    double vp_src_x, vp_src_y, vp_src_w, vp_src_h;
+    double vp_psrc_x, vp_psrc_y, vp_psrc_w, vp_psrc_h;
+    int32_t vp_dst_w, vp_dst_h;
+    int32_t vp_pdst_w, vp_pdst_h;
+
+    /* wp_alpha_modifier_v1: multiplier in wl_fixed (0x10000 = opaque). */
+    struct wl_resource *alpha_res;
+    uint32_t alpha_modifier;
+    uint32_t alpha_pending_value;
+    int alpha_pending;
+
+    /* wp_content_type_v1 */
+    struct wl_resource *content_type_res;
+    uint32_t content_type;
+    uint32_t content_type_pending_value;
+    int content_type_pending;
+
+    /* wp_fifo_v1 and wp_commit_timing_v1 */
+    struct wl_resource *fifo_res;
+    int fifo_set_pending, fifo_wait_pending, fifo_barrier;
+    struct wl_resource *commit_timer_res;
+    uint64_t commit_time_ns;
+    int commit_timed;
+    struct wl_event_source *commit_timer;
+
+    /* Buffer held back by fifo/commit-timing until the constraint clears. */
+    WmwlBuffer *pending_buffer;
+    /* Previous buffer kept alive across attach->commit so a held commit can
+     * restore the old content. */
+    WmwlBuffer *held_prev;
+
+    /* wp_presentation_feedback objects waiting for the next present.
+     * commit_gen counts commits; a feedback created for commit N+1 is only
+     * discarded once a newer commit arrives. */
+    struct wl_list present_feedbacks;
+    int commit_gen;
+
+    /* wp_tearing_control_v1 */
+    struct wl_resource *tearing_res;
+    uint32_t tearing_hint;
+
+    /* xdg-dialog hint and xdg-toplevel-drag offsets */
+    int dialog_hint;
+    int32_t drag_x_offset, drag_y_offset;
 };
 
 typedef struct WmwlBar {
@@ -630,6 +734,20 @@ struct WmwlHost {
     struct wl_global *fractional_scale_global;
     struct wl_global *text_input_global;
     struct wl_global *toplevel_icon_global;
+    struct wl_global *dmabuf_global;
+    struct wl_global *syncobj_global;
+
+    /* linux-dmabuf: formats/modifiers the GL stack can import (probed once;
+     * empty when EGL has no dma-buf import, then only shm is advertised). */
+    int dmabuf_probed;
+    int dmabuf_import_ok;
+    int dmabuf_modifiers_ok;
+    int dmabuf_format_count;
+    uint32_t dmabuf_formats[32];
+    int dmabuf_mod_counts[32];
+    uint64_t dmabuf_mods[32][16];
+    dev_t dmabuf_main_device;
+    int drm_fd;               /* render node for syncobj waits, -1 when none */
 
     /* xdg-activation tokens: committed tokens with their target surface. */
     WmwlActivationToken activation_tokens[WM_ACTIVATION_TOKENS];
@@ -645,6 +763,7 @@ struct WmwlHost {
     struct wl_list pointer_resources;
     struct wl_list output_resources;
     struct wl_list touch_resources;
+    struct wl_list relative_pointers;
 
     /* clipboard / primary selection / drag-and-drop */
     struct wl_list data_sources;
@@ -763,7 +882,26 @@ struct WmwlHost {
     /* XWayland display reservation, XWM connection and window table. */
     Xwl xwl;
 
+    /* xdg-output objects (refresh when the output size changes) */
+    struct wl_list xdg_outputs;
+    /* xdg-foreign handles exported by clients: handle string -> surface id */
+    struct wl_list foreign_exports;
+    uint32_t present_seq;
+    /* foreign-toplevel managers and their per-toplevel handles */
+    struct wl_list foreign_managers;
+    struct wl_list foreign_handles;
+    /* wlr-output-management heads, serial, and the power/enabled state */
+    struct wl_list output_heads;
+    uint32_t output_serial;
+    int output_enabled;
+    int output_power_off;
+    /* A client asked for tearing (async presentation): skip frame pacing. */
+    int tearing_async;
+
     int dirty;
+    /* Set while a surface with an unsignalled explicit-sync acquire point was
+     * skipped: the frame is re-queued instead of cleared. */
+    int sync_blocked;
     /* Host presentation pacing: one frame in flight at a time, driven by the
      * parent compositor's frame callback. */
     int host_frame_pending;
@@ -785,6 +923,15 @@ struct WmwlHost {
     if (nested_debug_enabled()) fprintf(stderr, "instantwm[nested]: " __VA_ARGS__); \
 } while (0)
 
+/* Where a data source / offer / device came from: the plain clipboard,
+ * primary selection, or one of the privileged data-control protocols. */
+enum {
+    WM_DATA_WL = 0,
+    WM_DATA_PRIMARY,
+    WM_DATA_EXT_CONTROL,
+    WM_DATA_WLR_CONTROL,
+};
+
 struct WmwlDataSource {
     struct wl_resource *resource;
     struct wl_list link;
@@ -793,6 +940,7 @@ struct WmwlDataSource {
     uint32_t actions;
     uint32_t preferred;
     int primary;
+    int kind;      /* WM_DATA_* */
     int alive;
 };
 
@@ -915,6 +1063,7 @@ void drag_motion(WmwlHost *h);
 void drag_drop(WmwlHost *h);
 void data_device_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void primary_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void data_control_register(WmwlHost *h);
 uint32_t wmwl_selection_owner(uint64_t handle, int32_t primary);
 int32_t wmwl_selection_mimes(uint64_t handle, int32_t primary, uint8_t *out, size_t cap);
 int32_t selection_transfer(WmwlHost *h, WmwlDataSource *src, const char *mime, uint8_t *out, size_t cap);
@@ -937,12 +1086,73 @@ int32_t wmwl_test_cursor_name(uint32_t shape, uint8_t *out, size_t cap);
 int32_t wmwl_test_cursor_theme(uint64_t handle);
 int32_t wmwl_test_fractional_scale(int32_t scale);
 
+/* --- wayland_desktop_ext.c: presentation, viewporter, single-pixel, alpha,
+ * content-type, fifo, commit-timing, tearing, xdg-output, xdg-dialog,
+ * xdg-foreign, xdg-toplevel-drag --- */
+void desktop_ext_register(WmwlHost *h);
+void surface_ext_init(WmwlSurface *s);
+void surface_ext_free(WmwlSurface *s);
+int surface_ext_commit(WmwlSurface *s);
+void surface_ext_presented(WmwlSurface *s);
+void presentation_present(WmwlHost *h);
+void xdg_outputs_update(WmwlHost *h);
+void toplevel_ext_register(WmwlHost *h);
+void output_ext_register(WmwlHost *h);
+void toplevel_ext_map(WmwlSurface *s);
+void toplevel_ext_unmap(WmwlSurface *s);
+void toplevel_ext_props(WmwlSurface *s);
+void toplevel_ext_state(WmwlSurface *s);
+
+/* --- wayland_input_ext.c: pointer constraints, relative pointer, pointer
+ * warp, shortcuts inhibit, virtual keyboard, wlr virtual pointer --- */
+void input_ext_register(WmwlHost *h);
+void pointer_constraints_filter(WmwlHost *h, double *x, double *y, int *locked);
+WmwlSurface *pointer_lock_surface(WmwlHost *h);
+void relative_motion_send(WmwlHost *h, double dx, double dy);
+void relative_ptrs_pointer_gone(WmwlPtr *p);
+int region_clamp(WmwlRegionRect *rects, int count, int32_t *x, int32_t *y);
+WmwlRegion *region_of(struct wl_resource *res);
+
+/* --- wayland_dmabuf.c: linux-dmabuf import/feedback and explicit sync --- */
+void dmabuf_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void syncobj_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void dmabuf_buffer_cleanup(WmwlBuffer *b);
+GLuint dmabuf_texture(WmwlBuffer *b);
+int sync_surface_ready(WmwlSurface *s);
+void sync_pump(WmwlHost *h);
+void sync_surface_commit(WmwlSurface *s);
+void sync_surface_presented(WmwlSurface *s);
+void sync_surface_reset(WmwlSurface *s);
+int dmabuf_supported(WmwlHost *h, uint32_t format, uint64_t modifier);
+void dmabuf_probe(WmwlHost *h);
+void dmabuf_register(WmwlHost *h);
+void syncobj_init(WmwlHost *h);
+void syncobj_teardown(WmwlHost *h);
+int buffer_opaque(WmwlBuffer *b);
+int32_t wmwl_test_dmabuf(uint64_t handle);
+int32_t wmwl_test_explicit_sync(uint64_t handle);
+int32_t wmwl_test_input_protocols(uint64_t handle);
+int32_t wmwl_test_presentation(uint64_t handle);
+int32_t wmwl_test_viewport(uint64_t handle);
+int32_t wmwl_test_xdg_output(uint64_t handle);
+int32_t wmwl_test_xdg_foreign(uint64_t handle);
+int32_t wmwl_test_data_control(uint64_t handle);
+int32_t wmwl_test_foreign_toplevel(uint64_t handle);
+int32_t wmwl_test_fifo(uint64_t handle);
+int32_t wmwl_test_output_management(uint64_t handle);
+int32_t wmwl_test_output_power(uint64_t handle);
+
 /* --- wayland_render.c: wl_shm buffers, GLES2 scene renderer (shaders, textures, capture FBO) --- */
+/* The wl_buffer implementation is shared with the dmabuf/single-pixel buffer
+ * creators (one interface, three backing kinds). */
+extern const struct wl_buffer_interface buffer_impl;
+void buffer_resource_destroy(struct wl_resource *res);
 void buffer_send_release(WmwlBuffer *b);
 int shm_buffer_fits(size_t pool_size, int32_t offset, int32_t stride, int32_t height);
 void shm_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 int gl_init(WmwlHost *h);
 void draw_quad(WmwlHost *h, float x, float y, float w, float ht, GLuint tex, int mode, float r, float g, float b, float a, int scissor, int scx, int scy, int scw, int sch);
+void draw_quad_uv(WmwlHost *h, float x, float y, float w, float ht, GLuint tex, int mode, float r, float g, float b, float a, float u0, float v0, float u1, float v1, int scissor, int scx, int scy, int scw, int sch);
 void draw_surface_tree(WmwlHost *h, WmwlSurface *s);
 void render(WmwlHost *h);
 int32_t wmwl_capture_rgba(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out, size_t len);

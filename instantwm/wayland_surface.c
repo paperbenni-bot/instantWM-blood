@@ -89,6 +89,9 @@ static void surface_detach_buffer(WmwlSurface *s) {
 static void surface_free(WmwlSurface *s) {
     WmwlHost *h = s->host;
     xwl_surface_gone(h, s);
+    sync_surface_reset(s);
+    surface_ext_free(s);
+    toplevel_ext_unmap(s);
     stack_remove(s);
     layer_remove(s);
     popup_remove(s);
@@ -138,6 +141,19 @@ static void surface_free(WmwlSurface *s) {
     if (s->fractional_scale_res != NULL) {
         struct wl_resource *r = s->fractional_scale_res;
         s->fractional_scale_res = NULL;
+        wl_resource_destroy(r);
+    }
+    /* Constraint objects reference the surface: tear them down while it is
+     * still alive (the destructors read the cleared fields). */
+    if (s->lock_res != NULL) {
+        struct wl_resource *r = s->lock_res;
+        s->lock_res = NULL;
+        wl_resource_destroy(r);
+    }
+    if (s->confine_res != NULL) {
+        struct wl_resource *r = s->confine_res;
+        s->confine_res = NULL;
+        s->confine_count = 0;
         wl_resource_destroy(r);
     }
     free(s->title);
@@ -193,7 +209,24 @@ static void surface_attach_req(struct wl_client *client, struct wl_resource *res
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
     if (s->role == WM_ROLE_NONE) NESTED_DEBUG("attach roleless surface id=%u buffer=%p\n", (unsigned)s->id, (void *)buffer);
-    surface_detach_buffer(s);
+    /* The buffer switch is finalized at commit: a fifo or commit-timing
+     * constraint may hold this commit, in which case the previous buffer is
+     * restored (see the surface_ext_commit block in surface_commit_req). */
+    if (s->held_prev != NULL) {
+        WmwlBuffer *old = s->held_prev;
+        s->held_prev = NULL;
+        old->attached_to = NULL;
+        if (old->busy) { old->busy = 0; if (old->resource != NULL) wl_buffer_send_release(old->resource); }
+    }
+    if (s->pending_buffer != NULL) {
+        WmwlBuffer *old = s->pending_buffer;
+        s->pending_buffer = NULL;
+        old->attached_to = NULL;
+        if (old->busy) { old->busy = 0; if (old->resource != NULL) wl_buffer_send_release(old->resource); }
+    }
+    s->held_prev = s->buffer;
+    s->buffer = NULL;
+    s->drawable = 0;
     if (buffer != NULL) {
         WmwlBuffer *b = wl_resource_get_user_data(buffer);
         if (b != NULL) {
@@ -201,10 +234,18 @@ static void surface_attach_req(struct wl_client *client, struct wl_resource *res
             b->busy = 1;
             b->attached_to = s;
             b->tex_valid = 0;
-            s->bw = b->w;
-            s->bh = b->h;
+            if (b->kind == WM_BUF_SOLID) {
+                /* The buffer has no intrinsic size; the surface rectangle is
+                 * authoritative and refreshed at draw time. */
+                s->bw = 1;
+                s->bh = 1;
+            } else {
+                s->bw = b->w;
+                s->bh = b->h;
+            }
         }
     }
+    s->attach_pending = 1;
     (void)x;
     (void)y;
     mark_dirty(s->host);
@@ -344,6 +385,28 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
         mark_dirty(h);
     }
 
+    /* Desktop-extension surface state (viewporter, alpha modifier,
+     * content-type, fifo, commit-timing, presentation discard). When the
+     * commit is held by a fifo/commit-timing constraint the newly attached
+     * buffer waits in pending_buffer and the previous content stays. */
+    int ext_hold = surface_ext_commit(s);
+    if (s->attach_pending) {
+        if (ext_hold) {
+            WmwlBuffer *nb = s->buffer;
+            s->buffer = s->held_prev;
+            s->held_prev = NULL;
+            s->pending_buffer = nb;
+            if (nb != NULL) { nb->busy = 1; nb->attached_to = s; }
+            s->bw = s->buffer != NULL ? s->buffer->w : 1;
+            s->bh = s->buffer != NULL ? s->buffer->h : 1;
+        } else if (s->held_prev != NULL) {
+            WmwlBuffer *old = s->held_prev;
+            s->held_prev = NULL;
+            old->attached_to = NULL;
+            if (old->busy) { old->busy = 0; if (old->resource != NULL) wl_buffer_send_release(old->resource); }
+        }
+    }
+
     if (s->role == WM_ROLE_TOPLEVEL) {
         if (!s->ever_committed) {
             s->ever_committed = 1;
@@ -441,6 +504,10 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
         xwl_surface_serial_committed(h, s);
     }
 
+    /* Explicit sync points are double-buffered too (applied when the buffer
+     * attached in this commit cycle becomes current). */
+    sync_surface_commit(s);
+
     /* frame callbacks fire on the next rendered frame */
     mark_dirty(h);
     wl_display_flush_clients(h->display);
@@ -482,6 +549,11 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
     s->sh = 1;
     s->buffer_scale = 1;
     s->border_argb = 0xFF89B4FAu;
+    s->acquire_handle = -1;
+    s->release_handle = -1;
+    s->pending_acquire_handle = -1;
+    s->pending_release_handle = -1;
+    surface_ext_init(s);
     wl_list_init(&s->frame_callbacks);
     wl_list_init(&s->subsurfaces);
     wl_list_init(&s->link_sub);
@@ -496,12 +568,64 @@ static void region_destroy_req(struct wl_client *client, struct wl_resource *res
     (void)client;
     wl_resource_destroy(res);
 }
+
+static void region_append(WmwlRegion *r, int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (w <= 0 || h <= 0) return;
+    if (r->count == r->cap) {
+        int nc = r->cap > 0 ? r->cap * 2 : 4;
+        WmwlRegionRect *nr = realloc(r->rects, (size_t)nc * sizeof *nr);
+        if (nr == NULL) return;
+        r->rects = nr;
+        r->cap = nc;
+    }
+    r->rects[r->count].x = x;
+    r->rects[r->count].y = y;
+    r->rects[r->count].w = w;
+    r->rects[r->count].h = h;
+    r->count++;
+}
+
 static void region_add(struct wl_client *client, struct wl_resource *res, int32_t x, int32_t y, int32_t w, int32_t h) {
-    (void)client; (void)res; (void)x; (void)y; (void)w; (void)h; /* input regions ignored (TODO) */
+    (void)client;
+    WmwlRegion *r = wl_resource_get_user_data(res);
+    if (r == NULL) return;
+    region_append(r, x, y, w, h);
 }
+
+/* Standard rectangle subtraction: every stored rectangle that intersects the
+ * removed area is replaced by up to four disjoint remainder pieces. */
 static void region_subtract(struct wl_client *client, struct wl_resource *res, int32_t x, int32_t y, int32_t w, int32_t h) {
-    (void)client; (void)res; (void)x; (void)y; (void)w; (void)h;
+    (void)client;
+    WmwlRegion *r = wl_resource_get_user_data(res);
+    if (r == NULL || w <= 0 || h <= 0) return;
+    WmwlRegion out;
+    memset(&out, 0, sizeof out);
+    for (int i = 0; i < r->count; i++) {
+        WmwlRegionRect a = r->rects[i];
+        int ix = a.x < x + w && x < a.x + a.w;
+        int iy = a.y < y + h && y < a.y + a.h;
+        if (!ix || !iy) {
+            region_append(&out, a.x, a.y, a.w, a.h);
+            continue;
+        }
+        if (y > a.y) region_append(&out, a.x, a.y, a.w, y - a.y);
+        if (y + h < a.y + a.h) region_append(&out, a.x, y + h, a.w, a.y + a.h - (y + h));
+        int32_t y0 = a.y > y ? a.y : y;
+        int32_t y1 = a.y + a.h < y + h ? a.y + a.h : y + h;
+        if (x > a.x) region_append(&out, a.x, y0, x - a.x, y1 - y0);
+        if (x + w < a.x + a.w) region_append(&out, x + w, y0, a.x + a.w - (x + w), y1 - y0);
+    }
+    free(r->rects);
+    *r = out;
 }
+
+static void region_resource_destroy(struct wl_resource *res) {
+    WmwlRegion *r = wl_resource_get_user_data(res);
+    if (r == NULL) return;
+    free(r->rects);
+    free(r);
+}
+
 static const struct wl_region_interface region_impl = {
     .destroy = region_destroy_req,
     .add = region_add,
@@ -515,7 +639,13 @@ static void compositor_create_region(struct wl_client *client, struct wl_resourc
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(r, &region_impl, NULL, NULL);
+    WmwlRegion *reg = calloc(1, sizeof *reg);
+    if (reg == NULL) {
+        wl_resource_destroy(r);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(r, &region_impl, reg, region_resource_destroy);
 }
 
 static const struct wl_compositor_interface compositor_impl = {

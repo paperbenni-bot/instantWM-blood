@@ -20,22 +20,22 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [x] cursor-shape-v1
 - [x] wp-fractional-scale-v1
 - [~] text-input-v3 + input-method-v2 (stub only)
-- [ ] xdg-foreign (v1/v2)
-- [ ] xdg-dialog-v1
+- [x] xdg-foreign (v1/v2)
+- [x] xdg-dialog-v1
 - [ ] xdg-toplevel-icon-v1
-- [ ] xdg-toplevel-drag-v1
-- [ ] xdg-output-unstable-v1
+- [~] xdg-toplevel-drag-v1
+- [x] xdg-output-unstable-v1
 
 ## Input
 - [x] wl_seat pointer/keyboard/touch (via parent seat)
-- [ ] zwp_pointer_constraints_v1
-- [ ] zwp_relative_pointer_v1
-- [ ] zwp_pointer_warp_v1
-- [ ] zwp_keyboard_shortcuts_inhibit_v1
-- [ ] zwp_virtual_keyboard_v1
-- [ ] zwlr_virtual_pointer_v1
+- [x] zwp_pointer_constraints_v1
+- [x] zwp_relative_pointer_v1
+- [x] zwp_pointer_warp_v1
+- [x] zwp_keyboard_shortcuts_inhibit_v1
+- [x] zwp_virtual_keyboard_v1
+- [x] zwlr_virtual_pointer_v1
 - [ ] zwp_tablet_v2 + tablet pad
-- [ ] wp_cursor_shape (done), wp_pointer_gestures_v1
+- [~] wp_cursor_shape (done), wp_pointer_gestures_v1
 - [ ] zwp_input_method_v2 full flow
 - [ ] ext_transient_seat_v1
 - [ ] touchpad hints (wl_touchpad_hints)
@@ -43,33 +43,33 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 ## Data / clipboard
 - [x] wl_data_device_manager (clipboard, primary, DnD basics)
 - [x] wp_primary_selection
-- [ ] ext_data_control_v1
-- [ ] zwlr_data_control_v1
-- [ ] wl_drm / linux-dmabuf feedback v4
+- [x] ext_data_control_v1
+- [x] zwlr_data_control_v1
+- [~] wl_drm / linux-dmabuf feedback v4
 
 ## Session / idle / power
 - [x] ext_idle_notifier_v1, zwp_idle_inhibit_manager_v1
-- [ ] ext_session_lock (done), zwp_output_power_management
+- [x] ext_session_lock (done), zwp_output_power_management
 - [ ] wlr-gamma-control-unstable-v1
 - [ ] wp_drm_lease_device_v1
-- [ ] tearing-control-v1
+- [x] tearing-control-v1
 
 ## Output / presentation
-- [ ] wp_presentation_time
+- [x] wp_presentation_time
 - [x] zwlr_screencopy_manager_v1
 - [ ] ext_image_copy_capture_v1 + ext_output_image_capture_source
-- [ ] zwlr_output_management_unstable_v1
-- [ ] zxdg_output_manager_v1
-- [ ] wp_viewporter
-- [ ] wp_single_pixel_buffer_v1
-- [ ] wp_alpha_modifier_v1
-- [ ] wp_fifo_v1, wp_commit_timing_v1
-- [ ] wp_content_type_v1
+- [x] zwlr_output_management_unstable_v1
+- [x] zxdg_output_manager_v1
+- [x] wp_viewporter
+- [x] wp_single_pixel_buffer_v1
+- [x] wp_alpha_modifier_v1
+- [x] wp_fifo_v1, wp_commit_timing_v1
+- [x] wp_content_type_v1
 - [ ] xdg_toplevel_icon
 
 ## WM-facing / workspace
-- [ ] ext_foreign_toplevel_list_v1
-- [ ] zwlr_foreign_toplevel_management_v1
+- [x] ext_foreign_toplevel_list_v1
+- [x] zwlr_foreign_toplevel_management_v1
 - [ ] ext_workspace_v1
 - [ ] hyprland-style global shortcuts (use the freedesktop portal instead)
 - [ ] ext_focus_object / focus grab (if standardised)
@@ -77,6 +77,6 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 
 ## Rendering
 - [x] EGL/GLES2 composition, shm buffers
-- [ ] dmabuf import (linux-dmabuf) + explicit sync (linux-drm-syncobj)
+- [x] dmabuf import (linux-dmabuf) + explicit sync (linux-drm-syncobj)
 
 Note: DRM/KMS hardware paths remain TODO(hw) until tested on a machine with a GPU.

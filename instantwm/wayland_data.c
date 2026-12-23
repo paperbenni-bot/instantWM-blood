@@ -8,6 +8,9 @@
 #define _GNU_SOURCE
 #include "wayland_host.h"
 
+#include "ext-data-control-v1-server-protocol.h"
+#include "wlr-data-control-unstable-v1-server-protocol.h"
+
 /* ------------------------------------------------------------------------- */
 /* Data device manager: clipboard, primary selection and drag-and-drop       */
 /* ------------------------------------------------------------------------- */
@@ -31,6 +34,7 @@ typedef struct WmwlDataDevice {
     struct wl_resource *resource;
     struct wl_list link;
     struct wl_resource *drag_offer;
+    int kind;   /* WM_DATA_* */
 } WmwlDataDevice;
 
 typedef struct WmwlDataOffer {
@@ -40,6 +44,7 @@ typedef struct WmwlDataOffer {
     int wm_owned;
     int primary;
     int dnd;
+    int kind;                 /* WM_DATA_*: which offer interface this is */
 } WmwlDataOffer;
 
 /* Defined with the offer vtables below; used by the selection senders. */
@@ -72,6 +77,43 @@ static int mime_offered(WmwlDataSource *src, const char *mime) {
     return 0;
 }
 
+/* Deliver a source event on whatever protocol the source was created from. */
+static void source_send(WmwlDataSource *src, const char *mime, int fd) {
+    if (src == NULL || src->resource == NULL) { close(fd); return; }
+    switch (src->kind) {
+    case WM_DATA_PRIMARY:
+        zwp_primary_selection_source_v1_send_send(src->resource, mime, fd);
+        break;
+    case WM_DATA_EXT_CONTROL:
+        ext_data_control_source_v1_send_send(src->resource, mime, fd);
+        break;
+    case WM_DATA_WLR_CONTROL:
+        zwlr_data_control_source_v1_send_send(src->resource, mime, fd);
+        break;
+    default:
+        wl_data_source_send_send(src->resource, mime, fd);
+        break;
+    }
+}
+
+static void source_cancelled(WmwlDataSource *src) {
+    if (src == NULL || src->resource == NULL) return;
+    switch (src->kind) {
+    case WM_DATA_PRIMARY:
+        zwp_primary_selection_source_v1_send_cancelled(src->resource);
+        break;
+    case WM_DATA_EXT_CONTROL:
+        ext_data_control_source_v1_send_cancelled(src->resource);
+        break;
+    case WM_DATA_WLR_CONTROL:
+        zwlr_data_control_source_v1_send_cancelled(src->resource);
+        break;
+    default:
+        wl_data_source_send_cancelled(src->resource);
+        break;
+    }
+}
+
 static void data_offer_resource_destroy(struct wl_resource *res) {
     WmwlDataOffer *off = wl_resource_get_user_data(res);
     if (off == NULL) return;
@@ -80,9 +122,8 @@ static void data_offer_resource_destroy(struct wl_resource *res) {
 }
 
 void data_source_cancelled(WmwlDataSource *src) {
-    if (src == NULL || !src->alive || src->resource == NULL) return;
-    if (src->primary) zwp_primary_selection_source_v1_send_cancelled(src->resource);
-    else wl_data_source_send_cancelled(src->resource);
+    if (src == NULL || !src->alive) return;
+    source_cancelled(src);
 }
 
 /* --- WM-owned selection --- */
@@ -98,24 +139,70 @@ void wm_selection_clear(WmwlHost *h) {
 
 /* --- selection broadcast --- */
 
-static void data_offer_events(WmwlHost *h, struct wl_resource *offer_res, WmwlDataSource *src, int wm_owned) {
-    if (src != NULL) {
-        for (int i = 0; i < src->mime_count; i++) wl_data_offer_send_offer(offer_res, src->mimes[i]);
-        if (wl_resource_get_version(offer_res) >= 3) {
-            wl_data_offer_send_source_actions(offer_res, src->actions);
-        }
-    } else if (wm_owned && h->wm_clip_mime != NULL) {
-        wl_data_offer_send_offer(offer_res, h->wm_clip_mime);
+static void offer_send_mime(WmwlDataOffer *off, const char *mime) {
+    switch (off->kind) {
+    case WM_DATA_PRIMARY: zwp_primary_selection_offer_v1_send_offer(off->resource, mime); break;
+    case WM_DATA_EXT_CONTROL: ext_data_control_offer_v1_send_offer(off->resource, mime); break;
+    case WM_DATA_WLR_CONTROL: zwlr_data_control_offer_v1_send_offer(off->resource, mime); break;
+    default: wl_data_offer_send_offer(off->resource, mime); break;
     }
 }
 
+static void device_send_data_offer(WmwlDataDevice *dev, struct wl_resource *offer) {
+    switch (dev->kind) {
+    case WM_DATA_PRIMARY: zwp_primary_selection_device_v1_send_data_offer(dev->resource, offer); break;
+    case WM_DATA_EXT_CONTROL: ext_data_control_device_v1_send_data_offer(dev->resource, offer); break;
+    case WM_DATA_WLR_CONTROL: zwlr_data_control_device_v1_send_data_offer(dev->resource, offer); break;
+    default: wl_data_device_send_data_offer(dev->resource, offer); break;
+    }
+}
+
+static void device_send_selection(WmwlDataDevice *dev, struct wl_resource *offer) {
+    switch (dev->kind) {
+    case WM_DATA_PRIMARY: zwp_primary_selection_device_v1_send_selection(dev->resource, offer); break;
+    case WM_DATA_EXT_CONTROL: ext_data_control_device_v1_send_selection(dev->resource, offer); break;
+    case WM_DATA_WLR_CONTROL: zwlr_data_control_device_v1_send_selection(dev->resource, offer); break;
+    default: wl_data_device_send_selection(dev->resource, offer); break;
+    }
+}
+
+static void device_send_primary(WmwlDataDevice *dev, struct wl_resource *offer) {
+    switch (dev->kind) {
+    case WM_DATA_EXT_CONTROL: ext_data_control_device_v1_send_primary_selection(dev->resource, offer); break;
+    case WM_DATA_WLR_CONTROL: zwlr_data_control_device_v1_send_primary_selection(dev->resource, offer); break;
+    default: break; /* plain wl_data_device has no primary selection */
+    }
+}
+
+static const struct wl_interface *offer_interface_of(int kind) {
+    switch (kind) {
+    case WM_DATA_PRIMARY: return &zwp_primary_selection_offer_v1_interface;
+    case WM_DATA_EXT_CONTROL: return &ext_data_control_offer_v1_interface;
+    case WM_DATA_WLR_CONTROL: return &zwlr_data_control_offer_v1_interface;
+    default: return &wl_data_offer_interface;
+    }
+}
+
+static void data_offer_events(WmwlHost *h, WmwlDataOffer *off, WmwlDataSource *src, int wm_owned) {
+    if (src != NULL) {
+        for (int i = 0; i < src->mime_count; i++) offer_send_mime(off, src->mimes[i]);
+        if (off->kind == WM_DATA_WL && wl_resource_get_version(off->resource) >= 3) {
+            wl_data_offer_send_source_actions(off->resource, src->actions);
+        }
+    } else if (wm_owned && h->wm_clip_mime != NULL) {
+        offer_send_mime(off, h->wm_clip_mime);
+    }
+}
+
+static void data_offer_impl_install(WmwlDataOffer *off);
+
 static void clipboard_send_to(WmwlHost *h, WmwlDataDevice *dev) {
     if (h->selection_source == NULL && !h->wm_clip_owned) {
-        wl_data_device_send_selection(dev->resource, NULL);
+        device_send_selection(dev, NULL);
         return;
     }
     struct wl_client *cl = wl_resource_get_client(dev->resource);
-    struct wl_resource *offer_res = wl_resource_create(cl, &wl_data_offer_interface,
+    struct wl_resource *offer_res = wl_resource_create(cl, offer_interface_of(dev->kind),
                                                       wl_resource_get_version(dev->resource), 0);
     if (offer_res == NULL) { wl_client_post_no_memory(cl); return; }
     WmwlDataOffer *off = calloc(1, sizeof *off);
@@ -123,20 +210,22 @@ static void clipboard_send_to(WmwlHost *h, WmwlDataDevice *dev) {
     off->resource = offer_res;
     off->source = h->selection_source;
     off->wm_owned = h->selection_source == NULL && h->wm_clip_owned;
+    off->kind = dev->kind;
     wl_list_insert(&h->offers, &off->link);
-    wl_resource_set_implementation(offer_res, &data_offer_impl, off, data_offer_resource_destroy);
-    wl_data_device_send_data_offer(dev->resource, offer_res);
-    data_offer_events(h, offer_res, off->source, off->wm_owned);
-    wl_data_device_send_selection(dev->resource, offer_res);
+    data_offer_impl_install(off);
+    device_send_data_offer(dev, offer_res);
+    data_offer_events(h, off, off->source, off->wm_owned);
+    device_send_selection(dev, offer_res);
 }
 
 static void primary_send_to(WmwlHost *h, WmwlDataDevice *dev) {
+    if (dev->kind == WM_DATA_WL) return; /* plain data devices never get primary */
     if (h->primary_source == NULL) {
-        zwp_primary_selection_device_v1_send_selection(dev->resource, NULL);
+        device_send_selection(dev, NULL);
         return;
     }
     struct wl_client *cl = wl_resource_get_client(dev->resource);
-    struct wl_resource *offer_res = wl_resource_create(cl, &zwp_primary_selection_offer_v1_interface,
+    struct wl_resource *offer_res = wl_resource_create(cl, offer_interface_of(dev->kind),
                                                       wl_resource_get_version(dev->resource), 0);
     if (offer_res == NULL) { wl_client_post_no_memory(cl); return; }
     WmwlDataOffer *off = calloc(1, sizeof *off);
@@ -144,19 +233,25 @@ static void primary_send_to(WmwlHost *h, WmwlDataDevice *dev) {
     off->resource = offer_res;
     off->source = h->primary_source;
     off->primary = 1;
+    off->kind = dev->kind;
     wl_list_insert(&h->offers, &off->link);
-    wl_resource_set_implementation(offer_res, &primary_offer_impl, off, data_offer_resource_destroy);
-    zwp_primary_selection_device_v1_send_data_offer(dev->resource, offer_res);
-    for (int i = 0; i < h->primary_source->mime_count; i++) {
-        zwp_primary_selection_offer_v1_send_offer(offer_res, h->primary_source->mimes[i]);
+    data_offer_impl_install(off);
+    if (dev->kind == WM_DATA_PRIMARY) {
+        zwp_primary_selection_device_v1_send_data_offer(dev->resource, offer_res);
     }
-    zwp_primary_selection_device_v1_send_selection(dev->resource, offer_res);
+    for (int i = 0; i < h->primary_source->mime_count; i++) offer_send_mime(off, h->primary_source->mimes[i]);
+    device_send_primary(dev, offer_res);
 }
 
 void selection_broadcast(WmwlHost *h, int primary, struct wl_client *except) {
     if (primary) {
         WmwlDataDevice *dev;
         wl_list_for_each(dev, &h->primary_devices, link) {
+            if (except != NULL && wl_resource_get_client(dev->resource) == except) continue;
+            primary_send_to(h, dev);
+        }
+        wl_list_for_each(dev, &h->data_devices, link) {
+            if (dev->kind < WM_DATA_EXT_CONTROL) continue;
             if (except != NULL && wl_resource_get_client(dev->resource) == except) continue;
             primary_send_to(h, dev);
         }
@@ -233,7 +328,7 @@ static void data_source_resource_destroy(struct wl_resource *res) {
         if (g_host.primary_source == src) g_host.primary_source = NULL;
         if (g_host.drag_source == src) g_host.drag_source = NULL;
     }
-    if (!src->primary) g_host.xwl.sel_push_wayland = 1;
+    if (src->kind == WM_DATA_WL) g_host.xwl.sel_push_wayland = 1;
     for (int i = 0; i < src->mime_count; i++) free(src->mimes[i]);
     free(src->mimes);
     free(src);
@@ -257,10 +352,8 @@ static void data_device_start_drag(struct wl_client *client, struct wl_resource 
     NESTED_DEBUG("drag start serial=%u source=%p\n", serial, (void *)src);
 }
 
-static void data_device_set_selection(struct wl_client *client, struct wl_resource *res,
-                                     struct wl_resource *source, uint32_t serial) {
-    (void)res; (void)serial;
-    WmwlHost *h = &g_host;
+/* Shared by wl_data_device and the data-control devices. */
+static void selection_client_set(WmwlHost *h, struct wl_resource *source, struct wl_client *except) {
     WmwlDataSource *src = source != NULL ? wl_resource_get_user_data(source) : NULL;
     if (src == NULL) {
         if (h->selection_source != NULL) {
@@ -274,7 +367,28 @@ static void data_device_set_selection(struct wl_client *client, struct wl_resour
     }
     wm_selection_clear(h);
     selection_set(h, 0, src);
-    selection_broadcast(h, 0, client);
+    selection_broadcast(h, 0, except);
+}
+
+static void selection_client_set_primary(WmwlHost *h, struct wl_resource *source) {
+    WmwlDataSource *src = source != NULL ? wl_resource_get_user_data(source) : NULL;
+    if (src == NULL) {
+        if (h->primary_source != NULL) {
+            WmwlDataSource *old = h->primary_source;
+            h->primary_source = NULL;
+            data_source_cancelled(old);
+        }
+        selection_broadcast(h, 1, NULL);
+        return;
+    }
+    selection_set(h, 1, src);
+    selection_broadcast(h, 1, NULL);
+}
+
+static void data_device_set_selection(struct wl_client *client, struct wl_resource *res,
+                                     struct wl_resource *source, uint32_t serial) {
+    (void)res; (void)serial;
+    selection_client_set(&g_host, source, client);
 }
 
 static void data_device_release_req(struct wl_client *client, struct wl_resource *res) {
@@ -417,8 +531,7 @@ static void data_offer_receive(struct wl_client *client, struct wl_resource *res
     }
     if (off->source != NULL && off->source->alive && off->source->resource != NULL) {
         if (!mime_offered(off->source, mime)) { close(fd); return; }
-        if (off->primary) zwp_primary_selection_source_v1_send_send(off->source->resource, mime, fd);
-        else wl_data_source_send_send(off->source->resource, mime, fd);
+        source_send(off->source, mime, fd);
     }
     close(fd);
 }
@@ -550,7 +663,7 @@ static void primary_offer_receive(struct wl_client *client, struct wl_resource *
     WmwlDataOffer *off = wl_resource_get_user_data(res);
     if (off == NULL || fd < 0) { if (fd >= 0) close(fd); return; }
     if (off->source != NULL && off->source->resource != NULL) {
-        zwp_primary_selection_source_v1_send_send(off->source->resource, mime, fd);
+        source_send(off->source, mime, fd);
     }
     close(fd);
 }
@@ -572,6 +685,7 @@ static void primary_manager_create_source(struct wl_client *client, struct wl_re
     src->resource = r;
     src->alive = 1;
     src->primary = 1;
+    src->kind = WM_DATA_PRIMARY;
     wl_list_insert(&g_host.primary_sources, &src->link);
     wl_resource_set_implementation(r, &primary_source_impl, src, data_source_resource_destroy);
 }
@@ -653,8 +767,7 @@ int32_t selection_transfer(WmwlHost *h, WmwlDataSource *src, const char *mime,
                                   uint8_t *out, size_t cap) {
     int fds[2];
     if (pipe2(fds, O_CLOEXEC) != 0) return -1;
-    if (src->primary) zwp_primary_selection_source_v1_send_send(src->resource, mime, fds[1]);
-    else wl_data_source_send_send(src->resource, mime, fds[1]);
+    source_send(src, mime, fds[1]);
     close(fds[1]);
     wl_display_flush_clients(h->display);
     size_t got = 0;
@@ -728,3 +841,194 @@ int32_t wmwl_selection_write(uint64_t handle, int32_t primary, const uint8_t *mi
     return 1;
 }
 
+
+
+/* ------------------------------------------------------------------------- */
+/* Privileged data control (ext-data-control-v1, wlr-data-control-v1)        */
+/* ------------------------------------------------------------------------- */
+/*
+ * Both protocols mirror the wl_data_device flow without a focus restriction:
+ * a clipboard manager or panel binds the manager, gets a device for a seat
+ * and receives the current selection immediately. Sources are owned by the
+ * same selection state as plain clients, so all protocols interoperate: a
+ * wl_data_source can serve a wlr data-control offer and vice versa.
+ */
+
+static void dc_offer_receive(struct wl_client *client, struct wl_resource *res,
+                             const char *mime, int32_t fd) {
+    data_offer_receive(client, res, mime, fd);
+}
+
+static void dc_offer_destroy(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct ext_data_control_offer_v1_interface ext_dc_offer_impl = {
+    .receive = dc_offer_receive,
+    .destroy = dc_offer_destroy,
+};
+
+static const struct zwlr_data_control_offer_v1_interface wlr_dc_offer_impl = {
+    .receive = dc_offer_receive,
+    .destroy = dc_offer_destroy,
+};
+
+/* Install the request vtable matching the offer's protocol. */
+static void data_offer_impl_install(WmwlDataOffer *off) {
+    switch (off->kind) {
+    case WM_DATA_PRIMARY:
+        wl_resource_set_implementation(off->resource, &primary_offer_impl, off, data_offer_resource_destroy);
+        break;
+    case WM_DATA_EXT_CONTROL:
+        wl_resource_set_implementation(off->resource, &ext_dc_offer_impl, off, data_offer_resource_destroy);
+        break;
+    case WM_DATA_WLR_CONTROL:
+        wl_resource_set_implementation(off->resource, &wlr_dc_offer_impl, off, data_offer_resource_destroy);
+        break;
+    default:
+        wl_resource_set_implementation(off->resource, &data_offer_impl, off, data_offer_resource_destroy);
+        break;
+    }
+}
+
+static void dc_source_offer(struct wl_client *client, struct wl_resource *res, const char *mime) {
+    (void)client;
+    mime_add(wl_resource_get_user_data(res), mime);
+}
+
+static void dc_source_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct ext_data_control_source_v1_interface ext_dc_source_impl = {
+    .offer = dc_source_offer,
+    .destroy = dc_source_destroy_req,
+};
+
+static const struct zwlr_data_control_source_v1_interface wlr_dc_source_impl = {
+    .offer = dc_source_offer,
+    .destroy = dc_source_destroy_req,
+};
+
+static void dc_device_set_selection(struct wl_client *client, struct wl_resource *res,
+                                    struct wl_resource *source) {
+    (void)client; (void)res;
+    selection_client_set(&g_host, source, NULL);
+}
+
+static void dc_device_set_primary(struct wl_client *client, struct wl_resource *res,
+                                  struct wl_resource *source) {
+    (void)client; (void)res;
+    selection_client_set_primary(&g_host, source);
+}
+
+static void dc_device_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static const struct ext_data_control_device_v1_interface ext_dc_device_impl = {
+    .set_selection = dc_device_set_selection,
+    .set_primary_selection = dc_device_set_primary,
+    .destroy = dc_device_destroy_req,
+};
+
+static const struct zwlr_data_control_device_v1_interface wlr_dc_device_impl = {
+    .set_selection = dc_device_set_selection,
+    .set_primary_selection = dc_device_set_primary,
+    .destroy = dc_device_destroy_req,
+};
+
+static void dc_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static void ext_dc_manager_create_source(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    struct wl_resource *r = wl_resource_create(client, &ext_data_control_source_v1_interface, 1, id);
+    if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlDataSource *src = calloc(1, sizeof *src);
+    if (src == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    src->resource = r;
+    src->alive = 1;
+    src->kind = WM_DATA_EXT_CONTROL;
+    wl_list_insert(&g_host.data_sources, &src->link);
+    wl_resource_set_implementation(r, &ext_dc_source_impl, src, data_source_resource_destroy);
+    (void)res;
+}
+
+static void wlr_dc_manager_create_source(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    struct wl_resource *r = wl_resource_create(client, &zwlr_data_control_source_v1_interface, 1, id);
+    if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlDataSource *src = calloc(1, sizeof *src);
+    if (src == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    src->resource = r;
+    src->alive = 1;
+    src->kind = WM_DATA_WLR_CONTROL;
+    wl_list_insert(&g_host.data_sources, &src->link);
+    wl_resource_set_implementation(r, &wlr_dc_source_impl, src, data_source_resource_destroy);
+    (void)res;
+}
+
+static void ext_dc_manager_get_device(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                                      struct wl_resource *seat) {
+    (void)seat;
+    struct wl_resource *r = wl_resource_create(client, &ext_data_control_device_v1_interface, 1, id);
+    if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlDataDevice *dev = calloc(1, sizeof *dev);
+    if (dev == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    dev->resource = r;
+    dev->kind = WM_DATA_EXT_CONTROL;
+    wl_list_insert(&g_host.data_devices, &dev->link);
+    wl_resource_set_implementation(r, &ext_dc_device_impl, dev, data_device_resource_destroy);
+    clipboard_send_to(&g_host, dev);
+    primary_send_to(&g_host, dev);
+    (void)res;
+}
+
+static void wlr_dc_manager_get_device(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                                      struct wl_resource *seat) {
+    (void)seat;
+    struct wl_resource *r = wl_resource_create(client, &zwlr_data_control_device_v1_interface,
+                                              wl_resource_get_version(res), id);
+    if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlDataDevice *dev = calloc(1, sizeof *dev);
+    if (dev == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    dev->resource = r;
+    dev->kind = WM_DATA_WLR_CONTROL;
+    wl_list_insert(&g_host.data_devices, &dev->link);
+    wl_resource_set_implementation(r, &wlr_dc_device_impl, dev, data_device_resource_destroy);
+    clipboard_send_to(&g_host, dev);
+    primary_send_to(&g_host, dev);
+}
+
+static const struct ext_data_control_manager_v1_interface ext_dc_manager_impl = {
+    .create_data_source = ext_dc_manager_create_source,
+    .get_data_device = ext_dc_manager_get_device,
+    .destroy = dc_manager_destroy_req,
+};
+
+static const struct zwlr_data_control_manager_v1_interface wlr_dc_manager_impl = {
+    .create_data_source = wlr_dc_manager_create_source,
+    .get_data_device = wlr_dc_manager_get_device,
+    .destroy = dc_manager_destroy_req,
+};
+
+static void ext_dc_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct wl_resource *res = wl_resource_create(client, &ext_data_control_manager_v1_interface, version, id);
+    if (res == NULL) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(res, &ext_dc_manager_impl, data, NULL);
+}
+
+static void wlr_dc_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct wl_resource *res = wl_resource_create(client, &zwlr_data_control_manager_v1_interface, version, id);
+    if (res == NULL) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(res, &wlr_dc_manager_impl, data, NULL);
+}
+
+void data_control_register(WmwlHost *h) {
+    wl_global_create(h->display, &ext_data_control_manager_v1_interface, 1, h, ext_dc_bind);
+    wl_global_create(h->display, &zwlr_data_control_manager_v1_interface, 2, h, wlr_dc_bind);
+}

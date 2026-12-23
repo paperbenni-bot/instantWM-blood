@@ -1,0 +1,374 @@
+/*
+ * wayland_output_ext.c - output control protocols:
+ * zwlr_output_management_unstable_v1 and zwlr_output_power_management_unstable_v1.
+ *
+ * The nested host has one logical output whose size follows the host window.
+ * Output management therefore has one head with one (dynamic) mode; applying
+ * a configuration with set_custom_mode really resizes the output (all bound
+ * wl_output and xdg-output objects are updated), set_scale changes the scale,
+ * and disable_head stops scene rendering. Output power's "off" blanks the
+ * output (the scene renders black until "normal").
+ */
+
+#define _GNU_SOURCE
+#include "wayland_host.h"
+
+#include "wlr-output-management-unstable-v1-server-protocol.h"
+#include "wlr-output-power-management-unstable-v1-server-protocol.h"
+
+/* ------------------------------------------------------------------------- */
+/* Output management                                                          */
+/* ------------------------------------------------------------------------- */
+
+typedef struct WmwlOutputHead {
+    struct wl_list link;
+    struct wl_resource *resource;
+    struct wl_resource *mode_resource;
+    struct wl_resource *manager_res;
+    int mode_announced;
+} WmwlOutputHead;
+
+typedef struct WmwlConfigHead {
+    struct wl_list link;     /* WmwlConfig.heads */
+    WmwlOutputHead *head;
+    int enabled;
+    int mode_set;
+    int32_t w, h, refresh;
+    int32_t x, y;
+    int have_position;
+    int32_t transform;
+    int have_transform;
+    wl_fixed_t scale;
+    int have_scale;
+} WmwlConfigHead;
+
+typedef struct WmwlConfig {
+    struct wl_resource *resource;
+    struct wl_list heads;    /* WmwlConfigHead.link */
+} WmwlConfig;
+
+static void head_send_mode(WmwlHost *h, WmwlOutputHead *head) {
+    if (head->mode_resource == NULL) return;
+    zwlr_output_mode_v1_send_size(head->mode_resource, h->width, h->height);
+    zwlr_output_mode_v1_send_refresh(head->mode_resource, 60000);
+    zwlr_output_mode_v1_send_preferred(head->mode_resource);
+}
+
+static void head_send_all(WmwlHost *h, WmwlOutputHead *head) {
+    struct wl_resource *res = head->resource;
+    if (res == NULL) return;
+    zwlr_output_head_v1_send_name(res, "WL-1");
+    zwlr_output_head_v1_send_description(res, "instantWM nested output");
+    zwlr_output_head_v1_send_physical_size(res, 300, 200);
+    if (head->mode_resource != NULL && !head->mode_announced) {
+        zwlr_output_head_v1_send_mode(res, head->mode_resource);
+        head->mode_announced = 1;
+    }
+    head_send_mode(h, head);
+    zwlr_output_head_v1_send_enabled(res, h->output_enabled ? 1 : 0);
+    zwlr_output_head_v1_send_current_mode(res, head->mode_resource);
+    zwlr_output_head_v1_send_position(res, 0, 0);
+    zwlr_output_head_v1_send_transform(res, WL_OUTPUT_TRANSFORM_NORMAL);
+    zwlr_output_head_v1_send_scale(res, wl_fixed_from_int(h->scale > 0 ? h->scale : 1));
+    zwlr_output_head_v1_send_make(res, "instantWM");
+    zwlr_output_head_v1_send_model(res, "nested");
+    zwlr_output_head_v1_send_serial_number(res, "1");
+    if (head->manager_res != NULL) {
+        zwlr_output_manager_v1_send_done(head->manager_res, h->output_serial++);
+    }
+}
+
+static void output_heads_broadcast(WmwlHost *h) {
+    WmwlOutputHead *head;
+    wl_list_for_each(head, &h->output_heads, link) head_send_all(h, head);
+}
+
+static void mode_resource_destroy(struct wl_resource *res) {
+    WmwlOutputHead *head;
+    wl_list_for_each(head, &g_host.output_heads, link) {
+        if (head->mode_resource == res) head->mode_resource = NULL;
+    }
+}
+
+/* --- configuration head --- */
+
+static void config_head_resource_destroy(struct wl_resource *res) {
+    WmwlConfigHead *ch = wl_resource_get_user_data(res);
+    if (ch == NULL) return;
+    wl_list_remove(&ch->link);
+    free(ch);
+}
+
+static void config_head_set_mode(struct wl_client *client, struct wl_resource *res,
+                                 struct wl_resource *mode) {
+    (void)client; (void)mode;
+    WmwlConfigHead *ch = wl_resource_get_user_data(res);
+    if (ch == NULL) return;
+    ch->mode_set = 1;
+    ch->w = g_host.width;
+    ch->h = g_host.height;
+    ch->refresh = 60000;
+}
+
+static void config_head_set_custom_mode(struct wl_client *client, struct wl_resource *res,
+                                        int32_t width, int32_t height, int32_t refresh) {
+    (void)client;
+    WmwlConfigHead *ch = wl_resource_get_user_data(res);
+    if (ch == NULL) return;
+    if (width <= 0 || height <= 0) {
+        wl_resource_post_error(res, ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_CUSTOM_MODE,
+                               "invalid custom mode");
+        return;
+    }
+    ch->mode_set = 1;
+    ch->w = width;
+    ch->h = height;
+    ch->refresh = refresh;
+}
+
+static void config_head_set_position(struct wl_client *client, struct wl_resource *res,
+                                     int32_t x, int32_t y) {
+    (void)client;
+    WmwlConfigHead *ch = wl_resource_get_user_data(res);
+    if (ch == NULL) return;
+    ch->x = x;
+    ch->y = y;
+    ch->have_position = 1;
+}
+
+static void config_head_set_transform(struct wl_client *client, struct wl_resource *res,
+                                      int32_t transform) {
+    (void)client;
+    WmwlConfigHead *ch = wl_resource_get_user_data(res);
+    if (ch == NULL) return;
+    ch->transform = transform;
+    ch->have_transform = 1;
+}
+
+static void config_head_set_scale(struct wl_client *client, struct wl_resource *res, wl_fixed_t scale) {
+    (void)client;
+    WmwlConfigHead *ch = wl_resource_get_user_data(res);
+    if (ch == NULL) return;
+    ch->scale = scale;
+    ch->have_scale = 1;
+}
+
+static const struct zwlr_output_configuration_head_v1_interface config_head_impl = {
+    .set_mode = config_head_set_mode,
+    .set_custom_mode = config_head_set_custom_mode,
+    .set_position = config_head_set_position,
+    .set_transform = config_head_set_transform,
+    .set_scale = config_head_set_scale,
+};
+
+/* Validate one head configuration and, when `commit`, apply it. */
+static int config_head_apply(WmwlConfigHead *ch, WmwlHost *h, int commit) {
+    if (ch == NULL) return 1;
+    if (!ch->enabled) {
+        if (commit) h->output_enabled = 0;
+        return 1;
+    }
+    if (ch->mode_set && (ch->w <= 0 || ch->h <= 0)) return 0;
+    if (ch->have_scale && wl_fixed_to_int(ch->scale) < 1) return 0;
+    if (!commit) return 1;
+    h->output_enabled = 1;
+    if (ch->mode_set) {
+        h->width = ch->w;
+        h->height = ch->h;
+    }
+    if (ch->have_scale) h->scale = wl_fixed_to_int(ch->scale);
+    /* Transforms are recorded but composition does not rotate yet. */
+    return 1;
+}
+
+static void config_apply(WmwlConfig *cfg, WmwlHost *h, int only_test) {
+    int ok = 1;
+    WmwlConfigHead *ch;
+    wl_list_for_each(ch, &cfg->heads, link) {
+        if (!config_head_apply(ch, h, !only_test)) ok = 0;
+    }
+    if (ok && !only_test) {
+        output_send_mode(h);
+        xdg_outputs_update(h);
+        output_heads_broadcast(h);
+        mark_dirty(h);
+    }
+    if (ok) zwlr_output_configuration_v1_send_succeeded(cfg->resource);
+    else zwlr_output_configuration_v1_send_failed(cfg->resource);
+}
+
+/* --- configuration --- */
+
+static void config_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static void config_resource_destroy(struct wl_resource *res) {
+    WmwlConfig *cfg = wl_resource_get_user_data(res);
+    if (cfg == NULL) return;
+    free(cfg);
+}
+
+static void config_apply_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    WmwlConfig *cfg = wl_resource_get_user_data(res);
+    if (cfg != NULL) config_apply(cfg, &g_host, 0);
+}
+
+static void config_test_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    WmwlConfig *cfg = wl_resource_get_user_data(res);
+    if (cfg != NULL) config_apply(cfg, &g_host, 1);
+}
+
+static void config_enable_head(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                               struct wl_resource *head_res) {
+    WmwlConfig *cfg = wl_resource_get_user_data(res);
+    if (cfg == NULL) return;
+    struct wl_resource *r = wl_resource_create(client, &zwlr_output_configuration_head_v1_interface, 1, id);
+    if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlConfigHead *ch = calloc(1, sizeof *ch);
+    if (ch == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    ch->head = wl_resource_get_user_data(head_res);
+    ch->enabled = 1;
+    wl_list_insert(&cfg->heads, &ch->link);
+    wl_resource_set_implementation(r, &config_head_impl, ch, config_head_resource_destroy);
+}
+
+static void config_disable_head(struct wl_client *client, struct wl_resource *res,
+                                struct wl_resource *head_res) {
+    (void)client;
+    WmwlConfig *cfg = wl_resource_get_user_data(res);
+    if (cfg == NULL) return;
+    WmwlConfigHead *ch = calloc(1, sizeof *ch);
+    if (ch == NULL) return;
+    ch->head = wl_resource_get_user_data(head_res);
+    ch->enabled = 0;
+    wl_list_insert(&cfg->heads, &ch->link);
+}
+
+static const struct zwlr_output_configuration_v1_interface config_impl = {
+    .enable_head = config_enable_head,
+    .disable_head = config_disable_head,
+    .apply = config_apply_req,
+    .test = config_test_req,
+    .destroy = config_destroy_req,
+};
+
+/* --- manager --- */
+
+static void head_resource_destroy(struct wl_resource *res) {
+    WmwlOutputHead *head = wl_resource_get_user_data(res);
+    if (head == NULL) return;
+    wl_list_remove(&head->link);
+    free(head);
+}
+
+static void manager_create_config(struct wl_client *client, struct wl_resource *res,
+                                  uint32_t id, uint32_t serial) {
+    (void)serial;
+    struct wl_resource *r = wl_resource_create(client, &zwlr_output_configuration_v1_interface,
+                                              wl_resource_get_version(res), id);
+    if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlConfig *cfg = calloc(1, sizeof *cfg);
+    if (cfg == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    cfg->resource = r;
+    wl_list_init(&cfg->heads);
+    wl_resource_set_implementation(r, &config_impl, cfg, config_resource_destroy);
+}
+
+static void manager_stop(struct wl_client *client, struct wl_resource *res) {
+    (void)client; (void)res;
+}
+
+static const struct zwlr_output_manager_v1_interface manager_impl = {
+    .create_configuration = manager_create_config,
+    .stop = manager_stop,
+};
+
+static void output_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    WmwlHost *h = data;
+    struct wl_resource *res = wl_resource_create(client, &zwlr_output_manager_v1_interface, version, id);
+    if (res == NULL) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(res, &manager_impl, h, NULL);
+
+    WmwlOutputHead *head = calloc(1, sizeof *head);
+    struct wl_resource *head_res = wl_resource_create(client, &zwlr_output_head_v1_interface, version, 0);
+    struct wl_resource *mode_res = head_res != NULL
+        ? wl_resource_create(client, &zwlr_output_mode_v1_interface, version, 0) : NULL;
+    if (head == NULL || head_res == NULL) {
+        free(head);
+        if (head_res != NULL) wl_resource_destroy(head_res);
+        if (mode_res != NULL) wl_resource_destroy(mode_res);
+        return;
+    }
+    head->resource = head_res;
+    head->mode_resource = mode_res;
+    head->manager_res = res;
+    if (mode_res != NULL) wl_resource_set_implementation(mode_res, NULL, NULL, mode_resource_destroy);
+    wl_list_insert(&h->output_heads, &head->link);
+    wl_resource_set_implementation(head_res, NULL, head, head_resource_destroy);
+    zwlr_output_manager_v1_send_head(res, head_res);
+    head_send_all(h, head);
+    zwlr_output_manager_v1_send_done(res, h->output_serial++);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Output power                                                               */
+/* ------------------------------------------------------------------------- */
+
+static void power_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static void power_set_mode(struct wl_client *client, struct wl_resource *res, uint32_t mode) {
+    (void)client;
+    WmwlHost *h = &g_host;
+    h->output_power_off = mode == ZWLR_OUTPUT_POWER_V1_MODE_OFF;
+    zwlr_output_power_v1_send_mode(res, mode);
+    mark_dirty(h);
+}
+
+static const struct zwlr_output_power_v1_interface power_impl = {
+    .set_mode = power_set_mode,
+    .destroy = power_destroy_req,
+};
+
+static void power_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static void power_manager_get(struct wl_client *client, struct wl_resource *res,
+                              uint32_t id, struct wl_resource *output) {
+    (void)output;
+    struct wl_resource *r = wl_resource_create(client, &zwlr_output_power_v1_interface,
+                                              wl_resource_get_version(res), id);
+    if (r == NULL) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(r, &power_impl, NULL, NULL);
+    zwlr_output_power_v1_send_mode(r, g_host.output_power_off
+        ? ZWLR_OUTPUT_POWER_V1_MODE_OFF : ZWLR_OUTPUT_POWER_V1_MODE_ON);
+}
+
+static const struct zwlr_output_power_manager_v1_interface power_manager_impl = {
+    .get_output_power = power_manager_get,
+    .destroy = power_manager_destroy_req,
+};
+
+static void power_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    (void)data;
+    struct wl_resource *res = wl_resource_create(client, &zwlr_output_power_manager_v1_interface, version, id);
+    if (res == NULL) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(res, &power_manager_impl, NULL, NULL);
+}
+
+void output_ext_register(WmwlHost *h) {
+    wl_global_create(h->display, &zwlr_output_manager_v1_interface,
+                     (int)zwlr_output_manager_v1_interface.version, h, output_manager_bind);
+    wl_global_create(h->display, &zwlr_output_power_manager_v1_interface,
+                     (int)zwlr_output_power_manager_v1_interface.version, h, power_manager_bind);
+    h->output_serial = 1;
+    h->output_enabled = 1;
+}

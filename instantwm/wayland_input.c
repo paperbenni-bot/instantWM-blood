@@ -266,6 +266,7 @@ static const struct wl_pointer_interface pointer_impl = {
 static void pointer_resource_destroy(struct wl_resource *res) {
     WmwlPtr *p = wl_resource_get_user_data(res);
     if (p == NULL) return;
+    relative_ptrs_pointer_gone(p);
     wl_list_remove(&p->link);
     free(p);
 }

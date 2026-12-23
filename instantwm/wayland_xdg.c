@@ -67,6 +67,7 @@ static void srv_xdg_toplevel_set_title(struct wl_client *client, struct wl_resou
     WmwlEvent ev = event_new(WM_EVENT_PROPERTY_NOTIFY, s->id);
     ev.mode = WM_PROP_ID_TITLE;
     push_event(s->host, ev);
+    toplevel_ext_props(s);
 }
 
 static void srv_xdg_toplevel_set_app_id(struct wl_client *client, struct wl_resource *res, const char *app_id) {
@@ -78,6 +79,7 @@ static void srv_xdg_toplevel_set_app_id(struct wl_client *client, struct wl_reso
     WmwlEvent ev = event_new(WM_EVENT_PROPERTY_NOTIFY, s->id);
     ev.mode = WM_PROP_ID_APP_ID;
     push_event(s->host, ev);
+    toplevel_ext_props(s);
 }
 
 static void srv_xdg_toplevel_show_window_menu(struct wl_client *client, struct wl_resource *res,
