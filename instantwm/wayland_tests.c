@@ -1255,16 +1255,37 @@ out:
     return rc;
 }
 
+/* wl_buffer.release bookkeeping: the single release token per buffer is the
+ * lifecycle invariant the compositor must preserve. */
+static void tc_buffer_release(void *data, struct wl_buffer *buf) {
+    (void)buf;
+    (*(int *)data)++;
+}
+static const struct wl_buffer_listener tc_buffer_listener = { tc_buffer_release };
+
+/* wl_callback.frame bookkeeping: every request must be answered exactly once. */
+static void tc_lifecycle_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
+    (void)cb;
+    (void)time;
+    (*(int *)data)++;
+}
+static const struct wl_callback_listener tc_lifecycle_frame_listener = { tc_lifecycle_frame_done };
+
 /* A client that redraws into the buffer it already attached and commits it
  * again must have the new pixels composited. Regression: the attach path keeps
  * the current buffer without invalidating its texture, so the renderer kept
- * sampling the old pixels (instantmenu's hover highlight never appeared). */
+ * sampling the old pixels (instantmenu's hover highlight never appeared).
+ * Also checks the release lifecycle: every committed use of the buffer must
+ * come back as exactly one wl_buffer.release, including a re-attach of the
+ * buffer that is already current (busy was cleared by the last present and
+ * must be re-armed, or single-buffered clients stall forever). */
 int32_t wmwl_test_reattach_redraw(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
     TClient *c = tc_open(h);
     if (c == NULL) return 0;
     int32_t rc = 0;
+    int releases = 0;
     uint8_t *data = NULL;
     uint8_t *px = NULL;
     struct wl_buffer *buf = NULL;
@@ -1272,12 +1293,19 @@ int32_t wmwl_test_reattach_redraw(uint64_t handle) {
     if (!tc_layer_map(c, 1u | 4u, -1, 48, 3u, 0u, &menu)) goto out;
     buf = tc_shm_buffer(c, 64, 48, &data);
     if (buf == NULL || data == NULL) goto out;
+    wl_buffer_add_listener(buf, &tc_buffer_listener, &releases);
     uint32_t red = 0xFFFF0000u;
     for (int i = 0; i < 64 * 48; i++) memcpy(data + (size_t)i * 4u, &red, 4u);
     wl_surface_attach(menu.surface, buf, 0, 0);
     wl_surface_damage(menu.surface, 0, 0, 64, 48);
     wl_surface_commit(menu.surface);
     tc_pump(c, 6);
+    wmwl_flush(handle); /* one present: the buffer must be released */
+    tc_pump(c, 2);
+    if (releases != 1) {
+        fprintf(stderr, "instantwm[test]: first present releases=%d\n", releases);
+        goto out;
+    }
     px = calloc(1, 64u * 48u * 4u);
     if (px == NULL) goto out;
     /* Capture once so the red pixels really become the buffer's texture. */
@@ -1289,6 +1317,12 @@ int32_t wmwl_test_reattach_redraw(uint64_t handle) {
     wl_surface_damage(menu.surface, 0, 0, 64, 48);
     wl_surface_commit(menu.surface);
     tc_pump(c, 6);
+    wmwl_flush(handle); /* the re-attach is a new use: release again */
+    tc_pump(c, 2);
+    if (releases != 2) {
+        fprintf(stderr, "instantwm[test]: re-attach releases=%d (expected 2)\n", releases);
+        goto out;
+    }
     memset(px, 0, 64u * 48u * 4u);
     if (!capture_scene_rgba(h, 0, 0, 64, 48, px)) { rc = -1; goto out; } /* no GL: skip */
     size_t at = (5u * 64u + 5u) * 4u;
@@ -2015,6 +2049,33 @@ int32_t wmwl_test_explicit_sync(uint64_t handle) {
         rc = drmSyncobjTimelineWait(h->drm_fd, &hd, &p2, 1, 0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL) == 0 ? 1 : 0;
         if (rc != 1) stage = 5;
     }
+    if (rc == 1) {
+        /* A committed release point must be signalled when the surface is
+         * destroyed, even if the acquire point never became ready: otherwise
+         * the client's release timeline never advances and it can wait
+         * forever before reusing the buffer. */
+        stage = 6;
+        struct wl_buffer *buf2 = tc_shm_buffer(c, 100, 100, NULL);
+        if (buf2 == NULL) { rc = 0; goto out; }
+        wl_surface_attach(mw.surf, buf2, 0, 0);
+        wp_linux_drm_syncobj_surface_v1_set_acquire_point(ss, tl, 0, 10);
+        wp_linux_drm_syncobj_surface_v1_set_release_point(ss, tl, 0, 20);
+        wl_surface_commit(mw.surf);
+        tc_pump(c, 8);
+        wmwl_flush(handle);
+        xdg_toplevel_destroy(mw.tl);
+        mw.tl = NULL;
+        xdg_surface_destroy(mw.xs);
+        mw.xs = NULL;
+        wl_surface_destroy(mw.surf);
+        mw.surf = NULL;
+        tc_pump(c, 8);
+        uint64_t p20 = 20;
+        uint32_t hd20 = obj;
+        rc = drmSyncobjTimelineWait(h->drm_fd, &hd20, &p20, 1, 0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL) == 0 ? 1 : 0;
+        if (rc != 1) stage = 7;
+        wl_buffer_destroy(buf2);
+    }
 out:
     if (rc != 1) fprintf(stderr, "instantwm[test]: explicit sync failed at stage %d\n", stage);
     if (buf != NULL) wl_buffer_destroy(buf);
@@ -2682,13 +2743,15 @@ int32_t wmwl_test_fifo(uint64_t handle) {
     if (c == NULL) return 0;
     int32_t rc = 0;
     int stage = 0;
+    int frames = 0;
+    int rel_a = 0, rel_b = 0, rel_d = 0, rel_e = 0, rel_f = 0;
     TMapWin mw;
     memset(&mw, 0, sizeof mw);
     struct wp_fifo_manager_v1 *fm = NULL;
     struct wp_commit_timing_manager_v1 *ctm = NULL;
     struct wp_fifo_v1 *fifo = NULL;
     struct wp_commit_timer_v1 *timer = NULL;
-    uint8_t *adata = NULL, *bdata = NULL, *cdata = NULL;
+    uint8_t *adata = NULL, *bdata = NULL, *cdata = NULL, *edata = NULL, *fdata = NULL;
     if (!tc_map_toplevel(c, 0, 0, 64, 64, &mw)) goto out;
     fm = tc_bind(c, "wp_fifo_manager_v1", &wp_fifo_manager_v1_interface, 1);
     ctm = tc_bind(c, "wp_commit_timing_manager_v1", &wp_commit_timing_manager_v1_interface, 1);
@@ -2698,7 +2761,14 @@ int32_t wmwl_test_fifo(uint64_t handle) {
     struct wl_buffer *a = tc_shm_buffer(c, 64, 64, &adata);
     struct wl_buffer *b = tc_shm_buffer(c, 64, 64, &bdata);
     struct wl_buffer *d = tc_shm_buffer(c, 64, 64, &cdata);
-    if (a == NULL || b == NULL || d == NULL) goto out;
+    struct wl_buffer *e = tc_shm_buffer(c, 64, 64, &edata);
+    struct wl_buffer *f = tc_shm_buffer(c, 64, 64, &fdata);
+    if (a == NULL || b == NULL || d == NULL || e == NULL || f == NULL) goto out;
+    wl_buffer_add_listener(a, &tc_buffer_listener, &rel_a);
+    wl_buffer_add_listener(b, &tc_buffer_listener, &rel_b);
+    wl_buffer_add_listener(d, &tc_buffer_listener, &rel_d);
+    wl_buffer_add_listener(e, &tc_buffer_listener, &rel_e);
+    wl_buffer_add_listener(f, &tc_buffer_listener, &rel_f);
     /* memory is BGRA (the shader swaps r/b): red, green, blue */
     for (size_t i = 0; i < 64u * 64u; i++) {
         adata[i * 4 + 0] = 0; adata[i * 4 + 1] = 0; adata[i * 4 + 2] = 255; adata[i * 4 + 3] = 255;
@@ -2738,12 +2808,140 @@ int32_t wmwl_test_fifo(uint64_t handle) {
     tc_pump_wait(c, 80);
     stage = 5;
     if (test_pixel_red(h, 10, 10) < 200) goto out;  /* blue now shown (R=255) */
+
+    /* --- double buffering: every committed use is released exactly once --- */
+    wl_surface_attach(mw.surf, a, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 4);
+    wmwl_flush(handle);
+    tc_pump(c, 2);
+    stage = 6;
+    if (rel_a != 2) goto out;   /* released at its first present and now again */
+    if (rel_d != 1) goto out;   /* superseded by the new attach */
+    wl_surface_attach(mw.surf, b, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 4);
+    wmwl_flush(handle);
+    tc_pump(c, 2);
+    stage = 7;
+    if (rel_b != 2) goto out;
+
+    /* --- resize: a differently sized buffer replaces the current one --- */
+    uint8_t *gdata = NULL;
+    struct wl_buffer *g = tc_shm_buffer(c, 32, 24, &gdata);
+    int rel_g = 0;
+    if (g == NULL) goto out;
+    wl_buffer_add_listener(g, &tc_buffer_listener, &rel_g);
+    wl_surface_attach(mw.surf, g, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 32, 24);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 4);
+    wmwl_flush(handle);
+    tc_pump(c, 2);
+    stage = 8;
+    if (rel_g != 1) goto out;
+
+    /* --- the client destroys a buffer the compositor still holds --- */
+    uint8_t *kdata = NULL;
+    struct wl_buffer *k = tc_shm_buffer(c, 64, 64, &kdata);
+    if (k == NULL) goto out;
+    wl_surface_attach(mw.surf, k, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
+    wl_buffer_destroy(k);   /* resource gone while the surface still references it */
+    tc_pump(c, 4);
+    wmwl_flush(handle);     /* must not touch the freed buffer */
+    tc_pump(c, 2);
+    wl_surface_attach(mw.surf, a, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 4);
+    wmwl_flush(handle);
+    tc_pump(c, 2);
+    stage = 9;
+    if (rel_a != 3) goto out;
+
+    /* --- frame callbacks are answered exactly once --- */
+    struct wl_callback *fcb = wl_surface_frame(mw.surf);
+    wl_callback_add_listener(fcb, &tc_lifecycle_frame_listener, &frames);
+    /* No commit: the request alone must still be answered at the next present. */
+    tc_pump(c, 2);
+    wmwl_flush(handle);
+    tc_pump(c, 2);
+    stage = 10;
+    if (frames != 1) goto out;
+
+    /* --- two timed commits in a row: the one-shot timer is re-armed --- */
+    when = now_ns() + 20000000ull;
+    sec = when / 1000000000ull;
+    wp_commit_timer_v1_set_timestamp(timer, (uint32_t)(sec >> 32), (uint32_t)sec,
+                                    (uint32_t)(when % 1000000000ull));
+    wl_surface_attach(mw.surf, e, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 4);
+    stage = 11;
+    if (rel_e != 0) goto out;       /* held until the timestamp */
+    tc_pump_wait(c, 80);
+    wmwl_flush(handle);
+    tc_pump(c, 2);
+    stage = 12;
+    if (rel_e != 1) goto out;       /* timer fired and released it */
+    when = now_ns() + 20000000ull;
+    sec = when / 1000000000ull;
+    wp_commit_timer_v1_set_timestamp(timer, (uint32_t)(sec >> 32), (uint32_t)sec,
+                                    (uint32_t)(when % 1000000000ull));
+    wl_surface_attach(mw.surf, f, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 4);
+    stage = 13;
+    if (rel_f != 0) goto out;       /* held again */
+    tc_pump_wait(c, 80);
+    wmwl_flush(handle);
+    tc_pump(c, 2);
+    stage = 14;
+    if (rel_f != 1) goto out;       /* the re-armed timer released it */
+
+    /* --- a held commit is released when its surface is destroyed --- */
+    wp_fifo_v1_set_barrier(fifo);
+    wl_surface_attach(mw.surf, a, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wp_fifo_v1_wait_barrier(fifo);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 4);
+    stage = 15;
+    if (rel_a != 3) goto out;       /* held: no release yet */
+    fcb = wl_surface_frame(mw.surf);
+    wl_callback_add_listener(fcb, &tc_lifecycle_frame_listener, &frames);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 4);
+    /* Destroy the surface while a commit is held and a frame callback is
+     * pending: the teardown releases the buffer and answers the callback,
+     * exactly once each, and the fifo/timer objects must not touch it. */
+    xdg_toplevel_destroy(mw.tl);
+    mw.tl = NULL;
+    xdg_surface_destroy(mw.xs);
+    mw.xs = NULL;
+    wl_surface_destroy(mw.surf);
+    mw.surf = NULL;
+    tc_pump(c, 4);
+    stage = 16;
+    if (rel_a != 4) goto out;
+    stage = 17;
+    if (frames != 2) goto out;
     rc = 1;
 out:
     if (rc != 1) fprintf(stderr, "instantwm[test]: fifo failed at stage %d\n", stage);
     if (adata != NULL) munmap(adata, 64u * 64u * 4u);
     if (bdata != NULL) munmap(bdata, 64u * 64u * 4u);
     if (cdata != NULL) munmap(cdata, 64u * 64u * 4u);
+    if (edata != NULL) munmap(edata, 64u * 64u * 4u);
+    if (fdata != NULL) munmap(fdata, 64u * 64u * 4u);
+    if (gdata != NULL) munmap(gdata, 32u * 24u * 4u);
+    if (kdata != NULL) munmap(kdata, 64u * 64u * 4u);
     if (fifo != NULL) wp_fifo_v1_destroy(fifo);
     if (timer != NULL) wp_commit_timer_v1_destroy(timer);
     if (fm != NULL) wp_fifo_manager_v1_destroy(fm);

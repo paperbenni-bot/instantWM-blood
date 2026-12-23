@@ -31,6 +31,9 @@ static void frame_callback_resource_destroy(struct wl_resource *res) {
 void surface_send_frame_done(WmwlSurface *s, uint32_t time) {
     WmwlFrameCallback *cb, *tmp;
     wl_list_for_each_safe(cb, tmp, &s->frame_callbacks, link) {
+        /* Destroying the resource runs frame_callback_resource_destroy, which
+         * unlinks and frees cb: every callback is answered exactly once. */
+        NESTED_DEBUG("frame callback done surface=%u time=%u\n", (unsigned)s->id, (unsigned)time);
         wl_callback_send_done(cb->resource, time);
         wl_resource_destroy(cb->resource);
     }
@@ -81,25 +84,48 @@ static void surface_detach_buffer(WmwlSurface *s) {
          * wl_buffer resource the client already destroyed. */
         if (b->attached_to == s) b->attached_to = NULL;
         s->buffer = NULL;
+        NESTED_DEBUG("detach buffer surface=%u\n", (unsigned)s->id);
         buffer_send_release(b);
     }
     if (s->held_prev != NULL) {
         WmwlBuffer *b = s->held_prev;
         s->held_prev = NULL;
         if (b->attached_to == s) b->attached_to = NULL;
+        NESTED_DEBUG("detach held buffer surface=%u\n", (unsigned)s->id);
         buffer_send_release(b);
     }
     if (s->pending_buffer != NULL) {
         WmwlBuffer *b = s->pending_buffer;
         s->pending_buffer = NULL;
         if (b->attached_to == s) b->attached_to = NULL;
+        NESTED_DEBUG("detach pending buffer surface=%u\n", (unsigned)s->id);
         buffer_send_release(b);
     }
     s->drawable = 0;
 }
 
+/* Sever the back pointers of protocol objects owned by surface extension
+ * modules (they are client-destroyed, so they can outlive the wl_surface).
+ * Their handlers all check the user data for NULL first. */
+static void surface_orphan_ext_resources(WmwlSurface *s) {
+    struct wl_resource *owned[6] = {
+        s->viewport_res, s->alpha_res, s->content_type_res,
+        s->fifo_res, s->commit_timer_res, s->tearing_res,
+    };
+    for (size_t i = 0; i < sizeof owned / sizeof owned[0]; i++) {
+        if (owned[i] != NULL) wl_resource_set_user_data(owned[i], NULL);
+    }
+    s->viewport_res = NULL;
+    s->alpha_res = NULL;
+    s->content_type_res = NULL;
+    s->fifo_res = NULL;
+    s->commit_timer_res = NULL;
+    s->tearing_res = NULL;
+}
+
 static void surface_free(WmwlSurface *s) {
     WmwlHost *h = s->host;
+    NESTED_DEBUG("surface destroy id=%u role=%d\n", (unsigned)s->id, s->role);
     xwl_surface_gone(h, s);
     sync_surface_reset(s);
     surface_ext_free(s);
@@ -168,6 +194,11 @@ static void surface_free(WmwlSurface *s) {
         s->confine_count = 0;
         wl_resource_destroy(r);
     }
+    /* Surface extension objects (viewport, fifo, commit timer, ...) keep the
+     * surface in their user data and may legally outlive it: make them inert
+     * so a later request or destroy cannot reach freed memory. A held fifo
+     * barrier therefore never outlives its surface. */
+    surface_orphan_ext_resources(s);
     free(s->title);
     free(s->app_id);
     wl_list_remove(&s->link);
@@ -222,6 +253,7 @@ static void surface_attach_req(struct wl_client *client, struct wl_resource *res
     if (s == NULL) return;
     if (s->role == WM_ROLE_NONE) NESTED_DEBUG("attach roleless surface id=%u buffer=%p\n", (unsigned)s->id, (void *)buffer);
     WmwlBuffer *nb = buffer != NULL ? wl_resource_get_user_data(buffer) : NULL;
+    NESTED_DEBUG("attach surface=%u buffer=%p\n", (unsigned)s->id, (void *)nb);
     /* The buffer switch is finalized at commit: a fifo or commit-timing
      * constraint may hold this commit, in which case the previous buffer is
      * restored (see the surface_ext_commit block in surface_commit_req). */
@@ -243,6 +275,7 @@ static void surface_attach_req(struct wl_client *client, struct wl_resource *res
          * release it at commit while it is still on screen; the client then
          * destroys it and the surface keeps a dangling pointer. */
         s->attach_pending = 1;
+        NESTED_DEBUG("attach reuse surface=%u\n", (unsigned)s->id);
         mark_dirty(s->host);
         return;
     }
@@ -297,6 +330,10 @@ static void surface_frame_req(struct wl_client *client, struct wl_resource *res,
     cb->resource = cbr;
     wl_list_insert(&s->frame_callbacks, &cb->link);
     wl_resource_set_implementation(cbr, NULL, cb, frame_callback_resource_destroy);
+    /* A frame request without a following commit still deserves an answer:
+     * the next present completes it. Without this an idle session could
+     * leave a client waiting for frame done forever. */
+    mark_dirty(s->host);
 }
 
 static void surface_set_opaque_region(struct wl_client *client, struct wl_resource *res,
@@ -412,6 +449,19 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
      * commit is held by a fifo/commit-timing constraint the newly attached
      * buffer waits in pending_buffer and the previous content stays. */
     int ext_hold = surface_ext_commit(s);
+    if (ext_hold && s->commit_timed && s->commit_timer != NULL) {
+        /* wl_event_source timers are one-shot and surface_ext_commit only
+         * arms the source when it is first created: a second timed commit
+         * would hold its buffer forever. Re-arm for this commit's deadline
+         * (the callback in wayland_desktop_ext.c releases it). */
+        uint64_t now = now_ns();
+        uint64_t wait = s->commit_time_ns > now ? s->commit_time_ns - now : 0;
+        wl_event_source_timer_update(s->commit_timer, (int)(wait / 1000000ull) + 1);
+    }
+    if (ext_hold) {
+        NESTED_DEBUG("commit held surface=%u fifo=%d timed=%d\n",
+                     (unsigned)s->id, s->fifo_barrier != 0, s->commit_timed);
+    }
     if (s->attach_pending) {
         if (ext_hold) {
             WmwlBuffer *nb = s->buffer;
@@ -421,11 +471,21 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
             if (nb != NULL) { nb->busy = 1; nb->attached_to = s; }
             s->bw = s->buffer != NULL ? s->buffer->w : 1;
             s->bh = s->buffer != NULL ? s->buffer->h : 1;
-        } else if (s->held_prev != NULL) {
-            WmwlBuffer *old = s->held_prev;
-            s->held_prev = NULL;
-            old->attached_to = NULL;
-            buffer_send_release(old);
+        } else {
+            if (s->held_prev != NULL) {
+                WmwlBuffer *old = s->held_prev;
+                s->held_prev = NULL;
+                old->attached_to = NULL;
+                buffer_send_release(old);
+            }
+            /* Arm the release token for this committed use. The last present
+             * already cleared it (the buffer stays attached as cached
+             * content), and a present can also happen between attach and
+             * commit: without this the client would never get another
+             * wl_buffer.release and single-buffered clients (ghostty/GTK4)
+             * stop drawing after one frame. If a release is still owed, busy
+             * stays set: exactly one outstanding release per buffer. */
+            if (s->buffer != NULL) s->buffer->busy = 1;
         }
     }
 

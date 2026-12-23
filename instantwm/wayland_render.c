@@ -34,6 +34,7 @@ static void buffer_free(WmwlBuffer *b);
 void buffer_send_release(WmwlBuffer *b) {
     if (b == NULL || !b->busy) return;
     b->busy = 0;
+    NESTED_DEBUG("buffer release buf=%p resource=%p\n", (void *)b, (void *)b->resource);
     if (b->resource != NULL) wl_buffer_send_release(b->resource);
     else buffer_free(b);
 }
@@ -70,6 +71,7 @@ static void buffer_free(WmwlBuffer *b) {
 void buffer_resource_destroy(struct wl_resource *res) {
     WmwlBuffer *b = wl_resource_get_user_data(res);
     if (b == NULL) return;
+    NESTED_DEBUG("buffer destroy buf=%p\n", (void *)b);
     b->resource = NULL;
     /* A wl_buffer may be referenced by more than one surface, and as the
      * previous/held content of one: drop every reference before freeing so no
@@ -145,6 +147,7 @@ static void shm_pool_create_buffer(struct wl_client *client, struct wl_resource 
     }
     WmwlBuffer *b = calloc(1, sizeof *b);
     if (b == NULL) {
+        wl_resource_destroy(bres);
         wl_client_post_no_memory(client);
         return;
     }
@@ -645,18 +648,39 @@ static void host_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
 
 static const struct wl_callback_listener host_frame_listener = { host_frame_done };
 
+/* One present completed: hand every still-attached buffer back to its client
+ * exactly once (busy is the single release token). Shared by the nested and
+ * headless present paths so both obey the same wl_buffer.release invariant. */
+static void buffer_release_presented(WmwlHost *h) {
+    WmwlBuffer *b, *btmp;
+    wl_list_for_each_safe(b, btmp, &h->buffers, link) {
+        if (b->busy && b->attached_to != NULL && b->attached_to->buffer == b)
+            buffer_send_release(b);
+    }
+}
+
+/* One logical present for one surface: answer frame callbacks, complete
+ * explicit-sync acquire points and fifo/commit-timing barriers. */
+static void surface_present(WmwlSurface *s, uint32_t time_ms) {
+    surface_send_frame_done(s, time_ms);
+    if (s->fifo_barrier || s->pending_buffer != NULL || s->commit_timed)
+        NESTED_DEBUG("present surface=%u barrier=%d pending=%d timed=%d\n",
+                     (unsigned)s->id, s->fifo_barrier != 0,
+                     s->pending_buffer != NULL, s->commit_timed != 0);
+    sync_surface_presented(s);
+    surface_ext_presented(s);
+}
+
 void render(WmwlHost *h) {
     if (h->host_display == NULL) {
         /* Headless: no pixels, but frame callbacks still complete so hosted
          * clients do not stall in tests. A logical present also satisfies
-         * explicit-sync points, fifo barriers and presentation feedback. */
+         * explicit-sync points, fifo barriers, presentation feedback and
+         * buffer releases. */
         WmwlSurface *s;
-        wl_list_for_each(s, &h->surfaces, link) {
-            surface_send_frame_done(s, now_ms());
-            sync_surface_presented(s);
-            surface_ext_presented(s);
-        }
+        wl_list_for_each(s, &h->surfaces, link) surface_present(s, now_ms());
         presentation_present(h);
+        buffer_release_presented(h);
         h->dirty = 0;
         return;
     }
@@ -697,18 +721,13 @@ void render(WmwlHost *h) {
     h->sync_blocked = 0;
     WmwlSurface *s;
     wl_list_for_each(s, &h->surfaces, link) {
-        surface_send_frame_done(s, now_ms());
         /* A presented frame satisfies the explicit-sync points it carried and
          * clears fifo barriers (a latching deadline passed). */
-        sync_surface_presented(s);
-        surface_ext_presented(s);
+        surface_present(s, now_ms());
     }
     presentation_present(h);
 
-    WmwlBuffer *b, *btmp;
-    wl_list_for_each_safe(b, btmp, &h->buffers, link) {
-        if (b->busy && b->attached_to != NULL && b->attached_to->buffer == b) buffer_send_release(b);
-    }
+    buffer_release_presented(h);
     h->dirty = blocked ? 1 : 0;
 }
 int32_t wmwl_capture_rgba(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t ht,

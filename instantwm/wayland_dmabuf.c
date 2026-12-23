@@ -10,7 +10,8 @@
  * explicit sync: wp_linux_drm_syncobj_surface_v1 acquire/release points are
  * double-buffered on the wl_surface; a surface with an unsignalled acquire
  * point is not composited (and stays dirty) until a poll on the timeline fd
- * wakes the loop. Release points are signalled after the frame was presented.
+ * wakes the loop. Release points are signalled after the frame was presented,
+ * when a newer commit supersedes them, and when the surface is destroyed.
  */
 
 #define _GNU_SOURCE
@@ -585,6 +586,32 @@ int sync_surface_ready(WmwlSurface *s) {
     return sync_point_ready(s->host, s->acquire_handle, s->acquire_point);
 }
 
+/* Signal a release point: the client's release timeline must advance whenever
+ * the compositor is done with the buffer - a newer commit superseded it or the
+ * surface is going away - or the client can wait forever before reusing it. */
+static void sync_release_signal(WmwlHost *h, int handle, uint64_t point) {
+    NESTED_DEBUG("sync release signal handle=%d point=%llu\n", handle, (unsigned long long)point);
+    sync_signal(h, handle, point);
+}
+
+/* Move the pending acquire/release points onto the current buffer. */
+static void sync_apply_pending(WmwlSurface *s) {
+    if (s->pending_acquire_set) {
+        s->acquire_handle = s->pending_acquire_handle;
+        s->acquire_point = s->pending_acquire_point;
+        s->acquire_set = 1;
+        s->pending_acquire_handle = -1;
+        s->pending_acquire_set = 0;
+    }
+    if (s->pending_release_set) {
+        s->release_handle = s->pending_release_handle;
+        s->release_point = s->pending_release_point;
+        s->release_set = 1;
+        s->pending_release_handle = -1;
+        s->pending_release_set = 0;
+    }
+}
+
 /* The kernel does not allow syncobj fds in epoll (EPERM), so readiness is
  * checked once per event-loop iteration instead (sync_pump from pump()): the
  * wait is a zero-timeout ioctl, and a ready acquire point marks the frame
@@ -592,21 +619,45 @@ int sync_surface_ready(WmwlSurface *s) {
 void sync_pump(WmwlHost *h) {
     WmwlSurface *s;
     wl_list_for_each(s, &h->surfaces, link) {
+        /* A held commit keeps its points pending with the buffer (the switch
+         * happens later in surface_ext_presented): apply them once it is
+         * current, never to the buffer that is still on screen. */
+        if (!s->attach_pending && s->pending_buffer == NULL &&
+            (s->pending_acquire_set || s->pending_release_set)) {
+            sync_apply_pending(s);
+        }
         if (s->acquire_set && sync_surface_ready(s)) mark_dirty(h);
     }
 }
 
+/* Surface destroy: consume every sync point. Committed and pending release
+ * points are signalled (the buffers will not be read again), acquire handles
+ * are dropped, and the syncobj surface object is made inert so it cannot
+ * dereference the freed surface. */
 void sync_surface_reset(WmwlSurface *s) {
     if (s->acquire_source != NULL) {
         wl_event_source_remove(s->acquire_source);
         s->acquire_source = NULL;
     }
+    if (s->release_set) sync_release_signal(s->host, s->release_handle, s->release_point);
+    if (s->pending_release_set) sync_release_signal(s->host, s->pending_release_handle, s->pending_release_point);
     sync_handle_drop(s->host, s->acquire_handle);
     sync_handle_drop(s->host, s->release_handle);
+    sync_handle_drop(s->host, s->pending_acquire_handle);
+    sync_handle_drop(s->host, s->pending_release_handle);
     s->acquire_handle = -1;
     s->release_handle = -1;
+    s->pending_acquire_handle = -1;
+    s->pending_release_handle = -1;
     s->acquire_set = 0;
     s->release_set = 0;
+    s->pending_acquire_set = 0;
+    s->pending_release_set = 0;
+    if (s->syncobj_res != NULL) {
+        struct wl_resource *r = s->syncobj_res;
+        s->syncobj_res = NULL;
+        wl_resource_set_user_data(r, NULL);
+    }
 }
 
 void sync_surface_commit(WmwlSurface *s) {
@@ -624,30 +675,35 @@ void sync_surface_commit(WmwlSurface *s) {
                                WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_BUFFER,
                                "acquire point without buffer");
     }
-    if (s->attach_pending) {
-        sync_surface_reset(s);
-        if (s->pending_acquire_set) {
-            s->acquire_handle = s->pending_acquire_handle;
-            s->acquire_point = s->pending_acquire_point;
-            s->acquire_set = 1;
-            s->pending_acquire_handle = -1;
-        }
-        if (s->pending_release_set) {
-            s->release_handle = s->pending_release_handle;
-            s->release_point = s->pending_release_point;
-            s->release_set = 1;
-            s->pending_release_handle = -1;
-        }
-        s->pending_acquire_set = 0;
-        s->pending_release_set = 0;
+    if (!s->attach_pending) return;
+    if (s->pending_buffer != NULL) {
+        /* fifo/commit-timing holds this buffer: its points belong to it and
+         * are applied by sync_pump once the buffer becomes current. Applying
+         * them now would gate the old buffer on the new buffer's timeline. */
         s->attach_pending = 0;
+        return;
     }
+    /* This commit supersedes the previous points: signal the old release
+     * point before dropping the handle (the old buffer will not be drawn). */
+    if (s->release_set) sync_release_signal(s->host, s->release_handle, s->release_point);
+    if (s->acquire_source != NULL) {
+        wl_event_source_remove(s->acquire_source);
+        s->acquire_source = NULL;
+    }
+    sync_handle_drop(s->host, s->acquire_handle);
+    sync_handle_drop(s->host, s->release_handle);
+    s->acquire_handle = -1;
+    s->release_handle = -1;
+    s->acquire_set = 0;
+    s->release_set = 0;
+    sync_apply_pending(s);
+    s->attach_pending = 0;
 }
 
 void sync_surface_presented(WmwlSurface *s) {
     if (!s->acquire_set) return;
     if (!sync_surface_ready(s)) return;
-    if (s->release_set) sync_signal(s->host, s->release_handle, s->release_point);
+    if (s->release_set) sync_release_signal(s->host, s->release_handle, s->release_point);
     if (s->acquire_source != NULL) {
         wl_event_source_remove(s->acquire_source);
         s->acquire_source = NULL;
@@ -698,6 +754,10 @@ static void syncobj_surface_resource_destroy(struct wl_resource *res) {
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
     if (s->syncobj_res == res) s->syncobj_res = NULL;
+    /* Committed points keep working (the protocol says they are not unset),
+     * but points staged since the last commit are discarded: signal the
+     * pending release so a client waiting on it cannot stall. */
+    if (s->pending_release_set) sync_release_signal(s->host, s->pending_release_handle, s->pending_release_point);
     sync_handle_drop(s->host, s->pending_acquire_handle);
     sync_handle_drop(s->host, s->pending_release_handle);
     s->pending_acquire_handle = -1;
