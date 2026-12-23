@@ -1,0 +1,335 @@
+namespace instantwm
+
+// In-WM menu presentation: layout, keyboard routing and paint list for the
+// window switcher, layout chooser and window property editor modelled in
+// menus.blood.
+//
+// Ported from Rust src/menu.rs (presentation-side helpers), src/window_menu.rs
+// and src/bar/layout_menu.rs. The Rust original delegates presentation to the
+// external instantMENU process; this module is the built-in override-redirect
+// fallback: the runtime can paint it into a bar-like X11 window and route keys
+// to it while a menu is open.
+//
+// Runtime integration (runtime.blood is outside this port's scope):
+// - hold `Option<Menu>` in the runtime;
+// - on KeyPress, when a menu is open, call `menu_key(menu, keysym)` before
+//   `handle_keysym`: Continue(m) replaces the menu, Confirm(action) closes it
+//   and dispatches the action string, Cancel closes it;
+// - on Expose/redraw, create one override-redirect window and call
+//   `paint_menu_window(win, menu, rect)` (or paint `paint_menu` through the
+//   backend's paint path).
+
+// ---------------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------------
+
+pub const MENU_ROW_HEIGHT: i32 = 20
+pub const MENU_TITLE_HEIGHT: i32 = 22
+pub const MENU_PADDING: i32 = 4
+pub const MENU_MIN_WIDTH: i32 = 160
+pub const MENU_MAX_VISIBLE_ROWS: u64 = 16
+/// Text measurement fallback until backend font metrics flow into menus
+/// (7 px/byte is the bar's documented fallback; menus use 8 for legibility).
+pub const MENU_CHAR_WIDTH: i32 = 8
+
+/// X keysyms used by the menu (config_decode.blood owns the rest).
+pub const XK_KP_ENTER: u32 = 65421
+
+// ---------------------------------------------------------------------------
+// Key routing
+// ---------------------------------------------------------------------------
+
+/// What a key did to an open menu.
+pub enum MenuKeyOutcome {
+    /// The menu stays open with the (possibly changed) selection.
+    Continue(Menu),
+    /// Enter on an enabled row: the row's action, the menu closes.
+    Confirm(str),
+    /// Escape: the menu closes without an answer.
+    Cancel,
+}
+
+fn menu_shift(menu: Menu, delta: i64) -> Menu {
+    let out = menu.clone()
+    Menu.move_selection(mut out, delta)
+    out
+}
+
+/// Route one keysym to the menu. Only navigation and confirm/cancel are
+/// handled; every other key leaves the menu untouched (the runtime may then
+/// treat it as a regular binding or a filter character).
+pub fn menu_key(menu: Menu, keysym: u32) -> MenuKeyOutcome {
+    if keysym == XK_UP { return .Continue(menu_shift(menu, -1)) }
+    if keysym == XK_DOWN { return .Continue(menu_shift(menu, 1)) }
+    if keysym == XK_PRIOR { return .Continue(menu_shift(menu, -5)) }
+    if keysym == XK_NEXT { return .Continue(menu_shift(menu, 5)) }
+    if keysym == XK_HOME {
+        // Home: first enabled visible row.
+        let m = menu.clone()
+        let delta = 0i64 - m.selected.to_i64()
+        Menu.move_selection(mut m, delta)
+        return .Continue(m)
+    }
+    if keysym == XK_END {
+        let m = menu.clone()
+        let last = if m.items.is_empty() { 0u64 } else { m.items.len() - 1u64 }
+        let delta = last.to_i64() - m.selected.to_i64()
+        Menu.move_selection(mut m, delta)
+        return .Continue(m)
+    }
+    if keysym == XK_RETURN || keysym == XK_KP_ENTER {
+        match Menu.confirm(menu.clone()) {
+            .Some(action) => return .Confirm(action),
+            .None => return .Continue(menu.clone()),
+        }
+    }
+    if keysym == XK_ESCAPE { return .Cancel }
+    .Continue(menu.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+
+/// One visible row of the menu.
+@derive(std.Eq, std.Show)
+pub struct MenuRow {
+    /// Index into `menu.items`.
+    pub index: u64,
+    /// Row rectangle in menu-local coordinates (origin top-left).
+    pub rect: Rect,
+    pub selected: bool,
+}
+
+/// Rows that fit into `rect`, scrolled so the selection stays visible.
+@derive(std.Eq, std.Show)
+pub struct MenuLayout {
+    pub title: Rect,
+    pub rows: Vec<MenuRow>,
+    /// Position of the first visible row in Menu.visible_indices.
+    pub scroll: u64,
+    pub row_capacity: u64,
+}
+
+/// Position of the selected item among the visible indices (0 when absent).
+fn menu_selected_position(menu: Menu, visible: Vec<u64>) -> u64 {
+    let i: u64 = 0
+    for idx in visible.view_of() {
+        if idx.clone() == menu.selected { return i }
+        i += 1
+    }
+    0u64
+}
+
+/// First visible row so `selected_pos` is inside a `capacity`-row viewport.
+fn menu_scroll(selected_pos: u64, capacity: u64, current: u64) -> u64 {
+    if capacity == 0u64 { return 0u64 }
+    let scroll = current
+    if selected_pos < scroll { scroll = selected_pos }
+    if selected_pos >= scroll + capacity { scroll = selected_pos + 1u64 - capacity }
+    scroll
+}
+
+pub fn Menu.layout(menu: Menu, rect: Rect) -> MenuLayout {
+    let has_title = !menu.title.is_empty()
+    let title_h = if has_title { MENU_TITLE_HEIGHT } else { 0 }
+    let title = if has_title {
+        Rect { x: rect.x + MENU_PADDING, y: rect.y + MENU_PADDING, w: rect.w - 2 * MENU_PADDING, h: MENU_TITLE_HEIGHT }
+    } else {
+        Rect { x: rect.x, y: rect.y, w: rect.w, h: 0 }
+    }
+    let inner_h = rect.h - 2 * MENU_PADDING - title_h
+    let capacity = if inner_h < MENU_ROW_HEIGHT || MENU_ROW_HEIGHT <= 0 {
+        0u64
+    } else {
+        (inner_h / MENU_ROW_HEIGHT).to_u64()
+    }
+    let visible = Menu.visible_indices(menu.clone())
+    let selected_pos = menu_selected_position(menu.clone(), visible)
+    let scroll = menu_scroll(selected_pos, capacity, 0u64)
+    let rows: Vec<MenuRow> = []
+    let slot: u64 = 0
+    while slot < capacity {
+        let pos = scroll + slot
+        if pos >= visible.len() { break }
+        let index = visible[pos]
+        let row_rect = Rect {
+            x: rect.x + MENU_PADDING,
+            y: rect.y + MENU_PADDING + title_h + slot.to_i32() * MENU_ROW_HEIGHT,
+            w: rect.w - 2 * MENU_PADDING,
+            h: MENU_ROW_HEIGHT,
+        }
+        rows.push(MenuRow { index, rect: row_rect, selected: index == menu.selected })
+        slot += 1
+    }
+    MenuLayout { title, rows, scroll, row_capacity: capacity }
+}
+
+/// Natural size of the menu on a screen, centered like the Rust chooser
+/// (`MenuPosition::Center`). Width follows the longest row, height the row
+/// count, both clamped to the screen.
+pub fn menu_default_rect(menu: Menu, screen: Rect) -> Rect {
+    let longest: i32 = 0
+    for item in menu.items.view_of() {
+        let label_len = item.label.len().to_i32() * MENU_CHAR_WIDTH
+        let len = label_len
+        match item.detail.clone() {
+            .Some(d) => len = label_len + 8 + d.len().to_i32() * MENU_CHAR_WIDTH,
+            .None => {}
+        }
+        if len > longest { longest = len }
+    }
+    let title_w = if menu.title.is_empty() { 0 } else { menu.title.len().to_i32() * MENU_CHAR_WIDTH }
+    let content = if longest > title_w { longest } else { title_w }
+    let want_w = content + 2 * MENU_PADDING + 2 * MENU_CHAR_WIDTH
+    let w = std.num.clamp(want_w, MENU_MIN_WIDTH, if screen.w - 40 < MENU_MIN_WIDTH { MENU_MIN_WIDTH } else { screen.w - 40 })
+    let rows = Menu.visible_count(menu.clone())
+    let shown = if rows > MENU_MAX_VISIBLE_ROWS { MENU_MAX_VISIBLE_ROWS } else { rows }
+    let title_h = if menu.title.is_empty() { 0 } else { MENU_TITLE_HEIGHT }
+    let want_h = 2 * MENU_PADDING + title_h + shown.to_i32() * MENU_ROW_HEIGHT
+    let max_h = if screen.h - 40 < MENU_ROW_HEIGHT { MENU_ROW_HEIGHT } else { screen.h - 40 }
+    let h = if want_h > max_h { max_h } else { want_h }
+    Rect {
+        x: screen.x + (screen.w - w) / 2,
+        y: screen.y + (screen.h - h) / 2,
+        w,
+        h,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------
+
+pub fn menu_background() -> PaintColor { PaintColor { r: 30u8, g: 30u8, b: 46u8, a: 255u8 } }
+pub fn menu_foreground() -> PaintColor { PaintColor { r: 205u8, g: 214u8, b: 244u8, a: 255u8 } }
+pub fn menu_detail_color() -> PaintColor { PaintColor { r: 166u8, g: 173u8, b: 200u8, a: 255u8 } }
+pub fn menu_heading_color() -> PaintColor { PaintColor { r: 249u8, g: 226u8, b: 175u8, a: 255u8 } }
+pub fn menu_disabled_color() -> PaintColor { PaintColor { r: 108u8, g: 112u8, b: 134u8, a: 255u8 } }
+pub fn menu_selected_bg() -> PaintColor { PaintColor { r: 137u8, g: 180u8, b: 250u8, a: 255u8 } }
+pub fn menu_selected_fg() -> PaintColor { PaintColor { r: 30u8, g: 30u8, b: 46u8, a: 255u8 } }
+
+/// Baseline for a row: vertically centered with the fixed row height.
+fn menu_text_baseline(row_y: i32) -> i32 { row_y + MENU_ROW_HEIGHT - 6 }
+
+/// Paint one menu into a rect-sized paint list (origin at the menu's top-left,
+/// like every bar paint list). The selected row is highlighted, details are
+/// dimmed and disabled rows use the disabled color.
+pub fn paint_menu(menu: Menu, rect: Rect) -> PaintList {
+    let out = PaintList.new(rect.w, rect.h)
+    out.rect(0i32, 0i32, rect.w, rect.h, menu_background())
+    let local = Rect { x: 0i32, y: 0i32, w: rect.w, h: rect.h }
+    let layout = Menu.layout(menu.clone(), local)
+
+    // Title.
+    if !menu.title.is_empty() {
+        let baseline = layout.title.y + MENU_TITLE_HEIGHT - 6
+        out.text(
+            MENU_PADDING, baseline, menu.title.clone(), menu_heading_color(),
+            Option<PaintColor>.None, .Text, rect.w - 2 * MENU_PADDING,
+        )
+        // Thin rule under the title.
+        out.rect(
+            MENU_PADDING, layout.title.y + MENU_TITLE_HEIGHT - 2, rect.w - 2 * MENU_PADDING, 1,
+            menu_disabled_color(),
+        )
+    }
+
+    if layout.rows.is_empty() {
+        out.text(
+            MENU_PADDING, MENU_PADDING + 14, "(empty)", menu_disabled_color(),
+            Option<PaintColor>.None, .Text, rect.w - 2 * MENU_PADDING,
+        )
+        return out
+    }
+
+    for row in layout.rows.view_of() {
+        let item = match menu.items.get_cloned(row.index) {
+            .Some(i) => i,
+            .None => continue,
+        };
+        if row.selected {
+            out.rect(row.rect.x, row.rect.y, row.rect.w, row.rect.h, menu_selected_bg())
+        }
+        let fg = if row.selected {
+            menu_selected_fg()
+        } else if !item.enabled {
+            menu_disabled_color()
+        } else {
+            menu_foreground()
+        };
+        let baseline = menu_text_baseline(row.rect.y)
+        out.text(
+            row.rect.x + 6, baseline, item.label.clone(), fg.clone(),
+            Option<PaintColor>.None, .Text, row.rect.w - 12,
+        )
+        match item.detail {
+            .Some(detail) => {
+                if !detail.is_empty() {
+                    let offset = 6 + item.label.len().to_i32() * MENU_CHAR_WIDTH + 8
+                    if offset < row.rect.w - 8 {
+                        let detail_fg = if row.selected { fg } else { menu_detail_color() }
+                        out.text(
+                            row.rect.x + offset, baseline, move detail, detail_fg,
+                            Option<PaintColor>.None, .Text, row.rect.w - offset - 6,
+                        )
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// X11 presentation (native only)
+// ---------------------------------------------------------------------------
+
+/// Event mask of the menu window: the bar window mask plus key press/release,
+/// so the menu can also see keys when the WM has no grab installed.
+pub const MENU_WINDOW_EVENT_MASK: u32 = 0x0002802Cu32 // bar window mask
+    | 0x00000001u32 // KeyPress
+    | 0x00000002u32 // KeyRelease
+
+/// Paint the menu into an X11 window through the Xft host drawing path.
+pub fn paint_menu_window(win: u64, menu: Menu, rect: Rect) -> () needs { XcbHost } {
+    let list = paint_menu(menu, rect)
+    if XcbHost.draw_begin(win, list.width, list.height) != 1 { return }
+    for item in list.items.view_of() {
+        match item {
+            .Rect { x, y, w, h, color } => {
+                let _ = XcbHost.draw_rect(x, y, w, h, paint_argb(color))
+            }
+            .Text { x, y, text, color, bg, role, clip_w } => {
+                let _ = bg
+                let role_num = match role {
+                    .Text => 0u32,
+                    .Icon => 1u32,
+                }
+                let _ = XcbHost.draw_text(x, y, text, paint_argb(color), role_num, clip_w)
+            }
+            .Blit { x, y, w, h, rgba } => {
+                let _ = XcbHost.draw_image(rgba.view_of(), x, y, w, h)
+            }
+        }
+    }
+    let _ = XcbHost.draw_present(win)
+}
+
+/// Create the override-redirect menu window, map it and paint the menu.
+/// Returns the window id (0 on failure).
+pub fn menu_show_window(menu: Menu, rect: Rect) -> u64 needs { XcbHost } {
+    let win = XcbHost.create_bar_window(rect.x, rect.y, rect.w, rect.h, 0x1E1E2Eu32)
+    if win == 0u64 { return 0u64 }
+    let _ = XcbHost.select_input(win, MENU_WINDOW_EVENT_MASK)
+    let _ = XcbHost.map(win)
+    paint_menu_window(win, menu, rect)
+    win
+}
+
+/// Destroy a menu window created by menu_show_window.
+pub fn menu_hide_window(win: u64) -> () needs { XcbHost } {
+    if win == 0u64 { return }
+    let _ = XcbHost.kill(win)
+}

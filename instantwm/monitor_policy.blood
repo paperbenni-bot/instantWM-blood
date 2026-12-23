@@ -1,0 +1,464 @@
+namespace instantwm
+
+// Output/monitor configuration policy: turns the `[monitors]` config patches
+// plus the connected output list into concrete per-output assignments.
+//
+// Ported from Rust src/output_mirror.rs (mirror declaration rules),
+// src/monitor.rs output reconciliation and src/backend/x11/randr/{policy,
+// mirror,mode}.rs. This module is pure data decisions on purpose: applying an
+// assignment (SetCrtcConfig, framebuffer resize, output properties) is X11 host
+// work. TODO for the host side:
+// - `vrr` has no OutputAssignment field yet: the X11 host must write the
+//   RandR `_VARIABLE_REFRESH` output property (needs an xcb-randr property op).
+// - `scale`/`transform` are carried as data. X11 CRTCs can only apply rotation;
+//   Wayland applies both. The assignment rect is the mode size in output
+//   pixels (X11 hardcodes scale 1.0), so scale never resizes it here.
+// - Mirror rotation is not modelled: BackendOutput has no rotation field, so
+//   the fit ladder compares unrotated mode sizes (Rust tries the source's
+//   rotation first, then ROTATE0).
+//
+// Rules, in the Rust original's order:
+// 1. one effective patch per output: its named entry, else the wildcard "*";
+// 2. a declared mirror follows a connected, enabled, non-mirror source
+//    (mirrors shadow their own position and scale; mode and transform stay
+//    their own);
+// 3. explicit positions (absolute or relative to another output) anchor the
+//    layout; everything else is placed automatically and then compacted
+//    left-to-right around the anchors;
+// 4. a mirror whose source presents runs the fit ladder: exact-size clone ->
+//    smaller same-aspect centered crop -> disabled head.
+
+/// One resolved output assignment. `rect` is the framebuffer region the CRTC
+/// shows (source origin for a mirror), `mirror_of` the source output when the
+/// head mirrors, `scale`/`transform` the presentation the backend applies.
+@derive(std.Eq, std.Show)
+pub struct OutputAssignment {
+    pub name: str,
+    pub rect: Rect,
+    pub enabled: bool,
+    pub mirror_of: Option<str>,
+    pub scale: f64,
+    pub transform: str,
+}
+
+/// The patch governing output `name`: its named entry shadows the wildcard.
+pub fn effective_monitor_patch(patches: Map<str, MonitorCfgPatch>, name: str) -> Option<MonitorCfgPatch> {
+    match patches.lookup(name) {
+        .Some(p) => .Some(p),
+        .None => patches.lookup("*"),
+    }
+}
+
+/// Whether a transform name swaps width and height (`90`, `270` and their
+/// flipped variants), matching Rust OutputTransform::swaps_dimensions.
+pub fn transform_swaps_dims(transform: str) -> bool {
+    match transform {
+        "90" | "270" | "flipped-90" | "flipped-270" => true,
+        _ => false,
+    }
+}
+
+/// Pick the advertised mode `(width, height, refresh_millihertz)` matching a
+/// requested size and optional refresh. Refresh matches within 0.1 Hz like
+/// Rust MonitorModeRequest::matches; among several matches the fastest wins.
+pub fn match_output_mode(
+    modes: Vec<(u32, u32, u32)>, want: Size, refresh_hz: Option<f64>,
+) -> Option<(u32, u32, u32)> {
+    let best: Option<(u32, u32, u32)> = .None
+    for m in modes.view_of() {
+        if m.0 != want.w.to_u32() || m.1 != want.h.to_u32() { continue }
+        match refresh_hz {
+            .Some(hz) => if (m.2.to_f64() / 1000.0 - hz).abs() >= 0.1 { continue },
+            .None => {}
+        }
+        match best {
+            .Some(b) => if m.2 > b.2 { best = .Some(m.clone()) },
+            .None => best = .Some(m.clone()),
+        }
+    }
+    best
+}
+
+/// The nearest same-aspect mode no larger than the source: the rung-2 crop.
+/// Area decides, the higher refresh breaks ties.
+fn crop_mode(modes: Vec<(u32, u32, u32)>, source: Rect) -> Option<(u32, u32, u32)> {
+    let source_area = source.w.to_i64() * source.h.to_i64()
+    if source_area <= 0i64 { return .None }
+    let best: Option<(u32, u32, u32)> = .None
+    for m in modes.view_of() {
+        let mw = m.0.to_i64()
+        let mh = m.1.to_i64()
+        if mw <= 0i64 || mh <= 0i64 { continue }
+        // same aspect: mw / mh == source.w / source.h
+        if mw * source.h.to_i64() != mh * source.w.to_i64() { continue }
+        let area = mw * mh
+        if area > source_area { continue }
+        match best {
+            .Some(b) => {
+                let ba = b.0.to_i64() * b.1.to_i64()
+                let da = (area - source_area).abs()
+                let db = (ba - source_area).abs()
+                if da < db || (da == db && m.2 > b.2) { best = .Some(m.clone()) }
+            }
+            .None => best = .Some(m.clone()),
+        }
+    }
+    best
+}
+
+/// Result of the X11 mirror fit ladder for one head.
+@derive(std.Eq, std.Show)
+pub struct MirrorFitPlan {
+    pub rect: Rect,
+    pub enabled: bool,
+    pub mode: Option<(u32, u32, u32)>,
+}
+
+/// X11 mirror fit ladder (Rust randr/mirror.rs mirror_policy_for, data only):
+/// - an exact source-sized mode clones the source rectangle;
+/// - otherwise the nearest smaller same-aspect mode shows a centered 1:1 crop;
+/// - otherwise the head is disabled (a larger or different-aspect mode would
+///   show neighboring framebuffer garbage).
+pub fn plan_mirror_fit(source: Rect, modes: Vec<(u32, u32, u32)>) -> MirrorFitPlan {
+    // Rung 1: exact size, fastest refresh.
+    let exact: Option<(u32, u32, u32)> = .None
+    for m in modes.view_of() {
+        if m.0 != source.w.to_u32() || m.1 != source.h.to_u32() { continue }
+        match exact {
+            .Some(e) => if m.2 > e.2 { exact = .Some(m.clone()) },
+            .None => exact = .Some(m.clone()),
+        }
+    }
+    match exact {
+        .Some(m) => return MirrorFitPlan { rect: source, enabled: true, mode: .Some(m) },
+        .None => {}
+    }
+    // Rung 2: centered crop.
+    match crop_mode(modes, source) {
+        .Some(m) => {
+            let w = m.0.to_i32()
+            let h = m.1.to_i32()
+            return MirrorFitPlan {
+                rect: Rect {
+                    x: source.x + (source.w - w) / 2,
+                    y: source.y + (source.h - h) / 2,
+                    w,
+                    h,
+                },
+                enabled: true,
+                mode: .Some(m),
+            }
+        }
+        .None => {}
+    }
+    // Rung 3: no mode can show only source pixels.
+    MirrorFitPlan { rect: Rect { x: source.x, y: source.y, w: 0, h: 0 }, enabled: false, mode: .None }
+}
+
+/// Internal working record for one output while the plan is resolved.
+struct PlannedOutput {
+    name: str,
+    size: Size,
+    enabled: bool,
+    mirror_of: Option<str>,
+    position: Option<MonitorPosition>,
+    scale: f64,
+    transform: str,
+    /// No explicit position: eligible for automatic placement/compaction.
+    automatic: bool,
+    /// Position is final (anchored, automatic or mirror).
+    resolved: bool,
+    /// Mirrors a presenting source; excluded from positioning/compaction.
+    glued: bool,
+    rect: Rect,
+}
+
+fn plan_index(plan: Vec<PlannedOutput>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < plan.len() {
+        if plan[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Depth-1 mirror declarations: named entries only (the wildcard cannot
+/// declare a mirror, Rust rejects it), connected targets only, and a target
+/// that is itself a declared mirror is rejected (no chains or cycles).
+fn declared_mirrors(
+    patches: Map<str, MonitorCfgPatch>, outputs: Vec<BackendOutput>,
+) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for o in outputs.view_of() {
+        let declared = match patches.lookup(o.name.clone()) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let target = match declared.mirror {
+            .Some(t) => t.trim(),
+            .None => continue,
+        }
+        if target.is_empty() || target == "*" || target == o.name { continue }
+        // The source must be connected.
+        let connected = false
+        for other in outputs.view_of() {
+            if other.name == target { connected = true }
+        }
+        if !connected { continue }
+        // Reject a target that itself declares a mirror.
+        match patches.lookup(target.clone()) {
+            .Some(next) => match next.mirror {
+                .Some(t2) => if !t2.trim().is_empty() { continue },
+                .None => {}
+            },
+            .None => {}
+        }
+        out.insert(o.name.clone(), target.clone())
+    }
+    out
+}
+
+/// Whether a patch disables its output.
+fn patch_enabled(patch: Option<MonitorCfgPatch>) -> bool {
+    match patch {
+        .Some(p) => match p.enable {
+            .Some(v) => v,
+            .None => true,
+        },
+        .None => true,
+    }
+}
+
+/// Plan every connected output. Outputs keep their input order in the result.
+pub fn plan_outputs(
+    outputs: Vec<BackendOutput>,
+    patches: Map<str, MonitorCfgPatch>,
+    modes: Map<str, Vec<(u32, u32, u32)>>,
+) -> Vec<OutputAssignment> {
+    let mirrors = declared_mirrors(patches, outputs)
+    // Effective enable decision per output, before any positions exist.
+    let source_enabled: Map<str, bool> = Map.new()
+    for o in outputs.view_of() {
+        source_enabled.insert(
+            o.name.clone(),
+            patch_enabled(effective_monitor_patch(patches, o.name.clone())),
+        )
+    }
+
+    // Phase A: per-output facts (size, enable, mirror intent, scale, transform).
+    let plan: Vec<PlannedOutput> = []
+    for o in outputs.view_of() {
+        let patch = match effective_monitor_patch(patches, o.name.clone()) {
+            .Some(p) => p,
+            .None => MonitorCfgPatch.new(),
+        };
+        let enable_patch = patch.enable
+        let enabled = match enable_patch { .Some(v) => v, .None => true }
+        let resolution = patch.resolution
+        let refresh = patch.refresh_rate
+        let position = patch.position
+        let scale = match patch.scale { .Some(v) => v, .None => o.scale }
+        let transform = match patch.transform { .Some(t) => t, .None => "normal".clone() }
+        let size = match resolution {
+            .Some(want) => match modes.lookup(o.name.clone()) {
+                .Some(list) => match match_output_mode(list, want, refresh) {
+                    .Some(m) => Size { w: m.0.to_i32(), h: m.1.to_i32() },
+                    // Unavailable request keeps the current size, like the
+                    // Rust mode fallback (current, then preferred).
+                    .None => Size { w: o.rect.w, h: o.rect.h },
+                },
+                .None => Size { w: o.rect.w, h: o.rect.h },
+            },
+            .None => Size { w: o.rect.w, h: o.rect.h },
+        }
+        let mirror_of = mirrors.lookup(o.name.clone())
+        let glued = match mirror_of.clone() {
+            .Some(source) => source_enabled.lookup(source) ?? false,
+            .None => false,
+        }
+        plan.push(PlannedOutput {
+            name: o.name.clone(),
+            size,
+            enabled,
+            mirror_of,
+            position,
+            scale,
+            transform,
+            automatic: false,
+            resolved: false,
+            glued: glued && enabled,
+            rect: Rect { x: o.rect.x, y: o.rect.y, w: size.w, h: size.h },
+        })
+    }
+
+    // Phase B: positions. Absolute first; relative positions resolve in
+    // dependency rounds against already-placed outputs.
+    let i0: u64 = 0
+    while i0 < plan.len() {
+        if !plan[i0].glued {
+            match plan[i0].position.clone() {
+                .Some(.Absolute { x, y }) => {
+                    plan[i0].rect = Rect { x, y, w: plan[i0].size.w, h: plan[i0].size.h }
+                    plan[i0].resolved = true
+                }
+                .Some(.Relative { .. }) => {}
+                .None => {
+                    plan[i0].automatic = true
+                    plan[i0].rect = Rect {
+                        x: plan[i0].rect.x, y: plan[i0].rect.y,
+                        w: plan[i0].size.w, h: plan[i0].size.h,
+                    }
+                    plan[i0].resolved = true
+                }
+            }
+        }
+        i0 += 1
+    }
+    let rounds: u64 = 0
+    while rounds <= plan.len() {
+        let progress = false
+        let i: u64 = 0
+        while i < plan.len() {
+            if !plan[i].resolved && plan[i].enabled {
+                match plan[i].position.clone() {
+                    .Some(.Relative { relation, output }) => {
+                        match plan_index(plan.clone(), output.clone()) {
+                            .Some(found) => {
+                                // A relative anchor naming a mirror means the
+                                // mirror's source (Rust sanitize retargets it,
+                                // one hop, depth-1).
+                                let anchor = if plan[found].glued {
+                                    match plan[found].mirror_of.clone() {
+                                        .Some(src) => plan_index(plan.clone(), src) ?? found,
+                                        .None => found,
+                                    }
+                                } else {
+                                    found
+                                }
+                                if plan[anchor].resolved && !plan[anchor].glued {
+                                    let a = plan[anchor].rect
+                                    let x = if relation == "left-of" { a.x - plan[i].size.w }
+                                        else if relation == "right-of" { a.x + a.w }
+                                        else { a.x }
+                                    let y = if relation == "above" { a.y - plan[i].size.h }
+                                        else if relation == "below" { a.y + a.h }
+                                        else { a.y }
+                                    plan[i].rect = Rect { x, y, w: plan[i].size.w, h: plan[i].size.h }
+                                    plan[i].resolved = true
+                                    progress = true
+                                }
+                            },
+                            .None => {}
+                        }
+                    }
+                    .Some(.Absolute { x, y }) => {
+                        plan[i].rect = Rect { x, y, w: plan[i].size.w, h: plan[i].size.h }
+                        plan[i].resolved = true
+                        progress = true
+                    }
+                    .None => {
+                        plan[i].automatic = true
+                        plan[i].resolved = true
+                        progress = true
+                    }
+                }
+            }
+            i += 1
+        }
+        if !progress { break }
+        rounds += 1
+    }
+    // Unresolvable relatives (missing target, cycle) fall back to automatic.
+    let i1: u64 = 0
+    while i1 < plan.len() {
+        if !plan[i1].resolved && !plan[i1].glued {
+            plan[i1].automatic = true
+            plan[i1].resolved = true
+            plan[i1].rect = Rect {
+                x: plan[i1].rect.x, y: plan[i1].rect.y,
+                w: plan[i1].size.w, h: plan[i1].size.h,
+            }
+        }
+        i1 += 1
+    }
+    compact_automatic_positions(mut plan)
+
+    // Phase C: glue mirrors onto the presenting source's final rectangle.
+    let i2: u64 = 0
+    while i2 < plan.len() {
+        if plan[i2].glued {
+            match plan[i2].mirror_of.clone() {
+                .Some(source) => match plan_index(plan.clone(), source.clone()) {
+                    .Some(si) => if plan[si].enabled {
+                        let modes_for = match modes.lookup(plan[i2].name.clone()) {
+                            .Some(list) => list,
+                            .None => [],
+                        };
+                        let fit = plan_mirror_fit(plan[si].rect, modes_for)
+                        plan[i2].rect = fit.rect
+                        plan[i2].enabled = fit.enabled
+                        // A mirror presents the source's desktop region: its
+                        // own position and scale are shadowed.
+                        plan[i2].scale = plan[si].scale
+                    },
+                    .None => {}
+                },
+                .None => {}
+            }
+        }
+        i2 += 1
+    }
+
+    let result: Vec<OutputAssignment> = []
+    for p in plan.view_of() {
+        result.push(OutputAssignment {
+            name: p.name.clone(),
+            rect: p.rect,
+            enabled: p.enabled,
+            // Only a realized mirror reports a source: a head that mirrors an
+            // absent/disabled output behaves as an ordinary output.
+            mirror_of: if p.glued { p.mirror_of.clone() } else { Option<str>.None },
+            scale: p.scale,
+            transform: p.transform.clone(),
+        })
+    }
+    result
+}
+
+/// Gap-free left-to-right placement of the automatic outputs around the
+/// anchored ones (Rust plan_automatic_output_positions).
+fn compact_automatic_positions(mut plan: Vec<PlannedOutput>) {
+    let order: Vec<u64> = []
+    let i: u64 = 0
+    while i < plan.len() {
+        if plan[i].enabled && !plan[i].glued { order.push(i) }
+        i += 1
+    }
+    // insertion sort by (rect.x, name), like Rust's (rect.x, id) key
+    let a: u64 = 1
+    while a < order.len() {
+        let key = order[a]
+        let j = a
+        while j > 0 {
+            let prev = order[j - 1]
+            let before = plan[prev].rect.x < plan[key].rect.x
+                || (plan[prev].rect.x == plan[key].rect.x && plan[prev].name < plan[key].name)
+            if before { break }
+            order[j] = prev
+            j -= 1
+        }
+        order[j] = key
+        a += 1
+    }
+    let cursor: i32 = 0
+    for idx in order.view_of() {
+        let i = idx.clone()
+        if plan[i].automatic {
+            plan[i].rect.x = cursor
+            cursor += plan[i].rect.w
+        } else {
+            let right = plan[i].rect.x + plan[i].rect.w
+            if right > cursor { cursor = right }
+        }
+    }
+}

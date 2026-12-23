@@ -1,0 +1,270 @@
+namespace instantwm
+
+// Tests for systray.blood: pure layout/message/info/model tests run on the VM
+// engine; the last test talks to a real X server under Xvfb.
+
+fn icon(win: u32, w: i32, h: i32, mapped: bool) -> XEmbedIcon {
+    XEmbedIcon { win, size: Size { w, h }, mapped }
+}
+
+// ---------------------------------------------------------------------------
+// Layout math
+// ---------------------------------------------------------------------------
+
+test "systray layout uses contiguous full-height cells" {
+    let layout = layout_xembed_icons([16, 24], 30, 2)
+    assert layout.width == 60
+    assert layout.cells.len() == 2u64
+    assert layout.cells[0] == XEmbedCell { offset: 0, width: 30 }
+    assert layout.cells[1] == XEmbedCell { offset: 30, width: 30 }
+    // Contiguous: no dead input space between cells.
+    assert layout.cells[0].offset + layout.cells[0].width == layout.cells[1].offset
+}
+
+test "systray layout rejects invalid widths and negative spacing" {
+    let layout = layout_xembed_icons([0, -4, 16], 30, -10)
+    assert layout.width == 30
+    assert layout.cells.len() == 1u64
+    assert layout.cells[0] == XEmbedCell { offset: 0, width: 30 }
+    assert layout_xembed_icons([], 30, 2).width == 0
+}
+
+test "systray padding is clamped to half the bar height" {
+    assert tray_visual_padding(30, 0) == 2
+    assert tray_visual_padding(30, 4) == 4
+    // Never so large that the icon vanishes.
+    assert tray_visual_padding(30, 100) == 14
+    assert tray_visual_padding(1, 8) == 0
+}
+
+test "systray cell width is at least the bar height" {
+    assert tray_cell_width(16, 30, 2) == 30
+    assert tray_cell_width(40, 30, 2) == 44
+    assert tray_cell_width(0, 30, 2) == 30
+}
+
+// ---------------------------------------------------------------------------
+// _XEMBED_INFO
+// ---------------------------------------------------------------------------
+
+test "systray xembed info reads flags after the version word" {
+    let mapped = parse_xembed_info([0u32, 1u32], 2u32)
+    assert mapped != Option<XEmbedInfo>.None
+    match mapped {
+        .Some(info) => assert XEmbedInfo.is_mapped(info),
+        .None => assert false,
+    }
+    match parse_xembed_info([1u32, 0u32], 2u32) {
+        .Some(info) => assert !XEmbedInfo.is_mapped(info),
+        .None => assert false,
+    }
+    // One word only: not valid info.
+    assert parse_xembed_info([0u32, 1u32], 1u32) == Option<XEmbedInfo>.None
+}
+
+// ---------------------------------------------------------------------------
+// XEmbed messages
+// ---------------------------------------------------------------------------
+
+test "systray xembed messages encode only message-specific data" {
+    assert xembed_payload(.EmbeddedNotify { embedder: 42u32 })
+        == [0i64, 0i64, 0i64, 42i64, 0i64]
+    assert xembed_payload(.WindowActivate) == [0i64, 1i64, 0i64, 0i64, 0i64]
+    assert xembed_payload(.WindowDeactivate) == [0i64, 2i64, 0i64, 0i64, 0i64]
+    assert xembed_payload(.FocusIn { detail: 7u32 }) == [0i64, 4i64, 7i64, 0i64, 0i64]
+    assert xembed_payload(.ModalityOn) == [0i64, 10i64, 0i64, 0i64, 0i64]
+}
+
+test "systray tray opcodes decode the protocol data words" {
+    let ev = WmEvent.zero()
+    ev.kind = EV_CLIENT_MESSAGE
+    ev.data[0] = 11i64
+    ev.data[1] = 0i64
+    ev.data[2] = 77i64
+    assert parse_tray_opcode(ev) == Option<TrayOpcode>.Some(.Dock { win: 77u32 })
+
+    let ev2 = WmEvent.zero()
+    ev2.kind = EV_CLIENT_MESSAGE
+    ev2.data[1] = 1i64
+    ev2.data[2] = 77i64
+    ev2.data[3] = 5i64
+    assert parse_tray_opcode(ev2) == Option<TrayOpcode>.Some(.BeginMessage { win: 77u32, message: 5u32 })
+
+    let ev3 = WmEvent.zero()
+    ev3.kind = EV_CLIENT_MESSAGE
+    ev3.data[1] = 2i64
+    ev3.data[2] = 77i64
+    ev3.data[3] = 6i64
+    assert parse_tray_opcode(ev3) == Option<TrayOpcode>.Some(.CancelMessage { win: 77u32, message: 6u32 })
+
+    // Unknown opcode and non-client-message events are ignored.
+    let ev4 = WmEvent.zero()
+    ev4.kind = EV_CLIENT_MESSAGE
+    ev4.data[1] = 9i64
+    assert parse_tray_opcode(ev4) == Option<TrayOpcode>.None
+    assert parse_tray_opcode(WmEvent.zero()) == Option<TrayOpcode>.None
+}
+
+// ---------------------------------------------------------------------------
+// Tray model
+// ---------------------------------------------------------------------------
+
+test "systray model adds replaces and removes icons in order" {
+    let tray = XEmbedTray.empty(10u64)
+    let t = XEmbedTray.add_icon(tray, icon(1u32, 16, 16, true))
+    let t = XEmbedTray.add_icon(t, icon(2u32, 24, 24, true))
+    assert t.icons.len() == 2u64
+    // Replacing keeps the slot.
+    let t = XEmbedTray.add_icon(t, icon(1u32, 32, 32, false))
+    assert t.icons.len() == 2u64
+    match XEmbedTray.icon(t.clone(), 1u32) {
+        .Some(i) => { assert i.size.w == 32 && !i.mapped },
+        .None => assert false,
+    }
+    // Removal preserves the remaining order.
+    let t = XEmbedTray.remove_icon(t, 1u32)
+    assert t.icons.len() == 1u64
+    assert t.icons[0].win == 2u32
+    // Removing an absent icon is a no-op.
+    assert XEmbedTray.remove_icon(t, 99u32).icons.len() == 1u64
+}
+
+test "systray model only lays out mapped icons with a size" {
+    let tray = XEmbedTray.empty(1u64)
+    let t = XEmbedTray.add_icon(tray, icon(1u32, 16, 16, true))
+    let t = XEmbedTray.add_icon(t, icon(2u32, 20, 20, false))
+    let t = XEmbedTray.add_icon(t, icon(3u32, 0, 0, true))
+    let widths = XEmbedTray.mapped_icon_widths(t.clone())
+    assert widths == [16]
+    // Two cells worth of width only for the one cell that exists.
+    assert XEmbedTray.width(t, 30, 0) == 30
+}
+
+test "systray model hit tests cells left to right" {
+    let tray = XEmbedTray.empty(1u64)
+    let t = XEmbedTray.add_icon(tray, icon(1u32, 16, 16, true))
+    let t = XEmbedTray.add_icon(t, icon(2u32, 16, 16, true))
+    assert XEmbedTray.icon_at_x(t.clone(), 0, 30, 0) == Option<u32>.Some(1u32)
+    assert XEmbedTray.icon_at_x(t.clone(), 29, 30, 0) == Option<u32>.Some(1u32)
+    assert XEmbedTray.icon_at_x(t.clone(), 30, 30, 0) == Option<u32>.Some(2u32)
+    assert XEmbedTray.icon_at_x(t.clone(), 60, 30, 0) == Option<u32>.None
+    assert XEmbedTray.icon_at_x(t, -1, 30, 0) == Option<u32>.None
+}
+
+test "systray tray window sits at the right edge of the bar" {
+    let bar = Rect { x: 100, y: 20, w: 800, h: 30 }
+    let rect = tray_window_rect(bar, 60)
+    assert rect == Rect { x: 840, y: 20, w: 60, h: 30 }
+    // Without icons the manager window stays 1 px wide and keeps the selection.
+    let empty = tray_window_rect(bar, 0)
+    assert empty.w == 1
+    assert empty.x == 899
+}
+
+// ---------------------------------------------------------------------------
+// Icon fitting
+// ---------------------------------------------------------------------------
+
+test "systray embedded icons fill the height and keep the aspect ratio" {
+    assert fit_icon_size(Size { w: 16, h: 16 }, 30, true) == Size { w: 30, h: 30 }
+    assert fit_icon_size(Size { w: 32, h: 16 }, 30, true) == Size { w: 60, h: 30 }
+    // StatusNotifier mode never enlarges.
+    assert fit_icon_size(Size { w: 16, h: 16 }, 30, false) == Size { w: 16, h: 16 }
+}
+
+test "systray invalid icon dimensions are rejected" {
+    assert fit_icon_size(Size { w: 16, h: 0 }, 30, true) == Size { w: 0, h: 0 }
+    assert fit_icon_size(Size { w: -1, h: 16 }, 30, true) == Size { w: 0, h: 0 }
+    assert fit_icon_size(Size { w: 16, h: 16 }, 0, true) == Size { w: 0, h: 0 }
+}
+
+test "systray resize clamps an icon to the bar" {
+    let tray = XEmbedTray.empty(1u64)
+    let t = XEmbedTray.add_icon(tray, icon(1u32, 10, 10, true))
+    let requested = fit_icon_size(Size { w: 40, h: 40 }, 30, true)
+    assert requested == Size { w: 30, h: 30 }
+    let t2 = XEmbedTray.set_icon_size(t, 1u32, requested)
+    match XEmbedTray.icon(t2, 1u32) {
+        .Some(i) => assert i.size == Size { w: 30, h: 30 },
+        .None => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native integration (Xvfb)
+// ---------------------------------------------------------------------------
+
+test "systray native tray owns the selection and embeds an icon" {
+    provide { XcbHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return } // no DISPLAY: nothing to test
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        assert XcbHost.screen(h, mut scr) == 1
+        let atoms = TrayAtoms.new(h)
+        // A test-local selection name keeps parallel tests from fighting over
+        // the real _NET_SYSTEM_TRAY_S0.
+        atoms.selection = XcbHost.intern_atom(h, b"_NET_SYSTEM_TRAY_S_BLOOD_TEST")
+        assert atoms.selection != 0u64 && atoms.xembed_info != 0u64
+
+        let rect = Rect { x: 40, y: 10, w: 120, h: 24 }
+        let started = tray_start(scr.root, rect, 0x00203040u32, atoms)
+        let tray = match started {
+            .Some(t) => t,
+            .None => { assert false; return },
+        }
+        defer { let _ = XcbHost.kill(tray.win) }
+        // The manager window must be mapped for embedded children to become
+        // viewable; place it at the bar's right edge.
+        tray_place_window(tray, Rect { x: 0, y: 0, w: 640, h: 24 }, 120i32)
+
+        // The manager window is override-redirect and owns the selection.
+        let attrs: WmWinAttrs = WmWinAttrs { class: 0i32, override_redirect: 0u8, mapped: 0u8, pad: [0u8; 2] }
+        assert XcbHost.get_window_attributes(tray.win, mut attrs) == 1
+        assert attrs.override_redirect == 1u8
+        assert XcbHost.get_selection_owner(atoms.selection) == tray.win
+
+        // Dock a freshly created icon window that asks to be mapped.
+        let icon = XcbHost.create_bar_window(0i32, 0i32, 16i32, 16i32, 0x00000000u32)
+        assert icon != 0u64
+        defer { let _ = XcbHost.kill(icon) }
+        let info: [u32; 2] = [0u32, 1u32] // version 0, XEMBED_MAPPED
+        assert XcbHost.change_property32(icon, atoms.xembed_info, atoms.xembed_info, info) == 1
+        let tray2 = tray_dock_icon(tray, icon.to_u32(), Size { w: 16, h: 16 }, 24i32, 0i32, atoms)
+        assert XEmbedTray.icon(tray2.clone(), icon.to_u32()).is_some()
+
+        // Reparented into the manager window: the tray's only child is the icon.
+        let kids: [u32; 8] = [0u32; 8]
+        let n = XcbHost.query_tree_of(tray2.win, mut kids)
+        assert n == 1u32
+        assert kids[0] == icon.to_u32()
+
+        // Geometry: one cell, bar height, at the tray origin.
+        let geo: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+        assert XcbHost.get_geometry(icon, mut geo) == 1
+        assert geo.x == 0i32 && geo.y == 0i32
+        assert geo.w == 24i32 && geo.h == 24i32
+
+        // _XEMBED_INFO mapped -> the icon is viewable.
+        let attrs2: WmWinAttrs = WmWinAttrs { class: 0i32, override_redirect: 0u8, mapped: 0u8, pad: [0u8; 2] }
+        assert XcbHost.get_window_attributes(icon, mut attrs2) == 1
+        assert attrs2.mapped == 1u8
+
+        // Clearing the mapped flag unmaps it through the property path.
+        let unmapped: [u32; 2] = [0u32, 0u32]
+        assert XcbHost.change_property32(icon, atoms.xembed_info, atoms.xembed_info, unmapped) == 1
+        let tray3 = tray_sync_icon(tray2, icon.to_u32(), atoms)
+        let attrs3: WmWinAttrs = WmWinAttrs { class: 0i32, override_redirect: 0u8, mapped: 0u8, pad: [0u8; 2] }
+        assert XcbHost.get_window_attributes(icon, mut attrs3) == 1
+        assert attrs3.mapped == 0u8
+
+        // Destroy handling forgets the icon.
+        let tray4 = tray_handle_destroy(tray3, icon.to_u32(), 24i32, 0i32)
+        assert XEmbedTray.icon(tray4, icon.to_u32()).is_none()
+
+        // Release the selection before the window disappears.
+        assert XcbHost.set_selection_owner(0u64, atoms.selection) == 1
+        assert XcbHost.get_selection_owner(atoms.selection) == 0u64
+        assert XcbHost.error_count(h) == 0u32
+    }
+}

@@ -1,0 +1,563 @@
+namespace instantwm
+
+// XEmbed system tray: manager window, selection ownership, icon docking and
+// icon layout.
+//
+// Ported from Rust src/systray/mod.rs (shared tray model, icon fitting and
+// layout math) and src/backend/x11/systray.rs + events/handlers (XEmbed
+// protocol). The Rust original hosts two tray protocols:
+//
+// - XEmbed (legacy X11): the WM owns the `_NET_SYSTEM_TRAY_S0` selection and
+//   embeds icon windows as children of an override-redirect manager window.
+//   This file implements it.
+// - StatusNotifier (D-Bus): out of scope here. TODO: needs a D-Bus FFI
+//   binding (libdbus or sd-bus) plus the watcher/worker split from
+//   src/systray/status_notifier/. Until then SNI icons simply never appear;
+//   XEmbed icons are unaffected.
+//
+// The pure half (info parsing, message encoding, layout, fitting, the tray
+// model) runs on the VM engine; the X11 half needs { XcbHost } and is only
+// linked by native host tests.
+
+// ---------------------------------------------------------------------------
+// Protocol constants (XEMBED spec + _NET_SYSTEM_TRAY)
+// ---------------------------------------------------------------------------
+
+/// XEMBED version this embedder speaks.
+pub const XEMBED_VERSION: u32 = 0
+
+/// `_XEMBED_INFO` flags: bit 0 is the requested map state.
+pub const XEMBED_MAPPED: u32 = 1
+
+/// `_XEMBED` message ids, carried in data[1].
+pub const XEMBED_EMBEDDED_NOTIFY: u32 = 0
+pub const XEMBED_WINDOW_ACTIVATE: u32 = 1
+pub const XEMBED_WINDOW_DEACTIVATE: u32 = 2
+pub const XEMBED_REQUEST_FOCUS: u32 = 3
+pub const XEMBED_FOCUS_IN: u32 = 4
+pub const XEMBED_FOCUS_OUT: u32 = 5
+pub const XEMBED_FOCUS_NEXT: u32 = 6
+pub const XEMBED_FOCUS_PREV: u32 = 7
+pub const XEMBED_MODALITY_ON: u32 = 10
+pub const XEMBED_MODALITY_OFF: u32 = 11
+pub const XEMBED_REGISTER_ACCELERATOR: u32 = 12
+pub const XEMBED_UNREGISTER_ACCELERATOR: u32 = 13
+pub const XEMBED_ACTIVATE_ACCELERATOR: u32 = 14
+
+/// `_NET_SYSTEM_TRAY_OPCODE` opcodes, carried in data[1].
+pub const SYSTEM_TRAY_REQUEST_DOCK: u32 = 0
+pub const SYSTEM_TRAY_BEGIN_MESSAGE: u32 = 1
+pub const SYSTEM_TRAY_CANCEL_MESSAGE: u32 = 2
+
+/// `_NET_SYSTEM_TRAY_ORIENTATION` values.
+pub const SYSTEM_TRAY_ORIENTATION_HORIZONTAL: u32 = 0
+pub const SYSTEM_TRAY_ORIENTATION_VERTICAL: u32 = 1
+
+/// X event mask an embedded icon is watched with: lifecycle, property updates
+/// (`_XEMBED_INFO`) and resize requests (the tray owns the geometry).
+pub const TRAY_ICON_EVENT_MASK: u32 = 0x00020000u32 // StructureNotify
+    | 0x00040000u32 // ResizeRedirect
+    | 0x00400000u32 // PropertyChange
+
+// ---------------------------------------------------------------------------
+// _XEMBED_INFO
+// ---------------------------------------------------------------------------
+
+/// The two-word `_XEMBED_INFO` property: protocol version and flags.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct XEmbedInfo {
+    pub version: u32,
+    pub flags: u32,
+}
+
+pub fn XEmbedInfo.is_mapped(info: XEmbedInfo) -> bool { info.flags & XEMBED_MAPPED != 0 }
+
+/// Parse `_XEMBED_INFO` from the property words and the reported element
+/// count. Fewer than two words is not valid info (clients may omit the
+/// property entirely; the dock path then assumes version 0, unmapped).
+pub fn parse_xembed_info(words: [u32; 2], total: u32) -> Option<XEmbedInfo> {
+    if total < 2u32 { return Option<XEmbedInfo>.None }
+    Option<XEmbedInfo>.Some(XEmbedInfo { version: words[0], flags: words[1] })
+}
+
+// ---------------------------------------------------------------------------
+// XEmbed message encoding
+// ---------------------------------------------------------------------------
+
+/// `_XEMBED` client messages the embedder sends.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum XEmbedMessage {
+    EmbeddedNotify { embedder: u32 },
+    WindowActivate,
+    WindowDeactivate,
+    FocusIn { detail: u32 },
+    FocusOut,
+    ModalityOn,
+    ModalityOff,
+    RequestFocus,
+}
+
+/// The five 32-bit data words of the client message. The X host sends them as
+/// i64 lanes and truncates to 32 bits on the wire; CURRENT_TIME is 0.
+pub fn xembed_payload(msg: XEmbedMessage) -> [i64; 5] {
+    match msg {
+        .EmbeddedNotify { embedder } => [
+            0i64, XEMBED_EMBEDDED_NOTIFY.to_i64(), 0i64, embedder.to_i64(),
+            XEMBED_VERSION.to_i64(),
+        ],
+        .WindowActivate => [0i64, XEMBED_WINDOW_ACTIVATE.to_i64(), 0i64, 0i64, 0i64],
+        .WindowDeactivate => [0i64, XEMBED_WINDOW_DEACTIVATE.to_i64(), 0i64, 0i64, 0i64],
+        .FocusIn { detail } => [0i64, XEMBED_FOCUS_IN.to_i64(), detail.to_i64(), 0i64, 0i64],
+        .FocusOut => [0i64, XEMBED_FOCUS_OUT.to_i64(), 0i64, 0i64, 0i64],
+        .ModalityOn => [0i64, XEMBED_MODALITY_ON.to_i64(), 0i64, 0i64, 0i64],
+        .ModalityOff => [0i64, XEMBED_MODALITY_OFF.to_i64(), 0i64, 0i64, 0i64],
+        .RequestFocus => [0i64, XEMBED_REQUEST_FOCUS.to_i64(), 0i64, 0i64, 0i64],
+    }
+}
+
+/// A decoded `_NET_SYSTEM_TRAY_OPCODE` message. The event carries
+/// data = [timestamp, opcode, window, message_id, ...].
+@derive(std.Eq, std.Show, std.Copy)
+pub enum TrayOpcode {
+    Dock { win: u32 },
+    BeginMessage { win: u32, message: u32 },
+    CancelMessage { win: u32, message: u32 },
+}
+
+pub fn parse_tray_opcode(ev: WmEvent) -> Option<TrayOpcode> {
+    if ev.kind != EV_CLIENT_MESSAGE { return Option<TrayOpcode>.None }
+    let opcode = ev.data[1].to_u32()
+    let win = ev.data[2].to_u32()
+    match opcode {
+        SYSTEM_TRAY_REQUEST_DOCK => Option<TrayOpcode>.Some(.Dock { win }),
+        SYSTEM_TRAY_BEGIN_MESSAGE => Option<TrayOpcode>.Some(
+            .BeginMessage { win, message: ev.data[3].to_u32() },
+        ),
+        SYSTEM_TRAY_CANCEL_MESSAGE => Option<TrayOpcode>.Some(
+            .CancelMessage { win, message: ev.data[3].to_u32() },
+        ),
+        _ => Option<TrayOpcode>.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Icon fitting and layout (Rust systray::fit_icon_size / layout_xembed_icons)
+// ---------------------------------------------------------------------------
+
+pub const TRAY_MIN_VISUAL_PADDING: i32 = 2
+
+/// Padding inside a tray cell: at least 2 px, never more than half the bar.
+pub fn tray_visual_padding(bar_height: i32, configured_padding: i32) -> i32 {
+    let h = if bar_height < 1 { 1 } else { bar_height }
+    let p = if configured_padding < TRAY_MIN_VISUAL_PADDING { TRAY_MIN_VISUAL_PADDING } else { configured_padding }
+    let max = (h - 1) / 2
+    if p > max { max } else { p }
+}
+
+/// Width of a tray input cell containing an icon of `icon_width`.
+pub fn tray_cell_width(icon_width: i32, bar_height: i32, padding: i32) -> i32 {
+    let h = if bar_height < 1 { 1 } else { bar_height }
+    let iw = if icon_width < 1 { 1 } else { icon_width }
+    let pad = if padding < 0 { 0 } else { padding }
+    let want = iw + 2 * pad
+    if h > want { h } else { want }
+}
+
+/// Fit an icon into the available height preserving aspect ratio. `fit_height`
+/// is the XEmbed mode (the client window fills the bar height); otherwise the
+/// source is only shrunk, never enlarged (StatusNotifier mode).
+pub fn fit_icon_size(source: Size, target_height: i32, fit_height: bool) -> Size {
+    if source.w <= 0 || source.h <= 0 || target_height <= 0 {
+        return Size { w: 0, h: 0 }
+    }
+    let height = if fit_height {
+        target_height
+    } else if source.h < target_height {
+        source.h
+    } else {
+        target_height
+    }
+    let width = if height == source.h {
+        source.w
+    } else {
+        let scaled = (source.w.to_i64() * height.to_i64() + source.h.to_i64() / 2) / source.h.to_i64()
+        scaled.to_i32()
+    }
+    Size { w: if width < 1 { 1 } else { width }, h: if height < 1 { 1 } else { height } }
+}
+
+/// One icon cell: x offset from the tray window origin and full input width.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct XEmbedCell {
+    pub offset: i32,
+    pub width: i32,
+}
+
+@derive(std.Eq, std.Show)
+pub struct XEmbedLayout {
+    pub width: i32,
+    pub cells: Vec<XEmbedCell>,
+}
+
+/// Contiguous cells for a row of icon widths; invalid widths are skipped.
+pub fn layout_xembed_icons(
+    icon_widths: Vec<i32>, bar_height: i32, configured_padding: i32,
+) -> XEmbedLayout {
+    let padding = tray_visual_padding(bar_height, configured_padding)
+    let cells: Vec<XEmbedCell> = []
+    let cursor: i32 = 0
+    for icon_width in icon_widths.view_of() {
+        if icon_width.clone() <= 0 { continue }
+        let width = tray_cell_width(icon_width.clone(), bar_height, padding)
+        cells.push(XEmbedCell { offset: cursor, width })
+        cursor = cursor + width
+    }
+    XEmbedLayout { width: cursor, cells }
+}
+
+// ---------------------------------------------------------------------------
+// Tray model
+// ---------------------------------------------------------------------------
+
+/// One embedded icon window.
+pub struct XEmbedIcon {
+    pub win: u32,
+    pub size: Size,
+    pub mapped: bool,
+}
+
+pub fn XEmbedIcon.new(win: u32, size: Size) -> XEmbedIcon {
+    XEmbedIcon { win, size, mapped: false }
+}
+
+/// The WM's XEmbed tray state. XEmbed children never enter the managed-client
+/// model: they have different focus, input and lifecycle semantics.
+pub struct XEmbedTray {
+    pub win: u64,
+    pub icons: Vec<XEmbedIcon>,
+}
+
+pub fn XEmbedTray.empty(win: u64) -> XEmbedTray { XEmbedTray { win, icons: [] } }
+
+pub fn XEmbedTray.icon_index(tray: XEmbedTray, win: u32) -> Option<u64> {
+    let i: u64 = 0
+    while i < tray.icons.len() {
+        if tray.icons[i].win == win { return Option<u64>.Some(i) }
+        i += 1
+    }
+    Option<u64>.None
+}
+
+pub fn XEmbedTray.icon(tray: XEmbedTray, win: u32) -> Option<XEmbedIcon> {
+    match XEmbedTray.icon_index(tray, win) {
+        .Some(i) => Option<XEmbedIcon>.Some(tray.icons[i].clone()),
+        .None => Option<XEmbedIcon>.None,
+    }
+}
+
+/// Copy with `icon` added, replacing an existing icon for the same window.
+pub fn XEmbedTray.add_icon(tray: XEmbedTray, icon: XEmbedIcon) -> XEmbedTray {
+    let out = tray.clone()
+    match XEmbedTray.icon_index(out.clone(), icon.win) {
+        .Some(i) => out.icons[i] = icon.clone(),
+        .None => out.icons.push(icon.clone()),
+    }
+    out
+}
+
+pub fn XEmbedTray.remove_icon(tray: XEmbedTray, win: u32) -> XEmbedTray {
+    let out = tray.clone()
+    match XEmbedTray.icon_index(out.clone(), win) {
+        .Some(index) => {
+            // Rebuild instead of Vec.remove so no failure row is needed.
+            let kept: Vec<XEmbedIcon> = []
+            let i: u64 = 0
+            while i < out.icons.len() {
+                if i != index { kept.push(out.icons[i].clone()) }
+                i += 1
+            }
+            out.icons = move kept
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn XEmbedTray.set_icon_size(tray: XEmbedTray, win: u32, size: Size) -> XEmbedTray {
+    let out = tray.clone()
+    match XEmbedTray.icon_index(out.clone(), win) {
+        .Some(i) => out.icons[i].size = size,
+        .None => {}
+    }
+    out
+}
+
+pub fn XEmbedTray.set_icon_mapped(tray: XEmbedTray, win: u32, mapped: bool) -> XEmbedTray {
+    let out = tray.clone()
+    match XEmbedTray.icon_index(out.clone(), win) {
+        .Some(i) => out.icons[i].mapped = mapped,
+        .None => {}
+    }
+    out
+}
+
+/// Widths of the icons that occupy a cell: mapped with a positive size.
+pub fn XEmbedTray.mapped_icon_widths(tray: XEmbedTray) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for icon in tray.icons.view_of() {
+        if icon.mapped && icon.size.w > 0 { out.push(icon.size.w) }
+    }
+    out
+}
+
+pub fn XEmbedTray.layout(tray: XEmbedTray, bar_height: i32, padding: i32) -> XEmbedLayout {
+    layout_xembed_icons(XEmbedTray.mapped_icon_widths(tray), bar_height, padding)
+}
+
+pub fn XEmbedTray.width(tray: XEmbedTray, bar_height: i32, padding: i32) -> i32 {
+    XEmbedTray.layout(tray, bar_height, padding).width
+}
+
+/// The icon whose cell contains `x`, if any (bar hit testing).
+pub fn XEmbedTray.icon_at_x(tray: XEmbedTray, x: i32, bar_height: i32, padding: i32) -> Option<u32> {
+    let layout = XEmbedTray.layout(tray.clone(), bar_height, padding)
+    let visible: Vec<XEmbedIcon> = []
+    for icon in tray.icons.view_of() {
+        if icon.mapped && icon.size.w > 0 { visible.push(icon.clone()) }
+    }
+    let i: u64 = 0
+    while i < layout.cells.len() && i < visible.len() {
+        let cell = layout.cells[i]
+        if x >= cell.offset && x < cell.offset + cell.width {
+            return Option<u32>.Some(visible[i].win)
+        }
+        i += 1
+    }
+    Option<u32>.None
+}
+
+/// Manager window rectangle at the right edge of the bar. At least 1 px wide
+/// keeps the selection owner valid even with no icons.
+pub fn tray_window_rect(bar: Rect, layout_width: i32) -> Rect {
+    let w = if layout_width < 1 { 1 } else { layout_width }
+    Rect { x: bar.x + bar.w - w, y: bar.y, w, h: bar.h }
+}
+
+// ---------------------------------------------------------------------------
+// X11 protocol side (native only)
+// ---------------------------------------------------------------------------
+
+/// Every atom the XEmbed tray uses.
+pub struct TrayAtoms {
+    /// `_NET_SYSTEM_TRAY_S0`: the tray selection.
+    pub selection: u64,
+    /// `_NET_SYSTEM_TRAY_OPCODE`: dock/message client messages.
+    pub opcode: u64,
+    /// `_NET_SYSTEM_TRAY_ORIENTATION`.
+    pub orientation: u64,
+    /// `MANAGER`: the announcement client message type.
+    pub manager: u64,
+    /// `_XEMBED`: XEmbed client message type.
+    pub xembed: u64,
+    /// `_XEMBED_INFO`: per-icon version/flags property.
+    pub xembed_info: u64,
+    /// `WM_STATE`: icon managed state.
+    pub wm_state: u64,
+    /// `CARDINAL`: type of the orientation property.
+    pub cardinal: u64,
+    /// `WINDOW`: type of the selection-owner word in MANAGER.
+    pub window: u64,
+}
+
+pub fn TrayAtoms.new(handle: u64) -> TrayAtoms needs { XcbHost } {
+    TrayAtoms {
+        selection: XcbHost.intern_atom(handle, b"_NET_SYSTEM_TRAY_S0"),
+        opcode: XcbHost.intern_atom(handle, b"_NET_SYSTEM_TRAY_OPCODE"),
+        orientation: XcbHost.intern_atom(handle, b"_NET_SYSTEM_TRAY_ORIENTATION"),
+        manager: XcbHost.intern_atom(handle, b"MANAGER"),
+        xembed: XcbHost.intern_atom(handle, b"_XEMBED"),
+        xembed_info: XcbHost.intern_atom(handle, b"_XEMBED_INFO"),
+        wm_state: XcbHost.intern_atom(handle, b"WM_STATE"),
+        cardinal: XcbHost.intern_atom(handle, b"CARDINAL"),
+        window: XcbHost.intern_atom(handle, b"WINDOW"),
+    }
+}
+
+/// Create the manager window, publish the orientation, own the selection and
+/// announce it with a MANAGER client message on the root window.
+pub fn tray_start(root: u32, rect: Rect, bg: u32, atoms: TrayAtoms) -> Option<XEmbedTray> needs { XcbHost } {
+    let win = XcbHost.create_tray_window(rect.x, rect.y, rect.w, rect.h, bg)
+    if win == 0u64 { return Option<XEmbedTray>.None }
+    let orientation: [u32; 1] = [SYSTEM_TRAY_ORIENTATION_HORIZONTAL]
+    let _ = XcbHost.change_property32(win, atoms.orientation, atoms.cardinal, orientation)
+    if XcbHost.set_selection_owner(win, atoms.selection) != 1 {
+        let _ = XcbHost.kill(win)
+        return Option<XEmbedTray>.None
+    }
+    let manager_data: [i64; 5] = [
+        0i64, atoms.selection.to_i64(), win.to_i64(), 0i64, 0i64,
+    ]
+    let _ = XcbHost.send_manager_message_slice(root.to_u64(), atoms.manager, manager_data)
+    Option<XEmbedTray>.Some(XEmbedTray.empty(win))
+}
+
+/// Read an icon's `_XEMBED_INFO`.
+pub fn tray_read_xembed_info(icon_win: u32, atoms: TrayAtoms) -> Option<XEmbedInfo> needs { XcbHost } {
+    let words: [u32; 2] = [0u32, 0u32]
+    let n = XcbHost.get_property32(icon_win.to_u64(), atoms.xembed_info, mut words)
+    parse_xembed_info(words, n)
+}
+
+/// Follow the `_XEMBED_INFO` mapped flag: map + activate, or unmap +
+/// deactivate, and mirror it into WM_STATE (NormalState / WithdrawnState).
+pub fn tray_apply_icon_info(
+    tray: XEmbedTray, icon_win: u32, info: XEmbedInfo, atoms: TrayAtoms,
+) -> XEmbedTray needs { XcbHost } {
+    let mapped = XEmbedInfo.is_mapped(info)
+    let out = XEmbedTray.set_icon_mapped(tray, icon_win, mapped)
+    if mapped {
+        let _ = XcbHost.map(icon_win.to_u64())
+        let _ = XcbHost.raise(icon_win.to_u64())
+        let payload = xembed_payload(.WindowActivate)
+        let _ = XcbHost.send_client_message_slice(icon_win.to_u64(), atoms.xembed, payload)
+        let state: [u32; 2] = [1u32, 0u32]
+        let _ = XcbHost.change_property32(icon_win.to_u64(), atoms.wm_state, atoms.wm_state, state)
+    } else {
+        let _ = XcbHost.unmap(icon_win.to_u64())
+        let payload = xembed_payload(.WindowDeactivate)
+        let _ = XcbHost.send_client_message_slice(icon_win.to_u64(), atoms.xembed, payload)
+        let state: [u32; 2] = [0u32, 0u32]
+        let _ = XcbHost.change_property32(icon_win.to_u64(), atoms.wm_state, atoms.wm_state, state)
+    }
+    out
+}
+
+/// Re-read `_XEMBED_INFO` for `icon_win` and apply it (PropertyNotify path).
+pub fn tray_sync_icon(tray: XEmbedTray, icon_win: u32, atoms: TrayAtoms) -> XEmbedTray needs { XcbHost } {
+    match tray_read_xembed_info(icon_win, atoms) {
+        .Some(info) => tray_apply_icon_info(tray, icon_win, info, atoms),
+        .None => tray,
+    }
+}
+
+/// Dock one icon: save-set, event mask, `_XEMBED_INFO` bootstrap, reparent
+/// into the manager window, cell geometry, WM_STATE and the XEmbed
+/// EMBEDDED_NOTIFY handshake. Returns the updated tray.
+pub fn tray_dock_icon(
+    tray: XEmbedTray, icon_win: u32, requested: Size, bar_height: i32, padding: i32,
+    atoms: TrayAtoms,
+) -> XEmbedTray needs { XcbHost } {
+    if icon_win == 0u32 { return tray.clone() }
+    if XEmbedTray.icon(tray.clone(), icon_win).is_some() { return tray.clone() }
+    // Keep the client alive if the WM exits while the icon is embedded.
+    let _ = XcbHost.change_save_set(icon_win.to_u64(), 1u32)
+    let _ = XcbHost.select_input(icon_win.to_u64(), TRAY_ICON_EVENT_MASK)
+    let size = fit_icon_size(requested, bar_height, true)
+    // Missing _XEMBED_INFO means version 0, unmapped; create it so later
+    // property updates are meaningful.
+    let words: [u32; 2] = [0u32, 0u32]
+    let n = XcbHost.get_property32(icon_win.to_u64(), atoms.xembed_info, mut words)
+    let info = parse_xembed_info(words, n) ?? XEmbedInfo { version: 0u32, flags: 0u32 }
+    if n == 0u32 {
+        let initial: [u32; 2] = [0u32, 0u32]
+        let _ = XcbHost.change_property32(
+            icon_win.to_u64(), atoms.xembed_info, atoms.xembed_info, initial,
+        )
+    }
+    let _ = XcbHost.reparent_window(icon_win.to_u64(), tray.win, 0i32, 0i32)
+    let _ = XcbHost.configure(icon_win.to_u64(), 0i32, 0i32, size.w, size.h, 0i32)
+    let state: [u32; 2] = [1u32, 0u32]
+    let _ = XcbHost.change_property32(icon_win.to_u64(), atoms.wm_state, atoms.wm_state, state)
+    let add = XEmbedTray.add_icon(tray, XEmbedIcon { win: icon_win, size, mapped: false })
+    // Geometry settles before the client is told it is embedded.
+    let laid_out = tray_sync_layout(add, bar_height, padding)
+    let payload = xembed_payload(.EmbeddedNotify { embedder: laid_out.win.to_u32() })
+    let _ = XcbHost.send_client_message_slice(icon_win.to_u64(), atoms.xembed, payload)
+    tray_apply_icon_info(laid_out, icon_win, info, atoms)
+}
+
+/// Configure every icon into its contiguous cell; unmapped icons are hidden.
+pub fn tray_sync_layout(tray: XEmbedTray, bar_height: i32, padding: i32) -> XEmbedTray needs { XcbHost } {
+    let layout = XEmbedTray.layout(tray.clone(), bar_height, padding)
+    let i: u64 = 0
+    let cell_i: u64 = 0
+    while i < tray.icons.len() {
+        let icon = tray.icons[i].clone()
+        if icon.mapped && icon.size.w > 0 && cell_i < layout.cells.len() {
+            let cell = layout.cells[cell_i]
+            let _ = XcbHost.configure(
+                icon.win.to_u64(), cell.offset, 0i32, cell.width, bar_height, 0i32,
+            )
+            let _ = XcbHost.map(icon.win.to_u64())
+            cell_i += 1
+        } else if !icon.mapped {
+            let _ = XcbHost.unmap(icon.win.to_u64())
+        }
+        i += 1
+    }
+    tray.clone()
+}
+
+/// Position the manager window at the bar's right edge, above the bar.
+pub fn tray_place_window(tray: XEmbedTray, bar: Rect, layout_width: i32) -> () needs { XcbHost } {
+    let rect = tray_window_rect(bar, layout_width)
+    let _ = XcbHost.configure(tray.win, rect.x, rect.y, rect.w, rect.h, 0i32)
+    // The tray is override-redirect: raising it above the bar window keeps
+    // icon cells on top without a sibling-stacking host op.
+    let _ = XcbHost.raise(tray.win)
+    let _ = XcbHost.map(tray.win)
+}
+
+/// A resize request from an icon: clamp its size to the bar and re-layout.
+pub fn tray_resize_icon(
+    tray: XEmbedTray, icon_win: u32, requested: Size, bar_height: i32, padding: i32,
+) -> XEmbedTray needs { XcbHost } {
+    let size = fit_icon_size(requested, bar_height, true)
+    if size.w <= 0 || size.h <= 0 { return tray.clone() }
+    let out = XEmbedTray.set_icon_size(tray, icon_win, size)
+    tray_sync_layout(out, bar_height, padding)
+}
+
+/// A ConfigureRequest from an icon is answered by the tray's cell geometry,
+/// never by the icon's own coordinates. Windows that are not icons are
+/// granted their request (the backend only intercepts what the WM manages).
+pub fn tray_configure_request(
+    tray: XEmbedTray, win: u32, requested: Rect, bar_height: i32, padding: i32,
+) -> () needs { XcbHost } {
+    match XEmbedTray.icon(tray, win) {
+        .Some(_) => {
+            let _ = tray_resize_icon(tray, win, Size { w: requested.w, h: requested.h }, bar_height, padding)
+        }
+        .None => {
+            let _ = XcbHost.configure(win.to_u64(), requested.x, requested.y, requested.w, requested.h, 0i32)
+        }
+    }
+}
+
+/// DestroyNotify for an embedded icon: forget it and re-layout the rest.
+pub fn tray_handle_destroy(
+    tray: XEmbedTray, win: u32, bar_height: i32, padding: i32,
+) -> XEmbedTray needs { XcbHost } {
+    let out = XEmbedTray.remove_icon(tray, win)
+    tray_sync_layout(out, bar_height, padding)
+}
+
+/// Route one `_NET_SYSTEM_TRAY_OPCODE` client message. Only Dock does work;
+/// BEGIN_MESSAGE/CANCEL_MESSAGE are balloon-message bookkeeping the bar does
+/// not present yet (TODO: show the message for `message_id`).
+pub fn tray_handle_opcode(
+    tray: XEmbedTray, ev: WmEvent, bar_height: i32, padding: i32, atoms: TrayAtoms,
+) -> XEmbedTray needs { XcbHost } {
+    match parse_tray_opcode(ev) {
+        .Some(.Dock { win }) => {
+            let geo: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 1i32, h: 1i32, border: 0i32 }
+            let requested = if XcbHost.get_geometry(win.to_u64(), mut geo) == 1 {
+                Size { w: geo.w, h: geo.h }
+            } else {
+                Size { w: 1, h: 1 }
+            }
+            tray_dock_icon(tray, win, requested, bar_height, padding, atoms)
+        }
+        _ => tray.clone(),
+    }
+}

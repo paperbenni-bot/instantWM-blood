@@ -1,0 +1,369 @@
+namespace instantwm
+
+// Tests for monitor_policy.blood: assignment precedence, mode matching,
+// mirror ladder, mirror shadowing and automatic position compaction.
+
+fn out(name: str, x: i32, y: i32, w: i32, h: i32) -> BackendOutput {
+    BackendOutput.new(name, Rect { x, y, w, h })
+}
+
+fn outs1(a: BackendOutput) -> Vec<BackendOutput> {
+    let v: Vec<BackendOutput> = []
+    v.push(a.clone())
+    v
+}
+
+fn outs2(a: BackendOutput, b: BackendOutput) -> Vec<BackendOutput> {
+    let v: Vec<BackendOutput> = []
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+fn patches_of(entries: Vec<(str, MonitorCfgPatch)>) -> Map<str, MonitorCfgPatch> {
+    let m: Map<str, MonitorCfgPatch> = Map.new()
+    for (key, patch) in entries.view_of() {
+        m.insert(key.clone(), patch.clone())
+    }
+    m
+}
+
+fn modes_of(entries: Vec<(str, Vec<(u32, u32, u32)>)>) -> Map<str, Vec<(u32, u32, u32)>> {
+    let m: Map<str, Vec<(u32, u32, u32)>> = Map.new()
+    for (key, list) in entries.view_of() {
+        m.insert(key.clone(), list.clone())
+    }
+    m
+}
+
+fn no_patches() -> Map<str, MonitorCfgPatch> { Map.new() }
+fn no_modes() -> Map<str, Vec<(u32, u32, u32)>> { Map.new() }
+
+fn find(list: Vec<OutputAssignment>, name: str) -> OutputAssignment {
+    for a in list.view_of() {
+        if a.name == name { return a.clone() }
+    }
+    OutputAssignment {
+        name: "?".clone(), rect: Rect { x: 0, y: 0, w: 0, h: 0 }, enabled: false,
+        mirror_of: Option<str>.None, scale: 0.0, transform: "".clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Patch precedence
+// ---------------------------------------------------------------------------
+
+test "monitor policy named patch shadows the wildcard" {
+    let wildcard = MonitorCfgPatch.new()
+    wildcard.enable = .Some(false)
+    wildcard.scale = .Some(2.0)
+    let named = MonitorCfgPatch.new()
+    named.enable = .Some(true)
+    let patches = patches_of([("*", wildcard), ("DP-1", named)])
+    let outputs: Vec<BackendOutput> = [out("DP-1", 0, 0, 1920, 1080), out("HDMI-1", 1920, 0, 1920, 1080)]
+    let list = plan_outputs(outputs, patches, no_modes())
+    // DP-1 has its own entry: the wildcard's disable does not leak in.
+    assert find(list.clone(), "DP-1").enabled
+    // HDMI-1 only has the wildcard.
+    assert !find(list, "HDMI-1").enabled
+}
+
+test "monitor policy wildcard supplies scale and transform" {
+    let wildcard = MonitorCfgPatch.new()
+    wildcard.scale = .Some(1.5)
+    wildcard.transform = .Some("90".clone())
+    let patches = patches_of([("*", wildcard)])
+    let list = plan_outputs(outs1(out("DP-1", 0, 0, 1920, 1080)), patches, no_modes())
+    let a = find(list, "DP-1")
+    // Backend scale is replaced by the wildcard.
+    assert a.scale == 1.5
+    assert a.transform == "90"
+}
+
+test "monitor policy keeps the backend scale when unconfigured" {
+    let o = out("eDP-1", 0, 0, 2560, 1440)
+    o.scale = 2.0
+    let list = plan_outputs(outs1(o), no_patches(), no_modes())
+    assert find(list, "eDP-1").scale == 2.0
+    assert find(list, "eDP-1").transform == "normal"
+}
+
+// ---------------------------------------------------------------------------
+// Mode matching
+// ---------------------------------------------------------------------------
+
+test "monitor policy resolution selects the mode with the requested refresh" {
+    let p = MonitorCfgPatch.new()
+    p.resolution = .Some(Size { w: 1920, h: 1080 })
+    p.refresh_rate = .Some(144.0)
+    let modes = modes_of([("DP-1", [(1920u32, 1080u32, 60000u32), (1920u32, 1080u32, 144000u32)])])
+    let list = plan_outputs(outs1(out("DP-1", 0, 0, 800, 600)), patches_of([("DP-1", p)]), modes)
+    let a = find(list, "DP-1")
+    assert a.rect.w == 1920 && a.rect.h == 1080
+}
+
+test "monitor policy unavailable resolution keeps the current size" {
+    let p = MonitorCfgPatch.new()
+    p.resolution = .Some(Size { w: 3840, h: 2160 })
+    let modes = modes_of([("DP-1", [(1920u32, 1080u32, 60000u32)])])
+    let list = plan_outputs(outs1(out("DP-1", 0, 0, 1280, 720)), patches_of([("DP-1", p)]), modes)
+    let a = find(list, "DP-1")
+    assert a.rect.w == 1280 && a.rect.h == 720
+}
+
+test "monitor policy refresh matching tolerates 0.1 Hz" {
+    let want = Size { w: 1920, h: 1080 }
+    let modes: Vec<(u32, u32, u32)> = [(1920u32, 1080u32, 59940u32)]
+    assert match_output_mode(modes.clone(), want, Option<f64>.Some(60.0)) != Option<(u32, u32, u32)>.None
+    assert match_output_mode(modes.clone(), want, Option<f64>.Some(165.0)) == Option<(u32, u32, u32)>.None
+    assert match_output_mode(modes, want, Option<f64>.None) != Option<(u32, u32, u32)>.None
+    // Without a refresh request the fastest advertised mode wins.
+    let two: Vec<(u32, u32, u32)> = [(1920u32, 1080u32, 60000u32), (1920u32, 1080u32, 144000u32)]
+    assert match_output_mode(two, want, Option<f64>.None) == Option<(u32, u32, u32)>.Some((1920u32, 1080u32, 144000u32))
+}
+
+// ---------------------------------------------------------------------------
+// Positions
+// ---------------------------------------------------------------------------
+
+test "monitor policy absolute positions are exact" {
+    let p = MonitorCfgPatch.new()
+    p.position = MonitorPosition.parse("100,200")
+    let list = plan_outputs(outs1(out("DP-1", 0, 0, 1920, 1080)), patches_of([("DP-1", p)]), no_modes())
+    let a = find(list, "DP-1")
+    assert a.rect.x == 100 && a.rect.y == 200
+}
+
+test "monitor policy relative positions resolve against the anchor" {
+    let p = MonitorCfgPatch.new()
+    p.position = MonitorPosition.parse("right-of:DP-1")
+    let patches = patches_of([("HDMI-1", p)])
+    let outputs: Vec<BackendOutput> = [out("DP-1", 0, 0, 1920, 1080), out("HDMI-1", 5000, 7, 1280, 720)]
+    let list = plan_outputs(outputs, patches, no_modes())
+    let hdmi = find(list, "HDMI-1")
+    assert hdmi.rect.x == 1920 && hdmi.rect.y == 0
+}
+
+test "monitor policy relative position to a missing output falls back to automatic" {
+    let p = MonitorCfgPatch.new()
+    p.position = MonitorPosition.parse("below:GHOST")
+    let list = plan_outputs(outs1(out("DP-1", 640, 10, 1920, 1080)), patches_of([("DP-1", p)]), no_modes())
+    let a = find(list, "DP-1")
+    // Automatic compaction pulls it to the left edge.
+    assert a.rect.x == 0
+}
+
+test "monitor policy compacts automatic outputs around anchors" {
+    let anchored = MonitorCfgPatch.new()
+    anchored.position = MonitorPosition.parse("1920,0")
+    let patches = patches_of([("DP-1", anchored)])
+    let outputs: Vec<BackendOutput> = [out("DP-1", 1920, 0, 1920, 1080), out("HDMI-1", 5000, 0, 1920, 1080)]
+    let list = plan_outputs(outputs, patches, no_modes())
+    // DP-1 is anchored at 1920; HDMI-1 is automatic and lands right of it.
+    assert find(list.clone(), "DP-1").rect.x == 1920
+    assert find(list, "HDMI-1").rect.x == 3840
+}
+
+test "monitor policy compacts a hole away in x order" {
+    let outputs: Vec<BackendOutput> = [out("B", 1920, 0, 1920, 1080), out("A", 5000, 0, 1280, 720)]
+    let list = plan_outputs(outputs, no_patches(), no_modes())
+    // Sorted by x: B (1920) then A (5000); both automatic.
+    assert find(list.clone(), "B").rect.x == 0
+    assert find(list, "A").rect.x == 1920
+}
+
+// ---------------------------------------------------------------------------
+// Mirrors
+// ---------------------------------------------------------------------------
+
+test "monitor policy mirror clones an exact source-sized mode" {
+    let p = MonitorCfgPatch.new()
+    p.mirror = .Some("eDP-1".clone())
+    let src = MonitorCfgPatch.new()
+    src.position = MonitorPosition.parse("100,40")
+    let patches = patches_of([("DP-1", p), ("eDP-1", src)])
+    let outputs: Vec<BackendOutput> = [out("eDP-1", 100, 40, 2560, 1440), out("DP-1", 3000, 0, 1280, 720)]
+    let modes = modes_of([("DP-1", [(2560u32, 1440u32, 60000u32)])])
+    let list = plan_outputs(outputs, patches, modes)
+    let m = find(list, "DP-1")
+    assert m.enabled
+    assert m.mirror_of == Option<str>.Some("eDP-1")
+    assert m.rect.x == 100 && m.rect.y == 40 && m.rect.w == 2560 && m.rect.h == 1440
+}
+
+test "monitor policy mirror crops centered with a smaller same-aspect mode" {
+    let p = MonitorCfgPatch.new()
+    p.mirror = .Some("eDP-1".clone())
+    let src = MonitorCfgPatch.new()
+    src.position = MonitorPosition.parse("100,40")
+    let patches = patches_of([("DP-1", p), ("eDP-1", src)])
+    let outputs: Vec<BackendOutput> = [out("eDP-1", 100, 40, 2560, 1440), out("DP-1", 3000, 0, 1280, 720)]
+    let modes = modes_of([("DP-1", [(1280u32, 720u32, 60000u32)])])
+    let m = find(plan_outputs(outputs, patches, modes), "DP-1")
+    assert m.enabled
+    assert m.rect.w == 1280 && m.rect.h == 720
+    assert m.rect.x == 100 + (2560 - 1280) / 2
+    assert m.rect.y == 40 + (1440 - 720) / 2
+}
+
+test "monitor policy mirror disables the head without a compatible mode" {
+    let p = MonitorCfgPatch.new()
+    p.mirror = .Some("eDP-1".clone())
+    let patches = patches_of([("DP-1", p)])
+    let outputs: Vec<BackendOutput> = [out("eDP-1", 0, 0, 1600, 900), out("DP-1", 2000, 0, 1280, 720)]
+    // Only a larger same-aspect mode: it would show neighbor pixels.
+    let modes = modes_of([("DP-1", [(1920u32, 1080u32, 60000u32)])])
+    let m = find(plan_outputs(outputs, patches, modes), "DP-1")
+    assert !m.enabled
+    assert m.rect.w == 0 && m.rect.h == 0
+    // Different aspect only: same outcome.
+    let odd = modes_of([("DP-1", [(1024u32, 768u32, 60000u32)])])
+    let outputs2: Vec<BackendOutput> = [out("eDP-1", 0, 0, 1600, 900), out("DP-1", 2000, 0, 1280, 720)]
+    let m2 = find(plan_outputs(outputs2, patches.clone(), odd), "DP-1")
+    assert !m2.enabled
+}
+
+test "monitor policy mirror shadows its own scale with the source scale" {
+    let mirror = MonitorCfgPatch.new()
+    mirror.mirror = .Some("eDP-1".clone())
+    mirror.scale = .Some(2.0)
+    mirror.position = MonitorPosition.parse("5,5")
+    let source = MonitorCfgPatch.new()
+    source.scale = .Some(1.5)
+    let patches = patches_of([("DP-1", mirror), ("eDP-1", source)])
+    let outputs: Vec<BackendOutput> = [out("eDP-1", 0, 0, 1920, 1080), out("DP-1", 3000, 0, 1920, 1080)]
+    let modes = modes_of([("DP-1", [(1920u32, 1080u32, 60000u32)])])
+    let m = find(plan_outputs(outputs, patches, modes), "DP-1")
+    assert m.scale == 1.5
+    // Position is shadowed: the mirror sits exactly on the source.
+    assert m.rect.x == 0 && m.rect.y == 0
+}
+
+test "monitor policy mirror of a disconnected source stays an ordinary output" {
+    let p = MonitorCfgPatch.new()
+    p.mirror = .Some("eDP-9".clone())
+    p.position = MonitorPosition.parse("77,88")
+    let patches = patches_of([("DP-1", p)])
+    let list = plan_outputs(outs1(out("DP-1", 0, 0, 1920, 1080)), patches, no_modes())
+    let a = find(list, "DP-1")
+    assert a.mirror_of == Option<str>.None
+    assert a.enabled
+    assert a.rect.x == 77 && a.rect.y == 88
+}
+
+test "monitor policy rejects mirror chains" {
+    let a = MonitorCfgPatch.new()
+    a.mirror = .Some("B".clone())
+    let b = MonitorCfgPatch.new()
+    b.mirror = .Some("C".clone())
+    let patches = patches_of([("A", a), ("B", b)])
+    let outputs: Vec<BackendOutput> = [out("A", 0, 0, 1920, 1080), out("B", 1920, 0, 1920, 1080), out("C", 3840, 0, 1920, 1080)]
+    let list = plan_outputs(outputs, patches, no_modes())
+    // A targets a declared mirror: the declaration is dropped.
+    assert find(list.clone(), "A").mirror_of == Option<str>.None
+    // B -> C is depth one and stays.
+    assert find(list, "B").mirror_of == Option<str>.Some("C")
+}
+
+test "monitor policy wildcard mirror declarations are ignored" {
+    let wildcard = MonitorCfgPatch.new()
+    wildcard.mirror = .Some("eDP-1".clone())
+    let patches = patches_of([("*", wildcard)])
+    let outputs: Vec<BackendOutput> = [out("eDP-1", 0, 0, 1920, 1080), out("DP-1", 1920, 0, 1280, 720)]
+    let list = plan_outputs(outputs, patches, no_modes())
+    assert find(list.clone(), "eDP-1").mirror_of == Option<str>.None
+    assert find(list, "DP-1").mirror_of == Option<str>.None
+}
+
+test "monitor policy mirror fit ladder picks the nearest crop then disables" {
+    let source = Rect { x: 10, y: 20, w: 2560, h: 1440 }
+    // Exact wins over everything.
+    let exact = plan_mirror_fit(source, [(1280u32, 720u32, 60000u32), (2560u32, 1440u32, 60000u32)])
+    assert exact.enabled && exact.rect == source
+    // Nearest smaller same-aspect area wins.
+    let crop = plan_mirror_fit(source, [(1280u32, 720u32, 144000u32), (1920u32, 1080u32, 60000u32)])
+    assert crop.enabled
+    assert crop.rect.w == 1920 && crop.rect.h == 1080
+    assert crop.rect.x == 10 + (2560 - 1920) / 2
+    // Nothing compatible: disabled.
+    let none = plan_mirror_fit(source, [(2560u32, 1080u32, 60000u32)])
+    assert !none.enabled
+}
+
+test "monitor policy transform and mirror fit are independent" {
+    // The mirror's own transform is kept, not the source's.
+    let mirror = MonitorCfgPatch.new()
+    mirror.mirror = .Some("eDP-1".clone())
+    mirror.transform = .Some("270".clone())
+    let source = MonitorCfgPatch.new()
+    source.transform = .Some("90".clone())
+    let patches = patches_of([("DP-1", mirror), ("eDP-1", source)])
+    let outputs: Vec<BackendOutput> = [out("eDP-1", 0, 0, 1920, 1080), out("DP-1", 1920, 0, 1920, 1080)]
+    let modes = modes_of([("DP-1", [(1920u32, 1080u32, 60000u32)])])
+    let list = plan_outputs(outputs, patches, modes)
+    assert find(list.clone(), "DP-1").transform == "270"
+    assert find(list, "eDP-1").transform == "90"
+}
+
+test "monitor policy transform dimension swap helper" {
+    assert transform_swaps_dims("90")
+    assert transform_swaps_dims("270")
+    assert transform_swaps_dims("flipped-90")
+    assert !transform_swaps_dims("normal")
+    assert !transform_swaps_dims("180")
+    assert !transform_swaps_dims("flipped")
+}
+
+test "monitor policy relative anchor to a mirror follows its source" {
+    let mirror = MonitorCfgPatch.new()
+    mirror.mirror = .Some("eDP-1".clone())
+    let anchored = MonitorCfgPatch.new()
+    anchored.position = MonitorPosition.parse("1000,50")
+    let relative = MonitorCfgPatch.new()
+    relative.position = MonitorPosition.parse("right-of:DP-1")
+    let patches = patches_of([("DP-1", mirror), ("eDP-1", anchored), ("HDMI-1", relative)])
+    let outputs: Vec<BackendOutput> = [
+        out("HDMI-1", 0, 0, 1280, 720),
+        out("eDP-1", 1000, 50, 1920, 1080),
+        out("DP-1", 5000, 0, 1920, 1080),
+    ]
+    let modes = modes_of([("DP-1", [(1920u32, 1080u32, 60000u32)])])
+    let list = plan_outputs(outputs, patches, modes)
+    // right-of the mirror is right-of the mirror's source, not an automatic slot.
+    let hdmi = find(list, "HDMI-1")
+    assert hdmi.rect.x == 2920
+    assert hdmi.rect.y == 50
+}
+
+test "monitor policy disabled mirror is not reported as mirroring" {
+    let p = MonitorCfgPatch.new()
+    p.mirror = .Some("eDP-1".clone())
+    p.enable = .Some(false)
+    let patches = patches_of([("DP-1", p)])
+    let outputs: Vec<BackendOutput> = [out("eDP-1", 0, 0, 1920, 1080), out("DP-1", 1920, 0, 1920, 1080)]
+    let list = plan_outputs(outputs, patches, no_modes())
+    let m = find(list, "DP-1")
+    assert !m.enabled
+    assert m.mirror_of == Option<str>.None
+}
+
+test "monitor policy preserves input order" {
+    let outputs: Vec<BackendOutput> = [out("C", 0, 0, 10, 10), out("A", 10, 0, 10, 10), out("B", 20, 0, 10, 10)]
+    let list = plan_outputs(outputs, no_patches(), no_modes())
+    assert list.len() == 3u64
+    assert list[0].name == "C"
+    assert list[1].name == "A"
+    assert list[2].name == "B"
+}
+
+test "monitor policy disabled output is not compacted around" {
+    let off = MonitorCfgPatch.new()
+    off.enable = .Some(false)
+    let patches = patches_of([("B", off)])
+    let outputs: Vec<BackendOutput> = [out("A", 0, 0, 100, 100), out("B", 100, 0, 50, 50), out("C", 150, 0, 100, 100)]
+    let list = plan_outputs(outputs, patches, no_modes())
+    assert !find(list.clone(), "B").enabled
+    // B is skipped by compaction, so C follows A directly.
+    assert find(list.clone(), "A").rect.x == 0
+    assert find(list, "C").rect.x == 100
+}
