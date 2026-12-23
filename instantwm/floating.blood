@@ -1,0 +1,519 @@
+namespace instantwm
+
+// Floating transitions, snap, fullscreen/maximize protocol, scratchpads.
+// Ported from Rust src/floating/ + src/client/{fullscreen,geometry,mode}.rs.
+
+pub const DEFAULT_SCRATCHPAD_NAME: str = "instantwm_scratchpad"
+pub const DEFAULT_EDGE_SCRATCHPAD_NAME: str = "instantwm_edge_scratchpad"
+pub const FLOAT_STEP_PX: i32 = 40
+
+fn get_client(m: Model, win: u32) -> Option<Client> {
+    match Model.client_location(m, win) {
+        .Some((mi, ci)) => match m.monitors.get_cloned(mi) {
+            .Some(mon) => mon.clients.get_cloned(ci),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn put_client(mut m: Model, win: u32, new_client: Client) {
+    let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return }
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, new_client)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+}
+
+fn work_of(m: Model, win: u32) -> Rect {
+    match Model.monitor_of_client(m, win) {
+        .Some(id) => match Model.monitor_index(m, id) {
+            .Some(mi) => match m.monitors.get_cloned(mi) {
+                .Some(mon) => Monitor.work_rect(mon),
+                .None => Rect { x: 0, y: 0, w: 1, h: 1 },
+            },
+            .None => Rect { x: 0, y: 0, w: 1, h: 1 },
+        },
+        .None => Rect { x: 0, y: 0, w: 1, h: 1 },
+    }
+}
+
+fn mon_rect_of(m: Model, win: u32) -> Rect {
+    match Model.monitor_of_client(m, win) {
+        .Some(id) => match Model.monitor_index(m, id) {
+            .Some(mi) => match m.monitors.get_cloned(mi) {
+                .Some(mon) => mon.rect,
+                .None => Rect { x: 0, y: 0, w: 1, h: 1 },
+            },
+            .None => Rect { x: 0, y: 0, w: 1, h: 1 },
+        },
+        .None => Rect { x: 0, y: 0, w: 1, h: 1 },
+    }
+}
+
+/// Set placement explicit (user/IPC path): exits true-fullscreen first,
+/// leaves a client-maximized presentation, preserves FakeActive.
+pub fn set_placement(mut m: Model, win: u32, floating: bool) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return effects }
+    if ClientMode.is_true_fullscreen(c.mode) {
+        c.mode = ClientMode.restore_mode(c.mode)
+    }
+    if ClientMode.is_maximized(c.mode) && !ClientMode.is_fake_fullscreen(c.mode) {
+        // leave client-maximized: drop to its base mode
+        c.mode = ClientMode { placement: c.mode.placement, presentation: Presentation.restored(c.mode.presentation) }
+        // restored() of Maximized is Maximized; force Normal here
+        if c.mode.presentation == .Maximized {
+            c.mode.presentation = .Normal
+        }
+    }
+    let work = work_of(m.clone(), win)
+    if floating && c.mode.placement != .Floating {
+        c.mode.placement = .Floating
+        let r = Client.resolve_float_rect(c, work)
+        Client.update_geometry(mut c, r)
+        effects.push(.Configure { win, rect: r })
+    } else if !floating {
+        c.mode.placement = .Tiling
+    }
+    put_client(mut m, win, c)
+    effects
+}
+
+/// toggle_floating: no-op for edge scratchpads and true fullscreen.
+/// placement != Floating (or fixed-size) -> float; else -> tile.
+pub fn toggle_floating(mut m: Model, win: u32) -> Vec<Effect> {
+    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    if ClientMode.is_true_fullscreen(c.mode) { return [] }
+    match c.scratchpad.clone() {
+        .Some(sp) => { if sp.direction.is_some() { return [] } }
+        .None => {}
+    }
+    if c.mode.placement != .Floating || c.is_fixed_size {
+        set_placement(mut m, win, true)
+    } else {
+        set_placement(mut m, win, false)
+    }
+}
+
+/// Center a floating window in the work area. No-op for tiled-placement
+/// windows under a Tiled presentation, edge scratchpads, oversized floats.
+pub fn center_window(mut m: Model, win: u32) -> Vec<Effect> {
+    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    if c.mode.placement != .Floating { return [] }
+    match c.scratchpad.clone() {
+        .Some(sp) => { if sp.direction.is_some() { return [] } }
+        .None => {}
+    }
+    let work = work_of(m.clone(), win)
+    if c.geo.w >= work.w || c.geo.h >= work.h { return [] }
+    let r = Rect {
+        x: work.x + (work.w - c.geo.w) / 2,
+        y: work.y + (work.h - c.geo.h) / 2,
+        w: c.geo.w, h: c.geo.h,
+    }
+    Client.update_geometry(mut c, r)
+    Client.save_floating_geometry(mut c, r, work)
+    put_client(mut m, win, c)
+    [.Configure { win, rect: r }]
+}
+
+/// Keyboard floating move by a step, clamped inside the monitor rect.
+pub fn float_move_step(mut m: Model, win: u32, dx: i32, dy: i32) -> Vec<Effect> {
+    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    if !ClientMode.is_normal_floating(c.mode) { return [] }
+    let mrect = mon_rect_of(m.clone(), win)
+    let r = c.geo
+    r.x += dx
+    r.y += dy
+    if r.x < mrect.x { r.x = mrect.x }
+    if r.y < mrect.y { r.y = mrect.y }
+    if Rect.right(r) > Rect.right(mrect) { r.x = Rect.right(mrect) - r.w }
+    if Rect.bottom(r) > Rect.bottom(mrect) { r.y = Rect.bottom(mrect) - r.h }
+    Client.update_geometry(mut c, r)
+    Client.save_floating_geometry(mut c, r, work_of(m.clone(), win))
+    put_client(mut m, win, c)
+    [.Configure { win, rect: r }, .WarpPointer { x: Rect.center_x(r), y: Rect.center_y(r) }]
+}
+
+/// Keyboard floating resize by a step (resets snap first).
+pub fn float_resize_step(mut m: Model, win: u32, dw: i32, dh: i32) -> Vec<Effect> {
+    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    if !ClientMode.is_normal_floating(c.mode) { return [] }
+    c.snap = .None
+    let r = c.geo
+    r.w += dw
+    r.h += dh
+    if r.w < 1 { r.w = 1 }
+    if r.h < 1 { r.h = 1 }
+    if c.size_hints_valid {
+        let s = SizeHints.constrain(c.size_hints, r.w, r.h)
+        r.w = s.w
+        r.h = s.h
+    }
+    Client.update_geometry(mut c, r)
+    Client.save_floating_geometry(mut c, r, work_of(m.clone(), win))
+    put_client(mut m, win, c)
+    [.Configure { win, rect: r }]
+}
+
+/// Advance the snap position in a direction. Entering a snap saves the
+/// floating geometry; Maximized snap zeroes the border; None restores.
+pub fn snap_advance(mut m: Model, win: u32, dir: Direction, default_border: i32) -> Vec<Effect> {
+    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    if !ClientMode.is_normal_floating(c.mode) { return [] }
+    let work = work_of(m.clone(), win)
+    if c.snap == .None {
+        Client.save_floating_geometry(mut c, c.geo, work)
+    }
+    let next = SnapPosition.next(c.snap, dir)
+    c.snap = next
+    let effects: Vec<Effect> = []
+    if next == .Maximized {
+        c.border_width = 0
+        effects.push(.SetBorder { win, width: 0 })
+    } else {
+        c.border_width = Client.restored_border_width(c)
+        effects.push(.SetBorder { win, width: c.border_width })
+    }
+    match SnapPosition.target_rect(next, c.border_width, work) {
+        .Some(r) => {
+            Client.update_geometry(mut c, r)
+            effects.push(.Configure { win, rect: r })
+            effects.push(.WarpPointer { x: Rect.center_x(r), y: Rect.center_y(r) })
+        }
+        .None => {
+            match c.saved_float {
+                .Some(s) => {
+                    Client.update_geometry(mut c, s.rect)
+                    effects.push(.Configure { win, rect: s.rect })
+                }
+                .None => {}
+            }
+        }
+    }
+    let _ = default_border
+    put_client(mut m, win, c)
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Fullscreen / maximize
+// ---------------------------------------------------------------------------
+
+/// Enter/leave fullscreen (WM-driven, e.g. toggle). Real fullscreen saves
+/// floating geometry and zeroes the border; fake stays layout-driven.
+pub fn set_fullscreen(mut m: Model, win: u32, on: bool) -> Vec<Effect> {
+    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let work = work_of(m.clone(), win)
+    let effects: Vec<Effect> = []
+    if on {
+        if ClientMode.is_true_fullscreen(c.mode) { return effects }
+        if ClientMode.is_normal_floating(c.mode) {
+            Client.save_floating_geometry(mut c, c.geo, work)
+        }
+        let was_true = ClientMode.is_true_fullscreen(c.mode)
+        c.mode = ClientMode.enter_real_fullscreen(c.mode)
+        if !was_true {
+            effects.push(.SetFullscreenAtom { win, on: true })
+            c.border_width = 0
+            effects.push(.SetBorder { win, width: 0 })
+            let r = mon_rect_of(m.clone(), win)
+            Client.update_geometry(mut c, r)
+            effects.push(.Configure { win, rect: r })
+        }
+    } else {
+        if !ClientMode.is_fullscreen(c.mode) { return effects }
+        let was_fake = ClientMode.is_fake_fullscreen(c.mode)
+        c.mode = ClientMode.app_fullscreen_request(c.mode, false)
+        effects.push(.SetFullscreenAtom { win, on: false })
+        if !was_fake {
+            c.border_width = Client.restored_border_width(c)
+            effects.push(.SetBorder { win, width: c.border_width })
+        }
+    }
+    put_client(mut m, win, c)
+    effects
+}
+
+/// The toggle_fake_fullscreen action on the selected window.
+pub fn toggle_fake_fullscreen(mut m: Model, win: u32) -> Vec<Effect> {
+    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let before = c.mode
+    c.mode = ClientMode.toggle_fake(c.mode)
+    let effects: Vec<Effect> = []
+    if ClientMode.is_fullscreen(c.mode) && !ClientMode.is_fullscreen(before) {
+        effects.push(.SetFullscreenAtom { win, on: true })
+    }
+    if !ClientMode.is_fullscreen(c.mode) && ClientMode.is_fullscreen(before) {
+        effects.push(.SetFullscreenAtom { win, on: false })
+    }
+    if ClientMode.is_true_fullscreen(c.mode) && !ClientMode.is_true_fullscreen(before) {
+        let r = mon_rect_of(m.clone(), win)
+        Client.update_geometry(mut c, r)
+        effects.push(.Configure { win, rect: r })
+    }
+    put_client(mut m, win, c)
+    effects
+}
+
+/// App maximize intent (_NET_WM_STATE_MAXIMIZED_*). Rejected for fixed-size,
+/// transient, and scratchpad windows. In a Floating lens this is literal;
+/// otherwise maximize forces Tiling placement and restore forces Floating
+/// (the protocol lie), with geometry from the arrange pass.
+pub fn app_maximize_request(
+    mut m: Model, win: u32, on: bool, presentation_is_floating: bool,
+) -> Vec<Effect> {
+    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    if on && (c.is_fixed_size || c.transient_for.is_some() || Client.is_scratchpad(c)) {
+        return []
+    }
+    let work = work_of(m.clone(), win)
+    let effects: Vec<Effect> = []
+    if presentation_is_floating {
+        if on {
+            if !ClientMode.has_maximized_presentation(c.mode) {
+                if ClientMode.is_normal_floating(c.mode) {
+                    Client.save_floating_geometry(mut c, c.geo, work)
+                }
+                c.mode.presentation = .Maximized
+                let b = 0
+                let r = Rect { x: work.x + b, y: work.y + b, w: work.w - 2 * b, h: work.h - 2 * b }
+                Client.update_geometry(mut c, r)
+                effects.push(.Configure { win, rect: r })
+            }
+        } else if ClientMode.has_maximized_presentation(c.mode) {
+            c.mode = ClientMode.restore_mode(c.mode)
+            if ClientMode.is_normal_floating(c.mode) {
+                let r = Client.resolve_float_rect(c, work)
+                Client.update_geometry(mut c, r)
+                effects.push(.Configure { win, rect: r })
+            }
+        }
+    } else {
+        if on {
+            c.mode.placement = .Tiling
+            if c.mode.presentation == .Normal { c.mode.presentation = .Maximized }
+        } else {
+            // collapse any maximized presentation, then float (the lie)
+            if ClientMode.has_maximized_presentation(c.mode) {
+                c.mode = ClientMode.restore_mode(c.mode)
+                if c.mode.presentation == .Maximized { c.mode.presentation = .Normal }
+            }
+            c.mode.placement = .Floating
+        }
+    }
+    let vert = ClientMode.protocol_maximized(c.mode, presentation_is_floating)
+    effects.push(.SetMaximizedAtom { win, vert, horz: vert })
+    put_client(mut m, win, c)
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Scratchpads
+// ---------------------------------------------------------------------------
+
+pub fn scratchpad_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > SCRATCHPAD_NAME_LEN { return false }
+    let b: [u8] = name
+    let i: u64 = 0
+    for ch in b {
+        let c = ch.clone()
+        let ok_start = c == 95u8 || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        let ok_rest = ok_start || (c >= 48u8 && c <= 57u8) || c == 45u8
+        if i == 0 && !ok_start { return false }
+        if i > 0 && !ok_rest { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn scratchpad_snapshot_of(c: Client) -> ScratchpadSnapshot {
+    ScratchpadSnapshot {
+        tags: c.tags & 2097151u32,
+        mode: c.mode,
+        is_sticky: c.is_sticky,
+        is_locked: c.is_locked,
+        snap: c.snap,
+        geo: c.geo,
+        old_geo: c.old_geo,
+        border_width: c.border_width,
+        old_border_width: c.old_border_width,
+        saved_float: c.saved_float,
+        preferred_size: c.preferred_size,
+    }
+}
+
+fn apply_snapshot(move c: Client, s: ScratchpadSnapshot) -> Client {
+    c.tags = s.tags
+    c.mode = s.mode
+    c.is_sticky = s.is_sticky
+    c.is_locked = s.is_locked
+    c.snap = s.snap
+    c.geo = s.geo
+    c.old_geo = s.old_geo
+    c.border_width = s.border_width
+    c.old_border_width = s.old_border_width
+    c.saved_float = s.saved_float
+    c.preferred_size = s.preferred_size
+    c
+}
+
+/// Regular scratchpad geometry: centered 50% x 60% of visible content.
+pub fn scratchpad_regular_rect(content: Rect, border: i32) -> Rect {
+    let w = content.w * 50 / 100
+    let h = content.h * 60 / 100
+    let total_w = w + 2 * border
+    let total_h = h + 2 * border
+    Rect {
+        x: content.x + (content.w - total_w) / 2 + border,
+        y: content.y + (content.h - total_h) / 2 + border,
+        w: if w < 1 { 1 } else { w },
+        h: if h < 1 { 1 } else { h },
+    }
+}
+
+/// Edge scratchpad shown geometry: spans content minus margins on the
+/// cross axis; requested size along the slide axis (default 1/3 span).
+pub fn edge_shown_rect(content: Rect, dir: EdgeDirection, border: i32) -> Rect {
+    let margin_x = 20
+    let margin_y = 40
+    match dir {
+        .Top => {
+            let h = content.h / 3
+            Rect { x: content.x + margin_x + border, y: content.y + border, w: content.w - 2 * margin_x - 2 * border, h: h - 2 * border }
+        }
+        .Bottom => {
+            let h = content.h / 3
+            Rect { x: content.x + margin_x + border, y: Rect.bottom(content) - h + border, w: content.w - 2 * margin_x - 2 * border, h: h - 2 * border }
+        }
+        .Left => {
+            let w = content.w / 3
+            Rect { x: content.x + border, y: content.y + margin_y + border, w: w - 2 * border, h: content.h - 2 * margin_y - 2 * border }
+        }
+        .Right => {
+            let w = content.w / 3
+            Rect { x: Rect.right(content) - w + border, y: content.y + margin_y + border, w: w - 2 * border, h: content.h - 2 * margin_y - 2 * border }
+        }
+    }
+}
+
+pub fn edge_hidden_rect(shown: Rect, content: Rect, dir: EdgeDirection) -> Rect {
+    match dir {
+        .Top => Rect { x: shown.x, y: content.y - shown.h, w: shown.w, h: shown.h },
+        .Bottom => Rect { x: shown.x, y: Rect.bottom(content), w: shown.w, h: shown.h },
+        .Left => Rect { x: content.x - shown.w, y: shown.y, w: shown.w, h: shown.h },
+        .Right => Rect { x: Rect.right(content), y: shown.y, w: shown.w, h: shown.h },
+    }
+}
+
+/// Promote a window to a scratchpad. Fails if the name is taken or invalid,
+/// or the window is already a scratchpad. Returns effects (geometry).
+pub fn promote_to_scratchpad(
+    mut m: Model, win: u32, name: str, direction: Option<EdgeDirection>, content: Rect,
+) -> Vec<Effect> {
+    if !scratchpad_name_valid(name.clone()) { return [] }
+    if m.scratchpad_find(name.clone()).is_some() { return [] }
+    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    if Client.is_scratchpad(c) { return [] }
+    let snap = scratchpad_snapshot_of(c)
+    let is_edge = direction.is_some()
+    c.scratchpad = .Some(ScratchpadData {
+        name: name.clone(),
+        direction,
+        restore: snap,
+        restore_focus: .None,
+    })
+    c.tags = tag_raw(tag_scratchpad())
+    c.is_sticky = false
+    c.snap = .None
+    c.mode.placement = .Floating
+    let effects: Vec<Effect> = []
+    if is_edge {
+        c.border_width = 0
+        c.is_locked = true
+        let dir = direction ?? .Top
+        let r = edge_shown_rect(content, dir, 0)
+        Client.update_geometry(mut c, r)
+        effects.push(.SetBorder { win, width: 0 })
+        effects.push(.Configure { win, rect: r })
+    } else {
+        let r = scratchpad_regular_rect(content, c.border_width)
+        Client.update_geometry(mut c, r)
+        effects.push(.Configure { win, rect: r })
+    }
+    put_client(mut m, win, c)
+    effects
+}
+
+pub fn show_scratchpad_geometry(c: Client, content: Rect) -> Rect {
+    match c.scratchpad.clone() {
+        .Some(sp) => match sp.direction {
+            .Some(d) => edge_shown_rect(content, d, c.border_width),
+            .None => scratchpad_regular_rect(content, c.border_width),
+        },
+        .None => c.geo,
+    }
+}
+
+/// Show a scratchpad (reassigning it to the target monitor in the actions
+/// layer via move_client_to_monitor semantics for user shows).
+pub fn show_scratchpad(mut m: Model, win: u32, content: Rect) -> Vec<Effect> {
+    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    if !Client.is_scratchpad(c) { return [] }
+    c.tags = tag_raw(tag_scratchpad())
+    let r = show_scratchpad_geometry(c, content)
+    Client.update_geometry(mut c, r)
+    put_client(mut m, win, c)
+    [.MapWin(win), .Configure { win, rect: r }, .RaiseWin(win)]
+}
+
+/// Hide a scratchpad (logical hide; the backend unmaps via visibility).
+pub fn hide_scratchpad(mut m: Model, win: u32) -> Vec<Effect> {
+    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    if !Client.is_scratchpad(c) { return [] }
+    c.tags = tag_raw(tag_empty())
+    put_client(mut m, win, c)
+    [.UnmapWin(win)]
+}
+
+pub fn toggle_scratchpad_visible(mut m: Model, win: u32, content: Rect) -> (Vec<Effect>, bool) {
+    match get_client(m.clone(), win) {
+        .Some(c) => {
+            if Client.is_scratchpad_visible(c) {
+                (hide_scratchpad(mut m, win), false)
+            } else {
+                (show_scratchpad(mut m, win, content), true)
+            }
+        }
+        .None => ([], false),
+    }
+}
+
+/// Restore a scratchpad to an ordinary window, optionally with explicit
+/// tags and/or target monitor (handled by caller for the monitor move).
+pub fn restore_scratchpad_to_tags(
+    mut m: Model, win: u32, explicit_tags: Option<u32>, fallback_tags: u32, num_tags: u32,
+) -> Vec<Effect> {
+    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let sp = match c.scratchpad.clone() { .Some(s) => s.clone(), .None => return [] }
+    let was_hidden = !Client.is_scratchpad_visible(c)
+    c = apply_snapshot(move c, sp.restore.clone())
+    c.scratchpad = .None
+    match explicit_tags {
+        .Some(t) => {
+            let masked = t & tag_all(num_tags)
+            c.tags = if masked == 0 { fallback_tags } else { masked }
+            c.is_sticky = false
+        }
+        .None => {
+            let masked = c.tags & tag_all(num_tags)
+            c.tags = if masked == 0 { fallback_tags } else { masked }
+        }
+    }
+    c.is_hidden = false
+    put_client(mut m, win, c)
+    let effects: Vec<Effect> = []
+    if was_hidden { effects.push(.MapWin(win)) }
+    effects.push(.Configure { win, rect: c.geo })
+    effects
+}

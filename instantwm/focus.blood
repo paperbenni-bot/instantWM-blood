@@ -1,0 +1,364 @@
+namespace instantwm
+
+// Focus resolution/commit, directional focus, hover policy.
+// Ported from Rust src/focus.rs.
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum EdgePolicy { Overflow, Wrap, None }
+
+pub fn EdgePolicy.parse(s: str) -> Option<EdgePolicy> {
+    match s.lower() {
+        "overflow" => .Some(.Overflow),
+        "wrap" => .Some(.Wrap),
+        "none" => .Some(.None),
+        _ => .None,
+    }
+}
+
+pub enum FocusOutcome {
+    Focused(u32),
+    ScrollTag(Direction),
+    Consumed,
+}
+
+fn mon_of(m: Model, mon_id: u64) -> Option<Monitor> {
+    match Model.monitor_index(m, mon_id) {
+        .Some(i) => m.monitors.get_cloned(i),
+        .None => .None,
+    }
+}
+
+fn visible_on(mon: Monitor, sel: u32, win: u32) -> bool {
+    match client_by_win(mon.clone(), win) {
+        .Some(c) => Client.is_visible(c, sel),
+        .None => false,
+    }
+}
+
+/// Topmost visible client in persistent z-order.
+pub fn first_visible_client(mon: Monitor, sel: u32) -> Option<u32> {
+    let i = mon.z_order.len()
+    loop (j: u64 = 0) {
+        if i == 0 { break }
+        i -= 1
+        let w = mon.z_order.get(i) ?? 0u32
+        if visible_on(mon.clone(), sel, w) { return .Some(w) }
+        continue(j + 1)
+    }
+    .None
+}
+
+/// Modal redirect: repeatedly pick the topmost visible modal descendant
+/// (transient_for == current, !never_focus) of the current target.
+fn modal_redirect(mon: Monitor, sel: u32, start: u32) -> u32 {
+    let current = start
+    loop (round: u32 = 0) {
+        if round > 64 { break }
+        let best: Option<u32> = .None
+        // z-order rfind: scan bottom->top, last match wins
+        for w in mon.z_order.view_of() {
+            match client_by_win(mon.clone(), w.clone()) {
+                .Some(c) => {
+                    if Client.is_visible(c, sel) && !c.never_focus && c.is_modal && c.transient_for == .Some(current) {
+                        best = .Some(w.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+        match best {
+            .Some(b) => { current = b }
+            .None => break,
+        }
+        continue(round + 1)
+    }
+    current
+}
+
+/// Resolve the focus target: requested (if visible on this monitor) ->
+/// per-tag MRU -> first visible -> modal redirect.
+pub fn focus_resolve(m: Model, mon_id: u64, requested: Option<u32>) -> Option<u32> {
+    let mon = match mon_of(m, mon_id) { .Some(x) => x, .None => return .None }
+    let sel = Monitor.selected_tags(mon)
+    let target: Option<u32> = .None
+    match requested {
+        .Some(w) => {
+            if visible_on(mon.clone(), sel, w) { target = .Some(w) }
+        }
+        .None => {}
+    }
+    if target.is_none() {
+        // per-tag MRU, newest at the end
+        match mon.focus_history.lookup(sel) {
+            .Some(hist) => {
+                let i = hist.len()
+                loop (j: u64 = 0) {
+                    if i == 0 { break }
+                    i -= 1
+                    let w = hist.get(i) ?? 0u32
+                    if visible_on(mon.clone(), sel, w) { target = .Some(w); break }
+                    continue(j + 1)
+                }
+            }
+            .None => {}
+        }
+    }
+    if target.is_none() {
+        target = first_visible_client(mon.clone(), sel)
+    }
+    match target {
+        .Some(w) => .Some(modal_redirect(mon, sel, w)),
+        .None => .None,
+    }
+}
+
+/// Commit focus on a monitor: set selection, record MRU (per-tag + global),
+/// clear urgency. Returns the previous selection for last-client tracking.
+/// Focus never mutates persistent z-order.
+pub fn focus_commit(mut m: Model, mon_id: u64, target: Option<u32>) -> (Option<u32>, Vec<Effect>) {
+    let mi = match Model.monitor_index(m, mon_id) { .Some(i) => i, .None => return (.None, []) }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return (.None, []) }
+    let prev = mon.selected
+    let effects: Vec<Effect> = []
+    match prev {
+        .Some(p) => {
+            if target != prev { effects.push(.UnfocusWin(p)) }
+        }
+        .None => {}
+    }
+    mon.selected = target
+    match target {
+        .Some(w) => {
+            let sel = Monitor.selected_tags(mon)
+            mon.record_focus(sel, w)
+            // clear urgency on the target
+            match Monitor.client_index(mon, w) {
+                .Some(ci) => {
+                    let c = mon.clients.get_cloned(ci) ?? Client.new(w)
+                    if c.is_urgent {
+                        c.is_urgent = false
+                        effects.push(.SetUrgency { win: w, urgent: false })
+                        mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+                    }
+                }
+                .None => {}
+            }
+            effects.push(.FocusWin(w))
+        }
+        .None => {}
+    }
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    match target {
+        .Some(w) => { m.record_global_focus(w) }
+        .None => {}
+    }
+    (prev, effects)
+}
+
+/// Focus the next/previous window in the cycle order (wraps).
+pub fn focus_stack(mut m: Model, mon_id: u64, dir: StackDirection) -> Vec<Effect> {
+    let order = focus_cycle_order(m, mon_id)
+    if order.is_empty() { return [] }
+    let mon = match mon_of(m, mon_id) { .Some(x) => x, .None => return [] }
+    let current = mon.selected
+    let idx: i64 = -1
+    let i: u64 = 0
+    for w in order.view_of() {
+        if current == .Some(w.clone()) { idx = i.to_i64() }
+        i += 1
+    }
+    let n = order.len()
+    let next_idx = match dir {
+        .Next => if idx < 0 { 0 } else if idx.to_u64() + 1 >= n { 0 } else { idx.to_u64() + 1 },
+        .Previous => if idx <= 0 { n - 1 } else { idx.to_u64() - 1 },
+    }
+    let target = order.get(next_idx) ?? 0u32
+    let (_, fx) = focus_commit(mut m, mon_id, .Some(target))
+    fx
+}
+
+fn center_of(r: Rect) -> (i32, i32) { (Rect.center_x(r), Rect.center_y(r)) }
+
+/// Geometric directional candidate scoring (non-wrapped).
+fn geometric_candidate(
+    mon: Monitor, sel: u32, source: u32, dir: Direction,
+) -> Option<u32> {
+    let src_geo = match client_by_win(mon.clone(), source) { .Some(c) => c.geo, .None => return .None }
+    let (sx, sy) = center_of(src_geo)
+    let best: Option<u32> = .None
+    let best_score = 0.0f64
+    for c in mon.clients.view_of() {
+        if c.win == source { continue }
+        if !Client.is_visible(c, sel) { continue }
+        let (cx, cy) = center_of(c.geo)
+        let dx = (cx - sx).to_f64()
+        let dy = (cy - sy).to_f64()
+        let adx = if dx < 0.0 { -dx } else { dx }
+        let ady = if dy < 0.0 { -dy } else { dy }
+        let score = match dir {
+            .Right => {
+                if dx <= 0.0 { continue }
+                if adx > 0.0 && ady > adx { continue }
+                dx + (if dy < 0.0 { -dy } else { dy }) / 4.0
+            }
+            .Left => {
+                if dx >= 0.0 { continue }
+                if ady > adx { continue }
+                -dx + (if dy < 0.0 { -dy } else { dy }) / 4.0
+            }
+            .Down => {
+                if dy <= 0.0 { continue }
+                if adx > ady { continue }
+                dy + (if dx < 0.0 { -dx } else { dx }) / 4.0
+            }
+            .Up => {
+                if dy >= 0.0 { continue }
+                if adx > ady { continue }
+                -dy + (if dx < 0.0 { -dx } else { dx }) / 4.0
+            }
+        }
+        if best.is_none() || score < best_score {
+            best = .Some(c.win)
+            best_score = score
+        }
+    }
+    best
+}
+
+/// Directional focus with edge policies. In Maximized presentation,
+/// horizontal moves degrade to stack neighbours (wrap iff policy Wrap).
+pub fn focus_direction(
+    mut m: Model, mon_id: u64, dir: Direction, h_policy: EdgePolicy, v_policy: EdgePolicy,
+) -> (Vec<Effect>, FocusOutcome) {
+    let mon = match mon_of(m, mon_id) { .Some(x) => x, .None => return ([], .Consumed) }
+    let sel = Monitor.selected_tags(mon)
+    let source = match mon.selected { .Some(s) => s, .None => return ([], .Consumed) }
+    let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+    let horizontal = dir == .Left || dir == .Right
+    let policy = if horizontal { h_policy } else { v_policy }
+
+    if pt.presentation == .Maximized && horizontal {
+        // stack neighbour; wrap iff Wrap policy; Overflow scrolls the tag
+        let order = focus_cycle_order(m, mon_id)
+        let idx: i64 = -1
+        let i: u64 = 0
+        for w in order.view_of() {
+            if w.clone() == source { idx = i.to_i64() }
+            i += 1
+        }
+        if idx >= 0 {
+            let n = order.len()
+            let step_dir = if dir == .Right { StackDirection.Next } else { StackDirection.Previous }
+            let at_edge = match step_dir {
+                .Next => idx.to_u64() + 1 >= n,
+                .Previous => idx == 0,
+            }
+            if !at_edge {
+                let fx = focus_stack(mut m, mon_id, step_dir)
+                return (fx, .Focused(source))
+            }
+            if policy == .Wrap {
+                let fx = focus_stack(mut m, mon_id, step_dir)
+                return (fx, .Focused(source))
+            }
+        }
+        if policy == .Overflow {
+            return ([], .ScrollTag(dir))
+        }
+        return ([], .Consumed)
+    }
+
+    // Tiled presentation: tree neighbour first.
+    if pt.presentation == .Tiled {
+        let work = Monitor.work_rect(mon)
+        let slots = pt.tree.assign(work)
+        let src_rect = work
+        for (w, r) in slots.view_of() { if w.clone() == source { src_rect = r.clone() } }
+        let best: Option<u32> = .None
+        let best_overlap = 0.0f64
+        for (w, r) in slots.view_of() {
+            if w.clone() == source { continue }
+            let overlap = match dir {
+                .Right => if r.x == Rect.right(src_rect) { overlap_len(src_rect.y, src_rect.h, r.y, r.h) } else { 0.0 },
+                .Left => if Rect.right(r.clone()) == src_rect.x { overlap_len(src_rect.y, src_rect.h, r.y, r.h) } else { 0.0 },
+                .Down => if r.y == Rect.bottom(src_rect) { overlap_len(src_rect.x, src_rect.w, r.x, r.w) } else { 0.0 },
+                .Up => if Rect.bottom(r.clone()) == src_rect.y { overlap_len(src_rect.x, src_rect.w, r.x, r.w) } else { 0.0 },
+            }
+            if overlap > best_overlap {
+                best_overlap = overlap
+                best = .Some(w.clone())
+            }
+        }
+        match best {
+            .Some(w) => {
+                let (_, fx) = focus_commit(mut m, mon_id, .Some(w))
+                return (fx, .Focused(w))
+            }
+            .None => {}
+        }
+    }
+
+    match geometric_candidate(mon.clone(), sel, source, dir) {
+        .Some(w) => {
+            let (_, fx) = focus_commit(mut m, mon_id, .Some(w))
+            (fx, .Focused(w))
+        }
+        .None => {
+            match policy {
+                .Overflow => ([], .ScrollTag(dir)),
+                .Wrap => {
+                    // far-edge wrap: cycle to the opposite end of the order
+                    let order = focus_cycle_order(m, mon_id)
+                    if order.is_empty() { return ([], .Consumed) }
+                    let target = match dir {
+                        .Right | .Down => order[0],
+                        .Left | .Up => order[order.len() - 1],
+                    }
+                    if target == source { return ([], .Consumed) }
+                    let (_, fx) = focus_commit(mut m, mon_id, .Some(target))
+                    (fx, .Focused(target))
+                }
+                .None => ([], .Consumed),
+            }
+        }
+    }
+}
+
+/// External activation (_NET_ACTIVE_WINDOW): select owner monitor, view the
+/// client's tags if disjoint, focus + raise persistently.
+pub fn activate_client(mut m: Model, win: u32) -> Vec<Effect> {
+    let (mi, _) = match Model.client_location(m, win) { .Some(v) => v, .None => return [] }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let mon_id = mon.id
+    let c = match client_by_win(mon.clone(), win) { .Some(c) => c, .None => return [] }
+    if !Client.is_scratchpad(c) {
+        let sel = Monitor.selected_tags(mon)
+        if !tag_intersects(c.tags, sel) && c.tags != 0 && !c.is_sticky {
+            let mask = tag_without_scratchpad(c.tags)
+            if mask != 0 {
+                mon.set_selected_tags_with_history(mask)
+                m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon.clone())
+                mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+            }
+        }
+    }
+    m.selected_mon = mon_id
+    mon.raise_client(win)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    let (_, fx) = focus_commit(mut m, mon_id, .Some(win))
+    let out = fx
+    out.push(.RaiseWin(win))
+    out
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum FfmMode { Off, Normal, Force }
+
+pub fn FfmMode.parse(s: str) -> Option<FfmMode> {
+    match s.lower() {
+        "off" => .Some(.Off),
+        "normal" => .Some(.Normal),
+        "force" => .Some(.Force),
+        _ => .None,
+    }
+}

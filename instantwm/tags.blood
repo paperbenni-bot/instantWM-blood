@@ -1,0 +1,228 @@
+namespace instantwm
+
+// Tag view operations and client-tag assignment.
+// Ported from Rust src/tags/{view,client_tags,shift,sticky,naming}.rs.
+
+fn valid_mask(num_tags: u32) -> u32 { tag_all(num_tags) }
+
+fn mon_mut(m: Model, mon_id: u64) -> Option<u64> { Model.monitor_index(m, mon_id) }
+
+// ---- view ops (selected monitor) ----
+
+/// View a tag mask (intersected with valid tags; empty is a no-op).
+pub fn view_tags(mut m: Model, mon_id: u64, mask_in: u32, num_tags: u32) -> bool {
+    let mask = mask_in & valid_mask(num_tags)
+    if mask == 0 { return false }
+    let mi = match mon_mut(m, mon_id) { .Some(i) => i, .None => return false }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    mon.set_selected_tags_with_history(mask)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    true
+}
+
+pub fn toggle_view_tags(mut m: Model, mon_id: u64, mask_in: u32, num_tags: u32) -> bool {
+    let mi = match mon_mut(m, mon_id) { .Some(i) => i, .None => return false }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    let cur = Monitor.selected_tags(mon)
+    let next = (cur ^ mask_in) & valid_mask(num_tags)
+    if next == 0 { return false }
+    view_tags(mut m, mon_id, next, num_tags)
+}
+
+pub fn toggle_view_tag_idx(mut m: Model, mon_id: u64, tag_idx0: u32, num_tags: u32) -> bool {
+    toggle_view_tags(mut m, mon_id, tag_from_index(tag_idx0), num_tags)
+}
+
+/// Adjacent single-tag scroll (+1 right / -1 left), no wrap. Only when the
+/// current view is a single tag.
+pub fn scroll_view(mut m: Model, mon_id: u64, delta: i64, num_tags: u32) -> bool {
+    let mi = match mon_mut(m, mon_id) { .Some(i) => i, .None => return false }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    let cur = tag_number_of_single(Monitor.selected_tags(mon))
+    if cur == 0 { return false }
+    let next = cur.to_i64() + delta
+    if next < 1 || next > num_tags.to_i64() { return false }
+    view_tags(mut m, mon_id, tag_single(next.to_u32()), num_tags)
+}
+
+/// Rotate the whole view mask seeking the next occupied tag (wraps).
+pub fn shift_view(mut m: Model, mon_id: u64, right: bool, num_tags: u32) -> bool {
+    let mi = match mon_mut(m, mon_id) { .Some(i) => i, .None => return false }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    let cur = Monitor.selected_tags(mon) & valid_mask(num_tags)
+    let occ = Monitor.occupied_tags(mon) & valid_mask(num_tags)
+    if occ == 0 { return false }
+    let cand = cur
+    loop (step: u32 = 0) {
+        if step >= num_tags { break }
+        cand = if right { tag_rotate_left(cand, num_tags, 1) } else { tag_rotate_right(cand, num_tags, 1) }
+        if tag_intersects(cand, occ) {
+            return view_tags(mut m, mon_id, cand, num_tags)
+        }
+        continue(step + 1)
+    }
+    false
+}
+
+pub fn view_all(mut m: Model, mon_id: u64, num_tags: u32) -> bool {
+    view_tags(mut m, mon_id, valid_mask(num_tags), num_tags)
+}
+
+/// Swap the viewed tag with another: every client intersecting either tag
+/// gets its tags XORed with (current ^ target) (empty becomes target).
+pub fn swap_tags(mut m: Model, mon_id: u64, target: u32, num_tags: u32) -> bool {
+    let t = target & valid_mask(num_tags)
+    let mi = match mon_mut(m, mon_id) { .Some(i) => i, .None => return false }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    let cur_num = tag_number_of_single(Monitor.selected_tags(mon))
+    if cur_num == 0 { return false }
+    let cur = tag_single(cur_num)
+    if cur == t { return false }
+    let changed = false
+    let new_clients: Vec<Client> = []
+    for c in mon.clients.view_of() {
+        let cc = c.clone()
+        if tag_intersects(cc.tags, cur) || tag_intersects(cc.tags, t) {
+            cc.tags = cc.tags ^ cur ^ t
+            if cc.tags == 0 { cc.tags = t }
+            changed = true
+        }
+        new_clients.push(move cc)
+    }
+    mon.clients = move new_clients
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    if changed {
+        view_tags(mut m, mon_id, t, num_tags)
+    }
+    true
+}
+
+// ---- client tag assignment ----
+
+fn reset_sticky_to(mut c: Client, single: u32) {
+    c.is_sticky = false
+    c.tags = single
+}
+
+/// Set a client's tags (mask 0 rejected). Ordinary windows lose stickiness
+/// and record focus arrival on the new mask. Scratchpad conversion is the
+/// caller's job (restore-to-tag in scratchpad.blood).
+pub fn set_client_tags(mut m: Model, win: u32, mask_in: u32, num_tags: u32) -> bool {
+    let mask = mask_in & valid_mask(num_tags)
+    if mask == 0 { return false }
+    let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return false }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return false }
+    if Client.is_scratchpad(c) { return false }
+    c.is_sticky = false
+    c.tags = mask
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    mon.record_focus(mask, win)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    true
+}
+
+pub fn toggle_client_tags(mut m: Model, win: u32, mask_in: u32, num_tags: u32) -> bool {
+    let mask = mask_in & valid_mask(num_tags)
+    let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return false }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return false }
+    if Client.is_scratchpad(c) {
+        // scratchpad: the given mask becomes its tags (via restore path in
+        // the actions layer); here just set valid-masked tags
+        if mask == 0 { return false }
+        let mon2 = mon
+        let cc = c
+        cc.tags = mask
+        mon2.clients = clients_replace_at(std.mem.take(mut mon2.clients), ci, cc)
+        m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon2)
+        return true
+    }
+    let next = (c.tags ^ mask) & valid_mask(num_tags)
+    if next == 0 { return false }
+    set_client_tags(mut m, win, next, num_tags)
+}
+
+/// Shift a client's tags by one tag (requires a single-tag view; sticky is
+/// reset to the current tag first, then all bits shift).
+pub fn shift_client_tag(mut m: Model, win: u32, right: bool) -> bool {
+    let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return false }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    let cur_num = tag_number_of_single(Monitor.selected_tags(mon))
+    if cur_num == 0 { return false }
+    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return false }
+    if Client.is_scratchpad(c) { return false }
+    reset_sticky_to(mut c, tag_single(cur_num))
+    let shifted = if right {
+        tag_from_bits(c.tags << 1)
+    } else {
+        tag_from_bits(c.tags >> 1)
+    }
+    c.tags = tag_raw(shifted)
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    true
+}
+
+pub fn toggle_sticky(mut m: Model, win: u32) -> bool {
+    let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return false }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return false }
+    if Client.is_scratchpad(c) { return false }
+    c.is_sticky = !c.is_sticky
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    true
+}
+
+/// Round-robin ordinary windows in stack order over tags 1..=num_tags.
+pub fn distribute_clients(mut m: Model, mon_id: u64, num_tags: u32) {
+    let mi = match mon_mut(m, mon_id) { .Some(i) => i, .None => return }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return }
+    let stack = mon.stack.clone()
+    let idx: u32 = 0
+    for w in stack.view_of() {
+        let ci = match Monitor.client_index(mon, w.clone()) { .Some(i) => i, .None => continue }
+        let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => continue }
+        if Client.is_scratchpad(c) { continue }
+        let tag = tag_single((idx % num_tags) + 1)
+        c.is_sticky = false
+        c.tags = tag_raw(tag)
+        mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+        mon.record_focus(tag, w.clone())
+        idx += 1
+    }
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+}
+
+// ---- naming ----
+
+/// Rename all tags (applied to every monitor's tag template). Empty name
+/// list restores configured names; entries over 16 bytes are ignored.
+pub fn rename_tags(mut m: Model, names: Vec<str>) {
+    let mi: u64 = 0
+    let mons = m.monitors.clone()
+    for mon in mons.view_of() {
+        let new_tags: Vec<Tag> = []
+        let i: u64 = 0
+        for t in mon.tags.view_of() {
+            let nt = t.clone()
+            if names.len() > i {
+                let nm = names.get(i) ?? ""
+                if !nm.is_empty() && nm.len() <= MAX_TAG_NAME_BYTES { nt.name = nm.clone() }
+            }
+            new_tags.push(move nt)
+            i += 1
+        }
+        let mon2 = mon.clone()
+        mon2.tags = move new_tags
+        m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon2)
+        mi += 1
+    }
+}
+
+/// Tag bar cell visibility: drawn if below the baseline slot count, or
+/// occupied, or selected in the current view.
+pub fn tag_cell_drawn(index0: u32, baseline_slots: u32, occupied: bool, selected: bool) -> bool {
+    index0 < baseline_slots || occupied || selected
+}

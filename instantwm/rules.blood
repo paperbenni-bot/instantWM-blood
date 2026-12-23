@@ -1,0 +1,242 @@
+namespace instantwm
+
+// Window rules: matching, defaults, application. Ported from Rust
+// src/types/rules.rs + src/client/rules.rs + src/config/rules.rs.
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum RuleFloat { Tiled, Float, FloatCenter, FloatFullscreen }
+
+pub fn RuleFloat.parse(s: str) -> Option<RuleFloat> {
+    match s.lower() {
+        "tiled" => .Some(.Tiled),
+        "float" => .Some(.Float),
+        "float-center" | "float_center" | "floatcenter" => .Some(.FloatCenter),
+        "float-fullscreen" | "float_fullscreen" | "floatfullscreen" => .Some(.FloatFullscreen),
+        _ => .None,
+    }
+}
+
+pub enum MonitorSelector {
+    Any,
+    Focused,
+    Primary,
+    Index(u32),
+    Name(str),
+}
+
+pub fn MonitorSelector.parse(s: str) -> Option<MonitorSelector> {
+    let t = s.trim()
+    match t.lower() {
+        "any" => .Some(.Any),
+        "focused" => .Some(.Focused),
+        "primary" => .Some(.Primary),
+        _ => {
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(t)?) } catch { _ => .None }
+            match parsed {
+                .Some(n) => .Some(.Index(n.to_u32())),
+                .None => {
+                    if t.is_empty() { .None } else { .Some(.Name(t.clone())) }
+                }
+            }
+        }
+    }
+}
+
+pub fn MonitorSelector.serialize(sel: MonitorSelector) -> str {
+    match sel {
+        .Any => "any",
+        .Focused => "focused",
+        .Primary => "primary",
+        .Index(i) => "${i}",
+        .Name(n) => n.clone(),
+    }
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct RuleGeometry { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+pub fn RuleGeometry.valid(g: RuleGeometry) -> bool { g.w > 0 && g.h > 0 }
+
+pub struct Rule {
+    pub class_name: Option<str>,
+    pub instance: Option<str>,
+    pub title: Option<str>,
+    pub tags: u32,
+    pub float: Option<RuleFloat>,
+    pub monitor: MonitorSelector,
+    pub geometry: Option<RuleGeometry>,
+    pub borderless: bool,
+    pub scratchpad: Option<str>,
+}
+
+pub fn Rule.new() -> Rule {
+    Rule {
+        class_name: .None, instance: .None, title: .None,
+        tags: 0, float: .None, monitor: .Any, geometry: .None,
+        borderless: false, scratchpad: .None,
+    }
+}
+
+fn pat_matches(pat: Option<str>, value: str) -> bool {
+    match pat {
+        .None => true,
+        .Some(p) => {
+            if p.is_empty() { true } else { value.contains(p.clone()) }
+        }
+    }
+}
+
+/// AND over present fields; byte-substring, case-sensitive (as in Rust).
+pub fn Rule.matches(r: Rule, class_name: str, instance: str, title: str) -> bool {
+    pat_matches(r.class_name.clone(), class_name)
+        && pat_matches(r.instance.clone(), instance)
+        && pat_matches(r.title.clone(), title)
+}
+
+fn float_rule(class_name: str, f: RuleFloat) -> Rule {
+    let r = Rule.new()
+    r.class_name = .Some(class_name.clone())
+    r.float = .Some(f)
+    r
+}
+
+/// Compiled-in default rules (user rules are prepended before these).
+pub fn default_rules() -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for cls in ["Pavucontrol", "Onboard", "floatmenu", "Welcome.py", "Pamac-installer", "xpad", "Guake", "wl-copy"] {
+        out.push(float_rule(cls, .Float))
+    }
+    // note: the Rust list spells it "Pamac-installer" via config; keep exact
+    // class strings from config/rules.rs (fixed at bottom of this fn).
+    out.push(float_rule("instantfloat", .FloatCenter))
+    out.push(float_rule("org.instantos.scratchpad.default", .Float))
+    out.push(float_rule("kdeconnect.daemon", .FloatFullscreen))
+    out.push(float_rule("Panther", .FloatFullscreen))
+    out.push(float_rule("org-wellkord-globonote-Main", .Float))
+    out.push(float_rule("Peek", .Float))
+    out
+}
+
+pub fn scratchpad_identity_name(class_name: str, instance: str) -> Option<str> {
+    let prefix = "org.instantos.scratchpad."
+    for cand in [class_name.clone(), instance.clone()] {
+        if cand.starts_with(prefix) {
+            let name = cand[prefix.len()..]
+            if scratchpad_name_valid(name.clone()) {
+                return .Some(name.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Apply one rule to a (fresh or refreshed) client. Monitor selection is
+/// handled by the caller (it needs model access); geometry is relative to
+/// the target monitor's work area. Returns effects.
+pub fn apply_rule_to_client(
+    mut c: Client, r: Rule, class_name: str, work: Rect, valid: u32, initial: bool, scratchpad_promoted: bool,
+) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    // Onboard quirk from the Rust original: exact class match is sticky.
+    if class_name == "Onboard" { c.is_sticky = true }
+    let _ = initial
+    match r.float {
+        .Some(.Tiled) => { c.mode.placement = .Tiling }
+        .Some(.Float) => {
+            c.mode.placement = .Floating
+            c.geo.y = work.y
+        }
+        .Some(.FloatCenter) => {
+            c.mode.placement = .Floating
+            let r2 = Client.resolve_float_rect(c, work)
+            let centered = Rect {
+                x: work.x + (work.w - r2.w) / 2,
+                y: work.y + (work.h - r2.h) / 2,
+                w: r2.w, h: r2.h,
+            }
+            Client.update_geometry(mut c, centered)
+        }
+        .Some(.FloatFullscreen) => {
+            c.mode.placement = .Floating
+            let r2 = Rect { x: work.x, y: work.y, w: work.w, h: work.h }
+            Client.update_geometry(mut c, r2)
+        }
+        .None => {}
+    }
+    match r.geometry {
+        .Some(g) => {
+            if RuleGeometry.valid(g) {
+                c.mode.placement = .Floating
+                let r2 = Rect {
+                    x: work.x + g.x, y: work.y + g.y,
+                    w: if g.w < 1 { 1 } else { g.w },
+                    h: if g.h < 1 { 1 } else { g.h },
+                }
+                Client.update_geometry(mut c, r2)
+                effects.push(.Configure { win: c.win, rect: r2 })
+            }
+        }
+        .None => {}
+    }
+    if r.borderless {
+        c.is_borderless = true
+        c.border_width = 0
+        c.old_border_width = 0
+        effects.push(.SetBorder { win: c.win, width: 0 })
+    }
+    if !scratchpad_promoted {
+        let merged = (c.tags | r.tags) & valid
+        c.tags = merged
+    }
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Pending launch context (startup-id / pid matching)
+// ---------------------------------------------------------------------------
+
+pub struct LaunchContext {
+    pub monitor_id: u64,
+    pub tags: u32,
+    pub floating: bool,
+}
+
+pub struct PendingLaunch {
+    pub startup_id: str,
+    pub pid: u32,
+    pub context: LaunchContext,
+    pub expires_at_ms: u64,
+}
+
+pub const LAUNCH_TTL_MS: u64 = 30000
+pub const MAX_PENDING_LAUNCHES: u64 = 128
+
+pub fn pending_prune_launches(pending: Vec<PendingLaunch>, now_ms: u64) -> Vec<PendingLaunch> {
+    let out: Vec<PendingLaunch> = []
+    for p in pending.view_of() {
+        if p.expires_at_ms > now_ms { out.push(p.clone()) }
+    }
+    out
+}
+
+pub struct PendingTmpRule {
+    pub id: u64,
+    pub rule: Rule,
+    pub deadline_ms: u64,
+}
+
+pub fn pending_tmp_take(
+    rules: Vec<PendingTmpRule>, class_name: str, instance: str, title: str, now_ms: u64,
+) -> (Vec<PendingTmpRule>, Option<Rule>) {
+    let out: Vec<PendingTmpRule> = []
+    let found: Option<Rule> = .None
+    for pr in rules.view_of() {
+        if pr.deadline_ms <= now_ms { continue }
+        if found.is_none() && pr.rule.matches(class_name.clone(), instance.clone(), title.clone()) {
+            found = .Some(pr.rule.clone())
+            continue
+        }
+        out.push(pr.clone())
+    }
+    (out, found)
+}

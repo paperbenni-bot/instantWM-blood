@@ -1,0 +1,398 @@
+namespace instantwm
+
+// Arrange pipeline: borders first, then client moves, then fullscreen moves.
+// Ported from Rust src/layouts/manager/arrange.rs + geometry.rs (gaps).
+
+pub struct GapConfig {
+    pub inner_gap: i32,
+    pub outer_gap: i32,
+    pub smart_gaps: bool,
+    pub maximized_gaps: bool,
+}
+
+pub fn GapConfig.default() -> GapConfig {
+    GapConfig { inner_gap: 0, outer_gap: 0, smart_gaps: true, maximized_gaps: false }
+}
+
+pub struct LayoutOutput { pub win: u32, pub rect: Rect }
+
+pub struct ArrangePlan {
+    pub borders: Vec<(u32, i32)>,
+    pub moves: Vec<LayoutOutput>,
+    pub fullscreen_moves: Vec<LayoutOutput>,
+}
+
+pub fn ArrangePlan.empty() -> ArrangePlan {
+    ArrangePlan { borders: [], moves: [], fullscreen_moves: [] }
+}
+
+/// Effective border width for a client under the arrange border rules:
+/// CSD -> 0; strip -> 0 under the strip condition; otherwise the restored
+/// (preferred) border width.
+pub fn effective_border(
+    c: Client, default_border: i32, tiled_count: u32, presentation: PresentationMode,
+) -> i32 {
+    if c.client_side_decorations { return 0 }
+    let strip = ClientMode.is_true_fullscreen(c.mode)
+        || (!ClientMode.is_fake_fullscreen(c.mode)
+            && ClientMode.is_normal_tiling(c.mode)
+            && ((tiled_count == 1 && presentation == .Tiled) || presentation == .Maximized))
+    if strip { return 0 }
+    let w = Client.decoration_border_width(c, default_border)
+    if w == 0 && c.is_borderless { return 0 }
+    if c.old_border_width != 0 && !c.is_borderless && !c.client_side_decorations {
+        // decoration preference writes old_border_width; honor it unless the
+        // configured default differs due to borderless/CSD handled above
+        let _ = w
+        c.old_border_width
+    } else {
+        w
+    }
+}
+
+/// Minimum slot size for a leaf: hint minimum + borders (+ inner gap),
+/// raised to at least the bar height per axis (Rust minimums rule).
+pub fn min_slot_size(c: Client, border: i32, inner_gap: i32, bar_height: i32) -> Size {
+    let mw = if c.size_hints_valid && c.size_hints.min_width > 0 { c.size_hints.min_width } else { 1 }
+    let mh = if c.size_hints_valid && c.size_hints.min_height > 0 { c.size_hints.min_height } else { 1 }
+    let w = mw + 2 * border + inner_gap
+    let h = mh + 2 * border + inner_gap
+    let floor_w = bar_height + 2 * border + inner_gap
+    let floor_h = bar_height + 2 * border + inner_gap
+    if w < floor_w { w = floor_w }
+    if h < floor_h { h = floor_h }
+    Size { w, h }
+}
+
+/// Apply outer/inner gaps to a slot. Edge slots get 0 on the work-edge side
+/// (outer gap instead); internal sides split the gap floor/ceil.
+pub fn apply_gaps(slot: Rect, work: Rect, inner: i32, outer: i32, enabled: bool) -> Rect {
+    if !enabled { return slot }
+    let top = outer
+    let right = outer
+    let bottom = outer
+    let left = outer
+    // internal sides: left/top get floor(gap/2), right/bottom ceil
+    if slot.x > work.x { left = inner / 2 }
+    if slot.y > work.y { top = inner / 2 }
+    if Rect.right(slot) < Rect.right(work) { right = inner - inner / 2 }
+    if Rect.bottom(slot) < Rect.bottom(work) { bottom = inner - inner / 2 }
+    Rect.inset(slot, top, right, bottom, left)
+}
+
+fn client_by_win(mon: Monitor, win: u32) -> Option<Client> {
+    match Monitor.client_index(mon, win) {
+        .Some(i) => mon.clients.get_cloned(i),
+        .None => .None,
+    }
+}
+
+fn min_sizes_map(
+    mon: Monitor, borders: Map<u32, i32>, inner_gap: i32, bar_height: i32,
+) -> Map<u32, Size> {
+    let out: Map<u32, Size> = Map.new()
+    for c in mon.clients.view_of() {
+        let b = borders.lookup(c.win) ?? 0
+        out.insert(c.win, min_slot_size(c.clone(), b, inner_gap, bar_height))
+    }
+    out
+}
+
+fn hinted_size(w_apply: bool, c: Client, size: Size) -> Size {
+    if w_apply && c.size_hints_valid {
+        SizeHints.constrain(c.size_hints, size.w, size.h)
+    } else {
+        Size { w: if size.w < 1 { 1 } else { size.w }, h: if size.h < 1 { 1 } else { size.h } }
+    }
+}
+
+/// Arrange one monitor. Mutates layout trees (reconcile) in the model and
+/// returns the plan. `default_border` is the configured border width;
+/// `resize_hints` is the config gate for applying size hints.
+pub fn arrange_monitor(
+    mut m: Model, mon_id: u64, gaps: GapConfig, default_border: i32, resize_hints: bool,
+) -> ArrangePlan {
+    let mi = match Model.monitor_index(m, mon_id) { .Some(i) => i, .None => return ArrangePlan.empty() }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return ArrangePlan.empty() }
+    let sel = Monitor.visible_tags(mon)
+    let work = Monitor.work_rect(mon)
+    let pt = Monitor.per_tag_for(mut mon, sel)
+    let presentation = pt.presentation
+
+    // ---- borders first (count of tiled windows drives the strip rule) ----
+    let tiled_count: u32 = 0
+    for c in mon.clients.view_of() {
+        if Client.is_tiling_tree_member(c, sel) { tiled_count += 1 }
+    }
+    let plan = ArrangePlan.empty()
+    let borders: Map<u32, i32> = Map.new()
+    for c in mon.clients.view_of() {
+        let b = effective_border(c.clone(), default_border, tiled_count, presentation)
+        borders.insert(c.win, b)
+        if b != c.border_width {
+            plan.borders.push((c.win, b))
+        }
+    }
+    // write borders back into model clients so geometry math is consistent
+    {
+        let i: u64 = 0
+        let new_clients: Vec<Client> = []
+        for c in mon.clients.view_of() {
+            let cc = c.clone()
+            cc.border_width = borders.lookup(cc.win) ?? cc.border_width
+            new_clients.push(move cc)
+            i += 1
+        }
+        let _ = i
+        mon.clients = move new_clients
+    }
+
+    let gaps_on_tiled = !gaps.smart_gaps || tiled_count > 1
+    let inner = if gaps_on_tiled || presentation == .Maximized { gaps.inner_gap } else { 0 }
+
+    match presentation {
+        .Tiled => {
+            let members: Vec<u32> = []
+            for c in mon.clients.view_of() {
+                if Client.is_tiling_tree_member(c, sel) { members.push(c.win) }
+            }
+            let mins = min_sizes_map(mon.clone(), borders.clone(), inner, mon.bar_height)
+            pt.tree = pt.tree.reconcile(members, work, mins)
+            let slots = pt.tree.assign(work)
+            for (win, slot) in slots.view_of() {
+                let c = match client_by_win(mon.clone(), win.clone()) { .Some(c) => c, .None => continue }
+                let b = borders.lookup(win.clone()) ?? 0
+                let gapped = apply_gaps(slot.clone(), work, gaps.inner_gap, gaps.outer_gap, gaps_on_tiled)
+                let content = Rect {
+                    x: gapped.x + b, y: gapped.y + b,
+                    w: if gapped.w - 2 * b < 1 { 1 } else { gapped.w - 2 * b },
+                    h: if gapped.h - 2 * b < 1 { 1 } else { gapped.h - 2 * b },
+                }
+                let size = hinted_size(resize_hints, c, Size { w: content.w, h: content.h })
+                plan.moves.push(LayoutOutput {
+                    win: win.clone(),
+                    rect: Rect { x: content.x, y: content.y, w: size.w, h: size.h },
+                })
+            }
+        }
+        .Maximized => {
+            // reconcile for order with tree-order members (incl. hidden)
+            let order_members: Vec<u32> = []
+            for c in mon.clients.view_of() {
+                if Client.is_tree_order_member(c, sel) { order_members.push(c.win) }
+            }
+            let mins = min_sizes_map(mon.clone(), borders.clone(), inner, mon.bar_height)
+            pt.tree = pt.tree.reconcile(order_members, work, mins)
+            for c in mon.clients.view_of() {
+                if Client.is_tiled(c, sel) && ClientMode.is_normal_tiling(c.mode) {
+                    let b = borders.lookup(c.win) ?? 0
+                    let gapped = apply_gaps(work, work, gaps.inner_gap, gaps.outer_gap, gaps.maximized_gaps)
+                    let content = Rect {
+                        x: gapped.x + b, y: gapped.y + b,
+                        w: if gapped.w - 2 * b < 1 { 1 } else { gapped.w - 2 * b },
+                        h: if gapped.h - 2 * b < 1 { 1 } else { gapped.h - 2 * b },
+                    }
+                    let size = hinted_size(resize_hints, c.clone(), Size { w: content.w, h: content.h })
+                    plan.moves.push(LayoutOutput {
+                        win: c.win,
+                        rect: Rect { x: content.x, y: content.y, w: size.w, h: size.h },
+                    })
+                }
+            }
+        }
+        .Floating => {
+            // lens: only snap-position moves (below, shared for all lenses)
+        }
+    }
+
+    // ---- snap moves for normal floating windows (any lens) ----
+    if presentation == .Floating || presentation == .Tiled {
+        for c in mon.clients.view_of() {
+            if ClientMode.is_normal_floating(c.mode) && c.snap != .None && !Client.is_scratchpad(c) {
+                let b = borders.lookup(c.win) ?? 0
+                match SnapPosition.target_rect(c.snap, b, work) {
+                    .Some(r) => {
+                        let size = hinted_size(resize_hints, c.clone(), Size { w: r.w, h: r.h })
+                        plan.moves.push(LayoutOutput { win: c.win, rect: Rect { x: r.x, y: r.y, w: size.w, h: size.h } })
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+
+    // ---- fullscreen moves (immediate, outside overview handling) ----
+    for c in mon.clients.view_of() {
+        if ClientMode.is_true_fullscreen(c.mode) && Client.is_visible(c, sel) {
+            plan.fullscreen_moves.push(LayoutOutput { win: c.win, rect: mon.rect })
+        }
+    }
+
+    // store tree + borders back
+    mon.per_tag.insert(sel, move pt)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    plan
+}
+
+// ---------------------------------------------------------------------------
+// Z-order projection (bottom -> top)
+// ---------------------------------------------------------------------------
+
+fn transient_depth(mon: Monitor, win: u32) -> u32 {
+    let depth: u32 = 0
+    let cur: Option<u32> = match client_by_win(mon.clone(), win) { .Some(c) => c.transient_for, .None => .None }
+    loop (i: u32 = 0) {
+        if i > 32 { break }
+        match cur {
+            .Some(p) => {
+                depth += 1
+                cur = match client_by_win(mon.clone(), p) { .Some(c) => c.transient_for, .None => .None }
+                continue(i + 1)
+            }
+            .None => break,
+        }
+    }
+    depth
+}
+
+fn z_in_layer(mon: Monitor, sel: u32, floating_lens: bool, win: u32, layer: u32) -> bool {
+    let c = match client_by_win(mon.clone(), win) { .Some(c) => c, .None => return false }
+    if !Client.is_visible(c, sel) { return false }
+    let is_transient = c.transient_for.is_some()
+    match layer {
+        0 => {
+            if floating_lens { return false }
+            c.mode.placement == .Tiling && !ClientMode.is_true_fullscreen(c.mode)
+        }
+        1 => !ClientMode.is_true_fullscreen(c.mode) && !c.keep_above && !is_transient
+            && (c.mode.placement == .Floating || floating_lens) && !ClientMode.is_maximized(c.mode),
+        2 => c.keep_above && !ClientMode.is_true_fullscreen(c.mode) && !is_transient,
+        3 => ClientMode.is_true_fullscreen(c.mode) && !is_transient,
+        _ => is_transient && !ClientMode.is_true_fullscreen(c.mode),
+    }
+}
+
+/// Projected stacking order for a monitor. Layers (bottom to top): tiled,
+/// floating/free, keep_above, true-fullscreen, transients by ancestor depth.
+/// (Bars are backend windows ABOVE the floating layer in X11 stacking and
+/// are not part of this client projection; the overview layer is appended
+/// by the overview module when active.)
+pub fn z_order_projection(m: Model, mon_id: u64) -> Vec<u32> {
+    let mi = match Model.monitor_index(m, mon_id) { .Some(i) => i, .None => return [] }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let sel = Monitor.visible_tags(mon)
+    let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+    let floating_lens = pt.presentation == .Floating
+    let base = mon.z_order.clone()
+
+
+    let out: Vec<u32> = []
+    for layer in 0..5u32 {
+        let members: Vec<u32> = []
+        for w in base.view_of() {
+            if z_in_layer(mon.clone(), sel, floating_lens, w.clone(), layer) && !members.contains(w.clone()) { members.push(w.clone()) }
+        }
+        if layer == 4 {
+            // stable sort by transient depth ascending
+            let sorted: Vec<u32> = []
+            let remaining = members.clone()
+            loop (round: u64 = 0) {
+                if remaining.is_empty() { break }
+                let best_idx: u64 = 0
+                let best_depth = 4294967295u32
+                let i: u64 = 0
+                for w in remaining.view_of() {
+                    let d = transient_depth(mon.clone(), w.clone())
+                    if d < best_depth { best_depth = d; best_idx = i }
+                    i += 1
+                }
+                let picked = remaining.get(best_idx) ?? 0u32
+                sorted.push(picked)
+                let next: Vec<u32> = []
+                let j: u64 = 0
+                for w in remaining.view_of() {
+                    if j != best_idx { next.push(w.clone()) }
+                    j += 1
+                }
+                remaining = move next
+                continue(round + 1)
+            }
+            members = move sorted
+        }
+        for w in members.view_of() { out.push(w.clone()) }
+    }
+    out
+}
+
+/// Bar client order: Maximized presentations prefix the tiled tree order,
+/// then the focus stack filtered to bar-showing clients.
+pub fn tiled_tree_order(m: Model, mon_id: u64) -> Vec<u32> {
+    let mi = match Model.monitor_index(m, mon_id) { .Some(i) => i, .None => return [] }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let sel = Monitor.visible_tags(mon)
+    let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+    let leaves = pt.tree.leaves()
+    let out: Vec<u32> = []
+    for w in leaves.view_of() {
+        match client_by_win(mon.clone(), w.clone()) {
+            .Some(c) => { if Client.is_tree_order_member(c, sel) { out.push(w.clone()) } }
+            .None => {}
+        }
+    }
+    for w in mon.stack.view_of() {
+        match client_by_win(mon.clone(), w.clone()) {
+            .Some(c) => {
+                if Client.is_tree_order_member(c, sel) && !out.contains(w.clone()) { out.push(w.clone()) }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn bar_client_order(m: Model, mon_id: u64) -> Vec<u32> {
+    let mi = match Model.monitor_index(m, mon_id) { .Some(i) => i, .None => return [] }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let sel = Monitor.visible_tags(mon)
+    let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+    let out: Vec<u32> = []
+    if pt.presentation == .Maximized {
+        for w in tiled_tree_order(m, mon_id).view_of() { out.push(w.clone()) }
+    }
+    for w in mon.stack.view_of() {
+        match client_by_win(mon.clone(), w.clone()) {
+            .Some(c) => {
+                if Client.shows_in_bar(c, sel) && !out.contains(w.clone()) { out.push(w.clone()) }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn focus_cycle_order(m: Model, mon_id: u64) -> Vec<u32> {
+    let mi = match Model.monitor_index(m, mon_id) { .Some(i) => i, .None => return [] }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let sel = Monitor.visible_tags(mon)
+    let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+    if pt.presentation == .Maximized {
+        let order = tiled_tree_order(m, mon_id)
+        let visible: Vec<u32> = []
+        for w in order.view_of() {
+            match client_by_win(mon.clone(), w.clone()) {
+                .Some(c) => { if Client.is_visible(c, sel) { visible.push(w.clone()) } }
+                .None => {}
+            }
+        }
+        if !visible.is_empty() { return visible }
+    }
+    let bar = bar_client_order(m, mon_id)
+    let out: Vec<u32> = []
+    for w in bar.view_of() {
+        match client_by_win(mon.clone(), w.clone()) {
+            .Some(c) => { if Client.is_visible(c, sel) { out.push(w.clone()) } }
+            .None => {}
+        }
+    }
+    out
+}
