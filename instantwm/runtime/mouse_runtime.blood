@@ -78,14 +78,16 @@ pub fn edge_cursor(e: ResizeEdges) -> u32 {
 //
 // The offer is the authoritative passive interaction: the cursor and a plain
 // press derive from it, never from an independent geometry probe. A floating
-// border is only offered when the pointer came from that window's interior
-// (or the offer is already active). Leaving the band clears both the offer and
-// the remembered interior, so re-entering the border alone arms nothing.
+// border is offered when the pointer came from that window's interior, when
+// the offer is already active, or - with the pointer over the desktop (root)
+// and nothing else to click - when it merely nears the exposed band. Leaving
+// the band clears both the offer and the remembered interior.
 //
 // Enter/leave hysteresis in one sentence: an active border offer renews
-// itself from its own window, but a cleared offer needs a fresh interior
-// visit from physical motion. Scene changes (`HoverTrigger.SceneChange`)
-// revalidate an active offer but never create one.
+// itself from its own window, and a cleared offer needs either a fresh
+// interior visit from physical motion or an unoccluded desktop approach.
+// Scene changes (`HoverTrigger.SceneChange`) revalidate an active offer but
+// never create one.
 
 /// Why the pointer position was reevaluated (Rust HoverFocusTrigger).
 @derive(std.Eq, std.Hash, std.Show, std.Copy)
@@ -408,6 +410,41 @@ fn hover_origin_candidate(
     }
 }
 
+/// Topmost exposed floating border at a root point on the desktop. With no
+/// client surface owning the point there is nothing else to click, so the
+/// band itself is a candidate (the Rust border scan before the origin
+/// hysteresis). Global z-order is scanned top to bottom and the scan stops at
+/// the first visible surface, so a seam hidden under another window is never
+/// offered.
+fn hover_root_border_target(s: CoreState, root: Point) -> Option<HoverResizeHit> {
+    let z = hover_global_z_order(s.model)
+    let i = z.len()
+    while i > 0 {
+        i -= 1
+        let win = z.get(i) ?? 0u32
+        match resize_target_at(s, win, root) {
+            .Some(hit) => return Option<HoverResizeHit>.Some(hit),
+            .None => {}
+        }
+        match managed_client_of(s.model, win) {
+            .Some(c) => match Model.monitor_of_client(s.model, c.win) {
+                .Some(mon_id) => match monitor_by_id(s.model, mon_id) {
+                    .Some(mon) => {
+                        if Client.is_visible(c.clone(), Monitor.visible_tags(mon))
+                            && Rect.contains_point(client_total_rect(c), root) {
+                            return Option<HoverResizeHit>.None
+                        }
+                    }
+                    .None => {}
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    Option<HoverResizeHit>.None
+}
+
 /// One passive hover sample (Rust update_resize_offer_at). `hovered` is the
 /// managed window under the pointer as resolved by the backend hit test;
 /// `captured` is whether a pointer interaction already owns the pointer.
@@ -428,14 +465,26 @@ pub fn hover_offer_update(
     let offer: HoverOffer = .None
     let target: Option<u32> = .None
     let next_origin: Option<u32> = .None
-    match candidate {
-        .Some(win) => match resize_target_at(s, win, root) {
-            .Some(hit) => { offer = .Resize { win: hit.win, edges: hit.edges }; target = .Some(hit.win) }
-            .None => match pointer_tree_gap_resize_target(s, root) {
-                .Some((w, edges)) => { offer = .TreeResize { win: w, edges }; target = .Some(w) }
-                .None => { next_origin = hover_origin_candidate(s, hovered, origin, physical, root) }
-            },
+    let tracked: Option<HoverResizeHit> = match candidate {
+        .Some(win) => resize_target_at(s, win, root),
+        .None => Option<HoverResizeHit>.None,
+    }
+    // Desktop approach: nothing is under the pointer, so the exposed band may
+    // arm directly. Over any client surface the origin hysteresis below still
+    // applies (a seam under that surface must be earned from its interior).
+    let hit: Option<HoverResizeHit> = match tracked {
+        .Some(hit) => Option<HoverResizeHit>.Some(hit),
+        .None => if physical && hovered.is_none() {
+            hover_root_border_target(s, root)
+        } else {
+            Option<HoverResizeHit>.None
         },
+    }
+    match hit {
+        .Some(resized) => {
+            offer = .Resize { win: resized.win, edges: resized.edges }
+            target = .Some(resized.win)
+        }
         .None => match pointer_tree_gap_resize_target(s, root) {
             .Some((w, edges)) => { offer = .TreeResize { win: w, edges }; target = .Some(w) }
             .None => { next_origin = hover_origin_candidate(s, hovered, origin, physical, root) }
