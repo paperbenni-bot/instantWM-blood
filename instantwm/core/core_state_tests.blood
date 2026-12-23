@@ -10,6 +10,34 @@ fn cs_state() -> CoreState {
     CoreState.new(m, EffectiveConfig.defaults(.None, .None))
 }
 
+fn cs_add(mut s: CoreState, win: u32, tags: u32) -> bool {
+    let c = Client.new(win)
+    c.tags = tags
+    let mon = s.model.selected_mon
+    Model.add_client(mut s.model, mon, move c)
+}
+
+fn cs_select(mut s: CoreState, win: u32) {
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return }
+    mon.selected = Option<u32>.Some(win)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+}
+
+fn cs_client(s: CoreState, win: u32) -> Client {
+    match CoreState.client(s, win) { .Some(c) => c, .None => Client.new(win) }
+}
+
+fn cs_has_focus(fx: Vec<Effect>, win: u32) -> bool {
+    for e in fx.view_of() {
+        match e.clone() {
+            .FocusWin(w) => if w == win { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
 test "pending scratchpad hides queue once and cancel" {
     let s = cs_state()
     assert !CoreState.has_pending_scratchpad_hide(s.clone(), 7)
@@ -26,4 +54,135 @@ test "pending tmp rule store starts empty with ids at one" {
     let s = cs_state()
     assert s.pending_tmp_rules.is_empty()
     assert s.next_tmp_rule_id == 1
+}
+
+// ---------------------------------------------------------------------------
+// Deferred scratchpad hide completion (CoreState.take_finished_scratchpad_hides)
+// ---------------------------------------------------------------------------
+
+test "finished scratchpad hides wait for the animation queue" {
+    let s = cs_state()
+    assert cs_add(mut s, 7u32, tag_raw(tag_single(1)))
+    cs_select(mut s, 7u32)
+    assert cs_add(mut s, 8u32, tag_raw(tag_single(1)))
+    let content = CoreState.visible_content_rect(s)
+    let _ = promote_to_scratchpad(mut s.model, 8u32, "edge", Option<EdgeDirection>.Some(.Top), content)
+    let _ = hide_scratchpad_pending(mut s, 8u32)
+    // Still sliding: the window is in the animation queue, so nothing is due.
+    let active: Vec<u32> = [8u32]
+    let ready = CoreState.finished_scratchpad_hides(s.clone(), active)
+    assert ready.is_empty()
+    let (done, fx) = CoreState.take_finished_scratchpad_hides(mut s, ready)
+    assert done.is_empty()
+    assert fx.is_empty()
+    assert CoreState.has_pending_scratchpad_hide(s.clone(), 8u32)
+    // The queue drained: the hide completes.
+    let active2: Vec<u32> = []
+    let ready2 = CoreState.finished_scratchpad_hides(s.clone(), active2)
+    assert ready2.len() == 1u64
+    let (done2, fx2) = CoreState.take_finished_scratchpad_hides(mut s, ready2)
+    assert done2.len() == 1u64
+    assert !fx2.is_empty()
+    assert !CoreState.has_pending_scratchpad_hide(s.clone(), 8u32)
+    assert !Client.is_scratchpad_visible(cs_client(s, 8u32))
+}
+
+test "finished scratchpad hide restores the remembered focus" {
+    let s = cs_state()
+    assert cs_add(mut s, 7u32, tag_raw(tag_single(1)))
+    cs_select(mut s, 7u32)
+    assert cs_add(mut s, 8u32, tag_raw(tag_single(1)))
+    let content = CoreState.visible_content_rect(s)
+    let _ = promote_to_scratchpad(mut s.model, 8u32, "edge", Option<EdgeDirection>.Some(.Top), content)
+    let _ = hide_scratchpad(mut s.model, 8u32)
+    let _ = show_scratchpad(mut s.model, 8u32, content)
+    assert Model.scratchpad_restore_focus(s.model, 8u32) == Option<u32>.Some(7u32)
+    cs_select(mut s, 8u32)
+    let _ = hide_scratchpad_pending(mut s, 8u32)
+    let (done, fx) = CoreState.take_finished_scratchpad_hides(mut s, [8u32])
+    assert done.len() == 1u64
+    assert s.model.monitors[0].selected == Option<u32>.Some(7u32)
+    assert Model.scratchpad_restore_focus(s.model, 8u32).is_none()
+    assert cs_has_focus(fx, 7u32)
+}
+
+test "finished scratchpad hide falls back when the remembered window is gone" {
+    let s = cs_state()
+    assert cs_add(mut s, 7u32, tag_raw(tag_single(1)))
+    cs_select(mut s, 7u32)
+    assert cs_add(mut s, 10u32, tag_raw(tag_single(1)))
+    assert cs_add(mut s, 8u32, tag_raw(tag_single(1)))
+    let content = CoreState.visible_content_rect(s)
+    let _ = promote_to_scratchpad(mut s.model, 8u32, "edge", Option<EdgeDirection>.Some(.Top), content)
+    let _ = hide_scratchpad(mut s.model, 8u32)
+    let _ = show_scratchpad(mut s.model, 8u32, content)
+    cs_select(mut s, 8u32)
+    // The remembered window disappears while the slide-out plays.
+    let _ = Model.remove_client(mut s.model, 7u32)
+    let _ = hide_scratchpad_pending(mut s, 8u32)
+    let (done, _) = CoreState.take_finished_scratchpad_hides(mut s, [8u32])
+    assert done.len() == 1u64
+    // Fallback order: top of the stacking order below the pad.
+    assert s.model.monitors[0].selected == Option<u32>.Some(10u32)
+}
+
+test "finished scratchpad hides drop a removed pad and its pending record" {
+    let s = cs_state()
+    assert cs_add(mut s, 8u32, tag_raw(tag_single(1)))
+    let content = CoreState.visible_content_rect(s)
+    let _ = promote_to_scratchpad(mut s.model, 8u32, "edge", Option<EdgeDirection>.Some(.Top), content)
+    let _ = hide_scratchpad_pending(mut s, 8u32)
+    let _ = Model.remove_client(mut s.model, 8u32)
+    let (done, fx) = CoreState.take_finished_scratchpad_hides(mut s, [8u32])
+    assert done.is_empty()
+    assert fx.is_empty()
+    assert !CoreState.has_pending_scratchpad_hide(s, 8u32)
+}
+
+test "reversing a pending hide keeps the focus target and skips completion" {
+    let s = cs_state()
+    assert cs_add(mut s, 7u32, tag_raw(tag_single(1)))
+    cs_select(mut s, 7u32)
+    assert cs_add(mut s, 8u32, tag_raw(tag_single(1)))
+    let content = CoreState.visible_content_rect(s)
+    let _ = promote_to_scratchpad(mut s.model, 8u32, "edge", Option<EdgeDirection>.Some(.Left), content)
+    let _ = hide_scratchpad(mut s.model, 8u32)
+    let _ = show_scratchpad(mut s.model, 8u32, content)
+    let _ = hide_scratchpad_pending(mut s, 8u32)
+    let _ = show_scratchpad_reversing(mut s, 8u32, content)
+    assert !CoreState.has_pending_scratchpad_hide(s.clone(), 8u32)
+    let (done, fx) = CoreState.take_finished_scratchpad_hides(mut s, [8u32])
+    assert done.is_empty()
+    assert fx.is_empty()
+    assert Model.scratchpad_restore_focus(s.model, 8u32) == Option<u32>.Some(7u32)
+    assert Client.is_scratchpad_visible(cs_client(s, 8u32))
+}
+
+test "a direct show during a slide-out reverses the deferred hide" {
+    let s = cs_state()
+    assert cs_add(mut s, 7u32, tag_raw(tag_single(1)))
+    cs_select(mut s, 7u32)
+    assert cs_add(mut s, 8u32, tag_raw(tag_single(1)))
+    let content = CoreState.visible_content_rect(s)
+    let _ = promote_to_scratchpad(mut s.model, 8u32, "edge", Option<EdgeDirection>.Some(.Top), content)
+    let _ = hide_scratchpad(mut s.model, 8u32)
+    let _ = show_scratchpad(mut s.model, 8u32, content)
+    let _ = hide_scratchpad_pending(mut s, 8u32)
+    // A plain show (not show_scratchpad_reversing) still reverses the slide:
+    // the marker clears while the pending record waits for the runtime.
+    let _ = show_scratchpad(mut s.model, 8u32, content)
+    assert CoreState.has_pending_scratchpad_hide(s.clone(), 8u32)
+    let (done, fx) = CoreState.take_finished_scratchpad_hides(mut s, [8u32])
+    assert done.is_empty()
+    assert fx.is_empty()
+    assert !CoreState.has_pending_scratchpad_hide(s.clone(), 8u32)
+    assert Client.is_scratchpad_visible(cs_client(s, 8u32))
+    assert Model.scratchpad_restore_focus(s.model, 8u32) == Option<u32>.Some(7u32)
+}
+
+test "finished hides ignore unknown pending windows" {
+    let s = cs_state()
+    let (done, fx) = CoreState.take_finished_scratchpad_hides(mut s, [99u32])
+    assert done.is_empty()
+    assert fx.is_empty()
 }

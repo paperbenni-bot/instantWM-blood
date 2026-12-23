@@ -197,6 +197,9 @@ pub struct ScratchpadData {
     pub direction: Option<EdgeDirection>,
     pub restore: ScratchpadSnapshot,
     pub restore_focus: Option<u32>,
+    /// A slide-out is playing: the logical hide waits for the animation
+    /// completion. A show reverses the transition by clearing it.
+    pub slide_out: bool = false,
 }
 
 // ---------------------------------------------------------------------------
@@ -269,6 +272,86 @@ pub fn Client.scratchpad_name(c: Client) -> Option<str> {
     match c.scratchpad {
         .Some(sp) => .Some(sp.name.clone()),
         .None => Option<str>.None,
+    }
+}
+
+/// The window a shown scratchpad will hand focus back to, if any.
+pub fn Client.scratchpad_restore_focus(c: Client) -> Option<u32> {
+    match c.scratchpad {
+        .Some(sp) => sp.restore_focus,
+        .None => Option<u32>.None,
+    }
+}
+
+/// Record the window a shown scratchpad should hand focus back to. Showing a
+/// scratchpad again replaces the target; reversing a slide-out must not call
+/// this (the pending hide still owns the original target).
+pub fn Client.remember_scratchpad_focus(mut c: Client, target: Option<u32>) {
+    match c.scratchpad.clone() {
+        .Some(sp0) => {
+            let sp = sp0
+            sp.restore_focus = target
+            c.scratchpad = Option<ScratchpadData>.Some(sp)
+        }
+        .None => {}
+    }
+}
+
+/// Consume the one-shot restore target (Rust `take_restore_focus`): the first
+/// hide wins, every later read sees None.
+pub fn Client.take_scratchpad_restore_focus(mut c: Client) -> Option<u32> {
+    match c.scratchpad.clone() {
+        .Some(sp0) => {
+            let sp = sp0
+            let taken = sp.restore_focus
+            sp.restore_focus = Option<u32>.None
+            c.scratchpad = Option<ScratchpadData>.Some(sp)
+            taken
+        }
+        .None => Option<u32>.None,
+    }
+}
+
+/// Whether the pad's slide-out is still playing (the deferred hide marker).
+pub fn Client.scratchpad_sliding_out(c: Client) -> bool {
+    match c.scratchpad {
+        .Some(sp) => sp.slide_out,
+        .None => false,
+    }
+}
+
+/// Mark the start/end of a slide-out. A show clears it so a later animation
+/// completion cannot conceal the re-shown pad.
+pub fn Client.set_scratchpad_sliding_out(mut c: Client, sliding: bool) {
+    match c.scratchpad.clone() {
+        .Some(sp0) => {
+            let sp = sp0
+            sp.slide_out = sliding
+            c.scratchpad = Option<ScratchpadData>.Some(sp)
+        }
+        .None => {}
+    }
+}
+
+/// Set an edge direction on a scratchpad client. Ordinary windows are left
+/// completely untouched (Rust `set_scratchpad_direction` entry guard).
+/// Vertical edges size the height, horizontal edges the width, from the
+/// monitor's work area. Returns whether the client is a scratchpad.
+pub fn Client.set_scratchpad_direction(mut c: Client, dir: EdgeDirection, work: Rect) -> bool {
+    match c.scratchpad.clone() {
+        .Some(sp0) => {
+            let sp = sp0
+            sp.direction = Option<EdgeDirection>.Some(dir)
+            c.scratchpad = Option<ScratchpadData>.Some(sp)
+            c.border_width = 0
+            c.is_locked = true
+            match dir {
+                .Top | .Bottom => { c.geo.h = work.h / 3 }
+                .Left | .Right => { c.geo.w = work.w / 3 }
+            }
+            true
+        }
+        .None => false,
     }
 }
 
@@ -740,6 +823,61 @@ pub fn Model.scratchpad_find(m: Model, name: str) -> Option<u32> {
         }
     }
     .None
+}
+
+/// Every scratchpad owned by the model in monitor/stack order.
+pub fn Model.scratchpad_windows(m: Model, visible: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for mon in m.monitors.view_of() {
+        for c in mon.clients.view_of() {
+            if Client.is_scratchpad(c.clone()) && Client.is_scratchpad_visible(c.clone()) == visible {
+                out.push(c.win)
+            }
+        }
+    }
+    out
+}
+
+/// The managed client behind `win`, if it is a scratchpad.
+pub fn Model.scratchpad_client(m: Model, win: u32) -> Option<Client> {
+    let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return Option<Client>.None }
+    match m.monitors.get_cloned(mi) {
+        .Some(mon) => match mon.clients.get_cloned(ci) {
+            .Some(c) => if Client.is_scratchpad(c.clone()) { Option<Client>.Some(c) } else { Option<Client>.None },
+            .None => Option<Client>.None,
+        },
+        .None => Option<Client>.None,
+    }
+}
+
+pub fn Model.scratchpad_restore_focus(m: Model, win: u32) -> Option<u32> {
+    match Model.scratchpad_client(m, win) {
+        .Some(c) => Client.scratchpad_restore_focus(c),
+        .None => Option<u32>.None,
+    }
+}
+
+/// Record a scratchpad's one-shot focus restore target in place.
+pub fn Model.scratchpad_remember_focus(mut m: Model, win: u32, target: Option<u32>) {
+    let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return }
+    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return }
+    if !Client.is_scratchpad(c.clone()) { return }
+    Client.remember_scratchpad_focus(mut c, target)
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+}
+
+/// Consume a scratchpad's one-shot focus restore target in place.
+pub fn Model.take_scratchpad_restore_focus(mut m: Model, win: u32) -> Option<u32> {
+    let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return Option<u32>.None }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return Option<u32>.None }
+    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return Option<u32>.None }
+    if !Client.is_scratchpad(c.clone()) { return Option<u32>.None }
+    let taken = Client.take_scratchpad_restore_focus(mut c)
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    taken
 }
 
 fn take_client_at(move clients: Vec<Client>, idx: u64) -> (Vec<Client>, Client) {
