@@ -1,0 +1,244 @@
+namespace instantwm
+
+// Property tests for the bar paint protocol (ui/paint.blood + ui/bar.blood)
+// with pkg/verify. Generators build real `BarInputs` and run the real snapshot
+// and paint pipeline; invariants are the geometry contracts the backends rely
+// on, and verify shrinks any failure to a minimal tape.
+//
+// Two regressions live here as plain tests so they also run on the VM engine:
+// the text baseline formula (the "cell top treated as baseline" bug) and the
+// primitive filters.
+
+// ---------------------------------------------------------------------------
+// Text baseline
+// ---------------------------------------------------------------------------
+
+// Bug history: paint items used to carry only y, and hosts drew glyphs from
+// that y as a baseline. For a bar cell y=0 that put nearly the whole line above
+// the bar. The protocol now says h > 0 means "y is the cell top" and the
+// baseline is y + (h - font_height)/2 + ascent.
+test "text baseline centers in the cell above and below the font" {
+    // h > font: centered
+    assert text_baseline(0, 33, 15, 12) == 21
+    assert text_baseline(0, 34, 15, 12) == 21
+    // h == font: the offset is exactly zero
+    assert text_baseline(0, 15, 15, 12) == 12
+    // h < font: no negative offset, the line stays anchored to the cell top
+    assert text_baseline(0, 10, 15, 12) == 12
+    assert text_baseline(0, 1, 15, 12) == 12
+    // h <= 0: y already is a baseline (menu rows)
+    assert text_baseline(40, 0, 15, 12) == 40
+    assert text_baseline(40, -3, 15, 12) == 40
+    // the cell origin is preserved
+    assert text_baseline(5, 33, 15, 12) == 26
+}
+
+fn text_baseline_formula_holds() -> bool {
+    let heights: Vec<i32> = [-3i32, -1i32, 0i32, 1i32, 5i32, 10i32, 14i32, 15i32, 16i32, 20i32, 33i32, 34i32, 47i32, 64i32]
+    let font_heights: Vec<i32> = [0i32, 1i32, 7i32, 13i32, 15i32, 20i32, 29i32]
+    let origins: Vec<i32> = [-5i32, 0i32, 17i32]
+    let ascents: Vec<i32> = [0i32, 1i32, 6i32, 11i32, 12i32, 14i32, 20i32]
+    for y in origins.view_of() {
+        for h in heights.view_of() {
+            for fh in font_heights.view_of() {
+                for asc in ascents.view_of() {
+                    let got = text_baseline(y.clone(), h.clone(), fh.clone(), asc.clone())
+                    if h.clone() <= 0 {
+                        // baseline mode ignores the font metrics
+                        if got != y.clone() { return false }
+                    } else {
+                        let off = if h.clone() > fh.clone() { (h.clone() - fh.clone()) / 2 } else { 0 }
+                        if got != y.clone() + off + asc.clone() { return false }
+                        // when the line fits, it is fully inside the cell
+                        if h.clone() >= fh.clone() {
+                            let top = got - asc.clone()
+                            if top < y.clone() { return false }
+                            if top + fh.clone() > y.clone() + h.clone() { return false }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+test "text baseline formula holds for every cell height" {
+    assert text_baseline_formula_holds()
+}
+
+// ---------------------------------------------------------------------------
+// Paint primitives
+// ---------------------------------------------------------------------------
+
+test "paint primitives reject non-positive sizes" {
+    let list = PaintList.new(100i32, 20i32)
+    let color = PaintColor { r: 1u8, g: 2u8, b: 3u8, a: 255u8 }
+    list.rect(0i32, 0i32, 0i32, 10i32, color.clone())
+    list.rect(0i32, 0i32, 10i32, -1i32, color.clone())
+    list.blit(0i32, 0i32, 0i32, 5i32, [])
+    list.blit(0i32, 0i32, 5i32, 0i32, [])
+    list.text(0i32, 0i32, 10i32, "", color.clone(), Option<PaintColor>.None, .Text, 10i32)
+    assert list.items.is_empty()
+    list.rect(1i32, 2i32, 3i32, 4i32, color.clone())
+    list.blit(1i32, 2i32, 3i32, 4i32, [])
+    list.text(1i32, 2i32, 3i32, "x", color.clone(), Option<PaintColor>.None, .Text, 3i32)
+    assert list.items.len() == 3u64
+}
+
+// ---------------------------------------------------------------------------
+// Random bar snapshots
+// ---------------------------------------------------------------------------
+
+fn vp_text(mut t: std.Tape, max_len: u64) -> str {
+    let n = t.pick(max_len + 1u64)
+    let s = ""
+    let i: u64 = 0
+    while i < n {
+        s.push(match t.pick(4u64) {
+            0u64 => "a",
+            1u64 => "b",
+            2u64 => " ",
+            _ => "M",
+        })
+        i += 1
+    }
+    s
+}
+
+fn vp_mask(mut t: std.Tape, bits: u32) -> u32 {
+    tag_raw(tag_from_bits(t.draw<u32>()) & tag_all(bits))
+}
+
+fn vp_gesture(mut t: std.Tape) -> BarGesture {
+    match t.pick(6u64) {
+        0u64 => BarGesture.None,
+        1u64 => BarGesture.WinTitle(1u32 + t.pick(4u64).to_u32()),
+        2u64 => BarGesture.Tag(t.pick(12u64)),
+        3u64 => BarGesture.CloseButton,
+        4u64 => BarGesture.StatusBlock(t.pick(4u64)),
+        _ => BarGesture.StartMenu,
+    }
+}
+
+fn vp_blocks(mut t: std.Tape, max_blocks: u64) -> Vec<I3Block> {
+    let out: Vec<I3Block> = []
+    let n = t.pick(max_blocks + 1u64)
+    let i: u64 = 0
+    while i < n {
+        let b = I3Block.default()
+        b.full_text = vp_text(mut t, 8u64)
+        b.align = match t.pick(3u64) {
+            0u64 => I3Align.Left,
+            1u64 => I3Align.Center,
+            _ => I3Align.Right,
+        }
+        b.separator = t.pick(2u64) == 1u64
+        b.separator_block_width = t.pick(13u64).to_i32()
+        b.border_widths = Insets {
+            top: t.pick(3u64).to_i32(),
+            right: t.pick(3u64).to_i32(),
+            bottom: t.pick(3u64).to_i32(),
+            left: t.pick(3u64).to_i32(),
+        }
+        if t.pick(2u64) == 1u64 {
+            b.min_width = Option<I3MinWidth>.Some(I3MinWidth.Pixels(t.pick(60u64).to_i32()))
+        }
+        b.urgent = t.pick(2u64) == 1u64
+        out.push(move b)
+        i += 1
+    }
+    out
+}
+
+/// A random bar: 1600 px wide (room for 12 tags, 4 titles and 4 status blocks),
+/// 28..64 px tall (the close button hover offset needs h >= 28; production is
+/// 33). Only geometry-relevant fields vary; colours do not affect layout.
+fn vp_inputs(mut t: std.Tape) -> BarInputs {
+    let bar_h = t.uint_span(28u64, 64u64).to_i32()
+    let inputs = BarInputs.new(1u64, Rect { x: 0i32, y: 0i32, w: 1600i32, h: bar_h })
+    inputs.startmenu_size = t.uint_span(0u64, 40u64).to_i32()
+    inputs.horizontal_padding = t.uint_span(0u64, 30u64).to_i32()
+    inputs.layout_symbol = vp_text(mut t, 4u64)
+    inputs.show_icons = t.pick(2u64) == 1u64
+    inputs.tag_slots = t.pick(12u64).to_u32()
+    let tag_count = t.pick(12u64) + 1u64
+    let i: u64 = 0
+    while i < tag_count {
+        inputs.tags.push(Tag { name: vp_text(mut t, 2u64), icon: "" })
+        i += 1
+    }
+    inputs.selected_tags = vp_mask(mut t, 12u32)
+    inputs.occupied_tags = vp_mask(mut t, 12u32)
+    inputs.urgent_tags = vp_mask(mut t, 12u32)
+    inputs.focus_client_tags = if t.pick(2u64) == 1u64 {
+        Option<u32>.Some(vp_mask(mut t, 12u32))
+    } else {
+        Option<u32>.None
+    }
+    inputs.gesture = vp_gesture(mut t)
+    inputs.drag_active = t.pick(2u64) == 1u64
+    inputs.selected_win = if t.pick(2u64) == 1u64 {
+        Option<u32>.Some(1u32 + t.pick(5u64).to_u32())
+    } else {
+        Option<u32>.None
+    }
+    let n_titles = t.pick(5u64)
+    let j: u64 = 0
+    while j < n_titles {
+        let ti = BarTitleInput.new(1u32 + j.to_u32(), vp_text(mut t, 6u64))
+        ti.is_selected = t.pick(2u64) == 1u64
+        ti.is_urgent = t.pick(2u64) == 1u64
+        ti.is_sticky = t.pick(2u64) == 1u64
+        ti.is_minimized = t.pick(2u64) == 1u64
+        ti.is_edge_scratchpad = t.pick(2u64) == 1u64
+        ti.is_locked = t.pick(2u64) == 1u64
+        ti.is_fullscreen = t.pick(2u64) == 1u64
+        ti.is_fake_armed = t.pick(2u64) == 1u64
+        ti.is_fake_fullscreen = t.pick(2u64) == 1u64
+        inputs.titles.push(move ti)
+        j += 1
+    }
+    inputs.status = if t.pick(2u64) == 1u64 {
+        Option<StatusContent>.Some(StatusContent {
+            blocks: vp_blocks(mut t, 4u64),
+            click_events: t.pick(2u64) == 1u64,
+        })
+    } else {
+        Option<StatusContent>.None
+    }
+    inputs
+}
+
+fn vp_within(r: Rect, bar: Rect) -> bool {
+    r.x >= bar.x && r.y >= bar.y && Rect.right(r) <= Rect.right(bar) && Rect.bottom(r) <= Rect.bottom(bar)
+}
+
+/// The protocol contract: text cells fit vertically (the top-vs-baseline bug
+/// class), and every painted primitive lies inside the bar. paint_snapshot
+/// emits no Blit today (the tray strip is drawn by the host), but the check
+/// covers it so a future tray paint is held to the same rule.
+fn vp_paint_within(list: PaintList, bar: Rect) -> bool {
+    if list.width != bar.w || list.height != bar.h { return false }
+    for item in list.items.view_of() {
+        match item.clone() {
+            .Text { x, y, h, .. } => {
+                if h > 0 && (y < 0 || y + h > bar.h) { return false }
+                if x < bar.x || x > Rect.right(bar) { return false }
+            }
+            .Rect { x, y, w, h, .. } => if !vp_within(Rect { x, y, w, h }, bar) { return false },
+            .Blit { x, y, w, h, .. } => if !vp_within(Rect { x, y, w, h }, bar) { return false },
+        }
+    }
+    true
+}
+
+test "bar paint stays inside the bar rect" {
+    verify.property(seed: 17u64, trials: 200u64) { mut t =>
+        let inputs = vp_inputs(mut t)
+        let snap = build_bar_snapshot(inputs)
+        let bar = snap.rect
+        let list = paint_snapshot(snap, Widths.new())
+        vp_paint_within(list, bar)
+    }
+}

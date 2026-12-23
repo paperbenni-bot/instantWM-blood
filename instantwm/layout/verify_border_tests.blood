@@ -1,0 +1,188 @@
+namespace instantwm
+
+// Property tests for the border pipeline: the arrange border rule
+// (layout/arrange.blood `effective_border`) and the desired-width table the
+// X11 backend keeps (backend/x11_backend.blood `BorderState`).
+//
+// Bug history this pins down:
+// - 4d50f04: Configure used the server's original border width (usually 0),
+//   so the tracked desired width must be what Configure reads.
+// - d2efc22: a fresh client's server border has the client's own colour, so
+//   SetBorder (width + theme pixel) must be asserted for EVERY client, not
+//   only the ones whose width changed.
+//
+// The generator builds real `Client` values and runs the real arrange
+// pipeline; the property then applies the plan to `BorderState` exactly like
+// the backend's SetBorder effect does and checks Configure's lookup.
+
+fn vb_monitor(tag_count: u32) -> Monitor {
+    let tags: Vec<Tag> = []
+    let i: u32 = 0
+    while i < tag_count {
+        tags.push(Tag { name: "${i + 1}", icon: "" })
+        i += 1
+    }
+    Monitor.new(1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 1600i32, h: 900i32 }, tags)
+}
+
+fn vb_mask(mut t: std.Tape, tag_count: u32) -> u32 {
+    tag_raw(tag_from_bits(t.draw<u32>()) & tag_all(tag_count))
+}
+
+fn vb_nonzero_mask(mut t: std.Tape, tag_count: u32) -> u32 {
+    let m = vb_mask(mut t, tag_count)
+    if m == 0u32 { tag_raw(tag_single(1)) } else { m }
+}
+
+/// A client with independently random decoration flags, mode axes and tags.
+fn vb_client(mut t: std.Tape, win: u32, tag_count: u32) -> Client {
+    let c = Client.new(win)
+    c.tags = if t.pick(8u64) == 0u64 { 0u32 } else { vb_nonzero_mask(mut t, tag_count) }
+    c.is_sticky = t.pick(2u64) == 1u64
+    c.is_hidden = t.pick(4u64) == 0u64
+    c.is_borderless = t.pick(2u64) == 1u64
+    c.client_side_decorations = t.pick(2u64) == 1u64
+    c.old_border_width = match t.pick(4u64) {
+        0u64 => 0i32,
+        1u64 => 1i32,
+        2u64 => 3i32,
+        _ => 5i32,
+    }
+    c.border_width = c.old_border_width
+    c.mode = ClientMode {
+        placement: if t.pick(2u64) == 1u64 { Placement.Tiling } else { Placement.Floating },
+        presentation: match t.pick(5u64) {
+            0u64 => Presentation.Normal,
+            1u64 => Presentation.Maximized,
+            2u64 => Presentation.FakeArmed { restore: BaseMode.Normal },
+            3u64 => Presentation.FakeActive { restore: BaseMode.Normal },
+            _ => Presentation.RealFullscreen { restore: BaseMode.Normal },
+        },
+    }
+    c
+}
+
+test "arrange borders match what Configure reads" {
+    verify.property(seed: 23u64, trials: 200u64) { mut t =>
+        let tag_count = (t.pick(8u64) + 1u64).to_u32()
+        let m = Model.new()
+        let mon = vb_monitor(tag_count)
+        let view = vb_nonzero_mask(mut t, tag_count)
+        mon.tag_set = [view, view]
+        mon.sel_tags = false
+        m.monitors.push(mon)
+        m.selected_mon = 1u64
+        m.next_mon_id = 2u64
+
+        let n = t.pick(8u64) + 1u64
+        let originals: Vec<Client> = []
+        let i: u64 = 0
+        while i < n {
+            let c = vb_client(mut t, 10u32 + i.to_u32(), tag_count)
+            originals.push(c.clone())
+            let _ = m.add_client(1u64, move c)
+            i += 1
+        }
+        let default_border = match t.pick(5u64) {
+            0u64 => 0i32,
+            1u64 => 1i32,
+            2u64 => 2i32,
+            3u64 => 3i32,
+            _ => 5i32,
+        }
+        let presentation = match t.pick(3u64) {
+            0u64 => PresentationMode.Tiled,
+            1u64 => PresentationMode.Floating,
+            _ => PresentationMode.Maximized,
+        }
+        let pt = PerTagState.new()
+        pt.presentation = presentation
+        m.monitors[0].per_tag.insert(view, pt)
+
+        // The count the arrange border rule uses (tiling tree members on the
+        // viewed tags), computed from the same clients arrange sees.
+        let tiled_count: u32 = 0
+        for c in originals.view_of() {
+            if Client.is_tiling_tree_member(c.clone(), view) { tiled_count += 1 }
+        }
+
+        let plan = arrange_monitor(mut m, 1u64, GapConfig.default(), default_border, false)
+
+        // Every client is asserted exactly once: width and colour.
+        if plan.borders.len() != originals.len() { return false }
+        let state = BorderState.empty()
+        for c in originals.view_of() {
+            let want = effective_border(c.clone(), default_border, tiled_count, presentation)
+            let seen: u64 = 0
+            for (win, b) in plan.borders.view_of() {
+                if win.clone() == c.win {
+                    seen += 1
+                    state = BorderState.set(mut state, win.clone(), b.clone())
+                }
+            }
+            if seen != 1u64 { return false }
+            // Configure's lookup: a known window always resolves, including a
+            // legitimate width of 0, so it never falls back to BORDER_PX.
+            if BorderState.get(state, c.win).is_none() { return false }
+            if (BorderState.get(state, c.win) ?? BORDER_PX) != want { return false }
+        }
+        // The model stores exactly the width the backend tracks.
+        for c in m.monitors[0].clients.view_of() {
+            match BorderState.get(state, c.win) {
+                .Some(v) => if v != c.border_width { return false },
+                .None => return false,
+            }
+        }
+        // Re-applying the same plan is idempotent (an extra arrange must not
+        // drift the table).
+        let again = state
+        for (win, b) in plan.borders.view_of() {
+            again = BorderState.set(mut again, win.clone(), b.clone())
+        }
+        for c in originals.view_of() {
+            if BorderState.get(again, c.win) != BorderState.get(state, c.win) { return false }
+        }
+        true
+    }
+}
+
+test "border state tracks every window and keeps zero as a value" {
+    let state = BorderState.empty()
+    assert BorderState.get(state, 10u32).is_none()
+    let wins: Vec<u32> = [1u32, 2u32, 4294967295u32, 10u32]
+    let k: i32 = 1
+    for w in wins.view_of() {
+        state = BorderState.set(mut state, w.clone(), k)
+        k += 1
+    }
+    // width 0 is stored, not a miss: Configure must not resurrect BORDER_PX.
+    state = BorderState.set(mut state, 10u32, 0i32)
+    assert BorderState.get(state, 10u32) == Option<i32>.Some(0i32)
+    // overwriting an existing entry does not grow the table
+    state = BorderState.set(mut state, 2u32, 7i32)
+    assert BorderState.get(state, 2u32) == Option<i32>.Some(7i32)
+    assert state.count == wins.len()
+    // the max window id round-trips through the packed entry
+    assert BorderState.get(state, 4294967295u32) == Option<i32>.Some(3i32)
+    // unknown window: Configure's only fallback
+    assert BorderState.get(state, 99u32).is_none()
+}
+
+test "border state saturates at its fixed capacity" {
+    let state = BorderState.empty()
+    let i: u32 = 1
+    while i <= 513u32 {
+        state = BorderState.set(mut state, i, 2i32)
+        i += 1
+    }
+    assert state.count == 512u64
+    assert BorderState.get(state, 512u32) == Option<i32>.Some(2i32)
+    // the 513th set is dropped rather than corrupting an entry
+    assert BorderState.get(state, 513u32).is_none()
+}
+
+// Regression: the theme border pixel is what SetBorder paints; a zero pixel
+// would make every border invisible again.
+test "border colour is the theme accent" {
+    assert BORDER_PIXEL == 0x89B4FAu32
+}

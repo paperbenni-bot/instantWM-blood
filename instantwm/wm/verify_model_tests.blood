@@ -1,0 +1,645 @@
+namespace instantwm
+
+// Exhaustive model checking for the tag-view core (wm/tags.blood) with
+// pkg/verify. The abstract state is a projection of a real `Model`/`Monitor`
+// (two tag-set slots + the selection flag, prev_tag history, two ordinary
+// clients and one scratchpad client); every transition rebuilds that model,
+// calls the real WM function, and projects the result back. The BFS therefore
+// checks the actual port code, not a re-implementation.
+//
+// The state space is deliberately tiny: 3 tags, client tag masks {1,2} from
+// the set/toggle actions (shifts may produce tag 3/4), and a fixed action
+// alphabet. Each invariant below is a bug class the port has hit before.
+
+// ---------------------------------------------------------------------------
+// Abstract state
+// ---------------------------------------------------------------------------
+
+/// Projection of one monitor's tag state. `ever` is the union of every view
+/// mask selected so far; it exists only to state the "prev_tag was selected
+/// before" invariant. 0 means None for `prev`.
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub struct TagViewState {
+    pub tag_set0: u32,
+    pub tag_set1: u32,
+    pub sel: bool,
+    pub prev: u32,
+    pub ever: u32,
+    pub c0: u32,
+    pub c0_sticky: bool,
+    pub c1: u32,
+    pub c1_sticky: bool,
+    pub scratch: u32,
+}
+
+/// One abstract transition: every variant maps to one real tags.blood call.
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub enum TagViewAct {
+    View(u32),
+    ToggleView(u32),
+    Scroll(i8),
+    ShiftView(bool),
+    SetClientTag(u8, u32),
+    ShiftClientTag(u8, bool),
+    ToggleSticky(u8),
+    ScratchpadShow,
+    ScratchpadHide,
+}
+
+/// No configuration: the three tags and two clients are fixed.
+@derive(std.Copy)
+pub struct TagViewModel {}
+
+pub const TV_TAGS: u32 = 3u32
+pub const TV_SCRATCH_WIN: u32 = 99u32
+pub const TV_CONTENT: Rect = Rect { x: 0, y: 33, w: 1280, h: 767 }
+
+fn tv_win(idx: u8) -> u32 { 10u32 + idx.to_u32() }
+
+fn tv_selected(s: TagViewState) -> u32 {
+    if s.sel { s.tag_set1 } else { s.tag_set0 }
+}
+
+// ---------------------------------------------------------------------------
+// State <-> real model
+// ---------------------------------------------------------------------------
+
+fn tv_monitor(s: TagViewState) -> Monitor {
+    let tags: Vec<Tag> = [
+        Tag { name: "1", icon: "" },
+        Tag { name: "2", icon: "" },
+        Tag { name: "3", icon: "" },
+    ]
+    let mon = Monitor.new(1u64, 0i32, "DP-1", Rect { x: 0, y: 0, w: 1280, h: 800 }, tags)
+    mon.tag_set = [s.tag_set0, s.tag_set1]
+    mon.sel_tags = s.sel
+    mon.prev_tag = if s.prev == 0u32 { Option<u32>.None } else { Option<u32>.Some(s.prev) }
+    mon
+}
+
+/// Rebuild the real model the abstract state stands for. Clients are added in
+/// win order so the stack is deterministic ([99, 11, 10] after adoption).
+fn tv_model(s: TagViewState) -> Model {
+    let m = Model.new()
+    m.monitors.push(tv_monitor(s))
+    m.selected_mon = 1u64
+    m.next_mon_id = 2u64
+    let c0 = Client.new(tv_win(0u8))
+    c0.tags = s.c0
+    c0.is_sticky = s.c0_sticky
+    let c1 = Client.new(tv_win(1u8))
+    c1.tags = s.c1
+    c1.is_sticky = s.c1_sticky
+    let _ = m.add_client(1u64, move c0)
+    let _ = m.add_client(1u64, move c1)
+    let sc = Client.new(TV_SCRATCH_WIN)
+    let _ = m.add_client(1u64, move sc)
+    // promote uses the real scratchpad lifecycle, then hide when the abstract
+    // state says the scratchpad is not shown (tags 0 vs SCRATCHPAD_MASK).
+    let _ = promote_to_scratchpad(mut m, TV_SCRATCH_WIN, "term", Option<EdgeDirection>.None, TV_CONTENT)
+    if s.scratch == 0u32 {
+        let _ = hide_scratchpad(mut m, TV_SCRATCH_WIN)
+    } else {
+        let _ = show_scratchpad(mut m, TV_SCRATCH_WIN, TV_CONTENT)
+    }
+    m
+}
+
+/// Project the real model back onto the abstract state (canonical: only the
+/// fields the invariants talk about survive, so equivalent models merge).
+fn tv_project(m: Model) -> TagViewState {
+    let mon = m.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0, y: 0, w: 1, h: 1 }, [])
+    let out = TagViewState {
+        tag_set0: mon.tag_set[0],
+        tag_set1: mon.tag_set[1],
+        sel: mon.sel_tags,
+        prev: match mon.prev_tag { .Some(p) => p, .None => 0u32 },
+        ever: 0u32,
+        c0: tag_empty(),
+        c0_sticky: false,
+        c1: tag_empty(),
+        c1_sticky: false,
+        scratch: tag_empty(),
+    }
+    for c in mon.clients.view_of() {
+        if c.win == tv_win(0u8) { out.c0 = c.tags; out.c0_sticky = c.is_sticky }
+        else if c.win == tv_win(1u8) { out.c1 = c.tags; out.c1_sticky = c.is_sticky }
+        else if c.win == TV_SCRATCH_WIN { out.scratch = c.tags }
+    }
+    out
+}
+
+/// Run one abstract action on the real model. Returns whether the WM accepted
+/// it (a rejected action is no transition, exactly as in the WM).
+fn tv_apply(mut m: Model, a: TagViewAct) -> bool {
+    match a {
+        .View(mask) => view_tags(mut m, 1u64, mask, TV_TAGS),
+        .ToggleView(mask) => toggle_view_tags(mut m, 1u64, mask, TV_TAGS),
+        .Scroll(delta) => scroll_view(mut m, 1u64, delta.to_i64(), TV_TAGS),
+        .ShiftView(right) => shift_view(mut m, 1u64, right, TV_TAGS),
+        .SetClientTag(idx, mask) => set_client_tags(mut m, tv_win(idx), mask, TV_TAGS),
+        .ShiftClientTag(idx, right) => shift_client_tag(mut m, tv_win(idx), right),
+        .ToggleSticky(idx) => toggle_sticky(mut m, tv_win(idx)),
+        .ScratchpadShow => {
+            let fx = show_scratchpad(mut m, TV_SCRATCH_WIN, TV_CONTENT)
+            !fx.is_empty()
+        }
+        .ScratchpadHide => {
+            let fx = hide_scratchpad(mut m, TV_SCRATCH_WIN)
+            !fx.is_empty()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+impl verify.Model<TagViewState, TagViewAct> for TagViewModel {
+    fn init(_m: Self, mut out: Vec<TagViewState>) {
+        out.push(TagViewState {
+            tag_set0: tag_single(1),
+            tag_set1: tag_single(1),
+            sel: false,
+            prev: 0u32,
+            ever: tag_single(1),
+            c0: tag_single(1),
+            c0_sticky: false,
+            c1: tag_single(2),
+            c1_sticky: false,
+            scratch: 0u32,
+        })
+    }
+
+    fn actions(_m: Self, _s: TagViewState, mut out: Vec<TagViewAct>) {
+        for mask in [tag_single(1), tag_single(2), tag_single(3)] {
+            out.push(TagViewAct.View(mask))
+            out.push(TagViewAct.ToggleView(mask))
+        }
+        // Out-of-range inputs must be masked back into the tag count (the
+        // within-tag-count invariant): the scratchpad bit and a tag past it.
+        out.push(TagViewAct.View(SCRATCHPAD_MASK | tag_single(2)))
+        out.push(TagViewAct.ToggleView(SCRATCHPAD_MASK | tag_single(1)))
+        out.push(TagViewAct.View(tag_single(5)))
+        out.push(TagViewAct.Scroll(1i8))
+        out.push(TagViewAct.Scroll(-1i8))
+        out.push(TagViewAct.ShiftView(true))
+        out.push(TagViewAct.ShiftView(false))
+        for idx in 0u8..2u8 {
+            out.push(TagViewAct.SetClientTag(idx, tag_single(1)))
+            out.push(TagViewAct.SetClientTag(idx, tag_single(2)))
+            out.push(TagViewAct.SetClientTag(idx, SCRATCHPAD_MASK | tag_single(1)))
+            out.push(TagViewAct.ShiftClientTag(idx, true))
+            out.push(TagViewAct.ShiftClientTag(idx, false))
+            out.push(TagViewAct.ToggleSticky(idx))
+        }
+        out.push(TagViewAct.ScratchpadShow)
+        out.push(TagViewAct.ScratchpadHide)
+    }
+
+    fn step(_m: Self, s: TagViewState, a: TagViewAct) -> Option<TagViewState> {
+        let model = tv_model(s)
+        if !tv_apply(mut model, a) { return Option<TagViewState>.None }
+        let after = tv_project(model)
+        Option<TagViewState>.Some(TagViewState {
+            ever: s.ever | tv_selected(after),
+            ..after
+        })
+    }
+
+    fn check(_m: Self, s: TagViewState, mut broken: Vec<verify.FailureId>) {
+        let valid = tag_all(TV_TAGS)
+        // A view is a set of tags; an empty one would show every client as
+        // invisible and leave the WM with nothing to focus (view/toggle reject
+        // empty masks - this is the "never empty" contract).
+        if tv_selected(s) == 0u32 {
+            broken.push(verify.FailureId.invariant("view", verify.FailureKind.Custom("never-empty")))
+        }
+        // Masks outside the configured tag count must never be stored:
+        // tag indices drive bar cells and per-tag layout maps.
+        if (s.tag_set0 & (4294967295u32 ^ valid)) != 0u32
+            || (s.tag_set1 & (4294967295u32 ^ valid)) != 0u32
+        {
+            broken.push(verify.FailureId.invariant("view", verify.FailureKind.Custom("within-tag-count")))
+        }
+        // prev_tag feeds "last view". It stores a 1-based tag NUMBER (not a
+        // mask: Monitor.current_tag_number returns the number and last_view
+        // converts it back with tag_single). It must name a configured tag
+        // that really was selected before, or last_view would jump to a tag
+        // that never existed.
+        if s.prev != 0u32 {
+            if s.prev > TV_TAGS {
+                broken.push(verify.FailureId.invariant("prev", verify.FailureKind.Custom("within-tag-count")))
+            } else if (s.ever & tag_single(s.prev)) == 0u32 {
+                broken.push(verify.FailureId.invariant("prev", verify.FailureKind.Custom("was-selected")))
+            }
+        }
+        // The scratchpad bit is owned by the scratchpad lifecycle: an ordinary
+        // client carrying it would be visible on every tag.
+        if (s.c0 & SCRATCHPAD_MASK) != 0u32 || (s.c1 & SCRATCHPAD_MASK) != 0u32 {
+            broken.push(verify.FailureId.invariant("client", verify.FailureKind.Custom("no-scratchpad-bit")))
+        }
+        if s.scratch != 0u32 && s.scratch != SCRATCHPAD_MASK {
+            broken.push(verify.FailureId.invariant("client", verify.FailureKind.Custom("scratchpad-bit-only")))
+        }
+    }
+}
+
+impl verify.Named<TagViewAct> for TagViewModel {
+    fn action_name(_m: Self, a: TagViewAct) -> str {
+        match a {
+            TagViewAct.View(mask) => "view(${mask})",
+            TagViewAct.ToggleView(mask) => "toggle_view(${mask})",
+            TagViewAct.Scroll(delta) => "scroll(${delta})",
+            TagViewAct.ShiftView(right) => "shift_view(${right})",
+            TagViewAct.SetClientTag(idx, mask) => "set_client_tag(${idx}, ${mask})",
+            TagViewAct.ShiftClientTag(idx, right) => "shift_client_tag(${idx}, ${right})",
+            TagViewAct.ToggleSticky(idx) => "toggle_sticky(${idx})",
+            TagViewAct.ScratchpadShow => "scratchpad_show",
+            TagViewAct.ScratchpadHide => "scratchpad_hide",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive proof
+// ---------------------------------------------------------------------------
+
+test "tag view model: exhaustive safety over every reachable state" {
+    let sp = verify.spec<TagViewModel, TagViewState, TagViewAct>(TagViewModel {})
+    let space = sp.explore(.{ name: "tag_view" })
+    // The walk is a proof only when it is non-trivial: guard against a model
+    // that silently became a single state.
+    assert space.states_len() >= 1000u64
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for concrete bugs
+// ---------------------------------------------------------------------------
+
+// Bug history: overview used to project the saved selection instead of every
+// tag (fixed in eb96845), so overview cards for clients on other tags were
+// simply not drawn.
+test "overview projects every tag, not the saved selection" {
+    let tags: Vec<Tag> = [Tag { name: "1", icon: "" }, Tag { name: "2", icon: "" }, Tag { name: "3", icon: "" }]
+    let mon = Monitor.new(1u64, 0i32, "DP-1", Rect { x: 0, y: 0, w: 1280, h: 800 }, tags)
+    mon.tag_set = [tag_single(2), tag_single(2)]
+    mon.sel_tags = false
+    mon.overview = Option<OverviewState>.Some(OverviewState {
+        saved_tags: tag_single(2),
+        saved_selected: Option<u32>.None,
+    })
+    // selection stays the workspace, visibility projects all tags
+    assert Monitor.selected_tags(mon) == tag_single(2)
+    assert Monitor.visible_tags(mon) == tag_all(3)
+}
+
+// Bug history: prev_tag stores a tag NUMBER, and set_selected_tags_with_history
+// only records it when the previous view was a single tag. A switch to a
+// multi-tag view records the single tag it came from; a switch away from a
+// multi-tag view cannot be restored ("last view" needs one mask) and leaves
+// prev_tag alone.
+test "prev_tag keeps single-tag history across multi views" {
+    let m = tv_model(TagViewState {
+        tag_set0: tag_single(1), tag_set1: tag_single(1), sel: false, prev: 0u32,
+        ever: tag_single(1), c0: tag_single(1), c0_sticky: false,
+        c1: tag_single(2), c1_sticky: false, scratch: 0u32,
+    })
+    let mon = m.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0, y: 0, w: 1, h: 1 }, [])
+    assert mon.prev_tag.is_none()
+
+    assert view_tags(mut m, 1u64, tag_single(3), TV_TAGS)
+    assert m.monitors[0].prev_tag == Option<u32>.Some(1)
+
+    // single -> multi records the single tag
+    assert view_tags(mut m, 1u64, tag_single(1) | tag_single(2), TV_TAGS)
+    assert m.monitors[0].prev_tag == Option<u32>.Some(3)
+
+    // multi -> single does not overwrite prev (the multi view is not restorable)
+    assert view_tags(mut m, 1u64, tag_single(2), TV_TAGS)
+    assert m.monitors[0].prev_tag == Option<u32>.Some(3)
+
+    // single -> single moves it forward
+    assert view_tags(mut m, 1u64, tag_single(1), TV_TAGS)
+    assert m.monitors[0].prev_tag == Option<u32>.Some(2)
+}
+
+// Bug history: tag rotation for count=9 must stay inside the low 9 bits even
+// when the input carries the scratchpad bit (bit 20) or the bit next to it.
+// A rotation that works on the full 21-bit mask leaks those high bits into
+// the visible tag range (or drops low bits).
+test "tag rotation for count 9 stays inside the count" {
+    let count = 9u32
+    let valid = tag_all(count)
+    for b in 0u32..21u32 {
+        let bit = 1u32 << b
+        let with_scratch = bit | SCRATCHPAD_MASK
+        for steps in 1u32..=9u32 {
+            let left = tag_rotate_left(with_scratch, count, steps)
+            assert (tag_raw(left) & (4294967295u32 ^ valid)) == 0u32
+            // the scratchpad bit is not part of the cycle
+            assert tag_raw(left) == tag_raw(tag_rotate_left(bit, count, steps))
+            // and the rotation round-trips
+            assert tag_raw(tag_rotate_right(left, count, steps)) == (bit & valid)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Focus model
+// ---------------------------------------------------------------------------
+
+/// Projection of one monitor's focus state: the focus stack and the persistent
+/// z-order (both permutations of a subset of the three windows), the selection,
+/// per-window tags and stickiness, and the viewed tag mask.
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub struct FocusState {
+    pub stack: [u32; 3],
+    pub z: [u32; 3],
+    pub selected: u32,
+    pub t0: u32,
+    pub t1: u32,
+    pub t2: u32,
+    pub sticky: u32,
+    pub view: u32,
+}
+
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub enum FocusAct {
+    FocusNext,
+    FocusPrev,
+    Activate(u32),
+    View(u32),
+    Remove(u32),
+    Add(u32),
+}
+
+@derive(std.Copy)
+pub struct FocusModel {}
+
+fn fm_sticky_mask(win: u32) -> u32 { 1u32 << (win - 10u32) }
+
+fn fm_tags_of(s: FocusState, win: u32) -> u32 {
+    match win {
+        10u32 => s.t0,
+        11u32 => s.t1,
+        12u32 => s.t2,
+        _ => tag_raw(tag_empty()),
+    }
+}
+
+fn fm_is_sticky(s: FocusState, win: u32) -> bool { (s.sticky & fm_sticky_mask(win)) != 0u32 }
+
+fn fm_in_stack(s: FocusState, win: u32) -> bool {
+    for w in s.stack { if w == win { return true } }
+    false
+}
+
+/// A window is visible when it is managed and either sticky or on the viewed
+/// tags (Client.is_on_selected_tags without is_hidden: nothing is hidden here).
+fn fm_visible(s: FocusState, win: u32) -> bool {
+    fm_in_stack(s, win) && (fm_is_sticky(s, win) || tag_intersects(fm_tags_of(s, win), s.view))
+}
+
+fn fm_any_visible(s: FocusState) -> bool {
+    for w in s.stack { if w != 0u32 && fm_visible(s, w) { return true } }
+    false
+}
+
+fn fm_compact(a: [u32; 3]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for w in a { if w != 0u32 { out.push(w) } }
+    out
+}
+
+fn fm_has_client(m: Model, win: u32) -> bool { Model.client_location(m, win).is_some() }
+
+fn fm_monitor_placeholder() -> Monitor {
+    Monitor.new(0u64, 0i32, "", Rect { x: 0, y: 0, w: 1, h: 1 }, [])
+}
+
+/// Rebuild the real model from the abstract state. Stack/z/selection are
+/// written directly because adoption order cannot express an arbitrary
+/// permutation; every *transition* still goes through the real focus code.
+/// The MRU map is cleared so the abstract state fully determines the next
+/// transition (projection soundness).
+fn fm_model(s: FocusState) -> Model {
+    let m = Model.new()
+    let tags: Vec<Tag> = [Tag { name: "1", icon: "" }, Tag { name: "2", icon: "" }]
+    let mon = Monitor.new(1u64, 0i32, "DP-1", Rect { x: 0, y: 0, w: 1280, h: 800 }, tags)
+    mon.tag_set = [s.view, s.view]
+    mon.sel_tags = false
+    m.monitors.push(mon)
+    m.selected_mon = 1u64
+    m.next_mon_id = 2u64
+    for w in s.stack {
+        if w == 0u32 { continue }
+        let c = Client.new(w)
+        c.tags = fm_tags_of(s, w)
+        c.is_sticky = fm_is_sticky(s, w)
+        let _ = m.add_client(1u64, move c)
+    }
+    let mon2 = m.monitors.get_cloned(0u64) ?? fm_monitor_placeholder()
+    mon2.stack = fm_compact(s.stack)
+    mon2.z_order = fm_compact(s.z)
+    mon2.selected = if s.selected == 0u32 { Option<u32>.None } else { Option<u32>.Some(s.selected) }
+    mon2.focus_history = Map.new()
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), 0u64, mon2)
+    m
+}
+
+fn fm_project(m: Model) -> FocusState {
+    let mon = m.monitors.get_cloned(0u64) ?? fm_monitor_placeholder()
+    let out = FocusState {
+        stack: [0u32; 3],
+        z: [0u32; 3],
+        selected: 0u32,
+        t0: 0u32,
+        t1: 0u32,
+        t2: 0u32,
+        sticky: 0u32,
+        view: Monitor.selected_tags(mon),
+    }
+    let i: u64 = 0
+    for w in mon.stack.view_of() {
+        if i < 3u64 { out.stack[i] = w.clone() }
+        i += 1
+    }
+    i = 0
+    for w in mon.z_order.view_of() {
+        if i < 3u64 { out.z[i] = w.clone() }
+        i += 1
+    }
+    match mon.selected {
+        .Some(w) => out.selected = w,
+        .None => {},
+    }
+    for c in mon.clients.view_of() {
+        match c.win {
+            10u32 => out.t0 = c.tags,
+            11u32 => out.t1 = c.tags,
+            12u32 => out.t2 = c.tags,
+            _ => {},
+        }
+        if c.is_sticky { out.sticky = out.sticky | fm_sticky_mask(c.win) }
+    }
+    out
+}
+
+fn fm_apply(mut m: Model, a: FocusAct) -> bool {
+    match a {
+        .FocusNext => {
+            let fx = focus_stack(mut m, 1u64, StackDirection.Next)
+            let _ = fx
+            true
+        }
+        .FocusPrev => {
+            let fx = focus_stack(mut m, 1u64, StackDirection.Previous)
+            let _ = fx
+            true
+        }
+        .Activate(w) => {
+            if !fm_has_client(m, w) { return false }
+            let fx = activate_client(mut m, w)
+            let _ = fx
+            true
+        }
+        .View(mask) => {
+            if !view_tags(mut m, 1u64, mask, 2u32) { return false }
+            // A tag switch is not complete until focus is re-resolved
+            // (Rust finalize_view_change). Without this a selected client on the
+            // old tag would stay selected while invisible - exactly what the
+            // selected-visible invariant catches.
+            let target = focus_resolve(m.clone(), 1u64, Option<u32>.None)
+            let _ = focus_commit(mut m, 1u64, target)
+            true
+        }
+        .Remove(w) => match Model.remove_client(mut m, w) {
+            .Some(_) => true,
+            .None => false,
+        },
+        .Add(w) => {
+            if fm_has_client(m, w) { return false }
+            let c = Client.new(w)
+            c.tags = tag_raw(tag_single(1))
+            Model.add_client(mut m, 1u64, move c)
+        }
+    }
+}
+
+fn fm_same_set(a: [u32; 3], b: [u32; 3]) -> bool {
+    let ca: u64 = 0
+    let cb: u64 = 0
+    for w in a { if w != 0u32 { ca += 1 } }
+    for w in b { if w != 0u32 { cb += 1 } }
+    if ca != cb { return false }
+    for w in a {
+        if w == 0u32 { continue }
+        let found = false
+        for x in b { if x == w { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+impl verify.Model<FocusState, FocusAct> for FocusModel {
+    fn init(_m: Self, mut out: Vec<FocusState>) {
+        out.push(FocusState {
+            stack: [10u32, 11u32, 12u32],
+            z: [10u32, 11u32, 12u32],
+            selected: 0u32,
+            t0: tag_single(1),
+            t1: tag_single(2),
+            t2: tag_single(1),
+            // window 12 starts sticky so the visible = tags OR sticky branch
+            // is exercised by activate/view, not only the tag intersection.
+            sticky: 4u32,
+            view: tag_single(1),
+        })
+    }
+
+    fn actions(_m: Self, _s: FocusState, mut out: Vec<FocusAct>) {
+        out.push(FocusAct.FocusNext)
+        out.push(FocusAct.FocusPrev)
+        for w in [10u32, 11u32, 12u32] {
+            out.push(FocusAct.Activate(w))
+            out.push(FocusAct.Remove(w))
+            out.push(FocusAct.Add(w))
+        }
+        for mask in [tag_single(1), tag_single(2), tag_single(1) | tag_single(2)] {
+            out.push(FocusAct.View(mask))
+        }
+    }
+
+    fn step(_m: Self, s: FocusState, a: FocusAct) -> Option<FocusState> {
+        let model = fm_model(s)
+        if !fm_apply(mut model, a) { return Option<FocusState>.None }
+        Option<FocusState>.Some(fm_project(model))
+    }
+
+    fn check(_m: Self, s: FocusState, mut broken: Vec<verify.FailureId>) {
+        // The selected window receives keyboard input: it must be managed and
+        // actually visible, or the focus would sit on an unmapped window.
+        if s.selected != 0u32 {
+            if !fm_in_stack(s, s.selected) {
+                broken.push(verify.FailureId.invariant("focus", verify.FailureKind.Custom("selected-present")))
+            }
+            if !fm_visible(s, s.selected) {
+                broken.push(verify.FailureId.invariant("focus", verify.FailureKind.Custom("selected-visible")))
+            }
+        }
+        // Persistent stacking must be exactly the managed set: raise/remove
+        // are the only mutators and both keep it a permutation.
+        if !fm_same_set(s.stack, s.z) {
+            broken.push(verify.FailureId.invariant("z", verify.FailureKind.Custom("permutation-of-stack")))
+        }
+        let valid = tag_all(2u32)
+        if (s.view & (4294967295u32 ^ valid)) != 0u32 {
+            broken.push(verify.FailureId.invariant("view", verify.FailureKind.Custom("within-tag-count")))
+        }
+        if (s.t0 & (4294967295u32 ^ valid)) != 0u32
+            || (s.t1 & (4294967295u32 ^ valid)) != 0u32
+            || (s.t2 & (4294967295u32 ^ valid)) != 0u32
+        {
+            broken.push(verify.FailureId.invariant("client", verify.FailureKind.Custom("within-tag-count")))
+        }
+    }
+}
+
+impl verify.Named<FocusAct> for FocusModel {
+    fn action_name(_m: Self, a: FocusAct) -> str {
+        match a {
+            FocusAct.FocusNext => "focus_next",
+            FocusAct.FocusPrev => "focus_prev",
+            FocusAct.Activate(w) => "activate(${w})",
+            FocusAct.View(mask) => "view(${mask})",
+            FocusAct.Remove(w) => "remove(${w})",
+            FocusAct.Add(w) => "add(${w})",
+        }
+    }
+}
+
+test "focus model: exhaustive safety over every reachable state" {
+    let sp = verify.spec<FocusModel, FocusState, FocusAct>(FocusModel {})
+    let space = sp.explore(.{ name: "focus" })
+    assert space.states_len() >= 100u64
+
+    // "focus_stack always terminates with a selected element when any window
+    // is visible" is a property of one transition, so check it exhaustively on
+    // every state the walk proved reachable (both directions).
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if fm_any_visible(s) {
+            for dir in [StackDirection.Next, StackDirection.Previous] {
+                let m = fm_model(s)
+                let _ = focus_stack(mut m, 1u64, dir)
+                let after = fm_project(m)
+                if after.selected == 0u32 || !fm_visible(after, after.selected) {
+                    std.test.fail_msg("focus_stack left no visible selection")
+                }
+            }
+        }
+        i += 1
+    }
+}
