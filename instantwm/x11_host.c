@@ -1288,6 +1288,26 @@ uint64_t wm_create_bar_window(int32_t x, int32_t y, int32_t w, int32_t h,
     return win;
 }
 
+/* Create an override-redirect helper window for WM overlays (insertion
+ * preview strips, slop path surface, pointer-grab window). Unlike a bar it is
+ * not mapped here and selects only Exposure: callers drive it with the
+ * ordinary wm_configure/wm_map/wm_unmap/drawing requests. Returns the window
+ * id, or 0 on failure. */
+uint64_t wm_create_overlay_window(int32_t x, int32_t y, int32_t w, int32_t h,
+                                  uint32_t background) {
+    if (!host_ready()) return 0;
+    xcb_window_t win = xcb_generate_id(g_host.conn);
+    uint32_t values[3] = {background, 1u /* override_redirect */,
+                          XCB_EVENT_MASK_EXPOSURE};
+    xcb_void_cookie_t cookie = xcb_create_window_checked(
+        g_host.conn, XCB_COPY_FROM_PARENT, win, g_host.root, (int16_t)x, (int16_t)y,
+        (uint16_t)(w > 0 ? w : 1), (uint16_t)(h > 0 ? h : 1), 0,
+        XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT,
+        XCB_CW_OVERRIDE_REDIRECT | XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, values);
+    if (!check_void(cookie)) return 0;
+    return win;
+}
+
 /* Create (once) and install the root cursor for an X cursor shape. */
 int32_t wm_set_cursor(uint32_t shape) {
     if (g_host.dpy == NULL) return 0;

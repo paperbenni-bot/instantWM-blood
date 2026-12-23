@@ -18,6 +18,14 @@ pub struct Runtime {
     pub bar_hover: Option<BarHoverState>,
     /// Armed tag click/drag, if any.
     pub tag_drag: Option<TagDragState>,
+    /// Tiled move/reorder drag (Super+LMB on a tiled window).
+    pub tiled_move: Option<TiledMoveDrag>,
+    /// Tiled tree-resize drag (edge press on a tiled window).
+    pub tiled_resize: Option<TiledTreeResize>,
+    /// Freehand draw gesture (`draw_window`).
+    pub slop: Option<SlopGesture>,
+    /// Overlay helper windows (insertion preview, slop path, grab window).
+    pub overlay: OverlayState,
     /// Modifier mask of the last button press (releases carry no modifiers).
     pub last_mods: u16,
     /// Last cursor shape requested, to avoid redundant backend calls.
@@ -80,6 +88,10 @@ pub fn Runtime.new_with_dbus(
         ipc_server,
         bar_hover: Option<BarHoverState>.None,
         tag_drag: Option<TagDragState>.None,
+        tiled_move: Option<TiledMoveDrag>.None,
+        tiled_resize: Option<TiledTreeResize>.None,
+        slop: Option<SlopGesture>.None,
+        overlay: OverlayState.new(),
         last_mods: 0u16,
         last_cursor: CURSOR_LEFT_PTR,
         animations: AnimationQueue.new(),
@@ -158,9 +170,15 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
     match ev {
         .KeyPress { keysym, mods, code } => {
             let _ = code
-            if rt.tray_menu.is_some() {
+            let gesture_active = rt.tiled_move.is_some() || rt.tiled_resize.is_some() || rt.slop.is_some()
+            if gesture_active && keysym == XK_ESCAPE {
+                // Escape abandons a pointer gesture; its grab ends on release.
+                cancel_pointer_drags(mut rt)
+            } else if rt.tray_menu.is_some() {
                 // The open tray menu owns the keyboard until it closes.
                 tray_menu_key(mut rt, keysym)
+            } else if !gesture_active && try_start_draw(mut rt, keysym, mods) {
+                // draw_window took the pointer; the action itself is a no-op.
             } else {
                 let (consumed, out) = handle_keysym(mut rt.state, keysym, mods, rt.numlock)
                 for e in out.view_of() { fx.push(e.clone()) }
@@ -526,6 +544,8 @@ fn tray_menu_run(mut rt: Runtime, cmd: TrayMenuCommand) needs { DbusHost } {
 fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32, mods: u16) -> Vec<Effect> needs { Backend } {
     let cleaned = mod_clean(mods, rt.numlock)
     rt.last_mods = cleaned
+    // A drawing gesture started by a key ends at the next press.
+    if rt.slop.is_some() { return finish_slop(mut rt, button) }
     match target {
         .Bar(win) => {
             // The tray strip owns its cells; everything else keeps the
@@ -588,6 +608,38 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
     let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
     let p = Point { x, y }
     let threshold = rt.state.config.window.snap_threshold
+    // Tiled tree interaction: an edge press on a real seam starts a tree
+    // resize (plain LMB, or Super+RMB), and Super+LMB reorders the window in
+    // the tree. Both grab the pointer through a WM overlay so the backend's
+    // drag transport never moves the client.
+    let resize_press = (button == 1u8 && cleaned == 0u16) || (button == 3u8 && cleaned == MOD_SUPER)
+    // A plain left press must be on the border band; Super+right uses the
+    // whole window like the Rust directional resize.
+    let tiled_edges = if button == 3u8 {
+        tiled_resize_edges_at(rt.state, win, p)
+    } else {
+        tiled_resize_edges_at_border(rt.state, win, p)
+    }
+    if resize_press && ResizeEdges.any(tiled_edges) {
+        match tiled_resize_begin(rt.state, win, button, tiled_edges, p) {
+            .Some(d) => {
+                rt.tiled_resize = Option<TiledTreeResize>.Some(d)
+                let _ = pointer_grab_begin(mut rt)
+                return []
+            }
+            .None => {}
+        }
+    }
+    if button == 1u8 && cleaned == MOD_SUPER {
+        match tiled_move_begin(rt.state, win, button, p) {
+            .Some(d) => {
+                rt.tiled_move = Option<TiledMoveDrag>.Some(d)
+                let _ = pointer_grab_begin(mut rt)
+                return []
+            }
+            .None => {}
+        }
+    }
     // Floating window border: a press on the edge starts a resize.
     if button == 1u8 && cleaned == 0u16 && c.mode.placement == .Floating
         && ResizeEdges.any(edge_hit(c.geo, p, threshold)) {
@@ -622,10 +674,14 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
     }
 }
 
-/// Button release: finish an armed tag click/drag. Releases carry no modifier
-/// state in the backend event, so the press-time mask is used.
-fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32) -> Vec<Effect> {
+/// Button release: finish an active pointer gesture, else finish an armed tag
+/// click/drag. Releases carry no modifier state in the backend event, so the
+/// press-time mask is used.
+fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32) -> Vec<Effect> needs { Backend } {
     let _ = target
+    if finish_tiled_move(mut rt, button) { return [] }
+    if finish_tiled_resize(mut rt, button) { return [] }
+    if rt.slop.is_some() { return finish_slop(mut rt, button) }
     apply_bar_release(mut rt, button, x, y)
 }
 
@@ -651,7 +707,26 @@ fn chord_action(cfg: EffectiveConfig, target: ButtonBindTarget, mods: u16, butto
     }
 }
 
+/// The `draw_window` key binding starts the WM's own region gesture instead of
+/// the no-op action. Returns whether it did.
+fn try_start_draw(mut rt: Runtime, keysym: u32, mods: u16) -> bool needs { Backend } {
+    let win = match rt.state.selected_window() { .Some(w) => w, .None => return false }
+    let cleaned = mod_clean(mods, rt.numlock)
+    let resolved = match resolve_key_action(
+        rt.state.config.clone(), Option<u32>.Some(win), rt.state.mode.clone(), keysym, cleaned, rt.numlock,
+    ) {
+        .Some(r) => r,
+        .None => return false,
+    }
+    if resolved.action != named_action("draw_window") { return false }
+    let p = match Backend.pointer_location() { .Some(p) => p, .None => Point { x: 0, y: 0 } }
+    slop_start(mut rt, win, 0u8, p)
+}
+
 fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend } {
+    if rt.tiled_move.is_some() { update_tiled_move(mut rt, x, y); return [] }
+    if rt.tiled_resize.is_some() { update_tiled_resize(mut rt, x, y); return [] }
+    if rt.slop.is_some() { update_slop(mut rt, x, y); return [] }
     // Bar hover, armed tag drag tracking and floating-edge cursors.
     update_tag_drag(mut rt, x, y)
     if update_bar_hover(mut rt, x, y) { rt.dirty_bar = true }

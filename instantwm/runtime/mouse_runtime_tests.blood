@@ -386,3 +386,542 @@ test "stacked clients resolve topmost first" {
     // 8 was added last, so it sits above 7 in the z order.
     assert client_at_root(s, Point { x: 150i32, y: 130i32 }) == Option<u32>.Some(8u32)
 }
+
+// ---------------------------------------------------------------------------
+// Tiled pointer interaction
+// ---------------------------------------------------------------------------
+
+/// One monitor with three tiled clients [1, 2, 3] in a MasterStack tree.
+fn mrt_tiled_state() -> CoreState {
+    let s = mrt_state()
+    for w in [1u32, 2u32, 3u32] {
+        let c = Client.new(w.clone())
+        c.tags = tag_raw(tag_single(1))
+        let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+    }
+    let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return s }
+    let tags = Monitor.selected_tags(mon.clone())
+    let pt = Monitor.per_tag_for(mut mon, tags)
+    pt.tree = pt.tree.apply_preset(.MasterStack, [1u32, 2u32, 3u32], 1u32)
+    // Mirror an arrange pass: clients sit in their tree slots, so hit tests
+    // against client geometry see the tiled layout.
+    let work = Monitor.work_rect(mon.clone())
+    for (w, r) in pt.tree.assign(work).view_of() {
+        match managed_client_of(s.model, w.clone()) {
+            .Some(c) => {
+                let cc = c
+                cc.geo = r.clone()
+                let _ = replace_client(mut s.model, w.clone(), move cc)
+            }
+            .None => {}
+        }
+    }
+    let _ = store_per_tag_tree(mut s.model, mon.id, tags, move pt)
+    s
+}
+
+/// Tags of one managed client (0 when it is not managed).
+fn client_tags(m: Model, win: u32) -> u32 {
+    match managed_client_of(m, win) {
+        .Some(c) => c.tags,
+        .None => 0u32,
+    }
+}
+
+/// Slot rectangle of `win` in the current tree.
+fn mrt_slot(s: CoreState, win: u32) -> Rect {
+    let (mon, pt) = match drag_view_of(s, 1u64) { .Some(v) => v, .None => return Rect { x: 0, y: 0, w: 1, h: 1 } }
+    let work = Monitor.work_rect(mon)
+    for (w, r) in pt.tree.assign(work).view_of() {
+        if w.clone() == win { return r.clone() }
+    }
+    Rect { x: 0, y: 0, w: 1, h: 1 }
+}
+
+test "target at point picks the swap centre of the hovered window" {
+    let s = mrt_tiled_state()
+    let (mon, pt) = match drag_view_of(s, 1u64) { .Some(v) => v, .None => return }
+    let work = Monitor.work_rect(mon.clone())
+    let minimums = insertion_minimums(mon, 0i32)
+    let targets = insertion_targets(pt.tree, work, Option<u32>.Some(1u32), 0.34, minimums)
+    assert !targets.is_empty()
+    let centre = Rect.center(mrt_slot(s, 2u32))
+    let picked = match target_at_point(targets, centre) {
+        .Some(t) => t,
+        .None => { assert false; return }
+    }
+    assert picked.target == 2u32
+    assert picked.side == Option<Side>.None
+}
+
+test "target at point near a slot edge picks that edge" {
+    let s = mrt_tiled_state()
+    let (mon, pt) = match drag_view_of(s, 1u64) { .Some(v) => v, .None => return }
+    let work = Monitor.work_rect(mon.clone())
+    let minimums = insertion_minimums(mon, 0i32)
+    let targets = insertion_targets(pt.tree, work, Option<u32>.Some(1u32), 0.34, minimums)
+    let slot = mrt_slot(s, 2u32)
+    let near_left = Point { x: slot.x + 1i32, y: Rect.center_y(slot) }
+    match target_at_point(targets, near_left) {
+        .Some(t) => {
+            assert t.target == 2u32
+            assert t.side == Option<Side>.Some(.Left)
+        }
+        .None => assert false,
+    }
+}
+
+test "preview of a target is the source slot of the plan" {
+    let s = mrt_tiled_state()
+    let (mon, pt) = match drag_view_of(s, 1u64) { .Some(v) => v, .None => return }
+    let work = Monitor.work_rect(mon.clone())
+    let minimums = insertion_minimums(mon, 0i32)
+    let targets = insertion_targets(pt.tree.clone(), work, Option<u32>.Some(1u32), 0.34, minimums.clone())
+    let picked = match target_at_point(targets, Rect.center(mrt_slot(s, 2u32))) {
+        .Some(t) => t,
+        .None => { assert false; return }
+    }
+    match target_preview(pt.tree.clone(), 1u32, picked, work, minimums) {
+        .Some(r) => {
+            assert r.w > 0i32 && r.h > 0i32
+            assert r.x >= work.x && r.y >= work.y
+            assert Rect.right(r) <= Rect.right(work) && Rect.bottom(r) <= Rect.bottom(work)
+        }
+        .None => assert false,
+    }
+    // A self-centre target has no plan: dropping on yourself is a no-op.
+    let self_centre = InsertionTarget {
+        target: 1u32, side: Option<Side>.None, candidate_index: 0u64,
+        position: Rect.center(mrt_slot(s, 1u32)),
+    }
+    assert target_preview(pt.tree, 1u32, self_centre, work, minimums).is_none()
+}
+
+test "applying a tiled move swaps or inserts into the per-tag tree" {
+    let s = mrt_tiled_state()
+    let (mon, pt) = match drag_view_of(s, 1u64) { .Some(v) => v, .None => return }
+    let work = Monitor.work_rect(mon.clone())
+    let minimums = insertion_minimums(mon, 0i32)
+    let targets = insertion_targets(pt.tree.clone(), work, Option<u32>.Some(1u32), 0.34, minimums.clone())
+    let centre = match target_at_point(targets.clone(), Rect.center(mrt_slot(s, 2u32))) {
+        .Some(t) => t,
+        .None => { assert false; return }
+    }
+    let d = TiledMoveDrag {
+        win: 1u32, button: 1u8, start: Point { x: 0, y: 0 },
+        last: Rect.center(mrt_slot(s, 2u32)), monitor_id: 1u64,
+        tags: tag_single(1), target: Option<InsertionTarget>.Some(centre),
+        preview: Option<Rect>.None,
+    }
+    assert tiled_move_apply(mut s, d)
+    let (_, after) = match drag_view_of(s, 1u64) { .Some(v) => v, .None => return }
+    let leaves = after.tree.leaves()
+    // Swapped: the target comes first now.
+    assert leaves[0] == 2u32
+    assert leaves[1] == 1u32
+}
+
+test "planning a move records the nearest target and preview" {
+    let s = mrt_tiled_state()
+    let d = match tiled_move_begin(s, 1u32, 1u8, Point { x: 0, y: 0 }) {
+        .Some(d) => d,
+        .None => { assert false; return }
+    }
+    let planned = tiled_move_plan(s, d, Rect.center(mrt_slot(s, 3u32)))
+    assert planned.last == Rect.center(mrt_slot(s, 3u32))
+    match planned.target {
+        .Some(t) => assert t.target == 3u32,
+        .None => assert false,
+    }
+    assert planned.preview.is_some()
+    // A move needs a normal tiling client on a Tiled presentation.
+    assert tiled_move_begin(s, 99u32, 1u8, Point { x: 0, y: 0 }).is_none()
+}
+
+test "preview strips form the four outline edges" {
+    let r = Rect { x: 10i32, y: 20i32, w: 100i32, h: 50i32 }
+    let strips = preview_strips(r, 2i32)
+    assert strips[0] == Rect { x: 10, y: 20, w: 100, h: 2 }
+    assert strips[1] == Rect { x: 10, y: 68, w: 100, h: 2 }
+    assert strips[2] == Rect { x: 10, y: 20, w: 2, h: 50 }
+    assert strips[3] == Rect { x: 108, y: 20, w: 2, h: 50 }
+    // Degenerate rects clamp to at least one pixel.
+    let tiny = preview_strips(Rect { x: 0, y: 0, w: 0, h: 0 }, 4i32)
+    assert tiny[0].w >= 1i32 && tiny[0].h >= 1i32
+}
+
+// ---------------------------------------------------------------------------
+// Tiled edge resize
+// ---------------------------------------------------------------------------
+
+test "resize hit splits the window into thirds" {
+    let size = Size { w: 300i32, h: 300i32 }
+    let left = resize_edges_from_hit(size, Point { x: 10, y: 150 })
+    assert left.left && !left.right && !left.top && !left.bottom
+    let bottom_right = resize_edges_from_hit(size, Point { x: 290, y: 290 })
+    assert bottom_right.right && bottom_right.bottom
+    let top = resize_edges_from_hit(size, Point { x: 150, y: 10 })
+    assert top.top && !top.bottom
+}
+
+test "available edges fall back to a real seam" {
+    let size = Size { w: 300i32, h: 300i32 }
+    // Requesting left/top but only a right seam exists resolves to right.
+    let req = ResizeEdges { left: true, right: false, top: true, bottom: false }
+    let got = available_resize_edges(req, false, true, false, false, Point { x: 150, y: 150 }, size)
+    assert got.right
+    assert !got.left
+    // Nothing adjustable: no edges.
+    assert !ResizeEdges.any(available_resize_edges(req, false, false, false, false, Point { x: 1, y: 1 }, size))
+}
+
+test "edge span is the containing run's physical span" {
+    let s = mrt_tiled_state()
+    let (mon, pt) = match drag_view_of(s, 1u64) { .Some(v) => v, .None => return }
+    let work = Monitor.work_rect(mon)
+    // The root split spans the whole work area.
+    let span = match resize_edge_span_px(pt.tree.clone(), 1u32, .Right, work) {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    assert span > 0.0
+    assert span <= work.w.to_f64() + 0.001
+    // A window inside a nested split reports the deepest span.
+    let deeper = match resize_edge_span_px(pt.tree, 2u32, .Left, work) {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    assert deeper > 0.0
+}
+
+test "weight delta divides pixels by the span and negates leading edges" {
+    assert resize_weight_delta(400.0, 40, false) == 0.1
+    assert resize_weight_delta(400.0, 40, true) == -0.1
+    assert resize_weight_delta(0.0, 40, false) == 0.0
+}
+
+test "scoped edge resize grows the grabbed side only" {
+    let tree = LayoutTree.new()
+    tree = tree.apply_preset(.MasterStack, [1u32, 2u32, 3u32], 1u32)
+    let before = tree.assign(Rect { x: 0, y: 0, w: 900, h: 600 })
+    let w1_before = 0i32
+    for (w, r) in before.view_of() { if w.clone() == 1u32 { w1_before = r.w } }
+    // Dragging the right edge of window 1 to the right grows it.
+    let grown = tree.resize_edge(1u32, .Right, 0.1, 0.15)
+    let after = grown.assign(Rect { x: 0, y: 0, w: 900, h: 600 })
+    let w1_after = 0i32
+    for (w, r) in after.view_of() { if w.clone() == 1u32 { w1_after = r.w } }
+    assert w1_after > w1_before
+    // The total area is preserved: the tree still partitions the work rect.
+    assert after.len() == 3u64
+}
+
+test "resize edges at a window hit a real seam" {
+    let s = mrt_tiled_state()
+    let slot = mrt_slot(s, 2u32)
+    // The left edge of a non-first window touches a sibling seam.
+    let left = tiled_resize_edges_at(s, 2u32, Point { x: slot.x + 2i32, y: Rect.center_y(slot) })
+    assert ResizeEdges.any(left)
+    // A lone window has no seams to grab anywhere.
+    let lone = mrt_state()
+    let c = Client.new(5u32)
+    c.tags = tag_raw(tag_single(1))
+    c.geo = Rect { x: 0, y: 30, w: 800, h: 550 }
+    let _ = Model.add_client(mut lone.model, lone.model.selected_mon, move c)
+    let mon = match lone.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+    let tags = Monitor.selected_tags(mon.clone())
+    let pt = Monitor.per_tag_for(mut mon, tags)
+    pt.tree = pt.tree.apply_preset(.MasterStack, [5u32], 1u32)
+    let _ = store_per_tag_tree(mut lone.model, 1u64, tags, move pt)
+    assert !ResizeEdges.any(tiled_resize_edges_at(lone, 5u32, Point { x: 400, y: 300 }))
+}
+
+// ---------------------------------------------------------------------------
+// Slop drawing geometry
+// ---------------------------------------------------------------------------
+
+test "slop sampling keeps the first point and appends past the step" {
+    let g = slop_begin(7u32, 1u8, Point { x: 10, y: 10 })
+    assert g.points.len() == 1u64
+    let near = slop_motion(g.clone(), Point { x: 11, y: 10 }, 3i32)
+    // Too close to keep, but the last sample still tracks the pointer.
+    assert near.points.len() == 1u64
+    assert near.last == Point { x: 11, y: 10 }
+    let far = slop_motion(near, Point { x: 30, y: 40 }, 3i32)
+    assert far.points.len() == 2u64
+    assert far.points[1] == Point { x: 30, y: 40 }
+}
+
+test "slop bounds is the bounding box of the path" {
+    let pts: Vec<Point> = []
+    pts.push(Point { x: 100, y: 120 })
+    pts.push(Point { x: 40, y: 300 })
+    pts.push(Point { x: 260, y: 200 })
+    match slop_bounds(pts) {
+        .Some(r) => {
+            assert r.x == 40i32 && r.y == 120i32
+            assert r.w == 220i32 && r.h == 180i32
+        }
+        .None => assert false,
+    }
+    assert slop_bounds([Point { x: 1, y: 1 }]).is_none()
+}
+
+test "path dots rasterize each segment along its major axis" {
+    let pts: Vec<Point> = []
+    pts.push(Point { x: 0, y: 0 })
+    pts.push(Point { x: 10, y: 0 })
+    let dots = path_dots(pts, 3i32)
+    assert dots.len() == 11u64
+    assert dots[0].x == -1i32 && dots[0].y == -1i32 && dots[0].w == 3i32
+    assert dots[10].x == 9i32
+    // A diagonal steps once per major-axis pixel.
+    let diag_pts: Vec<Point> = []
+    diag_pts.push(Point { x: 0, y: 0 })
+    diag_pts.push(Point { x: 10, y: 20 })
+    let diag = path_dots(diag_pts, 1i32)
+    assert diag.len() == 21u64
+    assert diag[20].y == 20i32
+    // Degenerate input draws nothing.
+    let one: Vec<Point> = []
+    one.push(Point { x: 5, y: 5 })
+    assert path_dots(one, 3i32).is_empty()
+    // Huge jumps are capped, never unbounded.
+    let huge_pts: Vec<Point> = []
+    huge_pts.push(Point { x: 0, y: 0 })
+    huge_pts.push(Point { x: 2000000, y: 0 })
+    let huge = path_dots(huge_pts, 1i32)
+    assert huge.len() == SLOP_MAX_SEGMENT_STEPS + 1u64
+}
+
+test "slop geometry validation mirrors the Rust predicates" {
+    let c = Client.new(1u32)
+    c.geo = Rect { x: 100, y: 100, w: 600, h: 400 }
+    let origin = Point { x: 0, y: 0 }
+    assert slop_geometry_valid(c.clone(), Rect { x: 200, y: 200, w: 800, h: 500 }, origin)
+    // Too small.
+    assert !slop_geometry_valid(c.clone(), Rect { x: 200, y: 200, w: 40, h: 500 }, origin)
+    // Far outside the layout origin.
+    assert !slop_geometry_valid(c.clone(), Rect { x: -100, y: 200, w: 800, h: 500 }, origin)
+    // No meaningful change.
+    assert !slop_geometry_valid(c, Rect { x: 100, y: 100, w: 605, h: 405 }, origin)
+}
+
+test "slop geometry text and argv use the shared format" {
+    let r = Rect { x: -10i32, y: 20i32, w: 300i32, h: 200i32 }
+    assert slop_geometry_text(r) == "x-10x20x300x200x"
+    let argv = slop_argv("myselector", r)
+    assert argv.len() == 4u64
+    assert argv[0] == "myselector"
+    assert argv[1] == "-f"
+    assert argv[2] == SLOP_FORMAT
+    assert argv[3] == "x-10x20x300x200x"
+}
+
+test "monitor layout origin is the union corner" {
+    let m = Model.new()
+    let mon = mrt_monitor(mrt_config())
+    mon.rect = Rect { x: -1920i32, y: -50i32, w: 1920i32, h: 1080i32 }
+    m.monitors.push(mon)
+    let mon2 = mrt_monitor(mrt_config())
+    mon2.rect = Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }
+    m.monitors.push(mon2)
+    assert monitor_layout_origin(m) == Point { x: -1920i32, y: -50i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Tag transfer semantics
+// ---------------------------------------------------------------------------
+
+test "shift and ctrl drags transfer the tag, shift wins" {
+    let d = TagDragState.new(1u64, 0u64, Point { x: 0, y: 0 }, 1u8)
+    let dragged = tag_drag_motion(mut d, Point { x: 100, y: 0 }, Option<u64>.Some(1u64), DRAG_THRESHOLD)
+    let target = tag_from_index(1u32)
+    match resolve_tag_release(dragged.clone(), Option<u32>.None, Option<u32>.Some(target), MOD_SHIFT) {
+        .TransferTags { mode, follow, .. } => { assert mode == TagTransferMode.Swap; assert !follow },
+        _ => assert false,
+    }
+    match resolve_tag_release(dragged.clone(), Option<u32>.None, Option<u32>.Some(target), MOD_CONTROL) {
+        .TransferTags { mode, .. } => assert mode == TagTransferMode.Move,
+        _ => assert false,
+    }
+    match resolve_tag_release(dragged.clone(), Option<u32>.None, Option<u32>.Some(target), MOD_SHIFT | MOD_CONTROL) {
+        .TransferTags { mode, .. } => assert mode == TagTransferMode.Swap,
+        _ => assert false,
+    }
+    match resolve_tag_release(dragged, Option<u32>.None, Option<u32>.Some(target), MOD_ALT | MOD_CONTROL) {
+        .TransferTags { mode, follow, .. } => { assert mode == TagTransferMode.Move; assert follow },
+        _ => assert false,
+    }
+}
+
+test "bulk transfer moves or swaps tag membership" {
+    let s = mrt_state()
+    let a = Client.new(1u32)
+    a.tags = tag_raw(tag_single(1))
+    let _ = Model.add_client(mut s.model, s.model.selected_mon, move a)
+    let b = Client.new(2u32)
+    b.tags = tag_raw(tag_single(2))
+    let _ = Model.add_client(mut s.model, s.model.selected_mon, move b)
+    let c = Client.new(3u32)
+    c.tags = tag_raw(tag_single(3))
+    let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+
+    // Move tag 1 onto tag 2: window 1 joins tag 2, window 2 stays.
+    assert transfer_tag_clients(mut s.model, 1u64, tag_single(1), tag_single(2), .Move, 3u32)
+    assert client_tags(s.model, 1u32) == tag_single(2)
+    assert client_tags(s.model, 2u32) == tag_single(2)
+    assert client_tags(s.model, 3u32) == tag_single(3)
+
+    // Swap tag 2 with tag 3: the two groups exchange.
+    assert transfer_tag_clients(mut s.model, 1u64, tag_single(2), tag_single(3), .Swap, 3u32)
+    assert client_tags(s.model, 1u32) == tag_single(3)
+    assert client_tags(s.model, 2u32) == tag_single(3)
+    assert client_tags(s.model, 3u32) == tag_single(2)
+
+    // Same tag transfers nothing.
+    assert !transfer_tag_clients(mut s.model, 1u64, tag_single(3), tag_single(3), .Move, 3u32)
+}
+
+// ---------------------------------------------------------------------------
+// Runtime wiring
+// ---------------------------------------------------------------------------
+
+test "super lmb on a tiled client arms a tree move and release applies it" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = mrt_tiled_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let slot2 = mrt_slot(rt.state, 2u32)
+        let at = Rect.center(slot2)
+        let fx = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(1u32), button: 1u8, x: at.x, y: at.y, mods: MOD_SUPER,
+        })
+        let _ = fx
+        assert rt.tiled_move.is_some()
+        // Motion over the neighbour plans the swap and its preview.
+        let _ = handle_event(mut rt, .Motion { x: at.x, y: at.y })
+        match rt.tiled_move.clone() {
+            .Some(d) => {
+                assert d.target.is_some()
+                assert d.preview.is_some()
+            }
+            .None => assert false,
+        }
+        // Release applies the insertion to the per-tag tree.
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Client(1u32), button: 1u8, x: at.x, y: at.y,
+        })
+        assert rt.tiled_move.is_none()
+        let (_, after) = match drag_view_of(rt.state, 1u64) { .Some(v) => v, .None => { Runtime.close(move rt); return } }
+        let leaves = after.tree.leaves()
+        assert leaves[0] == 2u32
+        assert leaves[1] == 1u32
+        Runtime.close(move rt)
+    }
+}
+
+test "escape cancels a tiled move without touching the tree" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = mrt_tiled_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let slot2 = mrt_slot(rt.state, 2u32)
+        let at = Rect.center(slot2)
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(1u32), button: 1u8, x: at.x, y: at.y, mods: MOD_SUPER,
+        })
+        let _ = handle_event(mut rt, .Motion { x: at.x, y: at.y })
+        let _ = handle_event(mut rt, .KeyPress { keysym: XK_ESCAPE, mods: 0u16, code: 0u8 })
+        assert rt.tiled_move.is_none()
+        let (_, after) = match drag_view_of(rt.state, 1u64) { .Some(v) => v, .None => { Runtime.close(move rt); return } }
+        let leaves = after.tree.leaves()
+        assert leaves[0] == 1u32
+        assert leaves[1] == 2u32
+        Runtime.close(move rt)
+    }
+}
+
+test "slop gesture draws a path and applies the selection on release" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = mrt_tiled_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        assert slop_start(mut rt, 1u32, 1u8, Point { x: 10, y: 10 })
+        let _ = handle_event(mut rt, .Motion { x: 120, y: 90 })
+        let _ = handle_event(mut rt, .Motion { x: 300, y: 240 })
+        match rt.slop.clone() {
+            .Some(g) => assert g.points.len() >= 2u64,
+            .None => assert false,
+        }
+        let fx = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Client(1u32), button: 1u8, x: 300, y: 240,
+        })
+        assert rt.slop.is_none()
+        let spawned = false
+        let configured = false
+        for e in fx.view_of() {
+            match e.clone() {
+                .Spawn { argv } => if argv.len() > 0u64 && argv[0] == SLOP_COMMAND { spawned = true },
+                .Configure { win, rect } => if win == 1u32 { configured = rect.w > 50i32 },
+                _ => {}
+            }
+        }
+        assert spawned
+        assert configured
+        match managed_client_of(rt.state.model, 1u32) {
+            .Some(c) => assert c.mode.placement == .Floating,
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
+test "a slop gesture with no drawn area changes nothing" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = mrt_tiled_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        assert slop_start(mut rt, 1u32, 1u8, Point { x: 10, y: 10 })
+        let fx = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Client(1u32), button: 1u8, x: 10, y: 10,
+        })
+        let spawned = false
+        for e in fx.view_of() {
+            match e.clone() {
+                .Spawn { argv } => { let _ = argv; spawned = true },
+                _ => {}
+            }
+        }
+        assert !spawned
+        match managed_client_of(rt.state.model, 1u32) {
+            .Some(c) => assert c.mode.placement == .Tiling,
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
+test "the draw binding starts a slop gesture" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = mrt_tiled_state()
+        let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+        mon.selected = Option<u32>.Some(1u32)
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), 0u64, mon)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        // Super+Shift+d is the compiled draw_window binding.
+        let _ = handle_event(mut rt, .KeyPress { keysym: 100u32, mods: MOD_SUPER | MOD_SHIFT, code: 0u8 })
+        assert rt.slop.is_some()
+        // Any press ends a key-started gesture.
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(1u32), button: 1u8, x: 200, y: 200, mods: 0u16,
+        })
+        assert rt.slop.is_none()
+        Runtime.close(move rt)
+    }
+}
+
+test "the compiled draw chord resolves to draw_window" {
+    let s = mrt_tiled_state()
+    let cfg = s.config.clone()
+    let a = resolve_key_action(cfg.clone(), Option<u32>.Some(1u32), .Default, 100u32, MOD_SUPER | MOD_SHIFT, 0u16)
+    let b = resolve_key_action(cfg, Option<u32>.None, .Default, 100u32, MOD_SUPER | MOD_SHIFT, 0u16)
+    match a { .Some(r) => assert r.action == named_action("draw_window"), .None => assert false }
+    match b { .Some(r) => assert r.action == named_action("draw_window"), .None => assert false }
+}

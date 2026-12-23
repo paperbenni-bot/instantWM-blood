@@ -427,27 +427,42 @@ pub fn tag_drag_motion(mut d: TagDragState, p: Point, tag_hit: Option<u64>, thre
     d
 }
 
-/// What a tag release should do. The basic port covers views and moving one
-/// window; bulk tag transfers (Shift/Ctrl drag) are not wired yet.
+/// What a tag release should do: view a tag, move the focused window, or
+/// bulk-transfer a tag's windows (Shift swaps, Ctrl moves; Alt follows).
 @derive(std.Eq, std.Show)
 pub enum TagRelease {
     None,
     View(u32),
     DropWindow { win: u32, tags: u32, follow: bool },
+    TransferTags { monitor_id: u64, source: u32, target: u32, mode: TagTransferMode, follow: bool },
 }
 
-/// Release policy from the Rust original: a plain click views the tag, a
-/// drag drops the focused window on the target tag, Alt follows it, and
-/// Alt/Shift clicks move the focused window to the clicked tag.
+/// Release policy from the Rust original (src/mouse/drag/tag.rs):
+/// a plain click views the tag; a drag drops the focused window on the target
+/// tag (Alt follows); Shift/Ctrl during a drag transfer the whole tag instead
+/// (Shift swaps, Ctrl moves, Shift wins); Alt/Shift clicks move the focused
+/// window to the clicked tag.
 pub fn resolve_tag_release(
     d: TagDragState, selected: Option<u32>, final_tag: Option<u32>, mods: u16,
 ) -> TagRelease {
     let alt = mods & MOD_ALT != 0u16
     if d.dragging {
         let tags = match final_tag { .Some(t) => t, .None => return TagRelease.None }
-        match selected {
-            .Some(win) => TagRelease.DropWindow { win, tags, follow: alt },
-            .None => TagRelease.None,
+        let mode: Option<TagTransferMode> = if mods & MOD_SHIFT != 0u16 {
+            Option<TagTransferMode>.Some(.Swap)
+        } else if mods & MOD_CONTROL != 0u16 {
+            Option<TagTransferMode>.Some(.Move)
+        } else {
+            Option<TagTransferMode>.None
+        }
+        match mode {
+            .Some(mode) => TagRelease.TransferTags {
+                monitor_id: d.monitor_id, source: d.initial_tag, target: tags, mode, follow: alt,
+            },
+            .None => match selected {
+                .Some(win) => TagRelease.DropWindow { win, tags, follow: alt },
+                .None => TagRelease.None,
+            },
         }
     } else if alt {
         match selected {
@@ -545,7 +560,11 @@ pub fn apply_bar_position(
         .Spawn(argv) => [.Spawn { argv }],
         .DrawWindow => {
             match rt.state.selected_window() {
-                .Some(w) => { Backend.begin_interactive(w, true); [] },
+                .Some(w) => {
+                    let p = match Backend.pointer_location() { .Some(p) => p, .None => Point { x: 0, y: 0 } }
+                    let _ = slop_start(mut rt, w, button, p)
+                    []
+                }
                 .None => [],
             }
         }
@@ -584,6 +603,17 @@ pub fn apply_bar_release(mut rt: Runtime, button: u8, x: i32, y: i32) -> Vec<Eff
             let _ = set_client_tags(mut rt.state.model, win, tags, rt.state.config.tags.count)
             if follow {
                 let _ = view_tags(mut rt.state.model, rt.state.model.selected_mon, tags, rt.state.config.tags.count)
+            }
+            rt.dirty_layout = true
+            []
+        }
+        .TransferTags { monitor_id, source, target, mode, follow } => {
+            let _ = transfer_tag_clients(
+                mut rt.state.model, monitor_id, source, target, mode, rt.state.config.tags.count,
+            )
+            if follow {
+                rt.state.model.selected_mon = monitor_id
+                let _ = view_tags(mut rt.state.model, monitor_id, target, rt.state.config.tags.count)
             }
             rt.dirty_layout = true
             []
@@ -657,13 +687,991 @@ pub fn floating_edges_at(s: CoreState, p: Point) -> ResizeEdges {
     ResizeEdges.none()
 }
 
-/// Set the cursor for the floating edge under the pointer (only when it
-/// changes, so a motion burst does not flood the backend).
+/// Set the cursor for the resize edge under the pointer (only when it
+/// changes, so a motion burst does not flood the backend). Floating windows
+/// offer their real border; tiled windows offer their border band seams.
 pub fn update_resize_cursor(mut rt: Runtime, x: i32, y: i32) needs { Backend } {
-    let edges = floating_edges_at(rt.state, Point { x, y })
+    let p = Point { x, y }
+    let floating = floating_edges_at(rt.state, p)
+    let edges = if ResizeEdges.any(floating) {
+        floating
+    } else {
+        match client_at_root(rt.state, p) {
+            .Some(win) => tiled_resize_edges_at_border(rt.state, win, p),
+            .None => ResizeEdges.none(),
+        }
+    }
     let shape = edge_cursor(edges)
     if shape != rt.last_cursor {
         rt.last_cursor = shape
         Backend.set_cursor(shape)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tiled pointer interaction (move/reorder with preview, edge resize)
+// ---------------------------------------------------------------------------
+//
+// Ported from the Rust original:
+//   src/mouse/drag/move_drop.rs            tree drop resolution + preview
+//   src/mouse/drag/interactive.rs          active motion / finish of a drag
+//   src/layouts/manager/pointer.rs         pointer insertion, place at point,
+//                                         preview, tree resize start
+//   src/layouts/tree/insertion_planner.rs  hitbox resolve (via insertion_targets)
+//   src/layouts/tree/resize_commands.rs    resize_edge_by_pixels (scoped peers)
+//
+// The X11 backend only provides the pointer grab; every decision below is
+// model policy. `insertion_targets` / `plan_insertion` / `apply_insertion` in
+// layout/insertion_targets.blood do the structural work.
+
+/// Sentinel monitor id for `Backend.create_bar`: the backend creates a
+/// WM-owned helper window instead of a bar. Overlay windows are never
+/// hit-tested, never enter the bar list, and are driven with `Configure`,
+/// `MapWin`/`UnmapWin` and `paint_bar`.
+pub const OVERLAY_MONITOR: u64 = 18446744073709551615u64
+
+/// Thickness of the insertion preview outline strips.
+pub const PREVIEW_EDGE_PX: i32 = 2
+
+/// Brush size and per-segment step cap of the slop path rasterizer.
+pub const SLOP_BRUSH_PX: i32 = 3
+pub const SLOP_MAX_SEGMENT_STEPS: u64 = 2048
+
+/// Minimum useful selection size (Rust mouse/constants.rs MIN_WINDOW_SIZE).
+pub const SLOP_MIN_WINDOW_SIZE: i32 = 50
+/// How far outside the monitor layout a selection may start (SLOP_MARGIN).
+pub const SLOP_MARGIN: i32 = 40
+
+/// Region-selection command and format string (Rust slop.rs
+/// REGION_SELECTION_FORMAT + the backend's region_selection_command).
+pub const SLOP_COMMAND: str = "instantslop"
+pub const SLOP_FORMAT: str = "x%xx%yx%wx%hx"
+
+/// The selected-tag view of one monitor: monitor plus its per-tag state.
+pub fn drag_view_of(s: CoreState, mon_id: u64) -> Option<(Monitor, PerTagState)> {
+    let mi = match Model.monitor_index(s.model, mon_id) { .Some(i) => i, .None => return Option<(Monitor, PerTagState)>.None }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return Option<(Monitor, PerTagState)>.None }
+    let sel = Monitor.selected_tags(mon.clone())
+    let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+    Option<(Monitor, PerTagState)>.Some((mon, pt))
+}
+
+/// Store a per-tag layout tree back into the monitor with id `mon_id`.
+pub fn store_per_tag_tree(mut m: Model, mon_id: u64, tags: u32, move pt: PerTagState) -> bool {
+    let mi = match Model.monitor_index(m, mon_id) { .Some(i) => i, .None => return false }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    mon.per_tag.insert(tags, move pt)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    true
+}
+
+/// One managed client by window id.
+pub fn managed_client_of(m: Model, win: u32) -> Option<Client> {
+    let (mi, ci) = match Model.client_location(m, win) {
+        .Some(v) => v,
+        .None => return Option<Client>.None,
+    }
+    match m.monitors.get_cloned(mi) {
+        .Some(mon) => mon.clients.get_cloned(ci),
+        .None => Option<Client>.None,
+    }
+}
+
+/// Replace one managed client in place.
+pub fn replace_client(mut m: Model, win: u32, move c: Client) -> bool {
+    let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return false }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    true
+}
+
+/// Minimum slot size per client of a monitor, matching arrange.blood's map.
+pub fn insertion_minimums(mon: Monitor, inner_gap: i32) -> Map<u32, Size> {
+    let out: Map<u32, Size> = Map.new()
+    for c in mon.clients.view_of() {
+        out.insert(c.win, min_slot_size(c.clone(), c.border_width, inner_gap, mon.bar_height))
+    }
+    out
+}
+
+/// The insertion target a pointer position selects from a target list: the
+/// nearest band centre (first wins ties, Rust HitboxEdges + EdgeBands).
+pub fn target_at_point(targets: Vec<InsertionTarget>, p: Point) -> Option<InsertionTarget> {
+    match nearest_target_index(targets.clone(), p) {
+        .Some(i) => targets.get_cloned(i),
+        .None => Option<InsertionTarget>.None,
+    }
+}
+
+/// Preview rectangle of one target: the slot the source would occupy after
+/// the plan, or None when the plan is not viable.
+pub fn target_preview(
+    tree: LayoutTree, source: u32, target: InsertionTarget, work: Rect, minimums: Map<u32, Size>,
+) -> Option<Rect> {
+    match plan_insertion(tree, source, target, work, minimums) {
+        .Some(plan) => Option<Rect>.Some(plan.source_slot),
+        .None => Option<Rect>.None,
+    }
+}
+
+/// The tiled move/reorder drag: armed on a press, advanced by motion, applied
+/// on the matching release.
+@derive(std.Eq, std.Show)
+pub struct TiledMoveDrag {
+    pub win: u32,
+    pub button: u8,
+    pub start: Point,
+    pub last: Point,
+    pub monitor_id: u64,
+    pub tags: u32,
+    pub target: Option<InsertionTarget>,
+    pub preview: Option<Rect>,
+}
+
+/// Arm a tiled move for `win` when its monitor is in the Tiled presentation
+/// and the client is a normal tiling window (Rust
+/// uses_manual_tree_pointer_interaction).
+pub fn tiled_move_begin(s: CoreState, win: u32, button: u8, start: Point) -> Option<TiledMoveDrag> {
+    let c = match managed_client_of(s.model, win) { .Some(c) => c, .None => return Option<TiledMoveDrag>.None }
+    if !ClientMode.is_normal_tiling(c.mode) { return Option<TiledMoveDrag>.None }
+    let mon_id = match Model.monitor_of_client(s.model, win) { .Some(id) => id, .None => return Option<TiledMoveDrag>.None }
+    let (mon, pt) = match drag_view_of(s, mon_id) { .Some(v) => v, .None => return Option<TiledMoveDrag>.None }
+    if pt.presentation != .Tiled { return Option<TiledMoveDrag>.None }
+    Option<TiledMoveDrag>.Some(TiledMoveDrag {
+        win, button, start, last: start, monitor_id: mon_id,
+        tags: Monitor.selected_tags(mon),
+        target: Option<InsertionTarget>.None,
+        preview: Option<Rect>.None,
+    })
+}
+
+/// Plan the insertion under the pointer: enumerate targets for this drag,
+/// pick the one nearest the pointer and project its resulting source slot.
+pub fn tiled_move_plan(s: CoreState, move d: TiledMoveDrag, p: Point) -> TiledMoveDrag {
+    d.last = p
+    let (mon, pt) = match drag_view_of(s, d.monitor_id) {
+        .Some(v) => v,
+        .None => {
+            d.target = Option<InsertionTarget>.None
+            d.preview = Option<Rect>.None
+            return d
+        }
+    }
+    let work = Monitor.work_rect(mon.clone())
+    let minimums = insertion_minimums(mon, s.config.layout.inner_gap)
+    let targets = insertion_targets(
+        pt.tree, work, Option<u32>.Some(d.win), s.config.layout.pointer_edge_fraction, minimums.clone(),
+    )
+    match target_at_point(targets, p) {
+        .Some(t) => {
+            d.target = Option<InsertionTarget>.Some(t)
+            d.preview = target_preview(pt.tree, d.win, t, work, minimums)
+        }
+        .None => {
+            d.target = Option<InsertionTarget>.None
+            d.preview = Option<Rect>.None
+        }
+    }
+    d
+}
+
+/// Apply the planned target to the per-tag tree. Returns whether the tree
+/// changed (a cancelled or self-centre drop is a no-op).
+pub fn tiled_move_apply(mut s: CoreState, d: TiledMoveDrag) -> bool {
+    let target = match d.target { .Some(t) => t, .None => return false }
+    if target.target == d.win && target.side.is_none() { return false }
+    let (mon, pt) = match drag_view_of(s, d.monitor_id) { .Some(v) => v, .None => return false }
+    let work = Monitor.work_rect(mon.clone())
+    let minimums = insertion_minimums(mon, s.config.layout.inner_gap)
+    match plan_insertion(pt.tree, d.win, target, work, minimums) {
+        .Some(_plan) => {
+            let next_id = pt.tree.next_split_id
+            let tree = apply_insertion(pt.tree, d.win, target, next_id)
+            pt.tree = move tree
+            let _ = store_per_tag_tree(mut s.model, d.monitor_id, d.tags, move pt)
+            true
+        }
+        .None => false,
+    }
+}
+
+// ---- tiled edge resize ----
+
+/// A tiled tree-resize drag: the press captured an origin tree and the
+/// side(s) the pointer grabbed; motion replays the resize from that origin.
+pub struct TiledTreeResize {
+    pub win: u32,
+    pub button: u8,
+    pub edges: ResizeEdges,
+    pub start: Point,
+    pub last: Point,
+    pub monitor_id: u64,
+    pub tags: u32,
+    pub origin: LayoutTree,
+}
+
+/// Whether the deepest split on `side`'s axis containing `win` has a peer on
+/// that side (Rust LayoutTree::can_resize_side).
+pub fn tree_can_resize_side(t: LayoutTree, win: u32, side: Side) -> bool {
+    match t.root {
+        .Some(r) => node_can_resize_side(r, win, side),
+        .None => false,
+    }
+}
+
+fn node_can_resize_side(n: Node, win: u32, side: Side) -> bool {
+    match n {
+        .Window(_) => false,
+        .Split { axis, children, .. } => {
+            let idx: i64 = -1
+            let i: u64 = 0
+            for c in children.view_of() {
+                if Node.contains(c.node.clone(), win) { idx = i.to_i64() }
+                i += 1
+            }
+            if idx < 0 { return false }
+            let idx = idx.to_u64()
+            if node_can_resize_side(children[idx].node.clone(), win, side) { return true }
+            let has_neighbor = if Side.is_leading(side) { idx > 0 } else { idx + 1 < children.len() }
+            axis == Side.axis(side) && has_neighbor
+        }
+    }
+}
+
+/// Edges of the client rectangle a hit point requests (Rust
+/// ResizeDirection::from_hit: thirds, corners in the outer thirds).
+pub fn resize_edges_from_hit(size: Size, hit: Point) -> ResizeEdges {
+    let out = ResizeEdges.none()
+    let w = size.w
+    let h = size.h
+    if hit.y > h / 2 {
+        if hit.x < w / 3 {
+            if hit.y < 2 * h / 3 { out.left = true } else { out.left = true; out.bottom = true }
+        } else if hit.x > 2 * w / 3 {
+            if hit.y < 2 * h / 3 { out.right = true } else { out.right = true; out.bottom = true }
+        } else {
+            out.bottom = true
+        }
+    } else if hit.x < w / 3 {
+        if hit.y > h / 3 { out.left = true } else { out.left = true; out.top = true }
+    } else if hit.x > 2 * w / 3 {
+        if hit.y > h / 3 { out.right = true } else { out.right = true; out.top = true }
+    } else if hit.y > h / 3 {
+        out.bottom = true
+    } else {
+        out.top = true
+    }
+    out
+}
+
+/// Narrow a requested hit to seams that actually exist (Rust
+/// available_tree_resize_direction): requested edges first, else the nearest
+/// real seam, dropping the weaker axis when both remain.
+pub fn available_resize_edges(
+    req: ResizeEdges, can_left: bool, can_right: bool, can_top: bool, can_bottom: bool,
+    hit: Point, size: Size,
+) -> ResizeEdges {
+    let h: Option<Side> = if req.left && can_left { .Some(.Left) }
+        else if req.right && can_right { .Some(.Right) } else { .None }
+    let v: Option<Side> = if req.top && can_top { .Some(.Top) }
+        else if req.bottom && can_bottom { .Some(.Bottom) } else { .None }
+    if h.is_none() && v.is_none() {
+        let h2: Option<Side> = match (can_left, can_right) {
+            (true, true) => .Some(if hit.x < size.w / 2 { .Left } else { .Right }),
+            (true, false) => .Some(.Left),
+            (false, true) => .Some(.Right),
+            _ => .None,
+        }
+        let v2: Option<Side> = match (can_top, can_bottom) {
+            (true, true) => .Some(if hit.y < size.h / 2 { .Top } else { .Bottom }),
+            (true, false) => .Some(.Top),
+            (false, true) => .Some(.Bottom),
+            _ => .None,
+        }
+        if h2.is_some() && v2.is_some() {
+            let hd = if hit.x < size.w - hit.x { hit.x } else { size.w - hit.x }
+            let vd = if hit.y < size.h - hit.y { hit.y } else { size.h - hit.y }
+            if hd <= vd {
+                return ResizeEdges { left: false, right: false, top: v2 == .Some(.Top), bottom: v2 == .Some(.Bottom) }
+            }
+            return ResizeEdges { left: h2 == .Some(.Left), right: h2 == .Some(.Right), top: false, bottom: false }
+        }
+        let out = ResizeEdges.none()
+        match h2 { .Some(s) => if s == .Left { out.left = true } else { out.right = true }, .None => {} }
+        match v2 { .Some(s) => if s == .Top { out.top = true } else { out.bottom = true }, .None => {} }
+        return out
+    }
+    let out = ResizeEdges.none()
+    match h { .Some(s) => if s == .Left { out.left = true } else { out.right = true }, .None => {} }
+    match v { .Some(s) => if s == .Top { out.top = true } else { out.bottom = true }, .None => {} }
+    out
+}
+
+/// Border band of a tiled window that counts as a resize handle for a plain
+/// left press (Rust mouse/constants.rs RESIZE_BORDER_ZONE).
+pub const RESIZE_BORDER_ZONE: i32 = 30
+
+/// Which edges of `win` under root point `p` can start a tree resize.
+pub fn tiled_resize_edges_at(s: CoreState, win: u32, p: Point) -> ResizeEdges {
+    let c = match managed_client_of(s.model, win) { .Some(c) => c, .None => return ResizeEdges.none() }
+    if !ClientMode.is_normal_tiling(c.mode) { return ResizeEdges.none() }
+    let mon_id = match Model.monitor_of_client(s.model, win) { .Some(id) => id, .None => return ResizeEdges.none() }
+    let (_mon, pt) = match drag_view_of(s, mon_id) { .Some(v) => v, .None => return ResizeEdges.none() }
+    if pt.presentation != .Tiled { return ResizeEdges.none() }
+    let tree = pt.tree
+    let hit = Point { x: p.x - c.geo.x, y: p.y - c.geo.y }
+    let size = Size { w: c.geo.w, h: c.geo.h }
+    let req = resize_edges_from_hit(size, hit)
+    available_resize_edges(
+        req,
+        tree_can_resize_side(tree.clone(), win, .Left),
+        tree_can_resize_side(tree.clone(), win, .Right),
+        tree_can_resize_side(tree.clone(), win, .Top),
+        tree_can_resize_side(tree, win, .Bottom),
+        hit, size,
+    )
+}
+
+/// Like `tiled_resize_edges_at`, but only inside the window's border band.
+/// Plain left presses use this so an ordinary click in the middle of a
+/// window still focuses instead of resizing (Rust's hover resize offers are
+/// restricted to borders and inner gaps the same way).
+pub fn tiled_resize_edges_at_border(s: CoreState, win: u32, p: Point) -> ResizeEdges {
+    let c = match managed_client_of(s.model, win) { .Some(c) => c, .None => return ResizeEdges.none() }
+    if !ResizeEdges.any(edge_hit(c.geo, p, RESIZE_BORDER_ZONE)) { return ResizeEdges.none() }
+    tiled_resize_edges_at(s, win, p)
+}
+
+/// Arm a tiled resize when the pointer grabbed a real seam.
+pub fn tiled_resize_begin(
+    s: CoreState, win: u32, button: u8, edges: ResizeEdges, start: Point,
+) -> Option<TiledTreeResize> {
+    if !ResizeEdges.any(edges) { return Option<TiledTreeResize>.None }
+    let mon_id = match Model.monitor_of_client(s.model, win) { .Some(id) => id, .None => return Option<TiledTreeResize>.None }
+    let (mon, pt) = match drag_view_of(s, mon_id) { .Some(v) => v, .None => return Option<TiledTreeResize>.None }
+    Option<TiledTreeResize>.Some(TiledTreeResize {
+        win, button, edges, start, last: start, monitor_id: mon_id,
+        tags: Monitor.selected_tags(mon), origin: pt.tree,
+    })
+}
+
+fn frect_of_rect(r: Rect) -> FRect {
+    FRect { x: r.x.to_f64(), y: r.y.to_f64(), w: r.w.to_f64(), h: r.h.to_f64() }
+}
+
+fn axis_size_f(r: FRect, axis: Axis) -> f64 {
+    match axis { .Vertical => r.w, .Horizontal => r.h }
+}
+
+/// Rectangles of a split's children inside `rect` (fractional, same
+/// distribution as Node.assign).
+fn child_frects(axis: Axis, children: Vec<WeightedNode>, rect: FRect) -> Vec<FRect> {
+    let out: Vec<FRect> = []
+    let offset = 0.0
+    let count = children.len()
+    let index: u64 = 0
+    for c in children.view_of() {
+        let extent = if index + 1 == count { 1.0 - offset } else { c.weight }
+        match axis {
+            .Vertical => out.push(FRect { x: rect.x + rect.w * offset, y: rect.y, w: rect.w * extent, h: rect.h }),
+            .Horizontal => out.push(FRect { x: rect.x, y: rect.y + rect.h * offset, w: rect.w, h: rect.h * extent }),
+        }
+        offset += extent
+        index += 1
+    }
+    out
+}
+
+fn node_edge_span(n: Node, win: u32, side: Side, rect: FRect) -> Option<f64> {
+    match n {
+        .Window(_) => Option<f64>.None,
+        .Split { axis, children, .. } => {
+            let idx: i64 = -1
+            let i: u64 = 0
+            for c in children.view_of() {
+                if Node.contains(c.node.clone(), win) { idx = i.to_i64() }
+                i += 1
+            }
+            if idx < 0 { return Option<f64>.None }
+            let idx = idx.to_u64()
+            let rects = child_frects(axis, children.clone(), rect)
+            let inner = rects[idx]
+            match node_edge_span(children[idx].node.clone(), win, side, inner) {
+                .Some(v) => return Option<f64>.Some(v),
+                .None => {}
+            }
+            let has_neighbor = if Side.is_leading(side) { idx > 0 } else { idx + 1 < children.len() }
+            if axis == Side.axis(side) && has_neighbor {
+                return Option<f64>.Some(axis_size_f(rect, axis))
+            }
+            Option<f64>.None
+        }
+    }
+}
+
+/// Physical pixel span of the run the grabbed edge resizes (Rust
+/// resize_edge_span * layout span): the deepest on-axis split's rectangle.
+pub fn resize_edge_span_px(t: LayoutTree, win: u32, side: Side, work: Rect) -> Option<f64> {
+    match t.root {
+        .Some(r) => node_edge_span(r, win, side, frect_of_rect(work)),
+        .None => Option<f64>.None,
+    }
+}
+
+/// Pixel motion translated into a weight delta for one edge. Leading edges
+/// move the boundary with the pointer, so their delta is negated.
+pub fn resize_weight_delta(span_px: f64, pixels: i32, leading: bool) -> f64 {
+    if span_px <= 0.0 { return 0.0 }
+    let edge = pixels.to_f64() / span_px
+    if leading { 0.0 - edge } else { edge }
+}
+
+fn clamp_weight_min(min_weight: f64) -> f64 {
+    if min_weight < 0.001 { 0.001 } else if min_weight > 0.49 { 0.49 } else { min_weight }
+}
+
+fn f64_abs(v: f64) -> f64 { if v < 0.0 { 0.0 - v } else { v } }
+
+/// Resize the deepest split on `side`'s axis containing `source`, letting only
+/// peers on the grabbed side yield space (Rust resize_deepest_edge_by with
+/// PeerScope::BeforeTarget/AfterTarget).
+pub fn Node.resize_edge_in(move n: Node, source: u32, side: Side, delta: f64, min_weight: f64) -> Node {
+    match n {
+        .Window(w) => .Window(w),
+        .Split { id, axis, children } => {
+            let idx: i64 = -1
+            let i: u64 = 0
+            for c in children.view_of() {
+                if Node.contains(c.node.clone(), source) { idx = i.to_i64() }
+                i += 1
+            }
+            if idx < 0 { return .Split { id, axis, children } }
+            let idx = idx.to_u64()
+            let target = children[idx].clone()
+            let resized = Node.resize_edge_in(target.node.clone(), source, side, delta, min_weight)
+            if resized != target.node {
+                let out: Vec<WeightedNode> = []
+                let j: u64 = 0
+                for c in move children {
+                    if j == idx { out.push(WeightedNode { node: resized.clone(), weight: c.weight }) }
+                    else { out.push(c) }
+                    j += 1
+                }
+                return make_split(id, axis, move out) ?? .Split { id, axis, children: [] }
+            }
+            if axis != Side.axis(side) { return .Split { id, axis, children } }
+            // Peer scope: only children on the grabbed side may give space.
+            let peer_count: u64 = if Side.is_leading(side) { idx } else { children.len() - idx - 1u64 }
+            if peer_count == 0u64 { return .Split { id, axis, children } }
+            let current = children[idx].weight
+            let selected_peer = 0.0
+            let j: u64 = 0
+            for c in children.view_of() {
+                let is_peer = if Side.is_leading(side) { j < idx } else { j > idx }
+                if is_peer { selected_peer += c.weight }
+                j += 1
+            }
+            let adjustable = current + selected_peer
+            let peer_weight = adjustable - current
+            let configured = clamp_weight_min(min_weight)
+            let peer_f = peer_count.to_f64()
+            let share = 0.5 * adjustable / (peer_f + 1.0)
+            let minimum = if configured < share { configured } else { share }
+            let maximum = adjustable - minimum * peer_f
+            if maximum <= minimum + 0.000000001 || peer_weight <= 0.000000001 {
+                return .Split { id, axis, children }
+            }
+            let requested = current + delta
+            let clamped = if requested < minimum { minimum } else if requested > maximum { maximum } else { requested }
+            if f64_abs(clamped - current) < 0.000000001 { return .Split { id, axis, children } }
+            let peer_scale = (adjustable - clamped) / peer_weight
+            let out: Vec<WeightedNode> = []
+            let k: u64 = 0
+            for c in move children {
+                if k == idx {
+                    out.push(WeightedNode { node: c.node, weight: clamped })
+                } else if (if Side.is_leading(side) { k < idx } else { k > idx }) {
+                    out.push(WeightedNode { node: c.node, weight: c.weight * peer_scale })
+                } else {
+                    out.push(c)
+                }
+                k += 1
+            }
+            make_split(id, axis, move out) ?? .Split { id, axis, children: [] }
+        }
+    }
+}
+
+/// Apply one edge motion to a tree.
+pub fn LayoutTree.resize_edge(move t: LayoutTree, win: u32, side: Side, delta: f64, min_weight: f64) -> LayoutTree {
+    match t.root.clone() {
+        .Some(r) => LayoutTree { root: .Some(Node.resize_edge_in(r, win, side, delta, min_weight)), ..t },
+        .None => t,
+    }
+}
+
+/// Replay a resize drag from its origin at `p` and store the result.
+pub fn tiled_resize_motion(mut s: CoreState, move d: TiledTreeResize, p: Point) -> TiledTreeResize {
+    d.last = p
+    let (mon, pt) = match drag_view_of(s, d.monitor_id) { .Some(v) => v, .None => return d }
+    let work = Monitor.work_rect(mon)
+    let min_weight = s.config.layout.minimum_weight
+    let tree = d.origin.clone()
+    if d.edges.left || d.edges.right {
+        let side: Side = if d.edges.left { .Left } else { .Right }
+        let pixels = p.x - d.start.x
+        match resize_edge_span_px(d.origin.clone(), d.win, side, work) {
+            .Some(span) => {
+                let delta = resize_weight_delta(span, pixels, Side.is_leading(side))
+                tree = tree.resize_edge(d.win, side, delta, min_weight)
+            }
+            .None => {}
+        }
+    }
+    if d.edges.top || d.edges.bottom {
+        let side: Side = if d.edges.top { .Top } else { .Bottom }
+        let pixels = p.y - d.start.y
+        match resize_edge_span_px(d.origin.clone(), d.win, side, work) {
+            .Some(span) => {
+                let delta = resize_weight_delta(span, pixels, Side.is_leading(side))
+                tree = tree.resize_edge(d.win, side, delta, min_weight)
+            }
+            .None => {}
+        }
+    }
+    pt.tree = move tree
+    let _ = store_per_tag_tree(mut s.model, d.monitor_id, d.tags, move pt)
+    d
+}
+
+// ---- slop drawing gesture ----
+
+/// One rasterized path dot (a brush square).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct PathDot { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+/// A freehand draw gesture: the pinned window, the button that owns it, and
+/// the sampled polyline (first and last points always kept).
+@derive(std.Eq, std.Show)
+pub struct SlopGesture {
+    pub win: u32,
+    pub button: u8,
+    pub points: Vec<Point>,
+    pub start: Point,
+    pub last: Point,
+}
+
+pub fn slop_begin(win: u32, button: u8, p: Point) -> SlopGesture {
+    SlopGesture { win, button, points: [p], start: p, last: p }
+}
+
+/// Append a sample when the pointer moved at least `min_step` from the last
+/// kept point, so a motion burst does not grow the path without bound.
+pub fn slop_motion(move g: SlopGesture, p: Point, min_step: i32) -> SlopGesture {
+    g.last = p
+    if g.points.is_empty() { return g }
+    let last = g.points[g.points.len() - 1u64]
+    if manhattan(last, p) >= min_step { g.points.push(p) }
+    g
+}
+
+/// Bounding rectangle of a path (the drawn selection geometry).
+pub fn slop_bounds(points: Vec<Point>) -> Option<Rect> {
+    if points.len() < 2 { return Option<Rect>.None }
+    let first = points[0]
+    let left = first.x
+    let top = first.y
+    let right = first.x
+    let bottom = first.y
+    for p in points.view_of() {
+        if p.x < left { left = p.x }
+        if p.y < top { top = p.y }
+        if p.x > right { right = p.x }
+        if p.y > bottom { bottom = p.y }
+    }
+    Option<Rect>.Some(Rect {
+        x: left, y: top,
+        w: if right - left < 1 { 1 } else { right - left },
+        h: if bottom - top < 1 { 1 } else { bottom - top },
+    })
+}
+
+/// Top-left corner of the union of every monitor (Rust monitor_layout_origin).
+pub fn monitor_layout_origin(m: Model) -> Point {
+    let out = Point { x: 0, y: 0 }
+    let first = true
+    for mon in m.monitors.view_of() {
+        if first {
+            out.x = mon.rect.x
+            out.y = mon.rect.y
+            first = false
+        } else {
+            if mon.rect.x < out.x { out.x = mon.rect.x }
+            if mon.rect.y < out.y { out.y = mon.rect.y }
+        }
+    }
+    out
+}
+
+/// Whether a drawn selection is a useful window size for `c` (Rust
+/// is_valid_window_size): min size, near the layout origin, and a real change.
+pub fn slop_geometry_valid(c: Client, rect: Rect, origin: Point) -> bool {
+    rect.w > SLOP_MIN_WINDOW_SIZE && rect.h > SLOP_MIN_WINDOW_SIZE
+        && rect.x > origin.x - SLOP_MARGIN && rect.y > origin.y - SLOP_MARGIN
+        && (i32_abs(c.geo.w - rect.w) > 20 || i32_abs(c.geo.h - rect.h) > 20
+            || i32_abs(c.geo.x - rect.x) > 20 || i32_abs(c.geo.y - rect.y) > 20)
+}
+
+/// Rasterize a polyline into brush squares, stepping along the major axis and
+/// capping each segment so an extreme jump cannot build an unbounded list.
+pub fn path_dots(points: Vec<Point>, brush: i32) -> Vec<PathDot> {
+    let out: Vec<PathDot> = []
+    if points.len() < 2 { return out }
+    let b = if brush < 1 { 1 } else { brush }
+    let i: u64 = 1
+    while i < points.len() {
+        let a = points[i - 1]
+        let c = points[i]
+        let dx = c.x - a.x
+        let dy = c.y - a.y
+        let steps = if i32_abs(dx) > i32_abs(dy) { i32_abs(dx) } else { i32_abs(dy) }
+        if steps > 0 {
+            let raw = steps.to_u64()
+            let n = if raw > SLOP_MAX_SEGMENT_STEPS { SLOP_MAX_SEGMENT_STEPS } else { raw }
+            let k: u64 = 0
+            while k <= n {
+                let x = a.x.to_i64() + dx.to_i64() * k.to_i64() / n.to_i64()
+                let y = a.y.to_i64() + dy.to_i64() * k.to_i64() / n.to_i64()
+                out.push(PathDot { x: x.to_i32() - b / 2, y: y.to_i32() - b / 2, w: b, h: b })
+                k += 1
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Geometry argument for the region-selection command: the shared format with
+/// the drawn rectangle filled in, e.g. `x100x200x800x600x`.
+pub fn slop_geometry_text(r: Rect) -> str {
+    "x${r.x}x${r.y}x${r.w}x${r.h}x"
+}
+
+/// The region-selection command for a finished drawing. The Rust original
+/// lets the tool draw and passes only `-f`; this port draws the selection
+/// itself, so the geometry travels as a positional argument in the same
+/// format (a slop-compatible helper can consume either).
+pub fn slop_argv(command: str, r: Rect) -> Vec<str> {
+    [command.clone(), "-f".clone(), SLOP_FORMAT.clone(), slop_geometry_text(r)]
+}
+
+/// Resize a window to a drawn rectangle, promoting it to floating first
+/// (Rust slop.rs apply_window_resize).
+pub fn slop_apply(mut s: CoreState, win: u32, rect: Rect) -> Vec<Effect> {
+    let fx = set_placement(mut s.model, win, true)
+    let out = fx
+    match managed_client_of(s.model, win) {
+        .Some(c) => {
+            let mon_id = match Model.monitor_of_client(s.model, win) { .Some(id) => id, .None => return out }
+            let mon = match drag_view_of(s, mon_id) { .Some(v) => v.0, .None => return out }
+            let work = Monitor.work_rect(mon)
+            let cc = c
+            Client.update_geometry(mut cc, rect)
+            Client.save_floating_geometry(mut cc, rect, work)
+            let _ = replace_client(mut s.model, win, move cc)
+            out.push(.Configure { win, rect })
+        }
+        .None => {}
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Bulk tag transfer (src/tags/client_tags.rs transfer_tag_clients)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum TagTransferMode { Move, Swap }
+
+/// Move or exchange tag membership of the ordinary windows of one monitor
+/// without switching its view. Hidden windows participate; scratchpads and
+/// unrelated tag memberships stay put. Returns whether anything changed.
+pub fn transfer_tag_clients(
+    mut m: Model, mon_id: u64, source: u32, target: u32, mode: TagTransferMode, num_tags: u32,
+) -> bool {
+    let valid = tag_all(num_tags)
+    let source = source & valid
+    let target = target & valid
+    if source == 0 || target == 0 || source == target { return false }
+    let mi = match Model.monitor_index(m, mon_id) { .Some(i) => i, .None => return false }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    let changed = false
+    let new_clients: Vec<Client> = []
+    for c in mon.clients.view_of() {
+        let cc = c.clone()
+        if !Client.is_scratchpad(cc) {
+            let on_source = tag_intersects(cc.tags, source)
+            let on_target = tag_intersects(cc.tags, target)
+            let next = match mode {
+                .Move => if on_source { (cc.tags & (4294967295u32 ^ source)) | target } else { cc.tags },
+                .Swap => if on_source != on_target { cc.tags ^ source ^ target } else { cc.tags },
+            }
+            if next != cc.tags {
+                cc.is_sticky = false
+                cc.tags = next
+                mon.record_focus(next, cc.win)
+                changed = true
+            }
+        }
+        new_clients.push(move cc)
+    }
+    if !changed { return false }
+    mon.clients = move new_clients
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Pointer gesture runtime glue (overlay presentation + event routing)
+// ---------------------------------------------------------------------------
+//
+// Overlay windows are WM-owned helper windows created through the bar-window
+// path with `OVERLAY_MONITOR` as the monitor id (see the constant above). They
+// are painted with the ordinary `PaintList` protocol. Pointer gestures grab
+// through one of those windows rather than through a client, so the backend's
+// drag transport never moves or resizes the client being dragged.
+
+/// Overlay helper windows owned by the runtime.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct OverlayState {
+    /// Four outline strips (top, bottom, left, right) of the insertion preview.
+    pub preview_wins: [u32; 4],
+    pub preview_ready: bool,
+    pub preview_shown: bool,
+    /// Full-screen surface of the slop path.
+    pub path_win: u32,
+    pub path_ready: bool,
+    pub path_shown: bool,
+    /// The window pointer gestures grab through.
+    pub grab_win: u32,
+}
+
+pub fn OverlayState.new() -> OverlayState {
+    OverlayState {
+        preview_wins: [0u32; 4], preview_ready: false, preview_shown: false,
+        path_win: 0u32, path_ready: false, path_shown: false, grab_win: 0u32,
+    }
+}
+
+pub fn at_least_one(v: i32) -> i32 { if v < 1 { 1 } else { v } }
+
+/// Background of the slop path overlay (a dimmed selection surface).
+pub fn slop_overlay_bg() -> PaintColor {
+    PaintColor { r: 24u8, g: 24u8, b: 32u8, a: 255u8 }
+}
+
+/// The four outline strips of a preview rectangle: top, bottom, left, right.
+pub fn preview_strips(rect: Rect, thickness: i32) -> [Rect; 4] {
+    let t = at_least_one(thickness)
+    let r = rect
+    if r.w < 1 { r.w = 1 }
+    if r.h < 1 { r.h = 1 }
+    let bottom_y = if Rect.bottom(r) - t < r.y { r.y } else { Rect.bottom(r) - t }
+    let right_x = if Rect.right(r) - t < r.x { r.x } else { Rect.right(r) - t }
+    [
+        Rect { x: r.x, y: r.y, w: r.w, h: t },
+        Rect { x: r.x, y: bottom_y, w: r.w, h: t },
+        Rect { x: r.x, y: r.y, w: t, h: r.h },
+        Rect { x: right_x, y: r.y, w: t, h: r.h },
+    ]
+}
+
+/// Take the pointer grab for a WM gesture through the grab overlay. The
+/// overlay is created on first use; a backend without real windows (the fake
+/// used by VM tests) returns false and the gesture still tracks in the model.
+pub fn pointer_grab_begin(mut rt: Runtime) -> bool needs { Backend } {
+    let ov = rt.overlay
+    if ov.grab_win == 0u32 {
+        let w = Backend.create_bar(OVERLAY_MONITOR, Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 })
+        ov.grab_win = w
+        rt.overlay = ov
+    }
+    if rt.overlay.grab_win == 0u32 { return false }
+    // Map before grabbing: an unmapped grab window is not viewable.
+    Backend.apply(.MapWin(rt.overlay.grab_win))
+    Backend.begin_interactive(rt.overlay.grab_win, false)
+    true
+}
+
+/// Drop the pointer-grab overlay again, so its pixel cannot swallow a later
+/// click once the gesture is over.
+pub fn pointer_grab_end(mut rt: Runtime) needs { Backend } {
+    if rt.overlay.grab_win != 0u32 { Backend.apply(.UnmapWin(rt.overlay.grab_win)) }
+}
+
+/// Show (or update) the hollow insertion preview at `rect`.
+pub fn overlay_preview_show(mut rt: Runtime, rect: Rect) needs { Backend } {
+    let ov = rt.overlay
+    if !ov.preview_ready {
+        let i: u64 = 0
+        while i < 4u64 {
+            ov.preview_wins[i] = Backend.create_bar(OVERLAY_MONITOR, Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 })
+            i += 1
+        }
+        ov.preview_ready = true
+    }
+    let strips = preview_strips(rect, PREVIEW_EDGE_PX)
+    let color = PaintColor.of(rt.state.config.colors.border.snap)
+    let i: u64 = 0
+    while i < 4u64 {
+        let win = ov.preview_wins[i]
+        if win != 0u32 {
+            let r = strips[i]
+            Backend.apply(.Configure { win, rect: r })
+            let list = PaintList.new(r.w, r.h)
+            list.rect(0i32, 0i32, r.w, r.h, color)
+            Backend.paint_bar(win, list)
+            Backend.apply(.MapWin(win))
+        }
+        i += 1
+    }
+    ov.preview_shown = true
+    rt.overlay = ov
+}
+
+/// Hide the insertion preview strips.
+pub fn overlay_preview_hide(mut rt: Runtime) needs { Backend } {
+    let ov = rt.overlay
+    if !ov.preview_shown { return }
+    let i: u64 = 0
+    while i < 4u64 {
+        let win = ov.preview_wins[i]
+        if win != 0u32 { Backend.apply(.UnmapWin(win)) }
+        i += 1
+    }
+    ov.preview_shown = false
+    rt.overlay = ov
+}
+
+/// Show (or update) the slop path overlay for `points`.
+pub fn overlay_path_show(mut rt: Runtime, screen: Rect, points: Vec<Point>) needs { Backend } {
+    let ov = rt.overlay
+    if !ov.path_ready {
+        ov.path_win = Backend.create_bar(OVERLAY_MONITOR, screen)
+        ov.path_ready = true
+    }
+    let win = ov.path_win
+    if win == 0u32 { rt.overlay = ov; return }
+    if !ov.path_shown {
+        Backend.apply(.MapWin(win))
+        ov.path_shown = true
+    }
+    rt.overlay = ov
+    let list = PaintList.new(screen.w, screen.h)
+    list.rect(0i32, 0i32, screen.w, screen.h, slop_overlay_bg())
+    let color = PaintColor.of(rt.state.config.colors.border.snap)
+    for d in path_dots(points, SLOP_BRUSH_PX).view_of() {
+        list.rect(d.x, d.y, d.w, d.h, color)
+    }
+    Backend.paint_bar(win, list)
+}
+
+/// Hide the slop path overlay.
+pub fn overlay_path_hide(mut rt: Runtime) needs { Backend } {
+    let ov = rt.overlay
+    if !ov.path_shown { return }
+    if ov.path_win != 0u32 { Backend.apply(.UnmapWin(ov.path_win)) }
+    ov.path_shown = false
+    rt.overlay = ov
+}
+
+/// Advance the active tiled move: re-plan under the pointer, show or hide the
+/// insertion preview and keep the layout re-asserted (the backend's drag
+/// transport may have moved the client; the tiled slot owns it).
+pub fn update_tiled_move(mut rt: Runtime, x: i32, y: i32) needs { Backend } {
+    let d = match rt.tiled_move.clone() { .Some(d) => d, .None => return }
+    let planned = tiled_move_plan(rt.state, move d, Point { x, y })
+    match planned.preview {
+        .Some(rect) => overlay_preview_show(mut rt, rect),
+        .None => overlay_preview_hide(mut rt),
+    }
+    rt.tiled_move = Option<TiledMoveDrag>.Some(planned)
+}
+
+/// Finish the active tiled move on its release: drop preview, apply the
+/// planned insertion to the per-tag tree. Returns whether the release was
+/// consumed (matching button).
+pub fn finish_tiled_move(mut rt: Runtime, button: u8) -> bool needs { Backend } {
+    let d = match rt.tiled_move.clone() { .Some(d) => d, .None => return false }
+    if d.button != button { return false }
+    rt.tiled_move = Option<TiledMoveDrag>.None
+    overlay_preview_hide(mut rt)
+    pointer_grab_end(mut rt)
+    let changed = tiled_move_apply(mut rt.state, d)
+    if changed { rt.dirty_layout = true }
+    true
+}
+
+/// Advance the active tiled resize from its origin.
+pub fn update_tiled_resize(mut rt: Runtime, x: i32, y: i32) {
+    let d = match rt.tiled_resize.clone() { .Some(d) => d, .None => return }
+    let next = tiled_resize_motion(mut rt.state, move d, Point { x, y })
+    rt.tiled_resize = Option<TiledTreeResize>.Some(next)
+    rt.dirty_layout = true
+}
+
+/// Finish the active tiled resize. Returns whether the release was consumed.
+pub fn finish_tiled_resize(mut rt: Runtime, button: u8) -> bool needs { Backend } {
+    let d = match rt.tiled_resize.clone() { .Some(d) => d, .None => return false }
+    if d.button != button { return false }
+    rt.tiled_resize = Option<TiledTreeResize>.None
+    pointer_grab_end(mut rt)
+    true
+}
+
+/// Start a slop drawing gesture for `win` (pinned now, Rust slop.rs).
+pub fn slop_start(mut rt: Runtime, win: u32, button: u8, p: Point) -> bool needs { Backend } {
+    if managed_client_of(rt.state.model, win).is_none() { return false }
+    rt.slop = Option<SlopGesture>.Some(slop_begin(win, button, p))
+    let _ = pointer_grab_begin(mut rt)
+    true
+}
+
+/// Advance the slop path.
+pub fn update_slop(mut rt: Runtime, x: i32, y: i32) needs { Backend } {
+    let g = match rt.slop.clone() { .Some(g) => g, .None => return }
+    let next = slop_motion(move g, Point { x, y }, 2i32)
+    rt.slop = Option<SlopGesture>.Some(next.clone())
+    overlay_path_show(mut rt, Backend.screen_rect(), next.points)
+}
+
+/// Finish the slop gesture: hide the path, resize the pinned window when the
+/// drawn rectangle is usable, and spawn the region-selection command.
+pub fn finish_slop(mut rt: Runtime, button: u8) -> Vec<Effect> needs { Backend } {
+    let g = match rt.slop.clone() { .Some(g) => g, .None => return [] }
+    // A key-started gesture (button 0) ends at the next press of any button.
+    if g.button != 0u8 && g.button != button { return [] }
+    rt.slop = Option<SlopGesture>.None
+    overlay_path_hide(mut rt)
+    pointer_grab_end(mut rt)
+    let bounds = match slop_bounds(g.points.clone()) { .Some(r) => r, .None => return [] }
+    let c = match managed_client_of(rt.state.model, g.win) { .Some(c) => c, .None => return [] }
+    let origin = monitor_layout_origin(rt.state.model)
+    if !slop_geometry_valid(c, bounds, origin) { return [] }
+    let out = slop_apply(mut rt.state, g.win, bounds)
+    out.push(.Spawn { argv: slop_argv(SLOP_COMMAND, bounds) })
+    rt.dirty_layout = true
+    out
+}
+
+/// Cancel every pointer gesture and hide its overlay (Escape, or a lost
+/// pointer). The backend grab ends with the button release.
+pub fn cancel_pointer_drags(mut rt: Runtime) needs { Backend } {
+    rt.tiled_move = Option<TiledMoveDrag>.None
+    rt.tiled_resize = Option<TiledTreeResize>.None
+    rt.slop = Option<SlopGesture>.None
+    overlay_preview_hide(mut rt)
+    overlay_path_hide(mut rt)
+    pointer_grab_end(mut rt)
 }
