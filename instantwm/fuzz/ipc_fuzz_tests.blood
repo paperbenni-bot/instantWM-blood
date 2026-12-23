@@ -1,0 +1,231 @@
+namespace instantwm
+
+// Fuzz tests for the IPC JSON codec: decode_request over arbitrary JSON-ish
+// text and over mutated-but-valid request documents. It returns Ok or Err,
+// never a trap, and anything that decodes re-encodes to a stable document.
+
+fn if_pick(mut t: std.Tape, choices: Vec<str>) -> str {
+    let n = choices.len()
+    if n == 0u64 { return "" }
+    choices.get(t.pick(n)) ?? ""
+}
+
+/// Printable, JSON-string-safe ASCII.
+fn if_text(mut t: std.Tape, max: u64) -> str {
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-./:;!?()[]{}#%&*+=@^~|"
+    let an = alphabet.len()
+    let n = t.uint_span(0u64, max)
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        let k = t.pick(an)
+        out.push(alphabet[k..k + 1u64])
+        i += 1
+    }
+    out
+}
+
+fn if_args(mut t: std.Tape) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = t.uint_span(0u64, 3u64)
+    let i: u64 = 0
+    while i < n {
+        out.push(if_text(mut t, 8u64))
+        i += 1
+    }
+    out
+}
+
+fn if_opt_id(mut t: std.Tape) -> Option<u32> {
+    if t.bool() { Option<u32>.Some(t.draw<u32>()) } else { Option<u32>.None }
+}
+
+/// One well-typed command, so the encoded seed is a valid request.
+fn if_command(mut t: std.Tape) -> IpcCommand {
+    match t.pick(12u64) {
+        0 => IpcCommand.Status,
+        1 => IpcCommand.Reload,
+        2 => IpcCommand.RunAction { name: if_pick(mut t, ["focus_left", "view_tag", "spawn", "none", ""]), args: if_args(mut t) },
+        3 => IpcCommand.Monitor(MonitorCommand.List),
+        4 => IpcCommand.Monitor(MonitorCommand.Switch { monitor: if_pick(mut t, ["DP-1", "focused", ""]) }),
+        5 => IpcCommand.Window(WindowCommand.List { window_id: if_opt_id(mut t) }),
+        6 => IpcCommand.Config(ConfigCommand.Get { key: if_pick(mut t, ["tags.count", "bar.show", ""]) }),
+        7 => IpcCommand.Test(TestCommand.PointerMove { x: t.draw<f64>(), y: t.draw<f64>(), normalized: t.bool() }),
+        8 => IpcCommand.PersistMonitor { identifier: "DP-1", config: MonitorConfig { resolution: Option<str>.Some("1920x1080") } },
+        9 => IpcCommand.Scratchpad(ScratchpadCommand.Create {
+            name: "sp", window_id: if_opt_id(mut t), status: ScratchpadInitialStatus.Hidden,
+            direction: Option<str>.Some("top"),
+        }),
+        10 => IpcCommand.UpdateStatus(if_text(mut t, 20u64)),
+        _ => IpcCommand.Wallpaper(if_text(mut t, 12u64)),
+    }
+}
+
+/// One byte likely to appear in JSON, else an arbitrary byte.
+fn if_json_byte(mut t: std.Tape) -> u8 {
+    let palette = "{}[]\":,0123456789abcdefghijklmnopqrstuvwxyz_-. \\u\n\t/="
+    if t.bool() {
+        let p: [u8] = palette
+        p[t.pick(p.len)].clone()
+    } else {
+        t.draw<u8>()
+    }
+}
+
+/// Mutate a valid JSON document: insert, replace or delete 1..=4 bytes.
+fn if_mutated(mut t: std.Tape, src: str) -> str {
+    let raw: Vec<u8> = []
+    let b: [u8] = src
+    for x in b { raw.push(x.clone()) }
+    let rounds = t.uint_span(1u64, 4u64)
+    let r: u64 = 0
+    while r < rounds {
+        let pos = if raw.len() == 0u64 { 0u64 } else { t.pick(raw.len() + 1u64) }
+        let op = t.pick(3u64)
+        let byte = if_json_byte(mut t)
+        let next: Vec<u8> = []
+        let i: u64 = 0
+        for x in raw.view_of() {
+            let skip = false
+            if i == pos {
+                if op == 0u64 {
+                    next.push(byte.clone())
+                } else if op == 1u64 {
+                    next.push(byte.clone())
+                    skip = true
+                } else {
+                    skip = true
+                }
+            }
+            if !skip { next.push(x.clone()) }
+            i += 1
+        }
+        if pos >= raw.len() && op == 0u64 { next.push(byte) }
+        raw = next
+        r += 1
+    }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// A stream of JSON-ish tokens: valid fragments in hostile orders.
+fn if_soup(mut t: std.Tape) -> str {
+    let n = t.uint_span(1u64, 40u64)
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        parts.push(if_pick(mut t, [
+            "{", "}", "[", "]", ":", ",", " ",
+            "\"version\"", "\"command\"", "\"Status\"", "\"Monitor\"", "\"List\"",
+            "\"key\"", "\"value\"", "\"RunAction\"", "\"args\"",
+            "null", "true", "false", "0", "-1", "1e999", "18446744073709551616",
+            "\"\\u0000\"", "\"\\ud800\"", "\"\\q\"", "\"unterminated",
+            "\"${if_text(mut t, 5u64)}\"",
+        ]))
+        i += 1
+    }
+    std.text.join(parts, "")
+}
+
+/// Anything that decodes must re-encode to a document that decodes to the
+/// same request and the same bytes (the codec is canonical on its own output).
+fn if_roundtrip(text: str) {
+    match decode_request(text) {
+        .Ok(req) => {
+            let encoded = encode_request(req.clone())
+            let again = decode_request(encoded.clone())
+            assert again == Result<IpcRequest, str>.Ok(req)
+            match again {
+                .Ok(req2) => assert encode_request(req2) == encoded,
+                .Err(_) => assert false,
+            }
+        }
+        .Err(_) => {},
+    }
+}
+
+test "decode_request never traps on mutated valid JSON" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let base = encode_request(IpcRequest.new(if_command(mut t), t.bool()))
+    let text = if_mutated(mut t, base)
+    if_roundtrip(text)
+}
+
+test "decode_request never traps on JSON-ish soup" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let text = if_soup(mut t)
+    if_roundtrip(text)
+}
+
+test "decode_request survives hostile documents" {
+    let docs: Vec<str> = [
+        "",
+        " ",
+        "null",
+        "true",
+        "0",
+        "\"Status\"",
+        "{}",
+        "[]",
+        "{\"version\":\"0.1.0\",\"ignore_version\":false,\"command\":\"Status\"}",
+        "{\"version\":\"0.1.0\",\"ignore_version\":false,\"command\":\"NoSuchCommand\"}",
+        "{\"version\":\"0.1.0\",\"command\":\"Status\"}",
+        "{\"version\":7,\"ignore_version\":false,\"command\":\"Status\"}",
+        "{\"version\":\"0.1.0\",\"ignore_version\":false,\"command\":{\"RunAction\":{\"name\":\"x\"}}}",
+        "{\"version\":\"0.1.0\",\"ignore_version\":false,\"command\":{\"Monitor\":\"List\"}}",
+        "{\"version\":\"0.1.0\",\"ignore_version\":false,\"command\":{\"Monitor\":{\"Switch\":{\"monitor\":\"DP-1\"}}}}",
+        "{\"version\":\"0.1.0\",\"ignore_version\":false,\"command\":{\"Config\":{\"Get\":{\"key\":\"a\"}}}}",
+        "{\"version\":\"0.1.0\",\"ignore_version\":false,\"command\":\"Status\"} trailing",
+        "{\"version\":\"0.1.0\",\"ignore_version\":false,\"command\":\"Status\",}",
+        "{\"version\":\"0.1.0\",\"ignore_version\":false,\"command\":\"Status\",\"version\":\"x\"}",
+        "{\"version\":\"\\ud800\",\"ignore_version\":false,\"command\":\"Status\"}",
+        "{\"version\":\"\\q\",\"ignore_version\":false,\"command\":\"Status\"}",
+        "[1, 2, 3]",
+    ]
+    // Deep nesting is rejected by the JSON depth limit, not by a stack trap.
+    let deep = ""
+    let i: u64 = 0
+    while i < 200u64 {
+        deep.push("[")
+        i += 1
+    }
+    i = 0
+    while i < 200u64 {
+        deep.push("]")
+        i += 1
+    }
+    docs.push(deep.clone())
+    docs.push("{\"version\":\"0.1.0\",\"ignore_version\":false,\"command\":${deep}}")
+    for d in docs.view_of() {
+        if_roundtrip(d.clone())
+    }
+}
+
+test "valid requests round-trip through the codec" {
+    let reqs: Vec<IpcRequest> = [
+        IpcRequest.new(.Status, false),
+        IpcRequest.new(.Reload, true),
+        IpcRequest.new(.RunAction { name: "focus_left", args: [] }, false),
+        IpcRequest.new(.RunAction { name: "view_tag", args: ["3"] }, true),
+        IpcRequest.new(.Monitor(.List), false),
+        IpcRequest.new(.Monitor(.Switch { monitor: "DP-1" }), false),
+        IpcRequest.new(.Monitor(.Next { count: 2 }), true),
+        IpcRequest.new(.Window(.List { window_id: .None }), false),
+        IpcRequest.new(.Window(.Resize { window_id: .Some(7), monitor: .None, x: -1, y: 2, width: 800, height: 600 }), true),
+        IpcRequest.new(.Config(.Get { key: "tags.count" }), false),
+        IpcRequest.new(.Config(.SetMany { assignments: ["a=1", "b=2"] }), false),
+        IpcRequest.new(.Test(.TagWindow { window_id: 7, tag: 2 }), false),
+        IpcRequest.new(.SetTheme("nord"), false),
+        IpcRequest.new(.UpdateStatus("hello \"world\"\n") , false),
+        IpcRequest.new(.PersistMonitor { identifier: "DP-1", config: MonitorConfig {} }, true),
+        IpcRequest.new(.Scratchpad(.Restore { name: .None, window_id: .Some(7) }), false),
+    ]
+    for req in reqs.view_of() {
+        let encoded = encode_request(req.clone())
+        let decoded = decode_request(encoded.clone())
+        assert decoded == Result<IpcRequest, str>.Ok(req.clone())
+        match decoded {
+            .Ok(back) => assert encode_request(back) == encoded,
+            .Err(_) => assert false,
+        }
+    }
+}

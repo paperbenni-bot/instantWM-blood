@@ -1,0 +1,474 @@
+namespace instantwm
+
+// Fuzz/stress tests for the TOML config decoder and the backend wire-event
+// decoders. Ported in spirit from the Rust project's cargo-fuzz targets: the
+// Rust fuzz target fed arbitrary bytes into the Wayland wire decoder; here the
+// same idea runs through Blood's tape fuzzer (`blood test --fuzz N`), whose
+// input is a `std.Tape` of draw words.
+//
+// Every test here is total: the function under test may return an error or a
+// default value, but it must never trap. Helpers return bool so the actual
+// `assert` stays in the test body (outside a test, assert traps).
+
+// ---------------------------------------------------------------------------
+// Shared invariants of EffectiveConfig after any parse
+// ---------------------------------------------------------------------------
+
+/// The documented config ranges that must survive any TOML input.
+fn pf_config_invariants(load: ConfigLoad) -> bool {
+    pf_config_violations(load) == 0u32
+}
+
+/// Bitmask of violated invariants (bit N = check N), so a failing shrink
+/// reports which range broke instead of a bare false.
+fn pf_config_violations(load: ConfigLoad) -> u32 {
+    let c = load.config
+    let bad: u32 = 0u32
+    if !(c.tags.count >= 1u32 && c.tags.count <= 20u32) { bad = bad | 1u32 }
+    if !(c.bar.tag_slots >= 1u32 && c.bar.tag_slots <= 20u32) { bad = bad | 2u32 }
+    if !(c.layout.keyboard_resize_step >= 0.001 && c.layout.keyboard_resize_step <= 0.5) { bad = bad | 4u32 }
+    if !(c.layout.minimum_weight >= 0.001 && c.layout.minimum_weight <= 0.49) { bad = bad | 8u32 }
+    if !(c.layout.pointer_edge_fraction >= 0.05 && c.layout.pointer_edge_fraction <= 0.49) { bad = bad | 16u32 }
+    if !(c.animations.speed >= 0.01 && c.animations.speed <= 100.0) { bad = bad | 32u32 }
+    if !(c.tags.names.len() <= c.tags.count.to_u64()) { bad = bad | 64u32 }
+    bad
+}
+
+// ---------------------------------------------------------------------------
+// TOML document generator (always syntactically valid TOML)
+// ---------------------------------------------------------------------------
+
+fn pf_pick(mut t: std.Tape, choices: Vec<str>) -> str {
+    let n = choices.len()
+    if n == 0u64 { return "" }
+    choices.get(t.pick(n)) ?? ""
+}
+
+/// A string of printable, TOML-string-safe ASCII of length 0..=max.
+fn pf_safe_text(mut t: std.Tape, max: u64) -> str {
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-./:!?,()[]{}#%&*+=@^~|;"
+    let an = alphabet.len()
+    let n = t.uint_span(0u64, max)
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        let k = t.pick(an)
+        out.push(alphabet[k..k + 1u64])
+        i += 1
+    }
+    out
+}
+
+fn pf_toml_value(mut t: std.Tape, depth: u64) -> str {
+    match t.pick(10u64) {
+        0 => "${t.int_span(-2147483648i64, 2147483647i64)}",
+        1 => "${t.int_span(-9223372036854775807i64, 9223372036854775807i64)}",
+        2 => {
+            let whole = t.int_span(-1000i64, 1000i64)
+            let frac = t.uint_span(0u64, 999u64)
+            "${whole}.${frac}"
+        },
+        3 => if t.bool() { "true" } else { "false" },
+        4 => "\"${pf_safe_text(mut t, 12u64)}\"",
+        5 => "nan",
+        6 => if t.bool() { "inf" } else { "-inf" },
+        7 => {
+            let n = t.uint_span(0u64, 4u64)
+            let items: Vec<str> = []
+            let i: u64 = 0
+            while i < n {
+                items.push("${t.int_span(-99i64, 99i64)}")
+                i += 1
+            }
+            "[${std.text.join(items, ", ")}]"
+        },
+        8 => {
+            if depth < 2u64 {
+                "[${pf_toml_value(mut t, depth + 1u64)}, ${pf_toml_value(mut t, depth + 1u64)}]"
+            } else {
+                "[]"
+            }
+        },
+        _ => "{ x = ${t.int_span(-5i64, 5i64)}, y = \"${pf_safe_text(mut t, 4u64)}\" }",
+    }
+}
+
+/// The known keys of one section, so the generated document hits real decoder
+/// branches (each key is emitted at most once, keeping the TOML valid).
+fn pf_section_keys(name: str) -> Vec<str> {
+    match name {
+        "window" => ["border_width_px", "snap_threshold", "resize_hints", "decor_hints", "focus_follows_mouse", "focus_follows_float_mouse", "raise_floating_on_click"],
+        "bar" => ["show", "show_bottom", "tag_slots", "height", "startmenu_size"],
+        "layout" => ["inner_gap", "outer_gap", "smart_gaps", "maximized_gaps", "keyboard_resize_step", "minimum_weight", "pointer_edge_fraction", "show_placement_hitboxes", "new_window_placement"],
+        "tags" => ["count", "names", "icons", "show_icons"],
+        "focus" => ["horizontal_edge", "vertical_edge"],
+        "animations" => ["enabled", "keyboard_placement_preview", "tiled_drag_preview", "speed"],
+        "cursor" => ["theme", "size"],
+        "systray" => ["show", "pinning", "spacing", "menu_backend", "icon_theme"],
+        "keyboard" => ["layouts", "options", "model", "swapescape"],
+        "input" => ["mouse", "touchpad"],
+        "monitors" => ["DP-1", "eDP-1"],
+        "colors" => ["border", "status", "tag"],
+        "fonts" => ["text_family", "icon_family", "text_size", "icon_size"],
+        _ => [],
+    }
+}
+
+fn pf_keybind_toml(mut t: std.Tape) -> str {
+    let key = pf_pick(mut t, ["a", "Return", "1", "F2", "space", "bogus", "", "Super_L"])
+    let action = pf_pick(mut t, ["focus_left", "view_tag 3", "none", "spawn x y", "set_layout grid", "bogus_action 1 2", "view_tag", "sequence focus_left focus_right"])
+    let mods = pf_pick(mut t, ["[]", "[\"super\"]", "[\"super\", \"shift\"]", "[\"bogus\"]", "[\"alt\", \"control\"]"])
+    let out = "[[keybinds]]\n"
+    out.push("key = \"${key}\"\n")
+    out.push("modifiers = ${mods}\n")
+    out.push("action = \"${action}\"\n")
+    out
+}
+
+fn pf_toml_doc(mut t: std.Tape) -> str {
+    let out = ""
+    if t.bool() {
+        out.push("theme = \"${pf_pick(mut t, theme_names())}\"\n")
+    }
+    if t.bool() {
+        out.push("status_command = \"${pf_safe_text(mut t, 10u64)}\"\n")
+    }
+    let sections: Vec<str> = [
+        "window", "bar", "layout", "tags", "focus", "animations", "cursor",
+        "systray", "keyboard", "input", "monitors", "colors", "fonts",
+        "not_a_section",
+    ]
+    let si: u64 = 0
+    for s in sections.view_of() {
+        if t.bool() {
+            out.push("[${s.clone()}]\n")
+            for key in pf_section_keys(s.clone()).view_of() {
+                if t.bool() {
+                    out.push("${key.clone()} = ${pf_toml_value(mut t, 0u64)}\n")
+                }
+            }
+            out.push("junk_${si} = ${pf_toml_value(mut t, 0u64)}\n")
+            si += 1
+        }
+    }
+    let nkb = t.uint_span(0u64, 3u64)
+    let i: u64 = 0
+    while i < nkb {
+        out.push(pf_keybind_toml(mut t))
+        i += 1
+    }
+    if t.bool() {
+        out.push("[[rules]]\n")
+        out.push("class = \"${pf_safe_text(mut t, 6u64)}\"\n")
+        out.push("tags = ${t.int_span(-4i64, 40i64)}\n")
+        out.push("floating = \"${pf_pick(mut t, ["true", "false", "bogus"])}\"\n")
+        out.push("geometry = \"${pf_safe_text(mut t, 8u64)}\"\n")
+    }
+    if t.bool() {
+        out.push("[[hooks]]\n")
+        out.push("event = \"${pf_pick(mut t, ["monitor_connected", "monitors_changed", "bogus"])}\"\n")
+        out.push("action = \"${pf_pick(mut t, ["focus_left", "view_tag 2", "bogus"])}\"\n")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Task 1: config parser fuzz
+// ---------------------------------------------------------------------------
+
+test "config parser never traps on arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.bytes(160u64)
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let env = if t.bool() { Option<str>.Some(t.utf8(8u64)) } else { Option<str>.None }
+    let variant = if t.bool() { Option<str>.Some(t.utf8(8u64)) } else { Option<str>.None }
+    let load = parse_config(text, env, variant)
+    assert pf_config_invariants(load)
+}
+
+test "config parser survives generated TOML shapes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let text = pf_toml_doc(mut t)
+    let load = parse_config(text, .None, .None)
+    // The generator only emits valid TOML: the parser must reach the
+    // semantic layer instead of rejecting the document.
+    let parse_failed = false
+    for e in load.errors.view_of() {
+        if e.clone() == "could not parse TOML" || e.clone() == "config root is not a table" {
+            parse_failed = true
+        }
+    }
+    let parse_bad: u32 = if parse_failed { 1u32 } else { 0u32 }
+    let bad: u32 = pf_config_violations(load)
+    assert parse_bad == 0u32
+    assert bad == 0u32
+}
+
+test "config parser survives hostile TOML snippets" {
+    let snippets: Vec<str> = [
+        "",
+        "   \n\t\n",
+        "= 1",
+        "window = 1",
+        "window = []",
+        "[window]\n[window]\n",
+        "[window]\nborder_width_px = 9223372036854775807\nsnap_threshold = -9223372036854775808\n",
+        "[bar]\ntag_slots = 9223372036854775807\nheight = 9223372036854775807\n",
+        "[tags]\ncount = 9223372036854775807\nnames = [1, 2, true]\nicons = [\"x\", \"y\"]\n",
+        "[tags]\ncount = 2\nnames = [\"a\", \"b\", \"c\"]\n",
+        "[layout]\nkeyboard_resize_step = nan\nminimum_weight = inf\npointer_edge_fraction = -0.0\n",
+        "[animations]\nspeed = nan\n",
+        "[cursor]\nsize = -1\n",
+        "theme = \"\"\ntheme = \"nord\"\n",
+        "[colors]\nborder = 5\nstatus = \"x\"\n[colors.border]\nnormal = \"#zzzzzz\"\n",
+        "[[keybinds]]\nkey = \"a\"\nmodifiers = [\"super\"]\naction = [\"sequence\", \"focus_left\", \"bogus\"]\n",
+        "[[keybinds]]\nkey = 1\nmodifiers = \"super\"\naction = { set_layout = \"grid\" }\n",
+        "[modes.test]\nkeybinds = [{ key = \"x\", action = \"none\" }]\n",
+        "[input.mouse]\ntap = true\npointer_accel = nan\n[monitors.DP-1]\nresolution = \"4294967296x4294967296\"\nposition = \"1,2\"\ntag_slots = 0\n",
+        "[monitors.DP-1]\nresolution = \"0x0\"\nposition = \"bogus\"\nscale = -1.0\n",
+        "a.b.c = 1\n\"\" = 2\n'literal key' = 3\n",
+        "x = ${std.text.join(["[", "[", "[", "]", "]", "]"], "")}",
+        "[[rules]]\nclass = \"x\"\ntags = -1\ngeometry = { x = 1, y = 2, width = 0, height = 0 }\n",
+        "[[hooks]]\nevent = \"monitor_connected\"\naction = 7\n",
+        "exec = [1, \"a\", true]\nexec_once = \"not an array\"\n",
+    ]
+    // Deep nesting is rejected by the TOML depth limit, not by a stack trap.
+    let deep = ""
+    let i: u64 = 0
+    while i < 200u64 {
+        deep.push("[")
+        i += 1
+    }
+    i = 0
+    while i < 200u64 {
+        deep.push("]")
+        i += 1
+    }
+    snippets.push("deep = ${deep}")
+
+    for text in snippets.view_of() {
+        let load = parse_config(text.clone(), .None, .None)
+        assert pf_config_invariants(load)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 5: backend wire decoding (X11 event records / Wayland event structs)
+// ---------------------------------------------------------------------------
+
+fn pf_bars(mut t: std.Tape) -> BarList {
+    let bars = BarList.empty()
+    let n = t.uint_span(0u64, 4u64)
+    let i: u64 = 0
+    while i < n {
+        bars.wins[i] = t.draw<u32>()
+        i += 1
+    }
+    bars.count = n
+    bars
+}
+
+fn pf_atoms(mut t: std.Tape) -> X11Atoms {
+    let a = X11Atoms.empty()
+    a.net_wm_state = t.pick(6u64)
+    a.net_active_window = t.pick(6u64)
+    a.net_wm_desktop = t.pick(6u64)
+    a.net_current_desktop = t.pick(6u64)
+    a.net_system_tray_opcode = t.pick(6u64)
+    a.net_wm_state_modal = t.pick(6u64)
+    a.net_wm_state_max_vert = t.pick(6u64)
+    a.net_wm_state_max_horz = t.pick(6u64)
+    a.net_wm_state_fullscreen = t.pick(6u64)
+    a
+}
+
+fn pf_wm_event(mut t: std.Tape) -> WmEvent {
+    let ev = WmEvent.zero()
+    ev.kind = t.uint_span(0u64, 30u64).to_u32()
+    ev.win = t.draw<u64>()
+    ev.x = t.draw<i32>()
+    ev.y = t.draw<i32>()
+    ev.w = t.draw<i32>()
+    ev.h = t.draw<i32>()
+    ev.border = t.draw<i32>()
+    ev.keysym = t.draw<u32>()
+    ev.atom = t.draw<u64>()
+    let i: u64 = 0
+    while i < 5u64 {
+        ev.data[i] = t.draw<i64>()
+        i += 1
+    }
+    ev.mods = t.draw<u16>()
+    ev.button = t.draw<u8>()
+    ev.keycode = t.draw<u8>()
+    ev.mode = t.draw<u8>()
+    ev.synthetic = t.draw<u8>()
+    ev
+}
+
+test "x11 event translation accepts arbitrary wire events" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ev = pf_wm_event(mut t)
+    let atoms = pf_atoms(mut t)
+    let root = t.draw<u32>()
+    let bars = pf_bars(mut t)
+    let out = translate_wm_event(ev.clone(), atoms, root, bars)
+    // The translator is total; its typed result is the well-formedness check.
+    // Spot-check the documented per-kind contract.
+    if ev.kind == EV_KEY_PRESS {
+        match out {
+            .Some(.KeyPress { keysym, mods, code }) => {
+                assert keysym == ev.keysym && mods == ev.mods && code == ev.keycode
+            }
+            _ => assert false,
+        }
+    } else if ev.kind == EV_UNMAP_NOTIFY {
+        match out {
+            .Some(.Unmap { win, synthetic }) => {
+                assert win == ev.win.to_u32() && synthetic == (ev.synthetic != 0u8)
+            }
+            _ => assert false,
+        }
+    } else if ev.kind == EV_NONE || ev.kind > EV_MAP_NOTIFY {
+        assert out.is_none()
+    }
+    // A second call on equal input is deterministic.
+    let again = translate_wm_event(ev, atoms, root, bars)
+    assert again.is_some() == out.is_some()
+}
+
+fn pf_wmwl_event(mut t: std.Tape) -> WmwlEvent {
+    let ev = WmwlEvent.zero()
+    ev.kind = t.uint_span(0u64, 25u64).to_u32()
+    ev.win = t.draw<u32>()
+    ev.x = t.draw<i32>()
+    ev.y = t.draw<i32>()
+    ev.w = t.draw<i32>()
+    ev.h = t.draw<i32>()
+    ev.keysym = t.draw<u32>()
+    ev.code = t.draw<u32>()
+    ev.button = t.draw<u32>()
+    ev.mods = t.draw<u32>()
+    ev.mode = t.uint_span(0u64, 8u64).to_u32()
+    ev.serial = t.draw<u64>()
+    let i: u64 = 0
+    while i < 4u64 {
+        ev.data[i] = t.draw<i64>()
+        i += 1
+    }
+    ev
+}
+
+fn pf_wl_bars(mut t: std.Tape) -> WlBarList {
+    let bars = WlBarList.empty()
+    let n = t.uint_span(0u64, 4u64)
+    let i: u64 = 0
+    while i < n {
+        bars.wins[i] = t.draw<u32>()
+        i += 1
+    }
+    bars.count = n
+    bars
+}
+
+fn pf_wmwl_props(mut t: std.Tape) -> WmwlProps {
+    let p = WmwlProps.zero()
+    p.win = t.draw<u32>()
+    p.parent = t.draw<u32>()
+    p.x = t.draw<i32>()
+    p.y = t.draw<i32>()
+    p.w = t.draw<i32>()
+    p.h = t.draw<i32>()
+    p.min_w = t.draw<i32>()
+    p.min_h = t.draw<i32>()
+    p.max_w = t.draw<i32>()
+    p.max_h = t.draw<i32>()
+    p.flags = t.draw<u32>()
+    p.pid = t.draw<u32>()
+    let title = t.bytes(256u64)
+    let i: u64 = 0
+    while i < title.len() && i < 256u64 {
+        p.title[i] = title[i]
+        i += 1
+    }
+    let app = t.bytes(128u64)
+    i = 0
+    while i < app.len() && i < 128u64 {
+        p.app_id[i] = app[i]
+        i += 1
+    }
+    p
+}
+
+test "wayland event struct decode accepts arbitrary wire records" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ev = pf_wmwl_event(mut t)
+    let bars = pf_wl_bars(mut t)
+    let out = wmwl_event_to_backend(ev.clone(), bars)
+    // Configure requests are decoded separately; both are total.
+    let cfg = wmwl_configure_request(ev.clone())
+    if ev.kind == WLEV_KEY_PRESS {
+        match out {
+            .Some(.KeyPress { keysym, mods, code }) => {
+                assert keysym == ev.keysym && mods == ev.mods.to_u16() && code == ev.code.to_u8()
+            }
+            _ => assert false,
+        }
+    } else if ev.kind > WLEV_RAW_MOTION {
+        assert out.is_none()
+    }
+    if ev.mode == WM_CONFIGURE_FULLSCREEN || ev.mode == WM_CONFIGURE_MAXIMIZE {
+        assert cfg.is_some()
+    } else {
+        assert cfg.is_none()
+    }
+    // NUL-padded byte fields decode lossily, never trapping.
+    let props = pf_wmwl_props(mut t)
+    let wp = wmwl_props_to_window_props(props)
+    assert wp.win == props.win
+    let raw = t.bytes(64u64)
+    let s1 = cstr_at(raw.view_of())
+    let s2 = cstr_at(raw.view_of())
+    assert s1 == s2
+    let arr: [u8; 32] = t.draw<[u8; 32]>()
+    let name = output_name(arr)
+    assert !name.contains("\u{0}")
+}
+
+test "x11 property byte decoders accept arbitrary buffers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let total = t.draw<u32>()
+    let raw = t.bytes(64u64)
+    let _ = text_at(raw.view_of(), total)
+    let _ = wm_class_at(raw.view_of(), total)
+    let words18: [u32; 18] = [0u32; 18]
+    let i: u64 = 0
+    while i < 18u64 {
+        words18[i] = t.draw<u32>()
+        i += 1
+    }
+    let _ = size_hints_at(words18, total)
+    let words9: [u32; 9] = [0u32; 9]
+    i = 0
+    while i < 9u64 {
+        words9[i] = t.draw<u32>()
+        i += 1
+    }
+    let _ = wm_hints_at(words9, total)
+    let words8: [u32; 8] = [0u32; 8]
+    i = 0
+    while i < 8u64 {
+        words8[i] = t.draw<u32>()
+        i += 1
+    }
+    let _ = desktop_at(words8, total)
+    let atom = t.draw<u64>()
+    let _ = atom_list_has(t.draw<[u32; 16]>(), total, atom)
+    let words5: [u32; 5] = [0u32; 5]
+    i = 0
+    while i < 5u64 {
+        words5[i] = t.draw<u32>()
+        i += 1
+    }
+    let _ = motif_border_at(words5, total, t.draw<i32>())
+}

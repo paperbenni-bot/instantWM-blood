@@ -1,0 +1,129 @@
+namespace instantwm
+
+// Fuzz tests for the keybinding/keysym decoders: parse_action_spec,
+// keysym_from_name and parse_named_action over arbitrary text. None of them
+// may trap; a bad spec is a None, never a crash.
+
+fn cf_pick(mut t: std.Tape, choices: Vec<str>) -> str {
+    let n = choices.len()
+    if n == 0u64 { return "" }
+    choices.get(t.pick(n)) ?? ""
+}
+
+/// Surround `s` with random ASCII whitespace (the decoders trim).
+fn cf_pad(mut t: std.Tape, s: str) -> str {
+    let out = ""
+    let ws: Vec<str> = [" ", "\t", "\n", "\r", "  "]
+    let before = t.uint_span(0u64, 3u64)
+    let i: u64 = 0
+    while i < before {
+        out.push(cf_pick(mut t, ws.clone()))
+        i += 1
+    }
+    out.push(s)
+    let after = t.uint_span(0u64, 3u64)
+    i = 0
+    while i < after {
+        out.push(cf_pick(mut t, ws.clone()))
+        i += 1
+    }
+    out
+}
+
+/// One arbitrary action argument: empty, numeric edge cases, unicode, spaces.
+fn cf_arg(mut t: std.Tape) -> str {
+    match t.pick(12u64) {
+        0 => "",
+        1 => "0",
+        2 => "-1",
+        3 => "18446744073709551615",
+        4 => "99999999999999999999999999",
+        5 => "grid",
+        6 => "日本語",
+        7 => "with space",
+        8 => "\"quoted\"",
+        9 => "line\nbreak",
+        10 => "  padded  ",
+        _ => t.utf8(6u64),
+    }
+}
+
+test "keysym_from_name never traps on arbitrary text" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s = t.utf8(24u64)
+    let direct = keysym_from_name(s.clone())
+    let padded = keysym_from_name(cf_pad(mut t, s.clone()))
+    // Trimming is the only normalization the decoder applies.
+    assert direct == padded
+    // Repeat calls agree (no hidden state).
+    assert keysym_from_name(s.clone()) == direct
+    // A single trimmed character maps to its unicode scalar.
+    if std.text.char_count(s.trim()) == 1u64 {
+        let raw: u32 = 0u32
+        for c in s.trim().chars() { let scalar: u32 = c; raw = scalar }
+        assert direct == Option<u32>.Some(raw)
+    }
+}
+
+test "parse_action_spec never traps on arbitrary text" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s = t.utf8(32u64)
+    let a1 = parse_action_spec(s.clone())
+    let a2 = parse_action_spec(s.clone())
+    assert a1 == a2
+    match a1 {
+        .Some(.Named(c)) => assert !c.name.is_empty(),
+        .Some(.Sequence(parts)) => assert !parts.is_empty(),
+        .Some(_) => {},
+        .None => {},
+    }
+
+    // Tag-shaped specs: "<action> <n>" is typed when n parses, and the tag
+    // actions reject a missing argument.
+    let n = t.uint_span(0u64, 25u64)
+    let name = cf_pick(mut t, ["view_tag", "toggle_view_tag", "set_tag", "follow_tag", "toggle_tag", "swap_tag"])
+    let with_arg = parse_action_spec("${name} ${n}")
+    assert with_arg.is_some()
+    assert KeyAction.describe(with_arg ?? KeyAction.None).contains("${n}")
+    assert parse_action_spec(name.clone()).is_none()
+    // Huge and negative numbers do not fit u64: rejected, not trapped.
+    assert parse_action_spec("${name} 99999999999999999999999999").is_none()
+    assert parse_action_spec("${name} -3").is_none()
+}
+
+test "parse_named_action never traps for catalog names" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for d in action_catalog().view_of() {
+        let nargs = t.uint_span(0u64, 4u64)
+        let args: Vec<str> = []
+        let i: u64 = 0
+        while i < nargs {
+            args.push(cf_arg(mut t))
+            i += 1
+        }
+        let got = parse_named_action(d.name.clone(), args.clone())
+        let spec = d.args.clone()
+        let needs_arg = spec.starts_with("<") && !spec.starts_with("<CMD")
+        let expect_ok = !(spec.is_empty() && !args.is_empty()) && !(needs_arg && args.is_empty())
+        assert got.is_some() == expect_ok
+        match got {
+            .Some(c) => assert c.name == d.name && c.args.len() == args.len(),
+            .None => {},
+        }
+    }
+    // Unknown names are rejected regardless of the arguments.
+    assert parse_named_action("definitely_not_an_action", []).is_none()
+    assert parse_named_action("", ["x"]).is_none()
+}
+
+test "parse_named_action accepts every catalog name with its arity classes" {
+    for d in action_catalog().view_of() {
+        // Empty args: accepted exactly when the catalog does not require one.
+        let empty = parse_named_action(d.name.clone(), [])
+        let needs_arg = d.args.starts_with("<") && !d.args.starts_with("<CMD")
+        assert empty.is_some() == !needs_arg
+        // Arbitrary extra args are accepted only for variadic/argument-taking actions.
+        let extra = parse_named_action(d.name.clone(), ["1", "2", "3"])
+        assert extra.is_some() == !d.args.is_empty()
+    }
+}

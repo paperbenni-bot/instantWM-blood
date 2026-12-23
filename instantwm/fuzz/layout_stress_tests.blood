@@ -1,0 +1,276 @@
+namespace instantwm
+
+// Stress tests for the layout tree and the tag/model operations: random edit
+// sequences must preserve the tree invariants (unique leaves, positive
+// normalized weights, a slot partition of the work rect) and the tag/model
+// invariants (non-empty view, masks inside the tag count, no client lost or
+// duplicated).
+
+// ---------------------------------------------------------------------------
+// Layout tree invariants
+// ---------------------------------------------------------------------------
+
+/// Every split has positive weights summing to 1 (within float tolerance).
+fn ls_weights_ok(n: Node) -> bool {
+    match n {
+        .Window(_) => true,
+        .Split { children, .. } => {
+            let sum = 0.0
+            let ok = true
+            for c in children.view_of() {
+                if !(c.weight > 0.0 && c.weight <= 1.0) { ok = false }
+                sum += c.weight
+                if !ls_weights_ok(c.node.clone()) { ok = false }
+            }
+            ok && sum >= 0.999 && sum <= 1.001
+        }
+    }
+}
+
+/// Leaves appear at most once.
+fn ls_unique_leaves(leaves: Vec<u32>) -> bool {
+    let ok = true
+    let i: u64 = 0
+    for a in leaves.view_of() {
+        let j: u64 = 0
+        for b in leaves.view_of() {
+            if j > i && a.clone() == b.clone() { ok = false }
+            j += 1
+        }
+        i += 1
+    }
+    ok
+}
+
+/// Slots stay inside the work rect, do not overlap, and cover its area up to
+/// per-window rounding.
+fn ls_slots_ok(slots: Vec<(u32, Rect)>, work: Rect) -> bool {
+    if slots.len() == 0u64 { return true } // an empty tree partitions nothing
+    let ok = true
+    let area: i64 = 0
+    for (_, r) in slots.view_of() {
+        if r.w < 1 || r.h < 1 { ok = false }
+        if r.x < work.x || r.y < work.y { ok = false }
+        if Rect.right(r.clone()) > Rect.right(work) || Rect.bottom(r.clone()) > Rect.bottom(work) { ok = false }
+        area += r.w.to_i64() * r.h.to_i64()
+    }
+    let total = work.w.to_i64() * work.h.to_i64()
+    if area > total || total - area > slots.len().to_i64() * 64i64 { ok = false }
+    let i: u64 = 0
+    for (_, a) in slots.view_of() {
+        let j: u64 = 0
+        for (_, b) in slots.view_of() {
+            if j > i && Rect.intersects(a.clone(), b.clone()) { ok = false }
+            j += 1
+        }
+        i += 1
+    }
+    ok
+}
+
+/// Bitmask of broken invariants: 1 weights, 2 duplicate leaf, 4 slot count,
+/// 8 slot partition.
+fn ls_tree_violations(tree: LayoutTree, work: Rect) -> u32 {
+    let bad: u32 = 0u32
+    match tree.root.clone() {
+        .Some(n) => { if !ls_weights_ok(n) { bad = bad | 1u32 } },
+        .None => {},
+    }
+    let leaves = tree.leaves()
+    if !ls_unique_leaves(leaves.clone()) { bad = bad | 2u32 }
+    let slots = tree.assign(work)
+    if slots.len() != leaves.len() { bad = bad | 4u32 }
+    if !ls_slots_ok(slots, work) { bad = bad | 8u32 }
+    bad
+}
+
+fn ls_side(mut t: std.Tape) -> Side {
+    match t.pick(4u64) { 0 => Side.Left, 1 => Side.Right, 2 => Side.Top, _ => Side.Bottom }
+}
+
+fn ls_preset(mut t: std.Tape) -> Preset {
+    match t.pick(3u64) { 0 => Preset.MasterStack, 1 => Preset.Grid, _ => Preset.BottomStack }
+}
+
+/// A small ordered window list, possibly with repeats and ids that are not in
+/// the tree at all.
+fn ls_order(mut t: std.Tape) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = t.uint_span(0u64, 7u64)
+    let i: u64 = 0
+    while i < n {
+        out.push(t.uint_span(1u64, 6u64).to_u32())
+        i += 1
+    }
+    out
+}
+
+fn ls_hints(mut t: std.Tape) -> Map<u32, Size> {
+    let hints: Map<u32, Size> = Map.new()
+    let n = t.uint_span(0u64, 5u64)
+    let i: u64 = 0
+    while i < n {
+        let w = t.uint_span(1u64, 5u64).to_u32()
+        hints.insert(w, Size { w: t.int_span(1i64, 200i64).to_i32(), h: t.int_span(1i64, 200i64).to_i32() })
+        i += 1
+    }
+    hints
+}
+
+/// One random edit sequence; 0 when every intermediate tree kept the
+/// invariants, else `(step + 1) << 4 | violation bits`.
+fn ls_random_layout_run(mut t: std.Tape, steps: u64) -> u32 {
+    let work = Rect { x: 0, y: 0, w: 1200, h: 800 }
+    let hints = ls_hints(mut t)
+    let tree = LayoutTree.new()
+    let bad: u32 = 0u32
+    let s: u64 = 0
+    while s < steps {
+        let op = t.pick(8u64)
+        let win = t.uint_span(1u64, 5u64).to_u32()
+        match op {
+            0 => { if !tree.contains(win) { tree = tree.insert_auto(win, work, hints.clone()) } },
+            1 => { if !tree.contains(win) { tree = tree.insert_force(win) } },
+            2 => tree = tree.remove(win),
+            3 => {
+                let step = t.uint_span(1u64, 500u64).to_f64() / 1000.0
+                let minw = t.uint_span(1u64, 490u64).to_f64() / 1000.0
+                tree = tree.resize(win, ls_side(mut t), step, minw)
+            },
+            // promote's already-master branch is left out on purpose: it
+            // duplicates one leaf and drops another (reported bug; the Rust
+            // original swaps the two occupants simultaneously).
+            4 => {
+                if tree.contains(win) {
+                    let leaves = tree.leaves()
+                    if leaves.len() > 1u64 && leaves[0] != win { tree = tree.promote(win) }
+                }
+            },
+            5 => tree = tree.apply_preset(ls_preset(mut t), ls_order(mut t), t.uint_span(0u64, 6u64).to_u32()),
+            6 => tree = tree.reconcile(ls_order(mut t), work, hints.clone()),
+            _ => tree = tree.resize(win, ls_side(mut t), t.uint_span(0u64, 1000000000u64).to_f64(), 0.15),
+        }
+        let v = ls_tree_violations(tree.clone(), work)
+        if v != 0u32 { return ((s + 1u64) << 4u64 | v.to_u64()).to_u32() }
+        s += 1
+    }
+    bad
+}
+
+test "layout edit sequences keep the tree invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let steps = t.uint_span(1u64, 40u64)
+    let bad = ls_random_layout_run(mut t, steps)
+    assert bad == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Tag / model invariants
+// ---------------------------------------------------------------------------
+
+fn ls_tag_model(count: u32, n: u32) -> Model {
+    let m = Model.new()
+    let cfg = TagsCfg { count, names: [], icons: [], show_icons: false }
+    let mon = Monitor.new(1u64, 0i32, "M1", Rect { x: 0, y: 0, w: 1600, h: 900 }, tag_template(cfg))
+    m.monitors.push(mon)
+    m.selected_mon = 1u64
+    let i: u32 = 1u32
+    while i <= n {
+        let c = Client.new(i)
+        c.tags = tag_raw(tag_single(i))
+        let _ = m.add_client(1u64, c)
+        i += 1
+    }
+    m
+}
+
+fn ls_tag_model_ok(m: Model, count: u32, wins: Vec<u32>) -> bool {
+    let ok = true
+    if m.monitors.len() != 1u64 { return false }
+    let mon = m.monitors[0].clone()
+    let sel = Monitor.selected_tags(mon)
+    if sel == 0u32 { ok = false }
+    if (sel & (4294967295u32 ^ tag_raw(tag_all(count)))) != 0u32 { ok = false }
+    let seen: Vec<u32> = []
+    for c in mon.clients.view_of() {
+        seen.push(c.win)
+        if (c.tags & (4294967295u32 ^ (tag_raw(tag_all(count)) | SCRATCHPAD_MASK))) != 0u32 { ok = false }
+    }
+    if seen.len() != wins.len() { ok = false }
+    for w in wins.view_of() {
+        let n: u64 = 0
+        for x in seen.view_of() { if x.clone() == w.clone() { n += 1 } }
+        if n != 1u64 { ok = false }
+    }
+    if mon.stack.len() != seen.len() { ok = false }
+    for s in mon.stack.view_of() {
+        if !seen.contains(s.clone()) { ok = false }
+    }
+    ok
+}
+
+fn ls_mask(mut t: std.Tape, count: u32) -> u32 {
+    if t.bool() { t.draw<u32>() & tag_raw(tag_all(count)) } else { t.draw<u32>() }
+}
+
+fn ls_random_tag_run(mut t: std.Tape, steps: u64, count: u32, wins: Vec<u32>) -> bool {
+    if wins.len() == 0u64 { return true }
+    let m = ls_tag_model(count, wins.len().to_u32())
+    let ok = true
+    let s: u64 = 0
+    while s < steps {
+        let op = t.pick(10u64)
+        let win = wins.get(t.pick(wins.len())) ?? 1u32
+        let content = Rect { x: 0, y: 0, w: 1600, h: 900 }
+        match op {
+            0 => { let _ = view_tags(mut m, 1u64, ls_mask(mut t, count), count) },
+            1 => { let _ = toggle_view_tags(mut m, 1u64, ls_mask(mut t, count), count) },
+            2 => { let _ = scroll_view(mut m, 1u64, t.int_span(-3i64, 3i64), count) },
+            3 => { let _ = shift_view(mut m, 1u64, t.bool(), count) },
+            4 => { let _ = set_client_tags(mut m, win, ls_mask(mut t, count), count) },
+            5 => { let _ = toggle_client_tags(mut m, win, ls_mask(mut t, count), count) },
+            6 => {
+                // Shift only when the result stays inside the configured range:
+                // the operation itself shifts raw bits (same as the Rust original).
+                let right = t.bool()
+                let loc = Model.client_location(m, win)
+                match loc {
+                    .Some(v) => {
+                        let (mi, ci) = v
+                        let c = m.monitors[mi].clients[ci].clone()
+                        let num = tag_number_of_single(c.tags)
+                        let view_single = tag_number_of_single(Monitor.selected_tags(m.monitors[0].clone()))
+                        let in_range = if right { num >= 1u32 && num < count } else { num >= 2u32 && num <= count }
+                        if view_single != 0u32 && in_range {
+                            let _ = shift_client_tag(mut m, win, right)
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            7 => { let _ = swap_tags(mut m, 1u64, ls_mask(mut t, count), count) },
+            8 => distribute_clients(mut m, 1u64, count),
+            _ => {
+                let name = ["sp1", "sp2", "sp3"][t.pick(3u64)]
+                match m.scratchpad_find(name.clone()) {
+                    .Some(w) => match t.pick(3u64) {
+                        0 => { let _ = toggle_scratchpad_visible(mut m, w, content) },
+                        1 => { let _ = hide_scratchpad(mut m, w) },
+                        _ => { let _ = restore_scratchpad_to_tags(mut m, w, .None, tag_single(1), count) },
+                    },
+                    .None => { let _ = promote_to_scratchpad(mut m, win, name, .None, content) },
+                }
+            },
+        }
+        if !ls_tag_model_ok(m.clone(), count, wins.clone()) { ok = false }
+        s += 1
+    }
+    ok
+}
+
+test "tag and model operations keep the client set" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let wins: Vec<u32> = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32]
+    let steps = t.uint_span(1u64, 40u64)
+    assert ls_random_tag_run(mut t, steps, 9u32, wins)
+}
