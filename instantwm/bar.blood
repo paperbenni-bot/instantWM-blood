@@ -1,0 +1,1711 @@
+namespace instantwm
+
+// Backend-neutral bar scene: snapshot model, paint list, hit test, status
+// content and tag cells. Ported from the Rust original:
+//   src/bar/scene.rs      snapshot + paint order
+//   src/bar/model.rs      distribute_cells + hit_test
+//   src/bar/status/*      i3bar block model, frame parser, status layout
+//   src/tags/bar.rs       tag cell selection
+//   src/bar/layout_menu.rs layout chooser entries
+//   src/bar.rs            hit cache shapes folded into the snapshot
+//
+// Nothing here depends on CoreState/Model: callers assemble the compact
+// BarInputs value, so the whole scene stays pure and testable. Text is never
+// measured here; widths come from the passed-in Widths map (see its docs).
+
+// ---------------------------------------------------------------------------
+// Constants (src/types/core.rs, src/bar/status/model.rs, src/bar/scene.rs)
+// ---------------------------------------------------------------------------
+
+pub const TEXT_PADDING: i32 = 6
+pub const BAR_DEFAULT_SEPARATOR_BLOCK_WIDTH: i32 = 9
+pub const BAR_CLOSE_BUTTON_WIDTH: i32 = 20
+pub const BAR_CLOSE_BUTTON_HEIGHT: i32 = 16
+pub const BAR_CLOSE_BUTTON_DETAIL: i32 = 4
+pub const BAR_CLOSE_BUTTON_HIT_WIDTH: i32 = 32
+pub const BAR_RESIZE_WIDGET_WIDTH: i32 = 30
+pub const BAR_STARTMENU_ICON_SIZE: i32 = 14
+pub const BAR_STARTMENU_ICON_INNER: i32 = 6
+pub const BAR_TAG_DETAIL_HEIGHT: i32 = 4
+pub const BAR_TAG_DETAIL_HEIGHT_HOVER: i32 = 8
+pub const BAR_HOVER_INDICATOR_HEIGHT: i32 = 3
+pub const BAR_ROOMY_TEXT_MARGIN: i32 = 64
+pub const BAR_CLOSE_BUTTON_TEXT_OFFSET: i32 = 20
+pub const BAR_TITLE_CLOSE_THRESHOLD: i32 = 32
+
+/// Nerd Font badges in the window title cell (scene.rs:14-20).
+pub const BAR_FAKE_ARMED_TITLE_ICON: str = "\u{f0293}"
+pub const BAR_FAKE_ACTIVE_TITLE_ICON: str = "\u{f0e57}"
+
+// ---------------------------------------------------------------------------
+// Gestures, hover and positions (src/types/input.rs)
+// ---------------------------------------------------------------------------
+
+/// What the pointer hovers in the bar. Mirrors Rust `Gesture`; `usize`
+/// indices are `u64` in Blood (the language has no separate usize).
+@derive(std.Eq, std.Show, std.Copy)
+pub enum BarGesture {
+    None,
+    WinTitle(u32),
+    Tag(u64),
+    CloseButton,
+    ResizeWidget(u32),
+    StartMenu,
+    StatusBlock(u64),
+    TrayMenuEntry(u64),
+}
+
+/// Pointer presentation for one bar: the gesture plus whether a tag drag is
+/// in progress (Rust `BarHoverState` + `drag_active`).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct BarHover { pub gesture: BarGesture, pub drag_active: bool }
+
+pub fn BarHover.new(gesture: BarGesture) -> BarHover {
+    BarHover { gesture, drag_active: false }
+}
+
+/// What the pointer is over, in bar-local coordinates (input.rs:147-173).
+/// `usize` in the Rust source is `u64` here.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum BarPosition {
+    StartMenu,
+    Tag(u64),
+    LayoutSymbol,
+    ShutDown,
+    WinTitle(u32),
+    CloseButton(u32),
+    ResizeWidget(u32),
+    StatusText,
+    SystrayItem(u64),
+    SystrayMenuItem(u64),
+    Root,
+}
+
+/// The hover gesture a position drives (input.rs `BarPosition::to_gesture`).
+pub fn BarPosition.to_gesture(p: BarPosition) -> BarGesture {
+    match p {
+        .StartMenu => .StartMenu,
+        .Tag(idx) => .Tag(idx),
+        .CloseButton(_) => .CloseButton,
+        .ResizeWidget(w) => .ResizeWidget(w),
+        .WinTitle(w) => .WinTitle(w),
+        .SystrayMenuItem(idx) => .TrayMenuEntry(idx),
+        _ => .None,
+    }
+}
+
+/// A clickable strip of the bar (Rust `SystrayHitSlot`).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct BarHitSlot { pub idx: u64, pub start: i32, pub end: i32 }
+
+/// The open tray-menu overlay: it sits above every other bar control
+/// (Rust `TrayMenuHit`, bar.rs:122-127).
+pub struct BarTrayMenuHit {
+    pub start: i32,
+    pub end: i32,
+    pub slots: Vec<BarHitSlot>,
+}
+
+// ---------------------------------------------------------------------------
+// Tag colouring
+// ---------------------------------------------------------------------------
+
+/// Tag states in the Rust `SchemeTag` enum.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum BarTagRole { Inactive, Filled, Focus, NoFocus, Empty, Urgent }
+
+/// Window roles in the Rust `WindowRole` enum.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum BarWindowRole { Normal, Sticky, EdgeScratchpad, Minimized }
+
+fn bar_tag_color(set: TagColorSet, role: BarTagRole) -> ColorScheme {
+    match role {
+        .Inactive => set.inactive,
+        .Filled => set.filled,
+        .Focus => set.focus,
+        .NoFocus => set.nofocus,
+        .Empty => set.empty,
+        .Urgent => set.urgent,
+    }
+}
+
+/// Colour one tag cell exactly like Rust `tag_scheme` (scene.rs:51-85):
+/// urgent wins over occupied, occupied distinguishes focus (selected tag with
+/// the focused client on it) / nofocus (selected tag on another monitor) /
+/// filled, and a selected empty tag is `empty`, everything else `inactive`.
+pub fn tag_scheme(
+    tag_index: u64,
+    occupied_tags: u32,
+    urgent_tags: u32,
+    selected_tags: u32,
+    focus_client_tags: Option<u32>,
+    is_hover: bool,
+    colors: TagColorConfigs,
+) -> ColorScheme {
+    let tag_num = tag_index + 1
+    let role: BarTagRole = if bar_tag_contains(urgent_tags, tag_num) {
+        .Urgent
+    } else if bar_tag_contains(occupied_tags, tag_num) {
+        let focused = match focus_client_tags {
+            .Some(t) => bar_tag_contains(t, tag_num),
+            .None => false,
+        }
+        if focused {
+            .Focus
+        } else if bar_tag_contains(selected_tags, tag_num) {
+            .NoFocus
+        } else {
+            .Filled
+        }
+    } else if bar_tag_contains(selected_tags, tag_num) {
+        .Empty
+    } else {
+        .Inactive
+    }
+    let set = if is_hover { colors.hover } else { colors.normal }
+    bar_tag_color(set, role)
+}
+
+/// Hovered tag while dragging a client: the hover-filled palette
+/// (scene.rs `tag_hover_fill_scheme`).
+pub fn tag_hover_fill_scheme(colors: TagColorConfigs) -> ColorScheme {
+    colors.hover.filled
+}
+
+fn bar_tag_contains(mask: u32, tag_number: u64) -> bool {
+    tag_intersects(mask, tag_single(tag_number.to_u32()))
+}
+
+/// A drawn tag cell (scene.rs:154-159).
+pub struct TagCellSnapshot {
+    pub tag_index: u64,
+    pub label: str,
+    pub scheme: ColorScheme,
+}
+
+/// Which tag cells the bar shows, in tag order (tags/bar.rs:27-67).
+///
+/// A tag is shown when it is occupied, selected or inside the configured
+/// baseline. When the baseline has no empty tag left, the first empty tag
+/// after it is inserted too, so there is always one empty workspace to move
+/// to. `selected` is `Monitor::selected_tags` (not the overview projection).
+pub fn bar_tag_indices(tag_count: u64, occupied: u32, selected: u32, baseline: u32) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    let i: u64 = 0
+    while i < tag_count {
+        let number = i + 1
+        if bar_tag_contains(occupied, number)
+            || bar_tag_contains(selected, number)
+            || i < baseline.to_u64()
+        {
+            indices.push(i)
+        }
+        i += 1
+    }
+
+    let base = if baseline.to_u64() < tag_count { baseline.to_u64() } else { tag_count }
+    let baseline_has_visible_empty = bar_any_empty_before(tag_count, occupied, base)
+    if !baseline_has_visible_empty {
+        let first_empty = bar_first_empty_from(tag_count, occupied, base)
+        match first_empty {
+            .Some(index) => {
+                // The Rust original binary-searches: Ok means it is already
+                // selected, Err(position) inserts there (tags/bar.rs:47-55).
+                if indices.contains(index) { return indices }
+                let sorted: Vec<u64> = []
+                let inserted = false
+                for existing in indices.view_of() {
+                    if !inserted && index < existing { sorted.push(index); inserted = true }
+                    sorted.push(existing)
+                }
+                if !inserted { sorted.push(index) }
+                return sorted
+            }
+            .None => {}
+        }
+    }
+    indices
+}
+
+fn bar_any_empty_before(tag_count: u64, occupied: u32, end: u64) -> bool {
+    let limit = if end < tag_count { end } else { tag_count }
+    let i: u64 = 0
+    while i < limit {
+        if !bar_tag_contains(occupied, i + 1) { return true }
+        i += 1
+    }
+    false
+}
+
+fn bar_first_empty_from(tag_count: u64, occupied: u32, start: u64) -> Option<u64> {
+    if start >= tag_count { return .None }
+    let i: u64 = start
+    while i < tag_count {
+        if !bar_tag_contains(occupied, i + 1) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Build the tag cells for one bar (scene.rs `collect_tag_cells`).
+pub fn tag_cells(
+    tags: Vec<Tag>,
+    tag_slots: u32,
+    show_icons: bool,
+    selected_tags: u32,
+    occupied_tags: u32,
+    urgent_tags: u32,
+    focus_client_tags: Option<u32>,
+    colors: TagColorConfigs,
+    hover_index: Option<u64>,
+    drag_active: bool,
+) -> Vec<TagCellSnapshot> {
+    let out: Vec<TagCellSnapshot> = []
+    let indices = bar_tag_indices(tags.len(), occupied_tags, selected_tags, tag_slots)
+    for index in indices.view_of() {
+        let tag = tags.get(index) ?? continue
+        let is_hover = match hover_index { .Some(h) => h == index, .None => false }
+        let scheme = tag_scheme(
+            index, occupied_tags, urgent_tags, selected_tags,
+            focus_client_tags, is_hover, colors,
+        )
+        if is_hover && drag_active {
+            scheme = tag_hover_fill_scheme(colors)
+        }
+        out.push(TagCellSnapshot {
+            tag_index: index,
+            label: Tag.display_label(tag, show_icons),
+            scheme,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Window colouring
+// ---------------------------------------------------------------------------
+
+/// The client state `window_scheme` needs (scene.rs:87-132).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct BarWindowState {
+    pub is_selected: bool,
+    pub is_urgent: bool,
+    pub is_sticky: bool,
+    pub is_minimized: bool,
+    pub is_edge_scratchpad: bool,
+}
+
+pub fn BarWindowState.default() -> BarWindowState {
+    BarWindowState {
+        is_selected: false, is_urgent: false, is_sticky: false,
+        is_minimized: false, is_edge_scratchpad: false,
+    }
+}
+
+fn bar_window_role_colors(set: WindowColorSet, role: BarWindowRole, focused: bool) -> ColorScheme {
+    match (role, focused) {
+        (.Normal, false) => set.normal,
+        (.Normal, true) => set.focus,
+        (.Sticky, false) => set.sticky,
+        (.Sticky, true) => set.sticky_focus,
+        (.EdgeScratchpad, false) => set.edge_scratchpad,
+        (.EdgeScratchpad, true) => set.edge_scratchpad_focus,
+        (.Minimized, false) => set.minimized,
+        (.Minimized, true) => set.focus,
+    }
+}
+
+/// Colour a window title cell (scene.rs:87-132). Urgent keeps the alert
+/// background/text but preserves a non-default role or focus distinction in
+/// the detail stripe.
+pub fn window_scheme(colors: WindowColorConfigs, state: BarWindowState, is_hover: bool) -> ColorScheme {
+    let set = if is_hover { colors.hover } else { colors.normal }
+    let role: BarWindowRole = if state.is_edge_scratchpad {
+        .EdgeScratchpad
+    } else if state.is_sticky {
+        .Sticky
+    } else if state.is_minimized {
+        .Minimized
+    } else {
+        .Normal
+    };
+    let role_colors = bar_window_role_colors(set, role, state.is_selected)
+    if state.is_urgent {
+        let scheme = set.urgent
+        let normal_role = role == .Normal
+        if !normal_role || state.is_selected {
+            scheme.detail = role_colors.detail
+        }
+        scheme
+    } else {
+        role_colors
+    }
+}
+
+/// Colour the close button (scene.rs:134-152 + types/color.rs
+/// `CloseButtonColorConfigs::composed_colors`): locked beats fullscreen for
+/// the body; a locked+fullscreen button keeps the fullscreen detail stripe.
+pub fn close_button_scheme(
+    colors: CloseButtonColorConfigs, is_hover: bool, is_locked: bool, is_fullscreen: bool,
+) -> ColorScheme {
+    let set = if is_hover { colors.hover } else { colors.normal }
+    let base = if is_locked {
+        set.locked
+    } else if is_fullscreen {
+        set.fullscreen
+    } else {
+        set.normal
+    }
+    let scheme = base
+    if is_locked && is_fullscreen {
+        scheme.detail = set.fullscreen.detail
+    }
+    scheme
+}
+
+/// A drawn title cell (scene.rs:161-167). `is_selected` is
+/// `monitor.selected == Some(win)`, kept because hit testing needs it even on
+/// a monitor whose bar is not the selected monitor's.
+pub struct TitleCellSnapshot {
+    pub win: u32,
+    pub title: str,
+    pub scheme: ColorScheme,
+    pub close_scheme: Option<ColorScheme>,
+    pub is_selected: bool,
+}
+
+/// Prefix a fake-fullscreen badge to the title (scene.rs:22-36).
+pub fn title_with_fake_fullscreen_indicator(
+    title: str, is_fake_armed: bool, is_fake_fullscreen: bool,
+) -> str {
+    if is_fake_armed {
+        "${BAR_FAKE_ARMED_TITLE_ICON} ${title}"
+    } else if is_fake_fullscreen {
+        "${BAR_FAKE_ACTIVE_TITLE_ICON} ${title}"
+    } else {
+        title.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status content (src/bar/status/model.rs, parse.rs)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum I3Align { Left, Center, Right }
+
+@derive(std.Eq, std.Show)
+pub enum I3MinWidth { Text(str), Pixels(i32) }
+
+/// One i3bar status block (status/model.rs:12-28).
+pub struct I3Block {
+    pub full_text: str,
+    pub short_text: Option<str>,
+    pub color: Option<str>,
+    pub background: Option<str>,
+    pub border: Option<str>,
+    pub border_widths: Insets,
+    pub min_width: Option<I3MinWidth>,
+    pub align: I3Align,
+    pub urgent: bool,
+    pub separator: bool,
+    pub separator_block_width: i32,
+    pub name: Option<str>,
+    pub instance: Option<str>,
+    pub markup: Option<str>,
+}
+
+/// Mirrors Rust's derived `I3Block::default`: no separator, no border, left
+/// aligned. The frame parser then applies the i3bar wire defaults.
+pub fn I3Block.default() -> I3Block {
+    I3Block {
+        full_text: "",
+        short_text: Option<str>.None,
+        color: Option<str>.None,
+        background: Option<str>.None,
+        border: Option<str>.None,
+        border_widths: Insets { top: 0, right: 0, bottom: 0, left: 0 },
+        min_width: Option<I3MinWidth>.None,
+        align: .Left,
+        urgent: false,
+        separator: false,
+        separator_block_width: 0,
+        name: Option<str>.None,
+        instance: Option<str>.None,
+        markup: Option<str>.None,
+    }
+}
+
+/// A parsed status line: the blocks plus whether the producer advertised
+/// click events (bar.rs `BarRuntime`).
+pub struct StatusContent {
+    pub blocks: Vec<I3Block>,
+    pub click_events: bool,
+}
+
+/// The i3bar header fields the pure bar owns. Signal suspension belongs to
+/// the status process runtime, not the scene.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct I3BarHeader { pub click_events: bool }
+
+fn bar_json_value(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match std.json.Value.get_view(v, key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+fn bar_json_str(v: std.json.Value, key: str) -> Option<str> {
+    match std.json.Value.get_view(v, key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+fn bar_json_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match bar_json_value(v, key) {
+        .Some(x) => std.json.Value.as_i64(x),
+        .None => .None,
+    }
+}
+
+fn bar_json_bool_or(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match std.json.Value.get_view(v, key) {
+        .Some(.Bool { value }) => value,
+        _ => fallback,
+    }
+}
+
+fn bar_hex_color(v: std.json.Value, key: str) -> Option<str> {
+    match bar_json_str(v, key) {
+        .Some(c) => if c.starts_with("#") { .Some(c) } else { .None },
+        .None => .None,
+    }
+}
+
+fn bar_clamp_i32(n: i64) -> i32 {
+    if n > 2147483647i64 { 2147483647 } else if n < -2147483648i64 { -2147483648 } else { n.to_i32() }
+}
+
+fn bar_clamp_non_negative(n: i64) -> i32 {
+    if n < 0 { 0 } else { bar_clamp_i32(n) }
+}
+
+/// Decode one raw i3bar block object (status/parse.rs:16-66). Every field has
+/// its serde default; colours are only accepted when they start with `#`.
+fn bar_i3_block_from_json(v: std.json.Value) -> I3Block {
+    let border = bar_hex_color(v, "border")
+    let has_border = border.is_some()
+
+    let min_width: Option<I3MinWidth> = match bar_json_value(v, "min_width") {
+        .Some(mw) => match std.json.Value.as_i64(mw) {
+            .Some(n) => .Some(.Pixels(bar_clamp_i32(n))),
+            .None => match mw {
+                .Str { value } => .Some(.Text(value.clone())),
+                _ => .None,
+            },
+        },
+        .None => .None,
+    }
+
+    let align: I3Align = match bar_json_str(v, "align") {
+        .Some(a) => if a == "center" { .Center } else if a == "right" { .Right } else { .Left },
+        .None => .Left,
+    }
+
+    I3Block {
+        full_text: bar_json_str(v, "full_text") ?? "",
+        short_text: bar_json_str(v, "short_text"),
+        color: bar_hex_color(v, "color"),
+        background: bar_hex_color(v, "background"),
+        border,
+        border_widths: Insets {
+            top: bar_clamp_non_negative(bar_json_i64(v, "border_top") ?? (if has_border { 1i64 } else { 0i64 })),
+            right: bar_clamp_non_negative(bar_json_i64(v, "border_right") ?? (if has_border { 1i64 } else { 0i64 })),
+            bottom: bar_clamp_non_negative(bar_json_i64(v, "border_bottom") ?? (if has_border { 1i64 } else { 0i64 })),
+            left: bar_clamp_non_negative(bar_json_i64(v, "border_left") ?? (if has_border { 1i64 } else { 0i64 })),
+        },
+        min_width,
+        align,
+        urgent: bar_json_bool_or(v, "urgent", false),
+        separator: bar_json_bool_or(v, "separator", true),
+        separator_block_width: bar_clamp_non_negative(
+            bar_json_i64(v, "separator_block_width") ?? BAR_DEFAULT_SEPARATOR_BLOCK_WIDTH.to_i64(),
+        ),
+        name: bar_json_str(v, "name"),
+        instance: bar_json_str(v, "instance"),
+        markup: bar_json_str(v, "markup"),
+    }
+}
+
+/// Parse one i3bar JSON frame: an array of block objects with an optional
+/// single leading and/or trailing comma (status/parse.rs:6-16). Returns
+/// `.None` when the frame is not a JSON array.
+pub fn parse_i3bar_json(text: str) -> Option<Vec<I3Block>> {
+    let trimmed = text.trim()
+    let without_leading = if trimmed.starts_with(",") { trimmed[1..].trim_start() } else { trimmed.clone() }
+    let without_trailing = if without_leading.ends_with(",") {
+        without_leading[..without_leading.len() - 1].trim_end()
+    } else {
+        without_leading
+    }
+
+    let parsed: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode<std.json.Value>(without_trailing)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let value = match parsed { .Some(v) => v, .None => return .None }
+    match value {
+        .List { items } => {
+            let out: Vec<I3Block> = []
+            for item in items.view_of() {
+                out.push(bar_i3_block_from_json(item))
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+/// Parse a status line, falling back to plain text (status/parse.rs:70-73).
+pub fn parse_status(text: str) -> Vec<I3Block> {
+    match parse_i3bar_json(text) {
+        .Some(blocks) => blocks,
+        .None => plain_text_status(text),
+    }
+}
+
+/// Plain text becomes one block with no separator spacing
+/// (status/parse.rs:75-85).
+pub fn plain_text_status(text: str) -> Vec<I3Block> {
+    if text.is_empty() { return [] }
+    let block = I3Block.default()
+    block.full_text = text.clone()
+    block.separator = false
+    block.separator_block_width = 0
+    [block]
+}
+
+/// Parse an i3bar header line; `.None` unless it is an object with version 1
+/// (status/parse.rs:87-107). Suspension signals are runtime state, so only
+/// `click_events` is kept here.
+pub fn parse_i3bar_header(line: str) -> Option<I3BarHeader> {
+    let parsed: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode<std.json.Value>(line.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let value = match parsed { .Some(v) => v, .None => return .None }
+    if bar_json_i64(value, "version") != Option<i64>.Some(1i64) { return .None }
+    match value {
+        .Object { .. } => .Some(I3BarHeader { click_events: bar_json_bool_or(value, "click_events", false) }),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Widths: backend text metrics stand-in
+// ---------------------------------------------------------------------------
+
+/// Precomputed text widths, keyed by the exact string.
+///
+/// The real backend owns font measurement (Rust `BarPainter::text_width`).
+/// Until those metrics are wired through, layout uses this cache and falls
+/// back to `text.len() * 7` pixels for unknown strings -- a documented
+/// approximation (7 px per UTF-8 byte), not a real advance.
+pub struct Widths { pub entries: Vec<(str, i32)> }
+
+pub fn Widths.new() -> Widths { Widths { entries: [] } }
+
+pub fn Widths.insert(mut w: Widths, text: str, width: i32) {
+    let entry = (text.clone(), width)
+    w.entries.push(move entry)
+}
+
+pub fn Widths.width(w: Widths, text: str) -> i32 {
+    let i: u64 = 0
+    while i < w.entries.len() {
+        let entry = w.entries.get(i) ?? break
+        if entry.0 == text { return entry.1 }
+        i += 1
+    }
+    let approx = text.len() * 7u64
+    if approx > 2147483647u64 { 2147483647 } else { approx.to_i32() }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot model (src/bar/scene.rs:182-215)
+// ---------------------------------------------------------------------------
+
+/// Immutable derived presentation of one monitor's bar. Every field that
+/// affects pixels or hit geometry lives here.
+pub struct MonitorBarSnapshot {
+    pub monitor_id: u64,
+    pub rect: Rect,
+    /// Output pixel density, used only by native rasterizers.
+    pub output_scale: f64,
+    pub fonts: FontsCfg,
+    pub is_selected_monitor: bool,
+    pub status_scheme: ColorScheme,
+    pub status_separator_color: Rgba,
+    pub status_hover_color: Rgba,
+    pub startmenu_size: i32,
+    pub horizontal_padding: i32,
+    pub gesture: BarGesture,
+    pub layout_symbol: str,
+    pub tags: Vec<TagCellSnapshot>,
+    pub show_shutdown: bool,
+    pub titles: Vec<TitleCellSnapshot>,
+    /// Status line, shown on the selected monitor only.
+    pub status: Option<StatusContent>,
+    /// Right-edge width occupied by content rendered outside this scene.
+    pub external_right_width: i32,
+    /// Tray item slots. In the Rust original these live in `MonitorHitCache`
+    /// (bar.rs:129-143) after rendering; folded in here so hit testing stays a
+    /// pure function of the snapshot.
+    pub systray_slots: Vec<BarHitSlot>,
+    /// Hosted tray menu overlay, the topmost hit layer.
+    pub tray_menu: Option<BarTrayMenuHit>,
+}
+
+/// One title input to the snapshot builder.
+pub struct BarTitleInput {
+    pub win: u32,
+    pub title: str,
+    pub is_selected: bool,
+    pub is_urgent: bool,
+    pub is_sticky: bool,
+    pub is_minimized: bool,
+    pub is_edge_scratchpad: bool,
+    pub is_locked: bool,
+    pub is_fullscreen: bool,
+    pub is_fake_armed: bool,
+    pub is_fake_fullscreen: bool,
+}
+
+pub fn BarTitleInput.new(win: u32, title: str) -> BarTitleInput {
+    BarTitleInput {
+        win, title: title.clone(),
+        is_selected: false, is_urgent: false, is_sticky: false, is_minimized: false,
+        is_edge_scratchpad: false, is_locked: false, is_fullscreen: false,
+        is_fake_armed: false, is_fake_fullscreen: false,
+    }
+}
+
+/// Compact, model-free inputs for `build_bar_snapshot`: monitor info, the
+/// selected window, tag masks, layout symbol and status blocks.
+pub struct BarInputs {
+    pub monitor_id: u64,
+    pub rect: Rect,
+    pub output_scale: f64,
+    pub fonts: FontsCfg,
+    pub is_selected_monitor: bool,
+    pub status_scheme: ColorScheme,
+    pub status_separator_color: Rgba,
+    pub status_hover_color: Rgba,
+    pub startmenu_size: i32,
+    pub horizontal_padding: i32,
+    pub gesture: BarGesture,
+    pub drag_active: bool,
+    pub layout_symbol: str,
+    pub tags: Vec<Tag>,
+    pub tag_slots: u32,
+    pub show_icons: bool,
+    pub selected_tags: u32,
+    pub occupied_tags: u32,
+    pub urgent_tags: u32,
+    /// Tags of the focused client, or `.None` when no client is focused.
+    pub focus_client_tags: Option<u32>,
+    pub tag_colors: TagColorConfigs,
+    pub selected_win: Option<u32>,
+    pub titles: Vec<BarTitleInput>,
+    pub window_colors: WindowColorConfigs,
+    pub close_button_colors: CloseButtonColorConfigs,
+    pub status: Option<StatusContent>,
+    pub external_right_width: i32,
+    pub systray_slots: Vec<BarHitSlot>,
+    pub tray_menu: Option<BarTrayMenuHit>,
+}
+
+fn bar_black() -> Rgba { Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } }
+
+fn bar_empty_scheme() -> ColorScheme {
+    ColorScheme { foreground: bar_black(), background: bar_black(), detail: bar_black() }
+}
+
+fn bar_empty_tag_set() -> TagColorSet {
+    TagColorSet {
+        inactive: bar_empty_scheme(), filled: bar_empty_scheme(), focus: bar_empty_scheme(),
+        nofocus: bar_empty_scheme(), empty: bar_empty_scheme(), urgent: bar_empty_scheme(),
+    }
+}
+
+fn bar_empty_window_set() -> WindowColorSet {
+    WindowColorSet {
+        focus: bar_empty_scheme(), normal: bar_empty_scheme(),
+        minimized: bar_empty_scheme(), sticky: bar_empty_scheme(),
+        sticky_focus: bar_empty_scheme(), edge_scratchpad: bar_empty_scheme(),
+        edge_scratchpad_focus: bar_empty_scheme(), urgent: bar_empty_scheme(),
+    }
+}
+
+fn bar_empty_close_set() -> CloseButtonColorSet {
+    CloseButtonColorSet {
+        normal: bar_empty_scheme(), locked: bar_empty_scheme(), fullscreen: bar_empty_scheme(),
+    }
+}
+
+/// A blank input set for one bar with the package defaults
+/// (start menu 30 px, horizontal padding 21 px, tag 1 selected).
+pub fn BarInputs.new(monitor_id: u64, rect: Rect) -> BarInputs {
+    BarInputs {
+        monitor_id,
+        rect,
+        output_scale: 1.0,
+        fonts: FontsCfg.default(),
+        is_selected_monitor: true,
+        status_scheme: bar_empty_scheme(),
+        status_separator_color: bar_black(),
+        status_hover_color: bar_black(),
+        startmenu_size: 30,
+        horizontal_padding: 21,
+        gesture: .None,
+        drag_active: false,
+        layout_symbol: "",
+        tags: [],
+        tag_slots: DEFAULT_TAG_SLOTS,
+        show_icons: false,
+        selected_tags: tag_single(1),
+        occupied_tags: 0,
+        urgent_tags: 0,
+        focus_client_tags: Option<u32>.None,
+        tag_colors: TagColorConfigs { normal: bar_empty_tag_set(), hover: bar_empty_tag_set() },
+        selected_win: Option<u32>.None,
+        titles: [],
+        window_colors: WindowColorConfigs { normal: bar_empty_window_set(), hover: bar_empty_window_set() },
+        close_button_colors: CloseButtonColorConfigs { normal: bar_empty_close_set(), hover: bar_empty_close_set() },
+        status: Option<StatusContent>.None,
+        external_right_width: 0,
+        systray_slots: [],
+        tray_menu: Option<BarTrayMenuHit>.None,
+    }
+}
+
+/// Build one monitor's snapshot from model-free inputs.
+pub fn build_bar_snapshot(inputs: BarInputs) -> MonitorBarSnapshot {
+    let hover_tag = match inputs.gesture { .Tag(i) => Option<u64>.Some(i), _ => Option<u64>.None }
+    let tags = tag_cells(
+        inputs.tags,
+        inputs.tag_slots,
+        inputs.show_icons,
+        inputs.selected_tags,
+        inputs.occupied_tags,
+        inputs.urgent_tags,
+        inputs.focus_client_tags,
+        inputs.tag_colors,
+        hover_tag,
+        inputs.drag_active,
+    )
+
+    let titles: Vec<TitleCellSnapshot> = []
+    for t in inputs.titles.view_of() {
+        let state = BarWindowState {
+            is_selected: t.is_selected,
+            is_urgent: t.is_urgent,
+            is_sticky: t.is_sticky,
+            is_minimized: t.is_minimized,
+            is_edge_scratchpad: t.is_edge_scratchpad,
+        }
+        let is_hover = inputs.gesture == .WinTitle(t.win)
+        let scheme = window_scheme(inputs.window_colors, state, is_hover)
+        let close_scheme = if inputs.is_selected_monitor && t.is_selected {
+            Option<ColorScheme>.Some(close_button_scheme(
+                inputs.close_button_colors,
+                inputs.gesture == .CloseButton,
+                t.is_locked,
+                t.is_fullscreen,
+            ))
+        } else {
+            Option<ColorScheme>.None
+        }
+        titles.push(TitleCellSnapshot {
+            win: t.win,
+            title: title_with_fake_fullscreen_indicator(t.title, t.is_fake_armed, t.is_fake_fullscreen),
+            scheme,
+            close_scheme,
+            is_selected: t.is_selected,
+        })
+    }
+
+    let status: Option<StatusContent> = if inputs.is_selected_monitor {
+        match inputs.status {
+            .Some(content) => .Some(StatusContent {
+                blocks: content.blocks.clone(),
+                click_events: content.click_events,
+            }),
+            .None => Option<StatusContent>.None,
+        }
+    } else {
+        Option<StatusContent>.None
+    }
+
+    MonitorBarSnapshot {
+        monitor_id: inputs.monitor_id,
+        rect: inputs.rect,
+        output_scale: inputs.output_scale,
+        fonts: inputs.fonts.clone(),
+        is_selected_monitor: inputs.is_selected_monitor,
+        status_scheme: inputs.status_scheme,
+        status_separator_color: inputs.status_separator_color,
+        status_hover_color: inputs.status_hover_color,
+        startmenu_size: inputs.startmenu_size,
+        horizontal_padding: inputs.horizontal_padding,
+        gesture: inputs.gesture,
+        layout_symbol: inputs.layout_symbol.clone(),
+        tags,
+        show_shutdown: inputs.selected_win.is_none(),
+        titles,
+        status,
+        external_right_width: inputs.external_right_width,
+        systray_slots: inputs.systray_slots.clone(),
+        tray_menu: match inputs.tray_menu {
+            .Some(menu) => .Some(BarTrayMenuHit {
+                start: menu.start, end: menu.end, slots: menu.slots.clone(),
+            }),
+            .None => Option<BarTrayMenuHit>.None,
+        },
+    }
+}
+
+/// Status-area text for an interactive WM mode (scene.rs:228-251):
+/// `mode: <display>`, where overview is always "overview", a named mode uses
+/// its configured description (falling back to the name), and a placement
+/// session falls back to "place window".
+pub fn mode_status_text(mode_name: str, description: str) -> str {
+    if mode_name == "overview" { return "mode: overview" }
+    let display = if !description.is_empty() {
+        description.clone()
+    } else if mode_name == "placement" {
+        "place window"
+    } else {
+        mode_name.clone()
+    }
+    "mode: ${display}"
+}
+
+// ---------------------------------------------------------------------------
+// Status layout (src/bar/status/render.rs:35-359)
+// ---------------------------------------------------------------------------
+
+/// A clickable status block in bar-local coordinates.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct StatusClickTarget { pub bounds: Rect, pub block_index: u64 }
+
+/// What a status paint produced: visible bounds plus click targets.
+pub struct StatusRenderOutput {
+    pub bounds: Rect,
+    pub click_targets: Vec<StatusClickTarget>,
+}
+
+pub fn StatusRenderOutput.default() -> StatusRenderOutput {
+    StatusRenderOutput { bounds: Rect { x: 0, y: 0, w: 0, h: 0 }, click_targets: [] }
+}
+
+/// The status block under the pointer, for the hover accent.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct StatusBlockHover { pub block_index: u64, pub color: Rgba }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct BarBlockMetrics { width: i32, text_width: i32, padding: i32 }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct BarMeasuredBlock {
+    full: Option<BarBlockMetrics>,
+    short: Option<BarBlockMetrics>,
+    has_short: bool,
+}
+
+pub fn BarMeasuredBlock.default() -> BarMeasuredBlock {
+    BarMeasuredBlock {
+        full: Option<BarBlockMetrics>.None,
+        short: Option<BarBlockMetrics>.None,
+        has_short: false,
+    }
+}
+
+fn BarMeasuredBlock.metrics(mb: BarMeasuredBlock, use_short: bool) -> Option<BarBlockMetrics> {
+    if use_short && mb.has_short { mb.short } else { mb.full }
+}
+
+fn BarMeasuredBlock.width(mb: BarMeasuredBlock, use_short: bool) -> i32 {
+    match BarMeasuredBlock.metrics(mb, use_short) {
+        .Some(metrics) => metrics.width,
+        .None => 0,
+    }
+}
+
+struct BarLaidOutBlock {
+    block_index: u64,
+    bounds: Rect,
+    text_bounds: Rect,
+    text_lpad: i32,
+    separator_bounds: Option<Rect>,
+    use_short: bool,
+}
+
+struct BarStatusLayout {
+    clip_bounds: Rect,
+    blocks: Vec<BarLaidOutBlock>,
+}
+
+fn bar_status_layout_default() -> BarStatusLayout {
+    BarStatusLayout { clip_bounds: Rect { x: 0, y: 0, w: 0, h: 0 }, blocks: [] }
+}
+
+fn bar_max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+fn bar_min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+fn bar_sat_add(a: i32, b: i32) -> i32 {
+    let sum = a.to_i64() + b.to_i64()
+    if sum > 2147483647i64 { 2147483647 } else if sum < -2147483648i64 { -2147483648 } else { sum.to_i32() }
+}
+
+fn bar_sat_sub(a: i32, b: i32) -> i32 { bar_sat_add(a, -b) }
+
+fn bar_sat_mul(a: i32, b: i32) -> i32 {
+    let product = a.to_i64() * b.to_i64()
+    if product > 2147483647i64 { 2147483647 } else if product < -2147483648i64 { -2147483648 } else { product.to_i32() }
+}
+
+/// `Rect::intersection` from the Rust types: the overlap, or `.None` when
+/// either rect is empty or they do not overlap.
+pub fn bar_rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let x = bar_max_i32(a.x, b.x)
+    let y = bar_max_i32(a.y, b.y)
+    let right = bar_min_i32(a.x + a.w, b.x + b.w)
+    let bottom = bar_min_i32(a.y + a.h, b.y + b.h)
+    if right <= x || bottom <= y { return .None }
+    .Some(Rect { x, y, w: right - x, h: bottom - y })
+}
+
+fn bar_insets_horizontal(i: Insets) -> i32 { i.left + i.right }
+
+fn bar_measure_block_variant(
+    block: I3Block, text: str, min_width: i32, widths: Widths,
+) -> Option<BarBlockMetrics> {
+    if text.is_empty() { return .None }
+    let raw_text_width = widths.width(text)
+    let text_width = if raw_text_width > 0 { raw_text_width } else { 0 }
+    let padding = if !block.separator && block.separator_block_width == 0 { 0 } else { TEXT_PADDING }
+    let natural_width = bar_sat_add(
+        bar_sat_add(text_width, bar_insets_horizontal(block.border_widths)),
+        bar_sat_mul(padding, 2),
+    )
+    .Some(BarBlockMetrics {
+        width: if natural_width > min_width { natural_width } else { min_width },
+        text_width,
+        padding,
+    })
+}
+
+fn bar_measure_blocks(blocks: Vec<I3Block>, widths: Widths) -> Vec<BarMeasuredBlock> {
+    let out: Vec<BarMeasuredBlock> = []
+    for block in blocks.view_of() {
+        let min_width = match block.min_width {
+            .Some(.Text(text)) => {
+                let w = widths.width(text)
+                if w > 0 { w } else { 0 }
+            }
+            .Some(.Pixels(pixels)) => if pixels > 0 { pixels } else { 0 },
+            .None => 0,
+        }
+        let full = bar_measure_block_variant(block, block.full_text, min_width, widths)
+        let short = match block.short_text {
+            .Some(text) => bar_measure_block_variant(block, text, min_width, widths),
+            .None => Option<BarBlockMetrics>.None,
+        }
+        out.push(BarMeasuredBlock { full, short, has_short: block.short_text.is_some() })
+    }
+    out
+}
+
+/// Total width of the visible blocks plus the separator gaps between them
+/// (status/render.rs:207-224). Iterates right to left so a separator is only
+/// counted when a later block is visible.
+fn bar_measured_width(blocks: Vec<I3Block>, measured: Vec<BarMeasuredBlock>, choices: Vec<bool>) -> i32 {
+    let width: i32 = 0
+    let has_later_visible = false
+    let i: u64 = blocks.len()
+    while i > 0 {
+        i -= 1
+        let block = blocks.get(i) ?? return width
+        let mb = measured.get(i) ?? return width
+        let block_width = BarMeasuredBlock.width(mb, choices.get(i) ?? false)
+        if block_width <= 0 { continue }
+        if has_later_visible {
+            let sep = if block.separator_block_width > 0 { block.separator_block_width } else { 0 }
+            width = bar_sat_add(width, sep)
+        }
+        width = bar_sat_add(width, block_width)
+        has_later_visible = true
+    }
+    width
+}
+
+/// Switch blocks to their short text, left to right, while the line is wider
+/// than the available content width (status/render.rs:226-260). Blocks that
+/// share a `name` shorten together.
+fn bar_choose_short_texts(
+    blocks: Vec<I3Block>, measured: Vec<BarMeasuredBlock>, max_content_width: i32,
+) -> Vec<bool> {
+    let choices: Vec<bool> = []
+    let i: u64 = 0
+    while i < blocks.len() { choices.push(false); i += 1 }
+    let width = bar_measured_width(blocks, measured, choices)
+
+    let index: u64 = 0
+    while index < blocks.len() {
+        if width <= max_content_width { break }
+        let block = blocks.get(index) ?? break
+        if block.short_text.is_none() { index += 1; continue }
+
+        let previous = choices.clone()
+        choices[index] = true
+        match block.name {
+            .Some(name) => {
+                let other_index: u64 = 0
+                while other_index < blocks.len() {
+                    let other = blocks.get(other_index) ?? break
+                    if other.short_text.is_some() {
+                        match other.name {
+                            .Some(other_name) => if other_name == name { choices[other_index] = true },
+                            .None => {}
+                        }
+                    }
+                    other_index += 1
+                }
+            }
+            .None => {}
+        }
+        let shortened = bar_measured_width(blocks, measured, choices)
+        if shortened < width { width = shortened } else { choices = move previous }
+        index += 1
+    }
+    choices
+}
+
+/// Lay the status line out right-aligned inside `available` (status/
+/// render.rs:262-359). Text beyond the left edge is clipped, like i3bar.
+fn bar_measure_layout(
+    available: Rect, blocks: Vec<I3Block>, edge_padding: i32, widths: Widths,
+) -> BarStatusLayout {
+    let avail = Rect {
+        x: available.x,
+        y: available.y,
+        w: if available.w > 0 { available.w } else { 0 },
+        h: if available.h > 0 { available.h } else { 0 },
+    }
+    let edge = if edge_padding > 0 { edge_padding } else { 0 }
+    let measured = bar_measure_blocks(blocks, widths)
+    let max_content = bar_sat_sub(avail.w, bar_sat_mul(edge, 2))
+    let choices = bar_choose_short_texts(blocks, measured, if max_content > 0 { max_content } else { 0 })
+    let total_width = bar_measured_width(blocks, measured, choices)
+    if total_width <= 0 || avail.w <= 0 || avail.h <= 0 {
+        return bar_status_layout_default()
+    }
+
+    let background_width = bar_sat_add(total_width, bar_sat_mul(edge, 2))
+    let right = bar_sat_add(avail.x, avail.w)
+    let background = Rect {
+        x: bar_sat_sub(right, background_width),
+        y: avail.y,
+        w: background_width,
+        h: avail.h,
+    }
+    let clip_bounds = bar_rect_intersection(background, avail) ?? Rect { x: 0, y: 0, w: 0, h: 0 }
+
+    let laid_out: Vec<BarLaidOutBlock> = []
+    let x = bar_sat_add(background.x, edge)
+
+    // The last block with a visible width owns the trailing separator slot.
+    let last_visible: Option<u64> = .None
+    let j: u64 = blocks.len()
+    while j > 0 {
+        j -= 1
+        let mb = measured.get(j) ?? break
+        if BarMeasuredBlock.width(mb, choices.get(j) ?? false) > 0 {
+            last_visible = .Some(j)
+            break
+        }
+    }
+
+    let block_index: u64 = 0
+    while block_index < blocks.len() {
+        let block = blocks.get(block_index) ?? break
+        let mb = measured.get(block_index) ?? break
+        let use_short = choices.get(block_index) ?? false
+        let metrics = match BarMeasuredBlock.metrics(mb, use_short) {
+            .Some(m) => m,
+            .None => { block_index += 1; continue }
+        }
+        let bounds = Rect { x, y: avail.y, w: metrics.width, h: avail.h }
+        let text_area_x = bar_sat_add(
+            bar_sat_add(x, block.border_widths.left), metrics.padding,
+        )
+        let text_area_width = bar_sat_sub(
+            bar_sat_sub(metrics.width, bar_insets_horizontal(block.border_widths)),
+            bar_sat_mul(metrics.padding, 2),
+        )
+        let text_area_width = if text_area_width > 0 { text_area_width } else { 0 }
+        let text_lpad = match block.align {
+            .Left => 0,
+            .Center => bar_max_i32((text_area_width - metrics.text_width) / 2, 0),
+            .Right => bar_max_i32(text_area_width - metrics.text_width, 0),
+        }
+        x = bar_sat_add(x, metrics.width)
+
+        let separator_bounds: Option<Rect> = if last_visible != Option<u64>.Some(block_index) && block.separator_block_width > 0 {
+            let sep = Rect { x, y: avail.y, w: block.separator_block_width, h: avail.h }
+            x = bar_sat_add(x, block.separator_block_width)
+            .Some(sep)
+        } else {
+            Option<Rect>.None
+        }
+
+        laid_out.push(BarLaidOutBlock {
+            block_index,
+            bounds,
+            text_bounds: Rect { x: text_area_x, y: avail.y, w: text_area_width, h: avail.h },
+            text_lpad,
+            separator_bounds,
+            use_short,
+        })
+        block_index += 1
+    }
+
+    BarStatusLayout { clip_bounds, blocks: laid_out }
+}
+
+/// The visible status bounds for an available area. Cheap projection used by
+/// hit testing (the Rust hit cache records the bounds from the last render).
+pub fn status_layout_bounds(
+    available: Rect, blocks: Vec<I3Block>, edge_padding: i32, widths: Widths,
+) -> Rect {
+    bar_measure_layout(available, blocks, edge_padding, widths).clip_bounds
+}
+
+fn bar_block_text(block: I3Block, use_short: bool) -> str {
+    if use_short {
+        match block.short_text {
+            .Some(short) => short.clone(),
+            .None => block.full_text.clone(),
+        }
+    } else {
+        block.full_text.clone()
+    }
+}
+
+fn bar_draw_hover_accent(mut out: PaintList, bounds: Rect, color: Rgba) {
+    let height = bar_min_i32(BAR_HOVER_INDICATOR_HEIGHT, bounds.h);
+    let height = if height < 0 { 0 } else { height }
+    out.rect(bounds.x, bounds.y + bounds.h - height, bounds.w, height, PaintColor.of(color))
+}
+
+fn bar_draw_separator(
+    mut out: PaintList, bounds: Rect, draw_line: bool, separator_color: Rgba, base_scheme: ColorScheme,
+) {
+    out.rect(bounds.x, bounds.y, bounds.w, bounds.h, PaintColor.of(base_scheme.background))
+    if !draw_line || bounds.w <= 0 || bounds.h <= 0 { return }
+    let line_height = bar_min_i32(bar_max_i32(bounds.h - 8, 1), bounds.h)
+    let line_y = bounds.y + (bounds.h - line_height) / 2
+    let line_x = bounds.x + bounds.w / 2
+    out.rect(line_x, line_y, 1, line_height, PaintColor.of(separator_color))
+}
+
+fn bar_paint_border_edge(mut out: PaintList, edge: Rect, visible: Rect, color: Rgba) {
+    match bar_rect_intersection(edge, visible) {
+        .Some(e) => out.rect(e.x, e.y, e.w, e.h, PaintColor.of(color)),
+        .None => {}
+    }
+}
+
+fn bar_draw_i3_block(
+    mut out: PaintList, laid_out: BarLaidOutBlock, visible: Rect, text: str,
+    block: I3Block, base_scheme: ColorScheme,
+) {
+    let foreground = match block.color {
+        .Some(s) => Rgba.parse(s) ?? base_scheme.foreground,
+        .None => base_scheme.foreground,
+    }
+    let background = match block.background {
+        .Some(s) => Rgba.parse(s) ?? base_scheme.background,
+        .None => base_scheme.background,
+    }
+    let detail = base_scheme.detail
+    if block.urgent {
+        let old_foreground = foreground
+        foreground = background
+        background = old_foreground
+        detail = foreground
+    }
+    let block_scheme = ColorScheme { foreground, background, detail }
+    out.rect(visible.x, visible.y, visible.w, visible.h, PaintColor.of(block_scheme.background))
+
+    let border_color = match block.border {
+        .Some(s) => Rgba.parse(s) ?? block_scheme.detail,
+        .None => block_scheme.detail,
+    }
+    let bounds = laid_out.bounds
+    let top = bar_min_i32(block.border_widths.top, bounds.h)
+    let bottom = bar_min_i32(block.border_widths.bottom, bounds.h)
+    let left = bar_min_i32(block.border_widths.left, bounds.w)
+    let right = bar_min_i32(block.border_widths.right, bounds.w)
+    bar_paint_border_edge(mut out, Rect { x: bounds.x, y: bounds.y, w: bounds.w, h: top }, visible, border_color)
+    bar_paint_border_edge(mut out, Rect { x: bounds.x, y: bounds.y + bounds.h - bottom, w: bounds.w, h: bottom }, visible, border_color)
+    bar_paint_border_edge(mut out, Rect { x: bounds.x, y: bounds.y, w: left, h: bounds.h }, visible, border_color)
+    bar_paint_border_edge(mut out, Rect { x: bounds.x + bounds.w - right, y: bounds.y, w: right, h: bounds.h }, visible, border_color)
+
+    match bar_rect_intersection(laid_out.text_bounds, visible) {
+        .Some(text_bounds) => {
+            let raw_lpad = laid_out.text_bounds.x + laid_out.text_lpad - text_bounds.x
+            let lpad = if raw_lpad > 0 { raw_lpad } else { 0 }
+            let clip = text_bounds.w - lpad
+            out.text(
+                text_bounds.x + lpad, text_bounds.y, text.clone(),
+                PaintColor.of(block_scheme.foreground), Option<PaintColor>.None, .Text,
+                if clip > 0 { clip } else { 0 },
+            )
+        }
+        .None => {}
+    }
+}
+
+/// Paint the status line right-aligned inside `available` (status/
+/// render.rs:361-422). Returns the visible bounds and click targets.
+pub fn draw_status_blocks(
+    mut out: PaintList, available: Rect, blocks: Vec<I3Block>, base_scheme: ColorScheme,
+    separator_color: Rgba, hover: Option<StatusBlockHover>, edge_padding: i32, widths: Widths,
+) -> StatusRenderOutput {
+    let layout = bar_measure_layout(available, blocks, edge_padding, widths)
+    if layout.clip_bounds.w <= 0 || layout.clip_bounds.h <= 0 {
+        return StatusRenderOutput.default()
+    }
+
+    out.rect(
+        layout.clip_bounds.x, layout.clip_bounds.y,
+        layout.clip_bounds.w, layout.clip_bounds.h,
+        PaintColor.of(base_scheme.background),
+    )
+
+    let click_targets: Vec<StatusClickTarget> = []
+    for laid_out in layout.blocks.view_of() {
+        let visible = match bar_rect_intersection(laid_out.bounds, layout.clip_bounds) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let block = blocks.get(laid_out.block_index) ?? continue
+        let text = bar_block_text(block, laid_out.use_short)
+        bar_draw_i3_block(mut out, laid_out, visible, text, block, base_scheme)
+        match hover {
+            .Some(h) => if h.block_index == laid_out.block_index {
+                bar_draw_hover_accent(mut out, visible, h.color)
+            },
+            .None => {}
+        }
+        click_targets.push(StatusClickTarget { bounds: visible, block_index: laid_out.block_index })
+        match laid_out.separator_bounds {
+            .Some(sep) => bar_draw_separator(mut out, sep, block.separator, separator_color, base_scheme),
+            .None => {}
+        }
+    }
+
+    StatusRenderOutput { bounds: layout.clip_bounds, click_targets }
+}
+
+// ---------------------------------------------------------------------------
+// Cells: shared painting helpers
+// ---------------------------------------------------------------------------
+
+/// Resolve `(fill, text)` for a cell, mirroring Rust `text_colors`
+/// (paint.rs:28-34): the normal case fills with the scheme background, the
+/// inverted case fills with the foreground.
+fn bar_text_colors(scheme: ColorScheme, invert: bool) -> (Rgba, Rgba) {
+    if invert {
+        (scheme.foreground, scheme.background)
+    } else {
+        (scheme.background, scheme.foreground)
+    }
+}
+
+/// Paint one bar cell: background, optional bottom detail strip, then text
+/// with `lpad` and clipping to the cell width.
+fn bar_paint_text_cell(
+    mut out: PaintList, bounds: Rect, lpad: i32, text: str, scheme: ColorScheme,
+    detail_height: i32, invert: bool, role: TextRole,
+) {
+    let (fill, text_color) = bar_text_colors(scheme, invert)
+    out.rect(bounds.x, bounds.y, bounds.w, bounds.h, PaintColor.of(fill))
+    if detail_height > 0 {
+        let h = bar_min_i32(detail_height, bounds.h)
+        out.rect(bounds.x, bounds.y + bounds.h - h, bounds.w, h, PaintColor.of(scheme.detail))
+    }
+    let clip = bounds.w - lpad
+    out.text(
+        bounds.x + lpad, bounds.y, text.clone(), PaintColor.of(text_color),
+        Option<PaintColor>.None, role, if clip > 0 { clip } else { 0 },
+    )
+}
+
+fn bar_draw_close_button(
+    mut out: PaintList, scheme: ColorScheme, is_hover: bool, x: i32, bar_height: i32,
+) {
+    let foreground = scheme.detail
+    let background = scheme.background
+    let button_x = x + bar_height / 6
+    let detail_offset = if is_hover { BAR_CLOSE_BUTTON_DETAIL } else { 0 }
+    let button_y = (bar_height - BAR_CLOSE_BUTTON_WIDTH) / 2 - detail_offset
+    out.rect(button_x, button_y, BAR_CLOSE_BUTTON_WIDTH, BAR_CLOSE_BUTTON_HEIGHT, PaintColor.of(background))
+    out.rect(
+        button_x,
+        (bar_height - BAR_CLOSE_BUTTON_WIDTH) / 2 + BAR_CLOSE_BUTTON_HEIGHT - detail_offset,
+        BAR_CLOSE_BUTTON_WIDTH,
+        BAR_CLOSE_BUTTON_DETAIL + detail_offset,
+        PaintColor.of(foreground),
+    )
+}
+
+/// Split `total` into `n` cell widths differing by at most one pixel
+/// (bar/model.rs:30-54). The remainder goes to the leading cells; returns
+/// empty when `n` is not positive.
+pub fn bar_distribute_cells(total: i32, n: i32) -> Vec<i32> {
+    if n <= 0 { return [] }
+    let each = total / n
+    let remainder = total % n
+    let out: Vec<i32> = []
+    let i: i32 = 0
+    while i < n {
+        if remainder > 0 {
+            out.push(each + 1)
+            remainder -= 1
+        } else {
+            out.push(each)
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Paint (src/bar/scene.rs:496-888)
+// ---------------------------------------------------------------------------
+
+fn bar_paint_startmenu(
+    mut out: PaintList, scheme: ColorScheme, startmenu_size: i32, gesture: BarGesture, bar_height: i32,
+) {
+    let icon_size = BAR_STARTMENU_ICON_SIZE
+    let inner_size = BAR_STARTMENU_ICON_INNER
+    let icon_offset = (bar_height - icon_size) / 2
+    let outer_x = 5
+    let inner_x = 9
+    let inner_y_offset = 4
+    let trailing_x = 19
+    // Hovering swaps the two tones (scene.rs:510-516).
+    let hover = gesture == .StartMenu
+    let plate = if hover { scheme.foreground } else { scheme.background }
+    let square = if hover { scheme.background } else { scheme.foreground }
+    out.rect(0, 0, startmenu_size, bar_height, PaintColor.of(plate))
+    out.rect(outer_x, icon_offset, icon_size, icon_size, PaintColor.of(square))
+    out.rect(inner_x, icon_offset + inner_y_offset, inner_size, inner_size, PaintColor.of(plate))
+    out.rect(trailing_x, icon_offset + icon_size, inner_size, inner_size, PaintColor.of(square))
+}
+
+fn bar_paint_shutdown(
+    mut out: PaintList, scheme: ColorScheme, x: i32, bar_height: i32, widths: Widths,
+) -> i32 {
+    let symbol = "\u{f011}"
+    let text_w = widths.width(symbol)
+    let lpad = bar_max_i32((bar_height - text_w) / 2, 0)
+    bar_paint_text_cell(
+        mut out, Rect { x, y: 0, w: bar_height, h: bar_height }, lpad, symbol,
+        scheme, 0, true, .Icon,
+    )
+    x + bar_height
+}
+
+/// Paint one monitor bar into a backend-neutral display list.
+///
+/// Order matches `render_monitor_snapshot` (scene.rs:795-837): start menu,
+/// tags, layout symbol, shutdown, status (right-aligned), titles. The tray
+/// strip reserves width but is drawn by its host, so only geometry remains.
+pub fn paint_snapshot(snap: MonitorBarSnapshot, widths: Widths) -> PaintList {
+    let bar_height = snap.rect.h
+    let systray_width = if snap.external_right_width > 0 { snap.external_right_width } else { 0 }
+    let out = PaintList.new(snap.rect.w, snap.rect.h)
+
+    bar_paint_startmenu(mut out, snap.status_scheme, snap.startmenu_size, snap.gesture, bar_height)
+
+    let x = snap.startmenu_size
+
+    // Tag cells (scene.rs:591-622): width = text + horizontal_padding.
+    for tag in snap.tags.view_of() {
+        let text_w = widths.width(tag.label)
+        let width = bar_max_i32(text_w + snap.horizontal_padding, snap.horizontal_padding)
+        let is_hover = snap.gesture == .Tag(tag.tag_index)
+        let detail_height = if is_hover { BAR_TAG_DETAIL_HEIGHT_HOVER } else { BAR_TAG_DETAIL_HEIGHT }
+        let lpad = bar_max_i32(snap.horizontal_padding / 2, 0)
+        bar_paint_text_cell(
+            mut out, Rect { x, y: 0, w: width, h: bar_height }, lpad,
+            tag.label, tag.scheme, detail_height, false, .Text,
+        )
+        x += width
+    }
+
+    // Layout symbol (scene.rs:624-646).
+    let layout_text_w = widths.width(snap.layout_symbol)
+    let layout_w = bar_max_i32(layout_text_w + snap.horizontal_padding, snap.horizontal_padding)
+    let layout_lpad = bar_max_i32((layout_w - layout_text_w) / 2, 0)
+    bar_paint_text_cell(
+        mut out, Rect { x, y: 0, w: layout_w, h: bar_height }, layout_lpad,
+        snap.layout_symbol, snap.status_scheme, 0, false, .Icon,
+    )
+    x += layout_w
+
+    // Shutdown indicator (scene.rs:648-660, 538-558).
+    if snap.show_shutdown {
+        x = bar_paint_shutdown(mut out, snap.status_scheme, x, bar_height, widths)
+    }
+
+    // Status line, right-aligned before the tray strip (scene.rs:662-702).
+    let status_bounds = if snap.is_selected_monitor {
+        match snap.status {
+            .Some(content) => {
+                let hover = if content.click_events {
+                    match snap.gesture {
+                        .StatusBlock(index) => Option<StatusBlockHover>.Some(
+                            StatusBlockHover { block_index: index, color: snap.status_hover_color },
+                        ),
+                        _ => Option<StatusBlockHover>.None,
+                    }
+                } else {
+                    Option<StatusBlockHover>.None
+                }
+                let available = Rect {
+                    x, y: 0,
+                    w: bar_max_i32(snap.rect.w - systray_width - x, 0),
+                    h: bar_height,
+                }
+                draw_status_blocks(
+                    mut out, available, content.blocks, snap.status_scheme,
+                    snap.status_separator_color, hover, snap.horizontal_padding / 2, widths,
+                ).bounds
+            }
+            .None => Rect { x: 0, y: 0, w: 0, h: 0 },
+        }
+    } else {
+        Rect { x: 0, y: 0, w: 0, h: 0 }
+    }
+
+    let title_end_x = if status_bounds.w > 0 { status_bounds.x } else { snap.rect.w - systray_width }
+    let title_width = bar_max_i32(title_end_x - x, 0)
+
+    // Titles (scene.rs:704-771).
+    if snap.titles.is_empty() {
+        out.rect(x, 0, title_width, bar_height, PaintColor.of(snap.status_scheme.background))
+    } else {
+        let total_width = title_width + 1
+        let cell_widths = bar_distribute_cells(total_width, snap.titles.len().to_i32())
+        let title_x = x
+        let index: u64 = 0
+        for cell in snap.titles.view_of() {
+            let this_width = cell_widths.get(index) ?? 0
+            let text_w = widths.width(cell.title)
+            let lpad = if text_w < this_width - BAR_ROOMY_TEXT_MARGIN {
+                ((this_width - text_w).to_f32() * 0.5).to_i32()
+            } else {
+                snap.horizontal_padding / 2
+                    + if this_width >= BAR_TITLE_CLOSE_THRESHOLD { BAR_CLOSE_BUTTON_TEXT_OFFSET } else { 0 }
+            }
+            bar_paint_text_cell(
+                mut out, Rect { x: title_x, y: 0, w: this_width, h: bar_height }, lpad,
+                cell.title, cell.scheme, BAR_TAG_DETAIL_HEIGHT, false, .Text,
+            )
+            match cell.close_scheme {
+                .Some(close_scheme) => if this_width >= BAR_TITLE_CLOSE_THRESHOLD {
+                    bar_draw_close_button(
+                        mut out, close_scheme, snap.gesture == .CloseButton, title_x, bar_height,
+                    )
+                },
+                .None => {}
+            }
+            title_x += this_width
+            index += 1
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Hit test (src/bar/model.rs:56-123)
+// ---------------------------------------------------------------------------
+
+/// Resolve a bar-local point to the control under it, in the exact Rust order:
+/// tray-menu overlay, start menu, systray slots, tag ranges, layout symbol,
+/// shutdown, status text, title ranges (close button first, then resize
+/// widget, then title), root.
+///
+/// `hover` is accepted for parity with the interaction layer; like the Rust
+/// hit test (model.rs:57-123) classification is coordinate-only today.
+pub fn hit_test(
+    snap: MonitorBarSnapshot, x: i32, y: i32, hover: Option<BarHover>,
+) -> BarPosition {
+    hit_test_with(snap, Widths.new(), x, y, hover)
+}
+
+/// Exact variant of `hit_test` using the same `Widths` the bar was painted
+/// with, so hit ranges line up with painted cells pixel for pixel.
+pub fn hit_test_with(
+    snap: MonitorBarSnapshot, widths: Widths, x: i32, y: i32, hover: Option<BarHover>,
+) -> BarPosition {
+    let _ = hover
+    if y < 0 || y >= snap.rect.h { return .Root }
+    let bar_height = snap.rect.h
+
+    // Tray menu overlay blocks everything below it, even gaps
+    // (model.rs:65-76). It stays authoritative while config changes.
+    match snap.tray_menu {
+        .Some(menu) => {
+            if x >= menu.start && x < menu.end {
+                for slot in menu.slots.view_of() {
+                    if x >= slot.start && x < slot.end { return .SystrayMenuItem(slot.idx) }
+                }
+                return .Root
+            }
+        }
+        .None => {}
+    }
+
+    if x < snap.startmenu_size { return .StartMenu }
+
+    for slot in snap.systray_slots.view_of() {
+        if x >= slot.start && x < slot.end { return .SystrayItem(slot.idx) }
+    }
+
+    let cursor = snap.startmenu_size
+    for tag in snap.tags.view_of() {
+        let text_w = widths.width(tag.label)
+        let width = bar_max_i32(text_w + snap.horizontal_padding, snap.horizontal_padding)
+        if x >= cursor && x < cursor + width { return .Tag(tag.tag_index) }
+        cursor += width
+    }
+
+    let layout_text_w = widths.width(snap.layout_symbol)
+    let layout_w = bar_max_i32(layout_text_w + snap.horizontal_padding, snap.horizontal_padding)
+    if x >= cursor && x < cursor + layout_w { return .LayoutSymbol }
+    cursor += layout_w
+
+    // Rust checks `monitor.selected.is_none() && local_x < shutdown_end`
+    // (model.rs:100-102); show_shutdown is exactly `selected.is_none()`.
+    if snap.show_shutdown && x < cursor + bar_height { return .ShutDown }
+    let shutdown_end = if snap.show_shutdown { cursor + bar_height } else { cursor }
+
+    let systray_width = if snap.external_right_width > 0 { snap.external_right_width } else { 0 }
+    let status_bounds = if snap.is_selected_monitor {
+        match snap.status {
+            .Some(content) => status_layout_bounds(
+                Rect { x: shutdown_end, y: 0, w: bar_max_i32(snap.rect.w - systray_width - shutdown_end, 0), h: bar_height },
+                content.blocks, snap.horizontal_padding / 2, widths,
+            ),
+            .None => Rect { x: 0, y: 0, w: 0, h: 0 },
+        }
+    } else {
+        Rect { x: 0, y: 0, w: 0, h: 0 }
+    }
+    let title_end_x = if status_bounds.w > 0 { status_bounds.x } else { snap.rect.w - systray_width }
+    if snap.is_selected_monitor && x > title_end_x { return .StatusText }
+
+    let title_width = bar_max_i32(title_end_x - shutdown_end, 0)
+    if !snap.titles.is_empty() {
+        let cell_widths = bar_distribute_cells(title_width + 1, snap.titles.len().to_i32())
+        let title_x = shutdown_end
+        let index: u64 = 0
+        for cell in snap.titles.view_of() {
+            let this_width = cell_widths.get(index) ?? 0
+            if x >= title_x && x < title_x + this_width {
+                let resize_start = title_x + this_width - BAR_RESIZE_WIDGET_WIDTH
+                if cell.is_selected && x < title_x + BAR_CLOSE_BUTTON_HIT_WIDTH {
+                    return .CloseButton(cell.win)
+                }
+                if cell.is_selected && x >= resize_start {
+                    return .ResizeWidget(cell.win)
+                }
+                return .WinTitle(cell.win)
+            }
+            title_x += this_width
+            index += 1
+        }
+    }
+
+    .Root
+}
+
+// ---------------------------------------------------------------------------
+// Layout menu entries (src/bar/layout_menu.rs:28-82)
+// ---------------------------------------------------------------------------
+
+/// One row of the WM-owned layout chooser.
+pub enum LayoutMenuEntry {
+    Command(LayoutCommand),
+    Reset(LayoutCommand),
+    Preset(Preset),
+}
+
+fn bar_layout_menu_label(cmd: LayoutCommand) -> str {
+    match cmd {
+        .Tile => "Main window on left",
+        .Grid => "Grid",
+        .BottomStack => "Main window on top",
+        .Floating => "Floating windows",
+        .Maximized => "Maximized windows",
+    }
+}
+
+fn bar_preset_label(preset: Preset) -> str {
+    match preset { .MasterStack => "Master Stack", .Grid => "Grid", .BottomStack => "Bottom Stack" }
+}
+
+fn bar_preset_name(preset: Preset) -> str {
+    match preset { .MasterStack => "master-stack", .Grid => "grid", .BottomStack => "bottom-stack" }
+}
+
+/// Chooser rows in the Rust order (layout_menu.rs:52-82): tiling layouts,
+/// floating, one reset per tiling layout, maximized.
+pub fn layout_menu_choices() -> Vec<LayoutMenuEntry> {
+    [
+        LayoutMenuEntry.Command(.Tile),
+        LayoutMenuEntry.Command(.Grid),
+        LayoutMenuEntry.Command(.BottomStack),
+        LayoutMenuEntry.Command(.Floating),
+        LayoutMenuEntry.Reset(.Tile),
+        LayoutMenuEntry.Reset(.Grid),
+        LayoutMenuEntry.Reset(.BottomStack),
+        LayoutMenuEntry.Command(.Maximized),
+    ]
+}
+
+/// `(label, action name)` rows for the layout chooser. Action names are the
+/// dispatch values the presenter answers with: a layout name, a
+/// `reset-<layout>` value, or `preset-<preset>`.
+pub fn layout_menu_entries() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in layout_menu_choices().view_of() {
+        let row = match entry.clone() {
+            .Command(cmd) => (bar_layout_menu_label(cmd), LayoutCommand.name(cmd)),
+            .Reset(cmd) => ("Reset ${bar_layout_menu_label(cmd).lower()}".clone(), "reset-${LayoutCommand.name(cmd)}"),
+            .Preset(preset) => (bar_preset_label(preset), "preset-${bar_preset_name(preset)}"),
+        }
+        out.push(row)
+    }
+    out
+}
