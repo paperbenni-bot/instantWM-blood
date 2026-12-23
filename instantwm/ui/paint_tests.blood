@@ -1,0 +1,92 @@
+namespace instantwm
+
+// Tests for paint.blood image helpers and the tray icon blit path: the RGBA
+// buffer a Blit carries must have exactly w*h*4 bytes, or backends read rows at
+// the wrong stride and draw a sheared staircase.
+
+fn pt_argb_pixel(a: u8, r: u8, g: u8, b: u8, mut out: Vec<u8>) {
+    out.push(a); out.push(r); out.push(g); out.push(b)
+}
+
+test "ARGB32 big-endian pixmaps convert to straight RGBA" {
+    // One row of two pixels, then a second row with distinct values.
+    let bytes: Vec<u8> = []
+    pt_argb_pixel(255u8, 10u8, 20u8, 30u8, mut bytes)
+    pt_argb_pixel(255u8, 40u8, 50u8, 60u8, mut bytes)
+    pt_argb_pixel(128u8, 70u8, 80u8, 90u8, mut bytes)
+    pt_argb_pixel(0u8, 100u8, 110u8, 120u8, mut bytes)
+    let rgba = sni_icon_to_rgba(bytes, 2i32, 2i32)
+    assert rgba.len() == 16u64
+    // A,R,G,B -> R,G,B,A per pixel.
+    assert rgba[0] == 10u8 && rgba[1] == 20u8 && rgba[2] == 30u8 && rgba[3] == 255u8
+    assert rgba[4] == 40u8 && rgba[5] == 50u8 && rgba[6] == 60u8 && rgba[7] == 255u8
+    assert rgba[8] == 70u8 && rgba[9] == 80u8 && rgba[10] == 90u8 && rgba[11] == 128u8
+    assert rgba[12] == 100u8 && rgba[13] == 110u8 && rgba[14] == 120u8 && rgba[15] == 0u8
+}
+
+test "short pixmap buffers are rejected instead of sheared" {
+    let bytes: Vec<u8> = [1u8, 2u8, 3u8]
+    assert sni_icon_to_rgba(bytes, 2i32, 2i32).is_empty()
+}
+
+/// 4x2 RGBA image where every pixel carries its own coordinates:
+/// `[x*10, y*10, 7, 255]`.
+fn pt_grid() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let y: i32 = 0
+    while y < 2i32 {
+        let x: i32 = 0
+        while x < 4i32 {
+            out.push((x * 10i32).to_u8())
+            out.push((y * 10i32).to_u8())
+            out.push(7u8)
+            out.push(255u8)
+            x += 1i32
+        }
+        y += 1i32
+    }
+    out
+}
+
+test "nearest-neighbour scaling keeps rows at their own offsets" {
+    let scaled = rgba_scale_nearest(pt_grid(), 4i32, 2i32, 2i32, 2i32)
+    assert scaled.len() == 16u64
+    // Row 0 samples columns 0 and 2 of row 0.
+    assert scaled[0] == 0u8 && scaled[1] == 0u8
+    assert scaled[4] == 20u8 && scaled[5] == 0u8
+    // Row 1 must come from source row 1 (y = 10), not from row 0's tail.
+    assert scaled[8] == 0u8 && scaled[9] == 10u8
+    assert scaled[12] == 20u8 && scaled[13] == 10u8
+}
+
+test "scaling to the same size is the identity and bad sizes are empty" {
+    let same = rgba_scale_nearest(pt_grid(), 4i32, 2i32, 4i32, 2i32)
+    assert same.len() == 32u64
+    assert rgba_scale_nearest(pt_grid(), 4i32, 2i32, 0i32, 2i32).is_empty()
+    let short: Vec<u8> = [1u8, 2u8, 3u8]
+    assert rgba_scale_nearest(short, 4i32, 2i32, 2i32, 2i32).is_empty()
+}
+
+test "tray blits carry exactly w*h*4 bytes at the fitted size" {
+    let snap = build_bar_snapshot(BarInputs.new(1u64, Rect { x: 0i32, y: 0i32, w: 800i32, h: 30i32 }))
+    // A 64x64 icon is taller than the 30 px bar, so it is fitted down.
+    let bytes: Vec<u8> = []
+    std.Vec.resize_u8(mut bytes, 64u64 * 64u64 * 4u64, 200u8)
+    let item = StatusNotifierItem.empty("a", "/StatusNotifierItem")
+    item.icon_pixmap = [(64i32, 64i32, move bytes)]
+    let list = PaintList.new(800i32, 30i32)
+    paint_tray_icons(mut list, snap, [item])
+    let blits: u64 = 0
+    for p in list.items.view_of() {
+        match p.clone() {
+            .Blit { w, h, rgba } => {
+                blits += 1u64
+                assert w == 30i32 && h == 30i32
+                // The stride the backends assume (w * 4) matches the buffer.
+                assert rgba.len() == (w.to_u64() * h.to_u64() * 4u64)
+            }
+            _ => {}
+        }
+    }
+    assert blits == 1u64
+}

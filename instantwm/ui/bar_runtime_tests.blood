@@ -233,6 +233,19 @@ test "bar widths follow the provided TextMetrics layer" {
     }
 }
 
+test "painting caches the widths on the monitor for hit testing" {
+    provide { FakeBackendLive, NinePx } {
+        let s = brt_state()
+        let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+        mon.bar_win = 42u32
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), 0u64, mon)
+        paint_bars(mut s)
+        let painted = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+        // Same measurement painting used, not the 7 px/byte fallback.
+        assert painted.bar_widths.width("1") == 9i32
+    }
+}
+
 test "bar hover lands in the snapshot gesture" {
     let s = brt_state()
     let mon = bar_monitor_or_default(s)
@@ -300,4 +313,182 @@ test "no tray items leave the bar unchanged" {
     let inputs = bar_inputs_for_monitor_tray(s, mon, [])
     assert inputs.external_right_width == 0i32
     assert inputs.systray_slots.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Hosted tray menu
+// ---------------------------------------------------------------------------
+
+fn brt_tray_menu() -> Menu {
+    Menu.open("Tray", [
+        MenuItem.new("Open", "activate:1"),
+        MenuItem.new("Settings", "activate:2"),
+        MenuItem.heading("---"),
+        MenuItem.new("Quit", "activate:3"),
+    ])
+}
+
+fn brt_has_rect(list: PaintList, x: i32, y: i32, w: i32, h: i32) -> bool {
+    for item in list.items.view_of() {
+        match item.clone() {
+            .Rect { x: rx, y: ry, w: rw, h: rh, .. } => {
+                if rx == x && ry == y && rw == w && rh == h { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+test "tray menu geometry ends at the tray strip and keeps item indices" {
+    provide { TextMetrics.Approx } {
+        let menu = brt_tray_menu()
+        let widths = widths_with_menu_labels(menu.clone(), Widths.new())
+        let geo = tray_menu_geometry(menu, widths, 700i32)
+        assert geo.slots.len() == 4u64
+        assert geo.end == 700i32
+        // Slots are contiguous, left to right, with the menu item indices.
+        let i: u64 = 0
+        while i < geo.slots.len() {
+            let slot = geo.slots[i]
+            assert slot.idx == i
+            if i > 0u64 { assert slot.start == geo.slots[i - 1u64].end }
+            assert slot.end > slot.start
+            i += 1u64
+        }
+        assert geo.slots[0].start == geo.start
+    }
+}
+
+test "tray menu shrinks instead of overflowing the bar" {
+    provide { TextMetrics.Approx } {
+        let menu = brt_tray_menu()
+        let widths = widths_with_menu_labels(menu.clone(), Widths.new())
+        let geo = tray_menu_geometry(menu, widths, 60i32)
+        assert !geo.slots.is_empty()
+        assert geo.start >= 0i32
+        assert geo.end <= 60i32
+        let total: i32 = 0
+        for slot in geo.slots.view_of() { total += slot.end - slot.start }
+        assert total == 60i32
+    }
+}
+
+test "tray menu hover paints the accent only on the hovered entry" {
+    provide { TextMetrics.Approx } {
+        let menu = brt_tray_menu()
+        let widths = widths_with_menu_labels(menu.clone(), Widths.new())
+        let geo = tray_menu_geometry(menu.clone(), widths.clone(), 700i32)
+        let scheme = ColorScheme {
+            foreground: Rgba { r: 0.9, g: 0.9, b: 0.9, a: 1.0 },
+            background: Rgba { r: 0.1, g: 0.1, b: 0.1, a: 1.0 },
+            detail: Rgba { r: 0.2, g: 0.2, b: 0.2, a: 1.0 },
+        }
+        let hover_color = Rgba { r: 0.5, g: 0.5, b: 0.5, a: 1.0 }
+        let s0 = geo.slots[0]
+        let s1 = geo.slots[1]
+        let list0 = PaintList.new(800i32, 30i32)
+        paint_tray_menu(mut list0, menu.clone(), widths.clone(), 700i32, 30i32, .TrayMenuEntry(0u64), scheme, hover_color)
+        let list1 = PaintList.new(800i32, 30i32)
+        paint_tray_menu(mut list1, menu, widths, 700i32, 30i32, .TrayMenuEntry(1u64), scheme, hover_color)
+        assert brt_has_rect(list0.clone(), s0.start, 27i32, s0.end - s0.start, 3i32)
+        assert !brt_has_rect(list0, s1.start, 27i32, s1.end - s1.start, 3i32)
+        assert brt_has_rect(list1.clone(), s1.start, 27i32, s1.end - s1.start, 3i32)
+        assert !brt_has_rect(list1, s0.start, 27i32, s0.end - s0.start, 3i32)
+    }
+}
+
+test "keys navigate the tray menu and confirm maps the row action" {
+    provide { std.sys.Host, DbusHost } {
+        let s = brt_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        rt.tray_menu = Option<Menu>.Some(brt_tray_menu())
+        // Down moves the selection to the second row; Enter confirms it.
+        tray_menu_key(mut rt, XK_DOWN)
+        match rt.tray_menu {
+            .Some(m) => assert m.selected == 1u64,
+            .None => assert false,
+        }
+        tray_menu_key(mut rt, XK_RETURN)
+        assert rt.tray_menu.is_none()
+        assert rt.pending_tray_menu.len() == 1u64
+        match rt.pending_tray_menu[0] {
+            .Activate(id) => assert id == 2i32,
+            _ => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
+test "escape closes the tray menu without an action" {
+    provide { std.sys.Host, DbusHost } {
+        let s = brt_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        rt.tray_menu = Option<Menu>.Some(brt_tray_menu())
+        tray_menu_key(mut rt, XK_ESCAPE)
+        assert rt.tray_menu.is_none()
+        assert rt.pending_tray_menu.is_empty()
+        Runtime.close(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Title hover paints the full cell
+// ---------------------------------------------------------------------------
+
+fn brt_title_signature(item: PaintItem) -> str {
+    match item {
+        .Rect { x, y, w, h, color } => "r ${x} ${y} ${w} ${h} ${color.r},${color.g},${color.b}",
+        .Text { x, y, h, text, color, clip_w, .. } => "t ${x} ${y} ${h} ${text} ${clip_w} ${color.r},${color.g},${color.b}",
+        .Blit { x, y, w, h, .. } => "b ${x} ${y} ${w} ${h}",
+    }
+}
+
+fn brt_paint_diff(a: PaintList, b: PaintList) -> u64 {
+    let diff: u64 = 0
+    let i: u64 = 0
+    while i < a.items.len() && i < b.items.len() {
+        let x = a.items.get(i) ?? break
+        let y = b.items.get(i) ?? break
+        if brt_title_signature(x.clone()) != brt_title_signature(y.clone()) { diff += 1u64 }
+        i += 1u64
+    }
+    diff
+}
+
+/// Background fill of every full-height, title-width cell (y = 0, h = bar
+/// height, wide enough not to be a tag/status block), keyed by x.
+fn brt_title_fills(list: PaintList, bar_h: i32) -> Vec<(i32, PaintColor)> {
+    let out: Vec<(i32, PaintColor)> = []
+    for item in list.items.view_of() {
+        match item.clone() {
+            .Rect { x, y, w, h, color } => {
+                if y == 0i32 && h == bar_h && w > 100i32 { out.push((x, color)) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+test "hovering different title cells repaints each full cell" {
+    provide { TextMetrics.Approx } {
+        let s = brt_state()
+        brt_add_client(mut s, 7u32, tag_raw(tag_single(1)), "term")
+        brt_add_client(mut s, 8u32, tag_raw(tag_single(1)), "edit")
+        brt_select(mut s, 7u32)
+        let mon = bar_monitor_or_default(s)
+        let rect = Rect { x: 0i32, y: 0i32, w: 800i32, h: 30i32 }
+        // Both titles get the same hover geometry; only the gesture differs.
+        let l7 = bar_paint_list_for_monitor_hover(s, mon.clone(), rect.clone(), BarHover.new(.WinTitle(7u32)))
+        let l8 = bar_paint_list_for_monitor_hover(s, mon, rect, BarHover.new(.WinTitle(8u32)))
+        let fills7 = brt_title_fills(l7, 30i32)
+        let fills8 = brt_title_fills(l8, 30i32)
+        assert fills7.len() == 2u64
+        assert fills8.len() == 2u64
+        // The hover swap changes the whole background of BOTH title cells,
+        // not just the 4 px detail strip.
+        assert fills7[0].0 == fills8[0].0 && fills7[0].1 != fills8[0].1
+        assert fills7[1].0 == fills8[1].0 && fills7[1].1 != fills8[1].1
+    }
 }

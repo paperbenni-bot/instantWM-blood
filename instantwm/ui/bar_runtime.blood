@@ -85,7 +85,7 @@ pub fn bar_status_content(s: CoreState) -> Option<StatusContent> {
             match source {
                 .Some(text) => Option<StatusContent>.Some(StatusContent {
                     blocks: parse_status(text),
-                    click_events: false,
+                    click_events: s.status_click_events,
                 }),
                 .None => Option<StatusContent>.None,
             }
@@ -224,6 +224,127 @@ pub fn bar_inputs_for_monitor_tray_hover(
     inputs
 }
 
+// ---------------------------------------------------------------------------
+// Hosted tray menu (DBusMenu rows drawn in the bar)
+// ---------------------------------------------------------------------------
+
+pub const TRAY_MENU_MIN_CELL: i32 = 40
+pub const TRAY_MENU_TEXT_PADDING: i32 = 6
+
+/// Where the open tray menu sits: a strip immediately left of the tray icons.
+pub struct TrayMenuGeometry { pub start: i32, pub end: i32, pub slots: Vec<BarHitSlot> }
+
+/// x of the tray icon strip in a bar `bar_width` wide.
+pub fn tray_strip_start(tray: Vec<StatusNotifierItem>, bar_width: i32, bar_h: i32) -> i32 {
+    bar_width - sni_layout_width(sni_layout(tray, bar_h))
+}
+
+fn tray_menu_cell_width(label: str, is_separator: bool, widths: Widths) -> i32 {
+    if is_separator { return BAR_DEFAULT_SEPARATOR_BLOCK_WIDTH }
+    bar_max_i32(bar_sat_add(widths.width(label), 2i32 * TRAY_MENU_TEXT_PADDING), TRAY_MENU_MIN_CELL)
+}
+
+/// Lay the menu entries out as one row ending at `tray_start`. Slots keep the
+/// menu item index; when the row would overflow the available width every
+/// cell shrinks proportionally so the last one ends exactly at the tray.
+pub fn tray_menu_geometry(menu: Menu, widths: Widths, tray_start: i32) -> TrayMenuGeometry {
+    let avail = if tray_start > 0i32 { tray_start } else { 0i32 }
+    let natural: Vec<i32> = []
+    for item in menu.items.view_of() {
+        natural.push(tray_menu_cell_width(item.label.clone(), item.action.is_empty(), widths.clone()))
+    }
+    if natural.is_empty() {
+        return TrayMenuGeometry { start: avail, end: avail, slots: [] }
+    }
+    let total: i32 = 0
+    for w in natural.view_of() { total = bar_sat_add(total, w.clone()) }
+    let fitted: Vec<i32> = []
+    if total <= avail {
+        for w in natural.view_of() { fitted.push(w.clone()) }
+    } else if avail > 0i32 {
+        let consumed: i32 = 0
+        let i: u64 = 0
+        while i < natural.len() {
+            let w = natural.get(i) ?? 0i32
+            let is_last = i + 1u64 == natural.len()
+            let raw = if is_last {
+                avail - consumed
+            } else {
+                (w.to_i64() * avail.to_i64() / total.to_i64()).to_i32()
+            }
+            let cell = if raw > 0i32 { raw } else { 0i32 }
+            fitted.push(cell)
+            consumed = bar_sat_add(consumed, cell)
+            i += 1u64
+        }
+    }
+    let sum: i32 = 0
+    for w in fitted.view_of() { sum += w.clone() }
+    let start = avail - sum
+    let slots: Vec<BarHitSlot> = []
+    let x = start
+    let idx: u64 = 0
+    for w in fitted.view_of() {
+        if w.clone() > 0i32 {
+            slots.push(BarHitSlot { idx, start: x, end: x + w.clone() })
+            x += w.clone()
+        }
+        idx += 1u64
+    }
+    TrayMenuGeometry { start, end: x, slots }
+}
+
+/// The hit overlay for an open tray menu, or None when there is no room.
+pub fn tray_menu_hit(menu: Menu, widths: Widths, tray_start: i32) -> Option<BarTrayMenuHit> {
+    let geo = tray_menu_geometry(menu, widths, tray_start)
+    if geo.slots.is_empty() { return Option<BarTrayMenuHit>.None }
+    Option<BarTrayMenuHit>.Some(BarTrayMenuHit { start: geo.start, end: geo.end, slots: geo.slots })
+}
+
+/// Add every menu entry label to a Widths map so the strip and its hit slots
+/// use the same measurement as the rest of the bar.
+pub fn widths_with_menu_labels(menu: Menu, widths: Widths) -> Widths needs { TextMetrics } {
+    let out = Widths.new()
+    for entry in widths.entries.view_of() { out.insert(entry.0.clone(), entry.1) }
+    for item in menu.items.view_of() {
+        out.insert(item.label.clone(), TextMetrics.text_width(item.label, TEXT_ROLE_TEXT))
+    }
+    out
+}
+
+/// Paint the hosted tray menu row (background, entry labels, separators and
+/// the hover accent of the selected entry).
+fn paint_tray_menu(
+    mut list: PaintList, menu: Menu, widths: Widths, tray_start: i32, bar_h: i32,
+    gesture: BarGesture, scheme: ColorScheme, hover_color: Rgba,
+) {
+    let geo = tray_menu_geometry(menu.clone(), widths.clone(), tray_start)
+    if geo.slots.is_empty() { return }
+    list.rect(geo.start, 0, geo.end - geo.start, bar_h, PaintColor.of(scheme.background))
+    for slot in geo.slots.view_of() {
+        let item = match menu.items.get_cloned(slot.idx) { .Some(i) => i, .None => continue }
+        if item.action.is_empty() {
+            let line_h = bar_max_i32(bar_h - 8i32, 1i32)
+            let line_y = (bar_h - line_h) / 2i32
+            list.rect(
+                slot.start + 4i32, line_y,
+                bar_max_i32(slot.end - slot.start - 8i32, 1i32), 1i32,
+                PaintColor.of(hover_color),
+            )
+            continue
+        }
+        let text_w = widths.width(item.label)
+        let lpad = bar_max_i32((slot.end - slot.start - text_w) / 2i32, 0i32)
+        bar_paint_text_cell(
+            mut list, Rect { x: slot.start, y: 0, w: slot.end - slot.start, h: bar_h },
+            lpad, item.label.clone(), scheme, 0i32, false, .Text,
+        )
+        if gesture == .TrayMenuEntry(slot.idx) {
+            list.rect(slot.start, bar_h - 3i32, slot.end - slot.start, 3i32, PaintColor.of(hover_color))
+        }
+    }
+}
+
 pub fn bar_snapshot_for_monitor_tray(
     s: CoreState, mon: Monitor, rect: Rect, tray: Vec<StatusNotifierItem>,
 ) -> MonitorBarSnapshot {
@@ -258,7 +379,11 @@ fn paint_tray_icons(mut list: PaintList, snap: MonitorBarSnapshot, tray: Vec<Sta
                 if icon_w <= 0i32 { continue }
                 let x = origin + cell.x + (cell.w - icon_w) / 2i32
                 let y = (snap.rect.h - icon_h) / 2i32
-                list.blit(x, y, icon_w, icon_h, rgba)
+                // The backend blits w x h pixels with a w * 4 stride, so the
+                // RGBA buffer must be resampled to the fitted size first.
+                let scaled = rgba_scale_nearest(rgba, w, h, icon_w, icon_h)
+                if scaled.is_empty() { continue }
+                list.blit(x, y, icon_w, icon_h, move scaled)
             }
             .None => {}
         }
@@ -276,11 +401,39 @@ pub fn bar_paint_list_for_monitor_tray(
 pub fn bar_paint_list_for_monitor_tray_hover(
     s: CoreState, mon: Monitor, rect: Rect, tray: Vec<StatusNotifierItem>, hover: BarHover,
 ) -> PaintList needs { TextMetrics } {
-    let snap = bar_snapshot_for_monitor_tray_hover(s, mon, rect, tray.clone(), hover)
+    let (list, _) = bar_paint_list_and_widths_for_monitor_tray_hover(
+        s, mon, rect, tray, Option<Menu>.None, hover,
+    )
+    list
+}
+
+/// `bar_paint_list_for_monitor_tray_hover` returning the Widths it painted
+/// with. The paint loop stores them on the monitor so hit testing resolves
+/// cells against exactly the same text measurement. When a tray menu is open
+/// its labels join the measurement and the menu row is painted too.
+pub fn bar_paint_list_and_widths_for_monitor_tray_hover(
+    s: CoreState, mon: Monitor, rect: Rect, tray: Vec<StatusNotifierItem>,
+    tray_menu: Option<Menu>, hover: BarHover,
+) -> (PaintList, Widths) needs { TextMetrics } {
+    let snap = bar_snapshot_for_monitor_tray_hover(s, mon, rect.clone(), tray.clone(), hover.clone())
     let widths = bar_widths_for_snapshot(snap.clone())
-    let list = paint_snapshot(snap.clone(), widths)
-    paint_tray_icons(mut list, snap, tray)
-    return list
+    let widths = match tray_menu.clone() {
+        .Some(menu) => widths_with_menu_labels(menu, widths),
+        .None => widths,
+    }
+    let list = paint_snapshot(snap.clone(), widths.clone())
+    paint_tray_icons(mut list, snap.clone(), tray.clone())
+    match tray_menu {
+        .Some(menu) => {
+            let tray_start = tray_strip_start(tray, rect.w, rect.h)
+            paint_tray_menu(
+                mut list, menu, widths.clone(), tray_start, rect.h,
+                hover.gesture, snap.status_scheme, snap.status_hover_color,
+            )
+        }
+        .None => {}
+    }
+    (list, widths)
 }
 
 /// Hit test one monitor's bar with the tray strip: the same order as
@@ -288,10 +441,24 @@ pub fn bar_paint_list_for_monitor_tray_hover(
 pub fn bar_position_on_monitor_tray(
     s: CoreState, mon: Monitor, is_bottom: bool, tray: Vec<StatusNotifierItem>, x: i32, y: i32,
 ) -> BarPosition {
+    bar_position_on_monitor_tray_menu(s, mon, is_bottom, tray, Option<Menu>.None, x, y)
+}
+
+/// `bar_position_on_monitor_tray` with an open tray menu overlay. The menu's
+/// slots are derived from the widths cached by the last paint, so a click on a
+/// menu row resolves exactly where it was drawn.
+pub fn bar_position_on_monitor_tray_menu(
+    s: CoreState, mon: Monitor, is_bottom: bool, tray: Vec<StatusNotifierItem>,
+    tray_menu: Option<Menu>, x: i32, y: i32,
+) -> BarPosition {
     let rect = if is_bottom { bar_bottom_rect(mon.clone()) } else { bar_top_rect(mon.clone()) }
     let local = bar_local_point(mon.clone(), is_bottom, x, y)
-    let snap = bar_snapshot_for_monitor_tray(s, mon, rect, tray)
-    hit_test(snap, local.x, local.y, Option<BarHover>.None)
+    let snap = bar_snapshot_for_monitor_tray(s, mon.clone(), rect.clone(), tray.clone())
+    snap.tray_menu = match tray_menu {
+        .Some(menu) => tray_menu_hit(menu, mon.bar_widths.clone(), tray_strip_start(tray, rect.w, rect.h)),
+        .None => Option<BarTrayMenuHit>.None,
+    }
+    hit_test_with(snap, mon.bar_widths, local.x, local.y, Option<BarHover>.None)
 }
 
 /// Resolve root coordinates against every bar rect with the tray strip,
@@ -299,14 +466,25 @@ pub fn bar_position_on_monitor_tray(
 pub fn bar_position_at_root_tray(
     s: CoreState, tray: Vec<StatusNotifierItem>, x: i32, y: i32,
 ) -> Option<(u64, bool, BarPosition)> {
+    bar_position_at_root_tray_menu(s, tray, Option<Menu>.None, x, y)
+}
+
+/// `bar_position_at_root_tray` with an open tray menu overlay.
+pub fn bar_position_at_root_tray_menu(
+    s: CoreState, tray: Vec<StatusNotifierItem>, tray_menu: Option<Menu>, x: i32, y: i32,
+) -> Option<(u64, bool, BarPosition)> {
     let p = Point { x, y }
     for mon in s.model.monitors.view_of() {
         if s.config.bar.show && Monitor.shows_bar(mon) && Rect.contains_point(bar_top_rect(mon), p) {
-            let pos = bar_position_on_monitor_tray(s, mon.clone(), false, tray.clone(), x, y)
+            let pos = bar_position_on_monitor_tray_menu(
+                s, mon.clone(), false, tray.clone(), tray_menu.clone(), x, y,
+            )
             return Option<(u64, bool, BarPosition)>.Some((mon.id, false, pos))
         }
         if s.config.bar.show && mon.show_bottom_bar && Rect.contains_point(bar_bottom_rect(mon), p) {
-            let pos = bar_position_on_monitor_tray(s, mon.clone(), true, tray.clone(), x, y)
+            let pos = bar_position_on_monitor_tray_menu(
+                s, mon.clone(), true, tray.clone(), tray_menu.clone(), x, y,
+            )
             return Option<(u64, bool, BarPosition)>.Some((mon.id, true, pos))
         }
     }
@@ -408,12 +586,14 @@ pub fn paint_bars(mut s: CoreState) needs { Backend, TextMetrics } {
 /// `paint_bars` with the pointer hover for one monitor folded into its
 /// snapshots (the runtime tracks the hover; other monitors get `.None`).
 pub fn paint_bars_with(mut s: CoreState, hover_mon: u64, hover: BarHover) needs { Backend, TextMetrics } {
-    paint_bars_tray(mut s, hover_mon, hover, [])
+    paint_bars_tray(mut s, hover_mon, hover, [], Option<Menu>.None)
 }
 
-/// `paint_bars_with` plus the live tray items (the runtime owns them).
+/// `paint_bars_with` plus the live tray items and open tray menu (the runtime
+/// owns them).
 pub fn paint_bars_tray(
     mut s: CoreState, hover_mon: u64, hover: BarHover, tray: Vec<StatusNotifierItem>,
+    tray_menu: Option<Menu>,
 ) needs { Backend, TextMetrics } {
     let count = s.model.monitors.len()
     let i: u64 = 0
@@ -427,9 +607,11 @@ pub fn paint_bars_tray(
             }
             if mon.bar_win != 0 {
                 Backend.apply(.MapWin(mon.bar_win))
-                Backend.paint_bar(mon.bar_win, bar_paint_list_for_monitor_tray_hover(
-                    s, mon.clone(), bar_top_rect(mon), tray.clone(), mon_hover.clone(),
-                ))
+                let (list, widths) = bar_paint_list_and_widths_for_monitor_tray_hover(
+                    s, mon.clone(), bar_top_rect(mon), tray.clone(), tray_menu.clone(), mon_hover.clone(),
+                )
+                mon.bar_widths = widths
+                Backend.paint_bar(mon.bar_win, list)
             }
         } else if mon.bar_win != 0 {
             Backend.apply(.UnmapWin(mon.bar_win))
@@ -441,9 +623,11 @@ pub fn paint_bars_tray(
             }
             if mon.bottom_bar_win != 0 {
                 Backend.apply(.MapWin(mon.bottom_bar_win))
-                Backend.paint_bar(mon.bottom_bar_win, bar_paint_list_for_monitor_tray_hover(
-                    s, mon.clone(), bar_bottom_rect(mon), tray.clone(), mon_hover.clone(),
-                ))
+                let (list, widths) = bar_paint_list_and_widths_for_monitor_tray_hover(
+                    s, mon.clone(), bar_bottom_rect(mon), tray.clone(), tray_menu.clone(), mon_hover.clone(),
+                )
+                mon.bar_widths = widths
+                Backend.paint_bar(mon.bottom_bar_win, list)
             }
         } else if mon.bottom_bar_win != 0 {
             Backend.apply(.UnmapWin(mon.bottom_bar_win))

@@ -101,16 +101,16 @@ fn bar_rect_of(mon: Monitor, is_bottom: bool) -> Rect {
 }
 
 /// Hit test one monitor's bar at root coordinates. `is_bottom` picks the bar
-/// window the event came from. Uses the Widths fallback (7 px/byte), which is
-/// exactly what `TextMetrics.Approx` paints with; a backend with real metrics
-/// must later thread the painted Widths through here too.
+/// window the event came from. Cells are resolved with the Widths cached from
+/// the last paint (`Monitor.bar_widths`), so they match the drawn bar exactly;
+/// before the first paint the Widths fallback (7 px/byte) applies.
 pub fn bar_position_on_monitor(
     s: CoreState, mon: Monitor, is_bottom: bool, x: i32, y: i32,
 ) -> BarPosition {
-    let rect = bar_rect_of(mon, is_bottom)
-    let local = bar_local_point(mon, is_bottom, x, y)
-    let snap = bar_snapshot_for_monitor(s, mon, rect)
-    hit_test(snap, local.x, local.y, Option<BarHover>.None)
+    let rect = bar_rect_of(mon.clone(), is_bottom)
+    let local = bar_local_point(mon.clone(), is_bottom, x, y)
+    let snap = bar_snapshot_for_monitor(s, mon.clone(), rect)
+    hit_test_with(snap, mon.bar_widths.clone(), local.x, local.y, Option<BarHover>.None)
 }
 
 /// Resolve root coordinates against every monitor's bar rects. Returns the
@@ -156,6 +156,36 @@ pub fn tag_index_at_root(s: CoreState, x: i32, y: i32) -> Option<u64> {
     match bar_position_at_root(s, x, y) {
         .Some(hit) => match hit.2 {
             .Tag(idx) => Option<u64>.Some(idx),
+            _ => Option<u64>.None,
+        },
+        .None => Option<u64>.None,
+    }
+}
+
+/// One monitor of the model by id.
+pub fn monitor_by_id(m: Model, id: u64) -> Option<Monitor> {
+    match Model.monitor_index(m, id) {
+        .Some(mi) => m.monitors.get_cloned(mi),
+        .None => Option<Monitor>.None,
+    }
+}
+
+/// The i3bar status block under root coordinates, resolved with the widths the
+/// bar was last painted with. `.None` off the status area or when the producer
+/// did not opt into click events (the caller decides which).
+pub fn status_block_at_root(
+    s: CoreState, tray: Vec<StatusNotifierItem>, x: i32, y: i32,
+) -> Option<u64> {
+    match bar_position_at_root_tray(s, tray.clone(), x, y) {
+        .Some(hit) => match hit.2 {
+            .StatusText => {
+                let mon = match monitor_by_id(s.model, hit.0) { .Some(m) => m, .None => return Option<u64>.None }
+                let is_bottom = hit.1
+                let rect = if is_bottom { bar_bottom_rect(mon.clone()) } else { bar_top_rect(mon.clone()) }
+                let local = bar_local_point(mon.clone(), is_bottom, x, y)
+                let snap = bar_snapshot_for_monitor_tray(s, mon.clone(), rect, tray)
+                status_block_at_x(status_targets_for_snapshot(snap, mon.bar_widths), local.x)
+            },
             _ => Option<u64>.None,
         },
         .None => Option<u64>.None,
@@ -468,11 +498,33 @@ pub fn apply_bar_position(
 ) -> Vec<Effect> needs { Backend } {
     // Bar actions act on the monitor the bar belongs to.
     rt.state.model.selected_mon = mon_id
-    rt.bar_hover = Option<BarHoverState>.Some(BarHoverState {
-        monitor_id: mon_id,
-        hover: BarHover.new(BarPosition.to_gesture(pos.clone())),
-    })
+    // A bar click outside the hosted tray menu dismisses it (menu rows are
+    // routed by tray_press_record before this).
+    if rt.tray_menu.is_some() {
+        rt.tray_menu = Option<Menu>.None
+        rt.dirty_bar = true
+    }
+    let gesture = match pos.clone() {
+        .StatusText => match status_block_at_root(rt.state, rt.tray_items.clone(), x, y) {
+            .Some(idx) => BarGesture.StatusBlock(idx),
+            .None => BarPosition.to_gesture(pos.clone()),
+        },
+        _ => BarPosition.to_gesture(pos.clone()),
+    }
+    rt.bar_hover = Option<BarHoverState>.Some(BarHoverState { monitor_id: mon_id, hover: BarHover.new(gesture) })
     rt.dirty_bar = true
+    // A click on a status block belongs to the status producer (i3bar click
+    // event), not to the compiled status button map. Only producers that
+    // opted into click events get it.
+    if pos == BarPosition.StatusText && rt.state.status_click_events {
+        match status_block_at_root(rt.state, rt.tray_items.clone(), x, y) {
+            .Some(idx) => {
+                let _ = send_click(mut rt.status_source, idx, button, x, y, mods)
+                return []
+            },
+            .None => {}
+        }
+    }
     match bar_press_for(pos, button, mods) {
         .None => [],
         .Key(a) => execute_action(mut rt.state, a),
@@ -553,16 +605,36 @@ pub fn update_tag_drag(mut rt: Runtime, x: i32, y: i32) {
 }
 
 /// Recompute the bar hover from root coordinates. Returns whether it changed.
+/// Uses the same tray-aware hit test as painting, so hover cells line up with
+/// the drawn bar even when the systray strip reserves the right edge.
 pub fn update_bar_hover(mut rt: Runtime, x: i32, y: i32) -> bool {
     let drag_active = match rt.tag_drag.clone() {
         .Some(d) => d.dragging,
         .None => false,
     }
-    let next = match bar_position_at_root(rt.state, x, y) {
-        .Some(hit) => Option<BarHoverState>.Some(BarHoverState {
-            monitor_id: hit.0,
-            hover: BarHover { gesture: BarPosition.to_gesture(hit.2), drag_active },
-        }),
+    let tray = rt.tray_items.clone()
+    let next = match bar_position_at_root_tray_menu(rt.state, tray.clone(), rt.tray_menu.clone(), x, y) {
+        .Some(hit) => {
+            // The status area is one hit region; the hover gesture names the
+            // block under the pointer so painting can accent it.
+            let gesture = match hit.2 {
+                .StatusText => {
+                    if rt.state.status_click_events {
+                        match status_block_at_root(rt.state, tray, x, y) {
+                            .Some(idx) => BarGesture.StatusBlock(idx),
+                            .None => BarGesture.None,
+                        }
+                    } else {
+                        BarPosition.to_gesture(hit.2)
+                    }
+                },
+                _ => BarPosition.to_gesture(hit.2),
+            }
+            Option<BarHoverState>.Some(BarHoverState {
+                monitor_id: hit.0,
+                hover: BarHover { gesture, drag_active },
+            })
+        },
         .None => Option<BarHoverState>.None,
     }
     let changed = next != rt.bar_hover

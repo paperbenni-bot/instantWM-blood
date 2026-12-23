@@ -36,8 +36,12 @@ pub struct Runtime {
     pub shortcut_table: Map<str, KeyAction>,
     /// Tray clicks resolved by the bar hit test, run once DbusHost is held.
     pub pending_tray: Vec<TrayAction>,
-    /// DBusMenu rows of the last tray menu opened (presentation is TODO).
+    /// DBusMenu rows of the last tray menu opened.
     pub tray_menu: Option<Menu>,
+    /// DBusMenu service/path the open tray menu belongs to.
+    pub tray_menu_owner: Option<TrayMenuOwner>,
+    /// Tray-menu work deferred to the run loop (which holds DbusHost).
+    pub pending_tray_menu: Vec<TrayMenuCommand>,
 }
 
 /// Runtime wired to a status producer and an IPC server. Both may be empty
@@ -86,6 +90,8 @@ pub fn Runtime.new_with_dbus(
         shortcut_table,
         pending_tray: [],
         tray_menu: Option<Menu>.None,
+        tray_menu_owner: Option<TrayMenuOwner>.None,
+        pending_tray_menu: [],
     }
 }
 
@@ -152,11 +158,16 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
     match ev {
         .KeyPress { keysym, mods, code } => {
             let _ = code
-            let (consumed, out) = handle_keysym(mut rt.state, keysym, mods, rt.numlock)
-            for e in out.view_of() { fx.push(e.clone()) }
-            let _ = consumed
-            rt.dirty_layout = true
-            rt.dirty_bar = true
+            if rt.tray_menu.is_some() {
+                // The open tray menu owns the keyboard until it closes.
+                tray_menu_key(mut rt, keysym)
+            } else {
+                let (consumed, out) = handle_keysym(mut rt.state, keysym, mods, rt.numlock)
+                for e in out.view_of() { fx.push(e.clone()) }
+                let _ = consumed
+                rt.dirty_layout = true
+                rt.dirty_bar = true
+            }
         }
         .KeyRelease { code } => {
             let _ = code
@@ -314,6 +325,24 @@ pub enum TrayAction {
     ContextMenu(u64, i32, i32),
 }
 
+/// Where the open tray menu came from: the DBusMenu service and object path
+/// that receive Event calls.
+@derive(std.Eq, std.Show)
+pub struct TrayMenuOwner { pub service: str, pub menu_path: str }
+
+/// Tray-menu work queued by key/mouse routing and executed by the run loop.
+@derive(std.Eq, std.Show)
+pub enum TrayMenuCommand {
+    /// Send a DBusMenu Event for this item id.
+    Activate(i32),
+    /// Replace the menu with the children of this item id.
+    OpenSubmenu(i32),
+    /// Confirm the row at this menu index (mouse click).
+    Click(u64),
+    /// Close without an answer.
+    Close,
+}
+
 /// Apply one poll's tray/portal changes to the runtime: upsert/remove items,
 /// flag the bar, and dispatch shortcut activations through the action table.
 pub fn apply_dbus_changes(mut rt: Runtime, changes: DbusChanges) needs { Backend, std.sys.Process } {
@@ -339,7 +368,7 @@ pub fn apply_dbus_changes(mut rt: Runtime, changes: DbusChanges) needs { Backend
 /// test). Returns whether the press was consumed, so the regular bar routing
 /// is skipped. No D-Bus call happens here: the action runs from the event loop.
 fn tray_press_record(mut rt: Runtime, x: i32, y: i32, button: u8) -> bool {
-    match bar_position_at_root_tray(rt.state, rt.tray_items.clone(), x, y) {
+    match bar_position_at_root_tray_menu(rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), x, y) {
         .Some((mon_id, _, pos)) => match pos {
             .SystrayItem(idx) => {
                 match button {
@@ -355,7 +384,16 @@ fn tray_press_record(mut rt: Runtime, x: i32, y: i32, button: u8) -> bool {
                 rt.dirty_bar = true
                 true
             }
-            .SystrayMenuItem(_) => true,
+            .SystrayMenuItem(idx) => {
+                // Left confirms the row, right closes; both run from the loop.
+                if button == 1u8 {
+                    rt.pending_tray_menu.push(TrayMenuCommand.Click(idx))
+                } else if button == 3u8 {
+                    rt.pending_tray_menu.push(TrayMenuCommand.Close)
+                }
+                rt.dirty_bar = true
+                true
+            }
             _ => false,
         },
         .None => false,
@@ -380,15 +418,19 @@ fn tray_action_run(mut rt: Runtime, action: TrayAction) needs { DbusHost } {
                 if item.menu_path.is_empty() {
                     let _ = sni_call_item(conn, item, "ContextMenu", x, y)
                 } else {
-                    // Read the DBusMenu layout into menus.blood rows. The bar
-                    // menu presenter is not ported yet, so the rows are kept
-                    // on the runtime for the next presenter.
+                    // Read the DBusMenu layout into menus.blood rows and open
+                    // the bar-hosted menu (painted next to the tray icons).
                     let _ = sni_menu_about_to_show(conn, item.service.clone(), item.menu_path.clone(), 0i32)
                     match sni_get_layout(conn, item.service.clone(), item.menu_path.clone(), 0i32) {
                         .Some(reply) => {
                             let nodes = decode_menu_reply(reply)
                             DbusHost.message_unref(reply)
                             rt.tray_menu = Option<Menu>.Some(menu_from_nodes(nodes, "Tray"))
+                            rt.tray_menu_owner = Option<TrayMenuOwner>.Some(TrayMenuOwner {
+                                service: item.service.clone(),
+                                menu_path: item.menu_path.clone(),
+                            })
+                            rt.dirty_bar = true
                         }
                         .None => {}
                     }
@@ -405,6 +447,78 @@ fn bar_win_of(m: Model, win: u32) -> Option<u64> {    for mon in m.monitors.view
         }
     }
     .None
+}
+
+/// Route one key to the open tray menu. Every key is consumed while it is
+/// open; confirm/submenu D-Bus work is queued for the run loop.
+fn tray_menu_key(mut rt: Runtime, keysym: u32) {
+    let menu = match rt.tray_menu.clone() { .Some(m) => m, .None => return }
+    match menu_key(menu, keysym) {
+        .Continue(m) => { rt.tray_menu = Option<Menu>.Some(m) },
+        .Confirm(action) => {
+            rt.tray_menu = Option<Menu>.None
+            tray_menu_queue_action(mut rt, action)
+        },
+        .Cancel => { rt.tray_menu = Option<Menu>.None },
+    }
+    rt.dirty_bar = true
+}
+
+/// Turn a menus.blood action string into a queued tray-menu command.
+fn tray_menu_queue_action(mut rt: Runtime, action: str) {
+    match parse_menu_action(action) {
+        .Some(.Activate(id)) => rt.pending_tray_menu.push(TrayMenuCommand.Activate(id)),
+        .Some(.OpenSubmenu(id)) => rt.pending_tray_menu.push(TrayMenuCommand.OpenSubmenu(id)),
+        .None => {}
+    }
+}
+
+/// Run one queued tray-menu command against the live tray connection.
+fn tray_menu_run(mut rt: Runtime, cmd: TrayMenuCommand) needs { DbusHost } {
+    let conn = rt.dbus.tray_conn
+    match cmd {
+        .Activate(id) => match rt.tray_menu_owner.clone() {
+            .Some(owner) => {
+                if conn != 0u64 {
+                    let _ = sni_menu_event(conn, owner.service, owner.menu_path, id)
+                }
+            }
+            .None => {}
+        },
+        .OpenSubmenu(id) => match rt.tray_menu_owner.clone() {
+            .Some(owner) => {
+                if conn != 0u64 {
+                    match sni_get_layout(conn, owner.service.clone(), owner.menu_path.clone(), id) {
+                        .Some(reply) => {
+                            let nodes = decode_menu_reply(reply)
+                            DbusHost.message_unref(reply)
+                            rt.tray_menu = Option<Menu>.Some(menu_from_nodes(nodes, "Tray"))
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        },
+        .Click(idx) => {
+            let action = match rt.tray_menu.clone() {
+                .Some(m) => match m.items.get_cloned(idx) {
+                    .Some(item) => Option<str>.Some(item.action.clone()),
+                    .None => Option<str>.None,
+                },
+                .None => Option<str>.None,
+            }
+            match action {
+                .Some(a) => {
+                    rt.tray_menu = Option<Menu>.None
+                    tray_menu_queue_action(mut rt, a)
+                }
+                .None => {}
+            }
+        }
+        .Close => { rt.tray_menu = Option<Menu>.None },
+    }
+    rt.dirty_bar = true
 }
 
 /// Button press routing: bar windows first, then client title/interaction
@@ -427,6 +541,13 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
             // Grabbed button events are reported on the root window even when
             // the pointer is over a bar or a client, so resolve those first.
             if tray_press_record(mut rt, x, y, button) {
+                return []
+            }
+            // A click on the desktop dismisses an open tray menu (the first
+            // click closes, as in a popup menu).
+            if rt.tray_menu.is_some() {
+                rt.tray_menu = Option<Menu>.None
+                rt.dirty_bar = true
                 return []
             }
             match bar_position_at_root(rt.state, x, y) {
@@ -508,7 +629,10 @@ fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i
     apply_bar_release(mut rt, button, x, y)
 }
 
-/// Compiled default button bindings (subset of buttons.rs).
+/// Compiled default button bindings (subset of buttons.rs). Root bindings
+/// mirror the Rust defaults: left/right launch the start menu, middle opens
+/// the run menu, wheel shows/hides the edge scratchpad, Super+left toggles it
+/// and Super+right opens the notification center.
 fn chord_action(cfg: EffectiveConfig, target: ButtonBindTarget, mods: u16, button: u8) -> Option<KeyAction> {
     let _ = cfg
     match (target, mods, button) {
@@ -516,8 +640,11 @@ fn chord_action(cfg: EffectiveConfig, target: ButtonBindTarget, mods: u16, butto
         (ButtonBindTarget.ClientWin, m, 2) if m == MOD_SUPER => .Some(named_action("toggle_floating")),
         (ButtonBindTarget.ClientWin, m, 3) if m == MOD_SUPER => .Some(named_action("key_resize_right")),
         (ButtonBindTarget.ClientWin, m, 1) if m == MOD_SUPER | MOD_SHIFT => .Some(named_action("toggle_floating")),
-        (ButtonBindTarget.Root, m, 1) if m == 0 => .Some(named_action("spawn")),
-        (ButtonBindTarget.Root, m, 3) if m == 0 => .Some(named_action("window_menu")),
+        (ButtonBindTarget.Root, 0u16, 1) => .Some(named_action_args("spawn", ["ins", "launch"])),
+        (ButtonBindTarget.Root, 0u16, 2) => .Some(named_action_args("spawn", ["instantmenu_run"])),
+        (ButtonBindTarget.Root, 0u16, 3) => .Some(named_action_args("spawn", ["ins", "launch"])),
+        (ButtonBindTarget.Root, 0u16, 4) => .Some(named_action("edge_scratchpad_hide")),
+        (ButtonBindTarget.Root, 0u16, 5) => .Some(named_action("edge_scratchpad_show")),
         (ButtonBindTarget.Root, m, 1) if m == MOD_SUPER => .Some(named_action("edge_scratchpad_toggle")),
         (ButtonBindTarget.Root, m, 3) if m == MOD_SUPER => .Some(named_action_args("spawn", ["instantnotify"])),
         _ => Option<KeyAction>.None,
@@ -579,6 +706,14 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
 fn handle_hover(mut rt: Runtime, win: u32) -> Vec<Effect> {
     if rt.state.config.window.ffm == .Off { return [] }
     if win == 0 { rt.hover_win = .None; return [] }
+    // Only managed clients take focus. A pointer enter on the bar (or any
+    // other non-client window) must not become the selected "client": that
+    // would leave `selected_window` pointing at the bar and disable every
+    // desktop-scope keybinding.
+    if rt.state.model.client_location(win).is_none() {
+        rt.hover_win = .None
+        return []
+    }
     rt.hover_win = .Some(win)
     let mon_id = rt.state.model.selected_mon
     let (_, fx) = focus_commit(mut rt.state.model, mon_id, .Some(win))
@@ -837,6 +972,9 @@ pub fn run(mut rt: Runtime) needs {
             }
             rt.dirty_bar = true
         }
+        // The producer's click-event opt-in can change with its header line,
+        // which carries no block change of its own.
+        rt.state.status_click_events = rt.status_source.click_events
 
         // IPC: accept/read/answer, then apply what routing produced.
         let responses = ipc_poll(mut rt.ipc_server, mut rt.state, std.sys.Clock.now())
@@ -856,6 +994,7 @@ pub fn run(mut rt: Runtime) needs {
             .Some(text) => {
                 update_status_override(mut rt.status_source, text.clone())
                 rt.state.ipc_status_text = Option<str>.Some(text)
+                rt.state.status_click_events = false
                 rt.dirty_bar = true
             }
             .None => {}
@@ -871,6 +1010,9 @@ pub fn run(mut rt: Runtime) needs {
         // Tray clicks recorded by the bar hit test run against the live bus.
         let tray_actions = std.mem.take(mut rt.pending_tray)
         for action in tray_actions.view_of() { tray_action_run(mut rt, action.clone()) }
+        // Tray-menu commands queued by key/mouse routing.
+        let menu_cmds = std.mem.take(mut rt.pending_tray_menu)
+        for cmd in menu_cmds.view_of() { tray_menu_run(mut rt, cmd.clone()) }
 
         if rt.dirty_layout {
             let fx = layout_all(mut rt.state)
@@ -922,9 +1064,10 @@ fn monitor_hook_tick(mut rt: Runtime) -> Vec<HookRun> {
 /// Paint every bar with the runtime's current pointer hover and tray items.
 fn paint_runtime_bars(mut rt: Runtime) needs { Backend, TextMetrics } {
     let tray = rt.tray_items.clone()
+    let tray_menu = rt.tray_menu.clone()
     match rt.bar_hover {
-        .Some(h) => paint_bars_tray(mut rt.state, h.monitor_id, h.hover, tray),
-        .None => paint_bars_tray(mut rt.state, 0u64, BarHover.new(.None), tray),
+        .Some(h) => paint_bars_tray(mut rt.state, h.monitor_id, h.hover, tray, tray_menu),
+        .None => paint_bars_tray(mut rt.state, 0u64, BarHover.new(.None), tray, tray_menu),
     }
 }
 

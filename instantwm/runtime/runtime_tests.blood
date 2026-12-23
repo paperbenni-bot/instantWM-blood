@@ -480,3 +480,128 @@ test "a tray click records a pending activation" {
         Runtime.close(move rt)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Status block routing, root buttons and bar enters
+// ---------------------------------------------------------------------------
+
+fn rtt_status_state() -> CoreState {
+    let s = rtt_bar_state()
+    s.ipc_status_text = Option<str>.Some(r#"[{"full_text":"cpu"},{"full_text":"mem"}]"#)
+    s.status_click_events = true
+    s
+}
+
+test "status block hover names the block under the pointer" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_status_state()
+        let mon = s.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        let snap = bar_snapshot_for_monitor(s, mon.clone(), bar_top_rect(mon))
+        let targets = status_targets_for_snapshot(snap, Widths.new())
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        assert targets.len() == 2u64
+        assert update_bar_hover(mut rt, targets[1].bounds.x + 1i32, 5i32)
+        match rt.bar_hover {
+            .Some(h) => assert h.hover.gesture == BarGesture.StatusBlock(1u64),
+            .None => assert false,
+        }
+        assert update_bar_hover(mut rt, targets[0].bounds.x + 1i32, 5i32)
+        match rt.bar_hover {
+            .Some(h) => assert h.hover.gesture == BarGesture.StatusBlock(0u64),
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
+test "status block clicks go to the producer instead of the button map" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_status_state()
+        let mon = s.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        let snap = bar_snapshot_for_monitor(s, mon.clone(), bar_top_rect(mon))
+        let targets = status_targets_for_snapshot(snap, Widths.new())
+        let x = targets[0].bounds.x + 1i32
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        // click_events: the click is the producer's; with no stdin child it
+        // writes nothing, and the compiled status map must not run.
+        let fx = apply_bar_position(mut rt, 1u64, .StatusText, 1u8, x, 5i32, 0u16)
+        assert fx.is_empty()
+        // Without click_events the block is not routable: the generic status
+        // binding (L = launch) is the fallback.
+        rt.state.status_click_events = false
+        let fx2 = apply_bar_position(mut rt, 1u64, .StatusText, 1u8, x, 5i32, 0u16)
+        assert fx2.len() == 1u64
+        Runtime.close(move rt)
+    }
+}
+
+test "entering the bar does not select it as a client" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_bar_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_hover(mut rt, 10u32)
+        let mon = rt.state.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        assert mon.selected == Option<u32>.None
+        assert rt.hover_win == Option<u32>.None
+        Runtime.close(move rt)
+    }
+}
+
+test "root buttons use the Rust default actions" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    assert chord_action(cfg.clone(), .Root, 0u16, 1u8) == Option<KeyAction>.Some(named_action_args("spawn", ["ins", "launch"]))
+    assert chord_action(cfg.clone(), .Root, 0u16, 2u8) == Option<KeyAction>.Some(named_action_args("spawn", ["instantmenu_run"]))
+    assert chord_action(cfg.clone(), .Root, 0u16, 3u8) == Option<KeyAction>.Some(named_action_args("spawn", ["ins", "launch"]))
+    assert chord_action(cfg.clone(), .Root, 0u16, 4u8) == Option<KeyAction>.Some(named_action("edge_scratchpad_hide"))
+    assert chord_action(cfg.clone(), .Root, 0u16, 5u8) == Option<KeyAction>.Some(named_action("edge_scratchpad_show"))
+    assert chord_action(cfg.clone(), .Root, MOD_SUPER, 1u8) == Option<KeyAction>.Some(named_action("edge_scratchpad_toggle"))
+    assert chord_action(cfg, .Root, MOD_SUPER, 3u8) == Option<KeyAction>.Some(named_action_args("spawn", ["instantnotify"]))
+}
+
+// ---------------------------------------------------------------------------
+// Desktop keybind scope (no client focused)
+// ---------------------------------------------------------------------------
+
+test "desktop arrows scroll tags with no client selected" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .KeyPress { keysym: XK_RIGHT, mods: 0u16, code: 0u8 })
+        let mon = rt.state.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        assert Monitor.selected_tags(mon) == tag_raw(tag_single(2))
+        let _ = handle_event(mut rt, .KeyPress { keysym: XK_LEFT, mods: 0u16, code: 0u8 })
+        let mon2 = rt.state.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        assert Monitor.selected_tags(mon2) == tag_raw(tag_single(1))
+        Runtime.close(move rt)
+    }
+}
+
+test "desktop enter asks the terminal launcher to run" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let fx = handle_event(mut rt, .KeyPress { keysym: XK_RETURN, mods: 0u16, code: 0u8 })
+        let launched = false
+        for e in fx.view_of() {
+            match e.clone() {
+                .Spawn { argv } => if !argv.is_empty() && argv[0] == "ins" { launched = true },
+                _ => {}
+            }
+        }
+        assert launched
+        Runtime.close(move rt)
+    }
+}
+
+test "a bar enter does not disable desktop keybinds" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_bar_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        // Pointer enters the bar window: it must not become the selected client.
+        let _ = handle_hover(mut rt, 10u32)
+        let _ = handle_event(mut rt, .KeyPress { keysym: XK_RIGHT, mods: 0u16, code: 0u8 })
+        let mon = rt.state.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        assert Monitor.selected_tags(mon) == tag_raw(tag_single(2))
+        Runtime.close(move rt)
+    }
+}
