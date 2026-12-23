@@ -445,6 +445,25 @@ test "wayland bar overlay composites into the frame" {
     }
 }
 
+test "wayland nested seat delivers input capabilities" {
+    // Regression: the seat listener used to be installed only after the
+    // initial roundtrips, so wl_seat.capabilities was dispatched with no
+    // implementation, dropped by libwayland, and the nested session never
+    // created a wl_pointer or wl_keyboard - no clicks, keys or hover at all.
+    provide { std.sys.Host } {
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_none() { return }
+    }
+    provide { WlHost } {
+        let h = WlHost.open(b"")
+        if h == 0u64 { return } // parent unreachable
+        defer { WlHost.close(h) }
+        let caps = WlHost.seat_caps(h)
+        // WL_SEAT_CAPABILITY_POINTER = 1, WL_SEAT_CAPABILITY_KEYBOARD = 2.
+        assert caps & 1u32 != 0u32
+        assert caps & 2u32 != 0u32
+    }
+}
+
 test "wayland nested host roundtrip" {
     provide { std.sys.Host } {
         // Nested mode needs a parent compositor to open a host window in.
@@ -470,5 +489,77 @@ test "wayland nested host roundtrip" {
             Backend.paint_bar(bar, list)
             Backend.flush()
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Icon font resolution (fontconfig charset fallback)
+// ---------------------------------------------------------------------------
+
+test "wayland font fallback resolves Nerd Font codepoints" {
+    // Regression: the nested host used the paint list's role verbatim and had
+    // no fallback, so PUA icon codepoints drawn as .Text (tag labels, status
+    // text) rendered .notdef boxes, and a family name that fontconfig could
+    // not resolve left every icon as a box. X11 always had both.
+    provide { WlHost } {
+        if WlHost.font_available(0xF121u32) == 0i32 { return } // no Nerd Font: skip
+        let h = WlHost.open_headless(b"", 64i32, 32i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let _ = WlHost.fonts_load(h, b"DejaVu Sans", 120i32, b"Symbols Nerd Font", 160i32)
+        // The codepoint decides the face: PUA icons resolve even when the
+        // paint list says .Text.
+        assert WlHost.glyph_index(h, TEXT_ROLE_TEXT, 0xF121u32) != 0u32
+        assert WlHost.glyph_index(h, TEXT_ROLE_ICON, 0xF121u32) != 0u32
+        // 4-byte UTF-8 supplementary PUA decodes and resolves.
+        if WlHost.font_available(0xF0001u32) != 0i32 {
+            assert WlHost.glyph_index(h, TEXT_ROLE_TEXT, 0xF0001u32) != 0u32
+        }
+        // An unassigned codepoint stays .notdef (no installed face claims it).
+        assert WlHost.glyph_index(h, TEXT_ROLE_TEXT, 0x378u32) == 0u32
+        // A family name that does not exist still reaches a covering font
+        // through the fontconfig charset fallback.
+        let _ = WlHost.fonts_load(h, b"DejaVu Sans", 120i32, b"No Such Font Family 12345", 160i32)
+        assert WlHost.glyph_index(h, TEXT_ROLE_ICON, 0xF121u32) != 0u32
+    }
+}
+
+test "wayland PUA icon renders non-box glyph pixels" {
+    provide { WlHost } {
+        if WlHost.font_available(0xF121u32) == 0i32 { return } // no Nerd Font: skip
+        let h = WlHost.open_headless(b"", 64i32, 24i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let _ = WlHost.fonts_load(h, b"DejaVu Sans", 120i32, b"Symbols Nerd Font", 160i32)
+        let bar = WlHost.create_bar(h, 0i32, 0i32, 64i32, 24i32)
+        assert bar != 0u32
+        assert WlHost.draw_begin(h, bar, 64i32, 24i32) == 1i32
+        assert WlHost.draw_rect(h, 0i32, 0i32, 64i32, 24i32, 0xFF000000u32) == 1i32
+        assert WlHost.draw_text(h, 4i32, 18i32, "\u{f121}", 0xFFFFFFFFu32, TEXT_ROLE_TEXT, 60i32) == 1i32
+        assert WlHost.draw_present(h, bar) == 1i32
+        let px: [u8; 6144] = [0u8; 6144]
+        if WlHost.test_capture(h, mut px) != 1i32 { return } // no GL driver: skip
+        let lit: u64 = 0
+        let interior: u64 = 0
+        for y in 1u64..23u64 {
+            for x in 1u64..63u64 {
+                let i = (y * 64u64 + x) * 4u64
+                if px[i] < 128u8 { continue }
+                lit += 1
+                let n: u64 = 0
+                for dy in [-1i64, 0i64, 1i64] {
+                    for dx in [-1i64, 0i64, 1i64] {
+                        let j = ((y.to_i64() + dy).to_u64() * 64u64
+                            + (x.to_i64() + dx).to_u64()) * 4u64
+                        if px[j] >= 128u8 { n += 1 }
+                    }
+                }
+                if n >= 8u64 { interior += 1 }
+            }
+        }
+        // A real glyph has strokes with fully surrounded interior pixels; a
+        // hollow .notdef box has none.
+        assert lit > 10u64
+        assert interior > 0u64
     }
 }

@@ -116,8 +116,8 @@ typedef struct WmwlEvent {
     uint32_t win;
     int32_t x, y, w, h;
     uint32_t keysym;
-    uint32_t code;      /* evdev keycode (keyboard) or button (pointer) */
-    uint32_t button;
+    uint32_t code;      /* evdev keycode (keyboard) */
+    uint32_t button;    /* X11-style button detail (pointer): 1/2/3/8/9 */
     uint32_t mods;      /* X11-style modifier mask */
     uint32_t mode;      /* sub-code, meaning depends on kind */
     uint64_t serial;
@@ -2766,11 +2766,14 @@ static FT_Face load_face_pattern(WmwlHost *h, const char *family, int px, FcPatt
     if (pat == NULL) return NULL;
     FcConfigSubstitute(NULL, pat, FcMatchPattern);
     FcDefaultSubstitute(pat);
+    /* Anchor fallback searches on the *request*, not the match: a matched
+     * pattern pins FC_FILE and would resolve to the same (non-covering)
+     * font no matter what charset is asked for. */
+    if (out_pattern != NULL) *out_pattern = FcPatternDuplicate(pat);
     FcResult result;
     FcPattern *match = FcFontMatch(NULL, pat, &result);
     FcPatternDestroy(pat);
     if (match == NULL) return NULL;
-    if (out_pattern != NULL) *out_pattern = FcPatternDuplicate(match);
     FcChar8 *file = NULL;
     int index = 0;
     if (FcPatternGetString(match, FC_FILE, 0, &file) != FcResultMatch) {
