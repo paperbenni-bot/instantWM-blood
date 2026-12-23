@@ -22,6 +22,20 @@ static uint32_t mode_refresh_milli(const xcb_randr_mode_info_t *mode) {
     return value > 0xFFFFFFFFu ? 0 : (uint32_t)value;
 }
 
+/* Test hook: the refresh formula on a synthetic mode timing, so the Blood
+ * mirror (mode_refresh_milli in backend/x11_backend.blood) can be
+ * cross-checked over a grid without a live RandR mode table. */
+uint32_t wm_test_mode_refresh_milli(uint32_t dot_clock, uint16_t htotal,
+                                   uint16_t vtotal, uint32_t flags) {
+    xcb_randr_mode_info_t mode;
+    memset(&mode, 0, sizeof mode);
+    mode.dot_clock = dot_clock;
+    mode.htotal = htotal;
+    mode.vtotal = vtotal;
+    mode.mode_flags = flags;
+    return mode_refresh_milli(&mode);
+}
+
 /* Active/connected RandR outputs. Returns the total output count; fills at
  * most out_len WmOutput records. */
 uint32_t wm_outputs(uint64_t handle, WmOutput *out, size_t out_len) {

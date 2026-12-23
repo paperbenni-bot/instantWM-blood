@@ -302,7 +302,6 @@ int32_t wm_raise(uint64_t win);
 int32_t wm_focus(uint64_t win);
 uint64_t wm_get_focus(uint64_t handle);
 int32_t wm_kill(uint64_t win);
-int32_t wm_send_wm_delete(uint64_t win);
 int32_t wm_send_client_message(uint64_t win, uint64_t type_atom, const int64_t *data);
 int32_t wm_send_manager_message(uint64_t win, uint64_t manager_atom, const int64_t *data);
 int32_t wm_send_configure(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h, int32_t border);
@@ -361,6 +360,8 @@ uint32_t wm_outputs(uint64_t handle, WmOutput *out, size_t out_len);
 uint32_t wm_randr_outputs(uint64_t handle, WmRandrOutput *out, size_t out_len);
 uint32_t wm_output_modes(uint64_t handle, uint32_t output, WmModeInfo *out, size_t out_len);
 int32_t wm_randr_apply(uint64_t handle, const WmRandrCrtc *reqs, size_t len);
+/* Test hook: the mode refresh formula on a synthetic timing. */
+uint32_t wm_test_mode_refresh_milli(uint32_t dot_clock, uint16_t htotal, uint16_t vtotal, uint32_t flags);
 
 /* --- x11_tray.c: XEmbed tray window/selection helpers and message slice forms --- */
 uint64_t wm_create_tray_window(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t background);

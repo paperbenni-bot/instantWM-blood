@@ -78,33 +78,6 @@ int32_t wm_kill(uint64_t win) {
     return check_void(xcb_kill_client_checked(g_host.conn, (xcb_window_t)win));
 }
 
-/* Send WM_PROTOCOLS/WM_DELETE_WINDOW when the client advertises it.
- * Returns 1 when the message was sent, 0 when unsupported/failed. */
-int32_t wm_send_wm_delete(uint64_t win) {
-    if (!host_ready()) return 0;
-    uint32_t protocols = atom_intern_cached("WM_PROTOCOLS");
-    uint32_t del = atom_intern_cached("WM_DELETE_WINDOW");
-    if (protocols == 0 || del == 0) return 0;
-    xcb_get_property_reply_t *reply = xcb_get_property_reply(
-        g_host.conn,
-        xcb_get_property(g_host.conn, 0, (xcb_window_t)win, protocols, XCB_ATOM_ATOM, 0, 32),
-        NULL);
-    int supported = 0;
-    if (reply != NULL) {
-        if (reply->format == 32) {
-            uint32_t n = (uint32_t)xcb_get_property_value_length(reply) / 4u;
-            const uint32_t *vals = (const uint32_t *)xcb_get_property_value(reply);
-            for (uint32_t i = 0; i < n; i++) {
-                if (vals[i] == del) supported = 1;
-            }
-        }
-        free(reply);
-    }
-    if (!supported) return 0;
-    int64_t data[5] = {(int64_t)del, 0, 0, 0, 0};
-    return wm_send_client_message(win, protocols, data);
-}
-
 /* Send a 32-bit ClientMessage. Root-directed messages use the substructure
  * masks a WM subscribes to; client-directed messages use no event mask. */
 int32_t wm_send_client_message(uint64_t win, uint64_t type_atom, const int64_t *data) {

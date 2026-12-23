@@ -439,6 +439,104 @@ test "geometry cache roundtrips including negative coordinates" {
 }
 
 // ---------------------------------------------------------------------------
+// Modifier mask and RandR math mirrors
+// ---------------------------------------------------------------------------
+
+test "x11 numlock mask from synthetic modifier maps" {
+    let syms: [u32; 256] = [0u32; 256]
+    syms[10] = XK_NUM_LOCK
+    // Keycode 10 sits at index 10: modifier row 1 with 8 keycodes per row.
+    let modmap: [u8; 64] = [0u8; 64]
+    modmap[10] = 10u8
+    assert numlock_mask_from(modmap, 64u32, 8u32, syms) == 2u16
+    // The same index is row 2 when modifiers hold 4 keycodes.
+    assert numlock_mask_from(modmap, 32u32, 4u32, syms) == 4u16
+    // Only the first Num_Lock keycode wins.
+    modmap[20] = 10u8
+    assert numlock_mask_from(modmap, 64u32, 8u32, syms) == 2u16
+    // Entries past the valid length are holes.
+    assert numlock_mask_from(modmap, 10u32, 8u32, syms) == 0u16
+    // A keycode whose column-0 keysym is not Num_Lock is ignored.
+    let other: [u32; 256] = [0u32; 256]
+    other[10] = 0xFFE3u32 // XK_Control_L
+    assert numlock_mask_from(modmap, 64u32, 8u32, other) == 0u16
+    // Zero keycodes are holes, never modifier row 0.
+    let holes: [u8; 64] = [0u8; 64]
+    assert numlock_mask_from(holes, 64u32, 8u32, syms) == 0u16
+    // No modifier mapping at all.
+    assert numlock_mask_from(modmap, 0u32, 8u32, syms) == 0u16
+}
+
+test "x11 backend crtc extent covers enabled requests" {
+    let none: Vec<WmRandrCrtc> = []
+    let (x0, y0) = crtc_extent(none)
+    assert x0 == 0i32 && y0 == 0i32
+    let reqs: Vec<WmRandrCrtc> = [
+        WmRandrCrtc {
+            crtc: 1u32, x: 10i32, y: 20i32, w: 800u32, h: 600u32, mode: 5u32,
+            ..WmRandrCrtc.zero()
+        },
+    ]
+    let (x1, y1) = crtc_extent(reqs.clone())
+    assert x1 == 810i32 && y1 == 620i32
+    reqs.push(WmRandrCrtc {
+        crtc: 2u32, x: 900i32, y: 0i32, w: 1024u32, h: 768u32, mode: 6u32,
+        ..WmRandrCrtc.zero()
+    })
+    let (x2, y2) = crtc_extent(reqs.clone())
+    assert x2 == 1924i32 && y2 == 768i32
+    // A disabled request (mode 0) covers nothing even with a large size.
+    reqs.push(WmRandrCrtc {
+        crtc: 3u32, x: 0i32, y: 0i32, w: 4000u32, h: 4000u32, mode: 0u32,
+        ..WmRandrCrtc.zero()
+    })
+    let (x3, y3) = crtc_extent(reqs)
+    assert x3 == 1924i32 && y3 == 768i32
+    // Negative origins still measure their right/bottom edge.
+    let neg: Vec<WmRandrCrtc> = [
+        WmRandrCrtc { x: -100i32, y: -50i32, w: 60u32, h: 20u32, mode: 9u32, ..WmRandrCrtc.zero() },
+    ]
+    let (x4, y4) = crtc_extent(neg)
+    assert x4 == 0i32 && y4 == 0i32
+}
+
+test "x11 backend offers the first free CRTC" {
+    let crtcs: Vec<u32> = [60u32, 61u32, 62u32, 63u32]
+    let used: Vec<bool> = [true, true, true, true]
+    assert free_crtc_offer(used.clone(), crtcs.clone()) == RANDR_NONE
+    used[2] = false
+    assert free_crtc_offer(used.clone(), crtcs.clone()) == 62u32
+    used[0] = false
+    assert free_crtc_offer(used.clone(), crtcs.clone()) == 60u32
+    // A shorter used list covers only its entries: the rest are unknown, so
+    // they are never offered (the host always passes one flag per CRTC).
+    assert free_crtc_offer([true], crtcs) == RANDR_NONE
+    // No CRTCs at all.
+    let empty: Vec<u32> = []
+    assert free_crtc_offer([], empty) == RANDR_NONE
+}
+
+test "x11 randr mode refresh formula" {
+    // 148.5 MHz dot clock over 2200 x 1125 = 60 Hz.
+    assert mode_refresh_milli(148_500_000u32, 2200u32, 1125u32, 0u32) == 60_000u32
+    // Interlace doubles the field rate, double scan halves it.
+    assert mode_refresh_milli(148_500_000u32, 2200u32, 1125u32, RANDR_MODE_INTERLACE) == 120_000u32
+    assert mode_refresh_milli(148_500_000u32, 2200u32, 1125u32, RANDR_MODE_DOUBLE_SCAN) == 30_000u32
+    assert mode_refresh_milli(
+        148_500_000u32, 2200u32, 1125u32, RANDR_MODE_INTERLACE | RANDR_MODE_DOUBLE_SCAN,
+    ) == 60_000u32
+    // Unrelated flag bits do not change the result.
+    assert mode_refresh_milli(148_500_000u32, 2200u32, 1125u32, 1u32) == 60_000u32
+    // Unusable timing.
+    assert mode_refresh_milli(0u32, 2200u32, 1125u32, 0u32) == 0u32
+    assert mode_refresh_milli(148_500_000u32, 0u32, 1125u32, 0u32) == 0u32
+    assert mode_refresh_milli(148_500_000u32, 2200u32, 0u32, 0u32) == 0u32
+    // A refresh that does not fit 32 bits is reported as 0 (clamp), not wrapped.
+    assert mode_refresh_milli(4_294_967_295u32, 1u32, 1u32, 0u32) == 0u32
+}
+
+
+// ---------------------------------------------------------------------------
 // Native integration (Xvfb)
 // ---------------------------------------------------------------------------
 
@@ -454,6 +552,22 @@ fn drain_backend(max: u64) -> u64 needs { Backend } {
         if n >= max { break }
     }
     n
+}
+
+/// Drain raw host events, counting ClientMessages of `type_atom` on `win`.
+/// Returns the count and the first message's first data word (-1 when none).
+fn x11_test_messages(handle: u64, win: u64, type_atom: u64) -> (u64, i64) needs { XcbHost } {
+    let n: u64 = 0
+    let first: i64 = -1i64
+    loop {
+        let ev: WmEvent = WmEvent.zero()
+        if XcbHost.poll_event(handle, mut ev) != 1 { break }
+        if ev.kind == EV_CLIENT_MESSAGE && ev.win == win && ev.atom == type_atom {
+            if n == 0u64 { first = ev.data[0] }
+            n += 1
+        }
+    }
+    (n, first)
 }
 
 test "x11 backend native host roundtrip" {
@@ -1068,6 +1182,13 @@ test "x11 backend randr apply roundtrip under Xvfb" {
         assert XcbHost.randr_apply(h, reqs.view_of()) == reqs.len().to_i32()
         assert XcbHost.error_count(h) == 0u32
 
+        // The host sized the framebuffer to the enabled extent; the Blood
+        // extent computation agrees with the server's screen.
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        assert XcbHost.screen(h, mut scr) == 1
+        let (ext_w, ext_h) = crtc_extent(reqs.clone())
+        assert ext_w == scr.width && ext_h == scr.height
+
         // Toggling enable/position is only observable when the host offers a
         // spare mode and CRTC. Xvfb has one fixed output, so the geometry
         // assertions are skipped there but run on a real multi-mode server.
@@ -1135,3 +1256,108 @@ test "x11 backend skips requests that would not change the server" {
     // Nothing to do is current.
     assert requests_are_current([], outs)
 }
+
+// ---------------------------------------------------------------------------
+// Native cross-checks against the C host (Xvfb)
+// ---------------------------------------------------------------------------
+
+/// Test-only hook into the C RandR math (x11_randr.c). Declared here because
+/// the production extern service, backend/x11.blood, is owned elsewhere.
+extern service X11RandrHook {
+    fn mode_refresh_milli(dot_clock: u32, htotal: u16, vtotal: u16, flags: u32) -> u32 = "wm_test_mode_refresh_milli"
+}
+
+test "x11 numlock mask matches the host table" {
+    provide { XcbHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return } // no DISPLAY: nothing to test
+        defer { XcbHost.close(h) }
+        let modmap: [u8; 64] = [0u8; 64]
+        let per = XcbHost.get_modifier_mapping(mut modmap)
+        assert per != 0u32
+        // Column-0 keysym of every keycode, exactly what the host scan resolves.
+        let syms: [u32; 256] = [0u32; 256]
+        let code: u64 = 0
+        while code < 256u64 {
+            syms[code] = XcbHost.keysym_from_code(h, code.to_u8(), 0u8)
+            code += 1
+        }
+        let len = if per > 8u32 { 64u32 } else { per * 8u32 }
+        // Xvfb maps Num_Lock on mod2, so both sides are nonzero here: the
+        // comparison is not 0 == 0 by accident.
+        assert numlock_mask_from(modmap, len, per, syms) == XcbHost.numlock_mask(h)
+    }
+}
+
+test "x11 wm delete is sent only when advertised" {
+    provide { XcbHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return } // no DISPLAY: nothing to test
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        assert XcbHost.screen(h, mut scr) == 1
+        provide { X11Backend(h) } {
+            let protocols = XcbHost.intern_atom(h, b"WM_PROTOCOLS")
+            let del = XcbHost.intern_atom(h, b"WM_DELETE_WINDOW")
+            let other = XcbHost.intern_atom(h, b"WM_TAKE_FOCUS")
+            assert protocols != 0u64 && del != 0u64 && other != 0u64
+            let win = XcbHost.create_overlay_window(0i32, 0i32, 40i32, 30i32, 0u32)
+            assert win != 0u64
+            defer { let _ = XcbHost.kill(win) }
+            let _ = XcbHost.map(win)
+            let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+
+            // No WM_PROTOCOLS property at all: nothing is sent.
+            Backend.apply(.CloseGraceful(win.to_u32()))
+            Backend.flush()
+            let _ = XcbHost.get_geometry(win, mut g)
+            let (n0, _) = x11_test_messages(h, win, protocols)
+            assert n0 == 0u64
+
+            // Another protocol only: still nothing.
+            let take_focus: [u32; 1] = [other.to_u32()]
+            let _ = XcbHost.change_property32(win, protocols, XA_ATOM, take_focus)
+            Backend.apply(.CloseGraceful(win.to_u32()))
+            Backend.flush()
+            let _ = XcbHost.get_geometry(win, mut g)
+            let (n1, _) = x11_test_messages(h, win, protocols)
+            assert n1 == 0u64
+
+            // WM_DELETE_WINDOW advertised (among others): exactly one message
+            // carrying it as the first protocol word.
+            let both: [u32; 2] = [other.to_u32(), del.to_u32()]
+            let _ = XcbHost.change_property32(win, protocols, XA_ATOM, both)
+            Backend.apply(.CloseGraceful(win.to_u32()))
+            Backend.flush()
+            let _ = XcbHost.get_geometry(win, mut g)
+            let (n2, first) = x11_test_messages(h, win, protocols)
+            assert n2 == 1u64
+            assert first == del.to_i64()
+            assert XcbHost.error_count(h) == 0u32
+        }
+    }
+}
+
+test "x11 randr mode refresh matches the host table" {
+    provide { X11RandrHook } {
+        let clocks: [u32; 5] = [
+            0u32, 25_175_000u32, 74_250_000u32, 148_500_000u32, 4_000_000_000u32,
+        ]
+        let totals: [u16; 5] = [0u16, 1u16, 525u16, 1125u16, 2200u16]
+        let flags: [u32; 5] = [
+            0u32, 1u32, RANDR_MODE_INTERLACE, RANDR_MODE_DOUBLE_SCAN,
+            RANDR_MODE_INTERLACE | RANDR_MODE_DOUBLE_SCAN,
+        ]
+        for dc in clocks {
+            for ht in totals {
+                for vt in totals {
+                    for f in flags {
+                        assert X11RandrHook.mode_refresh_milli(dc, ht, vt, f)
+                            == mode_refresh_milli(dc, ht.to_u32(), vt.to_u32(), f)
+                    }
+                }
+            }
+        }
+    }
+}
+

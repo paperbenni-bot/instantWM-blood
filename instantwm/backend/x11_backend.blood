@@ -565,10 +565,14 @@ pub fn color_pixel(c: PaintColor) -> u32 {
 }
 
 /// Map the backend-neutral cursor vocabulary to X cursor font shapes.
+/// XC_hand2 is the pointing (link) hand; the core cursor font has no true
+/// closed-hand `grabbing` glyph, so CURSOR_GRABBING uses XC_hand1, the
+/// compact hand the Rust original loads for its Move cursor.
 pub fn cursor_x11_shape(shape: u32) -> u32 {
     if shape == CURSOR_CROSSHAIR { 34u32 } // XC_crosshair
     else if shape == CURSOR_FLEUR { 52u32 } // XC_fleur
-    else if shape == CURSOR_HAND1 { 60u32 } // XC_hand1
+    else if shape == CURSOR_HAND1 { 60u32 } // XC_hand2 (pointing hand)
+    else if shape == CURSOR_GRABBING { 58u32 } // XC_hand1 (closed hand)
     else if shape == CURSOR_SB_V { 116u32 } // XC_sb_v_double_arrow
     else if shape == CURSOR_SB_H { 108u32 } // XC_sb_h_double_arrow
     else { 68u32 } // XC_left_ptr
@@ -797,6 +801,80 @@ fn randr_output_by_id(outputs: Vec<WmRandrOutput>, id: u32) -> Option<WmRandrOut
     .None
 }
 
+// ---------------------------------------------------------------------------
+// Host math mirrors (pure)
+// ---------------------------------------------------------------------------
+
+/// Modifier bit Num Lock occupies (0 when the server maps no Num Lock key).
+///
+/// `modmap` is the raw modifier map (`8 x per` keycode rows, as returned by
+/// `XcbHost.get_modifier_mapping`), `modmap_len` how many entries are valid,
+/// `per` keycodes per modifier, and `keysym_of` the column-0 keysym of every
+/// keycode. Mirrors the host scan: the first Num Lock keycode wins.
+pub fn numlock_mask_from(
+    modmap: [u8; 64], modmap_len: u32, per: u32, keysym_of: [u32; 256],
+) -> u16 {
+    if per == 0u32 { return 0u16 }
+    let mask: u16 = 0
+    let i: u64 = 0
+    let n = if modmap_len.to_u64() > 64u64 { 64u64 } else { modmap_len.to_u64() }
+    while i < n {
+        let kc = modmap[i]
+        if kc != 0u8 && keysym_of[kc.to_u64()] == XK_NUM_LOCK {
+            let mod = i / per.to_u64()
+            if mod < 8u64 { mask = (1u64 << mod).to_u16() }
+            break
+        }
+        i += 1
+    }
+    mask
+}
+
+/// Refresh rate in millihertz from RandR mode timing (mirror of the host):
+/// `dot_clock * 1000 / (htotal * vtotal)`, interlace doubles the field rate and
+/// double scan halves the line count. 0 when the timing is unusable.
+pub fn mode_refresh_milli(dot_clock: u32, htotal: u32, vtotal: u32, flags: u32) -> u32 {
+    let num0 = dot_clock.to_u64() * 1000u64
+    let div0 = htotal.to_u64() * vtotal.to_u64()
+    if num0 == 0u64 || div0 == 0u64 { return 0u32 }
+    let num = if flags & RANDR_MODE_INTERLACE != 0u32 { num0 * 2u64 } else { num0 }
+    let div = if flags & RANDR_MODE_DOUBLE_SCAN != 0u32 { div0 * 2u64 } else { div0 }
+    let value = num / div
+    if value > 4294967295u64 { 0u32 } else { value.to_u32() }
+}
+
+/// RandR mode flag bits the refresh formula reads.
+pub const RANDR_MODE_INTERLACE: u32 = 16u32
+pub const RANDR_MODE_DOUBLE_SCAN: u32 = 32u32
+
+/// Framebuffer extent covered by the enabled requests: the furthest right and
+/// bottom edges, 0 when nothing is enabled. The host grows the screen to it
+/// before enabling CRTCs and shrinks to it after disabling.
+pub fn crtc_extent(reqs: Vec<WmRandrCrtc>) -> (i32, i32) {
+    let max_x: i32 = 0
+    let max_y: i32 = 0
+    for r in reqs.view_of() {
+        if r.mode == 0u32 { continue }
+        let right = r.x + r.w.to_i32()
+        let bottom = r.y + r.h.to_i32()
+        if right > max_x { max_x = right }
+        if bottom > max_y { max_y = bottom }
+    }
+    (max_x, max_y)
+}
+
+/// First CRTC no output uses (`RANDR_NONE` when all are taken): the offer the
+/// host makes for a connected head that currently has no CRTC. `used[i]` marks
+/// `crtcs[i]`; a CRTC without a flag is treated as taken.
+pub fn free_crtc_offer(used: Vec<bool>, crtcs: Vec<u32>) -> u32 {
+    let i: u64 = 0
+    while i < crtcs.len() && i < used.len() {
+        if !used[i] { return crtcs[i] }
+        i += 1
+    }
+    RANDR_NONE
+}
+
 /// Whether every request already matches the server state. Applying an
 /// unchanged configuration still makes RandR emit notify events, which feed
 /// the change handler again, so the caller skips the apply entirely.
@@ -860,6 +938,22 @@ pub fn monitor_apply_requests(
         })
     }
     reqs
+}
+
+/// Num Lock modifier bit resolved in Blood from the host's modifier map and
+/// keymap (the host's `wm_numlock_mask` is no longer consulted here).
+fn host_numlock_mask(handle: u64) -> u16 needs { XcbHost } {
+    let modmap: [u8; 64] = [0u8; 64]
+    let per = XcbHost.get_modifier_mapping(mut modmap)
+    if per == 0u32 { return 0u16 }
+    let len = if per > 8u32 { 64u32 } else { per * 8u32 }
+    let syms: [u32; 256] = [0u32; 256]
+    let code: u64 = 0
+    while code < 256u64 {
+        syms[code] = XcbHost.keysym_from_code(handle, code.to_u8(), 0u8)
+        code += 1
+    }
+    numlock_mask_from(modmap, len, per, syms)
 }
 
 // ---------------------------------------------------------------------------
@@ -1045,7 +1139,20 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
                 let _ = XcbHost.set_active_window(0u64)
             }
             .KillWin(win) => { let _ = XcbHost.kill(win.to_u64()) }
-            .CloseGraceful(win) => { let _ = XcbHost.send_wm_delete(win.to_u64()) }
+            .CloseGraceful(win) => {
+                // ICCCM 4.1.2.7: ask a client to delete itself only when it
+                // advertises WM_DELETE_WINDOW in WM_PROTOCOLS.
+                let protos: [u32; 16] = [0u32; 16]
+                let n = XcbHost.get_property32(win.to_u64(), atoms.wm_protocols, mut protos)
+                if atom_list_has(protos, n, atoms.wm_delete) {
+                    let data: [i64; 5] = [
+                        atoms.wm_delete.to_i64(), 0i64, 0i64, 0i64, 0i64,
+                    ]
+                    let _ = XcbHost.send_client_message_slice(
+                        win.to_u64(), atoms.wm_protocols, data,
+                    )
+                }
+            }
             .WarpPointer { x, y } => { let _ = XcbHost.warp_pointer(x, y) }
             .SetFullscreenAtom { win, on } => {
                 let add: Vec<u32> = []
@@ -1212,7 +1319,8 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         }
         std.cell.Cell.set(grabs, GrabState.empty())
 
-        let locks: [u16; 4] = [0u16, MOD_CAPS, XcbHost.numlock_mask(handle), MOD_CAPS | XcbHost.numlock_mask(handle)]
+        let nl = host_numlock_mask(handle)
+        let locks: [u16; 4] = [0u16, MOD_CAPS, nl, MOD_CAPS | nl]
 
         // Keys: resolve each binding's keysym to every keycode producing it in
         // column 0, then grab each lock variant (the CapsLock/NumLock dance).
@@ -1281,7 +1389,7 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         let _ = XcbHost.flush(handle)
     }
 
-    fn numlock_mask() -> u16 { XcbHost.numlock_mask(handle) }
+    fn numlock_mask() -> u16 { host_numlock_mask(handle) }
 
     fn pointer_location() -> Option<Point> {
         let pt: WmPoint = WmPoint { x: 0i32, y: 0i32 }
