@@ -69,6 +69,13 @@ under `xvfb-run` for the host tests, plus property tests in `verify_tests.blood`
 
 Tests: 259 pass on the VM engine; 285 pass natively (under Xvfb).
 
+## Known issues found while capturing screenshots
+
+- `Super+Shift+2` (set client tag) had no visible effect: the window stayed on tag 1.
+- `Super+Shift+space` (toggle floating) once unmapped every client; switching tags re-mapped them.
+- Newly mapped clients can take 2-5 s before they are redrawn into the layout.
+- Overview renders xterm windows as ~1px dots (card size derived from a bad client size) while other clients get real thumbnails.
+
 ## Known environment notes
 
 - Use `BLOOD_CC=clang-19`. The 0.0.19 dev std archive has a TLS mismatch that
