@@ -1,0 +1,203 @@
+namespace instantwm
+
+// Tests for portal.blood: the shortcut-id/description builder, reserved
+// chords, activation mapping and the session state machine. All pure, so the
+// whole file runs on the VM engine.
+
+fn portal_bind(mods: u16, key: str, action: KeyAction) -> Keybind {
+    Keybind {
+        mods,
+        keysym: keysym_from_name(key) ?? 0u32,
+        action: action.clone(),
+        origin: .CompiledDefault,
+    }
+}
+
+fn portal_request(id: str, preferred: str) -> PortalShortcut {
+    PortalShortcut { id: id.clone(), description: "desc ${id}", preferred: preferred.clone(), trigger: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Ids and chords
+// ---------------------------------------------------------------------------
+
+test "portal shortcut ids are stable and describe-derived" {
+    let a = named_action_args("spawn", ["kitty"])
+    let b = named_action_args("spawn", ["kitty"])
+    let c = named_action("zoom")
+    assert portal_shortcut_id(a.clone()) == portal_shortcut_id(b)
+    assert portal_shortcut_id(a.clone()) == "spawn-kitty"
+    assert portal_shortcut_id(c.clone()) == "zoom"
+    assert portal_shortcut_id(named_action_args("set_layout", ["grid"])) == "set-layout-grid"
+    // Runs of non-alphanumerics collapse, no leading/trailing dash.
+    assert portal_shortcut_id(named_action_args("spawn", ["a/b --c"])) == "spawn-a-b-c"
+    assert portal_shortcut_id(.ViewTag(3u32)) == "view-tag-3"
+    assert portal_shortcut_id(.Sequence([named_action("zoom"), named_action("quit")])) == "zoom-quit"
+    // The stability contract: a rebind never changes which action an id names.
+    assert portal_shortcut_id(.None) == "none"
+}
+
+test "portal chord text lists modifiers then the key" {
+    assert chord_text(MOD_SUPER | MOD_SHIFT, keysym_from_name("t") ?? 0u32) == "Super+Shift+t"
+    assert chord_text(0u16, keysym_from_name("Return") ?? 0u32) == "Return"
+    assert chord_text(MOD_SUPER, keysym_from_name("Return") ?? 0u32) == "Super+Return"
+}
+
+// ---------------------------------------------------------------------------
+// Binding table
+// ---------------------------------------------------------------------------
+
+test "portal actions dedup by id and keep binding order" {
+    let binds: Vec<Keybind> = [
+        portal_bind(MOD_SUPER, "t", named_action("toggle_bar")),
+        portal_bind(MOD_SUPER | MOD_SHIFT, "t", named_action("toggle_bar")),
+        portal_bind(MOD_SUPER, "q", named_action_args("spawn", ["kitty"])),
+        portal_bind(MOD_SUPER, "z", .None),
+    ]
+    let actions = portal_actions(binds)
+    assert actions.len() == 2u64
+    assert actions[0].0 == "toggle-bar"
+    assert actions[0].1 == "toggle_bar"
+    assert actions[0].2 == "Super+t"
+    assert actions[1].0 == "spawn-kitty"
+    assert actions[1].2 == "Super+q"
+}
+
+test "portal reserved chords cover every configured binding" {
+    let binds: Vec<Keybind> = [
+        portal_bind(MOD_SUPER, "t", named_action("toggle_bar")),
+        portal_bind(MOD_SUPER, "t", named_action("zoom")),
+        portal_bind(0u16, "Return", named_action("spawn")),
+    ]
+    let reserved = portal_reserved(binds)
+    assert reserved.len() == 2u64
+    assert reserved.contains((MOD_SUPER, keysym_from_name("t") ?? 0u32))
+    assert reserved.contains((0u16, keysym_from_name("Return") ?? 0u32))
+}
+
+test "portal available withdraws reserved preferred triggers" {
+    let reserved: Vec<(u16, u32)> = [(MOD_SUPER, keysym_from_name("t") ?? 0u32)]
+    let requested: Vec<PortalShortcut> = [
+        portal_request("kept", "Super+q"),
+        portal_request("withdrawn", "Super+t"),
+        portal_request("no-preferred", ""),
+    ]
+    let out = portal_available(requested, reserved)
+    assert out.len() == 2u64
+    assert out[0].id == "kept"
+    assert out[1].id == "no-preferred"
+}
+
+test "portal action table maps ids back to actions" {
+    let binds: Vec<Keybind> = [
+        portal_bind(MOD_SUPER, "t", named_action("toggle_bar")),
+        portal_bind(MOD_SUPER, "q", named_action_args("spawn", ["kitty"])),
+    ]
+    let table = shortcut_action_table(binds)
+    assert table.len() == 2u64
+    match activation_action(table.clone(), "spawn-kitty") {
+        .Some(action) => assert KeyAction.describe(action) == "spawn kitty",
+        .None => assert false,
+    }
+    assert activation_action(table, "missing") == Option<KeyAction>.None
+}
+
+test "portal actions build from the effective config tables" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    let actions = portal_actions_config(cfg)
+    assert !actions.is_empty()
+    for (id, description, chord) in actions.view_of() {
+        assert !id.clone().is_empty()
+        assert !description.clone().is_empty()
+        assert !chord.clone().is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session state machine
+// ---------------------------------------------------------------------------
+
+test "portal session opens, binds and closes" {
+    let state = PortalState.Closed
+    let (state, intents) = portal_step(state, .CreateRequested("tok"))
+    assert state == PortalState.Creating("tok")
+    assert intents == [PortalIntent.CreateSession("tok")]
+
+    // A late reply for another request is ignored.
+    let (state, intents) = portal_step(state, .SessionCreated("other", "/session/a"))
+    assert state == PortalState.Creating("tok")
+    assert intents.is_empty()
+
+    let (state, intents) = portal_step(state, .SessionCreated("tok", "/session/a"))
+    assert state == PortalState.Bound("/session/a", [])
+    assert intents == [PortalIntent.BindShortcuts("/session/a")]
+
+    let granted: Vec<PortalShortcut> = [portal_request("zoom", "Super+z")]
+    let (state, intents) = portal_step(state, .ShortcutsBound("/session/a", granted))
+    match state {
+        .Bound(handle, shortcuts) => {
+            assert handle == "/session/a"
+            assert shortcuts.len() == 1u64
+            assert shortcuts[0].id == "zoom"
+        }
+        _ => assert false,
+    }
+    assert intents.is_empty()
+
+    let (state, _) = portal_step(state, .SessionClosed("/session/a"))
+    assert state == PortalState.Closed
+}
+
+test "portal creation failure returns to closed" {
+    let (state, _) = portal_step(PortalState.Creating("tok"), .CreateFailed("tok"))
+    assert state == PortalState.Closed
+    // A failure for a different request does not reset the live one.
+    let (state, _) = portal_step(PortalState.Creating("tok"), .CreateFailed("other"))
+    assert state == PortalState.Creating("tok")
+}
+
+test "portal activation events become dispatch intents" {
+    let bound = PortalState.Bound("/session/a", [portal_request("zoom", "")])
+    let (state, intents) = portal_step(bound.clone(), .Activated("/session/a", "zoom", 42u64))
+    assert state == bound
+    assert intents == [PortalIntent.Activate("zoom", 42u64)]
+    let (state, intents) = portal_step(bound.clone(), .Deactivated("/session/a", "zoom", 43u64))
+    assert state == bound
+    assert intents == [PortalIntent.Deactivate("zoom", 43u64)]
+    // Events for another session are ignored.
+    let (_, intents) = portal_step(bound, .Activated("/session/b", "zoom", 44u64))
+    assert intents.is_empty()
+}
+
+test "portal config change rebinds and lists" {
+    let bound = PortalState.Bound("/session/a", [])
+    let (state, intents) = portal_step(bound, .ConfigChanged)
+    assert state == PortalState.Bound("/session/a", [])
+    assert intents == [PortalIntent.Rebind("/session/a"), PortalIntent.ListShortcuts("/session/a")]
+    // A closed session has nothing to rebind.
+    let (state, intents) = portal_step(PortalState.Closed, .ConfigChanged)
+    assert state == PortalState.Closed
+    assert intents.is_empty()
+}
+
+test "portal shortcuts changed replaces the granted list" {
+    let bound = PortalState.Bound("/session/a", [portal_request("old", "")])
+    let changed: Vec<PortalShortcut> = [portal_request("new", "Super+n")]
+    let (state, intents) = portal_step(bound, .ShortcutsChanged("/session/a", changed))
+    match state {
+        .Bound(handle, shortcuts) => {
+            assert handle == "/session/a"
+            assert shortcuts.len() == 1u64
+            assert shortcuts[0].id == "new"
+        }
+        _ => assert false,
+    }
+    assert intents.is_empty()
+}
+
+test "portal begin returns the create intent without owning the state" {
+    let intents = portal_begin(PortalState.Closed, "token")
+    assert intents == [PortalIntent.CreateSession("token")]
+    let intents2 = portal_begin(PortalState.Bound("/session/a", []), "token")
+    assert intents2.is_empty()
+}

@@ -1,0 +1,476 @@
+namespace instantwm
+
+// GlobalShortcuts portal client (org.freedesktop.portal.GlobalShortcuts).
+//
+// What the Rust original does, and what this file ports
+// -----------------------------------------------------
+// The Rust original is the *backend* side of the portal: it exports
+// org.freedesktop.impl.portal.desktop.instantwm (src/shortcuts/portal.rs) and
+// answers CreateSession/BindShortcuts/ListShortcuts from xdg-desktop-portal,
+// emits Activated/Deactivated and validates requested triggers against the
+// WM's own keybinds. There is no "portal keybind" marker in
+// src/config/keybind_config.rs: every configured chord (global and desktop
+// tables) is merely *reserved* by `Shortcuts::sync` so an application request
+// for the same chord is withdrawn; shortcut ids and descriptions always come
+// from the requesting application, and saved preferences live in
+// src/shortcuts/store.rs.
+//
+// This file models the client half a WM also needs (bind its own action table
+// with a real desktop portal) plus the shared policy pieces: stable shortcut
+// ids derived from an action, the chord text, the reserved-chord set and the
+// session state machine. Pure transitions run on the VM engine; the D-Bus
+// helpers need { DbusHost }.
+
+pub const PORTAL_SERVICE: str = "org.freedesktop.portal.Desktop"
+pub const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+pub const PORTAL_IFACE: str = "org.freedesktop.portal.GlobalShortcuts"
+pub const PORTAL_REQUEST_IFACE: str = "org.freedesktop.portal.Request"
+pub const PORTAL_SESSION_IFACE: str = "org.freedesktop.portal.Session"
+
+/// At most 64 shortcuts per BindShortcuts call (portal.rs parse_shortcuts).
+pub const PORTAL_MAX_SHORTCUTS: u64 = 64u64
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+/// One shortcut as the portal knows it: requested id/description/preferred
+/// trigger plus the trigger the desktop granted (empty when unbound).
+@derive(std.Eq, std.Show)
+pub struct PortalShortcut {
+    pub id: str,
+    pub description: str,
+    pub preferred: str,
+    pub trigger: str,
+}
+
+pub fn PortalShortcut.new(id: str, description: str, preferred: str) -> PortalShortcut {
+    PortalShortcut { id: id.clone(), description: description.clone(), preferred: preferred.clone(), trigger: "" }
+}
+
+/// The session state machine. `Creating` remembers the request handle so a
+/// late reply for an older request is ignored; `Bound` owns the session object
+/// path and the granted shortcuts.
+@derive(std.Eq, std.Show)
+pub enum PortalState {
+    Closed,
+    Creating(str),
+    Bound(str, Vec<PortalShortcut>),
+}
+
+/// Decoded portal events (from replies or signals).
+pub enum PortalEvent {
+    /// A caller asked for a session (the handle token was already chosen).
+    CreateRequested(str),
+    /// CreateSession reply: the Request handle and the new Session handle.
+    SessionCreated(str, str),
+    /// CreateSession failed or was cancelled.
+    CreateFailed(str),
+    /// BindShortcuts reply with the granted shortcuts.
+    ShortcutsBound(str, Vec<PortalShortcut>),
+    /// BindShortcuts failed; the session stays open with no shortcuts.
+    BindFailed(str),
+    /// Activated(session_handle, shortcut_id, timestamp, options).
+    Activated(str, str, u64),
+    /// Deactivated(session_handle, shortcut_id, timestamp, options).
+    Deactivated(str, str, u64),
+    /// ShortcutsChanged(session_handle, shortcuts).
+    ShortcutsChanged(str, Vec<PortalShortcut>),
+    /// The session object was closed (portal or desktop side).
+    SessionClosed(str),
+    /// The WM's binding table changed.
+    ConfigChanged,
+}
+
+/// What the runtime should do next.
+@derive(std.Eq, std.Show)
+pub enum PortalIntent {
+    None,
+    CreateSession(str),
+    BindShortcuts(str),
+    Rebind(str),
+    ListShortcuts(str),
+    Activate(str, u64),
+    Deactivate(str, u64),
+}
+
+/// One pure transition. Returns the next state plus the calls to make.
+pub fn portal_step(state: PortalState, ev: PortalEvent) -> (PortalState, Vec<PortalIntent>) {
+    let intents: Vec<PortalIntent> = []
+    match state.clone() {
+        .Closed => match ev {
+            .CreateRequested(request) => {
+                intents.push(.CreateSession(request.clone()))
+                return (PortalState.Creating(request.clone()), intents)
+            }
+            _ => {}
+        },
+        .Creating(request) => match ev {
+            .SessionCreated(r, handle) => {
+                if r == request {
+                    intents.push(.BindShortcuts(handle.clone()))
+                    return (PortalState.Bound(handle.clone(), []), intents)
+                }
+            }
+            .CreateFailed(r) => {
+                if r == request { return (PortalState.Closed, intents) }
+            }
+            _ => {}
+        },
+        .Bound(handle, _) => match ev {
+            .ShortcutsBound(h, shortcuts) => {
+                if h == handle { return (PortalState.Bound(handle, shortcuts.clone()), intents) }
+            }
+            .BindFailed(h) => {
+                if h == handle { return (PortalState.Bound(handle.clone(), []), intents) }
+            }
+            .Activated(h, id, timestamp) => {
+                if h == handle { intents.push(.Activate(id.clone(), timestamp)) }
+            }
+            .Deactivated(h, id, timestamp) => {
+                if h == handle { intents.push(.Deactivate(id.clone(), timestamp)) }
+            }
+            .ShortcutsChanged(h, shortcuts) => {
+                if h == handle { return (PortalState.Bound(handle, shortcuts.clone()), intents) }
+            }
+            .SessionClosed(h) => {
+                if h == handle { return (PortalState.Closed, intents) }
+            }
+            .ConfigChanged => {
+                intents.push(.Rebind(handle.clone()))
+                intents.push(.ListShortcuts(handle.clone()))
+            }
+            _ => {}
+        },
+    }
+    (state.clone(), intents)
+}
+
+/// Bind a session: send the actions, then wait for the portal's reply.
+pub fn portal_begin(state: PortalState, request: str) -> Vec<PortalIntent> {
+    match portal_step(state, .CreateRequested(request.clone())) {
+        (_, intents) => intents,
+    }
+}
+
+/// Apply an Activated event to the action table. Ids are stable (see
+/// portal_shortcut_id), so a rebind does not change which action fires.
+pub fn activation_action(table: Vec<(str, KeyAction)>, id: str) -> Option<KeyAction> {
+    for (key, action) in table.view_of() {
+        if key.clone() == id { return Option<KeyAction>.Some(action.clone()) }
+    }
+    Option<KeyAction>.None
+}
+
+// ---------------------------------------------------------------------------
+// Binding table -> portal shortcut list
+// ---------------------------------------------------------------------------
+
+/// Key label for a portal trigger: the config reverse lookup, with named
+/// keys capitalized ("Return", not "return") as the Rust Trigger::text
+/// renders them. Single printable characters stay as they are.
+pub fn portal_key_label(keysym: u32) -> str {
+    let label = keysym_label(keysym)
+    if label.len() <= 1u64 { return label }
+    let first = label.byte(0u64)
+    if first < 97u8 || first > 122u8 { return label }
+    let out: str = ""
+    std.text.push_byte(mut out, first - 32u8)
+    std.text.push(mut out, label[1..])
+    out
+}
+
+/// XDG-style chord text: display modifier names plus the key label,
+/// e.g. "Super+Shift+t" (Rust Trigger::text uses LOGO/CTRL/... uppercase).
+pub fn chord_text(mods: u16, keysym: u32) -> str {
+    let parts = mod_display_names(mods)
+    let base = std.text.join(parts, "+")
+    if base.is_empty() { portal_key_label(keysym) } else { "${base}+${portal_key_label(keysym)}" }
+}
+
+/// Stable, portal-safe shortcut id derived from the action's describe string
+/// (`spawn kitty` -> `spawn-kitty`). Lowercase ASCII alphanumerics, runs of
+/// anything else collapsed to one dash, no leading/trailing dash.
+pub fn portal_shortcut_id(action: KeyAction) -> str {
+    let desc = KeyAction.describe(action.clone()).lower()
+    let out: str = ""
+    let pending = false
+    let i: u64 = 0
+    while i < desc.len() {
+        let b = desc.byte(i)
+        let keep = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if keep {
+            if pending && !out.is_empty() { std.text.push(mut out, "-") }
+            std.text.push_byte(mut out, b)
+            pending = false
+        } else {
+            pending = true
+        }
+        i += 1u64
+    }
+    if out.is_empty() { "action" } else { out }
+}
+
+/// The shortcut table offered to the portal: one entry per distinct action
+/// id, in binding order. Mirrors the app-supplied list of the Rust backend
+/// (ids/descriptions from the action table).
+pub fn portal_actions(binds: Vec<Keybind>) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for bind in binds.view_of() {
+        if bind.action == KeyAction.None { continue }
+        let id = portal_shortcut_id(bind.action.clone())
+        let exists = false
+        for (known, _, _) in out.view_of() { if known.clone() == id { exists = true } }
+        if exists { continue }
+        out.push((id, KeyAction.describe(bind.action.clone()), chord_text(bind.mods, bind.keysym)))
+    }
+    out
+}
+
+/// Both configured tables, global first (the order ipc_keybinds reports).
+pub fn portal_actions_config(cfg: EffectiveConfig) -> Vec<(str, str, str)> {
+    let all: Vec<Keybind> = []
+    for b in cfg.global_keybinds.view_of() { all.push(b.clone()) }
+    for b in cfg.desktop_keybinds.view_of() { all.push(b.clone()) }
+    portal_actions(all)
+}
+
+/// Chords the WM itself claims: every configured binding, global and
+/// desktop. An application shortcut on one of these is withdrawn
+/// (Rust Shortcuts::sync builds the same set, numlock-cleaned).
+pub fn portal_reserved(binds: Vec<Keybind>) -> Vec<(u16, u32)> {
+    let out: Vec<(u16, u32)> = []
+    for bind in binds.view_of() {
+        let chord = (bind.mods, bind.keysym)
+        if !out.contains(chord.clone()) { out.push(chord) }
+    }
+    out
+}
+
+/// Filter a requested shortcut list down to chords the WM has not claimed
+/// (the Rust backend withdraws a trigger that another binding owns).
+pub fn portal_available(
+    requested: Vec<PortalShortcut>, reserved: Vec<(u16, u32)>,
+) -> Vec<PortalShortcut> {
+    let reserved_text: Vec<str> = []
+    for (mods, keysym) in reserved.view_of() {
+        reserved_text.push(chord_text(mods.clone(), keysym.clone()))
+    }
+    let out: Vec<PortalShortcut> = []
+    for sc in requested.view_of() {
+        if sc.preferred.is_empty() || !reserved_text.contains(sc.preferred.clone()) {
+            out.push(sc.clone())
+        }
+    }
+    out
+}
+
+/// Action lookup table for portal activations: stable id -> action.
+pub fn shortcut_action_table(binds: Vec<Keybind>) -> Vec<(str, KeyAction)> {
+    let out: Vec<(str, KeyAction)> = []
+    for bind in binds.view_of() {
+        if bind.action == KeyAction.None { continue }
+        let id = portal_shortcut_id(bind.action.clone())
+        let exists = false
+        for (known, _) in out.view_of() { if known.clone() == id { exists = true } }
+        if !exists { out.push((id, bind.action.clone())) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// D-Bus encoding helpers
+// ---------------------------------------------------------------------------
+
+/// Subscribe to the portal signals this client reacts to: shortcut
+/// activations, shortcut changes, and Response on request objects.
+pub fn portal_add_matches(conn: u64) -> bool needs { DbusHost } {
+    let ok = true
+    if DbusHost.add_match(conn, signal_match_rule(PORTAL_IFACE, "Activated")) != 1 { ok = false }
+    if DbusHost.add_match(conn, signal_match_rule(PORTAL_IFACE, "Deactivated")) != 1 { ok = false }
+    if DbusHost.add_match(conn, signal_match_rule(PORTAL_IFACE, "ShortcutsChanged")) != 1 { ok = false }
+    if DbusHost.add_match(conn, signal_match_rule(PORTAL_REQUEST_IFACE, "Response")) != 1 { ok = false }
+    ok
+}
+
+/// Session handle of a CreateSession reply `(o handle)`.
+pub fn portal_session_handle(reply: u64) -> str needs { DbusHost } {
+    let it = DbusHost.iter_new(reply)
+    if it == 0u64 { return "" }
+    let handle = if DbusHost.iter_type(it) == DBUS_TYPE_OBJECT_PATH.to_i32() {
+        iter_object_path(it)
+    } else {
+        ""
+    }
+    DbusHost.iter_free(it)
+    handle
+}
+
+/// Decode one `a(sa{sv})` shortcut array element iterator.
+pub fn read_shortcut_array(array_it: u64) -> Vec<PortalShortcut> needs { DbusHost } {
+    let out: Vec<PortalShortcut> = []
+    let stop = false
+    while !stop {
+        if DbusHost.iter_type(array_it) == DBUS_TYPE_INVALID { break }
+        let st = DbusHost.iter_recurse(array_it)
+        if st != 0u64 {
+            let id = iter_string(st)
+            let sc = PortalShortcut.new(id, "", "")
+            if DbusHost.iter_next(st) != 0 {
+                let dict = DbusHost.iter_recurse(st)
+                if dict != 0u64 {
+                    for (key, value) in read_dict_sv(dict).view_of() {
+                        match key.clone() {
+                            "description" => sc.description = DbusValue.text(value.clone()),
+                            "preferred_trigger" => sc.preferred = DbusValue.text(value.clone()),
+                            "trigger_description" => sc.trigger = DbusValue.text(value.clone()),
+                            _ => {}
+                        }
+                    }
+                    DbusHost.iter_free(dict)
+                }
+            }
+            out.push(sc)
+            DbusHost.iter_free(st)
+        }
+        if DbusHost.iter_next(array_it) == 0 { stop = true }
+    }
+    out
+}
+
+/// Decode the body of an Activated/Deactivated signal:
+/// (o session_handle, s shortcut_id, t timestamp, a{sv} options).
+pub struct PortalActivation {
+    pub session: str,
+    pub id: str,
+    pub timestamp: u64,
+    pub pressed: bool,
+}
+
+pub fn portal_activation(msg: u64, pressed: bool) -> Option<PortalActivation> needs { DbusHost } {
+    if DbusHost.message_type(msg) != DBUS_MESSAGE_SIGNAL { return Option<PortalActivation>.None }
+    if message_text_field(msg, DBUS_FIELD_INTERFACE) != PORTAL_IFACE { return Option<PortalActivation>.None }
+    let member = message_text_field(msg, DBUS_FIELD_MEMBER)
+    if pressed && member != "Activated" { return Option<PortalActivation>.None }
+    if !pressed && member != "Deactivated" { return Option<PortalActivation>.None }
+    let it = DbusHost.iter_new(msg)
+    if it == 0u64 { return Option<PortalActivation>.None }
+    let session = if DbusHost.iter_type(it) == DBUS_TYPE_OBJECT_PATH.to_i32() {
+        iter_object_path(it)
+    } else {
+        ""
+    }
+    let id = if DbusHost.iter_next(it) != 0 { iter_string(it) } else { "" }
+    let timestamp = if DbusHost.iter_next(it) != 0 { iter_u64(it) } else { 0u64 }
+    DbusHost.iter_free(it)
+    Option<PortalActivation>.Some(PortalActivation { session, id, timestamp, pressed })
+}
+
+// ---------------------------------------------------------------------------
+// D-Bus calls
+// ---------------------------------------------------------------------------
+
+/// CreateSession with handle_token/session_handle_token. Returns the owned
+/// Request reply message (decode the handle with portal_session_handle after
+/// the Request's Response signal).
+pub fn portal_create_session(conn: u64, token: str) -> Option<u64> needs { DbusHost } {
+    let msg = build_method_call(PORTAL_SERVICE, PORTAL_PATH, PORTAL_IFACE, "CreateSession", [])
+    if msg == 0u64 { return Option<u64>.None }
+    let it = DbusHost.append_new(msg)
+    if it == 0u64 { DbusHost.message_unref(msg); return Option<u64>.None }
+    let opts = DbusHost.append_container(it, DBUS_TYPE_ARRAY, "{sv}")
+    let _ = append_dict_sv(opts, "handle_token", .Str(token.clone()))
+    let _ = append_dict_sv(opts, "session_handle_token", .Str(token.clone()))
+    let _ = DbusHost.append_close(it, opts)
+    DbusHost.iter_free(it)
+    let reply = DbusHost.call_block(conn, msg, 3000i32)
+    if reply == 0u64 { Option<u64>.None } else { Option<u64>.Some(reply) }
+}
+
+/// Append one `a(sa{sv})` shortcut array to `it`.
+fn append_shortcut_array(it: u64, shortcuts: Vec<PortalShortcut>) -> bool needs { DbusHost } {
+    let arr = DbusHost.append_container(it, DBUS_TYPE_ARRAY, "(sa{sv})")
+    if arr == 0u64 { return false }
+    for sc in shortcuts.view_of() {
+        let st = DbusHost.append_container(arr, DBUS_TYPE_STRUCT, "")
+        let _ = DbusHost.append_basic(st, DBUS_TYPE_STRING, sc.id.clone(), 0i64)
+        let dict = DbusHost.append_container(st, DBUS_TYPE_ARRAY, "{sv}")
+        let _ = append_dict_sv(dict, "description", .Str(sc.description.clone()))
+        if !sc.preferred.is_empty() {
+            let _ = append_dict_sv(dict, "preferred_trigger", .Str(sc.preferred.clone()))
+        }
+        let _ = DbusHost.append_close(st, dict)
+        let _ = DbusHost.append_close(arr, st)
+    }
+    DbusHost.append_close(it, arr) == 1
+}
+
+/// BindShortcuts(session, shortcuts, parent_window, options).
+pub fn portal_bind_shortcuts(
+    conn: u64, session: str, shortcuts: Vec<PortalShortcut>, token: str,
+) -> Option<u64> needs { DbusHost } {
+    if session.is_empty() || shortcuts.len() > PORTAL_MAX_SHORTCUTS { return Option<u64>.None }
+    let msg = build_method_call(PORTAL_SERVICE, PORTAL_PATH, PORTAL_IFACE, "BindShortcuts", [])
+    if msg == 0u64 { return Option<u64>.None }
+    let it = DbusHost.append_new(msg)
+    if it == 0u64 { DbusHost.message_unref(msg); return Option<u64>.None }
+    let _ = DbusHost.append_basic(it, DBUS_TYPE_OBJECT_PATH, session, 0i64)
+    let _ = append_shortcut_array(it, shortcuts)
+    let _ = DbusHost.append_basic(it, DBUS_TYPE_STRING, "", 0i64)
+    let opts = DbusHost.append_container(it, DBUS_TYPE_ARRAY, "{sv}")
+    let _ = append_dict_sv(opts, "handle_token", .Str(token.clone()))
+    let _ = DbusHost.append_close(it, opts)
+    DbusHost.iter_free(it)
+    let reply = DbusHost.call_block(conn, msg, 3000i32)
+    if reply == 0u64 { Option<u64>.None } else { Option<u64>.Some(reply) }
+}
+
+/// RebindShortcuts(session, shortcuts, options) after a config change.
+pub fn portal_rebind(
+    conn: u64, session: str, shortcuts: Vec<PortalShortcut>,
+) -> bool needs { DbusHost } {
+    if session.is_empty() || shortcuts.len() > PORTAL_MAX_SHORTCUTS { return false }
+    let msg = build_method_call(PORTAL_SERVICE, PORTAL_PATH, PORTAL_IFACE, "RebindShortcuts", [])
+    if msg == 0u64 { return false }
+    let it = DbusHost.append_new(msg)
+    if it == 0u64 { DbusHost.message_unref(msg); return false }
+    let _ = DbusHost.append_basic(it, DBUS_TYPE_OBJECT_PATH, session, 0i64)
+    let _ = append_shortcut_array(it, shortcuts)
+    let opts = DbusHost.append_container(it, DBUS_TYPE_ARRAY, "{sv}")
+    let _ = DbusHost.append_close(it, opts)
+    DbusHost.iter_free(it)
+    let reply = DbusHost.call_block(conn, msg, 3000i32)
+    if reply == 0u64 { false } else { DbusHost.message_unref(reply); true }
+}
+
+/// ListShortcuts(session) -> granted shortcut list.
+pub fn portal_list_shortcuts(conn: u64, session: str) -> Vec<PortalShortcut> needs { DbusHost } {
+    if session.is_empty() { return [] }
+    let args: Vec<DbusValue> = [.ObjectPath(session.clone())]
+    match call_method(conn, PORTAL_SERVICE, PORTAL_PATH, PORTAL_IFACE, "ListShortcuts", args, 3000i32) {
+        .Some(reply) => {
+            let out: Vec<PortalShortcut> = []
+            let it = DbusHost.iter_new(reply)
+            if it != 0u64 {
+                let arr = DbusHost.iter_recurse(it)
+                if arr != 0u64 {
+                    out = read_shortcut_array(arr)
+                    DbusHost.iter_free(arr)
+                }
+                DbusHost.iter_free(it)
+            }
+            DbusHost.message_unref(reply)
+            out
+        }
+        .None => [],
+    }
+}
+
+/// Close the portal session object.
+pub fn portal_close_session(conn: u64, session: str) -> bool needs { DbusHost } {
+    if session.is_empty() { return false }
+    let msg = build_method_call(PORTAL_SERVICE, session, PORTAL_SESSION_IFACE, "Close", [])
+    if msg == 0u64 { return false }
+    let reply = DbusHost.call_block(conn, msg, 2000i32)
+    if reply == 0u64 { false } else { DbusHost.message_unref(reply); true }
+}

@@ -1,0 +1,237 @@
+namespace instantwm
+
+// Tests for dbus.blood: pure value/text helpers run on the VM engine; the
+// round-trip test needs the real libdbus shim and a session bus, so it spawns
+// its own dbus-daemon and runs only natively (under `blood test --release
+// --engine native`).
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+test "dbus argb32 big-endian pixels become rgba" {
+    let argb: Vec<u8> = [255u8, 10u8, 20u8, 30u8, 128u8, 1u8, 2u8, 3u8]
+    let rgba = argb32_be_to_rgba(argb)
+    assert rgba == [10u8, 20u8, 30u8, 255u8, 1u8, 2u8, 3u8, 128u8]
+    // A trailing partial pixel is dropped, not read past the end.
+    let odd: Vec<u8> = [1u8, 2u8, 3u8]
+    assert argb32_be_to_rgba(odd).is_empty()
+    assert argb32_be_to_rgba([]).is_empty()
+}
+
+test "dbus field and type names are total" {
+    assert message_field_name(DBUS_FIELD_SENDER) == "sender"
+    assert message_field_name(DBUS_FIELD_PATH) == "path"
+    assert message_field_name(DBUS_FIELD_INTERFACE) == "interface"
+    assert message_field_name(DBUS_FIELD_MEMBER) == "member"
+    assert message_field_name(DBUS_FIELD_DESTINATION) == "destination"
+    assert message_field_name(DBUS_FIELD_ERROR_NAME) == "error-name"
+    assert message_field_name(99u32) == "unknown"
+    assert message_type_name(DBUS_MESSAGE_METHOD_CALL) == "method-call"
+    assert message_type_name(DBUS_MESSAGE_METHOD_RETURN) == "method-return"
+    assert message_type_name(DBUS_MESSAGE_ERROR) == "error"
+    assert message_type_name(DBUS_MESSAGE_SIGNAL) == "signal"
+    assert message_type_name(DBUS_MESSAGE_INVALID) == "invalid"
+}
+
+test "dbus match rules quote the interface and member" {
+    assert signal_match_rule("org.kde.StatusNotifierWatcher", "StatusNotifierItemRegistered")
+        == "type='signal',interface='org.kde.StatusNotifierWatcher',member='StatusNotifierItemRegistered'"
+    assert sender_match_rule("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged")
+        == "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'"
+}
+
+test "dbus bus address is trimmed" {
+    assert trim_bus_address("unix:path=/tmp/bus\n") == "unix:path=/tmp/bus"
+    assert trim_bus_address("  unix:abstract=x  ") == "unix:abstract=x"
+    assert trim_bus_address("") == ""
+}
+
+test "dbus name ownership answers" {
+    assert name_owned(DBUS_REQUEST_NAME_PRIMARY_OWNER)
+    assert name_owned(DBUS_REQUEST_NAME_ALREADY_OWNER)
+    assert !name_owned(DBUS_REQUEST_NAME_IN_QUEUE)
+    assert !name_owned(DBUS_REQUEST_NAME_EXISTS)
+    assert !name_owned(-1i32)
+}
+
+test "dbus decoded values keep their wire type" {
+    let s = DbusValue.Str("hello")
+    assert s.signature() == "s"
+    assert s.text() == "hello"
+    assert s.number() == 0i64
+    assert DbusValue.ObjectPath("/a/b").signature() == "o"
+    assert DbusValue.ObjectPath("/a/b").text() == "/a/b"
+    assert DbusValue.Signature("a{sv}").signature() == "g"
+    assert DbusValue.I32(-7i32).signature() == "i"
+    assert DbusValue.I32(-7i32).number() == -7i64
+    assert DbusValue.U32(7u32).number() == 7i64
+    assert DbusValue.Bool(true).number() == 1i64
+    assert DbusValue.Bool(false).number() == 0i64
+    assert DbusValue.Byte(200u8).number() == 200i64
+    assert DbusValue.Bytes([1u8, 2u8]).signature() == "ay"
+    assert DbusValue.Bytes([1u8, 2u8]).text() == ""
+}
+
+test "dbus name owner changed detects a lost name" {
+    let lost = NameOwnerChanged { name: ":1.5", old_owner: ":1.5", new_owner: "" }
+    assert NameOwnerChanged.is_name_lost(lost)
+    let acquired = NameOwnerChanged { name: ":1.5", old_owner: "", new_owner: ":1.5" }
+    assert !NameOwnerChanged.is_name_lost(acquired)
+    let replaced = NameOwnerChanged { name: ":1.5", old_owner: ":1.5", new_owner: ":1.9" }
+    assert !NameOwnerChanged.is_name_lost(replaced)
+}
+
+// ---------------------------------------------------------------------------
+// Native round trip (private bus)
+// ---------------------------------------------------------------------------
+
+/// Build the body of a PropertiesChanged signal and decode it back through
+/// the real iterator path (no bus required).
+test "dbus decodes properties changed and name owner changed" {
+    provide { DbusHost } {
+        let msg = build_signal("/org/example", PROPERTIES_IFACE, "PropertiesChanged", [])
+        assert msg != 0u64
+        let root = DbusHost.append_new(msg)
+        let _ = DbusHost.append_basic(root, DBUS_TYPE_STRING, "org.example.Iface", 0i64)
+        let changed = DbusHost.append_container(root, DBUS_TYPE_ARRAY, "{sv}")
+        let _ = append_dict_sv(changed, "Count", .U32(3u32))
+        let _ = append_dict_sv(changed, "Name", .Str("x"))
+        let _ = DbusHost.append_close(root, changed)
+        let invalidated = DbusHost.append_container(root, DBUS_TYPE_ARRAY, "s")
+        let _ = DbusHost.append_basic(invalidated, DBUS_TYPE_STRING, "Old", 0i64)
+        let _ = DbusHost.append_close(root, invalidated)
+        DbusHost.iter_free(root)
+
+        match properties_changed(msg) {
+            .Some(pc) => {
+                assert pc.interface == "org.example.Iface"
+                assert pc.changed.len() == 2u64
+                assert pc.changed[0].0 == "Count"
+                assert pc.changed[0].1.number() == 3i64
+                assert pc.changed[1].0 == "Name"
+                assert pc.changed[1].1.text() == "x"
+                assert pc.invalidated == ["Old"]
+            }
+            .None => assert false,
+        }
+        DbusHost.message_unref(msg)
+
+        let nmsg = build_signal("/org/freedesktop/DBus", DBUS_IFACE, "NameOwnerChanged", [])
+        assert nmsg != 0u64
+        let nroot = DbusHost.append_new(nmsg)
+        let _ = DbusHost.append_basic(nroot, DBUS_TYPE_STRING, ":1.5", 0i64)
+        let _ = DbusHost.append_basic(nroot, DBUS_TYPE_STRING, ":1.5", 0i64)
+        let _ = DbusHost.append_basic(nroot, DBUS_TYPE_STRING, "", 0i64)
+        DbusHost.iter_free(nroot)
+        match name_owner_changed(nmsg) {
+            .Some(ev) => {
+                assert ev.name == ":1.5"
+                assert NameOwnerChanged.is_name_lost(ev)
+            }
+            .None => assert false,
+        }
+        DbusHost.message_unref(nmsg)
+
+        // A non-signal message is not a PropertiesChanged.
+        let call = build_method_call("org.x", "/x", "org.x.I", "M", [])
+        assert properties_changed(call) == Option<PropertiesChanged>.None
+        DbusHost.message_unref(call)
+
+        assert DbusHost.live_messages() == 0u32
+        assert DbusHost.live_iters() == 0u32
+    }
+}
+
+/// PID of the bus daemon serving `conn`, or 0.
+fn bus_daemon_pid(conn: u64) -> u64 needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str("org.freedesktop.DBus")]
+    let values = call_method_values(
+        conn, DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "GetConnectionUnixProcessID",
+        args, 2000i32, 2u64,
+    )
+    match values.get_cloned(0u64) {
+        .Some(.U32(pid)) => pid.to_u64(),
+        _ => 0u64,
+    }
+}
+
+/// Drop every queued call/signal, the way the runtime drains its queue once
+/// per tick. Each popped message is owned and must be unref'd.
+fn drain_calls(conn: u64) needs { DbusHost } {
+    loop {
+        let msg = DbusHost.next_call(conn)
+        if msg == 0u64 { break }
+        DbusHost.message_unref(msg)
+    }
+}
+
+test "dbus native roundtrip over a private bus" {
+    provide { DbusHost, std.sys.Host } {
+        let cmd = std.sys.command("dbus-daemon")
+        std.sys.arg(mut cmd, "--session")
+        std.sys.arg(mut cmd, "--print-address")
+        std.sys.arg(mut cmd, "--fork")
+        std.sys.arg(mut cmd, "--nopidfile")
+        let out = try { std.sys.Process.run(cmd)? } catch {
+            std.sys.IoError { .. } => return,
+            std.sys.Nonzero { .. } => return,
+        }
+        let address = trim_bus_address(out.stdout.clone())
+        if address.is_empty() { return }
+
+        let server = DbusHost.open_at(address)
+        if server == 0u64 { return }
+        defer { DbusHost.close(server) }
+        let daemon_pid = bus_daemon_pid(server)
+        defer {
+            if daemon_pid > 0u64 {
+                let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+            }
+        }
+        let name = "org.instantwm.DbusTest"
+        let requested = DbusHost.request_name(server, name, DBUS_NAME_FLAG_DO_NOT_QUEUE)
+        assert name_owned(requested)
+        assert DbusHost.dispatch(server, 0i32) >= 0i32
+
+        let client = DbusHost.open_at(address)
+        if client == 0u64 { return }
+        defer { DbusHost.close(client) }
+
+        assert DbusHost.register_object(server, "/test", server, DbusHost.method_hook()) == 1
+        defer { let _ = DbusHost.unregister_object(server, "/test") }
+
+        let args: Vec<DbusValue> = [.Str("hello dbus")]
+        let msg = build_method_call(name, "/test", "org.instantwm.Test", "Echo", args)
+        assert msg != 0u64
+        let pending = DbusHost.send(client, msg)
+        assert pending != 0u64
+        defer { DbusHost.pending_unref(pending) }
+
+        let reply: u64 = 0
+        let rounds: u64 = 0
+        while rounds < 1000u64 && reply == 0u64 {
+            let _ = DbusHost.dispatch(server, 5i32)
+            let _ = DbusHost.dispatch(client, 0i32)
+            reply = DbusHost.pending_pop(pending)
+            rounds += 1u64
+        }
+        assert reply != 0u64
+        let values = read_values(reply, 8u64)
+        DbusHost.message_unref(reply)
+        assert values.len() == 1u64
+        match values[0] {
+            .Str(s) => assert s == "hello dbus",
+            _ => assert false,
+        }
+
+        // Everything this test owned has been released once the queued bus
+        // signals (NameAcquired, ...) are drained like the runtime does.
+        drain_calls(server)
+        drain_calls(client)
+        assert DbusHost.queue_len(server) == 0u32
+        assert DbusHost.queue_len(client) == 0u32
+        assert DbusHost.live_iters() == 0u32
+        assert DbusHost.live_messages() == 0u32
+    }
+}

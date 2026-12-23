@@ -1,0 +1,654 @@
+namespace instantwm
+
+// D-Bus host layer: flat Blood declarations over the libdbus-1 shim in
+// dbus_host.c.
+//
+// Design notes
+// - DbusHost is not shareable: the C side keeps process-global bookkeeping
+//   (like the X11 host) because the WM is single-threaded.
+// - Every C pointer is an opaque u64 handle: connection, message, pending call
+//   and iterator. Owned messages must be unref'd; iterators must be freed or
+//   closed. The C side counts both so tests can assert zero leaks.
+// - Strings cross as [u8] (the C side NUL-terminates its own copies); output
+//   text goes into caller buffers, and the returned length is always the full
+//   source length so a truncated read is detectable.
+// - Method calls that a registered object callback does not answer are queued
+//   in C (bounded) and drained with next_call; the runtime handles them with
+//   its own state.
+
+// ---------------------------------------------------------------------------
+// Wire constants (mirror DBusMessageType / DBusMessageField / DBusType in
+// dbus_host.c and libdbus)
+// ---------------------------------------------------------------------------
+
+/// Message types, equal to libdbus DBUS_MESSAGE_TYPE_*.
+pub const DBUS_MESSAGE_INVALID: u32 = 0
+pub const DBUS_MESSAGE_METHOD_CALL: u32 = 1
+pub const DBUS_MESSAGE_METHOD_RETURN: u32 = 2
+pub const DBUS_MESSAGE_ERROR: u32 = 3
+pub const DBUS_MESSAGE_SIGNAL: u32 = 4
+
+/// Header fields read by DbusHost.message_field.
+pub const DBUS_FIELD_SENDER: u32 = 0
+pub const DBUS_FIELD_PATH: u32 = 1
+pub const DBUS_FIELD_INTERFACE: u32 = 2
+pub const DBUS_FIELD_MEMBER: u32 = 3
+pub const DBUS_FIELD_DESTINATION: u32 = 4
+pub const DBUS_FIELD_ERROR_NAME: u32 = 5
+
+/// Basic type codes, equal to the ASCII DBUS_TYPE_* values.
+pub const DBUS_TYPE_INVALID: i32 = 0
+pub const DBUS_TYPE_BYTE: u32 = 121     // 'y'
+pub const DBUS_TYPE_BOOLEAN: u32 = 98   // 'b'
+pub const DBUS_TYPE_INT32: u32 = 105    // 'i'
+pub const DBUS_TYPE_UINT32: u32 = 117   // 'u'
+pub const DBUS_TYPE_INT64: u32 = 120    // 'x'
+pub const DBUS_TYPE_UINT64: u32 = 116   // 't'
+pub const DBUS_TYPE_DOUBLE: u32 = 100   // 'd'
+pub const DBUS_TYPE_STRING: u32 = 115   // 's'
+pub const DBUS_TYPE_OBJECT_PATH: u32 = 111 // 'o'
+pub const DBUS_TYPE_SIGNATURE: u32 = 103   // 'g'
+pub const DBUS_TYPE_ARRAY: u32 = 97       // 'a'
+pub const DBUS_TYPE_VARIANT: u32 = 118    // 'v'
+pub const DBUS_TYPE_STRUCT: u32 = 114     // 'r'
+pub const DBUS_TYPE_DICT_ENTRY: u32 = 101 // 'e'
+
+/// Name request results (DBusRequestNameReply).
+pub const DBUS_REQUEST_NAME_PRIMARY_OWNER: i32 = 1
+pub const DBUS_REQUEST_NAME_IN_QUEUE: i32 = 2
+pub const DBUS_REQUEST_NAME_EXISTS: i32 = 3
+pub const DBUS_REQUEST_NAME_ALREADY_OWNER: i32 = 4
+
+/// Request-name flags (DBusNameFlag).
+pub const DBUS_NAME_FLAG_ALLOW_REPLACEMENT: u32 = 1
+pub const DBUS_NAME_FLAG_REPLACE_EXISTING: u32 = 2
+pub const DBUS_NAME_FLAG_DO_NOT_QUEUE: u32 = 4
+
+// ---------------------------------------------------------------------------
+// Decoded values
+// ---------------------------------------------------------------------------
+
+/// One decoded D-Bus basic value (or byte array). Strings are separate from
+/// object paths and signatures so callers keep the wire type.
+@derive(std.Eq, std.Show)
+pub enum DbusValue {
+    Str(str),
+    ObjectPath(str),
+    Signature(str),
+    I32(i32),
+    U32(u32),
+    Bool(bool),
+    Byte(u8),
+    Bytes(Vec<u8>),
+}
+
+/// The signature letter a value was decoded from.
+pub fn DbusValue.signature(v: DbusValue) -> str {
+    match v {
+        .Str(_) => "s",
+        .ObjectPath(_) => "o",
+        .Signature(_) => "g",
+        .I32(_) => "i",
+        .U32(_) => "u",
+        .Bool(_) => "b",
+        .Byte(_) => "y",
+        .Bytes(_) => "ay",
+    }
+}
+
+/// Text of a string-like value; "" for anything else.
+pub fn DbusValue.text(v: DbusValue) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .ObjectPath(s) => s.clone(),
+        .Signature(s) => s.clone(),
+        _ => "",
+    }
+}
+
+/// Numeric payload of a scalar value; 0 for anything else.
+pub fn DbusValue.number(v: DbusValue) -> i64 {
+    match v {
+        .I32(n) => n.to_i64(),
+        .U32(n) => n.to_u64().to_i64(),
+        .Bool(b) => if b { 1i64 } else { 0i64 },
+        .Byte(n) => n.to_u64().to_i64(),
+        _ => 0i64,
+    }
+}
+
+/// Human name of a header field (debugging and tests).
+pub fn message_field_name(field: u32) -> str {
+    match field {
+        DBUS_FIELD_SENDER => "sender",
+        DBUS_FIELD_PATH => "path",
+        DBUS_FIELD_INTERFACE => "interface",
+        DBUS_FIELD_MEMBER => "member",
+        DBUS_FIELD_DESTINATION => "destination",
+        DBUS_FIELD_ERROR_NAME => "error-name",
+        _ => "unknown",
+    }
+}
+
+/// Human name of a message type.
+pub fn message_type_name(kind: u32) -> str {
+    match kind {
+        DBUS_MESSAGE_METHOD_CALL => "method-call",
+        DBUS_MESSAGE_METHOD_RETURN => "method-return",
+        DBUS_MESSAGE_ERROR => "error",
+        DBUS_MESSAGE_SIGNAL => "signal",
+        _ => "invalid",
+    }
+}
+
+/// A signal match rule for AddMatch.
+pub fn signal_match_rule(iface: str, member: str) -> str {
+    "type='signal',interface='${iface}',member='${member}'"
+}
+
+/// A signal match rule restricted to one sender name.
+pub fn sender_match_rule(sender: str, iface: str, member: str) -> str {
+    "type='signal',sender='${sender}',interface='${iface}',member='${member}'"
+}
+
+/// Subscribe to org.freedesktop.DBus.Properties.PropertiesChanged.
+pub fn add_properties_changed_match(conn: u64) -> bool needs { DbusHost } {
+    DbusHost.add_match(conn, signal_match_rule(PROPERTIES_IFACE, "PropertiesChanged")) == 1
+}
+
+/// Trim whitespace/newlines off a bus address read from a daemon's stdout.
+pub fn trim_bus_address(raw: str) -> str {
+    raw.trim()
+}
+
+/// Whether a request-name reply means this connection owns the name.
+pub fn name_owned(reply: i32) -> bool {
+    reply == DBUS_REQUEST_NAME_PRIMARY_OWNER || reply == DBUS_REQUEST_NAME_ALREADY_OWNER
+}
+
+/// Convert a StatusNotifierItem ARGB32 big-endian pixmap into straight RGBA8.
+/// SNI sends each pixel as A,R,G,B (network byte order); our paint lists want
+/// R,G,B,A. Incomplete trailing pixels are dropped.
+pub fn argb32_be_to_rgba(argb: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pixels = argb.len() / 4u64
+    let i: u64 = 0
+    while i < pixels {
+        let at = i * 4u64
+        out.push(argb[at + 1u64])
+        out.push(argb[at + 2u64])
+        out.push(argb[at + 3u64])
+        out.push(argb[at])
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The extern service (C shim: dbus_host.c)
+// ---------------------------------------------------------------------------
+
+pub extern service DbusHost {
+    // Connection lifecycle.
+    fn open() -> u64 = "wmdbus_open"
+    fn open_at(address: [u8]) -> u64 = "wmdbus_open_at"
+    fn close(handle: u64) = "wmdbus_close"
+    fn fd(handle: u64) -> i32 = "wmdbus_fd"
+    fn flush(handle: u64) -> i32 = "wmdbus_flush"
+    fn dispatch(handle: u64, timeout_ms: i32) -> i32 = "wmdbus_dispatch"
+
+    // Bus names and subscriptions.
+    fn request_name(handle: u64, name: [u8], flags: u32) -> i32 = "wmdbus_request_name"
+    fn release_name(handle: u64, name: [u8]) -> i32 = "wmdbus_release_name"
+    fn unique_name(handle: u64, mut out: [u8]) -> u32 = "wmdbus_unique_name"
+    fn add_match(handle: u64, rule: [u8]) -> i32 = "wmdbus_add_match"
+    fn remove_match(handle: u64, rule: [u8]) -> i32 = "wmdbus_remove_match"
+
+    // Object registration: `ctx` is handed back to the callback, `cb` is a
+    // Blood @c_fn taking (ctx, borrowed message) and answering 1 when it
+    // replied. Unanswered calls go to the bounded queue.
+    fn register_object(
+        handle: u64, path: [u8], ctx: u64, cb: std.ffi.CFn<fn(u64, u64) -> i32>,
+    ) -> i32 = "wmdbus_register_object"
+    fn unregister_object(handle: u64, path: [u8]) -> i32 = "wmdbus_unregister_object"
+    fn next_call(handle: u64) -> u64 = "wmdbus_next_call"
+    fn queue_len(handle: u64) -> u32 = "wmdbus_queue_len"
+
+    // Messages. Constructor handles are owned; send/call consume them.
+    fn new_method_call(dest: [u8], path: [u8], iface: [u8], method: [u8]) -> u64 = "wmdbus_new_method_call"
+    fn new_signal(path: [u8], iface: [u8], name: [u8]) -> u64 = "wmdbus_new_signal"
+    fn new_method_return(call: u64) -> u64 = "wmdbus_new_method_return"
+    fn new_error(call: u64, name: [u8], text: [u8]) -> u64 = "wmdbus_new_error"
+    fn message_unref(msg: u64) = "wmdbus_message_unref"
+    fn message_type(msg: u64) -> u32 = "wmdbus_message_type"
+    fn message_serial(msg: u64) -> u32 = "wmdbus_message_serial"
+    fn message_field(msg: u64, field: u32, mut out: [u8]) -> u32 = "wmdbus_message_field"
+    fn message_error_text(msg: u64, mut out: [u8]) -> u32 = "wmdbus_message_error_text"
+    fn send(handle: u64, msg: u64) -> u64 = "wmdbus_send"
+    fn send_no_reply(handle: u64, msg: u64) -> i32 = "wmdbus_send_no_reply"
+    fn call_block(handle: u64, msg: u64, timeout_ms: i32) -> u64 = "wmdbus_call_block"
+    fn pending_pop(pending: u64) -> u64 = "wmdbus_pending_pop"
+    fn pending_unref(pending: u64) = "wmdbus_pending_unref"
+
+    // Read iterators.
+    fn iter_new(msg: u64) -> u64 = "wmdbus_iter_new"
+    fn iter_type(it: u64) -> i32 = "wmdbus_iter_type"
+    fn iter_next(it: u64) -> i32 = "wmdbus_iter_next"
+    fn iter_recurse(it: u64) -> u64 = "wmdbus_iter_recurse"
+    fn iter_array_len(it: u64) -> u32 = "wmdbus_iter_array_len"
+    fn iter_get_basic(it: u64, kind: u32, mut out: [u8], mut num: i64) -> u32 = "wmdbus_iter_get_basic"
+    fn iter_get_bytes(it: u64, mut out: [u8]) -> u32 = "wmdbus_iter_get_bytes"
+    fn iter_free(it: u64) = "wmdbus_iter_free"
+
+    // Append iterators.
+    fn append_new(msg: u64) -> u64 = "wmdbus_append_new"
+    fn append_basic(it: u64, kind: u32, data: [u8], num: i64) -> i32 = "wmdbus_append_basic"
+    fn append_bytes(it: u64, data: [u8]) -> i32 = "wmdbus_append_bytes"
+    fn append_container(it: u64, kind: u32, sig: [u8]) -> u64 = "wmdbus_append_container"
+    fn append_close(parent: u64, child: u64) -> i32 = "wmdbus_append_close"
+
+    // Leak counters.
+    fn live_messages() -> u32 = "wmdbus_live_messages"
+    fn live_iters() -> u32 = "wmdbus_live_iters"
+
+    // The address of the Blood method hook below, for register_object.
+    @c_symbol("wmdbus_on_method")
+    fn method_hook() -> std.ffi.CFn<fn(u64, u64) -> i32>
+}
+
+// ---------------------------------------------------------------------------
+// The method-call callback (C dispatches registered objects into this)
+// ---------------------------------------------------------------------------
+
+/// Method hook installed on registered objects. `ctx` is the value passed to
+/// DbusHost.register_object (the SNI runtime passes its connection handle).
+/// Answers Ping and the test-friendly Echo(str) itself; anything else returns
+/// 0 so the C side queues it for the runtime, which owns the real state.
+@c_fn("wmdbus_on_method")
+pub fn dbus_on_method(ctx: u64, msg: u64) -> i32 needs { DbusHost } {
+    let iface = message_text_field(msg, DBUS_FIELD_INTERFACE)
+    let member = message_text_field(msg, DBUS_FIELD_MEMBER)
+    if iface == "org.freedesktop.DBus.Peer" && member == "Ping" {
+        let reply = DbusHost.new_method_return(msg)
+        if reply != 0u64 { let _ = DbusHost.send_no_reply(ctx, reply) }
+        return 1i32
+    }
+    if member == "Echo" {
+        let it = DbusHost.iter_new(msg)
+        if it == 0u64 { return 0i32 }
+        if DbusHost.iter_type(it) != DBUS_TYPE_STRING.to_i32() {
+            DbusHost.iter_free(it)
+            return 0i32
+        }
+        let text = iter_string(it)
+        DbusHost.iter_free(it)
+        let reply = DbusHost.new_method_return(msg)
+        if reply == 0u64 { return 1i32 }
+        let out = DbusHost.append_new(reply)
+        let _ = DbusHost.append_basic(out, DBUS_TYPE_STRING, text, 0i64)
+        DbusHost.iter_free(out)
+        let _ = DbusHost.send_no_reply(ctx, reply)
+        return 1i32
+    }
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Text fields
+// ---------------------------------------------------------------------------
+
+/// Read a header field as text ("" when absent).
+pub fn message_text_field(msg: u64, field: u32) -> str needs { DbusHost } {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n = DbusHost.message_field(msg, field, mut buf)
+    std.text.from_utf8_lossy(buf[0..n.to_u64()])
+}
+
+pub fn message_error_text(msg: u64) -> str needs { DbusHost } {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n = DbusHost.message_error_text(msg, mut buf)
+    std.text.from_utf8_lossy(buf[0..n.to_u64()])
+}
+
+// ---------------------------------------------------------------------------
+// Reading iterators
+// ---------------------------------------------------------------------------
+
+fn iter_text(it: u64, kind: u32) -> str needs { DbusHost } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let num: i64 = 0
+    let n = DbusHost.iter_get_basic(it, kind, mut buf, mut num)
+    std.text.from_utf8_lossy(buf[0..n.to_u64()])
+}
+
+pub fn iter_string(it: u64) -> str needs { DbusHost } { iter_text(it, DBUS_TYPE_STRING) }
+
+pub fn iter_object_path(it: u64) -> str needs { DbusHost } { iter_text(it, DBUS_TYPE_OBJECT_PATH) }
+
+pub fn iter_signature(it: u64) -> str needs { DbusHost } { iter_text(it, DBUS_TYPE_SIGNATURE) }
+
+fn iter_number(it: u64, kind: u32) -> i64 needs { DbusHost } {
+    let scratch: [u8; 1] = [0u8; 1]
+    let num: i64 = 0
+    let ok = DbusHost.iter_get_basic(it, kind, mut scratch, mut num)
+    if ok == 0u32 { 0i64 } else { num }
+}
+
+pub fn iter_i32(it: u64) -> i32 needs { DbusHost } { iter_number(it, DBUS_TYPE_INT32).to_i32() }
+
+pub fn iter_u32(it: u64) -> u32 needs { DbusHost } { iter_number(it, DBUS_TYPE_UINT32).to_u32() }
+
+pub fn iter_u64(it: u64) -> u64 needs { DbusHost } { iter_number(it, DBUS_TYPE_UINT64).to_u64() }
+
+pub fn iter_bool(it: u64) -> bool needs { DbusHost } { iter_number(it, DBUS_TYPE_BOOLEAN) != 0i64 }
+
+pub fn iter_byte(it: u64) -> u8 needs { DbusHost } { iter_number(it, DBUS_TYPE_BYTE).to_u8() }
+
+/// Read the byte array at `it` into a fresh Vec (two passes: length, then data).
+pub fn iter_bytes(it: u64) -> Vec<u8> needs { DbusHost } {
+    let probe: [u8; 1] = [0u8; 1]
+    let len = DbusHost.iter_get_bytes(it, mut probe)
+    if len == 0u32 { return [] }
+    let buf: Vec<u8> = []
+    std.Vec.resize_u8(mut buf, len.to_u64(), 0u8)
+    let view = std.Vec.view_of_mut(mut buf)
+    let _ = DbusHost.iter_get_bytes(it, mut view)
+    buf
+}
+
+/// Decode the current element of `it` into a value. Containers other than
+/// byte arrays and variants are left to dedicated decoders.
+pub fn read_value(it: u64) -> Option<DbusValue> needs { DbusHost } {
+    let kind = DbusHost.iter_type(it).to_u32()
+    match kind {
+        DBUS_TYPE_STRING => Option<DbusValue>.Some(.Str(iter_string(it))),
+        DBUS_TYPE_OBJECT_PATH => Option<DbusValue>.Some(.ObjectPath(iter_object_path(it))),
+        DBUS_TYPE_SIGNATURE => Option<DbusValue>.Some(.Signature(iter_signature(it))),
+        DBUS_TYPE_INT32 => Option<DbusValue>.Some(.I32(iter_i32(it))),
+        DBUS_TYPE_UINT32 => Option<DbusValue>.Some(.U32(iter_u32(it))),
+        DBUS_TYPE_BOOLEAN => Option<DbusValue>.Some(.Bool(iter_bool(it))),
+        DBUS_TYPE_BYTE => Option<DbusValue>.Some(.Byte(iter_byte(it))),
+        DBUS_TYPE_ARRAY => {
+            let child = DbusHost.iter_recurse(it)
+            if child == 0u64 { return Option<DbusValue>.None }
+            let elem = DbusHost.iter_type(child).to_u32()
+            DbusHost.iter_free(child)
+            if elem == DBUS_TYPE_BYTE {
+                Option<DbusValue>.Some(.Bytes(iter_bytes(it)))
+            } else {
+                Option<DbusValue>.None
+            }
+        }
+        DBUS_TYPE_VARIANT => {
+            let child = DbusHost.iter_recurse(it)
+            if child == 0u64 { return Option<DbusValue>.None }
+            let value = read_value(child)
+            DbusHost.iter_free(child)
+            value
+        }
+        _ => Option<DbusValue>.None,
+    }
+}
+
+/// Decode every argument of a message, up to `max` values (containers other
+/// than byte arrays and variants are skipped).
+pub fn read_values(msg: u64, max: u64) -> Vec<DbusValue> needs { DbusHost } {
+    let out: Vec<DbusValue> = []
+    let it = DbusHost.iter_new(msg)
+    if it == 0u64 { return out }
+    let stop = false
+    while !stop && out.len() < max {
+        match read_value(it) {
+            .Some(v) => out.push(v),
+            .None => {}
+        }
+        if DbusHost.iter_next(it) == 0 { stop = true }
+    }
+    DbusHost.iter_free(it)
+    out
+}
+
+/// Decode an `a{sv}` dictionary whose dict-entry iterator is `it`.
+pub fn read_dict_sv(it: u64) -> Vec<(str, DbusValue)> needs { DbusHost } {
+    let out: Vec<(str, DbusValue)> = []
+    let stop = false
+    while !stop {
+        if DbusHost.iter_type(it) == DBUS_TYPE_INVALID { break }
+        let entry = DbusHost.iter_recurse(it)
+        if entry != 0u64 {
+            let key = iter_string(entry)
+            let _ = DbusHost.iter_next(entry)
+            match read_value(entry) {
+                .Some(v) => out.push((key, v)),
+                .None => {}
+            }
+            DbusHost.iter_free(entry)
+        }
+        if DbusHost.iter_next(it) == 0 { stop = true }
+    }
+    out
+}
+
+/// Decode a `as` string array whose element iterator is `it`.
+pub fn read_string_array(it: u64) -> Vec<str> needs { DbusHost } {
+    let out: Vec<str> = []
+    let stop = false
+    while !stop {
+        if DbusHost.iter_type(it) == DBUS_TYPE_INVALID { break }
+        out.push(iter_string(it))
+        if DbusHost.iter_next(it) == 0 { stop = true }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Appending iterators
+// ---------------------------------------------------------------------------
+
+/// Append one value at `it`.
+pub fn append_value(it: u64, v: DbusValue) -> bool needs { DbusHost } {
+    match v {
+        .Str(s) => DbusHost.append_basic(it, DBUS_TYPE_STRING, s, 0i64) == 1,
+        .ObjectPath(s) => DbusHost.append_basic(it, DBUS_TYPE_OBJECT_PATH, s, 0i64) == 1,
+        .Signature(s) => DbusHost.append_basic(it, DBUS_TYPE_SIGNATURE, s, 0i64) == 1,
+        .I32(n) => DbusHost.append_basic(it, DBUS_TYPE_INT32, "", n.to_i64()) == 1,
+        .U32(n) => DbusHost.append_basic(it, DBUS_TYPE_UINT32, "", n.to_u64().to_i64()) == 1,
+        .Bool(b) => DbusHost.append_basic(it, DBUS_TYPE_BOOLEAN, "", if b { 1i64 } else { 0i64 }) == 1,
+        .Byte(n) => DbusHost.append_basic(it, DBUS_TYPE_BYTE, "", n.to_u64().to_i64()) == 1,
+        .Bytes(bytes) => DbusHost.append_bytes(it, bytes.view_of()) == 1,
+    }
+}
+
+/// Append one `(key, value)` entry of an `a{sv}` dictionary at `it`.
+pub fn append_dict_sv(it: u64, key: str, v: DbusValue) -> bool needs { DbusHost } {
+    // libdbus derives a dict entry's contained signature from its array.
+    let entry = DbusHost.append_container(it, DBUS_TYPE_DICT_ENTRY, "")
+    if entry == 0u64 { return false }
+    let _ = DbusHost.append_basic(entry, DBUS_TYPE_STRING, key, 0i64)
+    let variant = DbusHost.append_container(entry, DBUS_TYPE_VARIANT, DbusValue.signature(v.clone()))
+    if variant == 0u64 {
+        let _ = DbusHost.append_close(it, entry)
+        return false
+    }
+    let _ = append_value(variant, v)
+    let _ = DbusHost.append_close(entry, variant)
+    DbusHost.append_close(it, entry) == 1
+}
+
+// ---------------------------------------------------------------------------
+// Message builders and calls
+// ---------------------------------------------------------------------------
+
+/// Build an owned method-call message with `args` appended (0 on failure).
+pub fn build_method_call(
+    dest: str, path: str, iface: str, method: str, args: Vec<DbusValue>,
+) -> u64 needs { DbusHost } {
+    let msg = DbusHost.new_method_call(dest, path, iface, method)
+    if msg == 0u64 { return 0u64 }
+    if args.is_empty() { return msg }
+    let it = DbusHost.append_new(msg)
+    if it == 0u64 {
+        DbusHost.message_unref(msg)
+        return 0u64
+    }
+    for a in args.view_of() { let _ = append_value(it, a.clone()) }
+    DbusHost.iter_free(it)
+    msg
+}
+
+/// Build an owned signal message with `args` appended (0 on failure).
+pub fn build_signal(path: str, iface: str, name: str, args: Vec<DbusValue>) -> u64 needs { DbusHost } {
+    let msg = DbusHost.new_signal(path, iface, name)
+    if msg == 0u64 { return 0u64 }
+    if args.is_empty() { return msg }
+    let it = DbusHost.append_new(msg)
+    if it == 0u64 {
+        DbusHost.message_unref(msg)
+        return 0u64
+    }
+    for a in args.view_of() { let _ = append_value(it, a.clone()) }
+    DbusHost.iter_free(it)
+    msg
+}
+
+/// Synchronous method call. Returns the owned reply message.
+pub fn call_method(
+    conn: u64, dest: str, path: str, iface: str, method: str,
+    args: Vec<DbusValue>, timeout_ms: i32,
+) -> Option<u64> needs { DbusHost } {
+    let msg = build_method_call(dest, path, iface, method, args)
+    if msg == 0u64 { return Option<u64>.None }
+    let reply = DbusHost.call_block(conn, msg, timeout_ms)
+    if reply == 0u64 { Option<u64>.None } else { Option<u64>.Some(reply) }
+}
+
+/// Synchronous method call, decoding the reply arguments.
+pub fn call_method_values(
+    conn: u64, dest: str, path: str, iface: str, method: str,
+    args: Vec<DbusValue>, timeout_ms: i32, max: u64,
+) -> Vec<DbusValue> needs { DbusHost } {
+    match call_method(conn, dest, path, iface, method, args, timeout_ms) {
+        .Some(reply) => {
+            let values = read_values(reply, max)
+            DbusHost.message_unref(reply)
+            values
+        }
+        .None => [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------------
+
+pub const PROPERTIES_IFACE: str = "org.freedesktop.DBus.Properties"
+pub const DBUS_SERVICE: str = "org.freedesktop.DBus"
+pub const DBUS_PATH: str = "/org/freedesktop/DBus"
+pub const DBUS_IFACE: str = "org.freedesktop.DBus"
+
+/// One property value fetched with Properties.Get (variant decoded).
+pub fn get_property(
+    conn: u64, service: str, path: str, iface: str, prop: str,
+) -> Option<DbusValue> needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str(iface.clone()), .Str(prop.clone())]
+    match call_method(conn, service, path, PROPERTIES_IFACE, "Get", args, 2000i32) {
+        .Some(reply) => {
+            let it = DbusHost.iter_new(reply)
+            let value = if it == 0u64 { Option<DbusValue>.None } else { read_value(it) }
+            if it != 0u64 { DbusHost.iter_free(it) }
+            DbusHost.message_unref(reply)
+            value
+        }
+        .None => Option<DbusValue>.None,
+    }
+}
+
+/// Every property of an interface: the `a{sv}` from Properties.GetAll.
+pub fn get_all_properties(
+    conn: u64, service: str, path: str, iface: str,
+) -> Vec<(str, DbusValue)> needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str(iface.clone())]
+    match call_method(conn, service, path, PROPERTIES_IFACE, "GetAll", args, 2000i32) {
+        .Some(reply) => {
+            let it = DbusHost.iter_new(reply)
+            if it == 0u64 {
+                DbusHost.message_unref(reply)
+                return []
+            }
+            let child = DbusHost.iter_recurse(it)
+            let out = if child == 0u64 { [] } else { read_dict_sv(child) }
+            if child != 0u64 { DbusHost.iter_free(child) }
+            DbusHost.iter_free(it)
+            DbusHost.message_unref(reply)
+            out
+        }
+        .None => [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standard signals
+// ---------------------------------------------------------------------------
+
+/// Decoded org.freedesktop.DBus.Properties.PropertiesChanged.
+@derive(std.Eq, std.Show)
+pub struct PropertiesChanged {
+    pub interface: str,
+    pub changed: Vec<(str, DbusValue)>,
+    pub invalidated: Vec<str>,
+}
+
+/// Decode a PropertiesChanged signal (None for any other message).
+pub fn properties_changed(msg: u64) -> Option<PropertiesChanged> needs { DbusHost } {
+    if DbusHost.message_type(msg) != DBUS_MESSAGE_SIGNAL { return Option<PropertiesChanged>.None }
+    if message_text_field(msg, DBUS_FIELD_INTERFACE) != PROPERTIES_IFACE {
+        return Option<PropertiesChanged>.None
+    }
+    let it = DbusHost.iter_new(msg)
+    if it == 0u64 { return Option<PropertiesChanged>.None }
+    let iface = iter_string(it)
+    let changed: Vec<(str, DbusValue)> = []
+    let invalidated: Vec<str> = []
+    if DbusHost.iter_next(it) != 0 {
+        let child = DbusHost.iter_recurse(it)
+        if child != 0u64 {
+            changed = read_dict_sv(child)
+            DbusHost.iter_free(child)
+        }
+        if DbusHost.iter_next(it) != 0 {
+            let child2 = DbusHost.iter_recurse(it)
+            if child2 != 0u64 {
+                invalidated = read_string_array(child2)
+                DbusHost.iter_free(child2)
+            }
+        }
+    }
+    DbusHost.iter_free(it)
+    Option<PropertiesChanged>.Some(PropertiesChanged { interface: iface, changed, invalidated })
+}
+
+/// Decoded org.freedesktop.DBus.NameOwnerChanged.
+@derive(std.Eq, std.Show)
+pub struct NameOwnerChanged {
+    pub name: str,
+    pub old_owner: str,
+    pub new_owner: str,
+}
+
+/// A name lost its last owner (old non-empty, new empty).
+pub fn NameOwnerChanged.is_name_lost(e: NameOwnerChanged) -> bool {
+    !e.old_owner.is_empty() && e.new_owner.is_empty()
+}
+
+pub fn name_owner_changed(msg: u64) -> Option<NameOwnerChanged> needs { DbusHost } {
+    if DbusHost.message_type(msg) != DBUS_MESSAGE_SIGNAL { return Option<NameOwnerChanged>.None }
+    if message_text_field(msg, DBUS_FIELD_INTERFACE) != DBUS_IFACE { return Option<NameOwnerChanged>.None }
+    if message_text_field(msg, DBUS_FIELD_MEMBER) != "NameOwnerChanged" { return Option<NameOwnerChanged>.None }
+    let it = DbusHost.iter_new(msg)
+    if it == 0u64 { return Option<NameOwnerChanged>.None }
+    let name = iter_string(it)
+    let old_owner = if DbusHost.iter_next(it) != 0 { iter_string(it) } else { "" }
+    let new_owner = if DbusHost.iter_next(it) != 0 { iter_string(it) } else { "" }
+    DbusHost.iter_free(it)
+    Option<NameOwnerChanged>.Some(NameOwnerChanged { name, old_owner, new_owner })
+}

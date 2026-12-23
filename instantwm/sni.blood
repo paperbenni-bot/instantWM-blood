@@ -1,0 +1,654 @@
+namespace instantwm
+
+// StatusNotifierItem host (KDE/freedesktop tray protocol): the model, pure
+// layout/icon/parse helpers, and the D-Bus calls a runtime makes.
+//
+// Ported from Rust src/systray/status_notifier/ (watcher.rs, discovery.rs,
+// icon.rs, menu.rs, worker.rs) and src/systray/mod.rs. The Rust original can
+// also *embed* the watcher when none runs; here the host side is modelled and
+// the watcher registration is a runtime decision.
+//
+// Pure helpers run on the VM engine. The D-Bus helpers need { DbusHost } and
+// are exercised natively against a locally built message (no bus required).
+
+pub const WATCHER_SERVICE: str = "org.kde.StatusNotifierWatcher"
+pub const WATCHER_PATH: str = "/StatusNotifierWatcher"
+pub const WATCHER_IFACE: str = "org.kde.StatusNotifierWatcher"
+pub const ITEM_IFACE: str = "org.kde.StatusNotifierItem"
+pub const DBUSMENU_IFACE: str = "com.canonical.dbusmenu"
+
+/// Pixel bounds the Rust icon resolver enforces (icon.rs MAX_ICON_PIXELS).
+pub const MAX_ICON_PIXELS: u64 = 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+/// One tray item. `icon_pixmap` entries are (width, height, ARGB32
+/// big-endian bytes) exactly as the item serialized them.
+pub struct StatusNotifierItem {
+    pub service: str,
+    pub path: str,
+    pub id: str,
+    pub title: str,
+    pub status: str,
+    pub icon_name: str,
+    pub icon_pixmap: Vec<(i32, i32, Vec<u8>)>,
+    pub menu_path: str,
+    pub tooltip: str,
+}
+
+pub fn StatusNotifierItem.empty(service: str, path: str) -> StatusNotifierItem {
+    StatusNotifierItem {
+        service: service.clone(),
+        path: path.clone(),
+        id: "",
+        title: "",
+        status: "",
+        icon_name: "",
+        icon_pixmap: [],
+        menu_path: "",
+        tooltip: "",
+    }
+}
+
+/// Identity of an item: the canonical `service/path` pair.
+pub fn StatusNotifierItem.key(item: StatusNotifierItem) -> str {
+    "${item.service}${item.path}"
+}
+
+/// Whether the item wants attention (Status == "NeedsAttention").
+pub fn StatusNotifierItem.needs_attention(item: StatusNotifierItem) -> bool {
+    item.status == "NeedsAttention"
+}
+
+/// The best icon this item offers: the largest valid pixmap, already RGBA.
+pub fn StatusNotifierItem.icon_rgba(item: StatusNotifierItem) -> Option<(i32, i32, Vec<u8>)> {
+    match select_largest_pixmap(item.icon_pixmap.clone()) {
+        .Some((w, h, bytes)) => {
+            let rgba = sni_icon_to_rgba(bytes, w, h)
+            if rgba.is_empty() { Option<(i32, i32, Vec<u8>)>.None }
+            else { Option<(i32, i32, Vec<u8>)>.Some((w, h, rgba)) }
+        }
+        .None => Option<(i32, i32, Vec<u8>)>.None,
+    }
+}
+
+/// Insert or replace an item, keeping discovery order for new ones.
+pub fn sni_upsert(items: Vec<StatusNotifierItem>, item: StatusNotifierItem) -> Vec<StatusNotifierItem> {
+    let key = StatusNotifierItem.key(item.clone())
+    let out: Vec<StatusNotifierItem> = []
+    let replaced = false
+    for existing in items.view_of() {
+        if StatusNotifierItem.key(existing.clone()) == key {
+            out.push(item.clone())
+            replaced = true
+        } else {
+            out.push(existing.clone())
+        }
+    }
+    if !replaced { out.push(item.clone()) }
+    out
+}
+
+/// Remove every item of a service (a bus name lost its owner) or one path.
+pub fn sni_remove(items: Vec<StatusNotifierItem>, service: str, path: str) -> Vec<StatusNotifierItem> {
+    let out: Vec<StatusNotifierItem> = []
+    for item in items.view_of() {
+        let same_service = item.service == service
+        let same_item = if path.is_empty() { same_service } else {
+            same_service && item.path == path
+        }
+        if !same_item { out.push(item.clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Item ids (Rust discovery.rs parse_sni_id)
+// ---------------------------------------------------------------------------
+
+/// Split a watcher-registered id into (service, object path). `name` means
+/// `name` + /StatusNotifierItem; `name/path` keeps the path as written;
+/// `/path` alone is invalid because the service is unknown.
+pub fn parse_sni_id(id: str) -> Option<(str, str)> {
+    let found = try { Option<u64>.Some(id.find("/")?) } catch { std.NotFound { .. } => Option<u64>.None }
+    match found {
+        .Some(at) => {
+            let service = id[0..at].clone()
+            let rest = id[at..].clone()
+            if service.is_empty() || rest == "/" { return Option<(str, str)>.None }
+            Option<(str, str)>.Some((service, rest))
+        }
+        .None => {
+            if id.is_empty() { Option<(str, str)>.None }
+            else { Option<(str, str)>.Some((id.clone(), "/StatusNotifierItem")) }
+        }
+    }
+}
+
+/// Whether an id is hosted by a bus name.
+pub fn sni_id_matches_service(id: str, service: str) -> bool {
+    match parse_sni_id(id) {
+        .Some((svc, _)) => svc == service,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Icon pixmaps (Rust icon.rs select_largest_valid_pixmap / dbus_icon_bytes_to_rgba)
+// ---------------------------------------------------------------------------
+
+/// Largest valid pixmap by area. Invalid means non-positive size, more than
+/// MAX_ICON_PIXELS pixels, or fewer than 4 bytes per pixel.
+pub fn select_largest_pixmap(pixmaps: Vec<(i32, i32, Vec<u8>)>) -> Option<(i32, i32, Vec<u8>)> {
+    let best: Option<(i32, i32, Vec<u8>)> = Option<(i32, i32, Vec<u8>)>.None
+    let best_area: i64 = -1i64
+    for (w, h, bytes) in pixmaps.view_of() {
+        if w.clone() <= 0i32 || h.clone() <= 0i32 { continue }
+        let pixels = w.clone().to_u64() * h.clone().to_u64()
+        if pixels > MAX_ICON_PIXELS { continue }
+        let need = pixels * 4u64
+        if bytes.len() < need { continue }
+        let area = w.clone().to_i64() * h.clone().to_i64()
+        if area > best_area {
+            best_area = area
+            best = Option<(i32, i32, Vec<u8>)>.Some((w.clone(), h.clone(), bytes.clone()))
+        }
+    }
+    best
+}
+
+/// ARGB32 big-endian -> straight RGBA8 for a w*h pixmap. Empty on invalid
+/// dimensions or a short buffer.
+pub fn sni_icon_to_rgba(argb_be: Vec<u8>, w: i32, h: i32) -> Vec<u8> {
+    if w <= 0i32 || h <= 0i32 { return [] }
+    let pixels = w.to_u64() * h.to_u64()
+    if pixels > MAX_ICON_PIXELS { return [] }
+    if argb_be.len() < pixels * 4u64 { return [] }
+    argb32_be_to_rgba(argb_be)
+}
+
+// ---------------------------------------------------------------------------
+// Item layout (bar cells; Rust systray::layout_xembed_icons reuse)
+// ---------------------------------------------------------------------------
+
+/// One tray cell: item index, x offset from the tray origin, and input width.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct SniCell {
+    pub index: u64,
+    pub x: i32,
+    pub w: i32,
+}
+
+/// How wide an item's icon wants to be: the fitted largest pixmap, or a
+/// square bar-height cell when the item has no usable pixmap (theme icons).
+pub fn sni_icon_width(item: StatusNotifierItem, bar_h: i32) -> i32 {
+    match select_largest_pixmap(item.icon_pixmap.clone()) {
+        .Some((w, h, _)) => fit_icon_size(Size { w, h }, bar_h, false).w,
+        .None => bar_h,
+    }
+}
+
+/// Contiguous tray cells for the item row.
+pub fn sni_layout(items: Vec<StatusNotifierItem>, bar_h: i32) -> Vec<SniCell> {
+    let padding = tray_visual_padding(bar_h, 2i32)
+    let cells: Vec<SniCell> = []
+    let cursor: i32 = 0
+    let index: u64 = 0
+    for item in items.view_of() {
+        let icon_w = sni_icon_width(item.clone(), bar_h)
+        let w = tray_cell_width(icon_w, bar_h, padding)
+        cells.push(SniCell { index, x: cursor, w })
+        cursor += w
+        index += 1u64
+    }
+    cells
+}
+
+pub fn sni_layout_width(cells: Vec<SniCell>) -> i32 {
+    let width: i32 = 0
+    for cell in cells.view_of() { width = cell.x + cell.w }
+    width
+}
+
+/// The item index whose cell contains `x`, if any (bar hit testing).
+pub fn sni_at_x(cells: Vec<SniCell>, x: i32) -> Option<u64> {
+    for cell in cells.view_of() {
+        if x >= cell.x && x < cell.x + cell.w { return Option<u64>.Some(cell.index) }
+    }
+    Option<u64>.None
+}
+
+// ---------------------------------------------------------------------------
+// Property parsing
+// ---------------------------------------------------------------------------
+
+/// One property of a StatusNotifierItem, in the shape tests can build by hand.
+/// The live path decodes the same fields from a{sv} with `apply_item_property`.
+pub enum ItemProperty {
+    Text(str),
+    Pixmaps(Vec<(i32, i32, Vec<u8>)>),
+}
+
+/// Build an item from a fake property map (watcher items expose Id, Title,
+/// Status, IconName, IconPixmap, Menu, ToolTip).
+pub fn parse_item_properties(
+    service: str, path: str, props: Vec<(str, ItemProperty)>,
+) -> StatusNotifierItem {
+    let item = StatusNotifierItem.empty(service, path)
+    for (key, value) in props.view_of() {
+        match value.clone() {
+            .Text(text) => {
+                match key.clone() {
+                    "Id" => item.id = text.clone(),
+                    "Title" => item.title = text.clone(),
+                    "Status" => item.status = text.clone(),
+                    "IconName" => item.icon_name = text.clone(),
+                    "Menu" => item.menu_path = text.clone(),
+                    "ToolTip" => item.tooltip = text.clone(),
+                    _ => {}
+                }
+            }
+            .Pixmaps(pixmaps) => {
+                if key.clone() == "IconPixmap" { item.icon_pixmap = pixmaps }
+            }
+        }
+    }
+    item
+}
+
+// ---------------------------------------------------------------------------
+// Live property decode (needs DbusHost; no bus required to test)
+// ---------------------------------------------------------------------------
+
+/// Decode one variant value of a StatusNotifierItem property into `item`.
+pub fn apply_item_property(mut item: StatusNotifierItem, key: str, value_it: u64) needs { DbusHost } {
+    let kind = DbusHost.iter_type(value_it).to_u32()
+    if kind == DBUS_TYPE_STRING || kind == DBUS_TYPE_OBJECT_PATH {
+        let text = if kind == DBUS_TYPE_STRING { iter_string(value_it) } else { iter_object_path(value_it) }
+        match key {
+            "Id" => item.id = text,
+            "Title" => item.title = text,
+            "Status" => item.status = text,
+            "IconName" => item.icon_name = text,
+            "Menu" => item.menu_path = text,
+            _ => {}
+        }
+    } else if kind == DBUS_TYPE_ARRAY && key == "IconPixmap" {
+        let array = DbusHost.iter_recurse(value_it)
+        if array != 0u64 {
+            item.icon_pixmap = decode_pixmap_array(array)
+            DbusHost.iter_free(array)
+        }
+    } else if kind == DBUS_TYPE_STRUCT && key == "ToolTip" {
+        // (s a(iiay) s s): the first string is the tooltip title.
+        let st = DbusHost.iter_recurse(value_it)
+        if st != 0u64 {
+            if DbusHost.iter_type(st) == DBUS_TYPE_STRING.to_i32() {
+                item.tooltip = iter_string(st)
+            }
+            DbusHost.iter_free(st)
+        }
+    }
+}
+
+/// Walk an `a(iiay)` array element iterator into (w, h, bytes) entries.
+pub fn decode_pixmap_array(array_it: u64) -> Vec<(i32, i32, Vec<u8>)> needs { DbusHost } {
+    let out: Vec<(i32, i32, Vec<u8>)> = []
+    let stop = false
+    while !stop {
+        if DbusHost.iter_type(array_it) == DBUS_TYPE_INVALID { break }
+        let st = DbusHost.iter_recurse(array_it)
+        if st != 0u64 {
+            let w = iter_i32(st)
+            let _ = DbusHost.iter_next(st)
+            let h = iter_i32(st)
+            let _ = DbusHost.iter_next(st)
+            let bytes = iter_bytes(st)
+            out.push((w, h, move bytes))
+            DbusHost.iter_free(st)
+        }
+        if DbusHost.iter_next(array_it) == 0 { stop = true }
+    }
+    out
+}
+
+/// Decode a `a{sv}` dict-entry iterator into item fields.
+pub fn decode_item_props(
+    move item: StatusNotifierItem, dict_it: u64,
+) -> StatusNotifierItem needs { DbusHost } {
+    let stop = false
+    while !stop {
+        if DbusHost.iter_type(dict_it) == DBUS_TYPE_INVALID { break }
+        let entry = DbusHost.iter_recurse(dict_it)
+        if entry != 0u64 {
+            let key = iter_string(entry)
+            let _ = DbusHost.iter_next(entry)
+            let variant = DbusHost.iter_recurse(entry)
+            if variant != 0u64 {
+                // iter_recurse lands on the variant payload itself.
+                apply_item_property(mut item, key, variant)
+                DbusHost.iter_free(variant)
+            }
+            DbusHost.iter_free(entry)
+        }
+        if DbusHost.iter_next(dict_it) == 0 { stop = true }
+    }
+    item
+}
+
+/// Fetch every property of one item with Properties.GetAll.
+pub fn fetch_item(conn: u64, service: str, path: str) -> Option<StatusNotifierItem> needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str(ITEM_IFACE)]
+    let reply = call_method(
+        conn, service, path, PROPERTIES_IFACE, "GetAll", args, 2000i32,
+    )
+    match reply {
+        .Some(msg) => {
+            let item = StatusNotifierItem.empty(service, path)
+            let it = DbusHost.iter_new(msg)
+            let decoded = if it == 0u64 {
+                item
+            } else {
+                let dict = DbusHost.iter_recurse(it)
+                let result = if dict == 0u64 { item } else {
+                    let value = decode_item_props(move item, dict)
+                    DbusHost.iter_free(dict)
+                    value
+                }
+                DbusHost.iter_free(it)
+                result
+            }
+            DbusHost.message_unref(msg)
+            Option<StatusNotifierItem>.Some(decoded)
+        }
+        .None => Option<StatusNotifierItem>.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Watcher / host registration
+// ---------------------------------------------------------------------------
+
+/// Well-known name this host owns: org.kde.StatusNotifierHost-<pid>.
+pub fn sni_host_name(pid: u64) -> str { "org.kde.StatusNotifierHost-${pid}" }
+
+/// Read the watcher's RegisteredStatusNotifierItems property (`as`).
+pub fn watcher_registered_items(conn: u64) -> Vec<str> needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str(WATCHER_IFACE), .Str("RegisteredStatusNotifierItems")]
+    let out: Vec<str> = []
+    match call_method(conn, WATCHER_SERVICE, WATCHER_PATH, PROPERTIES_IFACE, "Get", args, 2000i32) {
+        .Some(reply) => {
+            let it = DbusHost.iter_new(reply)
+            if it != 0u64 {
+                let variant = DbusHost.iter_recurse(it)
+                if variant != 0u64 {
+                    let elems = DbusHost.iter_recurse(variant)
+                    if elems != 0u64 {
+                        out = read_string_array(elems)
+                        DbusHost.iter_free(elems)
+                    }
+                    DbusHost.iter_free(variant)
+                }
+                DbusHost.iter_free(it)
+            }
+            DbusHost.message_unref(reply)
+        }
+        .None => {}
+    }
+    out
+}
+
+/// Register this host with the watcher and subscribe to item lifetime and
+/// icon signals. Returns false when there is no watcher to talk to.
+pub fn sni_register_host(conn: u64, pid: u64) -> bool needs { DbusHost } {
+    let host = sni_host_name(pid)
+    let owned = name_owned(DbusHost.request_name(conn, host, DBUS_NAME_FLAG_DO_NOT_QUEUE))
+    if !owned { return false }
+    let unique_buf: [u8; 256] = [0u8; 256]
+    let unique_len = DbusHost.unique_name(conn, mut unique_buf)
+    let unique = std.text.from_utf8_lossy(unique_buf[0..unique_len.to_u64()])
+    let args: Vec<DbusValue> = [.Str(unique)]
+    let registered = match call_method(
+        conn, WATCHER_SERVICE, WATCHER_PATH, WATCHER_IFACE,
+        "RegisterStatusNotifierHost", args, 2000i32,
+    ) {
+        .Some(reply) => { DbusHost.message_unref(reply); true }
+        .None => false,
+    }
+    let _ = DbusHost.add_match(conn, signal_match_rule(WATCHER_IFACE, "StatusNotifierItemRegistered"))
+    let _ = DbusHost.add_match(conn, signal_match_rule(WATCHER_IFACE, "StatusNotifierItemUnregistered"))
+    let _ = DbusHost.add_match(conn, signal_match_rule(ITEM_IFACE, "NewIcon"))
+    let _ = DbusHost.add_match(conn, signal_match_rule(ITEM_IFACE, "NewIconThemePath"))
+    let _ = DbusHost.add_match(conn, sender_match_rule(DBUS_SERVICE, DBUS_IFACE, "NameOwnerChanged"))
+    registered
+}
+
+// ---------------------------------------------------------------------------
+// Item actions (worker.rs call_item_method + menu.rs)
+// ---------------------------------------------------------------------------
+
+/// Activate / SecondaryActivate / ContextMenu all take (x, y) int32.
+pub fn sni_call_item(
+    conn: u64, item: StatusNotifierItem, method: str, x: i32, y: i32,
+) -> bool needs { DbusHost } {
+    let args: Vec<DbusValue> = [.I32(x), .I32(y)]
+    match call_method(conn, item.service, item.path, ITEM_IFACE, method, args, 2000i32) {
+        .Some(reply) => { DbusHost.message_unref(reply); true }
+        .None => false,
+    }
+}
+
+/// Left click: Activate at the click position.
+pub fn sni_activate(conn: u64, item: StatusNotifierItem, x: i32, y: i32) -> bool needs { DbusHost } {
+    sni_call_item(conn, item, "Activate", x, y)
+}
+
+/// Middle click: SecondaryActivate.
+pub fn sni_secondary_activate(conn: u64, item: StatusNotifierItem, x: i32, y: i32) -> bool needs { DbusHost } {
+    sni_call_item(conn, item, "SecondaryActivate", x, y)
+}
+
+/// One DBusMenu node: id, label, flags, children (Rust menu.rs parse_menu_entry).
+pub struct MenuNode {
+    pub id: i32,
+    pub label: str,
+    pub enabled: bool,
+    pub visible: bool,
+    pub kind: str,
+    pub children: Vec<MenuNode>,
+}
+
+pub fn MenuNode.empty(id: i32) -> MenuNode {
+    MenuNode { id, label: "", enabled: true, visible: true, kind: "", children: [] }
+}
+
+/// Whether this node is a submenu row rather than a clickable entry.
+pub fn MenuNode.is_submenu(node: MenuNode) -> bool { !node.children.is_empty() || node.kind == "submenu" }
+
+/// Strip DBusMenu mnemonic underscores (`_File` -> `File`, `__` -> `_`).
+pub fn strip_menu_mnemonics(label: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < label.len() {
+        let b = label.byte(i)
+        if b == 95u8 {
+            if i + 1u64 < label.len() && label.byte(i + 1u64) == 95u8 {
+                out.push(95u8)
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Convert one menu level into the generic menus.blood model. Rows carry
+/// "activate:<id>" or "submenu:<id>" as their action string.
+pub fn menu_from_nodes(nodes: Vec<MenuNode>, title: str) -> Menu {
+    let items: Vec<MenuItem> = []
+    for node in nodes.view_of() {
+        if !node.visible { continue }
+        if node.kind == "separator" {
+            items.push(MenuItem.heading("---"))
+        } else if MenuNode.is_submenu(node.clone()) {
+            items.push(MenuItem.new(node.label.clone(), "submenu:${node.id}"))
+        } else {
+            let label = if node.label.is_empty() { "Item ${node.id}" } else { node.label.clone() }
+            items.push(MenuItem.new(label, "activate:${node.id}"))
+        }
+    }
+    Menu.open(title, move items)
+}
+
+/// What a DBusMenu row action means.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum MenuAction {
+    Activate(i32),
+    OpenSubmenu(i32),
+}
+
+/// Parse a menus.blood action string produced by menu_from_nodes.
+pub fn parse_menu_action(action: str) -> Option<MenuAction> {
+    let click = "activate:"
+    let open = "submenu:"
+    if action.starts_with(click) {
+        try { Option<MenuAction>.Some(.Activate(std.num.parse_i32(action[click.len()..].clone())?)) }
+        catch { _ => Option<MenuAction>.None }
+    } else if action.starts_with(open) {
+        try { Option<MenuAction>.Some(.OpenSubmenu(std.num.parse_i32(action[open.len()..].clone())?)) }
+        catch { _ => Option<MenuAction>.None }
+    } else {
+        Option<MenuAction>.None
+    }
+}
+
+/// Send a DBusMenu Event for a clicked row.
+pub fn sni_menu_event(conn: u64, service: str, menu_path: str, id: i32) -> bool needs { DbusHost } {
+    let msg = build_method_call(service, menu_path, DBUSMENU_IFACE, "Event", [])
+    if msg == 0u64 { return false }
+    let it = DbusHost.append_new(msg)
+    if it == 0u64 { DbusHost.message_unref(msg); return false }
+    let _ = DbusHost.append_basic(it, DBUS_TYPE_INT32, "", id.to_i64())
+    let _ = DbusHost.append_basic(it, DBUS_TYPE_STRING, "clicked", 0i64)
+    let variant = DbusHost.append_container(it, DBUS_TYPE_VARIANT, "s")
+    let _ = DbusHost.append_basic(variant, DBUS_TYPE_STRING, "", 0i64)
+    let _ = DbusHost.append_close(it, variant)
+    let _ = DbusHost.append_basic(it, DBUS_TYPE_UINT32, "", 0i64)
+    DbusHost.iter_free(it)
+    let reply = DbusHost.call_block(conn, msg, 2000i32)
+    if reply == 0u64 { false } else { DbusHost.message_unref(reply); true }
+}
+
+/// Ask a menu to show before reading its layout (Rust notify_menu_about_to_show).
+pub fn sni_menu_about_to_show(conn: u64, service: str, menu_path: str, id: i32) -> bool needs { DbusHost } {
+    let args: Vec<DbusValue> = [.I32(id)]
+    match call_method(conn, service, menu_path, DBUSMENU_IFACE, "AboutToShow", args, 2000i32) {
+        .Some(reply) => { DbusHost.message_unref(reply); true }
+        .None => false,
+    }
+}
+
+/// GetLayout(parent_id, recursion_depth, property_names). The reply is
+/// `u32, (i32, a{sv}, av)`; feed it to decode_menu_reply.
+pub fn sni_get_layout(conn: u64, service: str, menu_path: str, parent: i32) -> Option<u64> needs { DbusHost } {
+    let msg = build_method_call(service, menu_path, DBUSMENU_IFACE, "GetLayout", [])
+    if msg == 0u64 { return Option<u64>.None }
+    let it = DbusHost.append_new(msg)
+    if it == 0u64 { DbusHost.message_unref(msg); return Option<u64>.None }
+    let _ = DbusHost.append_basic(it, DBUS_TYPE_INT32, "", parent.to_i64())
+    let _ = DbusHost.append_basic(it, DBUS_TYPE_INT32, "", 1i64)
+    let names = DbusHost.append_container(it, DBUS_TYPE_ARRAY, "s")
+    let _ = DbusHost.append_close(it, names)
+    DbusHost.iter_free(it)
+    let reply = DbusHost.call_block(conn, msg, 2000i32)
+    if reply == 0u64 { Option<u64>.None } else { Option<u64>.Some(reply) }
+}
+
+// ---------------------------------------------------------------------------
+// DBusMenu layout decode
+// ---------------------------------------------------------------------------
+
+/// Decode one menu property dict into `node`.
+fn decode_menu_props(mut node: MenuNode, dict_it: u64) needs { DbusHost } {
+    let stop = false
+    while !stop {
+        if DbusHost.iter_type(dict_it) == DBUS_TYPE_INVALID { break }
+        let entry = DbusHost.iter_recurse(dict_it)
+        if entry != 0u64 {
+            let key = iter_string(entry)
+            let _ = DbusHost.iter_next(entry)
+            let variant = DbusHost.iter_recurse(entry)
+            if variant != 0u64 {
+                match key {
+                    "label" => node.label = iter_string(variant),
+                    "enabled" => node.enabled = iter_bool(variant),
+                    "visible" => node.visible = iter_bool(variant),
+                    "type" => node.kind = iter_string(variant),
+                    _ => {}
+                }
+                DbusHost.iter_free(variant)
+            }
+            DbusHost.iter_free(entry)
+        }
+        if DbusHost.iter_next(dict_it) == 0 { stop = true }
+    }
+}
+
+/// Decode one `(i32, a{sv}, av)` menu node, recursively, bounded in depth.
+pub fn decode_menu_node(struct_it: u64, depth: u32) -> Option<MenuNode> needs { DbusHost } {
+    if depth > 8u32 { return Option<MenuNode>.None }
+    let st = DbusHost.iter_recurse(struct_it)
+    if st == 0u64 { return Option<MenuNode>.None }
+    let node = MenuNode.empty(iter_i32(st))
+    if DbusHost.iter_next(st) != 0 {
+        let dict = DbusHost.iter_recurse(st)
+        if dict != 0u64 {
+            decode_menu_props(mut node, dict)
+            DbusHost.iter_free(dict)
+        }
+        if DbusHost.iter_next(st) != 0 {
+            let children = DbusHost.iter_recurse(st)
+            if children != 0u64 {
+                let stop = false
+                while !stop {
+                    if DbusHost.iter_type(children) == DBUS_TYPE_INVALID { break }
+                    let variant = DbusHost.iter_recurse(children)
+                    if variant != 0u64 {
+                        match decode_menu_node(variant, depth + 1u32) {
+                            .Some(child) => node.children.push(child),
+                            .None => {}
+                        }
+                        DbusHost.iter_free(variant)
+                    }
+                    if DbusHost.iter_next(children) == 0 { stop = true }
+                }
+                DbusHost.iter_free(children)
+            }
+        }
+    }
+    DbusHost.iter_free(st)
+    Option<MenuNode>.Some(node)
+}
+
+/// Decode a GetLayout reply into the rows of the requested level.
+pub fn decode_menu_reply(reply: u64) -> Vec<MenuNode> needs { DbusHost } {
+    let it = DbusHost.iter_new(reply)
+    if it == 0u64 { return [] }
+    if DbusHost.iter_type(it) != DBUS_TYPE_UINT32.to_i32() {
+        DbusHost.iter_free(it)
+        return []
+    }
+    let _ = DbusHost.iter_next(it)
+    let root = decode_menu_node(it, 0u32)
+    DbusHost.iter_free(it)
+    match root {
+        .Some(node) => node.children,
+        .None => [],
+    }
+}

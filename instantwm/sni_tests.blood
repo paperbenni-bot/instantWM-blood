@@ -1,0 +1,292 @@
+namespace instantwm
+
+// Tests for sni.blood: id parsing, pixmap conversion/selection, tray layout,
+// fake property maps and model updates run on the VM engine. The last test
+// decodes a real a{sv} message through DbusHost and runs natively only.
+
+// ---------------------------------------------------------------------------
+// Ids
+// ---------------------------------------------------------------------------
+
+test "sni id parsing matches the watcher canonical forms" {
+    match parse_sni_id("org.kde.foo") {
+        .Some((service, path)) => {
+            assert service == "org.kde.foo"
+            assert path == "/StatusNotifierItem"
+        }
+        .None => assert false,
+    }
+    match parse_sni_id("org.kde.foo/StatusNotifierItem/Extra") {
+        .Some((service, path)) => {
+            assert service == "org.kde.foo"
+            assert path == "/StatusNotifierItem/Extra"
+        }
+        .None => assert false,
+    }
+    // A path without a service cannot be resolved.
+    assert parse_sni_id("/StatusNotifierItem") == Option<(str, str)>.None
+    assert parse_sni_id("org.kde.foo/") == Option<(str, str)>.None
+    assert parse_sni_id("") == Option<(str, str)>.None
+    assert sni_id_matches_service("org.kde.foo/StatusNotifierItem", "org.kde.foo")
+    assert !sni_id_matches_service("org.kde.foo/StatusNotifierItem", "org.kde.bar")
+    assert !sni_id_matches_service("bad", "")
+}
+
+// ---------------------------------------------------------------------------
+// Pixmaps
+// ---------------------------------------------------------------------------
+
+test "sni pixmap selection keeps the largest valid entry" {
+    let small: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let large: Vec<u8> = []
+    std.Vec.resize_u8(mut large, 16u64, 0u8)
+    let pixmaps: Vec<(i32, i32, Vec<u8>)> = [
+        (1i32, 1i32, small.clone()),
+        (2i32, 2i32, large.clone()),
+        // invalid: size, pixels or bytes
+        (0i32, 4i32, large.clone()),
+        (4i32, 4i32, small.clone()),
+        (2000i32, 2000i32, large.clone()),
+    ]
+    match select_largest_pixmap(pixmaps) {
+        .Some((w, h, bytes)) => {
+            assert w == 2i32 && h == 2i32
+            assert bytes.len() == 16u64
+        }
+        .None => assert false,
+    }
+    assert select_largest_pixmap([]) == Option<(i32, i32, Vec<u8>)>.None
+}
+
+test "sni icon conversion is argb32 big endian to rgba" {
+    let argb: Vec<u8> = [
+        255u8, 255u8, 0u8, 0u8, // opaque red
+        128u8, 0u8, 255u8, 0u8, // half green
+    ]
+    assert sni_icon_to_rgba(argb.clone(), 2i32, 1i32)
+        == [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 128u8]
+    // Invalid dimensions or a short buffer produce nothing.
+    assert sni_icon_to_rgba(argb.clone(), 0i32, 1i32).is_empty()
+    assert sni_icon_to_rgba(argb.clone(), 2i32, 2i32).is_empty()
+    assert sni_icon_to_rgba([], 1i32, 1i32).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+
+fn zero_pixels(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    std.Vec.resize_u8(mut out, n, 0u8)
+    out
+}
+
+fn tray_item_with_pixmap(service: str, w: i32, h: i32) -> StatusNotifierItem {
+    let bytes: Vec<u8> = []
+    std.Vec.resize_u8(mut bytes, w.to_u64() * h.to_u64() * 4u64, 0u8)
+    let item = StatusNotifierItem.empty(service, "/StatusNotifierItem")
+    item.icon_pixmap = [(w, h, bytes)]
+    item
+}
+
+test "sni layout is contiguous and hit-testable" {
+    let items: Vec<StatusNotifierItem> = [
+        tray_item_with_pixmap("a", 16i32, 16i32),
+        tray_item_with_pixmap("b", 8i32, 16i32),
+        tray_item_with_pixmap("c", 0i32, 0i32),
+    ]
+    let cells = sni_layout(items, 30i32)
+    assert cells.len() == 3u64
+    // Square-ish icons fit the bar height; cells never overlap.
+    assert cells[0].index == 0u64 && cells[0].x == 0i32
+    assert cells[1].x == cells[0].x + cells[0].w
+    assert cells[2].x == cells[1].x + cells[1].w
+    assert sni_layout_width(cells.clone()) == cells[2].x + cells[2].w
+    assert sni_at_x(cells.clone(), 0i32) == Option<u64>.Some(0u64)
+    assert sni_at_x(cells.clone(), cells[1].x) == Option<u64>.Some(1u64)
+    assert sni_at_x(cells.clone(), -1i32) == Option<u64>.None
+    assert sni_at_x(cells, 100000i32) == Option<u64>.None
+    // No items: no cells, zero width.
+    assert sni_layout([], 30i32).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Fake property map
+// ---------------------------------------------------------------------------
+
+test "sni item parses from a property map" {
+    let props: Vec<(str, ItemProperty)> = [
+        ("Id", .Text("spotify")),
+        ("Title", .Text("Spotify")),
+        ("Status", .Text("NeedsAttention")),
+        ("IconName", .Text("spotify-client")),
+        ("Menu", .Text("/MenuBar")),
+        ("ToolTip", .Text("Now playing")),
+        ("IconPixmap", .Pixmaps([(2i32, 2i32, zero_pixels(16u64))])),
+        ("Unknown", .Text("ignored")),
+    ]
+    let item = parse_item_properties("org.kde.spotify", "/StatusNotifierItem", props)
+    assert item.service == "org.kde.spotify"
+    assert item.path == "/StatusNotifierItem"
+    assert item.id == "spotify"
+    assert item.title == "Spotify"
+    assert item.status == "NeedsAttention"
+    assert StatusNotifierItem.needs_attention(item.clone())
+    assert item.icon_name == "spotify-client"
+    assert item.menu_path == "/MenuBar"
+    assert item.tooltip == "Now playing"
+    assert item.icon_pixmap.len() == 1u64
+    // The best pixmap converts for the bar.
+    match StatusNotifierItem.icon_rgba(item) {
+        .Some((w, h, rgba)) => {
+            assert w == 2i32 && h == 2i32
+            assert rgba.len() == 16u64
+        }
+        .None => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model updates
+// ---------------------------------------------------------------------------
+
+test "sni model upserts and removes by service" {
+    let a = StatusNotifierItem.empty("a", "/StatusNotifierItem")
+    a.id = "first"
+    let b = StatusNotifierItem.empty("b", "/StatusNotifierItem")
+    let items = sni_upsert(sni_upsert([], a.clone()), b.clone())
+    assert items.len() == 2u64
+    // Same key replaces in place, keeping order.
+    let a2 = StatusNotifierItem.empty("a", "/StatusNotifierItem")
+    a2.id = "renamed"
+    let items2 = sni_upsert(items.clone(), a2)
+    assert items2.len() == 2u64
+    assert items2[0].id == "renamed"
+    assert items2[1].service == "b"
+    // Removing one path keeps the sibling of the same service.
+    let c = StatusNotifierItem.empty("a", "/Other")
+    let items3 = sni_upsert(items2, c)
+    let items4 = sni_remove(items3.clone(), "a", "/Other")
+    assert items4.len() == 2u64
+    // Removing the service (empty path) drops everything it hosts.
+    let items5 = sni_remove(items4, "a", "")
+    assert items5.len() == 1u64
+    assert items5[0].service == "b"
+}
+
+// ---------------------------------------------------------------------------
+// DBusMenu conversion
+// ---------------------------------------------------------------------------
+
+test "sni menu nodes become menus.blood rows" {
+    let open = MenuNode.empty(1i32)
+    open.label = "Open"
+    let submenu = MenuNode.empty(2i32)
+    submenu.label = "Recent"
+    let child = MenuNode.empty(3i32)
+    child.label = "file.txt"
+    submenu.children = [child]
+    let sep = MenuNode.empty(4i32)
+    sep.kind = "separator"
+    let hidden = MenuNode.empty(5i32)
+    hidden.visible = false
+    let disabled = MenuNode.empty(6i32)
+    disabled.label = "Disabled"
+    disabled.enabled = false
+    let menu = menu_from_nodes([open, submenu, sep, hidden, disabled], "Tray")
+    assert menu.items.len() == 4u64
+    assert menu.items[0].action == "activate:1"
+    assert menu.items[1].action == "submenu:2"
+    assert menu.items[2].label == "---"
+    assert menu.items[3].action == "activate:6"
+    match parse_menu_action("activate:42") {
+        .Some(.Activate(id)) => assert id == 42i32,
+        _ => assert false,
+    }
+    match parse_menu_action("submenu:7") {
+        .Some(.OpenSubmenu(id)) => assert id == 7i32,
+        _ => assert false,
+    }
+    assert parse_menu_action("other:1") == Option<MenuAction>.None
+    assert parse_menu_action("activate:nope") == Option<MenuAction>.None
+}
+
+test "sni menu mnemonics are stripped once" {
+    assert strip_menu_mnemonics("_File") == "File"
+    assert strip_menu_mnemonics("Save __as") == "Save _as"
+    assert strip_menu_mnemonics("plain") == "plain"
+    assert strip_menu_mnemonics("") == ""
+}
+
+// ---------------------------------------------------------------------------
+// Native property decode through DbusHost (no bus needed)
+// ---------------------------------------------------------------------------
+
+fn append_dict_text(it: u64, key: str, value: str) needs { DbusHost } {
+    let entry = DbusHost.append_container(it, DBUS_TYPE_DICT_ENTRY, "")
+    let _ = DbusHost.append_basic(entry, DBUS_TYPE_STRING, key, 0i64)
+    let variant = DbusHost.append_container(entry, DBUS_TYPE_VARIANT, "s")
+    let _ = DbusHost.append_basic(variant, DBUS_TYPE_STRING, value, 0i64)
+    let _ = DbusHost.append_close(entry, variant)
+    let _ = DbusHost.append_close(it, entry)
+}
+
+fn append_pixmap_variant(array: u64, w: i32, h: i32, bytes: Vec<u8>) needs { DbusHost } {
+    let entry = DbusHost.append_container(array, DBUS_TYPE_DICT_ENTRY, "")
+    let _ = DbusHost.append_basic(entry, DBUS_TYPE_STRING, "IconPixmap", 0i64)
+    let variant = DbusHost.append_container(entry, DBUS_TYPE_VARIANT, "a(iiay)")
+    let arr = DbusHost.append_container(variant, DBUS_TYPE_ARRAY, "(iiay)")
+    let st = DbusHost.append_container(arr, DBUS_TYPE_STRUCT, "")
+    let _ = DbusHost.append_basic(st, DBUS_TYPE_INT32, "", w.to_i64())
+    let _ = DbusHost.append_basic(st, DBUS_TYPE_INT32, "", h.to_i64())
+    let _ = DbusHost.append_bytes(st, bytes.view_of())
+    let _ = DbusHost.append_close(arr, st)
+    let _ = DbusHost.append_close(variant, arr)
+    let _ = DbusHost.append_close(entry, variant)
+    let _ = DbusHost.append_close(array, entry)
+}
+
+test "sni decodes a live a{sv} property dict" {
+    provide { DbusHost } {
+        let msg = build_method_call("org.test", "/StatusNotifierItem", ITEM_IFACE, "Reply", [])
+        assert msg != 0u64
+        let root = DbusHost.append_new(msg)
+        assert root != 0u64
+        let dict = DbusHost.append_container(root, DBUS_TYPE_ARRAY, "{sv}")
+        append_dict_text(dict, "Id", "test-id")
+        append_dict_text(dict, "Title", "Test title")
+        append_dict_text(dict, "Status", "NeedsAttention")
+        append_dict_text(dict, "IconName", "firefox")
+        append_dict_text(dict, "Menu", "/MenuBar")
+        append_pixmap_variant(dict, 2i32, 1i32, [255u8, 255u8, 0u8, 0u8, 128u8, 0u8, 255u8, 0u8])
+        let _ = DbusHost.append_close(root, dict)
+        DbusHost.iter_free(root)
+
+        let it = DbusHost.iter_new(msg)
+        assert it != 0u64
+        let entries = DbusHost.iter_recurse(it)
+        assert entries != 0u64
+        let item = decode_item_props(
+            move StatusNotifierItem.empty("org.test", "/StatusNotifierItem"), entries,
+        )
+        DbusHost.iter_free(entries)
+        DbusHost.iter_free(it)
+        DbusHost.message_unref(msg)
+
+        assert item.id == "test-id"
+        assert item.title == "Test title"
+        assert item.status == "NeedsAttention"
+        assert item.icon_name == "firefox"
+        assert item.menu_path == "/MenuBar"
+        assert item.icon_pixmap.len() == 1u64
+        match item.icon_pixmap.get_cloned(0u64) {
+            .Some((w, h, bytes)) => {
+                assert w == 2i32 && h == 1i32
+                assert bytes.len() == 8u64
+            }
+            .None => assert false,
+        }
+        assert DbusHost.live_messages() == 0u32
+        assert DbusHost.live_iters() == 0u32
+    }
+}

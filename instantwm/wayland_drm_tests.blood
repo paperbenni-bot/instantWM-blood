@@ -1,0 +1,528 @@
+namespace instantwm
+
+// Tests for the DRM/KMS backend's pure policy (wayland_drm.blood).
+//
+// Everything here runs on the VM engine: it covers the logic ported from the
+// Rust DRM runtime. The hardware paths (seat, KMS, GBM/EGL, libinput) are not
+// exercised on this machine - there is no GPU, DRM or input device - so they
+// are only compiled and linked. See the header of wayland_drm.blood.
+
+fn mode(w: i32, h: i32, hz: u32, preferred: bool) -> DrmMode {
+    DrmMode { width: w, height: h, refresh_mhz: hz * 1000u32, preferred, index: 0u32 }
+}
+
+fn mode_idx(w: i32, h: i32, hz: u32, preferred: bool, index: u32) -> DrmMode {
+    DrmMode { width: w, height: h, refresh_mhz: hz * 1000u32, preferred, index }
+}
+
+test "drm seat name from the environment" {
+    assert drm_seat_name(Option<str>.None) == "seat0"
+    assert drm_seat_name(Option<str>.Some("seat1")) == "seat1"
+    assert drm_seat_name(Option<str>.Some("  ")) == "seat0"
+    assert drm_seat_name(Option<str>.Some(" seat7 ")) == "seat7"
+}
+
+test "drm best mode prefers the EDID preferred flag over area" {
+    let modes: Vec<DrmMode> = []
+    modes.push(mode(1920, 1080, 60u32, false))
+    modes.push(mode(1280, 800, 60u32, true))
+    match drm_best_mode(modes) {
+        .Some(m) => { assert m.width == 1280i32; assert m.height == 800i32; assert m.preferred }
+        .None => assert false,
+    }
+    // No preferred flag: largest area wins, then the fastest refresh.
+    let plain: Vec<DrmMode> = []
+    plain.push(mode(1024, 768, 60u32, false))
+    plain.push(mode(1920, 1080, 30u32, false))
+    plain.push(mode(1920, 1080, 60u32, false))
+    match drm_best_mode(plain) {
+        .Some(m) => { assert m.width == 1920i32 && m.height == 1080i32; assert m.refresh_mhz == 60000u32 }
+        .None => assert false,
+    }
+    let empty: Vec<DrmMode> = []
+    assert drm_best_mode(empty).is_none()
+}
+
+test "drm mode ladder keeps current, honours refresh, falls back to preferred" {
+    let modes: Vec<DrmMode> = []
+    modes.push(mode(1920, 1080, 60u32, false))
+    modes.push(mode(2560, 1440, 60u32, false))
+    modes.push(mode(1280, 800, 75u32, true))
+
+    // 1. current mode still advertised: keep it, no modeset.
+    match drm_pick_mode(modes.clone(), Option<DrmMode>.Some(mode(1920, 1080, 60u32, false)), Option<u32>.None) {
+        .Some(m) => assert m.width == 1920i32,
+        .None => assert false,
+    }
+    // 2. refresh request (75 Hz) wins over the preferred flag.
+    match drm_pick_mode(modes.clone(), Option<DrmMode>.None, Option<u32>.Some(75000u32)) {
+        .Some(m) => { assert m.width == 1280i32; assert m.refresh_mhz == 75000u32 }
+        .None => assert false,
+    }
+    // 2b. refresh within 0.1 Hz still matches (75.05 Hz request).
+    match drm_pick_mode(modes.clone(), Option<DrmMode>.None, Option<u32>.Some(75050u32)) {
+        .Some(m) => assert m.refresh_mhz == 75000u32,
+        .None => assert false,
+    }
+    // 3. no refresh match: preferred mode.
+    match drm_pick_mode(modes.clone(), Option<DrmMode>.None, Option<u32>.Some(30000u32)) {
+        .Some(m) => assert m.preferred,
+        .None => assert false,
+    }
+    // 4. nothing requested: best mode (largest area without a preferred flag
+    // is 2560x1440, but the preferred 1280x800 wins the ladder).
+    match drm_pick_mode(modes, Option<DrmMode>.None, Option<u32>.None) {
+        .Some(m) => assert m.preferred,
+        .None => assert false,
+    }
+    let empty: Vec<DrmMode> = []
+    assert drm_pick_mode(empty, Option<DrmMode>.None, Option<u32>.Some(60000u32)).is_none()
+}
+
+test "drm refresh tolerance is 0.1 Hz" {
+    assert drm_refresh_matches(60000u32, 60000u32)
+    assert drm_refresh_matches(60000u32, 60099u32)
+    assert !drm_refresh_matches(60000u32, 60100u32)
+    assert drm_refresh_matches(59950u32, 60000u32)
+    assert !drm_refresh_matches(59900u32, 60000u32)
+}
+
+test "drm crtc assignment ports the rust matching cases" {
+    // late constrained head can move an existing head
+    let a = drm_assign_crtcs(
+        [ [1u32, 2u32], [1u32] ],
+        [ Option<u32>.Some(1u32), Option<u32>.None ],
+    )
+    assert a[0] == Option<u32>.Some(2u32)
+    assert a[1] == Option<u32>.Some(1u32)
+
+    // working assignments survive when a free resource exists
+    let b = drm_assign_crtcs(
+        [ [1u32, 2u32], [1u32, 2u32, 3u32] ],
+        [ Option<u32>.Some(2u32), Option<u32>.None ],
+    )
+    assert b[0] == Option<u32>.Some(2u32)
+    assert b[1] == Option<u32>.Some(1u32)
+
+    // shortage keeps working heads and admits independent heads
+    let c = drm_assign_crtcs(
+        [ [1u32], [1u32], [2u32] ],
+        [ Option<u32>.Some(1u32), Option<u32>.None, Option<u32>.None ],
+    )
+    assert c[0] == Option<u32>.Some(1u32)
+    assert c[1].is_none()
+    assert c[2] == Option<u32>.Some(2u32)
+
+    // an augmenting path can move several heads
+    let d = drm_assign_crtcs(
+        [ [1u32, 2u32], [2u32, 3u32], [1u32] ],
+        [ Option<u32>.Some(1u32), Option<u32>.Some(2u32), Option<u32>.None ],
+    )
+    assert d[0] == Option<u32>.Some(2u32)
+    assert d[1] == Option<u32>.Some(3u32)
+    assert d[2] == Option<u32>.Some(1u32)
+}
+
+test "drm crtc assignment ignores stale preferences and never traps" {
+    // Preferred resource no longer in the candidate list.
+    let a = drm_assign_crtcs([ [1u32] ], [ Option<u32>.Some(2u32) ])
+    assert a[0] == Option<u32>.Some(1u32)
+    // Mismatched preferred list: all None instead of a panic.
+    let b = drm_assign_crtcs([ [1u32], [2u32] ], [ Option<u32>.Some(1u32) ])
+    assert b.len() == 2u64
+    assert b[0].is_none() && b[1].is_none()
+    // No candidates at all.
+    let empty: Vec<Vec<u32>> = []
+    let none: Vec<Option<u32>> = []
+    assert drm_assign_crtcs(empty, none).is_empty()
+}
+
+test "drm layout bounds include negative origin and vertical offsets" {
+    let rects: Vec<Rect> = []
+    rects.push(Rect { x: 0i32, y: -1080i32, w: 1920i32, h: 1080i32 })
+    rects.push(Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 })
+    let b = drm_output_layout_bounds(rects.clone(), Size { w: 1i32, h: 1i32 })
+    assert b.x == 0i32
+    assert b.y == -1080i32
+    assert b.w == 1920i32
+    assert b.h == 2160i32
+    let s = drm_output_layout_size(rects, Size { w: 1i32, h: 1i32 })
+    assert s.w == 1920i32 && s.h == 2160i32
+    // Empty layout uses the caller's fallback.
+    let empty: Vec<Rect> = []
+    let f = drm_output_layout_bounds(empty, Size { w: 1280i32, h: 800i32 })
+    assert f.x == 0i32 && f.y == 0i32 && f.w == 1280i32 && f.h == 800i32
+    // Side-by-side outputs at y 0.
+    let side: Vec<Rect> = []
+    side.push(Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 })
+    side.push(Rect { x: 1920i32, y: 0i32, w: 1280i32, h: 720i32 })
+    let sb = drm_output_layout_bounds(side, Size { w: 1i32, h: 1i32 })
+    assert sb.w == 3200i32 && sb.h == 1080i32
+}
+
+test "drm pointer hit regions return every overlapping output" {
+    let regions: Vec<DrmHitRegion> = []
+    regions.push(DrmHitRegion { scanout: 1u32, rect: Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 } })
+    regions.push(DrmHitRegion { scanout: 2u32, rect: Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 } })
+    regions.push(DrmHitRegion { scanout: 3u32, rect: Rect { x: 1920i32, y: 0i32, w: 1920i32, h: 1080i32 } })
+    let hits = drm_outputs_at_pointer(regions.clone(), Point { x: 100i32, y: 100i32 })
+    assert hits.len() == 2u64
+    assert hits[0] == 1u32
+    assert hits[1] == 2u32
+    let right = drm_outputs_at_pointer(regions.clone(), Point { x: 2000i32, y: 100i32 })
+    assert right.len() == 1u64 && right[0] == 3u32
+    let none = drm_outputs_at_pointer(regions, Point { x: 4000i32, y: 1500i32 })
+    assert none.is_empty()
+}
+
+test "drm layout compaction is gap free around anchored outputs" {
+    let ps: Vec<DrmPlacement> = []
+    ps.push(DrmPlacement { name: "A", rect: Rect { x: 100i32, y: 0i32, w: 200i32, h: 100i32 }, automatic: true })
+    ps.push(DrmPlacement { name: "B", rect: Rect { x: 0i32, y: 0i32, w: 300i32, h: 100i32 }, automatic: false })
+    ps.push(DrmPlacement { name: "C", rect: Rect { x: 500i32, y: 0i32, w: 100i32, h: 100i32 }, automatic: true })
+    let out = drm_compact_layout(ps)
+    assert out.len() == 3u64
+    // Sorted by (x, name): B, A, C.
+    assert out[0].name == "B" && out[0].rect.x == 0i32
+    assert out[1].name == "A" && out[1].rect.x == 300i32
+    assert out[2].name == "C" && out[2].rect.x == 500i32
+    // No overlaps between neighbors.
+    assert out[0].rect.x + out[0].rect.w <= out[1].rect.x
+    assert out[1].rect.x + out[1].rect.w <= out[2].rect.x
+    // All automatic: packed from zero.
+    let all: Vec<DrmPlacement> = []
+    all.push(DrmPlacement { name: "B", rect: Rect { x: 50i32, y: 0i32, w: 100i32, h: 10i32 }, automatic: true })
+    all.push(DrmPlacement { name: "A", rect: Rect { x: 50i32, y: 0i32, w: 200i32, h: 10i32 }, automatic: true })
+    let packed = drm_compact_layout(all)
+    assert packed[0].name == "A" && packed[0].rect.x == 0i32
+    assert packed[1].name == "B" && packed[1].rect.x == 200i32
+}
+
+test "drm primary plane selection filters by crtc, type and format" {
+    let planes: Vec<DrmPlaneInfo> = []
+    planes.push(DrmPlaneInfo {
+        id: 10u32, primary: true, crtc_mask: 0b01u32,
+        formats: [DRM_FORMAT_XRGB8888], rotation: true, zpos: false, in_formats: true,
+    })
+    planes.push(DrmPlaneInfo {
+        id: 9u32, primary: true, crtc_mask: 0b10u32,
+        formats: [DRM_FORMAT_XRGB8888], rotation: false, zpos: true, in_formats: false,
+    })
+    planes.push(DrmPlaneInfo {
+        id: 8u32, primary: false, crtc_mask: 0b01u32,
+        formats: [DRM_FORMAT_XRGB8888], rotation: false, zpos: false, in_formats: false,
+    })
+    planes.push(DrmPlaneInfo {
+        id: 7u32, primary: true, crtc_mask: 0b01u32,
+        formats: [DRM_FORMAT_ARGB8888], rotation: false, zpos: false, in_formats: false,
+    })
+    // CRTC 0: only plane 10 is primary + compatible + XRGB capable.
+    match drm_pick_primary_plane(planes.clone(), 0u32) {
+        .Some(p) => {
+            assert p.id == 10u32
+            assert drm_plane_caps(p) == DRM_PLANE_CAP_ROTATION | DRM_PLANE_CAP_IN_FORMATS
+        }
+        .None => assert false,
+    }
+    // CRTC 1: plane 9, with the zpos cap.
+    match drm_pick_primary_plane(planes.clone(), 1u32) {
+        .Some(p) => {
+            assert p.id == 9u32
+            assert drm_plane_caps(p) == DRM_PLANE_CAP_ZPOS
+        }
+        .None => assert false,
+    }
+    // CRTC 2 does not exist in the mask.
+    assert drm_pick_primary_plane(planes.clone(), 2u32).is_none()
+    // No primary plane at all.
+    let overlay: Vec<DrmPlaneInfo> = []
+    overlay.push(DrmPlaneInfo {
+        id: 1u32, primary: false, crtc_mask: 0xFFFFFFFFu32,
+        formats: [DRM_FORMAT_XRGB8888], rotation: false, zpos: false, in_formats: false,
+    })
+    assert drm_pick_primary_plane(overlay, 0u32).is_none()
+    // Format check is exact.
+    let formats: Vec<u32> = []
+    formats.push(DRM_FORMAT_XRGB8888)
+    assert drm_format_supported(formats.clone(), DRM_FORMAT_XRGB8888)
+    assert !drm_format_supported(formats, DRM_FORMAT_ARGB8888)
+    // Oversized CRTC index cannot shift-overflow.
+    assert drm_crtc_bit(32u32) == 0u32
+    assert drm_crtc_bit(0u32) == 1u32
+}
+
+test "drm session pause keeps flips and resume repaints without completing them" {
+    let s = DrmSessionState.new()
+    assert s.active && DrmSessionState.has_renderable(s)
+    DrmSessionState.begin_flip(mut s, 0u32)
+    assert !DrmSessionState.has_renderable(s)
+
+    let a = DrmSessionState.step(mut s, DRM_SESSION_EVENT_PAUSE)
+    assert !a.render && !a.reprobe
+    assert !s.active
+    assert s.pending_flips == 1u64
+    assert s.pauses == 1u64
+
+    // Hotplug may arrive while paused; the state machine never renders.
+    assert !DrmSessionState.has_renderable(s)
+
+    let b = DrmSessionState.step(mut s, DRM_SESSION_EVENT_RESUME)
+    assert b.render && b.reprobe
+    assert s.active
+    assert s.resumes == 1u64
+    // Activation must not fabricate flip completion.
+    assert s.pending_flips == 1u64
+    assert !DrmSessionState.has_renderable(s)
+
+    // A real completion releases the redraw.
+    assert DrmSessionState.vblank(mut s, 0u32)
+    assert s.pending_flips == 0u64
+    assert DrmSessionState.has_renderable(s)
+
+    // Late completions for retired scanouts are ignored.
+    assert !DrmSessionState.vblank(mut s, 3u32)
+    // Unknown events are no-ops.
+    let c = DrmSessionState.step(mut s, 99u32)
+    assert !c.render && !c.reprobe
+}
+
+test "drm session event orderings never render while paused" {
+    // pause / resume / pause in order, one event at a time.
+    let s = DrmSessionState.new()
+    DrmSessionState.begin_flip(mut s, 0u32)
+    let expected_active = true
+    for kind in [DRM_SESSION_EVENT_PAUSE, DRM_SESSION_EVENT_RESUME, DRM_SESSION_EVENT_PAUSE] {
+        let act = DrmSessionState.step(mut s, kind)
+        expected_active = kind == DRM_SESSION_EVENT_RESUME
+        assert s.active == expected_active
+        if !s.active { assert !act.render }
+        // Pending flips survive every session event.
+        assert s.pending_flips == 1u64
+    }
+}
+
+test "drm lid policy disables the panel and restores it on open" {
+    let st = LidPolicyState.new()
+    let outs: Vec<LidOutputEntry> = []
+    outs.push(LidOutputEntry { index: 0u32, internal: true, enabled: true })
+    outs.push(LidOutputEntry { index: 1u32, internal: false, enabled: true })
+    outs.push(LidOutputEntry { index: 2u32, internal: true, enabled: false })
+
+    assert LidPolicyState.set_closed(mut st, true)
+    assert !LidPolicyState.set_closed(mut st, true)
+    let a = LidPolicyState.evaluate(mut st, outs.clone())
+    // Only the enabled internal output is disabled and remembered.
+    assert a.disable_mask == 1u32
+    assert a.enable_mask == 0u32
+    assert st.saved_mask == 1u32
+
+    // Re-evaluating while closed does not touch it twice.
+    let again = LidPolicyState.evaluate(mut st, outs.clone())
+    assert again.disable_mask == 0u32
+    assert again.enable_mask == 0u32
+
+    // Opening restores exactly the saved configuration.
+    assert LidPolicyState.set_closed(mut st, false)
+    let b = LidPolicyState.evaluate(mut st, outs.clone())
+    assert b.enable_mask == 1u32
+    assert b.disable_mask == 0u32
+    assert st.saved_mask == 0u32
+
+    // A second close/open cycle works again.
+    assert LidPolicyState.set_closed(mut st, true)
+    let c = LidPolicyState.evaluate(mut st, outs.clone())
+    assert c.disable_mask == 1u32
+    assert LidPolicyState.set_closed(mut st, false)
+    let d = LidPolicyState.evaluate(mut st, outs)
+    assert d.enable_mask == 1u32
+}
+
+test "drm device type keys follow the rust precedence" {
+    assert drm_device_type_key(DRM_DEV_CAP_GESTURE | DRM_DEV_CAP_POINTER) == "type:touchpad"
+    assert drm_device_type_key(DRM_DEV_CAP_TOUCH | DRM_DEV_CAP_POINTER) == "type:touch"
+    assert drm_device_type_key(DRM_DEV_CAP_POINTER) == "type:pointer"
+    assert drm_device_type_key(DRM_DEV_CAP_KEYBOARD) == "type:keyboard"
+    assert drm_device_type_key(DRM_DEV_CAP_SWITCH) == "type:keyboard"
+}
+
+test "drm touch mapping precedence is id, name, type, wildcard" {
+    let cfgs: Map<str, InputCfgPatch> = Map.new()
+    let wild = drm_input_patch_empty()
+    wild.map_to_output = Option<str>.Some("wild")
+    cfgs.insert("*".clone(), wild)
+    let typed = drm_input_patch_empty()
+    typed.map_to_output = Option<str>.Some("type")
+    cfgs.insert("type:touch".clone(), typed)
+    let named = drm_input_patch_empty()
+    named.map_to_output = Option<str>.Some("name")
+    cfgs.insert("Touchscreen".clone(), named)
+    let by_id = drm_input_patch_empty()
+    by_id.map_to_output = Option<str>.Some("id")
+    cfgs.insert("event12".clone(), by_id)
+
+    assert drm_resolve_touch_output(cfgs.clone(), "event12", "Touchscreen", "type:touch") == Option<str>.Some("id")
+    assert drm_resolve_touch_output(cfgs.clone(), "event99", "Touchscreen", "type:touch") == Option<str>.Some("name")
+    assert drm_resolve_touch_output(cfgs.clone(), "event99", "Other", "type:touch") == Option<str>.Some("type")
+    assert drm_resolve_touch_output(cfgs, "event99", "Other", "type:switch") == Option<str>.Some("wild")
+
+    // An unset specific entry falls through to the next key.
+    let partial: Map<str, InputCfgPatch> = Map.new()
+    partial.insert("event12".clone(), drm_input_patch_empty())
+    let typed2 = drm_input_patch_empty()
+    typed2.map_to_output = Option<str>.Some("eDP-1")
+    partial.insert("type:touch".clone(), typed2)
+    assert drm_resolve_touch_output(partial, "event12", "Touchscreen", "type:touch") == Option<str>.Some("eDP-1")
+    // Nothing configured.
+    let none: Map<str, InputCfgPatch> = Map.new()
+    assert drm_resolve_touch_output(none, "event12", "Touchscreen", "type:touch").is_none()
+}
+
+test "drm device settings use the type key then wildcard" {
+    let cfgs: Map<str, InputCfgPatch> = Map.new()
+    let wild = drm_input_patch_empty()
+    wild.natural_scroll = Option<bool>.Some(true)
+    cfgs.insert("*".clone(), wild)
+    let typed = drm_input_patch_empty()
+    typed.tap = Option<bool>.Some(false)
+    cfgs.insert("type:pointer".clone(), typed)
+
+    let p = drm_resolve_device_patch(cfgs.clone(), "type:pointer")
+    assert p.tap == Option<bool>.Some(false)
+    assert p.natural_scroll == Option<bool>.None
+    let q = drm_resolve_device_patch(cfgs, "type:touch")
+    assert q.tap == Option<bool>.None
+    assert q.natural_scroll == Option<bool>.Some(true)
+    // No matching entry: every option unset (not InputCfgPatch.new, which
+    // enables tap by default).
+    let none: Map<str, InputCfgPatch> = Map.new()
+    let r = drm_resolve_device_patch(none, "type:touch")
+    assert r.tap == Option<bool>.None
+    assert r.natural_scroll == Option<bool>.None
+}
+
+test "drm libinput config mapping clamps and skips unset values" {
+    let empty = drm_input_patch_empty()
+    let e = drm_libinput_config(empty)
+    assert e.tap == -1i32
+    assert e.natural_scroll == -1i32
+    assert e.accel_profile == -1i32
+    assert !e.accel_speed_set
+    assert e.left_handed == -1i32
+
+    let p = drm_input_patch_empty()
+    p.tap = Option<bool>.Some(true)
+    p.natural_scroll = Option<bool>.Some(false)
+    p.accel_profile = Option<str>.Some("adaptive")
+    p.pointer_accel = Option<f64>.Some(4.0)
+    p.left_handed = Option<bool>.Some(true)
+    let c = drm_libinput_config(p)
+    assert c.tap == 1i32
+    assert c.natural_scroll == 0i32
+    assert c.accel_profile == 1i32
+    assert c.accel_speed == 1.0
+    assert c.accel_speed_set
+    assert c.left_handed == 1i32
+
+    let f = drm_input_patch_empty()
+    f.accel_profile = Option<str>.Some("flat")
+    f.pointer_accel = Option<f64>.Some(-3.0)
+    let d = drm_libinput_config(f)
+    assert d.accel_profile == 0i32
+    assert d.accel_speed == -1.0
+
+    // Unknown profile names are ignored like unset ones.
+    let u = drm_input_patch_empty()
+    u.accel_profile = Option<str>.Some("bogus")
+    assert drm_libinput_config(u).accel_profile == -1i32
+}
+
+test "drm wire outputs compact left to right" {
+    let raw: [WmDrmOutput; 16] = [WmDrmOutput.zero(); 16]
+    raw[0].width = 1920i32
+    raw[0].height = 1080i32
+    raw[0].enabled = 1u32
+    raw[0].name[0] = 65u8 // 'A'
+    raw[1].width = 1280i32
+    raw[1].height = 720i32
+    raw[1].enabled = 1u32
+    raw[1].name[0] = 66u8 // 'B'
+    let outs = drm_outputs_to_backend(raw, 2u64)
+    assert outs.len() == 2u64
+    assert outs[0].name == "A"
+    assert outs[0].rect.x == 0i32
+    assert outs[0].rect.w == 1920i32
+    assert outs[1].name == "B"
+    assert outs[1].rect.x == 1920i32
+    assert outs[1].rect.w == 1280i32
+
+    // Disabled or degenerate outputs are skipped.
+    let raw2: [WmDrmOutput; 16] = [WmDrmOutput.zero(); 16]
+    raw2[0].width = 1920i32
+    raw2[0].height = 1080i32
+    raw2[0].enabled = 0u32
+    let none = drm_outputs_to_backend(raw2, 1u64)
+    assert none.is_empty()
+}
+
+test "drm touch events use the DRM-only kinds" {
+    let ev = WmwlEvent.zero()
+    ev.kind = WLDRM_EV_TOUCH_BEGIN
+    ev.win = 7u32
+    match drm_event_to_backend(ev, WlBarList.empty()) {
+        .Some(.TouchBegin { win }) => assert win == 7u32,
+        _ => assert false,
+    }
+    let end = WmwlEvent.zero()
+    end.kind = WLDRM_EV_TOUCH_END
+    assert drm_event_to_backend(end, WlBarList.empty()).is_none()
+    // Shared kinds still translate through the nested vocabulary.
+    let key = WmwlEvent.zero()
+    key.kind = WLEV_KEY_PRESS
+    key.keysym = 0xFFEBu32
+    match drm_event_to_backend(key, WlBarList.empty()) {
+        .Some(.KeyPress { keysym, .. }) => assert keysym == 0xFFEBu32,
+        _ => assert false,
+    }
+}
+
+test "drm wire records stay C-layout shaped" {
+    let o = WmDrmOutput.zero()
+    assert o.connector == 0u32 && o.width == 0i32 && o.mode_count == 0u32
+    let d = WmDrmInputDevice.zero()
+    assert d.caps == 0u32 && d.pad == 0u32
+}
+
+test "drm mode helper arithmetic" {
+    let m = mode_idx(1920, 1080, 60u32, false, 3u32)
+    assert DrmMode.area(m) == 2073600i64
+    assert DrmMode.refresh_hz(m) == 60.0
+    assert m.index == 3u32
+}
+
+// ---------------------------------------------------------------------------
+// Native integration test (refused by the VM engine)
+// ---------------------------------------------------------------------------
+
+test "drm host opens or fails gracefully" {
+    // This machine has no GPU/DRM/input device, so the expected result is 0.
+    // With a seat and a card the session opens; then only the scalars that do
+    // not touch hardware are queried before closing again.
+    // TODO(hw): exercise outputs, page flips and input on real hardware.
+    provide { WlHost } {
+        let h = WlHost.drm_open(b"seat0")
+        if h == 0u64 { return }
+        defer { WlHost.drm_close(h) }
+        assert WlHost.drm_fd(h) >= 0i32
+        let scr: WmwlScreen = WmwlScreen { width: 0i32, height: 0i32 }
+        assert WlHost.drm_screen(h, mut scr) == 1i32
+        assert scr.width > 0i32 && scr.height > 0i32
+        let raw: [WmDrmOutput; 16] = [WmDrmOutput.zero(); 16]
+        let count = WlHost.drm_outputs(h, mut raw)
+        assert count <= 16u32
+        let lid = WlHost.drm_lid_state(h)
+        assert lid >= -1i32 && lid <= 1i32
+        assert WlHost.drm_session_state(h) == 1u32
+        let _ = WlHost.drm_take_session_event(h)
+        let _ = WlHost.drm_flush(h)
+    }
+}

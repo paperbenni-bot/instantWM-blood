@@ -1,0 +1,1082 @@
+namespace instantwm
+
+// Wayland DRM/KMS backend: a bare-metal session (libseat + udev + DRM/GBM/EGL
+// + libinput) layered on the same compositor core as the nested Wayland host.
+//
+// This file has three parts:
+// 1. pure policy ported from the Rust DRM runtime - topology, mode selection,
+//    connector -> CRTC assignment, layout/pointer geometry, primary-plane
+//    selection, the VT pause/resume state machine, the lid policy and the
+//    libinput device configuration mapping. These run in the VM engine.
+// 2. the host-facing records and the `WaylandDrmBackend` layer, which
+//    implements the backend-neutral `Backend` effect service on top of the
+//    `wmwl_drm_*` entry points appended to the WlHost extern service (the C
+//    side lives at the end of wayland_host.c).
+//
+// Rust correspondence (src/backend/wayland/...):
+//
+// Blood                              Rust
+// -----                              ----
+// drm_best_mode                      render/drm/output_setup.rs best_connector_mode
+// drm_pick_mode                      output_setup.rs best_connector_mode +
+//                                    runtime/drm/output_config.rs requested_mode
+// drm_assign_crtcs                   backend/output/allocation.rs
+//                                    assign_output_resources
+// drm_output_layout_bounds           runtime/drm/layout.rs output_layout_bounds
+// drm_outputs_at_pointer             runtime/drm/layout.rs outputs_at_pointer
+// drm_compact_layout                 runtime/drm/layout.rs
+//                                    compact_drm_automatic_layout +
+//                                    backend/output.rs plan_automatic_output_positions
+// drm_pick_primary_plane             runtime/init/drm.rs plane discovery and
+//                                    render/drm.rs create_output_manager
+// DrmSessionState.*                  runtime/drm/session.rs process_runtime_events
+//                                    + runtime/drm/scheduling.rs DrmLoopState
+// LidPolicyState.*                   backend/output/lid.rs LidOutputPolicy
+// drm_device_type_key                input/drm.rs device_type_key
+// drm_resolve_device_patch           input/drm.rs configure_device
+// drm_resolve_touch_output           input/drm.rs resolve_touch_output_keys
+// drm_libinput_config               input/drm.rs configure_device mapping
+// drm_apply_input_config            input/drm.rs reconfigure_all_devices
+// WaylandDrmBackend                  runtime/drm.rs run + runtime/drm/session.rs
+//                                    DrmSession (the Backend boundary)
+// C wmwl_drm_* (wayland_host.c)       init/drm.rs open_scanout_gpu/init_gpu,
+//                                    runtime/drm/devices.rs, frames.rs,
+//                                    input/drm.rs dispatch_libinput_event
+//
+// Not exercised without hardware (this machine has no DRM/input devices):
+// seat/libinput/session callbacks, connector probing, atomic commits and page
+// flips, GBM/EGL buffer import, VT switching, real input devices, lid switch
+// reads. Only the pure functions below are covered by tests; the C host is
+// compiled and linked but every hardware path is marked TODO(hw) there.
+
+// ---------------------------------------------------------------------------
+// Seat name
+// ---------------------------------------------------------------------------
+
+/// Seat name for the session: $SEAT when set and non-empty, else "seat0"
+/// (Rust LibSeatSession::new uses the ambient seat).
+pub fn drm_seat_name(env: Option<str>) -> str {
+    match env {
+        .Some(name) => {
+            let trimmed = name.trim()
+            if trimmed.is_empty() { "seat0".clone() } else { trimmed.clone() }
+        }
+        .None => "seat0".clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modes
+// ---------------------------------------------------------------------------
+
+/// One advertised connector mode. `index` addresses the C mode table;
+/// `refresh_mhz` is milli-hertz (drmModeModeInfo.vrefresh * 1000).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct DrmMode {
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: u32,
+    pub preferred: bool,
+    pub index: u32,
+}
+
+pub fn DrmMode.area(m: DrmMode) -> i64 { m.width.to_i64() * m.height.to_i64() }
+
+pub fn DrmMode.refresh_hz(m: DrmMode) -> f64 { m.refresh_mhz.to_f64() / 1000.0 }
+
+/// Refresh equality within 0.1 Hz, the tolerance the Rust monitor policy
+/// uses (refresh_millihertz differs by rounding between EDID and config).
+pub fn drm_refresh_matches(a: u32, b: u32) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d < 100u32
+}
+
+/// Best mode of a connector: preferred flag first, then area, then refresh.
+/// Port of Rust best_connector_mode (a max_by over that tuple).
+pub fn drm_best_mode(modes: Vec<DrmMode>) -> Option<DrmMode> {
+    let best: Option<DrmMode> = .None
+    for m in modes.view_of() {
+        match best.clone() {
+            .Some(b) => {
+                let better = (m.preferred && !b.preferred)
+                    || (m.preferred == b.preferred && DrmMode.area(m.clone()) > DrmMode.area(b.clone()))
+                    || (m.preferred == b.preferred
+                        && DrmMode.area(m.clone()) == DrmMode.area(b.clone())
+                        && m.refresh_mhz > b.refresh_mhz)
+                if better { best = .Some(m.clone()) }
+            }
+            .None => best = .Some(m.clone()),
+        }
+    }
+    best
+}
+
+/// Mode ladder for bringing a connector up:
+/// 1. the mode already in use when the connector still advertises it (no
+///    modeset needed, keeps the desktop stable across hotplug);
+/// 2. the largest mode matching the configured refresh within 0.1 Hz;
+/// 3. the preferred (EDID) mode;
+/// 4. the largest, fastest mode (drm_best_mode).
+/// `current`/`want_refresh_mhz` are empty when unknown.
+pub fn drm_pick_mode(
+    modes: Vec<DrmMode>, current: Option<DrmMode>, want_refresh_mhz: Option<u32>,
+) -> Option<DrmMode> {
+    match current {
+        .Some(c) => {
+            for m in modes.view_of() {
+                if m.width == c.width && m.height == c.height
+                    && drm_refresh_matches(m.refresh_mhz, c.refresh_mhz) {
+                    return .Some(m.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    match want_refresh_mhz {
+        .Some(hz) => {
+            let best: Option<DrmMode> = .None
+            for m in modes.view_of() {
+                if !drm_refresh_matches(m.refresh_mhz, hz) { continue }
+                match best.clone() {
+                    .Some(b) => {
+                        if DrmMode.area(m.clone()) > DrmMode.area(b.clone())
+                            || (DrmMode.area(m.clone()) == DrmMode.area(b.clone())
+                                && m.refresh_mhz > b.refresh_mhz) {
+                            best = .Some(m.clone())
+                        }
+                    }
+                    .None => best = .Some(m.clone()),
+                }
+            }
+            match best {
+                .Some(m) => return .Some(m),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let preferred: Vec<DrmMode> = []
+    for m in modes.view_of() {
+        if m.preferred { preferred.push(m.clone()) }
+    }
+    match drm_best_mode(preferred) {
+        .Some(m) => .Some(m),
+        .None => drm_best_mode(modes),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connector -> CRTC assignment (bipartite maximum matching)
+// ---------------------------------------------------------------------------
+
+/// Assign heads to CRTCs, preserving valid existing assignments unless moving
+/// one is necessary to admit another head. Port of Rust
+/// backend/output/allocation.rs assign_output_resources: augmenting-path
+/// matching, input order breaks ties, callers pass resources in stable
+/// backend order. A preferred resource not listed in the head's candidates is
+/// ignored (it is no longer valid). A short `preferred` list is treated as
+/// empty rather than panicking (the Rust version asserts equal lengths).
+pub fn drm_assign_crtcs(candidates: Vec<Vec<u32>>, preferred: Vec<Option<u32>>) -> Vec<Option<u32>> {
+    let n = candidates.len()
+    let assigned: Vec<Option<u32>> = []
+    let i: u64 = 0
+    while i < n {
+        assigned.push(Option<u32>.None)
+        i += 1
+    }
+    if preferred.len() != n { return assigned }
+    // Pass 1: keep every still-valid preferred assignment, in input order.
+    let p: u64 = 0
+    while p < n {
+        match preferred[p] {
+            .Some(res) => {
+                if candidates[p].contains(res) && !assigned.contains(Option<u32>.Some(res)) {
+                    assigned[p] = Option<u32>.Some(res)
+                }
+            }
+            .None => {}
+        }
+        p += 1
+    }
+    // Pass 2: find an augmenting path for every still-unassigned head.
+    let head: u64 = 0
+    while head < n {
+        if assigned[head].is_none() {
+            drm_augment(head, candidates, mut assigned)
+        }
+        head += 1
+    }
+    assigned
+}
+
+/// Breadth-first augmenting path from `start` (iterative: the VM has no
+/// recursion guarantee and hardware graphs are tiny anyway).
+fn drm_augment(start: u64, candidates: Vec<Vec<u32>>, mut assigned: Vec<Option<u32>>) {
+    let n = candidates.len()
+    let parent: Map<u64, u64> = Map.new()
+    let via: Map<u64, u32> = Map.new()
+    let visited_res: Map<u32, bool> = Map.new()
+    let queue: Vec<u64> = []
+    queue.push(start)
+    let found_head: Option<u64> = .None
+    let found_res: u32 = 0u32
+    let qi: u64 = 0
+    while qi < queue.len() && found_head.is_none() {
+        let h = queue[qi]
+        qi += 1
+        for r in candidates[h].view_of() {
+            match visited_res.lookup(r.clone()) {
+                .Some(_) => {}
+                .None => {
+                    visited_res.insert(r.clone(), true)
+                    let owner: Option<u64> = .None
+                    let j: u64 = 0
+                    while j < n {
+                        match assigned[j] {
+                            .Some(a) => { if a == r { owner = .Some(j) } }
+                            .None => {}
+                        }
+                        j += 1
+                    }
+                    match owner {
+                        .None => {
+                            found_head = .Some(h)
+                            found_res = r.clone()
+                        }
+                        .Some(o) => {
+                            if o != start && parent.lookup(o).is_none() {
+                                parent.insert(o, h)
+                                via.insert(o, r.clone())
+                                queue.push(o)
+                            }
+                        }
+                    }
+                }
+            }
+            if found_head.is_some() { break }
+        }
+    }
+    match found_head {
+        .Some(hf) => {
+            let cur = hf
+            let res = found_res
+            loop {
+                assigned[cur] = Option<u32>.Some(res)
+                match parent.lookup(cur) {
+                    .Some(p) => {
+                        let next_res = match via.lookup(cur) {
+                            .Some(v) => v,
+                            .None => 0u32,
+                        }
+                        cur = p
+                        res = next_res
+                    }
+                    .None => break,
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output layout and pointer hit regions
+// ---------------------------------------------------------------------------
+
+/// Saturating i32 add (the Rust layout uses saturating_add).
+pub fn drm_sat_add_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    if s > 2147483647i64 { 2147483647 }
+    else if s < -2147483648i64 { -2147483648 }
+    else { s.to_i32() }
+}
+
+/// Bounds of the output rectangles, origin included (a layout above/left of
+/// the origin keeps its negative coordinates for absolute input mapping).
+/// Empty input returns the fallback size at (0, 0). Port of Rust
+/// output_layout_bounds.
+pub fn drm_output_layout_bounds(rects: Vec<Rect>, fallback: Size) -> Rect {
+    let min_x: Option<i32> = .None
+    let min_y: Option<i32> = .None
+    let max_x: Option<i32> = .None
+    let max_y: Option<i32> = .None
+    for r in rects.view_of() {
+        let right = drm_sat_add_i32(r.x, r.w)
+        let bottom = drm_sat_add_i32(r.y, r.h)
+        min_x = .Some(match min_x { .Some(v) => if v < r.x { v } else { r.x }, .None => r.x })
+        min_y = .Some(match min_y { .Some(v) => if v < r.y { v } else { r.y }, .None => r.y })
+        max_x = .Some(match max_x { .Some(v) => if v > right { v } else { right }, .None => right })
+        max_y = .Some(match max_y { .Some(v) => if v > bottom { v } else { bottom }, .None => bottom })
+    }
+    match (min_x, min_y, max_x, max_y) {
+        (.Some(x0), .Some(y0), .Some(x1), .Some(y1)) => Rect {
+            x: x0, y: y0,
+            w: if x1 - x0 > 0 { x1 - x0 } else { 1 },
+            h: if y1 - y0 > 0 { y1 - y0 } else { 1 },
+        },
+        _ => Rect {
+            x: 0, y: 0,
+            w: if fallback.w > 0 { fallback.w } else { 1 },
+            h: if fallback.h > 0 { fallback.h } else { 1 },
+        },
+    }
+}
+
+pub fn drm_output_layout_size(rects: Vec<Rect>, fallback: Size) -> Size {
+    let r = drm_output_layout_bounds(rects, fallback)
+    Size { w: r.w, h: r.h }
+}
+
+/// One output's logical hit region.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct DrmHitRegion {
+    pub scanout: u32,
+    pub rect: Rect,
+}
+
+/// Every output whose region contains the pointer, in layout order. Outputs
+/// may overlap (output-management clients can position them so), so callers
+/// must dirty all matches, not just the first.
+pub fn drm_outputs_at_pointer(regions: Vec<DrmHitRegion>, p: Point) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for r in regions.view_of() {
+        if Rect.contains_point(r.rect, p) { out.push(r.scanout) }
+    }
+    out
+}
+
+/// One output in the automatic layout.
+pub struct DrmPlacement {
+    pub name: str,
+    pub rect: Rect,
+    pub automatic: bool,
+}
+
+/// Gap-free left-to-right placement of automatic outputs around anchored
+/// ones, sorted by (x, name). Port of plan_automatic_output_positions as used
+/// by compact_drm_automatic_layout: anchored outputs push the cursor right,
+/// automatic ones take the cursor. Returns placements in sorted order.
+pub fn drm_compact_layout(placements: Vec<DrmPlacement>) -> Vec<DrmPlacement> {
+    let order: Vec<u64> = []
+    let i: u64 = 0
+    while i < placements.len() {
+        order.push(i)
+        i += 1
+    }
+    // insertion sort by (rect.x, name)
+    let a: u64 = 1
+    while a < order.len() {
+        let key = order[a]
+        let j = a
+        while j > 0 {
+            let prev = order[j - 1]
+            let before = placements[prev].rect.x < placements[key].rect.x
+                || (placements[prev].rect.x == placements[key].rect.x
+                    && placements[prev].name < placements[key].name)
+            if before { break }
+            order[j] = prev
+            j -= 1
+        }
+        order[j] = key
+        a += 1
+    }
+    let out: Vec<DrmPlacement> = []
+    let cursor: i32 = 0
+    for idx in order.view_of() {
+        let p = placements[idx.clone()].clone()
+        let x = if p.automatic {
+            let at = cursor
+            cursor = cursor + p.rect.w
+            at
+        } else {
+            let right = p.rect.x + p.rect.w
+            if right > cursor { cursor = right }
+            p.rect.x
+        }
+        out.push(DrmPlacement { name: p.name.clone(), rect: Rect { x, y: p.rect.y, w: p.rect.w, h: p.rect.h }, automatic: p.automatic })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Planes
+// ---------------------------------------------------------------------------
+
+/// Plane property support discovered through drmModeObjectGetProperties.
+/// `crtc_mask` is the DRM possible-CRTCs bitmask; formats are DRM fourcc codes.
+@derive(std.Eq, std.Show)
+pub struct DrmPlaneInfo {
+    pub id: u32,
+    pub primary: bool,
+    pub crtc_mask: u32,
+    pub formats: Vec<u32>,
+    pub rotation: bool,
+    pub zpos: bool,
+    pub in_formats: bool,
+}
+
+pub const DRM_PLANE_CAP_ROTATION: u64 = 1u64
+pub const DRM_PLANE_CAP_ZPOS: u64 = 2u64
+pub const DRM_PLANE_CAP_IN_FORMATS: u64 = 4u64
+
+/// DRM_FORMAT_XRGB8888 / ARGB8888 as little-endian fourcc values.
+pub const DRM_FORMAT_XRGB8888: u32 = 0x34325258u32
+pub const DRM_FORMAT_ARGB8888: u32 = 0x34325241u32
+
+pub fn drm_format_supported(formats: Vec<u32>, fourcc: u32) -> bool {
+    formats.contains(fourcc)
+}
+
+/// Capability bits recorded for a plane (rotation, zpos, IN_FORMATS).
+pub fn drm_plane_caps(plane: DrmPlaneInfo) -> u64 {
+    let caps = 0u64
+    if plane.rotation { caps = caps | DRM_PLANE_CAP_ROTATION }
+    if plane.zpos { caps = caps | DRM_PLANE_CAP_ZPOS }
+    if plane.in_formats { caps = caps | DRM_PLANE_CAP_IN_FORMATS }
+    caps
+}
+
+/// Primary plane for a CRTC: type PRIMARY, CRTC-compatible, and able to scan
+/// out XRGB8888 (the GBM surface format). Lowest id wins for determinism.
+///
+/// The primary-plane scanout optimization (putting a single fullscreen client
+/// buffer straight on the plane) is deliberately NOT implemented: every frame
+/// is composited by GL into the primary plane. Rotation/zpos/IN_FORMATS are
+/// only recorded through drm_plane_caps so the direct path can be added later
+/// without rediscovering properties.
+pub fn drm_pick_primary_plane(planes: Vec<DrmPlaneInfo>, crtc_index: u32) -> Option<DrmPlaneInfo> {
+    let bit = drm_crtc_bit(crtc_index)
+    let best: Option<DrmPlaneInfo> = .None
+    for p in planes.view_of() {
+        if !p.primary { continue }
+        if p.crtc_mask & bit == 0u32 { continue }
+        if !drm_format_supported(p.formats.clone(), DRM_FORMAT_XRGB8888) { continue }
+        match best.clone() {
+            .Some(b) => { if p.id < b.id { best = .Some(p.clone()) } }
+            .None => best = .Some(p.clone()),
+        }
+    }
+    best
+}
+
+/// `1 << n` without the shift overflow trap for n >= 32.
+pub fn drm_crtc_bit(n: u32) -> u32 {
+    if n >= 32u32 { 0u32 } else { 1u32 << n }
+}
+
+// ---------------------------------------------------------------------------
+// VT session state machine
+// ---------------------------------------------------------------------------
+
+pub const DRM_SESSION_EVENT_NONE: u32 = 0u32
+pub const DRM_SESSION_EVENT_PAUSE: u32 = 1u32
+pub const DRM_SESSION_EVENT_RESUME: u32 = 2u32
+
+/// What the backend should do after a session event.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct DrmSessionActions {
+    /// Repaint every output (resume only).
+    pub render: bool,
+    /// Re-probe connectors (resume only: a dock may have changed while away).
+    pub reprobe: bool,
+}
+
+/// Per-scanout pending flip bits (bounded: hardware has far fewer than 64).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct DrmSessionState {
+    pub active: bool,
+    pub pending_flips: u64,
+    pub needs_repaint: bool,
+    pub needs_reprobe: bool,
+    pub pauses: u64,
+    pub resumes: u64,
+}
+
+pub fn DrmSessionState.new() -> DrmSessionState {
+    DrmSessionState {
+        active: true, pending_flips: 0u64, needs_repaint: false,
+        needs_reprobe: false, pauses: 0u64, resumes: 0u64,
+    }
+}
+
+pub fn DrmSessionState.pause(mut s: DrmSessionState) -> DrmSessionActions {
+    s.active = false
+    s.pauses += 1
+    // In-flight flips are kept: only a real vblank retires them, activation
+    // must not fabricate completion (Rust session.rs). No rendering while the
+    // session is inactive.
+    DrmSessionActions { render: false, reprobe: false }
+}
+
+/// Resume: mark everything dirty and re-probe, but keep pending flips intact.
+pub fn DrmSessionState.resume(mut s: DrmSessionState) -> DrmSessionActions {
+    s.active = true
+    s.resumes += 1
+    s.needs_repaint = true
+    s.needs_reprobe = true
+    DrmSessionActions { render: true, reprobe: true }
+}
+
+/// A real page-flip completion retires one scanout's pending bit. Returns
+/// whether that scanout was actually pending (late events are ignored).
+pub fn DrmSessionState.vblank(mut s: DrmSessionState, scanout: u32) -> bool {
+    let bit = drm_crtc_bit(scanout).to_u64()
+    let had = s.pending_flips & bit != 0u64
+    s.pending_flips = s.pending_flips & (drm_not_mask(bit))
+    had
+}
+
+pub fn DrmSessionState.begin_flip(mut s: DrmSessionState, scanout: u32) {
+    s.pending_flips = s.pending_flips | drm_crtc_bit(scanout).to_u64()
+}
+
+/// `~bit` restricted to the 64 tracked scanouts.
+pub fn drm_not_mask(bit: u64) -> u64 {
+    0xFFFFFFFFFFFFFFFFu64 ^ bit
+}
+
+/// Whether any output can be rendered now: session active and no flip in
+/// flight (a flip in flight would make the next buffer queue fail).
+pub fn DrmSessionState.has_renderable(s: DrmSessionState) -> bool {
+    s.active && s.pending_flips == 0u64
+}
+
+/// Feed one session event (from the host's VT notifier).
+pub fn DrmSessionState.step(mut s: DrmSessionState, kind: u32) -> DrmSessionActions {
+    if kind == DRM_SESSION_EVENT_PAUSE { return DrmSessionState.pause(mut s) }
+    if kind == DRM_SESSION_EVENT_RESUME { return DrmSessionState.resume(mut s) }
+    DrmSessionActions { render: false, reprobe: false }
+}
+
+// ---------------------------------------------------------------------------
+// Lid policy
+// ---------------------------------------------------------------------------
+
+/// One output as the lid policy sees it.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct LidOutputEntry {
+    pub index: u32,
+    pub internal: bool,
+    pub enabled: bool,
+}
+
+/// Lid policy state. `saved_mask` remembers which outputs the policy disabled
+/// so opening the lid restores exactly that configuration.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct LidPolicyState {
+    pub closed: bool,
+    pub saved_mask: u32,
+}
+
+/// Outputs to disable/enable for this evaluation (bitmasks over indices).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct LidPolicyAction {
+    pub disable_mask: u32,
+    pub enable_mask: u32,
+}
+
+pub fn LidPolicyState.new() -> LidPolicyState {
+    LidPolicyState { closed: false, saved_mask: 0u32 }
+}
+
+/// Record a lid transition. Returns whether the state changed (the caller
+/// only re-evaluates and repaints on a transition).
+pub fn LidPolicyState.set_closed(mut s: LidPolicyState, closed: bool) -> bool {
+    if s.closed == closed { return false }
+    s.closed = closed
+    true
+}
+
+/// Closed lid: disable every enabled internal output, remembering which ones
+/// so the open lid can restore them. External outputs are untouched (matching
+/// Rust LidOutputPolicy: closing always suppresses the panel). Open lid:
+/// re-enable exactly the saved set and forget it.
+pub fn LidPolicyState.evaluate(mut s: LidPolicyState, outputs: Vec<LidOutputEntry>) -> LidPolicyAction {
+    let disable = 0u32
+    let enable = 0u32
+    if s.closed {
+        for o in outputs.view_of() {
+            if !o.internal || !o.enabled { continue }
+            let bit = drm_crtc_bit(o.index)
+            if s.saved_mask & bit == 0u32 {
+                s.saved_mask = s.saved_mask | bit
+                disable = disable | bit
+            }
+        }
+    } else {
+        enable = s.saved_mask
+        s.saved_mask = 0u32
+    }
+    LidPolicyAction { disable_mask: disable, enable_mask: enable }
+}
+
+// ---------------------------------------------------------------------------
+// libinput device configuration mapping
+// ---------------------------------------------------------------------------
+
+/// Device capability bits carried over the host boundary (bit order is ours;
+/// the C side maps libinput capabilities onto it).
+pub const DRM_DEV_CAP_KEYBOARD: u32 = 1u32
+pub const DRM_DEV_CAP_POINTER: u32 = 2u32
+pub const DRM_DEV_CAP_TOUCH: u32 = 4u32
+pub const DRM_DEV_CAP_GESTURE: u32 = 8u32
+pub const DRM_DEV_CAP_SWITCH: u32 = 16u32
+
+/// Config selector key for a device, in the Rust precedence order
+/// (input/drm.rs device_type_key): gesture -> touchpad, touch -> touch,
+/// pointer -> pointer, otherwise keyboard.
+pub fn drm_device_type_key(caps: u32) -> str {
+    if caps & DRM_DEV_CAP_GESTURE != 0u32 { "type:touchpad".clone() }
+    else if caps & DRM_DEV_CAP_TOUCH != 0u32 { "type:touch".clone() }
+    else if caps & DRM_DEV_CAP_POINTER != 0u32 { "type:pointer".clone() }
+    else { "type:keyboard".clone() }
+}
+
+/// A patch with every option unset: the fallback when no selector matches.
+/// (`InputCfgPatch.new()` is the *config default*, which enables tap.)
+pub fn drm_input_patch_empty() -> InputCfgPatch {
+    InputCfgPatch {
+        tap: Option<bool>.None,
+        natural_scroll: Option<bool>.None,
+        accel_profile: Option<str>.None,
+        pointer_accel: Option<f64>.None,
+        scroll_factor: Option<f64>.None,
+        left_handed: Option<bool>.None,
+        map_to_output: Option<str>.None,
+    }
+}
+
+/// Device settings selector: type key first, then "*". This mirrors Rust
+/// configure_device; a device id/name entry does not override the type key
+/// for tap/scroll/accel settings.
+pub fn drm_resolve_device_patch(configs: Map<str, InputCfgPatch>, type_key: str) -> InputCfgPatch {
+    match configs.lookup(type_key) {
+        .Some(p) => p,
+        .None => match configs.lookup("*".clone()) {
+            .Some(p) => p,
+            .None => drm_input_patch_empty(),
+        },
+    }
+}
+
+/// Touch output selector: sysname (event12) -> device name -> type key ->
+/// "*", first key with a `map_to_output` set wins (Rust
+/// resolve_touch_output_keys).
+pub fn drm_resolve_touch_output(
+    configs: Map<str, InputCfgPatch>, device_id: str, device_name: str, type_key: str,
+) -> Option<str> {
+    let keys: Vec<str> = []
+    keys.push(device_id.clone())
+    keys.push(device_name.clone())
+    keys.push(type_key.clone())
+    keys.push("*".clone())
+    for key in keys.view_of() {
+        match configs.lookup(key.clone()) {
+            .Some(p) => match p.map_to_output {
+                .Some(out) => return Option<str>.Some(out),
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    Option<str>.None
+}
+
+/// Flat libinput settings handed to the C host. -1 means "leave untouched",
+/// 0/1 are the boolean settings; accel_profile 0 is flat, 1 adaptive.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct LibinputConfig {
+    pub tap: i32,
+    pub natural_scroll: i32,
+    pub accel_profile: i32,
+    pub accel_speed: f64,
+    pub accel_speed_set: bool,
+    pub left_handed: i32,
+}
+
+fn drm_toggle(v: Option<bool>) -> i32 {
+    match v {
+        .Some(true) => 1i32,
+        .Some(false) => 0i32,
+        .None => -1i32,
+    }
+}
+
+/// Map a config patch onto libinput settings (Rust configure_device):
+/// tap/natural-scroll/left-handed toggles, accel profile name, and the
+/// pointer speed clamped to libinput's [-1, 1] range. An unknown profile name
+/// is ignored like an unset one.
+pub fn drm_libinput_config(patch: InputCfgPatch) -> LibinputConfig {
+    let profile = match patch.accel_profile {
+        .Some(name) => {
+            let n = name.trim()
+            if n == "flat" { 0i32 } else if n == "adaptive" { 1i32 } else { -1i32 }
+        }
+        .None => -1i32,
+    }
+    let (speed, speed_set) = match patch.pointer_accel {
+        .Some(v) => {
+            let c = if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v }
+            (c, true)
+        }
+        .None => {
+            let zero: f64 = 0.0
+            (zero, false)
+        },
+    }
+    LibinputConfig {
+        tap: drm_toggle(patch.tap),
+        natural_scroll: drm_toggle(patch.natural_scroll),
+        accel_profile: profile,
+        accel_speed: speed,
+        accel_speed_set: speed_set,
+        left_handed: drm_toggle(patch.left_handed),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host wire records
+// ---------------------------------------------------------------------------
+
+/// One DRM output as reported by the host. Must match WmDrmOutput in
+/// wayland_host.c field for field.
+@repr(C) @derive(Copy)
+pub struct WmDrmOutput {
+    pub name: [u8; 32],
+    pub connector: u32,
+    pub crtc: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: u32,
+    pub enabled: u32,
+    pub internal: u32,
+    pub mode_count: u32,
+    pub pad: u32,
+}
+
+pub fn WmDrmOutput.zero() -> WmDrmOutput {
+    WmDrmOutput {
+        name: [0u8; 32], connector: 0u32, crtc: 0u32, x: 0i32, y: 0i32,
+        width: 0i32, height: 0i32, refresh_mhz: 0u32, enabled: 0u32,
+        internal: 0u32, mode_count: 0u32, pad: 0u32,
+    }
+}
+
+/// One libinput device as reported by the host. Must match WmDrmInputDevice
+/// in wayland_host.c field for field.
+@repr(C) @derive(Copy)
+pub struct WmDrmInputDevice {
+    pub sysname: [u8; 32],
+    pub name: [u8; 64],
+    pub caps: u32,
+    pub pad: u32,
+}
+
+pub fn WmDrmInputDevice.zero() -> WmDrmInputDevice {
+    WmDrmInputDevice { sysname: [0u8; 32], name: [0u8; 64], caps: 0u32, pad: 0u32 }
+}
+
+/// Touch events have no WLEV kind in the nested vocabulary; the DRM host
+/// reuses the next free numbers and this layer translates them itself.
+pub const WLDRM_EV_TOUCH_BEGIN: u32 = 21u32
+pub const WLDRM_EV_TOUCH_END: u32 = 22u32
+
+/// DRM event translation: touch kinds are DRM-only, everything else is the
+/// shared nested translation.
+pub fn drm_event_to_backend(ev: WmwlEvent, bars: WlBarList) -> Option<BackendEvent> {
+    if ev.kind == WLDRM_EV_TOUCH_BEGIN {
+        return Option<BackendEvent>.Some(BackendEvent.TouchBegin { win: ev.win })
+    }
+    if ev.kind == WLDRM_EV_TOUCH_END {
+        return Option<BackendEvent>.None
+    }
+    wmwl_event_to_backend(ev, bars)
+}
+
+/// Output list to monitor outputs: names from the wire field, rectangles from
+/// the automatic layout compaction (gap-free, left to right at y=0).
+pub fn drm_outputs_to_backend(raw: [WmDrmOutput], count: u64) -> Vec<BackendOutput> {
+    let n = if count > 16u64 { 16u64 } else { count }
+    let placements: Vec<DrmPlacement> = []
+    let i: u64 = 0
+    while i < n {
+        let o = raw[i]
+        if o.enabled != 0u32 && o.width > 0i32 && o.height > 0i32 {
+            placements.push(DrmPlacement {
+                name: cstr_at(o.name),
+                rect: Rect { x: 0i32, y: 0i32, w: o.width, h: o.height },
+                automatic: true,
+            })
+        }
+        i += 1
+    }
+    let placed = drm_compact_layout(placements)
+    let out: Vec<BackendOutput> = []
+    for p in placed.view_of() {
+        out.push(BackendOutput.new(p.name.clone(), p.rect))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Host-facing helpers
+// ---------------------------------------------------------------------------
+
+/// Apply the WM's input configuration to every tracked libinput device: read
+/// the device list, resolve each device's patch in Blood, then push the flat
+/// settings to the host. Port of Rust reconfigure_all_devices.
+pub fn drm_apply_input_config(handle: u64, configs: Map<str, InputCfgPatch>) needs { WlHost } {
+    let raw: [WmDrmInputDevice; 16] = [WmDrmInputDevice.zero(); 16]
+    let total = WlHost.drm_input_devices(handle, mut raw)
+    let n = if total.to_u64() > 16u64 { 16u64 } else { total.to_u64() }
+    let i: u64 = 0
+    while i < n {
+        let dev = raw[i]
+        let type_key = drm_device_type_key(dev.caps)
+        let flat = drm_libinput_config(drm_resolve_device_patch(configs, type_key))
+        let speed_x1000 = (flat.accel_speed * 1000.0).to_i32()
+        let speed_set = if flat.accel_speed_set { 1i32 } else { 0i32 }
+        let _ = WlHost.drm_input_config(
+            handle, i.to_u32(), flat.tap, flat.natural_scroll, flat.accel_profile,
+            speed_x1000, speed_set, flat.left_handed,
+        )
+        i += 1
+    }
+}
+
+/// Lid policy step: query the switch, re-evaluate when it changed, and
+/// disable/enable outputs through the host. Returns whether anything was
+/// applied (the caller repaints when it was).
+pub fn drm_apply_lid_policy(mut state: LidPolicyState, handle: u64) -> (LidPolicyState, bool) needs { WlHost } {
+    let lid = WlHost.drm_lid_state(handle)
+    if lid < 0i32 { return (state, false) }
+    let closed = lid == 1i32
+    if !LidPolicyState.set_closed(mut state, closed) { return (state, false) }
+    let raw: [WmDrmOutput; 16] = [WmDrmOutput.zero(); 16]
+    let total = WlHost.drm_outputs(handle, mut raw)
+    let n = if total.to_u64() > 16u64 { 16u64 } else { total.to_u64() }
+    let entries: Vec<LidOutputEntry> = []
+    let i: u64 = 0
+    while i < n {
+        entries.push(LidOutputEntry {
+            index: i.to_u32(),
+            internal: raw[i].internal != 0u32,
+            enabled: raw[i].enabled != 0u32,
+        })
+        i += 1
+    }
+    let action = LidPolicyState.evaluate(mut state, entries)
+    let j: u64 = 0
+    while j < n {
+        let bit = drm_crtc_bit(j.to_u32())
+        if action.disable_mask & bit != 0u32 {
+            let _ = WlHost.drm_set_output_enabled(handle, j.to_u32(), 0i32)
+        }
+        if action.enable_mask & bit != 0u32 {
+            let _ = WlHost.drm_set_output_enabled(handle, j.to_u32(), 1i32)
+        }
+        j += 1
+    }
+    let applied = action.disable_mask != 0u32 || action.enable_mask != 0u32
+    (state, applied)
+}
+
+/// Apply one backend-neutral effect through the shared Wayland host ops
+/// (the compositor side is identical for nested and DRM; only output/input
+/// ownership differs).
+pub fn drm_apply_effect(handle: u64, one: Effect) needs { WlHost } {
+    match one {
+        .Configure { win, rect } => {
+            let _ = WlHost.configure(handle, win, rect.x, rect.y, rect.w, rect.h)
+        }
+        .SetBorder { win, width } => {
+            let _ = WlHost.set_border(handle, win, width, WL_BORDER_PIXEL)
+        }
+        .MapWin(win) => { let _ = WlHost.map(handle, win) }
+        .UnmapWin(win) => { let _ = WlHost.unmap(handle, win) }
+        .RaiseWin(win) => { let _ = WlHost.raise(handle, win) }
+        .FocusWin(win) => { let _ = WlHost.focus(handle, win) }
+        .UnfocusWin(win) => {
+            let _ = win
+            let _ = WlHost.focus(handle, 0u32)
+        }
+        .KillWin(win) => { let _ = WlHost.kill(handle, win) }
+        .CloseGraceful(win) => { let _ = WlHost.close_win(handle, win) }
+        .WarpPointer { x, y } => { let _ = WlHost.warp_pointer(handle, x, y) }
+        .SetFullscreenAtom { win, on } => {
+            let _ = WlHost.set_fullscreen(handle, win, if on { 1i32 } else { 0i32 })
+        }
+        .SetMaximizedAtom { win, vert, horz } => {
+            let _ = WlHost.set_maximized(
+                handle, win,
+                if vert { 1i32 } else { 0i32 },
+                if horz { 1i32 } else { 0i32 },
+            )
+        }
+        .SetUrgency { win, urgent } => {
+            // TODO: no urgency protocol for xdg-shell clients.
+            let _ = (win, urgent)
+        }
+        .Spawn { argv } => { let _ = argv }
+        .ShellSpawn { command } => { let _ = command }
+        .SetActiveMode { name } => { let _ = name }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The Backend layer
+// ---------------------------------------------------------------------------
+//
+// Wiring into main.blood (NOT changed by this backend; exact lines needed):
+//
+// In `main()`, replace the "drm" arm body with:
+//     "drm" => provide { WlHost } { drm_session() },
+//
+// and add next to `wayland_session`:
+//
+// fn drm_session() -> u8 needs { WlHost, std.sys.Host } {
+//     let seat = drm_seat_name(std.sys.Env.var("SEAT"))
+//     let handle = WlHost.drm_open(seat)
+//     if handle == 0u64 {
+//         let _ = std.sys.Stdio.eprintln("instantwm: cannot open the DRM session\n")
+//         1u8
+//     } else {
+//         let cfg = load_effective_config()
+//         let _ = WlHost.fonts_load(
+//             handle,
+//             cfg.fonts.text_family, (cfg.fonts.text_size * 10.0).to_i32(),
+//             cfg.fonts.icon_family, (cfg.fonts.icon_size * 10.0).to_i32(),
+//         )
+//         drm_apply_input_config(handle, cfg.input.clone())
+//         provide { WaylandTextMetrics(handle), WaylandDrmBackend(handle) } {
+//             run_session(move cfg)
+//         }
+//         WlHost.drm_close(handle)
+//     }
+// }
+//
+// `run_session` already drives the shared runtime; the DRM layer supplies
+// outputs, input and bars, and the lid policy runs from `next_event`.
+
+pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
+    let bars: std.cell.Cell<WlBarList> = std.cell.Cell.new(WlBarList.empty())
+    let pointer: std.cell.Cell<WmwlPoint> = std.cell.Cell.new(WmwlPoint { x: 0i32, y: 0i32 })
+    let session: std.cell.Cell<DrmSessionState> = std.cell.Cell.new(DrmSessionState.new())
+
+    fn fd() -> i32 { WlHost.drm_fd(handle) }
+
+    fn next_event() -> Option<BackendEvent> {
+        // Session (VT) events first: a paused session must not render, and a
+        // resume marks every output dirty before the next poll.
+        let st = std.cell.Cell.get(session)
+        let n: u64 = 0
+        while n < 16u64 {
+            let kind = WlHost.drm_take_session_event(handle)
+            if kind == DRM_SESSION_EVENT_NONE { break }
+            let act = DrmSessionState.step(mut st, kind)
+            if act.render { let _ = WlHost.drm_repaint(handle) }
+            if act.reprobe { let _ = WlHost.drm_reprobe(handle) }
+            n += 1
+        }
+        std.cell.Cell.set(session, st)
+        let ev: WmwlEvent = WmwlEvent.zero()
+        if WlHost.drm_poll_event(handle, mut ev) != 1i32 {
+            return Option<BackendEvent>.None
+        }
+        if ev.kind == WLEV_MOTION || ev.kind == WLEV_BUTTON_PRESS || ev.kind == WLEV_BUTTON_RELEASE {
+            std.cell.Cell.set(pointer, WmwlPoint { x: ev.x, y: ev.y })
+        }
+        drm_event_to_backend(ev, std.cell.Cell.get(bars))
+    }
+
+    fn flush() { let _ = WlHost.drm_flush(handle) }
+
+    fn apply(one: Effect) { drm_apply_effect(handle, one) }
+
+    fn screen_rect() -> Rect {
+        let scr: WmwlScreen = WmwlScreen { width: 0i32, height: 0i32 }
+        if WlHost.drm_screen(handle, mut scr) != 1i32 {
+            return Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }
+        }
+        Rect { x: 0i32, y: 0i32, w: scr.width, h: scr.height }
+    }
+
+    fn outputs() -> Vec<BackendOutput> {
+        let raw: [WmDrmOutput; 16] = [WmDrmOutput.zero(); 16]
+        let total = WlHost.drm_outputs(handle, mut raw)
+        let outs = drm_outputs_to_backend(raw, total.to_u64())
+        if outs.is_empty() {
+            return [BackendOutput.new("DRM-1", Rect { x: 0i32, y: 0i32, w: 1280i32, h: 720i32 })]
+        }
+        outs
+    }
+
+    fn read_props(win: u32) -> WindowProps {
+        let raw: WmwlProps = WmwlProps.zero()
+        if WlHost.read_props(handle, win, mut raw) != 1i32 {
+            return WindowProps.new(win)
+        }
+        wmwl_props_to_window_props(raw)
+    }
+
+    fn create_bar(mon_id: u64, rect: Rect) -> u32 {
+        let _ = mon_id
+        let win = WlHost.create_bar(handle, rect.x, rect.y, rect.w, rect.h)
+        if win == 0u32 { return 0u32 }
+        std.cell.Cell.set(bars, WlBarList.push(std.cell.Cell.get(bars), win))
+        win
+    }
+
+    fn paint_bar(win: u32, list: PaintList) {
+        if WlHost.draw_begin(handle, win, list.width, list.height) != 1i32 { return }
+        for item in list.items.view_of() {
+            match item {
+                .Rect { x, y, w, h, color } => {
+                    let _ = WlHost.draw_rect(handle, x, y, w, h, wl_paint_argb(color))
+                }
+                .Text { x, y, text, color, bg, role, clip_w } => {
+                    let _ = bg
+                    let role_num = match role {
+                        .Text => 0u32,
+                        .Icon => 1u32,
+                    }
+                    let baseline = y + WlHost.font_ascent(handle, role_num)
+                    let _ = WlHost.draw_text(handle, x, baseline, text, wl_paint_argb(color), role_num, clip_w)
+                }
+                .Blit { x, y, w, h, rgba } => {
+                    let _ = WlHost.draw_image(handle, rgba.view_of(), x, y, w, h)
+                }
+            }
+        }
+        let _ = WlHost.draw_present(handle, win)
+    }
+
+    fn grab_bindings(binds: Vec<Keybind>, buttons: Vec<MouseBind>) {
+        // The compositor owns all input; the WM matches bindings itself.
+        let _ = binds.len()
+        let _ = buttons.len()
+    }
+
+    fn numlock_mask() -> u16 { 0u16 }
+
+    fn pointer_location() -> Option<Point> {
+        let p = std.cell.Cell.get(pointer)
+        Option<Point>.Some(Point { x: p.x, y: p.y })
+    }
+
+    fn set_cursor(shape: u32) { let _ = WlHost.set_cursor(handle, shape) }
+
+    fn grab_server() {
+        // TODO(hw): freeze the DRM/libinput queue while a WM grab is active.
+    }
+
+    fn ungrab_server() {}
+
+    fn begin_interactive(win: u32, resize: bool) {
+        // TODO: the WM drives drags by applying Configure effects itself, as
+        // in the nested backend; no server-side interactive grab is needed.
+        let _ = (win, resize)
+    }
+}
