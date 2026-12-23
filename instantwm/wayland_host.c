@@ -39,6 +39,23 @@
  *   wayland.blood; keep both sides in sync.
  * - Functions returning int32 answer 1/0 (ok/failed) unless documented.
  *
+ * Protocol sources
+ * ----------------
+ * xdg-shell.xml (from wayland-protocols) and wlr-layer-shell-unstable-v1.xml
+ * (from wlroots) are vendored next to this file; the generated protocol
+ * sources/headers are produced with:
+ *
+ *   wayland-scanner server-header xdg-shell.xml xdg-shell-server-protocol.h
+ *   wayland-scanner client-header xdg-shell.xml xdg-shell-client-protocol.h
+ *   wayland-scanner private-code  xdg-shell.xml xdg-shell-protocol.c
+ *   wayland-scanner server-header wlr-layer-shell-unstable-v1.xml \
+ *       wlr-layer-shell-unstable-v1-server-protocol.h
+ *   wayland-scanner private-code  wlr-layer-shell-unstable-v1.xml \
+ *       wlr-layer-shell-unstable-v1-protocol.c
+ *
+ * The client header is only used for the parent-side host window; the
+ * interface symbols it declares are defined by xdg-shell-protocol.c.
+ *
  * Known limitations (documented TODOs in place):
  * - No DRM/libinput session; input comes from the parent seat only.
  * - Clipboard/data-device transfers are accepted but not implemented.
@@ -581,6 +598,16 @@ static void buffer_gl_free(WmwlBuffer *b) {
     b->tex_valid = 0;
 }
 
+static void pool_unref(WmwlShmPool *pool) {
+    if (pool == NULL) return;
+    pool->refs--;
+    if (pool->refs <= 0) {
+        if (pool->data != NULL && pool->size > 0) munmap(pool->data, pool->size);
+        if (pool->fd >= 0) close(pool->fd);
+        free(pool);
+    }
+}
+
 static void buffer_resource_destroy(struct wl_resource *res) {
     WmwlBuffer *b = wl_resource_get_user_data(res);
     if (b == NULL) return;
@@ -593,14 +620,7 @@ static void buffer_resource_destroy(struct wl_resource *res) {
     wl_list_remove(&b->link);
     WmwlShmPool *pool = b->pool;
     free(b);
-    if (pool != NULL) {
-        pool->refs--;
-        if (pool->refs <= 0) {
-            if (pool->data != NULL && pool->size > 0) munmap(pool->data, pool->size);
-            if (pool->fd >= 0) close(pool->fd);
-            free(pool);
-        }
-    }
+    pool_unref(pool);
 }
 
 static void buffer_destroy_req(struct wl_client *client, struct wl_resource *res) {
@@ -614,17 +634,13 @@ static const struct wl_buffer_interface buffer_impl = {
 
 static void shm_pool_destroy_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
-    WmwlShmPool *pool = wl_resource_get_user_data(res);
-    wl_resource_set_user_data(res, NULL);
-    if (pool != NULL) {
-        pool->refs--;
-        if (pool->refs <= 0) {
-            if (pool->data != NULL && pool->size > 0) munmap(pool->data, pool->size);
-            if (pool->fd >= 0) close(pool->fd);
-            free(pool);
-        }
-    }
     wl_resource_destroy(res);
+}
+
+/* Runs on both the destroy request and client disconnect. */
+static void shm_pool_resource_destroy(struct wl_resource *res) {
+    WmwlShmPool *pool = wl_resource_get_user_data(res);
+    pool_unref(pool);
 }
 
 static void shm_pool_create_buffer(struct wl_client *client, struct wl_resource *res,
@@ -720,7 +736,7 @@ static void shm_create_pool(struct wl_client *client, struct wl_resource *res, u
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(pres, &shm_pool_impl, pool, NULL);
+    wl_resource_set_implementation(pres, &shm_pool_impl, pool, shm_pool_resource_destroy);
 }
 
 static const struct wl_shm_interface shm_impl = {
@@ -1008,6 +1024,15 @@ static void surface_free(WmwlSurface *s) {
     popup_remove(s);
     focus_clear_if(h, s);
     if (h->hover_win == s->id) h->hover_win = 0;
+    /* Drop any remaining references before the surface goes away. */
+    WmwlPtr *p;
+    wl_list_for_each(p, &h->pointer_resources, link) {
+        if (p->focused == s) p->focused = NULL;
+    }
+    WmwlKbd *k;
+    wl_list_for_each(k, &h->keyboard_resources, link) {
+        if (k->focused == s) k->focused = NULL;
+    }
     surface_detach_buffer(s);
     surface_send_frame_done(s, now_ms());
     WmwlSurface *child, *ctmp;
@@ -1205,7 +1230,15 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
             push_event(h, event_new(WM_EVENT_EXPOSE, s->id));
         }
         if (!s->buffer && s->drawable) {
+            /* The client withdrew its content: same meaning as an X11
+             * unmap. Reset the request state so a later re-attach maps it
+             * again through the WM (a fresh MapRequest). */
             s->drawable = 0;
+            s->wm_mapped = 0;
+            s->map_requested = 0;
+            s->ever_committed = 0;
+            stack_remove(s);
+            focus_clear_if(h, s);
             WmwlEvent ev = event_new(WM_EVENT_UNMAP_NOTIFY, s->id);
             ev.mode = 0;
             push_event(h, ev);
@@ -3855,6 +3888,9 @@ out_win:
     st_pump(h, c, 4);
 out:
     wl_registry_destroy(reg);
+    if (st.xdg != NULL) xdg_wm_base_destroy(st.xdg);
+    if (st.shm != NULL) wl_shm_destroy(st.shm);
+    if (st.compositor != NULL) wl_compositor_destroy(st.compositor);
     wl_display_flush(c);
     wl_display_disconnect(c);
     return rc;

@@ -38,7 +38,16 @@ Rewrite of instantWM (Rust, `../instantWM`) in Blood. Package: `instantwm/`
 - **Bar** (`bar.blood`): snapshot model, tag/window schemes, i3bar block
   parsing, paint list, exact hit-test order.
 - **IPC** (`ipc.blood`): request/response types over std.Json, pure query
-  dispatcher, socket path rules.
+  dispatcher, socket path rules; `ipc_server.blood` binds/accepts/routes.
+- **Bar runtime** (`bar_runtime.blood`), **status source** (`status_source.blood`,
+  i3bar protocol, i3status-rs autodetect, clock fallback).
+- **Overview** (`overview.blood`), **menus** (`menus.blood`), **desktop
+  integration** (`desktop.blood`: hooks, autostart, persist-config, reload),
+  **ctl client** (`ctl.blood`).
+- **Wayland backend** (`wayland_host.c` ~3.9k lines, `wayland.blood`,
+  `wayland_backend.blood`): nested compositor over libwayland-server with a
+  parent-side host window, EGL/GLES2 composition, xdg-shell + layer-shell,
+  shm buffers, seat input via xkbcommon, headless mode for tests.
 
 Tests: `blood test --engine vm` (debug), `blood test --release --engine native`
 under `xvfb-run` for the host tests, plus property tests in `verify_tests.blood`
@@ -46,16 +55,19 @@ under `xvfb-run` for the host tests, plus property tests in `verify_tests.blood`
 
 ## Not done yet
 
-- Bar painting isn't driven by the runtime yet (bar windows exist, the scene
-  builder isn't called from the loop), hover/mouse on the bar.
-- IPC server loop (accept/read/respond) and the `instantwmctl` client binary.
-- Status command source (i3status-rs autodetect, plain text fallback,
-  click events), systray (XEmbed), layout menu / window menu / property UI.
-- Overview arrangement, animations, monitor configuration policy,
-  wallpaper, hooks, autostart, persist-config.
-- Mouse interactions beyond basic drag (resize edges, tag dragging, slop).
-- Wayland backend (planned: wlroots host over C FFI; `nested`/`drm` print
-  "not implemented yet").
+- Runtime wiring of desktop integration: `run_exec_once`/autostart/hooks/
+  wallpaper spawns, IPC `reload` -> `reload_config`, `INSTANTWM_SOCKET` export.
+- `instantwmctl` needs a second binary entry (single `entry` per package).
+- Systray (XEmbed), layout/window menu and property editor UI presentation,
+  animations, monitor configuration policy, mouse workflows beyond drags
+  (resize edges, tag dragging, slop drawing).
+- Wayland: no DRM/libinput session (nested only), clipboard transfer,
+  popup constraint math, layer exclusive zones, screenshots, systray;
+  XWayland absent.
+- Bar text measurement uses a 7px/byte fallback until backend metrics flow.
+- `focus in overview`/hover polish and per-feature tests keep growing.
+
+Tests: 259 pass on the VM engine; 285 pass natively (under Xvfb).
 
 ## Known environment notes
 
