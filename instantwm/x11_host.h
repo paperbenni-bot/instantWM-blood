@@ -275,7 +275,10 @@ extern WmHost g_host __asm__("x11_g_host");
 
 /* --- x11_core.c: host state, connection lifecycle, error handling, atom cache, event pump --- */
 int host_ready(void);
-const char *cstr_arg(const uint8_t *data, size_t len, char *buf, size_t cap) __asm__("x11_cstr_arg");
+/* Defined in host_text_util.c (shared with the Wayland host). */
+const char *cstr_arg(const uint8_t *data, size_t len, char *buf, size_t cap);
+/* One-shot stderr warning for a backend table overflow (see x11_core.c). */
+void wm_warn_once(uint32_t slot);
 uint32_t atom_intern_cached(const char *name);
 int check_void(xcb_void_cookie_t cookie);
 uint64_t wm_open(const uint8_t *display, size_t display_len);
