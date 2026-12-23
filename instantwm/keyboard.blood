@@ -1,0 +1,160 @@
+namespace instantwm
+
+// Key chord dispatch: binding scopes, sticky-lock cleanup, placement-mode
+// chord rules, mode reset. Ported from Rust src/keyboard.rs.
+
+pub const MODKEY: u16 = MOD_SUPER
+
+pub enum BindingScope { Mode, Global, Desktop }
+
+/// Which tables apply for a mode, in priority order, and whether the mode is
+/// transient (resets to default after one binding).
+pub fn binding_scopes(cfg: EffectiveConfig, selected_client: Option<u32>, mode: ActiveMode) -> (Vec<BindingScope>, bool) {
+    match mode {
+        .PlacementSession => ([BindingScope.Mode], false),
+        .Named(name) => {
+            let transient = match cfg.modes.lookup(name.clone()) {
+                .Some(m) => m.transient,
+                .None => false,
+            }
+            ([BindingScope.Mode, BindingScope.Global, BindingScope.Desktop], transient)
+        }
+        _ => {
+            let desktop = desktop_bindings_enabled(selected_client, mode.clone())
+            if desktop {
+                ([BindingScope.Global, BindingScope.Desktop], false)
+            } else {
+                ([BindingScope.Global], false)
+            }
+        }
+    }
+}
+
+/// Desktop bindings apply in the default mode with no client selected, and in
+/// overview or named modes regardless of selection.
+pub fn desktop_bindings_enabled(selected_client: Option<u32>, mode: ActiveMode) -> bool {
+    match mode {
+        .Default => selected_client.is_none(),
+        .Overview | .Named(_) => true,
+        .PlacementSession => false,
+    }
+}
+
+fn scope_table(cfg: EffectiveConfig, scope: BindingScope, mode: ActiveMode) -> Vec<Keybind> {
+    match scope {
+        .Global => cfg.global_keybinds.clone(),
+        .Desktop => cfg.desktop_keybinds.clone(),
+        .Mode => match mode {
+            .PlacementSession => placement_default_keybinds(),
+            .Named(name) => match cfg.modes.lookup(name) {
+                .Some(m) => m.keybinds.clone(),
+                .None => [],
+            },
+            _ => [],
+        },
+    }
+}
+
+pub struct KeyResolution { pub action: KeyAction, pub transient: bool }
+
+pub fn resolve_key_action(
+    cfg: EffectiveConfig, selected_client: Option<u32>, mode: ActiveMode,
+    keysym: u32, binding_mask: u16, numlock_mask: u16,
+) -> Option<KeyResolution> {
+    let (scopes, transient) = binding_scopes(cfg.clone(), selected_client, mode.clone())
+    let want = keysym_for_binding(keysym)
+    for scope in scopes.view_of() {
+        let table = scope_table(cfg.clone(), scope.clone(), mode.clone())
+        for k in table.view_of() {
+            if keysym_for_binding(k.keysym) == want && mod_clean(k.mods, numlock_mask) == binding_mask {
+                return .Some(KeyResolution { action: k.action.clone(), transient })
+            }
+        }
+    }
+    .None
+}
+
+/// Reset to default mode (also leaves overview restoring the previous view).
+pub fn reset_mode(mut s: CoreState) -> Vec<Effect> {
+    if s.mode == .Overview {
+        let _ = CoreState.exit_overview(mut s, .RestorePrevious)
+    }
+    if s.mode == .PlacementSession {
+        let _ = placement_cancel(mut s)
+    }
+    s.mode = .Default
+    []
+}
+
+/// Handle one key press. Returns whether the WM consumed the key.
+pub fn handle_keysym(mut s: CoreState, keysym: u32, mod_mask: u16, numlock_mask: u16) -> (bool, Vec<Effect>) {
+    let cleaned = mod_clean(mod_mask, numlock_mask)
+    let placement_active = s.mode == .PlacementSession
+    let binding_mask = if placement_active { cleaned & (65535u16 ^ MOD_SUPER) } else { cleaned }
+
+    // Super + Escape always resets to default mode
+    if s.mode != .Default && keysym == XK_ESCAPE && cleaned == mod_clean(MODKEY, numlock_mask) {
+        return (true, reset_mode(mut s))
+    }
+
+    let sel = CoreState.selected_window(s)
+    let resolved = resolve_key_action(s.config.clone(), sel, s.mode.clone(), keysym, binding_mask, numlock_mask)
+    match resolved {
+        .Some(r) => {
+            let fx = execute_action(mut s, r.action.clone())
+            let out = fx
+            if r.transient {
+                for e in reset_mode(mut s).view_of() { out.push(e.clone()) }
+            }
+            (true, out)
+        }
+        .None => {
+            if placement_active {
+                if !is_modifier_keysym(keysym) {
+                    let fx = placement_cancel(mut s)
+                    return (true, fx)
+                }
+                (true, [])
+            } else {
+                (false, [])
+            }
+        }
+    }
+}
+
+pub fn is_modifier_keysym(keysym: u32) -> bool {
+    (keysym >= 65505 && keysym <= 65516) || keysym == 65511 || keysym == 65512 || keysym == 65509 || keysym == 65406
+}
+
+/// Passive bindings the backend must currently grab.
+pub fn passive_bindings(cfg: EffectiveConfig, selected_client: Option<u32>, mode: ActiveMode) -> Vec<Keybind> {
+    let (scopes, _) = binding_scopes(cfg.clone(), selected_client, mode.clone())
+    let out: Vec<Keybind> = []
+    for scope in scopes.view_of() {
+        for k in scope_table(cfg.clone(), scope.clone(), mode.clone()).view_of() {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+/// Numlock mask discovery from the modifier map + keysym table (X11).
+/// `modifier_map` is the 8 x 8 keycode rows; `keysym_of` resolves a keycode.
+pub fn numlock_mask(modifier_map: [u8; 64], keysym_of: [u32; 256]) -> u16 {
+    let mask: u16 = 0
+    let mod_idx: u64 = 0
+    while mod_idx < 8 {
+        let j: u64 = 0
+        while j < 8 {
+            let kc = modifier_map[mod_idx * 8 + j]
+            if kc != 0 && keysym_of[kc.to_u64()] == 65407 {
+                mask = mask | (1 << mod_idx).to_u16()
+            }
+            j += 1
+        }
+        mod_idx += 1
+    }
+    mask
+}
+
+pub const XK_NUM_LOCK: u32 = 65407

@@ -1,0 +1,293 @@
+namespace instantwm
+
+// Client lifecycle: manage (adopt), unmanage, visibility projection.
+// Ported from Rust src/client/lifecycle.rs, src/client/visibility.rs,
+// src/backend/x11/visibility.rs (park/unmap policy) and the wayland
+// window/lifecycle mapping rules.
+
+/// Backend-supplied window metadata read before managing.
+pub struct WindowProps {
+    pub win: u32,
+    pub class_name: str,
+    pub instance: str,
+    pub title: str,
+    pub pid: u32,
+    pub startup_id: Option<str>,
+    pub transient_for: Option<u32>,
+    pub wm_state_iconic: bool,
+    pub override_redirect: bool,
+    pub size_hints: SizeHints,
+    pub size_hints_valid: bool,
+    pub never_focus: bool,
+    pub urgent: bool,
+    pub dialog_type: bool,
+    pub border_width: i32,
+    pub geo: Rect,
+    pub desktop_hint: Option<i64>,
+}
+
+pub fn WindowProps.new(win: u32) -> WindowProps {
+    WindowProps {
+        win, class_name: "", instance: "", title: "", pid: 0,
+        startup_id: .None, transient_for: .None, wm_state_iconic: false,
+        override_redirect: false, size_hints: SizeHints.empty(),
+        size_hints_valid: false, never_focus: false, urgent: false,
+        dialog_type: false, border_width: BORDER_PX,
+        geo: Rect { x: 0, y: 0, w: 1, h: 1 }, desktop_hint: .None,
+    }
+}
+
+/// Where a new window lands: transient parent first, then a pending launch
+/// match, then the selected monitor's selected tags (never the overview
+/// projection).
+pub fn launch_target(s: CoreState, props: WindowProps) -> LaunchContext {
+    // transient parent
+    match props.transient_for {
+        .Some(parent) => {
+            match Model.client_location(s.model, parent) {
+                .Some((mi, _)) => {
+                    let mon = s.model.monitors.get_cloned(mi) ?? return LaunchContext { monitor_id: s.model.selected_mon, tags: tag_raw(tag_single(1)), floating: false }
+                    let cli = CoreState.client(s, parent) ?? return LaunchContext { monitor_id: mon.id, tags: Monitor.selected_tags(mon), floating: false }
+                    return LaunchContext { monitor_id: mon.id, tags: cli.tags, floating: true }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match s.selected_monitor() {
+        .Some(mon) => LaunchContext { monitor_id: mon.id, tags: Monitor.selected_tags(mon), floating: false },
+        .None => LaunchContext { monitor_id: s.model.selected_mon, tags: tag_raw(tag_single(1)), floating: false },
+    }
+}
+
+/// Adopt a new window into the model.
+pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<Effect> {
+    if props.override_redirect { return [] }
+    if s.model.client_location(props.win).is_some() { return [] }
+    let target = launch_target(s, props.clone())
+    let mon = match Model.monitor_index(s.model, target.monitor_id) {
+        .Some(mi) => s.model.monitors.get_cloned(mi),
+        .None => Option<Monitor>.None,
+    }
+    let monitor = match mon { .Some(m) => m, .None => return [] }
+
+    let c = Client.new(props.win)
+    c.title = props.title.clone()
+    c.geo = props.geo
+    c.old_geo = props.geo
+    c.size_hints = props.size_hints
+    c.size_hints_valid = props.size_hints_valid
+    c.border_width = if props.border_width > 0 { props.border_width } else { BORDER_PX }
+    c.old_border_width = c.border_width
+    c.never_focus = props.never_focus
+    c.is_urgent = props.urgent
+    c.transient_for = props.transient_for
+    c.tags = target.tags
+    c.mode = if target.floating { ClientMode.floating() } else { ClientMode.tiled() }
+    c.is_fixed_size = SizeHints.is_fixed_size(props.size_hints)
+
+    // identity scratchpad promotion before rules
+    let ident = scratchpad_identity_name(props.class_name.clone(), props.instance.clone())
+    let promoted = false
+    let prior_selected: Option<u32> = .None
+    match ident {
+        .Some(name) => {
+            if s.model.scratchpad_find(name.clone()).is_none() {
+                let content = CoreState.visible_content_rect(s)
+                prior_selected = monitor.selected
+                let fx0 = promote_to_scratchpad(mut s.model, props.win, name.clone(), .None, content)
+                let _ = fx0
+                c = CoreState.client(s, props.win) ?? c
+                promoted = true
+            }
+        }
+        .None => {}
+    }
+    let _ = prior_selected
+
+    // existing scratchpad (same name already managed elsewhere): title only
+    if !promoted {
+        // rules: first matching pending-tmp rule beats config rules
+        let rule: Option<Rule> = .None
+        // (pending tmp rules live in the runtime; it calls rules.blood helpers)
+        for r in s.config.rules.view_of() {
+            if r.matches(props.class_name.clone(), props.instance.clone(), props.title.clone()) {
+                rule = .Some(r.clone())
+                break
+            }
+        }
+        let scratchpad_promoted = false
+        match rule {
+            .Some(r) => {
+                match r.scratchpad {
+                    .Some(name) => {
+                        if s.model.scratchpad_find(name.clone()).is_none() {
+                            let content = CoreState.visible_content_rect(s)
+                            let _ = promote_to_scratchpad(mut s.model, props.win, name.clone(), .None, content)
+                            c = CoreState.client(s, props.win) ?? c
+                            scratchpad_promoted = true
+                        } else {
+                            // duplicate name: stays FLOATING, never tiles
+                            c.mode.placement = .Floating
+                            c.geo = Rect {
+                                x: Monitor.work_rect(monitor).x + (Monitor.work_rect(monitor).w - c.geo.w) / 2,
+                                y: Monitor.work_rect(monitor).y + (Monitor.work_rect(monitor).h - c.geo.h) / 2,
+                                w: c.geo.w, h: c.geo.h,
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                let work = Monitor.work_rect(monitor)
+                let valid = tag_all(s.config.tags.count)
+                let fx = apply_rule_to_client(
+                    mut c, r.clone(), props.class_name.clone(), work, valid, true, scratchpad_promoted,
+                )
+                // the rule mutates the local client (not yet in the model)
+                let _ = fx
+            }
+            .None => {}
+        }
+        // default floating classification
+        if !scratchpad_promoted {
+            if props.dialog_type || props.transient_for.is_some() || c.is_fixed_size {
+                c.mode.placement = .Floating
+            }
+            // tags fallback: never empty
+            if c.tags == 0 {
+                c.tags = target.tags
+            }
+        }
+    }
+    // _NET_WM_DESKTOP restore hint: index = monitor_pos * tag_count + tag
+    match props.desktop_hint {
+        .Some(d) if !promoted => {
+            if d == 4294967295i64 {
+                c.is_sticky = true
+            } else if d >= 0 {
+                let per_mon = s.config.tags.count.to_i64()
+                if per_mon > 0 {
+                    let mon_pos = d / per_mon
+                    let tag_idx = d % per_mon
+                    if mon_pos < s.model.monitors.len().to_i64() {
+                        let tm = s.model.monitors.get_cloned(mon_pos.to_u64()) ?? monitor
+                        c.tags = tag_raw(tag_single(tag_idx.to_u32() + 1))
+                        let _ = tm
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let win = props.win
+    let added = s.model.add_client(monitor.id, move c)
+    if !added { return [] }
+    let effects: Vec<Effect> = [.MapWin(win), .RaiseWin(win)]
+    // arrange the owning monitor
+    let plan = arrange_monitor(mut s.model, monitor.id, s.config.layout.gaps(), s.config.window.border_width, s.config.window.resize_hints)
+    for (w, b) in plan.borders.view_of() { effects.push(.SetBorder { win: w.clone(), width: b.clone() }) }
+    for mv in plan.moves.view_of() { effects.push(.Configure { win: mv.win, rect: mv.rect }) }
+    for mv in plan.fullscreen_moves.view_of() { effects.push(.Configure { win: mv.win, rect: mv.rect }) }
+    // focus the new window unless iconic/never-focus
+    let focusable = !props.wm_state_iconic && !props.never_focus
+    if focusable {
+        let (_, fx) = focus_commit(mut s.model, monitor.id, .Some(win))
+        for e in fx.view_of() { effects.push(e.clone()) }
+    }
+    effects
+}
+
+/// Window gone: cancel session state, remove from the model, refocus.
+pub fn unmanage_client(mut s: CoreState, win: u32) -> Vec<Effect> {
+    if s.model.client_location(win).is_none() { return [] }
+    if s.placement.is_some() {
+        match s.placement.clone() {
+            .Some(p) => { if p.source == win { let _ = placement_cancel(mut s) } }
+            .None => {}
+        }
+    }
+    let removed = s.model.remove_client(win)
+    s.pending_hides = vec_without(s.pending_hides.clone(), win)
+    let effects: Vec<Effect> = []
+    // exit overview if it emptied on the selected monitor
+    let mon = s.selected_monitor()
+    match mon {
+        .Some(mn) => {
+            if s.mode == .Overview && mn.clients.is_empty() {
+                for e in CoreState.exit_overview(mut s, .RestorePrevious).view_of() { effects.push(e.clone()) }
+            }
+        }
+        .None => {}
+    }
+    // refocus
+    let sel_mon = s.model.selected_mon
+    let (_, fx) = focus_commit(mut s.model, sel_mon, .None)
+    for e in fx.view_of() { effects.push(e.clone()) }
+    match removed {
+        .Some(r) => {
+            let mon_id = r.monitor_id
+            let plan = arrange_monitor(mut s.model, mon_id, s.config.layout.gaps(), s.config.window.border_width, s.config.window.resize_hints)
+            for (w, b) in plan.borders.view_of() { effects.push(.SetBorder { win: w.clone(), width: b.clone() }) }
+            for mv in plan.moves.view_of() { effects.push(.Configure { win: mv.win, rect: mv.rect }) }
+        }
+        .None => {}
+    }
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Visibility projection
+// ---------------------------------------------------------------------------
+
+/// Desired mapped state for every client: visible windows map, others unmap
+/// (hidden windows and scratchpads that are not showing stay unmapped).
+/// Emits Map/Unmap only on transitions, tracked in Client.is_mapped.
+pub fn apply_visibility(mut s: CoreState) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    let mons = s.model.monitors.clone()
+    let mi: u64 = 0
+    for mon in mons.view_of() {
+        let sel = Monitor.visible_tags(mon.clone())
+        let mon2 = mon.clone()
+        let ci: u64 = 0
+        for c in mon.clients.view_of() {
+            let want = Client.is_visible(c.clone(), sel)
+            if want != c.is_mapped {
+                let cc = c.clone()
+                cc.is_mapped = want
+                mon2.clients = clients_replace_at(std.mem.take(mut mon2.clients), ci, cc)
+                if want {
+                    effects.push(.MapWin(c.win))
+                    effects.push(.RaiseWin(c.win))
+                } else {
+                    effects.push(.UnmapWin(c.win))
+                }
+            }
+            ci += 1
+        }
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
+        mi += 1
+    }
+    effects
+}
+
+/// Full layout transaction: arrange every monitor, project visibility and
+/// borders. Returns the effects in apply order (borders, moves, fullscreen,
+/// then visibility).
+pub fn layout_all(mut s: CoreState) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    let ids: Vec<u64> = []
+    for mon in s.model.monitors.view_of() { ids.push(mon.id) }
+    for id in ids.view_of() {
+        let plan = arrange_monitor(
+            mut s.model, id.clone(), s.config.layout.gaps(),
+            s.config.window.border_width, s.config.window.resize_hints,
+        )
+        for (w, b) in plan.borders.view_of() { effects.push(.SetBorder { win: w.clone(), width: b.clone() }) }
+        for mv in plan.moves.view_of() { effects.push(.Configure { win: mv.win, rect: mv.rect }) }
+        for mv in plan.fullscreen_moves.view_of() { effects.push(.Configure { win: mv.win, rect: mv.rect }) }
+    }
+    for e in apply_visibility(mut s).view_of() { effects.push(e.clone()) }
+    effects
+}
