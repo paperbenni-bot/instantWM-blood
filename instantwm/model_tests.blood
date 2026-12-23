@@ -1,0 +1,140 @@
+namespace instantwm
+
+fn two_monitor_model() -> Model {
+    let m = Model.new()
+    let tags1: Vec<Tag> = [Tag { name: "1", icon: "" }, Tag { name: "2", icon: "" }]
+    let tags2: Vec<Tag> = [Tag { name: "1", icon: "" }, Tag { name: "2", icon: "" }]
+    m.monitors.push(Monitor.new(1, 0, "DP-1", Rect { x: 0, y: 0, w: 1920, h: 1080 }, move tags1))
+    m.monitors.push(Monitor.new(2, 1, "HDMI-A-1", Rect { x: 1920, y: 0, w: 1920, h: 1080 }, move tags2))
+    m.selected_mon = 1
+    m.next_mon_id = 3
+    m
+}
+
+fn mk_client(win: u32, tags: u32) -> Client {
+    let c = Client.new(win)
+    c.tags = tags
+    c.title = "win ${win}"
+    c
+}
+
+test "add client adopts into every collection" {
+    let m = two_monitor_model()
+    assert m.add_client(1, mk_client(100, tag_single(1)))
+    assert m.client_count() == 1
+    assert m.monitor_of_client(100) == .Some(1)
+    let mon = m.monitors[0].clone()
+    assert mon.stack == [100]
+    assert mon.z_order == [100]
+    assert mon.has_client(100)
+}
+
+test "duplicate and unknown monitor rejected" {
+    let m = two_monitor_model()
+    assert m.add_client(1, mk_client(100, tag_single(1)))
+    assert !m.add_client(1, mk_client(100, tag_single(2)))
+    assert !m.add_client(999, mk_client(101, tag_single(1)))
+    assert m.client_count() == 1
+}
+
+test "remove clears all references" {
+    let m = two_monitor_model()
+    assert m.add_client(1, mk_client(100, tag_single(1)))
+    assert m.add_client(1, mk_client(101, tag_single(1)))
+    m.monitors[0].selected = .Some(100)
+    m.record_global_focus(100)
+    m.monitors[0].record_focus(tag_single(1), 100)
+    let removed = m.remove_client(100)
+    assert removed.is_some()
+    assert m.monitor_of_client(100).is_none()
+    let mon = m.monitors[0].clone()
+    assert mon.stack == [101]
+    assert mon.z_order == [101]
+    assert mon.selected.is_none()
+    assert m.focus_history.is_empty()
+}
+
+test "locked clients are not closable" {
+    let m = two_monitor_model()
+    let c = mk_client(100, tag_single(1))
+    assert m.add_client(1, c.clone())
+    assert m.client_is_closable(100)
+    // fresh locked client under a new id checks the funnel
+    let c2 = mk_client(102, tag_single(1))
+    c2.is_locked = true
+    assert m.add_client(1, move c2)
+    assert !m.client_is_closable(102)
+    assert !m.client_is_closable(555)
+}
+
+test "move client to monitor retags and preserves selection" {
+    let m = two_monitor_model()
+    assert m.add_client(1, mk_client(100, tag_single(2)))
+    m.monitors[0].selected = .Some(100)
+    m.monitors[1].set_selected_tags_with_history(tag_single(2))
+    let out = m.move_client_to_monitor(100, 2)
+    assert out.is_some()
+    let o = out ?? ClientTransferOutcome { source_monitor: 0, target_monitor: 0, was_selected: false, is_scratchpad: false, needs_arrange: false }
+    assert o.source_monitor == 1 && o.target_monitor == 2
+    assert o.was_selected
+    assert m.monitor_of_client(100) == .Some(2)
+    let mon1 = m.monitors[0].clone()
+    let mon2 = m.monitors[1].clone()
+    assert mon1.selected.is_none()
+    assert mon2.selected == .Some(100)
+    assert mon2.clients[0].tags == tag_single(2)
+}
+
+test "client visibility algebra" {
+    let c = mk_client(1, tag_single(2))
+    assert !c.is_visible(tag_single(1))
+    assert c.is_visible(tag_single(2))
+    c.is_hidden = true
+    assert !c.is_visible(tag_single(2))
+    assert c.shows_in_bar(tag_single(2))
+    c.is_sticky = true
+    c.is_hidden = false
+    assert c.is_visible(tag_single(1))
+}
+
+test "mode transitions" {
+    let t = ClientMode.tiled()
+    assert ClientMode.is_normal_tiling(t)
+    let fs = ClientMode.enter_real_fullscreen(t)
+    assert ClientMode.is_true_fullscreen(fs)
+    assert !ClientMode.has_normal_geometry(fs)
+    let back = ClientMode.restore_mode(fs)
+    assert back == t
+    // fake arming: app fullscreen request fakes instead of going real
+    let armed = ClientMode { placement: .Tiling, presentation: .FakeArmed { restore: .Normal } }
+    assert ClientMode.is_fake_armed(armed)
+    let fake_on = ClientMode.app_fullscreen_request(armed, true)
+    assert ClientMode.is_fake_fullscreen(fake_on)
+    assert ClientMode.has_normal_geometry(fake_on)
+    let fake_off = ClientMode.app_fullscreen_request(fake_on, false)
+    assert ClientMode.is_fake_armed(fake_off)
+    // toggle cycles Normal -> Armed -> Normal
+    let tg1 = ClientMode.toggle_fake(ClientMode.tiled())
+    assert ClientMode.is_fake_armed(tg1)
+    assert ClientMode.toggle_fake(tg1) == ClientMode.tiled()
+}
+
+test "selected tags view history" {
+    let mon = Monitor.new(1, 0, "DP-1", Rect { x: 0, y: 0, w: 800, h: 600 }, [])
+    assert Monitor.selected_tags(mon) == tag_single(1)
+    mon.set_selected_tags_with_history(tag_single(3))
+    assert Monitor.selected_tags(mon) == tag_single(3)
+    assert mon.prev_tag == .Some(1)
+    mon.set_selected_tags_with_history(tag_single(3) | tag_single(4))
+    // single -> multi: prev_tag becomes the previous single (3)
+    assert mon.prev_tag == .Some(3)
+}
+
+test "work rect subtracts bars" {
+    let mon = Monitor.new(1, 0, "DP-1", Rect { x: 0, y: 0, w: 1920, h: 1080 }, [])
+    mon.bar_height = 33
+    assert Monitor.work_rect(mon) == Rect { x: 0, y: 33, w: 1920, h: 1047 }
+    mon.show_bottom_bar = true
+    mon.bottom_bar_height = 16
+    assert Monitor.work_rect(mon) == Rect { x: 0, y: 33, w: 1920, h: 1031 }
+}

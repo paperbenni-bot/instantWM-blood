@@ -1,0 +1,891 @@
+namespace instantwm
+
+// Authoritative backend-neutral WM state. Ported from Rust src/model.rs,
+// src/types/client.rs (+ mode/scratchpad submodules), src/types/monitor.rs.
+//
+// Ownership invariant (unchanged from the original): each Monitor OWNS its
+// clients. A client has no monitor field, so it can never name a stale or
+// wrong monitor. adopt_client is the only way a client enters the model;
+// remove_client clears every monitor-owned reference at once.
+//
+// Blood difference: the Rust graph uses HashMap<WindowId, Client> per
+// monitor plus Vec stacks. We use Vec<Client> + linear scans: window counts
+// are small, and a single ordered Vec makes snapshot/restore and iteration
+// trivially ownership-safe with no index bookkeeping to desync.
+
+pub type WindowId = u32 where self >= 0
+pub type MonitorId = u64 where self >= 0
+
+pub const NO_WINDOW: u32 = 0
+pub const BORDER_PX: i32 = 3
+
+// ---------------------------------------------------------------------------
+// Client mode: placement x presentation (orthogonal axes, as in Rust)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum Placement { Tiling, Floating }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum BaseMode { Normal, Maximized }
+
+/// Presentation with its restore target encoded. Fake modes are instantWM's
+/// "pretend fullscreen" policy: FakeArmed (nothing advertised yet),
+/// FakeActive (advertised, but geometry/tree membership unchanged, still
+/// movable), RealFullscreen (true fullscreen).
+@derive(std.Eq, std.Show, std.Copy)
+pub enum Presentation {
+    Normal,
+    Maximized,
+    FakeArmed { restore: BaseMode },
+    RealFullscreen { restore: BaseMode },
+    FakeActive { restore: BaseMode },
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct ClientMode { pub placement: Placement, pub presentation: Presentation }
+
+pub fn ClientMode.default() -> ClientMode {
+    ClientMode { placement: .Tiling, presentation: .Normal }
+}
+
+pub fn ClientMode.tiled() -> ClientMode {
+    ClientMode { placement: .Tiling, presentation: .Normal }
+}
+
+pub fn ClientMode.floating() -> ClientMode {
+    ClientMode { placement: .Floating, presentation: .Normal }
+}
+
+pub fn Presentation.base_restore(p: Presentation) -> BaseMode {
+    match p {
+        .Normal => .Normal,
+        .Maximized => .Maximized,
+        .FakeArmed(r) => r,
+        .RealFullscreen(r) => r,
+        .FakeActive(r) => r,
+    }
+}
+
+pub fn ClientMode.is_fullscreen(m: ClientMode) -> bool {
+    match m.presentation { .RealFullscreen(_) => true, .FakeActive(_) => true, _ => false }
+}
+pub fn ClientMode.is_true_fullscreen(m: ClientMode) -> bool {
+    match m.presentation { .RealFullscreen(_) => true, _ => false }
+}
+pub fn ClientMode.is_fake_fullscreen(m: ClientMode) -> bool {
+    match m.presentation { .FakeActive(_) => true, _ => false }
+}
+pub fn ClientMode.is_fake_armed(m: ClientMode) -> bool {
+    match m.presentation { .FakeArmed(_) => true, _ => false }
+}
+pub fn ClientMode.has_maximized_presentation(m: ClientMode) -> bool {
+    Presentation.base_restore(m.presentation) == .Maximized
+}
+pub fn ClientMode.is_maximized(m: ClientMode) -> bool {
+    !ClientMode.is_true_fullscreen(m) && ClientMode.has_maximized_presentation(m)
+}
+pub fn ClientMode.has_normal_geometry(m: ClientMode) -> bool {
+    !ClientMode.is_true_fullscreen(m) && !ClientMode.has_maximized_presentation(m)
+}
+pub fn ClientMode.is_normal_tiling(m: ClientMode) -> bool {
+    m.placement == .Tiling && ClientMode.has_normal_geometry(m)
+}
+pub fn ClientMode.is_normal_floating(m: ClientMode) -> bool {
+    m.placement == .Floating && ClientMode.has_normal_geometry(m)
+}
+
+/// Only a normal floating window's own size reports may settle its geometry.
+pub fn ClientMode.size_is_authoritative(m: ClientMode, is_scratchpad: bool) -> bool {
+    ClientMode.is_normal_floating(m) && !ClientMode.is_fake_fullscreen(m) && !is_scratchpad
+}
+
+/// Restore from a fullscreen-ish presentation back to its base mode.
+pub fn Presentation.restored(p: Presentation) -> Presentation {
+    match Presentation.base_restore(p) {
+        .Normal => .Normal,
+        .Maximized => .Maximized,
+    }
+}
+
+pub fn ClientMode.restore_mode(m: ClientMode) -> ClientMode {
+    ClientMode { placement: m.placement, presentation: Presentation.restored(m.presentation) }
+}
+
+pub fn ClientMode.enter_real_fullscreen(m: ClientMode) -> ClientMode {
+    ClientMode {
+        placement: m.placement,
+        presentation: .RealFullscreen { restore: Presentation.base_restore(m.presentation) },
+    }
+}
+
+/// App-requested fullscreen (_NET_WM_STATE_FULLSCREEN add/remove).
+/// Armed windows fake it; app-off on FakeActive re-arms (Rust semantics).
+pub fn ClientMode.app_fullscreen_request(m: ClientMode, on: bool) -> ClientMode {
+    if on {
+        match m.presentation {
+            .FakeArmed(r) => ClientMode { placement: m.placement, presentation: .FakeActive { restore: r } },
+            .FakeActive(_) => m,
+            .RealFullscreen(_) => m,
+            _ => ClientMode.enter_real_fullscreen(m),
+        }
+    } else {
+        match m.presentation {
+            .FakeActive(r) => ClientMode { placement: m.placement, presentation: .FakeArmed { restore: r } },
+            .RealFullscreen(_) => ClientMode.restore_mode(m),
+            _ => m,
+        }
+    }
+}
+
+/// toggle_fake_fullscreen policy on the selected window.
+pub fn ClientMode.toggle_fake(m: ClientMode) -> ClientMode {
+    match m.presentation {
+        .Normal => ClientMode { placement: m.placement, presentation: .FakeArmed { restore: .Normal } },
+        .Maximized => ClientMode { placement: m.placement, presentation: .FakeArmed { restore: .Maximized } },
+        .FakeArmed(_) => ClientMode.restore_mode(m),
+        .RealFullscreen(r) => ClientMode { placement: m.placement, presentation: .FakeActive { restore: r } },
+        .FakeActive(r) => ClientMode { placement: m.placement, presentation: .RealFullscreen { restore: r } },
+    }
+}
+
+/// Protocol maximized projection: in a Floating lens the literal maximized
+/// presentation is advertised; otherwise placement Tiling is advertised as
+/// maximized (the tile/float switch lie from the Rust original).
+pub fn ClientMode.protocol_maximized(m: ClientMode, presentation_is_floating: bool) -> bool {
+    if presentation_is_floating {
+        ClientMode.has_maximized_presentation(m)
+    } else {
+        m.placement == .Tiling
+    }
+}
+
+pub fn ClientMode.protocol_tiled(m: ClientMode, presentation_is_floating: bool) -> bool {
+    !presentation_is_floating && m.placement == .Tiling
+}
+
+// ---------------------------------------------------------------------------
+// Floating geometry memory
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct SavedFloatGeo { pub rect: Rect, pub reference_work: Rect }
+
+// ---------------------------------------------------------------------------
+// Scratchpad
+// ---------------------------------------------------------------------------
+
+pub struct ScratchpadSnapshot {
+    pub tags: u32,
+    pub mode: ClientMode,
+    pub is_sticky: bool,
+    pub is_locked: bool,
+    pub snap: SnapPosition,
+    pub geo: Rect,
+    pub old_geo: Rect,
+    pub border_width: i32,
+    pub old_border_width: i32,
+    pub saved_float: Option<SavedFloatGeo>,
+    pub preferred_size: Option<Size>,
+}
+
+pub struct ScratchpadData {
+    pub name: str,
+    pub direction: Option<EdgeDirection>,
+    pub restore: ScratchpadSnapshot,
+    pub restore_focus: Option<u32>,
+}
+
+// ---------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------
+
+pub struct Client {
+    pub win: u32,
+    pub title: str,
+    pub geo: Rect,
+    pub old_geo: Rect,
+    pub saved_float: Option<SavedFloatGeo>,
+    pub preferred_size: Option<Size>,
+    pub size_hints: SizeHints,
+    pub size_hints_valid: bool,
+    pub border_width: i32,
+    pub old_border_width: i32,
+    pub tags: u32,
+    pub mode: ClientMode,
+    pub is_urgent: bool,
+    pub never_focus: bool,
+    pub is_locked: bool,
+    pub is_sticky: bool,
+    pub is_borderless: bool,
+    pub client_side_decorations: bool,
+    pub is_hidden: bool,
+    pub keep_above: bool,
+    pub snap: SnapPosition,
+    pub scratchpad: Option<ScratchpadData>,
+    pub transient_for: Option<u32>,
+    pub is_modal: bool,
+    pub is_fixed_size: bool,
+    pub min_aspect: f32,
+    pub max_aspect: f32,
+}
+
+pub fn Client.new(win: u32) -> Client {
+    Client {
+        win, title: "",
+        geo: Rect { x: 0, y: 0, w: 1, h: 1 },
+        old_geo: Rect { x: 0, y: 0, w: 1, h: 1 },
+        saved_float: .None,
+        preferred_size: .None,
+        size_hints: SizeHints.empty(),
+        size_hints_valid: false,
+        border_width: BORDER_PX,
+        old_border_width: BORDER_PX,
+        tags: tag_empty(),
+        mode: ClientMode.tiled(),
+        is_urgent: false, never_focus: false, is_locked: false, is_sticky: false,
+        is_borderless: false, client_side_decorations: false, is_hidden: false,
+        keep_above: false,
+        snap: .None,
+        scratchpad: .None,
+        transient_for: .None,
+        is_modal: false,
+        is_fixed_size: false,
+        min_aspect: 0.0,
+        max_aspect: 0.0,
+    }
+}
+
+pub fn Client.is_scratchpad(c: Client) -> bool { c.scratchpad.is_some() }
+
+pub fn Client.scratchpad_name(c: Client) -> Option<str> {
+    match c.scratchpad {
+        .Some(sp) => .Some(sp.name.clone()),
+        .None => Option<str>.None,
+    }
+}
+
+/// Scratchpad visibility is the tag bit itself (hidden scratchpads carry
+/// EMPTY tags; see promote/show/hide in scratchpad.blood).
+pub fn Client.is_scratchpad_visible(c: Client) -> bool {
+    Client.is_scratchpad(c) && tag_intersects(c.tags, tag_scratchpad())
+}
+
+pub fn Client.is_on_selected_tags(c: Client, sel: u32) -> bool {
+    Client.is_scratchpad_visible(c) || c.is_sticky || tag_intersects(c.tags, sel)
+}
+
+pub fn Client.is_visible(c: Client, sel: u32) -> bool {
+    Client.is_on_selected_tags(c, sel) && !c.is_hidden
+}
+
+pub fn Client.shows_in_bar(c: Client, sel: u32) -> bool {
+    if Client.is_scratchpad(c) {
+        Client.is_scratchpad_visible(c)
+    } else {
+        Client.is_on_selected_tags(c, sel)
+    }
+}
+
+pub fn Client.is_tiled(c: Client, sel: u32) -> bool {
+    ClientMode.is_normal_tiling(c.mode) && Client.is_visible(c, sel)
+}
+
+/// Tree membership: placement is Tiling and the window is visible
+/// (fullscreen/maximized windows keep their leaf but claim no geometry).
+pub fn Client.is_tiling_tree_member(c: Client, sel: u32) -> bool {
+    c.mode.placement == .Tiling && Client.is_visible(c, sel)
+}
+
+/// Tree order membership: hidden windows keep their leaf and order slot.
+pub fn Client.is_tree_order_member(c: Client, sel: u32) -> bool {
+    c.mode.placement == .Tiling && Client.is_on_selected_tags(c, sel)
+}
+
+/// Record a distinct rect; old_geo keeps the previous distinct value.
+pub fn Client.update_geometry(mut c: Client, rect: Rect) {
+    if c.geo != rect {
+        c.old_geo = c.geo
+        c.geo = rect
+    }
+}
+
+/// Preferred border: configured width for decorated windows, else 0.
+pub fn Client.decoration_border_width(c: Client, default_width: i32) -> i32 {
+    if !c.is_borderless && !c.client_side_decorations { default_width } else { 0 }
+}
+
+pub fn Client.save_border_width(mut c: Client, width: i32) {
+    if width != 0 { c.old_border_width = width }
+}
+
+pub fn Client.restored_border_width(c: Client) -> i32 {
+    if c.old_border_width != 0 { c.old_border_width } else { c.border_width }
+}
+
+pub fn Client.save_floating_geometry(mut c: Client, rect: Rect, work: Rect) {
+    if rect.w >= 1 && rect.h >= 1 && work.w >= 1 && work.h >= 1 {
+        c.saved_float = .Some(SavedFloatGeo { rect, reference_work: work })
+    }
+}
+
+/// Resolve the rect a window gets when it becomes floating:
+/// saved (rebased proportionally from its reference work area) ->
+/// preferred size -> current size. First-ever float is capped to 3/4 of
+/// the work area; saved rects are capped to the full work area. The result
+/// is always fully contained in the work area.
+pub fn Client.resolve_float_rect(c: Client, work: Rect) -> Rect {
+    let rect = match c.saved_float {
+        .Some(s) => {
+            let r = s.rect
+            let rw = s.reference_work
+            if rw.w > 0 && rw.h > 0 {
+                Rect {
+                    x: work.x + (r.x - rw.x) * work.w / rw.w,
+                    y: work.y + (r.y - rw.y) * work.h / rw.h,
+                    w: r.w * work.w / rw.w,
+                    h: r.h * work.h / rw.h,
+                }
+            } else { r }
+        }
+        .None => match c.preferred_size {
+            .Some(p) => Rect {
+                x: work.x + (work.w - p.w) / 2,
+                y: work.y + (work.h - p.h) / 2,
+                w: p.w, h: p.h,
+            },
+            .None => c.geo,
+        },
+    }
+    if rect.w < 1 { rect.w = 1 }
+    if rect.h < 1 { rect.h = 1 }
+    let cap_w = if c.saved_float.is_some() { work.w } else { work.w * 3 / 4 }
+    let cap_h = if c.saved_float.is_some() { work.h } else { work.h * 3 / 4 }
+    if rect.w > cap_w { rect.w = if cap_w < 1 { 1 } else { cap_w } }
+    if rect.h > cap_h { rect.h = if cap_h < 1 { 1 } else { cap_h } }
+    if rect.x < work.x { rect.x = work.x }
+    if rect.y < work.y { rect.y = work.y }
+    if rect.x + rect.w > work.x + work.w { rect.x = work.x + work.w - rect.w }
+    if rect.y + rect.h > work.y + work.h { rect.y = work.y + work.h - rect.h }
+    if rect.x < work.x { rect.x = work.x }
+    if rect.y < work.y { rect.y = work.y }
+    rect
+}
+
+// ---------------------------------------------------------------------------
+// Per-tag layout state
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum PresentationMode { Tiled, Floating, Maximized }
+
+pub struct PerTagState {
+    pub master_count: u32,
+    pub show_bar: Option<bool>,
+    pub presentation: PresentationMode,
+    pub tree: LayoutTree,
+    pub active_preset: Preset,
+    pub preset_activated: bool,
+    pub stored_trees: Map<u32, LayoutTree>,
+}
+
+pub fn PerTagState.new() -> PerTagState {
+    PerTagState {
+        master_count: 1,
+        show_bar: .None,
+        presentation: .Tiled,
+        tree: LayoutTree.new(),
+        active_preset: .MasterStack,
+        preset_activated: false,
+        stored_trees: Map.new(),
+    }
+}
+
+pub fn preset_key(p: Preset) -> u32 {
+    match p { .MasterStack => 0u32, .Grid => 1u32, .BottomStack => 2u32 }
+}
+
+pub struct OverviewState {
+    pub saved_tags: u32,
+    pub saved_selected: Option<u32>,
+}
+
+// ---------------------------------------------------------------------------
+// Monitor
+// ---------------------------------------------------------------------------
+
+pub struct Monitor {
+    pub id: u64,
+    pub num: i32,
+    pub name: str,
+    pub rect: Rect,
+    pub available: Rect,
+    pub scale: f64,
+    pub bar_height: i32,
+    pub bottom_bar_height: i32,
+    pub horizontal_padding: i32,
+    pub startmenu_size: i32,
+    pub tag_set: [u32; 2],
+    pub sel_tags: bool,
+    pub prev_tag: Option<u32>,
+    pub tags: Vec<Tag>,
+    pub clients: Vec<Client>,
+    pub stack: Vec<u32>,
+    pub z_order: Vec<u32>,
+    pub selected: Option<u32>,
+    pub focus_history: Map<u32, Vec<u32>>,
+    pub per_tag: Map<u32, PerTagState>,
+    pub overview: Option<OverviewState>,
+    pub bar_win: u32,
+    pub bottom_bar_win: u32,
+    pub bottom_indicator_win: u32,
+    pub bar_default_show: bool,
+    pub show_bottom_bar: bool,
+}
+
+pub fn Monitor.new(id: u64, num: i32, move name: str, rect: Rect, move tags: Vec<Tag>) -> Monitor {
+    let first = if tags.is_empty() { tag_single(1) } else { tag_single(1) }
+    Monitor {
+        id, num, name, rect, available: rect,
+        scale: 1.0,
+        bar_height: 33, bottom_bar_height: 16, horizontal_padding: 21, startmenu_size: 30,
+        tag_set: [first, first],
+        sel_tags: false,
+        prev_tag: .None,
+        tags,
+        clients: [], stack: [], z_order: [], selected: .None,
+        focus_history: Map.new(), per_tag: Map.new(), overview: .None,
+        bar_win: 0, bottom_bar_win: 0, bottom_indicator_win: 0,
+        bar_default_show: true, show_bottom_bar: false,
+    }
+}
+
+pub fn Monitor.selected_tags(m: Monitor) -> u32 {
+    if m.sel_tags { m.tag_set[1] } else { m.tag_set[0] }
+}
+
+pub fn Monitor.visible_tags(m: Monitor) -> u32 {
+    match m.overview {
+        .Some(ov) => ov.saved_tags,
+        .None => Monitor.selected_tags(m),
+    }
+}
+
+pub fn Monitor.current_tag_number(m: Monitor) -> Option<u32> {
+    let n = tag_number_of_single(Monitor.selected_tags(m))
+    if n == 0 { .None } else { .Some(n) }
+}
+
+pub fn Monitor.has_client(m: Monitor, win: u32) -> bool {
+    for c in m.clients.view_of() { if c.win == win { return true } }
+    false
+}
+
+pub fn Monitor.client_index(m: Monitor, win: u32) -> Option<u64> {
+    let i: u64 = 0
+    for c in m.clients.view_of() {
+        if c.win == win { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn Monitor.occupied_tags(m: Monitor) -> u32 {
+    let occ: u32 = 0
+    for c in m.clients.view_of() { occ = occ | c.tags }
+    tag_without_scratchpad(occ)
+}
+
+pub fn Monitor.has_real_fullscreen_visible(m: Monitor, sel: u32) -> bool {
+    for c in m.clients.view_of() {
+        if ClientMode.is_true_fullscreen(c.mode) && Client.is_visible(c, sel) { return true }
+    }
+    false
+}
+
+pub fn Monitor.shows_bar(m: Monitor) -> bool {
+    let sel = Monitor.selected_tags(m)
+    let over = match m.per_tag.get_view(sel) {
+        .Some(pt) => pt.show_bar,
+        .None => Option<bool>.None,
+    }
+    let base = match over { .Some(b) => b, .None => m.bar_default_show }
+    base && !Monitor.has_real_fullscreen_visible(m, Monitor.visible_tags(m))
+}
+
+pub fn Monitor.work_rect(m: Monitor) -> Rect {
+    let r = m.available
+    if Monitor.shows_bar(m) {
+        r = Rect { x: r.x, y: r.y + m.bar_height, w: r.w, h: r.h - m.bar_height }
+    }
+    if m.show_bottom_bar {
+        r = Rect { x: r.x, y: r.y, w: r.w, h: r.h - m.bottom_bar_height }
+    }
+    if r.w < 1 { r.w = 1 }
+    if r.h < 1 { r.h = 1 }
+    r
+}
+
+pub fn Monitor.visible_content_rect(m: Monitor) -> Rect {
+    // work rect, but bar visibility also suppressed by true fullscreen
+    let r = m.available
+    let suppressed = Monitor.has_real_fullscreen_visible(m, Monitor.visible_tags(m))
+    if Monitor.shows_bar(m) && !suppressed {
+        r = Rect { x: r.x, y: r.y + m.bar_height, w: r.w, h: r.h - m.bar_height }
+    }
+    if m.show_bottom_bar { r = Rect { x: r.x, y: r.y, w: r.w, h: r.h - m.bottom_bar_height } }
+    if r.w < 1 { r.w = 1 }
+    if r.h < 1 { r.h = 1 }
+    r
+}
+
+/// Switch the selected tag view with history (prev_tag tracks single->single).
+pub fn Monitor.set_selected_tags_with_history(mut m: Monitor, mask: u32) {
+    if Monitor.selected_tags(m) == mask { return }
+    let before = Monitor.current_tag_number(m)
+    m.sel_tags = !m.sel_tags
+    if m.sel_tags { m.tag_set[1] = mask } else { m.tag_set[0] = mask }
+    match before {
+        .Some(prev) => {
+            match Monitor.current_tag_number(m) {
+                .Some(now) => { if now != prev { m.prev_tag = .Some(prev) } }
+                .None => { m.prev_tag = .Some(prev) }
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn Monitor.record_focus(mut m: Monitor, mask: u32, win: u32) {
+    let hist = match m.focus_history.lookup(mask.clone()) {
+        .Some(v) => v,
+        .None => [],
+    }
+    hist.retain { x => x != win }
+    hist.push(win)
+    m.focus_history.insert(mask, move hist)
+}
+
+pub fn Monitor.per_tag_for(mut m: Monitor, mask: u32) -> PerTagState {
+    match m.per_tag.lookup(mask.clone()) {
+        .Some(pt) => pt,
+        .None => {
+            let pt = PerTagState.new()
+            m.per_tag.insert(mask, pt.clone())
+            pt
+        }
+    }
+}
+
+pub fn Monitor.raise_client(mut m: Monitor, win: u32) {
+    m.z_order.retain { x => x != win }
+    m.z_order.push(win)
+}
+
+/// Move a client within the focus stack (wrap at the ends).
+pub fn Monitor.move_client_in_stack(mut m: Monitor, win: u32, dir: StackDirection) -> bool {
+    let idx: i64 = -1
+    let i: u64 = 0
+    for w in m.stack.view_of() {
+        if w.clone() == win { idx = i.to_i64() }
+        i += 1
+    }
+    if idx < 0 || m.stack.len() < 2 { return false }
+    let idx = idx.to_u64()
+    let n = m.stack.len()
+    let other = match dir {
+        .Next => if idx + 1 >= n { 0 } else { idx + 1 },
+        .Previous => if idx == 0 { n - 1 } else { idx - 1 },
+    }
+    let old_stack = std.mem.take(mut m.stack)
+    let out: Vec<u32> = []
+    let j: u64 = 0
+    let a = 0u32
+    let b = 0u32
+    for w in move old_stack {
+        if j == idx { a = w }
+        if j == other { b = w }
+        out.push(w)
+        j += 1
+    }
+    let out2: Vec<u32> = []
+    let k: u64 = 0
+    for w in move out {
+        if k == idx { out2.push(b) } else if k == other { out2.push(a) } else { out2.push(w) }
+        k += 1
+    }
+    m.stack = move out2
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+pub struct Model {
+    pub monitors: Vec<Monitor>,
+    pub selected_mon: u64,
+    pub next_mon_id: u64,
+    pub focus_history: Vec<u32>,
+}
+
+pub fn Model.new() -> Model {
+    Model { monitors: [], selected_mon: 0, next_mon_id: 1, focus_history: [] }
+}
+
+pub fn Model.monitor_index(m: Model, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    for mon in m.monitors.view_of() {
+        if mon.id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn Model.selected_monitor(m: Model) -> Option<Monitor> {
+    match Model.monitor_index(m, m.selected_mon) {
+        .Some(i) => m.monitors.get_cloned(i),
+        .None => Option<Monitor>.None,
+    }
+}
+
+pub fn Model.client_location(m: Model, win: u32) -> Option<(u64, u64)> {
+    let mi: u64 = 0
+    for mon in m.monitors.view_of() {
+        match Monitor.client_index(mon, win) {
+            .Some(ci) => return .Some((mi, ci)),
+            .None => {}
+        }
+        mi += 1
+    }
+    .None
+}
+
+pub fn Model.monitor_of_client(m: Model, win: u32) -> Option<u64> {
+    match Model.client_location(m, win) {
+        .Some((mi, _)) => match m.monitors.get_cloned(mi) { .Some(mon) => .Some(mon.id), .None => .None },
+        .None => Option<u64>.None,
+    }
+}
+
+pub fn Model.client_count(m: Model) -> u64 {
+    let total: u64 = 0
+    for mon in m.monitors.view_of() { total += mon.clients.len() }
+    total
+}
+
+pub fn Model.client_is_closable(m: Model, win: u32) -> bool {
+    match Model.client_location(m, win) {
+        .Some((mi, ci)) => {
+            match m.monitors.get_cloned(mi) {
+                .Some(mon) => match mon.clients.get_cloned(ci) {
+                    .Some(c) => !c.is_locked,
+                    .None => false,
+                },
+                .None => false,
+            }
+        }
+        .None => false,
+    }
+}
+
+pub fn Model.record_global_focus(mut m: Model, win: u32) {
+    let out: Vec<u32> = [win]
+    for x in m.focus_history.view_of() {
+        if x.clone() != win { out.push(x.clone()) }
+    }
+    m.focus_history = move out
+}
+
+pub fn Model.scratchpad_find(m: Model, name: str) -> Option<u32> {
+    if name.is_empty() { return .None }
+    for mon in m.monitors.view_of() {
+        for c in mon.clients.view_of() {
+            match c.scratchpad {
+                .Some(sp) => { if sp.name == name { return .Some(c.win) } }
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+fn take_client_at(move clients: Vec<Client>, idx: u64) -> (Vec<Client>, Client) {
+    let out: Vec<Client> = []
+    let taken = Client.new(0)
+    let i: u64 = 0
+    for c in move clients {
+        if i == idx { taken = c } else { out.push(c) }
+        i += 1
+    }
+    (out, taken)
+}
+
+struct Detached {
+    client: Client,
+    source_mon: u64,
+    was_selected: bool,
+}
+
+pub struct RemovedClient { pub client: Client, pub monitor_id: u64 }
+
+pub struct ClientTransferOutcome {
+    pub source_monitor: u64,
+    pub target_monitor: u64,
+    pub was_selected: bool,
+    pub is_scratchpad: bool,
+    pub needs_arrange: bool,
+}
+
+
+fn monitors_replace_at(v: Vec<Monitor>, idx: u64, val: Monitor) -> Vec<Monitor> {
+    let out: Vec<Monitor> = []
+    let i: u64 = 0
+    for item in v.view_of() {
+        if i == idx { out.push(val.clone()) } else { out.push(item.clone()) }
+        i += 1
+    }
+    out
+}
+
+fn clients_replace_at(v: Vec<Client>, idx: u64, val: Client) -> Vec<Client> {
+    let out: Vec<Client> = []
+    let i: u64 = 0
+    for item in v.view_of() {
+        if i == idx { out.push(val.clone()) } else { out.push(item.clone()) }
+        i += 1
+    }
+    out
+}
+
+fn detach_client(mut m: Model, win: u32) -> Option<Detached> {
+    let (mi, ci) = match Model.client_location(m, win) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let mon = m.monitors.get_cloned(mi) ?? return .None
+    let source_id = mon.id
+    let was_selected = mon.selected == .Some(win)
+    let (rest, client) = take_client_at(mon.clients.clone(), ci)
+    let mon2 = mon
+    mon2.clients = rest
+    mon2.stack = vec_without(mon2.stack.clone(), win)
+    mon2.z_order = vec_without(mon2.z_order.clone(), win)
+    if was_selected { mon2.selected = .None }
+    // purge per-tag focus history references
+    let hist: Map<u32, Vec<u32>> = Map.new()
+    mon2.focus_history.for_each { (k: u32, v: Vec<u32>) -> () =>
+        let nv = v.clone()
+        nv.retain { x => x != win }
+        if !nv.is_empty() { hist.insert(k.clone(), move nv) }
+    }
+    mon2.focus_history = move hist
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon2)
+    .Some(Detached { client, source_mon: source_id, was_selected })
+}
+
+fn attach_client(mut m: Model, mon_id: u64, move client: Client, selected: bool) -> bool {
+    let mi = match Model.monitor_index(m, mon_id) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let mon = m.monitors.get_cloned(mi) ?? return false
+    let win = client.win
+    mon.clients.push(move client)
+    let ns: Vec<u32> = [win]
+    for w in mon.stack.view_of() { ns.push(w.clone()) }
+    mon.stack = move ns
+    mon.z_order.push(win)
+    if selected { mon.selected = .Some(win) }
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    true
+}
+
+/// The only way a client enters the model. Rejects duplicates and unknown
+/// monitors without modifying anything.
+pub fn Model.add_client(mut m: Model, mon_id: u64, move client: Client) -> bool {
+    if Model.client_location(m, client.win).is_some() { return false }
+    if Model.monitor_index(m, mon_id).is_none() { return false }
+    attach_client(mut m, mon_id, move client, false)
+}
+
+pub fn Model.remove_client(mut m: Model, win: u32) -> Option<RemovedClient> {
+    let det = detach_client(mut m, win)
+    m.focus_history = vec_without(m.focus_history.clone(), win)
+    match det {
+        .Some(d) => .Some(RemovedClient { client: d.client, monitor_id: d.source_mon }),
+        .None => .None,
+    }
+}
+
+pub fn Model.move_client_to_monitor(mut m: Model, win: u32, target: u64) -> Option<ClientTransferOutcome> {
+    let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return .None }
+    let src_mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return .None }
+    let source_id = src_mon.id
+    if source_id == target { return .None }
+    let target_idx = match Model.monitor_index(m, target) { .Some(i) => i, .None => return .None }
+    let target_mon = m.monitors.get_cloned(target_idx) ?? return .None
+    let client0 = src_mon.clients.get_cloned(ci) ?? return .None
+    let is_scratchpad = Client.is_scratchpad(client0)
+    let needs_arrange = !ClientMode.is_normal_floating(client0.mode)
+    let target_tags: u32 = if is_scratchpad { tag_empty() } else { Monitor.selected_tags(target_mon) }
+    let d = match detach_client(mut m, win) { .Some(d) => d, .None => return .None }
+    let client = d.client
+    if !is_scratchpad {
+        client.tags = target_tags
+        client.is_sticky = false
+    }
+    let was_selected = d.was_selected
+    let _ = attach_client(mut m, target, move client, was_selected)
+    .Some(ClientTransferOutcome {
+        source_monitor: source_id,
+        target_monitor: target,
+        was_selected,
+        is_scratchpad,
+        needs_arrange,
+    })
+}
+
+/// Record a client's authoritative geometry (+ floating save for normal
+/// floating windows with no snap), mutating only the model.
+pub fn Model.record_client_geometry(mut m: Model, win: u32, rect: Rect) {
+    let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return }
+    let work = Monitor.work_rect(mon)
+    let client = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return }
+    Client.update_geometry(mut client, rect)
+    if ClientMode.is_normal_floating(client.mode) && client.snap == .None {
+        Client.save_floating_geometry(mut client, rect, work)
+    }
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, client)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+}
+
+// ---------------------------------------------------------------------------
+// Effects: what core actions ask a backend to do. Backends interpret; tests
+// assert on the list. This replaces the Rust trait-object contexts.
+// ---------------------------------------------------------------------------
+
+pub enum Effect {
+    Configure { win: u32, rect: Rect },
+    SetBorder { win: u32, width: i32 },
+    MapWin(u32),
+    UnmapWin(u32),
+    RaiseWin(u32),
+    FocusWin(u32),
+    UnfocusWin(u32),
+    KillWin(u32),
+    CloseGraceful(u32),
+    WarpPointer { x: i32, y: i32 },
+    SetFullscreenAtom { win: u32, on: bool },
+    SetMaximizedAtom { win: u32, vert: bool, horz: bool },
+    SetUrgency { win: u32, urgent: bool },
+    Spawn { argv: Vec<str> },
+    ShellSpawn { command: str },
+    SetActiveMode { name: str },
+}
+
+pub fn vec_without(move v: Vec<u32>, win: u32) -> Vec<u32> {
+    v.retain { x => x != win }
+    v
+}
