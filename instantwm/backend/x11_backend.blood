@@ -611,6 +611,9 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     let grabs: std.cell.Cell<GrabState> = std.cell.Cell.new(GrabState.empty())
     let drag: std.cell.Cell<DragState> = std.cell.Cell.new(DragState.empty())
     let pending_unmaps: std.cell.Cell<PendingUnmaps> = std.cell.Cell.new(PendingUnmaps.empty())
+    // Desired border width per window, so Configure never resurrects the
+    // server's original (often zero) border.
+    let borders: std.cell.Cell<BorderState> = std.cell.Cell.new(BorderState.empty())
 
     fn fd() -> i32 { XcbHost.fd(handle) }
 
@@ -684,15 +687,15 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     fn apply(one: Effect) {
         match one {
             .Configure { win, rect } => {
-                let border = match geometry_of(win) {
-                    .Some(g) => g.border,
-                    .None => BORDER_PX,
-                }
+                let border = std.cell.Cell.get(borders).get(win) ?? BORDER_PX
                 let _ = XcbHost.configure(win.to_u64(), rect.x, rect.y, rect.w, rect.h, border)
             }
             .SetBorder { win, width } => {
                 // The host has no border-only request: re-apply the current
                 // geometry with the new border width, then color it.
+                let cur = std.cell.Cell.get(borders)
+                let updated = BorderState.set(mut cur, win, width)
+                std.cell.Cell.set(borders, updated)
                 match geometry_of(win) {
                     .Some(g) => { let _ = XcbHost.configure(win.to_u64(), g.x, g.y, g.w, g.h, width) }
                     .None => {}
@@ -837,15 +840,22 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
                 .Rect { x, y, w, h, color } => {
                     let _ = XcbHost.draw_rect(x, y, w, h, paint_argb(color))
                 }
-                .Text { x, y, text, color, bg, role, clip_w } => {
+                .Text { x, y, h, text, color, bg, role, clip_w } => {
                     let _ = bg
                     let role_num = match role {
                         .Text => 0u32,
                         .Icon => 1u32,
                     }
-                    // The paint protocol's y is the top of the text cell; the
-                    // host draws from the baseline.
-                    let baseline = y + XcbHost.font_ascent(role_num)
+                    // h > 0: y is the cell top, center the line vertically.
+                    // h <= 0: y is already a baseline (menu rows).
+                    let ascent = XcbHost.font_ascent(role_num)
+                    let baseline = if h > 0 {
+                        let fh = XcbHost.font_height(role_num)
+                        let off = if h > fh { (h - fh) / 2 } else { 0 }
+                        y + off + ascent
+                    } else {
+                        y
+                    }
                     let _ = XcbHost.draw_text(x, baseline, text, paint_argb(color), role_num, clip_w)
                 }
                 .Blit { x, y, w, h, rgba } => {
@@ -977,4 +987,39 @@ pub layer X11TextMetrics: TextMetrics needs { XcbHost } {
     fn font_metrics(role: u32) -> (i32, i32) {
         (XcbHost.font_height(role), XcbHost.font_ascent(role))
     }
+}
+
+/// Desired border widths, packed `win << 32 | width` in a fixed array so the
+/// state stays `Copy` (std.cell.Cell holds plain bits).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct BorderState { pub count: u64, pub entries: [u64; 512] }
+
+pub fn BorderState.empty() -> BorderState { BorderState { count: 0, entries: [0u64; 512] } }
+
+pub fn BorderState.get(b: BorderState, win: u32) -> Option<i32> {
+    let i: u64 = 0
+    while i < b.count {
+        let e: u64 = b.entries[i]
+        if (e >> 32).to_u32() == win { return .Some((e & 4294967295u64).to_i32()) }
+        i += 1
+    }
+    Option<i32>.None
+}
+
+pub fn BorderState.set(mut b: BorderState, win: u32, width: i32) -> BorderState {
+    let packed = (win.to_u64() << 32) | (width.to_u32().to_u64() & 4294967295u64)
+    let i: u64 = 0
+    while i < b.count {
+        let e: u64 = b.entries[i]
+        if (e >> 32).to_u32() == win {
+            b.entries[i] = packed
+            return b.clone()
+        }
+        i += 1
+    }
+    if b.count < 512 {
+        b.entries[b.count] = packed
+        b.count += 1
+    }
+    b.clone()
 }
