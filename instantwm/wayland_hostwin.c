@@ -688,11 +688,32 @@ int host_connect(WmwlHost *h) {
     return 1;
 }
 
+/* The WM's own cursor vocabulary (CURSOR_* in runtime/backend.blood) mapped
+ * onto the semantic cursor kinds of wayland_extra.c. The numbers are that
+ * file's WCUR_* enum, mirrored in backend/wayland.blood; each entry names the
+ * xcursor the kind resolves to first. Kept here because a WM request and a
+ * client's cursor-shape request share the same host cursor state. */
+static const uint32_t wm_cursor_kinds[] = {
+    /* CURSOR_LEFT_PTR  */ 0u,  /* left_ptr  */
+    /* CURSOR_CROSSHAIR */ 2u,  /* crosshair */
+    /* CURSOR_FLEUR     */ 3u,  /* move      */
+    /* CURSOR_HAND1     */ 6u,  /* pointer   */
+    /* CURSOR_SB_V      */ 7u,  /* ns-resize */
+    /* CURSOR_SB_H      */ 8u,  /* ew-resize */
+    /* CURSOR_GRABBING  */ 5u,  /* grabbing  */
+};
+
+/* Semantic kind for a WM cursor shape; unknown shapes fall back to the arrow. */
+static uint32_t wm_cursor_kind(uint32_t shape) {
+    if (shape >= sizeof wm_cursor_kinds / sizeof wm_cursor_kinds[0]) return 0u;
+    return wm_cursor_kinds[shape];
+}
+
 int32_t wmwl_set_cursor(uint64_t handle, uint32_t shape) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 0;
     h->cursor_shape = shape;
-    h->cursor_kind = cursor_kind_builtin(shape);
+    h->cursor_kind = wm_cursor_kind(shape);
     if (h->host_display != NULL) host_ensure_cursor(h);
     return 1;
 }

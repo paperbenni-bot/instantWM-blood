@@ -1,0 +1,400 @@
+namespace instantwm
+
+// Exhaustive model checking of the tag click/drag state machine
+// (runtime/mouse_runtime.blood) with pkg/verify.
+//
+// The abstract state is a projection of a real `CoreState` fixture (one
+// monitor, two clients, two modeled tag cells) plus the pointer, button and
+// modifier state. Every transition rebuilds that fixture, calls the real policy
+// functions (`tag_press_plan`, `tag_drag_step`, `tag_release_plan`,
+// `apply_tag_release_model`), and projects the answer back, so the BFS checks
+// the port rather than a re-implementation.
+//
+// Modifiers are fixed for the lifetime of one press (the runtime resolves a
+// release with the press-time mask, since releases carry none), so modifier
+// semantics are explored by pressing with each mask.
+//
+// Leaving the bar is not a cancel: the Rust original keeps a captured tag
+// interaction active so the pointer can leave and re-enter before release
+// (src/mouse/drag/tag.rs, `leave_notify` only clears bar hover). Escape is the
+// cancel path and is modeled here.
+
+// ---------------------------------------------------------------------------
+// Abstract state
+// ---------------------------------------------------------------------------
+
+/// Class of the action the last release resolved to.
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub enum TmRelease { None, View, Drop, Transfer }
+
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub struct TagModelState {
+    /// Tag cell the press armed on (0-based).
+    pub press: u8,
+    /// Tracked client tag membership (bit 0 = tag 1).
+    pub tracked: u8,
+    /// Second, never-selected client tag membership.
+    pub extra: u8,
+    /// The tracked client is the monitor's selected window.
+    pub selected: bool,
+    /// Modifier bits at press: SHIFT 1, CTRL 2, ALT 4.
+    pub mods: u8,
+    /// Left button physically held.
+    pub button: bool,
+    /// 0 no interaction, 1 armed click, 2 promoted drag.
+    pub phase: u8,
+    /// Cell under the pointer: 0, 1, or 2 = off the bar.
+    pub target: u8,
+    /// Viewed tag number (1 or 2).
+    pub view: u8,
+    /// Class of the last release.
+    pub last: TmRelease,
+    /// The last release came from a promoted drag.
+    pub last_drag: bool,
+    /// Source/destination tag numbers of the last release (0 = none).
+    pub last_from: u8,
+    pub last_to: u8,
+    /// Live client count of the fixture after the last transition.
+    pub clients: u8,
+}
+
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub enum TagModelAct {
+    /// Arm a tag cell with a modifier mask.
+    Press(u8, u8),
+    /// Move the pointer onto a cell (2 = off the bar).
+    Motion(u8),
+    /// Release the left button on a cell.
+    Release(u8),
+    /// Abandon the interaction; the button stays held until its release.
+    Escape,
+    /// Change the selected window: 0 = none, 1 = the tracked client.
+    Focus(u8),
+}
+
+@derive(std.Copy)
+pub struct TagDragModel {}
+
+pub const TM_WIN: u32 = 7u32
+pub const TM_OTHER: u32 = 8u32
+pub const TM_MON: u64 = 1u64
+pub const TM_TAGS: u32 = 3u32
+
+// ---------------------------------------------------------------------------
+// State <-> real fixture
+// ---------------------------------------------------------------------------
+
+fn tm_mods(m: u8) -> u16 {
+    let out: u16 = 0u16
+    if m & 1u8 != 0u8 { out |= MOD_SHIFT }
+    if m & 2u8 != 0u8 { out |= MOD_CONTROL }
+    if m & 4u8 != 0u8 { out |= MOD_ALT }
+    out
+}
+
+fn tm_point(t: u8) -> Point {
+    match t {
+        0u8 => Point { x: 10i32, y: 5i32 },
+        1u8 => Point { x: 40i32, y: 5i32 },
+        _ => Point { x: 10i32, y: 200i32 },
+    }
+}
+
+fn tm_hit(t: u8) -> Option<u64> {
+    if t < 2u8 { Option<u64>.Some(t.to_u64()) } else { Option<u64>.None }
+}
+
+/// Rebuild the real CoreState the abstract state stands for.
+fn tm_core(s: TagModelState) -> CoreState {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = TM_TAGS
+    let model = Model.new()
+    let mon = Monitor.new(
+        TM_MON, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 },
+        tag_template(cfg.tags.clone()),
+    )
+    mon.bar_height = 30i32
+    mon.horizontal_padding = 20i32
+    mon.startmenu_size = 30i32
+    mon.selected = if s.selected { Option<u32>.Some(TM_WIN) } else { Option<u32>.None }
+    mon.set_selected_tags_with_history(tag_single(s.view.to_u32()))
+    model.monitors.push(mon)
+    model.selected_mon = TM_MON
+    let a = Client.new(TM_WIN)
+    a.tags = tag_raw(s.tracked.to_u32())
+    let _ = model.add_client(TM_MON, move a)
+    let b = Client.new(TM_OTHER)
+    b.tags = tag_raw(s.extra.to_u32())
+    let _ = model.add_client(TM_MON, move b)
+    CoreState.new(move model, move cfg)
+}
+
+/// The captured interaction the abstract state stands for.
+fn tm_drag(s: TagModelState) -> TagDragState {
+    let d = match tag_press_plan(TM_MON, s.press.to_u64(), Point { x: 10i32, y: 5i32 }, 1u8) {
+        .Some(x) => x,
+        .None => TagDragState.new(TM_MON, s.press.to_u64(), Point { x: 10i32, y: 5i32 }, 1u8),
+    }
+    d.dragging = s.phase == 2u8
+    d.last_tag_index = tm_hit(s.target)
+    d
+}
+
+/// Carry the fixture's client tags and view back into the abstract state.
+fn tm_project(mut s: TagModelState, core: CoreState) -> TagModelState {
+    let mon = match core.model.monitors.get_cloned(0u64) {
+        .Some(m) => m,
+        .None => return s,
+    }
+    s.clients = mon.clients.len().to_u8()
+    s.view = tag_number_of_single(Monitor.selected_tags(mon.clone())).to_u8()
+    for c in mon.clients.view_of() {
+        if c.win == TM_WIN { s.tracked = c.tags.to_u8() }
+        if c.win == TM_OTHER { s.extra = c.tags.to_u8() }
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+impl verify.Model<TagModelState, TagModelAct> for TagDragModel {
+    fn init(_m: Self, mut out: Vec<TagModelState>) {
+        out.push(TagModelState {
+            press: 0u8,
+            tracked: 1u8,
+            extra: 1u8,
+            selected: false,
+            mods: 0u8,
+            button: false,
+            phase: 0u8,
+            target: 0u8,
+            view: 1u8,
+            last: TmRelease.None,
+            last_drag: false,
+            last_from: 0u8,
+            last_to: 0u8,
+            clients: 2u8,
+        })
+    }
+
+    fn actions(_m: Self, s: TagModelState, mut out: Vec<TagModelAct>) {
+        if !s.button {
+            for idx in [0u8, 1u8] {
+                for m in [0u8, 1u8, 2u8, 4u8, 3u8, 6u8] {
+                    out.push(TagModelAct.Press(idx, m))
+                }
+            }
+            if !s.selected { out.push(TagModelAct.Focus(1u8)) }
+            if s.selected { out.push(TagModelAct.Focus(0u8)) }
+            return
+        }
+        for t in [0u8, 1u8, 2u8] {
+            out.push(TagModelAct.Release(t))
+            if s.phase != 0u8 { out.push(TagModelAct.Motion(t)) }
+        }
+        if s.phase != 0u8 { out.push(TagModelAct.Escape) }
+    }
+
+    fn step(_m: Self, s: TagModelState, a: TagModelAct) -> Option<TagModelState> {
+        match a {
+            .Press(idx, m) => {
+                if s.button { return Option<TagModelState>.None }
+                match tag_press_plan(TM_MON, idx.to_u64(), Point { x: 10i32, y: 5i32 }, 1u8) {
+                    .Some(_) => {
+                        let next = s
+                        next.press = idx
+                        next.mods = m
+                        next.button = true
+                        next.phase = 1u8
+                        next.target = idx
+                        next.last = TmRelease.None
+                        next.last_drag = false
+                        next.last_from = 0u8
+                        next.last_to = 0u8
+                        Option<TagModelState>.Some(next)
+                    }
+                    .None => Option<TagModelState>.None,
+                }
+            }
+            .Motion(t) => {
+                if s.phase == 0u8 { return Option<TagModelState>.None }
+                let core = tm_core(s)
+                let drag = tm_drag(s)
+                let moved = tag_drag_step(
+                    core, drag, tm_point(t), tm_hit(t), DRAG_THRESHOLD, tm_mods(s.mods),
+                )
+                let next = s
+                next.target = t
+                next.phase = if moved.dragging { 2u8 } else { 1u8 }
+                Option<TagModelState>.Some(next)
+            }
+            .Release(t) => {
+                if !s.button { return Option<TagModelState>.None }
+                if s.phase == 0u8 {
+                    // After Escape: letting go of the button is inert.
+                    let next = s
+                    next.button = false
+                    return Option<TagModelState>.Some(next)
+                }
+                let core = tm_core(s)
+                let drag = tm_drag(s)
+                let action = tag_release_plan(core, drag.clone(), tm_hit(t), tm_mods(s.mods))
+                let next = s
+                next.last_drag = s.phase == 2u8
+                match action.clone() {
+                    .None => {
+                        next.last = TmRelease.None
+                        if next.last_drag {
+                            // Keep the cell pair so a drag neutralized on its
+                            // own cell (from == to) is distinguishable from an
+                            // off-bar release (to == 0).
+                            next.last_from = tag_number_of_single(drag.initial_tag).to_u8()
+                            next.last_to = if t < 2u8 { t + 1u8 } else { 0u8 }
+                        } else {
+                            next.last_from = 0u8
+                            next.last_to = 0u8
+                        }
+                    }
+                    .View(_) => {
+                        next.last = TmRelease.View
+                        next.last_from = 0u8
+                        next.last_to = 0u8
+                    }
+                    .DropWindow { tags, .. } => {
+                        next.last = TmRelease.Drop
+                        next.last_from = tag_number_of_single(drag.initial_tag).to_u8()
+                        next.last_to = tag_number_of_single(tags).to_u8()
+                    }
+                    .TransferTags { source, target, .. } => {
+                        next.last = TmRelease.Transfer
+                        next.last_from = tag_number_of_single(source).to_u8()
+                        next.last_to = tag_number_of_single(target).to_u8()
+                    }
+                }
+                let done = core
+                let _ = apply_tag_release_model(mut done.model, action, TM_TAGS)
+                let projected = tm_project(mut next, done)
+                projected.button = false
+                projected.phase = 0u8
+                Option<TagModelState>.Some(projected)
+            }
+            .Escape => {
+                if s.phase == 0u8 { return Option<TagModelState>.None }
+                let next = s
+                next.phase = 0u8
+                next.last = TmRelease.None
+                next.last_drag = false
+                next.last_from = 0u8
+                next.last_to = 0u8
+                // The button is still down; its release must stay inert.
+                next.button = true
+                Option<TagModelState>.Some(next)
+            }
+            .Focus(f) => {
+                if s.button { return Option<TagModelState>.None }
+                let next = s
+                next.selected = f != 0u8
+                // `last` describes the newest release of the current
+                // interaction; a focus change starts a fresh one.
+                next.last = TmRelease.None
+                next.last_drag = false
+                next.last_from = 0u8
+                next.last_to = 0u8
+                Option<TagModelState>.Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: TagModelState, mut broken: Vec<verify.FailureId>) {
+        // An armed click or drag exists only while the button is held.
+        if s.phase != 0u8 && !s.button {
+            broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("button-held")))
+        }
+        // A promoted drag could always move something at promotion time, and
+        // selection and modifiers cannot change while the button is held.
+        if s.phase == 2u8 {
+            let core = tm_core(s)
+            if !tag_drag_can_move(core, tm_drag(s), tm_mods(s.mods)) {
+                broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("can-move")))
+            }
+        }
+        // No client is ever lost or duplicated by a release.
+        if s.clients != 2u8 {
+            broken.push(verify.FailureId.invariant("clients", verify.FailureKind.Custom("two-live")))
+        }
+        if s.tracked == 0u8 || s.extra == 0u8 {
+            broken.push(verify.FailureId.invariant("clients", verify.FailureKind.Custom("tagged")))
+        }
+        // A drag never targets its own tag cell: a promoting drag resolves to
+        // a drop or transfer elsewhere, never onto the cell it started from.
+        if s.last_drag && s.last_from != 0u8 && s.last_from == s.last_to
+            && (s.last == TmRelease.Drop || s.last == TmRelease.Transfer) {
+            broken.push(verify.FailureId.invariant("release", verify.FailureKind.Custom("not-self")))
+        }
+        // A window drop always has a selected window behind it.
+        if s.last == TmRelease.Drop && !s.selected {
+            broken.push(verify.FailureId.invariant("release", verify.FailureKind.Custom("drop-needs-selection")))
+        }
+        // Escape clears the interaction: while the button is still held the
+        // release can no longer resolve to anything.
+        if s.button && s.phase == 0u8 && s.last != TmRelease.None {
+            broken.push(verify.FailureId.invariant("escape", verify.FailureKind.Custom("cleared")))
+        }
+        // The view always names one real tag.
+        if s.view < 1u8 || s.view > 2u8 {
+            broken.push(verify.FailureId.invariant("view", verify.FailureKind.Custom("single-tag")))
+        }
+    }
+}
+
+impl verify.Named<TagModelAct> for TagDragModel {
+    fn action_name(_m: Self, a: TagModelAct) -> str {
+        match a {
+            TagModelAct.Press(idx, m) => "press(${idx},${m})",
+            TagModelAct.Motion(t) => "motion(${t})",
+            TagModelAct.Release(t) => "release(${t})",
+            TagModelAct.Escape => "escape",
+            TagModelAct.Focus(f) => "focus(${f})",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive proof
+// ---------------------------------------------------------------------------
+
+test "tag drag model: exhaustive safety over every reachable state" {
+    let sp = verify.spec<TagDragModel, TagModelState, TagModelAct>(TagDragModel {})
+    let space = sp.explore(.{ name: "tag_drag" })
+    // The walk is a proof only when it is non-trivial.
+    assert space.is_exhausted()
+    assert space.states_len() >= 100u64
+    // The interesting corners are reachable (non-vacuous invariants): a
+    // promoted drag, a window drop, a bulk transfer, a plain view, a
+    // self-target release that did nothing, and an escaped interaction.
+    let saw_drag = false
+    let saw_drop = false
+    let saw_transfer = false
+    let saw_view = false
+    let saw_self_noop = false
+    let saw_escape = false
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.phase == 2u8 { saw_drag = true }
+        if s.last == TmRelease.Drop { saw_drop = true }
+        if s.last == TmRelease.Transfer { saw_transfer = true }
+        if s.last == TmRelease.View { saw_view = true }
+        if s.button && s.phase == 0u8 { saw_escape = true }
+        if s.last_drag && s.last_from != 0u8 && s.last_from == s.last_to && s.last == TmRelease.None { saw_self_noop = true }
+        i += 1u64
+    }
+    assert saw_drag
+    assert saw_drop
+    assert saw_transfer
+    assert saw_view
+    assert saw_escape
+    assert saw_self_noop
+}

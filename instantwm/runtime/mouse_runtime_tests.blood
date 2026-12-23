@@ -589,6 +589,141 @@ test "selected window lookup is per monitor" {
     assert selected_window_on(s.model, 99u64) == Option<u32>.None
 }
 
+fn mrt_select(mut s: CoreState, win: u32) {
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return }
+    mon.selected = Option<u32>.Some(win)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+}
+
+fn mrt_armed(tag_index: u64) -> TagDragState {
+    match tag_press_plan(1u64, tag_index, Point { x: 10i32, y: 5i32 }, 1u8) {
+        .Some(d) => d,
+        .None => { assert false; TagDragState.new(1u64, tag_index, Point { x: 10i32, y: 5i32 }, 1u8) },
+    }
+}
+
+test "a tag press validates the cell index and the left button" {
+    match tag_press_plan(1u64, 0u64, Point { x: 1i32, y: 2i32 }, 1u8) {
+        .Some(d) => {
+            assert d.initial_index == 0u64
+            assert d.initial_tag == tag_from_index(0u32)
+            assert !d.dragging
+            assert d.button == 1u8
+        }
+        .None => assert false,
+    }
+    // Past MAX_TAGS there is no tag mask to arm (Rust TagMask::from_index -> None).
+    match tag_press_plan(1u64, 21u64, Point { x: 0i32, y: 0i32 }, 1u8) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+    // Only the left button is a tag interaction.
+    match tag_press_plan(1u64, 0u64, Point { x: 0i32, y: 0i32 }, 3u8) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+}
+
+test "a tag drag only promotes when it can move something" {
+    let s = mrt_state()
+    let d = mrt_armed(0u64)
+    let far = Point { x: 100i32, y: 5i32 }
+    let hit = Option<u64>.Some(1u64)
+    // Empty tag, no selection, no modifier: nothing to move, stays a click.
+    let plain = tag_drag_step(s, d.clone(), far, hit, DRAG_THRESHOLD, 0u16)
+    assert !plain.dragging
+    assert plain.last_tag_index == hit
+    // Alt follows a moved window but does not move one by itself.
+    let alt = tag_drag_step(s, d.clone(), far, hit, DRAG_THRESHOLD, MOD_ALT)
+    assert !alt.dragging
+    // A bulk modifier over an empty tag transfers nothing either.
+    let ctrl_empty = tag_drag_step(s, d.clone(), far, hit, DRAG_THRESHOLD, MOD_CONTROL)
+    assert !ctrl_empty.dragging
+    // With a client on tag 1, Ctrl has something to transfer.
+    mrt_add_floating(mut s, 7u32, Rect { x: 100i32, y: 100i32, w: 50i32, h: 50i32 })
+    let ctrl = tag_drag_step(s, d.clone(), far, hit, DRAG_THRESHOLD, MOD_CONTROL)
+    assert ctrl.dragging
+    // Still no selection and no modifier: a plain drag cannot act.
+    let plain2 = tag_drag_step(s, d.clone(), far, hit, DRAG_THRESHOLD, 0u16)
+    assert !plain2.dragging
+    // Selecting the client makes a plain drag act (drop it on the target).
+    mrt_select(mut s, 7u32)
+    let plain3 = tag_drag_step(s, d, far, hit, DRAG_THRESHOLD, 0u16)
+    assert plain3.dragging
+}
+
+test "a drag released on its own tag cell does nothing" {
+    let s = mrt_state()
+    mrt_add_floating(mut s, 7u32, Rect { x: 100i32, y: 100i32, w: 50i32, h: 50i32 })
+    mrt_select(mut s, 7u32)
+    let dragged = tag_drag_step(
+        s, mrt_armed(0u64), Point { x: 100i32, y: 5i32 }, Option<u64>.Some(0u64), DRAG_THRESHOLD, 0u16,
+    )
+    assert dragged.dragging
+    assert tag_release_plan(s, dragged.clone(), Option<u64>.Some(0u64), 0u16) == TagRelease.None
+    // A cell past MAX_TAGS is no destination.
+    assert tag_release_plan(s, dragged.clone(), Option<u64>.Some(21u64), 0u16) == TagRelease.None
+    assert tag_release_plan(s, dragged, Option<u64>.Some(1u64), 0u16)
+        == TagRelease.DropWindow { win: 7u32, tags: tag_from_index(1u32), follow: false }
+}
+
+test "applying a tag release moves the client exactly once" {
+    let s = mrt_state()
+    mrt_add_floating(mut s, 7u32, Rect { x: 100i32, y: 100i32, w: 50i32, h: 50i32 })
+    mrt_select(mut s, 7u32)
+    let dragged = tag_drag_step(
+        s, mrt_armed(0u64), Point { x: 100i32, y: 5i32 }, Option<u64>.Some(1u64), DRAG_THRESHOLD, 0u16,
+    )
+    let action = tag_release_plan(s, dragged, Option<u64>.Some(1u64), 0u16)
+    let _ = apply_tag_release_model(mut s.model, action, 3u32)
+    assert client_tags(s.model, 7u32) == tag_single(2)
+    let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+    assert mon.clients.len() == 1u64
+}
+
+test "applying a bulk transfer keeps every client" {
+    let s = mrt_state()
+    mrt_add_floating(mut s, 7u32, Rect { x: 100i32, y: 100i32, w: 50i32, h: 50i32 })
+    mrt_add_floating(mut s, 8u32, Rect { x: 200i32, y: 100i32, w: 50i32, h: 50i32 })
+    let dragged = tag_drag_step(
+        s, mrt_armed(0u64), Point { x: 100i32, y: 5i32 }, Option<u64>.Some(1u64), DRAG_THRESHOLD, MOD_CONTROL,
+    )
+    let action = tag_release_plan(s, dragged, Option<u64>.Some(1u64), MOD_CONTROL)
+    match action.clone() {
+        .TransferTags { source, target, mode, .. } => {
+            assert source == tag_from_index(0u32)
+            assert target == tag_from_index(1u32)
+            assert mode == TagTransferMode.Move
+        }
+        _ => assert false,
+    }
+    let _ = apply_tag_release_model(mut s.model, action, 3u32)
+    assert client_tags(s.model, 7u32) == tag_single(2)
+    assert client_tags(s.model, 8u32) == tag_single(2)
+    let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+    assert mon.clients.len() == 2u64
+}
+
+test "cursor vocabulary maps to the backend cursor shapes" {
+    assert cursor_x11_shape(CURSOR_LEFT_PTR) == 68u32 // XC_left_ptr
+    assert cursor_x11_shape(CURSOR_CROSSHAIR) == 34u32 // XC_crosshair
+    assert cursor_x11_shape(CURSOR_FLEUR) == 52u32 // XC_fleur
+    assert cursor_x11_shape(CURSOR_HAND1) == 60u32 // XC_hand2 (link hand)
+    assert cursor_x11_shape(CURSOR_SB_V) == 116u32 // XC_sb_v_double_arrow
+    assert cursor_x11_shape(CURSOR_SB_H) == 108u32 // XC_sb_h_double_arrow
+    assert cursor_x11_shape(CURSOR_GRABBING) == 58u32 // XC_hand1 (closed hand)
+    // The dragging hand is not the browser link hand.
+    assert cursor_x11_shape(CURSOR_GRABBING) != cursor_x11_shape(CURSOR_HAND1)
+    // Every vocabulary value maps to a real shape; unknown values are the arrow.
+    let s: u32 = 0u32
+    while s <= CURSOR_GRABBING {
+        assert cursor_x11_shape(s) != 0u32
+        s += 1u32
+    }
+    assert cursor_x11_shape(999u32) == cursor_x11_shape(CURSOR_LEFT_PTR)
+}
+
 test "client at root finds the topmost visible client" {
     let s = mrt_state()
     mrt_add_floating(mut s, 7u32, Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 })
@@ -1520,21 +1655,30 @@ test "shift wheel on a title reorders the focus stack" {
 // Pointer cursor feedback (dragging hand / resize shapes / restore)
 // ---------------------------------------------------------------------------
 
-test "tag drag requests the hand cursor and release restores it" {
+test "tag drag requests the grabbing cursor only while dragging" {
     provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
         let s = mrt_state()
+        mrt_add_floating(mut s, 7u32, Rect { x: 100i32, y: 100i32, w: 50i32, h: 50i32 })
+        let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => 0u64 }
+        let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return }
+        mon.selected = Option<u32>.Some(7u32)
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
         let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
         let _ = apply_bar_position(mut rt, 1u64, .Tag(0u64), 1u8, 35i32, 5i32, 0u16)
         assert rt.tag_drag.is_some()
-        assert rt.last_cursor == CURSOR_HAND1
-        let _ = apply_bar_release(mut rt, 1u8, 35i32, 5i32)
+        // An armed click is the ordinary arrow (Rust AltCursor::Default).
+        assert rt.last_cursor == CURSOR_LEFT_PTR
+        update_tag_drag(mut rt, 70i32, 5i32)
+        // Crossed the threshold with a window to move: closed-hand drag.
+        assert rt.last_cursor == CURSOR_GRABBING
+        let _ = apply_bar_release(mut rt, 1u8, 70i32, 5i32)
         assert rt.tag_drag.is_none()
         assert rt.last_cursor == CURSOR_LEFT_PTR
         Runtime.close(move rt)
     }
 }
 
-test "title reorder requests the hand cursor and the release restores it" {
+test "title reorder requests the horizontal-adjust cursor and the release restores it" {
     provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
         let s = mrt_title_bar_state()
         let win = bar_client_order(s.model, 1u64)[0]
@@ -1550,7 +1694,7 @@ test "title reorder requests the hand cursor and the release restores it" {
             .Some(d) => assert d.phase == TitleDragPhase.Reordering,
             .None => assert false,
         }
-        assert rt.last_cursor == CURSOR_HAND1
+        assert rt.last_cursor == CURSOR_SB_H
         let _ = handle_event(mut rt, .ButtonRelease {
             target: ButtonTarget.Bar(10u32), button: 1u8, x: x + DRAG_THRESHOLD + 1i32, y: 5,
         })
@@ -1605,7 +1749,7 @@ test "super lmb on a tiled client requests the hand cursor and release restores 
             x: centre.x, y: centre.y, mods: MOD_SUPER,
         })
         assert rt.tiled_move.is_some()
-        assert rt.last_cursor == CURSOR_HAND1
+        assert rt.last_cursor == CURSOR_GRABBING
         let _ = handle_event(mut rt, .ButtonRelease {
             target: ButtonTarget.Client(2u32), button: 1u8, x: centre.x, y: centre.y,
         })
@@ -1675,12 +1819,12 @@ test "a hover offer in a tiled gap starts the tree resize on press" {
     }
 }
 
-test "slop requests the hand cursor and the finish restores it" {
+test "slop requests the crosshair cursor and the finish restores it" {
     provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
         let s = mrt_tiled_state()
         let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
         assert slop_start(mut rt, 1u32, 1u8, Point { x: 10i32, y: 10i32 })
-        assert rt.last_cursor == CURSOR_HAND1
+        assert rt.last_cursor == CURSOR_CROSSHAIR
         let _ = finish_slop(mut rt, 1u8)
         assert rt.slop.is_none()
         assert rt.last_cursor == CURSOR_LEFT_PTR
@@ -1697,7 +1841,7 @@ test "escape cancels a tiled move and restores the pointer cursor" {
             target: ButtonTarget.Client(2u32), button: 1u8,
             x: centre.x, y: centre.y, mods: MOD_SUPER,
         })
-        assert rt.last_cursor == CURSOR_HAND1
+        assert rt.last_cursor == CURSOR_GRABBING
         let _ = handle_event(mut rt, .KeyPress { keysym: XK_ESCAPE, mods: 0u16, code: 0u8 })
         assert rt.tiled_move.is_none()
         assert rt.last_cursor == CURSOR_LEFT_PTR

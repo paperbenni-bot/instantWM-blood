@@ -995,6 +995,47 @@ pub fn TagDragState.new(monitor_id: u64, tag_index: u64, start: Point, button: u
     }
 }
 
+/// Arm a tag press (Rust `drag_tag_begin`): the cell must name a real tag and
+/// the press must be the left button the compiled bar map binds to DragTag.
+/// Returns the armed click state, or None when the press cannot be a tag
+/// interaction at all.
+pub fn tag_press_plan(mon_id: u64, tag_index: u64, start: Point, button: u8) -> Option<TagDragState> {
+    if button != 1u8 { return Option<TagDragState>.None }
+    // Rust TagMask::from_index is None past MAX_TAGS.
+    if tag_index >= MAX_TAGS.to_u64() { return Option<TagDragState>.None }
+    Option<TagDragState>.Some(TagDragState.new(mon_id, tag_index, start, button))
+}
+
+/// Whether a client the bulk transfer can touch sits on `mask`: ordinary
+/// (non-scratchpad) windows only, exactly like transfer_tag_clients.
+fn tag_has_transferable_clients(m: Model, mon_id: u64, mask: u32) -> bool {
+    let mon = match monitor_by_id(m, mon_id) { .Some(x) => x, .None => return false }
+    for c in mon.clients.view_of() {
+        if Client.is_scratchpad(c.clone()) { continue }
+        if tag_intersects(c.tags, mask) { return true }
+    }
+    false
+}
+
+/// Whether a drag of this tag press could act at release: a selected window
+/// to move (plain/Alt drag, Alt/Shift click) or a bulk-transfer modifier over
+/// a tag that actually has windows (Shift swaps, Ctrl moves). A press that can
+/// do neither stays a mere click. Scratchpads are excluded: a tag drop refuses
+/// them, so selecting one cannot make a drag act.
+pub fn tag_drag_can_move(s: CoreState, d: TagDragState, mods: u16) -> bool {
+    match selected_window_on(s.model, d.monitor_id) {
+        .Some(win) => match managed_client_of(s.model, win) {
+            .Some(c) => if !Client.is_scratchpad(c) { return true },
+            .None => {}
+        },
+        .None => {}
+    }
+    if mods & (MOD_SHIFT | MOD_CONTROL) != 0u16 {
+        return tag_has_transferable_clients(s.model, d.monitor_id, d.initial_tag)
+    }
+    false
+}
+
 /// Feed one pointer position to an armed drag: record it, promote to dragging
 /// past the threshold, and remember the tag cell under the pointer.
 pub fn tag_drag_motion(mut d: TagDragState, p: Point, tag_hit: Option<u64>, threshold: i32) -> TagDragState {
@@ -1004,6 +1045,20 @@ pub fn tag_drag_motion(mut d: TagDragState, p: Point, tag_hit: Option<u64>, thre
     }
     d.last_tag_index = tag_hit
     d
+}
+
+/// One motion sample of an armed tag press (Rust apply_drag_tag_motion with
+/// the port's promotion guard). Past the threshold the press only becomes a
+/// drag when the drag could act (`tag_drag_can_move`); otherwise it stays an
+/// armed click, so a plain click still views on release and a drag that could
+/// only do nothing never shows the closed-hand cursor.
+pub fn tag_drag_step(
+    s: CoreState, d: TagDragState, p: Point, tag_hit: Option<u64>, threshold: i32, mods: u16,
+) -> TagDragState {
+    let local = d.clone()
+    let moved = tag_drag_motion(mut local, p, tag_hit, threshold)
+    if moved.dragging && !tag_drag_can_move(s, moved.clone(), mods) { moved.dragging = false }
+    moved
 }
 
 /// What a tag release should do: view a tag, move the focused window, or
@@ -1055,6 +1110,63 @@ pub fn resolve_tag_release(
         }
     } else {
         TagRelease.View(d.initial_tag)
+    }
+}
+
+/// Resolve a release against the live model: the tag cell under the pointer,
+/// the selected window of the drag's monitor, and the modifiers. A drag that
+/// ends on the tag cell it started from is a no-op: it can neither drop a
+/// window elsewhere nor transfer a tag onto itself.
+pub fn tag_release_plan(
+    s: CoreState, d: TagDragState, final_tag_index: Option<u64>, mods: u16,
+) -> TagRelease {
+    // Rust resolves the cell with TagMask::from_index: an invalid cell is no
+    // destination at all.
+    let final_tag = match final_tag_index {
+        .Some(i) => if i >= MAX_TAGS.to_u64() {
+            Option<u32>.None
+        } else {
+            Option<u32>.Some(tag_from_index(i.to_u32()))
+        },
+        .None => Option<u32>.None,
+    };
+    let selected = selected_window_on(s.model, d.monitor_id);
+    let action = resolve_tag_release(d.clone(), selected, final_tag, mods)
+    if d.dragging {
+        match action.clone() {
+            .TransferTags { source, target, .. } => if source == target { return TagRelease.None },
+            .DropWindow { tags, .. } => if tags == d.initial_tag { return TagRelease.None },
+            _ => {}
+        }
+    }
+    action
+}
+
+/// Apply a resolved tag release to the model: view a tag, move the selected
+/// window, or bulk-transfer a tag's windows. Returns the viewed mask when the
+/// view changed.
+pub fn apply_tag_release_model(
+    mut m: Model, action: TagRelease, num_tags: u32,
+) -> Option<u32> {
+    match action {
+        .None => Option<u32>.None,
+        .View(mask) => {
+            let _ = view_tags(mut m, m.selected_mon, mask, num_tags)
+            Option<u32>.Some(mask)
+        }
+        .DropWindow { win, tags, follow } => {
+            let _ = set_client_tags(mut m, win, tags, num_tags)
+            if follow { let _ = view_tags(mut m, m.selected_mon, tags, num_tags) }
+            Option<u32>.None
+        }
+        .TransferTags { monitor_id, source, target, mode, follow } => {
+            let _ = transfer_tag_clients(mut m, monitor_id, source, target, mode, num_tags)
+            if follow {
+                m.selected_mon = monitor_id
+                let _ = view_tags(mut m, monitor_id, target, num_tags)
+            }
+            Option<u32>.None
+        }
     }
 }
 
@@ -1437,7 +1549,7 @@ fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: bool)
                     phase: .Moving, move_kind: .Tiled, last: p, ..d
                 })
                 rt.dirty_bar = true
-                set_pointer_cursor(mut rt, CURSOR_HAND1)
+                set_pointer_cursor(mut rt, CURSOR_GRABBING)
                 return []
             }
             .None => {}
@@ -1562,7 +1674,7 @@ pub fn update_title_drag(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs {
         if next.phase == .Reordering {
             rt.title_drag = Option<TitleDrag>.Some(next)
             title_set_hover(mut rt, d.monitor_id, BarGesture.WinTitle(d.win), true)
-            set_pointer_cursor(mut rt, CURSOR_HAND1)
+            set_pointer_cursor(mut rt, CURSOR_SB_H)
             return fx
         }
         for e in title_start_move(mut rt, next, p, false).view_of() { fx.push(e.clone()) }
@@ -1785,11 +1897,17 @@ pub fn apply_bar_position(
             // while a title drag owns the pointer) and a capture invalidates
             // the passive hover offer.
             if pointer_gesture_active(rt) { return [] }
-            clear_hover_offer(mut rt)
-            rt.tag_drag = Option<TagDragState>.Some(
-                TagDragState.new(mon_id, idx, Point { x, y }, button),
-            )
-            set_pointer_cursor(mut rt, CURSOR_HAND1)
+            match tag_press_plan(mon_id, idx, Point { x, y }, button) {
+                .Some(d) => {
+                    clear_hover_offer(mut rt)
+                    rt.tag_drag = Option<TagDragState>.Some(d)
+                    // An armed tag click is Rust AltCursor::Default; the
+                    // closed-hand cursor only appears once motion makes it a
+                    // real drag (update_tag_drag).
+                    set_pointer_cursor(mut rt, CURSOR_LEFT_PTR)
+                }
+                .None => {}
+            }
             []
         }
         .TitleDrag(w) => title_press(mut rt, w, button, x, y),
@@ -1886,36 +2004,17 @@ pub fn apply_bar_release(mut rt: Runtime, button: u8, x: i32, y: i32) -> Vec<Eff
     }
     if drag.button != button { return [] }
     rt.tag_drag = Option<TagDragState>.None
-    let final_tag = match tag_index_at_root(rt.state, x, y) {
-        .Some(i) => Option<u32>.Some(tag_from_index(i.to_u32())),
-        .None => Option<u32>.None,
-    }
-    let selected = selected_window_on(rt.state.model, drag.monitor_id)
-    let out = match resolve_tag_release(drag, selected, final_tag, rt.last_mods) {
-        .None => [],
-        .View(mask) => {
-            let _ = view_tags(mut rt.state.model, rt.state.model.selected_mon, mask, rt.state.config.tags.count)
-            rt.dirty_layout = true
-            []
-        }
-        .DropWindow { win, tags, follow } => {
-            let _ = set_client_tags(mut rt.state.model, win, tags, rt.state.config.tags.count)
-            if follow {
-                let _ = view_tags(mut rt.state.model, rt.state.model.selected_mon, tags, rt.state.config.tags.count)
-            }
-            rt.dirty_layout = true
-            []
-        }
-        .TransferTags { monitor_id, source, target, mode, follow } => {
-            let _ = transfer_tag_clients(
-                mut rt.state.model, monitor_id, source, target, mode, rt.state.config.tags.count,
+    let action = tag_release_plan(
+        rt.state, drag, tag_index_at_root(rt.state, x, y), rt.last_mods,
+    )
+    let out: Vec<Effect> = []
+    match action.clone() {
+        .None => {}
+        _ => {
+            let _ = apply_tag_release_model(
+                mut rt.state.model, action, rt.state.config.tags.count,
             )
-            if follow {
-                rt.state.model.selected_mon = monitor_id
-                let _ = view_tags(mut rt.state.model, monitor_id, target, rt.state.config.tags.count)
-            }
             rt.dirty_layout = true
-            []
         }
     }
     restore_pointer_cursor(mut rt)
@@ -1923,16 +2022,22 @@ pub fn apply_bar_release(mut rt: Runtime, button: u8, x: i32, y: i32) -> Vec<Eff
 }
 
 /// Track an armed tag drag: record the pointer, promote past the threshold
-/// and remember the tag cell under it.
-pub fn update_tag_drag(mut rt: Runtime, x: i32, y: i32) {
+/// when the drag could act, and remember the tag cell under it. The cursor
+/// follows the phase: the arrow for an armed click, the closed hand once it
+/// is really dragging.
+pub fn update_tag_drag(mut rt: Runtime, x: i32, y: i32) needs { Backend } {
     let drag = match rt.tag_drag.clone() {
         .Some(d) => d,
         .None => return,
     }
+    let was_dragging = drag.dragging
     let hit = tag_index_at_root(rt.state, x, y)
-    rt.tag_drag = Option<TagDragState>.Some(
-        tag_drag_motion(mut drag, Point { x, y }, hit, DRAG_THRESHOLD),
-    )
+    let next = tag_drag_step(rt.state, drag, Point { x, y }, hit, DRAG_THRESHOLD, rt.last_mods)
+    let now_dragging = next.dragging
+    rt.tag_drag = Option<TagDragState>.Some(next)
+    if now_dragging != was_dragging {
+        set_pointer_cursor(mut rt, if now_dragging { CURSOR_GRABBING } else { CURSOR_LEFT_PTR })
+    }
 }
 
 /// Recompute the bar hover from root coordinates. Returns whether it changed.
@@ -2989,7 +3094,7 @@ pub fn slop_start(mut rt: Runtime, win: u32, button: u8, p: Point) -> bool needs
     clear_hover_offer(mut rt)
     rt.slop = Option<SlopGesture>.Some(slop_begin(win, button, p))
     let _ = pointer_grab_begin(mut rt)
-    set_pointer_cursor(mut rt, CURSOR_HAND1)
+    set_pointer_cursor(mut rt, CURSOR_CROSSHAIR)
     true
 }
 
@@ -3025,18 +3130,18 @@ pub fn finish_slop(mut rt: Runtime, button: u8) -> Vec<Effect> needs { Backend }
 /// pointer). The backend grab ends with the button release.
 pub fn cancel_pointer_drags(mut rt: Runtime) needs { Backend } {
     let had_title = rt.title_drag.is_some()
+    let had_tag = rt.tag_drag.is_some()
     rt.title_drag = Option<TitleDrag>.None
+    rt.tag_drag = Option<TagDragState>.None
     rt.tiled_move = Option<TiledMoveDrag>.None
     rt.tiled_resize = Option<TiledTreeResize>.None
     rt.slop = Option<SlopGesture>.None
-    if had_title {
+    if had_title || had_tag {
         rt.bar_hover = Option<BarHoverState>.None
         rt.dirty_bar = true
     }
     overlay_preview_hide(mut rt)
     overlay_path_hide(mut rt)
     pointer_grab_end(mut rt)
-    // A tag drag is not cancelled here; if it still owns the pointer its
-    // hand cursor stays.
     if !pointer_gesture_active(rt) { restore_pointer_cursor(mut rt) }
 }
