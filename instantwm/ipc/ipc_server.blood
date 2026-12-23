@@ -543,6 +543,761 @@ fn close_window(mut s: CoreState, target: Option<u32>) -> (Response, Vec<Effect>
     }
 }
 
+// ---------------------------------------------------------------------------
+// Mutation helpers shared by the routing arms
+// ---------------------------------------------------------------------------
+
+fn ipc_monitor_at(s: CoreState, position: u64) -> Option<u64> {
+    match s.model.monitors.get_cloned(position) {
+        .Some(m) => Option<u64>.Some(m.id),
+        .None => Option<u64>.None,
+    }
+}
+
+/// Resolve a MonitorSelector against the live monitor list (Rust
+/// monitor::resolve_monitor_selector). `Any` resolves to nothing.
+pub fn ipc_resolve_monitor_selector(s: CoreState, selector: MonitorSelector) -> Option<u64> {
+    match selector {
+        .Any => Option<u64>.None,
+        .Focused => match Model.monitor_index(s.model, s.model.selected_mon) {
+            .Some(_) => Option<u64>.Some(s.model.selected_mon),
+            .None => Option<u64>.None,
+        },
+        .Primary => ipc_monitor_at(s, 0u64),
+        .Index(position) => ipc_monitor_at(s, position.to_u64()),
+        .Name(name) => {
+            let found: Option<u64> = .None
+            for mon in s.model.monitors.view_of() {
+                if mon.name == name { found = Option<u64>.Some(mon.id) }
+            }
+            found
+        },
+    }
+}
+
+/// Concrete-monitor resolution for IPC (Rust resolve_concrete_monitor): Any
+/// and unmatched selectors are user errors, not silent no-ops.
+fn ipc_concrete_monitor(s: CoreState, selector: MonitorSelector, raw: str, context: str) -> Result<u64, str> {
+    match selector {
+        .Any => Result.Err("${context} needs a concrete monitor: name, position, \"focused\" or \"primary\""),
+        other => match ipc_resolve_monitor_selector(s, other) {
+            .Some(id) => Result.Ok(id),
+            .None => Result.Err("monitor '${raw}' does not match any connected monitor"),
+        },
+    }
+}
+
+/// Select one monitor by id: warp to it and commit focus there.
+fn ipc_select_monitor_id(mut s: CoreState, id: u64) -> Vec<Effect> {
+    let mi = match Model.monitor_index(s.model, id) { .Some(i) => i, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
+    let rect = mon.rect
+    let changed = s.model.selected_mon != id
+    s.model.selected_mon = id
+    let fx: Vec<Effect> = []
+    if changed { fx.push(.WarpPointer { x: Rect.center_x(rect), y: Rect.center_y(rect) }) }
+    let (_, ffx) = focus_commit(mut s.model, id, Option<u32>.None)
+    for e in ffx.view_of() { fx.push(e.clone()) }
+    fx
+}
+
+fn ipc_step_monitor(mut s: CoreState, dir: MonitorDirection, count: u32) -> Vec<Effect> {
+    let fx: Vec<Effect> = []
+    let times = if count == 0u32 { 1u32 } else { count }
+    let i: u32 = 0
+    while i < times {
+        for e in select_monitor(mut s, dir.clone()).view_of() { fx.push(e.clone()) }
+        i += 1
+    }
+    fx
+}
+
+/// Merge a MonitorConfig IPC patch onto the stored monitor patch, following
+/// Rust ipc/monitor.rs merge_monitor_config: Some overwrites, None keeps; the
+/// mirror clear sentinel also drops mirror_fit; declaring a mirror shadows
+/// position and scale.
+pub fn ipc_merge_monitor_patch(existing: Option<MonitorCfgPatch>, patch: MonitorConfig) -> Result<MonitorCfgPatch, str> {
+    let candidate = match existing { .Some(p) => p.clone(), .None => MonitorCfgPatch.new() }
+    match patch.tag_slots {
+        .Some(v) => {
+            if v < 1u32 || v > 20u32 { return Result.Err("monitors tag_slots must be between 1 and 20") }
+            candidate.tag_slots = Option<u32>.Some(v)
+        }
+        .None => {}
+    }
+    match patch.resolution {
+        .Some(v) => match parse_resolution(v.clone()) {
+            .Some(size) => candidate.resolution = Option<Size>.Some(size),
+            .None => return Result.Err("invalid resolution '${v}'"),
+        },
+        .None => {}
+    }
+    match patch.refresh_rate { .Some(v) => candidate.refresh_rate = Option<f64>.Some(v), .None => {} }
+    match patch.position {
+        .Some(v) => match MonitorPosition.parse(v.clone()) {
+            .Some(pos) => candidate.position = Option<MonitorPosition>.Some(pos),
+            .None => return Result.Err("invalid monitor position '${v}'"),
+        },
+        .None => {}
+    }
+    match patch.scale { .Some(v) => candidate.scale = Option<f64>.Some(v), .None => {} }
+    match patch.transform { .Some(v) => candidate.transform = Option<str>.Some(v.clone()), .None => {} }
+    match patch.enable { .Some(v) => candidate.enable = Option<bool>.Some(v), .None => {} }
+    match patch.vrr {
+        .Some(v) => {
+            // MonitorCfgPatch.vrr is a bool; VrrMode::Auto has no
+            // representation here, so it keeps the current value.
+            if v == "on" { candidate.vrr = Option<bool>.Some(true) }
+            else if v == "off" { candidate.vrr = Option<bool>.Some(false) }
+            else if v == "auto" {}
+            else { return Result.Err("invalid vrr mode '${v}'") }
+        }
+        .None => {}
+    }
+    match patch.mirror_fit { .Some(v) => candidate.mirror_fit = Option<str>.Some(v.clone()), .None => {} }
+    match patch.mirror {
+        .None => {}
+        .Some(target) => {
+            candidate.has_mirror_key = true
+            let t = target.trim()
+            if t.is_empty() || t.lower() == "none" {
+                candidate.mirror = Option<str>.None
+                candidate.mirror_fit = Option<str>.None
+            } else {
+                candidate.mirror = Option<str>.Some(t.clone())
+                candidate.position = Option<MonitorPosition>.None
+                candidate.scale = Option<f64>.None
+            }
+        }
+    }
+    Result.Ok(candidate)
+}
+
+/// Monitor Set: merge, validate and store the patch. Applying it to the
+/// outputs is a runtime concern the Blood port does not have yet
+/// (monitor_policy.plan_outputs has no caller), so the response only records
+/// the config change.
+fn ipc_set_monitor_config(mut s: CoreState, identifier: str, patch: MonitorConfig) -> Response {
+    let resolved = if identifier == "focused" {
+        match CoreState.selected_monitor(s) {
+            .Some(m) => if m.name.is_empty() { "*".clone() } else { m.name.clone() },
+            .None => return Response.err("no monitor selected"),
+        }
+    } else {
+        identifier.clone()
+    }
+    let existing = s.config.monitors.lookup(resolved.clone())
+    let candidate = match ipc_merge_monitor_patch(existing, patch) {
+        .Ok(c) => c,
+        .Err(e) => return Response.err(e),
+    }
+    match candidate.mirror {
+        .Some(target) => {
+            if target == resolved {
+                return Response.err("output '${resolved}' cannot mirror itself")
+            }
+            let connected = false
+            let names: Vec<str> = []
+            for mon in s.model.monitors.view_of() {
+                if mon.name == target { connected = true }
+                names.push(mon.name.clone())
+            }
+            if !connected {
+                return Response.err("mirror source '${target}' is not connected (connected: ${std.text.join(names, ", ")})")
+            }
+        }
+        .None => {}
+    }
+    s.config.monitors.insert(resolved, candidate)
+    Response.ok()
+}
+
+fn ipc_monitor_origin(s: CoreState) -> (i32, i32) {
+    let ox = 0i32
+    let oy = 0i32
+    for mon in s.model.monitors.view_of() {
+        if mon.rect.x < ox { ox = mon.rect.x }
+        if mon.rect.y < oy { oy = mon.rect.y }
+    }
+    (ox, oy)
+}
+
+fn ipc_abs_diff(a: i32, b: i32) -> i32 {
+    let d = a - b
+    if d < 0 { -d } else { d }
+}
+
+/// Rust mouse::slop::is_valid_window_size: minimum size, inside the monitor
+/// layout origin (with a slop margin), and actually different from the
+/// current geometry by more than a few pixels.
+fn ipc_window_size_valid(s: CoreState, win: u32, rect: Rect) -> bool {
+    let c = match CoreState.client(s, win) { .Some(c) => c, .None => return false }
+    let (ox, oy) = ipc_monitor_origin(s)
+    let min_size = 50i32
+    let margin = 40i32
+    rect.w > min_size && rect.h > min_size
+        && rect.x > ox - margin && rect.y > oy - margin
+        && (ipc_abs_diff(c.geo.w, rect.w) > 20
+            || ipc_abs_diff(c.geo.h, rect.h) > 20
+            || ipc_abs_diff(c.geo.x, rect.x) > 20
+            || ipc_abs_diff(c.geo.y, rect.y) > 20)
+}
+
+fn ipc_resize_window(
+    mut s: CoreState, window_id: Option<u32>, monitor: Option<str>,
+    x: i32, y: i32, width: i32, height: i32,
+) -> (Response, Vec<Effect>) {
+    let target = match window_id {
+        .Some(id) => Option<u32>.Some(id),
+        .None => CoreState.selected_window(s),
+    }
+    let win = match target { .Some(w) => w, .None => return (Response.err("no target window"), []) }
+    let (mi_now, _ci) = match Model.client_location(s.model, win) {
+        .Some(v) => v,
+        .None => return (Response.err("window not found"), []),
+    }
+    let mon_now = match s.model.monitors.get_cloned(mi_now) { .Some(m) => m, .None => return (Response.err("monitor not found"), []) }
+    let current_monitor_id = mon_now.id
+    let c0 = match CoreState.client(s, win) { .Some(c) => c, .None => return (Response.err("window not found"), []) }
+    let was_floating = c0.mode.placement == .Floating
+    let target_monitor_id = match monitor {
+        .None => current_monitor_id,
+        .Some(sel_text) => match MonitorSelector.parse(sel_text.clone()) {
+            .Some(sel) => match ipc_concrete_monitor(s, sel, sel_text.clone(), "window resize") {
+                .Ok(id) => id,
+                .Err(e) => return (Response.err(e), []),
+            },
+            .None => return (Response.err("unknown monitor selector: ${sel_text}"), []),
+        },
+    }
+    let tmi = match Model.monitor_index(s.model, target_monitor_id) {
+        .Some(i) => i,
+        .None => return (Response.err("monitor not found"), []),
+    }
+    let tmon = match s.model.monitors.get_cloned(tmi) { .Some(m) => m, .None => return (Response.err("monitor not found"), []) }
+    let rect = Rect { x: tmon.rect.x + x, y: tmon.rect.y + y, w: width, h: height }
+    if !ipc_window_size_valid(s, win, rect) {
+        return (Response.err("invalid target geometry"), [])
+    }
+    // The backend move_resize applies ICCCM size hints; do that here so the
+    // model records the geometry the backend will actually configure.
+    let applied = if s.config.window.resize_hints {
+        match CoreState.client(s, win) {
+            .Some(c) => {
+                if c.size_hints_valid {
+                    let sz = SizeHints.constrain(c.size_hints, rect.w, rect.h)
+                    Rect { x: rect.x, y: rect.y, w: sz.w, h: sz.h }
+                } else {
+                    rect
+                }
+            }
+            .None => rect,
+        }
+    } else {
+        rect
+    }
+    let fx: Vec<Effect> = []
+    // Leave fullscreen/maximized and float a tiled window first.
+    for e in set_placement(mut s.model, win, true).view_of() { fx.push(e.clone()) }
+    if !was_floating {
+        let plan = arrange_monitor(
+            mut s.model, current_monitor_id, s.config.layout.gaps(),
+            s.config.window.border_width, s.config.window.resize_hints,
+        )
+        for (w, b) in plan.borders.view_of() { fx.push(.SetBorder { win: w.clone(), width: b.clone() }) }
+        for mv in plan.moves.view_of() { fx.push(.Configure { win: mv.win, rect: mv.rect }) }
+    }
+    let outcome = Model.move_client_to_monitor(mut s.model, win, target_monitor_id)
+    match outcome {
+        .Some(o) => {
+            if o.was_selected && s.model.selected_mon == o.source_monitor {
+                let (_, ffx) = focus_commit(mut s.model, o.source_monitor, Option<u32>.None)
+                for e in ffx.view_of() { fx.push(e.clone()) }
+            }
+        }
+        .None => {}
+    }
+    let (mi, ci) = match Model.client_location(s.model, win) {
+        .Some(v) => v,
+        .None => return (Response.ok(), move fx),
+    }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return (Response.ok(), move fx) }
+    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return (Response.ok(), move fx) }
+    Client.update_geometry(mut c, applied)
+    Client.save_floating_geometry(mut c, applied, Monitor.work_rect(mon))
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    fx.push(.Configure { win, rect: applied })
+    (Response.ok(), move fx)
+}
+
+/// Unhide a window before an explicit activation (Rust client::show_window).
+/// The full show path is not ported; this clears the logical hide and asks the
+/// backend to map it again.
+fn ipc_unhide_window(mut s: CoreState, win: u32) -> Vec<Effect> {
+    let (mi, ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
+    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return [] }
+    if !c.is_hidden { return [] }
+    c.is_hidden = false
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    s.pending_hides = vec_without(s.pending_hides.clone(), win)
+    [.MapWin(win)]
+}
+
+// ---------------------------------------------------------------------------
+// Scratchpads (wm/floating.blood API)
+// ---------------------------------------------------------------------------
+
+fn ipc_scratchpad_windows(s: CoreState, visible: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for mon in s.model.monitors.view_of() {
+        for c in mon.clients.view_of() {
+            if Client.is_scratchpad(c.clone()) && Client.is_scratchpad_visible(c.clone()) == visible {
+                out.push(c.win)
+            }
+        }
+    }
+    out
+}
+
+fn ipc_content_for_window(s: CoreState, win: u32) -> Rect {
+    match Model.monitor_of_client(s.model, win) {
+        .Some(id) => match Model.monitor_index(s.model, id) {
+            .Some(mi) => match s.model.monitors.get_cloned(mi) {
+                .Some(mon) => Monitor.visible_content_rect(mon),
+                .None => CoreState.visible_content_rect(s),
+            },
+            .None => CoreState.visible_content_rect(s),
+        },
+        .None => CoreState.visible_content_rect(s),
+    }
+}
+
+/// Reassign a scratchpad to the selected monitor, then reveal it. The
+/// monitor move is what Rust's show options do; focus and pointer warp are
+/// left to the runtime's focus refresh.
+fn ipc_show_scratchpad(mut s: CoreState, win: u32) -> Vec<Effect> {
+    let target = s.model.selected_mon
+    let _ = Model.move_client_to_monitor(mut s.model, win, target)
+    let content = CoreState.visible_content_rect(s)
+    show_scratchpad(mut s.model, win, content)
+}
+
+fn ipc_scratchpad_show(mut s: CoreState, name: str, all: bool) -> (Response, Vec<Effect>) {
+    let fx: Vec<Effect> = []
+    if all {
+        let shown: u64 = 0
+        let wins = ipc_scratchpad_windows(s, false)
+        for win in wins.view_of() {
+            for e in ipc_show_scratchpad(mut s, win.clone()).view_of() { fx.push(e.clone()) }
+            shown += 1
+        }
+        if shown == 0 {
+            (Response.ok(), move fx)
+        } else {
+            (Response.Message("shown ${shown} scratchpad${if shown == 1u64 { "" } else { "s" }}"), move fx)
+        }
+    } else {
+        match Model.scratchpad_find(s.model, name.clone()) {
+            .None => (Response.err("scratchpad '${name}' not found"), []),
+            .Some(win) => {
+                let visible = match CoreState.client(s, win) {
+                    .Some(c) => Client.is_scratchpad_visible(c),
+                    .None => false,
+                }
+                if visible {
+                    (Response.Message("scratchpad '${name}' is already visible"), [])
+                } else {
+                    let shown_fx = ipc_show_scratchpad(mut s, win)
+                    (Response.Message("shown scratchpad '${name}'"), shown_fx)
+                }
+            }
+        }
+    }
+}
+
+fn ipc_scratchpad_hide(mut s: CoreState, name: str, all: bool) -> (Response, Vec<Effect>) {
+    let fx: Vec<Effect> = []
+    if all {
+        let hidden: u64 = 0
+        let wins = ipc_scratchpad_windows(s, true)
+        for win in wins.view_of() {
+            for e in hide_scratchpad(mut s.model, win.clone()).view_of() { fx.push(e.clone()) }
+            hidden += 1
+        }
+        if hidden == 0 {
+            (Response.ok(), move fx)
+        } else {
+            (Response.Message("hid ${hidden} scratchpad${if hidden == 1u64 { "" } else { "s" }}"), move fx)
+        }
+    } else {
+        match Model.scratchpad_find(s.model, name.clone()) {
+            .Some(win) => {
+                let hfx = hide_scratchpad(mut s.model, win)
+                (Response.ok(), hfx)
+            }
+            .None => (Response.ok(), []),
+        }
+    }
+}
+
+fn ipc_scratchpad_toggle(mut s: CoreState, name: str) -> (Response, Vec<Effect>) {
+    match Model.scratchpad_find(s.model, name.clone()) {
+        .Some(win) => {
+            let content = ipc_content_for_window(s, win)
+            let (fx, _visible) = toggle_scratchpad_visible(mut s.model, win, content)
+            (Response.ok(), fx)
+        }
+        .None => (Response.ok(), []),
+    }
+}
+
+/// Regular-scratchpad rectangle for arbitrary percentages (the Rust
+/// floating/scratchpad.rs regular_scratchpad_rect; floating.blood only exposes
+/// the fixed 50x60 variant).
+fn ipc_scratchpad_rect(content: Rect, border_in: i32, width_percent: u32, height_percent: u32) -> Rect {
+    let border = if border_in < 0 { 0i32 } else { border_in }
+    let total_w = content.w.to_i64() * width_percent.to_i64() / 100i64
+    let total_h = content.h.to_i64() * height_percent.to_i64() / 100i64
+    let min_w = (2i64 * border.to_i64() + 1i64)
+    let tw = if total_w < min_w { min_w } else { total_w }
+    let th = if total_h < min_w { min_w } else { total_h }
+    let tw2 = if tw > content.w.to_i64() { content.w.to_i64() } else { tw }
+    let th2 = if th > content.h.to_i64() { content.h.to_i64() } else { th }
+    let w = tw2.to_i32() - 2 * border
+    let h = th2.to_i32() - 2 * border
+    Rect {
+        x: content.x + (content.w - tw2.to_i32()) / 2,
+        y: content.y + (content.h - th2.to_i32()) / 2,
+        w: if w < 1 { 1 } else { w },
+        h: if h < 1 { 1 } else { h },
+    }
+}
+
+fn ipc_set_client_rect(mut m: Model, win: u32, rect: Rect) -> bool {
+    let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return false }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return false }
+    Client.update_geometry(mut c, rect)
+    Client.save_floating_geometry(mut c, rect, Monitor.work_rect(mon))
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    true
+}
+
+fn ipc_scratchpad_resize(mut s: CoreState, name: str, width: u32, height: u32) -> (Response, Vec<Effect>) {
+    let win = match Model.scratchpad_find(s.model, name.clone()) {
+        .Some(w) => w,
+        .None => return (Response.err("scratchpad '${name}' not found"), []),
+    }
+    let c = match CoreState.client(s, win) {
+        .Some(c) => c,
+        .None => return (Response.err("scratchpad '${name}' not found"), []),
+    }
+    let sp = match c.scratchpad.clone() {
+        .Some(x) => x,
+        .None => return (Response.err("window ${win} is not a scratchpad"), []),
+    }
+    match sp.direction {
+        .Some(_) => return (Response.err("scratchpad '${name}' is edge-anchored and cannot use percentage sizing"), []),
+        .None => {}
+    }
+    if width < 1u32 || width > 100u32 || height < 1u32 || height > 100u32 {
+        return (Response.err("scratchpad width and height must be between 1 and 100 percent"), [])
+    }
+    let content = ipc_content_for_window(s, win)
+    let rect = ipc_scratchpad_rect(content, c.border_width, width, height)
+    let _ = ipc_set_client_rect(mut s.model, win, rect)
+    (Response.Message("resized scratchpad '${name}' to ${width}% x ${height}%"), [.Configure { win, rect }])
+}
+
+fn ipc_scratchpad_create(
+    mut s: CoreState, name: str, window_id: Option<u32>,
+    status: ScratchpadInitialStatus, direction: Option<str>,
+) -> (Response, Vec<Effect>) {
+    if name.is_empty() { return (Response.err("scratchpad name cannot be empty"), []) }
+    if name.len() > SCRATCHPAD_NAME_LEN {
+        return (Response.err("scratchpad name cannot exceed ${SCRATCHPAD_NAME_LEN} characters"), [])
+    }
+    if !scratchpad_name_valid(name.clone()) {
+        return (Response.err("invalid scratchpad name '${name}'"), [])
+    }
+    if s.model.scratchpad_find(name.clone()).is_some() {
+        return (Response.err("scratchpad '${name}' already exists"), [])
+    }
+    let target = match window_id {
+        .Some(w) => Option<u32>.Some(w),
+        .None => CoreState.selected_window(s),
+    }
+    let win = match target { .Some(w) => w, .None => return (Response.err("no window selected"), []) }
+    let c = match CoreState.client(s, win) {
+        .Some(c) => c,
+        .None => return (Response.err("window ${win} is not managed"), []),
+    }
+    if Client.is_scratchpad(c) {
+        return (Response.err("window ${win} is already a scratchpad"), [])
+    }
+    let dir = match direction {
+        .Some(text) => match EdgeDirection.parse(text.clone()) {
+            .Some(d) => Option<EdgeDirection>.Some(d),
+            .None => return (Response.err("invalid edge direction '${text}'"), []),
+        },
+        .None => Option<EdgeDirection>.None,
+    }
+    let fx: Vec<Effect> = []
+    // Leave fullscreen/maximized presentations first.
+    for e in set_placement(mut s.model, win, true).view_of() { fx.push(e.clone()) }
+    let content = ipc_content_for_window(s, win)
+    for e in promote_to_scratchpad(mut s.model, win, name.clone(), dir, content).view_of() { fx.push(e.clone()) }
+    for e in hide_scratchpad(mut s.model, win).view_of() { fx.push(e.clone()) }
+    match status {
+        .Shown => {
+            let content2 = CoreState.visible_content_rect(s)
+            for e in show_scratchpad(mut s.model, win, content2).view_of() { fx.push(e.clone()) }
+        }
+        .Hidden => {}
+    }
+    (Response.Message("created scratchpad '${name}'"), move fx)
+}
+
+fn ipc_scratchpad_restore(mut s: CoreState, name: Option<str>, window_id: Option<u32>) -> (Response, Vec<Effect>) {
+    let chosen: Option<u32> = match name.clone() {
+        .Some(n) => match Model.scratchpad_find(s.model, n.clone()) {
+            .Some(w) => Option<u32>.Some(w),
+            .None => return (Response.err("scratchpad '${n}' not found"), []),
+        },
+        .None => match window_id {
+            .Some(w) => Option<u32>.Some(w),
+            .None => CoreState.selected_window(s),
+        },
+    }
+    let win = match chosen {
+        .Some(w) => w,
+        .None => return (Response.err("no scratchpad name, window ID, or selected window"), []),
+    }
+    let c = match CoreState.client(s, win) {
+        .Some(c) => c,
+        .None => return (Response.err("window ${win} is not managed"), []),
+    }
+    let sp = match c.scratchpad.clone() {
+        .Some(x) => x,
+        .None => return (Response.err("window ${win} is not a scratchpad"), []),
+    }
+    let fallback = CoreState.visible_tags(s)
+    let fx = restore_scratchpad_to_tags(
+        mut s.model, win, Option<u32>.None, fallback, s.config.tags.count,
+    )
+    (Response.Message("restored scratchpad '${sp.name}' as a normal window"), fx)
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard layouts (core/keyboard_layout.blood)
+// ---------------------------------------------------------------------------
+
+fn ipc_keyboard_state(s: CoreState) -> LayoutState {
+    let st = LayoutState.new(s.config.keyboard.clone())
+    st.active = if s.kbd_active < st.layouts.len() { s.kbd_active } else { 0u64 }
+    st
+}
+
+fn ipc_apply_keyboard(mut s: CoreState, st: LayoutState) -> Vec<Effect> {
+    s.config.keyboard.layouts = st.layouts.clone()
+    s.config.keyboard.swapescape = st.swapescape
+    s.kbd_active = st.active
+    [.Spawn { argv: layout_argv(st) }]
+}
+
+fn ipc_keyboard_cycle(mut s: CoreState, forward: bool) -> Vec<Effect> {
+    let st = ipc_keyboard_state(s)
+    if st.layouts.len() < 2u64 { return [] }
+    let next = if forward { st.cycle_next() } else { st.cycle_prev() }
+    ipc_apply_keyboard(mut s, next)
+}
+
+fn ipc_keyboard_set(mut s: CoreState, layouts: Vec<str>) -> (Response, Vec<Effect>) {
+    let parsed: Vec<KeyboardLayout> = []
+    for l in layouts.view_of() { parsed.push(parse_layout_arg(l.clone())) }
+    let st = ipc_keyboard_state(s)
+    st.layouts = move parsed
+    st.active = 0u64
+    (Response.ok(), ipc_apply_keyboard(mut s, st))
+}
+
+fn ipc_keyboard_add(mut s: CoreState, layout: str) -> (Response, Vec<Effect>) {
+    let st = ipc_keyboard_state(s)
+    let before = st.layouts.len()
+    if !st.add(layout.clone()) {
+        return (Response.err("layout '${layout}' is invalid or already exists"), [])
+    }
+    st.active = before
+    (Response.ok(), ipc_apply_keyboard(mut s, st))
+}
+
+fn ipc_keyboard_remove(mut s: CoreState, layout: str) -> (Response, Vec<Effect>) {
+    let st = ipc_keyboard_state(s)
+    if st.layouts.len() <= 1u64 { return (Response.err("cannot remove the last layout"), []) }
+    let index: Option<u64> = .None
+    if layout.starts_with("#") {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(layout[1u64..].clone())?) } catch { _ => .None }
+        match parsed {
+            .Some(n) => if n >= 1u64 && n <= st.layouts.len() { index = Option<u64>.Some(n - 1u64) },
+            .None => {}
+        }
+    } else {
+        let want = parse_layout_arg(layout.clone())
+        let i: u64 = 0
+        for l in st.layouts.view_of() {
+            if layout_same(l.clone(), want.clone()) { index = Option<u64>.Some(i); break }
+            i += 1
+        }
+        if index.is_none() {
+            let j: u64 = 0
+            for l in st.layouts.view_of() {
+                if l.name == want.name { index = Option<u64>.Some(j); break }
+                j += 1
+            }
+        }
+    }
+    let idx = match index {
+        .Some(i) => i,
+        .None => return (Response.err("layout '${layout}' not found"), []),
+    }
+    let kept: Vec<KeyboardLayout> = []
+    let i: u64 = 0
+    for l in st.layouts.view_of() {
+        if i != idx { kept.push(l.clone()) }
+        i += 1
+    }
+    st.layouts = move kept
+    if st.active > idx {
+        st.active -= 1u64
+    } else if st.active == idx && st.active >= st.layouts.len() {
+        st.active = st.layouts.len() - 1u64
+    }
+    (Response.ok(), ipc_apply_keyboard(mut s, st))
+}
+
+fn ipc_keyboard_swapescape(mut s: CoreState, enabled: bool) -> (Response, Vec<Effect>) {
+    let st = ipc_keyboard_state(s)
+    st.set_swapescape(enabled)
+    (Response.ok(), ipc_apply_keyboard(mut s, st))
+}
+
+// ---------------------------------------------------------------------------
+// Input, config and test helpers
+// ---------------------------------------------------------------------------
+
+fn ipc_format_input_patch(p: InputCfgPatch) -> str {
+    let out = ""
+    match p.tap { .Some(v) => out.push("tap: ${if v { "enabled" } else { "disabled" }}\n"), .None => {} }
+    match p.natural_scroll { .Some(v) => out.push("natural_scroll: ${if v { "enabled" } else { "disabled" }}\n"), .None => {} }
+    match p.accel_profile { .Some(v) => out.push("accel_profile: ${v}\n"), .None => {} }
+    match p.pointer_accel { .Some(v) => out.push("pointer_accel: ${v}\n"), .None => {} }
+    match p.scroll_factor { .Some(v) => out.push("scroll_factor: ${v}\n"), .None => {} }
+    match p.left_handed { .Some(v) => out.push("left_handed: ${if v { "enabled" } else { "disabled" }}\n"), .None => {} }
+    match p.map_to_output { .Some(v) => out.push("map_to_output: ${v}\n"), .None => {} }
+    out
+}
+
+fn ipc_input_store(mut s: CoreState, identifier: Option<str>, field: str, value: str) -> Response {
+    let id = match identifier { .Some(x) => x.clone(), .None => "*".clone() }
+    let patch = match s.config.input.lookup(id.clone()) { .Some(p) => p, .None => InputCfgPatch.new() }
+    match field {
+        "pointer_accel" => patch.pointer_accel = Option<f64>.Some(std.num.parse_f64(value) ?? 0.0),
+        "accel_profile" => patch.accel_profile = Option<str>.Some(value.clone()),
+        "tap" => patch.tap = Option<bool>.Some(value == "true"),
+        "natural_scroll" => patch.natural_scroll = Option<bool>.Some(value == "true"),
+        "scroll_factor" => patch.scroll_factor = Option<f64>.Some(std.num.parse_f64(value) ?? 1.0),
+        "left_handed" => patch.left_handed = Option<bool>.Some(value == "true"),
+        _ => return Response.err("unknown input field: ${field}"),
+    }
+    s.config.input.insert(id, patch)
+    Response.ok()
+}
+
+fn ipc_config_set_many(mut s: CoreState, assignments: Vec<str>) -> (Response, Vec<Effect>) {
+    let next = s.config.clone()
+    for assignment in assignments.view_of() {
+        let at = try { assignment.find("=")? } catch {
+            std.NotFound { .. } => return (Response.err("expected KEY=VALUE"), []),
+        }
+        let key = assignment[0u64..at]
+        let value = assignment[at + 1u64..]
+        if key.is_empty() { return (Response.err("expected KEY=VALUE"), []) }
+        if !config_apply_runtime(mut next, key.clone(), value.clone()) {
+            return (Response.err("unknown config key: ${key}"), [])
+        }
+    }
+    s.config = next
+    (Response.ok(), [])
+}
+
+/// Test commands (Rust src/ipc/test.rs), gated by the caller on
+/// INSTANTWM_TEST=1.
+pub fn route_test_command(mut s: CoreState, cmd: TestCommand, enabled: bool) -> (Response, Vec<Effect>) {
+    if !enabled {
+        return (Response.err("test commands are disabled; start instantWM with INSTANTWM_TEST=1"), [])
+    }
+    match cmd {
+        .PointerMove { x, y, normalized } => {
+            if !x.is_finite() || !y.is_finite() {
+                return (Response.err("pointer coordinates must be finite numbers"), [])
+            }
+            let px = x
+            let py = y
+            if normalized {
+                if x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0 {
+                    return (Response.err("normalized pointer coordinates must be between 0 and 1"), [])
+                }
+                match CoreState.selected_monitor(s) {
+                    .Some(mon) => {
+                        let rect = mon.rect
+                        let span_w = if rect.w - 1 > 0 { rect.w - 1 } else { 0 }
+                        let span_h = if rect.h - 1 > 0 { rect.h - 1 } else { 0 }
+                        px = rect.x.to_f64() + x * span_w.to_f64()
+                        py = rect.y.to_f64() + y * span_h.to_f64()
+                    }
+                    .None => {}
+                }
+            }
+            (Response.ok(), [.WarpPointer { x: px.to_i32(), y: py.to_i32() }])
+        }
+        .FocusWindow { window_id } => {
+            if Model.client_location(s.model, window_id).is_none() {
+                return (Response.err("window ${window_id} not found"), [])
+            }
+            let mon_id = match Model.monitor_of_client(s.model, window_id) {
+                .Some(id) => id,
+                .None => return (Response.err("window ${window_id} not found"), []),
+            }
+            s.model.selected_mon = mon_id
+            let target = focus_resolve(s.model, mon_id, Option<u32>.Some(window_id))
+            let (_, fx) = focus_commit(mut s.model, mon_id, target)
+            (Response.ok(), fx)
+        }
+        .TagWindow { window_id, tag } => {
+            if Model.client_location(s.model, window_id).is_none() {
+                return (Response.err("window ${window_id} not found"), [])
+            }
+            if tag == 0u32 { return (Response.err("invalid tag ${tag}"), []) }
+            if tag > s.config.tags.count {
+                return (Response.err("tag ${tag} is not configured"), [])
+            }
+            let moved = set_client_tags(mut s.model, window_id, tag_raw(tag_single(tag)), s.config.tags.count)
+            if moved { (Response.ok(), []) } else { (Response.err("window ${window_id} not found"), []) }
+        }
+        .SetWindowFloating { window_id, floating } => {
+            if Model.client_location(s.model, window_id).is_none() {
+                return (Response.err("window ${window_id} not found"), [])
+            }
+            let fx = set_placement(mut s.model, window_id, floating)
+            (Response.ok(), fx)
+        }
+    }
+}
+
 /// Translate one IPC command into CoreState changes and effects.
 ///
 /// Read-only commands go through handle_query with a snapshot built from the
@@ -579,8 +1334,10 @@ pub fn route_command_with(mut s: CoreState, cmd: IpcCommand, backend: str) -> (R
             .None => (Response.err("unknown action: ${name}"), []),
         },
         .Monitor(mc) => match mc {
+            // Switch accepts a direction ("next"/"prev"), a MonitorSelector
+            // name, a layout position, "primary" or "focused".
             .Switch { monitor } => {
-                if monitor.is_empty() || monitor == "focused" {
+                if monitor.is_empty() {
                     (Response.ok(), [])
                 } else {
                     match MonitorDirection.parse(monitor.clone()) {
@@ -588,10 +1345,25 @@ pub fn route_command_with(mut s: CoreState, cmd: IpcCommand, backend: str) -> (R
                             let fx = select_monitor(mut s, dir)
                             (Response.ok(), fx)
                         }
-                        .None => (Response.err("unknown monitor selector: ${monitor}"), []),
+                        .None => match MonitorSelector.parse(monitor.clone()) {
+                            .Some(sel) => match ipc_concrete_monitor(s, sel, monitor.clone(), "monitor switch") {
+                                .Ok(target) => {
+                                    if target == s.model.selected_mon {
+                                        (Response.ok(), [])
+                                    } else {
+                                        (Response.ok(), ipc_select_monitor_id(mut s, target))
+                                    }
+                                }
+                                .Err(e) => (Response.err(e), []),
+                            },
+                            .None => (Response.err("unknown monitor selector: ${monitor}"), []),
+                        },
                     }
                 }
             }
+            .Next { count } => (Response.ok(), ipc_step_monitor(mut s, .Next, count)),
+            .Prev { count } => (Response.ok(), ipc_step_monitor(mut s, .Previous, count)),
+            .Set { identifier, config } => (ipc_set_monitor_config(mut s, identifier, config), []),
             other => (handle_query(.Monitor(other.clone()), ipc_snapshot_with(s, backend.clone())), []),
         },
         .Window(wc) => match wc {
@@ -602,11 +1374,20 @@ pub fn route_command_with(mut s: CoreState, cmd: IpcCommand, backend: str) -> (R
                 }
                 match target {
                     .Some(win) => {
-                        let fx = activate_client(mut s.model, win)
-                        (Response.ok(), fx)
+                        if Model.client_location(s.model, win).is_none() {
+                            (Response.err("window not found"), [])
+                        } else {
+                            let fx: Vec<Effect> = []
+                            for e in ipc_unhide_window(mut s, win).view_of() { fx.push(e.clone()) }
+                            for e in activate_client(mut s.model, win).view_of() { fx.push(e.clone()) }
+                            (Response.ok(), move fx)
+                        }
                     }
                     .None => (Response.err("no target window"), []),
                 }
+            }
+            .Resize { window_id, monitor, x, y, width, height } => {
+                ipc_resize_window(mut s, window_id, monitor, x, y, width, height)
             }
             .Close { window_id } => {
                 let target = match window_id {
@@ -628,6 +1409,33 @@ pub fn route_command_with(mut s: CoreState, cmd: IpcCommand, backend: str) -> (R
                 (Response.ok(), [])
             }
         },
+        .Scratchpad(sc) => match sc {
+            .Status { name } => (
+                handle_query(.Scratchpad(.Status { name: name.clone() }), ipc_snapshot_with(s, backend.clone())),
+                [],
+            ),
+            .Show { name, all } => ipc_scratchpad_show(mut s, name, all),
+            .Hide { name, all } => ipc_scratchpad_hide(mut s, name, all),
+            .Toggle { name } => ipc_scratchpad_toggle(mut s, name),
+            .Resize { name, width, height } => ipc_scratchpad_resize(mut s, name, width, height),
+            .Create { name, window_id, status, direction } => {
+                ipc_scratchpad_create(mut s, name, window_id, status, direction)
+            }
+            .Restore { name, window_id } => ipc_scratchpad_restore(mut s, name, window_id),
+        },
+        .Keyboard(kc) => match kc {
+            .List => (handle_query(.Keyboard(.List), ipc_snapshot_with(s, backend.clone())), []),
+            .Status => {
+                let st = ipc_keyboard_state(s)
+                (Response.Message(LayoutState.status_text(st)), [])
+            }
+            .Next => (Response.ok(), ipc_keyboard_cycle(mut s, true)),
+            .Prev => (Response.ok(), ipc_keyboard_cycle(mut s, false)),
+            .Set { layouts } => ipc_keyboard_set(mut s, layouts),
+            .Add { layout } => ipc_keyboard_add(mut s, layout),
+            .Remove { layout } => ipc_keyboard_remove(mut s, layout),
+            .SwapEscape { enabled } => ipc_keyboard_swapescape(mut s, enabled),
+        },
         .Config(cc) => match cc {
             .Get { key } => match config_get_runtime(s.config, key.clone()) {
                 .Some(value) => (Response.ConfigValue(value), []),
@@ -640,6 +1448,8 @@ pub fn route_command_with(mut s: CoreState, cmd: IpcCommand, backend: str) -> (R
                     (Response.err("unknown config key: ${key}"), [])
                 }
             }
+            .SetMany { assignments } => ipc_config_set_many(mut s, assignments),
+            .Unset { key: _key } => (Response.err("config unset requires --persist"), []),
             .Toggle { key } => match config_get_runtime(s.config, key.clone()) {
                 .Some(cur) => {
                     let next = toggle_config_value(cur)
@@ -676,6 +1486,89 @@ pub fn route_command_with(mut s: CoreState, cmd: IpcCommand, backend: str) -> (R
                 .Err(e) => Response.err(e),
             }
             (resp, [])
+        }
+        .Input(ic) => match ic {
+            .List { identifier } => (
+                handle_query(.Input(.List { identifier: identifier.clone() }), ipc_snapshot_with(s, backend.clone())),
+                [],
+            ),
+            .Devices => (
+                handle_query(.Input(.Devices), ipc_snapshot_with(s, backend.clone())),
+                [],
+            ),
+            // Pointer settings are stored in the config map; pushing them to
+            // the backend devices is a backend operation the Blood port does
+            // not expose yet.
+            .PointerAccel { value, identifier } => {
+                if !value.is_finite() {
+                    (Response.err("expected a finite number"), [])
+                } else {
+                    let clamped = std.num.clamp(value, -1.0, 1.0)
+                    (ipc_input_store(mut s, identifier, "pointer_accel", "${clamped}"), [])
+                }
+            }
+            .AccelProfile { profile, identifier } => {
+                let lower = profile.lower()
+                if lower == "flat" || lower == "adaptive" {
+                    (ipc_input_store(mut s, identifier, "accel_profile", lower), [])
+                } else {
+                    (Response.err("unknown accel profile '${profile}'"), [])
+                }
+            }
+            .Tap { state, identifier } => (
+                ipc_input_store(mut s, identifier, "tap", if state { "true" } else { "false" }),
+                [],
+            ),
+            .NaturalScroll { state, identifier } => (
+                ipc_input_store(mut s, identifier, "natural_scroll", if state { "true" } else { "false" }),
+                [],
+            ),
+            .ScrollFactor { value, identifier } => {
+                if !value.is_finite() {
+                    (Response.err("expected a finite number"), [])
+                } else {
+                    (ipc_input_store(mut s, identifier, "scroll_factor", "${value}"), [])
+                }
+            }
+            .LeftHanded { state, identifier } => (
+                ipc_input_store(mut s, identifier, "left_handed", if state { "true" } else { "false" }),
+                [],
+            ),
+        },
+        .Wallpaper(path) => {
+            // Rust X11 spawns `feh --bg-fill`; the Wayland session uses swaybg.
+            let argv: Vec<str> = []
+            if backend == "x11" {
+                argv.push("feh".clone())
+                argv.push("--bg-fill".clone())
+            } else {
+                argv.push("swaybg".clone())
+                argv.push("-i".clone())
+                argv.push("-m".clone())
+                argv.push("fill".clone())
+            }
+            argv.push(path.clone())
+            (Response.Message("Wallpaper request accepted for ${path}"), [.Spawn { argv }])
+        }
+        .Test(tc) => {
+            let enabled = match std.sys.Env.var("INSTANTWM_TEST") {
+                .Some(v) => v == "1",
+                .None => false,
+            }
+            route_test_command(mut s, tc, enabled)
+        }
+        .SetTheme(name) => {
+            let known = false
+            for n in theme_names().view_of() {
+                if n.clone() == name { known = true }
+            }
+            if !known {
+                (Response.err("unknown theme: ${name}"), [])
+            } else {
+                s.config.theme = name.clone()
+                s.config.colors = color_config_for_theme(name.clone())
+                (Response.ok(), [])
+            }
         }
         other => (handle_query(other.clone(), ipc_snapshot_with(s, backend.clone())), []),
     }
@@ -934,14 +1827,14 @@ pub fn ipc_config_values(cfg: EffectiveConfig) -> Vec<ConfigEntry> {
     out
 }
 
-pub fn ipc_keyboard_layouts(cfg: EffectiveConfig) -> Vec<KeyboardLayoutInfo> {
+pub fn ipc_keyboard_layouts(cfg: EffectiveConfig, active: u64) -> Vec<KeyboardLayoutInfo> {
     let out: Vec<KeyboardLayoutInfo> = []
     let index: u64 = 0
     for layout in cfg.keyboard.layouts.view_of() {
         out.push(KeyboardLayoutInfo {
             name: layout.name.clone(),
             variant: layout.variant.clone(),
-            is_active: index == 0u64,
+            is_active: index == active,
         })
         index += 1
     }
@@ -986,8 +1879,18 @@ pub fn ipc_snapshot_with(s: CoreState, backend: str) -> IpcSnapshot {
     snap.config_values = ipc_config_values(s.config)
     snap.themes = theme_names()
     snap.active_theme = s.config.theme.clone()
-    snap.keyboard_layouts = ipc_keyboard_layouts(s.config)
+    snap.keyboard_layouts = ipc_keyboard_layouts(s.config, s.kbd_active)
     snap.scratchpads = ipc_scratchpads(s)
+    // Input configuration is a plain map in the effective config; device
+    // enumeration needs a backend query that the Blood seam does not expose.
+    let inputs: Vec<ConfigEntry> = []
+    s.config.input.for_each { (id: str, patch: InputCfgPatch) -> () =>
+        inputs.push(ConfigEntry { key: id.clone(), value: ipc_format_input_patch(patch.clone()) })
+    }
+    if inputs.is_empty() {
+        inputs.push(ConfigEntry { key: "*".clone(), value: ipc_format_input_patch(InputCfgPatch.new()) })
+    }
+    snap.input_configs = move inputs
     snap.running = s.running
     snap
 }

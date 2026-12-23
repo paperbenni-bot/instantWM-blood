@@ -517,3 +517,555 @@ test "route persist commands answer without touching the real config" {
         match resp2 { .Err(_) => {}, _ => assert false }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Mutating commands: monitors, windows, scratchpads, keyboard, input,
+// config, themes, wallpaper and test hooks
+// ---------------------------------------------------------------------------
+
+fn ipt_add_monitor(mut s: CoreState, id: u64, num: i32, name: str, rect: Rect) {
+    let mon = Monitor.new(id, num, name.clone(), rect, tag_template(s.config.tags.clone()))
+    s.model.monitors.push(mon)
+}
+
+fn ipt_client(s: CoreState, win: u32) -> Client {
+    match CoreState.client(s, win) {
+        .Some(c) => c,
+        .None => Client.new(win),
+    }
+}
+
+fn ipt_hide_client(mut s: CoreState, win: u32) {
+    let (mi, ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => return }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return }
+    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return }
+    c.is_hidden = true
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+}
+
+fn ipt_monitor_patch(s: CoreState, name: str) -> MonitorCfgPatch {
+    match s.config.monitors.lookup(name) { .Some(p) => p, .None => MonitorCfgPatch.new() }
+}
+
+test "route monitor next and prev step the selection" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add_monitor(mut s, 2u64, 1i32, "HDMI-1", Rect { x: 800i32, y: 0i32, w: 800i32, h: 600i32 })
+        let (resp, _) = route_command(mut s, .Monitor(.Next { count: 1u32 }))
+        assert resp == Response.Ok
+        assert s.model.selected_mon == 2u64
+        let (back, _) = route_command(mut s, .Monitor(.Prev { count: 1u32 }))
+        assert back == Response.Ok
+        assert s.model.selected_mon == 1u64
+    }
+}
+
+test "route monitor next with count zero still advances once" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add_monitor(mut s, 2u64, 1i32, "HDMI-1", Rect { x: 800i32, y: 0i32, w: 800i32, h: 600i32 })
+        let (resp, _) = route_command(mut s, .Monitor(.Next { count: 0u32 }))
+        assert resp == Response.Ok
+        assert s.model.selected_mon == 2u64
+    }
+}
+
+test "route monitor switch resolves names positions and primary" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add_monitor(mut s, 2u64, 1i32, "HDMI-1", Rect { x: 800i32, y: 0i32, w: 800i32, h: 600i32 })
+        let (by_name, _) = route_command(mut s, .Monitor(.Switch { monitor: "HDMI-1" }))
+        assert by_name == Response.Ok
+        assert s.model.selected_mon == 2u64
+        let (by_pos, _) = route_command(mut s, .Monitor(.Switch { monitor: "0" }))
+        assert by_pos == Response.Ok
+        assert s.model.selected_mon == 1u64
+        let (primary, _) = route_command(mut s, .Monitor(.Switch { monitor: "primary" }))
+        assert primary == Response.Ok
+        assert s.model.selected_mon == 1u64
+        let (missing, _) = route_command(mut s, .Monitor(.Switch { monitor: "NOPE-9" }))
+        match missing { .Err(msg) => assert msg.contains("does not match"), _ => assert false }
+    }
+}
+
+test "route monitor set merges instead of replacing" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (first, _) = route_command(mut s, .Monitor(.Set {
+            identifier: "DP-1", config: MonitorConfig { scale: Option<f64>.Some(2.0) },
+        }))
+        assert first == Response.Ok
+        let (second, _) = route_command(mut s, .Monitor(.Set {
+            identifier: "DP-1", config: MonitorConfig { resolution: Option<str>.Some("2560x1440") },
+        }))
+        assert second == Response.Ok
+        let patch = ipt_monitor_patch(s, "DP-1")
+        assert patch.scale == Option<f64>.Some(2.0)
+        match patch.resolution {
+            .Some(size) => {
+                assert size.w == 2560i32
+                assert size.h == 1440i32
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "route monitor set mirror shadows position and scale" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add_monitor(mut s, 2u64, 1i32, "HDMI-1", Rect { x: 800i32, y: 0i32, w: 800i32, h: 600i32 })
+        let _ = route_command(mut s, .Monitor(.Set {
+            identifier: "DP-1",
+            config: MonitorConfig {
+                position: Option<str>.Some("10,20"),
+                scale: Option<f64>.Some(1.5),
+            },
+        }))
+        let (mirrored, _) = route_command(mut s, .Monitor(.Set {
+            identifier: "DP-1", config: MonitorConfig { mirror: Option<str>.Some("HDMI-1") },
+        }))
+        assert mirrored == Response.Ok
+        let patch = ipt_monitor_patch(s, "DP-1")
+        assert patch.mirror == Option<str>.Some("HDMI-1")
+        assert patch.position.is_none()
+        assert patch.scale.is_none()
+    }
+}
+
+test "route monitor set clear sentinel drops mirror and fit" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add_monitor(mut s, 2u64, 1i32, "HDMI-1", Rect { x: 800i32, y: 0i32, w: 800i32, h: 600i32 })
+        let mirror_patch = MonitorConfig {
+            mirror: Option<str>.Some("HDMI-1"),
+            mirror_fit: Option<str>.Some("cover"),
+        }
+        let (set, _) = route_command(mut s, .Monitor(.Set { identifier: "DP-1", config: mirror_patch }))
+        assert set == Response.Ok
+        let (cleared, _) = route_command(mut s, .Monitor(.Set {
+            identifier: "DP-1", config: MonitorConfig { mirror: Option<str>.Some("none") },
+        }))
+        assert cleared == Response.Ok
+        let patch = ipt_monitor_patch(s, "DP-1")
+        assert patch.mirror == Option<str>.None
+        assert patch.mirror_fit == Option<str>.None
+        assert patch.has_mirror_key
+    }
+}
+
+test "route monitor set rejects self mirror and unplugged source" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (selfref, _) = route_command(mut s, .Monitor(.Set {
+            identifier: "DP-1", config: MonitorConfig { mirror: Option<str>.Some("DP-1") },
+        }))
+        match selfref { .Err(msg) => assert msg.contains("cannot mirror itself"), _ => assert false }
+        let (unplugged, _) = route_command(mut s, .Monitor(.Set {
+            identifier: "DP-1", config: MonitorConfig { mirror: Option<str>.Some("HDMI-9") },
+        }))
+        match unplugged { .Err(msg) => assert msg.contains("not connected"), _ => assert false }
+        // Nothing was stored by the rejected commands.
+        assert s.config.monitors.lookup("DP-1").is_none()
+    }
+}
+
+test "route window resize floats a tiled window and configures it" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+        ipt_select(mut s, 7u32)
+        let (resp, fx) = route_command(mut s, .Window(.Resize {
+            window_id: Option<u32>.Some(7u32), monitor: Option<str>.None,
+            x: 100i32, y: 100i32, width: 200i32, height: 150i32,
+        }))
+        assert resp == Response.Ok
+        let c = ipt_client(s, 7u32)
+        assert c.mode.placement == Placement.Floating
+        assert c.geo == Rect { x: 100i32, y: 100i32, w: 200i32, h: 150i32 }
+        let configured = false
+        for e in fx.view_of() {
+            match e.clone() { .Configure { win, rect } => if win == 7u32 && rect.w == 200i32 { configured = true }, _ => {} }
+        }
+        assert configured
+    }
+}
+
+test "route window resize rejects invalid geometry and missing windows" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+        let (tiny, _) = route_command(mut s, .Window(.Resize {
+            window_id: Option<u32>.Some(7u32), monitor: Option<str>.None,
+            x: 10i32, y: 10i32, width: 10i32, height: 10i32,
+        }))
+        match tiny { .Err(msg) => assert msg == "invalid target geometry", _ => assert false }
+        let (missing, _) = route_command(mut s, .Window(.Resize {
+            window_id: Option<u32>.Some(404u32), monitor: Option<str>.None,
+            x: 10i32, y: 10i32, width: 200i32, height: 200i32,
+        }))
+        match missing { .Err(msg) => assert msg == "window not found", _ => assert false }
+        let (no_target, _) = route_command(mut s, .Window(.Resize {
+            window_id: Option<u32>.None, monitor: Option<str>.None,
+            x: 10i32, y: 10i32, width: 200i32, height: 200i32,
+        }))
+        match no_target { .Err(msg) => assert msg == "no target window", _ => assert false }
+    }
+}
+
+test "route window resize is relative to the target monitor origin" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add_monitor(mut s, 2u64, 1i32, "HDMI-1", Rect { x: 800i32, y: 0i32, w: 800i32, h: 600i32 })
+        ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+        let (resp, _) = route_command(mut s, .Window(.Resize {
+            window_id: Option<u32>.Some(7u32), monitor: Option<str>.Some("1"),
+            x: 10i32, y: 20i32, width: 200i32, height: 150i32,
+        }))
+        assert resp == Response.Ok
+        let c = ipt_client(s, 7u32)
+        assert c.geo == Rect { x: 810i32, y: 20i32, w: 200i32, h: 150i32 }
+        assert Model.monitor_of_client(s.model, 7u32) == Option<u64>.Some(2u64)
+    }
+}
+
+test "route window focus unhides the client" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+        ipt_hide_client(mut s, 7u32)
+        let (resp, fx) = route_command(mut s, .Window(.Focus { window_id: Option<u32>.Some(7u32) }))
+        assert resp == Response.Ok
+        assert !ipt_client(s, 7u32).is_hidden
+        let mapped = false
+        for e in fx.view_of() { match e.clone() { .MapWin(w) => if w == 7u32 { mapped = true }, _ => {} } }
+        assert mapped
+    }
+}
+
+test "route window focus rejects a missing window" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (resp, _) = route_command(mut s, .Window(.Focus { window_id: Option<u32>.Some(404u32) }))
+        match resp { .Err(msg) => assert msg == "window not found", _ => assert false }
+    }
+}
+
+test "route scratchpad create hides and show reveals it" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+        let (created, _) = route_command(mut s, .Scratchpad(.Create {
+            name: "sp", window_id: Option<u32>.Some(7u32),
+            status: .Hidden, direction: Option<str>.None,
+        }))
+        match created { .Message(msg) => assert msg.contains("created scratchpad"), _ => assert false }
+        let c = ipt_client(s, 7u32)
+        assert c.scratchpad.is_some()
+        assert !Client.is_scratchpad_visible(c)
+        assert c.mode.placement == Placement.Floating
+        let (shown, _) = route_command(mut s, .Scratchpad(.Show { name: "sp", all: false }))
+        match shown { .Message(msg) => assert msg.contains("shown scratchpad"), _ => assert false }
+        assert Client.is_scratchpad_visible(ipt_client(s, 7u32))
+        let (hidden, _) = route_command(mut s, .Scratchpad(.Hide { name: "sp", all: false }))
+        assert hidden == Response.Ok
+        assert !Client.is_scratchpad_visible(ipt_client(s, 7u32))
+        let (toggled, _) = route_command(mut s, .Scratchpad(.Toggle { name: "sp" }))
+        assert toggled == Response.Ok
+        assert Client.is_scratchpad_visible(ipt_client(s, 7u32))
+        let _ = route_command(mut s, .Scratchpad(.Toggle { name: "sp" }))
+        assert !Client.is_scratchpad_visible(ipt_client(s, 7u32))
+    }
+}
+
+test "route scratchpad show all and hide all summarise" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+        ipt_add(mut s, 8u32, tag_raw(tag_single(1)))
+        let _ = route_command(mut s, .Scratchpad(.Create { name: "a", window_id: Option<u32>.Some(7u32), status: .Hidden, direction: Option<str>.None }))
+        let _ = route_command(mut s, .Scratchpad(.Create { name: "b", window_id: Option<u32>.Some(8u32), status: .Hidden, direction: Option<str>.None }))
+        let (shown, _) = route_command(mut s, .Scratchpad(.Show { name: "a", all: true }))
+        match shown { .Message(msg) => assert msg.contains("shown 2"), _ => assert false }
+        assert Client.is_scratchpad_visible(ipt_client(s, 7u32))
+        assert Client.is_scratchpad_visible(ipt_client(s, 8u32))
+        let (hidden, _) = route_command(mut s, .Scratchpad(.Hide { name: "a", all: true }))
+        match hidden { .Message(msg) => assert msg.contains("hid 2"), _ => assert false }
+    }
+}
+
+test "route scratchpad create validates its arguments" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+        let (empty, _) = route_command(mut s, .Scratchpad(.Create { name: "", window_id: Option<u32>.Some(7u32), status: .Hidden, direction: Option<str>.None }))
+        match empty { .Err(msg) => assert msg.contains("cannot be empty"), _ => assert false }
+        let (bad_dir, _) = route_command(mut s, .Scratchpad(.Create { name: "sp", window_id: Option<u32>.Some(7u32), status: .Hidden, direction: Option<str>.Some("sideways") }))
+        match bad_dir { .Err(msg) => assert msg.contains("invalid edge direction"), _ => assert false }
+        let (missing, _) = route_command(mut s, .Scratchpad(.Create { name: "sp", window_id: Option<u32>.Some(404u32), status: .Hidden, direction: Option<str>.None }))
+        match missing { .Err(msg) => assert msg.contains("not managed"), _ => assert false }
+        let (ok, _) = route_command(mut s, .Scratchpad(.Create { name: "sp", window_id: Option<u32>.Some(7u32), status: .Hidden, direction: Option<str>.None }))
+        match ok { .Message(_) => {}, _ => assert false }
+        let (dup, _) = route_command(mut s, .Scratchpad(.Create { name: "sp", window_id: Option<u32>.Some(7u32), status: .Hidden, direction: Option<str>.None }))
+        match dup { .Err(msg) => assert msg.contains("already exists"), _ => assert false }
+        let (already, _) = route_command(mut s, .Scratchpad(.Create { name: "other", window_id: Option<u32>.Some(7u32), status: .Hidden, direction: Option<str>.None }))
+        match already { .Err(msg) => assert msg.contains("already a scratchpad"), _ => assert false }
+    }
+}
+
+test "route scratchpad resize applies percentages and rejects edge pads" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+        let _ = route_command(mut s, .Scratchpad(.Create { name: "sp", window_id: Option<u32>.Some(7u32), status: .Hidden, direction: Option<str>.None }))
+        let (resized, _) = route_command(mut s, .Scratchpad(.Resize { name: "sp", width: 50u32, height: 50u32 }))
+        match resized { .Message(msg) => assert msg.contains("50% x 50%"), _ => assert false }
+        let c = ipt_client(s, 7u32)
+        assert c.geo.w > 0i32
+        assert c.geo.w < 800i32
+        let (bad, _) = route_command(mut s, .Scratchpad(.Resize { name: "sp", width: 0u32, height: 50u32 }))
+        match bad { .Err(msg) => assert msg.contains("between 1 and 100"), _ => assert false }
+        // 7 is already a scratchpad, so create an edge pad from a fresh client.
+        ipt_add(mut s, 8u32, tag_raw(tag_single(1)))
+        let _ = route_command(mut s, .Scratchpad(.Create { name: "edge", window_id: Option<u32>.Some(8u32), status: .Hidden, direction: Option<str>.Some("top") }))
+        let (edge, _) = route_command(mut s, .Scratchpad(.Resize { name: "edge", width: 50u32, height: 50u32 }))
+        match edge { .Err(msg) => assert msg.contains("edge-anchored"), _ => assert false }
+    }
+}
+
+test "route scratchpad restore returns the window to its tag" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+        let _ = route_command(mut s, .Scratchpad(.Create { name: "sp", window_id: Option<u32>.Some(7u32), status: .Hidden, direction: Option<str>.None }))
+        let (restored, _) = route_command(mut s, .Scratchpad(.Restore { name: Option<str>.Some("sp"), window_id: Option<u32>.None }))
+        match restored { .Message(msg) => assert msg.contains("restored scratchpad"), _ => assert false }
+        let c = ipt_client(s, 7u32)
+        assert c.scratchpad.is_none()
+        assert c.tags == tag_raw(tag_single(1))
+        let (missing, _) = route_command(mut s, .Scratchpad(.Restore { name: Option<str>.Some("nope"), window_id: Option<u32>.None }))
+        match missing { .Err(msg) => assert msg.contains("not found"), _ => assert false }
+        let (not_pad, _) = route_command(mut s, .Scratchpad(.Restore { name: Option<str>.None, window_id: Option<u32>.Some(7u32) }))
+        match not_pad { .Err(msg) => assert msg.contains("not a scratchpad"), _ => assert false }
+    }
+}
+
+test "route keyboard list and status read the layout state" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (list, _) = route_command(mut s, .Keyboard(.List))
+        match list { .KeyboardLayoutList(rows) => { assert rows.len() == 1u64; assert rows[0].is_active }, _ => assert false }
+        let (status, _) = route_command(mut s, .Keyboard(.Status))
+        match status { .Message(text) => assert text.contains("us"), _ => assert false }
+    }
+}
+
+test "route keyboard next and prev spawn the layout command" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (single, fx) = route_command(mut s, .Keyboard(.Next))
+        assert single == Response.Ok
+        assert fx.is_empty()
+        let (set, _) = route_command(mut s, .Keyboard(.Set { layouts: ["us".clone(), "de".clone()] }))
+        assert set == Response.Ok
+        let (next, nfx) = route_command(mut s, .Keyboard(.Next))
+        assert next == Response.Ok
+        assert s.kbd_active == 1u64
+        assert nfx.len() == 1u64
+        let (prev, _) = route_command(mut s, .Keyboard(.Prev))
+        assert prev == Response.Ok
+        assert s.kbd_active == 0u64
+    }
+}
+
+test "route keyboard set add remove and swapescape update the config" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (set, _) = route_command(mut s, .Keyboard(.Set { layouts: ["us".clone(), "de(nodeadkeys)".clone(), "fr".clone()] }))
+        assert set == Response.Ok
+        assert s.config.keyboard.layouts.len() == 3u64
+        assert s.kbd_active == 0u64
+        let (added, _) = route_command(mut s, .Keyboard(.Add { layout: "colemak".clone() }))
+        assert added == Response.Ok
+        assert s.config.keyboard.layouts.len() == 4u64
+        assert s.kbd_active == 3u64
+        let (dup, _) = route_command(mut s, .Keyboard(.Add { layout: "colemak".clone() }))
+        match dup { .Err(_) => {}, _ => assert false }
+        let (by_index, _) = route_command(mut s, .Keyboard(.Remove { layout: "#4".clone() }))
+        assert by_index == Response.Ok
+        assert s.config.keyboard.layouts.len() == 3u64
+        assert s.kbd_active == 2u64
+        let (by_name, _) = route_command(mut s, .Keyboard(.Remove { layout: "us".clone() }))
+        assert by_name == Response.Ok
+        assert s.config.keyboard.layouts.len() == 2u64
+        let (unknown, _) = route_command(mut s, .Keyboard(.Remove { layout: "zz".clone() }))
+        match unknown { .Err(msg) => assert msg.contains("not found"), _ => assert false }
+        let (swap, sfx) = route_command(mut s, .Keyboard(.SwapEscape { enabled: true }))
+        assert swap == Response.Ok
+        assert s.config.keyboard.swapescape
+        assert sfx.len() == 1u64
+    }
+}
+
+test "route keyboard remove refuses the last layout" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (resp, _) = route_command(mut s, .Keyboard(.Remove { layout: "us".clone() }))
+        match resp { .Err(msg) => assert msg.contains("last layout"), _ => assert false }
+    }
+}
+
+test "route theme set recomputes the palette" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (resp, _) = route_command(mut s, .SetTheme("nord"))
+        assert resp == Response.Ok
+        assert s.config.theme == "nord"
+        let expected = color_config_for_theme("nord")
+        assert s.config.colors.border.tile_focus == expected.border.tile_focus
+        let (bad, _) = route_command(mut s, .SetTheme("not-a-theme"))
+        match bad { .Err(msg) => assert msg.contains("unknown theme"), _ => assert false }
+        assert s.config.theme == "nord"
+    }
+}
+
+test "route wallpaper spawns the backend setter" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (resp, fx) = route_command_with(mut s, .Wallpaper("/tmp/w.png"), "x11")
+        match resp { .Message(msg) => assert msg.contains("/tmp/w.png"), _ => assert false }
+        match fx[0].clone() { .Spawn { argv } => { assert argv[0] == "feh"; assert argv[2] == "/tmp/w.png" }, _ => assert false }
+        let (_, wfx) = route_command_with(mut s, .Wallpaper("/tmp/w.png"), "wayland")
+        match wfx[0].clone() { .Spawn { argv } => assert argv[0] == "swaybg", _ => assert false }
+    }
+}
+
+test "route input settings are stored and clamped" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (accel, _) = route_command(mut s, .Input(.PointerAccel { value: 2.0, identifier: Option<str>.Some("type:pointer") }))
+        assert accel == Response.Ok
+        match s.config.input.lookup("type:pointer") {
+            .Some(p) => assert p.pointer_accel == Option<f64>.Some(1.0),
+            .None => assert false,
+        }
+        let (tap, _) = route_command(mut s, .Input(.Tap { state: true, identifier: Option<str>.None }))
+        assert tap == Response.Ok
+        match s.config.input.lookup("*") {
+            .Some(p) => assert p.tap == Option<bool>.Some(true),
+            .None => assert false,
+        }
+        let (natural, _) = route_command(mut s, .Input(.NaturalScroll { state: false, identifier: Option<str>.Some("type:touchpad") }))
+        assert natural == Response.Ok
+        let (left, _) = route_command(mut s, .Input(.LeftHanded { state: true, identifier: Option<str>.Some("type:touchpad") }))
+        assert left == Response.Ok
+        let (scroll, _) = route_command(mut s, .Input(.ScrollFactor { value: 1.5, identifier: Option<str>.Some("type:touchpad") }))
+        assert scroll == Response.Ok
+        let (profile, _) = route_command(mut s, .Input(.AccelProfile { profile: "adaptive", identifier: Option<str>.Some("type:touchpad") }))
+        assert profile == Response.Ok
+        match s.config.input.lookup("type:touchpad") {
+            .Some(p) => {
+                assert p.natural_scroll == Option<bool>.Some(false)
+                assert p.left_handed == Option<bool>.Some(true)
+                assert p.scroll_factor == Option<f64>.Some(1.5)
+                assert p.accel_profile == Option<str>.Some("adaptive")
+            }
+            .None => assert false,
+        }
+        let (bad, _) = route_command(mut s, .Input(.AccelProfile { profile: "bogus", identifier: Option<str>.None }))
+        match bad { .Err(_) => {}, _ => assert false }
+        let (listing, _) = route_command(mut s, .Input(.List { identifier: Option<str>.Some("type:touchpad") }))
+        match listing { .Message(msg) => assert msg.contains("type:touchpad"), _ => assert false }
+    }
+}
+
+test "route config set many applies every assignment atomically" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (ok, _) = route_command(mut s, .Config(.SetMany { assignments: ["bar.show=false".clone(), "layout.inner_gap=7".clone()] }))
+        assert ok == Response.Ok
+        assert !s.config.bar.show
+        assert s.config.layout.inner_gap == 7i32
+        let (bad, _) = route_command(mut s, .Config(.SetMany { assignments: ["bar.show=true".clone(), "nope.nope=1".clone()] }))
+        match bad { .Err(msg) => assert msg.contains("nope.nope"), _ => assert false }
+        // The failing batch left the first assignment unapplied too.
+        assert !s.config.bar.show
+        let (malformed, _) = route_command(mut s, .Config(.SetMany { assignments: ["no-equals".clone()] }))
+        match malformed { .Err(msg) => assert msg.contains("KEY=VALUE"), _ => assert false }
+    }
+}
+
+test "route config unset requires persist" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (resp, _) = route_command(mut s, .Config(.Unset { key: "bar.show" }))
+        match resp { .Err(msg) => assert msg.contains("requires --persist"), _ => assert false }
+    }
+}
+
+test "test commands honor the gate and move the pointer" {
+    let s = ipt_state()
+    let (disabled, _) = route_test_command(mut s, .PointerMove { x: 0.5, y: 0.5, normalized: true }, false)
+    match disabled { .Err(msg) => assert msg.contains("disabled"), _ => assert false }
+    let (moved, fx) = route_test_command(mut s, .PointerMove { x: 0.5, y: 0.5, normalized: true }, true)
+    assert moved == Response.Ok
+    match fx[0].clone() { .WarpPointer { x, y } => { assert x == 399i32; assert y == 299i32 }, _ => assert false }
+    let (out_of_range, _) = route_test_command(mut s, .PointerMove { x: 1.5, y: 0.5, normalized: true }, true)
+    match out_of_range { .Err(msg) => assert msg.contains("between 0 and 1"), _ => assert false }
+}
+
+test "test commands focus tag and float windows" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+        let (focused, _) = route_test_command(mut s, .FocusWindow { window_id: 7u32 }, true)
+        assert focused == Response.Ok
+        assert s.model.monitors[0].selected == Option<u32>.Some(7u32)
+        let (tagged, _) = route_test_command(mut s, .TagWindow { window_id: 7u32, tag: 2u32 }, true)
+        assert tagged == Response.Ok
+        assert ipt_client(s, 7u32).tags == tag_raw(tag_single(2))
+        let (bad_tag, _) = route_test_command(mut s, .TagWindow { window_id: 7u32, tag: 99u32 }, true)
+        match bad_tag { .Err(msg) => assert msg.contains("not configured"), _ => assert false }
+        let (floated, _) = route_test_command(mut s, .SetWindowFloating { window_id: 7u32, floating: true }, true)
+        assert floated == Response.Ok
+        assert ipt_client(s, 7u32).mode.placement == Placement.Floating
+        let (tiled, _) = route_test_command(mut s, .SetWindowFloating { window_id: 7u32, floating: false }, true)
+        assert tiled == Response.Ok
+        assert ipt_client(s, 7u32).mode.placement == Placement.Tiling
+        let (missing, _) = route_test_command(mut s, .FocusWindow { window_id: 404u32 }, true)
+        match missing { .Err(msg) => assert msg.contains("not found"), _ => assert false }
+    }
+}
+
+test "route pending tmp rule remains unsupported without a state store" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (resp, _) = route_command(mut s, .PendingTmpRule(.List))
+        match resp { .Err(msg) => assert msg.starts_with("unsupported: pending_tmp_rule"), _ => assert false }
+    }
+}
+
+test "route config list filters by prefix" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (resp, _) = route_command(mut s, .Config(.List { prefix: Option<str>.Some("bar".clone()) }))
+        match resp {
+            .ConfigList(entries) => {
+                assert !entries.is_empty()
+                for e in entries.view_of() { assert e.key.starts_with("bar.") }
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "route get theme answers the active theme" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (resp, _) = route_command(mut s, .GetTheme)
+        match resp { .Theme(name) => assert name == s.config.theme, _ => assert false }
+        let (themes, _) = route_command(mut s, .ListThemes)
+        match themes { .ThemeList(names) => assert !names.is_empty(), _ => assert false }
+    }
+}
