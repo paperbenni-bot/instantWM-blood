@@ -22,6 +22,15 @@ namespace instantwm
 //
 // Wire structs must match wayland_host.c field for field; change both
 // together.
+//
+// XWayland (nested host): an X11 display (:N) is reserved when the host opens
+// and exported as DISPLAY; the first X11 connection starts Xwayland lazily.
+// The XWM lives in wayland_host.c and X11 windows reach the WM as ordinary
+// u32 window ids from the same counter as Wayland surfaces, so the
+// backend-neutral WM manages both. Pure policy (display parsing, window
+// classification, WM_STATE, selection bridging) is in xwayland.blood.
+// Documented gaps: no X11 keyboard-grab protocol, no X11 <-> Wayland
+// drag-and-drop, text-only eager clipboard bridge.
 
 // ---------------------------------------------------------------------------
 // Event kinds (mirror the WM_EVENT_* enum in wayland_host.c)
@@ -53,6 +62,12 @@ pub const WLEV_RAW_MOTION: u32 = 20
 pub const WM_CONFIGURE_FULLSCREEN: u32 = 1
 pub const WM_CONFIGURE_MAXIMIZE: u32 = 2
 pub const WM_CONFIGURE_MINIMIZE: u32 = 3
+
+/// Client-message sub-kinds carried in `WmwlEvent.data[0]` for
+/// `WLEV_CLIENT_MESSAGE` (X11 clients through XWayland).
+pub const WM_CLIENT_MSG_NET_WM_STATE: u32 = 1
+pub const WM_CLIENT_MSG_NET_ACTIVE_WINDOW: u32 = 2
+pub const WM_CLIENT_MSG_CLOSE: u32 = 3
 
 /// Property ids carried in `WmwlEvent.mode` for WLEV_PROPERTY_NOTIFY.
 pub const WM_PROP_ID_TITLE: u32 = 1
@@ -271,6 +286,29 @@ pub fn wmwl_configure_request(ev: WmwlEvent) -> Option<BackendEvent> {
     Option<BackendEvent>.None
 }
 
+/// X11 client messages (through XWayland) as backend-neutral client messages.
+/// `data[0]` is the sub-kind, the following words its arguments.
+pub fn wmwl_client_message(ev: WmwlEvent) -> Option<BackendEvent> {
+    let kind = ev.data[0].to_u32()
+    if kind == WM_CLIENT_MSG_NET_ACTIVE_WINDOW {
+        return Option<BackendEvent>.Some(BackendEvent.ClientMessage {
+            win: ev.win,
+            kind: ClientMsgKind.NetActiveWindow { win: ev.data[1].to_u32() },
+        })
+    }
+    if kind == WM_CLIENT_MSG_NET_WM_STATE {
+        return Option<BackendEvent>.Some(BackendEvent.ClientMessage {
+            win: ev.win,
+            kind: ClientMsgKind.NetWmState {
+                action: ev.data[1].to_u32(),
+                first: ev.data[2].to_u32(),
+                second: ev.data[3].to_u32(),
+            },
+        })
+    }
+    Option<BackendEvent>.None
+}
+
 /// Translate one flat host event into the backend-neutral vocabulary.
 /// Events the Backend service cannot represent are dropped.
 pub fn wmwl_event_to_backend(ev: WmwlEvent, bars: WlBarList) -> Option<BackendEvent> {
@@ -290,8 +328,20 @@ pub fn wmwl_event_to_backend(ev: WmwlEvent, bars: WlBarList) -> Option<BackendEv
         WLEV_MOTION => Option<BackendEvent>.Some(BackendEvent.Motion { x: ev.x, y: ev.y }),
         WLEV_ENTER => Option<BackendEvent>.Some(BackendEvent.Enter { win: ev.win }),
         WLEV_LEAVE => Option<BackendEvent>.Some(BackendEvent.Leave { win: ev.win }),
+        WLEV_FOCUS_IN => Option<BackendEvent>.Some(BackendEvent.FocusIn { win: ev.win, mode: ev.mode.to_u8() }),
+        WLEV_FOCUS_OUT => Option<BackendEvent>.Some(BackendEvent.FocusOut { win: ev.win, mode: ev.mode.to_u8() }),
         WLEV_MAP_REQUEST => Option<BackendEvent>.Some(BackendEvent.MapRequest { win: ev.win }),
-        WLEV_CONFIGURE_REQUEST => wmwl_configure_request(ev),
+        WLEV_CONFIGURE_REQUEST => {
+            if ev.mode == 0u32 {
+                // A plain X11 configure request: the runtime re-asserts the
+                // managed layout, or the backend already granted it.
+                Option<BackendEvent>.Some(BackendEvent.ConfigureRequest {
+                    win: ev.win, x: ev.x, y: ev.y, w: ev.w, h: ev.h, border: 0i32,
+                })
+            } else {
+                wmwl_configure_request(ev)
+            }
+        }
         WLEV_DESTROY_NOTIFY => Option<BackendEvent>.Some(BackendEvent.Destroy { win: ev.win }),
         WLEV_UNMAP_NOTIFY => Option<BackendEvent>.Some(BackendEvent.Unmap {
             win: ev.win, synthetic: ev.mode != 0u32,
@@ -299,6 +349,7 @@ pub fn wmwl_event_to_backend(ev: WmwlEvent, bars: WlBarList) -> Option<BackendEv
         WLEV_PROPERTY_NOTIFY => Option<BackendEvent>.Some(BackendEvent.Property {
             win: ev.win, atom: wmwl_prop_atom(ev.mode),
         }),
+        WLEV_CLIENT_MESSAGE => wmwl_client_message(ev),
         WLEV_RANDR_NOTIFY => Option<BackendEvent>.Some(BackendEvent.RandrChanged),
         WLEV_EXPOSE => Option<BackendEvent>.Some(BackendEvent.Expose { win: ev.win }),
         WLEV_MAPPING_NOTIFY => Option<BackendEvent>.Some(BackendEvent.MappingNotify),
@@ -628,6 +679,93 @@ pub fn idle_remaining(now_ms: u64, last_activity_ms: u64, timeout_ms: u64) -> u6
 }
 
 // ---------------------------------------------------------------------------
+// Extra protocol policy (pure)
+// ---------------------------------------------------------------------------
+//
+// Mirrors of the small decisions wayland_host.c makes for the compatibility
+// globals (xdg-decoration, xdg-activation, cursor-shape, fractional-scale,
+// text-input-v3, xdg-toplevel-icon). The Rust original gets these behaviours
+// from Smithay delegates (see src/backend/wayland/compositor/state.rs).
+
+/// zxdg_toplevel_decoration_v1 modes.
+pub const XDG_DECORATION_MODE_CLIENT_SIDE: u32 = 1
+pub const XDG_DECORATION_MODE_SERVER_SIDE: u32 = 2
+
+/// The decoration mode we answer with: instantWM draws its own borders and
+/// has no server-side decorations, so it always negotiates client-side.
+pub fn decoration_negotiated_mode(client_requested: u32) -> u32 {
+    let _ = client_requested
+    XDG_DECORATION_MODE_CLIENT_SIDE
+}
+
+/// wp_cursor_shape_device_v1 shape -> host cursor shape (0 arrow, 1
+/// crosshair, 2 move, 3 hand, 4 vertical arrows, 5 horizontal arrows).
+/// Mirrors cursor_shape_host in wayland_host.c; a native test cross-checks
+/// both over the whole enum range.
+pub fn cursor_shape_to_host(shape: u32) -> u32 {
+    match shape {
+        // text, vertical-text, cell, crosshair
+        9u32 | 10u32 | 7u32 | 8u32 => 1u32,
+        // move, grab, grabbing, all-scroll, all-resize, diagonal resizes
+        13u32 | 16u32 | 17u32 | 32u32 | 36u32 | 20u32 | 21u32 | 23u32 | 24u32 | 28u32 | 29u32 => 2u32,
+        4u32 => 3u32, // pointer
+        // n, s, ns, row resizes
+        19u32 | 22u32 | 27u32 | 31u32 => 4u32,
+        // e, w, ew, col resizes
+        18u32 | 25u32 | 26u32 | 30u32 => 5u32,
+        _ => 0u32,
+    }
+}
+
+/// wp_fractional_scale_v1.preferred_scale: the output scale in 120ths.
+pub fn fractional_scale_value(output_scale: i32) -> i32 {
+    let s = if output_scale > 0i32 { output_scale } else { 1i32 }
+    s * 120i32
+}
+
+// xdg-activation token lifecycle: a token is committed once, may be
+// activated once, and is dropped on destroy.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum ActivationState { Idle, Committed, Activated }
+@derive(std.Eq, std.Show, std.Copy)
+pub enum ActivationEvent { Commit, Activate, Destroy }
+@derive(std.Eq, std.Show, std.Copy)
+pub enum ActivationAction { SendToken, FocusSurface, Nothing }
+
+pub fn activation_step(state: ActivationState, ev: ActivationEvent) -> (ActivationState, ActivationAction) {
+    match ev {
+        .Commit => match state {
+            .Idle => (ActivationState.Committed, ActivationAction.SendToken),
+            _ => (state, ActivationAction.Nothing),
+        },
+        .Activate => match state {
+            .Committed => (ActivationState.Activated, ActivationAction.FocusSurface),
+            _ => (state, ActivationAction.Nothing),
+        },
+        .Destroy => (ActivationState.Idle, ActivationAction.Nothing),
+    }
+}
+
+// text-input-v3 stub lifecycle: enable/disable/commit decide whether the
+// host answers with enter+done or leave+done.
+pub const TEXT_INPUT_ENABLE: u32 = 0
+pub const TEXT_INPUT_DISABLE: u32 = 1
+pub const TEXT_INPUT_COMMIT: u32 = 2
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum TextInputAction { Nothing, SendEnterDone, SendLeaveDone }
+
+pub fn text_input_step(enabled: bool, ev: u32) -> (bool, TextInputAction) {
+    if ev == TEXT_INPUT_ENABLE { return (true, TextInputAction.Nothing) }
+    if ev == TEXT_INPUT_DISABLE {
+        if enabled { return (false, TextInputAction.SendLeaveDone) }
+        return (false, TextInputAction.Nothing)
+    }
+    if ev == TEXT_INPUT_COMMIT && enabled { return (true, TextInputAction.SendEnterDone) }
+    (enabled, TextInputAction.Nothing)
+}
+
+// ---------------------------------------------------------------------------
 // Session lock focus policy (pure)
 // ---------------------------------------------------------------------------
 //
@@ -730,6 +868,14 @@ pub extern service WlHost {
     fn socket_name(handle: u64, mut out: [u8]) -> i32 = "wmwl_socket_name"
     fn screen(handle: u64, mut out: WmwlScreen) -> i32 = "wmwl_screen"
 
+    // XWayland: the reserved X11 display (:N, -1 when none), whether the
+    // XWM connection is up, and explicit start/stop. The first X11
+    // connection on the reserved sockets starts Xwayland on its own.
+    fn x11_display(handle: u64) -> i32 = "wmwl_x11_display"
+    fn x11_ready(handle: u64) -> i32 = "wmwl_x11_ready"
+    fn x11_start(handle: u64) -> i32 = "wmwl_x11_start"
+    fn x11_stop(handle: u64) -> i32 = "wmwl_x11_stop"
+
     // Event pump: dispatch both connections, render if dirty, then pop one
     // queued event. Returns 1 when `ev` was filled, 0 when the queue is empty.
     fn poll_event(handle: u64, mut ev: WmwlEvent) -> i32 = "wmwl_poll_event"
@@ -814,6 +960,12 @@ pub extern service WlHost {
     // Per-feature protocol roundtrips driven by real in-process clients.
     /// Two clients exchange a clipboard selection through the server.
     fn test_clipboard(handle: u64) -> i32 = "wmwl_test_clipboard"
+    /// Pure C cursor-shape mapping, cross-checked against
+    /// cursor_shape_to_host in the native test.
+    fn test_cursor_shape(shape: u32) -> i32 = "wmwl_test_cursor_shape"
+    /// Pure C fractional-scale value, cross-checked against
+    /// fractional_scale_value in the native test.
+    fn test_fractional_scale(scale: i32) -> i32 = "wmwl_test_fractional_scale"
     /// Pure C positioner solver (no host needed); compared against
     /// xdg_positioner_solve in the native test.
     fn test_positioner_solve(width: i32, height: i32,
@@ -840,6 +992,19 @@ pub extern service WlHost {
     /// Run weston-simple-shm from this process's environment and check that it
     /// maps in *our* display (nested only; -1 when not nested).
     fn test_spawn_client(handle: u64) -> i32 = "wmwl_test_spawn_client"
+    /// Bitmask of advertised compatibility globals (bit 0 xwayland-shell,
+    /// 1 xdg-decoration, 2 xdg-activation, 3 cursor-shape, 4 fractional-scale,
+    /// 5 text-input-v3, 6 xdg-toplevel-icon).
+    fn test_extra_globals(handle: u64) -> i32 = "wmwl_test_extra_globals"
+    /// Clipboard bridge roundtrip X11 <-> Wayland (needs Xwayland + xclip);
+    /// -1 when unavailable, 0 on mismatch, 1 on success.
+    fn test_xwayland_clipboard(handle: u64) -> i32 = "wmwl_test_xwayland_clipboard"
+    /// Seat routing to an X11 client (xev): 1 when EnterNotify and KeyPress
+    /// arrive, 0 when not, -1 when Xwayland is unavailable.
+    fn test_xwayland_input(handle: u64) -> i32 = "wmwl_test_xwayland_input"
+    /// Stop and restart Xwayland on the same reservation: 1 when the second
+    /// instance is ready on the same display, 0 otherwise, -1 without one.
+    fn test_xwayland_restart(handle: u64) -> i32 = "wmwl_test_xwayland_restart"
 
     // --- DRM/KMS session host (wayland_drm.blood; C at the end of wayland_host.c) ---
     /// Open the bare-metal session: $SEAT seat -> udev DRM device -> KMS/GBM/

@@ -1,0 +1,304 @@
+namespace instantwm
+
+// Tests for the pure XWayland policy in xwayland.blood, plus native
+// integration tests against the nested host (skipped by the VM engine and
+// when no XWayland display can be reserved).
+
+// ---------------------------------------------------------------------------
+// Display reservation
+// ---------------------------------------------------------------------------
+
+test "xwayland parses the display number written to displayfd" {
+    assert parse_display_number(b"12\n") == Option<u32>.Some(12u32)
+    assert parse_display_number(b":7\n") == Option<u32>.Some(7u32)
+    assert parse_display_number(b"0\n") == Option<u32>.Some(0u32)
+    assert parse_display_number(b"  :42 ") == Option<u32>.Some(42u32)
+    assert parse_display_number(b"123") == Option<u32>.Some(123u32)
+}
+
+test "xwayland rejects malformed displayfd output" {
+    assert parse_display_number(b"") == Option<u32>.None
+    assert parse_display_number(b"\n") == Option<u32>.None
+    assert parse_display_number(b":") == Option<u32>.None
+    assert parse_display_number(b"abc\n") == Option<u32>.None
+    assert parse_display_number(b"1x\n") == Option<u32>.None
+    // Overflow past u32 is rejected rather than wrapped.
+    assert parse_display_number(b"99999999999\n") == Option<u32>.None
+}
+
+test "xwayland display naming matches the X11 conventions" {
+    assert display_lock_path(3u32) == "/tmp/.X3-lock"
+    assert display_socket_path(3u32) == "/tmp/.X11-unix/X3"
+    assert display_env(3u32) == ":3"
+}
+
+// ---------------------------------------------------------------------------
+// Classification
+// ---------------------------------------------------------------------------
+
+test "xwayland classifies override-redirect windows" {
+    assert classify_x11_window(false) == X11WindowKind.Managed
+    assert classify_x11_window(true) == X11WindowKind.OverrideRedirect
+}
+
+test "xwayland only focuses launcher-like override windows" {
+    assert override_redirect_takes_focus("dmenu")
+    assert override_redirect_takes_focus("Dmenu")
+    assert override_redirect_takes_focus("instantmenu")
+    assert override_redirect_takes_focus("rofi")
+    assert override_redirect_takes_focus("Xmessage")
+    assert !override_redirect_takes_focus("tooltip")
+    assert !override_redirect_takes_focus("")
+    assert !override_redirect_takes_focus("dm")
+}
+
+// ---------------------------------------------------------------------------
+// WM_STATE
+// ---------------------------------------------------------------------------
+
+test "xwayland WM_STATE transitions follow ICCCM" {
+    // Withdrawn -> Normal on map, notified.
+    let m = wm_state_step(WM_STATE_WITHDRAWN, .Map)
+    assert m.state == WM_STATE_NORMAL && m.notify && !m.unmanage
+    // Already normal: nothing to notify.
+    let m2 = wm_state_step(WM_STATE_NORMAL, .Map)
+    assert m2.state == WM_STATE_NORMAL && !m2.notify && !m2.unmanage
+    // Hiding keeps management, becomes Iconic.
+    let hid = wm_state_step(WM_STATE_NORMAL, .Hide)
+    assert hid.state == WM_STATE_ICONIC && hid.notify && !hid.unmanage
+    // Client unmap withdraws and unmanages.
+    let u = wm_state_step(WM_STATE_NORMAL, .Unmap)
+    assert u.state == WM_STATE_WITHDRAWN && u.notify && u.unmanage
+    // Destroy withdraws without a property write.
+    let d = wm_state_step(WM_STATE_NORMAL, .Destroy)
+    assert d.state == WM_STATE_WITHDRAWN && !d.notify && d.unmanage
+    // Iconify from iconic is a no-op.
+    let i = wm_state_step(WM_STATE_ICONIC, .Iconify)
+    assert i.state == WM_STATE_ICONIC && !i.notify && !i.unmanage
+}
+
+// ---------------------------------------------------------------------------
+// Selection ownership
+// ---------------------------------------------------------------------------
+
+test "xwayland selection ownership mirrors both directions" {
+    // An X11 owner appears: pull it into Wayland.
+    let (o, a) = selection_step(SelectionOwner.None, .X11OwnerChanged)
+    assert o == SelectionOwner.X11 && a == SelectionAction.ReadX11
+    // The same owner change again (our proxy took it): ignore the echo.
+    let (o2, a2) = selection_step(o, .X11OwnerChanged)
+    assert o2 == SelectionOwner.X11 && a2 == SelectionAction.IgnoreEcho
+    // A Wayland client copies: serve it to X11.
+    let (o3, a3) = selection_step(o2, .WaylandOwnerChanged)
+    assert o3 == SelectionOwner.Wayland && a3 == SelectionAction.ServeX11
+    // Echo of our own X11 ownership change after serving: ignored.
+    let (o4, a4) = selection_step(o3, .WaylandOwnerChanged)
+    assert o4 == SelectionOwner.Wayland && a4 == SelectionAction.IgnoreEcho
+    // The X11 side clears while Wayland owns: nothing to do.
+    let (o5, a5) = selection_step(o4, .X11Cleared)
+    assert o5 == SelectionOwner.Wayland && a5 == SelectionAction.Nothing
+    // Wayland clears: both sides go.
+    let (o6, a6) = selection_step(o5, .WaylandCleared)
+    assert o6 == SelectionOwner.None && a6 == SelectionAction.ClearBoth
+}
+
+test "xwayland selection clear from the owning side keeps the copy" {
+    // The X11 owner exiting after a transfer must not wipe the Wayland copy.
+    let (o, a) = selection_step(SelectionOwner.X11, .X11Cleared)
+    assert o == SelectionOwner.None && a == SelectionAction.Nothing
+    let (o2, a2) = selection_step(SelectionOwner.None, .WaylandCleared)
+    assert o2 == SelectionOwner.None && a2 == SelectionAction.Nothing
+}
+
+// ---------------------------------------------------------------------------
+// _NET_WM_STATE decoding
+// ---------------------------------------------------------------------------
+
+test "xwayland net wm state actions" {
+    assert xwl_net_wm_state_action_valid(NET_WM_STATE_REMOVE)
+    assert xwl_net_wm_state_action_valid(NET_WM_STATE_ADD)
+    assert xwl_net_wm_state_action_valid(NET_WM_STATE_TOGGLE)
+    assert !xwl_net_wm_state_action_valid(3u32)
+    assert xwl_net_wm_state_apply(false, NET_WM_STATE_ADD)
+    assert !xwl_net_wm_state_apply(true, NET_WM_STATE_REMOVE)
+    assert xwl_net_wm_state_apply(false, NET_WM_STATE_TOGGLE)
+    assert !xwl_net_wm_state_apply(true, NET_WM_STATE_TOGGLE)
+    // An unknown action leaves the state alone.
+    assert xwl_net_wm_state_apply(true, 9u32)
+}
+
+// ---------------------------------------------------------------------------
+// Native integration with the nested host
+// ---------------------------------------------------------------------------
+
+fn xwt_state_for(w: i32, ht: i32) -> CoreState {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 3u32
+    let model = Model.new()
+    let mon = Monitor.new(1u64, 0i32, "WL-1",
+        Rect { x: 0i32, y: 0i32, w, h: ht }, tag_template(cfg.tags.clone()))
+    model.monitors.push(mon)
+    model.selected_mon = 1u64
+    CoreState.new(move model, move cfg)
+}
+
+fn xwt_first_win(m: Model) -> u32 {
+    let win: u32 = 0u32
+    for mon in m.monitors.view_of() {
+        for c in mon.clients.view_of() {
+            if win == 0u32 { win = c.win }
+        }
+    }
+    win
+}
+
+fn xwt_kill_child(pid: u64) needs { std.sys.Process } {
+    let _ = try { std.sys.Process.kill(pid, 15i32)? } catch { std.os.Errno { .. } => () }
+}
+
+test "nested XWayland adopts an X11 client" {
+    provide { WlHost, std.sys.Host, DbusHost } {
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_none() { return }
+        let h = WlHost.open(b"")
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        // No reservation means /tmp is unusable: skip.
+        let disp = WlHost.x11_display(h)
+        if disp < 0i32 { return }
+        // The host exports DISPLAY for the reserved display to children.
+        match std.sys.Env.var("DISPLAY") {
+            .Some(d) => assert d == display_env(disp.to_u32()),
+            .None => assert false,
+        }
+
+        provide { WaylandBackend(h) } {
+            let scr: WmwlScreen = WmwlScreen { width: 0i32, height: 0i32 }
+            let _ = WlHost.screen(h, mut scr)
+            let state = xwt_state_for(scr.width, scr.height)
+            let rt = Runtime.new(move state, StatusSource.new(), IpcServer.empty())
+
+            // A real X11 client: xmessage connects to the reserved display,
+            // which starts Xwayland lazily; its window reaches us as an XWM
+            // MapRequest.
+            let cmd = std.sys.command("xmessage")
+            std.sys.arg(mut cmd, "-geometry")
+            std.sys.arg(mut cmd, "200x120+21+17")
+            std.sys.arg(mut cmd, "blood xwayland")
+            let opts = std.sys.SpawnOptions.piped()
+            let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => { Runtime.close(move rt); return } }
+            let pid = match std.sys.IoChild.detach(move child) {
+                .Ok(p) => p,
+                .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                    std.sys.IoChild.abort(move leaked)
+                    0u32
+                },
+            }
+            defer { xwt_kill_child(pid.to_u64()) }
+
+            // Bounded wait: drain every event through the runtime until the
+            // X11 client is adopted into the model.
+            let rounds: u64 = 0
+            while rounds < 600u64 && Model.client_count(rt.state.model) == 0u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                let guard: u64 = 0
+                loop {
+                    match Backend.next_event() {
+                        .Some(ev) => { apply_effects(handle_event(mut rt, ev)) },
+                        .None => break,
+                    }
+                    guard += 1
+                    if guard > 512u64 { break }
+                }
+                rounds += 1
+            }
+            assert WlHost.x11_ready(h) == 1i32
+            assert Model.client_count(rt.state.model) > 0u64
+            let win = xwt_first_win(rt.state.model)
+            assert win != 0u32
+            let props = Backend.read_props(win)
+            assert props.win == win
+            assert props.title.len() > 0u64 || props.class_name.len() > 0u64
+
+            // The client is composited where the layout put it: wait for the
+            // Xwayland buffer, then capture the tile's corner and check it is
+            // not the empty scene background.
+            let rect = match rt.state.client(win) {
+                .Some(c) => c.geo,
+                .None => Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 },
+            }
+            assert rect.w > 0i32 && rect.h > 0i32
+            let _ = WlHost.flush(h)
+            let cw = 80i32
+            let ch = 40i32
+            let px: [u8; 12800] = [0u8; 12800] // 80x40 RGBA
+            let lit: u64 = 0
+            let tries: u64 = 0
+            while lit == 0u64 && tries < 200u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                let junk: WmwlEvent = WmwlEvent.zero()
+                let _ = WlHost.poll_event(h, mut junk)
+                let _ = WlHost.flush(h)
+                if WlHost.capture_rgba(h, rect.x + 4i32, rect.y + 4i32, cw, ch, mut px) == 1i32 {
+                    let i: u64 = 0
+                    while i < 12800u64 {
+                        // xmessage paints a light background; the scene clear
+                        // color is dark blue-grey.
+                        if px[i] > 120u8 && px[i + 1u64] > 120u8 { lit += 1 }
+                        i += 4u64
+                    }
+                }
+                tries += 1
+            }
+            assert lit > 0u64
+
+            // Tear the client down through the runtime's unmanage path.
+            let fx2 = unmanage_client(mut rt.state, win)
+            apply_effects(fx2)
+            assert Model.client_count(rt.state.model) == 0u64
+            Runtime.close(move rt)
+        }
+    }
+}
+
+
+test "nested XWayland clipboard bridges both directions" {
+    provide { WlHost, std.sys.Host } {
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_none() { return }
+        let h = WlHost.open(b"")
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        if WlHost.x11_display(h) < 0i32 { return }
+        let rc = WlHost.test_xwayland_clipboard(h)
+        if rc < 0i32 { return } // Xwayland or xclip unavailable
+        assert rc == 1i32
+    }
+}
+
+test "nested XWayland routes seat input to an X11 client" {
+    provide { WlHost, std.sys.Host } {
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_none() { return }
+        let h = WlHost.open(b"")
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        if WlHost.x11_display(h) < 0i32 { return }
+        let rc = WlHost.test_xwayland_input(h)
+        if rc < 0i32 { return } // Xwayland unavailable
+        assert rc == 1i32
+    }
+}
+
+test "nested XWayland restarts on the same reserved display" {
+    provide { WlHost, std.sys.Host } {
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_none() { return }
+        let h = WlHost.open(b"")
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let disp = WlHost.x11_display(h)
+        if disp < 0i32 { return }
+        let rc = WlHost.test_xwayland_restart(h)
+        if rc < 0i32 { return }
+        assert rc == 1i32
+        // The reservation survives the restart: DISPLAY did not change.
+        assert WlHost.x11_display(h) == disp
+    }
+}

@@ -1,0 +1,231 @@
+namespace instantwm
+
+// XWayland support: pure policy and parsing helpers.
+//
+// The live integration lives in wayland_host.c (display reservation, the
+// XWM connection, window table and clipboard bridge) and surfaces to this
+// side as ordinary WmwlEvent records: X11 windows get u32 ids from the same
+// counter as Wayland surfaces, so the backend-neutral WM manages both
+// through the same Backend operations. This file holds the parts that are
+// worth testing without a display:
+// - display-number parsing from the -displayfd pipe,
+// - display/socket path naming,
+// - managed vs override-redirect classification,
+// - the ICCCM WM_STATE transition table,
+// - the clipboard ownership state machine.
+//
+// Documented gaps (see wayland_host.c): X11 keyboard grabs are not bridged
+// (zwp_xwayland_keyboard_grab_manager_v1 is not advertised), drag-and-drop is
+// not bridged, and the clipboard bridge is text-only and eager.
+
+// ---------------------------------------------------------------------------
+// Display reservation
+// ---------------------------------------------------------------------------
+
+/// Parse the display number Xwayland writes to its `-displayfd` pipe.
+/// X servers write the bare number ("12\n"); the `:N` form is tolerated
+/// because it is what DISPLAY looks like. Surrounding blanks are ignored;
+/// anything else (or an empty input) is rejected.
+pub fn parse_display_number(raw: [u8]) -> Option<u32> {
+    let i: u64 = 0
+    let n: u64 = raw.len()
+    while i < n && (raw[i] == 32u8 || raw[i] == 9u8) { i += 1 }
+    if i < n && raw[i] == 58u8 { i += 1 }
+    let seen = false
+    let value: u64 = 0
+    while i < n {
+        let c = raw[i]
+        if c >= 48u8 && c <= 57u8 {
+            seen = true
+            value = value * 10u64 + (c - 48u8).to_u64()
+            if value > 4294967295u64 { return Option<u32>.None }
+        } else if c == 10u8 || c == 32u8 || c == 9u8 || c == 0u8 {
+            break
+        } else {
+            return Option<u32>.None
+        }
+        i += 1
+    }
+    if !seen { return Option<u32>.None }
+    Option<u32>.Some(value.to_u32())
+}
+
+/// Lock file the reservation holds for display `n` (`/tmp/.X<n>-lock`).
+pub fn display_lock_path(n: u32) -> str { "/tmp/.X${n}-lock" }
+
+/// Filesystem socket of display `n` (`/tmp/.X11-unix/X<n>`).
+pub fn display_socket_path(n: u32) -> str { "/tmp/.X11-unix/X${n}" }
+
+/// DISPLAY value for display `n`.
+pub fn display_env(n: u32) -> str { ":${n}" }
+
+// ---------------------------------------------------------------------------
+// Window classification
+// ---------------------------------------------------------------------------
+
+/// An X11 window is either managed by the WM (tiled/floating participant) or
+/// an override-redirect overlay (menus, tooltips, launchers) that owns its
+/// own geometry and stacking.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum X11WindowKind { Managed, OverrideRedirect }
+
+pub fn classify_x11_window(override_redirect: bool) -> X11WindowKind {
+    if override_redirect { X11WindowKind.OverrideRedirect } else { X11WindowKind.Managed }
+}
+
+/// Whether an override-redirect window should take keyboard focus when it
+/// maps. Launchers (dmenu and friends) need the keyboard immediately;
+/// tooltips and other decorations must not steal it. The WM_CLASS name is
+/// matched case-insensitively as a prefix (the class is not lowercased for
+/// us: there is no `str.to_lower` in the stdlib).
+pub fn override_redirect_takes_focus(class_name: str) -> bool {
+    class_prefix(class_name, "dmenu") || class_prefix(class_name, "instantmenu")
+        || class_prefix(class_name, "rofi") || class_prefix(class_name, "bemenu")
+        || class_prefix(class_name, "xmessage")
+}
+
+fn ascii_lower(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+
+fn class_prefix(class_name: str, needle: str) -> bool {
+    if class_name.len() < needle.len() { return false }
+    let i: u64 = 0
+    while i < needle.len() {
+        if ascii_lower(class_name.byte(i)) != ascii_lower(needle.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// ICCCM WM_STATE
+// ---------------------------------------------------------------------------
+
+/// WM_STATE values (ICCCM 4.1.3.1).
+pub const WM_STATE_WITHDRAWN: u32 = 0
+pub const WM_STATE_NORMAL: u32 = 1
+pub const WM_STATE_ICONIC: u32 = 3
+
+/// What happened to an X11 window that can change its WM_STATE.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum WmStateEvent {
+    /// The WM mapped it.
+    Map,
+    /// The WM hid it (tag switch, scratchpad) - stays managed.
+    Hide,
+    /// The client asked to be iconified.
+    Iconify,
+    /// The client unmapped itself - it leaves WM management.
+    Unmap,
+    /// The window was destroyed.
+    Destroy,
+}
+
+/// The state after an event and what the WM must do.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct WmStateStep { pub state: u32, pub notify: bool, pub unmanage: bool }
+
+/// ICCCM transition table. `notify` means WM_STATE must be rewritten; a
+/// client unmap or destroy also withdraws the window from management.
+pub fn wm_state_step(current: u32, ev: WmStateEvent) -> WmStateStep {
+    match ev {
+        .Map => WmStateStep { state: WM_STATE_NORMAL, notify: current != WM_STATE_NORMAL, unmanage: false },
+        .Hide => WmStateStep { state: WM_STATE_ICONIC, notify: current != WM_STATE_ICONIC, unmanage: false },
+        .Iconify => WmStateStep { state: WM_STATE_ICONIC, notify: current != WM_STATE_ICONIC, unmanage: false },
+        .Unmap => WmStateStep { state: WM_STATE_WITHDRAWN, notify: current != WM_STATE_WITHDRAWN, unmanage: true },
+        .Destroy => WmStateStep { state: WM_STATE_WITHDRAWN, notify: false, unmanage: true },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard ownership state machine
+// ---------------------------------------------------------------------------
+//
+// The bridge mirrors the X11 CLIPBOARD into the Wayland selection and back.
+// `owner` is the side the current content came from; the events are owner
+// changes observed on either protocol. Actions are what the host performs:
+// pull the data from X11, serve the current Wayland data to X11, drop both, or
+// ignore our own echo (taking the X11 ownership makes the X11 owner change
+// again, which must not start a loop).
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum SelectionOwner { None, X11, Wayland }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum SelectionEvent {
+    /// The X11 CLIPBOARD owner is a client (not our proxy window).
+    X11OwnerChanged,
+    /// The X11 CLIPBOARD owner went away.
+    X11Cleared,
+    /// A Wayland client (or the WM) took the Wayland selection.
+    WaylandOwnerChanged,
+    /// The Wayland selection went away.
+    WaylandCleared,
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum SelectionAction {
+    Nothing,
+    /// Convert the X11 selection and install it as the Wayland selection.
+    ReadX11,
+    /// Become the X11 CLIPBOARD owner and serve the Wayland data.
+    ServeX11,
+    /// Clear the mirrored selection on both sides.
+    ClearBoth,
+    /// Our own ownership change echoed back: do nothing.
+    IgnoreEcho,
+}
+
+pub fn selection_step(owner: SelectionOwner, ev: SelectionEvent) -> (SelectionOwner, SelectionAction) {
+    match ev {
+        .X11OwnerChanged => match owner {
+            .X11 => (SelectionOwner.X11, SelectionAction.IgnoreEcho),
+            _ => (SelectionOwner.X11, SelectionAction.ReadX11),
+        },
+        // The X11 owner going away keeps the Wayland copy: the data was
+        // already transferred (clipboard-manager style bridge), and X11
+        // owners like xclip exit after one transfer.
+        .X11Cleared => match owner {
+            .X11 => (SelectionOwner.None, SelectionAction.Nothing),
+            _ => (owner, SelectionAction.Nothing),
+        },
+        .WaylandOwnerChanged => match owner {
+            .Wayland => (SelectionOwner.Wayland, SelectionAction.IgnoreEcho),
+            _ => (SelectionOwner.Wayland, SelectionAction.ServeX11),
+        },
+        .WaylandCleared => match owner {
+            .Wayland => (SelectionOwner.None, SelectionAction.ClearBoth),
+            _ => (owner, SelectionAction.Nothing),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// _NET_WM_STATE request decoding
+// ---------------------------------------------------------------------------
+
+/// EWMH _NET_WM_STATE action values.
+pub const NET_WM_STATE_REMOVE: u32 = 0
+pub const NET_WM_STATE_ADD: u32 = 1
+pub const NET_WM_STATE_TOGGLE: u32 = 2
+
+/// Semantic state slots the runtime understands (see net_wm_state in
+/// runtime.blood): 1 modal, 2 maximized vert, 3 maximized horiz, 4 fullscreen.
+pub const NET_WM_STATE_SLOT_MODAL: u32 = 1
+pub const NET_WM_STATE_SLOT_MAX_VERT: u32 = 2
+pub const NET_WM_STATE_SLOT_MAX_HORZ: u32 = 3
+pub const NET_WM_STATE_SLOT_FULLSCREEN: u32 = 4
+
+/// Whether an action is one of the three EWMH values.
+pub fn xwl_net_wm_state_action_valid(action: u32) -> bool {
+    action == NET_WM_STATE_REMOVE || action == NET_WM_STATE_ADD || action == NET_WM_STATE_TOGGLE
+}
+
+/// Apply an EWMH action to a boolean state (toggle flips it).
+pub fn xwl_net_wm_state_apply(current: bool, action: u32) -> bool {
+    match action {
+        NET_WM_STATE_ADD => true,
+        NET_WM_STATE_REMOVE => false,
+        NET_WM_STATE_TOGGLE => !current,
+        _ => current,
+    }
+}

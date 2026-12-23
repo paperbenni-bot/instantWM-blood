@@ -991,3 +991,138 @@ test "wayland PUA icon renders non-box glyph pixels" {
         assert interior > 0u64
     }
 }
+
+// ---------------------------------------------------------------------------
+// Extra protocol policy (decoration, activation, cursor shape, fractional
+// scale, text input)
+// ---------------------------------------------------------------------------
+
+test "wayland decoration always negotiates client-side" {
+    assert decoration_negotiated_mode(XDG_DECORATION_MODE_SERVER_SIDE) == XDG_DECORATION_MODE_CLIENT_SIDE
+    assert decoration_negotiated_mode(XDG_DECORATION_MODE_CLIENT_SIDE) == XDG_DECORATION_MODE_CLIENT_SIDE
+    assert decoration_negotiated_mode(0u32) == XDG_DECORATION_MODE_CLIENT_SIDE
+}
+
+test "wayland fractional scale is 120ths of the output scale" {
+    assert fractional_scale_value(1i32) == 120i32
+    assert fractional_scale_value(2i32) == 240i32
+    assert fractional_scale_value(0i32) == 120i32 // clamped to 1
+    assert fractional_scale_value(-3i32) == 120i32
+}
+
+test "wayland activation token lifecycle" {
+    let (s, a) = activation_step(ActivationState.Idle, .Commit)
+    assert s == ActivationState.Committed && a == ActivationAction.SendToken
+    // A second commit is ignored.
+    let (s2, a2) = activation_step(s, .Commit)
+    assert s2 == ActivationState.Committed && a2 == ActivationAction.Nothing
+    let (s3, a3) = activation_step(s2, .Activate)
+    assert s3 == ActivationState.Activated && a3 == ActivationAction.FocusSurface
+    // Tokens are single use.
+    let (s4, a4) = activation_step(s3, .Activate)
+    assert s4 == ActivationState.Activated && a4 == ActivationAction.Nothing
+    let (s5, a5) = activation_step(s4, .Destroy)
+    assert s5 == ActivationState.Idle && a5 == ActivationAction.Nothing
+}
+
+test "wayland text input stub lifecycle" {
+    let (e, a) = text_input_step(false, TEXT_INPUT_ENABLE)
+    assert e && a == TextInputAction.Nothing
+    let (e2, a2) = text_input_step(e, TEXT_INPUT_COMMIT)
+    assert e2 && a2 == TextInputAction.SendEnterDone
+    let (e3, a3) = text_input_step(e2, TEXT_INPUT_DISABLE)
+    assert !e3 && a3 == TextInputAction.SendLeaveDone
+    let (e4, a4) = text_input_step(e3, TEXT_INPUT_DISABLE)
+    assert !e4 && a4 == TextInputAction.Nothing
+    let (e5, a5) = text_input_step(e4, TEXT_INPUT_COMMIT)
+    assert !e5 && a5 == TextInputAction.Nothing
+}
+
+test "wayland cursor shape mapping matches the host" {
+    provide { WlHost } {
+        let shape: u32 = 1u32
+        while shape <= 36u32 {
+            assert WlHost.test_cursor_shape(shape).to_u32() == cursor_shape_to_host(shape)
+            shape += 1u32
+        }
+        assert WlHost.test_fractional_scale(2i32) == fractional_scale_value(2i32)
+        assert WlHost.test_fractional_scale(0i32) == fractional_scale_value(0i32)
+    }
+}
+
+test "wayland advertises the compatibility protocol globals" {
+    // Toolkits (foot among them) warn when these are missing; the host
+    // advertises all seven. Bit order documented on test_extra_globals.
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        assert WlHost.test_extra_globals(h) == 0x7Fi32
+    }
+}
+
+test "wayland client messages, configure and focus events translate" {
+    let cm = WmwlEvent.zero()
+    cm.kind = WLEV_CLIENT_MESSAGE
+    cm.win = 7u32
+    cm.data[0] = WM_CLIENT_MSG_NET_ACTIVE_WINDOW.to_i64()
+    cm.data[1] = 7i64
+    match wmwl_event_to_backend(cm, WlBarList.empty()) {
+        .Some(.ClientMessage { win, kind }) => {
+            assert win == 7u32
+            assert kind == ClientMsgKind.NetActiveWindow { win: 7u32 }
+        },
+        _ => assert false,
+    }
+    let st = WmwlEvent.zero()
+    st.kind = WLEV_CLIENT_MESSAGE
+    st.win = 8u32
+    st.data[0] = WM_CLIENT_MSG_NET_WM_STATE.to_i64()
+    st.data[1] = 1i64
+    st.data[2] = 4i64
+    st.data[3] = 0i64
+    match wmwl_event_to_backend(st, WlBarList.empty()) {
+        .Some(.ClientMessage { kind, .. }) => {
+            assert kind == ClientMsgKind.NetWmState { action: 1u32, first: 4u32, second: 0u32 }
+        },
+        _ => assert false,
+    }
+    // An unknown client-message sub-kind is dropped.
+    let unk = WmwlEvent.zero()
+    unk.kind = WLEV_CLIENT_MESSAGE
+    match wmwl_event_to_backend(unk, WlBarList.empty()) {
+        .None => {},
+        .Some(_) => assert false,
+    }
+    // A plain geometry configure request reaches the runtime.
+    let cr = WmwlEvent.zero()
+    cr.kind = WLEV_CONFIGURE_REQUEST
+    cr.win = 9u32
+    cr.x = 5i32
+    cr.y = 6i32
+    cr.w = 300i32
+    cr.h = 200i32
+    match wmwl_event_to_backend(cr, WlBarList.empty()) {
+        .Some(.ConfigureRequest { win, x, y, w, h, border }) => {
+            assert win == 9u32 && x == 5i32 && y == 6i32
+            assert w == 300i32 && h == 200i32 && border == 0i32
+        },
+        _ => assert false,
+    }
+    // Focus notifications map to FocusIn/FocusOut.
+    let fi = WmwlEvent.zero()
+    fi.kind = WLEV_FOCUS_IN
+    fi.win = 10u32
+    fi.mode = 2u32
+    match wmwl_event_to_backend(fi, WlBarList.empty()) {
+        .Some(.FocusIn { win, mode }) => { assert win == 10u32 && mode == 2u8 },
+        _ => assert false,
+    }
+    let fo = WmwlEvent.zero()
+    fo.kind = WLEV_FOCUS_OUT
+    fo.win = 11u32
+    match wmwl_event_to_backend(fo, WlBarList.empty()) {
+        .Some(.FocusOut { win, .. }) => assert win == 11u32,
+        _ => assert false,
+    }
+}
