@@ -71,6 +71,7 @@ Tests: 259 pass on the VM engine; 285 pass natively (under Xvfb).
 
 ## Known environment notes
 
-- Native (debug) linking fails with a TLS mismatch between generated objects
-  and the std archive; `--release` works. Use `BLOOD_CC=clang-19`.
+- Use `BLOOD_CC=clang-19`. The 0.0.19 dev std archive has a TLS mismatch that
+  GNU ld.bfd rejects (upstream issue #59, fixed after 0.0.19). With `lld`
+  installed (or `--release`, or the VM engine) debug native builds link fine.
 - Wayland nested compositor support depends on wayland/wlroots dev packages.
