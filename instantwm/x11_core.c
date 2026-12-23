@@ -6,6 +6,7 @@
  */
 
 #include "x11_host.h"
+#include "host_text_util.h"
 
 WmHost g_host;
 
@@ -22,18 +23,20 @@ static int x_error_handler(Display *dpy, XErrorEvent *e) {
     return 0;
 }
 
-static uint64_t host_handle(void) { return (uint64_t)(uintptr_t)&g_host; }
-
 int host_ready(void) { return g_host.open && g_host.conn != NULL; }
 
-/* Copy a length-delimited argument into `buf` as a NUL-terminated string.
- * Returns NULL for an empty span (meaning "default"/absent). */
-const char *cstr_arg(const uint8_t *data, size_t len, char *buf, size_t cap) {
-    if (data == NULL || len == 0 || cap == 0) return NULL;
-    size_t n = len < cap - 1 ? len : cap - 1;
-    memcpy(buf, data, n);
-    buf[n] = 0;
-    return buf;
+/* One-shot capacity warnings from backend/x11_backend.blood. Slot numbers
+ * are shared with the other host (see host_text_util.h). */
+void wm_warn_once(uint32_t slot) {
+    if (slot == 0) {
+        host_warn_once(0,
+            "instantwm: x11 border table at capacity (512 windows); "
+            "further windows get no tracked border state");
+    } else if (slot == 1) {
+        host_warn_once(1,
+            "instantwm: x11 grab table at capacity; "
+            "further grabs are not tracked for release");
+    }
 }
 
 uint32_t atom_intern_cached(const char *name) {
@@ -71,7 +74,7 @@ int check_void(xcb_void_cookie_t cookie) {
  * `display` is a UTF-8 name; an empty span means $DISPLAY. Returns the opaque
  * handle, or 0 when the xcb connection could not be established. */
 uint64_t wm_open(const uint8_t *display, size_t display_len) {
-    if (g_host.open) wm_close(host_handle());
+    if (g_host.open) wm_close(host_handle_of(&g_host));
     memset(&g_host, 0, sizeof g_host);
 
     char namebuf[256];
@@ -115,7 +118,7 @@ uint64_t wm_open(const uint8_t *display, size_t display_len) {
     }
 
     g_host.open = 1;
-    return host_handle();
+    return host_handle_of(&g_host);
 }
 
 /* Close both connections and release every resource. */

@@ -140,33 +140,21 @@ pub fn X11Atoms.new(handle: u64) -> X11Atoms needs { XcbHost } {
 // Small state records
 // ---------------------------------------------------------------------------
 
-/// Bar windows created by this layer (fixed capacity: one per monitor).
-@derive(Copy)
-pub struct BarList {
-    pub wins: [u32; 16],
-    pub count: u64,
-}
+/// Capacity of the passive-grab tables. Past the cap the grab still reaches
+/// the server, but it is dropped from this bookkeeping, so a later
+/// `grab_bindings` cannot release it again; the layer warns once when that
+/// first happens.
+pub const GRAB_KEY_CAP: u64 = 1024
+pub const GRAB_BUTTON_CAP: u64 = 64
 
-pub fn BarList.empty() -> BarList { BarList { wins: [0u32; 16], count: 0u64 } }
+/// Warning slots understood by `XcbHost.warn_once` (see host_text_util.h).
+pub const WARN_BORDER_CAP: u32 = 0
+pub const WARN_GRAB_CAP: u32 = 1
 
-pub fn BarList.contains(bars: BarList, win: u32) -> bool {
-    let i: u64 = 0
-    while i < bars.count && i < 16u64 {
-        if bars.wins[i] == win { return true }
-        i += 1
-    }
-    false
-}
-
-/// Copy `bars` with `win` appended (no-op at capacity). Takes a read borrow so
-/// callers keep their list.
-pub fn BarList.push(bars: BarList, win: u32) -> BarList {
-    let out = bars
-    if out.count < 16u64 {
-        out.wins[out.count] = win
-        out.count += 1
-    }
-    out
+/// One-time overflow policy shared by the fixed-capacity tables: true exactly
+/// for the first append that does not fit.
+pub fn overflow_warns(warned: bool, count: u64, cap: u64) -> bool {
+    !warned && count >= cap
 }
 
 /// Passive grabs installed by the last `grab_bindings`.
@@ -180,10 +168,40 @@ pub struct GrabState {
     pub key_count: u64,
     pub buttons: [u64; 64],
     pub button_count: u64,
+    /// A grab was dropped at capacity; the layer already warned (once).
+    pub warned: bool,
 }
 
 pub fn GrabState.empty() -> GrabState {
-    GrabState { keys: [0u64; 1024], key_count: 0u64, buttons: [0u64; 64], button_count: 0u64 }
+    GrabState {
+        keys: [0u64; 1024], key_count: 0u64,
+        buttons: [0u64; 64], button_count: 0u64,
+        warned: false,
+    }
+}
+
+/// Copy `g` with one key grab recorded (no-op at `GRAB_KEY_CAP`).
+pub fn GrabState.add_key(g: GrabState, packed: u64) -> GrabState {
+    let out = g
+    if out.key_count < GRAB_KEY_CAP {
+        out.keys[out.key_count] = packed
+        out.key_count += 1
+    } else if overflow_warns(out.warned, out.key_count, GRAB_KEY_CAP) {
+        out.warned = true
+    }
+    out
+}
+
+/// Copy `g` with one button grab recorded (no-op at `GRAB_BUTTON_CAP`).
+pub fn GrabState.add_button(g: GrabState, packed: u64) -> GrabState {
+    let out = g
+    if out.button_count < GRAB_BUTTON_CAP {
+        out.buttons[out.button_count] = packed
+        out.button_count += 1
+    } else if overflow_warns(out.warned, out.button_count, GRAB_BUTTON_CAP) {
+        out.warned = true
+    }
+    out
 }
 
 pub fn pack_key(mods: u16, code: u8) -> u64 { mods.to_u64() << 8 | code.to_u64() }
@@ -1073,7 +1091,11 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
             .Configure { win, rect } => {
                 let border = std.cell.Cell.get(borders).get(win) ?? BORDER_PX
                 let _ = XcbHost.configure(win.to_u64(), rect.x, rect.y, rect.w, rect.h, border)
-                std.cell.Cell.set(borders, BorderState.set(mut std.cell.Cell.get(borders), win, border))
+                let cur = std.cell.Cell.get(borders)
+                let was_warned = cur.warned
+                let updated = BorderState.set(mut cur, win, border)
+                if !was_warned && updated.warned { XcbHost.warn_once(WARN_BORDER_CAP) }
+                std.cell.Cell.set(borders, updated)
                 std.cell.Cell.set(geometries, GeoState.set(
                     mut std.cell.Cell.get(geometries), win,
                     WmGeometry { x: rect.x, y: rect.y, w: rect.w, h: rect.h, border },
@@ -1110,7 +1132,9 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
                             // pixel: paint the theme colour exactly once.
                             let _ = XcbHost.set_border_color(win.to_u64(), BORDER_PIXEL)
                         }
+                        let was_warned = cur.warned
                         let updated = BorderState.set(mut cur, win, width)
+                        if !was_warned && updated.warned { XcbHost.warn_once(WARN_BORDER_CAP) }
                         std.cell.Cell.set(borders,
                             if u.set_color { BorderState.mark_colored(mut updated, win) } else { updated })
                     }
@@ -1306,13 +1330,13 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         // server confirmed.
         let old = std.cell.Cell.get(grabs)
         let i: u64 = 0
-        while i < old.key_count && i < 1024u64 {
+        while i < old.key_count && i < GRAB_KEY_CAP {
             let packed = old.keys[i]
             let _ = XcbHost.ungrab_key(unpack_key_mods(packed), unpack_key_code(packed))
             i += 1
         }
         i = 0
-        while i < old.button_count && i < 64u64 {
+        while i < old.button_count && i < GRAB_BUTTON_CAP {
             let packed = old.buttons[i]
             let _ = XcbHost.ungrab_button(unpack_button_win(packed), unpack_button_button(packed), unpack_button_mods(packed))
             i += 1
@@ -1341,12 +1365,13 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
                                 for lock in locks {
                                     let mods = bind.mods | lock.clone()
                                     if XcbHost.grab_key(mods, code.to_u8()) == 1 {
-                                        let g = std.cell.Cell.get(grabs)
-                                        if g.key_count < 1024u64 {
-                                            g.keys[g.key_count] = pack_key(mods, code.to_u8())
-                                            g.key_count += 1
+                                        let before = std.cell.Cell.get(grabs)
+                                        let after = GrabState.add_key(
+                                            before, pack_key(mods, code.to_u8()))
+                                        if !before.warned && after.warned {
+                                            XcbHost.warn_once(WARN_GRAB_CAP)
                                         }
-                                        std.cell.Cell.set(grabs, g)
+                                        std.cell.Cell.set(grabs, after)
                                     }
                                 }
                             }
@@ -1367,7 +1392,7 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
             } else {
                 let bars_now = std.cell.Cell.get(bars)
                 let bi: u64 = 0
-                while bi < bars_now.count && bi < 16u64 {
+                while bi < bars_now.count && bi < BAR_LIST_CAP {
                     wins.push(bars_now.wins[bi])
                     bi += 1
                 }
@@ -1376,12 +1401,13 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
                 for lock in locks {
                     let mods = bind.mods | lock.clone()
                     if XcbHost.grab_button(w.to_u64(), bind.button, mods, 0u32) == 1 {
-                        let g = std.cell.Cell.get(grabs)
-                        if g.button_count < 64u64 {
-                            g.buttons[g.button_count] = pack_button(w.to_u64(), mods, bind.button)
-                            g.button_count += 1
+                        let before = std.cell.Cell.get(grabs)
+                        let after = GrabState.add_button(
+                            before, pack_button(w.to_u64(), mods, bind.button))
+                        if !before.warned && after.warned {
+                            XcbHost.warn_once(WARN_GRAB_CAP)
                         }
-                        std.cell.Cell.set(grabs, g)
+                        std.cell.Cell.set(grabs, after)
                     }
                 }
             }
@@ -1449,6 +1475,12 @@ pub fn border_update(applied: Option<i32>, colored: bool, width: i32) -> Option<
     })
 }
 
+/// Capacity of the border table (one entry per managed window). The colour
+/// set is `BORDER_CAP / 64` words. Past the cap a window keeps its border
+/// width and colour on the server but loses this bookkeeping, so a later
+/// Configure can resurrect the server's original border; the layer warns once.
+pub const BORDER_CAP: u64 = 512
+
 /// Desired border widths, packed `win << 32 | width` in a fixed array so the
 /// state stays `Copy` (std.cell.Cell holds plain bits). `colored` is a bit per
 /// entry: the theme border pixel has been applied to that window.
@@ -1457,10 +1489,12 @@ pub struct BorderState {
     pub count: u64,
     pub entries: [u64; 512],
     pub colored: [u64; 8],
+    /// A window was dropped at capacity; the layer already warned (once).
+    pub warned: bool,
 }
 
 pub fn BorderState.empty() -> BorderState {
-    BorderState { count: 0, entries: [0u64; 512], colored: [0u64; 8] }
+    BorderState { count: 0, entries: [0u64; 512], colored: [0u64; 8], warned: false }
 }
 
 fn border_index(b: BorderState, win: u32) -> Option<u64> {
@@ -1501,9 +1535,11 @@ pub fn BorderState.set(mut b: BorderState, win: u32, width: i32) -> BorderState 
         }
         i += 1
     }
-    if b.count < 512 {
+    if b.count < BORDER_CAP {
         b.entries[b.count] = packed
         b.count += 1
+    } else if overflow_warns(b.warned, b.count, BORDER_CAP) {
+        b.warned = true
     }
     b.clone()
 }

@@ -7,6 +7,7 @@
 
 #define _GNU_SOURCE
 #include "wayland_host.h"
+#include "host_text_util.h"
 
 /* ------------------------------------------------------------------------- */
 /* Bar overlay and text                                                       */
@@ -44,32 +45,12 @@ static void bar_fill(WmwlBar *bar, int32_t x, int32_t y, int32_t w, int32_t ht, 
     }
 }
 
-static uint32_t utf8_next(const uint8_t *str, size_t len, size_t *i) {
-    uint32_t c = str[*i];
-    (*i)++;
-    if (c < 0x80u) return c;
-    if ((c & 0xE0u) == 0xC0u && *i < len) { uint32_t c2 = str[*i]; (*i)++; return ((c & 0x1Fu) << 6) | (c2 & 0x3Fu); }
-    if ((c & 0xF0u) == 0xE0u && *i + 1 < len) { uint32_t c2 = str[*i], c3 = str[*i + 1]; *i += 2; return ((c & 0x0Fu) << 12) | ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu); }
-    if ((c & 0xF8u) == 0xF0u && *i + 2 < len) { uint32_t c2 = str[*i], c3 = str[*i + 1], c4 = str[*i + 2]; *i += 3; return ((c & 0x07u) << 18) | ((c2 & 0x3Fu) << 12) | ((c3 & 0x3Fu) << 6) | (c4 & 0x3Fu); }
-    return '?';
-}
-
-/* Nerd Font icon ranges (same policy as x11_host.c and the Rust bar text
- * code): private-use areas plus the few non-PUA power/gear glyphs. */
-static uint32_t role_for_cp(uint32_t cp) {
-    if ((cp >= 0xE000 && cp <= 0xF8FF) || (cp >= 0xF0000 && cp <= 0xFFFFD) ||
-        (cp >= 0x100000 && cp <= 0x10FFFD) || (cp >= 0x23FB && cp <= 0x23FE) || cp == 0x2B58) {
-        return 1;
-    }
-    return 0;
-}
-
 static void bar_draw_text(WmwlHost *h, WmwlBar *bar, uint32_t role, int32_t x, int32_t baseline,
                           const uint8_t *text, size_t len, uint32_t argb, int32_t clip_w) {
     int32_t pen = x;
     size_t i = 0;
     while (i < len) {
-        uint32_t cp = utf8_next(text, len, &i);
+        uint32_t cp = host_utf8_step(text, len, &i);
         FT_Face face = face_for_cp(h, role, cp);
         if (face == NULL || FT_Load_Char(face, cp, FT_LOAD_RENDER) != 0) continue;
         FT_GlyphSlot g = face->glyph;
@@ -99,7 +80,7 @@ static int32_t text_advance(WmwlHost *h, uint32_t role, const uint8_t *text, siz
     int32_t pen = 0;
     size_t i = 0;
     while (i < len) {
-        uint32_t cp = utf8_next(text, len, &i);
+        uint32_t cp = host_utf8_step(text, len, &i);
         FT_Face face = face_for_cp(h, role, cp);
         if (face == NULL || FT_Load_Char(face, cp, FT_LOAD_DEFAULT) != 0) continue;
         pen += face->glyph->advance.x >> 6;
@@ -181,21 +162,6 @@ void fallbacks_clear(WmwlHost *h) {
     h->nomatch_count = 0;
 }
 
-static int nomatch_contains(WmwlHost *h, uint32_t cp) {
-    for (int i = 0; i < h->nomatch_count; i++) {
-        if (h->nomatch_cps[i] == cp) return 1;
-    }
-    return 0;
-}
-
-static void nomatch_add(WmwlHost *h, uint32_t cp) {
-    if (h->nomatch_count >= WM_NOMATCH_CPS) {
-        memmove(h->nomatch_cps, h->nomatch_cps + 1, sizeof(uint32_t) * (WM_NOMATCH_CPS - 1));
-        h->nomatch_count = WM_NOMATCH_CPS - 1;
-    }
-    h->nomatch_cps[h->nomatch_count++] = cp;
-}
-
 /* Find (or load) a font covering `cp`, anchored on the `role` base pattern.
  * Cached per codepoint; misses are cached too so a bar full of unrenderable
  * text does not re-run fontconfig matching every frame. */
@@ -203,7 +169,7 @@ static FT_Face fallback_face(WmwlHost *h, uint32_t cp, uint32_t role) {
     for (int i = 0; i < h->fallback_count; i++) {
         if (h->fallbacks[i].cp == cp) return h->fallbacks[i].face;
     }
-    if (nomatch_contains(h, cp)) return NULL;
+    if (host_nomatch_contains(h->nomatch_cps, h->nomatch_count, cp)) return NULL;
     FcPattern *anchor = font_pattern(h, role);
     if (anchor == NULL || h->ft == NULL) return NULL;
     FT_Face found = NULL;
@@ -236,7 +202,7 @@ static FT_Face fallback_face(WmwlHost *h, uint32_t cp, uint32_t role) {
     if (charset != NULL) FcCharSetDestroy(charset);
     if (pat != NULL) FcPatternDestroy(pat);
     if (found == NULL) {
-        nomatch_add(h, cp);
+        host_nomatch_add(h->nomatch_cps, &h->nomatch_count, WM_NOMATCH_CPS, cp);
         return NULL;
     }
     if (h->fallback_count >= WM_FALLBACK_FACES) {
@@ -256,7 +222,7 @@ static FT_Face fallback_face(WmwlHost *h, uint32_t cp, uint32_t role) {
  * role next, then a fontconfig charset fallback. Falls back to the base face
  * so missing glyphs still paint as .notdef like before. */
 static FT_Face face_for_cp(WmwlHost *h, uint32_t role, uint32_t cp) {
-    uint32_t primary = role_for_cp(cp);
+    uint32_t primary = host_role_for_cp(cp);
     if (role == 1u && primary == 0u) primary = 1u;
     uint32_t order[2];
     order[0] = primary;
@@ -456,3 +422,17 @@ int32_t wmwl_test_font_available(uint32_t cp) {
     return ok;
 }
 
+/* Test hook (declared in the X11 backend tests): decode a byte corpus with
+ * the exact loop and policy the Wayland rasterizer uses. Returns the scalar
+ * count; at most `cap` scalars are written to `out`. */
+uint32_t wmwl_test_text_decode(const uint8_t *text, size_t text_len,
+                               uint32_t *out, size_t cap) {
+    size_t at = 0;
+    size_t n = 0;
+    while (at < text_len) {
+        uint32_t cp = host_utf8_step(text, text_len, &at);
+        if (out != NULL && n < cap) out[n] = cp;
+        n++;
+    }
+    return (uint32_t)n;
+}

@@ -6,56 +6,10 @@
  */
 
 #include "x11_host.h"
+#include "host_text_util.h"
 
-/* Text helpers (moved here from the event pump section: only drawing uses
- * them). */
-
-/* Decode one UTF-8 scalar; invalid input yields U+FFFD and consumes 1 byte. */
-static size_t utf8_next(const uint8_t *s, size_t len, size_t at, uint32_t *cp) {
-    uint8_t b = s[at];
-    if (b < 0x80) {
-        *cp = b;
-        return 1;
-    }
-    size_t need = 0;
-    uint32_t v = 0;
-    if ((b & 0xE0) == 0xC0) {
-        need = 1;
-        v = b & 0x1F;
-    } else if ((b & 0xF0) == 0xE0) {
-        need = 2;
-        v = b & 0x0F;
-    } else if ((b & 0xF8) == 0xF0) {
-        need = 3;
-        v = b & 0x07;
-    } else {
-        *cp = 0xFFFD;
-        return 1;
-    }
-    if (at + need >= len) {
-        *cp = 0xFFFD;
-        return 1;
-    }
-    for (size_t i = 1; i <= need; i++) {
-        uint8_t c = s[at + i];
-        if ((c & 0xC0) != 0x80) {
-            *cp = 0xFFFD;
-            return 1;
-        }
-        v = (v << 6) | (c & 0x3F);
-    }
-    *cp = v;
-    return need + 1;
-}
-
-/* Nerd Font icon ranges (same policy as the Rust bar text code). */
-static uint32_t role_for_cp(uint32_t cp) {
-    if ((cp >= 0xE000 && cp <= 0xF8FF) || (cp >= 0xF0000 && cp <= 0xFFFFD) ||
-        (cp >= 0x100000 && cp <= 0x10FFFD) || (cp >= 0x23FB && cp <= 0x23FE) || cp == 0x2B58) {
-        return 1;
-    }
-    return 0;
-}
+/* Text decoding (UTF-8 policy, icon roles and the nomatch FIFO) is shared
+ * with the Wayland rasterizer: see host_text_util.h. */
 
 /* ------------------------------------------------------------------------- */
 /* Fonts and drawing (Xlib + Xft)                                              */
@@ -116,26 +70,11 @@ int32_t wm_fonts_load(const uint8_t *text_family, size_t text_family_len,
     return g_host.font_count;
 }
 
-static int nomatch_contains(uint32_t cp) {
-    for (int i = 0; i < g_host.nomatch_count; i++) {
-        if (g_host.nomatches[i] == cp) return 1;
-    }
-    return 0;
-}
-
-static void nomatch_add(uint32_t cp) {
-    if (g_host.nomatch_count >= WM_NOMATCH) {
-        memmove(g_host.nomatches, g_host.nomatches + 1,
-                sizeof(uint32_t) * (WM_NOMATCH - 1));
-        g_host.nomatch_count = WM_NOMATCH - 1;
-    }
-    g_host.nomatches[g_host.nomatch_count++] = cp;
-}
 
 /* Find (or load) a font covering `cp`; falls back to the role's base face. */
 static int font_for_cp(uint32_t cp) {
     if (g_host.font_count == 0) return -1;
-    uint32_t role = role_for_cp(cp);
+    uint32_t role = host_role_for_cp(cp);
     for (int i = 0; i < g_host.font_count; i++) {
         if (g_host.fonts[i].role == role &&
             XftCharExists(g_host.dpy, g_host.fonts[i].xfont, cp)) {
@@ -150,7 +89,7 @@ static int font_for_cp(uint32_t cp) {
         }
     }
     if (base < 0) base = 0;
-    if (nomatch_contains(cp)) return base;
+    if (host_nomatch_contains(g_host.nomatches, g_host.nomatch_count, cp)) return base;
 
     /* Fontconfig fallback, mirroring the Rust DrawContext::font_for_char. */
     int anchor = -1;
@@ -201,7 +140,7 @@ static int font_for_cp(uint32_t cp) {
             FcCharSetDestroy(charset);
         }
     }
-    nomatch_add(cp);
+    host_nomatch_add(g_host.nomatches, &g_host.nomatch_count, WM_NOMATCH, cp);
     return base;
 }
 
@@ -236,7 +175,7 @@ int32_t wm_text_width(const uint8_t *text, size_t text_len, uint32_t role) {
     size_t at = 0;
     while (at < text_len) {
         uint32_t cp = 0;
-        size_t n = utf8_next(text, text_len, at, &cp);
+        size_t n = host_utf8_next(text, text_len, at, &cp);
         int fi = font_for_cp(cp);
         if (fi < 0) {
             at += n;
@@ -341,7 +280,7 @@ int32_t wm_draw_text(int32_t x, int32_t baseline, const uint8_t *text, size_t te
     size_t at = 0;
     while (at < text_len) {
         uint32_t cp = 0;
-        size_t n = utf8_next(text, text_len, at, &cp);
+        size_t n = host_utf8_next(text, text_len, at, &cp);
         int fi = font_for_cp(cp);
         if (fi < 0) break;
         WmFont *font = &g_host.fonts[fi];
@@ -453,4 +392,21 @@ void release_fonts(void) {
     }
     g_host.font_count = 0;
     g_host.nomatch_count = 0;
+}
+
+/* Test hook (declared in backend/x11_backend_tests.blood): decode a byte
+ * corpus with the exact loop and policy the X11 rasterizer uses. Returns the
+ * scalar count; at most `cap` scalars are written to `out`. */
+uint32_t wm_test_x11_text_decode(const uint8_t *text, size_t text_len,
+                                uint32_t *out, size_t cap) {
+    size_t at = 0;
+    size_t n = 0;
+    while (at < text_len) {
+        uint32_t cp = 0;
+        size_t step = host_utf8_next(text, text_len, at, &cp);
+        if (out != NULL && n < cap) out[n] = cp;
+        n++;
+        at += step;
+    }
+    return (uint32_t)n;
 }

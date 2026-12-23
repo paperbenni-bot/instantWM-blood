@@ -7,13 +7,14 @@
 
 #define _GNU_SOURCE
 #include "wayland_host.h"
+#include "host_text_util.h"
 WmwlHost g_host;
 
 /* ------------------------------------------------------------------------- */
 /* Small helpers                                                              */
 /* ------------------------------------------------------------------------- */
 
-uint64_t host_handle(void) { return (uint64_t)(uintptr_t)&g_host; }
+uint64_t host_handle(void) { return host_handle_of(&g_host); }
 
 WmwlHost *host_of(uint64_t handle) {
     if (!g_host.open) return NULL;
@@ -70,14 +71,8 @@ WmwlEvent event_new(uint32_t kind, uint32_t win) {
     return ev;
 }
 
-/* NUL-terminated copy of an FFI string argument, or NULL for an empty span. */
-const char *cstr_arg(const uint8_t *data, size_t len, char *buf, size_t cap) {
-    if (data == NULL || len == 0 || cap == 0) return NULL;
-    size_t n = len < cap - 1 ? len : cap - 1;
-    memcpy(buf, data, n);
-    buf[n] = 0;
-    return buf;
-}
+/* NUL-terminated copy of an FFI string argument lives in host_text_util.c
+ * (shared with the X11 host); wayland_host.h keeps its declaration. */
 
 /* ------------------------------------------------------------------------- */
 /* Lookups and hit testing                                                    */

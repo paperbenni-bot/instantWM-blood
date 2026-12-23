@@ -1361,3 +1361,204 @@ test "x11 randr mode refresh matches the host table" {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Shared Text Host helpers (host_text_util.c) and X11 backend caps
+// ---------------------------------------------------------------------------
+
+/// Test-only hooks into the two text rasterizers and the shared helper. Both
+/// decode the same byte corpus; the test below asserts they agree.
+extern service X11TextHook {
+    fn decode(text: [u8], mut out: [u32]) -> u32 = "wm_test_x11_text_decode"
+    fn role_for_cp(cp: u32) -> u32 = "wm_test_role_for_cp"
+}
+
+extern service WlTextHook {
+    fn decode(text: [u8], mut out: [u32]) -> u32 = "wmwl_test_text_decode"
+}
+
+fn expect_scalars(got: [u32], n: u32, want: [u32]) {
+    assert n == want.len().to_u32()
+    let i: u64 = 0
+    while i < want.len() {
+        assert got[i] == want[i]
+        i += 1
+    }
+}
+
+fn decode_x11(bytes: [u8], want: [u32]) needs { X11TextHook } {
+    let out: [u32; 8] = [0u32; 8]
+    let n = X11TextHook.decode(bytes, mut out)
+    expect_scalars(out, n, want)
+}
+
+fn decode_wl(bytes: [u8], want: [u32]) needs { WlTextHook } {
+    let out: [u32; 8] = [0u32; 8]
+    let n = WlTextHook.decode(bytes, mut out)
+    expect_scalars(out, n, want)
+}
+
+test "x11 text utf8 corpus matches the wayland rasterizer" {
+    provide { X11TextHook, WlTextHook } {
+        // Well-formed: ASCII, 2/3-byte, and 4-byte private-use codepoints.
+        let ascii: [u8; 3] = [0x41u8, 0x42u8, 0x43u8]
+        let ascii_want: [u32; 3] = [0x41u32, 0x42u32, 0x43u32]
+        decode_x11(ascii, ascii_want)
+        decode_wl(ascii, ascii_want)
+
+        let two: [u8; 2] = [0xC3u8, 0xA9u8] // U+00E9
+        let two_want: [u32; 1] = [0xE9u32]
+        decode_x11(two, two_want)
+        decode_wl(two, two_want)
+
+        let three: [u8; 3] = [0xE2u8, 0x82u8, 0xACu8] // U+20AC
+        let three_want: [u32; 1] = [0x20ACu32]
+        decode_x11(three, three_want)
+        decode_wl(three, three_want)
+
+        let pua15: [u8; 4] = [0xF3u8, 0xB0u8, 0x80u8, 0x80u8] // U+F0000
+        let pua15_want: [u32; 1] = [0xF0000u32]
+        decode_x11(pua15, pua15_want)
+        decode_wl(pua15, pua15_want)
+
+        let pua16: [u8; 4] = [0xF4u8, 0x8Fu8, 0xBFu8, 0xBDu8] // U+10FFFD
+        let pua16_want: [u32; 1] = [0x10FFFDu32]
+        decode_x11(pua16, pua16_want)
+        decode_wl(pua16, pua16_want)
+
+        // Invalid continuation: resynchronizes on the next byte.
+        let bad_cont: [u8; 3] = [0x41u8, 0x80u8, 0x42u8]
+        let bad_cont_want: [u32; 3] = [0x41u32, 0xFFFDu32, 0x42u32]
+        decode_x11(bad_cont, bad_cont_want)
+        decode_wl(bad_cont, bad_cont_want)
+
+        // Invalid lead byte.
+        let bad_lead: [u8; 1] = [0xFFu8]
+        let bad_lead_want: [u32; 1] = [0xFFFDu32]
+        decode_x11(bad_lead, bad_lead_want)
+        decode_wl(bad_lead, bad_lead_want)
+
+        // Truncated 2/3/4-byte prefixes: one U+FFFD per consumed byte.
+        let trunc2: [u8; 1] = [0xC3u8]
+        let trunc2_want: [u32; 1] = [0xFFFDu32]
+        decode_x11(trunc2, trunc2_want)
+        decode_wl(trunc2, trunc2_want)
+
+        let trunc3: [u8; 2] = [0xE2u8, 0x82u8]
+        let trunc3_want: [u32; 2] = [0xFFFDu32, 0xFFFDu32]
+        decode_x11(trunc3, trunc3_want)
+        decode_wl(trunc3, trunc3_want)
+
+        let trunc4: [u8; 3] = [0xF0u8, 0x9Fu8, 0x98u8]
+        let trunc4_want: [u32; 3] = [0xFFFDu32, 0xFFFDu32, 0xFFFDu32]
+        decode_x11(trunc4, trunc4_want)
+        decode_wl(trunc4, trunc4_want)
+
+        // Overlong encodings (2- and 3-byte forms of ASCII).
+        let over2: [u8; 2] = [0xC0u8, 0xAFu8]
+        let over2_want: [u32; 2] = [0xFFFDu32, 0xFFFDu32]
+        decode_x11(over2, over2_want)
+        decode_wl(over2, over2_want)
+
+        let over3: [u8; 3] = [0xE0u8, 0x80u8, 0xAFu8]
+        let over3_want: [u32; 3] = [0xFFFDu32, 0xFFFDu32, 0xFFFDu32]
+        decode_x11(over3, over3_want)
+        decode_wl(over3, over3_want)
+
+        // UTF-16 surrogate and a value above U+10FFFF.
+        let surrogate: [u8; 3] = [0xEDu8, 0xA0u8, 0x80u8]
+        let surrogate_want: [u32; 3] = [0xFFFDu32, 0xFFFDu32, 0xFFFDu32]
+        decode_x11(surrogate, surrogate_want)
+        decode_wl(surrogate, surrogate_want)
+
+        let too_big: [u8; 4] = [0xF4u8, 0x90u8, 0x80u8, 0x80u8]
+        let too_big_want: [u32; 4] = [0xFFFDu32, 0xFFFDu32, 0xFFFDu32, 0xFFFDu32]
+        decode_x11(too_big, too_big_want)
+        decode_wl(too_big, too_big_want)
+
+        // Bad continuation in the middle: the following ASCII byte survives.
+        let mid: [u8; 3] = [0xE2u8, 0x28u8, 0xA1u8]
+        let mid_want: [u32; 3] = [0xFFFDu32, 0x28u32, 0xFFFDu32]
+        decode_x11(mid, mid_want)
+        decode_wl(mid, mid_want)
+    }
+}
+
+test "x11 text icon role table covers the nerd font ranges" {
+    provide { X11TextHook } {
+        assert X11TextHook.role_for_cp(0xE000u32) == 1u32
+        assert X11TextHook.role_for_cp(0xF8FFu32) == 1u32
+        assert X11TextHook.role_for_cp(0xF0000u32) == 1u32
+        assert X11TextHook.role_for_cp(0x10FFFDu32) == 1u32
+        assert X11TextHook.role_for_cp(0x23FBu32) == 1u32
+        assert X11TextHook.role_for_cp(0x23FEu32) == 1u32
+        assert X11TextHook.role_for_cp(0x2B58u32) == 1u32
+        // Non-icons: ASCII, just outside the BMP PUA, an icon-range gap and a
+        // noncharacter in plane 15's excluded tail.
+        assert X11TextHook.role_for_cp(0x41u32) == 0u32
+        assert X11TextHook.role_for_cp(0xF900u32) == 0u32
+        assert X11TextHook.role_for_cp(0x23FAu32) == 0u32
+        assert X11TextHook.role_for_cp(0xFFFFEu32) == 0u32
+    }
+}
+
+test "x11 bar list is the shared fixed-capacity list" {
+    let bars = BarList.empty()
+    assert bars.count == 0u64
+    assert !BarList.contains(bars, 1u32)
+    let big = bars
+    for i in 0u64..20u64 {
+        big = BarList.push(big, i.to_u32() + 1u32)
+    }
+    assert big.count == BAR_LIST_CAP
+    assert BarList.contains(big, 1u32)
+    assert BarList.contains(big, BAR_LIST_CAP.to_u32())
+    // The 17th push is the documented no-op.
+    assert !BarList.contains(big, BAR_LIST_CAP.to_u32() + 1u32)
+    assert !BarList.contains(big, 0u32)
+}
+
+test "x11 border state capacity warns once" {
+    let b = BorderState.empty()
+    assert !b.warned
+    assert !overflow_warns(b.warned, 0u64, BORDER_CAP)
+    for i in 0u64..520u64 {
+        b = BorderState.set(mut b, i.to_u32() + 1u32, 2i32)
+    }
+    assert b.count == BORDER_CAP
+    assert b.warned
+    // Every entry that fit is still addressable; the overflowed ones are not.
+    assert BorderState.get(b, 1u32) == Option<i32>.Some(2i32)
+    assert BorderState.get(b, BORDER_CAP.to_u32()) == Option<i32>.Some(2i32)
+    assert BorderState.get(b, BORDER_CAP.to_u32() + 1u32).is_none()
+    // Updating an existing window still works and does not grow the table.
+    b = BorderState.set(mut b, 1u32, 7i32)
+    assert b.count == BORDER_CAP
+    assert BorderState.get(b, 1u32) == Option<i32>.Some(7i32)
+    // A further overflow keeps the flag set (the caller warns only on flip).
+    let was = b.warned
+    b = BorderState.set(mut b, 600u32, 1i32)
+    assert was && b.warned
+    assert b.count == BORDER_CAP
+}
+
+test "x11 grab state capacity warns once" {
+    let g = GrabState.empty()
+    assert !g.warned
+    for i in 0u64..1030u64 {
+        g = GrabState.add_key(g, i)
+    }
+    assert g.key_count == GRAB_KEY_CAP
+    assert g.warned
+    // Buttons have their own cap and warning flag.
+    let b = GrabState.empty()
+    for i in 0u64..70u64 {
+        b = GrabState.add_button(b, i)
+    }
+    assert b.button_count == GRAB_BUTTON_CAP
+    assert b.warned
+    // The policy function: warn exactly on the first non-fitting append.
+    assert !overflow_warns(false, GRAB_BUTTON_CAP - 1u64, GRAB_BUTTON_CAP)
+    assert overflow_warns(false, GRAB_BUTTON_CAP, GRAB_BUTTON_CAP)
+    assert !overflow_warns(true, GRAB_BUTTON_CAP, GRAB_BUTTON_CAP)
+}
