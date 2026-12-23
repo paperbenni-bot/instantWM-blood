@@ -1,0 +1,382 @@
+namespace instantwm
+
+// Wayland host layer: flat Blood declarations over the C shim in
+// wayland_host.c plus the pure translations the backend layer uses.
+//
+// Design notes
+// - WlHost is *not* shareable: the C side keeps one process-global
+//   compositor/connection state (libwayland is single-threaded, like the Rust
+//   original). One nested compositor per process.
+// - The C side owns two Wayland connections: our own wl_display (server) and
+//   the parent compositor connection (client, for the host window). It exposes
+//   only scalars, byte spans and @repr(C) records.
+// - Window ids are 32-bit and assigned by the host: xdg toplevels from a
+//   counter, bars from a separate high range. 0 means root/none.
+// - The event record mirrors the X11 `WmEvent` vocabulary (same kind numbers
+//   for the shared kinds) so the backend layer can translate it into the same
+//   `BackendEvent` shape. Names are prefixed `WLEV_`/`Wmwl` because the X11
+//   declarations already occupy the unprefixed names in this namespace.
+//
+// Wire structs must match wayland_host.c field for field; change both
+// together.
+
+// ---------------------------------------------------------------------------
+// Event kinds (mirror the WM_EVENT_* enum in wayland_host.c)
+// ---------------------------------------------------------------------------
+
+pub const WLEV_NONE: u32 = 0
+pub const WLEV_BUTTON_PRESS: u32 = 1
+pub const WLEV_BUTTON_RELEASE: u32 = 2
+pub const WLEV_MOTION: u32 = 3
+pub const WLEV_KEY_PRESS: u32 = 4
+pub const WLEV_KEY_RELEASE: u32 = 5
+pub const WLEV_MAP_REQUEST: u32 = 6
+pub const WLEV_CONFIGURE_REQUEST: u32 = 7
+pub const WLEV_DESTROY_NOTIFY: u32 = 8
+pub const WLEV_UNMAP_NOTIFY: u32 = 9
+pub const WLEV_PROPERTY_NOTIFY: u32 = 10
+pub const WLEV_CLIENT_MESSAGE: u32 = 11
+pub const WLEV_FOCUS_IN: u32 = 12
+pub const WLEV_FOCUS_OUT: u32 = 13
+pub const WLEV_ENTER: u32 = 14
+pub const WLEV_LEAVE: u32 = 15
+pub const WLEV_EXPOSE: u32 = 16
+pub const WLEV_MAPPING_NOTIFY: u32 = 17
+pub const WLEV_RANDR_SCREEN_CHANGE: u32 = 18
+pub const WLEV_RANDR_NOTIFY: u32 = 19
+pub const WLEV_RAW_MOTION: u32 = 20
+
+/// Configure-request kinds carried in `WmwlEvent.mode`.
+pub const WM_CONFIGURE_FULLSCREEN: u32 = 1
+pub const WM_CONFIGURE_MAXIMIZE: u32 = 2
+pub const WM_CONFIGURE_MINIMIZE: u32 = 3
+
+/// Property ids carried in `WmwlEvent.mode` for WLEV_PROPERTY_NOTIFY.
+pub const WM_PROP_ID_TITLE: u32 = 1
+pub const WM_PROP_ID_APP_ID: u32 = 2
+pub const WM_PROP_ID_PARENT: u32 = 3
+pub const WM_PROP_ID_SIZE: u32 = 4
+
+/// Pseudo atom base for translated property events (the runtime ignores the
+/// atom and re-reads the snapshot, but callers may log it).
+pub const WL_PROP_ATOM_BASE: u32 = 0x100
+
+// ---------------------------------------------------------------------------
+// Props flags (mirror WM_PROP_* in wayland_host.c)
+// ---------------------------------------------------------------------------
+
+pub const WM_PROP_MAPPED: u32 = 1
+pub const WM_PROP_CONFIGURED: u32 = 2
+pub const WM_PROP_FULLSCREEN: u32 = 4
+pub const WM_PROP_MAXIMIZED: u32 = 8
+pub const WM_PROP_TRANSIENT: u32 = 16
+pub const WM_PROP_ACTIVATED: u32 = 32
+
+// ---------------------------------------------------------------------------
+// Wire structs (must match wayland_host.c field for field)
+// ---------------------------------------------------------------------------
+
+/// One flat host event. Field meaning depends on `kind`:
+/// - pointer (button/motion/enter/leave): x/y are output coordinates, `win`
+///   the window (or bar) under the pointer, `button`, `mods`, `serial`.
+/// - key press/release: `keysym` (xkb), `mods` (X11-style mask), `code`
+///   (evdev keycode), `serial`.
+/// - map request: `win`, x/y/w/h initial geometry.
+/// - configure request: `win`, `mode` (WM_CONFIGURE_*), `data[0]` = 1 set /
+///   0 unset.
+/// - destroy/unmap/expose: `win`; unmap `mode` = 1 when WM-initiated.
+/// - property notify: `win`, `mode` = WM_PROP_ID_*.
+/// - RandR notify: w/h = new output size.
+@repr(C)
+pub struct WmwlEvent {
+    pub kind: u32,
+    pub win: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub keysym: u32,
+    pub code: u32,
+    pub button: u32,
+    pub mods: u32,
+    pub mode: u32,
+    pub serial: u64,
+    pub data: [i64; 4],
+}
+
+pub fn WmwlEvent.zero() -> WmwlEvent {
+    WmwlEvent {
+        kind: 0u32, win: 0u32, x: 0i32, y: 0i32, w: 0i32, h: 0i32,
+        keysym: 0u32, code: 0u32, button: 0u32, mods: 0u32, mode: 0u32,
+        serial: 0u64, data: [0i64; 4],
+    }
+}
+
+/// Human name for an event kind (debugging / logs).
+pub fn wmwl_event_kind_name(kind: u32) -> str {
+    match kind {
+        WLEV_BUTTON_PRESS => "button-press",
+        WLEV_BUTTON_RELEASE => "button-release",
+        WLEV_MOTION => "motion",
+        WLEV_KEY_PRESS => "key-press",
+        WLEV_KEY_RELEASE => "key-release",
+        WLEV_MAP_REQUEST => "map-request",
+        WLEV_CONFIGURE_REQUEST => "configure-request",
+        WLEV_DESTROY_NOTIFY => "destroy-notify",
+        WLEV_UNMAP_NOTIFY => "unmap-notify",
+        WLEV_PROPERTY_NOTIFY => "property-notify",
+        WLEV_CLIENT_MESSAGE => "client-message",
+        WLEV_FOCUS_IN => "focus-in",
+        WLEV_FOCUS_OUT => "focus-out",
+        WLEV_ENTER => "enter",
+        WLEV_LEAVE => "leave",
+        WLEV_EXPOSE => "expose",
+        WLEV_MAPPING_NOTIFY => "mapping-notify",
+        WLEV_RANDR_SCREEN_CHANGE => "randr-screen-change",
+        WLEV_RANDR_NOTIFY => "randr-notify",
+        WLEV_RAW_MOTION => "raw-motion",
+        _ => "none",
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct WmwlScreen {
+    pub width: i32,
+    pub height: i32,
+}
+
+@repr(C) @derive(Copy)
+pub struct WmwlPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Backend-supplied window snapshot. All strings are NUL-padded fixed fields.
+@repr(C) @derive(Copy)
+pub struct WmwlProps {
+    pub win: u32,
+    pub parent: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub min_w: i32,
+    pub min_h: i32,
+    pub max_w: i32,
+    pub max_h: i32,
+    pub flags: u32,
+    pub pid: u32,
+    pub title: [u8; 256],
+    pub app_id: [u8; 128],
+}
+
+pub fn WmwlProps.zero() -> WmwlProps {
+    WmwlProps {
+        win: 0u32, parent: 0u32, x: 0i32, y: 0i32, w: 0i32, h: 0i32,
+        min_w: 0i32, min_h: 0i32, max_w: 0i32, max_h: 0i32,
+        flags: 0u32, pid: 0u32,
+        title: [0u8; 256], app_id: [0u8; 128],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bar windows created by this layer
+// ---------------------------------------------------------------------------
+
+/// Bar ids created by the backend (fixed capacity: a handful per monitor).
+@derive(Copy)
+pub struct WlBarList {
+    pub wins: [u32; 16],
+    pub count: u64,
+}
+
+pub fn WlBarList.empty() -> WlBarList { WlBarList { wins: [0u32; 16], count: 0u64 } }
+
+pub fn WlBarList.contains(bars: WlBarList, win: u32) -> bool {
+    let i: u64 = 0
+    while i < bars.count && i < 16u64 {
+        if bars.wins[i] == win { return true }
+        i += 1
+    }
+    false
+}
+
+/// Copy `bars` with `win` appended (no-op at capacity).
+pub fn WlBarList.push(bars: WlBarList, win: u32) -> WlBarList {
+    let out = bars
+    if out.count < 16u64 {
+        out.wins[out.count] = win
+        out.count += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure conversions (unit-testable without the host)
+// ---------------------------------------------------------------------------
+
+/// Decode a NUL-padded byte field into text (up to the first NUL).
+pub fn cstr_at(raw: [u8]) -> str {
+    let n = raw.len()
+    let end: u64 = 0
+    while end < n && raw[end] != 0u8 { end += 1 }
+    if end == 0u64 { return "" }
+    std.text.from_utf8_lossy(raw[0..end])
+}
+
+/// Pack a bar paint color as 0xAARRGGBB for the host drawing entry points.
+pub fn wl_paint_argb(c: PaintColor) -> u32 {
+    (c.a.to_u32() << 24) | (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
+}
+
+/// Where a pointer event happened: tracked bar windows first, then a client
+/// window, else the desktop root.
+pub fn wmwl_button_target(win: u32, bars: WlBarList) -> ButtonTarget {
+    if WlBarList.contains(bars, win) { return ButtonTarget.Bar(win) }
+    if win != 0u32 { return ButtonTarget.Client(win) }
+    ButtonTarget.Root
+}
+
+/// Pseudo atom id for a property notification.
+pub fn wmwl_prop_atom(prop: u32) -> u32 { WL_PROP_ATOM_BASE + prop }
+
+/// xdg configure requests become the EWMH client messages the runtime
+/// already understands. Minimize has no NetWmState slot yet (TODO).
+pub fn wmwl_configure_request(ev: WmwlEvent) -> Option<BackendEvent> {
+    let action = ev.data[0].to_u32()
+    if ev.mode == WM_CONFIGURE_FULLSCREEN {
+        return Option<BackendEvent>.Some(BackendEvent.ClientMessage {
+            win: ev.win,
+            kind: ClientMsgKind.NetWmState { action, first: 4u32, second: 0u32 },
+        })
+    }
+    if ev.mode == WM_CONFIGURE_MAXIMIZE {
+        return Option<BackendEvent>.Some(BackendEvent.ClientMessage {
+            win: ev.win,
+            kind: ClientMsgKind.NetWmState { action, first: 2u32, second: 3u32 },
+        })
+    }
+    Option<BackendEvent>.None
+}
+
+/// Translate one flat host event into the backend-neutral vocabulary.
+/// Events the Backend service cannot represent are dropped.
+pub fn wmwl_event_to_backend(ev: WmwlEvent, bars: WlBarList) -> Option<BackendEvent> {
+    match ev.kind {
+        WLEV_KEY_PRESS => Option<BackendEvent>.Some(BackendEvent.KeyPress {
+            keysym: ev.keysym, mods: ev.mods.to_u16(), code: ev.code.to_u8(),
+        }),
+        WLEV_KEY_RELEASE => Option<BackendEvent>.Some(BackendEvent.KeyRelease { code: ev.code.to_u8() }),
+        WLEV_BUTTON_PRESS => Option<BackendEvent>.Some(BackendEvent.ButtonPress {
+            target: wmwl_button_target(ev.win, bars),
+            button: ev.button.to_u8(), x: ev.x, y: ev.y, mods: ev.mods.to_u16(),
+        }),
+        WLEV_BUTTON_RELEASE => Option<BackendEvent>.Some(BackendEvent.ButtonRelease {
+            target: wmwl_button_target(ev.win, bars),
+            button: ev.button.to_u8(), x: ev.x, y: ev.y,
+        }),
+        WLEV_MOTION => Option<BackendEvent>.Some(BackendEvent.Motion { x: ev.x, y: ev.y }),
+        WLEV_ENTER => Option<BackendEvent>.Some(BackendEvent.Enter { win: ev.win }),
+        WLEV_LEAVE => Option<BackendEvent>.Some(BackendEvent.Leave { win: ev.win }),
+        WLEV_MAP_REQUEST => Option<BackendEvent>.Some(BackendEvent.MapRequest { win: ev.win }),
+        WLEV_CONFIGURE_REQUEST => wmwl_configure_request(ev),
+        WLEV_DESTROY_NOTIFY => Option<BackendEvent>.Some(BackendEvent.Destroy { win: ev.win }),
+        WLEV_UNMAP_NOTIFY => Option<BackendEvent>.Some(BackendEvent.Unmap {
+            win: ev.win, synthetic: ev.mode != 0u32,
+        }),
+        WLEV_PROPERTY_NOTIFY => Option<BackendEvent>.Some(BackendEvent.Property {
+            win: ev.win, atom: wmwl_prop_atom(ev.mode),
+        }),
+        WLEV_RANDR_NOTIFY => Option<BackendEvent>.Some(BackendEvent.RandrChanged),
+        WLEV_EXPOSE => Option<BackendEvent>.Some(BackendEvent.Expose { win: ev.win }),
+        WLEV_MAPPING_NOTIFY => Option<BackendEvent>.Some(BackendEvent.MappingNotify),
+        WLEV_RAW_MOTION => Option<BackendEvent>.Some(BackendEvent.RawMotion),
+        _ => Option<BackendEvent>.None,
+    }
+}
+
+/// Window metadata from the host snapshot. Wayland has no WM hints: app_id
+/// stands in for both WM_CLASS parts, a parent means transient/dialog, and
+/// min/max sizes become size hints. PID and desktop hints stay empty.
+pub fn wmwl_props_to_window_props(raw: WmwlProps) -> WindowProps {
+    let p = WindowProps.new(raw.win)
+    p.title = cstr_at(raw.title)
+    p.class_name = cstr_at(raw.app_id)
+    p.instance = cstr_at(raw.app_id)
+    if raw.parent != 0u32 { p.transient_for = Option<u32>.Some(raw.parent) }
+    p.geo = Rect { x: raw.x, y: raw.y, w: raw.w, h: raw.h }
+    p.dialog_type = raw.flags & WM_PROP_TRANSIENT != 0u32
+    p.wm_state_iconic = false
+    p.override_redirect = false
+    if raw.min_w > 0i32 || raw.min_h > 0i32 || raw.max_w > 0i32 || raw.max_h > 0i32 {
+        p.size_hints = SizeHints {
+            base_width: 0i32, base_height: 0i32, width_inc: 0i32, height_inc: 0i32,
+            max_width: raw.max_w, max_height: raw.max_h,
+            min_width: raw.min_w, min_height: raw.min_h,
+        }
+        p.size_hints_valid = true
+    }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// The extern service
+// ---------------------------------------------------------------------------
+
+pub extern service WlHost {
+    // Lifecycle. open returns 0 when no parent compositor is reachable;
+    // open_headless always works and is what tests use.
+    fn open(name: [u8]) -> u64 = "wmwl_open"
+    fn open_headless(name: [u8], width: i32, height: i32) -> u64 = "wmwl_open_headless"
+    fn close(handle: u64) = "wmwl_close"
+    fn fd(handle: u64) -> i32 = "wmwl_fd"
+    fn flush(handle: u64) -> i32 = "wmwl_flush"
+    /// The name of our display socket (empty when none could be created).
+    fn socket_name(handle: u64, mut out: [u8]) -> i32 = "wmwl_socket_name"
+    fn screen(handle: u64, mut out: WmwlScreen) -> i32 = "wmwl_screen"
+
+    // Event pump: dispatch both connections, render if dirty, then pop one
+    // queued event. Returns 1 when `ev` was filled, 0 when the queue is empty.
+    fn poll_event(handle: u64, mut ev: WmwlEvent) -> i32 = "wmwl_poll_event"
+
+    // Window management (win = id from a MapRequest or a bar).
+    fn configure(handle: u64, win: u32, x: i32, y: i32, w: i32, h: i32) -> i32 = "wmwl_configure"
+    fn map(handle: u64, win: u32) -> i32 = "wmwl_map"
+    fn unmap(handle: u64, win: u32) -> i32 = "wmwl_unmap"
+    fn raise(handle: u64, win: u32) -> i32 = "wmwl_raise"
+    fn focus(handle: u64, win: u32) -> i32 = "wmwl_focus"
+    fn kill(handle: u64, win: u32) -> i32 = "wmwl_kill"
+    fn close_win(handle: u64, win: u32) -> i32 = "wmwl_close_win"
+    fn set_fullscreen(handle: u64, win: u32, on: i32) -> i32 = "wmwl_set_fullscreen"
+    fn set_maximized(handle: u64, win: u32, vert: i32, horz: i32) -> i32 = "wmwl_set_maximized"
+    fn set_border(handle: u64, win: u32, width: i32, argb: u32) -> i32 = "wmwl_set_border"
+    fn read_props(handle: u64, win: u32, mut out: WmwlProps) -> i32 = "wmwl_read_props"
+
+    // Outputs (one nested output covering the host window).
+    fn outputs(handle: u64, mut out: [WmOutput]) -> u32 = "wmwl_outputs"
+
+    // Pointer.
+    fn pointer_location(handle: u64, mut out: WmwlPoint) -> i32 = "wmwl_pointer_location"
+    fn numlock_mask(handle: u64) -> u32 = "wmwl_numlock_mask"
+    /// Unsupported: Wayland cannot warp the host pointer. Returns 0.
+    fn warp_pointer(handle: u64, x: i32, y: i32) -> i32 = "wmwl_warp_pointer"
+    fn set_cursor(handle: u64, shape: u32) -> i32 = "wmwl_set_cursor"
+
+    // Compositor-drawn bar overlay (ARGB buffer above all windows).
+    fn create_bar(handle: u64, x: i32, y: i32, w: i32, h: i32) -> u32 = "wmwl_create_bar"
+    fn draw_begin(handle: u64, bar: u32, w: i32, h: i32) -> i32 = "wmwl_draw_begin"
+    fn draw_rect(handle: u64, x: i32, y: i32, w: i32, h: i32, argb: u32) -> i32 = "wmwl_draw_rect"
+    fn draw_text(handle: u64, x: i32, baseline: i32, text: [u8], argb: u32, role: u32, clip_w: i32) -> i32 = "wmwl_draw_text"
+    fn draw_image(handle: u64, rgba: [u8], x: i32, y: i32, w: i32, h: i32) -> i32 = "wmwl_draw_image"
+    fn draw_present(handle: u64, bar: u32) -> i32 = "wmwl_draw_present"
+    fn fonts_load(handle: u64, text_family: [u8], text_size_x10: i32, icon_family: [u8], icon_size_x10: i32) -> i32 = "wmwl_fonts_load"
+    fn text_width(handle: u64, text: [u8], role: u32) -> i32 = "wmwl_text_width"
+    fn font_height(handle: u64, role: u32) -> i32 = "wmwl_font_height"
+    fn font_ascent(handle: u64, role: u32) -> i32 = "wmwl_font_ascent"
+
+    // Test hooks: drive input and a client roundtrip without a parent
+    // compositor (headless mode).
+    fn selftest(handle: u64) -> i32 = "wmwl_selftest"
+    fn inject_key(handle: u64, keycode: u32, pressed: i32) -> i32 = "wmwl_test_inject_key"
+    fn inject_pointer(handle: u64, x: i32, y: i32, button: u32, pressed: i32) -> i32 = "wmwl_test_inject_pointer"
+}
