@@ -1,0 +1,108 @@
+namespace instantwm
+
+// Tests for the scratchpad snapshot/monitor restore and the deferred edge
+// slide-out in floating.blood.
+
+fn ft_state() -> CoreState {
+    let cfg = EffectiveConfig.defaults(.None, .None)
+    let model = Model.new()
+    let tags1 = tag_template(cfg.tags.clone())
+    let tags2 = tag_template(cfg.tags.clone())
+    model.monitors.push(Monitor.new(1, 0, "DP-1", Rect { x: 0, y: 0, w: 800, h: 600 }, move tags1))
+    model.monitors.push(Monitor.new(2, 1, "HDMI-1", Rect { x: 800, y: 0, w: 800, h: 600 }, move tags2))
+    model.selected_mon = 1
+    model.next_mon_id = 3
+    CoreState.new(move model, move cfg)
+}
+
+const FT_CONTENT: Rect = Rect { x: 0, y: 0, w: 800, h: 600 }
+
+test "scratchpad snapshot keeps the source monitor" {
+    let s = ft_state()
+    let c = Client.new(7)
+    c.tags = tag_raw(tag_single(2))
+    c.geo = Rect { x: 10, y: 10, w: 100, h: 80 }
+    assert s.model.add_client(1, c)
+    let _ = promote_to_scratchpad(mut s.model, 7, "sp", .None, FT_CONTENT)
+    let sp = match CoreState.client(s, 7) { .Some(x) => x.scratchpad, .None => Option<ScratchpadData>.None }
+    match sp {
+        .Some(data) => {
+            assert data.restore.monitor_id == 1
+            assert data.restore.tags == tag_single(2)
+        }
+        .None => assert false,
+    }
+}
+
+test "scratchpad restore returns to the original monitor with its tags" {
+    let s = ft_state()
+    let c = Client.new(7)
+    c.tags = tag_raw(tag_single(2))
+    c.geo = Rect { x: 10, y: 10, w: 100, h: 80 }
+    assert s.model.add_client(1, c)
+    let _ = promote_to_scratchpad(mut s.model, 7, "sp", .None, FT_CONTENT)
+    // the pad is shown on the other monitor when restored
+    let _ = Model.move_client_to_monitor(mut s.model, 7, 2)
+    assert Model.monitor_of_client(s.model, 7) == .Some(2)
+    let fx = restore_scratchpad_to_tags(mut s.model, 7, .None, tag_single(1), 9)
+    assert !fx.is_empty()
+    assert Model.monitor_of_client(s.model, 7) == .Some(1)
+    let restored = CoreState.client(s, 7) ?? Client.new(0)
+    assert !Client.is_scratchpad(restored)
+    assert restored.tags == tag_single(2)
+}
+
+test "edge scratchpad hide is pending until finished" {
+    let s = ft_state()
+    let c = Client.new(8)
+    c.tags = tag_raw(tag_single(1))
+    assert s.model.add_client(1, c)
+    let _ = promote_to_scratchpad(mut s.model, 8, "edge", .Some(.Top), FT_CONTENT)
+    let hid = hide_scratchpad_pending(mut s, 8)
+    assert hid.len() == 1
+    match hid[0].clone() {
+        .Configure { win, rect } => {
+            assert win == 8
+            // slid above the content rect with the shown pad's size
+            assert rect.y < 0
+            assert rect.w > 0
+            assert rect.h > 0
+        }
+        _ => assert false,
+    }
+    assert CoreState.has_pending_scratchpad_hide(s.clone(), 8)
+    // logically still shown: the concealment is deferred
+    assert Client.is_scratchpad_visible(CoreState.client(s, 8) ?? Client.new(0))
+    // the backend reports the animation done
+    let done = finish_scratchpad_hides(mut s, [8])
+    assert done.len() == 1
+    assert !CoreState.has_pending_scratchpad_hide(s.clone(), 8)
+    assert !Client.is_scratchpad_visible(CoreState.client(s, 8) ?? Client.new(0))
+    // a second finish is a no-op
+    assert finish_scratchpad_hides(mut s, [8]).is_empty()
+}
+
+test "regular scratchpad hide is immediate and edge show reverses pending" {
+    let s = ft_state()
+    let c = Client.new(9)
+    c.tags = tag_raw(tag_single(1))
+    assert s.model.add_client(1, c)
+    let _ = promote_to_scratchpad(mut s.model, 9, "plain", .None, FT_CONTENT)
+    let hid = hide_scratchpad_pending(mut s, 9)
+    assert hid.len() == 1
+    assert !CoreState.has_pending_scratchpad_hide(s.clone(), 9)
+    assert !Client.is_scratchpad_visible(CoreState.client(s, 9) ?? Client.new(0))
+
+    let c2 = Client.new(10)
+    c2.tags = tag_raw(tag_single(1))
+    assert s.model.add_client(1, c2)
+    let _ = promote_to_scratchpad(mut s.model, 10, "edge2", .Some(.Left), FT_CONTENT)
+    let _ = hide_scratchpad_pending(mut s, 10)
+    assert CoreState.has_pending_scratchpad_hide(s.clone(), 10)
+    let shown = show_scratchpad_reversing(mut s, 10, FT_CONTENT)
+    assert !shown.is_empty()
+    assert !CoreState.has_pending_scratchpad_hide(s.clone(), 10)
+    // the deferred hide never conceals it afterwards
+    assert finish_scratchpad_hides(mut s, [10]).is_empty()
+    assert Client.is_scratchpad_visible(CoreState.client(s, 10) ?? Client.new(0))
+}

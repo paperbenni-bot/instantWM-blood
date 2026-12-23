@@ -50,6 +50,19 @@ fn mon_rect_of(m: Model, win: u32) -> Rect {
     }
 }
 
+fn visible_content_of(m: Model, win: u32) -> Rect {
+    match Model.monitor_of_client(m, win) {
+        .Some(id) => match Model.monitor_index(m, id) {
+            .Some(mi) => match m.monitors.get_cloned(mi) {
+                .Some(mon) => Monitor.visible_content_rect(mon),
+                .None => Rect { x: 0, y: 0, w: 1920, h: 1080 },
+            },
+            .None => Rect { x: 0, y: 0, w: 1920, h: 1080 },
+        },
+        .None => Rect { x: 0, y: 0, w: 1920, h: 1080 },
+    }
+}
+
 /// Set placement explicit (user/IPC path): exits true-fullscreen first,
 /// leaves a client-maximized presentation, preserves FakeActive.
 pub fn set_placement(mut m: Model, win: u32, floating: bool) -> Vec<Effect> {
@@ -327,9 +340,10 @@ pub fn scratchpad_name_valid(name: str) -> bool {
     true
 }
 
-pub fn scratchpad_snapshot_of(c: Client) -> ScratchpadSnapshot {
+pub fn scratchpad_snapshot_of(c: Client, monitor_id: u64) -> ScratchpadSnapshot {
     ScratchpadSnapshot {
         tags: c.tags & 2097151u32,
+        monitor_id,
         mode: c.mode,
         is_sticky: c.is_sticky,
         is_locked: c.is_locked,
@@ -415,7 +429,10 @@ pub fn promote_to_scratchpad(
     if m.scratchpad_find(name.clone()).is_some() { return [] }
     let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
     if Client.is_scratchpad(c) { return [] }
-    let snap = scratchpad_snapshot_of(c)
+    // Remember where the client came from: restoring a scratchpad returns it
+    // to its original monitor, not to whichever one is selected then.
+    let source_mon = match Model.monitor_of_client(m, win) { .Some(id) => id, .None => 0u64 }
+    let snap = scratchpad_snapshot_of(c, source_mon)
     let is_edge = direction.is_some()
     c.scratchpad = .Some(ScratchpadData {
         name: name.clone(),
@@ -476,6 +493,61 @@ pub fn hide_scratchpad(mut m: Model, win: u32) -> Vec<Effect> {
     [.UnmapWin(win)]
 }
 
+/// Hide a scratchpad with the deferred edge slide-out. Edge-anchored pads
+/// first slide offscreen and only conceal once the backend reports the
+/// animation done through `finish_scratchpad_hides`; everything else (and a
+/// pad already hidden) hides immediately.
+pub fn hide_scratchpad_pending(mut s: CoreState, win: u32) -> Vec<Effect> {
+    let c = match get_client(s.model.clone(), win) { .Some(c) => c, .None => return [] }
+    if !Client.is_scratchpad(c) { return [] }
+    let dir = match c.scratchpad.clone() {
+        .Some(sp) => sp.direction,
+        .None => Option<EdgeDirection>.None,
+    }
+    match dir {
+        .None => hide_scratchpad(mut s.model, win),
+        .Some(d) => {
+            if !Client.is_scratchpad_visible(c) { return [] }
+            if CoreState.has_pending_scratchpad_hide(s.clone(), win) { return [] }
+            let content = visible_content_of(s.model.clone(), win)
+            let shown = edge_shown_rect(content, d.clone(), c.border_width)
+            let hidden = edge_hidden_rect(shown, content, d)
+            Client.update_geometry(mut c, hidden)
+            put_client(mut s.model, win, c)
+            CoreState.queue_pending_scratchpad_hide(mut s, win)
+            [.Configure { win, rect: hidden }]
+        }
+    }
+}
+
+/// Reverse a pending slide-out (toggle while the hide animation plays):
+/// cancel the deferred conceal, then show the pad again.
+pub fn show_scratchpad_reversing(mut s: CoreState, win: u32, content: Rect) -> Vec<Effect> {
+    CoreState.cancel_pending_scratchpad_hide(mut s, win)
+    show_scratchpad(mut s.model, win, content)
+}
+
+/// Complete deferred edge-scratchpad hides whose slide-out animation has
+/// finished (the backend calls this with the windows whose transition ended).
+/// A window restored, removed or already hidden meanwhile is skipped; the
+/// pending record is always consumed.
+pub fn finish_scratchpad_hides(mut s: CoreState, wins: Vec<u32>) -> Vec<Effect> {
+    let fx: Vec<Effect> = []
+    for win in wins.view_of() {
+        if !CoreState.has_pending_scratchpad_hide(s.clone(), win.clone()) { continue }
+        CoreState.cancel_pending_scratchpad_hide(mut s, win.clone())
+        match get_client(s.model.clone(), win.clone()) {
+            .Some(c) => {
+                if Client.is_scratchpad_visible(c) {
+                    for e in hide_scratchpad(mut s.model, win.clone()).view_of() { fx.push(e.clone()) }
+                }
+            }
+            .None => {}
+        }
+    }
+    fx
+}
+
 pub fn toggle_scratchpad_visible(mut m: Model, win: u32, content: Rect) -> (Vec<Effect>, bool) {
     match get_client(m.clone(), win) {
         .Some(c) => {
@@ -497,6 +569,7 @@ pub fn restore_scratchpad_to_tags(
     let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
     let sp = match c.scratchpad.clone() { .Some(s) => s.clone(), .None => return [] }
     let was_hidden = !Client.is_scratchpad_visible(c)
+    let original_mon = sp.restore.monitor_id
     c = apply_snapshot(move c, sp.restore.clone())
     c.scratchpad = .None
     match explicit_tags {
@@ -512,6 +585,12 @@ pub fn restore_scratchpad_to_tags(
     }
     c.is_hidden = false
     put_client(mut m, win, c)
+    // Return to the pre-scratchpad monitor when it still exists. The tags
+    // restored above are kept (reassign never retags, unlike
+    // move_client_to_monitor).
+    if original_mon != 0u64 {
+        let _ = Model.reassign_client_monitor(mut m, win, original_mon)
+    }
     let effects: Vec<Effect> = []
     if was_hidden { effects.push(.MapWin(win)) }
     effects.push(.Configure { win, rect: c.geo })

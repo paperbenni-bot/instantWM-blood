@@ -236,7 +236,7 @@ pub fn ipc_poll(mut srv: IpcServer, mut s: CoreState, now_ns: u64) -> Vec<Respon
             }
             .Complete => {
                 let text = std.text.from_utf8_lossy(p.buffer.view_of())
-                let resp = process_request(mut srv, mut s, text)
+                let resp = process_request(mut srv, mut s, text, now_ns)
                 send_response(p.fd, resp.clone())
                 IpcPending.close(move p)
                 responses.push(resp)
@@ -246,7 +246,7 @@ pub fn ipc_poll(mut srv: IpcServer, mut s: CoreState, now_ns: u64) -> Vec<Respon
     responses
 }
 
-fn process_request(mut srv: IpcServer, mut s: CoreState, text: str) -> Response needs { std.sys.Host } {
+fn process_request(mut srv: IpcServer, mut s: CoreState, text: str, now_ns: u64) -> Response needs { std.sys.Host } {
     if text.trim().is_empty() { return Response.err("empty request") }
     let req = match decode_request(text) {
         .Ok(r) => r,
@@ -264,7 +264,7 @@ fn process_request(mut srv: IpcServer, mut s: CoreState, text: str) -> Response 
         }
         other => {
             let is_reload = match other.clone() { .Reload => true, _ => false }
-            let (resp, fx) = route_command_with(mut s, other, srv.backend_name.clone())
+            let (resp, fx) = route_command_at(mut s, other, srv.backend_name.clone(), now_ns / 1000000u64)
             for e in fx.view_of() { srv.pending_effects.push(e.clone()) }
             if is_reload && resp == Response.Ok { srv.pending_config_changed = true }
             resp
@@ -273,17 +273,15 @@ fn process_request(mut srv: IpcServer, mut s: CoreState, text: str) -> Response 
 }
 
 /// Reload the config from disk into the live state (Rust reload_config).
+/// Goes through the include-aware loader, so `includes` files are honoured
+/// like at startup.
 pub fn ipc_reload(mut s: CoreState) -> Response needs { std.sys.Fs, std.sys.Env } {
     let path = config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
-    let text = match path {
-        .Some(p) => try { std.sys.Fs.read_text(p)? } catch {
-            std.sys.IoError { .. } => "",
-            std.Malformed { .. } => "",
-        },
-        .None => "",
-    }
-    let loaded = parse_config(
-        text,
+    let root = match path { .Some(p) => p, .None => "" }
+    let home = match std.sys.Env.var("HOME") { .Some(h) => h, .None => "" }
+    let loaded = load_config_at(
+        root,
+        home,
         std.sys.Env.var("XKB_DEFAULT_LAYOUT"),
         std.sys.Env.var("XKB_DEFAULT_VARIANT"),
     )
@@ -300,6 +298,11 @@ pub fn ipc_reload(mut s: CoreState) -> Response needs { std.sys.Fs, std.sys.Env 
 // ---------------------------------------------------------------------------
 
 const PERSIST_FILE_SUFFIX: str = "/config.toml"
+
+/// Edit value marking a key removal instead of an assignment (Rust persist
+/// `Option<Value>` None). A NUL can never be part of a TOML literal produced by
+/// `persist_value_literal`, so it cannot collide with a real value.
+pub const PERSIST_UNSET: str = "\u{0}unset"
 
 fn persist_config_file() -> Result<str, str> needs { std.sys.Env } {
     match config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME")) {
@@ -327,6 +330,41 @@ pub fn persist_value_literal(value: str) -> str {
     if is_number { value.clone() } else { toml_string(value.clone()) }
 }
 
+/// Apply persist edits to a TOML document. `PERSIST_UNSET` removes the key
+/// (and an emptied table), every other value is assigned verbatim.
+pub fn apply_persist_edits(text: str, edits: Vec<(str, str)>) -> Result<str, str> {
+    let out = text.clone()
+    for (path, value) in edits.view_of() {
+        out = if value == PERSIST_UNSET {
+            try { toml.delete_path(out, path.clone())? } catch {
+                _ => return Result.Err("invalid TOML edit for '${path}'"),
+            }
+        } else {
+            try { toml.set_value(out, path.clone(), value.clone())? } catch {
+                _ => return Result.Err("invalid TOML edit for '${path}'"),
+            }
+        }
+    }
+    Result.Ok(out)
+}
+
+/// Read-modify-write with the concurrent-change guard: the file must still
+/// hold `old_text`, then `updated` is written atomically. The removal-aware
+/// sibling of desktop.blood's `persist_checked` (which only sets values).
+fn persist_write_checked(path: str, old_text: str, move updated: str) -> Result<str, str> needs { std.sys.Fs } {
+    let current = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => return Result.Err("cannot read configuration: ${path}"),
+        std.Malformed { .. } => return Result.Err("configuration is not UTF-8: ${path}"),
+    }
+    if current != old_text {
+        return Result.Err("configuration changed during edit, retry")
+    }
+    try { write_atomic(path.clone(), updated.clone())? } catch {
+        std.sys.IoError { .. } => return Result.Err("cannot write configuration: ${path}"),
+    }
+    Result.Ok(updated)
+}
+
 /// Apply TOML edits to the user's config file: patch, validate by parsing,
 /// then write atomically (with desktop.blood's concurrent-change guard).
 pub fn persist_edits(edits: Vec<(str, str)>) -> Response needs { std.sys.Fs, std.sys.Env } {
@@ -344,7 +382,7 @@ pub fn persist_edits(edits: Vec<(str, str)>) -> Response needs { std.sys.Fs, std
     } else {
         ""
     }
-    let updated = match persist_config_edit(current.clone(), edits.clone()) {
+    let updated = match apply_persist_edits(current.clone(), edits.clone()) {
         .Ok(t) => t,
         .Err(e) => return Response.err(e),
     }
@@ -360,7 +398,7 @@ pub fn persist_edits(edits: Vec<(str, str)>) -> Response needs { std.sys.Fs, std
         let written = try { write_atomic(path.clone(), updated)?; true } catch { std.sys.IoError { .. } => false }
         return if written { Response.ok() } else { Response.err("cannot write configuration: ${path}") }
     }
-    match persist_checked(path, current, edits) {
+    match persist_write_checked(path, current, move updated) {
         .Ok(_) => Response.ok(),
         .Err(e) => Response.err(e),
     }
@@ -390,7 +428,7 @@ pub fn persist_config_edits(cc: ConfigCommand, current: EffectiveConfig) -> Resu
             .Some(cur) => Result.Ok([(key.clone(), persist_value_literal(toggle_config_value(cur)))]),
             .None => Result.Err("unknown config key: ${key}"),
         },
-        .Unset { key } => Result.Err("unsupported persist edit: unset ${key}"),
+        .Unset { key } => Result.Ok([(key.clone(), PERSIST_UNSET.clone())]),
         .Get { .. } => Result.Err("read-only: use config get"),
         .List { .. } => Result.Err("read-only: use config list"),
     }
@@ -606,10 +644,156 @@ fn ipc_step_monitor(mut s: CoreState, dir: MonitorDirection, count: u32) -> Vec<
     let times = if count == 0u32 { 1u32 } else { count }
     let i: u32 = 0
     while i < times {
-        for e in select_monitor(mut s, dir.clone()).view_of() { fx.push(e.clone()) }
+        match Model.id_in_direction(s.model, s.model.selected_mon, dir.clone()) {
+            .Some(target) => {
+                if target != s.model.selected_mon {
+                    for e in ipc_select_monitor_id(mut s, target).view_of() { fx.push(e.clone()) }
+                }
+            }
+            .None => break,
+        }
         i += 1
     }
     fx
+}
+
+// ---------------------------------------------------------------------------
+// Pending one-shot rules (Rust ipc/pending_tmp_rule.rs)
+// ---------------------------------------------------------------------------
+
+pub const MAX_PENDING_TMP_RULE_TIMEOUT_MS: u64 = 86400000u64
+
+fn pending_tmp_info(p: PendingTmpRule, now_ms: u64) -> PendingTmpRuleInfo {
+    PendingTmpRuleInfo {
+        id: p.id,
+        class: p.rule.class_name.clone(),
+        instance: p.rule.instance.clone(),
+        title: p.rule.title.clone(),
+        is_floating: match p.rule.float {
+            .Some(.Tiled) => Option<bool>.Some(false),
+            .Some(_) => Option<bool>.Some(true),
+            .None => Option<bool>.None,
+        },
+        tag: match tag_number_of_single(p.rule.tags) {
+            0u32 => Option<u32>.None,
+            n => Option<u32>.Some(n),
+        },
+        on_monitor: match p.rule.monitor.clone() {
+            .Any => Option<str>.None,
+            selector => Option<str>.Some(MonitorSelector.serialize(selector)),
+        },
+        // Rust RuleGeometry's Display: "x,y,width,height".
+        geometry: match p.rule.geometry {
+            .Some(g) => Option<str>.Some("${g.x},${g.y},${g.w},${g.h}"),
+            .None => Option<str>.None,
+        },
+        borderless: p.rule.borderless,
+        ms_remaining: if p.deadline_ms > now_ms { p.deadline_ms - now_ms } else { 0u64 },
+    }
+}
+
+/// Add/List/Cancel for runtime one-shot window rules. Validation matches the
+/// Rust handler: timeout > 0 and <= 24h, at least one matcher or effect, a
+/// positive geometry size that does not conflict with `is_floating = false`,
+/// a 1-based tag inside the runtime tag count, and a monitor selector that
+/// resolves. Expired entries are pruned lazily by List, Cancel and the
+/// manage-time take.
+fn ipc_pending_tmp_rule(mut s: CoreState, cmd: PendingTmpRuleCommand, now_ms: u64) -> Response {
+    match cmd {
+        .Add { class, instance, title, is_floating, tag, on_monitor, geometry, borderless, timeout_ms } => {
+            if timeout_ms == 0u64 {
+                return Response.err("timeout-ms must be greater than zero")
+            }
+            if timeout_ms > MAX_PENDING_TMP_RULE_TIMEOUT_MS {
+                return Response.err("timeout-ms must be <= ${MAX_PENDING_TMP_RULE_TIMEOUT_MS} (24h)")
+            }
+            let rule = Rule.new()
+            rule.class_name = class.clone()
+            rule.instance = instance.clone()
+            rule.title = title.clone()
+            rule.float = match is_floating {
+                .Some(f) => if f { Option<RuleFloat>.Some(.Float) } else { Option<RuleFloat>.Some(.Tiled) },
+                .None => Option<RuleFloat>.None,
+            }
+            rule.monitor = match on_monitor {
+                .Some(text) => MonitorSelector.parse(text.clone()) ?? MonitorSelector.Any,
+                .None => MonitorSelector.Any,
+            }
+            // A rule with no matcher and no effect would match every window
+            // and change nothing while still suppressing the config-rule pass.
+            let has_matcher = class.is_some() || instance.is_some() || title.is_some()
+            let has_effect = is_floating.is_some() || tag.is_some()
+                || rule.monitor != MonitorSelector.Any
+                || geometry.is_some() || borderless
+            if !has_matcher && !has_effect {
+                return Response.err(
+                    "pending-tmp-rule needs at least one matcher (class/instance/title) or effect (floating/tag/on-monitor/geometry/borderless)",
+                )
+            }
+            match geometry {
+                .Some(g) => {
+                    if g.width <= 0i32 || g.height <= 0i32 {
+                        return Response.err("geometry must have positive width and height")
+                    }
+                    if is_floating == Option<bool>.Some(false) {
+                        return Response.err("geometry implies floating mode; drop --tile or the geometry")
+                    }
+                    rule.geometry = Option<RuleGeometry>.Some(RuleGeometry { x: g.x, y: g.y, w: g.width, h: g.height })
+                }
+                .None => {}
+            }
+            match tag {
+                .Some(n) => {
+                    // Validate against the runtime tag count: a tag beyond it
+                    // would be masked to nothing at apply time while the
+                    // one-shot rule is still consumed.
+                    let count = s.config.tags.count
+                    if n == 0u32 || n > count {
+                        return Response.err("tag must be in 1..=${count}")
+                    }
+                    rule.tags = tag_raw(tag_single(n))
+                }
+                .None => {}
+            }
+            match rule.monitor.clone() {
+                .Any => {}
+                selector => {
+                    if resolve_monitor_selector(s.model, selector.clone()).is_none() {
+                        return Response.err("on-monitor ${MonitorSelector.serialize(selector)} does not match any connected monitor")
+                    }
+                }
+            }
+            rule.borderless = borderless
+            let id = s.next_tmp_rule_id
+            s.next_tmp_rule_id += 1u64
+            s.pending_tmp_rules.push(PendingTmpRule { id, rule: rule.clone(), deadline_ms: now_ms + timeout_ms })
+            Response.PendingTmpRuleAdded { id, timeout_ms }
+        }
+        .List => {
+            s.pending_tmp_rules = pending_tmp_prune(std.mem.take(mut s.pending_tmp_rules), now_ms)
+            let entries: Vec<PendingTmpRuleInfo> = []
+            for p in s.pending_tmp_rules.view_of() {
+                entries.push(pending_tmp_info(p.clone(), now_ms))
+            }
+            Response.PendingTmpRuleList(move entries)
+        }
+        .Cancel { id } => {
+            // Sweep expired entries first so cancelling an already-expired id
+            // reports "not found" rather than a spurious success.
+            s.pending_tmp_rules = pending_tmp_prune(std.mem.take(mut s.pending_tmp_rules), now_ms)
+            let kept: Vec<PendingTmpRule> = []
+            let removed = false
+            for p in s.pending_tmp_rules.view_of() {
+                if p.id == id { removed = true } else { kept.push(p.clone()) }
+            }
+            s.pending_tmp_rules = move kept
+            if removed {
+                Response.Message("pending-tmp-rule ${id} cancelled")
+            } else {
+                Response.err("pending-tmp-rule ${id} not found")
+            }
+        }
+    }
 }
 
 /// Merge a MonitorConfig IPC patch onto the stored monitor patch, following
@@ -875,14 +1059,25 @@ fn ipc_content_for_window(s: CoreState, win: u32) -> Rect {
     }
 }
 
-/// Reassign a scratchpad to the selected monitor, then reveal it. The
-/// monitor move is what Rust's show options do; focus and pointer warp are
-/// left to the runtime's focus refresh.
+/// Reassign a scratchpad to the selected monitor, then reveal it. Named show
+/// focuses the pad and, when focus-follows-mouse is enabled, warps the pointer
+/// onto it (Rust ScratchpadShowOptions::focused).
 fn ipc_show_scratchpad(mut s: CoreState, win: u32) -> Vec<Effect> {
     let target = s.model.selected_mon
     let _ = Model.move_client_to_monitor(mut s.model, win, target)
     let content = CoreState.visible_content_rect(s)
-    show_scratchpad(mut s.model, win, content)
+    let fx = show_scratchpad_reversing(mut s, win, content)
+    let owner = match Model.monitor_of_client(s.model, win) { .Some(id) => id, .None => target }
+    let geo = match CoreState.client(s, win) {
+        .Some(c) => c.geo,
+        .None => Rect { x: 0, y: 0, w: 1, h: 1 },
+    }
+    let (_, ffx) = focus_commit(mut s.model, owner, Option<u32>.Some(win))
+    for e in ffx.view_of() { fx.push(e.clone()) }
+    if s.config.window.ffm != .Off {
+        fx.push(.WarpPointer { x: Rect.center_x(geo), y: Rect.center_y(geo) })
+    }
+    fx
 }
 
 fn ipc_scratchpad_show(mut s: CoreState, name: str, all: bool) -> (Response, Vec<Effect>) {
@@ -924,7 +1119,7 @@ fn ipc_scratchpad_hide(mut s: CoreState, name: str, all: bool) -> (Response, Vec
         let hidden: u64 = 0
         let wins = ipc_scratchpad_windows(s, true)
         for win in wins.view_of() {
-            for e in hide_scratchpad(mut s.model, win.clone()).view_of() { fx.push(e.clone()) }
+            for e in hide_scratchpad_pending(mut s, win.clone()).view_of() { fx.push(e.clone()) }
             hidden += 1
         }
         if hidden == 0 {
@@ -935,7 +1130,7 @@ fn ipc_scratchpad_hide(mut s: CoreState, name: str, all: bool) -> (Response, Vec
     } else {
         match Model.scratchpad_find(s.model, name.clone()) {
             .Some(win) => {
-                let hfx = hide_scratchpad(mut s.model, win)
+                let hfx = hide_scratchpad_pending(mut s, win)
                 (Response.ok(), hfx)
             }
             .None => (Response.ok(), []),
@@ -947,8 +1142,14 @@ fn ipc_scratchpad_toggle(mut s: CoreState, name: str) -> (Response, Vec<Effect>)
     match Model.scratchpad_find(s.model, name.clone()) {
         .Some(win) => {
             let content = ipc_content_for_window(s, win)
-            let (fx, _visible) = toggle_scratchpad_visible(mut s.model, win, content)
-            (Response.ok(), fx)
+            // A pending hide means the slide-out is still playing: the next
+            // toggle reverses it instead of restarting an identical hide.
+            if CoreState.has_pending_scratchpad_hide(s.clone(), win) {
+                (Response.ok(), show_scratchpad_reversing(mut s, win, content))
+            } else {
+                let (fx, _visible) = toggle_scratchpad_visible(mut s.model, win, content)
+                (Response.ok(), fx)
+            }
         }
         .None => (Response.ok(), []),
     }
@@ -1086,6 +1287,7 @@ fn ipc_scratchpad_restore(mut s: CoreState, name: Option<str>, window_id: Option
         .None => return (Response.err("window ${win} is not a scratchpad"), []),
     }
     let fallback = CoreState.visible_tags(s)
+    CoreState.cancel_pending_scratchpad_hide(mut s, win)
     let fx = restore_scratchpad_to_tags(
         mut s.model, win, Option<u32>.None, fallback, s.config.tags.count,
     )
@@ -1306,11 +1508,18 @@ pub fn route_test_command(mut s: CoreState, cmd: TestCommand, enabled: bool) -> 
 /// desktop.blood and re-emits the `exec` commands as shell effects; everything
 /// left over answers "unsupported".
 pub fn route_command(mut s: CoreState, cmd: IpcCommand) -> (Response, Vec<Effect>) needs { std.sys.Host } {
-    route_command_with(mut s, cmd, "x11")
+    route_command_at(mut s, cmd, "x11", 0u64)
 }
 
 /// `route_command` with the backend name that goes into status snapshots.
 pub fn route_command_with(mut s: CoreState, cmd: IpcCommand, backend: str) -> (Response, Vec<Effect>) needs { std.sys.Host } {
+    route_command_at(mut s, cmd, backend, 0u64)
+}
+
+/// `route_command_with` plus the wall clock in milliseconds, used by
+/// time-based commands such as pending one-shot rules. The runtime passes its
+/// tick time; tests pass an explicit instant so expiry is deterministic.
+pub fn route_command_at(mut s: CoreState, cmd: IpcCommand, backend: str, now_ms: u64) -> (Response, Vec<Effect>) needs { std.sys.Host } {
     match cmd {
         // Reload goes through desktop.blood's reload_config so validation,
         // tag-count checks and mode normalization match the startup path.
@@ -1570,6 +1779,7 @@ pub fn route_command_with(mut s: CoreState, cmd: IpcCommand, backend: str) -> (R
                 (Response.ok(), [])
             }
         }
+        .PendingTmpRule(cmd) => (ipc_pending_tmp_rule(mut s, cmd, now_ms), []),
         other => (handle_query(other.clone(), ipc_snapshot_with(s, backend.clone())), []),
     }
 }

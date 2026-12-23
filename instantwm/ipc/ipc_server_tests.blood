@@ -323,6 +323,19 @@ test "ipc reload reparses the config file" {
     }
 }
 
+test "ipc reload follows includes" {
+    let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/cfg")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move env) } {
+        let _ = try { std.sys.Fs.make_dir_all("/cfg/instantwm")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.write_text("/cfg/instantwm/config.toml", "includes = [{ file = \"extra.toml\" }]\n")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.write_text("/cfg/instantwm/extra.toml", "[bar]\nshow = false\n")? } catch { std.sys.IoError { .. } => () }
+        let s = ipt_state()
+        let resp = ipc_reload(mut s)
+        assert resp == Response.Ok
+        assert !s.config.bar.show
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Native end-to-end over a socketpair (refused by the VM engine)
 // ---------------------------------------------------------------------------
@@ -416,8 +429,36 @@ test "persist config edits map runtime commands" {
         .Err(_) => assert false,
     }
     match persist_config_edits(.Unset { key: "bar.show" }, cfg) {
-        .Ok(_) => assert false,
-        .Err(_) => {},
+        .Ok(edits) => {
+            assert edits.len() == 1u64
+            assert edits[0].0 == "bar.show"
+            assert edits[0].1 == PERSIST_UNSET
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "persist unset removes the key and keeps its neighbours" {
+    let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/cfg")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move env) } {
+        let _ = try { std.sys.Fs.make_dir_all("/cfg/instantwm")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.write_text("/cfg/instantwm/config.toml", "[bar]\nshow = true\ntag_slots = 5\n")? } catch { std.sys.IoError { .. } => () }
+        let edits = match persist_config_edits(.Unset { key: "bar.show" }, ipt_config()) {
+            .Ok(e) => e,
+            .Err(_) => return,
+        }
+        let resp = persist_edits(edits)
+        assert resp == Response.Ok
+        let text = try { std.sys.Fs.read_text("/cfg/instantwm/config.toml")? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        assert !text.contains("show")
+        assert text.contains("tag_slots = 5")
+        // the applied document still decodes
+        let loaded = parse_config(text, .None, .None)
+        assert loaded.errors.is_empty()
+        assert loaded.config.bar.tag_slots == 5u32
     }
 }
 
@@ -511,8 +552,6 @@ test "route persist commands answer without touching the real config" {
     provide { std.sys.Host } {
         let s = ipt_state()
         // An unsupported edit is refused before any file access.
-        let (resp, _) = route_command(mut s, .PersistConfig(.Unset { key: "bar.show" }))
-        match resp { .Err(_) => {}, _ => assert false }
         let (resp2, _) = route_command(mut s, .PersistInput(.Tap { state: true, identifier: Option<str>.None }))
         match resp2 { .Err(_) => {}, _ => assert false }
     }
@@ -568,6 +607,21 @@ test "route monitor next with count zero still advances once" {
         let (resp, _) = route_command(mut s, .Monitor(.Next { count: 0u32 }))
         assert resp == Response.Ok
         assert s.model.selected_mon == 2u64
+    }
+}
+
+test "route monitor next follows spatial order not id order" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        // id 9 sits second in the layout even though 9 > 1
+        ipt_add_monitor(mut s, 9u64, 1i32, "HDMI-1", Rect { x: 800i32, y: 0i32, w: 800i32, h: 600i32 })
+        let (_, _) = route_command(mut s, .Monitor(.Next { count: 1u32 }))
+        assert s.model.selected_mon == 9u64
+        // wrapping continues from the end of the list
+        let (_, _) = route_command(mut s, .Monitor(.Next { count: 1u32 }))
+        assert s.model.selected_mon == 1u64
+        let (_, _) = route_command(mut s, .Monitor(.Prev { count: 1u32 }))
+        assert s.model.selected_mon == 9u64
     }
 }
 
@@ -851,6 +905,54 @@ test "route scratchpad restore returns the window to its tag" {
     }
 }
 
+test "route scratchpad show focuses and warps with focus-follows-mouse" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+        let _ = route_command(mut s, .Scratchpad(.Create { name: "sp", window_id: Option<u32>.Some(7u32), status: .Hidden, direction: Option<str>.None }))
+        // default window.ffm is Normal: warp the pointer onto the shown pad
+        let (shown, fx) = route_command(mut s, .Scratchpad(.Show { name: "sp", all: false }))
+        match shown { .Message(_) => {}, _ => assert false }
+        assert s.model.monitors[0].selected == Option<u32>.Some(7u32)
+        let warped = false
+        for e in fx.view_of() { match e.clone() { .WarpPointer { .. } => warped = true, _ => {} } }
+        assert warped
+        // focus-follows-mouse off: focus still moves, pointer stays put
+        let _ = route_command(mut s, .Scratchpad(.Hide { name: "sp", all: false }))
+        s.config.window.ffm = .Off
+        let (shown2, fx2) = route_command(mut s, .Scratchpad(.Show { name: "sp", all: false }))
+        match shown2 { .Message(_) => {}, _ => assert false }
+        assert s.model.monitors[0].selected == Option<u32>.Some(7u32)
+        for e in fx2.view_of() { match e.clone() { .WarpPointer { .. } => assert false, _ => {} } }
+    }
+}
+
+test "route edge scratchpad hide waits for finish" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+        let _ = route_command(mut s, .Scratchpad(.Create {
+            name: "edge", window_id: Option<u32>.Some(7u32),
+            status: .Shown, direction: Option<str>.Some("top".clone()),
+        }))
+        let (hidden, hfx) = route_command(mut s, .Scratchpad(.Hide { name: "edge", all: false }))
+        assert hidden == Response.Ok
+        assert hfx.len() == 1u64
+        assert CoreState.has_pending_scratchpad_hide(s.clone(), 7u32)
+        // the slide-out keeps it logically visible
+        assert Client.is_scratchpad_visible(ipt_client(s, 7u32))
+        // toggling reverses the pending hide instead of re-hiding
+        let (_, tfx) = route_command(mut s, .Scratchpad(.Toggle { name: "edge" }))
+        assert !tfx.is_empty()
+        assert !CoreState.has_pending_scratchpad_hide(s.clone(), 7u32)
+        // hide again, then the backend reports the animation finished
+        let _ = route_command(mut s, .Scratchpad(.Hide { name: "edge", all: false }))
+        let finished = finish_scratchpad_hides(mut s, [7u32])
+        assert finished.len() == 1u64
+        assert !Client.is_scratchpad_visible(ipt_client(s, 7u32))
+    }
+}
+
 test "route keyboard list and status read the layout state" {
     provide { std.sys.Host } {
         let s = ipt_state()
@@ -1038,11 +1140,143 @@ test "test commands focus tag and float windows" {
     }
 }
 
-test "route pending tmp rule remains unsupported without a state store" {
+test "route pending tmp rule validates and roundtrips" {
     provide { std.sys.Host } {
         let s = ipt_state()
-        let (resp, _) = route_command(mut s, .PendingTmpRule(.List))
-        match resp { .Err(msg) => assert msg.starts_with("unsupported: pending_tmp_rule"), _ => assert false }
+        // bare add: no matcher, no effect
+        let (bare, _) = route_command(mut s, .PendingTmpRule(.Add {
+            class: Option<str>.None, instance: Option<str>.None, title: Option<str>.None,
+            is_floating: Option<bool>.None, tag: Option<u32>.None, on_monitor: Option<str>.None,
+            geometry: Option<TmpRuleGeometry>.None, borderless: false, timeout_ms: 5000u64,
+        }))
+        match bare { .Err(msg) => assert msg.contains("at least one matcher"), _ => assert false }
+        // timeout bounds
+        let (zero, _) = route_command(mut s, .PendingTmpRule(.Add {
+            class: Option<str>.Some("fire".clone()), instance: Option<str>.None, title: Option<str>.None,
+            is_floating: Option<bool>.None, tag: Option<u32>.None, on_monitor: Option<str>.None,
+            geometry: Option<TmpRuleGeometry>.None, borderless: false, timeout_ms: 0u64,
+        }))
+        match zero { .Err(msg) => assert msg.contains("greater than zero"), _ => assert false }
+        let (too_long, _) = route_command(mut s, .PendingTmpRule(.Add {
+            class: Option<str>.Some("fire".clone()), instance: Option<str>.None, title: Option<str>.None,
+            is_floating: Option<bool>.None, tag: Option<u32>.None, on_monitor: Option<str>.None,
+            geometry: Option<TmpRuleGeometry>.None, borderless: false, timeout_ms: 86400001u64,
+        }))
+        match too_long { .Err(msg) => assert msg.contains("24h"), _ => assert false }
+        // a full accepted add
+        let (added, _) = route_command(mut s, .PendingTmpRule(.Add {
+            class: Option<str>.Some("fire".clone()), instance: Option<str>.None, title: Option<str>.None,
+            is_floating: Option<bool>.Some(true), tag: Option<u32>.Some(2u32), on_monitor: Option<str>.Some("DP-1".clone()),
+            geometry: Option<TmpRuleGeometry>.Some(TmpRuleGeometry { x: 10, y: 20, width: 300, height: 200 }),
+            borderless: false, timeout_ms: 5000u64,
+        }))
+        match added {
+            .PendingTmpRuleAdded { id, timeout_ms } => { assert id == 1u64; assert timeout_ms == 5000u64 }
+            _ => assert false,
+        }
+        let (listed, _) = route_command(mut s, .PendingTmpRule(.List))
+        match listed {
+            .PendingTmpRuleList(entries) => {
+                assert entries.len() == 1u64
+                let e = entries[0].clone()
+                assert e.id == 1u64
+                assert e.class == Option<str>.Some("fire".clone())
+                assert e.is_floating == Option<bool>.Some(true)
+                assert e.tag == Option<u32>.Some(2u32)
+                assert e.on_monitor == Option<str>.Some("DP-1".clone())
+                assert e.geometry == Option<str>.Some("10,20,300,200".clone())
+                assert e.ms_remaining == 5000u64
+            }
+            _ => assert false,
+        }
+        let (cancel, _) = route_command(mut s, .PendingTmpRule(.Cancel { id: 1u64 }))
+        match cancel { .Message(msg) => assert msg.contains("cancelled"), _ => assert false }
+        let (again, _) = route_command(mut s, .PendingTmpRule(.Cancel { id: 1u64 }))
+        match again { .Err(msg) => assert msg.contains("not found"), _ => assert false }
+    }
+}
+
+test "route pending tmp rule rejects invalid geometry tags and monitors" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let base: PendingTmpRuleCommand = .Add {
+            class: Option<str>.Some("pin".clone()), instance: Option<str>.None, title: Option<str>.None,
+            is_floating: Option<bool>.None, tag: Option<u32>.None, on_monitor: Option<str>.None,
+            geometry: Option<TmpRuleGeometry>.None, borderless: false, timeout_ms: 5000u64,
+        }
+        // geometry with a degenerate size
+        let (tiny, _) = route_command(mut s, .PendingTmpRule(base.clone()))
+        // (base has no geometry: just proves the baseline is accepted)
+        match tiny { .PendingTmpRuleAdded { .. } => {}, _ => assert false }
+        let (bad_geo, _) = route_command(mut s, .PendingTmpRule(.Add {
+            class: Option<str>.Some("pin".clone()), instance: Option<str>.None, title: Option<str>.None,
+            is_floating: Option<bool>.None, tag: Option<u32>.None, on_monitor: Option<str>.None,
+            geometry: Option<TmpRuleGeometry>.Some(TmpRuleGeometry { x: 0, y: 0, width: 0, height: 10 }),
+            borderless: false, timeout_ms: 5000u64,
+        }))
+        match bad_geo { .Err(msg) => assert msg.contains("positive width and height"), _ => assert false }
+        // geometry conflicts with an explicit tiling request
+        let (tile_geo, _) = route_command(mut s, .PendingTmpRule(.Add {
+            class: Option<str>.Some("pin".clone()), instance: Option<str>.None, title: Option<str>.None,
+            is_floating: Option<bool>.Some(false), tag: Option<u32>.None, on_monitor: Option<str>.None,
+            geometry: Option<TmpRuleGeometry>.Some(TmpRuleGeometry { x: 0, y: 0, width: 100, height: 10 }),
+            borderless: false, timeout_ms: 5000u64,
+        }))
+        match tile_geo { .Err(msg) => assert msg.contains("implies floating"), _ => assert false }
+        // tags are 1-based and bounded by the runtime tag count (3 here)
+        let (tag_zero, _) = route_command(mut s, .PendingTmpRule(.Add {
+            class: Option<str>.Some("pin".clone()), instance: Option<str>.None, title: Option<str>.None,
+            is_floating: Option<bool>.None, tag: Option<u32>.Some(0u32), on_monitor: Option<str>.None,
+            geometry: Option<TmpRuleGeometry>.None, borderless: false, timeout_ms: 5000u64,
+        }))
+        match tag_zero { .Err(msg) => assert msg.contains("1..=3"), _ => assert false }
+        let (tag_high, _) = route_command(mut s, .PendingTmpRule(.Add {
+            class: Option<str>.Some("pin".clone()), instance: Option<str>.None, title: Option<str>.None,
+            is_floating: Option<bool>.None, tag: Option<u32>.Some(4u32), on_monitor: Option<str>.None,
+            geometry: Option<TmpRuleGeometry>.None, borderless: false, timeout_ms: 5000u64,
+        }))
+        match tag_high { .Err(msg) => assert msg.contains("1..=3"), _ => assert false }
+        // monitors must resolve; Any does not count as an effect by itself
+        let (bad_mon, _) = route_command(mut s, .PendingTmpRule(.Add {
+            class: Option<str>.Some("pin".clone()), instance: Option<str>.None, title: Option<str>.None,
+            is_floating: Option<bool>.None, tag: Option<u32>.None, on_monitor: Option<str>.Some("NOPE-9".clone()),
+            geometry: Option<TmpRuleGeometry>.None, borderless: false, timeout_ms: 5000u64,
+        }))
+        match bad_mon { .Err(msg) => assert msg.contains("does not match"), _ => assert false }
+        let (any_mon, _) = route_command(mut s, .PendingTmpRule(.Add {
+            class: Option<str>.None, instance: Option<str>.None, title: Option<str>.None,
+            is_floating: Option<bool>.None, tag: Option<u32>.None, on_monitor: Option<str>.Some("any".clone()),
+            geometry: Option<TmpRuleGeometry>.None, borderless: false, timeout_ms: 5000u64,
+        }))
+        match any_mon { .Err(msg) => assert msg.contains("at least one matcher"), _ => assert false }
+        // borderless alone is an effect
+        let (borderless, _) = route_command(mut s, .PendingTmpRule(.Add {
+            class: Option<str>.None, instance: Option<str>.None, title: Option<str>.None,
+            is_floating: Option<bool>.None, tag: Option<u32>.None, on_monitor: Option<str>.None,
+            geometry: Option<TmpRuleGeometry>.None, borderless: true, timeout_ms: 5000u64,
+        }))
+        match borderless { .PendingTmpRuleAdded { .. } => {}, _ => assert false }
+    }
+}
+
+test "route pending tmp rule list and cancel prune expired entries" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (added, _) = route_command_at(mut s, .PendingTmpRule(.Add {
+            class: Option<str>.Some("fire".clone()), instance: Option<str>.None, title: Option<str>.None,
+            is_floating: Option<bool>.None, tag: Option<u32>.None, on_monitor: Option<str>.None,
+            geometry: Option<TmpRuleGeometry>.None, borderless: false, timeout_ms: 5000u64,
+        }), "x11", 1000u64)
+        match added { .PendingTmpRuleAdded { id, .. } => assert id == 1u64, _ => assert false }
+        // still live just before the deadline
+        let (live, _) = route_command_at(mut s, .PendingTmpRule(.List), "x11", 5999u64)
+        match live { .PendingTmpRuleList(entries) => { assert entries.len() == 1u64; assert entries[0].ms_remaining == 1u64 }, _ => assert false }
+        // at the deadline it is gone from the listing and from the state
+        let (expired, _) = route_command_at(mut s, .PendingTmpRule(.List), "x11", 6000u64)
+        match expired { .PendingTmpRuleList(entries) => assert entries.is_empty(), _ => assert false }
+        assert s.pending_tmp_rules.is_empty()
+        let (cancel, _) = route_command_at(mut s, .PendingTmpRule(.Cancel { id: 1u64 }), "x11", 6000u64)
+        match cancel { .Err(msg) => assert msg.contains("not found"), _ => assert false }
     }
 }
 
