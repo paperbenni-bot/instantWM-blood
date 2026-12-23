@@ -28,6 +28,102 @@ static void layer_surface_set_anchor(struct wl_client *client, struct wl_resourc
     if (s != NULL) s->anchor = anchor;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Layer arrangement                                                         */
+/* ------------------------------------------------------------------------- */
+/*
+ * A layer surface's requested size only becomes real through a configure.
+ * The first configure is sent at the first commit (wayland_surface.c); a later
+ * set_size (instantmenu resizes its menu once the items have streamed in) must
+ * be answered with a fresh configure too, or the surface stays clipped to its
+ * bootstrap size. wlroots re-arranges layers on every commit; this host has no
+ * hook in the commit path, so the per-tick reconcile (layer_focus_reconcile in
+ * wayland_input.c) calls layer_arrange instead.
+ *
+ * layer_place_update mirrors layer_surface_place in wayland_surface.c (the
+ * map-time placement): anchors, margins and size can change after mapping and
+ * nothing else re-applies them.
+ */
+static void layer_place_update(WmwlSurface *s) {
+    WmwlHost *h = s->host;
+    int32_t w = s->sw > 0 ? s->sw : h->width;
+    int32_t ht = s->sh > 0 ? s->sh : h->height;
+    int32_t x;
+    /* anchor bits: top=1, bottom=2, left=4, right=8 (wlr protocol) */
+    if ((s->anchor & 4u) && (s->anchor & 8u)) x = s->margin_left;
+    else if (s->anchor & 8u) x = h->width - w - s->margin_right;
+    else if (s->anchor & 4u) x = s->margin_left;
+    else x = (h->width - w) / 2;
+    int32_t y;
+    if ((s->anchor & 1u) && (s->anchor & 2u)) y = s->margin_top;
+    else if (s->anchor & 2u) y = h->height - ht - s->margin_bottom;
+    else if (s->anchor & 1u) y = s->margin_top;
+    else y = (h->height - ht) / 2;
+    /* The compositor's bar is drawn above every layer (wayland_render.c draws
+     * the bar overlay last), so a top-anchored surface placed at the top edge
+     * would be hidden behind it. Until the scene order can change, keep
+     * upper-layer surfaces below a top bar: the menu drops down from the bar
+     * instead of disappearing under it. Full-height surfaces (anchored to both
+     * top and bottom, e.g. the click shield) are not moved. */
+    if (s->layer >= 2u && (s->anchor & 1u) && !(s->anchor & 2u)) {
+        int32_t bar_bottom = 0;
+        for (int i = 0; i < h->bar_count; i++) {
+            WmwlBar *b = &h->bars[i];
+            if (b->w <= 0 || b->h <= 0 || b->y > 0) continue;
+            if (b->y + b->h > bar_bottom) bar_bottom = b->y + b->h;
+        }
+        if (y < bar_bottom) y = bar_bottom;
+    }
+    s->sx = x;
+    s->sy = y;
+}
+
+/* A client may redraw into the buffer it has already attached and commit it
+ * again (instantmenu's menu, GTK4 and ghostty all re-attach the current
+ * buffer). The attach path in wayland_surface.c keeps that buffer current
+ * without invalidating its texture, so the renderer would keep sampling the
+ * old pixels - a hover highlight or a resized menu never appears. There is no
+ * commit hook here, so reconcile once per event-loop tick (layer_arrange runs
+ * from the per-tick reconcile): a surface whose commit generation moved past
+ * the one the texture was uploaded for gets its texture invalidated and is
+ * re-uploaded by the next draw. */
+static void scene_textures_refresh(WmwlHost *h) {
+    WmwlBuffer *b;
+    wl_list_for_each(b, &h->buffers, link) {
+        if (!b->tex_valid || b->attached_to == NULL) continue;
+        if (b->tex_commit_gen == b->attached_to->commit_gen) continue;
+        b->tex_valid = 0;
+        b->tex_commit_gen = b->attached_to->commit_gen;
+    }
+}
+
+/* Re-arrange layer surfaces: answer changed sizes with a configure and
+ * re-apply placement. Runs once per event-loop tick. */
+void layer_arrange(WmwlHost *h) {
+    scene_textures_refresh(h);
+    WmwlSurface *s;
+    wl_list_for_each(s, &h->surfaces, link) {
+        if (s->role != WM_ROLE_LAYER || s->layer_surface == NULL) continue;
+        if (s->layer_configured && (s->sw != s->configure_w || s->sh != s->configure_h)) {
+            /* A zero dimension means "the compositor decides", resolved the
+             * same way the first commit resolves it (wayland_surface.c). */
+            if (s->sw <= 0) {
+                if ((s->anchor & 4u) && (s->anchor & 8u)) s->sw = h->width - s->margin_left - s->margin_right;
+                else s->sw = h->width;
+            }
+            if (s->sh <= 0) {
+                if ((s->anchor & 1u) && (s->anchor & 2u)) s->sh = h->height - s->margin_top - s->margin_bottom;
+                else s->sh = h->height;
+            }
+            if (s->sw < 1) s->sw = 1;
+            if (s->sh < 1) s->sh = 1;
+            if (s->sw != s->configure_w || s->sh != s->configure_h)
+                layer_surface_configure_send(s);
+        }
+        if (s->layer_mapped) layer_place_update(s);
+    }
+}
+
 static void layer_surface_set_exclusive_zone(struct wl_client *client, struct wl_resource *res, int32_t zone) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);

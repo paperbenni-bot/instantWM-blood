@@ -234,6 +234,9 @@ typedef struct TClient {
     /* Input bookkeeping for the leave-once regression test. */
     int kb_enter_count, kb_leave_count, kb_leave_null;
     int ptr_enter_count, ptr_leave_count, ptr_leave_null;
+    /* Surface of the last wl_pointer.enter: routing tests check which of two
+     * same-client surfaces (menu vs shield) actually got the pointer. */
+    struct wl_surface *last_ptr_surface;
     wl_fixed_t last_ptr_x, last_ptr_y;
     /* Every global the registry announced (name list for capability tests). */
     char seen[64][64];
@@ -566,9 +569,10 @@ static const struct xdg_popup_listener tc_popup_listener = {
 
 static void tc_pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s,
                              wl_fixed_t x, wl_fixed_t y) {
-    (void)p; (void)serial; (void)s;
+    (void)p; (void)serial;
     TClient *tc = data;
     tc->ptr_enter_count++;
+    tc->last_ptr_surface = s;
     tc->last_ptr_x = x;
     tc->last_ptr_y = y;
 }
@@ -586,6 +590,7 @@ static void tc_pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
     (void)p; (void)time; (void)button; (void)state;
     TClient *tc = data;
     tc->last_button_serial = serial;
+    tc->ptr_button_count++;
 }
 static void tc_pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t v) {
     (void)data; (void)p; (void)time; (void)axis; (void)v;
@@ -995,6 +1000,10 @@ enum {
 typedef struct TLayer {
     int configured;
     uint32_t serial, w, h;
+    /* Every configure the compositor sent (a resize must produce another). */
+    int configure_count;
+    struct wl_proxy *proxy;
+    struct wl_surface *surface;
 } TLayer;
 
 static void tc_layer_configure(void *data, struct wl_proxy *p, uint32_t serial, uint32_t w, uint32_t h) {
@@ -1003,6 +1012,7 @@ static void tc_layer_configure(void *data, struct wl_proxy *p, uint32_t serial, 
     l->w = w;
     l->h = h;
     l->configured = 1;
+    l->configure_count++;
     wl_proxy_marshal_flags(p, LAYER_ACK, NULL, wl_proxy_get_version(p), 0, serial);
 }
 static void tc_layer_closed(void *data, struct wl_proxy *p) { (void)data; (void)p; }
@@ -1024,6 +1034,8 @@ static int tc_layer_map(TClient *c, uint32_t anchor, int32_t exclusive, int32_t 
                                                 NULL, surf, c->output, layer, "test");
     if (ls == NULL) return 0;
     wl_proxy_add_listener(ls, (void (**)(void))&tc_layer_listener, out);
+    out->proxy = ls;
+    out->surface = surf;
     wl_proxy_marshal_flags(ls, LAYER_SET_ANCHOR, NULL, wl_proxy_get_version(ls), 0, anchor);
     wl_proxy_marshal_flags(ls, LAYER_SET_EXCLUSIVE, NULL, wl_proxy_get_version(ls), 0, exclusive);
     wl_proxy_marshal_flags(ls, LAYER_SET_SIZE, NULL, wl_proxy_get_version(ls), 0, 0u, (uint32_t)size);
@@ -1120,7 +1132,175 @@ out:
     return rc;
 }
 
-/* --- idle inhibit / idle notify ------------------------------------------ */
+/* --- layer menu pointer routing and arrangement ------------------------- */
+
+/* Attach an opaque solid-colour buffer to a mapped layer surface: the capture
+ * test needs pixels it can identify. Returns the buffer (never destroyed: the
+ * compositor holds the committed state, and the test host dies right after). */
+static struct wl_buffer *tc_layer_paint(TClient *c, TLayer *l, int32_t w, int32_t ht, uint32_t argb) {
+    uint8_t *data = NULL;
+    struct wl_buffer *buf = tc_shm_buffer(c, w, ht, &data);
+    if (buf == NULL || data == NULL) return NULL;
+    for (int32_t i = 0; i < w * ht; i++) memcpy(data + (size_t)i * 4u, &argb, 4u);
+    wl_surface_attach(l->surface, buf, 0, 0);
+    wl_surface_damage(l->surface, 0, 0, w, ht);
+    wl_surface_commit(l->surface);
+    return buf;
+}
+
+/* A menu layer surface with a fullscreen click shield mapped after it: the
+ * pointer must reach the menu inside its rectangle (the shield is only the
+ * outside-click catcher) and a press there must be delivered to the menu.
+ * Regression: hit testing walked the layer list head first, so the
+ * later-mapped shield swallowed every menu event; instantmenu saw an
+ * "outside" press and closed instead of selecting. */
+int32_t wmwl_test_layer_menu_pointer(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    tc_get_input(c);
+    int32_t rc = 0;
+    int shield_got = 0, menu_got = 0, clicked = 0;
+    TLayer menu = { 0, 0, 0, 0, 0, NULL, NULL };
+    TLayer shield = { 0, 0, 0, 0, 0, NULL, NULL };
+    if (!tc_layer_map(c, 1u | 4u, -1, 200, 3u, 1u, &menu)) goto out;          /* overlay menu */
+    if (!tc_layer_map(c, 1u | 2u | 4u | 8u, -1, h->height, 3u, 0u, &shield)) goto out; /* shield, later */
+    tc_pump(c, 4);
+    /* Below the menu the shield owns the pointer. */
+    wmwl_test_inject_pointer(handle, 10, 300, 0u, 0);
+    tc_pump(c, 4);
+    shield_got = c->last_ptr_surface == shield.surface;
+    /* Inside the menu the menu wins even though the shield mapped later. */
+    wmwl_test_inject_pointer(handle, 10, 10, 0u, 0);
+    tc_pump(c, 4);
+    menu_got = c->last_ptr_surface == menu.surface;
+    /* A press is delivered as wl_pointer.button (instantmenu's row select). */
+    c->ptr_button_count = 0;
+    wmwl_test_inject_pointer(handle, 10, 10, 1u, 1);
+    tc_pump(c, 4);
+    clicked = c->ptr_button_count >= 1;
+    wmwl_test_inject_pointer(handle, 10, 10, 1u, 0);
+    tc_pump(c, 2);
+    rc = (shield_got && menu_got && clicked) ? 1 : 0;
+    if (rc == 0) fprintf(stderr, "instantwm[test]: layer menu pointer shield=%d menu=%d click=%d\n",
+                        shield_got, menu_got, clicked);
+out:
+    tc_close(c);
+    return rc;
+}
+
+/* A mapped layer surface that asks for a new size (instantmenu's reflow after
+ * the items stream in) must get a fresh configure. Regression: only the first
+ * configure was ever sent, so the menu stayed clipped to its bootstrap
+ * height. */
+int32_t wmwl_test_layer_resize(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    TLayer menu = { 0, 0, 0, 0, 0, NULL, NULL };
+    if (!tc_layer_map(c, 1u | 4u, -1, 32, 3u, 1u, &menu)) goto out;
+    int before = menu.configure_count;
+    uint32_t before_h = menu.h;
+    /* Same request sequence as instantmenu's resize_window + commit. */
+    wl_proxy_marshal_flags(menu.proxy, LAYER_SET_SIZE, NULL,
+                          wl_proxy_get_version(menu.proxy), 0, 0u, 64u);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 8);
+    rc = (before_h == 32u && menu.configure_count > before && menu.h == 64u) ? 1 : 0;
+    if (rc == 0) fprintf(stderr, "instantwm[test]: layer resize before=%u configures=%d->%d h=%u\n",
+                        before_h, before, menu.configure_count, menu.h);
+out:
+    tc_close(c);
+    return rc;
+}
+
+/* A shutdown-menu-style client (overlay layer, exclusive keyboard, top
+ * anchored) maps and is actually composited: capture the scene and find its
+ * opaque pixels under the bar. */
+int32_t wmwl_test_layer_menu_capture(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    int32_t rc = 0;
+    uint8_t *px = NULL;
+    TClient *c = NULL;
+    TLayer menu = { 0, 0, 0, 0, 0, NULL, NULL };
+    uint32_t bar = wmwl_create_bar(handle, 0, 0, h->width, 10);
+    if (bar == 0) return 0;
+    wmwl_draw_begin(handle, bar, h->width, 10);
+    wmwl_draw_rect(handle, 0, 0, h->width, 10, 0xFFFF0000u); /* opaque red */
+    wmwl_draw_present(handle, bar);
+    c = tc_open(h);
+    if (c == NULL) goto out;
+    if (!tc_layer_map(c, 1u | 4u, -1, 100, 3u, 1u, &menu)) goto out;
+    if (tc_layer_paint(c, &menu, 64, 100, 0xFF00FF00u) == NULL) goto out; /* opaque green */
+    tc_pump(c, 6);
+    px = calloc(1, (size_t)h->width * (size_t)h->height * 4u);
+    if (px == NULL) goto out;
+    if (!capture_scene_rgba(h, 0, 0, h->width, h->height, px)) { rc = -1; goto out; } /* no GL: skip */
+    size_t bar_px = (5u * (size_t)h->width + 100u) * 4u;
+    size_t menu_px = (12u * (size_t)h->width + 5u) * 4u;
+    /* The bar is visible outside the menu's x range; the menu is visible
+     * where it maps. Both hold whichever of the two is stacked on top, so
+     * this is a "the menu is composited" check, not an order check. */
+    int bar_ok = px[bar_px] > 0xC0u && px[bar_px + 1u] < 0x40u && px[bar_px + 2u] < 0x40u;
+    int menu_ok = px[menu_px + 1u] > 0xC0u && px[menu_px] < 0x40u && px[menu_px + 2u] < 0x40u;
+    rc = (bar_ok && menu_ok) ? 1 : 0;
+    if (rc == 0) fprintf(stderr, "instantwm[test]: layer capture bar=%d menu=%d\n", bar_ok, menu_ok);
+out:
+    free(px);
+    tc_close(c);
+    return rc;
+}
+
+/* A client that redraws into the buffer it already attached and commits it
+ * again must have the new pixels composited. Regression: the attach path keeps
+ * the current buffer without invalidating its texture, so the renderer kept
+ * sampling the old pixels (instantmenu's hover highlight never appeared). */
+int32_t wmwl_test_reattach_redraw(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    uint8_t *data = NULL;
+    uint8_t *px = NULL;
+    struct wl_buffer *buf = NULL;
+    TLayer menu = { 0, 0, 0, 0, 0, NULL, NULL };
+    if (!tc_layer_map(c, 1u | 4u, -1, 48, 3u, 0u, &menu)) goto out;
+    buf = tc_shm_buffer(c, 64, 48, &data);
+    if (buf == NULL || data == NULL) goto out;
+    uint32_t red = 0xFFFF0000u;
+    for (int i = 0; i < 64 * 48; i++) memcpy(data + (size_t)i * 4u, &red, 4u);
+    wl_surface_attach(menu.surface, buf, 0, 0);
+    wl_surface_damage(menu.surface, 0, 0, 64, 48);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    px = calloc(1, 64u * 48u * 4u);
+    if (px == NULL) goto out;
+    /* Capture once so the red pixels really become the buffer's texture. */
+    if (!capture_scene_rgba(h, 0, 0, 64, 48, px)) { rc = -1; goto out; }
+    /* Redraw into the same buffer and re-attach it. */
+    uint32_t green = 0xFF00FF00u;
+    for (int i = 0; i < 64 * 48; i++) memcpy(data + (size_t)i * 4u, &green, 4u);
+    wl_surface_attach(menu.surface, buf, 0, 0);
+    wl_surface_damage(menu.surface, 0, 0, 64, 48);
+    wl_surface_commit(menu.surface);
+    tc_pump(c, 6);
+    memset(px, 0, 64u * 48u * 4u);
+    if (!capture_scene_rgba(h, 0, 0, 64, 48, px)) { rc = -1; goto out; } /* no GL: skip */
+    size_t at = (5u * 64u + 5u) * 4u;
+    int still_red = px[at] > 0xC0u && px[at + 1u] < 0x40u && px[at + 2u] < 0x40u;
+    int now_green = px[at + 1u] > 0xC0u && px[at] < 0x40u && px[at + 2u] < 0x40u;
+    rc = (now_green && !still_red) ? 1 : 0;
+    if (rc == 0) fprintf(stderr, "instantwm[test]: reattach red=%d green=%d\n", still_red, now_green);
+out:
+    free(px);
+    tc_close(c);
+    return rc;
+}
 
 enum {
     IDLE_INHIBIT_CREATE = 1, /* destroy = 0 */

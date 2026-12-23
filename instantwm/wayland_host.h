@@ -350,6 +350,9 @@ struct WmwlBuffer {
     WmwlSurface *attached_to;
     GLuint tex;
     int tex_valid;
+    /* Surface commit generation the texture was last reconciled against
+     * (scene_textures_refresh in wayland_desktop.c). */
+    int tex_commit_gen;
     struct wl_list link;       /* host->buffers */
 };
 
@@ -1069,6 +1072,9 @@ uint32_t wmwl_test_seat_caps(uint64_t handle);
 
 /* --- wayland_desktop.c: layer-shell, idle inhibit/notify, session lock, screencopy --- */
 void layer_shell_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+/* Re-arrange layer surfaces: a changed requested size is answered with a new
+ * configure, and placement (anchors/margins/size) is re-applied. */
+void layer_arrange(WmwlHost *h);
 void idle_activity(WmwlHost *h);
 void idle_surface_gone(struct wl_resource *surface);
 void idle_inhibit_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
@@ -1257,6 +1263,15 @@ int32_t wmwl_test_leave_once(uint64_t handle);
 int32_t wmwl_test_layer_zone(uint64_t handle);
 int32_t wmwl_test_layer_focus(uint64_t handle);
 int32_t wmwl_test_layer_focus_policy(uint32_t layer, uint32_t interactivity, int32_t mapped, int32_t user);
+/* Pointer routing to a menu layer surface with a fullscreen shield mapped
+ * after it, a resize producing a fresh configure, and a capture showing the
+ * shutdown-menu-style client composited below the bar. */
+int32_t wmwl_test_layer_menu_pointer(uint64_t handle);
+int32_t wmwl_test_layer_resize(uint64_t handle);
+int32_t wmwl_test_layer_menu_capture(uint64_t handle);
+/* A client re-attaching the buffer it already drew into must be re-uploaded
+ * (stale-texture regression). */
+int32_t wmwl_test_reattach_redraw(uint64_t handle);
 int32_t wmwl_test_idle_cycle(uint64_t handle);
 int32_t wmwl_test_session_lock(uint64_t handle);
 int32_t wmwl_test_spawn_client(uint64_t handle);

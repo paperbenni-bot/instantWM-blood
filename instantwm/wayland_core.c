@@ -123,9 +123,10 @@ static int surface_visible_at(WmwlSurface *s, int32_t x, int32_t y) {
 WmwlSurface *surface_at(WmwlHost *h, int32_t x, int32_t y) {
     if (bar_at(h, x, y) != NULL) return NULL;
     WmwlSurface *s;
-    /* overlay, top layers first */
+    /* overlay, top layers first. Within one layer render_scene paints the
+     * list head to tail, so the tail is on top: hit test it first. */
     for (int l = 3; l >= 2; l--) {
-        wl_list_for_each(s, &h->layers[l], link_layer) {
+        wl_list_for_each_reverse(s, &h->layers[l], link_layer) {
             if (surface_visible_at(s, x, y)) return s;
         }
     }
@@ -137,9 +138,9 @@ WmwlSurface *surface_at(WmwlHost *h, int32_t x, int32_t y) {
     wl_list_for_each_reverse(s, &h->popups, link_popup) {
         if (surface_visible_at(s, x, y)) return s;
     }
-    /* bottom, background layers */
+    /* bottom, background layers (same head-to-tail paint order) */
     for (int l = 1; l >= 0; l--) {
-        wl_list_for_each(s, &h->layers[l], link_layer) {
+        wl_list_for_each_reverse(s, &h->layers[l], link_layer) {
             if (surface_visible_at(s, x, y)) return s;
         }
     }

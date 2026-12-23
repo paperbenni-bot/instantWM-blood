@@ -165,6 +165,9 @@ static WmwlSurface *layer_topmost_exclusive(WmwlHost *h) {
  * commit, which no hook of this module owns. */
 void layer_focus_reconcile(WmwlHost *h) {
     if (h->session_lock != NULL && h->session_lock->active) return;
+    /* Layer arrangement (size configures, placement) runs on the same tick:
+     * a layer maps or resizes on buffer commit, which has no hook here. */
+    layer_arrange(h);
     WmwlSurface *cur = layer_kbd_surface(h, h->layer_kbd_id);
     if (cur == NULL) h->layer_kbd_id = 0;
     WmwlSurface *auto_s = layer_topmost_exclusive(h);
