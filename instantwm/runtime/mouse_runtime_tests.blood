@@ -525,7 +525,7 @@ test "applying a tiled move swaps or inserts into the per-tag tree" {
         win: 1u32, button: 1u8, start: Point { x: 0, y: 0 },
         last: Rect.center(mrt_slot(s, 2u32)), monitor_id: 1u64,
         tags: tag_single(1), target: Option<InsertionTarget>.Some(centre),
-        preview: Option<Rect>.None,
+        preview: Option<Rect>.None, cached_key: "", cached_targets: [],
     }
     assert tiled_move_apply(mut s, d)
     let (_, after) = match drag_view_of(s, 1u64) { .Some(v) => v, .None => return }
@@ -1309,6 +1309,197 @@ test "shift wheel on a title reorders the focus stack" {
         let after = bar_client_order(rt.state.model, 1u64)
         assert after != before
         assert after.contains(win)
+        Runtime.close(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pointer cursor feedback (dragging hand / resize shapes / restore)
+// ---------------------------------------------------------------------------
+
+test "tag drag requests the hand cursor and release restores it" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mrt_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = apply_bar_position(mut rt, 1u64, .Tag(0u64), 1u8, 35i32, 5i32, 0u16)
+        assert rt.tag_drag.is_some()
+        assert rt.last_cursor == CURSOR_HAND1
+        let _ = apply_bar_release(mut rt, 1u8, 35i32, 5i32)
+        assert rt.tag_drag.is_none()
+        assert rt.last_cursor == CURSOR_LEFT_PTR
+        Runtime.close(move rt)
+    }
+}
+
+test "title reorder requests the hand cursor and the release restores it" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mrt_title_bar_state()
+        let win = bar_client_order(s.model, 1u64)[0]
+        let x = mrt_title_cell_x(s, win)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Bar(10u32), button: 1u8, x, y: 5, mods: 0u16,
+        })
+        assert rt.last_cursor == CURSOR_LEFT_PTR
+        // Crossing the threshold inside the strip starts a reorder.
+        let _ = handle_event(mut rt, .Motion { x: x + DRAG_THRESHOLD + 1i32, y: 5 })
+        match rt.title_drag.clone() {
+            .Some(d) => assert d.phase == TitleDragPhase.Reordering,
+            .None => assert false,
+        }
+        assert rt.last_cursor == CURSOR_HAND1
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Bar(10u32), button: 1u8, x: x + DRAG_THRESHOLD + 1i32, y: 5,
+        })
+        assert rt.title_drag.is_none()
+        assert rt.last_cursor == CURSOR_LEFT_PTR
+        Runtime.close(move rt)
+    }
+}
+
+test "floating title move requests the fleur cursor and the release restores it" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mrt_title_bar_state()
+        let win = bar_client_order(s.model, 1u64)[0]
+        let (mi, ci) = Model.client_location(s.model, win) ?? (0u64, 0u64)
+        let mon = s.model.monitors.get_cloned(mi) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0, y: 0, w: 1, h: 1 }, [])
+        let c = mon.clients.get_cloned(ci) ?? Client.new(win)
+        c.mode.placement = .Floating
+        c.geo = Rect { x: 100, y: 100, w: 200, h: 100 }
+        mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+        let x = mrt_title_cell_x(s, win)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Bar(10u32), button: 1u8, x, y: 5, mods: 0u16,
+        })
+        // Leave the strip: the press becomes an ordinary floating move.
+        let _ = handle_event(mut rt, .Motion { x: x + 60i32, y: 105i32 })
+        match rt.title_drag.clone() {
+            .Some(d) => {
+                assert d.phase == TitleDragPhase.Moving
+                assert d.move_kind == TitleMoveKind.Free
+            }
+            .None => assert false,
+        }
+        assert rt.last_cursor == CURSOR_FLEUR
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Bar(10u32), button: 1u8, x: x + 60i32, y: 105i32,
+        })
+        assert rt.title_drag.is_none()
+        assert rt.last_cursor == CURSOR_LEFT_PTR
+        Runtime.close(move rt)
+    }
+}
+
+test "super lmb on a tiled client requests the hand cursor and release restores it" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mrt_tiled_state()
+        let centre = Rect.center(mrt_slot(s, 2u32))
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(2u32), button: 1u8,
+            x: centre.x, y: centre.y, mods: MOD_SUPER,
+        })
+        assert rt.tiled_move.is_some()
+        assert rt.last_cursor == CURSOR_HAND1
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Client(2u32), button: 1u8, x: centre.x, y: centre.y,
+        })
+        assert rt.tiled_move.is_none()
+        assert rt.last_cursor == CURSOR_LEFT_PTR
+        Runtime.close(move rt)
+    }
+}
+
+test "edge press on a tiled client requests the resize cursor and release restores it" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mrt_tiled_state()
+        let slot = mrt_slot(s, 2u32)
+        let p = Point { x: slot.x + 2i32, y: Rect.center_y(slot) }
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(2u32), button: 1u8, x: p.x, y: p.y, mods: 0u16,
+        })
+        assert rt.tiled_resize.is_some()
+        assert rt.last_cursor == CURSOR_SB_H
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Client(2u32), button: 1u8, x: p.x, y: p.y,
+        })
+        assert rt.tiled_resize.is_none()
+        assert rt.last_cursor == CURSOR_LEFT_PTR
+        Runtime.close(move rt)
+    }
+}
+
+test "slop requests the hand cursor and the finish restores it" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mrt_tiled_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        assert slop_start(mut rt, 1u32, 1u8, Point { x: 10i32, y: 10i32 })
+        assert rt.last_cursor == CURSOR_HAND1
+        let _ = finish_slop(mut rt, 1u8)
+        assert rt.slop.is_none()
+        assert rt.last_cursor == CURSOR_LEFT_PTR
+        Runtime.close(move rt)
+    }
+}
+
+test "escape cancels a tiled move and restores the pointer cursor" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mrt_tiled_state()
+        let centre = Rect.center(mrt_slot(s, 2u32))
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(2u32), button: 1u8,
+            x: centre.x, y: centre.y, mods: MOD_SUPER,
+        })
+        assert rt.last_cursor == CURSOR_HAND1
+        let _ = handle_event(mut rt, .KeyPress { keysym: XK_ESCAPE, mods: 0u16, code: 0u8 })
+        assert rt.tiled_move.is_none()
+        assert rt.last_cursor == CURSOR_LEFT_PTR
+        Runtime.close(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drag planning caches
+// ---------------------------------------------------------------------------
+
+test "tiled move planning reuses the target list until the tree changes" {
+    let s = mrt_tiled_state()
+    let d = match tiled_move_begin(s, 1u32, 1u8, Point { x: 0, y: 0 }) {
+        .Some(d) => d,
+        .None => { assert false; return },
+    }
+    let first = tiled_move_plan(s, d, Rect.center(mrt_slot(s, 2u32)))
+    assert !first.cached_targets.is_empty()
+    let key = first.cached_key.clone()
+    assert !key.is_empty()
+    let second = tiled_move_plan(s, first, Rect.center(mrt_slot(s, 3u32)))
+    assert second.cached_key == key
+    // Reordering the tree invalidates the snapshot key.
+    let (mon, pt) = match drag_view_of(s, 1u64) { .Some(v) => v, .None => return }
+    pt.tree = pt.tree.swap_windows(2u32, 3u32)
+    let _ = store_per_tag_tree(mut s.model, mon.id, Monitor.selected_tags(mon), move pt)
+    let third = tiled_move_plan(s, second, Rect.center(mrt_slot(s, 3u32)))
+    assert third.cached_key != key
+}
+
+test "repeating the same preview rectangle does not re-show it" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = mrt_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let r = Rect { x: 10i32, y: 10i32, w: 100i32, h: 50i32 }
+        overlay_preview_show(mut rt, r)
+        assert rt.overlay.preview_shown
+        assert rt.overlay.preview_rect == Option<Rect>.Some(r)
+        let r2 = Rect { x: 20i32, y: 20i32, w: 80i32, h: 40i32 }
+        overlay_preview_show(mut rt, r2)
+        assert rt.overlay.preview_rect == Option<Rect>.Some(r2)
+        overlay_preview_hide(mut rt)
+        assert !rt.overlay.preview_shown
+        assert rt.overlay.preview_rect.is_none()
         Runtime.close(move rt)
     }
 }

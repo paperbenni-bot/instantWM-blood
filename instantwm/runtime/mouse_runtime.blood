@@ -865,6 +865,7 @@ fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: bool)
                     phase: .Moving, move_kind: .Tiled, last: p, ..d
                 })
                 rt.dirty_bar = true
+                set_pointer_cursor(mut rt, CURSOR_HAND1)
                 return []
             }
             .None => {}
@@ -877,6 +878,7 @@ fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: bool)
                 rt.tiled_resize = Option<TiledTreeResize>.Some(tr)
                 rt.title_drag = Option<TitleDrag>.None
                 let _ = pointer_grab_begin(mut rt)
+                set_pointer_cursor(mut rt, edge_cursor(edges))
                 return []
             }
             .None => {}
@@ -905,6 +907,7 @@ fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: bool)
         phase: .Moving, move_kind: kind, grab_geo: geo, move_start: anchor, last: p, ..d
     })
     rt.dirty_bar = true
+    set_pointer_cursor(mut rt, CURSOR_FLEUR)
     fx
 }
 
@@ -954,7 +957,8 @@ fn title_move_update(mut rt: Runtime, d: TitleDrag, p: Point) -> Vec<Effect> nee
             rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
             title_update_hover(mut rt, p, true)
             rt.title_drag = Option<TitleDrag>.Some(TitleDrag { last: p, ..d })
-            rt.dirty_bar = true
+            // Only the moved window is reconfigured; the bar is repainted by
+            // the hover update above when its cell actually changed.
             [.Configure { win: d.win, rect: geo }]
         }
         _ => [],
@@ -986,6 +990,7 @@ pub fn update_title_drag(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs {
         if next.phase == .Reordering {
             rt.title_drag = Option<TitleDrag>.Some(next)
             title_set_hover(mut rt, d.monitor_id, BarGesture.WinTitle(d.win), true)
+            set_pointer_cursor(mut rt, CURSOR_HAND1)
             return fx
         }
         for e in title_start_move(mut rt, next, p, false).view_of() { fx.push(e.clone()) }
@@ -1029,7 +1034,7 @@ pub fn finish_title_drag(
     if d.button != button { return Option<Vec<Effect>>.None }
     let p = Point { x, y }
     rt.title_drag = Option<TitleDrag>.None
-    match d.phase {
+    let out: Option<Vec<Effect>> = match d.phase {
         .Armed => {
             let fx = title_apply_click(mut rt, title_click_plan(d, p, DRAG_THRESHOLD))
             title_finish_hover(mut rt, p)
@@ -1071,6 +1076,10 @@ pub fn finish_title_drag(
             }
         },
     }
+    // The gesture that owned the cursor is over; a handed-off tree resize
+    // keeps its own resize shape.
+    if rt.tiled_resize.is_none() { restore_pointer_cursor(mut rt) }
+    out
 }
 
 fn title_apply_click(mut rt: Runtime, plan: TitleClick) -> Vec<Effect> needs { Backend } {
@@ -1206,6 +1215,7 @@ pub fn apply_bar_position(
             rt.tag_drag = Option<TagDragState>.Some(
                 TagDragState.new(mon_id, idx, Point { x, y }, button),
             )
+            set_pointer_cursor(mut rt, CURSOR_HAND1)
             []
         }
         .TitleDrag(w) => title_press(mut rt, w, button, x, y),
@@ -1295,7 +1305,7 @@ fn title_scale_window(mut rt: Runtime, win: u32, percent: u32) -> Vec<Effect> {
 }
 
 /// Finish an armed tag click/drag at the release position.
-pub fn apply_bar_release(mut rt: Runtime, button: u8, x: i32, y: i32) -> Vec<Effect> {
+pub fn apply_bar_release(mut rt: Runtime, button: u8, x: i32, y: i32) -> Vec<Effect> needs { Backend } {
     let drag = match rt.tag_drag.clone() {
         .Some(d) => d,
         .None => return [],
@@ -1307,7 +1317,7 @@ pub fn apply_bar_release(mut rt: Runtime, button: u8, x: i32, y: i32) -> Vec<Eff
         .None => Option<u32>.None,
     }
     let selected = selected_window_on(rt.state.model, drag.monitor_id)
-    match resolve_tag_release(drag, selected, final_tag, rt.last_mods) {
+    let out = match resolve_tag_release(drag, selected, final_tag, rt.last_mods) {
         .None => [],
         .View(mask) => {
             let _ = view_tags(mut rt.state.model, rt.state.model.selected_mon, mask, rt.state.config.tags.count)
@@ -1334,6 +1344,8 @@ pub fn apply_bar_release(mut rt: Runtime, button: u8, x: i32, y: i32) -> Vec<Eff
             []
         }
     }
+    restore_pointer_cursor(mut rt)
+    out
 }
 
 /// Track an armed tag drag: record the pointer, promote past the threshold
@@ -1405,6 +1417,20 @@ pub fn floating_edges_at(s: CoreState, p: Point) -> ResizeEdges {
     ResizeEdges.none()
 }
 
+/// Request one cursor shape, remembering it so a motion burst does not flood
+/// the backend with identical requests.
+pub fn set_pointer_cursor(mut rt: Runtime, shape: u32) needs { Backend } {
+    if shape != rt.last_cursor {
+        rt.last_cursor = shape
+        Backend.set_cursor(shape)
+    }
+}
+
+/// Put the pointer cursor back after a gesture (release, cancel or escape).
+pub fn restore_pointer_cursor(mut rt: Runtime) needs { Backend } {
+    set_pointer_cursor(mut rt, CURSOR_LEFT_PTR)
+}
+
 /// Set the cursor for the resize edge under the pointer (only when it
 /// changes, so a motion burst does not flood the backend). Floating windows
 /// offer their real border; tiled windows offer their border band seams.
@@ -1419,11 +1445,7 @@ pub fn update_resize_cursor(mut rt: Runtime, x: i32, y: i32) needs { Backend } {
             .None => ResizeEdges.none(),
         }
     }
-    let shape = edge_cursor(edges)
-    if shape != rt.last_cursor {
-        rt.last_cursor = shape
-        Backend.set_cursor(shape)
-    }
+    set_pointer_cursor(mut rt, edge_cursor(edges))
 }
 
 // ---------------------------------------------------------------------------
@@ -1545,6 +1567,10 @@ pub struct TiledMoveDrag {
     pub tags: u32,
     pub target: Option<InsertionTarget>,
     pub preview: Option<Rect>,
+    /// Key of the tree snapshot the cached target list was enumerated from.
+    pub cached_key: str,
+    /// The enumerated target slots for `cached_key` (empty until first plan).
+    pub cached_targets: Vec<InsertionTarget>,
 }
 
 /// Arm a tiled move for `win` when its monitor is in the Tiled presentation
@@ -1561,11 +1587,14 @@ pub fn tiled_move_begin(s: CoreState, win: u32, button: u8, start: Point) -> Opt
         tags: Monitor.selected_tags(mon),
         target: Option<InsertionTarget>.None,
         preview: Option<Rect>.None,
+        cached_key: "",
+        cached_targets: [],
     })
 }
 
-/// Plan the insertion under the pointer: enumerate targets for this drag,
-/// pick the one nearest the pointer and project its resulting source slot.
+/// Plan the insertion under the pointer: enumerate targets for this drag
+/// once per tree snapshot, pick the one nearest the pointer and project its
+/// resulting source slot when the selection actually changed.
 pub fn tiled_move_plan(s: CoreState, move d: TiledMoveDrag, p: Point) -> TiledMoveDrag {
     d.last = p
     let (mon, pt) = match drag_view_of(s, d.monitor_id) {
@@ -1577,20 +1606,39 @@ pub fn tiled_move_plan(s: CoreState, move d: TiledMoveDrag, p: Point) -> TiledMo
         }
     }
     let work = Monitor.work_rect(mon.clone())
-    let minimums = insertion_minimums(mon, s.config.layout.inner_gap)
-    let targets = insertion_targets(
-        pt.tree, work, Option<u32>.Some(d.win), s.config.layout.pointer_edge_fraction, minimums.clone(),
+    let minimums = insertion_minimums(mon.clone(), s.config.layout.inner_gap)
+    // The target list only depends on the tree snapshot and the monitor
+    // geometry: reuse it while neither changed (a drag keeps both fixed).
+    let key = insertion_targets_key(
+        pt.tree.clone(), work, s.config.layout.pointer_edge_fraction,
+        s.config.layout.inner_gap, mon.clients.len(),
     )
-    match target_at_point(targets, p) {
+    let cache_hit = d.cached_key == key
+    let targets = if cache_hit {
+        d.cached_targets.clone()
+    } else {
+        insertion_targets(
+            pt.tree.clone(), work, Option<u32>.Some(d.win),
+            s.config.layout.pointer_edge_fraction, minimums.clone(),
+        )
+    };
+    match target_at_point(targets.clone(), p) {
         .Some(t) => {
+            let selection_same = cache_hit && d.target == Option<InsertionTarget>.Some(t)
             d.target = Option<InsertionTarget>.Some(t)
-            d.preview = target_preview(pt.tree, d.win, t, work, minimums)
+            // Projecting the preview is another full tree plan; it can only
+            // change when the selected target or the tree did.
+            if !selection_same {
+                d.preview = target_preview(pt.tree, d.win, t, work, minimums)
+            }
         }
         .None => {
             d.target = Option<InsertionTarget>.None
             d.preview = Option<Rect>.None
         }
     }
+    d.cached_key = key
+    d.cached_targets = targets
     d
 }
 
@@ -2167,6 +2215,8 @@ pub struct OverlayState {
     pub preview_wins: [u32; 4],
     pub preview_ready: bool,
     pub preview_shown: bool,
+    /// Rectangle the preview strips currently show (skip unchanged updates).
+    pub preview_rect: Option<Rect>,
     /// Full-screen surface of the slop path.
     pub path_win: u32,
     pub path_ready: bool,
@@ -2178,6 +2228,7 @@ pub struct OverlayState {
 pub fn OverlayState.new() -> OverlayState {
     OverlayState {
         preview_wins: [0u32; 4], preview_ready: false, preview_shown: false,
+        preview_rect: Option<Rect>.None,
         path_win: 0u32, path_ready: false, path_shown: false, grab_win: 0u32,
     }
 }
@@ -2228,7 +2279,9 @@ pub fn pointer_grab_end(mut rt: Runtime) needs { Backend } {
     if rt.overlay.grab_win != 0u32 { Backend.apply(.UnmapWin(rt.overlay.grab_win)) }
 }
 
-/// Show (or update) the hollow insertion preview at `rect`.
+/// Show (or update) the hollow insertion preview at `rect`. Repeating the
+/// same rectangle is a no-op: four Configures, four paints and four maps per
+/// motion sample would otherwise be sent even when the target did not move.
 pub fn overlay_preview_show(mut rt: Runtime, rect: Rect) needs { Backend } {
     let ov = rt.overlay
     if !ov.preview_ready {
@@ -2238,6 +2291,10 @@ pub fn overlay_preview_show(mut rt: Runtime, rect: Rect) needs { Backend } {
             i += 1
         }
         ov.preview_ready = true
+    }
+    if ov.preview_shown && ov.preview_rect == Option<Rect>.Some(rect) {
+        rt.overlay = ov
+        return
     }
     let strips = preview_strips(rect, PREVIEW_EDGE_PX)
     let color = PaintColor.of(rt.state.config.colors.border.snap)
@@ -2255,13 +2312,20 @@ pub fn overlay_preview_show(mut rt: Runtime, rect: Rect) needs { Backend } {
         i += 1
     }
     ov.preview_shown = true
+    ov.preview_rect = Option<Rect>.Some(rect)
     rt.overlay = ov
 }
 
 /// Hide the insertion preview strips.
 pub fn overlay_preview_hide(mut rt: Runtime) needs { Backend } {
     let ov = rt.overlay
-    if !ov.preview_shown { return }
+    if !ov.preview_shown {
+        if ov.preview_rect.is_some() {
+            ov.preview_rect = Option<Rect>.None
+            rt.overlay = ov
+        }
+        return
+    }
     let i: u64 = 0
     while i < 4u64 {
         let win = ov.preview_wins[i]
@@ -2269,6 +2333,7 @@ pub fn overlay_preview_hide(mut rt: Runtime) needs { Backend } {
         i += 1
     }
     ov.preview_shown = false
+    ov.preview_rect = Option<Rect>.None
     rt.overlay = ov
 }
 
@@ -2328,6 +2393,7 @@ pub fn finish_tiled_move(mut rt: Runtime, button: u8) -> bool needs { Backend } 
     pointer_grab_end(mut rt)
     let changed = tiled_move_apply(mut rt.state, d)
     if changed { rt.dirty_layout = true }
+    restore_pointer_cursor(mut rt)
     true
 }
 
@@ -2345,6 +2411,7 @@ pub fn finish_tiled_resize(mut rt: Runtime, button: u8) -> bool needs { Backend 
     if d.button != button { return false }
     rt.tiled_resize = Option<TiledTreeResize>.None
     pointer_grab_end(mut rt)
+    restore_pointer_cursor(mut rt)
     true
 }
 
@@ -2353,6 +2420,7 @@ pub fn slop_start(mut rt: Runtime, win: u32, button: u8, p: Point) -> bool needs
     if managed_client_of(rt.state.model, win).is_none() { return false }
     rt.slop = Option<SlopGesture>.Some(slop_begin(win, button, p))
     let _ = pointer_grab_begin(mut rt)
+    set_pointer_cursor(mut rt, CURSOR_HAND1)
     true
 }
 
@@ -2373,6 +2441,7 @@ pub fn finish_slop(mut rt: Runtime, button: u8) -> Vec<Effect> needs { Backend }
     rt.slop = Option<SlopGesture>.None
     overlay_path_hide(mut rt)
     pointer_grab_end(mut rt)
+    restore_pointer_cursor(mut rt)
     let bounds = match slop_bounds(g.points.clone()) { .Some(r) => r, .None => return [] }
     let c = match managed_client_of(rt.state.model, g.win) { .Some(c) => c, .None => return [] }
     let origin = monitor_layout_origin(rt.state.model)
@@ -2398,4 +2467,7 @@ pub fn cancel_pointer_drags(mut rt: Runtime) needs { Backend } {
     overlay_preview_hide(mut rt)
     overlay_path_hide(mut rt)
     pointer_grab_end(mut rt)
+    // A tag drag is not cancelled here; if it still owns the pointer its
+    // hand cursor stays.
+    if !pointer_gesture_active(rt) { restore_pointer_cursor(mut rt) }
 }

@@ -1010,3 +1010,52 @@ test "x11 title press drag reorders the bar through real pointer motion" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Motion coalescing and drag-time animation policy
+// ---------------------------------------------------------------------------
+
+test "motion coalescing keeps only the newest sample during a gesture" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        rt.tag_drag = Option<TagDragState>.Some(TagDragState.new(1u64, 0u64, Point { x: 0, y: 0 }, 1u8))
+        let c = MotionCoalescer.new()
+        assert MotionCoalescer.push(mut c, rt, .Motion { x: 1i32, y: 1i32 }).is_empty()
+        assert MotionCoalescer.push(mut c, rt, .Motion { x: 2i32, y: 2i32 }).is_empty()
+        // A non-motion event flushes the newest sample before itself.
+        let ready = MotionCoalescer.push(mut c, rt, .ButtonRelease {
+            target: ButtonTarget.Root, button: 1u8, x: 2i32, y: 2i32,
+        })
+        assert ready.len() == 2u64
+        match ready[0] {
+            .Motion { x, y } => { assert x == 2i32; assert y == 2i32 },
+            _ => assert false,
+        }
+        // A tail sample is flushed by finish.
+        assert MotionCoalescer.push(mut c, rt, .Motion { x: 3i32, y: 3i32 }).is_empty()
+        assert MotionCoalescer.finish(mut c).len() == 1u64
+        // Without a captured gesture every sample passes straight through.
+        rt.tag_drag = Option<TagDragState>.None
+        assert MotionCoalescer.push(mut c, rt, .Motion { x: 4i32, y: 4i32 }).len() == 1u64
+        Runtime.close(move rt)
+    }
+}
+
+test "a pointer gesture bypasses configure animations" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        // Seed a displayed origin so an un-gestured Configure would animate.
+        let from = Rect { x: 0i32, y: 0i32, w: 10i32, h: 10i32 }
+        let to = Rect { x: 100i32, y: 100i32, w: 50i32, h: 50i32 }
+        AnimationQueue.remember(mut rt.animations, 7u32, from)
+        rt.tag_drag = Option<TagDragState>.Some(TagDragState.new(1u64, 0u64, Point { x: 0, y: 0 }, 1u8))
+        let fx: Vec<Effect> = [.Configure { win: 7u32, rect: to }]
+        let out = enqueue_animations(mut rt, fx, 0u64)
+        assert out.len() == 1u64
+        assert rt.animations.entries.is_empty()
+        assert AnimationQueue.displayed_rect(rt.animations, 7u32) == Option<Rect>.Some(to)
+        Runtime.close(move rt)
+    }
+}

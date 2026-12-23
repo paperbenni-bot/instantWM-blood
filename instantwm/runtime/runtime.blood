@@ -900,6 +900,7 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
             .Some(d) => {
                 rt.tiled_resize = Option<TiledTreeResize>.Some(d)
                 let _ = pointer_grab_begin(mut rt)
+                set_pointer_cursor(mut rt, edge_cursor(tiled_edges))
                 return []
             }
             .None => {}
@@ -910,25 +911,30 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
             .Some(d) => {
                 rt.tiled_move = Option<TiledMoveDrag>.Some(d)
                 let _ = pointer_grab_begin(mut rt)
+                set_pointer_cursor(mut rt, CURSOR_HAND1)
                 return []
             }
             .None => {}
         }
     }
     // Floating window border: a press on the edge starts a resize.
+    let float_edges = edge_hit(c.geo, p, threshold)
     if button == 1u8 && cleaned == 0u16 && c.mode.placement == .Floating
-        && ResizeEdges.any(edge_hit(c.geo, p, threshold)) {
+        && ResizeEdges.any(float_edges) {
         Backend.begin_interactive(win, true)
+        set_pointer_cursor(mut rt, edge_cursor(float_edges))
         return []
     }
     // Super+drag: interactive move (LMB) / resize (RMB).
     if cleaned & MOD_SUPER != 0u16 {
         if button == 1u8 {
             Backend.begin_interactive(win, false)
+            set_pointer_cursor(mut rt, CURSOR_FLEUR)
             return []
         }
         if button == 3u8 {
             Backend.begin_interactive(win, true)
+            set_pointer_cursor(mut rt, CURSOR_FLEUR)
             return []
         }
     }
@@ -961,7 +967,11 @@ fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i
     if finish_tiled_move(mut rt, button) { return [] }
     if finish_tiled_resize(mut rt, button) { return [] }
     if rt.slop.is_some() { return finish_slop(mut rt, button) }
-    apply_bar_release(mut rt, button, x, y)
+    let out = apply_bar_release(mut rt, button, x, y)
+    // Interactive drags run inside the backend (it owns the grab and the
+    // cursor), so nothing above tracks them; put the pointer cursor back.
+    if !pointer_gesture_active(rt) { restore_pointer_cursor(mut rt) }
+    out
 }
 
 /// Compiled default button bindings (subset of buttons.rs). Root bindings
@@ -1012,7 +1022,8 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
     // Bar hover, armed tag drag tracking and floating-edge cursors.
     update_tag_drag(mut rt, x, y)
     if update_bar_hover(mut rt, x, y) { rt.dirty_bar = true }
-    update_resize_cursor(mut rt, x, y)
+    // A captured tag drag owns the cursor until release.
+    if rt.tag_drag.is_none() { update_resize_cursor(mut rt, x, y) }
 
     // hover selection: pointer over a monitor selects it (focus follows
     // mouse policy gates client focusing, not monitor selection).
@@ -1038,7 +1049,6 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
         while i > 0 {
             i -= 1
             let w = z.get(i) ?? 0u32
-            match mon.clients.get_cloned(mon.clients.len()) { .Some(_) => {}, .None => {} }
             for c in mon.clients.view_of() {
                 if c.win == w && Client.is_visible(c.clone(), sel) && Rect.contains_point(c.geo, Point { x, y }) {
                     hovered = .Some(w)
@@ -1312,6 +1322,53 @@ pub fn reconcile_monitors(mut rt: Runtime, outs: Vec<BackendOutput>) -> Vec<Effe
     fx
 }
 
+/// Collapses a run of pointer motion samples into the newest one while a
+/// pointer gesture owns the pointer. Non-motion events flush the pending
+/// sample first, so a release always sees the final position (Rust drains the
+/// same way while a native interaction grab is active).
+pub struct MotionCoalescer { pub pending: Option<BackendEvent> }
+pub fn MotionCoalescer.new() -> MotionCoalescer { MotionCoalescer { pending: Option<BackendEvent>.None } }
+
+/// Feed one event; returns the events that are ready to dispatch, in order.
+pub fn MotionCoalescer.push(mut c: MotionCoalescer, rt: Runtime, move ev: BackendEvent) -> Vec<BackendEvent> {
+    let out: Vec<BackendEvent> = []
+    match ev {
+        .Motion { .. } | .RawMotion if pointer_gesture_active(rt) => {
+            c.pending = Option<BackendEvent>.Some(ev)
+        }
+        _ => {
+            match c.pending {
+                .Some(m) => {
+                    c.pending = Option<BackendEvent>.None
+                    out.push(m)
+                }
+                .None => {}
+            }
+            out.push(move ev)
+        }
+    }
+    out
+}
+
+/// Flush the last pending sample at the end of a drain.
+pub fn MotionCoalescer.finish(mut c: MotionCoalescer) -> Vec<BackendEvent> {
+    match c.pending {
+        .Some(m) => {
+            c.pending = Option<BackendEvent>.None
+            [m]
+        }
+        .None => [],
+    }
+}
+
+/// Handle one backend event and apply its effects (with animation
+/// interception) immediately. The run loop drains events through this.
+fn dispatch_event_now(mut rt: Runtime, ev: BackendEvent) needs { Backend, std.sys.Host } {
+    let fx = handle_event(mut rt, ev)
+    let now = std.sys.Clock.now()
+    apply_effects(enqueue_animations(mut rt, fx, now))
+}
+
 /// Entry point: the whole loop. Registers the backend and IPC fds, drains
 /// events per tick, applies effects, ticks the status source and IPC server,
 /// repaints dirty bars and flushes. Stops when the state says so.
@@ -1357,17 +1414,25 @@ pub fn run(mut rt: Runtime) needs {
         let events: Vec<std.sys.PollEvent> = []
         let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(timeout))? } catch { std.sys.IoError { .. } => 0u64 }
         let guard: u64 = 0
+        // While a pointer gesture owns the pointer, a run of motion samples is
+        // collapsed to its newest one (the Rust event drain does the same): the
+        // intermediate positions have no observable effect and each one would
+        // otherwise re-plan the drag and repaint the bar.
+        let motion = MotionCoalescer.new()
         loop {
             match Backend.next_event() {
                 .Some(ev) => {
-                    let fx = handle_event(mut rt, ev)
-                    let now = std.sys.Clock.now()
-                    apply_effects(enqueue_animations(mut rt, fx, now))
                     guard += 1
                     if guard > 10000 { break }
+                    for ready in MotionCoalescer.push(mut motion, rt, move ev).view_of() {
+                        dispatch_event_now(mut rt, ready.clone())
+                    }
                 }
                 .None => break,
             }
+        }
+        for ready in MotionCoalescer.finish(mut motion).view_of() {
+            dispatch_event_now(mut rt, ready.clone())
         }
 
         // D-Bus: one bounded pump of both connections per tick.
@@ -1748,7 +1813,15 @@ pub fn enqueue_animations(mut rt: Runtime, fx: Vec<Effect>, now_ns: u64) -> Vec<
     for e in fx.view_of() {
         match e.clone() {
             .Configure { win, rect } => {
-                if !AnimationQueue.start(mut rt.animations, win, rect, now_ns, rt.state.config.animations.clone()) {
+                // An interactive drag tracks the pointer 1:1 (the Rust
+                // interactive move applies geometry directly). Animating it
+                // would queue a frame per motion sample, keep the loop at
+                // frame rate, and repaint the bar for every frame.
+                if pointer_gesture_active(rt) {
+                    AnimationQueue.forget(mut rt.animations, win)
+                    AnimationQueue.remember(mut rt.animations, win, rect)
+                    out.push(e.clone())
+                } else if !AnimationQueue.start(mut rt.animations, win, rect, now_ns, rt.state.config.animations.clone()) {
                     out.push(e.clone())
                 }
             }
