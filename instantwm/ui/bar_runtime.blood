@@ -495,6 +495,146 @@ pub fn bar_position_at_root_tray_menu(
 }
 
 // ---------------------------------------------------------------------------
+// Title strip geometry (src/bar/model.rs title ranges, src/mouse/drag/title.rs)
+// ---------------------------------------------------------------------------
+
+/// The title-cell ranges of one bar, in bar order (index = title slot).
+///
+/// Exactly the strip `paint_snapshot` paints and `hit_test_with` resolves:
+/// between the left cells (start menu, tags, layout symbol, shutdown) and the
+/// status area (or the systray strip when no status line is shown). Reusing
+/// the same geometry keeps a title drag's swap targets identical to the cells
+/// the user sees.
+pub fn bar_title_ranges(snap: MonitorBarSnapshot, widths: Widths) -> Vec<BarHitSlot> {
+    let out: Vec<BarHitSlot> = []
+    if snap.titles.is_empty() { return out }
+    let shutdown_end = bar_status_start(snap.clone(), widths.clone())
+    let systray_width = if snap.external_right_width > 0 { snap.external_right_width } else { 0 }
+    let status_bounds = if snap.is_selected_monitor {
+        match snap.status {
+            .Some(content) => status_layout_bounds(
+                Rect { x: shutdown_end, y: 0, w: bar_max_i32(snap.rect.w - systray_width - shutdown_end, 0), h: snap.rect.h },
+                content.blocks, snap.horizontal_padding / 2, widths,
+            ),
+            .None => Rect { x: 0, y: 0, w: 0, h: 0 },
+        }
+    } else {
+        Rect { x: 0, y: 0, w: 0, h: 0 }
+    }
+    let title_end_x = if status_bounds.w > 0 { status_bounds.x } else { snap.rect.w - systray_width }
+    let title_width = bar_max_i32(title_end_x - shutdown_end, 0)
+    let cell_widths = bar_distribute_cells(title_width, snap.titles.len().to_i32())
+    let x = shutdown_end
+    let index: u64 = 0
+    for w in cell_widths.view_of() {
+        out.push(BarHitSlot { idx: index, start: x, end: x + w.clone() })
+        x += w.clone()
+        index += 1u64
+    }
+    out
+}
+
+/// Title slot containing bar-local `x` (Rust `title_hit_slot`).
+pub fn title_hit_slot(ranges: Vec<BarHitSlot>, x: i32) -> Option<u64> {
+    for r in ranges.view_of() {
+        if x >= r.start && x < r.end { return Option<u64>.Some(r.idx) }
+    }
+    Option<u64>.None
+}
+
+/// Bar-local x of a root point on `mon`'s top bar, or None when the bar is
+/// hidden or the point is elsewhere (Rust `bar_local_x_on_monitor`).
+pub fn bar_local_x_on_monitor(mon: Monitor, p: Point) -> Option<i32> {
+    if !Monitor.shows_bar(mon.clone()) { return Option<i32>.None }
+    let r = bar_top_rect(mon.clone())
+    if p.y < r.y || p.y >= r.y + r.h { return Option<i32>.None }
+    if p.x < mon.rect.x || p.x >= Rect.right(mon.rect) { return Option<i32>.None }
+    Option<i32>.Some(p.x - r.x)
+}
+
+/// The window whose title cell is under `root` on `mon_id`'s bar
+/// (Rust `title_strip_target`): the painted title ranges resolved against the
+/// live bar client order, so a reorder immediately changes the next target.
+pub fn title_strip_target(
+    s: CoreState, mon_id: u64, p: Point, tray: Vec<StatusNotifierItem>,
+) -> Option<u32> {
+    let mon = match monitor_by_id(s.model, mon_id) { .Some(m) => m, .None => return Option<u32>.None }
+    let local_x = match bar_local_x_on_monitor(mon.clone(), p) { .Some(x) => x, .None => return Option<u32>.None }
+    let order = bar_client_order(s.model, mon_id)
+    let rect = bar_top_rect(mon.clone())
+    let snap = bar_snapshot_for_monitor_tray(s, mon.clone(), rect, tray)
+    let ranges = bar_title_ranges(snap, mon.bar_widths.clone())
+    // A bar whose rendered range count no longer matches the live order has
+    // no trustworthy title identity under the pointer (Rust filters the same).
+    if ranges.len() != order.len() { return Option<u32>.None }
+    match title_hit_slot(ranges, local_x) {
+        .Some(slot) => {
+            let w = order.get(slot) ?? return Option<u32>.None
+            Option<u32>.Some(w.clone())
+        }
+        .None => Option<u32>.None,
+    }
+}
+
+/// Which part of the model a bar-title swap changed.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum TitleSwap { Unchanged, Stack, Tree }
+
+/// Exchange two positions of a monitor's focus stack.
+fn monitor_swap_stack(mut mon: Monitor, first: u32, second: u32) -> bool {
+    let i: i64 = -1
+    let j: i64 = -1
+    let k: u64 = 0
+    for w in mon.stack.view_of() {
+        if w.clone() == first { i = k.to_i64() }
+        if w.clone() == second { j = k.to_i64() }
+        k += 1u64
+    }
+    if i < 0 || j < 0 { return false }
+    let ii = i.to_u64()
+    let jj = j.to_u64()
+    if ii == jj { return false }
+    let old = std.mem.take(mut mon.stack)
+    let out: Vec<u32> = []
+    let n: u64 = 0
+    for w in move old {
+        if n == ii { out.push(second) }
+        else if n == jj { out.push(first) }
+        else { out.push(w) }
+        n += 1u64
+    }
+    mon.stack = move out
+    true
+}
+
+/// Exchange two entries of the bar title strip on `mon_id`
+/// (Rust `swap_bar_titles`): a maximized tiled pair swaps tree leaves, every
+/// other pair swaps focus-stack positions. Order changes commit immediately.
+pub fn bar_title_order_swap(mut s: CoreState, mon_id: u64, first: u32, second: u32) -> TitleSwap {
+    let order = bar_client_order(s.model, mon_id)
+    if !order.contains(first) || !order.contains(second) { return .Unchanged }
+    let mi = match Model.monitor_index(s.model, mon_id) { .Some(i) => i, .None => return .Unchanged }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return .Unchanged }
+    let sel = Monitor.selected_tags(mon.clone())
+    let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+    let tree_order = tiled_tree_order(s.model, mon_id)
+    if pt.presentation == .Maximized && tree_order.contains(first) && tree_order.contains(second) {
+        let before = pt.tree.leaves()
+        let tree = pt.tree.swap_windows(first, second)
+        if tree.leaves() == before { return .Unchanged }
+        pt.tree = move tree
+        mon.per_tag.insert(sel, move pt)
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+        return .Tree
+    }
+    if monitor_swap_stack(mut mon, first, second) {
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+        return .Stack
+    }
+    .Unchanged
+}
+
+// ---------------------------------------------------------------------------
 // Snapshot + paint list
 // ---------------------------------------------------------------------------
 

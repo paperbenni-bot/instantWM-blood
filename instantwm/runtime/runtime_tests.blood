@@ -883,3 +883,130 @@ test "every chooser cancels with escape" {
         Runtime.close(move rt)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Native X11 title drag (bar press -> real motion -> release)
+// ---------------------------------------------------------------------------
+
+/// First root x inside `win`'s title cell on monitor 1's bar.
+fn rtt_title_cell_x(s: CoreState, win: u32) -> i32 {
+    let i: i32 = 0
+    while i < 1280 {
+        if title_strip_target(s, 1u64, Point { x: i, y: 10 }, []) == Option<u32>.Some(win) {
+            return i + 8
+        }
+        i += 1
+    }
+    -1
+}
+
+test "x11 title press drag reorders the bar through real pointer motion" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return } // no DISPLAY: nothing to test
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        provide { X11Backend(h), X11TextMetrics } {
+            let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+            cfg.tags.count = 3u32
+            let model = Model.new()
+            let mon = Monitor.new(
+                1u64, 0i32, "DP-1", Rect { x: 0, y: 0, w: scr.width, h: scr.height },
+                tag_template(cfg.tags.clone()),
+            )
+            mon.bar_height = 30i32
+            mon.horizontal_padding = 20i32
+            mon.startmenu_size = 30i32
+            model.monitors.push(mon)
+            model.selected_mon = 1u64
+            let state = CoreState.new(move model, move cfg)
+            let rt = Runtime.new(move state, StatusSource.new(), IpcServer.empty())
+            for w in [501u32, 502u32] {
+                let c = Client.new(w.clone())
+                c.tags = tag_raw(tag_single(1))
+                let _ = Model.add_client(mut rt.state.model, 1u64, move c)
+            }
+            paint_bars(mut rt.state)
+            let bar_win = rt.state.model.monitors[0].bar_win
+            assert bar_win != 0u32
+            let order = bar_client_order(rt.state.model, 1u64)
+            assert order.len() == 2u64
+            let first = order[0]
+            let second = order[1]
+            let x1 = rtt_title_cell_x(rt.state, first)
+            let x2 = rtt_title_cell_x(rt.state, second)
+            assert x1 >= 0i32 && x2 >= 0i32 && x1 != x2
+
+            // Press on the first title cell through the backend event path.
+            let fx = handle_event(mut rt, .ButtonPress {
+                target: ButtonTarget.Bar(bar_win), button: 1u8, x: x1, y: 10i32, mods: 0u16,
+            })
+            apply_effects(fx)
+            assert rt.title_drag.is_some()
+
+            // Route real pointer motion to the bar window, warp across the
+            // threshold inside the strip, then onto the neighbour's cell.
+            assert XcbHost.grab_pointer(bar_win.to_u64()) == 1
+            let _ = XcbHost.warp_pointer(x1 + DRAG_THRESHOLD + 2i32, 10i32)
+            let rounds: u64 = 0
+            while rounds < 16u64 {
+                let g: WmGeometry = WmGeometry { x: 0, y: 0, w: 0, h: 0, border: 0 }
+                let _ = XcbHost.get_geometry(scr.root.to_u64(), mut g)
+                let guard: u64 = 0
+                loop {
+                    match Backend.next_event() {
+                        .Some(ev) => {
+                            let fx = handle_event(mut rt, ev)
+                            apply_effects(fx)
+                        }
+                        .None => break,
+                    }
+                    guard += 1u64
+                    if guard > 128u64 { break }
+                }
+                rounds += 1u64
+                let reordering = match rt.title_drag.clone() {
+                    .Some(d) => d.phase == TitleDragPhase.Reordering,
+                    .None => false,
+                }
+                if reordering { break }
+            }
+            match rt.title_drag.clone() {
+                .Some(d) => assert d.phase == TitleDragPhase.Reordering,
+                .None => assert false,
+            }
+
+            let _ = XcbHost.warp_pointer(x2, 10i32);
+            let rounds2: u64 = 0
+            while rounds2 < 16u64 {
+                let g: WmGeometry = WmGeometry { x: 0, y: 0, w: 0, h: 0, border: 0 }
+                let _ = XcbHost.get_geometry(scr.root.to_u64(), mut g)
+                let guard: u64 = 0
+                loop {
+                    match Backend.next_event() {
+                        .Some(ev) => {
+                            let fx = handle_event(mut rt, ev)
+                            apply_effects(fx)
+                        }
+                        .None => break,
+                    }
+                    guard += 1u64
+                    if guard > 128u64 { break }
+                }
+                rounds2 += 1u64
+                if bar_client_order(rt.state.model, 1u64) == [second, first] { break }
+            }
+            let _ = XcbHost.ungrab_pointer()
+
+            // The model reordered while the pointer stayed on the strip.
+            assert bar_client_order(rt.state.model, 1u64) == [second, first]
+
+            let _ = handle_event(mut rt, .ButtonRelease {
+                target: ButtonTarget.Bar(bar_win), button: 1u8, x: x2, y: 10i32,
+            })
+            assert rt.title_drag.is_none()
+            Runtime.close(move rt)
+        }
+    }
+}

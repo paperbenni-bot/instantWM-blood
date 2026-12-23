@@ -18,6 +18,8 @@ pub struct Runtime {
     pub bar_hover: Option<BarHoverState>,
     /// Armed tag click/drag, if any.
     pub tag_drag: Option<TagDragState>,
+    /// Captured title-bar click/drag (bar title or client title area).
+    pub title_drag: Option<TitleDrag>,
     /// Tiled move/reorder drag (Super+LMB on a tiled window).
     pub tiled_move: Option<TiledMoveDrag>,
     /// Tiled tree-resize drag (edge press on a tiled window).
@@ -92,6 +94,7 @@ pub fn Runtime.new_with_dbus(
         ipc_server,
         bar_hover: Option<BarHoverState>.None,
         tag_drag: Option<TagDragState>.None,
+        title_drag: Option<TitleDrag>.None,
         tiled_move: Option<TiledMoveDrag>.None,
         tiled_resize: Option<TiledTreeResize>.None,
         slop: Option<SlopGesture>.None,
@@ -241,7 +244,8 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
     match ev {
         .KeyPress { keysym, mods, code } => {
             let _ = code
-            let gesture_active = rt.tiled_move.is_some() || rt.tiled_resize.is_some() || rt.slop.is_some()
+            let gesture_active = rt.tiled_move.is_some() || rt.tiled_resize.is_some()
+                || rt.slop.is_some() || rt.title_drag.is_some()
             if gesture_active && keysym == XK_ESCAPE {
                 // Escape abandons a pointer gesture; its grab ends on release.
                 cancel_pointer_drags(mut rt)
@@ -299,8 +303,9 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
         }
         .Leave { win } => {
             rt.hover_win = .None
-            // Leaving a bar window drops its hover gesture.
-            if bar_owner(rt.state.model, win).is_some() {
+            // Leaving a bar window drops its hover gesture, unless a captured
+            // drag owns the hover (Rust keeps the drag presentation).
+            if bar_owner(rt.state.model, win).is_some() && rt.title_drag.is_none() {
                 rt.bar_hover = Option<BarHoverState>.None
                 rt.dirty_bar = true
             }
@@ -871,8 +876,9 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
 }
 
 /// Press on a client: floating-edge resize, Super+drag move/resize, compiled
-/// chord, or plain focus+raise. Title-bar drags are not modeled: this backend
-/// has no title area on clients, so Super+LMB anywhere on the client moves.
+/// chord, or plain focus+raise. Client-side title bars are not modeled (this
+/// backend draws none), so Super+LMB anywhere on the client moves; the bar's
+/// title cells are handled by the title drag subsystem in mouse_runtime.
 fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: u16) -> Vec<Effect> needs { Backend } {
     let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
     let p = Point { x, y }
@@ -889,7 +895,7 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
     } else {
         tiled_resize_edges_at_border(rt.state, win, p)
     }
-    if resize_press && ResizeEdges.any(tiled_edges) {
+    if resize_press && ResizeEdges.any(tiled_edges) && !pointer_gesture_active(rt) {
         match tiled_resize_begin(rt.state, win, button, tiled_edges, p) {
             .Some(d) => {
                 rt.tiled_resize = Option<TiledTreeResize>.Some(d)
@@ -899,7 +905,7 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
             .None => {}
         }
     }
-    if button == 1u8 && cleaned == MOD_SUPER {
+    if button == 1u8 && cleaned == MOD_SUPER && !pointer_gesture_active(rt) {
         match tiled_move_begin(rt.state, win, button, p) {
             .Some(d) => {
                 rt.tiled_move = Option<TiledMoveDrag>.Some(d)
@@ -948,6 +954,10 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
 /// press-time mask is used.
 fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32) -> Vec<Effect> needs { Backend } {
     let _ = target
+    match finish_title_drag(mut rt, button, x, y) {
+        .Some(fx) => return fx,
+        .None => {}
+    }
     if finish_tiled_move(mut rt, button) { return [] }
     if finish_tiled_resize(mut rt, button) { return [] }
     if rt.slop.is_some() { return finish_slop(mut rt, button) }
@@ -993,6 +1003,9 @@ fn try_start_draw(mut rt: Runtime, keysym: u32, mods: u16) -> bool needs { Backe
 }
 
 fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend } {
+    // A captured title drag owns the pointer: it may reorder the strip, move
+    // the window or hand off to the tiled move/resize machinery.
+    if rt.title_drag.is_some() { return update_title_drag(mut rt, x, y) }
     if rt.tiled_move.is_some() { update_tiled_move(mut rt, x, y); return [] }
     if rt.tiled_resize.is_some() { update_tiled_resize(mut rt, x, y); return [] }
     if rt.slop.is_some() { update_slop(mut rt, x, y); return [] }
@@ -1049,6 +1062,9 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
 
 fn handle_hover(mut rt: Runtime, win: u32) -> Vec<Effect> {
     if rt.state.config.window.ffm == .Off { return [] }
+    // A captured pointer gesture owns focus until it ends; hover must not
+    // steal it from under a drag.
+    if pointer_gesture_active(rt) { return [] }
     if win == 0 { rt.hover_win = .None; return [] }
     // Only managed clients take focus. A pointer enter on the bar (or any
     // other non-client window) must not become the selected "client": that

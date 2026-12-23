@@ -204,6 +204,12 @@ pub enum BarPress {
     Key(KeyAction),
     /// Arm a tag click/drag for this 0-based tag index.
     DragTag(u64),
+    /// Arm a title click/drag for this window (Rust WindowTitleMouseHandler).
+    TitleDrag(u32),
+    /// Move this window within the focus stack (Shift+wheel on a title).
+    ReorderWindow { win: u32, dir: StackDirection },
+    /// Scale this window around its monitor centre (Ctrl+wheel on a title).
+    ScaleWindow { win: u32, percent: u32 },
     FocusWindow(u32),
     CloseWindow(u32),
     ToggleLockWindow(u32),
@@ -254,25 +260,25 @@ fn bar_title_press(win: u32, button: u8, mods: u16) -> BarPress {
         1u8 => if mods & MOD_SUPER != 0u16 {
             BarPress.Key(named_action("edge_scratchpad_toggle"))
         } else {
-            BarPress.FocusWindow(win)
+            BarPress.TitleDrag(win)
         },
         2u8 => BarPress.CloseWindow(win),
         3u8 => if mods & MOD_SUPER != 0u16 {
             bar_spawn(["instantnotify"])
         } else {
-            BarPress.FocusWindow(win)
+            BarPress.TitleDrag(win)
         },
         4u8 => if mods & MOD_SHIFT != 0u16 {
-            BarPress.None // reorder is not in the action catalog yet
+            BarPress.ReorderWindow { win, dir: .Previous }
         } else if mods & MOD_CONTROL != 0u16 {
-            BarPress.None // aspect scale is not in the action catalog yet
+            BarPress.ScaleWindow { win, percent: 110u32 }
         } else {
             BarPress.Key(named_action("focus_prev"))
         },
         5u8 => if mods & MOD_SHIFT != 0u16 {
-            BarPress.None
+            BarPress.ReorderWindow { win, dir: .Next }
         } else if mods & MOD_CONTROL != 0u16 {
-            BarPress.None
+            BarPress.ScaleWindow { win, percent: 90u32 }
         } else {
             BarPress.Key(named_action("focus_next"))
         },
@@ -484,6 +490,652 @@ pub fn resolve_tag_release(
 }
 
 // ---------------------------------------------------------------------------
+// Title-bar drag (src/mouse/drag/title.rs)
+// ---------------------------------------------------------------------------
+//
+// A press on a bar title cell captures the pointer until release. Below the
+// drag threshold it stays a click (hide/focus/properties). Past it, the
+// interaction either reorders the title strip (while the pointer stays on it)
+// or converts into an ordinary window move (floating) / tiled insertion
+// (multi-window tiling) / tree resize (right button). Leaving the strip is
+// one-way: coming back keeps move semantics.
+//
+// Rust keeps this in one `PointerInteractionState` capture, which is also what
+// keeps a tag drag and a title drag from running together. The port mirrors
+// that with one owning field per gesture and a shared `pointer_gesture_active`
+// gate before any begin.
+
+/// Where a title press started: a bar title cell or a client title area.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum TitleDragOrigin { BarTitle, Client }
+
+/// Armed (click pending) -> Reordering (bar title strip) or Moving (window).
+@derive(std.Eq, std.Show, std.Copy)
+pub enum TitleDragPhase { Armed, Reordering, Moving }
+
+/// The active operation of a Moving title drag.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum TitleMoveKind { None, Free, Tiled, Resize, TreeResize }
+
+/// A title-bar press captured until release. Mirrors Rust
+/// `ArmedWindowDrag` plus the `WindowDragState::Reordering` variant.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct TitleDrag {
+    pub win: u32,
+    pub button: u8,
+    pub origin: TitleDragOrigin,
+    pub start: Point,
+    pub last: Point,
+    pub monitor_id: u64,
+    /// Tag view the press started on (per-tag tree lookup key).
+    pub tags: u32,
+    pub was_focused: bool,
+    pub was_hidden: bool,
+    pub suppress_click_action: bool,
+    pub phase: TitleDragPhase,
+    pub move_kind: TitleMoveKind,
+    /// Client geometry when the move/resize started.
+    pub grab_geo: Rect,
+    /// Pointer position the move anchors on.
+    pub move_start: Point,
+}
+
+/// Arm a title press for `win` (Rust `title_drag_begin`). `origin` is
+/// `BarTitle` for a bar cell and `Client` for a Super+client drag.
+pub fn title_drag_begin(
+    s: CoreState, win: u32, button: u8, origin: TitleDragOrigin, start: Point,
+) -> Option<TitleDrag> {
+    let c = match managed_client_of(s.model, win) { .Some(c) => c, .None => return Option<TitleDrag>.None }
+    let monitor_id = match Model.monitor_of_client(s.model, win) { .Some(id) => id, .None => return Option<TitleDrag>.None }
+    let mon = match monitor_by_id(s.model, monitor_id) { .Some(m) => m, .None => return Option<TitleDrag>.None }
+    Option<TitleDrag>.Some(TitleDrag {
+        win, button, origin, start, last: start, monitor_id,
+        tags: Monitor.selected_tags(mon.clone()),
+        was_focused: mon.selected == Option<u32>.Some(win),
+        was_hidden: c.is_hidden,
+        suppress_click_action: false,
+        phase: .Armed,
+        move_kind: .None,
+        grab_geo: c.geo,
+        move_start: start,
+    })
+}
+
+/// Whether the press has travelled past the drag threshold. Rust compares
+/// `manhattan_distance <= DRAG_THRESHOLD`, so exactly the threshold stays a
+/// click.
+pub fn title_drag_crossed(d: TitleDrag, p: Point, threshold: i32) -> bool {
+    manhattan(d.start, p) > threshold
+}
+
+/// Advance the armed/reorder phase of a title drag.
+///
+/// `on_strip` is whether the pointer is over a title cell of the press
+/// monitor's bar; `can_reorder` whether this press may reorder (bar title +
+/// left button). Crossing the threshold inside the strip engages a reorder;
+/// leaving the strip converts the interaction into an ordinary move.
+pub fn title_drag_step(
+    d: TitleDrag, p: Point, on_strip: bool, can_reorder: bool, threshold: i32,
+) -> TitleDrag {
+    let next = TitleDrag { last: p, ..d }
+    if next.phase == .Armed {
+        if !title_drag_crossed(next.clone(), p, threshold) { return next }
+        if can_reorder && on_strip {
+            next.phase = .Reordering
+        } else {
+            next.phase = .Moving
+        }
+        return next
+    }
+    if next.phase == .Reordering && !on_strip { next.phase = .Moving }
+    next
+}
+
+/// The window a reorder sample swaps with: the title cell under the pointer
+/// when it names a different window (Rust `process_title_reorder_motion`).
+pub fn title_reorder_target(d: TitleDrag, under: Option<u32>) -> Option<u32> {
+    if d.phase != .Reordering { return Option<u32>.None }
+    match under {
+        .Some(w) => if w != d.win { Option<u32>.Some(w) } else { Option<u32>.None },
+        .None => Option<u32>.None,
+    }
+}
+
+/// What releasing an armed title press does (Rust `title_drag_finish`).
+@derive(std.Eq, std.Show, std.Copy)
+pub enum TitleClick { None, Hide(u32), Focus(u32), Properties(u32) }
+
+/// Click policy of an armed press: right button on a bar title opens the
+/// property editor, left button hides a focused visible window or focuses the
+/// target (showing it first when hidden).
+pub fn title_click_plan(d: TitleDrag, root: Point, threshold: i32) -> TitleClick {
+    if d.suppress_click_action { return .None }
+    if d.button == 3u8 {
+        if d.origin == .BarTitle {
+            if manhattan(root, d.start) <= threshold { return .Properties(d.win) }
+            return .None
+        }
+        return .Focus(d.win)
+    }
+    if d.was_focused && !d.was_hidden { .Hide(d.win) } else { .Focus(d.win) }
+}
+
+/// What releasing a moved title drag on the bar does.
+@derive(std.Eq, std.Show)
+pub enum TitleBarDrop {
+    None,
+    /// Tile the window and put it on this tag (follow views the tag too).
+    Tag { monitor_id: u64, tags: u32, follow: bool },
+    /// Tile the window on the bar's monitor.
+    Tile { monitor_id: u64 },
+}
+
+/// Resolve a bar position at release into the drop policy Rust
+/// `handle_bar_drop` applies: a tag cell tiles + tags the window, any other
+/// bar cell only tiles it, off-bar keeps it floating.
+pub fn title_bar_drop_plan(
+    hit: Option<(u64, bool, BarPosition)>, mods: u16, num_tags: u32,
+) -> TitleBarDrop {
+    match hit {
+        .Some(h) => match h.2 {
+            .Tag(idx) => {
+                let tags = tag_from_index(idx.to_u32()) & tag_all(num_tags)
+                if tags == 0u32 {
+                    .Tile { monitor_id: h.0 }
+                } else {
+                    .Tag { monitor_id: h.0, tags, follow: mods & MOD_ALT != 0u16 }
+                }
+            },
+            _ => .Tile { monitor_id: h.0 },
+        },
+        .None => .None,
+    }
+}
+
+/// Clamp a point into a rectangle (Rust `warp::clamp_into`), keeping the
+// right/bottom edges exclusive.
+pub fn title_clamp_into(p: Point, r: Rect) -> Point {
+    Point {
+        x: if p.x < r.x { r.x } else if p.x >= Rect.right(r) { Rect.right(r) - 1 } else { p.x },
+        y: if p.y < r.y { r.y } else if p.y >= Rect.bottom(r) { Rect.bottom(r) - 1 } else { p.y },
+    }
+}
+
+/// Keep a dragged window inside a work area, accounting for its border.
+fn title_clamp_geometry(r: Rect, work: Rect, border: i32) -> Rect {
+    let b = if border < 0 { 0 } else { border }
+    let out = r
+    let max_w = work.w - 2 * b
+    let max_h = work.h - 2 * b
+    if out.w > max_w { out.w = if max_w < 1 { 1 } else { max_w } }
+    if out.h > max_h { out.h = if max_h < 1 { 1 } else { max_h } }
+    let max_x = if Rect.right(work) - out.w - 2 * b > work.x { Rect.right(work) - out.w - 2 * b } else { work.x }
+    let max_y = if Rect.bottom(work) - out.h - 2 * b > work.y { Rect.bottom(work) - out.h - 2 * b } else { work.y }
+    if out.x < work.x { out.x = work.x }
+    if out.y < work.y { out.y = work.y }
+    if out.x > max_x { out.x = max_x }
+    if out.y > max_y { out.y = max_y }
+    out
+}
+
+/// Count visible tiled clients on one monitor (Rust `tiled_client_count`).
+fn title_tiled_count(mon: Monitor) -> u64 {
+    let sel = Monitor.visible_tags(mon.clone())
+    let n: u64 = 0
+    for c in mon.clients.view_of() {
+        if Client.is_tiled(c.clone(), sel) { n += 1u64 }
+    }
+    n
+}
+
+/// Whether one pointer gesture already owns the pointer. Rust keeps a single
+/// captured interaction and a second begin fails, so a title press never runs
+/// next to a tag drag, tiled move, resize or slop.
+pub fn pointer_gesture_active(rt: Runtime) -> bool {
+    rt.tag_drag.is_some() || rt.tiled_move.is_some() || rt.tiled_resize.is_some()
+        || rt.slop.is_some() || rt.title_drag.is_some()
+}
+
+/// Set the bar hover for one monitor, flagging a repaint when it changed.
+fn title_set_hover(mut rt: Runtime, mon_id: u64, gesture: BarGesture, drag_active: bool) {
+    let next = BarHoverState { monitor_id: mon_id, hover: BarHover { gesture, drag_active } }
+    if rt.bar_hover != Option<BarHoverState>.Some(next.clone()) {
+        rt.bar_hover = Option<BarHoverState>.Some(next)
+        rt.dirty_bar = true
+    }
+}
+
+/// Recompute the hover from root coordinates while a title drag owns it.
+fn title_update_hover(mut rt: Runtime, p: Point, drag_active: bool) {
+    match bar_position_at_root_tray_menu(rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), p.x, p.y) {
+        .Some(hit) => {
+            let gesture = match hit.2 {
+                .StatusText => match status_block_at_root(rt.state, rt.tray_items.clone(), p.x, p.y) {
+                    .Some(idx) => BarGesture.StatusBlock(idx),
+                    .None => BarPosition.to_gesture(hit.2),
+                },
+                _ => BarPosition.to_gesture(hit.2),
+            }
+            title_set_hover(mut rt, hit.0, gesture, drag_active)
+        }
+        .None => {
+            if rt.bar_hover.is_some() {
+                rt.bar_hover = Option<BarHoverState>.None
+                rt.dirty_bar = true
+            }
+        }
+    }
+}
+
+/// Leave the bar in its ordinary hover state after a gesture.
+fn title_finish_hover(mut rt: Runtime, p: Point) {
+    match bar_position_at_root_tray_menu(rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), p.x, p.y) {
+        .Some(hit) => title_set_hover(mut rt, hit.0, BarPosition.to_gesture(hit.2), false),
+        .None => {
+            if rt.bar_hover.is_some() {
+                rt.bar_hover = Option<BarHoverState>.None
+                rt.dirty_bar = true
+            }
+        }
+    }
+}
+
+/// Arm a title press. A press while another gesture owns the pointer is
+/// ignored, exactly like Rust's `arm_title_drag` failing on an active capture.
+pub fn title_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32) -> Vec<Effect> {
+    if pointer_gesture_active(rt) { return [] }
+    match title_drag_begin(rt.state, win, button, .BarTitle, Point { x, y }) {
+        .Some(d) => {
+            rt.title_drag = Option<TitleDrag>.Some(d)
+            rt.dirty_bar = true
+            []
+        }
+        .None => [],
+    }
+}
+
+/// Show a hidden client and give it focus plus the top of the stacking order
+/// (Rust's show/focus/raise preamble on threshold crossing).
+fn title_show_and_focus(mut rt: Runtime, win: u32) -> Vec<Effect> {
+    let fx: Vec<Effect> = []
+    let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
+    let mon_id = match Model.monitor_of_client(rt.state.model, win) { .Some(id) => id, .None => return fx }
+    let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return fx }
+    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return fx }
+    if c.is_hidden {
+        let cc = c
+        cc.is_hidden = false
+        mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
+        rt.state.pending_hides = vec_without(rt.state.pending_hides.clone(), win)
+        rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+        fx.push(.MapWin(win))
+    }
+    let (_, focus_fx) = focus_commit(mut rt.state.model, mon_id, Option<u32>.Some(win))
+    for e in focus_fx.view_of() { fx.push(e.clone()) }
+    let mon2 = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return fx }
+    mon2.raise_client(win)
+    rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon2)
+    fx.push(.RaiseWin(win))
+    fx
+}
+
+/// Hide a client and move focus to the next visible window
+/// (Rust `hide_for_user` / `hide_with_focus`).
+fn title_hide(mut rt: Runtime, win: u32) -> Vec<Effect> {
+    let fx: Vec<Effect> = []
+    let mon_id = match Model.monitor_of_client(rt.state.model, win) { .Some(id) => id, .None => return fx }
+    let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
+    let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return fx }
+    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return fx }
+    if c.is_hidden { return fx }
+    let cc = c
+    cc.is_hidden = true
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
+    rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+    fx.push(.UnmapWin(win))
+    let order = focus_cycle_order(rt.state.model, mon_id)
+    let next: Option<u32> = .None
+    for w in order.view_of() {
+        if w.clone() != win { next = Option<u32>.Some(w.clone()); break }
+    }
+    let (_, focus_fx) = focus_commit(mut rt.state.model, mon_id, next)
+    for e in focus_fx.view_of() { fx.push(e.clone()) }
+    rt.dirty_layout = true
+    fx
+}
+
+/// Promote a tiled client to floating for a free move, leaving a tiled client
+/// in a floating presentation alone (Rust `promote_restored_client`).
+fn title_promote(mut rt: Runtime, win: u32) -> Vec<Effect> {
+    let c = match managed_client_of(rt.state.model, win) { .Some(c) => c, .None => return [] }
+    if ClientMode.is_normal_floating(c.mode) { return [] }
+    let mon_id = match Model.monitor_of_client(rt.state.model, win) { .Some(id) => id, .None => 0u64 }
+    let floating_lens = match drag_view_of(rt.state, mon_id) {
+        .Some(v) => v.1.presentation == .Floating,
+        .None => false,
+    }
+    if floating_lens && ClientMode.is_normal_tiling(c.mode) { return [] }
+    let fx = set_placement(mut rt.state.model, win, true)
+    rt.dirty_layout = true
+    fx
+}
+
+/// Start the ordinary move/resize behind a crossed title drag
+/// (Rust `title_drag_start`). May hand the gesture to the tiled move or tree
+/// resize machinery; the title state is then cleared.
+fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: bool) -> Vec<Effect> needs { Backend } {
+    let c = match managed_client_of(rt.state.model, d.win) {
+        .Some(c) => c,
+        .None => { rt.title_drag = Option<TitleDrag>.None; return [] },
+    };
+    // Edge scratchpads cannot start a move drag. A first crossing keeps the
+    // press armed (its release still runs the click action); a reorder that
+    // left the strip ends instead of leaving the capture dangling.
+    match c.scratchpad.clone() {
+        .Some(sp) => if sp.direction.is_some() {
+            if from_reorder {
+                rt.title_drag = Option<TitleDrag>.None
+                rt.bar_hover = Option<BarHoverState>.None
+                rt.dirty_bar = true
+                return []
+            }
+            rt.title_drag = Option<TitleDrag>.Some(TitleDrag { last: p, phase: .Armed, ..d })
+            return []
+        },
+        .None => {}
+    }
+    let mon = match monitor_by_id(rt.state.model, d.monitor_id) { .Some(m) => m, .None => { rt.title_drag = Option<TitleDrag>.None; return [] } }
+    let sel = Monitor.selected_tags(mon.clone())
+    let lone = title_tiled_count(mon.clone()) <= 1u64
+    let normal_tiling = ClientMode.is_normal_tiling(c.mode)
+    let presentation_tiled = match drag_view_of(rt.state, d.monitor_id) {
+        .Some(v) => v.1.presentation == .Tiled,
+        .None => false,
+    }
+    let manual = normal_tiling && presentation_tiled && !(d.origin == .BarTitle && lone)
+
+    if d.button == 1u8 && manual {
+        match tiled_move_begin(rt.state, d.win, d.button, p) {
+            .Some(td) => {
+                rt.tiled_move = Option<TiledMoveDrag>.Some(td)
+                // The title drag stays the owner of the release so a drop on
+                // the bar can win over tree insertion (Rust resolves the bar
+                // destination first); motion is delegated to the tiled plan.
+                rt.title_drag = Option<TitleDrag>.Some(TitleDrag {
+                    phase: .Moving, move_kind: .Tiled, last: p, ..d
+                })
+                rt.dirty_bar = true
+                return []
+            }
+            .None => {}
+        }
+    }
+    if d.button == 3u8 && manual {
+        let edges = ResizeEdges { left: false, right: true, top: false, bottom: true }
+        match tiled_resize_begin(rt.state, d.win, d.button, edges, p) {
+            .Some(tr) => {
+                rt.tiled_resize = Option<TiledTreeResize>.Some(tr)
+                rt.title_drag = Option<TitleDrag>.None
+                let _ = pointer_grab_begin(mut rt)
+                return []
+            }
+            .None => {}
+        }
+    }
+    let fx: Vec<Effect> = []
+    // Snapped windows restore their free geometry before the move; a manual
+    // tree gesture keeps its snap state.
+    if !manual {
+        let (mi, ci) = match Model.client_location(rt.state.model, d.win) { .Some(v) => v, .None => { rt.title_drag = Option<TitleDrag>.None; return fx } }
+        let m0 = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => { rt.title_drag = Option<TitleDrag>.None; return fx } }
+        let c0 = match m0.clients.get_cloned(ci) { .Some(c) => c, .None => { rt.title_drag = Option<TitleDrag>.None; return fx } }
+        if c0.snap != .None {
+            let cc = c0
+            cc.snap = .None
+            m0.clients = clients_replace_at(std.mem.take(mut m0.clients), ci, cc)
+            rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, m0)
+        }
+    }
+    for e in title_promote(mut rt, d.win).view_of() { fx.push(e.clone()) }
+    let geo = match managed_client_of(rt.state.model, d.win) { .Some(c) => c.geo, .None => d.grab_geo }
+    let anchor = title_clamp_into(d.start, geo)
+    if anchor != d.start { fx.push(.WarpPointer { x: anchor.x, y: anchor.y }) }
+    let kind = if d.button == 3u8 { TitleMoveKind.Resize } else { TitleMoveKind.Free }
+    rt.title_drag = Option<TitleDrag>.Some(TitleDrag {
+        phase: .Moving, move_kind: kind, grab_geo: geo, move_start: anchor, last: p, ..d
+    })
+    rt.dirty_bar = true
+    fx
+}
+
+/// Advance a Moving title drag: a tiled preview, a free move, or a resize.
+fn title_move_update(mut rt: Runtime, d: TitleDrag, p: Point) -> Vec<Effect> needs { Backend } {
+    match d.move_kind {
+        .Tiled => {
+            if bar_position_at_root_tray_menu(rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), p.x, p.y).is_some() {
+                // Rust resolves a bar drop first: no tree preview under the bar.
+                overlay_preview_hide(mut rt)
+            } else if rt.tiled_move.is_some() {
+                update_tiled_move(mut rt, p.x, p.y)
+            }
+            title_update_hover(mut rt, p, true)
+            rt.title_drag = Option<TitleDrag>.Some(TitleDrag { last: p, ..d })
+            []
+        }
+        .Free | .Resize => {
+            let (mi, ci) = match Model.client_location(rt.state.model, d.win) { .Some(v) => v, .None => return [] }
+            let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
+            // Clamp into the work area under the pointer, like Rust's drop
+            // destination; fall back to the client's own monitor.
+            let under: Option<Monitor> = .None
+            for m in rt.state.model.monitors.view_of() {
+                if Rect.contains_point(m.rect, p) { under = Option<Monitor>.Some(m.clone()) }
+            }
+            let work = match under {
+                .Some(m) => Monitor.work_rect(m),
+                .None => Monitor.work_rect(mon.clone()),
+            }
+            let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return [] }
+            let border = if c.border_width > 0 { c.border_width } else { 0 }
+            let dx = p.x - d.move_start.x
+            let dy = p.y - d.move_start.y
+            let raw = match d.move_kind {
+                .Resize => Rect {
+                    x: d.grab_geo.x, y: d.grab_geo.y,
+                    w: if d.grab_geo.w + dx < 1 { 1 } else { d.grab_geo.w + dx },
+                    h: if d.grab_geo.h + dy < 1 { 1 } else { d.grab_geo.h + dy },
+                },
+                _ => Rect { x: d.grab_geo.x + dx, y: d.grab_geo.y + dy, w: d.grab_geo.w, h: d.grab_geo.h },
+            }
+            let geo = title_clamp_geometry(raw, work, border)
+            let cc = c
+            Client.update_geometry(mut cc, geo)
+            mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
+            rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+            title_update_hover(mut rt, p, true)
+            rt.title_drag = Option<TitleDrag>.Some(TitleDrag { last: p, ..d })
+            rt.dirty_bar = true
+            [.Configure { win: d.win, rect: geo }]
+        }
+        _ => [],
+    }
+}
+
+/// Advance the captured title drag (armed threshold, reorder or move).
+pub fn update_title_drag(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend } {
+    let d = match rt.title_drag.clone() { .Some(d) => d, .None => return [] }
+    let p = Point { x, y }
+    let strip = title_strip_target(rt.state, d.monitor_id, p, rt.tray_items.clone())
+    let can_reorder = d.origin == .BarTitle && d.button == 1u8
+    let next = title_drag_step(d.clone(), p, strip.is_some(), can_reorder, DRAG_THRESHOLD)
+    if d.phase == .Armed {
+        if next.phase == .Armed {
+            // Below the threshold: only the sample is recorded.
+            rt.title_drag = Option<TitleDrag>.Some(next)
+            return []
+        }
+        // Threshold exceeded: Rust checks the right-button fullscreen case,
+        // then shows/focuses/raises before choosing reorder or move.
+        if d.button == 3u8 {
+            match managed_client_of(rt.state.model, d.win) {
+                .Some(c) => if ClientMode.is_true_fullscreen(c.mode) { return [] },
+                .None => return [],
+            }
+        }
+        let fx = title_show_and_focus(mut rt, d.win)
+        if next.phase == .Reordering {
+            rt.title_drag = Option<TitleDrag>.Some(next)
+            title_set_hover(mut rt, d.monitor_id, BarGesture.WinTitle(d.win), true)
+            return fx
+        }
+        for e in title_start_move(mut rt, next, p, false).view_of() { fx.push(e.clone()) }
+        return fx
+    }
+    if d.phase == .Reordering {
+        if next.phase == .Reordering {
+            match title_reorder_target(next.clone(), strip) {
+                .Some(other) => match bar_title_order_swap(mut rt.state, d.monitor_id, d.win, other) {
+                    .Tree => {
+                        rt.dirty_layout = true
+                        rt.dirty_bar = true
+                        title_set_hover(mut rt, d.monitor_id, BarGesture.WinTitle(d.win), true)
+                    }
+                    .Stack => {
+                        rt.dirty_bar = true
+                        title_set_hover(mut rt, d.monitor_id, BarGesture.WinTitle(d.win), true)
+                    }
+                    .Unchanged => {}
+                },
+                .None => {}
+            }
+            rt.title_drag = Option<TitleDrag>.Some(next)
+            []
+        } else {
+            // Left the strip: the reorder becomes an ordinary move.
+            title_start_move(mut rt, next, p, true)
+        }
+    } else {
+        title_move_update(mut rt, next, p)
+    }
+}
+
+/// Release the captured title drag. `Some(effects)` means the release was
+/// consumed (including a reorder, which has no effects); `None` means no title
+/// drag owned this button.
+pub fn finish_title_drag(
+    mut rt: Runtime, button: u8, x: i32, y: i32,
+) -> Option<Vec<Effect>> needs { Backend } {
+    let d = match rt.title_drag.clone() { .Some(d) => d, .None => return Option<Vec<Effect>>.None }
+    if d.button != button { return Option<Vec<Effect>>.None }
+    let p = Point { x, y }
+    rt.title_drag = Option<TitleDrag>.None
+    match d.phase {
+        .Armed => {
+            let fx = title_apply_click(mut rt, title_click_plan(d, p, DRAG_THRESHOLD))
+            title_finish_hover(mut rt, p)
+            Option<Vec<Effect>>.Some(fx)
+        }
+        .Reordering => {
+            // Order changes were already committed by the motion handler and
+            // no click action fires past the threshold.
+            title_finish_hover(mut rt, p)
+            Option<Vec<Effect>>.Some([])
+        }
+        .Moving => match d.move_kind {
+            .Tiled => {
+                let on_bar = bar_position_at_root_tray_menu(
+                    rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), p.x, p.y,
+                ).is_some()
+                if on_bar {
+                    // A bar drop wins over tree insertion (Rust resolves the
+                    // bar destination before the tree).
+                    if rt.tiled_move.is_some() {
+                        rt.tiled_move = Option<TiledMoveDrag>.None
+                        overlay_preview_hide(mut rt)
+                        pointer_grab_end(mut rt)
+                    }
+                    let fx = title_apply_bar_drop(mut rt, d.win, p, rt.last_mods)
+                    title_finish_hover(mut rt, p)
+                    Option<Vec<Effect>>.Some(fx)
+                } else {
+                    let _ = finish_tiled_move(mut rt, button)
+                    title_finish_hover(mut rt, p)
+                    Option<Vec<Effect>>.Some([])
+                }
+            }
+            .TreeResize => Option<Vec<Effect>>.None,
+            _ => {
+                let fx = title_apply_bar_drop(mut rt, d.win, p, rt.last_mods)
+                title_finish_hover(mut rt, p)
+                Option<Vec<Effect>>.Some(fx)
+            }
+        },
+    }
+}
+
+fn title_apply_click(mut rt: Runtime, plan: TitleClick) -> Vec<Effect> needs { Backend } {
+    match plan {
+        .None => [],
+        .Hide(win) => title_hide(mut rt, win),
+        .Focus(win) => title_show_and_focus(mut rt, win),
+        .Properties(win) => {
+            let fx = title_show_and_focus(mut rt, win)
+            for e in wm_menu_open(mut rt, .WindowProperties).view_of() { fx.push(e.clone()) }
+            fx
+        }
+    }
+}
+
+/// Apply the bar drop policy of a released move (Rust `handle_bar_drop`).
+fn title_apply_bar_drop(mut rt: Runtime, win: u32, p: Point, mods: u16) -> Vec<Effect> {
+    let hit = bar_position_at_root_tray_menu(
+        rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), p.x, p.y,
+    )
+    let plan = title_bar_drop_plan(hit, mods, rt.state.config.tags.count)
+    let fx: Vec<Effect> = []
+    match plan {
+        .None => {
+            // Free drop: keep the moved geometry as the floating restore rect.
+            let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
+            let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return fx }
+            let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return fx }
+            if ClientMode.is_normal_floating(c.mode) {
+                let work = Monitor.work_rect(mon.clone())
+                let geo = c.geo
+                Client.save_floating_geometry(mut c, geo, work)
+                mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+                rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+            }
+        }
+        .Tag { monitor_id, tags, follow } => {
+            // A drop on another monitor's bar transfers the client there.
+            if Model.monitor_of_client(rt.state.model, win) != Option<u64>.Some(monitor_id) {
+                let _ = Model.move_client_to_monitor(mut rt.state.model, win, monitor_id)
+            }
+            let c = match managed_client_of(rt.state.model, win) { .Some(c) => c, .None => return fx }
+            if !ClientMode.is_true_fullscreen(c.mode) {
+                for e in set_placement(mut rt.state.model, win, false).view_of() { fx.push(e.clone()) }
+            }
+            let _ = set_client_tags(mut rt.state.model, win, tags, rt.state.config.tags.count)
+            if follow {
+                rt.state.model.selected_mon = monitor_id
+                let _ = view_tags(mut rt.state.model, monitor_id, tags, rt.state.config.tags.count)
+            }
+            rt.dirty_layout = true
+        }
+        .Tile { monitor_id } => {
+            let _ = monitor_id
+            let c = match managed_client_of(rt.state.model, win) { .Some(c) => c, .None => return fx }
+            if c.mode.placement == .Floating {
+                for e in set_placement(mut rt.state.model, win, false).view_of() { fx.push(e.clone()) }
+                rt.dirty_layout = true
+            }
+        }
+    }
+    fx
+}
+
+// ---------------------------------------------------------------------------
 // Runtime glue (applied by runtime.blood)
 // ---------------------------------------------------------------------------
 
@@ -548,11 +1200,20 @@ pub fn apply_bar_position(
         .None => [],
         .Key(a) => execute_action(mut rt.state, a),
         .DragTag(idx) => {
+            // One captured pointer interaction at a time (Rust `begin` fails
+            // while a title drag owns the pointer).
+            if pointer_gesture_active(rt) { return [] }
             rt.tag_drag = Option<TagDragState>.Some(
                 TagDragState.new(mon_id, idx, Point { x, y }, button),
             )
             []
         }
+        .TitleDrag(w) => title_press(mut rt, w, button, x, y),
+        .ReorderWindow { win: w, dir } => {
+            title_reorder_window(mut rt, w, dir)
+            []
+        }
+        .ScaleWindow { win: w, percent } => title_scale_window(mut rt, w, percent),
         .FocusWindow(w) => {
             let (_, fx) = focus_commit(mut rt.state.model, mon_id, Option<u32>.Some(w))
             fx
@@ -564,6 +1225,7 @@ pub fn apply_bar_position(
         .Spawn(argv) => [.Spawn { argv }],
         .Shell(command) => [.ShellSpawn { command }],
         .DrawWindow => {
+            if pointer_gesture_active(rt) { return [] }
             match rt.state.selected_window() {
                 .Some(w) => {
                     let p = match Backend.pointer_location() { .Some(p) => p, .None => Point { x: 0, y: 0 } }
@@ -582,6 +1244,54 @@ fn toggle_lock_window(mut rt: Runtime, win: u32, mon_id: u64) -> Vec<Effect> {
     let out = fx
     for e in execute_action(mut rt.state, named_action("toggle_locked")).view_of() { out.push(e.clone()) }
     out
+}
+
+/// Move a title's window within its monitor focus stack (Shift+wheel on a
+/// title, Rust `ButtonAction::ReorderSelected`).
+fn title_reorder_window(mut rt: Runtime, win: u32, dir: StackDirection) {
+    let mon_id = match Model.monitor_of_client(rt.state.model, win) { .Some(id) => id, .None => return }
+    let _ = focus_commit(mut rt.state.model, mon_id, Option<u32>.Some(win))
+    let mi = match Model.monitor_index(rt.state.model, mon_id) { .Some(i) => i, .None => return }
+    let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return }
+    // Monitor's own method mutates in place; the model has to take the value
+    // back (the layout_manager wrapper currently drops it).
+    if Monitor.move_client_in_stack(mut mon, win, dir) {
+        rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+        rt.dirty_layout = true
+        rt.dirty_bar = true
+    }
+}
+
+/// Target rectangle for scaling a window to `percent` of its monitor,
+/// centred on the monitor (Rust `calculate_scaled_geometry`).
+pub fn title_scaled_geometry(monitor_rect: Rect, old: Rect, border: i32, percent: i32) -> Rect {
+    let w = old.w * percent / 100
+    let h = old.h * percent / 100
+    Rect {
+        x: monitor_rect.x + (monitor_rect.w - w) / 2 - border,
+        y: monitor_rect.y + (monitor_rect.h - h) / 2 - border,
+        w: if w < 1 { 1 } else { w },
+        h: if h < 1 { 1 } else { h },
+    }
+}
+
+/// Scale a title's window around its monitor centre (Ctrl+wheel on a title,
+/// Rust `ButtonAction::ScaleSelected`).
+fn title_scale_window(mut rt: Runtime, win: u32, percent: u32) -> Vec<Effect> {
+    let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return [] }
+    let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
+    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return [] }
+    let rect = title_scaled_geometry(mon.rect, c.geo, c.border_width, percent.to_i32())
+    let cc = c
+    Client.update_geometry(mut cc, rect)
+    if ClientMode.is_normal_floating(cc.mode) {
+        let work = Monitor.work_rect(mon.clone())
+        Client.save_floating_geometry(mut cc, rect, work)
+    }
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
+    rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+    rt.dirty_layout = true
+    [.Configure { win, rect }]
 }
 
 /// Finish an armed tag click/drag at the release position.
@@ -645,7 +1355,10 @@ pub fn update_tag_drag(mut rt: Runtime, x: i32, y: i32) {
 pub fn update_bar_hover(mut rt: Runtime, x: i32, y: i32) -> bool {
     let drag_active = match rt.tag_drag.clone() {
         .Some(d) => d.dragging,
-        .None => false,
+        .None => match rt.title_drag.clone() {
+            .Some(t) => t.phase != .Armed,
+            .None => false,
+        },
     }
     let tray = rt.tray_items.clone()
     let next = match bar_position_at_root_tray_menu(rt.state, tray.clone(), rt.tray_menu.clone(), x, y) {
@@ -1673,9 +2386,15 @@ pub fn finish_slop(mut rt: Runtime, button: u8) -> Vec<Effect> needs { Backend }
 /// Cancel every pointer gesture and hide its overlay (Escape, or a lost
 /// pointer). The backend grab ends with the button release.
 pub fn cancel_pointer_drags(mut rt: Runtime) needs { Backend } {
+    let had_title = rt.title_drag.is_some()
+    rt.title_drag = Option<TitleDrag>.None
     rt.tiled_move = Option<TiledMoveDrag>.None
     rt.tiled_resize = Option<TiledTreeResize>.None
     rt.slop = Option<SlopGesture>.None
+    if had_title {
+        rt.bar_hover = Option<BarHoverState>.None
+        rt.dirty_bar = true
+    }
     overlay_preview_hide(mut rt)
     overlay_path_hide(mut rt)
     pointer_grab_end(mut rt)

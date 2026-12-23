@@ -511,3 +511,120 @@ test "bar widths reuse seeded measurements instead of re-measuring" {
         assert fresh.width("term") == 28i32
     }
 }
+
+// ---------------------------------------------------------------------------
+// Title strip geometry and reorder
+// ---------------------------------------------------------------------------
+
+/// One monitor with two clients and the widths its bar was painted with.
+fn brt_title_state() -> CoreState needs { TextMetrics } {
+    let s = brt_state()
+    brt_add_client(mut s, 7u32, tag_raw(tag_single(1)), "term")
+    brt_add_client(mut s, 8u32, tag_raw(tag_single(1)), "edit")
+    let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return s }
+    let snap = bar_snapshot_for_monitor(s, mon.clone(), bar_top_rect(mon.clone()))
+    mon.bar_widths = bar_widths_for_snapshot(snap)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), 0u64, mon)
+    s
+}
+
+fn brt_title_ranges(s: CoreState) -> Vec<BarHitSlot> {
+    let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return [] }
+    let snap = bar_snapshot_for_monitor(s, mon.clone(), bar_top_rect(mon.clone()))
+    bar_title_ranges(snap, mon.bar_widths)
+}
+
+test "title ranges partition the strip between left cells and status" {
+    provide { TextMetrics.Approx } {
+        let s = brt_title_state()
+        let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+        let snap = bar_snapshot_for_monitor(s, mon.clone(), bar_top_rect(mon.clone()))
+        let ranges = bar_title_ranges(snap.clone(), mon.bar_widths.clone())
+        assert ranges.len() == 2u64
+        // Contiguous, starting where the left cells end and ending at the bar.
+        assert ranges[0].start == bar_status_start(snap, mon.bar_widths.clone())
+        assert ranges[0].end == ranges[1].start
+        assert ranges[1].end == 800i32
+        // The two cells differ by at most one pixel (distribute_cells).
+        let d = ranges[0].end - ranges[0].start - (ranges[1].end - ranges[1].start)
+        assert d >= -1i32 && d <= 1i32
+        // Index follows bar order.
+        assert ranges[0].idx == 0u64 && ranges[1].idx == 1u64
+    }
+}
+
+test "title hit slot is half-open on every cell boundary" {
+    let ranges: Vec<BarHitSlot> = [
+        BarHitSlot { idx: 0u64, start: 100i32, end: 200i32 },
+        BarHitSlot { idx: 1u64, start: 200i32, end: 260i32 },
+    ]
+    assert title_hit_slot(ranges.clone(), 99i32).is_none()
+    assert title_hit_slot(ranges.clone(), 100i32) == Option<u64>.Some(0u64)
+    assert title_hit_slot(ranges.clone(), 199i32) == Option<u64>.Some(0u64)
+    assert title_hit_slot(ranges.clone(), 200i32) == Option<u64>.Some(1u64)
+    assert title_hit_slot(ranges.clone(), 259i32) == Option<u64>.Some(1u64)
+    assert title_hit_slot(ranges, 260i32).is_none()
+}
+
+test "title strip target resolves the live bar order" {
+    provide { TextMetrics.Approx } {
+        let s = brt_title_state()
+        let ranges = brt_title_ranges(s)
+        let order = bar_client_order(s.model, 1u64)
+        let x = ranges[0].start + 1i32
+        assert title_strip_target(s, 1u64, Point { x, y: 10 }, []) == Option<u32>.Some(order[0])
+        // Swapping the stack changes what the same pixel means.
+        assert bar_title_order_swap(mut s, 1u64, order[0], order[1]) == TitleSwap.Stack
+        let after = bar_client_order(s.model, 1u64)
+        assert after[0] == order[1]
+        assert title_strip_target(s, 1u64, Point { x, y: 10 }, []) == Option<u32>.Some(after[0])
+        // Off the monitor or below the bar there is no title target.
+        assert title_strip_target(s, 1u64, Point { x, y: 200 }, []).is_none()
+        assert title_strip_target(s, 1u64, Point { x: 900, y: 10 }, []).is_none()
+    }
+}
+
+test "title order swap exchanges stack positions" {
+    provide { TextMetrics.Approx } {
+        let s = brt_title_state()
+        let order = bar_client_order(s.model, 1u64)
+        assert order.len() == 2u64
+        assert bar_title_order_swap(mut s, 1u64, order[0], order[1]) == TitleSwap.Stack
+        let swapped = bar_client_order(s.model, 1u64)
+        assert swapped[0] == order[1] && swapped[1] == order[0]
+        // Unknown or self pairs change nothing.
+        assert bar_title_order_swap(mut s, 1u64, order[0], order[0]) == TitleSwap.Unchanged
+        assert bar_title_order_swap(mut s, 1u64, order[0], 999u32) == TitleSwap.Unchanged
+    }
+}
+
+test "maximized title order swap exchanges tree leaves" {
+    provide { TextMetrics.Approx } {
+        let s = brt_title_state()
+        let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+        let sel = Monitor.selected_tags(mon.clone())
+        let pt = Monitor.per_tag_for(mut mon, sel)
+        pt.presentation = .Maximized
+        pt.tree = pt.tree.apply_preset(.MasterStack, [7u32, 8u32], 1u32)
+        let m2 = mon
+        m2.per_tag.insert(sel, move pt)
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), 0u64, m2)
+        assert bar_title_order_swap(mut s, 1u64, 7u32, 8u32) == TitleSwap.Tree
+        let (_, after) = match drag_view_of(s, 1u64) { .Some(v) => v, .None => return }
+        let leaves = after.tree.leaves()
+        assert leaves[0] == 8u32 && leaves[1] == 7u32
+    }
+}
+
+test "bar local x needs a visible top bar" {
+    let cfg = brt_config()
+    let mon = brt_monitor(cfg, 1u64, 0i32)
+    assert bar_local_x_on_monitor(mon.clone(), Point { x: 40, y: 10 }) == Option<i32>.Some(40i32)
+    // Below the bar is the work area.
+    assert bar_local_x_on_monitor(mon.clone(), Point { x: 40, y: 100 }).is_none()
+    // Outside the monitor's horizontal span.
+    assert bar_local_x_on_monitor(mon.clone(), Point { x: 900, y: 10 }).is_none()
+    // A hidden bar has no title strip.
+    mon.bar_default_show = false
+    assert bar_local_x_on_monitor(mon, Point { x: 40, y: 10 }).is_none()
+}
