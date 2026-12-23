@@ -3,6 +3,8 @@ namespace instantwm
 // Runtime config get/set/toggle (IPC `Config` and the config_set/config_toggle
 // actions). Mirrors src/config/runtime.rs: `section.field` keys, `tags.*` is
 // reload-only except show_icons, values are JSON if parseable else plain text.
+// The key set and its metadata live in the registry in config.blood (D12);
+// `ConfigSlot.get`/`.set` below are the only EffectiveConfig field accessors.
 
 pub fn config_value_is_valid_number(v: str) -> bool {
     let parsed: Option<i64> = try { .Some(std.num.parse_i64(v.clone())?) } catch { _ => .None }
@@ -19,93 +21,168 @@ fn parse_f64_or(v: str, fallback: f64) -> f64 {
     match parsed { .Some(n) => n, .None => fallback }
 }
 
-fn parse_bool_or(v: str, fallback: bool) -> bool {
-    let lower = v.lower()
-    if lower == "true" || lower == "on" || lower == "1" || lower == "enabled" {
-        true
-    } else if lower == "false" || lower == "off" || lower == "0" || lower == "disabled" {
-        false
-    } else {
-        fallback
+/// Parse an on/off setting. Shared by runtime config values and the input IPC
+/// fields so a typo is rejected instead of silently meaning false.
+pub fn parse_bool_setting(v: str) -> Option<bool> {
+    match v.lower() {
+        "true" | "on" | "enabled" => .Some(true),
+        "false" | "off" | "disabled" => .Some(false),
+        _ => .None,
     }
 }
+
+fn parse_bool_or(v: str, fallback: bool) -> bool {
+    match parse_bool_setting(v.clone()) {
+        .Some(b) => b,
+        .None => match v.lower() {
+            "1" => true,
+            "0" => false,
+            _ => fallback,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry accessors
+// ---------------------------------------------------------------------------
+
+/// Read one registry key from the config as its display string.
+pub fn ConfigSlot.get(slot: ConfigSlot, cfg: EffectiveConfig) -> Option<str> {
+    match slot {
+        .Theme => Option<str>.Some(cfg.theme.clone()),
+        .FontsTextFamily => Option<str>.Some(cfg.fonts.text_family.clone()),
+        .FontsTextSize => Option<str>.Some("${cfg.fonts.text_size}"),
+        .FontsIconFamily => Option<str>.Some(cfg.fonts.icon_family.clone()),
+        .FontsIconSize => Option<str>.Some("${cfg.fonts.icon_size}"),
+        .WindowBorderWidth => Option<str>.Some("${cfg.window.border_width}"),
+        .WindowSnapThreshold => Option<str>.Some("${cfg.window.snap_threshold}"),
+        .WindowResizeHints => Option<str>.Some("${cfg.window.resize_hints}"),
+        .WindowDecorHints => Option<str>.Some("${cfg.window.decor_hints}"),
+        .WindowFfm => Option<str>.Some(match cfg.window.ffm { .Off => "off", .Normal => "normal", .Force => "force" }),
+        .WindowFfmFloat => Option<str>.Some("${cfg.window.ffm_float}"),
+        .WindowRaiseFloating => Option<str>.Some("${cfg.window.raise_floating_on_click}"),
+        .BarShow => Option<str>.Some("${cfg.bar.show}"),
+        .BarShowBottom => Option<str>.Some("${cfg.bar.show_bottom}"),
+        .BarTagSlots => Option<str>.Some("${cfg.bar.tag_slots}"),
+        .BarHeight => Option<str>.Some("${cfg.bar.height}"),
+        .BarStartmenuSize => Option<str>.Some("${cfg.bar.startmenu_size}"),
+        .LayoutInnerGap => Option<str>.Some("${cfg.layout.inner_gap}"),
+        .LayoutOuterGap => Option<str>.Some("${cfg.layout.outer_gap}"),
+        .LayoutSmartGaps => Option<str>.Some("${cfg.layout.smart_gaps}"),
+        .LayoutMaximizedGaps => Option<str>.Some("${cfg.layout.maximized_gaps}"),
+        .LayoutKeyboardResizeStep => Option<str>.Some("${cfg.layout.keyboard_resize_step}"),
+        .LayoutMinimumWeight => Option<str>.Some("${cfg.layout.minimum_weight}"),
+        .LayoutPointerEdgeFraction => Option<str>.Some("${cfg.layout.pointer_edge_fraction}"),
+        .LayoutShowPlacementHitboxes => Option<str>.Some("${cfg.layout.show_placement_hitboxes}"),
+        .LayoutNewWindowPlacement => Option<str>.Some(match cfg.layout.new_window_placement {
+            .Auto => "auto", .AutoResize => "auto-resize", .Force => "force",
+        }),
+        .TagsCount => Option<str>.Some("${cfg.tags.count}"),
+        .TagsNames => Option<str>.Some(toml_str_array(cfg.tags.names)),
+        .TagsIcons => Option<str>.Some(toml_str_array(cfg.tags.icons)),
+        .TagsShowIcons => Option<str>.Some("${cfg.tags.show_icons}"),
+        .FocusHorizontalEdge => Option<str>.Some(match cfg.focus.horizontal_edge { .Overflow => "overflow", .Wrap => "wrap", .None => "none" }),
+        .FocusVerticalEdge => Option<str>.Some(match cfg.focus.vertical_edge { .Overflow => "overflow", .Wrap => "wrap", .None => "none" }),
+        .AnimationsEnabled => Option<str>.Some("${cfg.animations.enabled}"),
+        .AnimationsKeyboardPlacementPreview => Option<str>.Some("${cfg.animations.keyboard_placement_preview}"),
+        .AnimationsTiledDragPreview => Option<str>.Some("${cfg.animations.tiled_drag_preview}"),
+        .AnimationsSpeed => Option<str>.Some("${cfg.animations.speed}"),
+        .CursorTheme => Option<str>.Some(cfg.cursor.theme.clone()),
+        .CursorSize => Option<str>.Some("${cfg.cursor.size}"),
+        .SystrayShow => Option<str>.Some("${cfg.systray.show}"),
+        .SystrayPinning => Option<str>.Some("${cfg.systray.pinning}"),
+        .SystraySpacing => Option<str>.Some("${cfg.systray.spacing}"),
+        .SystrayMenuBackend => Option<str>.Some(cfg.systray.menu_backend.clone()),
+    }
+}
+
+/// Write one registry key from its text value. False keeps the config as-is
+/// (invalid value or a reload-only key).
+pub fn ConfigSlot.set(slot: ConfigSlot, mut cfg: EffectiveConfig, value: str) -> bool {
+    match slot {
+        .Theme => false,
+        .FontsTextFamily => { if value.is_empty() { false } else { cfg.fonts.text_family = value.clone(); true } },
+        .FontsTextSize => { let v = parse_f64_or(value, cfg.fonts.text_size); if v > 0.0 { cfg.fonts.text_size = v; true } else { false } },
+        .FontsIconFamily => { if value.is_empty() { false } else { cfg.fonts.icon_family = value.clone(); true } },
+        .FontsIconSize => { let v = parse_f64_or(value, cfg.fonts.icon_size); if v > 0.0 { cfg.fonts.icon_size = v; true } else { false } },
+        .WindowBorderWidth => { cfg.window.border_width = parse_i32_or(value, cfg.window.border_width); true },
+        .WindowSnapThreshold => { cfg.window.snap_threshold = parse_i32_or(value, cfg.window.snap_threshold); true },
+        .WindowResizeHints => { cfg.window.resize_hints = parse_bool_or(value, cfg.window.resize_hints); true },
+        .WindowDecorHints => { cfg.window.decor_hints = parse_bool_or(value, cfg.window.decor_hints); true },
+        .WindowFfm => match FfmMode.parse(value) {
+            .Some(v) => { cfg.window.ffm = v; true }
+            .None => false,
+        },
+        .WindowFfmFloat => { cfg.window.ffm_float = parse_bool_or(value, cfg.window.ffm_float); true },
+        .WindowRaiseFloating => { cfg.window.raise_floating_on_click = parse_bool_or(value, cfg.window.raise_floating_on_click); true },
+        .BarShow => { cfg.bar.show = parse_bool_or(value, cfg.bar.show); true },
+        .BarShowBottom => { cfg.bar.show_bottom = parse_bool_or(value, cfg.bar.show_bottom); true },
+        .BarTagSlots => {
+            let v = parse_i32_or(value, cfg.bar.tag_slots.to_i32())
+            if v >= 1 && v <= 20 { cfg.bar.tag_slots = v.to_u32(); true } else { false }
+        },
+        .BarHeight => { cfg.bar.height = parse_i32_or(value, cfg.bar.height); true },
+        .BarStartmenuSize => { cfg.bar.startmenu_size = parse_i32_or(value, cfg.bar.startmenu_size); true },
+        .LayoutInnerGap => { cfg.layout.inner_gap = parse_i32_or(value, cfg.layout.inner_gap); true },
+        .LayoutOuterGap => { cfg.layout.outer_gap = parse_i32_or(value, cfg.layout.outer_gap); true },
+        .LayoutSmartGaps => { cfg.layout.smart_gaps = parse_bool_or(value, cfg.layout.smart_gaps); true },
+        .LayoutMaximizedGaps => { cfg.layout.maximized_gaps = parse_bool_or(value, cfg.layout.maximized_gaps); true },
+        .LayoutKeyboardResizeStep => { cfg.layout.keyboard_resize_step = parse_f64_or(value, cfg.layout.keyboard_resize_step); true },
+        .LayoutMinimumWeight => { cfg.layout.minimum_weight = parse_f64_or(value, cfg.layout.minimum_weight); true },
+        .LayoutPointerEdgeFraction => { cfg.layout.pointer_edge_fraction = parse_f64_or(value, cfg.layout.pointer_edge_fraction); true },
+        .LayoutShowPlacementHitboxes => { cfg.layout.show_placement_hitboxes = parse_bool_or(value, cfg.layout.show_placement_hitboxes); true },
+        .LayoutNewWindowPlacement => match InsertionPolicy.parse(value) {
+            .Some(v) => { cfg.layout.new_window_placement = v; true }
+            .None => false,
+        },
+        .TagsCount => false, // count/names/icons are reload-only
+        .TagsNames => false,
+        .TagsIcons => false,
+        .TagsShowIcons => { cfg.tags.show_icons = parse_bool_or(value, cfg.tags.show_icons); true },
+        .FocusHorizontalEdge => match EdgePolicy.parse(value) {
+            .Some(v) => { cfg.focus.horizontal_edge = v; true }
+            .None => false,
+        },
+        .FocusVerticalEdge => match EdgePolicy.parse(value) {
+            .Some(v) => { cfg.focus.vertical_edge = v; true }
+            .None => false,
+        },
+        .AnimationsEnabled => { cfg.animations.enabled = parse_bool_or(value, cfg.animations.enabled); true },
+        .AnimationsKeyboardPlacementPreview => { cfg.animations.keyboard_placement_preview = parse_bool_or(value, cfg.animations.keyboard_placement_preview); true },
+        .AnimationsTiledDragPreview => { cfg.animations.tiled_drag_preview = parse_bool_or(value, cfg.animations.tiled_drag_preview); true },
+        .AnimationsSpeed => {
+            let v = parse_f64_or(value, cfg.animations.speed)
+            if v >= 0.01 && v <= 100.0 { cfg.animations.speed = v; true } else { false }
+        },
+        .CursorTheme => { if value.is_empty() { false } else { cfg.cursor.theme = value.clone(); true } },
+        .CursorSize => { let v = parse_i32_or(value, cfg.cursor.size.to_i32()); if v > 0 { cfg.cursor.size = v.to_u32(); true } else { false } },
+        .SystrayShow => { cfg.systray.show = parse_bool_or(value, cfg.systray.show); true },
+        .SystrayPinning => { cfg.systray.pinning = parse_i32_or(value, cfg.systray.pinning.to_i32()).to_u32(); true },
+        .SystraySpacing => { cfg.systray.spacing = parse_i32_or(value, cfg.systray.spacing); true },
+        .SystrayMenuBackend => { cfg.systray.menu_backend = value.clone(); true },
+    }
+}
+
+/// TOML-side set: tags.count is reload-only for the runtime API but still
+/// assignable while decoding a config file.
+pub fn ConfigSlot.set_toml(slot: ConfigSlot, mut cfg: EffectiveConfig, value: str) -> bool {
+    match slot {
+        .TagsCount => { cfg.tags.count = parse_i32_or(value, cfg.tags.count.to_i32()).to_u32(); true },
+        _ => ConfigSlot.set(slot, mut cfg, value),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The runtime key API
+// ---------------------------------------------------------------------------
 
 /// Read a runtime key as its display string.
 pub fn config_get_runtime(cfg: EffectiveConfig, key: str) -> Option<str> {
     let parts = key.split(".")
     if parts.len() < 2 { return .None }
-    let section = parts[0].clone()
-    let field = parts[1].clone()
-    match section {
-        "window" => match field {
-            "border_width_px" => .Some("${cfg.window.border_width}"),
-            "snap_threshold" => .Some("${cfg.window.snap_threshold}"),
-            "resize_hints" => .Some("${cfg.window.resize_hints}"),
-            "decor_hints" => .Some("${cfg.window.decor_hints}"),
-            "focus_follows_mouse" => .Some(match cfg.window.ffm { .Off => "off", .Normal => "normal", .Force => "force" }),
-            "focus_follows_float_mouse" => .Some("${cfg.window.ffm_float}"),
-            "raise_floating_on_click" => .Some("${cfg.window.raise_floating_on_click}"),
-            _ => .None,
-        },
-        "bar" => match field {
-            "show" => .Some("${cfg.bar.show}"),
-            "show_bottom" => .Some("${cfg.bar.show_bottom}"),
-            "tag_slots" => .Some("${cfg.bar.tag_slots}"),
-            "height" => .Some("${cfg.bar.height}"),
-            "startmenu_size" => .Some("${cfg.bar.startmenu_size}"),
-            _ => .None,
-        },
-        "layout" => match field {
-            "inner_gap" => .Some("${cfg.layout.inner_gap}"),
-            "outer_gap" => .Some("${cfg.layout.outer_gap}"),
-            "smart_gaps" => .Some("${cfg.layout.smart_gaps}"),
-            "maximized_gaps" => .Some("${cfg.layout.maximized_gaps}"),
-            "keyboard_resize_step" => .Some("${cfg.layout.keyboard_resize_step}"),
-            "minimum_weight" => .Some("${cfg.layout.minimum_weight}"),
-            "pointer_edge_fraction" => .Some("${cfg.layout.pointer_edge_fraction}"),
-            "show_placement_hitboxes" => .Some("${cfg.layout.show_placement_hitboxes}"),
-            "new_window_placement" => .Some(match cfg.layout.new_window_placement {
-                .Auto => "auto", .AutoResize => "auto-resize", .Force => "force",
-            }),
-            _ => .None,
-        },
-        "tags" => match field {
-            "show_icons" => .Some("${cfg.tags.show_icons}"),
-            "count" => .Some("${cfg.tags.count}"),
-            _ => .None,
-        },
-        "animations" => match field {
-            "enabled" => .Some("${cfg.animations.enabled}"),
-            "keyboard_placement_preview" => .Some("${cfg.animations.keyboard_placement_preview}"),
-            "tiled_drag_preview" => .Some("${cfg.animations.tiled_drag_preview}"),
-            "speed" => .Some("${cfg.animations.speed}"),
-            _ => .None,
-        },
-        "focus" => match field {
-            "horizontal_edge" => .Some(match cfg.focus.horizontal_edge { .Overflow => "overflow", .Wrap => "wrap", .None => "none" }),
-            "vertical_edge" => .Some(match cfg.focus.vertical_edge { .Overflow => "overflow", .Wrap => "wrap", .None => "none" }),
-            _ => .None,
-        },
-        "cursor" => match field {
-            "theme" => .Some(cfg.cursor.theme.clone()),
-            "size" => .Some("${cfg.cursor.size}"),
-            _ => .None,
-        },
-        "fonts" => match field {
-            "text_family" => .Some(cfg.fonts.text_family.clone()),
-            "text_size" => .Some("${cfg.fonts.text_size}"),
-            "icon_family" => .Some(cfg.fonts.icon_family.clone()),
-            "icon_size" => .Some("${cfg.fonts.icon_size}"),
-            _ => .None,
-        },
-        "systray" => match field {
-            "show" => .Some("${cfg.systray.show}"),
-            "pinning" => .Some("${cfg.systray.pinning}"),
-            "spacing" => .Some("${cfg.systray.spacing}"),
-            "menu_backend" => .Some(cfg.systray.menu_backend.clone()),
-            _ => .None,
-        },
-        _ => .None,
+    match config_key(parts[0].clone(), parts[1].clone()) {
+        .Some(k) => if k.runtime { ConfigSlot.get(k.slot, cfg) } else { Option<str>.None },
+        .None => Option<str>.None,
     }
 }
 
@@ -121,128 +198,30 @@ pub fn config_apply_runtime(mut cfg: EffectiveConfig, key: str, value: str) -> b
         if parts.len() < 3 { return false }
         return true
     }
-    match section {
-        "window" => match field {
-            "border_width_px" => { cfg.window.border_width = parse_i32_or(value, cfg.window.border_width); true }
-            "snap_threshold" => { cfg.window.snap_threshold = parse_i32_or(value, cfg.window.snap_threshold); true }
-            "resize_hints" => { cfg.window.resize_hints = parse_bool_or(value, cfg.window.resize_hints); true }
-            "decor_hints" => { cfg.window.decor_hints = parse_bool_or(value, cfg.window.decor_hints); true }
-            "focus_follows_mouse" => {
-                match FfmMode.parse(value.clone()) {
-                    .Some(v) => { cfg.window.ffm = v; true }
-                    .None => false,
-                }
-            }
-            "focus_follows_float_mouse" => { cfg.window.ffm_float = parse_bool_or(value, cfg.window.ffm_float); true }
-            "raise_floating_on_click" => { cfg.window.raise_floating_on_click = parse_bool_or(value, cfg.window.raise_floating_on_click); true }
-            _ => false,
-        },
-        "bar" => match field {
-            "show" => { cfg.bar.show = parse_bool_or(value, cfg.bar.show); true }
-            "show_bottom" => { cfg.bar.show_bottom = parse_bool_or(value, cfg.bar.show_bottom); true }
-            "tag_slots" => {
-                let v = parse_i32_or(value, cfg.bar.tag_slots.to_i32())
-                if v >= 1 && v <= 20 { cfg.bar.tag_slots = v.to_u32(); true } else { false }
-            }
-            "height" => { cfg.bar.height = parse_i32_or(value, cfg.bar.height); true }
-            "startmenu_size" => { cfg.bar.startmenu_size = parse_i32_or(value, cfg.bar.startmenu_size); true }
-            _ => false,
-        },
-        "layout" => match field {
-            "inner_gap" => { cfg.layout.inner_gap = parse_i32_or(value, cfg.layout.inner_gap); true }
-            "outer_gap" => { cfg.layout.outer_gap = parse_i32_or(value, cfg.layout.outer_gap); true }
-            "smart_gaps" => { cfg.layout.smart_gaps = parse_bool_or(value, cfg.layout.smart_gaps); true }
-            "maximized_gaps" => { cfg.layout.maximized_gaps = parse_bool_or(value, cfg.layout.maximized_gaps); true }
-            "keyboard_resize_step" => { cfg.layout.keyboard_resize_step = parse_f64_or(value, cfg.layout.keyboard_resize_step); true }
-            "minimum_weight" => { cfg.layout.minimum_weight = parse_f64_or(value, cfg.layout.minimum_weight); true }
-            "pointer_edge_fraction" => { cfg.layout.pointer_edge_fraction = parse_f64_or(value, cfg.layout.pointer_edge_fraction); true }
-            "show_placement_hitboxes" => { cfg.layout.show_placement_hitboxes = parse_bool_or(value, cfg.layout.show_placement_hitboxes); true }
-            "new_window_placement" => {
-                match InsertionPolicy.parse(value.clone()) {
-                    .Some(v) => { cfg.layout.new_window_placement = v; true }
-                    .None => false,
-                }
-            }
-            _ => false,
-        },
-        "tags" => match field {
-            "show_icons" => { cfg.tags.show_icons = parse_bool_or(value, cfg.tags.show_icons); true }
-            _ => false, // count/names/icons are reload-only
-        },
-        "animations" => match field {
-            "enabled" => { cfg.animations.enabled = parse_bool_or(value, cfg.animations.enabled); true }
-            "keyboard_placement_preview" => { cfg.animations.keyboard_placement_preview = parse_bool_or(value, cfg.animations.keyboard_placement_preview); true }
-            "tiled_drag_preview" => { cfg.animations.tiled_drag_preview = parse_bool_or(value, cfg.animations.tiled_drag_preview); true }
-            "speed" => {
-                let v = parse_f64_or(value, cfg.animations.speed)
-                if v >= 0.01 && v <= 100.0 { cfg.animations.speed = v; true } else { false }
-            }
-            _ => false,
-        },
-        "focus" => match field {
-            "horizontal_edge" => match EdgePolicy.parse(value.clone()) {
-                .Some(v) => { cfg.focus.horizontal_edge = v; true }
-                .None => false,
-            },
-            "vertical_edge" => match EdgePolicy.parse(value.clone()) {
-                .Some(v) => { cfg.focus.vertical_edge = v; true }
-                .None => false,
-            },
-            _ => false,
-        },
-        "cursor" => match field {
-            "theme" => { if value.is_empty() { false } else { cfg.cursor.theme = value.clone(); true } }
-            "size" => { let v = parse_i32_or(value, cfg.cursor.size.to_i32()); if v > 0 { cfg.cursor.size = v.to_u32(); true } else { false } }
-            _ => false,
-        },
-        "fonts" => match field {
-            "text_family" => { if value.is_empty() { false } else { cfg.fonts.text_family = value.clone(); true } }
-            "text_size" => { let v = parse_f64_or(value, cfg.fonts.text_size); if v > 0.0 { cfg.fonts.text_size = v; true } else { false } }
-            "icon_family" => { if value.is_empty() { false } else { cfg.fonts.icon_family = value.clone(); true } }
-            "icon_size" => { let v = parse_f64_or(value, cfg.fonts.icon_size); if v > 0.0 { cfg.fonts.icon_size = v; true } else { false } }
-            _ => false,
-        },
-        "systray" => match field {
-            "show" => { cfg.systray.show = parse_bool_or(value, cfg.systray.show); true }
-            "pinning" => { cfg.systray.pinning = parse_i32_or(value, cfg.systray.pinning.to_i32()).to_u32(); true }
-            "spacing" => { cfg.systray.spacing = parse_i32_or(value, cfg.systray.spacing); true }
-            "menu_backend" => { cfg.systray.menu_backend = value.clone(); true }
-            _ => false,
-        },
-        _ => false,
+    match config_key(section, field) {
+        .Some(k) => if k.runtime { ConfigSlot.set(k.slot, mut cfg, value) } else { false },
+        .None => false,
     }
 }
 
-/// All `(key, value)` pairs for `Config List [prefix]`.
+/// All `(key, value)` pairs for `Config List [prefix]`, sorted like the Rust
+/// original's `list_runtime_fields`.
 pub fn config_list(cfg: EffectiveConfig, prefix: Option<str>) -> Vec<(str, str)> {
-    let keys = [
-        "window.border_width_px", "window.snap_threshold", "window.resize_hints",
-        "window.decor_hints", "window.focus_follows_mouse", "window.focus_follows_float_mouse",
-        "window.raise_floating_on_click",
-        "bar.show", "bar.show_bottom", "bar.tag_slots", "bar.height", "bar.startmenu_size",
-        "layout.inner_gap", "layout.outer_gap", "layout.smart_gaps", "layout.maximized_gaps",
-        "layout.keyboard_resize_step", "layout.minimum_weight", "layout.pointer_edge_fraction",
-        "layout.show_placement_hitboxes", "layout.new_window_placement",
-        "tags.show_icons", "tags.count",
-        "animations.enabled", "animations.keyboard_placement_preview",
-        "animations.tiled_drag_preview", "animations.speed",
-        "focus.horizontal_edge", "focus.vertical_edge",
-        "cursor.theme", "cursor.size",
-        "fonts.text_family", "fonts.text_size", "fonts.icon_family", "fonts.icon_size",
-        "systray.show", "systray.pinning", "systray.spacing", "systray.menu_backend",
-    ]
     let out: Vec<(str, str)> = []
-    for k in keys {
+    for k in config_keys().view_of() {
+        if !k.runtime { continue }
+        let key = "${k.section}.${k.field}"
         let matches = match prefix {
-            .Some(p) => k.starts_with(p.clone()),
+            .Some(p) => key.starts_with(p.clone()),
             .None => true,
         }
         if matches {
-            match config_get_runtime(cfg.clone(), k.clone()) {
-                .Some(v) => out.push((k.clone(), v)),
+            match ConfigSlot.get(k.slot, cfg.clone()) {
+                .Some(v) => out.push((key, v)),
                 .None => {}
             }
         }
     }
+    out.sort_by({ (a: (str, str), b: (str, str)) -> std.Ordering => a.0.cmp(b.0) })
     out
 }
