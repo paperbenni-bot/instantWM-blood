@@ -1,0 +1,128 @@
+namespace instantwm
+
+// Round-trip budgets against the real X11 backend (Xvfb).
+//
+// XcbHost.round_trips counts awaited xcb replies in the C host (see
+// x11_host.h: every `*_reply` helper and xcb_request_check bumps one tick).
+// The WM sends most window requests with `_checked` cookies and immediately
+// waits for the reply (check_void), so every configure/map/unmap/focus/raise
+// is one synchronous round trip. These tests pin that down per operation so a
+// future batching change shows up as a count drop, and an accidental extra
+// sync shows up as a count rise.
+//
+// Skipped when DISPLAY is unset (XcbHost.open returns 0), like the other
+// native X11 tests. Run with:
+//   xvfb-run -a -s "-screen 0 1280x800x24" \
+//     blood test --release --engine native -k roundtrip bench/x11_roundtrip_tests.blood
+
+fn xrb_screen() -> Rect { Rect { x: 0, y: 0, w: 1280, h: 800 } }
+
+fn xrb_state(wins: Vec<u32>) -> CoreState {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 2u32
+    let model = Model.new()
+    model.monitors.push(Monitor.new(1u64, 0i32, "DP-1", xrb_screen(), tag_template(cfg.tags.clone())))
+    model.selected_mon = 1u64
+    model.next_mon_id = 2u64
+    let i: u64 = 0
+    for w in wins.view_of() {
+        let c = Client.new(w.clone())
+        c.tags = if i % 2u64 == 0u64 { tag_raw(tag_single(1)) } else { tag_raw(tag_single(2)) }
+        c.geo = Rect { x: ((i % 5u64) * 200u64).to_i32(), y: 33, w: 190, h: 100 }
+        c.title = "win ${w}"
+        model.add_client(1u64, move c)
+        i += 1
+    }
+    CoreState.new(move model, move cfg)
+}
+
+fn xrb_windows(h: u64, n: u64) -> Vec<u32> needs { XcbHost } {
+    let wins: Vec<u32> = []
+    let i: u64 = 0
+    while i < n {
+        let w = XcbHost.create_overlay_window(((i % 5u64) * 200u64).to_i32(), ((i / 5u64) * 120u64).to_i32(), 190i32, 100i32, 0x00203040u32)
+        wins.push(w.to_u32())
+        i += 1
+    }
+    wins
+}
+
+test "x11 roundtrip: focusing one window" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let wins = xrb_windows(h, 1u64)
+        let w = wins.get(0u64) ?? 0u32
+        provide { X11Backend(h) } {
+            XcbHost.reset_round_trips()
+            Backend.apply(.FocusWin(w))
+            let n = XcbHost.round_trips()
+            let _ = std.sys.Stdio.eprintln("# roundtrip x11_focus_one: ${n}")
+            // focus + _NET_ACTIVE_WINDOW property write.
+            assert n <= 4u64
+        }
+    }
+}
+
+test "x11 roundtrip: arranging 20 windows" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let wins = xrb_windows(h, 20u64)
+        provide { X11Backend(h) } {
+            // Cold: borders and geometry are first applied per window.
+            XcbHost.reset_round_trips()
+            let i: u64 = 0
+            for w in wins.view_of() {
+                Backend.apply(.Configure { win: w.clone(), rect: Rect { x: ((i % 5u64) * 200u64).to_i32(), y: ((i / 5u64) * 120u64).to_i32(), w: 190, h: 100 } })
+                Backend.apply(.SetBorder { win: w.clone(), width: 3i32 })
+                i += 1
+            }
+            let cold = XcbHost.round_trips()
+            // Warm: same arrange again, the border cache is populated.
+            XcbHost.reset_round_trips()
+            let j: u64 = 0
+            for w in wins.view_of() {
+                Backend.apply(.Configure { win: w.clone(), rect: Rect { x: ((j % 5u64) * 200u64).to_i32(), y: ((j / 5u64) * 120u64).to_i32(), w: 190, h: 100 } })
+                Backend.apply(.SetBorder { win: w.clone(), width: 3i32 })
+                j += 1
+            }
+            let warm = XcbHost.round_trips()
+            let _ = std.sys.Stdio.eprintln("# roundtrip x11_arrange20: cold=${cold} warm=${warm}")
+            // One synchronous configure per window, warm; no border syncs.
+            assert warm <= 24u64
+            // Cold adds at most one extra sync per window for the border colour.
+            assert cold <= 48u64
+        }
+    }
+}
+
+test "x11 roundtrip: tag switch with 20 windows" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let wins = xrb_windows(h, 20u64)
+        let s = xrb_state(wins)
+        provide { X11Backend(h) } {
+            // Switch 1 -> 2: unmap ten windows, map+raise ten, re-tile ten,
+            // reset borders ten times.
+            let _ = view_tags(mut s.model, 1u64, tag_single(2), 2u32)
+            XcbHost.reset_round_trips()
+            for e in apply_visibility(mut s).view_of() { Backend.apply(e.clone()) }
+            for e in layout_all(mut s).view_of() { Backend.apply(e.clone()) }
+            let to_two = XcbHost.round_trips()
+            // Switch back 2 -> 1.
+            let _ = view_tags(mut s.model, 1u64, tag_single(1), 2u32)
+            XcbHost.reset_round_trips()
+            for e in apply_visibility(mut s).view_of() { Backend.apply(e.clone()) }
+            for e in layout_all(mut s).view_of() { Backend.apply(e.clone()) }
+            let to_one = XcbHost.round_trips()
+            let _ = std.sys.Stdio.eprintln("# roundtrip x11_tag_switch: to2=${to_two} to1=${to_one}")
+            assert to_two <= 120u64
+            assert to_one <= 60u64
+        }
+    }
+}

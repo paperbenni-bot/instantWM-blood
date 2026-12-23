@@ -35,8 +35,14 @@ static void *egl_proc(const char *name) {
     return (void *)eglGetProcAddress(name);
 }
 
+static dev_t dmabuf_egl_device(WmwlHost *h);
+static dev_t dmabuf_node_device(WmwlHost *h);
+
 void dmabuf_probe(WmwlHost *h) {
     if (h->dmabuf_probed) return;
+    /* Headless hosts have no EGL display until GL is needed; create it so the
+     * advertised table reflects what the renderer can actually import. */
+    if (h->egl_display == EGL_NO_DISPLAY && !gl_ensure(h)) return; /* retry later */
     if (h->egl_display == EGL_NO_DISPLAY) return; /* retry once GL exists */
     h->dmabuf_probed = 1;
     h->dmabuf_format_count = 0;
@@ -94,19 +100,49 @@ void dmabuf_probe(WmwlHost *h) {
         }
     }
 
-    /* main_device for feedback: the DRM node behind the EGL display. */
+    /* main_device for feedback: the DRM node behind the EGL display, when
+     * the platform exposes one (EGL_EXT_device_drm). Software displays have
+     * no device string; dmabuf_node_device below is the fallback. */
+    dev_t egl_dev = dmabuf_egl_device(h);
+    if (egl_dev != 0) h->dmabuf_main_device = egl_dev;
+    else if (h->dmabuf_main_device == 0) h->dmabuf_main_device = dmabuf_node_device(h);
+}
+
+/* dev_t of the DRM node behind the EGL display, or 0 when the platform does
+ * not expose one (the Wayland platform under a software driver, for
+ * example). */
+static dev_t dmabuf_egl_device(WmwlHost *h) {
+    if (h->egl_display == EGL_NO_DISPLAY) return 0;
     PFNEGLQUERYDISPLAYATTRIBEXTPROC query_attr =
         (PFNEGLQUERYDISPLAYATTRIBEXTPROC)egl_proc("eglQueryDisplayAttribEXT");
     PFNEGLQUERYDEVICESTRINGEXTPROC query_dev_str =
         (PFNEGLQUERYDEVICESTRINGEXTPROC)egl_proc("eglQueryDeviceStringEXT");
-    if (query_attr != NULL && query_dev_str != NULL) {
-        EGLAttrib dev = 0;
-        if (query_attr(h->egl_display, EGL_DEVICE_EXT, &dev) && dev != 0) {
-            const char *path = query_dev_str((EGLDeviceEXT)(uintptr_t)dev, EGL_DRM_DEVICE_FILE_EXT);
-            struct stat st;
-            if (path != NULL && stat(path, &st) == 0) h->dmabuf_main_device = st.st_rdev;
-        }
+    if (query_attr == NULL || query_dev_str == NULL) return 0;
+    EGLAttrib dev = 0;
+    if (!query_attr(h->egl_display, EGL_DEVICE_EXT, &dev) || dev == 0) return 0;
+    const char *path = query_dev_str((EGLDeviceEXT)(uintptr_t)dev, EGL_DRM_DEVICE_FILE_EXT);
+    struct stat st;
+    if (path == NULL || stat(path, &st) != 0) return 0;
+    return st.st_rdev;
+}
+
+/* dev_t of a usable DRM node: the render node opened for explicit sync (or
+ * $INSTANTWM_DRM_NODE), then the usual /dev/dri entries. 0 when the machine
+ * has no DRM device at all. */
+static dev_t dmabuf_node_device(WmwlHost *h) {
+    if (h->drm_fd >= 0) {
+        struct stat st;
+        if (fstat(h->drm_fd, &st) == 0) return st.st_rdev;
     }
+    const char *env = getenv("INSTANTWM_DRM_NODE");
+    static const char *const candidates[] = { "/dev/dri/renderD128", "/dev/dri/card0" };
+    for (size_t i = 0; i <= sizeof candidates / sizeof candidates[0]; i++) {
+        const char *path = i == 0 ? env : candidates[i - 1];
+        if (path == NULL || path[0] == 0) continue;
+        struct stat st;
+        if (stat(path, &st) == 0) return st.st_rdev;
+    }
+    return 0;
 }
 
 /* Whether (format, modifier) is in the advertised import set. Exported for the
@@ -136,6 +172,14 @@ static const struct zwp_linux_dmabuf_feedback_v1_interface feedback_impl = {
 };
 
 static void feedback_send(WmwlHost *h, struct wl_resource *res) {
+    dev_t main_dev = h->dmabuf_main_device;
+    /* v4 requires a real main device (clients open it to pick their GPU). A
+     * zero dev_t makes Mesa try /dev/char/0:0 and fail EGL init, so never
+     * marshal one: dmabuf_register only advertises v4 when a node exists. */
+    if (main_dev == 0) {
+        zwp_linux_dmabuf_feedback_v1_send_done(res);
+        return;
+    }
     int entries = 0;
     for (int i = 0; i < h->dmabuf_format_count; i++) entries += h->dmabuf_mod_counts[i];
     size_t size = (size_t)entries * 16u;
@@ -165,7 +209,6 @@ static void feedback_send(WmwlHost *h, struct wl_resource *res) {
 
     struct wl_array dev;
     wl_array_init(&dev);
-    dev_t main_dev = h->dmabuf_main_device;
     void *slot = wl_array_add(&dev, sizeof main_dev);
     if (slot != NULL) memcpy(slot, &main_dev, sizeof main_dev);
     zwp_linux_dmabuf_feedback_v1_send_main_device(res, &dev);
@@ -446,7 +489,11 @@ GLuint dmabuf_texture(WmwlBuffer *b) {
         attrs[n++] = EGL_NONE;
         b->egl_image = p_eglCreateImage(h->egl_display, EGL_NO_CONTEXT,
                                        EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
-        if (b->egl_image == EGL_NO_IMAGE_KHR) return 0;
+        if (b->egl_image == EGL_NO_IMAGE_KHR) {
+            NESTED_DEBUG("dmabuf eglCreateImage failed fmt=%08x mod=%llx err=%x\n",
+                         b->format, (unsigned long long)b->modifier, eglGetError());
+            return 0;
+        }
     }
     if (b->tex == 0) glGenTextures(1, &b->tex);
     glBindTexture(GL_TEXTURE_2D, b->tex);
@@ -734,9 +781,16 @@ void syncobj_bind(struct wl_client *client, void *data, uint32_t version, uint32
 
 /* Create both globals and open the render node used for timeline waits. */
 void dmabuf_register(WmwlHost *h) {
-    h->dmabuf_global = wl_global_create(h->display, &zwp_linux_dmabuf_v1_interface, 4, h, dmabuf_bind);
-    h->syncobj_global = wl_global_create(h->display, &wp_linux_drm_syncobj_manager_v1_interface, 1, h, syncobj_bind);
     syncobj_init(h);
+    /* EGL is not up yet (host_connect runs after display_setup), so resolve
+     * the main device from the DRM nodes on disk now; dmabuf_probe refines it
+     * from the EGL device once GL exists. Without any node, advertise v3 (no
+     * feedback, no main_device) like the Rust original: a v4 feedback with
+     * main_device 0 breaks client EGL initialization. */
+    if (h->dmabuf_main_device == 0) h->dmabuf_main_device = dmabuf_node_device(h);
+    uint32_t version = h->dmabuf_main_device != 0 ? 4u : 3u;
+    h->dmabuf_global = wl_global_create(h->display, &zwp_linux_dmabuf_v1_interface, version, h, dmabuf_bind);
+    h->syncobj_global = wl_global_create(h->display, &wp_linux_drm_syncobj_manager_v1_interface, 1, h, syncobj_bind);
 }
 
 /* Open the render node once for syncobj waits/signals. -1 when none exists
@@ -756,4 +810,84 @@ void syncobj_init(WmwlHost *h) {
 void syncobj_teardown(WmwlHost *h) {
     if (h->drm_fd >= 0) close(h->drm_fd);
     h->drm_fd = -1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Import checks (native tests)                                               */
+/* ------------------------------------------------------------------------- */
+
+/* Bytes per pixel for single-plane packed RGB formats a memfd can back;
+ * 0 for everything else (multi-plane or unknown). */
+static int fourcc_rgb_bpp(uint32_t format) {
+    switch (format) {
+    case DRM_FORMAT_ARGB8888: case DRM_FORMAT_XRGB8888:
+    case DRM_FORMAT_ABGR8888: case DRM_FORMAT_XBGR8888:
+    case DRM_FORMAT_RGBA8888: case DRM_FORMAT_RGBX8888:
+    case DRM_FORMAT_BGRA8888: case DRM_FORMAT_BGRX8888:
+        return 4;
+    case DRM_FORMAT_RGB565: case DRM_FORMAT_BGR565:
+        return 2;
+    default:
+        return 0;
+    }
+}
+
+/* Whether eglCreateImageKHR accepts (format, modifier) at all, using a
+ * scratch memfd. A memfd is not a real dma-buf, so pure software EGL stacks
+ * refuse it (EGL_BAD_ALLOC); the tests treat that as "cannot check here". */
+int dmabuf_can_import(WmwlHost *h, uint32_t format, uint64_t modifier) {
+    if (h == NULL || h->egl_display == EGL_NO_DISPLAY || !h->gl_ready) return 0;
+    if (p_eglCreateImage == NULL) p_eglCreateImage = (PFNEGLCREATEIMAGEKHRPROC)egl_proc("eglCreateImageKHR");
+    if (p_eglDestroyImage == NULL) p_eglDestroyImage = (PFNEGLDESTROYIMAGEKHRPROC)egl_proc("eglDestroyImageKHR");
+    if (p_eglCreateImage == NULL) return 0;
+    int fd = memfd_create("instantwm-import-probe", MFD_CLOEXEC);
+    if (fd < 0) return 0;
+    if (ftruncate(fd, 64 * 64 * 4) != 0) { close(fd); return 0; }
+    EGLint attrs[32];
+    int n = 0;
+    attrs[n++] = EGL_LINUX_DRM_FOURCC_EXT; attrs[n++] = (EGLint)format;
+    attrs[n++] = EGL_WIDTH; attrs[n++] = 64;
+    attrs[n++] = EGL_HEIGHT; attrs[n++] = 64;
+    attrs[n++] = EGL_DMA_BUF_PLANE0_FD_EXT; attrs[n++] = fd;
+    attrs[n++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT; attrs[n++] = 0;
+    attrs[n++] = EGL_DMA_BUF_PLANE0_PITCH_EXT; attrs[n++] = 64 * 4;
+    if (h->dmabuf_modifiers_ok) {
+        attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT; attrs[n++] = (EGLint)(modifier & 0xFFFFFFFFu);
+        attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT; attrs[n++] = (EGLint)(modifier >> 32);
+    }
+    attrs[n++] = EGL_NONE;
+    EGLImageKHR img = p_eglCreateImage(h->egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+    if (img != EGL_NO_IMAGE_KHR && p_eglDestroyImage != NULL) p_eglDestroyImage(h->egl_display, img);
+    close(fd);
+    return img != EGL_NO_IMAGE_KHR;
+}
+
+/* Every advertised single-plane RGB format/modifier must be importable.
+ * -1 when the environment cannot check (nothing advertised, or the EGL stack
+ * refuses memfd imports entirely), 0 when some advertised entry failed, 1
+ * when all passed. */
+int32_t wmwl_test_dmabuf_import(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    dmabuf_probe(h);
+    if (h->dmabuf_format_count == 0 || !h->dmabuf_import_ok) return -1;
+    int tried = 0, ok = 0;
+    for (int i = 0; i < h->dmabuf_format_count; i++) {
+        if (fourcc_rgb_bpp(h->dmabuf_formats[i]) == 0) continue;
+        for (int m = 0; m < h->dmabuf_mod_counts[i]; m++) {
+            tried++;
+            if (dmabuf_can_import(h, h->dmabuf_formats[i], h->dmabuf_mods[i][m])) ok++;
+        }
+    }
+    if (tried == 0) return -1;
+    if (ok == 0) {
+        fprintf(stderr, "instantwm[test]: EGL cannot import memfd dma-bufs here, skipping\n");
+        return -1;
+    }
+    if (ok != tried) {
+        fprintf(stderr, "instantwm[test]: %d of %d advertised dmabuf entries failed to import\n",
+                tried - ok, tried);
+        return 0;
+    }
+    return 1;
 }

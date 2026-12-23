@@ -64,7 +64,6 @@
  *   the WM-owned selection covers the clipboard only (primary stays owned by
  *   clients).
  * - Client cursor surfaces are ignored; the host cursor is built in.
- * - Layer-shell keyboard interactivity is not implemented.
  * - wl_surface buffer transforms are ignored (buffer scale is applied).
  * - wl_shm formats are limited to ARGB8888/XRGB8888.
  * - No server-side decorations: the WM draws borders itself.
@@ -317,6 +316,18 @@ enum {
     WM_BUF_SHM = 0,
     WM_BUF_DMABUF,
     WM_BUF_SOLID,
+};
+
+/* Texture draw modes passed to draw_quad/draw_quad_uv (u_mode in the
+ * fragment shader). 1/2 swap red and blue because those textures are BGRX in
+ * memory; 3/4 sample EGLImage dmabuf textures, which are already RGBA. Even
+ * modes treat the buffer as opaque. */
+enum {
+    WM_DRAW_SOLID = 0,
+    WM_DRAW_SWAP = 1,
+    WM_DRAW_SWAP_OPAQUE = 2,
+    WM_DRAW_RGBA = 3,
+    WM_DRAW_RGBA_OPAQUE = 4,
 };
 
 struct WmwlBuffer {
@@ -808,6 +819,12 @@ struct WmwlHost {
 
     WmwlSurface *focused;
     WmwlSurface *lock_focus;   /* keyboard/pointer target while locked */
+    /* Layer-shell menu owning the keyboard (surface id, 0 when none). An id
+     * rather than a pointer: the surface may be destroyed between two loop
+     * ticks and xs->id is never reused. Resolved through input_keyboard_target. */
+    uint32_t layer_kbd_id;
+    /* Override-redirect X11 menu owning the keyboard (surface id, 0 none). */
+    uint32_t xwl_kbd_id;
 
     double pointer_x, pointer_y;
     uint32_t hover_win;
@@ -1030,6 +1047,13 @@ void xkb_init_default(WmwlHost *h);
 void send_keymap_to(WmwlHost *h, struct wl_resource *kbd);
 void surface_focus_leave(WmwlHost *h, WmwlSurface *s);
 void keyboard_focus_update(WmwlHost *h);
+/* Layer-shell keyboard focus policy (mirrors layer_focus_policy in
+ * wayland.blood) and the reconciliation that gives exclusive layer menus the
+ * keyboard. */
+int layer_focus_policy(uint32_t layer, uint32_t interactivity, int mapped, int user_request);
+void layer_focus_reconcile(WmwlHost *h);
+void layer_focus_user_request(WmwlHost *h, WmwlSurface *s);
+int layer_exclusive_focused(WmwlHost *h);
 void pointer_focus_update(WmwlHost *h, int motion);
 void pointer_button_send(WmwlHost *h, uint32_t button, int pressed);
 void key_send_to_focus(WmwlHost *h, uint32_t evdev_code, int pressed);
@@ -1124,6 +1148,8 @@ void sync_surface_commit(WmwlSurface *s);
 void sync_surface_presented(WmwlSurface *s);
 void sync_surface_reset(WmwlSurface *s);
 int dmabuf_supported(WmwlHost *h, uint32_t format, uint64_t modifier);
+int dmabuf_can_import(WmwlHost *h, uint32_t format, uint64_t modifier);
+int32_t wmwl_test_dmabuf_import(uint64_t handle);
 void dmabuf_probe(WmwlHost *h);
 void dmabuf_register(WmwlHost *h);
 void syncobj_init(WmwlHost *h);
@@ -1151,12 +1177,14 @@ void buffer_send_release(WmwlBuffer *b);
 int shm_buffer_fits(size_t pool_size, int32_t offset, int32_t stride, int32_t height);
 void shm_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 int gl_init(WmwlHost *h);
+int gl_ensure(WmwlHost *h);
 void draw_quad(WmwlHost *h, float x, float y, float w, float ht, GLuint tex, int mode, float r, float g, float b, float a, int scissor, int scx, int scy, int scw, int sch);
 void draw_quad_uv(WmwlHost *h, float x, float y, float w, float ht, GLuint tex, int mode, float r, float g, float b, float a, float u0, float v0, float u1, float v1, int scissor, int scx, int scy, int scw, int sch);
 void draw_surface_tree(WmwlHost *h, WmwlSurface *s);
 void render(WmwlHost *h);
 int32_t wmwl_capture_rgba(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out, size_t len);
 int32_t wmwl_test_shm_buffer_bounds(int32_t offset, int32_t stride, int32_t height, int32_t pool_size);
+int32_t wmwl_test_buffer_mode(int32_t kind, uint32_t format, uint32_t solid_argb);
 int capture_scene_rgba(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out);
 
 /* --- wayland_bar.c: compositor-drawn bar overlay: fonts/fallback faces, text and fill, draw entry points --- */
@@ -1200,6 +1228,7 @@ int32_t wmwl_x11_start(uint64_t handle);
 int32_t wmwl_x11_stop(uint64_t handle);
 int32_t wmwl_test_xwayland_clipboard(uint64_t handle);
 int32_t wmwl_test_xwayland_input(uint64_t handle);
+int32_t wmwl_test_xwayland_overlay(uint64_t handle);
 int32_t wmwl_test_xwayland_restart(uint64_t handle);
 
 /* --- wayland_window.c: flat per-window ABI shared by Wayland surfaces and X11 windows --- */
@@ -1217,6 +1246,8 @@ int32_t wmwl_read_props(uint64_t handle, uint32_t win, WmwlProps *out);
 
 /* --- wayland_tests.c: selftest and per-feature protocol tests (in-process clients) --- */
 int32_t wmwl_test_capture(uint64_t handle, uint8_t *out, size_t len);
+int32_t wmwl_test_color_capture(uint64_t handle);
+int32_t wmwl_test_dmabuf_capture(uint64_t handle);
 int32_t wmwl_selftest(uint64_t handle);
 int32_t wmwl_test_clipboard(uint64_t handle);
 int32_t wmwl_test_popup_placement(uint64_t handle, WmwlRect *out);
@@ -1224,10 +1255,25 @@ int32_t wmwl_test_offset_buffer(uint64_t handle);
 int32_t wmwl_test_window_geometry(uint64_t handle);
 int32_t wmwl_test_leave_once(uint64_t handle);
 int32_t wmwl_test_layer_zone(uint64_t handle);
+int32_t wmwl_test_layer_focus(uint64_t handle);
+int32_t wmwl_test_layer_focus_policy(uint32_t layer, uint32_t interactivity, int32_t mapped, int32_t user);
 int32_t wmwl_test_idle_cycle(uint64_t handle);
 int32_t wmwl_test_session_lock(uint64_t handle);
 int32_t wmwl_test_spawn_client(uint64_t handle);
 int32_t wmwl_test_extra_globals(uint64_t handle);
 int32_t wmwl_test_screencopy(uint64_t handle);
+
+/* Round-trip accounting (benchmarks): awaited event-loop dispatches plus
+ * explicit wl_display_roundtrip calls, readable and resettable from Blood via
+ * WlHost.round_trips / WlHost.reset_round_trips. Counter only: no behaviour
+ * change. */
+void wmwl_rt_tick(void);
+uint64_t wmwl_round_trips(void);
+void wmwl_reset_round_trips(void);
+
+/* Count explicit blocking round trips anywhere in the host. Same macro trick
+ * as the X11 host: the macro does not expand inside its own expansion, so the
+ * call still reaches the real libwayland function. */
+#define wl_display_roundtrip(...) (wmwl_rt_tick(), wl_display_roundtrip(__VA_ARGS__))
 
 #endif /* INSTANTWM_WAYLAND_HOST_H */

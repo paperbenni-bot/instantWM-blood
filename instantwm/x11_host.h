@@ -282,6 +282,12 @@ uint64_t wm_open(const uint8_t *display, size_t display_len);
 void wm_close(uint64_t handle);
 int32_t wm_fd(uint64_t handle);
 uint32_t wm_error_count(uint64_t handle);
+/* Round-trip accounting (benchmarks): every awaited xcb reply bumps one
+ * counter, readable and resettable from Blood via XcbHost.round_trips /
+ * XcbHost.reset_round_trips. Counter only: no behaviour change. */
+void wm_rt_tick(void);
+uint64_t wm_round_trips(void);
+void wm_reset_round_trips(void);
 int32_t wm_flush(uint64_t handle);
 int32_t wm_screen(uint64_t handle, WmScreen *out);
 uint64_t wm_intern_atom(uint64_t handle, const uint8_t *name, size_t name_len);
@@ -363,5 +369,32 @@ uint32_t wm_query_tree_of(uint64_t win, uint32_t *out, size_t out_len);
 uint64_t wm_get_selection_owner(uint64_t atom);
 int32_t wm_send_client_message_slice(uint64_t win, uint64_t type_atom, const int64_t *data, size_t data_len);
 int32_t wm_send_manager_message_slice(uint64_t win, uint64_t manager_atom, const int64_t *data, size_t data_len);
+
+/* ------------------------------------------------------------------------- */
+/* Round-trip accounting                                                      */
+/* ------------------------------------------------------------------------- */
+/* Every helper below blocks waiting for a server reply, so each call is one
+ * round trip. Wrapping the reply helpers here counts all of them without
+ * touching the call sites: a function-like macro is not expanded inside its
+ * own expansion, so `xcb_get_property_reply(...)` still calls the real libxcb
+ * function. Keep this list in sync with the `*_reply(` calls in x11_*.c. */
+#define xcb_intern_atom_reply(...) (wm_rt_tick(), xcb_intern_atom_reply(__VA_ARGS__))
+#define xcb_request_check(...) (wm_rt_tick(), xcb_request_check(__VA_ARGS__))
+#define xcb_get_geometry_reply(...) (wm_rt_tick(), xcb_get_geometry_reply(__VA_ARGS__))
+#define xcb_get_input_focus_reply(...) (wm_rt_tick(), xcb_get_input_focus_reply(__VA_ARGS__))
+#define xcb_get_keyboard_mapping_reply(...) (wm_rt_tick(), xcb_get_keyboard_mapping_reply(__VA_ARGS__))
+#define xcb_get_modifier_mapping_reply(...) (wm_rt_tick(), xcb_get_modifier_mapping_reply(__VA_ARGS__))
+#define xcb_get_property_reply(...) (wm_rt_tick(), xcb_get_property_reply(__VA_ARGS__))
+#define xcb_get_selection_owner_reply(...) (wm_rt_tick(), xcb_get_selection_owner_reply(__VA_ARGS__))
+#define xcb_get_window_attributes_reply(...) (wm_rt_tick(), xcb_get_window_attributes_reply(__VA_ARGS__))
+#define xcb_grab_pointer_reply(...) (wm_rt_tick(), xcb_grab_pointer_reply(__VA_ARGS__))
+#define xcb_input_xi_query_version_reply(...) (wm_rt_tick(), xcb_input_xi_query_version_reply(__VA_ARGS__))
+#define xcb_query_pointer_reply(...) (wm_rt_tick(), xcb_query_pointer_reply(__VA_ARGS__))
+#define xcb_query_tree_reply(...) (wm_rt_tick(), xcb_query_tree_reply(__VA_ARGS__))
+#define xcb_randr_get_crtc_info_reply(...) (wm_rt_tick(), xcb_randr_get_crtc_info_reply(__VA_ARGS__))
+#define xcb_randr_get_output_info_reply(...) (wm_rt_tick(), xcb_randr_get_output_info_reply(__VA_ARGS__))
+#define xcb_randr_get_output_primary_reply(...) (wm_rt_tick(), xcb_randr_get_output_primary_reply(__VA_ARGS__))
+#define xcb_randr_get_screen_resources_current_reply(...) (wm_rt_tick(), xcb_randr_get_screen_resources_current_reply(__VA_ARGS__))
+#define xcb_randr_set_crtc_config_reply(...) (wm_rt_tick(), xcb_randr_set_crtc_config_reply(__VA_ARGS__))
 
 #endif /* INSTANTWM_X11_HOST_H */

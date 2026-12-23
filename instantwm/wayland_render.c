@@ -20,15 +20,22 @@
 /* shm buffers                                                                */
 /* ------------------------------------------------------------------------- */
 
+static void buffer_free(WmwlBuffer *b);
+
 /* Tell the client it may reuse the buffer. It stays attached to the surface
  * (which keeps composing our cached texture) until the client attaches a new
  * one: clearing the surface's buffer here made windows blink out between the
  * release and the next commit - very visible with single-buffered clients
- * (GTK4/ghostty reuses one wl_buffer for every frame). */
+ * (GTK4/ghostty reuses one wl_buffer for every frame).
+ *
+ * A client may destroy a wl_buffer that is still held as the surface's
+ * previous content (held_prev/pending_buffer): the resource is gone then but
+ * the WmwlBuffer stays alive until this release, which frees it. */
 void buffer_send_release(WmwlBuffer *b) {
-    if (!b->busy) return;
+    if (b == NULL || !b->busy) return;
     b->busy = 0;
     if (b->resource != NULL) wl_buffer_send_release(b->resource);
+    else buffer_free(b);
 }
 
 static void buffer_gl_free(WmwlBuffer *b) {
@@ -49,20 +56,32 @@ static void pool_unref(WmwlShmPool *pool) {
     }
 }
 
-void buffer_resource_destroy(struct wl_resource *res) {
-    WmwlBuffer *b = wl_resource_get_user_data(res);
-    if (b == NULL) return;
-    b->resource = NULL;
-    if (b->attached_to != NULL) {
-        if (b->attached_to->buffer == b) b->attached_to->buffer = NULL;
-        b->attached_to = NULL;
-    }
+/* Free a buffer whose wl_buffer resource is gone and whose last surface
+ * reference was dropped. */
+static void buffer_free(WmwlBuffer *b) {
     buffer_gl_free(b);
     dmabuf_buffer_cleanup(b);
     wl_list_remove(&b->link);
     WmwlShmPool *pool = b->pool;
     free(b);
     pool_unref(pool);
+}
+
+void buffer_resource_destroy(struct wl_resource *res) {
+    WmwlBuffer *b = wl_resource_get_user_data(res);
+    if (b == NULL) return;
+    b->resource = NULL;
+    /* A wl_buffer may be referenced by more than one surface, and as the
+     * previous/held content of one: drop every reference before freeing so no
+     * surface can draw it afterwards. */
+    WmwlSurface *s;
+    wl_list_for_each(s, &g_host.surfaces, link) {
+        if (s->buffer == b) s->buffer = NULL;
+        if (s->held_prev == b) s->held_prev = NULL;
+        if (s->pending_buffer == b) s->pending_buffer = NULL;
+    }
+    b->attached_to = NULL;
+    buffer_free(b);
 }
 
 static void buffer_destroy_req(struct wl_client *client, struct wl_resource *res) {
@@ -232,6 +251,12 @@ static const char *VS_SRC =
     "  v_uv = a_uv;\n"
     "}\n";
 
+/* Draw modes (u_mode). Modes 1/2 sample BGRX-in-memory textures (wl_shm
+ * ARGB8888/XRGB8888, bar pixels, single-pixel buffers) uploaded as GL_RGBA, so
+ * the shader swaps red and blue back. Modes 3/4 sample EGLImage dmabuf
+ * textures, which already return canonical RGBA: swapping them tints every
+ * color (pure red rendered blue, light text reddish). Modes 2/4 ignore alpha
+ * for opaque formats. */
 static const char *FS_SRC =
     "precision mediump float;\n"
     "varying vec2 v_uv;\n"
@@ -242,8 +267,9 @@ static const char *FS_SRC =
     "  if (u_mode == 0) { gl_FragColor = u_color; }\n"
     "  else {\n"
     "    vec4 c = texture2D(u_tex, v_uv);\n"
-    "    vec4 rgba = vec4(c.b, c.g, c.r, c.a);\n"
-    "    if (u_mode == 2) rgba.a = 1.0;\n"
+    "    vec4 rgba = c;\n"
+    "    if (u_mode == 1 || u_mode == 2) rgba = vec4(c.b, c.g, c.r, c.a);\n"
+    "    if (u_mode == 2 || u_mode == 4) rgba.a = 1.0;\n"
     "    gl_FragColor = rgba * u_color;\n"
     "  }\n"
     "}\n";
@@ -346,6 +372,16 @@ static int gl_init_headless(WmwlHost *h) {
     h->egl_surface = pb;
     h->egl_config = cfg;
     return gl_init(h);
+}
+
+/* Ensure a GL context exists: the nested host already has one; a headless
+ * host creates its surfaceless context on demand (format probing, capture).
+ * Returns 0 when GL is unavailable. */
+int gl_ensure(WmwlHost *h) {
+    if (h == NULL) return 0;
+    if (h->gl_ready) return 1;
+    if (h->host_display != NULL) return 0;
+    return gl_init_headless(h);
 }
 
 void draw_quad_uv(WmwlHost *h, float x, float y, float w, float ht,
@@ -463,6 +499,19 @@ static GLuint buffer_texture(WmwlBuffer *b) {
     return b->tex;
 }
 
+/* Texture draw mode for a buffer. shm pools, bar pixels and single-pixel
+ * buffers hold BGRX (0xAARRGGBB words / ARGB8888 little-endian memory)
+ * uploaded as GL_RGBA, so the shader must swap red and blue. A dmabuf is
+ * sampled through an EGLImage that already resolves its DRM fourcc to RGBA:
+ * swapping it would tint every client. Pure; the native test checks the
+ * mapping through wmwl_test_buffer_mode. */
+int buffer_draw_mode(WmwlBuffer *b) {
+    if (b == NULL) return WM_DRAW_SWAP;
+    int opaque = buffer_opaque(b);
+    if (b->kind == WM_BUF_DMABUF) return opaque ? WM_DRAW_RGBA_OPAQUE : WM_DRAW_RGBA;
+    return opaque ? WM_DRAW_SWAP_OPAQUE : WM_DRAW_SWAP;
+}
+
 static void draw_surface_quad(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y) {
     if (s->buffer == NULL) return;
     GLuint tex = buffer_texture(s->buffer);
@@ -470,7 +519,7 @@ static void draw_surface_quad(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y)
     int scale = surface_scale(s);
     int32_t w = s->bw / scale;
     int32_t ht = s->bh / scale;
-    int opaque = buffer_opaque(s->buffer);
+    int mode = buffer_draw_mode(s->buffer);
     /* wp_viewporter: destination size overrides the buffer size, source rect
      * selects a sub-rectangle (in surface coordinates, so scaled by the
      * buffer scale to reach texel space). */
@@ -504,7 +553,7 @@ static void draw_surface_quad(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y)
         scx = s->sx;
         scy = s->sy;
     }
-    draw_quad_uv(h, (float)dx, (float)dy, (float)w, (float)ht, tex, opaque ? 2 : 1,
+    draw_quad_uv(h, (float)dx, (float)dy, (float)w, (float)ht, tex, mode,
                  1.0f, 1.0f, 1.0f, alpha, u0, v0, u1, v1, 1, scx, scy, cw, ch);
 }
 
@@ -656,8 +705,8 @@ void render(WmwlHost *h) {
     }
     presentation_present(h);
 
-    WmwlBuffer *b;
-    wl_list_for_each(b, &h->buffers, link) {
+    WmwlBuffer *b, *btmp;
+    wl_list_for_each_safe(b, btmp, &h->buffers, link) {
         if (b->busy && b->attached_to != NULL && b->attached_to->buffer == b) buffer_send_release(b);
     }
     h->dirty = blocked ? 1 : 0;
@@ -677,6 +726,17 @@ int32_t wmwl_test_shm_buffer_bounds(int32_t offset, int32_t stride, int32_t heig
                                    int32_t pool_size) {
     if (pool_size < 0) return 0;
     return shm_buffer_fits((size_t)pool_size, offset, stride, height) ? 1 : 0;
+}
+/* Pure draw-mode mapping for a synthetic buffer: kind WM_BUF_*, a format
+ * (wl_shm enum for shm, DRM fourcc for dmabuf) and the single-pixel colour.
+ * The native test checks the shm/dmabuf/solid table without a GL context. */
+int32_t wmwl_test_buffer_mode(int32_t kind, uint32_t format, uint32_t solid_argb) {
+    WmwlBuffer b;
+    memset(&b, 0, sizeof b);
+    b.kind = kind;
+    b.format = format;
+    b.solid_argb = solid_argb;
+    return buffer_draw_mode(&b);
 }
 /* Composite the scene into an offscreen RGBA framebuffer and copy it to `out`
  * (top-down rows, 4 bytes per pixel, h->width * h->height pixels). Works in

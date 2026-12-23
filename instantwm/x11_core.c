@@ -141,6 +141,16 @@ uint32_t wm_error_count(uint64_t handle) {
     return (uint32_t)g_x_errors;
 }
 
+/* Round-trip accounting for benchmarks: one tick per awaited xcb reply
+ * (see the reply-helper macros in x11_host.h). Process-global like g_host. */
+static uint64_t g_round_trips;
+
+void wm_rt_tick(void) { g_round_trips++; }
+
+uint64_t wm_round_trips(void) { return g_round_trips; }
+
+void wm_reset_round_trips(void) { g_round_trips = 0; }
+
 /* Flush both connections so buffered requests reach the server. */
 int32_t wm_flush(uint64_t handle) {
     (void)handle;

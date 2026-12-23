@@ -551,12 +551,28 @@ int32_t wmwl_screen(uint64_t handle, WmwlScreen *out) {
 }
 
 static void pump(WmwlHost *h) {
-    if (h->display != NULL) wl_event_loop_dispatch(h->loop, 0);
+    if (h->display != NULL) {
+        /* One dispatch of the server display per event-loop tick (counted
+         * for benchmarks; the timeout is 0, so this does not block). */
+        wmwl_rt_tick();
+        wl_event_loop_dispatch(h->loop, 0);
+    }
     if (h->host_display != NULL) wl_display_flush(h->host_display);
     /* No rendering here: event fetching must never wait on a vsync swap.
      * Marking dirty is enough; wmwl_flush() presents once per loop tick. */
     if (h->display != NULL) wl_display_flush_clients(h->display);
 }
+
+/* Round-trip accounting for benchmarks: one tick per server-display dispatch
+ * in pump() and per explicit wl_display_roundtrip (macro in wayland_host.h).
+ * Process-global like g_host. */
+static uint64_t g_round_trips;
+
+void wmwl_rt_tick(void) { g_round_trips++; }
+
+uint64_t wmwl_round_trips(void) { return g_round_trips; }
+
+void wmwl_reset_round_trips(void) { g_round_trips = 0; }
 
 int32_t wmwl_poll_event(uint64_t handle, WmwlEvent *ev) {
     WmwlHost *h = host_of(handle);

@@ -1,0 +1,136 @@
+namespace instantwm
+
+// Event-loop throughput through Runtime.handle_event with the FakeBackend
+// effect service. FakeBackendLive.fd() is -1, so no poller is involved: events
+// are fed straight into handle_event. This is a test (a program root), not a
+// bench_* function, because the linear Runtime must be closed, and closing it
+// needs the real Host services that only a root can grant.
+//
+// The model is deterministic: one 1600x900 monitor, 8 tiled clients on tag 1.
+// MapRequest/Destroy pairs churn a 9th client so the tree grows and shrinks
+// again every cycle.
+//
+// Each test warms up, then reports ns/event and heap allocations per 1000
+// events on stderr as `# bench events_<kind>: ...` and asserts a generous
+// budget (shared machine: the budget catches order-of-magnitude regressions,
+// not noise). Run with:
+//   blood test --release --engine native -k events bench/events_bench_tests.blood
+
+const EB_WARMUP: u64 = 2000u64
+const EB_MEASURED: u64 = 20000u64
+
+// Budgets from the first RUNTIME-PERF.md run, with ~1.5-2x headroom.
+const EB_BUDGET_MIXED_NS: u64 = 40000u64
+const EB_BUDGET_MOTION_NS: u64 = 16000u64
+const EB_BUDGET_MAP_DESTROY_NS: u64 = 90000u64
+const EB_BUDGET_ALLOCS_MIXED_K: u64 = 450000u64
+const EB_BUDGET_ALLOCS_MOTION_K: u64 = 200000u64
+const EB_BUDGET_ALLOCS_MAP_DESTROY_K: u64 = 800000u64
+
+fn eb_state() -> CoreState {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 8u32
+    let model = Model.new()
+    model.monitors.push(Monitor.new(1u64, 0i32, "DP-1", Rect { x: 0, y: 0, w: 1600, h: 900 }, tag_template(cfg.tags.clone())))
+    model.selected_mon = 1u64
+    model.next_mon_id = 2u64
+    let i: u32 = 1
+    while i <= 8u32 {
+        let c = Client.new(i)
+        c.tags = tag_raw(tag_single(1))
+        c.geo = Rect { x: ((i - 1) * 196).to_i32(), y: 33, w: 196, h: 867 }
+        c.title = "win ${i}"
+        model.add_client(1u64, move c)
+        i += 1
+    }
+    CoreState.new(move model, move cfg)
+}
+
+fn eb_events() -> Vec<BackendEvent> {
+    let evs: Vec<BackendEvent> = []
+    evs.push(.Motion { x: 10, y: 10 })
+    evs.push(.Motion { x: 400, y: 300 })
+    evs.push(.Motion { x: 1200, y: 700 })
+    evs.push(.ButtonPress { target: .Root, button: 1u8, x: 5, y: 5, mods: 0u16 })
+    evs.push(.ButtonRelease { target: .Root, button: 1u8, x: 5, y: 5 })
+    evs.push(.ButtonPress { target: .Client(3u32), button: 1u8, x: 400, y: 300, mods: 0u16 })
+    evs.push(.ButtonRelease { target: .Client(3u32), button: 1u8, x: 400, y: 300 })
+    evs.push(.KeyPress { keysym: 0x61u32, mods: 0u16, code: 38u8 })
+    evs.push(.KeyRelease { code: 38u8 })
+    evs.push(.Enter { win: 1u32 })
+    evs.push(.Leave { win: 1u32 })
+    evs.push(.Expose { win: 1u32 })
+    evs.push(.MapRequest { win: 100u32 })
+    evs.push(.Destroy { win: 100u32 })
+    evs
+}
+
+fn eb_motion_events() -> Vec<BackendEvent> {
+    [
+        .Motion { x: 10, y: 10 },
+        .Motion { x: 400, y: 300 },
+        .Motion { x: 1200, y: 700 },
+        .Motion { x: 800, y: 450 },
+    ]
+}
+
+fn eb_map_destroy_events() -> Vec<BackendEvent> {
+    [.MapRequest { win: 100u32 }, .Destroy { win: 100u32 }]
+}
+
+/// Warm up, then measure `EB_MEASURED` events. Prints one machine-readable
+/// line and returns (ns/event, allocs per 1000 events).
+fn eb_run(evs: Vec<BackendEvent>, label: str) -> (u64, u64) needs { Backend, std.sys.Process, std.sys.Net, std.sys.Fs, DbusHost, std.sys.Stdio } {
+    let result: (u64, u64) = (0u64, 0u64)
+    let n = evs.len()
+    // No poller: the fake backend registers fd -1 and events are fed directly.
+    assert Backend.fd() == -1i32
+    let rt = Runtime.new(eb_state(), StatusSource.new(), IpcServer.empty())
+    let i: u64 = 0
+    while i < EB_WARMUP {
+        let ev = evs.get_cloned(i % n) ?? .Motion { x: 0, y: 0 }
+        let _ = handle_event(mut rt, ev)
+        i += 1
+    }
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    while i < EB_WARMUP + EB_MEASURED {
+        let ev = evs.get_cloned(i % n) ?? .Motion { x: 0, y: 0 }
+        let _ = handle_event(mut rt, ev)
+        i += 1
+    }
+    let t1 = std.perf.now_ns()
+    let a1 = std.perf.heap_allocs()
+    let ns_per = (t1 - t0) / EB_MEASURED
+    let allocs_per_k = (a1 - a0) * 1000u64 / EB_MEASURED
+    let _ = std.sys.Stdio.eprintln(
+        "# bench events_${label}: ns_per_event=${ns_per} allocs_per_1000=${allocs_per_k}",
+    )
+    result = (ns_per, allocs_per_k)
+    Runtime.close(move rt)
+    result
+}
+
+test "events mixed throughput" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let (ns_per, allocs_per_k) = eb_run(eb_events(), "mixed")
+        assert ns_per <= EB_BUDGET_MIXED_NS
+        assert allocs_per_k <= EB_BUDGET_ALLOCS_MIXED_K
+    }
+}
+
+test "events motion throughput" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let (ns_per, allocs_per_k) = eb_run(eb_motion_events(), "motion")
+        assert ns_per <= EB_BUDGET_MOTION_NS
+        assert allocs_per_k <= EB_BUDGET_ALLOCS_MOTION_K
+    }
+}
+
+test "events map destroy throughput" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let (ns_per, allocs_per_k) = eb_run(eb_map_destroy_events(), "map_destroy")
+        assert ns_per <= EB_BUDGET_MAP_DESTROY_NS
+        assert allocs_per_k <= EB_BUDGET_ALLOCS_MAP_DESTROY_K
+    }
+}

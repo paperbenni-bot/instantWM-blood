@@ -77,11 +77,23 @@ void surface_emit_destroy(WmwlSurface *s) {
 static void surface_detach_buffer(WmwlSurface *s) {
     if (s->buffer != NULL) {
         WmwlBuffer *b = s->buffer;
-        buffer_send_release(b);
-        /* The release above keeps the attachment for composition; an actual
-         * detach (new attach, surface teardown) drops it here. */
+        /* Clear the back pointer first: the release can free a buffer whose
+         * wl_buffer resource the client already destroyed. */
         if (b->attached_to == s) b->attached_to = NULL;
         s->buffer = NULL;
+        buffer_send_release(b);
+    }
+    if (s->held_prev != NULL) {
+        WmwlBuffer *b = s->held_prev;
+        s->held_prev = NULL;
+        if (b->attached_to == s) b->attached_to = NULL;
+        buffer_send_release(b);
+    }
+    if (s->pending_buffer != NULL) {
+        WmwlBuffer *b = s->pending_buffer;
+        s->pending_buffer = NULL;
+        if (b->attached_to == s) b->attached_to = NULL;
+        buffer_send_release(b);
     }
     s->drawable = 0;
 }
@@ -209,6 +221,7 @@ static void surface_attach_req(struct wl_client *client, struct wl_resource *res
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
     if (s->role == WM_ROLE_NONE) NESTED_DEBUG("attach roleless surface id=%u buffer=%p\n", (unsigned)s->id, (void *)buffer);
+    WmwlBuffer *nb = buffer != NULL ? wl_resource_get_user_data(buffer) : NULL;
     /* The buffer switch is finalized at commit: a fifo or commit-timing
      * constraint may hold this commit, in which case the previous buffer is
      * restored (see the surface_ext_commit block in surface_commit_req). */
@@ -216,19 +229,28 @@ static void surface_attach_req(struct wl_client *client, struct wl_resource *res
         WmwlBuffer *old = s->held_prev;
         s->held_prev = NULL;
         old->attached_to = NULL;
-        if (old->busy) { old->busy = 0; if (old->resource != NULL) wl_buffer_send_release(old->resource); }
+        buffer_send_release(old);
     }
     if (s->pending_buffer != NULL) {
         WmwlBuffer *old = s->pending_buffer;
         s->pending_buffer = NULL;
         old->attached_to = NULL;
-        if (old->busy) { old->busy = 0; if (old->resource != NULL) wl_buffer_send_release(old->resource); }
+        buffer_send_release(old);
+    }
+    if (nb != NULL && s->buffer == nb) {
+        /* Single-buffered clients (GTK4, ghostty) re-attach the buffer that
+         * is already current every frame. Moving it to held_prev would
+         * release it at commit while it is still on screen; the client then
+         * destroys it and the surface keeps a dangling pointer. */
+        s->attach_pending = 1;
+        mark_dirty(s->host);
+        return;
     }
     s->held_prev = s->buffer;
     s->buffer = NULL;
     s->drawable = 0;
     if (buffer != NULL) {
-        WmwlBuffer *b = wl_resource_get_user_data(buffer);
+        WmwlBuffer *b = nb;
         if (b != NULL) {
             s->buffer = b;
             b->busy = 1;
@@ -403,7 +425,7 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
             WmwlBuffer *old = s->held_prev;
             s->held_prev = NULL;
             old->attached_to = NULL;
-            if (old->busy) { old->busy = 0; if (old->resource != NULL) wl_buffer_send_release(old->resource); }
+            buffer_send_release(old);
         }
     }
 

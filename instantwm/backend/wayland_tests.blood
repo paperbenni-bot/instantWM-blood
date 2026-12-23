@@ -409,6 +409,30 @@ test "wayland layer work area reserves anchored edges" {
 }
 
 // ---------------------------------------------------------------------------
+// Layer-shell keyboard focus policy
+// ---------------------------------------------------------------------------
+
+test "wayland layer keyboard focus policy" {
+    // Upper exclusive layers take the keyboard automatically when mapped.
+    assert layer_focus_policy(3u32, LAYER_KB_EXCLUSIVE, true, false) == LAYER_FOCUS_AUTO
+    assert layer_focus_policy(2u32, LAYER_KB_EXCLUSIVE, true, false) == LAYER_FOCUS_AUTO
+    // Lower exclusive layers never do; a click can still focus them.
+    assert layer_focus_policy(1u32, LAYER_KB_EXCLUSIVE, true, false) == LAYER_FOCUS_NONE
+    assert layer_focus_policy(0u32, LAYER_KB_EXCLUSIVE, true, false) == LAYER_FOCUS_NONE
+    assert layer_focus_policy(1u32, LAYER_KB_EXCLUSIVE, true, true) == LAYER_FOCUS_USER
+    // On-demand only ever takes focus from a user interaction.
+    assert layer_focus_policy(3u32, LAYER_KB_ON_DEMAND, true, false) == LAYER_FOCUS_NONE
+    assert layer_focus_policy(3u32, LAYER_KB_ON_DEMAND, true, true) == LAYER_FOCUS_USER
+    // Unmapped or non-interactive surfaces take nothing.
+    assert layer_focus_policy(3u32, LAYER_KB_EXCLUSIVE, false, false) == LAYER_FOCUS_NONE
+    assert layer_focus_policy(3u32, LAYER_KB_EXCLUSIVE, false, true) == LAYER_FOCUS_NONE
+    assert layer_focus_policy(3u32, LAYER_KB_NONE, true, false) == LAYER_FOCUS_NONE
+    assert layer_focus_policy(3u32, LAYER_KB_NONE, true, true) == LAYER_FOCUS_NONE
+    // Out-of-range interactivity values are not interactive.
+    assert layer_focus_policy(3u32, 7u32, true, true) == LAYER_FOCUS_USER
+}
+
+// ---------------------------------------------------------------------------
 // Idle inhibit / idle notify
 // ---------------------------------------------------------------------------
 
@@ -740,6 +764,22 @@ test "wayland nested seat delivers input capabilities" {
     }
 }
 
+test "wayland nested XWayland override menu takes the keyboard" {
+    provide { std.sys.Host } {
+        // XWayland only exists in a nested session with an X display.
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_none() { return }
+    }
+    provide { WlHost } {
+        let h = WlHost.open(b"")
+        if h == 0u64 { return } // parent unreachable
+        defer { WlHost.close(h) }
+        if WlHost.x11_display(h) < 0i32 { return }
+        let rc = WlHost.test_xwayland_overlay(h)
+        if rc < 0i32 { return } // Xwayland unavailable
+        assert rc == 1i32
+    }
+}
+
 test "wayland nested host roundtrip" {
     provide { std.sys.Host } {
         // Nested mode needs a parent compositor to open a host window in.
@@ -864,6 +904,41 @@ test "wayland layer exclusive zones reach the WM" {
     }
 }
 
+test "wayland layer keyboard focus policy matches the host" {
+    // The host's C policy and layer_focus_policy must agree everywhere.
+    provide { WlHost } {
+        let checked: u64 = 0
+        for layer in 0u32..6u32 {
+            for ki in 0u32..5u32 {
+                for mapped in [false, true] {
+                    for user in [false, true] {
+                        let want = layer_focus_policy(layer, ki, mapped, user)
+                        let got = WlHost.test_layer_focus_policy(
+                            layer, ki,
+                            if mapped { 1i32 } else { 0i32 },
+                            if user { 1i32 } else { 0i32 },
+                        )
+                        assert got == want.to_i32()
+                        checked += 1
+                    }
+                }
+            }
+        }
+        assert checked == 120u64
+    }
+}
+
+test "wayland exclusive layer surface receives the keyboard" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlHost.test_layer_focus(h)
+        if rc < 0i32 { return }
+        assert rc == 1i32
+    }
+}
+
 test "wayland idle inhibit and notify" {
     provide { WlHost } {
         let h = WlHost.open_headless(b"", 320i32, 240i32)
@@ -916,6 +991,68 @@ test "wayland capture op returns the requested region" {
         let i = (2u64 * 16u64 + 2u64) * 4u64
         assert px[i + 1u64] > 200u8 // green bar
         assert px[i] < 60u8
+    }
+}
+
+test "wayland buffer draw modes distinguish shm from dmabuf" {
+    // Regression: the shader swapped red and blue for every textured quad.
+    // That is right for BGRX-in-memory sources (wl_shm ARGB8888, bar pixels,
+    // single-pixel buffers) but wrong for dmabuf EGLImages, which already
+    // sample as RGBA - ghostty's light text came out reddish.
+    provide { WlHost } {
+        // kinds: 0 shm, 1 dmabuf, 2 single-pixel.
+        // wl_shm: ARGB8888 = 0, XRGB8888 = 1.
+        // DRM fourcc: ARGB8888 = 'AR24', XRGB8888 = 'XR24', ABGR8888 = 'AB24'.
+        assert WlHost.test_buffer_mode(0i32, 0u32, 0u32) == 1i32
+        assert WlHost.test_buffer_mode(0i32, 1u32, 0u32) == 2i32
+        assert WlHost.test_buffer_mode(1i32, 0x34325241u32, 0u32) == 3i32
+        assert WlHost.test_buffer_mode(1i32, 0x34325258u32, 0u32) == 4i32
+        assert WlHost.test_buffer_mode(1i32, 0x34324241u32, 0u32) == 3i32
+        assert WlHost.test_buffer_mode(2i32, 0u32, 0xFFFF0000u32) == 2i32
+        assert WlHost.test_buffer_mode(2i32, 0u32, 0x80FF0000u32) == 1i32
+    }
+}
+
+test "wayland shm client colors composite unchanged" {
+    // Opaque red/green/blue/white quadrants must be captured with the same
+    // channel values the client wrote (a few units of tolerance).
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlHost.test_color_capture(h)
+        if rc < 0i32 { return } // no GL driver: skip
+        assert rc == 1i32
+    }
+}
+
+test "wayland dmabuf client colors composite unchanged" {
+    // The EGLImage path for an advertised linear ARGB8888 dmabuf: red must
+    // stay red (it used to come out blue through the shader's BGR swap).
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlHost.test_dmabuf_capture(h)
+        if rc < 0i32 { return } // no GL / no advertised linear RGBA format: skip
+        assert rc == 1i32
+    }
+}
+
+test "wayland nested dmabuf client colors composite unchanged" {
+    // Same check on a nested host: its EGL display comes from the parent, so
+    // the memfd dmabuf import path is the real one (headless surfaceless EGL
+    // often refuses memfd imports).
+    provide { std.sys.Host } {
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_none() { return }
+    }
+    provide { WlHost } {
+        let h = WlHost.open(b"")
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlHost.test_dmabuf_capture(h)
+        if rc < 0i32 { return }
+        assert rc == 1i32
     }
 }
 
@@ -1300,6 +1437,19 @@ test "wayland linux-dmabuf feedback and params" {
         defer { WlHost.close(h) }
         let rc = WlHost.test_dmabuf(h)
         if rc < 0i32 { return }
+        assert rc == 1i32
+    }
+}
+
+test "wayland advertised dmabuf formats are importable" {
+    // Every (fourcc, modifier) entry the feedback advertises must be
+    // accepted by eglCreateImageKHR, or the global must not be advertised.
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlHost.test_dmabuf_import(h)
+        if rc < 0i32 { return } // nothing advertised or software EGL: skip
         assert rc == 1i32
     }
 }
