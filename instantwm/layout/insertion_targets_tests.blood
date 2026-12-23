@@ -439,3 +439,635 @@ test "it seeded targets land inside their slots" {
         seed += 1
     }
 }
+// ---------------------------------------------------------------------------
+// Reference implementation: the pre-optimization target enumeration, kept
+// verbatim (names prefixed) so the property test below proves the optimized
+// pipeline returns exactly the same targets. Test-only; it reuses the
+// unchanged helpers from insertion_targets.blood.
+// ---------------------------------------------------------------------------
+// Pointer-driven insertion targets for the tiling tree, ported from the Rust
+// original: src/layouts/tree/ref_insertion_targets.rs (scope enumeration,
+// normalization), insertion_ops.rs (scope materialization), insertion_planner.rs
+// (hitbox edges) and placement_session.rs / core_state.rs (directional
+// selection scoring).
+//
+// The Blood tree in layout.blood has no NodeKey/path helpers of its own, so the
+// structural helpers the Rust tree module keeps private are re-implemented here
+// over the public Node/LayoutTree values.
+
+
+
+/// One split on the path from the root to a target, leaf-first
+/// (`path[0]` is the target's immediate parent, the last entry is the root).
+pub struct RefPathEntry { pub split: Node, pub branch_index: u64 }
+
+enum RefInsertionScope {
+    Node(NodeKey),
+    ChildRange { parent: u64, children: Vec<NodeKey> },
+    AlignedNode { key: NodeKey, seam: f64, before: Vec<u32> },
+    AlignedChildRange { parent: u64, children: Vec<NodeKey>, seam: f64, before: Vec<u32> },
+}
+
+struct RefEdgeCandidate { scope: RefInsertionScope, scope_depth: u64, cross_span: f64 }
+
+
+/// Canonical tree structure with split identities and weights erased
+/// (Rust RefInsertionTopology). Axis is encoded 0 = Vertical, 1 = Horizontal.
+@derive(std.Eq, std.Show)
+enum RefInsertionTopology {
+    Window(u32),
+    Split(u8, Vec<RefInsertionTopology>),
+}
+
+// ---------------------------------------------------------------------------
+// Geometry helpers (FRect extensions from Rust tree.rs; Rect predicates from
+// src/types/geometry.rs)
+// ---------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+
+
+// ---------------------------------------------------------------------------
+// Node structure helpers (Rust NodeKey / path_to / replace_key)
+// ---------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+
+// ---------------------------------------------------------------------------
+// Minimum-size-aware geometry (Rust constraints.rs, solved with layout.blood's
+// solve_spans)
+// ---------------------------------------------------------------------------
+
+
+
+
+
+
+
+// ---------------------------------------------------------------------------
+// Paths and insertion scopes (Rust ref_edge_scopes)
+// ---------------------------------------------------------------------------
+
+/// Splits from the root to `target`, leaf-first: entry 0 is the immediate
+/// parent, the last entry is the root (Rust path_to, reversed).
+fn ref_path_to_rev(n: Node, target: u32) -> Option<Vec<RefPathEntry>> {
+    match n.clone() {
+        .Window(w) => if w == target { .Some([]) } else { .None },
+        .Split { children, .. } => {
+            let index: u64 = 0
+            for c in children.view_of() {
+                if Node.contains(c.node.clone(), target) {
+                    match ref_path_to_rev(c.node.clone(), target) {
+                        .Some(inner) => {
+                            inner.push(RefPathEntry { split: n.clone(), branch_index: index })
+                            return .Some(inner)
+                        }
+                        .None => return .None,
+                    }
+                }
+                index += 1
+            }
+            .None
+        }
+    }
+}
+
+/// Rust `path.len() - index` for a root-first path, expressed on the
+/// leaf-first path: depth of the split with `id`, 0 when it is not on it.
+fn ref_split_depth(path_rev: Vec<RefPathEntry>, id: u64) -> u64 {
+    let j: u64 = 0
+    for e in path_rev.view_of() {
+        match e.split.clone() {
+            .Split { id: sid, .. } => if sid == id { return j + 1 },
+            .Window(_) => {}
+        }
+        j += 1
+    }
+    0
+}
+
+fn ref_parent_split_of_key(root: Node, key: NodeKey) -> Option<Node> {
+    match root.clone() {
+        .Window(_) => .None,
+        .Split { children, .. } => {
+            for c in children.view_of() {
+                if node_key(c.node.clone()) == key { return .Some(root.clone()) }
+                if node_contains_key(c.node.clone(), key) {
+                    return ref_parent_split_of_key(c.node.clone(), key)
+                }
+            }
+            .None
+        }
+    }
+}
+
+
+/// Windows strictly before `seam` and whether any window starts after it.
+/// None when a window straddles the seam (Rust ref_seam_partition).
+fn ref_seam_partition(
+    children: Vec<WeightedNode>, seam: f64, axis: Axis,
+    rects: Map<NodeKey, FRect>, tolerance: f64,
+) -> Option<Vec<u32>> {
+    let before: Vec<u32> = []
+    let after = false
+    for child in children.view_of() {
+        let leaves = Node.leaves(child.node.clone(), [])
+        for window in leaves.view_of() {
+            match rects.lookup(.Window(window.clone())) {
+                .Some(rect) => {
+                    let start = fr_axis_start(rect, axis)
+                    let end = start + fr_axis_size(rect, axis)
+                    if end <= seam + tolerance {
+                        before.push(window.clone())
+                    } else if start >= seam - tolerance {
+                        after = true
+                    } else {
+                        return .None
+                    }
+                }
+                .None => return .None,
+            }
+        }
+    }
+    if !before.is_empty() && after { .Some(before) } else { .None }
+}
+
+fn ref_child_keys(children: Vec<WeightedNode>) -> Vec<NodeKey> {
+    let keys: Vec<NodeKey> = []
+    for child in children.view_of() { keys.push(node_key(child.node.clone())) }
+    keys
+}
+
+fn ref_edge_scopes(
+    t: LayoutTree, target: u32, side: Side, rects: Map<NodeKey, FRect>,
+) -> Vec<RefInsertionScope> {
+    let out: Vec<RefInsertionScope> = []
+    let root = match t.root { .Some(r) => r, .None => return out }
+    let target_rect = match rects.lookup(.Window(target)) { .Some(r) => r, .None => return out }
+    let rev = match ref_path_to_rev(root, target) { .Some(p) => p, .None => return out }
+    let axis = Side.axis(side)
+
+    // Exposed ancestor scopes along the requested edge.
+    let exposed: Vec<NodeKey> = [.Window(target)]
+    for e in rev.view_of() {
+        match e.split.clone() {
+            .Split { axis: split_axis, children, .. } => {
+                if split_axis == axis {
+                    let edge_index = if Side.is_leading(side) { 0 } else { children.len() - 1 }
+                    if e.branch_index != edge_index { break }
+                }
+            }
+            .Window(_) => {}
+        }
+        exposed.push(node_key(e.split.clone()))
+    }
+
+    let seam = fr_axis_start(target_rect, axis)
+        + if Side.is_leading(side) { 0.0 } else { fr_axis_size(target_rect, axis) }
+    let target_cross_size = cross_size(target_rect, axis)
+
+    let candidates: Vec<RefEdgeCandidate> = []
+    for key in exposed.view_of() {
+        if rects.contains(key.clone()) {
+            let depth = match key {
+                .Window(_) => 0,
+                .Split(id) => ref_split_depth(rev.clone(), id),
+            }
+            let rect = rects.lookup(key.clone()) ?? FRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            candidates.push(RefEdgeCandidate {
+                scope: .Node(key.clone()),
+                scope_depth: depth,
+                cross_span: cross_size(rect, axis),
+            })
+        }
+    }
+
+    // Aligned pseudo-seams and contiguous child ranges (Rust ref_edge_scopes).
+    let j: u64 = 0
+    for e in rev.view_of() {
+        let scope_depth = j + 1
+        match e.split.clone() {
+            .Window(_) => {}
+            .Split { id, axis: split_axis, children } => {
+                let scope_key = NodeKey.Split(id)
+                match rects.lookup(scope_key) {
+                    .Some(rect) => {
+                        let tolerance = fr_axis_size(rect, axis) * 0.04
+                        let parent_cross_size = cross_size(rect, axis)
+                        if parent_cross_size > target_cross_size + tolerance
+                            && seam > fr_axis_start(rect, axis) + tolerance
+                            && seam < fr_axis_start(rect, axis) + fr_axis_size(rect, axis) - tolerance
+                        {
+                            match ref_seam_partition(children.clone(), seam, axis, rects.clone(), tolerance) {
+                                .Some(before) => candidates.push(RefEdgeCandidate {
+                                    scope: .AlignedNode { key: scope_key, seam, before },
+                                    scope_depth,
+                                    cross_span: parent_cross_size,
+                                }),
+                                .None => {}
+                            }
+                        }
+                        if parent_cross_size > target_cross_size {
+                            let first: u64 = 0
+                            while first <= e.branch_index {
+                                let last = first
+                                while last < children.len() {
+                                    let full = first == 0 && last + 1 == children.len()
+                                    if !full {
+                                        let range = children.slice(first, last + 1)
+                                        let selected: Vec<FRect> = []
+                                        for child in range.view_of() {
+                                            match rects.lookup(node_key(child.node.clone())) {
+                                                .Some(r) => selected.push(r),
+                                                .None => {}
+                                            }
+                                        }
+                                        match bounding_rect(selected) {
+                                            .Some(range_rect) => {
+                                                let tol = fr_axis_size(range_rect, axis) * 0.04
+                                                if split_axis != axis && range.len() > 1 {
+                                                    let range_edge = fr_axis_start(range_rect, axis)
+                                                        + if Side.is_leading(side) { 0.0 } else { fr_axis_size(range_rect, axis) }
+                                                    if (range_edge - seam).abs() <= tol {
+                                                        candidates.push(RefEdgeCandidate {
+                                                            scope: .ChildRange { parent: id, children: ref_child_keys(range.clone()) },
+                                                            scope_depth,
+                                                            cross_span: cross_size(range_rect, axis),
+                                                        })
+                                                    }
+                                                }
+                                                if cross_size(range_rect, axis) > target_cross_size + tol
+                                                    && seam > fr_axis_start(range_rect, axis) + tol
+                                                    && seam < fr_axis_start(range_rect, axis) + fr_axis_size(range_rect, axis) - tol
+                                                {
+                                                    match ref_seam_partition(range.clone(), seam, axis, rects.clone(), tol) {
+                                                        .Some(before) => candidates.push(RefEdgeCandidate {
+                                                            scope: .AlignedChildRange {
+                                                                parent: id,
+                                                                children: ref_child_keys(range.clone()),
+                                                                seam,
+                                                                before,
+                                                            },
+                                                            scope_depth,
+                                                            cross_span: cross_size(range_rect, axis),
+                                                        }),
+                                                        .None => {}
+                                                    }
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                    last += 1
+                                }
+                                first += 1
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        j += 1
+    }
+
+    // Deeper scopes first, then wider cross spans (Rust sort_by).
+    candidates.sort_by({ (a: RefEdgeCandidate, b: RefEdgeCandidate) -> std.Ordering =>
+        if a.scope_depth > b.scope_depth { .Less }
+        else if a.scope_depth < b.scope_depth { .Greater }
+        else if a.cross_span > b.cross_span { .Less }
+        else if a.cross_span < b.cross_span { .Greater }
+        else { .Equal }
+    })
+    let scopes: Vec<RefInsertionScope> = []
+    for c in move candidates { scopes.push(c.scope) }
+    scopes
+}
+
+// ---------------------------------------------------------------------------
+// Scope materialization (Rust insertion_ops.rs + ref_moved_to_scope / ref_moved_beside)
+// ---------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+fn ref_moved_to_scope(
+    t: LayoutTree, source: u32, target: u32, side: Side, scope: RefInsertionScope,
+) -> Option<LayoutTree> {
+    let without = without_source(t.clone(), source, target)?
+    let base_id = t.next_split_id
+    let (rebuilt, nid) = match scope {
+        .Node(key) => {
+            let real_key = if node_contains_key(without.clone(), key) { key } else { NodeKey.Window(target) }
+            insert_at_scope_edge(without, real_key, target, source, side, base_id)
+        }
+        .ChildRange { parent, children } => {
+            insert_at_child_range_edge(without, parent, children, source, side, base_id)
+        }
+        .AlignedNode { key, seam, before } => {
+            let insertion = AlignedInsertion { seam, before: before.clone(), source, axis: Side.axis(side) }
+            insert_across_aligned_node(without, key, insertion, base_id)
+        }
+        .AlignedChildRange { parent, children, seam, before } => {
+            let insertion = AlignedInsertion { seam, before: before.clone(), source, axis: Side.axis(side) }
+            insert_across_aligned_range(without, parent, children, insertion, base_id)
+        }
+    }
+    match rebuilt {
+        .Some(root) => .Some(LayoutTree { root: .Some(root), next_split_id: nid, untouched_force: [] }),
+        .None => .None,
+    }
+}
+
+fn ref_moved_beside(
+    t: LayoutTree, source: u32, target: u32, side: Side, next_id: u64,
+) -> Option<LayoutTree> {
+    let without = without_source(t, source, target)?
+    let pair: Vec<WeightedNode> = []
+    if Side.is_leading(side) {
+        pair.push(WeightedNode { node: .Window(source), weight: 1.0 })
+        pair.push(WeightedNode { node: .Window(target), weight: 1.0 })
+    } else {
+        pair.push(WeightedNode { node: .Window(target), weight: 1.0 })
+        pair.push(WeightedNode { node: .Window(source), weight: 1.0 })
+    }
+    let replacement = make_split(next_id, Side.axis(side), move pair) ?? .Window(source)
+    .Some(LayoutTree {
+        root: .Some(replace_key(without, .Window(target), replacement)),
+        next_split_id: next_id + 1,
+        untouched_force: [],
+    })
+}
+
+fn ref_edge_candidates(t: LayoutTree, source: u32, target: u32, side: Side) -> Vec<LayoutTree> {
+    let rects = match t.root.clone() {
+        .Some(r) => unit_bounds(r),
+        .None => Map.new(),
+    }
+    let scopes = ref_edge_scopes(t.clone(), target, side, rects)
+    let out: Vec<LayoutTree> = []
+    for scope in scopes.view_of() {
+        match ref_moved_to_scope(t.clone(), source, target, side, scope.clone()) {
+            .Some(c) => out.push(c),
+            .None => {}
+        }
+    }
+    if out.is_empty() {
+        let base = t.clone()
+        match ref_moved_beside(t, source, target, side, base.next_split_id) {
+            .Some(c) => out.push(c),
+            .None => {}
+        }
+    }
+    out
+}
+
+
+
+
+// ---------------------------------------------------------------------------
+// Plan normalization (Rust ref_normalized_plans + topology_representatives)
+// ---------------------------------------------------------------------------
+
+fn ref_insertion_topology(n: Node) -> RefInsertionTopology {
+    match n {
+        .Window(w) => .Window(w),
+        .Split { axis, children, .. } => {
+            let kids: Vec<RefInsertionTopology> = []
+            for c in children.view_of() { kids.push(ref_insertion_topology(c.node.clone())) }
+            .Split(match axis { .Vertical => 0u8, .Horizontal => 1u8 }, kids)
+        }
+    }
+}
+
+
+
+fn ref_normalized_plans(
+    source: u32, work: Rect, minimums: Map<u32, Size>, move candidates: Vec<(InsertionTarget, LayoutTree)>,
+) -> Vec<InsertionPlan> {
+    let out: Vec<InsertionPlan> = []
+    let seen: Vec<RefInsertionTopology> = []
+    for pair in move candidates {
+        let target = pair.0
+        let candidate = pair.1
+        match insertion_plan_new(target, candidate.clone(), source, work, minimums.clone()) {
+            .Some(plan) => match candidate.root {
+                .Some(root) => {
+                    let topo = ref_insertion_topology(root)
+                    if !seen.contains(topo.clone()) {
+                        seen.push(topo)
+                        out.push(plan)
+                    }
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pointer target enumeration (Rust ref_insertion_candidates)
+// ---------------------------------------------------------------------------
+
+
+fn ref_insertion_candidates(
+    t: LayoutTree, source: u32, work: Rect, edge_fraction: f64, minimums: Map<u32, Size>,
+) -> Vec<(InsertionTarget, LayoutTree)> {
+    let out: Vec<(InsertionTarget, LayoutTree)> = []
+    let (bounds, _) = soft_constrained_bounds(t.clone(), work, minimums)
+    let fraction = sane_edge_fraction(edge_fraction)
+    for target in t.leaves().view_of() {
+        let win = target.clone()
+        if win == source { continue }
+        let slot: Option<Rect> = match bounds.lookup(win) {
+            .Some(r) => rect_intersection(r, work),
+            .None => .None,
+        };
+        match slot {
+            .Some(rect) => {
+                match swapped(t.clone(), source, win) {
+                    .Some(candidate) => out.push((
+                        InsertionTarget {
+                            target: win,
+                            side: Option<Side>.None,
+                            candidate_index: 0,
+                            position: Rect.center(rect),
+                        },
+                        candidate,
+                    )),
+                    .None => {}
+                }
+                for side in [Side.Left, Side.Right, Side.Top, Side.Bottom] {
+                    let candidates = ref_edge_candidates(t.clone(), source, win, side)
+                    let count = candidates.len()
+                    let index: u64 = 0
+                    for candidate in move candidates {
+                        out.push((
+                            InsertionTarget {
+                                target: win,
+                                side: .Some(side),
+                                candidate_index: index,
+                                position: edge_band_position(rect, side, fraction, index, count),
+                            },
+                            candidate,
+                        ))
+                        index += 1
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Distinct viable insertion targets, as offered to pointer and keyboard
+/// placement: one per (target, side) with a distinct resulting topology, plus
+/// the excluded source's own local edge drops (whose centres stay neutral).
+pub fn ref_insertion_targets(
+    tree: LayoutTree, work: Rect, excluded: Option<u32>, edge_fraction: f64, minimums: Map<u32, Size>,
+) -> Vec<InsertionTarget> {
+    let source = match excluded { .Some(w) => w, .None => NO_WINDOW }
+    let source_in_tree = match excluded { .Some(w) => tree.contains(w), .None => false }
+    let candidates = ref_insertion_candidates(tree.clone(), source, work, edge_fraction, minimums.clone())
+    let plans = ref_normalized_plans(source, work, minimums.clone(), move candidates)
+    let targets: Vec<InsertionTarget> = []
+    for plan in move plans { targets.push(plan.target) }
+
+    // The hitbox planner keeps the source's own slot and plans self edges
+    // locally; keyboard target lists never do. Append them per side so a
+    // topology duplicate of another target cannot hide the local drop.
+    if source_in_tree {
+        let fraction = sane_edge_fraction(edge_fraction)
+        let (bounds, _) = soft_constrained_bounds(tree.clone(), work, minimums.clone())
+        match bounds.lookup(source) {
+            .Some(slot) => match rect_intersection(slot, work) {
+                .Some(rect) => {
+                    for side in [Side.Left, Side.Right, Side.Top, Side.Bottom] {
+                        match self_edge_candidate(tree.clone(), source, side, tree.next_split_id) {
+                            .Some(candidate) => {
+                                let target = InsertionTarget {
+                                    target: source,
+                                    side: .Some(side),
+                                    candidate_index: 0,
+                                    position: edge_band_position(rect, side, fraction, 0, 1),
+                                };
+                                match insertion_plan_new(target.clone(), candidate, source, work, minimums.clone()) {
+                                    .Some(plan) => {
+                                        if !targets.contains(plan.target.clone()) { targets.push(plan.target) }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    targets
+}
+
+// ---------------------------------------------------------------------------
+// Target cache keys
+// ---------------------------------------------------------------------------
+
+
+
+
+// ---------------------------------------------------------------------------
+// Hitbox edges (Rust HitboxEdges + EdgeBands)
+// ---------------------------------------------------------------------------
+
+
+
+
+// ---------------------------------------------------------------------------
+// Directional selection (Rust TreePlacementSession::select_direction)
+// ---------------------------------------------------------------------------
+
+
+
+
+
+
+// ---------------------------------------------------------------------------
+// Applying a target
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Equivalence: the optimized pipeline must return exactly the reference
+// (pre-optimization) target list, including band indices and positions.
+// ---------------------------------------------------------------------------
+
+fn it_ref_compare_seed(seed: u64, max_windows: u64) -> bool {
+    let (count, s1) = it_next(seed, max_windows - 1)
+    let n = 2 + count
+    let wins: Vec<u32> = []
+    let i: u64 = 0
+    while i < n { wins.push((i + 1).to_u32()); i += 1 }
+    let (root, s2, nid) = it_random_node(wins.clone(), s1, 1)
+    let tree = LayoutTree { root: .Some(root), next_split_id: nid, untouched_force: [] }
+    let (sw, s3) = it_next(s2, n)
+    let source = if seed % 4 == 0 { 50u32 } else { wins[sw] }
+    let excluded = if tree.contains(source) { Option<u32>.Some(source) } else { Option<u32>.None }
+    let (rw, s4) = it_next(s3, 120)
+    let (rh, s5) = it_next(s4, 100)
+    let work = Rect { x: -120, y: 350, w: 2 + rw.to_f64().to_i32(), h: 2 + rh.to_f64().to_i32() }
+    let minimums: Map<u32, Size> = Map.new()
+    let state = s5
+    for w in wins.view_of() {
+        let (mw, s6) = it_next(state, 50)
+        state = s6
+        let (mh, s7) = it_next(state, 35)
+        state = s7
+        minimums.insert(w.clone(), Size { w: 1 + mw.to_f64().to_i32(), h: 1 + mh.to_f64().to_i32() })
+    }
+    let fractions: [f64; 3] = [0.05, 0.34, 0.49]
+    let fraction = fractions[seed % 3]
+    let optimized = insertion_targets(tree, work, excluded, fraction, minimums)
+    let reference = ref_insertion_targets(tree, work, excluded, fraction, minimums)
+    optimized == reference
+}
+
+// Seeded so every invocation gets its own VM budget: 8 default seeds x 30
+// small cases + 8 x 4 taller cases = 272 differential cases.
+test "it optimized targets equal the reference on random trees" (seed: u64) {
+    let i: u64 = 0
+    while i < 30 {
+        assert it_ref_compare_seed(seed * 30 + i, 3)
+        i += 1
+    }
+}
+
+test "it optimized targets equal the reference on taller random trees" (seed: u64) {
+    let i: u64 = 0
+    while i < 4 {
+        assert it_ref_compare_seed(seed * 4 + i + 100000, 6)
+        i += 1
+    }
+}
