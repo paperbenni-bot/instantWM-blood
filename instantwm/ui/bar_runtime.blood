@@ -415,8 +415,11 @@ pub fn bar_paint_list_and_widths_for_monitor_tray_hover(
     s: CoreState, mon: Monitor, rect: Rect, tray: Vec<StatusNotifierItem>,
     tray_menu: Option<Menu>, hover: BarHover,
 ) -> (PaintList, Widths) needs { TextMetrics } {
+    // Seed from the last paint of this monitor: a hover repaint changes the
+    // gesture only, so every painted string is already measured.
+    let seed = mon.bar_widths.clone()
     let snap = bar_snapshot_for_monitor_tray_hover(s, mon, rect.clone(), tray.clone(), hover.clone())
-    let widths = bar_widths_for_snapshot(snap.clone())
+    let widths = bar_widths_for_snapshot_seeded(snap.clone(), seed)
     let widths = match tray_menu.clone() {
         .Some(menu) => widths_with_menu_labels(menu, widths),
         .None => widths,
@@ -518,21 +521,51 @@ pub fn bar_snapshot_for_monitor_hover(s: CoreState, mon: Monitor, rect: Rect, ho
 /// Widths for every string one snapshot paints, measured through the
 /// `TextMetrics` service. Strings not listed here keep the Widths fallback.
 pub fn bar_widths_for_snapshot(snap: MonitorBarSnapshot) -> Widths needs { TextMetrics } {
+    bar_widths_for_snapshot_seeded(snap, Widths.new())
+}
+
+/// Look one string up without the 7 px/byte fallback (a real 0-width
+/// measurement is indistinguishable from a miss through `Widths.width`).
+fn width_of(w: Widths, text: str) -> Option<i32> {
+    let i: u64 = 0
+    while i < w.entries.len() {
+        let entry = w.entries.get(i) ?? break
+        if entry.0 == text { return .Some(entry.1) }
+        i += 1
+    }
+    Option<i32>.None
+}
+
+/// Width from `seed` when it already measured `text`, else a fresh
+/// `TextMetrics` measurement. Hover changes colours, not text, so a hover
+/// repaint hits the seed and does no font work.
+fn width_for(seed: Widths, text: str, role: u32) -> i32 needs { TextMetrics } {
+    match width_of(seed.clone(), text.clone()) {
+        .Some(v) => v,
+        .None => TextMetrics.text_width(text, role),
+    }
+}
+
+/// `bar_widths_for_snapshot` reusing measurements from `seed` (the previous
+/// paint of the same monitor). The result still contains every string the
+/// snapshot paints, so it remains a complete cache for hit testing. A font
+/// config change invalidates it only until the painted strings change.
+pub fn bar_widths_for_snapshot_seeded(snap: MonitorBarSnapshot, seed: Widths) -> Widths needs { TextMetrics } {
     let w = Widths.new()
     for tag in snap.tags.view_of() {
-        w.insert(tag.label.clone(), TextMetrics.text_width(tag.label, TEXT_ROLE_TEXT))
+        w.insert(tag.label.clone(), width_for(seed.clone(), tag.label.clone(), TEXT_ROLE_TEXT))
     }
-    w.insert(snap.layout_symbol.clone(), TextMetrics.text_width(snap.layout_symbol, TEXT_ROLE_TEXT))
+    w.insert(snap.layout_symbol.clone(), width_for(seed.clone(), snap.layout_symbol.clone(), TEXT_ROLE_TEXT))
     let shutdown = "\u{f011}"
-    w.insert(shutdown.clone(), TextMetrics.text_width(shutdown, TEXT_ROLE_ICON))
+    w.insert(shutdown.clone(), width_for(seed.clone(), shutdown.clone(), TEXT_ROLE_ICON))
     for cell in snap.titles.view_of() {
-        w.insert(cell.title.clone(), TextMetrics.text_width(cell.title, TEXT_ROLE_TEXT))
+        w.insert(cell.title.clone(), width_for(seed.clone(), cell.title.clone(), TEXT_ROLE_TEXT))
     }
     match snap.status {
         .Some(content) => for block in content.blocks.view_of() {
-            w.insert(block.full_text.clone(), TextMetrics.text_width(block.full_text, TEXT_ROLE_TEXT))
+            w.insert(block.full_text.clone(), width_for(seed.clone(), block.full_text.clone(), TEXT_ROLE_TEXT))
             match block.short_text {
-                .Some(text) => w.insert(text.clone(), TextMetrics.text_width(text, TEXT_ROLE_TEXT)),
+                .Some(text) => w.insert(text.clone(), width_for(seed.clone(), text.clone(), TEXT_ROLE_TEXT)),
                 .None => {},
             }
         },

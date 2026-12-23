@@ -603,19 +603,25 @@ fn geometry_of(win: u32) -> Option<WmGeometry> needs { XcbHost } {
 
 /// Move/resize a window by the drag delta. Resize grows the inner size;
 /// move shifts the outer position. The current geometry is the source of
-/// truth, so a lost event cannot drift the window.
-fn drag_step(drag: DragState, dx: i32, dy: i32) needs { XcbHost } {
+/// truth, so a lost event cannot drift the window. Returns the geometry that
+/// was configured so the caller keeps its cache in sync.
+fn drag_step(drag: DragState, dx: i32, dy: i32) -> Option<WmGeometry> needs { XcbHost } {
     let g = match geometry_of(drag.win) {
         .Some(g) => g,
-        .None => return,
+        .None => return Option<WmGeometry>.None,
     }
-    if drag.resize {
-        let nw = if g.w + dx < 1i32 { 1i32 } else { g.w + dx }
-        let nh = if g.h + dy < 1i32 { 1i32 } else { g.h + dy }
-        let _ = XcbHost.configure(drag.win.to_u64(), g.x, g.y, nw, nh, g.border)
+    let next = if drag.resize {
+        WmGeometry {
+            x: g.x, y: g.y,
+            w: if g.w + dx < 1i32 { 1i32 } else { g.w + dx },
+            h: if g.h + dy < 1i32 { 1i32 } else { g.h + dy },
+            border: g.border,
+        }
     } else {
-        let _ = XcbHost.configure(drag.win.to_u64(), g.x + dx, g.y + dy, g.w, g.h, g.border)
+        WmGeometry { x: g.x + dx, y: g.y + dy, w: g.w, h: g.h, border: g.border }
     }
+    let _ = XcbHost.configure(drag.win.to_u64(), next.x, next.y, next.w, next.h, next.border)
+    Option<WmGeometry>.Some(next)
 }
 
 /// Add/remove `_NET_WM_STATE` atoms, preserving every other entry.
@@ -681,8 +687,13 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     let pending_unmaps: std.cell.Cell<PendingUnmaps> = std.cell.Cell.new(PendingUnmaps.empty())
     let managed: std.cell.Cell<ManagedWins> = std.cell.Cell.new(ManagedWins.empty())
     // Desired border width per window, so Configure never resurrects the
-    // server's original (often zero) border.
+    // server's original (often zero) border, plus whether the theme border
+    // pixel was applied already.
     let borders: std.cell.Cell<BorderState> = std.cell.Cell.new(BorderState.empty())
+    // Last geometry this layer configured per window. SetBorder re-applies a
+    // border width on top of it instead of asking the server (XGetGeometry is
+    // a synchronous round trip on every arrange).
+    let geometries: std.cell.Cell<GeoState> = std.cell.Cell.new(GeoState.empty())
 
     fn fd() -> i32 { XcbHost.fd(handle) }
 
@@ -723,7 +734,11 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         let ds = std.cell.Cell.get(drag)
         if ds.active {
             if ev.kind == EV_MOTION {
-                drag_step(ds, ev.w - ds.last_x, ev.h - ds.last_y)
+                match drag_step(ds, ev.w - ds.last_x, ev.h - ds.last_y) {
+                    .Some(g) => std.cell.Cell.set(geometries,
+                        GeoState.set(mut std.cell.Cell.get(geometries), ds.win, g)),
+                    .None => {},
+                }
                 std.cell.Cell.set(drag, DragState { last_x: ev.w, last_y: ev.h, ..ds })
             } else if ev.kind == EV_BUTTON_RELEASE {
                 let _ = XcbHost.ungrab_pointer()
@@ -774,18 +789,49 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
             .Configure { win, rect } => {
                 let border = std.cell.Cell.get(borders).get(win) ?? BORDER_PX
                 let _ = XcbHost.configure(win.to_u64(), rect.x, rect.y, rect.w, rect.h, border)
+                std.cell.Cell.set(borders, BorderState.set(mut std.cell.Cell.get(borders), win, border))
+                std.cell.Cell.set(geometries, GeoState.set(
+                    mut std.cell.Cell.get(geometries), win,
+                    WmGeometry { x: rect.x, y: rect.y, w: rect.w, h: rect.h, border },
+                ))
             }
             .SetBorder { win, width } => {
-                // The host has no border-only request: re-apply the current
-                // geometry with the new border width, then color it.
+                // The host has no border-only request: re-apply the cached
+                // geometry with the new border width. When the width and the
+                // border colour are already in place there is nothing to send
+                // (a repeated arrange costs only this comparison).
                 let cur = std.cell.Cell.get(borders)
-                let updated = BorderState.set(mut cur, win, width)
-                std.cell.Cell.set(borders, updated)
-                match geometry_of(win) {
-                    .Some(g) => { let _ = XcbHost.configure(win.to_u64(), g.x, g.y, g.w, g.h, width) }
-                    .None => {}
+                match border_update(BorderState.get(cur, win), BorderState.is_colored(cur, win), width) {
+                    .Some(u) => {
+                        if u.configure {
+                            let geos = std.cell.Cell.get(geometries)
+                            let geo = match GeoState.get(geos, win) {
+                                .Some(g) => Option<WmGeometry>.Some(g),
+                                // Not configured through this layer yet: one
+                                // round trip, then the geometry is cached.
+                                .None => geometry_of(win),
+                            }
+                            match geo {
+                                .Some(g) => {
+                                    let _ = XcbHost.configure(win.to_u64(), g.x, g.y, g.w, g.h, width)
+                                    std.cell.Cell.set(geometries, GeoState.set(
+                                        mut geos, win, WmGeometry { border: width, ..g },
+                                    ))
+                                }
+                                .None => {}
+                            }
+                        }
+                        if u.set_color {
+                            // A fresh window still carries the client's border
+                            // pixel: paint the theme colour exactly once.
+                            let _ = XcbHost.set_border_color(win.to_u64(), BORDER_PIXEL)
+                        }
+                        let updated = BorderState.set(mut cur, win, width)
+                        std.cell.Cell.set(borders,
+                            if u.set_color { BorderState.mark_colored(mut updated, win) } else { updated })
+                    }
+                    .None => {},
                 }
-                let _ = XcbHost.set_border_color(win.to_u64(), BORDER_PIXEL)
             }
             .MapWin(win) => {
                 std.cell.Cell.set(pending_unmaps, PendingUnmaps.remove(std.cell.Cell.get(pending_unmaps), win))
@@ -1081,21 +1127,69 @@ pub layer X11TextMetrics: TextMetrics needs { XcbHost } {
     }
 }
 
-/// Desired border widths, packed `win << 32 | width` in a fixed array so the
-/// state stays `Copy` (std.cell.Cell holds plain bits).
+/// What one SetBorder still has to send. `configure` re-applies the geometry
+/// with the new border width; `set_color` paints the theme pixel (only ever
+/// once per window).
 @derive(std.Eq, std.Show, std.Copy)
-pub struct BorderState { pub count: u64, pub entries: [u64; 512] }
+pub struct BorderUpdate { pub configure: bool, pub set_color: bool }
 
-pub fn BorderState.empty() -> BorderState { BorderState { count: 0, entries: [0u64; 512] } }
+/// Decide a SetBorder from the state already applied to the window:
+/// `applied` is the last configured width (None = never seen), `colored`
+/// whether the theme pixel is in place. None means "nothing to do" - the
+/// dedupe that turns a repeated arrange into a no-op.
+pub fn border_update(applied: Option<i32>, colored: bool, width: i32) -> Option<BorderUpdate> {
+    let same_width = match applied {
+        .Some(w) => w == width,
+        .None => false,
+    }
+    if same_width && colored { return Option<BorderUpdate>.None }
+    Option<BorderUpdate>.Some(BorderUpdate {
+        // Unknown geometry must be configured even when the width matches:
+        // that is also what records the geometry cache.
+        configure: !same_width,
+        set_color: !colored,
+    })
+}
 
-pub fn BorderState.get(b: BorderState, win: u32) -> Option<i32> {
+/// Desired border widths, packed `win << 32 | width` in a fixed array so the
+/// state stays `Copy` (std.cell.Cell holds plain bits). `colored` is a bit per
+/// entry: the theme border pixel has been applied to that window.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct BorderState {
+    pub count: u64,
+    pub entries: [u64; 512],
+    pub colored: [u64; 8],
+}
+
+pub fn BorderState.empty() -> BorderState {
+    BorderState { count: 0, entries: [0u64; 512], colored: [0u64; 8] }
+}
+
+fn border_index(b: BorderState, win: u32) -> Option<u64> {
     let i: u64 = 0
     while i < b.count {
-        let e: u64 = b.entries[i]
-        if (e >> 32).to_u32() == win { return .Some((e & 4294967295u64).to_i32()) }
+        if (b.entries[i] >> 32).to_u32() == win { return .Some(i) }
         i += 1
     }
-    Option<i32>.None
+    Option<u64>.None
+}
+
+pub fn BorderState.get(b: BorderState, win: u32) -> Option<i32> {
+    match border_index(b, win) {
+        .Some(i) => .Some((b.entries[i] & 4294967295u64).to_i32()),
+        .None => .None,
+    }
+}
+
+/// Whether the theme border colour was already applied to `win`.
+pub fn BorderState.is_colored(b: BorderState, win: u32) -> bool {
+    match border_index(b, win) {
+        .Some(i) => {
+            let word = b.colored[i / 64u64]
+            (word >> (i % 64u64)) & 1u64 != 0u64
+        }
+        .None => false,
+    }
 }
 
 pub fn BorderState.set(mut b: BorderState, win: u32, width: i32) -> BorderState {
@@ -1114,4 +1208,73 @@ pub fn BorderState.set(mut b: BorderState, win: u32, width: i32) -> BorderState 
         b.count += 1
     }
     b.clone()
+}
+
+/// Mark `win`'s border colour as applied (after `set` gave it an entry).
+pub fn BorderState.mark_colored(mut b: BorderState, win: u32) -> BorderState {
+    match border_index(b, win) {
+        .Some(i) => {
+            let w = i / 64u64
+            b.colored[w] = b.colored[w] | (1u64 << (i % 64u64))
+        }
+        .None => {}
+    }
+    b.clone()
+}
+
+/// Last configured geometry per window, packed like BorderState so it stays
+/// `Copy`: `keys[i] = win << 32 | border`, `pos[i] = x << 32 | y` and
+/// `size[i] = w << 32 | h` (raw i32 bit patterns).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct GeoState {
+    pub count: u64,
+    pub keys: [u64; 512],
+    pub pos: [u64; 512],
+    pub size: [u64; 512],
+}
+
+pub fn GeoState.empty() -> GeoState {
+    GeoState { count: 0, keys: [0u64; 512], pos: [0u64; 512], size: [0u64; 512] }
+}
+
+fn pack2(a: i32, b: i32) -> u64 { a.to_u32().to_u64() << 32 | b.to_u32().to_u64() }
+fn unpack_hi(v: u64) -> i32 { (v >> 32).to_u32().to_i32() }
+fn unpack_lo(v: u64) -> i32 { (v & 4294967295u64).to_u32().to_i32() }
+
+pub fn GeoState.get(g: GeoState, win: u32) -> Option<WmGeometry> {
+    let i: u64 = 0
+    while i < g.count {
+        if (g.keys[i] >> 32).to_u32() == win {
+            return .Some(WmGeometry {
+                x: unpack_hi(g.pos[i]), y: unpack_lo(g.pos[i]),
+                w: unpack_hi(g.size[i]), h: unpack_lo(g.size[i]),
+                border: (g.keys[i] & 4294967295u64).to_i32(),
+            })
+        }
+        i += 1
+    }
+    Option<WmGeometry>.None
+}
+
+pub fn GeoState.set(mut g: GeoState, win: u32, geo: WmGeometry) -> GeoState {
+    let key = (win.to_u64() << 32) | (geo.border.to_u32().to_u64() & 4294967295u64)
+    let pos = pack2(geo.x, geo.y)
+    let size = pack2(geo.w, geo.h)
+    let i: u64 = 0
+    while i < g.count {
+        if (g.keys[i] >> 32).to_u32() == win {
+            g.keys[i] = key
+            g.pos[i] = pos
+            g.size[i] = size
+            return g.clone()
+        }
+        i += 1
+    }
+    if g.count < 512 {
+        g.keys[g.count] = key
+        g.pos[g.count] = pos
+        g.size[g.count] = size
+        g.count += 1
+    }
+    g.clone()
 }

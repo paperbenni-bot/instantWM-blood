@@ -235,3 +235,84 @@ test "runtime config get/set/toggle" {
     let pairs = config_list(cfg, .Some("layout."))
     assert pairs.len() == 9
 }
+
+// ---------------------------------------------------------------------------
+// Launcher selection chain
+// ---------------------------------------------------------------------------
+
+test "terminal candidates prefer Wayland-native terminals without X" {
+    let x11 = terminal_candidates(true)
+    // instantOS terminal first, then X11-capable ones, xterm included.
+    assert x11[0] == ["instantterminal"]
+    assert x11.contains(["xterm"])
+    assert x11.contains(["ins", "terminal"])
+    let wl = terminal_candidates(false)
+    assert wl[0] == ["instantterminal"]
+    // No X display: X11-only terminals are left out, Wayland ones kept.
+    assert !wl.contains(["xterm"])
+    assert !wl.contains(["ins", "terminal"])
+    assert wl.contains(["foot"])
+    assert wl.contains(["kitty"])
+}
+
+test "start menu candidates fall back from instantstartmenu to native menus" {
+    let x11 = startmenu_candidates(true)
+    assert x11[0] == ["instantstartmenu"]
+    assert x11[1] == ["ins", "launch"]
+    assert x11.contains(["rofi", "-show", "drun"])
+    assert x11.contains(["fuzzel"])
+    let wl = startmenu_candidates(false)
+    assert wl[0] == ["instantstartmenu"]
+    assert wl[1] == ["ins", "launch"]
+    // X11-only menus are not offered without an X display.
+    assert !wl.contains(["rofi", "-show", "drun"])
+    assert !wl.contains(["dmenu_run"])
+    assert wl.contains(["fuzzel"]) && wl.contains(["wofi", "--show", "drun"])
+}
+
+test "first available script tries candidates in order and reports misses" {
+    let script = first_available_script([["instantterminal"], ["ins", "terminal"], ["xterm"]], "no terminal")
+    let first = try { script.find("'instantterminal'")? } catch { std.NotFound { .. } => 0u64 }
+    let second = try { script.find("'ins'")? } catch { std.NotFound { .. } => 0u64 }
+    let third = try { script.find("'xterm'")? } catch { std.NotFound { .. } => 0u64 }
+    assert first < second && second < third
+    assert script.contains("command -v 'instantterminal' >/dev/null 2>&1 && exec 'instantterminal'")
+    assert script.contains("exec 'ins' 'terminal'")
+    // The miss is loud and exits like a missing command.
+    assert script.contains("echo 'no terminal' >&2; exit 127;")
+    // Empty entries are skipped instead of generating `command -v ''`.
+    let empty = first_available_script([[]], "nothing")
+    assert !empty.contains("command -v")
+    assert empty.contains("echo 'nothing' >&2; exit 127;")
+}
+
+test "terminal and start menu scripts branch on DISPLAY" {
+    let term = terminal_script()
+    assert term.contains("$$TERMINAL") // escaped dollar in generated shell
+    assert term.contains("'xterm'")
+    assert term.contains("'foot'")
+    assert term.contains("$$DISPLAY")
+    let menu = startmenu_script()
+    assert menu.contains("'instantstartmenu'")
+    assert menu.contains("'fuzzel'")
+    assert menu.contains("$$DISPLAY")
+}
+
+
+test "launcher candidates are plain shell words" {
+    // shell_quote only wraps in single quotes; a candidate containing one
+    // would generate a broken snippet.
+    let chains: Vec<Vec<Vec<str>>> = [
+        terminal_candidates(true), terminal_candidates(false),
+        startmenu_candidates(true), startmenu_candidates(false),
+    ]
+    for chain in chains.view_of() {
+        for argv in chain.view_of() {
+            for word in argv.view_of() {
+                assert !word.contains("'")
+                assert !word.is_empty()
+            }
+        }
+    }
+    assert shell_quote("xterm") == "'xterm'"
+}

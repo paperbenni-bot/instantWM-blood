@@ -118,7 +118,7 @@ pub fn Runtime.close(move rt: Runtime) needs { std.sys.Process, std.sys.Net, std
 
 /// Apply an effect list: spawns go to the process service, everything else
 /// to the backend.
-pub fn apply_effects(fx: Vec<Effect>) needs { Backend, std.sys.Process } {
+pub fn apply_effects(fx: Vec<Effect>) needs { Backend, std.sys.Process, std.sys.Stdio } {
     for e in fx.view_of() {
         match e.clone() {
             .Spawn { argv } => spawn_argv(argv),
@@ -126,7 +126,9 @@ pub fn apply_effects(fx: Vec<Effect>) needs { Backend, std.sys.Process } {
                 let cmd = std.sys.command("sh")
                 std.sys.arg(mut cmd, "-c")
                 std.sys.arg(mut cmd, command)
-                spawn_child(cmd)
+                // The snippet reports its own failures ("no launcher
+                // found"); hand it the WM's stderr so they are visible.
+                spawn_child(cmd, "sh -c", true)
             }
             .SetActiveMode { name } => {}
             other => Backend.apply(other),
@@ -135,23 +137,35 @@ pub fn apply_effects(fx: Vec<Effect>) needs { Backend, std.sys.Process } {
 }
 
 /// Spawn one argv detached from the WM (empty argv is a no-op).
-pub fn spawn_argv(argv: Vec<str>) needs { std.sys.Process } {
+pub fn spawn_argv(argv: Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
     if argv.is_empty() { return }
     let prog = argv[0].clone()
-    let cmd = std.sys.command(prog)
+    let cmd = std.sys.command(prog.clone())
     let i: u64 = 1
     while i < argv.len() {
         std.sys.arg(mut cmd, argv[i].clone())
         i += 1
     }
-    spawn_child(cmd)
+    spawn_child(cmd, prog, false)
 }
 
-/// Launch a detached child, ignoring failures (a WM keeps running when an
-/// app is missing from PATH).
-fn spawn_child(cmd: std.sys.Command) needs { std.sys.Process } {
+/// Launch a detached child. A failure is written to the WM's stderr instead
+/// of being swallowed: a missing launcher is otherwise completely invisible.
+/// `inherit_stderr` is for shell snippets whose diagnostics belong in the log.
+fn spawn_child(cmd: std.sys.Command, name: str, inherit_stderr: bool)
+    needs { std.sys.Process, std.sys.Stdio } {
+    let opts = if inherit_stderr {
+        std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Inherit,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+    } else {
+        std.sys.SpawnOptions.piped()
+    }
     let _ = try {
-        let opts = std.sys.SpawnOptions.piped()
         let child = std.sys.spawn_io(cmd, opts)?
         let detached = std.sys.IoChild.detach(move child)
         match detached {
@@ -161,7 +175,14 @@ fn spawn_child(cmd: std.sys.Command) needs { std.sys.Process } {
                 false
             }
         }
-    } catch { std.sys.IoError { .. } => false }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = std.sys.Stdio.eprintln(
+                "instantwm: cannot launch '${name}': ${std.sys.IoKind.message(kind)} (${path})\n",
+            )
+            false
+        }
+    }
 }
 
 /// Handle one backend event. Returns whether the event was consumed by the WM.
@@ -363,7 +384,7 @@ pub enum TrayMenuCommand {
 
 /// Apply one poll's tray/portal changes to the runtime: upsert/remove items,
 /// flag the bar, and dispatch shortcut activations through the action table.
-pub fn apply_dbus_changes(mut rt: Runtime, changes: DbusChanges) needs { Backend, std.sys.Process } {
+pub fn apply_dbus_changes(mut rt: Runtime, changes: DbusChanges) needs { Backend, std.sys.Process, std.sys.Stdio } {
     let items = std.mem.take(mut rt.tray_items)
     for item in changes.tray_added.view_of() { items = sni_upsert(items, item.clone()) }
     for service in changes.tray_removed.view_of() { items = sni_remove(items, service.clone(), "") }
@@ -1115,7 +1136,7 @@ pub fn run(mut rt: Runtime) needs {
 ///   ffi symbol list.
 /// - The wallpaper is not spawned: EffectiveConfig has no wallpaper field
 ///   (the Rust original sets it through the IPC `wallpaper` command).
-fn run_startup(mut rt: Runtime) needs { std.sys.Process, std.sys.Env } {
+fn run_startup(mut rt: Runtime) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
     spawn_argv(ensure_default_aliases_argv())
     let autostart = autostart_enabled(std.sys.Env.var("INSTANTWM_AUTOSTART"))
     spawn_argv(autostart_argv(autostart))

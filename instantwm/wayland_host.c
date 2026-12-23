@@ -2852,6 +2852,11 @@ struct WmwlHost {
     int nomatch_count;
 
     int dirty;
+    /* Host presentation pacing: one frame in flight at a time, driven by the
+     * parent compositor's frame callback. */
+    int host_frame_pending;
+    uint64_t host_frame_requested_ns;
+    uint64_t last_present_ns;
     uint32_t cursor_shape;
 };
 
@@ -2874,6 +2879,19 @@ static uint32_t now_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint32_t)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
 }
+
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+/* One parent refresh period at 60 Hz. Presentation is paced at half of it:
+ * a frame that arrives sooner is left dirty and shown on the next tick. */
+#define WM_HOST_FRAME_NS 16666666ull
+/* A frame callback that has not arrived by then is treated as lost, so a
+ * misbehaving parent can never freeze the nested output. */
+#define WM_HOST_FRAME_TIMEOUT_NS 100000000ull
 
 static void mark_dirty(WmwlHost *h) { h->dirty = 1; }
 
@@ -6489,6 +6507,15 @@ static void render_scene(WmwlHost *h) {
     }
 }
 
+static void host_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
+    WmwlHost *h = data;
+    (void)time;
+    wl_callback_destroy(cb);
+    h->host_frame_pending = 0;
+}
+
+static const struct wl_callback_listener host_frame_listener = { host_frame_done };
+
 static void render(WmwlHost *h) {
     if (h->host_display == NULL) {
         /* Headless: no pixels, but frame callbacks still complete so hosted
@@ -6500,9 +6527,32 @@ static void render(WmwlHost *h) {
     }
     if (h->egl_surface == EGL_NO_SURFACE || !h->gl_ready) return;
 
+    uint64_t now = now_ns();
+    /* At most one frame in flight: the parent's frame callback paces us, so
+     * a burst of events coalesces into one present instead of a vsync wait
+     * per event. The swap itself is non-blocking (swap interval 0). */
+    if (h->host_frame_pending) {
+        if (now - h->host_frame_requested_ns < WM_HOST_FRAME_TIMEOUT_NS) return;
+        h->host_frame_pending = 0; /* callback lost: do not stall forever */
+    }
+    /* Rate limit even without callbacks: a skipped frame stays dirty and the
+     * next tick presents the latest state. */
+    if (h->last_present_ns != 0 && now - h->last_present_ns < WM_HOST_FRAME_NS / 2ull) return;
+
+    /* The callback must be requested before the swap commits the surface. */
+    if (h->host_surface != NULL) {
+        struct wl_callback *cb = wl_surface_frame(h->host_surface);
+        if (cb != NULL) {
+            wl_callback_add_listener(cb, &host_frame_listener, h);
+            h->host_frame_pending = 1;
+            h->host_frame_requested_ns = now;
+        }
+    }
+
     render_scene(h);
 
     eglSwapBuffers(h->egl_display, h->egl_surface);
+    h->last_present_ns = now;
 
     WmwlSurface *s;
     wl_list_for_each(s, &h->surfaces, link) surface_send_frame_done(s, now_ms());
@@ -7352,6 +7402,10 @@ static int host_connect(WmwlHost *h) {
     if (h->egl_context == EGL_NO_CONTEXT) return 0;
     NESTED_DEBUG("egl context ready\n");
     if (!eglMakeCurrent(h->egl_display, h->egl_surface, h->egl_surface, h->egl_context)) return 0;
+    /* Never block the loop on the parent's frame: presentation is paced by
+     * render() against a monotonic clock instead. The DRM path keeps its
+     * page-flip semantics (this is the nested host display only). */
+    eglSwapInterval(h->egl_display, 0);
     NESTED_DEBUG("egl current\n");
     if (!gl_init(h)) return 0;
     NESTED_DEBUG("gl ready\n");
@@ -7668,7 +7722,8 @@ int32_t wmwl_screen(uint64_t handle, WmwlScreen *out) {
 static void pump(WmwlHost *h) {
     if (h->display != NULL) wl_event_loop_dispatch(h->loop, 0);
     if (h->host_display != NULL) wl_display_flush(h->host_display);
-    if (h->dirty) render(h);
+    /* No rendering here: event fetching must never wait on a vsync swap.
+     * Marking dirty is enough; wmwl_flush() presents once per loop tick. */
     if (h->display != NULL) wl_display_flush_clients(h->display);
 }
 

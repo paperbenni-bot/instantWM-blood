@@ -81,12 +81,109 @@ fn spawn_cmd(move argv: Vec<str>) -> Vec<Effect> {
     if argv.is_empty() { [] } else { [.Spawn { argv }] }
 }
 
+// ---------------------------------------------------------------------------
+// Launcher selection
+// ---------------------------------------------------------------------------
+//
+// Launchers are a fallback chain, not one hardcoded menu binary: the first
+// candidate that exists on PATH wins. Presence can only be tested at run time
+// (`command -v`), so the chain is executed by a small `sh` snippet while the
+// ordering itself stays a pure function that tests can check.
+
+/// Single-quote one word for the generated snippets. Candidates are WM-owned
+/// literals (no user input is interpolated); `launcher_candidates_are_plain`
+/// pins that they contain no quote.
+pub fn shell_quote(word: str) -> str { "'${word}'" }
+
+/// `sh` snippet that execs the first candidate present on PATH, or writes
+/// `missing` to stderr and exits 127. Empty candidate entries are skipped.
+pub fn first_available_script(candidates: Vec<Vec<str>>, missing: str) -> str {
+    let out = ""
+    for argv in candidates.view_of() {
+        if argv.is_empty() { continue }
+        out.push("command -v ${shell_quote(argv[0].clone())} >/dev/null 2>&1 && exec")
+        for word in argv.view_of() { out.push(" ${shell_quote(word.clone())}") }
+        out.push("; ")
+    }
+    out.push("echo ${shell_quote(missing)} >&2; exit 127; ")
+    out
+}
+
+/// Terminal commands in preference order. With an X display X11-capable
+/// terminals come first; without one (nested session, no XWayland) only
+/// Wayland-native terminals can work, so the X11-only ones are left out and
+/// the caller explains that instead.
+pub fn terminal_candidates(has_x11: bool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = [["instantterminal"]]
+    if has_x11 {
+        out.push(["ins", "terminal"])
+        out.push(["xterm"])
+        out.push(["foot"])
+        out.push(["kitty"])
+        out.push(["weston-terminal"])
+    } else {
+        out.push(["foot"])
+        out.push(["kitty"])
+        out.push(["weston-terminal"])
+    }
+    out
+}
+
+/// Start-menu commands in preference order: the instantOS menu, the instantOS
+/// launcher, then native menus (X11 ones only when an X display exists).
+pub fn startmenu_candidates(has_x11: bool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = [["instantstartmenu"], ["ins", "launch"]]
+    if has_x11 {
+        out.push(["rofi", "-show", "drun"])
+        out.push(["dmenu_run"])
+    }
+    out.push(["fuzzel"])
+    out.push(["wofi", "--show", "drun"])
+    out.push(["bemenu-run"])
+    out
+}
+
+/// Terminal launch snippet: `$TERMINAL` wins, then the chain for this
+/// environment (chosen at run time from `$DISPLAY`).
+pub fn terminal_script() -> str {
+    // `$TERMINAL` may carry arguments ("kitty -1"), so only the program word
+    // is checked; a configured terminal that is not installed falls through.
+    let out = "if [ -n \"$$TERMINAL\" ] && command -v \"$${TERMINAL%% *}\" >/dev/null 2>&1; then exec $$TERMINAL; fi; if [ -n \"$$DISPLAY\" ]; then "
+    out.push(first_available_script(
+        terminal_candidates(true),
+        "instantwm: no terminal found (tried instantterminal, ins terminal, xterm, foot, kitty, weston-terminal); install one or set TERMINAL",
+    ))
+    out.push(" else ")
+    out.push(first_available_script(
+        terminal_candidates(false),
+        "instantwm: no Wayland-native terminal found (tried instantterminal, foot, kitty, weston-terminal); xterm needs an X display - install one or set TERMINAL",
+    ))
+    out.push(" fi")
+    out
+}
+
+/// Start-menu launch snippet, same environment split as `terminal_script`.
+pub fn startmenu_script() -> str {
+    let out = "if [ -n \"$$DISPLAY\" ]; then "
+    out.push(first_available_script(
+        startmenu_candidates(true),
+        "instantwm: no launcher found (tried instantstartmenu, ins launch, rofi, dmenu_run, fuzzel, wofi, bemenu-run); install one",
+    ))
+    out.push(" else ")
+    out.push(first_available_script(
+        startmenu_candidates(false),
+        "instantwm: no Wayland-native launcher found (tried instantstartmenu, ins launch, fuzzel, wofi, bemenu-run); X11 menus need an X display",
+    ))
+    out.push(" fi")
+    out
+}
+
 fn terminal_spawn() -> Vec<Effect> {
-    // Rust spawns the instantOS terminal launcher (menu::TERMINAL =
-    // "ins launch --terminal"), which picks the configured terminal and has
-    // native fallbacks; spawning a bare `instantterminal` binary fails on
-    // systems that only ship the launcher.
-    spawn_cmd(["ins", "launch", "--terminal"])
+    // Rust spawns a terminal natively (instantos_terminal picks $TERMINAL,
+    // the instantos alias, then a Wayland/X11 candidate list). The Blood
+    // port has no terminal config field, so $TERMINAL plus the chain in
+    // terminal_candidates covers the same ground.
+    [.ShellSpawn { command: terminal_script() }]
 }
 
 fn set_mode(mut s: CoreState, name: str) -> Vec<Effect> {
