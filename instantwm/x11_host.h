@@ -1,0 +1,367 @@
+/*
+ * x11_host.c - flat C host layer for the instantWM X11 backend.
+ *
+ * Why this file exists
+ * --------------------
+ * Blood never touches Xlib/xcb structs. This shim owns the protocol state and
+ * exposes only flat, scalar-shaped entry points prefixed `wm_`. Everything is
+ * driven over one xcb connection; a second Xlib Display is opened lazily and
+ * used *only* for Xft text/font drawing (Xft has no xcb API), exactly like the
+ * Rust original's DrawContext. Both connections talk to the same server, so
+ * window ids created through xcb are valid drawables for Xlib.
+ *
+ * Ownership / lifetime
+ * --------------------
+ * The X11 backend is single-instance and single-threaded, so the host state is
+ * one process-global `g_host`; the `uint64_t` handle returned by wm_open is a
+ * pointer to it (non-zero on success). That global C state is why
+ * instantwm.XcbHost is declared as a non-shareable extern service on the Blood
+ * side. wm_close releases every resource the host allocated.
+ *
+ * Conventions
+ * -----------
+ * - `[u8]`/`[u32]` arguments arrive as (pointer, length).
+ * - Out parameters arrive as pointers to @repr(C) structs declared in x11.blood.
+ * - Functions returning int32 answer 1/0 (ok/failed) unless documented.
+ * - Requests whose failure matters are checked; every reply is freed.
+ *
+ * Module map
+ * ----------
+ * x11_host.c was split into one translation unit per subsystem; this header
+ * is the only thing they share. The split is mechanical: moved code is
+ * textually identical except for `static` removal on cross-module functions
+ * (prototyped below) and per-file includes.
+ *
+ *   x11_core.c    host state, connection lifecycle, error handling, atom cache, event pump
+ *   x11_window.c  window management requests, properties, focus, message sends, cursors, selections
+ *   x11_input.c   keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2
+ *   x11_draw.c    Xft fonts, text measurement, drawing surface, rect/text/image drawing, graphics release
+ *   x11_randr.c   RandR outputs/modes and CRTC configuration
+ *   x11_tray.c    XEmbed tray window/selection helpers and message slice forms
+ */
+
+#ifndef INSTANTWM_X11_HOST_H
+#define INSTANTWM_X11_HOST_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <fontconfig/fontconfig.h>
+#include <xcb/randr.h>
+#include <xcb/xcb.h>
+#include <xcb/xinput.h>
+#include <xcb/xproto.h>
+
+#include <X11/Xlib.h>
+#include <X11/Xft/Xft.h>
+#include <X11/extensions/Xrender.h>
+
+/* ------------------------------------------------------------------------- */
+/* Wire structs shared with x11.blood (keep the two in sync)                   */
+/* ------------------------------------------------------------------------- */
+
+typedef struct WmScreen {
+    uint32_t root;
+    int32_t width;
+    int32_t height;
+} WmScreen;
+
+typedef struct WmPoint {
+    int32_t x;
+    int32_t y;
+} WmPoint;
+
+typedef struct WmGeometry {
+    int32_t x, y, w, h, border;
+} WmGeometry;
+
+typedef struct WmWinAttrs {
+    int32_t class_;
+    uint8_t override_redirect;
+    uint8_t mapped;
+    uint8_t pad[2];
+} WmWinAttrs;
+
+typedef struct WmOutput {
+    uint8_t name[32];
+    int32_t x, y, w, h;
+    uint8_t connected;
+    uint8_t active;
+    uint8_t primary;
+    uint8_t pad;
+    uint32_t refresh_milli;
+} WmOutput;
+
+/* Event kinds; mirrored by instantwm.EV_* constants in x11.blood. */
+enum {
+    WM_EVENT_NONE = 0,
+    WM_EVENT_BUTTON_PRESS = 1,
+    WM_EVENT_BUTTON_RELEASE = 2,
+    WM_EVENT_MOTION = 3,
+    WM_EVENT_KEY_PRESS = 4,
+    WM_EVENT_KEY_RELEASE = 5,
+    WM_EVENT_MAP_REQUEST = 6,
+    WM_EVENT_CONFIGURE_REQUEST = 7,
+    WM_EVENT_DESTROY_NOTIFY = 8,
+    WM_EVENT_UNMAP_NOTIFY = 9,
+    WM_EVENT_PROPERTY_NOTIFY = 10,
+    WM_EVENT_CLIENT_MESSAGE = 11,
+    WM_EVENT_FOCUS_IN = 12,
+    WM_EVENT_FOCUS_OUT = 13,
+    WM_EVENT_ENTER = 14,
+    WM_EVENT_LEAVE = 15,
+    WM_EVENT_EXPOSE = 16,
+    WM_EVENT_MAPPING_NOTIFY = 17,
+    WM_EVENT_RANDR_SCREEN_CHANGE = 18,
+    WM_EVENT_RANDR_NOTIFY = 19,
+    WM_EVENT_XI_RAW_MOTION = 20,
+    WM_EVENT_CONFIGURE_NOTIFY = 21,
+    WM_EVENT_REPARENT_NOTIFY = 22,
+    WM_EVENT_CREATE_NOTIFY = 23,
+    WM_EVENT_SELECTION_CLEAR = 24,
+    WM_EVENT_SELECTION_REQUEST = 25,
+    WM_EVENT_ERROR = 26,
+    WM_EVENT_MAP_NOTIFY = 27,
+};
+
+/*
+ * Flat event record. Pointer events put the event-relative coordinates in
+ * x/y and the root coordinates in w/h; geometry-ish events (Configure,
+ * Expose, RandR) use x/y/w/h as their area. `mode` carries focus/notify/
+ * mapping sub-codes, `synthetic` the send_event bit.
+ */
+typedef struct WmEvent {
+    uint32_t kind;
+    uint32_t pad0;
+    uint64_t win;
+    int32_t x, y, w, h, border;
+    uint32_t keysym;
+    uint64_t atom;
+    int64_t data[5];
+    uint16_t mods;
+    uint8_t button;
+    uint8_t keycode;
+    uint8_t mode;
+    uint8_t synthetic;
+    uint8_t pad1[2];
+} WmEvent;
+
+/* Layout contract with the @repr(C) mirrors in x11.blood. */
+_Static_assert(sizeof(WmScreen) == 12, "WmScreen layout");
+_Static_assert(sizeof(WmPoint) == 8, "WmPoint layout");
+_Static_assert(sizeof(WmGeometry) == 20, "WmGeometry layout");
+_Static_assert(sizeof(WmWinAttrs) == 8, "WmWinAttrs layout");
+_Static_assert(sizeof(WmOutput) == 56, "WmOutput layout");
+_Static_assert(sizeof(WmEvent) == 96, "WmEvent layout");
+_Static_assert(offsetof(WmEvent, win) == 8, "WmEvent.win offset");
+_Static_assert(offsetof(WmEvent, data) == 48, "WmEvent.data offset");
+_Static_assert(offsetof(WmEvent, mods) == 88, "WmEvent.mods offset");
+
+/* RandR configuration wire structs (shared with x11.blood, moved from the
+ * RandR configuration section). */
+
+typedef struct WmRandrOutput {
+    uint8_t name[32];
+    uint32_t output;
+    uint32_t crtc;
+    uint32_t mode;
+    int32_t x, y;
+    uint32_t w, h;
+    uint32_t rotation;
+    uint8_t connected;
+    uint8_t active;
+    uint8_t pad[2];
+} WmRandrOutput;
+
+typedef struct WmModeInfo {
+    uint32_t id;
+    uint32_t w, h;
+    uint32_t refresh_milli;
+} WmModeInfo;
+
+typedef struct WmRandrCrtc {
+    uint32_t crtc;
+    uint32_t output;
+    uint32_t mode;
+    int32_t x, y;
+    uint32_t w, h;
+    uint32_t rotation;
+} WmRandrCrtc;
+
+_Static_assert(sizeof(WmRandrOutput) == 68, "WmRandrOutput layout");
+_Static_assert(sizeof(WmModeInfo) == 16, "WmModeInfo layout");
+_Static_assert(sizeof(WmRandrCrtc) == 32, "WmRandrCrtc layout");
+
+/* ------------------------------------------------------------------------- */
+/* Host state                                                                 */
+/* ------------------------------------------------------------------------- */
+
+#define WM_MAX_FONTS 32
+#define WM_MAX_CURSORS 16
+#define WM_MAX_ATOMS 64
+#define WM_NOMATCH 64
+
+typedef struct WmFont {
+    XftFont *xfont;
+    FcPattern *pattern;
+    int owns_pattern;
+    uint32_t role; /* 0 = text, 1 = icon */
+    int ascent;
+    int descent;
+    int height;
+} WmFont;
+
+typedef struct WmHost {
+    int open;
+    xcb_connection_t *conn;
+    int screen_num;
+    xcb_screen_t *screen;
+    uint32_t root;
+    uint8_t randr_event_base;
+    uint8_t xinput_event_base;
+
+    /* Xlib connection: Xft drawing only. */
+    Display *dpy;
+    int xscreen;
+    Visual *visual;
+    Colormap colormap;
+    int depth;
+
+    struct {
+        char name[64];
+        uint32_t atom;
+    } atoms[WM_MAX_ATOMS];
+    int atom_count;
+
+    uint8_t min_keycode;
+    uint8_t max_keycode;
+    uint8_t keysyms_per_code;
+    uint32_t *keysyms;
+    uint8_t modmap[8 * 8];
+    uint32_t modmap_len;
+    uint32_t modmap_per;
+    uint16_t numlock_mask;
+
+    WmFont fonts[WM_MAX_FONTS];
+    int font_count;
+    uint32_t nomatches[WM_NOMATCH];
+    int nomatch_count;
+
+    Pixmap drawable;
+    GC gc;
+    XftDraw *xft_draw;
+    int draw_w;
+    int draw_h;
+    uint64_t draw_target;
+
+    struct {
+        uint32_t shape;
+        Cursor cursor;
+    } cursors[WM_MAX_CURSORS];
+    int cursor_count;
+} WmHost;
+
+/* The single process-global host instance (defined in x11_core.c). The
+ * X11 and Wayland hosts share one link namespace, so the X11 spelling is
+ * emitted as x11_g_host (wayland_core.c already defines g_host). */
+extern WmHost g_host __asm__("x11_g_host");
+
+/* ------------------------------------------------------------------------- */
+/* Cross-module prototypes                                                    */
+/* ------------------------------------------------------------------------- */
+
+/* --- x11_core.c: host state, connection lifecycle, error handling, atom cache, event pump --- */
+int host_ready(void);
+const char *cstr_arg(const uint8_t *data, size_t len, char *buf, size_t cap) __asm__("x11_cstr_arg");
+uint32_t atom_intern_cached(const char *name);
+int check_void(xcb_void_cookie_t cookie);
+uint64_t wm_open(const uint8_t *display, size_t display_len);
+void wm_close(uint64_t handle);
+int32_t wm_fd(uint64_t handle);
+uint32_t wm_error_count(uint64_t handle);
+int32_t wm_flush(uint64_t handle);
+int32_t wm_screen(uint64_t handle, WmScreen *out);
+uint64_t wm_intern_atom(uint64_t handle, const uint8_t *name, size_t name_len);
+int32_t wm_poll_event(uint64_t handle, WmEvent *ev);
+
+/* --- x11_window.c: window management requests, properties, focus, message sends, cursors, selections --- */
+int32_t wm_configure(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h, int32_t border);
+int32_t wm_map(uint64_t win);
+int32_t wm_unmap(uint64_t win);
+int32_t wm_set_border_color(uint64_t win, uint32_t pixel);
+int32_t wm_raise(uint64_t win);
+int32_t wm_focus(uint64_t win);
+uint64_t wm_get_focus(uint64_t handle);
+int32_t wm_kill(uint64_t win);
+int32_t wm_send_wm_delete(uint64_t win);
+int32_t wm_send_client_message(uint64_t win, uint64_t type_atom, const int64_t *data);
+int32_t wm_send_manager_message(uint64_t win, uint64_t manager_atom, const int64_t *data);
+int32_t wm_send_configure(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h, int32_t border);
+int32_t wm_set_active_window(uint64_t win);
+int32_t wm_change_property32(uint64_t win, uint64_t prop, uint64_t type_atom, const uint32_t *values, size_t values_len);
+int32_t wm_change_property8(uint64_t win, uint64_t prop, uint64_t type_atom, const uint8_t *data, size_t data_len);
+uint32_t wm_get_property32(uint64_t win, uint64_t prop, uint32_t *out, size_t out_len);
+uint32_t wm_get_property8(uint64_t win, uint64_t prop, uint8_t *out, size_t out_len);
+int32_t wm_delete_property(uint64_t win, uint64_t prop);
+int32_t wm_get_window_attributes(uint64_t win, WmWinAttrs *out);
+uint32_t wm_query_tree(uint64_t handle, uint32_t *out, size_t out_len);
+int32_t wm_get_geometry(uint64_t win, WmGeometry *out);
+int32_t wm_select_input(uint64_t win, uint32_t mask);
+uint64_t wm_create_bar_window(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t background);
+uint64_t wm_create_overlay_window(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t background);
+int32_t wm_set_cursor(uint32_t shape);
+int32_t wm_change_save_set(uint64_t win, uint32_t insert);
+int32_t wm_set_selection_owner(uint64_t win, uint64_t atom);
+
+/* --- x11_input.c: keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2 --- */
+uint32_t wm_get_keymap(uint32_t *out, size_t out_len);
+uint32_t wm_get_modifier_mapping(uint8_t *out, size_t out_len);
+uint32_t wm_keysym_from_code(uint64_t handle, uint8_t code, uint8_t column);
+uint16_t wm_numlock_mask(uint64_t handle);
+int32_t wm_grab_key(uint16_t mods, uint8_t keycode);
+int32_t wm_ungrab_key(uint16_t mods, uint8_t keycode);
+int32_t wm_grab_button(uint64_t win, uint8_t button, uint16_t mods, uint32_t event_mask);
+int32_t wm_ungrab_button(uint64_t win, uint8_t button, uint16_t mods);
+int32_t wm_grab_buttons(uint64_t win, uint16_t base_mask, uint16_t numlock_mask);
+int32_t wm_ungrab_buttons(uint64_t win);
+int32_t wm_grab_pointer(uint64_t win);
+int32_t wm_ungrab_pointer(void);
+int32_t wm_allow_events(uint8_t mode);
+int32_t wm_warp_pointer(int32_t x, int32_t y);
+int32_t wm_query_pointer(WmPoint *out);
+int32_t wm_grab_server(void);
+int32_t wm_ungrab_server(void);
+uint32_t wm_xi_query_version(uint64_t handle);
+int32_t wm_xi_select_raw_motion(uint64_t handle, uint32_t root);
+
+/* --- x11_draw.c: Xft fonts, text measurement, drawing surface, rect/text/image drawing, graphics release --- */
+void release_draw(void);
+void release_fonts(void);
+int32_t wm_fonts_load(const uint8_t *text_family, size_t text_family_len, int32_t text_size_x10, const uint8_t *icon_family, size_t icon_family_len, int32_t icon_size_x10);
+int32_t wm_font_height(uint32_t role);
+int32_t wm_font_ascent(uint32_t role);
+int32_t wm_text_width(const uint8_t *text, size_t text_len, uint32_t role);
+int32_t wm_draw_begin(uint64_t win, int32_t w, int32_t h);
+int32_t wm_draw_rect(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t argb);
+int32_t wm_draw_text(int32_t x, int32_t baseline, const uint8_t *text, size_t text_len, uint32_t argb, uint32_t role, int32_t clip_w);
+int32_t wm_draw_present(uint64_t win);
+int32_t wm_draw_image(const uint8_t *rgba, size_t rgba_len, int32_t x, int32_t y, int32_t w, int32_t h);
+
+/* --- x11_randr.c: RandR outputs/modes and CRTC configuration --- */
+uint32_t wm_outputs(uint64_t handle, WmOutput *out, size_t out_len);
+uint32_t wm_randr_outputs(uint64_t handle, WmRandrOutput *out, size_t out_len);
+uint32_t wm_output_modes(uint64_t handle, uint32_t output, WmModeInfo *out, size_t out_len);
+int32_t wm_randr_apply(uint64_t handle, const WmRandrCrtc *reqs, size_t len);
+
+/* --- x11_tray.c: XEmbed tray window/selection helpers and message slice forms --- */
+uint64_t wm_create_tray_window(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t background);
+int32_t wm_reparent_window(uint64_t win, uint64_t parent, int32_t x, int32_t y);
+uint32_t wm_query_tree_of(uint64_t win, uint32_t *out, size_t out_len);
+uint64_t wm_get_selection_owner(uint64_t atom);
+int32_t wm_send_client_message_slice(uint64_t win, uint64_t type_atom, const int64_t *data, size_t data_len);
+int32_t wm_send_manager_message_slice(uint64_t win, uint64_t manager_atom, const int64_t *data, size_t data_len);
+
+#endif /* INSTANTWM_X11_HOST_H */

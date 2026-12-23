@@ -1,0 +1,477 @@
+/*
+ * x11_core.c - host state, connection lifecycle, error handling, atom cache, event pump.
+ *
+ * Split from x11_host.c; behaviour is unchanged. The private interface
+ * shared with the other modules is x11_host.h.
+ */
+
+#include "x11_host.h"
+
+WmHost g_host;
+
+/* Xlib's default error handler exits the process. A window manager must
+ * survive drawing races (for example a bar window destroyed mid-frame), so
+ * errors are counted and logged instead; wm_error_count reports them. */
+static int g_x_errors;
+
+static int x_error_handler(Display *dpy, XErrorEvent *e) {
+    (void)dpy;
+    g_x_errors++;
+    fprintf(stderr, "x11_host: X error %d (request %d.%d, resource 0x%lx)\n",
+            e->error_code, e->request_code, e->minor_code, e->resourceid);
+    return 0;
+}
+
+static uint64_t host_handle(void) { return (uint64_t)(uintptr_t)&g_host; }
+
+int host_ready(void) { return g_host.open && g_host.conn != NULL; }
+
+/* Copy a length-delimited argument into `buf` as a NUL-terminated string.
+ * Returns NULL for an empty span (meaning "default"/absent). */
+const char *cstr_arg(const uint8_t *data, size_t len, char *buf, size_t cap) {
+    if (data == NULL || len == 0 || cap == 0) return NULL;
+    size_t n = len < cap - 1 ? len : cap - 1;
+    memcpy(buf, data, n);
+    buf[n] = 0;
+    return buf;
+}
+
+uint32_t atom_intern_cached(const char *name) {
+    if (name == NULL || name[0] == 0) return 0;
+    for (int i = 0; i < g_host.atom_count; i++) {
+        if (strcmp(g_host.atoms[i].name, name) == 0) return g_host.atoms[i].atom;
+    }
+    xcb_intern_atom_reply_t *reply = xcb_intern_atom_reply(
+        g_host.conn, xcb_intern_atom(g_host.conn, 0, (uint16_t)strlen(name), name), NULL);
+    if (reply == NULL) return 0;
+    uint32_t atom = reply->atom;
+    free(reply);
+    if (atom != 0 && g_host.atom_count < WM_MAX_ATOMS) {
+        snprintf(g_host.atoms[g_host.atom_count].name, 64, "%s", name);
+        g_host.atoms[g_host.atom_count].atom = atom;
+        g_host.atom_count++;
+    }
+    return atom;
+}
+
+int check_void(xcb_void_cookie_t cookie) {
+    xcb_generic_error_t *error = xcb_request_check(g_host.conn, cookie);
+    if (error != NULL) {
+        free(error);
+        return 0;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Connection lifecycle                                                       */
+/* ------------------------------------------------------------------------- */
+
+/* Open the xcb connection (and the Xlib drawing connection).
+ * `display` is a UTF-8 name; an empty span means $DISPLAY. Returns the opaque
+ * handle, or 0 when the xcb connection could not be established. */
+uint64_t wm_open(const uint8_t *display, size_t display_len) {
+    if (g_host.open) wm_close(host_handle());
+    memset(&g_host, 0, sizeof g_host);
+
+    char namebuf[256];
+    const char *name = cstr_arg(display, display_len, namebuf, sizeof namebuf);
+
+    int screen_num = 0;
+    g_host.conn = xcb_connect(name, &screen_num);
+    if (g_host.conn == NULL || xcb_connection_has_error(g_host.conn)) {
+        if (g_host.conn != NULL) xcb_disconnect(g_host.conn);
+        memset(&g_host, 0, sizeof g_host);
+        return 0;
+    }
+    g_host.screen_num = screen_num;
+    xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(g_host.conn));
+    for (int i = 0; i < screen_num && it.rem > 0; i++) xcb_screen_next(&it);
+    g_host.screen = it.data;
+    if (g_host.screen == NULL) {
+        xcb_disconnect(g_host.conn);
+        memset(&g_host, 0, sizeof g_host);
+        return 0;
+    }
+    g_host.root = g_host.screen->root;
+
+    const xcb_query_extension_reply_t *ext =
+        xcb_get_extension_data(g_host.conn, &xcb_randr_id);
+    if (ext != NULL && ext->present) g_host.randr_event_base = ext->first_event;
+    ext = xcb_get_extension_data(g_host.conn, &xcb_input_id);
+    if (ext != NULL && ext->present) g_host.xinput_event_base = ext->first_event;
+
+    /* Drawing connection. Failure is not fatal: the WM core is pure xcb. */
+    g_host.dpy = XOpenDisplay(name);
+    if (g_host.dpy != NULL) {
+        g_host.xscreen = DefaultScreen(g_host.dpy);
+        g_host.visual = DefaultVisual(g_host.dpy, g_host.xscreen);
+        g_host.colormap = DefaultColormap(g_host.dpy, g_host.xscreen);
+        g_host.depth = DefaultDepth(g_host.dpy, g_host.xscreen);
+        g_x_errors = 0;
+        XSetErrorHandler(x_error_handler);
+        FcInit();
+        XftInit(NULL);
+    }
+
+    g_host.open = 1;
+    return host_handle();
+}
+
+/* Close both connections and release every resource. */
+void wm_close(uint64_t handle) {
+    (void)handle;
+    release_fonts();
+    release_draw();
+    if (g_host.dpy != NULL) XCloseDisplay(g_host.dpy);
+    free(g_host.keysyms);
+    if (g_host.conn != NULL) xcb_disconnect(g_host.conn);
+    memset(&g_host, 0, sizeof g_host);
+}
+
+int32_t wm_fd(uint64_t handle) {
+    (void)handle;
+    if (!host_ready()) return -1;
+    return xcb_get_file_descriptor(g_host.conn);
+}
+
+/* Number of asynchronous Xlib errors since wm_open (for diagnostics/tests). */
+uint32_t wm_error_count(uint64_t handle) {
+    (void)handle;
+    return (uint32_t)g_x_errors;
+}
+
+/* Flush both connections so buffered requests reach the server. */
+int32_t wm_flush(uint64_t handle) {
+    (void)handle;
+    if (!host_ready()) return 0;
+    xcb_flush(g_host.conn);
+    if (g_host.dpy != NULL) XFlush(g_host.dpy);
+    return 1;
+}
+
+/* Fill the root window id and screen dimensions. */
+int32_t wm_screen(uint64_t handle, WmScreen *out) {
+    (void)handle;
+    if (!host_ready() || out == NULL) return 0;
+    out->root = g_host.root;
+    out->width = (int32_t)g_host.screen->width_in_pixels;
+    out->height = (int32_t)g_host.screen->height_in_pixels;
+    return 1;
+}
+
+/* Intern `name` and remember it in the small cache used by convenience ops. */
+uint64_t wm_intern_atom(uint64_t handle, const uint8_t *name, size_t name_len) {
+    (void)handle;
+    if (!host_ready() || name == NULL || name_len == 0) return 0;
+    char buf[64];
+    if (name_len >= sizeof buf) return 0; /* no silent truncation */
+    const char *s = cstr_arg(name, name_len, buf, sizeof buf);
+    if (s == NULL) return 0;
+    return atom_intern_cached(s);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Event pump                                                                 */
+/* ------------------------------------------------------------------------- */
+
+static void event_zero(WmEvent *ev) { memset(ev, 0, sizeof *ev); }
+
+/* Read one xcb event. Unknown events are skipped by looping. Returns 1 when
+ * `ev` was filled, 0 when the queue is empty. */
+int32_t wm_poll_event(uint64_t handle, WmEvent *ev) {
+    (void)handle;
+    if (!host_ready() || ev == NULL) return 0;
+    for (;;) {
+        xcb_generic_event_t *raw = xcb_poll_for_event(g_host.conn);
+        if (raw == NULL) return 0;
+        uint8_t type = raw->response_type & 0x7F;
+        event_zero(ev);
+        int known = 1;
+        switch (type) {
+            case 0: { /* error */
+                xcb_generic_error_t *e = (xcb_generic_error_t *)raw;
+                ev->kind = WM_EVENT_ERROR;
+                ev->win = e->resource_id;
+                ev->data[0] = e->error_code;
+                ev->data[1] = e->major_code;
+                ev->data[2] = e->minor_code;
+                break;
+            }
+            case XCB_BUTTON_PRESS: {
+                xcb_button_press_event_t *e = (xcb_button_press_event_t *)raw;
+                ev->kind = WM_EVENT_BUTTON_PRESS;
+                ev->win = e->event;
+                ev->x = e->event_x;
+                ev->y = e->event_y;
+                ev->w = e->root_x;
+                ev->h = e->root_y;
+                ev->button = e->detail;
+                ev->mods = e->state;
+                ev->data[0] = e->time;
+                break;
+            }
+            case XCB_BUTTON_RELEASE: {
+                xcb_button_release_event_t *e = (xcb_button_release_event_t *)raw;
+                ev->kind = WM_EVENT_BUTTON_RELEASE;
+                ev->win = e->event;
+                ev->x = e->event_x;
+                ev->y = e->event_y;
+                ev->w = e->root_x;
+                ev->h = e->root_y;
+                ev->button = e->detail;
+                ev->mods = e->state;
+                ev->data[0] = e->time;
+                break;
+            }
+            case XCB_MOTION_NOTIFY: {
+                xcb_motion_notify_event_t *e = (xcb_motion_notify_event_t *)raw;
+                ev->kind = WM_EVENT_MOTION;
+                ev->win = e->event;
+                ev->x = e->event_x;
+                ev->y = e->event_y;
+                ev->w = e->root_x;
+                ev->h = e->root_y;
+                ev->mods = e->state;
+                ev->data[0] = e->time;
+                break;
+            }
+            case XCB_KEY_PRESS:
+            case XCB_KEY_RELEASE: {
+                xcb_key_press_event_t *e = (xcb_key_press_event_t *)raw;
+                ev->kind = type == XCB_KEY_PRESS ? WM_EVENT_KEY_PRESS : WM_EVENT_KEY_RELEASE;
+                ev->win = e->event;
+                ev->keycode = e->detail;
+                ev->mods = e->state;
+                ev->data[0] = e->time;
+                ev->x = e->root_x;
+                ev->y = e->root_y;
+                if (g_host.keysyms != NULL && e->detail >= g_host.min_keycode &&
+                    e->detail <= g_host.max_keycode) {
+                    uint32_t off = (uint32_t)(e->detail - g_host.min_keycode) *
+                                   g_host.keysyms_per_code;
+                    ev->keysym = g_host.keysyms[off];
+                }
+                break;
+            }
+            case XCB_MAP_REQUEST: {
+                xcb_map_request_event_t *e = (xcb_map_request_event_t *)raw;
+                ev->kind = WM_EVENT_MAP_REQUEST;
+                ev->win = e->window;
+                ev->data[0] = e->parent;
+                break;
+            }
+            case XCB_CONFIGURE_REQUEST: {
+                xcb_configure_request_event_t *e = (xcb_configure_request_event_t *)raw;
+                ev->kind = WM_EVENT_CONFIGURE_REQUEST;
+                ev->win = e->window;
+                ev->x = e->x;
+                ev->y = e->y;
+                ev->w = (int32_t)e->width;
+                ev->h = (int32_t)e->height;
+                ev->border = e->border_width;
+                ev->mode = (uint8_t)(e->value_mask & 0xFF);
+                ev->data[0] = e->value_mask;
+                ev->data[1] = e->parent;
+                ev->data[2] = e->sibling;
+                ev->data[3] = e->stack_mode;
+                break;
+            }
+            case XCB_DESTROY_NOTIFY: {
+                xcb_destroy_notify_event_t *e = (xcb_destroy_notify_event_t *)raw;
+                ev->kind = WM_EVENT_DESTROY_NOTIFY;
+                ev->win = e->window;
+                ev->atom = e->event;
+                break;
+            }
+            case XCB_UNMAP_NOTIFY: {
+                xcb_unmap_notify_event_t *e = (xcb_unmap_notify_event_t *)raw;
+                ev->kind = WM_EVENT_UNMAP_NOTIFY;
+                ev->win = e->window;
+                ev->synthetic = (raw->response_type & 0x80) ? 1 : 0;
+                ev->data[0] = e->event;
+                ev->data[1] = e->from_configure;
+                break;
+            }
+            case XCB_PROPERTY_NOTIFY: {
+                xcb_property_notify_event_t *e = (xcb_property_notify_event_t *)raw;
+                ev->kind = WM_EVENT_PROPERTY_NOTIFY;
+                ev->win = e->window;
+                ev->atom = e->atom;
+                ev->mode = (uint8_t)e->state;
+                ev->data[0] = e->time;
+                break;
+            }
+            case XCB_CLIENT_MESSAGE: {
+                xcb_client_message_event_t *e = (xcb_client_message_event_t *)raw;
+                ev->kind = WM_EVENT_CLIENT_MESSAGE;
+                ev->win = e->window;
+                ev->atom = e->type;
+                for (int i = 0; i < 5; i++) ev->data[i] = e->data.data32[i];
+                break;
+            }
+            case XCB_FOCUS_IN:
+            case XCB_FOCUS_OUT: {
+                xcb_focus_in_event_t *e = (xcb_focus_in_event_t *)raw;
+                ev->kind = type == XCB_FOCUS_IN ? WM_EVENT_FOCUS_IN : WM_EVENT_FOCUS_OUT;
+                ev->win = e->event;
+                ev->mode = (uint8_t)e->mode;
+                ev->data[0] = e->detail;
+                break;
+            }
+            case XCB_ENTER_NOTIFY:
+            case XCB_LEAVE_NOTIFY: {
+                xcb_enter_notify_event_t *e = (xcb_enter_notify_event_t *)raw;
+                ev->kind = type == XCB_ENTER_NOTIFY ? WM_EVENT_ENTER : WM_EVENT_LEAVE;
+                ev->win = e->event;
+                ev->x = e->event_x;
+                ev->y = e->event_y;
+                ev->w = e->root_x;
+                ev->h = e->root_y;
+                ev->mode = (uint8_t)e->mode;
+                ev->data[0] = e->detail;
+                ev->data[1] = e->time;
+                break;
+            }
+            case XCB_EXPOSE: {
+                xcb_expose_event_t *e = (xcb_expose_event_t *)raw;
+                ev->kind = WM_EVENT_EXPOSE;
+                ev->win = e->window;
+                ev->x = e->x;
+                ev->y = e->y;
+                ev->w = (int32_t)e->width;
+                ev->h = (int32_t)e->height;
+                ev->data[0] = e->count;
+                break;
+            }
+            case XCB_MAPPING_NOTIFY: {
+                xcb_mapping_notify_event_t *e = (xcb_mapping_notify_event_t *)raw;
+                ev->kind = WM_EVENT_MAPPING_NOTIFY;
+                ev->mode = (uint8_t)e->request;
+                ev->data[0] = e->first_keycode;
+                ev->data[1] = e->count;
+                break;
+            }
+            case XCB_CONFIGURE_NOTIFY: {
+                xcb_configure_notify_event_t *e = (xcb_configure_notify_event_t *)raw;
+                ev->kind = WM_EVENT_CONFIGURE_NOTIFY;
+                ev->win = e->window;
+                ev->x = e->x;
+                ev->y = e->y;
+                ev->w = (int32_t)e->width;
+                ev->h = (int32_t)e->height;
+                ev->border = e->border_width;
+                ev->atom = e->above_sibling;
+                ev->data[0] = e->event;
+                ev->data[1] = e->override_redirect;
+                break;
+            }
+            case XCB_REPARENT_NOTIFY: {
+                xcb_reparent_notify_event_t *e = (xcb_reparent_notify_event_t *)raw;
+                ev->kind = WM_EVENT_REPARENT_NOTIFY;
+                ev->win = e->window;
+                ev->atom = e->parent;
+                ev->x = e->x;
+                ev->y = e->y;
+                ev->data[0] = e->event;
+                break;
+            }
+            case XCB_CREATE_NOTIFY: {
+                xcb_create_notify_event_t *e = (xcb_create_notify_event_t *)raw;
+                ev->kind = WM_EVENT_CREATE_NOTIFY;
+                ev->win = e->window;
+                ev->atom = e->parent;
+                ev->x = e->x;
+                ev->y = e->y;
+                ev->w = (int32_t)e->width;
+                ev->h = (int32_t)e->height;
+                ev->border = e->border_width;
+                ev->data[0] = e->override_redirect;
+                break;
+            }
+            case XCB_SELECTION_CLEAR: {
+                xcb_selection_clear_event_t *e = (xcb_selection_clear_event_t *)raw;
+                ev->kind = WM_EVENT_SELECTION_CLEAR;
+                ev->win = e->owner;
+                ev->atom = e->selection;
+                ev->data[0] = e->time;
+                break;
+            }
+            case XCB_SELECTION_REQUEST: {
+                xcb_selection_request_event_t *e = (xcb_selection_request_event_t *)raw;
+                ev->kind = WM_EVENT_SELECTION_REQUEST;
+                ev->win = e->owner;
+                ev->atom = e->selection;
+                ev->data[0] = e->requestor;
+                ev->data[1] = e->target;
+                ev->data[2] = e->property;
+                ev->data[3] = e->time;
+                break;
+            }
+            case XCB_MAP_NOTIFY: {
+                xcb_map_notify_event_t *e = (xcb_map_notify_event_t *)raw;
+                ev->kind = WM_EVENT_MAP_NOTIFY;
+                ev->win = e->window;
+                ev->data[0] = e->event;
+                ev->data[1] = e->override_redirect;
+                break;
+            }
+            default:
+                known = 0;
+                break;
+        }
+        if (!known) {
+            /* RandR and XInput events live above the core range. */
+            if (g_host.randr_event_base != 0 &&
+                type == g_host.randr_event_base + XCB_RANDR_SCREEN_CHANGE_NOTIFY) {
+                xcb_randr_screen_change_notify_event_t *e =
+                    (xcb_randr_screen_change_notify_event_t *)raw;
+                ev->kind = WM_EVENT_RANDR_SCREEN_CHANGE;
+                ev->win = e->root;
+                ev->w = (int32_t)e->width;
+                ev->h = (int32_t)e->height;
+                ev->data[0] = e->timestamp;
+                known = 1;
+            } else if (g_host.randr_event_base != 0 &&
+                       type == g_host.randr_event_base + XCB_RANDR_NOTIFY) {
+                xcb_randr_notify_event_t *e = (xcb_randr_notify_event_t *)raw;
+                ev->kind = WM_EVENT_RANDR_NOTIFY;
+                ev->mode = (uint8_t)e->subCode;
+                switch (e->subCode) {
+                    case XCB_RANDR_NOTIFY_CRTC_CHANGE:
+                        ev->win = e->u.cc.window;
+                        ev->atom = e->u.cc.crtc;
+                        ev->x = e->u.cc.x;
+                        ev->y = e->u.cc.y;
+                        ev->w = (int32_t)e->u.cc.width;
+                        ev->h = (int32_t)e->u.cc.height;
+                        ev->data[0] = e->u.cc.timestamp;
+                        break;
+                    case XCB_RANDR_NOTIFY_OUTPUT_CHANGE:
+                        ev->win = e->u.oc.window;
+                        ev->atom = e->u.oc.output;
+                        ev->data[0] = e->u.oc.timestamp;
+                        ev->data[1] = e->u.oc.crtc;
+                        ev->data[2] = e->u.oc.mode;
+                        break;
+                    case XCB_RANDR_NOTIFY_OUTPUT_PROPERTY:
+                        ev->win = e->u.op.window;
+                        ev->atom = e->u.op.atom;
+                        ev->data[0] = e->u.op.timestamp;
+                        break;
+                    default:
+                        break;
+                }
+                known = 1;
+            } else if (g_host.xinput_event_base != 0 &&
+                       type == g_host.xinput_event_base + XCB_INPUT_RAW_MOTION) {
+                xcb_input_raw_motion_event_t *e = (xcb_input_raw_motion_event_t *)raw;
+                ev->kind = WM_EVENT_XI_RAW_MOTION;
+                ev->data[0] = e->time;
+                known = 1;
+            }
+        }
+        free(raw);
+        if (known) return 1;
+    }
+}
