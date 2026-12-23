@@ -26,6 +26,12 @@ pub struct Runtime {
     pub tiled_resize: Option<TiledTreeResize>,
     /// Freehand draw gesture (`draw_window`).
     pub slop: Option<SlopGesture>,
+    /// Passive hover offer (border/gap move-resize hitbox), authoritative for
+    /// the cursor and a plain press.
+    pub hover_offer: HoverOffer,
+    /// Window whose interior the pointer most recently visited; gates whether
+    /// a border can be offered again after leaving.
+    pub resize_hover_origin: Option<u32>,
     /// Overlay helper windows (insertion preview, slop path, grab window).
     pub overlay: OverlayState,
     /// Modifier mask of the last button press (releases carry no modifiers).
@@ -98,6 +104,8 @@ pub fn Runtime.new_with_dbus(
         tiled_move: Option<TiledMoveDrag>.None,
         tiled_resize: Option<TiledTreeResize>.None,
         slop: Option<SlopGesture>.None,
+        hover_offer: HoverOffer.None,
+        resize_hover_origin: Option<u32>.None,
         overlay: OverlayState.new(),
         last_mods: 0u16,
         last_cursor: CURSOR_LEFT_PTR,
@@ -287,7 +295,11 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
         .Motion { x, y } => {
             if rt.state.mode == .Overview {
                 // Overview owns pointer semantics: hover selects a card
-                // without sending keyboard focus to the application.
+                // without sending keyboard focus to the application, and a
+                // resize offer armed before entering must not keep borrowing
+                // the pointer.
+                clear_hover_offer(mut rt)
+                set_pointer_cursor(mut rt, CURSOR_LEFT_PTR)
                 let before = rt.state.selected_window()
                 let out = overview_hover_at(mut rt.state, x, y)
                 for e in out.view_of() { fx.push(e.clone()) }
@@ -300,6 +312,12 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
         .Enter { win } => {
             let out = handle_hover(mut rt, win)
             for e in out.view_of() { fx.push(e.clone()) }
+            // Crossing events are scene changes, not physical motion: they may
+            // renew an offer from the remembered interior but never create one.
+            match Backend.pointer_location() {
+                .Some(p) => { let _ = update_hover_offer(mut rt, p.x, p.y, .SceneChange) },
+                .None => {}
+            }
         }
         .Leave { win } => {
             rt.hover_win = .None
@@ -340,6 +358,7 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
             let out = unmanage_client(mut rt.state, win)
             for e in out.view_of() { fx.push(e.clone()) }
             AnimationQueue.forget(mut rt.animations, win)
+            hover_forget_window(mut rt, win)
             rt.dirty_layout = true
         }
         .Unmap { win, synthetic } => {
@@ -347,6 +366,7 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
                 let out = unmanage_client(mut rt.state, win)
                 for e in out.view_of() { fx.push(e.clone()) }
                 AnimationQueue.forget(mut rt.animations, win)
+                hover_forget_window(mut rt, win)
                 rt.dirty_layout = true
             }
         }
@@ -403,6 +423,8 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
             match Backend.pointer_location() {
                 .Some(p) => {
                     if rt.state.mode == .Overview {
+                        clear_hover_offer(mut rt)
+                        set_pointer_cursor(mut rt, CURSOR_LEFT_PTR)
                         let before = rt.state.selected_window()
                         let out = overview_hover_at(mut rt.state, p.x, p.y)
                         for e in out.view_of() { fx.push(e.clone()) }
@@ -849,6 +871,14 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
                 .None => match client_at_root(rt.state, Point { x, y }) {
                     .Some(win) => client_press(mut rt, win, button, x, y, cleaned),
                     .None => {
+                        // A plain press on empty desktop still commits (or
+                        // invalidates) a hover offer before bindings run.
+                        if cleaned == 0u16 {
+                            match hover_press(mut rt, Point { x, y }, button) {
+                                .Some(fx) => return fx,
+                                .None => {}
+                            }
+                        }
                         let key = chord_action(rt.state.config.clone(), .Root, cleaned, button)
                         match key {
                             .Some(a) => execute_action(mut rt.state, a),
@@ -882,14 +912,20 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
 fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: u16) -> Vec<Effect> needs { Backend } {
     let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
     let p = Point { x, y }
-    let threshold = rt.state.config.window.snap_threshold
-    // Tiled tree interaction: an edge press on a real seam starts a tree
-    // resize (plain LMB, or Super+RMB), and Super+LMB reorders the window in
-    // the tree. Both grab the pointer through a WM overlay so the backend's
-    // drag transport never moves the client.
-    let resize_press = (button == 1u8 && cleaned == 0u16) || (button == 3u8 && cleaned == MOD_SUPER)
-    // A plain left press must be on the border band; Super+right uses the
-    // whole window like the Rust directional resize.
+    // A plain press commits the passive hover offer first (Rust press policy
+    // step 6): it starts the offered move/resize/tree resize/close, or
+    // invalidates a stale border offer and falls through. No offer, no drag.
+    if cleaned == 0u16 {
+        match hover_press(mut rt, p, button) {
+            .Some(fx) => return fx,
+            .None => {}
+        }
+    }
+    // Tiled tree interaction: Super+RMB on a real seam starts a tree resize.
+    // Super+LMB reorders the window in the tree. Both grab the pointer through
+    // a WM overlay so the backend's drag transport never moves the client.
+    let resize_press = button == 3u8 && cleaned == MOD_SUPER
+    // Super+right uses the whole window like the Rust directional resize.
     let tiled_edges = if button == 3u8 {
         tiled_resize_edges_at(rt.state, win, p)
     } else {
@@ -898,6 +934,7 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
     if resize_press && ResizeEdges.any(tiled_edges) && !pointer_gesture_active(rt) {
         match tiled_resize_begin(rt.state, win, button, tiled_edges, p) {
             .Some(d) => {
+                clear_hover_offer(mut rt)
                 rt.tiled_resize = Option<TiledTreeResize>.Some(d)
                 let _ = pointer_grab_begin(mut rt)
                 set_pointer_cursor(mut rt, edge_cursor(tiled_edges))
@@ -909,6 +946,7 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
     if button == 1u8 && cleaned == MOD_SUPER && !pointer_gesture_active(rt) {
         match tiled_move_begin(rt.state, win, button, p) {
             .Some(d) => {
+                clear_hover_offer(mut rt)
                 rt.tiled_move = Option<TiledMoveDrag>.Some(d)
                 let _ = pointer_grab_begin(mut rt)
                 set_pointer_cursor(mut rt, CURSOR_HAND1)
@@ -917,22 +955,16 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
             .None => {}
         }
     }
-    // Floating window border: a press on the edge starts a resize.
-    let float_edges = edge_hit(c.geo, p, threshold)
-    if button == 1u8 && cleaned == 0u16 && c.mode.placement == .Floating
-        && ResizeEdges.any(float_edges) {
-        Backend.begin_interactive(win, true)
-        set_pointer_cursor(mut rt, edge_cursor(float_edges))
-        return []
-    }
     // Super+drag: interactive move (LMB) / resize (RMB).
     if cleaned & MOD_SUPER != 0u16 {
         if button == 1u8 {
+            clear_hover_offer(mut rt)
             Backend.begin_interactive(win, false)
             set_pointer_cursor(mut rt, CURSOR_FLEUR)
             return []
         }
         if button == 3u8 {
+            clear_hover_offer(mut rt)
             Backend.begin_interactive(win, true)
             set_pointer_cursor(mut rt, CURSOR_FLEUR)
             return []
@@ -1019,11 +1051,9 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
     if rt.tiled_move.is_some() { update_tiled_move(mut rt, x, y); return [] }
     if rt.tiled_resize.is_some() { update_tiled_resize(mut rt, x, y); return [] }
     if rt.slop.is_some() { update_slop(mut rt, x, y); return [] }
-    // Bar hover, armed tag drag tracking and floating-edge cursors.
+    // Bar hover, armed tag drag tracking and the hover offer.
     update_tag_drag(mut rt, x, y)
     if update_bar_hover(mut rt, x, y) { rt.dirty_bar = true }
-    // A captured tag drag owns the cursor until release.
-    if rt.tag_drag.is_none() { update_resize_cursor(mut rt, x, y) }
 
     // hover selection: pointer over a monitor selects it (focus follows
     // mouse policy gates client focusing, not monitor selection).
@@ -1034,11 +1064,48 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
             }
         }
     }
-    // A tag drag or a bar hover owns the pointer until release/leave.
+    // A tag drag or a bar hover owns the pointer until release/leave. The bar
+    // band is not a resize surface: its motion clears any stale offer (Rust
+    // MotionBand::Bar).
     if rt.tag_drag.is_some() { return [] }
-    if rt.bar_hover.is_some() { return [] }
+    if rt.bar_hover.is_some() {
+        clear_hover_offer(mut rt)
+        if rt.tag_drag.is_none() { update_resize_cursor(mut rt, x, y) }
+        return []
+    }
+    // A foreground menu surface owns the pointer: no offer may arm beneath it
+    // (Rust MotionBand::AboveBar).
+    if rt.wm_menu.is_some() || rt.tray_menu.is_some() {
+        clear_hover_offer(mut rt)
+        update_resize_cursor(mut rt, x, y)
+        return []
+    }
+
+    // Passive hover offer: border/gap hitbox with enter/leave hysteresis.
+    let target = update_hover_offer(mut rt, x, y, .PointerMotion)
+    let fx: Vec<Effect> = []
+    match target {
+        .Some(_) => {
+            // X11's historical rule: an active resize offer may take focus.
+            match hover_offer_focus_target(rt.state, rt.hover_offer) {
+                .Some(win) => {
+                    let mon_id = match Model.monitor_of_client(rt.state.model, win) {
+                        .Some(id) => id,
+                        .None => return fx,
+                    };
+                    let (_, focus_fx) = focus_commit(mut rt.state.model, mon_id, Option<u32>.Some(win))
+                    for e in focus_fx.view_of() { fx.push(e.clone()) }
+                }
+                .None => {}
+            }
+            // The resize offer owns the pointer; ordinary hover focus yields.
+            return fx
+        }
+        .None => {}
+    }
+
     // hover focus
-    if rt.state.config.window.ffm == .Off { return [] }
+    if rt.state.config.window.ffm == .Off { return fx }
     let hovered: Option<u32> = .None
     for mon in rt.state.model.monitors.view_of() {
         if !Rect.contains_point(mon.rect, Point { x, y }) { continue }
@@ -1062,11 +1129,12 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
             if rt.hover_win != .Some(w) {
                 rt.hover_win = .Some(w)
                 let mon_id = rt.state.model.selected_mon
-                let (_, fx) = focus_commit(mut rt.state.model, mon_id, .Some(w))
+                let (_, focus_fx) = focus_commit(mut rt.state.model, mon_id, .Some(w))
+                for e in focus_fx.view_of() { fx.push(e.clone()) }
                 fx
-            } else { [] }
+            } else { fx }
         }
-        .None => { rt.hover_win = .None; [] }
+        .None => { rt.hover_win = .None; fx }
     }
 }
 

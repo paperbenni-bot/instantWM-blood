@@ -110,8 +110,211 @@ test "floating edges resolve only visible floating clients" {
 }
 
 // ---------------------------------------------------------------------------
-// Bar geometry
+// Hover offers (src/mouse/hover.rs)
 // ---------------------------------------------------------------------------
+
+fn mrt_add_tiled(mut s: CoreState, win: u32, rect: Rect) {
+    let c = Client.new(win)
+    c.geo = rect
+    c.tags = tag_raw(tag_single(1))
+    let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+}
+
+/// One hover sample; `hovered` is the backend hit test's managed window.
+fn mrt_hover_step(
+    s: CoreState, h: HoverState, p: Point, hovered: Option<u32>, trigger: HoverTrigger,
+) -> (HoverState, Option<u32>) {
+    let u = hover_offer_update(s, h, p, hovered, trigger, false)
+    (u.state, u.target)
+}
+
+fn mrt_offer_win(o: HoverOffer) -> u32 {
+    match HoverOffer.target(o) {
+        .Some((w, _)) => w,
+        .None => 0u32,
+    }
+}
+
+test "resize border hit is the outward band, never the strict interior" {
+    let r = Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 }
+    assert !contains_resize_border_point(r, Point { x: 200, y: 150 }, 30)
+    assert contains_resize_border_point(r, Point { x: 301, y: 150 }, 30)
+    assert contains_resize_border_point(r, Point { x: 329, y: 150 }, 30)
+    assert !contains_resize_border_point(r, Point { x: 331, y: 150 }, 30)
+    assert contains_resize_border_point(r, Point { x: 100, y: 150 }, 30)
+    assert contains_resize_border_point(r, Point { x: 90, y: 90 }, 30)
+    assert !contains_resize_border_point(r, Point { x: 69, y: 150 }, 30)
+}
+
+test "top middle edge is the move handle" {
+    let r = Rect { x: 100i32, y: 100i32, w: 300i32, h: 200i32 }
+    assert is_at_top_middle_edge(r, Point { x: 250, y: 95 }, 30)
+    assert !is_at_top_middle_edge(r, Point { x: 110, y: 95 }, 30)
+    assert !is_at_top_middle_edge(r, Point { x: 250, y: 150 }, 30)
+}
+
+test "hover offer needs an outward crossing (Rust transition table)" {
+    let s = mrt_state()
+    mrt_add_tiled(mut s, 1u32, Rect { x: 0, y: 0, w: 800, h: 600 })
+    mrt_add_floating(mut s, 2u32, Rect { x: 100, y: 100, w: 400, h: 300 })
+    let inside = Point { x: 450, y: 250 }
+    let border = Point { x: 510, y: 250 }
+    let far = Point { x: 700, y: 500 }
+    let device = HoverTrigger.PointerMotion
+    let refresh = HoverTrigger.SceneChange
+    let h = HoverState.new()
+    // far: nothing offered and nothing remembered
+    let (h, t) = mrt_hover_step(s, h, far, Option<u32>.Some(1u32), device)
+    assert t.is_none()
+    // border without an interior visit: no offer
+    let (h, t) = mrt_hover_step(s, h, border, Option<u32>.Some(1u32), device)
+    assert t.is_none()
+    // scene change into the interior does not create the origin either
+    let (h, t) = mrt_hover_step(s, h, inside, Option<u32>.Some(2u32), refresh)
+    assert t.is_none()
+    // still no offer on the border
+    let (h, t) = mrt_hover_step(s, h, border, Option<u32>.Some(1u32), device)
+    assert t.is_none()
+    // a physical interior visit remembers the window...
+    let (h, t) = mrt_hover_step(s, h, inside, Option<u32>.Some(2u32), device)
+    assert t.is_none()
+    // ...so the next border sample offers it
+    let (h, t) = mrt_hover_step(s, h, border, Option<u32>.Some(1u32), device)
+    assert t == Option<u32>.Some(2u32)
+    assert mrt_offer_win(h.offer) == 2u32
+    assert HoverOffer.cursor(h.offer) == CURSOR_SB_H
+    assert h.origin.is_none()
+    // the active offer renews itself inside the band
+    let (h, t) = mrt_hover_step(s, h, Point { x: 520, y: 250 }, Option<u32>.Some(1u32), device)
+    assert t == Option<u32>.Some(2u32)
+    // a full leave clears the offer and the remembered interior
+    let (h, t) = mrt_hover_step(s, h, far, Option<u32>.Some(1u32), device)
+    assert t.is_none()
+    assert h.offer == HoverOffer.None
+    assert h.origin.is_none()
+    // coming back to the border alone offers nothing
+    let (h, t) = mrt_hover_step(s, h, border, Option<u32>.Some(1u32), device)
+    assert t.is_none()
+    let _ = h
+}
+
+test "scene change renews from the remembered interior" {
+    let s = mrt_state()
+    mrt_add_floating(mut s, 2u32, Rect { x: 100, y: 100, w: 400, h: 300 })
+    let h = HoverState.new()
+    let (h, _) = mrt_hover_step(s, h, Point { x: 450, y: 250 }, Option<u32>.Some(2u32), .PointerMotion)
+    std.test.assert_eq("origin", h.origin, Option<u32>.Some(2u32))
+    // A crossing event is not physical motion: the remembered interior only
+    // helps physical motion, so the border does not arm on a scene change.
+    let (h, t) = mrt_hover_step(s, h, Point { x: 510, y: 250 }, Option<u32>.None, .SceneChange)
+    std.test.assert_eq("scene target", t, Option<u32>.None)
+    let _ = h
+}
+
+test "a captured interaction refuses and invalidates offers" {
+    let s = mrt_state()
+    mrt_add_floating(mut s, 2u32, Rect { x: 100, y: 100, w: 400, h: 300 })
+    let h = HoverState { offer: .Resize { win: 2u32, edges: ResizeEdges { left: false, right: true, top: false, bottom: false } }, origin: Option<u32>.Some(2u32) }
+    // A sample during capture changes nothing at all.
+    let u = hover_offer_update(s, h, Point { x: 510, y: 250 }, Option<u32>.None, .PointerMotion, true)
+    assert u.state == h
+    // Beginning the capture clears the offer and the interior atomically.
+    let begun = HoverState.begin_capture(h)
+    assert begun.offer == HoverOffer.None
+    assert begun.origin.is_none()
+    // And no new offer can be set while captured.
+    let (after, changed) = HoverState.set_offer(begun, .Resize { win: 2u32, edges: ResizeEdges.none() }, true)
+    assert !changed
+    assert after.offer == HoverOffer.None
+}
+
+test "resize target validates band, visibility, bar and presentation" {
+    let s = mrt_state()
+    mrt_add_floating(mut s, 2u32, Rect { x: 100, y: 100, w: 400, h: 300 })
+    // Right border band.
+    match resize_target_at(s, 2u32, Point { x: 510, y: 250 }) {
+        .Some(hit) => {
+            assert hit.win == 2u32
+            assert hit.edges.right
+            assert hit.geo == Rect { x: 100, y: 100, w: 400, h: 300 }
+        }
+        .None => assert false,
+    }
+    // Strict interior, outside the band, and the bar are not targets.
+    assert resize_target_at(s, 2u32, Point { x: 250, y: 250 }).is_none()
+    assert resize_target_at(s, 2u32, Point { x: 531, y: 250 }).is_none()
+    assert resize_target_at(s, 2u32, Point { x: 510, y: 15 }).is_none()
+    // Unmanaged windows are never targets.
+    assert resize_target_at(s, 99u32, Point { x: 510, y: 250 }).is_none()
+}
+
+test "covered border seams are not offered through the covering surface" {
+    let s = mrt_state()
+    mrt_add_floating(mut s, 1u32, Rect { x: 150, y: 130, w: 400, h: 300 })
+    mrt_add_floating(mut s, 2u32, Rect { x: 100, y: 90, w: 600, h: 400 })
+    // In window 1's top band (y 100..130) but strictly inside window 2.
+    assert resize_target_at(s, 1u32, Point { x: 300, y: 110 }).is_none()
+    // The covering window's own top border is exposed.
+    match resize_target_at(s, 2u32, Point { x: 300, y: 85 }) {
+        .Some(hit) => assert hit.win == 2u32,
+        .None => assert false,
+    }
+}
+
+test "press plan commits only an active offer" {
+    let s = mrt_state()
+    mrt_add_floating(mut s, 2u32, Rect { x: 100, y: 100, w: 400, h: 300 })
+    let border = Point { x: 510, y: 250 }
+    let offer = HoverOffer.Resize { win: 2u32, edges: ResizeEdges { left: false, right: true, top: false, bottom: false } }
+    assert hover_press_plan(s, HoverOffer.None, border, 1u8) == HoverPressPlan.None
+    // Left in the right band resizes.
+    match hover_press_plan(s, offer, border, 1u8) {
+        .Resize { win, edges } => { assert win == 2u32; assert edges.right },
+        _ => assert false,
+    }
+    // Right always moves, and the top-middle left edge moves too.
+    match hover_press_plan(s, offer, border, 3u8) { .Move { win } => assert win == 2u32, _ => assert false }
+    match hover_press_plan(s, offer, Point { x: 300, y: 95 }, 1u8) { .Move { win } => assert win == 2u32, _ => assert false }
+    // Middle closes the offered window.
+    match hover_press_plan(s, offer, border, 2u8) { .Close { win } => assert win == 2u32, _ => assert false }
+    // A stale offer (pointer far from the band) is rejected, not committed.
+    assert hover_press_plan(s, offer, Point { x: 700, y: 500 }, 1u8) == HoverPressPlan.Stale
+}
+
+test "tree gap offer starts a tree resize on left or right" {
+    let s = mrt_tiled_state()
+    let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+    // The seam between the master and the stack: just inside window 2's slot.
+    let slot = mrt_slot(s, 2u32)
+    let p = Point { x: slot.x, y: Rect.center_y(slot) }
+    let offer = HoverOffer.TreeResize { win: 2u32, edges: ResizeEdges { left: true, right: false, top: false, bottom: false } }
+    match hover_press_plan(s, offer, p, 1u8) {
+        .TreeResize { win, .. } => assert win == 2u32,
+        _ => assert false,
+    }
+    assert hover_press_plan(s, offer, p, 2u8) == HoverPressPlan.None
+    let _ = mon
+}
+
+test "resize offer focus honours follows-mouse mode and tiled layouts" {
+    let s = mrt_state()
+    mrt_add_floating(mut s, 2u32, Rect { x: 100, y: 100, w: 400, h: 300 })
+    let offer = HoverOffer.Resize { win: 2u32, edges: ResizeEdges { left: false, right: true, top: false, bottom: false } }
+    // Normal follows-mouse allows the offer (the Rust rule always checks the
+    // physical-motion trigger, whatever caused the reevaluation).
+    std.test.assert_eq("normal motion", hover_offer_focus_target(s, offer), Option<u32>.Some(2u32))
+    std.test.assert_eq("normal scene", hover_offer_focus_target(s, offer), Option<u32>.Some(2u32))
+    s.config.window.ffm = .Off
+    std.test.assert_eq("off motion", hover_offer_focus_target(s, offer), Option<u32>.None)
+    s.config.window.ffm = .Force
+    std.test.assert_eq("force scene", hover_offer_focus_target(s, offer), Option<u32>.Some(2u32))
+    // A visible tiled client suppresses the historical resize focus rule.
+    s.config.window.ffm = .Normal
+    mrt_add_tiled(mut s, 5u32, Rect { x: 600, y: 100, w: 100, h: 100 })
+    std.test.assert_eq("tiled suppresses", hover_offer_focus_target(s, offer), Option<u32>.None)
+}
+
+
 
 test "bar local point subtracts the top bar origin" {
     let cfg = mrt_config()
@@ -1412,22 +1615,62 @@ test "super lmb on a tiled client requests the hand cursor and release restores 
     }
 }
 
-test "edge press on a tiled client requests the resize cursor and release restores it" {
+test "super right press on a tiled client requests the resize cursor and release restores it" {
     provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
         let s = mrt_tiled_state()
         let slot = mrt_slot(s, 2u32)
         let p = Point { x: slot.x + 2i32, y: Rect.center_y(slot) }
         let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
         let _ = handle_event(mut rt, .ButtonPress {
-            target: ButtonTarget.Client(2u32), button: 1u8, x: p.x, y: p.y, mods: 0u16,
+            target: ButtonTarget.Client(2u32), button: 3u8, x: p.x, y: p.y, mods: MOD_SUPER,
         })
         assert rt.tiled_resize.is_some()
         assert rt.last_cursor == CURSOR_SB_H
         let _ = handle_event(mut rt, .ButtonRelease {
-            target: ButtonTarget.Client(2u32), button: 1u8, x: p.x, y: p.y,
+            target: ButtonTarget.Client(2u32), button: 3u8, x: p.x, y: p.y,
         })
         assert rt.tiled_resize.is_none()
         assert rt.last_cursor == CURSOR_LEFT_PTR
+        Runtime.close(move rt)
+    }
+}
+
+test "a hover offer in a tiled gap starts the tree resize on press" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mrt_tiled_state()
+        // An adjustable inner gap: window 2's content starts 5 px inside its
+        // slot (mirroring an arrange with inner_gap = 10), and the neighbour
+        // has no border poking back into the gap.
+        s.config.layout.inner_gap = 10i32
+        for w in [1u32, 2u32, 3u32] {
+            let c = match managed_client_of(s.model, w) { .Some(c) => c, .None => { return } }
+            c.border_width = 0i32
+            c.old_border_width = 0i32
+            let _ = replace_client(mut s.model, w, move c)
+        }
+        let slot = mrt_slot(s, 2u32)
+        let c = match managed_client_of(s.model, 2u32) { .Some(c) => c, .None => { return } }
+        c.geo = Rect { x: slot.x + 5i32, y: slot.y, w: slot.w - 5i32, h: slot.h }
+        let _ = replace_client(mut s.model, 2u32, move c)
+        let p = Point { x: slot.x + 2i32, y: Rect.center_y(slot) }
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        // Hovering the seam arms the gap offer through real motion.
+        let _ = handle_event(mut rt, .Motion { x: p.x, y: p.y })
+        match rt.hover_offer {
+            .TreeResize { win, .. } => assert win == 2u32,
+            _ => assert false,
+        }
+        assert rt.last_cursor == CURSOR_SB_H
+        // The press commits it into a tree resize and drops the passive offer.
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(2u32), button: 1u8, x: p.x, y: p.y, mods: 0u16,
+        })
+        assert rt.tiled_resize.is_some()
+        assert rt.hover_offer == HoverOffer.None
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Client(2u32), button: 1u8, x: p.x, y: p.y,
+        })
+        assert rt.tiled_resize.is_none()
         Runtime.close(move rt)
     }
 }

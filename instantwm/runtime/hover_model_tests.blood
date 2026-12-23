@@ -1,0 +1,310 @@
+namespace instantwm
+
+// Exhaustive model checking of the hover-offer state machine
+// (runtime/mouse_runtime.blood) with pkg/verify.
+//
+// The abstract state is a projection of a real `CoreState` fixture (one
+// monitor, two floating windows) plus the hover fields: pointer zone, the real
+// `HoverOffer`, the remembered interior, focus, capture and button state.
+// Every transition rebuilds that fixture, calls the real hover functions, and
+// projects the answer back, so the BFS checks the port rather than a
+// re-implementation.
+//
+// Zones are relative to window 10 at (100, 100, 200, 100) on an 800x600
+// monitor: strict interior, the 30 px border band, just outside the band, and
+// far away.
+
+// ---------------------------------------------------------------------------
+// Abstract state
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub struct HoverModelState {
+    /// 0 inside, 1 edge band, 2 outside the band, 3 far.
+    pub zone: u8,
+    pub offer: HoverOffer,
+    /// Remembered interior window, 0 = none (a plain u32 keeps it hashable).
+    pub origin: u32,
+    /// Focused window, 0 = none.
+    pub focus: u32,
+    /// A pointer interaction owns the pointer.
+    pub captured: bool,
+    /// Button currently held, 0 = none.
+    pub button: u8,
+    /// Ghost: a full leave happened since the last interior visit or focus.
+    pub left_full: bool,
+    /// Ghost: the current capture started from an active offer.
+    pub drag_from_offer: bool,
+}
+
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub enum HoverModelAct {
+    Motion(u8),
+    Enter,
+    Leave,
+    Focus(u32),
+    Press(u8),
+    Release(u8),
+    ClearOffer,
+}
+
+@derive(std.Copy)
+pub struct HoverModel {}
+
+pub const HM_WIN: u32 = 10u32
+pub const HM_OTHER: u32 = 11u32
+pub const HM_ZONES: u8 = 4u8
+
+// ---------------------------------------------------------------------------
+// State <-> real fixture
+// ---------------------------------------------------------------------------
+
+fn hm_point(zone: u8) -> Point {
+    match zone {
+        0u8 => Point { x: 150, y: 150 },  // strict interior of HM_WIN
+        1u8 => Point { x: 310, y: 150 },  // right border band (right = 300, band to 330)
+        2u8 => Point { x: 340, y: 150 },  // past the band
+        _ => Point { x: 700, y: 500 },    // far away
+    }
+}
+
+/// The backend hit test for a zone: only the strict interior names a client.
+fn hm_hovered(zone: u8) -> Option<u32> {
+    if zone == 0u8 { Option<u32>.Some(HM_WIN) } else { Option<u32>.None }
+}
+
+fn hm_origin_option(code: u32) -> Option<u32> {
+    if code == 0u32 { Option<u32>.None } else { Option<u32>.Some(code) }
+}
+
+fn hm_origin_code(o: Option<u32>) -> u32 {
+    match o { .Some(w) => w, .None => 0u32 }
+}
+
+/// Rebuild the real CoreState the abstract state stands for.
+fn hm_core(s: HoverModelState) -> CoreState {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 3u32
+    let model = Model.new()
+    let mon = Monitor.new(1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }, tag_template(cfg.tags.clone()))
+    mon.bar_height = 30i32
+    model.monitors.push(mon)
+    model.selected_mon = 1u64
+    let c = Client.new(HM_WIN)
+    c.mode.placement = .Floating
+    c.geo = Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 }
+    c.tags = tag_raw(tag_single(1))
+    let _ = model.add_client(1u64, move c)
+    let c2 = Client.new(HM_OTHER)
+    c2.mode.placement = .Floating
+    c2.geo = Rect { x: 500i32, y: 400i32, w: 100i32, h: 100i32 }
+    c2.tags = tag_raw(tag_single(1))
+    let _ = model.add_client(1u64, move c2)
+    let core = CoreState.new(move model, move cfg)
+    let (_, fx) = focus_commit(mut core.model, 1u64, hm_origin_option(s.focus))
+    let _ = fx
+    core
+}
+
+fn hm_hover(s: HoverModelState) -> HoverState {
+    HoverState { offer: s.offer, origin: hm_origin_option(s.origin) }
+}
+
+fn hm_store(s: HoverModelState, h: HoverState) -> HoverModelState {
+    let next = s
+    next.offer = h.offer
+    next.origin = hm_origin_code(h.origin)
+    next
+}
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+impl verify.Model<HoverModelState, HoverModelAct> for HoverModel {
+    fn init(_m: Self, mut out: Vec<HoverModelState>) {
+        out.push(HoverModelState {
+            zone: 0u8,
+            offer: HoverOffer.None,
+            origin: 0u32,
+            focus: HM_WIN,
+            captured: false,
+            button: 0u8,
+            left_full: false,
+            drag_from_offer: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: HoverModelState, mut out: Vec<HoverModelAct>) {
+        let z: u8 = 0u8
+        while z < HM_ZONES {
+            out.push(HoverModelAct.Motion(z))
+            z += 1u8
+        }
+        out.push(HoverModelAct.Enter)
+        out.push(HoverModelAct.Leave)
+        out.push(HoverModelAct.ClearOffer)
+        for w in [0u32, HM_WIN, HM_OTHER] { out.push(HoverModelAct.Focus(w)) }
+        for b in [1u8, 2u8, 3u8, 4u8] {
+            out.push(HoverModelAct.Press(b))
+            out.push(HoverModelAct.Release(b))
+        }
+    }
+
+    fn step(_m: Self, s: HoverModelState, a: HoverModelAct) -> Option<HoverModelState> {
+        let core = hm_core(s)
+        let h = hm_hover(s)
+        match a {
+            .Motion(zone) => {
+                let u = hover_offer_update(
+                    core, h, hm_point(zone), hm_hovered(zone), .PointerMotion, s.captured,
+                )
+                let next = hm_store(s, u.state)
+                next.zone = zone
+                // Ghost bookkeeping for the re-appearance invariant: a sample
+                // that fully leaves the band with no offer poisons re-entry
+                // until the interior is visited again or a focus event runs.
+                if zone >= 2u8 && !HoverOffer.is_active(u.state.offer) { next.left_full = true }
+                if zone == 0u8 { next.left_full = false }
+                Option<HoverModelState>.Some(next)
+            }
+            .Enter => {
+                let u = hover_offer_update(
+                    core, h, hm_point(s.zone), hm_hovered(s.zone), .SceneChange, s.captured,
+                )
+                Option<HoverModelState>.Some(hm_store(s, u.state))
+            }
+            .Leave => {
+                // A crossing leave does not touch the offer (Rust leave_notify
+                // only clears bar hover), so it is an identity transition.
+                Option<HoverModelState>.Some(s)
+            }
+            .Focus(w) => {
+                let (_, fx) = focus_commit(mut core.model, 1u64, hm_origin_option(w))
+                let _ = fx
+                let next = s
+                next.focus = w
+                // The requested invariant lets a focus event re-enable offers.
+                next.left_full = false
+                Option<HoverModelState>.Some(next)
+            }
+            .Press(button) => {
+                let plan = hover_press_plan(core, s.offer, hm_point(s.zone), button)
+                let next = s
+                next.button = button
+                match plan {
+                    .Move { .. } | .Resize { .. } | .TreeResize { .. } => {
+                        next.captured = true
+                        // Recorded from the abstract offer the real plan
+                        // committed, so a plan that invents a drag from no
+                        // offer is caught by the invariant below.
+                        next.drag_from_offer = HoverOffer.is_active(s.offer)
+                        next = hm_store(next, HoverState.begin_capture(h))
+                    }
+                    .Close { .. } | .Stale => {
+                        next = hm_store(next, HoverState.begin_capture(h))
+                    }
+                    .None => {}
+                }
+                Option<HoverModelState>.Some(next)
+            }
+            .Release(button) => {
+                let next = s
+                if s.button == button {
+                    next.button = 0u8
+                    if s.captured {
+                        next.captured = false
+                        next.drag_from_offer = false
+                    }
+                }
+                Option<HoverModelState>.Some(next)
+            }
+            .ClearOffer => {
+                let (cleared, _) = HoverState.clear(h)
+                Option<HoverModelState>.Some(hm_store(s, cleared))
+            }
+        }
+    }
+
+    fn check(_m: Self, s: HoverModelState, mut broken: Vec<verify.FailureId>) {
+        let offer_active = HoverOffer.is_active(s.offer)
+        // An offer only exists while the pointer is in the offer band.
+        if offer_active && s.zone != 1u8 {
+            broken.push(verify.FailureId.invariant("offer", verify.FailureKind.Custom("within-band")))
+        }
+        // A passive offer and an owned input sequence are mutually exclusive
+        // (begin() clears the offer).
+        if offer_active && s.captured {
+            broken.push(verify.FailureId.invariant("offer", verify.FailureKind.Custom("no-capture")))
+        }
+        // One offer value can never name two windows.
+        if HoverOffer.active_count(s.offer) > 1u64 {
+            broken.push(verify.FailureId.invariant("offer", verify.FailureKind.Custom("at-most-one")))
+        }
+        // The remembered interior only survives while the pointer is in it.
+        if s.origin != 0u32 && s.zone != 0u8 {
+            broken.push(verify.FailureId.invariant("origin", verify.FailureKind.Custom("interior-only")))
+        }
+        // An offer never carries a remembered origin (the sample clears it).
+        if offer_active && s.origin != 0u32 {
+            broken.push(verify.FailureId.invariant("origin", verify.FailureKind.Custom("cleared-by-offer")))
+        }
+        // After a full leave the border cannot re-offer without an interior
+        // visit or a focus event.
+        if s.left_full && s.zone == 1u8 && offer_active {
+            broken.push(verify.FailureId.invariant("hysteresis", verify.FailureKind.Custom("needs-inside-or-focus")))
+        }
+        // A drag only starts from an active offer.
+        if s.captured && !s.drag_from_offer {
+            broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("from-offer")))
+        }
+        if s.captured && s.button == 0u8 {
+            broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("button-held")))
+        }
+        if s.drag_from_offer && !s.captured {
+            broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("stale-flag")))
+        }
+    }
+}
+
+impl verify.Named<HoverModelAct> for HoverModel {
+    fn action_name(_m: Self, a: HoverModelAct) -> str {
+        match a {
+            HoverModelAct.Motion(z) => "motion(${z})",
+            HoverModelAct.Enter => "enter",
+            HoverModelAct.Leave => "leave",
+            HoverModelAct.Focus(w) => "focus(${w})",
+            HoverModelAct.Press(b) => "press(${b})",
+            HoverModelAct.Release(b) => "release(${b})",
+            HoverModelAct.ClearOffer => "clear_offer",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive proof
+// ---------------------------------------------------------------------------
+
+test "hover offer model: exhaustive safety over every reachable state" {
+    let sp = verify.spec<HoverModel, HoverModelState, HoverModelAct>(HoverModel {})
+    let space = sp.explore(.{ name: "hover_offer" })
+    // The walk is a proof only when it is non-trivial.
+    assert space.is_exhausted()
+    assert space.states_len() >= 100u64
+    // And the interesting corners are really reachable (non-vacuous
+    // invariants): an active offer, a full-leave poison, and a capture.
+    let saw_offer = false
+    let saw_left_full = false
+    let saw_capture = false
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if HoverOffer.is_active(s.offer) { saw_offer = true }
+        if s.left_full { saw_left_full = true }
+        if s.captured { saw_capture = true }
+        i += 1
+    }
+    assert saw_offer
+    assert saw_left_full
+    assert saw_capture
+}
