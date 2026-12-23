@@ -16,7 +16,7 @@ fn rtt_state() -> CoreState {
 }
 
 test "runtime defaults carry an empty status source and ipc server" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, DbusHost } {
         let s = rtt_state()
         let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
         assert rt.status_source.command.is_none()
@@ -28,7 +28,7 @@ test "runtime defaults carry an empty status source and ipc server" {
 }
 
 test "runtime with services keeps the status command" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, DbusHost } {
         let s = rtt_state()
         let src = StatusSource.for_command("i3status-rs")
         let srv = IpcServer.empty()
@@ -42,7 +42,7 @@ test "runtime with services keeps the status command" {
 }
 
 test "an expose event dirties the bar" {
-    provide { FakeBackendLive, std.sys.Host } {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
         let s = rtt_state()
         let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
         let fx = handle_event(mut rt, .Expose { win: 1u32 })
@@ -53,7 +53,7 @@ test "an expose event dirties the bar" {
 }
 
 test "a key press marks layout and bar dirty then clears layout" {
-    provide { FakeBackendLive, std.sys.Host } {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
         let s = rtt_state()
         let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
         let _ = handle_event(mut rt, .KeyPress { keysym: 0u32, mods: 0u16, code: 0u8 })
@@ -215,7 +215,7 @@ test "animation queue forget drops a destroyed window's transition" {
 }
 
 test "enqueue animations passes non-configure effects through" {
-    provide { FakeBackendLive, std.sys.Host } {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
         let s = rtt_state()
         let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
         let fx: Vec<Effect> = [.FocusWin(3u32), .RaiseWin(3u32)]
@@ -255,7 +255,7 @@ fn rtt_select(mut s: CoreState, win: u32) {
 }
 
 test "bar tag press arms a drag and release views the tag" {
-    provide { FakeBackendLive, std.sys.Host } {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
         let s = rtt_bar_state()
         let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
         // Second tag cell: 30 + 27 = 57 .. 84.
@@ -270,7 +270,7 @@ test "bar tag press arms a drag and release views the tag" {
 }
 
 test "dragging a tag cell moves the focused client" {
-    provide { FakeBackendLive, std.sys.Host } {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
         let s = rtt_bar_state()
         rtt_add_client(mut s, 7u32, tag_raw(tag_single(1)))
         rtt_select(mut s, 7u32)
@@ -296,7 +296,7 @@ test "dragging a tag cell moves the focused client" {
 }
 
 test "bar hover follows the pointer and clears off the bar" {
-    provide { FakeBackendLive, std.sys.Host } {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
         let s = rtt_bar_state()
         let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
         assert update_bar_hover(mut rt, 35i32, 5i32)
@@ -315,7 +315,7 @@ test "bar hover follows the pointer and clears off the bar" {
 }
 
 test "resize cursor tracks floating edges only" {
-    provide { FakeBackendLive, std.sys.Host } {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
         let s = rtt_state()
         let c = Client.new(9u32)
         c.mode.placement = .Floating
@@ -332,7 +332,7 @@ test "resize cursor tracks floating edges only" {
 }
 
 test "monitor hook tick stays silent until the topology changes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, DbusHost } {
         let s = rtt_state()
         s.config.hooks = [Hook {
             event: "monitor_connected",
@@ -359,7 +359,7 @@ test "monitor hook tick stays silent until the topology changes" {
 }
 
 test "grabbed root press over a bar routes to the bar" {
-    provide { FakeBackendLive, std.sys.Host } {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
         let s = rtt_bar_state()
         let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
         // Root-target events happen because grabs redirect child clicks to
@@ -370,6 +370,113 @@ test "grabbed root press over a bar routes to the bar" {
             .None => assert false,
         }
         assert rt.tag_drag.is_none()
+        Runtime.close(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D-Bus integration
+// ---------------------------------------------------------------------------
+
+fn rtt_tray_item(service: str) -> StatusNotifierItem {
+    let bytes: Vec<u8> = []
+    std.Vec.resize_u8(mut bytes, 64u64, 128u8)
+    let item = StatusNotifierItem.empty(service, "/StatusNotifierItem")
+    item.icon_pixmap = [(4i32, 4i32, bytes)]
+    item
+}
+
+test "tray changes update the runtime model" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_state()
+        let rt = Runtime.new_with_dbus(
+            move s, StatusSource.new(), IpcServer.empty(), DbusRuntime.empty(), "nested",
+        )
+        assert rt.tray_items.is_empty()
+        let changes = DbusChanges {
+            tray_added: [rtt_tray_item("org.kde.a")],
+            tray_removed: [],
+            bar_dirty: true,
+            shortcut_activations: [],
+        }
+        apply_dbus_changes(mut rt, changes)
+        assert rt.tray_items.len() == 1u64
+        assert rt.dirty_bar
+
+        rt.dirty_bar = false
+        let removal = DbusChanges {
+            tray_added: [], tray_removed: ["org.kde.a"], bar_dirty: true, shortcut_activations: [],
+        }
+        apply_dbus_changes(mut rt, removal)
+        assert rt.tray_items.is_empty()
+        assert rt.dirty_bar
+        Runtime.close(move rt)
+    }
+}
+
+test "portal activations dispatch through the shortcut table" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_state()
+        let rt = Runtime.new_with_dbus(
+            move s, StatusSource.new(), IpcServer.empty(), DbusRuntime.empty(), "x11",
+        )
+        rt.shortcut_table.insert("focus-next", named_action("focus_next"))
+        let activation = DbusChanges {
+            tray_added: [], tray_removed: [], bar_dirty: false,
+            shortcut_activations: [("focus-next".clone(), 7u64)],
+        }
+        apply_dbus_changes(mut rt, activation)
+        assert rt.dirty_bar
+
+        // Unknown ids do nothing.
+        rt.dirty_bar = false
+        let unknown = DbusChanges {
+            tray_added: [], tray_removed: [], bar_dirty: false,
+            shortcut_activations: [("nope".clone(), 8u64)],
+        }
+        apply_dbus_changes(mut rt, unknown)
+        assert !rt.dirty_bar
+        Runtime.close(move rt)
+    }
+}
+
+test "runtime carries the backend name into the ipc server" {
+    provide { std.sys.Host, DbusHost } {
+        let s = rtt_state()
+        let rt = Runtime.new_with_dbus(
+            move s, StatusSource.new(), IpcServer.empty(), DbusRuntime.empty(), "wayland",
+        )
+        assert rt.ipc_server.backend_name == "wayland"
+        Runtime.close(move rt)
+    }
+}
+
+test "a tray click records a pending activation" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_bar_state()
+        let rt = Runtime.new_with_dbus(
+            move s, StatusSource.new(), IpcServer.empty(), DbusRuntime.empty(), "x11",
+        )
+        rt.tray_items = [rtt_tray_item("org.kde.a")]
+        let slots = tray_slots_for(rt.tray_items.clone(), 800i32, 30i32)
+        assert slots.len() == 1u64
+        let _ = handle_button_press(
+            mut rt, ButtonTarget.Bar(10u32), 1u8, slots[0].start + 1i32, 5i32, 0u16,
+        )
+        assert rt.pending_tray.len() == 1u64
+        match rt.pending_tray[0].clone() {
+            .Activate(idx, _, _) => assert idx == 0u64,
+            _ => assert false,
+        }
+        // A right click records a context-menu request instead.
+        let _ = handle_button_press(
+            mut rt, ButtonTarget.Bar(10u32), 3u8, slots[0].start + 1i32, 5i32, 0u16,
+        )
+        assert rt.pending_tray.len() == 2u64
+        match rt.pending_tray[1].clone() {
+            .ContextMenu(_, _, _) => {},
+            _ => assert false,
+        }
         Runtime.close(move rt)
     }
 }

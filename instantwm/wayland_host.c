@@ -83,6 +83,8 @@
 
 #include <sys/mman.h>
 
+#include <linux/input.h>
+
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
@@ -218,6 +220,10 @@ enum {
 
 #define WM_EVENT_CAP 1024
 #define WM_MAX_BARS 16
+/* Font fallback caches: faces resolved per codepoint, and codepoints known
+ * to be covered by no installed font (both bounded, FIFO eviction). */
+#define WM_FALLBACK_FACES 16
+#define WM_NOMATCH_CPS 64
 
 /* ------------------------------------------------------------------------- */
 /* Structures                                                                 */
@@ -340,6 +346,12 @@ typedef struct WmwlOutputRes {
     struct wl_list link;
 } WmwlOutputRes;
 
+/* One lazily loaded fallback face covering a single codepoint. */
+typedef struct WmwlFallbackFace {
+    FT_Face face;
+    uint32_t cp;
+} WmwlFallbackFace;
+
 struct WmwlHost {
     int open;
     int nested;
@@ -405,6 +417,7 @@ struct WmwlHost {
     struct wl_seat *host_seat;
     struct wl_keyboard *host_keyboard;
     struct wl_pointer *host_pointer;
+    uint32_t host_seat_caps;
     struct wl_surface *host_surface;
     struct xdg_surface *host_xdg_surface;
     struct xdg_toplevel *host_toplevel;
@@ -431,6 +444,13 @@ struct WmwlHost {
     FT_Library ft;
     FT_Face ft_text;
     FT_Face ft_icon;
+    FcPattern *ft_text_pattern; /* matched pattern, anchor for fallback */
+    FcPattern *ft_icon_pattern;
+    /* Per-codepoint fallback faces (fontconfig charset match), bounded. */
+    WmwlFallbackFace fallbacks[WM_FALLBACK_FACES];
+    int fallback_count;
+    uint32_t nomatch_cps[WM_NOMATCH_CPS];
+    int nomatch_count;
 
     int dirty;
     uint32_t cursor_shape;
@@ -457,6 +477,19 @@ static uint32_t now_ms(void) {
 }
 
 static void mark_dirty(WmwlHost *h) { h->dirty = 1; }
+
+/* Opt-in trace of the parent input path (INSTANTWM_NESTED_DEBUG=1). */
+static int nested_debug_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("INSTANTWM_NESTED_DEBUG");
+        cached = (v != NULL && v[0] != 0 && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return cached;
+}
+#define NESTED_DEBUG(...) do { \
+    if (nested_debug_enabled()) fprintf(stderr, "instantwm[nested]: " __VA_ARGS__); \
+} while (0)
 
 static void push_event(WmwlHost *h, WmwlEvent ev) {
     uint32_t next = (h->ev_head + 1u) % WM_EVENT_CAP;
@@ -2625,6 +2658,7 @@ static void render(WmwlHost *h) {
 /* ------------------------------------------------------------------------- */
 
 static FT_Face font_face(WmwlHost *h, uint32_t role);
+static FT_Face face_for_cp(WmwlHost *h, uint32_t role, uint32_t cp);
 
 static uint32_t blend_argb(uint32_t dst, uint32_t src) {
     uint32_t sa = src >> 24;
@@ -2665,15 +2699,24 @@ static uint32_t utf8_next(const uint8_t *str, size_t len, size_t *i) {
     return '?';
 }
 
+/* Nerd Font icon ranges (same policy as x11_host.c and the Rust bar text
+ * code): private-use areas plus the few non-PUA power/gear glyphs. */
+static uint32_t role_for_cp(uint32_t cp) {
+    if ((cp >= 0xE000 && cp <= 0xF8FF) || (cp >= 0xF0000 && cp <= 0xFFFFD) ||
+        (cp >= 0x100000 && cp <= 0x10FFFD) || (cp >= 0x23FB && cp <= 0x23FE) || cp == 0x2B58) {
+        return 1;
+    }
+    return 0;
+}
+
 static void bar_draw_text(WmwlHost *h, WmwlBar *bar, uint32_t role, int32_t x, int32_t baseline,
                           const uint8_t *text, size_t len, uint32_t argb, int32_t clip_w) {
-    FT_Face face = font_face(h, role);
-    if (face == NULL) return;
     int32_t pen = x;
     size_t i = 0;
     while (i < len) {
         uint32_t cp = utf8_next(text, len, &i);
-        if (FT_Load_Char(face, cp, FT_LOAD_RENDER) != 0) continue;
+        FT_Face face = face_for_cp(h, role, cp);
+        if (face == NULL || FT_Load_Char(face, cp, FT_LOAD_RENDER) != 0) continue;
         FT_GlyphSlot g = face->glyph;
         int32_t gx = pen + g->bitmap_left;
         int32_t gy = baseline - g->bitmap_top;
@@ -2698,19 +2741,21 @@ static void bar_draw_text(WmwlHost *h, WmwlBar *bar, uint32_t role, int32_t x, i
 }
 
 static int32_t text_advance(WmwlHost *h, uint32_t role, const uint8_t *text, size_t len) {
-    FT_Face face = font_face(h, role);
-    if (face == NULL) return 0;
     int32_t pen = 0;
     size_t i = 0;
     while (i < len) {
         uint32_t cp = utf8_next(text, len, &i);
-        if (FT_Load_Char(face, cp, FT_LOAD_DEFAULT) != 0) continue;
+        FT_Face face = face_for_cp(h, role, cp);
+        if (face == NULL || FT_Load_Char(face, cp, FT_LOAD_DEFAULT) != 0) continue;
         pen += face->glyph->advance.x >> 6;
     }
     return pen;
 }
 
-static FT_Face load_face(WmwlHost *h, const char *family, int px) {
+/* Load one face for `family` (fontconfig resolves the name, so a missing
+ * family still yields some font). `out_pattern` receives an owned copy of the
+ * matched pattern; it anchors the per-codepoint fallback search. */
+static FT_Face load_face_pattern(WmwlHost *h, const char *family, int px, FcPattern **out_pattern) {
     if (h->ft == NULL) {
         if (FT_Init_FreeType(&h->ft) != 0) {
             h->ft = NULL;
@@ -2718,12 +2763,14 @@ static FT_Face load_face(WmwlHost *h, const char *family, int px) {
         }
     }
     FcPattern *pat = FcNameParse((const FcChar8 *)(family != NULL && family[0] ? family : "monospace"));
+    if (pat == NULL) return NULL;
     FcConfigSubstitute(NULL, pat, FcMatchPattern);
     FcDefaultSubstitute(pat);
     FcResult result;
     FcPattern *match = FcFontMatch(NULL, pat, &result);
     FcPatternDestroy(pat);
     if (match == NULL) return NULL;
+    if (out_pattern != NULL) *out_pattern = FcPatternDuplicate(match);
     FcChar8 *file = NULL;
     int index = 0;
     if (FcPatternGetString(match, FC_FILE, 0, &file) != FcResultMatch) {
@@ -2739,13 +2786,132 @@ static FT_Face load_face(WmwlHost *h, const char *family, int px) {
     return face;
 }
 
+static FT_Face load_face(WmwlHost *h, const char *family, int px) {
+    return load_face_pattern(h, family, px, NULL);
+}
+
 static FT_Face font_face(WmwlHost *h, uint32_t role) {
     if (role == 1u) {
-        if (h->ft_icon == NULL) h->ft_icon = load_face(h, "monospace", 14);
+        if (h->ft_icon == NULL) {
+            h->ft_icon = load_face_pattern(h, "monospace", 14, &h->ft_icon_pattern);
+        }
         return h->ft_icon;
     }
-    if (h->ft_text == NULL) h->ft_text = load_face(h, "monospace", 12);
+    if (h->ft_text == NULL) {
+        h->ft_text = load_face_pattern(h, "monospace", 12, &h->ft_text_pattern);
+    }
     return h->ft_text;
+}
+
+/* Does `face` have a real glyph (not .notdef) for `cp`? */
+static int face_covers(FT_Face face, uint32_t cp) {
+    return face != NULL && FT_Get_Char_Index(face, cp) != 0;
+}
+
+static FcPattern *font_pattern(WmwlHost *h, uint32_t role) {
+    return role == 1u ? h->ft_icon_pattern : h->ft_text_pattern;
+}
+
+/* Drop every cached fallback face (font set changed or host closing). */
+static void fallbacks_clear(WmwlHost *h) {
+    for (int i = 0; i < h->fallback_count; i++) {
+        if (h->fallbacks[i].face != NULL) FT_Done_Face(h->fallbacks[i].face);
+        h->fallbacks[i].face = NULL;
+        h->fallbacks[i].cp = 0;
+    }
+    h->fallback_count = 0;
+    h->nomatch_count = 0;
+}
+
+static int nomatch_contains(WmwlHost *h, uint32_t cp) {
+    for (int i = 0; i < h->nomatch_count; i++) {
+        if (h->nomatch_cps[i] == cp) return 1;
+    }
+    return 0;
+}
+
+static void nomatch_add(WmwlHost *h, uint32_t cp) {
+    if (h->nomatch_count >= WM_NOMATCH_CPS) {
+        memmove(h->nomatch_cps, h->nomatch_cps + 1, sizeof(uint32_t) * (WM_NOMATCH_CPS - 1));
+        h->nomatch_count = WM_NOMATCH_CPS - 1;
+    }
+    h->nomatch_cps[h->nomatch_count++] = cp;
+}
+
+/* Find (or load) a font covering `cp`, anchored on the `role` base pattern.
+ * Cached per codepoint; misses are cached too so a bar full of unrenderable
+ * text does not re-run fontconfig matching every frame. */
+static FT_Face fallback_face(WmwlHost *h, uint32_t cp, uint32_t role) {
+    for (int i = 0; i < h->fallback_count; i++) {
+        if (h->fallbacks[i].cp == cp) return h->fallbacks[i].face;
+    }
+    if (nomatch_contains(h, cp)) return NULL;
+    FcPattern *anchor = font_pattern(h, role);
+    if (anchor == NULL || h->ft == NULL) return NULL;
+    FT_Face found = NULL;
+    FcPattern *pat = FcPatternDuplicate(anchor);
+    FcCharSet *charset = FcCharSetCreate();
+    if (pat != NULL && charset != NULL) {
+        FcCharSetAddChar(charset, cp);
+        FcPatternAddCharSet(pat, FC_CHARSET, charset);
+        FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+        FcConfigSubstitute(NULL, pat, FcMatchPattern);
+        FcDefaultSubstitute(pat);
+        FcResult result;
+        FcPattern *match = FcFontMatch(NULL, pat, &result);
+        if (match != NULL) {
+            FcChar8 *file = NULL;
+            int index = 0;
+            if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch) {
+                FcPatternGetInteger(match, FC_INDEX, 0, &index);
+                FT_Face f = NULL;
+                if (FT_New_Face(h->ft, (const char *)file, index, &f) == 0) {
+                    FT_Face base = font_face(h, role);
+                    int px = base != NULL && base->size != NULL ? (int)base->size->metrics.y_ppem : 12;
+                    FT_Set_Pixel_Sizes(f, 0, (FT_UInt)(px > 0 ? px : 12));
+                    if (face_covers(f, cp)) found = f; else FT_Done_Face(f);
+                }
+            }
+            FcPatternDestroy(match);
+        }
+    }
+    if (charset != NULL) FcCharSetDestroy(charset);
+    if (pat != NULL) FcPatternDestroy(pat);
+    if (found == NULL) {
+        nomatch_add(h, cp);
+        return NULL;
+    }
+    if (h->fallback_count >= WM_FALLBACK_FACES) {
+        /* Bounded: evict the oldest cached face. */
+        FT_Done_Face(h->fallbacks[0].face);
+        memmove(h->fallbacks, h->fallbacks + 1, sizeof(WmwlFallbackFace) * (WM_FALLBACK_FACES - 1));
+        h->fallback_count = WM_FALLBACK_FACES - 1;
+    }
+    h->fallbacks[h->fallback_count].cp = cp;
+    h->fallbacks[h->fallback_count].face = found;
+    h->fallback_count++;
+    return found;
+}
+
+/* The face that should draw `cp`: the codepoint's natural role first (PUA
+ * codepoints are icons even when the paint list says .Text), the requested
+ * role next, then a fontconfig charset fallback. Falls back to the base face
+ * so missing glyphs still paint as .notdef like before. */
+static FT_Face face_for_cp(WmwlHost *h, uint32_t role, uint32_t cp) {
+    uint32_t primary = role_for_cp(cp);
+    if (role == 1u && primary == 0u) primary = 1u;
+    uint32_t order[2];
+    order[0] = primary;
+    order[1] = primary == 1u ? 0u : 1u;
+    for (int i = 0; i < 2; i++) {
+        FT_Face f = font_face(h, order[i]);
+        if (face_covers(f, cp)) return f;
+    }
+    for (int i = 0; i < 2; i++) {
+        FT_Face f = fallback_face(h, cp, order[i]);
+        if (f != NULL) return f;
+    }
+    return font_face(h, order[0]);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2769,6 +2935,9 @@ static void host_pump_once(WmwlHost *h, int timeout_ms) {
     }
 }
 
+/* Defined with the parent input listeners below; installed at bind time. */
+static const struct wl_seat_listener host_seat_listener;
+
 static void host_registry_global(void *data, struct wl_registry *reg, uint32_t name,
                                  const char *iface, uint32_t version) {
     WmwlHost *h = data;
@@ -2780,6 +2949,11 @@ static void host_registry_global(void *data, struct wl_registry *reg, uint32_t n
         h->host_shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
     } else if (strcmp(iface, wl_seat_interface.name) == 0) {
         h->host_seat = wl_registry_bind(reg, name, &wl_seat_interface, version < 5 ? version : 5);
+        /* The parent sends wl_seat.capabilities right after the bind. Install
+         * the listener NOW: an event dispatched without an implementation is
+         * dropped by libwayland and never replayed, which would leave the
+         * nested session with no pointer and no keyboard at all. */
+        wl_seat_add_listener(h->host_seat, &host_seat_listener, h);
     }
 }
 
@@ -2857,6 +3031,7 @@ static void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
         ev.mods = mods;
         ev.code = evdev;
         ev.serial = wl_display_next_serial(h->display);
+        NESTED_DEBUG("key press code=%u keysym=0x%x mods=0x%x\n", evdev, ev.keysym, mods);
         push_event(h, ev);
     } else {
         WmwlEvent ev = event_new(WM_EVENT_KEY_RELEASE, 0);
@@ -2870,6 +3045,7 @@ static void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
 static void host_pointer_motion(WmwlHost *h, double x, double y) {
     h->pointer_x = x;
     h->pointer_y = y;
+    NESTED_DEBUG("motion %.1f,%.1f\n", x, y);
     WmwlEvent ev = event_new(WM_EVENT_MOTION, 0);
     ev.x = (int32_t)x;
     ev.y = (int32_t)y;
@@ -2894,15 +3070,37 @@ static void host_pointer_motion(WmwlHost *h, double x, double y) {
     pointer_focus_update(h, 1);
 }
 
+/* Linux evdev button code -> X11 button detail, the numbering the WM core
+ * matches bindings against (1 left, 2 middle, 3 right, 8/9 side, wheel 4/5).
+ * libinput and wl_pointer both report evdev codes (BTN_LEFT = 0x110). */
+static uint32_t x11_button_of(uint32_t evdev) {
+    switch (evdev) {
+    case BTN_LEFT: return 1u;
+    case BTN_MIDDLE: return 2u;
+    case BTN_RIGHT: return 3u;
+    case BTN_SIDE: return 8u;
+    case BTN_EXTRA: return 9u;
+    default: {
+        if (evdev >= BTN_MOUSE && evdev < BTN_JOYSTICK) {
+            uint32_t n = evdev - BTN_MOUSE + 1u;
+            return n > 255u ? 255u : n;
+        }
+        return evdev > 255u ? 255u : evdev;
+    }
+    }
+}
+
 static void host_pointer_button(WmwlHost *h, uint32_t button, int pressed) {
     uint32_t win = window_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
     WmwlEvent ev = event_new(pressed ? WM_EVENT_BUTTON_PRESS : WM_EVENT_BUTTON_RELEASE, win);
     ev.x = (int32_t)h->pointer_x;
     ev.y = (int32_t)h->pointer_y;
-    ev.button = button;
+    ev.button = x11_button_of(button);
     ev.mods = x11_mods_of(h->xkb_state);
     ev.serial = wl_display_next_serial(h->display);
     h->last_pointer_serial = (uint32_t)ev.serial;
+    NESTED_DEBUG("button %u -> %u %s at %d,%d win=%u\n", button, ev.button,
+                 pressed ? "press" : "release", ev.x, ev.y, win);
     push_event(h, ev);
     pointer_button_send(h, button, pressed);
 }
@@ -3025,6 +3223,9 @@ static const struct wl_pointer_listener host_pointer_listener = {
 
 static void host_seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
     WmwlHost *h = data;
+    h->host_seat_caps = caps;
+    NESTED_DEBUG("seat capabilities 0x%x (keyboard=%d pointer=%d)\n", caps,
+                 (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0, (caps & WL_SEAT_CAPABILITY_POINTER) != 0);
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && h->host_keyboard == NULL) {
         h->host_keyboard = wl_seat_get_keyboard(seat);
         wl_keyboard_add_listener(h->host_keyboard, &host_keyboard_listener, h);
@@ -3134,7 +3335,6 @@ static int host_connect(WmwlHost *h) {
     wl_display_roundtrip(h->host_display);
     wl_display_roundtrip(h->host_display);
     if (h->host_compositor == NULL || h->host_xdg_wm_base == NULL || h->host_shm == NULL) return 0;
-    if (h->host_seat != NULL) wl_seat_add_listener(h->host_seat, &host_seat_listener, h);
 
     xdg_wm_base_add_listener(h->host_xdg_wm_base, &host_xdg_wm_base_listener, h);
     h->host_surface = wl_compositor_create_surface(h->host_compositor);
@@ -3374,6 +3574,9 @@ void wmwl_close(uint64_t handle) {
     }
     h->bar_count = 0;
 
+    fallbacks_clear(h);
+    if (h->ft_text_pattern != NULL) { FcPatternDestroy(h->ft_text_pattern); h->ft_text_pattern = NULL; }
+    if (h->ft_icon_pattern != NULL) { FcPatternDestroy(h->ft_icon_pattern); h->ft_icon_pattern = NULL; }
     if (h->ft_text != NULL) FT_Done_Face(h->ft_text);
     if (h->ft_icon != NULL) FT_Done_Face(h->ft_icon);
     if (h->ft != NULL) FT_Done_FreeType(h->ft);
@@ -3753,16 +3956,27 @@ int32_t wmwl_fonts_load(uint64_t handle, const uint8_t *text_family, size_t text
     char tbuf[128], ibuf[128];
     const char *tfam = cstr_arg(text_family, text_family_len, tbuf, sizeof tbuf);
     const char *ifam = cstr_arg(icon_family, icon_family_len, ibuf, sizeof ibuf);
-    FT_Face nt = load_face(h, tfam != NULL ? tfam : "monospace", (text_size_x10 / 10) > 0 ? text_size_x10 / 10 : 12);
-    FT_Face ni = load_face(h, ifam != NULL ? ifam : "monospace", (icon_size_x10 / 10) > 0 ? icon_size_x10 / 10 : 14);
+    FcPattern *tp = NULL, *ip = NULL;
+    FT_Face nt = load_face_pattern(h, tfam != NULL ? tfam : "monospace", (text_size_x10 / 10) > 0 ? text_size_x10 / 10 : 12, &tp);
+    FT_Face ni = load_face_pattern(h, ifam != NULL ? ifam : "monospace", (icon_size_x10 / 10) > 0 ? icon_size_x10 / 10 : 14, &ip);
     if (nt != NULL) {
         if (h->ft_text != NULL) FT_Done_Face(h->ft_text);
         h->ft_text = nt;
+        if (h->ft_text_pattern != NULL) FcPatternDestroy(h->ft_text_pattern);
+        h->ft_text_pattern = tp;
+        tp = NULL;
     }
     if (ni != NULL) {
         if (h->ft_icon != NULL) FT_Done_Face(h->ft_icon);
         h->ft_icon = ni;
+        if (h->ft_icon_pattern != NULL) FcPatternDestroy(h->ft_icon_pattern);
+        h->ft_icon_pattern = ip;
+        ip = NULL;
     }
+    if (tp != NULL) FcPatternDestroy(tp);
+    if (ip != NULL) FcPatternDestroy(ip);
+    /* Cached per-codepoint faces belong to the previous font set. */
+    fallbacks_clear(h);
     return (h->ft_text != NULL) ? 1 : 0;
 }
 
@@ -3801,6 +4015,55 @@ int32_t wmwl_test_inject_pointer(uint64_t handle, int32_t x, int32_t y, uint32_t
     host_pointer_motion(h, (double)x, (double)y);
     if (button != 0) host_pointer_button(h, button, pressed != 0);
     return 1;
+}
+
+/* Capabilities the parent seat announced (WL_SEAT_CAPABILITY_* bits), or 0
+ * when no seat/capabilities were ever dispatched. */
+uint32_t wmwl_test_seat_caps(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    return h->host_seat_caps;
+}
+
+/* Glyph index the draw path would use for `cp` (0 = .notdef box / no face).
+ * Exercises codepoint-based face selection and fontconfig fallback without
+ * needing the GL capture path. */
+uint32_t wmwl_test_glyph_index(uint64_t handle, uint32_t role, uint32_t cp) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    FT_Face f = face_for_cp(h, role, cp);
+    return f != NULL ? FT_Get_Char_Index(f, cp) : 0;
+}
+
+/* Whether fontconfig knows any installed scalable font covering `cp`.
+ * Independent of this host's font loading, so tests can skip cleanly on
+ * machines without e.g. a Nerd Font. */
+int32_t wmwl_test_font_available(uint32_t cp) {
+    FcPattern *pat = FcPatternCreate();
+    FcCharSet *charset = FcCharSetCreate();
+    if (pat == NULL || charset == NULL) {
+        if (pat != NULL) FcPatternDestroy(pat);
+        if (charset != NULL) FcCharSetDestroy(charset);
+        return 0;
+    }
+    FcCharSetAddChar(charset, cp);
+    FcPatternAddCharSet(pat, FC_CHARSET, charset);
+    FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+    FcConfigSubstitute(NULL, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult result;
+    FcPattern *match = FcFontMatch(NULL, pat, &result);
+    int ok = 0;
+    if (match != NULL) {
+        FcCharSet *got = NULL;
+        if (FcPatternGetCharSet(match, FC_CHARSET, 0, &got) == FcResultMatch) {
+            ok = FcCharSetHasChar(got, cp) ? 1 : 0;
+        }
+        FcPatternDestroy(match);
+    }
+    FcPatternDestroy(pat);
+    FcCharSetDestroy(charset);
+    return ok;
 }
 
 /* Composite the scene into an offscreen RGBA framebuffer and copy it to `out`
@@ -4929,23 +5192,6 @@ static int drm_render(WmDrm *d) {
 
 /* --- libinput dispatch --------------------------------------------------- */
 
-static uint32_t drm_x11_button(uint32_t evdev) {
-    switch (evdev) {
-    case BTN_LEFT: return 1u;
-    case BTN_MIDDLE: return 2u;
-    case BTN_RIGHT: return 3u;
-    case BTN_SIDE: return 8u;
-    case BTN_EXTRA: return 9u;
-    default: {
-        if (evdev >= BTN_MOUSE && evdev < BTN_JOYSTICK) {
-            uint32_t n = evdev - BTN_MOUSE + 1u;
-            return n > 255u ? 255u : n;
-        }
-        return evdev > 255u ? 255u : evdev;
-    }
-    }
-}
-
 static void drm_pointer_move(WmDrm *d, double x, double y) {
     WmwlHost *h = &g_host;
     double max_x = d->width > 0 ? (double)d->width - 1.0 : 0.0;
@@ -4964,7 +5210,7 @@ static void drm_pointer_button(WmDrm *d, uint32_t evdev_button, int pressed) {
     WmwlEvent ev = event_new(pressed ? WM_EVENT_BUTTON_PRESS : WM_EVENT_BUTTON_RELEASE, win);
     ev.x = (int32_t)h->pointer_x;
     ev.y = (int32_t)h->pointer_y;
-    ev.button = drm_x11_button(evdev_button);
+    ev.button = x11_button_of(evdev_button);
     ev.mods = x11_mods_of(h->xkb_state);
     ev.serial = wl_display_next_serial(h->display);
     h->last_pointer_serial = (uint32_t)ev.serial;

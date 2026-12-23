@@ -1,0 +1,301 @@
+namespace instantwm
+
+// Tests for dbus_runtime.blood: tray id bookkeeping, the portal session
+// mapping and the host-name helper are pure. The last test needs the real
+// libdbus shim, so it starts a private dbus-daemon, serves a fake
+// StatusNotifierWatcher plus one item in-process and runs only natively
+// (`blood test --release --engine native`).
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+test "dbus runtime tracks tray ids in discovery order" {
+    let (ids, added) = tray_ids_add([], "org.kde.a/StatusNotifierItem")
+    assert added
+    assert ids == ["org.kde.a/StatusNotifierItem"]
+    let (ids2, added2) = tray_ids_add(ids.clone(), "org.kde.b/StatusNotifierItem")
+    assert added2
+    assert ids2.len() == 2u64
+    // Re-registering a known id changes nothing.
+    let (ids3, added3) = tray_ids_add(ids2.clone(), "org.kde.a/StatusNotifierItem")
+    assert !added3
+    assert ids3 == ids2
+    // Removing one keeps the rest, and an unknown id is a no-op.
+    let (ids4, known) = tray_ids_remove(ids3.clone(), "org.kde.a/StatusNotifierItem")
+    assert known
+    assert ids4 == ["org.kde.b/StatusNotifierItem"]
+    let (ids5, known5) = tray_ids_remove(ids4, "org.kde.zzz")
+    assert !known5
+    assert ids5.len() == 1u64
+}
+
+test "dbus runtime changes start empty" {
+    let none = DbusChanges.none()
+    assert DbusChanges.is_empty(none.clone())
+    assert none.tray_added.is_empty()
+    let dirty = DbusChanges { tray_added: [], tray_removed: [], bar_dirty: true, shortcut_activations: [] }
+    assert !DbusChanges.is_empty(dirty)
+}
+
+test "dbus host name derives from the unique bus name" {
+    assert sni_host_name_from_unique(":1.42") == "org.kde.StatusNotifierHost-142"
+    assert sni_host_name_from_unique(":2.7") == "org.kde.StatusNotifierHost-27"
+    assert sni_host_name_from_unique("") == "org.kde.StatusNotifierHost-0"
+}
+
+// ---------------------------------------------------------------------------
+// Portal session mapping
+// ---------------------------------------------------------------------------
+
+test "dbus portal follows create then bind" {
+    let d = DbusRuntime.empty()
+    assert d.portal == PortalState.Closed
+    let intents = portal_apply(mut d, .CreateRequested("tok"))
+    assert intents == [PortalIntent.CreateSession("tok")]
+    assert d.portal == PortalState.Creating("tok")
+    let intents2 = portal_apply(mut d, .SessionCreated("tok", "/session/a"))
+    assert intents2 == [PortalIntent.BindShortcuts("/session/a")]
+    assert d.portal == PortalState.Bound("/session/a", [])
+    let granted: Vec<PortalShortcut> = [PortalShortcut.new("zoom", "Zoom", "Super+z")]
+    let _ = portal_apply(mut d, .ShortcutsBound("/session/a", granted))
+    match d.portal {
+        .Bound(handle, shortcuts) => {
+            assert handle == "/session/a"
+            assert shortcuts.len() == 1u64
+        }
+        _ => assert false,
+    }
+}
+
+test "dbus portal activations become shortcut ids with timestamps" {
+    let d = DbusRuntime.empty()
+    d.portal = .Bound("/session/a", [])
+    let intents = portal_apply(mut d, .Activated("/session/a", "zoom", 42u64))
+    assert intents == [PortalIntent.Activate("zoom", 42u64)]
+    assert d.pending_activations == [("zoom", 42u64)]
+    // Another session's activation is ignored.
+    let intents2 = portal_apply(mut d, .Activated("/session/b", "zoom", 43u64))
+    assert intents2.is_empty()
+    assert d.pending_activations.len() == 1u64
+    // Deactivations do not become activations.
+    let _ = portal_apply(mut d, .Deactivated("/session/a", "zoom", 44u64))
+    assert d.pending_activations.len() == 1u64
+}
+
+test "dbus portal config change asks for a rebind" {
+    let d = DbusRuntime.empty()
+    d.portal = .Bound("/session/a", [])
+    let intents = portal_apply(mut d, .ConfigChanged)
+    assert intents == [PortalIntent.Rebind("/session/a"), PortalIntent.ListShortcuts("/session/a")]
+    assert d.portal == PortalState.Bound("/session/a", [])
+}
+
+test "dbus portal session close returns to closed" {
+    let d = DbusRuntime.empty()
+    d.portal = .Bound("/session/a", [])
+    let _ = portal_apply(mut d, .SessionClosed("/session/a"))
+    assert d.portal == PortalState.Closed
+}
+
+// ---------------------------------------------------------------------------
+// Shortcut table
+// ---------------------------------------------------------------------------
+
+test "dbus shortcut table maps every offered id to an action" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    let table = shortcut_table_from_config(cfg.clone())
+    assert !table.is_empty()
+    let offered = portal_shortcuts_from_config(cfg)
+    assert !offered.is_empty()
+    for sc in offered.view_of() {
+        match table.lookup(sc.id.clone()) {
+            .Some(action) => assert KeyAction.describe(action) == sc.description,
+            .None => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native discovery over a private bus
+// ---------------------------------------------------------------------------
+
+fn drt_bus_daemon_pid(conn: u64) -> u64 needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str("org.freedesktop.DBus")]
+    let values = call_method_values(
+        conn, DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "GetConnectionUnixProcessID",
+        args, 2000i32, 2u64,
+    )
+    match values.get_cloned(0u64) {
+        .Some(.U32(pid)) => pid.to_u64(),
+        _ => 0u64,
+    }
+}
+
+fn drt_append_text(it: u64, key: str, value: str) needs { DbusHost } {
+    let entry = DbusHost.append_container(it, DBUS_TYPE_DICT_ENTRY, "")
+    let _ = DbusHost.append_basic(entry, DBUS_TYPE_STRING, key, 0i64)
+    let variant = DbusHost.append_container(entry, DBUS_TYPE_VARIANT, "s")
+    let _ = DbusHost.append_basic(variant, DBUS_TYPE_STRING, value, 0i64)
+    let _ = DbusHost.append_close(entry, variant)
+    let _ = DbusHost.append_close(it, entry)
+}
+
+fn drt_append_pixmap(it: u64, w: i32, h: i32) needs { DbusHost } {
+    let entry = DbusHost.append_container(it, DBUS_TYPE_DICT_ENTRY, "")
+    let _ = DbusHost.append_basic(entry, DBUS_TYPE_STRING, "IconPixmap", 0i64)
+    let variant = DbusHost.append_container(entry, DBUS_TYPE_VARIANT, "a(iiay)")
+    let arr = DbusHost.append_container(variant, DBUS_TYPE_ARRAY, "(iiay)")
+    let st = DbusHost.append_container(arr, DBUS_TYPE_STRUCT, "")
+    let _ = DbusHost.append_basic(st, DBUS_TYPE_INT32, "", w.to_i64())
+    let _ = DbusHost.append_basic(st, DBUS_TYPE_INT32, "", h.to_i64())
+    let bytes: Vec<u8> = []
+    std.Vec.resize_u8(mut bytes, w.to_u64() * h.to_u64() * 4u64, 200u8)
+    let _ = DbusHost.append_bytes(st, bytes.view_of())
+    let _ = DbusHost.append_close(arr, st)
+    let _ = DbusHost.append_close(variant, arr)
+    let _ = DbusHost.append_close(entry, variant)
+    let _ = DbusHost.append_close(it, entry)
+}
+
+/// Answer the queued calls of the fake watcher: Properties.Get (watcher item
+/// list), Properties.GetAll (item properties) and RegisterStatusNotifierHost.
+fn drt_serve(conn: u64) needs { DbusHost } {
+    let _ = DbusHost.dispatch(conn, 0i32)
+    let rounds: u64 = 0
+    while rounds < 64u64 {
+        let msg = DbusHost.next_call(conn)
+        if msg == 0u64 { break }
+        if DbusHost.message_type(msg) == DBUS_MESSAGE_METHOD_CALL {
+            let iface = message_text_field(msg, DBUS_FIELD_INTERFACE)
+            let member = message_text_field(msg, DBUS_FIELD_MEMBER)
+            if iface == PROPERTIES_IFACE && member == "GetAll" {
+                let reply = DbusHost.new_method_return(msg)
+                if reply != 0u64 {
+                    let root = DbusHost.append_new(reply)
+                    let dict = DbusHost.append_container(root, DBUS_TYPE_ARRAY, "{sv}")
+                    drt_append_text(dict, "Id", "test-item")
+                    drt_append_text(dict, "Title", "Tray test")
+                    drt_append_text(dict, "Status", "Active")
+                    drt_append_text(dict, "Menu", "/Menu")
+                    drt_append_pixmap(dict, 2i32, 2i32)
+                    let _ = DbusHost.append_close(root, dict)
+                    DbusHost.iter_free(root)
+                    let _ = DbusHost.send_no_reply(conn, reply)
+                }
+            } else if iface == PROPERTIES_IFACE && member == "Get" {
+                // RegisteredStatusNotifierItems: an empty `as` inside a variant.
+                let reply = DbusHost.new_method_return(msg)
+                if reply != 0u64 {
+                    let root = DbusHost.append_new(reply)
+                    let variant = DbusHost.append_container(root, DBUS_TYPE_VARIANT, "as")
+                    let arr = DbusHost.append_container(variant, DBUS_TYPE_ARRAY, "s")
+                    let _ = DbusHost.append_close(variant, arr)
+                    let _ = DbusHost.append_close(root, variant)
+                    DbusHost.iter_free(root)
+                    let _ = DbusHost.send_no_reply(conn, reply)
+                }
+            } else if member == "RegisterStatusNotifierHost" {
+                let reply = DbusHost.new_method_return(msg)
+                if reply != 0u64 { let _ = DbusHost.send_no_reply(conn, reply) }
+            }
+        }
+        DbusHost.message_unref(msg)
+        rounds += 1u64
+    }
+}
+
+test "dbus runtime discovers a tray item on a private bus" {
+    provide { DbusHost, std.sys.Host } {
+        let cmd = std.sys.command("dbus-daemon")
+        std.sys.arg(mut cmd, "--session")
+        std.sys.arg(mut cmd, "--print-address")
+        std.sys.arg(mut cmd, "--fork")
+        std.sys.arg(mut cmd, "--nopidfile")
+        let out = try { std.sys.Process.run(cmd)? } catch {
+            std.sys.IoError { .. } => return,
+            std.sys.Nonzero { .. } => return,
+        }
+        let address = trim_bus_address(out.stdout.clone())
+        if address.is_empty() { return }
+
+        let watcher = DbusHost.open_at(address)
+        if watcher == 0u64 { return }
+        let daemon_pid = drt_bus_daemon_pid(watcher)
+        defer {
+            if daemon_pid > 0u64 {
+                let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+            }
+        }
+
+        let owned = name_owned(DbusHost.request_name(watcher, WATCHER_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE))
+        if !owned {
+            DbusHost.close(watcher)
+            return
+        }
+        if DbusHost.register_object(watcher, "/StatusNotifierWatcher", watcher, DbusHost.method_hook()) != 1 {
+            DbusHost.close(watcher)
+            return
+        }
+        if DbusHost.register_object(watcher, "/StatusNotifierItem", watcher, DbusHost.method_hook()) != 1 {
+            let _ = DbusHost.unregister_object(watcher, "/StatusNotifierWatcher")
+            DbusHost.close(watcher)
+            return
+        }
+
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let client = DbusHost.open_at(address)
+        if client == 0u64 {
+            let _ = DbusHost.unregister_object(watcher, "/StatusNotifierItem")
+            let _ = DbusHost.unregister_object(watcher, "/StatusNotifierWatcher")
+            DbusHost.close(watcher)
+            return
+        }
+        let d = DbusRuntime.for_connections(cfg, client, 0u64)
+
+        // A watcher announces one item.
+        let id = "org.kde.StatusNotifierWatcher/StatusNotifierItem"
+        let signal = build_signal(WATCHER_PATH, WATCHER_IFACE, "StatusNotifierItemRegistered", [.Str(id.clone())])
+        if signal != 0u64 { let _ = DbusHost.send_no_reply(watcher, signal) }
+
+        let found = false
+        let rounds: u64 = 0
+        while rounds < 200u64 && !found {
+            drt_serve(watcher)
+            let changes = dbus_poll(mut d)
+            if !changes.tray_added.is_empty() {
+                found = true
+                assert changes.tray_added[0].service == WATCHER_SERVICE
+                assert changes.tray_added[0].id == "test-item"
+                assert changes.tray_added[0].icon_pixmap.len() == 1u64
+                assert changes.bar_dirty
+            }
+            rounds += 1u64
+        }
+        assert found
+
+        // Unregistering removes it again.
+        let unsignal = build_signal(WATCHER_PATH, WATCHER_IFACE, "StatusNotifierItemUnregistered", [.Str(id)])
+        if unsignal != 0u64 { let _ = DbusHost.send_no_reply(watcher, unsignal) }
+        let removed = false
+        let rounds2: u64 = 0
+        while rounds2 < 200u64 && !removed {
+            drt_serve(watcher)
+            let changes = dbus_poll(mut d)
+            if !changes.tray_removed.is_empty() {
+                removed = true
+                assert changes.tray_removed[0] == WATCHER_SERVICE
+            }
+            rounds2 += 1u64
+        }
+        assert removed
+
+        // Close both connections: every owned message and iterator is freed.
+        DbusRuntime.close(move d)
+        let _ = DbusHost.unregister_object(watcher, "/StatusNotifierItem")
+        let _ = DbusHost.unregister_object(watcher, "/StatusNotifierWatcher")
+        DbusHost.close(watcher)
+        assert DbusHost.live_messages() == 0u32
+        assert DbusHost.live_iters() == 0u32
+    }
+}

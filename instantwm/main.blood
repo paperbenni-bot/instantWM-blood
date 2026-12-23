@@ -34,9 +34,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let x_display = std.sys.Env.var("DISPLAY")
     let backend = resolve_backend(cli.backend.clone(), wayland, x_display)
     match backend {
-        "x11" => provide { XcbHost } { x11_session() },
-        "nested" => provide { WlHost } { wayland_session() },
-        "drm" => provide { WlHost } { drm_session() },
+        "x11" => provide { XcbHost, DbusHost } { x11_session() },
+        "nested" => provide { WlHost, DbusHost } { wayland_session() },
+        "drm" => provide { WlHost, DbusHost } { drm_session() },
         _ => {
             let _ = std.sys.Stdio.eprintln("instantwm: unknown backend '${backend}'\n")
             1
@@ -50,7 +50,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 
 /// Open the X connection, run the WM, and always close it again. XcbHost is
 /// provided by the `main` root around this call.
-fn x11_session() -> u8 needs { XcbHost, std.sys.Host } {
+fn x11_session() -> u8 needs { XcbHost, std.sys.Host, DbusHost } {
     let display = std.sys.Env.var("DISPLAY")
     let handle: u64 = match display {
         .Some(d) => XcbHost.open(d),
@@ -71,7 +71,7 @@ fn x11_session() -> u8 needs { XcbHost, std.sys.Host } {
 ///
 /// The host connects to the parent through $WAYLAND_DISPLAY itself and picks
 /// its own socket name, so the open argument stays empty.
-fn wayland_session() -> u8 needs { WlHost, std.sys.Host } {
+fn wayland_session() -> u8 needs { WlHost, std.sys.Host, DbusHost } {
     let handle = WlHost.open(b"")
     if handle == 0u64 {
         let _ = std.sys.Stdio.eprintln("instantwm: cannot open the Wayland display\n")
@@ -112,7 +112,7 @@ fn load_effective_config() -> EffectiveConfig needs { std.sys.Host } {
 
 /// The X11 session proper: root subscriptions, config, monitor model, event
 /// loop. `handle` is an open XcbHost connection owned by the caller.
-fn run_x11(handle: u64) -> u8 needs { XcbHost, std.sys.Host } {
+fn run_x11(handle: u64) -> u8 needs { XcbHost, std.sys.Host, DbusHost } {
     let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
     if XcbHost.screen(handle, mut scr) != 1 { return 1 }
 
@@ -136,15 +136,15 @@ fn run_x11(handle: u64) -> u8 needs { XcbHost, std.sys.Host } {
         (cfg.fonts.icon_size * 10.0).to_i32(),
     )
 
-    provide { X11TextMetrics, X11Backend(handle) } {
-        run_session(move cfg)
+    provide { X11TextMetrics, X11Backend(handle), DbusHost } {
+        run_session(move cfg, "x11")
     }
 }
 
 /// The Wayland nested session: the host owns the compositor and bar overlays.
 /// The standalone DRM/KMS session (TTY): opens the seat, applies input
 /// config and runs the shared loop on WaylandDrmBackend.
-fn drm_session() -> u8 needs { WlHost, std.sys.Host } {
+fn drm_session() -> u8 needs { WlHost, std.sys.Host, DbusHost } {
     let seat = drm_seat_name(std.sys.Env.var("SEAT"))
     let handle = WlHost.drm_open(seat)
     if handle == 0u64 {
@@ -158,15 +158,15 @@ fn drm_session() -> u8 needs { WlHost, std.sys.Host } {
             cfg.fonts.icon_family, (cfg.fonts.icon_size * 10.0).to_i32(),
         )
         drm_apply_input_config(handle, cfg.input.clone())
-        let code = provide { WaylandTextMetrics(handle), WaylandDrmBackend(handle) } {
-            run_session(move cfg)
+        let code = provide { WaylandTextMetrics(handle), WaylandDrmBackend(handle), DbusHost } {
+            run_session(move cfg, "wayland")
         }
         WlHost.drm_close(handle)
         code
     }
 }
 
-fn run_wayland(handle: u64) -> u8 needs { WlHost, std.sys.Host } {
+fn run_wayland(handle: u64) -> u8 needs { WlHost, std.sys.Host, DbusHost } {
     let cfg = load_effective_config()
     let _ = WlHost.fonts_load(
         handle,
@@ -175,8 +175,8 @@ fn run_wayland(handle: u64) -> u8 needs { WlHost, std.sys.Host } {
         cfg.fonts.icon_family,
         (cfg.fonts.icon_size * 10.0).to_i32(),
     )
-    provide { WaylandTextMetrics(handle), WaylandBackend(handle) } {
-        run_session(move cfg)
+    provide { WaylandTextMetrics(handle), WaylandBackend(handle), DbusHost } {
+        run_session(move cfg, "wayland")
     }
 }
 
@@ -187,7 +187,7 @@ fn run_wayland(handle: u64) -> u8 needs { WlHost, std.sys.Host } {
 /// Backend-neutral session setup and event loop, shared by X11 and Wayland:
 /// monitor model from the backend's outputs, passive grabs, status producer,
 /// IPC server and the runtime loop.
-fn run_session(move cfg: EffectiveConfig) -> u8 needs { Backend, TextMetrics, std.sys.Host } {
+fn run_session(move cfg: EffectiveConfig, backend_name: str) -> u8 needs { Backend, TextMetrics, std.sys.Host, DbusHost } {
     let outs = Backend.outputs()
     let model = Model.new()
     let bar_h = bar_height_for_fonts(cfg.fonts, cfg.bar.height)
@@ -220,7 +220,10 @@ fn run_session(move cfg: EffectiveConfig) -> u8 needs { Backend, TextMetrics, st
     }
 
     let state = CoreState.new(move model, move cfg)
-    let rt = Runtime.new(move state, move status_source, move ipc_server)
+    // D-Bus comes up with the WM: tray discovery plus the portal shortcut
+    // session. A missing session bus leaves both connections closed.
+    let dbus = DbusRuntime.connect(state.config.clone())
+    let rt = Runtime.new_with_dbus(move state, move status_source, move ipc_server, move dbus, backend_name)
     rt.numlock = Backend.numlock_mask()
     let _ = try { run(mut rt)? } catch { std.sys.IoError { .. } => () }
     Runtime.close(move rt)

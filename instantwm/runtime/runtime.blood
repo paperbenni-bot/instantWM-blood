@@ -26,6 +26,18 @@ pub struct Runtime {
     pub animations: AnimationQueue,
     /// Monitor topology seen by the hook dispatcher.
     pub hook_tracker: HookTracker,
+    /// Tray + portal D-Bus connections (closed by Runtime.close).
+    pub dbus: DbusRuntime,
+    /// Live StatusNotifier tray items, in discovery order.
+    pub tray_items: Vec<StatusNotifierItem>,
+    /// Portal session state, mirrored from the D-Bus runtime after each poll.
+    pub portal: PortalState,
+    /// Stable portal shortcut id -> action.
+    pub shortcut_table: Map<str, KeyAction>,
+    /// Tray clicks resolved by the bar hit test, run once DbusHost is held.
+    pub pending_tray: Vec<TrayAction>,
+    /// DBusMenu rows of the last tray menu opened (presentation is TODO).
+    pub tray_menu: Option<Menu>,
 }
 
 /// Runtime wired to a status producer and an IPC server. Both may be empty
@@ -38,6 +50,21 @@ pub fn Runtime.new(
     move status_source: StatusSource,
     move ipc_server: IpcServer,
 ) -> Runtime {
+    Runtime.new_with_dbus(move state, move status_source, move ipc_server, DbusRuntime.empty(), "x11")
+}
+
+/// Full constructor: adds the D-Bus runtime and the backend name reported over
+/// IPC. `Runtime.new` is this with an empty D-Bus runtime, which keeps tests
+/// and embedded users that do not talk to a session bus working unchanged.
+pub fn Runtime.new_with_dbus(
+    move state: CoreState,
+    move status_source: StatusSource,
+    move ipc_server: IpcServer,
+    move dbus: DbusRuntime,
+    backend_name: str,
+) -> Runtime {
+    ipc_server.backend_name = backend_name.clone()
+    let shortcut_table = shortcut_table_from_config(state.config.clone())
     Runtime {
         state,
         dirty_layout: false,
@@ -53,14 +80,22 @@ pub fn Runtime.new(
         last_cursor: CURSOR_LEFT_PTR,
         animations: AnimationQueue.new(),
         hook_tracker: HookTracker.new(),
+        dbus,
+        tray_items: [],
+        portal: PortalState.Closed,
+        shortcut_table,
+        pending_tray: [],
+        tray_menu: Option<Menu>.None,
     }
 }
 
-/// Consume a runtime, closing its status producer and control socket. Every
-/// Runtime value must end here (or in another `move` consumer).
-pub fn Runtime.close(move rt: Runtime) needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
+/// Consume a runtime, closing its status producer, control socket and D-Bus
+/// connections. Every Runtime value must end here (or in another `move`
+/// consumer).
+pub fn Runtime.close(move rt: Runtime) needs { std.sys.Process, std.sys.Net, std.sys.Fs, DbusHost } {
     StatusSource.close(move rt.status_source)
     IpcServer.close(move rt.ipc_server)
+    DbusRuntime.close(move rt.dbus)
 }
 
 /// Apply an effect list: spawns go to the process service, everything else
@@ -268,8 +303,103 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
     fx
 }
 
-fn bar_win_of(m: Model, win: u32) -> Option<u64> {
-    for mon in m.monitors.view_of() {
+// ---------------------------------------------------------------------------
+// D-Bus integration (tray + portal)
+// ---------------------------------------------------------------------------
+
+/// A tray interaction resolved from a bar click, run once DbusHost is held.
+pub enum TrayAction {
+    Activate(u64, i32, i32),
+    Secondary(u64, i32, i32),
+    ContextMenu(u64, i32, i32),
+}
+
+/// Apply one poll's tray/portal changes to the runtime: upsert/remove items,
+/// flag the bar, and dispatch shortcut activations through the action table.
+pub fn apply_dbus_changes(mut rt: Runtime, changes: DbusChanges) needs { Backend, std.sys.Process } {
+    let items = std.mem.take(mut rt.tray_items)
+    for item in changes.tray_added.view_of() { items = sni_upsert(items, item.clone()) }
+    for service in changes.tray_removed.view_of() { items = sni_remove(items, service.clone(), "") }
+    rt.tray_items = move items
+    if changes.bar_dirty { rt.dirty_bar = true }
+    for (id, _ts) in changes.shortcut_activations.view_of() {
+        match rt.shortcut_table.lookup(id.clone()) {
+            .Some(action) => {
+                let fx = execute_action(mut rt.state, action)
+                apply_effects(fx)
+                rt.dirty_layout = true
+                rt.dirty_bar = true
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Record a press that landed on a tray cell (bar_runtime's tray-aware hit
+/// test). Returns whether the press was consumed, so the regular bar routing
+/// is skipped. No D-Bus call happens here: the action runs from the event loop.
+fn tray_press_record(mut rt: Runtime, x: i32, y: i32, button: u8) -> bool {
+    match bar_position_at_root_tray(rt.state, rt.tray_items.clone(), x, y) {
+        .Some((mon_id, _, pos)) => match pos {
+            .SystrayItem(idx) => {
+                match button {
+                    1u8 => rt.pending_tray.push(TrayAction.Activate(idx, x, y)),
+                    2u8 => rt.pending_tray.push(TrayAction.Secondary(idx, x, y)),
+                    3u8 => rt.pending_tray.push(TrayAction.ContextMenu(idx, x, y)),
+                    _ => {}
+                }
+                rt.bar_hover = Option<BarHoverState>.Some(BarHoverState {
+                    monitor_id: mon_id,
+                    hover: BarHover.new(BarPosition.to_gesture(pos)),
+                })
+                rt.dirty_bar = true
+                true
+            }
+            .SystrayMenuItem(_) => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Run one recorded tray action against the live tray connection.
+fn tray_action_run(mut rt: Runtime, action: TrayAction) needs { DbusHost } {
+    if rt.dbus.tray_conn == 0u64 { return }
+    let conn = rt.dbus.tray_conn
+    match action {
+        .Activate(idx, x, y) => match rt.tray_items.get_cloned(idx) {
+            .Some(item) => { let _ = sni_activate(conn, item, x, y) },
+            .None => {}
+        },
+        .Secondary(idx, x, y) => match rt.tray_items.get_cloned(idx) {
+            .Some(item) => { let _ = sni_secondary_activate(conn, item, x, y) },
+            .None => {}
+        },
+        .ContextMenu(idx, x, y) => match rt.tray_items.get_cloned(idx) {
+            .Some(item) => {
+                if item.menu_path.is_empty() {
+                    let _ = sni_call_item(conn, item, "ContextMenu", x, y)
+                } else {
+                    // Read the DBusMenu layout into menus.blood rows. The bar
+                    // menu presenter is not ported yet, so the rows are kept
+                    // on the runtime for the next presenter.
+                    let _ = sni_menu_about_to_show(conn, item.service.clone(), item.menu_path.clone(), 0i32)
+                    match sni_get_layout(conn, item.service.clone(), item.menu_path.clone(), 0i32) {
+                        .Some(reply) => {
+                            let nodes = decode_menu_reply(reply)
+                            DbusHost.message_unref(reply)
+                            rt.tray_menu = Option<Menu>.Some(menu_from_nodes(nodes, "Tray"))
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        },
+    }
+}
+
+fn bar_win_of(m: Model, win: u32) -> Option<u64> {    for mon in m.monitors.view_of() {
         if mon.bar_win == win || mon.bottom_bar_win == win || mon.bottom_indicator_win == win {
             return .Some(mon.id)
         }
@@ -283,11 +413,22 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
     let cleaned = mod_clean(mods, rt.numlock)
     rt.last_mods = cleaned
     match target {
-        .Bar(win) => apply_bar_press(mut rt, win, button, x, y, cleaned),
+        .Bar(win) => {
+            // The tray strip owns its cells; everything else keeps the
+            // compiled bar map.
+            if tray_press_record(mut rt, x, y, button) {
+                []
+            } else {
+                apply_bar_press(mut rt, win, button, x, y, cleaned)
+            }
+        }
         .Client(win) => client_press(mut rt, win, button, x, y, cleaned),
         .Root => {
             // Grabbed button events are reported on the root window even when
             // the pointer is over a bar or a client, so resolve those first.
+            if tray_press_record(mut rt, x, y, button) {
+                return []
+            }
             match bar_position_at_root(rt.state, x, y) {
                 .Some(hit) => apply_bar_position(mut rt, hit.0, hit.2, button, x, y, cleaned),
                 .None => match client_at_root(rt.state, Point { x, y }) {
@@ -608,7 +749,7 @@ pub fn reconcile_outputs(mut rt: Runtime) -> Vec<Effect> needs { Backend } {
 /// events per tick, applies effects, ticks the status source and IPC server,
 /// repaints dirty bars and flushes. Stops when the state says so.
 pub fn run(mut rt: Runtime) needs {
-    Backend, TextMetrics, std.sys.Host,
+    Backend, TextMetrics, std.sys.Host, DbusHost,
 } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     let fd = Backend.fd()
@@ -620,6 +761,17 @@ pub fn run(mut rt: Runtime) needs {
             let _ = try { std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => () }
         }
         .None => {}
+    }
+    // D-Bus fds share the poller with distinct tokens (3 = tray, 4 = portal).
+    // When a connection has no fd the per-tick dispatch still runs, so the
+    // timeout path covers it.
+    let bus_fds = dbus_fds(rt.dbus)
+    let bus_token: u64 = 3
+    for bus_fd in bus_fds.view_of() {
+        if bus_fd.clone() >= 0i32 {
+            let _ = try { std.sys.Poll.register(mut poller, bus_fd.clone(), std.sys.Token { raw: bus_token }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => () }
+        }
+        bus_token += 1u64
     }
     // Startup integration (exec/exec_once, aliases, autostart).
     run_startup(mut rt)
@@ -650,6 +802,11 @@ pub fn run(mut rt: Runtime) needs {
                 .None => break,
             }
         }
+
+        // D-Bus: one bounded pump of both connections per tick.
+        let changes = dbus_poll(mut rt.dbus)
+        apply_dbus_changes(mut rt, changes)
+        rt.portal = rt.dbus.portal.clone()
 
         // Monitor hooks: topology diff -> configured actions. The Rust
         // original exports INSTANTWM_HOOK_EVENT/MONITOR(S) around the spawn;
@@ -704,6 +861,17 @@ pub fn run(mut rt: Runtime) needs {
             .None => {}
         }
 
+        // A reload changed the binding table: offer it to the portal again.
+        if rt.ipc_server.pending_config_changed {
+            rt.ipc_server.pending_config_changed = false
+            dbus_rebind(mut rt.dbus, rt.state.config.clone())
+            rt.shortcut_table = shortcut_table_from_config(rt.state.config.clone())
+        }
+
+        // Tray clicks recorded by the bar hit test run against the live bus.
+        let tray_actions = std.mem.take(mut rt.pending_tray)
+        for action in tray_actions.view_of() { tray_action_run(mut rt, action.clone()) }
+
         if rt.dirty_layout {
             let fx = layout_all(mut rt.state)
             let now = std.sys.Clock.now()
@@ -751,11 +919,12 @@ fn monitor_hook_tick(mut rt: Runtime) -> Vec<HookRun> {
     hook_dispatch(rt.state.config.clone(), events, monitors)
 }
 
-/// Paint every bar with the runtime's current pointer hover.
+/// Paint every bar with the runtime's current pointer hover and tray items.
 fn paint_runtime_bars(mut rt: Runtime) needs { Backend, TextMetrics } {
+    let tray = rt.tray_items.clone()
     match rt.bar_hover {
-        .Some(h) => paint_bars_with(mut rt.state, h.monitor_id, h.hover),
-        .None => paint_bars(mut rt.state),
+        .Some(h) => paint_bars_tray(mut rt.state, h.monitor_id, h.hover, tray),
+        .None => paint_bars_tray(mut rt.state, 0u64, BarHover.new(.None), tray),
     }
 }
 

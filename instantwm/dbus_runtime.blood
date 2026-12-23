@@ -1,0 +1,762 @@
+namespace instantwm
+
+// D-Bus runtime: the two live connections (tray/StatusNotifier and the
+// GlobalShortcuts portal) plus the bounded per-tick pump that turns their
+// messages into model changes.
+//
+// Ported from the Rust original:
+//   src/systray/status_notifier/{watcher,discovery,worker}.rs  tray discovery
+//   src/shortcuts/portal.rs                                   shortcut session
+//
+// Design notes
+// - Nothing here blocks waiting for another process: outgoing calls are sent
+//   with DbusHost.send (a pending handle) and their replies are popped on a
+//   later tick. The only synchronous calls are to the bus daemon itself
+//   (request_name, add_match, NameHasOwner), which always answers.
+// - Every tick dispatches at most once per connection and drains at most
+//   DBUS_DRAIN_PER_TICK queued messages, so a busy bus cannot starve the WM.
+// - Owned messages and pending calls are released on every path; the native
+//   test asserts DbusHost's leak counters return to zero after close.
+// - A connection handle of 0 means "unavailable" (no session bus): the
+//   runtime degrades to an empty tray and a closed portal session.
+
+/// Queued messages handled per connection per tick.
+pub const DBUS_DRAIN_PER_TICK: u64 = 64u64
+
+/// Concurrent item property fetches; beyond this an item stays known and is
+/// retried when its icon changes.
+pub const DBUS_MAX_FETCHES: u64 = 32u64
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+/// One in-flight Properties.GetAll call for a tray item.
+pub struct TrayFetch {
+    pub pending: u64,
+    pub service: str,
+    pub path: str,
+}
+
+/// What one dbus_poll produced for the runtime to apply.
+pub struct DbusChanges {
+    pub tray_added: Vec<StatusNotifierItem>,
+    pub tray_removed: Vec<str>,
+    pub bar_dirty: bool,
+    pub shortcut_activations: Vec<(str, u64)>,
+}
+
+pub fn DbusChanges.none() -> DbusChanges {
+    DbusChanges {
+        tray_added: [],
+        tray_removed: [],
+        bar_dirty: false,
+        shortcut_activations: [],
+    }
+}
+
+pub fn DbusChanges.is_empty(c: DbusChanges) -> bool {
+    c.tray_added.is_empty() && c.tray_removed.is_empty() && !c.bar_dirty
+        && c.shortcut_activations.is_empty()
+}
+
+/// The D-Bus side of the running WM. Owns the connections (close them through
+/// DbusRuntime.close) and the portal session state machine.
+pub struct DbusRuntime {
+    pub tray_conn: u64,
+    pub portal_conn: u64,
+    /// Bus name this process claimed as StatusNotifierHost.
+    pub tray_host: str,
+    /// Whether RegisterStatusNotifierHost was sent on the current watcher.
+    pub tray_registered: bool,
+    /// Canonical watcher ids this runtime already knows (`service/path`).
+    pub known_ids: Vec<str>,
+    /// In-flight item property fetches.
+    pub fetches: Vec<TrayFetch>,
+    /// In-flight RegisteredStatusNotifierItems query.
+    pub watcher_query: u64,
+    /// Portal session state machine (portal.blood).
+    pub portal: PortalState,
+    /// Shortcut list currently offered to the portal.
+    pub requested: Vec<PortalShortcut>,
+    /// Whether the portal name has an owner (checked once at start).
+    pub portal_available: bool,
+    pub portal_token: u64,
+    /// Request kind waiting for its Response signal ("create" / "bind" / "").
+    pub portal_pending: str,
+    /// Handle token of that request.
+    pub portal_pending_token: str,
+    /// Activations decoded since the last poll.
+    pub pending_activations: Vec<(str, u64)>,
+}
+
+pub fn DbusRuntime.empty() -> DbusRuntime {
+    DbusRuntime {
+        tray_conn: 0u64,
+        portal_conn: 0u64,
+        tray_host: "",
+        tray_registered: false,
+        known_ids: [],
+        fetches: [],
+        watcher_query: 0u64,
+        portal: PortalState.Closed,
+        requested: [],
+        portal_available: false,
+        portal_token: 0u64,
+        portal_pending: "",
+        portal_pending_token: "",
+        pending_activations: [],
+    }
+}
+
+/// Connect both D-Bus channels and do the startup work: subscribe to the
+/// tray signals, claim the host name, announce the host, query the current
+/// items, and open the GlobalShortcuts session.
+///
+/// A missing session bus is not an error: both connections stay 0 and the
+/// runtime keeps working without a tray or portal shortcuts.
+pub fn DbusRuntime.connect(cfg: EffectiveConfig) -> DbusRuntime needs { DbusHost } {
+    let d = DbusRuntime.empty()
+    d.tray_conn = DbusHost.open()
+    d.portal_conn = DbusHost.open()
+    dbus_start(mut d, cfg)
+    d
+}
+
+/// Runtime wired to explicit connections (tests, or a bus address handed in).
+/// `tray` and `portal` may both be 0. The caller gives up ownership of the
+/// handles: DbusRuntime.close releases them.
+pub fn DbusRuntime.for_connections(cfg: EffectiveConfig, tray: u64, portal: u64) -> DbusRuntime needs { DbusHost } {
+    let d = DbusRuntime.empty()
+    d.tray_conn = tray
+    d.portal_conn = portal
+    dbus_start(mut d, cfg)
+    d
+}
+
+fn dbus_unique_name(conn: u64) -> str needs { DbusHost } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n = DbusHost.unique_name(conn, mut buf)
+    std.text.from_utf8_lossy(buf[0..n.to_u64()])
+}
+
+/// Host bus name derived from the connection's unique name (":1.42" ->
+/// "org.kde.StatusNotifierHost-142"). The spec uses the pid; the unique-name
+/// digits are just as unique and need no libc pid access.
+pub fn sni_host_name_from_unique(unique: str) -> str {
+    let digits: str = ""
+    let i: u64 = 0
+    while i < unique.len() {
+        let b = unique.byte(i)
+        if b >= 48u8 && b <= 57u8 { std.text.push_byte(mut digits, b) }
+        i += 1u64
+    }
+    sni_host_name(std.num.parse_u64(digits) ?? 0u64)
+}
+
+/// Subscribe to every tray signal this runtime reacts to and announce the
+/// host. Idempotent; a restarted watcher is re-announced after NameOwnerChanged.
+fn dbus_tray_start(mut d: DbusRuntime) needs { DbusHost } {
+    if d.tray_conn == 0u64 { return }
+    let conn = d.tray_conn
+    let _ = DbusHost.add_match(conn, signal_match_rule(WATCHER_IFACE, "StatusNotifierItemRegistered"))
+    let _ = DbusHost.add_match(conn, signal_match_rule(WATCHER_IFACE, "StatusNotifierItemUnregistered"))
+    let _ = DbusHost.add_match(conn, sender_match_rule(DBUS_SERVICE, DBUS_IFACE, "NameOwnerChanged"))
+    let _ = DbusHost.add_match(conn, signal_match_rule(ITEM_IFACE, "NewIcon"))
+    let _ = DbusHost.add_match(conn, signal_match_rule(ITEM_IFACE, "NewIconThemePath"))
+    let _ = add_properties_changed_match(conn)
+    d.tray_host = sni_host_name_from_unique(dbus_unique_name(conn))
+    let _ = DbusHost.request_name(conn, d.tray_host.clone(), DBUS_NAME_FLAG_DO_NOT_QUEUE)
+    dbus_tray_announce(mut d)
+}
+
+/// Send RegisterStatusNotifierHost (no reply needed) and query the watcher's
+/// current item list without waiting for it.
+fn dbus_tray_announce(mut d: DbusRuntime) needs { DbusHost } {
+    if d.tray_conn == 0u64 || d.tray_host.is_empty() { return }
+    let args: Vec<DbusValue> = [.Str(d.tray_host.clone())]
+    let msg = build_method_call(WATCHER_SERVICE, WATCHER_PATH, WATCHER_IFACE, "RegisterStatusNotifierHost", args)
+    if msg != 0u64 { let _ = DbusHost.send_no_reply(d.tray_conn, msg) }
+    d.tray_registered = true
+    if d.watcher_query != 0u64 { DbusHost.pending_unref(d.watcher_query) }
+    d.watcher_query = dbus_request_property(
+        d.tray_conn, WATCHER_SERVICE, WATCHER_PATH, WATCHER_IFACE, "RegisteredStatusNotifierItems",
+    )
+}
+
+/// Start both channels for `cfg`: the tray host plus the portal session.
+pub fn dbus_start(mut d: DbusRuntime, cfg: EffectiveConfig) needs { DbusHost } {
+    d.requested = portal_shortcuts_from_config(cfg)
+    dbus_tray_start(mut d)
+    if d.portal_conn != 0u64 {
+        let _ = portal_add_matches(d.portal_conn)
+        d.portal_available = dbus_name_has_owner(d.portal_conn, PORTAL_SERVICE)
+        if d.portal_available {
+            let token = "instantwm-create"
+            let intents = portal_apply(mut d, .CreateRequested(token.clone()))
+            portal_execute(mut d, intents)
+        }
+    }
+}
+
+/// Whether a well-known name currently has an owner (daemon round trip only).
+fn dbus_name_has_owner(conn: u64, name: str) -> bool needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str(name.clone())]
+    let values = call_method_values(conn, DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "NameHasOwner", args, 1000i32, 1u64)
+    match values.get_cloned(0u64) {
+        .Some(v) => v.number() != 0i64,
+        .None => false,
+    }
+}
+
+/// Non-blocking Properties.Get: returns the pending call handle.
+fn dbus_request_property(
+    conn: u64, service: str, path: str, iface: str, prop: str,
+) -> u64 needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str(iface.clone()), .Str(prop.clone())]
+    let msg = build_method_call(service, path, PROPERTIES_IFACE, "Get", args)
+    if msg == 0u64 { return 0u64 }
+    DbusHost.send(conn, msg)
+}
+
+/// Non-blocking Properties.GetAll on one item.
+fn dbus_request_item(conn: u64, service: str, path: str) -> u64 needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str(ITEM_IFACE.clone())]
+    let msg = build_method_call(service, path, PROPERTIES_IFACE, "GetAll", args)
+    if msg == 0u64 { return 0u64 }
+    DbusHost.send(conn, msg)
+}
+
+// ---------------------------------------------------------------------------
+// Bounded pump
+// ---------------------------------------------------------------------------
+
+/// Dispatch both connections once and drain a bounded number of messages.
+/// Applies tray discovery and portal session events; the caller applies the
+/// returned changes to the WM model.
+pub fn dbus_poll(mut d: DbusRuntime) -> DbusChanges needs { DbusHost } {
+    let changes = DbusChanges.none()
+    if d.tray_conn != 0u64 {
+        let _ = DbusHost.dispatch(d.tray_conn, 0i32)
+        let n: u64 = 0
+        while n < DBUS_DRAIN_PER_TICK {
+            let msg = DbusHost.next_call(d.tray_conn)
+            if msg == 0u64 { break }
+            dbus_handle_tray(mut d, msg, mut changes)
+            DbusHost.message_unref(msg)
+            n += 1u64
+        }
+        dbus_pop_fetches(mut d, mut changes)
+        dbus_pop_watcher_query(mut d)
+        // A restarted (or newly started) watcher is re-announced.
+        if !d.tray_registered { dbus_tray_announce(mut d) }
+    }
+    if d.portal_conn != 0u64 {
+        let _ = DbusHost.dispatch(d.portal_conn, 0i32)
+        let n: u64 = 0
+        while n < DBUS_DRAIN_PER_TICK {
+            let msg = DbusHost.next_call(d.portal_conn)
+            if msg == 0u64 { break }
+            dbus_handle_portal(mut d, msg)
+            DbusHost.message_unref(msg)
+            n += 1u64
+        }
+    }
+    let activations = std.mem.take(mut d.pending_activations)
+    for a in activations.view_of() { changes.shortcut_activations.push(a.clone()) }
+    changes
+}
+
+/// The connection fds to register in the poller, in tray/portal order.
+pub fn dbus_fds(d: DbusRuntime) -> Vec<i32> needs { DbusHost } {
+    let fds: Vec<i32> = []
+    if d.tray_conn != 0u64 { fds.push(DbusHost.fd(d.tray_conn)) }
+    if d.portal_conn != 0u64 { fds.push(DbusHost.fd(d.portal_conn)) }
+    fds
+}
+
+/// Close everything: in-flight calls, both connections, and the portal
+/// session. Every DbusRuntime value must end here.
+pub fn DbusRuntime.close(move d: DbusRuntime) needs { DbusHost } {
+    for f in d.fetches.view_of() { DbusHost.pending_unref(f.pending) }
+    if d.watcher_query != 0u64 { DbusHost.pending_unref(d.watcher_query) }
+    if d.tray_conn != 0u64 {
+        if !d.tray_host.is_empty() { let _ = DbusHost.release_name(d.tray_conn, d.tray_host.clone()) }
+        DbusHost.close(d.tray_conn)
+    }
+    if d.portal_conn != 0u64 {
+        match d.portal.clone() {
+            .Bound(handle, _) => { let _ = portal_close_session(d.portal_conn, handle) },
+            _ => {},
+        }
+        DbusHost.close(d.portal_conn)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tray discovery
+// ---------------------------------------------------------------------------
+
+fn dbus_first_text(msg: u64) -> Option<str> needs { DbusHost } {
+    let values = read_values(msg, 1u64)
+    match values.get_cloned(0u64) {
+        .Some(v) => match v {
+            .Str(s) => Option<str>.Some(s),
+            .ObjectPath(s) => Option<str>.Some(s),
+            _ => Option<str>.None,
+        },
+        .None => Option<str>.None,
+    }
+}
+
+/// Track one registered watcher id and start fetching its properties.
+fn dbus_item_registered(mut d: DbusRuntime, id: str) needs { DbusHost } {
+    let (ids, is_new) = tray_ids_add(std.mem.take(mut d.known_ids), id.clone())
+    d.known_ids = move ids
+    if !is_new { return }
+    match parse_sni_id(id) {
+        .Some((service, path)) => {
+            if d.fetches.len() >= DBUS_MAX_FETCHES { return }
+            let pending = dbus_request_item(d.tray_conn, service.clone(), path.clone())
+            if pending != 0u64 {
+                d.fetches.push(TrayFetch { pending, service, path })
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Pure tray-id bookkeeping: insert one canonical id, reporting whether it
+/// was new. Discovery keeps its ids in watch order.
+pub fn tray_ids_add(move ids: Vec<str>, id: str) -> (Vec<str>, bool) {
+    if ids.contains(id.clone()) { return (ids, false) }
+    ids.push(id.clone())
+    (ids, true)
+}
+
+/// Remove one canonical id, reporting whether it was known.
+pub fn tray_ids_remove(ids: Vec<str>, id: str) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let found = false
+    for known in ids.view_of() {
+        if known.clone() == id { found = true } else { out.push(known.clone()) }
+    }
+    (out, found)
+}
+
+/// Forget one watcher id (unregistered or its bus name died), dropping its
+/// in-flight property fetch so a late reply cannot resurrect it.
+fn dbus_item_unregistered(mut d: DbusRuntime, id: str, mut changes: DbusChanges) needs { DbusHost } {
+    let (ids, known) = tray_ids_remove(std.mem.take(mut d.known_ids), id.clone())
+    d.known_ids = move ids
+    if !known { return }
+    match parse_sni_id(id) {
+        .Some((service, path)) => {
+            changes.tray_removed.push(service.clone())
+            changes.bar_dirty = true
+            let kept: Vec<TrayFetch> = []
+            for f in d.fetches.view_of() {
+                if f.service == service && f.path == path {
+                    DbusHost.pending_unref(f.pending)
+                } else {
+                    kept.push(f.clone())
+                }
+            }
+            d.fetches = move kept
+        }
+        .None => {}
+    }
+}
+
+/// A bus name lost its owner: drop every item it hosted and its fetches.
+fn dbus_name_lost(mut d: DbusRuntime, name: str, mut changes: DbusChanges) needs { DbusHost } {
+    let kept: Vec<str> = []
+    for id in d.known_ids.view_of() {
+        if sni_id_matches_service(id.clone(), name.clone()) {
+            changes.tray_removed.push(name.clone())
+            changes.bar_dirty = true
+        } else {
+            kept.push(id.clone())
+        }
+    }
+    d.known_ids = move kept
+    let kept_fetches: Vec<TrayFetch> = []
+    for f in d.fetches.view_of() {
+        if f.service == name {
+            DbusHost.pending_unref(f.pending)
+        } else {
+            kept_fetches.push(f.clone())
+        }
+    }
+    d.fetches = move kept_fetches
+}
+
+fn dbus_handle_tray(mut d: DbusRuntime, msg: u64, mut changes: DbusChanges) needs { DbusHost } {
+    if DbusHost.message_type(msg) != DBUS_MESSAGE_SIGNAL { return }
+    let iface = message_text_field(msg, DBUS_FIELD_INTERFACE)
+    let member = message_text_field(msg, DBUS_FIELD_MEMBER)
+    if iface == WATCHER_IFACE {
+        if member == "StatusNotifierItemRegistered" {
+            match dbus_first_text(msg) {
+                .Some(id) => dbus_item_registered(mut d, id),
+                .None => {}
+            }
+        } else if member == "StatusNotifierItemUnregistered" {
+            match dbus_first_text(msg) {
+                .Some(id) => dbus_item_unregistered(mut d, id, mut changes),
+                .None => {}
+            }
+        }
+    } else if iface == DBUS_IFACE && member == "NameOwnerChanged" {
+        match name_owner_changed(msg) {
+            .Some(ev) => {
+                if ev.name == WATCHER_SERVICE {
+                    // Any ownership change: the next poll re-announces the host
+                    // and re-reads the item list.
+                    d.tray_registered = false
+                }
+                if NameOwnerChanged.is_name_lost(ev.clone()) {
+                    dbus_name_lost(mut d, ev.name.clone(), mut changes)
+                }
+            }
+            .None => {}
+        }
+    } else if iface == ITEM_IFACE {
+        if member == "NewIcon" || member == "NewIconThemePath" {
+            let path = message_text_field(msg, DBUS_FIELD_PATH)
+            dbus_refetch_path(mut d, path)
+        }
+    }
+}
+
+/// Refetch every known item whose object path matches a NewIcon signal.
+fn dbus_refetch_path(mut d: DbusRuntime, path: str) needs { DbusHost } {
+    if path.is_empty() { return }
+    for id in d.known_ids.view_of() {
+        match parse_sni_id(id.clone()) {
+            .Some((service, item_path)) => {
+                if item_path != path { continue }
+                let busy = false
+                for f in d.fetches.view_of() { if f.path == item_path { busy = true } }
+                if busy || d.fetches.len() >= DBUS_MAX_FETCHES { continue }
+                let pending = dbus_request_item(d.tray_conn, service.clone(), item_path.clone())
+                if pending != 0u64 {
+                    d.fetches.push(TrayFetch { pending, service, path: item_path })
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Decode a GetAll reply into an item (None for errors or malformed bodies).
+fn dbus_item_from_reply(msg: u64, service: str, path: str) -> Option<StatusNotifierItem> needs { DbusHost } {
+    if DbusHost.message_type(msg) == DBUS_MESSAGE_ERROR { return Option<StatusNotifierItem>.None }
+    let it = DbusHost.iter_new(msg)
+    if it == 0u64 { return Option<StatusNotifierItem>.None }
+    let item = StatusNotifierItem.empty(service, path)
+    let dict = DbusHost.iter_recurse(it)
+    let decoded = if dict == 0u64 {
+        item
+    } else {
+        let value = decode_item_props(move item, dict)
+        DbusHost.iter_free(dict)
+        value
+    }
+    DbusHost.iter_free(it)
+    Option<StatusNotifierItem>.Some(decoded)
+}
+
+/// Complete finished item fetches; incomplete ones stay for the next tick.
+fn dbus_pop_fetches(mut d: DbusRuntime, mut changes: DbusChanges) needs { DbusHost } {
+    let keep: Vec<TrayFetch> = []
+    let inflight = std.mem.take(mut d.fetches)
+    for f in inflight.view_of() {
+        let reply = DbusHost.pending_pop(f.pending)
+        if reply == 0u64 {
+            keep.push(f.clone())
+        } else {
+            match dbus_item_from_reply(reply, f.service.clone(), f.path.clone()) {
+                .Some(item) => {
+                    changes.tray_added.push(item)
+                    changes.bar_dirty = true
+                }
+                .None => {}
+            }
+            DbusHost.message_unref(reply)
+            DbusHost.pending_unref(f.pending)
+        }
+    }
+    d.fetches = move keep
+}
+
+/// Decode the watcher's RegisteredStatusNotifierItems reply into ids.
+fn dbus_string_array_from_reply(msg: u64) -> Vec<str> needs { DbusHost } {
+    if DbusHost.message_type(msg) == DBUS_MESSAGE_ERROR { return [] }
+    let it = DbusHost.iter_new(msg)
+    if it == 0u64 { return [] }
+    let out: Vec<str> = []
+    let variant = DbusHost.iter_recurse(it)
+    if variant != 0u64 {
+        let elems = DbusHost.iter_recurse(variant)
+        if elems != 0u64 {
+            out = read_string_array(elems)
+            DbusHost.iter_free(elems)
+        }
+        DbusHost.iter_free(variant)
+    }
+    DbusHost.iter_free(it)
+    out
+}
+
+fn dbus_pop_watcher_query(mut d: DbusRuntime) needs { DbusHost } {
+    if d.watcher_query == 0u64 { return }
+    let reply = DbusHost.pending_pop(d.watcher_query)
+    if reply == 0u64 { return }
+    DbusHost.pending_unref(d.watcher_query)
+    d.watcher_query = 0u64
+    let ids = dbus_string_array_from_reply(reply)
+    DbusHost.message_unref(reply)
+    for id in ids.view_of() { dbus_item_registered(mut d, id.clone()) }
+}
+
+// ---------------------------------------------------------------------------
+// Portal session
+// ---------------------------------------------------------------------------
+
+/// The shortcut list the WM offers to the portal (portal.actions_config,
+/// filtered through portal_available). The WM's own table claims each chord
+/// for itself, so no chord is withdrawn here; the reserved set matters when
+/// serving application requests, which this port does not implement yet.
+pub fn portal_shortcuts_from_config(cfg: EffectiveConfig) -> Vec<PortalShortcut> {
+    let requested: Vec<PortalShortcut> = []
+    for (id, description, chord) in portal_actions_config(cfg).view_of() {
+        requested.push(PortalShortcut.new(id.clone(), description.clone(), chord.clone()))
+    }
+    let reserved: Vec<(u16, u32)> = []
+    portal_available(requested, reserved)
+}
+
+/// Stable shortcut id -> action for dispatching portal activations.
+pub fn shortcut_table_from_config(cfg: EffectiveConfig) -> Map<str, KeyAction> {
+    let table: Map<str, KeyAction> = Map.new()
+    let all: Vec<Keybind> = []
+    for b in cfg.global_keybinds.view_of() { all.push(b.clone()) }
+    for b in cfg.desktop_keybinds.view_of() { all.push(b.clone()) }
+    for (id, action) in shortcut_action_table(all).view_of() {
+        table.insert(id.clone(), action.clone())
+    }
+    table
+}
+
+/// Run one pure state-machine step and remember activations. D-Bus intents
+/// are returned for portal_execute (the caller decides whether to perform
+/// them); Activate/Deactivate only update `pending_activations`.
+pub fn portal_apply(mut d: DbusRuntime, ev: PortalEvent) -> Vec<PortalIntent> {
+    let (next, intents) = portal_step(d.portal.clone(), ev)
+    d.portal = move next
+    for intent in intents.view_of() {
+        match intent.clone() {
+            .Activate(id, ts) => d.pending_activations.push((id, ts)),
+            _ => {}
+        }
+    }
+    intents
+}
+
+/// Perform the D-Bus side of portal intents. Bounded: no call is made when the
+/// portal is absent, and each step makes at most one request.
+fn portal_execute(mut d: DbusRuntime, intents: Vec<PortalIntent>) needs { DbusHost } {
+    if d.portal_conn == 0u64 || !d.portal_available { return }
+    for intent in intents.view_of() {
+        match intent.clone() {
+            .CreateSession(token) => {
+                d.portal_pending = "create"
+                d.portal_pending_token = token.clone()
+                match portal_create_session(d.portal_conn, token.clone()) {
+                    .Some(reply) => DbusHost.message_unref(reply),
+                    .None => {
+                        d.portal_pending = ""
+                        let _ = portal_apply(mut d, .CreateFailed(token))
+                    }
+                }
+            }
+            .BindShortcuts(session) => {
+                let token = "instantwm-bind${d.portal_token}"
+                d.portal_token += 1u64
+                d.portal_pending = "bind"
+                d.portal_pending_token = token.clone()
+                match portal_bind_shortcuts(d.portal_conn, session, d.requested.clone(), token) {
+                    .Some(reply) => DbusHost.message_unref(reply),
+                    .None => {
+                        d.portal_pending = ""
+                        let handle = match d.portal.clone() { .Bound(h, _) => h, _ => "" }
+                        let _ = portal_apply(mut d, .BindFailed(handle))
+                    }
+                }
+            }
+            .Rebind(session) => {
+                let _ = portal_rebind(d.portal_conn, session, d.requested.clone())
+            }
+            .ListShortcuts(session) => {
+                let _ = portal_list_shortcuts(d.portal_conn, session)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The WM's binding table changed: offer the new list and rebind the session.
+pub fn dbus_rebind(mut d: DbusRuntime, cfg: EffectiveConfig) needs { DbusHost } {
+    d.requested = portal_shortcuts_from_config(cfg)
+    let intents = portal_apply(mut d, .ConfigChanged)
+    portal_execute(mut d, intents)
+}
+
+fn dbus_handle_portal(mut d: DbusRuntime, msg: u64) needs { DbusHost } {
+    if DbusHost.message_type(msg) != DBUS_MESSAGE_SIGNAL { return }
+    let iface = message_text_field(msg, DBUS_FIELD_INTERFACE)
+    let member = message_text_field(msg, DBUS_FIELD_MEMBER)
+    if iface == PORTAL_IFACE {
+        if member == "Activated" {
+            match portal_activation(msg, true) {
+                .Some(a) => {
+                    let intents = portal_apply(mut d, .Activated(a.session.clone(), a.id.clone(), a.timestamp))
+                    portal_execute(mut d, intents)
+                }
+                .None => {}
+            }
+        } else if member == "Deactivated" {
+            match portal_activation(msg, false) {
+                .Some(a) => {
+                    let intents = portal_apply(mut d, .Deactivated(a.session.clone(), a.id.clone(), a.timestamp))
+                    portal_execute(mut d, intents)
+                }
+                .None => {}
+            }
+        } else if member == "ShortcutsChanged" {
+            match portal_shortcuts_changed(msg) {
+                .Some(ev) => {
+                    let intents = portal_apply(mut d, ev)
+                    portal_execute(mut d, intents)
+                }
+                .None => {}
+            }
+        }
+    } else if iface == PORTAL_REQUEST_IFACE && member == "Response" {
+        dbus_portal_response(mut d, msg)
+    }
+}
+
+fn portal_shortcuts_changed(msg: u64) -> Option<PortalEvent> needs { DbusHost } {
+    let it = DbusHost.iter_new(msg)
+    if it == 0u64 { return Option<PortalEvent>.None }
+    let session = if DbusHost.iter_type(it) == DBUS_TYPE_OBJECT_PATH.to_i32() {
+        iter_object_path(it)
+    } else {
+        ""
+    }
+    let shortcuts: Vec<PortalShortcut> = []
+    if DbusHost.iter_next(it) != 0 {
+        let arr = DbusHost.iter_recurse(it)
+        if arr != 0u64 {
+            shortcuts = read_shortcut_array(arr)
+            DbusHost.iter_free(arr)
+        }
+    }
+    DbusHost.iter_free(it)
+    Option<PortalEvent>.Some(.ShortcutsChanged(session, shortcuts))
+}
+
+/// Walk the `a{sv}` results of a Response signal for the session handle and
+/// the granted shortcut list.
+fn portal_response_results(dict_it: u64) -> (str, Vec<PortalShortcut>) needs { DbusHost } {
+    let session = ""
+    let shortcuts: Vec<PortalShortcut> = []
+    let stop = false
+    while !stop {
+        if DbusHost.iter_type(dict_it) == DBUS_TYPE_INVALID { break }
+        let entry = DbusHost.iter_recurse(dict_it)
+        if entry != 0u64 {
+            let key = iter_string(entry)
+            let _ = DbusHost.iter_next(entry)
+            let variant = DbusHost.iter_recurse(entry)
+            if variant != 0u64 {
+                if key == "session_handle" {
+                    let kind = DbusHost.iter_type(variant).to_u32()
+                    if kind == DBUS_TYPE_OBJECT_PATH {
+                        session = iter_object_path(variant)
+                    } else if kind == DBUS_TYPE_STRING {
+                        session = iter_string(variant)
+                    }
+                } else if key == "shortcuts" {
+                    let arr = DbusHost.iter_recurse(variant)
+                    if arr != 0u64 {
+                        shortcuts = read_shortcut_array(arr)
+                        DbusHost.iter_free(arr)
+                    }
+                }
+                DbusHost.iter_free(variant)
+            }
+            DbusHost.iter_free(entry)
+        }
+        if DbusHost.iter_next(dict_it) == 0 { stop = true }
+    }
+    (session, shortcuts)
+}
+
+/// A Request.Response: complete the pending create/bind step.
+fn dbus_portal_response(mut d: DbusRuntime, msg: u64) needs { DbusHost } {
+    if d.portal_pending.is_empty() { return }
+    // A late Response for an older request is ignored (portal.blood's
+    // Creating(token) contract): the request path ends with the handle token.
+    let path = message_text_field(msg, DBUS_FIELD_PATH)
+    if !d.portal_pending_token.is_empty() && !path.ends_with(d.portal_pending_token.clone()) {
+        return
+    }
+    let it = DbusHost.iter_new(msg)
+    if it == 0u64 { return }
+    let code = if DbusHost.iter_type(it) == DBUS_TYPE_UINT32.to_i32() { iter_u32(it) } else { 2u32 }
+    let session = ""
+    let shortcuts: Vec<PortalShortcut> = []
+    if DbusHost.iter_next(it) != 0 {
+        let dict = DbusHost.iter_recurse(it)
+        if dict != 0u64 {
+            let (session_text, shortcut_list) = portal_response_results(dict)
+            session = move session_text
+            shortcuts = move shortcut_list
+            DbusHost.iter_free(dict)
+        }
+    }
+    DbusHost.iter_free(it)
+
+    let kind = d.portal_pending.clone()
+    let token = d.portal_pending_token.clone()
+    let event: Option<PortalEvent> = if kind == "create" {
+        if code != 0u32 {
+            Option<PortalEvent>.Some(.CreateFailed(token))
+        } else if !session.is_empty() {
+            Option<PortalEvent>.Some(.SessionCreated(token, session))
+        } else {
+            Option<PortalEvent>.None
+        }
+    } else if kind == "bind" {
+        let handle = match d.portal.clone() { .Bound(h, _) => h, _ => "" }
+        if code != 0u32 {
+            Option<PortalEvent>.Some(.BindFailed(handle))
+        } else {
+            Option<PortalEvent>.Some(.ShortcutsBound(handle, shortcuts))
+        }
+    } else {
+        Option<PortalEvent>.None
+    }
+    d.portal_pending = ""
+    d.portal_pending_token = ""
+    match event {
+        .Some(ev) => {
+            let intents = portal_apply(mut d, ev)
+            portal_execute(mut d, intents)
+        }
+        .None => {}
+    }
+}

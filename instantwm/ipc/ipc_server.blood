@@ -43,6 +43,10 @@ pub struct IpcServer {
     pub pending: Vec<IpcPending>,
     pub pending_effects: Vec<Effect>,
     pub pending_status: Option<str>,
+    /// Backend name reported by the status snapshot ("x11", "nested", ...).
+    pub backend_name: str,
+    /// A reload succeeded: the runtime re-offers its shortcuts to the portal.
+    pub pending_config_changed: bool,
 }
 
 pub fn IpcServer.empty_at(move path: str) -> IpcServer {
@@ -52,6 +56,8 @@ pub fn IpcServer.empty_at(move path: str) -> IpcServer {
         pending: [],
         pending_effects: [],
         pending_status: Option<str>.None,
+        backend_name: "x11",
+        pending_config_changed: false,
     }
 }
 
@@ -96,6 +102,8 @@ pub fn IpcServer.bind(uid: u32) -> IpcServer needs { std.sys.Unix, std.sys.Fs, s
         pending: [],
         pending_effects: [],
         pending_status: Option<str>.None,
+        backend_name: "x11",
+        pending_config_changed: false,
     }
 }
 
@@ -255,8 +263,10 @@ fn process_request(mut srv: IpcServer, mut s: CoreState, text: str) -> Response 
             Response.ok()
         }
         other => {
-            let (resp, fx) = route_command(mut s, other)
+            let is_reload = match other.clone() { .Reload => true, _ => false }
+            let (resp, fx) = route_command_with(mut s, other, srv.backend_name.clone())
             for e in fx.view_of() { srv.pending_effects.push(e.clone()) }
+            if is_reload && resp == Response.Ok { srv.pending_config_changed = true }
             resp
         }
     }
@@ -282,6 +292,201 @@ pub fn ipc_reload(mut s: CoreState) -> Response needs { std.sys.Fs, std.sys.Env 
         Response.ok()
     } else {
         Response.Message(std.text.join(loaded.errors, "\n"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistence (src/config/persist.rs): patch the main TOML document
+// ---------------------------------------------------------------------------
+
+const PERSIST_FILE_SUFFIX: str = "/config.toml"
+
+fn persist_config_file() -> Result<str, str> needs { std.sys.Env } {
+    match config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME")) {
+        .Some(p) => Result.Ok(p),
+        .None => Result.Err("no config directory"),
+    }
+}
+
+fn persist_config_dir(path: str) -> str {
+    if path.ends_with(PERSIST_FILE_SUFFIX) {
+        path[0..path.len() - PERSIST_FILE_SUFFIX.len()].clone()
+    } else {
+        ""
+    }
+}
+
+/// Raw TOML literal for an IPC value: booleans and numbers pass through,
+/// everything else becomes a quoted basic string.
+pub fn persist_value_literal(value: str) -> str {
+    if value == "true" || value == "false" { return value.clone() }
+    let is_number = try {
+        let _ = std.num.parse_f64(value.clone())?
+        true
+    } catch { std.Malformed { .. } => false }
+    if is_number { value.clone() } else { toml_string(value.clone()) }
+}
+
+/// Apply TOML edits to the user's config file: patch, validate by parsing,
+/// then write atomically (with desktop.blood's concurrent-change guard).
+pub fn persist_edits(edits: Vec<(str, str)>) -> Response needs { std.sys.Fs, std.sys.Env } {
+    if edits.is_empty() { return Response.err("nothing to persist") }
+    let path = match persist_config_file() {
+        .Ok(p) => p,
+        .Err(e) => return Response.err(e),
+    }
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    let current = if exists {
+        try { std.sys.Fs.read_text(path.clone())? } catch {
+            std.sys.IoError { .. } => return Response.err("cannot read configuration: ${path}"),
+            std.Malformed { .. } => return Response.err("configuration is not UTF-8: ${path}"),
+        }
+    } else {
+        ""
+    }
+    let updated = match persist_config_edit(current.clone(), edits.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return Response.err(e),
+    }
+    let loaded = parse_config(updated, std.sys.Env.var("XKB_DEFAULT_LAYOUT"), std.sys.Env.var("XKB_DEFAULT_VARIANT"))
+    if !loaded.errors.is_empty() {
+        return Response.err(std.text.join(loaded.errors, "\n"))
+    }
+    if !exists {
+        let dir = persist_config_dir(path.clone())
+        if !dir.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+        }
+        let written = try { write_atomic(path.clone(), updated)?; true } catch { std.sys.IoError { .. } => false }
+        return if written { Response.ok() } else { Response.err("cannot write configuration: ${path}") }
+    }
+    match persist_checked(path, current, edits) {
+        .Ok(_) => Response.ok(),
+        .Err(e) => Response.err(e),
+    }
+}
+
+pub fn persist_config_edits(cc: ConfigCommand, current: EffectiveConfig) -> Result<Vec<(str, str)>, str> {
+    match cc {
+        .Set { key, value } => Result.Ok([(key.clone(), persist_value_literal(value))]),
+        .SetMany { assignments } => {
+            let edits: Vec<(str, str)> = []
+            for assignment in assignments.view_of() {
+                let at = try {
+                    assignment.find("=")?
+                } catch {
+                    std.NotFound { .. } => return Result.Err("invalid assignment: ${assignment}"),
+                }
+                let head = assignment[0..at].clone()
+                let tail = assignment[at + 1u64..].clone()
+                let key = head.trim()
+                let value = tail.trim()
+                if key.is_empty() { return Result.Err("invalid assignment: ${assignment}") }
+                edits.push((key.clone(), persist_value_literal(value.clone())))
+            }
+            Result.Ok(move edits)
+        }
+        .Toggle { key } => match config_get_runtime(current, key.clone()) {
+            .Some(cur) => Result.Ok([(key.clone(), persist_value_literal(toggle_config_value(cur)))]),
+            .None => Result.Err("unknown config key: ${key}"),
+        },
+        .Unset { key } => Result.Err("unsupported persist edit: unset ${key}"),
+        .Get { .. } => Result.Err("read-only: use config get"),
+        .List { .. } => Result.Err("read-only: use config list"),
+    }
+}
+
+pub fn persist_monitor_edits(identifier: str, config: MonitorConfig) -> Vec<(str, str)> {
+    let edits: Vec<(str, str)> = []
+    let prefix = "monitors.${identifier}"
+    match config.resolution.clone() { .Some(v) => edits.push(("${prefix}.resolution", toml_string(v))), .None => {} }
+    match config.refresh_rate { .Some(v) => edits.push(("${prefix}.refresh_rate", "${v}")), .None => {} }
+    match config.position.clone() { .Some(v) => edits.push(("${prefix}.position", toml_string(v))), .None => {} }
+    match config.scale { .Some(v) => edits.push(("${prefix}.scale", "${v}")), .None => {} }
+    match config.transform.clone() { .Some(v) => edits.push(("${prefix}.transform", toml_string(v))), .None => {} }
+    match config.enable { .Some(v) => edits.push(("${prefix}.enable", if v { "true" } else { "false" })), .None => {} }
+    match config.vrr.clone() { .Some(v) => edits.push(("${prefix}.vrr", persist_value_literal(v))), .None => {} }
+    match config.mirror.clone() { .Some(v) => edits.push(("${prefix}.mirror", toml_string(v))), .None => {} }
+    match config.mirror_fit.clone() { .Some(v) => edits.push(("${prefix}.mirror_fit", toml_string(v))), .None => {} }
+    match config.tag_slots { .Some(v) => edits.push(("${prefix}.tag_slots", "${v}")), .None => {} }
+    edits
+}
+
+/// TOML array of inline tables for keyboard.layouts.
+pub fn keyboard_layouts_toml(layouts: Vec<KeyboardLayout>) -> str {
+    let rows: Vec<str> = []
+    for l in layouts.view_of() {
+        match l.variant.clone() {
+            .Some(v) => rows.push("{ name = ${toml_string(l.name.clone())}, variant = ${toml_string(v)} }"),
+            .None => rows.push("{ name = ${toml_string(l.name.clone())} }"),
+        }
+    }
+    "[${std.text.join(rows, ", ")}]"
+}
+
+pub fn persist_keyboard_edits(kc: KeyboardCommand, current: EffectiveConfig) -> Result<Vec<(str, str)>, str> {
+    match kc {
+        .Set { layouts } => {
+            let parsed: Vec<KeyboardLayout> = []
+            for l in layouts.view_of() { parsed.push(parse_layout_arg(l.clone())) }
+            if parsed.is_empty() { return Result.Err("empty layout list") }
+            Result.Ok([("keyboard.layouts".clone(), keyboard_layouts_toml(parsed))])
+        }
+        .Add { layout } => {
+            let list = current.keyboard.layouts.clone()
+            list.push(parse_layout_arg(layout))
+            Result.Ok([("keyboard.layouts".clone(), keyboard_layouts_toml(list))])
+        }
+        .Remove { layout } => {
+            let want = parse_layout_arg(layout)
+            let kept: Vec<KeyboardLayout> = []
+            for l in current.keyboard.layouts.view_of() {
+                if !layout_same(l.clone(), want.clone()) { kept.push(l.clone()) }
+            }
+            if kept.is_empty() { return Result.Err("cannot remove the last keyboard layout") }
+            Result.Ok([("keyboard.layouts".clone(), keyboard_layouts_toml(kept))])
+        }
+        .SwapEscape { enabled } => Result.Ok([(
+            "keyboard.swapescape".clone(), if enabled { "true" } else { "false" },
+        )]),
+        .List | .Status | .Next | .Prev => Result.Err("keyboard command is runtime-only"),
+    }
+}
+
+fn persist_input_identifier(identifier: Option<str>) -> Result<str, str> {
+    match identifier {
+        .Some(id) => Result.Ok(id.clone()),
+        .None => Result.Err("missing input identifier"),
+    }
+}
+
+pub fn persist_input_edits(ic: InputCommand) -> Result<Vec<(str, str)>, str> {
+    match ic {
+        .List { .. } | .Devices => Result.Err("read-only input command"),
+        .PointerAccel { value, identifier } => match persist_input_identifier(identifier) {
+            .Ok(id) => Result.Ok([("input.${id}.pointer_accel", "${value}")]),
+            .Err(e) => Result.Err(e),
+        },
+        .AccelProfile { profile, identifier } => match persist_input_identifier(identifier) {
+            .Ok(id) => Result.Ok([("input.${id}.accel_profile", toml_string(profile))]),
+            .Err(e) => Result.Err(e),
+        },
+        .Tap { state, identifier } => match persist_input_identifier(identifier) {
+            .Ok(id) => Result.Ok([("input.${id}.tap", if state { "true" } else { "false" })]),
+            .Err(e) => Result.Err(e),
+        },
+        .NaturalScroll { state, identifier } => match persist_input_identifier(identifier) {
+            .Ok(id) => Result.Ok([("input.${id}.natural_scroll", if state { "true" } else { "false" })]),
+            .Err(e) => Result.Err(e),
+        },
+        .ScrollFactor { value, identifier } => match persist_input_identifier(identifier) {
+            .Ok(id) => Result.Ok([("input.${id}.scroll_factor", "${value}")]),
+            .Err(e) => Result.Err(e),
+        },
+        .LeftHanded { state, identifier } => match persist_input_identifier(identifier) {
+            .Ok(id) => Result.Ok([("input.${id}.left_handed", if state { "true" } else { "false" })]),
+            .Err(e) => Result.Err(e),
+        },
     }
 }
 
@@ -346,6 +551,11 @@ fn close_window(mut s: CoreState, target: Option<u32>) -> (Response, Vec<Effect>
 /// desktop.blood and re-emits the `exec` commands as shell effects; everything
 /// left over answers "unsupported".
 pub fn route_command(mut s: CoreState, cmd: IpcCommand) -> (Response, Vec<Effect>) needs { std.sys.Host } {
+    route_command_with(mut s, cmd, "x11")
+}
+
+/// `route_command` with the backend name that goes into status snapshots.
+pub fn route_command_with(mut s: CoreState, cmd: IpcCommand, backend: str) -> (Response, Vec<Effect>) needs { std.sys.Host } {
     match cmd {
         // Reload goes through desktop.blood's reload_config so validation,
         // tag-count checks and mode normalization match the startup path.
@@ -382,7 +592,7 @@ pub fn route_command(mut s: CoreState, cmd: IpcCommand) -> (Response, Vec<Effect
                     }
                 }
             }
-            other => (handle_query(.Monitor(other.clone()), ipc_snapshot(s)), []),
+            other => (handle_query(.Monitor(other.clone()), ipc_snapshot_with(s, backend.clone())), []),
         },
         .Window(wc) => match wc {
             .Focus { window_id } => {
@@ -405,10 +615,10 @@ pub fn route_command(mut s: CoreState, cmd: IpcCommand) -> (Response, Vec<Effect
                 }
                 close_window(mut s, target)
             }
-            other => (handle_query(.Window(other.clone()), ipc_snapshot(s)), []),
+            other => (handle_query(.Window(other.clone()), ipc_snapshot_with(s, backend.clone())), []),
         },
         .Tag(tc) => match tc {
-            .List => (handle_query(.Tag(.List), ipc_snapshot(s)), []),
+            .List => (handle_query(.Tag(.List), ipc_snapshot_with(s, backend.clone())), []),
             .Name { name } => {
                 rename_selected_tag(mut s, Option<str>.Some(name.clone()))
                 (Response.ok(), [])
@@ -438,9 +648,36 @@ pub fn route_command(mut s: CoreState, cmd: IpcCommand) -> (Response, Vec<Effect
                 }
                 .None => (Response.err("unknown config key: ${key}"), []),
             },
-            other => (handle_query(.Config(other.clone()), ipc_snapshot(s)), []),
+            other => (handle_query(.Config(other.clone()), ipc_snapshot_with(s, backend.clone())), []),
         },
-        other => (handle_query(other.clone(), ipc_snapshot(s)), []),
+        // Persistence edits patch the main TOML document through
+        // desktop.blood's helpers (comments and formatting survive), validate
+        // the candidate by parsing it, then write it atomically.
+        .PersistConfig(cc) => {
+            let resp = match persist_config_edits(cc, s.config.clone()) {
+                .Ok(edits) => persist_edits(edits),
+                .Err(e) => Response.err(e),
+            }
+            (resp, [])
+        }
+        .PersistMonitor { identifier, config } => {
+            (persist_edits(persist_monitor_edits(identifier, config)), [])
+        }
+        .PersistKeyboard(kc) => {
+            let resp = match persist_keyboard_edits(kc, s.config.clone()) {
+                .Ok(edits) => persist_edits(edits),
+                .Err(e) => Response.err(e),
+            }
+            (resp, [])
+        }
+        .PersistInput(ic) => {
+            let resp = match persist_input_edits(ic) {
+                .Ok(edits) => persist_edits(edits),
+                .Err(e) => Response.err(e),
+            }
+            (resp, [])
+        }
+        other => (handle_query(other.clone(), ipc_snapshot_with(s, backend.clone())), []),
     }
 }
 
@@ -724,14 +961,19 @@ pub fn ipc_scratchpads(s: CoreState) -> Vec<ScratchpadInfo> {
     out
 }
 
-/// Everything handle_query needs, assembled from live state.
+/// Everything handle_query needs, assembled from live state. The backend name
+/// defaults to x11; the runtime passes its own through `ipc_snapshot_with`.
 pub fn ipc_snapshot(s: CoreState) -> IpcSnapshot {
+    ipc_snapshot_with(s, "x11")
+}
+
+pub fn ipc_snapshot_with(s: CoreState, backend: str) -> IpcSnapshot {
     let snap = IpcSnapshot {
         version: WM_VERSION.clone(),
         protocol_version: IPC_PROTOCOL_VERSION.clone(),
-        // The backend boundary has no protocol identity op yet; the X11
-        // session is the only one that runs, and clients are X11 windows.
-        backend: "x11",
+        // The backend boundary has no protocol identity op yet; the session
+        // that created the IPC server knows which backend it runs.
+        backend: backend.clone(),
         monitors: ipc_monitors(s),
         windows: ipc_windows(s),
         tags: ipc_tags(s),

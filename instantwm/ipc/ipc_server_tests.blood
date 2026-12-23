@@ -361,3 +361,159 @@ test "ipc server answers one request over a socketpair" {
         IpcServer.close(move srv)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Backend name + persistence
+// ---------------------------------------------------------------------------
+
+test "ipc status takes the backend name as a parameter" {
+    let s = ipt_state()
+    let nested = ipc_snapshot_with(s, "nested")
+    assert nested.backend == "nested"
+    // The compatibility entry point keeps the X11 default.
+    assert ipc_snapshot(s).backend == "x11"
+}
+
+test "route status reports the requested backend" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        let (resp, _) = route_command_with(mut s, .Status, "wayland")
+        match resp { .Status(info) => assert info.backend == "wayland", _ => assert false }
+    }
+}
+
+test "ipc server carries the runtime backend name" {
+    provide { std.sys.Host } {
+        let srv = IpcServer.empty()
+        assert srv.backend_name == "x11"
+        srv.backend_name = "nested"
+        assert srv.backend_name == "nested"
+        assert !srv.pending_config_changed
+        IpcServer.close(move srv)
+    }
+}
+
+test "persist value literals quote text and keep scalars" {
+    assert persist_value_literal("true") == "true"
+    assert persist_value_literal("false") == "false"
+    assert persist_value_literal("42") == "42"
+    assert persist_value_literal("1.5") == "1.5"
+    assert persist_value_literal("grid") == "\"grid\""
+    assert persist_value_literal("a\"b") == "\"a\\\"b\""
+}
+
+test "persist config edits map runtime commands" {
+    let cfg = ipt_config()
+    match persist_config_edits(.Set { key: "bar.show", value: "false" }, cfg.clone()) {
+        .Ok(edits) => {
+            assert edits.len() == 1u64
+            assert edits[0] == ("bar.show", "false")
+        }
+        .Err(_) => assert false,
+    }
+    match persist_config_edits(.Toggle { key: "bar.show" }, cfg.clone()) {
+        .Ok(edits) => assert edits[0].1 == "false",
+        .Err(_) => assert false,
+    }
+    match persist_config_edits(.Unset { key: "bar.show" }, cfg) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+}
+
+test "persist monitor edits target the monitor table" {
+    let edits = persist_monitor_edits("DP-1", MonitorConfig {
+        scale: Option<f64>.Some(2.0),
+        enable: Option<bool>.Some(false),
+        tag_slots: Option<u32>.Some(5u32),
+    })
+    assert edits.len() == 3u64
+    assert edits[0].0 == "monitors.DP-1.scale"
+    assert edits[1] == ("monitors.DP-1.enable", "false")
+    assert edits[2] == ("monitors.DP-1.tag_slots", "5")
+}
+
+test "persist keyboard edits rewrite layouts and swapescape" {
+    let cfg = ipt_config()
+    match persist_keyboard_edits(.Set { layouts: ["us", "de(nodeadkeys)"] }, cfg.clone()) {
+        .Ok(edits) => {
+            assert edits.len() == 1u64
+            assert edits[0].0 == "keyboard.layouts"
+            assert edits[0].1.contains("nodeadkeys")
+        }
+        .Err(_) => assert false,
+    }
+    match persist_keyboard_edits(.SwapEscape { enabled: true }, cfg.clone()) {
+        .Ok(edits) => assert edits[0] == ("keyboard.swapescape", "true"),
+        .Err(_) => assert false,
+    }
+    // Runtime-only commands are refused.
+    match persist_keyboard_edits(.Next, cfg) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+}
+
+test "persist input edits require a device identifier" {
+    match persist_input_edits(.Tap { state: true, identifier: Option<str>.Some("mouse".clone()) }) {
+        .Ok(edits) => assert edits[0] == ("input.mouse.tap", "true"),
+        .Err(_) => assert false,
+    }
+    match persist_input_edits(.Tap { state: true, identifier: Option<str>.None }) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    match persist_input_edits(.Devices) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+}
+
+test "persist edits patch the file and validate the result" {
+    let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/cfg")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move env) } {
+        let _ = try { std.sys.Fs.make_dir_all("/cfg/instantwm")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.write_text("/cfg/instantwm/config.toml", "[bar]\nshow = true\n")? } catch { std.sys.IoError { .. } => () }
+
+        let resp = persist_edits([("bar.show".clone(), "false".clone())])
+        assert resp == Response.Ok
+        let text = try { std.sys.Fs.read_text("/cfg/instantwm/config.toml")? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        assert text.contains("show = false")
+
+        // A syntactically invalid value is not written.
+        let bad = persist_edits([("bar.show".clone(), "{ not toml".clone())])
+        match bad { .Err(_) => {}, _ => assert false }
+        let after = try { std.sys.Fs.read_text("/cfg/instantwm/config.toml")? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        assert after == text
+    }
+}
+
+test "persist edits create a missing config file" {
+    let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/fresh")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move env) } {
+        let resp = persist_edits([("bar.show".clone(), "false".clone())])
+        assert resp == Response.Ok
+        let text = try { std.sys.Fs.read_text("/fresh/instantwm/config.toml")? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        assert text.contains("show = false")
+    }
+}
+
+test "route persist commands answer without touching the real config" {
+    provide { std.sys.Host } {
+        let s = ipt_state()
+        // An unsupported edit is refused before any file access.
+        let (resp, _) = route_command(mut s, .PersistConfig(.Unset { key: "bar.show" }))
+        match resp { .Err(_) => {}, _ => assert false }
+        let (resp2, _) = route_command(mut s, .PersistInput(.Tap { state: true, identifier: Option<str>.None }))
+        match resp2 { .Err(_) => {}, _ => assert false }
+    }
+}
