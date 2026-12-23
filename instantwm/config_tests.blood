@@ -1,0 +1,257 @@
+namespace instantwm
+
+test "defaults match the Rust original" {
+    let c = EffectiveConfig.defaults(.None, .None)
+    assert c.theme == "catppuccin-mocha"
+    assert c.window.border_width == 3
+    assert c.window.snap_threshold == 32
+    assert c.window.ffm == .Normal
+    assert c.window.ffm_float
+    assert c.bar.show
+    assert c.bar.tag_slots == 9
+    assert c.bar.startmenu_size == 30
+    assert c.layout.inner_gap == 0
+    assert c.layout.smart_gaps
+    assert c.layout.new_window_placement == .AutoResize
+    assert c.tags.count == 20
+    assert c.focus.horizontal_edge == .Overflow
+    assert c.focus.vertical_edge == .Wrap
+    assert c.animations.enabled
+    assert c.animations.speed == 1.0
+    assert c.cursor.theme == "Adwaita"
+    assert c.cursor.size == 24
+    assert c.keyboard.layouts[0].name == "us"
+    assert c.fonts.text_family == "Inter" && c.fonts.icon_size == 16.0
+}
+
+test "theme palettes resolve and differ" {
+    let mocha = color_config_for_theme("catppuccin-mocha")
+    let latte = color_config_for_theme("catppuccin-latte")
+    assert mocha.status.background != latte.status.background
+    // every theme resolves without fallback
+    for name in theme_names().view_of() {
+        let _ = color_config_for_theme(name.clone())
+    }
+    // close-button detail contrasts with fill for every theme
+    for name in theme_names().view_of() {
+        let cc = color_config_for_theme(name.clone())
+        assert cc.close_button.normal.normal.background != cc.close_button.normal.normal.detail
+        assert cc.close_button.hover.normal.background != cc.close_button.hover.normal.detail
+    }
+}
+
+test "bar height from fonts" {
+    let f = FontsCfg.default()
+    // line = max(ceil(16*1.3)=21, ceil(16)+2=18) = 21; auto = 33
+    assert bar_height_for_fonts(f, 0) == 33
+    assert bar_height_for_fonts(f, 40) == 40
+    assert bar_height_for_fonts(f, 1) == 26
+}
+
+test "toml basic sections" {
+    let text = """
+theme = "nord"
+[window]
+border_width_px = 5
+snap_threshold = 10
+focus_follows_mouse = "off"
+[bar]
+tag_slots = 5
+show = false
+[layout]
+inner_gap = 8
+outer_gap = 4
+new_window_placement = "force"
+[tags]
+count = 9
+names = ["a", "b"]
+show_icons = true
+[focus]
+horizontal_edge = "wrap"
+"""
+    let load = parse_config(text, .None, .None)
+    assert load.errors.is_empty()
+    let c = load.config
+    assert c.theme == "nord"
+    assert c.window.border_width == 5
+    assert c.window.snap_threshold == 10
+    assert c.window.ffm == .Off
+    assert c.bar.tag_slots == 5
+    assert !c.bar.show
+    assert c.layout.inner_gap == 8
+    assert c.layout.outer_gap == 4
+    assert c.layout.new_window_placement == .Force
+    assert c.tags.count == 9
+    assert c.tags.names == ["a", "b"]
+    assert c.tags.show_icons
+    assert c.focus.horizontal_edge == .Wrap
+}
+
+test "toml validation errors" {
+    let text = """
+[bar]
+tag_slots = 25
+[layout]
+keyboard_resize_step = 0.9
+[tags]
+count = 50
+"""
+    let load = parse_config(text, .None, .None)
+    assert load.errors.len() == 3
+    // invalid values keep the defaults
+    assert load.config.bar.tag_slots == 9
+    assert load.config.tags.count == 20
+}
+
+test "keybind merge: user wins in place, none removes" {
+    let defaults = default_keybinds()
+    let entry = Keybind { mods: MOD_SUPER, keysym: 104, action: named_action("focus_right"), origin: .User }
+    let merged = merge_keybinds(defaults.clone(), [entry])
+    assert merged.len() == defaults.len()
+    assert find_keybind(merged.clone(), MOD_SUPER, 104) == .Some(named_action("focus_right"))
+    let removal = Keybind { mods: MOD_SUPER, keysym: 104, action: .None, origin: .User }
+    let removed = merge_keybinds(merged.clone(), [removal])
+    assert removed.len() == merged.len() - 1
+    assert find_keybind(removed, MOD_SUPER, 104).is_none()
+    // new chord appends
+    let extra = Keybind { mods: MOD_SUPER | MOD_CONTROL, keysym: 122, action: named_action("quit"), origin: .User }
+    assert merge_keybinds(defaults, [extra]).len() == removed.len() + 2
+}
+
+test "tag chords are generated for 1..9" {
+    let binds = default_keybinds()
+    // Super+1 views tag 1
+    assert find_keybind(binds.clone(), MOD_SUPER, 49) == .Some(.ViewTag(1))
+    // Super+Shift+9 sets client tag 9
+    assert find_keybind(binds.clone(), MOD_SUPER | MOD_SHIFT, 57) == .Some(.SetClientTag(9))
+    // Super+Ctrl+Shift+5 toggles client tag 5
+    assert find_keybind(binds.clone(), MOD_SUPER | MOD_CONTROL | MOD_SHIFT, 53) == .Some(.ToggleClientTag(5))
+}
+
+test "keysym names" {
+    assert keysym_from_name("Return") == .Some(XK_RETURN)
+    assert keysym_from_name("Escape") == .Some(XK_ESCAPE)
+    assert keysym_from_name("a") == .Some(97)
+    assert keysym_from_name("F4") == .Some(XK_F4)
+    assert keysym_from_name("nonsense-key") == .None
+}
+
+test "action spec parsing" {
+    assert parse_action_spec("view_tag 3") == .Some(.ViewTag(3))
+    assert parse_action_spec("toggle_tag 2") == .Some(.ToggleClientTag(2))
+    assert parse_action_spec("none") == .Some(.None)
+    match parse_action_spec("set_layout grid") {
+        .Some(.Named(c)) => assert c.name == "set_layout" && c.args == ["grid"],
+        _ => assert false,
+    }
+}
+
+test "keybind toml decoding" {
+    let text = """
+[[keybinds]]
+modifiers = ["super", "shift"]
+key = "q"
+action = "quit"
+
+[[keybinds]]
+modifiers = ["super"]
+key = "c"
+action = { set_layout = "grid" }
+
+[[keybinds]]
+modifiers = ["super"]
+key = "x"
+action = ["spawn", "foot", "-e", "htop"]
+"""
+    let load = parse_config(text, .None, .None)
+    assert load.errors.is_empty()
+    let binds = load.config.global_keybinds
+    assert find_keybind(binds.clone(), MOD_SUPER | MOD_SHIFT, 113) == .Some(named_action("quit"))
+    match find_keybind(binds.clone(), MOD_SUPER, 99) {
+        .Some(.Named(c)) => assert c.name == "set_layout" && c.args == ["grid"],
+        _ => assert false,
+    }
+    match find_keybind(binds, MOD_SUPER, 120) {
+        .Some(.Named(c)) => assert c.name == "spawn" && c.args == ["foot", "-e", "htop"],
+        _ => assert false,
+    }
+}
+
+test "tag template pads names and icons" {
+    let cfg = TagsCfg { count: 4, names: ["web", "code"], icons: ["", "x"], show_icons: false }
+    let tmpl = tag_template(cfg)
+    assert tmpl.len() == 4
+    assert tmpl[0].name == "web"
+    assert tmpl[1].name == "code"
+    assert tmpl[2].name == "3"
+    assert tmpl[3].icon == ""
+}
+
+test "modes: built-ins and user merge" {
+    let text = """
+[modes.mymode]
+description = "my mode"
+keybinds = []
+"""
+    let load = parse_config(text, .None, .None)
+    assert load.errors.is_empty()
+    let modes = load.config.modes
+    assert modes.lookup("prefix").is_some()
+    assert modes.lookup("desktop").is_some()
+    assert modes.lookup("placement").is_some()
+    match modes.lookup("mymode") {
+        .Some(md) => assert md.description == "my mode" && !md.transient,
+        .None => assert false,
+    }
+}
+
+test "monitor config parsing" {
+    let text = """
+[monitors."DP-1"]
+resolution = "2560x1440"
+refresh_rate = 144.0
+position = "1920,0"
+scale = 1.5
+[monitors."HDMI-A-1"]
+position = "left-of:DP-1"
+mirror = "DP-1"
+"""
+    let load = parse_config(text, .None, .None)
+    assert load.errors.is_empty()
+    let mons = load.config.monitors
+    match mons.lookup("DP-1") {
+        .Some(p) => {
+            assert p.resolution == .Some(Size { w: 2560, h: 1440 })
+            assert p.refresh_rate == .Some(144.0)
+            assert p.scale == .Some(1.5)
+        }
+        .None => assert false,
+    }
+    match mons.lookup("HDMI-A-1") {
+        .Some(p) => {
+            assert p.has_mirror_key
+            assert p.mirror == .Some("DP-1")
+        }
+        .None => assert false,
+    }
+}
+
+test "rules from toml are prepended to defaults" {
+    let text = """
+[[rules]]
+class = "MyApp"
+floating = "float-center"
+[rules.geometry]
+x = 10
+y = 20
+width = 300
+height = 200
+"""
+    let load = parse_config(text, .None, .None)
+    let rules = load.config.rules
+    assert rules.len() == 15
+    let first = rules[0].clone()
+    assert first.class_name == .Some("MyApp")
+    assert first.float == .Some(.FloatCenter)
+    assert first.geometry == .Some(RuleGeometry { x: 10, y: 20, w: 300, h: 200 })
+}

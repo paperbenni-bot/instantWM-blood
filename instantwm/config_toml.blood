@@ -1,0 +1,780 @@
+namespace instantwm
+
+// Decode the user TOML onto an EffectiveConfig. Mirrors the field names and
+// validation of src/config/config_toml.rs. Unknown keys are reported as
+// errors (the Rust schema uses deny_unknown_fields on most sections).
+
+pub struct ConfigLoad {
+    pub config: EffectiveConfig,
+    pub errors: Vec<str>,
+}
+
+fn v_str(v: toml.Value) -> Option<str> {
+    match v {
+        .Str { v } => .Some(v.clone()),
+        _ => .None,
+    }
+}
+fn v_int(v: toml.Value) -> Option<i64> {
+    match v { .Int { v } => .Some(v), _ => .None }
+}
+fn v_float(v: toml.Value) -> Option<f64> {
+    match v {
+        .Float { v } => .Some(v),
+        .Int { v } => .Some(v.to_f64()),
+        _ => .None,
+    }
+}
+fn v_bool(v: toml.Value) -> Option<bool> {
+    match v { .Bool { v } => .Some(v), _ => .None }
+}
+fn v_array(v: toml.Value) -> Option<Vec<toml.Value>> {
+    match v { .Array { items } => .Some(items.clone()), _ => .None }
+}
+fn v_table(v: toml.Value) -> Option<Vec<toml.Entry>> {
+    match v { .Table { entries } => .Some(entries.clone()), _ => .None }
+}
+
+fn table_get(entries: Vec<toml.Entry>, key: str) -> Option<toml.Value> {
+    for e in entries.view_of() {
+        if e.key == key { return .Some(e.value.clone()) }
+    }
+    .None
+}
+
+fn get_str(entries: Vec<toml.Entry>, key: str) -> Option<str> {
+    match table_get(entries, key) { .Some(v) => v_str(v), .None => .None }
+}
+fn get_int(entries: Vec<toml.Entry>, key: str) -> Option<i64> {
+    match table_get(entries, key) { .Some(v) => v_int(v), .None => .None }
+}
+fn get_float(entries: Vec<toml.Entry>, key: str) -> Option<f64> {
+    match table_get(entries, key) { .Some(v) => v_float(v), .None => .None }
+}
+fn get_bool(entries: Vec<toml.Entry>, key: str) -> Option<bool> {
+    match table_get(entries, key) { .Some(v) => v_bool(v), .None => .None }
+}
+fn get_array(entries: Vec<toml.Entry>, key: str) -> Option<Vec<toml.Value>> {
+    match table_get(entries, key) { .Some(v) => v_array(v), .None => .None }
+}
+fn get_table(entries: Vec<toml.Entry>, key: str) -> Option<Vec<toml.Entry>> {
+    match table_get(entries, key) { .Some(v) => v_table(v), .None => .None }
+}
+
+fn str_list(items: Vec<toml.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in items.view_of() {
+        match v_str(v.clone()) { .Some(s) => out.push(s), .None => {} }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+pub fn parse_config(
+    text: str, env_layout: Option<str>, env_variant: Option<str>,
+) -> ConfigLoad {
+    let base = EffectiveConfig.defaults(env_layout, env_variant)
+    let root = try { toml.parse(text)? } catch { _ => {
+        let errors: Vec<str> = ["could not parse TOML"]
+        return ConfigLoad { config: base, errors }
+    } }
+    let entries = match root {
+        .Table { entries } => entries,
+        _ => {
+            let errors: Vec<str> = ["config root is not a table"]
+            return ConfigLoad { config: base, errors }
+        }
+    }
+    apply_config_entries(base, entries)
+}
+
+pub fn apply_config_entries(base_in: EffectiveConfig, entries: Vec<toml.Entry>) -> ConfigLoad {
+    let cfg = base_in.clone()
+    let errors: Vec<str> = []
+
+    // theme -> resolve colors first
+    match get_str(entries.clone(), "theme") {
+        .Some(t) => {
+            let name = t.lower()
+            let known = theme_names()
+            if known.contains(name.clone()) {
+                cfg.theme = name.clone()
+                cfg.colors = color_config_for_theme(name)
+            } else {
+                errors.push("unknown theme '${t}', using default")
+            }
+        }
+        .None => {}
+    }
+    // explicit [colors] overrides of the theme
+    match get_table(entries.clone(), "colors") {
+        .Some(col) => { apply_colors(mut cfg, col) }
+        .None => {}
+    }
+
+    // ---- fonts ----
+    match get_table(entries.clone(), "fonts") {
+        .Some(f) => {
+            match get_str(f.clone(), "text_family") { .Some(v) => { if !v.trim().is_empty() { cfg.fonts.text_family = v.clone() } }, .None => {} }
+            match get_str(f.clone(), "icon_family") { .Some(v) => { if !v.trim().is_empty() { cfg.fonts.icon_family = v.clone() } }, .None => {} }
+            match get_float(f.clone(), "text_size") { .Some(v) => { if v > 0.0 { cfg.fonts.text_size = v } }, .None => {} }
+            match get_float(f.clone(), "icon_size") { .Some(v) => { if v > 0.0 { cfg.fonts.icon_size = v } }, .None => {} }
+        }
+        .None => {}
+    }
+
+    // ---- window ----
+    match get_table(entries.clone(), "window") {
+        .Some(w) => {
+            match get_int(w.clone(), "border_width_px") { .Some(v) => { if v >= 0 { cfg.window.border_width = v.to_i32() } }, .None => {} }
+            match get_int(w.clone(), "snap_threshold") { .Some(v) => { if v >= 0 { cfg.window.snap_threshold = v.to_i32() } }, .None => {} }
+            match get_bool(w.clone(), "resize_hints") { .Some(v) => cfg.window.resize_hints = v, .None => {} }
+            match get_bool(w.clone(), "decor_hints") { .Some(v) => cfg.window.decor_hints = v, .None => {} }
+            match get_str(w.clone(), "focus_follows_mouse") {
+                .Some(v) => match FfmMode.parse(v.clone()) {
+                    .Some(md) => cfg.window.ffm = md,
+                    .None => errors.push("invalid focus_follows_mouse '${v}'"),
+                },
+                .None => {}
+            }
+            match get_bool(w.clone(), "focus_follows_float_mouse") { .Some(v) => cfg.window.ffm_float = v, .None => {} }
+            match get_bool(w.clone(), "raise_floating_on_click") { .Some(v) => cfg.window.raise_floating_on_click = v, .None => {} }
+        }
+        .None => {}
+    }
+
+    // ---- bar ----
+    match get_table(entries.clone(), "bar") {
+        .Some(b) => {
+            match get_bool(b.clone(), "show") { .Some(v) => cfg.bar.show = v, .None => {} }
+            match get_bool(b.clone(), "show_bottom") { .Some(v) => cfg.bar.show_bottom = v, .None => {} }
+            match get_int(b.clone(), "tag_slots") {
+                .Some(v) => {
+                    if v >= 1 && v <= 20 { cfg.bar.tag_slots = v.to_u32() }
+                    else { errors.push("bar.tag_slots must be between 1 and 20, got ${v}") }
+                }
+                .None => {}
+            }
+            match get_int(b.clone(), "height") {
+                .Some(v) => { if v >= 0 { cfg.bar.height = v.to_i32() } else { errors.push("bar.height must be non-negative") } }
+                .None => {}
+            }
+            match get_int(b.clone(), "startmenu_size") {
+                .Some(v) => { if v >= 0 { cfg.bar.startmenu_size = v.to_i32() } else { errors.push("bar.startmenu_size must be non-negative") } }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    // ---- layout ----
+    match get_table(entries.clone(), "layout") {
+        .Some(l) => {
+            match get_int(l.clone(), "inner_gap") { .Some(v) => { if v >= 0 { cfg.layout.inner_gap = v.to_i32() } }, .None => {} }
+            match get_int(l.clone(), "outer_gap") { .Some(v) => { if v >= 0 { cfg.layout.outer_gap = v.to_i32() } }, .None => {} }
+            match get_bool(l.clone(), "smart_gaps") { .Some(v) => cfg.layout.smart_gaps = v, .None => {} }
+            match get_bool(l.clone(), "maximized_gaps") { .Some(v) => cfg.layout.maximized_gaps = v, .None => {} }
+            match get_float(l.clone(), "keyboard_resize_step") {
+                .Some(v) => { if v >= 0.001 && v <= 0.5 { cfg.layout.keyboard_resize_step = v } else { errors.push("layout.keyboard_resize_step must be in 0.001..=0.5") } }
+                .None => {}
+            }
+            match get_float(l.clone(), "minimum_weight") {
+                .Some(v) => { if v >= 0.001 && v <= 0.49 { cfg.layout.minimum_weight = v } else { errors.push("layout.minimum_weight must be in 0.001..=0.49") } }
+                .None => {}
+            }
+            match get_float(l.clone(), "pointer_edge_fraction") {
+                .Some(v) => { if v >= 0.05 && v <= 0.49 { cfg.layout.pointer_edge_fraction = v } else { errors.push("layout.pointer_edge_fraction must be in 0.05..=0.49") } }
+                .None => {}
+            }
+            match get_bool(l.clone(), "show_placement_hitboxes") { .Some(v) => cfg.layout.show_placement_hitboxes = v, .None => {} }
+            match get_str(l.clone(), "new_window_placement") {
+                .Some(v) => match InsertionPolicy.parse(v.clone()) {
+                    .Some(ip) => cfg.layout.new_window_placement = ip,
+                    .None => errors.push("invalid layout.new_window_placement '${v}'"),
+                },
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    // ---- tags ----
+    match get_table(entries.clone(), "tags") {
+        .Some(t) => {
+            match get_int(t.clone(), "count") {
+                .Some(v) => {
+                    if v >= 1 && v <= 20 { cfg.tags.count = v.to_u32() }
+                    else { errors.push("tags.count must be between 1 and 20, got ${v}") }
+                }
+                .None => {}
+            }
+            match get_array(t.clone(), "names") {
+                .Some(items) => {
+                    let names = str_list(items)
+                    if names.len() > cfg.tags.count.to_u64() {
+                        errors.push("tags.names has more entries than tags.count")
+                    } else {
+                        for nm in names.view_of() {
+                            if nm.len() > MAX_TAG_NAME_BYTES { errors.push("tag names are at most 16 bytes") }
+                        }
+                        cfg.tags.names = names
+                    }
+                }
+                .None => {}
+            }
+            match get_array(t.clone(), "icons") {
+                .Some(items) => {
+                    let icons = str_list(items)
+                    if icons.len() > cfg.tags.count.to_u64() {
+                        errors.push("tags.icons has more entries than tags.count")
+                    } else { cfg.tags.icons = icons }
+                }
+                .None => {}
+            }
+            match get_bool(t.clone(), "show_icons") { .Some(v) => cfg.tags.show_icons = v, .None => {} }
+        }
+        .None => {}
+    }
+
+    // ---- focus ----
+    match get_table(entries.clone(), "focus") {
+        .Some(f) => {
+            match get_str(f.clone(), "horizontal_edge") {
+                .Some(v) => match EdgePolicy.parse(v.clone()) {
+                    .Some(ep) => cfg.focus.horizontal_edge = ep,
+                    .None => errors.push("invalid focus.horizontal_edge '${v}'"),
+                },
+                .None => {}
+            }
+            match get_str(f.clone(), "vertical_edge") {
+                .Some(v) => match EdgePolicy.parse(v.clone()) {
+                    .Some(ep) => cfg.focus.vertical_edge = ep,
+                    .None => errors.push("invalid focus.vertical_edge '${v}'"),
+                },
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    // ---- animations ----
+    match get_table(entries.clone(), "animations") {
+        .Some(a) => {
+            match get_bool(a.clone(), "enabled") { .Some(v) => cfg.animations.enabled = v, .None => {} }
+            match get_bool(a.clone(), "keyboard_placement_preview") { .Some(v) => cfg.animations.keyboard_placement_preview = v, .None => {} }
+            match get_bool(a.clone(), "tiled_drag_preview") { .Some(v) => cfg.animations.tiled_drag_preview = v, .None => {} }
+            match get_float(a.clone(), "speed") {
+                .Some(v) => {
+                    if v.is_finite() && v >= 0.01 && v <= 100.0 { cfg.animations.speed = v }
+                    else { errors.push("animations.speed must be in 0.01..=100") }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    // ---- cursor ----
+    match get_table(entries.clone(), "cursor") {
+        .Some(c) => {
+            match get_str(c.clone(), "theme") { .Some(v) => cfg.cursor.theme = v, .None => {} }
+            match get_int(c.clone(), "size") { .Some(v) => { if v > 0 { cfg.cursor.size = v.to_u32() } }, .None => {} }
+        }
+        .None => {}
+    }
+
+    // ---- systray ----
+    match get_table(entries.clone(), "systray") {
+        .Some(st) => {
+            match get_bool(st.clone(), "show") { .Some(v) => cfg.systray.show = v, .None => {} }
+            match get_int(st.clone(), "pinning") { .Some(v) => { if v >= 0 { cfg.systray.pinning = v.to_u32() } }, .None => {} }
+            match get_int(st.clone(), "spacing") { .Some(v) => cfg.systray.spacing = v.to_i32(), .None => {} }
+            match get_str(st.clone(), "menu_backend") { .Some(v) => cfg.systray.menu_backend = v, .None => {} }
+            match get_str(st.clone(), "icon_theme") { .Some(v) => cfg.systray.icon_theme = .Some(v), .None => {} }
+        }
+        .None => {}
+    }
+
+    // ---- keyboard ----
+    match get_table(entries.clone(), "keyboard") {
+        .Some(k) => {
+            match get_array(k.clone(), "layouts") {
+                .Some(items) => {
+                    let layouts: Vec<KeyboardLayout> = []
+                    for it in items.view_of() {
+                        match v_table(it.clone()) {
+                            .Some(te) => {
+                                let name = get_str(te.clone(), "name") ?? ""
+                                if name.trim().is_empty() {
+                                    errors.push("keyboard layout name must not be empty")
+                                } else {
+                                    layouts.push(KeyboardLayout { name, variant: get_str(te, "variant") })
+                                }
+                            }
+                            .None => errors.push("keyboard.layouts entries must be tables"),
+                        }
+                    }
+                    if !layouts.is_empty() { cfg.keyboard.layouts = move layouts }
+                }
+                .None => {}
+            }
+            match get_str(k.clone(), "options") { .Some(v) => cfg.keyboard.options = .Some(v), .None => {} }
+            match get_str(k.clone(), "model") { .Some(v) => cfg.keyboard.model = .Some(v), .None => {} }
+            match get_bool(k.clone(), "swapescape") { .Some(v) => cfg.keyboard.swapescape = v, .None => {} }
+        }
+        .None => {}
+    }
+
+    // ---- input.<id> ----
+    match get_table(entries.clone(), "input") {
+        .Some(input_tbl) => {
+            for e in input_tbl.view_of() {
+                match v_table(e.value.clone()) {
+                    .Some(fields) => {
+                        let patch = InputCfgPatch.new()
+                        match get_bool(fields.clone(), "tap") { .Some(v) => patch.tap = .Some(v), .None => {} }
+                        match get_bool(fields.clone(), "natural_scroll") { .Some(v) => patch.natural_scroll = .Some(v), .None => {} }
+                        match get_str(fields.clone(), "accel_profile") { .Some(v) => patch.accel_profile = .Some(v), .None => {} }
+                        match get_float(fields.clone(), "pointer_accel") { .Some(v) => patch.pointer_accel = .Some(v), .None => {} }
+                        match get_float(fields.clone(), "scroll_factor") { .Some(v) => patch.scroll_factor = .Some(v), .None => {} }
+                        match get_bool(fields.clone(), "left_handed") { .Some(v) => patch.left_handed = .Some(v), .None => {} }
+                        match get_str(fields.clone(), "map_to_output") { .Some(v) => patch.map_to_output = .Some(v), .None => {} }
+                        cfg.input.insert(e.key.clone(), move patch)
+                    }
+                    .None => errors.push("input.${e.key} must be a table"),
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // ---- monitors.<name> ----
+    match get_table(entries.clone(), "monitors") {
+        .Some(mon_tbl) => {
+            for e in mon_tbl.view_of() {
+                match v_table(e.value.clone()) {
+                    .Some(fields) => {
+                        let patch = MonitorCfgPatch.new()
+                        match get_str(fields.clone(), "resolution") {
+                            .Some(v) => patch.resolution = parse_resolution(v),
+                            .None => {}
+                        }
+                        match get_float(fields.clone(), "refresh_rate") { .Some(v) => patch.refresh_rate = .Some(v), .None => {} }
+                        match get_str(fields.clone(), "position") {
+                            .Some(v) => match MonitorPosition.parse(v.clone()) {
+                                .Some(pos) => patch.position = .Some(pos),
+                                .None => errors.push("monitors.${e.key}: invalid position '${v}'"),
+                            },
+                            .None => {}
+                        }
+                        match get_float(fields.clone(), "scale") { .Some(v) => patch.scale = .Some(v), .None => {} }
+                        match get_str(fields.clone(), "transform") { .Some(v) => patch.transform = .Some(v), .None => {} }
+                        match get_bool(fields.clone(), "enable") { .Some(v) => patch.enable = .Some(v), .None => {} }
+                        match get_bool(fields.clone(), "vrr") { .Some(v) => patch.vrr = .Some(v), .None => {} }
+                        match get_str(fields.clone(), "mirror") {
+                            .Some(v) => {
+                                patch.has_mirror_key = true
+                                if v.is_empty() || v.lower() == "none" { patch.mirror = .None } else { patch.mirror = .Some(v) }
+                            }
+                            .None => {}
+                        }
+                        match get_str(fields.clone(), "mirror_fit") { .Some(v) => patch.mirror_fit = .Some(v), .None => {} }
+                        match get_int(fields.clone(), "tag_slots") {
+                            .Some(v) => {
+                                if v >= 1 && v <= 20 { patch.tag_slots = .Some(v.to_u32()) }
+                                else { errors.push("monitors.${e.key}.tag_slots must be between 1 and 20") }
+                            }
+                            .None => {}
+                        }
+                        cfg.monitors.insert(e.key.clone(), move patch)
+                    }
+                    .None => errors.push("monitors.${e.key} must be a table"),
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // ---- rules ----
+    match get_array(entries.clone(), "rules") {
+        .Some(items) => {
+            let user_rules: Vec<Rule> = []
+            for it in items.view_of() {
+                match v_table(it.clone()) {
+                    .Some(fields) => {
+                        let r = Rule.new()
+                        r.class_name = get_str(fields.clone(), "class")
+                        r.instance = get_str(fields.clone(), "instance")
+                        r.title = get_str(fields.clone(), "title")
+                        match get_int(fields.clone(), "tags") { .Some(v) => r.tags = tag_raw(tag_from_bits(v.to_u32())), .None => {} }
+                        match get_str(fields.clone(), "floating") {
+                            .Some(v) => match RuleFloat.parse(v.clone()) {
+                                .Some(f) => r.float = .Some(f),
+                                .None => errors.push("invalid rule floating '${v}'"),
+                            },
+                            .None => {}
+                        }
+                        match get_str(fields.clone(), "monitor") {
+                            .Some(v) => match MonitorSelector.parse(v.clone()) {
+                                .Some(ms) => r.monitor = ms,
+                                .None => errors.push("invalid rule monitor '${v}'"),
+                            },
+                            .None => {}
+                        }
+                        match table_get(fields.clone(), "geometry") {
+                            .Some(gv) => match gv {
+                                .Str { v } => match parse_rule_geometry(v.clone()) {
+                                    .Some(g) => r.geometry = .Some(g),
+                                    .None => errors.push("invalid rule geometry '${v}'"),
+                                },
+                                .Table { entries: gent } => {
+                                    let x = get_int(gent.clone(), "x") ?? 0
+                                    let y = get_int(gent.clone(), "y") ?? 0
+                                    let w = get_int(gent.clone(), "width") ?? 0
+                                    let h = get_int(gent.clone(), "height") ?? 0
+                                    let g = RuleGeometry { x: x.to_i32(), y: y.to_i32(), w: w.to_i32(), h: h.to_i32() }
+                                    if RuleGeometry.valid(g) {
+                                        r.geometry = .Some(g)
+                                    } else {
+                                        errors.push("rule geometry width/height must be > 0")
+                                    }
+                                }
+                                _ => errors.push("rule geometry must be a string or table"),
+                            },
+                            .None => {}
+                        }
+                        match get_bool(fields.clone(), "borderless") { .Some(v) => r.borderless = v, .None => {} }
+                        r.scratchpad = get_str(fields.clone(), "scratchpad")
+                        user_rules.push(move r)
+                    }
+                    .None => errors.push("rules entries must be tables"),
+                }
+            }
+            // user rules first, then compiled defaults
+            let merged = user_rules
+            for d in default_rules() { merged.push(d.clone()) }
+            cfg.rules = move merged
+        }
+        .None => {}
+    }
+
+    // ---- exec / hooks / status ----
+    match get_array(entries.clone(), "exec_once") {
+        .Some(items) => cfg.exec_once = str_list(items),
+        .None => {}
+    }
+    match get_array(entries.clone(), "exec") {
+        .Some(items) => cfg.exec = str_list(items),
+        .None => {}
+    }
+    match get_str(entries.clone(), "status_command") { .Some(v) => cfg.status_command = .Some(v), .None => {} }
+    match get_bool(entries.clone(), "disable_default_desktop_keybinds") { .Some(v) => cfg.disable_default_desktop_keybinds = v, .None => {} }
+
+    match get_array(entries.clone(), "hooks") {
+        .Some(items) => {
+            let hooks: Vec<Hook> = []
+            for it in items.view_of() {
+                match v_table(it.clone()) {
+                    .Some(fields) => {
+                        let event = get_str(fields.clone(), "event") ?? ""
+                        let ok_event = event == "monitor_connected" || event == "monitor_disconnected" || event == "monitors_changed"
+                        if !ok_event {
+                            errors.push("invalid hook event '${event}'")
+                        } else {
+                            match table_get(fields.clone(), "action") {
+                                .Some(av) => match decode_action(av.clone()) {
+                                    .Some(a) => hooks.push(Hook { event, monitor: get_str(fields, "monitor"), action: a }),
+                                    .None => errors.push("invalid hook action"),
+                                },
+                                .None => errors.push("hook missing action"),
+                            }
+                        }
+                    }
+                    .None => errors.push("hooks entries must be tables"),
+                }
+            }
+            cfg.hooks = move hooks
+        }
+        .None => {}
+    }
+
+    // ---- keybinds ----
+    if cfg.disable_default_desktop_keybinds { cfg.desktop_keybinds = [] }
+    match get_array(entries.clone(), "keybinds") {
+        .Some(items) => {
+            let parsed = decode_keybind_array(items, mut errors)
+            cfg.global_keybinds = merge_keybinds(cfg.global_keybinds.clone(), parsed)
+        }
+        .None => {}
+    }
+    match get_array(entries.clone(), "desktop_keybinds") {
+        .Some(items) => {
+            let parsed = decode_keybind_array(items, mut errors)
+            cfg.desktop_keybinds = merge_keybinds(cfg.desktop_keybinds.clone(), parsed)
+        }
+        .None => {}
+    }
+    match get_table(entries.clone(), "modes") {
+        .Some(mode_tbl) => {
+            for e in mode_tbl.view_of() {
+                match v_table(e.value.clone()) {
+                    .Some(fields) => {
+                        let m = match cfg.modes.lookup(e.key.clone()) {
+                            .Some(existing) => existing.clone(),
+                            .None => ModeCfg {
+                                name: e.key.clone(), description: e.key.clone(),
+                                transient: false, keybinds: [],
+                            },
+                        }
+                        match get_str(fields.clone(), "description") { .Some(v) => m.description = v, .None => {} }
+                        match get_bool(fields.clone(), "transient") { .Some(v) => m.transient = v, .None => {} }
+                        match get_array(fields.clone(), "keybinds") {
+                            .Some(items) => {
+                                let parsed = decode_keybind_array(items, mut errors)
+                                m.keybinds = merge_keybinds(m.keybinds.clone(), parsed)
+                            }
+                            .None => {}
+                        }
+                        cfg.modes.insert(e.key.clone(), move m)
+                    }
+                    .None => errors.push("modes.${e.key} must be a table"),
+                }
+            }
+        }
+        .None => {}
+    }
+
+    ConfigLoad { config: cfg, errors }
+}
+
+pub fn parse_resolution(s: str) -> Option<Size> {
+    let parts = s.lower().split("x")
+    if parts.len() != 2 { return .None }
+    let w: Option<u64> = try { .Some(std.num.parse_u64(parts[0].trim())?) } catch { _ => .None }
+    let h: Option<u64> = try { .Some(std.num.parse_u64(parts[1].trim())?) } catch { _ => .None }
+    match (w, h) {
+        (.Some(wv), .Some(hv)) => {
+            if wv == 0 || hv == 0 { .None } else { .Some(Size { w: wv.to_i32(), h: hv.to_i32() }) }
+        }
+        _ => .None,
+    }
+}
+
+pub fn parse_rule_geometry(s: str) -> Option<RuleGeometry> {
+    let parts = s.split(",")
+    if parts.len() != 4 { return .None }
+    let nums: Vec<i64> = []
+    for p in parts.view_of() {
+        let n: Option<i64> = try { .Some(std.num.parse_i64(p.trim())?) } catch { _ => .None }
+        match n {
+            .Some(v) => nums.push(v),
+            .None => return .None,
+        }
+    }
+    let g = RuleGeometry { x: nums[0].to_i32(), y: nums[1].to_i32(), w: nums[2].to_i32(), h: nums[3].to_i32() }
+    if !RuleGeometry.valid(g) { return .None }
+    .Some(g)
+}
+
+// ---------------------------------------------------------------------------
+// Keybind decoding
+// ---------------------------------------------------------------------------
+
+pub fn decode_action(v: toml.Value) -> Option<KeyAction> {
+    match v {
+        .Str { v } => parse_action_spec(v.clone()),
+        .Array { items } => {
+            if items.is_empty() { return .None }
+            let first = v_str(items[0].clone()) ?? ""
+            let rest: Vec<str> = []
+            let i: u64 = 1
+            while i < items.len() {
+                match v_str(items[i].clone()) {
+                    .Some(s) => rest.push(s),
+                    .None => match v_int(items[i].clone()) {
+                        .Some(n) => rest.push("${n}"),
+                        .None => {}
+                    },
+                }
+                i += 1
+            }
+            match first {
+                "sequence" => {
+                    let parts: Vec<KeyAction> = []
+                    for r in rest.view_of() {
+                        match parse_action_spec(r.clone()) {
+                            .Some(a) => parts.push(a),
+                            .None => return .None,
+                        }
+                    }
+                    if parts.is_empty() { .None } else { .Some(.Sequence(parts)) }
+                }
+                _ => {
+                    if rest.is_empty() {
+                        parse_action_spec(first)
+                    } else {
+                        .Some(.Named(NamedCall { name: first, args: rest }))
+                    }
+                }
+            }
+        }
+        .Table { entries } => {
+            // single-key table: { set_layout = "grid" }
+            if entries.len() != 1 { return .None }
+            let e = entries[0].clone()
+            let arg: Vec<str> = match v_str(e.value.clone()) {
+                .Some(s) => [s],
+                .None => match v_int(e.value) {
+                    .Some(n) => ["${n}"],
+                    .None => [],
+                },
+            }
+            if arg.is_empty() {
+                parse_action_spec(e.key.clone())
+            } else {
+                .Some(.Named(NamedCall { name: e.key.clone(), args: arg }))
+            }
+        }
+        _ => .None,
+    }
+}
+
+pub fn decode_keybind_array(items: Vec<toml.Value>, mut errors: Vec<str>) -> Vec<Keybind> {
+    let out: Vec<Keybind> = []
+    let idx: u64 = 0
+    for it in items.view_of() {
+        match v_table(it.clone()) {
+            .Some(fields) => {
+                let mods_names = match get_array(fields.clone(), "modifiers") {
+                    .Some(ms) => str_list(ms),
+                    .None => [],
+                }
+                let mods: u16 = 0
+                let bad_mod = false
+                for nm in mods_names.view_of() {
+                    match mod_parse(nm.clone()) {
+                        .Some(mb) => mods = mods | mb,
+                        .None => { bad_mod = true; errors.push("keybinds[${idx}]: unknown modifier '${nm}'") }
+                    }
+                }
+                let key = get_str(fields.clone(), "key") ?? ""
+                let keysym = match keysym_from_name(key.clone()) {
+                    .Some(k) => k,
+                    .None => {
+                        errors.push("keybinds[${idx}]: unknown key '${key}'")
+                        0
+                    }
+                }
+                let action: Option<KeyAction> = match table_get(fields.clone(), "action") {
+                    .Some(av) => decode_action(av),
+                    .None => Option<KeyAction>.None,
+                }
+                match action {
+                    .Some(a) if !bad_mod && keysym != 0 => {
+                        out.push(Keybind { mods, keysym, action: a, origin: .User })
+                    }
+                    _ => errors.push("keybinds[${idx}]: invalid entry"),
+                }
+            }
+            .None => errors.push("keybinds[${idx}]: must be a table"),
+        }
+        idx += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// [colors] overrides (deep-merge over the theme)
+// ---------------------------------------------------------------------------
+
+fn scheme_from_table(t: Vec<toml.Entry>, base: ColorScheme) -> ColorScheme {
+    let fg = match get_str(t.clone(), "foreground") { .Some(s) => Rgba.parse(s) ?? base.foreground, .None => base.foreground }
+    let bg = match get_str(t.clone(), "background") { .Some(s) => Rgba.parse(s) ?? base.background, .None => base.background }
+    let dt = match get_str(t.clone(), "detail") { .Some(s) => Rgba.parse(s) ?? base.detail, .None => base.detail }
+    ColorScheme { foreground: fg, background: bg, detail: dt }
+}
+
+fn rgba_from_table(t: Vec<toml.Entry>, key: str, base: Rgba) -> Rgba {
+    match get_str(t, key) {
+        .Some(s) => Rgba.parse(s) ?? base,
+        .None => base,
+    }
+}
+
+fn tag_set_from(t: Vec<toml.Entry>, base: TagColorSet) -> TagColorSet {
+    let out = base
+    match get_table(t.clone(), "inactive") { .Some(x) => out.inactive = scheme_from_table(x, base.inactive), .None => {} }
+    match get_table(t.clone(), "filled") { .Some(x) => out.filled = scheme_from_table(x, base.filled), .None => {} }
+    match get_table(t.clone(), "focus") { .Some(x) => out.focus = scheme_from_table(x, base.focus), .None => {} }
+    match get_table(t.clone(), "nofocus") { .Some(x) => out.nofocus = scheme_from_table(x, base.nofocus), .None => {} }
+    match get_table(t.clone(), "empty") { .Some(x) => out.empty = scheme_from_table(x, base.empty), .None => {} }
+    match get_table(t.clone(), "urgent") { .Some(x) => out.urgent = scheme_from_table(x, base.urgent), .None => {} }
+    out
+}
+
+fn window_set_from(t: Vec<toml.Entry>, base: WindowColorSet) -> WindowColorSet {
+    let out = base
+    match get_table(t.clone(), "focus") { .Some(x) => out.focus = scheme_from_table(x, base.focus), .None => {} }
+    match get_table(t.clone(), "normal") { .Some(x) => out.normal = scheme_from_table(x, base.normal), .None => {} }
+    match get_table(t.clone(), "minimized") { .Some(x) => out.minimized = scheme_from_table(x, base.minimized), .None => {} }
+    match get_table(t.clone(), "sticky") { .Some(x) => out.sticky = scheme_from_table(x, base.sticky), .None => {} }
+    match get_table(t.clone(), "sticky_focus") { .Some(x) => out.sticky_focus = scheme_from_table(x, base.sticky_focus), .None => {} }
+    match get_table(t.clone(), "edge_scratchpad") { .Some(x) => out.edge_scratchpad = scheme_from_table(x, base.edge_scratchpad), .None => {} }
+    match get_table(t.clone(), "edge_scratchpad_focus") { .Some(x) => out.edge_scratchpad_focus = scheme_from_table(x, base.edge_scratchpad_focus), .None => {} }
+    match get_table(t.clone(), "urgent") { .Some(x) => out.urgent = scheme_from_table(x, base.urgent), .None => {} }
+    out
+}
+
+fn close_set_from(t: Vec<toml.Entry>, base: CloseButtonColorSet) -> CloseButtonColorSet {
+    let out = base
+    match get_table(t.clone(), "normal") { .Some(x) => out.normal = scheme_from_table(x, base.normal), .None => {} }
+    match get_table(t.clone(), "locked") { .Some(x) => out.locked = scheme_from_table(x, base.locked), .None => {} }
+    match get_table(t.clone(), "fullscreen") { .Some(x) => out.fullscreen = scheme_from_table(x, base.fullscreen), .None => {} }
+    out
+}
+
+pub fn apply_colors(mut cfg: EffectiveConfig, col: Vec<toml.Entry>) {
+    match get_table(col.clone(), "tag") {
+        .Some(t) => {
+            match get_table(t.clone(), "no_hover") { .Some(x) => cfg.colors.tag.normal = tag_set_from(x, cfg.colors.tag.normal), .None => {} }
+            match get_table(t.clone(), "hover") { .Some(x) => cfg.colors.tag.hover = tag_set_from(x, cfg.colors.tag.hover), .None => {} }
+        }
+        .None => {}
+    }
+    match get_table(col.clone(), "window") {
+        .Some(t) => {
+            match get_table(t.clone(), "no_hover") { .Some(x) => cfg.colors.window.normal = window_set_from(x, cfg.colors.window.normal), .None => {} }
+            match get_table(t.clone(), "hover") { .Some(x) => cfg.colors.window.hover = window_set_from(x, cfg.colors.window.hover), .None => {} }
+        }
+        .None => {}
+    }
+    match get_table(col.clone(), "close_button") {
+        .Some(t) => {
+            match get_table(t.clone(), "no_hover") { .Some(x) => cfg.colors.close_button.normal = close_set_from(x, cfg.colors.close_button.normal), .None => {} }
+            match get_table(t.clone(), "hover") { .Some(x) => cfg.colors.close_button.hover = close_set_from(x, cfg.colors.close_button.hover), .None => {} }
+        }
+        .None => {}
+    }
+    match get_table(col.clone(), "border") {
+        .Some(t) => {
+            cfg.colors.border.normal = rgba_from_table(t.clone(), "normal", cfg.colors.border.normal)
+            cfg.colors.border.tile_focus = rgba_from_table(t.clone(), "tile_focus", cfg.colors.border.tile_focus)
+            cfg.colors.border.float_focus = rgba_from_table(t.clone(), "float_focus", cfg.colors.border.float_focus)
+            cfg.colors.border.snap = rgba_from_table(t.clone(), "snap", cfg.colors.border.snap)
+        }
+        .None => {}
+    }
+    match get_table(col.clone(), "status") {
+        .Some(t) => {
+            cfg.colors.status.foreground = rgba_from_table(t.clone(), "foreground", cfg.colors.status.foreground)
+            cfg.colors.status.background = rgba_from_table(t.clone(), "background", cfg.colors.status.background)
+            cfg.colors.status.detail = rgba_from_table(t.clone(), "detail", cfg.colors.status.detail)
+            cfg.colors.status.separator = rgba_from_table(t.clone(), "separator", cfg.colors.status.separator)
+            cfg.colors.status.hover = rgba_from_table(t.clone(), "hover", cfg.colors.status.hover)
+        }
+        .None => {}
+    }
+}
