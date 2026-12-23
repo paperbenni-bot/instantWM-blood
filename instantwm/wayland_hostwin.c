@@ -220,10 +220,14 @@ void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
         }
     }
     /* keyboard-shortcuts-inhibit: an inhibited focused surface gets every key,
-     * the WM sees none of them (its bindings are suppressed). */
+     * the WM sees none of them (its bindings are suppressed). An exclusive
+     * layer-shell menu owns the keyboard the same way (Rust ShortcutSuppression
+     * ::ExclusiveLayer): the menu gets the key, WM bindings stay quiet. */
     {
         WmwlSurface *target = h->popup_grab != NULL ? h->popup_grab : h->focused;
-        if (target != NULL && target->shortcuts_inhibited > 0 && h->popup_grab == NULL) {
+        if (h->popup_grab == NULL
+            && ((target != NULL && target->shortcuts_inhibited > 0)
+                || layer_exclusive_focused(h))) {
             key_send_to_focus(h, evdev, pressed);
             return;
         }

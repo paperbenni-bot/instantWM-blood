@@ -106,6 +106,12 @@ static WmwlSurface *xwl_surface_for_xid(WmwlHost *h, xcb_window_t xid) {
 
 /* Forget X11 back-references to a surface that is going away. */
 void xwl_surface_gone(WmwlHost *h, WmwlSurface *s) {
+    if (s != NULL && h->xwl_kbd_id == s->id) {
+        /* An override-redirect menu surface died with the keyboard focus on
+         * it: hand the seat back before the id disappears. */
+        h->xwl_kbd_id = 0;
+        keyboard_focus_update(h);
+    }
     for (int i = 0; i < h->xwl.win_count; i++) {
         if (h->xwl.wins[i].surface == s) h->xwl.wins[i].surface = NULL;
     }
@@ -114,6 +120,7 @@ void xwl_surface_gone(WmwlHost *h, WmwlSurface *s) {
 /* Defined below with the association helpers. */
 static void xwl_surface_show(WmwlHost *h, XwlWindow *w);
 static void xwl_surface_place(WmwlHost *h, XwlWindow *w);
+static void xwl_overlay_focus(WmwlHost *h, XwlWindow *w);
 
 /* ------------------------------------------------------------------------- */
 /* xwayland_shell_v1: the modern X11 window <-> wl_surface association       */
@@ -200,6 +207,7 @@ void xwl_surface_serial_committed(WmwlHost *h, WmwlSurface *s) {
             if (s->id == 0) s->id = w->id;
             if (!w->managed || w->mapped) xwl_surface_show(h, w);
             else xwl_surface_place(h, w);
+            if (w->override_redirect && w->map_requested) xwl_overlay_focus(h, w);
             return;
         }
     }
@@ -217,6 +225,7 @@ static void xwl_window_serial_set(WmwlHost *h, XwlWindow *w, uint64_t serial) {
     if (s->id == 0) s->id = w->id;
     if (!w->managed || w->mapped) xwl_surface_show(h, w);
     else xwl_surface_place(h, w);
+    if (w->override_redirect && w->map_requested) xwl_overlay_focus(h, w);
 }
 
 static void xwl_set_wm_state(WmwlHost *h, XwlWindow *w, uint32_t state) {
@@ -377,9 +386,52 @@ static void xwl_surface_show(WmwlHost *h, XwlWindow *w) {
     mark_dirty(h);
 }
 
+/* --- override-redirect X11 menus --- */
+/*
+ * An X11 menu (dmenu/instantmenu/rofi) maps override-redirect and usually
+ * grabs the keyboard in the X server. A grab is only honoured if wl_keyboard
+ * events reach Xwayland at all, so the compositor has to seat-focus the menu
+ * surface: the WM's selected window keeps its own state and is restored when
+ * the overlay goes away.
+ */
+
+static int xwl_is_launcher(const XwlWindow *w) {
+    static const char *const launchers[] = { "dmenu", "instantmenu", "rofi", "bemenu", "xmessage", NULL };
+    for (int i = 0; launchers[i] != NULL; i++) {
+        if (strcasestr(w->app_id, launchers[i]) != NULL) return 1;
+    }
+    return 0;
+}
+
+static void xwl_overlay_focus(WmwlHost *h, XwlWindow *w) {
+    if (w->surface == NULL || !xwl_is_launcher(w)) return;
+    if (h->session_lock != NULL && h->session_lock->active) return;
+    h->xwl_kbd_id = w->surface->id;
+    xwl_set_input_focus(h, w->xid);
+    keyboard_focus_update(h);
+}
+
+/* Drop the overlay seat focus and hand X focus back to the WM selection. */
+static void xwl_overlay_unfocus(WmwlHost *h, XwlWindow *w) {
+    WmwlSurface *s = w->surface;
+    if (s == NULL || h->xwl_kbd_id != s->id) return;
+    h->xwl_kbd_id = 0;
+    keyboard_focus_update(h);
+    xwl_set_input_focus(h, XCB_NONE);
+    if (h->focused != NULL) {
+        for (int i = 0; i < h->xwl.win_count; i++) {
+            if (h->xwl.wins[i].surface == h->focused) {
+                xwl_set_input_focus(h, h->xwl.wins[i].xid);
+                break;
+            }
+        }
+    }
+}
+
 static void xwl_surface_hide(WmwlHost *h, XwlWindow *w) {
     WmwlSurface *s = w->surface;
     if (s == NULL) return;
+    xwl_overlay_unfocus(h, w);
     stack_remove(s);
     s->wm_mapped = 0;
     focus_clear_if(h, s);
@@ -398,6 +450,7 @@ static void xwl_associate(WmwlHost *h, XwlWindow *w) {
     if (s->id == 0) s->id = w->id;
     if (!w->managed || w->mapped) xwl_surface_show(h, w);
     else xwl_surface_place(h, w);
+    if (w->override_redirect && w->map_requested) xwl_overlay_focus(h, w);
 }
 
 /* --- XWM focus/stacking helpers --- */
@@ -583,6 +636,7 @@ static void xwl_handle_map_request(WmwlHost *h, xcb_map_request_event_t *e) {
         xwl_associate(h, w);
         xcb_map_window(x->conn, e->window);
         xwl_surface_show(h, w);
+        xwl_overlay_focus(h, w);
         xcb_flush(x->conn);
         return;
     }
@@ -630,15 +684,7 @@ static void xwl_handle_map_notify(WmwlHost *h, xcb_map_notify_event_t *e) {
     xwl_surface_show(h, w);
     /* Launchers (dmenu and friends) are override-redirect and need the
      * keyboard immediately; focus them instead of the last managed client. */
-    const char *launchers[] = { "dmenu", "instantmenu", "rofi", "bemenu", "xmessage", NULL };
-    int launcher = 0;
-    for (int i = 0; launchers[i] != NULL; i++) {
-        if (strcasestr(w->app_id, launchers[i]) != NULL) { launcher = 1; break; }
-    }
-    if (launcher && w->surface != NULL) {
-        focus_surface_set(h, w->surface);
-        xwl_set_input_focus(h, w->xid);
-    }
+    xwl_overlay_focus(h, w);
 }
 
 static void xwl_handle_unmap_notify(WmwlHost *h, xcb_unmap_notify_event_t *e) {
@@ -896,8 +942,11 @@ static void xwl_selection_push_wayland(WmwlHost *h) {
     xcb_flush(x->conn);
 }
 
-/* Deferred work: clipboard sync decides outside protocol dispatch. */
+/* Deferred work: clipboard sync decides outside protocol dispatch, and layer
+ * keyboard ownership is re-derived once per loop tick (a layer maps on buffer
+ * commit, which has no hook here). */
 void xwl_process_pending(WmwlHost *h) {
+    layer_focus_reconcile(h);
     Xwl *x = &h->xwl;
     if (!x->ready) return;
     if (x->sel_check_x11) {
@@ -1367,6 +1416,11 @@ int32_t xwl_raise_win(WmwlHost *h, XwlWindow *w) {
 
 int32_t xwl_focus_win(WmwlHost *h, XwlWindow *w) {
     if (h->session_lock != NULL && h->session_lock->active) return 0;
+    /* A WM focus request supersedes an override-redirect menu's seat focus;
+     * focus_surface_set below reconciles the keyboard afterwards. */
+    if (h->xwl_kbd_id != 0 && (w->surface == NULL || w->surface->id != h->xwl_kbd_id)) {
+        h->xwl_kbd_id = 0;
+    }
     focus_surface_set(h, w->surface);
     xwl_set_input_focus(h, w->xid);
     xwl_set_active_prop(h, w->xid);
@@ -1716,6 +1770,84 @@ int32_t wmwl_test_xwayland_input(uint64_t handle) {
     kill(pid, SIGTERM);
     waitpid(pid, NULL, 0);
     return ok;
+}
+
+/* Override-redirect X11 menu focus: an override window with a launcher class
+ * takes the seat keyboard (wl_keyboard.enter to Xwayland) and the X input
+ * focus, receives an injected key, and releases both when destroyed.
+ * Returns 1 on success, 0 on mismatch, -1 without XWayland. */
+int32_t wmwl_test_xwayland_overlay(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || !h->xwl.available) return -1;
+    if (!xwl_ensure_ready(h, 5000)) return -1;
+    char disp[32];
+    snprintf(disp, sizeof disp, ":%d", h->xwl.display_number);
+    int screen = 0;
+    xcb_connection_t *cc = xcb_connect(disp, &screen);
+    if (cc == NULL || xcb_connection_has_error(cc)) {
+        if (cc != NULL) xcb_disconnect(cc);
+        return -1;
+    }
+    int32_t rc = 0;
+    xcb_screen_t *scr = xcb_setup_roots_iterator(xcb_get_setup(cc)).data;
+    if (scr == NULL) goto out;
+    xcb_window_t xid = xcb_generate_id(cc);
+    uint32_t values[2];
+    values[0] = 1u; /* override-redirect */
+    values[1] = XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE;
+    xcb_create_window(cc, XCB_COPY_FROM_PARENT, xid, scr->root, 10, 10, 240, 120, 0,
+                      XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT,
+                      XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK, values);
+    xcb_intern_atom_reply_t *ar = xcb_intern_atom_reply(cc,
+        xcb_intern_atom(cc, 0, 8, "WM_CLASS"), NULL);
+    if (ar == NULL) goto out;
+    xcb_atom_t wm_class = ar->atom;
+    free(ar);
+    /* NUL-separated instance\0class, exactly what XWM's app_id picks up. */
+    const char klass[] = "instantmenu\0instantmenu";
+    xcb_change_property(cc, XCB_PROP_MODE_REPLACE, xid, wm_class, XCB_ATOM_STRING, 8,
+                        (uint32_t)(sizeof klass - 1u), klass);
+    xcb_map_window(cc, xid);
+    xcb_flush(cc);
+
+    int focused = 0;
+    uint64_t deadline = (uint64_t)now_ms() + 3000u;
+    while ((uint64_t)now_ms() < deadline && !focused) {
+        wl_event_loop_dispatch(h->loop, 10);
+        focused = h->xwl_kbd_id != 0;
+    }
+    int xfocus = 0;
+    if (focused) {
+        xcb_get_input_focus_reply_t *fr =
+            xcb_get_input_focus_reply(cc, xcb_get_input_focus(cc), NULL);
+        if (fr != NULL) { xfocus = fr->focus == xid; free(fr); }
+    }
+    int got_key = 0;
+    if (focused) {
+        host_key(h, 38 /* KEY_A */, 1);
+        wl_display_flush_clients(h->display);
+        deadline = (uint64_t)now_ms() + 2000u;
+        while ((uint64_t)now_ms() < deadline && !got_key) {
+            wl_event_loop_dispatch(h->loop, 10);
+            wl_display_flush_clients(h->display);
+            xcb_generic_event_t *ge;
+            while ((ge = xcb_poll_for_event(cc)) != NULL) {
+                if ((ge->response_type & 0x7Fu) == XCB_KEY_PRESS) got_key = 1;
+                free(ge);
+            }
+        }
+        host_key(h, 38, 0);
+    }
+    xcb_destroy_window(cc, xid);
+    xcb_flush(cc);
+    deadline = (uint64_t)now_ms() + 2000u;
+    while ((uint64_t)now_ms() < deadline && h->xwl_kbd_id != 0) wl_event_loop_dispatch(h->loop, 10);
+    int cleared = h->xwl_kbd_id == 0;
+    NESTED_DEBUG("overlay focus=%d xfocus=%d key=%d cleared=%d\n", focused, xfocus, got_key, cleared);
+    rc = (focused && xfocus && got_key && cleared) ? 1 : 0;
+out:
+    xcb_disconnect(cc);
+    return rc;
 }
 
 /* Stop Xwayland and start it again on the same reservation: the display stays

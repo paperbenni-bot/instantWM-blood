@@ -87,12 +87,118 @@ void send_keymap_to(WmwlHost *h, struct wl_resource *kbd) {
 }
 
 /* Effective keyboard focus: the session lock surface while locked, the grab
- * popup while a popup grab is active, else the WM's focused window. */
+ * popup while a popup grab is active, an interactive layer-shell menu while
+ * one owns the keyboard, else the WM's focused window. */
 static WmwlSurface *input_keyboard_target(WmwlHost *h) {
     if (h->session_lock != NULL) return h->lock_focus;
     if (h->popup_grab != NULL) return h->popup_grab;
+    if (h->layer_kbd_id != 0) {
+        WmwlSurface *ls = surface_by_id(h, h->layer_kbd_id);
+        if (ls != NULL && ls->layer_mapped) return ls;
+    }
+    if (h->xwl_kbd_id != 0) {
+        WmwlSurface *xs = surface_by_id(h, h->xwl_kbd_id);
+        if (xs != NULL) return xs;
+    }
     return h->focused;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Layer-shell keyboard focus                                                 */
+/* ------------------------------------------------------------------------- */
+/*
+ * wlr-layer-shell keyboard interactivity is a focus policy, not a request:
+ *   none (0)       never takes the keyboard
+ *   exclusive (1)  an upper-layer (Top/Overlay) surface takes it automatically
+ *                  when mapped; a lower one only on user interaction
+ *   on-demand (2)  takes it only when the user clicks it
+ * This mirrors the Rust original's LayerKeyboardPolicy (compositor/
+ * layer_shell/keyboard.rs): upper exclusive layers hold the seat until they
+ * unmap, and WM selection changes never steal it back. The pure decision also
+ * exists in Blood (layer_focus_policy in wayland.blood); the native test
+ * compares both over the whole input grid so they cannot drift.
+ */
+
+enum {
+    WM_LAYER_KB_NONE = 0,
+    WM_LAYER_KB_EXCLUSIVE = 1,
+    WM_LAYER_KB_ON_DEMAND = 2,
+};
+
+enum {
+    WM_LAYER_FOCUS_NONE = 0,
+    WM_LAYER_FOCUS_AUTO = 1,
+    WM_LAYER_FOCUS_USER = 2,
+};
+
+int layer_focus_policy(uint32_t layer, uint32_t interactivity, int mapped, int user_request) {
+    if (!mapped || interactivity == WM_LAYER_KB_NONE) return WM_LAYER_FOCUS_NONE;
+    if (user_request) return WM_LAYER_FOCUS_USER;
+    /* wlr layer order: 0 background, 1 bottom, 2 top, 3 overlay. */
+    if (interactivity == WM_LAYER_KB_EXCLUSIVE && layer >= 2u) return WM_LAYER_FOCUS_AUTO;
+    return WM_LAYER_FOCUS_NONE;
+}
+
+/* Is `id` a live layer surface with an interactive keyboard policy? */
+static WmwlSurface *layer_kbd_surface(WmwlHost *h, uint32_t id) {
+    WmwlSurface *s = surface_by_id(h, id);
+    if (s == NULL || s->role != WM_ROLE_LAYER || !s->layer_mapped) return NULL;
+    return s;
+}
+
+/* Topmost mapped surface that takes focus automatically: Overlay beats Top,
+ * and within one layer the last drawn entry is on top. */
+static WmwlSurface *layer_topmost_exclusive(WmwlHost *h) {
+    WmwlSurface *best = NULL;
+    for (int l = 2; l <= 3; l++) {
+        WmwlSurface *s;
+        wl_list_for_each(s, &h->layers[l], link_layer) {
+            if (layer_focus_policy((uint32_t)l, s->kb_interactivity, 1, 0) == WM_LAYER_FOCUS_AUTO)
+                best = s;
+        }
+    }
+    return best;
+}
+
+/* Re-derive layer keyboard ownership from the current layer state. Runs once
+ * per event-loop tick (xwl_process_pending) because a layer maps on buffer
+ * commit, which no hook of this module owns. */
+void layer_focus_reconcile(WmwlHost *h) {
+    if (h->session_lock != NULL && h->session_lock->active) return;
+    WmwlSurface *cur = layer_kbd_surface(h, h->layer_kbd_id);
+    if (cur == NULL) h->layer_kbd_id = 0;
+    WmwlSurface *auto_s = layer_topmost_exclusive(h);
+    if (auto_s != NULL) {
+        /* Keep an exclusive surface that is at least as high; an on-demand
+         * focus always yields to a newly mapped exclusive one. */
+        int keep = cur != NULL && cur->kb_interactivity == WM_LAYER_KB_EXCLUSIVE
+                && cur->layer >= auto_s->layer;
+        if (!keep) h->layer_kbd_id = auto_s->id;
+    }
+    keyboard_focus_update(h);
+    /* A surface that appeared under a stationary cursor must still get
+     * wl_pointer.enter: menus map from a click, no motion follows. */
+    pointer_focus_update(h, 0);
+}
+
+/* A pointer press over an interactive layer surface focuses it (on-demand). */
+void layer_focus_user_request(WmwlHost *h, WmwlSurface *s) {
+    if (h->session_lock != NULL) return;
+    if (s == NULL || layer_kbd_surface(h, s->id) == NULL) return;
+    if (layer_focus_policy(s->layer, s->kb_interactivity, 1, 1) != WM_LAYER_FOCUS_USER) return;
+    WmwlSurface *auto_s = layer_topmost_exclusive(h);
+    if (auto_s != NULL && auto_s->layer > s->layer) return;
+    h->layer_kbd_id = s->id;
+    keyboard_focus_update(h);
+}
+
+/* Whether an exclusive layer surface currently owns the keyboard (WM
+ * shortcuts are withheld then, like the Rust original's ShortcutSuppression). */
+int layer_exclusive_focused(WmwlHost *h) {
+    WmwlSurface *s = layer_kbd_surface(h, h->layer_kbd_id);
+    return s != NULL && s->kb_interactivity == WM_LAYER_KB_EXCLUSIVE;
+}
+
 
 /* Effective pointer focus, same redirection plus hit testing normally. */
 static WmwlSurface *input_pointer_target(WmwlHost *h) {
@@ -126,13 +232,13 @@ void surface_focus_leave(WmwlHost *h, WmwlSurface *s) {
  * focus. */
 void keyboard_focus_update(WmwlHost *h) {
     WmwlKbd *k;
-    uint32_t serial = wl_display_next_serial(h->display);
     WmwlSurface *target = input_keyboard_target(h);
     wl_list_for_each(k, &h->keyboard_resources, link) {
         struct wl_client *cl = wl_resource_get_client(k->resource);
         WmwlSurface *want = NULL;
         if (target != NULL && surface_client(target) == cl) want = target;
         if (k->focused == want) continue;
+        uint32_t serial = wl_display_next_serial(h->display);
         NESTED_DEBUG("kbd focus %p -> %p (surface id=%u)\n", (void *)k->focused, (void *)want, want != NULL ? (unsigned)want->id : 0u);
         if (k->focused != NULL && k->focused->resource != NULL) {
             wl_keyboard_send_leave(k->resource, serial, k->focused->resource);
@@ -158,9 +264,8 @@ void pointer_focus_update(WmwlHost *h, int motion) {
         struct wl_client *cl = wl_resource_get_client(p->resource);
         WmwlSurface *want = NULL;
         if (target != NULL && surface_client(target) == cl) want = target;
-        uint32_t serial = wl_display_next_serial(h->display);
-        uint32_t time = now_ms();
         if (p->focused != want) {
+            uint32_t serial = wl_display_next_serial(h->display);
             NESTED_DEBUG("pointer focus %p -> %p (surface id=%u)\n", (void *)p->focused, (void *)want, want != NULL ? (unsigned)want->id : 0u);
             if (p->focused != NULL && p->focused->resource != NULL) {
                 wl_pointer_send_leave(p->resource, serial, p->focused->resource);
@@ -176,6 +281,7 @@ void pointer_focus_update(WmwlHost *h, int motion) {
             }
             p->focused = want;
         } else if (want != NULL && motion) {
+            uint32_t time = now_ms();
             p->sx = h->pointer_x - (want->sx - surface_geo_x(want));
             p->sy = h->pointer_y - (want->sy - surface_geo_y(want));
             wl_pointer_send_motion(p->resource, time, wl_fixed_from_double(p->sx), wl_fixed_from_double(p->sy));
@@ -186,6 +292,26 @@ void pointer_focus_update(WmwlHost *h, int motion) {
 
 void pointer_button_send(WmwlHost *h, uint32_t button, int pressed) {
     WmwlPtr *p;
+    /* A press on an interactive layer menu (or away from an on-demand one)
+     * updates the layer keyboard owner before the button is delivered. */
+    if (pressed && h->session_lock == NULL && h->popup_grab == NULL) {
+        WmwlSurface *under = surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
+        if (under != NULL && under->role == WM_ROLE_LAYER) {
+            layer_focus_user_request(h, under);
+        }
+        WmwlSurface *cur = layer_kbd_surface(h, h->layer_kbd_id);
+        if (cur != NULL && cur != under && cur->kb_interactivity == WM_LAYER_KB_ON_DEMAND) {
+            /* A click elsewhere dismisses an on-demand layer's focus. */
+            h->layer_kbd_id = 0;
+            keyboard_focus_update(h);
+        }
+        /* An override-redirect X11 menu loses the seat when the press lands
+         * on something else (its own window keeps it until it unmaps). */
+        if (h->xwl_kbd_id != 0 && (under == NULL || under->id != h->xwl_kbd_id)) {
+            h->xwl_kbd_id = 0;
+            keyboard_focus_update(h);
+        }
+    }
     uint32_t serial = wl_display_next_serial(h->display);
     h->last_pointer_serial = serial;
     uint32_t time = now_ms();

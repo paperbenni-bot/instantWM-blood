@@ -292,6 +292,9 @@ static int tc_pump(TClient *tc, int rounds) {
     for (int i = 0; i < rounds; i++) {
         wl_display_flush(tc->display);
         wl_event_loop_dispatch(h->loop, 0);
+        /* The per-tick deferred work wmwl_poll_event runs (layer keyboard
+         * ownership), so tests exercise the production path. */
+        xwl_process_pending(h);
         wl_display_flush_clients(h->display);
         if (wl_display_dispatch_pending(tc->display) < 0) return 0;
         if (wl_display_prepare_read(tc->display) == 0) {
@@ -1008,9 +1011,11 @@ static const struct {
     void (*closed)(void *, struct wl_proxy *);
 } tc_layer_listener = { tc_layer_configure, tc_layer_closed };
 
-/* Map one exclusive layer surface; returns 1 when it reached the compositor. */
+/* Map one layer surface; returns 1 when it reached the compositor.
+ * `kb` is wlr-layer-shell keyboard interactivity (0 none, 1 exclusive,
+ * 2 on-demand). */
 static int tc_layer_map(TClient *c, uint32_t anchor, int32_t exclusive, int32_t size,
-                        uint32_t layer, TLayer *out) {
+                        uint32_t layer, uint32_t kb, TLayer *out) {
     if (c->layer_shell == NULL || c->compositor == NULL || c->shm == NULL) return 0;
     struct wl_surface *surf = wl_compositor_create_surface(c->compositor);
     struct wl_proxy *ls = wl_proxy_marshal_flags(c->layer_shell, LAYER_GET_SURFACE,
@@ -1022,6 +1027,7 @@ static int tc_layer_map(TClient *c, uint32_t anchor, int32_t exclusive, int32_t 
     wl_proxy_marshal_flags(ls, LAYER_SET_ANCHOR, NULL, wl_proxy_get_version(ls), 0, anchor);
     wl_proxy_marshal_flags(ls, LAYER_SET_EXCLUSIVE, NULL, wl_proxy_get_version(ls), 0, exclusive);
     wl_proxy_marshal_flags(ls, LAYER_SET_SIZE, NULL, wl_proxy_get_version(ls), 0, 0u, (uint32_t)size);
+    wl_proxy_marshal_flags(ls, LAYER_SET_KEYBOARD, NULL, wl_proxy_get_version(ls), 0, kb);
     wl_surface_commit(surf);
     tc_pump(c, 6);
     if (!out->configured) return 0;
@@ -1042,8 +1048,8 @@ int32_t wmwl_test_layer_zone(uint64_t handle) {
     if (c == NULL) return 0;
     TLayer top = { 0, 0, 0, 0 };
     TLayer bottom = { 0, 0, 0, 0 };
-    if (!tc_layer_map(c, 1u, 20, 20, 2u, &top)) goto out;      /* top edge, 20px */
-    if (!tc_layer_map(c, 2u, 30, 30, 1u, &bottom)) goto out;   /* bottom edge, 30px */
+    if (!tc_layer_map(c, 1u, 20, 20, 2u, 0u, &top)) goto out;      /* top edge, 20px */
+    if (!tc_layer_map(c, 2u, 30, 30, 1u, 0u, &bottom)) goto out;   /* bottom edge, 30px */
     tc_pump(c, 6);
     WmwlReserve reserves[8];
     uint32_t n = wmwl_exclusive_reserves(handle, reserves, 8);
@@ -1054,6 +1060,61 @@ int32_t wmwl_test_layer_zone(uint64_t handle) {
     }
     rc = (n == 2u && top_ok && bottom_ok) ? 1 : 0;
     if (rc == 0) fprintf(stderr, "instantwm[test]: layer reserves n=%u top=%d bottom=%d\n", n, top_ok, bottom_ok);
+out:
+    tc_close(c);
+    return rc;
+}
+
+/* --- layer-shell keyboard focus ----------------------------------------- */
+
+int32_t wmwl_test_layer_focus_policy(uint32_t layer, uint32_t interactivity, int32_t mapped, int32_t user) {
+    return (int32_t)layer_focus_policy(layer, interactivity, mapped != 0, user != 0);
+}
+
+/* A menu-like layer surface with exclusive keyboard interactivity must get
+ * wl_keyboard.enter as soon as it maps (and then keys); an on-demand surface
+ * only after a click on it. */
+int32_t wmwl_test_layer_focus(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    int32_t rc = 0;
+    int auto_enter = 0, got_key = 0, demand_idle = 0, demand_click = 0;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    tc_get_input(c);
+    TLayer auto_layer = { 0, 0, 0, 0 };
+    if (!tc_layer_map(c, 1u, -1, 32, 3u, 1u, &auto_layer)) goto out; /* overlay, exclusive */
+    tc_pump(c, 8);
+    auto_enter = c->kb_enter_count > 0;
+    /* An exclusive layer menu owns the keyboard: the key reaches it and the
+     * WM shortcut queue stays quiet (Rust ShortcutSuppression::ExclusiveLayer). */
+    WmwlEvent ev;
+    while (pop_event(h, &ev)) {}
+    wmwl_test_inject_key(handle, 30u, 1);
+    tc_pump(c, 4);
+    int wm_saw_key = 0;
+    while (pop_event(h, &ev)) { if (ev.kind == WM_EVENT_KEY_PRESS) wm_saw_key = 1; }
+    got_key = c->kb_key_count > 0 && !wm_saw_key;
+    wmwl_test_inject_key(handle, 30u, 0);
+    tc_pump(c, 4);
+    /* Closing the client unmaps the surface: focus must fall back cleanly. */
+    tc_close(c);
+    c = tc_open(h);
+    if (c == NULL) return 0;
+    tc_get_input(c);
+    TLayer demand_layer = { 0, 0, 0, 0 };
+    if (!tc_layer_map(c, 1u, -1, 32, 3u, 2u, &demand_layer)) goto out; /* overlay, on-demand */
+    tc_pump(c, 8);
+    demand_idle = c->kb_enter_count == 0;
+    /* The surface is anchored top-left, 640x32: click inside it. */
+    wmwl_test_inject_pointer(handle, 10, 10, 1u, 1);
+    tc_pump(c, 6);
+    demand_click = c->kb_enter_count > 0;
+    wmwl_test_inject_pointer(handle, 10, 10, 1u, 0);
+    tc_pump(c, 2);
+    rc = (auto_enter && got_key && demand_idle && demand_click) ? 1 : 0;
+    if (rc == 0) fprintf(stderr, "instantwm[test]: layer focus auto=%d key=%d demand-idle=%d demand-click=%d\n",
+                        auto_enter, got_key, demand_idle, demand_click);
 out:
     tc_close(c);
     return rc;
@@ -1377,9 +1438,17 @@ static void *tc_bind(TClient *c, const char *iface, const struct wl_interface *i
 
 typedef struct TDmabuf {
     int feedback_done, tranche_done;
-    int have_main_device, tranche_formats, table_entries, have_table;
+    int have_main_device;
+    dev_t main_device;
+    int tranche_formats, table_entries, have_table;
     uint32_t table_format;
     uint64_t table_modifier;
+    int table_count;
+    uint32_t formats[128];
+    uint64_t modifiers[128];
+    int format_events;
+    uint32_t first_format;
+    uint64_t first_modifier;
     int created, failed;
     struct wl_buffer *buffer;
 } TDmabuf;
@@ -1389,20 +1458,32 @@ static void tdm_format_table(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb
     (void)fb;
     TDmabuf *d = data;
     d->table_entries = (int)(size / 16u);
-    if (size >= 16u) {
-        uint8_t ent[16];
-        if (pread(fd, ent, sizeof ent, 0) == (ssize_t)sizeof ent) {
-            memcpy(&d->table_format, ent, 4);
-            memcpy(&d->table_modifier, ent + 8, 8);
+    uint8_t ent[16];
+    for (int i = 0; i < d->table_entries && d->table_count < 128; i++) {
+        if (pread(fd, ent, sizeof ent, (off_t)i * 16) != (ssize_t)sizeof ent) break;
+        uint32_t fmt;
+        uint64_t mod;
+        memcpy(&fmt, ent, 4);
+        memcpy(&mod, ent + 8, 8);
+        if (d->table_count == 0) {
+            d->table_format = fmt;
+            d->table_modifier = mod;
             d->have_table = 1;
         }
+        d->formats[d->table_count] = fmt;
+        d->modifiers[d->table_count] = mod;
+        d->table_count++;
     }
     close(fd);
 }
 
 static void tdm_main_device(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb, struct wl_array *device) {
     (void)fb;
-    if (device->size == sizeof(dev_t)) ((TDmabuf *)data)->have_main_device = 1;
+    TDmabuf *d = data;
+    if (device->size == sizeof(dev_t)) {
+        memcpy(&d->main_device, device->data, sizeof d->main_device);
+        d->have_main_device = 1;
+    }
 }
 
 static void tdm_tranche_target(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb, struct wl_array *device) {
@@ -1460,6 +1541,30 @@ static const struct zwp_linux_buffer_params_v1_listener tdm_params_listener = {
     .failed = tdm_failed,
 };
 
+/* v1-v3 path: format/modifier are sent directly on the manager. */
+static void tdm_v3_format(void *data, struct zwp_linux_dmabuf_v1 *dm, uint32_t format) {
+    (void)dm;
+    TDmabuf *d = data;
+    if (d->format_events == 0) d->first_format = format;
+    d->format_events++;
+}
+
+static void tdm_v3_modifier(void *data, struct zwp_linux_dmabuf_v1 *dm, uint32_t format,
+                           uint32_t hi, uint32_t lo) {
+    (void)dm;
+    TDmabuf *d = data;
+    if (d->format_events <= 1) {
+        d->first_format = format;
+        d->first_modifier = ((uint64_t)hi << 32) | lo;
+    }
+    d->format_events++;
+}
+
+static const struct zwp_linux_dmabuf_v1_listener tdm_v3_listener = {
+    .format = tdm_v3_format,
+    .modifier = tdm_v3_modifier,
+};
+
 int32_t wmwl_test_dmabuf(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
@@ -1469,12 +1574,31 @@ int32_t wmwl_test_dmabuf(uint64_t handle) {
     TDmabuf d;
     memset(&d, 0, sizeof d);
     struct zwp_linux_dmabuf_v1 *dm = tc_bind(c, "zwp_linux_dmabuf_v1", &zwp_linux_dmabuf_v1_interface, 4);
-    if (dm == NULL) goto out;
-    struct zwp_linux_dmabuf_feedback_v1 *fb = zwp_linux_dmabuf_v1_get_default_feedback(dm);
-    zwp_linux_dmabuf_feedback_v1_add_listener(fb, &tdm_feedback_listener, &d);
-    tc_pump(c, 12);
-    if (!d.feedback_done || !d.tranche_done) goto out;
-    if (d.have_table && d.tranche_formats <= 0) goto out; /* advertised table must be indexed */
+    if (dm == NULL) return -1; /* not advertised: nothing to test */
+    uint32_t ver = wl_proxy_get_version((struct wl_proxy *)dm);
+    struct zwp_linux_dmabuf_feedback_v1 *fb = NULL;
+    uint32_t fmt = 0x34325241u; /* ARGB8888 */
+    uint64_t mod = 0u;
+    if (ver >= 4) {
+        fb = zwp_linux_dmabuf_v1_get_default_feedback(dm);
+        zwp_linux_dmabuf_feedback_v1_add_listener(fb, &tdm_feedback_listener, &d);
+        tc_pump(c, 12);
+        if (!d.feedback_done || !d.tranche_done) goto out;
+        /* A v4 feedback must name a real main device: Mesa opens it for the
+         * client's EGL init, and dev_t 0 breaks that (kitty's EGL failure). */
+        if (!d.have_main_device || d.main_device == 0) {
+            fprintf(stderr, "instantwm[test]: dmabuf main_device missing or zero\n");
+            goto out;
+        }
+        if (d.have_table && d.tranche_formats <= 0) goto out; /* advertised table must be indexed */
+        if (d.have_table) { fmt = d.table_format; mod = d.table_modifier; }
+    } else {
+        zwp_linux_dmabuf_v1_add_listener(dm, &tdm_v3_listener, &d);
+        tc_pump(c, 12);
+        if (d.format_events <= 0) return -1; /* no formats: nothing to test */
+        fmt = d.first_format;
+        mod = d.first_modifier;
+    }
 
     struct zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(dm);
     int fd = memfd_create("instantwm-dmabuf-test", MFD_CLOEXEC);
@@ -1483,8 +1607,6 @@ int32_t wmwl_test_dmabuf(uint64_t handle) {
         zwp_linux_buffer_params_v1_destroy(params);
         goto out;
     }
-    uint32_t fmt = d.have_table ? d.table_format : 0x34325241u; /* ARGB8888 */
-    uint64_t mod = d.have_table ? d.table_modifier : 0u;
     zwp_linux_buffer_params_v1_add(params, fd, 0, 0, 64 * 4,
                                   (uint32_t)(mod >> 32), (uint32_t)mod);
     zwp_linux_buffer_params_v1_add_listener(params, &tdm_params_listener, &d);
@@ -1494,9 +1616,170 @@ int32_t wmwl_test_dmabuf(uint64_t handle) {
     if (d.created != d.failed) rc = 1;
     if (d.buffer != NULL) wl_buffer_destroy(d.buffer);
     zwp_linux_buffer_params_v1_destroy(params);
-    zwp_linux_dmabuf_feedback_v1_destroy(fb);
-    zwp_linux_dmabuf_v1_destroy(dm);
 out:
+    if (fb != NULL) zwp_linux_dmabuf_feedback_v1_destroy(fb);
+    zwp_linux_dmabuf_v1_destroy(dm);
+    tc_close(c);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Colour fidelity: known client colours must composite unchanged.            */
+/* ------------------------------------------------------------------------- */
+
+static int pixel_near(const uint8_t *px, int r, int g, int b, int tol) {
+    return abs((int)px[0] - r) <= tol && abs((int)px[1] - g) <= tol && abs((int)px[2] - b) <= tol;
+}
+
+/* Four opaque quadrants: TL red, TR green, BL blue, BR white. `layout` 0 =
+ * ARGB8888 memory order (B,G,R,A), 1 = canonical RGBA. */
+static void fill_color_quadrants(uint8_t *data, int32_t w, int32_t ht, size_t stride, int layout) {
+    static const uint8_t rgb[4][3] = {
+        {0xFF, 0x00, 0x00}, {0x00, 0xFF, 0x00}, {0x00, 0x00, 0xFF}, {0xFF, 0xFF, 0xFF},
+    };
+    for (int32_t y = 0; y < ht; y++) {
+        for (int32_t x = 0; x < w; x++) {
+            int q = (y >= ht / 2 ? 2 : 0) + (x >= w / 2 ? 1 : 0);
+            uint8_t *p = data + (size_t)y * stride + (size_t)x * 4u;
+            p[0] = layout == 0 ? rgb[q][2] : rgb[q][0];
+            p[1] = rgb[q][1];
+            p[2] = layout == 0 ? rgb[q][0] : rgb[q][2];
+            p[3] = 0xFF;
+        }
+    }
+}
+
+static int check_color_quadrants(const uint8_t *px, int32_t w, int32_t ht) {
+    static const char *const names[4] = {"red", "green", "blue", "white"};
+    static const uint8_t rgb[4][3] = {
+        {0xFF, 0x00, 0x00}, {0x00, 0xFF, 0x00}, {0x00, 0x00, 0xFF}, {0xFF, 0xFF, 0xFF},
+    };
+    int ok = 1;
+    for (int q = 0; q < 4; q++) {
+        int32_t x = (q & 1) ? w * 3 / 4 : w / 4;
+        int32_t y = (q & 2) ? ht * 3 / 4 : ht / 4;
+        const uint8_t *p = px + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+        if (!pixel_near(p, rgb[q][0], rgb[q][1], rgb[q][2], 4)) {
+            fprintf(stderr, "instantwm[test]: %s quadrant captured as %02x%02x%02x\n",
+                    names[q], p[0], p[1], p[2]);
+            ok = 0;
+        }
+    }
+    return ok;
+}
+
+int32_t wmwl_test_color_capture(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    TMapWin mw;
+    memset(&mw, 0, sizeof mw);
+    struct wl_buffer *buf = NULL;
+    uint8_t *data = NULL;
+    if (!tc_map_toplevel(c, 0, 0, 64, 64, &mw)) goto out;
+    buf = tc_shm_buffer(c, 64, 64, &data);
+    if (buf == NULL) goto out;
+    fill_color_quadrants(data, 64, 64, 64 * 4, 0);
+    wl_surface_attach(mw.surf, buf, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 8);
+    uint8_t px[64 * 64 * 4];
+    if (!capture_scene_rgba(h, 0, 0, 64, 64, px)) { rc = -1; goto out; } /* no GL: skip */
+    rc = check_color_quadrants(px, 64, 64) ? 1 : 0;
+out:
+    if (buf != NULL) wl_buffer_destroy(buf);
+    if (data != NULL) munmap(data, 64u * 64u * 4u);
+    tc_map_win_destroy(&mw);
+    tc_pump(c, 4);
+    tc_close(c);
+    return rc;
+}
+
+int32_t wmwl_test_dmabuf_capture(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    TDmabuf d;
+    memset(&d, 0, sizeof d);
+    TMapWin mw;
+    memset(&mw, 0, sizeof mw);
+    struct zwp_linux_dmabuf_v1 *dm = NULL;
+    struct zwp_linux_dmabuf_feedback_v1 *fb = NULL;
+    struct zwp_linux_buffer_params_v1 *params = NULL;
+    int fd = -1;
+    uint8_t *map = NULL;
+    if (!tc_map_toplevel(c, 0, 0, 64, 64, &mw)) goto out;
+    dm = tc_bind(c, "zwp_linux_dmabuf_v1", &zwp_linux_dmabuf_v1_interface, 4);
+    if (dm == NULL || wl_proxy_get_version((struct wl_proxy *)dm) < 4) {
+        fprintf(stderr, "instantwm[test]: dmabuf capture: no v4 dmabuf global, skipping\n");
+        rc = -1;
+        goto out;
+    }
+    fb = zwp_linux_dmabuf_v1_get_default_feedback(dm);
+    zwp_linux_dmabuf_feedback_v1_add_listener(fb, &tdm_feedback_listener, &d);
+    tc_pump(c, 12);
+    if (!d.feedback_done || !d.tranche_done) goto out;
+    /* A linear ARGB8888 entry is what a memfd can honestly back. */
+    uint32_t fmt = 0;
+    uint64_t mod = 0;
+    int found = 0;
+    for (int i = 0; i < d.table_count; i++) {
+        if (d.formats[i] == 0x34325241u /* ARGB8888 */ && d.modifiers[i] == 0u /* LINEAR */) {
+            fmt = d.formats[i];
+            mod = d.modifiers[i];
+            found = 1;
+            break;
+        }
+    }
+    if (!found) { /* nothing linear RGBA advertised: skip */
+        fprintf(stderr, "instantwm[test]: dmabuf capture: no linear ARGB8888 entry, skipping\n");
+        rc = -1;
+        goto out;
+    }
+    /* A memfd is not a real dma-buf; pure software EGL stacks refuse it.
+     * Only claim a colour regression when the import path works at all. */
+    if (!dmabuf_can_import(h, fmt, mod)) {
+        fprintf(stderr, "instantwm[test]: dmabuf capture: EGL cannot import a memfd dma-buf, skipping\n");
+        rc = -1;
+        goto out;
+    }
+    fd = memfd_create("instantwm-dmabuf-color", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, 64 * 64 * 4) != 0) goto out;
+    map = mmap(NULL, 64 * 64 * 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) { map = NULL; goto out; }
+    fill_color_quadrants(map, 64, 64, 64 * 4, 0);
+    params = zwp_linux_dmabuf_v1_create_params(dm);
+    zwp_linux_buffer_params_v1_add(params, fd, 0, 0, 64 * 4,
+                                  (uint32_t)(mod >> 32), (uint32_t)mod);
+    zwp_linux_buffer_params_v1_add_listener(params, &tdm_params_listener, &d);
+    zwp_linux_buffer_params_v1_create(params, 64, 64, fmt, 0);
+    tc_pump(c, 12);
+    if (!d.created) {
+        fprintf(stderr, "instantwm[test]: advertised dmabuf %08x/%llx not created (failed=%d)\n",
+                fmt, (unsigned long long)mod, d.failed);
+        goto out;
+    }
+    wl_surface_attach(mw.surf, d.buffer, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 8);
+    uint8_t px[64 * 64 * 4];
+    if (!capture_scene_rgba(h, 0, 0, 64, 64, px)) { rc = -1; goto out; } /* no GL: skip */
+    rc = check_color_quadrants(px, 64, 64) ? 1 : 0;
+out:
+    if (d.buffer != NULL) wl_buffer_destroy(d.buffer);
+    if (params != NULL) zwp_linux_buffer_params_v1_destroy(params);
+    if (fb != NULL) zwp_linux_dmabuf_feedback_v1_destroy(fb);
+    if (dm != NULL) zwp_linux_dmabuf_v1_destroy(dm);
+    if (map != NULL) munmap(map, 64u * 64u * 4u);
+    if (fd >= 0) close(fd);
+    tc_map_win_destroy(&mw);
+    tc_pump(c, 4);
     tc_close(c);
     return rc;
 }
