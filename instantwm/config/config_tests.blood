@@ -255,3 +255,394 @@ height = 200
     assert first.float == .Some(.FloatCenter)
     assert first.geometry == .Some(RuleGeometry { x: 10, y: 20, w: 300, h: 200 })
 }
+
+// ---------------------------------------------------------------------------
+// Keysym table vs the installed X11 headers
+// ---------------------------------------------------------------------------
+
+fn test_hex(s: str) -> Option<u32> {
+    if !s.starts_with("0x") { return .None }
+    let v: u64 = 0
+    for c in s[2..].chars() {
+        let d: Option<u64> = match c {
+            '0' => .Some(0), '1' => .Some(1), '2' => .Some(2), '3' => .Some(3),
+            '4' => .Some(4), '5' => .Some(5), '6' => .Some(6), '7' => .Some(7),
+            '8' => .Some(8), '9' => .Some(9),
+            'a' | 'A' => .Some(10), 'b' | 'B' => .Some(11), 'c' | 'C' => .Some(12),
+            'd' | 'D' => .Some(13), 'e' | 'E' => .Some(14), 'f' | 'F' => .Some(15),
+            _ => Option<u64>.None,
+        }
+        match d {
+            .Some(x) => v = v * 16 + x,
+            .None => return .None,
+        }
+    }
+    .Some(v.to_u32())
+}
+
+fn read_test_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+}
+
+fn header_add(mut defs: Map<str, u32>, text: str) {
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.starts_with("#define ") { continue }
+        let parts = t.split_whitespace()
+        if parts.len() < 3 { continue }
+        match test_hex(parts[2].clone()) {
+            .Some(v) => defs.insert(parts[1].lower(), v),
+            .None => {}
+        }
+    }
+}
+
+fn header_lookup_key(name: str) -> str {
+    // names that are aliases, not defines
+    if name == "esc" { return "xk_escape" }
+    if name == "pageup" { return "xk_page_up" }
+    if name == "pagedown" { return "xk_page_down" }
+    if name.starts_with("xf86") {
+        let rest = name[4..].clone()
+        return "xf86xk_${rest}"
+    }
+    let n = name.clone()
+    "xk_${n}"
+}
+
+test "keysym entries are unique" {
+    let seen: Vec<str> = []
+    for (name, _) in keysym_table().view_of() {
+        assert !seen.contains(name.clone())
+        seen.push(name.clone())
+    }
+}
+
+test "every keysym table entry resolves through keysym_from_name" {
+    for (name, value) in keysym_table().view_of() {
+        assert keysym_from_name(name.clone()) == .Some(value.clone())
+    }
+}
+
+test "keysym table matches the installed X11 headers" {
+    provide { std.sys.Fs.Empty } {
+    let defs: Map<str, u32> = Map.new()
+    let has_core = match read_test_file("/usr/include/X11/keysymdef.h") {
+        .Some(text) => { header_add(mut defs, text); true }
+        .None => false,
+    }
+    let has_xf86 = match read_test_file("/usr/include/X11/XF86keysym.h") {
+        .Some(text) => { header_add(mut defs, text); true }
+        .None => false,
+    }
+    // skip when the headers are not present (e.g. the VM engine has no host FS)
+    if defs.len() == 0 { return }
+    for (name, value) in keysym_table().view_of() {
+        let is_xf86 = name.starts_with("xf86")
+        if is_xf86 && !has_xf86 { continue }
+        if !is_xf86 && !has_core { continue }
+        let key = header_lookup_key(name.clone())
+        match defs.lookup(key.clone()) {
+            .Some(expected) => assert value.clone() == expected,
+            .None => assert false, // every mapped name must exist in the header
+        }
+    }
+    }
+}
+
+test "keysym regressions: insert, keypad digits, sys_req, kbd brightness" {
+    assert keysym_from_name("Insert") == .Some(65379)
+    assert keysym_from_name("Home") == .Some(65360)
+    assert XK_HOME == 65360
+    assert keysym_from_name("Sys_Req") == .Some(65301)
+    assert keysym_from_name("KP_0") == .Some(65456)
+    assert keysym_from_name("KP_4") == .Some(65460)
+    assert keysym_from_name("KP_9") == .Some(65465)
+    assert keysym_from_name("Num_Lock") == .Some(65407)
+    assert keysym_from_name("XF86KbdBrightnessUp") == .Some(269025029)
+    assert keysym_from_name("XF86KbdBrightnessDown") == .Some(269025030)
+    assert keysym_from_name("XF86AudioMicMute") == .Some(269025202)
+}
+
+// ---------------------------------------------------------------------------
+// Tablet buttons, legacy keys, unknown-key rejection
+// ---------------------------------------------------------------------------
+
+test "tablet buttons parse into the effective config" {
+    let text = """
+[[tablet_buttons]]
+button = 0
+action = "toggle_overview"
+
+[[tablet_buttons]]
+button = 0
+device = "Wacom Intuos Pro"
+action = ["spawn", "notify-send", "hi"]
+"""
+    let load = parse_config(text, .None, .None)
+    assert load.errors.is_empty()
+    let buttons = load.config.tablet_buttons
+    assert buttons.len() == 2
+    assert buttons[0].button == 0
+    assert buttons[0].device.is_none()
+    assert buttons[1].device == .Some("Wacom Intuos Pro")
+    match buttons[1].action {
+        .Named(c) => assert c.name == "spawn" && c.args == ["notify-send", "hi"],
+        _ => assert false,
+    }
+}
+
+test "tablet button errors: duplicate, empty device, unknown field" {
+    let text = """
+[[tablet_buttons]]
+button = 1
+action = "toggle_bar"
+
+[[tablet_buttons]]
+button = 1
+action = "toggle_bar"
+
+[[tablet_buttons]]
+button = 2
+device = ""
+action = "toggle_bar"
+
+[[tablet_buttons]]
+button = 3
+bogus = 1
+action = "toggle_bar"
+"""
+    let load = parse_config(text, .None, .None)
+    assert load.errors.len() == 3
+    // the invalid device entry is dropped; the two valid ones stay
+    assert load.config.tablet_buttons.len() == 2
+}
+
+test "legacy top-level raise_floating_on_click is OR-merged with [window]" {
+    assert parse_config("raise_floating_on_click = true", .None, .None).config.window.raise_floating_on_click
+    assert parse_config("[window]\nraise_floating_on_click = true", .None, .None).config.window.raise_floating_on_click
+    // either spelling enables it
+    assert parse_config("raise_floating_on_click = false\n[window]\nraise_floating_on_click = true", .None, .None).config.window.raise_floating_on_click
+    assert parse_config("raise_floating_on_click = true\n[window]\nraise_floating_on_click = false", .None, .None).config.window.raise_floating_on_click
+    assert !parse_config("raise_floating_on_click = false", .None, .None).config.window.raise_floating_on_click
+}
+
+test "unknown keys are rejected in deny_unknown_fields sections" {
+    let text = """
+[bar]
+sho = true
+[focus]
+horizontal_egde = "wrap"
+[tags]
+nmaes = []
+[monitors."DP-1"]
+resoluton = "1920x1080"
+[[hooks]]
+event = "monitors_changed"
+bogus = 1
+action = "toggle_bar"
+"""
+    let load = parse_config(text, .None, .None)
+    assert load.errors.len() == 5
+    // known keys in the same sections still apply
+    let ok = parse_config("[bar]\nshow = false\n[focus]\nvertical_edge = \"none\"\n", .None, .None)
+    assert ok.errors.is_empty()
+    assert !ok.config.bar.show
+}
+
+test "sections without deny_unknown_fields still accept nested keys" {
+    // [colors] is a free-form nested override, not a deny_unknown_fields table
+    let text = """
+[colors.tag.no_hover.focus]
+foreground = "#ffffff"
+background = "#101010"
+[colors.status]
+foreground = "#eeeeee"
+"""
+    let load = parse_config(text, .None, .None)
+    assert load.errors.is_empty()
+    assert load.config.colors.tag.normal.focus.foreground != load.config.colors.tag.normal.inactive.foreground
+}
+
+// ---------------------------------------------------------------------------
+// includes
+// ---------------------------------------------------------------------------
+
+fn toml_text(text: str) -> toml.Value {
+    try { toml.parse(text)? } catch { _ => toml.Value.Table { entries: [] } }
+}
+
+fn inc_map(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for (k, v) in pairs.view_of() { m.insert(k.clone(), v.clone()) }
+    m
+}
+
+test "includes: included file is the base, including file wins" {
+    let root = toml_text("""
+includes = [{ file = "base.toml" }]
+[layout]
+inner_gap = 4
+""")
+    let files = inc_map([("/cfg/base.toml", """
+[layout]
+inner_gap = 9
+outer_gap = 5
+""")])
+    let merged = merge_includes("/cfg/config.toml", root, files, "/home/u")
+    assert merged.errors.is_empty()
+    let load = parse_config_value(merged.root, .None, .None)
+    assert load.errors.is_empty()
+    assert load.config.layout.inner_gap == 4
+    assert load.config.layout.outer_gap == 5
+}
+
+test "includes: later includes merge over earlier ones" {
+    let root = toml_text("""
+includes = [{ file = "first.toml" }, { file = "second.toml" }]
+[layout]
+outer_gap = 1
+""")
+    let files = inc_map([
+        ("/cfg/first.toml", "[layout]\ninner_gap = 5\n"),
+        ("/cfg/second.toml", "[layout]\ninner_gap = 8\n"),
+    ])
+    let merged = merge_includes("/cfg/config.toml", root, files, "/home/u")
+    assert merged.errors.is_empty()
+    let load = parse_config_value(merged.root, .None, .None)
+    assert load.config.layout.inner_gap == 8
+    assert load.config.layout.outer_gap == 1
+}
+
+test "includes: relative paths resolve from the including file, ~ from home" {
+    let root = toml_text("""
+includes = [{ file = "sub/a.toml" }, { file = "~/dotfiles/keys.toml" }]
+""")
+    let files = inc_map([
+        ("/cfg/sub/a.toml", "includes = [{ file = \"b.toml\" }]\n[tags]\ncount = 5\n"),
+        ("/cfg/sub/b.toml", "[bar]\nshow = false\n"),
+        ("/home/u/dotfiles/keys.toml", "[cursor]\nsize = 40\n"),
+    ])
+    let merged = merge_includes("/cfg/config.toml", root, files, "/home/u")
+    assert merged.errors.is_empty()
+    let load = parse_config_value(merged.root, .None, .None)
+    assert load.errors.is_empty()
+    assert load.config.tags.count == 5
+    assert !load.config.bar.show
+    assert load.config.cursor.size == 40
+}
+
+test "includes: arrays append but keyboard layouts are replaced" {
+    let root = toml_text("""
+includes = [{ file = "base.toml" }]
+exec = ["root"]
+[keyboard]
+layouts = [{ name = "us" }]
+""")
+    let files = inc_map([("/cfg/base.toml", """
+exec = ["base"]
+[keyboard]
+layouts = [{ name = "de" }, { name = "de(nodeadkeys)" }]
+""")])
+    let merged = merge_includes("/cfg/config.toml", root, files, "/home/u")
+    assert merged.errors.is_empty()
+    let load = parse_config_value(merged.root, .None, .None)
+    assert load.config.exec == ["base", "root"]
+    assert load.config.keyboard.layouts.len() == 1
+    assert load.config.keyboard.layouts[0].name == "us"
+}
+
+test "includes: diamond includes apply once" {
+    let root = toml_text("includes = [{ file = \"a.toml\" }, { file = \"b.toml\" }]\n")
+    let files = inc_map([
+        ("/cfg/a.toml", "includes = [{ file = \"shared.toml\" }]\n"),
+        ("/cfg/b.toml", "includes = [{ file = \"shared.toml\" }]\n"),
+        ("/cfg/shared.toml", "exec = [\"x\"]\n"),
+    ])
+    let merged = merge_includes("/cfg/config.toml", root, files, "/home/u")
+    assert merged.errors.is_empty()
+    let load = parse_config_value(merged.root, .None, .None)
+    assert load.config.exec.len() == 1
+}
+
+test "includes: circular include reports an error" {
+    let root = toml_text("includes = [{ file = \"a.toml\" }]\n")
+    let files = inc_map([
+        ("/cfg/a.toml", "includes = [{ file = \"config.toml\" }]\n"),
+    ])
+    let merged = merge_includes("/cfg/config.toml", root, files, "/home/u")
+    assert merged.errors.len() == 1
+    assert merged.errors[0].contains("circular")
+}
+
+test "includes: missing file reports an error" {
+    let root = toml_text("includes = [{ file = \"nope.toml\" }]\n")
+    let merged = merge_includes("/cfg/config.toml", root, Map.new(), "/home/u")
+    assert merged.errors.len() == 1
+    assert merged.errors[0].contains("does not exist")
+}
+
+test "includes: malformed specs are errors" {
+    let a = merge_includes(
+        "/cfg/config.toml", toml_text("includes = [\"colors.toml\"]\n"), Map.new(), "/home/u",
+    )
+    assert a.errors.len() == 1
+    assert a.errors[0].contains("invalid `includes`")
+    let b = merge_includes(
+        "/cfg/config.toml",
+        toml_text("includes = [{ file = \"x.toml\", if_exists = true }]\n"),
+        inc_map([("/cfg/x.toml", "")]),
+        "/home/u",
+    )
+    assert b.errors.len() == 1
+    assert b.errors[0].contains("unknown field")
+}
+
+test "includes: a directive, never a config value" {
+    let root = toml_text("includes = [{ file = \"base.toml\" }]\n[layout]\ninner_gap = 3\n")
+    let files = inc_map([("/cfg/base.toml", "[layout]\nouter_gap = 2\n")])
+    let merged = merge_includes("/cfg/config.toml", root, files, "/home/u")
+    assert merged.root.get("includes").is_none()
+    let load = parse_config_value(merged.root, .None, .None)
+    assert load.errors.is_empty()
+    assert load.config.layout.inner_gap == 3
+    assert load.config.layout.outer_gap == 2
+}
+
+test "parse_config_with_includes loads root text plus includes" {
+    let files = inc_map([("/cfg/base.toml", "[bar]\ntag_slots = 3\n")])
+    let load = parse_config_with_includes(
+        "/cfg/config.toml",
+        "includes = [{ file = \"base.toml\" }]\ntheme = \"nord\"\n",
+        files, "/home/u", .None, .None,
+    )
+    assert load.errors.is_empty()
+    assert load.config.theme == "nord"
+    assert load.config.bar.tag_slots == 3
+}
+
+
+
+test "includes: unparsable included file reports an error" {
+    let root = toml_text("includes = [{ file = \"bad.toml\" }]\n")
+    let files = inc_map([("/cfg/bad.toml", "[layout\n")])
+    let merged = merge_includes("/cfg/config.toml", move root, files, "/home/u")
+    assert merged.errors.len() == 1
+    assert merged.errors[0].contains("parse error")
+}
+
+test "includes: ~user is unsupported, ~ and ~/ work" {
+    let bad = merge_includes(
+        "/cfg/config.toml",
+        toml_text("includes = [{ file = \"~bob/x.toml\" }]\n"),
+        Map.new(), "/home/u",
+    )
+    assert bad.errors.len() == 1
+    assert bad.errors[0].contains("unsupported include path")
+    assert resolve_include_path("/cfg/config.toml", "~", "/home/u") == .Some("/home/u")
+    assert resolve_include_path("/cfg/config.toml", "~/x.toml", "/home/u") == .Some("/home/u/x.toml")
+    // without a home directory, ~ cannot resolve
+    assert resolve_include_path("/cfg/config.toml", "~/x.toml", "").is_none()
+}

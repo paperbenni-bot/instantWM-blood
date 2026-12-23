@@ -61,6 +61,15 @@ fn get_table(entries: Vec<toml.Entry>, key: str) -> Option<Vec<toml.Entry>> {
     match table_get(entries, key) { .Some(v) => v_table(v), .None => .None }
 }
 
+/// Reject keys the Rust schema lists under `deny_unknown_fields`.
+fn reject_unknown_keys(entries: Vec<toml.Entry>, section: str, allowed: Vec<str>, mut errors: Vec<str>) {
+    for e in entries.view_of() {
+        if !allowed.contains(e.key.clone()) {
+            errors.push("${section}: unknown field `${e.key}`")
+        }
+    }
+}
+
 fn str_list(items: Vec<toml.Value>) -> Vec<str> {
     let out: Vec<str> = []
     for v in items.view_of() {
@@ -89,6 +98,22 @@ pub fn parse_config(
         }
     }
     apply_config_entries(base, entries)
+}
+
+/// Parse a TOML tree that already had `includes` merged (see
+/// `merge_includes`). Split out so the pure include tests can reuse the
+/// ordinary decode path.
+pub fn parse_config_value(
+    root: toml.Value, env_layout: Option<str>, env_variant: Option<str>,
+) -> ConfigLoad {
+    let base = EffectiveConfig.defaults(env_layout, env_variant)
+    match root {
+        .Table { entries } => apply_config_entries(base, entries),
+        _ => {
+            let errors: Vec<str> = ["config root is not a table"]
+            ConfigLoad { config: base, errors }
+        }
+    }
 }
 
 pub fn apply_config_entries(base_in: EffectiveConfig, entries: Vec<toml.Entry>) -> ConfigLoad {
@@ -145,10 +170,18 @@ pub fn apply_config_entries(base_in: EffectiveConfig, entries: Vec<toml.Entry>) 
         }
         .None => {}
     }
+    // Legacy top-level spelling of window.raise_floating_on_click
+    // (Rust UserConfig::raise_floating_on_click, OR-merged in config/mod.rs:
+    // either spelling enables the behaviour).
+    match get_bool(entries.clone(), "raise_floating_on_click") {
+        .Some(v) => { if v { cfg.window.raise_floating_on_click = true } }
+        .None => {}
+    }
 
     // ---- bar ----
     match get_table(entries.clone(), "bar") {
         .Some(b) => {
+            reject_unknown_keys(b.clone(), "bar", ["show", "show_bottom", "tag_slots", "height", "startmenu_size"], mut errors)
             match get_bool(b.clone(), "show") { .Some(v) => cfg.bar.show = v, .None => {} }
             match get_bool(b.clone(), "show_bottom") { .Some(v) => cfg.bar.show_bottom = v, .None => {} }
             match get_int(b.clone(), "tag_slots") {
@@ -204,6 +237,7 @@ pub fn apply_config_entries(base_in: EffectiveConfig, entries: Vec<toml.Entry>) 
     // ---- tags ----
     match get_table(entries.clone(), "tags") {
         .Some(t) => {
+            reject_unknown_keys(t.clone(), "tags", ["count", "names", "icons", "show_icons"], mut errors)
             match get_int(t.clone(), "count") {
                 .Some(v) => {
                     if v >= 1 && v <= 20 { cfg.tags.count = v.to_u32() }
@@ -242,6 +276,7 @@ pub fn apply_config_entries(base_in: EffectiveConfig, entries: Vec<toml.Entry>) 
     // ---- focus ----
     match get_table(entries.clone(), "focus") {
         .Some(f) => {
+            reject_unknown_keys(f.clone(), "focus", ["horizontal_edge", "vertical_edge"], mut errors)
             match get_str(f.clone(), "horizontal_edge") {
                 .Some(v) => match EdgePolicy.parse(v.clone()) {
                     .Some(ep) => cfg.focus.horizontal_edge = ep,
@@ -357,6 +392,11 @@ pub fn apply_config_entries(base_in: EffectiveConfig, entries: Vec<toml.Entry>) 
             for e in mon_tbl.view_of() {
                 match v_table(e.value.clone()) {
                     .Some(fields) => {
+                        reject_unknown_keys(
+                            fields.clone(), "monitors.${e.key}",
+                            ["resolution", "refresh_rate", "position", "scale", "transform", "enable", "vrr", "mirror", "mirror_fit", "tag_slots"],
+                            mut errors,
+                        )
                         let patch = MonitorCfgPatch.new()
                         match get_str(fields.clone(), "resolution") {
                             .Some(v) => patch.resolution = parse_resolution(v),
@@ -476,9 +516,11 @@ pub fn apply_config_entries(base_in: EffectiveConfig, entries: Vec<toml.Entry>) 
     match get_array(entries.clone(), "hooks") {
         .Some(items) => {
             let hooks: Vec<Hook> = []
+            let idx: u64 = 0
             for it in items.view_of() {
                 match v_table(it.clone()) {
                     .Some(fields) => {
+                        reject_unknown_keys(fields.clone(), "hooks[${idx}]", ["event", "monitor", "action"], mut errors)
                         let event = get_str(fields.clone(), "event") ?? ""
                         let ok_event = event == "monitor_connected" || event == "monitor_disconnected" || event == "monitors_changed"
                         if !ok_event {
@@ -495,8 +537,69 @@ pub fn apply_config_entries(base_in: EffectiveConfig, entries: Vec<toml.Entry>) 
                     }
                     .None => errors.push("hooks entries must be tables"),
                 }
+                idx += 1
             }
             cfg.hooks = move hooks
+        }
+        .None => {}
+    }
+
+    // ---- tablet_buttons ----
+    match get_array(entries.clone(), "tablet_buttons") {
+        .Some(items) => {
+            let idx: u64 = 0
+            for it in items.view_of() {
+                match v_table(it.clone()) {
+                    .Some(fields) => {
+                        reject_unknown_keys(fields.clone(), "tablet_buttons[${idx}]", ["button", "device", "action"], mut errors)
+                        let button: Option<u32> = match get_int(fields.clone(), "button") {
+                            .Some(v) => {
+                                if v >= 0 { .Some(v.to_u32()) } else {
+                                    errors.push("tablet_buttons[${idx}]: button must be non-negative")
+                                    Option<u32>.None
+                                }
+                            }
+                            .None => {
+                                errors.push("tablet_buttons[${idx}]: missing button")
+                                Option<u32>.None
+                            }
+                        }
+                        let device = get_str(fields.clone(), "device")
+                        let device_ok = match device {
+                            .Some(d) => {
+                                if d.trim().is_empty() {
+                                    errors.push("tablet_buttons[${idx}]: device must not be empty")
+                                    false
+                                } else { true }
+                            }
+                            .None => true,
+                        }
+                        let action: Option<KeyAction> = match table_get(fields, "action") {
+                            .Some(av) => decode_action(av),
+                            .None => Option<KeyAction>.None,
+                        }
+                        match action {
+                            .Some(a) => match button {
+                                .Some(b) => {
+                                    let dup = false
+                                    for t in cfg.tablet_buttons.view_of() {
+                                        if t.button == b && t.device == device { dup = true }
+                                    }
+                                    if dup {
+                                        errors.push("tablet_buttons[${idx}]: duplicate binding for this button and device")
+                                    } else if device_ok {
+                                        cfg.tablet_buttons.push(TabletButtonCfg { button: b, device, action: a })
+                                    }
+                                }
+                                .None => {}
+                            },
+                            .None => errors.push("tablet_buttons[${idx}]: missing or invalid action"),
+                        }
+                    }
+                    .None => errors.push("tablet_buttons[${idx}] must be a table"),
+                }
+                idx += 1
+            }
         }
         .None => {}
     }
@@ -577,6 +680,319 @@ pub fn parse_rule_geometry(s: str) -> Option<RuleGeometry> {
     let g = RuleGeometry { x: nums[0].to_i32(), y: nums[1].to_i32(), w: nums[2].to_i32(), h: nums[3].to_i32() }
     if !RuleGeometry.valid(g) { return .None }
     .Some(g)
+}
+
+// ---------------------------------------------------------------------------
+// includes: multi-file config (Rust config_toml.rs load_and_merge_config)
+// ---------------------------------------------------------------------------
+
+// Fs call site: this file is pure. main.blood (load_config_text) owns the
+// capability and reads the root file plus every resolved include path with
+// std.sys.Fs.read_text, filling the `files` map keyed by the normalized path.
+// `home` is std.sys.Env.var("HOME") for `~/` expansion.
+
+pub struct IncludeMerge {
+    pub root: toml.Value,
+    pub errors: Vec<str>,
+}
+
+struct IncludeCtx {
+    files: Map<str, str>,
+    home: str,
+    /// Files currently being loaded, outermost first (cycle detection).
+    stack: Vec<str>,
+    /// Files already inlined (diamond includes apply once).
+    merged: Vec<str>,
+    errors: Vec<str>,
+}
+
+fn empty_toml_table() -> toml.Value {
+    toml.Value.Table { entries: [] }
+}
+
+// Lexical POSIX path helpers. std.path needs std.sys.Host in this build, and
+// include resolution is pure, so the three operations it used are inlined.
+
+fn inc_path_join(base: str, child: str) -> str {
+    if child.is_empty() { return base.clone() }
+    if base.is_empty() || child.starts_with("/") { return child.clone() }
+    if base.ends_with("/") { return "${base}${child}" }
+    "${base}/${child}"
+}
+
+fn inc_path_parent(p: str) -> str {
+    let b: [u8] = p
+    let end = b.len
+    if end == 0 { return "" }
+    let e = end
+    while e > 1 && b[e - 1] == 47u8 { e -= 1 }
+    let i = e
+    while i > 0 {
+        if b[i - 1] == 47u8 {
+            let cut = i - 1
+            if cut == 0 { return "/" }
+            return p[0..cut].clone()
+        }
+        i -= 1
+    }
+    ""
+}
+
+fn inc_path_normalize(p: str) -> str {
+    if p.is_empty() { return "." }
+    let absolute = p.starts_with("/")
+    let out: Vec<str> = []
+    for part in p.split("/").view_of() {
+        if part.is_empty() || part.clone() == "." { continue }
+        if part.clone() == ".." {
+            let last = if out.is_empty() { "" } else { out.get_cloned(out.len() - 1) ?? "" }
+            if !out.is_empty() && last != ".." {
+                let _ = try { out.pop()? } catch { std.NotFound { .. } => "" }
+            } else if !absolute {
+                out.push("..".clone())
+            }
+        } else {
+            out.push(part.clone())
+        }
+    }
+    let joined = std.text.join(out, "/")
+    if absolute { "/${joined}" } else if joined.is_empty() { "." } else { joined }
+}
+
+/// Resolve one include path: `~`/`~/` is home, absolute paths are taken as
+/// written, relative paths resolve against the including file's directory
+/// (Rust IncludeSpec::resolve). `None` means the path cannot be resolved.
+pub fn resolve_include_path(including_path: str, file: str, home: str) -> Option<str> {
+    if file == "~" {
+        if home.is_empty() { return .None }
+        return .Some(inc_path_normalize(home))
+    }
+    if file.starts_with("~/") {
+        if home.is_empty() { return .None }
+        let rest = file[2..].clone()
+        return .Some(inc_path_normalize(inc_path_join(home, rest)))
+    }
+    // ~user needs a passwd lookup the port does not do.
+    if file.starts_with("~") { return .None }
+    if file.starts_with("/") { return .Some(inc_path_normalize(file)) }
+    let dir = inc_path_parent(including_path)
+    let base = if dir.is_empty() { "." } else { dir }
+    .Some(inc_path_normalize(inc_path_join(base, file)))
+}
+
+/// Whether `over` carries keyboard.layouts: that list is one ordered
+/// preference, so it replaces the included value instead of appending.
+fn overrides_keyboard_layouts(over: toml.Value) -> bool {
+    match over {
+        .Table { entries } => {
+            for e in entries.view_of() {
+                if e.key == "keyboard" {
+                    match e.value.clone() {
+                        .Table { entries: kb } => {
+                            for k in kb.view_of() {
+                                if k.key == "layouts" { return true }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn drop_keyboard_layouts(move base: toml.Value) -> toml.Value {
+    match move base {
+        .Table { entries } => {
+            let out: Vec<toml.Entry> = []
+            for e in move entries {
+                let key = e.key.clone()
+                if key == "keyboard" {
+                    match move e.value {
+                        .Table { entries: kb } => {
+                            let kept: Vec<toml.Entry> = []
+                            for k in move kb {
+                                if k.key != "layouts" { kept.push(move k) }
+                            }
+                            out.push(toml.Entry { key, value: toml.Value.Table { entries: move kept } })
+                        }
+                        other => out.push(toml.Entry { key, value: other }),
+                    }
+                } else {
+                    out.push(move e)
+                }
+            }
+            toml.Value.Table { entries: move out }
+        }
+        other => other,
+    }
+}
+
+/// Merge `over` onto `base` (Rust merge_toml_values): tables merge key by
+/// key, arrays append, everything else is replaced by the overriding file.
+/// keyboard.layouts is the exception: it is replaced, not appended.
+pub fn merge_toml_values(move base: toml.Value, move over: toml.Value) -> toml.Value {
+    let replace_layouts = overrides_keyboard_layouts(over)
+    let base2 = if replace_layouts { drop_keyboard_layouts(move base) } else { move base }
+    // `over` is the default: a scalar (or a type change) replaces the base.
+    match move over {
+        .Table { entries: oe } => {
+            match move base2 {
+                .Table { entries: be } => {
+                    let entries = merge_entries(move be, move oe)
+                    toml.Value.Table { entries }
+                }
+                _ => toml.Value.Table { entries: move oe },
+            }
+        }
+        .Array { items: oi } => {
+            match move base2 {
+                .Array { items: bi } => {
+                    let out = move bi
+                    for it in move oi { out.push(move it) }
+                    toml.Value.Array { items: out }
+                }
+                _ => toml.Value.Array { items: move oi },
+            }
+        }
+        other => other,
+    }
+}
+
+fn merge_entries(move base: Vec<toml.Entry>, move over: Vec<toml.Entry>) -> Vec<toml.Entry> {
+    let out = move base
+    for o in move over {
+        let idx: i64 = -1
+        let i: u64 = 0
+        for e in out.view_of() {
+            if e.key == o.key { idx = i.to_i64() }
+            i += 1
+        }
+        if idx >= 0 {
+            let j = idx.to_u64()
+            let old = out.get_cloned(j) ?? toml.Entry { key: o.key.clone(), value: empty_toml_table() }
+            let merged = merge_toml_values(move old.value, move o.value)
+            out[j].value = merged
+        } else {
+            out.push(move o)
+        }
+    }
+    out
+}
+
+fn merge_config_value(path: str, move value_in: toml.Value, mut ctx: IncludeCtx) -> toml.Value {
+    // Take `includes` out of the tree (Rust take_include_specs): it is a
+    // loader directive, so no config value ever observes it.
+    let specs: Vec<str> = []
+    let value: toml.Value = match move value_in {
+        .Table { entries } => {
+            let kept: Vec<toml.Entry> = []
+            let raw: Option<toml.Value> = .None
+            for e in move entries {
+                if e.key == "includes" { raw = .Some(move e.value) } else { kept.push(move e) }
+            }
+            match raw {
+                .Some(v) => match v {
+                    .Array { items } => {
+                        let idx: u64 = 0
+                        for it in move items {
+                            match it {
+                                .Table { entries: ie } => {
+                                    let file: Option<str> = .None
+                                    for f in move ie {
+                                        let key = f.key.clone()
+                                        if key == "file" {
+                                            match f.value {
+                                                .Str { v } => file = .Some(v),
+                                                _ => ctx.errors.push("config parse error in ${path}: invalid `includes`: includes[${idx}]: `file` must be a string"),
+                                            }
+                                        } else {
+                                            ctx.errors.push("config parse error in ${path}: invalid `includes`: includes[${idx}]: unknown field `${key}`")
+                                        }
+                                    }
+                                    match file {
+                                        .Some(f) => specs.push(f),
+                                        .None => ctx.errors.push("config parse error in ${path}: invalid `includes`: includes[${idx}]: missing `file`"),
+                                    }
+                                }
+                                _ => ctx.errors.push("config parse error in ${path}: invalid `includes`: includes[${idx}]: must be a table with a `file` key"),
+                            }
+                            idx += 1
+                        }
+                    }
+                    _ => ctx.errors.push("config parse error in ${path}: invalid `includes`: expected an array of tables"),
+                },
+                .None => {}
+            }
+            toml.Value.Table { entries: move kept }
+        }
+        other => other,
+    }
+    ctx.stack.push(path.clone())
+    let base: toml.Value = empty_toml_table()
+    let idx: u64 = 0
+    for f in specs.view_of() {
+        match resolve_include_path(path.clone(), f.clone(), ctx.home.clone()) {
+            .Some(resolved) => {
+                if ctx.stack.contains(resolved.clone()) {
+                    ctx.errors.push("circular config include: ${resolved}")
+                } else if ctx.merged.contains(resolved.clone()) {
+                    // already inlined through another include chain
+                } else {
+                    match ctx.files.lookup(resolved.clone()) {
+                        .Some(text) => {
+                            let parsed: toml.Value = try { toml.parse(text)? } catch { _ => {
+                                ctx.errors.push("config parse error in ${resolved}")
+                                empty_toml_table()
+                            } }
+                            let inc = merge_config_value(resolved, move parsed, mut ctx)
+                            base = merge_toml_values(move base, move inc)
+                        }
+                        .None => ctx.errors.push("config error in ${path}: includes[${idx}] references ${resolved}, which does not exist"),
+                    }
+                }
+            }
+            .None => ctx.errors.push("config error in ${path}: includes[${idx}]: unsupported include path '${f}'"),
+        }
+        idx += 1
+    }
+    let _ = try { ctx.stack.pop()? } catch { std.NotFound { .. } => "" }
+    let merged = merge_toml_values(move base, move value)
+    ctx.merged.push(path.clone())
+    merged
+}
+
+/// Inline `includes` into a parsed root config tree. Pure: `files` is the
+/// pre-read map of normalized path -> contents (see the Fs note above), and
+/// `home` is used for `~/`. Included files form the base, the including file
+/// wins; later includes merge over earlier ones; arrays append except
+/// keyboard.layouts. `includes` never survives into the result.
+pub fn merge_includes(
+    root_path: str, move root: toml.Value, files: Map<str, str>, home: str,
+) -> IncludeMerge {
+    let ctx = IncludeCtx { files: files.clone(), home: home.clone(), stack: [], merged: [], errors: [] }
+    let value = merge_config_value(root_path, move root, mut ctx)
+    IncludeMerge { root: value, errors: ctx.errors.clone() }
+}
+
+/// Full config load with includes: parse the root text, inline `includes`
+/// from the pre-read `files` map, then decode. The Fs capability stays at
+/// the caller (main.blood) - this function never touches the disk.
+pub fn parse_config_with_includes(
+    root_path: str, text: str, files: Map<str, str>, home: str,
+    env_layout: Option<str>, env_variant: Option<str>,
+) -> ConfigLoad {
+    let root = try { toml.parse(text)? } catch { _ => {
+        let base = EffectiveConfig.defaults(env_layout, env_variant)
+        let errors: Vec<str> = ["could not parse TOML"]
+        return ConfigLoad { config: base, errors }
+    } }
+    let merged = merge_includes(root_path, move root, files, home)
+    let load = parse_config_value(merged.root, env_layout, env_variant)
+    for e in merged.errors.view_of() { load.errors.push(e.clone()) }
+    load
 }
 
 // ---------------------------------------------------------------------------
