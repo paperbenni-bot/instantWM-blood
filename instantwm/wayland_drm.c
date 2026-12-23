@@ -925,10 +925,7 @@ static int drm_render(WmDrm *d) {
     if (rendered) {
         WmwlSurface *s;
         wl_list_for_each(s, &h->surfaces, link) surface_send_frame_done(s, now_ms());
-        WmwlBuffer *b;
-        wl_list_for_each(b, &h->buffers, link) {
-            if (b->busy && b->attached_to != NULL && b->attached_to->buffer == b) buffer_send_release(b);
-        }
+        buffer_release_presented(h);
     }
     return rendered;
 }

@@ -50,14 +50,18 @@ static void surface_release_pending(WmwlSurface *s) {
     if (s->pending_buffer == NULL) return;
     WmwlBuffer *b = s->pending_buffer;
     s->pending_buffer = NULL;
+    if (b == s->buffer) {
+        /* The held commit was a re-attach of the buffer already on screen
+         * (attach_same): there is nothing to swap and the buffer keeps its
+         * release token for the next present. */
+        mark_dirty(s->host);
+        return;
+    }
     if (s->buffer != NULL) {
         WmwlBuffer *old = s->buffer;
         s->buffer = NULL;
         old->attached_to = NULL;
-        if (old->busy && old->resource != NULL) {
-            old->busy = 0;
-            wl_buffer_send_release(old->resource);
-        }
+        buffer_send_release(old);
     }
     s->buffer = b;
     if (b->kind == WM_BUF_SOLID) {
@@ -79,14 +83,20 @@ void surface_ext_free(WmwlSurface *s) {
         WmwlBuffer *b = s->pending_buffer;
         s->pending_buffer = NULL;
         b->attached_to = NULL;
-        b->busy = 0;
-        if (b->resource != NULL) wl_buffer_send_release(b->resource);
+        buffer_send_release(b);
     }
     if (s->held_prev != NULL) {
         WmwlBuffer *b = s->held_prev;
         s->held_prev = NULL;
         b->attached_to = NULL;
-        if (b->busy) { b->busy = 0; if (b->resource != NULL) wl_buffer_send_release(b->resource); }
+        buffer_send_release(b);
+    }
+    /* xdg-dialog objects hold a raw surface pointer and may outlive the
+     * surface: make them inert before it is freed. */
+    if (s->dialog_res != NULL) {
+        struct wl_resource *r = s->dialog_res;
+        s->dialog_res = NULL;
+        wl_resource_set_user_data(r, NULL);
     }
     WmwlPresentFeedback *fb, *tmp;
     wl_list_for_each_safe(fb, tmp, &s->present_feedbacks, link) {
@@ -146,18 +156,36 @@ int surface_ext_commit(WmwlSurface *s) {
         s->fifo_set_pending = 0;
     }
 
+    /* A re-attach of the buffer already on the surface (the fast path in
+     * surface_attach_req) leaves held_prev NULL. A first attach also has no
+     * held_prev; treating both alike is safe: there is no older content to
+     * protect, and a held commit then simply keeps the buffer attached. */
+    s->attach_same = s->attach_pending && s->held_prev == NULL
+                     && s->buffer != NULL && s->buffer->attached_to == s;
+
     int hold = 0;
     if (s->fifo_wait_pending && s->fifo_barrier) hold = 1;
     s->fifo_wait_pending = 0;
     if (pending_timed(s)) {
         hold = 1;
-        if (s->commit_timer == NULL && h->loop != NULL) {
-            s->commit_timer = wl_event_loop_add_timer(h->loop, commit_timer_cb, s);
+        /* The timer source is one-shot: (re-)arm it for this commit's
+         * deadline on every held commit, not only when it is created. */
+        if (h->loop != NULL) {
+            if (s->commit_timer == NULL) {
+                s->commit_timer = wl_event_loop_add_timer(h->loop, commit_timer_cb, s);
+            }
             if (s->commit_timer != NULL) {
-                wl_event_source_timer_update(s->commit_timer,
-                    (int)((s->commit_time_ns - now_ns()) / 1000000ull) + 1);
+                uint64_t now = now_ns();
+                uint64_t wait = s->commit_time_ns > now ? s->commit_time_ns - now : 0;
+                wl_event_source_timer_update(s->commit_timer, (int)(wait / 1000000ull) + 1);
             }
         }
+    }
+    if (hold && s->attach_same) {
+        /* Keep the current buffer across the held commit: the buffer switch
+         * in surface_commit_req restores held_prev (pending_buffer then holds
+         * the buffer that never left the surface). */
+        s->held_prev = s->buffer;
     }
     return hold;
 }
@@ -551,7 +579,10 @@ static int commit_timer_cb(void *data) {
     WmwlSurface *s = data;
     s->commit_timed = 0;
     s->commit_time_ns = 0;
-    surface_release_pending(s);
+    /* The timer only clears the commit-timing constraint. A fifo barrier can
+     * still hold the buffer: surface_ext_presented releases it once the
+     * barrier clears. */
+    if (s->pending_buffer != NULL && !s->fifo_barrier) surface_release_pending(s);
     mark_dirty(s->host);
     return 0;
 }
@@ -787,6 +818,11 @@ static const struct xdg_dialog_v1_interface dialog_impl = {
     .unset_modal = dialog_unset_modal,
 };
 
+static void dialog_resource_destroy(struct wl_resource *res) {
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s != NULL && s->dialog_res == res) s->dialog_res = NULL;
+}
+
 static void dialog_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     wl_resource_destroy(res);
@@ -795,10 +831,16 @@ static void dialog_manager_destroy_req(struct wl_client *client, struct wl_resou
 static void dialog_manager_get(struct wl_client *client, struct wl_resource *res,
                                uint32_t id, struct wl_resource *toplevel) {
     WmwlSurface *s = wl_resource_get_user_data(toplevel);
+    if (s != NULL && s->dialog_res != NULL) {
+        wl_resource_post_error(res, XDG_WM_DIALOG_V1_ERROR_ALREADY_USED,
+                               "toplevel already has a dialog object");
+        return;
+    }
     struct wl_resource *r = wl_resource_create(client, &xdg_dialog_v1_interface,
                                               wl_resource_get_version(res), id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
-    wl_resource_set_implementation(r, &dialog_impl, s, NULL);
+    if (s != NULL) s->dialog_res = r;
+    wl_resource_set_implementation(r, &dialog_impl, s, dialog_resource_destroy);
 }
 
 static const struct xdg_wm_dialog_v1_interface dialog_manager_impl = {

@@ -496,6 +496,9 @@ struct WmwlSurface {
     int pending_acquire_handle, pending_release_handle;
     uint64_t pending_acquire_point, pending_release_point;
     int attach_pending;       /* a wl_surface.attach happened since commit */
+    int attach_same;          /* ... and it re-used the buffer already current
+                               * (no held_prev to restore if the commit is
+                               * held by fifo/commit-timing) */
 
     /* pointer constraints: at most one lock and one confine per surface */
     struct wl_resource *lock_res;
@@ -556,6 +559,10 @@ struct WmwlSurface {
 
     /* xdg-dialog hint and xdg-toplevel-drag offsets */
     int dialog_hint;
+    /* xdg_dialog_v1 object created for this surface. It keeps the surface in
+     * its user data and can outlive it, so surface_ext_free severs it (the
+     * request handlers check for NULL). */
+    struct wl_resource *dialog_res;
     int32_t drag_x_offset, drag_y_offset;
 };
 
@@ -1180,6 +1187,10 @@ int32_t wmwl_test_output_power(uint64_t handle);
 extern const struct wl_buffer_interface buffer_impl;
 void buffer_resource_destroy(struct wl_resource *res);
 void buffer_send_release(WmwlBuffer *b);
+/* One present completed: hand every still-attached buffer back to its client
+ * exactly once. Shared by the nested/headless present path (render) and the
+ * DRM backend's present loop. */
+void buffer_release_presented(WmwlHost *h);
 int shm_buffer_fits(size_t pool_size, int32_t offset, int32_t stride, int32_t height);
 void shm_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 int gl_init(WmwlHost *h);

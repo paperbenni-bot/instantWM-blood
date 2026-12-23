@@ -650,8 +650,9 @@ static const struct wl_callback_listener host_frame_listener = { host_frame_done
 
 /* One present completed: hand every still-attached buffer back to its client
  * exactly once (busy is the single release token). Shared by the nested and
- * headless present paths so both obey the same wl_buffer.release invariant. */
-static void buffer_release_presented(WmwlHost *h) {
+ * headless present paths and the DRM backend's present loop so all obey the
+ * same wl_buffer.release invariant. */
+void buffer_release_presented(WmwlHost *h) {
     WmwlBuffer *b, *btmp;
     wl_list_for_each_safe(b, btmp, &h->buffers, link) {
         if (b->busy && b->attached_to != NULL && b->attached_to->buffer == b)

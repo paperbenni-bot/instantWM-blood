@@ -607,7 +607,11 @@ static int host_fd_cb(int fd, uint32_t mask, void *data) {
         }
     }
     wl_display_flush(h->host_display);
-    mark_dirty(h);
+    /* No unconditional mark_dirty here: the parent's 60 Hz frame callback is
+     * an event too, and marking on every one re-rendered the whole scene
+     * continuously (llvmpipe above 100% CPU). The handlers that actually
+     * change something (configure, scale, client commits) mark dirty
+     * themselves; frame pacing already limits a present to one in flight. */
     return 0;
 }
 
