@@ -1,0 +1,556 @@
+namespace instantwm
+
+// The backend-neutral event loop. One source of truth for both backends:
+// drain backend events, run the same handlers, apply effects, arrange.
+
+pub struct Runtime {
+    pub state: CoreState,
+    pub dirty_layout: bool,
+    pub dirty_bar: bool,
+    pub numlock: u16,
+    pub hover_win: Option<u32>,
+    pub exiting: bool,
+}
+
+pub fn Runtime.new(move state: CoreState) -> Runtime {
+    Runtime { state, dirty_layout: false, dirty_bar: false, numlock: 0, hover_win: .None, exiting: false }
+}
+
+/// Apply an effect list: spawns go to the process service, everything else
+/// to the backend.
+pub fn apply_effects(fx: Vec<Effect>) needs { Backend, std.sys.Process } {
+    for e in fx.view_of() {
+        match e.clone() {
+            .Spawn { argv } => {
+                if argv.is_empty() { continue }
+                let prog = argv[0].clone()
+                let cmd = std.sys.command(prog)
+                let i: u64 = 1
+                while i < argv.len() {
+                    std.sys.arg(mut cmd, argv[i].clone())
+                    i += 1
+                }
+                spawn_child(cmd)
+            }
+            .ShellSpawn { command } => {
+                let cmd = std.sys.command("sh")
+                std.sys.arg(mut cmd, "-c")
+                std.sys.arg(mut cmd, command)
+                spawn_child(cmd)
+            }
+            .SetActiveMode { name } => {}
+            other => Backend.apply(other),
+        }
+    }
+}
+
+/// Launch a detached child, ignoring failures (a WM keeps running when an
+/// app is missing from PATH).
+fn spawn_child(cmd: std.sys.Command) needs { std.sys.Process } {
+    let _ = try {
+        let opts = std.sys.SpawnOptions.piped()
+        let child = std.sys.spawn_io(cmd, opts)?
+        let detached = std.sys.IoChild.detach(move child)
+        match detached {
+            .Ok(_) => true,
+            .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                std.sys.IoChild.abort(move leaked)
+                false
+            }
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Handle one backend event. Returns whether the event was consumed by the WM.
+pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Backend } {
+    let fx: Vec<Effect> = []
+    match ev {
+        .KeyPress { keysym, mods, code } => {
+            let _ = code
+            let (consumed, out) = handle_keysym(mut rt.state, keysym, mods, rt.numlock)
+            for e in out.view_of() { fx.push(e.clone()) }
+            let _ = consumed
+        }
+        .KeyRelease { code } => {
+            let _ = code
+            // portal shortcut release tracking lives in the shortcut store
+        }
+        .ButtonPress { target, button, x, y, mods } => {
+            let out = handle_button_press(mut rt, target, button, x, y, mods)
+            for e in out.view_of() { fx.push(e.clone()) }
+        }
+        .ButtonRelease { target, button, x, y } => {
+            let _ = (target, button, x, y)
+        }
+        .Motion { x, y } => {
+            let out = handle_motion(mut rt, x, y)
+            for e in out.view_of() { fx.push(e.clone()) }
+        }
+        .Enter { win } => {
+            let out = handle_hover(mut rt, win)
+            for e in out.view_of() { fx.push(e.clone()) }
+        }
+        .Leave { win } => {
+            let _ = win
+            rt.hover_win = .None
+        }
+        .MapRequest { win } => {
+            let props = Backend.read_props(win)
+            let out = manage_client(mut rt.state, props, 0)
+            for e in out.view_of() { fx.push(e.clone()) }
+            rt.dirty_layout = true
+        }
+        .ConfigureRequest { win, x, y, w, h, border } => {
+            let _ = (x, y, w, h, border)
+            // managed windows re-assert WM geometry; unmanaged are granted by
+            // the backend itself (it knows whether the window is managed).
+            if rt.state.model.client_location(win).is_some() {
+                match rt.state.client(win) {
+                    .Some(c) => {
+                        fx.push(.Configure { win, rect: c.geo })
+                        fx.push(.SetBorder { win, width: c.border_width })
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .Destroy { win } => {
+            let out = unmanage_client(mut rt.state, win)
+            for e in out.view_of() { fx.push(e.clone()) }
+            rt.dirty_layout = true
+        }
+        .Unmap { win, synthetic } => {
+            if !synthetic {
+                let out = unmanage_client(mut rt.state, win)
+                for e in out.view_of() { fx.push(e.clone()) }
+                rt.dirty_layout = true
+            }
+        }
+        .Property { win, atom } => {
+            let _ = atom
+            if rt.state.model.client_location(win).is_some() {
+                // refresh title/size hints through the backend snapshot
+                let props = Backend.read_props(win)
+                let out = refresh_properties(mut rt.state, props)
+                for e in out.view_of() { fx.push(e.clone()) }
+            }
+        }
+        .ClientMessage { win, kind } => {
+            let out = handle_client_message(mut rt, win, kind)
+            for e in out.view_of() { fx.push(e.clone()) }
+        }
+        .RandrChanged => {
+            let out = reconcile_outputs(mut rt)
+            for e in out.view_of() { fx.push(e.clone()) }
+            rt.dirty_layout = true
+            rt.dirty_bar = true
+        }
+        .FocusIn { win, mode } => {
+            let _ = mode
+            // clients must not steal focus: re-assert the selected window
+            let sel = rt.state.selected_window()
+            match sel {
+                .Some(w) => { if w != win { fx.push(.FocusWin(w)) } }
+                .None => {}
+            }
+        }
+        .FocusOut { win, mode } => {
+            let _ = (win, mode)
+            // grab-mode focus loss suspends shortcuts; no shortcut store yet
+        }
+        .MappingNotify => {
+            let binds = passive_bindings(rt.state.config.clone(), rt.state.selected_window(), rt.state.mode.clone())
+            let buttons: Vec<MouseBind> = []
+            Backend.grab_bindings(binds, buttons)
+        }
+        .Expose { win } => {
+            let _ = win
+            rt.dirty_bar = true
+        }
+        .TouchBegin { win } => {
+            let (_, out) = focus_commit(mut rt.state.model, rt.state.model.selected_mon, .Some(win))
+            for e in out.view_of() { fx.push(e.clone()) }
+        }
+        .RawMotion => {
+            match Backend.pointer_location() {
+                .Some(p) => {
+                    let out = handle_motion(mut rt, p.x, p.y)
+                    for e in out.view_of() { fx.push(e.clone()) }
+                }
+                .None => {}
+            }
+        }
+    }
+    if rt.dirty_layout {
+        for e in layout_all(mut rt.state).view_of() { fx.push(e.clone()) }
+        rt.dirty_layout = false
+    }
+    fx
+}
+
+fn bar_win_of(m: Model, win: u32) -> Option<u64> {
+    for mon in m.monitors.view_of() {
+        if mon.bar_win == win || mon.bottom_bar_win == win || mon.bottom_indicator_win == win {
+            return .Some(mon.id)
+        }
+    }
+    .None
+}
+
+/// Button press routing: bar windows first, then client title/interaction
+/// areas, then root bindings.
+fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32, mods: u16) -> Vec<Effect> {
+    let cleaned = mod_clean(mods, rt.numlock)
+    match target {
+        .Bar(win) => {
+            // bar hit-testing lives in bar.blood; without it, map common
+            // chords: left on a tag cell toggles the view.
+            let _ = (win, x, y)
+            []
+        }
+        .Client(win) => {
+            let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
+            let key = chord_action(rt.state.config.clone(), .ClientWin, cleaned, button)
+            match key {
+                .Some(a) => execute_action(mut rt.state, a),
+                .None => {
+                    // focus + raise on click
+                    let (_, fx) = focus_commit(mut rt.state.model, rt.state.model.selected_mon, .Some(win))
+                    if rt.state.config.window.raise_floating_on_click && c.mode.placement == .Floating {
+                        let out = fx
+                        out.push(.RaiseWin(win))
+                        out
+                    } else {
+                        fx
+                    }
+                }
+            }
+        }
+        .Root => {
+            let key = chord_action(rt.state.config.clone(), .Root, cleaned, button)
+            match key {
+                .Some(a) => execute_action(mut rt.state, a),
+                .None => {
+                    // clicking an empty monitor area selects that monitor
+                    let target_mon: Option<u64> = .None
+                    for mon in rt.state.model.monitors.view_of() {
+                        if Rect.contains_point(mon.rect, Point { x, y }) { target_mon = .Some(mon.id) }
+                    }
+                    match target_mon {
+                        .Some(id) => {
+                            rt.state.model.selected_mon = id
+                            let (_, fx) = focus_commit(mut rt.state.model, id, .None)
+                            fx
+                        }
+                        .None => [],
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compiled default button bindings (subset of buttons.rs).
+fn chord_action(cfg: EffectiveConfig, target: ButtonBindTarget, mods: u16, button: u8) -> Option<KeyAction> {
+    let _ = cfg
+    match (target, mods, button) {
+        (ButtonBindTarget.ClientWin, m, 1) if m == MOD_SUPER => .Some(named_action("draw_window")),
+        (ButtonBindTarget.ClientWin, m, 2) if m == MOD_SUPER => .Some(named_action("toggle_floating")),
+        (ButtonBindTarget.ClientWin, m, 3) if m == MOD_SUPER => .Some(named_action("key_resize_right")),
+        (ButtonBindTarget.ClientWin, m, 1) if m == MOD_SUPER | MOD_SHIFT => .Some(named_action("toggle_floating")),
+        (ButtonBindTarget.Root, m, 1) if m == 0 => .Some(named_action("spawn")),
+        (ButtonBindTarget.Root, m, 3) if m == 0 => .Some(named_action("window_menu")),
+        _ => Option<KeyAction>.None,
+    }
+}
+
+fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> {
+    // hover selection: pointer over a monitor selects it (focus follows
+    // mouse policy gates client focusing, not monitor selection).
+    for mon in rt.state.model.monitors.view_of() {
+        if Rect.contains_point(mon.rect, Point { x, y }) {
+            if rt.state.model.selected_mon != mon.id {
+                rt.state.model.selected_mon = mon.id
+            }
+        }
+    }
+    // hover focus
+    if rt.state.config.window.ffm == .Off { return [] }
+    let hovered: Option<u32> = .None
+    for mon in rt.state.model.monitors.view_of() {
+        if !Rect.contains_point(mon.rect, Point { x, y }) { continue }
+        let sel = Monitor.visible_tags(mon.clone())
+        // topmost visible window containing the point
+        let z = mon.z_order.clone()
+        let i = z.len()
+        while i > 0 {
+            i -= 1
+            let w = z.get(i) ?? 0u32
+            match mon.clients.get_cloned(mon.clients.len()) { .Some(_) => {}, .None => {} }
+            for c in mon.clients.view_of() {
+                if c.win == w && Client.is_visible(c.clone(), sel) && Rect.contains_point(c.geo, Point { x, y }) {
+                    hovered = .Some(w)
+                }
+            }
+            if hovered.is_some() { break }
+        }
+    }
+    match hovered {
+        .Some(w) => {
+            if rt.hover_win != .Some(w) {
+                rt.hover_win = .Some(w)
+                let mon_id = rt.state.model.selected_mon
+                let (_, fx) = focus_commit(mut rt.state.model, mon_id, .Some(w))
+                fx
+            } else { [] }
+        }
+        .None => { rt.hover_win = .None; [] }
+    }
+}
+
+fn handle_hover(mut rt: Runtime, win: u32) -> Vec<Effect> {
+    if rt.state.config.window.ffm == .Off { return [] }
+    if win == 0 { rt.hover_win = .None; return [] }
+    rt.hover_win = .Some(win)
+    let mon_id = rt.state.model.selected_mon
+    let (_, fx) = focus_commit(mut rt.state.model, mon_id, .Some(win))
+    fx
+}
+
+/// Property refresh for a managed window: title/size hints + re-run of
+/// floating policy on the new values (same pipeline, no scratchpad promotion).
+pub fn refresh_properties(mut s: CoreState, props: WindowProps) -> Vec<Effect> {
+    let (mi, ci) = match Model.client_location(s.model, props.win) { .Some(v) => v, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return [] }
+    let changed = false
+    if !props.title.is_empty() && c.title != props.title { c.title = props.title.clone(); changed = true }
+    if props.size_hints_valid && c.size_hints != props.size_hints {
+        c.size_hints = props.size_hints
+        c.size_hints_valid = true
+        c.is_fixed_size = SizeHints.is_fixed_size(props.size_hints)
+        changed = true
+    }
+    if c.transient_for != props.transient_for {
+        c.transient_for = props.transient_for
+        if props.transient_for.is_some() && c.mode.placement != .Floating {
+            c.mode.placement = .Floating
+        }
+        changed = true
+    }
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    if changed { [] } else { [] }
+}
+
+/// EWMH client messages (from the backend's atom decoding).
+pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> Vec<Effect> {
+    match kind {
+        .NetActiveWindow { win: w } => activate_client(mut rt.state.model, w),
+        .NetCurrentDesktop { desktop } => {
+            // desktop index = monitor_pos * tag_count + (tag - 1)
+            let per_mon = rt.state.config.tags.count
+            if per_mon == 0 { return [] }
+            let mon_pos = desktop / per_mon
+            let tag_idx = desktop % per_mon
+            match rt.state.model.monitors.get_cloned(mon_pos.to_u64()) {
+                .Some(mon) => {
+                    let _ = view_tags(mut rt.state.model, mon.id, tag_single(tag_idx + 1), per_mon)
+                }
+                .None => {}
+            }
+            []
+        }
+        .NetWmDesktop { win: w, desktop } => {
+            if desktop == 4294967295i64 {
+                let _ = toggle_sticky(mut rt.state.model, w)
+            } else if desktop >= 0 {
+                let per_mon = rt.state.config.tags.count.to_i64()
+                if per_mon > 0 {
+                    let mon_pos = desktop / per_mon
+                    let tag_idx = desktop % per_mon
+                    let mask = tag_single(tag_idx.to_u32() + 1)
+                    let _ = set_client_tags(mut rt.state.model, w, mask, rt.state.config.tags.count)
+                    match rt.state.model.monitors.get_cloned(mon_pos.to_u64()) {
+                        .Some(mon) => { let _ = Model.move_client_to_monitor(mut rt.state.model, w, mon.id) }
+                        .None => {}
+                    }
+                }
+            }
+            []
+        }
+        .NetWmState { action, first, second } => {
+            // atoms resolved by the backend against _NET_WM_STATE_* names;
+            // first/second are atom ids whose meaning the backend maps to
+            // the semantic variants below
+            net_wm_state(mut rt, win, action, first, second)
+        }
+        .TrayRequest { win: w } => {
+            let _ = w
+            []
+        }
+    }
+}
+
+/// Atom ids are backend-specific; the backend sends the semantic request
+/// through these well-known slots: 1 modal, 2 maximized vert, 3 maximized
+/// horiz, 4 fullscreen.
+fn net_wm_state(mut rt: Runtime, win: u32, action: u32, first: u32, second: u32) -> Vec<Effect> {
+    match action {
+        0 => net_wm_state_apply(mut rt, win, first, second, false),
+        1 => net_wm_state_apply(mut rt, win, first, second, true),
+        _ => {
+            let fx = net_wm_state_apply(mut rt, win, first, second, false)
+            for e in net_wm_state_apply(mut rt, win, first, second, true).view_of() { fx.push(e.clone()) }
+            fx
+        }
+    }
+}
+
+// small helper kept so net_wm_state can flag a relayout
+pub fn Runtime.dirty_layout_mark(mut rt: Runtime) { rt.dirty_layout = true }
+
+/// Monitor hotplug reconciliation: diff backend outputs against the model by
+/// name; keep stable ids for surviving outputs, rehome removed monitors'
+/// clients to the selected survivor.
+pub fn reconcile_outputs(mut rt: Runtime) -> Vec<Effect> needs { Backend } {
+    let outs = Backend.outputs()
+    let existing_names: Vec<str> = []
+    for mon in rt.state.model.monitors.view_of() { existing_names.push(mon.name.clone()) }
+    let seen: Vec<str> = []
+    for o in outs.view_of() { seen.push(o.name.clone()) }
+
+    // remove monitors whose output vanished
+    let kept: Vec<Monitor> = []
+    let removed_clients: Vec<Client> = []
+    let removed_selected = false
+    let mi: u64 = 0
+    for mon in rt.state.model.monitors.clone().view_of() {
+        let _ = mi
+        if seen.contains(mon.name.clone()) {
+            let mon2 = mon.clone()
+            // update rect from output
+            for o in outs.view_of() {
+                if o.name == mon.name {
+                    mon2.rect = o.rect
+                    mon2.available = o.rect
+                    mon2.scale = o.scale
+                }
+            }
+            kept.push(mon2)
+        } else {
+            if mon.selected.is_some() { removed_selected = true }
+            for c in mon.clients.view_of() { removed_clients.push(c.clone()) }
+        }
+        mi += 1
+    }
+    rt.state.model.monitors = move kept
+    // add newly-connected monitors
+    let next_id = rt.state.model.next_mon_id
+    let pos: i32 = 0
+    for o in outs.view_of() {
+        let found = false
+        for mon in rt.state.model.monitors.view_of() { if mon.name == o.name { found = true } }
+        if !found {
+            let tags = tag_template(rt.state.config.tags.clone())
+            rt.state.model.monitors.push(Monitor.new(next_id, pos, o.name.clone(), o.rect, tags))
+            next_id += 1
+        }
+        pos += 1
+    }
+    rt.state.model.next_mon_id = next_id
+    if rt.state.model.monitors.is_empty() { return [] }
+    if Model.monitor_index(rt.state.model, rt.state.model.selected_mon).is_none() {
+        let first = rt.state.model.monitors[0].clone()
+        rt.state.model.selected_mon = first.id
+    }
+    // rehome orphaned clients to the selected monitor, preserving tags
+    let target = rt.state.model.selected_mon
+    for c in removed_clients.view_of() {
+        let _ = rt.state.model.add_client(target, c.clone())
+    }
+    let _ = removed_selected
+    if existing_names.is_empty() { existing_names.push("") }
+    let fx: Vec<Effect> = []
+    // rerun bar reconciliation and layout
+    fx.push(.SetActiveMode { name: "reconfigured" })
+    fx
+}
+
+/// Entry point: the whole loop. Registers the backend fd, drains events per
+/// tick, applies effects and flushes. Stops when the state says so.
+pub fn run(mut rt: Runtime) needs { Backend, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let fd = Backend.fd()
+    if fd >= 0 {
+        let _ = try { std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => () }
+    }
+    // initial arrangement
+    let initial = layout_all(mut rt.state)
+    apply_effects(initial)
+    Backend.flush()
+    loop {
+        if rt.state.running == false { break }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(50000000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+        let guard: u64 = 0
+        loop {
+            match Backend.next_event() {
+                .Some(ev) => {
+                    let fx = handle_event(mut rt, ev)
+                    apply_effects(fx)
+                    guard += 1
+                    if guard > 10000 { break }
+                }
+                .None => break,
+            }
+        }
+        Backend.flush()
+    }
+    let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn net_wm_state_apply(mut rt: Runtime, win: u32, first: u32, second: u32, on: bool) -> Vec<Effect> {
+        let fx: Vec<Effect> = []
+        for atom in [first, second] {
+            match atom {
+                1 => {
+                    {
+                        let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
+                        let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return fx }
+                        let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return fx }
+                        c.is_modal = on
+                        mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+                        rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+                    }
+                }
+                2 | 3 => {
+                    let floating_lens = {
+                        let mon = rt.state.selected_monitor()
+                        match mon {
+                            .Some(mn) => {
+                                let pt = match mn.per_tag.lookup(Monitor.selected_tags(mn.clone())) { .Some(p) => p, .None => PerTagState.new() }
+                                pt.presentation == .Floating
+                            }
+                            .None => false,
+                        }
+                    }
+                    for e in app_maximize_request(mut rt.state.model, win, on, floating_lens).view_of() { fx.push(e.clone()) }
+                    Runtime.dirty_layout_mark(mut rt)
+                }
+                4 => {
+                    // app fullscreen request via the mode machine
+                    let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
+                    let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return fx }
+                    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return fx }
+                    c.mode = ClientMode.app_fullscreen_request(c.mode, on)
+                    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+                    rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+                    fx.push(.SetFullscreenAtom { win, on })
+                }
+                _ => {}
+            }
+        }
+        fx
+    }
+

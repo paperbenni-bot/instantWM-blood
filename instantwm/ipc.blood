@@ -1,0 +1,837 @@
+namespace instantwm
+
+// ---------------------------------------------------------------------------
+// IPC protocol layer. Mirrors instantWM (Rust) src/ipc_types.rs, src/ipc/ and
+// src/bin/ctl/.
+//
+// Wire format: JSON, one request per connection, one response back.
+//   The Rust original encoded requests with bincode and fell back to JSON for
+//   decoding (and encoded responses with bincode only). The Blood rewrite
+//   deliberately uses JSON as the single wire format: it is self-describing,
+//   debuggable with ordinary text tools, and std.json (@derive(std.Json)) is
+//   the only codec the standard library ships. This is a documented protocol
+//   break, not an accident.
+//
+// Enum encoding (std.Json's derive, kept stable and documented here):
+//   - a unit variant is the bare string "Variant";
+//   - a payload variant is the externally tagged object {"Variant": {...}};
+//   - named fields keep their names, tuple fields are keyed "0", "1", ...
+//   The variant name matches serde's default externally tagged shape, but the
+//   payload is always an object: serde writes a newtype's value or a tuple's
+//   array directly ({"V": value}, {"V": [a, b]}).
+//   Example: IpcCommand::PendingTmpRule(PendingTmpRuleCommand::List) is
+//   {"PendingTmpRule":{"0":"List"}}.
+//
+// Split of responsibilities (the runtime is another file):
+//   handle_query answers read-only queries from an IpcSnapshot. Commands that
+//   mutate WM state are applied by the runtime, which calls into actions;
+//   here they return Response.Err("unsupported: <name>") so this layer stays
+//   pure and testable without a WM.
+//
+// Deliberate type simplifications versus the Rust original (all documented at
+// their declaration):
+//   - JSON only, no bincode;
+//   - usize -> u64, WindowId -> u32, MonitorId -> u64;
+//   - TagMask (a transparent u32 newtype) -> u32;
+//   - MonitorSelector / EdgeDirection / Transform / VrrMode / KeyboardLayout /
+//     KeybindOrigin / ColorTheme are carried as their canonical strings;
+//   - ClientMode is flattened to str fields (WindowState);
+//   - f32 -> f64;
+//   - ConfigList pairs become ConfigEntry objects;
+//   - RuleGeometry becomes TmpRuleGeometry with the Rust field names.
+// ---------------------------------------------------------------------------
+
+/// Protocol version stamped into every request. The Rust build embeds
+/// `env!("IPC_PROTOCOL_VERSION")`; Blood has no compile-time environment, so
+/// this is the package version and the runtime may pass another value to
+/// check_version.
+pub const IPC_PROTOCOL_VERSION: str = "0.1.0"
+
+/// Upper bound on one request payload: 1 MiB. Mirrors the Rust
+/// `MAX_REQUEST_BYTES = 1024 * 1024`. The socket reader enforces it while
+/// accumulating bytes, before any JSON decoding allocates.
+pub const MAX_REQUEST_BYTES: u64 = 1048576
+
+/// True when a request of `len` bytes exceeds MAX_REQUEST_BYTES.
+pub fn request_too_big(len: u64) -> bool {
+    len > MAX_REQUEST_BYTES
+}
+
+/// Socket path shared by the compositor and `instantwmctl`.
+///
+/// `env_override` is the value of INSTANTWM_SOCKET (the runtime reads it with
+/// std.sys.Env.var). Without it the path is "/tmp/instantwm-<uid>.sock".
+/// The Rust original derives the uid itself (geteuid) and its default base is
+/// env::temp_dir(); Blood takes the uid as a parameter because there is no
+/// getuid without FFI, and /tmp is the documented default base. Taking a free
+/// -<n> suffix when a live compositor owns the socket stays the runtime's job.
+pub fn socket_path(uid: u32, env_override: Option<str>) -> str {
+    match env_override {
+        .Some(path) => path.clone(),
+        .None => "/tmp/instantwm-${uid}.sock",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+// WindowInfo.geometry is instantwm.Rect, the geometry type used everywhere in
+// this package. types.blood declares it without a JSON derive, and a derive
+// can only be written at the declaration site, so the wire shape is supplied
+// here with a manual std.Json bridge over a private mirror struct.
+@derive(std.Json, std.Copy)
+priv struct RectJson { x: i32, y: i32, w: i32, h: i32 }
+
+impl std.Json for Rect {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(RectJson { x: x.x, y: x.y, w: x.w, h: x.h }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let m: RectJson = std.Json.from_json_at(bytes, mut at, depth)?
+        Rect { x: m.x, y: m.y, w: m.w, h: m.h }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        Rect { x: 0, y: 0, w: 0, h: 0 }
+    }
+}
+
+/// Exact floating geometry of a pending one-shot rule (Rust RuleGeometry,
+/// whose fields are x/y/width/height).
+@derive(std.Json, std.Eq, std.Show, std.Copy)
+pub struct TmpRuleGeometry { pub x: i32, pub y: i32, pub width: i32, pub height: i32 }
+
+// ---------------------------------------------------------------------------
+// Monitor configuration (Rust config_toml::MonitorConfig)
+// ---------------------------------------------------------------------------
+
+/// Monitor patch carried by `monitor set` and `persist-monitor`.
+///
+/// None keeps the current value, exactly like the Rust struct. Enum-valued
+/// Rust fields are strings here: transform ("normal", "90", ...), vrr
+/// ("off", "auto", "on"), mirror_fit (a MirrorFit name). resolution is
+/// "WIDTHxHEIGHT", position "X,Y" or "left-of:DP-1", mirror an output name.
+/// Unlike Rust's `deny_unknown_fields`, unknown JSON keys are skipped so an
+/// older server can read a newer client's request.
+@derive(std.Json, std.Eq, std.Show)
+pub struct MonitorConfig {
+    pub resolution: Option<str> = .None,
+    pub refresh_rate: Option<f64> = .None,
+    pub position: Option<str> = .None,
+    pub scale: Option<f64> = .None,
+    pub transform: Option<str> = .None,
+    pub enable: Option<bool> = .None,
+    pub vrr: Option<str> = .None,
+    pub mirror: Option<str> = .None,
+    pub mirror_fit: Option<str> = .None,
+    pub tag_slots: Option<u32> = .None,
+}
+
+// ---------------------------------------------------------------------------
+// Request sub-enums
+// ---------------------------------------------------------------------------
+
+/// Monitor commands. Switch.monitor is a MonitorSelector in selector syntax
+/// ("DP-1", "focused", "primary", a layout position) carried as a string.
+@derive(std.Json, std.Eq, std.Show)
+pub enum MonitorCommand {
+    List,
+    Switch { monitor: str },
+    Next { count: u32 },
+    Prev { count: u32 },
+    Set { identifier: str, config: MonitorConfig },
+    Modes { identifier: str },
+}
+
+/// Runtime configuration commands (also used by PersistConfig).
+@derive(std.Json, std.Eq, std.Show)
+pub enum ConfigCommand {
+    Get { key: str },
+    Set { key: str, value: str },
+    SetMany { assignments: Vec<str> },
+    Unset { key: str },
+    Toggle { key: str },
+    List { prefix: Option<str> },
+}
+
+/// Initial visibility of a scratchpad created over IPC.
+@derive(std.Json, std.Eq, std.Show, std.Copy)
+pub enum ScratchpadInitialStatus { Hidden, Shown }
+
+/// Scratchpad commands. `direction` is an EdgeDirection name ("top",
+/// "right", "bottom", "left").
+@derive(std.Json, std.Eq, std.Show)
+pub enum ScratchpadCommand {
+    Status { name: Option<str> },
+    Show { name: str, all: bool },
+    Hide { name: str, all: bool },
+    Toggle { name: str },
+    Resize { name: str, width: u32, height: u32 },
+    Create {
+        name: str,
+        window_id: Option<u32>,
+        status: ScratchpadInitialStatus,
+        direction: Option<str>,
+    },
+    Restore { name: Option<str>, window_id: Option<u32> },
+}
+
+/// Keyboard layout commands. Layouts are carried in clap syntax ("us",
+/// "de(nodeadkeys)") instead of the Rust KeyboardLayout value type.
+@derive(std.Json, std.Eq, std.Show)
+pub enum KeyboardCommand {
+    List,
+    Status,
+    Next,
+    Prev,
+    Set { layouts: Vec<str> },
+    Add { layout: str },
+    Remove { layout: str },
+    SwapEscape { enabled: bool },
+}
+
+/// Tag commands for the selected monitor.
+@derive(std.Json, std.Eq, std.Show)
+pub enum TagCommand {
+    List,
+    Name { name: str },
+    Reset,
+}
+
+/// Runtime commands for pending one-shot window rules.
+@derive(std.Json, std.Eq, std.Show)
+pub enum PendingTmpRuleCommand {
+    Add {
+        class: Option<str>,
+        instance: Option<str>,
+        title: Option<str>,
+        is_floating: Option<bool>,
+        tag: Option<u32>,
+        on_monitor: Option<str>,
+        geometry: Option<TmpRuleGeometry>,
+        borderless: bool,
+        timeout_ms: u64,
+    },
+    List,
+    Cancel { id: u64 },
+}
+
+/// Managed-window commands.
+@derive(std.Json, std.Eq, std.Show)
+pub enum WindowCommand {
+    List { window_id: Option<u32> },
+    Info { window_id: Option<u32> },
+    Focus { window_id: Option<u32> },
+    Resize {
+        window_id: Option<u32>,
+        monitor: Option<str>,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    Close { window_id: Option<u32> },
+}
+
+/// Unstable commands for profiling and automated compositor tests. The server
+/// rejects these unless INSTANTWM_TEST=1 was set at startup.
+@derive(std.Json, std.Eq, std.Show, std.Copy)
+pub enum TestCommand {
+    PointerMove { x: f64, y: f64, normalized: bool },
+    FocusWindow { window_id: u32 },
+    TagWindow { window_id: u32, tag: u32 },
+    SetWindowFloating { window_id: u32, floating: bool },
+}
+
+/// Pointer configuration commands. Toggle-valued Rust fields are bool,
+/// AccelProfile is its name.
+@derive(std.Json, std.Eq, std.Show)
+pub enum InputCommand {
+    List { identifier: Option<str> },
+    Devices,
+    PointerAccel { value: f64, identifier: Option<str> },
+    AccelProfile { profile: str, identifier: Option<str> },
+    Tap { state: bool, identifier: Option<str> },
+    NaturalScroll { state: bool, identifier: Option<str> },
+    ScrollFactor { value: f64, identifier: Option<str> },
+    LeftHanded { state: bool, identifier: Option<str> },
+}
+
+/// Every IPC command, mirroring the Rust IpcCommand one variant per variant.
+@derive(std.Json, std.Eq, std.Show)
+pub enum IpcCommand {
+    Status,
+    Reload,
+    RunAction {
+        name: str,
+        /// Rust has #[serde(default)] here.
+        args: Vec<str> = [],
+    },
+    PendingTmpRule(PendingTmpRuleCommand),
+    UpdateStatus(str),
+    Monitor(MonitorCommand),
+    Scratchpad(ScratchpadCommand),
+    Keyboard(KeyboardCommand),
+    Tag(TagCommand),
+    Window(WindowCommand),
+    Wallpaper(str),
+    Input(InputCommand),
+    LayoutList,
+    LayoutStatus,
+    ListModes,
+    Config(ConfigCommand),
+    Test(TestCommand),
+    GetTheme,
+    /// Rust carries a ColorTheme value; the theme name is its wire identity.
+    SetTheme(str),
+    ListThemes,
+    ListKeybinds,
+    PersistConfig(ConfigCommand),
+    PersistMonitor { identifier: str, config: MonitorConfig },
+    PersistKeyboard(KeyboardCommand),
+    PersistInput(InputCommand),
+}
+
+/// One request line. Field names match the Rust struct.
+@derive(std.Json, std.Eq, std.Show)
+pub struct IpcRequest {
+    pub version: str,
+    pub ignore_version: bool,
+    pub command: IpcCommand,
+}
+
+pub fn IpcRequest.new(move command: IpcCommand, ignore_version: bool) -> IpcRequest {
+    IpcRequest { version: IPC_PROTOCOL_VERSION.clone(), ignore_version, command }
+}
+
+// ---------------------------------------------------------------------------
+// Response-side value types
+// ---------------------------------------------------------------------------
+
+/// Window backend protocol. XWayland keeps the Rust serde rename.
+@derive(std.Json, std.Eq, std.Show, std.Copy)
+pub enum WindowProtocol {
+    Unknown,
+    X11,
+    Wayland,
+    @std.Json(rename: "xwayland")
+    XWayland,
+}
+
+/// Variable refresh-rate support reported for one output.
+@derive(std.Json, std.Eq, std.Show, std.Copy)
+pub enum VrrSupport { Unsupported, RequiresModeset, Supported }
+
+/// One output mode (shared Rust instantos_ipc::OutputMode).
+@derive(std.Json, std.Eq, std.Show, std.Copy)
+pub struct OutputMode {
+    pub width: i32,
+    pub height: i32,
+    pub refresh_millihertz: i32,
+}
+
+/// Modes available on one output (instantos_ipc::DisplayModes).
+@derive(std.Json, std.Eq, std.Show)
+pub struct DisplayModes { pub name: str, pub modes: Vec<OutputMode> }
+
+/// One logical monitor (instantos_ipc::MonitorInfo). usize fields are u64,
+/// VrrMode is its lowercase name.
+@derive(std.Json, std.Eq, std.Show)
+pub struct MonitorInfo {
+    /// Stable identifier, distinct from display ordering.
+    pub id: u64,
+    /// Current spatial position in the monitor list.
+    pub position: u64,
+    /// Backend-assigned monitor number retained for diagnostics.
+    pub backend_index: i32,
+    pub name: str,
+    pub width: i32,
+    pub height: i32,
+    pub x: i32,
+    pub y: i32,
+    pub is_selected: bool,
+    pub vrr_support: VrrSupport,
+    pub vrr_mode: Option<str>,
+    pub vrr_enabled: bool,
+    /// Other physical outputs presenting this logical monitor.
+    pub mirrors: Vec<str>,
+    /// Mirror declarations targeting this logical monitor.
+    pub requested_mirrors: Vec<str>,
+}
+
+/// Client-mode summary inside WindowState. Rust's single ClientMode field is
+/// flattened into `placement` + `presentation` strings so ipc.blood does not
+/// depend on model.blood's ClientMode (which has no JSON codec).
+///
+/// placement:   "tiling" | "floating"
+/// presentation: "normal" | "maximized" | "fake-armed" | "real-fullscreen" |
+///               "fake-active"
+@derive(std.Json, std.Eq, std.Show)
+pub struct WindowState {
+    pub placement: str = "tiling",
+    pub presentation: str = "normal",
+    pub sticky: bool = false,
+    pub hidden: bool = false,
+    pub urgent: bool = false,
+    pub locked: bool = false,
+    pub fixed_size: bool = false,
+    pub never_focus: bool = false,
+}
+
+/// ICCCM size hints; None fields are omitted from JSON like the Rust
+/// `skip_serializing_if = "Option::is_none"`.
+@derive(std.Json, std.Eq, std.Show, std.Copy)
+pub struct SizeHintsInfo {
+    @std.Json(omit_empty)
+    pub min_width: Option<i32> = .None,
+    @std.Json(omit_empty)
+    pub min_height: Option<i32> = .None,
+    @std.Json(omit_empty)
+    pub max_width: Option<i32> = .None,
+    @std.Json(omit_empty)
+    pub max_height: Option<i32> = .None,
+    @std.Json(omit_empty)
+    pub base_width: Option<i32> = .None,
+    @std.Json(omit_empty)
+    pub base_height: Option<i32> = .None,
+    @std.Json(omit_empty)
+    pub width_increment: Option<i32> = .None,
+    @std.Json(omit_empty)
+    pub height_increment: Option<i32> = .None,
+}
+
+/// Scratchpad metadata for one window. `mode` is the same flattened
+/// placement/presentation summary as WindowState, `direction` an
+/// EdgeDirection name.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ScratchpadInfo {
+    pub name: str,
+    pub visible: bool,
+    pub window_id: Option<u32> = .None,
+    pub monitor: Option<u64> = .None,
+    pub x: Option<i32> = .None,
+    pub y: Option<i32> = .None,
+    pub width: Option<i32> = .None,
+    pub height: Option<i32> = .None,
+    pub mode: str = "",
+    pub direction: Option<str> = .None,
+}
+
+/// One managed window (Rust WindowInfo). `tags` is the TagMask bitmask (a
+/// transparent u32 on the Rust wire). `scratchpad` and `size_hints` are
+/// omitted when None, matching the Rust skip_serializing_if.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WindowInfo {
+    pub id: u32,
+    pub title: str,
+    pub protocol: WindowProtocol,
+    /// Spatial monitor position used by monitor-switching commands.
+    pub monitor_position: u64,
+    pub tags: u32,
+    pub geometry: Rect,
+    pub border_width: i32,
+    pub state: WindowState,
+    /// True for the selected window of the selected monitor.
+    pub is_focused: bool,
+    @std.Json(omit_empty)
+    pub scratchpad: Option<ScratchpadInfo> = .None,
+    @std.Json(omit_empty)
+    pub size_hints: Option<SizeHintsInfo> = .None,
+}
+
+/// One WM mode (Rust ModeInfo).
+@derive(std.Json, std.Eq, std.Show)
+pub struct ModeInfo {
+    pub name: str,
+    pub description: Option<str>,
+    pub is_active: bool,
+}
+
+/// `status` payload (Rust WmStatusInfo). usize counts are u64.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WmStatusInfo {
+    pub version: str,
+    pub protocol_version: str,
+    pub build_commit: str,
+    pub backend: str,
+    pub running: bool,
+    pub monitors: u64,
+    pub windows: u64,
+    pub tags: u64,
+    /// Errors from the most recent startup or reload attempt.
+    pub config_errors: Vec<str>,
+}
+
+/// One configured keyboard layout (Rust KeyboardLayoutInfo).
+@derive(std.Json, std.Eq, std.Show)
+pub struct KeyboardLayoutInfo {
+    pub name: str,
+    pub variant: Option<str>,
+    pub is_active: bool,
+}
+
+/// One tag of the selected monitor (Rust TagInfo; 0-based index).
+@derive(std.Json, std.Eq, std.Show)
+pub struct TagInfo {
+    pub index: u32,
+    pub name: Option<str>,
+    pub icon: Option<str>,
+    /// The label the bar shows right now.
+    pub label: str,
+    pub occupied: bool,
+    pub selected: bool,
+}
+
+/// One keybinding (Rust KeybindInfo). `origin` is a KeybindOrigin name
+/// ("CompiledDefault" or "User") flattened to a string.
+@derive(std.Json, std.Eq, std.Show)
+pub struct KeybindInfo {
+    pub modifiers: str,
+    pub key: str,
+    pub action: str,
+    /// None for global bindings, "desktop", or a mode name.
+    pub mode: Option<str>,
+    pub origin: str,
+}
+
+/// One window-layout entry (Rust LayoutInfo).
+@derive(std.Json, std.Eq, std.Show)
+pub struct LayoutInfo {
+    pub name: str,
+    pub label: str,
+    pub symbol: str,
+    pub is_active: bool,
+}
+
+/// The selected monitor's full layout state (Rust LayoutStatusInfo).
+@derive(std.Json, std.Eq, std.Show)
+pub struct LayoutStatusInfo {
+    pub monitor_id: u64,
+    /// "tiled", "floating", or "maximized".
+    pub presentation: str,
+    pub layout: LayoutInfo,
+}
+
+/// One pending one-shot rule (Rust PendingTmpRuleInfo). `on_monitor` and
+/// `geometry` are rendered strings, as in Rust.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PendingTmpRuleInfo {
+    pub id: u64,
+    pub class: Option<str>,
+    pub instance: Option<str>,
+    pub title: Option<str>,
+    pub is_floating: Option<bool>,
+    pub tag: Option<u32>,
+    pub on_monitor: Option<str>,
+    pub geometry: Option<str>,
+    pub borderless: bool,
+    /// Milliseconds remaining until the rule expires.
+    pub ms_remaining: u64,
+}
+
+/// One runtime config entry. Rust sends Vec<(String, String)>; a JSON tuple
+/// has no std.Json impl, so each pair is an object instead.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConfigEntry { pub key: str, pub value: str }
+
+/// Server response, mirroring the Rust Response enum.
+@derive(std.Json, std.Eq, std.Show)
+pub enum Response {
+    Ok,
+    Err(str),
+    WindowList(Vec<WindowInfo>),
+    WindowInfo(WindowInfo),
+    MonitorList(Vec<MonitorInfo>),
+    MonitorModes(Vec<DisplayModes>),
+    ScratchpadList(Vec<ScratchpadInfo>),
+    ModeList(Vec<ModeInfo>),
+    LayoutList(Vec<LayoutInfo>),
+    LayoutStatus(LayoutStatusInfo),
+    Status(WmStatusInfo),
+    KeyboardLayoutList(Vec<KeyboardLayoutInfo>),
+    TagList(Vec<TagInfo>),
+    KeybindList(Vec<KeybindInfo>),
+    ConfigValue(str),
+    ConfigList(Vec<ConfigEntry>),
+    Message(str),
+    /// Active colour theme name, e.g. "nord".
+    Theme(str),
+    /// Available colour theme names.
+    ThemeList(Vec<str>),
+    PendingTmpRuleList(Vec<PendingTmpRuleInfo>),
+    /// Ack of a successful Add; the id is needed for cancel/inspect.
+    PendingTmpRuleAdded { id: u64, timeout_ms: u64 },
+}
+
+pub fn Response.ok() -> Response { Response.Ok }
+
+pub fn Response.err(move msg: str) -> Response { Response.Err(msg) }
+
+// ---------------------------------------------------------------------------
+// Codec
+// ---------------------------------------------------------------------------
+
+/// Encode a request as one JSON document.
+pub fn encode_request(move req: IpcRequest) -> str {
+    std.json.encode(req)
+}
+
+/// Decode one request JSON document. The Rust decoder tried bincode first and
+/// fell back to JSON; Blood accepts JSON only.
+pub fn decode_request(line: str) -> Result<IpcRequest, str> {
+    let req: IpcRequest = try { std.json.decode<IpcRequest>(line)? } catch {
+        std.json.Bad { at, .. } => return Result.Err("invalid request JSON at byte ${at}"),
+    }
+    Result.Ok(req)
+}
+
+/// Encode a response as one JSON document.
+pub fn encode_response(move resp: Response) -> str {
+    std.json.encode(resp)
+}
+
+/// Decode one response JSON document (used by ctl and by tests).
+pub fn decode_response(line: str) -> Result<Response, str> {
+    let resp: Response = try { std.json.decode<Response>(line)? } catch {
+        std.json.Bad { at, .. } => return Result.Err("invalid response JSON at byte ${at}"),
+    }
+    Result.Ok(resp)
+}
+
+/// Version check: None when the request may proceed, Some(message) when the
+/// client and server protocol versions differ and the client did not pass
+/// --ignore-version.
+pub fn check_version(req: IpcRequest, current: str) -> Option<str> {
+    if req.ignore_version || req.version == current {
+        return Option.None
+    }
+    Option.Some("version mismatch: client is ${req.version}, server is ${current}. Please ensure instantwmctl and instantWM are the same version.")
+}
+
+/// Result-shaped form of check_version for callers that use `?`.
+pub fn IpcRequest.validate_version(req: IpcRequest, current: str) -> Result<(), str> {
+    match check_version(req, current) {
+        .Some(message) => Result.Err(message),
+        .None => Result.Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only dispatcher
+// ---------------------------------------------------------------------------
+
+/// Everything handle_query may need, gathered by the runtime from the WM.
+/// The first seven fields are the minimum contract; the rest feed the other
+/// read-only commands and all have defaults so callers fill only what they
+/// serve.
+pub struct IpcSnapshot {
+    pub version: str,
+    pub protocol_version: str,
+    pub backend: str,
+    pub monitors: Vec<MonitorInfo>,
+    pub windows: Vec<WindowInfo>,
+    pub tags: Vec<TagInfo>,
+    pub config_errors: Vec<str>,
+    pub build_commit: str = "",
+    pub running: bool = true,
+    pub display_modes: Vec<DisplayModes> = [],
+    pub layouts: Vec<LayoutInfo> = [],
+    pub layout_status: Option<LayoutStatusInfo> = .None,
+    pub modes: Vec<ModeInfo> = [],
+    pub keybinds: Vec<KeybindInfo> = [],
+    pub config_values: Vec<ConfigEntry> = [],
+    pub themes: Vec<str> = [],
+    pub active_theme: str = "",
+    pub keyboard_layouts: Vec<KeyboardLayoutInfo> = [],
+    pub scratchpads: Vec<ScratchpadInfo> = [],
+    pub input_configs: Vec<ConfigEntry> = [],
+    pub input_devices: Vec<str> = [],
+}
+
+/// Top-level variant name used in "unsupported: <name>" errors.
+pub fn IpcCommand.wire_name(cmd: IpcCommand) -> str {
+    match cmd {
+        .Status => "status",
+        .Reload => "reload",
+        .RunAction { .. } => "run_action",
+        .PendingTmpRule(_) => "pending_tmp_rule",
+        .UpdateStatus(_) => "update_status",
+        .Monitor(_) => "monitor",
+        .Scratchpad(_) => "scratchpad",
+        .Keyboard(_) => "keyboard",
+        .Tag(_) => "tag",
+        .Window(_) => "window",
+        .Wallpaper(_) => "wallpaper",
+        .Input(_) => "input",
+        .LayoutList => "layout_list",
+        .LayoutStatus => "layout_status",
+        .ListModes => "list_modes",
+        .Config(_) => "config",
+        .Test(_) => "test",
+        .GetTheme => "get_theme",
+        .SetTheme(_) => "set_theme",
+        .ListThemes => "list_themes",
+        .ListKeybinds => "list_keybinds",
+        .PersistConfig(_) => "persist_config",
+        .PersistMonitor { .. } => "persist_monitor",
+        .PersistKeyboard(_) => "persist_keyboard",
+        .PersistInput(_) => "persist_input",
+    }
+}
+
+/// First window matching `window_id`, or the focused one when None.
+fn find_window(move windows: Vec<WindowInfo>, window_id: Option<u32>) -> Option<WindowInfo> {
+    let found: Option<WindowInfo> = .None
+    for w in move windows {
+        if found.is_some() { continue }
+        let hit = match window_id {
+            .Some(id) => w.id == id,
+            .None => w.is_focused,
+        }
+        if hit { found = .Some(move w) }
+    }
+    found
+}
+
+/// Display modes for a monitor selector. "" and "focused" pick the selected
+/// monitor from the snapshot; anything else is matched by output name.
+fn modes_for(identifier: str, monitors: [MonitorInfo], move modes: Vec<DisplayModes>) -> Vec<DisplayModes> {
+    let target = match identifier {
+        "" | "focused" => {
+            let name = ""
+            for m in monitors {
+                if m.is_selected { name = m.name.clone(); break }
+            }
+            name
+        },
+        other => other.clone(),
+    }
+    let out: Vec<DisplayModes> = []
+    for d in move modes {
+        if target.is_empty() || d.name == target { out.push(move d) }
+    }
+    out
+}
+
+/// Handle one read-only command against a snapshot.
+///
+/// Mutating commands (Reload, RunAction, PendingTmpRule edits, UpdateStatus,
+/// monitor/window/tag/keyboard/input/theme/scratchpad mutations, Config edits,
+/// Test and every Persist*) return Response.Err("unsupported: <name>"); the
+/// runtime applies those and answers from the resulting state.
+pub fn handle_query(move cmd: IpcCommand, move snap: IpcSnapshot) -> Response {
+    match cmd {
+        .Status => Response.Status(WmStatusInfo {
+            version: snap.version,
+            protocol_version: snap.protocol_version,
+            build_commit: snap.build_commit,
+            backend: snap.backend,
+            running: snap.running,
+            monitors: snap.monitors.len(),
+            windows: snap.windows.len(),
+            tags: snap.tags.len(),
+            config_errors: snap.config_errors,
+        }),
+        .Monitor(mc) => match mc {
+            .List => Response.MonitorList(snap.monitors),
+            .Modes { identifier } => Response.MonitorModes(modes_for(identifier, snap.monitors.view_of(), move snap.display_modes)),
+            _ => Response.err("unsupported: monitor"),
+        },
+        .Window(wc) => match wc {
+            .List { window_id } => match window_id {
+                .None => Response.WindowList(snap.windows),
+                .Some(id) => {
+                    let out: Vec<WindowInfo> = []
+                    for w in move snap.windows {
+                        if w.id == id { out.push(move w) }
+                    }
+                    Response.WindowList(out)
+                },
+            },
+            .Info { window_id } => match find_window(move snap.windows, window_id) {
+                .Some(w) => Response.WindowInfo(w),
+                .None => Response.err("no target window"),
+            },
+            _ => Response.err("unsupported: window"),
+        },
+        .Tag(tc) => match tc {
+            .List => Response.TagList(snap.tags),
+            _ => Response.err("unsupported: tag"),
+        },
+        .LayoutList => Response.LayoutList(snap.layouts),
+        .LayoutStatus => match snap.layout_status {
+            .Some(status) => Response.LayoutStatus(status),
+            .None => Response.err("no monitor selected"),
+        },
+        .ListModes => Response.ModeList(snap.modes),
+        .ListKeybinds => Response.KeybindList(snap.keybinds),
+        .Config(cc) => match cc {
+            .Get { key } => {
+                let value: Option<str> = .None
+                for e in snap.config_values.view_of() {
+                    if e.key == key { value = .Some(e.value.clone()); break }
+                }
+                match value {
+                    .Some(v) => Response.ConfigValue(v),
+                    .None => Response.err("unknown config key: ${key}"),
+                }
+            },
+            .List { prefix } => {
+                let out: Vec<ConfigEntry> = []
+                for e in move snap.config_values {
+                    let keep = match prefix {
+                        .None => true,
+                        .Some(p) => e.key.starts_with(p),
+                    }
+                    if keep { out.push(move e) }
+                }
+                Response.ConfigList(out)
+            },
+            _ => Response.err("unsupported: config"),
+        },
+        .GetTheme => Response.Theme(snap.active_theme),
+        .ListThemes => Response.ThemeList(snap.themes),
+        .Keyboard(kc) => match kc {
+            .List => Response.KeyboardLayoutList(snap.keyboard_layouts),
+            _ => Response.err("unsupported: keyboard"),
+        },
+        .Input(ic) => match ic {
+            .List { identifier } => {
+                let label = match identifier { .Some(id) => id.clone(), .None => "" }
+                let lines: Vec<str> = []
+                for e in snap.input_configs.view_of() {
+                    let keep = match identifier { .Some(id) => e.key == id, .None => true }
+                    if keep { lines.push("[${e.key}]\n${e.value}") }
+                }
+                if lines.is_empty() {
+                    Response.Message("no input configuration found for '${label}'")
+                } else {
+                    Response.Message(std.text.join(lines, "\n\n"))
+                }
+            },
+            .Devices => {
+                if snap.input_devices.is_empty() {
+                    Response.Message("no input devices detected (or not supported by backend)")
+                } else {
+                    Response.Message(std.text.join(snap.input_devices, "\n"))
+                }
+            },
+            _ => Response.err("unsupported: input"),
+        },
+        .Scratchpad(sc) => match sc {
+            .Status { name } => {
+                let out: Vec<ScratchpadInfo> = []
+                for sp in snap.scratchpads.view_of() {
+                    let keep = match name { .Some(n) => sp.name == n, .None => true }
+                    if keep { out.push(sp.clone()) }
+                }
+                Response.ScratchpadList(out)
+            },
+            _ => Response.err("unsupported: scratchpad"),
+        },
+        other => Response.err("unsupported: ${IpcCommand.wire_name(other)}"),
+    }
+}

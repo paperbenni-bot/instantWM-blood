@@ -1,0 +1,525 @@
+namespace instantwm
+
+// Tests for ipc.blood: request round-trips, version checks, socket paths,
+// snapshot queries and the documented JSON shapes.
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn roundtrip(move req: IpcRequest) -> Result<IpcRequest, str> {
+    decode_request(encode_request(move req))
+}
+
+fn query(move cmd: IpcCommand, move snap: IpcSnapshot) -> Response {
+    handle_query(move cmd, move snap)
+}
+
+fn err_message(move resp: Response) -> str {
+    match resp {
+        .Err(msg) => msg,
+        _ => "<not an error>",
+    }
+}
+
+fn sample_monitor(name: str, selected: bool) -> MonitorInfo {
+    MonitorInfo {
+        id: if selected { 1 } else { 2 },
+        position: if selected { 0 } else { 1 },
+        backend_index: if selected { 0 } else { 1 },
+        name: name.clone(),
+        width: 1920,
+        height: 1080,
+        x: if selected { 0 } else { 1920 },
+        y: 0,
+        is_selected: selected,
+        vrr_support: .Unsupported,
+        vrr_mode: .None,
+        vrr_enabled: false,
+        mirrors: [],
+        requested_mirrors: [],
+    }
+}
+
+fn sample_window(id: u32, focused: bool) -> WindowInfo {
+    WindowInfo {
+        id,
+        title: "term",
+        protocol: .X11,
+        monitor_position: 0,
+        tags: 5,
+        geometry: Rect { x: -1920, y: -100, w: 800, h: 600 },
+        border_width: 3,
+        state: WindowState {},
+        is_focused: focused,
+    }
+}
+
+fn sample_snapshot() -> IpcSnapshot {
+    IpcSnapshot {
+        version: "0.1.0",
+        protocol_version: IPC_PROTOCOL_VERSION,
+        backend: "x11",
+        monitors: [sample_monitor("DP-1", true), sample_monitor("HDMI-1", false)],
+        windows: [sample_window(7, true), sample_window(9, false)],
+        tags: [TagInfo {
+            index: 0, name: .Some("web"), icon: .None, label: "web",
+            occupied: true, selected: true,
+        }],
+        config_errors: ["bad key"],
+        display_modes: [DisplayModes {
+            name: "DP-1",
+            modes: [OutputMode { width: 1920, height: 1080, refresh_millihertz: 60000 }],
+        }],
+        layouts: [LayoutInfo { name: "tile", label: "Tile", symbol: "[]", is_active: true }],
+        layout_status: .Some(LayoutStatusInfo {
+            monitor_id: 1,
+            presentation: "tiled",
+            layout: LayoutInfo { name: "tile", label: "Tile", symbol: "[]", is_active: true },
+        }),
+        modes: [ModeInfo { name: "resize", description: .Some("Resize windows"), is_active: false }],
+        keybinds: [KeybindInfo {
+            modifiers: "Super", key: "q", action: "close", mode: .None, origin: "CompiledDefault",
+        }],
+        config_values: [
+            ConfigEntry { key: "layout.inner_gap", value: "4" },
+            ConfigEntry { key: "bar.show", value: "true" },
+        ],
+        themes: ["nord", "gruvbox"],
+        active_theme: "nord",
+        keyboard_layouts: [KeyboardLayoutInfo { name: "us", variant: .None, is_active: true }],
+        scratchpads: [ScratchpadInfo { name: "sp", visible: true, mode: "floating" }],
+        input_configs: [ConfigEntry { key: "type:pointer", value: "tap = true" }],
+        input_devices: ["pointer-1", "keyboard-1"],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Codec round-trips: every top-level variant and every sub-variant
+// ---------------------------------------------------------------------------
+
+test "request variant groups round-trip" {
+    let reqs: Vec<IpcRequest> = [
+        IpcRequest.new(.Status, false),
+        IpcRequest.new(.Reload, true),
+        IpcRequest.new(.RunAction { name: "resize", args: ["1", "2"] }, false),
+        IpcRequest.new(.RunAction { name: "noop", args: [] }, false),
+        IpcRequest.new(.PendingTmpRule(.Add {
+            class: .Some("kitty"), instance: .None, title: .None,
+            is_floating: .Some(true), tag: .Some(2), on_monitor: .Some("DP-1"),
+            geometry: .Some(TmpRuleGeometry { x: 0, y: 0, width: 100, height: 50 }),
+            borderless: false, timeout_ms: 30000,
+        }), false),
+        IpcRequest.new(.PendingTmpRule(.List), false),
+        IpcRequest.new(.PendingTmpRule(.Cancel { id: 42 }), false),
+        IpcRequest.new(.UpdateStatus("hello"), false),
+        IpcRequest.new(.Monitor(.List), false),
+        IpcRequest.new(.Monitor(.Switch { monitor: "focused" }), false),
+        IpcRequest.new(.Monitor(.Next { count: 2 }), false),
+        IpcRequest.new(.Monitor(.Prev { count: 1 }), false),
+        IpcRequest.new(.Monitor(.Set {
+            identifier: "DP-1",
+            config: MonitorConfig {
+                resolution: .Some("1920x1080"),
+                refresh_rate: .Some(60.0),
+                position: .Some("0,0"),
+                scale: .Some(1.5),
+                transform: .Some("normal"),
+                enable: .Some(true),
+                vrr: .Some("auto"),
+                mirror: .Some("HDMI-1"),
+                mirror_fit: .Some("fit"),
+                tag_slots: .Some(9),
+            },
+        }), false),
+        IpcRequest.new(.Monitor(.Modes { identifier: "DP-1" }), false),
+        IpcRequest.new(.Scratchpad(.Status { name: .None }), false),
+        IpcRequest.new(.Scratchpad(.Status { name: .Some("sp") }), false),
+        IpcRequest.new(.Scratchpad(.Show { name: "sp", all: false }), false),
+        IpcRequest.new(.Scratchpad(.Hide { name: "sp", all: true }), false),
+        IpcRequest.new(.Scratchpad(.Toggle { name: "sp" }), false),
+        IpcRequest.new(.Scratchpad(.Resize { name: "sp", width: 50, height: 50 }), false),
+        IpcRequest.new(.Scratchpad(.Create {
+            name: "sp", window_id: .Some(7), status: .Shown, direction: .Some("top"),
+        }), false),
+        IpcRequest.new(.Scratchpad(.Restore { name: .None, window_id: .Some(7) }), false),
+        IpcRequest.new(.Keyboard(.List), false),
+        IpcRequest.new(.Keyboard(.Status), false),
+        IpcRequest.new(.Keyboard(.Next), false),
+        IpcRequest.new(.Keyboard(.Prev), false),
+        IpcRequest.new(.Keyboard(.Set { layouts: ["us", "de(nodeadkeys)"] }), false),
+        IpcRequest.new(.Keyboard(.Add { layout: "fr" }), false),
+        IpcRequest.new(.Keyboard(.Remove { layout: "fr" }), false),
+        IpcRequest.new(.Keyboard(.SwapEscape { enabled: true }), false),
+        IpcRequest.new(.Tag(.List), false),
+        IpcRequest.new(.Tag(.Name { name: "web" }), false),
+        IpcRequest.new(.Tag(.Reset), false),
+        IpcRequest.new(.Window(.List { window_id: .None }), false),
+        IpcRequest.new(.Window(.List { window_id: .Some(7) }), false),
+        IpcRequest.new(.Window(.Info { window_id: .None }), false),
+        IpcRequest.new(.Window(.Focus { window_id: .Some(7) }), false),
+        IpcRequest.new(.Window(.Resize {
+            window_id: .Some(7), monitor: .Some("DP-1"),
+            x: -1, y: 2, width: 800, height: 600,
+        }), false),
+        IpcRequest.new(.Window(.Close { window_id: .None }), false),
+        IpcRequest.new(.Wallpaper("/tmp/wall.png"), false),
+        IpcRequest.new(.Input(.List { identifier: .None }), false),
+        IpcRequest.new(.Input(.Devices), false),
+        IpcRequest.new(.Input(.PointerAccel { value: -0.5, identifier: .Some("type:pointer") }), false),
+        IpcRequest.new(.Input(.AccelProfile { profile: "adaptive", identifier: .None }), false),
+        IpcRequest.new(.Input(.Tap { state: true, identifier: .None }), false),
+        IpcRequest.new(.Input(.NaturalScroll { state: false, identifier: .Some("x") }), false),
+        IpcRequest.new(.Input(.ScrollFactor { value: 1.25, identifier: .None }), false),
+        IpcRequest.new(.Input(.LeftHanded { state: true, identifier: .None }), false),
+        IpcRequest.new(.LayoutList, false),
+        IpcRequest.new(.LayoutStatus, false),
+        IpcRequest.new(.ListModes, false),
+        IpcRequest.new(.Config(.Get { key: "layout.inner_gap" }), false),
+        IpcRequest.new(.Config(.Set { key: "a", value: "b" }), false),
+        IpcRequest.new(.Config(.SetMany { assignments: ["a=1", "b=2"] }), false),
+        IpcRequest.new(.Config(.Unset { key: "a" }), false),
+        IpcRequest.new(.Config(.Toggle { key: "bar.show" }), false),
+        IpcRequest.new(.Config(.List { prefix: .Some("bar") }), false),
+        IpcRequest.new(.Config(.List { prefix: .None }), false),
+        IpcRequest.new(.Test(.PointerMove { x: 0.5, y: -1.0, normalized: true }), false),
+        IpcRequest.new(.Test(.FocusWindow { window_id: 7 }), false),
+        IpcRequest.new(.Test(.TagWindow { window_id: 7, tag: 2 }), false),
+        IpcRequest.new(.Test(.SetWindowFloating { window_id: 7, floating: true }), false),
+        IpcRequest.new(.GetTheme, false),
+        IpcRequest.new(.SetTheme("nord"), false),
+        IpcRequest.new(.ListThemes, false),
+        IpcRequest.new(.ListKeybinds, false),
+        IpcRequest.new(.PersistConfig(.Set { key: "a", value: "b" }), false),
+        IpcRequest.new(.PersistMonitor { identifier: "DP-1", config: MonitorConfig {} }, false),
+        IpcRequest.new(.PersistKeyboard(.SwapEscape { enabled: false }), false),
+        IpcRequest.new(.PersistInput(.Tap { state: true, identifier: .None }), false),
+    ]
+    for req in move reqs {
+        let decoded = roundtrip(req.clone())
+        assert decoded.is_ok()
+        let back = decoded.unwrap_or(req.clone())
+        assert back == req
+    }
+}
+
+test "request JSON shape is stable" {
+    let req = IpcRequest.new(.Window(.List { window_id: .Some(7) }), false)
+    assert std.json.encode(req) == r#"{"version":"0.1.0","ignore_version":false,"command":{"Window":{"0":{"List":{"window_id":7}}}}}"#
+}
+
+test "response JSON shape is the documented externally tagged form" {
+    assert std.json.encode(Response.Ok) == r#""Ok""#
+    assert std.json.encode(Response.Err("boom")) == r#"{"Err":{"0":"boom"}}"#
+    assert std.json.encode(Response.Theme("nord")) == r#"{"Theme":{"0":"nord"}}"#
+    assert std.json.encode(Response.WindowList([])) == r#"{"WindowList":{"0":[]}}"#
+    assert std.json.encode(Response.PendingTmpRuleAdded { id: 3, timeout_ms: 1000 }) == r#"{"PendingTmpRuleAdded":{"id":3,"timeout_ms":1000}}"#
+    let decoded = decode_response(std.json.encode(Response.ConfigValue("4")))
+    assert decoded.is_ok()
+    assert decoded.unwrap_or(Response.Ok) == Response.ConfigValue("4")
+}
+
+test "missing optional request fields take their defaults and unknown keys are skipped" {
+    let decoded = decode_request(r#"{"version":"0.1.0","ignore_version":false,"future_field":1,"command":{"RunAction":{"name":"resize"}}}"#)
+    assert decoded.is_ok()
+    let req = decoded.unwrap_or(IpcRequest.new(.Status, false))
+    match req.command {
+        .RunAction { name, args } => {
+            assert name == "resize"
+            assert args.is_empty()
+        },
+        _ => assert false,
+    }
+}
+
+test "malformed request JSON is rejected" {
+    assert decode_request("{not json").is_err()
+    assert decode_request("").is_err()
+    assert decode_request(r#"{"version":"0.1.0","ignore_version":false}"#).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// Version and socket path
+// ---------------------------------------------------------------------------
+
+test "version check accepts matching or ignored versions" {
+    let req = IpcRequest.new(.Status, false)
+    assert check_version(req, IPC_PROTOCOL_VERSION).is_none()
+    let mismatch = check_version(req, "9.9.9")
+    assert mismatch.is_some()
+    let msg = mismatch.unwrap_or("")
+    assert msg.contains("version mismatch")
+    assert msg.contains("9.9.9")
+    assert check_version(IpcRequest.new(.Status, true), "9.9.9").is_none()
+    assert IpcRequest.validate_version(req, IPC_PROTOCOL_VERSION).is_ok()
+    assert IpcRequest.validate_version(IpcRequest.new(.Status, false), "9.9.9").is_err()
+}
+
+test "socket path uses the override or the uid default" {
+    assert socket_path(1000, .None) == "/tmp/instantwm-1000.sock"
+    assert socket_path(0, .None) == "/tmp/instantwm-0.sock"
+    assert socket_path(1000, .Some("/run/user/1000/custom.sock")) == "/run/user/1000/custom.sock"
+}
+
+test "request size limit is 1 MiB" {
+    assert MAX_REQUEST_BYTES == 1048576
+    assert !request_too_big(0)
+    assert !request_too_big(MAX_REQUEST_BYTES)
+    assert request_too_big(MAX_REQUEST_BYTES + 1)
+}
+
+// ---------------------------------------------------------------------------
+// Exact WindowInfo JSON shape
+// ---------------------------------------------------------------------------
+
+test "WindowInfo JSON exact shape" {
+    let w = sample_window(7, true)
+    let json = std.json.encode(w.clone())
+    assert json == r#"{"id":7,"title":"term","protocol":"X11","monitor_position":0,"tags":5,"geometry":{"x":-1920,"y":-100,"w":800,"h":600},"border_width":3,"state":{"placement":"tiling","presentation":"normal","sticky":false,"hidden":false,"urgent":false,"locked":false,"fixed_size":false,"never_focus":false},"is_focused":true}"#
+    let back: WindowInfo = std.json.decode(json)?
+    assert back == w
+}
+
+test "WindowInfo optional members are omitted when absent" {
+    let w = WindowInfo {
+        size_hints: .Some(SizeHintsInfo { min_width: .Some(100), max_height: .Some(200) }),
+        scratchpad: .Some(ScratchpadInfo { name: "sp", visible: false }),
+        ..sample_window(7, false)
+    }
+    let json = std.json.encode(w.clone())
+    assert json.contains(r#""scratchpad":{"name":"sp","visible":false,"window_id":null,"monitor":null,"x":null,"y":null,"width":null,"height":null,"mode":"","direction":null}"#)
+    assert json.contains(r#""size_hints":{"min_width":100,"max_height":200}"#)
+    let back: WindowInfo = std.json.decode(json)?
+    assert back == w
+}
+
+test "Rect JSON bridge matches the Rust geometry shape" {
+    let r = Rect { x: -1920, y: -100, w: 800, h: 600 }
+    let json = std.json.encode(r)
+    assert json == r#"{"x":-1920,"y":-100,"w":800,"h":600}"#
+    let back: Rect = std.json.decode(json)?
+    assert back == r
+}
+
+test "window protocol wire names" {
+    assert std.json.encode(WindowProtocol.Unknown) == r#""Unknown""#
+    assert std.json.encode(WindowProtocol.X11) == r#""X11""#
+    assert std.json.encode(WindowProtocol.Wayland) == r#""Wayland""#
+    assert std.json.encode(WindowProtocol.XWayland) == r#""xwayland""#
+}
+
+// ---------------------------------------------------------------------------
+// handle_query: every read-only command
+// ---------------------------------------------------------------------------
+
+test "query status reports the snapshot" {
+    match query(.Status, sample_snapshot()) {
+        .Status(s) => {
+            assert s.version == "0.1.0"
+            assert s.protocol_version == IPC_PROTOCOL_VERSION
+            assert s.backend == "x11"
+            assert s.running
+            assert s.monitors == 2
+            assert s.windows == 2
+            assert s.tags == 1
+            assert s.config_errors.len() == 1
+        },
+        _ => assert false,
+    }
+}
+
+test "query monitor list and modes" {
+    match query(.Monitor(.List), sample_snapshot()) {
+        .MonitorList(ms) => {
+            assert ms.len() == 2
+            assert ms[0].name == "DP-1"
+            assert ms[0].is_selected
+        },
+        _ => assert false,
+    }
+    match query(.Monitor(.Modes { identifier: "DP-1" }), sample_snapshot()) {
+        .MonitorModes(ds) => {
+            assert ds.len() == 1
+            assert ds[0].name == "DP-1"
+            assert ds[0].modes[0].refresh_millihertz == 60000
+        },
+        _ => assert false,
+    }
+    match query(.Monitor(.Modes { identifier: "focused" }), sample_snapshot()) {
+        .MonitorModes(ds) => assert ds.len() == 1,
+        _ => assert false,
+    }
+    match query(.Monitor(.Modes { identifier: "nope" }), sample_snapshot()) {
+        .MonitorModes(ds) => assert ds.is_empty(),
+        _ => assert false,
+    }
+}
+
+test "query window list and info" {
+    match query(.Window(.List { window_id: .None }), sample_snapshot()) {
+        .WindowList(ws) => assert ws.len() == 2,
+        _ => assert false,
+    }
+    match query(.Window(.List { window_id: .Some(9) }), sample_snapshot()) {
+        .WindowList(ws) => {
+            assert ws.len() == 1
+            assert ws[0].id == 9
+        },
+        _ => assert false,
+    }
+    match query(.Window(.List { window_id: .Some(404) }), sample_snapshot()) {
+        .WindowList(ws) => assert ws.is_empty(),
+        _ => assert false,
+    }
+    match query(.Window(.Info { window_id: .Some(7) }), sample_snapshot()) {
+        .WindowInfo(w) => assert w.id == 7,
+        _ => assert false,
+    }
+    // No id picks the focused window.
+    match query(.Window(.Info { window_id: .None }), sample_snapshot()) {
+        .WindowInfo(w) => {
+            assert w.id == 7
+            assert w.is_focused
+        },
+        _ => assert false,
+    }
+    match query(.Window(.Info { window_id: .Some(404) }), sample_snapshot()) {
+        .Err(msg) => assert msg == "no target window",
+        _ => assert false,
+    }
+}
+
+test "query tags layouts modes keybinds" {
+    match query(.Tag(.List), sample_snapshot()) {
+        .TagList(ts) => {
+            assert ts.len() == 1
+            assert ts[0].label == "web"
+        },
+        _ => assert false,
+    }
+    match query(.LayoutList, sample_snapshot()) {
+        .LayoutList(ls) => {
+            assert ls.len() == 1
+            assert ls[0].is_active
+        },
+        _ => assert false,
+    }
+    match query(.LayoutStatus, sample_snapshot()) {
+        .LayoutStatus(s) => {
+            assert s.monitor_id == 1
+            assert s.presentation == "tiled"
+        },
+        _ => assert false,
+    }
+    match query(.LayoutStatus, IpcSnapshot { layout_status: .None, ..sample_snapshot() }) {
+        .Err(msg) => assert msg == "no monitor selected",
+        _ => assert false,
+    }
+    match query(.ListModes, sample_snapshot()) {
+        .ModeList(ms) => {
+            assert ms.len() == 1
+            assert ms[0].name == "resize"
+        },
+        _ => assert false,
+    }
+    match query(.ListKeybinds, sample_snapshot()) {
+        .KeybindList(ks) => {
+            assert ks.len() == 1
+            assert ks[0].key == "q"
+        },
+        _ => assert false,
+    }
+}
+
+test "query config get and list" {
+    match query(.Config(.Get { key: "layout.inner_gap" }), sample_snapshot()) {
+        .ConfigValue(v) => assert v == "4",
+        _ => assert false,
+    }
+    match query(.Config(.Get { key: "nope" }), sample_snapshot()) {
+        .Err(msg) => assert msg == "unknown config key: nope",
+        _ => assert false,
+    }
+    match query(.Config(.List { prefix: .None }), sample_snapshot()) {
+        .ConfigList(es) => assert es.len() == 2,
+        _ => assert false,
+    }
+    match query(.Config(.List { prefix: .Some("layout") }), sample_snapshot()) {
+        .ConfigList(es) => {
+            assert es.len() == 1
+            assert es[0].key == "layout.inner_gap"
+        },
+        _ => assert false,
+    }
+}
+
+test "query theme keyboard input scratchpad" {
+    match query(.GetTheme, sample_snapshot()) {
+        .Theme(t) => assert t == "nord",
+        _ => assert false,
+    }
+    match query(.ListThemes, sample_snapshot()) {
+        .ThemeList(ts) => assert ts.len() == 2,
+        _ => assert false,
+    }
+    match query(.Keyboard(.List), sample_snapshot()) {
+        .KeyboardLayoutList(ls) => {
+            assert ls.len() == 1
+            assert ls[0].is_active
+        },
+        _ => assert false,
+    }
+    match query(.Input(.List { identifier: .None }), sample_snapshot()) {
+        .Message(m) => assert m.contains("type:pointer"),
+        _ => assert false,
+    }
+    match query(.Input(.List { identifier: .Some("missing") }), sample_snapshot()) {
+        .Message(m) => assert m.contains("no input configuration"),
+        _ => assert false,
+    }
+    match query(.Input(.Devices), sample_snapshot()) {
+        .Message(m) => assert m.contains("pointer-1"),
+        _ => assert false,
+    }
+    match query(.Input(.Devices), IpcSnapshot { input_devices: [], ..sample_snapshot() }) {
+        .Message(m) => assert m.contains("no input devices detected"),
+        _ => assert false,
+    }
+    match query(.Scratchpad(.Status { name: .None }), sample_snapshot()) {
+        .ScratchpadList(sps) => assert sps.len() == 1,
+        _ => assert false,
+    }
+    match query(.Scratchpad(.Status { name: .Some("other") }), sample_snapshot()) {
+        .ScratchpadList(sps) => assert sps.is_empty(),
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// handle_query: mutating commands are refused by the pure dispatcher
+// ---------------------------------------------------------------------------
+
+test "mutating commands are unsupported by the pure dispatcher" {
+    assert err_message(query(.Reload, sample_snapshot())) == "unsupported: reload"
+    assert err_message(query(.RunAction { name: "x", args: [] }, sample_snapshot())) == "unsupported: run_action"
+    assert err_message(query(.PendingTmpRule(.List), sample_snapshot())) == "unsupported: pending_tmp_rule"
+    assert err_message(query(.UpdateStatus("hi"), sample_snapshot())) == "unsupported: update_status"
+    assert err_message(query(.Monitor(.Switch { monitor: "DP-1" }), sample_snapshot())) == "unsupported: monitor"
+    assert err_message(query(.Monitor(.Next { count: 1 }), sample_snapshot())) == "unsupported: monitor"
+    assert err_message(query(.Monitor(.Prev { count: 1 }), sample_snapshot())) == "unsupported: monitor"
+    assert err_message(query(.Monitor(.Set { identifier: "DP-1", config: MonitorConfig {} }), sample_snapshot())) == "unsupported: monitor"
+    assert err_message(query(.Scratchpad(.Toggle { name: "sp" }), sample_snapshot())) == "unsupported: scratchpad"
+    assert err_message(query(.Keyboard(.Next), sample_snapshot())) == "unsupported: keyboard"
+    assert err_message(query(.Tag(.Reset), sample_snapshot())) == "unsupported: tag"
+    assert err_message(query(.Window(.Close { window_id: .None }), sample_snapshot())) == "unsupported: window"
+    assert err_message(query(.Window(.Focus { window_id: .None }), sample_snapshot())) == "unsupported: window"
+    assert err_message(query(.Wallpaper("/tmp/w.png"), sample_snapshot())) == "unsupported: wallpaper"
+    assert err_message(query(.Input(.Tap { state: true, identifier: .None }), sample_snapshot())) == "unsupported: input"
+    assert err_message(query(.Config(.Set { key: "a", value: "b" }), sample_snapshot())) == "unsupported: config"
+    assert err_message(query(.Test(.FocusWindow { window_id: 1 }), sample_snapshot())) == "unsupported: test"
+    assert err_message(query(.SetTheme("nord"), sample_snapshot())) == "unsupported: set_theme"
+    assert err_message(query(.PersistConfig(.Set { key: "a", value: "b" }), sample_snapshot())) == "unsupported: persist_config"
+    assert err_message(query(.PersistMonitor { identifier: "DP-1", config: MonitorConfig {} }, sample_snapshot())) == "unsupported: persist_monitor"
+    assert err_message(query(.PersistKeyboard(.List), sample_snapshot())) == "unsupported: persist_keyboard"
+    assert err_message(query(.PersistInput(.Devices), sample_snapshot())) == "unsupported: persist_input"
+}
