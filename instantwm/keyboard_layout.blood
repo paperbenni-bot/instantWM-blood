@@ -1,0 +1,183 @@
+namespace instantwm
+
+// XKB keyboard layout state and command generation.
+// Ported from Rust src/keyboard_layout.rs.
+//
+// The WM does not set the XKB layout through the protocol: it shells out to
+// setxkbmap (exactly like the Rust original), so the state machine here is
+// the source of truth for what the next invocation should be.
+
+pub struct LayoutState {
+    pub layouts: Vec<KeyboardLayout>,
+    /// Index of the active layout (kept by identity across reconfigures).
+    pub active: u64,
+    pub swapescape: bool,
+    pub options: Option<str>,
+    pub model: Option<str>,
+}
+
+pub fn LayoutState.new(cfg: KeyboardCfg) -> LayoutState {
+    let active = 0
+    LayoutState {
+        layouts: cfg.layouts.clone(),
+        active,
+        swapescape: cfg.swapescape,
+        options: cfg.options.clone(),
+        model: cfg.model.clone(),
+    }
+}
+
+/// Parse "name" or "name(variant)".
+pub fn parse_layout_arg(s: str) -> KeyboardLayout {
+    let t = s.trim()
+    let open_idx: Option<u64> = try { .Some(t.find("(")?) } catch { _ => .None }
+    match open_idx {
+        .Some(open) => {
+            let close: u64 = try { t.find(")")? } catch { _ => t.len() }
+            let name = t[..open].trim().clone()
+            let variant: Option<str> = if close > open + 1 { .Some(t[open + 1..close].clone()) } else { .None }
+            KeyboardLayout { name, variant }
+        }
+        .None => KeyboardLayout { name: t.clone(), variant: .None },
+    }
+}
+
+pub fn layout_display(l: KeyboardLayout) -> str {
+    match l.variant {
+        .Some(v) => "${l.name}(${v})",
+        .None => l.name.clone(),
+    }
+}
+
+pub fn layout_same(a: KeyboardLayout, b: KeyboardLayout) -> bool {
+    a.name == b.name && a.variant == b.variant
+}
+
+/// setxkbmap argv for the active layout. `-option ""` clears first, then the
+/// configured options string is split on commas (Rust behaviour), plus the
+/// swap-escape option when enabled.
+pub fn layout_argv(st: LayoutState) -> Vec<str> {
+    let active = match st.layouts.get_cloned(st.active) {
+        .Some(l) => l.clone(),
+        .None => KeyboardLayout { name: "us", variant: .None },
+    }
+    let argv: Vec<str> = ["setxkbmap", "-layout", active.name.clone()]
+    match active.variant {
+        .Some(v) => {
+            argv.push("-variant")
+            argv.push(v)
+        }
+        .None => {}
+    }
+    argv.push("-option")
+    argv.push("")
+    let options: Vec<str> = []
+    match st.options {
+        .Some(o) => {
+            for part in o.split(",").view_of() {
+                let p = part.trim()
+                if !p.is_empty() { options.push(p.clone()) }
+            }
+        }
+        .None => {}
+    }
+    if st.swapescape { options.push("caps:swapescape") }
+    for o in options.view_of() {
+        argv.push("-option")
+        argv.push(o.clone())
+    }
+    match st.model {
+        .Some(mdl) => {
+            argv.push("-model")
+            argv.push(mdl.clone())
+        }
+        .None => {}
+    }
+    argv
+}
+
+pub fn LayoutState.cycle_next(mut st: LayoutState) -> LayoutState {
+    let n = st.layouts.len()
+    if n < 2 { return st.clone() }
+    st.active = (st.active + 1) % n
+    st.clone()
+}
+
+pub fn LayoutState.cycle_prev(mut st: LayoutState) -> LayoutState {
+    let n = st.layouts.len()
+    if n < 2 { return st.clone() }
+    st.active = if st.active == 0 { n - 1 } else { st.active - 1 }
+    st.clone()
+}
+
+/// Set by name (optionally with variant). Keeps the current active if unknown.
+pub fn LayoutState.set_by_name(mut st: LayoutState, arg: str) -> bool {
+    let want = parse_layout_arg(arg)
+    let i: u64 = 0
+    for l in st.layouts.view_of() {
+        if layout_same(l.clone(), want.clone()) { st.active = i; return true }
+        i += 1
+    }
+    // also accept a bare name when the stored layout has a variant
+    i = 0
+    for l in st.layouts.view_of() {
+        if l.name == want.name { st.active = i; return true }
+        i += 1
+    }
+    false
+}
+
+pub fn LayoutState.add(mut st: LayoutState, arg: str) -> bool {
+    let l = parse_layout_arg(arg)
+    if l.name.trim().is_empty() { return false }
+    for existing in st.layouts.view_of() {
+        if layout_same(existing.clone(), l.clone()) { return false }
+    }
+    st.layouts.push(l)
+    true
+}
+
+/// Remove by name; refuses to empty the list and re-clamps the active index.
+pub fn LayoutState.remove(mut st: LayoutState, arg: str) -> bool {
+    let want = parse_layout_arg(arg)
+    let kept: Vec<KeyboardLayout> = []
+    let removed: u64 = 0
+    for l in st.layouts.view_of() {
+        if layout_same(l.clone(), want.clone()) || (want.variant.is_none() && l.name == want.name) {
+            removed += 1
+            continue
+        }
+        kept.push(l.clone())
+    }
+    if removed == 0 || kept.is_empty() { return false }
+    st.layouts = move kept
+    if st.active >= st.layouts.len() { st.active = st.layouts.len() - 1 }
+    true
+}
+
+pub fn LayoutState.set_swapescape(mut st: LayoutState, enabled: bool) {
+    st.swapescape = enabled
+}
+
+// ---------------------------------------------------------------------------
+// IPC-facing views (src/ipc_types.rs KeyboardLayoutInfo)
+// ---------------------------------------------------------------------------
+
+pub struct LayoutInfoRow { pub name: str, pub variant: Option<str>, pub is_active: bool }
+
+pub fn LayoutState.list(st: LayoutState) -> Vec<LayoutInfoRow> {
+    let out: Vec<LayoutInfoRow> = []
+    let i: u64 = 0
+    for l in st.layouts.view_of() {
+        out.push(LayoutInfoRow { name: l.name.clone(), variant: l.variant.clone(), is_active: i == st.active })
+        i += 1
+    }
+    out
+}
+
+pub fn LayoutState.status_text(st: LayoutState) -> str {
+    match st.layouts.get_cloned(st.active) {
+        .Some(l) => layout_display(l),
+        .None => "none",
+    }
+}
