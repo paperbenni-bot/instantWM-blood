@@ -1,0 +1,253 @@
+namespace instantwm
+
+// Bar runtime: the bridge between live CoreState and the model-free bar scene
+// in bar.blood. Builds BarInputs per monitor, turns them into paint lists and
+// drives the backend's bar windows. Ported from the Rust bar runtime glue
+// (src/bar.rs + src/bar/scene.rs snapshot assembly).
+//
+// Text measurement: Backend has no text_width op yet, so painting uses the
+// documented Widths fallback (7 px per UTF-8 byte, see bar.blood). The X11 Xft
+// host still clips each text run to its cell, so nothing overflows the bar.
+
+// ---------------------------------------------------------------------------
+// Live inputs
+// ---------------------------------------------------------------------------
+
+/// The selected monitor, or a synthetic blank one when the model is empty.
+pub fn bar_monitor_or_default(s: CoreState) -> Monitor {
+    match CoreState.selected_monitor(s) {
+        .Some(mon) => mon,
+        .None => Monitor.new(
+            0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 }, [],
+        ),
+    }
+}
+
+/// Union of the tags of urgent clients on one monitor (scratchpad bit
+/// stripped, like the occupied mask).
+pub fn bar_urgent_tags(mon: Monitor) -> u32 {
+    let mask: u32 = 0
+    for c in mon.clients.view_of() {
+        if c.is_urgent { mask = mask | tag_raw(tag_without_scratchpad(c.tags)) }
+    }
+    mask
+}
+
+/// Tags of the focused client, or None when nothing is focused.
+pub fn bar_focus_client_tags(mon: Monitor) -> Option<u32> {
+    match mon.selected {
+        .Some(win) => {
+            for c in mon.clients.view_of() {
+                if c.win == win { return Option<u32>.Some(c.tags) }
+            }
+            Option<u32>.None
+        }
+        .None => Option<u32>.None,
+    }
+}
+
+/// The configured description of a mode name, or "" when the config has none.
+fn bar_mode_description(s: CoreState, name: str) -> str {
+    match s.config.modes.lookup(name) {
+        .Some(mode) => mode.description.clone(),
+        .None => "",
+    }
+}
+
+/// The status-area text for an interactive mode, or None in Default mode.
+pub fn bar_mode_status_text(s: CoreState) -> Option<str> {
+    let mode = s.mode.clone()
+    match mode {
+        .Default => Option<str>.None,
+        .Overview => Option<str>.Some(mode_status_text("overview", "")),
+        .PlacementSession => Option<str>.Some(mode_status_text(
+            "placement", bar_mode_description(s, "placement"),
+        )),
+        .Named(name) => {
+            let desc = bar_mode_description(s, name.clone())
+            Option<str>.Some(mode_status_text(name, desc))
+        }
+    }
+}
+
+/// The status line content: the active WM mode wins over the status source,
+/// exactly like Rust `resolve_status`.
+pub fn bar_status_content(s: CoreState) -> Option<StatusContent> {
+    match bar_mode_status_text(s) {
+        .Some(text) => Option<StatusContent>.Some(StatusContent {
+            blocks: plain_text_status(text),
+            click_events: false,
+        }),
+        .None => {
+            let source = s.ipc_status_text.clone()
+            match source {
+                .Some(text) => Option<StatusContent>.Some(StatusContent {
+                    blocks: parse_status(text),
+                    click_events: false,
+                }),
+                .None => Option<StatusContent>.None,
+            }
+        }
+    }
+}
+
+/// The title cells for one monitor, in bar order (arrange.blood's
+/// bar_client_order), carrying every state bit the window scheme reads.
+pub fn bar_title_inputs(s: CoreState, mon: Monitor, is_selected_monitor: bool) -> Vec<BarTitleInput> {
+    let _ = is_selected_monitor
+    let out: Vec<BarTitleInput> = []
+    let order = bar_client_order(s.model, mon.id)
+    for win in order.view_of() {
+        let c = match client_by_win(mon.clone(), win.clone()) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let input = BarTitleInput.new(c.win, c.title.clone())
+        input.is_selected = match mon.selected {
+            .Some(w) => w == c.win,
+            .None => false,
+        }
+        input.is_urgent = c.is_urgent
+        input.is_sticky = c.is_sticky
+        input.is_minimized = c.is_hidden && !Client.is_scratchpad(c)
+        input.is_edge_scratchpad = match c.scratchpad {
+            .Some(sp) => sp.direction.is_some(),
+            .None => false,
+        }
+        input.is_locked = c.is_locked
+        input.is_fullscreen = ClientMode.is_fullscreen(c.mode)
+        input.is_fake_armed = ClientMode.is_fake_armed(c.mode)
+        input.is_fake_fullscreen = ClientMode.is_fake_fullscreen(c.mode)
+        out.push(input)
+    }
+    out
+}
+
+fn bar_monitor_per_tag(mon: Monitor) -> PerTagState {
+    match mon.per_tag.lookup(Monitor.selected_tags(mon)) {
+        .Some(pt) => pt,
+        .None => PerTagState.new(),
+    }
+}
+
+/// BarInputs for one monitor: tag masks, layout symbol, titles and status.
+pub fn bar_inputs_for_monitor(s: CoreState, mon: Monitor) -> BarInputs {
+    let is_selected = mon.id == s.model.selected_mon
+    let selected_tags = Monitor.selected_tags(mon)
+    let pt = bar_monitor_per_tag(mon)
+    let layout = current_layout_command(pt)
+
+    let inputs = BarInputs.new(
+        mon.id,
+        Rect { x: mon.rect.x, y: mon.rect.y, w: mon.rect.w, h: mon.bar_height },
+    )
+    inputs.output_scale = mon.scale
+    inputs.fonts = s.config.fonts.clone()
+    inputs.is_selected_monitor = is_selected
+    inputs.status_scheme = ColorScheme {
+        foreground: s.config.colors.status.foreground,
+        background: s.config.colors.status.background,
+        detail: s.config.colors.status.detail,
+    }
+    inputs.status_separator_color = s.config.colors.status.separator
+    inputs.status_hover_color = s.config.colors.status.hover
+    inputs.startmenu_size = mon.startmenu_size
+    inputs.horizontal_padding = mon.horizontal_padding
+    inputs.layout_symbol = LayoutCommand.symbol(layout)
+    inputs.tags = mon.tags.clone()
+    inputs.tag_slots = s.config.bar.tag_slots
+    inputs.show_icons = s.config.tags.show_icons
+    inputs.selected_tags = selected_tags
+    inputs.occupied_tags = Monitor.occupied_tags(mon)
+    inputs.urgent_tags = bar_urgent_tags(mon)
+    inputs.focus_client_tags = if is_selected {
+        bar_focus_client_tags(mon)
+    } else {
+        Option<u32>.None
+    }
+    inputs.tag_colors = s.config.colors.tag.clone()
+    inputs.selected_win = mon.selected
+    inputs.titles = bar_title_inputs(s, mon, is_selected)
+    inputs.window_colors = s.config.colors.window.clone()
+    inputs.close_button_colors = s.config.colors.close_button.clone()
+    inputs.status = bar_status_content(s)
+    inputs
+}
+
+/// BarInputs for the selected monitor (the public entry point tests use).
+pub fn bar_inputs_from_state(s: CoreState) -> BarInputs {
+    let mon = bar_monitor_or_default(s)
+    bar_inputs_for_monitor(s, mon)
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot + paint list
+// ---------------------------------------------------------------------------
+
+pub fn bar_snapshot_for_monitor(s: CoreState, mon: Monitor, rect: Rect) -> MonitorBarSnapshot {
+    let inputs = bar_inputs_for_monitor(s, mon)
+    inputs.rect = rect
+    build_bar_snapshot(inputs)
+}
+
+/// One monitor's paint list. Widths stay the documented fallback for now.
+pub fn bar_paint_list_for_monitor(s: CoreState, mon: Monitor, rect: Rect) -> PaintList {
+    paint_snapshot(bar_snapshot_for_monitor(s, mon, rect), Widths.new())
+}
+
+// ---------------------------------------------------------------------------
+// Backend painting
+// ---------------------------------------------------------------------------
+
+fn bar_top_rect(mon: Monitor) -> Rect {
+    Rect { x: mon.rect.x, y: mon.rect.y, w: mon.rect.w, h: mon.bar_height }
+}
+
+fn bar_bottom_rect(mon: Monitor) -> Rect {
+    Rect {
+        x: mon.rect.x,
+        y: mon.rect.y + mon.rect.h - mon.bottom_bar_height,
+        w: mon.rect.w,
+        h: mon.bottom_bar_height,
+    }
+}
+
+/// Paint every monitor's bar through the backend, creating the bar windows on
+/// first use and storing them in the monitor. Hidden bars (fullscreen or the
+/// per-tag bar override) are unmapped; shown ones are mapped and repainted.
+///
+/// Work is bounded: one snapshot + paint list per visible bar per call.
+pub fn paint_bars(mut s: CoreState) needs { Backend } {
+    let count = s.model.monitors.len()
+    let i: u64 = 0
+    while i < count {
+        let mon = match s.model.monitors.get_cloned(i) { .Some(m) => m, .None => break }
+
+        if s.config.bar.show && Monitor.shows_bar(mon) {
+            if mon.bar_win == 0 {
+                mon.bar_win = Backend.create_bar(mon.id, bar_top_rect(mon))
+            }
+            if mon.bar_win != 0 {
+                Backend.apply(.MapWin(mon.bar_win))
+                Backend.paint_bar(mon.bar_win, bar_paint_list_for_monitor(s, mon.clone(), bar_top_rect(mon)))
+            }
+        } else if mon.bar_win != 0 {
+            Backend.apply(.UnmapWin(mon.bar_win))
+        }
+
+        if s.config.bar.show && mon.show_bottom_bar {
+            if mon.bottom_bar_win == 0 {
+                mon.bottom_bar_win = Backend.create_bar(mon.id, bar_bottom_rect(mon))
+            }
+            if mon.bottom_bar_win != 0 {
+                Backend.apply(.MapWin(mon.bottom_bar_win))
+                Backend.paint_bar(mon.bottom_bar_win, bar_paint_list_for_monitor(s, mon.clone(), bar_bottom_rect(mon)))
+            }
+        } else if mon.bottom_bar_win != 0 {
+            Backend.apply(.UnmapWin(mon.bottom_bar_win))
+        }
+
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), i, mon)
+        i += 1
+    }
+}

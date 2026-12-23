@@ -1,0 +1,331 @@
+namespace instantwm
+
+// Tests for the IPC server (ipc_server.blood): the CoreState snapshot,
+// command routing onto actions/model entry points, config get/set/toggle,
+// reload from disk (MemFs) and one native end-to-end request over a
+// socketpair. The socketpair test is refused by the VM engine (host
+// effects); everything else is deterministic.
+
+fn ipt_config() -> EffectiveConfig {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 3u32
+    cfg
+}
+
+fn ipt_state() -> CoreState {
+    let cfg = ipt_config()
+    let model = Model.new()
+    let mon = Monitor.new(1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }, tag_template(cfg.tags.clone()))
+    mon.bar_height = 30
+    model.monitors.push(mon)
+    model.selected_mon = 1u64
+    CoreState.new(move model, move cfg)
+}
+
+fn ipt_add(mut s: CoreState, win: u32, tags: u32) {
+    let c = Client.new(win)
+    c.tags = tags
+    c.title = "win ${win}"
+    let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+}
+
+fn ipt_select(mut s: CoreState, win: u32) {
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return }
+    mon.selected = Option<u32>.Some(win)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot
+// ---------------------------------------------------------------------------
+
+test "ipc monitors report geometry and selection" {
+    let s = ipt_state()
+    let mons = ipc_monitors(s)
+    assert mons.len() == 1u64
+    assert mons[0].id == 1u64
+    assert mons[0].position == 0u64
+    assert mons[0].name == "DP-1"
+    assert mons[0].width == 800i32
+    assert mons[0].is_selected
+}
+
+test "ipc tags report the selected monitor's tags" {
+    let s = ipt_state()
+    ipt_add(mut s, 7u32, tag_raw(tag_single(2)))
+    let tags = ipc_tags(s)
+    assert tags.len() == 3u64
+    assert tags[0].selected
+    assert !tags[0].occupied
+    assert tags[1].occupied
+    assert tags[1].label == "2"
+}
+
+test "ipc windows list managed clients with protocol and focus" {
+    let s = ipt_state()
+    ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+    ipt_select(mut s, 7u32)
+    let wins = ipc_windows(s)
+    assert wins.len() == 1u64
+    assert wins[0].id == 7u32
+    assert wins[0].protocol == WindowProtocol.X11
+    assert wins[0].monitor_position == 0u64
+    assert wins[0].is_focused
+    assert wins[0].state.placement == "tiling"
+}
+
+test "ipc layouts list every command with one active" {
+    let s = ipt_state()
+    let layouts = ipc_layouts(s)
+    assert layouts.len() == 5u64
+    let active = 0u64
+    for l in layouts.view_of() { if l.is_active { active += 1 } }
+    assert active == 1u64
+}
+
+test "ipc layout status reports the selected monitor" {
+    let s = ipt_state()
+    let status = match ipc_layout_status(s) { .Some(x) => x, .None => return }
+    assert status.monitor_id == 1u64
+    assert status.presentation == "tiled"
+    assert status.layout.is_active
+}
+
+test "ipc keybinds include compiled defaults" {
+    let s = ipt_state()
+    let binds = ipc_keybinds(s)
+    assert !binds.is_empty()
+}
+
+test "ipc modes include the builtin modes" {
+    let s = ipt_state()
+    let modes = ipc_modes(s)
+    assert !modes.is_empty()
+}
+
+test "ipc config values cover the runtime keys" {
+    let s = ipt_state()
+    let values = ipc_config_values(s.config)
+    assert !values.is_empty()
+}
+
+test "ipc snapshot assembles the full picture" {
+    let s = ipt_state()
+    let snap = ipc_snapshot(s)
+    assert snap.monitors.len() == 1u64
+    assert snap.backend == "x11"
+    assert snap.protocol_version == IPC_PROTOCOL_VERSION
+    assert !snap.themes.is_empty()
+    assert snap.layout_status.is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Routing: queries
+// ---------------------------------------------------------------------------
+
+test "route status answers with counts" {
+    let s = ipt_state()
+    ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+    let (resp, _) = route_command(mut s, .Status)
+    match resp {
+        .Status(info) => {
+            assert info.monitors == 1u64
+            assert info.windows == 1u64
+            assert info.tags == 3u64
+            assert info.running
+        }
+        _ => assert false,
+    }
+}
+
+test "route monitor list is a query" {
+    let s = ipt_state()
+    let (resp, _) = route_command(mut s, .Monitor(.List))
+    match resp { .MonitorList(list) => assert list.len() == 1u64, _ => assert false }
+}
+
+test "route window list and info are queries" {
+    let s = ipt_state()
+    ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+    let (resp, _) = route_command(mut s, .Window(.List { window_id: Option<u32>.None }))
+    match resp { .WindowList(list) => assert list.len() == 1u64, _ => assert false }
+    let (info, _) = route_command(mut s, .Window(.Info { window_id: Option<u32>.Some(7u32) }))
+    match info { .WindowInfo(w) => assert w.id == 7u32, _ => assert false }
+}
+
+test "route tag list is a query" {
+    let s = ipt_state()
+    let (resp, _) = route_command(mut s, .Tag(.List))
+    match resp { .TagList(list) => assert list.len() == 3u64, _ => assert false }
+}
+
+test "route layout list and status are queries" {
+    let s = ipt_state()
+    let (resp, _) = route_command(mut s, .LayoutList)
+    match resp { .LayoutList(list) => assert list.len() == 5u64, _ => assert false }
+    let (status, _) = route_command(mut s, .LayoutStatus)
+    match status { .LayoutStatus(x) => assert x.monitor_id == 1u64, _ => assert false }
+}
+
+// ---------------------------------------------------------------------------
+// Routing: mutations
+// ---------------------------------------------------------------------------
+
+test "route run action executes a named action" {
+    let s = ipt_state()
+    let (resp, _) = route_command(mut s, .RunAction { name: "focus_next", args: [] })
+    assert resp == Response.Ok
+}
+
+test "route run action rejects an unknown action" {
+    let s = ipt_state()
+    let (resp, _) = route_command(mut s, .RunAction { name: "not_an_action", args: [] })
+    match resp { .Err(msg) => assert msg.contains("not_an_action"), _ => assert false }
+}
+
+test "route monitor switch moves the selection" {
+    let s = ipt_state()
+    let mon2 = Monitor.new(2u64, 1i32, "HDMI-1", Rect { x: 800i32, y: 0i32, w: 800i32, h: 600i32 }, tag_template(s.config.tags.clone()))
+    s.model.monitors.push(mon2)
+    let (resp, _) = route_command(mut s, .Monitor(.Switch { monitor: "next" }))
+    assert resp == Response.Ok
+    assert s.model.selected_mon == 2u64
+}
+
+test "route monitor switch rejects an unknown selector" {
+    let s = ipt_state()
+    let (resp, _) = route_command(mut s, .Monitor(.Switch { monitor: "nonsense" }))
+    match resp { .Err(msg) => assert msg.contains("nonsense"), _ => assert false }
+}
+
+test "route window focus selects the client" {
+    let s = ipt_state()
+    ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+    let (resp, _) = route_command(mut s, .Window(.Focus { window_id: Option<u32>.Some(7u32) }))
+    assert resp == Response.Ok
+    assert s.model.monitors[0].selected == Option<u32>.Some(7u32)
+}
+
+test "route window close asks the backend to close it" {
+    let s = ipt_state()
+    ipt_add(mut s, 7u32, tag_raw(tag_single(1)))
+    let (resp, fx) = route_command(mut s, .Window(.Close { window_id: Option<u32>.Some(7u32) }))
+    assert resp == Response.Ok
+    assert fx.len() == 1u64
+    match fx[0].clone() { .CloseGraceful(w) => assert w == 7u32, _ => assert false }
+}
+
+test "route tag name and reset rewrite the selected tag" {
+    let s = ipt_state()
+    let (resp, _) = route_command(mut s, .Tag(.Name { name: "web" }))
+    assert resp == Response.Ok
+    assert s.model.monitors[0].tags[0].name == "web"
+    let (reset, _) = route_command(mut s, .Tag(.Reset))
+    assert reset == Response.Ok
+    assert s.model.monitors[0].tags[0].name == "1"
+}
+
+test "route config get reads a runtime key" {
+    let s = ipt_state()
+    let (resp, _) = route_command(mut s, .Config(.Get { key: "bar.show" }))
+    match resp { .ConfigValue(v) => assert v == "true", _ => assert false }
+    let (missing, _) = route_command(mut s, .Config(.Get { key: "nope.nope" }))
+    match missing { .Err(msg) => assert msg.contains("nope.nope"), _ => assert false }
+}
+
+test "route config set updates the live config" {
+    let s = ipt_state()
+    let (resp, _) = route_command(mut s, .Config(.Set { key: "bar.show", value: "false" }))
+    assert resp == Response.Ok
+    assert !s.config.bar.show
+}
+
+test "route config toggle flips a boolean" {
+    let s = ipt_state()
+    let (resp, _) = route_command(mut s, .Config(.Toggle { key: "bar.show" }))
+    assert resp == Response.Ok
+    assert !s.config.bar.show
+}
+
+test "route leaves unhandled mutations unsupported" {
+    let s = ipt_state()
+    let (resp, _) = route_command(mut s, .UpdateStatus("hi"))
+    match resp { .Err(msg) => assert msg.starts_with("unsupported:"), _ => assert false }
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+test "keysym labels prefer names then printable scalars" {
+    assert keysym_label(keysym_from_name("Return") ?? 0u32) == "return"
+    assert keysym_label(keysym_from_name("Escape") ?? 0u32) == "escape"
+    assert keysym_label(97u32) == "a"
+    assert keysym_label(999999u32) == "999999"
+}
+
+test "config toggle values flip only known pairs" {
+    assert toggle_config_value("true") == "false"
+    assert toggle_config_value("false") == "true"
+    assert toggle_config_value("enabled") == "disabled"
+    assert toggle_config_value("disabled") == "enabled"
+    assert toggle_config_value("normal") == "true"
+}
+
+// ---------------------------------------------------------------------------
+// Reload from disk (MemFs + fixed Env)
+// ---------------------------------------------------------------------------
+
+test "ipc reload reparses the config file" {
+    let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/cfg")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move env) } {
+        let _ = try { std.sys.Fs.make_dir_all("/cfg/instantwm")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.write_text("/cfg/instantwm/config.toml", "[bar]\nshow = false\n")? } catch { std.sys.IoError { .. } => () }
+        let on_disk = try { std.sys.Fs.read_text("/cfg/instantwm/config.toml")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        assert on_disk == "[bar]\nshow = false\n"
+        let s = ipt_state()
+        let resp = ipc_reload(mut s)
+        assert resp == Response.Ok
+        assert !s.config.bar.show
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native end-to-end over a socketpair (refused by the VM engine)
+// ---------------------------------------------------------------------------
+
+test "ipc server answers one request over a socketpair" {
+    provide { std.sys.Host } {
+        let pair: (std.os.Fd, std.os.Fd) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => return }
+        let (server_fd, client_fd) = move pair
+        let srv = IpcServer.empty()
+        let adopted = IpcServer.adopt(mut srv, move server_fd, 0u64)
+        if !adopted {
+            let _ = try { std.sys.Net.close(move client_fd)? } catch { std.sys.IoError { .. } => () }
+            IpcServer.close(move srv)
+            return
+        }
+        let s = ipt_state()
+        let req = IpcRequest.new(.Status, false)
+        let bytes = std.bytes.of_str(encode_request(move req))
+        let sent = try { std.sys.Net.send(client_fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Net.shutdown_write(client_fd)? } catch { std.sys.IoError { .. } => () }
+        assert sent
+        let responses = ipc_poll(mut srv, mut s, 0u64)
+        assert responses.len() == 1u64
+        let buf = std.bytes.Bytes.new()
+        let n = try { std.sys.Net.recv_upto(client_fd, mut buf, 65536u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        assert n > 0u64
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        match decode_response(text) {
+            .Ok(resp) => match resp {
+                .Status(info) => assert info.monitors == 1u64,
+                _ => assert false,
+            },
+            .Err(_) => assert false,
+        }
+        let _ = try { std.sys.Net.close(move client_fd)? } catch { std.sys.IoError { .. } => () }
+        IpcServer.close(move srv)
+    }
+}

@@ -1,0 +1,391 @@
+namespace instantwm
+
+// Status command source for the bar. Ported from the Rust original
+// src/bar/status/{command,runtime,parse,model}.rs:
+//   - the frame protocol (i3bar header + JSON frames, plain text fallback),
+//   - source precedence: configured status_command > autodetected i3status-rs
+//     > the built-in clock,
+//   - the child process lifecycle (piped stdin/stdout, click events back).
+//
+// JSON block parsing is reused from bar.blood (parse_i3bar_json,
+// parse_i3bar_header, parse_status, plain_text_status) instead of duplicated.
+//
+// Bounded by construction: status_tick performs at most STATUS_READS_PER_TICK
+// single non-blocking reads (timeout 0) and caps buffered text at
+// MAX_STATUS_BYTES, so a chatty or stuck producer can never stall the WM.
+
+pub const STATUS_DEFAULT_DELAY_NS: u64 = 500000000
+pub const STATUS_DEFAULT_INTERVAL_NS: u64 = 30000000000
+pub const MAX_STATUS_BYTES: u64 = 1048576
+pub const STATUS_READS_PER_TICK: u64 = 64
+
+/// Which producer protocol a source has been classified as (Rust
+/// `CommandProtocol`).
+@derive(std.Eq, std.Show, std.Copy)
+pub enum StatusProtocol { Undecided, PlainText, I3Bar }
+
+/// The active status producer plus its last frame. `command` is None for the
+/// built-in clock source; a command source keeps the exact command string.
+///
+/// Holds the child process handle, so it is linear: hand it to
+/// StatusSource.close (or run it under Runtime, which closes it).
+pub struct StatusSource {
+    pub command: Option<str>,
+    pub blocks: Vec<I3Block>,
+    pub click_events: bool,
+    /// Last frame text as received, kept so the bar can re-parse it.
+    pub raw: str,
+    /// The producer handle (at most one). Kept in a linear-element Vec
+    /// because a linear handle cannot be assigned into a struct field; see
+    /// blood guide ownership: Vec.new_linear/push_linear/pop_linear.
+    pub child: Vec<std.sys.IoChild>,
+    /// Bytes read but not yet terminated by a newline.
+    pub pending: str,
+    pub protocol: StatusProtocol,
+    pub stopped: bool,
+    pub started: bool,
+    pub next_update_ns: u64,
+    /// i3bar click-event framing: the first event opens the JSON array.
+    pub click_first: bool,
+}
+
+pub fn StatusSource.new() -> StatusSource {
+    StatusSource {
+        command: Option<str>.None,
+        blocks: [],
+        click_events: false,
+        raw: "",
+        child: Vec.new_linear<std.sys.IoChild>(),
+        pending: "",
+        protocol: .Undecided,
+        stopped: false,
+        started: false,
+        next_update_ns: 0u64,
+        click_first: true,
+    }
+}
+
+pub fn StatusSource.for_command(move command: str) -> StatusSource {
+    let src = StatusSource.new()
+    src.command = Option<str>.Some(command)
+    src
+}
+
+pub fn StatusSource.is_default(src: StatusSource) -> bool {
+    src.command.is_none()
+}
+
+/// The last frame text, or None before any frame.
+pub fn status_text(src: StatusSource) -> Option<str> {
+    if src.raw.is_empty() { Option<str>.None } else { Option<str>.Some(src.raw.clone()) }
+}
+
+// ---------------------------------------------------------------------------
+// Source precedence
+// ---------------------------------------------------------------------------
+
+/// Precedence: configured command > autodetected i3status-rs > built-in
+/// clock (None). Empty/blank configured commands count as unset.
+pub fn resolve_status_command(configured: Option<str>, i3status_rs: Option<str>) -> Option<str> {
+    match configured {
+        .Some(cmd) => {
+            if cmd.trim().is_empty() {
+                match i3status_rs {
+                    .Some(path) => Option<str>.Some(path.clone()),
+                    .None => Option<str>.None,
+                }
+            } else {
+                Option<str>.Some(cmd.clone())
+            }
+        }
+        .None => match i3status_rs {
+            .Some(path) => Option<str>.Some(path.clone()),
+            .None => Option<str>.None,
+        },
+    }
+}
+
+/// PATH lookup for i3status-rs (Rust `is_i3status_rs_available`).
+pub fn autodetect_i3status_rs() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which("i3status-rs", std.sys.WhichMode.BinaryOnly)
+}
+
+/// Build the source the config asks for.
+pub fn status_source_from_config(configured: Option<str>) -> StatusSource needs { std.sys.Env, std.sys.Fs } {
+    let detected = autodetect_i3status_rs()
+    match resolve_status_command(configured, detected) {
+        .Some(cmd) => StatusSource.for_command(cmd),
+        .None => StatusSource.new(),
+    }
+}
+
+/// Spawn the producer (or arm the built-in clock). Safe to call once; later
+/// calls do nothing.
+pub fn start_status(mut src: StatusSource) needs { std.sys.Process, std.sys.Clock } {
+    if src.started { return }
+    src.started = true
+    match src.command.clone() {
+        .Some(cmd) => {
+            let sh = std.sys.command("sh")
+            std.sys.arg(mut sh, "-c")
+            std.sys.arg(mut sh, cmd)
+            let opts = std.sys.SpawnOptions.piped()
+            let child = try { std.sys.spawn_io(sh, opts)? } catch { std.sys.IoError { .. } => return }
+            src.child.push_linear(move child)
+        }
+        .None => {
+            src.next_update_ns = std.sys.Clock.now() + STATUS_DEFAULT_DELAY_NS
+        }
+    }
+}
+
+/// Consume a source: kill the producer on every path.
+pub fn StatusSource.close(move src: StatusSource) needs { std.sys.Process } {
+    for child in move src.child {
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frames
+// ---------------------------------------------------------------------------
+
+/// Split complete newline-terminated lines off the front of `pending`.
+/// Returns (complete lines, remainder) and never splits a UTF-8 sequence:
+/// the delimiter is ASCII.
+pub fn split_status_lines(pending: str) -> (Vec<str>, str) {
+    let lines: Vec<str> = []
+    let rest = pending.clone()
+    loop {
+        let idx: Option<u64> = try {
+            Option<u64>.Some(rest.find("\n")?)
+        } catch {
+            _ => Option<u64>.None
+        }
+        match idx {
+            .Some(at) => {
+                lines.push(rest[0..at].trim())
+                rest = rest[at + 1..].clone()
+            }
+            .None => break,
+        }
+    }
+    (lines, rest)
+}
+
+/// Cheap structural equality for status blocks (I3Block has no Eq derive).
+pub fn status_blocks_equal(a: Vec<I3Block>, b: Vec<I3Block>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let x = match a.get_cloned(i) { .Some(v) => v, .None => return false }
+        let y = match b.get_cloned(i) { .Some(v) => v, .None => return false }
+        if x.full_text != y.full_text { return false }
+        if x.short_text != y.short_text { return false }
+        if x.color != y.color { return false }
+        if x.background != y.background { return false }
+        if x.border != y.border { return false }
+        if x.border_widths != y.border_widths { return false }
+        if x.min_width != y.min_width { return false }
+        if x.align != y.align { return false }
+        if x.urgent != y.urgent { return false }
+        if x.separator != y.separator { return false }
+        if x.separator_block_width != y.separator_block_width { return false }
+        if x.name != y.name { return false }
+        if x.instance != y.instance { return false }
+        if x.markup != y.markup { return false }
+        i += 1
+    }
+    true
+}
+
+fn commit_status_blocks(mut src: StatusSource, raw: str, move blocks: Vec<I3Block>, click: bool) -> bool {
+    if status_blocks_equal(src.blocks.clone(), blocks.clone()) {
+        src.raw = raw.clone()
+        return false
+    }
+    src.blocks = blocks
+    src.raw = raw.clone()
+    src.click_events = click
+    true
+}
+
+/// Classify and apply one status line. Returns true when the blocks changed.
+pub fn ingest_status_line(mut src: StatusSource, line: str) -> bool {
+    let text = line.trim()
+    if text.is_empty() { return false }
+    if src.protocol == .Undecided {
+        match parse_i3bar_header(text.clone()) {
+            .Some(header) => {
+                src.protocol = .I3Bar
+                src.click_events = header.click_events
+                return false
+            }
+            .None => { src.protocol = .PlainText }
+        }
+    }
+    let protocol = src.protocol
+    match protocol {
+        .I3Bar => {
+            if text == "[" { return false }
+            let click = src.click_events
+            match parse_i3bar_json(text.clone()) {
+                .Some(blocks) => commit_status_blocks(mut src, text, move blocks, click),
+                .None => false,
+            }
+        }
+        .PlainText => {
+            let blocks = parse_status(text.clone())
+            commit_status_blocks(mut src, text, move blocks, false)
+        }
+        .Undecided => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in clock source
+// ---------------------------------------------------------------------------
+
+/// `instantwm-<version> HH:MM` in local time (Rust `default_status_text`).
+pub fn default_status_text() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = try { std.time.local(ts)? } catch { std.sys.IoError { .. } => std.time.utc(ts) }
+    "instantwm-${WM_VERSION} ${std.time.format_civil(dt, "%H:%M")}"
+}
+
+// ---------------------------------------------------------------------------
+// Tick
+// ---------------------------------------------------------------------------
+
+/// Advance one source by at most one bounded step. Returns true when the
+/// visible blocks changed (the caller then marks the bar dirty).
+pub fn status_tick(mut src: StatusSource) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if src.stopped { return false }
+    if src.command.is_none() {
+        let now = std.sys.Clock.now()
+        if now < src.next_update_ns { return false }
+        let text = default_status_text()
+        src.blocks = plain_text_status(text.clone())
+        src.raw = text
+        src.click_events = false
+        src.next_update_ns = now + STATUS_DEFAULT_INTERVAL_NS
+        return true
+    }
+
+    let chunk = std.bytes.Bytes.new()
+    let dead = false
+    for child in mut src.child {
+        let rounds: u64 = 0
+        while rounds < STATUS_READS_PER_TICK {
+            let n = try {
+                std.sys.IoChild.read_stdout_within(mut child, mut chunk, 0u64)?
+            } catch {
+                std.sys.IoError { .. } => break,
+            }
+            if n == 0u64 { dead = true; break }
+            if chunk.len() >= MAX_STATUS_BYTES { chunk.clear(); break }
+            rounds += 1
+        }
+        if dead { break }
+    }
+    if dead {
+        let removed: Option<std.sys.IoChild> = try {
+            Option<std.sys.IoChild>.Some(src.child.pop_linear()?)
+        } catch {
+            _ => Option<std.sys.IoChild>.None
+        }
+        match move removed {
+            .Some(child) => std.sys.IoChild.abort(move child),
+            .None => {},
+        }
+    }
+
+    let text = std.text.from_utf8_lossy(chunk.view_of())
+    if !text.is_empty() { src.pending = std.text.concat(src.pending, text) }
+    if src.pending.len() > MAX_STATUS_BYTES { src.pending = "" }
+    let (lines, rest) = split_status_lines(src.pending.clone())
+    src.pending = rest
+    let changed = false
+    for line in lines.view_of() {
+        if ingest_status_line(mut src, line.clone()) { changed = true }
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// UpdateStatus override
+// ---------------------------------------------------------------------------
+
+/// Replace the status with externally supplied text (IPC UpdateStatus).
+/// Stops the built-in clock source only when it is the active one, matching
+/// Rust `stop_default_source`; a running command source keeps producing.
+pub fn update_status_override(mut src: StatusSource, text: str) {
+    if src.command.is_none() { src.stopped = true }
+    src.blocks = parse_status(text.clone())
+    src.raw = text.clone()
+    src.click_events = false
+}
+
+// ---------------------------------------------------------------------------
+// Click events
+// ---------------------------------------------------------------------------
+
+/// One i3bar click event (the subset of fields the bar can fill today).
+@derive(std.Json)
+pub struct I3ClickEvent {
+    pub name: Option<str> = .None,
+    pub instance: Option<str> = .None,
+    pub button: u8,
+    pub x: i32,
+    pub y: i32,
+    pub relative_x: i32,
+    pub relative_y: i32,
+    pub output_x: i32,
+    pub output_y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub modifiers: Vec<str>,
+}
+
+/// Frame one click event the way i3bar expects on the child's stdin: the
+/// first event opens a JSON array, later events are comma-separated.
+pub fn click_event_line(block: I3Block, button: u8, x: i32, y: i32, mods: u16, first: bool) -> str {
+    let ev = I3ClickEvent {
+        name: block.name.clone(),
+        instance: block.instance.clone(),
+        button,
+        x, y,
+        relative_x: x,
+        relative_y: y,
+        output_x: x,
+        output_y: y,
+        width: 0,
+        height: 0,
+        modifiers: mod_i3_names(mods),
+    }
+    let prefix = if first { "[\n" } else { ",\n" }
+    "${prefix}${std.json.encode(ev)}\n"
+}
+
+/// Forward a click for one status block to the producer, if it asked for
+/// click events and its stdin is still open. Returns true when written.
+pub fn send_click(
+    mut src: StatusSource, block_index: u64, button: u8, x: i32, y: i32, mods: u16,
+) -> bool {
+    if !src.click_events { return false }
+    let block = match src.blocks.get_cloned(block_index) {
+        .Some(b) => b,
+        .None => return false,
+    }
+    let line = click_event_line(block, button, x, y, mods, src.click_first)
+    let ok = false
+    for child in mut src.child {
+        ok = try {
+            std.sys.IoChild.write_all(mut child, std.bytes.of_str(line.clone()))?; true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    if ok { src.click_first = false }
+    ok
+}

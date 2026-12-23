@@ -10,10 +10,39 @@ pub struct Runtime {
     pub numlock: u16,
     pub hover_win: Option<u32>,
     pub exiting: bool,
+    /// Status producer (built-in clock, configured command or i3status-rs).
+    pub status_source: StatusSource,
+    /// Control socket server.
+    pub ipc_server: IpcServer,
 }
 
-pub fn Runtime.new(move state: CoreState) -> Runtime {
-    Runtime { state, dirty_layout: false, dirty_bar: false, numlock: 0, hover_win: .None, exiting: false }
+/// Runtime wired to a status producer and an IPC server. Both may be empty
+/// (`StatusSource.new()`, `IpcServer.empty()`) for tests or embedded use.
+///
+/// Runtime owns linear handles, so every Runtime value must end in
+/// Runtime.close (or another `move` consumer).
+pub fn Runtime.new(
+    move state: CoreState,
+    move status_source: StatusSource,
+    move ipc_server: IpcServer,
+) -> Runtime {
+    Runtime {
+        state,
+        dirty_layout: false,
+        dirty_bar: false,
+        numlock: 0,
+        hover_win: .None,
+        exiting: false,
+        status_source,
+        ipc_server,
+    }
+}
+
+/// Consume a runtime, closing its status producer and control socket. Every
+/// Runtime value must end here (or in another `move` consumer).
+pub fn Runtime.close(move rt: Runtime) needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
+    StatusSource.close(move rt.status_source)
+    IpcServer.close(move rt.ipc_server)
 }
 
 /// Apply an effect list: spawns go to the process service, everything else
@@ -70,6 +99,8 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
             let (consumed, out) = handle_keysym(mut rt.state, keysym, mods, rt.numlock)
             for e in out.view_of() { fx.push(e.clone()) }
             let _ = consumed
+            rt.dirty_layout = true
+            rt.dirty_bar = true
         }
         .KeyRelease { code } => {
             let _ = code
@@ -78,6 +109,8 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
         .ButtonPress { target, button, x, y, mods } => {
             let out = handle_button_press(mut rt, target, button, x, y, mods)
             for e in out.view_of() { fx.push(e.clone()) }
+            rt.dirty_layout = true
+            rt.dirty_bar = true
         }
         .ButtonRelease { target, button, x, y } => {
             let _ = (target, button, x, y)
@@ -184,7 +217,9 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
     if rt.dirty_layout {
         for e in layout_all(mut rt.state).view_of() { fx.push(e.clone()) }
         rt.dirty_layout = false
+        rt.dirty_bar = true
     }
+    if !fx.is_empty() { rt.dirty_bar = true }
     fx
 }
 
@@ -477,17 +512,28 @@ pub fn reconcile_outputs(mut rt: Runtime) -> Vec<Effect> needs { Backend } {
     fx
 }
 
-/// Entry point: the whole loop. Registers the backend fd, drains events per
-/// tick, applies effects and flushes. Stops when the state says so.
-pub fn run(mut rt: Runtime) needs { Backend, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+/// Entry point: the whole loop. Registers the backend and IPC fds, drains
+/// events per tick, applies effects, ticks the status source and IPC server,
+/// repaints dirty bars and flushes. Stops when the state says so.
+pub fn run(mut rt: Runtime) needs {
+    Backend, std.sys.Poll, std.sys.Clock, std.sys.Process,
+    std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env,
+} fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     let fd = Backend.fd()
     if fd >= 0 {
         let _ = try { std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => () }
     }
-    // initial arrangement
+    match IpcServer.listener_raw(rt.ipc_server) {
+        .Some(raw) => {
+            let _ = try { std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => () }
+        }
+        .None => {}
+    }
+    // initial arrangement + first paint
     let initial = layout_all(mut rt.state)
     apply_effects(initial)
+    paint_bars(mut rt.state)
     Backend.flush()
     loop {
         if rt.state.running == false { break }
@@ -504,6 +550,49 @@ pub fn run(mut rt: Runtime) needs { Backend, std.sys.Poll, std.sys.Clock, std.sy
                 }
                 .None => break,
             }
+        }
+
+        // Status producer: at most one bounded read/timer step.
+        if status_tick(mut rt.status_source) {
+            match status_text(rt.status_source) {
+                .Some(text) => { rt.state.ipc_status_text = Option<str>.Some(text) },
+                .None => { rt.state.ipc_status_text = Option<str>.None },
+            }
+            rt.dirty_bar = true
+        }
+
+        // IPC: accept/read/answer, then apply what routing produced.
+        let responses = ipc_poll(mut rt.ipc_server, mut rt.state, std.sys.Clock.now())
+        if !responses.is_empty() {
+            rt.dirty_layout = true
+            rt.dirty_bar = true
+        }
+        let ipc_fx = std.mem.take(mut rt.ipc_server.pending_effects)
+        if !ipc_fx.is_empty() {
+            apply_effects(ipc_fx)
+            rt.dirty_bar = true
+        }
+        // A view of rt cannot stay live across mutation: take the override out.
+        let status_override = rt.ipc_server.pending_status.clone()
+        rt.ipc_server.pending_status = Option<str>.None
+        match status_override {
+            .Some(text) => {
+                update_status_override(mut rt.status_source, text.clone())
+                rt.state.ipc_status_text = Option<str>.Some(text)
+                rt.dirty_bar = true
+            }
+            .None => {}
+        }
+
+        if rt.dirty_layout {
+            let fx = layout_all(mut rt.state)
+            apply_effects(fx)
+            rt.dirty_layout = false
+            rt.dirty_bar = true
+        }
+        if rt.dirty_bar {
+            paint_bars(mut rt.state)
+            rt.dirty_bar = false
         }
         Backend.flush()
     }

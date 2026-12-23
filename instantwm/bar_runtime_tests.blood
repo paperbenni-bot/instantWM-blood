@@ -1,0 +1,190 @@
+namespace instantwm
+
+// Tests for the bar runtime bridge (bar_runtime.blood): live BarInputs,
+// snapshot/paint list construction and the paint_bars loop.
+
+fn brt_config() -> EffectiveConfig {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 3u32
+    cfg
+}
+
+fn brt_monitor(cfg: EffectiveConfig, id: u64, x: i32) -> Monitor {
+    let mon = Monitor.new(id, x / 100, "DP-${id}", Rect { x, y: 0i32, w: 800i32, h: 600i32 }, tag_template(cfg.tags.clone()))
+    mon.bar_height = 30
+    mon.startmenu_size = 30
+    mon.horizontal_padding = 20
+    mon
+}
+
+fn brt_state() -> CoreState {
+    let cfg = brt_config()
+    let model = Model.new()
+    model.monitors.push(brt_monitor(cfg.clone(), 1u64, 0i32))
+    model.selected_mon = 1u64
+    CoreState.new(move model, move cfg)
+}
+
+fn brt_state_two() -> CoreState {
+    let cfg = brt_config()
+    let model = Model.new()
+    model.monitors.push(brt_monitor(cfg.clone(), 1u64, 0i32))
+    model.monitors.push(brt_monitor(cfg.clone(), 2u64, 800i32))
+    model.selected_mon = 2u64
+    CoreState.new(move model, move cfg)
+}
+
+fn brt_add_client(mut s: CoreState, win: u32, tags: u32, title: str) {
+    let c = Client.new(win)
+    c.tags = tags
+    c.title = title.clone()
+    let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+}
+
+fn brt_select(mut s: CoreState, win: u32) {
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return }
+    mon.selected = Option<u32>.Some(win)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+}
+
+test "bar inputs follow the selected monitor" {
+    let s = brt_state_two()
+    let inputs = bar_inputs_from_state(s)
+    assert inputs.monitor_id == 2u64
+    assert inputs.rect.x == 800i32
+    assert inputs.rect.h == 30i32
+    assert inputs.is_selected_monitor
+}
+
+test "bar inputs carry occupied, urgent and focused tag masks" {
+    let s = brt_state()
+    brt_add_client(mut s, 7u32, tag_raw(tag_single(1)), "term")
+    brt_add_client(mut s, 8u32, tag_raw(tag_single(2)), "edit")
+    brt_select(mut s, 7u32)
+    let mi = match Model.client_location(s.model, 8u32) { .Some((m, c)) => (m, c), .None => (0u64, 0u64) }
+    let mon = match s.model.monitors.get_cloned(mi.0) { .Some(m) => m, .None => return }
+    let c = match mon.clients.get_cloned(mi.1) { .Some(x) => x, .None => return }
+    c.is_urgent = true
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), mi.1, c)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi.0, mon)
+
+    let inputs = bar_inputs_from_state(s)
+    assert inputs.occupied_tags == (tag_raw(tag_single(1)) | tag_raw(tag_single(2)))
+    assert inputs.urgent_tags == tag_raw(tag_single(2))
+    assert inputs.focus_client_tags == Option<u32>.Some(tag_raw(tag_single(1)))
+    assert inputs.selected_tags == tag_raw(tag_single(1))
+}
+
+test "bar layout symbol follows the per-tag presentation" {
+    let s = brt_state()
+    let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+    let sel = Monitor.selected_tags(mon)
+    let pt = PerTagState.new()
+    pt.presentation = .Floating
+    mon.per_tag.insert(sel, pt)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), 0u64, mon)
+    let inputs = bar_inputs_from_state(s)
+    assert inputs.layout_symbol == LayoutCommand.symbol(LayoutCommand.Floating)
+}
+
+test "bar titles follow the client order with state bits" {
+    let s = brt_state()
+    brt_add_client(mut s, 7u32, tag_raw(tag_single(1)), "term")
+    brt_add_client(mut s, 8u32, tag_raw(tag_single(1)), "edit")
+    brt_select(mut s, 7u32)
+    let inputs = bar_inputs_from_state(s)
+    assert inputs.titles.len() == 2u64
+    assert inputs.titles[0].win == 8u32
+    assert inputs.titles[1].win == 7u32
+    assert inputs.titles[1].is_selected
+    assert inputs.selected_win == Option<u32>.Some(7u32)
+}
+
+test "bar status parses the IPC status text" {
+    let s = brt_state()
+    s.ipc_status_text = Option<str>.Some("cpu 42%")
+    let inputs = bar_inputs_from_state(s)
+    let content = match inputs.status { .Some(c) => c, .None => return }
+    assert content.blocks.len() == 1u64
+    assert content.blocks[0].full_text == "cpu 42%"
+    assert !content.click_events
+}
+
+test "bar status prefers the active mode over the status text" {
+    let s = brt_state()
+    s.ipc_status_text = Option<str>.Some("cpu 42%")
+    s.mode = .Overview
+    let inputs = bar_inputs_from_state(s)
+    let content = match inputs.status { .Some(c) => c, .None => return }
+    assert content.blocks[0].full_text == "mode: overview"
+}
+
+test "placement mode status says place window" {
+    let s = brt_state()
+    s.mode = .PlacementSession
+    assert bar_mode_status_text(s) == Option<str>.Some("mode: place window")
+}
+
+test "named mode status uses the configured description" {
+    let s = brt_state()
+    s.config.modes.insert("resize", ModeCfg {
+        name: "resize", description: "Resize windows", transient: true, keybinds: [],
+    })
+    s.mode = .Named("resize")
+    assert bar_mode_status_text(s) == Option<str>.Some("mode: Resize windows")
+}
+
+test "bar snapshot honours an explicit rect" {
+    let s = brt_state()
+    let mon = bar_monitor_or_default(s)
+    let snap = bar_snapshot_for_monitor(s, mon, Rect { x: 0i32, y: 0i32, w: 640i32, h: 24i32 })
+    assert snap.rect.w == 640i32
+    assert snap.rect.h == 24i32
+    assert snap.monitor_id == 1u64
+}
+
+test "bar paint list draws cells for a populated bar" {
+    let s = brt_state()
+    brt_add_client(mut s, 7u32, tag_raw(tag_single(1)), "term")
+    brt_select(mut s, 7u32)
+    let mon = bar_monitor_or_default(s)
+    let list = bar_paint_list_for_monitor(s, mon, Rect { x: 0i32, y: 0i32, w: 800i32, h: 30i32 })
+    assert list.width == 800i32
+    assert list.height == 30i32
+    assert !list.items.is_empty()
+}
+
+test "paint bars is a no-op without a backend bar window" {
+    provide { FakeBackendLive } {
+        let s = brt_state()
+        paint_bars(mut s)
+        // FakeBackend.create_bar answers 0, so nothing is stored or painted.
+        assert s.model.monitors[0].bar_win == 0u32
+        assert s.model.monitors[0].bottom_bar_win == 0u32
+    }
+}
+
+test "paint bars keeps existing windows and paints them" {
+    provide { FakeBackendLive } {
+        let s = brt_state()
+        let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+        mon.bar_win = 42u32
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), 0u64, mon)
+        paint_bars(mut s)
+        assert s.model.monitors[0].bar_win == 42u32
+    }
+}
+
+test "paint bars respects the bar.show switch" {
+    provide { FakeBackendLive } {
+        let s = brt_state()
+        s.config.bar.show = false
+        let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+        mon.bar_win = 42u32
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), 0u64, mon)
+        paint_bars(mut s)
+        // unchanged: paint_bars returned before touching the monitors
+        assert s.model.monitors[0].bar_win == 42u32
+    }
+}

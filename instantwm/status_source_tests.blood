@@ -1,0 +1,220 @@
+namespace instantwm
+
+// Tests for the status source (status_source.blood): source precedence,
+// frame protocol, line splitting, block diffing, click framing, override
+// semantics and the built-in clock. Process integration runs only where the
+// host provides a real Process (native); the deterministic tests use
+// std.sys.Process.Test and std.sys.Clock.Fixed.
+
+// ---------------------------------------------------------------------------
+// Precedence
+// ---------------------------------------------------------------------------
+
+test "status precedence prefers the configured command" {
+    let resolved = resolve_status_command(Option<str>.Some("my-status"), Option<str>.Some("/usr/bin/i3status-rs"))
+    assert resolved == Option<str>.Some("my-status")
+}
+
+test "status precedence falls back to i3status-rs" {
+    let resolved = resolve_status_command(Option<str>.None, Option<str>.Some("/usr/bin/i3status-rs"))
+    assert resolved == Option<str>.Some("/usr/bin/i3status-rs")
+}
+
+test "status precedence treats a blank command as unset" {
+    let resolved = resolve_status_command(Option<str>.Some("   "), Option<str>.Some("/bin/i3status-rs"))
+    assert resolved == Option<str>.Some("/bin/i3status-rs")
+}
+
+test "status precedence defaults to the built-in clock" {
+    let resolved = resolve_status_command(Option<str>.None, Option<str>.None)
+    assert resolved == Option<str>.None
+}
+
+// ---------------------------------------------------------------------------
+// Line splitting
+// ---------------------------------------------------------------------------
+
+test "status lines split off complete lines and keep the remainder" {
+    let (lines, rest) = split_status_lines("a\nb\nc")
+    assert lines.len() == 2u64
+    assert lines[0] == "a"
+    assert lines[1] == "b"
+    assert rest == "c"
+}
+
+test "status lines handle empty input and trailing newlines" {
+    let (lines, rest) = split_status_lines("")
+    assert lines.is_empty()
+    assert rest == ""
+    let (lines2, rest2) = split_status_lines("one\n")
+    assert lines2.len() == 1u64
+    assert rest2 == ""
+}
+
+test "status lines trim each line" {
+    let (lines, _) = split_status_lines("  padded  \n")
+    assert lines[0] == "padded"
+}
+
+// ---------------------------------------------------------------------------
+// Block equality
+// ---------------------------------------------------------------------------
+
+test "status blocks compare by content" {
+    let a = plain_text_status("cpu")
+    let b = plain_text_status("cpu")
+    let c = plain_text_status("mem")
+    assert status_blocks_equal(a.clone(), b)
+    assert !status_blocks_equal(a, c)
+}
+
+test "status blocks differ in length" {
+    let a = plain_text_status("cpu")
+    let b: Vec<I3Block> = []
+    assert !status_blocks_equal(a, b)
+}
+
+// ---------------------------------------------------------------------------
+// Frame protocol (needs a StatusSource, consumed with Process.Test)
+// ---------------------------------------------------------------------------
+
+test "a plain line classifies the source as plain text" {
+    provide { std.sys.Process.Test } {
+        let src = StatusSource.new()
+        let changed = ingest_status_line(mut src, "hello")
+        assert changed
+        assert src.protocol == StatusProtocol.PlainText
+        assert src.blocks[0].full_text == "hello"
+        assert src.raw == "hello"
+        StatusSource.close(move src)
+    }
+}
+
+test "an i3bar header arms click events before frames arrive" {
+    provide { std.sys.Process.Test } {
+        let src = StatusSource.new()
+        let header = ingest_status_line(mut src, "{\"version\":1,\"click_events\":true}")
+        assert !header
+        assert src.protocol == StatusProtocol.I3Bar
+        assert src.click_events
+        let open = ingest_status_line(mut src, "[")
+        assert !open
+        let frame = ingest_status_line(mut src, "[{\"full_text\":\"cpu\"},{\"full_text\":\"mem\"}]")
+        assert frame
+        assert src.blocks.len() == 2u64
+        assert src.blocks[1].full_text == "mem"
+        StatusSource.close(move src)
+    }
+}
+
+test "a repeated frame reports no change" {
+    provide { std.sys.Process.Test } {
+        let src = StatusSource.new()
+        let first = ingest_status_line(mut src, "same")
+        assert first
+        let second = ingest_status_line(mut src, "same")
+        assert !second
+        StatusSource.close(move src)
+    }
+}
+
+test "malformed JSON after the header is dropped" {
+    provide { std.sys.Process.Test } {
+        let src = StatusSource.new()
+        let _ = ingest_status_line(mut src, "{\"version\":1}")
+        let bad = ingest_status_line(mut src, "not json")
+        assert !bad
+        assert src.blocks.is_empty()
+        StatusSource.close(move src)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UpdateStatus override
+// ---------------------------------------------------------------------------
+
+test "override stops the built-in clock source" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let src = StatusSource.new()
+        update_status_override(mut src, "override text")
+        assert src.stopped
+        assert src.blocks[0].full_text == "override text"
+        let tick = status_tick(mut src)
+        assert !tick
+        StatusSource.close(move src)
+    }
+}
+
+test "override leaves a command source running" {
+    provide { std.sys.Process.Test } {
+        let src = StatusSource.for_command("cat")
+        update_status_override(mut src, "x")
+        assert !src.stopped
+        StatusSource.close(move src)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in clock
+// ---------------------------------------------------------------------------
+
+test "default status text is the version and HH:MM" {
+    provide { std.sys.Clock.Fixed } {
+        assert default_status_text() == "instantwm-${WM_VERSION} 00:00"
+    }
+}
+
+test "default source emits once then waits for the interval" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let src = StatusSource.new()
+        let first = status_tick(mut src)
+        assert first
+        assert src.blocks[0].full_text == "instantwm-${WM_VERSION} 00:00"
+        let second = status_tick(mut src)
+        assert !second
+        StatusSource.close(move src)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Click events
+// ---------------------------------------------------------------------------
+
+test "click framing opens the array on the first event" {
+    let block = I3Block.default()
+    block.full_text = "cpu"
+    block.name = Option<str>.Some("cpu")
+    let line = click_event_line(block, 1u8, 10i32, 20i32, MOD_SHIFT, true)
+    assert line.starts_with("[\n{")
+    assert line.contains("\"button\":1")
+    assert line.contains("\"name\":\"cpu\"")
+    assert line.contains("\"modifiers\":[\"Shift\"]")
+}
+
+test "later click events are comma separated" {
+    let block = I3Block.default()
+    let line = click_event_line(block, 3u8, 0i32, 0i32, 0u16, false)
+    assert line.starts_with(",\n{")
+    assert line.contains("\"button\":3")
+}
+
+// ---------------------------------------------------------------------------
+// Real producer process (native only: needs the host Process service)
+// ---------------------------------------------------------------------------
+
+test "status command produces a frame from a real process" {
+    provide { std.sys.Host } {
+        let src = StatusSource.for_command("echo hello")
+        start_status(mut src)
+        let rounds: u64 = 0
+        let saw = false
+        while rounds < 200u64 && !saw {
+            if status_tick(mut src) { saw = true }
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            rounds += 1
+        }
+        assert saw
+        assert src.blocks[0].full_text == "hello"
+        StatusSource.close(move src)
+    }
+}
