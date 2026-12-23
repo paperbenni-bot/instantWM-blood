@@ -2396,11 +2396,60 @@ static int gl_init(WmwlHost *h) {
     return 1;
 }
 
+/* Give the headless host a GL context for pixel-level tests: a surfaceless
+ * EGL display (Mesa) with a 1x1 pbuffer, so render_scene can be pointed at an
+ * offscreen framebuffer. Returns 0 when EGL/GLES2 is unavailable - the test
+ * then skips, it never fails the suite on machines without a GL driver. */
+static int gl_init_headless(WmwlHost *h) {
+    if (h->gl_ready) return 1;
+    PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform =
+        (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    EGLDisplay dpy = EGL_NO_DISPLAY;
+    if (get_platform != NULL) {
+        dpy = get_platform(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+    }
+    if (dpy == EGL_NO_DISPLAY) dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (dpy == EGL_NO_DISPLAY) return 0;
+    EGLint major = 0, minor = 0;
+    if (!eglInitialize(dpy, &major, &minor)) return 0;
+    if (!eglBindAPI(EGL_OPENGL_ES_API)) { eglTerminate(dpy); return 0; }
+    EGLint cfg_attr[] = {
+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_NONE,
+    };
+    EGLConfig cfg;
+    EGLint ncfg = 0;
+    if (!eglChooseConfig(dpy, cfg_attr, &cfg, 1, &ncfg) || ncfg < 1) { eglTerminate(dpy); return 0; }
+    EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+    EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attr);
+    if (ctx == EGL_NO_CONTEXT) { eglTerminate(dpy); return 0; }
+    EGLint pb_attr[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+    EGLSurface pb = eglCreatePbufferSurface(dpy, cfg, pb_attr);
+    if (pb == EGL_NO_SURFACE) { eglDestroyContext(dpy, ctx); eglTerminate(dpy); return 0; }
+    if (!eglMakeCurrent(dpy, pb, pb, ctx)) {
+        eglDestroySurface(dpy, pb);
+        eglDestroyContext(dpy, ctx);
+        eglTerminate(dpy);
+        return 0;
+    }
+    /* Stored in the same fields as the nested host so wmwl_close /
+     * host_disconnect release them unchanged. */
+    h->egl_display = dpy;
+    h->egl_context = ctx;
+    h->egl_surface = pb;
+    h->egl_config = cfg;
+    return gl_init(h);
+}
+
 static void draw_quad(WmwlHost *h, float x, float y, float w, float ht,
                       GLuint tex, int mode, float r, float g, float b, float a,
                       int scissor, int scx, int scy, int scw, int sch) {
     if (!h->gl_ready) return;
-    if (scw <= 0 || sch <= 0) return;
+    /* Only a *requested* scissor needs a non-empty rectangle. Calls that pass
+     * scissor=0 (solid fills, the bar overlay) have no clip and must draw. */
+    if (scissor && (scw <= 0 || sch <= 0)) return;
     float vp_w = (float)h->width;
     float vp_h = (float)h->height;
     float x0 = x, y0 = y, x1 = x + w, y1 = y + ht;
@@ -2506,17 +2555,10 @@ static void draw_surface_tree(WmwlHost *h, WmwlSurface *s) {
     }
 }
 
-static void render(WmwlHost *h) {
-    if (h->host_display == NULL) {
-        /* Headless: no pixels, but frame callbacks still complete so hosted
-         * clients do not stall in tests. */
-        WmwlSurface *s;
-        wl_list_for_each(s, &h->surfaces, link) surface_send_frame_done(s, now_ms());
-        h->dirty = 0;
-        return;
-    }
-    if (h->egl_surface == EGL_NO_SURFACE || !h->gl_ready) return;
-
+/* Draw the whole scene (layer/toplevel/popup/border/bar quads) into whatever
+ * framebuffer is currently bound. No presentation: render() swaps the host
+ * window surface, and the test capture hook renders into an offscreen FBO. */
+static void render_scene(WmwlHost *h) {
     glViewport(0, 0, h->width, h->height);
     glClearColor(0.09f, 0.10f, 0.13f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -2551,9 +2593,24 @@ static void render(WmwlHost *h) {
         draw_quad(h, (float)b->x, (float)b->y, (float)b->w, (float)b->h, b->tex, 1,
                   1.0f, 1.0f, 1.0f, 1.0f, 0, 0, 0, 0, 0);
     }
+}
+
+static void render(WmwlHost *h) {
+    if (h->host_display == NULL) {
+        /* Headless: no pixels, but frame callbacks still complete so hosted
+         * clients do not stall in tests. */
+        WmwlSurface *s;
+        wl_list_for_each(s, &h->surfaces, link) surface_send_frame_done(s, now_ms());
+        h->dirty = 0;
+        return;
+    }
+    if (h->egl_surface == EGL_NO_SURFACE || !h->gl_ready) return;
+
+    render_scene(h);
 
     eglSwapBuffers(h->egl_display, h->egl_surface);
 
+    WmwlSurface *s;
     wl_list_for_each(s, &h->surfaces, link) surface_send_frame_done(s, now_ms());
 
     WmwlBuffer *b;
@@ -3743,6 +3800,57 @@ int32_t wmwl_test_inject_pointer(uint64_t handle, int32_t x, int32_t y, uint32_t
     if (h == NULL) return 0;
     host_pointer_motion(h, (double)x, (double)y);
     if (button != 0) host_pointer_button(h, button, pressed != 0);
+    return 1;
+}
+
+/* Composite the scene into an offscreen RGBA framebuffer and copy it to `out`
+ * (top-down rows, 4 bytes per pixel, h->width * h->height pixels). Works in
+ * headless mode through gl_init_headless; returns 0 when GL is unavailable or
+ * the buffer is too small. */
+int32_t wmwl_test_capture(uint64_t handle, uint8_t *out, size_t len) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || out == NULL) return 0;
+    if (h->width <= 0 || h->height <= 0) return 0;
+    size_t stride = (size_t)h->width * 4u;
+    size_t need = stride * (size_t)h->height;
+    if (len < need) return 0;
+    if (!h->gl_ready && !gl_init_headless(h)) return 0;
+
+    GLuint tex = 0, fbo = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, h->width, h->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &tex);
+        return 0;
+    }
+
+    render_scene(h);
+
+    uint8_t *tmp = malloc(need);
+    if (tmp == NULL) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &tex);
+        return 0;
+    }
+    glReadPixels(0, 0, h->width, h->height, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+    /* GL rows are bottom-up; hand the caller a top-down image. */
+    for (int32_t row = 0; row < h->height; row++) {
+        memcpy(out + (size_t)row * stride,
+               tmp + (size_t)(h->height - 1 - row) * stride, stride);
+    }
+    free(tmp);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
     return 1;
 }
 

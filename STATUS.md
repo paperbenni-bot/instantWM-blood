@@ -84,6 +84,14 @@ Tests: 259 pass on the VM engine; 285 pass natively (under Xvfb).
 - Newly mapped clients can take 2-5 s before they are redrawn into the layout.
 - Overview renders xterm windows as ~1px dots (card size derived from a bad client size) while other clients get real thumbnails.
 
+## Known issues (nested backend, found 2026-12-23)
+
+- IPC status hardcodes `backend: "x11"` even in a nested session.
+- Bar windows ignore Map/Unmap: a hidden or fullscreen bar is still composited.
+- Bar geometry is fixed at creation; host-window resizes leave it stale.
+- Concurrent `blood` builds in one store can transiently fail on a missing
+  `dbus-arch-deps.h` include; a retry succeeds.
+
 ## Known environment notes
 
 - Use `BLOOD_CC=clang-19`. The 0.0.19 dev std archive has a TLS mismatch that
