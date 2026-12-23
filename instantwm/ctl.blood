@@ -1,0 +1,900 @@
+namespace instantwm
+
+// `instantwmctl` client logic: CLI parsing into IpcCommand, one JSON request
+// over the control socket and terminal formatting of the response.
+// Ported from Rust src/bin/instantwmctl.rs and src/bin/ctl/{commands,format}.rs.
+
+pub const CTL_USAGE: str = "usage: instantwmctl [--persist] [--json] [--ignore-version-mismatches] <command>\n"
+
+pub struct CtlCli {
+    pub persist: bool = false,
+    pub ignore_version: bool = false,
+    pub json: bool = false,
+    pub command: Option<IpcCommand> = .None,
+    /// Commands the client answers alone (no compositor round trip).
+    pub local: Option<str> = .None,
+}
+
+fn ctl_arg(args: Vec<str>, i: u64) -> str { args.get_cloned(i) ?? "" }
+
+fn ctl_need(args: Vec<str>, i: u64, what: str) -> Result<str, str> {
+    match args.get_cloned(i) {
+        .Some(a) => Result.Ok(a),
+        .None => Result.Err("missing ${what}"),
+    }
+}
+
+fn ctl_parse_u32(text: str) -> Result<u32, str> {
+    let n = try { std.num.parse_u64(text)? } catch { _ => return Result.Err("invalid number '${text}'") }
+    if n > 4294967295u64 { return Result.Err("number out of range '${text}'") }
+    Result.Ok(n.to_u32())
+}
+
+fn ctl_parse_i32(text: str) -> Result<i32, str> {
+    let n = try { std.num.parse_i64(text)? } catch { _ => return Result.Err("invalid number '${text}'") }
+    if n < -2147483648i64 || n > 2147483647i64 { return Result.Err("number out of range '${text}'") }
+    Result.Ok(n.to_i32())
+}
+
+fn ctl_parse_f64(text: str) -> Result<f64, str> {
+    let n = try { std.num.parse_f64(text)? } catch { _ => return Result.Err("invalid number '${text}'") }
+    Result.Ok(n)
+}
+
+fn ctl_parse_bool(text: str) -> Result<bool, str> {
+    match text {
+        "true" | "on" | "yes" | "1" => Result.Ok(true),
+        "false" | "off" | "no" | "0" => Result.Ok(false),
+        _ => Result.Err("invalid on/off value '${text}'"),
+    }
+}
+
+fn ctl_parse_window_id(args: Vec<str>, i: u64) -> Result<Option<u32>, str> {
+    match args.get_cloned(i) {
+        .Some(text) => match ctl_parse_u32(text) {
+            .Ok(id) => Result.Ok(Option<u32>.Some(id)),
+            .Err(e) => Result.Err(e),
+        },
+        .None => Result.Ok(Option<u32>.None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI parsing (src/bin/ctl/commands.rs)
+// ---------------------------------------------------------------------------
+
+/// Parse argv (including the program name) into the client request.
+pub fn ctl_parse(args: Vec<str>) -> Result<CtlCli, str> {
+    let cli = CtlCli {}
+    if args.is_empty() { return Result.Err(CTL_USAGE.clone()) }
+    let i: u64 = 1
+    // global flags before the subcommand
+    while i < args.len() {
+        let a = ctl_arg(args.clone(), i)
+        if a == "--persist" { cli.persist = true }
+        else if a == "--ignore-version-mismatches" { cli.ignore_version = true }
+        else if a == "--json" || a == "-j" { cli.json = true }
+        else { break }
+        i += 1
+    }
+    if i >= args.len() { return Result.Err(CTL_USAGE.clone()) }
+    let cmd = ctl_arg(args.clone(), i)
+    let rest = args.slice(i + 1, args.len())
+
+    match cmd {
+        "action" => {
+            if ctl_arg(rest.clone(), 0) == "--list" || ctl_arg(rest.clone(), 0) == "-l" {
+                cli.local = .Some("action-list".clone())
+                return Result.Ok(cli)
+            }
+            let name = ctl_need(rest.clone(), 0, "action name")?
+            cli.command = .Some(IpcCommand.RunAction { name, args: rest.slice(1, rest.len()) })
+        }
+        "status" => cli.command = .Some(IpcCommand.Status),
+        "reload" => cli.command = .Some(IpcCommand.Reload),
+        "monitor" => {
+            let sub = ctl_need(rest.clone(), 0, "monitor command")?
+            let command = match sub {
+                "list" => IpcCommand.Monitor(.List),
+                "next" => IpcCommand.Monitor(.Next { count: ctl_count(rest.clone(), 1)? }),
+                "prev" => IpcCommand.Monitor(.Prev { count: ctl_count(rest.clone(), 1)? }),
+                "modes" => IpcCommand.Monitor(.Modes { identifier: ctl_need(rest.clone(), 1, "monitor identifier")? }),
+                "switch" => IpcCommand.Monitor(.Switch { monitor: ctl_need(rest.clone(), 1, "monitor")? }),
+                "set" => {
+                    let identifier = ctl_need(rest.clone(), 1, "monitor identifier")?
+                    let config = MonitorConfig {}
+                    let j: u64 = 2
+                    while j < rest.len() {
+                        match ctl_monitor_field(rest.get_cloned(j) ?? "") {
+                            .Ok(field) => config = field.apply(mut config),
+                            .Err(e) => return Result.Err(e),
+                        }
+                        j += 1
+                    }
+                    IpcCommand.Monitor(.Set { identifier, config })
+                }
+                _ => return Result.Err("unknown monitor command '${sub}'"),
+            }
+            cli.command = .Some(command)
+        }
+        "window" => {
+            let sub = ctl_need(rest.clone(), 0, "window command")?
+            let command = match sub {
+                "list" => IpcCommand.Window(.List { window_id: ctl_parse_window_id(rest.clone(), 1)? }),
+                "info" => IpcCommand.Window(.Info { window_id: ctl_parse_window_id(rest.clone(), 1)? }),
+                "focus" => IpcCommand.Window(.Focus { window_id: ctl_parse_window_id(rest.clone(), 1)? }),
+                "close" => IpcCommand.Window(.Close { window_id: ctl_parse_window_id(rest.clone(), 1)? }),
+                "resize" => {
+                    let window_id = ctl_parse_window_id(rest.clone(), 1)?
+                    IpcCommand.Window(.Resize {
+                        window_id,
+                        monitor: Option<str>.None,
+                        x: ctl_parse_i32(ctl_need(rest.clone(), 2, "x")?)?,
+                        y: ctl_parse_i32(ctl_need(rest.clone(), 3, "y")?)?,
+                        width: ctl_parse_i32(ctl_need(rest.clone(), 4, "width")?)?,
+                        height: ctl_parse_i32(ctl_need(rest.clone(), 5, "height")?)?,
+                    })
+                }
+                _ => return Result.Err("unknown window command '${sub}'"),
+            }
+            cli.command = .Some(command)
+        }
+        "tag" => {
+            let sub = ctl_arg(rest.clone(), 0)
+            let command = match sub {
+                "view" => {
+                    let n = ctl_parse_u32(ctl_need(rest.clone(), 1, "tag number")?)?
+                    IpcCommand.RunAction { name: "view_tag".clone(), args: [std.text.show(n)] }
+                }
+                "list" => IpcCommand.Tag(.List),
+                "name" => IpcCommand.Tag(.Name { name: ctl_need(rest.clone(), 1, "tag name")? }),
+                "reset" => IpcCommand.Tag(.Reset),
+                _ => return Result.Err("unknown tag command '${sub}'"),
+            }
+            cli.command = .Some(command)
+        }
+        "spawn" => {
+            if rest.is_empty() { return Result.Err("missing command") }
+            cli.command = .Some(IpcCommand.RunAction { name: "spawn".clone(), args: rest })
+        }
+        "warp-focus" => cli.command = .Some(IpcCommand.RunAction { name: "warp_focus".clone(), args: [] }),
+        "send-mon" => cli.command = .Some(IpcCommand.RunAction {
+            name: "send_mon".clone(),
+            args: [ctl_direction(ctl_arg(rest.clone(), 0))?],
+        }),
+        "follow-mon" => cli.command = .Some(IpcCommand.RunAction {
+            name: "follow_mon".clone(),
+            args: [ctl_direction(ctl_arg(rest.clone(), 0))?],
+        }),
+        "layout" => {
+            let sub = ctl_arg(rest.clone(), 0)
+            let command = match sub {
+                "menu" => IpcCommand.RunAction { name: "layout_menu".clone(), args: [] },
+                "reset" => IpcCommand.RunAction { name: "reset_layout".clone(), args: [] },
+                "list" => IpcCommand.LayoutList,
+                "status" => IpcCommand.LayoutStatus,
+                "set" => IpcCommand.RunAction { name: "set_layout".clone(), args: [ctl_need(rest.clone(), 1, "layout")?] },
+                "next" => IpcCommand.RunAction { name: "cycle_layout_next".clone(), args: [] },
+                "prev" => IpcCommand.RunAction { name: "cycle_layout_prev".clone(), args: [] },
+                _ => return Result.Err("unknown layout command '${sub}'"),
+            }
+            cli.command = .Some(command)
+        }
+        "theme" => {
+            if ctl_arg(rest.clone(), 0) == "-l" || ctl_arg(rest.clone(), 0) == "--list" {
+                cli.command = .Some(IpcCommand.ListThemes)
+            } else if rest.is_empty() {
+                cli.command = .Some(IpcCommand.GetTheme)
+            } else {
+                cli.command = .Some(IpcCommand.SetTheme(ctl_arg(rest.clone(), 0)))
+            }
+        }
+        "border" => {
+            let width = ctl_arg(rest.clone(), 0)
+            let parsed = if width.is_empty() { Option<u32>.None } else { Option<u32>.Some(ctl_parse_u32(width)?) }
+            let args: Vec<str> = []
+            match parsed {
+                .Some(w) => args.push(std.text.show(w)),
+                .None => {}
+            }
+            cli.command = .Some(IpcCommand.RunAction { name: "set_border".clone(), args })
+        }
+        "pending-tmp-rule" => {
+            let sub = ctl_arg(rest.clone(), 0)
+            let command = match sub {
+                "list" => IpcCommand.PendingTmpRule(.List),
+                "cancel" => IpcCommand.PendingTmpRule(.Cancel {
+                    id: try { std.num.parse_u64(ctl_need(rest.clone(), 1, "rule id")?)? } catch { _ => return Result.Err("invalid rule id") },
+                }),
+                _ => return Result.Err("pending-tmp-rule add is not ported yet; use list or cancel"),
+            }
+            cli.command = .Some(command)
+        }
+        "keyboard" => {
+            let sub = ctl_arg(rest.clone(), 0)
+            let command = match sub {
+                "available" => {
+                    cli.local = .Some("keyboard-available".clone())
+                    return Result.Ok(cli)
+                }
+                "list" => IpcCommand.Keyboard(.List),
+                "status" => IpcCommand.Keyboard(.Status),
+                "next" => IpcCommand.Keyboard(.Next),
+                "prev" => IpcCommand.Keyboard(.Prev),
+                "set" => IpcCommand.Keyboard(.Set { layouts: rest.slice(1, rest.len()) }),
+                "add" => IpcCommand.Keyboard(.Add { layout: ctl_need(rest.clone(), 1, "layout")? }),
+                "remove" => IpcCommand.Keyboard(.Remove { layout: ctl_need(rest.clone(), 1, "layout")? }),
+                "swap-escape" => IpcCommand.Keyboard(.SwapEscape {
+                    enabled: ctl_parse_bool(ctl_need(rest.clone(), 1, "on/off")?)?,
+                }),
+                _ => return Result.Err("unknown keyboard command '${sub}'"),
+            }
+            cli.command = .Some(command)
+        }
+        "scratchpad" => {
+            let sub = ctl_arg(rest.clone(), 0)
+            let command = match sub {
+                "status" => IpcCommand.Scratchpad(.Status { name: Option<str>.None }),
+                "show" => IpcCommand.Scratchpad(.Show { name: ctl_need(rest.clone(), 1, "scratchpad")?, all: false }),
+                "hide" => IpcCommand.Scratchpad(.Hide { name: ctl_need(rest.clone(), 1, "scratchpad")?, all: false }),
+                "toggle" => IpcCommand.Scratchpad(.Toggle { name: ctl_need(rest.clone(), 1, "scratchpad")? }),
+                "resize" => IpcCommand.Scratchpad(.Resize {
+                    name: ctl_need(rest.clone(), 1, "scratchpad")?,
+                    width: ctl_parse_u32(ctl_need(rest.clone(), 2, "width")?)?,
+                    height: ctl_parse_u32(ctl_need(rest.clone(), 3, "height")?)?,
+                }),
+                "restore" => IpcCommand.Scratchpad(.Restore {
+                    name: Option<str>.None,
+                    window_id: ctl_parse_window_id(rest.clone(), 1)?,
+                }),
+                _ => return Result.Err("unknown scratchpad command '${sub}'"),
+            }
+            cli.command = .Some(command)
+        }
+        "mouse" | "input" => {
+            let sub = ctl_arg(rest.clone(), 0)
+            let command = match sub {
+                "list" => IpcCommand.Input(.List { identifier: Option<str>.None }),
+                "devices" => IpcCommand.Input(.Devices),
+                _ => return Result.Err("unknown input command '${sub}'"),
+            }
+            cli.command = .Some(command)
+        }
+        "mode" => {
+            let sub = ctl_arg(rest.clone(), 0)
+            let command = match sub {
+                "list" => IpcCommand.ListModes,
+                "set" => IpcCommand.RunAction { name: "set_mode".clone(), args: [ctl_need(rest.clone(), 1, "mode")?] },
+                "toggle" => IpcCommand.RunAction { name: "mode_toggle".clone(), args: [ctl_need(rest.clone(), 1, "mode")?] },
+                _ => return Result.Err("unknown mode command '${sub}'"),
+            }
+            cli.command = .Some(command)
+        }
+        "update-status" => cli.command = .Some(IpcCommand.UpdateStatus(ctl_need(rest.clone(), 0, "status text")?)),
+        "wallpaper" => cli.command = .Some(IpcCommand.Wallpaper(ctl_need(rest.clone(), 0, "wallpaper path")?)),
+        "config" => {
+            let sub = ctl_arg(rest.clone(), 0)
+            let command = match sub {
+                "default" => {
+                    cli.local = .Some("config-default".clone())
+                    return Result.Ok(cli)
+                }
+                "get" => IpcCommand.Config(.Get { key: ctl_need(rest.clone(), 1, "key")? }),
+                "set" => IpcCommand.Config(.Set {
+                    key: ctl_need(rest.clone(), 1, "key")?,
+                    value: ctl_need(rest.clone(), 2, "value")?,
+                }),
+                "set-many" => IpcCommand.Config(.SetMany { assignments: rest.slice(1, rest.len()) }),
+                "unset" => IpcCommand.Config(.Unset { key: ctl_need(rest.clone(), 1, "key")? }),
+                "toggle" => IpcCommand.Config(.Toggle { key: ctl_need(rest.clone(), 1, "key")? }),
+                "list" => IpcCommand.Config(.List { prefix: Option<str>.None }),
+                _ => return Result.Err("unknown config command '${sub}'"),
+            }
+            cli.command = .Some(command)
+        }
+        "test" => {
+            let sub = ctl_arg(rest.clone(), 0)
+            let command = match sub {
+                "focus-window" => IpcCommand.Test(.FocusWindow { window_id: ctl_parse_u32(ctl_need(rest.clone(), 1, "window id")?)? }),
+                "tag-window" => IpcCommand.Test(.TagWindow {
+                    window_id: ctl_parse_u32(ctl_need(rest.clone(), 1, "window id")?)?,
+                    tag: ctl_parse_u32(ctl_need(rest.clone(), 2, "tag")?)?,
+                }),
+                "set-window-floating" => IpcCommand.Test(.SetWindowFloating {
+                    window_id: ctl_parse_u32(ctl_need(rest.clone(), 1, "window id")?)?,
+                    floating: ctl_parse_bool(ctl_need(rest.clone(), 2, "on/off")?)?,
+                }),
+                _ => return Result.Err("unknown test command '${sub}'"),
+            }
+            cli.command = .Some(command)
+        }
+        "keybinds" => cli.command = .Some(IpcCommand.ListKeybinds),
+        "quit" => cli.command = .Some(IpcCommand.RunAction { name: "quit".clone(), args: [] }),
+        "help" | "-h" | "--help" => cli.local = .Some("help".clone()),
+        _ => return Result.Err("unknown command '${cmd}'"),
+    }
+    Result.Ok(cli)
+}
+
+fn ctl_count(args: Vec<str>, i: u64) -> Result<u32, str> {
+    let text = ctl_arg(args, i)
+    if text.is_empty() { return Result.Ok(1u32) }
+    ctl_parse_u32(text)
+}
+
+fn ctl_direction(text: str) -> Result<str, str> {
+    if text.is_empty() { return Result.Ok("next".clone()) }
+    match MonitorDirection.parse(text.clone()) {
+        .Some(d) => match d {
+            .Next => Result.Ok("next".clone()),
+            .Previous => Result.Ok("prev".clone()),
+        },
+        .None => Result.Err("invalid direction '${text}' (next or prev)"),
+    }
+}
+
+// -- monitor set field parsing ----------------------------------------------
+
+enum MonitorField {
+    Resolution(str),
+    RefreshRate(f64),
+    Position(str),
+    Scale(f64),
+    Transform(str),
+    Enable(bool),
+    Vrr(str),
+    Mirror(str),
+    MirrorFit(str),
+    TagSlots(u32),
+}
+
+pub fn MonitorField.apply(field: MonitorField, mut config: MonitorConfig) -> MonitorConfig {
+    match field {
+        .Resolution(v) => config.resolution = Option<str>.Some(v.clone()),
+        .RefreshRate(v) => config.refresh_rate = Option<f64>.Some(v),
+        .Position(v) => config.position = Option<str>.Some(v.clone()),
+        .Scale(v) => config.scale = Option<f64>.Some(v),
+        .Transform(v) => config.transform = Option<str>.Some(v.clone()),
+        .Enable(v) => config.enable = Option<bool>.Some(v),
+        .Vrr(v) => config.vrr = Option<str>.Some(v.clone()),
+        .Mirror(v) => config.mirror = Option<str>.Some(v.clone()),
+        .MirrorFit(v) => config.mirror_fit = Option<str>.Some(v.clone()),
+        .TagSlots(v) => config.tag_slots = Option<u32>.Some(v),
+    }
+    config.clone()
+}
+
+fn ctl_monitor_field(text: str) -> Result<MonitorField, str> {
+    let eq = try { text.find("=")? } catch { _ => return Result.Err("expected key=value, got '${text}'") }
+    let key = text[0..eq].clone()
+    let value = text[eq + 1..text.len()].clone()
+    match key {
+        "resolution" => Result.Ok(MonitorField.Resolution(value)),
+        "refresh_rate" | "refresh-rate" => Result.Ok(MonitorField.RefreshRate(ctl_parse_f64(value)?)),
+        "position" => Result.Ok(MonitorField.Position(value)),
+        "scale" => Result.Ok(MonitorField.Scale(ctl_parse_f64(value)?)),
+        "transform" => Result.Ok(MonitorField.Transform(value)),
+        "enable" => Result.Ok(MonitorField.Enable(ctl_parse_bool(value)?)),
+        "vrr" => Result.Ok(MonitorField.Vrr(value)),
+        "mirror" => Result.Ok(MonitorField.Mirror(value)),
+        "mirror_fit" | "mirror-fit" => Result.Ok(MonitorField.MirrorFit(value)),
+        "tag_slots" | "tag-slots" => Result.Ok(MonitorField.TagSlots(ctl_parse_u32(value)?)),
+        _ => Result.Err("unknown monitor field '${key}'"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transport
+// ---------------------------------------------------------------------------
+
+/// Send one request over the control socket and read the whole response.
+/// The protocol is one request per connection, so the server closes after
+/// answering and the read loop ends at EOF.
+pub fn ctl_request(socket: str, move req: IpcRequest) -> Result<Response, str>
+needs { std.sys.Unix, std.sys.Net } {
+    let fd = try { std.sys.Unix.connect(socket)? } catch {
+        std.sys.IoError { .. } => return Result.Err("cannot connect to the instantWM socket"),
+    }
+    let line = "${encode_request(move req)}\n"
+    let bytes: [u8] = line
+    let sent = try { std.sys.Net.send(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !sent {
+        let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+        return Result.Err("cannot send the request")
+    }
+    let buf = std.bytes.Bytes.new()
+    let done = false
+    let rounds: u64 = 0
+    while !done {
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 65536u64)? } catch {
+            std.sys.IoError { .. } => {
+                let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+                return Result.Err("cannot read the response")
+            }
+        }
+        rounds += 1
+        if n == 0 || buf.len() >= MAX_REQUEST_BYTES || rounds > 4096 { done = true }
+    }
+    let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+    let text = try { buf.to_str()? } catch { std.Malformed { .. } => return Result.Err("response is not UTF-8") }
+    decode_response(text)
+}
+
+// ---------------------------------------------------------------------------
+// Terminal formatting (src/bin/ctl/format.rs)
+// ---------------------------------------------------------------------------
+
+fn ctl_pad_right(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+fn ctl_pad_left(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out = " ${out}" }
+    out
+}
+
+fn ctl_color(enabled: bool, code: str, text: str) -> str {
+    if enabled { "\x1b[${code}m${text}\x1b[0m" } else { text.clone() }
+}
+
+fn ctl_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        n += 1
+    }
+    n
+}
+
+fn ctl_truncate_chars(s: str, max: u64) -> str {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < s.len() && seen < max {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        seen += 1
+    }
+    s[0..at].clone()
+}
+
+/// Truncate to `max_chars` characters with a trailing ellipsis, UTF-8 safe.
+pub fn truncate_with_ellipsis(value: str, max_chars: u64) -> str {
+    if ctl_char_count(value.clone()) <= max_chars { return value.clone() }
+    if max_chars <= 3 { return ctl_truncate_chars(value, max_chars) }
+    "${ctl_truncate_chars(value, max_chars - 3)}..."
+}
+
+pub fn format_window_protocol(protocol: WindowProtocol) -> str {
+    match protocol {
+        .Unknown => "unknown",
+        .X11 => "x11",
+        .Wayland => "wayland",
+        .XWayland => "xwayland",
+    }
+}
+
+pub fn format_window_state(state: WindowState) -> str {
+    let parts: Vec<str> = []
+    if state.presentation == "real-fullscreen" { parts.push("Fullscreen".clone()) }
+    else if state.presentation == "fake-active" { parts.push("FakeFullscreen".clone()) }
+    else if state.presentation == "fake-armed" { parts.push("FakeArmed".clone()) }
+    else if state.presentation == "maximized" { parts.push("Maximized".clone()) }
+    else if state.placement == "floating" { parts.push("Floating".clone()) }
+    else { parts.push("Tiling".clone()) }
+    if state.sticky { parts.push("sticky".clone()) }
+    if state.hidden { parts.push("hidden".clone()) }
+    if state.urgent { parts.push("urgent".clone()) }
+    if state.locked { parts.push("locked".clone()) }
+    if state.fixed_size { parts.push("fixed".clone()) }
+    std.text.join(parts, ", ")
+}
+
+/// Tag numbers of a bitmask, comma separated ("-" when empty).
+pub fn format_tag_mask(mask: u32) -> str {
+    let parts: Vec<str> = []
+    let n: u32 = 1
+    while n <= 21 {
+        if mask & tag_raw(tag_single(n)) != 0 { parts.push(std.text.show(n)) }
+        n += 1
+    }
+    if parts.is_empty() { "-".clone() } else { std.text.join(parts, ",") }
+}
+
+pub fn format_window_list(windows: Vec<WindowInfo>) -> str {
+    if windows.is_empty() { return "No windows\n".clone() }
+    let out = " ${ctl_pad_right("ID".clone(), 8)} ${ctl_pad_right("TITLE".clone(), 50)} ${ctl_pad_right("PROTOCOL".clone(), 10)} ${ctl_pad_right("MONITOR".clone(), 8)} ${ctl_pad_right("TAGS".clone(), 15)} STATE\n"
+    out.push(" ${ctl_pad_right("------".clone(), 8)} ${ctl_pad_right("--------------------------------------------------".clone(), 50)} ${ctl_pad_right("----------".clone(), 10)} ${ctl_pad_right("--------".clone(), 8)} ${ctl_pad_right("---------------".clone(), 15)} --------------------\n")
+    for w in windows.view_of() {
+        let marker = if w.is_focused { "*" } else { " " }
+        let title = truncate_with_ellipsis(w.title.clone(), 50)
+        out.push("${marker}${ctl_pad_right(std.text.show(w.id), 8)} ${ctl_pad_right(title, 50)} ${ctl_pad_right(format_window_protocol(w.protocol.clone()), 10)} ${ctl_pad_right(std.text.show(w.monitor_position), 8)} ${ctl_pad_right(format_tag_mask(w.tags), 15)} ${format_window_state(w.state.clone())}\n")
+    }
+    out
+}
+
+pub fn format_window_info(window: WindowInfo) -> str {
+    let out = "id: ${window.id}\n"
+    out.push("title: ${window.title}\n")
+    out.push("protocol: ${format_window_protocol(window.protocol)}\n")
+    out.push("monitor: ${window.monitor_position}\n")
+    out.push("focused: ${window.is_focused}\n")
+    out.push("tags: ${format_tag_mask(window.tags)}\n")
+    out.push("geometry: ${window.geometry.w}x${window.geometry.h}+${window.geometry.x}+${window.geometry.y}\n")
+    out.push("border_width: ${window.border_width}\n")
+    out.push("state: ${format_window_state(window.state)}\n")
+    match window.size_hints {
+        .Some(h) => out.push("size_hints: min=${h.min_width ?? 0}x${h.min_height ?? 0} max=${h.max_width ?? 0}x${h.max_height ?? 0} base=${h.base_width ?? 0}x${h.base_height ?? 0} inc=${h.width_increment ?? 0}x${h.height_increment ?? 0}\n"),
+        .None => {}
+    }
+    match window.scratchpad {
+        .Some(sp) => out.push("scratchpad: ${sp.name} (${if sp.visible { "visible" } else { "hidden" }})\n"),
+        .None => {}
+    }
+    out
+}
+
+pub fn format_monitor_list(monitors: Vec<MonitorInfo>) -> str {
+    let out = ""
+    for m in monitors.view_of() {
+        let marker = if m.is_selected { "*" } else { " " }
+        let vrr_mode = match m.vrr_mode {
+            .Some(mode) => mode.clone(),
+            .None => "-".clone(),
+        }
+        let vrr_enabled = if m.vrr_enabled { "on" } else { "off" }
+        let mirrors = if m.mirrors.is_empty() { "".clone() } else { " mirror[${std.text.join(m.mirrors.clone(), ",")}]" }
+        let pending_list: Vec<str> = []
+        for name in m.requested_mirrors.view_of() {
+            if !m.mirrors.contains(name.clone()) { pending_list.push(name.clone()) }
+        }
+        let pending = if pending_list.is_empty() { "".clone() } else { " requested-mirror[${std.text.join(pending_list, ",")}]" }
+        out.push("${marker}${m.position} ${m.name}: ${m.width}x${m.height}+${m.x}+${m.y} vrr[support=${std.text.show(m.vrr_support)}, mode=${vrr_mode}, enabled=${vrr_enabled}]${mirrors}${pending}\n")
+    }
+    out
+}
+
+pub fn format_monitor_modes(displays: Vec<DisplayModes>) -> str {
+    let out = ""
+    for display in displays.view_of() {
+        out.push("${display.name}:\n")
+        for mode in display.modes.view_of() {
+            let rate = mode.refresh_millihertz.to_f64() / 1000.0
+            out.push("  ${mode.width}x${mode.height} @ ${std.text.show(rate)}Hz\n")
+        }
+    }
+    out
+}
+
+pub fn format_mode_list(modes: Vec<ModeInfo>) -> str {
+    let out = ""
+    for m in modes.view_of() {
+        let marker = if m.is_active { "*" } else { " " }
+        let desc = m.description.clone() ?? "no description".clone()
+        out.push("${marker} ${m.name} - ${desc}\n")
+    }
+    out
+}
+
+pub fn format_layout_list(layouts: Vec<LayoutInfo>) -> str {
+    let out = ""
+    for layout in layouts.view_of() {
+        let marker = if layout.is_active { "*" } else { " " }
+        out.push("${marker} ${layout.name} (${layout.symbol}) - ${layout.label}\n")
+    }
+    out
+}
+
+pub fn format_layout_status(status: LayoutStatusInfo) -> str {
+    let out = "layout: ${status.layout.name} (${status.layout.symbol})\n"
+    out.push("presentation: ${status.presentation}\n")
+    out.push("monitor: ${status.monitor_id}\n")
+    out
+}
+
+pub fn format_status_text(status: WmStatusInfo) -> str {
+    let out = "instantWM ${status.version} (${status.backend})\n"
+    out.push("Protocol: ${status.protocol_version}\n")
+    out.push("Commit: ${status.build_commit}\n")
+    out.push("Running: ${status.running}\n")
+    out.push("Monitors: ${status.monitors}\n")
+    out.push("Windows: ${status.windows}\n")
+    out.push("Tags: ${status.tags}\n")
+    if status.config_errors.is_empty() {
+        out.push("Config: OK\n")
+    } else {
+        out.push("Config: failed\n")
+        for error in status.config_errors.view_of() {
+            let i: u64 = 0
+            for line in error.lines().view_of() {
+                if i == 0 {
+                    out.push("  - ${line}\n")
+                } else {
+                    out.push("    ${line}\n")
+                }
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+pub fn format_tag_list(tags: Vec<TagInfo>) -> str {
+    let out = ""
+    for t in tags.view_of() {
+        let line = "${t.index}: ${t.label}"
+        let name = t.name.clone() ?? "(unnamed)".clone()
+        if t.label != name { line.push(" (name: ${name})") }
+        match t.icon {
+            .Some(icon) => if t.label != icon.clone() { line.push(" (icon: ${icon})") },
+            .None => {}
+        }
+        let flags: Vec<str> = []
+        if t.selected { flags.push("selected".clone()) }
+        if t.occupied { flags.push("occupied".clone()) }
+        if !flags.is_empty() { line.push(" [${std.text.join(flags, ", ")}]") }
+        out.push("${line}\n")
+    }
+    out
+}
+
+pub fn format_keyboard_layout_list(layouts: Vec<KeyboardLayoutInfo>) -> str {
+    let out = ""
+    for l in layouts.view_of() {
+        let marker = if l.is_active { "*" } else { " " }
+        match l.variant {
+            .Some(variant) => if variant.is_empty() {
+                out.push("${marker}${l.name}\n")
+            } else {
+                out.push("${marker} ${l.name} (${variant})\n")
+            },
+            .None => out.push("${marker}${l.name}\n"),
+        }
+    }
+    out
+}
+
+fn ctl_binding_text(k: KeybindInfo) -> str {
+    if k.modifiers.is_empty() { k.key.clone() } else { "${k.modifiers} + ${k.key}" }
+}
+
+pub fn format_keybind_list_text(keybinds: Vec<KeybindInfo>) -> str {
+    if keybinds.is_empty() { return "No keybindings configured\n".clone() }
+    let bind_width = "BINDING".len()
+    let action_width = "ACTION".len()
+    let mode_width = "MODE".len()
+    for k in keybinds.view_of() {
+        let bw = ctl_binding_text(k.clone()).len()
+        let aw = k.action.len()
+        let mw = (k.mode.clone() ?? "global".clone()).len()
+        if bw > bind_width { bind_width = bw }
+        if aw > action_width { action_width = aw }
+        if mw > mode_width { mode_width = mw }
+    }
+    let out = "${ctl_pad_right("BINDING".clone(), bind_width)} | ${ctl_pad_right("ACTION".clone(), action_width)} | ${ctl_pad_right("MODE".clone(), mode_width)} | ORIGIN\n"
+    out.push("${ctl_dashes(bind_width)}-|-${ctl_dashes(action_width)}-|-${ctl_dashes(mode_width)}-|------\n")
+    for k in keybinds.view_of() {
+        let mode = k.mode.clone() ?? "global".clone()
+        let origin = if k.origin == "CompiledDefault" { "default" } else { "config" }
+        out.push("${ctl_pad_right(ctl_binding_text(k.clone()), bind_width)} | ${ctl_pad_right(k.action.clone(), action_width)} | ${ctl_pad_right(mode, mode_width)} | ${origin}\n")
+    }
+    out
+}
+
+fn ctl_dashes(width: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < width { out.push("-"); i += 1 }
+    out
+}
+
+pub fn format_config_list(entries: Vec<ConfigEntry>) -> str {
+    let width: u64 = 0
+    for e in entries.view_of() { if e.key.len() > width { width = e.key.len() } }
+    let out = ""
+    for e in entries.view_of() { out.push("${ctl_pad_left(e.key.clone(), width)} = ${e.value}\n") }
+    out
+}
+
+fn option_i32_text(value: Option<i32>) -> str {
+    match value { .Some(v) => std.text.show(v), .None => "-".clone() }
+}
+
+fn scratchpad_geometry(sp: ScratchpadInfo) -> str {
+    match sp.width {
+        .Some(w) => match sp.height {
+            .Some(h) => match sp.x {
+                .Some(x) => match sp.y {
+                    .Some(y) => "${w}x${h}+${x}+${y}",
+                    .None => "-".clone(),
+                },
+                .None => "-".clone(),
+            },
+            .None => "-".clone(),
+        },
+        .None => "-".clone(),
+    }
+}
+
+fn scratchpad_flags(mode: str) -> str {
+    if mode == "maximized" { "maximized".clone() }
+    else if mode == "floating" { "floating".clone() }
+    else if mode == "real-fullscreen" { "fullscreen".clone() }
+    else if mode == "fake-active" { "fake fullscreen".clone() }
+    else if mode == "fake-armed" { "fake armed".clone() }
+    else { "tiled".clone() }
+}
+
+pub fn format_scratchpad_list(scratchpads: Vec<ScratchpadInfo>) -> str {
+    if scratchpads.is_empty() {
+        return "No scratchpads\nUse 'instantwmctl scratchpad create <name>' to create one\n".clone()
+    }
+    let out = "${ctl_pad_right("NAME".clone(), 12)} ${ctl_pad_right("STATUS".clone(), 8)} ${ctl_pad_right("ID".clone(), 8)} ${ctl_pad_right("MONITOR".clone(), 8)} ${ctl_pad_right("GEOMETRY".clone(), 20)} FLAGS\n"
+    for sp in scratchpads.view_of() {
+        let status = if sp.visible { "visible" } else { "hidden" }
+        let id = option_u32_text(sp.window_id)
+        let monitor = option_u64_text(sp.monitor)
+        out.push("${ctl_pad_right(sp.name.clone(), 12)} ${ctl_pad_right(status.clone(), 8)} ${ctl_pad_right(id, 8)} ${ctl_pad_right(monitor, 8)} ${ctl_pad_right(scratchpad_geometry(sp.clone()), 20)} ${scratchpad_flags(sp.mode.clone())}\n")
+    }
+    out
+}
+
+fn option_u32_text(value: Option<u32>) -> str {
+    match value { .Some(v) => std.text.show(v), .None => "-".clone() }
+}
+
+fn option_u64_text(value: Option<u64>) -> str {
+    match value { .Some(v) => std.text.show(v), .None => "-".clone() }
+}
+
+fn ctl_duration_text(ms: u64) -> str {
+    if ms >= 60000 { "${ms / 60000}m${(ms % 60000) / 1000}s" }
+    else if ms >= 1000 { "${ms / 1000}.${(ms % 1000) / 100}s" }
+    else { "${ms}ms" }
+}
+
+pub fn format_pending_tmp_rule_list(rules: Vec<PendingTmpRuleInfo>) -> str {
+    if rules.is_empty() { return "No pending tmp rules\n".clone() }
+    let out = "${ctl_pad_right("ID".clone(), 5)} ${ctl_pad_right("CLASS".clone(), 14)} ${ctl_pad_right("TITLE".clone(), 14)} ${ctl_pad_right("FLOAT".clone(), 7)} ${ctl_pad_right("TAG".clone(), 4)} ${ctl_pad_right("MONITOR".clone(), 10)} ${ctl_pad_right("GEOMETRY".clone(), 16)} ${ctl_pad_right("BORDER".clone(), 6)} REMAINING\n"
+    for r in rules.view_of() {
+        let class = match r.class { .Some(v) => truncate_with_ellipsis(v.clone(), 14), .None => "-".clone() }
+        let title = match r.title { .Some(v) => truncate_with_ellipsis(v.clone(), 14), .None => "-".clone() }
+        let floating = match r.is_floating { .Some(true) => "yes".clone(), .Some(false) => "no".clone(), .None => "-".clone() }
+        let tag = match r.tag { .Some(t) => std.text.show(t), .None => "-".clone() }
+        let monitor = r.on_monitor.clone() ?? "-".clone()
+        let geometry = r.geometry.clone() ?? "-".clone()
+        let border = if r.borderless { "none" } else { "-" }
+        out.push("${ctl_pad_right(std.text.show(r.id), 5)} ${ctl_pad_right(class, 14)} ${ctl_pad_right(title, 14)} ${ctl_pad_right(floating, 7)} ${ctl_pad_right(tag, 4)} ${ctl_pad_right(monitor, 10)} ${ctl_pad_right(geometry, 16)} ${ctl_pad_right(border.clone(), 6)} ${ctl_duration_text(r.ms_remaining)}\n")
+    }
+    out
+}
+
+/// Format one response for the terminal. Err carries the server error so the
+/// caller prints `ERR <msg>` and exits 1.
+pub fn format_response_text(resp: Response, json: bool, color: bool) -> Result<str, str> {
+    if json {
+        match resp {
+            .Ok => return Result.Ok("".clone()),
+            .Err(msg) => return Result.Err(msg.clone()),
+            .Message(msg) => return Result.Ok(msg.clone()),
+            other => {
+                let encoded = std.json.encode(other)
+                let pretty = try { std.json.format_pretty(encoded.clone())? } catch { std.json.Bad { .. } => encoded }
+                return Result.Ok("${pretty}\n")
+            }
+        }
+    }
+    match resp {
+        .Ok => Result.Ok("".clone()),
+        .Err(msg) => Result.Err(msg.clone()),
+        .Message(msg) => Result.Ok(msg.clone()),
+        .WindowList(windows) => Result.Ok(format_window_list(windows)),
+        .WindowInfo(window) => Result.Ok(format_window_info(window)),
+        .MonitorList(monitors) => Result.Ok(format_monitor_list(monitors)),
+        .MonitorModes(displays) => Result.Ok(format_monitor_modes(displays)),
+        .ScratchpadList(scratchpads) => Result.Ok(format_scratchpad_list(scratchpads)),
+        .ModeList(modes) => Result.Ok(format_mode_list(modes)),
+        .LayoutList(layouts) => Result.Ok(format_layout_list(layouts)),
+        .LayoutStatus(status) => Result.Ok(format_layout_status(status)),
+        .Status(status) => Result.Ok(ctl_color(color, "1".clone(), format_status_text(status))),
+        .KeyboardLayoutList(layouts) => Result.Ok(format_keyboard_layout_list(layouts)),
+        .TagList(tags) => Result.Ok(format_tag_list(tags)),
+        .KeybindList(keybinds) => Result.Ok(format_keybind_list_text(keybinds)),
+        .ConfigValue(value) => Result.Ok("${value}\n"),
+        .ConfigList(entries) => Result.Ok(format_config_list(entries)),
+        .Theme(name) => Result.Ok("${name}\n"),
+        .ThemeList(themes) => {
+            let out = ""
+            for theme in themes.view_of() { out.push("${theme}\n") }
+            Result.Ok(out)
+        }
+        .PendingTmpRuleList(rules) => Result.Ok(format_pending_tmp_rule_list(rules)),
+        .PendingTmpRuleAdded { id, timeout_ms } => Result.Ok("pending-tmp-rule added: id=${id} timeout_ms=${timeout_ms}\n"),
+    }
+}
+
+/// Colors follow the common NO_COLOR / CLICOLOR convention.
+pub fn ctl_color_enabled(no_color: Option<str>, clicolor: Option<str>) -> bool {
+    match no_color {
+        .Some(_) => false,
+        .None => match clicolor {
+            .Some(v) => v != "0",
+            .None => true,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+fn ctl_write(text: str) needs { std.sys.Host } {
+    let bytes: [u8] = text
+    let _ = try { std.sys.Stdio.write_out(bytes)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn ctl_write_err(text: str) needs { std.sys.Host } {
+    let _ = std.sys.Stdio.eprintln(text)
+}
+
+/// Binary entry for `instantwmctl` (built with
+/// `blood build instantwm.ctl -o instantwmctl`; the manifest has a single
+/// `entry` field, so a second binary is selected on the command line).
+pub fn ctl() -> u8 needs { std.sys.Host } {
+    ctl_main(std.os.args())
+}
+
+/// The whole `instantwmctl` program body: parse, connect, send, format.
+/// Returns the process exit code (0 ok, 1 server/transport error, 2 usage).
+pub fn ctl_main(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let cli = match ctl_parse(args) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            ctl_write_err("instantwmctl: ${msg}\n")
+            return 2u8
+        }
+    }
+    match cli.local {
+        .Some(name) => {
+            if name == "help" { ctl_write(CTL_USAGE.clone()); return 0u8 }
+            if name == "action-list" { ctl_write(format_action_list()); return 0u8 }
+            if name == "config-default" { ctl_write(config_template()); return 0u8 }
+            if name == "keyboard-available" { ctl_write("available\n".clone()); return 0u8 }
+            return 0u8
+        }
+        .None => {}
+    }
+    let command = match cli.command {
+        .Some(c) => c,
+        .None => {
+            ctl_write_err(CTL_USAGE.clone())
+            return 2u8
+        }
+    }
+    let uid = std.os.current_euid() ?? 0u32
+    let socket = socket_path(uid, std.sys.Env.var("INSTANTWM_SOCKET"))
+    let req = IpcRequest.new(move command, cli.ignore_version)
+    match ctl_request(socket, move req) {
+        .Ok(resp) => {
+            let color = ctl_color_enabled(std.sys.Env.var("NO_COLOR"), std.sys.Env.var("CLICOLOR"))
+            match format_response_text(resp, cli.json, color) {
+                .Ok(text) => {
+                    ctl_write(text)
+                    0u8
+                }
+                .Err(msg) => {
+                    ctl_write_err("ERR ${msg}\n")
+                    1u8
+                }
+            }
+        }
+        .Err(msg) => {
+            ctl_write_err("instantwmctl: ${msg}\n")
+            1u8
+        }
+    }
+}

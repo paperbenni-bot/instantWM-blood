@@ -1,0 +1,185 @@
+namespace instantwm
+
+// Tests for menus.blood: filtering, wrapping selection, confirm/cancel and
+// the three chooser fillers.
+
+fn sample_menu() -> Menu {
+    let items: Vec<MenuItem> = [
+        MenuItem.new("Editor", "edit"),
+        MenuItem { label: "Terminal".clone(), detail: .Some("shell".clone()), action: "term".clone(), enabled: true },
+        MenuItem { label: "Files".clone(), detail: Option<str>.None, action: "files".clone(), enabled: false },
+        MenuItem.new("Firefox", "browse"),
+    ]
+    Menu.open("apps", move items)
+}
+
+test "open selects the first enabled row" {
+    let items: Vec<MenuItem> = [
+        MenuItem.heading("heading"),
+        MenuItem { label: "off".clone(), detail: Option<str>.None, action: "off".clone(), enabled: false },
+        MenuItem.new("on", "on"),
+    ]
+    let m = Menu.open("t", move items)
+    assert m.selected == 2
+    assert Menu.confirm(m) == .Some("on")
+}
+
+test "filter is a case-insensitive substring over label and detail" {
+    let m = sample_menu()
+    Menu.set_filter(mut m, "EDIT")
+    assert Menu.visible_count(m.clone()) == 1
+    assert m.selected == 0
+    assert Menu.confirm(m.clone()) == .Some("edit")
+
+    Menu.set_filter(mut m, "shell")
+    assert Menu.visible_count(m.clone()) == 1
+    assert m.selected == 1
+    assert Menu.confirm(m) == .Some("term")
+
+    Menu.set_filter(mut m, "")
+    assert Menu.visible_count(m.clone()) == 4
+    // filter matching only a disabled row leaves the selection on the first
+    // enabled row of the filtered set (none) - it does not jump to the row
+    Menu.set_filter(mut m, "files")
+    assert Menu.visible_count(m.clone()) == 1
+    assert m.selected == 0
+}
+
+test "selection wraps and skips disabled rows" {
+    let m = sample_menu()
+    assert m.selected == 0
+    Menu.selection_previous(mut m)
+    assert m.selected == 3
+    Menu.selection_next(mut m)
+    assert m.selected == 0
+    Menu.selection_next(mut m)
+    assert m.selected == 1
+    // Files (2) is disabled: next goes to Firefox (3)
+    Menu.selection_next(mut m)
+    assert m.selected == 3
+}
+
+test "confirm returns the action and cancel returns nothing" {
+    let m = sample_menu()
+    Menu.selection_next(mut m)
+    assert Menu.confirm(m.clone()) == .Some("term")
+    assert Menu.cancel(m) == .None
+}
+
+fn menu_model() -> Model {
+    let m = Model.new()
+    let template: Vec<Tag> = [Tag { name: "1", icon: "" }, Tag { name: "2", icon: "" }]
+    m.monitors.push(Monitor.new(1, 0, "DP-1", Rect { x: 0, y: 0, w: 1200, h: 700 }, template))
+    m.selected_mon = 1
+    m.next_mon_id = 2
+    let ids: Vec<u32> = [7, 3, 9, 5]
+    for win in ids.view_of() {
+        let c = Client.new(win.clone())
+        c.title = "Window ${win}"
+        let _ = m.add_client(1, move c)
+    }
+    // most recent first, as focus_commit records it
+    m.focus_history = [5, 9]
+    m.monitors[0].selected = .Some(3)
+    m
+}
+
+test "window switcher puts the current window then MRU first" {
+    let m = menu_model()
+    let candidates = window_switcher_candidates(m.clone())
+    assert candidates == [3, 5, 9, 7]
+    let menu = window_switcher_menu(m.clone(), false)
+    assert menu.items.len() == 4
+    assert menu.items[0].action == "3"
+    assert menu.items[1].action == "5"
+    // reverse starts at the last candidate
+    let rev = window_switcher_menu(m, true)
+    assert rev.selected == 3
+    assert rev.items[3].action == "7"
+}
+
+test "window switcher skips never-focus and hidden scratchpads" {
+    let m = menu_model()
+    m.monitors[0].clients[1].never_focus = true
+    let c = Client.new(20)
+    c.scratchpad = .Some(ScratchpadData {
+        name: "notes".clone(),
+        direction: Option<EdgeDirection>.None,
+        restore: ScratchpadSnapshot {
+            tags: 0,
+            mode: ClientMode.tiled(),
+            is_sticky: false,
+            is_locked: false,
+            snap: SnapPosition.None,
+            geo: Rect { x: 0, y: 0, w: 10, h: 10 },
+            old_geo: Rect { x: 0, y: 0, w: 10, h: 10 },
+            border_width: 1,
+            old_border_width: 1,
+            saved_float: Option<SavedFloatGeo>.None,
+            preferred_size: Option<Size>.None,
+        },
+        restore_focus: Option<u32>.None,
+    })
+    let _ = m.add_client(1, move c)
+    let candidates = window_switcher_candidates(m)
+    assert !candidates.contains(3)
+    assert !candidates.contains(20)
+}
+
+test "per-monitor switcher follows bar order with MRU prefix" {
+    let m = menu_model()
+    let i: u64 = 0
+    while i < m.monitors[0].clients.len() {
+        m.monitors[0].clients[i].tags = tag_raw(tag_single(1))
+        i += 1
+    }
+    let order = bar_client_order(m.clone(), 1)
+    assert order.len() == 4
+    let candidates = window_switcher_candidates_on(m.clone(), 1)
+    assert candidates == [3, 5, 9, 7]
+    let menu = window_switcher_menu_on(m, 1, false)
+    assert menu.items.len() == 4
+    assert menu.items[0].action == "3"
+}
+
+test "layout chooser mirrors the bar menu entries" {
+    let entries = layout_menu_entries()
+    let menu = layout_chooser_menu()
+    assert entries.len() == menu.items.len()
+    assert menu.items[0].action == "tile"
+    assert menu.items[3].action == "floating"
+    assert menu.items[4].action == "reset-tile"
+    assert menu.items[7].action == "maximized"
+}
+
+fn prop_state() -> CoreState {
+    let m = Model.new()
+    let template: Vec<Tag> = [Tag { name: "1", icon: "" }, Tag { name: "2", icon: "" }]
+    m.monitors.push(Monitor.new(1, 0, "DP-1", Rect { x: 0, y: 0, w: 1200, h: 700 }, template))
+    m.selected_mon = 1
+    m.next_mon_id = 2
+    let c = Client.new(42)
+    c.title = "Editor".clone()
+    c.tags = tag_raw(tag_single(1))
+    c.is_sticky = true
+    c.is_locked = true
+    c.border_width = 4
+    m.monitors[0].clients.push(move c)
+    m.monitors[0].selected = .Some(42)
+    CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+}
+
+test "property editor lists the focused window's editable properties" {
+    let s = prop_state()
+    let menu = window_properties_menu(s)
+    assert menu.items[0].label == "Editor"
+    assert !menu.items[0].enabled
+    let values: Vec<str> = []
+    for item in menu.items.view_of() { values.push(item.action.clone()) }
+    assert values.contains("toggle_sticky")
+    assert values.contains("toggle_locked")
+    assert values.contains("config_set window.tags 1")
+    assert values.contains("config_set window.border_width 4")
+    let sticky = menu.items.get_cloned(3) ?? MenuItem.new("", "")
+    assert sticky.label == "Sticky: on"
+}

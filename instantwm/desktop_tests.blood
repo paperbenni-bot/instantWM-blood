@@ -1,0 +1,223 @@
+namespace instantwm
+
+// Tests for desktop.blood: hook diffing, persisted edits, reload and the
+// startup argv helpers.
+
+fn mon_snap(name: str, x: i32) -> MonitorSnap {
+    MonitorSnap.new(name, Rect { x, y: 0, w: 1920, h: 1080 }, 1.0)
+}
+
+fn names_of(values: Vec<str>) -> str { std.text.join(values, ",") }
+
+test "first monitor snapshot is recorded silently" {
+    let tracker = HookTracker.new()
+    let events = HookTracker.tick(mut tracker, [mon_snap("eDP-1", 0)])
+    assert events.is_empty()
+    assert tracker.hooked_monitors.len() == 1
+    // an empty topology records nothing
+    let events2 = HookTracker.tick(mut tracker, [])
+    assert events2.is_empty()
+    assert tracker.hooked_monitors.len() == 1
+}
+
+test "hotplug reports disconnect then connect then monitors_changed" {
+    let tracker = HookTracker.new()
+    let _ = HookTracker.tick(mut tracker, [mon_snap("eDP-1", 0), mon_snap("DP-1", 1920)])
+    let events = HookTracker.tick(mut tracker, [mon_snap("eDP-1", 0), mon_snap("HDMI-A-1", 1920)])
+    assert events.len() == 3
+    assert events[0] == ("monitor_disconnected".clone(), .Some("DP-1".clone()))
+    assert events[1] == ("monitor_connected".clone(), .Some("HDMI-A-1".clone()))
+    assert events[2] == ("monitors_changed".clone(), Option<str>.None)
+}
+
+test "geometry, scale and order changes only emit monitors_changed" {
+    let tracker = HookTracker.new()
+    let _ = HookTracker.tick(mut tracker, [mon_snap("DP-1", 0)])
+    let moved = HookTracker.tick(mut tracker, [mon_snap("DP-1", 100)])
+    assert moved.len() == 1
+    assert moved[0].0 == "monitors_changed"
+    let unchanged = HookTracker.tick(mut tracker, [mon_snap("DP-1", 100)])
+    assert unchanged.is_empty()
+
+    let swapped = hook_events(
+        [mon_snap("A", 0), mon_snap("B", 1920)],
+        [mon_snap("B", 0), mon_snap("A", 1920)],
+    )
+    assert swapped.len() == 1
+    assert swapped[0].0 == "monitors_changed"
+}
+
+test "hook dispatch runs matching hooks in config order with env" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.hooks.push(Hook {
+        event: "monitors_changed".clone(),
+        monitor: Option<str>.None,
+        action: named_action_args("set_mode", ["changed".clone()]),
+    })
+    cfg.hooks.push(Hook {
+        event: "monitor_connected".clone(),
+        monitor: .Some("DP-1".clone()),
+        action: named_action_args("set_mode", ["docked".clone()]),
+    })
+    cfg.hooks.push(Hook {
+        event: "monitor_connected".clone(),
+        monitor: .Some("HDMI-A-1".clone()),
+        action: named_action_args("set_mode", ["wrong".clone()]),
+    })
+    cfg.hooks.push(Hook {
+        event: "monitor_disconnected".clone(),
+        monitor: Option<str>.None,
+        action: named_action_args("set_mode", ["wrong2".clone()]),
+    })
+    let events: Vec<(str, Option<str>)> = [
+        ("monitor_connected".clone(), .Some("DP-1".clone())),
+        ("monitors_changed".clone(), Option<str>.None),
+    ]
+    let monitors: Vec<str> = ["eDP-1".clone(), "DP-1".clone()]
+    let runs = hook_dispatch(cfg, events, monitors)
+    assert runs.len() == 2
+    assert runs[0].action == named_action_args("set_mode", ["docked".clone()])
+    assert runs[0].env.len() == 3
+    assert runs[0].env[0] == ("INSTANTWM_HOOK_EVENT".clone(), "monitor_connected".clone())
+    assert runs[0].env[1] == ("INSTANTWM_MONITORS".clone(), "eDP-1 DP-1".clone())
+    assert runs[0].env[2] == ("INSTANTWM_MONITOR".clone(), "DP-1".clone())
+    assert runs[1].action == named_action_args("set_mode", ["changed".clone()])
+    assert runs[1].env.len() == 2
+}
+
+test "persist edits patch in place and preserve comments" {
+    let text = "# top comment\n[animations]\nenabled = true # keep me\n\n[window]\nborder_width = 3\n"
+    let edits: Vec<(str, str)> = [
+        ("animations.enabled".clone(), "false".clone()),
+        ("window.border_width".clone(), "5".clone()),
+    ]
+    let result = persist_config_edit(text, edits)
+    assert result.is_ok()
+    let updated = result.unwrap_or("")
+    assert updated.contains("# top comment")
+    assert updated.contains("# keep me")
+    assert updated.contains("enabled = false")
+    assert updated.contains("border_width = 5")
+    // a missing path is created, like the Rust toml_edit patch
+    let missing: Vec<(str, str)> = [("nope.nothing".clone(), "1".clone())]
+    let created = persist_config_edit(text, missing)
+    assert created.is_ok()
+    assert created.unwrap_or("").contains("nothing = 1")
+}
+
+test "toml_string quotes and escapes values" {
+    assert toml_string("plain") == "\"plain\""
+    assert toml_string("a\"b") == "\"a\\\"b\""
+    assert toml_string("a\\b") == "\"a\\\\b\""
+}
+
+test "persist checked writes atomically and rejects a concurrent change" {
+    provide { std.sys.Host } {
+        let path = "/tmp/opencode/instantwm-persist-checked.toml"
+        try { std.sys.write_text(path.clone(), "# c\n[animations]\nenabled = true # keep\n")? } catch { _ => () }
+        let old = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+        let edits: Vec<(str, str)> = [("animations.enabled".clone(), "false".clone())]
+        let result = persist_checked(path.clone(), old.clone(), edits.clone())
+        assert result.is_ok()
+        let now = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+        assert now.contains("enabled = false")
+        assert now.contains("# keep")
+        // stale old text is rejected and the file is untouched
+        let stale = persist_checked(path.clone(), "# other\n".clone(), edits)
+        assert stale.is_err()
+        let after = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+        assert after == now
+        try { std.sys.Fs.remove(path.clone())? } catch { _ => () }
+    }
+}
+
+test "write atomic replaces file content" {
+    provide { std.sys.Host } {
+        let path = "/tmp/opencode/instantwm-write-atomic.toml"
+        try { write_atomic(path.clone(), "one")? } catch { _ => () }
+        let text = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+        assert text == "one"
+        try { write_atomic(path.clone(), "two\n")? } catch { _ => () }
+        let text2 = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+        assert text2 == "two\n"
+        try { std.sys.Fs.remove(path.clone())? } catch { _ => () }
+    }
+}
+
+fn reload_model() -> Model {
+    let m = Model.new()
+    let template: Vec<Tag> = []
+    let i: u32 = 1
+    while i <= 20 {
+        template.push(Tag { name: "${i}", icon: "" })
+        i += 1
+    }
+    m.monitors.push(Monitor.new(1, 0, "DP-1", Rect { x: 0, y: 0, w: 1920, h: 1080 }, template))
+    m.selected_mon = 1
+    m.next_mon_id = 2
+    m
+}
+
+test "reload installs a valid config and keeps the old one on errors" {
+    let s = CoreState.new(move reload_model(), EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    assert s.config.tags.count == 20
+    let ok = reload_from_text(mut s, "[tags]\ncount = 4\n", Option<str>.None, Option<str>.None)
+    assert ok
+    assert s.config.tags.count == 4
+    assert s.model.monitors[0].tags.len() == 4
+    // parse error: active config is untouched
+    let bad = reload_from_text(mut s, "this is [ not toml", Option<str>.None, Option<str>.None)
+    assert !bad
+    assert s.config.tags.count == 4
+    assert s.model.monitors[0].tags.len() == 4
+}
+
+test "reload rejects a tag count reduction that a view still uses" {
+    let m = reload_model()
+    m.monitors[0].tag_set = [tag_raw(tag_single(20)), tag_raw(tag_single(20))]
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    let ok = reload_from_text(mut s, "[tags]\ncount = 1\n", Option<str>.None, Option<str>.None)
+    assert !ok
+    assert s.config.tags.count == 20
+    assert s.model.monitors[0].selected_tags() == tag_raw(tag_single(20))
+}
+
+test "retain tag count masks views and drops stale per-tag state" {
+    let m = reload_model()
+    m.monitors[0].tag_set = [tag_raw(tag_single(5)), tag_raw(tag_single(6))]
+    m.monitors[0].prev_tag = .Some(7)
+    m.monitors[0].per_tag.insert(tag_raw(tag_single(2)), PerTagState.new())
+    m.monitors[0].per_tag.insert(tag_raw(tag_single(9)), PerTagState.new())
+    m.monitors[0].focus_history.insert(tag_raw(tag_single(9)), [42])
+    m.monitors[0].focus_history.insert(tag_raw(tag_single(3)), [7])
+    Monitor.retain_tag_count(mut m.monitors[0], 3)
+    // both views lose every removed tag and fall back to the active view
+    assert m.monitors[0].tag_set[0] == tag_raw(tag_single(5))
+    assert m.monitors[0].tag_set[1] == tag_raw(tag_single(5))
+    assert m.monitors[0].prev_tag == .None
+    assert m.monitors[0].per_tag.contains(tag_raw(tag_single(2)))
+    assert !m.monitors[0].per_tag.contains(tag_raw(tag_single(9)))
+    assert m.monitors[0].focus_history.contains(tag_raw(tag_single(3)))
+    assert !m.monitors[0].focus_history.contains(tag_raw(tag_single(9)))
+}
+
+test "wallpaper and startup argv follow the backend" {
+    let x11 = wallpaper_argv("/tmp/w.png", "x11")
+    assert x11[0] == "feh"
+    assert x11[1] == "--bg-fill"
+    assert x11[2] == "/tmp/w.png"
+    let wl = wallpaper_argv("/tmp/w.png", "nested")
+    assert wl[0] == "swaybg"
+    assert wl[1] == "-i"
+    assert wl[3] == "-m"
+    assert wl[4] == "fill"
+
+    let aliases = ensure_default_aliases_argv()
+    assert aliases[0] == "ins"
+    assert aliases[1] == "settings"
+    assert aliases[2] == "ensure-defaults"
+    assert autostart_argv(true) == ["ins".clone(), "autostart".clone()]
+    assert autostart_argv(false).is_empty()
+    assert autostart_enabled(.Some("0".clone())) == false
+    assert autostart_enabled(Option<str>.None) == true
+}

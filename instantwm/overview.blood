@@ -1,0 +1,398 @@
+namespace instantwm
+
+// Overview mode: arrangement, navigation and projection.
+// Ported from Rust src/overview.rs.
+//
+// The overview projects EVERY tag of the selected monitor and lays its
+// eligible clients out as a staggered card field. Card sizes are preserved
+// (only origins move), so every card keeps an exposed activation corner.
+//
+// Known model gap (reported, model.blood is outside this port's scope):
+// Monitor.visible_tags returns `overview.saved_tags` while Rust returns the
+// overview's projected all-tags mask, and OverviewState only stores
+// saved_tags/saved_selected - Rust also keeps window_order, restore_geometry
+// and active_window. This port therefore derives the card order from the
+// monitor stack and uses Monitor.selected as the active card.
+
+pub const OVERVIEW_MODE_NAME: str = "overview"
+
+/// Ordinary tag mask of every tag a monitor knows.
+pub fn overview_all_tags(mon: Monitor) -> u32 {
+    tag_all(mon.tags.len().to_u32())
+}
+
+/// Edge scratchpads are hidden from the overview: they are summoned by the
+/// pointer edge, not chosen as a card.
+fn is_edge_scratchpad(c: Client) -> bool {
+    match c.scratchpad {
+        .Some(sp) => sp.direction.is_some(),
+        .None => false,
+    }
+}
+
+fn overview_eligible(c: Client, projected: u32) -> bool {
+    Client.is_visible(c, projected) && !is_edge_scratchpad(c)
+}
+
+/// Rust initial_window_order: eligible clients grouped by their first tag,
+/// stable within a group by adoption index.
+fn initial_window_order(mon: Monitor, projected: u32) -> Vec<u32> {
+    let keyed: Vec<(u32, u64, u32)> = []
+    let index: u64 = 0
+    for c in mon.clients.view_of() {
+        if overview_eligible(c.clone(), projected) {
+            let first = tag_number_of_single(tag_without_scratchpad(c.tags))
+            let tag = if first == 0 { 4294967295u32 } else { first }
+            keyed.push((tag, index, c.win))
+        }
+        index += 1
+    }
+    keyed.sort_by({ (a: (u32, u64, u32), b: (u32, u64, u32)) -> std.Ordering =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    })
+    let out: Vec<u32> = []
+    for (_, _, win) in keyed.view_of() { out.push(win.clone()) }
+    out
+}
+
+/// Bottom-to-top card order. The monitor stack (stable adoption/focus order)
+/// is the preferred order, exactly like Rust's captured window_order; any
+/// eligible client missing from it follows in first-tag order.
+pub fn overview_card_order(m: Model, mon_id: u64) -> Vec<u32> {
+    let mon = match Model.monitor_index(m, mon_id) {
+        .Some(i) => match m.monitors.get_cloned(i) { .Some(x) => x, .None => return [] },
+        .None => return [],
+    }
+    let projected = overview_all_tags(mon.clone())
+    let out: Vec<u32> = []
+    for win in mon.stack.view_of() {
+        match Monitor.client_index(mon.clone(), win.clone()) {
+            .Some(ci) => match mon.clients.get_cloned(ci) {
+                .Some(c) => if overview_eligible(c, projected) && !out.contains(win.clone()) { out.push(win.clone()) },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    for win in initial_window_order(mon.clone(), projected).view_of() {
+        if !out.contains(win.clone()) { out.push(win.clone()) }
+    }
+    out
+}
+
+/// Columns/rows of the card grid: the aspect ratio of the work area decides
+/// how many columns `card_count` cards want.
+pub fn card_grid(work: Rect, card_count: u64) -> (u64, u64) {
+    if card_count == 0 { return (0u64, 0u64) }
+    let w = if work.w < 1 { 1 } else { work.w }
+    let h = if work.h < 1 { 1 } else { work.h }
+    let aspect = w.to_f64() / h.to_f64()
+    let raw = (card_count.to_f64() * aspect).sqrt().round().to_u64()
+    let columns = std.num.clamp(raw, 1u64, card_count)
+    let rows = (card_count + columns - 1) / columns
+    (columns, rows)
+}
+
+pub fn grid_position(columns: u64, index: u64) -> (u64, u64) {
+    if columns == 0 { return (0u64, 0u64) }
+    (index / columns, index % columns)
+}
+
+/// Split an axis into `count` weighted cells (Rust weighted_cell_edges).
+/// Cells near `active` get more territory: weight = 1 + 4/(|i-active|+1).
+/// The returned edges cover `[start, start + max(extent,1)]` exactly.
+pub fn weighted_cell_edges(start: i32, extent: i32, count: u64, active: u64) -> Vec<i32> {
+    let edges: Vec<i32> = []
+    if count == 0 { return edges }
+    let weights: Vec<f64> = []
+    let i: u64 = 0
+    while i < count {
+        let distance = if i > active { i - active } else { active - i }
+        weights.push(1.0 + 4.0 / (distance.to_f64() + 1.0))
+        i += 1
+    }
+    let total = 0.0f64
+    for weight in weights.view_of() { total += weight.clone() }
+    let extent_n = if extent < 1 { 1 } else { extent }
+    edges.push(start)
+    let cumulative = 0.0f64
+    for weight in weights.view_of() {
+        cumulative += weight.clone()
+        let offset = (extent_n.to_f64() * cumulative / total).round().to_i32()
+        edges.push(start + offset)
+    }
+    let last = edges.len() - 1
+    edges[last] = start + extent_n
+    // Dense overviews keep distinct origins whenever the pixel extent allows.
+    if extent_n.to_u64() >= count {
+        let end = start + extent_n
+        let index: u64 = 1
+        while index < count {
+            let latest = end - (count - index).to_i32()
+            let value = edges[index]
+            if value < edges[index - 1] + 1 { value = edges[index - 1] + 1 }
+            if value > latest { value = latest }
+            edges[index] = value
+            index += 1
+        }
+    }
+    edges
+}
+
+/// Unscaled card rectangles on the staggered field (Rust card_field_rects).
+pub fn card_field_rects(work: Rect, sizes: Vec<Size>, active_index: u64) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    if sizes.is_empty() { return out }
+    let n = sizes.len()
+    let (columns, rows) = card_grid(work, n)
+    let active = if active_index >= n { n - 1 } else { active_index }
+    let active_row = active / columns
+    let active_column = active % columns
+    let column_edges = weighted_cell_edges(work.x, work.w, columns, active_column)
+    let row_edges = weighted_cell_edges(work.y, work.h, rows, active_row)
+    let index: u64 = 0
+    for size in sizes.view_of() {
+        let row = index / columns
+        let column = index % columns
+        let cell_left = column_edges[column]
+        let cell_right = column_edges[column + 1]
+        let cell_top = row_edges[row]
+        let cell_bottom = row_edges[row + 1]
+        // Alternating rows evoke a fish-scale field; the offset is bounded so
+        // every origin stays on screen.
+        let stagger = 0i32
+        if row % 2 == 1 {
+            stagger = (cell_right - cell_left) / 5
+            if stagger < 1 { stagger = 1 }
+        }
+        let x0 = cell_left + stagger
+        let x = if x0 > Rect.right(work) - 1 { Rect.right(work) - 1 } else { x0 }
+        let y0 = cell_top
+        let x2 = if size.w < cell_right - x { x + (cell_right - x - size.w) / 2 } else { x }
+        let y2 = if size.h < cell_bottom - cell_top { y0 + (cell_bottom - cell_top - size.h) / 2 } else { y0 }
+        out.push(Rect { x: x2, y: y2, w: size.w, h: size.h })
+        index += 1
+    }
+    out
+}
+
+/// Keyboard neighbour in the row-major card grid (Rust grid_neighbor).
+pub fn grid_neighbor(windows: Vec<u32>, active: Option<u32>, dir: Direction, work: Rect) -> Option<u32> {
+    if windows.len() < 2 { return Option<u32>.None }
+    let (columns, rows) = card_grid(work, windows.len())
+    let index: u64 = 0
+    match active {
+        .Some(a) => {
+            let found = false
+            let i: u64 = 0
+            for win in windows.view_of() {
+                if win.clone() == a { index = i; found = true }
+                i += 1
+            }
+            if !found { index = 0 }
+        }
+        .None => {}
+    }
+    let row = index / columns
+    let column = index % columns
+    let target: Option<u64> = .None
+    match dir {
+        .Left => if column > 0 && index > 0 { target = .Some(index - 1) },
+        .Right => if column + 1 < columns && index + 1 < windows.len() { target = .Some(index + 1) },
+        .Up => if row > 0 {
+            let above = row - 1
+            let column_cap = std.num.min(column, columns - 1)
+            target = .Some(above * columns + column_cap)
+        },
+        .Down => {
+            let below = row + 1
+            if below < rows {
+                let first = below * columns
+                let last = std.num.min(first + columns, windows.len()) - 1
+                let wanted = first + column
+                target = .Some(if wanted < last { wanted } else { last })
+            }
+        }
+    }
+    match target {
+        .Some(t) => windows.get_cloned(t),
+        .None => Option<u32>.None,
+    }
+}
+
+/// Arrange the overview card field for one monitor. Returns the moves only;
+/// borders, gaps and the tiling tree are bypassed while overview projects.
+pub fn overview_arrange(mut m: Model, mon_id: u64) -> Vec<LayoutOutput> {
+    let mon = match Model.monitor_index(m, mon_id) {
+        .Some(i) => match m.monitors.get_cloned(i) { .Some(x) => x, .None => return [] },
+        .None => return [],
+    }
+    let windows = overview_card_order(m.clone(), mon_id)
+    if windows.is_empty() { return [] }
+    let sizes: Vec<Size> = []
+    for win in windows.view_of() {
+        match Monitor.client_index(mon.clone(), win.clone()) {
+            .Some(ci) => match mon.clients.get_cloned(ci) {
+                .Some(c) => {
+                    let w = if c.geo.w < 1 { 1 } else { c.geo.w }
+                    let h = if c.geo.h < 1 { 1 } else { c.geo.h }
+                    sizes.push(Size { w, h })
+                }
+                .None => sizes.push(Size { w: 1, h: 1 }),
+            },
+            .None => sizes.push(Size { w: 1, h: 1 }),
+        }
+    }
+    let work = Monitor.work_rect(mon.clone())
+    let active_index: u64 = 0
+    match mon.selected {
+        .Some(sel) => {
+            let i: u64 = 0
+            for win in windows.view_of() {
+                if win.clone() == sel { active_index = i }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    let rects = card_field_rects(work, sizes, active_index)
+    let out: Vec<LayoutOutput> = []
+    let i: u64 = 0
+    for win in windows.view_of() {
+        let rect = match rects.get_cloned(i) {
+            .Some(r) => r,
+            .None => Rect { x: work.x, y: work.y, w: 1, h: 1 },
+        }
+        out.push(LayoutOutput { win: win.clone(), rect })
+        i += 1
+    }
+    out
+}
+
+/// Projected stacking order while overview is open: non-card clients stay at
+/// the bottom, the card hand sits above them in card order.
+pub fn overview_z_order(m: Model, mon_id: u64) -> Vec<u32> {
+    let mon = match Model.monitor_index(m, mon_id) {
+        .Some(i) => match m.monitors.get_cloned(i) { .Some(x) => x, .None => return [] },
+        .None => return [],
+    }
+    let cards = overview_card_order(m.clone(), mon_id)
+    let out: Vec<u32> = []
+    for c in mon.clients.view_of() {
+        if !cards.contains(c.win) { out.push(c.win) }
+    }
+    for win in cards.view_of() { out.push(win.clone()) }
+    out
+}
+
+/// True when the monitor has at least one card to show.
+pub fn overview_has_cards(m: Model, mon_id: u64) -> bool {
+    !overview_card_order(m, mon_id).is_empty()
+}
+
+/// Move the overview selection in a direction (Rust overview::focus_direction).
+pub fn overview_focus_direction(mut s: CoreState, dir: Direction) -> Vec<Effect> {
+    if s.mode != .Overview { return [] }
+    let mon = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
+    let windows = overview_card_order(s.model.clone(), mon.id)
+    let target = grid_neighbor(windows, mon.selected, dir, Monitor.work_rect(mon.clone()))
+    match target {
+        .Some(win) => {
+            let (_, fx) = focus_commit(mut s.model, mon.id, .Some(win))
+            fx
+        }
+        .None => [],
+    }
+}
+
+/// Pointer hover over the overview field selects the topmost card under the
+/// point without sending focus to the application (Rust hover_window).
+pub fn overview_hover_at(mut s: CoreState, x: i32, y: i32) -> Vec<Effect> {
+    if s.mode != .Overview { return [] }
+    let mon = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
+    if !Rect.contains_point(mon.rect, Point { x, y }) { return [] }
+    let projected = overview_all_tags(mon.clone())
+    let z = overview_z_order(s.model.clone(), mon.id)
+    let target: Option<u32> = .None
+    let i = z.len()
+    while i > 0 {
+        i -= 1
+        let win = z[i]
+        match Monitor.client_index(mon.clone(), win) {
+            .Some(ci) => match mon.clients.get_cloned(ci) {
+                .Some(c) => {
+                    if overview_eligible(c.clone(), projected) && Rect.contains_point(c.geo, Point { x, y }) {
+                        target = .Some(win)
+                        break
+                    }
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    match target {
+        .Some(win) => {
+            let mi = match Model.monitor_index(s.model, mon.id) { .Some(i) => i, .None => return [] }
+            let mon2 = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+            if mon2.selected == .Some(win) { return [] }
+            mon2.selected = .Some(win)
+            s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
+            []
+        }
+        .None => [],
+    }
+}
+
+/// Confirm overview: commit the selected card's tag view, leave overview and
+/// focus the card (Rust exit_overview(ToSelectedWindow) plus commit tags).
+pub fn overview_confirm(mut s: CoreState) -> Vec<Effect> {
+    if s.mode != .Overview { return [] }
+    let mon = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
+    let selected = mon.selected
+    let restore_mask = Monitor.selected_tags(mon.clone())
+    let target_mask = restore_mask
+    match selected {
+        .Some(win) => match CoreState.client(s, win) {
+            .Some(c) => {
+                let tags = tag_without_scratchpad(c.tags)
+                if tags != 0 { target_mask = tag_raw(tags) }
+            }
+            .None => {}
+        },
+        .None => {}
+    }
+    let mi = match Model.monitor_index(s.model, mon.id) { .Some(i) => i, .None => return [] }
+    let mon2 = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    if target_mask != Monitor.selected_tags(mon2.clone()) {
+        mon2.set_selected_tags_with_history(target_mask)
+    }
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
+    let fx = CoreState.exit_overview(mut s, .ToSelectedWindow)
+    match selected {
+        .Some(win) => {
+            let (_, ffx) = focus_commit(mut s.model, mon.id, .Some(win))
+            let out = fx
+            for e in ffx.view_of() { out.push(e.clone()) }
+            out
+        }
+        .None => fx,
+    }
+}
+
+/// Toggle overview on the selected monitor (Rust toggle_overview): refuses to
+/// enter when the monitor has no clients.
+pub fn overview_toggle(mut s: CoreState) -> Vec<Effect> {
+    if s.mode == .Overview {
+        return CoreState.exit_overview(mut s, .ToSelectedWindow)
+    }
+    match CoreState.selected_monitor(s) {
+        .Some(mon) => if mon.clients.is_empty() { return [] },
+        .None => return [],
+    }
+    CoreState.enter_overview(mut s)
+}

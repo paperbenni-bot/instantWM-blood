@@ -1,0 +1,242 @@
+namespace instantwm
+
+// Tests for ctl.blood: CLI parsing and terminal formatting.
+
+test "ctl parses simple commands" {
+    let cli = ctl_parse(["instantwmctl".clone(), "status".clone()]).unwrap_or(CtlCli {})
+    assert cli.command == .Some(IpcCommand.Status)
+    let cli2 = ctl_parse(["instantwmctl".clone(), "reload".clone()]).unwrap_or(CtlCli {})
+    assert cli2.command == .Some(IpcCommand.Reload)
+    let cli3 = ctl_parse(["instantwmctl".clone(), "quit".clone()]).unwrap_or(CtlCli {})
+    assert cli3.command == .Some(IpcCommand.RunAction { name: "quit".clone(), args: [] })
+}
+
+test "ctl parses global flags before the subcommand" {
+    let cli = ctl_parse(["instantwmctl".clone(), "--json".clone(), "--ignore-version-mismatches".clone(), "status".clone()]).unwrap_or(CtlCli {})
+    assert cli.json
+    assert cli.ignore_version
+    assert cli.command == .Some(IpcCommand.Status)
+}
+
+test "ctl parses action and spawn into named actions" {
+    let action = ctl_parse(["instantwmctl".clone(), "action".clone(), "toggle_overview".clone()]).unwrap_or(CtlCli {})
+    assert action.command == .Some(IpcCommand.RunAction { name: "toggle_overview".clone(), args: [] })
+    let spawn = ctl_parse(["instantwmctl".clone(), "spawn".clone(), "kitty".clone(), "-e".clone(), "vim".clone()]).unwrap_or(CtlCli {})
+    assert spawn.command == .Some(IpcCommand.RunAction { name: "spawn".clone(), args: ["kitty".clone(), "-e".clone(), "vim".clone()] })
+    let list = ctl_parse(["instantwmctl".clone(), "action".clone(), "--list".clone()]).unwrap_or(CtlCli {})
+    assert list.local == .Some("action-list".clone())
+}
+
+test "ctl parses tag view as the same named action" {
+    let cli = ctl_parse(["instantwmctl".clone(), "tag".clone(), "view".clone(), "3".clone()]).unwrap_or(CtlCli {})
+    assert cli.command == .Some(IpcCommand.RunAction { name: "view_tag".clone(), args: ["3".clone()] })
+    let list = ctl_parse(["instantwmctl".clone(), "tag".clone(), "list".clone()]).unwrap_or(CtlCli {})
+    assert list.command == .Some(IpcCommand.Tag(TagCommand.List))
+}
+
+test "ctl parses layout commands" {
+    let menu = ctl_parse(["instantwmctl".clone(), "layout".clone(), "menu".clone()]).unwrap_or(CtlCli {})
+    assert menu.command == .Some(IpcCommand.RunAction { name: "layout_menu".clone(), args: [] })
+    let set = ctl_parse(["instantwmctl".clone(), "layout".clone(), "set".clone(), "grid".clone()]).unwrap_or(CtlCli {})
+    assert set.command == .Some(IpcCommand.RunAction { name: "set_layout".clone(), args: ["grid".clone()] })
+    let next = ctl_parse(["instantwmctl".clone(), "layout".clone(), "next".clone()]).unwrap_or(CtlCli {})
+    assert next.command == .Some(IpcCommand.RunAction { name: "cycle_layout_next".clone(), args: [] })
+}
+
+test "ctl parses monitor set fields" {
+    let expected = MonitorConfig {}
+    expected.scale = .Some(2.0)
+    expected.enable = .Some(false)
+    let cli = ctl_parse([
+        "instantwmctl".clone(), "monitor".clone(), "set".clone(), "DP-1".clone(),
+        "scale=2.0".clone(), "enable=off".clone(),
+    ]).unwrap_or(CtlCli {})
+    assert cli.command == .Some(IpcCommand.Monitor(MonitorCommand.Set { identifier: "DP-1".clone(), config: expected }))
+    let bad = ctl_parse(["instantwmctl".clone(), "monitor".clone(), "set".clone(), "DP-1".clone(), "nope=1".clone()])
+    assert bad.is_err()
+}
+
+test "ctl rejects invalid window ids and unknown commands" {
+    for id in ["-1".clone(), "4294967296".clone(), "invalid".clone()] {
+        let args: Vec<str> = ["instantwmctl".clone(), "window".clone(), "info".clone(), id.clone()]
+        assert ctl_parse(args).is_err()
+    }
+    let ok = ctl_parse(["instantwmctl".clone(), "window".clone(), "info".clone(), "4294967295".clone()]).unwrap_or(CtlCli {})
+    assert ok.command == .Some(IpcCommand.Window(WindowCommand.Info { window_id: .Some(4294967295u32) }))
+    assert ctl_parse(["instantwmctl".clone(), "frobnicate".clone()]).is_err()
+    assert ctl_parse([]).is_err()
+}
+
+test "ctl parses config, theme and border" {
+    let set = ctl_parse(["instantwmctl".clone(), "config".clone(), "set".clone(), "layout.inner_gap".clone(), "10".clone()]).unwrap_or(CtlCli {})
+    assert set.command == .Some(IpcCommand.Config(ConfigCommand.Set { key: "layout.inner_gap".clone(), value: "10".clone() }))
+    let theme = ctl_parse(["instantwmctl".clone(), "theme".clone()]).unwrap_or(CtlCli {})
+    assert theme.command == .Some(IpcCommand.GetTheme)
+    let theme_set = ctl_parse(["instantwmctl".clone(), "theme".clone(), "nord".clone()]).unwrap_or(CtlCli {})
+    assert theme_set.command == .Some(IpcCommand.SetTheme("nord".clone()))
+    let border = ctl_parse(["instantwmctl".clone(), "border".clone(), "4".clone()]).unwrap_or(CtlCli {})
+    assert border.command == .Some(IpcCommand.RunAction { name: "set_border".clone(), args: ["4".clone()] })
+}
+
+test "ctl parses monitor directions and defaults" {
+    let next = ctl_parse(["instantwmctl".clone(), "send-mon".clone()]).unwrap_or(CtlCli {})
+    assert next.command == .Some(IpcCommand.RunAction { name: "send_mon".clone(), args: ["next".clone()] })
+    let prev = ctl_parse(["instantwmctl".clone(), "follow-mon".clone(), "prev".clone()]).unwrap_or(CtlCli {})
+    assert prev.command == .Some(IpcCommand.RunAction { name: "follow_mon".clone(), args: ["prev".clone()] })
+}
+
+test "truncation is UTF-8 safe and ellipsizes" {
+    assert truncate_with_ellipsis("abc".clone(), 5) == "abc"
+    assert truncate_with_ellipsis("äbcdef".clone(), 4) == "ä..."
+    assert truncate_with_ellipsis("Plüma – Datei".clone(), 50) == "Plüma – Datei"
+    let long = "${"a".repeat(46)}äbbbbbbbbbb"
+    let cut = truncate_with_ellipsis(long, 50)
+    assert cut.ends_with("...")
+    // 47 one-byte a's then the ellipsis: exactly 50 characters
+    assert cut == "${"a".repeat(46)}ä..."
+}
+
+test "tag masks render numbers or a dash" {
+    assert format_tag_mask(0) == "-"
+    assert format_tag_mask(tag_raw(tag_single(1))) == "1"
+    assert format_tag_mask(tag_raw(tag_single(1)) | tag_raw(tag_single(3))) == "1,3"
+    assert format_tag_mask(tag_raw(tag_single(20))) == "20"
+}
+
+fn ctl_sample_window() -> WindowInfo {
+    WindowInfo {
+        id: 1,
+        title: "Editor".clone(),
+        protocol: WindowProtocol.X11,
+        monitor_position: 0,
+        tags: tag_raw(tag_single(1)),
+        geometry: Rect { x: 0, y: 0, w: 100, h: 80 },
+        border_width: 2,
+        state: WindowState {},
+        is_focused: true,
+    }
+}
+
+test "window list is a table with a focus marker" {
+    let text = format_window_list([ctl_sample_window()])
+    assert text.contains("PROTOCOL")
+    assert text.contains("*1")
+    assert text.contains("Editor")
+    assert text.contains("x11")
+    assert text.contains("Tiling")
+    assert format_window_list([]) == "No windows\n"
+}
+
+test "window info prints the flat property lines" {
+    let text = format_window_info(ctl_sample_window())
+    assert text.contains("id: 1\n")
+    assert text.contains("title: Editor\n")
+    assert text.contains("geometry: 100x80+0+0\n")
+    assert text.contains("state: Tiling\n")
+}
+
+test "window state summary lists flags" {
+    let state = WindowState {}
+    state.placement = "floating".clone()
+    state.sticky = true
+    state.hidden = true
+    state.urgent = true
+    assert format_window_state(state) == "Floating, sticky, hidden, urgent"
+    let full = WindowState {}
+    full.presentation = "real-fullscreen".clone()
+    full.locked = true
+    full.fixed_size = true
+    assert format_window_state(full) == "Fullscreen, locked, fixed"
+}
+
+fn sample_keybind(mods: str, key: str, action: str, mode: Option<str>, origin: str) -> KeybindInfo {
+    KeybindInfo { modifiers: mods.clone(), key: key.clone(), action: action.clone(), mode: mode.clone(), origin: origin.clone() }
+}
+
+test "keybind table aligns columns and reports empty" {
+    let bindings: Vec<KeybindInfo> = [
+        sample_keybind("Super".clone(), "Return".clone(), "spawn terminal".clone(), Option<str>.None, "CompiledDefault".clone()),
+        sample_keybind("".clone(), "F1".clone(), "quit".clone(), .Some("desktop".clone()), "User".clone()),
+    ]
+    let text = format_keybind_list_text(bindings)
+    let lines = text.lines()
+    assert lines.len() == 4
+    assert lines[0].starts_with("BINDING")
+    assert lines[1].contains("-|-")
+    assert lines[2].contains("Super + Return")
+    assert lines[2].contains("spawn terminal")
+    assert lines[2].contains("global")
+    assert lines[2].contains("default")
+    assert lines[3].contains("F1")
+    assert lines[3].contains("config")
+    assert format_keybind_list_text([]) == "No keybindings configured\n"
+}
+
+test "status formatting reports healthy and failed config" {
+    let status = WmStatusInfo {
+        version: "0.9.0".clone(),
+        protocol_version: "test".clone(),
+        build_commit: "unknown".clone(),
+        backend: "wayland".clone(),
+        running: true,
+        monitors: 1,
+        windows: 9,
+        tags: 20,
+        config_errors: [],
+    }
+    let text = format_status_text(status)
+    assert text.contains("instantWM 0.9.0 (wayland)")
+    assert text.contains("Config: OK\n")
+    assert !text.contains("Config: failed")
+
+    let failed = WmStatusInfo {
+        version: "0.9.0".clone(),
+        protocol_version: "test".clone(),
+        build_commit: "unknown".clone(),
+        backend: "wayland".clone(),
+        running: true,
+        monitors: 1,
+        windows: 9,
+        tags: 20,
+        config_errors: ["bad key".clone(), "second:\n  | line".clone()],
+    }
+    let text2 = format_status_text(failed)
+    assert text2.contains("Config: failed\n")
+    assert text2.contains("  - bad key\n")
+    assert text2.contains("  - second:\n      | line\n")
+}
+
+test "config list right-aligns keys" {
+    let entries: Vec<ConfigEntry> = [
+        ConfigEntry { key: "a".clone(), value: "1".clone() },
+        ConfigEntry { key: "long".clone(), value: "2".clone() },
+    ]
+    assert format_config_list(entries) == "   a = 1\nlong = 2\n"
+}
+
+test "response formatting returns server errors as errors" {
+    let ok = format_response_text(Response.Ok, false, false)
+    assert ok.is_ok()
+    assert ok.unwrap_or("x") == ""
+    let err = format_response_text(Response.err("boom"), false, false)
+    assert err.is_err()
+    assert err.err() == .Some("boom".clone())
+    let msg = format_response_text(Response.Message("hello\n".clone()), false, false)
+    assert msg.unwrap_or("") == "hello\n"
+    let value = format_response_text(Response.ConfigValue("42".clone()), false, false)
+    assert value.unwrap_or("") == "42\n"
+}
+
+test "json formatting encodes the response payload" {
+    let text = format_response_text(Response.Theme("nord".clone()), true, false).unwrap_or("")
+    assert text.contains("nord")
+    let err = format_response_text(Response.err("nope"), true, false)
+    assert err.is_err()
+}
+
+test "color choice follows NO_COLOR and CLICOLOR" {
+    assert ctl_color_enabled(Option<str>.None, Option<str>.None)
+    assert !ctl_color_enabled(.Some("1".clone()), Option<str>.None)
+    assert !ctl_color_enabled(Option<str>.None, .Some("0".clone()))
+    assert ctl_color_enabled(Option<str>.None, .Some("1".clone()))
+}

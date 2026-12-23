@@ -1,0 +1,201 @@
+namespace instantwm
+
+// Tests for overview.blood: card grid invariants, navigation and projection.
+
+fn ov_model(tags: u32) -> Model {
+    let m = Model.new()
+    let template: Vec<Tag> = [Tag { name: "1", icon: "" }, Tag { name: "2", icon: "" }, Tag { name: "3", icon: "" }]
+    m.monitors.push(Monitor.new(1, 0, "DP-1", Rect { x: 0, y: 0, w: 1200, h: 700 }, template))
+    m.selected_mon = 1
+    m.next_mon_id = 2
+    let _ = tags
+    m
+}
+
+fn ov_add(mut m: Model, win: u32, tags: u32, geo: Rect) -> bool {
+    let c = Client.new(win)
+    c.tags = tags
+    c.geo = geo
+    m.add_client(1, move c)
+}
+
+fn ov_rects_overlap(a: Rect, b: Rect) -> bool {
+    !(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y)
+}
+
+test "card grid covers n=1..12 inside the work rect without overlaps" {
+    let work = Rect { x: 10, y: 20, w: 1200, h: 700 }
+    let n: u64 = 12
+    let count: u64 = 1
+    while count <= n {
+        let sizes: Vec<Size> = []
+        let i: u64 = 0
+        while i < count {
+            sizes.push(Size { w: 20, h: 20 })
+            i += 1
+        }
+        let rects = card_field_rects(work, sizes, 0)
+        assert rects.len() == count
+        let a: u64 = 0
+        while a < rects.len() {
+            let r = rects[a].clone()
+            assert r.x >= work.x
+            assert r.y >= work.y
+            assert r.x < Rect.right(work)
+            assert r.y < Rect.bottom(work)
+            let b: u64 = a + 1
+            while b < rects.len() {
+                assert !ov_rects_overlap(r.clone(), rects[b].clone())
+                b += 1
+            }
+            a += 1
+        }
+        count += 1
+    }
+}
+
+test "card grid columns track the work aspect ratio" {
+    let wide = Rect { x: 0, y: 0, w: 1920, h: 500 }
+    let tall = Rect { x: 0, y: 0, w: 500, h: 1920 }
+    let (wc, wr) = card_grid(wide, 9)
+    let (tc, tr) = card_grid(tall, 9)
+    assert wc > tc
+    assert wc * wr >= 9
+    assert tc * tr >= 9
+    let (zero, _) = card_grid(wide, 0)
+    assert zero == 0
+}
+
+test "weighted edges span the axis and are monotone" {
+    let count: u64 = 1
+    while count <= 12 {
+        let edges = weighted_cell_edges(10, 500, count, 2 % count)
+        assert edges.len() == count + 1
+        assert edges[0] == 10
+        assert edges[count] == 510
+        let i: u64 = 1
+        while i <= count {
+            assert edges[i] >= edges[i - 1]
+            i += 1
+        }
+        count += 1
+    }
+}
+
+test "keyboard navigation follows the visual grid" {
+    let work = Rect { x: 0, y: 0, w: 1200, h: 700 }
+    let windows: Vec<u32> = [1, 2, 3, 4, 5, 6, 7, 8]
+    // 4 columns x 2 rows for 8 cards in this aspect ratio
+    assert grid_neighbor(windows.clone(), .Some(2), .Down, work) == .Some(6)
+    assert grid_neighbor(windows.clone(), .Some(8), .Up, work) == .Some(4)
+    assert grid_neighbor(windows.clone(), .Some(1), .Left, work) == .None
+    assert grid_neighbor(windows.clone(), .Some(5), .Right, work) == .Some(6)
+    assert grid_neighbor(windows.clone(), .Some(1), .Right, work) == .Some(2)
+    // sparse final row clamps to the nearest available card
+    let sparse: Vec<u32> = [1, 2, 3, 4, 5]
+    assert grid_neighbor(sparse, .Some(2), .Down, work) == .Some(5)
+    assert grid_neighbor(windows, .None, .Left, work) == .None
+}
+
+test "overview arrange projects all tags and stays in the work rect" {
+    let m = ov_model(0)
+    let _ = ov_add(mut m, 10, tag_single(1), Rect { x: 100, y: 100, w: 300, h: 200 })
+    // client on tag 2 while the monitor views tag 1: overview still shows it
+    let _ = ov_add(mut m, 11, tag_single(2), Rect { x: 100, y: 100, w: 300, h: 200 })
+    let _ = ov_add(mut m, 12, tag_single(3), Rect { x: 100, y: 100, w: 300, h: 200 })
+    let _ = view_tags(mut m, 1, tag_single(1), 3)
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    let _ = CoreState.enter_overview(mut s)
+    let snapshot = s.model.clone()
+    let moves = overview_arrange(mut snapshot, 1)
+    assert moves.len() == 3
+    let work = Monitor.work_rect(s.model.monitors[0].clone())
+    for mv in moves.view_of() {
+        assert mv.rect.x >= work.x
+        assert mv.rect.y >= work.y
+        assert mv.rect.x < Rect.right(work)
+        assert mv.rect.y < Rect.bottom(work)
+    }
+    assert overview_has_cards(s.model.clone(), 1)
+}
+
+test "overview order follows the stack and z-order puts cards on top" {
+    let m = ov_model(0)
+    let _ = ov_add(mut m, 10, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let _ = ov_add(mut m, 11, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let order = overview_card_order(m.clone(), 1)
+    assert order == [11, 10]
+    let z = overview_z_order(m, 1)
+    assert z.len() == 2
+    assert z[0] == 11
+    assert z[1] == 10
+}
+
+test "hover selects the topmost card under the pointer" {
+    let m = ov_model(0)
+    let _ = ov_add(mut m, 10, tag_single(1), Rect { x: 0, y: 100, w: 200, h: 200 })
+    let _ = ov_add(mut m, 11, tag_single(1), Rect { x: 400, y: 100, w: 200, h: 200 })
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    let _ = CoreState.enter_overview(mut s)
+    let _ = overview_hover_at(mut s, 450, 150)
+    assert s.model.monitors[0].selected == .Some(11)
+    let _ = overview_hover_at(mut s, 50, 150)
+    assert s.model.monitors[0].selected == .Some(10)
+    // outside every card: selection stays
+    let _ = overview_hover_at(mut s, 900, 600)
+    assert s.model.monitors[0].selected == .Some(10)
+}
+
+test "focus direction moves to the grid neighbour" {
+    let m = ov_model(0)
+    let _ = ov_add(mut m, 10, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let _ = ov_add(mut m, 11, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let _ = ov_add(mut m, 12, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let _ = ov_add(mut m, 13, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    let _ = CoreState.enter_overview(mut s)
+    // stack order is newest first: [13, 12, 11, 10]
+    s.model.monitors[0].selected = .Some(13)
+    let _ = overview_focus_direction(mut s, .Right)
+    assert s.model.monitors[0].selected == .Some(12)
+    let _ = overview_focus_direction(mut s, .Left)
+    assert s.model.monitors[0].selected == .Some(13)
+    // no wrap: left edge stays
+    let _ = overview_focus_direction(mut s, .Left)
+    assert s.model.monitors[0].selected == .Some(13)
+}
+
+test "exit restores the saved view and confirm commits the selected tags" {
+    let m = ov_model(0)
+    let _ = ov_add(mut m, 10, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let _ = ov_add(mut m, 11, tag_single(2), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let _ = view_tags(mut m, 1, tag_single(1), 3)
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+
+    let _ = CoreState.enter_overview(mut s)
+    assert s.mode == .Overview
+    assert s.overview_saved_view == .Some(tag_single(1))
+    let _ = CoreState.exit_overview(mut s, .RestorePrevious)
+    assert s.mode == .Default
+    assert s.model.monitors[0].selected_tags() == tag_single(1)
+
+    // confirm: the selected card's tags become the view
+    let _ = CoreState.enter_overview(mut s)
+    s.model.monitors[0].selected = .Some(11)
+    let _ = overview_confirm(mut s)
+    assert s.mode == .Default
+    assert s.model.monitors[0].selected_tags() == tag_single(2)
+    assert s.model.monitors[0].selected == .Some(11)
+}
+
+test "toggle enters only when clients exist" {
+    let m = ov_model(0)
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    let _ = overview_toggle(mut s)
+    assert s.mode == .Default
+    let _ = ov_add(mut s.model, 10, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let _ = overview_toggle(mut s)
+    assert s.mode == .Overview
+    let _ = overview_toggle(mut s)
+    assert s.mode == .Default
+}

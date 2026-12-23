@@ -1,0 +1,306 @@
+namespace instantwm
+
+// Generic keyboard-navigable menu model shared by the window switcher, the
+// layout chooser and the window property editor.
+// Ported from Rust src/menu.rs, src/window_menu.rs and src/bar/layout_menu.rs.
+
+pub struct MenuItem {
+    pub label: str,
+    /// Secondary text (window title detail, current value, ...).
+    pub detail: Option<str> = .None,
+    /// The answer the presenter returns when this row is confirmed.
+    pub action: str,
+    pub enabled: bool = true,
+}
+
+pub fn MenuItem.new(label: str, action: str) -> MenuItem {
+    MenuItem { label: label.clone(), detail: Option<str>.None, action: action.clone(), enabled: true }
+}
+
+pub fn MenuItem.heading(label: str) -> MenuItem {
+    MenuItem { label: label.clone(), detail: Option<str>.None, action: "", enabled: false }
+}
+
+pub struct Menu {
+    pub title: str,
+    pub items: Vec<MenuItem>,
+    pub selected: u64,
+    pub filter: str,
+}
+
+/// Case-insensitive substring match over the row label and detail.
+fn menu_item_matches(item: MenuItem, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let low = needle.lower()
+    if item.label.lower().contains(low.clone()) { return true }
+    match item.detail {
+        .Some(d) => d.lower().contains(low),
+        .None => false,
+    }
+}
+
+pub fn Menu.open(title: str, move items: Vec<MenuItem>) -> Menu {
+    let menu = Menu { title: title.clone(), items, selected: 0, filter: "" }
+    select_first_enabled(move menu)
+}
+
+fn select_first_enabled(move m: Menu) -> Menu {
+    let filter = m.filter.clone()
+    let items = m.items.clone()
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    for item in items.view_of() {
+        if found.is_none() && item.enabled && menu_item_matches(item.clone(), filter.clone()) {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    match found {
+        .Some(index) => m.selected = index,
+        .None => {}
+    }
+    m
+}
+
+pub fn Menu.is_empty(m: Menu) -> bool { m.items.is_empty() }
+
+/// Indices of the rows currently shown (filter applied), enabled or not.
+pub fn Menu.visible_indices(m: Menu) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let filter = m.filter.clone()
+    let i: u64 = 0
+    for item in m.items.view_of() {
+        if menu_item_matches(item, filter.clone()) { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+pub fn Menu.visible_count(m: Menu) -> u64 { m.visible_indices().len() }
+
+pub fn Menu.selected_item(m: Menu) -> Option<MenuItem> {
+    m.items.get_cloned(m.selected)
+}
+
+/// Replace the filter and snap the selection to the first enabled match.
+pub fn Menu.set_filter(mut m: Menu, filter: str) {
+    m.filter = filter.clone()
+    m = select_first_enabled(move m)
+}
+
+/// Move the selection by `delta` rows, wrapping around and skipping disabled
+/// rows. With a filter active only matching rows participate.
+pub fn Menu.move_selection(mut m: Menu, delta: i64) {
+    let indices: Vec<u64> = []
+    for i in Menu.visible_indices(m).view_of() {
+        match m.items.get_cloned(i.clone()) {
+            .Some(item) => if item.enabled { indices.push(i.clone()) },
+            .None => {}
+        }
+    }
+    let n = indices.len()
+    if n == 0 { return }
+    let pos: i64 = -1
+    let i: u64 = 0
+    for idx in indices.view_of() {
+        if idx.clone() == m.selected { pos = i.to_i64() }
+        i += 1
+    }
+    if pos < 0 { pos = 0 }
+    let span = n.to_i64()
+    let next = ((pos + delta) % span + span) % span
+    m.selected = indices.get_cloned(next.to_u64()) ?? m.selected
+}
+
+pub fn Menu.selection_next(mut m: Menu) { Menu.move_selection(mut m, 1) }
+
+pub fn Menu.selection_previous(mut m: Menu) { Menu.move_selection(mut m, -1) }
+
+/// Confirm the selected row: its action, or None for a disabled/absent row.
+pub fn Menu.confirm(m: Menu) -> Option<str> {
+    match m.items.get_cloned(m.selected) {
+        .Some(item) => if item.enabled { Option<str>.Some(item.action) } else { Option<str>.None },
+        .None => Option<str>.None,
+    }
+}
+
+/// Cancel the menu: no answer is produced.
+pub fn Menu.cancel(m: Menu) -> Option<str> {
+    let _ = m
+    Option<str>.None
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot helpers (filling the three choosers)
+// ---------------------------------------------------------------------------
+
+fn client_of(m: Model, win: u32) -> Option<Client> {
+    match Model.client_location(m, win) {
+        .Some((mi, ci)) => match m.monitors.get_cloned(mi) {
+            .Some(mon) => mon.clients.get_cloned(ci),
+            .None => Option<Client>.None,
+        },
+        .None => Option<Client>.None,
+    }
+}
+
+fn all_window_ids(m: Model) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for mon in m.monitors.view_of() {
+        for c in mon.clients.view_of() { out.push(c.win) }
+    }
+    out
+}
+
+/// Rust window_menu::candidates: current window, then committed MRU history,
+/// then unvisited clients in stable id order. Hidden scratchpads and clients
+/// that decline focus are not candidates.
+pub fn window_switcher_candidates(m: Model) -> Vec<u32> {
+    let unvisited = all_window_ids(m.clone())
+    // stable insertion sort by numeric id
+    let i: u64 = 1
+    while i < unvisited.len() {
+        let key = unvisited[i]
+        let j = i
+        while j > 0 && unvisited[j - 1] > key {
+            unvisited[j] = unvisited[j - 1]
+            j -= 1
+        }
+        unvisited[j] = key
+        i += 1
+    }
+    let seen: Vec<u32> = []
+    let ordered: Vec<u32> = []
+    // selected window of the model's selected monitor
+    match Model.selected_monitor(m.clone()) {
+        .Some(mon) => match mon.selected {
+            .Some(w) => ordered.push(w),
+            .None => {}
+        },
+        .None => {}
+    }
+    for w in m.focus_history.view_of() { ordered.push(w.clone()) }
+    for w in unvisited.view_of() { ordered.push(w.clone()) }
+    let out: Vec<u32> = []
+    for w in ordered.view_of() {
+        if seen.contains(w.clone()) { continue }
+        seen.push(w.clone())
+        match client_of(m.clone(), w.clone()) {
+            .Some(c) => {
+                let hidden_scratchpad = Client.is_scratchpad(c.clone()) && !Client.is_scratchpad_visible(c.clone())
+                if !c.never_focus && !hidden_scratchpad { out.push(w.clone()) }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Candidates restricted to one monitor's bar order, MRU first. The bar order
+/// is tag-filtered, so this is the per-monitor switcher; [`window_switcher_candidates`]
+/// is the global Rust behaviour.
+pub fn window_switcher_candidates_on(m: Model, mon_id: u64) -> Vec<u32> {
+    let order = bar_client_order(m.clone(), mon_id)
+    let out: Vec<u32> = []
+    match Model.selected_monitor(m.clone()) {
+        .Some(mon) => match mon.selected {
+            .Some(w) => if order.contains(w) { out.push(w) },
+            .None => {}
+        },
+        .None => {}
+    }
+    for w in m.focus_history.view_of() {
+        if order.contains(w.clone()) && !out.contains(w.clone()) { out.push(w.clone()) }
+    }
+    for w in order.view_of() {
+        if !out.contains(w.clone()) { out.push(w.clone()) }
+    }
+    out
+}
+
+fn window_switcher_items(m: Model, windows: Vec<u32>) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    for win in windows.view_of() {
+        let title = match client_of(m.clone(), win.clone()) {
+            .Some(c) => c.title.clone(),
+            .None => "",
+        }
+        let label = if title.is_empty() { "Window ${win}" } else { title }
+        let item = MenuItem.new(label, std.text.show(win.clone()))
+        items.push(item)
+    }
+    items
+}
+
+/// Window switcher menu. `reverse` starts at the last candidate, matching the
+/// reverse Alt-Tab binding.
+pub fn window_switcher_menu(m: Model, reverse: bool) -> Menu {
+    let windows = window_switcher_candidates(m.clone())
+    let items = window_switcher_items(m, windows)
+    let menu = Menu.open("windows", move items)
+    if reverse && menu.items.len() > 1 {
+        let last = menu.items.len() - 1
+        menu.selected = last
+    }
+    menu
+}
+
+/// Per-monitor window switcher: bar client order with the MRU prefix.
+pub fn window_switcher_menu_on(m: Model, mon_id: u64, reverse: bool) -> Menu {
+    let windows = window_switcher_candidates_on(m.clone(), mon_id)
+    let items = window_switcher_items(m, windows)
+    let menu = Menu.open("windows", move items)
+    if reverse && menu.items.len() > 1 {
+        let last = menu.items.len() - 1
+        menu.selected = last
+    }
+    menu
+}
+
+/// Layout chooser menu; rows and action values come from
+/// bar.layout_menu_entries (the same labels the Rust chooser shows).
+pub fn layout_chooser_menu() -> Menu {
+    let items: Vec<MenuItem> = []
+    for (label, action) in layout_menu_entries().view_of() {
+        items.push(MenuItem.new(label.clone(), action.clone()))
+    }
+    Menu.open("Layout", move items)
+}
+
+fn mode_name(m: ClientMode) -> str {
+    if ClientMode.is_true_fullscreen(m.clone()) { return "fullscreen" }
+    if ClientMode.is_fake_fullscreen(m.clone()) { return "fake-fullscreen" }
+    if ClientMode.is_fake_armed(m.clone()) { return "fake-armed" }
+    if ClientMode.is_maximized(m.clone()) { return "maximized" }
+    if m.placement == .Floating { "floating" } else { "tiled" }
+}
+
+/// Property editor for the selected window. Each row carries the runtime
+/// config-style action string the runtime applies. `class` is not part of the
+/// Blood Client yet (reported: it only exists in the Rust model), so the title
+/// is the identity row here.
+pub fn window_properties_menu(s: CoreState) -> Menu {
+    let items: Vec<MenuItem> = []
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return Menu.open("Window", items) }
+    let c = match CoreState.client(s, win) { .Some(c) => c, .None => return Menu.open("Window", items) }
+    let title = if c.title.is_empty() { "Untitled window" } else { c.title.clone() }
+    items.push(MenuItem.heading(title))
+    let tags = c.tags
+    items.push(MenuItem.new("Tags: ${tags}", "config_set window.tags ${tags}"))
+    items.push(MenuItem.new("Mode: ${mode_name(c.mode.clone())}", "config_set window.mode ${mode_name(c.mode.clone())}"))
+    let sticky_label = if c.is_sticky { "Sticky: on" } else { "Sticky: off" }
+    items.push(MenuItem.new(sticky_label, "toggle_sticky"))
+    let border = c.border_width
+    items.push(MenuItem.new("Border width: ${border}", "config_set window.border_width ${border}"))
+    let lock_label = if c.is_locked { "Lock: on" } else { "Lock: off" }
+    items.push(MenuItem.new(lock_label, "toggle_locked"))
+    match Client.scratchpad_name(c.clone()) {
+        .Some(name) => {
+            let item = MenuItem.new("Scratchpad: ${name}", "scratchpad_restore ${name}")
+            item.detail = .Some("restore as a normal window".clone())
+            items.push(item)
+        }
+        .None => {}
+    }
+    Menu.open("Window properties", move items)
+}

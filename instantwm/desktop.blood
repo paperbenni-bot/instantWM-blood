@@ -1,0 +1,397 @@
+namespace instantwm
+
+// Desktop integration: exec/autostart, monitor hooks, wallpaper, persisted
+// config edits and config reload.
+// Ported from Rust src/startup/autostart.rs, src/startup/default_commands.rs,
+// src/hooks.rs, src/config/persist.rs and src/reload.rs.
+
+// ---------------------------------------------------------------------------
+// exec / autostart
+// ---------------------------------------------------------------------------
+
+/// Spawn one `sh -c` command detached from the WM, ignoring failures (a WM
+/// keeps running when an app is missing from PATH).
+fn spawn_shell(command: str) needs { std.sys.Process } {
+    if command.trim().is_empty() { return }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    let _ = try {
+        let opts = std.sys.SpawnOptions.piped()
+        let child = std.sys.spawn_io(cmd, opts)?
+        let detached = std.sys.IoChild.detach(move child)
+        match detached {
+            .Ok(_) => true,
+            .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                std.sys.IoChild.abort(move leaked)
+                false
+            }
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// `exec_once` commands: run at startup only.
+pub fn run_exec_once(commands: Vec<str>) needs { std.sys.Process } {
+    for command in commands.view_of() { spawn_shell(command.clone()) }
+}
+
+/// `exec` commands: run at startup and again on every config reload.
+pub fn run_exec(commands: Vec<str>) needs { std.sys.Process } {
+    for command in commands.view_of() { spawn_shell(command.clone()) }
+}
+
+/// `ins settings ensure-defaults`, which installs the default application
+/// aliases (terminal, browser, ...). The argv is returned so the runtime can
+/// spawn it through its own process service.
+pub fn ensure_default_aliases_argv() -> Vec<str> {
+    ["ins", "settings", "ensure-defaults"]
+}
+
+/// `ins autostart`, unless INSTANTWM_AUTOSTART=0. It runs in its own process
+/// group in the Rust original so the whole tree can be torn down at exit;
+/// process-group setup belongs to the runtime spawn.
+pub fn autostart_argv(enabled: bool) -> Vec<str> {
+    if enabled { ["ins", "autostart"] } else { [] }
+}
+
+/// INSTANTWM_AUTOSTART=0 disables autostart.
+pub fn autostart_enabled(value: Option<str>) -> bool {
+    match value {
+        .Some(v) => v != "0",
+        .None => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wallpaper
+// ---------------------------------------------------------------------------
+
+/// Wallpaper command for a backend: X11 uses feh, Wayland uses swaybg.
+pub fn wallpaper_argv(path: str, backend: str) -> Vec<str> {
+    if backend == "x11" {
+        ["feh", "--bg-fill", path.clone()]
+    } else {
+        ["swaybg", "-i", path.clone(), "-m", "fill"]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Monitor hooks
+// ---------------------------------------------------------------------------
+
+/// The parts of a monitor whose change is visible to monitor hooks. UI-only
+/// state (bar metrics, tags, selection) is deliberately excluded.
+pub struct MonitorSnap {
+    pub name: str,
+    pub rect: Rect,
+    pub scale: f64,
+}
+
+pub fn MonitorSnap.new(name: str, rect: Rect, scale: f64) -> MonitorSnap {
+    MonitorSnap { name: name.clone(), rect, scale }
+}
+
+/// Snapshot the monitor topology in layout order.
+pub fn snapshot_monitors(m: Model) -> Vec<MonitorSnap> {
+    let out: Vec<MonitorSnap> = []
+    for mon in m.monitors.view_of() {
+        out.push(MonitorSnap { name: mon.name.clone(), rect: mon.rect.clone(), scale: mon.scale })
+    }
+    out
+}
+
+/// Net difference between two topologies.
+pub struct TopologyChange {
+    pub disconnected: Vec<str>,
+    pub connected: Vec<str>,
+    /// Anything differs, including geometry, scale or order.
+    pub changed: bool,
+}
+
+pub fn TopologyChange.none() -> TopologyChange {
+    TopologyChange { disconnected: [], connected: [], changed: false }
+}
+
+fn monitors_equal(previous: Vec<MonitorSnap>, current: Vec<MonitorSnap>) -> bool {
+    if previous.len() != current.len() { return false }
+    let i: u64 = 0
+    while i < previous.len() {
+        let a = previous[i].clone()
+        let b = current[i].clone()
+        if a.name != b.name { return false }
+        if a.rect != b.rect { return false }
+        if a.scale != b.scale { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn diff_topology(previous: Vec<MonitorSnap>, current: Vec<MonitorSnap>) -> TopologyChange {
+    let before: Vec<str> = []
+    for m in previous.view_of() { if !m.name.is_empty() { before.push(m.name.clone()) } }
+    let after: Vec<str> = []
+    for m in current.view_of() { if !m.name.is_empty() { after.push(m.name.clone()) } }
+    let disconnected: Vec<str> = []
+    for name in before.view_of() { if !after.contains(name.clone()) { disconnected.push(name.clone()) } }
+    let connected: Vec<str> = []
+    for name in after.view_of() { if !before.contains(name.clone()) { connected.push(name.clone()) } }
+    TopologyChange {
+        disconnected,
+        connected,
+        changed: !monitors_equal(previous, current),
+    }
+}
+
+/// Events for a topology change in dispatch order: per-monitor disconnects
+/// (old order), then connects (new order), then one `monitors_changed`.
+pub fn hook_events(previous: Vec<MonitorSnap>, now: Vec<MonitorSnap>) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    if now.is_empty() { return out }
+    if previous.is_empty() { return out }
+    let change = diff_topology(previous, now)
+    if !change.changed { return out }
+    for name in change.disconnected.view_of() {
+        out.push(("monitor_disconnected".clone(), Option<str>.Some(name.clone())))
+    }
+    for name in change.connected.view_of() {
+        out.push(("monitor_connected".clone(), Option<str>.Some(name.clone())))
+    }
+    out.push(("monitors_changed".clone(), Option<str>.None))
+    out
+}
+
+/// Stateful hook driver: the first non-empty snapshot is recorded silently
+/// (startup work belongs in exec/exec_once), later ticks compare against it.
+pub struct HookTracker {
+    pub hooked_monitors: Vec<MonitorSnap>,
+}
+
+pub fn HookTracker.new() -> HookTracker {
+    HookTracker { hooked_monitors: [] }
+}
+
+pub fn HookTracker.tick(mut h: HookTracker, now: Vec<MonitorSnap>) -> Vec<(str, Option<str>)> {
+    if now.is_empty() { return [] }
+    let previous = h.hooked_monitors.clone()
+    h.hooked_monitors = now.clone()
+    if previous.is_empty() { return [] }
+    hook_events(previous, now)
+}
+
+/// One hook action with the environment the runtime must set around it.
+pub struct HookRun {
+    pub action: KeyAction,
+    pub env: Vec<(str, str)>,
+}
+
+pub fn Hook.matches(h: Hook, event: str, monitor: Option<str>) -> bool {
+    if h.event != event { return false }
+    match h.monitor {
+        .Some(want) => match monitor {
+            .Some(name) => name == want,
+            .None => false,
+        },
+        .None => true,
+    }
+}
+
+/// Resolve hook events to actions: for every event, matching hooks run in
+/// config order with INSTANTWM_HOOK_EVENT / INSTANTWM_MONITORS (and
+/// INSTANTWM_MONITOR for per-monitor events) in their environment.
+///
+/// Host Env has no setter, so this returns the actions together with the env
+/// pairs instead of running them; the runtime spawns them.
+pub fn hook_dispatch(
+    cfg: EffectiveConfig, events: Vec<(str, Option<str>)>, monitors: Vec<str>,
+) -> Vec<HookRun> {
+    let runs: Vec<HookRun> = []
+    let monitor_list = std.text.join(monitors, " ")
+    for (event, monitor) in events.view_of() {
+        for hook in cfg.hooks.view_of() {
+            if !Hook.matches(hook.clone(), event.clone(), monitor.clone()) { continue }
+            let env: Vec<(str, str)> = [
+                ("INSTANTWM_HOOK_EVENT".clone(), event.clone()),
+                ("INSTANTWM_MONITORS".clone(), monitor_list.clone()),
+            ]
+            match monitor {
+                .Some(name) => env.push(("INSTANTWM_MONITOR".clone(), name.clone())),
+                .None => {}
+            }
+            runs.push(HookRun { action: hook.action.clone(), env })
+        }
+    }
+    runs
+}
+
+// ---------------------------------------------------------------------------
+// Persisted configuration edits
+// ---------------------------------------------------------------------------
+
+/// Patch a TOML document in place, preserving comments and formatting.
+/// Each edit is `(dotted path, raw TOML value literal)`; later edits see the
+/// result of earlier ones. Only the main document is patched - never a
+/// serialization of the effective configuration.
+pub fn persist_config_edit(text: str, edits: Vec<(str, str)>) -> Result<str, str> {
+    let out = text.clone()
+    for (path, value) in edits.view_of() {
+        out = try {
+            toml.set_value(out, path.clone(), value.clone())?
+        } catch {
+            _ => return Result.Err("invalid TOML edit for '${path}'"),
+        }
+    }
+    Result.Ok(out)
+}
+
+/// Quote a string as a TOML basic string literal (for persist edits).
+pub fn toml_string(value: str) -> str {
+    let escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"${escaped}\""
+}
+
+/// Atomically replace `path` with `content`.
+pub fn write_atomic(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: [u8] = content
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+/// Read-modify-write with a concurrent-change guard: the file must still hold
+/// `old_text` when the edit is applied, and the new document is written
+/// atomically.
+pub fn persist_checked(
+    path: str, old_text: str, edits: Vec<(str, str)>,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let current = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => return Result.Err("cannot read configuration: ${path}"),
+        std.Malformed { .. } => return Result.Err("configuration is not UTF-8: ${path}"),
+    }
+    if current != old_text {
+        return Result.Err("configuration changed during edit, retry")
+    }
+    let updated = persist_config_edit(current, edits)?
+    try { write_atomic(path, updated.clone())? } catch {
+        std.sys.IoError { .. } => return Result.Err("cannot write configuration: ${path}"),
+    }
+    Result.Ok(updated)
+}
+
+// ---------------------------------------------------------------------------
+// Reload
+// ---------------------------------------------------------------------------
+
+/// Rust Monitor::retain_tag_count: discard stored views that reference tags
+/// removed by a config reload. The active view is checked by the caller.
+pub fn Monitor.retain_tag_count(mut m: Monitor, count: u32) {
+    let allowed = tag_all(count)
+    let active = Monitor.selected_tags(m.clone())
+    let i: u64 = 0
+    while i < 2 {
+        let view = m.tag_set[i] & allowed
+        m.tag_set[i] = if view == 0 { active } else { view }
+        i += 1
+    }
+    match m.prev_tag {
+        .Some(t) => if t > count { m.prev_tag = .None },
+        .None => {}
+    }
+    let per_tag: Map<u32, PerTagState> = Map.new()
+    m.per_tag.for_each { (mask: u32, state: PerTagState) -> () =>
+        if mask & (4294967295u32 ^ allowed) == 0 { per_tag.insert(mask, state.clone()) }
+    }
+    m.per_tag = move per_tag
+    let history: Map<u32, Vec<u32>> = Map.new()
+    m.focus_history.for_each { (mask: u32, wins: Vec<u32>) -> () =>
+        if mask & (4294967295u32 ^ allowed) == 0 { history.insert(mask, wins.clone()) }
+    }
+    m.focus_history = move history
+    match m.overview {
+        .Some(ov) => {
+            let ov2 = ov.clone()
+            ov2.saved_tags = ov.saved_tags & allowed
+            m.overview = .Some(ov2)
+        }
+        .None => {}
+    }
+}
+
+/// Install a fully resolved configuration on a live state.
+///
+/// A tag-count reduction is rejected when any window (including a
+/// scratchpad's saved tags) or any monitor's selected view still uses a
+/// removed tag. On success every monitor is re-seeded from the new template.
+pub fn apply_config_to_state(mut s: CoreState, next: EffectiveConfig) -> Result<(), str> {
+    let new_count = next.tags.count
+    let allowed = tag_all(new_count)
+    for mon in s.model.monitors.view_of() {
+        for c in mon.clients.view_of() {
+            let ordinary = match c.scratchpad {
+                .Some(sp) => sp.restore.tags,
+                .None => c.tags,
+            }
+            if ordinary & (4294967295u32 ^ allowed) != 0 {
+                let detail = if Client.is_scratchpad(c) { "saved scratchpad tags" } else { "tags" }
+                return Result.Err("cannot reduce tags.count to ${new_count}: window ${c.win} has removed ${detail}")
+            }
+        }
+        if Monitor.selected_tags(mon) & (4294967295u32 ^ allowed) != 0 {
+            return Result.Err("cannot reduce tags.count to ${new_count}: output '${mon.name}' has a removed tag selected")
+        }
+    }
+
+    s.config = next.clone()
+    let show_bottom_bar = next.bar.show_bottom
+    let template = tag_template(next.tags)
+    let mi: u64 = 0
+    let mons = s.model.monitors.clone()
+    for mon in mons.view_of() {
+        let mon2 = mon.clone()
+        mon2.show_bottom_bar = show_bottom_bar
+        // Bar tag-display policy is resolved in bar.blood (not part of this
+        // port); keep the monitor's existing policy state.
+        Monitor.retain_tag_count(mut mon2, new_count)
+        mon2.tags = template.clone()
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
+        mi += 1
+    }
+    // normalize the current mode against the new mode set
+    match s.mode {
+        .Named(name) => if s.config.modes.lookup(name.clone()).is_none() { s.mode = .Default },
+        _ => {}
+    }
+    Result.Ok(())
+}
+
+/// Re-read and install the configuration file. On any error the active
+/// configuration is kept and false is returned.
+pub fn reload_config(mut s: CoreState) -> bool needs { std.sys.Host } {
+    let path = config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
+    let text = match path {
+        .Some(p) => {
+            let present = try { std.sys.Fs.exists(p.clone())? } catch { std.sys.IoError { .. } => return false }
+            if present {
+                try { std.sys.Fs.read_text(p)? } catch {
+                    std.sys.IoError { .. } => return false,
+                    std.Malformed { .. } => return false,
+                }
+            } else {
+                // No file: reload the built-in defaults, like the Rust loader.
+                ""
+            }
+        }
+        .None => "",
+    }
+    reload_from_text(mut s, text, std.sys.Env.var("XKB_DEFAULT_LAYOUT"), std.sys.Env.var("XKB_DEFAULT_VARIANT"))
+}
+
+/// Install a configuration document on a live state. Parse errors keep the
+/// active configuration; a rejected install (tag reduction) keeps it too.
+pub fn reload_from_text(
+    mut s: CoreState, text: str, env_layout: Option<str>, env_variant: Option<str>,
+) -> bool {
+    let loaded = parse_config(text, env_layout, env_variant)
+    if !loaded.errors.is_empty() { return false }
+    match apply_config_to_state(mut s, loaded.config) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
