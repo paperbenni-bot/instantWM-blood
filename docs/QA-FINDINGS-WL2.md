@@ -164,9 +164,13 @@ or parity question).
 
 ### Medium / low / open
 
-7. **OPEN (medium, nested Wayland — reserved ipc/runtime) — IPC
+7. **FIXED (medium, nested Wayland; fixed on later branches) — IPC
    `RunAction layout_menu` / `window_menu` / `window_properties` still spawn
    missing helper binaries.**
+   Fix: IPC pending effects pass through `intercept_menu_spawns`, which opens
+   the instantmenu chooser and preserves any effects from `wm_menu_open`
+   (same path as key/bar). Test: `direct menu action spawns are intercepted
+   into the instantmenu chooser`.
    `qa3_ipc action layout_menu` logs `instantwm: cannot launch
    'instantwm-layout-menu': No such file or directory`; same for
    `window_menu` (`instantwm-window-menu`). Keyboard/mouse paths go through
@@ -215,6 +219,13 @@ or parity question).
    root `_NET_CURRENT_DESKTOP`/`_NET_WM_DESKTOP`/`_NET_WM_STATE` messages,
    modal/fullscreen atom mirroring, X geometry on fullscreen, and a real
    `xterm -fullscreen` entering true fullscreen through EWMH.
+   **Follow-up `wt/qares`:** XWayland `WM_TAKE_FOCUS` delivery is now
+   implemented in `wayland_xwayland.c` (`xwl_send_take_focus` on
+   `xwl_focus_win`, mirroring X11 `send_take_focus`: only clients advertising
+   `WM_TAKE_FOCUS` in `WM_PROTOCOLS` receive the ClientMessage with
+   `CURRENT_TIME`). Native test: `nested XWayland sends WM_TAKE_FOCUS to
+   advertising clients` (advertising client receives the message; removing the
+   protocol stops delivery).
 
 9. **OPEN (low, perf — reserved runtime/runtime.blood) — `layout_all` now
    raises every visible client on each dirty-layout pass.**
@@ -258,6 +269,32 @@ or parity question).
       (matches documented "hand of cards" intentional overlap).
     - XWayland fullscreen kept the client's original 1 px X border width in
       `xwininfo` while the model reports border 0; visual WM border is 0.
+
+## 1b. Follow-up residual fixes (branch `wt/qares`, base 4252850)
+
+- **XWayland `WM_TAKE_FOCUS` (item 8 residual) FIXED** — `xwl_focus_win` now
+  sends the ICCCM `WM_TAKE_FOCUS` ClientMessage to X11 clients advertising it
+  in `WM_PROTOCOLS`, alongside the server focus request; non-advertising
+  clients get no message. Native test: `nested XWayland sends WM_TAKE_FOCUS to
+  advertising clients`.
+- **Overview card off-screen clipping FIXED** — unscaled card sizes and the
+  intentional overlapping card-hand behaviour are kept, but card origins are
+  clamped inside the work area when the card fits and anchored top-left when
+  oversized. Tests: `large overview cards clamp inside the work area and keep
+  overlapping`, `oversized overview cards anchor their visible top-left inside
+  the work area`.
+- **16 px bottom gesture strip clipping FIXED** — the strip now paints only
+  its status background and centered grab-handle pill (Rust
+  `build_bottom_bar_buffers` parity) instead of clipped full bar text. Test:
+  `bottom bar paints a background and centered handle without clipped text`.
+- **Systray `LayoutUpdated` auto-refetch FIXED** — open tray menus refetch the
+  DBusMenu layout once per signal and only replace/dirty the model when rows
+  actually changed (no loop). Tests: `tray LayoutUpdated queues one refresh and
+  applies changed rows`, private-bus `LayoutUpdated` flag assertion.
+- **Super+client thresholded drag promotion (H6 residual), CSD
+  `_NET_WM_MOVERESIZE`, themed active-grab cursors** — same backend-neutral
+  runtime fixes and tests as `wt/qares` X11 (see QA-FINDINGS-X11.md section
+  1b).
 
 ## 2. Verified behaviour (no bug found)
 

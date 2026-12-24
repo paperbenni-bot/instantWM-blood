@@ -133,37 +133,52 @@ fn client_press_focus(mut rt: Runtime, win: u32, button: u8, c: Client) -> Vec<E
     out
 }
 
-/// Begin the configured ClientMoveDrag action: tiled windows arm the tree
-/// move/reorder drag, floating windows use the shared FloatDrag move policy.
+/// Arm a thresholded Super+client drag (Rust begin_thresholded_client_drag):
+/// the press stays a click until the pointer crosses DRAG_THRESHOLD, then
+/// update_title_drag hands off to FloatDrag/tiled move/tree resize. The
+/// pointer grab is taken immediately so motion/release reach the runtime on
+/// every backend.
+fn client_begin_threshold_drag(
+    mut rt: Runtime, win: u32, button: u8, p: Point, c: Client,
+) -> Vec<Effect> needs { Backend } {
+    let fx = client_press_focus(mut rt, win, button, c.clone())
+    if pointer_gesture_active(rt) { return fx }
+    if button == 3u8 && ClientMode.is_true_fullscreen(c.mode) { return fx }
+    match title_drag_begin(rt.state, win, button, .Client, p, true) {
+        .Some(d) => {
+            rt.pointer.title_drag = Option<TitleDrag>.Some(d)
+            clear_hover_offer(mut rt)
+            set_pointer_cursor(mut rt, CURSOR_LEFT_PTR)
+            Backend.grab_drag_pointer(CURSOR_LEFT_PTR)
+        }
+        .None => {}
+    }
+    fx
+}
+
+/// Begin the configured ClientMoveDrag action: Super+LMB arms the thresholded
+/// move drag (click preserved, floating hand-off to FloatDrag, tiled to the
+/// tree move policy).
 fn client_begin_move_drag(
     mut rt: Runtime, win: u32, button: u8, p: Point, c: Client,
 ) -> Vec<Effect> needs { Backend } {
-    if pointer_gesture_active(rt) { return client_press_focus(mut rt, win, button, c) }
-    match tiled_move_begin(rt.state, win, button, p) {
-        .Some(d) => {
-            clear_hover_offer(mut rt)
-            rt.tiled_move = Option<TiledMoveDrag>.Some(d)
-            let _ = pointer_grab_begin(mut rt)
-            set_pointer_cursor(mut rt, CURSOR_GRABBING)
-            client_press_focus(mut rt, win, button, c)
-        }
-        .None => match begin_float_move_drag(mut rt, win, button, p) {
-            .Some(fx) => fx,
-            .None => client_press_focus(mut rt, win, button, c),
-        },
-    }
+    client_begin_threshold_drag(mut rt, win, button, p, c)
 }
 
-/// Begin the configured ResizeMouseFromCursor / ResizeSelectedAspect action:
-/// tiled seams arm the tree resize, floating windows resize through FloatDrag
-/// (the aspect variant preserves the window's start aspect ratio).
+/// Begin the configured ResizeMouseFromCursor / ResizeSelectedAspect action.
+/// Super+RMB (resize_mouse_from_cursor) arms the same thresholded drag and
+/// resolves edges on threshold crossing; the aspect variant starts
+/// immediately anchored top-left (Rust resize_aspect_mouse).
 fn client_begin_resize_drag(
     mut rt: Runtime, win: u32, button: u8, p: Point, c: Client, aspect: bool,
 ) -> Vec<Effect> needs { Backend } {
+    if !aspect {
+        return client_begin_threshold_drag(mut rt, win, button, p, c)
+    }
     if pointer_gesture_active(rt) { return client_press_focus(mut rt, win, button, c) }
     let tiled_edges = tiled_resize_edges_at(rt.state, win, p)
-    let use_tiled_for_aspect = aspect && !hover_accepts_floating_resize(rt.state, c.clone())
-    if ResizeEdges.any(tiled_edges) && (!aspect || use_tiled_for_aspect) {
+    let use_tiled_for_aspect = !hover_accepts_floating_resize(rt.state, c.clone())
+    if ResizeEdges.any(tiled_edges) && use_tiled_for_aspect {
         match tiled_resize_begin(rt.state, win, button, tiled_edges, p) {
             .Some(d) => {
                 clear_hover_offer(mut rt)
@@ -177,14 +192,7 @@ fn client_begin_resize_drag(
     }
     if hover_accepts_floating_resize(rt.state, c.clone()) {
         clear_hover_offer(mut rt)
-        let kind = if aspect {
-            FloatDragKind.ResizeAspect
-        } else {
-            let hit = Point { x: p.x - c.geo.x, y: p.y - c.geo.y }
-            let edges = resize_edges_from_hit(Size { w: c.geo.w, h: c.geo.h }, hit)
-            FloatDragKind.Resize(edges)
-        };
-        match float_drag_begin(rt.state, win, button, kind, p) {
+        match float_drag_begin(rt.state, win, button, FloatDragKind.ResizeAspect, p) {
             .Some(d) => {
                 rt.float_drag = Option<FloatDrag>.Some(d)
                 let shape = float_drag_cursor(d)

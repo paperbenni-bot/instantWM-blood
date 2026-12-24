@@ -221,6 +221,33 @@ pub fn refresh_properties(mut s: CoreState, props: WindowProps) -> Vec<Effect> {
     refresh_properties_outcome(mut s, props).effects
 }
 
+/// Decoded `_NET_WM_MOVERESIZE` request (CSD client edge grip/title drag).
+@derive(std.Eq, std.Show, std.Copy)
+pub enum MoveresizeAction {
+    Ignore,
+    Move,
+    Resize(ResizeEdges),
+}
+
+/// EWMH `_NET_WM_MOVERESIZE` direction numbers: 0 move, 1..8 size edges in
+/// clockwise order (top-left, top, top-right, right, bottom-right, bottom,
+/// bottom-left, left); 9/10 keyboard variants and 11 cancel are not pointer
+/// drags and are ignored.
+pub fn moveresize_action(direction: u32) -> MoveresizeAction {
+    match direction {
+        0u32 => MoveresizeAction.Move,
+        1u32 => MoveresizeAction.Resize(ResizeEdges { left: true, right: false, top: true, bottom: false }),
+        2u32 => MoveresizeAction.Resize(ResizeEdges { left: false, right: false, top: true, bottom: false }),
+        3u32 => MoveresizeAction.Resize(ResizeEdges { left: false, right: true, top: true, bottom: false }),
+        4u32 => MoveresizeAction.Resize(ResizeEdges { left: false, right: true, top: false, bottom: false }),
+        5u32 => MoveresizeAction.Resize(ResizeEdges { left: false, right: true, top: false, bottom: true }),
+        6u32 => MoveresizeAction.Resize(ResizeEdges { left: false, right: false, top: false, bottom: true }),
+        7u32 => MoveresizeAction.Resize(ResizeEdges { left: true, right: false, top: false, bottom: true }),
+        8u32 => MoveresizeAction.Resize(ResizeEdges { left: true, right: false, top: false, bottom: false }),
+        _ => MoveresizeAction.Ignore,
+    }
+}
+
 /// EWMH client messages (from the backend's atom decoding).
 pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> Vec<Effect>
     needs { Backend } {
@@ -323,6 +350,9 @@ pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> 
             // the semantic variants below
             net_wm_state(mut rt, win, action, first, second)
         }
+        .NetWmMoveresize { win: w, x_root, y_root, direction, button } => {
+            net_wm_moveresize(mut rt, w, x_root, y_root, direction, button)
+        }
         .TrayRequest { win: w } => {
             // The X11 host embeds the icon before the event reaches the
             // runtime; record the dock request and refresh the bar so scene
@@ -337,6 +367,130 @@ pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> 
             }
             []
         }
+    }
+}
+
+/// Start the interactive move for a `_NET_WM_MOVERESIZE` request. Tiled
+/// clients in a tiled lens use the tree move drag; floating clients use the
+/// shared FloatDrag move policy.
+fn net_wm_moveresize_move(
+    mut rt: Runtime, win: u32, button: u8, p: Point,
+) -> Vec<Effect> needs { Backend } {
+    match tiled_move_begin(rt.state, win, button, p) {
+        .Some(d) => {
+            clear_hover_offer(mut rt)
+            rt.tiled_move = Option<TiledMoveDrag>.Some(d)
+            let _ = pointer_grab_begin(mut rt)
+            set_pointer_cursor(mut rt, CURSOR_GRABBING)
+            return hover_focus_raise(mut rt, win)
+        }
+        .None => {}
+    }
+    match begin_float_move_drag(mut rt, win, button, p) {
+        .Some(fx) => fx,
+        .None => hover_focus_raise(mut rt, win),
+    }
+}
+
+/// Start the interactive resize for a `_NET_WM_MOVERESIZE` direction: tiled
+/// seams resize the tree, floating windows use FloatDrag with the requested
+/// edge set, and a tiled window with no matching seam promotes to floating
+/// (mirroring the Super+right-drag fallback).
+fn net_wm_moveresize_resize(
+    mut rt: Runtime, win: u32, button: u8, p: Point, c: Client, edges: ResizeEdges,
+) -> Vec<Effect> needs { Backend } {
+    if hover_accepts_floating_resize(rt.state, c.clone()) {
+        clear_hover_offer(mut rt)
+        match float_drag_begin(rt.state, win, button, FloatDragKind.Resize(edges), p) {
+            .Some(d) => {
+                rt.float_drag = Option<FloatDrag>.Some(d)
+                let shape = float_drag_cursor(d)
+                set_pointer_cursor(mut rt, shape)
+                Backend.grab_drag_pointer(shape)
+            }
+            .None => {}
+        }
+        return hover_focus_raise(mut rt, win)
+    }
+    let mon_id = match Model.monitor_of_client(rt.state.model, win) {
+        .Some(id) => id,
+        .None => return hover_focus_raise(mut rt, win),
+    };
+    let avail = ResizeEdges.none()
+    match drag_view_of(rt.state, mon_id) {
+        .Some(view) => {
+            let pt = view.1
+            if pt.presentation == .Tiled {
+                let hit = Point { x: p.x - c.geo.x, y: p.y - c.geo.y }
+                let size = Size { w: c.geo.w, h: c.geo.h }
+                avail = available_resize_edges(
+                    edges,
+                    tree_can_resize_side(pt.tree.clone(), win, .Left),
+                    tree_can_resize_side(pt.tree.clone(), win, .Right),
+                    tree_can_resize_side(pt.tree.clone(), win, .Top),
+                    tree_can_resize_side(pt.tree, win, .Bottom),
+                    hit, size,
+                )
+            }
+        }
+        .None => {}
+    }
+    if ResizeEdges.any(avail) {
+        match tiled_resize_begin(rt.state, win, button, avail, p) {
+            .Some(d) => {
+                clear_hover_offer(mut rt)
+                rt.tiled_resize = Option<TiledTreeResize>.Some(d)
+                let _ = pointer_grab_begin(mut rt)
+                set_pointer_cursor(mut rt, edge_cursor(avail))
+                return hover_focus_raise(mut rt, win)
+            }
+            .None => {}
+        }
+    }
+    let out: Vec<Effect> = []
+    if !ClientMode.is_normal_floating(c.mode) {
+        for e in set_placement(mut rt.state.model, win, true).view_of() { out.push(e.clone()) }
+        rt.dirty_layout = true
+    }
+    clear_hover_offer(mut rt)
+    match float_drag_begin(rt.state, win, button, FloatDragKind.Resize(edges), p) {
+        .Some(d) => {
+            rt.float_drag = Option<FloatDrag>.Some(d)
+            let shape = float_drag_cursor(d)
+            set_pointer_cursor(mut rt, shape)
+            Backend.grab_drag_pointer(shape)
+        }
+        .None => {}
+    }
+    for e in hover_focus_raise(mut rt, win).view_of() { out.push(e.clone()) }
+    out
+}
+
+/// Runtime handling for EWMH `_NET_WM_MOVERESIZE` (CSD edge grips/title
+/// drags): decode the direction, then start the appropriate move/resize drag.
+fn net_wm_moveresize(
+    mut rt: Runtime, win: u32, x_root: i32, y_root: i32, direction: u32, button: u32,
+) -> Vec<Effect> needs { Backend } {
+    let c = match managed_client_of(rt.state.model, win) {
+        .Some(c) => c,
+        .None => return [],
+    };
+    if ClientMode.is_true_fullscreen(c.mode) { return [] }
+    if pointer_gesture_active(rt) { return [] }
+    let action = moveresize_action(direction)
+    if action == .Ignore { return [] }
+    let b = if button == 0u32 {
+        1u8
+    } else if button > 9u32 {
+        return []
+    } else {
+        button.to_u8()
+    };
+    let p = Point { x: x_root, y: y_root }
+    match action {
+        .Ignore => [],
+        .Move => net_wm_moveresize_move(mut rt, win, b, p),
+        .Resize(edges) => net_wm_moveresize_resize(mut rt, win, b, p, c, edges),
     }
 }
 

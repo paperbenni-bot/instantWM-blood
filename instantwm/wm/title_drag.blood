@@ -53,12 +53,15 @@ pub struct TitleDrag {
     pub grab_geo: Rect,
     /// Pointer position the move anchors on.
     pub move_start: Point,
+    /// Resize edges for a title-origin resize (bar-title right = bottom-right).
+    pub resize_edges: ResizeEdges,
 }
 
 /// Arm a title press for `win` (Rust `title_drag_begin`). `origin` is
 /// `BarTitle` for a bar cell and `Client` for a Super+client drag.
 pub fn title_drag_begin(
     s: CoreState, win: u32, button: u8, origin: TitleDragOrigin, start: Point,
+    suppress_click_action: bool,
 ) -> Option<TitleDrag> {
     let c = match managed_client_of(s.model, win) { .Some(c) => c, .None => return Option<TitleDrag>.None }
     let monitor_id = match Model.monitor_of_client(s.model, win) { .Some(id) => id, .None => return Option<TitleDrag>.None }
@@ -68,11 +71,12 @@ pub fn title_drag_begin(
         tags: Monitor.selected_tags(mon.clone()),
         was_focused: mon.selected == Option<u32>.Some(win),
         was_hidden: c.is_hidden,
-        suppress_click_action: false,
+        suppress_click_action,
         phase: .Armed,
         move_kind: .None,
         grab_geo: c.geo,
         move_start: start,
+        resize_edges: ResizeEdges.none(),
     })
 }
 
@@ -246,7 +250,7 @@ pub fn title_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32) -> Vec
     // A capture owns the pointer: the passive hover offer is invalidated
     // atomically with the start (Rust begin()).
     clear_hover_offer(mut rt)
-    match title_drag_begin(rt.state, win, button, .BarTitle, Point { x, y }) {
+    match title_drag_begin(rt.state, win, button, .BarTitle, Point { x, y }, false) {
         .Some(d) => {
             rt.pointer.title_drag = Option<TitleDrag>.Some(d)
             rt.dirty_bar = true
@@ -351,7 +355,13 @@ fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: bool)
         }
     }
     if d.button == 3u8 && manual {
-        let edges = ResizeEdges { left: false, right: true, top: false, bottom: true }
+        // Bar-title right drag keeps its established bottom-right handle;
+        // Super+right-drag (client origin) resizes from the pointer's quadrant.
+        let edges = if d.origin == .Client && d.suppress_click_action {
+            tiled_resize_edges_at(rt.state, d.win, p)
+        } else {
+            ResizeEdges { left: false, right: true, top: false, bottom: true }
+        }
         match tiled_resize_begin(rt.state, d.win, d.button, edges, p) {
             .Some(tr) => {
                 rt.tiled_resize = Option<TiledTreeResize>.Some(tr)
@@ -378,11 +388,41 @@ fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: bool)
     }
     for e in title_promote(mut rt, d.win).view_of() { fx.push(e.clone()) }
     let geo = match managed_client_of(rt.state.model, d.win) { .Some(c) => c.geo, .None => d.grab_geo }
+    if d.origin == .Client {
+        // Super+client drags hand off to the shared FloatDrag policy once the
+        // threshold is crossed: left moves, right resizes from the pressed
+        // quadrant (Rust title_drag_start / begin_move_drag).
+        let kind = if d.button == 3u8 {
+            let local = Point { x: d.start.x - geo.x, y: d.start.y - geo.y }
+            FloatDragKind.Resize(resize_edges_from_hit(Size { w: geo.w, h: geo.h }, local))
+        } else {
+            FloatDragKind.Move
+        };
+        match float_drag_begin(rt.state, d.win, d.button, kind, d.start) {
+            .Some(fd) => {
+                rt.pointer.title_drag = Option<TitleDrag>.None
+                rt.float_drag = Option<FloatDrag>.Some(fd)
+                clear_hover_offer(mut rt)
+                let shape = float_drag_cursor(fd)
+                set_pointer_cursor(mut rt, shape)
+                Backend.grab_drag_pointer(shape)
+            }
+            .None => { rt.pointer.title_drag = Option<TitleDrag>.None }
+        }
+        rt.dirty_bar = true
+        return fx
+    }
     let anchor = title_clamp_into(d.start, geo)
     if anchor != d.start { fx.push(.WarpPointer { x: anchor.x, y: anchor.y }) }
     let kind = if d.button == 3u8 { TitleMoveKind.Resize } else { TitleMoveKind.Free }
+    let edges = if kind == .Resize {
+        ResizeEdges { left: false, right: true, top: false, bottom: true }
+    } else {
+        ResizeEdges.none()
+    };
     rt.pointer.title_drag = Option<TitleDrag>.Some(TitleDrag {
-        phase: .Moving, move_kind: kind, grab_geo: geo, move_start: anchor, last: p, ..d
+        phase: .Moving, move_kind: kind, grab_geo: geo, move_start: anchor,
+        resize_edges: edges, last: p, ..d
     })
     rt.dirty_bar = true
     // A left title drag moves; it projects the shared active move-drag
@@ -417,10 +457,21 @@ fn title_move_update(mut rt: Runtime, d: TitleDrag, p: Point) -> Vec<Effect> nee
             // delta, top-bar snap, then magnetic work-area edge snapping.
             // Resizes stay raw; neither is hard-clamped into the work area.
             let geo = match d.move_kind {
-                .Resize => Rect {
-                    x: d.grab_geo.x, y: d.grab_geo.y,
-                    w: if d.grab_geo.w + dx < 1 { 1 } else { d.grab_geo.w + dx },
-                    h: if d.grab_geo.h + dy < 1 { 1 } else { d.grab_geo.h + dy },
+                .Resize => {
+                    let edges = if ResizeEdges.any(d.resize_edges) {
+                        d.resize_edges
+                    } else {
+                        ResizeEdges { left: false, right: true, top: false, bottom: true }
+                    };
+                    let (x, w) = drag_resize_axis(
+                        d.grab_geo.x, d.grab_geo.w, dx, FLOAT_DRAG_MIN_SIZE,
+                        edges.left, edges.right,
+                    );
+                    let (y, h) = drag_resize_axis(
+                        d.grab_geo.y, d.grab_geo.h, dy, FLOAT_DRAG_MIN_SIZE,
+                        edges.top, edges.bottom,
+                    );
+                    Rect { x, y, w, h }
                 },
                 _ => {
                     let pos = move_drag_position(

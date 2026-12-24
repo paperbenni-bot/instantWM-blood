@@ -189,6 +189,7 @@ test "x11 backend client message decoding" {
     a.net_wm_desktop = 12u64
     a.net_current_desktop = 13u64
     a.net_system_tray_opcode = 14u64
+    a.net_wm_moveresize = 15u64
 
     let state = WmEvent {
         kind: EV_CLIENT_MESSAGE, win: 77u64, atom: 10u64,
@@ -229,6 +230,16 @@ test "x11 backend client message decoding" {
     }
     assert client_message_of(tray, a) == Option<ClientMsgKind>.Some(
         ClientMsgKind.TrayRequest { win: 333u32 },
+    )
+
+    let move_resize = WmEvent {
+        kind: EV_CLIENT_MESSAGE, win: 88u64, atom: 15u64,
+        data: [150i64, 160i64, 5i64, 1i64, 1i64], ..WmEvent.zero()
+    }
+    assert client_message_of(move_resize, a) == Option<ClientMsgKind>.Some(
+        ClientMsgKind.NetWmMoveresize {
+            win: 88u32, x_root: 150i32, y_root: 160i32, direction: 5u32, button: 1u32,
+        },
     )
 
     // Unknown message type: dropped.
@@ -620,6 +631,40 @@ fn x11_test_messages(handle: u64, win: u64, type_atom: u64) -> (u64, i64) needs 
         }
     }
     (n, first)
+}
+
+test "x11 active grab cursor reuses the themed root cursor" {
+    provide { XcbHost, std.sys.Host } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+
+        // Every shape resolves to one cached themed cursor; the active grab
+        // and root installation receive that same cursor XID.
+        let shapes: [u32; 4] = [68u32, 14u32, 138u32, 52u32]
+        let seen: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+        let i: u64 = 0
+        while i < 4u64 {
+            let shape = shapes[i]
+            assert XcbHost.set_cursor(shape) == 1
+            let root_cursor = XcbHost.test_last_root_cursor()
+            assert root_cursor != 0u32
+            assert XcbHost.grab_pointer(scr.root.to_u64(), shape) == 1
+            let grab_cursor = XcbHost.test_last_grab_cursor()
+            assert grab_cursor == root_cursor
+            let _ = XcbHost.ungrab_pointer()
+            // Re-requesting the shape hits the cache (same XID).
+            assert XcbHost.set_cursor(shape) == 1
+            assert XcbHost.test_last_root_cursor() == root_cursor
+            seen[i] = root_cursor
+            i += 1u64
+        }
+        // Distinct shapes map to distinct themed cursors.
+        assert seen[0] != seen[1] && seen[1] != seen[2] && seen[2] != seen[3]
+        assert XcbHost.error_count(h) == 0u32
+    }
 }
 
 test "x11 backend native host roundtrip" {
@@ -1027,35 +1072,21 @@ test "x11 backend tiled drag reorders the tree" {
                 x: Rect.center_x(slot1), y: Rect.center_y(slot1), mods: MOD_SUPER,
             })
             apply_effects(press)
-            assert rt.tiled_move.is_some()
+            assert rt.pointer.title_drag.is_some()
+            assert rt.tiled_move.is_none()
 
-            // Warp onto the neighbour and feed the real motion events the
-            // grab delivers until the drag has planned a target.
-            let _ = XcbHost.warp_pointer(Rect.center_x(slot2), Rect.center_y(slot2))
-            let rounds: u64 = 0
-            while rounds < 32u64 {
-                // A round trip orders the warp before the event poll.
-                let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
-                let _ = XcbHost.get_geometry(scr.root.to_u64(), mut g)
-                let guard: u64 = 0
-                loop {
-                    match Backend.next_event() {
-                        .Some(ev) => {
-                            let effects = handle_event(mut rt, ev)
-                            apply_effects(effects)
-                        }
-                        .None => break,
-                    }
-                    guard += 1u64
-                    if guard > 256u64 { break }
-                }
-                rounds += 1u64
-                let planned = match rt.tiled_move.clone() {
-                    .Some(d) => d.target.is_some(),
-                    .None => false,
-                }
-                if planned { break }
-            }
+            // Cross the drag threshold first (the press alone stays a click),
+            // then move onto the neighbour to plan the swap target.
+            let crossed = handle_event(mut rt, .Motion {
+                x: Rect.center_x(slot1) + DRAG_THRESHOLD + 2i32,
+                y: Rect.center_y(slot1),
+            })
+            apply_effects(crossed)
+            assert rt.tiled_move.is_some()
+            let planned_fx = handle_event(mut rt, .Motion {
+                x: Rect.center_x(slot2), y: Rect.center_y(slot2),
+            })
+            apply_effects(planned_fx)
             let planned = match rt.tiled_move.clone() {
                 .Some(d) => d.target.is_some(),
                 .None => false,
@@ -2101,7 +2132,89 @@ test "x11 active window client message focuses the event window" {
     }
 }
 
-// EWMH _NET_WM_STATE action 2 toggles from the current state once (Rust
+test "x11 net wm moveresize client message starts runtime move and resize drags" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = x11_fixture_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            rt.state.config.window.ffm = .Off
+            Backend.grab_bindings([], compiled_mouse_binds())
+            Backend.flush()
+            let win = x11_fixture_window(200i32, 150i32, 300i32, 200i32)
+            if win == 0u32 { Runtime.close(move rt); return }
+            defer { let _ = XcbHost.kill(win.to_u64()) }
+            let c = Client.new(win)
+            c.tags = tag_raw(tag_single(1))
+            c.mode.placement = .Floating
+            c.geo = Rect { x: 200i32, y: 150i32, w: 300i32, h: 200i32 }
+            c.border_width = 3i32
+            c.old_border_width = 3i32
+            let _ = Model.add_client(mut rt.state.model, 1u64, move c)
+            apply_effects([
+                .Configure { win, rect: Rect { x: 200i32, y: 150i32, w: 300i32, h: 200i32 } },
+                .SetBorder { win, width: 3i32 },
+            ])
+            Backend.flush()
+            let moveresize = XcbHost.intern_atom(h, b"_NET_WM_MOVERESIZE")
+            assert moveresize != 0u64
+
+            // Direction 0: move.
+            let move_msg: [i64; 5] = [150i64, 150i64, 0i64, 1i64, 1i64]
+            let _ = XcbHost.send_client_message_slice(win.to_u64(), moveresize, move_msg)
+            let _ = XcbHost.flush(h);
+            x11_fixture_pump(mut rt, scr.root, 3u64)
+            match rt.float_drag {
+                .Some(d) => assert d.kind == FloatDragKind.Move,
+                .None => assert false,
+            }
+            assert rt.state.selected_window() == Option<u32>.Some(win)
+            let fx = handle_event(mut rt, .Motion { x: 170i32, y: 160i32 })
+            apply_effects(fx)
+            Backend.flush()
+            let g1 = x11_fixture_geometry(win)
+            assert g1.x == 220i32 && g1.y == 160i32 && g1.w == 300i32 && g1.h == 200i32
+            let rel = handle_event(mut rt, .ButtonRelease {
+                target: ButtonTarget.Root, button: 1u8, x: 170i32, y: 160i32,
+            })
+            apply_effects(rel)
+            assert rt.float_drag.is_none()
+
+            // Direction 5: bottom-right corner resize.
+            let resize_msg: [i64; 5] = [170i64, 160i64, 5i64, 1i64, 1i64]
+            let _ = XcbHost.send_client_message_slice(win.to_u64(), moveresize, resize_msg)
+            let _ = XcbHost.flush(h);
+            x11_fixture_pump(mut rt, scr.root, 3u64)
+            match rt.float_drag {
+                .Some(d) => match d.kind {
+                    .Resize(edges) => assert edges.right && edges.bottom
+                        && !edges.left && !edges.top,
+                    _ => assert false,
+                },
+                .None => assert false,
+            }
+            let fx2 = handle_event(mut rt, .Motion { x: 190i32, y: 170i32 })
+            apply_effects(fx2)
+            Backend.flush()
+            let g2 = x11_fixture_geometry(win)
+            assert g2.x == 220i32 && g2.y == 160i32 && g2.w == 320i32 && g2.h == 210i32
+            let rel2 = handle_event(mut rt, .ButtonRelease {
+                target: ButtonTarget.Root, button: 1u8, x: 190i32, y: 170i32,
+            })
+            apply_effects(rel2)
+            assert rt.float_drag.is_none()
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+// EWMH _NET_WM_STATE action 2 toggles from the current state once (Rust// EWMH _NET_WM_STATE action 2 toggles from the current state once (Rust
 // handle_net_wm_state), so a fullscreen client that asks to toggle leaves
 // fullscreen instead of staying fullscreen through remove-then-add.
 test "x11 fullscreen toggle client message leaves fullscreen" {
@@ -3097,7 +3210,9 @@ test "x11 client window grabs drive super move and resize" {
             // tiled move drag; dropping on the neighbour swaps the tree.
             x11_fixture_run_xdotool([
                 "keydown", "Super_L", "mousemove", "${cx1}", "${cy1}",
-                "mousedown", "1", "sleep", "0.2", "mousemove", "${cx2}", "${cy2}",
+                "mousedown", "1", "sleep", "0.1",
+                "mousemove", "${cx1 + 10i32}", "${cy1}", "sleep", "0.1",
+                "mousemove", "${cx2}", "${cy2}",
                 "sleep", "0.4", "mouseup", "1", "keyup", "Super_L",
             ])
             let saw_drag = false
@@ -3189,7 +3304,9 @@ test "x11 client window grabs drive super right resize" {
             let before_w2 = x11_fixture_client(rt.state.model, w2).geo
             x11_fixture_run_xdotool([
                 "keydown", "Super_L", "mousemove", "${px}", "${py}",
-                "mousedown", "3", "sleep", "0.2", "mousemove", "${px + 120i32}", "${py}",
+                "mousedown", "3", "sleep", "0.1",
+                "mousemove", "${px + 10i32}", "${py}", "sleep", "0.1",
+                "mousemove", "${px + 120i32}", "${py}",
                 "sleep", "0.4", "mouseup", "3", "keyup", "Super_L",
             ])
             let saw_resize = false
@@ -3260,7 +3377,9 @@ test "x11 floating super right drag anchors the grabbed left and top edges" {
             let py = g0.y + 30i32
             x11_fixture_run_xdotool([
                 "keydown", "Super_L", "mousemove", "${px}", "${py}",
-                "mousedown", "3", "sleep", "0.2", "mousemove", "${px + 80i32}", "${py + 50i32}",
+                "mousedown", "3", "sleep", "0.1",
+                "mousemove", "${px + 10i32}", "${py + 10i32}", "sleep", "0.1",
+                "mousemove", "${px + 80i32}", "${py + 50i32}",
                 "sleep", "0.4", "mouseup", "3", "keyup", "Super_L",
             ])
             let moved = false

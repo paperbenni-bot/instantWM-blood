@@ -407,28 +407,32 @@ uint64_t wm_create_overlay_window(int32_t x, int32_t y, int32_t w, int32_t h,
     return win;
 }
 
-/* Create (once) and install the root cursor for an X cursor shape. */
+/* Test helper: create an ordinary mapped-by-caller client window on this
+ * connection (not override-redirect), so native XWayland tests can advertise
+ * WM_PROTOCOLS and watch ClientMessages arrive on this connection. */
+uint64_t wm_test_create_client_window(int32_t w, int32_t h) {
+    if (!host_ready()) return 0;
+    xcb_window_t win = xcb_generate_id(g_host.conn);
+    xcb_void_cookie_t cookie = xcb_create_window_checked(
+        g_host.conn, XCB_COPY_FROM_PARENT, win, g_host.root, 0, 0,
+        (uint16_t)(w > 0 ? w : 1), (uint16_t)(h > 0 ? h : 1), 0,
+        XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT, 0, NULL);
+    if (!check_void(cookie)) return 0;
+    return (uint64_t)win;
+}
+
+/* Install the root cursor for an X cursor shape through the same themed
+ * cache used by active pointer grabs (x11_input.c). */
 int32_t wm_set_cursor(uint32_t shape) {
-    if (g_host.dpy == NULL) return 0;
-    Cursor cursor = 0;
-    for (int i = 0; i < g_host.cursor_count; i++) {
-        if (g_host.cursors[i].shape == shape) {
-            cursor = g_host.cursors[i].cursor;
-            break;
-        }
-    }
-    if (cursor == 0) {
-        cursor = XCreateFontCursor(g_host.dpy, shape);
-        if (cursor == 0) return 0;
-        if (g_host.cursor_count < WM_MAX_CURSORS) {
-            g_host.cursors[g_host.cursor_count].shape = shape;
-            g_host.cursors[g_host.cursor_count].cursor = cursor;
-            g_host.cursor_count++;
-        }
-    }
-    XDefineCursor(g_host.dpy, DefaultRootWindow(g_host.dpy), cursor);
-    XFlush(g_host.dpy);
-    return 1;
+    if (!host_ready()) return 0;
+    xcb_cursor_t cursor = wm_cursor_for_shape(shape);
+    if (cursor == XCB_NONE) return 0;
+    uint32_t values[1] = { cursor };
+    int32_t rc = check_void(xcb_change_window_attributes_checked(
+        g_host.conn, g_host.root, XCB_CW_CURSOR, values));
+    wm_cursor_note_root(cursor);
+    xcb_flush(g_host.conn);
+    return rc;
 }
 
 /* Insert (1) or delete (0) `win` from the save set. */

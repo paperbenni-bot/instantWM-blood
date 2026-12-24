@@ -15,7 +15,10 @@ design decision). Severity is user impact.
 
 ### Critical / high
 
-1. **OPEN (critical, X11) — Bar receives no mouse clicks at all.**
+1. **FIXED (critical, X11; fixed after this pass) — Bar receives no mouse clicks at all.**
+   Fix: `X11Backend.MapWin` preserves the bar/helper event mask (BAR_EVENT_MASK)
+   instead of overwriting it with the client mask. Regression test (native):
+   `x11 bar MapWin preserves button mask and delivers clicks to Bar`.
    `x11_backend.blood` `MapWin` calls `select_input(win, CLIENT_EVENT_MASK)`
    (StructureNotify/FocusChange/PropertyChange only) for every mapped window,
    including bars. `paint_bars_tray` applies `MapWin(mon.bar_win)` on every
@@ -30,8 +33,14 @@ design decision). Severity is user impact.
    Suspected fix: do not overwrite the bar event mask in `MapWin` (or skip
    `select_input` for `BarList` windows); belongs in `backend/x11_backend.blood`.
 
-2. **OPEN (critical, X11) — Client-window mouse bindings and click-to-focus
+2. **FIXED (critical, X11; fixed after this pass) — Client-window mouse bindings and click-to-focus
    are swallowed by clients.**
+   Fix: ClientWin chords and plain click-to-focus are installed as passive
+   grabs on every managed client window (`x11_grab_client_buttons`), with
+   content clicks replayed after focus. Regression tests (native):
+   `x11 client window grabs focus on plain click`, `x11 client window grabs
+   drive super move and resize`, `x11 config-derived grabs dispatch super
+   shift toggle and custom root chord`.
    `grab_bindings` installs `ButtonTarget.ClientWin` passive grabs on the root
    window only (comment: managed-window list is not exposed to the Backend
    interface). Clients that select ButtonPress (xterm, gtk) never deliver the
@@ -199,9 +208,17 @@ design decision). Severity is user impact.
 
 ### Medium / low / open
 
-14. **OPEN (critical, X11 menus; runtime/runtime.blood + x11_window.c) —
+14. **FIXED (critical, X11 menus; fixed after this pass) —
     Closing a WM-owned menu kills the WM's X connection; menus are not
     mouse/keyboard usable.**
+    Current status: `KillWin` destroys windows owned by the WM connection
+    instead of calling `XKillClient` on itself; menu overlay masks are
+    preserved; choosers are external instantmenu processes (so they own their
+    pointer/keyboard input) and IPC/action spawns are intercepted into the
+    chooser. Regression tests: `x11 KillWin destroys WM-owned windows without
+    killing the connection`, `direct menu action spawns are intercepted into
+    the instantmenu chooser`, `wayland key policy consumes menu and overview
+    keys`.
     - `wm_menu_close` emits `.KillWin(menu_win)`; X11 `KillWin` calls
       `XKillClient`, which kills the client owning the window — the WM itself.
       Repro: Alt+Tab opens window switcher; Super+Down then Super+Return

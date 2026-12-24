@@ -1139,6 +1139,122 @@ test "nested XWayland publishes root EWMH properties and syncs client state" {
     }
 }
 
+test "nested XWayland sends WM_TAKE_FOCUS to advertising clients" {
+    provide { WlHost, XcbHost, XwlHost, std.sys.Host, DbusHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let disp = WlHost.x11_display(h)
+        if disp < 0i32 { return }
+        provide { WaylandBackend(h) } {
+            let scr: WmwlScreen = WmwlScreen { width: 0i32, height: 0i32 }
+            let _ = WlHost.screen(h, mut scr)
+            let state = xwt_state_for(scr.width, scr.height)
+            let rt = Runtime.new(move state, StatusSource.new(), IpcServer.empty())
+            sync_backend_protocols(rt.state.clone())
+
+            let _ = WlHost.x11_start(h)
+            let ready = false
+            let wait_ready: u64 = 0u64
+            while wait_ready < 800u64 && !ready {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                xwt_pump_events(mut rt, h, 1u64)
+                if WlHost.x11_ready(h) == 1i32 { ready = true }
+                wait_ready += 1u64
+            }
+            if !ready { Runtime.close(move rt); return }
+
+            let dpy = display_env(disp.to_u32())
+            let dpy_bytes = std.bytes.of_str(dpy.clone())
+            let xh = XcbHost.open(dpy_bytes.view_of())
+            if xh == 0u64 { Runtime.close(move rt); return }
+            defer { XcbHost.close(xh) }
+            let sm: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+            if XcbHost.screen(xh, mut sm) != 1 { Runtime.close(move rt); return }
+
+            let protocols = XcbHost.intern_atom(xh, b"WM_PROTOCOLS")
+            let take = XcbHost.intern_atom(xh, b"WM_TAKE_FOCUS")
+            assert protocols != 0u64 && take != 0u64
+
+            let win_raw = XcbHost.test_create_client_window(120i32, 80i32)
+            if win_raw == 0u64 { Runtime.close(move rt); return }
+            let win = win_raw.to_u32()
+            defer { let _ = XcbHost.kill(win_raw) }
+            let advert: [u32; 1] = [take.to_u32()]
+            let _ = XcbHost.change_property32(win_raw, protocols, XA_ATOM, advert)
+            let _ = XcbHost.map(win_raw)
+            let _ = XcbHost.flush(xh)
+
+            // Wait for the XWM MapRequest to be adopted by the runtime.
+            let adopted: u64 = 0u64
+            while adopted < 800u64 && Model.client_count(rt.state.model) == 0u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                xwt_pump_events(mut rt, h, 1u64)
+                adopted += 1u64
+            }
+            if Model.client_count(rt.state.model) == 0u64 { Runtime.close(move rt); return }
+            let wm_win = xwt_first_win(rt.state.model)
+            assert wm_win != 0u32
+            xwt_pump_events(mut rt, h, 2u64)
+
+            // Focus delivers the ICCCM client message.
+            let (_, ffx) = focus_commit(mut rt.state.model, 1u64, Option<u32>.Some(wm_win))
+            apply_effects(ffx)
+            let _ = WlHost.flush(h)
+            xwt_pump_events(mut rt, h, 2u64)
+            let got = false
+            let rounds: u64 = 0u64
+            while rounds < 200u64 && !got {
+                let geo: WmGeometry = WmGeometry { x: 0, y: 0, w: 0, h: 0, border: 0 }
+                let _ = XcbHost.get_geometry(win_raw, mut geo)
+                let guard: u64 = 0u64
+                loop {
+                    let ev: WmEvent = WmEvent.zero()
+                    if XcbHost.poll_event(xh, mut ev) != 1 { break }
+                    if ev.kind == EV_CLIENT_MESSAGE && ev.win == win_raw
+                        && ev.atom == protocols && ev.data[0] == take.to_i64() {
+                        got = true
+                    }
+                    guard += 1u64
+                    if guard > 128u64 { break }
+                }
+                if !got { std.sys.Clock.sleep(std.time.millis(5i64)) }
+                rounds += 1u64
+            }
+            assert got
+
+            // A client that no longer advertises WM_TAKE_FOCUS gets nothing.
+            let _ = XcbHost.delete_property(win_raw, protocols)
+            let _ = XcbHost.flush(xh)
+            let (_, ffx2) = focus_commit(mut rt.state.model, 1u64, Option<u32>.Some(wm_win))
+            apply_effects(ffx2)
+            let _ = WlHost.flush(h)
+            xwt_pump_events(mut rt, h, 2u64)
+            let extra = 0u64
+            let rounds2: u64 = 0u64
+            while rounds2 < 40u64 {
+                let geo: WmGeometry = WmGeometry { x: 0, y: 0, w: 0, h: 0, border: 0 }
+                let _ = XcbHost.get_geometry(win_raw, mut geo)
+                let guard: u64 = 0u64
+                loop {
+                    let ev: WmEvent = WmEvent.zero()
+                    if XcbHost.poll_event(xh, mut ev) != 1 { break }
+                    if ev.kind == EV_CLIENT_MESSAGE && ev.win == win_raw
+                        && ev.atom == protocols {
+                        extra += 1u64
+                    }
+                    guard += 1u64
+                    if guard > 128u64 { break }
+                }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                rounds2 += 1u64
+            }
+            assert extra == 0u64
+            Runtime.close(move rt)
+        }
+    }
+}
+
 test "nested XWayland xterm -fullscreen enters fullscreen via EWMH" {
     provide { WlHost, XcbHost, XwlHost, std.sys.Host, DbusHost } {
         let h = WlHost.open_headless(b"", 640i32, 480i32)

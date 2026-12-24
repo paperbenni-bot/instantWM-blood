@@ -6,6 +6,7 @@
  */
 
 #include "x11_host.h"
+#include <xcb/xcb_cursor.h>
 
 /* ------------------------------------------------------------------------- */
 /* Keyboard                                                                   */
@@ -168,32 +169,85 @@ int32_t wm_ungrab_buttons(uint64_t win) {
     return 1;
 }
 
-/* xcb-owned copy of an X cursor-font shape. The drawing host's Xlib cursor
- * ids belong to a different X client connection and cannot be passed to
- * xcb_grab_pointer from the xcb connection. */
-static xcb_connection_t *g_xcb_cursor_conn = NULL;
-static uint32_t g_xcb_cursor_shapes[WM_MAX_CURSORS];
-static xcb_cursor_t g_xcb_cursors[WM_MAX_CURSORS];
-static int g_xcb_cursor_count = 0;
+/* Themed cursor cache shared by root/bar cursor changes and active pointer
+ * grabs. xcb-cursor loads the user's configured Xcursor theme (falling back
+ * to the core "cursor" font), so both paths display the same glyph and size
+ * on the same xcb connection. */
+static xcb_connection_t *g_cursor_conn = NULL;
+static xcb_cursor_context_t *g_cursor_ctx = NULL;
+static uint32_t g_cursor_shapes[WM_MAX_CURSORS];
+static xcb_cursor_t g_cursor_ids[WM_MAX_CURSORS];
+static int g_cursor_count = 0;
+static uint32_t g_last_root_cursor = 0;
+static uint32_t g_last_grab_cursor = 0;
 
-static xcb_cursor_t xcb_cursor_for_shape(uint32_t shape) {
-    if (g_xcb_cursor_conn != g_host.conn) {
-        g_xcb_cursor_conn = g_host.conn;
-        g_xcb_cursor_count = 0;
+static const char *cursor_name_for_shape(uint32_t shape) {
+    switch (shape) {
+        case 34u: return "crosshair";
+        case 52u: return "fleur";
+        case 60u: return "hand2";
+        case 116u: return "sb_v_double_arrow";
+        case 108u: return "sb_h_double_arrow";
+        case 138u: return "top_side";
+        case 16u: return "bottom_side";
+        case 96u: return "right_side";
+        case 70u: return "left_side";
+        case 134u: return "top_left_corner";
+        case 136u: return "top_right_corner";
+        case 14u: return "bottom_right_corner";
+        case 12u: return "bottom_left_corner";
+        default: return "left_ptr";
     }
-    for (int i = 0; i < g_xcb_cursor_count; i++) {
-        if (g_xcb_cursor_shapes[i] == shape) return g_xcb_cursors[i];
+}
+
+void wm_cursors_release(void) {
+    if (g_cursor_ctx != NULL) {
+        xcb_cursor_context_free(g_cursor_ctx);
+        g_cursor_ctx = NULL;
     }
-    xcb_font_t font = xcb_generate_id(g_host.conn);
-    xcb_open_font(g_host.conn, font, (uint16_t)(sizeof("cursor") - 1), "cursor");
-    xcb_cursor_t cursor = xcb_generate_id(g_host.conn);
-    xcb_create_glyph_cursor(g_host.conn, cursor, font, font, (uint16_t)shape,
-                            (uint16_t)(shape + 1), 0xffff, 0xffff, 0xffff, 0, 0, 0);
-    xcb_close_font(g_host.conn, font);
-    if (g_xcb_cursor_count < WM_MAX_CURSORS) {
-        g_xcb_cursor_shapes[g_xcb_cursor_count] = shape;
-        g_xcb_cursors[g_xcb_cursor_count] = cursor;
-        g_xcb_cursor_count++;
+    g_cursor_conn = NULL;
+    g_cursor_count = 0;
+    g_last_root_cursor = 0;
+    g_last_grab_cursor = 0;
+}
+
+void wm_cursor_note_root(xcb_cursor_t cursor) { g_last_root_cursor = (uint32_t)cursor; }
+void wm_cursor_note_grab(xcb_cursor_t cursor) { g_last_grab_cursor = (uint32_t)cursor; }
+uint32_t wm_test_last_root_cursor(void) { return g_last_root_cursor; }
+uint32_t wm_test_last_grab_cursor(void) { return g_last_grab_cursor; }
+
+xcb_cursor_t wm_cursor_for_shape(uint32_t shape) {
+    if (!host_ready() || shape == 0u) return XCB_NONE;
+    if (g_cursor_conn != g_host.conn) {
+        wm_cursors_release();
+        g_cursor_conn = g_host.conn;
+    }
+    for (int i = 0; i < g_cursor_count; i++) {
+        if (g_cursor_shapes[i] == shape) return g_cursor_ids[i];
+    }
+    if (g_cursor_ctx == NULL && g_host.screen != NULL) {
+        if (xcb_cursor_context_new(g_host.conn, g_host.screen, &g_cursor_ctx) < 0) {
+            g_cursor_ctx = NULL;
+        }
+    }
+    xcb_cursor_t cursor = XCB_NONE;
+    if (g_cursor_ctx != NULL) {
+        cursor = xcb_cursor_load_cursor(g_cursor_ctx, cursor_name_for_shape(shape));
+    }
+    if (cursor == XCB_NONE) {
+        /* Same-connection core-font fallback (kept for servers/themes where
+         * libxcb-cursor cannot resolve the name). */
+        xcb_font_t font = xcb_generate_id(g_host.conn);
+        xcb_open_font(g_host.conn, font, (uint16_t)(sizeof("cursor") - 1), "cursor");
+        cursor = xcb_generate_id(g_host.conn);
+        xcb_create_glyph_cursor(g_host.conn, cursor, font, font, (uint16_t)shape,
+                                (uint16_t)(shape + 1), 0xffff, 0xffff, 0xffff, 0, 0, 0);
+        xcb_close_font(g_host.conn, font);
+    }
+    if (cursor != XCB_NONE && g_cursor_count < WM_MAX_CURSORS) {
+        g_cursor_shapes[g_cursor_count] = shape;
+        g_cursor_ids[g_cursor_count] = cursor;
+        g_cursor_count++;
     }
     return cursor;
 }
@@ -205,7 +259,8 @@ static xcb_cursor_t xcb_cursor_for_shape(uint32_t shape) {
 int32_t wm_grab_pointer(uint64_t win, uint32_t cursor_shape) {
     if (!host_ready()) return 0;
     xcb_cursor_t cursor = XCB_NONE;
-    if (cursor_shape != 0u) cursor = xcb_cursor_for_shape(cursor_shape);
+    if (cursor_shape != 0u) cursor = wm_cursor_for_shape(cursor_shape);
+    wm_cursor_note_grab(cursor);
     xcb_grab_pointer_reply_t *reply = xcb_grab_pointer_reply(
         g_host.conn,
         xcb_grab_pointer(g_host.conn, 0, (xcb_window_t)win,

@@ -345,6 +345,13 @@ int32_t wm_test_send_button(uint64_t win, uint32_t kind, int32_t x, int32_t y,
 uint64_t wm_create_bar_window(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t background);
 uint64_t wm_create_overlay_window(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t background);
 int32_t wm_set_cursor(uint32_t shape);
+void wm_cursors_release(void);
+xcb_cursor_t wm_cursor_for_shape(uint32_t shape);
+void wm_cursor_note_root(xcb_cursor_t cursor);
+void wm_cursor_note_grab(xcb_cursor_t cursor);
+uint32_t wm_test_last_root_cursor(void);
+uint32_t wm_test_last_grab_cursor(void);
+uint64_t wm_test_create_client_window(int32_t w, int32_t h);
 int32_t wm_change_save_set(uint64_t win, uint32_t insert);
 int32_t wm_set_selection_owner(uint64_t win, uint64_t atom);
 

@@ -31,6 +31,8 @@ pub enum TrayMenuCommand {
     Click(u64),
     /// Close without an answer.
     Close,
+    /// Re-fetch the open DBusMenu layout after LayoutUpdated.
+    Refresh,
 }
 
 /// Apply one poll's tray/portal changes to the runtime: upsert/remove items,
@@ -52,6 +54,14 @@ pub fn apply_dbus_changes(mut rt: Runtime, changes: DbusChanges) needs { Backend
     rt.icon_cache_len = rt.icon_theme.cache_len()
     rt.icon_miss_len = rt.icon_theme.miss_len()
     if changes.bar_dirty { rt.dirty_bar = true }
+    if changes.tray_menu_layout_updated && rt.tray_menu.is_some()
+        && rt.tray_menu_owner.is_some() {
+        let has_refresh = false
+        for cmd in rt.pending_tray_menu.view_of() {
+            if cmd == TrayMenuCommand.Refresh { has_refresh = true }
+        }
+        if !has_refresh { rt.pending_tray_menu.push(TrayMenuCommand.Refresh) }
+    }
     for (id, _ts) in changes.shortcut_activations.view_of() {
         match rt.shortcut_table.lookup(id.clone()) {
             .Some(action) => {
@@ -177,9 +187,42 @@ fn tray_menu_queue_action(mut rt: Runtime, action: str) {
     }
 }
 
+/// Structural equality of two tray menu models (used to ignore no-op
+/// LayoutUpdated re-fetches and avoid repaint/refresh loops).
+pub fn tray_menus_equal(a: Menu, b: Menu) -> bool {
+    if a.title != b.title || a.items.len() != b.items.len() { return false }
+    let i: u64 = 0
+    while i < a.items.len() {
+        let ai = a.items[i]
+        let bi = b.items[i]
+        if ai.label != bi.label || ai.action != bi.action || ai.enabled != bi.enabled
+            || ai.detail != bi.detail {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Replace the open tray menu model with a newly fetched DBusMenu level.
+/// Returns whether the visible rows changed; no-op layouts leave dirty_bar
+/// and the model untouched.
+pub fn tray_menu_apply_nodes(mut rt: Runtime, nodes: Vec<MenuNode>) -> bool {
+    if rt.tray_menu_owner.is_none() { return false }
+    let next = menu_from_nodes(nodes, "Tray")
+    match rt.tray_menu.clone() {
+        .Some(current) => if tray_menus_equal(current, next.clone()) { return false },
+        .None => {}
+    }
+    rt.tray_menu = Option<Menu>.Some(next)
+    rt.dirty_bar = true
+    true
+}
+
 /// Run one queued tray-menu command against the live tray connection.
 fn tray_menu_run(mut rt: Runtime, cmd: TrayMenuCommand) needs { DbusHost } {
     let conn = rt.dbus.tray_conn
+    let mark_dirty = true
     match cmd {
         .Activate(id) => match rt.tray_menu_owner.clone() {
             .Some(owner) => {
@@ -221,8 +264,29 @@ fn tray_menu_run(mut rt: Runtime, cmd: TrayMenuCommand) needs { DbusHost } {
             }
         }
         .Close => { rt.tray_menu = Option<Menu>.None },
+        .Refresh => {
+            mark_dirty = false
+            // Only refresh an open, bar-hosted menu with a known DBusMenu
+            // owner. No AboutToShow here: GetLayout alone re-reads the rows,
+            // and unchanged rows leave the model/dirty flag untouched.
+            if rt.tray_menu.is_some() && conn != 0u64 {
+                match rt.tray_menu_owner.clone() {
+                    .Some(owner) => {
+                        match sni_get_layout(conn, owner.service, owner.menu_path, 0i32) {
+                            .Some(reply) => {
+                                let nodes = decode_menu_reply(reply)
+                                DbusHost.message_unref(reply)
+                                let _ = tray_menu_apply_nodes(mut rt, nodes)
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
     }
-    rt.dirty_bar = true
+    if mark_dirty { rt.dirty_bar = true }
 }
 
 // ---------------------------------------------------------------------------

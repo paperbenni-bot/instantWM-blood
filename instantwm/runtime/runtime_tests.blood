@@ -955,16 +955,14 @@ test "tray changes update the runtime model" {
             tray_added: [runtime_fixture_tray_item("org.kde.a")],
             tray_removed: [],
             bar_dirty: true,
-            shortcut_activations: [],
-        }
+            shortcut_activations: [], tray_menu_layout_updated: false }
         apply_dbus_changes(mut rt, changes)
         assert rt.tray_items.len() == 1u64
         assert rt.dirty_bar
 
         rt.dirty_bar = false
         let removal = DbusChanges {
-            tray_added: [], tray_removed: ["org.kde.a"], bar_dirty: true, shortcut_activations: [],
-        }
+            tray_added: [], tray_removed: ["org.kde.a"], bar_dirty: true, shortcut_activations: [], tray_menu_layout_updated: false }
         apply_dbus_changes(mut rt, removal)
         assert rt.tray_items.is_empty()
         assert rt.dirty_bar
@@ -1005,8 +1003,7 @@ test "apply_dbus_changes resolves themed tray icons and records TrayRequest" {
         let item = StatusNotifierItem.empty("org.kde.theme", "/StatusNotifierItem")
         item.icon_name = "app"
         let changes = DbusChanges {
-            tray_added: [item], tray_removed: [], bar_dirty: true, shortcut_activations: [],
-        }
+            tray_added: [item], tray_removed: [], bar_dirty: true, shortcut_activations: [], tray_menu_layout_updated: false }
         apply_dbus_changes(mut rt, changes)
         assert rt.tray_items.len() == 1u64
         match rt.tray_items[0].resolved_icon.clone() {
@@ -1030,6 +1027,70 @@ test "apply_dbus_changes resolves themed tray icons and records TrayRequest" {
     }
 }
 
+test "tray LayoutUpdated queues one refresh and applies changed rows" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = runtime_fixture_state()
+        let rt = Runtime.new_with_dbus(
+            move s, StatusSource.new(), IpcServer.empty(), DbusRuntime.empty(), "x11",
+        )
+        let items: Vec<MenuItem> = [MenuItem.new("Open", "activate:1")]
+        rt.tray_menu = Option<Menu>.Some(Menu.open("Tray", move items))
+        rt.tray_menu_owner = Option<TrayMenuOwner>.Some(TrayMenuOwner {
+            service: "org.test", menu_path: "/Menu",
+        })
+        rt.dirty_bar = false
+        let change = DbusChanges {
+            tray_added: [], tray_removed: [], bar_dirty: false,
+            shortcut_activations: [], tray_menu_layout_updated: true,
+        }
+        apply_dbus_changes(mut rt, change)
+        assert rt.pending_tray_menu.len() == 1u64
+        assert rt.pending_tray_menu[0] == TrayMenuCommand.Refresh
+        // Repeated signals coalesce into one queued refresh (no loop).
+        let change2 = DbusChanges {
+            tray_added: [], tray_removed: [], bar_dirty: false,
+            shortcut_activations: [], tray_menu_layout_updated: true,
+        }
+        apply_dbus_changes(mut rt, change2)
+        assert rt.pending_tray_menu.len() == 1u64
+
+        // Identical fetched rows do not dirty/repaint the bar.
+        let same = MenuNode.empty(1i32)
+        same.label = "Open"
+        rt.dirty_bar = false
+        assert !tray_menu_apply_nodes(mut rt, [same.clone()])
+        assert !rt.dirty_bar
+        // Changed rows replace the model once; repeating the same rows is a
+        // no-op again.
+        let changed = MenuNode.empty(2i32)
+        changed.label = "Settings"
+        assert tray_menu_apply_nodes(mut rt, [changed.clone()])
+        assert rt.dirty_bar
+        match rt.tray_menu.clone() {
+            .Some(m) => {
+                assert m.items.len() == 1u64
+                assert m.items[0].label == "Settings"
+                assert m.items[0].action == "activate:2"
+            }
+            .None => assert false,
+        }
+        rt.dirty_bar = false
+        assert !tray_menu_apply_nodes(mut rt, [changed])
+        assert !rt.dirty_bar
+
+        // With no open menu owner a LayoutUpdated signal queues nothing.
+        rt.tray_menu_owner = Option<TrayMenuOwner>.None
+        let cmds_before = rt.pending_tray_menu.len()
+        let change3 = DbusChanges {
+            tray_added: [], tray_removed: [], bar_dirty: false,
+            shortcut_activations: [], tray_menu_layout_updated: true,
+        }
+        apply_dbus_changes(mut rt, change3)
+        assert rt.pending_tray_menu.len() == cmds_before
+        Runtime.close(move rt)
+    }
+}
+
 test "portal activations dispatch through the shortcut table" {
     provide { FakeBackendLive, std.sys.Host, DbusHost } {
         let s = runtime_fixture_state()
@@ -1039,8 +1100,7 @@ test "portal activations dispatch through the shortcut table" {
         rt.shortcut_table.insert("focus-next", named_action("focus_next"))
         let activation = DbusChanges {
             tray_added: [], tray_removed: [], bar_dirty: false,
-            shortcut_activations: [("focus-next", 7u64)],
-        }
+            shortcut_activations: [("focus-next", 7u64)], tray_menu_layout_updated: false }
         apply_dbus_changes(mut rt, activation)
         assert rt.dirty_bar
 
@@ -1048,8 +1108,7 @@ test "portal activations dispatch through the shortcut table" {
         rt.dirty_bar = false
         let unknown = DbusChanges {
             tray_added: [], tray_removed: [], bar_dirty: false,
-            shortcut_activations: [("nope", 8u64)],
-        }
+            shortcut_activations: [("nope", 8u64)], tray_menu_layout_updated: false }
         apply_dbus_changes(mut rt, unknown)
         assert !rt.dirty_bar
         Runtime.close(move rt)

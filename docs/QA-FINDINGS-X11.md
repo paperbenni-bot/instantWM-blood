@@ -179,36 +179,47 @@ documented only (reserved area or design decision). Severity is user impact.
 
 ### Low / open / design questions (not changed)
 
-- **Cursors on active hover grabs use unthemed 16x16 core-font glyphs while
-  root/bar cursors use themed 24x24 Xcursor glyphs.** Because
-  `wm_grab_pointer` builds its cursor with `xcb_create_glyph_cursor` while
-  `wm_set_cursor` uses Xlib `XCreateFontCursor` (libXcursor themed), border
-  resize arrows switch size/style from the desktop arrow. Shapes are distinct
-  and functional; a follow-up could cache Xlib themed cursors for grabs.
+- **FIXED on `wt/qares` — active-grab cursors share the themed root cache**:
+  `x11_input.c` resolves every cursor shape once through libxcb-cursor
+  (`xcb_cursor_context_new`/`xcb_cursor_load_cursor`, with an xcb glyph
+  fallback) on the xcb connection; both root/bar cursor installation
+  (`xcb_change_window_attributes` CW_CURSOR) and `wm_grab_pointer` reuse that
+  cache, so active hover/grab resize cursors match the root themed glyphs and
+  size. Native test: `x11 active grab cursor reuses the themed root cursor`
+  (root and grab XIDs are identical per shape and distinct across shapes).
 - **Config reload `window.border_width_px` only affects newly mapped clients**
   (existing clients keep `old_border_width`, matching Rust). If a user expects
   `Reload` / `config set` to restyle existing borders, that is a design
   decision (`shots/140_reload_gaps_fixed.png` shows gaps applying to existing
   windows while the new border width applies only to the newly spawned xclock).
-- **CSD/GTK edge grip press inside the window does not resize**: dragging the
-  last pixel of a borderless gtk3-demo sends no WM resize (GTK may request
-  `_NET_WM_MOVERESIZE`, which neither Rust nor this port handles); resizing
-  works through the 30 px outward band as in Rust. UX question whether to
-  implement `_NET_WM_MOVERESIZE` for CSD clients.
-- **Overview cards preserve unscaled sizes and can extend off-screen right/
-  bottom** (e.g. xterm card at x=1000..1794 on 1600 width in
-  `shots/101_overview_fixed.png`). Prior QA recorded the overlapping card-hand
-  look as intentional; the off-screen clipping of the rightmost/bottom card is
-  worth a design decision if the hand is kept.
+- **FIXED on `wt/qares` — CSD/GTK edge grip press now resizes**: the X11
+  backend interns/decodes `_NET_WM_MOVERESIZE` ClientMessages (`x_root`,
+  `y_root`, direction 0 move / 1..8 edges, button) and the runtime starts the
+  matching FloatDrag move/resize or tiled move/tree-resize drag (fullscreen
+  and invalid directions ignored). Tests: pure `x11 backend client message
+  decoding`, runtime `moveresize directions map to move and edge resize`,
+  `net wm moveresize starts floating move and corner resize drags`,
+  `net wm moveresize on a tiled client starts the tree move drag`, native
+  `x11 net wm moveresize client message starts runtime move and resize drags`.
+  (XWayland XWM does not decode it yet.)
+- **FIXED on `wt/qares` — overview cards no longer clip off-screen**: unscaled
+  card sizes are preserved and the overlapping card-hand look remains
+  intentional, but card origins are clamped so a card that fits the work area
+  stays fully inside it; cards larger than the work area anchor their top-left
+  corner at the work origin instead of being pushed off-screen. Tests:
+  `large overview cards clamp inside the work area and keep overlapping`,
+  `oversized overview cards anchor their visible top-left inside the work area`.
 - **Dragging a floating window by its title/bar cell to the bottom of the
   screen allows it to move partially off-screen** (observed xclock content
   y=600, outer bottom 1033 on 900 px screen; `shots/58_title_move_mid.png`).
   Matches Rust's unclamped active free move (`free_move_geometry` clamps only
   previews); decide whether to hard-clamp final free moves.
-- **Bottom gesture strip is 16 px tall and re-renders the full bar text at that
-  height** (`shots/115_bottom_bar.png`, `zoom_bottom_left.png`): tags/close icon
-  are legible but vertically clipped. Model default is 16 px and may be
-  intentional parity; flag for design review.
+- **FIXED on `wt/qares` — bottom gesture strip paints only its strip content**:
+  the 16 px height is kept (Rust UI metrics parity), but the bottom bar window
+  now paints the status background plus the centered blended grab-handle pill
+  (matching Rust `build_bottom_bar_buffers` / the X11 indicator window) instead
+  of full bar tags/titles/status rows that were vertically clipped. Test:
+  `bottom bar paints a background and centered handle without clipped text`.
 - **Tooling note — `scripts/analyze_screenshots.py` does not pass on this
   tree**: 63 checks, 51 PASS, 12 FAIL. Border-colour checks expect #89B4FA on
   every border, but focus-aware border colours from commit 54454b9 make
@@ -220,6 +231,33 @@ documented only (reserved area or design decision). Severity is user impact.
   switch lie": adding maximize to a tiled window is a visual no-op and removing
   it floats the window centered (observed xterm 402,141 790x644). Parity with
   Rust `apply_maximize_intent_on`; documented as UX question only.
+
+## 1b. Follow-up QA residual fixes (branch `wt/qares`, base 4252850)
+
+- **Super+client thresholded drag promotion (H6 residual) FIXED**: Super+LMB/RMB
+  on clients (and configured `client_move_drag` / `resize_mouse_from_cursor`
+  chords) now arm a `TitleDrag` capture and stay a click until
+  `DRAG_THRESHOLD` (5 px) Manhattan motion; release below the threshold leaves
+  geometry/tree untouched (Super+click focus preserved). Past the threshold
+  tiled windows enter the tree move/tree resize drag, floating windows hand off
+  to the shared `FloatDrag` move or hit-edge resize policy. Tests: `super left
+  client drag arms as a click until the threshold`, `super left floating drag
+  promotes to FloatDrag past the threshold`, `super right floating drag arms
+  before edge-anchored resize`; existing native X11 xdotool Super+LMB/RMB drag
+  tests updated with a threshold-crossing motion sample and passing.
+- **CSD `_NET_WM_MOVERESIZE` FIXED** (pure decode + runtime + native X11 test,
+  details above).
+- **Themed active-grab cursors FIXED** (native test, details above).
+- **Overview card off-screen clipping and 16 px bottom-strip clipping FIXED**
+  (details above).
+- **Systray DBusMenu `LayoutUpdated` auto-refetch FIXED**: `DbusChanges` now
+  carries `tray_menu_layout_updated`; when a bar-hosted tray menu is open the
+  runtime queues one `TrayMenuCommand.Refresh` per signal (coalesced), fetches
+  `GetLayout` (no `AboutToShow`), updates the menu model only when rows changed
+  (no repaint/refresh loop), and leaves identical layouts untouched. Tests:
+  `tray LayoutUpdated queues one refresh and applies changed rows` (runtime),
+  and the private-bus embedded watcher test asserts the layout-updated change
+  flag.
 
 ## 2. User flows exercised (all on fresh Xvfb 1600x900x24 sessions)
 

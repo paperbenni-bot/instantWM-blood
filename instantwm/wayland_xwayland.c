@@ -667,6 +667,42 @@ static void xwl_set_active_prop(WmwlHost *h, xcb_window_t xid) {
                         x->atoms[XWL_A_NET_ACTIVE_WINDOW], XCB_ATOM_WINDOW, 32, 1, &xid);
 }
 
+/* ICCCM WM_TAKE_FOCUS: X11 clients advertising the protocol receive the
+ * ClientMessage alongside the server-side SetInputFocus, mirroring the X11
+ * backend's send_take_focus (Rust focus::send_event + set_focus). */
+static void xwl_send_take_focus(WmwlHost *h, xcb_window_t xid) {
+    Xwl *x = &h->xwl;
+    if (x->conn == NULL || xid == XCB_NONE) return;
+    xcb_atom_t protocols = x->atoms[XWL_A_WM_PROTOCOLS];
+    xcb_atom_t take = x->atoms[XWL_A_WM_TAKE_FOCUS];
+    if (protocols == XCB_ATOM_NONE || take == XCB_ATOM_NONE) return;
+    xcb_get_property_reply_t *reply = xcb_get_property_reply(
+        x->conn,
+        xcb_get_property(x->conn, 0, xid, protocols, XCB_ATOM_ATOM, 0, 32),
+        NULL);
+    if (reply == NULL) return;
+    int advertised = 0;
+    if (reply->format == 32) {
+        int n = xcb_get_property_value_length(reply) / 4;
+        const xcb_atom_t *list = xcb_get_property_value(reply);
+        for (int i = 0; i < n; i++) {
+            if (list[i] == take) { advertised = 1; break; }
+        }
+    }
+    free(reply);
+    if (!advertised) return;
+    xcb_client_message_event_t ev;
+    memset(&ev, 0, sizeof ev);
+    ev.response_type = XCB_CLIENT_MESSAGE;
+    ev.format = 32;
+    ev.window = xid;
+    ev.type = protocols;
+    ev.data.data32[0] = take;
+    ev.data.data32[1] = XCB_CURRENT_TIME;
+    xcb_send_event(x->conn, 0, xid, XCB_EVENT_MASK_NO_EVENT, (const char *)&ev);
+    xcb_flush(x->conn);
+}
+
 void xwl_set_input_focus(WmwlHost *h, xcb_window_t xid) {
     Xwl *x = &h->xwl;
     if (x->conn == NULL) return;
@@ -1943,6 +1979,7 @@ int32_t xwl_focus_win(WmwlHost *h, XwlWindow *w) {
     }
     focus_surface_set(h, w->surface);
     xwl_set_input_focus(h, w->xid);
+    xwl_send_take_focus(h, w->xid);
     xwl_set_active_prop(h, w->xid);
     return 1;
 }
