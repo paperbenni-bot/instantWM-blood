@@ -16,6 +16,9 @@
 #   WORK            scratch directory (default: ${TMPDIR:-/tmp}/instantwm-bench)
 #   RUNS            repetitions of the Blood and Rust incremental scenarios (2)
 #   RUST_COLD_RUNS  repetitions of the Rust cold builds, one fresh copy each (1)
+#   RUST_BENCH      0 to skip the Rust build timings (default 1; use this when
+#                   reusing previously recorded Rust numbers after Blood-only
+#                   changes)
 #   RUST_RELEASE    1 to include the Rust release build (default 1)
 #   BLOOD_CC        C compiler for native links (default: clang-19)
 #   CARGO           cargo binary (default: $HOME/.cargo/bin/cargo). The absolute
@@ -36,6 +39,7 @@ RUST_REPO=${RUST_REPO:-$BLOOD_REPO/../instantWM}
 WORK=${WORK:-${TMPDIR:-/tmp}/instantwm-bench}
 RUNS=${RUNS:-2}
 RUST_COLD_RUNS=${RUST_COLD_RUNS:-1}
+RUST_BENCH=${RUST_BENCH:-1}
 RUST_RELEASE=${RUST_RELEASE:-1}
 export BLOOD_CC=${BLOOD_CC:-clang-19}
 CARGO=${CARGO:-$HOME/.cargo/bin/cargo}
@@ -122,6 +126,11 @@ done
 
 # ----------------------------------------------------------------- Rust -----
 # shellcheck disable=SC2086
+if [ "$RUST_BENCH" = 0 ]; then
+  say "SKIP rust benchmarks (RUST_BENCH=0)"
+  RUST_COLD_RUNS=0
+  RUST_RELEASE=0
+fi
 for i in $(seq 1 "$RUST_COLD_RUNS"); do
   snapshot_rust
   timed "rust-debug-cold-$i" "$WORK/rust" "$CARGO" build $CARGO_FLAGS

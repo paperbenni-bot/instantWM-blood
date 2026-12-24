@@ -13,6 +13,33 @@ matters when you edit C, and even then one file costs at most ~0.7 s.
 
 Reproduce with [`scripts/bench-iteration.sh`](../scripts/bench-iteration.sh).
 
+## Refresh 2026-12-24 (`bf6adb3`, Blood 0.0.22)
+
+The suite and codebase grew substantially since the 2026-12-23 measurement
+(`5f8c2b1`: 747 picked tests, 26,753 `.blood` lines). Re-measured on a clean
+snapshot of `bf6adb3` (73,839 `.blood` lines, 1124 picked tests), 32-vCPU
+EPYC-Rome, Blood 0.0.22, clang 19.1.1. **Load average was 11-27** during the
+run (concurrent agent rigs), so these are upper bounds and are not directly
+comparable with the load-2-7 numbers below; the compile-side Rust numbers
+were not re-run (see README). Two runs each; values are medians (both runs
+within ~0.1 s except cold builds, where best-of-two is reported in README).
+
+| Command | State | Median | Notes |
+|---|---|---:|---|
+| `blood check` | no-op | **0.03** | |
+| `blood build instantwm.main --release` | no-op | **2.6** | (2.45 / 2.76 s) |
+| `blood build instantwm.main --release` | `ui/paint.blood` edited | **2.3** | (2.21 / 2.49 s) |
+| `blood build instantwm.main --release` | cold | **13.7** | best-of-two (19.71 / 13.72 s) |
+| `blood build instantwm.main` | cold | **12.9** | best-of-two (13.58 / 12.91 s) |
+| `blood build instantwm.main` | warm, one edit | **2.3** | (2.47 / 2.34 s) |
+| `blood test --engine vm` | no-op | **128.6** | 1124 picked, 779 executed/passed, 345 refused |
+| `blood test --release --engine native` | no-op (Xvfb) | **51.8** | 1124 picked, 1112 executed/passed, 12 refused |
+| native, single target `backend/x11_backend.blood` | no-op (Xvfb) | **17.7** | 83 picked, 81 passed, 2 refused |
+
+Per executed test: VM went from 110 ms to 165 ms (1.97x wall time for 1.32x
+tests); native from 37.7 ms to 46.6 ms (1.87x wall time for 1.51x tests).
+The native suite still exits 2 due to refused (VM-only) tests, 0 failures.
+
 ## Environment and method
 
 | | |
