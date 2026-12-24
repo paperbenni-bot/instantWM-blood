@@ -1,0 +1,456 @@
+namespace instantwm
+
+// Exhaustive model checking of the ClientMode state machine
+// (core/model.blood: placement x presentation with restore targets) with
+// pkg/verify.
+//
+// The abstract state is exactly the two orthogonal axes plus the restore
+// target a temporary presentation carries. Every transition calls the real
+// mode function - or, for placement/maximize, the real WM entry point on a
+// one-client fixture - and the result is projected back, so the breadth-first
+// walk checks the port, not a re-implementation.
+//
+// Actions: enter real fullscreen, app fullscreen request on/off, toggle fake,
+// maximize intent on/off in both layout lenses, set placement tiling/floating,
+// and restore_mode.
+
+// ---------------------------------------------------------------------------
+// Abstract state
+// ---------------------------------------------------------------------------
+
+/// Canonical encoding of a ClientMode: placement, presentation kind and the
+/// restore target (only meaningful for the three temporary presentations).
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub struct ModeState {
+    /// 0 Tiling, 1 Floating.
+    pub placement: u8,
+    /// 0 Normal, 1 Maximized, 2 FakeArmed, 3 RealFullscreen, 4 FakeActive.
+    pub kind: u8,
+    /// 0 Normal, 1 Maximized.
+    pub restore: u8,
+}
+
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub enum ModeAct {
+    EnterRealFullscreen,
+    RestoreMode,
+    AppFullscreenOn,
+    AppFullscreenOff,
+    ToggleFake,
+    MaximizeOnTiled,
+    MaximizeOffTiled,
+    MaximizeOnFloating,
+    MaximizeOffFloating,
+    SetTiling,
+    SetFloating,
+}
+
+@derive(std.Copy)
+pub struct ModeModel {}
+
+pub const MODE_WIN: u32 = 10u32;
+
+fn mode_base(code: u8) -> BaseMode {
+    if code == 1u8 { BaseMode.Maximized } else { BaseMode.Normal }
+}
+
+fn mode_base_code(b: BaseMode) -> u8 {
+    match b {
+        .Normal => 0u8,
+        .Maximized => 1u8,
+    }
+}
+
+/// The real ClientMode the abstract state stands for.
+pub fn ModeState.to_mode(s: ModeState) -> ClientMode {
+    let placement: Placement = if s.placement == 1u8 { .Floating } else { .Tiling }
+    let presentation = match s.kind {
+        1u8 => Presentation.Maximized,
+        2u8 => Presentation.FakeArmed { restore: mode_base(s.restore) },
+        3u8 => Presentation.RealFullscreen { restore: mode_base(s.restore) },
+        4u8 => Presentation.FakeActive { restore: mode_base(s.restore) },
+        _ => Presentation.Normal,
+    }
+    ClientMode { placement, presentation }
+}
+
+/// Canonical projection: Normal/Maximized have no restore target, and the
+/// restore target of a temporary presentation is kept.
+pub fn ModeState.of(mode: ClientMode) -> ModeState {
+    let s = ModeState { placement: 0u8, kind: 0u8, restore: 0u8 }
+    if mode.placement == .Floating { s.placement = 1u8 }
+    match mode.presentation {
+        .Normal => {}
+        .Maximized => { s.kind = 1u8 }
+        .FakeArmed { restore } => { s.kind = 2u8; s.restore = mode_base_code(restore) }
+        .RealFullscreen { restore } => { s.kind = 3u8; s.restore = mode_base_code(restore) }
+        .FakeActive { restore } => { s.kind = 4u8; s.restore = mode_base_code(restore) }
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// State <-> real model
+// ---------------------------------------------------------------------------
+
+/// One-client fixture for the WM entry points that take a Model.
+fn mode_fixture(s: ModeState) -> Model {
+    let m = Model.new()
+    let tags: Vec<Tag> = [Tag { name: "1", icon: "" }]
+    let mon = Monitor.new(1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }, tags)
+    mon.bar_height = 30i32
+    m.monitors.push(mon)
+    m.selected_mon = 1u64
+    let c = Client.new(MODE_WIN)
+    c.tags = tag_raw(tag_single(1))
+    c.geo = Rect { x: 10i32, y: 20i32, w: 300i32, h: 200i32 }
+    c.mode = ModeState.to_mode(s)
+    let _ = m.add_client(1u64, move c)
+    m
+}
+
+/// The fixture client's mode after an action.
+fn mode_of_model(m: Model) -> ClientMode {
+    match Model.client_location(m, MODE_WIN) {
+        .Some((mi, ci)) => match m.monitors.get_cloned(mi) {
+            .Some(mon) => match mon.clients.get_cloned(ci) {
+                .Some(c) => c.mode,
+                .None => ClientMode.default(),
+            },
+            .None => ClientMode.default(),
+        },
+        .None => ClientMode.default(),
+    }
+}
+
+/// The complete action alphabet (shared by the model and the edge checks).
+fn mode_actions() -> Vec<ModeAct> {
+    [
+        ModeAct.EnterRealFullscreen,
+        ModeAct.RestoreMode,
+        ModeAct.AppFullscreenOn,
+        ModeAct.AppFullscreenOff,
+        ModeAct.ToggleFake,
+        ModeAct.MaximizeOnTiled,
+        ModeAct.MaximizeOffTiled,
+        ModeAct.MaximizeOnFloating,
+        ModeAct.MaximizeOffFloating,
+        ModeAct.SetTiling,
+        ModeAct.SetFloating,
+    ]
+}
+
+/// One transition on the real code.
+fn mode_step(s: ModeState, a: ModeAct) -> Option<ModeState> {
+    let mode = ModeState.to_mode(s)
+    match a {
+        .EnterRealFullscreen => Option<ModeState>.Some(ModeState.of(ClientMode.enter_real_fullscreen(mode))),
+        .RestoreMode => Option<ModeState>.Some(ModeState.of(ClientMode.restore_mode(mode))),
+        .AppFullscreenOn => Option<ModeState>.Some(ModeState.of(ClientMode.app_fullscreen_request(mode, true))),
+        .AppFullscreenOff => Option<ModeState>.Some(ModeState.of(ClientMode.app_fullscreen_request(mode, false))),
+        .ToggleFake => Option<ModeState>.Some(ModeState.of(ClientMode.toggle_fake(mode))),
+        .MaximizeOnTiled => {
+            let m = mode_fixture(s)
+            let _ = app_maximize_request(mut m, MODE_WIN, true, false)
+            Option<ModeState>.Some(ModeState.of(mode_of_model(m)))
+        }
+        .MaximizeOffTiled => {
+            let m = mode_fixture(s)
+            let _ = app_maximize_request(mut m, MODE_WIN, false, false)
+            Option<ModeState>.Some(ModeState.of(mode_of_model(m)))
+        }
+        .MaximizeOnFloating => {
+            let m = mode_fixture(s)
+            let _ = app_maximize_request(mut m, MODE_WIN, true, true)
+            Option<ModeState>.Some(ModeState.of(mode_of_model(m)))
+        }
+        .MaximizeOffFloating => {
+            let m = mode_fixture(s)
+            let _ = app_maximize_request(mut m, MODE_WIN, false, true)
+            Option<ModeState>.Some(ModeState.of(mode_of_model(m)))
+        }
+        .SetTiling => {
+            let m = mode_fixture(s)
+            let _ = set_placement(mut m, MODE_WIN, false)
+            Option<ModeState>.Some(ModeState.of(mode_of_model(m)))
+        }
+        .SetFloating => {
+            let m = mode_fixture(s)
+            let _ = set_placement(mut m, MODE_WIN, true)
+            Option<ModeState>.Some(ModeState.of(mode_of_model(m)))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+impl verify.Model<ModeState, ModeAct> for ModeModel {
+    fn init(_m: Self, mut out: Vec<ModeState>) {
+        out.push(ModeState.of(ClientMode.default()))
+    }
+
+    fn actions(_m: Self, _s: ModeState, mut out: Vec<ModeAct>) {
+        for a in mode_actions() { out.push(a) }
+    }
+
+    fn step(_m: Self, s: ModeState, a: ModeAct) -> Option<ModeState> {
+        mode_step(s, a)
+    }
+
+    fn check(_m: Self, s: ModeState, mut broken: Vec<verify.FailureId>) {
+        let mode = ModeState.to_mode(s)
+        // Canonical encoding: only a temporary presentation carries a restore
+        // target, so equivalent modes are one state (the walk is a proof over
+        // modes, not over encodings).
+        if s.kind < 2u8 && s.restore != 0u8 {
+            broken.push(verify.FailureId.invariant("mode", verify.FailureKind.Custom("no-orphan-restore")))
+        }
+        // True fullscreen claims no normal geometry.
+        if ClientMode.is_true_fullscreen(mode) && ClientMode.has_normal_geometry(mode) {
+            broken.push(verify.FailureId.invariant("geometry", verify.FailureKind.Custom("fullscreen-owns-geometry")))
+        }
+        // Fake fullscreen keeps the underlying geometry exactly when it
+        // restores to a Normal base (a Maximized restore target is maximized
+        // geometry by definition).
+        if ClientMode.is_fake_fullscreen(mode)
+            && ClientMode.has_normal_geometry(mode) != (s.restore == 0u8)
+        {
+            broken.push(verify.FailureId.invariant("geometry", verify.FailureKind.Custom("fake-keeps-base-geometry")))
+        }
+        // Armed never advertises fullscreen.
+        if ClientMode.is_fake_armed(mode) && ClientMode.is_fullscreen(mode) {
+            broken.push(verify.FailureId.invariant("fake", verify.FailureKind.Custom("armed-advertises-nothing")))
+        }
+        // Never both true-fullscreen and maximized.
+        if ClientMode.is_true_fullscreen(mode) && ClientMode.is_maximized(mode) {
+            broken.push(verify.FailureId.invariant("presentation", verify.FailureKind.Custom("fullscreen-xor-maximized")))
+        }
+        // The protocol projection is the documented lie: in a tiled lens a
+        // Tiling placement is advertised as BOTH maximized and tiled (so the
+        // two are deliberately not exclusive); in a floating lens maximized is
+        // the literal client-maximized presentation and tiled is never set.
+        if ClientMode.protocol_maximized(mode, false) != (mode.placement == .Tiling) {
+            broken.push(verify.FailureId.invariant("protocol", verify.FailureKind.Custom("tiled-lens-maximized")))
+        }
+        if ClientMode.protocol_tiled(mode, false) != (mode.placement == .Tiling) {
+            broken.push(verify.FailureId.invariant("protocol", verify.FailureKind.Custom("tiled-lens-tiled")))
+        }
+        if ClientMode.protocol_tiled(mode, true) {
+            broken.push(verify.FailureId.invariant("protocol", verify.FailureKind.Custom("floating-lens-never-tiled")))
+        }
+        if ClientMode.protocol_maximized(mode, true) != ClientMode.has_maximized_presentation(mode) {
+            broken.push(verify.FailureId.invariant("protocol", verify.FailureKind.Custom("floating-lens-literal")))
+        }
+    }
+}
+
+impl verify.Named<ModeAct> for ModeModel {
+    fn action_name(_m: Self, a: ModeAct) -> str {
+        match a {
+            ModeAct.EnterRealFullscreen => "enter_real_fullscreen",
+            ModeAct.RestoreMode => "restore_mode",
+            ModeAct.AppFullscreenOn => "app_fullscreen(on)",
+            ModeAct.AppFullscreenOff => "app_fullscreen(off)",
+            ModeAct.ToggleFake => "toggle_fake",
+            ModeAct.MaximizeOnTiled => "maximize(on, tiled-lens)",
+            ModeAct.MaximizeOffTiled => "maximize(off, tiled-lens)",
+            ModeAct.MaximizeOnFloating => "maximize(on, floating-lens)",
+            ModeAct.MaximizeOffFloating => "maximize(off, floating-lens)",
+            ModeAct.SetTiling => "set_placement(tiling)",
+            ModeAct.SetFloating => "set_placement(floating)",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive proof
+// ---------------------------------------------------------------------------
+
+fn mode_base_restore(m: ClientMode) -> BaseMode {
+    Presentation.base_restore(m.presentation)
+}
+
+fn mode_placement_same(a: ClientMode, b: ClientMode) -> bool {
+    a.placement == b.placement
+}
+
+test "client mode model: exhaustive safety over every reachable state" {
+    let sp = verify.spec<ModeModel, ModeState, ModeAct>(ModeModel {})
+    let space = sp.explore(.{ name: "client_mode" })
+    assert space.is_exhausted()
+    // 2 placements x (Normal, Maximized, 3 temporary presentations x 2 restore
+    // targets) = 16 canonical modes: the alphabet reaches every one, so the
+    // walk is the whole mode space and no invariant below is vacuous.
+    assert space.states_len() == 16u64
+
+    // Non-vacuity: every presentation kind and both restore targets appear.
+    let seen_kind: [bool; 5] = [false; 5]
+    let seen_restore = false
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.kind < 5u8 { seen_kind[s.kind.to_u64()] = true }
+        if s.restore == 1u8 { seen_restore = true }
+        i += 1
+    }
+    for k in 0u8..5u8 { assert seen_kind[k.to_u64()] }
+    assert seen_restore
+
+    // The two literal invariants this exercise was asked to assert are
+    // refuted by the port's documented semantics (and by the Rust original):
+    // "is_fullscreen implies !has_normal_geometry" is false because fake
+    // active fullscreen keeps the underlying geometry, and
+    // "protocol_maximized and protocol_tiled are mutually exclusive" is false
+    // because a tiled window in a tiled lens is advertised as both (the
+    // documented tile/float lie). They are pinned here as positive facts so
+    // the corrected invariants above cannot silently drift back.
+    let fake = ClientMode { placement: .Tiling, presentation: .FakeActive { restore: .Normal } }
+    assert ClientMode.is_fullscreen(fake)
+    assert ClientMode.has_normal_geometry(fake)
+    // ... and the other side: a fake presentation restoring a maximized base
+    // has no normal geometry, so "is_fake_fullscreen implies
+    // has_normal_geometry" is false too.
+    let fake_max = ClientMode { placement: .Tiling, presentation: .FakeActive { restore: .Maximized } }
+    assert ClientMode.is_fake_fullscreen(fake_max)
+    assert !ClientMode.has_normal_geometry(fake_max)
+    let tiled = ClientMode { placement: .Tiling, presentation: .Normal }
+    assert ClientMode.protocol_maximized(tiled, false)
+    assert ClientMode.protocol_tiled(tiled, false)
+
+    // Transition invariants, checked on every proven edge: each action runs
+    // the real function and the property is about before -> after.
+    i = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        let before = ModeState.to_mode(s)
+        for a in mode_actions() {
+            match mode_step(s, a) {
+                .Some(t) => {
+                    let after = ModeState.to_mode(t)
+                    match a.clone() {
+                        .RestoreMode => {
+                            // Always a base mode, placement preserved.
+                            match after.presentation {
+                                .Normal => {},
+                                .Maximized => {},
+                                _ => std.test.fail_msg("restore_mode left a temporary presentation"),
+                            }
+                            if !mode_placement_same(before, after) {
+                                std.test.fail_msg("restore_mode changed the placement")
+                            }
+                        }
+                        .EnterRealFullscreen => {
+                            if !ClientMode.is_true_fullscreen(after) {
+                                std.test.fail_msg("enter_real_fullscreen did not enter")
+                            }
+                            if mode_base_restore(before) != mode_base_restore(after) {
+                                std.test.fail_msg("enter_real_fullscreen lost the restore target")
+                            }
+                        }
+                        .AppFullscreenOn => {
+                            if !ClientMode.is_fullscreen(after) {
+                                std.test.fail_msg("app fullscreen add did not advertise")
+                            }
+                            if mode_base_restore(before) != mode_base_restore(after) {
+                                std.test.fail_msg("app fullscreen add lost the restore target")
+                            }
+                        }
+                        .AppFullscreenOff => {
+                            if ClientMode.is_fullscreen(after) {
+                                std.test.fail_msg("app fullscreen remove left fullscreen advertised")
+                            }
+                            if mode_base_restore(before) != mode_base_restore(after) {
+                                std.test.fail_msg("app fullscreen remove lost the restore target")
+                            }
+                        }
+                        .ToggleFake => {
+                            if mode_base_restore(before) != mode_base_restore(after) {
+                                std.test.fail_msg("toggle_fake changed the restore target")
+                            }
+                        }
+                        .SetTiling | .SetFloating => {
+                            let want: Placement = match a {
+                                .SetTiling => .Tiling,
+                                _ => .Floating,
+                            }
+                            if after.placement != want {
+                                std.test.fail_msg("set_placement did not set the requested placement")
+                            }
+                            // Explicit placement is the user/IPC escape from a
+                            // temporary presentation: true fullscreen is left,
+                            // and a maximized presentation survives only as
+                            // fake active (the documented preserve case).
+                            if ClientMode.is_true_fullscreen(after) {
+                                std.test.fail_msg("set_placement left true fullscreen")
+                            }
+                            match after.presentation {
+                                .Maximized => std.test.fail_msg("set_placement left a maximized presentation"),
+                                .FakeActive { .. } => {},
+                                _ => {},
+                            }
+                        }
+                        .MaximizeOnTiled | .MaximizeOffTiled
+                        | .MaximizeOnFloating | .MaximizeOffFloating => {
+                            // Maximize intent never introduces true
+                            // fullscreen; it only edits the restore target or
+                            // the placement.
+                            if !ClientMode.is_true_fullscreen(before)
+                                && ClientMode.is_true_fullscreen(after)
+                            {
+                                std.test.fail_msg("maximize intent introduced true fullscreen")
+                            }
+                            match a {
+                                .MaximizeOnTiled => if after.placement != .Tiling {
+                                    std.test.fail_msg("maximize-on in a tiled lens did not tile")
+                                },
+                                .MaximizeOffTiled => if after.placement != .Floating {
+                                    std.test.fail_msg("maximize-off in a tiled lens did not float")
+                                },
+                                .MaximizeOnFloating => if ClientMode.has_normal_geometry(before)
+                                    && !ClientMode.has_maximized_presentation(after)
+                                {
+                                    std.test.fail_msg("maximize-on in a floating lens did not maximize a normal window")
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+                .None => {},
+            }
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Divergences met while building this model (reported, not asserted)
+// ---------------------------------------------------------------------------
+//
+// These are real behaviours of the port that differ from the Rust original.
+// They are documented here instead of asserted so the walk above stays a
+// statement of the invariants that do hold; each line names the exact
+// transition that was run.
+//
+// 1. restore_mode on a direct maximized presentation keeps it maximized:
+//      ClientMode.restore_mode({placement: Floating, presentation: Maximized})
+//        == {placement: Floating, presentation: Maximized}
+//    Rust ClientMode::restored() maps ClientPresentation::Maximized to
+//    Normal. set_placement (wm/floating.blood:74-81) works around this by
+//    forcing Normal after the restore; app_maximize_request (297-304) does
+//    not, so a maximize *remove* in the floating lens leaves the client
+//    maximized (see the KNOWN BUG X11 test).
+//
+// 2. Maximize intent during true fullscreen drops fullscreen:
+//      app_maximize_request(RealFullscreen{Normal}, on, floating-lens)
+//        == Maximized
+//      app_maximize_request(RealFullscreen{Maximized}, off, tiled-lens)
+//        == Floating/Normal
+//    Rust's set_client_maximized only edits the restore target of a
+//    fullscreen presentation and keeps RealFullscreen.
+//
+// 3. Maximize remove in the floating lens from FakeActive{Maximized} stays
+//    maximized: app_maximize_request -> restore_mode -> Maximized. Rust's
+//    with_maximized(false) yields FakeActive{Normal}.

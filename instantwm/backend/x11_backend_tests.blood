@@ -1562,3 +1562,571 @@ test "x11 grab state capacity warns once" {
     assert overflow_warns(false, GRAB_BUTTON_CAP, GRAB_BUTTON_CAP)
     assert !overflow_warns(true, GRAB_BUTTON_CAP, GRAB_BUTTON_CAP)
 }
+
+// ---------------------------------------------------------------------------
+// Fullscreen / maximize / override-redirect / pointer-grab integration
+// ---------------------------------------------------------------------------
+
+/// A runtime with one full-screen monitor and no clients.
+fn xt_runtime(scr: WmScreen) -> Runtime {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 3u32
+    let model = Model.new()
+    let tags = tag_template(cfg.tags.clone())
+    let mon = Monitor.new(
+        1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: scr.width, h: scr.height }, move tags,
+    )
+    mon.bar_height = 30i32
+    model.monitors.push(mon)
+    model.selected_mon = 1u64
+    let state = CoreState.new(move model, move cfg)
+    Runtime.new(move state, StatusSource.new(), IpcServer.empty())
+}
+
+/// Create an X window through the host. The host only creates
+/// override-redirect helper windows; once such a window is adopted into the
+/// model it is an ordinary managed client for every WM code path below (the
+/// fullscreen/maximize handlers never look at the attribute again).
+fn xt_window(x: i32, y: i32, w: i32, h: i32) -> u32 needs { XcbHost } {
+    let raw = XcbHost.create_overlay_window(x, y, w, h, 0u32)
+    raw.to_u32()
+}
+
+fn xt_add(mut rt: Runtime, win: u32, tags: u32) {
+    let c = Client.new(win)
+    c.tags = tags
+    let _ = Model.add_client(mut rt.state.model, 1u64, move c)
+}
+
+/// The managed client with id `win` (zeroed when absent).
+fn xt_client(m: Model, win: u32) -> Client {
+    match Model.client_location(m, win) {
+        .Some((mi, ci)) => match m.monitors.get_cloned(mi) {
+            .Some(mon) => match mon.clients.get_cloned(ci) {
+                .Some(c) => c,
+                .None => Client.new(0u32),
+            },
+            .None => Client.new(0u32),
+        },
+        .None => Client.new(0u32),
+    }
+}
+
+fn xt_mon(rt: Runtime) -> Monitor {
+    match rt.state.model.monitors.get_cloned(0u64) {
+        .Some(m) => m,
+        .None => Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, []),
+    }
+}
+
+fn xt_geometry(win: u32) -> WmGeometry needs { XcbHost } {
+    let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+    let _ = XcbHost.get_geometry(win.to_u64(), mut g)
+    g
+}
+
+fn xt_mapped(win: u32) -> bool needs { XcbHost } {
+    let attrs: WmWinAttrs = WmWinAttrs { class: 0i32, override_redirect: 0u8, mapped: 0u8, pad: [0u8; 2] }
+    if XcbHost.get_window_attributes(win.to_u64(), mut attrs) != 1 { return false }
+    attrs.mapped != 0u8
+}
+
+fn xt_override_redirect(win: u32) -> bool needs { XcbHost } {
+    let attrs: WmWinAttrs = WmWinAttrs { class: 0i32, override_redirect: 0u8, mapped: 0u8, pad: [0u8; 2] }
+    if XcbHost.get_window_attributes(win.to_u64(), mut attrs) != 1 { return false }
+    attrs.override_redirect != 0u8
+}
+
+/// Whether `win`'s `prop` atom list contains `state_atom`.
+fn xt_has_state(win: u32, state_atom: u64, prop: u64) -> bool needs { XcbHost } {
+    let raw: [u32; 64] = [0u32; 64]
+    let n = XcbHost.get_property32(win.to_u64(), prop, mut raw)
+    let i: u64 = 0
+    while i < n.to_u64() && i < 64u64 {
+        if raw[i].to_u64() == state_atom { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Send the EWMH _NET_WM_STATE ClientMessage for one state atom. The message
+/// is delivered to the client window on this connection (the host's send
+/// helper uses the destination as the message window), which is exactly the
+/// `window` field a real client sets when it sends the message to the root.
+fn xt_send_state(h: u64, win: u32, kind_atom: u64, state_atom: u64, action: i64) needs { XcbHost } {
+    let data: [i64; 5] = [action, state_atom.to_i64(), 0i64, 1i64, 0i64]
+    let _ = XcbHost.send_client_message_slice(win.to_u64(), kind_atom, data)
+    let _ = XcbHost.flush(h)
+}
+
+/// Feed every queued X event through the runtime and apply the resulting
+/// effects, bounded by `rounds`. A round trip at the top of each round orders
+/// requests sent before this call ahead of the events they cause.
+///
+/// `Backend.next_event` returns None both for an empty queue and for an event
+/// with no BackendEvent representation (create/configure/map notify...), so the
+/// drain keeps polling until it has seen a run of empty polls instead of
+/// stopping at the first None.
+fn xt_pump(mut rt: Runtime, root: u32, rounds: u64) needs { XcbHost, Backend, std.sys.Process, std.sys.Stdio } {
+    let r: u64 = 0
+    while r < rounds {
+        let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+        let _ = XcbHost.get_geometry(root.to_u64(), mut g)
+        let empty: u64 = 0
+        let guard: u64 = 0
+        while guard < 512u64 && empty < 32u64 {
+            match Backend.next_event() {
+                .Some(ev) => {
+                    empty = 0u64
+                    let fx = handle_event(mut rt, ev)
+                    apply_effects(fx)
+                }
+                .None => { empty += 1u64 },
+            }
+            guard += 1u64
+        }
+        r += 1u64
+    }
+}
+
+/// Position of `win` in a root child list (bottom-to-top stacking order);
+/// -1 when it is not in the first 64 children.
+fn xt_index_of(wins: [u32; 64], n: u32, win: u32) -> i64 {
+    let i: u64 = 0
+    while i < n.to_u64() && i < 64u64 {
+        if wins[i] == win { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+test "x11 fullscreen client message strips the border, fills the monitor and hides the bar" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return } // no DISPLAY: nothing to test
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            let w1 = xt_window(40i32, 40i32, 320i32, 200i32)
+            let w2 = xt_window(400i32, 40i32, 320i32, 200i32)
+            if w1 == 0u32 || w2 == 0u32 { Runtime.close(move rt); return }
+            defer { let _ = XcbHost.kill(w1.to_u64()); let _ = XcbHost.kill(w2.to_u64()) }
+            xt_add(mut rt, w1, tag_raw(tag_single(1)))
+            xt_add(mut rt, w2, tag_raw(tag_single(1)))
+            apply_effects(layout_all(mut rt.state))
+            paint_bars(mut rt.state)
+            let bar = xt_mon(rt).bar_win
+            assert bar != 0u32
+            assert xt_mapped(bar)
+            assert Monitor.shows_bar(xt_mon(rt))
+
+            let net_state = XcbHost.intern_atom(h, b"_NET_WM_STATE")
+            let fs = XcbHost.intern_atom(h, b"_NET_WM_STATE_FULLSCREEN")
+            assert net_state != 0u64 && fs != 0u64
+
+            // EWMH fullscreen add: the mode machine enters true fullscreen
+            // and the atom is advertised on the client.
+            xt_send_state(h, w1, net_state, fs, 1i64)
+            xt_pump(mut rt, scr.root, 3u64)
+            let c1 = xt_client(rt.state.model, w1)
+            assert ClientMode.is_true_fullscreen(c1.mode)
+            assert xt_has_state(w1, fs, net_state)
+            // The bar is suppressed logically (shows_bar feeds the work rect)
+            // and visually (paint_bars unmaps its window).
+            assert !Monitor.shows_bar(xt_mon(rt))
+            assert Monitor.work_rect(xt_mon(rt)) == Rect { x: 0i32, y: 0i32, w: scr.width, h: scr.height }
+            paint_bars(mut rt.state)
+            assert !xt_mapped(bar)
+
+            // The client-message path changes the mode and the atom but does
+            // not mark the layout dirty (the maximize path does); geometry and
+            // border only change on the next layout pass. Documented here as
+            // the observed behaviour, not as the desired one.
+            let stale = xt_geometry(w1)
+            assert stale.border == 3i32
+            assert stale.w < scr.width
+
+            // The next layout pass gives the fullscreen client the whole
+            // monitor and a zero border.
+            apply_effects(layout_all(mut rt.state))
+            let g = xt_geometry(w1)
+            assert g.x == 0i32 && g.y == 0i32
+            assert g.w == scr.width && g.h == scr.height
+            assert g.border == 0i32
+
+            // Removing fullscreen restores the tile slot, the border and the
+            // bar.
+            xt_send_state(h, w1, net_state, fs, 0i64)
+            xt_pump(mut rt, scr.root, 3u64)
+            let c2 = xt_client(rt.state.model, w1)
+            assert !ClientMode.is_fullscreen(c2.mode)
+            assert !xt_has_state(w1, fs, net_state)
+            apply_effects(layout_all(mut rt.state))
+            paint_bars(mut rt.state)
+            assert Monitor.shows_bar(xt_mon(rt))
+            assert xt_mapped(bar)
+            let slot = x11_test_slot(rt.state, w1)
+            let g2 = xt_geometry(w1)
+            assert g2.border == 3i32
+            assert g2.x == slot.x && g2.y == slot.y
+            assert g2.w == slot.w - 6i32 && g2.h == slot.h - 6i32
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+// EWMH _NET_WM_STATE action 2 is a toggle. The runtime implements it as
+// remove-then-add (runtime.blood net_wm_state), so a fullscreen client that
+// asks to toggle ends fullscreen again instead of leaving. Rust computes the
+// requested value from the current state and flips it once.
+test "KNOWN BUG: fullscreen toggle client message keeps fullscreen on" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            let w1 = xt_window(40i32, 40i32, 320i32, 200i32)
+            if w1 == 0u32 { Runtime.close(move rt); return }
+            defer { let _ = XcbHost.kill(w1.to_u64()) }
+            xt_add(mut rt, w1, tag_raw(tag_single(1)))
+            apply_effects(layout_all(mut rt.state))
+            let net_state = XcbHost.intern_atom(h, b"_NET_WM_STATE")
+            let fs = XcbHost.intern_atom(h, b"_NET_WM_STATE_FULLSCREEN")
+            // Enter fullscreen (add), then ask to toggle it.
+            xt_send_state(h, w1, net_state, fs, 1i64)
+            xt_pump(mut rt, scr.root, 3u64)
+            assert ClientMode.is_true_fullscreen(xt_client(rt.state.model, w1).mode)
+            xt_send_state(h, w1, net_state, fs, 2i64)
+            xt_pump(mut rt, scr.root, 3u64)
+            let c = xt_client(rt.state.model, w1)
+            // The bug: remove-then-add ends where it started.
+            assert ClientMode.is_true_fullscreen(c.mode)
+            assert xt_has_state(w1, fs, net_state)
+            // EWMH/Rust would end here:
+            // assert !ClientMode.is_fullscreen(c.mode)
+            // assert !xt_has_state(w1, fs, net_state)
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "x11 maximize client message flips placement in a tiled lens and maximizes literally in a floating lens" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            let w1 = xt_window(40i32, 40i32, 320i32, 200i32)
+            let w2 = xt_window(400i32, 40i32, 320i32, 200i32)
+            if w1 == 0u32 || w2 == 0u32 { Runtime.close(move rt); return }
+            defer { let _ = XcbHost.kill(w1.to_u64()); let _ = XcbHost.kill(w2.to_u64()) }
+            xt_add(mut rt, w1, tag_raw(tag_single(1)))
+            xt_add(mut rt, w2, tag_raw(tag_single(1)))
+            apply_effects(layout_all(mut rt.state))
+
+            let net_state = XcbHost.intern_atom(h, b"_NET_WM_STATE")
+            let max_vert = XcbHost.intern_atom(h, b"_NET_WM_STATE_MAXIMIZED_VERT")
+            let max_horz = XcbHost.intern_atom(h, b"_NET_WM_STATE_MAXIMIZED_HORZ")
+
+            // Tiled lens, maximize add: placement stays Tiling, the maximized
+            // presentation is set and both EWMH atoms are advertised.
+            xt_send_state(h, w1, net_state, max_vert, 1i64)
+            xt_pump(mut rt, scr.root, 3u64)
+            let c1 = xt_client(rt.state.model, w1)
+            assert c1.mode.placement == .Tiling
+            assert ClientMode.has_maximized_presentation(c1.mode)
+            assert xt_has_state(w1, max_vert, net_state)
+            assert xt_has_state(w1, max_horz, net_state)
+
+            // Tiled lens, maximize remove: the tile/float switch, atoms gone.
+            xt_send_state(h, w1, net_state, max_vert, 0i64)
+            xt_pump(mut rt, scr.root, 3u64)
+            let c2 = xt_client(rt.state.model, w1)
+            assert c2.mode.placement == .Floating
+            assert !ClientMode.has_maximized_presentation(c2.mode)
+            assert !ClientMode.is_true_fullscreen(c2.mode)
+            assert !xt_has_state(w1, max_vert, net_state)
+            assert !xt_has_state(w1, max_horz, net_state)
+
+            // Floating lens: maximize is literal again - the window covers
+            // the work area.
+            let tags = tag_single(1)
+            let pt = Monitor.per_tag_for(mut rt.state.model.monitors[0], tags)
+            pt.presentation = .Floating
+            let _ = store_per_tag_tree(mut rt.state.model, 1u64, tags, move pt)
+            apply_effects(layout_all(mut rt.state))
+            xt_send_state(h, w1, net_state, max_vert, 1i64)
+            xt_pump(mut rt, scr.root, 3u64)
+            let c3 = xt_client(rt.state.model, w1)
+            assert ClientMode.has_maximized_presentation(c3.mode)
+            assert !ClientMode.is_true_fullscreen(c3.mode)
+            let work = Monitor.work_rect(xt_mon(rt))
+            let g = xt_geometry(w1)
+            assert g.x == work.x && g.y == work.y
+            assert g.w == work.w && g.h == work.h
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+// KNOWN BUG (diverges from the Rust original): in the floating lens a
+// maximize *remove* does not leave the maximized presentation. The cause is
+// core/model.blood `Presentation.restored`: it maps a direct `.Maximized`
+// presentation back to `.Maximized`, while Rust's `ClientMode::restored()`
+// maps it to `Normal`. `app_maximize_request` (wm/floating.blood:297-304)
+// calls restore_mode and only re-configures when the result is normal
+// floating, so the client stays maximized (and keeps advertising
+// _NET_WM_STATE_MAXIMIZED_*) after asking to be restored.
+test "KNOWN BUG: floating-lens maximize remove keeps the client maximized" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            let w1 = xt_window(40i32, 40i32, 320i32, 200i32)
+            if w1 == 0u32 { Runtime.close(move rt); return }
+            defer { let _ = XcbHost.kill(w1.to_u64()) }
+            xt_add(mut rt, w1, tag_raw(tag_single(1)))
+            let tags = tag_single(1)
+            let pt = Monitor.per_tag_for(mut rt.state.model.monitors[0], tags)
+            pt.presentation = .Floating
+            let _ = store_per_tag_tree(mut rt.state.model, 1u64, tags, move pt)
+            apply_effects(layout_all(mut rt.state))
+            let net_state = XcbHost.intern_atom(h, b"_NET_WM_STATE")
+            let max_vert = XcbHost.intern_atom(h, b"_NET_WM_STATE_MAXIMIZED_VERT")
+            xt_send_state(h, w1, net_state, max_vert, 1i64)
+            xt_pump(mut rt, scr.root, 3u64)
+            assert ClientMode.has_maximized_presentation(xt_client(rt.state.model, w1).mode)
+            xt_send_state(h, w1, net_state, max_vert, 0i64)
+            xt_pump(mut rt, scr.root, 3u64)
+            let c = xt_client(rt.state.model, w1)
+            // The bug: the WM still believes (and advertises) maximized.
+            assert ClientMode.has_maximized_presentation(c.mode)
+            assert xt_has_state(w1, max_vert, net_state)
+            // Rust would end here: Normal presentation, atom removed.
+            // assert !ClientMode.has_maximized_presentation(c.mode)
+            // assert !xt_has_state(w1, max_vert, net_state)
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+// A game sets _NET_WM_STATE_FULLSCREEN before its window is mapped. Rust
+// reads _NET_WM_STATE at adoption (backend/x11/properties.rs update_window_type)
+// and enters fullscreen; this port's read_props never reads that property, so
+// the window is adopted as an ordinary tiled client. The test drives the real
+// X map path (xmessage, a normal non-override-redirect window) and writes the
+// property between MapRequest and its handling.
+test "x11 game-like client: fullscreen set before map is ignored at adoption" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            let before_kids: [u32; 64] = [0u32; 64]
+            let before_n = XcbHost.query_tree_of(0u64, mut before_kids)
+            let cmd = std.sys.command("xmessage")
+            std.sys.arg(mut cmd, "-geometry")
+            std.sys.arg(mut cmd, "60x30+30+30")
+            std.sys.arg(mut cmd, "game")
+            let opts = std.sys.SpawnOptions.piped()
+            let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => { Runtime.close(move rt); return } }
+            let pid = match std.sys.IoChild.detach(move child) {
+                .Ok(p) => p,
+                .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                    std.sys.IoChild.abort(move leaked)
+                    0u32
+                },
+            }
+            defer { kill_test_child(pid.to_u64()) }
+            // Find the new root children without draining the event queue, so
+            // the MapRequest cannot be handled before the property is written.
+            let new_kids: Vec<u32> = []
+            let rounds: u64 = 0
+            while rounds < 400u64 && new_kids.is_empty() {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                let kids: [u32; 64] = [0u32; 64]
+                let n = XcbHost.query_tree_of(0u64, mut kids)
+                let i: u64 = 0
+                while i < n.to_u64() && i < 64u64 {
+                    if xt_index_of(before_kids, before_n, kids[i]) < 0i64 { new_kids.push(kids[i]) }
+                    i += 1u64
+                }
+                rounds += 1u64
+            }
+            assert !new_kids.is_empty()
+            let win = new_kids[0]
+            let net_state = XcbHost.intern_atom(h, b"_NET_WM_STATE")
+            let fs = XcbHost.intern_atom(h, b"_NET_WM_STATE_FULLSCREEN")
+            let states: [u32; 1] = [fs.to_u32()]
+            for w in new_kids.view_of() {
+                let _ = XcbHost.change_property32(w.clone().to_u64(), net_state, XA_ATOM, states)
+            }
+            let _ = XcbHost.flush(h)
+            // Now run the real map path.
+            xt_pump(mut rt, scr.root, 4u64)
+            assert Model.client_count(rt.state.model) == 1u64
+            assert Model.client_location(rt.state.model, win).is_some()
+            let c = xt_client(rt.state.model, win)
+            // Divergence: the pre-map fullscreen request was dropped.
+            assert !ClientMode.is_fullscreen(c.mode)
+            assert c.mode.placement == .Tiling
+            // The normal EWMH client-message path is honored afterwards.
+            let _ = handle_client_message(mut rt, win, .NetWmState { action: 1u32, first: 4u32, second: 0u32 })
+            apply_effects(layout_all(mut rt.state))
+            assert ClientMode.is_true_fullscreen(xt_client(rt.state.model, win).mode)
+            let g = xt_geometry(win)
+            assert g.w == scr.width && g.h == scr.height
+            // Leave through the runtime's unmanage path.
+            let fx = unmanage_client(mut rt.state, win)
+            apply_effects(fx)
+            Backend.apply(.UnmapWin(win))
+            Backend.flush()
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "x11 override-redirect windows stay unmanaged, borderless and above managed ones" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            paint_bars(mut rt.state)
+            let bar = xt_mon(rt).bar_win
+            assert bar != 0u32
+            assert xt_mapped(bar)
+            // A popup/overlay maps without a MapRequest, so the WM never
+            // adopts it, never decorates it and never selects input on it.
+            let popup = xt_window(200i32, 200i32, 160i32, 90i32)
+            if popup == 0u32 { Runtime.close(move rt); return }
+            defer { let _ = XcbHost.kill(popup.to_u64()) }
+            assert XcbHost.map(popup.to_u64()) == 1
+            let _ = XcbHost.flush(h)
+            xt_pump(mut rt, scr.root, 2u64)
+            assert Model.client_count(rt.state.model) == 0u64
+            assert Model.client_location(rt.state.model, popup).is_none()
+            assert xt_override_redirect(popup)
+            assert xt_geometry(popup).border == 0i32
+
+            // Root children are in bottom-to-top stacking order: the popup
+            // mapped later is above the managed bar.
+            let kids: [u32; 64] = [0u32; 64]
+            let n = XcbHost.query_tree_of(0u64, mut kids)
+            assert xt_index_of(kids, n, popup) > xt_index_of(kids, n, bar)
+            // A managed window can still be raised above it on request.
+            Backend.apply(.RaiseWin(bar))
+            let _ = XcbHost.flush(h)
+            let n2 = XcbHost.query_tree_of(0u64, mut kids)
+            assert xt_index_of(kids, n2, bar) > xt_index_of(kids, n2, popup)
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "x11 client pointer grab keeps its events and the WM leaves the geometry alone" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            let win = xt_window(100i32, 100i32, 200i32, 150i32)
+            if win == 0u32 { Runtime.close(move rt); return }
+            defer { let _ = XcbHost.kill(win.to_u64()) }
+            xt_add(mut rt, win, tag_raw(tag_single(1)))
+            apply_effects(layout_all(mut rt.state))
+            // The WM's passive grabs are installed first, as in a real session.
+            Backend.grab_bindings([], compiled_mouse_binds())
+            // A game grabs the pointer for relative motion / pointer lock. The
+            // X11 backend has no pointer-lock handling of its own: an active
+            // client grab is the whole mechanism, and the WM must not break it.
+            assert XcbHost.grab_pointer(win.to_u64()) == 1
+            let p0: WmPoint = WmPoint { x: 0i32, y: 0i32 }
+            assert XcbHost.query_pointer(mut p0) == 1
+            let _ = XcbHost.warp_pointer(p0.x + 17i32, p0.y + 11i32)
+            let before = xt_client(rt.state.model, win).geo
+            // The events arrive under the grab; with no WM drag active the
+            // backend forwards them instead of consuming them.
+            let motions: u64 = 0
+            let rounds: u64 = 0
+            while rounds < 8u64 {
+                let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+                let _ = XcbHost.get_geometry(scr.root.to_u64(), mut g)
+                let guard: u64 = 0
+                loop {
+                    match Backend.next_event() {
+                        .Some(ev) => match ev {
+                            .Motion { .. } => { motions += 1u64 },
+                            _ => {},
+                        },
+                        .None => break,
+                    }
+                    guard += 1u64
+                    if guard > 64u64 { break }
+                }
+                rounds += 1u64
+            }
+            assert motions > 0u64
+            // Warp far outside the grab window: the grab keeps delivering
+            // events and the WM must not pull the pointer back (no confine,
+            // no recenter, no warp of its own).
+            let _ = XcbHost.warp_pointer(7i32, 9i32)
+            let rounds2: u64 = 0
+            while rounds2 < 4u64 {
+                let g2: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+                let _ = XcbHost.get_geometry(scr.root.to_u64(), mut g2)
+                let guard2: u64 = 0
+                let empty: u64 = 0
+                while guard2 < 128u64 && empty < 32u64 {
+                    match Backend.next_event() {
+                        .Some(_ev) => { empty = 0u64 },
+                        .None => { empty += 1u64 },
+                    }
+                    guard2 += 1u64
+                }
+                rounds2 += 1u64
+            }
+            let p1: WmPoint = WmPoint { x: 0i32, y: 0i32 }
+            assert XcbHost.query_pointer(mut p1) == 1
+            assert p1.x == 7i32 && p1.y == 9i32
+            // No WM drag started: the client's geometry is untouched.
+            assert xt_client(rt.state.model, win).geo == before
+            let _ = XcbHost.ungrab_pointer()
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
