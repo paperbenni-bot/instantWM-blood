@@ -15,6 +15,21 @@ Xvfb + weston with one floating window, moves the pointer over the interior
 and the eight resize-band directions, and checks that nine distinct cursor
 bitmaps appear (crops + metrics land in `scripts/cursor-out/`).
 
+## Parallel agent worktrees
+
+```
+scripts/agent_worktree.sh new NAME [BASE]   # worktree + branch wt/NAME
+scripts/agent_worktree.sh rm NAME --force   # remove; then prune/branch -D
+scripts/agent_worktree.sh list
+```
+
+Worktrees live in `../.worktrees/NAME` and stay ~11 MB because Blood's build
+store is shared explicitly with `--db ../instantWM-blood/.blood` (Blood
+refuses a symlinked `.blood`). Inside a worktree run
+`BLOOD_CC=clang-19 blood <verb> --db /home/benjamin/stuff/instantWM-blood/.blood`.
+Remove every worktree right after merging its branch; the `rm` subcommand
+prunes and deletes the merged branch too.
+
 `OUTDIR` defaults to `/tmp/instantwm-scenarios`.
 
 ## Requirements
