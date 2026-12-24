@@ -15,6 +15,27 @@ fn mode_idx(w: i32, h: i32, hz: u32, preferred: bool, index: u32) -> DrmMode {
     DrmMode { width: w, height: h, refresh_mhz: hz * 1000u32, preferred, index }
 }
 
+fn drm_test_put(mut buf: [u8], off: u64, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0u64
+    while i < bytes.len() && off + i < buf.len() {
+        buf[off + i] = bytes[i]
+        i += 1u64
+    }
+}
+
+fn drm_test_cstr(buf: [u8], off: u64, stride: u64) -> str {
+    let n: u64 = 0u64
+    while n < stride && off + n < buf.len() && buf[off + n] != 0u8 { n += 1u64 }
+    std.text.from_utf8_lossy(buf[off..off + n])
+}
+
+fn drm_test_mode_info(w: u32, h: u32, refresh_mhz: u32, preferred: u32, index: u32) -> WmDrmModeInfo {
+    WmDrmModeInfo {
+        width: w, height: h, refresh_mhz, preferred, index, pad: 0u32,
+    }
+}
+
 test "drm seat name from the environment" {
     assert drm_seat_name(Option<str>.None) == "seat0"
     assert drm_seat_name(Option<str>.Some("seat1")) == "seat1"
@@ -499,9 +520,370 @@ test "drm mode helper arithmetic" {
     assert m.index == 3u32
 }
 
+test "drm crtc mask helpers produce the matching rows" {
+    let cands = drm_candidates_from_masks(4u32, [0b1010u32, 0u32])
+    assert cands.len() == 2u64
+    assert cands[0].len() == 2u64
+    assert cands[0][0] == 1u32 && cands[0][1] == 3u32
+    assert cands[1].is_empty()
+    let pref = drm_preferred_from_ints([-1i32, 2i32])
+    assert pref.len() == 2u64
+    assert pref[0].is_none()
+    assert pref[1] == Option<u32>.Some(2u32)
+    let out: [i32; 2] = [0i32; 2]
+    let n = drm_assignment_to_ints([Option<u32>.Some(3u32), Option<u32>.None], mut out)
+    assert n == 2u32
+    assert out[0] == 3i32 && out[1] == -1i32
+}
+
+test "drm lid aggregation uses known and closed masks" {
+    assert drm_lid_aggregate(0u32, 0u32) == -1i32
+    assert drm_lid_aggregate(0u32, 1u32) == -1i32
+    assert drm_lid_aggregate(1u32, 0u32) == 0i32
+    assert drm_lid_aggregate(0b111u32, 0b010u32) == 1i32
+    // A closed bit on an unknown switch does not close the lid.
+    assert drm_lid_aggregate(0b101u32, 0b010u32) == 0i32
+    assert drm_lid_aggregate(0b101u32, 0b100u32) == 1i32
+}
+
+test "drm connector type and name tables match the DRM ids" {
+    assert drm_connector_type_name(DRM_CONNECTOR_UNKNOWN) == "Unknown"
+    assert drm_connector_type_name(DRM_CONNECTOR_VGA) == "VGA"
+    assert drm_connector_type_name(DRM_CONNECTOR_DVII) == "DVI-I"
+    assert drm_connector_type_name(DRM_CONNECTOR_DVID) == "DVI-D"
+    assert drm_connector_type_name(DRM_CONNECTOR_DVIA) == "DVI-A"
+    assert drm_connector_type_name(DRM_CONNECTOR_COMPOSITE) == "Composite"
+    assert drm_connector_type_name(DRM_CONNECTOR_LVDS) == "LVDS"
+    assert drm_connector_type_name(DRM_CONNECTOR_COMPONENT) == "Component"
+    assert drm_connector_type_name(DRM_CONNECTOR_DISPLAYPORT) == "DP"
+    assert drm_connector_type_name(DRM_CONNECTOR_HDMIA) == "HDMI-A"
+    assert drm_connector_type_name(DRM_CONNECTOR_HDMIB) == "HDMI-B"
+    assert drm_connector_type_name(DRM_CONNECTOR_EDP) == "eDP"
+    assert drm_connector_type_name(DRM_CONNECTOR_DSI) == "DSI"
+    assert drm_connector_type_name(DRM_CONNECTOR_DPI) == "DPI"
+    assert drm_connector_type_name(99u32) == "Unknown"
+    assert drm_connector_name(DRM_CONNECTOR_HDMIA, 2u32) == "HDMI-A-2"
+    assert drm_connector_name(DRM_CONNECTOR_EDP, 1u32) == "eDP-1"
+    assert drm_connector_internal(DRM_CONNECTOR_EDP)
+    assert drm_connector_internal(DRM_CONNECTOR_LVDS)
+    assert drm_connector_internal(DRM_CONNECTOR_DSI)
+    assert !drm_connector_internal(DRM_CONNECTOR_VGA)
+    assert !drm_connector_internal(DRM_CONNECTOR_DISPLAYPORT)
+    assert !drm_connector_internal(DRM_CONNECTOR_HDMIA)
+    assert !drm_connector_internal(DRM_CONNECTOR_DPI)
+    assert !drm_connector_internal(DRM_CONNECTOR_UNKNOWN)
+}
+
+test "drm card names parse and path insertion sort orders them" {
+    assert drm_card_name("card0")
+    assert drm_card_name("card12")
+    assert drm_card_name("card00")
+    assert drm_card_name("card999")
+    assert !drm_card_name("")
+    assert !drm_card_name("card")
+    assert !drm_card_name("cardx")
+    assert !drm_card_name("card0x")
+    assert !drm_card_name("card-1")
+    assert !drm_card_name("sdcard0")
+    assert !drm_card_name("Card0")
+    assert !drm_card_name("renderD128")
+
+    let buf: [u8; 128] = [0u8; 128]
+    drm_test_put(mut buf, 0u64, "/dev/dri/card10")
+    drm_test_put(mut buf, 32u64, "/dev/dri/card2")
+    drm_test_put(mut buf, 64u64, "/dev/dri/card0")
+    drm_test_put(mut buf, 96u64, "/dev/dri/card1")
+    assert drm_sort_paths(mut buf, 32u32, 4u32) == 4u32
+    assert drm_test_cstr(buf, 0u64, 32u64) == "/dev/dri/card0"
+    assert drm_test_cstr(buf, 32u64, 32u64) == "/dev/dri/card1"
+    assert drm_test_cstr(buf, 64u64, 32u64) == "/dev/dri/card10"
+    assert drm_test_cstr(buf, 96u64, 32u64) == "/dev/dri/card2"
+    // Buffer too small for count*stride is rejected instead of overrunning.
+    let tiny: [u8; 8] = [0u8; 8]
+    assert drm_sort_paths(mut tiny, 16u32, 2u32) == 0u32
+    assert drm_sort_paths(mut tiny, 0u32, 1u32) == 0u32
+}
+
 // ---------------------------------------------------------------------------
-// Native integration test (refused by the VM engine)
+// Native integration tests (refused by the VM engine)
 // ---------------------------------------------------------------------------
+
+test "drm crtc matching agrees with drm_assign_crtcs" {
+    provide { DrmHost } {
+        let _ = drm_hooks_install()
+        let crtc_count: u32 = 1u32
+        while crtc_count <= 4u32 {
+            let head_count: u32 = 1u32
+            while head_count <= 4u32 {
+                let graph_total: u64 = 1u64 << (crtc_count * head_count).to_u64()
+                let mask_bits: u64 = (1u64 << crtc_count.to_u64()) - 1u64
+                let g: u64 = 0u64
+                while g < graph_total {
+                    let masks: [u32; 4] = [0u32; 4]
+                    let h: u32 = 0u32
+                    while h < head_count {
+                        let shift = (h * crtc_count).to_u64()
+                        masks[h.to_u64()] = ((g >> shift) & mask_bits).to_u32()
+                        h += 1u32
+                    }
+                    let pmode: u32 = 0u32
+                    while pmode < 2u32 {
+                        let pref: [i32; 4] = [-1i32; 4]
+                        let out_live: [i32; 4] = [-1i32; 4]
+                        let out_fb: [i32; 4] = [-1i32; 4]
+                        if pmode == 1u32 {
+                            h = 0u32
+                            while h < head_count {
+                                let shift = (h * crtc_count).to_u64()
+                                let r = (g >> (shift + 1u64)) & 3u64
+                                pref[h.to_u64()] = if r == 0u64 { -1i32 }
+                                    else if r == 1u64 { 0i32 }
+                                    else if r == 2u64 { 1i32 }
+                                    else { 3i32 }
+                                h += 1u32
+                            }
+                        }
+                        let live_n = DrmHost.test_match_crtcs(
+                            crtc_count, head_count, masks, pref, mut out_live)
+                        assert live_n == head_count
+                        let fb_n = DrmHost.test_match_crtcs_fallback(
+                            crtc_count, head_count, masks, pref, mut out_fb)
+                        assert fb_n == head_count
+                        // Expected from the Blood pure function on the same graph.
+                        let cands: Vec<Vec<u32>> = []
+                        let prefs: Vec<Option<u32>> = []
+                        h = 0u32
+                        while h < head_count {
+                            let row: Vec<u32> = []
+                            let k: u32 = 0u32
+                            while k < crtc_count {
+                                if (masks[h.to_u64()] & (1u32 << k)) != 0u32 { row.push(k) }
+                                k += 1u32
+                            }
+                            cands.push(row)
+                            let pv = pref[h.to_u64()]
+                            if pv < 0i32 { prefs.push(Option<u32>.None) }
+                            else { prefs.push(Option<u32>.Some(pv.to_u32())) }
+                            h += 1u32
+                        }
+                        let want = drm_assign_crtcs(cands, prefs)
+                        let k: u32 = 0u32
+                        while k < head_count {
+                            let wi = match want[k.to_u64()] {
+                                .Some(v) => v.to_i32(),
+                                .None => -1i32,
+                            }
+                            assert out_live[k.to_u64()] == wi
+                            assert out_fb[k.to_u64()] == wi
+                            k += 1u32
+                        }
+                        pmode += 1u32
+                    }
+                    g += 1u64
+                }
+                head_count += 1u32
+            }
+            crtc_count += 1u32
+        }
+    }
+}
+
+test "drm best mode agrees with drm_best_mode" {
+    provide { DrmHost } {
+        let _ = drm_hooks_install()
+        let specs: [WmDrmModeInfo; 5] = [
+            drm_test_mode_info(1920u32, 1080u32, 60000u32, 0u32, 0u32),
+            drm_test_mode_info(1280u32, 800u32, 75000u32, 1u32, 0u32),
+            drm_test_mode_info(1280u32, 800u32, 60000u32, 1u32, 0u32),
+            drm_test_mode_info(1024u32, 768u32, 60000u32, 0u32, 0u32),
+            drm_test_mode_info(1920u32, 1080u32, 120000u32, 0u32, 0u32),
+        ]
+        let len: u32 = 0u32
+        while len <= 4u32 {
+            let combos: u64 = 1u64
+            let t: u32 = 0u32
+            while t < len {
+                combos = combos * 5u64
+                t += 1u32
+            }
+            let code: u64 = 0u64
+            while code < combos {
+                let raw: [WmDrmModeInfo; 8] = [WmDrmModeInfo.zero(); 8]
+                let modes: Vec<DrmMode> = []
+                let x = code
+                let i: u32 = 0u32
+                while i < len {
+                    let idx = (x % 5u64).to_u32()
+                    x = x / 5u64
+                    let sp = specs[idx.to_u64()]
+                    raw[i.to_u64()] = drm_test_mode_info(
+                        sp.width, sp.height, sp.refresh_mhz, sp.preferred, i)
+                    modes.push(DrmMode {
+                        width: sp.width.to_i32(),
+                        height: sp.height.to_i32(),
+                        refresh_mhz: sp.refresh_mhz,
+                        preferred: sp.preferred != 0u32,
+                        index: i,
+                    })
+                    i += 1u32
+                }
+                let want: i32 = match drm_best_mode(modes) {
+                    .Some(m) => m.index.to_i32(),
+                    .None => -1i32,
+                }
+                assert DrmHost.test_best_mode(raw, len) == want
+                assert DrmHost.test_best_mode_fallback(raw, len) == want
+                code += 1u64
+            }
+            len += 1u32
+        }
+    }
+}
+
+test "drm relayout agrees with drm_compact_layout" {
+    provide { DrmHost } {
+        let _ = drm_hooks_install()
+        let n: u32 = 1u32
+        while n <= 8u32 {
+            let mask_total: u32 = 1u32 << n
+            let mask: u32 = 0u32
+            while mask < mask_total {
+                let profile: u32 = 0u32
+                while profile < 4u32 {
+                    let widths: [i32; 8] = [0i32; 8]
+                    let heights: [i32; 8] = [0i32; 8]
+                    let i: u32 = 0u32
+                    while i < n {
+                        if profile == 0u32 {
+                            widths[i.to_u64()] = 640i32 + i.to_i32() * 160i32
+                            heights[i.to_u64()] = 480i32 + i.to_i32() * 120i32
+                        } else if profile == 1u32 {
+                            widths[i.to_u64()] = 1920i32 - i.to_i32() * 100i32
+                            heights[i.to_u64()] = 1080i32 - i.to_i32() * 50i32
+                        } else if profile == 2u32 {
+                            widths[i.to_u64()] = 800i32
+                            heights[i.to_u64()] = 600i32
+                        } else {
+                            widths[i.to_u64()] = if i % 2u32 == 0u32 { 1280i32 } else { 720i32 }
+                            heights[i.to_u64()] = if i % 2u32 == 0u32 { 720i32 } else { 1280i32 }
+                        }
+                        i += 1u32
+                    }
+                    let inputs: [WmDrmRelayoutInput; 8] = [WmDrmRelayoutInput.zero(); 8]
+                    let out_live: [i32; 8] = [0i32; 8]
+                    let out_fb: [i32; 8] = [0i32; 8]
+                    let placements: Vec<DrmPlacement> = []
+                    i = 0u32
+                    while i < n {
+                        let enabled = (mask & (1u32 << i)) != 0u32
+                        inputs[i.to_u64()] = WmDrmRelayoutInput {
+                            enabled: if enabled { 1u32 } else { 0u32 },
+                            width: widths[i.to_u64()],
+                            height: heights[i.to_u64()],
+                            pad: 0i32,
+                        }
+                        placements.push(DrmPlacement {
+                            name: "",
+                            rect: Rect {
+                                x: i.to_i32(), y: 0i32,
+                                w: if enabled { widths[i.to_u64()] } else { 0i32 },
+                                h: heights[i.to_u64()],
+                            },
+                            automatic: true,
+                        })
+                        i += 1u32
+                    }
+                    let placed = drm_compact_layout(placements)
+                    let total_w: i32 = 0i32
+                    let max_h: i32 = 0i32
+                    i = 0u32
+                    while i < n {
+                        if (mask & (1u32 << i)) != 0u32 {
+                            total_w = total_w + widths[i.to_u64()]
+                            if heights[i.to_u64()] > max_h { max_h = heights[i.to_u64()] }
+                        }
+                        i += 1u32
+                    }
+                    let exp_w = if total_w > 0i32 { total_w } else { 1280i32 }
+                    let exp_h = if max_h > 0i32 { max_h } else { 720i32 }
+                    let exp_packed = (exp_w.to_i64().to_u64() << 32u64) | exp_h.to_i64().to_u64()
+                    let packed_live = DrmHost.test_relayout(inputs, n, mut out_live)
+                    let packed_fb = DrmHost.test_relayout_fallback(inputs, n, mut out_fb)
+                    assert packed_live == exp_packed
+                    assert packed_fb == exp_packed
+                    i = 0u32
+                    while i < n {
+                        let px = placed[i.to_u64()].rect.x
+                        assert out_live[i.to_u64()] == px
+                        assert out_fb[i.to_u64()] == px
+                        i += 1u32
+                    }
+                    profile += 1u32
+                }
+                mask += 1u32
+            }
+            n += 1u32
+        }
+    }
+}
+
+test "drm host hooks agree on lid, connector and card-name tables" {
+    provide { DrmHost } {
+        let _ = drm_hooks_install()
+        let known: u32 = 0u32
+        while known < 8u32 {
+            let closed: u32 = 0u32
+            while closed < 8u32 {
+                let want = drm_lid_aggregate(known, closed)
+                assert DrmHost.test_lid_aggregate(known, closed) == want
+                assert DrmHost.test_lid_aggregate_fallback(known, closed) == want
+                closed += 1u32
+            }
+            known += 1u32
+        }
+        let t: u32 = 0u32
+        while t <= 24u32 {
+            let want_internal = if drm_connector_internal(t) { 1u32 } else { 0u32 }
+            assert DrmHost.test_connector_internal(t) == want_internal
+            assert DrmHost.test_connector_internal_fallback(t) == want_internal
+            let want_name = drm_connector_name(t, 1u32)
+            let out_live: [u8; 64] = [0u8; 64]
+            let out_fb: [u8; 64] = [0u8; 64]
+            let n1 = DrmHost.test_connector_name(t, 1u32, mut out_live)
+            let n2 = DrmHost.test_connector_name_fallback(t, 1u32, mut out_fb)
+            assert n1 == want_name.len().to_i32()
+            assert n2 == want_name.len().to_i32()
+            assert drm_test_cstr(out_live, 0u64, 64u64) == want_name
+            assert drm_test_cstr(out_fb, 0u64, 64u64) == want_name
+            t += 1u32
+        }
+        let names: [str; 6] = ["card0", "card10", "card", "cardx", "sdcard0", "renderD128"]
+        let ni: u64 = 0u64
+        while ni < 6u64 {
+            let bytes = std.bytes.of_str(names[ni])
+            let want = if drm_card_name(names[ni].clone()) { 1u32 } else { 0u32 }
+            assert DrmHost.test_card_name(bytes.view_of()) == want
+            assert DrmHost.test_card_name_fallback(bytes.view_of()) == want
+            ni += 1u64
+        }
+        let buf_live: [u8; 64] = [0u8; 64]
+        let buf_fb: [u8; 64] = [0u8; 64]
+        drm_test_put(mut buf_live, 0u64, "/dev/dri/card2")
+        drm_test_put(mut buf_live, 16u64, "/dev/dri/card10")
+        drm_test_put(mut buf_live, 32u64, "/dev/dri/card0")
+        drm_test_put(mut buf_fb, 0u64, "/dev/dri/card2")
+        drm_test_put(mut buf_fb, 16u64, "/dev/dri/card10")
+        drm_test_put(mut buf_fb, 32u64, "/dev/dri/card0")
+        assert DrmHost.test_sort_paths(mut buf_live, 16u32, 3u32) == 3u32
+        assert DrmHost.test_sort_paths_fallback(mut buf_fb, 16u32, 3u32) == 3u32
+        assert drm_test_cstr(buf_live, 0u64, 16u64) == "/dev/dri/card0"
+        assert drm_test_cstr(buf_live, 16u64, 16u64) == "/dev/dri/card10"
+        assert drm_test_cstr(buf_live, 32u64, 16u64) == "/dev/dri/card2"
+        assert drm_test_cstr(buf_fb, 0u64, 16u64) == "/dev/dri/card0"
+        assert drm_test_cstr(buf_fb, 16u64, 16u64) == "/dev/dri/card10"
+        assert drm_test_cstr(buf_fb, 32u64, 16u64) == "/dev/dri/card2"
+    }
+}
 
 test "drm host opens or fails gracefully" {
     // This machine has no GPU/DRM/input device, so the expected result is 0.

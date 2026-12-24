@@ -1317,6 +1317,82 @@ int32_t wmwl_test_spawn_client(uint64_t handle);
 int32_t wmwl_test_extra_globals(uint64_t handle);
 int32_t wmwl_test_screencopy(uint64_t handle);
 
+/* --- wayland_drm.c: DRM pure-policy hooks (wayland_drm.blood) ---
+ * The host reports raw mode/layout/lid/connector/display data; Blood decides
+ * the policy. The slots are process-global and start NULL; every call site
+ * keeps a correct C fallback for that window. */
+typedef struct WmDrmModeInfo {
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh_mhz;
+    uint32_t preferred; /* 1 when DRM_MODE_TYPE_PREFERRED */
+    uint32_t index;
+    uint32_t pad;
+} WmDrmModeInfo;
+
+typedef struct WmDrmRelayoutInput {
+    uint32_t enabled;
+    int32_t width;
+    int32_t height;
+    int32_t pad;
+} WmDrmRelayoutInput;
+
+typedef uint32_t (*WmwlDrmAssignCrtcsFn)(uint32_t crtc_count,
+    const uint32_t *cand_masks, size_t cand_masks_len,
+    const int32_t *preferred, size_t preferred_len,
+    int32_t *out, size_t out_len);
+typedef int32_t (*WmwlDrmBestModeFn)(const WmDrmModeInfo *modes, size_t count);
+typedef uint64_t (*WmwlDrmRelayoutFn)(const WmDrmRelayoutInput *in, size_t count,
+                                      int32_t *out_x, size_t out_x_len);
+typedef int32_t (*WmwlDrmLidAggregateFn)(uint32_t known_mask, uint32_t closed_mask);
+typedef int32_t (*WmwlDrmConnectorNameFn)(uint32_t type, uint32_t id, uint8_t *out, size_t cap);
+typedef uint32_t (*WmwlDrmConnectorInternalFn)(uint32_t type);
+typedef uint32_t (*WmwlDrmCardNameFn)(const uint8_t *name, size_t len);
+typedef uint32_t (*WmwlDrmSortPathsFn)(uint8_t *paths, size_t paths_len,
+                                       uint32_t stride, uint32_t count);
+extern WmwlDrmAssignCrtcsFn g_wmwl_drm_assign_crtcs;
+extern WmwlDrmBestModeFn g_wmwl_drm_best_mode;
+extern WmwlDrmRelayoutFn g_wmwl_drm_relayout;
+extern WmwlDrmLidAggregateFn g_wmwl_drm_lid_aggregate;
+extern WmwlDrmConnectorNameFn g_wmwl_drm_connector_name;
+extern WmwlDrmConnectorInternalFn g_wmwl_drm_connector_internal;
+extern WmwlDrmCardNameFn g_wmwl_drm_card_name;
+extern WmwlDrmSortPathsFn g_wmwl_drm_sort_paths;
+void wmwl_set_drm_hooks(WmwlDrmAssignCrtcsFn assign_crtcs,
+                        WmwlDrmBestModeFn best_mode,
+                        WmwlDrmRelayoutFn relayout,
+                        WmwlDrmLidAggregateFn lid_aggregate,
+                        WmwlDrmConnectorNameFn connector_name,
+                        WmwlDrmConnectorInternalFn connector_internal,
+                        WmwlDrmCardNameFn card_name,
+                        WmwlDrmSortPathsFn sort_paths);
+
+/* C reference/fallback and live-hook entry points used by native tests. */
+uint32_t wmwl_test_drm_match_crtcs(uint32_t crtc_count, uint32_t head_count,
+    const uint32_t *cand_masks, size_t cand_masks_len,
+    const int32_t *preferred, size_t preferred_len,
+    int32_t *out, size_t out_len);
+uint32_t wmwl_test_drm_match_crtcs_fallback(uint32_t crtc_count, uint32_t head_count,
+    const uint32_t *cand_masks, size_t cand_masks_len,
+    const int32_t *preferred, size_t preferred_len,
+    int32_t *out, size_t out_len);
+int32_t wmwl_test_drm_best_mode(const WmDrmModeInfo *modes, size_t modes_len, uint32_t count);
+int32_t wmwl_test_drm_best_mode_fallback(const WmDrmModeInfo *modes, size_t modes_len, uint32_t count);
+uint64_t wmwl_test_drm_relayout(const WmDrmRelayoutInput *in, size_t in_len,
+                                uint32_t count, int32_t *out_x, size_t out_x_len);
+uint64_t wmwl_test_drm_relayout_fallback(const WmDrmRelayoutInput *in, size_t in_len,
+                                         uint32_t count, int32_t *out_x, size_t out_x_len);
+int32_t wmwl_test_drm_lid_aggregate(uint32_t known_mask, uint32_t closed_mask);
+int32_t wmwl_test_drm_lid_aggregate_fallback(uint32_t known_mask, uint32_t closed_mask);
+int32_t wmwl_test_drm_connector_name(uint32_t type, uint32_t id, uint8_t *out, size_t cap);
+int32_t wmwl_test_drm_connector_name_fallback(uint32_t type, uint32_t id, uint8_t *out, size_t cap);
+uint32_t wmwl_test_drm_connector_internal(uint32_t type);
+uint32_t wmwl_test_drm_connector_internal_fallback(uint32_t type);
+uint32_t wmwl_test_drm_card_name(const uint8_t *name, size_t len);
+uint32_t wmwl_test_drm_card_name_fallback(const uint8_t *name, size_t len);
+uint32_t wmwl_test_drm_sort_paths(uint8_t *paths, size_t paths_len, uint32_t stride, uint32_t count);
+uint32_t wmwl_test_drm_sort_paths_fallback(uint8_t *paths, size_t paths_len, uint32_t stride, uint32_t count);
+
 /* Round-trip accounting (benchmarks): awaited event-loop dispatches plus
  * explicit wl_display_roundtrip calls, readable and resettable from Blood via
  * WlHost.round_trips / WlHost.reset_round_trips. Counter only: no behaviour
