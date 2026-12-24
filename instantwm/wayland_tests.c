@@ -2093,6 +2093,22 @@ out:
     return rc;
 }
 
+int32_t wmwl_test_border_get(uint64_t handle, uint32_t win, WmwlBorderInfo *out) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || out == NULL) return 0;
+    XwlWindow *xw = xwl_win_by_id(h, win);
+    if (xw != NULL && xw->surface != NULL) {
+        out->width = xw->surface->border_w;
+        out->argb = xw->surface->border_argb;
+        return 1;
+    }
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s == NULL) return 0;
+    out->width = s->border_w;
+    out->argb = s->border_argb;
+    return 1;
+}
+
 int32_t wmwl_test_color_capture(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;

@@ -301,6 +301,8 @@ int32_t wm_configure(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h, i
 int32_t wm_map(uint64_t win);
 int32_t wm_unmap(uint64_t win);
 int32_t wm_set_border_color(uint64_t win, uint32_t pixel);
+/* Test/diagnostic hook: the window's current border pixel, or ~0 on error. */
+uint64_t wm_get_border_color(uint64_t win);
 int32_t wm_raise(uint64_t win);
 int32_t wm_focus(uint64_t win);
 uint64_t wm_get_focus(uint64_t handle);

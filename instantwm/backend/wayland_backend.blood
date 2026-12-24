@@ -29,6 +29,240 @@ pub const WL_BAR_BG_PIXEL: u32 = 0x1E1E2Eu32
 /// `Backend.set_colors` overrides it at startup.
 pub const WL_BORDER_PIXEL: u32 = 0xFF89B4FAu32
 
+pub const WL_BORDER_CAP: u64 = 512
+
+/// Per-window border bookkeeping for the Wayland/DRM backends: last width
+/// sent to the host, floating focus scheme, and applied colour code (0 none,
+/// 1 normal, 2 tile_focus, 3 float_focus). Mirrors X11's BorderState without
+/// geometry coupling.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct WlBorderState {
+    pub count: u64,
+    /// Packed `win << 32 | width` (the last width sent to the host).
+    pub entries: [u64; 512],
+    /// Two-bit applied border colour code per entry.
+    pub colors: [u64; 16],
+    /// Whether each entry uses the floating focus scheme.
+    pub floating: [u64; 8],
+}
+
+pub fn WlBorderState.empty() -> WlBorderState {
+    WlBorderState {
+        count: 0, entries: [0u64; 512], colors: [0u64; 16], floating: [0u64; 8],
+    }
+}
+
+fn wl_border_index(b: WlBorderState, win: u32) -> Option<u64> {
+    let i: u64 = 0
+    while i < b.count {
+        if (b.entries[i] >> 32).to_u32() == win { return .Some(i) }
+        i += 1
+    }
+    Option<u64>.None
+}
+
+pub fn WlBorderState.width(b: WlBorderState, win: u32) -> Option<i32> {
+    match wl_border_index(b, win) {
+        .Some(i) => .Some((b.entries[i] & 4294967295u64).to_i32()),
+        .None => .None,
+    }
+}
+
+pub fn WlBorderState.set_width(mut b: WlBorderState, win: u32, width: i32) -> WlBorderState {
+    let packed = (win.to_u64() << 32) | (width.to_u32().to_u64() & 4294967295u64)
+    let i: u64 = 0
+    while i < b.count {
+        if (b.entries[i] >> 32).to_u32() == win {
+            b.entries[i] = packed
+            return b
+        }
+        i += 1
+    }
+    if b.count < WL_BORDER_CAP {
+        b.entries[b.count] = packed
+        b.count += 1
+    }
+    b
+}
+
+pub fn WlBorderState.color_code(b: WlBorderState, win: u32) -> u8 {
+    match wl_border_index(b, win) {
+        .Some(i) => {
+            let bit = i * 2u64
+            ((b.colors[bit / 64u64] >> (bit % 64u64)) & 3u64).to_u8()
+        }
+        .None => 0u8,
+    }
+}
+
+pub fn WlBorderState.set_color_code(mut b: WlBorderState, win: u32, code: u8) -> WlBorderState {
+    match wl_border_index(b, win) {
+        .Some(i) => {
+            let bit = i * 2u64
+            let w = bit / 64u64
+            let shift = bit % 64u64
+            let mask = 3u64 << shift
+            let inv = mask ^ 18446744073709551615u64
+            b.colors[w] = (b.colors[w] & inv) | ((code.to_u64() & 3u64) << shift)
+        }
+        .None => {}
+    }
+    b
+}
+
+pub fn WlBorderState.is_floating(b: WlBorderState, win: u32) -> bool {
+    match wl_border_index(b, win) {
+        .Some(i) => {
+            let word = b.floating[i / 64u64]
+            (word >> (i % 64u64)) & 1u64 != 0u64
+        }
+        .None => false,
+    }
+}
+
+pub fn WlBorderState.set_floating(mut b: WlBorderState, win: u32, floating: bool) -> WlBorderState {
+    match wl_border_index(b, win) {
+        .Some(i) => {
+            let w = i / 64u64
+            let mask = 1u64 << (i % 64u64)
+            if floating {
+                b.floating[w] = b.floating[w] | mask
+            } else {
+                b.floating[w] = b.floating[w] & (mask ^ 18446744073709551615u64)
+            }
+        }
+        .None => {}
+    }
+    b
+}
+
+/// Repaint one tracked window's border for its current focus state, if its
+/// applied colour code differs from the requested one.
+fn wl_paint_border(
+    handle: u64, win: u32, focused: bool,
+    colors_cell: std.cell.Cell<BackendColors>,
+    borders_cell: std.cell.Cell<WlBorderState>,
+) needs { WlHost } {
+    let cur = std.cell.Cell.get(borders_cell)
+    let width = match WlBorderState.width(cur, win) {
+        .Some(w) => w,
+        .None => return,
+    }
+    let code = BorderColor.code(border_color_for(focused, WlBorderState.is_floating(cur, win)))
+    if WlBorderState.color_code(cur, win) == code { return }
+    let pixel = BackendColors.pixel_for_code(std.cell.Cell.get(colors_cell), code)
+    let _ = WlHost.set_border(handle, win, width, pixel)
+    std.cell.Cell.set(borders_cell, WlBorderState.set_color_code(mut cur, win, code))
+}
+
+/// Repaint every tracked window after a theme change.
+fn wl_repaint_all_borders(
+    handle: u64,
+    colors_cell: std.cell.Cell<BackendColors>,
+    borders_cell: std.cell.Cell<WlBorderState>,
+    focused_cell: std.cell.Cell<u32>,
+) needs { WlHost } {
+    let cur = std.cell.Cell.get(borders_cell)
+    let palette = std.cell.Cell.get(colors_cell)
+    let focused = std.cell.Cell.get(focused_cell)
+    let normal_code = BorderColor.code(BorderColor.Normal)
+    let updated = cur
+    let i: u64 = 0
+    while i < cur.count && i < WL_BORDER_CAP {
+        let win = (cur.entries[i] >> 32).to_u32()
+        let width = (cur.entries[i] & 4294967295u64).to_u32().to_i32()
+        let applied = WlBorderState.color_code(cur, win)
+        let was_focused = if applied == 0u8 { focused == win } else { applied != normal_code }
+        let code = BorderColor.code(border_color_for(
+            was_focused, WlBorderState.is_floating(cur, win)))
+        let pixel = BackendColors.pixel_for_code(palette, code)
+        let _ = WlHost.set_border(handle, win, width, pixel)
+        updated = WlBorderState.set_color_code(mut updated, win, code)
+        i += 1
+    }
+    std.cell.Cell.set(borders_cell, updated)
+}
+
+pub fn wl_set_colors(
+    handle: u64, theme: str,
+    colors_cell: std.cell.Cell<BackendColors>,
+    borders_cell: std.cell.Cell<WlBorderState>,
+    focused_cell: std.cell.Cell<u32>,
+) needs { WlHost } {
+    let next = BackendColors.for_theme(theme)
+    if next != std.cell.Cell.get(colors_cell) {
+        std.cell.Cell.set(colors_cell, next)
+        wl_repaint_all_borders(handle, colors_cell, borders_cell, focused_cell)
+    }
+}
+
+/// Apply one effect to the Wayland/DRM host with focus/placement-aware
+/// border colours. `SetBorder` and `SetBorderColor` share per-window state;
+/// `FocusWin`/`UnfocusWin` repaint the old and new focused borders.
+pub fn wl_apply_effect_tracked(
+    handle: u64, one: Effect,
+    colors: std.cell.Cell<BackendColors>,
+    borders: std.cell.Cell<WlBorderState>,
+    focused: std.cell.Cell<u32>,
+) needs { WlHost } {
+    match one {
+        .SetBorder { win, width } => {
+            let cur = std.cell.Cell.get(borders)
+            let palette = std.cell.Cell.get(colors)
+            let old_width = WlBorderState.width(cur, win)
+            let width_changed = match old_width {
+                .Some(w) => w != width,
+                .None => true,
+            }
+            let f = std.cell.Cell.get(focused) == win
+            let code = BorderColor.code(border_color_for(
+                f, WlBorderState.is_floating(cur, win)))
+            let color_changed = WlBorderState.color_code(cur, win) != code
+            let next = WlBorderState.set_width(mut cur, win, width)
+            if width_changed || color_changed {
+                let pixel = BackendColors.pixel_for_code(palette, code)
+                let _ = WlHost.set_border(handle, win, width, pixel)
+                next = WlBorderState.set_color_code(mut next, win, code)
+            }
+            std.cell.Cell.set(borders, next)
+        }
+        .SetBorderColor { win, focused: focused_now, floating } => {
+            let cur = std.cell.Cell.get(borders)
+            let width = match WlBorderState.width(cur, win) {
+                .Some(w) => w,
+                .None => 0i32,
+            }
+            if WlBorderState.width(cur, win).is_some() {
+                let code = BorderColor.code(border_color_for(focused_now, floating))
+                let palette = std.cell.Cell.get(colors)
+                let old_color = WlBorderState.color_code(cur, win)
+                let next = WlBorderState.set_floating(mut cur, win, floating)
+                if old_color != code {
+                    let pixel = BackendColors.pixel_for_code(palette, code)
+                    let _ = WlHost.set_border(handle, win, width, pixel)
+                    next = WlBorderState.set_color_code(mut next, win, code)
+                }
+                std.cell.Cell.set(borders, next)
+            }
+        }
+        .FocusWin(win) => {
+            let old = std.cell.Cell.get(focused)
+            if old != win {
+                std.cell.Cell.set(focused, win)
+                wl_paint_border(handle, old, false, colors, borders)
+                wl_paint_border(handle, win, true, colors, borders)
+            }
+            let _ = WlHost.focus(handle, win)
+        }
+        .UnfocusWin(win) => {
+            if std.cell.Cell.get(focused) == win { std.cell.Cell.set(focused, 0u32) }
+            wl_paint_border(handle, win, false, colors, borders)
+            let _ = WlHost.focus(handle, 0u32)
+        }
+        other => apply_wl_effect(handle, other, 0u32),
+    }
+}
+
 /// Apply one backend-neutral effect to a Wayland host handle. Shared by the
 /// nested Wayland backend and the DRM/KMS backend: the compositor operations
 /// are identical; only the host handle and the configured border color differ.
@@ -41,6 +275,9 @@ pub fn apply_wl_effect(handle: u64, one: Effect, border_pixel: u32) needs { WlHo
             // The WM draws borders itself: store width + accent color and
             // the host paints a rect behind the window during composition.
             let _ = WlHost.set_border(handle, win, width, border_pixel)
+        }
+        .SetBorderColor { win, focused, floating } => {
+            let _ = (win, focused, floating)
         }
         .MapWin(win) => { let _ = WlHost.map(handle, win) }
         .UnmapWin(win) => { let _ = WlHost.unmap(handle, win) }
@@ -94,6 +331,8 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     let bars: std.cell.Cell<WlBarList> = std.cell.Cell.new(WlBarList.empty())
     let pointer: std.cell.Cell<WmwlPoint> = std.cell.Cell.new(WmwlPoint { x: 0i32, y: 0i32 })
     let colors: std.cell.Cell<BackendColors> = std.cell.Cell.new(BackendColors.default())
+    let borders: std.cell.Cell<WlBorderState> = std.cell.Cell.new(WlBorderState.empty())
+    let focused: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
 
     fn fd() -> i32 {
         if hooks == 0u64 { return -1i32 }
@@ -114,11 +353,11 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     fn flush() { let _ = WlHost.flush(handle) }
 
     fn apply(one: Effect) {
-        apply_wl_effect(handle, one, std.cell.Cell.get(colors).border)
+        wl_apply_effect_tracked(handle, one, colors, borders, focused)
     }
 
     fn set_colors(theme: str) {
-        std.cell.Cell.set(colors, BackendColors.for_theme(theme))
+        wl_set_colors(handle, theme, colors, borders, focused)
     }
 
     fn screen_rect() -> Rect {

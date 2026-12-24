@@ -31,12 +31,49 @@ int32_t wm_unmap(uint64_t win) {
     return check_void(xcb_unmap_window_checked(g_host.conn, (xcb_window_t)win));
 }
 
+/* Minimal test/diagnostic mirror of the last border pixel set per window.
+ * The X11 protocol has no query for a window's border pixel (GetWindowAttributes
+ * omits it), so the host records it when wm_set_border_color succeeds. */
+static struct {
+    uint32_t win;
+    uint32_t pixel;
+    int used;
+} g_border_colors[512];
+static uint32_t g_border_color_count;
+
+static void border_color_remember(uint32_t win, uint32_t pixel) {
+    for (uint32_t i = 0; i < g_border_color_count; i++) {
+        if (g_border_colors[i].used && g_border_colors[i].win == win) {
+            g_border_colors[i].pixel = pixel;
+            return;
+        }
+    }
+    if (g_border_color_count < 512u) {
+        g_border_colors[g_border_color_count].win = win;
+        g_border_colors[g_border_color_count].pixel = pixel;
+        g_border_colors[g_border_color_count].used = 1;
+        g_border_color_count++;
+    }
+}
+
 /* Set the border pixel color of `win`. */
 int32_t wm_set_border_color(uint64_t win, uint32_t pixel) {
     if (!host_ready()) return 0;
     uint32_t values[1] = {pixel};
-    return check_void(xcb_change_window_attributes_checked(
+    int32_t rc = check_void(xcb_change_window_attributes_checked(
         g_host.conn, (xcb_window_t)win, XCB_CW_BORDER_PIXEL, values));
+    if (rc) border_color_remember((uint32_t)win, pixel);
+    return rc;
+}
+
+/* Last border pixel set on `win`, or ~0ull when unknown (test hook). */
+uint64_t wm_get_border_color(uint64_t win) {
+    if (!host_ready()) return ~0ull;
+    for (uint32_t i = 0; i < g_border_color_count; i++) {
+        if (g_border_colors[i].used && g_border_colors[i].win == (uint32_t)win)
+            return (uint64_t)g_border_colors[i].pixel;
+    }
+    return ~0ull;
 }
 
 /* Raise `win` to the top of the stack. */

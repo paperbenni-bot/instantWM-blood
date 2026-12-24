@@ -65,9 +65,13 @@ pub const XA_ATOM: u64 = 4u64
 /// runtime value.
 pub const BAR_BG_PIXEL: u32 = 0x1E1E2Eu32
 
-/// Default window border pixel: the focused tile accent of the default theme
-/// (catppuccin-mocha primary `#89b4fa`). `Backend.set_colors` overrides it.
+/// Default focused tiled border pixel: the primary accent of the default
+/// theme (catppuccin-mocha `#89b4fa`). `Backend.set_colors` overrides it.
 pub const BORDER_PIXEL: u32 = 0xFF89B4FAu32
+/// Default unfocused border pixel (surface `#313244`).
+pub const BORDER_NORMAL_PIXEL: u32 = 0xFF313244u32
+/// Default focused floating border pixel (focused accent `#a6e3a1`).
+pub const BORDER_FLOAT_PIXEL: u32 = 0xFFA6E3A1u32
 
 // ---------------------------------------------------------------------------
 // Atom table
@@ -1213,12 +1217,12 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     let numlock_cell: std.cell.Cell<u16> = std.cell.Cell.new(0u16)
     let pending_press: std.cell.Cell<PendingPress> = std.cell.Cell.new(PendingPress.empty())
     let grab_held: std.cell.Cell<bool> = std.cell.Cell.new(false)
-    // Theme-derived host pixels (bar background + window border accent),
-    // replaced by `set_colors` at session startup.
+    // Theme-derived host pixels (bar background + focus-aware window border
+    // colours), replaced by `set_colors` at session startup.
     let colors: std.cell.Cell<BackendColors> = std.cell.Cell.new(BackendColors.default())
-    // Desired border width per window, so Configure never resurrects the
-    // server's original (often zero) border, plus whether the theme border
-    // pixel was applied already.
+    // Desired border width, applied colour code and floating focus tone per
+    // window, so Configure never resurrects the server's original border and
+    // repeated arranges stay request-free.
     let borders: std.cell.Cell<BorderState> = std.cell.Cell.new(BorderState.empty())
     // Last geometry this layer configured per window. SetBorder re-applies a
     // border width on top of it instead of asking the server (XGetGeometry is
@@ -1395,7 +1399,12 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
                 // border colour are already in place there is nothing to send
                 // (a repeated arrange costs only this comparison).
                 let cur = std.cell.Cell.get(borders)
-                match border_update(BorderState.get(cur, win), BorderState.is_colored(cur, win), width) {
+                let focused = std.cell.Cell.get(focused_win) == win
+                let floating = BorderState.is_floating(cur, win)
+                let desired = BorderColor.code(border_color_for(focused, floating))
+                match border_update(
+                    BorderState.get(cur, win), BorderState.color_code(cur, win), width, desired,
+                ) {
                     .Some(u) => {
                         if u.configure {
                             let geos = std.cell.Cell.get(geometries)
@@ -1415,20 +1424,38 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
                                 .None => {}
                             }
                         }
-                        if u.set_color {
-                            // A fresh window still carries the client's border
-                            // pixel: paint the theme colour exactly once.
-                            let _ = XcbHost.set_border_color(
-                                win.to_u64(), std.cell.Cell.get(colors).border)
-                        }
                         let was_warned = cur.warned
                         let updated = BorderState.set(mut cur, win, width)
                         if !was_warned && updated.warned { XcbHost.warn_once(WARN_BORDER_CAP) }
-                        std.cell.Cell.set(borders,
-                            if u.set_color { BorderState.mark_colored(mut updated, win) } else { updated })
+                        if u.set_color {
+                            // A fresh window still carries the client's border
+                            // pixel: paint the configured focus/placement colour.
+                            let pixel = BackendColors.pixel_for_code(
+                                std.cell.Cell.get(colors), desired)
+                            let _ = XcbHost.set_border_color(win.to_u64(), pixel)
+                            updated = BorderState.set_color_code(mut updated, win, desired)
+                        }
+                        std.cell.Cell.set(borders, updated)
                     }
                     .None => {},
                 }
+            }
+            .SetBorderColor { win, focused, floating } => {
+                // Focus/placement scheme from the model. Remember the
+                // floating tone so FocusWin/UnfocusWin repaints pick the right
+                // focus colour; paint only when the applied code changed.
+                let cur = std.cell.Cell.get(borders)
+                let code = BorderColor.code(border_color_for(focused, floating))
+                let tracked = BorderState.get(cur, win).is_some()
+                let old_code = BorderState.color_code(cur, win)
+                let next = cur
+                if tracked { next = BorderState.set_floating(mut next, win, floating) }
+                if old_code != code {
+                    let pixel = BackendColors.pixel_for_code(std.cell.Cell.get(colors), code)
+                    let _ = XcbHost.set_border_color(win.to_u64(), pixel)
+                    if tracked { next = BorderState.set_color_code(mut next, win, code) }
+                }
+                if tracked || old_code != code { std.cell.Cell.set(borders, next) }
             }
             .MapWin(win) => {
                 let w = win
@@ -1469,6 +1496,28 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
                     if ManagedWins.contains(m, w) {
                         x11_grab_client_buttons(w, true, nl, binds)
                     }
+                    // Focus changes repaint both borders from the tracked
+                    // floating tone and configured palette.
+                    let cur = std.cell.Cell.get(borders)
+                    let palette = std.cell.Cell.get(colors)
+                    let normal_code = BorderColor.code(BorderColor.Normal)
+                    let old_code = BorderState.color_code(cur, old)
+                    let new_code = BorderColor.code(border_color_for(
+                        true, BorderState.is_floating(cur, w)))
+                    let next = cur
+                    if old != 0u32 && BorderState.get(cur, old).is_some()
+                        && old_code != normal_code {
+                        let pixel = BackendColors.pixel_for_code(palette, normal_code)
+                        let _ = XcbHost.set_border_color(old.to_u64(), pixel)
+                        next = BorderState.set_color_code(mut next, old, normal_code)
+                    }
+                    if BorderState.get(cur, w).is_some()
+                        && BorderState.color_code(cur, w) != new_code {
+                        let pixel = BackendColors.pixel_for_code(palette, new_code)
+                        let _ = XcbHost.set_border_color(w.to_u64(), pixel)
+                        next = BorderState.set_color_code(mut next, w, new_code)
+                    }
+                    std.cell.Cell.set(borders, next)
                 }
             }
             .UnfocusWin(win) => {
@@ -1476,6 +1525,14 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
                 // 0 => PointerRoot, the ICCCM hand-back when nothing is focused.
                 let _ = XcbHost.focus(0u64)
                 let _ = XcbHost.set_active_window(0u64)
+                let cur = std.cell.Cell.get(borders)
+                let normal_code = BorderColor.code(BorderColor.Normal)
+                if BorderState.get(cur, w).is_some()
+                    && BorderState.color_code(cur, w) != normal_code {
+                    let pixel = BackendColors.pixel_for_code(std.cell.Cell.get(colors), normal_code)
+                    let _ = XcbHost.set_border_color(w.to_u64(), pixel)
+                    std.cell.Cell.set(borders, BorderState.set_color_code(mut cur, w, normal_code))
+                }
                 if std.cell.Cell.get(focused_win) == w {
                     std.cell.Cell.set(focused_win, 0u32)
                     if ManagedWins.contains(std.cell.Cell.get(managed), w) {
@@ -1540,13 +1597,28 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
 
     fn set_colors(theme: str) {
         let next = BackendColors.for_theme(theme)
-        if next.border != std.cell.Cell.get(colors).border {
-            // Existing windows carry the old accent bit; clear it so their
-            // next SetBorder repaints with the new theme colour.
+        if next != std.cell.Cell.get(colors) {
+            std.cell.Cell.set(colors, next)
+            // Repaint every tracked window immediately with the new palette,
+            // keeping each window's tracked floating tone and current focus.
             let cur = std.cell.Cell.get(borders)
-            std.cell.Cell.set(borders, BorderState.clear_colored(mut cur))
+            let focused = std.cell.Cell.get(focused_win)
+            let normal_code = BorderColor.code(BorderColor.Normal)
+            let updated = cur
+            let i: u64 = 0
+            while i < cur.count && i < BORDER_CAP {
+                let win = (cur.entries[i] >> 32).to_u32()
+                let applied = BorderState.color_code(cur, win)
+                let was_focused = if applied == 0u8 { focused == win } else { applied != normal_code }
+                let code = BorderColor.code(border_color_for(
+                    was_focused, BorderState.is_floating(cur, win)))
+                let pixel = BackendColors.pixel_for_code(next, code)
+                let _ = XcbHost.set_border_color(win.to_u64(), pixel)
+                updated = BorderState.set_color_code(mut updated, win, code)
+                i += 1
+            }
+            std.cell.Cell.set(borders, updated)
         }
-        std.cell.Cell.set(colors, next)
     }
 
     fn read_props(win: u32) -> WindowProps {
@@ -1918,50 +1990,62 @@ pub fn x11_grab_client_buttons(
     }
 }
 
-/// What one SetBorder still has to send. `configure` re-applies the geometry
-/// with the new border width; `set_color` paints the theme pixel (only ever
-/// once per window).
+/// What one SetBorder/SetBorderColor still has to send. `configure`
+/// re-applies the geometry with the new border width; `set_color` paints the
+/// window's configured border pixel for its focus/placement state.
 @derive(std.Eq, std.Show, std.Copy)
 pub struct BorderUpdate { pub configure: bool, pub set_color: bool }
 
-/// Decide a SetBorder from the state already applied to the window:
-/// `applied` is the last configured width (None = never seen), `colored`
-/// whether the theme pixel is in place. None means "nothing to do" - the
-/// dedupe that turns a repeated arrange into a no-op.
-pub fn border_update(applied: Option<i32>, colored: bool, width: i32) -> Option<BorderUpdate> {
+/// Decide a border update from the state already applied to the window:
+/// `applied` is the last configured width (None = never seen), `applied_color`
+/// the two-bit colour code last sent (0 = never painted), `width` the desired
+/// width and `desired_color` the focus/placement colour code. None means
+/// "nothing to do" - the dedupe that turns a repeated arrange into a no-op.
+pub fn border_update(
+    applied: Option<i32>, applied_color: u8, width: i32, desired_color: u8,
+) -> Option<BorderUpdate> {
     let same_width = match applied {
         .Some(w) => w == width,
         .None => false,
     }
-    if same_width && colored { return Option<BorderUpdate>.None }
+    let same_color = desired_color != 0u8 && applied_color == desired_color
+    if same_width && same_color { return Option<BorderUpdate>.None }
     Option<BorderUpdate>.Some(BorderUpdate {
         // Unknown geometry must be configured even when the width matches:
         // that is also what records the geometry cache.
         configure: !same_width,
-        set_color: !colored,
+        set_color: !same_color,
     })
 }
 
-/// Capacity of the border table (one entry per managed window). The colour
-/// set is `BORDER_CAP / 64` words. Past the cap a window keeps its border
-/// width and colour on the server but loses this bookkeeping, so a later
-/// Configure can resurrect the server's original border; the layer warns once.
+/// Capacity of the border table (one entry per managed window). Applied
+/// colour codes take two bits per entry (`BORDER_CAP / 32` words); floating
+/// focus-scheme bits take one bit per entry (`BORDER_CAP / 64` words). Past
+/// the cap a window keeps its border width and colour on the server but loses
+/// this bookkeeping, so a later Configure can resurrect the server's original
+/// border; the layer warns once.
 pub const BORDER_CAP: u64 = 512
 
-/// Desired border widths, packed `win << 32 | width` in a fixed array so the
-/// state stays `Copy` (std.cell.Cell holds plain bits). `colored` is a bit per
-/// entry: the theme border pixel has been applied to that window.
 @derive(std.Eq, std.Show, std.Copy)
 pub struct BorderState {
     pub count: u64,
+    /// Packed `win << 32 | width`, the last width configured/applied.
     pub entries: [u64; 512],
-    pub colored: [u64; 8],
+    /// Two-bit applied border colour code per entry (0 none, 1 normal,
+    /// 2 tile_focus, 3 float_focus).
+    pub colors: [u64; 16],
+    /// Whether each entry uses the floating focus scheme (set by the model's
+    /// SetBorderColor effects; kept across focus changes).
+    pub floating: [u64; 8],
     /// A window was dropped at capacity; the layer already warned (once).
     pub warned: bool,
 }
 
 pub fn BorderState.empty() -> BorderState {
-    BorderState { count: 0, entries: [0u64; 512], colored: [0u64; 8], warned: false }
+    BorderState {
+        count: 0, entries: [0u64; 512], colors: [0u64; 16], floating: [0u64; 8],
+        warned: false,
+    }
 }
 
 fn border_index(b: BorderState, win: u32) -> Option<u64> {
@@ -1980,11 +2064,29 @@ pub fn BorderState.get(b: BorderState, win: u32) -> Option<i32> {
     }
 }
 
-/// Whether the theme border colour was already applied to `win`.
+fn border_code_at(b: BorderState, i: u64) -> u8 {
+    let bit = i * 2u64
+    ((b.colors[bit / 64u64] >> (bit % 64u64)) & 3u64).to_u8()
+}
+
+/// The last border colour code applied to `win` (0 = never painted).
+pub fn BorderState.color_code(b: BorderState, win: u32) -> u8 {
+    match border_index(b, win) {
+        .Some(i) => border_code_at(b, i),
+        .None => 0u8,
+    }
+}
+
+/// Whether any border colour has been applied to `win`.
 pub fn BorderState.is_colored(b: BorderState, win: u32) -> bool {
+    BorderState.color_code(b, win) != 0u8
+}
+
+/// Whether `win`'s border uses the floating focus scheme.
+pub fn BorderState.is_floating(b: BorderState, win: u32) -> bool {
     match border_index(b, win) {
         .Some(i) => {
-            let word = b.colored[i / 64u64]
+            let word = b.floating[i / 64u64]
             (word >> (i % 64u64)) & 1u64 != 0u64
         }
         .None => false,
@@ -2011,24 +2113,53 @@ pub fn BorderState.set(mut b: BorderState, win: u32, width: i32) -> BorderState 
     b
 }
 
-/// Mark `win`'s border colour as applied (after `set` gave it an entry).
-pub fn BorderState.mark_colored(mut b: BorderState, win: u32) -> BorderState {
+/// Record the applied border colour code for `win` (after `set` gave it an
+/// entry). Codes are defined by `BorderColor.code`.
+pub fn BorderState.set_color_code(mut b: BorderState, win: u32, code: u8) -> BorderState {
     match border_index(b, win) {
         .Some(i) => {
-            let w = i / 64u64
-            b.colored[w] = b.colored[w] | (1u64 << (i % 64u64))
+            let bit = i * 2u64
+            let w = bit / 64u64
+            let shift = bit % 64u64
+            let mask = 3u64 << shift
+            let inv = mask ^ 18446744073709551615u64
+            b.colors[w] = (b.colors[w] & inv) | ((code.to_u64() & 3u64) << shift)
         }
         .None => {}
     }
     b
 }
 
-/// Forget every applied border-colour bit (the theme accent changed). Widths
-/// stay cached; the next SetBorder repaints each window's border pixel.
+/// Record whether `win` uses the floating focus scheme (after `set` gave it
+/// an entry).
+pub fn BorderState.set_floating(mut b: BorderState, win: u32, floating: bool) -> BorderState {
+    match border_index(b, win) {
+        .Some(i) => {
+            let w = i / 64u64
+            let mask = 1u64 << (i % 64u64)
+            if floating {
+                b.floating[w] = b.floating[w] | mask
+            } else {
+                b.floating[w] = b.floating[w] & (mask ^ 18446744073709551615u64)
+            }
+        }
+        .None => {}
+    }
+    b
+}
+
+/// Mark `win`'s border colour as applied with the normal code (test helper;
+/// the backend records the exact code through `set_color_code`).
+pub fn BorderState.mark_colored(mut b: BorderState, win: u32) -> BorderState {
+    BorderState.set_color_code(mut b, win, 1u8)
+}
+
+/// Forget every applied border-colour code (theme changed). Widths and
+/// floating flags stay cached.
 pub fn BorderState.clear_colored(mut b: BorderState) -> BorderState {
     let i: u64 = 0
-    while i < 8u64 {
-        b.colored[i] = 0u64
+    while i < 16u64 {
+        b.colors[i] = 0u64
         i += 1
     }
     b

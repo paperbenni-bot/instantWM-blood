@@ -403,45 +403,69 @@ test "managed window set tracks map and destroy" {
 }
 
 test "border dedupe: repeated SetBorder is a no-op, colour is applied once" {
-    // Fresh window: configure it and paint the colour once.
-    match border_update(Option<i32>.None, false, 2i32) {
+    // Fresh window: configure it and paint the normal colour once.
+    match border_update(Option<i32>.None, 0u8, 2i32, 1u8) {
         .Some(u) => assert u.configure && u.set_color,
         .None => assert false,
     }
     // Same width, colour already applied: nothing to send (0 round trips).
-    match border_update(Option<i32>.Some(2i32), true, 2i32) {
+    match border_update(Option<i32>.Some(2i32), 1u8, 2i32, 1u8) {
         .None => {},
         .Some(_) => assert false,
     }
     // Width changed, colour in place: configure only.
-    match border_update(Option<i32>.Some(2i32), true, 0i32) {
+    match border_update(Option<i32>.Some(2i32), 1u8, 0i32, 1u8) {
         .Some(u) => assert u.configure && !u.set_color,
         .None => assert false,
     }
     // Width unchanged but colour missing: paint only.
-    match border_update(Option<i32>.Some(2i32), false, 2i32) {
+    match border_update(Option<i32>.Some(2i32), 0u8, 2i32, 1u8) {
         .Some(u) => assert !u.configure && u.set_color,
+        .None => assert false,
+    }
+    // Focus/placement colour changed with the same width: paint only.
+    match border_update(Option<i32>.Some(2i32), 1u8, 2i32, 2u8) {
+        .Some(u) => assert !u.configure && u.set_color,
+        .None => assert false,
+    }
+    // Both changed: configure and repaint.
+    match border_update(Option<i32>.Some(2i32), 1u8, 3i32, 3u8) {
+        .Some(u) => assert u.configure && u.set_color,
         .None => assert false,
     }
 }
 
-test "border state tracks width and the applied colour bit" {
+test "border state tracks width, colour codes and floating tone" {
     let b = BorderState.empty()
     assert BorderState.get(b, 3u32) == Option<i32>.None
     assert !BorderState.is_colored(b, 3u32)
+    assert BorderState.color_code(b, 3u32) == 0u8
     b = BorderState.set(mut b, 3u32, 2i32)
     assert BorderState.get(b, 3u32) == Option<i32>.Some(2i32)
     assert !BorderState.is_colored(b, 3u32)
     b = BorderState.mark_colored(mut b, 3u32)
     assert BorderState.is_colored(b, 3u32)
-    // Updating the width keeps the colour bit.
+    assert BorderState.color_code(b, 3u32) == 1u8
+    b = BorderState.set_color_code(mut b, 3u32, 3u8)
+    assert BorderState.color_code(b, 3u32) == 3u8
+    b = BorderState.set_floating(mut b, 3u32, true)
+    assert BorderState.is_floating(b, 3u32)
+    // Updating the width keeps the colour code and floating tone.
     b = BorderState.set(mut b, 3u32, 0i32)
     assert BorderState.get(b, 3u32) == Option<i32>.Some(0i32)
     assert BorderState.is_colored(b, 3u32)
-    // Another window starts uncoloured.
+    assert BorderState.color_code(b, 3u32) == 3u8
+    assert BorderState.is_floating(b, 3u32)
+    // Another window starts uncoloured and non-floating.
     b = BorderState.set(mut b, 4u32, 1i32)
     assert !BorderState.is_colored(b, 4u32)
+    assert !BorderState.is_floating(b, 4u32)
     assert BorderState.is_colored(b, 3u32)
+    // Clearing colours for a theme change leaves widths and tones intact.
+    b = BorderState.clear_colored(mut b)
+    assert !BorderState.is_colored(b, 3u32)
+    assert BorderState.get(b, 3u32) == Option<i32>.Some(0i32)
+    assert BorderState.is_floating(b, 3u32)
 }
 
 test "geometry cache roundtrips including negative coordinates" {
@@ -1736,6 +1760,10 @@ fn xt_geometry(win: u32) -> WmGeometry needs { XcbHost } {
     g
 }
 
+fn xt_border_rgb(win: u32) -> u64 needs { XcbHost } {
+    XcbHost.get_border_color(win.to_u64()) & 16777215u64
+}
+
 fn xt_mapped(win: u32) -> bool needs { XcbHost } {
     let attrs: WmWinAttrs = WmWinAttrs { class: 0i32, override_redirect: 0u8, mapped: 0u8, pad: [0u8; 2] }
     if XcbHost.get_window_attributes(win.to_u64(), mut attrs) != 1 { return false }
@@ -2396,6 +2424,81 @@ test "x11 backend create_overlay and theme colors roundtrip" {
     }
 }
 
+test "x11 border colour follows focus, floating, theme and dedupes repeats" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            rt.state.config.window.ffm = .Off
+            Backend.set_colors("catppuccin-mocha")
+            let w1 = xt_window(40i32, 60i32, 300i32, 200i32)
+            let w2 = xt_window(400i32, 60i32, 300i32, 200i32)
+            if w1 == 0u32 || w2 == 0u32 { Runtime.close(move rt); return }
+            defer {
+                let _ = XcbHost.kill(w1.to_u64())
+                let _ = XcbHost.kill(w2.to_u64())
+            }
+            xt_add(mut rt, w1, tag_raw(tag_single(1)))
+            xt_add(mut rt, w2, tag_raw(tag_single(1)))
+            apply_effects(layout_all(mut rt.state))
+            Backend.flush()
+
+            // No selection yet: every border uses the normal theme colour.
+            assert xt_border_rgb(w1) == 0x313244u64
+            assert xt_border_rgb(w2) == 0x313244u64
+
+            // Focusing one tiled window paints tile_focus and returns the
+            // previously focused window to normal.
+            let (_, fx1) = focus_commit(mut rt.state.model, 1u64, Option<u32>.Some(w1))
+            apply_effects(fx1)
+            Backend.flush()
+            assert xt_border_rgb(w1) == 0x89B4FAu64
+            assert xt_border_rgb(w2) == 0x313244u64
+
+            let (_, fx2) = focus_commit(mut rt.state.model, 1u64, Option<u32>.Some(w2))
+            apply_effects(fx2)
+            Backend.flush()
+            assert xt_border_rgb(w1) == 0x313244u64
+            assert xt_border_rgb(w2) == 0x89B4FAu64
+
+            // Toggling the focused window to floating repaints it with
+            // float_focus; toggling back restores tile_focus.
+            apply_effects(toggle_floating(mut rt.state.model, w2))
+            Backend.flush()
+            assert xt_border_rgb(w2) == 0xA6E3A1u64
+            apply_effects(toggle_floating(mut rt.state.model, w2))
+            Backend.flush()
+            assert xt_border_rgb(w2) == 0x89B4FAu64
+
+            // Repeating the same border state sends no X requests (dedupe).
+            let c = xt_client(rt.state.model, w2)
+            let (focused, floating) = Model.client_border_state(rt.state.model, w2)
+            XcbHost.reset_round_trips()
+            Backend.apply(.SetBorder { win: w2, width: c.border_width })
+            Backend.apply(.SetBorderColor { win: w2, focused, floating })
+            Backend.flush()
+            assert XcbHost.round_trips() == 0u64
+
+            // Switching themes repaints existing windows immediately.
+            Backend.set_colors("nord")
+            Backend.flush()
+            assert xt_border_rgb(w1) == 0x3B4252u64
+            assert xt_border_rgb(w2) == 0x81A1C1u64
+            Backend.set_colors("catppuccin-mocha")
+            Backend.flush()
+            assert xt_border_rgb(w2) == 0x89B4FAu64
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // X11 bar masks, client passive grabs, kill safety and maximize restore
 // ---------------------------------------------------------------------------
@@ -2977,12 +3080,126 @@ test "x11 floating super right drag anchors the grabbed left and top edges" {
                 rounds2 += 1u64
             }
             assert moved
+            let released = false
+            let rounds3: u64 = 0
+            while rounds3 < 250u64 && !released {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                xt_pump(mut rt, scr.root, 1u64)
+                if rt.float_drag.is_none() { released = true }
+                rounds3 += 1u64
+            }
+            assert released
             let g1 = xt_geometry(win)
             assert g1.x == g0.x + 80i32 && g1.w == g0.w - 80i32
             assert g1.y == g0.y + 50i32 && g1.h == g0.h - 50i32
             // The opposite (right/bottom) outer edge stays anchored.
             assert g1.x + g1.w == g0.x + g0.w
             assert g1.y + g1.h == g0.y + g0.h
+            // The runtime model follows the backend drag, so IPC/hover read
+            // the same geometry the X server was configured with.
+            let model_geo = xt_client(rt.state.model, win).geo
+            assert model_geo.x == g1.x && model_geo.y == g1.y
+            assert model_geo.w == g1.w && model_geo.h == g1.h
+            match xt_client(rt.state.model, win).saved_float {
+                .Some(sf) => {
+                    assert sf.rect.x == g1.x && sf.rect.y == g1.y
+                    assert sf.rect.w == g1.w && sf.rect.h == g1.h
+                }
+                .None => assert false,
+            }
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "x11 hover drag resizes a floating window from every side and corner" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            rt.state.config.window.ffm = .Off
+            Backend.grab_bindings([], compiled_mouse_binds())
+            Backend.flush()
+            let win = xt_window(200i32, 150i32, 300i32, 200i32)
+            if win == 0u32 { Runtime.close(move rt); return }
+            defer { let _ = XcbHost.kill(win.to_u64()) }
+            let c = Client.new(win)
+            c.tags = tag_raw(tag_single(1))
+            c.mode.placement = .Floating
+            c.geo = Rect { x: 200i32, y: 150i32, w: 300i32, h: 200i32 }
+            c.border_width = 3i32
+            c.old_border_width = 3i32
+            let _ = Model.add_client(mut rt.state.model, 1u64, move c)
+            rt.state.model.monitors[0].selected = Option<u32>.Some(win)
+            let start = Rect { x: 200i32, y: 150i32, w: 300i32, h: 200i32 }
+            apply_effects([
+                .Configure { win, rect: start },
+                .SetBorder { win, width: 3i32 },
+                .SetBorderColor { win, focused: true, floating: true },
+            ])
+            Backend.flush()
+            let edges_cases: [ResizeEdges; 8] = [
+                ResizeEdges { left: true, right: false, top: false, bottom: false },
+                ResizeEdges { left: false, right: true, top: false, bottom: false },
+                ResizeEdges { left: false, right: false, top: true, bottom: false },
+                ResizeEdges { left: false, right: false, top: false, bottom: true },
+                ResizeEdges { left: true, right: false, top: true, bottom: false },
+                ResizeEdges { left: false, right: true, top: true, bottom: false },
+                ResizeEdges { left: true, right: false, top: false, bottom: true },
+                ResizeEdges { left: false, right: true, top: false, bottom: true },
+            ]
+            let i: u64 = 0
+            while i < edges_cases.len() {
+                let edges = edges_cases[i]
+                // Reset the floating window for each direction.
+                rt.state.model.monitors[0].clients[0].geo = start
+                rt.state.model.monitors[0].clients[0].mode.placement = .Floating
+                apply_effects([.Configure { win, rect: start }])
+                Backend.flush()
+                let cx = Rect.center_x(start)
+                let cy = Rect.center_y(start)
+                let px = if edges.left { start.x - 5i32 } else if edges.right { start.x + start.w + 5i32 } else { cx }
+                let py = if edges.top { start.y - 5i32 } else if edges.bottom { start.y + start.h + 5i32 } else { cy }
+                clear_hover_offer(mut rt)
+                let _ = update_hover_offer(mut rt, px, py, .PointerMotion)
+                assert rt.hover_offer != HoverOffer.None
+                let fx = handle_event(mut rt, .ButtonPress {
+                    target: ButtonTarget.Root, button: 1u8, x: px, y: py, mods: 0u16,
+                })
+                apply_effects(fx)
+                assert rt.float_drag.is_some()
+                let fx2 = handle_event(mut rt, .Motion { x: px + 20i32, y: py + 20i32 })
+                apply_effects(fx2)
+                Backend.flush()
+                // The top-middle border is the move handle (Rust hover_drag_begin),
+                // so that one side translates instead of resizing.
+                let top_middle_move = edges.top && !edges.bottom && !edges.left && !edges.right
+                let want = if top_middle_move {
+                    Rect { x: start.x + 20i32, y: start.y + 20i32, w: start.w, h: start.h }
+                } else {
+                    float_drag_geometry(FloatDrag {
+                        win, button: 1u8, kind: FloatDragKind.Resize(edges),
+                        start_geo: start, start_pointer: Point { x: px, y: py },
+                    }, Point { x: px + 20i32, y: py + 20i32 })
+                }
+                let got = xt_client(rt.state.model, win).geo
+                assert got == want
+                let g = xt_geometry(win)
+                assert g.x == want.x && g.y == want.y && g.w == want.w && g.h == want.h
+                let fx3 = handle_event(mut rt, .ButtonRelease {
+                    target: ButtonTarget.Root, button: 1u8, x: px + 20i32, y: py + 20i32,
+                })
+                apply_effects(fx3)
+                assert rt.float_drag.is_none()
+                i += 1u64
+            }
             assert XcbHost.error_count(h) == 0u32
             Runtime.close(move rt)
         }

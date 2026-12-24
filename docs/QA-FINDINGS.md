@@ -46,20 +46,23 @@ design decision). Severity is user impact.
    track map/unmap), replay plain clicks if needed; belongs in
    `backend/x11_backend.blood`.
 
-3. **OPEN (high, X11) — Floating interactive resize ignores the grabbed edge
-   and leaves the model stale.**
-   `drag_step` in `x11_backend.blood` always changes `w/h` by `dx/dy` with
-   `x/y` fixed, regardless of which edge/corner was grabbed. Repro: float a
-   window, move pointer from its interior to the left hover band (x=402,y=400
-   for outer 405..1200), left-drag 50 px left. Expected: left edge moves left,
-   width grows, right edge fixed. Actual: x stays 405, width shrinks from the
-   right edge (xwininfo 690x650 while model/IPC still reports 790x650).
-   Evidence: `shots/x11d_leftband_drag2.png`,
+3. **FIXED (high, X11) — Floating interactive resize honors the grabbed edge and syncs the model.**
+   `drag_step` in `x11_backend.blood` used to change `w/h` by
+   `dx/dy` with `x/y` fixed, regardless of which edge/corner was grabbed.
+   Repro: float a window, move pointer from its interior to the left hover
+   band (x=402,y=400 for outer 405..1200), left-drag 50 px left. Expected:
+   left edge moves left, width grows, right edge fixed. Actual: x stays 405,
+   width shrinks from the right edge (xwininfo 690x650 while model/IPC still
+   reports 790x650). Evidence before: `shots/x11d_leftband_drag2.png`,
    `shots/x11d_leftband_after2.png`; `xwininfo -id 0x80000c` vs IPC
-   `Window List`. Only right/bottom/SE behave as expected. Suspected fix:
-   carry grabbed edges into the X11 drag state and update x/y for left/top,
-   and report the new geometry back to the model; belongs in
-   `backend/x11_backend.blood` / runtime.
+   `Window List`. Fix: `c645503` added edge-aware `drag_apply` for the
+   backend grab; Super+RMB floating resize now routes through the runtime
+   `FloatDrag` policy with edge hit (`resize_edges_from_hit`), so X geometry,
+   model geometry and `saved_float` stay in sync. Native tests:
+   `x11 floating super right drag anchors the grabbed left and top edges`
+   (asserts model and X geometry agree after Super+RMB) and
+   `x11 hover drag resizes a floating window from every side and corner`
+   (all sides/corners, including top-middle move handle).
 
 4. **FIXED (high, X11) — Left-click drag on a floating hover band did nothing
    when approaching from outside over another client.**
@@ -242,14 +245,33 @@ design decision). Severity is user impact.
     anchors opposite edges on every side and corner`, and `a client-targeted
     border press drags the resize`.
 
-16. **OPEN (medium, both) — Border colour does not reflect focus.**
-    `BackendColors.for_theme` exposes a single border pixel (theme
-    `primary.fill`, #89b4fa) and `SetBorder` carries only width; focused tiled,
-    unfocused, and focused floating windows all render the same blue border.
+16. **FIXED (medium, both) — Border colour reflects focus and placement.**
+    `BackendColors.for_theme` used to expose a single border pixel (theme
+    `primary.fill`, #89b4fa) and `SetBorder` carried only width; focused tiled,
+    unfocused, and focused floating windows all rendered the same blue.
     Rust uses `colors.border.normal` (#313244) for unfocused, `tile_focus`
     (#89b4fa) for focused tiled, `float_focus` (#a6e3a1) for focused floating.
-    Evidence: `shots/x11b_tile3.png`, `shots/wl4_init.png`. Needs an Effect/
-    backend colour extension (not a small isolated fix).
+    Evidence before: `shots/x11b_tile3.png` (long horizontal border runs at
+    y=33..35 and y=885..899 all #89b4fa), `shots/wl4_init.png` (y=33..35 and
+    y=897..899 all #89b4fa). Fix: `BackendColors` now carries
+    `border.normal`/`tile_focus`/`float_focus` derived from
+    `color_config_for_theme` (mirroring Rust's config names);
+    `Effect.SetBorderColor { win, focused, floating }` carries the semantic
+    state to every backend (emitted by arrange/manage, floating transitions,
+    runtime ClientMessage/resize paths, IPC resize and preview strips);
+    X11 tracks per-window colour code + floating tone in `BorderState` and
+    paints via `XcbHost.set_border_color`; Wayland/DRM track the same in
+    `WlBorderState` and pass the selected pixel to `WlHost.set_border`;
+    `FocusWin`/`UnfocusWin` repaint old/new borders and `set_colors` repaints
+    all tracked windows immediately (live `SetTheme` sync included). Repeated
+    `SetBorder`/`SetBorderColor` with unchanged state sends zero X requests.
+    Tests: pure `backend colors derive bar background and border from the
+    theme palette`, `border colour selection covers focus and floating
+    states`; native `x11 border colour follows focus, floating, theme and
+    dedupes repeats` (queries real X border pixels through the minimal
+    `wm_get_border_color` host hook), `wayland backend border colours follow
+    focus, floating and theme` and `drm backend border colours follow focus
+    and theme` (host `wmwl_test_border_get` query hook).
 
 17. **OPEN (medium, X11 maximize/restore; other agent) — Unmaximize request
     leaves the client floating at its old tiled geometry.**
@@ -350,6 +372,8 @@ design decision). Severity is user impact.
 | `wayland_hostwin.c`, `wayland_input.c`, `wayland_host.h`, `backend/wayland.blood`, `runtime/runtime.blood`, `runtime/backend.blood`, `session.blood` | Deferred key forwarding policy: consumed keys withheld from focused client, unbound/inhibited keys forwarded | `wayland key policy withholds bound keys and forwards unbound keys`, `wayland inhibited shortcuts forward keys to the focused client`, `wayland key policy consumes menu and overview keys` (native) |
 | `wayland_hostwin.c`, `wayland_host.h`, `backend/wayland.blood`, `runtime/runtime.blood`, `runtime/backend.blood`, `session.blood`, `ipc/ipc.blood`, `ipc/ipc_server.blood` | Per-window protocol (Wayland/XWayland/X11) in IPC Window List; Rust snake_case JSON | `wayland key policy withholds bound keys and forwards unbound keys`, `ipc windows list reports per-window backend protocol`, `window protocol wire names match Rust snake_case` |
 | `wm/actions.blood`, `runtime/runtime.blood` | Edge scratchpad actions use deferred hide/reverse; 233 ms emphasized slide duration | `edge scratchpad hide action defers concealment until slide finishes`, `edge scratchpad toggle action defers hide and reverses a pending slide`, `edge scratchpad slide animation uses the emphasized 233ms duration` |
+| `core/startup.blood`, `core/model.blood`, `wm/manage.blood`, `wm/floating.blood`, `runtime/runtime.blood`, `runtime/mouse_runtime.blood`, `ipc/ipc_server.blood`, `backend/x11_backend.blood`, `backend/wayland_backend.blood`, `wayland_drm.blood` | Focus/placement-aware border colours (`normal`/`tile_focus`/`float_focus`), `SetBorderColor` effect, X11/Wayland/DRM per-window colour tracking + repaint on focus/theme, Super+RMB floating resize through runtime FloatDrag | `backend colors derive bar background and border from the theme palette`, `border colour selection covers focus and floating states`, `x11 border colour follows focus, floating, theme and dedupes repeats`, `wayland backend border colours follow focus, floating and theme`, `drm backend border colours follow focus and theme`, `x11 floating super right drag anchors the grabbed left and top edges`, `x11 hover drag resizes a floating window from every side and corner` |
+| `backend/x11.blood`, `x11_window.c`, `x11_host.h`, `backend/wayland.blood`, `wayland_host.h`, `wayland_tests.c` | Minimal border-colour query test hooks (`wm_get_border_color`, `wmwl_test_border_get`/`WmwlBorderInfo`) | native border colour tests above |
 
 Existing test assertions updated for intentional geometry fixes:
 `core/types_tests.blood` (snap target x/y), `wm/core_tests.blood` (regular
@@ -368,6 +392,13 @@ scratchpad content width/height 954x622).
   :116): 983 picked, 971 executed, 971 passed, 0 failed, 12 refused
   (VM-only tape/property tests), exit status 2 as documented. Log:
   `/home/benjamin/stuff/.tmp/qa/native-test.log`.
+- Follow-up `wt/borders` (border colours + Super+RMB model sync):
+  `blood check` ok; full VM suite: 1071 picked, 751 executed, 751 passed,
+  0 failed, 320 refused (native host effects), exit status 2; full native
+  suite under Xvfb 1280x800x24: 1071 picked, 1059 executed, 1059 passed,
+  0 failed, 12 refused (VM-only tape/property tests), exit status 2. Logs:
+  `/home/benjamin/stuff/.tmp/borders_vm.log`,
+  `/home/benjamin/stuff/.tmp/borders_native.log`.
 
 ## 5. Environment / cleanup
 

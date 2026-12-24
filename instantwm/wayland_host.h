@@ -193,6 +193,12 @@ typedef struct WmwlRect {
     int32_t x, y, w, h;
 } WmwlRect;
 
+/* Test/diagnostic border query (WM-drawn border width + ARGB pixel). */
+typedef struct WmwlBorderInfo {
+    int32_t width;
+    uint32_t argb;
+} WmwlBorderInfo;
+
 /* One layer surface's exclusive-zone reservation (edge bits 1 top, 2 bottom,
  * 4 left, 8 right). Mirrors WmwlReserve in wayland.blood. */
 typedef struct WmwlReserve {
@@ -1527,6 +1533,7 @@ int32_t wmwl_read_props(uint64_t handle, uint32_t win, WmwlProps *out);
 int32_t wmwl_test_capture(uint64_t handle, uint8_t *out, size_t len);
 int32_t wmwl_test_bar_lifecycle(uint64_t handle);
 int32_t wmwl_test_border_layout(uint64_t handle);
+int32_t wmwl_test_border_get(uint64_t handle, uint32_t win, WmwlBorderInfo *out);
 int32_t wmwl_test_color_capture(uint64_t handle);
 int32_t wmwl_test_dmabuf_capture(uint64_t handle);
 int32_t wmwl_selftest(uint64_t handle);
