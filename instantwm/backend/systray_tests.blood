@@ -268,3 +268,127 @@ test "systray native tray owns the selection and embeds an icon" {
         assert XcbHost.error_count(h) == 0u32
     }
 }
+
+/// Pump queued X events through the host (the interposed xcb_poll_for_event
+/// feeds tray events to the Blood callbacks), bounded.
+fn systray_test_drain(handle: u64) needs { XcbHost } {
+    let rounds: u64 = 0
+    while rounds < 32u64 {
+        let ev: WmEvent = WmEvent.zero()
+        let n = XcbHost.poll_event(handle, mut ev)
+        if n != 1 { break }
+        rounds += 1u64
+    }
+}
+
+test "x11 native tray button events resolve the icon cell" {
+    provide { XcbHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let icons: [XEmbedTrayIconC; 32] = [XEmbedTrayIconC {
+            win: 0u32, w: 0i32, h: 0i32, mapped: 0u8, pad: [0u8; 3],
+        }; 32]
+        let st = XEmbedTrayCState {
+            tray_win: 77u64, bar_win: 0u32, count: 1u32, bar_h: 24i32, padding: 0i32,
+            bar_x: 0i32, bar_y: 0i32, bar_w: 0i32, bar_rect_h: 0i32,
+            bar_visible: 0u8, pad: [0u8; 3], icons,
+        }
+        st.icons[0] = XEmbedTrayIconC {
+            win: 42u32, w: 16i32, h: 16i32, mapped: 1u8, pad: [0u8; 3],
+        }
+        // Click on the manager strip resolves the icon whose cell contains x.
+        let r = tray_c_event(
+            mut st, TRAY_C_EV_BUTTON_PRESS, 77u32, 0u64, 5i32, 5i32, 0i32, 0i32,
+            1i32, 0i32, 0i64, 0i64, 0i64, 0i64, 0i64,
+        )
+        assert r == 42i32
+        // A propagated press carries the child icon directly.
+        let r2 = tray_c_event(
+            mut st, TRAY_C_EV_BUTTON_RELEASE, 77u32, 0u64, 0i32, 0i32, 0i32, 0i32,
+            1i32, 0i32, 42i64, 0i64, 0i64, 0i64, 0i64,
+        )
+        assert r2 == 42i32
+        // Outside every icon cell nothing is forwarded.
+        let r3 = tray_c_event(
+            mut st, TRAY_C_EV_BUTTON_PRESS, 77u32, 0u64, 200i32, 5i32, 0i32, 0i32,
+            1i32, 0i32, 0i64, 0i64, 0i64, 0i64, 0i64,
+        )
+        assert r3 == 0i32
+    }
+}
+
+test "x11 native production tray docks a client through the _NET_SYSTEM_TRAY message" {
+    provide { XcbHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        assert XcbHost.screen(h, mut scr) == 1
+        // Installing the root WM subscription starts the XEmbed manager.
+        assert XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK) == 1
+        let atoms = TrayAtoms.new(h)
+        let manager = XcbHost.get_selection_owner(atoms.selection)
+        assert manager != 0u64
+
+        // A wide bar window is tracked; mapping it positions the tray strip.
+        let bar = XcbHost.create_bar_window(0i32, 0i32, scr.width, 30i32, 0x00203040u32)
+        assert bar != 0u64
+        defer { let _ = XcbHost.kill(bar) }
+        assert XcbHost.map(bar) == 1
+        let _ = XcbHost.flush(h)
+
+        // Fake tray client: a 16x16 icon asking to be mapped.
+        let icon = XcbHost.create_bar_window(0i32, 0i32, 16i32, 16i32, 0u32)
+        assert icon != 0u64
+        defer { let _ = XcbHost.kill(icon) }
+        let info: [u32; 2] = [0u32, 1u32]
+        assert XcbHost.change_property32(icon, atoms.xembed_info, atoms.xembed_info, info) == 1
+        let data: [i64; 5] = [0i64, 0i64, icon.to_i64(), 0i64, 0i64]
+        assert XcbHost.send_client_message_slice(manager, atoms.opcode, data) == 1
+        assert XcbHost.flush(h) == 1
+        // Force the server to process the request, then drain the event queue.
+        let geo: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+        let _ = XcbHost.get_geometry(scr.root.to_u64(), mut geo)
+        systray_test_drain(h)
+
+        // The icon was reparented into the manager window and mapped.
+        let kids: [u32; 8] = [0u32; 8]
+        let n = XcbHost.query_tree_of(manager, mut kids)
+        assert n == 1u32
+        assert kids[0] == icon.to_u32()
+        let attrs: WmWinAttrs = WmWinAttrs {
+            class: 0i32, override_redirect: 0u8, mapped: 0u8, pad: [0u8; 2],
+        }
+        assert XcbHost.get_window_attributes(icon, mut attrs) == 1
+        assert attrs.mapped == 1u8
+        let icon_geo: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+        assert XcbHost.get_geometry(icon, mut icon_geo) == 1
+        assert icon_geo.h == 30i32
+        assert icon_geo.w >= 30i32
+
+        // The manager sits at the bar's right edge with the single icon cell.
+        let mg: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+        assert XcbHost.get_geometry(manager, mut mg) == 1
+        assert mg.x + mg.w == scr.width
+        assert mg.y == 0i32 && mg.h == 30i32
+        assert mg.w >= 30i32 && mg.w <= 40i32
+
+        // Clearing _XEMBED_INFO's mapped flag frees the slot and shrinks the
+        // manager back to its 1px selection-owning width.
+        let hidden: [u32; 2] = [0u32, 0u32]
+        assert XcbHost.change_property32(icon, atoms.xembed_info, atoms.xembed_info, hidden) == 1
+        let _ = XcbHost.flush(h)
+        let _ = XcbHost.get_geometry(scr.root.to_u64(), mut geo)
+        systray_test_drain(h)
+        let mg2: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+        assert XcbHost.get_geometry(manager, mut mg2) == 1
+        assert mg2.w == 1i32
+        let attrs2: WmWinAttrs = WmWinAttrs {
+            class: 0i32, override_redirect: 0u8, mapped: 0u8, pad: [0u8; 2],
+        }
+        assert XcbHost.get_window_attributes(icon, mut attrs2) == 1
+        assert attrs2.mapped == 0u8
+        assert XcbHost.error_count(h) == 0u32
+    }
+}

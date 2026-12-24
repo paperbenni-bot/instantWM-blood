@@ -25,7 +25,9 @@ pub const MAX_ICON_PIXELS: u64 = 1024u64 * 1024u64
 // ---------------------------------------------------------------------------
 
 /// One tray item. `icon_pixmap` entries are (width, height, ARGB32
-/// big-endian bytes) exactly as the item serialized them.
+/// big-endian bytes) exactly as the item serialized them. `resolved_icon`
+/// caches the straight RGBA8 icon looked up from `icon_name` through the
+/// runtime's IconTheme (bar-height square) when no valid pixmap was provided.
 pub struct StatusNotifierItem {
     pub service: str,
     pub path: str,
@@ -33,7 +35,9 @@ pub struct StatusNotifierItem {
     pub title: str,
     pub status: str,
     pub icon_name: str,
+    pub icon_theme_path: str,
     pub icon_pixmap: Vec<(i32, i32, Vec<u8>)>,
+    pub resolved_icon: Option<(i32, i32, Vec<u8>)>,
     pub menu_path: str,
     pub tooltip: str,
 }
@@ -46,7 +50,9 @@ pub fn StatusNotifierItem.empty(service: str, path: str) -> StatusNotifierItem {
         title: "",
         status: "",
         icon_name: "",
+        icon_theme_path: "",
         icon_pixmap: [],
+        resolved_icon: Option<(i32, i32, Vec<u8>)>.None,
         menu_path: "",
         tooltip: "",
     }
@@ -62,7 +68,8 @@ pub fn StatusNotifierItem.needs_attention(item: StatusNotifierItem) -> bool {
     item.status == "NeedsAttention"
 }
 
-/// The best icon this item offers: the largest valid pixmap, already RGBA.
+/// The best icon this item offers: the largest valid pixmap, already RGBA,
+/// or the themed icon cached by the runtime when no usable pixmap exists.
 pub fn StatusNotifierItem.icon_rgba(item: StatusNotifierItem) -> Option<(i32, i32, Vec<u8>)> {
     match select_largest_pixmap(item.icon_pixmap.clone()) {
         .Some((w, h, bytes)) => {
@@ -70,8 +77,43 @@ pub fn StatusNotifierItem.icon_rgba(item: StatusNotifierItem) -> Option<(i32, i3
             if rgba.is_empty() { Option<(i32, i32, Vec<u8>)>.None }
             else { Option<(i32, i32, Vec<u8>)>.Some((w, h, rgba)) }
         }
-        .None => Option<(i32, i32, Vec<u8>)>.None,
+        .None => match item.resolved_icon.clone() {
+            .Some((w, h, rgba)) => {
+                if w <= 0i32 || h <= 0i32 { return Option<(i32, i32, Vec<u8>)>.None }
+                let need = w.to_u64() * h.to_u64() * 4u64
+                if rgba.len() < need { Option<(i32, i32, Vec<u8>)>.None }
+                else { Option<(i32, i32, Vec<u8>)>.Some((w, h, rgba)) }
+            }
+            .None => Option<(i32, i32, Vec<u8>)>.None,
+        },
     }
+}
+
+/// Resolve `item`'s themed icon through `theme` when it has no valid
+/// pixmap: reads `icon_name` with `icon_theme_path` searched first and caches
+/// decoded pixels in both the theme cache and the item for bar paint/scene
+/// widths. A valid pixmap always wins (StatusNotifierItem recommends theme
+/// artwork, but the Blood model keeps an explicit pixmap authoritative).
+pub fn resolve_tray_icon(
+    item: StatusNotifierItem, mut theme: IconTheme, bar_h: i32,
+) -> StatusNotifierItem needs { std.sys.Fs } {
+    let out = item.clone()
+    out.resolved_icon = Option<(i32, i32, Vec<u8>)>.None
+    if select_largest_pixmap(out.icon_pixmap.clone()).is_some() { return out }
+    if out.icon_name.is_empty() { return out }
+    let px = if bar_h < 1i32 { 24i32 } else if bar_h > ICON_MAX_SIZE { ICON_MAX_SIZE } else { bar_h }
+    let looked = if out.icon_theme_path.is_empty() {
+        theme.lookup(out.icon_name.clone(), px)
+    } else {
+        theme.lookup_in(out.icon_name.clone(), out.icon_theme_path.clone(), px)
+    }
+    match looked {
+        .Some(bytes) => {
+            out.resolved_icon = Option<(i32, i32, Vec<u8>)>.Some((px, px, bytes))
+        }
+        .None => {}
+    }
+    out
 }
 
 /// Insert or replace an item, keeping discovery order for new ones.
@@ -181,12 +223,15 @@ pub struct SniCell {
     pub w: i32,
 }
 
-/// How wide an item's icon wants to be: the fitted largest pixmap, or a
-/// square bar-height cell when the item has no usable pixmap (theme icons).
+/// How wide an item's icon wants to be: the fitted largest pixmap, else the
+/// fitted themed icon resolved by the runtime, else a square bar-height cell.
 pub fn sni_icon_width(item: StatusNotifierItem, bar_h: i32) -> i32 {
     match select_largest_pixmap(item.icon_pixmap.clone()) {
         .Some((w, h, _)) => fit_icon_size(Size { w, h }, bar_h, false).w,
-        .None => bar_h,
+        .None => match item.resolved_icon.clone() {
+            .Some((w, h, _)) => fit_icon_size(Size { w, h }, bar_h, false).w,
+            .None => bar_h,
+        },
     }
 }
 
@@ -245,6 +290,7 @@ pub fn parse_item_properties(
                     "Title" => item.title = text.clone(),
                     "Status" => item.status = text.clone(),
                     "IconName" => item.icon_name = text.clone(),
+                    "IconThemePath" => item.icon_theme_path = text.clone(),
                     "Menu" => item.menu_path = text.clone(),
                     "ToolTip" => item.tooltip = text.clone(),
                     _ => {}
@@ -272,6 +318,7 @@ pub fn apply_item_property(mut item: StatusNotifierItem, key: str, value_it: u64
             "Title" => item.title = text,
             "Status" => item.status = text,
             "IconName" => item.icon_name = text,
+            "IconThemePath" => item.icon_theme_path = text,
             "Menu" => item.menu_path = text,
             _ => {}
         }

@@ -522,15 +522,15 @@ pub fn tray_resize_icon(
 /// A ConfigureRequest from an icon is answered by the tray's cell geometry,
 /// never by the icon's own coordinates. Windows that are not icons are
 /// granted their request (the backend only intercepts what the WM manages).
+/// Returns the updated tray so callers keep the resized geometry.
 pub fn tray_configure_request(
     tray: XEmbedTray, win: u32, requested: Rect, bar_height: i32, padding: i32,
-) -> () needs { XcbHost } {
-    match XEmbedTray.icon(tray, win) {
-        .Some(_) => {
-            let _ = tray_resize_icon(tray, win, Size { w: requested.w, h: requested.h }, bar_height, padding)
-        }
+) -> XEmbedTray needs { XcbHost } {
+    match XEmbedTray.icon(tray.clone(), win) {
+        .Some(_) => tray_resize_icon(tray, win, Size { w: requested.w, h: requested.h }, bar_height, padding),
         .None => {
             let _ = XcbHost.configure(win.to_u64(), requested.x, requested.y, requested.w, requested.h, 0i32)
+            tray
         }
     }
 }
@@ -560,5 +560,261 @@ pub fn tray_handle_opcode(
             tray_dock_icon(tray, win, requested, bar_height, padding, atoms)
         }
         _ => tray.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// C host bridge for the live XEmbed tray (x11_tray.c)
+// ---------------------------------------------------------------------------
+//
+// The X11 backend owns the event loop, so x11_tray.c feeds raw tray-relevant
+// X events into these `@c_fn` callbacks. The tray model stays in Blood (the
+// same tray_start/tray_dock_icon/tray_sync_layout helpers used by tests); the
+// C state is only a `@repr(C)` marshalling slot between callbacks so it can
+// survive without Blood globals.
+
+/// C event kinds fed by x11_tray.c.
+pub const TRAY_C_EV_CLIENT_MESSAGE: u32 = 1
+pub const TRAY_C_EV_PROPERTY: u32 = 2
+pub const TRAY_C_EV_CONFIGURE_REQUEST: u32 = 3
+pub const TRAY_C_EV_DESTROY: u32 = 4
+pub const TRAY_C_EV_UNMAP: u32 = 5
+pub const TRAY_C_EV_MAP_REQUEST: u32 = 6
+pub const TRAY_C_EV_BUTTON_PRESS: u32 = 7
+pub const TRAY_C_EV_BUTTON_RELEASE: u32 = 8
+pub const TRAY_C_EV_RESIZE_REQUEST: u32 = 9
+
+/// One embedded icon slot in the C state (mirrors x11_tray.c).
+@repr(C)
+@derive(Copy)
+pub struct XEmbedTrayIconC {
+    pub win: u32,
+    pub w: i32,
+    pub h: i32,
+    pub mapped: u8,
+    pub pad: [u8; 3],
+}
+
+/// Flat mirror of the C-side tray state (see x11_tray.c; keep layouts equal).
+@repr(C)
+@derive(Copy)
+pub struct XEmbedTrayCState {
+    pub tray_win: u64,
+    pub bar_win: u32,
+    pub count: u32,
+    pub bar_h: i32,
+    pub padding: i32,
+    pub bar_x: i32,
+    pub bar_y: i32,
+    pub bar_w: i32,
+    pub bar_rect_h: i32,
+    pub bar_visible: u8,
+    pub pad: [u8; 3],
+    pub icons: [XEmbedTrayIconC; 32],
+}
+
+fn tray_from_c(st: XEmbedTrayCState) -> XEmbedTray {
+    let tray = XEmbedTray.empty(st.tray_win)
+    let i: u64 = 0
+    while i < st.count.to_u64() && i < 32u64 {
+        let c = st.icons[i]
+        tray.icons.push(XEmbedIcon {
+            win: c.win, size: Size { w: c.w, h: c.h }, mapped: c.mapped != 0u8,
+        })
+        i += 1u64
+    }
+    tray
+}
+
+fn tray_store_c(mut st: XEmbedTrayCState, tray: XEmbedTray) {
+    st.tray_win = tray.win
+    let n = tray.icons.len()
+    if n > 32u64 { n = 32u64 }
+    st.count = n.to_u32()
+    let i: u64 = 0
+    while i < n {
+        let icon = tray.icons[i]
+        st.icons[i] = XEmbedTrayIconC {
+            win: icon.win, w: icon.size.w, h: icon.size.h,
+            mapped: if icon.mapped { 1u8 } else { 0u8 },
+            pad: [0u8; 3],
+        }
+        i += 1u64
+    }
+}
+
+fn tray_c_place(st: XEmbedTrayCState, tray: XEmbedTray) -> () needs { XcbHost } {
+    if st.tray_win == 0u64 { return }
+    if st.bar_visible == 0u8 {
+        let _ = XcbHost.unmap(st.tray_win)
+        return
+    }
+    let bh = if st.bar_h < 1i32 { 24i32 } else { st.bar_h }
+    let bar_h_px = if st.bar_rect_h < 1i32 { bh } else { st.bar_rect_h }
+    let bar_w = if st.bar_w < 1i32 { 1i32 } else { st.bar_w }
+    let bar = Rect { x: st.bar_x, y: st.bar_y, w: bar_w, h: bar_h_px }
+    let layout_width = XEmbedTray.width(tray, bh, st.padding)
+    tray_place_window(tray, bar, layout_width)
+}
+
+fn tray_c_layout_place(mut st: XEmbedTrayCState, tray: XEmbedTray) -> () needs { XcbHost } {
+    let bh = if st.bar_h < 1i32 { 24i32 } else { st.bar_h }
+    let laid = tray_sync_layout(tray, bh, st.padding)
+    tray_store_c(mut st, laid)
+    tray_c_place(st, laid)
+}
+
+/// Start the XEmbed manager window (called by x11_tray.c once the root
+/// SubstructureRedirect subscription is installed, or on the first dock).
+@c_fn("wm_tray_c_start")
+pub fn tray_c_start(
+    mut st: XEmbedTrayCState, root: u32, bar_h: i32, padding: i32, bg: u32,
+) -> i32 needs { XcbHost } {
+    let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+    if XcbHost.screen(0u64, mut scr) != 1 { return 0i32 }
+    let use_root = if root != 0u32 { root } else { scr.root }
+    let bh = if bar_h < 1i32 { 24i32 } else { bar_h }
+    let atoms = TrayAtoms.new(0u64)
+    let initial = Rect { x: scr.width - 1i32, y: 0i32, w: 1i32, h: bh }
+    match tray_start(use_root, initial, bg, atoms) {
+        .Some(tray) => {
+            tray_store_c(mut st, tray)
+            st.bar_h = bh
+            st.padding = padding
+            if st.bar_w <= 0i32 {
+                st.bar_x = 0i32
+                st.bar_y = 0i32
+                st.bar_w = scr.width
+                st.bar_rect_h = bh
+            }
+            st.bar_visible = 0u8
+            1i32
+        }
+        .None => 0i32,
+    }
+}
+
+/// Track the tray monitor's bar: geometry, visibility, and height. The tray
+/// manager window is positioned at the bar's right edge and raised above it.
+@c_fn("wm_tray_c_bar")
+pub fn tray_c_bar(
+    mut st: XEmbedTrayCState, win: u32, x: i32, y: i32, w: i32, h: i32, visible: i32,
+) -> i32 needs { XcbHost } {
+    if win == 0u32 { return 0i32 }
+    if st.bar_win == 0u32 { st.bar_win = win }
+    if st.bar_win != win { return 0i32 }
+    st.bar_x = x
+    st.bar_y = y
+    if w > 0i32 { st.bar_w = w }
+    if h > 0i32 {
+        st.bar_h = h
+        st.bar_rect_h = h
+    }
+    st.bar_visible = if visible != 0i32 { 1u8 } else { 0u8 }
+    if st.tray_win == 0u64 { return 1i32 }
+    let tray = tray_from_c(st)
+    tray_c_layout_place(mut st, tray)
+    1i32
+}
+
+/// Handle one tray-relevant raw X event from x11_tray.c.
+/// Return 0 to pass the event through, 1 to consume it, or (for button
+/// events) a non-zero icon window id to forward the button event to.
+@c_fn("wm_tray_c_event")
+pub fn tray_c_event(
+    mut st: XEmbedTrayCState, kind: u32, win: u32, atom: u64,
+    x: i32, y: i32, w: i32, h: i32, button: i32, mods: i32,
+    d0: i64, d1: i64, d2: i64, d3: i64, d4: i64,
+) -> i32 needs { XcbHost } {
+    let _ = (button, mods)
+    if st.tray_win == 0u64 && kind == TRAY_C_EV_CLIENT_MESSAGE {
+        let atoms0 = TrayAtoms.new(0u64)
+        if atom == atoms0.opcode {
+            let bh = if st.bar_h < 1i32 { 24i32 } else { st.bar_h }
+            let _ = tray_c_start(mut st, 0u32, bh, st.padding, 0x1E1E2Eu32)
+        }
+    }
+    if st.tray_win == 0u64 { return 0i32 }
+    let atoms = TrayAtoms.new(0u64)
+    let bh = if st.bar_h < 1i32 { 24i32 } else { st.bar_h }
+    let tray = tray_from_c(st)
+    match kind {
+        TRAY_C_EV_CLIENT_MESSAGE => {
+            if atom != atoms.opcode { return 0i32 }
+            if win != st.tray_win.to_u32() { return 0i32 }
+            // Verify the manager still owns _NET_SYSTEM_TRAY_S0 before docking.
+            if XcbHost.get_selection_owner(atoms.selection) != st.tray_win { return 0i32 }
+            let ev = WmEvent.zero()
+            ev.kind = EV_CLIENT_MESSAGE
+            ev.win = win.to_u64()
+            ev.atom = atom
+            ev.data[0] = d0
+            ev.data[1] = d1
+            ev.data[2] = d2
+            ev.data[3] = d3
+            ev.data[4] = d4
+            let updated = tray_handle_opcode(tray, ev, bh, st.padding, atoms)
+            tray_store_c(mut st, updated)
+            tray_c_layout_place(mut st, updated)
+            // Pass through so the runtime records the TrayRequest and marks
+            // the bar dirty; the icon is already embedded.
+            0i32
+        }
+        TRAY_C_EV_PROPERTY => {
+            if XEmbedTray.icon(tray.clone(), win).is_none() { return 0i32 }
+            if atom == atoms.xembed_info {
+                let updated = tray_sync_icon(tray, win, atoms)
+                tray_store_c(mut st, updated)
+                tray_c_layout_place(mut st, updated)
+            }
+            1i32
+        }
+        TRAY_C_EV_CONFIGURE_REQUEST => {
+            if XEmbedTray.icon(tray.clone(), win).is_none() { return 0i32 }
+            let req = Rect {
+                x: 0i32, y: 0i32,
+                w: if w > 0i32 { w } else { 1i32 },
+                h: if h > 0i32 { h } else { 1i32 },
+            }
+            let updated = tray_configure_request(tray, win, req, bh, st.padding)
+            tray_store_c(mut st, updated)
+            tray_c_layout_place(mut st, updated)
+            1i32
+        }
+        TRAY_C_EV_RESIZE_REQUEST => {
+            if XEmbedTray.icon(tray.clone(), win).is_none() { return 0i32 }
+            let requested = Size {
+                w: if w > 0i32 { w } else { 1i32 },
+                h: if h > 0i32 { h } else { 1i32 },
+            }
+            let updated = tray_resize_icon(tray, win, requested, bh, st.padding)
+            tray_store_c(mut st, updated)
+            tray_c_place(st, updated)
+            1i32
+        }
+        TRAY_C_EV_DESTROY => {
+            if XEmbedTray.icon(tray.clone(), win).is_none() { return 0i32 }
+            let updated = tray_handle_destroy(tray, win, bh, st.padding)
+            tray_store_c(mut st, updated)
+            tray_c_place(st, updated)
+            1i32
+        }
+        TRAY_C_EV_UNMAP | TRAY_C_EV_MAP_REQUEST => {
+            if XEmbedTray.icon(tray.clone(), win).is_some() { 1i32 } else { 0i32 }
+        }
+        TRAY_C_EV_BUTTON_PRESS | TRAY_C_EV_BUTTON_RELEASE => {
+            if win != st.tray_win.to_u32() { return 0i32 }
+            // A propagated press carries the child icon; otherwise resolve the
+            // icon cell under the tray-local x coordinate.
+            match XEmbedTray.icon(tray.clone(), d0.to_u32()) {
+                .Some(icon) => return icon.win.to_i32(),
+                .None => {}
+            }
+            match XEmbedTray.icon_at_x(tray, x, bh, st.padding) {
+                .Some(icon_win) => icon_win.to_i32(),
+                .None => 0i32,
+            }
+        }
+        _ => 0i32,
     }
 }

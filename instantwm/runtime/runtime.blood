@@ -46,6 +46,18 @@ pub struct Runtime {
     pub dbus: DbusRuntime,
     /// Live StatusNotifier tray items, in discovery order.
     pub tray_items: Vec<StatusNotifierItem>,
+    /// Freedesktop icon theme resolver and its decoded-icon/miss caches.
+    pub icon_theme: IconTheme,
+    /// Name of the theme loaded into `icon_theme`.
+    pub icon_theme_name: str,
+    /// Whether `icon_theme` has been loaded with the XDG data directories.
+    pub icon_theme_loaded: bool,
+    /// Decoded icons currently cached by `icon_theme`.
+    pub icon_cache_len: u64,
+    /// Failed lookups currently remembered by `icon_theme`.
+    pub icon_miss_len: u64,
+    /// XEmbed dock requests forwarded by the X11 host for diagnostics/state.
+    pub xembed_tray_requests: Vec<u32>,
     /// Portal session state, mirrored from the D-Bus runtime after each poll.
     pub portal: PortalState,
     /// Stable portal shortcut id -> action.
@@ -89,6 +101,12 @@ pub fn Runtime.new_with_dbus(
 ) -> Runtime {
     ipc_server.backend_name = backend_name.clone()
     let shortcut_table = shortcut_table_from_config(state.config.clone())
+    let theme_name = icon_theme_name(state.config.systray.icon_theme.clone())
+    // The XDG data directories are resolved from the environment on first
+    // tray resolution; the constructor itself stays environment-free so
+    // embedded runtimes/tests can construct one without Env authority.
+    let icon_theme = IconTheme.load(theme_name.clone(), [])
+    let loaded_theme_name = icon_theme.theme_name()
     Runtime {
         state,
         dirty_layout: false,
@@ -113,6 +131,12 @@ pub fn Runtime.new_with_dbus(
         hook_tracker: HookTracker.new(),
         dbus,
         tray_items: [],
+        icon_theme,
+        icon_theme_name: loaded_theme_name,
+        icon_theme_loaded: false,
+        icon_cache_len: 0u64,
+        icon_miss_len: 0u64,
+        xembed_tray_requests: [],
         portal: PortalState.Closed,
         shortcut_table,
         pending_tray: [],
@@ -140,6 +164,11 @@ pub fn Runtime.close(move rt: Runtime) needs { std.sys.Process, std.sys.Net, std
 /// The IPC reload already emits the `exec` commands as effects, so the run
 /// loop passes `rerun_exec = false` there; other reload callers ask here.
 pub fn apply_reload_side_effects(mut rt: Runtime, rerun_exec: bool) -> Vec<Effect> needs { Backend } {
+    // The configured theme/icon state may change across a reload: drop the
+    // decoded icon cache so new tray icons resolve against current files.
+    rt.icon_theme.clear_cache()
+    rt.icon_cache_len = 0u64
+    rt.icon_miss_len = 0u64
     let show = rt.state.config.bar.show
     let show_bottom = rt.state.config.bar.show_bottom
     let count = rt.state.config.tags.count
@@ -479,11 +508,22 @@ pub enum TrayMenuCommand {
 
 /// Apply one poll's tray/portal changes to the runtime: upsert/remove items,
 /// flag the bar, and dispatch shortcut activations through the action table.
-pub fn apply_dbus_changes(mut rt: Runtime, changes: DbusChanges) needs { Backend, std.sys.Process, std.sys.Stdio } {
+pub fn apply_dbus_changes(mut rt: Runtime, changes: DbusChanges) needs { Backend, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    if DbusChanges.is_empty(changes) { return }
+    if !rt.icon_theme_loaded {
+        rt.icon_theme = IconTheme.load(rt.icon_theme_name.clone(), icon_theme_data_dirs())
+        rt.icon_theme_loaded = true
+    }
     let items = std.mem.take(mut rt.tray_items)
-    for item in changes.tray_added.view_of() { items = sni_upsert(items, item.clone()) }
+    let bar_h = bar_height_for_fonts(rt.state.config.fonts.clone(), rt.state.config.bar.height)
+    for item in changes.tray_added.view_of() {
+        let resolved = resolve_tray_icon(item.clone(), mut rt.icon_theme, bar_h)
+        items = sni_upsert(items, resolved)
+    }
     for service in changes.tray_removed.view_of() { items = sni_remove(items, service.clone(), "") }
     rt.tray_items = move items
+    rt.icon_cache_len = rt.icon_theme.cache_len()
+    rt.icon_miss_len = rt.icon_theme.miss_len()
     if changes.bar_dirty { rt.dirty_bar = true }
     for (id, _ts) in changes.shortcut_activations.view_of() {
         match rt.shortcut_table.lookup(id.clone()) {
@@ -1228,7 +1268,16 @@ pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> 
             net_wm_state(mut rt, win, action, first, second)
         }
         .TrayRequest { win: w } => {
-            let _ = w
+            // The X11 host embeds the icon before the event reaches the
+            // runtime; record the dock request and refresh the bar so scene
+            // widths/hit slots reflect the tray change. Non-X11 backends
+            // never emit TrayRequest.
+            if w != 0u32 {
+                if rt.xembed_tray_requests.len() < 64u64 {
+                    rt.xembed_tray_requests.push(w)
+                }
+                rt.dirty_bar = true
+            }
             []
         }
     }

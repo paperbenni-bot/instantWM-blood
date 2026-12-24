@@ -350,3 +350,94 @@ test "icon cache is bounded and misses are remembered" {
         assert t.miss_len() == 0u64
     }
 }
+
+test "icon lookup searches item icon theme path first" {
+    provide { std.sys.MemFs() } {
+        icon_test_theme("/usr/share/icons", "Test", "", [("16x16", 16u64)])
+        icon_test_write("/usr/share/icons/Test/16x16/app.png", icon_solid_png(255u8, 0u8, 0u8))
+        // A private theme directory with its own index.theme.
+        icon_test_write_text(
+            "/private/theme/index.theme",
+            "[Icon Theme]\nDirectories=16x16\n[16x16]\nSize=16\nType=Fixed\n",
+        )
+        icon_test_write("/private/theme/16x16/app.png", icon_solid_png(0u8, 255u8, 0u8))
+        // A private base directory containing a bare icon file.
+        icon_test_write("/private/base/tray.png", icon_solid_png(0u8, 0u8, 255u8))
+        let t = IconTheme.load("Test", ["/usr/share"])
+        let system = t.lookup("app", 16i32) ?? []
+        assert system[0] == 255u8 && system[1] == 0u8
+        let private = t.lookup_in("app", "/private/theme", 16i32) ?? []
+        assert private[0] == 0u8 && private[1] == 255u8
+        // The theme path is part of the cache key.
+        let again = t.lookup("app", 16i32) ?? []
+        assert again[0] == 255u8 && again[1] == 0u8
+        let base = t.lookup_in("tray", "/private/base", 8i32) ?? []
+        assert base[0] == 0u8 && base[1] == 0u8 && base[2] == 255u8
+        // Absolute item names still resolve directly.
+        let direct = t.lookup_in("/private/base/tray.png", "", 8i32) ?? []
+        assert direct[2] == 255u8
+    }
+}
+
+test "item icon resolution uses themed icon only without a valid pixmap" {
+    provide { std.sys.MemFs() } {
+        icon_test_theme("/usr/share/icons", "Test", "", [("16x16", 16u64)])
+        icon_test_write("/usr/share/icons/Test/16x16/app.png", icon_solid_png(1u8, 2u8, 3u8))
+        let theme = IconTheme.load("Test", ["/usr/share"])
+        let item = StatusNotifierItem.empty("org.test", "/StatusNotifierItem")
+        item.icon_name = "app"
+        let resolved = resolve_tray_icon(item, mut theme, 16i32)
+        match StatusNotifierItem.icon_rgba(resolved.clone()) {
+            .Some((w, h, rgba)) => {
+                assert w == 16i32 && h == 16i32
+                assert rgba[0] == 1u8 && rgba[1] == 2u8 && rgba[2] == 3u8
+                assert rgba.len() == 16u64 * 16u64 * 4u64
+            }
+            .None => assert false,
+        }
+        assert theme.cache_len() == 1u64
+        assert sni_icon_width(resolved, 16i32) == 16i32
+        // A valid pixmap wins over the theme icon.
+        let bytes: Vec<u8> = []
+        std.Vec.resize_u8(mut bytes, 64u64, 255u8)
+        let with_pixmap = StatusNotifierItem.empty("org.test", "/Other")
+        with_pixmap.icon_name = "app"
+        with_pixmap.icon_pixmap = [(4i32, 4i32, bytes)]
+        let kept = resolve_tray_icon(with_pixmap, mut theme, 16i32)
+        assert kept.resolved_icon.is_none()
+        match StatusNotifierItem.icon_rgba(kept) {
+            .Some((w, _h, rgba)) => {
+                assert w == 4i32
+                assert rgba[0] == 255u8 && rgba[1] == 255u8 && rgba[2] == 255u8
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "icon theme resolves from a real temp directory" {
+    provide { std.sys.Host } {
+        let tmp = try { std.test.TempDir.with_prefix("instantwm-icons")? } catch {
+            std.sys.IoError { .. } => return,
+        }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let root = "${base}/icons"
+        icon_test_write_text(
+            "${root}/Test/index.theme",
+            "[Icon Theme]\nDirectories=16x16\n[16x16]\nSize=16\nType=Fixed\n",
+        )
+        icon_test_write("${root}/Test/16x16/tray.png", icon_solid_png(9u8, 8u8, 7u8))
+        let theme = IconTheme.load("Test", [base.clone()])
+        let item = StatusNotifierItem.empty("org.test", "/StatusNotifierItem")
+        item.icon_name = "tray"
+        let resolved = resolve_tray_icon(item, mut theme, 16i32)
+        match resolved.resolved_icon {
+            .Some((w, h, rgba)) => {
+                assert w == 16i32 && h == 16i32
+                assert rgba[0] == 9u8 && rgba[1] == 8u8 && rgba[2] == 7u8
+            }
+            .None => assert false,
+        }
+    }
+}

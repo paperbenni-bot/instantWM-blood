@@ -325,7 +325,7 @@ pub struct IconTheme {
 /// directory (ends in `/icons` or `/.icons`, e.g. `~/.icons`) is used as a
 /// root itself, with the sibling `pixmaps` dir. Non-absolute entries are
 /// ignored.
-pub fn IconTheme.load(name: str, data_dirs: Vec<str>) -> IconTheme needs { std.sys.Fs } {
+pub fn IconTheme.load(name: str, data_dirs: Vec<str>) -> IconTheme {
     let roots: Vec<str> = []
     let pixmaps: Vec<str> = []
     for dir in data_dirs.view_of() {
@@ -340,6 +340,42 @@ pub fn IconTheme.load(name: str, data_dirs: Vec<str>) -> IconTheme needs { std.s
         }
     }
     IconTheme { name: name.clone(), roots, pixmaps, cache: Map.new(), misses: Set.new() }
+}
+
+/// Standard Freedesktop icon data directories: $HOME/.icons, the user data
+/// home (`$XDG_DATA_HOME`, default `~/.local/share`) and every entry of
+/// `$XDG_DATA_DIRS` (default `/usr/local/share:/usr/share`). Pass the result
+/// to `IconTheme.load`; non-absolute and empty entries are ignored there.
+pub fn icon_theme_data_dirs() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() { out.push("${home}/.icons") }
+    let data_home = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(v) => if !v.is_empty() { v } else { "" },
+        .None => "",
+    }
+    let xdg_home = if data_home.is_empty() {
+        if home.is_empty() { "" } else { "${home}/.local/share" }
+    } else {
+        data_home
+    }
+    if !xdg_home.is_empty() { out.push(xdg_home) }
+    let raw_dirs = match std.sys.Env.var("XDG_DATA_DIRS") {
+        .Some(v) => if v.is_empty() { "/usr/local/share:/usr/share".clone() } else { v },
+        .None => "/usr/local/share:/usr/share".clone(),
+    }
+    for part in raw_dirs.split(":").view_of() {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+/// Configured icon theme name, falling back to the Rust default "Adwaita".
+pub fn icon_theme_name(configured: Option<str>) -> str {
+    match configured {
+        .Some(name) => if !name.is_empty() { name.clone() } else { "Adwaita".clone() },
+        .None => "Adwaita".clone(),
+    }
 }
 
 /// The configured theme name.
@@ -359,8 +395,8 @@ pub fn IconTheme.clear_cache(mut t: IconTheme) {
 
 /// The first index.theme of `theme` across the roots (Rust: the first root
 /// that has one defines the theme, even when its icons span roots).
-fn icon_theme_index(t: IconTheme, theme: str) -> Option<Map<str, Map<str, str>>> needs { std.sys.Fs } {
-    for root in t.roots.view_of() {
+fn icon_theme_index(roots: Vec<str>, theme: str) -> Option<Map<str, Map<str, str>>> needs { std.sys.Fs } {
+    for root in roots.view_of() {
         let dir = icon_join(root.clone(), theme.clone())
         let path = icon_join(dir, "index.theme")
         let text = try { std.sys.Fs.read_text(path)? } catch {
@@ -372,11 +408,23 @@ fn icon_theme_index(t: IconTheme, theme: str) -> Option<Map<str, Map<str, str>>>
     Option<Map<str, Map<str, str>>>.None
 }
 
+/// Read `dir/index.theme` directly: an item's IconThemePath may name a theme
+/// directory instead of a root containing theme subdirectories.
+fn icon_theme_index_at(dir: str) -> Option<Map<str, Map<str, str>>> needs { std.sys.Fs } {
+    let path = icon_join(dir, "index.theme")
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return Option<Map<str, Map<str, str>>>.None,
+        std.Malformed { .. } => return Option<Map<str, Map<str, str>>>.None,
+    }
+    Option<Map<str, Map<str, str>>>.Some(icon_parse_ini(text))
+}
+
 /// Read every reachable index.theme starting from `starts`, following
 /// Inherits, bounded and cycle-safe.
 fn IconTheme.collect_indexes(
-    t: IconTheme, starts: Vec<str>,
+    t: IconTheme, roots: Vec<str>, starts: Vec<str>,
 ) -> Map<str, Map<str, Map<str, str>>> needs { std.sys.Fs } {
+    let _ = t
     let indexes: Map<str, Map<str, Map<str, str>>> = Map.new()
     let queue: Vec<str> = []
     for start in starts.view_of() { queue.push(start.clone()) }
@@ -386,7 +434,7 @@ fn IconTheme.collect_indexes(
         let theme = queue[i].clone()
         i += 1
         if theme.is_empty() || indexes.contains(theme.clone()) { continue }
-        match icon_theme_index(t, theme.clone()) {
+        match icon_theme_index(roots.clone(), theme.clone()) {
             .Some(index) => {
                 for parent in icon_inherits(index.clone()).view_of() { queue.push(parent.clone()) }
                 indexes.insert(theme, move index)
@@ -427,44 +475,65 @@ pub fn icon_find_in_theme(
 }
 
 fn IconTheme.find_in_theme(
-    t: IconTheme, indexes: Map<str, Map<str, Map<str, str>>>, theme: str, name: str, px: u64,
+    t: IconTheme, roots: Vec<str>, indexes: Map<str, Map<str, Map<str, str>>>, theme: str, name: str, px: u64,
 ) -> Option<str> needs { std.sys.Fs } {
+    let _ = t
     let index = match indexes.lookup(theme.clone()) {
         .Some(i) => i,
         .None => return .None,
     }
     let dirs: Vec<str> = []
-    for root in t.roots.view_of() { dirs.push(icon_join(root.clone(), theme.clone())) }
+    for root in roots.view_of() { dirs.push(icon_join(root.clone(), theme.clone())) }
     icon_find_in_theme(dirs, index, name, px)
 }
 
 /// Resolve an icon name to a file: configured theme chain, hicolor, then
-/// bare files in the roots and pixmaps (Rust `IconThemes::find`).
-fn IconTheme.find_path(t: IconTheme, name: str, px: u64) -> Option<str> needs { std.sys.Fs } {
+/// bare files in the roots and pixmaps (Rust `IconThemes::find`), including
+/// an absolute item-provided `IconThemePath` first (Rust `extra`).
+fn IconTheme.find_path(t: IconTheme, name: str, extra: str, px: u64) -> Option<str> needs { std.sys.Fs } {
     if name.is_empty() { return .None }
     if icon_absolute(name.clone()) {
         return if icon_is_file(name.clone()) { Option<str>.Some(name.clone()) } else { Option<str>.None }
     }
     if !icon_safe_relative(name.clone()) { return .None }
+    let extra_valid = !extra.is_empty() && icon_absolute(extra.clone())
+    if extra_valid {
+        // IconThemePath may name a directory containing the icon directly,
+        // a theme directory with its own index.theme, or a root of themes.
+        match icon_file(extra.clone(), name.clone()) {
+            .Some(found) => return Option<str>.Some(found),
+            .None => {}
+        }
+        match icon_theme_index_at(extra.clone()) {
+            .Some(index) => match icon_find_in_theme([extra.clone()], index, name.clone(), px) {
+                .Some(found) => return Option<str>.Some(found),
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    let roots: Vec<str> = []
+    if extra_valid { roots.push(extra.clone()) }
+    for root in t.roots.view_of() { roots.push(root.clone()) }
     let starts: Vec<str> = [t.name.clone(), "hicolor"]
-    let indexes = t.collect_indexes(starts)
+    let indexes = t.collect_indexes(roots.clone(), starts)
     for candidate in icon_name_candidates(name).view_of() {
         let visited: Set<str> = Set.new()
-        let chain = icon_theme_chain(t.name.clone(), indexes, mut visited)
+        let chain = icon_theme_chain(t.name.clone(), indexes.clone(), mut visited)
         for theme in chain.view_of() {
-            match t.find_in_theme(indexes, theme.clone(), candidate.clone(), px) {
+            match t.find_in_theme(roots.clone(), indexes.clone(), theme.clone(), candidate.clone(), px) {
                 .Some(found) => return Option<str>.Some(found),
                 .None => {}
             }
         }
         let fallback = icon_theme_chain("hicolor", indexes, mut visited)
         for theme in fallback.view_of() {
-            match t.find_in_theme(indexes, theme.clone(), candidate.clone(), px) {
+            match t.find_in_theme(roots.clone(), indexes.clone(), theme.clone(), candidate.clone(), px) {
                 .Some(found) => return Option<str>.Some(found),
                 .None => {}
             }
         }
-        for root in t.roots.view_of() {
+        for root in roots.view_of() {
             match icon_file(root.clone(), candidate.clone()) {
                 .Some(found) => return Option<str>.Some(found),
                 .None => {}
@@ -520,15 +589,25 @@ fn IconTheme.miss_put(mut t: IconTheme, key: str) {
 /// bytes). Decoded icons and failures are cached; call clear_cache to drop
 /// them. Needs std.sys.Fs because icons are read lazily from disk.
 pub fn IconTheme.lookup(mut t: IconTheme, name: str, size: i32) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    IconTheme.lookup_in(mut t, name, "", size)
+}
+
+/// `lookup` with a StatusNotifierItem's private `IconThemePath` searched
+/// first (Rust `IconThemes::find` `extra` parameter).
+pub fn IconTheme.lookup_in(mut t: IconTheme, name: str, theme_path: str, size: i32) -> Option<Vec<u8>> needs { std.sys.Fs } {
     if name.is_empty() { return .None }
     let px = icon_clamp_size(size)
-    let key = "${name}@${px}"
+    let key = if theme_path.is_empty() {
+        "${name}@${px}"
+    } else {
+        "${theme_path}|${name}@${px}"
+    }
     if t.misses.contains(key.clone()) { return .None }
     match t.cache.lookup(key.clone()) {
         .Some(bytes) => return Option<Vec<u8>>.Some(bytes),
         .None => {}
     }
-    let decoded = match t.find_path(name, px) {
+    let decoded = match t.find_path(name, theme_path, px) {
         .Some(path) => icon_decode(path, px),
         .None => Option<Vec<u8>>.None,
     }
