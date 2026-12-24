@@ -11,8 +11,9 @@ namespace instantwm
 // re-implementation.
 //
 // Zones are relative to window 10 at (100, 100, 200, 100) on an 800x600
-// monitor: strict interior, the 30 px border band, just outside the band, and
-// far away.
+// monitor: strict interior, the eight border-band directions, just outside the
+// band, and far away. The eight border zones cover the four sides and four
+// corners the cursor must distinguish.
 
 // ---------------------------------------------------------------------------
 // Abstract state
@@ -20,7 +21,8 @@ namespace instantwm
 
 @derive(std.Eq, std.Hash, std.Show, std.Copy)
 pub struct HoverModelState {
-    /// 0 inside, 1 edge band, 2 outside the band, 3 far.
+    /// 0 inside, 1..8 border bands (N, NE, E, SE, S, SW, W, NW),
+    /// 9 outside the band, 10 far.
     pub zone: u8,
     pub offer: HoverOffer,
     /// Remembered interior window, 0 = none (a plain u32 keeps it hashable).
@@ -53,7 +55,7 @@ pub struct HoverModel {}
 
 pub const HM_WIN: u32 = 10u32
 pub const HM_OTHER: u32 = 11u32
-pub const HM_ZONES: u8 = 4u8
+pub const HM_ZONES: u8 = 11u8
 
 // ---------------------------------------------------------------------------
 // State <-> real fixture
@@ -62,8 +64,15 @@ pub const HM_ZONES: u8 = 4u8
 fn hm_point(zone: u8) -> Point {
     match zone {
         0u8 => Point { x: 150, y: 150 },  // strict interior of HM_WIN
-        1u8 => Point { x: 310, y: 150 },  // right border band (right = 300, band to 330)
-        2u8 => Point { x: 340, y: 150 },  // past the band
+        1u8 => Point { x: 200, y: 95 },   // N border band
+        2u8 => Point { x: 310, y: 95 },   // NE corner band
+        3u8 => Point { x: 310, y: 150 },  // E border band
+        4u8 => Point { x: 310, y: 205 },  // SE corner band
+        5u8 => Point { x: 200, y: 205 },  // S border band
+        6u8 => Point { x: 90, y: 205 },   // SW corner band
+        7u8 => Point { x: 90, y: 150 },   // W border band
+        8u8 => Point { x: 90, y: 95 },    // NW corner band
+        9u8 => Point { x: 340, y: 150 },  // past the band
         _ => Point { x: 700, y: 500 },    // far away
     }
 }
@@ -71,6 +80,36 @@ fn hm_point(zone: u8) -> Point {
 /// The backend hit test for a zone: only the strict interior names a client.
 fn hm_hovered(zone: u8) -> Option<u32> {
     if zone == 0u8 { Option<u32>.Some(HM_WIN) } else { Option<u32>.None }
+}
+
+/// Resize edges a border-band zone requests (hm_point's geometry).
+fn hm_edges(zone: u8) -> ResizeEdges {
+    match zone {
+        1u8 => ResizeEdges { left: false, right: false, top: true, bottom: false },
+        2u8 => ResizeEdges { left: false, right: true, top: true, bottom: false },
+        3u8 => ResizeEdges { left: false, right: true, top: false, bottom: false },
+        4u8 => ResizeEdges { left: false, right: true, top: false, bottom: true },
+        5u8 => ResizeEdges { left: false, right: false, top: false, bottom: true },
+        6u8 => ResizeEdges { left: true, right: false, top: false, bottom: true },
+        7u8 => ResizeEdges { left: true, right: false, top: false, bottom: false },
+        8u8 => ResizeEdges { left: true, right: false, top: true, bottom: false },
+        _ => ResizeEdges.none(),
+    }
+}
+
+/// Cursor shape each zone projects while it owns an active offer.
+fn hm_cursor(zone: u8) -> u32 {
+    match zone {
+        1u8 => CURSOR_RESIZE_N,
+        2u8 => CURSOR_RESIZE_NE,
+        3u8 => CURSOR_RESIZE_E,
+        4u8 => CURSOR_RESIZE_SE,
+        5u8 => CURSOR_RESIZE_S,
+        6u8 => CURSOR_RESIZE_SW,
+        7u8 => CURSOR_RESIZE_W,
+        8u8 => CURSOR_RESIZE_NW,
+        _ => CURSOR_LEFT_PTR,
+    }
 }
 
 fn hm_origin_option(code: u32) -> Option<u32> {
@@ -164,7 +203,7 @@ impl verify.Model<HoverModelState, HoverModelAct> for HoverModel {
                 // Ghost bookkeeping for the re-appearance invariant: a sample
                 // that fully leaves the band with no offer poisons re-entry
                 // until the interior is visited again or a focus event runs.
-                if zone >= 2u8 && !HoverOffer.is_active(u.state.offer) { next.left_full = true }
+                if zone >= 9u8 && !HoverOffer.is_active(u.state.offer) { next.left_full = true }
                 if zone == 0u8 { next.left_full = false }
                 Option<HoverModelState>.Some(next)
             }
@@ -228,9 +267,27 @@ impl verify.Model<HoverModelState, HoverModelAct> for HoverModel {
 
     fn check(_m: Self, s: HoverModelState, mut broken: Vec<verify.FailureId>) {
         let offer_active = HoverOffer.is_active(s.offer)
-        // An offer only exists while the pointer is in the offer band.
-        if offer_active && s.zone != 1u8 {
+        // An offer only exists while the pointer is in one of the eight
+        // border-band directions, with the edges and cursor that zone implies.
+        if offer_active && (s.zone < 1u8 || s.zone > 8u8) {
             broken.push(verify.FailureId.invariant("offer", verify.FailureKind.Custom("within-band")))
+        }
+        if offer_active {
+            match s.offer {
+                .Resize { win, edges } => {
+                    if win != HM_WIN {
+                        broken.push(verify.FailureId.invariant("offer", verify.FailureKind.Custom("tracked-window")))
+                    }
+                    if edges != hm_edges(s.zone) {
+                        broken.push(verify.FailureId.invariant("offer", verify.FailureKind.Custom("edges-match-zone")))
+                    }
+                }
+                .TreeResize { .. } => broken.push(verify.FailureId.invariant("offer", verify.FailureKind.Custom("floating-resize-only"))),
+                .None => broken.push(verify.FailureId.invariant("offer", verify.FailureKind.Custom("active-when-offer-active"))),
+            }
+            if HoverOffer.cursor(s.offer) != hm_cursor(s.zone) {
+                broken.push(verify.FailureId.invariant("cursor", verify.FailureKind.Custom("match-zone")))
+            }
         }
         // A passive offer and an owned input sequence are mutually exclusive
         // (begin() clears the offer).
@@ -298,17 +355,33 @@ test "hover offer model: exhaustive safety over every reachable state" {
     let saw_left_full = false
     let saw_capture = false
     let saw_root_reoffer = false
+    let saw_cursor: [bool; 9] = [false; 9]
     let i: u64 = 0
     while i < space.states_len() {
         let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
         if HoverOffer.is_active(s.offer) { saw_offer = true }
         if s.left_full { saw_left_full = true }
         if s.captured { saw_capture = true }
-        if s.left_full && s.zone == 1u8 && HoverOffer.is_active(s.offer) { saw_root_reoffer = true }
+        if s.left_full && s.zone >= 1u8 && s.zone <= 8u8 && HoverOffer.is_active(s.offer) { saw_root_reoffer = true }
+        // Index 0 is the default arrow (no offer), 1..8 the resize shapes.
+        if HoverOffer.is_active(s.offer) {
+            let shape = HoverOffer.cursor(s.offer)
+            if shape == CURSOR_RESIZE_N { saw_cursor[1] = true }
+            else if shape == CURSOR_RESIZE_NE { saw_cursor[2] = true }
+            else if shape == CURSOR_RESIZE_E { saw_cursor[3] = true }
+            else if shape == CURSOR_RESIZE_SE { saw_cursor[4] = true }
+            else if shape == CURSOR_RESIZE_S { saw_cursor[5] = true }
+            else if shape == CURSOR_RESIZE_SW { saw_cursor[6] = true }
+            else if shape == CURSOR_RESIZE_W { saw_cursor[7] = true }
+            else if shape == CURSOR_RESIZE_NW { saw_cursor[8] = true }
+        } else if HoverOffer.cursor(s.offer) == CURSOR_LEFT_PTR {
+            saw_cursor[0] = true
+        }
         i += 1
     }
     assert saw_offer
     assert saw_left_full
     assert saw_capture
     assert saw_root_reoffer
+    for k in 0u64..9u64 { assert saw_cursor[k] }
 }

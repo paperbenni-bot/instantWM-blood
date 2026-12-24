@@ -102,20 +102,107 @@ static const struct wl_registry_listener host_registry_listener = {
     .global_remove = host_registry_global_remove,
 };
 
+static void cursor_put(uint32_t *px, int sz, int x, int y, uint32_t color) {
+    if (x >= 0 && x < sz && y >= 0 && y < sz) px[y * sz + x] = color;
+}
+
+static void cursor_line(uint32_t *px, int sz, int x0, int y0, int x1, int y1, uint32_t color) {
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    int dy = y1 > y0 ? y1 - y0 : y0 - y1;
+    int sx = x0 < x1 ? 1 : -1;
+    int sy = y0 < y1 ? 1 : -1;
+    int err = dx - dy;
+    for (;;) {
+        cursor_put(px, sz, x0, y0, color);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx) { err += dx; y0 += sy; }
+    }
+}
+
+/* Paint the built-in fallback cursor set. The shapes mirror the WM cursor
+ * vocabulary (CURSOR_* in runtime/backend.blood): 0 arrow, 1 crosshair,
+ * 2 move/fleur, 3 hand, 4 vertical double arrow, 5 horizontal double arrow,
+ * 6 grabbing, 7..10 side arrows (N,S,E,W), 11..14 corner arrows (NW,NE,SE,SW).
+ * Every directional shape has a distinct bitmap so a theme-less session still
+ * shows nine distinct hover cursors around a floating window. */
 static void make_cursor_pixels(uint32_t *px, int sz, uint32_t shape) {
     for (int i = 0; i < sz * sz; i++) px[i] = 0;
     uint32_t fg = 0xFFFFFFFFu, outline = 0xFF000000u;
+    int c = sz / 2;
     if (shape == 1u) { /* crosshair */
-        for (int i = 2; i < sz - 2; i++) { px[(sz / 2) * sz + i] = outline; px[i * sz + sz / 2] = outline; }
-        for (int i = 3; i < sz - 3; i++) { px[(sz / 2) * sz + i] = fg; px[i * sz + sz / 2] = fg; }
+        for (int i = 2; i < sz - 2; i++) { px[c * sz + i] = outline; px[i * sz + c] = outline; }
+        for (int i = 3; i < sz - 3; i++) { px[c * sz + i] = fg; px[i * sz + c] = fg; }
         return;
     }
     if (shape == 2u || shape == 4u || shape == 5u) { /* fleur / v / h double arrows */
-        int c = sz / 2;
         for (int i = 1; i < sz - 1; i++) { px[c * sz + i] = fg; px[i * sz + c] = fg; }
         for (int i = 0; i < 5; i++) {
             if (shape != 5u) { px[(c - i) * sz + c - 4 + i] = fg; px[(c - i) * sz + c + 4 - i] = fg; }
             if (shape != 4u) { px[(c - 4 + i) * sz + c - i] = fg; px[(c + 4 - i) * sz + c - i] = fg; }
+        }
+        return;
+    }
+    if (shape == 3u) { /* pointing hand */
+        cursor_line(px, sz, c, 2, c, sz - 6, outline);
+        cursor_line(px, sz, c - 1, 3, c - 1, sz - 7, fg);
+        cursor_line(px, sz, c, sz - 6, c + 3, sz - 5, outline);
+        cursor_line(px, sz, c - 3, sz - 7, c + 3, sz - 7, outline);
+        cursor_line(px, sz, c - 3, sz - 6, c + 3, sz - 6, fg);
+        cursor_line(px, sz, c - 2, sz - 4, c + 2, sz - 4, fg);
+        return;
+    }
+    if (shape == 6u) { /* closed hand / grabbing */
+        for (int y = sz - 10; y <= sz - 4; y++) {
+            for (int x = c - 4; x <= c + 4; x++) {
+                px[y * sz + x] = (y == sz - 10 || y == sz - 4 || x == c - 4 || x == c + 4) ? outline : fg;
+            }
+        }
+        for (int i = 0; i < 3; i++) {
+            cursor_line(px, sz, c - 3 + i * 3, sz - 9, c - 3 + i * 3, sz - 4, outline);
+        }
+        return;
+    }
+    if (shape >= 7u && shape <= 10u) { /* one-sided side arrows: N, S, E, W */
+        int a = 2, b = sz - 3, d = 5;
+        if (shape == 7u) { /* N */
+            cursor_line(px, sz, c, b, c, a, fg);
+            cursor_line(px, sz, c, a, c - d, a + d, fg);
+            cursor_line(px, sz, c, a, c + d, a + d, fg);
+        } else if (shape == 8u) { /* S */
+            cursor_line(px, sz, c, a, c, b, fg);
+            cursor_line(px, sz, c, b, c - d, b - d, fg);
+            cursor_line(px, sz, c, b, c + d, b - d, fg);
+        } else if (shape == 9u) { /* E */
+            cursor_line(px, sz, a, c, b, c, fg);
+            cursor_line(px, sz, b, c, b - d, c - d, fg);
+            cursor_line(px, sz, b, c, b - d, c + d, fg);
+        } else { /* W */
+            cursor_line(px, sz, b, c, a, c, fg);
+            cursor_line(px, sz, a, c, a + d, c - d, fg);
+            cursor_line(px, sz, a, c, a + d, c + d, fg);
+        }
+        return;
+    }
+    if (shape >= 11u && shape <= 14u) { /* corner arrows: NW, NE, SE, SW */
+        int a = 2, b = sz - 3, d = 5;
+        if (shape == 11u) { /* NW */
+            cursor_line(px, sz, b, b, a, a, fg);
+            cursor_line(px, sz, a, a, a + d, a, fg);
+            cursor_line(px, sz, a, a, a, a + d, fg);
+        } else if (shape == 12u) { /* NE */
+            cursor_line(px, sz, a, b, b, a, fg);
+            cursor_line(px, sz, b, a, b - d, a, fg);
+            cursor_line(px, sz, b, a, b, a + d, fg);
+        } else if (shape == 13u) { /* SE */
+            cursor_line(px, sz, a, a, b, b, fg);
+            cursor_line(px, sz, b, b, b - d, b, fg);
+            cursor_line(px, sz, b, b, b, b - d, fg);
+        } else { /* SW */
+            cursor_line(px, sz, b, a, a, b, fg);
+            cursor_line(px, sz, a, b, a + d, b, fg);
+            cursor_line(px, sz, a, b, a, b - d, fg);
         }
         return;
     }
@@ -124,6 +211,14 @@ static void make_cursor_pixels(uint32_t *px, int sz, uint32_t shape) {
         int width = y / 2 + 1;
         for (int x = 0; x < width && x < sz; x++) px[y * sz + x] = (x == 0 || x == width - 1) ? outline : fg;
     }
+}
+
+/* Test hook (wayland_tests.blood): paint the fallback cursor bitmap for
+ * `shape` into `out` (16x16 RGBA words). Returns 1 when written. */
+int32_t wmwl_test_cursor_pixels(uint32_t shape, uint32_t *out, size_t out_len) {
+    if (out == NULL || out_len < 256u) return 0;
+    make_cursor_pixels(out, 16, shape);
+    return 1;
 }
 
 /* Attach `buf` to the host cursor surface and set it on the parent pointer at

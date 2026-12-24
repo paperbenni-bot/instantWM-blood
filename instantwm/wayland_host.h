@@ -1029,6 +1029,7 @@ void host_pointer_motion(WmwlHost *h, double x, double y);
 void host_pointer_button(WmwlHost *h, uint32_t button, int pressed);
 int host_connect(WmwlHost *h);
 int32_t wmwl_set_cursor(uint64_t handle, uint32_t shape);
+int32_t wmwl_test_cursor_pixels(uint32_t shape, uint32_t *out, size_t out_len);
 
 /* Blood-callable hooks: the C host calls back into Blood for these decisions.
  * The slots are process-global and NULL until host_hooks_install
@@ -1147,6 +1148,7 @@ void text_input_bind(struct wl_client *client, void *data, uint32_t version, uin
 void toplevel_icon_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 int32_t wmwl_test_cursor_shape(uint32_t shape);
 uint32_t wmwl_test_cursor_kind(uint32_t shape);
+uint32_t wmwl_test_cursor_kind_builtin(uint32_t shape);
 int32_t wmwl_test_cursor_name(uint32_t shape, uint8_t *out, size_t cap);
 int32_t wmwl_test_cursor_theme(uint64_t handle);
 

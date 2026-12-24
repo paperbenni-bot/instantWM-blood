@@ -511,6 +511,10 @@ uint32_t wmwl_test_cursor_kind(uint32_t shape) {
     return g_wmwl_cursor_kind != NULL ? g_wmwl_cursor_kind(shape) : 0u;
 }
 
+uint32_t wmwl_test_cursor_kind_builtin(uint32_t shape) {
+    return g_wmwl_cursor_kind_builtin != NULL ? g_wmwl_cursor_kind_builtin(shape) : 0u;
+}
+
 /* Primary xcursor name the host would try for `shape`, NUL-terminated. */
 int32_t wmwl_test_cursor_name(uint32_t shape, uint8_t *out, size_t cap) {
     if (out == NULL || cap == 0 || g_wmwl_cursor_name == NULL || g_wmwl_cursor_kind == NULL) return 0;
