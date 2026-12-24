@@ -549,3 +549,210 @@ test "nested XWayland restarts on the same reserved display" {
         assert WlHost.x11_display(h) == disp
     }
 }
+
+// ---------------------------------------------------------------------------
+// Floating XWayland top hover rendering regression
+// ---------------------------------------------------------------------------
+
+fn xwt_content_red(h: u64, x: i32, y: i32) -> (u64, bool) needs { WlHost } {
+    let px: [u8; 1024] = [0u8; 1024]
+    if WlHost.capture_rgba(h, x, y, 16i32, 16i32, mut px) != 1i32 {
+        return (0u64, false)
+    }
+    let red: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        if px[i] > 120u8 && px[i + 1u64] < 90u8 && px[i + 2u64] < 90u8 { red += 1u64 }
+        i += 4u64
+    }
+    (red, true)
+}
+
+fn xwt_border_green(h: u64, x: i32, y: i32, w: i32, ht: i32) -> (u64, bool) needs { WlHost } {
+    let px: [u8; 512] = [0u8; 512]
+    if WlHost.capture_rgba(h, x, y, w, ht, mut px) != 1i32 {
+        return (0u64, false)
+    }
+    let green: u64 = 0u64
+    let total = w.to_u64() * ht.to_u64()
+    let i: u64 = 0u64
+    while i < total {
+        let at = i * 4u64
+        if px[at + 1u64] > 130u8 && px[at] > 70u8 && px[at + 2u64] > 70u8 { green += 1u64 }
+        i += 1u64
+    }
+    (green, true)
+}
+
+fn xwt_pump_events(mut rt: Runtime, h: u64, rounds: u64) needs { Backend, WlHost, std.sys.Process, std.sys.Stdio } {
+    let r: u64 = 0u64
+    while r < rounds {
+        let guard: u64 = 0u64
+        loop {
+            match Backend.next_event() {
+                .Some(ev) => { apply_effects(handle_event(mut rt, ev)) },
+                .None => break,
+            }
+            guard += 1u64
+            if guard > 256u64 { break }
+        }
+        let _ = WlHost.flush(h)
+        r += 1u64
+    }
+}
+
+test "nested XWayland floating top hover keeps xterm content and border" {
+    provide { WlHost, std.sys.Host, DbusHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let disp = WlHost.x11_display(h)
+        if disp < 0i32 { return }
+        provide { WaylandBackend(h) } {
+            let scr: WmwlScreen = WmwlScreen { width: 0i32, height: 0i32 }
+            let _ = WlHost.screen(h, mut scr)
+            let state = xwt_state_for(scr.width, scr.height)
+            let rt = Runtime.new(move state, StatusSource.new(), IpcServer.empty())
+
+            // A real XWayland client: red-background xterm on the reserved
+            // inner display. Spawning through sh sets DISPLAY for the child
+            // because a headless host does not rewrite the process env.
+            let cmd = std.sys.command("sh")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd,
+                "DISPLAY=${display_env(disp.to_u32())} exec xterm -bg red -fg white -geometry 80x24+50+50")
+            let opts = std.sys.SpawnOptions.piped()
+            let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+                std.sys.IoError { .. } => { Runtime.close(move rt); return },
+            }
+            let pid = match std.sys.IoChild.detach(move child) {
+                .Ok(p) => p,
+                .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                    std.sys.IoChild.abort(move leaked)
+                    0u32
+                },
+            }
+            defer { xwt_kill_child(pid.to_u64()) }
+
+            let rounds: u64 = 0u64
+            while rounds < 800u64 && Model.client_count(rt.state.model) == 0u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                xwt_pump_events(mut rt, h, 1u64)
+                rounds += 1u64
+            }
+            if Model.client_count(rt.state.model) == 0u64 { Runtime.close(move rt); return }
+            let win = xwt_first_win(rt.state.model)
+            assert win != 0u32
+
+            // Let XWayland associate the wl_surface and commit the first
+            // buffer while the window is still tiled (the client "works"
+            // before it is floated), as in the reported flow.
+            let c0 = match managed_client_of(rt.state.model, win) {
+                .Some(c) => c,
+                .None => { Runtime.close(move rt); return },
+            }
+            let init_x = c0.geo.x + c0.geo.w / 2i32 - 8i32
+            let init_y = c0.geo.y + c0.geo.h / 2i32 - 8i32
+            let init_lit = false
+            let init_tries: u64 = 0u64
+            while init_tries < 300u64 && !init_lit {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                xwt_pump_events(mut rt, h, 1u64)
+                let (red, ok) = xwt_content_red(h, init_x, init_y)
+                if !ok { Runtime.close(move rt); return }
+                if red > 100u64 { init_lit = true }
+                init_tries += 1u64
+            }
+            assert init_lit
+
+            apply_effects(set_placement(mut rt.state.model, win, true))
+            apply_effects(layout_all(mut rt.state))
+            let (_, ffx) = focus_commit(mut rt.state.model, 1u64, Option<u32>.Some(win))
+            apply_effects(ffx)
+            let _ = WlHost.flush(h)
+            xwt_pump_events(mut rt, h, 4u64)
+            assert rt.state.selected_window() == Option<u32>.Some(win)
+
+            let c = match managed_client_of(rt.state.model, win) {
+                .Some(c) => c,
+                .None => { Runtime.close(move rt); return },
+            }
+            let b = if c.border_width > 0i32 { c.border_width } else { 0i32 }
+            assert b > 1i32
+            assert c.geo.w > 120i32 && c.geo.h > 80i32
+            let content_x = c.geo.x + b + c.geo.w / 2i32 - 8i32
+            let content_y = c.geo.y + b + c.geo.h / 2i32 - 8i32
+            let border_x = c.geo.x + b + c.geo.w / 2i32 - 8i32
+            let border_y = c.geo.y
+
+            // Wait for the real client's first frame, then let it settle so
+            // XWayland's post-release wl_buffer destroy is exercised.
+            let lit = false
+            let tries: u64 = 0u64
+            let gl = true
+            while tries < 300u64 && !lit {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                xwt_pump_events(mut rt, h, 1u64)
+                let (red, ok) = xwt_content_red(h, content_x, content_y)
+                if !ok { gl = false; break }
+                if red > 100u64 { lit = true }
+                tries += 1u64
+            }
+            if !gl { Runtime.close(move rt); return }
+            assert lit
+            std.sys.Clock.sleep(std.time.millis(120i64))
+            xwt_pump_events(mut rt, h, 4u64)
+
+            let (base_red, ok) = xwt_content_red(h, content_x, content_y)
+            if !ok { Runtime.close(move rt); return }
+            assert base_red > 100u64
+            let (base_green, ok) = xwt_border_green(h, border_x, border_y, 16i32, b)
+            assert ok
+            assert base_green > 24u64
+
+            // Hover across the top: content near the top edge, the top-middle
+            // move zone on the border ring, the top-left corner and back to
+            // the content centre. Every sample must keep content and border.
+            let vx = c.geo.x + b + c.geo.w / 2i32
+            let points: [(i32, i32); 4] = [
+                (vx, c.geo.y + b + 3i32),
+                (vx, c.geo.y + 1i32),
+                (c.geo.x + 1i32, c.geo.y + 1i32),
+                (vx, c.geo.y + b + c.geo.h / 2i32),
+            ]
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let p = points[k]
+                let _ = WlHost.inject_pointer(h, p.0, p.1, 0u32, 0i32)
+                std.sys.Clock.sleep(std.time.millis(30i64))
+                xwt_pump_events(mut rt, h, 2u64)
+                if k == 1u64 {
+                    match HoverOffer.target(rt.hover_offer) {
+                        .Some((offered, edges)) => {
+                            assert offered == win
+                            assert edges.top && !edges.bottom && !edges.left && !edges.right
+                        }
+                        .None => assert false,
+                    }
+                    assert rt.last_cursor == CURSOR_GRABBING
+                }
+                let (red, ok) = xwt_content_red(h, content_x, content_y)
+                assert ok
+                assert red > 100u64
+                let (green, ok2) = xwt_border_green(h, border_x, border_y, 16i32, b)
+                assert ok2
+                assert green > 24u64
+                match managed_client_of(rt.state.model, win) {
+                    .Some(after) => {
+                        assert after.geo == c.geo
+                        assert after.border_width == c.border_width
+                    }
+                    .None => assert false,
+                }
+                assert rt.state.selected_window() == Option<u32>.Some(win)
+                k += 1u64
+            }
+            Runtime.close(move rt)
+        }
+    }
+}

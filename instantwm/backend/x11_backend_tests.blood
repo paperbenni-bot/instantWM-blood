@@ -3975,3 +3975,178 @@ test "x11 client hide and show use suppressed WM_STATE transactions" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Floating top hover rendering regression (X11)
+// ---------------------------------------------------------------------------
+
+fn x11_fixture_spawn_xterm() -> u64 needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("xterm")
+    std.sys.arg(mut cmd, "-bg")
+    std.sys.arg(mut cmd, "red")
+    std.sys.arg(mut cmd, "-fg")
+    std.sys.arg(mut cmd, "white")
+    std.sys.arg(mut cmd, "-geometry")
+    std.sys.arg(mut cmd, "70x20+80+80")
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let pid: u64 = 0u64
+    let _ = try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(p) => { pid = p.to_u64() },
+            .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                std.sys.IoChild.abort(move leaked)
+            },
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    pid
+}
+
+/// Mean RGB (0..255) of a root screenshot crop. Uses ImageMagick through a
+/// shell so the native suite checks real pixels like the screenshot harness.
+fn x11_fixture_capture_mean(path: str, x: i32, y: i32, w: i32, h: i32) -> (i64, i64, i64)
+    needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd,
+        "import -window root '${path}' && convert '${path}' -crop ${w}x${h}+${x}+${y} +repage -format '%[fx:int(255*mean.r)] %[fx:int(255*mean.g)] %[fx:int(255*mean.b)]' info:")
+    let out = try { std.sys.Process.run(cmd)? } catch { _ => return (0i64, 0i64, 0i64) }
+    let parts = out.stdout.trim().split(" ")
+    if parts.len() < 3u64 { return (0i64, 0i64, 0i64) }
+    let r = try { std.num.parse_i64(parts[0].clone())? } catch { _ => 0i64 }
+    let g = try { std.num.parse_i64(parts[1].clone())? } catch { _ => 0i64 }
+    let b = try { std.num.parse_i64(parts[2].clone())? } catch { _ => 0i64 }
+    (r, g, b)
+}
+
+fn x11_fixture_hover(mut rt: Runtime, root: u32, x: i32, y: i32)
+    needs { XcbHost, Backend, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    x11_fixture_run_xdotool(["mousemove", "${x}", "${y}"])
+    std.sys.Clock.sleep(std.time.millis(120i64))
+    x11_fixture_pump(mut rt, root, 1u64)
+}
+
+test "x11 floating top hover keeps content and border" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = x11_fixture_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            rt.state.config.window.ffm = .Normal
+            rt.state.config.window.ffm_float = true
+            Backend.grab_bindings([], compiled_mouse_binds())
+            Backend.flush()
+
+            let tmp = try { std.test.TempDir.with_prefix("x11top")? } catch {
+                std.sys.IoError { .. } => { Runtime.close(move rt); return },
+            }
+            defer std.test.TempDir.close_quiet(move tmp)
+            let shot = try { std.test.TempDir.join(tmp, "root.png")? } catch {
+                std.sys.IoError { .. } => { Runtime.close(move rt); return },
+            }
+
+            let before: [u32; 64] = [0u32; 64]
+            let bn = XcbHost.query_tree_of(0u64, mut before)
+            let pid = x11_fixture_spawn_xterm()
+            if pid == 0u64 { Runtime.close(move rt); return }
+            defer { kill_test_child(pid) }
+            let win: u32 = 0u32
+            let rounds: u64 = 0
+            while rounds < 400u64 && win == 0u32 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                win = x11_fixture_new_window_since(before, bn)
+                rounds += 1u64
+            }
+            if win == 0u32 { Runtime.close(move rt); return }
+            let _ = x11_fixture_wait_managed(mut rt, scr.root, 1u64)
+            assert Model.client_count(rt.state.model) == 1u64
+            apply_effects(set_placement(mut rt.state.model, win, true))
+            apply_effects(layout_all(mut rt.state))
+            let (_, ffx) = focus_commit(mut rt.state.model, 1u64, Option<u32>.Some(win))
+            apply_effects(ffx)
+            Backend.flush()
+            x11_fixture_pump(mut rt, scr.root, 3u64)
+            assert rt.state.selected_window() == Option<u32>.Some(win)
+
+            let g = x11_fixture_geometry(win)
+            assert g.border >= 2i32
+            assert g.w > 120i32 && g.h > 80i32
+            let cx = g.x + g.border + g.w / 2i32
+            let content_y = g.y + g.border + 8i32
+            let cw = 24i32
+            let ch = 16i32
+            let border_y = g.y + 1i32
+            let border_h = if g.border > 1i32 { g.border - 1i32 } else { 1i32 }
+
+            // Park the pointer away from the window, then capture the
+            // baseline content (red xterm background) and border ring.
+            x11_fixture_hover(mut rt, scr.root, scr.width - 20i32, scr.height - 20i32)
+            let base = x11_fixture_capture_mean(
+                shot.clone(), cx - cw / 2i32, content_y, cw, ch,
+            )
+            assert base.0 > 140i64 && base.1 < 110i64 && base.2 < 110i64
+            let ring = x11_fixture_capture_mean(
+                shot.clone(), cx - 4i32, border_y, 8i32, border_h,
+            )
+            assert ring.1 > 140i64 && ring.0 > 70i64 && ring.2 > 70i64
+
+            // Hover inside the content near the top edge.
+            x11_fixture_hover(mut rt, scr.root, cx, content_y)
+            let top = x11_fixture_capture_mean(
+                shot.clone(), cx - cw / 2i32, content_y, cw, ch,
+            )
+            assert top.0 > 140i64 && top.1 < 110i64 && top.2 < 110i64
+            let ring_top = x11_fixture_capture_mean(
+                shot.clone(), cx - 4i32, border_y, 8i32, border_h,
+            )
+            assert ring_top.1 > 140i64 && ring_top.0 > 70i64 && ring_top.2 > 70i64
+
+            // Hover the top-middle move zone on the visible border ring.
+            x11_fixture_hover(mut rt, scr.root, cx, border_y)
+            match HoverOffer.target(rt.hover_offer) {
+                .Some((offered, edges)) => {
+                    assert offered == win
+                    assert edges.top && !edges.bottom && !edges.left && !edges.right
+                }
+                .None => assert false,
+            }
+            assert rt.last_cursor == CURSOR_GRABBING
+            let mid = x11_fixture_capture_mean(
+                shot.clone(), cx - cw / 2i32, content_y, cw, ch,
+            )
+            assert mid.0 > 140i64 && mid.1 < 110i64 && mid.2 < 110i64
+            let ring_mid = x11_fixture_capture_mean(
+                shot.clone(), cx - 4i32, border_y, 8i32, border_h,
+            )
+            assert ring_mid.1 > 140i64 && ring_mid.0 > 70i64 && ring_mid.2 > 70i64
+
+            // Hover the top-left corner ring and then back into the content.
+            x11_fixture_hover(mut rt, scr.root, g.x + 1i32, border_y)
+            let corner = x11_fixture_capture_mean(
+                shot.clone(), cx - cw / 2i32, content_y, cw, ch,
+            )
+            assert corner.0 > 140i64 && corner.1 < 110i64 && corner.2 < 110i64
+            x11_fixture_hover(mut rt, scr.root, cx, content_y + 4i32)
+            let back = x11_fixture_capture_mean(
+                shot.clone(), cx - cw / 2i32, content_y, cw, ch,
+            )
+            assert back.0 > 140i64 && back.1 < 110i64 && back.2 < 110i64
+            let g2 = x11_fixture_geometry(win)
+            assert g2.x == g.x && g2.y == g.y && g2.w == g.w && g2.h == g.h
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}

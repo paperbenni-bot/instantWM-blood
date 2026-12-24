@@ -235,8 +235,18 @@ int32_t wmwl_set_border(uint64_t handle, uint32_t win, int32_t width, uint32_t a
     if (xw != NULL) return xwl_set_border_win(h, xw, width, argb);
     WmwlSurface *s = surface_by_id(h, win);
     if (s == NULL) return 0;
+    int32_t old_border = s->border_w > 0 ? s->border_w : 0;
+    int32_t new_border = width > 0 ? width : 0;
     s->border_w = width;
     s->border_argb = argb;
+    /* wmwl_configure placed the content inside the ring of the border width
+     * current at that time; keep the outer rect stable when the width changes
+     * later. */
+    if (new_border != old_border) {
+        int32_t shift = new_border - old_border;
+        s->sx += shift;
+        s->sy += shift;
+    }
     mark_dirty(h);
     return 1;
 }

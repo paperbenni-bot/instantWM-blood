@@ -22,21 +22,56 @@
 
 static void buffer_free(WmwlBuffer *b);
 
+/* Whether a surface still holds `b` as its current, held-back or previous
+ * content. A wl_buffer resource owns its WmwlBuffer while the resource is
+ * alive; after the client destroys the resource the WmwlBuffer must stay
+ * alive until the last surface reference is dropped, because the surface
+ * keeps composing the cached texture until a new buffer is attached. */
+static int buffer_surface_referenced(WmwlBuffer *b) {
+    WmwlSurface *s;
+    wl_list_for_each(s, &g_host.surfaces, link) {
+        if (s->buffer == b || s->held_prev == b || s->pending_buffer == b) return 1;
+    }
+    return 0;
+}
+
+/* Free a resource-less buffer once nothing references it any more. */
+static void buffer_maybe_free(WmwlBuffer *b) {
+    if (b == NULL || b->resource != NULL) return;
+    if (buffer_surface_referenced(b)) return;
+    buffer_free(b);
+}
+
 /* Tell the client it may reuse the buffer. It stays attached to the surface
  * (which keeps composing our cached texture) until the client attaches a new
  * one: clearing the surface's buffer here made windows blink out between the
  * release and the next commit - very visible with single-buffered clients
- * (GTK4/ghostty reuses one wl_buffer for every frame).
- *
- * A client may destroy a wl_buffer that is still held as the surface's
- * previous content (held_prev/pending_buffer): the resource is gone then but
- * the WmwlBuffer stays alive until this release, which frees it. */
+ * (GTK4/ghostty reuses one wl_buffer for every frame). */
 void buffer_send_release(WmwlBuffer *b) {
     if (b == NULL || !b->busy) return;
     b->busy = 0;
     NESTED_DEBUG("buffer release buf=%p resource=%p\n", (void *)b, (void *)b->resource);
     if (b->resource != NULL) wl_buffer_send_release(b->resource);
-    else buffer_free(b);
+    else buffer_maybe_free(b);
+}
+
+/* Drop one surface's reference to `b` (the caller has already cleared the
+ * surface field). Sends the outstanding release when the resource is still
+ * alive; a destroyed resource leaves the cached texture to be freed here once
+ * no surface refers to it. */
+void buffer_drop_surface_ref(WmwlBuffer *b, WmwlSurface *s) {
+    if (b == NULL) return;
+    if (b->attached_to == s) b->attached_to = NULL;
+    if (b->resource == NULL) {
+        b->busy = 0;
+        buffer_maybe_free(b);
+        return;
+    }
+    if (b->busy) {
+        b->busy = 0;
+        NESTED_DEBUG("buffer release buf=%p resource=%p\n", (void *)b, (void *)b->resource);
+        wl_buffer_send_release(b->resource);
+    }
 }
 
 static void buffer_gl_free(WmwlBuffer *b) {
@@ -73,17 +108,12 @@ void buffer_resource_destroy(struct wl_resource *res) {
     if (b == NULL) return;
     NESTED_DEBUG("buffer destroy buf=%p\n", (void *)b);
     b->resource = NULL;
-    /* A wl_buffer may be referenced by more than one surface, and as the
-     * previous/held content of one: drop every reference before freeing so no
-     * surface can draw it afterwards. */
-    WmwlSurface *s;
-    wl_list_for_each(s, &g_host.surfaces, link) {
-        if (s->buffer == b) s->buffer = NULL;
-        if (s->held_prev == b) s->held_prev = NULL;
-        if (s->pending_buffer == b) s->pending_buffer = NULL;
-    }
-    b->attached_to = NULL;
-    buffer_free(b);
+    b->busy = 0;
+    /* The client destroyed the wl_buffer after (or while) it was attached.
+     * Keep the WmwlBuffer and its cached texture alive for every surface that
+     * still references it - the last committed content stays on screen until
+     * a new buffer is attached - and free it when the last reference drops. */
+    buffer_maybe_free(b);
 }
 
 static void buffer_destroy_req(struct wl_client *client, struct wl_resource *res) {

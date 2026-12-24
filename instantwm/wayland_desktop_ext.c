@@ -60,8 +60,7 @@ static void surface_release_pending(WmwlSurface *s) {
     if (s->buffer != NULL) {
         WmwlBuffer *old = s->buffer;
         s->buffer = NULL;
-        old->attached_to = NULL;
-        buffer_send_release(old);
+        buffer_drop_surface_ref(old, s);
     }
     s->buffer = b;
     if (b->kind == WM_BUF_SOLID) {
@@ -82,14 +81,12 @@ void surface_ext_free(WmwlSurface *s) {
     if (s->pending_buffer != NULL) {
         WmwlBuffer *b = s->pending_buffer;
         s->pending_buffer = NULL;
-        b->attached_to = NULL;
-        buffer_send_release(b);
+        buffer_drop_surface_ref(b, s);
     }
     if (s->held_prev != NULL) {
         WmwlBuffer *b = s->held_prev;
         s->held_prev = NULL;
-        b->attached_to = NULL;
-        buffer_send_release(b);
+        buffer_drop_surface_ref(b, s);
     }
     /* xdg-dialog objects hold a raw surface pointer and may outlive the
      * surface: make them inert before it is freed. */

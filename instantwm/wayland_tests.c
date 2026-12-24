@@ -2126,6 +2126,35 @@ out:
     return rc;
 }
 
+/* Capture the 200x150 scene around the bordered toplevel at (10,20,100,80)
+ * with a 3 px ring: border pixels must stay red, content pixels green-ish and
+ * the scene background outside must remain the dark clear color. Shared by
+ * the before/after hover checks and the cached-buffer regression below. */
+static int border_scene_ok(WmwlHost *h, const char *stage) {
+    uint8_t px[200 * 150 * 4];
+    if (!capture_scene_rgba(h, 0, 0, 200, 150, px)) return -1;
+    const uint8_t *left = px + ((size_t)63 * 200u + 11u) * 4u;
+    const uint8_t *right = px + ((size_t)63 * 200u + 114u) * 4u;
+    const uint8_t *top = px + ((size_t)21 * 200u + 60u) * 4u;
+    const uint8_t *bottom = px + ((size_t)104 * 200u + 60u) * 4u;
+    const uint8_t *content = px + ((size_t)63 * 200u + 60u) * 4u;
+    const uint8_t *outside = px + ((size_t)63 * 200u + 9u) * 4u;
+    int ring_ok = pixel_near(left, 0xFF, 0, 0, 8)
+        && pixel_near(right, 0xFF, 0, 0, 8)
+        && pixel_near(top, 0xFF, 0, 0, 8)
+        && pixel_near(bottom, 0xFF, 0, 0, 8);
+    int content_ok = content[0] < 0x70 && content[1] > 0x90 && content[2] < 0x60;
+    int outside_ok = !(outside[0] > 0xC0 && outside[1] < 0x40 && outside[2] < 0x40);
+    if (ring_ok && content_ok && outside_ok) return 1;
+    fprintf(stderr, "instantwm[test]: border scene %s ring=%d content=%d outside=%d\n",
+            stage, ring_ok, content_ok, outside_ok);
+    fprintf(stderr, "  left=%02x%02x%02x top=%02x%02x%02x right=%02x%02x%02x bottom=%02x%02x%02x content=%02x%02x%02x outside=%02x%02x%02x\n",
+            left[0], left[1], left[2], top[0], top[1], top[2],
+            right[0], right[1], right[2], bottom[0], bottom[1], bottom[2],
+            content[0], content[1], content[2], outside[0], outside[1], outside[2]);
+    return 0;
+}
+
 int32_t wmwl_test_border_layout(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
@@ -2151,28 +2180,59 @@ int32_t wmwl_test_border_layout(uint64_t handle) {
     wl_surface_damage(mw.surf, 0, 0, 100, 80);
     wl_surface_commit(mw.surf);
     tc_pump(c, 8);
-    uint8_t px[200 * 150 * 4];
-    if (!capture_scene_rgba(h, 0, 0, 200, 150, px)) { rc = -1; goto out; }
-    const uint8_t *left = px + ((size_t)63 * 200u + 11u) * 4u;
-    const uint8_t *right = px + ((size_t)63 * 200u + 114u) * 4u;
-    const uint8_t *top = px + ((size_t)21 * 200u + 60u) * 4u;
-    const uint8_t *bottom = px + ((size_t)104 * 200u + 60u) * 4u;
-    const uint8_t *content = px + ((size_t)63 * 200u + 60u) * 4u;
-    const uint8_t *outside = px + ((size_t)63 * 200u + 9u) * 4u;
-    int ring_ok = pixel_near(left, 0xFF, 0, 0, 8)
-        && pixel_near(right, 0xFF, 0, 0, 8)
-        && pixel_near(top, 0xFF, 0, 0, 8)
-        && pixel_near(bottom, 0xFF, 0, 0, 8);
-    int content_ok = content[0] < 0x70 && content[1] > 0x90 && content[2] < 0x60;
-    int outside_ok = !(outside[0] > 0xC0 && outside[1] < 0x40 && outside[2] < 0x40);
-    rc = (ring_ok && content_ok && outside_ok) ? 1 : 0;
-    if (rc == 0) {
-        fprintf(stderr, "instantwm[test]: border pixels ring=%d content=%d outside=%d\n",
-                ring_ok, content_ok, outside_ok);
-        fprintf(stderr, "  left=%02x%02x%02x top=%02x%02x%02x right=%02x%02x%02x bottom=%02x%02x%02x content=%02x%02x%02x outside=%02x%02x%02x\n",
-                left[0], left[1], left[2], top[0], top[1], top[2],
-                right[0], right[1], right[2], bottom[0], bottom[1], bottom[2],
-                content[0], content[1], content[2], outside[0], outside[1], outside[2]);
+    int before = border_scene_ok(h, "initial");
+    if (before < 0) { rc = -1; goto out; }
+    rc = before;
+
+    /* Hover across the top of the floating window: inside top content, the
+     * top-middle move zone on the visible ring, both corners and the outer
+     * band. The content and border must stay composited at every sample. */
+    {
+        static const int32_t hover_points[][2] = {
+            { 60, 24 },  /* inside content, near the top edge */
+            { 60, 21 },  /* ring N, top-middle move zone */
+            { 11, 21 },  /* ring NW */
+            { 114, 21 }, /* ring NE */
+            { 60, 63 },  /* content centre */
+            { 60, 18 },  /* just above the outer edge */
+        };
+        WmwlEvent dummy_ev;
+        for (size_t k = 0; k < sizeof hover_points / sizeof hover_points[0] && rc == 1; k++) {
+            (void)wmwl_test_inject_pointer(handle, hover_points[k][0], hover_points[k][1], 0, 0);
+            tc_pump(c, 4);
+            while (pop_event(h, &dummy_ev)) {}
+            int ok = border_scene_ok(h, "hover");
+            if (ok < 0) { rc = -1; break; }
+            if (ok == 0) rc = 0;
+        }
+    }
+
+    /* XWayland destroys a wl_buffer after wl_buffer.release even though the
+     * compositor keeps showing its cached content until the next attach.
+     * Destroying the resource while at least one surface references the
+     * buffer must not wipe the window (border stays, content must not
+     * vanish). Then hover the same top zones again. */
+    if (rc == 1) {
+        wl_buffer_destroy(buf);
+        buf = NULL;
+        tc_pump(c, 6);
+        int kept = border_scene_ok(h, "after wl_buffer destroy");
+        if (kept < 0) rc = -1;
+        else if (kept == 0) rc = 0;
+        static const int32_t top_hover[][2] = {
+            { 60, 24 },
+            { 60, 21 },
+            { 60, 63 },
+        };
+        WmwlEvent dummy_ev;
+        for (size_t k = 0; k < sizeof top_hover / sizeof top_hover[0] && rc == 1; k++) {
+            (void)wmwl_test_inject_pointer(handle, top_hover[k][0], top_hover[k][1], 0, 0);
+            tc_pump(c, 4);
+            while (pop_event(h, &dummy_ev)) {}
+            int ok = border_scene_ok(h, "after destroy hover");
+            if (ok < 0) { rc = -1; break; }
+            if (ok == 0) rc = 0;
+        }
     }
 
     /* Border-ring click routing: the WM claims clicks on the visible ring

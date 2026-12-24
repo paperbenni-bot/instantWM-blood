@@ -80,26 +80,23 @@ void surface_emit_destroy(WmwlSurface *s) {
 static void surface_detach_buffer(WmwlSurface *s) {
     if (s->buffer != NULL) {
         WmwlBuffer *b = s->buffer;
-        /* Clear the back pointer first: the release can free a buffer whose
-         * wl_buffer resource the client already destroyed. */
-        if (b->attached_to == s) b->attached_to = NULL;
+        /* Clear the surface field first: buffer_drop_surface_ref can free a
+         * resource-less buffer. */
         s->buffer = NULL;
         NESTED_DEBUG("detach buffer surface=%u\n", (unsigned)s->id);
-        buffer_send_release(b);
+        buffer_drop_surface_ref(b, s);
     }
     if (s->held_prev != NULL) {
         WmwlBuffer *b = s->held_prev;
         s->held_prev = NULL;
-        if (b->attached_to == s) b->attached_to = NULL;
         NESTED_DEBUG("detach held buffer surface=%u\n", (unsigned)s->id);
-        buffer_send_release(b);
+        buffer_drop_surface_ref(b, s);
     }
     if (s->pending_buffer != NULL) {
         WmwlBuffer *b = s->pending_buffer;
         s->pending_buffer = NULL;
-        if (b->attached_to == s) b->attached_to = NULL;
         NESTED_DEBUG("detach pending buffer surface=%u\n", (unsigned)s->id);
-        buffer_send_release(b);
+        buffer_drop_surface_ref(b, s);
     }
     s->drawable = 0;
 }
@@ -263,14 +260,12 @@ static void surface_attach_req(struct wl_client *client, struct wl_resource *res
     if (s->held_prev != NULL) {
         WmwlBuffer *old = s->held_prev;
         s->held_prev = NULL;
-        old->attached_to = NULL;
-        buffer_send_release(old);
+        buffer_drop_surface_ref(old, s);
     }
     if (s->pending_buffer != NULL) {
         WmwlBuffer *old = s->pending_buffer;
         s->pending_buffer = NULL;
-        old->attached_to = NULL;
-        buffer_send_release(old);
+        buffer_drop_surface_ref(old, s);
     }
     if (nb != NULL && s->buffer == nb) {
         /* Single-buffered clients (GTK4, ghostty) re-attach the buffer that
@@ -478,8 +473,7 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
             if (s->held_prev != NULL) {
                 WmwlBuffer *old = s->held_prev;
                 s->held_prev = NULL;
-                old->attached_to = NULL;
-                buffer_send_release(old);
+                buffer_drop_surface_ref(old, s);
             }
             /* Arm the release token for this committed use. The last present
              * already cleared it (the buffer stays attached as cached

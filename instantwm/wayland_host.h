@@ -1588,6 +1588,9 @@ int32_t wmwl_test_output_power(uint64_t handle);
 extern const struct wl_buffer_interface buffer_impl;
 void buffer_resource_destroy(struct wl_resource *res);
 void buffer_send_release(WmwlBuffer *b);
+/* Drop one surface reference after clearing the surface field (may free a
+ * buffer whose wl_buffer resource the client already destroyed). */
+void buffer_drop_surface_ref(WmwlBuffer *b, WmwlSurface *s);
 /* One present completed: hand every still-attached buffer back to its client
  * exactly once. Shared by the nested/headless present path (render) and the
  * DRM backend's present loop. */

@@ -416,3 +416,397 @@ test "hover offer model: exhaustive safety over every reachable state" {
     assert saw_ring_offer
     for k in 0u64..9u64 { assert saw_cursor[k] }
 }
+
+// ---------------------------------------------------------------------------
+// Top-edge transition model: real hover/focus effects, geometry and cursor
+// ---------------------------------------------------------------------------
+//
+// The hover-offer model above proves the offer state machine. This second
+// model drives the pure focus path that runtime handle_motion runs after a
+// hover sample over the top of a floating window: content near the top edge,
+// the visible border ring (including the top-middle move zone and corners),
+// the outward top band and the desktop. Every transition must leave the
+// hovered window's geometry valid and unchanged and must never emit an effect
+// that unmaps, hides or zero-sizes it; the projected cursor and focus
+// transaction must stay consistent with the offer.
+
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub struct HoverTopState {
+    /// 0 content near top, 1 content centre, 2 ring NW, 3 ring top-middle
+    /// move zone, 4 ring NE, 5 ring W, 6 ring E, 7 outward top band, 8 far.
+    pub zone: u8,
+    pub offer: HoverOffer,
+    pub origin: u32,
+    pub focus: u32,
+    pub cursor: u32,
+    pub effects_safe: bool,
+    pub geometry_valid: bool,
+    pub focus_consistent: bool,
+    pub cursor_consistent: bool,
+}
+
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub enum HoverTopAct {
+    Motion(u8),
+    Focus(u32),
+}
+
+@derive(std.Copy)
+pub struct HoverTopModel {}
+
+pub const HOVER_TOP_ZONES: u8 = 9u8;
+
+fn hover_top_point(zone: u8) -> Point {
+    match zone {
+        0u8 => Point { x: 200, y: 104 }, // content near the top edge
+        1u8 => Point { x: 200, y: 150 }, // content centre
+        2u8 => Point { x: 101, y: 101 }, // visible ring NW corner
+        3u8 => Point { x: 200, y: 101 }, // ring N, top-middle move zone
+        4u8 => Point { x: 305, y: 101 }, // visible ring NE corner
+        5u8 => Point { x: 101, y: 150 }, // visible ring W
+        6u8 => Point { x: 305, y: 150 }, // visible ring E
+        7u8 => Point { x: 200, y: 96 },  // outward top band (desktop side)
+        _ => Point { x: 700, y: 500 },   // far desktop
+    }
+}
+
+/// Backend hit test for the zone: content and visible border ring name the
+/// window; outward band and far desktop are over the root.
+fn hover_top_hovered(zone: u8) -> Option<u32> {
+    if zone <= 6u8 {
+        Option<u32>.Some(HOVER_FIXTURE_WIN)
+    } else {
+        Option<u32>.None
+    }
+}
+
+/// Cursor the top zone projects through the real offer: the top-middle ring
+/// and top-middle outward band are move handles (grabbing), corners resize
+/// diagonally, side rings resize horizontally, content/desktop keep the arrow.
+fn hover_top_expected_cursor(zone: u8) -> u32 {
+    match zone {
+        2u8 => CURSOR_RESIZE_NW,
+        3u8 => CURSOR_GRABBING,
+        4u8 => CURSOR_RESIZE_NE,
+        5u8 => CURSOR_RESIZE_W,
+        6u8 => CURSOR_RESIZE_E,
+        7u8 => CURSOR_GRABBING,
+        _ => CURSOR_LEFT_PTR,
+    }
+}
+
+fn hover_top_bad_effect(one: Effect, hovered: u32, before_geo: Rect) -> bool {
+    match one {
+        .UnmapWin(w) => w == hovered,
+        .KillWin(w) => w == hovered,
+        .CloseGraceful(w) => w == hovered,
+        .Configure { win, rect } => win == hovered
+            && (rect.w <= 0i32 || rect.h <= 0i32 || rect != before_geo),
+        .SetBorder { win, width } => win == hovered && width <= 0i32,
+        _ => false,
+    }
+}
+
+fn hover_top_core(focus: u32) -> CoreState {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 3u32
+    let model = Model.new()
+    let mon = Monitor.new(1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }, tag_template(cfg.tags.clone()))
+    mon.bar_height = 30i32
+    model.monitors.push(mon)
+    model.selected_mon = 1u64
+    let c = Client.new(HOVER_FIXTURE_WIN)
+    c.mode.placement = .Floating
+    c.geo = Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 }
+    c.tags = tag_raw(tag_single(1))
+    let _ = model.add_client(1u64, move c)
+    let c2 = Client.new(HOVER_FIXTURE_OTHER)
+    c2.mode.placement = .Floating
+    c2.geo = Rect { x: 500i32, y: 400i32, w: 100i32, h: 100i32 }
+    c2.tags = tag_raw(tag_single(1))
+    let _ = model.add_client(1u64, move c2)
+    let core = CoreState.new(move model, move cfg)
+    let (_, effects) = focus_commit(mut core.model, 1u64, hover_fixture_origin_option(focus))
+    let _ = effects
+    core
+}
+
+/// Runtime handle_motion's hover branch without backend side effects: update
+/// the offer, then commit the focus transaction the runtime commits. Returns
+/// the new hover state, the emitted effects and the mutated CoreState.
+fn hover_top_walk(
+    mut core: CoreState, h: HoverState, root: Point, hovered: Option<u32>,
+) -> (HoverState, Vec<Effect>) {
+    let update = hover_offer_update(
+        core.clone(), h, root, hovered, HoverTrigger.PointerMotion, false,
+    )
+    let fx: Vec<Effect> = []
+    match update.target {
+        .Some(_) => {
+            match hover_offer_focus_target(core.clone(), update.state.offer) {
+                .Some(win) => {
+                    match Model.monitor_of_client(core.model, win) {
+                        .Some(mon_id) => {
+                            for e in focus_resolve_commit(
+                                mut core, mon_id, Option<u32>.Some(win),
+                            ).view_of() { fx.push(e.clone()) }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {
+            if ffm_allows(core.config.window.ffm, HoverTrigger.PointerMotion) {
+                match hovered {
+                    .Some(win) => {
+                        for e in apply_hover_focus_state(
+                            mut core, Option<u32>.Some(win), Option<Point>.Some(root),
+                            HoverTrigger.PointerMotion, false,
+                        ).view_of() { fx.push(e.clone()) }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    (update.state, fx)
+}
+
+fn hover_top_focus_code(core: CoreState) -> u32 {
+    hover_fixture_origin_code(CoreState.selected_window(core))
+}
+
+/// Focus effects must match the committed transition. Hover motion never
+/// re-focuses an already focused window; explicit focus actions may repeat it.
+fn hover_top_focus_effects_ok(
+    effects: Vec<Effect>, before: u32, after: u32, allow_redundant: bool,
+) -> bool {
+    let saw_focus = false
+    let saw_unfocus = false
+    let bad = false
+    for e in effects.view_of() {
+        match e.clone() {
+            .FocusWin(w) => {
+                if w != after { bad = true }
+                saw_focus = true
+            }
+            .UnfocusWin(w) => {
+                if w != before || before == after { bad = true }
+                saw_unfocus = true
+            }
+            _ => {}
+        }
+    }
+    if bad { return false }
+    if before == after { return !saw_unfocus && (!saw_focus || allow_redundant) }
+    if after == 0u32 { return saw_unfocus && !saw_focus }
+    if before == 0u32 { return saw_focus && !saw_unfocus }
+    saw_focus && saw_unfocus
+}
+
+fn hover_top_fixture_geo(core: CoreState) -> Rect {
+    match managed_client_of(core.model, HOVER_FIXTURE_WIN) {
+        .Some(c) => c.geo,
+        .None => Rect { x: 0, y: 0, w: 0, h: 0 },
+    }
+}
+
+impl verify.Model<HoverTopState, HoverTopAct> for HoverTopModel {
+    fn init(_m: Self, mut out: Vec<HoverTopState>) {
+        out.push(HoverTopState {
+            zone: 0u8,
+            offer: HoverOffer.None,
+            origin: 0u32,
+            focus: HOVER_FIXTURE_WIN,
+            cursor: CURSOR_LEFT_PTR,
+            effects_safe: true,
+            geometry_valid: true,
+            focus_consistent: true,
+            cursor_consistent: true,
+        })
+    }
+
+    fn actions(_m: Self, _s: HoverTopState, mut out: Vec<HoverTopAct>) {
+        let z: u8 = 0u8
+        while z < HOVER_TOP_ZONES {
+            out.push(HoverTopAct.Motion(z))
+            z += 1u8
+        }
+        out.push(HoverTopAct.Focus(0u32))
+        out.push(HoverTopAct.Focus(HOVER_FIXTURE_WIN))
+        out.push(HoverTopAct.Focus(HOVER_FIXTURE_OTHER))
+    }
+
+    fn step(_m: Self, s: HoverTopState, a: HoverTopAct) -> Option<HoverTopState> {
+        let core = hover_top_core(s.focus)
+        let before_geo = hover_top_fixture_geo(core.clone())
+        let h = HoverState { offer: s.offer, origin: hover_fixture_origin_option(s.origin) }
+        let next = s
+        match a {
+            .Motion(zone) => {
+                let point = hover_top_point(zone)
+                let hovered = hover_top_hovered(zone)
+                let (walked, effects) = hover_top_walk(mut core, h, point, hovered)
+                let after_geo = hover_top_fixture_geo(core.clone())
+                let after_focus = hover_top_focus_code(core.clone())
+                let expected_focus = if zone == 8u8 { s.focus } else { HOVER_FIXTURE_WIN }
+                next.zone = zone
+                next.offer = walked.offer
+                next.origin = hover_fixture_origin_code(walked.origin)
+                next.focus = after_focus
+                next.cursor = HoverOffer.projected_cursor(walked.offer)
+                let safe = true
+                for e in effects.view_of() {
+                    if hover_top_bad_effect(e.clone(), HOVER_FIXTURE_WIN, before_geo) {
+                        safe = false
+                    }
+                }
+                next.effects_safe = safe
+                next.geometry_valid = after_geo == before_geo
+                    && after_geo.w > 0i32 && after_geo.h > 0i32
+                next.focus_consistent = after_focus == expected_focus
+                    && hover_top_focus_effects_ok(
+                        effects.clone(), s.focus, after_focus, false,
+                    )
+                next.cursor_consistent =
+                    next.cursor == hover_top_expected_cursor(zone)
+                Option<HoverTopState>.Some(next)
+            }
+            .Focus(w) => {
+                let (_, effects) = focus_commit(
+                    mut core.model, 1u64, hover_fixture_origin_option(w),
+                )
+                let after_geo = hover_top_fixture_geo(core.clone())
+                let after_focus = hover_top_focus_code(core)
+                next.focus = after_focus
+                let safe = true
+                for e in effects.view_of() {
+                    if hover_top_bad_effect(e.clone(), HOVER_FIXTURE_WIN, before_geo) {
+                        safe = false
+                    }
+                }
+                next.effects_safe = safe
+                next.geometry_valid = after_geo == before_geo
+                    && after_geo.w > 0i32 && after_geo.h > 0i32
+                next.focus_consistent = after_focus == w
+                    && hover_top_focus_effects_ok(
+                        effects.clone(), s.focus, after_focus, true,
+                    )
+                next.cursor_consistent = s.cursor == hover_top_expected_cursor(s.zone)
+                    && s.cursor == HoverOffer.projected_cursor(s.offer)
+                Option<HoverTopState>.Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: HoverTopState, mut broken: Vec<verify.FailureId>) {
+        if !s.effects_safe {
+            broken.push(verify.FailureId.invariant("hover-effects", verify.FailureKind.Custom("no-unmap-hide-zero")))
+        }
+        if !s.geometry_valid {
+            broken.push(verify.FailureId.invariant("geometry", verify.FailureKind.Custom("valid-unchanged")))
+        }
+        if !s.focus_consistent {
+            broken.push(verify.FailureId.invariant("focus", verify.FailureKind.Custom("transaction-consistent")))
+        }
+        if !s.cursor_consistent || s.cursor != HoverOffer.projected_cursor(s.offer) {
+            broken.push(verify.FailureId.invariant("cursor", verify.FailureKind.Custom("projection-consistent")))
+        }
+        if s.zone == 0u8 && HoverOffer.is_active(s.offer) {
+            broken.push(verify.FailureId.invariant("offer", verify.FailureKind.Custom("content-no-offer")))
+        }
+    }
+}
+
+impl verify.Named<HoverTopAct> for HoverTopModel {
+    fn action_name(_m: Self, a: HoverTopAct) -> str {
+        match a {
+            HoverTopAct.Motion(z) => "motion(${z})",
+            HoverTopAct.Focus(w) => "focus(${w})",
+        }
+    }
+}
+
+test "hover top transition model: effects geometry focus and cursor stay safe" {
+    let sp = verify.spec<HoverTopModel, HoverTopState, HoverTopAct>(HoverTopModel {})
+    let space = sp.explore(.{ name: "hover_top" })
+    assert space.is_exhausted()
+    assert space.states_len() >= 10u64
+    let saw_grabbing = false
+    let saw_ring = false
+    let saw_content_focus = false
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.zone == 3u8 && s.cursor == CURSOR_GRABBING { saw_grabbing = true }
+        if s.zone == 3u8 && HoverOffer.is_active(s.offer) { saw_ring = true }
+        if s.zone == 0u8 && s.focus == HOVER_FIXTURE_WIN && !HoverOffer.is_active(s.offer) {
+            saw_content_focus = true
+        }
+        i += 1u64
+    }
+    assert saw_grabbing
+    assert saw_ring
+    assert saw_content_focus
+}
+
+test "runtime hover across floating top zones keeps geometry cursor and focus safe" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let state = hover_top_core(0u32)
+        let rt = Runtime.new(move state, StatusSource.new(), IpcServer.empty())
+        let base_geo = match managed_client_of(rt.state.model, HOVER_FIXTURE_WIN) {
+            .Some(c) => c.geo,
+            .None => Rect { x: 0, y: 0, w: 0, h: 0 },
+        }
+        assert base_geo.w > 0i32 && base_geo.h > 0i32
+        let zone: u8 = 0u8
+        while zone < HOVER_TOP_ZONES {
+            let p = hover_top_point(zone)
+            let effects = handle_event(mut rt, .Motion { x: p.x, y: p.y })
+            for e in effects.view_of() {
+                match e.clone() {
+                    .UnmapWin(w) => assert w != HOVER_FIXTURE_WIN,
+                    .KillWin(w) => assert w != HOVER_FIXTURE_WIN,
+                    .CloseGraceful(w) => assert w != HOVER_FIXTURE_WIN,
+                    .Configure { win, rect } => if win == HOVER_FIXTURE_WIN {
+                        assert rect.w > 0i32 && rect.h > 0i32 && rect == base_geo
+                    },
+                    _ => {}
+                }
+            }
+            match managed_client_of(rt.state.model, HOVER_FIXTURE_WIN) {
+                .Some(c) => assert c.geo == base_geo && c.geo.w > 0i32 && c.geo.h > 0i32,
+                .None => assert false,
+            }
+            let want_cursor = hover_top_expected_cursor(zone)
+            assert rt.last_cursor == want_cursor
+            assert HoverOffer.projected_cursor(rt.hover_offer) == want_cursor
+            if zone == 3u8 {
+                match HoverOffer.target(rt.hover_offer) {
+                    .Some((win, edges)) => {
+                        assert win == HOVER_FIXTURE_WIN
+                        assert edges == ResizeEdges { left: false, right: false, top: true, bottom: false }
+                    }
+                    .None => assert false,
+                }
+            }
+            assert rt.state.selected_window() == Option<u32>.Some(HOVER_FIXTURE_WIN)
+            zone += 1u8
+        }
+        // Leaving to the far desktop clears the offer/origin and keeps the
+        // hovered window's geometry and selection intact.
+        let far = hover_top_point(8u8)
+        let _ = handle_event(mut rt, .Motion { x: far.x, y: far.y })
+        assert rt.hover_offer == HoverOffer.None
+        assert rt.resize_hover_origin.is_none()
+        assert rt.last_cursor == CURSOR_LEFT_PTR
+        assert rt.state.selected_window() == Option<u32>.Some(HOVER_FIXTURE_WIN)
+        match managed_client_of(rt.state.model, HOVER_FIXTURE_WIN) {
+            .Some(c) => assert c.geo == base_geo,
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}

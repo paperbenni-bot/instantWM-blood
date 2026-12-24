@@ -559,12 +559,15 @@ static void xwl_select_window_events(WmwlHost *h, xcb_window_t xid) {
     xcb_change_window_attributes(h->xwl.conn, xid, XCB_CW_EVENT_MASK, &mask);
 }
 
-/* Position the X window's surface in the compositor scene. */
+/* Position the X window's surface in the compositor scene. `w->x/w->y` are
+ * the modelled outer origin; the content surface is inset by the WM-drawn
+ * border ring so the ring occupies the outer rect like every other surface. */
 static void xwl_surface_place(WmwlHost *h, XwlWindow *w) {
     WmwlSurface *s = w->surface;
     if (s == NULL) return;
-    s->sx = w->x;
-    s->sy = w->y;
+    int32_t border = s->border_w > 0 ? s->border_w : 0;
+    s->sx = w->x + border;
+    s->sy = w->y + border;
     if (w->w > 0) s->sw = w->w;
     if (w->h > 0) s->sh = w->h;
     mark_dirty(h);
@@ -1804,7 +1807,8 @@ int32_t xwl_set_border_win(WmwlHost *h, XwlWindow *w, int32_t width, uint32_t ar
     if (w->surface != NULL) {
         w->surface->border_w = width;
         w->surface->border_argb = argb;
-        mark_dirty(h);
+        /* Border width changes shift the content inset. */
+        xwl_surface_place(h, w);
     }
     return w->surface != NULL ? 1 : 0;
 }
