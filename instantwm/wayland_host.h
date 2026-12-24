@@ -1327,6 +1327,10 @@ int32_t wmwl_test_positioner_solve(int32_t width, int32_t height, int32_t ax, in
 uint16_t x11_mods_of(struct xkb_state *st);
 void keymap_set(WmwlHost *h, struct xkb_keymap *km);
 void xkb_init_default(WmwlHost *h);
+/* Level-0 (unshifted) keysym for WM binding chords; see wayland_input.c. */
+struct xkb_state;
+struct xkb_keymap;
+xkb_keysym_t xkb_raw_keysym(WmwlHost *h, uint32_t keycode);
 void send_keymap_to(WmwlHost *h, struct wl_resource *kbd);
 void surface_focus_leave(WmwlHost *h, WmwlSurface *s);
 void keyboard_focus_update(WmwlHost *h);
@@ -1579,6 +1583,9 @@ int32_t wmwl_test_xdg_foreign(uint64_t handle);
 int32_t wmwl_test_data_control(uint64_t handle);
 int32_t wmwl_test_foreign_toplevel(uint64_t handle);
 int32_t wmwl_test_fifo(uint64_t handle);
+int32_t wmwl_test_orphan_buffer(uint64_t handle);
+int32_t wmwl_test_csd_subsurface(uint64_t handle);
+int32_t wmwl_test_raw_keysym(uint64_t handle);
 int32_t wmwl_test_output_management(uint64_t handle);
 int32_t wmwl_test_output_power(uint64_t handle);
 

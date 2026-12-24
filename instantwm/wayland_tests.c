@@ -213,6 +213,7 @@ typedef struct TClient {
     struct wl_display *display;
     struct wl_registry *registry;
     struct wl_compositor *compositor;
+    struct wl_subcompositor *subcompositor;
     struct wl_shm *shm;
     struct wl_seat *seat;
     struct wl_pointer *pointer;
@@ -316,6 +317,8 @@ static void tc_registry_global(void *data, struct wl_registry *reg, uint32_t nam
     }
     if (strcmp(iface, wl_compositor_interface.name) == 0) {
         tc->compositor = wl_registry_bind(reg, name, &wl_compositor_interface, version < 4 ? version : 4);
+    } else if (strcmp(iface, wl_subcompositor_interface.name) == 0) {
+        tc->subcompositor = wl_registry_bind(reg, name, &wl_subcompositor_interface, 1);
     } else if (strcmp(iface, wl_shm_interface.name) == 0) {
         tc->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
     } else if (strcmp(iface, wl_seat_interface.name) == 0) {
@@ -3185,6 +3188,28 @@ static uint8_t test_pixel_red(WmwlHost *h, int32_t x, int32_t y) {
     return r;
 }
 
+static uint8_t test_pixel_green(WmwlHost *h, int32_t x, int32_t y) {
+    size_t len = (size_t)h->width * 4u * (size_t)h->height;
+    uint8_t *px = malloc(len);
+    uint8_t g = 0;
+    if (px != NULL && wmwl_capture_rgba(host_handle(), 0, 0, h->width, h->height, px, len)) {
+        g = px[((size_t)y * (size_t)h->width + (size_t)x) * 4u + 1u];
+    }
+    free(px);
+    return g;
+}
+
+static uint8_t test_pixel_blue(WmwlHost *h, int32_t x, int32_t y) {
+    size_t len = (size_t)h->width * 4u * (size_t)h->height;
+    uint8_t *px = malloc(len);
+    uint8_t b = 0;
+    if (px != NULL && wmwl_capture_rgba(host_handle(), 0, 0, h->width, h->height, px, len)) {
+        b = px[((size_t)y * (size_t)h->width + (size_t)x) * 4u + 2u];
+    }
+    free(px);
+    return b;
+}
+
 int32_t wmwl_test_fifo(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
@@ -3395,6 +3420,201 @@ out:
     if (timer != NULL) wp_commit_timer_v1_destroy(timer);
     if (fm != NULL) wp_fifo_manager_v1_destroy(fm);
     if (ctm != NULL) wp_commit_timing_manager_v1_destroy(ctm);
+    tc_map_win_destroy(&mw);
+    tc_close(c);
+    return rc;
+}
+
+/* A client may destroy its wl_buffer while it is still the surface's current
+ * content (XWayland does this on focus changes, which blanked the window's
+ * pixels while the WM border stayed). The compositor must keep composing the
+ * cached pixels until a replacement buffer is attached, and free the orphan
+ * afterwards without touching freed memory. */
+int32_t wmwl_test_orphan_buffer(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    int stage = 0;
+    TMapWin mw;
+    memset(&mw, 0, sizeof mw);
+    uint8_t *adata = NULL, *bdata = NULL, *cdata = NULL, *ddata = NULL;
+    struct wl_buffer *a = NULL, *b = NULL, *cc = NULL, *d = NULL;
+    if (!tc_map_toplevel(c, 0, 0, 64, 64, &mw)) goto out;
+    a = tc_shm_buffer(c, 64, 64, &adata);
+    b = tc_shm_buffer(c, 64, 64, &bdata);
+    cc = tc_shm_buffer(c, 64, 64, &cdata);
+    if (a == NULL || b == NULL || cc == NULL) goto out;
+    /* memory is BGRA (the shader swaps r/b): red, green, blue */
+    for (size_t i = 0; i < 64u * 64u; i++) {
+        adata[i * 4 + 0] = 0; adata[i * 4 + 1] = 0; adata[i * 4 + 2] = 255; adata[i * 4 + 3] = 255;
+        bdata[i * 4 + 0] = 0; bdata[i * 4 + 1] = 255; bdata[i * 4 + 2] = 0; bdata[i * 4 + 3] = 255;
+        cdata[i * 4 + 0] = 255; cdata[i * 4 + 1] = 0; cdata[i * 4 + 2] = 0; cdata[i * 4 + 3] = 255;
+    }
+    /* Present red, let the compositor release it, then destroy the resource
+     * while it is still the current content (what XWayland does). */
+    wl_surface_attach(mw.surf, a, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 6);
+    stage = 1;
+    if (test_pixel_red(h, 10, 10) < 200) goto out;
+    wl_buffer_destroy(a);
+    a = NULL;
+    tc_pump(c, 4);
+    wmwl_flush(handle);
+    tc_pump(c, 4);
+    stage = 2;
+    if (test_pixel_red(h, 10, 10) < 200) goto out;  /* orphan still composed */
+    /* Replacement attach drops and frees the orphan; green must appear. */
+    wl_surface_attach(mw.surf, b, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 6);
+    stage = 3;
+    if (test_pixel_red(h, 10, 10) > 60) goto out;
+    if (test_pixel_green(h, 10, 10) < 200) goto out;
+    /* Destroy before the first present of a buffer (still busy): the pixels
+     * must survive too. */
+    wl_surface_attach(mw.surf, cc, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
+    wl_buffer_destroy(cc);
+    cc = NULL;
+    tc_pump(c, 6);
+    wmwl_flush(handle);
+    tc_pump(c, 4);
+    stage = 4;
+    if (test_pixel_blue(h, 10, 10) < 200) goto out;
+    if (test_pixel_green(h, 10, 10) > 60) goto out;
+    /* Attach blue again and replace to prove nothing was freed twice. */
+    d = tc_shm_buffer(c, 64, 64, &ddata);
+    if (d == NULL) goto out;
+    for (size_t i = 0; i < 64u * 64u; i++) {
+        ddata[i * 4 + 0] = 255; ddata[i * 4 + 1] = 0; ddata[i * 4 + 2] = 0; ddata[i * 4 + 3] = 255;
+    }
+    wl_surface_attach(mw.surf, d, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 64, 64);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 6);
+    wmwl_flush(handle);
+    tc_pump(c, 4);
+    stage = 5;
+    if (test_pixel_blue(h, 10, 10) < 200) goto out;
+    if (test_pixel_green(h, 10, 10) > 60) goto out;
+    rc = 1;
+out:
+    if (rc != 1) fprintf(stderr, "instantwm[test]: orphan buffer failed at stage %d\n", stage);
+    if (a != NULL) wl_buffer_destroy(a);
+    if (b != NULL) wl_buffer_destroy(b);
+    if (cc != NULL) wl_buffer_destroy(cc);
+    if (d != NULL) wl_buffer_destroy(d);
+    if (adata != NULL) munmap(adata, 64u * 64u * 4u);
+    if (bdata != NULL) munmap(bdata, 64u * 64u * 4u);
+    if (cdata != NULL) munmap(cdata, 64u * 64u * 4u);
+    if (ddata != NULL) munmap(ddata, 64u * 64u * 4u);
+    tc_map_win_destroy(&mw);
+    tc_close(c);
+    return rc;
+}
+
+/* WM binding chords use the level-0 keysym plus the modifier mask: holding
+ * Shift over '2' must still yield keysym 2 (MOD_SHIFT=1) so Super+Shift+2
+ * reaches SetClientTag instead of leaking '@' to the focused client. */
+int32_t wmwl_test_raw_keysym(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->xkb_state == NULL || h->xkb_keymap == NULL) return 0;
+    xkb_keycode_t shift_kc = 50; /* evdev 42 (KEY_LEFTSHIFT) + 8 */
+    xkb_keycode_t two_kc = 11;   /* evdev 3 (KEY_2) + 8 */
+    xkb_state_update_key(h->xkb_state, shift_kc, XKB_KEY_DOWN);
+    xkb_state_update_key(h->xkb_state, two_kc, XKB_KEY_DOWN);
+    xkb_keysym_t raw = xkb_raw_keysym(h, two_kc);
+    xkb_keysym_t modified = xkb_state_key_get_one_sym(h->xkb_state, two_kc);
+    xkb_state_update_key(h->xkb_state, two_kc, XKB_KEY_UP);
+    xkb_state_update_key(h->xkb_state, shift_kc, XKB_KEY_UP);
+    if (modified != 0x40u) return 0; /* '@': Shift really is active */
+    return raw == 0x32u ? 1 : 0;     /* '2': unshifted binding keysym */
+}
+
+/* CSD subsurfaces with negative offsets (foot's titlebar at y=-26 above its
+ * content surface): the whole surface tree must be placed relative to the
+ * window's geometry rect (the WM slot) and clipped to it. Before the fix the
+ * titlebar was drawn 26 px too high (outside/above its own tile, leaving an
+ * empty 26 px strip inside the tile) and nested subsurface buttons vanished. */
+int32_t wmwl_test_csd_subsurface(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    int stage = 0;
+    TMapWin mw;
+    memset(&mw, 0, sizeof mw);
+    struct wl_surface *bar_surf = NULL;
+    struct wl_subsurface *bar_sub = NULL;
+    struct wl_surface *btn_surf = NULL;
+    struct wl_subsurface *btn_sub = NULL;
+    uint8_t *gdata = NULL, *rdata = NULL, *bdata = NULL;
+    struct wl_buffer *g = NULL, *r = NULL, *b = NULL;
+    if (c->compositor == NULL || c->subcompositor == NULL) goto out;
+    if (!tc_map_toplevel(c, 20, 30, 120, 100, &mw)) goto out;
+    g = tc_shm_buffer(c, 120, 80, &gdata);
+    r = tc_shm_buffer(c, 120, 20, &rdata);
+    b = tc_shm_buffer(c, 10, 10, &bdata);
+    if (g == NULL || r == NULL || b == NULL) goto out;
+    for (size_t i = 0; i < 120u * 80u; i++) {
+        gdata[i * 4 + 0] = 0; gdata[i * 4 + 1] = 255; gdata[i * 4 + 2] = 0; gdata[i * 4 + 3] = 255;
+    }
+    for (size_t i = 0; i < 120u * 20u; i++) {
+        rdata[i * 4 + 0] = 0; rdata[i * 4 + 1] = 0; rdata[i * 4 + 2] = 255; rdata[i * 4 + 3] = 255;
+    }
+    for (size_t i = 0; i < 10u * 10u; i++) {
+        bdata[i * 4 + 0] = 255; bdata[i * 4 + 1] = 0; bdata[i * 4 + 2] = 0; bdata[i * 4 + 3] = 255;
+    }
+    bar_surf = wl_compositor_create_surface(c->compositor);
+    bar_sub = wl_subcompositor_get_subsurface(c->subcompositor, bar_surf, mw.surf);
+    btn_surf = wl_compositor_create_surface(c->compositor);
+    btn_sub = wl_subcompositor_get_subsurface(c->subcompositor, btn_surf, bar_surf);
+    wl_subsurface_set_position(bar_sub, 0, -20);
+    wl_subsurface_set_position(btn_sub, 5, 5);
+    wl_surface_attach(btn_surf, b, 0, 0);
+    wl_surface_damage(btn_surf, 0, 0, 10, 10);
+    wl_surface_commit(btn_surf);
+    wl_surface_attach(bar_surf, r, 0, 0);
+    wl_surface_damage(bar_surf, 0, 0, 120, 20);
+    wl_surface_commit(bar_surf);
+    xdg_surface_set_window_geometry(mw.xs, 0, -20, 120, 100);
+    wl_surface_attach(mw.surf, g, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 120, 80);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 6);
+    wmwl_flush(handle);
+    tc_pump(c, 4);
+    stage = 1;
+    /* Titlebar fills the top 20 px of the slot (30..49), not above it. */
+    if (test_pixel_red(h, 60, 35) < 200) goto out;
+    if (test_pixel_green(h, 60, 35) > 60) goto out;
+    /* Nested button subsurface sits inside the titlebar. */
+    if (test_pixel_blue(h, 28, 40) < 200) goto out;
+    /* Main content starts below the titlebar. */
+    if (test_pixel_green(h, 60, 80) < 200) goto out;
+    if (test_pixel_red(h, 60, 80) > 60) goto out;
+    /* Nothing leaks above the slot's top edge (y=29 is outside 30..129). */
+    if (test_pixel_red(h, 60, 25) > 60) goto out;
+    rc = 1;
+out:
+    if (rc != 1) fprintf(stderr, "instantwm[test]: csd subsurface failed at stage %d\n", stage);
+    if (btn_sub != NULL) wl_subsurface_destroy(btn_sub);
+    if (bar_sub != NULL) wl_subsurface_destroy(bar_sub);
+    if (btn_surf != NULL) wl_surface_destroy(btn_surf);
+    if (bar_surf != NULL) wl_surface_destroy(bar_surf);
+    if (b != NULL) wl_buffer_destroy(b);
+    if (r != NULL) wl_buffer_destroy(r);
+    if (g != NULL) wl_buffer_destroy(g);
+    if (bdata != NULL) munmap(bdata, 10u * 10u * 4u);
+    if (rdata != NULL) munmap(rdata, 120u * 20u * 4u);
+    if (gdata != NULL) munmap(gdata, 120u * 80u * 4u);
     tc_map_win_destroy(&mw);
     tc_close(c);
     return rc;

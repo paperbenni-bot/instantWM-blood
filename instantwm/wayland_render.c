@@ -48,7 +48,13 @@ static void buffer_maybe_free(WmwlBuffer *b) {
  * release and the next commit - very visible with single-buffered clients
  * (GTK4/ghostty reuses one wl_buffer for every frame). */
 void buffer_send_release(WmwlBuffer *b) {
-    if (b == NULL || !b->busy) return;
+    if (b == NULL) return;
+    if (!b->busy) {
+        /* A client-destroyed (orphan) buffer stays alive while a surface
+         * still shows it, and is freed once the surface drops it. */
+        buffer_maybe_free(b);
+        return;
+    }
     b->busy = 0;
     NESTED_DEBUG("buffer release buf=%p resource=%p\n", (void *)b, (void *)b->resource);
     if (b->resource != NULL) wl_buffer_send_release(b->resource);
@@ -550,7 +556,11 @@ int buffer_draw_mode(WmwlBuffer *b) {
     return b->kind == WM_BUF_DMABUF ? WM_DRAW_RGBA : WM_DRAW_SWAP;
 }
 
-static void draw_surface_quad(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y) {
+/// Draw one surface buffer with its local origin at `(ox, oy)` in output
+/// coordinates, clipped to `(clip_x, clip_y, clip_w, clip_h)` when `has_clip`.
+static void draw_surface_quad_at(WmwlHost *h, WmwlSurface *s, int32_t ox, int32_t oy,
+                                 int32_t clip_x, int32_t clip_y, int32_t clip_w, int32_t clip_h,
+                                 int has_clip) {
     if (s->buffer == NULL) return;
     GLuint tex = buffer_texture(s->buffer);
     if (tex == 0) return;
@@ -571,28 +581,38 @@ static void draw_surface_quad(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y)
         v1 = (float)((s->vp_src_y + s->vp_src_h) * (double)scale / (double)s->bh);
     }
     float alpha = (float)s->alpha_modifier / 65536.0f;
-    int32_t dx = x, dy = y;
-    int32_t scx = x, scy = y, cw, ch;
-    if (s->role == WM_ROLE_SUBSURFACE) {
-        /* Subsurfaces have no WM-assigned rectangle: sw/sh are still the 1x1
-         * defaults from compositor_create_surface. Clip to their own buffer
-         * (foot's CSD titlebar is 1290x5 at y=-26). */
-        cw = w;
-        ch = ht;
-    } else {
-        /* Window geometry offsets the buffer so the window's top-left lands
-         * on the WM rect (foot's geometry starts 26 px above its content). */
-        dx -= surface_geo_x(s);
-        dy -= surface_geo_y(s);
-        /* Clip to the WM-assigned rectangle so uncooperative clients cannot
-         * draw outside their tile. */
-        cw = s->sw > 0 ? s->sw : w;
-        ch = s->sh > 0 ? s->sh : ht;
-        scx = s->sx;
-        scy = s->sy;
-    }
-    draw_quad_uv(h, (float)dx, (float)dy, (float)w, (float)ht, tex, mode,
+    int32_t scx = clip_x, scy = clip_y, cw = clip_w, ch = clip_h;
+    if (!has_clip) { scx = ox; scy = oy; cw = w; ch = ht; }
+    draw_quad_uv(h, (float)ox, (float)oy, (float)w, (float)ht, tex, mode,
                  1.0f, 1.0f, 1.0f, alpha, u0, v0, u1, v1, 1, scx, scy, cw, ch);
+}
+
+/// Draw a standalone surface whose WM rect starts at `(x, y)`:
+/// window geometry offsets the buffer origin so the client's window geometry
+/// top-left lands on the WM rect, and the WM rect clips its content.
+static void draw_surface_quad(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y) {
+    int32_t cw = s->sw > 0 ? s->sw : s->bw / surface_scale(s);
+    int32_t ch = s->sh > 0 ? s->sh : s->bh / surface_scale(s);
+    draw_surface_quad_at(h, s, x - surface_geo_x(s), y - surface_geo_y(s),
+                         x, y, cw, ch, 1);
+}
+
+/// Draw subsurface descendants (arbitrary depth) relative to their parent's
+/// composited surface origin. Foot's CSD titlebar is a child at (0, -26) with
+/// nested button subsurfaces; it must follow the parent's geometry offset
+/// (the parent window geometry starts 26 px above the content surface) and
+/// stay clipped to the root WM rect, otherwise the titlebar is drawn 26 px
+/// too high over the neighbouring tile and the top of its own tile is empty.
+static void draw_surface_children(WmwlHost *h, WmwlSurface *parent,
+                                  int32_t parent_ox, int32_t parent_oy,
+                                  int32_t clip_x, int32_t clip_y, int32_t clip_w, int32_t clip_h) {
+    WmwlSurface *child;
+    wl_list_for_each(child, &parent->subsurfaces, link_sub) {
+        int32_t cox = parent_ox + child->sub_x;
+        int32_t coy = parent_oy + child->sub_y;
+        draw_surface_quad_at(h, child, cox, coy, clip_x, clip_y, clip_w, clip_h, 1);
+        draw_surface_children(h, child, cox, coy, clip_x, clip_y, clip_w, clip_h);
+    }
 }
 
 void draw_surface_tree(WmwlHost *h, WmwlSurface *s) {
@@ -621,11 +641,12 @@ void draw_surface_tree(WmwlHost *h, WmwlSurface *s) {
                 }
             }
         }
-        draw_surface_quad(h, s, s->sx, s->sy);
-        WmwlSurface *child;
-        wl_list_for_each(child, &s->subsurfaces, link_sub) {
-            draw_surface_quad(h, child, s->sx + child->sub_x, s->sy + child->sub_y);
-        }
+        int32_t ox = s->sx - surface_geo_x(s);
+        int32_t oy = s->sy - surface_geo_y(s);
+        int32_t cw = s->sw > 0 ? s->sw : s->bw / surface_scale(s);
+        int32_t ch = s->sh > 0 ? s->sh : s->bh / surface_scale(s);
+        draw_surface_quad_at(h, s, ox, oy, s->sx, s->sy, cw, ch, 1);
+        draw_surface_children(h, s, ox, oy, s->sx, s->sy, cw, ch);
     }
 }
 

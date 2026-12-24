@@ -1,0 +1,228 @@
+namespace instantwm
+
+// Tiling geometry invariants: the slot a client is given, the minimums the
+// tree solves, and the size hints applied to the content must agree. A tile
+// never grows past its slot and never overlaps its neighbour; client minimum
+// hints allocate space through the constrained solve when the tree fits and
+// are ignored for that pass when it cannot (Rust soft_constrained_bounds +
+// MoveResizeOptions::with_size_hints parity).
+
+fn arrange_fixture_state() -> CoreState {
+    fx_state_default_cfg(3u32, Rect { x: 0, y: 0, w: 1600, h: 900 })
+}
+
+fn arrange_fixture_client(mut s: CoreState, win: u32, min_w: i32, min_h: i32) {
+    let c = Client.new(win)
+    c.tags = tag_raw(tag_single(1))
+    if min_w > 0 || min_h > 0 {
+        c.size_hints_valid = true
+        c.size_hints.min_width = min_w
+        c.size_hints.min_height = min_h
+    }
+    let _ = Model.add_client(mut s.model, 1u64, move c)
+}
+
+fn arrange_fixture_tree(mut s: CoreState, wins: Vec<u32>, preset: Preset, presentation: PresentationMode) {
+    let pt = PerTagState.new()
+    pt.tree = pt.tree.apply_preset(preset, wins, 1u32)
+    pt.presentation = presentation
+    s.model.monitors[0].per_tag.insert(tag_raw(tag_single(1)), pt)
+}
+
+fn arrange_fixture_rect(moves: Vec<LayoutOutput>, win: u32) -> Rect {
+    for mv in moves.view_of() {
+        if mv.win == win { return mv.rect.clone() }
+    }
+    Rect { x: -1, y: -1, w: 0, h: 0 }
+}
+
+fn arrange_fixture_outer(r: Rect, border: i32) -> Rect {
+    Rect { x: r.x, y: r.y, w: r.w + 2 * border, h: r.h + 2 * border }
+}
+
+fn arrange_fixture_overlap(a: Rect, b: Rect) -> bool {
+    let ox = if Rect.right(a) < Rect.right(b) { Rect.right(a) } else { Rect.right(b) }
+        - if a.x > b.x { a.x } else { b.x }
+    let oy = if Rect.bottom(a) < Rect.bottom(b) { Rect.bottom(a) } else { Rect.bottom(b) }
+        - if a.y > b.y { a.y } else { b.y }
+    ox > 0 && oy > 0
+}
+
+test "tiled minimum hints allocate constrained slots without overlap" {
+    let s = arrange_fixture_state()
+    arrange_fixture_client(mut s, 10u32, 850, 100)
+    arrange_fixture_client(mut s, 11u32, 0, 0)
+    arrange_fixture_client(mut s, 12u32, 0, 0)
+    arrange_fixture_client(mut s, 13u32, 0, 0)
+    arrange_fixture_tree(mut s, [10u32, 11u32, 12u32, 13u32], .Grid, .Tiled)
+    let plan = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3, true)
+    assert plan.moves.len() == 4
+    let r10 = arrange_fixture_rect(plan.moves.clone(), 10u32)
+    let r11 = arrange_fixture_rect(plan.moves.clone(), 11u32)
+    let r12 = arrange_fixture_rect(plan.moves.clone(), 12u32)
+    let r13 = arrange_fixture_rect(plan.moves.clone(), 13u32)
+    // Grid columns: [10, 11] left, [12, 13] right. The 850 px minimum plus
+    // two 3 px borders claims an 856 px column; the neighbour starts at 856
+    // instead of overlapping at 800.
+    assert r10.x == 0 && r10.w == 850
+    assert r11.x == 0 && r11.w == 850
+    assert r12.x == 856 && r12.w == 738
+    assert r13.x == 856 && r13.w == 738
+    let o10 = arrange_fixture_outer(r10, 3)
+    let o11 = arrange_fixture_outer(r11, 3)
+    let o12 = arrange_fixture_outer(r12, 3)
+    let o13 = arrange_fixture_outer(r13, 3)
+    assert !arrange_fixture_overlap(o10.clone(), o12.clone())
+    assert !arrange_fixture_overlap(o11.clone(), o13.clone())
+    assert !arrange_fixture_overlap(o10.clone(), o11.clone())
+    assert Rect.right(o10) == 856
+    assert Rect.right(o12) == 1600
+    assert Rect.bottom(o10) <= 900 && Rect.bottom(o11) == 900
+}
+
+test "impossible tiled minimum hints are ignored and keep slot sizes" {
+    let s = arrange_fixture_state()
+    arrange_fixture_client(mut s, 10u32, 1590, 100)
+    arrange_fixture_client(mut s, 11u32, 0, 0)
+    arrange_fixture_tree(mut s, [10u32, 11u32], .MasterStack, .Tiled)
+    let plan = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3, true)
+    assert plan.moves.len() == 2
+    let r10 = arrange_fixture_rect(plan.moves.clone(), 10u32)
+    let r11 = arrange_fixture_rect(plan.moves.clone(), 11u32)
+    // The 1590 px minimum (+ 6 px border) plus the neighbour's 39 px bar
+    // floor exceeds the 1600 px work area: hints are ignored this pass so
+    // both tiles keep their exact 800 px slot (794 content).
+    assert r10.x == 0 && r10.w == 794
+    assert r11.x == 800 && r11.w == 794
+    assert !arrange_fixture_overlap(arrange_fixture_outer(r10, 3), arrange_fixture_outer(r11, 3))
+}
+
+test "resize_hints off ignores client minimums and packs slots" {
+    let s = arrange_fixture_state()
+    arrange_fixture_client(mut s, 10u32, 850, 100)
+    arrange_fixture_client(mut s, 11u32, 0, 0)
+    arrange_fixture_client(mut s, 12u32, 0, 0)
+    arrange_fixture_client(mut s, 13u32, 0, 0)
+    arrange_fixture_tree(mut s, [10u32, 11u32, 12u32, 13u32], .Grid, .Tiled)
+    let plan = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3, false)
+    let r10 = arrange_fixture_rect(plan.moves.clone(), 10u32)
+    let r12 = arrange_fixture_rect(plan.moves.clone(), 12u32)
+    assert r10.x == 0 && r10.w == 794
+    assert r12.x == 800 && r12.w == 794
+}
+
+test "maximized presentation ignores client size hints" {
+    let s = arrange_fixture_state()
+    arrange_fixture_client(mut s, 10u32, 1700, 1700)
+    arrange_fixture_client(mut s, 11u32, 0, 0)
+    arrange_fixture_tree(mut s, [10u32, 11u32], .MasterStack, .Maximized)
+    let plan = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3, true)
+    let r10 = arrange_fixture_rect(plan.moves.clone(), 10u32)
+    // Maximized is borderless and fills the work area exactly; client
+    // minimums never grow it beyond the monitor.
+    assert r10 == Rect { x: 0, y: 33, w: 1600, h: 867 }
+}
+
+test "z order projection raises the focused maximized tile and honors layers" {
+    let s = arrange_fixture_state()
+    arrange_fixture_client(mut s, 10u32, 0, 0)
+    arrange_fixture_client(mut s, 11u32, 0, 0)
+    arrange_fixture_client(mut s, 12u32, 0, 0)
+    arrange_fixture_tree(mut s, [10u32, 11u32, 12u32], .MasterStack, .Maximized)
+    s.model.monitors[0].z_order = [10u32, 11u32, 12u32]
+    s.model.monitors[0].selected = Option<u32>.Some(10u32)
+    // Maximized: every tile overlaps the work area, so the selected window
+    // must be last (drawn on top) without mutating persistent z-order.
+    let z = z_order_projection(s.model.clone(), 1u64)
+    assert z == [11u32, 12u32, 10u32]
+    assert s.model.monitors[0].z_order == [10u32, 11u32, 12u32]
+    // Normal tiled presentation keeps the persistent z-order.
+    arrange_fixture_tree(mut s, [10u32, 11u32, 12u32], .MasterStack, .Tiled)
+    assert z_order_projection(s.model.clone(), 1u64) == [10u32, 11u32, 12u32]
+}
+
+test "z order projection keeps floating above tiled and the tiled focus on top" {
+    let s = arrange_fixture_state()
+    arrange_fixture_client(mut s, 10u32, 0, 0)
+    arrange_fixture_client(mut s, 11u32, 0, 0)
+    arrange_fixture_client(mut s, 12u32, 0, 0)
+    arrange_fixture_tree(mut s, [10u32, 12u32], .MasterStack, .Tiled)
+    // 11 is a floating window over the two tiles.
+    s.model.monitors[0].clients[1].mode.placement = .Floating
+    s.model.monitors[0].clients[1].tags = tag_raw(tag_single(1))
+    s.model.monitors[0].z_order = [12u32, 10u32, 11u32]
+    s.model.monitors[0].focus_history.insert(tag_raw(tag_single(1)), [10u32, 12u32, 11u32])
+    s.model.monitors[0].selected = Option<u32>.Some(11u32)
+    let z = z_order_projection(s.model.clone(), 1u64)
+    // Tiled layer is [12, 10]; the MRU tiled focus 12 moves to its top
+    // ([10, 12]); floating 11 stays above the tiled layer.
+    assert z == [10u32, 12u32, 11u32]
+    // While a tiled window is selected the tiled layer keeps persistent order.
+    s.model.monitors[0].selected = Option<u32>.Some(10u32)
+    let z2 = z_order_projection(s.model.clone(), 1u64)
+    assert z2 == [12u32, 10u32, 11u32]
+}
+
+test "layout_all raises the focused maximized tile last" {
+    let s = arrange_fixture_state()
+    arrange_fixture_client(mut s, 10u32, 0, 0)
+    arrange_fixture_client(mut s, 11u32, 0, 0)
+    arrange_fixture_client(mut s, 12u32, 0, 0)
+    arrange_fixture_tree(mut s, [10u32, 11u32, 12u32], .MasterStack, .Maximized)
+    s.model.monitors[0].z_order = [10u32, 11u32, 12u32]
+    s.model.monitors[0].selected = Option<u32>.Some(10u32)
+    let effects = layout_all(mut s)
+    let raises: Vec<u32> = []
+    for e in effects.view_of() {
+        match e.clone() {
+            .RaiseWin(w) => raises.push(w),
+            _ => {}
+        }
+    }
+    // Visibility maps/raises may come first; the projection tail raises the
+    // three tiled windows bottom->top ending with the focused 10.
+    let n = raises.len()
+    assert n >= 3
+    assert raises.get_cloned(n - 3) == Option<u32>.Some(11u32)
+    assert raises.get_cloned(n - 2) == Option<u32>.Some(12u32)
+    assert raises.get_cloned(n - 1) == Option<u32>.Some(10u32)
+}
+
+test "tiled arrange never overlaps tiles or leaves the work area for any hints" {
+    verify.property(seed: 31u64, trials: 80u64) { mut t =>
+        let s = arrange_fixture_state()
+        let n = (t.pick(5u64) + 2u64).to_u32()
+        let wins: Vec<u32> = []
+        let i: u64 = 0
+        while i < n.to_u64() {
+            let win = 10u32 + i.to_u32()
+            let min_w = if t.pick(2u64) == 0u64 { t.pick(2000u64).to_i32() } else { 0 }
+            let min_h = if t.pick(2u64) == 0u64 { t.pick(1200u64).to_i32() } else { 0 }
+            arrange_fixture_client(mut s, win, min_w, min_h)
+            wins.push(win)
+            i += 1
+        }
+        let preset = match t.pick(3u64) {
+            0u64 => Preset.Grid,
+            1u64 => Preset.MasterStack,
+            _ => Preset.BottomStack,
+        }
+        arrange_fixture_tree(mut s, wins.clone(), preset, .Tiled)
+        let resize_hints = t.pick(2u64) != 0u64
+        let plan = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3, resize_hints)
+        if plan.moves.len() != n.to_u64() { return false }
+        let work = Monitor.work_rect(s.model.monitors[0].clone())
+        let outers: Vec<Rect> = []
+        for mv in plan.moves.view_of() {
+            if mv.rect.w < 1 || mv.rect.h < 1 { return false }
+            let outer = arrange_fixture_outer(mv.rect.clone(), 3)
+            if outer.x < work.x || outer.y < work.y { return false }
+            if Rect.right(outer) > Rect.right(work) || Rect.bottom(outer) > Rect.bottom(work) { return false }
+            for other in outers.view_of() {
+                if arrange_fixture_overlap(outer.clone(), other.clone()) { return false }
+            }
+            outers.push(outer)
+        }
+        true
+    }
+}

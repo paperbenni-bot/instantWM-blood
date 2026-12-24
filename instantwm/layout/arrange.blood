@@ -60,9 +60,13 @@ pub fn effective_border(
 
 /// Minimum slot size for a leaf: hint minimum + borders (+ inner gap),
 /// raised to at least the bar height per axis (Rust minimums rule).
-pub fn min_slot_size(c: Client, border: i32, inner_gap: i32, bar_height: i32) -> Size {
-    let mw = if c.size_hints_valid && c.size_hints.min_width > 0 { c.size_hints.min_width } else { 1 }
-    let mh = if c.size_hints_valid && c.size_hints.min_height > 0 { c.size_hints.min_height } else { 1 }
+/// `respect_hints` mirrors the `window.resize_hints` config gate: when off,
+/// client minimums collapse to 1x1 and only the bar-height floor applies.
+pub fn min_slot_size_gated(
+    c: Client, border: i32, inner_gap: i32, bar_height: i32, respect_hints: bool,
+) -> Size {
+    let mw = if respect_hints && c.size_hints_valid && c.size_hints.min_width > 0 { c.size_hints.min_width } else { 1 }
+    let mh = if respect_hints && c.size_hints_valid && c.size_hints.min_height > 0 { c.size_hints.min_height } else { 1 }
     let w = mw + 2 * border + inner_gap
     let h = mh + 2 * border + inner_gap
     let floor_w = bar_height + 2 * border + inner_gap
@@ -70,6 +74,11 @@ pub fn min_slot_size(c: Client, border: i32, inner_gap: i32, bar_height: i32) ->
     if w < floor_w { w = floor_w }
     if h < floor_h { h = floor_h }
     Size { w, h }
+}
+
+/// Hint-aware minimum slot size (insertion previews, default resize_hints on).
+pub fn min_slot_size(c: Client, border: i32, inner_gap: i32, bar_height: i32) -> Size {
+    min_slot_size_gated(c, border, inner_gap, bar_height, true)
 }
 
 /// Apply outer/inner gaps to a slot. Edge slots get 0 on the work-edge side
@@ -96,21 +105,31 @@ fn client_by_win(mon: Monitor, win: u32) -> Option<Client> {
 }
 
 fn min_sizes_map(
-    mon: Monitor, borders: Map<u32, i32>, inner_gap: i32, bar_height: i32,
+    mon: Monitor, borders: Map<u32, i32>, inner_gap: i32, bar_height: i32, resize_hints: bool,
 ) -> Map<u32, Size> {
     let out: Map<u32, Size> = Map.new()
     for c in mon.clients.view_of() {
         let b = borders.lookup(c.win) ?? 0
-        out.insert(c.win, min_slot_size(c.clone(), b, inner_gap, bar_height))
+        out.insert(c.win, min_slot_size_gated(c.clone(), b, inner_gap, bar_height, resize_hints))
     }
     out
 }
 
+/// Constrain `size` (the slot's content area) to the client's hints, but
+/// never beyond the slot itself: hints may shrink content (increments, max),
+/// while minimums are the tree's job through the constrained slot solve
+/// (`soft_constrained_bounds`). Matches Rust `TilingContext::outer_rect`
+/// ("a preview must never grow beyond its actual slot").
 fn hinted_size(w_apply: bool, c: Client, size: Size) -> Size {
+    let w = if size.w < 1 { 1 } else { size.w }
+    let h = if size.h < 1 { 1 } else { size.h }
     if w_apply && c.size_hints_valid {
-        SizeHints.constrain(c.size_hints, size.w, size.h)
+        let constrained = SizeHints.constrain(c.size_hints, w, h)
+        let cw = if constrained.w < w { constrained.w } else { w }
+        let ch = if constrained.h < h { constrained.h } else { h }
+        Size { w: if cw < 1 { 1 } else { cw }, h: if ch < 1 { 1 } else { ch } }
     } else {
-        Size { w: if size.w < 1 { 1 } else { size.w }, h: if size.h < 1 { 1 } else { size.h } }
+        Size { w: w, h: h }
     }
 }
 
@@ -190,15 +209,21 @@ pub fn arrange_monitor(
             for c in mon.clients.view_of() {
                 if Client.is_tiling_tree_member(c, sel) { members.push(c.win) }
             }
-            let mins = min_sizes_map(mon.clone(), borders.clone(), inner, mon.bar_height)
-            pt.tree = pt.tree.reconcile(members, work, mins)
-            let slots = pt.tree.assign(work)
-            for (win, slot) in slots.view_of() {
-                let c = match client_by_win(mon.clone(), win) { .Some(c) => c, .None => continue }
+            let mins = min_sizes_map(mon.clone(), borders.clone(), inner, mon.bar_height, resize_hints)
+            pt.tree = pt.tree.reconcile(members, work, mins.clone())
+            // Rust soft_constrained_bounds: honor client minimums whenever
+            // the whole tree can satisfy them; otherwise fall back to the
+            // unconstrained partition and ignore client hints this pass so a
+            // tile can never grow past its slot or overlap its neighbour.
+            let (slots, constraints_fit) = soft_constrained_bounds(pt.tree.clone(), work, mins)
+            let apply_hints = resize_hints && constraints_fit
+            for c in mon.clients.view_of() {
                 // Tree members keep fullscreen/maximized leaves for order,
                 // but only normal tiling geometry is emitted here (Rust
                 // compute_manual_tree filters `is_normal_tiling`).
                 if !ClientMode.is_normal_tiling(c.mode) { continue }
+                let win = c.win
+                let slot = match slots.lookup(win) { .Some(r) => r, .None => continue }
                 let b = borders.lookup(win) ?? 0
                 let gapped = apply_gaps(slot, work, gaps.inner_gap, gaps.outer_gap, gaps_on_tiled)
                 // Configure x/y is the outer corner (the border is drawn
@@ -210,7 +235,7 @@ pub fn arrange_monitor(
                     w: if gapped.w - 2 * b < 1 { 1 } else { gapped.w - 2 * b },
                     h: if gapped.h - 2 * b < 1 { 1 } else { gapped.h - 2 * b },
                 }
-                let size = hinted_size(resize_hints, c, Size { w: content.w, h: content.h })
+                let size = hinted_size(apply_hints, c.clone(), Size { w: content.w, h: content.h })
                 plan.moves.push(LayoutOutput {
                     win: win,
                     rect: Rect { x: content.x, y: content.y, w: size.w, h: size.h },
@@ -223,7 +248,7 @@ pub fn arrange_monitor(
             for c in mon.clients.view_of() {
                 if Client.is_tree_order_member(c, sel) { order_members.push(c.win) }
             }
-            let mins = min_sizes_map(mon.clone(), borders.clone(), inner, mon.bar_height)
+            let mins = min_sizes_map(mon.clone(), borders.clone(), inner, mon.bar_height, resize_hints)
             pt.tree = pt.tree.reconcile(order_members, work, mins)
             for c in mon.clients.view_of() {
                 if Client.is_tiled(c, sel) && ClientMode.is_normal_tiling(c.mode) {
@@ -234,10 +259,11 @@ pub fn arrange_monitor(
                         w: if gapped.w - 2 * b < 1 { 1 } else { gapped.w - 2 * b },
                         h: if gapped.h - 2 * b < 1 { 1 } else { gapped.h - 2 * b },
                     }
-                    let size = hinted_size(resize_hints, c.clone(), Size { w: content.w, h: content.h })
+                    // Rust maximized presentation ignores client size hints:
+                    // every tiled leaf fills client_rect(work_rect, border).
                     plan.moves.push(LayoutOutput {
                         win: c.win,
-                        rect: Rect { x: content.x, y: content.y, w: size.w, h: size.h },
+                        rect: content,
                     })
                 }
             }
@@ -331,6 +357,17 @@ fn z_in_layer(mon: Monitor, sel: u32, floating_lens: bool, win: u32, layer: u32)
     }
 }
 
+/// Move `win` to the end of `list` (top of a bottom->top stack layer).
+fn z_layer_raise(list: Vec<u32>, win: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let present = false
+    for w in list.view_of() {
+        if w == win { present = true } else { out.push(w) }
+    }
+    if present { out.push(win) }
+    out
+}
+
 /// Projected stacking order for a monitor. Layers (bottom to top): tiled,
 /// floating/free, keep_above, true-fullscreen, transients by ancestor depth.
 /// (Bars are backend windows ABOVE the floating layer in X11 stacking and
@@ -345,13 +382,66 @@ pub fn z_order_projection(m: Model, mon_id: u64) -> Vec<u32> {
     let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
     let floating_lens = pt.presentation == .Floating
     let base = mon.z_order.clone()
-
+    let selected_win = mon.selected
+    // Most recent normal tiling window in the per-tag MRU (Rust
+    // Monitor::most_recent_focus with the normal-tiling predicate). It is
+    // projected to the top of the tiled layer while a floating/fullscreen/
+    // transient window owns focus, so unfloating never buries the active tile.
+    let tiled_focus: Option<u32> = .None
+    match mon.focus_history.lookup(sel) {
+        .Some(hist) => {
+            let i = hist.len()
+            loop (round: u64 = 0) {
+                if i == 0 { break }
+                i -= 1
+                let w = hist.get(i) ?? 0u32
+                match client_by_win(mon.clone(), w) {
+                    .Some(c) => {
+                        if Client.is_visible(c.clone(), sel) && ClientMode.is_normal_tiling(c.mode) {
+                            tiled_focus = Option<u32>.Some(w)
+                            break
+                        }
+                    }
+                    .None => {}
+                }
+                continue(round + 1)
+            }
+        }
+        .None => {}
+    }
 
     let out: Vec<u32> = []
     for layer in 0..5u32 {
         let members: Vec<u32> = []
         for w in base.view_of() {
             if z_in_layer(mon.clone(), sel, floating_lens, w, layer) && !members.contains(w) { members.push(w) }
+        }
+        if layer == 0u32 && !members.is_empty() {
+            // Tiled-focus projection when the selected window is not in the
+            // tiled layer (Rust monitor_stack_layers).
+            match tiled_focus {
+                .Some(tf) => {
+                    let selected_non_tiled = match selected_win {
+                        .Some(s) => z_in_layer(mon.clone(), sel, floating_lens, s, 1)
+                            || z_in_layer(mon.clone(), sel, floating_lens, s, 3)
+                            || z_in_layer(mon.clone(), sel, floating_lens, s, 4),
+                        .None => false,
+                    }
+                    if selected_win != Option<u32>.Some(tf) && selected_non_tiled {
+                        members = z_layer_raise(members, tf)
+                    }
+                }
+                .None => {}
+            }
+            // Maximized presentation: the focused tiled client sits on top
+            // of the tiled layer without mutating persistent z-order (Rust
+            // monitor_stack_layers `layout.is_maximized()` projection).
+            if pt.presentation == .Maximized {
+                match selected_win {
+                    .Some(s) => { members = z_layer_raise(members, s) }
+                    .None => {}
+                }
+            }
         }
         if layer == 4 {
             // stable sort by transient depth ascending

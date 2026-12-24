@@ -353,7 +353,9 @@ void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
     }
     int room = ((h->ev_head + 1u) % WM_EVENT_CAP) != h->ev_tail;
     if (pressed) {
-        xkb_keysym_t sym = xkb_state_key_get_one_sym(h->xkb_state, kc);
+        /* Binding chords use the unshifted (level 0) keysym plus the
+         * modifier mask, matching the X11 backend and Rust raw_syms[0]. */
+        xkb_keysym_t sym = xkb_raw_keysym(h, kc);
         WmwlEvent ev = event_new(WM_EVENT_KEY_PRESS, 0);
         ev.keysym = (uint32_t)sym;
         ev.mods = mods;

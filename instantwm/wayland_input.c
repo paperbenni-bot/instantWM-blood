@@ -118,6 +118,20 @@ void xkb_init_default(WmwlHost *h) {
     if (km != NULL) keymap_set(h, km);
 }
 
+/* Level-0 keysym for a keycode in the active layout, ignoring Shift/Caps.
+ * The WM matches bindings against the unshifted base symbol plus an X11
+ * modifier mask (Rust Keysym::raw_syms().first()): Shift+2 must arrive as
+ * keysym 2 with MOD_SHIFT so Super+Shift+2 binds SetClientTag, not '@'. */
+xkb_keysym_t xkb_raw_keysym(WmwlHost *h, xkb_keycode_t kc) {
+    if (h == NULL || h->xkb_keymap == NULL || h->xkb_state == NULL) return XKB_KEY_NoSymbol;
+    xkb_layout_index_t layout = xkb_state_key_get_layout(h->xkb_state, kc);
+    if (layout == XKB_LAYOUT_INVALID) layout = 0;
+    const xkb_keysym_t *syms = NULL;
+    int n = xkb_keymap_key_get_syms_by_level(h->xkb_keymap, kc, layout, 0, &syms);
+    if (n <= 0 || syms == NULL) return XKB_KEY_NoSymbol;
+    return syms[0];
+}
+
 /* ------------------------------------------------------------------------- */
 /* Sending protocol state to clients                                          */
 /* ------------------------------------------------------------------------- */

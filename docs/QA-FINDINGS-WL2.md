@@ -1,0 +1,308 @@
+# instantWM Blood 0.0.22 — nested Wayland QA pass 2 (branch wt/qa3, base c001aa4)
+
+QA run of the nested Wayland backend (`Xvfb 1600x900x24 -> weston --backend=x11
+--shell=kiosk-shell -> instantwm --backend nested -> inner Wayland + XWayland
+clients`) in `/home/benjamin/stuff/.worktrees/qa3` with scratch
+`/home/benjamin/stuff/.tmp/qa3`. Clients: foot, weston-terminal, weston-flower,
+gtk3-demo, gtk3-widget-factory, XWayland xterm; in-process protocol hooks and
+the layer-shell `instantmenu`. All observations were made with binaries built
+from this branch; before/after screenshots are under
+`/home/benjamin/stuff/.tmp/qa3/{shots,rig/*/shots}`.
+
+Legend: **FIXED** = fixed on this branch with a failing-before regression test;
+**OPEN** = documented only (reserved/concurrently edited files, config design
+or parity question).
+
+## 1. Prioritized bugs
+
+### Critical / high
+
+1. **FIXED (critical, nested Wayland) — Floating xterm content vanished while
+   only the border ring stayed visible on hover.**
+   Repro: foot tiled + XWayland xterm spawned through IPC, click xterm,
+   `toggle_floating` (outer 400,141 800x650), keep the pointer inside the
+   client: content disappeared completely (green/grey border ring still drawn,
+   interior showed the desktop/foot behind). Moving off and back to xterm
+   restored it because focus change made XWayland commit a new buffer.
+   Root cause: `wayland_render.c` `buffer_resource_destroy` cleared
+   `s->buffer` and freed a client-destroyed `wl_buffer` even when it was still
+   the surface's current on-screen content. XWayland destroys the released
+   wl_buffer on focus changes; the cached texture/pixels must stay composed
+   until a replacement attaches or the surface goes away.
+   Evidence before: `shots/wl1_hover_center.png` (interior = 36,36,36,
+   white 0.005%), `rig/wl1/logs/wm.log` (`buffer destroy buf=0x...f47680`
+   immediately before the blank frame, `attach surface=3` only after refocus).
+   After: `rig/wl2/shots/wl2_hover_reenter_top.png` (content 99.97% white
+   through border -> centre -> top -> outside -> re-enter; `wl2_hover_*`).
+   Fix: keep a current-content orphan buffer alive (resource==NULL, busy=0)
+   until replaced/surface destroyed; free it in `buffer_send_release` once no
+   surface shows it. Test (native): `wayland destroying the current buffer
+   keeps content composed until replaced` (`test_orphan_buffer`, stages 1-5:
+   red present -> destroyed while current -> still red -> green replacement ->
+   destroy while busy still blue -> replacement). Failing-before log:
+   `logs/orphan_failing_before.log` (stage 2).
+
+2. **FIXED (high, nested Wayland) — Tiled minimum hints grew windows past
+   their slots and overlapped neighbours; constrained slots were never
+   solved.**
+   Repro: 6 tiled clients including gtk3-demo (min_width 417) and
+   gtk3-widget-factory (min_width 1415). `arrange_monitor` used unconstrained
+   `tree.assign` slots and then `hinted_size` called `SizeHints.constrain`
+   without clamping to the slot, so widget-factory grew to 1415 px over its
+   50 px slot and covered the screen; with 4 clients gtk3-demo grew to 417 in
+   a 394 px tile overlapping its neighbour. Rust parity
+   (`TilingContext::slots` + `MoveResizeOptions::with_size_hints`) uses
+   `soft_constrained_bounds`: honor minimums when the tree fits, ignore hints
+   for that pass when it cannot, and clamp hinted size to the slot content.
+   Evidence before: `rig/wl3/shots/wl3_6.png`, `wl3_6_afterwait.png`
+   (focused widget-factory covering x=0..1420 at min_width 1415, gtk3-demo
+   x=50..467 on a 50 px slot). After: `rig/wl4/shots/wl4_6b.png` (exact
+   50/50/100/200/400/800 slots, no overlap), `rig/wl5/shots/wl5_layout_grid.png`
+   (gtk3-demo's 417 px minimum allocated a 423 px slot, neighbours 386 px,
+   exact 1600x867 partition). Configured sizes matched xdg configure logs
+   (`rig/wl5/logs/{foot,wterm,gtk3demo}.log`: 794x861, 332x861, 417x861).
+   Fix: `layout/insertion_targets.blood` exports `soft_constrained_bounds`;
+   `layout/arrange.blood` solves constrained slots, gates minimums and hint
+   application on `window.resize_hints && constraints_fit`, clamps hinted size
+   to slot content, and maximized presentation ignores hints like Rust
+   `maximized()`. Tests (`layout/arrange_tests.blood`): `tiled minimum hints
+   allocate constrained slots without overlap`, `impossible tiled minimum
+   hints are ignored and keep slot sizes`, `resize_hints off ignores client
+   minimums and packs slots`, `maximized presentation ignores client size
+   hints`, plus property `tiled arrange never overlaps tiles or leaves the
+   work area for any hints` (native). Failing-before:
+   `logs/arrange_failing_before_full.log` (6 of 7 executed VM tests fail;
+   property test refused in VM, runs natively).
+
+3. **FIXED (high, nested Wayland) — CSD subsurfaces with negative offsets were
+   drawn outside their tile, leaving a 26 px empty band at the top of the
+   tile and covering the neighbour above.**
+   Repro: foot uses client-side decorations: main surface is its content
+   (window geometry `(0,-26,w,h)`) and a titlebar subsurface at `(0,-26)` with
+   nested button subsurfaces. `wayland_render.c` positioned subsurfaces from
+   `s->sx/s->sy` (WM slot origin) instead of the parent surface origin
+   (`sx - geo_x, sy - geo_y`), did not recurse into grandchildren (foot's
+   min/max/close buttons vanished), and clipped each child to its own buffer
+   instead of the root WM rect. Visible result: foot's titlebar drawn 26 px
+   too high, foot's top 26 px showing the desktop (23,26,33) and its top
+   border covered. In maximized presentation the same bug left a white xterm
+   L-shape at the top/left where foot's geometry gap was. This is the class of
+   "tile area != visible client area / empty space in the tile" report (for
+   CSD subsurface clients; thunar itself is not installed here, GTK3
+   gtk3-demo/foot CSD were exercised).
+   Evidence before: `rig/wl5/shots/wl5_layout_grid.png` (foot tile y=470..494
+   desktop #171a21 instead of content; titlebar pixels leaked at y=444..469),
+   `rig/wl6/shots/wl6_maximized_focus1.png` (white xterm strip in foot's
+   26 px gap). After: `rig/wl7/shots/wl7_grid.png` (foot titlebar + three
+   buttons + content fill the full slot; no gaps), `wl9_border5.png`.
+   Fix: `wayland_render.c` draws surface trees from each parent's composited
+   origin with recursion and root-rect clipping (`draw_surface_quad_at`,
+   `draw_surface_children`). Test (native): `wayland csd subsurface titlebar
+   lands inside its slot and clips outside` (`test_csd_subsurface`: 20 px
+   titlebar red, nested 10x10 blue button, 80 px green content, asserts pixels
+   inside the slot and that nothing leaks above y=30). Failing-before:
+   `logs/csd_failing_before.log` (stage 1).
+
+4. **FIXED (high, nested Wayland) — Maximized presentation showed the wrong
+   window on top, hiding the focused client; z-order projection lacked the
+   focused/maximized tile rules and was never applied after arrange.**
+   Repro: focus foot in a 3-window tag, `toggle_tiling_maximized`: bar/IPC
+   reported foot focused and all windows at (0,33,1600,867), but the screen
+   showed weston-terminal (a different window) with foot hidden underneath.
+   Root cause: `z_order_projection` didn't lift the selected tile in
+   Maximized presentation (nor `tiled_focus` when a floating/fullscreen/
+   transient window owns focus), and `layout_all` never emitted `RaiseWin`
+   for the projected order (Rust `sync_z_order` runs after every arrange).
+   Evidence before: `rig/wl5/shots/wl5_maximized.png` (bar title foot focused,
+   screen shows Wayland Terminal). After: `rig/wl6/shots/wl6_maximized_focus1.png`
+   (foot visible), `wl6_maximized_next.png` (Super+J focuses gtk3-demo and it
+   is drawn on top). Fix: `layout/arrange.blood` `z_order_projection` mirrors
+   Rust `monitor_stack_layers`; `wm/manage.blood` `layout_all` appends
+   `RaiseWin` in bottom->top projected order after visibility. Tests
+   (`layout/arrange_tests.blood`): `z order projection raises the focused
+   maximized tile and honors layers`, `z order projection keeps floating
+   above tiled and the tiled focus on top`, `layout_all raises the focused
+   maximized tile last`. Failing-before: same arrange log (3 z-order tests
+   fail).
+
+5. **FIXED (high, nested Wayland) — Shifted key chords never matched default
+   bindings (Super+Shift+1..9 tag assignment, focus_last, etc.) and leaked
+   the shifted symbol to the focused client.**
+   Repro: focus a window, press Super+Shift+2: IPC still showed tags=1 and
+   the window stayed on tag 1. Host key translation used
+   `xkb_state_key_get_one_sym` (modified level): Shift+2 arrived as keysym
+   `@` with MOD_SHIFT, while default keybinds expect keysym `2` + MOD_SHIFT.
+   Rust uses `keysym.raw_syms().first()` (level-0 unshifted keysym plus an
+   X11 modifier mask), same as the X11 backend's column-0 lookup.
+   Evidence before: `rig/wl7/shots/wl7_after_tag2_set.png` (foot still tag 1);
+   after: `rig/wl8/shots/wl8_after_settag2.png`, `wl8_view_tag2.png`
+   (xterm moved to tag 2 and rendered alone full-work), and
+   `rig/wl8/logs/wm.log` shows `code=3 keysym=0x32 mods=0x41` after the fix.
+   Fix: `wayland_input.c` `xkb_raw_keysym` (keymap level 0, active layout) used
+   by `wayland_hostwin.c` `host_key`. Test (native): `wayland shifted key gives
+   the unshifted binding keysym` (`test_raw_keysym`: Shift+2 yields raw 0x32
+   while modified state is 0x40). Failing-before:
+   `logs/rawkeysym_failing_before.log`; existing `wayland headless input
+   translation` expectation updated to level-0 `a` (0x61) with MOD_SHIFT.
+
+6. **FIXED (medium, both backends) — Configured `window.border_width_px` was
+   ignored: managed windows always took `BORDER_PX` (3) and motif-borderless
+   hints were lost by arrange.**
+   Repro: config `border_width_px = 5`, IPC Reload, launch a new window:
+   IPC/model/xdg configure still use border 3 (gaps/layout from the same
+   reload applied). `wm/manage.blood` set `c.border_width` from
+   `props.border_width` or `BORDER_PX` instead of `config.window.border_width`;
+   Motif `props.border_width == 0` only zeroed the field, so
+   `effective_border` resurrected the default border. Evidence: reload with
+   gaps 10 + border 5 gave geometry matching border 3 (`rig/wl8/shots/
+   wl8_reload_gaps.png`); after fix `rig/wl9/shots/wl9_border5.png` (new
+   foot+gtk3-demo get 790+10=800 outer slots with 5 px borders; IPC border 5).
+   Fix: `manage_client` uses the configured width and sets `is_borderless`
+   for Motif borderless clients. Test (VM, `wm/qa_regression_tests.blood`):
+   `managed window takes configured border width, motif borderless still
+   wins`. Failing-before: `logs/border_failing_before.log` (3 != 5).
+
+### Medium / low / open
+
+7. **OPEN (medium, nested Wayland — reserved ipc/runtime) — IPC
+   `RunAction layout_menu` / `window_menu` / `window_properties` still spawn
+   missing helper binaries.**
+   `qa3_ipc action layout_menu` logs `instantwm: cannot launch
+   'instantwm-layout-menu': No such file or directory`; same for
+   `window_menu` (`instantwm-window-menu`). Keyboard/mouse paths go through
+   `intercept_menu_spawns` and work (bar layout icon opens the layer-shell
+   instantmenu chooser, Super+X opens the window switcher, clicking Grid
+   applies and Escape cancels without killing clients); IPC `RunAction`
+   effects bypass interception in `ipc_server.blood`/`apply_effects`.
+   Evidence: `rig/wl8/logs/wm.log` lines ~2422/8193,
+   `rig/wl8/shots/wl8_layoutmenu_open.png` vs IPC error log. Belongs to
+   `ipc/ipc_server.blood` / `runtime/runtime.blood` (reserved).
+
+8. **OPEN (medium, XWayland — `wayland_xwayland.c`) — XWayland root window
+   publishes no EWMH properties, so xterm -fullscreen/-maximized never sends
+   `_NET_WM_STATE` and stays tiled.**
+   `xprop -root _NET_SUPPORTING_WM_CHECK _NET_SUPPORTED _NET_CLIENT_LIST
+   _NET_ACTIVE_WINDOW` on the inner display returns only `_NET_ACTIVE_WINDOW`
+   (set by the client or XWM? `_NET_SUPPORTING_WM_CHECK`/`_NET_SUPPORTED`/
+   `_NET_CLIENT_LIST` are "not found"/"no such atom"). `xterm -fullscreen`
+   mapped as normal tiled 394x861; a direct `_NET_WM_STATE` ClientMessage
+   (`x11msg.c`) did enter real-fullscreen (X window 1600x900+0+0, bar covered,
+   `real-fullscreen` in IPC). Evidence: `rig/wl8/shots/wl8_xterm_fullscreen.png`
+   (tiled) vs `wl8_xterm_fullscreen_msg.png` (fullscreen via message),
+   `wl8_xterm_unfullscreen_msg.png` (restores tiled). Fix belongs to
+   `wayland_xwayland.c` / Wayland EWMH snapshot sync (not touched).
+
+9. **OPEN (low, perf — reserved runtime/runtime.blood) — `layout_all` now
+   raises every visible client on each dirty-layout pass.**
+   Correct projection, but `handle_event` sets `dirty_layout` on every key and
+   button press (`runtime.blood`), so each keystroke emits N `RaiseWin`
+   backend calls (X11 configure_window, Wayland stack move/repaint). Suggest
+   caching the last applied z-order in the runtime (Rust `apply_z_order`
+   dedupes in the X11 backend) or only raising on order/focus/layout changes.
+   Functionally verified no key leak: Super+B toggled the bar while wterm's
+   `wl_keyboard.key` log only saw the Super modifier (125), not 'b' (48);
+   Super+Shift+2 moved the window without delivering '2' or '@'. Observed
+   modifier presses are forwarded before a chord is consumed (client saw
+   Super/Shift press; their releases can be dropped when focus moves to
+   another tag), harmless in terminals but a possible stuck-modifier source.
+
+10. **OPEN (low, config/* reserved) — Invalid TOML values are silently
+    ignored and `config_errors` stays empty.**
+    `[window] border_width_px = -2` and unknown keys (`bogus_key = 1`) reload
+    with response `"Ok"`, no `config_errors`, and the negative value is
+    dropped to the default while other sections in the same file apply
+    (`layout.inner_gap = 22` took effect). Registry kind for border_width is
+    `.IntNonNeg` (silent ignore) instead of `.IntNonNegErr`; Rust rejects
+    `border_width_px = -2` with an error naming the key.
+    Evidence: `rig/wl8/logs/wm.log` config tail and `Config Get` responses.
+
+11. **UX/parity questions (not changed):**
+    - Reload with a new `border_width_px` affects newly managed windows only;
+      existing clients keep `old_border_width` (Rust reload also leaves
+      client border fields alone, but users may expect live restyling).
+    - Regular scratchpad promoted from a lone (borderless) tiled client is
+      computed with `border_width` 0 and then gets the 3 px border from
+      arrange: outer 806x526 at (400,206) instead of 800x520 (Rust uses the
+      same `border_width` snapshot, likely parity).
+    - Dragging a floating window down can leave part of it below the work
+      area (no hard clamp; only edge snap).
+    - After overview exit, hidden clients on other tags keep their overview
+      card geometry in the model until their tag is viewed (re-arranged and
+      reconfigured correctly when shown).
+    - Overview card hand keeps the Rust z-order (focused card not lifted);
+      large xterm card can cover neighbour cards until hover selects them
+      (matches documented "hand of cards" intentional overlap).
+    - XWayland fullscreen kept the client's original 1 px X border width in
+      `xwininfo` while the model reports border 0; visual WM border is 0.
+
+## 2. Verified behaviour (no bug found)
+
+- Tiling presets with 4 clients (tile/master-stack, grid, bottom-stack) all
+  partition the 1600x867 work area exactly (sum 1,387,200 px, zero overlap);
+  xdg configure sizes match IPC content rects (foot/wterm/gtk3-demo logs).
+- Seam resize (left-drag seam from x=800 to 900) updates master and stack
+  geometries and sends new xdg configures (694 px stack width) consistently.
+- Super+LMB tiled drag: centre drop swaps occupants with a peach preview strip
+  matching the drop; left-edge drop splits the master column with preview
+  (0,33)-(532,899) matching final 533 px slot.
+- Lone tiled bar-title drag promotes to floating (centred 1200x650, green
+  focus border); dragging its bar title back to the bar re-tiles it
+  full-work. Floating top-border move (+80,+60), right-border resize
+  (794->844 anchored left), and NW outward-band corner resize
+  (-40,-40: x/y -40, w/h +40) all keep model/configure/visible frame in sync.
+- Scroll wheel: X11 wheel clicks 4/5/6/7 over weston-terminal arrive as
+  `wl_pointer.axis_discrete(0,-1/+1)` and `(1,-1/+1)` with `axis()` ±10 and
+  `frame()`, and the terminal content scrolls (4930 changed pixels).
+- Edge scratchpad top create -> shown borderless 1560x289 at (20,33), hide
+  slides to y=-256 and unmaps (no ghost at 0.8 s), show reverses,
+  direction_down anchors at (20,611), create again restores to tiled.
+  Regular scratchpad toggle/restore works (foot centred 800x520 content).
+- tag bar clicks, tag keys, `toggle_bar` (hidden bar: tiled client y=0,h=900;
+  restored: y=33,h=867), layer-shell layout menu (opens at bar symbol, Grid
+  click applies 2-column grid and exits, Escape cancels without killing
+  clients), window menu via Super+X, overview enter/hover/exit
+  (Super+Shift+E restores tag view/tiling), config reload with valid TOML.
+- Nine floating resize cursor shapes: `scripts/capture_cursor_shapes.sh
+  --wm-bin .../instantwm` PASS, 9/9 distinct crops, masks and cursor patches,
+  min pairwise mask XOR 179 px (log `logs/cursor_final.txt`, output
+  `/home/benjamin/stuff/.tmp/qa3/cursor_out_final/metrics.json`).
+
+## 3. Fixes implemented on wt/qa3
+
+| File | Change | Regression test |
+|---|---|---|
+| `wayland_render.c` | Orphan current-content buffers stay composed until replaced/surface destroyed; `buffer_send_release` frees orphan once dropped | native `wayland destroying the current buffer keeps content composed until replaced` |
+| `wayland_render.c`, `wayland_tests.c`, `wayland_host.h`, `backend/wayland.blood` | Surface tree composition from parent surface origin with recursive subsurfaces and root-rect clipping; `wmwl_test_csd_subsurface` | native `wayland csd subsurface titlebar lands inside its slot and clips outside` |
+| `layout/arrange.blood`, `layout/insertion_targets.blood`, `layout/arrange_tests.blood` | `soft_constrained_bounds` exported; constrained tiled slots; hints gated by `resize_hints && constraints_fit` and clamped to slot; maximized ignores hints; z-order projection (`tiled_focus`, maximized selected, layers) | VM/property/native arrange tests in `layout/arrange_tests.blood` |
+| `wm/manage.blood` | Manage uses configured border width, marks Motif-borderless clients `is_borderless`; `layout_all` raises projected z-order after visibility | VM `managed window takes configured border width, motif borderless still wins`, VM/native z-order tests |
+| `wayland_input.c`, `wayland_hostwin.c`, `wayland_host.h`, `wayland_tests.c`, `backend/wayland.blood`, `backend/wayland_tests.blood` | Level-0 `xkb_raw_keysym` for WM binding chords; `wmwl_test_raw_keysym`; updated headless input translation expectation (level-0 `a` + MOD_SHIFT) | native `wayland shifted key gives the unshifted binding keysym` |
+
+Failing-before logs: `logs/orphan_failing_before.log` (stage 2),
+`logs/csd_failing_before.log` (stage 1),
+`logs/arrange_failing_before_full.log` (6/7 VM tests fail, including both
+z-order pure tests and layout_all raise test),
+`logs/rawkeysym_failing_before.log` (native test fails on old modified
+keysym), `logs/border_failing_before.log` (3 != 5).
+
+## 4. Final test results (branch wt/qa3)
+
+- `blood check`: `ok: check`.
+- Full VM suite (`blood test --engine vm`): picked=1129, executed=543,
+  passed=543, failed=0, refused=585 (exit status 2 expected; log
+  `/home/benjamin/stuff/.tmp/qa3/logs/vm_final.log`).
+- Full native suite (`xvfb-run -a -s "-screen 0 1280x800x24" blood test
+  --release --engine native`): picked=1129, executed=1117, passed=1117,
+  failed=0, skipped=0, refused=12 (VM-only tape/search tests, exit status 2
+  expected; log `logs/native_final2.log`).
+- Release build: `ok: built instantwm.main -> instantwm`.
+- Cursor shapes: PASS 9/9 (see section 2).
+
+## 5. Environment / cleanup
+
+All QA rigs (`rig/wl1`..`rig/wl9`) and inner clients (foot, weston-terminal,
+gtk3-demo, xterm/XWayland, instantmenu) were stopped; Xvfb/weston/instantwm
+process groups terminated and reserved `/tmp/.X*-lock` + sockets owned by the
+rig WM pids removed by `rig/down.sh` (wl9 cleanup run at end). No changes
+were made outside `/home/benjamin/stuff/.worktrees/qa3` and
+`/home/benjamin/stuff/.tmp/qa3` (shared Blood store used read/build with
+`--db /home/benjamin/stuff/instantWM-blood/.blood` only).
