@@ -67,7 +67,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | File | Owns | Notes |
 |---|---|---|
 | `wm/actions.blood` | named action catalog (`action_catalog`) + dispatcher `execute_named`/`execute_action` | action names are stable CLI/IPC identifiers |
-| `wm/focus.blood` | focus resolve/commit, modal redirect, directional focus, `FfmMode` (focus-follows-mouse) | `EdgePolicy`: Overflow/Wrap/None |
+| `wm/focus.blood` | focus resolve/commit, modal redirect, directional focus, `FocusFollowsMouseMode` (focus-follows-mouse) | `EdgePolicy`: Overflow/Wrap/None |
 | `wm/tags.blood` | view ops, client tag assignment, shift/swap/sticky/distribute/rename | pure `Model` helpers |
 | `wm/rules.blood` | rule matching/defaults/apply, monitor selectors, scratchpad identity, launch/pending tmp rules | rules apply at manage time |
 | `wm/manage.blood` | `WindowProps` -> adopt client, unmanage, visibility projection, `layout_all` | monitor ownership invariant |
@@ -111,7 +111,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/x11.blood` | `XcbHost` extern service, `WmEvent`/wire structs, event-kind constants/names | mirrors `x11_host.h` |
 | `backend/x11_backend.blood` | `X11Backend(handle)` layer implementing `Backend`, `X11TextMetrics`, event translation, grabs/drags, XEmbed tray bridge | mutable state in `std.cell.Cell`; `@repr(C)` mirrors |
 | `backend/wayland.blood` | `WlHost` extern service, Wayland wire structs/events, pure protocol policy (xdg positioner, layer reserves, idle, cursor, selection MIME, activation, text input, popup, capture, scale, buffer draw mode) | mirrors `wayland_host.h`; `wl_*` exports are called by backends/DRM |
-| `backend/wayland_backend.blood` | `WaylandBackend`/`WaylandTextMetrics` layers, `apply_wl_effect`, bar creation | uses `WlHost` |
+| `backend/wayland_backend.blood` | `WaylandBackend`/`WaylandTextMetrics` layers, `apply_wayland_effect`, bar creation | uses `WlHost`; shared border/effect helpers use `wayland_*` |
 | `backend/wayland_scene.blood` | pure hit-test mirror of `wayland_core.c` (`WmwlSceneItem`, layer constants) | native test cross-checks C |
 | `backend/wayland_commit.blood` | pure surface attach/commit state machine mirroring `wayland_surface.c` | native test cross-checks snapshots |
 | `backend/selection.blood` | X11<->Wayland clipboard ownership and Wayland selection/DnD policy + packed C hook codes | C peers: `wayland_data.c`, `wayland_xwayland.c` |
@@ -225,11 +225,13 @@ Secondary paths:
 - **Stable identifiers:** see root `AGENTS.md`. Wire/ABI names (`wm_*`,
   `wmwl_*`, `wmdbus_*`, IPC JSON keys, TOML keys, action strings, X11 atoms,
   Wayland protocol interfaces, `@repr(C)` layouts) are not refactor targets.
-- **Naming:** full words in new code; `*_fixture_*` test helpers; no new
-  `fx_*`/`rtt_*`/`brt_*` prefixes. Legacy `fx_*` shared fixtures in
-  `test_fixtures_tests.blood` are queued for rename in
-  `docs/READABILITY-AUDIT.md`; `wl_*` in `backend/wayland.blood` is the
-  Wayland host-policy namespace (also queued for a clearer split).
+- **Naming:** full words in new code; `*_fixture_*` test helpers; shared
+  fixtures in `test_fixtures_tests.blood` are `fixture_*`/`FIXTURE_*` (only
+  `FX_RECT_800`/`fx_state_default` remain legacy names while reserved
+  `backend/wayland_tests.blood` still calls them). No new
+  `fx_*`/`rtt_*`/`brt_*` prefixes. `wl_*` in `backend/wayland.blood` is the
+  Wayland host-policy namespace (still queued for a clearer split in
+  `docs/READABILITY-AUDIT.md`).
 
 ## 5. Tests, fuzz, benchmarks
 

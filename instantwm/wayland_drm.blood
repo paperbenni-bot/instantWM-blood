@@ -11,7 +11,7 @@ namespace instantwm
 // 2. the host-facing records and the `WaylandDrmBackend` layer, which
 //    implements the backend-neutral `Backend` effect service on top of the
 //    `wmwl_drm_*` entry points appended to the WlHost extern service (the C
-//    side lives at the end of wayland_host.c).
+//    side lives in wayland_drm.c / wayland_core.c).
 //
 // Rust correspondence (src/backend/wayland/...):
 //
@@ -39,7 +39,7 @@ namespace instantwm
 // drm_apply_input_config            input/drm.rs reconfigure_all_devices
 // WaylandDrmBackend                  runtime/drm.rs run + runtime/drm/session.rs
 //                                    DrmSession (the Backend boundary)
-// C wmwl_drm_* (wayland_host.c)       init/drm.rs open_scanout_gpu/init_gpu,
+// C wmwl_drm_* (wayland_drm.c)        init/drm.rs open_scanout_gpu/init_gpu,
 //                                    runtime/drm/devices.rs, frames.rs,
 //                                    input/drm.rs dispatch_libinput_event
 //
@@ -202,7 +202,7 @@ pub fn drm_assign_crtcs(candidates: Vec<Vec<u32>>, preferred: Vec<Option<u32>>) 
     let head: u64 = 0
     while head < n {
         if assigned[head].is_none() {
-            drm_augment(head, candidates, mut assigned)
+            drm_assign_augmenting_path(head, candidates, mut assigned)
         }
         head += 1
     }
@@ -211,7 +211,7 @@ pub fn drm_assign_crtcs(candidates: Vec<Vec<u32>>, preferred: Vec<Option<u32>>) 
 
 /// Breadth-first augmenting path from `start` (iterative: the VM has no
 /// recursion guarantee and hardware graphs are tiny anyway).
-fn drm_augment(start: u64, candidates: Vec<Vec<u32>>, mut assigned: Vec<Option<u32>>) {
+fn drm_assign_augmenting_path(start: u64, candidates: Vec<Vec<u32>>, mut assigned: Vec<Option<u32>>) {
     let n = candidates.len()
     let parent: Map<u64, u64> = Map.new()
     let via: Map<u64, u32> = Map.new()
@@ -508,7 +508,9 @@ pub fn drm_card_name(sysname: str) -> bool {
     drm_card_name_bytes(std.bytes.of_str(sysname))
 }
 
-fn drm_cstr_less(buf: [u8], a_off: u64, b_off: u64, cap: u64) -> bool {
+/// Unsigned-byte lexicographic compare of two NUL-terminated fixed-stride
+/// C string fields in `buf` (C `strcmp` order).
+fn drm_cstr_less_than(buf: [u8], a_off: u64, b_off: u64, cap: u64) -> bool {
     let i: u64 = 0u64
     while i < cap {
         let ca = buf[a_off + i]
@@ -520,7 +522,9 @@ fn drm_cstr_less(buf: [u8], a_off: u64, b_off: u64, cap: u64) -> bool {
     false
 }
 
-fn drm_swap_fields(mut buf: [u8], a_off: u64, b_off: u64, cap: u64) {
+/// Swap two fixed-stride NUL-terminated fields (used by the path insertion
+/// sort).
+fn drm_swap_cstr_fields(mut buf: [u8], a_off: u64, b_off: u64, cap: u64) {
     let i: u64 = 0u64
     while i < cap {
         let tmp = buf[a_off + i]
@@ -545,8 +549,8 @@ pub fn drm_sort_paths(mut buf: [u8], stride: u32, count: u32) -> u32 {
         while j > 0u64 {
             let prev = (j - 1u64) * s
             let cur = j * s
-            if !drm_cstr_less(buf, cur, prev, s) { break }
-            drm_swap_fields(mut buf, prev, cur, s)
+            if !drm_cstr_less_than(buf, cur, prev, s) { break }
+            drm_swap_cstr_fields(mut buf, prev, cur, s)
             j = j - 1u64
         }
         a += 1u64
@@ -678,7 +682,7 @@ pub fn DrmSessionState.resume(mut s: DrmSessionState) -> DrmSessionActions {
 pub fn DrmSessionState.vblank(mut s: DrmSessionState, scanout: u32) -> bool {
     let bit = drm_crtc_bit(scanout).to_u64()
     let had = s.pending_flips & bit != 0u64
-    s.pending_flips = s.pending_flips & (drm_not_mask(bit))
+    s.pending_flips = s.pending_flips & (drm_invert_mask(bit))
     had
 }
 
@@ -686,9 +690,9 @@ pub fn DrmSessionState.begin_flip(mut s: DrmSessionState, scanout: u32) {
     s.pending_flips = s.pending_flips | drm_crtc_bit(scanout).to_u64()
 }
 
-/// `~bit` restricted to the 64 tracked scanouts.
-pub fn drm_not_mask(bit: u64) -> u64 {
-    0xFFFFFFFFFFFFFFFFu64 ^ bit
+/// `~bit` restricted to the 64 tracked scanouts (pending-flip bitset).
+pub fn drm_invert_mask(bit: u64) -> u64 {
+    U64_MAX ^ bit
 }
 
 /// Whether any output can be rendered now: session active and no flip in
@@ -904,7 +908,7 @@ pub fn drm_libinput_config(patch: InputCfgPatch) -> LibinputConfig {
 // ---------------------------------------------------------------------------
 
 /// One DRM output as reported by the host. Must match WmDrmOutput in
-/// wayland_host.c field for field.
+/// wayland_host.h field for field.
 @repr(C) @derive(Copy)
 pub struct WmDrmOutput {
     pub name: [u8; 32],
@@ -930,7 +934,7 @@ pub fn WmDrmOutput.zero() -> WmDrmOutput {
 }
 
 /// One libinput device as reported by the host. Must match WmDrmInputDevice
-/// in wayland_host.c field for field.
+/// in wayland_host.h field for field.
 @repr(C) @derive(Copy)
 pub struct WmDrmInputDevice {
     pub sysname: [u8; 32],
@@ -1231,7 +1235,7 @@ pub fn drm_monitor_plan(
             )
             bo.refresh_milli = o.refresh_mhz
             outs.push(bo)
-            let refresh = if o.refresh_mhz > 0u32 { o.refresh_mhz } else { 60000u32 }
+            let refresh = if o.refresh_mhz > 0u32 { o.refresh_mhz } else { DEFAULT_REFRESH_MILLIHZ }
             modes.insert(name, [(o.width.to_u32(), o.height.to_u32(), refresh)])
         }
         i += 1u64
@@ -1246,6 +1250,11 @@ pub fn drm_monitor_plan(
 /// Apply the WM's input configuration to every tracked libinput device: read
 /// the device list, resolve each device's patch in Blood, then push the flat
 /// settings to the host. Port of Rust reconfigure_all_devices.
+/// libinput pointer acceleration config is an integer thousandths value.
+const DRM_ACCEL_SPEED_SCALE: f64 = 1000.0
+/// Initial lid cache value: no switch state reported yet.
+const LID_STATE_UNKNOWN: i32 = -2
+
 pub fn drm_apply_input_config(handle: u64, configs: Map<str, InputCfgPatch>) needs { WlHost } {
     let raw: [WmDrmInputDevice; 16] = [WmDrmInputDevice.zero(); 16]
     let total = WlHost.drm_input_devices(handle, mut raw)
@@ -1255,7 +1264,7 @@ pub fn drm_apply_input_config(handle: u64, configs: Map<str, InputCfgPatch>) nee
         let dev = raw[i]
         let type_key = drm_device_type_key(dev.caps)
         let flat = drm_libinput_config(drm_resolve_device_patch(configs, type_key))
-        let speed_x1000 = (flat.accel_speed * 1000.0).to_i32()
+        let speed_x1000 = (flat.accel_speed * DRM_ACCEL_SPEED_SCALE).to_i32()
         let speed_set = if flat.accel_speed_set { 1i32 } else { 0i32 }
         let _ = WlHost.drm_input_config(
             handle, i.to_u32(), flat.tap, flat.natural_scroll, flat.accel_profile,
@@ -1268,8 +1277,8 @@ pub fn drm_apply_input_config(handle: u64, configs: Map<str, InputCfgPatch>) nee
 /// Apply one backend-neutral effect through the shared Wayland effect handler
 /// (the compositor side is identical for nested and DRM; only output/input
 /// ownership differs).
-pub fn drm_apply_effect(handle: u64, one: Effect, border_pixel: u32) needs { WlHost } {
-    apply_wl_effect(handle, one, border_pixel)
+pub fn drm_apply_effect(handle: u64, effect: Effect, border_pixel: u32) needs { WlHost } {
+    apply_wayland_effect(handle, effect, border_pixel)
 }
 
 // ---------------------------------------------------------------------------
@@ -1284,7 +1293,7 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
     let focused: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
     let session: std.cell.Cell<DrmSessionState> = std.cell.Cell.new(DrmSessionState.new())
     let lid_policy: std.cell.Cell<LidPolicyState> = std.cell.Cell.new(LidPolicyState.new())
-    let lid_last: std.cell.Cell<i32> = std.cell.Cell.new(-2i32)
+    let lid_last: std.cell.Cell<i32> = std.cell.Cell.new(LID_STATE_UNKNOWN)
 
     fn fd() -> i32 { WlHost.drm_fd(handle) }
 
@@ -1324,26 +1333,26 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
 
     fn flush() { let _ = WlHost.drm_flush(handle) }
 
-    fn apply(one: Effect) {
-        match one.clone() {
+    fn apply(effect: Effect) {
+        match effect.clone() {
             .KillWin(win) => {
                 std.cell.Cell.set(bars,
                     WlBarList.remove(std.cell.Cell.get(bars), win))
             }
             _ => {}
         }
-        wl_apply_effect_tracked(handle, one, colors, borders, focused)
+        wayland_apply_effect_tracked(handle, effect, colors, borders, focused)
     }
 
     fn set_colors(theme: str) {
-        wl_set_colors(handle, theme, colors, borders, focused)
+        wayland_set_colors(handle, theme, colors, borders, focused)
     }
 
     fn set_keyboard_layout(plan: KeyboardLayoutPlan) {
         // DRM shares the Wayland host seat keymap (libinput key events resolve
         // through the same xkb_state), so applying the configured layout here
         // updates WM bindings and inner clients (virtual keyboard/input).
-        wl_apply_keyboard_layout(handle, plan)
+        wayland_apply_keyboard_layout(handle, plan)
     }
 
     fn screen_rect() -> Rect {
@@ -1427,11 +1436,11 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
 
     fn create_bar(mon_id: u64, rect: Rect) -> u32 {
         let _ = mon_id
-        wl_create_bar(handle, rect, bars)
+        wayland_create_bar(handle, rect, bars)
     }
 
     fn create_overlay(rect: Rect) -> u32 {
-        wl_create_bar(handle, rect, bars)
+        wayland_create_bar(handle, rect, bars)
     }
 
     fn paint_bar(win: u32, list: PaintList) {

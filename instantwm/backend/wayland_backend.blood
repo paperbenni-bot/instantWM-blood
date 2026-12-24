@@ -14,7 +14,7 @@ namespace instantwm
 //   routed to `ButtonTarget.Bar` instead of a client.
 // - `pointer`: last pointer position reported by the host.
 //
-// Known gaps (see wayland_host.c for the host-side list):
+// Known gaps (see wayland_host.h / wayland_input.c for the host boundary):
 // - `WarpPointer` is unsupported (Wayland has no pointer warp).
 // - No urgency hint protocol; `begin_interactive` and server grabs are no-ops.
 // - TODO: screenshot/region selection and systray have no Backend methods
@@ -29,6 +29,7 @@ pub const WL_BAR_BG_PIXEL: u32 = 0x1E1E2Eu32
 /// `Backend.set_colors` overrides it at startup.
 pub const WL_BORDER_PIXEL: u32 = 0xFF89B4FAu32
 
+/// Capacity of the fixed Wayland border bookkeeping tables (Copy state).
 pub const WL_BORDER_CAP: u64 = 512
 
 /// Per-window border bookkeeping for the Wayland/DRM backends: last width
@@ -52,7 +53,7 @@ pub fn WlBorderState.empty() -> WlBorderState {
     }
 }
 
-fn wl_border_index(b: WlBorderState, win: u32) -> Option<u64> {
+fn wayland_border_index(b: WlBorderState, win: u32) -> Option<u64> {
     let i: u64 = 0
     while i < b.count {
         if (b.entries[i] >> 32).to_u32() == win { return .Some(i) }
@@ -62,14 +63,14 @@ fn wl_border_index(b: WlBorderState, win: u32) -> Option<u64> {
 }
 
 pub fn WlBorderState.width(b: WlBorderState, win: u32) -> Option<i32> {
-    match wl_border_index(b, win) {
-        .Some(i) => .Some((b.entries[i] & 4294967295u64).to_i32()),
+    match wayland_border_index(b, win) {
+        .Some(i) => .Some((b.entries[i] & U32_MASK).to_i32()),
         .None => .None,
     }
 }
 
 pub fn WlBorderState.set_width(mut b: WlBorderState, win: u32, width: i32) -> WlBorderState {
-    let packed = (win.to_u64() << 32) | (width.to_u32().to_u64() & 4294967295u64)
+    let packed = (win.to_u64() << 32) | (width.to_u32().to_u64() & U32_MASK)
     let i: u64 = 0
     while i < b.count {
         if (b.entries[i] >> 32).to_u32() == win {
@@ -86,7 +87,7 @@ pub fn WlBorderState.set_width(mut b: WlBorderState, win: u32, width: i32) -> Wl
 }
 
 pub fn WlBorderState.color_code(b: WlBorderState, win: u32) -> u8 {
-    match wl_border_index(b, win) {
+    match wayland_border_index(b, win) {
         .Some(i) => {
             let bit = i * 2u64
             ((b.colors[bit / 64u64] >> (bit % 64u64)) & 3u64).to_u8()
@@ -96,13 +97,13 @@ pub fn WlBorderState.color_code(b: WlBorderState, win: u32) -> u8 {
 }
 
 pub fn WlBorderState.set_color_code(mut b: WlBorderState, win: u32, code: u8) -> WlBorderState {
-    match wl_border_index(b, win) {
+    match wayland_border_index(b, win) {
         .Some(i) => {
             let bit = i * 2u64
             let w = bit / 64u64
             let shift = bit % 64u64
             let mask = 3u64 << shift
-            let inv = mask ^ 18446744073709551615u64
+            let inv = mask ^ U64_MAX
             b.colors[w] = (b.colors[w] & inv) | ((code.to_u64() & 3u64) << shift)
         }
         .None => {}
@@ -111,7 +112,7 @@ pub fn WlBorderState.set_color_code(mut b: WlBorderState, win: u32, code: u8) ->
 }
 
 pub fn WlBorderState.is_floating(b: WlBorderState, win: u32) -> bool {
-    match wl_border_index(b, win) {
+    match wayland_border_index(b, win) {
         .Some(i) => {
             let word = b.floating[i / 64u64]
             (word >> (i % 64u64)) & 1u64 != 0u64
@@ -121,14 +122,14 @@ pub fn WlBorderState.is_floating(b: WlBorderState, win: u32) -> bool {
 }
 
 pub fn WlBorderState.set_floating(mut b: WlBorderState, win: u32, floating: bool) -> WlBorderState {
-    match wl_border_index(b, win) {
+    match wayland_border_index(b, win) {
         .Some(i) => {
             let w = i / 64u64
             let mask = 1u64 << (i % 64u64)
             if floating {
                 b.floating[w] = b.floating[w] | mask
             } else {
-                b.floating[w] = b.floating[w] & (mask ^ 18446744073709551615u64)
+                b.floating[w] = b.floating[w] & (mask ^ U64_MAX)
             }
         }
         .None => {}
@@ -138,7 +139,7 @@ pub fn WlBorderState.set_floating(mut b: WlBorderState, win: u32, floating: bool
 
 /// Repaint one tracked window's border for its current focus state, if its
 /// applied colour code differs from the requested one.
-fn wl_paint_border(
+fn wayland_paint_border(
     handle: u64, win: u32, focused: bool,
     colors_cell: std.cell.Cell<BackendColors>,
     borders_cell: std.cell.Cell<WlBorderState>,
@@ -156,7 +157,7 @@ fn wl_paint_border(
 }
 
 /// Repaint every tracked window after a theme change.
-fn wl_repaint_all_borders(
+fn wayland_repaint_all_borders(
     handle: u64,
     colors_cell: std.cell.Cell<BackendColors>,
     borders_cell: std.cell.Cell<WlBorderState>,
@@ -170,7 +171,7 @@ fn wl_repaint_all_borders(
     let i: u64 = 0
     while i < cur.count && i < WL_BORDER_CAP {
         let win = (cur.entries[i] >> 32).to_u32()
-        let width = (cur.entries[i] & 4294967295u64).to_u32().to_i32()
+        let width = (cur.entries[i] & U32_MASK).to_u32().to_i32()
         let applied = WlBorderState.color_code(cur, win)
         let was_focused = if applied == 0u8 { focused == win } else { applied != normal_code }
         let code = BorderColor.code(border_color_for(
@@ -186,7 +187,7 @@ fn wl_repaint_all_borders(
 /// Apply a resolved keyboard layout plan to the Wayland/DRM host keymap
 /// (xkb_keymap_new_from_names + wl_keyboard.keymap re-send). Shared by the
 /// nested Wayland backend and the DRM/KMS backend.
-pub fn wl_apply_keyboard_layout(handle: u64, plan: KeyboardLayoutPlan) needs { WlHost } {
+pub fn wayland_apply_keyboard_layout(handle: u64, plan: KeyboardLayoutPlan) needs { WlHost } {
     let keymap = layout_keymap_plan(plan)
     let options = match keymap.options {
         .Some(value) => value,
@@ -197,7 +198,7 @@ pub fn wl_apply_keyboard_layout(handle: u64, plan: KeyboardLayoutPlan) needs { W
     )
 }
 
-pub fn wl_set_colors(
+pub fn wayland_set_colors(
     handle: u64, theme: str,
     colors_cell: std.cell.Cell<BackendColors>,
     borders_cell: std.cell.Cell<WlBorderState>,
@@ -206,20 +207,20 @@ pub fn wl_set_colors(
     let next = BackendColors.for_theme(theme)
     if next != std.cell.Cell.get(colors_cell) {
         std.cell.Cell.set(colors_cell, next)
-        wl_repaint_all_borders(handle, colors_cell, borders_cell, focused_cell)
+        wayland_repaint_all_borders(handle, colors_cell, borders_cell, focused_cell)
     }
 }
 
 /// Apply one effect to the Wayland/DRM host with focus/placement-aware
 /// border colours. `SetBorder` and `SetBorderColor` share per-window state;
 /// `FocusWin`/`UnfocusWin` repaint the old and new focused borders.
-pub fn wl_apply_effect_tracked(
-    handle: u64, one: Effect,
+pub fn wayland_apply_effect_tracked(
+    handle: u64, effect: Effect,
     colors: std.cell.Cell<BackendColors>,
     borders: std.cell.Cell<WlBorderState>,
     focused: std.cell.Cell<u32>,
 ) needs { WlHost } {
-    match one {
+    match effect {
         .SetBorder { win, width } => {
             let cur = std.cell.Cell.get(borders)
             let palette = std.cell.Cell.get(colors)
@@ -263,25 +264,25 @@ pub fn wl_apply_effect_tracked(
             let old = std.cell.Cell.get(focused)
             if old != win {
                 std.cell.Cell.set(focused, win)
-                wl_paint_border(handle, old, false, colors, borders)
-                wl_paint_border(handle, win, true, colors, borders)
+                wayland_paint_border(handle, old, false, colors, borders)
+                wayland_paint_border(handle, win, true, colors, borders)
             }
             let _ = WlHost.focus(handle, win)
         }
         .UnfocusWin(win) => {
             if std.cell.Cell.get(focused) == win { std.cell.Cell.set(focused, 0u32) }
-            wl_paint_border(handle, win, false, colors, borders)
+            wayland_paint_border(handle, win, false, colors, borders)
             let _ = WlHost.focus(handle, 0u32)
         }
-        other => apply_wl_effect(handle, other, 0u32),
+        other => apply_wayland_effect(handle, other, 0u32),
     }
 }
 
 /// Apply one backend-neutral effect to a Wayland host handle. Shared by the
 /// nested Wayland backend and the DRM/KMS backend: the compositor operations
 /// are identical; only the host handle and the configured border color differ.
-pub fn apply_wl_effect(handle: u64, one: Effect, border_pixel: u32) needs { WlHost } {
-    match one {
+pub fn apply_wayland_effect(handle: u64, effect: Effect, border_pixel: u32) needs { WlHost } {
+    match effect {
         .Configure { win, rect } => {
             let _ = WlHost.configure(handle, win, rect.x, rect.y, rect.w, rect.h)
         }
@@ -333,7 +334,7 @@ pub fn apply_wl_effect(handle: u64, one: Effect, border_pixel: u32) needs { WlHo
 }
 
 /// Create a Wayland bar/overlay surface and remember its id for button routing.
-pub fn wl_create_bar(handle: u64, rect: Rect, bars: std.cell.Cell<WlBarList>) -> u32 needs { WlHost } {
+pub fn wayland_create_bar(handle: u64, rect: Rect, bars: std.cell.Cell<WlBarList>) -> u32 needs { WlHost } {
     let win = WlHost.create_bar(handle, rect.x, rect.y, rect.w, rect.h)
     if win == 0u32 { return 0u32 }
     std.cell.Cell.set(bars, WlBarList.push(std.cell.Cell.get(bars), win))
@@ -417,7 +418,7 @@ pub fn wayland_apply_monitor_config(
         bo.transform = o.transform.clone()
         bo.refresh_milli = o.refresh
         outs.push(bo)
-        let refresh = if o.refresh > 0u32 { o.refresh } else { 60000u32 }
+        let refresh = if o.refresh > 0u32 { o.refresh } else { DEFAULT_REFRESH_MILLIHZ }
         modes.insert(o.name.clone(), [(w.to_u32(), h.to_u32(), refresh)])
         i += 1u64
     }
@@ -452,7 +453,7 @@ pub fn wayland_apply_monitor_config(
             .Some(r) => r.h,
             .None => cur_h,
         };
-        let cur_refresh = if o.refresh > 0u32 { o.refresh.to_i32() } else { 60000i32 }
+        let cur_refresh = if o.refresh > 0u32 { o.refresh.to_i32() } else { DEFAULT_REFRESH_MILLIHZ.to_i32() }
         let want_refresh = match patch.refresh_rate {
             .Some(hz) => (hz * 1000.0 + 0.5).to_i32(),
             .None => cur_refresh,
@@ -500,23 +501,23 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
 
     fn flush() { let _ = WlHost.flush(handle) }
 
-    fn apply(one: Effect) {
-        match one.clone() {
+    fn apply(effect: Effect) {
+        match effect.clone() {
             .KillWin(win) => {
                 std.cell.Cell.set(bars,
                     WlBarList.remove(std.cell.Cell.get(bars), win))
             }
             _ => {}
         }
-        wl_apply_effect_tracked(handle, one, colors, borders, focused)
+        wayland_apply_effect_tracked(handle, effect, colors, borders, focused)
     }
 
     fn set_colors(theme: str) {
-        wl_set_colors(handle, theme, colors, borders, focused)
+        wayland_set_colors(handle, theme, colors, borders, focused)
     }
 
     fn set_keyboard_layout(plan: KeyboardLayoutPlan) {
-        wl_apply_keyboard_layout(handle, plan)
+        wayland_apply_keyboard_layout(handle, plan)
     }
 
     fn sync_modal_atom(win: u32, modal: bool) {
@@ -568,11 +569,11 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
 
     fn create_bar(mon_id: u64, rect: Rect) -> u32 {
         let _ = mon_id
-        wl_create_bar(handle, rect, bars)
+        wayland_create_bar(handle, rect, bars)
     }
 
     fn create_overlay(rect: Rect) -> u32 {
-        wl_create_bar(handle, rect, bars)
+        wayland_create_bar(handle, rect, bars)
     }
 
     fn paint_bar(win: u32, list: PaintList) {

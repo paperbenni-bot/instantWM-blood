@@ -7,28 +7,31 @@ pub const DEFAULT_SCRATCHPAD_NAME: str = "instantwm_scratchpad"
 pub const DEFAULT_EDGE_SCRATCHPAD_NAME: str = "instantwm_edge_scratchpad"
 pub const FLOAT_STEP_PX: i32 = 40
 
-fn get_client(m: Model, win: u32) -> Option<Client> {
+/// Look up the managed client `win` in any monitor's client list.
+fn floating_client_by_window(m: Model, win: u32) -> Option<Client> {
     match Model.client_location(m, win) {
         .Some((mi, ci)) => match m.monitors.get_cloned(mi) {
-            .Some(mon) => mon.clients.get_cloned(ci),
+            .Some(monitor) => monitor.clients.get_cloned(ci),
             .None => .None,
         },
         .None => .None,
     }
 }
 
-fn put_client(mut m: Model, win: u32, new_client: Client) {
+/// Replace the stored client record for `win` in its owning monitor.
+fn store_client(mut m: Model, win: u32, new_client: Client) {
     let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return }
-    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return }
-    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, new_client)
-    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    let monitor = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return }
+    monitor.clients = clients_replace_at(std.mem.take(mut monitor.clients), ci, new_client)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, monitor)
 }
 
-fn work_of(m: Model, win: u32) -> Rect {
+/// Work area of the monitor that owns `win`.
+fn work_area_for_client(m: Model, win: u32) -> Rect {
     match Model.monitor_of_client(m, win) {
         .Some(id) => match Model.monitor_index(m, id) {
             .Some(mi) => match m.monitors.get_view(mi) {
-                .Some(mon) => Monitor.work_rect(mon),
+                .Some(monitor) => Monitor.work_rect(monitor),
                 .None => Rect { x: 0, y: 0, w: 1, h: 1 },
             },
             .None => Rect { x: 0, y: 0, w: 1, h: 1 },
@@ -37,11 +40,12 @@ fn work_of(m: Model, win: u32) -> Rect {
     }
 }
 
-fn mon_rect_of(m: Model, win: u32) -> Rect {
+/// Full monitor rectangle of the monitor that owns `win`.
+fn monitor_rect_for_client(m: Model, win: u32) -> Rect {
     match Model.monitor_of_client(m, win) {
         .Some(id) => match Model.monitor_index(m, id) {
             .Some(mi) => match m.monitors.get_view(mi) {
-                .Some(mon) => mon.rect,
+                .Some(monitor) => monitor.rect,
                 .None => Rect { x: 0, y: 0, w: 1, h: 1 },
             },
             .None => Rect { x: 0, y: 0, w: 1, h: 1 },
@@ -50,11 +54,12 @@ fn mon_rect_of(m: Model, win: u32) -> Rect {
     }
 }
 
-fn visible_content_of(m: Model, win: u32) -> Rect {
+/// Visible content rect (work area) of the monitor that owns `win`.
+fn visible_content_for_client(m: Model, win: u32) -> Rect {
     match Model.monitor_of_client(m, win) {
         .Some(id) => match Model.monitor_index(m, id) {
             .Some(mi) => match m.monitors.get_view(mi) {
-                .Some(mon) => Monitor.visible_content_rect(mon),
+                .Some(monitor) => Monitor.visible_content_rect(monitor),
                 .None => Rect { x: 0, y: 0, w: FALLBACK_OUTPUT_W, h: FALLBACK_OUTPUT_H },
             },
             .None => Rect { x: 0, y: 0, w: FALLBACK_OUTPUT_W, h: FALLBACK_OUTPUT_H },
@@ -67,14 +72,14 @@ fn visible_content_of(m: Model, win: u32) -> Rect {
 /// leaves a client-maximized presentation, preserves FakeActive.
 pub fn set_placement(mut m: Model, win: u32, floating: bool) -> Vec<Effect> {
     let effects: Vec<Effect> = []
-    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return effects }
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return effects }
     if ClientMode.is_true_fullscreen(c.mode) {
         c.mode = ClientMode.restore_mode(c.mode)
     }
     if ClientMode.is_maximized(c.mode) {
         c.mode = ClientMode.with_maximized(c.mode, false)
     }
-    let work = work_of(m.clone(), win)
+    let work = work_area_for_client(m.clone(), win)
     if floating && c.mode.placement != .Floating {
         c.mode.placement = .Floating
         let r = Client.resolve_float_rect(c, work)
@@ -83,7 +88,7 @@ pub fn set_placement(mut m: Model, win: u32, floating: bool) -> Vec<Effect> {
     } else if !floating {
         c.mode.placement = .Tiling
     }
-    put_client(mut m, win, c)
+    store_client(mut m, win, c)
     effects.push(Model.border_color_effect(m, win))
     effects
 }
@@ -91,7 +96,7 @@ pub fn set_placement(mut m: Model, win: u32, floating: bool) -> Vec<Effect> {
 /// toggle_floating: no-op for edge scratchpads and true fullscreen.
 /// placement != Floating (or fixed-size) -> float; else -> tile.
 pub fn toggle_floating(mut m: Model, win: u32) -> Vec<Effect> {
-    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
     if ClientMode.is_true_fullscreen(c.mode) { return [] }
     match c.scratchpad.clone() {
         .Some(sp) => { if sp.direction.is_some() { return [] } }
@@ -107,13 +112,13 @@ pub fn toggle_floating(mut m: Model, win: u32) -> Vec<Effect> {
 /// Center a floating window in the work area. No-op for tiled-placement
 /// windows under a Tiled presentation, edge scratchpads, oversized floats.
 pub fn center_window(mut m: Model, win: u32) -> Vec<Effect> {
-    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
     if c.mode.placement != .Floating { return [] }
     match c.scratchpad.clone() {
         .Some(sp) => { if sp.direction.is_some() { return [] } }
         .None => {}
     }
-    let work = work_of(m.clone(), win)
+    let work = work_area_for_client(m.clone(), win)
     if c.geo.w >= work.w || c.geo.h >= work.h { return [] }
     let r = Rect {
         x: work.x + (work.w - c.geo.w) / 2,
@@ -122,15 +127,15 @@ pub fn center_window(mut m: Model, win: u32) -> Vec<Effect> {
     }
     Client.update_geometry(mut c, r)
     Client.save_floating_geometry(mut c, r, work)
-    put_client(mut m, win, c)
+    store_client(mut m, win, c)
     [.Configure { win, rect: r }]
 }
 
 /// Keyboard floating move by a step, clamped inside the monitor rect.
 pub fn float_move_step(mut m: Model, win: u32, dx: i32, dy: i32) -> Vec<Effect> {
-    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
     if !ClientMode.is_normal_floating(c.mode) { return [] }
-    let mrect = mon_rect_of(m.clone(), win)
+    let mrect = monitor_rect_for_client(m.clone(), win)
     let r = c.geo
     r.x += dx
     r.y += dy
@@ -139,14 +144,14 @@ pub fn float_move_step(mut m: Model, win: u32, dx: i32, dy: i32) -> Vec<Effect> 
     if Rect.right(r) > Rect.right(mrect) { r.x = Rect.right(mrect) - r.w }
     if Rect.bottom(r) > Rect.bottom(mrect) { r.y = Rect.bottom(mrect) - r.h }
     Client.update_geometry(mut c, r)
-    Client.save_floating_geometry(mut c, r, work_of(m.clone(), win))
-    put_client(mut m, win, c)
+    Client.save_floating_geometry(mut c, r, work_area_for_client(m.clone(), win))
+    store_client(mut m, win, c)
     [.Configure { win, rect: r }, .WarpPointer { x: Rect.center_x(r), y: Rect.center_y(r) }]
 }
 
 /// Keyboard floating resize by a step (resets snap first).
 pub fn float_resize_step(mut m: Model, win: u32, dw: i32, dh: i32) -> Vec<Effect> {
-    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
     if !ClientMode.is_normal_floating(c.mode) { return [] }
     c.snap = .None
     let r = c.geo
@@ -160,17 +165,17 @@ pub fn float_resize_step(mut m: Model, win: u32, dw: i32, dh: i32) -> Vec<Effect
         r.h = s.h
     }
     Client.update_geometry(mut c, r)
-    Client.save_floating_geometry(mut c, r, work_of(m.clone(), win))
-    put_client(mut m, win, c)
+    Client.save_floating_geometry(mut c, r, work_area_for_client(m.clone(), win))
+    store_client(mut m, win, c)
     [.Configure { win, rect: r }]
 }
 
 /// Advance the snap position in a direction. Entering a snap saves the
 /// floating geometry; Maximized snap zeroes the border; None restores.
 pub fn snap_advance(mut m: Model, win: u32, dir: Direction, default_border: i32) -> Vec<Effect> {
-    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
     if !ClientMode.is_normal_floating(c.mode) { return [] }
-    let work = work_of(m.clone(), win)
+    let work = work_area_for_client(m.clone(), win)
     if c.snap == .None {
         Client.save_floating_geometry(mut c, c.geo, work)
     }
@@ -201,7 +206,7 @@ pub fn snap_advance(mut m: Model, win: u32, dir: Direction, default_border: i32)
         }
     }
     let _ = default_border
-    put_client(mut m, win, c)
+    store_client(mut m, win, c)
     effects.push(Model.border_color_effect(m, win))
     effects
 }
@@ -213,8 +218,8 @@ pub fn snap_advance(mut m: Model, win: u32, dir: Direction, default_border: i32)
 /// Enter/leave fullscreen (WM-driven, e.g. toggle). Real fullscreen saves
 /// floating geometry and zeroes the border; fake stays layout-driven.
 pub fn set_fullscreen(mut m: Model, win: u32, on: bool) -> Vec<Effect> {
-    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
-    let work = work_of(m.clone(), win)
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let work = work_area_for_client(m.clone(), win)
     let effects: Vec<Effect> = []
     if on {
         if ClientMode.is_fullscreen(c.mode) { return effects }
@@ -231,7 +236,7 @@ pub fn set_fullscreen(mut m: Model, win: u32, on: bool) -> Vec<Effect> {
             effects.push(.SetFullscreenAtom { win, on: true })
             c.border_width = 0
             effects.push(.SetBorder { win, width: 0 })
-            let r = mon_rect_of(m.clone(), win)
+            let r = monitor_rect_for_client(m.clone(), win)
             Client.update_geometry(mut c, r)
             effects.push(.Configure { win, rect: r })
         }
@@ -245,14 +250,14 @@ pub fn set_fullscreen(mut m: Model, win: u32, on: bool) -> Vec<Effect> {
             effects.push(.SetBorder { win, width: c.border_width })
         }
     }
-    put_client(mut m, win, c)
+    store_client(mut m, win, c)
     effects.push(Model.border_color_effect(m, win))
     effects
 }
 
 /// The toggle_fake_fullscreen action on the selected window.
 pub fn toggle_fake_fullscreen(mut m: Model, win: u32) -> Vec<Effect> {
-    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
     let before = c.mode
     c.mode = ClientMode.toggle_fake(c.mode)
     let effects: Vec<Effect> = []
@@ -263,11 +268,11 @@ pub fn toggle_fake_fullscreen(mut m: Model, win: u32) -> Vec<Effect> {
         effects.push(.SetFullscreenAtom { win, on: false })
     }
     if ClientMode.is_true_fullscreen(c.mode) && !ClientMode.is_true_fullscreen(before) {
-        let r = mon_rect_of(m.clone(), win)
+        let r = monitor_rect_for_client(m.clone(), win)
         Client.update_geometry(mut c, r)
         effects.push(.Configure { win, rect: r })
     }
-    put_client(mut m, win, c)
+    store_client(mut m, win, c)
     effects.push(Model.border_color_effect(m, win))
     effects
 }
@@ -281,11 +286,11 @@ pub fn toggle_fake_fullscreen(mut m: Model, win: u32) -> Vec<Effect> {
 pub fn app_maximize_request(
     mut m: Model, win: u32, on: bool, presentation_is_floating: bool,
 ) -> Vec<Effect> {
-    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
     if on && (c.is_fixed_size || c.transient_for.is_some() || Client.is_scratchpad(c)) {
         return []
     }
-    let work = work_of(m.clone(), win)
+    let work = work_area_for_client(m.clone(), win)
     let effects: Vec<Effect> = []
     if presentation_is_floating {
         let was_maximized = ClientMode.has_maximized_presentation(c.mode)
@@ -337,7 +342,7 @@ pub fn app_maximize_request(
     }
     let vert = ClientMode.protocol_maximized(c.mode, presentation_is_floating)
     effects.push(.SetMaximizedAtom { win, vert, horz: vert })
-    put_client(mut m, win, c)
+    store_client(mut m, win, c)
     effects.push(Model.border_color_effect(m, win))
     effects
 }
@@ -378,25 +383,26 @@ pub fn scratchpad_snapshot_of(c: Client, monitor_id: u64) -> ScratchpadSnapshot 
     }
 }
 
-fn apply_snapshot(move c: Client, s: ScratchpadSnapshot) -> Client {
-    c.tags = s.tags
-    c.mode = s.mode
-    c.is_sticky = s.is_sticky
-    c.is_locked = s.is_locked
-    c.snap = s.snap
-    c.geo = s.geo
-    c.old_geo = s.old_geo
-    c.border_width = s.border_width
-    c.old_border_width = s.old_border_width
-    c.saved_float = s.saved_float
-    c.preferred_size = s.preferred_size
-    c
+/// Restore a client's fields from a scratchpad promotion snapshot.
+fn apply_snapshot(move client: Client, snapshot: ScratchpadSnapshot) -> Client {
+    client.tags = snapshot.tags
+    client.mode = snapshot.mode
+    client.is_sticky = snapshot.is_sticky
+    client.is_locked = snapshot.is_locked
+    client.snap = snapshot.snap
+    client.geo = snapshot.geo
+    client.old_geo = snapshot.old_geo
+    client.border_width = snapshot.border_width
+    client.old_border_width = snapshot.old_border_width
+    client.saved_float = snapshot.saved_float
+    client.preferred_size = snapshot.preferred_size
+    client
 }
 
 /// Regular scratchpad geometry: centered 50% x 60% of visible content,
 /// borders included in the percentage (Rust `default_regular_scratchpad_rect`).
 pub fn scratchpad_regular_rect(content: Rect, border: i32) -> Rect {
-    match regular_scratchpad_rect(content, border, 50u32, 60u32) {
+    match regular_scratchpad_rect(content, border, DEFAULT_SCRATCHPAD_WIDTH_PERCENT, DEFAULT_SCRATCHPAD_HEIGHT_PERCENT) {
         .Ok(r) => r,
         .Err(_) => Rect { x: content.x, y: content.y, w: 1, h: 1 },
     }
@@ -406,7 +412,7 @@ pub fn scratchpad_regular_rect(content: Rect, border: i32) -> Rect {
 /// window, so the returned client rect subtracts the border. Rejects
 /// percentages outside 1..=100 and an empty content area.
 pub fn regular_scratchpad_rect(
-    content: Rect, border_in: i32, width_percent: u32, height_percent: u32,
+    content: Rect, border_width: i32, width_percent: u32, height_percent: u32,
 ) -> Result<Rect, str> {
     if width_percent < 1u32 || width_percent > 100u32 || height_percent < 1u32 || height_percent > 100u32 {
         return Result.Err("scratchpad width and height must be between 1 and 100 percent")
@@ -414,7 +420,7 @@ pub fn regular_scratchpad_rect(
     if content.w < 1i32 || content.h < 1i32 {
         return Result.Err("scratchpad monitor has no usable content area")
     }
-    let border = if border_in < 0i32 { 0i32 } else { border_in }
+    let border = if border_width < 0i32 { 0i32 } else { border_width }
     let min_total = 2i64 * border.to_i64() + 1i64
     let tw0 = content.w.to_i64() * width_percent.to_i64() / 100i64
     let tw1 = if tw0 < min_total { min_total } else { tw0 }
@@ -449,42 +455,51 @@ pub fn scratchpad_resize_rect(
     regular_scratchpad_rect(content, c.border_width, width_percent, height_percent)
 }
 
+/// Edge scratchpad cross-axis content margins (px) and slide-axis divisor.
+const EDGE_MARGIN_X: i32 = 20
+const EDGE_MARGIN_Y: i32 = 40
+const EDGE_SLIDE_DIVISOR: i32 = 3
+
+/// Default regular-scratchpad size as a percentage of the visible content.
+const DEFAULT_SCRATCHPAD_WIDTH_PERCENT: u32 = 50
+const DEFAULT_SCRATCHPAD_HEIGHT_PERCENT: u32 = 60
+
 /// Nonzero dimension: slide endpoints must stay valid on tiny monitors.
-fn edge_dim(v: i32) -> i32 { if v < 1 { 1 } else { v } }
+fn min_edge_size(v: i32) -> i32 { if v < 1 { 1 } else { v } }
 
 /// Edge scratchpad shown geometry: spans content minus margins on the
 /// cross axis; requested size along the slide axis (default 1/3 span).
 /// Margins and spans are clamped like Rust EdgeSlideRects::new so degenerate
 /// monitor content still yields a nonzero, contained rectangle.
-pub fn edge_shown_rect(content_in: Rect, dir: EdgeDirection, border_in: i32) -> Rect {
+pub fn edge_shown_rect(content_area: Rect, dir: EdgeDirection, border_width: i32) -> Rect {
     let content = Rect {
-        x: content_in.x, y: content_in.y,
-        w: if content_in.w < 1 { 1 } else { content_in.w },
-        h: if content_in.h < 1 { 1 } else { content_in.h },
+        x: content_area.x, y: content_area.y,
+        w: if content_area.w < 1 { 1 } else { content_area.w },
+        h: if content_area.h < 1 { 1 } else { content_area.h },
     }
-    let margin_x = if 20 < (content.w - 1) / 2 { 20 } else { (content.w - 1) / 2 }
-    let margin_y = if 40 < (content.h - 1) / 2 { 40 } else { (content.h - 1) / 2 }
+    let margin_x = if EDGE_MARGIN_X < (content.w - 1) / 2 { EDGE_MARGIN_X } else { (content.w - 1) / 2 }
+    let margin_y = if EDGE_MARGIN_Y < (content.h - 1) / 2 { EDGE_MARGIN_Y } else { (content.h - 1) / 2 }
     let span_w = content.w - 2 * margin_x
     let span_h = content.h - 2 * margin_y
     let horizontal = if span_w < 1 { 1 } else { span_w }
     let vertical = if span_h < 1 { 1 } else { span_h }
-    let border = if border_in < 0 { 0 } else { border_in }
+    let border = if border_width < 0 { 0 } else { border_width }
     match dir {
         .Top => {
-            let h = content.h / 3
-            Rect { x: content.x + margin_x + border, y: content.y + border, w: edge_dim(horizontal - 2 * border), h: edge_dim(h - 2 * border) }
+            let h = content.h / EDGE_SLIDE_DIVISOR
+            Rect { x: content.x + margin_x + border, y: content.y + border, w: min_edge_size(horizontal - 2 * border), h: min_edge_size(h - 2 * border) }
         }
         .Bottom => {
-            let h = content.h / 3
-            Rect { x: content.x + margin_x + border, y: Rect.bottom(content) - h + border, w: edge_dim(horizontal - 2 * border), h: edge_dim(h - 2 * border) }
+            let h = content.h / EDGE_SLIDE_DIVISOR
+            Rect { x: content.x + margin_x + border, y: Rect.bottom(content) - h + border, w: min_edge_size(horizontal - 2 * border), h: min_edge_size(h - 2 * border) }
         }
         .Left => {
-            let w = content.w / 3
-            Rect { x: content.x + border, y: content.y + margin_y + border, w: edge_dim(w - 2 * border), h: edge_dim(vertical - 2 * border) }
+            let w = content.w / EDGE_SLIDE_DIVISOR
+            Rect { x: content.x + border, y: content.y + margin_y + border, w: min_edge_size(w - 2 * border), h: min_edge_size(vertical - 2 * border) }
         }
         .Right => {
-            let w = content.w / 3
-            Rect { x: Rect.right(content) - w + border, y: content.y + margin_y + border, w: edge_dim(w - 2 * border), h: edge_dim(vertical - 2 * border) }
+            let w = content.w / EDGE_SLIDE_DIVISOR
+            Rect { x: Rect.right(content) - w + border, y: content.y + margin_y + border, w: min_edge_size(w - 2 * border), h: min_edge_size(vertical - 2 * border) }
         }
     }
 }
@@ -509,10 +524,10 @@ pub const EMPHASIZED_ANIMATION_MS: u64 = 233
 /// it from the target monitor before attaching the pad).
 fn scratchpad_restore_target(m: Model, win: u32) -> Option<u32> {
     match Model.monitor_of_client(m.clone(), win) {
-        .Some(mon_id) => match Model.monitor_index(m.clone(), mon_id) {
+        .Some(monitor_id) => match Model.monitor_index(m.clone(), monitor_id) {
             .Some(mi) => match m.monitors.get_view(mi) {
-                .Some(mon) => match mon.selected {
-                    .Some(sel) => if sel != win { Option<u32>.Some(sel) } else { Option<u32>.None },
+                .Some(monitor) => match monitor.selected {
+                    .Some(selected_window) => if selected_window != win { Option<u32>.Some(selected_window) } else { Option<u32>.None },
                     .None => Option<u32>.None,
                 },
                 .None => Option<u32>.None,
@@ -525,14 +540,14 @@ fn scratchpad_restore_target(m: Model, win: u32) -> Option<u32> {
 
 /// Top of a monitor's persistent stacking order excluding `exclude`
 /// (Rust `z_order().iter_top_to_bottom()`; raise pushes to the end here).
-fn scratchpad_top_of_z_order(m: Model, mon_id: u64, exclude: u32) -> Option<u32> {
-    match Model.monitor_index(m.clone(), mon_id) {
+fn scratchpad_top_of_z_order(m: Model, monitor_id: u64, exclude: u32) -> Option<u32> {
+    match Model.monitor_index(m.clone(), monitor_id) {
         .Some(mi) => match m.monitors.get_view(mi) {
-            .Some(mon) => {
-                let i = mon.z_order.len()
+            .Some(monitor) => {
+                let i = monitor.z_order.len()
                 while i > 0 {
                     i -= 1
-                    let w = mon.z_order[i]
+                    let w = monitor.z_order[i]
                     if w != exclude { return Option<u32>.Some(w) }
                 }
                 Option<u32>.None
@@ -548,17 +563,17 @@ fn scratchpad_top_of_z_order(m: Model, mon_id: u64, exclude: u32) -> Option<u32>
 /// top of the z-order; `focus_resolve` then falls back to per-tag MRU, the
 /// first visible client and finally modal redirection.
 fn scratchpad_restore_focus_effects(mut m: Model, win: u32, preferred: Option<u32>) -> Vec<Effect> {
-    let mon_id = match Model.monitor_of_client(m.clone(), win) { .Some(id) => id, .None => return [] }
-    let mi = match Model.monitor_index(m.clone(), mon_id) { .Some(i) => i, .None => return [] }
-    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
-    if mon.selected != Option<u32>.Some(win) { return [] }
+    let monitor_id = match Model.monitor_of_client(m.clone(), win) { .Some(id) => id, .None => return [] }
+    let mi = match Model.monitor_index(m.clone(), monitor_id) { .Some(i) => i, .None => return [] }
+    let monitor = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    if monitor.selected != Option<u32>.Some(win) { return [] }
     let requested = match preferred {
         .Some(w) => Option<u32>.Some(w),
-        .None => scratchpad_top_of_z_order(m.clone(), mon_id, win),
+        .None => scratchpad_top_of_z_order(m.clone(), monitor_id, win),
     }
-    let target = focus_resolve(m.clone(), mon_id, requested)
-    let (_, fx) = focus_commit(mut m, mon_id, target)
-    fx
+    let target = focus_resolve(m.clone(), monitor_id, requested)
+    let (_, effects) = focus_commit(mut m, monitor_id, target)
+    effects
 }
 
 /// CoreState focus hand-off after a scratchpad is concealed, tracking
@@ -566,27 +581,27 @@ fn scratchpad_restore_focus_effects(mut m: Model, win: u32, preferred: Option<u3
 pub fn scratchpad_restore_focus_state(
     mut s: CoreState, win: u32, preferred: Option<u32>,
 ) -> Vec<Effect> {
-    let mon_id = match Model.monitor_of_client(s.model.clone(), win) { .Some(id) => id, .None => return [] }
-    let mi = match Model.monitor_index(s.model.clone(), mon_id) { .Some(i) => i, .None => return [] }
-    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
-    if mon.selected != Option<u32>.Some(win) { return [] }
+    let monitor_id = match Model.monitor_of_client(s.model.clone(), win) { .Some(id) => id, .None => return [] }
+    let mi = match Model.monitor_index(s.model.clone(), monitor_id) { .Some(i) => i, .None => return [] }
+    let monitor = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    if monitor.selected != Option<u32>.Some(win) { return [] }
     let requested = match preferred {
         .Some(w) => Option<u32>.Some(w),
-        .None => scratchpad_top_of_z_order(s.model.clone(), mon_id, win),
+        .None => scratchpad_top_of_z_order(s.model.clone(), monitor_id, win),
     }
     let previous = CoreState.selected_window(s)
-    let target = focus_resolve(s.model.clone(), mon_id, requested)
-    focus_commit_with_previous(mut s, mon_id, previous, target)
+    let target = focus_resolve(s.model.clone(), monitor_id, requested)
+    focus_commit_with_previous(mut s, monitor_id, previous, target)
 }
 
 /// Logical concealment of a visible scratchpad: empty tags take it out of every
 /// tag view (and the bar). Focus hand-off stays a separate policy step.
 pub fn scratchpad_conceal(mut m: Model, win: u32) -> bool {
-    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return false }
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return false }
     if !Client.is_scratchpad(c.clone()) || !Client.is_scratchpad_visible(c.clone()) { return false }
     c.tags = tag_raw(tag_empty())
     Client.set_scratchpad_sliding_out(mut c, false)
-    put_client(mut m, win, c)
+    store_client(mut m, win, c)
     true
 }
 
@@ -597,7 +612,7 @@ pub fn promote_to_scratchpad(
 ) -> Vec<Effect> {
     if !scratchpad_name_valid(name.clone()) { return [] }
     if m.scratchpad_find(name.clone()).is_some() { return [] }
-    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
     if Client.is_scratchpad(c) { return [] }
     // A scratchpad is a free-positioned overlay: fullscreen/maximized
     // presentation cannot survive the role change (Rust scratchpad_create
@@ -637,7 +652,7 @@ pub fn promote_to_scratchpad(
         Client.update_geometry(mut c, r)
         effects.push(.Configure { win, rect: r })
     }
-    put_client(mut m, win, c)
+    store_client(mut m, win, c)
     effects.push(Model.border_color_effect(m, win))
     effects
 }
@@ -655,7 +670,7 @@ pub fn show_scratchpad_geometry(c: Client, content: Rect) -> Rect {
 /// Show a scratchpad (reassigning it to the target monitor in the actions
 /// layer via move_client_to_monitor semantics for user shows).
 pub fn show_scratchpad(mut m: Model, win: u32, content: Rect) -> Vec<Effect> {
-    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
     if !Client.is_scratchpad(c) { return [] }
     // A show during the slide-out reverses it: clear the deferred-hide marker
     // even when the caller cannot see CoreState's pending list.
@@ -672,7 +687,7 @@ pub fn show_scratchpad(mut m: Model, win: u32, content: Rect) -> Vec<Effect> {
     c.tags = tag_raw(tag_scratchpad())
     let r = show_scratchpad_geometry(c, content)
     Client.update_geometry(mut c, r)
-    put_client(mut m, win, c)
+    store_client(mut m, win, c)
     // Rust animates edge shows with MoveResizeOptions::animate_to(233 ms).
     // Effect has no duration-carrying Configure, so the runtime applies its
     // default animation policy to this Configure.
@@ -687,52 +702,52 @@ pub fn scratchpad_show_focused(mut s: CoreState, win: u32) -> Vec<Effect> {
     let previous = CoreState.selected_window(s)
     let _ = Model.move_client_to_monitor(mut s.model, win, target_mon)
     let content = match CoreState.selected_monitor(s.clone()) {
-        .Some(mon) => Monitor.visible_content_rect(mon),
+        .Some(monitor) => Monitor.visible_content_rect(monitor),
         .None => return [],
     }
-    let fx = show_scratchpad_reversing(mut s, win, content)
-    let sel_mon = s.model.selected_mon
-    for e in focus_resolve_commit_previous(mut s, sel_mon, previous, Option<u32>.Some(win)).view_of() {
-        fx.push(e.clone())
+    let effects = show_scratchpad_reversing(mut s, win, content)
+    let selected_monitor_id = s.model.selected_mon
+    for e in focus_resolve_commit_previous(mut s, selected_monitor_id, previous, Option<u32>.Some(win)).view_of() {
+        effects.push(e.clone())
     }
     if s.config.window.ffm != .Off {
         match CoreState.client(s.clone(), win) {
-            .Some(c) => fx.push(.WarpPointer {
+            .Some(c) => effects.push(.WarpPointer {
                 x: Rect.center_x(c.geo), y: Rect.center_y(c.geo),
             }),
             .None => {}
         }
     }
-    fx
+    effects
 }
 
 /// Hide a scratchpad (logical hide; the backend unmaps via visibility).
 /// Consumes the one-shot restore target and hands focus back when the pad
 /// owned it.
 pub fn hide_scratchpad(mut m: Model, win: u32) -> Vec<Effect> {
-    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
     if !Client.is_scratchpad(c) { return [] }
-    let fx: Vec<Effect> = []
+    let effects: Vec<Effect> = []
     if scratchpad_conceal(mut m, win) {
-        fx.push(.UnmapWin(win))
+        effects.push(.UnmapWin(win))
         let restore = Model.take_scratchpad_restore_focus(mut m, win)
-        for e in scratchpad_restore_focus_effects(mut m, win, restore).view_of() { fx.push(e.clone()) }
+        for e in scratchpad_restore_focus_effects(mut m, win, restore).view_of() { effects.push(e.clone()) }
     }
-    fx
+    effects
 }
 
 /// CoreState logical hide of a (regular) scratchpad: conceal its tags, unmap
 /// and restore focus with last_client tracking (Rust hide_with_focus).
 pub fn hide_scratchpad_state(mut s: CoreState, win: u32) -> Vec<Effect> {
-    let c = match get_client(s.model.clone(), win) { .Some(c) => c, .None => return [] }
+    let c = match floating_client_by_window(s.model.clone(), win) { .Some(c) => c, .None => return [] }
     if !Client.is_scratchpad(c.clone()) { return [] }
-    let fx: Vec<Effect> = []
+    let effects: Vec<Effect> = []
     if scratchpad_conceal(mut s.model, win) {
-        fx.push(.UnmapWin(win))
+        effects.push(.UnmapWin(win))
         let restore = Model.take_scratchpad_restore_focus(mut s.model, win)
-        for e in scratchpad_restore_focus_state(mut s, win, restore).view_of() { fx.push(e.clone()) }
+        for e in scratchpad_restore_focus_state(mut s, win, restore).view_of() { effects.push(e.clone()) }
     }
-    fx
+    effects
 }
 
 /// Hide a scratchpad with the deferred edge slide-out. Edge-anchored pads
@@ -742,7 +757,7 @@ pub fn hide_scratchpad_state(mut s: CoreState, win: u32) -> Vec<Effect> {
 /// stays in the client while the hide is pending so the completion can hand
 /// focus back.
 pub fn hide_scratchpad_pending(mut s: CoreState, win: u32) -> Vec<Effect> {
-    let c = match get_client(s.model.clone(), win) { .Some(c) => c, .None => return [] }
+    let c = match floating_client_by_window(s.model.clone(), win) { .Some(c) => c, .None => return [] }
     if !Client.is_scratchpad(c) { return [] }
     let dir = match c.scratchpad.clone() {
         .Some(sp) => sp.direction,
@@ -753,12 +768,12 @@ pub fn hide_scratchpad_pending(mut s: CoreState, win: u32) -> Vec<Effect> {
         .Some(d) => {
             if !Client.is_scratchpad_visible(c) { return [] }
             if CoreState.has_pending_scratchpad_hide(s.clone(), win) { return [] }
-            let content = visible_content_of(s.model.clone(), win)
+            let content = visible_content_for_client(s.model.clone(), win)
             let shown = edge_shown_rect(content, d, c.border_width)
             let hidden = edge_hidden_rect(shown, content, d)
             Client.update_geometry(mut c, hidden)
             Client.set_scratchpad_sliding_out(mut c, true)
-            put_client(mut s.model, win, c)
+            store_client(mut s.model, win, c)
             CoreState.queue_pending_scratchpad_hide(mut s, win)
             // Rust animates the slide-out with the emphasized duration; the
             // Effect vocabulary cannot carry it, so this Configure uses the
@@ -780,12 +795,12 @@ pub fn show_scratchpad_reversing(mut s: CoreState, win: u32, content: Rect) -> V
 /// Thin wrapper over `CoreState.take_finished_scratchpad_hides`, which is the
 /// single entry point the runtime should call.
 pub fn finish_scratchpad_hides(mut s: CoreState, wins: Vec<u32>) -> Vec<Effect> {
-    let (_, fx) = CoreState.take_finished_scratchpad_hides(mut s, wins)
-    fx
+    let (_, effects) = CoreState.take_finished_scratchpad_hides(mut s, wins)
+    effects
 }
 
 pub fn toggle_scratchpad_visible(mut m: Model, win: u32, content: Rect) -> (Vec<Effect>, bool) {
-    match get_client(m.clone(), win) {
+    match floating_client_by_window(m.clone(), win) {
         .Some(c) => {
             if Client.is_scratchpad_visible(c) {
                 (hide_scratchpad(mut m, win), false)
@@ -802,7 +817,7 @@ pub fn toggle_scratchpad_visible(mut m: Model, win: u32, content: Rect) -> (Vec<
 pub fn restore_scratchpad_to_tags(
     mut m: Model, win: u32, explicit_tags: Option<u32>, fallback_tags: u32, num_tags: u32,
 ) -> Vec<Effect> {
-    let c = match get_client(m.clone(), win) { .Some(c) => c, .None => return [] }
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
     let sp = match c.scratchpad.clone() { .Some(s) => s.clone(), .None => return [] }
     let was_hidden = !Client.is_scratchpad_visible(c)
     let original_mon = sp.restore.monitor_id
@@ -820,7 +835,7 @@ pub fn restore_scratchpad_to_tags(
         }
     }
     c.is_hidden = false
-    put_client(mut m, win, c)
+    store_client(mut m, win, c)
     // Return to the pre-scratchpad monitor when it still exists. The tags
     // restored above are kept (reassign never retags, unlike
     // move_client_to_monitor).
@@ -846,16 +861,16 @@ pub fn restore_scratchpad_to_tags_state(
         .None => return [],
     }
     let previous_focus = CoreState.selected_window(s)
-    let fx = restore_scratchpad_to_tags(
+    let effects = restore_scratchpad_to_tags(
         mut s.model, win, explicit_tags, fallback_tags, num_tags,
     )
     if was_hidden {
-        let sel_mon = s.model.selected_mon
+        let selected_monitor_id = s.model.selected_mon
         for e in focus_resolve_commit_previous(
-            mut s, sel_mon, previous_focus, Option<u32>.Some(win),
+            mut s, selected_monitor_id, previous_focus, Option<u32>.Some(win),
         ).view_of() {
-            fx.push(e.clone())
+            effects.push(e.clone())
         }
     }
-    fx
+    effects
 }

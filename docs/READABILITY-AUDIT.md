@@ -16,6 +16,14 @@ A second pass is required for the files reserved for concurrent agents:
 `wayland_hostwin.c`, `wayland_host.h`, `wayland_tests.c`. Those files were read
 and audited below but not edited in this pass.
 
+**Second-pass update (branch `wt/readability2`, Blood 0.0.22):** the deferred
+items that live in non-concurrently-owned files were completed; see section 6
+for the exact changes, verification numbers, and the remaining items blocked
+by the excluded files (`runtime/runtime.blood`, `runtime/mouse_runtime.blood`,
+`ipc/ipc_server.blood`, `layout/layout.blood`, `layout/insertion_targets.blood`,
+`backend/wayland.blood`, `backend/wayland_tests.blood`, `wayland_host.h`,
+`wayland_*.c`, `ui/bar*.blood`).
+
 ## Verification (this worktree)
 
 - `BLOOD_CC=clang-19 blood check --db …` → `ok: check`
@@ -308,29 +316,44 @@ All line numbers are at this worktree's current HEAD + readability changes
 
 ## 4. Deferred rename proposal checklist (second pass)
 
-1. `fx_*` shared fixtures → `fixture_*` / `FIXTURE_RECT_800` (update
-   `backend/wayland_tests.blood` too); rename `test_fixtures_tests.blood` only
-   if a clearer test-batch convention exists.
-2. `fx` locals → `effects` in the reserved files (~247 occurrences);
-   `mon` → `monitor`, `sel` → `selected_tags`/`selection` (context-dependent),
-   `geo` field/locals → `rect`/`geometry` (careful with ABI-free structs only;
-   keep `Wmwl*` wire fields).
-3. `bar_win_of` → `monitor_of_bar_window`; `option_*_fp` → `*_fingerprint`;
-   named constants for `4294967295` sentinels/`0.000000001`/`10000`.
-4. `ipc_server.blood` `cc`/`kc`/`ic` params; `arrange.blood` `w_apply`;
-   `floating.blood` `_of`/`_in` helpers; `wayland_backend.blood` `one`.
-5. `x11_backend.blood` `HINT_US_*`/`HINT_P_*`, `WARN_*_CAP` slots, `unpack_lo`.
-6. `FfmMode` → `FocusFollowsMouseMode`; `FRect` → `FloatRect`;
-   `PendingTmpRule` → `PendingTemporaryRule`; `kbd_active` →
-   `active_keyboard_layout_index`.
-7. `wl_*` Wayland policy exports → `wayland_*`; `apply_wl_effect` →
-   `apply_wayland_effect`; update reserved callers/tests.
-8. C reserved files: `wayland_host.h` field abbreviations, `wayland_input.c`
-   `_ref`/`_decide` convention, `wayland_hostwin.c` `host_kb_*`/`host_ptr_*`,
-   `wayland_tests.c` `st_`/`tc_`/`tdm_`/`tin_` prefixes; keep all `wm_*`/
-   `wmwl_*`/`wmdbus_*` ABI names and `@repr(C)` layouts stable.
-9. Split the largest runtime/IPC/bar/insertion functions only after adding
-   regression tests around their contracts; do not mix with mechanical renames.
+Status in section 6; `DONE` = in allowed files, `PARTIAL`/`BLOCKED` = needs an
+excluded concurrent file.
+
+1. `DONE (except two)`: shared `fx_*` fixtures → `fixture_*` /
+   `FIXTURE_RECT_1920` everywhere except `fx_state_default` and `FX_RECT_800`
+   (called by excluded `backend/wayland_tests.blood`); the file name
+   `test_fixtures_tests.blood` was kept.
+2. `DONE (allowed files)`: `fx` locals → `effects` (including `fx2..fx4` and
+   `_fx` test locals), `mon`/`mon2` → `monitor`/`updated_monitor`, `sel` →
+   `selected_tags`/`selection`/`selector` (context-dependent), `geo` locals →
+   `geometry`/`monitor_rect` (struct fields such as `Client.geo`, wire fields
+   and `Wmwl*` untouched). Reserved runtime/ipc_server/bar/layout/wayland
+   files still have their old locals.
+3. `DONE (allowed files)`: `ALL_DESKTOPS_SENTINEL`, `ALL_DESKTOPS_U32`,
+   `DEFAULT_REFRESH_MILLIHZ`, `PLACEHOLDER_WINDOW_ID`, `SCROLL_FACTOR_SCALE`;
+   `bar_win_of`/`option_*_fp`/remaining sentinels live in excluded
+   `runtime/runtime.blood` and `runtime/mouse_runtime.blood`.
+4. `DONE (allowed files)`: `arrange.blood` `w_apply` → `apply_hints`;
+   `floating.blood` helpers renamed (`floating_client_by_window`,
+   `store_client`, `work_area_for_client`, `monitor_rect_for_client`,
+   `visible_content_for_client`, `min_edge_size`, `snapshot` param);
+   `wayland_backend.blood` `one` → `effect`. `ipc_server.blood` params are
+   excluded.
+5. `DONE`: `x11_backend.blood` `HINT_USER_*`/`HINT_PROGRAM_*`,
+   `WARN_SLOT_BORDER_CAP`/`WARN_SLOT_GRAB_CAP`, `unpack_low_u32`/
+   `unpack_high_u32`, shared `U32_MASK`/`U64_MAX`, `WM_HINTS_URGENCY`.
+6. `PARTIAL`: `FfmMode` → `FocusFollowsMouseMode` done; `FRect` →
+   `FloatRect`, `PendingTmpRule` → `PendingTemporaryRule`, `kbd_active` →
+   `active_keyboard_layout_index` blocked by excluded files.
+7. `PARTIAL`: `apply_wl_effect` → `apply_wayland_effect` and the local
+   `wayland_backend.blood` `wl_*` helpers → `wayland_*` done; `wl_*` exports
+   in excluded `backend/wayland.blood` and `backend/wayland_tests.blood`
+   remain.
+8. `BLOCKED`: C reserved files (`wayland_host.h`, `wayland_input.c`,
+   `wayland_hostwin.c`, `wayland_tests.c`, `x11_input.c`) were not touched;
+   all `wm_*`/`wmwl_*`/`wmdbus_*` ABI names and `@repr(C)` layouts are stable.
+9. `BLOCKED`: structural splits of the largest runtime/IPC/bar/insertion
+   functions were not mixed with mechanical renames.
 
 ## 5. Stable identifiers explicitly preserved
 
@@ -345,3 +368,130 @@ All line numbers are at this worktree's current HEAD + readability changes
   names) and `@repr(C)` field layouts.
 - Serialized enum/wire strings (e.g. `ActiveMode.name`, `LayoutCommand.name`,
   `WindowProtocol`/`WindowState` JSON values, Wayland event/role constants).
+
+## 6. Second pass — completed and remaining (branch `wt/readability2`)
+
+Second-pass work was done only in files not owned by the concurrent
+W6/protocol agents. Nothing was changed in `runtime/runtime.blood`,
+`runtime/mouse_runtime.blood`, `ipc/ipc_server.blood`, `layout/layout.blood`,
+`layout/insertion_targets.blood`, `backend/wayland.blood`,
+`backend/wayland_tests.blood`, `ui/bar.blood`, `ui/bar_runtime.blood`,
+`backend/wayland.blood`, `wayland_host.h`, any `wayland_*.c`,
+`PROTOCOLS.md`, or `TECH-DEBT.md`.
+
+### 6.1 Completed in allowed files
+
+- Shared fixtures: 25 `fx_*`/`FX_*` fixture symbols renamed to `fixture_*` /
+  `FIXTURE_RECT_1920` (556 occurrences across 28 test/bench/fuzz files,
+  including definitions and all internal uses in `test_fixtures_tests.blood`).
+  `FX_RECT_800` and `fx_state_default` were intentionally kept because excluded
+  `backend/wayland_tests.blood` still calls them. Local fixture/helper names
+  were cleaned too (`bar_runtime_fixture_blit_x`, `effects_have_unfocus`,
+  `hover_effects`/`press_effects`/`release_effects`/`nav_effects`/
+  `cancel_effects`, `move_effects`/`cursor_effects`/`sticky_effects`/
+  `remove_effects`/`hide_effects`/`show_effects`, `hidden_effects`,
+  `x11_fixture_monitor`, `rt_monitor`, `effects1..effects4`).
+- Locals/parameters: `fx` → `effects` in all allowed files (including
+  tests/bench/fuzz); `mon` → `monitor`, `mon2` → `updated_monitor`; `sel` →
+  `selected_tags`/`selection`/`selected_window`/`selector`/`selected_slot`/
+  `active_window`; local `geo` → `geometry`/`rect`/`monitor_rect`/
+  `geometry_len` (struct fields such as `Client.geo`, `WindowProps.geo`,
+  `ScratchpadSnapshot.geo`, `HoverResizeHit.geo` and all wire fields were
+  kept). Applied across `wm/*`, `core/*`, `layout/arrange.blood`,
+  `layout/layout_manager.blood`, `backend/x11_backend.blood`,
+  `backend/x11*.blood`, `backend/wayland_backend.blood`,
+  `backend/wayland_commit.blood`, `backend/systray*.blood`,
+  `backend/xwayland.blood`, `wayland_drm.blood`, `config/config_runtime.blood`,
+  `session.blood`, `core/keyboard.blood`, `systray/icon_theme.blood`, and all
+  allowed tests/bench/fuzz files.
+- Types/helpers/constants:
+  - `FfmMode` → `FocusFollowsMouseMode` (25 occurrences in `wm/focus.blood`,
+    `config/config.blood`, `config/config_runtime.blood` and focus/hover tests).
+  - `SavedFloatGeo` → `SavedFloatingGeometry`; `float_rebase_axis` →
+    `rebase_saved_float_axis`.
+  - `x11_backend.blood`: `HINT_US_*`/`HINT_P_*` → `HINT_USER_*`/
+    `HINT_PROGRAM_*`, `WARN_BORDER_CAP`/`WARN_GRAB_CAP` →
+    `WARN_SLOT_BORDER_CAP`/`WARN_SLOT_GRAB_CAP`, `unpack_lo`/`unpack_hi` →
+    `unpack_low_u32`/`unpack_high_u32`, repeated masks → shared `U32_MASK`/
+    `U64_MAX`, `WM_HINTS_URGENCY`; `apply(one)` → `apply(effect)`.
+  - `wayland_backend.blood`: `one` → `effect`, `apply_wl_effect` →
+    `apply_wayland_effect`; local `wl_*` helpers → `wayland_*`
+    (`wayland_border_index`, `wayland_paint_border`,
+    `wayland_repaint_all_borders`, `wayland_apply_keyboard_layout`,
+    `wayland_set_colors`, `wayland_apply_effect_tracked`,
+    `wayland_create_bar`), with callers in `wayland_drm.blood` updated.
+  - `wayland_drm.blood`: `drm_augment` → `drm_assign_augmenting_path`,
+    `drm_cstr_less` → `drm_cstr_less_than`, `drm_swap_fields` →
+    `drm_swap_cstr_fields`, `drm_not_mask` → `drm_invert_mask`; `one` →
+    `effect`; `DRM_ACCEL_SPEED_SCALE`, `LID_STATE_UNKNOWN`,
+    `DEFAULT_REFRESH_MILLIHZ`.
+  - `layout/arrange.blood`: `w_apply` → `apply_hints`; named z-order layers
+    (`Z_LAYER_*`, `Z_LAYER_COUNT`), transient depth constants, docs.
+  - `wm/floating.blood`: `get_client`/`put_client`/`work_of`/`mon_rect_of`/
+    `visible_content_of` → `floating_client_by_window`/`store_client`/
+    `work_area_for_client`/`monitor_rect_for_client`/
+    `visible_content_for_client`; `apply_snapshot` snapshot param;
+    `content_in`/`border_in` → `content_area`/`border_width`; `edge_dim` →
+    `min_edge_size`; edge/default-scratchpad named constants.
+  - `wm/manage.blood`: `cli` → `parent_client`, `ident` → `identity`, `fx0` →
+    `promotion_effects`, `fx` → `rule_effects`, desktop sentinel →
+    `ALL_DESKTOPS_SENTINEL`; local `geo` → `rect`.
+  - `core/types.blood`: shared `U32_MASK`, `U64_MAX`, `ALL_DESKTOPS_U32`,
+    `DEFAULT_REFRESH_MILLIHZ`, `MAX_APPROX_TEXT_BYTES`; `core/model.blood`:
+    `ALL_DESKTOPS_SENTINEL`; `core/startup.blood`: named border colour codes
+    and `OPAQUE_ALPHA`; `parse_cli` `a` → `arg`.
+  - `wm/actions.blood`: `PLACEHOLDER_WINDOW_ID` for the tree-swap sentinel.
+  - `runtime/backend.blood` (small cleanups): `apply(one)` → `apply(effect)`,
+    `FAKE_BAR_ID_BASE`, documented `CURSOR_SB_V`/`CURSOR_SB_H`.
+  - Added missing header comments to the eight test files that lacked them.
+  - Fixed stale `wayland_host.c` references in `backend/wayland_backend.blood`
+    and `wayland_drm.blood` to the split C modules / `wayland_host.h`.
+- Docs: updated `docs/CODEMAP.md` (`FocusFollowsMouseMode`,
+  `apply_wayland_effect`, fixture naming note) and this audit.
+- Size: 73 Blood files touched (plus 2 docs); aligned word-level token diff
+  counts 2,650 identifier/literal token replacements across 159 distinct
+  old→new token pairs (includes the 556 fixture occurrences; not counting
+  added doc comments/constants).
+
+### 6.2 Verification (this worktree, base 60808bb test set)
+
+- `BLOOD_CC=clang-19 blood check --db …` → `ok: check`
+- VM suite: `picked=1241 executed=845 passed=845 failed=0 skipped=0 refused=396`
+  (exit status 2, normal refusal status).
+- Native suite (`--release --engine native` under Xvfb):
+  `picked=1241 executed=1229 passed=1229 failed=0 skipped=0 refused=12`
+  (exit status 2, 0 failures).
+- Release build: `ok: built instantwm.main -> instantwm`.
+
+### 6.3 Remaining deferred (blocked by excluded files)
+
+- `FRect` → `FloatRect`: still used by excluded `layout/layout.blood`,
+  `layout/insertion_targets.blood`, `runtime/mouse_runtime.blood` (and
+  `layout/insertion_targets_tests.blood`).
+- `PendingTmpRule` → `PendingTemporaryRule` and `pending_tmp_*` helpers:
+  still referenced by excluded `ipc/ipc_server.blood` (and runtime).
+- `kbd_active` → `active_keyboard_layout_index`: still referenced by excluded
+  `ipc/ipc_server.blood` and `backend/wayland_tests.blood`.
+- `fx_state_default` / `FX_RECT_800` fixture names and
+  `backend/wayland_tests.blood`'s `wl_next_key_event`/`wl_inject_key_event`:
+  excluded test file still calls the legacy names.
+- `runtime/runtime.blood` (excluded): `bar_win_of` → `monitor_of_bar_window`,
+  `option_*_fp`/`monitor_config_fp` → `*_fingerprint`, `4294967295i64`
+  all-desktops sentinel, `guard > 10000`, remaining `fx`/`mon`/`mon2`/`sel`/
+  `geo` locals.
+- `runtime/mouse_runtime.blood` (excluded): `fx`/`mon`/`mon2`/`sel`/`geo`
+  locals, `bar_rect_of` duplicate, `OVERLAY_MONITOR` doc, `0.000000001`
+  weight epsilons, `4294967295u32`.
+- `ipc/ipc_server.blood` (excluded): `persist_*_edits` `cc`/`kc`/`ic`
+  parameters, `PERSIST_UNSET` → delete sentinel doc/name, remaining
+  `fx`/`mon`/`sel`/`geo` locals.
+- `backend/wayland.blood` (excluded): `wl_*` policy exports
+  (`wl_scale_len`, `wl_paint_argb`, `wl_buffer_draw_mode`, …) still queued
+  for a `wayland_*` split; `ui/bar_runtime.blood` still has `mon`/`sel`/`geo`
+  locals; `layout/insertion_targets.blood` `one` locals.
+- `ffm_allows` name kept (called from excluded `runtime/runtime.blood`,
+  `runtime/mouse_runtime.blood`, and allowed tests); only the type was renamed.
+- `ButtonBindTarget.ClientWin` kept (used by excluded runtime/mouse_runtime).
+- C reserved files (`wayland_host.h`, `wayland_input.c`, `wayland_hostwin.c`,
+  `wayland_tests.c`, `x11_input.c`) and structural splits of the large
+  runtime/IPC/bar/insertion functions were not touched (items 8–9).

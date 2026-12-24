@@ -22,6 +22,7 @@ pub struct WindowProps {
     pub urgent: bool,
     pub dialog_type: bool,
     pub border_width: i32,
+    /// Initial outer window rect reported by the backend.
     pub geo: Rect,
     pub desktop_hint: Option<i64>,
     /// EWMH `_NET_WM_STATE` hints present when the window is adopted
@@ -58,9 +59,9 @@ pub fn launch_target(s: CoreState, props: WindowProps) -> LaunchContext {
         .Some(parent) => {
             match Model.client_location(s.model, parent) {
                 .Some((mi, _)) => {
-                    let mon = s.model.monitors.get_cloned(mi) ?? return LaunchContext { monitor_id: s.model.selected_mon, tags: tag_raw(tag_single(1)), floating: false }
-                    let cli = CoreState.client(s, parent) ?? return LaunchContext { monitor_id: mon.id, tags: Monitor.selected_tags(mon), floating: false }
-                    return LaunchContext { monitor_id: mon.id, tags: cli.tags, floating: true }
+                    let monitor = s.model.monitors.get_cloned(mi) ?? return LaunchContext { monitor_id: s.model.selected_mon, tags: tag_raw(tag_single(1)), floating: false }
+                    let parent_client = CoreState.client(s, parent) ?? return LaunchContext { monitor_id: monitor.id, tags: Monitor.selected_tags(monitor), floating: false }
+                    return LaunchContext { monitor_id: monitor.id, tags: parent_client.tags, floating: true }
                 }
                 .None => {}
             }
@@ -68,7 +69,7 @@ pub fn launch_target(s: CoreState, props: WindowProps) -> LaunchContext {
         .None => {}
     }
     match s.selected_monitor() {
-        .Some(mon) => LaunchContext { monitor_id: mon.id, tags: Monitor.selected_tags(mon), floating: false },
+        .Some(monitor) => LaunchContext { monitor_id: monitor.id, tags: Monitor.selected_tags(monitor), floating: false },
         .None => LaunchContext { monitor_id: s.model.selected_mon, tags: tag_raw(tag_single(1)), floating: false },
     }
 }
@@ -78,11 +79,11 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
     if props.override_redirect { return [] }
     if s.model.client_location(props.win).is_some() { return [] }
     let target = launch_target(s, props.clone())
-    let mon = match Model.monitor_index(s.model, target.monitor_id) {
+    let monitor_choice = match Model.monitor_index(s.model, target.monitor_id) {
         .Some(mi) => s.model.monitors.get_cloned(mi),
         .None => Option<Monitor>.None,
     }
-    let monitor = match mon { .Some(m) => m, .None => return [] }
+    let monitor = match monitor_choice { .Some(m) => m, .None => return [] }
 
     let c = Client.new(props.win)
     c.title = props.title.clone()
@@ -113,16 +114,16 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
     c.is_mapped = !props.wm_state_iconic
 
     // identity scratchpad promotion before rules
-    let ident = scratchpad_identity_name(props.class_name.clone(), props.instance.clone())
+    let identity = scratchpad_identity_name(props.class_name.clone(), props.instance.clone())
     let promoted = false
     let prior_selected: Option<u32> = .None
-    match ident {
+    match identity {
         .Some(name) => {
             if s.model.scratchpad_find(name.clone()).is_none() {
                 let content = Monitor.visible_content_rect(monitor)
                 prior_selected = monitor.selected
-                let fx0 = promote_to_scratchpad(mut s.model, props.win, name.clone(), .None, content)
-                let _ = fx0
+                let promotion_effects = promote_to_scratchpad(mut s.model, props.win, name.clone(), .None, content)
+                let _ = promotion_effects
                 c = CoreState.client(s, props.win) ?? c
                 promoted = true
             }
@@ -186,11 +187,11 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
                 }
                 let work = Monitor.work_rect(monitor)
                 let valid = tag_all(s.config.tags.count)
-                let fx = apply_rule_to_client(
+                let rule_effects = apply_rule_to_client(
                     mut c, r.clone(), props.class_name.clone(), work, valid, true, scratchpad_promoted,
                 )
                 // the rule mutates the local client (not yet in the model)
-                let _ = fx
+                let _ = rule_effects
             }
             .None => {}
         }
@@ -208,7 +209,7 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
     // _NET_WM_DESKTOP restore hint: index = monitor_pos * tag_count + tag
     match props.desktop_hint {
         .Some(d) if !promoted => {
-            if d == 4294967295i64 {
+            if d == ALL_DESKTOPS_SENTINEL {
                 c.is_sticky = true
             } else if d >= 0 {
                 let per_mon = s.config.tags.count.to_i64()
@@ -300,10 +301,10 @@ pub fn unmanage_client(mut s: CoreState, win: u32) -> Vec<Effect> {
     s.pending_hides = vec_without(s.pending_hides.clone(), win)
     let effects: Vec<Effect> = []
     // exit overview if it emptied on the selected monitor
-    let mon = s.selected_monitor()
-    match mon {
-        .Some(mn) => {
-            if s.mode == .Overview && mn.clients.is_empty() {
+    let selected_monitor = s.selected_monitor()
+    match selected_monitor {
+        .Some(monitor) => {
+            if s.mode == .Overview && monitor.clients.is_empty() {
                 for e in CoreState.exit_overview(mut s, .RestorePrevious).view_of() { effects.push(e.clone()) }
             }
         }
@@ -311,9 +312,9 @@ pub fn unmanage_client(mut s: CoreState, win: u32) -> Vec<Effect> {
     }
     // Refocus through resolution (MRU/first-visible/modal) using the
     // pre-removal focus as previous rather than clearing selection.
-    let sel_mon = s.model.selected_mon
+    let selected_monitor_id = s.model.selected_mon
     for e in focus_resolve_commit_previous(
-        mut s, sel_mon, previous_focus, Option<u32>.None,
+        mut s, selected_monitor_id, previous_focus, Option<u32>.None,
     ).view_of() {
         effects.push(e.clone())
     }
@@ -338,12 +339,12 @@ pub fn unmanage_client(mut s: CoreState, win: u32) -> Vec<Effect> {
 
 fn monitor_top_z_excluding(m: Model, mon_id: u64, exclude: u32) -> Option<u32> {
     let mi = match Model.monitor_index(m, mon_id) { .Some(i) => i, .None => return .None }
-    let mon = match m.monitors.get_cloned(mi) { .Some(m) => m, .None => return .None }
-    let i = mon.z_order.len()
+    let monitor = match m.monitors.get_cloned(mi) { .Some(m) => m, .None => return .None }
+    let i = monitor.z_order.len()
     loop (step: u64 = 0) {
         if i == 0 { break }
         i -= 1
-        let w = mon.z_order.get(i) ?? 0u32
+        let w = monitor.z_order.get(i) ?? 0u32
         if w != exclude { return .Some(w) }
         continue(step + 1)
     }
@@ -358,15 +359,15 @@ pub fn hide_client_with_focus(
     mut s: CoreState, win: u32, preferred: Option<u32>,
 ) -> Vec<Effect> {
     let (mi, ci) = match Model.client_location(s.model.clone(), win) { .Some(v) => v, .None => return [] }
-    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
-    let mon_id = mon.id
-    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return [] }
+    let monitor = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
+    let mon_id = monitor.id
+    let c = match monitor.clients.get_cloned(ci) { .Some(c) => c, .None => return [] }
     if c.is_hidden { return [] }
-    let was_selected = mon.selected == Option<u32>.Some(win)
+    let was_selected = monitor.selected == Option<u32>.Some(win)
     c.is_hidden = true
     c.is_mapped = false
-    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
-    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    monitor.clients = clients_replace_at(std.mem.take(mut monitor.clients), ci, c)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, monitor)
     s.pending_hides = vec_without(s.pending_hides.clone(), win)
     let effects: Vec<Effect> = [.UnmapWin(win)]
     if was_selected {
@@ -386,18 +387,18 @@ pub fn hide_client_with_focus(
 /// Show a logically hidden client without moving focus (Rust show_window).
 pub fn show_window_state(mut s: CoreState, win: u32) -> Vec<Effect> {
     let (mi, ci) = match Model.client_location(s.model.clone(), win) { .Some(v) => v, .None => return [] }
-    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
-    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return [] }
+    let monitor = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
+    let c = match monitor.clients.get_cloned(ci) { .Some(c) => c, .None => return [] }
     if !c.is_hidden { return [] }
     c.is_hidden = false
     c.is_mapped = true
-    let geo = c.geo
-    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
-    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    let rect = c.geo
+    monitor.clients = clients_replace_at(std.mem.take(mut monitor.clients), ci, c)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, monitor)
     s.pending_hides = vec_without(s.pending_hides.clone(), win)
     // Rust reveal_client/show: map, reset WM_STATE Normal, restore geometry
     // and stack the window above its siblings.
-    [.MapWin(win), .Configure { win, rect: geo }, .RaiseWin(win)]
+    [.MapWin(win), .Configure { win, rect: rect }, .RaiseWin(win)]
 }
 
 // ---------------------------------------------------------------------------
@@ -412,10 +413,10 @@ pub fn apply_visibility(mut s: CoreState) -> Vec<Effect> {
     let effects: Vec<Effect> = []
     let mons = s.model.monitors.clone()
     let mi: u64 = 0
-    for mon in mons.view_of() {
-        let mon2 = mon.clone()
+    for monitor in mons.view_of() {
+        let updated_monitor = monitor.clone()
         let ci: u64 = 0
-        for c in mon.clients.view_of() {
+        for c in monitor.clients.view_of() {
             let want = if Client.is_scratchpad(c.clone()) {
                 Client.is_scratchpad_visible(c.clone())
             } else {
@@ -424,7 +425,7 @@ pub fn apply_visibility(mut s: CoreState) -> Vec<Effect> {
             if want != c.is_mapped {
                 let cc = c.clone()
                 cc.is_mapped = want
-                mon2.clients = clients_replace_at(std.mem.take(mut mon2.clients), ci, cc)
+                updated_monitor.clients = clients_replace_at(std.mem.take(mut updated_monitor.clients), ci, cc)
                 if want {
                     effects.push(.MapWin(c.win))
                     effects.push(.RaiseWin(c.win))
@@ -434,7 +435,7 @@ pub fn apply_visibility(mut s: CoreState) -> Vec<Effect> {
             }
             ci += 1
         }
-        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, updated_monitor)
         mi += 1
     }
     effects
@@ -447,15 +448,15 @@ pub fn apply_visibility(mut s: CoreState) -> Vec<Effect> {
 /// reveal/conceal effects.
 pub fn visibility_plan(s: CoreState) -> Vec<VisibilityEntry> {
     let out: Vec<VisibilityEntry> = []
-    for mon in s.model.monitors.view_of() {
-        let selected = Monitor.visible_tags(mon.clone())
-        let sel_tags = Monitor.selected_tags(mon.clone())
-        let presentation = match mon.per_tag.lookup(sel_tags) {
+    for monitor in s.model.monitors.view_of() {
+        let selected = Monitor.visible_tags(monitor.clone())
+        let selected_tags = Monitor.selected_tags(monitor.clone())
+        let presentation = match monitor.per_tag.lookup(selected_tags) {
             .Some(pt) => pt.presentation,
             .None => PresentationMode.Tiled,
         }
         let tiling_layout = presentation == PresentationMode.Tiled
-        for c in mon.clients.view_of() {
+        for c in monitor.clients.view_of() {
             let position_on_reveal = ClientMode.is_normal_floating(c.mode)
                 || ClientMode.is_maximized(c.mode)
                 || ClientMode.is_fake_fullscreen(c.mode)
@@ -478,7 +479,7 @@ pub fn visibility_plan(s: CoreState) -> Vec<VisibilityEntry> {
 pub fn layout_all(mut s: CoreState) -> Vec<Effect> {
     let effects: Vec<Effect> = []
     let ids: Vec<u64> = []
-    for mon in s.model.monitors.view_of() { ids.push(mon.id) }
+    for monitor in s.model.monitors.view_of() { ids.push(monitor.id) }
     for id in ids.view_of() {
         let plan = arrange_monitor(
             mut s.model, id, s.config.layout.gaps(),
