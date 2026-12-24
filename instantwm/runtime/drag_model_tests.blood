@@ -10,8 +10,8 @@ namespace instantwm
 // outcome. Every transition rebuilds the fixture, calls the real policy
 // functions (`hover_offer_update`, `hover_press_plan`, `float_drag_begin`,
 // `float_drag_apply`, `float_drag_release`, `float_drag_matches_button`,
-// `float_drag_geometry`, `float_drag_cursor`, `HoverOffer.cursor`), and
-// projects the answer back.
+// `float_drag_geometry`, `float_drag_applied_geometry`, `float_drag_cursor`,
+// `HoverOffer.projected_cursor`), and projects the answer back.
 //
 // Pointer positions are a small grid relative to the drag's start geometry:
 // the strict interior, the eight border-band directions (E/N/NE/... around a
@@ -243,10 +243,11 @@ impl verify.Model<DragModelState, DragModelAct> for DragModel {
                 let p = dm_point(g, code)
                 if s.mode != 0u8 {
                     let d = dm_drag(s)
-                    let prev = float_drag_geometry(d, dm_point(g, s.pointer))
+                    let prev_pointer = dm_point(g, s.pointer)
+                    let prev = float_drag_applied_geometry(dm_core(s), d, prev_pointer)
                     let core = dm_core_with_geo(prev)
-                    let eff = float_drag_apply(mut core.model, d, p)
-                    let expect = float_drag_geometry(d, p)
+                    let expect = float_drag_applied_geometry(core, d, p)
+                    let eff = float_drag_apply(mut core, d, p)
                     let actual = dm_client_geo(core.model)
                     let next = s
                     next.pointer = code
@@ -278,7 +279,7 @@ impl verify.Model<DragModelState, DragModelAct> for DragModel {
                     next.pointer = code
                     next.offer = u.state.offer
                     next.origin = dm_origin_code(u.state.origin)
-                    next.cursor = HoverOffer.cursor(u.state.offer)
+                    next.cursor = HoverOffer.projected_cursor(u.state.offer)
                     next.last = 0u8
                     next.geo_ok = true
                     Option<DragModelState>.Some(next)
@@ -303,7 +304,7 @@ impl verify.Model<DragModelState, DragModelAct> for DragModel {
                 let next = s
                 next.offer = u.state.offer
                 next.origin = dm_origin_code(u.state.origin)
-                next.cursor = HoverOffer.cursor(u.state.offer)
+                next.cursor = HoverOffer.projected_cursor(u.state.offer)
                 next.last = 0u8
                 next.geo_ok = true
                 Option<DragModelState>.Some(next)
@@ -380,10 +381,11 @@ impl verify.Model<DragModelState, DragModelAct> for DragModel {
                     return Option<DragModelState>.None
                 }
                 let p = dm_point(g, s.pointer)
-                let prev = float_drag_geometry(d, p)
+                let base = dm_core(s)
+                let prev = float_drag_applied_geometry(base, d, p)
                 let core = dm_core_with_geo(prev)
-                let eff = float_drag_release(mut core.model, d, p)
-                let expect = float_drag_geometry(d, p)
+                let expect = float_drag_applied_geometry(core, d, p)
+                let eff = float_drag_release(mut core, d, p)
                 let actual = dm_client_geo(core.model)
                 let ok = actual == expect
                 match eff {
@@ -475,7 +477,8 @@ impl verify.Model<DragModelState, DragModelAct> for DragModel {
             let d = dm_drag(s)
             let p = dm_point(g, s.pointer)
             let p0 = dm_point(g, s.start_ptr)
-            let out = float_drag_geometry(d, p)
+            let core = dm_core(s)
+            let out = float_drag_applied_geometry(core, d, p)
             if out.w < FLOAT_DRAG_MIN_SIZE || out.h < FLOAT_DRAG_MIN_SIZE {
                 broken.push(verify.FailureId.invariant("geometry", verify.FailureKind.Custom("minimum-size")))
             }
@@ -483,17 +486,61 @@ impl verify.Model<DragModelState, DragModelAct> for DragModel {
             if s.cursor != want_cursor || s.cursor == CURSOR_LEFT_PTR {
                 broken.push(verify.FailureId.invariant("cursor", verify.FailureKind.Custom("directional-while-active")))
             }
+            if s.mode == 1u8 {
+                // The move cursor must project like Rust AltCursor::Move on
+                // both backends, not merely have the right Blood id.
+                if cursor_kind_builtin(s.cursor) != WCUR_GRABBING
+                    || cursor_x11_shape(s.cursor) != 52u32 {
+                    broken.push(verify.FailureId.invariant("cursor", verify.FailureKind.Custom("move-backend-projection")))
+                }
+            }
             if s.last == 2u8 || s.last == 3u8 {
                 broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("ended-is-idle")))
             }
             if s.mode == 1u8 {
-                let dx = p.x - p0.x
-                let dy = p.y - p0.y
                 if out.w != g.w || out.h != g.h {
                     broken.push(verify.FailureId.invariant("move", verify.FailureKind.Custom("size-preserved")))
                 }
-                if out.x != g.x + dx || out.y != g.y + dy {
-                    broken.push(verify.FailureId.invariant("move", verify.FailureKind.Custom("delta-translation")))
+                // True Rust move invariant: raw pointer delta, magnetically
+                // snapped to a work-area edge (or below the bar) inside the
+                // threshold, exact delta outside it. Never a hard clamp.
+                let mon = match monitor_by_id(core.model, 1u64) {
+                    .Some(m) => m,
+                    .None => {
+                        broken.push(verify.FailureId.invariant("move", verify.FailureKind.Custom("monitor-present")))
+                        return
+                    }
+                }
+                let work = Monitor.work_rect(mon.clone())
+                let snap = core.config.window.snap_threshold
+                let b = match managed_client_of(core.model, DM_WIN) {
+                    .Some(c) => drag_border_width(c),
+                    .None => 0i32,
+                }
+                let outer_w = g.w + 2 * b
+                let outer_h = g.h + 2 * b
+                let raw_x = g.x + (p.x - p0.x)
+                let raw_y = g.y + (p.y - p0.y)
+                if out.x != raw_x {
+                    let left_ok = i32_abs(work.x - raw_x) < snap && out.x == work.x
+                    let right_ok = i32_abs(Rect.right(work) - (raw_x + outer_w)) < snap
+                        && out.x == Rect.right(work) - outer_w
+                    if !left_ok && !right_ok {
+                        broken.push(verify.FailureId.invariant("move", verify.FailureKind.Custom("snap-x-or-delta")))
+                    }
+                }
+                if out.y != raw_y {
+                    let bar_y = mon.available.y + mon.bar_height
+                    let on_bar = core.config.bar.show && Monitor.shows_bar(mon.clone())
+                        && p.x >= mon.rect.x && p.x < Rect.right(mon.rect)
+                        && p.y >= mon.available.y && p.y < bar_y
+                    let bar_ok = on_bar && out.y == bar_y
+                    let top_ok = i32_abs(work.y - raw_y) < snap && out.y == work.y
+                    let bottom_ok = i32_abs(Rect.bottom(work) - (raw_y + outer_h)) < snap
+                        && out.y == Rect.bottom(work) - outer_h
+                    if !bar_ok && !top_ok && !bottom_ok {
+                        broken.push(verify.FailureId.invariant("move", verify.FailureKind.Custom("snap-y-or-delta")))
+                    }
                 }
             } else {
                 let edges = dm_edges(s.mode - 2u8)
@@ -536,7 +583,7 @@ impl verify.Model<DragModelState, DragModelAct> for DragModel {
             if s.button != 0u8 || s.start_ptr != 0u8 {
                 broken.push(verify.FailureId.invariant("idle", verify.FailureKind.Custom("no-drag-fields")))
             }
-            if s.cursor != HoverOffer.cursor(s.offer) {
+            if s.cursor != HoverOffer.projected_cursor(s.offer) {
                 broken.push(verify.FailureId.invariant("idle", verify.FailureKind.Custom("cursor-follows-offer")))
             }
             match s.offer {
@@ -598,6 +645,8 @@ test "drag model: exhaustive safety over every reachable state" {
     let saw_close = false
     let saw_offer = false
     let saw_min_size = false
+    let saw_snapped_move = false
+    let saw_move_zone_cursor = false
     let i: u64 = 0
     while i < space.states_len() {
         let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
@@ -608,6 +657,21 @@ test "drag model: exhaustive safety over every reachable state" {
         if s.last == 4u8 && s.mode == 0u8 && s.geo_ok && s.cursor == CURSOR_LEFT_PTR { saw_escape = true }
         if s.last == 3u8 { saw_close = true }
         if s.mode == 0u8 && HoverOffer.is_active(s.offer) { saw_offer = true }
+        if s.mode == 1u8 {
+            let d = dm_drag(s)
+            let p = dm_point(dm_geo(s.start_geo), s.pointer)
+            let raw = float_drag_geometry(d, p)
+            let proj = float_drag_applied_geometry(dm_core(s), d, p)
+            if raw != proj { saw_snapped_move = true }
+        }
+        if s.mode == 0u8 && s.cursor == CURSOR_GRABBING {
+            match s.offer {
+                .Resize { edges, .. } => if edges.top && !edges.bottom && !edges.left && !edges.right {
+                    saw_move_zone_cursor = true
+                },
+                _ => {}
+            }
+        }
         if s.mode >= 2u8 && s.mode <= 9u8 {
             let d = dm_drag(s)
             let out = float_drag_geometry(d, dm_point(dm_geo(s.start_geo), s.pointer))
@@ -623,4 +687,6 @@ test "drag model: exhaustive safety over every reachable state" {
     assert saw_close
     assert saw_offer
     assert saw_min_size
+    assert saw_snapped_move
+    assert saw_move_zone_cursor
 }

@@ -438,7 +438,7 @@ test "motion around a floating window updates the cursor across all nine shapes"
         let points = [
             Point { x: 250, y: 150 }, // interior: arrow
             Point { x: 95, y: 95 },   // NW
-            Point { x: 250, y: 95 },  // N
+            Point { x: 250, y: 95 },  // N / top-middle move handle: move cursor
             Point { x: 405, y: 95 },  // NE
             Point { x: 405, y: 200 }, // E
             Point { x: 405, y: 305 }, // SE
@@ -448,7 +448,7 @@ test "motion around a floating window updates the cursor across all nine shapes"
             Point { x: 250, y: 150 }, // back to interior: arrow
         ]
         let cursors = [
-            CURSOR_LEFT_PTR, CURSOR_RESIZE_NW, CURSOR_RESIZE_N, CURSOR_RESIZE_NE,
+            CURSOR_LEFT_PTR, CURSOR_RESIZE_NW, CURSOR_GRABBING, CURSOR_RESIZE_NE,
             CURSOR_RESIZE_E, CURSOR_RESIZE_SE, CURSOR_RESIZE_S, CURSOR_RESIZE_SW,
             CURSOR_RESIZE_W, CURSOR_LEFT_PTR,
         ]
@@ -559,7 +559,7 @@ test "a press on the top middle border moves instead of resizing" {
             target: ButtonTarget.Client(9u32), button: 1u8, x: 250i32, y: 95i32, mods: 0u16,
         })
         assert rt.hover_offer == HoverOffer.None
-        assert rt.last_cursor == CURSOR_FLEUR
+        assert rt.last_cursor == CURSOR_GRABBING
         Runtime.close(move rt)
     }
 }
@@ -588,6 +588,125 @@ fn rtt_add_floating_client(mut s: CoreState, win: u32, rect: Rect) {
     c.geo = rect
     c.tags = tag_raw(tag_single(1))
     let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+}
+
+/// First root point on the top bar whose hit test names `tag_idx` (0-based).
+fn rtt_bar_point_for_tag(s: CoreState, tag_idx: u64) -> Point {
+    let x: i32 = 0
+    while x < 800 {
+        match bar_position_at_root(s, x, 5i32) {
+            .Some(hit) => match hit.2 {
+                .Tag(idx) => if idx == tag_idx { return Point { x, y: 5i32 } },
+                _ => {}
+            },
+            .None => {}
+        }
+        x += 1
+    }
+    Point { x: 0i32, y: 5i32 }
+}
+
+test "hovering the top-middle move zone projects the move drag cursor" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_state()
+        rtt_add_floating_client(mut s, 9u32, Rect { x: 100i32, y: 100i32, w: 300i32, h: 200i32 })
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .Motion { x: 250i32, y: 150i32 })
+        let _ = handle_event(mut rt, .Motion { x: 250i32, y: 95i32 })
+        match rt.hover_offer.clone() {
+            .Resize { win, .. } => assert win == 9u32,
+            _ => assert false,
+        }
+        // The top-middle band is the move handle, so its hover cursor is
+        // the active move-drag cursor, not the north resize arrow.
+        assert rt.last_cursor == CURSOR_GRABBING
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(9u32), button: 1u8, x: 250i32, y: 95i32, mods: 0u16,
+        })
+        match rt.float_drag {
+            .Some(d) => assert d.kind == FloatDragKind.Move,
+            .None => assert false,
+        }
+        assert rt.last_cursor == CURSOR_GRABBING
+        Runtime.close(move rt)
+    }
+}
+
+test "floating hover move drag dropped on a bar tag tiles and tags the window" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_state()
+        rtt_add_floating_client(mut s, 9u32, Rect { x: 100i32, y: 100i32, w: 300i32, h: 200i32 })
+        let tag_point = rtt_bar_point_for_tag(s, 1u64)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .Motion { x: 250i32, y: 150i32 })
+        let _ = handle_event(mut rt, .Motion { x: 250i32, y: 95i32 })
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(9u32), button: 1u8, x: 250i32, y: 95i32, mods: 0u16,
+        })
+        match rt.float_drag {
+            .Some(d) => assert d.kind == FloatDragKind.Move,
+            .None => assert false,
+        }
+        let _ = handle_event(mut rt, .Motion { x: tag_point.x, y: tag_point.y })
+        // While over the bar the drag highlights the hovered cell and
+        // snaps the window below the top bar.
+        match rt.bar_hover {
+            .Some(h) => {
+                assert h.hover.drag_active
+                assert h.hover.gesture == BarGesture.Tag(1u64)
+            }
+            .None => assert false,
+        }
+        let dragged = rtt_client_geo(rt.state.model, 9u32)
+        assert dragged.y == 33i32
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Client(9u32), button: 1u8, x: tag_point.x, y: tag_point.y,
+        })
+        assert rt.float_drag.is_none()
+        match managed_client_of(rt.state.model, 9u32) {
+            .Some(c) => {
+                assert ClientMode.is_normal_tiling(c.mode)
+                assert c.tags == tag_raw(tag_single(2))
+            }
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
+test "floating hover move drag snaps near a monitor edge but stays magnetic" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = rtt_state()
+        rtt_add_floating_client(mut s, 9u32, Rect { x: 100i32, y: 100i32, w: 300i32, h: 200i32 })
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .Motion { x: 250i32, y: 150i32 })
+        let _ = handle_event(mut rt, .Motion { x: 250i32, y: 95i32 })
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(9u32), button: 1u8, x: 250i32, y: 95i32, mods: 0u16,
+        })
+        // Start geo x = 100, start pointer x = 250. Pointer 155 yields raw
+        // x = 5, inside the 32 px default snap threshold of the work edge.
+        let _ = handle_event(mut rt, .Motion { x: 155i32, y: 95i32 })
+        let snapped = rtt_client_geo(rt.state.model, 9u32)
+        assert snapped.x == 0i32
+        assert snapped.y == 100i32
+        // Far enough away the window follows the pointer off-screen: snap
+        // is magnetic, never a hard work-area clamp.
+        let _ = handle_event(mut rt, .Motion { x: 100i32, y: 95i32 })
+        let free = rtt_client_geo(rt.state.model, 9u32)
+        assert free.x == -50i32
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Client(9u32), button: 1u8, x: 100i32, y: 95i32,
+        })
+        match managed_client_of(rt.state.model, 9u32) {
+            .Some(c) => match c.saved_float {
+                .Some(sf) => assert sf.rect == free,
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
 }
 
 test "hover drag resizes a floating window from the right border" {
@@ -662,12 +781,12 @@ test "right press on an offered border moves a floating window" {
         let _ = handle_event(mut rt, .ButtonPress {
             target: ButtonTarget.Root, button: 3u8, x: 410i32, y: 200i32, mods: 0u16,
         })
-        assert rt.last_cursor == CURSOR_FLEUR
+        assert rt.last_cursor == CURSOR_GRABBING
         let fx = handle_event(mut rt, .Motion { x: 450i32, y: 230i32 })
         let geo = rtt_client_geo(rt.state.model, 9u32)
         assert geo == Rect { x: 140i32, y: 130i32, w: 300i32, h: 200i32 }
         assert rtt_configured_rect(fx, 9u32) == Option<Rect>.Some(geo)
-        assert rt.last_cursor == CURSOR_FLEUR
+        assert rt.last_cursor == CURSOR_GRABBING
         let _ = handle_event(mut rt, .ButtonRelease {
             target: ButtonTarget.Root, button: 3u8, x: 450i32, y: 230i32,
         })
@@ -687,12 +806,12 @@ test "top middle left press moves a floating window like a title bar" {
         let _ = handle_event(mut rt, .ButtonPress {
             target: ButtonTarget.Client(9u32), button: 1u8, x: 250i32, y: 95i32, mods: 0u16,
         })
-        assert rt.last_cursor == CURSOR_FLEUR
+        assert rt.last_cursor == CURSOR_GRABBING
         let fx = handle_event(mut rt, .Motion { x: 280i32, y: 125i32 })
         let geo = rtt_client_geo(rt.state.model, 9u32)
         assert geo == Rect { x: 130i32, y: 130i32, w: 300i32, h: 200i32 }
         assert rtt_configured_rect(fx, 9u32) == Option<Rect>.Some(geo)
-        assert rt.last_cursor == CURSOR_FLEUR
+        assert rt.last_cursor == CURSOR_GRABBING
         let _ = handle_event(mut rt, .ButtonRelease {
             target: ButtonTarget.Client(9u32), button: 1u8, x: 280i32, y: 125i32,
         })
@@ -1444,7 +1563,7 @@ test "x11 title press drag reorders the bar through real pointer motion" {
 
             // Route real pointer motion to the bar window, warp across the
             // threshold inside the strip, then onto the neighbour's cell.
-            assert XcbHost.grab_pointer(bar_win.to_u64()) == 1
+            assert XcbHost.grab_pointer(bar_win.to_u64(), 0u32) == 1
             let _ = XcbHost.warp_pointer(x1 + DRAG_THRESHOLD + 2i32, 10i32)
             let rounds: u64 = 0
             while rounds < 16u64 {

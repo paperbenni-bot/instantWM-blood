@@ -328,6 +328,26 @@ test "hover around a floating window walks all nine cursor shapes" {
     assert HoverOffer.cursor(inside.offer) == CURSOR_LEFT_PTR
 }
 
+test "the top-middle border projects the move cursor while other edges stay resize" {
+    let s = mrt_state()
+    mrt_add_floating(mut s, 2u32, Rect { x: 100, y: 100, w: 300, h: 200 })
+    let top_only = ResizeEdges { left: false, right: false, top: true, bottom: false }
+    let offer = HoverOffer.Resize { win: 2u32, edges: top_only }
+    // The geometric cursor table is unchanged...
+    assert HoverOffer.cursor(offer) == CURSOR_RESIZE_N
+    // ...but the runtime projection turns the move zone into the active
+    // move-drag cursor.
+    assert HoverOffer.projected_cursor(offer) == CURSOR_GRABBING
+    assert hover_press_plan(s, offer, Point { x: 250, y: 95 }, 1u8) == HoverPressPlan.Move { win: 2u32 }
+    // A tree-gap top seam is a real resize edge and keeps its arrow.
+    let tree_top = HoverOffer.TreeResize { win: 2u32, edges: top_only }
+    assert HoverOffer.projected_cursor(tree_top) == CURSOR_RESIZE_N
+    let ne = ResizeEdges { left: false, right: true, top: true, bottom: false }
+    let corner = HoverOffer.Resize { win: 2u32, edges: ne }
+    assert HoverOffer.projected_cursor(corner) == CURSOR_RESIZE_NE
+    assert HoverOffer.projected_cursor(HoverOffer.None) == CURSOR_LEFT_PTR
+}
+
 test "approach over another window does not arm a hidden border" {
     let s = mrt_state()
     mrt_add_floating(mut s, 1u32, Rect { x: 100, y: 100, w: 400, h: 300 })
@@ -895,7 +915,11 @@ test "cursor vocabulary maps to the backend cursor shapes" {
     assert cursor_x11_shape(CURSOR_HAND1) == 60u32 // XC_hand2 (link hand)
     assert cursor_x11_shape(CURSOR_SB_V) == 116u32 // XC_sb_v_double_arrow
     assert cursor_x11_shape(CURSOR_SB_H) == 108u32 // XC_sb_h_double_arrow
-    assert cursor_x11_shape(CURSOR_GRABBING) == 58u32 // XC_hand1 (closed hand)
+    assert cursor_x11_shape(CURSOR_GRABBING) == 52u32 // XC_fleur (Rust AltCursor::Move on X11)
+    // Wayland projects the same active move drag cursor to the closed hand.
+    assert cursor_kind_builtin(CURSOR_GRABBING) == WCUR_GRABBING
+    assert cursor_kind_name(WCUR_GRABBING) == "grabbing"
+    assert cursor_kind_builtin(CURSOR_FLEUR) == WCUR_MOVE
     assert cursor_x11_shape(CURSOR_RESIZE_N) == 138u32 // XC_top_side
     assert cursor_x11_shape(CURSOR_RESIZE_S) == 16u32 // XC_bottom_side
     assert cursor_x11_shape(CURSOR_RESIZE_E) == 96u32 // XC_right_side
@@ -928,6 +952,91 @@ test "cursor vocabulary maps to the backend cursor shapes" {
         i += 1u64
     }
     assert cursor_x11_shape(999u32) == cursor_x11_shape(CURSOR_LEFT_PTR)
+}
+
+test "snap window to monitor edges snaps inside the threshold on every side and corner" {
+    let s = mrt_state()
+    let mon = match monitor_by_id(s.model, 1u64) { .Some(m) => m, .None => { assert false; return } }
+    let work = Monitor.work_rect(mon.clone())
+    // mrt_state: work = (0, 30, 800, 550), bottom/right 580/800; threshold 8.
+    assert work == Rect { x: 0i32, y: 30i32, w: 800i32, h: 550i32 }
+    let size = Size { w: 300i32, h: 200i32 }
+    let root = Point { x: 300i32, y: 200i32 }
+    // Strict `<`: 7 px snaps, 8 px stays.
+    assert snap_window_to_monitor_edges(s, 0i32, size, Point { x: 7, y: 200 }, root).x == 0i32
+    assert snap_window_to_monitor_edges(s, 0i32, size, Point { x: 8, y: 200 }, root).x == 8i32
+    assert snap_window_to_monitor_edges(s, 0i32, size, Point { x: -5, y: 200 }, root).x == 0i32
+    assert snap_window_to_monitor_edges(s, 0i32, size, Point { x: -8, y: 200 }, root).x == -8i32
+    // Right edge: target x = 800 - 300 = 500.
+    assert snap_window_to_monitor_edges(s, 0i32, size, Point { x: 493, y: 200 }, root).x == 500i32
+    assert snap_window_to_monitor_edges(s, 0i32, size, Point { x: 492, y: 200 }, root).x == 492i32
+    // Top edge: work.y = 30.
+    assert snap_window_to_monitor_edges(s, 0i32, size, Point { x: 200, y: 37 }, root).y == 30i32
+    assert snap_window_to_monitor_edges(s, 0i32, size, Point { x: 200, y: 38 }, root).y == 38i32
+    // Bottom edge: target y = 580 - 200 = 380.
+    assert snap_window_to_monitor_edges(s, 0i32, size, Point { x: 200, y: 373 }, root).y == 380i32
+    assert snap_window_to_monitor_edges(s, 0i32, size, Point { x: 200, y: 372 }, root).y == 372i32
+    // Corners snap both axes independently.
+    let corner = snap_window_to_monitor_edges(s, 0i32, size, Point { x: 493, y: 373 }, root)
+    assert corner == Point { x: 500i32, y: 380i32 }
+    // Outside the threshold nothing moves.
+    assert snap_window_to_monitor_edges(s, 0i32, size, Point { x: 200, y: 200 }, root) == Point { x: 200i32, y: 200i32 }
+    // A border grows the compared outer rectangle: right target = 800-306 = 494.
+    assert snap_window_to_monitor_edges(s, 3i32, size, Point { x: 489, y: 200 }, root).x == 494i32
+    assert snap_window_to_monitor_edges(s, 3i32, size, Point { x: 200, y: 371 }, root).y == 374i32
+    // Pointer outside every monitor resolves no work area and does not snap.
+    let off = Point { x: 900i32, y: 200i32 }
+    assert snap_window_to_monitor_edges(s, 0i32, size, Point { x: 7, y: 37 }, off) == Point { x: 7i32, y: 37i32 }
+}
+
+test "move drag position snaps below the top bar and into work-area edges" {
+    let s = mrt_state()
+    let start = Rect { x: 100i32, y: 100i32, w: 300i32, h: 200i32 }
+    let start_pointer = Point { x: 250i32, y: 150i32 }
+    // Pointer on the top bar: raw y = -40, forced to bar_y + bar_height = 30.
+    let on_bar = move_drag_position(s, start, start_pointer, Point { x: 300i32, y: 10i32 }, 0i32)
+    assert on_bar == Point { x: 150i32, y: 30i32 }
+    // Just below the bar: raw top y = 26, within the 8 px work-edge threshold.
+    let near_bar = move_drag_position(s, start, start_pointer, Point { x: 300i32, y: 76i32 }, 0i32)
+    assert near_bar == Point { x: 150i32, y: 30i32 }
+    // Far below the bar and away from edges: plain pointer delta, even when
+    // the window extends off-screen (magnetic snap never hard-clamps).
+    let free = move_drag_position(s, start, start_pointer, Point { x: 40i32, y: 150i32 }, 0i32)
+    assert free == Point { x: -110i32, y: 100i32 }
+}
+
+test "resolve move drop picks bar, tree, floating edge snap and free destinations" {
+    let s = mrt_state()
+    mrt_add_floating(mut s, 7u32, Rect { x: 100i32, y: 100i32, w: 300i32, h: 200i32 })
+    assert resolve_move_drop(s, 7u32, Point { x: 300i32, y: 5i32 })
+        == Option<MoveDropTarget>.Some(MoveDropTarget.Bar { monitor_id: 1u64 })
+    assert resolve_move_drop(s, 7u32, Point { x: 300i32, y: 200i32 })
+        == Option<MoveDropTarget>.Some(MoveDropTarget.Free { monitor_id: 1u64 })
+    assert resolve_move_drop(s, 7u32, Point { x: 900i32, y: 200i32 }) == Option<MoveDropTarget>.None
+    // A tiled client on a Tiled lens resolves tree insertion.
+    let tc = Client.new(8u32)
+    tc.tags = tag_raw(tag_single(1))
+    let _ = Model.add_client(mut s.model, 1u64, move tc)
+    assert resolve_move_drop(s, 8u32, Point { x: 300i32, y: 200i32 })
+        == Option<MoveDropTarget>.Some(MoveDropTarget.Tree { monitor_id: 1u64 })
+    // Switch monitor 1's selected tag to a Floating lens.
+    let mon = match monitor_by_id(s.model, 1u64) { .Some(m) => m, .None => { assert false; return } }
+    let tags = Monitor.selected_tags(mon.clone())
+    let pt = Monitor.per_tag_for(mut mon, tags)
+    pt.presentation = .Floating
+    let _ = store_per_tag_tree(mut s.model, mon.id, tags, move pt)
+    // Floating client: 50 px left/right edge zones are Snap Left/Right;
+    // strictly inside is Free. A tiled client still resolves Free.
+    assert resolve_move_drop(s, 7u32, Point { x: 49i32, y: 200i32 })
+        == Option<MoveDropTarget>.Some(MoveDropTarget.Snap { monitor_id: 1u64, edge: SnapPosition.Left })
+    assert resolve_move_drop(s, 7u32, Point { x: 50i32, y: 200i32 })
+        == Option<MoveDropTarget>.Some(MoveDropTarget.Free { monitor_id: 1u64 })
+    assert resolve_move_drop(s, 7u32, Point { x: 750i32, y: 200i32 })
+        == Option<MoveDropTarget>.Some(MoveDropTarget.Snap { monitor_id: 1u64, edge: SnapPosition.Right })
+    assert resolve_move_drop(s, 7u32, Point { x: 749i32, y: 200i32 })
+        == Option<MoveDropTarget>.Some(MoveDropTarget.Free { monitor_id: 1u64 })
+    assert resolve_move_drop(s, 8u32, Point { x: 20i32, y: 200i32 })
+        == Option<MoveDropTarget>.Some(MoveDropTarget.Free { monitor_id: 1u64 })
 }
 
 test "client at root finds the topmost visible client" {
@@ -1910,7 +2019,7 @@ test "title reorder requests the horizontal-adjust cursor and the release restor
     }
 }
 
-test "floating title move requests the fleur cursor and the release restores it" {
+test "floating title move requests the move drag cursor and the release restores it" {
     provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
         let s = mrt_title_bar_state()
         let win = bar_client_order(s.model, 1u64)[0]
@@ -1935,11 +2044,83 @@ test "floating title move requests the fleur cursor and the release restores it"
             }
             .None => assert false,
         }
-        assert rt.last_cursor == CURSOR_FLEUR
+        assert rt.last_cursor == CURSOR_GRABBING
         let _ = handle_event(mut rt, .ButtonRelease {
             target: ButtonTarget.Bar(10u32), button: 1u8, x: x + 60i32, y: 105i32,
         })
         assert rt.title_drag.is_none()
+        assert rt.last_cursor == CURSOR_LEFT_PTR
+        Runtime.close(move rt)
+    }
+}
+
+test "a floating title drag snaps near the monitor edge without hard clamping" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mrt_title_bar_state()
+        let win = bar_client_order(s.model, 1u64)[0]
+        let (mi, ci) = Model.client_location(s.model, win) ?? (0u64, 0u64)
+        let mon = s.model.monitors.get_cloned(mi) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0, y: 0, w: 1, h: 1 }, [])
+        let c = mon.clients.get_cloned(ci) ?? Client.new(win)
+        c.mode.placement = .Floating
+        c.geo = Rect { x: 100, y: 100, w: 200, h: 100 }
+        mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+        let x = mrt_title_cell_x(s, win)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Bar(10u32), button: 1u8, x, y: 5, mods: 0u16,
+        })
+        // Leave the strip downward: the press becomes an ordinary free move.
+        let _ = handle_event(mut rt, .Motion { x, y: 105 })
+        match rt.title_drag {
+            .Some(d) => {
+                assert d.phase == TitleDragPhase.Moving
+                assert d.move_kind == TitleMoveKind.Free
+            }
+            .None => assert false,
+        }
+        // Move so raw geo.x = 7 (4 px inside the 8 px threshold of work.x=0).
+        let _ = handle_event(mut rt, .Motion { x: x - 93, y: 105 })
+        let snapped = rtt_client_geo(rt.state.model, win)
+        assert snapped.x == 0i32
+        assert snapped.y == 105i32
+        // Farther left the window follows the pointer off-screen.
+        let _ = handle_event(mut rt, .Motion { x: x - 250, y: 105 })
+        let free = rtt_client_geo(rt.state.model, win)
+        assert free.x == -150i32
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Bar(10u32), button: 1u8, x: x - 250, y: 105,
+        })
+        match managed_client_of(rt.state.model, win) {
+            .Some(c) => match c.saved_float {
+                .Some(sf) => assert sf.rect == free,
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
+test "super lmb on a floating client requests the grabbing cursor and release restores it" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mrt_state()
+        mrt_add_floating(mut s, 9u32, Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 })
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(9u32), button: 1u8, x: 150i32, y: 150i32, mods: MOD_SUPER,
+        })
+        assert rt.last_cursor == CURSOR_GRABBING
+        assert cursor_kind_builtin(rt.last_cursor) == WCUR_GRABBING
+        assert cursor_x11_shape(rt.last_cursor) == 52u32
+        match rt.float_drag {
+            .Some(d) => assert d.kind == FloatDragKind.Move,
+            .None => assert false,
+        }
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Client(9u32), button: 1u8, x: 150i32, y: 150i32,
+        })
+        assert rt.float_drag.is_none()
         assert rt.last_cursor == CURSOR_LEFT_PTR
         Runtime.close(move rt)
     }
@@ -2038,6 +2219,47 @@ test "slop requests the crosshair cursor and the finish restores it" {
     }
 }
 
+test "super lmb tiled move dropped on a bar tag retags the tiled window" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mrt_tiled_state()
+        let tag_x: i32 = 0
+        let scan: i32 = 0
+        while scan < 800 {
+            match bar_position_at_root(s, scan, 5i32) {
+                .Some(hit) => match hit.2 {
+                    .Tag(idx) => if idx == 1u64 { tag_x = scan; break },
+                    _ => {}
+                },
+                .None => {}
+            }
+            scan += 1
+        }
+        assert tag_x > 0
+        let centre = Rect.center(mrt_slot(s, 2u32))
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(2u32), button: 1u8,
+            x: centre.x, y: centre.y, mods: MOD_SUPER,
+        })
+        assert rt.tiled_move.is_some()
+        let _ = handle_event(mut rt, .Motion { x: tag_x, y: 5i32 })
+        match rt.bar_hover {
+            .Some(h) => {
+                assert h.hover.drag_active
+                assert h.hover.gesture == BarGesture.Tag(1u64)
+            }
+            .None => assert false,
+        }
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Client(2u32), button: 1u8, x: tag_x, y: 5i32,
+        })
+        assert rt.tiled_move.is_none()
+        assert client_tags(rt.state.model, 2u32) == tag_single(2)
+        assert rt.last_cursor == CURSOR_LEFT_PTR
+        Runtime.close(move rt)
+    }
+}
+
 test "escape cancels a tiled move and restores the pointer cursor" {
     provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
         let s = mrt_tiled_state()
@@ -2109,7 +2331,11 @@ test "floating drag move translates by pointer delta and preserves size" {
     }
     let geo = float_drag_geometry(d, Point { x: 460i32, y: 245i32 })
     assert geo == Rect { x: 150i32, y: 145i32, w: 300i32, h: 200i32 }
-    assert float_drag_cursor(d) == CURSOR_FLEUR
+    assert float_drag_cursor(d) == CURSOR_GRABBING
+    // The active move cursor projects per backend like Rust AltCursor::Move:
+    // grabbing/closed-hand on Wayland, fleur on X11.
+    assert cursor_kind_builtin(float_drag_cursor(d)) == WCUR_GRABBING
+    assert cursor_x11_shape(float_drag_cursor(d)) == 52u32 // XC_fleur
 }
 
 test "floating drag resize anchors opposite edges on every side and corner" {
@@ -2190,7 +2416,7 @@ test "floating drag begin, apply and release update the model and save geometry"
     }
     assert float_drag_matches_button(d, 1u8)
     assert !float_drag_matches_button(d, 3u8)
-    let fx = float_drag_apply(mut s.model, d, Point { x: 440i32, y: 200i32 })
+    let fx = float_drag_apply(mut s, d, Point { x: 440i32, y: 200i32 })
     match fx {
         .Some(.Configure { win, rect }) => {
             assert win == 9u32
@@ -2201,11 +2427,11 @@ test "floating drag begin, apply and release update the model and save geometry"
     let c = match managed_client_of(s.model, 9u32) { .Some(c) => c, .None => { assert false; return } }
     assert c.geo == Rect { x: 100i32, y: 100i32, w: 330i32, h: 200i32 }
     // A repeated sample at the same point emits no duplicate Configure.
-    match float_drag_apply(mut s.model, d, Point { x: 440i32, y: 200i32 }) {
+    match float_drag_apply(mut s, d, Point { x: 440i32, y: 200i32 }) {
         .None => {}
         .Some(_) => assert false,
     }
-    let rel = float_drag_release(mut s.model, d, Point { x: 470i32, y: 200i32 })
+    let rel = float_drag_release(mut s, d, Point { x: 470i32, y: 200i32 })
     match rel {
         .Some(.Configure { rect, .. }) => assert rect.w == 360i32,
         _ => assert false,

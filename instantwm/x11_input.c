@@ -164,15 +164,50 @@ int32_t wm_ungrab_buttons(uint64_t win) {
     return 1;
 }
 
-/* Active pointer grab with press/release/motion delivery. 1 on success. */
-int32_t wm_grab_pointer(uint64_t win) {
+/* xcb-owned copy of an X cursor-font shape. The drawing host's Xlib cursor
+ * ids belong to a different X client connection and cannot be passed to
+ * xcb_grab_pointer from the xcb connection. */
+static xcb_connection_t *g_xcb_cursor_conn = NULL;
+static uint32_t g_xcb_cursor_shapes[WM_MAX_CURSORS];
+static xcb_cursor_t g_xcb_cursors[WM_MAX_CURSORS];
+static int g_xcb_cursor_count = 0;
+
+static xcb_cursor_t xcb_cursor_for_shape(uint32_t shape) {
+    if (g_xcb_cursor_conn != g_host.conn) {
+        g_xcb_cursor_conn = g_host.conn;
+        g_xcb_cursor_count = 0;
+    }
+    for (int i = 0; i < g_xcb_cursor_count; i++) {
+        if (g_xcb_cursor_shapes[i] == shape) return g_xcb_cursors[i];
+    }
+    xcb_font_t font = xcb_generate_id(g_host.conn);
+    xcb_open_font(g_host.conn, font, (uint16_t)(sizeof("cursor") - 1), "cursor");
+    xcb_cursor_t cursor = xcb_generate_id(g_host.conn);
+    xcb_create_glyph_cursor(g_host.conn, cursor, font, font, (uint16_t)shape,
+                            (uint16_t)(shape + 1), 0xffff, 0xffff, 0xffff, 0, 0, 0);
+    xcb_close_font(g_host.conn, font);
+    if (g_xcb_cursor_count < WM_MAX_CURSORS) {
+        g_xcb_cursor_shapes[g_xcb_cursor_count] = shape;
+        g_xcb_cursors[g_xcb_cursor_count] = cursor;
+        g_xcb_cursor_count++;
+    }
+    return cursor;
+}
+
+/* Active pointer grab with press/release/motion delivery. 1 on success.
+ * `cursor_shape` is an X cursor-font shape (0 = no grab cursor override); a
+ * non-zero cursor is displayed for the whole grab, even over client windows,
+ * matching the Rust backend's active-grab cursor projection. */
+int32_t wm_grab_pointer(uint64_t win, uint32_t cursor_shape) {
     if (!host_ready()) return 0;
+    xcb_cursor_t cursor = XCB_NONE;
+    if (cursor_shape != 0u) cursor = xcb_cursor_for_shape(cursor_shape);
     xcb_grab_pointer_reply_t *reply = xcb_grab_pointer_reply(
         g_host.conn,
         xcb_grab_pointer(g_host.conn, 0, (xcb_window_t)win,
                          XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE |
                              XCB_EVENT_MASK_POINTER_MOTION,
-                         XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE,
+                         XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, cursor,
                          XCB_CURRENT_TIME),
         NULL);
     if (reply == NULL) return 0;

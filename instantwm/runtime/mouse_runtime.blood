@@ -159,6 +159,25 @@ pub fn HoverOffer.cursor(o: HoverOffer) -> u32 {
     }
 }
 
+/// Cursor the runtime actually shows for an offer. The top-middle third of a
+/// floating window's top border is the move handle (Rust `hover_drag_begin`
+/// maps a left press there to Move), so it projects the active move-drag
+/// cursor rather than the north resize arrow. Tree-gap top edges are real
+/// resize seams and keep their resize shape.
+pub fn HoverOffer.projected_cursor(o: HoverOffer) -> u32 {
+    match o {
+        .Resize { edges, .. } => {
+            if edges.top && !edges.bottom && !edges.left && !edges.right {
+                CURSOR_GRABBING
+            } else {
+                edge_cursor(edges)
+            }
+        }
+        .TreeResize { edges, .. } => edge_cursor(edges),
+        .None => CURSOR_LEFT_PTR,
+    }
+}
+
 /// The passive offer plus the window interior it remembers (Rust
 /// PointerInteractionState's hover fields).
 @derive(std.Eq, std.Show, std.Copy)
@@ -523,6 +542,12 @@ pub enum HoverPressPlan {
 /// Resolve a press against the current offer. Middle closes a border offer,
 /// right always moves, left resizes unless it is the top-middle edge (which
 /// moves), and a tiled-gap offer only accepts left/right.
+///
+/// Intentional UX decisions (matching the Rust original):
+/// - Right-drag on a floating border is a *move*, never a resize.
+/// - Middle-click on a floating border closes the window.
+/// - The top-middle third of the top border is a move handle, not a resize
+///   edge, and its hover cursor is the move-drag cursor.
 pub fn hover_press_plan(s: CoreState, offer: HoverOffer, root: Point, button: u8) -> HoverPressPlan {
     match offer {
         .TreeResize { win, .. } => {
@@ -634,7 +659,7 @@ pub fn update_hover_offer(mut rt: Runtime, x: i32, y: i32, trigger: HoverTrigger
     )
     rt.hover_offer = update.state.offer
     rt.resize_hover_origin = update.state.origin
-    if !captured { set_pointer_cursor(mut rt, HoverOffer.cursor(rt.hover_offer)) }
+    if !captured { set_pointer_cursor(mut rt, HoverOffer.projected_cursor(rt.hover_offer)) }
     update.target
 }
 
@@ -653,6 +678,130 @@ fn hover_focus_raise(mut rt: Runtime, win: u32) -> Vec<Effect> {
     rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
     out.push(.RaiseWin(win))
     out
+}
+
+// ---------------------------------------------------------------------------
+// Move drag policy: snapping, bar snap and drop resolution
+// ---------------------------------------------------------------------------
+//
+// Ported from Rust src/mouse/drag/move_drop.rs and the shared motion branch of
+// src/mouse/drag/interactive.rs::apply_move_drag_motion. Title-bar free moves
+// and floating hover move drags both use this policy.
+
+/// Width of the screen-edge drop zone in a floating presentation (Rust
+/// mouse/constants.rs OVERLAY_ZONE_WIDTH).
+pub const OVERLAY_ZONE_WIDTH: i32 = 50
+
+/// A move destination resolved from pointer geometry, independent of focus
+/// (Rust MoveDropTarget).
+@derive(std.Eq, std.Show, std.Copy)
+pub enum MoveDropTarget {
+    Bar { monitor_id: u64 },
+    Tree { monitor_id: u64 },
+    Snap { monitor_id: u64, edge: SnapPosition },
+    Free { monitor_id: u64 },
+}
+
+/// Snap a dragged window position (outer top-left) to the work-area edges of
+/// the monitor under `root` (Rust snap_window_to_monitor_edges). `content_size`
+/// is the client's content size and `border_width` its modelled border, so the
+/// comparison is against the outer rectangle. Magnetic only: positions beyond
+/// `config.window.snap_threshold` are never clamped.
+pub fn snap_window_to_monitor_edges(
+    s: CoreState, border_width: i32, content_size: Size, position: Point, root: Point,
+) -> Point {
+    let snap = s.config.window.snap_threshold
+    if snap <= 0 { return position }
+    let monitor = match monitor_under_point(s.model, root) {
+        .Some(m) => m,
+        .None => return position,
+    }
+    let b = if border_width < 0 { 0 } else { border_width }
+    let outer_w = content_size.w + 2 * b
+    let outer_h = content_size.h + 2 * b
+    let work = Monitor.work_rect(monitor)
+    let out = position
+    if i32_abs(work.x - position.x) < snap {
+        out.x = work.x
+    } else if i32_abs(Rect.right(work) - (position.x + outer_w)) < snap {
+        out.x = Rect.right(work) - outer_w
+    }
+    if i32_abs(work.y - position.y) < snap {
+        out.y = work.y
+    } else if i32_abs(Rect.bottom(work) - (position.y + outer_h)) < snap {
+        out.y = Rect.bottom(work) - outer_h
+    }
+    out
+}
+
+/// Resolve the destination of a released or moving window (Rust
+/// resolve_move_drop): a hovered bar wins, then tree insertion for a tiled
+/// client over a tiled lens, then directional snapping on the left/right edge
+/// of a floating lens, then a free move.
+pub fn resolve_move_drop(s: CoreState, win: u32, root: Point) -> Option<MoveDropTarget> {
+    let mon = match monitor_under_point(s.model, root) {
+        .Some(m) => m,
+        .None => return Option<MoveDropTarget>.None,
+    };
+    match bar_position_at_root(s, root.x, root.y) {
+        .Some(hit) => return Option<MoveDropTarget>.Some(MoveDropTarget.Bar { monitor_id: hit.0 }),
+        .None => {}
+    }
+    let c = match managed_client_of(s.model, win) {
+        .Some(c) => c,
+        .None => return Option<MoveDropTarget>.Some(MoveDropTarget.Free { monitor_id: mon.id }),
+    };
+    let presentation = match drag_view_of(s, mon.id) {
+        .Some(v) => v.1.presentation,
+        .None => PresentationMode.Tiled,
+    };
+    if ClientMode.is_normal_tiling(c.mode) && presentation == .Tiled {
+        return Option<MoveDropTarget>.Some(MoveDropTarget.Tree { monitor_id: mon.id })
+    }
+    if presentation == .Floating && ClientMode.is_normal_floating(c.mode) {
+        if root.x < mon.rect.x + OVERLAY_ZONE_WIDTH {
+            return Option<MoveDropTarget>.Some(MoveDropTarget.Snap {
+                monitor_id: mon.id, edge: SnapPosition.Left,
+            })
+        }
+        if root.x >= Rect.right(mon.rect) - OVERLAY_ZONE_WIDTH {
+            return Option<MoveDropTarget>.Some(MoveDropTarget.Snap {
+                monitor_id: mon.id, edge: SnapPosition.Right,
+            })
+        }
+    }
+    Option<MoveDropTarget>.Some(MoveDropTarget.Free { monitor_id: mon.id })
+}
+
+/// Position a dragged window at root pointer `root` from its grab geometry:
+/// the raw pointer delta, then the bar snap (a window dragged onto the top bar
+/// sits just below it) and work-area edge snapping (Rust apply_move_drag_motion).
+pub fn move_drag_position(
+    s: CoreState, start_geo: Rect, start_pointer: Point, root: Point, border_width: i32,
+) -> Point {
+    let out = Point {
+        x: start_geo.x + root.x - start_pointer.x,
+        y: start_geo.y + root.y - start_pointer.y,
+    };
+    match bar_position_at_root(s, root.x, root.y) {
+        .Some(hit) => {
+            if !hit.1 {
+                match monitor_by_id(s.model, hit.0) {
+                    .Some(mon) => { out.y = mon.available.y + mon.bar_height }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    snap_window_to_monitor_edges(
+        s, border_width, Size { w: start_geo.w, h: start_geo.h }, out, root,
+    )
+}
+
+/// Effective modelled border of a client for drag snapping/preview.
+pub fn drag_border_width(c: Client) -> i32 {
+    if c.border_width < 0 { 0 } else { c.border_width }
 }
 
 // ---------------------------------------------------------------------------
@@ -691,7 +840,7 @@ pub const FLOAT_DRAG_MIN_SIZE: i32 = 1
 /// Cursor the active drag projects; never the plain arrow while captured.
 pub fn float_drag_cursor(d: FloatDrag) -> u32 {
     match d.kind {
-        .Move => CURSOR_FLEUR,
+        .Move => CURSOR_GRABBING,
         .Resize(edges) => edge_cursor(edges),
     }
 }
@@ -744,6 +893,23 @@ pub fn float_drag_geometry(d: FloatDrag, p: Point) -> Rect {
     }
 }
 
+/// Geometry of an active drag at root pointer `p`, with the shared move
+/// policy applied: floating moves get the bar snap and work-area edge snap;
+/// resizes stay raw (Rust apply_move_drag_motion handles only Move).
+pub fn float_drag_applied_geometry(s: CoreState, d: FloatDrag, p: Point) -> Rect {
+    match d.kind {
+        .Move => {
+            let border = match managed_client_of(s.model, d.win) {
+                .Some(c) => drag_border_width(c),
+                .None => 0,
+            };
+            let pos = move_drag_position(s, d.start_geo, d.start_pointer, p, border)
+            Rect { x: pos.x, y: pos.y, w: d.start_geo.w, h: d.start_geo.h }
+        }
+        .Resize(_) => float_drag_geometry(d, p),
+    }
+}
+
 /// Arm a floating drag for `win` from the client's current geometry.
 pub fn float_drag_begin(
     s: CoreState, win: u32, button: u8, kind: FloatDragKind, start: Point,
@@ -766,13 +932,13 @@ pub fn float_drag_matches_button(d: FloatDrag, button: u8) -> bool {
 /// Apply one pointer sample of an active floating drag: update the client's
 /// tracked geometry and return the `Configure` effect when it changed. Pure
 /// policy; the runtime glue forwards the effect and projects the cursor.
-pub fn float_drag_apply(mut m: Model, d: FloatDrag, p: Point) -> Option<Effect> {
-    let geo = float_drag_geometry(d, p)
-    let (mi, ci) = match Model.client_location(m, d.win) {
+pub fn float_drag_apply(mut s: CoreState, d: FloatDrag, p: Point) -> Option<Effect> {
+    let geo = float_drag_applied_geometry(s, d, p)
+    let (mi, ci) = match Model.client_location(s.model, d.win) {
         .Some(v) => v,
         .None => return Option<Effect>.None,
     }
-    let mon = match m.monitors.get_cloned(mi) {
+    let mon = match s.model.monitors.get_cloned(mi) {
         .Some(x) => x,
         .None => return Option<Effect>.None,
     }
@@ -784,19 +950,19 @@ pub fn float_drag_apply(mut m: Model, d: FloatDrag, p: Point) -> Option<Effect> 
     let cc = c
     Client.update_geometry(mut cc, geo)
     mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
-    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
     Option<Effect>.Some(.Configure { win: d.win, rect: geo })
 }
 
 /// Commit the final drag geometry and remember it for later float
 /// transitions. Returns the final `Configure` when the geometry changed.
-pub fn float_drag_release(mut m: Model, d: FloatDrag, p: Point) -> Option<Effect> {
-    let eff = float_drag_apply(mut m, d, p)
-    let (mi, ci) = match Model.client_location(m, d.win) {
+pub fn float_drag_release(mut s: CoreState, d: FloatDrag, p: Point) -> Option<Effect> {
+    let eff = float_drag_apply(mut s, d, p)
+    let (mi, ci) = match Model.client_location(s.model, d.win) {
         .Some(v) => v,
         .None => return eff,
     }
-    let mon = match m.monitors.get_cloned(mi) {
+    let mon = match s.model.monitors.get_cloned(mi) {
         .Some(x) => x,
         .None => return eff,
     }
@@ -809,7 +975,7 @@ pub fn float_drag_release(mut m: Model, d: FloatDrag, p: Point) -> Option<Effect
     let work = Monitor.work_rect(mon.clone())
     Client.save_floating_geometry(mut cc, geo, work)
     mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
-    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
     eff
 }
 
@@ -819,8 +985,13 @@ pub fn update_float_drag(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs {
         .Some(d) => d,
         .None => return [],
     }
+    let p = Point { x, y }
+    match d.kind {
+        .Move => move_drag_update_hover(mut rt, p, true),
+        .Resize(_) => {}
+    }
     let fx: Vec<Effect> = []
-    match float_drag_apply(mut rt.state.model, d, Point { x, y }) {
+    match float_drag_apply(mut rt.state, d, p) {
         .Some(e) => fx.push(e),
         .None => {}
     }
@@ -839,16 +1010,55 @@ pub fn finish_float_drag(
         .None => return Option<Vec<Effect>>.None,
     }
     if !float_drag_matches_button(d, button) { return Option<Vec<Effect>>.None }
+    let p = Point { x, y }
     let fx: Vec<Effect> = []
-    match float_drag_release(mut rt.state.model, d, Point { x, y }) {
-        .Some(e) => fx.push(e),
-        .None => {}
+    match d.kind {
+        .Move => {
+            // Apply the release sample first so a press-motion-release with a
+            // fresh coordinate still lands on the snapped destination.
+            match float_drag_apply(mut rt.state, d, p) {
+                .Some(e) => fx.push(e),
+                .None => {}
+            }
+            for e in finish_move_drop(mut rt, d.win, p, d.start_geo, rt.last_mods).view_of() {
+                fx.push(e.clone())
+            }
+            move_drag_finish_hover(mut rt, p)
+        }
+        .Resize(_) => {
+            match float_drag_release(mut rt.state, d, p) {
+                .Some(e) => fx.push(e),
+                .None => {}
+            }
+        }
     }
     rt.float_drag = Option<FloatDrag>.None
     Backend.ungrab_drag_pointer()
     rt.dirty_bar = true
     if !pointer_gesture_active(rt) { restore_pointer_cursor(mut rt) }
     Option<Vec<Effect>>.Some(fx)
+}
+
+/// Begin a floating move drag committed from a hover offer or Super+LMB.
+/// Clears the passive offer, records the drag, projects the active move
+/// cursor, grabs the pointer with that cursor and focuses/raises the window.
+pub fn begin_float_move_drag(
+    mut rt: Runtime, win: u32, button: u8, p: Point,
+) -> Option<Vec<Effect>> needs { Backend } {
+    clear_hover_offer(mut rt)
+    match float_drag_begin(rt.state, win, button, FloatDragKind.Move, p) {
+        .Some(d) => {
+            rt.float_drag = Option<FloatDrag>.Some(d)
+            let shape = float_drag_cursor(d)
+            set_pointer_cursor(mut rt, shape)
+            Backend.grab_drag_pointer(shape)
+            Option<Vec<Effect>>.Some(hover_focus_raise(mut rt, win))
+        }
+        .None => {
+            restore_pointer_cursor(mut rt)
+            Option<Vec<Effect>>.None
+        }
+    }
 }
 
 /// Commit the passive offer on a press. `Some(effects)` means the press is
@@ -860,7 +1070,7 @@ pub fn hover_press(mut rt: Runtime, p: Point, button: u8) -> Option<Vec<Effect>>
         .None => Option<Vec<Effect>>.None,
         .Stale => {
             clear_hover_offer(mut rt)
-            set_pointer_cursor(mut rt, HoverOffer.cursor(rt.hover_offer))
+            set_pointer_cursor(mut rt, HoverOffer.projected_cursor(rt.hover_offer))
             Option<Vec<Effect>>.None
         }
         .Close { win } => {
@@ -870,28 +1080,18 @@ pub fn hover_press(mut rt: Runtime, p: Point, button: u8) -> Option<Vec<Effect>>
             if Model.client_is_closable(rt.state.model, win) { fx.push(.CloseGraceful(win)) }
             Option<Vec<Effect>>.Some(fx)
         }
-        .Move { win } => {
-            clear_hover_offer(mut rt)
-            match float_drag_begin(rt.state, win, button, FloatDragKind.Move, p) {
-                .Some(d) => {
-                    rt.float_drag = Option<FloatDrag>.Some(d)
-                    Backend.grab_drag_pointer()
-                    set_pointer_cursor(mut rt, float_drag_cursor(d))
-                    Option<Vec<Effect>>.Some(hover_focus_raise(mut rt, win))
-                }
-                .None => {
-                    restore_pointer_cursor(mut rt)
-                    Option<Vec<Effect>>.None
-                }
-            }
-        }
+        .Move { win } => match begin_float_move_drag(mut rt, win, button, p) {
+            .Some(fx) => Option<Vec<Effect>>.Some(fx),
+            .None => Option<Vec<Effect>>.None,
+        },
         .Resize { win, edges } => {
             clear_hover_offer(mut rt)
             match float_drag_begin(rt.state, win, button, FloatDragKind.Resize(edges), p) {
                 .Some(d) => {
                     rt.float_drag = Option<FloatDrag>.Some(d)
-                    Backend.grab_drag_pointer()
-                    set_pointer_cursor(mut rt, float_drag_cursor(d))
+                    let shape = float_drag_cursor(d)
+                    set_pointer_cursor(mut rt, shape)
+                    Backend.grab_drag_pointer(shape)
                     Option<Vec<Effect>>.Some(hover_focus_raise(mut rt, win))
                 }
                 .None => {
@@ -1616,23 +1816,6 @@ pub fn title_clamp_into(p: Point, r: Rect) -> Point {
     }
 }
 
-/// Keep a dragged window inside a work area, accounting for its border.
-fn title_clamp_geometry(r: Rect, work: Rect, border: i32) -> Rect {
-    let b = if border < 0 { 0 } else { border }
-    let out = r
-    let max_w = work.w - 2 * b
-    let max_h = work.h - 2 * b
-    if out.w > max_w { out.w = if max_w < 1 { 1 } else { max_w } }
-    if out.h > max_h { out.h = if max_h < 1 { 1 } else { max_h } }
-    let max_x = if Rect.right(work) - out.w - 2 * b > work.x { Rect.right(work) - out.w - 2 * b } else { work.x }
-    let max_y = if Rect.bottom(work) - out.h - 2 * b > work.y { Rect.bottom(work) - out.h - 2 * b } else { work.y }
-    if out.x < work.x { out.x = work.x }
-    if out.y < work.y { out.y = work.y }
-    if out.x > max_x { out.x = max_x }
-    if out.y > max_y { out.y = max_y }
-    out
-}
-
 /// Count visible tiled clients on one monitor (Rust `tiled_client_count`).
 fn title_tiled_count(mon: Monitor) -> u64 {
     let sel = Monitor.visible_tags(mon.clone())
@@ -1652,7 +1835,7 @@ pub fn pointer_gesture_active(rt: Runtime) -> bool {
 }
 
 /// Set the bar hover for one monitor, flagging a repaint when it changed.
-fn title_set_hover(mut rt: Runtime, mon_id: u64, gesture: BarGesture, drag_active: bool) {
+fn move_drag_set_hover(mut rt: Runtime, mon_id: u64, gesture: BarGesture, drag_active: bool) {
     let next = BarHoverState { monitor_id: mon_id, hover: BarHover { gesture, drag_active } }
     if rt.bar_hover != Option<BarHoverState>.Some(next) {
         rt.bar_hover = Option<BarHoverState>.Some(next)
@@ -1660,8 +1843,9 @@ fn title_set_hover(mut rt: Runtime, mon_id: u64, gesture: BarGesture, drag_activ
     }
 }
 
-/// Recompute the hover from root coordinates while a title drag owns it.
-fn title_update_hover(mut rt: Runtime, p: Point, drag_active: bool) {
+/// Recompute the bar hover from root coordinates while a move drag owns it
+/// (shared by title-bar free/tiled drags and floating hover drags).
+pub fn move_drag_update_hover(mut rt: Runtime, p: Point, drag_active: bool) {
     match bar_position_at_root_tray_menu(rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), p.x, p.y) {
         .Some(hit) => {
             let gesture = match hit.2 {
@@ -1671,7 +1855,7 @@ fn title_update_hover(mut rt: Runtime, p: Point, drag_active: bool) {
                 },
                 _ => BarPosition.to_gesture(hit.2),
             }
-            title_set_hover(mut rt, hit.0, gesture, drag_active)
+            move_drag_set_hover(mut rt, hit.0, gesture, drag_active)
         }
         .None => {
             if rt.bar_hover.is_some() {
@@ -1682,10 +1866,10 @@ fn title_update_hover(mut rt: Runtime, p: Point, drag_active: bool) {
     }
 }
 
-/// Leave the bar in its ordinary hover state after a gesture.
-fn title_finish_hover(mut rt: Runtime, p: Point) {
+/// Leave the bar in its ordinary hover state after a drag gesture.
+pub fn move_drag_finish_hover(mut rt: Runtime, p: Point) {
     match bar_position_at_root_tray_menu(rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), p.x, p.y) {
-        .Some(hit) => title_set_hover(mut rt, hit.0, BarPosition.to_gesture(hit.2), false),
+        .Some(hit) => move_drag_set_hover(mut rt, hit.0, BarPosition.to_gesture(hit.2), false),
         .None => {
             if rt.bar_hover.is_some() {
                 rt.bar_hover = Option<BarHoverState>.None
@@ -1824,6 +2008,7 @@ fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: bool)
                 })
                 rt.dirty_bar = true
                 set_pointer_cursor(mut rt, CURSOR_GRABBING)
+                Backend.grab_drag_pointer(CURSOR_GRABBING)
                 return []
             }
             .None => {}
@@ -1865,7 +2050,11 @@ fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: bool)
         phase: .Moving, move_kind: kind, grab_geo: geo, move_start: anchor, last: p, ..d
     })
     rt.dirty_bar = true
-    set_pointer_cursor(mut rt, CURSOR_FLEUR)
+    // A left title drag moves; it projects the shared active move-drag
+    // cursor. A right title drag resizes and keeps its resize glyph.
+    let shape = if kind == .Resize { CURSOR_FLEUR } else { CURSOR_GRABBING }
+    set_pointer_cursor(mut rt, shape)
+    Backend.grab_drag_pointer(shape)
     fx
 }
 
@@ -1879,41 +2068,37 @@ fn title_move_update(mut rt: Runtime, d: TitleDrag, p: Point) -> Vec<Effect> nee
             } else if rt.tiled_move.is_some() {
                 update_tiled_move(mut rt, p.x, p.y)
             }
-            title_update_hover(mut rt, p, true)
+            move_drag_update_hover(mut rt, p, true)
             rt.title_drag = Option<TitleDrag>.Some(TitleDrag { last: p, ..d })
             []
         }
         .Free | .Resize => {
             let (mi, ci) = match Model.client_location(rt.state.model, d.win) { .Some(v) => v, .None => return [] }
             let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
-            // Clamp into the work area under the pointer, like Rust's drop
-            // destination; fall back to the client's own monitor.
-            let under: Option<Monitor> = .None
-            for m in rt.state.model.monitors.view_of() {
-                if Rect.contains_point(m.rect, p) { under = Option<Monitor>.Some(m.clone()) }
-            }
-            let work = match under {
-                .Some(m) => Monitor.work_rect(m),
-                .None => Monitor.work_rect(mon.clone()),
-            }
             let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return [] }
-            let border = if c.border_width > 0 { c.border_width } else { 0 }
             let dx = p.x - d.move_start.x
             let dy = p.y - d.move_start.y
-            let raw = match d.move_kind {
+            // Free moves use the shared Rust move-drag policy: raw pointer
+            // delta, top-bar snap, then magnetic work-area edge snapping.
+            // Resizes stay raw; neither is hard-clamped into the work area.
+            let geo = match d.move_kind {
                 .Resize => Rect {
                     x: d.grab_geo.x, y: d.grab_geo.y,
                     w: if d.grab_geo.w + dx < 1 { 1 } else { d.grab_geo.w + dx },
                     h: if d.grab_geo.h + dy < 1 { 1 } else { d.grab_geo.h + dy },
                 },
-                _ => Rect { x: d.grab_geo.x + dx, y: d.grab_geo.y + dy, w: d.grab_geo.w, h: d.grab_geo.h },
+                _ => {
+                    let pos = move_drag_position(
+                        rt.state, d.grab_geo, d.move_start, p, drag_border_width(c),
+                    )
+                    Rect { x: pos.x, y: pos.y, w: d.grab_geo.w, h: d.grab_geo.h }
+                }
             }
-            let geo = title_clamp_geometry(raw, work, border)
             let cc = c
             Client.update_geometry(mut cc, geo)
             mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
             rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
-            title_update_hover(mut rt, p, true)
+            move_drag_update_hover(mut rt, p, true)
             rt.title_drag = Option<TitleDrag>.Some(TitleDrag { last: p, ..d })
             // Only the moved window is reconfigured; the bar is repainted by
             // the hover update above when its cell actually changed.
@@ -1947,8 +2132,9 @@ pub fn update_title_drag(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs {
         let fx = title_show_and_focus(mut rt, d.win)
         if next.phase == .Reordering {
             rt.title_drag = Option<TitleDrag>.Some(next)
-            title_set_hover(mut rt, d.monitor_id, BarGesture.WinTitle(d.win), true)
+            move_drag_set_hover(mut rt, d.monitor_id, BarGesture.WinTitle(d.win), true)
             set_pointer_cursor(mut rt, CURSOR_SB_H)
+            Backend.grab_drag_pointer(CURSOR_SB_H)
             return fx
         }
         for e in title_start_move(mut rt, next, p, false).view_of() { fx.push(e.clone()) }
@@ -1961,11 +2147,11 @@ pub fn update_title_drag(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs {
                     .Tree => {
                         rt.dirty_layout = true
                         rt.dirty_bar = true
-                        title_set_hover(mut rt, d.monitor_id, BarGesture.WinTitle(d.win), true)
+                        move_drag_set_hover(mut rt, d.monitor_id, BarGesture.WinTitle(d.win), true)
                     }
                     .Stack => {
                         rt.dirty_bar = true
-                        title_set_hover(mut rt, d.monitor_id, BarGesture.WinTitle(d.win), true)
+                        move_drag_set_hover(mut rt, d.monitor_id, BarGesture.WinTitle(d.win), true)
                     }
                     .Unchanged => {}
                 },
@@ -1995,47 +2181,31 @@ pub fn finish_title_drag(
     let out: Option<Vec<Effect>> = match d.phase {
         .Armed => {
             let fx = title_apply_click(mut rt, title_click_plan(d, p, DRAG_THRESHOLD))
-            title_finish_hover(mut rt, p)
+            move_drag_finish_hover(mut rt, p)
             Option<Vec<Effect>>.Some(fx)
         }
         .Reordering => {
             // Order changes were already committed by the motion handler and
             // no click action fires past the threshold.
-            title_finish_hover(mut rt, p)
+            move_drag_finish_hover(mut rt, p)
             Option<Vec<Effect>>.Some([])
         }
         .Moving => match d.move_kind {
             .Tiled => {
-                let on_bar = bar_position_at_root_tray_menu(
-                    rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), p.x, p.y,
-                ).is_some()
-                if on_bar {
-                    // A bar drop wins over tree insertion (Rust resolves the
-                    // bar destination before the tree).
-                    if rt.tiled_move.is_some() {
-                        rt.tiled_move = Option<TiledMoveDrag>.None
-                        overlay_preview_hide(mut rt)
-                        pointer_grab_end(mut rt)
-                    }
-                    let fx = title_apply_bar_drop(mut rt, d.win, p, rt.last_mods)
-                    title_finish_hover(mut rt, p)
-                    Option<Vec<Effect>>.Some(fx)
-                } else {
-                    let _ = finish_tiled_move(mut rt, button)
-                    title_finish_hover(mut rt, p)
-                    Option<Vec<Effect>>.Some([])
-                }
+                let fx = finish_tiled_gesture(mut rt, d.win, button, p);
+                Option<Vec<Effect>>.Some(fx)
             }
             .TreeResize => Option<Vec<Effect>>.None,
             _ => {
-                let fx = title_apply_bar_drop(mut rt, d.win, p, rt.last_mods)
-                title_finish_hover(mut rt, p)
+                let fx = finish_move_drop(mut rt, d.win, p, d.grab_geo, rt.last_mods);
+                move_drag_finish_hover(mut rt, p);
                 Option<Vec<Effect>>.Some(fx)
             }
         },
     }
     // The gesture that owned the cursor is over; a handed-off tree resize
     // keeps its own resize shape.
+    Backend.ungrab_drag_pointer()
     if rt.tiled_resize.is_none() { restore_pointer_cursor(mut rt) }
     out
 }
@@ -2053,8 +2223,105 @@ fn title_apply_click(mut rt: Runtime, plan: TitleClick) -> Vec<Effect> needs { B
     }
 }
 
+/// Remember a released floating window's geometry for later float restores.
+fn save_free_drop(mut rt: Runtime, win: u32) {
+    let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return }
+    let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return }
+    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return }
+    if !ClientMode.is_normal_floating(c.mode) { return }
+    let work = Monitor.work_rect(mon.clone())
+    let geo = c.geo
+    Client.save_floating_geometry(mut c, geo, work)
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+}
+
+/// A floating window dropped on the bar tiles; preserve its pre-drag size in
+/// the saved floating restore rect (Rust handle_bar_drop's
+/// update_saved_floating_size).
+fn save_bar_drop_float_restore(mut rt: Runtime, win: u32, grab_start_rect: Rect) {
+    let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return }
+    let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return }
+    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return }
+    if !ClientMode.is_normal_floating(c.mode) { return }
+    let geo = c.geo
+    let restore = Rect {
+        x: geo.x,
+        y: geo.y,
+        w: if grab_start_rect.w >= 1 { grab_start_rect.w } else { geo.w },
+        h: if grab_start_rect.h >= 1 { grab_start_rect.h } else { geo.h },
+    }
+    let work = Monitor.work_rect(mon.clone())
+    Client.save_floating_geometry(mut c, restore, work)
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+}
+
+/// Resolve and commit a released move drag (Rust complete_move_drop): a bar
+/// drop tiles/tags via title_apply_bar_drop, a floating-lens edge drop snaps
+/// the window to that half, and everything else lands at the released
+/// geometry, transferring monitors when the pointer crossed an output edge.
+fn finish_move_drop(
+    mut rt: Runtime, win: u32, root: Point, grab_start_rect: Rect, mods: u16,
+) -> Vec<Effect> needs { Backend } {
+    match bar_position_at_root_tray_menu(
+        rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), root.x, root.y,
+    ) {
+        .Some(_) => return title_apply_bar_drop(mut rt, win, root, mods, grab_start_rect),
+        .None => {}
+    }
+    let fx: Vec<Effect> = []
+    match resolve_move_drop(rt.state, win, root) {
+        .Some(MoveDropTarget.Snap { monitor_id, edge }) => {
+            if Model.monitor_of_client(rt.state.model, win) != Option<u64>.Some(monitor_id) {
+                let _ = Model.move_client_to_monitor(mut rt.state.model, win, monitor_id)
+            }
+            let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
+            let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return fx }
+            let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return fx }
+            let cc = c
+            let work = Monitor.work_rect(mon.clone())
+            if ClientMode.is_normal_floating(cc.mode) {
+                let free = cc.geo
+                Client.save_floating_geometry(mut cc, free, work)
+            }
+            cc.snap = edge
+            match SnapPosition.target_rect(edge, cc.border_width, work) {
+                .Some(rect) => {
+                    Client.update_geometry(mut cc, rect)
+                    fx.push(.Configure { win, rect })
+                }
+                .None => {}
+            }
+            mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
+            rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+            rt.dirty_layout = true
+        }
+        .Some(MoveDropTarget.Free { monitor_id }) => {
+            let moved = false
+            if Model.monitor_of_client(rt.state.model, win) != Option<u64>.Some(monitor_id) {
+                let _ = Model.move_client_to_monitor(mut rt.state.model, win, monitor_id)
+                moved = true
+            }
+            save_free_drop(mut rt, win)
+            if moved { rt.dirty_layout = true }
+        }
+        // A manual-tree gesture commits its own preview through tiled_move;
+        // a defensive Bar/None falls back to the free restore policy.
+        .Some(MoveDropTarget.Tree { monitor_id }) => { let _ = monitor_id }
+        .Some(MoveDropTarget.Bar { monitor_id }) => {
+            let _ = monitor_id
+            let _ = title_apply_bar_drop(mut rt, win, root, mods, grab_start_rect);
+        }
+        .None => save_free_drop(mut rt, win)
+    }
+    fx
+}
+
 /// Apply the bar drop policy of a released move (Rust `handle_bar_drop`).
-fn title_apply_bar_drop(mut rt: Runtime, win: u32, p: Point, mods: u16) -> Vec<Effect> {
+fn title_apply_bar_drop(
+    mut rt: Runtime, win: u32, p: Point, mods: u16, grab_start_rect: Rect,
+) -> Vec<Effect> {
     let hit = bar_position_at_root_tray_menu(
         rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), p.x, p.y,
     )
@@ -2062,23 +2329,17 @@ fn title_apply_bar_drop(mut rt: Runtime, win: u32, p: Point, mods: u16) -> Vec<E
     let fx: Vec<Effect> = []
     match plan {
         .None => {
-            // Free drop: keep the moved geometry as the floating restore rect.
-            let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
-            let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return fx }
-            let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return fx }
-            if ClientMode.is_normal_floating(c.mode) {
-                let work = Monitor.work_rect(mon.clone())
-                let geo = c.geo
-                Client.save_floating_geometry(mut c, geo, work)
-                mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
-                rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
-            }
+            // Direct callers off the bar: keep the moved geometry as the
+            // floating restore rect.
+            let _ = grab_start_rect
+            save_free_drop(mut rt, win)
         }
         .Tag { monitor_id, tags, follow } => {
             // A drop on another monitor's bar transfers the client there.
             if Model.monitor_of_client(rt.state.model, win) != Option<u64>.Some(monitor_id) {
                 let _ = Model.move_client_to_monitor(mut rt.state.model, win, monitor_id)
             }
+            save_bar_drop_float_restore(mut rt, win, grab_start_rect)
             let c = match managed_client_of(rt.state.model, win) { .Some(c) => c, .None => return fx }
             if !ClientMode.is_true_fullscreen(c.mode) {
                 for e in set_placement(mut rt.state.model, win, false).view_of() { fx.push(e.clone()) }
@@ -2091,9 +2352,12 @@ fn title_apply_bar_drop(mut rt: Runtime, win: u32, p: Point, mods: u16) -> Vec<E
             rt.dirty_layout = true
         }
         .Tile { monitor_id } => {
-            let _ = monitor_id
+            if Model.monitor_of_client(rt.state.model, win) != Option<u64>.Some(monitor_id) {
+                let _ = Model.move_client_to_monitor(mut rt.state.model, win, monitor_id)
+            }
             let c = match managed_client_of(rt.state.model, win) { .Some(c) => c, .None => return fx }
             if c.mode.placement == .Floating {
+                save_bar_drop_float_restore(mut rt, win, grab_start_rect)
                 for e in set_placement(mut rt.state.model, win, false).view_of() { fx.push(e.clone()) }
                 rt.dirty_layout = true
             }
@@ -2391,7 +2655,7 @@ pub fn restore_pointer_cursor(mut rt: Runtime) needs { Backend } {
 /// presentation reconciled.
 pub fn update_resize_cursor(mut rt: Runtime, x: i32, y: i32) needs { Backend } {
     let _ = (x, y)
-    set_pointer_cursor(mut rt, HoverOffer.cursor(rt.hover_offer))
+    set_pointer_cursor(mut rt, HoverOffer.projected_cursor(rt.hover_offer))
 }
 
 // ---------------------------------------------------------------------------
@@ -3338,6 +3602,62 @@ pub fn update_tiled_move(mut rt: Runtime, x: i32, y: i32) needs { Backend } {
     rt.tiled_move = Option<TiledMoveDrag>.Some(planned)
 }
 
+/// Advance a direct tiled move (Super+LMB): re-plan the tree insertion except
+/// over the bar (Rust resolves a bar drop before the tree) and keep the bar
+/// hover highlight in sync.
+pub fn update_tiled_move_motion(mut rt: Runtime, x: i32, y: i32) needs { Backend } {
+    let p = Point { x, y }
+    if bar_position_at_root_tray_menu(
+        rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), p.x, p.y,
+    ).is_some() {
+        overlay_preview_hide(mut rt)
+    } else {
+        update_tiled_move(mut rt, x, y)
+    }
+    move_drag_update_hover(mut rt, p, true)
+}
+
+/// Finish a tiled move gesture at `p`: a drop on the bar tiles/tags the
+/// window (same policy as a title drag), otherwise commits the planned tree
+/// insertion. Shared by title Tiled drags and direct Super+LMB tiled moves.
+fn finish_tiled_gesture(
+    mut rt: Runtime, win: u32, button: u8, p: Point,
+) -> Vec<Effect> needs { Backend } {
+    let on_bar = bar_position_at_root_tray_menu(
+        rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), p.x, p.y,
+    ).is_some()
+    if on_bar {
+        if rt.tiled_move.is_some() {
+            rt.tiled_move = Option<TiledMoveDrag>.None
+            overlay_preview_hide(mut rt)
+            pointer_grab_end(mut rt)
+        }
+        let grab = match managed_client_of(rt.state.model, win) {
+            .Some(c) => c.geo,
+            .None => Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 },
+        }
+        let fx = title_apply_bar_drop(mut rt, win, p, rt.last_mods, grab);
+        move_drag_finish_hover(mut rt, p);
+        fx
+    } else {
+        let _ = finish_tiled_move(mut rt, button);
+        move_drag_finish_hover(mut rt, p);
+        []
+    }
+}
+
+/// Release routing for a direct Super+LMB tiled move. Returns `Some(effects)`
+/// when this release belonged to the tiled move.
+pub fn finish_direct_tiled_move(
+    mut rt: Runtime, button: u8, x: i32, y: i32,
+) -> Option<Vec<Effect>> needs { Backend } {
+    let d = match rt.tiled_move.clone() { .Some(d) => d, .None => return Option<Vec<Effect>>.None }
+    if d.button != button { return Option<Vec<Effect>>.None }
+    let fx = finish_tiled_gesture(mut rt, d.win, button, Point { x, y });
+    if !pointer_gesture_active(rt) { restore_pointer_cursor(mut rt) }
+    Option<Vec<Effect>>.Some(fx)
+}
+
 /// Finish the active tiled move on its release: drop preview, apply the
 /// planned insertion to the per-tag tree. Returns whether the release was
 /// consumed (matching button).
@@ -3422,11 +3742,11 @@ pub fn cancel_pointer_drags(mut rt: Runtime) needs { Backend } {
     rt.tiled_move = Option<TiledMoveDrag>.None
     rt.tiled_resize = Option<TiledTreeResize>.None
     rt.slop = Option<SlopGesture>.None
-    if had_title || had_tag {
+    if had_title || had_tag || had_float {
         rt.bar_hover = Option<BarHoverState>.None
         rt.dirty_bar = true
     }
-    if had_float {
+    if had_float || had_title {
         Backend.ungrab_drag_pointer()
         rt.dirty_bar = true
     }

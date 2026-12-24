@@ -335,7 +335,7 @@ int32_t wm_grab_button(uint64_t win, uint8_t button, uint16_t mods, uint32_t eve
 int32_t wm_ungrab_button(uint64_t win, uint8_t button, uint16_t mods);
 int32_t wm_grab_buttons(uint64_t win, uint16_t base_mask, uint16_t numlock_mask);
 int32_t wm_ungrab_buttons(uint64_t win);
-int32_t wm_grab_pointer(uint64_t win);
+int32_t wm_grab_pointer(uint64_t win, uint32_t cursor_shape);
 int32_t wm_ungrab_pointer(void);
 int32_t wm_allow_events(uint8_t mode);
 int32_t wm_warp_pointer(int32_t x, int32_t y);

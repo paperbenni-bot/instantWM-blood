@@ -584,16 +584,17 @@ pub fn color_pixel(c: PaintColor) -> u32 {
 }
 
 /// Map the backend-neutral cursor vocabulary to X cursor font shapes.
-/// XC_hand2 is the pointing (link) hand; the core cursor font has no true
-/// closed-hand `grabbing` glyph, so CURSOR_GRABBING uses XC_hand1, the
-/// compact hand the Rust original loads for its Move cursor. The eight
-/// directional resize shapes use the distinct side/corner glyphs from
-/// X11/cursorfont.h so each side and corner has its own cursor.
+/// XC_hand2 is the pointing (link) hand. Rust's X11 backend projects its
+/// active move cursor (`AltCursor::Move`) to XC_fleur, while Wayland maps the
+/// same semantic shape to the closed-hand `grabbing` icon; Blood mirrors that
+/// per-backend projection, so CURSOR_GRABBING is XC_fleur here.
+/// The eight directional resize shapes use the distinct side/corner glyphs
+/// from X11/cursorfont.h so each side and corner has its own cursor.
 pub fn cursor_x11_shape(shape: u32) -> u32 {
     if shape == CURSOR_CROSSHAIR { 34u32 } // XC_crosshair
     else if shape == CURSOR_FLEUR { 52u32 } // XC_fleur
     else if shape == CURSOR_HAND1 { 60u32 } // XC_hand2 (pointing hand)
-    else if shape == CURSOR_GRABBING { 58u32 } // XC_hand1 (closed hand)
+    else if shape == CURSOR_GRABBING { 52u32 } // XC_fleur (Rust AltCursor::Move on X11)
     else if shape == CURSOR_SB_V { 116u32 } // XC_sb_v_double_arrow
     else if shape == CURSOR_SB_H { 108u32 } // XC_sb_h_double_arrow
     else if shape == CURSOR_RESIZE_N { 138u32 } // XC_top_side
@@ -1022,6 +1023,14 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         let ev: WmEvent = WmEvent.zero()
         if XcbHost.poll_event(handle, mut ev) != 1 {
             return Option<BackendEvent>.None
+        }
+        // Passive button grabs run with pointer mode Sync (the Rust X11
+        // backend does the same). Thaw the pointer before dispatching the
+        // press so motion/release keep flowing while the runtime decides
+        // whether to begin an active grab or consume the chord.
+        if ev.kind == EV_BUTTON_PRESS {
+            let _ = XcbHost.allow_events(0u8); // XCB_ALLOW_ASYNC_POINTER
+            let _ = XcbHost.flush(handle);
         }
         // The C shim fills `keysym` from its mapping cache; fall back to a
         // per-code lookup when the cache was not primed yet.
@@ -1480,8 +1489,10 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     fn ungrab_server() { let _ = XcbHost.ungrab_server() }
 
     fn begin_interactive(win: u32, resize: bool) {
-        if XcbHost.grab_pointer(win.to_u64()) != 1 { return }
-        let _ = XcbHost.set_cursor(cursor_x11_shape(CURSOR_FLEUR))
+        let shape = if resize { CURSOR_FLEUR } else { CURSOR_GRABBING }
+        let xshape = cursor_x11_shape(shape)
+        if XcbHost.grab_pointer(win.to_u64(), xshape) != 1 { return }
+        let _ = XcbHost.set_cursor(xshape)
         let pt: WmPoint = WmPoint { x: 0i32, y: 0i32 }
         let _ = XcbHost.query_pointer(mut pt)
         std.cell.Cell.set(drag, DragState {
@@ -1489,9 +1500,12 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         })
     }
 
-    fn grab_drag_pointer() {
+    fn grab_drag_pointer(shape: u32) {
         let root = screen_of(handle).root
-        let _ = XcbHost.grab_pointer(root.to_u64())
+        let xshape = cursor_x11_shape(shape)
+        if XcbHost.grab_pointer(root.to_u64(), xshape) == 1 {
+            let _ = XcbHost.set_cursor(xshape)
+        }
     }
 
     fn ungrab_drag_pointer() { let _ = XcbHost.ungrab_pointer() }
