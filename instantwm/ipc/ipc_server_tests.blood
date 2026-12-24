@@ -326,6 +326,181 @@ test "ipc reload follows includes" {
     }
 }
 
+test "route config covers new sections and applies ConfigEffects" {
+    provide { std.sys.Host } {
+        let s = fx_state_bar(3u32, FX_RECT_800, 30i32)
+        // bar.show applies BarPolicy to the live monitor.
+        let (resp, _fx) = route_command(mut s, .Config(.Set { key: "bar.show", value: "false" }))
+        assert resp == Response.Ok
+        assert !s.config.bar.show
+        assert !s.model.monitors[0].bar_default_show
+        // fonts applies Fonts effect -> monitor UI metrics resynced.
+        let (fresp, _) = route_command(mut s, .Config(.Set { key: "fonts.text_size", value: "20" }))
+        assert fresp == Response.Ok
+        let want_h = bar_height_for_fonts(s.config.fonts.clone(), s.config.bar.height)
+        assert s.model.monitors[0].bar_height == want_h
+        assert s.model.monitors[0].horizontal_padding == config_font_line_height(s.config.fonts.clone())
+        // colors
+        let (cresp, _) = route_command(mut s, .Config(.Set { key: "colors.status.background", value: "#102030" }))
+        assert cresp == Response.Ok
+        match route_command(mut s, .Config(.Get { key: "colors.status.background" })).0 {
+            .ConfigValue(v) => assert v == "#102030",
+            other => assert_unreachable(other),
+        }
+        match route_command(mut s, .Config(.Set { key: "colors.status.background", value: "#bad" })).0 {
+            .Err(_) => {},
+            .Ok => assert_unreachable("invalid color should fail"),
+            _ => assert_unreachable("unexpected response"),
+        }
+        // keyboard applies Keyboard -> re-spawns the active XKB layout.
+        let (kresp, kfx) = route_command(mut s, .Config(.Set { key: "keyboard.swapescape", value: "true" }))
+        assert kresp == Response.Ok
+        assert s.config.keyboard.swapescape
+        assert kfx.len() == 1u64
+        match kfx[0].clone() {
+            .Spawn { argv } => assert argv[0] == "setxkbmap",
+            _ => assert false,
+        }
+        // input map
+        let (iresp, _) = route_command(mut s, .Config(.Set { key: "input.type:touchpad.tap", value: "disabled" }))
+        assert iresp == Response.Ok
+        match route_command(mut s, .Config(.Get { key: "input.type:touchpad.tap" })).0 {
+            .ConfigValue(v) => assert v == "disabled",
+            other => assert_unreachable(other),
+        }
+        match route_command(mut s, .Config(.Set { key: "input.type:touchpad.bogus", value: "x" })).0 {
+            .Err(_) => {},
+            .Ok => assert_unreachable("invalid input field should fail"),
+            _ => assert_unreachable("unexpected response"),
+        }
+        // monitors map
+        let (mresp, _) = route_command(mut s, .Config(.Set { key: "monitors.DP-1.scale", value: "2.0" }))
+        assert mresp == Response.Ok
+        match route_command(mut s, .Config(.Get { key: "monitors.DP-1.scale" })).0 {
+            .ConfigValue(v) => assert v == "2.0",
+            other => assert_unreachable(other),
+        }
+        match route_command(mut s, .Config(.Set { key: "monitors.DP-1.scale", value: "-1" })).0 {
+            .Err(_) => {},
+            .Ok => assert_unreachable("invalid scale should fail"),
+            _ => assert_unreachable("unexpected response"),
+        }
+        // Toggle on a newly covered boolean section.
+        let (tresp, _) = route_command(mut s, .Config(.Toggle { key: "keyboard.swapescape" }))
+        assert tresp == Response.Ok
+        assert !s.config.keyboard.swapescape
+        // SetMany atomic on mixed sections.
+        let (many, _) = route_command(mut s, .Config(.SetMany { assignments: ["colors.border.snap=#ff0000", "monitors.DP-1.tag_slots=5", "keyboard.model=pc105"] }))
+        assert many == Response.Ok
+        assert s.config.keyboard.model == Option<str>.Some("pc105")
+        assert s.config.monitors.lookup("DP-1").unwrap_or(MonitorCfgPatch.new()).tag_slots == Option<u32>.Some(5)
+        let (bad, _) = route_command(mut s, .Config(.SetMany { assignments: ["keyboard.model=pc106", "keyboard.layouts=[]"] }))
+        match bad { .Err(_) => {}, other => assert_unreachable(other) }
+        assert s.config.keyboard.model == Option<str>.Some("pc105")
+    }
+}
+
+test "persist config edits apply live and unset inherits disk" {
+    let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/cfg"), ("HOME", "/home/u")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move env) } {
+        let _ = try { std.sys.Fs.make_dir_all("/cfg/instantwm")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.write_text("/cfg/instantwm/config.toml", "[bar]\nshow = false\n[layout]\ninner_gap = 4\n")? } catch { std.sys.IoError { .. } => () }
+        let s = fx_state_bar(3u32, FX_RECT_800, 30i32)
+        s.config.bar.show = false
+        s.config.layout.inner_gap = 4
+        s.config.animations.enabled = false
+        s.config.window.border_width = 5
+        // Unset removes file key and inherits default in live state (BarPolicy
+        // effect also updates the monitor).
+        let (u1, fx1) = route_command(mut s, .PersistConfig(.Unset { key: "bar.show" }))
+        assert u1 == Response.Ok
+        assert fx1.is_empty()
+        assert s.config.bar.show
+        assert s.model.monitors[0].bar_default_show
+        let (u2, _) = route_command(mut s, .PersistConfig(.Unset { key: "layout.inner_gap" }))
+        assert u2 == Response.Ok
+        assert s.config.layout.inner_gap == 0
+        let (u3, _) = route_command(mut s, .PersistConfig(.Unset { key: "animations.enabled" }))
+        assert u3 == Response.Ok
+        assert s.config.animations.enabled
+        // A key absent from the file still unsets cleanly to the disk default.
+        let (u4, _) = route_command(mut s, .PersistConfig(.Unset { key: "window.border_width_px" }))
+        assert u4 == Response.Ok
+        assert s.config.window.border_width == 3
+        // Set/Toggle validate, write and apply live.
+        let (setok, _) = route_command(mut s, .PersistConfig(.Set { key: "layout.outer_gap", value: "7" }))
+        assert setok == Response.Ok
+        assert s.config.layout.outer_gap == 7
+        let (tog, _) = route_command(mut s, .PersistConfig(.Toggle { key: "bar.show" }))
+        assert tog == Response.Ok
+        assert !s.config.bar.show
+        // Invalid/unknown edits fail before touching the file/state.
+        let (badv, _) = route_command(mut s, .PersistConfig(.Set { key: "colors.border.tile_focus", value: "#zzzzzz" }))
+        match badv { .Err(_) => {}, other => assert_unreachable(other) }
+        let (badk, _) = route_command(mut s, .PersistConfig(.Set { key: "nope.x", value: "1" }))
+        match badk { .Err(_) => {}, other => assert_unreachable(other) }
+        let (badu, _) = route_command(mut s, .PersistConfig(.Unset { key: "nope.x" }))
+        match badu { .Err(_) => {}, other => assert_unreachable(other) }
+        // Non-persist Config Unset stays rejected with the Rust wording.
+        let (plain, _) = route_command(mut s, .Config(.Unset { key: "bar.show" }))
+        match plain { .Err(msg) => assert msg == "config unset requires --persist", other => assert_unreachable(other) }
+        let text = try { std.sys.Fs.read_text("/cfg/instantwm/config.toml")? } catch { _ => "" }
+        assert text.contains("outer_gap = 7")
+        assert !text.contains("inner_gap")
+        // Toggle wrote the current value back after the earlier Unset removed it.
+        assert text.contains("show = false")
+        let reloaded = parse_config(text, Option<str>.None, Option<str>.None)
+        assert reloaded.errors.is_empty()
+        assert reloaded.config.layout.outer_gap == 7i32
+    }
+}
+
+test "route reload follows includes and reinitializes keyboard/focus" {
+    let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/cfg"), ("HOME", "/home/u")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move env) } {
+        let _ = try { std.sys.Fs.make_dir_all("/cfg/instantwm")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.write_text("/cfg/instantwm/config.toml", "includes = [{ file = \"extra.toml\" }]\n[layout]\ninner_gap = 7\n")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.write_text("/cfg/instantwm/extra.toml", "exec = [\"notify-send reloaded\"]\n[bar]\nshow = false\n[fonts]\ntext_size = 20.0\n[keyboard]\nswapescape = true\n")? } catch { std.sys.IoError { .. } => () }
+        let s = fx_state_bar(3u32, FX_RECT_800, 30i32)
+        let (resp, fx) = route_command(mut s, .Reload)
+        assert resp == Response.Ok
+        assert !s.config.bar.show
+        assert s.config.layout.inner_gap == 7
+        assert s.config.keyboard.swapescape
+        assert !s.model.monitors[0].bar_default_show
+        let want_h = bar_height_for_fonts(s.config.fonts.clone(), s.config.bar.height)
+        assert s.model.monitors[0].bar_height == want_h
+        let saw_exec = false
+        let saw_keyboard = false
+        for e in fx.view_of() {
+            match e.clone() {
+                .ShellSpawn { command } => if command == "notify-send reloaded" { saw_exec = true },
+                .Spawn { argv } => if argv[0] == "setxkbmap" { saw_keyboard = true },
+                _ => {}
+            }
+        }
+        assert saw_exec
+        assert saw_keyboard
+        // A broken include keeps the active config and records the error.
+        let _ = try { std.sys.write_text("/cfg/instantwm/extra.toml", "this is [ not toml")? } catch { std.sys.IoError { .. } => () }
+        let (bad, _) = route_command(mut s, .Reload)
+        match bad { .Err(_) => {}, other => assert_unreachable(other) }
+        assert s.config.layout.inner_gap == 7
+        assert !s.config_errors.is_empty()
+    }
+}
+
+test "ipc reload transition flags track config and status restarts" {
+    let (changed, restart) = ipc_reload_transition_flags(Option<str>.None, Option<str>.Some("echo status"), true)
+    assert changed && restart
+    let (changed2, restart2) = ipc_reload_transition_flags(Option<str>.Some("echo status"), Option<str>.Some("echo status"), true)
+    assert changed2 && !restart2
+    let (changed3, restart3) = ipc_reload_transition_flags(Option<str>.Some("echo a"), Option<str>.Some("echo b"), false)
+    assert !changed3 && !restart3
+    let (changed4, restart4) = ipc_reload_transition_flags(Option<str>.None, Option<str>.None, true)
+    assert changed4 && !restart4
+}
+
 // ---------------------------------------------------------------------------
 // Native end-to-end over a socketpair (refused by the VM engine)
 // ---------------------------------------------------------------------------
@@ -1289,10 +1464,12 @@ test "route get theme answers the active theme" {
 
 test "input bool fields validate their value" {
     let s = fx_state_bar(3u32, FX_RECT_800, 30i32)
-    assert ipc_input_store(mut s, Option<str>.Some("mouse"), "tap", "on") == Response.Ok
-    assert ipc_input_store(mut s, Option<str>.Some("mouse"), "left_handed", "disabled") == Response.Ok
-    let bad = ipc_input_store(mut s, Option<str>.Some("mouse"), "natural_scroll", "maybe")
-    match bad { .Err(msg) => assert msg.contains("invalid on/off"), other => assert_unreachable(other) }
+    let (ok1, _) = ipc_input_store(mut s, Option<str>.Some("mouse"), "tap", "on")
+    assert ok1 == Response.Ok
+    let (ok2, _) = ipc_input_store(mut s, Option<str>.Some("mouse"), "left_handed", "disabled")
+    assert ok2 == Response.Ok
+    let (bad, _) = ipc_input_store(mut s, Option<str>.Some("mouse"), "natural_scroll", "maybe")
+    match bad { .Err(msg) => assert msg.contains("natural_scroll"), other => assert_unreachable(other) }
 }
 
 test "monitor merge keeps vrr as a bool" {

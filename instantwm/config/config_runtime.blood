@@ -2,43 +2,78 @@ namespace instantwm
 
 // Runtime config get/set/toggle (IPC `Config` and the config_set/config_toggle
 // actions). Mirrors src/config/runtime.rs: `section.field` keys, `tags.*` is
-// reload-only except show_icons, values are JSON if parseable else plain text.
-// The key set and its metadata live in the registry in config.blood (D12);
-// `ConfigSlot.get`/`.set` below are the only EffectiveConfig field accessors.
+// reload-only except show_icons, values are JSON-ish if parseable else plain
+// text. The scalar key set and its metadata live in the registry in
+// config.blood (D12); colors/keyboard/input/monitors are handled here by
+// path, staying in EffectiveConfig and validating before committing.
+//
+// Every successful write returns a ConfigEffect describing the follow-up
+// work (bar policy/content/appearance, layout, fonts, keyboard, input,
+// monitors or cursor), matching Rust ConfigEffect. `config_apply_runtime` is
+// the boolean compatibility wrapper; callers that can apply effects use
+// `config_set_runtime_field` / `config_apply_runtime_key`.
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum ConfigEffect {
+    None,
+    BarPolicy { clear_visibility_overrides: bool },
+    Layout,
+    Fonts,
+    BarAppearance,
+    BarPresentation,
+    BarContent,
+    Keyboard,
+    Input,
+    Monitors,
+    Cursor,
+}
 
 pub fn config_value_is_valid_number(v: str) -> bool {
     let parsed: Option<i64> = try { .Some(std.num.parse_i64(v.clone())?) } catch { _ => .None }
     parsed.is_some()
 }
 
-fn parse_i32_or(v: str, fallback: i32) -> i32 {
-    let parsed: Option<i64> = try { .Some(std.num.parse_i64(v.clone())?) } catch { _ => .None }
-    match parsed { .Some(n) => n.to_i32(), .None => fallback }
+fn parse_i64_strict(v: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(v.trim())?) } catch { _ => .None }
 }
 
-fn parse_f64_or(v: str, fallback: f64) -> f64 {
-    let parsed: Option<f64> = try { .Some(std.num.parse_f64(v.clone())?) } catch { _ => .None }
-    match parsed { .Some(n) => n, .None => fallback }
+fn parse_i32_strict(v: str) -> Option<i32> {
+    match parse_i64_strict(v) {
+        .Some(n) => if n < -2147483648i64 || n > 2147483647i64 { .None } else { .Some(n.to_i32()) },
+        .None => .None,
+    }
+}
+
+fn parse_u32_strict(v: str) -> Option<u32> {
+    match parse_i64_strict(v) {
+        .Some(n) => if n < 0i64 || n > 4294967295i64 { .None } else { .Some(n.to_u32()) },
+        .None => .None,
+    }
+}
+
+fn parse_f64_strict(v: str) -> Option<f64> {
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(v.trim())?) } catch { _ => .None }
+    match parsed {
+        .Some(n) => if n.is_finite() { .Some(n) } else { .None },
+        .None => .None,
+    }
 }
 
 /// Parse an on/off setting. Shared by runtime config values and the input IPC
 /// fields so a typo is rejected instead of silently meaning false.
 pub fn parse_bool_setting(v: str) -> Option<bool> {
-    match v.lower() {
+    match v.trim().lower() {
         "true" | "on" | "enabled" => .Some(true),
         "false" | "off" | "disabled" => .Some(false),
         _ => .None,
     }
 }
 
-fn parse_bool_or(v: str, fallback: bool) -> bool {
-    match parse_bool_setting(v.clone()) {
-        .Some(b) => b,
-        .None => match v.lower() {
-            "1" => true,
-            "0" => false,
-            _ => fallback,
-        },
+fn parse_bool_strict(v: str) -> Option<bool> {
+    match v.trim().lower() {
+        "true" => .Some(true),
+        "false" => .Some(false),
+        _ => .None,
     }
 }
 
@@ -101,65 +136,135 @@ pub fn ConfigSlot.get(slot: ConfigSlot, cfg: EffectiveConfig) -> Option<str> {
 pub fn ConfigSlot.set(slot: ConfigSlot, mut cfg: EffectiveConfig, value: str) -> bool {
     match slot {
         .Theme => false,
-        .FontsTextFamily => { if value.is_empty() { false } else { cfg.fonts.text_family = value.clone(); true } },
-        .FontsTextSize => { let v = parse_f64_or(value, cfg.fonts.text_size); if v > 0.0 { cfg.fonts.text_size = v; true } else { false } },
-        .FontsIconFamily => { if value.is_empty() { false } else { cfg.fonts.icon_family = value.clone(); true } },
-        .FontsIconSize => { let v = parse_f64_or(value, cfg.fonts.icon_size); if v > 0.0 { cfg.fonts.icon_size = v; true } else { false } },
-        .WindowBorderWidth => { cfg.window.border_width = parse_i32_or(value, cfg.window.border_width); true },
-        .WindowSnapThreshold => { cfg.window.snap_threshold = parse_i32_or(value, cfg.window.snap_threshold); true },
-        .WindowResizeHints => { cfg.window.resize_hints = parse_bool_or(value, cfg.window.resize_hints); true },
-        .WindowDecorHints => { cfg.window.decor_hints = parse_bool_or(value, cfg.window.decor_hints); true },
-        .WindowFfm => match FfmMode.parse(value) {
-            .Some(v) => { cfg.window.ffm = v; true }
+        .FontsTextFamily => { if value.trim().is_empty() { false } else { cfg.fonts.text_family = value.clone(); true } },
+        .FontsTextSize => match parse_f64_strict(value.clone()) {
+            .Some(v) => if v > 0.0 { cfg.fonts.text_size = v; true } else { false },
             .None => false,
         },
-        .WindowFfmFloat => { cfg.window.ffm_float = parse_bool_or(value, cfg.window.ffm_float); true },
-        .WindowRaiseFloating => { cfg.window.raise_floating_on_click = parse_bool_or(value, cfg.window.raise_floating_on_click); true },
-        .BarShow => { cfg.bar.show = parse_bool_or(value, cfg.bar.show); true },
-        .BarShowBottom => { cfg.bar.show_bottom = parse_bool_or(value, cfg.bar.show_bottom); true },
-        .BarTagSlots => {
-            let v = parse_i32_or(value, cfg.bar.tag_slots.to_i32())
-            if v >= 1 && v <= 20 { cfg.bar.tag_slots = v.to_u32(); true } else { false }
-        },
-        .BarHeight => { cfg.bar.height = parse_i32_or(value, cfg.bar.height); true },
-        .BarStartmenuSize => { cfg.bar.startmenu_size = parse_i32_or(value, cfg.bar.startmenu_size); true },
-        .LayoutInnerGap => { cfg.layout.inner_gap = parse_i32_or(value, cfg.layout.inner_gap); true },
-        .LayoutOuterGap => { cfg.layout.outer_gap = parse_i32_or(value, cfg.layout.outer_gap); true },
-        .LayoutSmartGaps => { cfg.layout.smart_gaps = parse_bool_or(value, cfg.layout.smart_gaps); true },
-        .LayoutMaximizedGaps => { cfg.layout.maximized_gaps = parse_bool_or(value, cfg.layout.maximized_gaps); true },
-        .LayoutKeyboardResizeStep => { cfg.layout.keyboard_resize_step = parse_f64_or(value, cfg.layout.keyboard_resize_step); true },
-        .LayoutMinimumWeight => { cfg.layout.minimum_weight = parse_f64_or(value, cfg.layout.minimum_weight); true },
-        .LayoutPointerEdgeFraction => { cfg.layout.pointer_edge_fraction = parse_f64_or(value, cfg.layout.pointer_edge_fraction); true },
-        .LayoutShowPlacementHitboxes => { cfg.layout.show_placement_hitboxes = parse_bool_or(value, cfg.layout.show_placement_hitboxes); true },
-        .LayoutNewWindowPlacement => match InsertionPolicy.parse(value) {
-            .Some(v) => { cfg.layout.new_window_placement = v; true }
+        .FontsIconFamily => { if value.trim().is_empty() { false } else { cfg.fonts.icon_family = value.clone(); true } },
+        .FontsIconSize => match parse_f64_strict(value.clone()) {
+            .Some(v) => if v > 0.0 { cfg.fonts.icon_size = v; true } else { false },
             .None => false,
+        },
+        .WindowBorderWidth => match parse_i32_strict(value.clone()) {
+            .Some(v) => if v >= 0 { cfg.window.border_width = v; true } else { false },
+            .None => false,
+        },
+        .WindowSnapThreshold => match parse_i32_strict(value.clone()) {
+            .Some(v) => if v >= 0 { cfg.window.snap_threshold = v; true } else { false },
+            .None => false,
+        },
+        .WindowResizeHints => match parse_bool_setting(value.clone()) {
+            .Some(v) => { cfg.window.resize_hints = v; true }, .None => false,
+        },
+        .WindowDecorHints => match parse_bool_setting(value.clone()) {
+            .Some(v) => { cfg.window.decor_hints = v; true }, .None => false,
+        },
+        .WindowFfm => match FfmMode.parse(value.clone()) {
+            .Some(v) => { cfg.window.ffm = v; true }, .None => false,
+        },
+        .WindowFfmFloat => match parse_bool_setting(value.clone()) {
+            .Some(v) => { cfg.window.ffm_float = v; true }, .None => false,
+        },
+        .WindowRaiseFloating => match parse_bool_setting(value.clone()) {
+            .Some(v) => { cfg.window.raise_floating_on_click = v; true }, .None => false,
+        },
+        .BarShow => match parse_bool_setting(value.clone()) {
+            .Some(v) => { cfg.bar.show = v; true }, .None => false,
+        },
+        .BarShowBottom => match parse_bool_setting(value.clone()) {
+            .Some(v) => { cfg.bar.show_bottom = v; true }, .None => false,
+        },
+        .BarTagSlots => match parse_i32_strict(value.clone()) {
+            .Some(v) => if v >= 1 && v <= 20 { cfg.bar.tag_slots = v.to_u32(); true } else { false },
+            .None => false,
+        },
+        .BarHeight => match parse_i32_strict(value.clone()) {
+            .Some(v) => if v >= 0 { cfg.bar.height = v; true } else { false },
+            .None => false,
+        },
+        .BarStartmenuSize => match parse_i32_strict(value.clone()) {
+            .Some(v) => if v >= 0 { cfg.bar.startmenu_size = v; true } else { false },
+            .None => false,
+        },
+        .LayoutInnerGap => match parse_i32_strict(value.clone()) {
+            .Some(v) => if v >= 0 { cfg.layout.inner_gap = v; true } else { false },
+            .None => false,
+        },
+        .LayoutOuterGap => match parse_i32_strict(value.clone()) {
+            .Some(v) => if v >= 0 { cfg.layout.outer_gap = v; true } else { false },
+            .None => false,
+        },
+        .LayoutSmartGaps => match parse_bool_setting(value.clone()) {
+            .Some(v) => { cfg.layout.smart_gaps = v; true }, .None => false,
+        },
+        .LayoutMaximizedGaps => match parse_bool_setting(value.clone()) {
+            .Some(v) => { cfg.layout.maximized_gaps = v; true }, .None => false,
+        },
+        .LayoutKeyboardResizeStep => match parse_f64_strict(value.clone()) {
+            .Some(v) => if v >= 0.001 && v <= 0.5 { cfg.layout.keyboard_resize_step = v; true } else { false },
+            .None => false,
+        },
+        .LayoutMinimumWeight => match parse_f64_strict(value.clone()) {
+            .Some(v) => if v >= 0.001 && v <= 0.49 { cfg.layout.minimum_weight = v; true } else { false },
+            .None => false,
+        },
+        .LayoutPointerEdgeFraction => match parse_f64_strict(value.clone()) {
+            .Some(v) => if v >= 0.05 && v <= 0.49 { cfg.layout.pointer_edge_fraction = v; true } else { false },
+            .None => false,
+        },
+        .LayoutShowPlacementHitboxes => match parse_bool_setting(value.clone()) {
+            .Some(v) => { cfg.layout.show_placement_hitboxes = v; true }, .None => false,
+        },
+        .LayoutNewWindowPlacement => match InsertionPolicy.parse(value.clone()) {
+            .Some(v) => { cfg.layout.new_window_placement = v; true }, .None => false,
         },
         .TagsCount => false, // count/names/icons are reload-only
         .TagsNames => false,
         .TagsIcons => false,
-        .TagsShowIcons => { cfg.tags.show_icons = parse_bool_or(value, cfg.tags.show_icons); true },
-        .FocusHorizontalEdge => match EdgePolicy.parse(value) {
-            .Some(v) => { cfg.focus.horizontal_edge = v; true }
+        .TagsShowIcons => match parse_bool_setting(value.clone()) {
+            .Some(v) => { cfg.tags.show_icons = v; true }, .None => false,
+        },
+        .FocusHorizontalEdge => match EdgePolicy.parse(value.clone()) {
+            .Some(v) => { cfg.focus.horizontal_edge = v; true }, .None => false,
+        },
+        .FocusVerticalEdge => match EdgePolicy.parse(value.clone()) {
+            .Some(v) => { cfg.focus.vertical_edge = v; true }, .None => false,
+        },
+        .AnimationsEnabled => match parse_bool_setting(value.clone()) {
+            .Some(v) => { cfg.animations.enabled = v; true }, .None => false,
+        },
+        .AnimationsKeyboardPlacementPreview => match parse_bool_setting(value.clone()) {
+            .Some(v) => { cfg.animations.keyboard_placement_preview = v; true }, .None => false,
+        },
+        .AnimationsTiledDragPreview => match parse_bool_setting(value.clone()) {
+            .Some(v) => { cfg.animations.tiled_drag_preview = v; true }, .None => false,
+        },
+        .AnimationsSpeed => match parse_f64_strict(value.clone()) {
+            .Some(v) => if v >= 0.01 && v <= 100.0 { cfg.animations.speed = v; true } else { false },
             .None => false,
         },
-        .FocusVerticalEdge => match EdgePolicy.parse(value) {
-            .Some(v) => { cfg.focus.vertical_edge = v; true }
+        .CursorTheme => { if value.trim().is_empty() { false } else { cfg.cursor.theme = value.clone(); true } },
+        .CursorSize => match parse_u32_strict(value.clone()) {
+            .Some(v) => if v > 0 { cfg.cursor.size = v; true } else { false },
             .None => false,
         },
-        .AnimationsEnabled => { cfg.animations.enabled = parse_bool_or(value, cfg.animations.enabled); true },
-        .AnimationsKeyboardPlacementPreview => { cfg.animations.keyboard_placement_preview = parse_bool_or(value, cfg.animations.keyboard_placement_preview); true },
-        .AnimationsTiledDragPreview => { cfg.animations.tiled_drag_preview = parse_bool_or(value, cfg.animations.tiled_drag_preview); true },
-        .AnimationsSpeed => {
-            let v = parse_f64_or(value, cfg.animations.speed)
-            if v >= 0.01 && v <= 100.0 { cfg.animations.speed = v; true } else { false }
+        .SystrayShow => match parse_bool_setting(value.clone()) {
+            .Some(v) => { cfg.systray.show = v; true }, .None => false,
         },
-        .CursorTheme => { if value.is_empty() { false } else { cfg.cursor.theme = value.clone(); true } },
-        .CursorSize => { let v = parse_i32_or(value, cfg.cursor.size.to_i32()); if v > 0 { cfg.cursor.size = v.to_u32(); true } else { false } },
-        .SystrayShow => { cfg.systray.show = parse_bool_or(value, cfg.systray.show); true },
-        .SystrayPinning => { cfg.systray.pinning = parse_i32_or(value, cfg.systray.pinning.to_i32()).to_u32(); true },
-        .SystraySpacing => { cfg.systray.spacing = parse_i32_or(value, cfg.systray.spacing); true },
-        .SystrayMenuBackend => { cfg.systray.menu_backend = value.clone(); true },
+        .SystrayPinning => match parse_u32_strict(value.clone()) {
+            .Some(v) => { cfg.systray.pinning = v; true }, .None => false,
+        },
+        .SystraySpacing => match parse_i32_strict(value.clone()) {
+            .Some(v) => { cfg.systray.spacing = v; true }, .None => false,
+        },
+        .SystrayMenuBackend => match value.trim().lower() {
+            "auto" | "statusbar" | "instantmenu" => {
+                cfg.systray.menu_backend = value.trim().lower()
+                true
+            }
+            _ => false,
+        },
     }
 }
 
@@ -167,41 +272,1142 @@ pub fn ConfigSlot.set(slot: ConfigSlot, mut cfg: EffectiveConfig, value: str) ->
 /// assignable while decoding a config file.
 pub fn ConfigSlot.set_toml(slot: ConfigSlot, mut cfg: EffectiveConfig, value: str) -> bool {
     match slot {
-        .TagsCount => { cfg.tags.count = parse_i32_or(value, cfg.tags.count.to_i32()).to_u32(); true },
+        .TagsCount => match parse_i32_strict(value) {
+            .Some(v) => if v >= 1 && v <= 20 { cfg.tags.count = v.to_u32(); true } else { false },
+            .None => false,
+        },
         _ => ConfigSlot.set(slot, mut cfg, value),
     }
 }
 
 // ---------------------------------------------------------------------------
-// The runtime key API
+// Path/key helpers
+// ---------------------------------------------------------------------------
+
+fn split_section_key(key: str) -> Result<(str, str), str> {
+    let parts = key.split(".")
+    if parts.len() < 2 { return Result.Err("key must be 'section.field' (e.g. layout.inner_gap)") }
+    let section = parts[0].clone()
+    let at = section.len() + 1
+    let rest = key[at..].clone()
+    if section.is_empty() || rest.is_empty() {
+        return Result.Err("key must be 'section.field' (e.g. layout.inner_gap)")
+    }
+    Result.Ok((section, rest))
+}
+
+/// Split `<section>.<id>.<field>` at the last dot (ids may contain dots).
+fn split_map_key(rest: str) -> Option<(str, str)> {
+    let b: [u8] = rest
+    let i = b.len
+    while i > 0 {
+        i -= 1
+        if b[i] == 46u8 {
+            if i == 0 || i + 1 >= b.len { return Option<(str, str)>.None }
+            return Option<(str, str)>.Some((rest[0..i].clone(), rest[i + 1..].clone()))
+        }
+    }
+    Option<(str, str)>.None
+}
+
+pub fn config_key_effect(section: str, field: str) -> ConfigEffect {
+    match section {
+        "bar" => {
+            if field == "show" {
+                .BarPolicy { clear_visibility_overrides: true }
+            } else if field == "tag_slots" {
+                .BarContent
+            } else {
+                .BarPolicy { clear_visibility_overrides: false }
+            }
+        }
+        "window" | "layout" => .Layout,
+        "colors" => .BarAppearance,
+        "fonts" => .Fonts,
+        "systray" => .BarPresentation,
+        "tags" => .BarContent,
+        "focus" | "animations" => .None,
+        "cursor" => .Cursor,
+        "keyboard" => .Keyboard,
+        "input" => .Input,
+        "monitors" => if field.ends_with("tag_slots") { .BarContent } else { .Monitors },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Colors paths: colors.<group>.<...>
+// ---------------------------------------------------------------------------
+
+fn colors_scheme_get(scheme: ColorScheme, component: str) -> Option<str> {
+    match component {
+        "foreground" => Option<str>.Some(Rgba.format(scheme.foreground)),
+        "background" => Option<str>.Some(Rgba.format(scheme.background)),
+        "detail" => Option<str>.Some(Rgba.format(scheme.detail)),
+        _ => Option<str>.None,
+    }
+}
+
+fn colors_scheme_set(mut scheme: ColorScheme, component: str, value: Rgba) -> bool {
+    match component {
+        "foreground" => { scheme.foreground = value; true },
+        "background" => { scheme.background = value; true },
+        "detail" => { scheme.detail = value; true },
+        _ => false,
+    }
+}
+
+fn colors_tag_get(set: TagColorSet, state: str, component: str) -> Option<str> {
+    match state {
+        "inactive" => colors_scheme_get(set.inactive, component),
+        "filled" => colors_scheme_get(set.filled, component),
+        "focus" => colors_scheme_get(set.focus, component),
+        "nofocus" => colors_scheme_get(set.nofocus, component),
+        "empty" => colors_scheme_get(set.empty, component),
+        "urgent" => colors_scheme_get(set.urgent, component),
+        _ => Option<str>.None,
+    }
+}
+
+fn colors_tag_set(mut set: TagColorSet, state: str, component: str, value: Rgba) -> bool {
+    match state {
+        "inactive" => {
+            let s = set.inactive
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.inactive = s
+        }
+        "filled" => {
+            let s = set.filled
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.filled = s
+        }
+        "focus" => {
+            let s = set.focus
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.focus = s
+        }
+        "nofocus" => {
+            let s = set.nofocus
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.nofocus = s
+        }
+        "empty" => {
+            let s = set.empty
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.empty = s
+        }
+        "urgent" => {
+            let s = set.urgent
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.urgent = s
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn colors_window_get(set: WindowColorSet, state: str, component: str) -> Option<str> {
+    match state {
+        "focus" => colors_scheme_get(set.focus, component),
+        "normal" => colors_scheme_get(set.normal, component),
+        "minimized" => colors_scheme_get(set.minimized, component),
+        "sticky" => colors_scheme_get(set.sticky, component),
+        "sticky_focus" => colors_scheme_get(set.sticky_focus, component),
+        "edge_scratchpad" => colors_scheme_get(set.edge_scratchpad, component),
+        "edge_scratchpad_focus" => colors_scheme_get(set.edge_scratchpad_focus, component),
+        "urgent" => colors_scheme_get(set.urgent, component),
+        _ => Option<str>.None,
+    }
+}
+
+fn colors_window_set(mut set: WindowColorSet, state: str, component: str, value: Rgba) -> bool {
+    match state {
+        "focus" => {
+            let s = set.focus
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.focus = s
+        }
+        "normal" => {
+            let s = set.normal
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.normal = s
+        }
+        "minimized" => {
+            let s = set.minimized
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.minimized = s
+        }
+        "sticky" => {
+            let s = set.sticky
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.sticky = s
+        }
+        "sticky_focus" => {
+            let s = set.sticky_focus
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.sticky_focus = s
+        }
+        "edge_scratchpad" => {
+            let s = set.edge_scratchpad
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.edge_scratchpad = s
+        }
+        "edge_scratchpad_focus" => {
+            let s = set.edge_scratchpad_focus
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.edge_scratchpad_focus = s
+        }
+        "urgent" => {
+            let s = set.urgent
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.urgent = s
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn colors_close_get(set: CloseButtonColorSet, state: str, component: str) -> Option<str> {
+    match state {
+        "normal" => colors_scheme_get(set.normal, component),
+        "locked" => colors_scheme_get(set.locked, component),
+        "fullscreen" => colors_scheme_get(set.fullscreen, component),
+        _ => Option<str>.None,
+    }
+}
+
+fn colors_close_set(mut set: CloseButtonColorSet, state: str, component: str, value: Rgba) -> bool {
+    match state {
+        "normal" => {
+            let s = set.normal
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.normal = s
+        }
+        "locked" => {
+            let s = set.locked
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.locked = s
+        }
+        "fullscreen" => {
+            let s = set.fullscreen
+            if !colors_scheme_set(mut s, component, value) { return false }
+            set.fullscreen = s
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn colors_border_get(cfg: EffectiveConfig, field: str) -> Option<str> {
+    match field {
+        "normal" => Option<str>.Some(Rgba.format(cfg.colors.border.normal)),
+        "tile_focus" => Option<str>.Some(Rgba.format(cfg.colors.border.tile_focus)),
+        "float_focus" => Option<str>.Some(Rgba.format(cfg.colors.border.float_focus)),
+        "snap" => Option<str>.Some(Rgba.format(cfg.colors.border.snap)),
+        _ => Option<str>.None,
+    }
+}
+
+fn colors_border_set(mut cfg: EffectiveConfig, field: str, value: Rgba) -> bool {
+    match field {
+        "normal" => cfg.colors.border.normal = value,
+        "tile_focus" => cfg.colors.border.tile_focus = value,
+        "float_focus" => cfg.colors.border.float_focus = value,
+        "snap" => cfg.colors.border.snap = value,
+        _ => return false,
+    }
+    true
+}
+
+fn colors_status_get(cfg: EffectiveConfig, field: str) -> Option<str> {
+    match field {
+        "foreground" => Option<str>.Some(Rgba.format(cfg.colors.status.foreground)),
+        "background" => Option<str>.Some(Rgba.format(cfg.colors.status.background)),
+        "detail" => Option<str>.Some(Rgba.format(cfg.colors.status.detail)),
+        "separator" => Option<str>.Some(Rgba.format(cfg.colors.status.separator)),
+        "hover" => Option<str>.Some(Rgba.format(cfg.colors.status.hover)),
+        _ => Option<str>.None,
+    }
+}
+
+fn colors_status_set(mut cfg: EffectiveConfig, field: str, value: Rgba) -> bool {
+    match field {
+        "foreground" => cfg.colors.status.foreground = value,
+        "background" => cfg.colors.status.background = value,
+        "detail" => cfg.colors.status.detail = value,
+        "separator" => cfg.colors.status.separator = value,
+        "hover" => cfg.colors.status.hover = value,
+        _ => return false,
+    }
+    true
+}
+
+fn colors_get(cfg: EffectiveConfig, rest: str) -> Option<str> {
+    let parts = rest.split(".")
+    match parts[0].clone() {
+        "border" => if parts.len() == 2 { colors_border_get(cfg, parts[1].clone()) } else { Option<str>.None },
+        "status" => if parts.len() == 2 { colors_status_get(cfg, parts[1].clone()) } else { Option<str>.None },
+        "tag" => {
+            if parts.len() != 4 { return Option<str>.None }
+            let set = if parts[1] == "normal" { cfg.colors.tag.normal } else if parts[1] == "hover" { cfg.colors.tag.hover } else { return Option<str>.None }
+            colors_tag_get(set, parts[2].clone(), parts[3].clone())
+        }
+        "window" => {
+            if parts.len() != 4 { return Option<str>.None }
+            let set = if parts[1] == "normal" { cfg.colors.window.normal } else if parts[1] == "hover" { cfg.colors.window.hover } else { return Option<str>.None }
+            colors_window_get(set, parts[2].clone(), parts[3].clone())
+        }
+        "close_button" => {
+            if parts.len() != 4 { return Option<str>.None }
+            let set = if parts[1] == "normal" { cfg.colors.close_button.normal } else if parts[1] == "hover" { cfg.colors.close_button.hover } else { return Option<str>.None }
+            colors_close_get(set, parts[2].clone(), parts[3].clone())
+        }
+        _ => Option<str>.None,
+    }
+}
+
+fn parse_color_value(value: str) -> Option<Rgba> {
+    let t = value.trim()
+    if t.is_empty() { return Option<Rgba>.None }
+    if t.starts_with("#") { Rgba.parse(t.clone()) } else { Rgba.parse("#${t}") }
+}
+
+fn colors_set(mut cfg: EffectiveConfig, rest: str, value: str) -> Result<(), str> {
+    let parts = rest.split(".")
+    let section = parts[0].clone()
+    // Validate the path before parsing the colour so an unknown key always
+    // reports unknown-field rather than a confusing value error.
+    let known = match section {
+        "border" | "status" => parts.len() == 2,
+        "tag" => parts.len() == 4 && (parts[1] == "normal" || parts[1] == "hover"),
+        "window" => parts.len() == 4 && (parts[1] == "normal" || parts[1] == "hover"),
+        "close_button" => parts.len() == 4 && (parts[1] == "normal" || parts[1] == "hover"),
+        _ => false,
+    }
+    if !known { return Result.Err("unknown field '${rest}' on section 'colors'") }
+    let rgba = match parse_color_value(value.clone()) {
+        .Some(c) => c, .None => return Result.Err("invalid color '${value}' for colors.${rest}"),
+    }
+    let ok = match section {
+        "border" => colors_border_set(mut cfg, parts[1].clone(), rgba),
+        "status" => colors_status_set(mut cfg, parts[1].clone(), rgba),
+        "tag" => {
+            let set = if parts[1] == "normal" { cfg.colors.tag.normal } else { cfg.colors.tag.hover }
+            let next = set.clone()
+            if !colors_tag_set(mut next, parts[2].clone(), parts[3].clone(), rgba) {
+                false
+            } else {
+                if parts[1] == "normal" { cfg.colors.tag.normal = next } else { cfg.colors.tag.hover = next }
+                true
+            }
+        }
+        "window" => {
+            let set = if parts[1] == "normal" { cfg.colors.window.normal } else { cfg.colors.window.hover }
+            let next = set.clone()
+            if !colors_window_set(mut next, parts[2].clone(), parts[3].clone(), rgba) {
+                false
+            } else {
+                if parts[1] == "normal" { cfg.colors.window.normal = next } else { cfg.colors.window.hover = next }
+                true
+            }
+        }
+        "close_button" => {
+            let set = if parts[1] == "normal" { cfg.colors.close_button.normal } else { cfg.colors.close_button.hover }
+            let next = set.clone()
+            if !colors_close_set(mut next, parts[2].clone(), parts[3].clone(), rgba) {
+                false
+            } else {
+                if parts[1] == "normal" { cfg.colors.close_button.normal = next } else { cfg.colors.close_button.hover = next }
+                true
+            }
+        }
+        _ => false,
+    }
+    if !ok { return Result.Err("unknown field '${rest}' on section 'colors'") }
+    Result.Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard fields: keyboard.<field>
+// ---------------------------------------------------------------------------
+
+fn render_keyboard_layouts(layouts: Vec<KeyboardLayout>) -> str {
+    let rows: Vec<str> = []
+    for l in layouts.view_of() {
+        match l.variant.clone() {
+            .Some(v) => rows.push("{ name = \"${l.name}\", variant = \"${v}\" }"),
+            .None => rows.push("{ name = \"${l.name}\" }"),
+        }
+    }
+    "[${std.text.join(rows, ", ")}]"
+}
+
+/// Normalise JSON object spelling (`{"name":"de"}`) to TOML inline tables
+/// (`{"name" = "de"}`) so both syntaxes accepted by Rust's serde_json path
+/// work through Blood's TOML parser. `null` option values are dropped.
+fn normalize_layouts_toml(raw: str) -> str {
+    let out = ""
+    let b: [u8] = raw
+    let in_str = false
+    let escape = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if in_str {
+            if escape { escape = false }
+            else if c == 92u8 { escape = true }
+            else if c == 34u8 { in_str = false }
+            i += 1
+            continue
+        }
+        if c == 34u8 {
+            in_str = true
+            i += 1
+            continue
+        }
+        if c == 58u8 {
+            out.push(raw[start..i].clone())
+            out.push(" = ")
+            i += 1
+            start = i
+            continue
+        }
+        if c == 110u8 && i + 4 <= b.len && raw[i..i + 4] == "null" {
+            out.push(raw[start..i].clone())
+            out.push("\"\"")
+            i += 4
+            start = i
+            continue
+        }
+        i += 1
+    }
+    out.push(raw[start..b.len].clone())
+    out
+}
+
+fn parse_keyboard_layouts(raw: str) -> Result<Vec<KeyboardLayout>, str> {
+    let norm = normalize_layouts_toml(raw.trim().clone())
+    if !norm.starts_with("[") { return Result.Err("keyboard.layouts must be an array of layout tables") }
+    let doc = try { toml.parse("layouts = ${norm}")? } catch { _ => return Result.Err("invalid keyboard.layouts array") }
+    let entries = match doc { .Table { entries } => entries, _ => return Result.Err("invalid keyboard.layouts array") }
+    let value: Option<toml.Value> = .None
+    for e in entries.view_of() {
+        if e.key == "layouts" { value = .Some(e.value.clone()) }
+    }
+    let items = match value {
+        .Some(v) => match v { .Array { items } => items, _ => return Result.Err("keyboard.layouts must be an array of layout tables") },
+        .None => return Result.Err("keyboard.layouts must be an array of layout tables"),
+    }
+    let out: Vec<KeyboardLayout> = []
+    for it in items.view_of() {
+        match it.clone() {
+            .Table { entries: fields } => {
+                let name: Option<str> = .None
+                let variant: Option<str> = .None
+                let has_variant_null = false
+                for f in fields.view_of() {
+                    if f.key == "name" {
+                        match f.value.clone() { .Str { v } => name = .Some(v), _ => return Result.Err("keyboard layout name must be a string") }
+                    } else if f.key == "variant" {
+                        match f.value.clone() {
+                            .Str { v } => if !v.is_empty() { variant = .Some(v) },
+                            _ => has_variant_null = true,
+                        }
+                    } else {
+                        return Result.Err("unknown field '${f.key}' in keyboard.layouts entry")
+                    }
+                }
+                let _ = has_variant_null
+                match name {
+                    .Some(n) => {
+                        if n.trim().is_empty() { return Result.Err("keyboard layout name must not be empty") }
+                        out.push(KeyboardLayout { name: n, variant })
+                    }
+                    .None => return Result.Err("keyboard.layouts entries need a name"),
+                }
+            }
+            _ => return Result.Err("keyboard.layouts entries must be tables"),
+        }
+    }
+    if out.is_empty() { return Result.Err("expected nonempty keyboard layouts") }
+    Result.Ok(move out)
+}
+
+fn keyboard_get(cfg: EffectiveConfig, field: str) -> Option<str> {
+    match field {
+        "layouts" => Option<str>.Some(render_keyboard_layouts(cfg.keyboard.layouts)),
+        "options" => match cfg.keyboard.options { .Some(v) => Option<str>.Some(v.clone()), .None => Option<str>.Some("null") },
+        "model" => match cfg.keyboard.model { .Some(v) => Option<str>.Some(v.clone()), .None => Option<str>.Some("null") },
+        "swapescape" => Option<str>.Some("${cfg.keyboard.swapescape}"),
+        _ => Option<str>.None,
+    }
+}
+
+pub fn keyboard_field_known(field: str) -> bool {
+    field == "layouts" || field == "options" || field == "model" || field == "swapescape"
+}
+
+fn keyboard_set(mut cfg: EffectiveConfig, field: str, value: str) -> Result<(), str> {
+    match field {
+        "layouts" => match parse_keyboard_layouts(value) {
+            .Ok(layouts) => { cfg.keyboard.layouts = move layouts; Result.Ok(()) }
+            .Err(e) => Result.Err(e),
+        },
+        "options" => {
+            cfg.keyboard.options = if value.trim().lower() == "null" { .None } else { .Some(value.clone()) }
+            Result.Ok(())
+        }
+        "model" => {
+            cfg.keyboard.model = if value.trim().lower() == "null" { .None } else { .Some(value.clone()) }
+            Result.Ok(())
+        }
+        "swapescape" => match parse_bool_setting(value) {
+            .Some(v) => { cfg.keyboard.swapescape = v; Result.Ok(()) }
+            .None => Result.Err("keyboard.swapescape must be true or false"),
+        },
+        _ => Result.Err("unknown field '${field}' on section 'keyboard'"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Map sections: input.<id>.<field>, monitors.<id>.<field>
+// ---------------------------------------------------------------------------
+
+pub fn input_field_known(field: str) -> bool {
+    field == "tap" || field == "natural_scroll" || field == "accel_profile"
+        || field == "pointer_accel" || field == "scroll_factor"
+        || field == "left_handed" || field == "map_to_output"
+}
+
+pub fn monitor_field_known(field: str) -> bool {
+    field == "resolution" || field == "refresh_rate" || field == "position"
+        || field == "scale" || field == "transform" || field == "enable"
+        || field == "vrr" || field == "mirror" || field == "mirror_fit"
+        || field == "tag_slots"
+}
+
+fn input_toggle_get(v: Option<bool>) -> str {
+    match v { .Some(true) => "enabled", .Some(false) => "disabled", .None => "null" }
+}
+
+fn input_get(cfg: EffectiveConfig, id: str, field: str) -> Result<str, str> {
+    let patch = match cfg.input.lookup(id.clone()) {
+        .Some(p) => p,
+        .None => return Result.Err("unknown input entry '${id}'"),
+    }
+    match field {
+        "tap" => Result.Ok(input_toggle_get(patch.tap)),
+        "natural_scroll" => Result.Ok(input_toggle_get(patch.natural_scroll)),
+        "left_handed" => Result.Ok(input_toggle_get(patch.left_handed)),
+        "accel_profile" => Result.Ok(match patch.accel_profile { .Some(v) => v, .None => "null".clone() }),
+        "pointer_accel" => Result.Ok(match patch.pointer_accel { .Some(v) => "${v}", .None => "null".clone() }),
+        "scroll_factor" => Result.Ok(match patch.scroll_factor { .Some(v) => "${v}", .None => "null".clone() }),
+        "map_to_output" => Result.Ok(match patch.map_to_output { .Some(v) => v, .None => "null".clone() }),
+        _ => Result.Err("unknown field '${field}' on input entry '${id}'"),
+    }
+}
+
+fn input_set(mut cfg: EffectiveConfig, id: str, field: str, value: str) -> Result<(), str> {
+    if !input_field_known(field.clone()) {
+        return Result.Err("unknown field '${field}' on section 'input'")
+    }
+    let next = cfg.input.clone()
+    let patch = match next.lookup(id.clone()) {
+        .Some(p) => p,
+        .None => InputCfgPatch.new(),
+    }
+    match field {
+        "tap" => match parse_bool_setting(value.clone()) {
+            .Some(v) => patch.tap = .Some(v),
+            .None => return Result.Err("input.${id}.tap expects true/false/enabled/disabled"),
+        },
+        "natural_scroll" => match parse_bool_setting(value.clone()) {
+            .Some(v) => patch.natural_scroll = .Some(v),
+            .None => return Result.Err("input.${id}.natural_scroll expects true/false/enabled/disabled"),
+        },
+        "left_handed" => match parse_bool_setting(value.clone()) {
+            .Some(v) => patch.left_handed = .Some(v),
+            .None => return Result.Err("input.${id}.left_handed expects true/false/enabled/disabled"),
+        },
+        "accel_profile" => match value.trim().lower() {
+            "flat" | "adaptive" => patch.accel_profile = .Some(value.trim().lower()),
+            _ => return Result.Err("input.${id}.accel_profile must be flat or adaptive"),
+        },
+        "pointer_accel" => match parse_f64_strict(value.clone()) {
+            .Some(v) => patch.pointer_accel = .Some(v),
+            .None => return Result.Err("input.${id}.pointer_accel expects a finite number"),
+        },
+        "scroll_factor" => match parse_f64_strict(value.clone()) {
+            .Some(v) => patch.scroll_factor = .Some(v),
+            .None => return Result.Err("input.${id}.scroll_factor expects a finite number"),
+        },
+        "map_to_output" => {
+            patch.map_to_output = if value.trim().lower() == "null" { .None } else { .Some(value.clone()) }
+        }
+        _ => return Result.Err("unknown field '${field}' on section 'input'"),
+    }
+    let owned = InputCfgPatch.new()
+    owned.tap = patch.tap
+    owned.natural_scroll = patch.natural_scroll
+    owned.accel_profile = match patch.accel_profile { .Some(v) => Option<str>.Some(v.clone()), .None => Option<str>.None }
+    owned.pointer_accel = patch.pointer_accel
+    owned.scroll_factor = patch.scroll_factor
+    owned.left_handed = patch.left_handed
+    owned.map_to_output = match patch.map_to_output { .Some(v) => Option<str>.Some(v.clone()), .None => Option<str>.None }
+    next.insert(id.clone(), move owned)
+    cfg.input = move next
+    Result.Ok(())
+}
+
+fn render_monitor_position(p: MonitorPosition) -> str {
+    match p {
+        .Absolute { x, y } => "${x},${y}",
+        .Relative { relation, output } => "${relation}:${output}",
+    }
+}
+
+fn option_str_get(v: Option<str>) -> str {
+    match v { .Some(s) => s.clone(), .None => "null".clone() }
+}
+
+fn monitor_get(cfg: EffectiveConfig, id: str, field: str) -> Result<str, str> {
+    let patch = match cfg.monitors.lookup(id.clone()) {
+        .Some(p) => p,
+        .None => return Result.Err("unknown monitor entry '${id}'"),
+    }
+    match field {
+        "resolution" => Result.Ok(match patch.resolution {
+            .Some(s) => "${s.w}x${s.h}", .None => "null".clone(),
+        }),
+        "refresh_rate" => Result.Ok(match patch.refresh_rate { .Some(v) => "${v}", .None => "null".clone() }),
+        "position" => Result.Ok(match patch.position { .Some(p) => render_monitor_position(p), .None => "null".clone() }),
+        "scale" => Result.Ok(match patch.scale { .Some(v) => "${v}", .None => "null".clone() }),
+        "transform" => Result.Ok(option_str_get(patch.transform)),
+        "enable" => Result.Ok(match patch.enable { .Some(v) => "${v}", .None => "null".clone() }),
+        "vrr" => Result.Ok(match patch.vrr { .Some(v) => "${v}", .None => "null".clone() }),
+        "mirror" => Result.Ok(option_str_get(patch.mirror)),
+        "mirror_fit" => Result.Ok(option_str_get(patch.mirror_fit)),
+        "tag_slots" => Result.Ok(match patch.tag_slots { .Some(v) => "${v}", .None => "null".clone() }),
+        _ => Result.Err("unknown field '${field}' on monitor entry '${id}'"),
+    }
+}
+
+fn transform_known(v: str) -> bool {
+    v == "normal" || v == "90" || v == "180" || v == "270"
+        || v == "flipped" || v == "flipped-90" || v == "flipped-180" || v == "flipped-270"
+}
+
+fn monitor_set(mut cfg: EffectiveConfig, id: str, field: str, value: str) -> Result<(), str> {
+    if !monitor_field_known(field.clone()) {
+        return Result.Err("unknown field '${field}' on section 'monitors'")
+    }
+    let next = cfg.monitors.clone()
+    let patch = match next.lookup(id.clone()) {
+        .Some(p) => p,
+        .None => MonitorCfgPatch.new(),
+    }
+    let null = value.trim().lower() == "null"
+    match field {
+        "resolution" => {
+            if null { patch.resolution = .None } else {
+                match parse_resolution(value.clone()) {
+                    .Some(s) => patch.resolution = .Some(s),
+                    .None => return Result.Err("invalid resolution '${value}'"),
+                }
+            }
+        }
+        "refresh_rate" => {
+            if null { patch.refresh_rate = .None } else {
+                match parse_f64_strict(value.clone()) {
+                    .Some(v) => if v > 0.0 { patch.refresh_rate = .Some(v) } else { return Result.Err("monitors.${id}.refresh_rate must be positive") },
+                    .None => return Result.Err("monitors.${id}.refresh_rate expects a finite number"),
+                }
+            }
+        }
+        "position" => {
+            if null { patch.position = .None } else {
+                match MonitorPosition.parse(value.clone()) {
+                    .Some(p) => patch.position = .Some(p),
+                    .None => return Result.Err("invalid monitor position '${value}'"),
+                }
+            }
+        }
+        "scale" => {
+            if null { patch.scale = .None } else {
+                match parse_f64_strict(value.clone()) {
+                    .Some(v) => if v > 0.0 { patch.scale = .Some(v) } else { return Result.Err("monitors.${id}.scale must be positive") },
+                    .None => return Result.Err("monitors.${id}.scale expects a finite number"),
+                }
+            }
+        }
+        "transform" => {
+            if null { patch.transform = .None } else {
+                let t = value.trim().lower()
+                if !transform_known(t.clone()) { return Result.Err("unknown monitor transform '${value}'") }
+                patch.transform = .Some(t)
+            }
+        }
+        "enable" => {
+            if null { patch.enable = .None } else {
+                match parse_bool_setting(value.clone()) {
+                    .Some(v) => patch.enable = .Some(v),
+                    .None => return Result.Err("monitors.${id}.enable expects true or false"),
+                }
+            }
+        }
+        "vrr" => {
+            if null { patch.vrr = .None } else {
+                match parse_bool_setting(value.clone()) {
+                    .Some(v) => patch.vrr = .Some(v),
+                    .None => return Result.Err("monitors.${id}.vrr expects true or false"),
+                }
+            }
+        }
+        "mirror" => {
+            patch.has_mirror_key = true
+            let t = value.trim()
+            if null || t.is_empty() || t.lower() == "none" {
+                patch.mirror = .None
+            } else {
+                if id == "*" { return Result.Err("wildcard monitor entry '*' cannot declare a mirror") }
+                if t == "*" { return Result.Err("mirror source '*' is not allowed") }
+                if t == id { return Result.Err("output '${id}' cannot mirror itself") }
+                match next.lookup(t.clone()) {
+                    .Some(other) => match other.mirror {
+                        .Some(_) => return Result.Err("mirror source '${t}' is itself a mirror"),
+                        .None => {}
+                    },
+                    .None => {}
+                }
+                patch.mirror = .Some(t.clone())
+            }
+        }
+        "mirror_fit" => {
+            if null { patch.mirror_fit = .None } else {
+                let v = value.trim().lower()
+                if v != "contain" && v != "cover" { return Result.Err("monitors.${id}.mirror_fit must be contain or cover") }
+                patch.mirror_fit = .Some(v)
+            }
+        }
+        "tag_slots" => {
+            if null { patch.tag_slots = .None } else {
+                match parse_i32_strict(value.clone()) {
+                    .Some(v) => if v >= 1 && v <= 20 { patch.tag_slots = .Some(v.to_u32()) } else { return Result.Err("monitors.${id}.tag_slots must be between 1 and 20") },
+                    .None => return Result.Err("monitors.${id}.tag_slots expects a number"),
+                }
+            }
+        }
+        _ => return Result.Err("unknown field '${field}' on section 'monitors'"),
+    }
+    let owned = MonitorCfgPatch.new()
+    owned.resolution = match patch.resolution { .Some(v) => Option<Size>.Some(v), .None => Option<Size>.None }
+    owned.refresh_rate = patch.refresh_rate
+    owned.position = match patch.position { .Some(v) => Option<MonitorPosition>.Some(v.clone()), .None => Option<MonitorPosition>.None }
+    owned.scale = patch.scale
+    owned.transform = match patch.transform { .Some(v) => Option<str>.Some(v.clone()), .None => Option<str>.None }
+    owned.enable = patch.enable
+    owned.vrr = patch.vrr
+    owned.has_mirror_key = patch.has_mirror_key
+    owned.mirror = match patch.mirror { .Some(v) => Option<str>.Some(v.clone()), .None => Option<str>.None }
+    owned.mirror_fit = match patch.mirror_fit { .Some(v) => Option<str>.Some(v.clone()), .None => Option<str>.None }
+    owned.tag_slots = patch.tag_slots
+    next.insert(id.clone(), move owned)
+    cfg.monitors = move next
+    Result.Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Public runtime key API
 // ---------------------------------------------------------------------------
 
 /// Read a runtime key as its display string.
 pub fn config_get_runtime(cfg: EffectiveConfig, key: str) -> Option<str> {
-    let parts = key.split(".")
-    if parts.len() < 2 { return .None }
-    match config_key(parts[0].clone(), parts[1].clone()) {
-        .Some(k) => if k.runtime { ConfigSlot.get(k.slot, cfg) } else { Option<str>.None },
-        .None => Option<str>.None,
+    let (section, rest) = match split_section_key(key) {
+        .Ok(p) => p,
+        .Err(_) => return Option<str>.None,
+    }
+    match section {
+        "colors" => colors_get(cfg, rest.clone()),
+        "keyboard" => keyboard_get(cfg, rest.clone()),
+        "input" => match split_map_key(rest.clone()) {
+            .Some((id, field)) => match input_get(cfg, id, field) {
+                .Ok(v) => Option<str>.Some(v),
+                .Err(_) => Option<str>.None,
+            },
+            .None => Option<str>.None,
+        },
+        "monitors" => match split_map_key(rest.clone()) {
+            .Some((id, field)) => match monitor_get(cfg, id, field) {
+                .Ok(v) => Option<str>.Some(v),
+                .Err(_) => Option<str>.None,
+            },
+            .None => Option<str>.None,
+        },
+        _ => match config_key(section, rest) {
+            .Some(k) => if k.runtime { ConfigSlot.get(k.slot, cfg) } else { Option<str>.None },
+            .None => Option<str>.None,
+        },
+    }
+}
+
+/// Apply a runtime config key, returning the follow-up ConfigEffect.
+pub fn config_set_runtime_field(mut cfg: EffectiveConfig, key: str, value: str) -> Result<ConfigEffect, str> {
+    let (section, rest) = split_section_key(key.clone())?
+    match section {
+        "colors" => {
+            colors_set(mut cfg, rest.clone(), value)?;
+            Result.Ok(config_key_effect("colors", rest))
+        }
+        "keyboard" => {
+            keyboard_set(mut cfg, rest.clone(), value)?;
+            Result.Ok(config_key_effect("keyboard", rest))
+        }
+        "input" => {
+            let (id, field) = match split_map_key(rest.clone()) {
+                .Some(v) => v,
+                .None => return Result.Err("input key must be 'input.<name>.<field>'"),
+            }
+            input_set(mut cfg, id, field.clone(), value)?;
+            Result.Ok(config_key_effect("input", field))
+        }
+        "monitors" => {
+            let (id, field) = match split_map_key(rest.clone()) {
+                .Some(v) => v,
+                .None => return Result.Err("monitors key must be 'monitors.<name>.<field>'"),
+            }
+            monitor_set(mut cfg, id, field.clone(), value)?;
+            Result.Ok(config_key_effect("monitors", field))
+        }
+        _ => match config_key(section.clone(), rest.clone()) {
+            .Some(k) => {
+                if !k.runtime { return Result.Err("unknown config key: ${key}") }
+                if !ConfigSlot.set(k.slot, mut cfg, value) {
+                    return Result.Err("invalid value for ${key}")
+                }
+                Result.Ok(config_key_effect(section, rest))
+            }
+            .None => Result.Err("unknown config key: ${key}"),
+        },
     }
 }
 
 /// Apply a runtime key. Returns false (no change) on unknown keys or invalid
-/// values. Monitor/input maps are handled by their apply layers at runtime.
+/// values. Kept as the boolean compatibility wrapper for tests/named actions
+/// that only need success/failure; effect-aware callers use
+/// `config_set_runtime_field`.
 pub fn config_apply_runtime(mut cfg: EffectiveConfig, key: str, value: str) -> bool {
-    let parts = key.split(".")
-    if parts.len() < 2 { return false }
-    let section = parts[0].clone()
-    let field = parts[1].clone()
-    // per-map keys: section.<id>.<field>
+    match config_set_runtime_field(mut cfg, key, value) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn flip_runtime_value(current: str) -> Result<str, str> {
+    match current.trim().lower() {
+        "true" => Result.Ok("false"),
+        "false" => Result.Ok("true"),
+        "enabled" => Result.Ok("disabled"),
+        "disabled" => Result.Ok("enabled"),
+        _ => {
+            // Non-boolean Option fields (input toggles / monitor booleans)
+            // render as "null"; toggling them enables the option.
+            if current.trim().lower() == "null" { Result.Ok("true") }
+            else { Result.Err("config toggle only works on boolean options") }
+        }
+    }
+}
+
+pub fn config_toggle_runtime_field(mut cfg: EffectiveConfig, key: str) -> Result<(ConfigEffect, str), str> {
+    let current = match config_get_runtime(cfg, key.clone()) {
+        .Some(v) => v,
+        .None => return Result.Err("unknown config key: ${key}"),
+    };
+    let next = flip_runtime_value(current)?;
+    let effect = config_set_runtime_field(mut cfg, key, next.clone())?;
+    Result.Ok((effect, next))
+}
+
+/// Validate that `key` names an existing config path (used by persistent
+/// unset before touching the file). Map fields validate even when the entry
+/// does not exist yet.
+pub fn config_key_effect_checked(key: str) -> Result<ConfigEffect, str> {
+    let (section, rest) = split_section_key(key)?;
+    let field = match section {
+        "colors" => {
+            let valid = colors_get(EffectiveConfig.defaults(.None, .None), rest.clone()).is_some();
+            if !valid { return Result.Err("unknown field '${rest}' on section 'colors'") }
+            rest
+        }
+        "keyboard" => {
+            if !keyboard_field_known(rest.clone()) { return Result.Err("unknown field '${rest}' on section 'keyboard'") }
+            rest
+        }
+        "input" => {
+            let (_, field) = match split_map_key(rest.clone()) {
+                .Some(v) => v,
+                .None => return Result.Err("input key must be 'input.<name>.<field>'"),
+            }
+            if !input_field_known(field.clone()) { return Result.Err("unknown field '${field}' on section 'input'") }
+            field
+        }
+        "monitors" => {
+            let (_, field) = match split_map_key(rest.clone()) {
+                .Some(v) => v,
+                .None => return Result.Err("monitors key must be 'monitors.<name>.<field>'"),
+            };
+            if !monitor_field_known(field.clone()) { return Result.Err("unknown field '${field}' on section 'monitors'") }
+            field
+        }
+        _ => match config_key(section.clone(), rest.clone()) {
+            .Some(k) => {
+                if !k.runtime { return Result.Err("unknown config key: ${key}") }
+                if section == "tags" && rest != "show_icons" {
+                    return Result.Err("tags.${rest} applies on reload; only tags.show_icons is runtime-settable")
+                }
+                k.field
+            }
+            .None => return Result.Err("unknown config key: ${key}"),
+        },
+    };
+    Result.Ok(config_key_effect(section, field))
+}
+
+// ---------------------------------------------------------------------------
+// State-level effects
+// ---------------------------------------------------------------------------
+
+/// Font line height (text/icon cell height) matching Rust FontConfig::line_height.
+pub fn config_font_line_height(fonts: FontsCfg) -> i32 {
+    let m = if fonts.text_size > fonts.icon_size { fonts.text_size } else { fonts.icon_size }
+    let scaled = runtime_ceil_f64(m * 1.3)
+    let plain = runtime_ceil_f64(m) + 2.0
+    let line = if scaled > plain { scaled } else { plain }
+    if line < 1.0 { 1 } else { line.to_i32() }
+}
+
+fn runtime_ceil_f64(v: f64) -> f64 {
+    let t = v.to_i64().to_f64()
+    if v > t { t + 1.0 } else { t }
+}
+
+/// Re-apply bar/UI metrics derived from `[fonts]` and `[bar].height` to every
+/// monitor (Rust `resync_monitor_ui_metrics`).
+pub fn resync_monitor_ui_metrics(mut s: CoreState) {
+    let height = bar_height_for_fonts(s.config.fonts.clone(), s.config.bar.height)
+    let padding = config_font_line_height(s.config.fonts.clone())
+    let startmenu = if s.config.bar.startmenu_size > 0 { s.config.bar.startmenu_size } else { 1 }
+    let h = if height > 0 { height } else { 1 }
+    let pad = if padding > 0 { padding } else { 1 }
+    let count = s.model.monitors.len()
+    let i: u64 = 0
+    while i < count {
+        let mon = match s.model.monitors.get_cloned(i) { .Some(m) => m, .None => break }
+        mon.bar_height = h
+        mon.horizontal_padding = pad
+        mon.startmenu_size = startmenu
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), i, mon)
+        i += 1
+    }
+}
+
+/// Seed bar visibility policy from config onto every monitor; an explicit
+/// `bar.show` edit also drops per-view `toggle_bar` overrides.
+pub fn sync_bar_config_to_monitors(mut s: CoreState, clear_overrides: bool) {
+    let show = s.config.bar.show
+    let show_bottom = s.config.bar.show_bottom
+    let count = s.model.monitors.len()
+    let i: u64 = 0
+    while i < count {
+        let mon = match s.model.monitors.get_cloned(i) { .Some(m) => m, .None => break }
+        mon.bar_default_show = show
+        mon.show_bottom_bar = show_bottom
+        if clear_overrides {
+            let per_tag: Map<u32, PerTagState> = Map.new()
+            mon.per_tag.for_each { (mask: u32, pt: PerTagState) -> () =>
+                let pt2 = pt.clone()
+                pt2.show_bar = Option<bool>.None
+                per_tag.insert(mask, pt2)
+            }
+            mon.per_tag = move per_tag
+        }
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), i, mon)
+        i += 1
+    }
+}
+
+/// Per-monitor bar tag slot baseline layered like Rust TagBarPolicy:
+/// `[monitors.<name>].tag_slots` > `[monitors."*"].tag_slots` > `bar.tag_slots`.
+pub fn config_tag_slots_for_monitor(cfg: EffectiveConfig, name: str) -> u32 {
+    match cfg.monitors.lookup(name.clone()) {
+        .Some(p) => match p.tag_slots { .Some(v) => return v, .None => {} },
+        .None => {}
+    }
+    match cfg.monitors.lookup("*") {
+        .Some(p) => match p.tag_slots { .Some(v) => return v, .None => {} },
+        .None => {}
+    }
+    cfg.bar.tag_slots
+}
+
+/// Apply the follow-up work a runtime-config edit requires to CoreState,
+/// returning any backend effects (currently the keyboard layout re-apply
+/// spawn). Backend-only projections not covered by the Backend service are
+/// documented in docs/RUST-PARITY-AUDIT-2.md (H10/H11 residual):
+/// - Cursor: theme/size are stored; refreshing the host cursor theme/size
+///   needs a Backend operation (X11 Xcursor / Wayland wl_cursor_theme reload).
+/// - Input: patches are validated/stored; pushing them to libinput/backend
+///   devices needs a Backend input-config operation (DRM has a host helper).
+/// - Fonts: logical UI metrics are resynced; reloading the host rasterizer
+///   fonts (XcbHost/WlHost.fonts_load) needs a Backend/service hook.
+/// - Keyboard: re-applies via setxkbmap like the existing keyboard actions;
+///   Wayland/DRM compositor keymap install needs Backend.set_keyboard_layout.
+/// - window.decor_hints, animations preview switches and per-monitor
+///   tag_slots are stored and exposed but their renderer/backend consumers
+///   are still pending (H11/M10/bar runtime).
+pub fn apply_config_effect_to_state(mut s: CoreState, effect: ConfigEffect) -> Vec<Effect> {
+    match effect {
+        .None => [],
+        .BarPolicy { clear_visibility_overrides } => {
+            sync_bar_config_to_monitors(mut s, clear_visibility_overrides)
+            resync_monitor_ui_metrics(mut s)
+            []
+        }
+        .Layout => [],
+        .Fonts => {
+            resync_monitor_ui_metrics(mut s)
+            []
+        }
+        .BarAppearance | .BarPresentation | .BarContent => [],
+        .Keyboard => {
+            if s.config.keyboard.layouts.is_empty() { return [] }
+            let st = LayoutState.new(s.config.keyboard.clone())
+            let active = if s.kbd_active < st.layouts.len() { s.kbd_active } else { 0u64 }
+            st.active = active
+            s.kbd_active = active
+            [.Spawn { argv: layout_argv(st) }]
+        }
+        .Input | .Monitors | .Cursor => [],
+    }
+}
+
+pub fn config_apply_runtime_key(mut s: CoreState, key: str, value: str) -> Result<Vec<Effect>, str> {
+    let effect = config_set_runtime_field(mut s.config, key, value)?
+    Result.Ok(apply_config_effect_to_state(mut s, effect))
+}
+
+pub fn config_toggle_runtime_key(mut s: CoreState, key: str) -> Result<(Vec<Effect>, str), str> {
+    let (effect, value) = config_toggle_runtime_field(mut s.config, key)?
+    Result.Ok((apply_config_effect_to_state(mut s, effect), value))
+}
+
+/// Apply a batch of `key=value` edits atomically on the live state: every
+/// assignment validates on a clone before the config is committed and the
+/// effects applied once.
+pub fn config_apply_runtime_assignments(
+    mut s: CoreState, assignments: Vec<(str, str)>,
+) -> Result<Vec<Effect>, str> {
+    let next = s.config.clone()
+    let effects: Vec<ConfigEffect> = []
+    for assignment in assignments.view_of() {
+        let effect = config_set_runtime_field(mut next, assignment.0.clone(), assignment.1.clone())?
+        if !effects.contains(effect) { effects.push(effect) }
+    }
+    s.config = move next
+    let out: Vec<Effect> = []
+    for effect in effects.view_of() {
+        for e in apply_config_effect_to_state(mut s, effect.clone()).view_of() {
+            out.push(e.clone())
+        }
+    }
+    Result.Ok(move out)
+}
+
+
+fn input_patch_is_default(p: InputCfgPatch) -> bool {
+    let d = InputCfgPatch.new()
+    p.tap == d.tap && p.natural_scroll == d.natural_scroll
+        && p.accel_profile == d.accel_profile && p.pointer_accel == d.pointer_accel
+        && p.scroll_factor == d.scroll_factor && p.left_handed == d.left_handed
+        && p.map_to_output == d.map_to_output
+}
+
+fn monitor_position_eq(a: Option<MonitorPosition>, b: Option<MonitorPosition>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => render_monitor_position(x) == render_monitor_position(y),
+        _ => false,
+    }
+}
+
+fn monitor_patch_is_default(p: MonitorCfgPatch) -> bool {
+    let d = MonitorCfgPatch.new()
+    p.resolution == d.resolution && p.refresh_rate == d.refresh_rate
+        && monitor_position_eq(p.position, d.position) && p.scale == d.scale
+        && p.transform == d.transform && p.enable == d.enable && p.vrr == d.vrr
+        && p.has_mirror_key == d.has_mirror_key && p.mirror == d.mirror
+        && p.mirror_fit == d.mirror_fit && p.tag_slots == d.tag_slots
+}
+
+/// Inherit a key's value from `disk` (the persisted main+includes result) into
+/// the live config, matching Rust `inherit_field` on `config unset --persist`.
+/// Missing map entries fall back to their per-entry default field value and
+/// disappear again once every field is at the default.
+pub fn config_inherit_runtime_field(
+    mut cfg: EffectiveConfig, disk: EffectiveConfig, key: str,
+) -> Result<ConfigEffect, str> {
+    let (section, rest) = split_section_key(key.clone())?
+    let value = match config_get_runtime(disk.clone(), key.clone()) {
+        .Some(v) => v,
+        .None => {
+            if section == "input" {
+                let (id, _) = match split_map_key(rest.clone()) {
+                    .Some(v) => v,
+                    .None => return Result.Err("input key must be 'input.<name>.<field>'"),
+                }
+                let tmp = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+                tmp.input.insert(id, InputCfgPatch.new())
+                match config_get_runtime(tmp, key.clone()) {
+                    .Some(v) => v,
+                    .None => return Result.Err("unknown config key: ${key}"),
+                }
+            } else if section == "monitors" {
+                let (id, _) = match split_map_key(rest.clone()) {
+                    .Some(v) => v,
+                    .None => return Result.Err("monitors key must be 'monitors.<name>.<field>'"),
+                }
+                let tmp = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+                tmp.monitors.insert(id, MonitorCfgPatch.new())
+                match config_get_runtime(tmp, key.clone()) {
+                    .Some(v) => v,
+                    .None => return Result.Err("unknown config key: ${key}"),
+                }
+            } else {
+                return Result.Err("unknown config key: ${key}")
+            }
+        }
+    };
+    let effect = config_set_runtime_field(mut cfg, key.clone(), value)?;
     if section == "input" || section == "monitors" {
-        if parts.len() < 3 { return false }
-        return true
+        match split_map_key(rest) {
+            .Some((id, _)) => {
+                let id2 = id.clone()
+                if section == "input" {
+                    match cfg.input.lookup(id2.clone()) {
+                        .Some(p) => if input_patch_is_default(p) { let _ = cfg.input.remove(id2) },
+                        .None => {}
+                    }
+                } else {
+                    match cfg.monitors.lookup(id2.clone()) {
+                        .Some(p) => if monitor_patch_is_default(p) { let _ = cfg.monitors.remove(id2) },
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
     }
-    match config_key(section, field) {
-        .Some(k) => if k.runtime { ConfigSlot.set(k.slot, mut cfg, value) } else { false },
-        .None => false,
-    }
+    Result.Ok(effect)
 }
 
 /// All `(key, value)` pairs for `Config List [prefix]`, sorted like the Rust
@@ -211,17 +1417,108 @@ pub fn config_list(cfg: EffectiveConfig, prefix: Option<str>) -> Vec<(str, str)>
     for k in config_keys().view_of() {
         if !k.runtime { continue }
         let key = "${k.section}.${k.field}"
-        let matches = match prefix {
-            .Some(p) => key.starts_with(p.clone()),
-            .None => true,
+        match ConfigSlot.get(k.slot, cfg.clone()) {
+            .Some(v) => out.push((key, v)),
+            .None => {}
         }
-        if matches {
-            match ConfigSlot.get(k.slot, cfg.clone()) {
-                .Some(v) => out.push((key, v)),
-                .None => {}
+    }
+    // colors leaves
+    let color_components: Vec<str> = ["foreground", "background", "detail"]
+    let border_fields: Vec<str> = ["normal", "tile_focus", "float_focus", "snap"]
+    for field in border_fields.view_of() {
+        match colors_border_get(cfg.clone(), field.clone()) {
+            .Some(v) => out.push(("colors.border.${field}", v)),
+            .None => {}
+        }
+    }
+    let status_fields: Vec<str> = ["foreground", "background", "detail", "separator", "hover"]
+    for field in status_fields.view_of() {
+        match colors_status_get(cfg.clone(), field.clone()) {
+            .Some(v) => out.push(("colors.status.${field}", v)),
+            .None => {}
+        }
+    }
+    let variants: Vec<str> = ["normal", "hover"]
+    let tag_states: Vec<str> = ["inactive", "filled", "focus", "nofocus", "empty", "urgent"]
+    let window_states: Vec<str> = ["focus", "normal", "minimized", "sticky", "sticky_focus", "edge_scratchpad", "edge_scratchpad_focus", "urgent"]
+    let close_states: Vec<str> = ["normal", "locked", "fullscreen"]
+    for variant in variants.view_of() {
+        let tag_set = if variant == "normal" { cfg.colors.tag.normal } else { cfg.colors.tag.hover }
+        for state in tag_states.view_of() {
+            for component in color_components.view_of() {
+                match colors_tag_get(tag_set, state.clone(), component.clone()) {
+                    .Some(v) => out.push(("colors.tag.${variant}.${state}.${component}", v)),
+                    .None => {}
+                }
+            }
+        }
+        let win_set = if variant == "normal" { cfg.colors.window.normal } else { cfg.colors.window.hover }
+        for state in window_states.view_of() {
+            for component in color_components.view_of() {
+                match colors_window_get(win_set, state.clone(), component.clone()) {
+                    .Some(v) => out.push(("colors.window.${variant}.${state}.${component}", v)),
+                    .None => {}
+                }
+            }
+        }
+        let close_set = if variant == "normal" { cfg.colors.close_button.normal } else { cfg.colors.close_button.hover }
+        for state in close_states.view_of() {
+            for component in color_components.view_of() {
+                match colors_close_get(close_set, state.clone(), component.clone()) {
+                    .Some(v) => out.push(("colors.close_button.${variant}.${state}.${component}", v)),
+                    .None => {}
+                }
             }
         }
     }
-    out.sort_by({ (a: (str, str), b: (str, str)) -> std.Ordering => a.0.cmp(b.0) })
-    out
+    // keyboard fields
+    let keyboard_fields: Vec<str> = ["layouts", "options", "model", "swapescape"]
+    for field in keyboard_fields.view_of() {
+        match keyboard_get(cfg.clone(), field.clone()) {
+            .Some(v) => out.push(("keyboard.${field}", v)),
+            .None => {}
+        }
+    }
+    // input map entries (every field of each stored entry, like Rust's
+    // serde_json projection where an unset Option renders as "null")
+    cfg.input.for_each { (id: str, patch: InputCfgPatch) -> () =>
+        out.push(("input.${id}.tap", input_toggle_get(patch.tap)))
+        out.push(("input.${id}.natural_scroll", input_toggle_get(patch.natural_scroll)))
+        out.push(("input.${id}.left_handed", input_toggle_get(patch.left_handed)))
+        out.push(("input.${id}.accel_profile", option_str_get(patch.accel_profile)))
+        out.push(("input.${id}.pointer_accel", match patch.pointer_accel { .Some(v) => "${v}", .None => "null".clone() }))
+        out.push(("input.${id}.scroll_factor", match patch.scroll_factor { .Some(v) => "${v}", .None => "null".clone() }))
+        out.push(("input.${id}.map_to_output", option_str_get(patch.map_to_output)))
+    }
+    // monitor map entries
+    cfg.monitors.for_each { (id: str, patch: MonitorCfgPatch) -> () =>
+        out.push(("monitors.${id}.resolution", match patch.resolution { .Some(s) => "${s.w}x${s.h}", .None => "null".clone() }))
+        out.push(("monitors.${id}.refresh_rate", match patch.refresh_rate { .Some(v) => "${v}", .None => "null".clone() }))
+        out.push(("monitors.${id}.position", match patch.position { .Some(p) => render_monitor_position(p), .None => "null".clone() }))
+        out.push(("monitors.${id}.scale", match patch.scale { .Some(v) => "${v}", .None => "null".clone() }))
+        out.push(("monitors.${id}.transform", option_str_get(patch.transform)))
+        out.push(("monitors.${id}.enable", match patch.enable { .Some(v) => "${v}", .None => "null".clone() }))
+        out.push(("monitors.${id}.vrr", match patch.vrr { .Some(v) => "${v}", .None => "null".clone() }))
+        out.push(("monitors.${id}.mirror", option_str_get(patch.mirror)))
+        out.push(("monitors.${id}.mirror_fit", option_str_get(patch.mirror_fit)))
+        out.push(("monitors.${id}.tag_slots", match patch.tag_slots { .Some(v) => "${v}", .None => "null".clone() }))
+    }
+    let filtered: Vec<(str, str)> = []
+    match prefix {
+        .None => for e in out.view_of() { filtered.push((e.0.clone(), e.1.clone())) },
+        .Some(p) => {
+            let dotted = p.ends_with(".")
+            for e in out.view_of() {
+                let key = e.0.clone()
+                let matches = if dotted {
+                    key.starts_with(p.clone())
+                } else {
+                    key == p.clone() || key.starts_with("${p}.")
+                }
+                if matches { filtered.push((key, e.1.clone())) }
+            }
+        }
+    }
+    filtered.sort_by({ (a: (str, str), b: (str, str)) -> std.Ordering => a.0.cmp(b.0) })
+    filtered
 }

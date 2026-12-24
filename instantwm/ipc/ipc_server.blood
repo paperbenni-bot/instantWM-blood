@@ -50,6 +50,8 @@ pub struct IpcServer {
     pub window_protocols: Map<u32, WindowProtocol>,
     /// A reload succeeded: the runtime re-offers its shortcuts to the portal.
     pub pending_config_changed: bool,
+    /// A reload changed `status_command`: the runtime restarts its status source.
+    pub pending_status_restart: bool,
 }
 
 pub fn IpcServer.empty_at(move path: str) -> IpcServer {
@@ -62,6 +64,7 @@ pub fn IpcServer.empty_at(move path: str) -> IpcServer {
         backend_name: "x11",
         window_protocols: Map.new(),
         pending_config_changed: false,
+        pending_status_restart: false,
     }
 }
 
@@ -109,6 +112,7 @@ pub fn IpcServer.bind(uid: u32) -> IpcServer needs { std.sys.Unix, std.sys.Fs, s
         backend_name: "x11",
         window_protocols: Map.new(),
         pending_config_changed: false,
+        pending_status_restart: false,
     }
 }
 
@@ -251,7 +255,7 @@ pub fn ipc_poll(mut srv: IpcServer, mut s: CoreState, now_ns: u64) -> Vec<Respon
     responses
 }
 
-fn process_request(mut srv: IpcServer, mut s: CoreState, text: str, now_ns: u64) -> Response needs { std.sys.Host } {
+fn process_request(mut srv: IpcServer, mut s: CoreState, text: str, now_ns: u64) -> Response needs { std.sys.Fs, std.sys.Env } {
     if text.trim().is_empty() { return Response.err("empty request") }
     let req = match decode_request(text) {
         .Ok(r) => r,
@@ -269,35 +273,42 @@ fn process_request(mut srv: IpcServer, mut s: CoreState, text: str, now_ns: u64)
         }
         other => {
             let is_reload = match other.clone() { .Reload => true, _ => false }
+            let previous_status = s.config.status_command.clone()
             let (resp, fx) = route_command_full(
                 mut s, other, srv.backend_name.clone(), now_ns / 1000000u64,
                 srv.window_protocols.clone(),
             )
             for e in fx.view_of() { srv.pending_effects.push(e.clone()) }
-            if is_reload && resp == Response.Ok { srv.pending_config_changed = true }
+            if is_reload {
+                let (changed, restart) = ipc_reload_transition_flags(
+                    previous_status, s.config.status_command.clone(), resp == Response.Ok,
+                )
+                if changed { srv.pending_config_changed = true }
+                if restart { srv.pending_status_restart = true }
+            }
             resp
         }
     }
 }
 
+/// `(config_changed, restart_status)` flags for one completed Reload
+/// request: successful reloads mark the config changed; a changed
+/// `status_command` additionally asks the runtime to restart the source.
+pub fn ipc_reload_transition_flags(
+    previous_status: Option<str>, current_status: Option<str>, ok: bool,
+) -> (bool, bool) {
+    if !ok { return (false, false) }
+    (true, previous_status != current_status)
+}
+
 /// Reload the config from disk into the live state (Rust reload_config).
-/// Goes through the include-aware loader, so `includes` files are honoured
-/// like at startup.
+/// Goes through desktop.blood's include-aware reload_config, so `includes`
+/// files and tag-count validation are honoured exactly like at startup.
 pub fn ipc_reload(mut s: CoreState) -> Response needs { std.sys.Fs, std.sys.Env } {
-    let path = config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
-    let root = match path { .Some(p) => p, .None => "" }
-    let home = match std.sys.Env.var("HOME") { .Some(h) => h, .None => "" }
-    let loaded = load_config_at(
-        root,
-        home,
-        std.sys.Env.var("XKB_DEFAULT_LAYOUT"),
-        std.sys.Env.var("XKB_DEFAULT_VARIANT"),
-    )
-    s.config = loaded.config
-    if loaded.errors.is_empty() {
+    if reload_config(mut s) {
         Response.ok()
     } else {
-        Response.Message(std.text.join(loaded.errors, "\n"))
+        Response.Message(std.text.join(s.config_errors, "\n"))
     }
 }
 
@@ -344,7 +355,7 @@ pub fn apply_persist_edits(text: str, edits: Vec<(str, str)>) -> Result<str, str
     let out = text.clone()
     for (path, value) in edits.view_of() {
         out = if value == PERSIST_UNSET {
-            try { toml.delete_path(out, path.clone())? } catch {
+            try { toml.delete_path_with(out, path.clone(), true, .V1_1)? } catch {
                 _ => return Result.Err("invalid TOML edit for '${path}'"),
             }
         } else {
@@ -1360,46 +1371,30 @@ fn ipc_bool_value(value: str) -> Result<bool, str> {
     }
 }
 
-fn ipc_input_store(mut s: CoreState, identifier: Option<str>, field: str, value: str) -> Response {
+fn ipc_input_store(mut s: CoreState, identifier: Option<str>, field: str, value: str) -> (Response, Vec<Effect>) {
     let id = match identifier { .Some(x) => x.clone(), .None => "*" }
-    let patch = match s.config.input.lookup(id.clone()) { .Some(p) => p, .None => InputCfgPatch.new() }
-    match field {
-        "pointer_accel" => patch.pointer_accel = Option<f64>.Some(std.num.parse_f64(value) ?? 0.0),
-        "accel_profile" => patch.accel_profile = Option<str>.Some(value.clone()),
-        "tap" => match ipc_bool_value(value.clone()) {
-            .Ok(v) => patch.tap = Option<bool>.Some(v),
-            .Err(e) => return Response.err(e),
-        },
-        "natural_scroll" => match ipc_bool_value(value.clone()) {
-            .Ok(v) => patch.natural_scroll = Option<bool>.Some(v),
-            .Err(e) => return Response.err(e),
-        },
-        "scroll_factor" => patch.scroll_factor = Option<f64>.Some(std.num.parse_f64(value) ?? 1.0),
-        "left_handed" => match ipc_bool_value(value.clone()) {
-            .Ok(v) => patch.left_handed = Option<bool>.Some(v),
-            .Err(e) => return Response.err(e),
-        },
-        _ => return Response.err("unknown input field: ${field}"),
+    let key = "input.${id}.${field}"
+    match config_apply_runtime_key(mut s, key.clone(), value) {
+        .Ok(fx) => (Response.ok(), fx),
+        .Err(e) => (Response.err(e), []),
     }
-    s.config.input.insert(id, patch)
-    Response.ok()
 }
 
 fn ipc_config_set_many(mut s: CoreState, assignments: Vec<str>) -> (Response, Vec<Effect>) {
-    let next = s.config.clone()
+    let parsed: Vec<(str, str)> = []
     for assignment in assignments.view_of() {
         let at = try { assignment.find("=")? } catch {
             std.NotFound { .. } => return (Response.err("expected KEY=VALUE"), []),
         }
-        let key = assignment[0u64..at]
-        let value = assignment[at + 1u64..]
+        let key = assignment[0u64..at].trim()
+        let value = assignment[at + 1u64..].trim()
         if key.is_empty() { return (Response.err("expected KEY=VALUE"), []) }
-        if !config_apply_runtime(mut next, key.clone(), value.clone()) {
-            return (Response.err("unknown config key: ${key}"), [])
-        }
+        parsed.push((key.clone(), value.clone()))
     }
-    s.config = next
-    (Response.ok(), [])
+    match config_apply_runtime_assignments(mut s, parsed) {
+        .Ok(fx) => (Response.ok(), fx),
+        .Err(e) => (Response.err(e), []),
+    }
 }
 
 /// Test commands (Rust src/ipc/test.rs), gated by the caller on
@@ -1468,6 +1463,82 @@ pub fn route_test_command(mut s: CoreState, cmd: TestCommand, enabled: bool) -> 
     }
 }
 
+/// Apply a persisted Config edit to both disk and live state (Rust persist
+/// `try_edit`: validate the edited key first, then patch the file and apply
+/// the resulting ConfigEffect). Unset inherits the value from the persisted
+/// config, matching `runtime::inherit_field`.
+fn ipc_persist_config_live(mut s: CoreState, cc: ConfigCommand) -> (Response, Vec<Effect>) needs { std.sys.Fs, std.sys.Env } {
+    let edits: Vec<(str, str)> = []
+    let effects: Vec<ConfigEffect> = []
+    let next = s.config.clone()
+    let unset_key = ""
+    match cc {
+        .Set { key, value } => {
+            match config_set_runtime_field(mut next, key.clone(), value.clone()) {
+                .Ok(effect) => { if !effects.contains(effect) { effects.push(effect) } },
+                .Err(e) => return (Response.err(e), []),
+            }
+            edits.push((key.clone(), persist_value_literal(value.clone())))
+        }
+        .SetMany { assignments } => {
+            for assignment in assignments.view_of() {
+                let at = try { assignment.find("=")? } catch {
+                    std.NotFound { .. } => return (Response.err("expected KEY=VALUE"), []),
+                }
+                let key = assignment[0u64..at].trim()
+                let value = assignment[at + 1u64..].trim()
+                if key.is_empty() { return (Response.err("expected KEY=VALUE"), []) }
+                match config_set_runtime_field(mut next, key.clone(), value.clone()) {
+                    .Ok(effect) => { if !effects.contains(effect) { effects.push(effect) } },
+                    .Err(e) => return (Response.err(e), []),
+                }
+                edits.push((key.clone(), persist_value_literal(value.clone())))
+            }
+        }
+        .Toggle { key } => {
+            match config_toggle_runtime_field(mut next, key.clone()) {
+                .Ok((effect, value)) => {
+                    if !effects.contains(effect) { effects.push(effect) }
+                    edits.push((key.clone(), persist_value_literal(value.clone())))
+                }
+                .Err(e) => return (Response.err(e), []),
+            }
+        }
+        .Unset { key } => {
+            match config_key_effect_checked(key.clone()) {
+                .Ok(effect) => { if !effects.contains(effect) { effects.push(effect) } },
+                .Err(e) => return (Response.err(e), []),
+            }
+            unset_key = key.clone()
+            edits.push((key.clone(), PERSIST_UNSET.clone()))
+        }
+        .Get { .. } | .List { .. } => return (Response.err("read-only: use config get/list"), []),
+    }
+    let resp = persist_edits(edits)
+    if resp != Response.Ok { return (resp, []) }
+    if !unset_key.is_empty() {
+        let path = config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
+        let root = match path { .Some(p) => p, .None => "" }
+        let home = match std.sys.Env.var("HOME") { .Some(h) => h, .None => "" }
+        let disk = load_config_at(
+            root, home,
+            std.sys.Env.var("XKB_DEFAULT_LAYOUT"), std.sys.Env.var("XKB_DEFAULT_VARIANT"),
+        )
+        if !disk.errors.is_empty() { return (Response.err(std.text.join(disk.errors, "\n")), []) }
+        match config_inherit_runtime_field(mut s.config, disk.config, unset_key) {
+            .Ok(_) => {}
+            .Err(e) => return (Response.err(e), []),
+        }
+    } else {
+        s.config = move next
+    }
+    let fx: Vec<Effect> = []
+    for effect in effects.view_of() {
+        for e in apply_config_effect_to_state(mut s, effect.clone()).view_of() { fx.push(e.clone()) }
+    }
+    (Response.ok(), move fx)
+}
+
 /// Translate one IPC command into CoreState changes and effects.
 ///
 /// Read-only commands go through handle_query with a snapshot built from the
@@ -1475,19 +1546,19 @@ pub fn route_test_command(mut s: CoreState, cmd: TestCommand, enabled: bool) -> 
 /// entry points the keyboard uses. Reload re-reads the config file through
 /// desktop.blood and re-emits the `exec` commands as shell effects; everything
 /// left over answers "unsupported".
-pub fn route_command(mut s: CoreState, cmd: IpcCommand) -> (Response, Vec<Effect>) needs { std.sys.Host } {
+pub fn route_command(mut s: CoreState, cmd: IpcCommand) -> (Response, Vec<Effect>) needs { std.sys.Fs, std.sys.Env } {
     route_command_at(mut s, cmd, "x11", 0u64)
 }
 
 /// `route_command` with the backend name that goes into status snapshots.
-pub fn route_command_with(mut s: CoreState, cmd: IpcCommand, backend: str) -> (Response, Vec<Effect>) needs { std.sys.Host } {
+pub fn route_command_with(mut s: CoreState, cmd: IpcCommand, backend: str) -> (Response, Vec<Effect>) needs { std.sys.Fs, std.sys.Env } {
     route_command_at(mut s, cmd, backend, 0u64)
 }
 
 /// `route_command_with` plus the wall clock in milliseconds, used by
 /// time-based commands such as pending one-shot rules. The runtime passes its
 /// tick time; tests pass an explicit instant so expiry is deterministic.
-pub fn route_command_at(mut s: CoreState, cmd: IpcCommand, backend: str, now_ms: u64) -> (Response, Vec<Effect>) needs { std.sys.Host } {
+pub fn route_command_at(mut s: CoreState, cmd: IpcCommand, backend: str, now_ms: u64) -> (Response, Vec<Effect>) needs { std.sys.Fs, std.sys.Env } {
     route_command_full(mut s, cmd, backend, now_ms, Map.new())
 }
 
@@ -1496,20 +1567,35 @@ pub fn route_command_at(mut s: CoreState, cmd: IpcCommand, backend: str, now_ms:
 fn route_command_full(
     mut s: CoreState, cmd: IpcCommand, backend: str, now_ms: u64,
     protocols: Map<u32, WindowProtocol>,
-) -> (Response, Vec<Effect>) needs { std.sys.Host } {
+) -> (Response, Vec<Effect>) needs { std.sys.Fs, std.sys.Env } {
     match cmd {
-        // Reload goes through desktop.blood's reload_config so validation,
-        // tag-count checks and mode normalization match the startup path.
-        // `exec` commands re-run on a successful reload (Rust reload.rs).
+        // Reload goes through desktop.blood's include-aware reload_config so
+        // validation, tag-count checks and mode normalization match startup.
+        // `exec` commands re-run and the active keyboard layout is re-applied
+        // (Rust reload.rs init_keyboard_layout); focus is resolved after the
+        // config/tag-template swap. Status restart, UI metric sync, grabs,
+        // colors and monitor apply are completed by the runtime tick.
         .Reload => {
             if reload_config(mut s) {
                 let fx: Vec<Effect> = []
                 for command in s.config.exec.view_of() {
                     fx.push(.ShellSpawn { command: command.clone() })
                 }
+                if !s.config.keyboard.layouts.is_empty() {
+                    let st = LayoutState.new(s.config.keyboard.clone())
+                    let active = if s.kbd_active < st.layouts.len() { s.kbd_active } else { 0u64 }
+                    st.active = active
+                    fx.push(.Spawn { argv: layout_argv(st) })
+                }
+                let mon_id = s.model.selected_mon
+                for e in focus_resolve_commit(mut s, mon_id, Option<u32>.None).view_of() {
+                    fx.push(e.clone())
+                }
                 (Response.ok(), move fx)
             } else {
-                (Response.err("reload failed"), [])
+                let msg = std.text.join(s.config_errors, "\n")
+                let err = if msg.is_empty() { "reload failed".clone() } else { "reload failed: ${msg}" }
+                (Response.err(err), [])
             }
         }
         .RunAction { name, args } => match parse_named_action(name.clone(), args) {
@@ -1627,35 +1713,25 @@ fn route_command_full(
                 .Some(value) => (Response.ConfigValue(value), []),
                 .None => (Response.err("unknown config key: ${key}"), []),
             },
-            .Set { key, value } => {
-                if config_apply_runtime(mut s.config, key.clone(), value) {
-                    (Response.ok(), [])
-                } else {
-                    (Response.err("unknown config key: ${key}"), [])
-                }
-            }
+            .Set { key, value } => match config_apply_runtime_key(mut s, key.clone(), value) {
+                .Ok(fx) => (Response.ok(), fx),
+                .Err(e) => (Response.err(e), []),
+            },
             .SetMany { assignments } => ipc_config_set_many(mut s, assignments),
+            // Rust `ConfigCommand::Unset` without --persist is rejected with
+            // this exact instruction; persistence edits use PersistConfig.
             .Unset { key: _key } => (Response.err("config unset requires --persist"), []),
-            .Toggle { key } => match config_get_runtime(s.config, key.clone()) {
-                .Some(cur) => {
-                    let next = toggle_config_value(cur)
-                    let _ = config_apply_runtime(mut s.config, key.clone(), next)
-                    (Response.ok(), [])
-                }
-                .None => (Response.err("unknown config key: ${key}"), []),
+            .Toggle { key } => match config_toggle_runtime_key(mut s, key.clone()) {
+                .Ok((fx, _value)) => (Response.ok(), fx),
+                .Err(e) => (Response.err(e), []),
             },
             other => (handle_query(.Config(other.clone()), ipc_snapshot_with_protocols(s, backend.clone(), protocols.clone())), []),
         },
         // Persistence edits patch the main TOML document through
         // desktop.blood's helpers (comments and formatting survive), validate
-        // the candidate by parsing it, then write it atomically.
-        .PersistConfig(cc) => {
-            let resp = match persist_config_edits(cc, s.config.clone()) {
-                .Ok(edits) => persist_edits(edits),
-                .Err(e) => Response.err(e),
-            }
-            (resp, [])
-        }
+        // the candidate by parsing it, then write it atomically and apply the
+        // edit (including unset inheritance) to the live config + state.
+        .PersistConfig(cc) => ipc_persist_config_live(mut s, cc),
         .PersistMonitor { identifier, config } => {
             (persist_edits(persist_monitor_edits(identifier, config)), [])
         }
@@ -1690,36 +1766,27 @@ fn route_command_full(
                     (Response.err("expected a finite number"), [])
                 } else {
                     let clamped = std.num.clamp(value, -1.0, 1.0)
-                    (ipc_input_store(mut s, identifier, "pointer_accel", "${clamped}"), [])
+                    ipc_input_store(mut s, identifier, "pointer_accel", "${clamped}")
                 }
             }
             .AccelProfile { profile, identifier } => {
                 let lower = profile.lower()
                 if lower == "flat" || lower == "adaptive" {
-                    (ipc_input_store(mut s, identifier, "accel_profile", lower), [])
+                    ipc_input_store(mut s, identifier, "accel_profile", lower)
                 } else {
                     (Response.err("unknown accel profile '${profile}'"), [])
                 }
             }
-            .Tap { state, identifier } => (
-                ipc_input_store(mut s, identifier, "tap", if state { "true" } else { "false" }),
-                [],
-            ),
-            .NaturalScroll { state, identifier } => (
-                ipc_input_store(mut s, identifier, "natural_scroll", if state { "true" } else { "false" }),
-                [],
-            ),
+            .Tap { state, identifier } => ipc_input_store(mut s, identifier, "tap", if state { "true" } else { "false" }),
+            .NaturalScroll { state, identifier } => ipc_input_store(mut s, identifier, "natural_scroll", if state { "true" } else { "false" }),
             .ScrollFactor { value, identifier } => {
                 if !value.is_finite() {
                     (Response.err("expected a finite number"), [])
                 } else {
-                    (ipc_input_store(mut s, identifier, "scroll_factor", "${value}"), [])
+                    ipc_input_store(mut s, identifier, "scroll_factor", "${value}")
                 }
             }
-            .LeftHanded { state, identifier } => (
-                ipc_input_store(mut s, identifier, "left_handed", if state { "true" } else { "false" }),
-                [],
-            ),
+            .LeftHanded { state, identifier } => ipc_input_store(mut s, identifier, "left_handed", if state { "true" } else { "false" }),
         },
         .Wallpaper(path) => {
             // Rust X11 spawns `feh --bg-fill`; the Wayland session uses swaybg.

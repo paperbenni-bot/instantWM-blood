@@ -134,6 +134,29 @@ test "keysym names" {
     assert keysym_from_name("a") == .Some(97)
     assert keysym_from_name("F4") == .Some(XK_F4)
     assert keysym_from_name("nonsense-key") == .None
+    // Case-insensitive real XKB names, dead keys, F13+, XF86, Unicode/legacy
+    // ranges and numeric 0x spelling all resolve like xkbcommon.
+    assert keysym_from_name("return") == .Some(65293)
+    assert keysym_from_name("RETURN") == .Some(65293)
+    assert keysym_from_name("A") == .Some(97)
+    assert keysym_from_name("dead_circumflex") == .Some(65106)
+    assert keysym_from_name("dead_acute") == .Some(65105)
+    assert keysym_from_name("dead_hamza") == .Some(65165)
+    assert keysym_from_name("F13") == .Some(65482)
+    assert keysym_from_name("f35") == .Some(65504)
+    assert keysym_from_name("XF86AudioMute") == .Some(269025042)
+    assert keysym_from_name("XF86Sos") == .Some(268964479)
+    assert keysym_from_name("XF86MonBrightnessUp") == .Some(269025026)
+    assert keysym_from_name("Greek_alpha") == .Some(2017)
+    assert keysym_from_name("SunAgain") == .Some(65382)
+    assert keysym_from_name("BackTab") == .Some(268500852)
+    assert keysym_from_name("0x41") == .Some(65)
+    // Non-XKB historical aliases are rejected, matching xkbcommon/Rust.
+    assert keysym_from_name("Enter").is_none()
+    assert keysym_from_name("esc").is_none()
+    assert keysym_from_name("pageup").is_none()
+    assert keysym_from_name("pagedown").is_none()
+    assert keysym_from_name("U+0041").is_none()
 }
 
 test "action spec parsing" {
@@ -257,60 +280,9 @@ height = 200
 }
 
 // ---------------------------------------------------------------------------
-// Keysym table vs the installed X11 headers
+// Keysym table (generated from libxkbcommon; native cross-check in
+// keysym_host_tests.blood)
 // ---------------------------------------------------------------------------
-
-fn test_hex(s: str) -> Option<u32> {
-    if !s.starts_with("0x") { return .None }
-    let v: u64 = 0
-    for c in s[2..].chars() {
-        let d: Option<u64> = match c {
-            '0' => .Some(0), '1' => .Some(1), '2' => .Some(2), '3' => .Some(3),
-            '4' => .Some(4), '5' => .Some(5), '6' => .Some(6), '7' => .Some(7),
-            '8' => .Some(8), '9' => .Some(9),
-            'a' | 'A' => .Some(10), 'b' | 'B' => .Some(11), 'c' | 'C' => .Some(12),
-            'd' | 'D' => .Some(13), 'e' | 'E' => .Some(14), 'f' | 'F' => .Some(15),
-            _ => Option<u64>.None,
-        }
-        match d {
-            .Some(x) => v = v * 16 + x,
-            .None => return .None,
-        }
-    }
-    .Some(v.to_u32())
-}
-
-fn read_test_file(path: str) -> Option<str> needs { std.sys.Fs } {
-    let exists = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
-    if !exists { return .None }
-    try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
-}
-
-fn header_add(mut defs: Map<str, u32>, text: str) {
-    for line in text.lines() {
-        let t = line.trim()
-        if !t.starts_with("#define ") { continue }
-        let parts = t.split_whitespace()
-        if parts.len() < 3 { continue }
-        match test_hex(parts[2].clone()) {
-            .Some(v) => defs.insert(parts[1].lower(), v),
-            .None => {}
-        }
-    }
-}
-
-fn header_lookup_key(name: str) -> str {
-    // names that are aliases, not defines
-    if name == "esc" { return "xk_escape" }
-    if name == "pageup" { return "xk_page_up" }
-    if name == "pagedown" { return "xk_page_down" }
-    if name.starts_with("xf86") {
-        let rest = name[4..].clone()
-        return "xf86xk_${rest}"
-    }
-    let n = name.clone()
-    "xk_${n}"
-}
 
 test "keysym entries are unique" {
     let seen: Vec<str> = []
@@ -326,30 +298,33 @@ test "every keysym table entry resolves through keysym_from_name" {
     }
 }
 
-test "keysym table matches the installed X11 headers" {
-    provide { std.sys.Fs.Empty } {
-    let defs: Map<str, u32> = Map.new()
-    let has_core = match read_test_file("/usr/include/X11/keysymdef.h") {
-        .Some(text) => { header_add(mut defs, text); true }
-        .None => false,
+test "keysym table covers XKB extensions beyond the old 112 keys" {
+    let names = keysym_table()
+    assert names.len() > 2000u64
+    assert keysym_from_name("dead_circumflex") == Option<u32>.Some(65106)
+    assert keysym_from_name("F13") == Option<u32>.Some(65482)
+    assert keysym_from_name("XF86AudioMute") == Option<u32>.Some(269025042)
+    assert keysym_from_name("SunAgain") == Option<u32>.Some(65382)
+    assert keysym_from_name("BackTab") == Option<u32>.Some(268500852)
+    // Every table entry is lowercase and unique (verified above).
+}
+
+test "unknown key diagnostics suggest the canonical XKB name" {
+    for (bad, want) in [("Enter", "Return"), ("enter", "Return"), ("ENTER", "Return"), ("esc", "Escape"), ("pageup", "Page_Up"), ("PageUp", "Page_Up"), ("pagedown", "Page_Down")] {
+        let text = "[[keybinds]]\nmodifiers = [\"super\"]\nkey = \"${bad}\"\naction = \"quit\"\n"
+        let load = parse_config(text, Option<str>.None, Option<str>.None)
+        assert load.errors.len() == 1u64
+        assert load.errors[0].contains("unknown key '${bad}'")
+        assert load.errors[0].contains("did you mean '${want}'?")
     }
-    let has_xf86 = match read_test_file("/usr/include/X11/XF86keysym.h") {
-        .Some(text) => { header_add(mut defs, text); true }
-        .None => false,
-    }
-    // skip when the headers are not present (e.g. the VM engine has no host FS)
-    if defs.len() == 0 { return }
-    for (name, value) in keysym_table().view_of() {
-        let is_xf86 = name.starts_with("xf86")
-        if is_xf86 && !has_xf86 { continue }
-        if !is_xf86 && !has_core { continue }
-        let key = header_lookup_key(name.clone())
-        match defs.lookup(key.clone()) {
-            .Some(expected) => assert value == expected,
-            .None => assert_unexpected("expected Some, got None"), // every mapped name must exist in the header
-        }
-    }
-    }
+    // A real canonical spelling still decodes without errors.
+    let good = parse_config("[[keybinds]]\nmodifiers = [\"super\"]\nkey = \"Return\"\naction = \"quit\"\n", Option<str>.None, Option<str>.None)
+    assert good.errors.is_empty()
+    assert find_keybind(good.config.global_keybinds, MOD_SUPER, XK_RETURN) == Option<KeyAction>.Some(named_action("quit"))
+    // Newly supported exotic names decode in config files too.
+    let exotic = parse_config("[[keybinds]]\nmodifiers = [\"super\"]\nkey = \"dead_acute\"\naction = \"quit\"\n", Option<str>.None, Option<str>.None)
+    assert exotic.errors.is_empty()
+    assert find_keybind(exotic.config.global_keybinds, MOD_SUPER, 65105) == Option<KeyAction>.Some(named_action("quit"))
 }
 
 test "keysym regressions: insert, keypad digits, sys_req, kbd brightness" {
@@ -687,17 +662,335 @@ test "config template covers every registry field" {
     }
 }
 
+
+test "full default config template is valid TOML and round-trips" {
+    let text = config_template()
+    // Golden structure: all UserConfig sections/keys, including the empty
+    // keybind/rule/hook/tablet/modes/input/monitors tables Rust serializes.
+    assert text.contains("theme = \"catppuccin-mocha\"")
+    assert text.contains("disable_default_desktop_keybinds = false")
+    assert text.contains("raise_floating_on_click = false")
+    for line in ["keybinds = []", "desktop_keybinds = []", "rules = []", "exec_once = []", "exec = []", "hooks = []", "tablet_buttons = []"] {
+        assert text.contains(line)
+    }
+    for section in ["fonts", "layout", "animations", "bar", "systray", "window", "tags", "focus", "cursor", "keyboard", "colors", "input", "monitors", "modes"] {
+        assert text.contains("[${section}]")
+    }
+    assert text.contains("[colors.tag.normal.inactive]")
+    assert text.contains("[colors.window.hover.focus]")
+    assert text.contains("[colors.close_button.normal.locked]")
+    assert text.contains("[colors.border]")
+    assert text.contains("[colors.status]")
+    assert text.contains("layouts = []")
+    assert text.contains("tile_focus = \"#89b4fa\"")
+    // Valid TOML through the real decoder.
+    let parsed_toml = try { toml.parse(text)?; true } catch { _ => false }
+    assert parsed_toml
+    let load = parse_config(text, Option<str>.None, Option<str>.None)
+    assert load.errors.is_empty()
+    let got = load.config
+    let want = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    assert got.theme == want.theme
+    assert got.fonts.text_family == want.fonts.text_family && got.fonts.icon_size == want.fonts.icon_size
+    assert got.window.border_width == want.window.border_width
+    assert got.window.snap_threshold == want.window.snap_threshold
+    assert got.bar.tag_slots == want.bar.tag_slots
+    assert got.layout.smart_gaps == want.layout.smart_gaps
+    assert got.tags.count == want.tags.count
+    assert got.tags.show_icons == want.tags.show_icons
+    assert got.focus.vertical_edge == want.focus.vertical_edge
+    assert got.animations.enabled == want.animations.enabled
+    assert got.cursor.theme == want.cursor.theme && got.cursor.size == want.cursor.size
+    assert got.keyboard.layouts[0].name == want.keyboard.layouts[0].name
+    assert got.systray.menu_backend == want.systray.menu_backend
+    assert got.rules.len() == want.rules.len()
+    assert got.global_keybinds.len() == want.global_keybinds.len()
+    assert got.desktop_keybinds.len() == want.desktop_keybinds.len()
+    assert got.modes.len() == want.modes.len()
+    // Full colour tables round-trip (format-level identity across all leaves).
+    assert Rgba.format(got.colors.border.tile_focus) == Rgba.format(want.colors.border.tile_focus)
+    assert Rgba.format(got.colors.status.background) == Rgba.format(want.colors.status.background)
+    assert Rgba.format(got.colors.tag.normal.focus.background) == Rgba.format(want.colors.tag.normal.focus.background)
+    assert Rgba.format(got.colors.window.hover.focus.detail) == Rgba.format(want.colors.window.hover.focus.detail)
+    assert Rgba.format(got.colors.close_button.normal.locked.background) == Rgba.format(want.colors.close_button.normal.locked.background)
+    // Printing the template only needs the full-colour path; no parse errors.
+    assert !text.contains("unknown")
+}
+
 test "registry values round-trip through get and set" {
     let cfg = EffectiveConfig.defaults(.None, .None)
     for k in config_keys().view_of() {
         if !k.runtime { continue }
-        // tags.count is reload-only for the runtime API.
-        if k.section == "tags" && k.field == "count" { continue }
+        // tags.count/names/icons are reload-only for the runtime API.
+        if k.section == "tags" && (k.field == "count" || k.field == "names" || k.field == "icons") { continue }
         let value = match ConfigSlot.get(k.slot, cfg.clone()) {
             .Some(v) => v,
             .None => { assert_unexpected("expected Some, got None"); "" }
         }
         let next = cfg.clone()
         assert ConfigSlot.set(k.slot, mut next, value)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime config runtime: colors/keyboard/input/monitors + ConfigEffect
+// ---------------------------------------------------------------------------
+
+test "runtime config colors get/set validates paths and values" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    let want = Rgba.format(cfg.colors.border.tile_focus)
+    assert config_get_runtime(cfg.clone(), "colors.border.tile_focus") == Option<str>.Some(want)
+    assert config_get_runtime(cfg.clone(), "colors.status.background").is_some()
+    assert config_get_runtime(cfg.clone(), "colors.tag.normal.focus.foreground").is_some()
+    assert config_get_runtime(cfg.clone(), "colors.window.hover.focus.background").is_some()
+    assert config_get_runtime(cfg.clone(), "colors.close_button.hover.locked.detail").is_some()
+    assert config_get_runtime(cfg.clone(), "colors.nope.foo").is_none()
+
+    match config_set_runtime_field(mut cfg, "colors.status.background", "#112233") {
+        .Ok(e) => assert e == .BarAppearance,
+        .Err(e) => assert_unreachable(e),
+    }
+    assert config_get_runtime(cfg.clone(), "colors.status.background") == Option<str>.Some("#112233")
+    match config_set_runtime_field(mut cfg, "colors.border.tile_focus", "aabbcc") {
+        .Ok(e) => assert e == .BarAppearance,
+        .Err(e) => assert_unreachable(e),
+    }
+    assert config_get_runtime(cfg.clone(), "colors.border.tile_focus") == Option<str>.Some("#aabbcc")
+    // Invalid hex and unknown paths leave the old value untouched.
+    match config_set_runtime_field(mut cfg, "colors.border.tile_focus", "#zzzzzz") {
+        .Err(_) => {}
+        .Ok(_) => assert_unreachable("invalid colors should be rejected"),
+    }
+    assert config_get_runtime(cfg.clone(), "colors.border.tile_focus") == Option<str>.Some("#aabbcc")
+    assert config_set_runtime_field(mut cfg, "colors.border.nope", "#112233").is_err()
+    assert config_set_runtime_field(mut cfg, "colors.tag.normal.focus.nope", "#112233").is_err()
+}
+
+test "runtime config keyboard get/set validates layouts and options" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    assert config_get_runtime(cfg.clone(), "keyboard.swapescape") == Option<str>.Some("false")
+    assert config_get_runtime(cfg.clone(), "keyboard.options") == Option<str>.Some("null")
+    assert config_get_runtime(cfg.clone(), "keyboard.layouts").is_some()
+    match config_set_runtime_field(mut cfg, "keyboard.swapescape", "true") {
+        .Ok(e) => assert e == .Keyboard,
+        .Err(e) => assert_unreachable(e),
+    }
+    assert cfg.keyboard.swapescape
+    match config_set_runtime_field(mut cfg, "keyboard.options", "grp:alt_shift_toggle") {
+        .Ok(e) => assert e == .Keyboard,
+        .Err(e) => assert_unreachable(e),
+    }
+    assert cfg.keyboard.options == Option<str>.Some("grp:alt_shift_toggle")
+    match config_set_runtime_field(mut cfg, "keyboard.model", "pc105") {
+        .Ok(e) => assert e == .Keyboard,
+        .Err(e) => assert_unreachable(e),
+    }
+    assert config_get_runtime(cfg.clone(), "keyboard.model") == Option<str>.Some("pc105")
+    match config_set_runtime_field(mut cfg, "keyboard.layouts", "[{ name = \"de\", variant = \"nodeadkeys\" }]") {
+        .Ok(e) => assert e == .Keyboard,
+        .Err(e) => assert_unreachable(e),
+    }
+    assert cfg.keyboard.layouts.len() == 1u64
+    assert cfg.keyboard.layouts[0].name == "de"
+    assert cfg.keyboard.layouts[0].variant == Option<str>.Some("nodeadkeys")
+    // Rust serde JSON spelling works too.
+    match config_set_runtime_field(mut cfg, "keyboard.layouts", "[{\"name\":\"fr\",\"variant\":null}]") {
+        .Ok(e) => assert e == .Keyboard,
+        .Err(e) => assert_unreachable(e),
+    }
+    assert cfg.keyboard.layouts[0].name == "fr"
+    assert cfg.keyboard.layouts[0].variant.is_none()
+    assert config_set_runtime_field(mut cfg, "keyboard.layouts", "[]").is_err()
+    assert config_set_runtime_field(mut cfg, "keyboard.layouts", "[{ name = \"\" }]").is_err()
+    assert config_set_runtime_field(mut cfg, "keyboard.nope", "x").is_err()
+    assert config_get_runtime(cfg.clone(), "keyboard.nope").is_none()
+}
+
+test "runtime config input map validates fields and stores entries" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    assert config_get_runtime(cfg.clone(), "input.type:touchpad.tap").is_none()
+    match config_set_runtime_field(mut cfg, "input.type:touchpad.tap", "disabled") {
+        .Ok(e) => assert e == .Input,
+        .Err(e) => assert_unreachable(e),
+    }
+    let patch = cfg.input.lookup("type:touchpad") ?? return
+    assert patch.tap == Option<bool>.Some(false)
+    assert config_get_runtime(cfg.clone(), "input.type:touchpad.tap") == Option<str>.Some("disabled")
+    // Auto-created entries inherit InputCfgPatch defaults (tap enabled).
+    match config_set_runtime_field(mut cfg, "input.mouse.1.natural_scroll", "on") {
+        .Ok(e) => assert e == .Input,
+        .Err(e) => assert_unreachable(e),
+    }
+    assert config_get_runtime(cfg.clone(), "input.mouse.1.natural_scroll") == Option<str>.Some("enabled")
+    assert config_get_runtime(cfg.clone(), "input.mouse.1.tap") == Option<str>.Some("enabled")
+    assert config_set_runtime_field(mut cfg, "input.mouse.1.pointer_accel", "0.5").is_ok()
+    assert config_set_runtime_field(mut cfg, "input.mouse.1.scroll_factor", "1.25").is_ok()
+    assert config_set_runtime_field(mut cfg, "input.mouse.1.accel_profile", "adaptive").is_ok()
+    assert config_set_runtime_field(mut cfg, "input.mouse.1.left_handed", "true").is_ok()
+    assert config_set_runtime_field(mut cfg, "input.mouse.1.map_to_output", "DP-1").is_ok()
+    assert config_get_runtime(cfg.clone(), "input.mouse.1.accel_profile") == Option<str>.Some("adaptive")
+    assert config_get_runtime(cfg.clone(), "input.mouse.1.map_to_output") == Option<str>.Some("DP-1")
+    assert config_get_runtime(cfg.clone(), "input.mouse.1.no_such_field").is_none()
+    // Invalid field/value rejected without mutating the entry.
+    assert config_set_runtime_field(mut cfg, "input.mouse.1.tap", "maybe").is_err()
+    assert config_set_runtime_field(mut cfg, "input.mouse.1.accel_profile", "bogus").is_err()
+    assert config_set_runtime_field(mut cfg, "input.mouse.1.nope", "1").is_err()
+    assert config_set_runtime_field(mut cfg, "input.mouse.1", "1").is_err()
+}
+
+test "runtime config monitor map validates fields and stores entries" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    assert config_get_runtime(cfg.clone(), "monitors.DP-1.scale").is_none()
+    match config_set_runtime_field(mut cfg, "monitors.DP-1.resolution", "2560x1440") {
+        .Ok(e) => assert e == .Monitors,
+        .Err(e) => assert_unreachable(e),
+    }
+    assert config_get_runtime(cfg.clone(), "monitors.DP-1.resolution") == Option<str>.Some("2560x1440")
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.refresh_rate", "144.0").is_ok()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.position", "left-of:HDMI-1").is_ok()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.scale", "1.5").is_ok()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.transform", "flipped-90").is_ok()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.enable", "false").is_ok()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.vrr", "true").is_ok()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.mirror_fit", "cover").is_ok()
+    match config_set_runtime_field(mut cfg, "monitors.DP-1.tag_slots", "5") {
+        .Ok(e) => assert e == .BarContent,
+        .Err(e) => assert_unreachable(e),
+    }
+    let patch = cfg.monitors.lookup("DP-1") ?? return
+    assert patch.resolution == Option<Size>.Some(Size { w: 2560, h: 1440 })
+    assert patch.refresh_rate == Option<f64>.Some(144.0)
+    assert patch.scale == Option<f64>.Some(1.5)
+    assert patch.enable == Option<bool>.Some(false)
+    assert patch.vrr == Option<bool>.Some(true)
+    assert patch.tag_slots == Option<u32>.Some(5)
+    assert config_get_runtime(cfg.clone(), "monitors.DP-1.position") == Option<str>.Some("left-of:HDMI-1")
+    assert config_get_runtime(cfg.clone(), "monitors.DP-1.transform") == Option<str>.Some("flipped-90")
+    assert config_get_runtime(cfg.clone(), "monitors.DP-1.mirror_fit") == Option<str>.Some("cover")
+    assert config_get_runtime(cfg.clone(), "monitors.DP-1.tag_slots") == Option<str>.Some("5")
+    // Invalid values rejected.
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.resolution", "bogus").is_err()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.position", "bogus").is_err()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.scale", "-1").is_err()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.transform", "diagonal").is_err()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.tag_slots", "99").is_err()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.mirror_fit", "stretch").is_err()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.nope", "1").is_err()
+    // mirror set/clear and self-mirror validation.
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.mirror", "HDMI-1").is_ok()
+    assert config_get_runtime(cfg.clone(), "monitors.DP-1.mirror") == Option<str>.Some("HDMI-1")
+    // position/scale survive a runtime mirror edit (match Rust serde field set).
+    match cfg.monitors.lookup("DP-1") {
+        .Some(p) => assert p.scale == Option<f64>.Some(1.5),
+        .None => assert_unreachable("expected monitor patch"),
+    }
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.mirror", "DP-1").is_err()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.mirror", "none").is_ok()
+    assert config_get_runtime(cfg.clone(), "monitors.DP-1.mirror") == Option<str>.Some("null")
+    // Fatal mirror map errors match Rust MirrorMap::build.
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.mirror", "HDMI-1").is_ok()
+    assert config_set_runtime_field(mut cfg, "monitors.HDMI-1.mirror", "DP-1").is_err()
+    assert config_set_runtime_field(mut cfg, "monitors.*.mirror", "DP-1").is_err()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.mirror", "*").is_err()
+}
+
+test "config list covers new sections and filters by dotted prefix" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    assert config_set_runtime_field(mut cfg, "colors.border.tile_focus", "#112233").is_ok()
+    assert config_set_runtime_field(mut cfg, "keyboard.swapescape", "true").is_ok()
+    assert config_set_runtime_field(mut cfg, "input.mouse.1.tap", "disabled").is_ok()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.scale", "2.0").is_ok()
+    let all = config_list(cfg.clone(), Option<str>.None)
+    let wanted_keys: Vec<str> = ["colors.border.tile_focus", "keyboard.layouts", "input.mouse.1.tap", "input.mouse.1.natural_scroll", "monitors.DP-1.scale", "monitors.DP-1.tag_slots", "tags.names"]
+    for key in wanted_keys.view_of() {
+        let found = false
+        for e in all.view_of() { if e.0 == key { found = true } }
+        assert found
+    }
+    let colors = config_list(cfg.clone(), Option<str>.Some("colors.border"))
+    assert colors.len() == 4u64
+    for e in colors.view_of() { assert e.0.starts_with("colors.border.") }
+    let kb = config_list(cfg.clone(), Option<str>.Some("keyboard"))
+    assert kb.len() == 4u64
+    let inp = config_list(cfg.clone(), Option<str>.Some("input.mouse.1"))
+    assert inp.len() == 7u64
+    let mons = config_list(cfg.clone(), Option<str>.Some("monitors.DP-1"))
+    assert mons.len() == 10u64
+    // sorted
+    let i: u64 = 1
+    while i < all.len() {
+        assert all[i - 1u64].0 <= all[i].0
+        i += 1
+    }
+}
+
+fn config_assert_effect(key: str, expected: ConfigEffect) needs { std.test.Asserts } {
+    match config_key_effect_checked(key) {
+        .Ok(e) => assert e == expected,
+        .Err(e) => assert_unreachable(e),
+    }
+}
+
+test "ConfigEffect mapping matches Rust section policy" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    config_assert_effect("bar.show", .BarPolicy { clear_visibility_overrides: true })
+    config_assert_effect("bar.height", .BarPolicy { clear_visibility_overrides: false })
+    config_assert_effect("layout.inner_gap", .Layout)
+    config_assert_effect("fonts.text_size", .Fonts)
+    config_assert_effect("colors.status.background", .BarAppearance)
+    config_assert_effect("systray.show", .BarPresentation)
+    config_assert_effect("tags.show_icons", .BarContent)
+    config_assert_effect("cursor.size", .Cursor)
+    config_assert_effect("keyboard.swapescape", .Keyboard)
+    config_assert_effect("input.x.tap", .Input)
+    config_assert_effect("monitors.DP-1.scale", .Monitors)
+    config_assert_effect("monitors.DP-1.tag_slots", .BarContent)
+    config_assert_effect("animations.enabled", .None)
+    assert config_key_effect_checked("nope.field").is_err()
+    // Toggle accepts both boolean spellings and rejects non-booleans.
+    let c = cfg.clone()
+    match config_toggle_runtime_field(mut c, "bar.show") {
+        .Ok((e, v)) => { assert e == .BarPolicy { clear_visibility_overrides: true }; assert v == "false" }
+        .Err(e) => assert_unreachable(e),
+    }
+    // Map entries must exist before get/toggle (Rust map_get semantics);
+    // creating the entry with the default then toggling flips enabled/disabled.
+    assert config_toggle_runtime_field(mut c, "input.mouse.1.tap").is_err()
+    assert config_set_runtime_field(mut c, "input.mouse.1.tap", "enabled").is_ok()
+    match config_toggle_runtime_field(mut c, "input.mouse.1.tap") {
+        .Ok((_, v)) => assert v == "disabled",
+        .Err(e) => assert_unreachable(e),
+    }
+    assert config_toggle_runtime_field(mut c, "layout.inner_gap").is_err()
+}
+
+test "config inherit restores disk values and removes default map entries" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    let disk = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    disk.layout.inner_gap = 5
+    cfg.layout.inner_gap = 9
+    match config_inherit_runtime_field(mut cfg, disk.clone(), "layout.inner_gap") {
+        .Ok(e) => assert e == .Layout,
+        .Err(e) => assert_unreachable(e),
+    }
+    assert cfg.layout.inner_gap == 5
+    // Map entry absent from disk: field inherits the patch default and the
+    // whole entry disappears once every field is default again.
+    assert config_set_runtime_field(mut cfg, "input.mouse.1.tap", "disabled").is_ok()
+    assert config_set_runtime_field(mut cfg, "monitors.DP-1.scale", "2.0").is_ok()
+    assert cfg.input.lookup("mouse.1").is_some()
+    assert cfg.monitors.lookup("DP-1").is_some()
+    assert config_inherit_runtime_field(mut cfg, disk.clone(), "input.mouse.1.tap").is_ok()
+    assert cfg.input.lookup("mouse.1").is_none()
+    assert config_inherit_runtime_field(mut cfg, disk.clone(), "monitors.DP-1.scale").is_ok()
+    assert cfg.monitors.lookup("DP-1").is_none()
+    // Inheriting a non-default disk map field keeps the entry.
+    let touchpad = InputCfgPatch.new()
+    touchpad.natural_scroll = Option<bool>.Some(true)
+    disk.input.insert("type:touchpad", touchpad)
+    assert config_inherit_runtime_field(mut cfg, disk.clone(), "input.type:touchpad.natural_scroll").is_ok()
+    match cfg.input.lookup("type:touchpad") {
+        .Some(p) => assert p.natural_scroll == Option<bool>.Some(true),
+        .None => assert false,
     }
 }

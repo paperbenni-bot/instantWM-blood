@@ -340,6 +340,11 @@ pub fn apply_config_to_state(mut s: CoreState, next: EffectiveConfig) -> Result<
         s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
         mi += 1
     }
+    // Re-seed bar visibility policy and UI metrics from the new config.
+    // Per-view toggle_bar overrides survive until the runtime reload effect
+    // clears them (Rust reload.rs uses sync_bar_config_to_monitors(true)).
+    sync_bar_config_to_monitors(mut s, false)
+    resync_monitor_ui_metrics(mut s)
     // normalize the current mode against the new mode set
     match s.mode {
         .Named(name) => if s.config.modes.lookup(name.clone()).is_none() { s.mode = .Default },
@@ -348,26 +353,26 @@ pub fn apply_config_to_state(mut s: CoreState, next: EffectiveConfig) -> Result<
     Result.Ok(())
 }
 
-/// Re-read and install the configuration file. On any error the active
-/// configuration is kept and false is returned.
-pub fn reload_config(mut s: CoreState) -> bool needs { std.sys.Host } {
+/// Re-read and install the configuration file, resolving `includes` through
+/// the include-aware loader just like startup and Rust reload.rs. On any
+/// error the active configuration is kept, the diagnostic is recorded for
+/// `instantwmctl status`, and false is returned.
+pub fn reload_config(mut s: CoreState) -> bool needs { std.sys.Fs, std.sys.Env } {
     let path = config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
-    let text = match path {
-        .Some(p) => {
-            let present = try { std.sys.Fs.exists(p.clone())? } catch { std.sys.IoError { .. } => return false }
-            if present {
-                try { std.sys.Fs.read_text(p)? } catch {
-                    std.sys.IoError { .. } => return false,
-                    std.Malformed { .. } => return false,
-                }
-            } else {
-                // No file: reload the built-in defaults, like the Rust loader.
-                ""
-            }
-        }
-        .None => "",
+    let root = match path { .Some(p) => p, .None => "" }
+    let home = match std.sys.Env.var("HOME") { .Some(h) => h, .None => "" }
+    let loaded = load_config_at(
+        root, home,
+        std.sys.Env.var("XKB_DEFAULT_LAYOUT"), std.sys.Env.var("XKB_DEFAULT_VARIANT"),
+    )
+    if !loaded.errors.is_empty() {
+        s.config_errors = loaded.errors.clone()
+        return false
     }
-    reload_from_text(mut s, text, std.sys.Env.var("XKB_DEFAULT_LAYOUT"), std.sys.Env.var("XKB_DEFAULT_VARIANT"))
+    match apply_config_to_state(mut s, loaded.config) {
+        .Ok(_) => { s.config_errors = []; true }
+        .Err(e) => { s.config_errors = [e]; false }
+    }
 }
 
 /// Install a configuration document on a live state. Parse errors keep the
@@ -376,9 +381,12 @@ pub fn reload_from_text(
     mut s: CoreState, text: str, env_layout: Option<str>, env_variant: Option<str>,
 ) -> bool {
     let loaded = parse_config(text, env_layout, env_variant)
-    if !loaded.errors.is_empty() { return false }
+    if !loaded.errors.is_empty() {
+        s.config_errors = loaded.errors.clone()
+        return false
+    }
     match apply_config_to_state(mut s, loaded.config) {
-        .Ok(_) => true,
-        .Err(_) => false,
+        .Ok(_) => { s.config_errors = []; true }
+        .Err(e) => { s.config_errors = [e]; false }
     }
 }

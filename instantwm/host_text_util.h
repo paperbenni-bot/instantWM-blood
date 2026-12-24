@@ -55,4 +55,11 @@ uint64_t host_handle_of(const void *host);
  */
 void host_warn_once(uint32_t slot, const char *msg);
 
+/*
+ * XKB keysym name resolution through libxkbcommon (case-insensitive), used by
+ * native parity tests to cross-check the pure Blood lookup table. Accepts a
+ * byte span (not NUL-terminated) and returns 0 for unknown names.
+ */
+uint32_t wm_keysym_from_name(const uint8_t *data, size_t len);
+
 #endif /* INSTANTWM_HOST_TEXT_UTIL_H */

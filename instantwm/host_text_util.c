@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <xkbcommon/xkbcommon.h>
 
 size_t host_utf8_next(const uint8_t *s, size_t len, size_t at, uint32_t *cp) {
     if (s == NULL || cp == NULL || at >= len) {
@@ -113,4 +114,14 @@ void host_warn_once(uint32_t slot, const char *msg) {
  * role table both rasterizers use. */
 uint32_t wm_test_role_for_cp(uint32_t cp) {
     return host_role_for_cp(cp);
+}
+
+/* Native cross-check helper: resolve one XKB keysym name via libxkbcommon
+ * using the same case-insensitive flag as Rust's xkb::keysym_from_name. */
+uint32_t wm_keysym_from_name(const uint8_t *data, size_t len) {
+    if (data == NULL || len == 0 || len >= 256) return 0;
+    char buf[256];
+    memcpy(buf, data, len);
+    buf[len] = 0;
+    return (uint32_t)xkb_keysym_from_name(buf, XKB_KEYSYM_CASE_INSENSITIVE);
 }
