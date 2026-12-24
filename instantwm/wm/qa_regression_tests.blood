@@ -277,3 +277,220 @@ test "wayland border ring and content align with the outer rect" {
         assert rc == 1i32
     }
 }
+
+// ---------------------------------------------------------------------------
+// Tiling geometry: fill slots and honour configured borders (X11 QA pass 2)
+// ---------------------------------------------------------------------------
+
+fn qa_apply_master_stack(mut s: CoreState, wins: Vec<u32>) {
+    let sel = Monitor.selected_tags(s.model.monitors[0].clone())
+    let pt = PerTagState.new()
+    pt.tree = LayoutTree.new().apply_preset(.MasterStack, wins, 1u32)
+    pt.presentation = .Tiled
+    s.model.monitors[0].per_tag.insert(sel, move pt)
+}
+
+test "tiled clients fill their slot even with ICCCM increment and max hints" {
+    let s = qa_state_1600()
+    assert qa_add(mut s, 30, tag_single(1))
+    assert qa_add(mut s, 31, tag_single(1))
+    // xterm-style cell increments on the right tile.
+    s.model.monitors[0].clients[1].size_hints_valid = true
+    s.model.monitors[0].clients[1].size_hints = SizeHints {
+        base_width: 4, base_height: 4, width_inc: 6, height_inc: 13,
+        max_width: 0, max_height: 0, min_width: 10, min_height: 17,
+    }
+    // A GTK-style max size hint on the left tile must not shrink it either.
+    s.model.monitors[0].clients[0].size_hints_valid = true
+    s.model.monitors[0].clients[0].size_hints = SizeHints {
+        base_width: 0, base_height: 0, width_inc: 0, height_inc: 0,
+        max_width: 500, max_height: 400, min_width: 392, min_height: 139,
+    }
+    qa_apply_master_stack(mut s, [30u32, 31u32])
+    let plan = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3i32, true)
+    assert plan.moves.len() == 2u64
+    for mv in plan.moves.view_of() {
+        let want_x = if mv.win == 31u32 { 800i32 } else { 0i32 }
+        assert mv.rect == Rect { x: want_x, y: 33i32, w: 794i32, h: 861i32 }
+    }
+    // No gap between the two outer rects and the right tile reaches 1600.
+    let left = s.model.monitors[0].clients[0].geo
+    let right = s.model.monitors[0].clients[1].geo
+    assert left.x + left.w + 6i32 == right.x
+    assert right.x + right.w + 6i32 == 1600i32
+    assert left.y + left.h + 6i32 == 900i32
+}
+
+test "overcommitted minimum size hints never grow a tiled window past its slot" {
+    let s = qa_state_1600()
+    assert qa_add(mut s, 40, tag_single(1))
+    assert qa_add(mut s, 41, tag_single(1))
+    let i: u64 = 0
+    while i < 2u64 {
+        s.model.monitors[0].clients[i].size_hints_valid = true
+        s.model.monitors[0].clients[i].size_hints = SizeHints {
+            base_width: 0, base_height: 0, width_inc: 0, height_inc: 0,
+            max_width: 0, max_height: 0, min_width: 1000, min_height: 1000,
+        }
+        i += 1u64
+    }
+    qa_apply_master_stack(mut s, [40u32, 41u32])
+    let plan = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3i32, true)
+    assert plan.moves.len() == 2u64
+    // Each 800 px slot becomes 794 px content + 6 px border even though both
+    // windows demand 1000 px minimums: the tree softened the minimums, and the
+    // hint clamp must not expand the window back over its neighbour.
+    assert plan.moves[0].clone().rect == Rect { x: 0i32, y: 33i32, w: 794i32, h: 861i32 }
+    assert plan.moves[1].clone().rect == Rect { x: 800i32, y: 33i32, w: 794i32, h: 861i32 }
+}
+
+test "manage uses configured border width and motif borderless hints" {
+    let s = qa_state_1600()
+    s.config.window.border_width = 6i32
+    let p1 = WindowProps.new(50u32)
+    p1.title = "Configured"
+    p1.geo = Rect { x: 10i32, y: 40i32, w: 300i32, h: 200i32 }
+    let _ = manage_client(mut s, p1, 0u64)
+    let c1 = s.model.monitors[0].clients[0].clone()
+    assert c1.win == 50u32
+    // A lone tiled window strips its visible border, but the decoration
+    // preference remembers the configured 6 px for later arrangements.
+    assert c1.border_width == 0i32
+    assert c1.old_border_width == 6i32
+    assert !c1.is_borderless
+
+    // An explicit motif no-decorations request (props.border_width == 0)
+    // stays borderless even though the configured default is 6.
+    let p2 = WindowProps.new(51u32)
+    p2.title = "ClientDecorations"
+    p2.geo = Rect { x: 320i32, y: 40i32, w: 300i32, h: 200i32 }
+    p2.border_width = 0i32
+    let _ = manage_client(mut s, p2, 0u64)
+    let c2 = s.model.monitors[0].clients[1].clone()
+    assert c2.win == 51u32
+    assert c2.border_width == 0i32
+    assert c2.old_border_width == 0i32
+    assert c2.is_borderless
+
+    qa_apply_master_stack(mut s, [50u32, 51u32])
+    let plan = arrange_monitor(mut s.model, 1u64, GapConfig.default(), s.config.window.border_width, true)
+    let b50: i32 = -1i32
+    let b51: i32 = -1i32
+    for (w, b) in plan.borders.view_of() {
+        if w == 50u32 { b50 = b }
+        if w == 51u32 { b51 = b }
+    }
+    assert b50 == 6i32
+    assert b51 == 0i32
+    // The 6 px border is subtracted from the content, not the outer slot;
+    // the borderless client takes the full slot width.
+    let mv50 = plan.moves[0].clone()
+    let mv51 = plan.moves[1].clone()
+    assert mv50.rect == Rect { x: 0i32, y: 33i32, w: 788i32, h: 855i32 }
+    assert mv51.rect == Rect { x: 800i32, y: 33i32, w: 800i32, h: 867i32 }
+}
+
+test "overview confirm commits the selected card's tag and focus" {
+    let s = qa_state_1600()
+    assert qa_add(mut s, 60, tag_single(1))
+    assert qa_add(mut s, 61, tag_single(2))
+    // Start on tag 1, enter overview and hover the tag-2 card.
+    let _ = view_tags_state(mut s, 1u64, tag_single(1), 20u32)
+    let _ = CoreState.enter_overview(mut s)
+    let _ = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3i32, true)
+    let card2 = s.model.monitors[0].clients[1].geo
+    let _ = overview_hover_at(mut s, Rect.center_x(card2), Rect.center_y(card2))
+    assert s.model.monitors[0].selected == Option<u32>.Some(61u32)
+    // Confirming (Super+E toggle, IPC confirm, or a mouse card tap all route
+    // here) must view the card's tag, not stay on the pre-overview tag.
+    let _ = CoreState.exit_overview(mut s, .ToSelectedWindow)
+    assert s.mode == .Default
+    assert Monitor.selected_tags(s.model.monitors[0].clone()) == tag_single(2)
+    assert s.model.monitors[0].selected == Option<u32>.Some(61u32)
+    assert CoreState.selected_window(s) == Option<u32>.Some(61u32)
+}
+
+test "z-order sync raises floating above tiled and leads with the focused maximized tile" {
+    let s = qa_state_1600()
+    assert qa_add(mut s, 70, tag_single(1))
+    assert qa_add(mut s, 71, tag_single(1))
+    assert qa_add(mut s, 72, tag_single(1))
+    s.model.monitors[0].clients[2].mode.placement = .Floating
+    s.model.monitors[0].bar_win = 99u32
+    // Tiled presentation: floating 72 must be raised after both tiled
+    // windows, and the bar last so it stays clickable.
+    let fx = z_order_sync_effects(s.model.clone())
+    let order: Vec<u32> = []
+    for e in fx.view_of() {
+        match e.clone() {
+            .RaiseWin(w) => order.push(w),
+            _ => {}
+        }
+    }
+    let p70: i64 = -1i64
+    let p71: i64 = -1i64
+    let p72: i64 = -1i64
+    let i: i64 = 0
+    for w in order.view_of() {
+        if w.clone() == 70u32 { p70 = i }
+        if w.clone() == 71u32 { p71 = i }
+        if w.clone() == 72u32 { p72 = i }
+        i += 1i64
+    }
+    assert p72 > p70 && p72 > p71
+    assert order[order.len() - 1u64] == 99u32
+    // Maximized lens: the focused tiled session leads the tiled layer.
+    let sel = Monitor.selected_tags(s.model.monitors[0].clone())
+    let pt = PerTagState.new()
+    pt.presentation = .Maximized
+    s.model.monitors[0].per_tag.insert(sel, move pt)
+    s.model.monitors[0].selected = Option<u32>.Some(71u32)
+    let fx2 = z_order_sync_effects(s.model.clone())
+    let order2: Vec<u32> = []
+    for e in fx2.view_of() {
+        match e.clone() {
+            .RaiseWin(w) => order2.push(w),
+            _ => {}
+        }
+    }
+    let q70: i64 = -1i64
+    let q71: i64 = -1i64
+    let q72: i64 = -1i64
+    let j: i64 = 0
+    for w in order2.view_of() {
+        if w.clone() == 70u32 { q70 = j }
+        if w.clone() == 71u32 { q71 = j }
+        if w.clone() == 72u32 { q72 = j }
+        j += 1i64
+    }
+    assert q71 > q70
+    assert q72 > q71
+    assert order2[order2.len() - 1u64] == 99u32
+}
+
+test "overview exit restores floating window geometry instead of leaving card position" {
+    let s = qa_state_1600()
+    assert qa_add(mut s, 80, tag_single(1))
+    assert qa_add(mut s, 81, tag_single(1))
+    let orig = Rect { x: 300i32, y: 200i32, w: 400i32, h: 300i32 }
+    s.model.monitors[0].clients[0].mode.placement = .Floating
+    s.model.monitors[0].clients[0].geo = orig
+    let _ = CoreState.enter_overview(mut s)
+    let _ = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3i32, true)
+    // Overview moved the floating card away from its original geometry.
+    let card_geo = s.model.monitors[0].clients[0].geo
+    assert card_geo.x != orig.x || card_geo.y != orig.y
+    let fx = CoreState.exit_overview(mut s, .ToSelectedWindow)
+    let c = s.model.monitors[0].clients[0].clone()
+    assert c.geo == orig
+    // The restored floating geometry must also be configured on the backend
+    // (tiled arrange will not reposition an ordinary floating window).
+    let saw_configure = false
+    for e in fx.view_of() {
+        match e.clone() {
+            .Configure { win, rect } => if win == 80u32 && rect == orig { saw_configure = true },
+            _ => {}
+        }
+    }
+    assert saw_configure
+}

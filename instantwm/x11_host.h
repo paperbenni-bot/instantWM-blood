@@ -234,6 +234,7 @@ typedef struct WmHost {
     uint32_t root;
     uint8_t randr_event_base;
     uint8_t xinput_event_base;
+    uint8_t xinput_opcode;
 
     /* Xlib connection: Xft drawing only. */
     Display *dpy;
@@ -383,6 +384,7 @@ int32_t wm_grab_server(void);
 int32_t wm_ungrab_server(void);
 uint32_t wm_xi_query_version(uint64_t handle);
 int32_t wm_xi_select_raw_motion(uint64_t handle, uint32_t root);
+int32_t wm_xi_select_window_motion(uint64_t win);
 
 /* --- x11_draw.c: Xft fonts, text measurement, drawing surface, rect/text/image drawing, graphics release --- */
 void release_draw(void);

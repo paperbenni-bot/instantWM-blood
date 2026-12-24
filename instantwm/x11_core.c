@@ -111,7 +111,10 @@ uint64_t wm_open(const uint8_t *display, size_t display_len) {
         xcb_get_extension_data(g_host.conn, &xcb_randr_id);
     if (ext != NULL && ext->present) g_host.randr_event_base = ext->first_event;
     ext = xcb_get_extension_data(g_host.conn, &xcb_input_id);
-    if (ext != NULL && ext->present) g_host.xinput_event_base = ext->first_event;
+    if (ext != NULL && ext->present) {
+        g_host.xinput_event_base = ext->first_event;
+        g_host.xinput_opcode = ext->major_opcode;
+    }
 
     /* Drawing connection. Failure is not fatal: the WM core is pure xcb. */
     g_host.dpy = XOpenDisplay(name);
@@ -456,8 +459,22 @@ int32_t wm_poll_event(uint64_t handle, WmEvent *ev) {
                 break;
         }
         if (!known) {
+            /* XGE events (XInput2) arrive as XCB_GE_GENERIC with the extension
+             * opcode and real event type in the generic header. libxcb does
+             * not expand unregistered extension events into their dedicated
+             * structs, so the old first_event+opcode check never matched. */
+            if (type == XCB_GE_GENERIC) {
+                xcb_ge_generic_event_t *ge = (xcb_ge_generic_event_t *)raw;
+                if (g_host.xinput_opcode != 0 &&
+                    ge->extension == g_host.xinput_opcode &&
+                    (ge->event_type == XCB_INPUT_RAW_MOTION ||
+                     ge->event_type == XCB_INPUT_MOTION)) {
+                    ev->kind = WM_EVENT_XI_RAW_MOTION;
+                    known = 1;
+                }
+            }
             /* RandR and XInput events live above the core range. */
-            if (g_host.randr_event_base != 0 &&
+            if (!known && g_host.randr_event_base != 0 &&
                 type == g_host.randr_event_base + XCB_RANDR_SCREEN_CHANGE_NOTIFY) {
                 xcb_randr_screen_change_notify_event_t *e =
                     (xcb_randr_screen_change_notify_event_t *)raw;
@@ -497,12 +514,6 @@ int32_t wm_poll_event(uint64_t handle, WmEvent *ev) {
                     default:
                         break;
                 }
-                known = 1;
-            } else if (g_host.xinput_event_base != 0 &&
-                       type == g_host.xinput_event_base + XCB_INPUT_RAW_MOTION) {
-                xcb_input_raw_motion_event_t *e = (xcb_input_raw_motion_event_t *)raw;
-                ev->kind = WM_EVENT_XI_RAW_MOTION;
-                ev->data[0] = e->time;
                 known = 1;
             }
         }

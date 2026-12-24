@@ -279,6 +279,20 @@ uint32_t wm_xi_query_version(uint64_t handle) {
     return v;
 }
 
+/* Select XI2 pointer motion events on one client window. 1 on success. */
+int32_t wm_xi_select_window_motion(uint64_t win) {
+    if (!host_ready() || g_host.xinput_event_base == 0) return 0;
+    struct {
+        xcb_input_event_mask_t mask;
+        uint32_t bits;
+    } selection;
+    selection.mask.deviceid = XCB_INPUT_DEVICE_ALL_MASTER;
+    selection.mask.mask_len = 1;
+    selection.bits = XCB_INPUT_XI_EVENT_MASK_MOTION;
+    return check_void(xcb_input_xi_select_events_checked(
+        g_host.conn, (xcb_window_t)win, 1, &selection.mask));
+}
+
 /* Subscribe to XI2 raw motion on `root` (0 = the default root). 1 on success. */
 int32_t wm_xi_select_raw_motion(uint64_t handle, uint32_t root) {
     (void)handle;

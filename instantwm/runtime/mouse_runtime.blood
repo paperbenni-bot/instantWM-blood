@@ -252,17 +252,22 @@ pub fn client_border_ring_contains(c: Client, p: Point) -> bool {
 /// The 30 px outward band outside the outer rect. Strictly outside the outer
 /// rect: pixels inside the outer rect are either content (excluded) or the
 /// visible ring (handled by client_border_ring_contains).
+///
+/// Borderless floating clients (CSD/GTK windows whose motif hints remove the
+/// WM frame) still get this outward resize band; only fullscreen windows are
+/// excluded. Requiring a visible border here made every CSD window impossible
+/// to resize with the mouse.
 pub fn client_outward_band_contains(c: Client, p: Point, zone: i32) -> bool {
-    if !client_has_visible_border(c) { return false }
+    if ClientMode.is_true_fullscreen(c.mode) { return false }
     if Rect.contains_point(client_outer_rect(c), p) { return false }
     contains_resize_border_point(client_outer_rect(c), p, zone)
 }
 
 /// Whether `p` is a resize-border hit for a floating-resizable client: every
 /// pixel of the visible border ring plus the 30 px outward band, never a
-/// content pixel. Border width 0 / fullscreen have no border hit.
+/// content pixel. Border width 0 keeps the outward band; fullscreen has none.
 pub fn client_resize_border_hit(c: Client, p: Point, zone: i32) -> bool {
-    if !client_has_visible_border(c) { return false }
+    if ClientMode.is_true_fullscreen(c.mode) { return false }
     client_border_ring_contains(c, p) || client_outward_band_contains(c, p, zone)
 }
 
@@ -821,18 +826,23 @@ pub fn set_hover_offer(mut rt: Runtime, offer: HoverOffer) -> bool {
     changed
 }
 
-/// Clear the runtime offer and remembered interior.
-pub fn clear_hover_offer(mut rt: Runtime) {
+/// Clear the runtime offer and remembered interior. Also releases the
+/// hover-offer pointer grab when no active drag owns it.
+pub fn clear_hover_offer(mut rt: Runtime) needs { Backend } {
+    let was_active = HoverOffer.is_active(rt.hover_offer)
     let (state, _) = HoverState.clear(
         HoverState { offer: rt.hover_offer, origin: rt.resize_hover_origin },
     )
     rt.hover_offer = state.offer
     rt.resize_hover_origin = state.origin
+    if was_active && !pointer_gesture_active(rt) {
+        Backend.ungrab_drag_pointer()
+    }
 }
 
 /// Clear the offer/origin when they name a window that is going away (Rust
 /// client lifecycle's hover invalidation).
-pub fn hover_forget_window(mut rt: Runtime, win: u32) {
+pub fn hover_forget_window(mut rt: Runtime, win: u32) needs { Backend } {
     let named = rt.resize_hover_origin == Option<u32>.Some(win)
     match HoverOffer.target(rt.hover_offer) {
         .Some((w, _)) => if w == win { named = true },
@@ -847,6 +857,7 @@ pub fn update_hover_offer(mut rt: Runtime, x: i32, y: i32, trigger: HoverTrigger
     let captured = pointer_gesture_active(rt)
     let p = Point { x, y }
     let hovered = client_at_root(rt.state, p)
+    let before = rt.hover_offer
     let update = hover_offer_update(
         rt.state,
         HoverState { offer: rt.hover_offer, origin: rt.resize_hover_origin },
@@ -854,7 +865,22 @@ pub fn update_hover_offer(mut rt: Runtime, x: i32, y: i32, trigger: HoverTrigger
     )
     rt.hover_offer = update.state.offer
     rt.resize_hover_origin = update.state.origin
-    if !captured { set_pointer_cursor(mut rt, HoverOffer.projected_cursor(rt.hover_offer)) }
+    if !captured {
+        let old_cursor = HoverOffer.projected_cursor(before)
+        let new_cursor = HoverOffer.projected_cursor(rt.hover_offer)
+        set_pointer_cursor(mut rt, new_cursor)
+        // Rust owns the pointer while a hover offer is active so the resize
+        // cursor stays visible over other clients and the commit press routes
+        // to the WM. Release as soon as the offer clears (unless a drag took
+        // the grab over).
+        if HoverOffer.is_active(rt.hover_offer) {
+            if !HoverOffer.is_active(before) || old_cursor != new_cursor {
+                Backend.grab_drag_pointer(new_cursor)
+            }
+        } else if HoverOffer.is_active(before) {
+            Backend.ungrab_drag_pointer()
+        }
+    }
     update.target
 }
 
@@ -2144,7 +2170,7 @@ pub fn move_drag_finish_hover(mut rt: Runtime, p: Point) {
 
 /// Arm a title press. A press while another gesture owns the pointer is
 /// ignored, exactly like Rust's `arm_title_drag` failing on an active capture.
-pub fn title_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32) -> Vec<Effect> {
+pub fn title_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32) -> Vec<Effect> needs { Backend } {
     if pointer_gesture_active(rt) { return [] }
     // A capture owns the pointer: the passive hover offer is invalidated
     // atomically with the start (Rust begin()).

@@ -57,6 +57,10 @@ pub struct CoreState {
     pub config_errors: Vec<str>,
     /// Index of the active XKB keyboard layout.
     pub kbd_active: u64,
+    /// Client geometries saved when overview opened so floating/transient
+    /// windows return to their pre-overview positions on exit (Rust
+    /// OverviewState.restore_geometry).
+    pub overview_restore: Vec<(u32, Rect)>,
 }
 
 pub fn CoreState.new(move model: Model, move cfg: EffectiveConfig) -> CoreState {
@@ -75,6 +79,7 @@ pub fn CoreState.new(move model: Model, move cfg: EffectiveConfig) -> CoreState 
         status_click_events: false,
         config_errors: [],
         kbd_active: 0,
+        overview_restore: [],
     }
 }
 
@@ -144,6 +149,9 @@ pub fn CoreState.enter_overview(mut s: CoreState) -> Vec<Effect> {
     let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
     if mon.overview.is_some() { return [] }
     mon.overview = .Some(OverviewState { saved_tags: Monitor.selected_tags(mon), saved_selected: mon.selected })
+    let saved: Vec<(u32, Rect)> = []
+    for c in mon.clients.view_of() { saved.push((c.win, c.geo)) }
+    s.overview_restore = move saved
     s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
     s.mode = .Overview
     []
@@ -162,13 +170,59 @@ pub fn CoreState.exit_overview(mut s: CoreState, how: OverviewExit) -> Vec<Effec
         .RestorePrevious => Option<u32>.None,
         .ToSelectedWindow => mon.selected,
     }
+    // Confirming the selected overview card must also switch the view to the
+    // tag(s) that card lives on (Rust exit_overview(ToSelectedWindow) commits
+    // the overview's active window tags, not just focus).
+    let target_mask = match how {
+        .RestorePrevious => Monitor.selected_tags(mon.clone()),
+        .ToSelectedWindow => match mon.selected {
+            .Some(win) => match CoreState.client(s.clone(), win) {
+                .Some(c) => {
+                    let tags = tag_without_scratchpad(c.tags)
+                    if tags != 0 { tag_raw(tags) } else { Monitor.selected_tags(mon.clone()) }
+                },
+                .None => Monitor.selected_tags(mon.clone()),
+            },
+            .None => Monitor.selected_tags(mon.clone()),
+        },
+    }
     mon.overview = .None
     match how {
         .RestorePrevious => {
             mon.set_selected_tags_with_history(ov.saved_tags)
         }
-        .ToSelectedWindow => {}
+        .ToSelectedWindow => {
+            if target_mask != Monitor.selected_tags(mon.clone()) {
+                mon.set_selected_tags_with_history(target_mask)
+            }
+        }
     }
+    // Restore pre-overview client geometry: arrange programs the overview
+    // card origins into client.geo, and unlike tiled windows a floating
+    // window is not repositioned by the next tiled arrange, so without this
+    // it would stay parked at its card corner/size after leaving overview.
+    let geometry_fx: Vec<Effect> = []
+    let restore = s.overview_restore.clone()
+    for item in restore.view_of() {
+        let win = item.0
+        let rect = item.1
+        match Monitor.client_index(mon.clone(), win) {
+            .Some(ci) => match mon.clients.get_cloned(ci) {
+                .Some(c) => {
+                    let cc = c
+                    Client.update_geometry(mut cc, rect)
+                    let is_floating = ClientMode.is_normal_floating(cc.mode)
+                    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
+                    if is_floating {
+                        geometry_fx.push(.Configure { win, rect })
+                    }
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    s.overview_restore = []
     s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
     s.mode = .Default
     // Rust exit_overview focuses after restoring the projected view: None
@@ -180,7 +234,10 @@ pub fn CoreState.exit_overview(mut s: CoreState, how: OverviewExit) -> Vec<Effec
     } else {
         mon_id
     };
-    focus_resolve_commit(mut s, focus_mon, requested)
+    let focus_fx = focus_resolve_commit(mut s, focus_mon, requested)
+    let out = geometry_fx
+    for e in focus_fx.view_of() { out.push(e.clone()) }
+    out
 }
 
 // ---------------------------------------------------------------------------

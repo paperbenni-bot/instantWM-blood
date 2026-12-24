@@ -32,6 +32,9 @@ pub struct Runtime {
     pub tiled_resize: Option<TiledTreeResize>,
     /// Freehand draw gesture (`draw_window`).
     pub slop: Option<SlopGesture>,
+    /// Overview card pressed with the left button, awaiting release to
+    /// confirm the card and leave overview (Rust OverviewCardDrag tap).
+    pub overview_press: Option<u32>,
     /// Passive hover offer (border/gap move-resize hitbox), authoritative for
     /// the cursor and a plain press.
     pub hover_offer: HoverOffer,
@@ -139,6 +142,7 @@ pub fn Runtime.new_with_dbus(
         tiled_move: Option<TiledMoveDrag>.None,
         tiled_resize: Option<TiledTreeResize>.None,
         slop: Option<SlopGesture>.None,
+        overview_press: Option<u32>.None,
         hover_offer: HoverOffer.None,
         resize_hover_origin: Option<u32>.None,
         overlay: OverlayState.new(),
@@ -884,13 +888,18 @@ pub fn wm_menu_open(mut rt: Runtime, kind: WmMenuKind) -> Vec<Effect>
 
 /// Replace helper-menu spawns in an effect list with the external instantMENU
 /// chooser; unrelated spawns stay normal effects.
-fn intercept_menu_spawns(mut rt: Runtime, fx: Vec<Effect>) -> Vec<Effect>
+pub fn intercept_menu_spawns(mut rt: Runtime, fx: Vec<Effect>) -> Vec<Effect>
     needs { std.sys.Process, std.sys.Stdio } {
     let out: Vec<Effect> = []
     for e in fx.view_of() {
         match e.clone() {
             .Spawn { argv } => match wm_menu_kind_for_argv(argv.clone()) {
-                .Some(kind) => { let _ = wm_menu_open(mut rt, kind) },
+                .Some(kind) => {
+                    // wm_menu_open may itself return effects (currently none);
+                    // keep them instead of assuming it has no presentation
+                    // side effects.
+                    for inner in wm_menu_open(mut rt, kind).view_of() { out.push(inner.clone()) }
+                },
                 .None => out.push(e.clone()),
             },
             other => out.push(other.clone()),
@@ -1043,7 +1052,28 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
                 apply_bar_press(mut rt, win, button, x, y, cleaned)
             }
         }
-        .Client(win) => client_press(mut rt, win, button, x, y, cleaned),
+        .Client(win) => {
+            if rt.state.mode == .Overview {
+                // Overview cards capture the pointer like Rust
+                // OverviewCardDrag: a left press arms the card and a release
+                // confirms it; other buttons are consumed without poking the
+                // client beneath the projected card.
+                if button == 1u8
+                    && overview_card_order(rt.state.model.clone(), rt.state.model.selected_mon).contains(win) {
+                    rt.overview_press = Option<u32>.Some(win)
+                    // Own the pointer so the press is not replayed to the
+                    // client under the card and the release comes back here
+                    // to confirm the card.
+                    Backend.grab_drag_pointer(CURSOR_LEFT_PTR)
+                    return []
+                }
+                if button == 1u8 && cleaned == 0u16 {
+                    return CoreState.exit_overview(mut rt.state, .RestorePrevious)
+                }
+                return []
+            }
+            client_press(mut rt, win, button, x, y, cleaned)
+        }
         .Root => {
             // Grabbed button events are reported on the root window even when
             // the pointer is over a bar or a client, so resolve those first.
@@ -1060,8 +1090,28 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
             match bar_position_at_root(rt.state, x, y) {
                 .Some(hit) => apply_bar_position(mut rt, hit.0, hit.2, button, x, y, cleaned),
                 .None => match client_at_root(rt.state, Point { x, y }) {
-                    .Some(win) => client_press(mut rt, win, button, x, y, cleaned),
+                    .Some(win) => {
+                        if rt.state.mode == .Overview {
+                            if button == 1u8
+                                && overview_card_order(rt.state.model.clone(), rt.state.model.selected_mon).contains(win) {
+                                rt.overview_press = Option<u32>.Some(win)
+                                Backend.grab_drag_pointer(CURSOR_LEFT_PTR)
+                                return []
+                            }
+                            if button == 1u8 && cleaned == 0u16 {
+                                return CoreState.exit_overview(mut rt.state, .RestorePrevious)
+                            }
+                            return []
+                        }
+                        client_press(mut rt, win, button, x, y, cleaned)
+                    }
                     .None => {
+                        if rt.state.mode == .Overview {
+                            if button == 1u8 && cleaned == 0u16 {
+                                return CoreState.exit_overview(mut rt.state, .RestorePrevious)
+                            }
+                            return []
+                        }
                         // A plain press on empty desktop still commits (or
                         // invalidates) a hover offer before bindings run.
                         if cleaned == 0u16 {
@@ -1217,6 +1267,37 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
 fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32) -> Vec<Effect>
     needs { Backend, std.sys.Process, std.sys.Stdio } {
     let _ = target
+    match rt.overview_press {
+        .Some(win) if button == 1u8 => {
+            rt.overview_press = Option<u32>.None
+            let _ = Backend.ungrab_drag_pointer()
+            if rt.state.mode != .Overview { return [] }
+            // Confirm the pressed card: make it overview's selected window,
+            // commit its tag view, leave overview and focus it.
+            let sel_mon = rt.state.model.selected_mon
+            match Model.monitor_index(rt.state.model.clone(), sel_mon) {
+                .Some(mi) => match rt.state.model.monitors.get_cloned(mi) {
+                    .Some(mon) => {
+                        if mon.overview.is_some() {
+                            let mon2 = mon
+                            mon2.selected = Option<u32>.Some(win)
+                            rt.state.model.monitors = monitors_replace_at(
+                                std.mem.take(mut rt.state.model.monitors), mi, mon2,
+                            )
+                        }
+                    },
+                    .None => {}
+                },
+                .None => {}
+            }
+            let fx = overview_confirm(mut rt.state)
+            rt.dirty_layout = true
+            rt.dirty_bar = true
+            return fx
+        }
+        .Some(_) if button == 1u8 => { rt.overview_press = Option<u32>.None },
+        _ => {}
+    }
     match finish_float_drag(mut rt, button, x, y) {
         .Some(fx) => return fx,
         .None => {}
@@ -1634,12 +1715,20 @@ fn net_wm_state(mut rt: Runtime, win: u32, action: u32, first: u32, second: u32)
                 if on != current {
                     c.mode = ClientMode.app_fullscreen_request(c.mode, on)
                     mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+                    let mon_id = mon.id
                     rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
                     fx.push(.SetFullscreenAtom { win, on })
                     // Geometry, border strip and bar suppression follow the
                     // mode change in the same event (Rust set_fullscreen
                     // arranges).
                     Runtime.dirty_layout_mark(mut rt)
+                    // Fullscreen is the top z-order layer: raise everything in
+                    // the projected stacking order (Rust sync_z_order) so the
+                    // fullscreen client covers older tiled/floating windows on
+                    // entry and the layer order is restored on exit.
+                    for w in z_order_projection(rt.state.model.clone(), mon_id).view_of() {
+                        fx.push(.RaiseWin(w.clone()))
+                    }
                 }
             }
             .None => {}
@@ -1992,7 +2081,12 @@ pub fn run(mut rt: Runtime) needs {
         }
         let ipc_fx = std.mem.take(mut rt.ipc_server.pending_effects)
         if !ipc_fx.is_empty() {
-            apply_effects(ipc_fx)
+            // IPC actions such as `layout_menu` reach the action table through
+            // the same helper-binary spawns as key/bar dispatch; route them to
+            // the built-in instantMENU chooser instead of spawning a missing
+            // helper.
+            let filtered = intercept_menu_spawns(mut rt, ipc_fx)
+            apply_effects(filtered)
             rt.dirty_bar = true
         }
         // A view of rt cannot stay live across mutation: take the override out.

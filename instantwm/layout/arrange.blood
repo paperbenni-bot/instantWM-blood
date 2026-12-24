@@ -46,16 +46,13 @@ pub fn effective_border(
             && ClientMode.is_normal_tiling(c.mode)
             && ((tiled_count == 1 && presentation == .Tiled) || presentation == .Maximized))
     if strip { return 0 }
-    let w = Client.decoration_border_width(c, default_border)
-    if w == 0 && c.is_borderless { return 0 }
-    if c.old_border_width != 0 && !c.is_borderless && !c.client_side_decorations {
-        // decoration preference writes old_border_width; honor it unless the
-        // configured default differs due to borderless/CSD handled above
-        let _ = w
-        c.old_border_width
-    } else {
-        w
-    }
+    let _ = default_border
+    // old_border_width is the client's decoration preference: initialized from
+    // window.border_width_px at manage time and updated by rules (borderless)
+    // and the set_border action (including 0). Mirror the Rust layout border
+    // rule and read it directly instead of re-deriving from the live default,
+    // which made a zero preference impossible to persist.
+    if c.is_borderless { 0 } else { c.old_border_width }
 }
 
 /// Minimum slot size for a leaf: hint minimum + borders (+ inner gap),
@@ -235,10 +232,14 @@ pub fn arrange_monitor(
                     w: if gapped.w - 2 * b < 1 { 1 } else { gapped.w - 2 * b },
                     h: if gapped.h - 2 * b < 1 { 1 } else { gapped.h - 2 * b },
                 }
-                let size = hinted_size(apply_hints, c.clone(), Size { w: content.w, h: content.h })
+                // Tiled clients fill their slot exactly. ICCCM increment/max
+                // hints only shrink floating geometry; honoring them here
+                // would leave visible gaps inside the tile (for example xterm's
+                // cell increments or GTK max-size hints).
+                let _ = apply_hints
                 plan.moves.push(LayoutOutput {
                     win: win,
-                    rect: Rect { x: content.x, y: content.y, w: size.w, h: size.h },
+                    rect: content,
                 })
             }
         }
@@ -470,7 +471,40 @@ pub fn z_order_projection(m: Model, mon_id: u64) -> Vec<u32> {
             }
             members = move sorted
         }
+        // The focused client leads its own top presentation layer: in a
+        // Maximized lens the focused tiled window must sit above the other
+        // tiled windows, and a focused fullscreen window above its peers.
+        let promote_focus = (layer == 0 && pt.presentation == .Maximized)
+            || layer == 3
+        if promote_focus {
+            match mon.selected {
+                .Some(sw) => {
+                    if members.contains(sw) {
+                        let rest: Vec<u32> = []
+                        for w in members.view_of() { if w != sw { rest.push(w.clone()) } }
+                        rest.push(sw)
+                        members = move rest
+                    }
+                },
+                .None => {}
+            }
+        }
         for w in members.view_of() { out.push(w) }
+    }
+    out
+}
+
+/// Full stacking-order sync: one RaiseWin per visible client in projected
+/// bottom-to-top layer order, then each monitor's bar windows so the bar stays
+/// clickable above clients. Used after layouts and focus changes (Rust
+/// `sync_z_order`), without mutating persistent client z-order.
+pub fn z_order_sync_effects(m: Model) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    for mon in m.monitors.view_of() {
+        for w in z_order_projection(m.clone(), mon.id).view_of() { out.push(.RaiseWin(w.clone())) }
+        if mon.bar_win != 0u32 { out.push(.RaiseWin(mon.bar_win)) }
+        if mon.bottom_bar_win != 0u32 { out.push(.RaiseWin(mon.bottom_bar_win)) }
+        if mon.bottom_indicator_win != 0u32 { out.push(.RaiseWin(mon.bottom_indicator_win)) }
     }
     out
 }
