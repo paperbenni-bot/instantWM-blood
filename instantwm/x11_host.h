@@ -416,6 +416,9 @@ uint32_t wm_test_mode_refresh_milli(uint32_t dot_clock, uint16_t htotal, uint16_
 
 /* --- x11_tray.c: XEmbed tray window/selection helpers and message slice forms --- */
 uint64_t wm_create_tray_window(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t background);
+int32_t wm_tray_configure(int32_t show, int32_t spacing);
+int32_t wm_tray_set_bar(uint32_t win);
+int32_t wm_tray_width(void);
 int32_t wm_reparent_window(uint64_t win, uint64_t parent, int32_t x, int32_t y);
 uint32_t wm_query_tree_of(uint64_t win, uint32_t *out, size_t out_len);
 uint64_t wm_get_selection_owner(uint64_t atom);

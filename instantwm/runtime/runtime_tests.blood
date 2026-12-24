@@ -1067,6 +1067,84 @@ test "runtime carries the backend name into the ipc server" {
     }
 }
 
+layer RuntimeFixtureTrayHost: TrayHost {
+    fn configure(show: bool, spacing: i32) { let _ = (show, spacing) }
+    fn set_bar(win: u32) { let _ = win }
+    fn external_width() -> i32 { 48i32 }
+}
+
+test "tray host sync observes xembed width and systray.show" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost, RuntimeFixtureTrayHost } {
+        let s = runtime_fixture_state()
+        let rt = Runtime.new_with_dbus(
+            move s, StatusSource.new(), IpcServer.empty(), DbusRuntime.empty(), "x11",
+        )
+        rt.dirty_bar = false
+        tray_host_sync(mut rt)
+        assert rt.tray_host_configured
+        assert rt.xembed_tray_width == 48i32
+        assert rt.dirty_bar
+        // A stable width does not keep dirtying the bar.
+        rt.dirty_bar = false
+        tray_host_sync(mut rt)
+        assert !rt.dirty_bar
+        // Hiding the systray drops the reservation and dirties the bar.
+        rt.state.config.systray.show = false
+        tray_host_sync(mut rt)
+        assert rt.xembed_tray_width == 0i32
+        assert rt.dirty_bar
+        Runtime.close(move rt)
+    }
+}
+
+test "systray.show gates TrayRequest recording and tray bar slots" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = runtime_fixture_bar_state()
+        let rt = Runtime.new_with_dbus(
+            move s, StatusSource.new(), IpcServer.empty(), DbusRuntime.empty(), "x11",
+        )
+        rt.tray_items = [runtime_fixture_tray_item("org.kde.a")]
+        rt.state.config.systray.show = false
+        let _ = handle_client_message(mut rt, 99u32, .TrayRequest { win: 77u32 })
+        assert rt.xembed_tray_requests.is_empty()
+        assert !rt.dirty_bar
+        // A tray click while hidden does not resolve a tray cell.
+        let mon = bar_monitor_or_default(rt.state.clone())
+        let slots = tray_slots_for(rt.tray_items.clone(), 800i32, 30i32)
+        assert slots.len() == 1u64
+        let hidden_inputs = bar_inputs_for_monitor_tray_xembed(
+            rt.state.clone(), mon.clone(), rt.tray_items.clone(), 24i32,
+        )
+        assert hidden_inputs.systray_slots.is_empty()
+        let _ = handle_button_press(
+            mut rt, ButtonTarget.Bar(10u32), 1u8, slots[0].start + 1i32, 5i32, 0u16,
+        )
+        assert rt.pending_tray.is_empty()
+
+        // Enabling systray allows XEmbed dock recording and tray clicks.
+        rt.state.config.systray.show = true
+        let _ = handle_client_message(mut rt, 99u32, .TrayRequest { win: 77u32 })
+        assert rt.xembed_tray_requests == [77u32]
+        assert rt.dirty_bar
+        let visible_inputs = bar_inputs_for_monitor_tray_xembed(
+            rt.state.clone(), mon, rt.tray_items.clone(), 24i32,
+        )
+        assert visible_inputs.external_right_width > 24i32
+        assert visible_inputs.systray_slots.len() == 1u64
+        rt.xembed_tray_width = 24i32
+        let click_x = visible_inputs.systray_slots[0].start + 1i32
+        let _ = handle_button_press(
+            mut rt, ButtonTarget.Bar(10u32), 2u8, click_x, 5i32, 0u16,
+        )
+        assert rt.pending_tray.len() == 1u64
+        match rt.pending_tray[0] {
+            .Secondary(idx, _, _) => assert idx == 0u64,
+            _ => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
 test "a tray click records a pending activation" {
     provide { FakeBackendLive, std.sys.Host, DbusHost } {
         let s = runtime_fixture_bar_state()

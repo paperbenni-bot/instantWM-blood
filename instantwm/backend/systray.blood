@@ -344,6 +344,41 @@ pub fn tray_window_rect(bar: Rect, layout_width: i32) -> Rect {
     Rect { x: bar.x + bar.w - w, y: bar.y, w, h: bar.h }
 }
 
+/// Width the bar must reserve for XEmbed icons (Rust `get_systray_width`):
+/// zero when systray is disabled or there are no mapped icons.
+pub fn tray_reserved_width(show: bool, tray: XEmbedTray, bar_h: i32, padding: i32) -> i32 {
+    if !show { return 0i32 }
+    XEmbedTray.width(tray, bar_h, padding)
+}
+
+// ---------------------------------------------------------------------------
+// Host service: backend-specific systray show/spacing gate and width query
+// ---------------------------------------------------------------------------
+
+/// Backend hook for systray visibility/padding and XEmbed width reservation.
+/// Wayland/DRM render SNI into their own bars and keep the no-op defaults.
+pub service TrayHost {
+    fn configure(show: bool, spacing: i32)
+    fn set_bar(win: u32)
+    fn external_width() -> i32
+}
+
+pub layer NoTrayHost: TrayHost {
+    fn configure(show: bool, spacing: i32) {
+        let _ = (show, spacing)
+    }
+    fn set_bar(win: u32) { let _ = win }
+    fn external_width() -> i32 { 0i32 }
+}
+
+pub layer X11TrayHost: TrayHost needs { XcbHost } {
+    fn configure(show: bool, spacing: i32) {
+        let _ = XcbHost.tray_configure(if show { 1i32 } else { 0i32 }, spacing)
+    }
+    fn set_bar(win: u32) { let _ = XcbHost.tray_set_bar(win) }
+    fn external_width() -> i32 { XcbHost.tray_width() }
+}
+
 // ---------------------------------------------------------------------------
 // X11 protocol side (native only)
 // ---------------------------------------------------------------------------
@@ -613,6 +648,14 @@ pub struct XEmbedTrayCState {
     pub icons: [XEmbedTrayIconC; 32],
 }
 
+/// Current reserved width of the live XEmbed tray (called by x11_tray.c).
+@c_fn("wm_tray_c_width")
+pub fn tray_c_width(st: XEmbedTrayCState) -> i32 {
+    let bh = if st.bar_h < 1i32 { 24i32 } else { st.bar_h }
+    let tray = tray_from_c_state(st)
+    XEmbedTray.width(tray, bh, st.padding)
+}
+
 /// Decode the flat C tray mirror into the Blood tray model.
 fn tray_from_c_state(st: XEmbedTrayCState) -> XEmbedTray {
     let tray = XEmbedTray.empty(st.tray_win)
@@ -705,8 +748,9 @@ pub fn tray_c_bar(
     mut st: XEmbedTrayCState, win: u32, x: i32, y: i32, w: i32, h: i32, visible: i32,
 ) -> i32 needs { XcbHost } {
     if win == 0u32 { return 0i32 }
-    if st.bar_win == 0u32 { st.bar_win = win }
-    if st.bar_win != win { return 0i32 }
+    // The host selects the tray monitor's bar (selected/pinned monitor), so
+    // the tracked bar may switch between monitors.
+    if st.bar_win != win { st.bar_win = win }
     st.bar_x = x
     st.bar_y = y
     if w > 0i32 { st.bar_w = w }

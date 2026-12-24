@@ -144,6 +144,12 @@ fn run_x11(handle: u64) -> u8 needs { XcbHost, std.sys.Host, DbusHost } {
     let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
     if XcbHost.screen(handle, mut scr) != 1 { return 1 }
 
+    let cfg = load_effective_config()
+    // Apply the systray visibility gate before the root subscription lets the
+    // X11 tray interposer start the XEmbed manager (systray.show=false must
+    // never create the manager or dock icons).
+    let _ = XcbHost.tray_configure(if cfg.systray.show { 1i32 } else { 0i32 }, cfg.systray.spacing)
+
     // Become the window manager and start raw pointer tracking.
     if !x11_configure_root(handle, scr.root) {
         let _ = std.sys.Stdio.eprintln(
@@ -151,8 +157,6 @@ fn run_x11(handle: u64) -> u8 needs { XcbHost, std.sys.Host, DbusHost } {
         )
         return 1
     }
-
-    let cfg = load_effective_config()
 
     // Fonts for bar drawing; sizes are tenths of a pixel.
     let _ = XcbHost.fonts_load(
@@ -162,7 +166,7 @@ fn run_x11(handle: u64) -> u8 needs { XcbHost, std.sys.Host, DbusHost } {
         (cfg.fonts.icon_size * 10.0).to_i32(),
     )
 
-    provide { X11TextMetrics, X11Backend(handle), DbusHost } {
+    provide { X11TextMetrics, X11Backend(handle), X11TrayHost, DbusHost } {
         run_session(move cfg, "x11")
     }
 }
@@ -186,7 +190,7 @@ fn drm_session() -> u8 needs { WlHost, std.sys.Host, DbusHost } {
         )
         drm_apply_input_config(handle, cfg.input.clone())
         let code = provide {
-            WaylandTextMetrics(handle), WaylandDrmBackend(handle), WaylandBackendPolicy(handle), DbusHost,
+            WaylandTextMetrics(handle), WaylandDrmBackend(handle), WaylandBackendPolicy(handle), NoTrayHost, DbusHost,
         } {
             run_session(move cfg, "wayland")
         }
@@ -210,7 +214,7 @@ fn run_wayland(handle: u64) -> u8 needs { WlHost, std.sys.Host, DbusHost } {
     let sf = scroll_factor_of(cfg.input.clone())
     let _ = WlHost.set_scroll_factor(handle, (sf * 10000.0).to_i32())
     provide {
-        WaylandTextMetrics(handle), WaylandBackend(handle), WaylandBackendPolicy(handle), DbusHost,
+        WaylandTextMetrics(handle), WaylandBackend(handle), WaylandBackendPolicy(handle), NoTrayHost, DbusHost,
     } {
         run_session(move cfg, "wayland")
     }
@@ -223,11 +227,14 @@ fn run_wayland(handle: u64) -> u8 needs { WlHost, std.sys.Host, DbusHost } {
 /// Backend-neutral session setup and event loop, shared by X11 and Wayland:
 /// monitor model from the backend's outputs, passive grabs, status producer,
 /// IPC server and the runtime loop.
-fn run_session(move cfg: EffectiveConfig, backend_name: str) -> u8 needs { Backend, TextMetrics, std.sys.Host, DbusHost } {
+fn run_session(move cfg: EffectiveConfig, backend_name: str) -> u8 needs { Backend, TextMetrics, TrayHost, std.sys.Host, DbusHost } {
     // Push the effective theme's host-painted pixels to the backend before
     // any bars/windows are created (H5: borders/bar backgrounds no longer
     // stay pinned to catppuccin-mocha when another theme is configured).
     Backend.set_colors(cfg.theme.clone())
+    // Apply the systray visibility/spacing gate on the active backend before
+    // any bar or XEmbed host is created.
+    TrayHost.configure(cfg.systray.show, cfg.systray.spacing)
     // Apply the initial `[monitors]` policy (and lid/output defaults) on
     // every backend, not only when the runtime config fingerprint changes.
     let applied = Backend.apply_monitor_config(cfg.monitors.clone())

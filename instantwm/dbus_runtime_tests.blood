@@ -252,6 +252,8 @@ test "dbus runtime discovers a tray item on a private bus" {
             return
         }
         let d = DbusRuntime.for_connections(cfg, client, 0u64)
+        // An existing watcher is used as-is; the runtime must not steal it.
+        assert !d.watcher_embedded
 
         // A watcher announces one item.
         let id = "org.kde.StatusNotifierWatcher/StatusNotifierItem"
@@ -295,6 +297,365 @@ test "dbus runtime discovers a tray item on a private bus" {
         let _ = DbusHost.unregister_object(watcher, "/StatusNotifierItem")
         let _ = DbusHost.unregister_object(watcher, "/StatusNotifierWatcher")
         DbusHost.close(watcher)
+        assert DbusHost.live_messages() == 0u32
+        assert DbusHost.live_iters() == 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Embedded watcher (private bus, native only)
+// ---------------------------------------------------------------------------
+
+fn dbus_fixture_name_has_owner(conn: u64, name: str) -> bool needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str(name.clone())]
+    let values = call_method_values(
+        conn, DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "NameHasOwner", args, 2000i32, 1u64,
+    )
+    match values.get_cloned(0u64) {
+        .Some(v) => v.number() != 0i64,
+        .None => false,
+    }
+}
+
+fn dbus_fixture_unique(conn: u64) -> str needs { DbusHost } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n = DbusHost.unique_name(conn, mut buf)
+    std.text.from_utf8_lossy(buf[0..n.to_u64()])
+}
+
+/// Send a Properties.Get for a watcher property on `probe` without blocking,
+/// then pump the runtime and probe until the reply arrives. Returns the owned
+/// reply message (caller unrefs) or 0.
+fn dbus_fixture_watcher_get(mut d: DbusRuntime, probe: u64, prop: str) -> u64 needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str(WATCHER_IFACE.clone()), .Str(prop.clone())]
+    let msg = build_method_call(WATCHER_SERVICE, WATCHER_PATH, PROPERTIES_IFACE, "Get", args)
+    if msg == 0u64 { return 0u64 }
+    let pending = DbusHost.send(probe, msg)
+    if pending == 0u64 { return 0u64 }
+    let reply: u64 = 0u64
+    let rounds: u64 = 0
+    while rounds < 400u64 && reply == 0u64 {
+        let _ = dbus_poll(mut d)
+        let _ = DbusHost.dispatch(probe, 0i32)
+        reply = DbusHost.pending_pop(pending)
+        rounds += 1u64
+    }
+    DbusHost.pending_unref(pending)
+    reply
+}
+
+fn dbus_fixture_watcher_i32(mut d: DbusRuntime, probe: u64, prop: str) -> i32 needs { DbusHost } {
+    let reply = dbus_fixture_watcher_get(mut d, probe, prop)
+    if reply == 0u64 { return -1i32 }
+    if DbusHost.message_type(reply) == DBUS_MESSAGE_ERROR {
+        DbusHost.message_unref(reply)
+        return -1i32
+    }
+    let it = DbusHost.iter_new(reply)
+    let out: i32 = -1i32
+    if it != 0u64 {
+        let variant = DbusHost.iter_recurse(it)
+        if variant != 0u64 {
+            if DbusHost.iter_type(variant) == DBUS_TYPE_INT32.to_i32() {
+                out = iter_i32(variant)
+            }
+            DbusHost.iter_free(variant)
+        }
+        DbusHost.iter_free(it)
+    }
+    DbusHost.message_unref(reply)
+    out
+}
+
+fn dbus_fixture_watcher_bool(mut d: DbusRuntime, probe: u64, prop: str) -> bool needs { DbusHost } {
+    let reply = dbus_fixture_watcher_get(mut d, probe, prop)
+    if reply == 0u64 { return false }
+    if DbusHost.message_type(reply) == DBUS_MESSAGE_ERROR {
+        DbusHost.message_unref(reply)
+        return false
+    }
+    let it = DbusHost.iter_new(reply)
+    let out = false
+    if it != 0u64 {
+        let variant = DbusHost.iter_recurse(it)
+        if variant != 0u64 {
+            if DbusHost.iter_type(variant) == DBUS_TYPE_BOOLEAN.to_i32() {
+                out = iter_bool(variant)
+            }
+            DbusHost.iter_free(variant)
+        }
+        DbusHost.iter_free(it)
+    }
+    DbusHost.message_unref(reply)
+    out
+}
+
+fn dbus_fixture_watcher_items(mut d: DbusRuntime, probe: u64) -> Vec<str> needs { DbusHost } {
+    let reply = dbus_fixture_watcher_get(mut d, probe, "RegisteredStatusNotifierItems")
+    if reply == 0u64 { return [] }
+    if DbusHost.message_type(reply) == DBUS_MESSAGE_ERROR {
+        DbusHost.message_unref(reply)
+        return []
+    }
+    let it = DbusHost.iter_new(reply)
+    let out: Vec<str> = []
+    if it != 0u64 {
+        let variant = DbusHost.iter_recurse(it)
+        if variant != 0u64 {
+            let elems = DbusHost.iter_recurse(variant)
+            if elems != 0u64 {
+                out = read_string_array(elems)
+                DbusHost.iter_free(elems)
+            }
+            DbusHost.iter_free(variant)
+        }
+        DbusHost.iter_free(it)
+    }
+    DbusHost.message_unref(reply)
+    out
+}
+
+fn dbus_fixture_send_register_item(conn: u64, service_arg: str) -> u64 needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str(service_arg.clone())]
+    let msg = build_method_call(
+        WATCHER_SERVICE, WATCHER_PATH, WATCHER_IFACE, "RegisterStatusNotifierItem", args,
+    )
+    if msg == 0u64 { return 0u64 }
+    DbusHost.send(conn, msg)
+}
+
+fn dbus_fixture_send_register_host(conn: u64, host: str) -> u64 needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str(host.clone())]
+    let msg = build_method_call(
+        WATCHER_SERVICE, WATCHER_PATH, WATCHER_IFACE, "RegisterStatusNotifierHost", args,
+    )
+    if msg == 0u64 { return 0u64 }
+    DbusHost.send(conn, msg)
+}
+
+/// Serve queued item GetAll calls with the supplied property values.
+fn dbus_fixture_serve_item(
+    conn: u64, title: str, status: str, icon_name: str, theme_path: str, menu: str,
+) needs { DbusHost } {
+    let _ = DbusHost.dispatch(conn, 0i32)
+    let rounds: u64 = 0
+    while rounds < 64u64 {
+        let msg = DbusHost.next_call(conn)
+        if msg == 0u64 { break }
+        if DbusHost.message_type(msg) == DBUS_MESSAGE_METHOD_CALL {
+            let iface = message_text_field(msg, DBUS_FIELD_INTERFACE)
+            let member = message_text_field(msg, DBUS_FIELD_MEMBER)
+            if iface == PROPERTIES_IFACE && member == "GetAll" {
+                let reply = DbusHost.new_method_return(msg)
+                if reply != 0u64 {
+                    let root = DbusHost.append_new(reply)
+                    let dict = DbusHost.append_container(root, DBUS_TYPE_ARRAY, "{sv}")
+                    dbus_fixture_append_text(dict, "Id", "test-item")
+                    dbus_fixture_append_text(dict, "Title", title.clone())
+                    dbus_fixture_append_text(dict, "Status", status.clone())
+                    dbus_fixture_append_text(dict, "IconName", icon_name.clone())
+                    dbus_fixture_append_text(dict, "IconThemePath", theme_path.clone())
+                    dbus_fixture_append_text(dict, "Menu", menu.clone())
+                    dbus_fixture_append_pixmap(dict, 2i32, 2i32)
+                    let _ = DbusHost.append_close(root, dict)
+                    DbusHost.iter_free(root)
+                    let _ = DbusHost.send_no_reply(conn, reply)
+                }
+            }
+        }
+        DbusHost.message_unref(msg)
+        rounds += 1u64
+    }
+}
+
+test "dbus embedded watcher canonicalizes item ids" {
+    assert dbus_watcher_canonical_id("/StatusNotifierItem", ":1.7") == Option<str>.Some(":1.7/StatusNotifierItem")
+    assert dbus_watcher_canonical_id("org.kde.foo", ":1.7") == Option<str>.Some("org.kde.foo/StatusNotifierItem")
+    assert dbus_watcher_canonical_id("org.kde.foo/Menu", ":1.7") == Option<str>.Some("org.kde.foo/Menu")
+    assert dbus_watcher_canonical_id("/StatusNotifierItem", "") == Option<str>.None
+}
+
+test "dbus embedded watcher registers discovers and refreshes items" {
+    provide { DbusHost, std.sys.Host } {
+        let cmd = std.sys.command("dbus-daemon")
+        std.sys.arg(mut cmd, "--session")
+        std.sys.arg(mut cmd, "--print-address")
+        std.sys.arg(mut cmd, "--fork")
+        std.sys.arg(mut cmd, "--nopidfile")
+        let out = try { std.sys.Process.run(cmd)? } catch {
+            std.sys.IoError { .. } => return,
+            std.sys.Nonzero { .. } => return,
+        }
+        let address = trim_bus_address(out.stdout.clone())
+        if address.is_empty() { return }
+        let runtime_conn = DbusHost.open_at(address)
+        if runtime_conn == 0u64 { return }
+        let probe = DbusHost.open_at(address)
+        if probe == 0u64 { DbusHost.close(runtime_conn); return }
+        let daemon_pid = dbus_fixture_bus_daemon_pid(probe)
+        defer {
+            if daemon_pid > 0u64 {
+                let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+            }
+        }
+        let item_conn = DbusHost.open_at(address)
+        if item_conn == 0u64 { DbusHost.close(probe); DbusHost.close(runtime_conn); return }
+        let observer = DbusHost.open_at(address)
+        if observer == 0u64 {
+            DbusHost.close(item_conn); DbusHost.close(probe); DbusHost.close(runtime_conn); return
+        }
+        if DbusHost.register_object(item_conn, "/StatusNotifierItem", item_conn, DbusHost.method_hook()) != 1 {
+            DbusHost.close(observer); DbusHost.close(item_conn)
+            DbusHost.close(probe); DbusHost.close(runtime_conn)
+            return
+        }
+        let _ = DbusHost.add_match(observer, signal_match_rule(WATCHER_IFACE, "StatusNotifierItemRegistered"))
+        let _ = DbusHost.add_match(observer, signal_match_rule(WATCHER_IFACE, "StatusNotifierHostRegistered"))
+
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        // No external watcher exists: the runtime serves the watcher itself.
+        let d = DbusRuntime.for_connections(cfg, runtime_conn, 0u64)
+        assert d.watcher_embedded
+        assert d.watcher_has_host
+        assert dbus_fixture_name_has_owner(probe, WATCHER_SERVICE)
+        assert dbus_fixture_name_has_owner(probe, WATCHER_FDO_SERVICE)
+        assert dbus_fixture_watcher_i32(mut d, probe, "ProtocolVersion") == 0i32
+        assert dbus_fixture_watcher_bool(mut d, probe, "IsStatusNotifierHostRegistered")
+        assert dbus_fixture_watcher_items(mut d, probe).is_empty()
+
+        // An item registers by object path; the watcher canonicalizes it
+        // against the unique sender name, announces it and fetches its
+        // properties from the item.
+        let unique = dbus_fixture_unique(item_conn)
+        let canonical = "${unique}/StatusNotifierItem"
+        let pending = dbus_fixture_send_register_item(item_conn, "/StatusNotifierItem")
+        assert pending != 0u64
+        let reply: u64 = 0u64
+        let discovered = false
+        let rounds: u64 = 0
+        while rounds < 500u64 && (reply == 0u64 || !discovered) {
+            dbus_fixture_serve_item(item_conn, "initial", "Active", "tray-icon", "", "/Menu")
+            let changes = dbus_poll(mut d)
+            for item in changes.tray_added.view_of() {
+                if item.service == unique && item.title == "initial" && item.id == "test-item" {
+                    discovered = true
+                }
+            }
+            if reply == 0u64 {
+                let _ = DbusHost.dispatch(item_conn, 0i32)
+                reply = DbusHost.pending_pop(pending)
+            }
+            rounds += 1u64
+        }
+        assert discovered
+        assert reply != 0u64
+        assert DbusHost.message_type(reply) == DBUS_MESSAGE_METHOD_RETURN
+        DbusHost.message_unref(reply)
+        DbusHost.pending_unref(pending)
+
+        // The watcher's property and the external observer both saw the item.
+        let ids = dbus_fixture_watcher_items(mut d, probe)
+        assert ids == [canonical.clone()]
+        let saw_registered = false
+        let signal_rounds: u64 = 0
+        while signal_rounds < 200u64 && !saw_registered {
+            let _ = DbusHost.dispatch(observer, 0i32)
+            loop {
+                let msg = DbusHost.next_call(observer)
+                if msg == 0u64 { break }
+                if DbusHost.message_type(msg) == DBUS_MESSAGE_SIGNAL
+                    && message_text_field(msg, DBUS_FIELD_INTERFACE) == WATCHER_IFACE
+                    && message_text_field(msg, DBUS_FIELD_MEMBER) == "StatusNotifierItemRegistered" {
+                    match dbus_first_text(msg) {
+                        .Some(id) => if id == canonical { saw_registered = true },
+                        .None => {}
+                    }
+                }
+                DbusHost.message_unref(msg)
+            }
+            if !saw_registered { std.sys.Clock.sleep(std.time.millis(2i64)) }
+            signal_rounds += 1u64
+        }
+        assert saw_registered
+
+        // Every SNI refresh signal triggers a property refetch and upsert.
+        let members: Vec<str> = [
+            "NewIcon", "NewAttentionIcon", "NewIconThemePath",
+            "NewStatus", "NewTitle", "NewToolTip", "NewMenu",
+        ]
+        for member in members.view_of() {
+            let expected = member.clone()
+            let signal = build_signal("/StatusNotifierItem", ITEM_IFACE, member.clone(), [])
+            if signal != 0u64 { let _ = DbusHost.send_no_reply(item_conn, signal) }
+            let updated = false
+            let r: u64 = 0
+            while r < 500u64 && !updated {
+                dbus_fixture_serve_item(item_conn, expected.clone(), "Active", "tray-icon", "", "/Menu")
+                let changes = dbus_poll(mut d)
+                for item in changes.tray_added.view_of() {
+                    if item.service == unique && item.title == expected { updated = true }
+                }
+                r += 1u64
+            }
+            assert updated
+        }
+
+        // DBusMenu LayoutUpdated reaches the runtime as a bar refresh.
+        let layout_signal = build_signal("/Menu", DBUSMENU_IFACE, "LayoutUpdated", [])
+        if layout_signal != 0u64 { let _ = DbusHost.send_no_reply(item_conn, layout_signal) }
+        let layout_dirty = false
+        let lr: u64 = 0
+        while lr < 300u64 && !layout_dirty {
+            let changes = dbus_poll(mut d)
+            if changes.bar_dirty { layout_dirty = true }
+            lr += 1u64
+        }
+        assert layout_dirty
+
+        // RegisterStatusNotifierHost replies and emits its signal.
+        let host_pending = dbus_fixture_send_register_host(observer, "org.test.Host")
+        assert host_pending != 0u64
+        let host_reply: u64 = 0u64
+        let saw_host = false
+        let hr: u64 = 0
+        while hr < 400u64 && (host_reply == 0u64 || !saw_host) {
+            let _ = dbus_poll(mut d)
+            let _ = DbusHost.dispatch(observer, 0i32)
+            if host_reply == 0u64 { host_reply = DbusHost.pending_pop(host_pending) }
+            loop {
+                let msg = DbusHost.next_call(observer)
+                if msg == 0u64 { break }
+                if DbusHost.message_type(msg) == DBUS_MESSAGE_SIGNAL
+                    && message_text_field(msg, DBUS_FIELD_INTERFACE) == WATCHER_IFACE
+                    && message_text_field(msg, DBUS_FIELD_MEMBER) == "StatusNotifierHostRegistered" {
+                    saw_host = true
+                }
+                DbusHost.message_unref(msg)
+            }
+            hr += 1u64
+        }
+        assert host_reply != 0u64
+        assert DbusHost.message_type(host_reply) == DBUS_MESSAGE_METHOD_RETURN
+        DbusHost.message_unref(host_reply)
+        DbusHost.pending_unref(host_pending)
+        assert saw_host
+
+        // The item dies: NameOwnerChanged removes it and prunes the watcher.
+        let _ = DbusHost.unregister_object(item_conn, "/StatusNotifierItem")
+        DbusHost.close(item_conn)
+        let removed = false
+        let rr: u64 = 0
+        while rr < 500u64 && !removed {
+            let changes = dbus_poll(mut d)
+            if changes.tray_removed.contains(unique.clone()) { removed = true }
+            rr += 1u64
+        }
+        assert removed
+        assert dbus_fixture_watcher_items(mut d, probe).is_empty()
+
+        DbusRuntime.close(move d)
+        DbusHost.close(observer)
+        DbusHost.close(probe)
         assert DbusHost.live_messages() == 0u32
         assert DbusHost.live_iters() == 0u32
     }

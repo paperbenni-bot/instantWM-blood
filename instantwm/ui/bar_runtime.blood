@@ -188,12 +188,44 @@ pub fn bar_inputs_from_state(s: CoreState) -> BarInputs {
 // Systray strip (StatusNotifier items)
 // ---------------------------------------------------------------------------
 
-/// Tray cells right-aligned in a bar of `bar_width`: one BarHitSlot per item.
-/// The hit ranges match where paint_tray_icons draws.
-pub fn tray_slots_for(tray: Vec<StatusNotifierItem>, bar_width: i32, bar_h: i32) -> Vec<BarHitSlot> {
+/// Monitor that hosts the tray: the selected monitor, or the 1-based pinned
+/// monitor position falling back to the first monitor (Rust systray::monitor).
+pub fn systray_monitor_id(s: CoreState) -> u64 {
+    if s.config.systray.pinning > 0u32 {
+        let index = s.config.systray.pinning.to_u64() - 1u64
+        match s.model.monitors.get_cloned(index) {
+            .Some(mon) => return mon.id,
+            .None => {}
+        }
+        match s.model.monitors.get_cloned(0u64) {
+            .Some(mon) => return mon.id,
+            .None => return 0u64,
+        }
+    }
+    match CoreState.selected_monitor(s.clone()) {
+        .Some(mon) => mon.id,
+        .None => match s.model.monitors.get_cloned(0u64) {
+            .Some(mon) => mon.id,
+            .None => 0u64,
+        },
+    }
+}
+
+/// Whether the tray strip is drawn on `mon` (systray.show plus tray monitor).
+pub fn systray_visible(s: CoreState, mon: Monitor) -> bool {
+    s.config.systray.show && mon.id == systray_monitor_id(s)
+}
+
+/// Tray cells right-aligned before `right_inset` pixels of another tray
+/// protocol (legacy XEmbed): one BarHitSlot per item. The hit ranges match
+/// where paint_tray_icons draws.
+pub fn tray_slots_for_inset(
+    tray: Vec<StatusNotifierItem>, bar_width: i32, bar_h: i32, right_inset: i32,
+) -> Vec<BarHitSlot> {
     let cells = sni_layout(tray, bar_h)
     let width = sni_layout_width(cells.clone())
-    let origin = bar_width - width
+    let inset = if right_inset > 0i32 { right_inset } else { 0i32 }
+    let origin = bar_width - inset - width
     let slots: Vec<BarHitSlot> = []
     for cell in cells.view_of() {
         slots.push(BarHitSlot {
@@ -205,25 +237,52 @@ pub fn tray_slots_for(tray: Vec<StatusNotifierItem>, bar_width: i32, bar_h: i32)
     slots
 }
 
+/// Tray cells right-aligned in a bar of `bar_width` (no external inset).
+pub fn tray_slots_for(tray: Vec<StatusNotifierItem>, bar_width: i32, bar_h: i32) -> Vec<BarHitSlot> {
+    tray_slots_for_inset(tray, bar_width, bar_h, 0i32)
+}
+
+fn tray_inset_for(s: CoreState, mon: Monitor, xembed_width: i32) -> i32 {
+    if !systray_visible(s, mon) { return 0i32 }
+    if xembed_width > 0i32 { xembed_width } else { 0i32 }
+}
+
 /// `bar_inputs_for_monitor` with the tray strip folded into the snapshot's
-/// systray slots and reserved right-edge width.
+/// systray slots and reserved right-edge width. `xembed_width` is the width
+/// of embedded XEmbed icon windows rendered on top of the bar's right edge;
+/// SNI cells sit immediately left of that reserved strip (Rust right_inset).
+pub fn bar_inputs_for_monitor_tray_xembed(
+    s: CoreState, mon: Monitor, tray: Vec<StatusNotifierItem>, xembed_width: i32,
+) -> BarInputs {
+    let inputs = bar_inputs_for_monitor(s, mon.clone())
+    if !systray_visible(s, mon.clone()) { return inputs }
+    let cells = sni_layout(tray.clone(), mon.bar_height)
+    let inset = tray_inset_for(s, mon.clone(), xembed_width)
+    inputs.external_right_width = sni_layout_width(cells) + inset
+    inputs.systray_slots = tray_slots_for_inset(tray, inputs.rect.w, mon.bar_height, inset)
+    inputs
+}
+
+/// `bar_inputs_for_monitor_tray_xembed` without an external XEmbed inset.
 pub fn bar_inputs_for_monitor_tray(
     s: CoreState, mon: Monitor, tray: Vec<StatusNotifierItem>,
 ) -> BarInputs {
-    let inputs = bar_inputs_for_monitor(s, mon.clone())
-    let cells = sni_layout(tray.clone(), mon.bar_height)
-    inputs.external_right_width = sni_layout_width(cells)
-    inputs.systray_slots = tray_slots_for(tray, inputs.rect.w, mon.bar_height)
+    bar_inputs_for_monitor_tray_xembed(s, mon, tray, 0i32)
+}
+
+pub fn bar_inputs_for_monitor_tray_hover_xembed(
+    s: CoreState, mon: Monitor, tray: Vec<StatusNotifierItem>, hover: BarHover, xembed_width: i32,
+) -> BarInputs {
+    let inputs = bar_inputs_for_monitor_tray_xembed(s, mon, tray, xembed_width)
+    inputs.gesture = hover.gesture
+    inputs.drag_active = hover.drag_active
     inputs
 }
 
 pub fn bar_inputs_for_monitor_tray_hover(
     s: CoreState, mon: Monitor, tray: Vec<StatusNotifierItem>, hover: BarHover,
 ) -> BarInputs {
-    let inputs = bar_inputs_for_monitor_tray(s, mon, tray)
-    inputs.gesture = hover.gesture
-    inputs.drag_active = hover.drag_active
-    inputs
+    bar_inputs_for_monitor_tray_hover_xembed(s, mon, tray, hover, 0i32)
 }
 
 // ---------------------------------------------------------------------------
@@ -236,9 +295,18 @@ pub const TRAY_MENU_TEXT_PADDING: i32 = 6
 /// Where the open tray menu sits: a strip immediately left of the tray icons.
 pub struct TrayMenuGeometry { pub start: i32, pub end: i32, pub slots: Vec<BarHitSlot> }
 
+/// x of the tray icon strip in a bar `bar_width` wide, ending before
+/// `right_inset` pixels reserved for XEmbed icon windows.
+pub fn tray_strip_start_inset(
+    tray: Vec<StatusNotifierItem>, bar_width: i32, bar_h: i32, right_inset: i32,
+) -> i32 {
+    let inset = if right_inset > 0i32 { right_inset } else { 0i32 }
+    bar_width - inset - sni_layout_width(sni_layout(tray, bar_h))
+}
+
 /// x of the tray icon strip in a bar `bar_width` wide.
 pub fn tray_strip_start(tray: Vec<StatusNotifierItem>, bar_width: i32, bar_h: i32) -> i32 {
-    bar_width - sni_layout_width(sni_layout(tray, bar_h))
+    tray_strip_start_inset(tray, bar_width, bar_h, 0i32)
 }
 
 fn tray_menu_cell_width(label: str, is_separator: bool, widths: Widths) -> i32 {
@@ -347,30 +415,64 @@ fn paint_tray_menu(
     }
 }
 
+pub fn bar_snapshot_for_monitor_tray_xembed(
+    s: CoreState, mon: Monitor, rect: Rect, tray: Vec<StatusNotifierItem>, xembed_width: i32,
+) -> MonitorBarSnapshot {
+    let bar_h = mon.bar_height
+    let inputs = bar_inputs_for_monitor_tray_xembed(s.clone(), mon.clone(), tray.clone(), xembed_width)
+    inputs.rect = rect
+    if systray_visible(s.clone(), mon.clone()) {
+        let inset = tray_inset_for(s, mon, xembed_width)
+        inputs.systray_slots = tray_slots_for_inset(tray, rect.w, bar_h, inset)
+    } else {
+        inputs.systray_slots = []
+    }
+    build_bar_snapshot(inputs)
+}
+
 pub fn bar_snapshot_for_monitor_tray(
     s: CoreState, mon: Monitor, rect: Rect, tray: Vec<StatusNotifierItem>,
 ) -> MonitorBarSnapshot {
+    bar_snapshot_for_monitor_tray_xembed(s, mon, rect, tray, 0i32)
+}
+
+pub fn bar_snapshot_for_monitor_tray_hover_xembed(
+    s: CoreState, mon: Monitor, rect: Rect, tray: Vec<StatusNotifierItem>, hover: BarHover,
+    xembed_width: i32,
+) -> MonitorBarSnapshot {
     let bar_h = mon.bar_height
-    let inputs = bar_inputs_for_monitor_tray(s, mon, tray.clone())
+    let inputs = bar_inputs_for_monitor_tray_hover_xembed(
+        s.clone(), mon.clone(), tray.clone(), hover, xembed_width,
+    )
     inputs.rect = rect
-    inputs.systray_slots = tray_slots_for(tray, rect.w, bar_h)
+    if systray_visible(s.clone(), mon.clone()) {
+        let inset = tray_inset_for(s, mon, xembed_width)
+        inputs.systray_slots = tray_slots_for_inset(tray, rect.w, bar_h, inset)
+    } else {
+        inputs.systray_slots = []
+    }
     build_bar_snapshot(inputs)
 }
 
 pub fn bar_snapshot_for_monitor_tray_hover(
     s: CoreState, mon: Monitor, rect: Rect, tray: Vec<StatusNotifierItem>, hover: BarHover,
 ) -> MonitorBarSnapshot {
-    let bar_h = mon.bar_height
-    let inputs = bar_inputs_for_monitor_tray_hover(s, mon, tray.clone(), hover)
-    inputs.rect = rect
-    inputs.systray_slots = tray_slots_for(tray, rect.w, bar_h)
-    build_bar_snapshot(inputs)
+    bar_snapshot_for_monitor_tray_hover_xembed(s, mon, rect, tray, hover, 0i32)
 }
 
 /// Append one Blit per tray icon to a painted bar list, centered in its cell.
 fn paint_tray_icons(mut list: PaintList, snap: MonitorBarSnapshot, tray: Vec<StatusNotifierItem>) {
     let cells = sni_layout(tray.clone(), snap.rect.h)
-    let origin = snap.rect.w - sni_layout_width(cells.clone())
+    let sni_width = sni_layout_width(cells.clone())
+    // Direct paint-list callers build a snapshot without tray reservation;
+    // align right-aligned icons there while still honoring the XEmbed inset
+    // when the snapshot carries one.
+    let reserved = if snap.external_right_width > 0i32 {
+        snap.external_right_width
+    } else {
+        sni_width
+    }
+    let origin = snap.rect.w - reserved
     for cell in cells.view_of() {
         let item = match tray.get_cloned(cell.index) { .Some(i) => i, .None => continue }
         match StatusNotifierItem.icon_rgba(item) {
@@ -400,6 +502,16 @@ pub fn bar_paint_list_for_monitor_tray(
     bar_paint_list_for_monitor_tray_hover(s, mon, rect, tray, hover)
 }
 
+pub fn bar_paint_list_for_monitor_tray_xembed(
+    s: CoreState, mon: Monitor, rect: Rect, tray: Vec<StatusNotifierItem>, xembed_width: i32,
+) -> PaintList needs { TextMetrics } {
+    let hover = BarHover.new(.None)
+    let (list, _) = bar_paint_list_and_widths_for_monitor_tray_hover_xembed(
+        s, mon, rect, tray, Option<Menu>.None, hover, xembed_width,
+    )
+    list
+}
+
 pub fn bar_paint_list_for_monitor_tray_hover(
     s: CoreState, mon: Monitor, rect: Rect, tray: Vec<StatusNotifierItem>, hover: BarHover,
 ) -> PaintList needs { TextMetrics } {
@@ -413,32 +525,47 @@ pub fn bar_paint_list_for_monitor_tray_hover(
 /// with. The paint loop stores them on the monitor so hit testing resolves
 /// cells against exactly the same text measurement. When a tray menu is open
 /// its labels join the measurement and the menu row is painted too.
-pub fn bar_paint_list_and_widths_for_monitor_tray_hover(
+pub fn bar_paint_list_and_widths_for_monitor_tray_hover_xembed(
     s: CoreState, mon: Monitor, rect: Rect, tray: Vec<StatusNotifierItem>,
-    tray_menu: Option<Menu>, hover: BarHover,
+    tray_menu: Option<Menu>, hover: BarHover, xembed_width: i32,
 ) -> (PaintList, Widths) needs { TextMetrics } {
     // Seed from the last paint of this monitor: a hover repaint changes the
     // gesture only, so every painted string is already measured.
     let seed = mon.bar_widths.clone()
-    let snap = bar_snapshot_for_monitor_tray_hover(s, mon, rect, tray.clone(), hover)
+    let visible = systray_visible(s.clone(), mon.clone())
+    let snap = bar_snapshot_for_monitor_tray_hover_xembed(
+        s, mon, rect, tray.clone(), hover, xembed_width,
+    )
     let widths = bar_widths_for_snapshot_seeded(snap.clone(), seed)
     let widths = match tray_menu.clone() {
         .Some(menu) => widths_with_menu_labels(menu, widths),
         .None => widths,
     }
     let list = paint_snapshot(snap.clone(), widths.clone())
-    paint_tray_icons(mut list, snap.clone(), tray.clone())
+    if visible { paint_tray_icons(mut list, snap.clone(), tray.clone()) }
     match tray_menu {
         .Some(menu) => {
-            let tray_start = tray_strip_start(tray, rect.w, rect.h)
-            paint_tray_menu(
-                mut list, menu, widths.clone(), tray_start, rect.h,
-                hover.gesture, snap.status_scheme, snap.status_hover_color,
-            )
+            if visible {
+                let inset = if xembed_width > 0i32 { xembed_width } else { 0i32 }
+                let tray_start = tray_strip_start_inset(tray, rect.w, rect.h, inset)
+                paint_tray_menu(
+                    mut list, menu, widths.clone(), tray_start, rect.h,
+                    hover.gesture, snap.status_scheme, snap.status_hover_color,
+                )
+            }
         }
         .None => {}
     }
     (list, widths)
+}
+
+pub fn bar_paint_list_and_widths_for_monitor_tray_hover(
+    s: CoreState, mon: Monitor, rect: Rect, tray: Vec<StatusNotifierItem>,
+    tray_menu: Option<Menu>, hover: BarHover,
+) -> (PaintList, Widths) needs { TextMetrics } {
+    bar_paint_list_and_widths_for_monitor_tray_hover_xembed(
+        s, mon, rect, tray, tray_menu, hover, 0i32,
+    )
 }
 
 /// Hit test one monitor's bar with the tray strip: the same order as
@@ -452,18 +579,38 @@ pub fn bar_position_on_monitor_tray(
 /// `bar_position_on_monitor_tray` with an open tray menu overlay. The menu's
 /// slots are derived from the widths cached by the last paint, so a click on a
 /// menu row resolves exactly where it was drawn.
+pub fn bar_position_on_monitor_tray_menu_xembed(
+    s: CoreState, mon: Monitor, is_bottom: bool, tray: Vec<StatusNotifierItem>,
+    tray_menu: Option<Menu>, x: i32, y: i32, xembed_width: i32,
+) -> BarPosition {
+    let rect = if is_bottom { bar_bottom_rect(mon.clone()) } else { bar_top_rect(mon.clone()) }
+    let local = bar_local_point(mon.clone(), is_bottom, x, y)
+    let visible = systray_visible(s.clone(), mon.clone())
+    let snap = bar_snapshot_for_monitor_tray_xembed(
+        s, mon.clone(), rect, tray.clone(), xembed_width,
+    )
+    snap.tray_menu = match tray_menu {
+        .Some(menu) => if visible {
+            let inset = if xembed_width > 0i32 { xembed_width } else { 0i32 }
+            tray_menu_hit(
+                menu, mon.bar_widths.clone(),
+                tray_strip_start_inset(tray, rect.w, rect.h, inset),
+            )
+        } else {
+            Option<BarTrayMenuHit>.None
+        },
+        .None => Option<BarTrayMenuHit>.None,
+    }
+    hit_test_with(snap, mon.bar_widths, local.x, local.y, Option<BarHover>.None)
+}
+
 pub fn bar_position_on_monitor_tray_menu(
     s: CoreState, mon: Monitor, is_bottom: bool, tray: Vec<StatusNotifierItem>,
     tray_menu: Option<Menu>, x: i32, y: i32,
 ) -> BarPosition {
-    let rect = if is_bottom { bar_bottom_rect(mon.clone()) } else { bar_top_rect(mon.clone()) }
-    let local = bar_local_point(mon.clone(), is_bottom, x, y)
-    let snap = bar_snapshot_for_monitor_tray(s, mon.clone(), rect, tray.clone())
-    snap.tray_menu = match tray_menu {
-        .Some(menu) => tray_menu_hit(menu, mon.bar_widths.clone(), tray_strip_start(tray, rect.w, rect.h)),
-        .None => Option<BarTrayMenuHit>.None,
-    }
-    hit_test_with(snap, mon.bar_widths, local.x, local.y, Option<BarHover>.None)
+    bar_position_on_monitor_tray_menu_xembed(
+        s, mon, is_bottom, tray, tray_menu, x, y, 0i32,
+    )
 }
 
 /// Resolve root coordinates against every bar rect with the tray strip,
@@ -474,26 +621,33 @@ pub fn bar_position_at_root_tray(
     bar_position_at_root_tray_menu(s, tray, Option<Menu>.None, x, y)
 }
 
-/// `bar_position_at_root_tray` with an open tray menu overlay.
-pub fn bar_position_at_root_tray_menu(
+pub fn bar_position_at_root_tray_menu_xembed(
     s: CoreState, tray: Vec<StatusNotifierItem>, tray_menu: Option<Menu>, x: i32, y: i32,
+    xembed_width: i32,
 ) -> Option<(u64, bool, BarPosition)> {
     let p = Point { x, y }
     for mon in s.model.monitors.view_of() {
         if s.config.bar.show && Monitor.shows_bar(mon) && Rect.contains_point(bar_top_rect(mon), p) {
-            let pos = bar_position_on_monitor_tray_menu(
-                s, mon.clone(), false, tray.clone(), tray_menu.clone(), x, y,
+            let pos = bar_position_on_monitor_tray_menu_xembed(
+                s, mon.clone(), false, tray.clone(), tray_menu.clone(), x, y, xembed_width,
             )
             return Option<(u64, bool, BarPosition)>.Some((mon.id, false, pos))
         }
         if s.config.bar.show && mon.show_bottom_bar && Rect.contains_point(bar_bottom_rect(mon), p) {
-            let pos = bar_position_on_monitor_tray_menu(
-                s, mon.clone(), true, tray.clone(), tray_menu.clone(), x, y,
+            let pos = bar_position_on_monitor_tray_menu_xembed(
+                s, mon.clone(), true, tray.clone(), tray_menu.clone(), x, y, xembed_width,
             )
             return Option<(u64, bool, BarPosition)>.Some((mon.id, true, pos))
         }
     }
     Option<(u64, bool, BarPosition)>.None
+}
+
+/// `bar_position_at_root_tray` with an open tray menu overlay.
+pub fn bar_position_at_root_tray_menu(
+    s: CoreState, tray: Vec<StatusNotifierItem>, tray_menu: Option<Menu>, x: i32, y: i32,
+) -> Option<(u64, bool, BarPosition)> {
+    bar_position_at_root_tray_menu_xembed(s, tray, tray_menu, x, y, 0i32)
 }
 
 // ---------------------------------------------------------------------------
@@ -764,10 +918,11 @@ pub fn paint_bars_with(mut s: CoreState, hover_mon: u64, hover: BarHover) needs 
 }
 
 /// `paint_bars_with` plus the live tray items and open tray menu (the runtime
-/// owns them).
-pub fn paint_bars_tray(
+/// owns them). `xembed_width` is the reserved XEmbed strip rendered by the
+/// X11 host on the tray monitor's right edge (0 on other backends/tests).
+pub fn paint_bars_tray_xembed(
     mut s: CoreState, hover_mon: u64, hover: BarHover, tray: Vec<StatusNotifierItem>,
-    tray_menu: Option<Menu>,
+    tray_menu: Option<Menu>, xembed_width: i32,
 ) needs { Backend, TextMetrics } {
     let count = s.model.monitors.len()
     let i: u64 = 0
@@ -787,8 +942,8 @@ pub fn paint_bars_tray(
                     mon.bar_rect = top
                 }
                 Backend.apply(.MapWin(mon.bar_win))
-                let (list, widths) = bar_paint_list_and_widths_for_monitor_tray_hover(
-                    s, mon.clone(), top, tray.clone(), tray_menu.clone(), mon_hover,
+                let (list, widths) = bar_paint_list_and_widths_for_monitor_tray_hover_xembed(
+                    s, mon.clone(), top, tray.clone(), tray_menu.clone(), mon_hover, xembed_width,
                 )
                 mon.bar_widths = widths
                 Backend.paint_bar(mon.bar_win, list)
@@ -809,8 +964,8 @@ pub fn paint_bars_tray(
                     mon.bottom_bar_rect = bottom
                 }
                 Backend.apply(.MapWin(mon.bottom_bar_win))
-                let (list, widths) = bar_paint_list_and_widths_for_monitor_tray_hover(
-                    s, mon.clone(), bottom, tray.clone(), tray_menu.clone(), mon_hover,
+                let (list, widths) = bar_paint_list_and_widths_for_monitor_tray_hover_xembed(
+                    s, mon.clone(), bottom, tray.clone(), tray_menu.clone(), mon_hover, xembed_width,
                 )
                 mon.bar_widths = widths
                 Backend.paint_bar(mon.bottom_bar_win, list)
@@ -822,4 +977,11 @@ pub fn paint_bars_tray(
         s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), i, mon)
         i += 1
     }
+}
+
+pub fn paint_bars_tray(
+    mut s: CoreState, hover_mon: u64, hover: BarHover, tray: Vec<StatusNotifierItem>,
+    tray_menu: Option<Menu>,
+) needs { Backend, TextMetrics } {
+    paint_bars_tray_xembed(mut s, hover_mon, hover, tray, tray_menu, 0i32)
 }

@@ -64,6 +64,14 @@ pub struct Runtime {
     pub icon_miss_len: u64,
     /// XEmbed dock requests forwarded by the X11 host for diagnostics/state.
     pub xembed_tray_requests: Vec<u32>,
+    /// Reserved width of embedded XEmbed tray icons on the tray monitor.
+    pub xembed_tray_width: i32,
+    /// Last systray show/spacing values pushed to the backend host.
+    pub tray_host_configured: bool,
+    pub tray_host_show: bool,
+    pub tray_host_spacing: i32,
+    /// Bar window the XEmbed host currently tracks for the tray monitor.
+    pub tray_host_bar: u32,
     /// Portal session state, mirrored from the D-Bus runtime after each poll.
     pub portal: PortalState,
     /// Stable portal shortcut id -> action.
@@ -154,6 +162,11 @@ pub fn Runtime.new_with_dbus(
         icon_cache_len: 0u64,
         icon_miss_len: 0u64,
         xembed_tray_requests: [],
+        xembed_tray_width: 0i32,
+        tray_host_configured: false,
+        tray_host_show: false,
+        tray_host_spacing: 0i32,
+        tray_host_bar: 0u32,
         portal: PortalState.Closed,
         shortcut_table,
         pending_tray: [],
@@ -645,7 +658,10 @@ pub fn apply_dbus_changes(mut rt: Runtime, changes: DbusChanges) needs { Backend
 /// test). Returns whether the press was consumed, so the regular bar routing
 /// is skipped. No D-Bus call happens here: the action runs from the event loop.
 fn tray_press_record(mut rt: Runtime, x: i32, y: i32, button: u8) -> bool {
-    match bar_position_at_root_tray_menu(rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), x, y) {
+    if !rt.state.config.systray.show { return false }
+    match bar_position_at_root_tray_menu_xembed(
+        rt.state, rt.tray_items.clone(), rt.tray_menu.clone(), x, y, rt.xembed_tray_width,
+    ) {
         .Some((mon_id, _, pos)) => match pos {
             .SystrayItem(idx) => {
                 match button {
@@ -1680,9 +1696,10 @@ pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> 
         .TrayRequest { win: w } => {
             // The X11 host embeds the icon before the event reaches the
             // runtime; record the dock request and refresh the bar so scene
-            // widths/hit slots reflect the tray change. Non-X11 backends
+            // widths/hit slots reflect the tray change. systray.show gates
+            // XEmbed docking like Rust client_message.rs. Non-X11 backends
             // never emit TrayRequest.
-            if w != 0u32 {
+            if w != 0u32 && rt.state.config.systray.show {
                 if rt.xembed_tray_requests.len() < 64u64 {
                     rt.xembed_tray_requests.push(w)
                 }
@@ -2056,7 +2073,7 @@ fn dispatch_event_now(mut rt: Runtime, ev: BackendEvent) needs { Backend, std.sy
 /// events per tick, applies effects, ticks the status source and IPC server,
 /// repaints dirty bars and flushes. Stops when the state says so.
 pub fn run(mut rt: Runtime) needs {
-    Backend, TextMetrics, std.sys.Host, DbusHost,
+    Backend, TextMetrics, TrayHost, std.sys.Host, DbusHost,
 } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     let fd = Backend.fd()
@@ -2083,6 +2100,7 @@ pub fn run(mut rt: Runtime) needs {
     // Publish the initial EWMH desktop/topology surface before startup
     // commands and session services inspect it (Rust setup_root).
     sync_backend_protocols(rt.state.clone())
+    tray_host_sync(mut rt)
 
     // Startup integration (exec/exec_once, aliases, autostart).
     run_startup(mut rt)
@@ -2094,6 +2112,13 @@ pub fn run(mut rt: Runtime) needs {
     apply_effects(enqueue_animations(mut rt, initial, now))
     sync_backend_protocols(rt.state.clone())
     paint_runtime_bars(mut rt)
+    // The initial paint created the bar windows; point the XEmbed host at
+    // the tray monitor's bar now and repaint if a reserved strip appeared.
+    tray_host_sync(mut rt)
+    if rt.dirty_bar {
+        paint_runtime_bars(mut rt)
+        rt.dirty_bar = false
+    }
     Backend.flush()
     loop {
         if rt.state.running == false { break }
@@ -2250,6 +2275,8 @@ pub fn run(mut rt: Runtime) needs {
             rt.dirty_bar = true
         }
 
+        // Observe systray config changes and XEmbed layout width changes.
+        tray_host_sync(mut rt)
         // Tray clicks recorded by the bar hit test run against the live bus.
         let tray_actions = std.mem.take(mut rt.pending_tray)
         for action in tray_actions.view_of() { tray_action_run(mut rt, action) }
@@ -2310,13 +2337,44 @@ fn monitor_hook_tick(mut rt: Runtime) -> Vec<HookRun> {
     hook_dispatch(rt.state.config.clone(), events, monitors)
 }
 
+/// Push systray show/spacing changes to the backend host and observe the
+/// XEmbed width reserved on the tray monitor. Marks the bar dirty on change.
+fn tray_host_sync(mut rt: Runtime) needs { TrayHost } {
+    let show = rt.state.config.systray.show
+    let spacing = rt.state.config.systray.spacing
+    if !rt.tray_host_configured || show != rt.tray_host_show || spacing != rt.tray_host_spacing {
+        rt.tray_host_configured = true
+        rt.tray_host_show = show
+        rt.tray_host_spacing = spacing
+        TrayHost.configure(show, spacing)
+    }
+    // Follow the selected/pinned tray monitor's bar window so the XEmbed
+    // manager window sits at that bar's right edge.
+    let tray_mon_id = systray_monitor_id(rt.state.clone())
+    let tray_bar: u32 = 0u32
+    for mon in rt.state.model.monitors.view_of() {
+        if mon.id == tray_mon_id { tray_bar = mon.bar_win }
+    }
+    if tray_bar != 0u32 && tray_bar != rt.tray_host_bar {
+        rt.tray_host_bar = tray_bar
+        TrayHost.set_bar(tray_bar)
+    }
+    let width = if show { TrayHost.external_width() } else { 0i32 }
+    let width = if width < 0i32 { 0i32 } else { width }
+    if width != rt.xembed_tray_width {
+        rt.xembed_tray_width = width
+        rt.dirty_bar = true
+    }
+}
+
 /// Paint every bar with the runtime's current pointer hover and tray items.
 fn paint_runtime_bars(mut rt: Runtime) needs { Backend, TextMetrics } {
     let tray = rt.tray_items.clone()
     let tray_menu = rt.tray_menu.clone()
+    let xembed = rt.xembed_tray_width
     match rt.bar_hover {
-        .Some(h) => paint_bars_tray(mut rt.state, h.monitor_id, h.hover, tray, tray_menu),
-        .None => paint_bars_tray(mut rt.state, 0u64, BarHover.new(.None), tray, tray_menu),
+        .Some(h) => paint_bars_tray_xembed(mut rt.state, h.monitor_id, h.hover, tray, tray_menu, xembed),
+        .None => paint_bars_tray_xembed(mut rt.state, 0u64, BarHover.new(.None), tray, tray_menu, xembed),
     }
 }
 

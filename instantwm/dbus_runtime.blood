@@ -69,6 +69,15 @@ pub struct DbusRuntime {
     pub tray_host: str,
     /// Whether RegisterStatusNotifierHost was sent on the current watcher.
     pub tray_registered: bool,
+    /// True when this process serves the embedded StatusNotifierWatcher
+    /// instead of talking to an external one.
+    pub watcher_embedded: bool,
+    /// Whether the embedded watcher also acquired the freedesktop alias name.
+    pub watcher_fdo_owned: bool,
+    /// Canonical item ids held by the embedded watcher.
+    pub watcher_items: Vec<str>,
+    /// Whether a StatusNotifierHost has registered with the embedded watcher.
+    pub watcher_has_host: bool,
     /// Canonical watcher ids this runtime already knows (`service/path`).
     pub known_ids: Vec<str>,
     /// In-flight item property fetches.
@@ -96,6 +105,10 @@ pub fn DbusRuntime.empty() -> DbusRuntime {
         portal_conn: 0u64,
         tray_host: "",
         tray_registered: false,
+        watcher_embedded: false,
+        watcher_fdo_owned: false,
+        watcher_items: [],
+        watcher_has_host: false,
         known_ids: [],
         fetches: [],
         watcher_query: 0u64,
@@ -157,19 +170,68 @@ fn dbus_tray_start(mut d: DbusRuntime) needs { DbusHost } {
     let conn = d.tray_conn
     let _ = DbusHost.add_match(conn, signal_match_rule(WATCHER_IFACE, "StatusNotifierItemRegistered"))
     let _ = DbusHost.add_match(conn, signal_match_rule(WATCHER_IFACE, "StatusNotifierItemUnregistered"))
+    let _ = DbusHost.add_match(conn, signal_match_rule(WATCHER_FDO_IFACE, "StatusNotifierItemRegistered"))
+    let _ = DbusHost.add_match(conn, signal_match_rule(WATCHER_FDO_IFACE, "StatusNotifierItemUnregistered"))
     let _ = DbusHost.add_match(conn, sender_match_rule(DBUS_SERVICE, DBUS_IFACE, "NameOwnerChanged"))
     let _ = DbusHost.add_match(conn, signal_match_rule(ITEM_IFACE, "NewIcon"))
+    let _ = DbusHost.add_match(conn, signal_match_rule(ITEM_IFACE, "NewAttentionIcon"))
     let _ = DbusHost.add_match(conn, signal_match_rule(ITEM_IFACE, "NewIconThemePath"))
+    let _ = DbusHost.add_match(conn, signal_match_rule(ITEM_IFACE, "NewStatus"))
+    let _ = DbusHost.add_match(conn, signal_match_rule(ITEM_IFACE, "NewTitle"))
+    let _ = DbusHost.add_match(conn, signal_match_rule(ITEM_IFACE, "NewToolTip"))
+    let _ = DbusHost.add_match(conn, signal_match_rule(ITEM_IFACE, "NewMenu"))
+    let _ = DbusHost.add_match(conn, signal_match_rule(DBUSMENU_IFACE, "LayoutUpdated"))
     let _ = add_properties_changed_match(conn)
     d.tray_host = sni_host_name_from_unique(dbus_unique_name(conn))
     let _ = DbusHost.request_name(conn, d.tray_host.clone(), DBUS_NAME_FLAG_DO_NOT_QUEUE)
-    dbus_tray_announce(mut d)
+    // Rust watcher.rs detect_watcher_mode: use an existing watcher when one
+    // is on the bus, otherwise serve the watcher ourselves.
+    if !dbus_watcher_start(mut d) { dbus_tray_announce(mut d) }
+}
+
+/// Become the StatusNotifierWatcher when no external watcher exists.
+fn dbus_watcher_start(mut d: DbusRuntime) -> bool needs { DbusHost } {
+    if d.tray_conn == 0u64 { return false }
+    let ctx = d.tray_conn
+    if dbus_name_has_owner(ctx, WATCHER_SERVICE) || dbus_name_has_owner(ctx, WATCHER_FDO_SERVICE) {
+        return false
+    }
+    let primary = DbusHost.request_name(ctx, WATCHER_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE)
+    if !name_owned(primary) { return false }
+    let fdo = DbusHost.request_name(ctx, WATCHER_FDO_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE)
+    d.watcher_fdo_owned = name_owned(fdo)
+    if DbusHost.register_object(ctx, WATCHER_PATH, ctx, DbusHost.method_hook()) != 1 {
+        let _ = DbusHost.release_name(ctx, WATCHER_SERVICE)
+        if d.watcher_fdo_owned { let _ = DbusHost.release_name(ctx, WATCHER_FDO_SERVICE) }
+        d.watcher_fdo_owned = false
+        return false
+    }
+    d.watcher_embedded = true
+    // A fallback takeover keeps serving the items discovery already knows.
+    if d.watcher_items.is_empty() && !d.known_ids.is_empty() {
+        let seeded = d.known_ids.clone()
+        d.watcher_items = move seeded
+    }
+    // The embedded watcher is itself the registered host (Rust worker.rs).
+    d.watcher_has_host = true
+    d.tray_registered = true
+    true
 }
 
 /// Send RegisterStatusNotifierHost (no reply needed) and query the watcher's
 /// current item list without waiting for it.
 fn dbus_tray_announce(mut d: DbusRuntime) needs { DbusHost } {
     if d.tray_conn == 0u64 || d.tray_host.is_empty() { return }
+    if d.watcher_embedded {
+        d.tray_registered = true
+        return
+    }
+    // No watcher on the bus (or the external one went away): take over the
+    // service so tray items keep working.
+    if !dbus_name_has_owner(d.tray_conn, WATCHER_SERVICE)
+        && !dbus_name_has_owner(d.tray_conn, WATCHER_FDO_SERVICE) {
+        if dbus_watcher_start(mut d) { return }
+    }
     let args: Vec<DbusValue> = [.Str(d.tray_host.clone())]
     let msg = build_method_call(WATCHER_SERVICE, WATCHER_PATH, WATCHER_IFACE, "RegisterStatusNotifierHost", args)
     if msg != 0u64 { let _ = DbusHost.send_no_reply(d.tray_conn, msg) }
@@ -278,6 +340,11 @@ pub fn DbusRuntime.close(move d: DbusRuntime) needs { DbusHost } {
     if d.watcher_query != 0u64 { DbusHost.pending_unref(d.watcher_query) }
     if d.tray_conn != 0u64 {
         if !d.tray_host.is_empty() { let _ = DbusHost.release_name(d.tray_conn, d.tray_host.clone()) }
+        if d.watcher_embedded {
+            let _ = DbusHost.unregister_object(d.tray_conn, WATCHER_PATH)
+            let _ = DbusHost.release_name(d.tray_conn, WATCHER_SERVICE)
+            if d.watcher_fdo_owned { let _ = DbusHost.release_name(d.tray_conn, WATCHER_FDO_SERVICE) }
+        }
         DbusHost.close(d.tray_conn)
     }
     if d.portal_conn != 0u64 {
@@ -367,10 +434,14 @@ fn dbus_item_unregistered(mut d: DbusRuntime, id: str, mut changes: DbusChanges)
 /// A bus name lost its owner: drop every item it hosted and its fetches.
 fn dbus_name_lost(mut d: DbusRuntime, name: str, mut changes: DbusChanges) needs { DbusHost } {
     let kept: Vec<str> = []
+    let removed_service = false
     for id in d.known_ids.view_of() {
         if sni_id_matches_service(id.clone(), name.clone()) {
-            changes.tray_removed.push(name.clone())
-            changes.bar_dirty = true
+            if !removed_service {
+                changes.tray_removed.push(name.clone())
+                changes.bar_dirty = true
+                removed_service = true
+            }
         } else {
             kept.push(id.clone())
         }
@@ -385,13 +456,268 @@ fn dbus_name_lost(mut d: DbusRuntime, name: str, mut changes: DbusChanges) needs
         }
     }
     d.fetches = move kept_fetches
+    if d.watcher_embedded {
+        // Prune dead services from the embedded watcher's advertised list
+        // and tell clients (Rust discovery.rs handle_name_lost).
+        let snapshot = d.watcher_items.clone()
+        let alive: Vec<str> = []
+        for id in snapshot.view_of() {
+            if sni_id_matches_service(id.clone(), name.clone()) {
+                dbus_emit_watcher_signal(mut d, "StatusNotifierItemUnregistered", [.Str(id.clone())])
+            } else {
+                alive.push(id.clone())
+            }
+        }
+        d.watcher_items = move alive
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Embedded StatusNotifierWatcher service
+// ---------------------------------------------------------------------------
+
+fn dbus_reply_empty(conn: u64, msg: u64) needs { DbusHost } {
+    let reply = DbusHost.new_method_return(msg)
+    if reply != 0u64 { let _ = DbusHost.send_no_reply(conn, reply) }
+}
+
+fn dbus_reply_error(conn: u64, msg: u64, name: str, text: str) needs { DbusHost } {
+    let reply = DbusHost.new_error(msg, name, text)
+    if reply != 0u64 { let _ = DbusHost.send_no_reply(conn, reply) }
+}
+
+/// Emit one watcher signal on the standard interface (and the freedesktop
+/// alias interface when we own that alias, so either listener sees it).
+fn dbus_emit_watcher_signal(mut d: DbusRuntime, member: str, args: Vec<DbusValue>) needs { DbusHost } {
+    if d.tray_conn == 0u64 || !d.watcher_embedded { return }
+    let msg = build_signal(WATCHER_PATH, WATCHER_IFACE, member.clone(), args.clone())
+    if msg != 0u64 { let _ = DbusHost.send_no_reply(d.tray_conn, msg) }
+    if d.watcher_fdo_owned {
+        let alias = build_signal(WATCHER_PATH, WATCHER_FDO_IFACE, member, args)
+        if alias != 0u64 { let _ = DbusHost.send_no_reply(d.tray_conn, alias) }
+    }
+}
+
+fn dbus_append_string_array(it: u64, ids: Vec<str>) -> bool needs { DbusHost } {
+    let arr = DbusHost.append_container(it, DBUS_TYPE_ARRAY, "s")
+    if arr == 0u64 { return false }
+    for id in ids.view_of() {
+        let _ = DbusHost.append_basic(arr, DBUS_TYPE_STRING, id.clone(), 0i64)
+    }
+    DbusHost.append_close(it, arr) == 1
+}
+
+fn dbus_append_variant_string_array(it: u64, ids: Vec<str>) -> bool needs { DbusHost } {
+    let variant = DbusHost.append_container(it, DBUS_TYPE_VARIANT, "as")
+    if variant == 0u64 { return false }
+    let arr = DbusHost.append_container(variant, DBUS_TYPE_ARRAY, "s")
+    if arr != 0u64 {
+        for id in ids.view_of() {
+            let _ = DbusHost.append_basic(arr, DBUS_TYPE_STRING, id.clone(), 0i64)
+        }
+        let _ = DbusHost.append_close(variant, arr)
+    }
+    DbusHost.append_close(it, variant) == 1
+}
+
+fn dbus_append_variant_bool(it: u64, value: bool) -> bool needs { DbusHost } {
+    let variant = DbusHost.append_container(it, DBUS_TYPE_VARIANT, "b")
+    if variant == 0u64 { return false }
+    let _ = DbusHost.append_basic(variant, DBUS_TYPE_BOOLEAN, "", if value { 1i64 } else { 0i64 })
+    DbusHost.append_close(it, variant) == 1
+}
+
+fn dbus_append_variant_i32(it: u64, value: i32) -> bool needs { DbusHost } {
+    let variant = DbusHost.append_container(it, DBUS_TYPE_VARIANT, "i")
+    if variant == 0u64 { return false }
+    let _ = DbusHost.append_basic(variant, DBUS_TYPE_INT32, "", value.to_i64())
+    DbusHost.append_close(it, variant) == 1
+}
+
+fn dbus_append_dict_sv_string_array(it: u64, key: str, ids: Vec<str>) -> bool needs { DbusHost } {
+    let entry = DbusHost.append_container(it, DBUS_TYPE_DICT_ENTRY, "")
+    if entry == 0u64 { return false }
+    let _ = DbusHost.append_basic(entry, DBUS_TYPE_STRING, key, 0i64)
+    let variant = DbusHost.append_container(entry, DBUS_TYPE_VARIANT, "as")
+    if variant == 0u64 {
+        let _ = DbusHost.append_close(it, entry)
+        return false
+    }
+    let arr = DbusHost.append_container(variant, DBUS_TYPE_ARRAY, "s")
+    if arr != 0u64 {
+        for id in ids.view_of() {
+            let _ = DbusHost.append_basic(arr, DBUS_TYPE_STRING, id.clone(), 0i64)
+        }
+        let _ = DbusHost.append_close(variant, arr)
+    }
+    let _ = DbusHost.append_close(entry, variant)
+    DbusHost.append_close(it, entry) == 1
+}
+
+fn dbus_watcher_reply_get(mut d: DbusRuntime, msg: u64, prop: str) needs { DbusHost } {
+    if prop != "RegisteredStatusNotifierItems"
+        && prop != "IsStatusNotifierHostRegistered"
+        && prop != "ProtocolVersion" {
+        dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownProperty", "no such watcher property")
+        return
+    }
+    let reply = DbusHost.new_method_return(msg)
+    if reply == 0u64 { return }
+    let root = DbusHost.append_new(reply)
+    if root != 0u64 {
+        if prop == "RegisteredStatusNotifierItems" {
+            let _ = dbus_append_variant_string_array(root, d.watcher_items.clone())
+        } else if prop == "IsStatusNotifierHostRegistered" {
+            let _ = dbus_append_variant_bool(root, d.watcher_has_host)
+        } else {
+            let _ = dbus_append_variant_i32(root, 0i32)
+        }
+        DbusHost.iter_free(root)
+    }
+    let _ = DbusHost.send_no_reply(d.tray_conn, reply)
+}
+
+fn dbus_watcher_reply_get_all(mut d: DbusRuntime, msg: u64) needs { DbusHost } {
+    let reply = DbusHost.new_method_return(msg)
+    if reply == 0u64 { return }
+    let root = DbusHost.append_new(reply)
+    if root != 0u64 {
+        let dict = DbusHost.append_container(root, DBUS_TYPE_ARRAY, "{sv}")
+        if dict != 0u64 {
+            let _ = dbus_append_dict_sv_string_array(dict, "RegisteredStatusNotifierItems", d.watcher_items.clone())
+            let _ = append_dict_sv(dict, "IsStatusNotifierHostRegistered", .Bool(d.watcher_has_host))
+            let _ = append_dict_sv(dict, "ProtocolVersion", .I32(0i32))
+            let _ = DbusHost.append_close(root, dict)
+        }
+        DbusHost.iter_free(root)
+    }
+    let _ = DbusHost.send_no_reply(d.tray_conn, reply)
+}
+
+const WATCHER_INTROSPECT_XML: str = "<node><interface name=\"org.kde.StatusNotifierWatcher\"><method name=\"RegisterStatusNotifierItem\"><arg type=\"s\" direction=\"in\"/></method><method name=\"RegisterStatusNotifierHost\"><arg type=\"s\" direction=\"in\"/></method><property name=\"RegisteredStatusNotifierItems\" type=\"as\" access=\"read\"/><property name=\"IsStatusNotifierHostRegistered\" type=\"b\" access=\"read\"/><property name=\"ProtocolVersion\" type=\"i\" access=\"read\"/><signal name=\"StatusNotifierItemRegistered\"><arg type=\"s\"/></signal><signal name=\"StatusNotifierItemUnregistered\"><arg type=\"s\"/></signal><signal name=\"StatusNotifierHostRegistered\"/><signal name=\"StatusNotifierHostUnregistered\"/></interface></node>"
+
+fn dbus_watcher_reply_introspect(mut d: DbusRuntime, msg: u64) needs { DbusHost } {
+    let reply = DbusHost.new_method_return(msg)
+    if reply == 0u64 { return }
+    let root = DbusHost.append_new(reply)
+    if root != 0u64 {
+        let _ = DbusHost.append_basic(root, DBUS_TYPE_STRING, WATCHER_INTROSPECT_XML, 0i64)
+        DbusHost.iter_free(root)
+    }
+    let _ = DbusHost.send_no_reply(d.tray_conn, reply)
+}
+
+/// Canonical id for RegisterStatusNotifierItem(service), matching Rust
+/// watcher.rs: a path-only argument is combined with the sender's unique name.
+fn dbus_watcher_canonical_id(service: str, sender: str) -> Option<str> {
+    if service.starts_with("/") {
+        if sender.is_empty() { return Option<str>.None }
+        return Option<str>.Some("${sender}${service}")
+    }
+    if service.contains("/") { return Option<str>.Some(service.clone()) }
+    Option<str>.Some("${service}/StatusNotifierItem")
+}
+
+fn dbus_handle_watcher_call(mut d: DbusRuntime, msg: u64) needs { DbusHost } {
+    if !d.watcher_embedded { return }
+    let iface = message_text_field(msg, DBUS_FIELD_INTERFACE)
+    let member = message_text_field(msg, DBUS_FIELD_MEMBER)
+    if iface == WATCHER_IFACE || iface == WATCHER_FDO_IFACE || iface.is_empty() {
+        if member == "RegisterStatusNotifierItem" {
+            let args = read_values(msg, 1u64)
+            let service = match args.get_cloned(0u64) {
+                .Some(v) => v.text(),
+                .None => "",
+            }
+            if service.is_empty() {
+                dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "missing service")
+                return
+            }
+            dbus_reply_empty(d.tray_conn, msg)
+            let sender = message_text_field(msg, DBUS_FIELD_SENDER)
+            match dbus_watcher_canonical_id(service, sender) {
+                .Some(id) => {
+                    if !d.watcher_items.contains(id.clone()) {
+                        d.watcher_items.push(id.clone())
+                        dbus_emit_watcher_signal(mut d, "StatusNotifierItemRegistered", [.Str(id.clone())])
+                        dbus_item_registered(mut d, id)
+                    }
+                }
+                .None => {}
+            }
+        } else if member == "RegisterStatusNotifierHost" {
+            dbus_reply_empty(d.tray_conn, msg)
+            d.watcher_has_host = true
+            dbus_emit_watcher_signal(mut d, "StatusNotifierHostRegistered", [])
+        } else {
+            dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown watcher method")
+        }
+    } else if iface == PROPERTIES_IFACE {
+        if member == "Get" {
+            let args = read_values(msg, 2u64)
+            let requested_iface = match args.get_cloned(0u64) {
+                .Some(v) => v.text(),
+                .None => "",
+            }
+            let prop = match args.get_cloned(1u64) {
+                .Some(v) => v.text(),
+                .None => "",
+            }
+            if requested_iface != WATCHER_IFACE && requested_iface != WATCHER_FDO_IFACE {
+                dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownInterface", "unknown interface")
+                return
+            }
+            dbus_watcher_reply_get(mut d, msg, prop)
+        } else if member == "GetAll" {
+            let args = read_values(msg, 1u64)
+            let requested_iface = match args.get_cloned(0u64) {
+                .Some(v) => v.text(),
+                .None => "",
+            }
+            if requested_iface != WATCHER_IFACE && requested_iface != WATCHER_FDO_IFACE {
+                dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownInterface", "unknown interface")
+                return
+            }
+            dbus_watcher_reply_get_all(mut d, msg)
+        } else if member == "Set" {
+            dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.PropertyReadOnly", "watcher properties are read-only")
+        } else {
+            dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown properties method")
+        }
+    } else if iface == INTROSPECTABLE_IFACE {
+        if member == "Introspect" {
+            dbus_watcher_reply_introspect(mut d, msg)
+        } else {
+            dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown introspect method")
+        }
+    } else {
+        dbus_reply_error(d.tray_conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown method")
+    }
+}
+
+fn dbus_service_matches_sender(conn: u64, service: str, sender: str) -> bool needs { DbusHost } {
+    if sender.is_empty() || service == sender { return true }
+    if service.starts_with(":") { return false }
+    let args: Vec<DbusValue> = [.Str(service.clone())]
+    let values = call_method_values(
+        conn, DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "GetNameOwner", args, 1000i32, 1u64,
+    )
+    match values.get_cloned(0u64) {
+        .Some(v) => v.text() == sender,
+        .None => false,
+    }
 }
 
 fn dbus_handle_tray(mut d: DbusRuntime, msg: u64, mut changes: DbusChanges) needs { DbusHost } {
-    if DbusHost.message_type(msg) != DBUS_MESSAGE_SIGNAL { return }
+    let kind = DbusHost.message_type(msg)
+    if kind == DBUS_MESSAGE_METHOD_CALL {
+        dbus_handle_watcher_call(mut d, msg)
+        return
+    }
+    if kind != DBUS_MESSAGE_SIGNAL { return }
     let iface = message_text_field(msg, DBUS_FIELD_INTERFACE)
     let member = message_text_field(msg, DBUS_FIELD_MEMBER)
-    if iface == WATCHER_IFACE {
+    if iface == WATCHER_IFACE || iface == WATCHER_FDO_IFACE {
         if member == "StatusNotifierItemRegistered" {
             match dbus_first_text(msg) {
                 .Some(id) => dbus_item_registered(mut d, id),
@@ -406,9 +732,10 @@ fn dbus_handle_tray(mut d: DbusRuntime, msg: u64, mut changes: DbusChanges) need
     } else if iface == DBUS_IFACE && member == "NameOwnerChanged" {
         match name_owner_changed(msg) {
             .Some(ev) => {
-                if ev.name == WATCHER_SERVICE {
+                if (ev.name == WATCHER_SERVICE || ev.name == WATCHER_FDO_SERVICE)
+                    && !d.watcher_embedded {
                     // Any ownership change: the next poll re-announces the host
-                    // and re-reads the item list.
+                    // (or takes over the watcher if it disappeared).
                     d.tray_registered = false
                 }
                 if NameOwnerChanged.is_name_lost(ev.clone()) {
@@ -418,20 +745,29 @@ fn dbus_handle_tray(mut d: DbusRuntime, msg: u64, mut changes: DbusChanges) need
             .None => {}
         }
     } else if iface == ITEM_IFACE {
-        if member == "NewIcon" || member == "NewIconThemePath" {
+        if member == "NewIcon" || member == "NewAttentionIcon"
+            || member == "NewIconThemePath" || member == "NewStatus"
+            || member == "NewTitle" || member == "NewToolTip" || member == "NewMenu" {
             let path = message_text_field(msg, DBUS_FIELD_PATH)
-            dbus_refetch_path(mut d, path)
+            let sender = message_text_field(msg, DBUS_FIELD_SENDER)
+            dbus_refetch_path(mut d, sender, path)
         }
+    } else if iface == DBUSMENU_IFACE && member == "LayoutUpdated" {
+        // The open menu (if any) is refreshed on the next reconcile; flag a
+        // bar repaint so the hosted menu is not left stale.
+        changes.bar_dirty = true
     }
 }
 
-/// Refetch every known item whose object path matches a NewIcon signal.
-fn dbus_refetch_path(mut d: DbusRuntime, path: str) needs { DbusHost } {
+/// Refetch every known item whose object path matches an item signal and
+/// whose service is the signal's sender (directly or through GetNameOwner).
+fn dbus_refetch_path(mut d: DbusRuntime, sender: str, path: str) needs { DbusHost } {
     if path.is_empty() { return }
     for id in d.known_ids.view_of() {
         match parse_sni_id(id.clone()) {
             .Some((service, item_path)) => {
                 if item_path != path { continue }
+                if !dbus_service_matches_sender(d.tray_conn, service.clone(), sender.clone()) { continue }
                 let busy = false
                 for f in d.fetches.view_of() { if f.path == item_path { busy = true } }
                 if busy || d.fetches.len() >= DBUS_MAX_FETCHES { continue }
