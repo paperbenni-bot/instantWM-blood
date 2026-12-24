@@ -1,0 +1,933 @@
+namespace instantwm
+
+// Hover policy: resize-edge geometry, the passive hover offer state machine,
+// target resolution, and the runtime glue that publishes the offer/cursor.
+// Split from runtime/mouse_runtime.blood (W6). Ported from the Rust original:
+//   src/mouse/hover.rs + src/core_state/interactions/hover.rs
+//   src/mouse/resize.rs, src/types/input.rs (ResizeDirection/ResizeEdges)
+
+/// Pointer travel (Manhattan distance) before an armed tag click becomes a
+/// drag (Rust src/mouse/constants.rs).
+pub const DRAG_THRESHOLD: i32 = 5
+
+pub fn i32_abs(v: i32) -> i32 {
+    if v < 0 { 0 - v } else { v }
+}
+
+pub fn manhattan(a: Point, b: Point) -> i32 {
+    i32_abs(a.x - b.x) + i32_abs(a.y - b.y)
+}
+
+// ---------------------------------------------------------------------------
+// Floating resize edges
+// ---------------------------------------------------------------------------
+
+/// Which window edges the pointer is near. A corner sets two sides.
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub struct ResizeEdges { pub left: bool, pub right: bool, pub top: bool, pub bottom: bool }
+
+pub fn ResizeEdges.none() -> ResizeEdges {
+    ResizeEdges { left: false, right: false, top: false, bottom: false }
+}
+
+pub fn ResizeEdges.any(e: ResizeEdges) -> bool {
+    e.left || e.right || e.top || e.bottom
+}
+
+pub fn ResizeEdges.horizontal(e: ResizeEdges) -> bool { e.left || e.right }
+
+pub fn ResizeEdges.vertical(e: ResizeEdges) -> bool { e.top || e.bottom }
+
+/// Edges of `rect` within `threshold` pixels of `p`, or none when the point is
+/// away from every border. Points outside the rect but inside the threshold
+/// band still count (the pointer may sit just past the border).
+pub fn edge_hit(rect: Rect, p: Point, threshold: i32) -> ResizeEdges {
+    let t = if threshold < 0 { 0 } else { threshold }
+    let none = ResizeEdges.none()
+    if p.x < rect.x - t || p.x >= rect.x + rect.w + t { return none }
+    if p.y < rect.y - t || p.y >= rect.y + rect.h + t { return none }
+    ResizeEdges {
+        left: p.x <= rect.x + t,
+        right: p.x >= rect.x + rect.w - t,
+        top: p.y <= rect.y + t,
+        bottom: p.y >= rect.y + rect.h - t,
+    }
+}
+
+/// Cursor shape for an edge hit: a distinct side arrow or corner diagonal
+/// from the cursor vocabulary (runtime/backend.blood). Four sides, four
+/// corners and the default arrow make the nine hover shapes around a floating
+/// window.
+pub fn edge_cursor(e: ResizeEdges) -> u32 {
+    if !ResizeEdges.any(e) { return CURSOR_LEFT_PTR }
+    if e.left && e.top { return CURSOR_RESIZE_NW }
+    if e.right && e.top { return CURSOR_RESIZE_NE }
+    if e.left && e.bottom { return CURSOR_RESIZE_SW }
+    if e.right && e.bottom { return CURSOR_RESIZE_SE }
+    if e.left && !e.right { return CURSOR_RESIZE_W }
+    if e.right && !e.left { return CURSOR_RESIZE_E }
+    if e.top && !e.bottom { return CURSOR_RESIZE_N }
+    if e.bottom && !e.top { return CURSOR_RESIZE_S }
+    // Degenerate both-sides combinations cannot come from a hit, but keep a
+    // sensible axis cursor if a caller constructs them.
+    if ResizeEdges.horizontal(e) { return CURSOR_SB_H }
+    if ResizeEdges.vertical(e) { return CURSOR_SB_V }
+    CURSOR_LEFT_PTR
+}
+
+// ---------------------------------------------------------------------------
+// Hover offers (src/mouse/hover.rs + src/core_state/interactions/hover.rs)
+// ---------------------------------------------------------------------------
+//
+// The offer is the authoritative passive interaction: the cursor and a plain
+// press derive from it, never from an independent geometry probe. A floating
+// border is offered when the pointer came from that window's interior, when
+// the offer is already active, or - with the pointer over the desktop (root)
+// and nothing else to click - when it merely nears the exposed band. Leaving
+// the band clears both the offer and the remembered interior.
+//
+// Enter/leave hysteresis in one sentence: an active border offer renews
+// itself from its own window, and a cleared offer needs either a fresh
+// interior visit from physical motion or an unoccluded desktop approach.
+// Scene changes (`HoverTrigger.SceneChange`) revalidate an active offer but
+// never create one.
+
+/// The passive interaction offered before a press commits it (Rust
+/// core_state::HoverOffer). The sidebar variant is not modeled: this port has
+/// no sidebar gesture state.
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub enum HoverOffer {
+    None,
+    /// Pointer is in the resize border band of a floating-resizable window.
+    Resize { win: u32, edges: ResizeEdges },
+    /// Pointer is in an inner gap on an adjustable tiled-tree seam.
+    TreeResize { win: u32, edges: ResizeEdges },
+}
+
+pub fn HoverOffer.is_active(o: HoverOffer) -> bool { o != HoverOffer.None }
+
+/// The window and edges this offer names, if any.
+pub fn HoverOffer.target(o: HoverOffer) -> Option<(u32, ResizeEdges)> {
+    match o {
+        .Resize { win, edges } => Option<(u32, ResizeEdges)>.Some((win, edges)),
+        .TreeResize { win, edges } => Option<(u32, ResizeEdges)>.Some((win, edges)),
+        .None => Option<(u32, ResizeEdges)>.None,
+    }
+}
+
+/// The border-resize target only (Rust HoverOffer::resize_target): a tree-gap
+/// offer is deliberately not renewed from itself.
+pub fn HoverOffer.resize_target(o: HoverOffer) -> Option<(u32, ResizeEdges)> {
+    match o {
+        .Resize { win, edges } => Option<(u32, ResizeEdges)>.Some((win, edges)),
+        _ => Option<(u32, ResizeEdges)>.None,
+    }
+}
+
+/// The tiled-gap target only (Rust HoverOffer::tree_resize_target).
+pub fn HoverOffer.tree_resize_target(o: HoverOffer) -> Option<(u32, ResizeEdges)> {
+    match o {
+        .TreeResize { win, edges } => Option<(u32, ResizeEdges)>.Some((win, edges)),
+        _ => Option<(u32, ResizeEdges)>.None,
+    }
+}
+
+/// How many offers one value carries. The state is a single enum, so this is
+/// structural: it can never name two windows at once.
+pub fn HoverOffer.active_count(o: HoverOffer) -> u64 {
+    if HoverOffer.is_active(o) { 1u64 } else { 0u64 }
+}
+
+/// Cursor the offer projects (Rust InteractionProjection derived from
+/// HoverOffer): a resize shape on the offered edges, the arrow otherwise.
+pub fn HoverOffer.cursor(o: HoverOffer) -> u32 {
+    match o {
+        .Resize { edges, .. } => edge_cursor(edges),
+        .TreeResize { edges, .. } => edge_cursor(edges),
+        .None => CURSOR_LEFT_PTR,
+    }
+}
+
+/// Cursor the runtime actually shows for an offer. The top-middle third of a
+/// floating window's top border is the move handle (Rust `hover_drag_begin`
+/// maps a left press there to Move), so it projects the active move-drag
+/// cursor rather than the north resize arrow. Tree-gap top edges are real
+/// resize seams and keep their resize shape.
+pub fn HoverOffer.projected_cursor(o: HoverOffer) -> u32 {
+    match o {
+        .Resize { edges, .. } => {
+            if edges.top && !edges.bottom && !edges.left && !edges.right {
+                CURSOR_GRABBING
+            } else {
+                edge_cursor(edges)
+            }
+        }
+        .TreeResize { edges, .. } => edge_cursor(edges),
+        .None => CURSOR_LEFT_PTR,
+    }
+}
+
+/// The passive offer plus the window interior it remembers (Rust
+/// PointerInteractionState's hover fields).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct HoverState { pub offer: HoverOffer, pub origin: Option<u32> }
+
+pub fn HoverState.new() -> HoverState {
+    HoverState { offer: HoverOffer.None, origin: Option<u32>.None }
+}
+
+/// Replace the offer (Rust set_hover_offer): the remembered origin is always
+/// dropped first, and a captured interaction refuses new offers. Returns
+/// whether the offer actually changed.
+pub fn HoverState.set_offer(h: HoverState, offer: HoverOffer, captured: bool) -> (HoverState, bool) {
+    let next = HoverState { offer: h.offer, origin: Option<u32>.None }
+    if captured { return (next, false) }
+    if h.offer == offer { return (next, false) }
+    next.offer = offer
+    (next, true)
+}
+
+/// Clear the offer and the remembered origin (Rust clear_hover_offer).
+/// Returns whether an active offer was dropped.
+pub fn HoverState.clear(h: HoverState) -> (HoverState, bool) {
+    let next = HoverState { offer: h.offer, origin: Option<u32>.None }
+    if !HoverOffer.is_active(h.offer) { return (next, false) }
+    next.offer = HoverOffer.None
+    (next, true)
+}
+
+/// A captured interaction atomically invalidates the passive offer
+/// (Rust PointerInteractionState::begin).
+pub fn HoverState.begin_capture(h: HoverState) -> HoverState {
+    let (next, _) = HoverState.clear(h)
+    next
+}
+
+/// Visible border width of a client (negative/zero means no border).
+pub fn client_border_width(c: Client) -> i32 {
+    if c.border_width > 0 { c.border_width } else { 0 }
+}
+
+/// The outer rectangle of a client, borders included. Rust's with_borders
+/// keeps x/y and grows only the size. Both backends configure the window at
+/// this outer origin with the content size, drawing the border ring inside.
+pub fn client_total_rect(c: Client) -> Rect {
+    let b = client_border_width(c)
+    Rect { x: c.geo.x, y: c.geo.y, w: c.geo.w + 2 * b, h: c.geo.h + 2 * b }
+}
+
+/// The client content rectangle: outer origin inset by the border width on
+/// every side, with the modelled content size. Content pixels are strictly
+/// inside this rect; the visible border ring is the difference between the
+/// outer rect and this rect.
+pub fn client_content_rect(c: Client) -> Rect {
+    let b = client_border_width(c)
+    Rect { x: c.geo.x + b, y: c.geo.y + b, w: c.geo.w, h: c.geo.h }
+}
+
+/// The outer rectangle including the visible border ring.
+pub fn client_outer_rect(c: Client) -> Rect { client_total_rect(c) }
+
+/// Whether the client currently draws a visible border ring (a positive border
+/// width and no true fullscreen presentation).
+pub fn client_has_visible_border(c: Client) -> bool {
+    client_border_width(c) > 0 && !ClientMode.is_true_fullscreen(c.mode)
+}
+
+/// Exact visible border ring: inside the outer rect, outside the content rect.
+/// A border width of 0 (or fullscreen) has no visible ring.
+pub fn client_border_ring_contains(c: Client, p: Point) -> bool {
+    if !client_has_visible_border(c) { return false }
+    if !Rect.contains_point(client_outer_rect(c), p) { return false }
+    !Rect.contains_point(client_content_rect(c), p)
+}
+
+/// The 30 px outward band outside the outer rect. Strictly outside the outer
+/// rect: pixels inside the outer rect are either content (excluded) or the
+/// visible ring (handled by client_border_ring_contains).
+///
+/// Borderless floating clients (CSD/GTK windows whose motif hints remove the
+/// WM frame) still get this outward resize band; only fullscreen windows are
+/// excluded. Requiring a visible border here made every CSD window impossible
+/// to resize with the mouse.
+pub fn client_outward_band_contains(c: Client, p: Point, zone: i32) -> bool {
+    if ClientMode.is_true_fullscreen(c.mode) { return false }
+    if Rect.contains_point(client_outer_rect(c), p) { return false }
+    contains_resize_border_point(client_outer_rect(c), p, zone)
+}
+
+/// Whether `p` is a resize-border hit for a floating-resizable client: every
+/// pixel of the visible border ring plus the 30 px outward band, never a
+/// content pixel. Border width 0 keeps the outward band; fullscreen has none.
+pub fn client_resize_border_hit(c: Client, p: Point, zone: i32) -> bool {
+    if ClientMode.is_true_fullscreen(c.mode) { return false }
+    client_border_ring_contains(c, p) || client_outward_band_contains(c, p, zone)
+}
+
+/// Rust Rect::contains_resize_border_point: the strict interior is never a
+/// border, and the band extends `zone` px past every side.
+pub fn contains_resize_border_point(r: Rect, p: Point, zone: i32) -> bool {
+    if p.x > r.x && p.x < Rect.right(r) && p.y > r.y && p.y < Rect.bottom(r) { return false }
+    if p.y < r.y - zone || p.x < r.x - zone
+        || p.y > Rect.bottom(r) + zone || p.x > Rect.right(r) + zone {
+        return false
+    }
+    true
+}
+
+/// Rust Rect::is_at_top_middle_edge: the top band's middle third moves
+/// instead of resizing.
+pub fn is_at_top_middle_edge(r: Rect, p: Point, zone: i32) -> bool {
+    let at_top = p.y >= r.y - zone && p.y < r.y + zone
+    let in_middle_third = p.x >= r.x + r.w / 3 && p.x <= r.x + 2 * r.w / 3
+    at_top && in_middle_third
+}
+
+/// The monitor whose rectangle contains `p` (Rust
+/// monitor_intersecting_rect(point_rect)).
+pub fn monitor_under_point(m: Model, p: Point) -> Option<Monitor> {
+    for mon in m.monitors.view_of() {
+        if Rect.contains_point(mon.rect, p) { return Option<Monitor>.Some(mon.clone()) }
+    }
+    Option<Monitor>.None
+}
+
+/// Whether a monitor currently presents its tags as a tiled layout
+/// (Rust `PresentationMode::is_tiling`: Tiled and Maximized; only the
+/// Floating lens is free-positioned).
+pub fn monitor_is_tiling_layout(s: CoreState, mon_id: u64) -> bool {
+    match drag_view_of(s, mon_id) {
+        .Some(v) => v.1.presentation != .Floating,
+        .None => false,
+    }
+}
+
+/// A window may receive a floating resize offer when it is visible and the
+/// layout leaves it free: a normal floating window, or any window on a
+/// non-tiled presentation (Rust accepts_floating_resize).
+pub fn hover_accepts_floating_resize(s: CoreState, c: Client) -> bool {
+    let mon_id = match Model.monitor_of_client(s.model, c.win) { .Some(id) => id, .None => return false }
+    let mon = match monitor_by_id(s.model, mon_id) { .Some(m) => m, .None => return false }
+    if !Client.is_visible(c.clone(), Monitor.visible_tags(mon)) { return false }
+    ClientMode.is_normal_floating(c.mode) || !monitor_is_tiling_layout(s, mon_id)
+}
+
+/// Global bottom-to-top client order, one monitor projection after another
+/// (Rust layouts::global_z_order for the occlusion test).
+pub fn hover_global_z_order(m: Model) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for mon in m.monitors.view_of() {
+        for w in z_order_projection(m, mon.id).view_of() { out.push(w) }
+    }
+    out
+}
+
+/// Whether a visible client above `win` covers `p` (Rust
+/// point_occluded_above): a border seam hidden under another surface is
+/// never offered.
+pub fn hover_point_occluded_above(m: Model, win: u32, p: Point) -> bool {
+    let z = hover_global_z_order(m)
+    let above: Vec<u32> = []
+    let i = z.len()
+    while i > 0 {
+        i -= 1
+        let w = z.get(i) ?? 0u32
+        if w == win { break }
+        above.push(w)
+    }
+    for w in above.view_of() {
+        match managed_client_of(m, w) {
+            .Some(c) => {
+                match Model.monitor_of_client(m, c.win) {
+                    .Some(mon_id) => match monitor_by_id(m, mon_id) {
+                        .Some(mon) => {
+                            if Client.is_visible(c.clone(), Monitor.visible_tags(mon))
+                                && Rect.contains_point(client_total_rect(c), p) {
+                                return true
+                            }
+                        }
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+/// Whether a root y coordinate is inside a monitor's visible top bar (Rust
+/// Monitor::bar_contains_y: bar_y is the available rect's top).
+pub fn hover_bar_contains_y(mon: Monitor, y: i32) -> bool {
+    let h = if mon.bar_height > 1 { mon.bar_height } else { 1 }
+    y >= mon.available.y && y < mon.available.y + h && Monitor.shows_bar(mon)
+}
+
+/// Window and edges selected by the resize-border hit test.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct HoverResizeHit { pub win: u32, pub edges: ResizeEdges, pub geo: Rect }
+
+/// Validate a tracked window's border band against the pointer output,
+/// visibility, presentation and stacking (Rust resize_target_at).
+pub fn resize_target_at(s: CoreState, win: u32, root: Point) -> Option<HoverResizeHit> {
+    let pointer_mon = match monitor_under_point(s.model, root) {
+        .Some(m) => m,
+        .None => return Option<HoverResizeHit>.None,
+    };
+    let c = match managed_client_of(s.model, win) {
+        .Some(c) => c,
+        .None => return Option<HoverResizeHit>.None,
+    };
+    if hover_bar_contains_y(pointer_mon, root.y) {
+        return Option<HoverResizeHit>.None
+    }
+    if !hover_accepts_floating_resize(s, c.clone()) { return Option<HoverResizeHit>.None }
+    if !client_resize_border_hit(c.clone(), root, RESIZE_BORDER_ZONE) {
+        return Option<HoverResizeHit>.None
+    }
+    if hover_point_occluded_above(s.model, win, root) { return Option<HoverResizeHit>.None }
+    Option<HoverResizeHit>.Some(HoverResizeHit {
+        win,
+        edges: resize_edges_from_hit(Size { w: c.geo.w, h: c.geo.h }, Point { x: root.x - c.geo.x, y: root.y - c.geo.y }),
+        geo: c.geo,
+    })
+}
+
+/// Count tiling-tree members visible on one monitor.
+fn hover_tiled_count(mon: Monitor) -> u32 {
+    let sel = Monitor.visible_tags(mon.clone())
+    let n: u32 = 0
+    for c in mon.clients.view_of() {
+        if Client.is_tiling_tree_member(c.clone(), sel) { n += 1 }
+    }
+    n
+}
+
+/// Resolve an adjustable tiled-tree seam from a pointer position in an inner
+/// gap (Rust pointer_tree_gap_resize_target). Outer gaps keep desktop
+/// semantics, and any pixel over a visible client (borders included) is not a
+/// gap.
+pub fn pointer_tree_gap_resize_target(s: CoreState, p: Point) -> Option<(u32, ResizeEdges)> {
+    let mon = match monitor_under_point(s.model, p) {
+        .Some(m) => m,
+        .None => return Option<(u32, ResizeEdges)>.None,
+    };
+    let (mon, pt) = match drag_view_of(s, mon.id) {
+        .Some(v) => v,
+        .None => return Option<(u32, ResizeEdges)>.None,
+    };
+    if pt.presentation != .Tiled { return Option<(u32, ResizeEdges)>.None }
+    for owner in s.model.monitors.view_of() {
+        let sel = Monitor.visible_tags(owner.clone())
+        for c in owner.clients.view_of() {
+            if Client.is_visible(c.clone(), sel)
+                && Rect.contains_point(client_total_rect(c.clone()), p) {
+                return Option<(u32, ResizeEdges)>.None
+            }
+        }
+    }
+    let work = Monitor.work_rect(mon.clone())
+    let inner = s.config.layout.inner_gap
+    if pt.tree.leaves().len() <= 1 || inner <= 0 || !Rect.contains_point(work, p) {
+        return Option<(u32, ResizeEdges)>.None
+    }
+    let gaps_on = !s.config.layout.smart_gaps || hover_tiled_count(mon) > 1
+    for (win, slot) in pt.tree.assign(work).view_of() {
+        if !Rect.contains_point(slot, p) { continue }
+        // Removing only the inner gap distinguishes a real gap from content,
+        // borders and unused pixels at the work-area edge.
+        let gapped = apply_gaps(slot, work, inner, 0, gaps_on)
+        if Rect.contains_point(gapped, p) { return Option<(u32, ResizeEdges)>.None }
+        let c = match managed_client_of(s.model, win) {
+            .Some(c) => c,
+            .None => return Option<(u32, ResizeEdges)>.None,
+        };
+        let hit = Point { x: p.x - c.geo.x, y: p.y - c.geo.y }
+        let size = Size { w: c.geo.w, h: c.geo.h }
+        let req = resize_edges_from_hit(size, hit)
+        let edges = available_resize_edges(
+            req,
+            tree_can_resize_side(pt.tree.clone(), win, .Left),
+            tree_can_resize_side(pt.tree.clone(), win, .Right),
+            tree_can_resize_side(pt.tree.clone(), win, .Top),
+            tree_can_resize_side(pt.tree.clone(), win, .Bottom),
+            hit, size,
+        );
+        if ResizeEdges.any(edges) {
+            return Option<(u32, ResizeEdges)>.Some((win, edges))
+        }
+        return Option<(u32, ResizeEdges)>.None
+    }
+    Option<(u32, ResizeEdges)>.None
+}
+
+/// A visible border-ring hit: floating resize or tiled tree resize.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum BorderRingTarget {
+    Floating { win: u32, edges: ResizeEdges, geo: Rect },
+    Tiled { win: u32, edges: ResizeEdges },
+}
+
+/// Edges of a tiled client's visible border ring at `root`: exact ring pixels
+/// only (never content, border 0 or fullscreen), narrowed to sides where the
+/// tiling tree actually has a seam (`tree_can_resize_side`). Occluded or
+/// bar-covered pixels are not targets.
+pub fn tiled_border_resize_edges_at(s: CoreState, win: u32, root: Point) -> ResizeEdges {
+    let pointer_mon = match monitor_under_point(s.model, root) {
+        .Some(m) => m,
+        .None => return ResizeEdges.none(),
+    };
+    let c = match managed_client_of(s.model, win) {
+        .Some(c) => c,
+        .None => return ResizeEdges.none(),
+    };
+    if hover_bar_contains_y(pointer_mon, root.y) { return ResizeEdges.none() }
+    let mon_id = match Model.monitor_of_client(s.model, win) {
+        .Some(id) => id,
+        .None => return ResizeEdges.none(),
+    };
+    let mon = match monitor_by_id(s.model, mon_id) {
+        .Some(m) => m,
+        .None => return ResizeEdges.none(),
+    };
+    if !Client.is_visible(c.clone(), Monitor.visible_tags(mon)) { return ResizeEdges.none() }
+    if !ClientMode.is_normal_tiling(c.mode) { return ResizeEdges.none() }
+    if !client_border_ring_contains(c.clone(), root) { return ResizeEdges.none() }
+    if hover_point_occluded_above(s.model, win, root) { return ResizeEdges.none() }
+    tiled_resize_edges_at(s, win, root)
+}
+
+/// Topmost exposed visible border ring at `root`, for floating and tiled
+/// clients. The scan follows the global z-order top to bottom and stops at the
+/// first visible client whose outer rect contains the point: content of a top
+/// window hides every lower ring, while the topmost window's own ring is
+/// offered directly (no interior visit needed).
+pub fn visible_border_ring_target(s: CoreState, root: Point) -> Option<BorderRingTarget> {
+    let pointer_mon = match monitor_under_point(s.model, root) {
+        .Some(m) => m,
+        .None => return Option<BorderRingTarget>.None,
+    };
+    if hover_bar_contains_y(pointer_mon, root.y) {
+        return Option<BorderRingTarget>.None
+    }
+    let z = hover_global_z_order(s.model)
+    let i = z.len()
+    while i > 0 {
+        i -= 1
+        let win = z.get(i) ?? 0u32
+        let c = match managed_client_of(s.model, win) {
+            .Some(c) => c,
+            .None => continue,
+        };
+        let mon_id = match Model.monitor_of_client(s.model, win) {
+            .Some(id) => id,
+            .None => continue,
+        };
+        let mon = match monitor_by_id(s.model, mon_id) {
+            .Some(m) => m,
+            .None => continue,
+        };
+        if !Client.is_visible(c.clone(), Monitor.visible_tags(mon)) { continue }
+        if !Rect.contains_point(client_total_rect(c.clone()), root) { continue }
+        // Topmost visible surface at the point: only its own ring can be hit.
+        if client_border_ring_contains(c.clone(), root) {
+            if hover_accepts_floating_resize(s, c.clone()) {
+                let edges = resize_edges_from_hit(
+                    Size { w: c.geo.w, h: c.geo.h },
+                    Point { x: root.x - c.geo.x, y: root.y - c.geo.y },
+                )
+                return Option<BorderRingTarget>.Some(BorderRingTarget.Floating {
+                    win, edges, geo: c.geo,
+                })
+            }
+            let edges = tiled_border_resize_edges_at(s, win, root)
+            if ResizeEdges.any(edges) {
+                return Option<BorderRingTarget>.Some(BorderRingTarget.Tiled { win, edges })
+            }
+        }
+        return Option<BorderRingTarget>.None
+    }
+    Option<BorderRingTarget>.None
+}
+
+/// The outcome of one hover-offer sample.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct HoverUpdate { pub state: HoverState, pub target: Option<u32> }
+
+/// Remember the interior of `hovered` when the pointer is in it and the
+/// window can take a floating resize (Rust's resize_hover_origin filter).
+fn hover_origin_candidate(
+    s: CoreState, hovered: Option<u32>, origin: Option<u32>, physical: bool, root: Point,
+) -> Option<u32> {
+    match hovered {
+        .Some(win) => {
+            if !physical && origin != Option<u32>.Some(win) { return Option<u32>.None }
+            let c = match managed_client_of(s.model, win) { .Some(c) => c, .None => return Option<u32>.None };
+            if !hover_accepts_floating_resize(s, c.clone()) { return Option<u32>.None }
+            // Only content pixels remember the interior; border-ring and band
+            // pixels are resize handles, never an interior origin.
+            if !Rect.contains_point(client_content_rect(c), root) { return Option<u32>.None }
+            Option<u32>.Some(win)
+        }
+        .None => Option<u32>.None,
+    }
+}
+
+/// Topmost exposed floating border at a root point on the desktop. With no
+/// client surface owning the point there is nothing else to click, so the
+/// band itself is a candidate (the Rust border scan before the origin
+/// hysteresis). Global z-order is scanned top to bottom and the scan stops at
+/// the first visible surface, so a seam hidden under another window is never
+/// offered.
+fn hover_root_border_target(s: CoreState, root: Point) -> Option<HoverResizeHit> {
+    let z = hover_global_z_order(s.model)
+    let i = z.len()
+    while i > 0 {
+        i -= 1
+        let win = z.get(i) ?? 0u32
+        match resize_target_at(s, win, root) {
+            .Some(hit) => return Option<HoverResizeHit>.Some(hit),
+            .None => {}
+        }
+        match managed_client_of(s.model, win) {
+            .Some(c) => match Model.monitor_of_client(s.model, c.win) {
+                .Some(mon_id) => match monitor_by_id(s.model, mon_id) {
+                    .Some(mon) => {
+                        if Client.is_visible(c.clone(), Monitor.visible_tags(mon))
+                            && Rect.contains_point(client_total_rect(c), root) {
+                            return Option<HoverResizeHit>.None
+                        }
+                    }
+                    .None => {}
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    Option<HoverResizeHit>.None
+}
+
+/// One passive hover sample (Rust update_resize_offer_at). `hovered` is the
+/// managed window under the pointer as resolved by the backend hit test;
+/// `captured` is whether a pointer interaction already owns the pointer.
+pub fn hover_offer_update(
+    s: CoreState, h: HoverState, root: Point, hovered: Option<u32>,
+    trigger: HoverTrigger, captured: bool,
+) -> HoverUpdate {
+    if captured { return HoverUpdate { state: h, target: Option<u32>.None } }
+    let physical = trigger == .PointerMotion
+    let origin = h.origin
+    // An active border offer renews from its own window; only physical motion
+    // may start from the remembered interior (a tree-gap offer is not
+    // renewed from itself, Rust hover_offer().resize_target()).
+    let candidate: Option<u32> = match HoverOffer.resize_target(h.offer) {
+        .Some((win, _)) => Option<u32>.Some(win),
+        .None => if physical { origin } else { Option<u32>.None },
+    }
+    let offer: HoverOffer = .None
+    let target: Option<u32> = .None
+    let next_origin: Option<u32> = .None
+    let tracked: Option<HoverResizeHit> = match candidate {
+        .Some(win) => resize_target_at(s, win, root),
+        .None => Option<HoverResizeHit>.None,
+    }
+    match tracked {
+        .Some(resized) => {
+            offer = .Resize { win: resized.win, edges: resized.edges }
+            target = .Some(resized.win)
+        }
+        .None => {
+            // A visible border ring is a direct handle on the topmost client
+            // (floating resize or tiled tree resize); no interior visit is
+            // needed because the ring itself is exposed, not a hidden seam.
+            match visible_border_ring_target(s, root) {
+                .Some(.Floating { win, edges, .. }) => {
+                    offer = .Resize { win, edges }
+                    target = .Some(win)
+                }
+                .Some(.Tiled { win, edges }) => {
+                    offer = .TreeResize { win, edges }
+                    target = .Some(win)
+                }
+                .None => {
+                    // Desktop approach: nothing is under the pointer, so the
+                    // exposed outward band may arm directly. Over any client
+                    // surface the origin hysteresis below still applies.
+                    let band: Option<HoverResizeHit> = if physical && hovered.is_none() {
+                        hover_root_border_target(s, root)
+                    } else {
+                        Option<HoverResizeHit>.None
+                    }
+                    match band {
+                        .Some(resized) => {
+                            offer = .Resize { win: resized.win, edges: resized.edges }
+                            target = .Some(resized.win)
+                        }
+                        .None => match pointer_tree_gap_resize_target(s, root) {
+                            .Some((w, edges)) => {
+                                offer = .TreeResize { win: w, edges }
+                                target = .Some(w)
+                            }
+                            .None => {
+                                next_origin = hover_origin_candidate(
+                                    s, hovered, origin, physical, root,
+                                )
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+    // set_hover_offer drops the origin first; the sample then remembers the
+    // interior it may have found.
+    let (state, _) = HoverState.set_offer(h, offer, false)
+    state.origin = next_origin
+    HoverUpdate { state, target }
+}
+
+/// What a plain press commits from the offer (Rust hover_drag_begin).
+@derive(std.Eq, std.Show, std.Copy)
+pub enum HoverPressPlan {
+    /// No offer owns the press: fall through to focus/bindings/replay.
+    None,
+    /// The tracked border offer no longer validates: clear it, fall through.
+    Stale,
+    Move { win: u32 },
+    Resize { win: u32, edges: ResizeEdges },
+    TreeResize { win: u32, edges: ResizeEdges },
+    Close { win: u32 },
+}
+
+/// Resolve a press against the current offer. Middle closes a border offer,
+/// right always moves, left resizes unless it is the top-middle edge (which
+/// moves), and a tiled-gap offer only accepts left/right.
+///
+/// Intentional UX decisions (matching the Rust original):
+/// - Right-drag on a floating border is a *move*, never a resize.
+/// - Middle-click on a floating border closes the window.
+/// - The top-middle third of the top border is a move handle, not a resize
+///   edge, and its hover cursor is the move-drag cursor.
+pub fn hover_press_plan(s: CoreState, offer: HoverOffer, root: Point, button: u8) -> HoverPressPlan {
+    match offer {
+        .TreeResize { win, .. } => {
+            if button != 1u8 && button != 3u8 { return HoverPressPlan.None }
+            // Revalidate the seam under the press: either the visible border
+            // ring of `win` or an inner gap seam naming `win`. A stale offer
+            // over content never starts a resize.
+            let ring_edges = tiled_border_resize_edges_at(s, win, root)
+            let live = if ResizeEdges.any(ring_edges) {
+                ring_edges
+            } else {
+                match pointer_tree_gap_resize_target(s, root) {
+                    .Some((w, edges)) => if w == win { edges } else { ResizeEdges.none() },
+                    .None => ResizeEdges.none(),
+                }
+            }
+            if !ResizeEdges.any(live) { return HoverPressPlan.Stale }
+            HoverPressPlan.TreeResize { win, edges: live }
+        }
+        .Resize { win, .. } => {
+            let hit = match resize_target_at(s, win, root) {
+                .Some(h) => h,
+                .None => return HoverPressPlan.Stale,
+            };
+            if button == 2u8 { return HoverPressPlan.Close { win: hit.win } }
+            if button != 1u8 && button != 3u8 { return HoverPressPlan.None }
+            if button == 3u8 || is_at_top_middle_edge(hit.geo, root, RESIZE_BORDER_ZONE) {
+                HoverPressPlan.Move { win: hit.win }
+            } else {
+                HoverPressPlan.Resize { win: hit.win, edges: hit.edges }
+            }
+        }
+        .None => HoverPressPlan.None,
+    }
+}
+
+/// Direct visible-border-ring press without a prior hover offer. Only the
+/// exact visible ring counts (never content, never the outward band), so a
+/// synthetic press with no motion on a colored border still starts the
+/// appropriate resize/move/close while a content press falls through.
+pub fn direct_border_press_plan(s: CoreState, root: Point, button: u8) -> HoverPressPlan {
+    match visible_border_ring_target(s, root) {
+        .Some(.Floating { win, edges, geo }) => {
+            if button == 2u8 { return HoverPressPlan.Close { win } }
+            if button != 1u8 && button != 3u8 { return HoverPressPlan.None }
+            if button == 3u8 || is_at_top_middle_edge(geo, root, RESIZE_BORDER_ZONE) {
+                HoverPressPlan.Move { win }
+            } else {
+                HoverPressPlan.Resize { win, edges }
+            }
+        }
+        .Some(.Tiled { win, edges }) => {
+            if button == 1u8 || button == 3u8 {
+                HoverPressPlan.TreeResize { win, edges }
+            } else {
+                HoverPressPlan.None
+            }
+        }
+        .None => HoverPressPlan.None,
+    }
+}
+
+/// Whether any visible client on the selected monitor is tiled (Rust
+/// has_visible_tiled_client).
+pub fn has_visible_tiled_client(s: CoreState) -> bool {
+    let mon = match CoreState.selected_monitor(s) { .Some(m) => m, .None => return false }
+    let pt = match mon.per_tag.lookup(Monitor.selected_tags(mon.clone())) {
+        .Some(p) => p,
+        .None => PerTagState.new(),
+    }
+    if pt.presentation == .Floating { return false }
+    let sel = Monitor.visible_tags(mon.clone())
+    for c in mon.clients.view_of() {
+        if Client.is_visible(c.clone(), sel) && !ClientMode.is_normal_floating(c.mode) { return true }
+    }
+    false
+}
+
+/// The X11-historical focus rule for a resize offer (Rust
+/// focus_resize_offer): normal "focus follows mouse" only (the Rust rule
+/// checks the physical-motion trigger regardless of why the offer was
+/// reevaluated), not the current window, and not while a tiled layout has
+/// visible tiles.
+pub fn hover_offer_focus_target(s: CoreState, offer: HoverOffer) -> Option<u32> {
+    let win = match HoverOffer.target(offer) { .Some((w, _)) => w, .None => return Option<u32>.None }
+    if !ffm_allows(s.config.window.ffm, .PointerMotion) { return Option<u32>.None }
+    if CoreState.selected_window(s) == Option<u32>.Some(win) { return Option<u32>.None }
+    match CoreState.client(s.clone(), win) {
+        .Some(c) => if c.never_focus { return Option<u32>.None },
+        .None => return Option<u32>.None,
+    }
+    if has_visible_tiled_client(s) { return Option<u32>.None }
+    Option<u32>.Some(win)
+}
+
+// ---- runtime glue ----
+
+/// Replace the runtime offer (Rust set_hover_offer): always drops the
+/// remembered origin, refuses while a gesture is captured.
+pub fn set_hover_offer(mut rt: Runtime, offer: HoverOffer) -> bool {
+    let captured = pointer_gesture_active(rt)
+    let (state, changed) = HoverState.set_offer(
+        HoverState { offer: rt.hover_offer, origin: rt.resize_hover_origin }, offer, captured,
+    )
+    rt.hover_offer = state.offer
+    rt.resize_hover_origin = state.origin
+    changed
+}
+
+/// Clear the runtime offer and remembered interior. Also releases the
+/// hover-offer pointer grab when no active drag owns it.
+pub fn clear_hover_offer(mut rt: Runtime) needs { Backend } {
+    let was_active = HoverOffer.is_active(rt.hover_offer)
+    let (state, _) = HoverState.clear(
+        HoverState { offer: rt.hover_offer, origin: rt.resize_hover_origin },
+    )
+    rt.hover_offer = state.offer
+    rt.resize_hover_origin = state.origin
+    if was_active && !pointer_gesture_active(rt) {
+        Backend.ungrab_drag_pointer()
+    }
+}
+
+/// Clear the offer/origin when they name a window that is going away (Rust
+/// client lifecycle's hover invalidation).
+pub fn hover_forget_window(mut rt: Runtime, win: u32) needs { Backend } {
+    let named = rt.resize_hover_origin == Option<u32>.Some(win)
+    match HoverOffer.target(rt.hover_offer) {
+        .Some((w, _)) => if w == win { named = true },
+        .None => {}
+    }
+    if named { clear_hover_offer(mut rt) }
+}
+
+/// Feed one pointer sample to the hover offer and project its cursor.
+/// Returns the resize target the offer names, if any.
+pub fn update_hover_offer(mut rt: Runtime, x: i32, y: i32, trigger: HoverTrigger) -> Option<u32> needs { Backend } {
+    let captured = pointer_gesture_active(rt)
+    let p = Point { x, y }
+    let hovered = client_at_root(rt.state, p)
+    let before = rt.hover_offer
+    let update = hover_offer_update(
+        rt.state,
+        HoverState { offer: rt.hover_offer, origin: rt.resize_hover_origin },
+        p, hovered, trigger, captured,
+    )
+    rt.hover_offer = update.state.offer
+    rt.resize_hover_origin = update.state.origin
+    if !captured {
+        let old_cursor = HoverOffer.projected_cursor(before)
+        let new_cursor = HoverOffer.projected_cursor(rt.hover_offer)
+        set_pointer_cursor(mut rt, new_cursor)
+        // Rust owns the pointer while a hover offer is active so the resize
+        // cursor stays visible over other clients and the commit press routes
+        // to the WM. Release as soon as the offer clears (unless a drag took
+        // the grab over).
+        if HoverOffer.is_active(rt.hover_offer) {
+            if !HoverOffer.is_active(before) || old_cursor != new_cursor {
+                Backend.grab_drag_pointer(new_cursor)
+            }
+        } else if HoverOffer.is_active(before) {
+            Backend.ungrab_drag_pointer()
+        }
+    }
+    update.target
+}
+
+/// Focus `win` on its monitor and put it on top (the commit preamble of Rust
+/// hover_drag_begin).
+fn hover_focus_raise(mut rt: Runtime, win: u32) -> Vec<Effect> {
+    let mon_id = match Model.monitor_of_client(rt.state.model, win) {
+        .Some(id) => id,
+        .None => return [],
+    };
+    let fx = focus_resolve_commit(mut rt.state, mon_id, Option<u32>.Some(win))
+    let out = fx
+    let mi = match Model.monitor_index(rt.state.model, mon_id) { .Some(i) => i, .None => return out }
+    let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return out }
+    mon.raise_client(win)
+    let _ = Model.update_monitor_at(mut rt.state.model, mi, move mon)
+    out.push(.RaiseWin(win))
+    out
+}
+/// The resize edges of the topmost visible floating window near `p`, if any.
+pub fn floating_edges_at(s: CoreState, p: Point) -> ResizeEdges {
+    let threshold = s.config.window.snap_threshold
+    for mon in s.model.monitors.view_of() {
+        let sel = Monitor.visible_tags(mon.clone())
+        for c in mon.clients.view_of() {
+            if c.mode.placement != .Floating { continue }
+            if !Client.is_visible(c.clone(), sel) { continue }
+            let edges = edge_hit(c.geo, p, threshold)
+            if ResizeEdges.any(edges) { return edges }
+        }
+    }
+    ResizeEdges.none()
+}
+
+/// Request one cursor shape, remembering it so a motion burst does not flood
+/// the backend with identical requests.
+pub fn set_pointer_cursor(mut rt: Runtime, shape: u32) needs { Backend } {
+    if shape != rt.last_cursor {
+        rt.last_cursor = shape
+        Backend.set_cursor(shape)
+    }
+}
+
+/// Put the pointer cursor back after a gesture (release, cancel or escape).
+pub fn restore_pointer_cursor(mut rt: Runtime) needs { Backend } {
+    set_pointer_cursor(mut rt, CURSOR_LEFT_PTR)
+}
+
+/// Project the current hover offer onto the pointer cursor (only when it
+/// changes, so a motion burst does not flood the backend). The offer is the
+/// authority: `update_hover_offer` decides it from geometry and hysteresis,
+/// this only presents it. Kept as a named step for callers that only need the
+/// presentation reconciled.
+pub fn update_resize_cursor(mut rt: Runtime, x: i32, y: i32) needs { Backend } {
+    let _ = (x, y)
+    set_pointer_cursor(mut rt, HoverOffer.projected_cursor(rt.hover_offer))
+}

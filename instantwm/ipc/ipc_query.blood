@@ -1,0 +1,344 @@
+namespace instantwm
+
+// IPC snapshot projection from CoreState (monitors, tags, windows, layouts,
+// keybinds, modes, config entries). Split from ipc/ipc_server.blood (W6).
+
+// ---------------------------------------------------------------------------
+// Snapshot from CoreState
+// ---------------------------------------------------------------------------
+
+pub fn ipc_monitors(s: CoreState) -> Vec<MonitorInfo> {
+    let out: Vec<MonitorInfo> = []
+    let position: u64 = 0
+    for mon in s.model.monitors.view_of() {
+        out.push(MonitorInfo {
+            id: mon.id,
+            position,
+            backend_index: mon.num,
+            name: mon.name.clone(),
+            width: mon.rect.w,
+            height: mon.rect.h,
+            x: mon.rect.x,
+            y: mon.rect.y,
+            is_selected: mon.id == s.model.selected_mon,
+            vrr_support: .Unsupported,
+            vrr_mode: Option<str>.None,
+            vrr_enabled: false,
+            mirrors: [],
+            requested_mirrors: [],
+        })
+        position += 1
+    }
+    out
+}
+
+pub fn ipc_tags(s: CoreState) -> Vec<TagInfo> {
+    let out: Vec<TagInfo> = []
+    let mon = match CoreState.selected_monitor(s) { .Some(m) => m, .None => return out }
+    let occupied = Monitor.occupied_tags(mon)
+    let selected = Monitor.selected_tags(mon)
+    let index: u32 = 0
+    for t in mon.tags.view_of() {
+        let mask = tag_single(index + 1)
+        out.push(TagInfo {
+            index,
+            name: Option<str>.Some(t.name.clone()),
+            icon: if t.icon.is_empty() { Option<str>.None } else { Option<str>.Some(t.icon.clone()) },
+            label: Tag.display_label(t.clone(), s.config.tags.show_icons),
+            occupied: tag_intersects(occupied, mask),
+            selected: tag_intersects(selected, mask),
+        })
+        index += 1
+    }
+    out
+}
+
+fn ipc_presentation(mode: ClientMode) -> str {
+    match mode.presentation {
+        .Normal => "normal",
+        .Maximized => "maximized",
+        .FakeArmed { .. } => "fake-armed",
+        .RealFullscreen { .. } => "real-fullscreen",
+        .FakeActive { .. } => "fake-active",
+    }
+}
+
+fn ipc_mode_summary(mode: ClientMode) -> str {
+    let placement = match mode.placement { .Tiling => "tiling", .Floating => "floating" }
+    "${placement}/${ipc_presentation(mode)}"
+}
+
+fn ipc_window_state(c: Client) -> WindowState {
+    WindowState {
+        placement: match c.mode.placement { .Tiling => "tiling", .Floating => "floating" },
+        presentation: ipc_presentation(c.mode),
+        sticky: c.is_sticky,
+        hidden: c.is_hidden,
+        urgent: c.is_urgent,
+        locked: c.is_locked,
+        fixed_size: c.is_fixed_size,
+        never_focus: c.never_focus,
+    }
+}
+
+fn ipc_scratchpad(mon: Monitor, c: Client) -> Option<ScratchpadInfo> {
+    match c.scratchpad.clone() {
+        .Some(sp) => Option<ScratchpadInfo>.Some(ScratchpadInfo {
+            name: sp.name.clone(),
+            visible: Client.is_scratchpad_visible(c),
+            window_id: Option<u32>.Some(c.win),
+            monitor: Option<u64>.Some(mon.id),
+            x: Option<i32>.Some(c.geo.x),
+            y: Option<i32>.Some(c.geo.y),
+            width: Option<i32>.Some(c.geo.w),
+            height: Option<i32>.Some(c.geo.h),
+            mode: ipc_mode_summary(c.mode),
+            direction: match sp.direction {
+                .Some(d) => Option<str>.Some(EdgeDirection.as_str(d)),
+                .None => Option<str>.None,
+            },
+        }),
+        .None => Option<ScratchpadInfo>.None,
+    }
+}
+
+fn ipc_size_hints(c: Client) -> Option<SizeHintsInfo> {
+    if !c.size_hints_valid { return Option<SizeHintsInfo>.None }
+    let h = c.size_hints
+    Option<SizeHintsInfo>.Some(SizeHintsInfo {
+        min_width: Option<i32>.Some(h.min_width),
+        min_height: Option<i32>.Some(h.min_height),
+        max_width: Option<i32>.Some(h.max_width),
+        max_height: Option<i32>.Some(h.max_height),
+        base_width: Option<i32>.Some(h.base_width),
+        base_height: Option<i32>.Some(h.base_height),
+        width_increment: Option<i32>.Some(h.width_inc),
+        height_increment: Option<i32>.Some(h.height_inc),
+    })
+}
+
+fn ipc_window_info(
+    s: CoreState, mon: Monitor, position: u64, c: Client,
+    protocols: Map<u32, WindowProtocol>,
+) -> WindowInfo {
+    let focused = s.model.selected_mon == mon.id && match mon.selected {
+        .Some(w) => w == c.win,
+        .None => false,
+    }
+    let protocol = match protocols.lookup(c.win) {
+        .Some(p) => p,
+        .None => WindowProtocol.X11,
+    }
+    WindowInfo {
+        id: c.win,
+        title: c.title.clone(),
+        protocol: protocol,
+        monitor_position: position,
+        tags: c.tags,
+        geometry: c.geo,
+        border_width: c.border_width,
+        state: ipc_window_state(c.clone()),
+        is_focused: focused,
+        scratchpad: ipc_scratchpad(mon, c.clone()),
+        size_hints: ipc_size_hints(c),
+    }
+}
+
+pub fn ipc_windows(s: CoreState) -> Vec<WindowInfo> {
+    ipc_windows_with_protocols(s, Map.new())
+}
+
+pub fn ipc_windows_with_protocols(
+    s: CoreState, protocols: Map<u32, WindowProtocol>,
+) -> Vec<WindowInfo> {
+    let out: Vec<WindowInfo> = []
+    let position: u64 = 0
+    for mon in s.model.monitors.view_of() {
+        for c in mon.clients.view_of() {
+            out.push(ipc_window_info(s, mon.clone(), position, c.clone(), protocols.clone()))
+        }
+        position += 1
+    }
+    out
+}
+
+fn monitor_layout_command(mon: Monitor) -> LayoutCommand {
+    let sel = Monitor.selected_tags(mon)
+    let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+    current_layout_command(pt)
+}
+
+pub fn ipc_layouts(s: CoreState) -> Vec<LayoutInfo> {
+    let out: Vec<LayoutInfo> = []
+    let active = match CoreState.selected_monitor(s) {
+        .Some(mon) => monitor_layout_command(mon),
+        .None => LayoutCommand.Tile,
+    }
+    for cmd in LayoutCommand.cycle_order().view_of() {
+        out.push(LayoutInfo {
+            name: LayoutCommand.name(cmd),
+            label: LayoutCommand.label(cmd),
+            symbol: LayoutCommand.symbol(cmd),
+            is_active: cmd == active,
+        })
+    }
+    out
+}
+
+pub fn ipc_layout_status(s: CoreState) -> Option<LayoutStatusInfo> {
+    let mon = match CoreState.selected_monitor(s) { .Some(m) => m, .None => return Option<LayoutStatusInfo>.None }
+    let sel = Monitor.selected_tags(mon)
+    let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+    let cmd = current_layout_command(pt.clone())
+    let presentation = match pt.presentation {
+        .Tiled => "tiled",
+        .Floating => "floating",
+        .Maximized => "maximized",
+    }
+    Option<LayoutStatusInfo>.Some(LayoutStatusInfo {
+        monitor_id: mon.id,
+        presentation,
+        layout: LayoutInfo {
+            name: LayoutCommand.name(cmd),
+            label: LayoutCommand.label(cmd),
+            symbol: LayoutCommand.symbol(cmd),
+            is_active: true,
+        },
+    })
+}
+
+/// Reverse keysym lookup for KeybindInfo.key: named keys first, then a
+/// printable scalar, then the decimal keysym.
+pub fn keysym_label(keysym: u32) -> str {
+    let names: Vec<str> = [
+        "Return", "Escape", "Tab", "space", "BackSpace", "Delete", "Insert",
+        "Home", "End", "Prior", "Next", "Left", "Up", "Right", "Down",
+        "Shift_L", "Control_L", "Alt_L", "Super_L", "Menu",
+    ]
+    for n in names.view_of() {
+        if keysym_from_name(n.clone()) == Option<u32>.Some(keysym) { return n.lower() }
+    }
+    if keysym >= 32u32 && keysym < 127u32 { return std.text.from_scalar(keysym) }
+    "${keysym}"
+}
+
+fn keybind_info(k: Keybind, mode: Option<str>) -> KeybindInfo {
+    KeybindInfo {
+        modifiers: std.text.join(mod_display_names(k.mods), "+"),
+        key: keysym_label(k.keysym),
+        action: KeyAction.describe(k.action.clone()),
+        mode: mode.clone(),
+        origin: match k.origin { .CompiledDefault => "CompiledDefault", .User => "User" },
+    }
+}
+
+pub fn ipc_keybinds(s: CoreState) -> Vec<KeybindInfo> {
+    let out: Vec<KeybindInfo> = []
+    for k in s.config.global_keybinds.view_of() {
+        out.push(keybind_info(k.clone(), Option<str>.None))
+    }
+    for k in s.config.desktop_keybinds.view_of() {
+        out.push(keybind_info(k.clone(), Option<str>.Some("desktop")))
+    }
+    s.config.modes.for_each { (name: str, mode: ModeCfg) -> () =>
+        for k in mode.keybinds.view_of() {
+            out.push(keybind_info(k.clone(), Option<str>.Some(name.clone())))
+        }
+    }
+    out
+}
+
+pub fn ipc_modes(s: CoreState) -> Vec<ModeInfo> {
+    let out: Vec<ModeInfo> = []
+    let active = ActiveMode.name(s.mode.clone())
+    s.config.modes.for_each { (_key: str, mode: ModeCfg) -> () =>
+        out.push(ModeInfo {
+            name: mode.name.clone(),
+            description: if mode.description.is_empty() { Option<str>.None } else { Option<str>.Some(mode.description.clone()) },
+            is_active: mode.name == active,
+        })
+    }
+    out
+}
+
+pub fn ipc_config_values(cfg: EffectiveConfig) -> Vec<ConfigEntry> {
+    let out: Vec<ConfigEntry> = []
+    for pair in config_list(cfg, Option<str>.None).view_of() {
+        out.push(ConfigEntry { key: pair.0.clone(), value: pair.1.clone() })
+    }
+    out
+}
+
+pub fn ipc_keyboard_layouts(cfg: EffectiveConfig, active: u64) -> Vec<KeyboardLayoutInfo> {
+    let out: Vec<KeyboardLayoutInfo> = []
+    let index: u64 = 0
+    for layout in cfg.keyboard.layouts.view_of() {
+        out.push(KeyboardLayoutInfo {
+            name: layout.name.clone(),
+            variant: layout.variant.clone(),
+            is_active: index == active,
+        })
+        index += 1
+    }
+    out
+}
+
+pub fn ipc_scratchpads(s: CoreState) -> Vec<ScratchpadInfo> {
+    let out: Vec<ScratchpadInfo> = []
+    for mon in s.model.monitors.view_of() {
+        for c in mon.clients.view_of() {
+            match ipc_scratchpad(mon.clone(), c.clone()) {
+                .Some(sp) => out.push(sp),
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+/// Everything handle_query needs, assembled from live state. The backend name
+/// defaults to x11; the runtime passes its own through `ipc_snapshot_with`.
+pub fn ipc_snapshot(s: CoreState) -> IpcSnapshot {
+    ipc_snapshot_with(s, "x11")
+}
+
+pub fn ipc_snapshot_with(s: CoreState, backend: str) -> IpcSnapshot {
+    ipc_snapshot_with_protocols(s, backend, Map.new())
+}
+
+pub fn ipc_snapshot_with_protocols(
+    s: CoreState, backend: str, protocols: Map<u32, WindowProtocol>,
+) -> IpcSnapshot {
+    let snap = IpcSnapshot {
+        version: WM_VERSION.clone(),
+        protocol_version: IPC_PROTOCOL_VERSION.clone(),
+        // The backend boundary has no protocol identity op yet; the session
+        // that created the IPC server knows which backend it runs.
+        backend: backend.clone(),
+        monitors: ipc_monitors(s),
+        windows: ipc_windows_with_protocols(s, protocols),
+        tags: ipc_tags(s),
+        config_errors: [],
+    }
+    snap.layouts = ipc_layouts(s)
+    snap.layout_status = ipc_layout_status(s)
+    snap.modes = ipc_modes(s)
+    snap.keybinds = ipc_keybinds(s)
+    snap.config_values = ipc_config_values(s.config)
+    snap.themes = theme_names()
+    snap.active_theme = s.config.theme.clone()
+    snap.keyboard_layouts = ipc_keyboard_layouts(s.config, s.kbd_active)
+    snap.scratchpads = ipc_scratchpads(s)
+    // Input configuration is a plain map in the effective config; device
+    // enumeration needs a backend query that the Blood seam does not expose.
+    let inputs: Vec<ConfigEntry> = []
+    s.config.input.for_each { (id: str, patch: InputCfgPatch) -> () =>
+        inputs.push(ConfigEntry { key: id.clone(), value: ipc_format_input_patch(patch.clone()) })
+    }
+    if inputs.is_empty() {
+        inputs.push(ConfigEntry { key: "*", value: ipc_format_input_patch(InputCfgPatch.new()) })
+    }
+    snap.input_configs = move inputs
+    snap.running = s.running
+    snap
+}

@@ -1,0 +1,218 @@
+namespace instantwm
+
+// i3bar status-block model and frame/header parser (bar status input).
+// Split from ui/bar.blood (W6). Ported from Rust src/bar/status/model.rs,
+// parse.rs.
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum I3Align { Left, Center, Right }
+
+@derive(std.Eq, std.Show)
+pub enum I3MinWidth { Text(str), Pixels(i32) }
+
+/// One i3bar status block (status/model.rs:12-28).
+pub struct I3Block {
+    pub full_text: str,
+    pub short_text: Option<str>,
+    pub color: Option<str>,
+    pub background: Option<str>,
+    pub border: Option<str>,
+    pub border_widths: Insets,
+    pub min_width: Option<I3MinWidth>,
+    pub align: I3Align,
+    pub urgent: bool,
+    pub separator: bool,
+    pub separator_block_width: i32,
+    pub name: Option<str>,
+    pub instance: Option<str>,
+    pub markup: Option<str>,
+}
+
+/// Mirrors Rust's derived `I3Block::default`: no separator, no border, left
+/// aligned. The frame parser then applies the i3bar wire defaults.
+pub fn I3Block.default() -> I3Block {
+    I3Block {
+        full_text: "",
+        short_text: Option<str>.None,
+        color: Option<str>.None,
+        background: Option<str>.None,
+        border: Option<str>.None,
+        border_widths: Insets { top: 0, right: 0, bottom: 0, left: 0 },
+        min_width: Option<I3MinWidth>.None,
+        align: .Left,
+        urgent: false,
+        separator: false,
+        separator_block_width: 0,
+        name: Option<str>.None,
+        instance: Option<str>.None,
+        markup: Option<str>.None,
+    }
+}
+
+/// A parsed status line: the blocks plus whether the producer advertised
+/// click events (bar.rs `BarRuntime`).
+pub struct StatusContent {
+    pub blocks: Vec<I3Block>,
+    pub click_events: bool,
+}
+
+/// The i3bar header fields the pure bar owns. Signal suspension belongs to
+/// the status process runtime, not the scene.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct I3BarHeader { pub click_events: bool }
+
+fn bar_json_value(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match std.json.Value.get_view(v, key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+fn bar_json_str(v: std.json.Value, key: str) -> Option<str> {
+    match std.json.Value.get_view(v, key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+fn bar_json_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match bar_json_value(v, key) {
+        .Some(x) => std.json.Value.as_i64(x),
+        .None => .None,
+    }
+}
+
+fn bar_json_bool_or(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match std.json.Value.get_view(v, key) {
+        .Some(.Bool { value }) => value,
+        _ => fallback,
+    }
+}
+
+fn bar_hex_color(v: std.json.Value, key: str) -> Option<str> {
+    match bar_json_str(v, key) {
+        .Some(c) => if c.starts_with("#") { .Some(c) } else { .None },
+        .None => .None,
+    }
+}
+
+fn bar_clamp_i32(n: i64) -> i32 {
+    if n > 2147483647i64 { 2147483647 } else if n < -2147483648i64 { -2147483648 } else { n.to_i32() }
+}
+
+fn bar_clamp_non_negative(n: i64) -> i32 {
+    if n < 0 { 0 } else { bar_clamp_i32(n) }
+}
+
+/// Decode one raw i3bar block object (status/parse.rs:16-66). Every field has
+/// its serde default; colours are only accepted when they start with `#`.
+fn bar_i3_block_from_json(v: std.json.Value) -> I3Block {
+    let border = bar_hex_color(v, "border")
+    let has_border = border.is_some()
+
+    let min_width: Option<I3MinWidth> = match bar_json_value(v, "min_width") {
+        .Some(mw) => match std.json.Value.as_i64(mw) {
+            .Some(n) => .Some(.Pixels(bar_clamp_i32(n))),
+            .None => match mw {
+                .Str { value } => .Some(.Text(value.clone())),
+                _ => .None,
+            },
+        },
+        .None => .None,
+    }
+
+    let align: I3Align = match bar_json_str(v, "align") {
+        .Some(a) => if a == "center" { .Center } else if a == "right" { .Right } else { .Left },
+        .None => .Left,
+    }
+
+    I3Block {
+        full_text: bar_json_str(v, "full_text") ?? "",
+        short_text: bar_json_str(v, "short_text"),
+        color: bar_hex_color(v, "color"),
+        background: bar_hex_color(v, "background"),
+        border,
+        border_widths: Insets {
+            top: bar_clamp_non_negative(bar_json_i64(v, "border_top") ?? (if has_border { 1i64 } else { 0i64 })),
+            right: bar_clamp_non_negative(bar_json_i64(v, "border_right") ?? (if has_border { 1i64 } else { 0i64 })),
+            bottom: bar_clamp_non_negative(bar_json_i64(v, "border_bottom") ?? (if has_border { 1i64 } else { 0i64 })),
+            left: bar_clamp_non_negative(bar_json_i64(v, "border_left") ?? (if has_border { 1i64 } else { 0i64 })),
+        },
+        min_width,
+        align,
+        urgent: bar_json_bool_or(v, "urgent", false),
+        separator: bar_json_bool_or(v, "separator", true),
+        separator_block_width: bar_clamp_non_negative(
+            bar_json_i64(v, "separator_block_width") ?? BAR_DEFAULT_SEPARATOR_BLOCK_WIDTH.to_i64(),
+        ),
+        name: bar_json_str(v, "name"),
+        instance: bar_json_str(v, "instance"),
+        markup: bar_json_str(v, "markup"),
+    }
+}
+
+/// Parse one i3bar JSON frame: an array of block objects with an optional
+/// single leading and/or trailing comma (status/parse.rs:6-16). Returns
+/// `.None` when the frame is not a JSON array.
+pub fn parse_i3bar_json(text: str) -> Option<Vec<I3Block>> {
+    let trimmed = text.trim()
+    let without_leading = if trimmed.starts_with(",") { trimmed[1..].trim_start() } else { trimmed.clone() }
+    let without_trailing = if without_leading.ends_with(",") {
+        without_leading[..without_leading.len() - 1].trim_end()
+    } else {
+        without_leading
+    }
+
+    let parsed: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode<std.json.Value>(without_trailing)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let value = match parsed { .Some(v) => v, .None => return .None }
+    match value {
+        .List { items } => {
+            let out: Vec<I3Block> = []
+            for item in items.view_of() {
+                out.push(bar_i3_block_from_json(item))
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+/// Parse a status line, falling back to plain text (status/parse.rs:70-73).
+pub fn parse_status(text: str) -> Vec<I3Block> {
+    match parse_i3bar_json(text) {
+        .Some(blocks) => blocks,
+        .None => plain_text_status(text),
+    }
+}
+
+/// Plain text becomes one block with no separator spacing
+/// (status/parse.rs:75-85).
+pub fn plain_text_status(text: str) -> Vec<I3Block> {
+    if text.is_empty() { return [] }
+    let block = I3Block.default()
+    block.full_text = text.clone()
+    block.separator = false
+    block.separator_block_width = 0
+    [block]
+}
+
+/// Parse an i3bar header line; `.None` unless it is an object with version 1
+/// (status/parse.rs:87-107). Suspension signals are runtime state, so only
+/// `click_events` is kept here.
+pub fn parse_i3bar_header(line: str) -> Option<I3BarHeader> {
+    let parsed: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode<std.json.Value>(line.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let value = match parsed { .Some(v) => v, .None => return .None }
+    if bar_json_i64(value, "version") != Option<i64>.Some(1i64) { return .None }
+    match value {
+        .Object { .. } => .Some(I3BarHeader { click_events: bar_json_bool_or(value, "click_events", false) }),
+        _ => .None,
+    }
+}

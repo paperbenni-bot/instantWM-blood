@@ -1,0 +1,303 @@
+namespace instantwm
+
+// Tag click/drag state and bulk tag transfer. Split from
+// runtime/mouse_runtime.blood (W6). Ported from Rust src/mouse/drag/tag.rs and
+// src/tags/client_tags.rs.
+
+// ---------------------------------------------------------------------------
+// Tag click / drag (src/mouse/drag/tag.rs)
+// ---------------------------------------------------------------------------
+
+/// Armed tag interaction: a click stays armed until release so modifiers act
+/// the same on X11 and Wayland; motion past DRAG_THRESHOLD promotes it to a
+/// drag.
+@derive(std.Eq, std.Show, Copy)
+pub struct TagDragState {
+    pub initial_tag: u32,
+    pub initial_index: u64,
+    pub start: Point,
+    pub last: Point,
+    pub dragging: bool,
+    pub monitor_id: u64,
+    pub last_tag_index: Option<u64>,
+    pub button: u8,
+}
+
+pub fn TagDragState.new(monitor_id: u64, tag_index: u64, start: Point, button: u8) -> TagDragState {
+    TagDragState {
+        initial_tag: tag_from_index(tag_index.to_u32()),
+        initial_index: tag_index,
+        start,
+        last: start,
+        dragging: false,
+        monitor_id,
+        last_tag_index: Option<u64>.Some(tag_index),
+        button,
+    }
+}
+
+/// Arm a tag press (Rust `drag_tag_begin`): the cell must name a real tag and
+/// the press must be the left button the compiled bar map binds to DragTag.
+/// Returns the armed click state, or None when the press cannot be a tag
+/// interaction at all.
+pub fn tag_press_plan(mon_id: u64, tag_index: u64, start: Point, button: u8) -> Option<TagDragState> {
+    if button != 1u8 { return Option<TagDragState>.None }
+    // Rust TagMask::from_index is None past MAX_TAGS.
+    if tag_index >= MAX_TAGS.to_u64() { return Option<TagDragState>.None }
+    Option<TagDragState>.Some(TagDragState.new(mon_id, tag_index, start, button))
+}
+
+/// Whether a client the bulk transfer can touch sits on `mask`: ordinary
+/// (non-scratchpad) windows only, exactly like transfer_tag_clients.
+fn tag_has_transferable_clients(m: Model, mon_id: u64, mask: u32) -> bool {
+    let mon = match monitor_by_id(m, mon_id) { .Some(x) => x, .None => return false }
+    for c in mon.clients.view_of() {
+        if Client.is_scratchpad(c.clone()) { continue }
+        if tag_intersects(c.tags, mask) { return true }
+    }
+    false
+}
+
+/// Whether a drag of this tag press could act at release: a selected window
+/// to move (plain/Alt drag, Alt/Shift click) or a bulk-transfer modifier over
+/// a tag that actually has windows (Shift swaps, Ctrl moves). A press that can
+/// do neither stays a mere click. Scratchpads are excluded: a tag drop refuses
+/// them, so selecting one cannot make a drag act.
+pub fn tag_drag_can_move(s: CoreState, d: TagDragState, mods: u16) -> bool {
+    match selected_window_on(s.model, d.monitor_id) {
+        .Some(win) => match managed_client_of(s.model, win) {
+            .Some(c) => if !Client.is_scratchpad(c) { return true },
+            .None => {}
+        },
+        .None => {}
+    }
+    if mods & (MOD_SHIFT | MOD_CONTROL) != 0u16 {
+        return tag_has_transferable_clients(s.model, d.monitor_id, d.initial_tag)
+    }
+    false
+}
+
+/// Feed one pointer position to an armed drag: record it, promote to dragging
+/// past the threshold, and remember the tag cell under the pointer.
+pub fn tag_drag_motion(mut d: TagDragState, p: Point, tag_hit: Option<u64>, threshold: i32) -> TagDragState {
+    d.last = p
+    if !d.dragging && manhattan(d.start, p) > threshold {
+        d.dragging = true
+    }
+    d.last_tag_index = tag_hit
+    d
+}
+
+/// One motion sample of an armed tag press (Rust apply_drag_tag_motion with
+/// the port's promotion guard). Past the threshold the press only becomes a
+/// drag when the drag could act (`tag_drag_can_move`); otherwise it stays an
+/// armed click, so a plain click still views on release and a drag that could
+/// only do nothing never shows the closed-hand cursor.
+pub fn tag_drag_step(
+    s: CoreState, d: TagDragState, p: Point, tag_hit: Option<u64>, threshold: i32, mods: u16,
+) -> TagDragState {
+    let local = d
+    let moved = tag_drag_motion(mut local, p, tag_hit, threshold)
+    if moved.dragging && !tag_drag_can_move(s, moved, mods) { moved.dragging = false }
+    moved
+}
+
+/// What a tag release should do: view a tag, move the focused window, or
+/// bulk-transfer a tag's windows (Shift swaps, Ctrl moves; Alt follows).
+@derive(std.Eq, std.Show, Copy)
+pub enum TagRelease {
+    None,
+    View(u32),
+    DropWindow { win: u32, tags: u32, follow: bool },
+    TransferTags { monitor_id: u64, source: u32, target: u32, mode: TagTransferMode, follow: bool },
+}
+
+/// Release policy from the Rust original (src/mouse/drag/tag.rs):
+/// a plain click views the tag; a drag drops the focused window on the target
+/// tag (Alt follows); Shift/Ctrl during a drag transfer the whole tag instead
+/// (Shift swaps, Ctrl moves, Shift wins); Alt/Shift clicks move the focused
+/// window to the clicked tag.
+pub fn resolve_tag_release(
+    d: TagDragState, selected: Option<u32>, final_tag: Option<u32>, mods: u16,
+) -> TagRelease {
+    let alt = mods & MOD_ALT != 0u16
+    if d.dragging {
+        let tags = match final_tag { .Some(t) => t, .None => return TagRelease.None }
+        let mode: Option<TagTransferMode> = if mods & MOD_SHIFT != 0u16 {
+            Option<TagTransferMode>.Some(.Swap)
+        } else if mods & MOD_CONTROL != 0u16 {
+            Option<TagTransferMode>.Some(.Move)
+        } else {
+            Option<TagTransferMode>.None
+        }
+        match mode {
+            .Some(mode) => TagRelease.TransferTags {
+                monitor_id: d.monitor_id, source: d.initial_tag, target: tags, mode, follow: alt,
+            },
+            .None => match selected {
+                .Some(win) => TagRelease.DropWindow { win, tags, follow: alt },
+                .None => TagRelease.None,
+            },
+        }
+    } else if alt {
+        match selected {
+            .Some(win) => TagRelease.DropWindow { win, tags: d.initial_tag, follow: true },
+            .None => TagRelease.View(d.initial_tag),
+        }
+    } else if mods & MOD_SHIFT != 0u16 {
+        match selected {
+            .Some(win) => TagRelease.DropWindow { win, tags: d.initial_tag, follow: false },
+            .None => TagRelease.None,
+        }
+    } else {
+        TagRelease.View(d.initial_tag)
+    }
+}
+
+/// Resolve a release against the live model: the tag cell under the pointer,
+/// the selected window of the drag's monitor, and the modifiers. A drag that
+/// ends on the tag cell it started from is a no-op: it can neither drop a
+/// window elsewhere nor transfer a tag onto itself.
+pub fn tag_release_plan(
+    s: CoreState, d: TagDragState, final_tag_index: Option<u64>, mods: u16,
+) -> TagRelease {
+    // Rust resolves the cell with TagMask::from_index: an invalid cell is no
+    // destination at all.
+    let final_tag = match final_tag_index {
+        .Some(i) => if i >= MAX_TAGS.to_u64() {
+            Option<u32>.None
+        } else {
+            Option<u32>.Some(tag_from_index(i.to_u32()))
+        },
+        .None => Option<u32>.None,
+    };
+    let selected = selected_window_on(s.model, d.monitor_id);
+    let action = resolve_tag_release(d, selected, final_tag, mods)
+    if d.dragging {
+        match action {
+            .TransferTags { source, target, .. } => if source == target { return TagRelease.None },
+            .DropWindow { tags, .. } => if tags == d.initial_tag { return TagRelease.None },
+            _ => {}
+        }
+    }
+    action
+}
+
+/// Apply a resolved tag release to the model: view a tag, move the selected
+/// window, or bulk-transfer a tag's windows. Returns the viewed mask when the
+/// view changed.
+pub fn apply_tag_release_model(
+    mut m: Model, action: TagRelease, num_tags: u32,
+) -> Option<u32> {
+    match action {
+        .None => Option<u32>.None,
+        .View(mask) => {
+            let _ = view_tags(mut m, m.selected_mon, mask, num_tags)
+            Option<u32>.Some(mask)
+        }
+        .DropWindow { win, tags, follow } => {
+            let _ = set_client_tags(mut m, win, tags, num_tags)
+            if follow { let _ = view_tags(mut m, m.selected_mon, tags, num_tags) }
+            Option<u32>.None
+        }
+        .TransferTags { monitor_id, source, target, mode, follow } => {
+            let _ = transfer_tag_clients(mut m, monitor_id, source, target, mode, num_tags)
+            if follow {
+                m.selected_mon = monitor_id
+                let _ = view_tags(mut m, monitor_id, target, num_tags)
+            }
+            Option<u32>.None
+        }
+    }
+}
+
+/// CoreState tag-release application (Rust apply_tag_release): view changes,
+/// window drops and bulk transfers all finalize focus and return effects.
+pub fn apply_tag_release_state(
+    mut s: CoreState, action: TagRelease, num_tags: u32,
+) -> Vec<Effect> {
+    match action {
+        .None => [],
+        .View(mask) => {
+            let mon = s.model.selected_mon
+            view_tags_state(mut s, mon, mask, num_tags)
+        }
+        .DropWindow { win, tags, follow } => {
+            let effects = set_client_tags_state(mut s, win, tags, num_tags)
+            if follow {
+                let sel_mon = s.model.selected_mon
+                for e in view_tags_state(mut s, sel_mon, tags, num_tags).view_of() {
+                    effects.push(e.clone())
+                }
+                for e in focus_resolve_commit(mut s, sel_mon, Option<u32>.Some(win)).view_of() {
+                    effects.push(e.clone())
+                }
+            }
+            effects
+        }
+        .TransferTags { monitor_id, source, target, mode, follow } => {
+            let effects: Vec<Effect> = []
+            if transfer_tag_clients(mut s.model, monitor_id, source, target, mode, num_tags) {
+                if s.model.selected_mon == monitor_id {
+                    for e in focus_request_state(mut s, Option<u32>.None).view_of() {
+                        effects.push(e.clone())
+                    }
+                }
+            }
+            if follow {
+                let (_, sel_fx) = select_monitor_focus(mut s, monitor_id)
+                for e in sel_fx.view_of() { effects.push(e.clone()) }
+                let mon = s.model.selected_mon
+                for e in view_tags_state(mut s, mon, target, num_tags).view_of() {
+                    effects.push(e.clone())
+                }
+            }
+            effects
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bulk tag transfer (src/tags/client_tags.rs transfer_tag_clients)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum TagTransferMode { Move, Swap }
+
+/// Move or exchange tag membership of the ordinary windows of one monitor
+/// without switching its view. Hidden windows participate; scratchpads and
+/// unrelated tag memberships stay put. Returns whether anything changed.
+pub fn transfer_tag_clients(
+    mut m: Model, mon_id: u64, source: u32, target: u32, mode: TagTransferMode, num_tags: u32,
+) -> bool {
+    let valid = tag_all(num_tags)
+    let source = source & valid
+    let target = target & valid
+    if source == 0 || target == 0 || source == target { return false }
+    let mi = match Model.monitor_index(m, mon_id) { .Some(i) => i, .None => return false }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    let changed = false
+    let new_clients: Vec<Client> = []
+    for c in mon.clients.view_of() {
+        let cc = c.clone()
+        if !Client.is_scratchpad(cc) {
+            let on_source = tag_intersects(cc.tags, source)
+            let on_target = tag_intersects(cc.tags, target)
+            let next = match mode {
+                .Move => if on_source { (cc.tags & (4294967295u32 ^ source)) | target } else { cc.tags },
+                .Swap => if on_source != on_target { cc.tags ^ source ^ target } else { cc.tags },
+            }
+            if next != cc.tags {
+                cc.is_sticky = false
+                cc.tags = next
+                mon.record_focus(next, cc.win)
+                changed = true
+            }
+        }
+        new_clients.push(move cc)
+    }
+    if !changed { return false }
+    mon.clients = move new_clients
+    let _ = Model.update_monitor_at(mut m, mi, move mon)
+    true
+}

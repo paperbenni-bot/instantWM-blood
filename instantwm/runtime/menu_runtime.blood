@@ -1,0 +1,209 @@
+namespace instantwm
+
+// WM-owned menu wiring (window switcher, layout chooser, property editor)
+// over the external instantMENU process. Split from runtime/runtime.blood (W6).
+
+// ---------------------------------------------------------------------------
+// WM-owned menus (window switcher, layout chooser, property editor)
+// ---------------------------------------------------------------------------
+//
+// Presentation is the external instantmenu process (runtime/menu_process.
+// blood), matching Rust src/menu.rs/menu_presenter.rs. Builders in
+// wm/menus.blood snapshot live state; answers are validated against that
+// snapshot before applying.
+
+/// Map a spawn request from the action dispatcher onto a built-in chooser.
+/// The old helper binaries are not part of either repository; the runtime
+/// intercepts those argv forms and delegates to the external instantMENU.
+pub fn wm_menu_kind_for_argv(argv: Vec<str>) -> Option<WmMenuKind> {
+    if argv.is_empty() { return .None }
+    let prog = argv[0].clone()
+    if prog == "instantwm-window-menu" {
+        if argv.len() > 1u64 && argv[1] == "--reverse" { return .Some(.WindowSwitcherReverse) }
+        return .Some(.WindowSwitcher)
+    }
+    if prog == "instantwm-layout-menu" { return .Some(.LayoutChooser) }
+    if prog == "instantwm-window-properties" { return .Some(.WindowProperties) }
+    .None
+}
+
+/// Resolve the chooser kind of an action name (`window_menu`, ...), for
+/// callers that dispatch actions directly (IPC, tests).
+pub fn wm_menu_kind_for_action(name: str) -> Option<WmMenuKind> {
+    match name {
+        "window_menu" => .Some(.WindowSwitcher),
+        "window_menu_reverse" => .Some(.WindowSwitcherReverse),
+        "layout_menu" => .Some(.LayoutChooser),
+        "window_properties" => .Some(.WindowProperties),
+        _ => .None,
+    }
+}
+
+fn start_menu_process(mut rt: Runtime, spec: MenuSpec, move apply: MenuApply) -> bool
+    needs { std.sys.Process, std.sys.Stdio } {
+    let argv = MenuSpec.command(spec.clone())
+    match rt.menu_program.clone() {
+        .Some(program) => if !argv.is_empty() && argv[0] == INSTANTMENU_BIN {
+            argv[0] = program
+        },
+        .None => {}
+    }
+    let input = MenuSpec.input(spec)
+    rt.menu_process.start(argv, input, move apply)
+}
+
+/// Open the property editor for one window. Caller checks single-session via
+/// menu_process; `anchor_local_x` is the bar title cell start for bar origin.
+pub fn open_window_properties(
+    mut rt: Runtime, win: u32, origin: PropertyMenuOrigin, anchor_local_x: Option<i32>,
+) -> Vec<Effect> needs { std.sys.Process, std.sys.Stdio } {
+    if rt.menu_process.is_open() { return [] }
+    let bindings = rt.state.config.global_keybinds.clone()
+    match window_properties_spec(
+        rt.state.clone(), bindings, win, origin, anchor_local_x,
+    ) {
+        .Some(pair) => {
+            let (spec, state) = pair
+            let _ = start_menu_process(mut rt, spec, MenuApply.WindowProperties(state))
+        }
+        .None => {}
+    }
+    []
+}
+
+pub fn open_window_properties_from_title(
+    mut rt: Runtime, win: u32, press: Point,
+) -> Vec<Effect> needs { std.sys.Process, std.sys.Stdio } {
+    let tray = rt.tray_items.clone()
+    let local_x = window_properties_title_local_x(rt.state.clone(), win, tray, press)
+    open_window_properties(mut rt, win, .Bar, Option<i32>.Some(local_x))
+}
+
+/// Open one WM-owned chooser through instantMENU. A second trigger while a
+/// menu is already presenting is ignored (Rust MenuManager single session).
+pub fn wm_menu_open(mut rt: Runtime, kind: WmMenuKind) -> Vec<Effect>
+    needs { std.sys.Process, std.sys.Stdio } {
+    if rt.menu_process.is_open() { return [] }
+    match kind {
+        .WindowSwitcher | .WindowSwitcherReverse => {
+            let reverse = kind == .WindowSwitcherReverse
+            match window_menu_spec(rt.state.model.clone(), reverse) {
+                .Some(pair) => {
+                    let (spec, windows) = pair
+                    let _ = start_menu_process(mut rt, spec, MenuApply.WindowSwitcher(windows))
+                }
+                .None => {}
+            }
+        }
+        .LayoutChooser => {
+            let anchor = layout_menu_anchor(rt.state.clone())
+            let bindings = rt.state.config.global_keybinds.clone()
+            match layout_menu_spec(rt.state.clone(), bindings, anchor) {
+                .Some(pair) => {
+                    let (spec, state) = pair
+                    let _ = start_menu_process(mut rt, spec, MenuApply.Layout(state))
+                }
+                .None => {}
+            }
+        }
+        .WindowProperties => {
+            match rt.state.selected_window() {
+                .Some(win) => {
+                    let _ = open_window_properties(mut rt, win, .Keyboard, Option<i32>.None)
+                }
+                .None => {}
+            }
+        }
+    }
+    []
+}
+
+/// Replace helper-menu spawns in an effect list with the external instantMENU
+/// chooser; unrelated spawns stay normal effects.
+pub fn intercept_menu_spawns(mut rt: Runtime, fx: Vec<Effect>) -> Vec<Effect>
+    needs { std.sys.Process, std.sys.Stdio } {
+    let out: Vec<Effect> = []
+    for e in fx.view_of() {
+        match e.clone() {
+            .Spawn { argv } => match wm_menu_kind_for_argv(argv.clone()) {
+                .Some(kind) => {
+                    // wm_menu_open may itself return effects (currently none);
+                    // keep them instead of assuming it has no presentation
+                    // side effects.
+                    for inner in wm_menu_open(mut rt, kind).view_of() { out.push(inner.clone()) }
+                },
+                .None => out.push(e.clone()),
+            },
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}
+
+/// Poll the external menu process, validate the answer generation and apply
+/// it against the snapshot captured at open. Returns backend effects to apply.
+pub fn menu_process_tick(mut rt: Runtime) -> Vec<Effect> needs { std.sys.Process } {
+    let fx: Vec<Effect> = []
+    let answer = match rt.menu_process.poll() {
+        .Some(a) => a,
+        .None => return fx,
+    }
+    if answer.generation != rt.menu_process.generation { return fx }
+    match answer.apply {
+        .WindowSwitcher(windows) => {
+            let previous_focus = CoreState.selected_window(rt.state.clone())
+            let applied = apply_window_switcher(mut rt.state, windows, answer.answer.clone())
+            let current_focus = CoreState.selected_window(rt.state.clone())
+            if previous_focus != current_focus {
+                match previous_focus {
+                    .Some(p) => { rt.state.last_client = Option<u32>.Some(p) }
+                    .None => {}
+                }
+            }
+            if !answer.answer.is_empty() {
+                rt.dirty_layout = true
+                rt.dirty_bar = true
+            }
+            for e in applied.view_of() { fx.push(e.clone()) }
+        }
+        .Layout(state) => {
+            let applied = apply_layout_menu(mut rt.state, state, answer.answer.clone())
+            if !answer.answer.is_empty() {
+                rt.dirty_layout = true
+                rt.dirty_bar = true
+            }
+            for e in applied.view_of() { fx.push(e.clone()) }
+        }
+        .WindowProperties(state) => {
+            let applied = apply_window_properties(mut rt.state, state, answer.answer.clone())
+            if !answer.answer.is_empty() {
+                rt.dirty_layout = true
+                rt.dirty_bar = true
+            }
+            for e in applied.view_of() { fx.push(e.clone()) }
+        }
+        .Tray(state) => {
+            let text = answer.answer.clone()
+            if !text.is_empty() {
+                match tray_selected_index(state.menu.clone(), text.clone()) {
+                    .Some(index) => match state.menu.items.get_cloned(index) {
+                        .Some(item) => {
+                            if !item.action.is_empty() && item.enabled {
+                                rt.tray_menu_owner = Option<TrayMenuOwner>.Some(state.owner.clone())
+                                match parse_menu_action(item.action.clone()) {
+                                    .Some(.Activate(id)) => rt.pending_tray_menu.push(TrayMenuCommand.Activate(id)),
+                                    .Some(.OpenSubmenu(id)) => rt.pending_tray_menu.push(TrayMenuCommand.OpenSubmenu(id)),
+                                    .None => {}
+                                }
+                                rt.dirty_bar = true
+                            }
+                        }
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            }
+        }
+    }
+    fx
+}

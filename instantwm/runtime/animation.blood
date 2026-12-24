@@ -1,0 +1,248 @@
+namespace instantwm
+
+// Interpolated geometry transitions (animation queue, timing and
+// Configure effect interception). Split from runtime/runtime.blood (W6).
+
+// ---------------------------------------------------------------------------
+// Animation queue
+// ---------------------------------------------------------------------------
+//
+// Minimal geometry-transition engine: layout asks for a target Configure, the
+// queue interpolates from the last displayed rectangle and the poll timeout
+// drives the frames. Ported from Rust src/animation.rs (ease-out cubic,
+// duration policy, distance threshold) and src/constants/animation.rs.
+
+/// Default animation duration in milliseconds (Rust DEFAULT_ANIMATION_MILLIS).
+pub const DEFAULT_ANIMATION_MS: u64 = 167
+
+/// Below this maximum axis delta a move is not worth animating
+/// (Rust DISTANCE_THRESHOLD).
+pub const ANIMATION_DISTANCE_THRESHOLD: i32 = 5
+
+/// Poll timeout while frames are pending (~60 Hz).
+pub const ANIMATION_FRAME_NS: u64 = 16000000
+
+/// Idle poll timeout.
+pub const IDLE_POLL_NS: u64 = 50000000
+
+/// Cap on tracked displayed rectangles; past it the cache restarts (window
+/// ids are recycled rarely, so this only guards against unbounded growth).
+pub const ANIMATION_DISPLAYED_CAP: u64 = 1024
+
+/// One in-flight geometry transition.
+@derive(Copy)
+pub struct WindowAnimation {
+    pub win: u32,
+    pub from: Rect,
+    pub to: Rect,
+    pub started_ns: u64,
+    pub duration_ns: u64,
+}
+
+/// Geometry animations plus the last displayed rectangle per window (the
+/// origin a retarget continues from).
+pub struct AnimationQueue {
+    pub entries: Vec<WindowAnimation>,
+    pub displayed: Map<u32, Rect>,
+}
+
+pub fn AnimationQueue.new() -> AnimationQueue {
+    AnimationQueue { entries: [], displayed: Map.new() }
+}
+
+pub fn AnimationQueue.is_active(q: AnimationQueue) -> bool { !q.entries.is_empty() }
+
+/// The last rectangle shown for `win`, if any.
+pub fn AnimationQueue.displayed_rect(q: AnimationQueue, win: u32) -> Option<Rect> {
+    q.displayed.lookup(win)
+}
+
+/// Windows with an animation still in flight.
+pub fn AnimationQueue.active_windows(q: AnimationQueue) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for a in q.entries.view_of() { out.push(a.win) }
+    out
+}
+
+/// Complete deferred edge-scratchpad hides whose slide-out animation has left
+/// the queue. Returns the effects to apply (unmap + focus restore); empty when
+/// no pending hide is ready.
+pub fn complete_scratchpad_hides(mut rt: Runtime) -> Vec<Effect> {
+    let active = AnimationQueue.active_windows(rt.animations)
+    let wins = CoreState.finished_scratchpad_hides(rt.state, active)
+    if wins.is_empty() { return [] }
+    finish_scratchpad_hides(mut rt.state, wins)
+}
+
+/// Rust ease_out_cubic: `1 + (t - 1)^3`.
+pub fn ease_out_cubic(t: f64) -> f64 {
+    let p = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let u = p - 1.0
+    1.0 + u * u * u
+}
+
+/// Rust f64::round (half away from zero) without relying on the cast mode.
+fn animation_round(v: f64) -> i32 {
+    if v >= 0.0 { (v + 0.5).to_i32() } else { 0 - (0.0 - v + 0.5).to_i32() }
+}
+
+fn animation_lerp(from: i32, to: i32, eased: f64) -> i32 {
+    animation_round(from.to_f64() + (to - from).to_f64() * eased)
+}
+
+/// Interpolate a rectangle using the animation's easing and rounding.
+pub fn interpolate_rect(from: Rect, to: Rect, linear_progress: f64) -> Rect {
+    let eased = ease_out_cubic(linear_progress)
+    Rect {
+        x: animation_lerp(from.x, to.x, eased),
+        y: animation_lerp(from.y, to.y, eased),
+        w: animation_lerp(from.w, to.w, eased),
+        h: animation_lerp(from.h, to.h, eased),
+    }
+}
+
+/// Largest per-axis delta between two rectangles.
+pub fn rect_max_delta(a: Rect, b: Rect) -> i32 {
+    let d = i32_abs(a.x - b.x)
+    if i32_abs(a.y - b.y) > d { d = i32_abs(a.y - b.y) }
+    if i32_abs(a.w - b.w) > d { d = i32_abs(a.w - b.w) }
+    if i32_abs(a.h - b.h) > d { d = i32_abs(a.h - b.h) }
+    d
+}
+
+/// Duration policy: no animation when disabled, when the transition is
+/// shorter than the distance threshold, or for a non-positive speed. Speed
+/// scales the base duration (2x speed = half the time). `base_ms` is the
+/// default 167 ms except for emphasized transitions (edge scratchpad slides
+/// use Rust's 233 ms emphasized duration).
+pub fn animation_duration_ns_base(cfg: AnimationsCfg, from: Rect, to: Rect, base_ms: u64) -> u64 {
+    if !cfg.enabled { return 0u64 }
+    if rect_max_delta(from, to) <= ANIMATION_DISTANCE_THRESHOLD { return 0u64 }
+    if cfg.speed <= 0.0 { return 0u64 }
+    let ms = base_ms.to_f64() / cfg.speed
+    if ms <= 0.0 { return 0u64 }
+    (ms * 1000000.0).to_u64()
+}
+
+pub fn animation_duration_ns(cfg: AnimationsCfg, from: Rect, to: Rect) -> u64 {
+    animation_duration_ns_base(cfg, from, to, DEFAULT_ANIMATION_MS)
+}
+
+/// Record a rectangle as displayed, bounding the cache.
+pub fn AnimationQueue.remember(mut q: AnimationQueue, win: u32, rect: Rect) {
+    q.displayed.insert(win, rect)
+    if q.displayed.len() > ANIMATION_DISPLAYED_CAP { q.displayed = Map.new() }
+}
+
+/// Forget a destroyed/unmapped window.
+pub fn AnimationQueue.forget(mut q: AnimationQueue, win: u32) {
+    let kept: Vec<WindowAnimation> = []
+    let entries = std.mem.take(mut q.entries)
+    for a in entries.view_of() { if a.win != win { kept.push(a) } }
+    q.entries = move kept
+}
+
+/// Arm a transition to `to` with the default duration. Returns true when it
+/// was queued (the caller must not apply the target Configure now); false
+/// means apply it immediately.
+pub fn AnimationQueue.start(
+    mut q: AnimationQueue, win: u32, to: Rect, now_ns: u64, cfg: AnimationsCfg,
+) -> bool {
+    AnimationQueue.start_base_ms(mut q, win, to, now_ns, cfg, DEFAULT_ANIMATION_MS)
+}
+
+/// Arm a transition with an explicit base duration in milliseconds (the
+/// Effect vocabulary carries no duration, so the runtime selects emphasized
+/// transitions from the window's role and still applies the speed/disable
+/// policy in `animation_duration_ns_base`).
+pub fn AnimationQueue.start_base_ms(
+    mut q: AnimationQueue, win: u32, to: Rect, now_ns: u64, cfg: AnimationsCfg,
+    base_ms: u64,
+) -> bool {
+    let from = match q.displayed.lookup(win) {
+        .Some(r) => r,
+        .None => {
+            // First sight of this window: no origin to animate from.
+            AnimationQueue.remember(mut q, win, to)
+            return false
+        }
+    }
+    if from == to { return false }
+    let duration = animation_duration_ns_base(cfg, from, to, base_ms)
+    if duration == 0u64 {
+        AnimationQueue.remember(mut q, win, to)
+        return false
+    }
+    // Retarget: keep the newest transition only.
+    let kept: Vec<WindowAnimation> = []
+    let entries = std.mem.take(mut q.entries)
+    for a in entries.view_of() { if a.win != win { kept.push(a) } }
+    q.entries = move kept
+    q.entries.push(WindowAnimation { win, from, to, started_ns: now_ns, duration_ns: duration })
+    true
+}
+
+/// One frame per active transition, dropping finished ones.
+pub fn AnimationQueue.tick(mut q: AnimationQueue, now_ns: u64) -> Vec<Effect> {
+    let fx: Vec<Effect> = []
+    let keep: Vec<WindowAnimation> = []
+    let entries = std.mem.take(mut q.entries)
+    for a in entries.view_of() {
+        let elapsed = if now_ns > a.started_ns { now_ns - a.started_ns } else { 0u64 }
+        let t = if a.duration_ns == 0u64 {
+            1.0
+        } else {
+            let raw = elapsed.to_f64() / a.duration_ns.to_f64()
+            if raw > 1.0 { 1.0 } else { raw }
+        }
+        let rect = interpolate_rect(a.from, a.to, t)
+        fx.push(.Configure { win: a.win, rect })
+        if t < 1.0 {
+            keep.push(a)
+            q.displayed.insert(a.win, rect)
+        } else {
+            q.displayed.insert(a.win, a.to)
+        }
+    }
+    q.entries = move keep
+    fx
+}
+
+/// Route Configure effects through the queue, returning what to apply now.
+pub fn enqueue_animations(mut rt: Runtime, fx: Vec<Effect>, now_ns: u64) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    for e in fx.view_of() {
+        match e.clone() {
+            .Configure { win, rect } => {
+                // An interactive drag tracks the pointer 1:1 (the Rust
+                // interactive move applies geometry directly). Animating it
+                // would queue a frame per motion sample, keep the loop at
+                // frame rate, and repaint the bar for every frame.
+                if pointer_gesture_active(rt) {
+                    AnimationQueue.forget(mut rt.animations, win)
+                    AnimationQueue.remember(mut rt.animations, win, rect)
+                    out.push(e.clone())
+                } else {
+                    // Edge scratchpad slides use Rust's emphasized duration
+                    // (233 ms) instead of the default 167 ms. The Effect
+                    // carries no duration, so the window's role selects it.
+                    let is_edge_pad = match CoreState.client(rt.state, win) {
+                        .Some(c) => match c.scratchpad.clone() {
+                            .Some(sp) => sp.direction.is_some(),
+                            .None => false,
+                        },
+                        .None => false,
+                    }
+                    let base_ms = if is_edge_pad { EMPHASIZED_ANIMATION_MS } else { DEFAULT_ANIMATION_MS }
+                    if !AnimationQueue.start_base_ms(
+                        mut rt.animations, win, rect, now_ns, rt.state.config.animations, base_ms,
+                    ) {
+                        out.push(e.clone())
+                    }
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}

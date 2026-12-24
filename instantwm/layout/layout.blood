@@ -692,6 +692,89 @@ pub fn LayoutTree.resize(move t: LayoutTree, source: u32, side: Side, delta: f64
     }
 }
 
+fn clamp_weight_min(min_weight: f64) -> f64 {
+    if min_weight < 0.001 { 0.001 } else if min_weight > 0.49 { 0.49 } else { min_weight }
+}
+
+fn f64_abs(v: f64) -> f64 { if v < 0.0 { 0.0 - v } else { v } }
+/// Resize the deepest split on `side`'s axis containing `source`, letting only
+/// peers on the grabbed side yield space (Rust resize_deepest_edge_by with
+/// PeerScope::BeforeTarget/AfterTarget).
+pub fn Node.resize_edge_in(move n: Node, source: u32, side: Side, delta: f64, min_weight: f64) -> Node {
+    match n {
+        .Window(w) => .Window(w),
+        .Split { id, axis, children } => {
+            let idx: i64 = -1
+            let i: u64 = 0
+            for c in children.view_of() {
+                if Node.contains(c.node.clone(), source) { idx = i.to_i64() }
+                i += 1
+            }
+            if idx < 0 { return .Split { id, axis, children } }
+            let idx = idx.to_u64()
+            let target = children[idx].clone()
+            let resized = Node.resize_edge_in(target.node.clone(), source, side, delta, min_weight)
+            if resized != target.node {
+                let out: Vec<WeightedNode> = []
+                let j: u64 = 0
+                for c in move children {
+                    if j == idx { out.push(WeightedNode { node: resized.clone(), weight: c.weight }) }
+                    else { out.push(c) }
+                    j += 1
+                }
+                return make_split(id, axis, move out) ?? .Split { id, axis, children: [] }
+            }
+            if axis != Side.axis(side) { return .Split { id, axis, children } }
+            // Peer scope: only children on the grabbed side may give space.
+            let peer_count: u64 = if Side.is_leading(side) { idx } else { children.len() - idx - 1u64 }
+            if peer_count == 0u64 { return .Split { id, axis, children } }
+            let current = children[idx].weight
+            let selected_peer = 0.0
+            let j: u64 = 0
+            for c in children.view_of() {
+                let is_peer = if Side.is_leading(side) { j < idx } else { j > idx }
+                if is_peer { selected_peer += c.weight }
+                j += 1
+            }
+            let adjustable = current + selected_peer
+            let peer_weight = adjustable - current
+            let configured = clamp_weight_min(min_weight)
+            let peer_f = peer_count.to_f64()
+            let share = 0.5 * adjustable / (peer_f + 1.0)
+            let minimum = if configured < share { configured } else { share }
+            let maximum = adjustable - minimum * peer_f
+            if maximum <= minimum + 0.000000001 || peer_weight <= 0.000000001 {
+                return .Split { id, axis, children }
+            }
+            let requested = current + delta
+            let clamped = if requested < minimum { minimum } else if requested > maximum { maximum } else { requested }
+            if f64_abs(clamped - current) < 0.000000001 { return .Split { id, axis, children } }
+            let peer_scale = (adjustable - clamped) / peer_weight
+            let out: Vec<WeightedNode> = []
+            let k: u64 = 0
+            for c in move children {
+                if k == idx {
+                    out.push(WeightedNode { node: c.node, weight: clamped })
+                } else if (if Side.is_leading(side) { k < idx } else { k > idx }) {
+                    out.push(WeightedNode { node: c.node, weight: c.weight * peer_scale })
+                } else {
+                    out.push(c)
+                }
+                k += 1
+            }
+            make_split(id, axis, move out) ?? .Split { id, axis, children: [] }
+        }
+    }
+}
+
+/// Apply one edge motion to a tree.
+pub fn LayoutTree.resize_edge(move t: LayoutTree, win: u32, side: Side, delta: f64, min_weight: f64) -> LayoutTree {
+    match t.root.clone() {
+        .Some(r) => LayoutTree { root: .Some(Node.resize_edge_in(r, win, side, delta, min_weight)), ..t },
+        .None => t,
+    }
+}
+
 /// Swap `source` with the geometric neighbour in `dir`: the leaf sharing the
 /// exact border in that direction with maximum overlap (tree-share swaps
 /// keep topology; only occupants change).

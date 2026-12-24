@@ -1,0 +1,492 @@
+namespace instantwm
+
+// Status-block layout, measurement, click targets and status painting.
+// Split from ui/bar.blood (W6). Ported from Rust src/bar/status/render.rs.
+
+/// A clickable status block in bar-local coordinates.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct StatusClickTarget { pub bounds: Rect, pub block_index: u64 }
+
+/// What a status paint produced: visible bounds plus click targets.
+pub struct StatusRenderOutput {
+    pub bounds: Rect,
+    pub click_targets: Vec<StatusClickTarget>,
+}
+
+pub fn StatusRenderOutput.default() -> StatusRenderOutput {
+    StatusRenderOutput { bounds: Rect { x: 0, y: 0, w: 0, h: 0 }, click_targets: [] }
+}
+
+/// The status block under the pointer, for the hover accent.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct StatusBlockHover { pub block_index: u64, pub color: Rgba }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct BarBlockMetrics { width: i32, text_width: i32, padding: i32 }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct BarMeasuredBlock {
+    full: Option<BarBlockMetrics>,
+    short: Option<BarBlockMetrics>,
+    has_short: bool,
+}
+
+pub fn BarMeasuredBlock.default() -> BarMeasuredBlock {
+    BarMeasuredBlock {
+        full: Option<BarBlockMetrics>.None,
+        short: Option<BarBlockMetrics>.None,
+        has_short: false,
+    }
+}
+
+fn BarMeasuredBlock.metrics(mb: BarMeasuredBlock, use_short: bool) -> Option<BarBlockMetrics> {
+    if use_short && mb.has_short { mb.short } else { mb.full }
+}
+
+fn BarMeasuredBlock.width(mb: BarMeasuredBlock, use_short: bool) -> i32 {
+    match BarMeasuredBlock.metrics(mb, use_short) {
+        .Some(metrics) => metrics.width,
+        .None => 0,
+    }
+}
+
+struct BarLaidOutBlock {
+    block_index: u64,
+    bounds: Rect,
+    text_bounds: Rect,
+    text_lpad: i32,
+    separator_bounds: Option<Rect>,
+    use_short: bool,
+}
+
+struct BarStatusLayout {
+    clip_bounds: Rect,
+    blocks: Vec<BarLaidOutBlock>,
+}
+
+fn bar_status_layout_default() -> BarStatusLayout {
+    BarStatusLayout { clip_bounds: Rect { x: 0, y: 0, w: 0, h: 0 }, blocks: [] }
+}
+
+fn bar_max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+fn bar_min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+fn bar_sat_add(a: i32, b: i32) -> i32 {
+    let sum = a.to_i64() + b.to_i64()
+    if sum > 2147483647i64 { 2147483647 } else if sum < -2147483648i64 { -2147483648 } else { sum.to_i32() }
+}
+
+fn bar_sat_sub(a: i32, b: i32) -> i32 { bar_sat_add(a, -b) }
+
+fn bar_sat_mul(a: i32, b: i32) -> i32 {
+    let product = a.to_i64() * b.to_i64()
+    if product > 2147483647i64 { 2147483647 } else if product < -2147483648i64 { -2147483648 } else { product.to_i32() }
+}
+
+/// `Rect::intersection` from the Rust types: the overlap, or `.None` when
+/// either rect is empty or they do not overlap.
+pub fn bar_rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let x = bar_max_i32(a.x, b.x)
+    let y = bar_max_i32(a.y, b.y)
+    let right = bar_min_i32(a.x + a.w, b.x + b.w)
+    let bottom = bar_min_i32(a.y + a.h, b.y + b.h)
+    if right <= x || bottom <= y { return .None }
+    .Some(Rect { x, y, w: right - x, h: bottom - y })
+}
+
+fn bar_insets_horizontal(i: Insets) -> i32 { i.left + i.right }
+
+fn bar_measure_block_variant(
+    block: I3Block, text: str, min_width: i32, widths: Widths,
+) -> Option<BarBlockMetrics> {
+    if text.is_empty() { return .None }
+    let raw_text_width = widths.width(text)
+    let text_width = if raw_text_width > 0 { raw_text_width } else { 0 }
+    let padding = if !block.separator && block.separator_block_width == 0 { 0 } else { TEXT_PADDING }
+    let natural_width = bar_sat_add(
+        bar_sat_add(text_width, bar_insets_horizontal(block.border_widths)),
+        bar_sat_mul(padding, 2),
+    )
+    .Some(BarBlockMetrics {
+        width: if natural_width > min_width { natural_width } else { min_width },
+        text_width,
+        padding,
+    })
+}
+
+fn bar_measure_blocks(blocks: Vec<I3Block>, widths: Widths) -> Vec<BarMeasuredBlock> {
+    let out: Vec<BarMeasuredBlock> = []
+    for block in blocks.view_of() {
+        let min_width = match block.min_width {
+            .Some(.Text(text)) => {
+                let w = widths.width(text)
+                if w > 0 { w } else { 0 }
+            }
+            .Some(.Pixels(pixels)) => if pixels > 0 { pixels } else { 0 },
+            .None => 0,
+        }
+        let full = bar_measure_block_variant(block, block.full_text, min_width, widths)
+        let short = match block.short_text {
+            .Some(text) => bar_measure_block_variant(block, text, min_width, widths),
+            .None => Option<BarBlockMetrics>.None,
+        }
+        out.push(BarMeasuredBlock { full, short, has_short: block.short_text.is_some() })
+    }
+    out
+}
+
+/// Total width of the visible blocks plus the separator gaps between them
+/// (status/render.rs:207-224). Iterates right to left so a separator is only
+/// counted when a later block is visible.
+fn bar_measured_width(blocks: Vec<I3Block>, measured: Vec<BarMeasuredBlock>, choices: Vec<bool>) -> i32 {
+    let width: i32 = 0
+    let has_later_visible = false
+    let i: u64 = blocks.len()
+    while i > 0 {
+        i -= 1
+        let block = blocks.get(i) ?? return width
+        let mb = measured.get(i) ?? return width
+        let block_width = BarMeasuredBlock.width(mb, choices.get(i) ?? false)
+        if block_width <= 0 { continue }
+        if has_later_visible {
+            let sep = if block.separator_block_width > 0 { block.separator_block_width } else { 0 }
+            width = bar_sat_add(width, sep)
+        }
+        width = bar_sat_add(width, block_width)
+        has_later_visible = true
+    }
+    width
+}
+
+/// Switch blocks to their short text, left to right, while the line is wider
+/// than the available content width (status/render.rs:226-260). Blocks that
+/// share a `name` shorten together.
+fn bar_choose_short_texts(
+    blocks: Vec<I3Block>, measured: Vec<BarMeasuredBlock>, max_content_width: i32,
+) -> Vec<bool> {
+    let choices: Vec<bool> = []
+    let i: u64 = 0
+    while i < blocks.len() { choices.push(false); i += 1 }
+    let width = bar_measured_width(blocks, measured, choices)
+
+    let index: u64 = 0
+    while index < blocks.len() {
+        if width <= max_content_width { break }
+        let block = blocks.get(index) ?? break
+        if block.short_text.is_none() { index += 1; continue }
+
+        let previous = choices.clone()
+        choices[index] = true
+        match block.name {
+            .Some(name) => {
+                let other_index: u64 = 0
+                while other_index < blocks.len() {
+                    let other = blocks.get(other_index) ?? break
+                    if other.short_text.is_some() {
+                        match other.name {
+                            .Some(other_name) => if other_name == name { choices[other_index] = true },
+                            .None => {}
+                        }
+                    }
+                    other_index += 1
+                }
+            }
+            .None => {}
+        }
+        let shortened = bar_measured_width(blocks, measured, choices)
+        if shortened < width { width = shortened } else { choices = move previous }
+        index += 1
+    }
+    choices
+}
+
+/// Lay the status line out right-aligned inside `available` (status/
+/// render.rs:262-359). Text beyond the left edge is clipped, like i3bar.
+fn bar_measure_layout(
+    available: Rect, blocks: Vec<I3Block>, edge_padding: i32, widths: Widths,
+) -> BarStatusLayout {
+    let avail = Rect {
+        x: available.x,
+        y: available.y,
+        w: if available.w > 0 { available.w } else { 0 },
+        h: if available.h > 0 { available.h } else { 0 },
+    }
+    let edge = if edge_padding > 0 { edge_padding } else { 0 }
+    let measured = bar_measure_blocks(blocks, widths)
+    let max_content = bar_sat_sub(avail.w, bar_sat_mul(edge, 2))
+    let choices = bar_choose_short_texts(blocks, measured, if max_content > 0 { max_content } else { 0 })
+    let total_width = bar_measured_width(blocks, measured, choices)
+    if total_width <= 0 || avail.w <= 0 || avail.h <= 0 {
+        return bar_status_layout_default()
+    }
+
+    let background_width = bar_sat_add(total_width, bar_sat_mul(edge, 2))
+    let right = bar_sat_add(avail.x, avail.w)
+    let background = Rect {
+        x: bar_sat_sub(right, background_width),
+        y: avail.y,
+        w: background_width,
+        h: avail.h,
+    }
+    let clip_bounds = bar_rect_intersection(background, avail) ?? Rect { x: 0, y: 0, w: 0, h: 0 }
+
+    let laid_out: Vec<BarLaidOutBlock> = []
+    let x = bar_sat_add(background.x, edge)
+
+    // The last block with a visible width owns the trailing separator slot.
+    let last_visible: Option<u64> = .None
+    let j: u64 = blocks.len()
+    while j > 0 {
+        j -= 1
+        let mb = measured.get(j) ?? break
+        if BarMeasuredBlock.width(mb, choices.get(j) ?? false) > 0 {
+            last_visible = .Some(j)
+            break
+        }
+    }
+
+    let block_index: u64 = 0
+    while block_index < blocks.len() {
+        let block = blocks.get(block_index) ?? break
+        let mb = measured.get(block_index) ?? break
+        let use_short = choices.get(block_index) ?? false
+        let metrics = match BarMeasuredBlock.metrics(mb, use_short) {
+            .Some(m) => m,
+            .None => { block_index += 1; continue }
+        }
+        let bounds = Rect { x, y: avail.y, w: metrics.width, h: avail.h }
+        let text_area_x = bar_sat_add(
+            bar_sat_add(x, block.border_widths.left), metrics.padding,
+        )
+        let text_area_width = bar_sat_sub(
+            bar_sat_sub(metrics.width, bar_insets_horizontal(block.border_widths)),
+            bar_sat_mul(metrics.padding, 2),
+        )
+        let text_area_width = if text_area_width > 0 { text_area_width } else { 0 }
+        let text_lpad = match block.align {
+            .Left => 0,
+            .Center => bar_max_i32((text_area_width - metrics.text_width) / 2, 0),
+            .Right => bar_max_i32(text_area_width - metrics.text_width, 0),
+        }
+        x = bar_sat_add(x, metrics.width)
+
+        let separator_bounds: Option<Rect> = if last_visible != Option<u64>.Some(block_index) && block.separator_block_width > 0 {
+            let sep = Rect { x, y: avail.y, w: block.separator_block_width, h: avail.h }
+            x = bar_sat_add(x, block.separator_block_width)
+            .Some(sep)
+        } else {
+            Option<Rect>.None
+        }
+
+        laid_out.push(BarLaidOutBlock {
+            block_index,
+            bounds,
+            text_bounds: Rect { x: text_area_x, y: avail.y, w: text_area_width, h: avail.h },
+            text_lpad,
+            separator_bounds,
+            use_short,
+        })
+        block_index += 1
+    }
+
+    BarStatusLayout { clip_bounds, blocks: laid_out }
+}
+
+/// The visible status bounds for an available area. Cheap projection used by
+/// hit testing (the Rust hit cache records the bounds from the last render).
+pub fn status_layout_bounds(
+    available: Rect, blocks: Vec<I3Block>, edge_padding: i32, widths: Widths,
+) -> Rect {
+    bar_measure_layout(available, blocks, edge_padding, widths).clip_bounds
+}
+
+/// Clickable status blocks for an available area: exactly the visible block
+/// bounds `draw_status_blocks` paints.
+pub fn status_click_targets(
+    available: Rect, blocks: Vec<I3Block>, edge_padding: i32, widths: Widths,
+) -> Vec<StatusClickTarget> {
+    let layout = bar_measure_layout(available, blocks, edge_padding, widths)
+    let out: Vec<StatusClickTarget> = []
+    for laid_out in layout.blocks.view_of() {
+        match bar_rect_intersection(laid_out.bounds, layout.clip_bounds) {
+            .Some(visible) => out.push(StatusClickTarget {
+                bounds: visible,
+                block_index: laid_out.block_index,
+            }),
+            .None => {}
+        }
+    }
+    out
+}
+
+/// The status block containing bar-local `x`, if any.
+pub fn status_block_at_x(targets: Vec<StatusClickTarget>, x: i32) -> Option<u64> {
+    for t in targets.view_of() {
+        if x >= t.bounds.x && x < t.bounds.x + t.bounds.w {
+            return Option<u64>.Some(t.block_index)
+        }
+    }
+    Option<u64>.None
+}
+
+/// x where the status area begins: after the start menu, tag cells, layout
+/// symbol and the shutdown indicator. Shared by painting and hit testing so
+/// their cells cannot drift.
+pub fn bar_status_start(snap: MonitorBarSnapshot, widths: Widths) -> i32 {
+    let x = snap.startmenu_size
+    for tag in snap.tags.view_of() {
+        let text_w = widths.width(tag.label)
+        x += bar_max_i32(text_w + snap.horizontal_padding, snap.horizontal_padding)
+    }
+    let layout_text_w = widths.width(snap.layout_symbol)
+    x += bar_max_i32(layout_text_w + snap.horizontal_padding, snap.horizontal_padding)
+    if snap.show_shutdown { x += snap.rect.h }
+    x
+}
+
+/// Clickable status blocks of a snapshot, laid out with the same `widths` the
+/// bar was painted with. Empty when the status line is not shown.
+pub fn status_targets_for_snapshot(snap: MonitorBarSnapshot, widths: Widths) -> Vec<StatusClickTarget> {
+    if !snap.is_selected_monitor { return [] }
+    let content = match snap.status {
+        .Some(c) => c,
+        .None => return [],
+    }
+    let systray_width = if snap.external_right_width > 0 { snap.external_right_width } else { 0 }
+    let left = bar_status_start(snap.clone(), widths.clone())
+    let available = Rect {
+        x: left,
+        y: 0,
+        w: bar_max_i32(snap.rect.w - systray_width - left, 0),
+        h: snap.rect.h,
+    }
+    status_click_targets(available, content.blocks, snap.horizontal_padding / 2, widths)
+}
+
+fn bar_block_text(block: I3Block, use_short: bool) -> str {
+    if use_short {
+        match block.short_text {
+            .Some(short) => short.clone(),
+            .None => block.full_text.clone(),
+        }
+    } else {
+        block.full_text.clone()
+    }
+}
+
+fn bar_draw_hover_accent(mut out: PaintList, bounds: Rect, color: Rgba) {
+    let height = bar_min_i32(BAR_HOVER_INDICATOR_HEIGHT, bounds.h);
+    let height = if height < 0 { 0 } else { height }
+    out.rect(bounds.x, bounds.y + bounds.h - height, bounds.w, height, PaintColor.of(color))
+}
+
+fn bar_draw_separator(
+    mut out: PaintList, bounds: Rect, draw_line: bool, separator_color: Rgba, base_scheme: ColorScheme,
+) {
+    out.rect(bounds.x, bounds.y, bounds.w, bounds.h, PaintColor.of(base_scheme.background))
+    if !draw_line || bounds.w <= 0 || bounds.h <= 0 { return }
+    let line_height = bar_min_i32(bar_max_i32(bounds.h - 8, 1), bounds.h)
+    let line_y = bounds.y + (bounds.h - line_height) / 2
+    let line_x = bounds.x + bounds.w / 2
+    out.rect(line_x, line_y, 1, line_height, PaintColor.of(separator_color))
+}
+
+fn bar_paint_border_edge(mut out: PaintList, edge: Rect, visible: Rect, color: Rgba) {
+    match bar_rect_intersection(edge, visible) {
+        .Some(e) => out.rect(e.x, e.y, e.w, e.h, PaintColor.of(color)),
+        .None => {}
+    }
+}
+
+fn bar_draw_i3_block(
+    mut out: PaintList, laid_out: BarLaidOutBlock, visible: Rect, text: str,
+    block: I3Block, base_scheme: ColorScheme,
+) {
+    let foreground = match block.color {
+        .Some(s) => Rgba.parse(s) ?? base_scheme.foreground,
+        .None => base_scheme.foreground,
+    }
+    let background = match block.background {
+        .Some(s) => Rgba.parse(s) ?? base_scheme.background,
+        .None => base_scheme.background,
+    }
+    let detail = base_scheme.detail
+    if block.urgent {
+        let old_foreground = foreground
+        foreground = background
+        background = old_foreground
+        detail = foreground
+    }
+    let block_scheme = ColorScheme { foreground, background, detail }
+    out.rect(visible.x, visible.y, visible.w, visible.h, PaintColor.of(block_scheme.background))
+
+    let border_color = match block.border {
+        .Some(s) => Rgba.parse(s) ?? block_scheme.detail,
+        .None => block_scheme.detail,
+    }
+    let bounds = laid_out.bounds
+    let top = bar_min_i32(block.border_widths.top, bounds.h)
+    let bottom = bar_min_i32(block.border_widths.bottom, bounds.h)
+    let left = bar_min_i32(block.border_widths.left, bounds.w)
+    let right = bar_min_i32(block.border_widths.right, bounds.w)
+    bar_paint_border_edge(mut out, Rect { x: bounds.x, y: bounds.y, w: bounds.w, h: top }, visible, border_color)
+    bar_paint_border_edge(mut out, Rect { x: bounds.x, y: bounds.y + bounds.h - bottom, w: bounds.w, h: bottom }, visible, border_color)
+    bar_paint_border_edge(mut out, Rect { x: bounds.x, y: bounds.y, w: left, h: bounds.h }, visible, border_color)
+    bar_paint_border_edge(mut out, Rect { x: bounds.x + bounds.w - right, y: bounds.y, w: right, h: bounds.h }, visible, border_color)
+
+    match bar_rect_intersection(laid_out.text_bounds, visible) {
+        .Some(text_bounds) => {
+            let raw_lpad = laid_out.text_bounds.x + laid_out.text_lpad - text_bounds.x
+            let lpad = if raw_lpad > 0 { raw_lpad } else { 0 }
+            let clip = text_bounds.w - lpad
+            out.text(
+                text_bounds.x + lpad, text_bounds.y, text_bounds.h, text.clone(),
+                PaintColor.of(block_scheme.foreground), Option<PaintColor>.None, .Text,
+                if clip > 0 { clip } else { 0 },
+            )
+        }
+        .None => {}
+    }
+}
+
+/// Paint the status line right-aligned inside `available` (status/
+/// render.rs:361-422). Returns the visible bounds and click targets.
+pub fn draw_status_blocks(
+    mut out: PaintList, available: Rect, blocks: Vec<I3Block>, base_scheme: ColorScheme,
+    separator_color: Rgba, hover: Option<StatusBlockHover>, edge_padding: i32, widths: Widths,
+) -> StatusRenderOutput {
+    let layout = bar_measure_layout(available, blocks, edge_padding, widths)
+    if layout.clip_bounds.w <= 0 || layout.clip_bounds.h <= 0 {
+        return StatusRenderOutput.default()
+    }
+
+    out.rect(
+        layout.clip_bounds.x, layout.clip_bounds.y,
+        layout.clip_bounds.w, layout.clip_bounds.h,
+        PaintColor.of(base_scheme.background),
+    )
+
+    let click_targets: Vec<StatusClickTarget> = []
+    for laid_out in layout.blocks.view_of() {
+        let visible = match bar_rect_intersection(laid_out.bounds, layout.clip_bounds) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let block = blocks.get(laid_out.block_index) ?? continue
+        let text = bar_block_text(block, laid_out.use_short)
+        bar_draw_i3_block(mut out, laid_out, visible, text, block, base_scheme)
+        match hover {
+            .Some(h) => if h.block_index == laid_out.block_index {
+                bar_draw_hover_accent(mut out, visible, h.color)
+            },
+            .None => {}
+        }
+        click_targets.push(StatusClickTarget { bounds: visible, block_index: laid_out.block_index })
+        match laid_out.separator_bounds {
+            .Some(sep) => bar_draw_separator(mut out, sep, block.separator, separator_color, base_scheme),
+            .None => {}
+        }
+    }
+
+    StatusRenderOutput { bounds: layout.clip_bounds, click_targets }
+}

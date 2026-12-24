@@ -1,0 +1,246 @@
+namespace instantwm
+
+// Client property refresh and EWMH client message handling. Split from
+// runtime/runtime.blood (W6).
+
+/// Property refresh for a managed window: title/size hints + re-run of
+/// floating policy on the new values (same pipeline, no scratchpad promotion).
+/// Modal flags and transient-parent changes reconcile focus (Rust
+/// update_modality / update_transient_for).
+pub fn refresh_properties(mut s: CoreState, props: WindowProps) -> Vec<Effect> {
+    let (mi, ci) = match Model.client_location(s.model, props.win) { .Some(v) => v, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return [] }
+    if !props.title.is_empty() && c.title != props.title { c.title = props.title.clone() }
+    if props.size_hints_valid && c.size_hints != props.size_hints {
+        c.size_hints = props.size_hints
+        c.size_hints_valid = true
+        c.is_fixed_size = SizeHints.is_fixed_size(props.size_hints)
+    }
+    let transient_changed = false
+    if c.transient_for != props.transient_for {
+        c.transient_for = props.transient_for
+        if props.transient_for.is_some() && c.mode.placement != .Floating {
+            c.mode.placement = .Floating
+        }
+        transient_changed = true
+    }
+    let modal_changed = c.is_modal != props.modal_hint
+    if modal_changed { c.is_modal = props.modal_hint }
+    let _ = Model.update_client_at(mut s.model, mi, ci, move c)
+    if modal_changed || (transient_changed && props.modal_hint) {
+        reconcile_modal_focus(mut s)
+    } else {
+        []
+    }
+}
+
+/// EWMH client messages (from the backend's atom decoding).
+pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> Vec<Effect>
+    needs { Backend } {
+    match kind {
+        .NetActiveWindow { win: w } => {
+            // Rust handle_active_window reveals a hidden client first, then
+            // routes activation through the normal focus transaction.
+            let fx: Vec<Effect> = []
+            for e in show_window_state(mut rt.state, w).view_of() { fx.push(e.clone()) }
+            for e in activate_client_state(mut rt.state, w).view_of() { fx.push(e.clone()) }
+            rt.dirty_layout = true
+            fx
+        }
+        .NetCurrentDesktop { desktop } => {
+            // desktop index = monitor_pos * tag_count + (tag - 1)
+            let per_mon = rt.state.config.tags.count
+            if per_mon == 0 { return [] }
+            let mon_pos = desktop / per_mon
+            let tag_idx = desktop % per_mon
+            match rt.state.model.monitors.get_cloned(mon_pos.to_u64()) {
+                .Some(mon) => {
+                    let fx: Vec<Effect> = []
+                    // Rust handle_current_desktop exits overview, selects the
+                    // target monitor, then views the tag (all focus handoffs).
+                    if rt.state.mode == .Overview {
+                        for e in CoreState.exit_overview(mut rt.state, .RestorePrevious).view_of() {
+                            fx.push(e.clone())
+                        }
+                    }
+                    let (_, sel_fx) = select_monitor_focus(mut rt.state, mon.id)
+                    for e in sel_fx.view_of() { fx.push(e.clone()) }
+                    let sel_mon = rt.state.model.selected_mon
+                    let has_mon = Model.monitor_index(rt.state.model, sel_mon).is_some()
+                    if has_mon {
+                        for e in view_tags_state(
+                            mut rt.state, sel_mon, tag_single(tag_idx + 1), per_mon,
+                        ).view_of() {
+                            fx.push(e.clone())
+                        }
+                    }
+                    rt.dirty_layout = true
+                    fx
+                }
+                .None => []
+            }
+        }
+        .NetWmDesktop { win: w, desktop } => {
+            let c = match CoreState.client(rt.state.clone(), w) { .Some(c) => c, .None => return [] }
+            if desktop == 4294967295i64 {
+                // Rust sets sticky on an all-desktops request (never toggles);
+                // scratchpads are already on every desktop.
+                if !Client.is_scratchpad(c) {
+                    let (mi, ci) = match Model.client_location(rt.state.model, w) { .Some(v) => v, .None => return [] }
+                    let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+                    let cc = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return [] }
+                    cc.is_sticky = true
+                    let _ = Model.update_client_at(mut rt.state.model, mi, ci, move cc)
+                    rt.dirty_layout = true
+                }
+                return []
+            }
+            if desktop < 0 { return [] }
+            let per_mon = rt.state.config.tags.count.to_i64()
+            if per_mon <= 0 { return [] }
+            let mon_pos = desktop / per_mon
+            let tag_idx = desktop % per_mon
+            let target_mon = match rt.state.model.monitors.get_cloned(mon_pos.to_u64()) {
+                .Some(mon) => mon,
+                .None => return [],
+            }
+            let mask = tag_raw(tag_single(tag_idx.to_u32() + 1))
+            let previous_focus = CoreState.selected_window(rt.state.clone())
+            let fx: Vec<Effect> = []
+            if Client.is_scratchpad(c) {
+                for e in restore_scratchpad_to_tags(
+                    mut rt.state.model, w, Option<u32>.Some(mask), mask, rt.state.config.tags.count,
+                ).view_of() {
+                    fx.push(e.clone())
+                }
+                let _ = Model.reassign_client_monitor(mut rt.state.model, w, target_mon.id)
+            } else {
+                let _ = set_client_tags(mut rt.state.model, w, mask, rt.state.config.tags.count)
+                // Keep the requested desktop's tag while moving ownership
+                // (move_client_to_monitor would retag to the target's
+                // selected view; Rust reassign_client_monitor preserves it).
+                let _ = Model.reassign_client_monitor(mut rt.state.model, w, target_mon.id)
+            }
+            let sel_mon = rt.state.model.selected_mon
+            for e in focus_resolve_commit_previous(
+                mut rt.state, sel_mon, previous_focus, Option<u32>.None,
+            ).view_of() {
+                fx.push(e.clone())
+            }
+            rt.dirty_layout = true
+            fx
+        }
+        .NetWmState { action, first, second } => {
+            // atoms resolved by the backend against _NET_WM_STATE_* names;
+            // first/second are atom ids whose meaning the backend maps to
+            // the semantic variants below
+            net_wm_state(mut rt, win, action, first, second)
+        }
+        .TrayRequest { win: w } => {
+            // The X11 host embeds the icon before the event reaches the
+            // runtime; record the dock request and refresh the bar so scene
+            // widths/hit slots reflect the tray change. systray.show gates
+            // XEmbed docking like Rust client_message.rs. Non-X11 backends
+            // never emit TrayRequest.
+            if w != 0u32 && rt.state.config.systray.show {
+                if rt.xembed_tray_requests.len() < 64u64 {
+                    rt.xembed_tray_requests.push(w)
+                }
+                rt.dirty_bar = true
+            }
+            []
+        }
+    }
+}
+
+/// The EWMH `_NET_WM_STATE` action to apply given the feature's current state:
+/// 0 remove, 1 add, 2 toggle once from the current state. Invalid actions
+/// ignore the request (Rust `requested` closure).
+fn net_wm_state_requested(action: u32, current: bool) -> Option<bool> {
+    match action {
+        0u32 => Option<bool>.Some(false),
+        1u32 => Option<bool>.Some(true),
+        2u32 => Option<bool>.Some(!current),
+        _ => Option<bool>.None,
+    }
+}
+
+fn net_wm_state(mut rt: Runtime, win: u32, action: u32, first: u32, second: u32) -> Vec<Effect>
+    needs { Backend } {
+    let fx: Vec<Effect> = []
+    let has_modal = first == 1u32 || second == 1u32
+    let has_maximize = first == 2u32 || first == 3u32 || second == 2u32 || second == 3u32
+    let has_fullscreen = first == 4u32 || second == 4u32
+
+    if has_modal {
+        let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
+        let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return fx }
+        let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return fx }
+        match net_wm_state_requested(action, c.is_modal) {
+            .Some(on) => {
+                // Rust handle_net_wm_state updates the _NET_WM_STATE_MODAL
+                // atom before update_modality.
+                Backend.sync_modal_atom(win, on)
+                for e in update_modality(mut rt.state, win, on).view_of() { fx.push(e.clone()) }
+            }
+            .None => {}
+        }
+    }
+
+    if has_maximize {
+        let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
+        let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return fx }
+        let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return fx }
+        let floating_lens = {
+            let sel = Monitor.selected_tags(mon.clone())
+            match mon.per_tag.lookup(sel) {
+                .Some(pt) => pt.presentation == .Floating,
+                .None => false,
+            }
+        }
+        let current = ClientMode.protocol_maximized(c.mode, floating_lens)
+        match net_wm_state_requested(action, current) {
+            .Some(on) => {
+                for e in app_maximize_request(mut rt.state.model, win, on, floating_lens).view_of() {
+                    fx.push(e.clone())
+                }
+                Runtime.dirty_layout_mark(mut rt)
+            }
+            .None => {}
+        }
+    }
+
+    if has_fullscreen {
+        // app fullscreen request via the mode machine
+        let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
+        let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return fx }
+        let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return fx }
+        let current = ClientMode.is_fullscreen(c.mode)
+        match net_wm_state_requested(action, current) {
+            .Some(on) => {
+                // Already advertised exactly this state: no transition and no
+                // protocol write (Rust FullscreenChange::Unchanged).
+                if on != current {
+                    c.mode = ClientMode.app_fullscreen_request(c.mode, on)
+                    let mon_id = mon.id
+                    let _ = Model.update_client_at(mut rt.state.model, mi, ci, move c)
+                    fx.push(.SetFullscreenAtom { win, on })
+                    // Geometry, border strip and bar suppression follow the
+                    // mode change in the same event (Rust set_fullscreen
+                    // arranges).
+                    Runtime.dirty_layout_mark(mut rt)
+                    // Fullscreen is the top z-order layer: raise everything in
+                    // the projected stacking order (Rust sync_z_order) so the
+                    // fullscreen client covers older tiled/floating windows on
+                    // entry and the layer order is restored on exit.
+                    for w in z_order_projection(rt.state.model.clone(), mon_id).view_of() {
+                        fx.push(.RaiseWin(w.clone()))
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    fx
+}

@@ -1,0 +1,189 @@
+namespace instantwm
+
+// WM-owned overlay helper windows (insertion preview strips, slop path,
+// pointer grab surface) and their runtime show/hide glue. Split from
+// runtime/mouse_runtime.blood (W6).
+
+// ---------------------------------------------------------------------------
+// Pointer gesture runtime glue (overlay presentation + event routing)
+// ---------------------------------------------------------------------------
+//
+// Overlay windows are WM-owned helper windows created through the bar-window
+// path with `OVERLAY_MONITOR` as the monitor id (see the constant above). They
+// are painted with the ordinary `PaintList` protocol. Pointer gestures grab
+// through one of those windows rather than through a client, so the backend's
+// drag transport never moves or resizes the client being dragged.
+
+/// Overlay helper windows owned by the runtime.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct OverlayState {
+    /// Four outline strips (top, bottom, left, right) of the insertion preview.
+    pub preview_wins: [u32; 4],
+    pub preview_ready: bool,
+    pub preview_shown: bool,
+    /// Rectangle the preview strips currently show (skip unchanged updates).
+    pub preview_rect: Option<Rect>,
+    /// Full-screen surface of the slop path.
+    pub path_win: u32,
+    pub path_ready: bool,
+    pub path_shown: bool,
+    /// The window pointer gestures grab through.
+    pub grab_win: u32,
+}
+
+pub fn OverlayState.new() -> OverlayState {
+    OverlayState {
+        preview_wins: [0u32; 4], preview_ready: false, preview_shown: false,
+        preview_rect: Option<Rect>.None,
+        path_win: 0u32, path_ready: false, path_shown: false, grab_win: 0u32,
+    }
+}
+
+pub fn at_least_one(v: i32) -> i32 { if v < 1 { 1 } else { v } }
+
+/// Background of the slop path overlay (a dimmed selection surface).
+pub fn slop_overlay_bg() -> PaintColor {
+    PaintColor { r: 24u8, g: 24u8, b: 32u8, a: 255u8 }
+}
+
+/// The four outline strips of a preview rectangle: top, bottom, left, right.
+pub fn preview_strips(rect: Rect, thickness: i32) -> [Rect; 4] {
+    let t = at_least_one(thickness)
+    let r = rect
+    if r.w < 1 { r.w = 1 }
+    if r.h < 1 { r.h = 1 }
+    let bottom_y = if Rect.bottom(r) - t < r.y { r.y } else { Rect.bottom(r) - t }
+    let right_x = if Rect.right(r) - t < r.x { r.x } else { Rect.right(r) - t }
+    [
+        Rect { x: r.x, y: r.y, w: r.w, h: t },
+        Rect { x: r.x, y: bottom_y, w: r.w, h: t },
+        Rect { x: r.x, y: r.y, w: t, h: r.h },
+        Rect { x: right_x, y: r.y, w: t, h: r.h },
+    ]
+}
+
+/// Take the pointer grab for a WM gesture through the grab overlay. The
+/// overlay is created on first use; a backend without real windows (the fake
+/// used by VM tests) returns false and the gesture still tracks in the model.
+pub fn pointer_grab_begin(mut rt: Runtime) -> bool needs { Backend } {
+    let ov = rt.overlay
+    if ov.grab_win == 0u32 {
+        let w = Backend.create_bar(OVERLAY_MONITOR, Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 })
+        ov.grab_win = w
+        rt.overlay = ov
+    }
+    if rt.overlay.grab_win == 0u32 { return false }
+    // Map before grabbing: an unmapped grab window is not viewable.
+    Backend.apply(.MapWin(rt.overlay.grab_win))
+    Backend.begin_interactive(rt.overlay.grab_win, false)
+    true
+}
+
+/// Drop the pointer-grab overlay again, so its pixel cannot swallow a later
+/// click once the gesture is over.
+pub fn pointer_grab_end(mut rt: Runtime) needs { Backend } {
+    if rt.overlay.grab_win != 0u32 { Backend.apply(.UnmapWin(rt.overlay.grab_win)) }
+}
+
+/// Effects that place one insertion-preview strip window: borderless (the
+/// X11 default border would otherwise turn a 2 px strip into an 8 px black
+/// frame), configured to its slot edge, then mapped before it is painted.
+pub fn preview_strip_effects(win: u32, rect: Rect) -> Vec<Effect> {
+    [
+        .SetBorder { win, width: 0i32 },
+        .SetBorderColor { win, focused: false, floating: false },
+        .Configure { win, rect },
+        .MapWin(win),
+    ]
+}
+
+/// Show (or update) the hollow insertion preview at `rect`. Repeating the
+/// same rectangle is a no-op: four Configures, four paints and four maps per
+/// motion sample would otherwise be sent even when the target did not move.
+pub fn overlay_preview_show(mut rt: Runtime, rect: Rect) needs { Backend } {
+    let ov = rt.overlay
+    if !ov.preview_ready {
+        let i: u64 = 0
+        while i < 4u64 {
+            ov.preview_wins[i] = Backend.create_bar(OVERLAY_MONITOR, Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 })
+            i += 1
+        }
+        ov.preview_ready = true
+    }
+    if ov.preview_shown && ov.preview_rect == Option<Rect>.Some(rect) {
+        rt.overlay = ov
+        return
+    }
+    let strips = preview_strips(rect, PREVIEW_EDGE_PX)
+    let color = PaintColor.of(rt.state.config.colors.border.snap)
+    let i: u64 = 0
+    while i < 4u64 {
+        let win = ov.preview_wins[i]
+        if win != 0u32 {
+            let r = strips[i]
+            for e in preview_strip_effects(win, r).view_of() {
+                Backend.apply(e.clone())
+            }
+            let list = PaintList.new(r.w, r.h)
+            list.rect(0i32, 0i32, r.w, r.h, color)
+            Backend.paint_bar(win, list)
+        }
+        i += 1
+    }
+    ov.preview_shown = true
+    ov.preview_rect = Option<Rect>.Some(rect)
+    rt.overlay = ov
+}
+
+/// Hide the insertion preview strips.
+pub fn overlay_preview_hide(mut rt: Runtime) needs { Backend } {
+    let ov = rt.overlay
+    if !ov.preview_shown {
+        if ov.preview_rect.is_some() {
+            ov.preview_rect = Option<Rect>.None
+            rt.overlay = ov
+        }
+        return
+    }
+    let i: u64 = 0
+    while i < 4u64 {
+        let win = ov.preview_wins[i]
+        if win != 0u32 { Backend.apply(.UnmapWin(win)) }
+        i += 1
+    }
+    ov.preview_shown = false
+    ov.preview_rect = Option<Rect>.None
+    rt.overlay = ov
+}
+
+/// Show (or update) the slop path overlay for `points`.
+pub fn overlay_path_show(mut rt: Runtime, screen: Rect, points: Vec<Point>) needs { Backend } {
+    let ov = rt.overlay
+    if !ov.path_ready {
+        ov.path_win = Backend.create_bar(OVERLAY_MONITOR, screen)
+        ov.path_ready = true
+    }
+    let win = ov.path_win
+    if win == 0u32 { rt.overlay = ov; return }
+    if !ov.path_shown {
+        Backend.apply(.MapWin(win))
+        ov.path_shown = true
+    }
+    rt.overlay = ov
+    let list = PaintList.new(screen.w, screen.h)
+    list.rect(0i32, 0i32, screen.w, screen.h, slop_overlay_bg())
+    let color = PaintColor.of(rt.state.config.colors.border.snap)
+    for d in path_dots(points, SLOP_BRUSH_PX).view_of() {
+        list.rect(d.x, d.y, d.w, d.h, color)
+    }
+    Backend.paint_bar(win, list)
+}
+
+/// Hide the slop path overlay.
+pub fn overlay_path_hide(mut rt: Runtime) needs { Backend } {
+    let ov = rt.overlay
+    if !ov.path_shown { return }
+    if ov.path_win != 0u32 { Backend.apply(.UnmapWin(ov.path_win)) }
+    ov.path_shown = false
+    rt.overlay = ov
+}

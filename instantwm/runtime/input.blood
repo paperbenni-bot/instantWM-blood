@@ -1,0 +1,503 @@
+namespace instantwm
+
+// Pointer/keyboard input handlers: button press/release, drag begins,
+// motion routing and hover focus. Split from runtime/runtime.blood (W6).
+
+/// Button press routing: bar windows first, then client title/interaction
+/// areas, then root bindings.
+fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32, mods: u16) -> Vec<Effect> needs { Backend } {
+    let cleaned = mod_clean(mods, rt.numlock)
+    rt.pointer.last_mods = cleaned
+    // A drawing gesture started by a key ends at the next press.
+    if rt.pointer.slop.is_some() { return finish_slop(mut rt, button) }
+    match target {
+        .Bar(win) => {
+            // The tray strip owns its cells; the bottom strip uses the
+            // BottomBar binding target, the top bar resolves per-cell config.
+            if tray_press_record(mut rt, x, y, button) {
+                []
+            } else {
+                match bar_owner(rt.state.model, win) {
+                    .Some((_, true)) => apply_bottom_bar_press(mut rt, button, x, y, cleaned),
+                    _ => apply_bar_press(mut rt, win, button, x, y, cleaned),
+                }
+            }
+        }
+        .Client(win) => {
+            if rt.state.mode == .Overview {
+                // Overview cards capture the pointer like Rust
+                // OverviewCardDrag: a left press arms the card and a release
+                // confirms it; other buttons are consumed without poking the
+                // client beneath the projected card.
+                if button == 1u8
+                    && begin_card_gesture(mut rt.state, win, button, Point { x, y }) {
+                    clear_hover_offer(mut rt)
+                    Backend.grab_drag_pointer(CURSOR_LEFT_PTR)
+                    return []
+                }
+                if button == 1u8 && cleaned == 0u16 {
+                    return overview_cancel(mut rt.state)
+                }
+                return []
+            }
+            client_press(mut rt, win, button, x, y, cleaned)
+        }
+        .Root => {
+            // Grabbed button events are reported on the root window even when
+            // the pointer is over a bar or a client, so resolve those first.
+            if tray_press_record(mut rt, x, y, button) {
+                return []
+            }
+            // A click on the desktop dismisses an open tray menu (the first
+            // click closes, as in a popup menu).
+            if rt.tray_menu.is_some() {
+                rt.tray_menu = Option<Menu>.None
+                rt.dirty_bar = true
+                return []
+            }
+            match bar_position_at_root(rt.state, x, y) {
+                .Some(hit) => {
+                    if hit.1 {
+                        apply_bottom_bar_press(mut rt, button, x, y, cleaned)
+                    } else {
+                        apply_bar_position(mut rt, hit.0, hit.2, button, x, y, cleaned)
+                    }
+                }
+                .None => {
+                    if rt.state.mode == .Overview {
+                        match overview_card_at_point(rt.state.clone(), Point { x, y }) {
+                            .Some(win) => {
+                                if button == 1u8
+                                    && begin_card_gesture(mut rt.state, win, button, Point { x, y }) {
+                                    clear_hover_offer(mut rt)
+                                    Backend.grab_drag_pointer(CURSOR_LEFT_PTR)
+                                    return []
+                                }
+                            }
+                            .None => {}
+                        }
+                        if button == 1u8 && cleaned == 0u16 {
+                            return overview_cancel(mut rt.state)
+                        }
+                        return []
+                    }
+                    match client_at_root(rt.state, Point { x, y }) {
+                        .Some(win) => client_press(mut rt, win, button, x, y, cleaned),
+                        .None => {
+                            // A plain press on empty desktop still commits (or
+                            // invalidates) a hover offer before bindings run.
+                            if cleaned == 0u16 {
+                                match hover_press(mut rt, Point { x, y }, button) {
+                                    .Some(fx) => return fx,
+                                    .None => {}
+                                }
+                            }
+                            let key = chord_action(rt.state.config.clone(), .Root, cleaned, button)
+                            match key {
+                                .Some(a) => execute_action(mut rt.state, a),
+                                .None => {
+                                    // clicking an empty monitor area selects that monitor
+                                    let target_mon: Option<u64> = .None
+                                    for mon in rt.state.model.monitors.view_of() {
+                                        if Rect.contains_point(mon.rect, Point { x, y }) { target_mon = .Some(mon.id) }
+                                    }
+                                    match target_mon {
+                                        .Some(id) => {
+                                            let previous = CoreState.selected_window(rt.state.clone())
+                                            rt.state.model.selected_mon = id
+                                            focus_resolve_commit_previous(
+                                                mut rt.state, id, previous, Option<u32>.None,
+                                            )
+                                        }
+                                        .None => [],
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Focus and optionally raise the pressed client (Rust press policy step 7:
+/// focus/raise runs before configured button bindings dispatch).
+fn client_press_focus(mut rt: Runtime, win: u32, button: u8, c: Client) -> Vec<Effect> {
+    let sel_mon = rt.state.model.selected_mon
+    let fx = focus_resolve_commit(mut rt.state, sel_mon, Option<u32>.Some(win))
+    let out = fx
+    if button == 1u8 && rt.state.config.window.raise_floating_on_click && c.mode.placement == .Floating {
+        out.push(.RaiseWin(win))
+    }
+    out
+}
+
+/// Begin the configured ClientMoveDrag action: tiled windows arm the tree
+/// move/reorder drag, floating windows use the shared FloatDrag move policy.
+fn client_begin_move_drag(
+    mut rt: Runtime, win: u32, button: u8, p: Point, c: Client,
+) -> Vec<Effect> needs { Backend } {
+    if pointer_gesture_active(rt) { return client_press_focus(mut rt, win, button, c) }
+    match tiled_move_begin(rt.state, win, button, p) {
+        .Some(d) => {
+            clear_hover_offer(mut rt)
+            rt.tiled_move = Option<TiledMoveDrag>.Some(d)
+            let _ = pointer_grab_begin(mut rt)
+            set_pointer_cursor(mut rt, CURSOR_GRABBING)
+            client_press_focus(mut rt, win, button, c)
+        }
+        .None => match begin_float_move_drag(mut rt, win, button, p) {
+            .Some(fx) => fx,
+            .None => client_press_focus(mut rt, win, button, c),
+        },
+    }
+}
+
+/// Begin the configured ResizeMouseFromCursor / ResizeSelectedAspect action:
+/// tiled seams arm the tree resize, floating windows resize through FloatDrag
+/// (the aspect variant preserves the window's start aspect ratio).
+fn client_begin_resize_drag(
+    mut rt: Runtime, win: u32, button: u8, p: Point, c: Client, aspect: bool,
+) -> Vec<Effect> needs { Backend } {
+    if pointer_gesture_active(rt) { return client_press_focus(mut rt, win, button, c) }
+    let tiled_edges = tiled_resize_edges_at(rt.state, win, p)
+    let use_tiled_for_aspect = aspect && !hover_accepts_floating_resize(rt.state, c.clone())
+    if ResizeEdges.any(tiled_edges) && (!aspect || use_tiled_for_aspect) {
+        match tiled_resize_begin(rt.state, win, button, tiled_edges, p) {
+            .Some(d) => {
+                clear_hover_offer(mut rt)
+                rt.tiled_resize = Option<TiledTreeResize>.Some(d)
+                let _ = pointer_grab_begin(mut rt)
+                set_pointer_cursor(mut rt, edge_cursor(tiled_edges))
+                return client_press_focus(mut rt, win, button, c)
+            }
+            .None => {}
+        }
+    }
+    if hover_accepts_floating_resize(rt.state, c.clone()) {
+        clear_hover_offer(mut rt)
+        let kind = if aspect {
+            FloatDragKind.ResizeAspect
+        } else {
+            let hit = Point { x: p.x - c.geo.x, y: p.y - c.geo.y }
+            let edges = resize_edges_from_hit(Size { w: c.geo.w, h: c.geo.h }, hit)
+            FloatDragKind.Resize(edges)
+        };
+        match float_drag_begin(rt.state, win, button, kind, p) {
+            .Some(d) => {
+                rt.float_drag = Option<FloatDrag>.Some(d)
+                let shape = float_drag_cursor(d)
+                set_pointer_cursor(mut rt, shape)
+                Backend.grab_drag_pointer(shape)
+                return hover_focus_raise(mut rt, win)
+            }
+            .None => {}
+        }
+    }
+    client_press_focus(mut rt, win, button, c)
+}
+
+/// Press on a client: plain hover/border interactions first, then the
+/// configured ClientWin mouse binding (Super+Shift+LMB toggle, Super+drag
+/// move/resize, custom chords), or plain focus+raise when no binding matches.
+fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: u16) -> Vec<Effect> needs { Backend } {
+    let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
+    let p = Point { x, y }
+    // A plain press commits the passive hover offer first (Rust press policy
+    // step 6): it starts the offered move/resize/tree resize/close, or
+    // invalidates a stale border offer and falls through. No offer, no drag.
+    if cleaned == 0u16 {
+        match hover_press(mut rt, p, button) {
+            .Some(fx) => return fx,
+            .None => {}
+        }
+        // A visible border-ring click without a prior motion sample still
+        // starts its resize/move/close; content clicks are never caught here.
+        match direct_border_press(mut rt, p, button) {
+            .Some(fx) => return fx,
+            .None => {}
+        }
+    }
+    let action = chord_action(rt.state.config.clone(), .ClientWin, cleaned, button);
+    match action {
+        .Some(a) => match a.clone() {
+            .Named(call) if call.name == BTN_CLIENT_MOVE_DRAG => {
+                client_begin_move_drag(mut rt, win, button, p, c)
+            }
+            .Named(call) if call.name == BTN_RESIZE_MOUSE_FROM_CURSOR => {
+                client_begin_resize_drag(mut rt, win, button, p, c, false)
+            }
+            .Named(call) if call.name == BTN_RESIZE_SELECTED_ASPECT => {
+                client_begin_resize_drag(mut rt, win, button, p, c, true)
+            }
+            .Named(call) if call.name == "draw_window" => {
+                let fx = client_press_focus(mut rt, win, button, c)
+                let _ = slop_start(mut rt, win, button, p)
+                fx
+            }
+            _ => {
+                let fx = client_press_focus(mut rt, win, button, c)
+                for e in execute_action(mut rt.state, a).view_of() { fx.push(e.clone()) }
+                fx
+            }
+        },
+        .None => client_press_focus(mut rt, win, button, c),
+    }
+}
+
+/// Button release: finish an active pointer gesture, else finish an armed tag
+/// click/drag. Releases carry no modifier state in the backend event, so the
+/// press-time mask is used.
+fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32) -> Vec<Effect>
+    needs { Backend, std.sys.Process, std.sys.Stdio } {
+    let _ = target
+    if rt.state.mode == .Overview || rt.state.overview_drag.is_some() {
+        let (handled, out) = finish_card_gesture(mut rt.state, button)
+        if handled {
+            let _ = Backend.ungrab_drag_pointer()
+            overlay_preview_hide(mut rt)
+            rt.dirty_layout = true
+            rt.dirty_bar = true
+            return out
+        }
+        if rt.state.mode == .Overview {
+            // Consume releases while overview is active so no suspended
+            // title/tag/float gesture can complete underneath the card hand.
+            return []
+        }
+        return []
+    }
+    match finish_float_drag(mut rt, button, x, y) {
+        .Some(fx) => return fx,
+        .None => {}
+    }
+    match finish_title_drag(mut rt, button, x, y) {
+        .Some(fx) => return fx,
+        .None => {}
+    }
+    match finish_direct_tiled_move(mut rt, button, x, y) {
+        .Some(fx) => return fx,
+        .None => {}
+    }
+    if finish_tiled_resize(mut rt, button) { return [] }
+    if rt.pointer.slop.is_some() { return finish_slop(mut rt, button) }
+    let out = apply_bar_release(mut rt, button, x, y)
+    // Interactive drags run inside the backend (it owns the grab and the
+    // cursor), so nothing above tracks them; put the pointer cursor back.
+    if !pointer_gesture_active(rt) { restore_pointer_cursor(mut rt) }
+    out
+}
+
+/// Evaluate the effective config's mouse binding table for one screen-level
+/// chord. Bar cells are resolved by `bar_press_for_config` (they need the
+/// clicked cell's window/tag payload); this covers ClientWin, Root, BottomBar
+/// and the coarse Bar target.
+fn chord_action(cfg: EffectiveConfig, target: ButtonBindTarget, mods: u16, button: u8) -> Option<KeyAction> {
+    let cleaned = mod_clean(mods, 0u16)
+    for b in cfg.buttons.view_of() {
+        let target_matches = match (target.clone(), b.target.clone()) {
+            (ButtonBindTarget.ClientWin, ButtonBindingTarget.ClientWin) => true,
+            (ButtonBindTarget.Root, ButtonBindingTarget.Root) => true,
+            (ButtonBindTarget.BottomBar, ButtonBindingTarget.BottomBar) => true,
+            (ButtonBindTarget.Bar, ButtonBindingTarget.Bar(_)) => true,
+            _ => false,
+        };
+        if target_matches && b.button == button && mod_clean(b.mods, 0u16) == cleaned {
+            return Option<KeyAction>.Some(b.action.clone())
+        }
+    }
+    Option<KeyAction>.None
+}
+
+/// The `draw_window` key binding starts the WM's own region gesture instead of
+/// the no-op action. Returns whether it did.
+fn try_start_draw(mut rt: Runtime, keysym: u32, mods: u16) -> bool needs { Backend } {
+    let win = match rt.state.selected_window() { .Some(w) => w, .None => return false }
+    let cleaned = mod_clean(mods, rt.numlock)
+    let resolved = match resolve_key_action(
+        rt.state.config.clone(), Option<u32>.Some(win), rt.state.mode.clone(), keysym, cleaned, rt.numlock,
+    ) {
+        .Some(r) => r,
+        .None => return false,
+    }
+    if resolved.action != named_action("draw_window") { return false }
+    let p = match Backend.pointer_location() { .Some(p) => p, .None => Point { x: 0, y: 0 } }
+    slop_start(mut rt, win, 0u8, p)
+}
+
+/// Update the card close-preview overlay from the captured drag state.
+fn update_overview_card_preview(mut rt: Runtime) needs { Backend } {
+    if overview_card_close_armed(rt.state.clone()) {
+        match rt.state.overview_drag {
+            .Some(drag) => match managed_client_of(rt.state.model.clone(), drag.window) {
+                .Some(c) => overlay_preview_show(mut rt, client_total_rect(c)),
+                .None => overlay_preview_hide(mut rt),
+            },
+            .None => overlay_preview_hide(mut rt),
+        }
+    } else {
+        overlay_preview_hide(mut rt)
+    }
+}
+
+/// Overview pointer motion: card drags update the captured gesture and close
+/// preview; otherwise hover drives the overview-local card selection without
+/// mutating real focus or emitting FocusWin.
+fn handle_overview_motion(mut rt: Runtime, p: Point) -> Vec<Effect> needs { Backend } {
+    clear_hover_offer(mut rt)
+    set_pointer_cursor(mut rt, CURSOR_LEFT_PTR)
+    let fx: Vec<Effect> = []
+    if rt.state.overview_drag.is_some() {
+        let _ = update_card_gesture(mut rt.state, p)
+        update_overview_card_preview(mut rt)
+        return fx
+    }
+    let before = overview_active_window(rt.state.clone())
+    for e in apply_hover_focus_state(
+        mut rt.state, Option<u32>.None, Option<Point>.Some(p),
+        HoverTrigger.PointerMotion, false,
+    ).view_of() {
+        fx.push(e.clone())
+    }
+    if before != overview_active_window(rt.state.clone()) {
+        rt.dirty_layout = true
+    }
+    fx
+}
+
+fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend } {
+    // A captured floating hover drag owns the pointer until release.
+    if rt.float_drag.is_some() { return update_float_drag(mut rt, x, y) }
+    // A captured title drag owns the pointer: it may reorder the strip, move
+    // the window or hand off to the tiled move/resize machinery.
+    if rt.pointer.title_drag.is_some() { return update_title_drag(mut rt, x, y) }
+    if rt.tiled_move.is_some() { update_tiled_move_motion(mut rt, x, y); return [] }
+    if rt.tiled_resize.is_some() { update_tiled_resize(mut rt, x, y); return [] }
+    if rt.pointer.slop.is_some() { update_slop(mut rt, x, y); return [] }
+    // Bar hover, armed tag drag tracking and the hover offer.
+    update_tag_drag(mut rt, x, y)
+    if update_bar_hover(mut rt, x, y) { rt.dirty_bar = true }
+
+    let fx: Vec<Effect> = []
+    let p = Point { x, y }
+    // Pointer over another output selects it only when focus-follows-mouse
+    // allows physical motion (Off never) and no overview/placement session
+    // owns the pointer (Rust physical_pointer_motion + apply_hover_focus).
+    let can_select_monitor = ffm_allows(rt.state.config.window.ffm, HoverTrigger.PointerMotion)
+        && rt.state.mode != .Overview
+        && rt.state.mode != .PlacementSession
+        && rt.state.placement.is_none()
+    if can_select_monitor {
+        match monitor_under_point(rt.state.model.clone(), p) {
+            .Some(mon) => {
+                if rt.state.model.selected_mon != mon.id {
+                    let (_, sel_fx) = select_monitor_focus(mut rt.state, mon.id)
+                    for e in sel_fx.view_of() { fx.push(e.clone()) }
+                }
+            }
+            .None => {}
+        }
+    }
+    // A tag drag or a bar hover owns the pointer until release/leave. The bar
+    // band is not a resize surface: its motion clears any stale offer (Rust
+    // MotionBand::Bar).
+    if rt.tag_drag.is_some() { return fx }
+    if rt.pointer.bar_hover.is_some() {
+        clear_hover_offer(mut rt)
+        if rt.tag_drag.is_none() { update_resize_cursor(mut rt, x, y) }
+        return fx
+    }
+    // A foreground menu surface owns the pointer: no offer may arm beneath it
+    // (Rust MotionBand::AboveBar).
+    if rt.tray_menu.is_some() {
+        clear_hover_offer(mut rt)
+        update_resize_cursor(mut rt, x, y)
+        return fx
+    }
+
+    // Passive hover offer: border/gap hitbox with enter/leave hysteresis.
+    let target = update_hover_offer(mut rt, x, y, .PointerMotion)
+    match target {
+        .Some(_) => {
+            // X11's historical rule: an active resize offer may take focus.
+            match hover_offer_focus_target(rt.state, rt.hover_offer) {
+                .Some(win) => {
+                    let mon_id = match Model.monitor_of_client(rt.state.model, win) {
+                        .Some(id) => id,
+                        .None => return fx,
+                    };
+                    for e in focus_resolve_commit(mut rt.state, mon_id, Option<u32>.Some(win)).view_of() {
+                        fx.push(e.clone())
+                    }
+                }
+                .None => {}
+            }
+            // The resize offer owns the pointer; ordinary hover focus yields.
+            return fx
+        }
+        .None => {}
+    }
+
+    // Ordinary hover focus obeys the trigger and floating policy. When the
+    // trigger is disallowed (Off), just clear the remembered hover target.
+    if !ffm_allows(rt.state.config.window.ffm, HoverTrigger.PointerMotion) {
+        rt.pointer.hover_win = Option<u32>.None
+        return fx
+    }
+    let hovered: Option<u32> = .None
+    for mon in rt.state.model.monitors.view_of() {
+        if !Rect.contains_point(mon.rect, p) { continue }
+        let sel = Monitor.visible_tags(mon.clone())
+        // topmost visible window containing the point
+        let z = mon.z_order.clone()
+        let i = z.len()
+        while i > 0 {
+            i -= 1
+            let w = z.get(i) ?? 0u32
+            for c in mon.clients.view_of() {
+                if c.win == w && Client.is_visible(c.clone(), sel)
+                    && Rect.contains_point(client_total_rect(c.clone()), p) {
+                    hovered = .Some(w)
+                }
+            }
+            if hovered.is_some() { break }
+        }
+    }
+    match hovered {
+        .Some(w) => {
+            rt.pointer.hover_win = Option<u32>.Some(w)
+            for e in apply_hover_focus_state(
+                mut rt.state, Option<u32>.Some(w), Option<Point>.Some(p),
+                HoverTrigger.PointerMotion, false,
+            ).view_of() {
+                fx.push(e.clone())
+            }
+        }
+        .None => { rt.pointer.hover_win = Option<u32>.None }
+    }
+    fx
+}
+
+fn handle_hover(mut rt: Runtime, win: u32) -> Vec<Effect> {
+    // A captured pointer gesture owns focus until it ends; hover must not
+    // steal it from under a drag.
+    if pointer_gesture_active(rt) || rt.state.overview_drag.is_some() { return [] }
+    if win == 0 { rt.pointer.hover_win = Option<u32>.None; return [] }
+    // Only managed clients take focus. A pointer enter on the bar (or any
+    // other non-client window) must not become the selected "client": that
+    // would leave `selected_window` pointing at the bar and disable every
+    // desktop-scope keybinding.
+    if rt.state.model.client_location(win).is_none() {
+        rt.pointer.hover_win = Option<u32>.None
+        return []
+    }
+    rt.pointer.hover_win = Option<u32>.Some(win)
+    // Crossing events are scene changes (Rust HoverFocusTrigger::SceneChange):
+    // Normal mode ignores them, Force resolves focus; the trigger/floating
+    // policy is shared with physical motion in apply_hover_focus_state.
+    apply_hover_focus_state(
+        mut rt.state, Option<u32>.Some(win), Option<Point>.None,
+        HoverTrigger.SceneChange, false,
+    )
+}

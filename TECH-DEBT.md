@@ -1005,3 +1005,72 @@ implemented and tested but never reached from production code (e.g.
 either wired into its real call site or deleted with its tests. The
 `empty_catch_swallow`/`silent_catch` clusters and `clone_in_loop` are the
 next lint-driven cleanup waves.
+
+## 10. W6 status (structural splits, branch `wt/w6` off `60808bb`)
+
+Landed (behaviour kept identical; all production functions moved verbatim unless
+noted):
+
+- **S10 / mouse_runtime**: `runtime/mouse_runtime.blood` (4,164 lines) split into
+  `wm/hover.blood`, `wm/drags.blood`, `wm/title_drag.blood`,
+  `wm/tag_drag.blood`, `wm/tree_resize.blood`, `wm/slop.blood`,
+  `wm/overlay.blood`, `wm/model_helpers.blood` and `ui/bar_hit.blood`;
+  `runtime/mouse_runtime.blood` is now a short index stub.
+- **S1**: `Node.resize_edge_in`, `LayoutTree.resize_edge` (plus
+  `clamp_weight_min`/`f64_abs`) moved into `layout/layout.blood`.
+- **S2**: `BarHoverState` moved to `ui/bar.blood`; `bar_local_point` moved to
+  `ui/bar_runtime.blood`; `monitor_by_id` lives in `wm/model_helpers.blood`.
+  `bar_runtime` no longer calls pointer-policy modules.
+- **Runtime split / L9 / L10 / M3 partial / M2**: `runtime/runtime.blood`
+  (2,659 lines) split into `events`, `input`, `client_messages`, `tray`,
+  `menu_runtime`, `monitors`, `loop` and `animation`; `handle_event` arms and
+  `run` ticks are per-step helpers. `hover_win`, `bar_hover`, `title_drag`,
+  `slop`, `last_mods` grouped into `PointerState`; dead `Runtime.exiting`
+  deleted. Remaining Runtime gesture/menu fields stayed direct because
+  non-owned tests (`focus_runtime_tests`, `x11_backend_tests`,
+  `xwayland_tests`, `hover_model_tests`, `menu_process_tests`) access them.
+- **S5 / L4**: `ipc/ipc_server.blood` (2,170 lines) split into
+  `ipc_socket`, `ipc_persist`, `ipc_query`, `ipc_command`; `route_command_full`
+  split per command family plus reload/wallpaper/theme/test helpers.
+- **Bar split**: `ui/bar.blood` became the pure model, with `bar_i3bar`,
+  `bar_status`, `bar_paint` extracted and `hit_test` living with
+  `ui/bar_hit.blood`; `bar_runtime` remains the CoreState bridge.
+- **D4 (Wayland half)**: `WlBarList` is now a thin wrapper in
+  `backend/wayland_bar_list.blood` over the shared `BarList`; `BarList.remove`
+  added in `backend/bar_list_ext.blood`; Wayland backend/DRM callers unchanged.
+  `fuzz/parser_fuzz_tests.blood` was updated (3 lines) to fill through
+  `WlBarList.push` instead of touching the old fields directly.
+- **D1 / M1**: `Model.update_client`, `update_client_at`, `update_monitor`,
+  `update_monitor_at` live in `wm/model_helpers.blood`; all owned production
+  ownership mutations converted (remaining ones are in non-owned `wm/*`/tests).
+  `Model.invariant_violations` added plus focused tests for helpers, invariants
+  and `WlBarList` removal.
+
+Deferred / skipped (ownership or low-value churn):
+
+- **D2**: needs `TagMask`/`core/types.blood` (not owned); `tag_raw` is still
+  required at `u32` boundaries.
+- **D3 / T1**: the 16 exact-copy `ref_*` helpers were already gone at base;
+  the remaining `ref_insertion_targets` pipeline is an intentional independent
+  differential oracle and was kept.
+- **S6 / S7 / M7 / H3 / T8**: require edits in non-owned `runtime/backend.blood`,
+  `backend/x11*.blood`, `backend/wayland_backend.blood`, `wayland_host.h`,
+  `wayland_tests.c`, `package.blood` or `wayland_drm.blood`.
+- **M4**: `core/core_state.blood` is not owned. **M1** runtime hookup of
+  `invariant_violations` is limited to tests (no production debug toggle).
+- **T7**: `*_tests.blood` files were not moved/split (pure churn, same tests);
+  only focused tests for new seams were added. **ui/bar_runtime** and
+  **insertion_targets** large functions were left intact; both are cohesive
+  pure/bridge modules after the cycle moves.
+
+Verification (shared store, `TMPDIR` set; transient multi-agent store races
+were retried until clean):
+
+- `blood check`: `ok: check`
+- VM baseline before W6: `picked=1241 executed=845 passed=845 failed=0
+  skipped=0 refused=396`; final W6: `picked=1247 executed=851 passed=851
+  failed=0 skipped=0 refused=396`.
+- Native final (`xvfb-run ... --release --engine native`):
+  `picked=1247 executed=1235 passed=1235 failed=0 skipped=0 refused=12`.
+- Native `layout/verify_tests.blood`: `picked=4 executed=4 passed=4`.
+- Release build: `ok: built instantwm.main -> instantwm`.

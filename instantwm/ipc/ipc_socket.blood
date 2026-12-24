@@ -1,0 +1,301 @@
+namespace instantwm
+
+// IPC Unix-socket lifecycle: listener bind/adopt/close, accept/read/write,
+// pruning pending clients and the per-tick poll entry point. Split from
+// ipc/ipc_server.blood (W6).
+
+pub const MAX_PENDING_CLIENTS: u64 = 128
+pub const PENDING_CLIENT_IDLE_NS: u64 = 30000000000
+pub const IPC_READ_CHUNK: u64 = 16384
+pub const IPC_ACCEPT_PER_TICK: u64 = 64
+pub const IPC_READS_PER_TICK: u64 = 64
+
+/// One accepted, not-yet-complete IPC connection.
+pub struct IpcPending {
+    pub fd: std.os.Fd,
+    pub buffer: std.bytes.Bytes,
+    pub last_activity_ns: u64,
+}
+
+pub fn IpcPending.close(move p: IpcPending) needs { std.sys.Net } {
+    let _ = try { std.sys.Net.close(move p.fd)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Listener + pending connections + side channels for the runtime.
+///
+/// `pending_effects` and `pending_status` carry work the routing produced
+/// that only the runtime can apply (backend effects, UpdateStatus override).
+pub struct IpcServer {
+    pub path: str,
+    pub listener: Option<std.os.Fd>,
+    pub pending: Vec<IpcPending>,
+    pub pending_effects: Vec<Effect>,
+    pub pending_status: Option<str>,
+    /// Backend name reported by the status snapshot ("x11", "nested", ...).
+    pub backend_name: str,
+    /// Per-window protocol recorded when the runtime adopts a client
+    /// (Wayland native vs XWayland vs X11). Missing entries default to X11.
+    pub window_protocols: Map<u32, WindowProtocol>,
+    /// A reload succeeded: the runtime re-offers its shortcuts to the portal.
+    pub pending_config_changed: bool,
+    /// A reload changed `status_command`: the runtime restarts its status source.
+    pub pending_status_restart: bool,
+}
+
+pub fn IpcServer.empty_at(move path: str) -> IpcServer {
+    IpcServer {
+        path,
+        listener: Option<std.os.Fd>.None,
+        pending: [],
+        pending_effects: [],
+        pending_status: Option<str>.None,
+        backend_name: "x11",
+        window_protocols: Map.new(),
+        pending_config_changed: false,
+        pending_status_restart: false,
+    }
+}
+
+pub fn IpcServer.empty() -> IpcServer {
+    IpcServer.empty_at("")
+}
+
+pub fn IpcServer.is_bound(srv: IpcServer) -> bool {
+    srv.listener.is_some()
+}
+
+/// The listener's raw descriptor, for registering it in a Poller.
+pub fn IpcServer.listener_raw(srv: IpcServer) -> Option<i32> {
+    match std.os.borrow_fd_opt(srv.listener) {
+        .Some(fd) => Option<i32>.Some(std.os.BorrowedFd.raw_fd(fd)),
+        .None => Option<i32>.None,
+    }
+}
+
+/// Bind the control socket. A stale socket file is unlinked first (the Rust
+/// original probes with a connect; a blind unlink is equivalent for a
+/// single-compositor-per-path world and is documented here).
+///
+/// On any failure the returned server has no listener (`is_bound` false); the
+/// path is still recorded so close cleans it up. No descriptor leaks.
+pub fn IpcServer.bind(uid: u32) -> IpcServer needs { std.sys.Unix, std.sys.Fs, std.sys.Env, std.sys.Net } {
+    let path = socket_path(uid, std.sys.Env.var("INSTANTWM_SOCKET_BIND"))
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let _ = try { std.sys.Fs.remove(path.clone())? } catch { std.sys.IoError { .. } => () }
+    }
+    let fd = try { std.sys.Unix.listen(path.clone(), 16i32)? } catch { std.sys.IoError { .. } => return IpcServer.empty() }
+    let nonblocking = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !nonblocking {
+        let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+        return IpcServer.empty()
+    }
+    IpcServer {
+        path,
+        listener: Option<std.os.Fd>.Some(move fd),
+        pending: [],
+        pending_effects: [],
+        pending_status: Option<str>.None,
+        backend_name: "x11",
+        window_protocols: Map.new(),
+        pending_config_changed: false,
+        pending_status_restart: false,
+    }
+}
+
+/// Take ownership of an already-connected descriptor (tests, or a socket
+/// handed over by another process). Switches it non-blocking.
+pub fn IpcServer.adopt(mut srv: IpcServer, move fd: std.os.Fd, now_ns: u64) -> bool needs { std.sys.Net } {
+    let nonblocking = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !nonblocking {
+        let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+        return false
+    }
+    srv.pending.push(IpcPending { fd, buffer: std.bytes.Bytes.new(), last_activity_ns: now_ns })
+    true
+}
+
+/// Close the listener, every pending connection and the socket file.
+pub fn IpcServer.close(move srv: IpcServer) needs { std.sys.Net, std.sys.Fs } {
+    let listener = move srv.listener
+    match listener {
+        .Some(fd) => { let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () } },
+        .None => {},
+    }
+    let pending = move srv.pending
+    for p in move pending {
+        IpcPending.close(move p)
+    }
+    let path = srv.path.clone()
+    if !path.is_empty() {
+        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+fn prune_pending(mut srv: IpcServer, now_ns: u64) needs { std.sys.Net } {
+    let old = std.mem.take(mut srv.pending)
+    for p in move old {
+        let idle = if now_ns > p.last_activity_ns { now_ns - p.last_activity_ns } else { 0u64 }
+        if idle > PENDING_CLIENT_IDLE_NS {
+            IpcPending.close(move p)
+        } else {
+            srv.pending.push(p)
+        }
+    }
+}
+
+/// One accept attempt; Some on a fresh connection, None when the queue is
+/// empty (WouldBlock or error).
+fn accept_one(mut srv: IpcServer) -> Option<std.os.Fd> needs { std.sys.Unix } {
+    match move srv.listener {
+        .Some(fd) => {
+            let accepted: Option<std.os.Fd> = try {
+                Option<std.os.Fd>.Some(std.sys.Unix.accept(fd)?)
+            } catch {
+                std.sys.IoError { .. } => Option<std.os.Fd>.None
+            }
+            srv.listener = .Some(move fd)
+            accepted
+        }
+        .None => {
+            srv.listener = .None
+            Option<std.os.Fd>.None
+        }
+    }
+}
+
+fn accept_all(mut srv: IpcServer, now_ns: u64) needs { std.sys.Unix, std.sys.Net } {
+    let rounds: u64 = 0
+    while rounds < IPC_ACCEPT_PER_TICK {
+        match accept_one(mut srv) {
+            .Some(fd) => {
+                if srv.pending.len() >= MAX_PENDING_CLIENTS {
+                    let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+                } else {
+                    let _ = IpcServer.adopt(mut srv, move fd, now_ns)
+                }
+            }
+            .None => break,
+        }
+        rounds += 1
+    }
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum IpcReadState { Pending, Complete, TooLarge }
+
+/// Drain what the kernel has for one client, bounded. WouldBlock (and any
+/// other read error) simply ends this tick's read; a dead client is pruned by
+/// the idle timeout.
+fn drain_pending(mut p: IpcPending, now_ns: u64) -> IpcReadState needs { std.sys.Net } {
+    let rounds: u64 = 0
+    while rounds < IPC_READS_PER_TICK {
+        let n = try {
+            std.sys.Net.recv_upto(p.fd, mut p.buffer, IPC_READ_CHUNK)?
+        } catch {
+            std.sys.IoError { .. } => return .Pending,
+        }
+        if n == 0u64 { return .Complete }
+        if request_too_big(p.buffer.len()) { return .TooLarge }
+        p.last_activity_ns = now_ns
+        rounds += 1
+    }
+    .Pending
+}
+
+fn send_response(fd: std.os.Fd, move resp: Response) needs { std.sys.Net } {
+    let data = encode_response(move resp)
+    let bytes = std.bytes.of_str(data)
+    let _ = try { std.sys.Net.send(fd, bytes)? } catch { std.sys.IoError { .. } => () }
+}
+
+// ---------------------------------------------------------------------------
+// Poll
+// ---------------------------------------------------------------------------
+
+/// Accept, read and answer connections. Returns the responses that were sent
+/// (also useful to tests). State changes land in `s`; effects and status
+/// overrides land in `srv` for the runtime to apply.
+pub fn ipc_poll(mut srv: IpcServer, mut s: CoreState, now_ns: u64) -> Vec<Response> needs { std.sys.Host } {
+    let responses: Vec<Response> = []
+    prune_pending(mut srv, now_ns)
+    accept_all(mut srv, now_ns)
+    let pending = std.mem.take(mut srv.pending)
+    for p in move pending {
+        match drain_pending(mut p, now_ns) {
+            .Pending => srv.pending.push(p),
+            .TooLarge => {
+                let resp = Response.err("request too large")
+                send_response(p.fd, resp.clone())
+                IpcPending.close(move p)
+                responses.push(resp)
+            }
+            .Complete => {
+                let text = std.text.from_utf8_lossy(p.buffer.view_of())
+                let resp = process_request(mut srv, mut s, text, now_ns)
+                send_response(p.fd, resp.clone())
+                IpcPending.close(move p)
+                responses.push(resp)
+            }
+        }
+    }
+    responses
+}
+
+fn process_request(mut srv: IpcServer, mut s: CoreState, text: str, now_ns: u64) -> Response needs { std.sys.Fs, std.sys.Env } {
+    if text.trim().is_empty() { return Response.err("empty request") }
+    let req = match decode_request(text) {
+        .Ok(r) => r,
+        .Err(msg) => return Response.err(msg),
+    }
+    match IpcRequest.validate_version(req, IPC_PROTOCOL_VERSION) {
+        .Err(msg) => return Response.err(msg),
+        .Ok(_) => {},
+    }
+    match req.command {
+        .UpdateStatus(status) => {
+            // The runtime owns the status source; it applies this after poll.
+            srv.pending_status = Option<str>.Some(status)
+            Response.ok()
+        }
+        other => {
+            let is_reload = match other.clone() { .Reload => true, _ => false }
+            let previous_status = s.config.status_command.clone()
+            let (resp, fx) = route_command_full(
+                mut s, other, srv.backend_name.clone(), now_ns / 1000000u64,
+                srv.window_protocols.clone(),
+            )
+            for e in fx.view_of() { srv.pending_effects.push(e.clone()) }
+            if is_reload {
+                let (changed, restart) = ipc_reload_transition_flags(
+                    previous_status, s.config.status_command.clone(), resp == Response.Ok,
+                )
+                if changed { srv.pending_config_changed = true }
+                if restart { srv.pending_status_restart = true }
+            }
+            resp
+        }
+    }
+}
+
+/// `(config_changed, restart_status)` flags for one completed Reload
+/// request: successful reloads mark the config changed; a changed
+/// `status_command` additionally asks the runtime to restart the source.
+pub fn ipc_reload_transition_flags(
+    previous_status: Option<str>, current_status: Option<str>, ok: bool,
+) -> (bool, bool) {
+    if !ok { return (false, false) }
+    (true, previous_status != current_status)
+}
+
+/// Reload the config from disk into the live state (Rust reload_config).
+/// Goes through desktop.blood's include-aware reload_config, so `includes`
+/// files and tag-count validation are honoured exactly like at startup.
+pub fn ipc_reload(mut s: CoreState) -> Response needs { std.sys.Fs, std.sys.Env } {
+    if reload_config(mut s) {
+        Response.ok()
+    } else {
+        Response.Message(std.text.join(s.config_errors, "\n"))
+    }
+}

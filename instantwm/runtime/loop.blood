@@ -1,0 +1,422 @@
+namespace instantwm
+
+// Runtime loop: motion coalescing, event dispatch, poll loop startup and
+// per-tick housekeeping. Split from runtime/runtime.blood (W6).
+
+/// Collapses a run of pointer motion samples into the newest one while a
+/// pointer gesture owns the pointer. Non-motion events flush the pending
+/// sample first, so a release always sees the final position (Rust drains the
+/// same way while a native interaction grab is active).
+@derive(Copy)
+pub struct MotionCoalescer { pub pending: Option<BackendEvent> }
+pub fn MotionCoalescer.new() -> MotionCoalescer { MotionCoalescer { pending: Option<BackendEvent>.None } }
+
+/// Feed one event; returns the events that are ready to dispatch, in order.
+pub fn MotionCoalescer.push(mut c: MotionCoalescer, rt: Runtime, move ev: BackendEvent) -> Vec<BackendEvent> {
+    let out: Vec<BackendEvent> = []
+    match ev {
+        .Motion { .. } | .RawMotion if pointer_gesture_active(rt) => {
+            c.pending = Option<BackendEvent>.Some(ev)
+        }
+        _ => {
+            match c.pending {
+                .Some(m) => {
+                    c.pending = Option<BackendEvent>.None
+                    out.push(m)
+                }
+                .None => {}
+            }
+            out.push(move ev)
+        }
+    }
+    out
+}
+
+/// Flush the last pending sample at the end of a drain.
+pub fn MotionCoalescer.finish(mut c: MotionCoalescer) -> Vec<BackendEvent> {
+    match c.pending {
+        .Some(m) => {
+            c.pending = Option<BackendEvent>.None
+            [m]
+        }
+        .None => [],
+    }
+}
+
+/// Handle one backend event and apply its effects (with animation
+/// interception) immediately. The run loop drains events through this.
+fn dispatch_event_now(mut rt: Runtime, ev: BackendEvent) needs { Backend, std.sys.Host } {
+    let fx = handle_event(mut rt, ev)
+    let now = std.sys.Clock.now()
+    apply_effects(enqueue_animations(mut rt, fx, now))
+    // Apply the visibility transaction after the event's Configure/SetBorder
+    // effects so parked windows stay offscreen on the final pass.
+    Backend.apply_visibility(visibility_plan(rt.state.clone()))
+}
+
+/// Entry point: the whole loop. Registers the backend and IPC fds, drains
+/// events per tick, applies effects, ticks the status source and IPC server,
+/// repaints dirty bars and flushes. Stops when the state says so.
+pub fn run(mut rt: Runtime) needs {
+    Backend, TextMetrics, TrayHost, std.sys.Host, DbusHost,
+} fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let fd = Backend.fd()
+    if fd >= 0 {
+        let _ = try { std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => () }
+    }
+    match IpcServer.listener_raw(rt.ipc_server) {
+        .Some(raw) => {
+            let _ = try { std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => () }
+        }
+        .None => {}
+    }
+    // D-Bus fds share the poller with distinct tokens (3 = tray, 4 = portal).
+    // When a connection has no fd the per-tick dispatch still runs, so the
+    // timeout path covers it.
+    let bus_fds = dbus_fds(rt.dbus)
+    let bus_token: u64 = 3
+    for bus_fd in bus_fds.view_of() {
+        if bus_fd >= 0i32 {
+            let _ = try { std.sys.Poll.register(mut poller, bus_fd, std.sys.Token { raw: bus_token }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => () }
+        }
+        bus_token += 1u64
+    }
+    run_initial_setup(mut rt)
+    loop {
+        if rt.state.running == false { break }
+        // Animation frames and an open external menu need a short poll
+        // timeout; otherwise stay idle.
+        let timeout = if AnimationQueue.is_active(rt.animations) {
+            ANIMATION_FRAME_NS
+        } else if rt.menu_process.is_open() {
+            MENU_POLL_NS
+        } else {
+            IDLE_POLL_NS
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(timeout))? } catch { std.sys.IoError { .. } => 0u64 }
+        drain_backend_events(mut rt)
+        tick_menu_process(mut rt)
+        tick_dbus(mut rt)
+        tick_monitor_hooks(mut rt)
+        tick_animations_and_scratchpad(mut rt)
+        tick_status_source(mut rt)
+        tick_ipc(mut rt)
+        tick_reload_and_theme(mut rt)
+        tick_monitor_config(mut rt)
+        tick_tray(mut rt)
+        tick_layout_and_paint(mut rt)
+        Backend.flush()
+    }
+    let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Publish initial EWMH/tray state, run startup actions and paint once.
+fn run_initial_setup(mut rt: Runtime) needs { Backend, TextMetrics, TrayHost, std.sys.Host } {
+    // Publish the initial EWMH desktop/topology surface before startup
+    // commands and session services inspect it (Rust setup_root).
+    sync_backend_protocols(rt.state.clone())
+    tray_host_sync(mut rt)
+
+    // Startup integration (exec/exec_once, aliases, autostart).
+    run_startup(mut rt)
+
+    // Initial arrangement + first paint. Nothing is displayed yet, so every
+    // Configure applies immediately.
+    let now = std.sys.Clock.now()
+    let initial = layout_all(mut rt.state)
+    apply_effects(enqueue_animations(mut rt, initial, now))
+    sync_backend_protocols(rt.state.clone())
+    paint_runtime_bars(mut rt)
+    // The initial paint created the bar windows; point the XEmbed host at
+    // the tray monitor's bar now and repaint if a reserved strip appeared.
+    tray_host_sync(mut rt)
+    if rt.dirty_bar {
+        paint_runtime_bars(mut rt)
+        rt.dirty_bar = false
+    }
+    Backend.flush()
+}
+
+/// Drain queued backend events, coalescing motion samples while a pointer
+/// gesture owns the pointer.
+fn drain_backend_events(mut rt: Runtime) needs { Backend, std.sys.Host } {
+    let guard: u64 = 0
+    // While a pointer gesture owns the pointer, a run of motion samples is
+    // collapsed to its newest one (the Rust event drain does the same): the
+    // intermediate positions have no observable effect and each one would
+    // otherwise re-plan the drag and repaint the bar.
+    let motion = MotionCoalescer.new()
+    loop {
+        match Backend.next_event() {
+            .Some(ev) => {
+                guard += 1
+                if guard > 10000 { break }
+                for ready in MotionCoalescer.push(mut motion, rt, move ev).view_of() {
+                    dispatch_event_now(mut rt, ready)
+                }
+            }
+            .None => break,
+        }
+    }
+    for ready in MotionCoalescer.finish(mut motion).view_of() {
+        dispatch_event_now(mut rt, ready)
+    }
+}
+
+/// Feed the external instantMENU process, reap TERM'ed children and read one
+/// bounded answer line against its captured snapshot.
+fn tick_menu_process(mut rt: Runtime) needs { Backend, std.sys.Host } {
+    let menu_fx = menu_process_tick(mut rt)
+    if !menu_fx.is_empty() {
+        apply_effects(menu_fx)
+        rt.dirty_layout = true
+        rt.dirty_bar = true
+    }
+}
+
+/// D-Bus: one bounded pump of both connections per tick.
+fn tick_dbus(mut rt: Runtime) needs { Backend, std.sys.Host, DbusHost } {
+    let changes = dbus_poll(mut rt.dbus)
+    apply_dbus_changes(mut rt, changes)
+    rt.portal = rt.dbus.portal.clone()
+}
+
+/// Monitor hooks: topology diff -> configured actions. The Rust original
+/// exports INSTANTWM_HOOK_EVENT/MONITOR(S) around the spawn; Host Env has no
+/// setter, so the actions run without those variables (see run_startup).
+fn tick_monitor_hooks(mut rt: Runtime) needs { Backend, std.sys.Host } {
+    let hooks = monitor_hook_tick(mut rt)
+    if !hooks.is_empty() {
+        for hook in hooks.view_of() {
+            let fx = execute_action(mut rt.state, hook.action.clone())
+            apply_effects(fx)
+        }
+        rt.dirty_layout = true
+        rt.dirty_bar = true
+    }
+}
+
+/// Animation frames: one Configure per active window per tick, plus deferred
+/// edge-scratchpad slide-outs whose animation just ended.
+fn tick_animations_and_scratchpad(mut rt: Runtime) needs { Backend, std.sys.Host } {
+    let frames = AnimationQueue.tick(mut rt.animations, std.sys.Clock.now())
+    if !frames.is_empty() {
+        apply_effects(frames)
+        rt.dirty_bar = true
+    }
+    let pad_fx = complete_scratchpad_hides(mut rt)
+    if !pad_fx.is_empty() {
+        apply_effects(pad_fx)
+        rt.dirty_bar = true
+    }
+}
+
+/// Status producer: at most one bounded read/timer step.
+fn tick_status_source(mut rt: Runtime) needs { std.sys.Host } {
+    if status_tick(mut rt.status_source) {
+        match status_text(rt.status_source) {
+            .Some(text) => { rt.state.ipc_status_text = Option<str>.Some(text) },
+            .None => { rt.state.ipc_status_text = Option<str>.None },
+        }
+        rt.dirty_bar = true
+    }
+    // The producer's click-event opt-in can change with its header line,
+    // which carries no block change of its own.
+    rt.state.status_click_events = rt.status_source.click_events
+}
+
+/// IPC: accept/read/answer, then apply what routing produced.
+fn tick_ipc(mut rt: Runtime) needs { Backend, std.sys.Host } {
+    let responses = ipc_poll(mut rt.ipc_server, mut rt.state, std.sys.Clock.now())
+    if !responses.is_empty() {
+        rt.dirty_layout = true
+        rt.dirty_bar = true
+    }
+    let ipc_fx = std.mem.take(mut rt.ipc_server.pending_effects)
+    if !ipc_fx.is_empty() {
+        // IPC actions such as `layout_menu` reach the action table through
+        // the same helper-binary spawns as key/bar dispatch; route them to
+        // the built-in instantMENU chooser instead of spawning a missing
+        // helper.
+        let filtered = intercept_menu_spawns(mut rt, ipc_fx)
+        apply_effects(filtered)
+        rt.dirty_bar = true
+    }
+    // A view of rt cannot stay live across mutation: take the override out.
+    let status_override = rt.ipc_server.pending_status.clone()
+    rt.ipc_server.pending_status = Option<str>.None
+    match status_override {
+        .Some(text) => {
+            update_status_override(mut rt.status_source, text.clone())
+            rt.state.ipc_status_text = Option<str>.Some(text)
+            rt.state.status_click_events = false
+            rt.dirty_bar = true
+        }
+        .None => {}
+    }
+}
+
+/// Pending IPC reload/status-restart and live theme changes.
+fn tick_reload_and_theme(mut rt: Runtime) needs { Backend, std.sys.Host, DbusHost } {
+    // A reload changed the binding table: offer it to the portal again.
+    if rt.ipc_server.pending_config_changed {
+        rt.ipc_server.pending_config_changed = false
+        dbus_rebind(mut rt.dbus, rt.state.config.clone())
+        rt.shortcut_table = shortcut_table_from_config(rt.state.config.clone())
+        // Bar policy, per-tag overrides, key grabs and tag counts follow
+        // the new config (Rust reload.rs). `exec` commands were already
+        // re-emitted by the reload command itself.
+        let exec = apply_reload_side_effects(mut rt, false)
+        apply_effects(exec)
+        rt.dirty_layout = true
+        rt.dirty_bar = true
+    }
+    if rt.ipc_server.pending_status_restart {
+        rt.ipc_server.pending_status_restart = false
+        restart_status_source(mut rt)
+    }
+
+    // Live theme changes (IPC SetTheme or config reload) push the new
+    // palette to the backend, which repaints every tracked window.
+    if rt.state.config.theme != rt.applied_theme {
+        rt.applied_theme = rt.state.config.theme.clone()
+        Backend.set_colors(rt.state.config.theme.clone())
+        rt.dirty_layout = true
+        rt.dirty_bar = true
+    }
+}
+
+/// Monitor configuration changed (Monitor Set over IPC, reload or a direct
+/// config edit): apply the output policy and sync the model.
+fn tick_monitor_config(mut rt: Runtime) needs { Backend, std.sys.Host } {
+    let monitor_fp = monitor_config_fingerprint(rt.state.config.monitors.clone())
+    if monitor_fp != rt.monitor_config_fp {
+        rt.monitor_config_fp = monitor_fp
+        let fx = reconcile_outputs(mut rt)
+        apply_effects(fx)
+        rt.dirty_layout = true
+        rt.dirty_bar = true
+    }
+}
+
+/// Observe systray config/XEmbed width changes and run queued tray actions.
+fn tick_tray(mut rt: Runtime) needs { Backend, TrayHost, std.sys.Host, DbusHost } {
+    tray_host_sync(mut rt)
+    // Tray clicks recorded by the bar hit test run against the live bus.
+    let tray_actions = std.mem.take(mut rt.pending_tray)
+    for action in tray_actions.view_of() { tray_action_run(mut rt, action) }
+    // Tray-menu commands queued by key/mouse routing.
+    let menu_cmds = std.mem.take(mut rt.pending_tray_menu)
+    for cmd in menu_cmds.view_of() { tray_menu_run(mut rt, cmd) }
+    // Present a freshly opened/submenu tray menu through instantMENU when
+    // the configured backend asks for it, else keep the bar-rendered menu.
+    tray_menu_reconcile_external(mut rt)
+}
+
+/// Deferred layout pass, EWMH/visibility refresh and bar repaint/flush.
+fn tick_layout_and_paint(mut rt: Runtime) needs { Backend, TextMetrics, std.sys.Host } {
+    if rt.dirty_layout {
+        let fx = layout_all(mut rt.state)
+        let now = std.sys.Clock.now()
+        apply_effects(enqueue_animations(mut rt, fx, now))
+        rt.dirty_layout = false
+        rt.dirty_bar = true
+    }
+    // IPC/config/D-Bus/menu mutations bypass handle_event; refresh the
+    // backend EWMH/visibility projection once per tick (backend-hashed).
+    sync_backend_protocols(rt.state.clone())
+    if rt.dirty_bar {
+        paint_runtime_bars(mut rt)
+        rt.dirty_bar = false
+    }
+}
+
+/// Startup work of the Rust original (runtime.rs run_startup_commands):
+/// default application aliases, autostart unless INSTANTWM_AUTOSTART=0, then
+/// exec_once and exec commands.
+///
+/// Two startup pieces stay unwired, deliberately:
+/// - INSTANTWM_SOCKET cannot be exported to children: Host Env has no setter,
+///   and reaching libc's setenv would need a `setenv` entry in package.blood's
+///   ffi symbol list.
+/// - The wallpaper is not spawned: EffectiveConfig has no wallpaper field
+///   (the Rust original sets it through the IPC `wallpaper` command).
+fn run_startup(mut rt: Runtime) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    spawn_argv(ensure_default_aliases_argv())
+    let autostart = autostart_enabled(std.sys.Env.var("INSTANTWM_AUTOSTART"))
+    spawn_argv(autostart_argv(autostart))
+    run_exec_once(rt.state.config.exec_once.clone())
+    run_exec(rt.state.config.exec.clone())
+}
+
+/// One monitor-hook step: snapshot the topology, let the tracker diff it, and
+/// resolve matching hooks into actions (with the env pairs the runtime cannot
+/// currently export).
+fn monitor_hook_tick(mut rt: Runtime) -> Vec<HookRun> {
+    let snaps = snapshot_monitors(rt.state.model)
+    if snaps.is_empty() { return [] }
+    let events = HookTracker.tick(mut rt.hook_tracker, snaps.clone())
+    if events.is_empty() { return [] }
+    let monitors: Vec<str> = []
+    for m in snaps.view_of() { if !m.name.is_empty() { monitors.push(m.name.clone()) } }
+    hook_dispatch(rt.state.config.clone(), events, monitors)
+}
+
+/// Push systray show/spacing changes to the backend host and observe the
+/// XEmbed width reserved on the tray monitor. Marks the bar dirty on change.
+fn tray_host_sync(mut rt: Runtime) needs { TrayHost } {
+    let show = rt.state.config.systray.show
+    let spacing = rt.state.config.systray.spacing
+    if !rt.tray_host_configured || show != rt.tray_host_show || spacing != rt.tray_host_spacing {
+        rt.tray_host_configured = true
+        rt.tray_host_show = show
+        rt.tray_host_spacing = spacing
+        TrayHost.configure(show, spacing)
+    }
+    // Follow the selected/pinned tray monitor's bar window so the XEmbed
+    // manager window sits at that bar's right edge.
+    let tray_mon_id = systray_monitor_id(rt.state.clone())
+    let tray_bar: u32 = 0u32
+    for mon in rt.state.model.monitors.view_of() {
+        if mon.id == tray_mon_id { tray_bar = mon.bar_win }
+    }
+    if tray_bar != 0u32 && tray_bar != rt.tray_host_bar {
+        rt.tray_host_bar = tray_bar
+        TrayHost.set_bar(tray_bar)
+    }
+    let width = if show { TrayHost.external_width() } else { 0i32 }
+    let width = if width < 0i32 { 0i32 } else { width }
+    if width != rt.xembed_tray_width {
+        rt.xembed_tray_width = width
+        rt.dirty_bar = true
+    }
+}
+
+/// Paint every bar with the runtime's current pointer hover and tray items.
+fn paint_runtime_bars(mut rt: Runtime) needs { Backend, TextMetrics } {
+    let tray = rt.tray_items.clone()
+    let tray_menu = rt.tray_menu.clone()
+    let xembed = rt.xembed_tray_width
+    match rt.pointer.bar_hover {
+        .Some(h) => paint_bars_tray_xembed(mut rt.state, h.monitor_id, h.hover, tray, tray_menu, xembed),
+        .None => paint_bars_tray_xembed(mut rt.state, 0u64, BarHover.new(.None), tray, tray_menu, xembed),
+    }
+}
+
+/// Replace the live status producer after a reload changed `status_command`
+/// (Rust reload.rs `start_status_sources`). Closes the old child and starts
+/// the newly resolved command / built-in clock source.
+fn restart_status_source(mut rt: Runtime) needs { std.sys.Host } {
+    let next = status_source_from_config(rt.state.config.status_command.clone())
+    let old = move rt.status_source
+    StatusSource.close(move old)
+    rt.status_source = move next
+    let src = move rt.status_source
+    start_status(mut src)
+    rt.status_source = move src
+    rt.state.ipc_status_text = Option<str>.None
+    rt.state.status_click_events = false
+    rt.dirty_bar = true
+}

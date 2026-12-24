@@ -1,0 +1,228 @@
+namespace instantwm
+
+// Shared bar cell painting helpers and the full snapshot paint list
+// (paint_snapshot). Split from ui/bar.blood (W6). Ported from Rust
+// src/bar/scene.rs paint half + paint.rs helpers.
+
+/// Resolve `(fill, text)` for a cell, mirroring Rust `text_colors`
+/// (paint.rs:28-34): the normal case fills with the scheme background, the
+/// inverted case fills with the foreground.
+fn bar_text_colors(scheme: ColorScheme, invert: bool) -> (Rgba, Rgba) {
+    if invert {
+        (scheme.foreground, scheme.background)
+    } else {
+        (scheme.background, scheme.foreground)
+    }
+}
+
+/// Paint one bar cell: background, optional bottom detail strip, then text
+/// with `lpad` and clipping to the cell width.
+fn bar_paint_text_cell(
+    mut out: PaintList, bounds: Rect, lpad: i32, text: str, scheme: ColorScheme,
+    detail_height: i32, invert: bool, role: TextRole,
+) {
+    let (fill, text_color) = bar_text_colors(scheme, invert)
+    out.rect(bounds.x, bounds.y, bounds.w, bounds.h, PaintColor.of(fill))
+    if detail_height > 0 {
+        let h = bar_min_i32(detail_height, bounds.h)
+        out.rect(bounds.x, bounds.y + bounds.h - h, bounds.w, h, PaintColor.of(scheme.detail))
+    }
+    let clip = bounds.w - lpad
+    out.text(
+        bounds.x + lpad, bounds.y, bounds.h, text.clone(), PaintColor.of(text_color),
+        Option<PaintColor>.None, role, if clip > 0 { clip } else { 0 },
+    )
+}
+
+fn bar_draw_close_button(
+    mut out: PaintList, scheme: ColorScheme, is_hover: bool, x: i32, bar_height: i32,
+) {
+    let foreground = scheme.detail
+    let background = scheme.background
+    let button_x = x + bar_height / 6
+    let detail_offset = if is_hover { BAR_CLOSE_BUTTON_DETAIL } else { 0 }
+    let button_y = (bar_height - BAR_CLOSE_BUTTON_WIDTH) / 2 - detail_offset
+    out.rect(button_x, button_y, BAR_CLOSE_BUTTON_WIDTH, BAR_CLOSE_BUTTON_HEIGHT, PaintColor.of(background))
+    out.rect(
+        button_x,
+        (bar_height - BAR_CLOSE_BUTTON_WIDTH) / 2 + BAR_CLOSE_BUTTON_HEIGHT - detail_offset,
+        BAR_CLOSE_BUTTON_WIDTH,
+        BAR_CLOSE_BUTTON_DETAIL + detail_offset,
+        PaintColor.of(foreground),
+    )
+}
+
+/// Split `total` into `n` cell widths differing by at most one pixel
+/// (bar/model.rs:30-54). The remainder goes to the leading cells; returns
+/// empty when `n` is not positive.
+pub fn bar_distribute_cells(total: i32, n: i32) -> Vec<i32> {
+    if n <= 0 { return [] }
+    let each = total / n
+    let remainder = total % n
+    let out: Vec<i32> = []
+    let i: i32 = 0
+    while i < n {
+        if remainder > 0 {
+            out.push(each + 1)
+            remainder -= 1
+        } else {
+            out.push(each)
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Paint (src/bar/scene.rs:496-888)
+// ---------------------------------------------------------------------------
+
+fn bar_paint_startmenu(
+    mut out: PaintList, scheme: ColorScheme, startmenu_size: i32, gesture: BarGesture, bar_height: i32,
+) {
+    let icon_size = BAR_STARTMENU_ICON_SIZE
+    let inner_size = BAR_STARTMENU_ICON_INNER
+    let icon_offset = (bar_height - icon_size) / 2
+    let outer_x = 5
+    let inner_x = 9
+    let inner_y_offset = 4
+    let trailing_x = 19
+    // Hovering swaps the two tones (scene.rs:510-516).
+    let hover = gesture == .StartMenu
+    let plate = if hover { scheme.foreground } else { scheme.background }
+    let square = if hover { scheme.background } else { scheme.foreground }
+    out.rect(0, 0, startmenu_size, bar_height, PaintColor.of(plate))
+    out.rect(outer_x, icon_offset, icon_size, icon_size, PaintColor.of(square))
+    out.rect(inner_x, icon_offset + inner_y_offset, inner_size, inner_size, PaintColor.of(plate))
+    out.rect(trailing_x, icon_offset + icon_size, inner_size, inner_size, PaintColor.of(square))
+}
+
+fn bar_paint_shutdown(
+    mut out: PaintList, scheme: ColorScheme, x: i32, bar_height: i32, widths: Widths,
+) -> i32 {
+    let symbol = "\u{f011}"
+    let text_w = widths.width(symbol)
+    let lpad = bar_max_i32((bar_height - text_w) / 2, 0)
+    bar_paint_text_cell(
+        mut out, Rect { x, y: 0, w: bar_height, h: bar_height }, lpad, symbol,
+        scheme, 0, true, .Icon,
+    )
+    x + bar_height
+}
+
+/// Paint one monitor bar into a backend-neutral display list.
+///
+/// Order matches `render_monitor_snapshot` (scene.rs:795-837): start menu,
+/// tags, layout symbol, shutdown, status (right-aligned), titles. The tray
+/// strip reserves width but is drawn by its host, so only geometry remains.
+pub fn paint_snapshot(snap: MonitorBarSnapshot, widths: Widths) -> PaintList {
+    let bar_height = snap.rect.h
+    let systray_width = if snap.external_right_width > 0 { snap.external_right_width } else { 0 }
+    let out = PaintList.new(snap.rect.w, snap.rect.h)
+
+    bar_paint_startmenu(mut out, snap.status_scheme, snap.startmenu_size, snap.gesture, bar_height)
+
+    let x = snap.startmenu_size
+
+    // Tag cells (scene.rs:591-622): width = text + horizontal_padding.
+    for tag in snap.tags.view_of() {
+        let text_w = widths.width(tag.label)
+        let width = bar_max_i32(text_w + snap.horizontal_padding, snap.horizontal_padding)
+        let is_hover = snap.gesture == .Tag(tag.tag_index)
+        let detail_height = if is_hover { BAR_TAG_DETAIL_HEIGHT_HOVER } else { BAR_TAG_DETAIL_HEIGHT }
+        let lpad = bar_max_i32(snap.horizontal_padding / 2, 0)
+        bar_paint_text_cell(
+            mut out, Rect { x, y: 0, w: width, h: bar_height }, lpad,
+            tag.label, tag.scheme, detail_height, false, .Text,
+        )
+        x += width
+    }
+
+    // Layout symbol (scene.rs:624-646).
+    let layout_text_w = widths.width(snap.layout_symbol)
+    let layout_w = bar_max_i32(layout_text_w + snap.horizontal_padding, snap.horizontal_padding)
+    let layout_lpad = bar_max_i32((layout_w - layout_text_w) / 2, 0)
+    bar_paint_text_cell(
+        mut out, Rect { x, y: 0, w: layout_w, h: bar_height }, layout_lpad,
+        snap.layout_symbol, snap.status_scheme, 0, false, .Icon,
+    )
+    x += layout_w
+
+    // Shutdown indicator (scene.rs:648-660, 538-558).
+    if snap.show_shutdown {
+        x = bar_paint_shutdown(mut out, snap.status_scheme, x, bar_height, widths)
+    }
+
+    // Status line, right-aligned before the tray strip (scene.rs:662-702).
+    let status_bounds = if snap.is_selected_monitor {
+        match snap.status {
+            .Some(content) => {
+                let hover = if content.click_events {
+                    match snap.gesture {
+                        .StatusBlock(index) => Option<StatusBlockHover>.Some(
+                            StatusBlockHover { block_index: index, color: snap.status_hover_color },
+                        ),
+                        _ => Option<StatusBlockHover>.None,
+                    }
+                } else {
+                    Option<StatusBlockHover>.None
+                }
+                let available = Rect {
+                    x, y: 0,
+                    w: bar_max_i32(snap.rect.w - systray_width - x, 0),
+                    h: bar_height,
+                }
+                draw_status_blocks(
+                    mut out, available, content.blocks, snap.status_scheme,
+                    snap.status_separator_color, hover, snap.horizontal_padding / 2, widths,
+                ).bounds
+            }
+            .None => Rect { x: 0, y: 0, w: 0, h: 0 },
+        }
+    } else {
+        Rect { x: 0, y: 0, w: 0, h: 0 }
+    }
+
+    let title_end_x = if status_bounds.w > 0 { status_bounds.x } else { snap.rect.w - systray_width }
+    let title_width = bar_max_i32(title_end_x - x, 0)
+
+    // Titles (scene.rs:704-771).
+    if snap.titles.is_empty() {
+        out.rect(x, 0, title_width, bar_height, PaintColor.of(snap.status_scheme.background))
+    } else {
+        // Exactly the strip between the last left cell and the status area:
+        // the Rust original distributes title_width + 1, which paints one
+        // pixel over the status background (and past the bar edge without a
+        // status line).
+        let total_width = title_width
+        let cell_widths = bar_distribute_cells(total_width, snap.titles.len().to_i32())
+        let title_x = x
+        let index: u64 = 0
+        for cell in snap.titles.view_of() {
+            let this_width = cell_widths.get(index) ?? 0
+            let text_w = widths.width(cell.title)
+            let lpad = if text_w < this_width - BAR_ROOMY_TEXT_MARGIN {
+                ((this_width - text_w).to_f32() * 0.5).to_i32()
+            } else {
+                snap.horizontal_padding / 2
+                    + if this_width >= BAR_TITLE_CLOSE_THRESHOLD { BAR_CLOSE_BUTTON_TEXT_OFFSET } else { 0 }
+            }
+            bar_paint_text_cell(
+                mut out, Rect { x: title_x, y: 0, w: this_width, h: bar_height }, lpad,
+                cell.title, cell.scheme, BAR_TAG_DETAIL_HEIGHT, false, .Text,
+            )
+            match cell.close_scheme {
+                .Some(close_scheme) => if this_width >= BAR_TITLE_CLOSE_THRESHOLD {
+                    bar_draw_close_button(
+                        mut out, close_scheme, snap.gesture == .CloseButton, title_x, bar_height,
+                    )
+                },
+                .None => {}
+            }
+            title_x += this_width
+            index += 1
+        }
+    }
+
+    out
+}

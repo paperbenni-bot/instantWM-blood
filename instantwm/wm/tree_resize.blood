@@ -1,0 +1,287 @@
+namespace instantwm
+
+// Tiled tree resize: edge hit testing, resize edge availability, pointer drag
+// pacing and the runtime start/finish glue. Tree weight math
+// (Node.resize_edge_in / LayoutTree.resize_edge) lives in layout/layout.blood.
+// Split from runtime/mouse_runtime.blood (W6). Ported from Rust
+// src/layouts/tree/resize_commands.rs and src/mouse/resize.rs.
+
+// ---- tiled edge resize ----
+
+/// A tiled tree-resize drag: the press captured an origin tree and the
+/// side(s) the pointer grabbed; motion replays the resize from that origin.
+pub struct TiledTreeResize {
+    pub win: u32,
+    pub button: u8,
+    pub edges: ResizeEdges,
+    pub start: Point,
+    pub last: Point,
+    pub monitor_id: u64,
+    pub tags: u32,
+    pub origin: LayoutTree,
+}
+
+/// Whether the deepest split on `side`'s axis containing `win` has a peer on
+/// that side (Rust LayoutTree::can_resize_side).
+pub fn tree_can_resize_side(t: LayoutTree, win: u32, side: Side) -> bool {
+    match t.root {
+        .Some(r) => node_can_resize_side(r, win, side),
+        .None => false,
+    }
+}
+
+fn node_can_resize_side(n: Node, win: u32, side: Side) -> bool {
+    match n {
+        .Window(_) => false,
+        .Split { axis, children, .. } => {
+            let idx: i64 = -1
+            let i: u64 = 0
+            for c in children.view_of() {
+                if Node.contains(c.node.clone(), win) { idx = i.to_i64() }
+                i += 1
+            }
+            if idx < 0 { return false }
+            let idx = idx.to_u64()
+            if node_can_resize_side(children[idx].node.clone(), win, side) { return true }
+            let has_neighbor = if Side.is_leading(side) { idx > 0 } else { idx + 1 < children.len() }
+            axis == Side.axis(side) && has_neighbor
+        }
+    }
+}
+
+/// Edges of the client rectangle a hit point requests (Rust
+/// ResizeDirection::from_hit: thirds, corners in the outer thirds).
+pub fn resize_edges_from_hit(size: Size, hit: Point) -> ResizeEdges {
+    let out = ResizeEdges.none()
+    let w = size.w
+    let h = size.h
+    if hit.y > h / 2 {
+        if hit.x < w / 3 {
+            if hit.y < 2 * h / 3 { out.left = true } else { out.left = true; out.bottom = true }
+        } else if hit.x > 2 * w / 3 {
+            if hit.y < 2 * h / 3 { out.right = true } else { out.right = true; out.bottom = true }
+        } else {
+            out.bottom = true
+        }
+    } else if hit.x < w / 3 {
+        if hit.y > h / 3 { out.left = true } else { out.left = true; out.top = true }
+    } else if hit.x > 2 * w / 3 {
+        if hit.y > h / 3 { out.right = true } else { out.right = true; out.top = true }
+    } else {
+        out.top = true
+    }
+    out
+}
+
+/// Narrow a requested hit to seams that actually exist (Rust
+/// available_tree_resize_direction): requested edges first, else the nearest
+/// real seam, dropping the weaker axis when both remain.
+pub fn available_resize_edges(
+    req: ResizeEdges, can_left: bool, can_right: bool, can_top: bool, can_bottom: bool,
+    hit: Point, size: Size,
+) -> ResizeEdges {
+    let h: Option<Side> = if req.left && can_left { .Some(.Left) }
+        else if req.right && can_right { .Some(.Right) } else { .None }
+    let v: Option<Side> = if req.top && can_top { .Some(.Top) }
+        else if req.bottom && can_bottom { .Some(.Bottom) } else { .None }
+    if h.is_none() && v.is_none() {
+        let h2: Option<Side> = match (can_left, can_right) {
+            (true, true) => .Some(if hit.x < size.w / 2 { .Left } else { .Right }),
+            (true, false) => .Some(.Left),
+            (false, true) => .Some(.Right),
+            _ => .None,
+        }
+        let v2: Option<Side> = match (can_top, can_bottom) {
+            (true, true) => .Some(if hit.y < size.h / 2 { .Top } else { .Bottom }),
+            (true, false) => .Some(.Top),
+            (false, true) => .Some(.Bottom),
+            _ => .None,
+        }
+        if h2.is_some() && v2.is_some() {
+            let hd = if hit.x < size.w - hit.x { hit.x } else { size.w - hit.x }
+            let vd = if hit.y < size.h - hit.y { hit.y } else { size.h - hit.y }
+            if hd <= vd {
+                return ResizeEdges { left: false, right: false, top: v2 == .Some(.Top), bottom: v2 == .Some(.Bottom) }
+            }
+            return ResizeEdges { left: h2 == .Some(.Left), right: h2 == .Some(.Right), top: false, bottom: false }
+        }
+        let out = ResizeEdges.none()
+        match h2 { .Some(s) => if s == .Left { out.left = true } else { out.right = true }, .None => {} }
+        match v2 { .Some(s) => if s == .Top { out.top = true } else { out.bottom = true }, .None => {} }
+        return out
+    }
+    let out = ResizeEdges.none()
+    match h { .Some(s) => if s == .Left { out.left = true } else { out.right = true }, .None => {} }
+    match v { .Some(s) => if s == .Top { out.top = true } else { out.bottom = true }, .None => {} }
+    out
+}
+
+/// Border band of a tiled window that counts as a resize handle for a plain
+/// left press (Rust mouse/constants.rs RESIZE_BORDER_ZONE).
+pub const RESIZE_BORDER_ZONE: i32 = 30
+
+/// Which edges of `win` under root point `p` can start a tree resize.
+pub fn tiled_resize_edges_at(s: CoreState, win: u32, p: Point) -> ResizeEdges {
+    let c = match managed_client_of(s.model, win) { .Some(c) => c, .None => return ResizeEdges.none() }
+    if !ClientMode.is_normal_tiling(c.mode) { return ResizeEdges.none() }
+    let mon_id = match Model.monitor_of_client(s.model, win) { .Some(id) => id, .None => return ResizeEdges.none() }
+    let (_mon, pt) = match drag_view_of(s, mon_id) { .Some(v) => v, .None => return ResizeEdges.none() }
+    if pt.presentation != .Tiled { return ResizeEdges.none() }
+    let tree = pt.tree
+    let hit = Point { x: p.x - c.geo.x, y: p.y - c.geo.y }
+    let size = Size { w: c.geo.w, h: c.geo.h }
+    let req = resize_edges_from_hit(size, hit)
+    available_resize_edges(
+        req,
+        tree_can_resize_side(tree.clone(), win, .Left),
+        tree_can_resize_side(tree.clone(), win, .Right),
+        tree_can_resize_side(tree.clone(), win, .Top),
+        tree_can_resize_side(tree, win, .Bottom),
+        hit, size,
+    )
+}
+
+/// Like `tiled_resize_edges_at`, but only on the exact visible border ring.
+/// Plain left presses use this so an ordinary click anywhere in the content
+/// still focuses instead of resizing; border width 0 / fullscreen have no
+/// border hit.
+pub fn tiled_resize_edges_at_border(s: CoreState, win: u32, p: Point) -> ResizeEdges {
+    tiled_border_resize_edges_at(s, win, p)
+}
+
+/// Arm a tiled resize when the pointer grabbed a real seam.
+pub fn tiled_resize_begin(
+    s: CoreState, win: u32, button: u8, edges: ResizeEdges, start: Point,
+) -> Option<TiledTreeResize> {
+    if !ResizeEdges.any(edges) { return Option<TiledTreeResize>.None }
+    let mon_id = match Model.monitor_of_client(s.model, win) { .Some(id) => id, .None => return Option<TiledTreeResize>.None }
+    let (mon, pt) = match drag_view_of(s, mon_id) { .Some(v) => v, .None => return Option<TiledTreeResize>.None }
+    Option<TiledTreeResize>.Some(TiledTreeResize {
+        win, button, edges, start, last: start, monitor_id: mon_id,
+        tags: Monitor.selected_tags(mon), origin: pt.tree,
+    })
+}
+
+fn frect_of_rect(r: Rect) -> FRect {
+    FRect { x: r.x.to_f64(), y: r.y.to_f64(), w: r.w.to_f64(), h: r.h.to_f64() }
+}
+
+fn axis_size_f(r: FRect, axis: Axis) -> f64 {
+    match axis { .Vertical => r.w, .Horizontal => r.h }
+}
+
+/// Rectangles of a split's children inside `rect` (fractional, same
+/// distribution as Node.assign).
+fn child_frects(axis: Axis, children: Vec<WeightedNode>, rect: FRect) -> Vec<FRect> {
+    let out: Vec<FRect> = []
+    let offset = 0.0
+    let count = children.len()
+    let index: u64 = 0
+    for c in children.view_of() {
+        let extent = if index + 1 == count { 1.0 - offset } else { c.weight }
+        match axis {
+            .Vertical => out.push(FRect { x: rect.x + rect.w * offset, y: rect.y, w: rect.w * extent, h: rect.h }),
+            .Horizontal => out.push(FRect { x: rect.x, y: rect.y + rect.h * offset, w: rect.w, h: rect.h * extent }),
+        }
+        offset += extent
+        index += 1
+    }
+    out
+}
+
+fn node_edge_span(n: Node, win: u32, side: Side, rect: FRect) -> Option<f64> {
+    match n {
+        .Window(_) => Option<f64>.None,
+        .Split { axis, children, .. } => {
+            let idx: i64 = -1
+            let i: u64 = 0
+            for c in children.view_of() {
+                if Node.contains(c.node.clone(), win) { idx = i.to_i64() }
+                i += 1
+            }
+            if idx < 0 { return Option<f64>.None }
+            let idx = idx.to_u64()
+            let rects = child_frects(axis, children.clone(), rect)
+            let inner = rects[idx]
+            match node_edge_span(children[idx].node.clone(), win, side, inner) {
+                .Some(v) => return Option<f64>.Some(v),
+                .None => {}
+            }
+            let has_neighbor = if Side.is_leading(side) { idx > 0 } else { idx + 1 < children.len() }
+            if axis == Side.axis(side) && has_neighbor {
+                return Option<f64>.Some(axis_size_f(rect, axis))
+            }
+            Option<f64>.None
+        }
+    }
+}
+
+/// Physical pixel span of the run the grabbed edge resizes (Rust
+/// resize_edge_span * layout span): the deepest on-axis split's rectangle.
+pub fn resize_edge_span_px(t: LayoutTree, win: u32, side: Side, work: Rect) -> Option<f64> {
+    match t.root {
+        .Some(r) => node_edge_span(r, win, side, frect_of_rect(work)),
+        .None => Option<f64>.None,
+    }
+}
+
+/// Pixel motion translated into a weight delta for one edge. Leading edges
+/// move the boundary with the pointer, so their delta is negated.
+pub fn resize_weight_delta(span_px: f64, pixels: i32, leading: bool) -> f64 {
+    if span_px <= 0.0 { return 0.0 }
+    let edge = pixels.to_f64() / span_px
+    if leading { 0.0 - edge } else { edge }
+}
+
+
+/// Replay a resize drag from its origin at `p` and store the result.
+pub fn tiled_resize_motion(mut s: CoreState, move d: TiledTreeResize, p: Point) -> TiledTreeResize {
+    d.last = p
+    let (mon, pt) = match drag_view_of(s, d.monitor_id) { .Some(v) => v, .None => return d }
+    let work = Monitor.work_rect(mon)
+    let min_weight = s.config.layout.minimum_weight
+    let tree = d.origin.clone()
+    if d.edges.left || d.edges.right {
+        let side: Side = if d.edges.left { .Left } else { .Right }
+        let pixels = p.x - d.start.x
+        match resize_edge_span_px(d.origin.clone(), d.win, side, work) {
+            .Some(span) => {
+                let delta = resize_weight_delta(span, pixels, Side.is_leading(side))
+                tree = tree.resize_edge(d.win, side, delta, min_weight)
+            }
+            .None => {}
+        }
+    }
+    if d.edges.top || d.edges.bottom {
+        let side: Side = if d.edges.top { .Top } else { .Bottom }
+        let pixels = p.y - d.start.y
+        match resize_edge_span_px(d.origin.clone(), d.win, side, work) {
+            .Some(span) => {
+                let delta = resize_weight_delta(span, pixels, Side.is_leading(side))
+                tree = tree.resize_edge(d.win, side, delta, min_weight)
+            }
+            .None => {}
+        }
+    }
+    pt.tree = move tree
+    let _ = store_per_tag_tree(mut s.model, d.monitor_id, d.tags, move pt)
+    d
+}
+
+/// Advance the active tiled resize from its origin.
+pub fn update_tiled_resize(mut rt: Runtime, x: i32, y: i32) {
+    let d = match rt.tiled_resize.clone() { .Some(d) => d, .None => return }
+    let next = tiled_resize_motion(mut rt.state, move d, Point { x, y })
+    rt.tiled_resize = Option<TiledTreeResize>.Some(next)
+    rt.dirty_layout = true
+}
+
+/// Finish the active tiled resize. Returns whether the release was consumed.
+pub fn finish_tiled_resize(mut rt: Runtime, button: u8) -> bool needs { Backend } {
+    let d = match rt.tiled_resize.clone() { .Some(d) => d, .None => return false }
+    if d.button != button { return false }
+    rt.tiled_resize = Option<TiledTreeResize>.None
+    pointer_grab_end(mut rt)
+    restore_pointer_cursor(mut rt)
+    true
+}
