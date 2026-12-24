@@ -485,37 +485,293 @@ static void vptr_button(struct wl_client *client, struct wl_resource *res,
     host_pointer_button(&g_host, button, state == WL_POINTER_BUTTON_STATE_PRESSED);
 }
 
-/* Axis events go to the focused pointer clients (the WM gets no axis event
- * today, real or virtual). */
-static void pointer_axis_send(WmwlHost *h, uint32_t axis, wl_fixed_t value, int32_t discrete) {
+/* ------------------------------------------------------------------------- */
+/* Batched pointer axis forwarding                                            */
+/* ------------------------------------------------------------------------- */
+/*
+ * wl_pointer axis events are grouped by wl_pointer.frame. Parent-compositor
+ * (and wlr virtual pointer) axis input is accumulated in a WmwlAxisBatch and
+ * delivered on frame to the focused inner wl_pointer resources, respecting
+ * each resource's version:
+ *   axis v1; axis_source/stop/discrete/frame v5;
+ *   axis_value120 v8; axis_relative_direction v9.
+ * The configured scroll factor scales axis amounts and v120/discrete steps
+ * like the Rust original's handle_pointer_axis/resolve_scroll_factor.
+ */
+
+static void axis_batch_reset(WmwlAxisBatch *b) {
+    memset(b, 0, sizeof *b);
+}
+
+static int axis_valid(uint32_t axis) {
+    return axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+        || axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL;
+}
+
+static int32_t axis_clamp_i32(double v) {
+    if (v > 2147483647.0) return 2147483647;
+    if (v < -2147483648.0) return (-2147483647 - 1);
+    return (int32_t)v;
+}
+
+void host_axis_add(WmwlHost *h, uint32_t axis, wl_fixed_t value) {
+    if (h == NULL || !axis_valid(axis)) return;
+    WmwlAxisBatch *b = &h->host_axis;
+    b->has_axis[axis] = 1;
+    b->amount[axis] += wl_fixed_to_double(value);
+    b->active = 1;
+}
+
+void host_axis_set_source(WmwlHost *h, uint32_t source) {
+    if (h == NULL) return;
+    h->host_axis.has_source = 1;
+    h->host_axis.source = source;
+}
+
+void host_axis_set_stop(WmwlHost *h, uint32_t axis, uint32_t time) {
+    if (h == NULL || !axis_valid(axis)) return;
+    WmwlAxisBatch *b = &h->host_axis;
+    b->has_stop[axis] = 1;
+    b->stop_time[axis] = time;
+    b->active = 1;
+}
+
+void host_axis_set_discrete(WmwlHost *h, uint32_t axis, int32_t discrete) {
+    if (h == NULL || !axis_valid(axis)) return;
+    WmwlAxisBatch *b = &h->host_axis;
+    b->has_discrete[axis] = 1;
+    b->discrete[axis] += discrete;
+}
+
+void host_axis_set_value120(WmwlHost *h, uint32_t axis, int32_t value120) {
+    if (h == NULL || !axis_valid(axis)) return;
+    WmwlAxisBatch *b = &h->host_axis;
+    b->has_v120[axis] = 1;
+    b->v120[axis] += value120;
+}
+
+void host_axis_set_relative(WmwlHost *h, uint32_t axis, uint32_t direction) {
+    if (h == NULL || !axis_valid(axis)) return;
+    WmwlAxisBatch *b = &h->host_axis;
+    b->has_relative[axis] = 1;
+    b->relative[axis] = direction;
+}
+
+/* An axis frame whose vertical delta is over the bar or empty desktop has no
+ * client target. X11 turns wheel input there into buttons 4/5 (ScrollUp/
+ * ScrollDown), which the runtime maps to bar/root bindings; synthesize the
+ * same press/release pair so nested mode keeps that behaviour. */
+static void axis_wheel_to_wm(WmwlHost *h, double delta) {
+    if (delta == 0.0) return;
+    if (h->session_lock != NULL || h->popup_grab != NULL || h->drag_active) return;
+    int32_t px = (int32_t)h->pointer_x, py = (int32_t)h->pointer_y;
+    if (surface_at(h, px, py) != NULL) return; /* client owns the point */
+    uint32_t win = window_at(h, px, py);
+    /* Negative vertical delta scrolls up (X11 button 4), positive down (5). */
+    uint32_t button = delta < 0.0 ? 4u : 5u;
+    uint32_t mods = x11_mods_of(h->xkb_state);
     uint32_t serial = wl_display_next_serial(h->display);
+    WmwlEvent press = event_new(WM_EVENT_BUTTON_PRESS, win);
+    press.x = px; press.y = py;
+    press.code = button;
+    press.mods = mods;
+    press.serial = serial;
+    push_event(h, press);
+    WmwlEvent release = event_new(WM_EVENT_BUTTON_RELEASE, win);
+    release.x = px; release.y = py;
+    release.code = button;
+    release.mods = mods;
+    release.serial = wl_display_next_serial(h->display);
+    push_event(h, release);
+    NESTED_DEBUG("axis wheel delta %.2f -> button %u at %d,%d win=%u\n",
+                 delta, button, px, py, win);
+    mark_dirty(h);
+}
+
+static void pointer_axis_batch_deliver(WmwlHost *h, WmwlAxisBatch *b) {
+    if (h == NULL || b == NULL) return;
+    if (!b->active) { axis_batch_reset(b); return; }
+    idle_activity(h);
+    double factor = h->scroll_factor;
+    if (factor < 0.0) factor = 0.0;
+
+    int emit_axis[2] = { 0, 0 };
+    double amount[2] = { 0.0, 0.0 };
+    int32_t v120[2] = { 0, 0 };
+    int32_t discrete[2] = { 0, 0 };
+    int any_axis = 0;
+    for (uint32_t a = 0; a < 2; a++) {
+        if (!b->has_axis[a]) continue;
+        double v = b->amount[a] * factor;
+        if (v > -1e-9 && v < 1e-9) continue; /* scaled to zero: no axis event */
+        amount[a] = v;
+        emit_axis[a] = 1;
+        any_axis = 1;
+        if (b->has_v120[a]) {
+            v120[a] = axis_clamp_i32((double)b->v120[a] * factor);
+            discrete[a] = v120[a] / 120;
+        } else if (b->has_discrete[a]) {
+            discrete[a] = axis_clamp_i32((double)b->discrete[a] * factor);
+            v120[a] = axis_clamp_i32((double)discrete[a] * 120.0);
+        }
+    }
+    int any_stop = b->has_stop[0] || b->has_stop[1];
+    if (!any_axis && !any_stop) {
+        axis_batch_reset(b);
+        return;
+    }
+
+    /* Wheel over bar/root: synthesize the X11 wheel button pair for the WM.
+     * Rust's own bar-scroll path uses v120 before amount; do the same. */
+    double wheel_delta = 0.0;
+    if (b->has_v120[WL_POINTER_AXIS_VERTICAL_SCROLL]) {
+        wheel_delta = (double)b->v120[WL_POINTER_AXIS_VERTICAL_SCROLL];
+    } else if (b->has_discrete[WL_POINTER_AXIS_VERTICAL_SCROLL]) {
+        wheel_delta = (double)b->discrete[WL_POINTER_AXIS_VERTICAL_SCROLL];
+    } else if (b->has_axis[WL_POINTER_AXIS_VERTICAL_SCROLL]) {
+        wheel_delta = b->amount[WL_POINTER_AXIS_VERTICAL_SCROLL];
+    }
+    if (wheel_delta != 0.0) axis_wheel_to_wm(h, wheel_delta);
+
+    uint32_t time = now_ms();
     WmwlPtr *p;
     wl_list_for_each(p, &h->pointer_resources, link) {
         if (p->focused == NULL) continue;
-        if (discrete != 0 && wl_resource_get_version(p->resource) >= 5) {
-            wl_pointer_send_axis_discrete(p->resource, axis, discrete);
+        struct wl_resource *res = p->resource;
+        uint32_t ver = wl_resource_get_version(res);
+        int sent = 0;
+
+        /* wl_pointer.axis_source (v5+). WheelTilt only exists since v6. */
+        if (ver >= 5 && b->has_source && (any_axis || any_stop)) {
+            uint32_t src = b->source;
+            if (ver < 6 && src == WL_POINTER_AXIS_SOURCE_WHEEL_TILT)
+                src = WL_POINTER_AXIS_SOURCE_WHEEL;
+            wl_pointer_send_axis_source(res, src);
+            sent = 1;
         }
-        wl_pointer_send_axis(p->resource, now_ms(), axis, value);
-        if (wl_resource_get_version(p->resource) >= 5) wl_pointer_send_frame(p->resource);
+
+        /* High-resolution (v8+) or legacy discrete (v5..7) step data. */
+        if (ver >= 8) {
+            for (uint32_t a = 0; a < 2; a++) {
+                if (!emit_axis[a] || v120[a] == 0) continue;
+                wl_pointer_send_axis_value120(res, a, v120[a]);
+                sent = 1;
+            }
+        } else if (ver >= 5) {
+            for (uint32_t a = 0; a < 2; a++) {
+                if (!emit_axis[a] || discrete[a] == 0) continue;
+                wl_pointer_send_axis_discrete(res, a, discrete[a]);
+                sent = 1;
+            }
+        }
+
+        /* axis_stop (v5+) for finger endings / parent stops. */
+        if (ver >= 5) {
+            for (uint32_t a = 0; a < 2; a++) {
+                if (!b->has_stop[a]) continue;
+                wl_pointer_send_axis_stop(res, time, a);
+                sent = 1;
+            }
+        }
+
+        /* Coupled relative_direction (v9+) followed by the axis event. */
+        for (uint32_t a = 0; a < 2; a++) {
+            if (!emit_axis[a]) continue;
+            if (ver >= 9) {
+                uint32_t dir = b->has_relative[a]
+                    ? b->relative[a] : WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL;
+                wl_pointer_send_axis_relative_direction(res, a, dir);
+            }
+            wl_pointer_send_axis(res, time, a, wl_fixed_from_double(amount[a]));
+            sent = 1;
+        }
+
+        if (ver >= 5 && sent) wl_pointer_send_frame(res);
     }
-    (void)serial;
+    axis_batch_reset(b);
+}
+
+void host_axis_frame(WmwlHost *h) {
+    if (h == NULL) return;
+    pointer_axis_batch_deliver(h, &h->host_axis);
+}
+
+int32_t wmwl_set_scroll_factor(uint64_t handle, int32_t factor_x10000) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    double f = (double)factor_x10000 / 10000.0;
+    if (f < 0.0) f = 0.0;
+    if (f > 1000.0) f = 1000.0;
+    h->scroll_factor = f;
+    return 1;
+}
+
+/* Pad helpers for the virtual-pointer path: it has its own frame batch so a
+ * parent frame and a virtual-pointer frame cannot merge. */
+static void vptr_axis_batch_axis(WmwlHost *h, uint32_t axis, wl_fixed_t value) {
+    if (!axis_valid(axis)) return;
+    WmwlAxisBatch *b = &h->vptr_axis;
+    b->has_axis[axis] = 1;
+    b->amount[axis] = wl_fixed_to_double(value);
+    b->active = 1;
+}
+
+static void vptr_axis_batch_source(WmwlHost *h, uint32_t source) {
+    WmwlAxisBatch *b = &h->vptr_axis;
+    b->has_source = 1;
+    b->source = source;
+}
+
+static void vptr_axis_batch_stop(WmwlHost *h, uint32_t axis, uint32_t time) {
+    if (!axis_valid(axis)) return;
+    WmwlAxisBatch *b = &h->vptr_axis;
+    b->has_stop[axis] = 1;
+    b->stop_time[axis] = time;
+    b->active = 1;
+}
+
+static void vptr_axis_batch_discrete(WmwlHost *h, uint32_t axis, wl_fixed_t value, int32_t discrete) {
+    if (!axis_valid(axis)) return;
+    WmwlAxisBatch *b = &h->vptr_axis;
+    b->has_axis[axis] = 1;
+    b->amount[axis] = wl_fixed_to_double(value);
+    b->has_discrete[axis] = 1;
+    b->discrete[axis] = discrete;
+    /* Mirror Smithay's virtual pointer: a discrete step also carries v120. */
+    b->has_v120[axis] = 1;
+    b->v120[axis] = axis_clamp_i32((double)discrete * 120.0);
+    b->active = 1;
+}
+
+static void vptr_axis_batch_frame(WmwlHost *h) {
+    pointer_axis_batch_deliver(h, &h->vptr_axis);
 }
 
 static void vptr_axis(struct wl_client *client, struct wl_resource *res,
                       uint32_t time, uint32_t axis, wl_fixed_t value) {
     (void)client; (void)res; (void)time;
-    pointer_axis_send(&g_host, axis, value, 0);
+    vptr_axis_batch_axis(&g_host, axis, value);
 }
 
-static void vptr_frame(struct wl_client *client, struct wl_resource *res) { (void)client; (void)res; }
-static void vptr_axis_source(struct wl_client *client, struct wl_resource *res, uint32_t src) { (void)client; (void)res; (void)src; }
-static void vptr_axis_stop(struct wl_client *client, struct wl_resource *res, uint32_t time, uint32_t axis) {
-    (void)client; (void)res; (void)time; (void)axis;
+static void vptr_frame(struct wl_client *client, struct wl_resource *res) {
+    (void)client; (void)res;
+    vptr_axis_batch_frame(&g_host);
 }
+
+static void vptr_axis_source(struct wl_client *client, struct wl_resource *res, uint32_t src) {
+    (void)client; (void)res;
+    vptr_axis_batch_source(&g_host, src);
+}
+
+static void vptr_axis_stop(struct wl_client *client, struct wl_resource *res, uint32_t time, uint32_t axis) {
+    (void)client; (void)res;
+    vptr_axis_batch_stop(&g_host, axis, time);
+}
+
 static void vptr_axis_discrete(struct wl_client *client, struct wl_resource *res,
                                uint32_t time, uint32_t axis, wl_fixed_t value, int32_t discrete) {
     (void)client; (void)res; (void)time;
-    pointer_axis_send(&g_host, axis, value, discrete);
+    vptr_axis_batch_discrete(&g_host, axis, value, discrete);
 }
 
 static const struct zwlr_virtual_pointer_v1_interface virtual_pointer_impl = {

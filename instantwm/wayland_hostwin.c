@@ -77,7 +77,10 @@ static void host_registry_global(void *data, struct wl_registry *reg, uint32_t n
     } else if (strcmp(iface, wl_shm_interface.name) == 0) {
         h->host_shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
     } else if (strcmp(iface, wl_seat_interface.name) == 0) {
-        h->host_seat = wl_registry_bind(reg, name, &wl_seat_interface, version < 5 ? version : 5);
+        /* wl_seat v9 carries wl_pointer v9: axis_source wheel_tilt (v6),
+         * axis_value120 high-resolution scroll (v8) and
+         * axis_relative_direction (v9). Bind as high as the parent offers. */
+        h->host_seat = wl_registry_bind(reg, name, &wl_seat_interface, version < 9 ? version : 9);
         /* The parent sends wl_seat.capabilities right after the bind. Install
          * the listener NOW: an event dispatched without an implementation is
          * dropped by libwayland and never replayed, which would leave the
@@ -521,13 +524,35 @@ static void host_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial,
 }
 
 static void host_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis, wl_fixed_t value) {
-    (void)data; (void)ptr; (void)time; (void)axis; (void)value; /* TODO: wheel bindings */
+    WmwlHost *h = data;
+    host_axis_add(h, axis, value);
+    /* Parent pointers older than v5 have no wl_pointer.frame event. */
+    if (wl_proxy_get_version((struct wl_proxy *)ptr) < 5) host_axis_frame(h);
 }
-
-static void host_ptr_frame(void *data, struct wl_pointer *ptr) { (void)data; (void)ptr; }
-static void host_ptr_axis_source(void *data, struct wl_pointer *ptr, uint32_t src) { (void)data; (void)ptr; (void)src; }
-static void host_ptr_axis_stop(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis) { (void)data; (void)ptr; (void)time; (void)axis; }
-static void host_ptr_axis_discrete(void *data, struct wl_pointer *ptr, uint32_t axis, int32_t discrete) { (void)data; (void)ptr; (void)axis; (void)discrete; }
+static void host_ptr_frame(void *data, struct wl_pointer *ptr) {
+    (void)ptr;
+    host_axis_frame(data);
+}
+static void host_ptr_axis_source(void *data, struct wl_pointer *ptr, uint32_t src) {
+    (void)ptr;
+    host_axis_set_source(data, src);
+}
+static void host_ptr_axis_stop(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis) {
+    (void)ptr;
+    host_axis_set_stop(data, axis, time);
+}
+static void host_ptr_axis_discrete(void *data, struct wl_pointer *ptr, uint32_t axis, int32_t discrete) {
+    (void)ptr;
+    host_axis_set_discrete(data, axis, discrete);
+}
+static void host_ptr_axis_value120(void *data, struct wl_pointer *ptr, uint32_t axis, int32_t value120) {
+    (void)ptr;
+    host_axis_set_value120(data, axis, value120);
+}
+static void host_ptr_axis_relative_direction(void *data, struct wl_pointer *ptr, uint32_t axis, uint32_t direction) {
+    (void)ptr;
+    host_axis_set_relative(data, axis, direction);
+}
 
 static const struct wl_pointer_listener host_pointer_listener = {
     .enter = host_ptr_enter,
@@ -539,6 +564,8 @@ static const struct wl_pointer_listener host_pointer_listener = {
     .axis_source = host_ptr_axis_source,
     .axis_stop = host_ptr_axis_stop,
     .axis_discrete = host_ptr_axis_discrete,
+    .axis_value120 = host_ptr_axis_value120,
+    .axis_relative_direction = host_ptr_axis_relative_direction,
 };
 
 static void host_output_geometry(void *data, struct wl_output *o, int32_t x, int32_t y,

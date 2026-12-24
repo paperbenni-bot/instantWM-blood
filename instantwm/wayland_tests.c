@@ -245,7 +245,64 @@ typedef struct TClient {
     int seen_count;
     int kb_key_count;
     int ptr_button_count;
+    uint32_t want_seat_version; /* 0: legacy cap at v5 for existing tests */
+    uint32_t seat_version;
+    /* wl_pointer axis event trace for version-gating tests. */
+    int axis_count;
+    uint32_t axis_last_axis;
+    wl_fixed_t axis_last_value;
+    int axis_frame_count;
+    int axis_source_count;
+    uint32_t axis_source_last;
+    int axis_stop_count;
+    uint32_t axis_stop_last_axis;
+    int axis_discrete_count;
+    uint32_t axis_discrete_last_axis;
+    int32_t axis_discrete_last;
+    int axis_value120_count;
+    uint32_t axis_value120_last_axis;
+    int32_t axis_value120_last;
+    int axis_relative_count;
+    uint32_t axis_relative_last_axis;
+    uint32_t axis_relative_last_dir;
+    uint32_t axis_order[64];
+    int axis_order_count;
 } TClient;
+
+enum {
+    TC_AXIS_EVENT_AXIS = 1,
+    TC_AXIS_EVENT_FRAME = 2,
+    TC_AXIS_EVENT_SOURCE = 3,
+    TC_AXIS_EVENT_STOP = 4,
+    TC_AXIS_EVENT_DISCRETE = 5,
+    TC_AXIS_EVENT_VALUE120 = 6,
+    TC_AXIS_EVENT_RELATIVE = 7,
+};
+
+static void tc_record_axis(TClient *tc, uint32_t code) {
+    if (tc->axis_order_count < 64) tc->axis_order[tc->axis_order_count++] = code;
+}
+
+static void tc_reset_axis(TClient *tc) {
+    tc->axis_count = 0;
+    tc->axis_last_axis = 0;
+    tc->axis_last_value = 0;
+    tc->axis_frame_count = 0;
+    tc->axis_source_count = 0;
+    tc->axis_source_last = 0;
+    tc->axis_stop_count = 0;
+    tc->axis_stop_last_axis = 0;
+    tc->axis_discrete_count = 0;
+    tc->axis_discrete_last_axis = 0;
+    tc->axis_discrete_last = 0;
+    tc->axis_value120_count = 0;
+    tc->axis_value120_last_axis = 0;
+    tc->axis_value120_last = 0;
+    tc->axis_relative_count = 0;
+    tc->axis_relative_last_axis = 0;
+    tc->axis_relative_last_dir = 0;
+    tc->axis_order_count = 0;
+}
 
 static void tc_registry_global(void *data, struct wl_registry *reg, uint32_t name,
                                const char *iface, uint32_t version) {
@@ -261,7 +318,14 @@ static void tc_registry_global(void *data, struct wl_registry *reg, uint32_t nam
     } else if (strcmp(iface, wl_shm_interface.name) == 0) {
         tc->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
     } else if (strcmp(iface, wl_seat_interface.name) == 0) {
-        tc->seat = wl_registry_bind(reg, name, &wl_seat_interface, version < 5 ? version : 5);
+        uint32_t sv = version;
+        if (tc->want_seat_version != 0u) {
+            if (sv > tc->want_seat_version) sv = tc->want_seat_version;
+        } else if (sv > 5u) {
+            sv = 5u;
+        }
+        tc->seat_version = sv;
+        tc->seat = wl_registry_bind(reg, name, &wl_seat_interface, sv);
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
         if (tc->output == NULL) tc->output = wl_registry_bind(reg, name, &wl_output_interface, version < 2 ? version : 2);
     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
@@ -333,17 +397,22 @@ static int tc_pump_wait(TClient *tc, int timeout_ms) {
     return 1;
 }
 
-static TClient *tc_open(WmwlHost *h) {
+static TClient *tc_open_seat(WmwlHost *h, uint32_t seat_version) {
     if (h->socket[0] == 0) return NULL;
     TClient *tc = calloc(1, sizeof *tc);
     if (tc == NULL) return NULL;
     tc->host = h;
+    tc->want_seat_version = seat_version;
     tc->display = wl_display_connect(h->socket);
     if (tc->display == NULL) { free(tc); return NULL; }
     tc->registry = wl_display_get_registry(tc->display);
     wl_registry_add_listener(tc->registry, &tc_registry_listener, tc);
     tc_pump(tc, 6);
     return tc;
+}
+
+static TClient *tc_open(WmwlHost *h) {
+    return tc_open_seat(h, 0u);
 }
 
 static void tc_close(TClient *tc) {
@@ -593,15 +662,56 @@ static void tc_pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
     tc->ptr_button_count++;
 }
 static void tc_pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t v) {
-    (void)data; (void)p; (void)time; (void)axis; (void)v;
+    (void)p; (void)time;
+    TClient *tc = data;
+    tc->axis_count++;
+    tc->axis_last_axis = axis;
+    tc->axis_last_value = v;
+    tc_record_axis(tc, TC_AXIS_EVENT_AXIS);
 }
-static void tc_pointer_frame(void *data, struct wl_pointer *p) { (void)data; (void)p; }
-static void tc_pointer_axis_source(void *data, struct wl_pointer *p, uint32_t src) { (void)data; (void)p; (void)src; }
+static void tc_pointer_frame(void *data, struct wl_pointer *p) {
+    (void)p;
+    TClient *tc = data;
+    tc->axis_frame_count++;
+    tc_record_axis(tc, TC_AXIS_EVENT_FRAME);
+}
+static void tc_pointer_axis_source(void *data, struct wl_pointer *p, uint32_t src) {
+    (void)p;
+    TClient *tc = data;
+    tc->axis_source_count++;
+    tc->axis_source_last = src;
+    tc_record_axis(tc, TC_AXIS_EVENT_SOURCE);
+}
 static void tc_pointer_axis_stop(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis) {
-    (void)data; (void)p; (void)time; (void)axis;
+    (void)p; (void)time;
+    TClient *tc = data;
+    tc->axis_stop_count++;
+    tc->axis_stop_last_axis = axis;
+    tc_record_axis(tc, TC_AXIS_EVENT_STOP);
 }
 static void tc_pointer_axis_discrete(void *data, struct wl_pointer *p, uint32_t axis, int32_t d) {
-    (void)data; (void)p; (void)axis; (void)d;
+    (void)p;
+    TClient *tc = data;
+    tc->axis_discrete_count++;
+    tc->axis_discrete_last_axis = axis;
+    tc->axis_discrete_last = d;
+    tc_record_axis(tc, TC_AXIS_EVENT_DISCRETE);
+}
+static void tc_pointer_axis_value120(void *data, struct wl_pointer *p, uint32_t axis, int32_t v120) {
+    (void)p;
+    TClient *tc = data;
+    tc->axis_value120_count++;
+    tc->axis_value120_last_axis = axis;
+    tc->axis_value120_last = v120;
+    tc_record_axis(tc, TC_AXIS_EVENT_VALUE120);
+}
+static void tc_pointer_axis_relative_direction(void *data, struct wl_pointer *p, uint32_t axis, uint32_t dir) {
+    (void)p;
+    TClient *tc = data;
+    tc->axis_relative_count++;
+    tc->axis_relative_last_axis = axis;
+    tc->axis_relative_last_dir = dir;
+    tc_record_axis(tc, TC_AXIS_EVENT_RELATIVE);
 }
 static const struct wl_pointer_listener tc_pointer_listener = {
     .enter = tc_pointer_enter,
@@ -613,6 +723,8 @@ static const struct wl_pointer_listener tc_pointer_listener = {
     .axis_source = tc_pointer_axis_source,
     .axis_stop = tc_pointer_axis_stop,
     .axis_discrete = tc_pointer_axis_discrete,
+    .axis_value120 = tc_pointer_axis_value120,
+    .axis_relative_direction = tc_pointer_axis_relative_direction,
 };
 
 static void tc_kb_keymap(void *data, struct wl_keyboard *k, uint32_t format, int32_t fd, uint32_t size) {
@@ -3485,5 +3597,478 @@ out:
     if (surf != NULL) wl_surface_destroy(surf);
     tc_pump(c, 2);
     tc_close(c);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Pointer axis forwarding: parent batches + wlr virtual pointer             */
+/* ------------------------------------------------------------------------- */
+
+/* A second client of the host bound at a specific wl_seat version, focused on
+ * a mapped surface and tracked through TClient's wl_pointer axis trace. */
+typedef struct TAxisClient {
+    TClient *tc;
+    TMapWin mw;
+    struct wl_buffer *buf;
+    uint8_t *data;
+    int32_t w, h;
+} TAxisClient;
+
+static int ta_open(WmwlHost *h, uint64_t handle, uint32_t seat_version,
+                   int32_t x, int32_t y, int32_t w, int32_t ht, TAxisClient *out) {
+    memset(out, 0, sizeof *out);
+    TClient *tc = tc_open_seat(h, seat_version);
+    if (tc == NULL) return 0;
+    out->tc = tc;
+    out->w = w; out->h = ht;
+    if (tc->compositor == NULL || tc->xdg == NULL || tc->shm == NULL || tc->seat == NULL) {
+        tc_close(tc); out->tc = NULL; return 0;
+    }
+    tc_get_input(tc);
+    if (!tc_map_toplevel(tc, x, y, w, ht, &out->mw)) {
+        tc_close(tc); out->tc = NULL; return 0;
+    }
+    out->buf = tc_shm_buffer(tc, w, ht, &out->data);
+    if (out->buf == NULL) {
+        tc_map_win_destroy(&out->mw);
+        tc_close(tc); out->tc = NULL; return 0;
+    }
+    wl_surface_attach(out->mw.surf, out->buf, 0, 0);
+    wl_surface_damage(out->mw.surf, 0, 0, w, ht);
+    wl_surface_commit(out->mw.surf);
+    tc_pump(tc, 6);
+    (void)wmwl_focus(handle, out->mw.win);
+    tc_pump(tc, 4);
+    (void)wmwl_test_inject_pointer(handle, x + w / 2, y + ht / 2, 0, 0);
+    tc_pump(tc, 6);
+    return 1;
+}
+
+static void ta_close(TAxisClient *c) {
+    if (c->buf != NULL) wl_buffer_destroy(c->buf);
+    if (c->data != NULL) munmap(c->data, (size_t)c->w * (size_t)c->h * 4u);
+    if (c->tc != NULL) {
+        tc_map_win_destroy(&c->mw);
+        tc_pump(c->tc, 4);
+        tc_close(c->tc);
+    }
+    memset(c, 0, sizeof *c);
+}
+
+static void ta_drain_host(WmwlHost *h) {
+    WmwlEvent ev;
+    while (pop_event(h, &ev)) {}
+}
+
+static int ta_close_enough(double a, double b) {
+    double d = a - b;
+    return d > -0.01 && d < 0.01;
+}
+
+static int ta_order_is(TClient *tc, const uint32_t *want, int n) {
+    if (tc->axis_order_count != n) return 0;
+    for (int i = 0; i < n; i++) {
+        if (tc->axis_order[i] != want[i]) return 0;
+    }
+    return 1;
+}
+
+int32_t wmwl_test_axis_forward(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    int32_t rc = 0;
+    int failed = 0;
+    wmwl_set_scroll_factor(handle, 10000);
+    const uint32_t versions[4] = { 1u, 5u, 8u, 9u };
+    for (int vi = 0; vi < 4 && !failed; vi++) {
+        uint32_t ver = versions[vi];
+        TAxisClient ac;
+        if (!ta_open(h, handle, ver, 0, 0, 120, 120, &ac)) { failed = 1; break; }
+        TClient *tc = ac.tc;
+        if (tc->seat_version != ver) {
+            fprintf(stderr, "instantwm[test]: axis seat version %u != %u\n",
+                    tc->seat_version, ver);
+            failed = 1; ta_close(&ac); break;
+        }
+        if (tc->ptr_enter_count < 1) {
+            fprintf(stderr, "instantwm[test]: axis v%u never got pointer enter\n", ver);
+            failed = 1; ta_close(&ac); break;
+        }
+
+        /* Wheel batch: source, value120 (or adapted discrete pre-v8), relative
+         * direction (v9), axis and frame in the protocol order. */
+        tc_reset_axis(tc);
+        ta_drain_host(h);
+        host_axis_set_source(h, WL_POINTER_AXIS_SOURCE_WHEEL);
+        host_axis_add(h, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(-15.0));
+        host_axis_set_value120(h, WL_POINTER_AXIS_VERTICAL_SCROLL, -120);
+        host_axis_set_relative(h, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                               WL_POINTER_AXIS_RELATIVE_DIRECTION_INVERTED);
+        host_axis_frame(h);
+        tc_pump(tc, 6);
+
+        int ok = tc->axis_count == 1
+              && tc->axis_last_axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+              && ta_close_enough(wl_fixed_to_double(tc->axis_last_value), -15.0);
+        if (ver == 1u) {
+            const uint32_t want[] = { TC_AXIS_EVENT_AXIS };
+            ok = ok && tc->axis_frame_count == 0 && tc->axis_source_count == 0
+                 && tc->axis_stop_count == 0 && tc->axis_value120_count == 0
+                 && tc->axis_discrete_count == 0 && tc->axis_relative_count == 0
+                 && ta_order_is(tc, want, 1);
+        } else if (ver < 8u) {
+            const uint32_t want[] = { TC_AXIS_EVENT_SOURCE, TC_AXIS_EVENT_DISCRETE,
+                                      TC_AXIS_EVENT_AXIS, TC_AXIS_EVENT_FRAME };
+            ok = ok && tc->axis_frame_count == 1 && tc->axis_source_count == 1
+                 && tc->axis_source_last == WL_POINTER_AXIS_SOURCE_WHEEL
+                 && tc->axis_discrete_count == 1 && tc->axis_discrete_last == -1
+                 && tc->axis_discrete_last_axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+                 && tc->axis_value120_count == 0 && tc->axis_relative_count == 0
+                 && ta_order_is(tc, want, 4);
+        } else if (ver < 9u) {
+            const uint32_t want[] = { TC_AXIS_EVENT_SOURCE, TC_AXIS_EVENT_VALUE120,
+                                      TC_AXIS_EVENT_AXIS, TC_AXIS_EVENT_FRAME };
+            ok = ok && tc->axis_frame_count == 1 && tc->axis_source_count == 1
+                 && tc->axis_source_last == WL_POINTER_AXIS_SOURCE_WHEEL
+                 && tc->axis_value120_count == 1 && tc->axis_value120_last == -120
+                 && tc->axis_value120_last_axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+                 && tc->axis_discrete_count == 0 && tc->axis_relative_count == 0
+                 && ta_order_is(tc, want, 4);
+        } else {
+            const uint32_t want[] = { TC_AXIS_EVENT_SOURCE, TC_AXIS_EVENT_VALUE120,
+                                      TC_AXIS_EVENT_RELATIVE, TC_AXIS_EVENT_AXIS,
+                                      TC_AXIS_EVENT_FRAME };
+            ok = ok && tc->axis_frame_count == 1 && tc->axis_source_count == 1
+                 && tc->axis_source_last == WL_POINTER_AXIS_SOURCE_WHEEL
+                 && tc->axis_value120_count == 1 && tc->axis_value120_last == -120
+                 && tc->axis_relative_count == 1
+                 && tc->axis_relative_last_dir == WL_POINTER_AXIS_RELATIVE_DIRECTION_INVERTED
+                 && tc->axis_discrete_count == 0 && ta_order_is(tc, want, 5);
+        }
+        if (!ok) {
+            fprintf(stderr, "instantwm[test]: axis v%u wheel batch order=%d cnt(axis=%d frame=%d src=%d v120=%d disc=%d rel=%d) val=%.2f\n",
+                    ver, tc->axis_order_count, tc->axis_count, tc->axis_frame_count,
+                    tc->axis_source_count, tc->axis_value120_count, tc->axis_discrete_count,
+                    tc->axis_relative_count, wl_fixed_to_double(tc->axis_last_value));
+            failed = 1; ta_close(&ac); break;
+        }
+
+        /* Finger stop sequence: axis_stop (v5+), no axis event. */
+        tc_reset_axis(tc);
+        host_axis_set_source(h, WL_POINTER_AXIS_SOURCE_FINGER);
+        host_axis_set_stop(h, WL_POINTER_AXIS_VERTICAL_SCROLL, 1234u);
+        host_axis_frame(h);
+        tc_pump(tc, 6);
+        ok = tc->axis_count == 0;
+        if (ver == 1u) {
+            ok = ok && tc->axis_order_count == 0;
+        } else {
+            const uint32_t want[] = { TC_AXIS_EVENT_SOURCE, TC_AXIS_EVENT_STOP, TC_AXIS_EVENT_FRAME };
+            ok = ok && tc->axis_source_count == 1
+                 && tc->axis_source_last == WL_POINTER_AXIS_SOURCE_FINGER
+                 && tc->axis_stop_count == 1
+                 && tc->axis_stop_last_axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+                 && tc->axis_frame_count == 1 && ta_order_is(tc, want, 3);
+        }
+        if (!ok) {
+            fprintf(stderr, "instantwm[test]: axis v%u stop batch order=%d cnt(axis=%d frame=%d src=%d stop=%d)\n",
+                    ver, tc->axis_order_count, tc->axis_count, tc->axis_frame_count,
+                    tc->axis_source_count, tc->axis_stop_count);
+            failed = 1; ta_close(&ac); break;
+        }
+
+        /* wheel_tilt source exists since v6; older pointers see wheel. */
+        tc_reset_axis(tc);
+        host_axis_set_source(h, WL_POINTER_AXIS_SOURCE_WHEEL_TILT);
+        host_axis_add(h, WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_double(-1.0));
+        host_axis_frame(h);
+        tc_pump(tc, 6);
+        ok = tc->axis_count == 1 && tc->axis_last_axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL;
+        if (ver >= 5u) {
+            uint32_t expect_src = ver < 6u ? WL_POINTER_AXIS_SOURCE_WHEEL
+                                           : WL_POINTER_AXIS_SOURCE_WHEEL_TILT;
+            ok = ok && tc->axis_source_count == 1 && tc->axis_source_last == expect_src;
+        } else {
+            ok = ok && tc->axis_source_count == 0;
+        }
+        if (!ok) {
+            fprintf(stderr, "instantwm[test]: axis v%u wheel_tilt source=%u count=%d\n",
+                    ver, tc->axis_source_last, tc->axis_source_count);
+            failed = 1; ta_close(&ac); break;
+        }
+
+        /* Legacy parent axis_discrete (parent pointer v5..7) converts to
+         * axis_value120 for inner v8+ pointers, and stays discrete below 8. */
+        tc_reset_axis(tc);
+        host_axis_set_source(h, WL_POINTER_AXIS_SOURCE_WHEEL);
+        host_axis_add(h, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(-10.0));
+        host_axis_set_discrete(h, WL_POINTER_AXIS_VERTICAL_SCROLL, -2);
+        host_axis_frame(h);
+        tc_pump(tc, 6);
+        ok = tc->axis_count == 1
+             && ta_close_enough(wl_fixed_to_double(tc->axis_last_value), -10.0);
+        if (ver >= 8u) {
+            ok = ok && tc->axis_value120_count == 1 && tc->axis_value120_last == -240
+                 && tc->axis_discrete_count == 0;
+        } else if (ver >= 5u) {
+            ok = ok && tc->axis_discrete_count == 1 && tc->axis_discrete_last == -2
+                 && tc->axis_value120_count == 0;
+        } else {
+            ok = ok && tc->axis_discrete_count == 0 && tc->axis_value120_count == 0;
+        }
+        if (!ok) {
+            fprintf(stderr, "instantwm[test]: axis v%u discrete bridge v120=%d disc=%d\n",
+                    ver, tc->axis_value120_last, tc->axis_discrete_last);
+            failed = 1; ta_close(&ac); break;
+        }
+
+        /* Scroll factor 2.0 scales both the continuous axis value and the
+         * high-resolution/discrete steps. */
+        wmwl_set_scroll_factor(handle, 20000);
+        tc_reset_axis(tc);
+        host_axis_set_source(h, WL_POINTER_AXIS_SOURCE_WHEEL);
+        host_axis_add(h, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(-10.0));
+        host_axis_set_value120(h, WL_POINTER_AXIS_VERTICAL_SCROLL, -60);
+        host_axis_frame(h);
+        tc_pump(tc, 6);
+        ok = tc->axis_count == 1
+             && ta_close_enough(wl_fixed_to_double(tc->axis_last_value), -20.0);
+        if (ver >= 8u) {
+            ok = ok && tc->axis_value120_count == 1 && tc->axis_value120_last == -120;
+        } else if (ver >= 5u) {
+            ok = ok && tc->axis_discrete_count == 1 && tc->axis_discrete_last == -1;
+        }
+        if (!ok) {
+            fprintf(stderr, "instantwm[test]: axis v%u scroll factor val=%.2f v120=%d disc=%d\n",
+                    ver, wl_fixed_to_double(tc->axis_last_value),
+                    tc->axis_value120_last, tc->axis_discrete_last);
+            failed = 1; ta_close(&ac); break;
+        }
+        wmwl_set_scroll_factor(handle, 10000);
+        ta_close(&ac);
+    }
+    wmwl_set_scroll_factor(handle, 10000);
+    ta_drain_host(h);
+    if (!failed) rc = 1;
+    return rc;
+}
+
+int32_t wmwl_test_axis_vptr(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    int32_t rc = 0;
+    int failed = 0;
+    const uint32_t versions[4] = { 1u, 5u, 8u, 9u };
+    for (int vi = 0; vi < 4 && !failed; vi++) {
+        uint32_t ver = versions[vi];
+        TAxisClient ac;
+        if (!ta_open(h, handle, ver, 0, 0, 120, 120, &ac)) { failed = 1; break; }
+        TClient *tc = ac.tc;
+        TClient *vp = tc_open(h);
+        if (vp == NULL) { failed = 1; ta_close(&ac); break; }
+        struct zwlr_virtual_pointer_manager_v1 *vpm =
+            tc_bind(vp, "zwlr_virtual_pointer_manager_v1",
+                    &zwlr_virtual_pointer_manager_v1_interface, 1);
+        if (vpm == NULL) {
+            failed = 1; tc_close(vp); ta_close(&ac); break;
+        }
+        struct zwlr_virtual_pointer_v1 *vptr =
+            zwlr_virtual_pointer_manager_v1_create_virtual_pointer(vpm, NULL);
+        tc_pump(vp, 4);
+
+        tc_reset_axis(tc);
+        zwlr_virtual_pointer_v1_axis_source(vptr, WL_POINTER_AXIS_SOURCE_WHEEL);
+        zwlr_virtual_pointer_v1_axis(vptr, 100u, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                     wl_fixed_from_double(-15.0));
+        zwlr_virtual_pointer_v1_axis_discrete(vptr, 100u, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                              wl_fixed_from_double(-15.0), -1);
+        zwlr_virtual_pointer_v1_frame(vptr);
+        tc_pump(vp, 4);
+        tc_pump(tc, 6);
+
+        int ok = tc->axis_count == 1
+              && tc->axis_last_axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+              && ta_close_enough(wl_fixed_to_double(tc->axis_last_value), -15.0);
+        if (ver == 1u) {
+            const uint32_t want[] = { TC_AXIS_EVENT_AXIS };
+            ok = ok && tc->axis_frame_count == 0 && tc->axis_source_count == 0
+                 && tc->axis_discrete_count == 0 && tc->axis_value120_count == 0
+                 && tc->axis_relative_count == 0 && ta_order_is(tc, want, 1);
+        } else if (ver < 8u) {
+            const uint32_t want[] = { TC_AXIS_EVENT_SOURCE, TC_AXIS_EVENT_DISCRETE,
+                                      TC_AXIS_EVENT_AXIS, TC_AXIS_EVENT_FRAME };
+            ok = ok && tc->axis_frame_count == 1 && tc->axis_source_count == 1
+                 && tc->axis_source_last == WL_POINTER_AXIS_SOURCE_WHEEL
+                 && tc->axis_discrete_count == 1 && tc->axis_discrete_last == -1
+                 && tc->axis_value120_count == 0 && tc->axis_relative_count == 0
+                 && ta_order_is(tc, want, 4);
+        } else if (ver < 9u) {
+            const uint32_t want[] = { TC_AXIS_EVENT_SOURCE, TC_AXIS_EVENT_VALUE120,
+                                      TC_AXIS_EVENT_AXIS, TC_AXIS_EVENT_FRAME };
+            ok = ok && tc->axis_frame_count == 1 && tc->axis_source_count == 1
+                 && tc->axis_source_last == WL_POINTER_AXIS_SOURCE_WHEEL
+                 && tc->axis_value120_count == 1 && tc->axis_value120_last == -120
+                 && tc->axis_discrete_count == 0 && tc->axis_relative_count == 0
+                 && ta_order_is(tc, want, 4);
+        } else {
+            const uint32_t want[] = { TC_AXIS_EVENT_SOURCE, TC_AXIS_EVENT_VALUE120,
+                                      TC_AXIS_EVENT_RELATIVE, TC_AXIS_EVENT_AXIS,
+                                      TC_AXIS_EVENT_FRAME };
+            ok = ok && tc->axis_frame_count == 1 && tc->axis_source_count == 1
+                 && tc->axis_source_last == WL_POINTER_AXIS_SOURCE_WHEEL
+                 && tc->axis_value120_count == 1 && tc->axis_value120_last == -120
+                 && tc->axis_relative_count == 1
+                 && tc->axis_relative_last_dir == WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL
+                 && tc->axis_discrete_count == 0 && ta_order_is(tc, want, 5);
+        }
+        if (!ok) {
+            fprintf(stderr, "instantwm[test]: vptr axis v%u order=%d cnt(axis=%d frame=%d src=%d v120=%d disc=%d rel=%d) val=%.2f\n",
+                    ver, tc->axis_order_count, tc->axis_count, tc->axis_frame_count,
+                    tc->axis_source_count, tc->axis_value120_count, tc->axis_discrete_count,
+                    tc->axis_relative_count, wl_fixed_to_double(tc->axis_last_value));
+            failed = 1;
+        }
+
+        if (!failed) {
+            /* One virtual-pointer frame produces one inner frame; stop only. */
+            tc_reset_axis(tc);
+            zwlr_virtual_pointer_v1_axis_source(vptr, WL_POINTER_AXIS_SOURCE_FINGER);
+            zwlr_virtual_pointer_v1_axis_stop(vptr, 200u, WL_POINTER_AXIS_VERTICAL_SCROLL);
+            zwlr_virtual_pointer_v1_frame(vptr);
+            tc_pump(vp, 4);
+            tc_pump(tc, 6);
+            ok = tc->axis_count == 0;
+            if (ver == 1u) {
+                ok = ok && tc->axis_order_count == 0;
+            } else {
+                const uint32_t want[] = { TC_AXIS_EVENT_SOURCE, TC_AXIS_EVENT_STOP,
+                                          TC_AXIS_EVENT_FRAME };
+                ok = ok && tc->axis_source_count == 1
+                     && tc->axis_source_last == WL_POINTER_AXIS_SOURCE_FINGER
+                     && tc->axis_stop_count == 1
+                     && tc->axis_stop_last_axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+                     && tc->axis_frame_count == 1 && ta_order_is(tc, want, 3);
+            }
+            if (!ok) {
+                fprintf(stderr, "instantwm[test]: vptr axis v%u stop order=%d cnt(axis=%d frame=%d src=%d stop=%d)\n",
+                        ver, tc->axis_order_count, tc->axis_count, tc->axis_frame_count,
+                        tc->axis_source_count, tc->axis_stop_count);
+                failed = 1;
+            }
+        }
+
+        zwlr_virtual_pointer_v1_destroy(vptr);
+        zwlr_virtual_pointer_manager_v1_destroy(vpm);
+        tc_pump(vp, 2);
+        tc_close(vp);
+        ta_close(&ac);
+    }
+    ta_drain_host(h);
+    if (!failed) rc = 1;
+    return rc;
+}
+
+int32_t wmwl_test_axis_wheel_buttons(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    int32_t rc = 0;
+    int failed = 0;
+    wmwl_set_scroll_factor(handle, 10000);
+    TAxisClient ac;
+    if (!ta_open(h, handle, 9u, 40, 40, 100, 100, &ac)) {
+        fprintf(stderr, "instantwm[test]: wheel button client open failed\n");
+        return 0;
+    }
+    TClient *tc = ac.tc;
+    WmwlSurface *under = surface_at(h, 90, 90);
+    if (under == NULL) {
+        fprintf(stderr, "instantwm[test]: wheel button client not under pointer\n");
+        failed = 1;
+    }
+
+    /* Over a client surface: client gets axis, WM gets no synthetic wheel. */
+    if (!failed) {
+        tc_reset_axis(tc);
+        ta_drain_host(h);
+        host_axis_set_source(h, WL_POINTER_AXIS_SOURCE_WHEEL);
+        host_axis_add(h, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(15.0));
+        host_axis_frame(h);
+        tc_pump(tc, 6);
+        if (tc->axis_count != 1) {
+            fprintf(stderr, "instantwm[test]: wheel client axis count=%d\n", tc->axis_count);
+            failed = 1;
+        }
+        WmwlEvent ev;
+        while (pop_event(h, &ev)) {
+            if ((ev.kind == WM_EVENT_BUTTON_PRESS || ev.kind == WM_EVENT_BUTTON_RELEASE)
+                && (ev.code == 4u || ev.code == 5u)) {
+                fprintf(stderr, "instantwm[test]: wheel over client leaked WM button %u\n",
+                        ev.code);
+                failed = 1;
+            }
+        }
+    }
+
+    /* Over the empty root: wheel up = button 4, down = button 5. */
+    int32_t rx = h->width > 20 ? h->width - 10 : 10;
+    int32_t ry = h->height > 20 ? h->height - 10 : 10;
+    (void)wmwl_test_inject_pointer(handle, rx, ry, 0, 0);
+    tc_pump(tc, 4);
+    ta_drain_host(h);
+    if (!failed) {
+        host_axis_add(h, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(-15.0));
+        host_axis_frame(h);
+        int saw_press4 = 0, saw_release4 = 0, saw_press5 = 0, saw_release5 = 0;
+        WmwlEvent ev;
+        while (pop_event(h, &ev)) {
+            if (ev.kind == WM_EVENT_BUTTON_PRESS && ev.code == 4u && ev.win == 0u) saw_press4 = 1;
+            if (ev.kind == WM_EVENT_BUTTON_RELEASE && ev.code == 4u && ev.win == 0u) saw_release4 = 1;
+        }
+        host_axis_add(h, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(15.0));
+        host_axis_frame(h);
+        while (pop_event(h, &ev)) {
+            if (ev.kind == WM_EVENT_BUTTON_PRESS && ev.code == 5u && ev.win == 0u) saw_press5 = 1;
+            if (ev.kind == WM_EVENT_BUTTON_RELEASE && ev.code == 5u && ev.win == 0u) saw_release5 = 1;
+        }
+        if (!(saw_press4 && saw_release4 && saw_press5 && saw_release5)) {
+            fprintf(stderr, "instantwm[test]: root wheel buttons 4=%d/%d 5=%d/%d\n",
+                    saw_press4, saw_release4, saw_press5, saw_release5);
+            failed = 1;
+        }
+    }
+
+    /* Over a bar (compositor overlay): same buttons 4/5, target bar id. */
+    uint32_t bar = wmwl_create_bar(handle, 0, 0, 64, 16);
+    if (bar == 0u) {
+        fprintf(stderr, "instantwm[test]: wheel bar create failed\n");
+        failed = 1;
+    } else if (!failed) {
+        (void)wmwl_test_inject_pointer(handle, 8, 8, 0, 0);
+        tc_pump(tc, 4);
+        ta_drain_host(h);
+        host_axis_add(h, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(-15.0));
+        host_axis_frame(h);
+        int saw_press4 = 0, saw_release4 = 0, saw_press5 = 0, saw_release5 = 0;
+        WmwlEvent ev;
+        while (pop_event(h, &ev)) {
+            if (ev.kind == WM_EVENT_BUTTON_PRESS && ev.code == 4u && ev.win == bar) saw_press4 = 1;
+            if (ev.kind == WM_EVENT_BUTTON_RELEASE && ev.code == 4u && ev.win == bar) saw_release4 = 1;
+        }
+        host_axis_add(h, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(15.0));
+        host_axis_frame(h);
+        while (pop_event(h, &ev)) {
+            if (ev.kind == WM_EVENT_BUTTON_PRESS && ev.code == 5u && ev.win == bar) saw_press5 = 1;
+            if (ev.kind == WM_EVENT_BUTTON_RELEASE && ev.code == 5u && ev.win == bar) saw_release5 = 1;
+        }
+        if (!(saw_press4 && saw_release4 && saw_press5 && saw_release5)) {
+            fprintf(stderr, "instantwm[test]: bar %u wheel buttons 4=%d/%d 5=%d/%d\n",
+                    bar, saw_press4, saw_release4, saw_press5, saw_release5);
+            failed = 1;
+        }
+    }
+
+    ta_close(&ac);
+    ta_drain_host(h);
+    if (!failed) rc = 1;
     return rc;
 }

@@ -664,6 +664,28 @@ typedef struct WmwlPtr {
     double sx, sy;
 } WmwlPtr;
 
+/* One frame of pending wl_pointer axis input, batched between axis events and
+ * wl_pointer.frame. Axes are indexed by wl_pointer_axis (0 vertical, 1
+ * horizontal). Used for both the parent compositor's pointer and the wlr
+ * virtual pointer, then delivered to focused inner wl_pointer resources with
+ * per-resource version gating. */
+typedef struct WmwlAxisBatch {
+    int active;
+    int has_source;
+    uint32_t source;
+    int has_axis[2];
+    double amount[2];
+    int has_v120[2];
+    int32_t v120[2];
+    int has_discrete[2];
+    int32_t discrete[2];
+    int has_relative[2];
+    uint32_t relative[2];
+    int has_stop[2];
+    uint32_t stop_time[2];
+    uint32_t time;
+} WmwlAxisBatch;
+
 typedef struct WmwlTouch {
     struct wl_resource *resource;
     struct wl_list link;
@@ -957,6 +979,10 @@ struct WmwlHost {
     int host_configured;
     int host_closed;
     uint32_t host_pointer_enter_serial;
+    /* Parent-pointer axis forwarding and virtual-pointer axis batching. */
+    WmwlAxisBatch host_axis;
+    WmwlAxisBatch vptr_axis;
+    double scroll_factor;
     struct wl_surface *host_cursor_surface;
     struct wl_buffer *host_cursor_buffer;
     int32_t repeat_rate, repeat_delay;
@@ -1349,6 +1375,17 @@ void relative_motion_send(WmwlHost *h, double dx, double dy);
 void relative_ptrs_pointer_gone(WmwlPtr *p);
 int region_clamp(WmwlRegionRect *rects, int count, int32_t *x, int32_t *y);
 WmwlRegion *region_of(struct wl_resource *res);
+/* Batched pointer axis forwarding (parent wl_pointer and wlr virtual pointer).
+ * host_axis_* feed one frame; host_axis_frame delivers it to focused wl_pointer
+ * resources with per-resource version gating. */
+void host_axis_add(WmwlHost *h, uint32_t axis, wl_fixed_t value);
+void host_axis_set_source(WmwlHost *h, uint32_t source);
+void host_axis_set_stop(WmwlHost *h, uint32_t axis, uint32_t time);
+void host_axis_set_discrete(WmwlHost *h, uint32_t axis, int32_t discrete);
+void host_axis_set_value120(WmwlHost *h, uint32_t axis, int32_t value120);
+void host_axis_set_relative(WmwlHost *h, uint32_t axis, uint32_t direction);
+void host_axis_frame(WmwlHost *h);
+int32_t wmwl_set_scroll_factor(uint64_t handle, int32_t factor_x10000);
 
 /* --- wayland_dmabuf.c: linux-dmabuf import/feedback and explicit sync --- */
 void dmabuf_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
@@ -1495,6 +1532,9 @@ int32_t wmwl_test_session_lock(uint64_t handle);
 int32_t wmwl_test_spawn_client(uint64_t handle);
 int32_t wmwl_test_extra_globals(uint64_t handle);
 int32_t wmwl_test_screencopy(uint64_t handle);
+int32_t wmwl_test_axis_forward(uint64_t handle);
+int32_t wmwl_test_axis_vptr(uint64_t handle);
+int32_t wmwl_test_axis_wheel_buttons(uint64_t handle);
 
 /* --- wayland_drm.c: DRM pure-policy hooks (wayland_drm.blood) ---
  * The host reports raw mode/layout/lid/connector/display data; Blood decides

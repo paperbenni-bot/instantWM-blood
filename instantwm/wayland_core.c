@@ -343,7 +343,7 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     h->compositor_global = wl_global_create(h->display, &wl_compositor_interface, 4, h, compositor_bind);
     h->subcompositor_global = wl_global_create(h->display, &wl_subcompositor_interface, 1, h, subcompositor_bind);
     h->shm_global = wl_global_create(h->display, &wl_shm_interface, 1, h, shm_bind);
-    h->seat_global = wl_global_create(h->display, &wl_seat_interface, 5, h, seat_bind);
+    h->seat_global = wl_global_create(h->display, &wl_seat_interface, 9, h, seat_bind);
     h->output_global = wl_global_create(h->display, &wl_output_interface, 4, h, output_bind);
     h->xdg_wm_base_global = wl_global_create(h->display, &xdg_wm_base_interface, 2, h, xdg_wm_base_bind);
     h->layer_shell_global = wl_global_create(h->display, &zwlr_layer_shell_v1_interface, 1, h, layer_shell_bind);
@@ -438,6 +438,7 @@ static void host_reset(WmwlHost *h) {
     wl_list_init(&h->output_heads);
     h->output_enabled = 1;
     h->scale = 1;
+    h->scroll_factor = 1.0;
     h->idle_last_activity = now_ms();
 }
 
