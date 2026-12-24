@@ -2131,6 +2131,93 @@ out:
 }
 
 /* ========================================================================= */
+/* 5b. live sandboxed window for WM props/rules tests                        */
+/* ========================================================================= */
+
+typedef struct MtSecLive {
+    MtClient creator;
+    MtClient sandbox;
+    struct wp_security_context_manager_v1 *mgr;
+    struct wp_security_context_v1 *ctx;
+    MtTop top;
+    int pipe_write;
+    int has_creator;
+    int has_sandbox;
+    int has_top;
+} MtSecLive;
+
+static MtSecLive g_sec_live = { .pipe_write = -1 };
+
+static void mt_sec_live_cleanup(WmwlHost *h) {
+    if (g_sec_live.has_top) mt_top_destroy(&g_sec_live.top);
+    if (g_sec_live.has_sandbox) mt_close(&g_sec_live.sandbox);
+    if (g_sec_live.ctx != NULL) wp_security_context_v1_destroy(g_sec_live.ctx);
+    if (g_sec_live.mgr != NULL) wp_security_context_manager_v1_destroy(g_sec_live.mgr);
+    if (g_sec_live.has_creator) mt_close(&g_sec_live.creator);
+    if (g_sec_live.pipe_write >= 0) close(g_sec_live.pipe_write);
+    if (h != NULL && h->loop != NULL && h->display != NULL) {
+        for (int i = 0; i < 4; i++) {
+            wl_event_loop_dispatch(h->loop, 0);
+            wl_display_flush_clients(h->display);
+        }
+    }
+    memset(&g_sec_live, 0, sizeof g_sec_live);
+    g_sec_live.pipe_write = -1;
+}
+
+int32_t wmwl_test_security_window_open(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    if (g_sec_live.has_creator || g_sec_live.has_sandbox) mt_sec_live_cleanup(h);
+    struct sockaddr_un addr;
+    socklen_t addr_len = 0;
+    int lfd = -1;
+    int pipefd[2] = { -1, -1 };
+    if (!mt_open(h, handle, &g_sec_live.creator)) return 0;
+    g_sec_live.has_creator = 1;
+    g_sec_live.mgr = mt_bind(&g_sec_live.creator, "wp_security_context_manager_v1",
+                             &wp_security_context_manager_v1_interface, 1);
+    if (g_sec_live.mgr == NULL) goto fail;
+    lfd = mt_make_listener_socket(&addr, &addr_len);
+    if (lfd < 0) goto fail;
+    if (pipe2(pipefd, O_CLOEXEC) != 0) goto fail;
+    g_sec_live.ctx = wp_security_context_manager_v1_create_listener(g_sec_live.mgr,
+                                                                    lfd, pipefd[0]);
+    if (g_sec_live.ctx == NULL) goto fail;
+    wp_security_context_v1_set_sandbox_engine(g_sec_live.ctx, "org.example.Snapshot");
+    wp_security_context_v1_set_app_id(g_sec_live.ctx, "app.snapshot");
+    wp_security_context_v1_set_instance_id(g_sec_live.ctx, "instance-snap");
+    wp_security_context_v1_commit(g_sec_live.ctx);
+    mt_pump(&g_sec_live.creator, 4);
+    close(lfd); lfd = -1;
+    close(pipefd[0]); pipefd[0] = -1;
+    g_sec_live.pipe_write = pipefd[1];
+    pipefd[1] = -1;
+    int sfd = mt_connect_abstract(&addr, addr_len);
+    if (sfd < 0) goto fail;
+    if (!mt_open_fd(h, handle, &g_sec_live.sandbox, sfd)) { close(sfd); goto fail; }
+    g_sec_live.has_sandbox = 1;
+    if (!mt_top_create(&g_sec_live.sandbox, &g_sec_live.top, "sandbox-props",
+                       40, 40, 80, 60, 0xFF102030u)) goto fail;
+    g_sec_live.has_top = 1;
+    return (int32_t)g_sec_live.top.win;
+
+fail:
+    if (lfd >= 0) close(lfd);
+    if (pipefd[0] >= 0) close(pipefd[0]);
+    if (pipefd[1] >= 0) close(pipefd[1]);
+    mt_sec_live_cleanup(h);
+    return 0;
+}
+
+void wmwl_test_security_window_close(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return;
+    if (!g_sec_live.has_creator && !g_sec_live.has_sandbox && g_sec_live.ctx == NULL) return;
+    mt_sec_live_cleanup(h);
+}
+
+/* ========================================================================= */
 /* 6. global advertisement mask                                              */
 /* ========================================================================= */
 int32_t wmwl_test_more_protocol_globals(uint64_t handle) {

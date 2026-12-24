@@ -23,7 +23,7 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [x] input-method-v2 (activate/deactivate + state events, preedit/commit/delete applied on commit(serial), unavailable, popup object/text_input_rectangle, keyboard grab; input-method popup surfaces get the input_popup role, are sized from their buffer, mapped only while the input method is active, and composited in the popup layer at the focused text input surface origin + reported text_input_rectangle; deactivation/text-input focus loss hides them and WM reconfiguration repositions them)
 - [x] xdg-foreign (v1/v2)
 - [x] xdg-dialog-v1
-- [~] xdg-toplevel-icon-v1 (manager/icon objects, name + shm buffers, double-buffered on commit; stored for the WM via `WlHost.toplevel_icon_*` plus `WM_PROP_ID_ICON` notify; bar title cell / alt-tab / window-list rendering still not wired — those live in `ui/bar*.blood` and the WM window model, outside this branch's ownership, see notes)
+- [x] xdg-toplevel-icon-v1 (manager/icon objects, name + shm buffers, double-buffered on commit; stored for the WM via `WlHost.toplevel_icon_*` plus `WM_PROP_ID_ICON` notify; `WaylandBackend.read_props` carries the icon into `WindowProps`/`Client`, `wm` bar title cell paints it scaled to bar height before the title text, scales/resamples through `PaintList.Blit` on both X11 and Wayland backends, and falls back to title text when absent/invalid or cleared)
 - [~] xdg-toplevel-drag-v1
 - [x] xdg-output-unstable-v1
 
@@ -66,7 +66,7 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [x] wp_alpha_modifier_v1
 - [x] wp_fifo_v1, wp_commit_timing_v1
 - [x] wp_content_type_v1
-- [~] xdg_toplevel_icon (see xdg-toplevel-icon-v1 above; icon buffers/name and WM queries work, display wiring in bar/window list pending in ui/bar* and WM model)
+- [x] xdg_toplevel_icon (see xdg-toplevel-icon-v1 above; icon buffers/name and WM queries work and the applied icon is displayed in the bar title cell with title-text fallback)
 
 ## WM-facing / workspace
 - [x] ext_foreign_toplevel_list_v1
@@ -74,7 +74,7 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [~] ext_workspace_v1 (one group per output, workspaces = instantWM tags 1..20; commit/stop/create/activate/remove; activate switches the WM tag via NetCurrentDesktop; state/name sync hooks `WlHost.workspaces_sync`/`workspace_set_name` + policy exist, runtime call sites pending)
 - [ ] hyprland-style global shortcuts (use the freedesktop portal instead)
 - [ ] ext_focus_object / focus grab (if standardised)
-- [~] security-context-v1 (manager, create_listener validation + metadata single-shot/set/commit errors, listener event source accepts connections directly into the host wl_display and keeps listening after creator disconnect until close_fd hangs up; accepted clients recorded host-side and filtered from the security-context manager plus privileged/control globals including layer-shell, xdg-output, idle-notify and xdg-foreign exporter/importer; sandbox metadata exposed host-side via `WlHost`/C queries `wmwl_security_context_client_meta`/`wmwl_security_context_window_meta`; WM rule/manage consumption of that metadata still needs wiring in the WM/runtime files owned by other agents)
+- [x] security-context-v1 (manager, create_listener validation + metadata single-shot/set/commit errors, listener event source accepts connections directly into the host wl_display and keeps listening after creator disconnect until close_fd hangs up; accepted clients recorded host-side and filtered from the security-context manager plus privileged/control globals including layer-shell, xdg-output, idle-notify and xdg-foreign exporter/importer; sandbox metadata exposed host-side via `WlHost`/C queries `wmwl_security_context_client_meta`/`wmwl_security_context_window_meta`; `WaylandBackend.read_props` carries the presence bitmask + engine/app_id/instance_id into `WindowProps.sandbox`/`Client.sandbox` for Wayland windows, and `Rule.matches_meta` supports explicit `sandbox_engine`/`sandbox_app_id`/`sandbox_instance_id` matchers with unsandboxed clients unaffected; `class`/`instance` do not implicitly fall back to sandbox app_id)
 
 ## Rendering
 - [x] EGL/GLES2 composition, shm buffers
@@ -99,11 +99,15 @@ Note: DRM/KMS hardware paths remain TODO(hw) until tested on a machine with a GP
   the icon after the icon object is destroyed, resets on null/empty icons,
   and posts `immutable`/`no_buffer`/`invalid_buffer` protocol errors. Applied
   icons queue a property notify with `WM_PROP_ID_ICON` and are queried with
-  `WlHost.toplevel_icon_name/size/pixels`. Display wiring remains open:
-  `ui/bar.blood`/`bar_runtime.blood` title cell drawing and the WM window
-  model/alt-tab renderer (owned outside this branch) need to read the icon
-  query and draw it via the existing `wmwl_draw_image` path; the C host and
-  protocol side are complete.
+  `WlHost.toplevel_icon_name/size/pixels`. `WaylandBackend.read_props` reads
+  the applied icon into `WindowProps.icon` (adopted into `Client` and updated
+  or cleared by property notifications); `bar_runtime.blood` passes per-title
+  icons to `paint_snapshot_with_icons`, which scales/resamples a valid icon to
+  the bar height and emits a `PaintList.Blit` before the title text. Both
+  X11 (`wm_draw_image`) and Wayland (`wmwl_draw_image`) already blit
+  `PaintItem.Blit`; absent, cleared or malformed icons render the existing
+  title text unchanged. Headless native tests assert the real applied icon
+  pixels land in the bar title cell and disappear after clearing.
 - `ext_transient_seat_v1` creates a new wl_seat global per transient seat
   object with no capabilities; requests for pointer/keyboard/touch raise
   `missing_capability`. Destroying the transient seat destroys bound seat
@@ -193,9 +197,16 @@ Note: DRM/KMS hardware paths remain TODO(hw) until tested on a machine with a GP
   text-input, cursor-shape, xdg-decoration and activation remain available.)
   The listener survives creator disconnect and stops when close_fd hangs up.
   Tests verify filter lists, metadata query by client index and by sandboxed
-  window id, unsandboxed windows reporting 0, and metadata persistence. A
-  Blood policy hookup in `backend/wayland.blood` + WM rule/manage (owned by
-  other agents) is still needed to use the metadata in window props/rules.
+  window id, unsandboxed windows reporting 0, and metadata persistence.
+  WM-side policy wiring (`backend/wayland.blood` + `wm/manage.blood` +
+  `wm/rules.blood`) queries `wmwl_security_context_window_meta` in
+  `WaylandBackend.read_props`, stores the presence-tracked
+  `SandboxMeta` (`sandbox_engine`/`app_id`/`instance_id`) on
+  `WindowProps`/`Client`, refreshes it on property notifications, and
+  matches explicit `Rule.sandbox_engine`/`sandbox_app_id`/
+  `sandbox_instance_id` matchers (no implicit app_id→class fallback).
+  Unsandboxed clients report an empty `SandboxMeta` and keep identical rule
+  behaviour.
 - Touchpad hints (`wl_touchpad_hints` or similar) were re-checked against
   the installed wayland-protocols 1.45 and the upstream Hyprland/wlr-protocols
   protocol directories (2026): no such XML/spec exists, only compositor

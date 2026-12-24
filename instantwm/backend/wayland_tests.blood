@@ -12,6 +12,13 @@ namespace instantwm
 // drives a real client roundtrip against it. The nested one returns early
 // unless $WAYLAND_DISPLAY points at a reachable compositor.
 
+// Test-only live toplevel-icon window (wayland_protocol_tests.c).
+extern service WlIconTestHost {
+    fn open_icon_window(handle: u64) -> i32 = "wmwl_test_icon_window_open"
+    fn clear_icon_window(handle: u64) -> i32 = "wmwl_test_icon_window_clear"
+    fn close_icon_window(handle: u64) = "wmwl_test_icon_window_close"
+}
+
 // ---------------------------------------------------------------------------
 // Pure helpers
 // ---------------------------------------------------------------------------
@@ -301,6 +308,8 @@ test "wayland props conversion" {
     assert p.size_hints_valid
     assert p.size_hints.min_width == 100i32
     assert p.size_hints.max_height == 600i32
+    assert !SandboxMeta.is_present(p.sandbox)
+    assert p.icon.is_none()
     // Transient parent turns into a transient_for hint.
     raw.parent = 5u32
     let p2 = wmwl_props_to_window_props(raw)
@@ -310,6 +319,51 @@ test "wayland props conversion" {
     assert !empty.size_hints_valid
     assert empty.title == ""
     assert empty.transient_for == Option<u32>.None
+    assert !SandboxMeta.is_present(empty.sandbox)
+    assert empty.icon.is_none()
+}
+
+test "wayland sandbox metadata presence bitmask decodes" {
+    let full = sandbox_meta_from_bits(
+        7u32, "org.example.Sandbox", "app.test", "instance-1",
+    )
+    assert SandboxMeta.is_present(full.clone())
+    assert full.sandbox_engine == Option<str>.Some("org.example.Sandbox")
+    assert full.app_id == Option<str>.Some("app.test")
+    assert full.instance_id == Option<str>.Some("instance-1")
+    // Only reported fields are present; unset fields stay None even if the
+    // output strings are non-empty.
+    let partial = sandbox_meta_from_bits(2u32, "ignored", "app.id", "ignored")
+    assert partial.sandbox_engine.is_none()
+    assert partial.app_id == Option<str>.Some("app.id")
+    assert partial.instance_id.is_none()
+    // An explicitly-empty field is still present (protocol presence bit).
+    let empty_present = sandbox_meta_from_bits(1u32, "", "", "")
+    assert empty_present.sandbox_engine == Option<str>.Some("")
+    assert empty_present.app_id.is_none()
+    assert !SandboxMeta.is_present(SandboxMeta.none())
+    assert !SandboxMeta.is_present(sandbox_meta_from_bits(0u32, "a", "b", "c"))
+}
+
+test "wayland icon metadata validity" {
+    let rgba: Vec<u8> = []
+    for i in 0u64..4u64 {
+        rgba.push(i.to_u8())
+        rgba.push(1u8)
+        rgba.push(2u8)
+        rgba.push(255u8)
+    }
+    let icon = WindowIcon { name: "test.icon", width: 2i32, height: 2i32, scale: 1i32, rgba }
+    assert WindowIcon.is_valid(icon.clone())
+    assert !WindowIcon.is_valid(WindowIcon {
+        name: "bad-w", width: 3i32, height: 2i32, scale: 1i32, rgba: icon.rgba.clone(),
+    })
+    assert !WindowIcon.is_valid(WindowIcon {
+        name: "bad-scale", width: 2i32, height: 2i32, scale: 0i32, rgba: icon.rgba.clone(),
+    })
+    assert !WindowIcon.is_valid(WindowIcon {
+        name: "too-big", width: 513i32, height: 1i32, scale: 1i32, rgba: icon.rgba.clone(),
+    })
 }
 
 test "wayland cstr field decoding" {
@@ -1056,6 +1110,164 @@ test "wayland bar overlay composites into the frame" {
         assert px[below] < 60u8
         assert px[below + 1u64] < 60u8
         assert px[below + 2u64] > px[below]
+    }
+}
+
+test "wayland xdg-toplevel-icon paints the bar title cell and falls back" {
+    provide { WlHost, WlIconTestHost } {
+        let h = WlHost.open_headless(b"", 160i32, 40i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        provide { WaylandBackend(h), WaylandTextMetrics(h) } {
+            let win_i = WlIconTestHost.open_icon_window(h)
+            if win_i < 0i32 { return } // no socket in this environment
+            if win_i == 0i32 { assert false }
+            let win = win_i.to_u32()
+            defer { WlIconTestHost.close_icon_window(h) }
+
+            let props = Backend.read_props(win)
+            assert props.title == "icon-title"
+            assert props.class_name == "test.icon"
+            assert !SandboxMeta.is_present(props.sandbox)
+            match props.icon.clone() {
+                .Some(icon) => {
+                    assert icon.name == "test.live.icon"
+                    assert icon.width == 8i32 && icon.height == 8i32
+                    assert icon.scale == 1i32
+                    assert icon.rgba.len() == 8u64 * 8u64 * 4u64
+                    assert icon.rgba[0] == 0xE0u8 && icon.rgba[1] == 0x20u8
+                    assert icon.rgba[2] == 0x30u8 && icon.rgba[3] == 0xFFu8
+                }
+                .None => assert false,
+            }
+
+            // The applied icon change also reaches the event stream as a
+            // WM_PROP_ID_ICON property notification.
+            let icon_events: u64 = 0
+            let guard: u64 = 0
+            loop {
+                match Backend.next_event() {
+                    .Some(ev) => {
+                        match ev {
+                            .Property { win: w, atom } => {
+                                if w == win && atom == wmwl_prop_atom(WM_PROP_ID_ICON) {
+                                    icon_events += 1u64
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    .None => break,
+                }
+                guard += 1u64
+                if guard > 64u64 { break }
+            }
+            assert icon_events >= 1u64
+
+            let state = fixture_bar_state(1u32, Rect { x: 0i32, y: 0i32, w: 160i32, h: 40i32 })
+            let _ = manage_client(mut state, props.clone(), 0u64)
+            let mon = match state.model.monitors.get_cloned(0u64) {
+                .Some(m) => m,
+                .None => return,
+            }
+            let bar_rect = bar_top_rect(mon.clone())
+            let list = bar_paint_list_for_monitor(state.clone(), mon, bar_rect)
+            let blit_x: i32 = -1
+            let blit_y: i32 = -1
+            let blit_w: i32 = 0
+            let blit_h: i32 = 0
+            let blits: u64 = 0
+            for item in list.items.view_of() {
+                match item.clone() {
+                    .Blit { x, y, w, h, rgba } => {
+                        assert rgba.len() == w.to_u64() * h.to_u64() * 4u64
+                        blit_x = x
+                        blit_y = y
+                        blit_w = w
+                        blit_h = h
+                        blits += 1u64
+                    }
+                    _ => {}
+                }
+            }
+            assert blits == 1u64
+            // Scaled to the 30 px bar height, preserving the square icon.
+            assert blit_w == 30i32 && blit_h == 30i32
+            assert blit_x >= 0i32 && blit_y == 0i32
+
+            let bar = Backend.create_bar(1u64, bar_rect)
+            assert bar != 0u32
+            Backend.paint_bar(bar, list)
+            let px: [u8; 25600] = [0u8; 25600]
+            if WlHost.test_capture(h, mut px) != 1i32 { return } // no GL driver: skip
+            let icon_pixels_before: u64 = 0
+            let row: i32 = 0
+            while row < 30i32 {
+                let col: i32 = 0
+                while col < 160i32 {
+                    let at = (row.to_u64() * 160u64 + col.to_u64()) * 4u64
+                    if px[at] == 0xE0u8 && px[at + 1u64] == 0x20u8
+                        && px[at + 2u64] == 0x30u8 {
+                        icon_pixels_before += 1u64
+                    }
+                    col += 1i32
+                }
+                row += 1i32
+            }
+            assert icon_pixels_before >= 100u64
+            let center = ((blit_y + blit_h / 2i32).to_u64() * 160u64
+                + (blit_x + blit_w / 2i32).to_u64()) * 4u64
+            assert px[center] == 0xE0u8 && px[center + 1u64] == 0x20u8
+                && px[center + 2u64] == 0x30u8
+
+            // Clearing the icon (nullable set_icon + commit) refreshes to no
+            // icon and repaints the title text without the icon blit.
+            assert WlIconTestHost.clear_icon_window(h) == 1i32
+            let after = Backend.read_props(win)
+            assert after.icon.is_none()
+            let _ = refresh_properties(mut state, after)
+            let mon2 = match state.model.monitors.get_cloned(0u64) {
+                .Some(m) => m,
+                .None => return,
+            }
+            let list2 = bar_paint_list_for_monitor(state.clone(), mon2, bar_top_rect(
+                match state.model.monitors.get_cloned(0u64) {
+                    .Some(m) => m,
+                    .None => return,
+                },
+            ))
+            let blits2: u64 = 0
+            let has_title_text = false
+            for item in list2.items.view_of() {
+                match item.clone() {
+                    .Blit { .. } => blits2 += 1u64,
+                    .Text { text, .. } => {
+                        if text == "icon-title" { has_title_text = true }
+                    }
+                    _ => {}
+                }
+            }
+            assert blits2 == 0u64
+            assert has_title_text
+            Backend.paint_bar(bar, list2)
+            let px2: [u8; 25600] = [0u8; 25600]
+            if WlHost.test_capture(h, mut px2) != 1i32 { return }
+            let icon_pixels_after: u64 = 0
+            let row2: i32 = 0
+            while row2 < 30i32 {
+                let col2: i32 = 0
+                while col2 < 160i32 {
+                    let at = (row2.to_u64() * 160u64 + col2.to_u64()) * 4u64
+                    if px2[at] == 0xE0u8 && px2[at + 1u64] == 0x20u8
+                        && px2[at + 2u64] == 0x30u8 {
+                        icon_pixels_after += 1u64
+                    }
+                    col2 += 1i32
+                }
+                row2 += 1i32
+            }
+            assert icon_pixels_after == 0u64
+        }
     }
 }
 

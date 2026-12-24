@@ -529,6 +529,88 @@ pub fn wmwl_props_to_window_props(raw: WmwlProps) -> WindowProps {
 }
 
 // ---------------------------------------------------------------------------
+// Security-context metadata and xdg-toplevel-icon queries
+// ---------------------------------------------------------------------------
+
+/// Maximum icon dimension accepted by `wayland_toplevel_icon.c`.
+pub const WL_ICON_MAX_DIM: i32 = 512
+
+/// Decode the security-context presence bitmask into the model metadata.
+/// Bits: 1 = sandbox_engine, 2 = app_id, 4 = instance_id.
+pub fn sandbox_meta_from_bits(
+    bits: u32, sandbox_engine: str, app_id: str, instance_id: str,
+) -> SandboxMeta {
+    SandboxMeta {
+        sandbox_engine: if bits & 1u32 != 0u32 {
+            Option<str>.Some(sandbox_engine.clone())
+        } else {
+            Option<str>.None
+        },
+        app_id: if bits & 2u32 != 0u32 {
+            Option<str>.Some(app_id.clone())
+        } else {
+            Option<str>.None
+        },
+        instance_id: if bits & 4u32 != 0u32 {
+            Option<str>.Some(instance_id.clone())
+        } else {
+            Option<str>.None
+        },
+    }
+}
+
+/// Host sandbox metadata for `win` (Wayland surfaces accepted through a
+/// security-context listener). Unsandboxed or unknown windows yield an empty
+/// SandboxMeta.
+pub fn read_window_sandbox_meta(handle: u64, win: u32) -> SandboxMeta needs { WlHost } {
+    if win == 0u32 { return SandboxMeta.none() }
+    let engine: [u8; 256] = [0u8; 256]
+    let app: [u8; 256] = [0u8; 256]
+    let instance: [u8; 256] = [0u8; 256]
+    let bits = WlHost.security_context_window_meta(
+        handle, win, mut engine, mut app, mut instance,
+    )
+    if bits == 0u32 { return SandboxMeta.none() }
+    sandbox_meta_from_bits(bits, cstr_at(engine), cstr_at(app), cstr_at(instance))
+}
+
+/// Query the applied xdg-toplevel-icon image/pixels for `win`. Returns None
+/// when the window has no icon buffer or the query is invalid; the bar then
+/// falls back to the window title text.
+pub fn read_window_icon(handle: u64, win: u32) -> Option<WindowIcon> needs { WlHost } {
+    if win == 0u32 { return Option<WindowIcon>.None }
+    let size: [i32; 3] = [0i32; 3]
+    if WlHost.toplevel_icon_size(handle, win, mut size) != 1i32 {
+        return Option<WindowIcon>.None
+    }
+    let width = size[0]
+    let height = size[1]
+    let scale = size[2]
+    if width <= 0i32 || height <= 0i32 || scale <= 0i32
+        || width > WL_ICON_MAX_DIM || height > WL_ICON_MAX_DIM {
+        return Option<WindowIcon>.None
+    }
+    let length = width.to_u64() * height.to_u64() * 4u64
+    let pixels: Vec<u8> = []
+    std.Vec.resize_u8(mut pixels, length, 0u8)
+    let view = std.Vec.view_of_mut(mut pixels)
+    if WlHost.toplevel_icon_pixels(handle, win, mut view) != length.to_i32() {
+        return Option<WindowIcon>.None
+    }
+    let name_bytes: [u8; 128] = [0u8; 128]
+    let name = if WlHost.toplevel_icon_name(handle, win, mut name_bytes) >= 0i32 {
+        cstr_at(name_bytes)
+    } else {
+        ""
+    }
+    let icon = WindowIcon {
+        name: name, width: width, height: height, scale: scale, rgba: pixels,
+    }
+    if !WindowIcon.is_valid(icon) { return Option<WindowIcon>.None }
+    Option<WindowIcon>.Some(icon)
+}
+
+// ---------------------------------------------------------------------------
 // xdg_positioner constraint solving (pure)
 // ---------------------------------------------------------------------------
 //
@@ -1992,6 +2074,11 @@ pub extern service WlHost {
     /// Number of clients accepted through security-context listeners.
     fn security_context_accepted(handle: u64) -> u32 = "wmwl_security_context_accepted"
     fn security_context_clients(handle: u64) -> u32 = "wmwl_security_context_clients"
+    /// Sandbox metadata for a window (wayland_security_context.c): presence
+    /// bitmask 1=sandbox_engine, 2=app_id, 4=instance_id plus NUL-terminated
+    /// strings; 0 when unsandboxed or unknown.
+    fn security_context_window_meta(handle: u64, win: u32, mut sandbox_engine: [u8],
+                                    mut app_id: [u8], mut instance_id: [u8]) -> u32 = "wmwl_security_context_window_meta"
     /// linux-dmabuf feedback wire encoding (table entry / dev_t array bytes).
     fn test_dmabuf_encode_entry(format: u32, modifier: u64, mut out: [u8]) -> i32 = "wmwl_test_dmabuf_encode_entry"
     fn test_dmabuf_encode_device(device: u64, mut out: [u8]) -> i32 = "wmwl_test_dmabuf_encode_device"

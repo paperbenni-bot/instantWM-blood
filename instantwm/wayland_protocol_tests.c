@@ -659,6 +659,155 @@ out:
 }
 
 /* ------------------------------------------------------------------------- */
+/* Live toplevel-icon window for bar/title display tests                     */
+/* ------------------------------------------------------------------------- */
+
+typedef struct TiconLive {
+    PTClient *client;
+    struct wl_compositor *comp;
+    struct wl_shm *shm;
+    struct xdg_wm_base *xdg;
+    struct xdg_toplevel_icon_manager_v1 *mgr;
+    struct wl_surface *surf;
+    struct xdg_surface *xs;
+    struct xdg_toplevel *tl;
+    Txdg xdg_state;
+    uint32_t win;
+} TiconLive;
+
+static TiconLive g_icon_live;
+
+static void ticon_live_close(WmwlHost *h) {
+    if (g_icon_live.tl != NULL) xdg_toplevel_destroy(g_icon_live.tl);
+    if (g_icon_live.xs != NULL) xdg_surface_destroy(g_icon_live.xs);
+    if (g_icon_live.surf != NULL) wl_surface_destroy(g_icon_live.surf);
+    if (g_icon_live.mgr != NULL) xdg_toplevel_icon_manager_v1_destroy(g_icon_live.mgr);
+    if (g_icon_live.xdg != NULL) xdg_wm_base_destroy(g_icon_live.xdg);
+    if (g_icon_live.shm != NULL) wl_shm_destroy(g_icon_live.shm);
+    if (g_icon_live.comp != NULL) wl_compositor_destroy(g_icon_live.comp);
+    if (g_icon_live.client != NULL) pt_close(g_icon_live.client);
+    memset(&g_icon_live, 0, sizeof g_icon_live);
+    if (h != NULL && h->loop != NULL && h->display != NULL) {
+        for (int i = 0; i < 4; i++) {
+            wl_event_loop_dispatch(h->loop, 0);
+            wl_display_flush_clients(h->display);
+        }
+    }
+}
+
+int32_t wmwl_test_icon_window_open(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    if (g_icon_live.client != NULL) ticon_live_close(h);
+    PTClient *c = pt_open(h);
+    if (c == NULL) return 0;
+    g_icon_live.client = c;
+    uint32_t comp_name = pt_global_name(c, "wl_compositor");
+    uint32_t shm_name = pt_global_name(c, "wl_shm");
+    uint32_t xdg_name = pt_global_name(c, "xdg_wm_base");
+    uint32_t icon_name = pt_global_name(c, "xdg_toplevel_icon_manager_v1");
+    if (comp_name == 0 || shm_name == 0 || xdg_name == 0 || icon_name == 0) goto fail;
+    g_icon_live.comp = wl_registry_bind(c->registry, comp_name, &wl_compositor_interface, 4);
+    g_icon_live.shm = wl_registry_bind(c->registry, shm_name, &wl_shm_interface, 1);
+    g_icon_live.xdg = wl_registry_bind(c->registry, xdg_name, &xdg_wm_base_interface, 2);
+    g_icon_live.mgr = wl_registry_bind(c->registry, icon_name,
+                                       &xdg_toplevel_icon_manager_v1_interface, 1);
+    if (g_icon_live.comp == NULL || g_icon_live.shm == NULL || g_icon_live.xdg == NULL
+        || g_icon_live.mgr == NULL) goto fail;
+
+    g_icon_live.surf = wl_compositor_create_surface(g_icon_live.comp);
+    g_icon_live.xs = xdg_wm_base_get_xdg_surface(g_icon_live.xdg, g_icon_live.surf);
+    if (g_icon_live.surf == NULL || g_icon_live.xs == NULL) goto fail;
+    memset(&g_icon_live.xdg_state, 0, sizeof g_icon_live.xdg_state);
+    xdg_surface_add_listener(g_icon_live.xs, &tx_surface_listener, &g_icon_live.xdg_state);
+    g_icon_live.tl = xdg_surface_get_toplevel(g_icon_live.xs);
+    if (g_icon_live.tl == NULL) goto fail;
+    xdg_toplevel_add_listener(g_icon_live.tl, &tx_toplevel_listener, &g_icon_live.xdg_state);
+    xdg_toplevel_set_title(g_icon_live.tl, "icon-title");
+    xdg_toplevel_set_app_id(g_icon_live.tl, "test.icon");
+    wl_surface_commit(g_icon_live.surf);
+    if (!pt_pump(c, 8)) goto fail;
+    {
+        WmwlEvent ev;
+        for (int i = 0; i < 128; i++) {
+            if (!pop_event(h, &ev)) break;
+            if (ev.kind == WM_EVENT_MAP_REQUEST) { g_icon_live.win = ev.win; break; }
+        }
+    }
+    if (g_icon_live.win == 0u) goto fail;
+
+    /* Solid 8x8 ARGB8888 icon, shm bytes B,G,R,A -> RGBA (0xE0,0x20,0x30,0xFF). */
+    {
+        int32_t dim = 8;
+        size_t stride = (size_t)dim * 4u;
+        size_t size = stride * (size_t)dim;
+        int fd = memfd_create("instantwm-icon-live", MFD_CLOEXEC);
+        if (fd < 0) goto fail;
+        if (ftruncate(fd, (off_t)size) != 0) { close(fd); goto fail; }
+        uint8_t *pixels = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (pixels == MAP_FAILED) { close(fd); goto fail; }
+        for (int32_t y = 0; y < dim; y++) {
+            for (int32_t x = 0; x < dim; x++) {
+                uint8_t *p = pixels + (size_t)y * stride + (size_t)x * 4u;
+                p[0] = 0x30u; p[1] = 0x20u; p[2] = 0xE0u; p[3] = 0xFFu;
+            }
+        }
+        struct wl_shm_pool *pool = wl_shm_create_pool(g_icon_live.shm, fd, (int32_t)size);
+        struct wl_buffer *buf = pool != NULL
+            ? wl_shm_pool_create_buffer(pool, 0, dim, dim, (int32_t)stride,
+                                        WL_SHM_FORMAT_ARGB8888)
+            : NULL;
+        if (pool != NULL) wl_shm_pool_destroy(pool);
+        close(fd);
+        if (buf == NULL) { munmap(pixels, size); goto fail; }
+        struct xdg_toplevel_icon_v1 *icon =
+            xdg_toplevel_icon_manager_v1_create_icon(g_icon_live.mgr);
+        if (icon == NULL) {
+            wl_buffer_destroy(buf);
+            munmap(pixels, size);
+            goto fail;
+        }
+        xdg_toplevel_icon_v1_set_name(icon, "test.live.icon");
+        xdg_toplevel_icon_v1_add_buffer(icon, buf, 1);
+        xdg_toplevel_icon_manager_v1_set_icon(g_icon_live.mgr, g_icon_live.tl, icon);
+        wl_surface_commit(g_icon_live.surf);
+        if (!pt_pump(c, 8)) {
+            xdg_toplevel_icon_v1_destroy(icon);
+            wl_buffer_destroy(buf);
+            munmap(pixels, size);
+            goto fail;
+        }
+        /* Applied icon survives icon-object/buffer destruction. */
+        xdg_toplevel_icon_v1_destroy(icon);
+        if (!pt_pump(c, 4)) { wl_buffer_destroy(buf); munmap(pixels, size); goto fail; }
+        wl_buffer_destroy(buf);
+        munmap(pixels, size);
+        if (!pt_pump(c, 4)) goto fail;
+    }
+    return (int32_t)g_icon_live.win;
+
+fail:
+    ticon_live_close(h);
+    return 0;
+}
+
+int32_t wmwl_test_icon_window_clear(uint64_t handle) {
+    (void)handle;
+    if (g_icon_live.client == NULL || g_icon_live.mgr == NULL || g_icon_live.tl == NULL
+        || g_icon_live.surf == NULL) return 0;
+    xdg_toplevel_icon_manager_v1_set_icon(g_icon_live.mgr, g_icon_live.tl, NULL);
+    wl_surface_commit(g_icon_live.surf);
+    if (!pt_pump(g_icon_live.client, 8)) return 0;
+    return 1;
+}
+
+void wmwl_test_icon_window_close(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (g_icon_live.client == NULL) return;
+    ticon_live_close(h);
+}
+
+/* ------------------------------------------------------------------------- */
 /* ext-transient-seat-v1                                                      */
 /* ------------------------------------------------------------------------- */
 

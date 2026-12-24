@@ -116,6 +116,46 @@ fn bar_paint_shutdown(
 /// tags, layout symbol, shutdown, status (right-aligned), titles. The tray
 /// strip reserves width but is drawn by its host, so only geometry remains.
 pub fn paint_snapshot(snap: MonitorBarSnapshot, widths: Widths) -> PaintList {
+    let no_icons: Vec<Option<WindowIcon>> = []
+    paint_snapshot_with_icons(snap, widths, no_icons)
+}
+
+/// Horizontal gap between a title icon and the title text.
+pub const BAR_TITLE_ICON_GAP: i32 = 4
+
+struct BarTitleIconFit {
+    pub width: i32,
+    pub height: i32,
+    pub rgba: Vec<u8>,
+}
+
+/// Fit a valid title icon to the bar height (preserving aspect ratio) and
+/// resample it to the blit size. None for missing/invalid/oversized icons so
+/// the title cell falls back to text.
+fn bar_title_icon_fit(icon: WindowIcon, bar_height: i32, cell_width: i32) -> Option<BarTitleIconFit> {
+    if !WindowIcon.is_valid(icon) { return Option<BarTitleIconFit>.None }
+    if bar_height <= 0i32 || cell_width <= 0i32 { return Option<BarTitleIconFit>.None }
+    let icon_height = bar_height
+    let icon_width = (icon.width.to_i64() * icon_height.to_i64() / icon.height.to_i64()).to_i32()
+    if icon_width <= 0i32 || icon_width > cell_width {
+        return Option<BarTitleIconFit>.None
+    }
+    // Backends blit w x h with a w * 4 source stride, so resample first.
+    let scaled = rgba_scale_nearest(
+        icon.rgba.clone(), icon.width, icon.height, icon_width, icon_height,
+    )
+    if scaled.is_empty() { return Option<BarTitleIconFit>.None }
+    Option<BarTitleIconFit>.Some(BarTitleIconFit {
+        width: icon_width, height: icon_height, rgba: scaled,
+    })
+}
+
+/// `paint_snapshot` with optional per-title icons (same order as
+/// `snap.titles`). A valid icon is painted in the title cell before the title
+/// text; absent/invalid icons leave the cell identical to `paint_snapshot`.
+pub fn paint_snapshot_with_icons(
+    snap: MonitorBarSnapshot, widths: Widths, title_icons: Vec<Option<WindowIcon>>,
+) -> PaintList {
     let bar_height = snap.rect.h
     let systray_width = if snap.external_right_width > 0 { snap.external_right_width } else { 0 }
     let out = PaintList.new(snap.rect.w, snap.rect.h)
@@ -201,15 +241,49 @@ pub fn paint_snapshot(snap: MonitorBarSnapshot, widths: Widths) -> PaintList {
         for cell in snap.titles.view_of() {
             let this_width = cell_widths.get(index) ?? 0
             let text_w = widths.width(cell.title)
-            let lpad = if text_w < this_width - BAR_ROOMY_TEXT_MARGIN {
-                ((this_width - text_w).to_f32() * 0.5).to_i32()
+            let cell_icon = match title_icons.get_cloned(index) {
+                .Some(icon) => icon,
+                .None => Option<WindowIcon>.None,
+            }
+            let icon_fit = match cell_icon {
+                .Some(icon) => bar_title_icon_fit(icon, bar_height, this_width),
+                .None => Option<BarTitleIconFit>.None,
+            }
+            let icon_w = match icon_fit {
+                .Some(fit) => fit.width,
+                .None => 0i32,
+            }
+            let icon_gap = if icon_w > 0i32 { BAR_TITLE_ICON_GAP } else { 0i32 }
+            let content_w = icon_w + icon_gap + text_w
+            let lpad = if content_w < this_width - BAR_ROOMY_TEXT_MARGIN {
+                ((this_width - content_w).to_f32() * 0.5).to_i32()
             } else {
                 snap.horizontal_padding / 2
                     + if this_width >= BAR_TITLE_CLOSE_THRESHOLD { BAR_CLOSE_BUTTON_TEXT_OFFSET } else { 0 }
             }
-            bar_paint_text_cell(
-                mut out, Rect { x: title_x, y: 0, w: this_width, h: bar_height }, lpad,
-                cell.title, cell.scheme, BAR_TAG_DETAIL_HEIGHT, false, .Text,
+            let bounds = Rect { x: title_x, y: 0, w: this_width, h: bar_height }
+            let (fill, text_color) = bar_text_colors(cell.scheme, false)
+            out.rect(bounds.x, bounds.y, bounds.w, bounds.h, PaintColor.of(fill))
+            if BAR_TAG_DETAIL_HEIGHT > 0i32 {
+                let detail_h = bar_min_i32(BAR_TAG_DETAIL_HEIGHT, bounds.h)
+                out.rect(
+                    bounds.x, bounds.y + bounds.h - detail_h, bounds.w, detail_h,
+                    PaintColor.of(cell.scheme.detail),
+                )
+            }
+            match icon_fit {
+                .Some(fit) => {
+                    let icon_x = bounds.x + lpad
+                    let icon_y = bounds.y + (bounds.h - fit.height) / 2i32
+                    out.blit(icon_x, icon_y, fit.width, fit.height, move fit.rgba)
+                }
+                .None => {}
+            }
+            let text_x = bounds.x + lpad + icon_w + icon_gap
+            let clip = bounds.w - lpad - icon_w - icon_gap
+            out.text(
+                text_x, bounds.y, bounds.h, cell.title.clone(), PaintColor.of(text_color),
+                Option<PaintColor>.None, .Text, if clip > 0i32 { clip } else { 0i32 },
             )
             match cell.close_scheme {
                 .Some(close_scheme) => if this_width >= BAR_TITLE_CLOSE_THRESHOLD {

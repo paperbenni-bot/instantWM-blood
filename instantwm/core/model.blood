@@ -240,6 +240,52 @@ pub struct ScratchpadData {
 }
 
 // ---------------------------------------------------------------------------
+// Window metadata carried from backend props into the model
+// ---------------------------------------------------------------------------
+
+/// Sandbox metadata from `wp_security_context_v1`. Each field is `Some`
+/// exactly when the security context set it (the protocol allows explicitly
+/// empty strings, so presence is not the same as non-empty text).
+pub struct SandboxMeta {
+    pub sandbox_engine: Option<str>,
+    pub app_id: Option<str>,
+    pub instance_id: Option<str>,
+}
+
+pub fn SandboxMeta.none() -> SandboxMeta {
+    SandboxMeta {
+        sandbox_engine: Option<str>.None,
+        app_id: Option<str>.None,
+        instance_id: Option<str>.None,
+    }
+}
+
+pub fn SandboxMeta.is_present(m: SandboxMeta) -> bool {
+    m.sandbox_engine.is_some() || m.app_id.is_some() || m.instance_id.is_some()
+}
+
+/// Applied `xdg-toplevel-icon-v1` image: name (may be empty for
+/// buffer-only icons) and straight RGBA8 pixels. `scale` is the buffer scale
+/// advertised by the client.
+pub struct WindowIcon {
+    pub name: str,
+    pub width: i32,
+    pub height: i32,
+    pub scale: i32,
+    pub rgba: Vec<u8>,
+}
+
+pub fn WindowIcon.is_valid(icon: WindowIcon) -> bool {
+    if icon.width <= 0i32 || icon.height <= 0i32 || icon.scale <= 0i32 { return false }
+    let w = icon.width.to_u64()
+    let h = icon.height.to_u64()
+    // The host caps icon buffers at 512x512; keep malformed synthetic icons
+    // from requesting huge allocations or overflowing the byte count.
+    if w == 0u64 || h == 0u64 || w > 512u64 || h > 512u64 { return false }
+    icon.rgba.len() == w * h * 4u64
+}
+
+// ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
 
@@ -248,6 +294,18 @@ pub struct Client {
     pub title: str,
     pub class_name: str,
     pub instance: str,
+    /// Applied window icon (Wayland xdg-toplevel-icon). Kept as flat fields
+    /// on Client (with `Client.icon()`/`Client.set_icon()`) so backend-neutral
+    /// client copies stay cheap and simple; `has_icon` distinguishes an
+    /// absent icon from an empty image.
+    pub has_icon: bool,
+    pub icon_name: str,
+    pub icon_width: i32,
+    pub icon_height: i32,
+    pub icon_scale: i32,
+    pub icon_rgba: buf<u8>,
+    /// Sandbox metadata for clients accepted via security-context.
+    pub sandbox: SandboxMeta,
     /// Current outer window rect (content + borders) and the previous
     /// distinct rect (kept for geometry-change transitions).
     pub geo: Rect,
@@ -281,6 +339,9 @@ pub struct Client {
 pub fn Client.new(win: u32) -> Client {
     Client {
         win, title: "", class_name: "", instance: "",
+        has_icon: false, icon_name: "", icon_width: 0i32, icon_height: 0i32,
+        icon_scale: 1i32, icon_rgba: std.buf.new<u8>(),
+        sandbox: SandboxMeta.none(),
         geo: Rect { x: 0, y: 0, w: 1, h: 1 },
         old_geo: Rect { x: 0, y: 0, w: 1, h: 1 },
         saved_float: .None,
@@ -306,6 +367,45 @@ pub fn Client.new(win: u32) -> Client {
 }
 
 pub fn Client.is_scratchpad(c: Client) -> bool { c.scratchpad.is_some() }
+
+/// Applied window icon as a standalone value, or None when the window has no
+/// icon. Only valid images round-trip; malformed data falls back to the title.
+pub fn Client.icon(c: Client) -> Option<WindowIcon> {
+    if !c.has_icon { return Option<WindowIcon>.None }
+    let pixels = std.slice.to_vec(std.buf.view_of(c.icon_rgba))
+    let icon = WindowIcon {
+        name: c.icon_name.clone(),
+        width: c.icon_width,
+        height: c.icon_height,
+        scale: c.icon_scale,
+        rgba: pixels,
+    }
+    if !WindowIcon.is_valid(icon) { return Option<WindowIcon>.None }
+    Option<WindowIcon>.Some(icon)
+}
+
+/// Replace (or clear) a client's applied window icon.
+pub fn Client.set_icon(mut c: Client, icon: Option<WindowIcon>) {
+    match icon {
+        .Some(value) => {
+            let pixels = value.rgba.clone()
+            c.has_icon = true
+            c.icon_name = value.name.clone()
+            c.icon_width = value.width
+            c.icon_height = value.height
+            c.icon_scale = value.scale
+            c.icon_rgba = std.Vec.into_buf(move pixels)
+        }
+        .None => {
+            c.has_icon = false
+            c.icon_name = ""
+            c.icon_width = 0i32
+            c.icon_height = 0i32
+            c.icon_scale = 1i32
+            c.icon_rgba = std.buf.new<u8>()
+        }
+    }
+}
 
 pub fn Client.scratchpad_name(c: Client) -> Option<str> {
     match c.scratchpad {

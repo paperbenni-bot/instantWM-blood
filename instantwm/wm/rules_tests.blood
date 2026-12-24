@@ -145,3 +145,100 @@ test "pending tmp take consumes the first match and drops expired" {
     assert found2.is_none()
     assert rest2.is_empty()
 }
+
+// ---------------------------------------------------------------------------
+// Security-context metadata rules
+// ---------------------------------------------------------------------------
+
+fn rt_sandbox() -> SandboxMeta {
+    SandboxMeta {
+        sandbox_engine: Option<str>.Some("org.example.Sandbox"),
+        app_id: Option<str>.Some("app.test"),
+        instance_id: Option<str>.Some("instance-1"),
+    }
+}
+
+fn rt_icon() -> WindowIcon {
+    let rgba: Vec<u8> = []
+    for i in 0u64..4u64 {
+        rgba.push(0xE0u8)
+        rgba.push(0x20u8)
+        rgba.push(0x30u8)
+        rgba.push(0xFFu8)
+    }
+    WindowIcon { name: "test.icon", width: 2i32, height: 2i32, scale: 1i32, rgba }
+}
+
+test "rule sandbox matchers require the reported metadata fields" {
+    let r = Rule.new()
+    r.sandbox_engine = Option<str>.Some("example.Sandbox")
+    assert r.matches_meta("any", "", "", rt_sandbox())
+    assert !r.matches_meta("any", "", "", SandboxMeta.none())
+    r.sandbox_app_id = Option<str>.Some("app.test")
+    r.sandbox_instance_id = Option<str>.Some("instance-1")
+    assert r.matches_meta("any", "", "", rt_sandbox())
+    r.sandbox_instance_id = Option<str>.Some("instance-2")
+    assert !r.matches_meta("any", "", "", rt_sandbox())
+    // Empty matcher strings behave like absent matchers, matching the other
+    // rule fields; a missing sandbox field never matches a non-empty pattern.
+    r.sandbox_instance_id = Option<str>.Some("")
+    assert r.matches_meta("any", "", "", rt_sandbox())
+    let partial = SandboxMeta {
+        sandbox_engine: Option<str>.Some("org.example.Sandbox"),
+        app_id: Option<str>.None,
+        instance_id: Option<str>.None,
+    }
+    r.sandbox_app_id = Option<str>.Some("app.test")
+    assert !r.matches_meta("any", "", "", partial)
+}
+
+test "rules without sandbox fields behave unchanged for all windows" {
+    let r = rt_rule_for("TestApp", .Any)
+    assert r.matches_meta("TestApp", "", "title", SandboxMeta.none())
+    assert r.matches_meta("TestApp", "", "title", rt_sandbox())
+    assert !r.matches_meta("Other", "", "title", rt_sandbox())
+    // A metadata rule does not fall back to matching the window app_id/class.
+    let meta_rule = Rule.new()
+    meta_rule.sandbox_app_id = Option<str>.Some("TestApp")
+    assert !meta_rule.matches_meta("TestApp", "TestApp", "", SandboxMeta.none())
+}
+
+test "manage adopts sandbox metadata and icon and applies metadata rules" {
+    let s = rt_state()
+    let r = Rule.new()
+    r.sandbox_engine = Option<str>.Some("org.example.Sandbox")
+    r.float = Option<RuleFloat>.Some(.Float)
+    s.config.rules = [r]
+    let p = rt_props(14, "PlainClass")
+    p.sandbox = rt_sandbox()
+    p.icon = Option<WindowIcon>.Some(rt_icon())
+    let _ = manage_client(mut s, p, 0)
+    let c = CoreState.client(s, 14) ?? return
+    assert c.sandbox.sandbox_engine == Option<str>.Some("org.example.Sandbox")
+    assert c.sandbox.app_id == Option<str>.Some("app.test")
+    assert c.sandbox.instance_id == Option<str>.Some("instance-1")
+    assert c.mode.placement == .Floating
+    match Client.icon(c) {
+        .Some(icon) => {
+            assert icon.name == "test.icon"
+            assert icon.width == 2i32 && icon.height == 2i32
+            assert icon.rgba.len() == 16u64
+            assert icon.rgba[0] == 0xE0u8
+        }
+        .None => assert false,
+    }
+
+    // The same rule does not affect an unsandboxed window with identical
+    // class/title, and its metadata/icon stay empty.
+    let s2 = rt_state()
+    let r2 = Rule.new()
+    r2.sandbox_engine = Option<str>.Some("org.example.Sandbox")
+    r2.float = Option<RuleFloat>.Some(.Float)
+    s2.config.rules = [r2]
+    let p2 = rt_props(15, "PlainClass")
+    let _ = manage_client(mut s2, p2, 0)
+    let c2 = CoreState.client(s2, 15) ?? return
+    assert !SandboxMeta.is_present(c2.sandbox)
+    assert c2.mode.placement == .Tiling
+    assert Client.icon(c2).is_none()
+}

@@ -93,6 +93,12 @@ pub struct Rule {
     pub class_name: Option<str>,
     pub instance: Option<str>,
     pub title: Option<str>,
+    /// Explicit sandbox metadata matchers (`wp_security_context_v1`). They
+    /// are ANDed with the regular fields and only match clients whose
+    /// security context reported the field.
+    pub sandbox_engine: Option<str>,
+    pub sandbox_app_id: Option<str>,
+    pub sandbox_instance_id: Option<str>,
     pub tags: u32,
     pub float: Option<RuleFloat>,
     pub monitor: MonitorSelector,
@@ -104,6 +110,7 @@ pub struct Rule {
 pub fn Rule.new() -> Rule {
     Rule {
         class_name: .None, instance: .None, title: .None,
+        sandbox_engine: .None, sandbox_app_id: .None, sandbox_instance_id: .None,
         tags: 0, float: .None, monitor: .Any, geometry: .None,
         borderless: false, scratchpad: .None,
     }
@@ -118,11 +125,41 @@ fn pattern_matches(pat: Option<str>, value: str) -> bool {
     }
 }
 
+/// A sandbox matcher only matches when the backend reported that field; an
+/// absent matcher (or empty string, like the other rule fields) is a no-op.
+fn sandbox_field_matches(pat: Option<str>, value: Option<str>) -> bool {
+    match pat {
+        .None => true,
+        .Some(p) => {
+            if p.is_empty() {
+                true
+            } else {
+                match value {
+                    .Some(v) => v.contains(p),
+                    .None => false,
+                }
+            }
+        }
+    }
+}
+
 /// AND over present fields; byte-substring, case-sensitive (as in Rust).
 pub fn Rule.matches(r: Rule, class_name: str, instance: str, title: str) -> bool {
     pattern_matches(r.class_name.clone(), class_name)
         && pattern_matches(r.instance.clone(), instance)
         && pattern_matches(r.title.clone(), title)
+}
+
+/// `matches` plus explicit sandbox-metadata matchers. A rule without sandbox
+/// fields behaves exactly like `Rule.matches`; unsandboxed windows never match
+/// a rule that requires a sandbox field.
+pub fn Rule.matches_meta(
+    r: Rule, class_name: str, instance: str, title: str, sandbox: SandboxMeta,
+) -> bool {
+    Rule.matches(r.clone(), class_name, instance, title)
+        && sandbox_field_matches(r.sandbox_engine.clone(), sandbox.sandbox_engine)
+        && sandbox_field_matches(r.sandbox_app_id.clone(), sandbox.app_id)
+        && sandbox_field_matches(r.sandbox_instance_id.clone(), sandbox.instance_id)
 }
 
 fn float_rule(class_name: str, f: RuleFloat) -> Rule {
@@ -266,11 +303,23 @@ pub fn pending_tmp_prune(rules: Vec<PendingTmpRule>, now_ms: u64) -> Vec<Pending
 pub fn pending_tmp_take(
     rules: Vec<PendingTmpRule>, class_name: str, instance: str, title: str, now_ms: u64,
 ) -> (Vec<PendingTmpRule>, Option<Rule>) {
+    pending_tmp_take_meta(
+        rules, class_name, instance, title, SandboxMeta.none(), now_ms,
+    )
+}
+
+/// `pending_tmp_take` with security-context metadata for rule matching.
+pub fn pending_tmp_take_meta(
+    rules: Vec<PendingTmpRule>, class_name: str, instance: str, title: str,
+    sandbox: SandboxMeta, now_ms: u64,
+) -> (Vec<PendingTmpRule>, Option<Rule>) {
     let out: Vec<PendingTmpRule> = []
     let found: Option<Rule> = .None
     for pr in rules.view_of() {
         if pr.deadline_ms <= now_ms { continue }
-        if found.is_none() && pr.rule.matches(class_name.clone(), instance.clone(), title.clone()) {
+        if found.is_none() && pr.rule.matches_meta(
+            class_name, instance, title, sandbox,
+        ) {
             found = .Some(pr.rule.clone())
             continue
         }
