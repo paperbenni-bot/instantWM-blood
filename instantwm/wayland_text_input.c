@@ -52,14 +52,6 @@ typedef struct TiRes {
     int last_preedit_len;
 } TiRes;
 
-typedef struct TiPopup {
-    struct wl_list link;
-    struct wl_resource *resource;
-    struct wl_client *client;
-    uint32_t surface_id;
-    int surface_was_role;
-} TiPopup;
-
 typedef struct ImRes {
     struct wl_list link;
     struct wl_resource *resource;
@@ -78,6 +70,17 @@ typedef struct ImRes {
     struct wl_list popups;
     struct wl_resource *keyboard_grab;
 } ImRes;
+
+/* One input-method popup surface. `surface` is the client's wl_surface
+ * (owned by the wl_surface resource; cleared on either side's destroy) and
+ * `im` is cleared when the input method goes away. */
+typedef struct TiPopup {
+    struct wl_list link;
+    struct wl_resource *resource;
+    struct wl_client *client;
+    ImRes *im;
+    WmwlSurface *surface;
+} TiPopup;
 
 typedef struct TextState {
     WmwlHost *host;
@@ -136,10 +139,59 @@ static void im_clear_pending(ImRes *im) {
     im->del_before = im->del_after = 0;
 }
 
+static void popup_unlist(WmwlHost *h, WmwlSurface *s) {
+    if (h == NULL || s == NULL) return;
+    if (!wl_list_empty(&s->link_popup)) {
+        wl_list_remove(&s->link_popup);
+        wl_list_init(&s->link_popup);
+        mark_dirty(h);
+    }
+}
+
+/* Keep an input-method popup surface mapped at the active text input's
+ * cursor rectangle. The popup is visible iff the input method is active and
+ * the text input still has a focused surface; it sits in the normal popup
+ * list (above toplevels, below top layers/bars). */
+static void popup_sync_one(TiPopup *p) {
+    if (p == NULL) return;
+    WmwlHost *h = g_text.host != NULL ? g_text.host : &g_host;
+    WmwlSurface *s = p->surface;
+    ImRes *im = p->im;
+    if (s == NULL || h == NULL) return;
+    TiRes *ti = (im != NULL && im->active) ? im->active_ti : NULL;
+    WmwlSurface *parent = (ti != NULL) ? ti->entered : NULL;
+    int32_t w = (s->buffer != NULL) ? surface_logical_w(s) : 0;
+    int32_t ht = (s->buffer != NULL) ? surface_logical_h(s) : 0;
+    if (parent == NULL || w <= 0 || ht <= 0) {
+        popup_unlist(h, s);
+        s->popup_parent = NULL;
+        mark_dirty(h);
+        return;
+    }
+    s->popup_parent = parent;
+    s->sw = w;
+    s->sh = ht;
+    int32_t parent_ox = parent->sx - surface_geo_x(parent);
+    int32_t parent_oy = parent->sy - surface_geo_y(parent);
+    int32_t rx = (ti->has_rect) ? ti->rx : 0;
+    int32_t ry = (ti->has_rect) ? ti->ry : 0;
+    s->sx = parent_ox + rx;
+    s->sy = parent_oy + ry;
+    if (wl_list_empty(&s->link_popup)) wl_list_insert(h->popups.prev, &s->link_popup);
+    mark_dirty(h);
+}
+
+static void im_sync_popups(ImRes *im) {
+    if (im == NULL) return;
+    TiPopup *p;
+    wl_list_for_each(p, &im->popups, link) popup_sync_one(p);
+}
+
 static void popup_send_rect(TiPopup *p, TiRes *ti) {
     if (p == NULL || p->resource == NULL || ti == NULL || !ti->has_rect) return;
     zwp_input_popup_surface_v2_send_text_input_rectangle(p->resource, ti->rx, ti->ry,
                                                          ti->rw, ti->rh);
+    popup_sync_one(p);
 }
 
 static void im_send_popup_rects(ImRes *im, TiRes *ti) {
@@ -174,6 +226,7 @@ static void im_send_state(TiRes *ti, int activate) {
     zwp_input_method_v2_send_content_type(im->resource, ti->hint, ti->purpose);
     zwp_input_method_v2_send_done(im->resource);
     im->done_count++;
+    im_sync_popups(im);
     im_send_popup_rects(im, ti);
 }
 
@@ -187,6 +240,7 @@ static void im_deactivate_for(TiRes *ti) {
     zwp_input_method_v2_send_deactivate(im->resource);
     zwp_input_method_v2_send_done(im->resource);
     im->done_count++;
+    im_sync_popups(im);
 }
 
 /* --- text input requests ------------------------------------------------- */
@@ -375,9 +429,14 @@ static void popup_destroy_req(struct wl_client *client, struct wl_resource *res)
 static void popup_resource_destroy(struct wl_resource *res) {
     TiPopup *p = wl_resource_get_user_data(res);
     if (p == NULL) return;
-    if (p->surface_id != 0u) {
-        WmwlSurface *s = surface_by_id(&g_host, p->surface_id);
-        if (s != NULL && s->input_popup_role) s->input_popup_role = 0;
+    WmwlHost *h = g_text.host != NULL ? g_text.host : &g_host;
+    WmwlSurface *s = p->surface;
+    if (s != NULL && s->input_popup_role) {
+        popup_unlist(h, s);
+        s->input_popup_role = 0;
+        if (s->role == WM_ROLE_POPUP) s->role = WM_ROLE_NONE;
+        s->popup_parent = NULL;
+        mark_dirty(h);
     }
     wl_list_remove(&p->link);
     free(p);
@@ -428,7 +487,8 @@ static void grab_send_modifiers(WmwlHost *h, struct wl_resource *grab) {
 static void popup_create(ImRes *im, uint32_t id, struct wl_resource *surface) {
     struct wl_client *client = im->client;
     WmwlSurface *s = surface != NULL ? wl_resource_get_user_data(surface) : NULL;
-    if (s != NULL && (s->role != WM_ROLE_NONE || s->input_popup_role)) {
+    if (s != NULL && (s->role != WM_ROLE_NONE || s->input_popup_role
+                      || surface_client(s) != client)) {
         wl_resource_post_error(im->resource, ZWP_INPUT_METHOD_V2_ERROR_ROLE,
                                "surface already has a role");
         return;
@@ -440,10 +500,19 @@ static void popup_create(ImRes *im, uint32_t id, struct wl_resource *surface) {
     if (p == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
     p->resource = r;
     p->client = client;
-    p->surface_id = s != NULL ? s->id : 0u;
-    if (s != NULL) s->input_popup_role = 1;
+    p->im = im;
+    p->surface = s;
+    if (s != NULL) {
+        WmwlHost *h = g_text.host != NULL ? g_text.host : &g_host;
+        s->input_popup_role = 1;
+        s->role = WM_ROLE_POPUP;
+        if (s->id == 0u) s->id = h->next_win++;
+        s->popup_parent = NULL;
+        s->popup_configured = 0;
+    }
     wl_list_insert(&im->popups, &p->link);
     wl_resource_set_implementation(r, &popup_impl, p, popup_resource_destroy);
+    popup_sync_one(p);
     if (im->active && g_text.active_ti != NULL && g_text.active_ti->has_rect)
         popup_send_rect(p, g_text.active_ti);
 }
@@ -504,6 +573,7 @@ static void im_resource_destroy(struct wl_resource *res) {
     wl_list_for_each_safe(p, tmp, &im->popups, link) {
         struct wl_resource *pr = p->resource;
         p->resource = NULL;
+        p->im = NULL;
         if (pr != NULL) wl_resource_destroy(pr);
     }
     if (im->keyboard_grab != NULL) {
@@ -709,12 +779,40 @@ void text_input_surface_gone(WmwlHost *h, WmwlSurface *s) {
     wl_list_for_each(im, &g_text.ims, link) {
         TiPopup *p;
         wl_list_for_each(p, &im->popups, link) {
-            if (p->surface_id == s->id) {
-                p->surface_id = 0u;
-                s->input_popup_role = 0;
+            if (p->surface == s) {
+                p->surface = NULL;
+                if (s->input_popup_role) s->input_popup_role = 0;
+                if (s->role == WM_ROLE_POPUP) s->role = WM_ROLE_NONE;
+                s->popup_parent = NULL;
             }
         }
     }
+    if (s->input_popup_role) s->input_popup_role = 0;
+    if (s->role == WM_ROLE_POPUP && s->xdg_popup == NULL) s->role = WM_ROLE_NONE;
+}
+
+/* Re-position every input-method popup (parent surface moved/resized). */
+void text_input_popups_reposition(WmwlHost *h) {
+    (void)h;
+    if (!g_text.ready) return;
+    ImRes *im;
+    wl_list_for_each(im, &g_text.ims, link) im_sync_popups(im);
+}
+
+/* Called from wl_surface.commit for a surface whose role is input_popup. */
+void text_input_popup_sync_surface(WmwlHost *h, WmwlSurface *s) {
+    (void)h;
+    if (!g_text.ready || s == NULL) return;
+    int found = 0;
+    ImRes *im;
+    wl_list_for_each(im, &g_text.ims, link) {
+        TiPopup *p;
+        wl_list_for_each(p, &im->popups, link) {
+            if (p->surface == s) { popup_sync_one(p); found = 1; }
+        }
+    }
+    if (!found && s->input_popup_role)
+        popup_unlist(g_text.host != NULL ? g_text.host : &g_host, s);
 }
 
 /* --- registration / teardown --------------------------------------------- */

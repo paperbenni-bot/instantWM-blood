@@ -524,19 +524,29 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
             push_event(h, ev);
         }
     } else if (s->role == WM_ROLE_POPUP) {
-        if (!s->ever_committed) {
-            s->ever_committed = 1;
-            if (s->xdg_popup != NULL && s->xdg_surface != NULL) {
-                popup_place(s);
-                popup_configure_send(s);
+        if (s->input_popup_role) {
+            /* Input-method popup: compositor-positioned at the focused text
+             * input's cursor rectangle; shown iff the input method is active. */
+            if (s->buffer != NULL) {
+                s->sw = surface_logical_w(s);
+                s->sh = surface_logical_h(s);
             }
-        }
-        if (s->buffer != NULL && !wl_list_empty(&s->link_popup)) {
-            /* already mapped */
-        } else if (s->buffer != NULL && s->configured) {
-            /* Append: a child popup is created after its parent, so it draws
-             * on top (hit testing walks the list backwards). */
-            wl_list_insert(h->popups.prev, &s->link_popup);
+            text_input_popup_sync_surface(h, s);
+        } else {
+            if (!s->ever_committed) {
+                s->ever_committed = 1;
+                if (s->xdg_popup != NULL && s->xdg_surface != NULL) {
+                    popup_place(s);
+                    popup_configure_send(s);
+                }
+            }
+            if (s->buffer != NULL && !wl_list_empty(&s->link_popup)) {
+                /* already mapped */
+            } else if (s->buffer != NULL && s->configured) {
+                /* Append: a child popup is created after its parent, so it draws
+                 * on top (hit testing walks the list backwards). */
+                wl_list_insert(h->popups.prev, &s->link_popup);
+            }
         }
     } else if (s->role == WM_ROLE_LOCK) {
         /* Lock surfaces are positioned by the compositor and drawn instead of

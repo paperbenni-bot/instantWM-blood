@@ -50,6 +50,7 @@ int32_t wmwl_configure(uint64_t handle, uint32_t win, int32_t x, int32_t y, int3
     if (ht > 0 && ht != s->sh) { s->sh = ht; changed = 1; }
     if (changed && s->xdg_toplevel != NULL && s->wm_mapped) toplevel_configure_send(s);
     if (s->layer_surface != NULL && s->layer_configured) layer_surface_configure_send(s);
+    text_input_popups_reposition(h);
     mark_dirty(h);
     return 1;
 }

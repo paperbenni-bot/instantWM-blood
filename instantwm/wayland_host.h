@@ -1059,9 +1059,14 @@ struct WmwlHost {
 
     GLuint program;
     GLuint attr_pos, attr_uv;
-    GLint uni_size, uni_color, uni_tex, uni_mode;
+    GLint uni_size, uni_color, uni_tex, uni_mode, uni_lut, uni_gamma;
     GLuint vbo;
     int gl_ready;
+    /* wlr-gamma-control LUT applied by the GLES2 scene shader. */
+    int gamma_draw_enabled;
+    GLuint gamma_lut_tex;
+    int gamma_lut_ready;
+    uint32_t gamma_lut_gen;
 
     /* text rendering */
     FT_Library ft;
@@ -1398,6 +1403,37 @@ void touch_surface_gone(WmwlHost *h, WmwlSurface *s);
 void touch_lock_reset(WmwlHost *h);
 void text_input_focus_update(WmwlHost *h, WmwlSurface *target);
 void text_input_surface_gone(WmwlHost *h, WmwlSurface *s);
+void text_input_popup_sync_surface(WmwlHost *h, WmwlSurface *s);
+void text_input_popups_reposition(WmwlHost *h);
+/* wlr-gamma-control (wayland_gamma.c) */
+void gamma_register(WmwlHost *h);
+void gamma_teardown(WmwlHost *h);
+/* ext-image-copy-capture-v1 + ext-image-capture-source-v1 (wayland_image_capture.c) */
+void image_capture_register(WmwlHost *h);
+void image_capture_teardown(WmwlHost *h);
+void image_capture_toplevel_gone(WmwlHost *h, uint32_t surface_id);
+/* wp_drm_lease_v1 (wayland_drm_lease.c + wayland_drm.c hardware bridge) */
+void drm_lease_register(WmwlHost *h);
+void drm_lease_teardown(WmwlHost *h);
+void drm_lease_test_offer(WmwlHost *h, uint32_t connector_id);
+int32_t wmwl_drm_lease_connector_count(void);
+int32_t wmwl_drm_lease_connector_info(int32_t index, uint32_t *id,
+                                      char *name, size_t name_cap,
+                                      char *desc, size_t desc_cap);
+int32_t wmwl_drm_lease_create(const uint32_t *connector_ids, uint32_t count, uint32_t *lessee_id);
+void wmwl_drm_lease_revoke(uint32_t lessee_id);
+/* wp_security_context_manager_v1 (wayland_security_context.c) */
+void security_context_register(WmwlHost *h);
+void security_context_teardown(WmwlHost *h);
+uint32_t wmwl_security_context_accepted(uint64_t handle);
+uint32_t wmwl_security_context_clients(uint64_t handle);
+/* ext-foreign-toplevel handle -> surface id (0 when not a live handle). */
+uint32_t toplevel_ext_surface_for_handle(struct wl_resource *handle_res);
+int32_t host_cursor_bitmap_rgba(WmwlHost *h, uint8_t *out, size_t cap);
+const uint16_t *gamma_table_current(WmwlHost *h);
+uint32_t gamma_generation(WmwlHost *h);
+int32_t wmwl_gamma_active(uint64_t handle);
+int32_t wmwl_gamma_table(uint64_t handle, uint16_t *out, size_t out_len);
 int im_keyboard_grab_active(WmwlHost *h);
 void im_keyboard_grab_key(WmwlHost *h, uint32_t evdev, int pressed, uint32_t time);
 void im_keyboard_grab_modifiers(WmwlHost *h);
@@ -1468,6 +1504,12 @@ int32_t wmwl_test_gestures(uint64_t handle);
 int32_t wmwl_test_tablet(uint64_t handle);
 int32_t wmwl_test_text_input(uint64_t handle);
 int32_t wmwl_test_text_input_isolation(uint64_t handle);
+int32_t wmwl_test_more_protocol_globals(uint64_t handle);
+int32_t wmwl_test_im_popup(uint64_t handle);
+int32_t wmwl_test_image_capture(uint64_t handle);
+int32_t wmwl_test_gamma(uint64_t handle);
+int32_t wmwl_test_drm_lease(uint64_t handle);
+int32_t wmwl_test_security_context(uint64_t handle);
 int32_t wmwl_test_input_protocol_globals(uint64_t handle);
 void xkb_teardown(WmwlHost *h);
 int32_t wmwl_pointer_location(uint64_t handle, WmwlPoint *out);
@@ -1640,12 +1682,14 @@ int gl_init(WmwlHost *h);
 int gl_ensure(WmwlHost *h);
 void draw_quad(WmwlHost *h, float x, float y, float w, float ht, GLuint tex, int mode, float r, float g, float b, float a, int scissor, int scx, int scy, int scw, int sch);
 void draw_quad_uv(WmwlHost *h, float x, float y, float w, float ht, GLuint tex, int mode, float r, float g, float b, float a, float u0, float v0, float u1, float v1, int scissor, int scx, int scy, int scw, int sch);
+void render_gamma_release(WmwlHost *h);
 void draw_surface_tree(WmwlHost *h, WmwlSurface *s);
 void render(WmwlHost *h);
 int32_t wmwl_capture_rgba(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out, size_t len);
 int32_t wmwl_test_shm_buffer_bounds(int32_t offset, int32_t stride, int32_t height, int32_t pool_size);
 int32_t wmwl_test_buffer_mode(int32_t kind, uint32_t format, uint32_t solid_argb);
 int capture_scene_rgba(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out);
+int capture_surface_rgba(WmwlHost *h, WmwlSurface *s, int32_t w, int32_t ht, uint8_t *out);
 
 /* --- wayland_bar.c: compositor-drawn bar overlay: fonts/fallback faces, text and fill, draw entry points --- */
 void fallbacks_clear(WmwlHost *h);

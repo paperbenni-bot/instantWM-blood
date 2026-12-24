@@ -318,6 +318,7 @@ static void output_bind(struct wl_client *client, void *data, uint32_t version, 
 static void host_disconnect(WmwlHost *h) {
     if (h->host_source != NULL) { wl_event_source_remove(h->host_source); h->host_source = NULL; }
     if (h->gl_ready) {
+        render_gamma_release(h);
         for (int i = 0; i < h->bar_count; i++) {
             if (h->bars[i].tex != 0) glDeleteTextures(1, &h->bars[i].tex);
             h->bars[i].tex = 0;
@@ -394,6 +395,10 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     data_control_register(h);
     toplevel_ext_register(h);
     output_ext_register(h);
+    gamma_register(h);
+    image_capture_register(h);
+    drm_lease_register(h);
+    security_context_register(h);
     if (h->compositor_global == NULL || h->shm_global == NULL || h->seat_global == NULL
         || h->output_global == NULL || h->xdg_wm_base_global == NULL) return 0;
 
@@ -414,6 +419,10 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
 static void display_teardown(WmwlHost *h) {
     if (h->display == NULL) return;
     wl_display_destroy_clients(h->display);
+    security_context_teardown(h);
+    image_capture_teardown(h);
+    drm_lease_teardown(h);
+    gamma_teardown(h);
     wl_display_destroy(h->display);
     h->display = NULL;
     h->loop = NULL;

@@ -240,9 +240,19 @@ void toplevel_ext_map(WmwlSurface *s) {
     wl_list_for_each(m, &g_host.foreign_managers, link) handle_create(m, s);
 }
 
+uint32_t toplevel_ext_surface_for_handle(struct wl_resource *handle_res) {
+    if (handle_res == NULL) return 0u;
+    if (!wl_resource_instance_of(handle_res, &ext_foreign_toplevel_handle_v1_interface,
+                                 &ext_handle_impl))
+        return 0u;
+    WmwlForeignHandle *hd = wl_resource_get_user_data(handle_res);
+    return hd != NULL ? hd->surface_id : 0u;
+}
+
 /* A toplevel is gone (unmap or destroy): close all its handles. */
 void toplevel_ext_unmap(WmwlSurface *s) {
     if (s == NULL) return;
+    image_capture_toplevel_gone(&g_host, s->id);
     WmwlForeignHandle *hd, *tmp;
     wl_list_for_each_safe(hd, tmp, &g_host.foreign_handles, link) {
         if (hd->surface_id != s->id) continue;

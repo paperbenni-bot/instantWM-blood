@@ -230,6 +230,23 @@ int32_t wmwl_test_cursor_pixels(uint32_t shape, uint32_t *out, size_t out_len) {
     return 1;
 }
 
+/* Built-in fallback cursor bitmap as RGBA8 (16x16), used by the image-copy
+ * capture pointer-cursor session. Theme images are not readable through
+ * libwayland-cursor, so this reports the compositor's fallback glyph. */
+int32_t host_cursor_bitmap_rgba(WmwlHost *h, uint8_t *out, size_t cap) {
+    if (h == NULL || out == NULL || cap < 16u * 16u * 4u) return 0;
+    uint32_t px[256];
+    make_cursor_pixels(px, 16, h->cursor_shape);
+    for (int i = 0; i < 256; i++) {
+        uint32_t argb = px[i];
+        out[i * 4 + 0] = (uint8_t)((argb >> 16) & 0xFFu);
+        out[i * 4 + 1] = (uint8_t)((argb >> 8) & 0xFFu);
+        out[i * 4 + 2] = (uint8_t)(argb & 0xFFu);
+        out[i * 4 + 3] = (uint8_t)((argb >> 24) & 0xFFu);
+    }
+    return 1;
+}
+
 /* Attach `buf` to the host cursor surface and set it on the parent pointer at
  * the given hotspot. */
 static void host_cursor_apply(WmwlHost *h, struct wl_buffer *buf, int32_t hot_x, int32_t hot_y,

@@ -1840,3 +1840,59 @@ uint32_t wmwl_test_drm_sort_paths(uint8_t *paths, size_t paths_len, uint32_t str
 uint32_t wmwl_test_drm_sort_paths_fallback(uint8_t *paths, size_t paths_len, uint32_t stride, uint32_t count) {
     return drm_sort_paths_apply(0, paths, paths_len, stride, count);
 }
+
+/* --- wp_drm_lease_v1 hardware bridge (TODO(hw): untested without KMS) ---- */
+
+int32_t wmwl_drm_lease_connector_count(void) {
+    if (!g_drm.open || g_drm.drm_fd < 0) return 0;
+    return (int32_t)g_drm.conn_count;
+}
+
+int32_t wmwl_drm_lease_connector_info(int32_t index, uint32_t *id,
+                                      char *name, size_t name_cap,
+                                      char *desc, size_t desc_cap) {
+    if (!g_drm.open || index < 0 || index >= g_drm.conn_count) return 0;
+    WmDrmConn *c = &g_drm.conns[index];
+    if (id != NULL) *id = c->id;
+    if (name != NULL && name_cap > 0 && c->name[0] != 0) snprintf(name, name_cap, "%s", c->name);
+    else if (name != NULL && name_cap > 0) snprintf(name, name_cap, "DRM-%u", c->id);
+    if (desc != NULL && desc_cap > 0) snprintf(desc, desc_cap, "DRM connector %u", c->id);
+    return 1;
+}
+
+int32_t wmwl_drm_lease_create(const uint32_t *connector_ids, uint32_t count, uint32_t *lessee_id) {
+    if (lessee_id != NULL) *lessee_id = 0;
+    if (!g_drm.open || g_drm.drm_fd < 0 || connector_ids == NULL || count == 0u) return -1;
+    /* Include each connector's assigned CRTC and primary plane; lease without
+     * them cannot drive the output. TODO(hw): output handover/withdrawal when
+     * a lease is granted is not implemented yet, so this path is unverified. */
+    uint32_t objects[WMDRM_MAX_OUTPUTS * 3];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < count && n + 3u <= sizeof objects / sizeof objects[0]; i++) {
+        int found = -1;
+        for (int k = 0; k < g_drm.conn_count; k++) {
+            if (g_drm.conns[k].id == connector_ids[i]) { found = k; break; }
+        }
+        if (found < 0) return -1;
+        WmDrmConn *c = &g_drm.conns[found];
+        objects[n++] = c->id;
+        if (c->crtc_index >= 0 && c->crtc_index < g_drm.crtc_count) {
+            WmDrmCrtc *crtc = &g_drm.crtcs[c->crtc_index];
+            objects[n++] = crtc->id;
+            if (crtc->plane_id != 0u) objects[n++] = crtc->plane_id;
+        }
+    }
+    uint32_t lid = 0;
+    int fd = drmModeCreateLease(g_drm.drm_fd, objects, (int)n, O_CLOEXEC, &lid);
+    if (fd < 0) {
+        NESTED_DEBUG("drm lease create failed: %d\n", fd);
+        return -1;
+    }
+    if (lessee_id != NULL) *lessee_id = lid;
+    return fd;
+}
+
+void wmwl_drm_lease_revoke(uint32_t lessee_id) {
+    if (!g_drm.open || g_drm.drm_fd < 0 || lessee_id == 0u) return;
+    drmModeRevokeLease(g_drm.drm_fd, lessee_id);
+}

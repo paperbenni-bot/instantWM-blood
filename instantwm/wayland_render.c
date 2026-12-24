@@ -300,17 +300,31 @@ static const char *FS_SRC =
     "precision mediump float;\n"
     "varying vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
+    "uniform sampler2D u_lut;\n"
     "uniform vec4 u_color;\n"
     "uniform int u_mode;\n"
+    "uniform int u_gamma;\n"
     "void main() {\n"
-    "  if (u_mode == 0) { gl_FragColor = u_color; }\n"
+    "  vec4 rgba;\n"
+    "  if (u_mode == 0) { rgba = u_color; }\n"
     "  else {\n"
     "    vec4 c = texture2D(u_tex, v_uv);\n"
-    "    vec4 rgba = c;\n"
+    "    rgba = c;\n"
     "    if (u_mode == 1 || u_mode == 2) rgba = vec4(c.b, c.g, c.r, c.a);\n"
     "    if (u_mode == 2 || u_mode == 4) rgba.a = 1.0;\n"
-    "    gl_FragColor = rgba * u_color;\n"
+    "    rgba = rgba * u_color;\n"
     "  }\n"
+    "  if (u_gamma == 1) {\n"
+    "    vec3 c = clamp(rgba.rgb, 0.0, 1.0);\n"
+    "    float u = c.r * 0.99609375 + 0.001953125;\n"
+    "    float v = c.g * 0.99609375 + 0.001953125;\n"
+    "    float w = c.b * 0.99609375 + 0.001953125;\n"
+    "    vec3 g = vec3(texture2D(u_lut, vec2(u, 0.16666667)).r,\n"
+    "                  texture2D(u_lut, vec2(v, 0.5)).g,\n"
+    "                  texture2D(u_lut, vec2(w, 0.83333333)).b);\n"
+    "    rgba.rgb = g;\n"
+    "  }\n"
+    "  gl_FragColor = rgba;\n"
     "}\n";
 
 static GLuint compile_shader(GLenum type, const char *src) {
@@ -359,6 +373,8 @@ int gl_init(WmwlHost *h) {
     h->uni_color = glGetUniformLocation(h->program, "u_color");
     h->uni_tex = glGetUniformLocation(h->program, "u_tex");
     h->uni_mode = glGetUniformLocation(h->program, "u_mode");
+    h->uni_lut = glGetUniformLocation(h->program, "u_lut");
+    h->uni_gamma = glGetUniformLocation(h->program, "u_gamma");
     glGenBuffers(1, &h->vbo);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -447,6 +463,13 @@ void draw_quad_uv(WmwlHost *h, float x, float y, float w, float ht,
     glUniform4f(h->uni_color, r, g, b, a);
     glUniform1i(h->uni_mode, mode);
     glUniform1i(h->uni_tex, 0);
+    int gamma_on = h->gamma_draw_enabled && h->gamma_lut_ready;
+    glUniform1i(h->uni_gamma, gamma_on ? 1 : 0);
+    if (gamma_on) {
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, h->gamma_lut_tex);
+        glUniform1i(h->uni_lut, 1);
+    }
     if (mode != 0) {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, tex);
@@ -650,6 +673,51 @@ void draw_surface_tree(WmwlHost *h, WmwlSurface *s) {
     }
 }
 
+/* Upload the active gamma LUT (three 256-entry u16 ramps -> 256x3 RGBA)
+ * once per table change and enable gamma in the fragment shader for this
+ * frame. Returns 1 when gamma is active. */
+static int gamma_prepare(WmwlHost *h) {
+    const uint16_t *tab = gamma_table_current(h);
+    if (tab == NULL) {
+        h->gamma_draw_enabled = 0;
+        return 0;
+    }
+    uint32_t gen = gamma_generation(h);
+    if (!h->gamma_lut_ready || h->gamma_lut_gen != gen) {
+        if (h->gamma_lut_tex == 0) glGenTextures(1, &h->gamma_lut_tex);
+        glBindTexture(GL_TEXTURE_2D, h->gamma_lut_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        uint8_t lut[3 * 256 * 4];
+        for (uint32_t c = 0; c < 3u; c++) {
+            for (uint32_t i = 0; i < 256u; i++) {
+                uint32_t v = tab[c * 256u + i];
+                uint8_t lv = (uint8_t)((v * 255u + 32767u) / 65535u);
+                uint8_t *px = &lut[(c * 256u + i) * 4u];
+                px[0] = lv; px[1] = lv; px[2] = lv; px[3] = 255u;
+            }
+        }
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 3, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, lut);
+        h->gamma_lut_gen = gen;
+        h->gamma_lut_ready = 1;
+    }
+    h->gamma_draw_enabled = 1;
+    return 1;
+}
+
+void render_gamma_release(WmwlHost *h) {
+    if (h == NULL) return;
+    if (h->gamma_lut_tex != 0 && h->gl_ready) glDeleteTextures(1, &h->gamma_lut_tex);
+    h->gamma_lut_tex = 0;
+    h->gamma_lut_ready = 0;
+    h->gamma_draw_enabled = 0;
+    h->gamma_lut_gen = 0;
+}
+
 /* Draw the whole scene (layer/toplevel/popup/border/bar quads) into whatever
  * framebuffer is currently bound. No presentation: render() swaps the host
  * window surface, and the test capture hook renders into an offscreen FBO. */
@@ -658,12 +726,19 @@ static void render_scene(WmwlHost *h) {
     /* Output power management "off" (or a disabled head) blanks the output:
      * black, no scene. */
     if (h->output_power_off || !h->output_enabled) {
+        h->gamma_draw_enabled = 0;
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         return;
     }
-    glClearColor(0.09f, 0.10f, 0.13f, 1.0f);
+    int gamma_on = gamma_prepare(h);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
+    if (gamma_on) draw_solid(h, 0, 0, h->width, h->height, 0xFF171A21u);
+    else {
+        glClearColor(0.09f, 0.10f, 0.13f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
 
     /* Session lock: only the lock surfaces are shown, one fullscreen quad per
      * output; bars, toplevels and popups are hidden until unlock. */
@@ -827,6 +902,67 @@ int32_t wmwl_test_buffer_mode(int32_t kind, uint32_t format, uint32_t solid_argb
     b.solid_argb = solid_argb;
     return buffer_draw_mode(&b);
 }
+/* Render one toplevel surface tree (without WM borders or sibling windows)
+ * into a w x ht offscreen RGBA framebuffer, top-down in `out`. Used by the
+ * ext-image-copy-capture foreign-toplevel source. */
+int capture_surface_rgba(WmwlHost *h, WmwlSurface *s, int32_t w, int32_t ht, uint8_t *out) {
+    if (h == NULL || s == NULL || out == NULL || w <= 0 || ht <= 0) return 0;
+    if (!h->gl_ready && !gl_init_headless(h)) return 0;
+    GLuint tex = 0, fbo = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, ht, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &tex);
+        return 0;
+    }
+    int32_t save_w = h->width, save_h = h->height;
+    int32_t save_sx = s->sx, save_sy = s->sy, save_bw = s->border_w;
+    int save_wm = s->wm_mapped;
+    h->width = w;
+    h->height = ht;
+    glViewport(0, 0, w, ht);
+    gamma_prepare(h);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    s->sx = 0;
+    s->sy = 0;
+    s->border_w = 0;
+    s->wm_mapped = 1;
+    draw_surface_tree(h, s);
+    s->sx = save_sx;
+    s->sy = save_sy;
+    s->border_w = save_bw;
+    s->wm_mapped = save_wm;
+    h->width = save_w;
+    h->height = save_h;
+    uint8_t *tmp = malloc((size_t)w * (size_t)ht * 4u);
+    if (tmp == NULL) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &tex);
+        return 0;
+    }
+    glReadPixels(0, 0, w, ht, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+    for (int32_t row = 0; row < ht; row++) {
+        int32_t src = ht - 1 - row;
+        memcpy(out + (size_t)row * (size_t)w * 4u,
+               tmp + (size_t)src * (size_t)w * 4u, (size_t)w * 4u);
+    }
+    free(tmp);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+    return 1;
+}
+
 /* Composite the scene into an offscreen RGBA framebuffer and copy it to `out`
  * (top-down rows, 4 bytes per pixel, h->width * h->height pixels). Works in
  * headless mode through gl_init_headless; returns 0 when GL is unavailable or

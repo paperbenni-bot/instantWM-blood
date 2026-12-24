@@ -1,0 +1,1296 @@
+/*
+ * wayland_more_protocol_tests.c - in-process client roundtrips for the
+ * remaining Hyprland-parity Wayland protocols:
+ *   - input-method popup compositing/positioning
+ *   - ext-image-copy-capture-v1 + ext-image-capture-source-v1
+ *   - wlr-gamma-control-unstable-v1
+ *   - wp_drm_lease_v1
+ *   - wp_security_context_manager_v1
+ * Each hook returns 1 on success, 0 on failure, -1 when the environment
+ * cannot run it (no socket / no GL) so the Blood test can skip.
+ */
+
+#define _GNU_SOURCE
+#include "wayland_host.h"
+
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+#include "text-input-unstable-v3-client-protocol.h"
+#include "input-method-unstable-v2-client-protocol.h"
+#include "ext-image-copy-capture-v1-client-protocol.h"
+#include "ext-image-capture-source-v1-client-protocol.h"
+#include "ext-foreign-toplevel-list-v1-client-protocol.h"
+#include "wlr-gamma-control-unstable-v1-client-protocol.h"
+#include "drm-lease-v1-client-protocol.h"
+#include "security-context-v1-client-protocol.h"
+
+#define MT_MAX_GLOBALS 128
+#define MT_NAME 80
+
+typedef struct MtClient {
+    WmwlHost *host;
+    uint64_t handle;
+    struct wl_display *display;
+    struct wl_registry *registry;
+    int seen_count;
+    int alive;
+    char seen_name[MT_MAX_GLOBALS][MT_NAME];
+    uint32_t seen_id[MT_MAX_GLOBALS];
+    uint32_t seen_ver[MT_MAX_GLOBALS];
+    struct wl_compositor *compositor;
+    struct wl_shm *shm;
+    struct wl_seat *seat;
+    struct wl_output *output;
+    struct xdg_wm_base *xdg;
+} MtClient;
+
+static int mt_pump(MtClient *c, int rounds) {
+    WmwlHost *h = c->host;
+    if (!c->alive) return 0;
+    for (int i = 0; i < rounds; i++) {
+        wl_display_flush(c->display);
+        wl_event_loop_dispatch(h->loop, 0);
+        wl_display_flush_clients(h->display);
+        if (wl_display_dispatch_pending(c->display) < 0) { c->alive = 0; return 0; }
+        if (wl_display_prepare_read(c->display) == 0) {
+            struct pollfd p = { wl_display_get_fd(c->display), POLLIN, 0 };
+            if (poll(&p, 1, 0) > 0) {
+                wl_display_read_events(c->display);
+                if (wl_display_dispatch_pending(c->display) < 0) { c->alive = 0; return 0; }
+            } else {
+                wl_display_cancel_read(c->display);
+            }
+        }
+    }
+    return c->alive;
+}
+
+static void mt_registry_global(void *data, struct wl_registry *reg, uint32_t name,
+                               const char *iface, uint32_t version) {
+    MtClient *c = data;
+    if (iface == NULL) return;
+    if (c->seen_count < MT_MAX_GLOBALS) {
+        snprintf(c->seen_name[c->seen_count], MT_NAME, "%s", iface);
+        c->seen_id[c->seen_count] = name;
+        c->seen_ver[c->seen_count] = version;
+        c->seen_count++;
+    }
+    if (strcmp(iface, wl_compositor_interface.name) == 0)
+        c->compositor = wl_registry_bind(reg, name, &wl_compositor_interface, version < 4 ? version : 4);
+    else if (strcmp(iface, wl_shm_interface.name) == 0)
+        c->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
+    else if (strcmp(iface, wl_seat_interface.name) == 0)
+        c->seat = wl_registry_bind(reg, name, &wl_seat_interface, version < 9 ? version : 9);
+    else if (strcmp(iface, wl_output_interface.name) == 0 && c->output == NULL)
+        c->output = wl_registry_bind(reg, name, &wl_output_interface, version < 4 ? version : 4);
+    else if (strcmp(iface, xdg_wm_base_interface.name) == 0)
+        c->xdg = wl_registry_bind(reg, name, &xdg_wm_base_interface, version < 2 ? version : 2);
+}
+
+static void mt_registry_remove(void *data, struct wl_registry *reg, uint32_t name) {
+    (void)data; (void)reg; (void)name;
+}
+static const struct wl_registry_listener mt_registry_listener = {
+    .global = mt_registry_global,
+    .global_remove = mt_registry_remove,
+};
+
+static int mt_open_fd(WmwlHost *h, uint64_t handle, MtClient *c, int fd) {
+    memset(c, 0, sizeof *c);
+    c->host = h;
+    c->handle = handle;
+    c->alive = 1;
+    c->display = wl_display_connect_to_fd(fd);
+    if (c->display == NULL) return 0;
+    c->registry = wl_display_get_registry(c->display);
+    if (c->registry == NULL) { wl_display_disconnect(c->display); c->display = NULL; return 0; }
+    wl_registry_add_listener(c->registry, &mt_registry_listener, c);
+    mt_pump(c, 6);
+    return 1;
+}
+
+static int mt_open(WmwlHost *h, uint64_t handle, MtClient *c) {
+    if (h == NULL || h->socket[0] == 0) return 0;
+    memset(c, 0, sizeof *c);
+    c->host = h;
+    c->handle = handle;
+    c->alive = 1;
+    c->display = wl_display_connect(h->socket);
+    if (c->display == NULL) { c->alive = 0; return 0; }
+    c->registry = wl_display_get_registry(c->display);
+    if (c->registry == NULL) { wl_display_disconnect(c->display); c->display = NULL; return 0; }
+    wl_registry_add_listener(c->registry, &mt_registry_listener, c);
+    mt_pump(c, 6);
+    return 1;
+}
+
+static void mt_close(MtClient *c) {
+    if (c == NULL) return;
+    if (c->display != NULL) {
+        wl_display_flush(c->display);
+        wl_display_disconnect(c->display);
+        c->display = NULL;
+    }
+    if (c->host != NULL && c->host->display != NULL && c->host->loop != NULL) {
+        for (int i = 0; i < 4; i++) {
+            wl_event_loop_dispatch(c->host->loop, 0);
+            wl_display_flush_clients(c->host->display);
+        }
+    }
+}
+
+static int mt_has_global(const MtClient *c, const char *name) {
+    for (int i = 0; i < c->seen_count; i++) {
+        if (strcmp(c->seen_name[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static void *mt_bind(MtClient *c, const char *name, const struct wl_interface *iface, uint32_t maxv) {
+    for (int i = 0; i < c->seen_count; i++) {
+        if (strcmp(c->seen_name[i], name) != 0) continue;
+        uint32_t v = c->seen_ver[i];
+        if (maxv != 0u && v > maxv) v = maxv;
+        return wl_registry_bind(c->registry, c->seen_id[i], iface, v);
+    }
+    return NULL;
+}
+
+/* --- shm helper ------------------------------------------------------------ */
+
+typedef struct MtShm {
+    struct wl_buffer *buffer;
+    uint8_t *data;
+    size_t size;
+    int fd;
+    int32_t w, h;
+} MtShm;
+
+static int mt_shm_create(MtClient *c, MtShm *b, int32_t w, int32_t ht, uint32_t format,
+                         uint32_t argb) {
+    memset(b, 0, sizeof *b);
+    b->fd = -1;
+    if (c->shm == NULL || w <= 0 || ht <= 0) return 0;
+    size_t stride = (size_t)w * 4u;
+    size_t size = stride * (size_t)ht;
+    int fd = memfd_create("instantwm-mt-shm", MFD_CLOEXEC);
+    if (fd < 0) return 0;
+    if (ftruncate(fd, (off_t)size) != 0) { close(fd); return 0; }
+    uint8_t *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (data == MAP_FAILED) { close(fd); return 0; }
+    for (size_t i = 0; i < (size_t)w * (size_t)ht; i++) {
+        data[i * 4u + 0] = (uint8_t)(argb & 0xFFu);
+        data[i * 4u + 1] = (uint8_t)((argb >> 8) & 0xFFu);
+        data[i * 4u + 2] = (uint8_t)((argb >> 16) & 0xFFu);
+        data[i * 4u + 3] = (uint8_t)((argb >> 24) & 0xFFu);
+    }
+    struct wl_shm_pool *pool = wl_shm_create_pool(c->shm, fd, (int32_t)size);
+    if (pool == NULL) { munmap(data, size); close(fd); return 0; }
+    b->buffer = wl_shm_pool_create_buffer(pool, 0, w, ht, (int32_t)stride, format);
+    wl_shm_pool_destroy(pool);
+    b->data = data;
+    b->size = size;
+    b->fd = fd;
+    b->w = w;
+    b->h = ht;
+    return b->buffer != NULL;
+}
+
+static void mt_shm_destroy(MtShm *b) {
+    if (b == NULL) return;
+    if (b->buffer != NULL) wl_buffer_destroy(b->buffer);
+    if (b->data != NULL && b->size > 0) munmap(b->data, b->size);
+    if (b->fd >= 0) close(b->fd);
+    memset(b, 0, sizeof *b);
+    b->fd = -1;
+}
+
+/* --- toplevel helper ------------------------------------------------------- */
+
+typedef struct MtTop {
+    MtClient *c;
+    struct wl_surface *surface;
+    struct xdg_surface *xs;
+    struct xdg_toplevel *tl;
+    uint32_t win;
+    int configured;
+    MtShm shm;
+    int shm_active;
+} MtTop;
+
+static void mt_xs_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
+    MtTop *t = data;
+    xdg_surface_ack_configure(xs, serial);
+    t->configured = 1;
+}
+static const struct xdg_surface_listener mt_xs_listener = { .configure = mt_xs_configure };
+static void mt_tl_configure(void *data, struct xdg_toplevel *tl, int32_t w, int32_t ht,
+                            struct wl_array *states) {
+    (void)data; (void)tl; (void)w; (void)ht; (void)states;
+}
+static void mt_tl_close(void *data, struct xdg_toplevel *tl) { (void)data; (void)tl; }
+static void mt_tl_bounds(void *data, struct xdg_toplevel *tl, int32_t w, int32_t ht) {
+    (void)data; (void)tl; (void)w; (void)ht;
+}
+static void mt_tl_caps(void *data, struct xdg_toplevel *tl, struct wl_array *caps) {
+    (void)data; (void)tl; (void)caps;
+}
+static const struct xdg_toplevel_listener mt_tl_listener = {
+    .configure = mt_tl_configure, .close = mt_tl_close,
+    .configure_bounds = mt_tl_bounds, .wm_capabilities = mt_tl_caps,
+};
+
+static int mt_wait_map(WmwlHost *h, uint32_t *win) {
+    WmwlEvent ev;
+    for (int i = 0; i < 2048; i++) {
+        if (!pop_event(h, &ev)) return 0;
+        if (ev.kind == WM_EVENT_MAP_REQUEST) { *win = ev.win; return 1; }
+    }
+    return 0;
+}
+
+static int mt_top_create(MtClient *c, MtTop *t, const char *title, int32_t x, int32_t y,
+                         int32_t w, int32_t ht, uint32_t color) {
+    memset(t, 0, sizeof *t);
+    t->c = c;
+    t->shm.fd = -1;
+    if (c->compositor == NULL || c->xdg == NULL) return 0;
+    t->surface = wl_compositor_create_surface(c->compositor);
+    t->xs = xdg_wm_base_get_xdg_surface(c->xdg, t->surface);
+    xdg_surface_add_listener(t->xs, &mt_xs_listener, t);
+    t->tl = xdg_surface_get_toplevel(t->xs);
+    xdg_toplevel_add_listener(t->tl, &mt_tl_listener, t);
+    if (title != NULL) xdg_toplevel_set_title(t->tl, title);
+    wl_surface_commit(t->surface);
+    mt_pump(c, 4);
+    if (!mt_wait_map(c->host, &t->win)) return 0;
+    if (!wmwl_configure(c->handle, t->win, x, y, w, ht)) return 0;
+    if (!wmwl_map(c->handle, t->win)) return 0;
+    mt_pump(c, 4);
+    if (!mt_shm_create(c, &t->shm, w, ht, WL_SHM_FORMAT_ARGB8888, color)) return 0;
+    t->shm_active = 1;
+    wl_surface_attach(t->surface, t->shm.buffer, 0, 0);
+    wl_surface_damage(t->surface, 0, 0, w, ht);
+    wl_surface_commit(t->surface);
+    mt_pump(c, 4);
+    return 1;
+}
+
+static void mt_top_destroy(MtTop *t) {
+    if (t == NULL) return;
+    if (t->tl != NULL) xdg_toplevel_destroy(t->tl);
+    if (t->xs != NULL) xdg_surface_destroy(t->xs);
+    if (t->surface != NULL) wl_surface_destroy(t->surface);
+    if (t->shm_active) mt_shm_destroy(&t->shm);
+    t->tl = NULL; t->xs = NULL; t->surface = NULL; t->shm_active = 0;
+}
+
+/* ========================================================================= */
+/* 1. Input-method popup surface                                             */
+/* ========================================================================= */
+
+typedef struct MtTi {
+    int enter, leave, done_count;
+    uint32_t done_serial;
+} MtTi;
+
+static void mt_ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *s) {
+    (void)ti; (void)s; ((MtTi *)d)->enter++;
+}
+static void mt_ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *s) {
+    (void)ti; (void)s; ((MtTi *)d)->leave++;
+}
+static void mt_ti_preedit(void *d, struct zwp_text_input_v3 *ti, const char *text,
+                          int32_t b, int32_t e) {
+    (void)d; (void)ti; (void)text; (void)b; (void)e;
+}
+static void mt_ti_commit(void *d, struct zwp_text_input_v3 *ti, const char *text) {
+    (void)d; (void)ti; (void)text;
+}
+static void mt_ti_delete(void *d, struct zwp_text_input_v3 *ti, uint32_t a, uint32_t b) {
+    (void)d; (void)ti; (void)a; (void)b;
+}
+static void mt_ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
+    (void)ti; MtTi *st = d; st->done_count++; st->done_serial = serial;
+}
+static const struct zwp_text_input_v3_listener mt_ti_listener = {
+    .enter = mt_ti_enter, .leave = mt_ti_leave, .preedit_string = mt_ti_preedit,
+    .commit_string = mt_ti_commit, .delete_surrounding_text = mt_ti_delete,
+    .done = mt_ti_done,
+};
+
+typedef struct MtIm {
+    int activate, deactivate, done;
+    int rect_count;
+} MtIm;
+static void mt_im_activate(void *d, struct zwp_input_method_v2 *im) {
+    (void)im; ((MtIm *)d)->activate++;
+}
+static void mt_im_deactivate(void *d, struct zwp_input_method_v2 *im) {
+    (void)im; ((MtIm *)d)->deactivate++;
+}
+static void mt_im_surrounding(void *d, struct zwp_input_method_v2 *im, const char *t,
+                              uint32_t c, uint32_t a) {
+    (void)d; (void)im; (void)t; (void)c; (void)a;
+}
+static void mt_im_cause(void *d, struct zwp_input_method_v2 *im, uint32_t c) {
+    (void)d; (void)im; (void)c;
+}
+static void mt_im_content(void *d, struct zwp_input_method_v2 *im, uint32_t h, uint32_t p) {
+    (void)d; (void)im; (void)h; (void)p;
+}
+static void mt_im_done(void *d, struct zwp_input_method_v2 *im) {
+    (void)im; ((MtIm *)d)->done++;
+}
+static void mt_im_unavailable(void *d, struct zwp_input_method_v2 *im) {
+    (void)d; (void)im;
+}
+static const struct zwp_input_method_v2_listener mt_im_listener = {
+    .activate = mt_im_activate, .deactivate = mt_im_deactivate,
+    .surrounding_text = mt_im_surrounding, .text_change_cause = mt_im_cause,
+    .content_type = mt_im_content, .done = mt_im_done, .unavailable = mt_im_unavailable,
+};
+static void mt_popup_rect(void *d, struct zwp_input_popup_surface_v2 *p, int32_t x, int32_t y,
+                          int32_t w, int32_t ht) {
+    (void)p; (void)x; (void)y; (void)w; (void)ht; ((MtIm *)d)->rect_count++;
+}
+static const struct zwp_input_popup_surface_v2_listener mt_popup_listener = {
+    .text_input_rectangle = mt_popup_rect,
+};
+
+static int mt_pixel_is(const uint8_t *px, int stride, int x, int y, int r, int g, int b) {
+    const uint8_t *p = px + (size_t)y * (size_t)stride + (size_t)x * 4u;
+    return p[0] == (uint8_t)r && p[1] == (uint8_t)g && p[2] == (uint8_t)b;
+}
+
+int32_t wmwl_test_im_popup(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    MtClient ca, cb;
+    MtTop top;
+    memset(&ca, 0, sizeof ca);
+    memset(&cb, 0, sizeof cb);
+    memset(&top, 0, sizeof top);
+    struct zwp_text_input_manager_v3 *tim = NULL;
+    struct zwp_text_input_v3 *ti = NULL;
+    struct zwp_input_method_manager_v2 *imm = NULL;
+    struct zwp_input_method_v2 *im = NULL;
+    struct wl_surface *popup_surface = NULL;
+    struct zwp_input_popup_surface_v2 *popup = NULL;
+    MtShm popup_shm;
+    memset(&popup_shm, 0, sizeof popup_shm);
+    popup_shm.fd = -1;
+    MtTi tis;
+    MtIm ims;
+    memset(&tis, 0, sizeof tis);
+    memset(&ims, 0, sizeof ims);
+    int32_t rc = 0;
+    uint8_t *px = NULL;
+    size_t px_len = (size_t)h->width * (size_t)h->height * 4u;
+    if (!mt_open(h, handle, &ca)) return -1;
+    if (!mt_top_create(&ca, &top, "ime-test", 60, 40, 160, 120, 0xFF202020u)) goto out;
+    px = malloc(px_len);
+    if (px == NULL) goto out;
+    if (!capture_scene_rgba(h, 0, 0, h->width, h->height, px)) { rc = -1; goto out; }
+    if (!mt_pixel_is(px, h->width * 4, 85, 55, 0x20, 0x20, 0x20)) goto out;
+
+    if (!mt_open(h, handle, &cb)) goto out;
+    tim = mt_bind(&ca, "zwp_text_input_manager_v3", &zwp_text_input_manager_v3_interface, 1);
+    if (tim == NULL || ca.seat == NULL) goto out;
+    ti = zwp_text_input_manager_v3_get_text_input(tim, ca.seat);
+    zwp_text_input_v3_add_listener(ti, &mt_ti_listener, &tis);
+    wmwl_focus(handle, top.win);
+    mt_pump(&ca, 4);
+    if (tis.enter < 1) goto out;
+    zwp_text_input_v3_enable(ti);
+    zwp_text_input_v3_set_cursor_rectangle(ti, 20, 10, 4, 20);
+    zwp_text_input_v3_commit(ti);
+    mt_pump(&ca, 4);
+    if (tis.done_count < 1) goto out;
+
+    imm = mt_bind(&cb, "zwp_input_method_manager_v2", &zwp_input_method_manager_v2_interface, 1);
+    if (imm == NULL || cb.seat == NULL) goto out;
+    im = zwp_input_method_manager_v2_get_input_method(imm, cb.seat);
+    zwp_input_method_v2_add_listener(im, &mt_im_listener, &ims);
+    mt_pump(&cb, 6);
+    if (ims.activate < 1) goto out;
+
+    popup_surface = wl_compositor_create_surface(cb.compositor);
+    popup = zwp_input_method_v2_get_input_popup_surface(im, popup_surface);
+    if (popup == NULL) goto out;
+    zwp_input_popup_surface_v2_add_listener(popup, &mt_popup_listener, &ims);
+    if (!mt_shm_create(&cb, &popup_shm, 40, 16, WL_SHM_FORMAT_ARGB8888, 0xFF00CC00u))
+        goto out;
+    wl_surface_attach(popup_surface, popup_shm.buffer, 0, 0);
+    wl_surface_damage(popup_surface, 0, 0, 40, 16);
+    wl_surface_commit(popup_surface);
+    mt_pump(&cb, 4);
+    mt_pump(&ca, 4);
+    if (ims.rect_count < 1) goto out;
+    if (!capture_scene_rgba(h, 0, 0, h->width, h->height, px)) { rc = -1; goto out; }
+    /* Popup is positioned at parent surface origin (60,40) + cursor rect (20,10). */
+    if (!mt_pixel_is(px, h->width * 4, 85, 55, 0, 0xCC, 0)) goto out;
+    if (!mt_pixel_is(px, h->width * 4, 150, 55, 0x20, 0x20, 0x20)) goto out;
+    /* Deactivating the text input hides the popup again. */
+    zwp_text_input_v3_disable(ti);
+    zwp_text_input_v3_commit(ti);
+    mt_pump(&ca, 6);
+    mt_pump(&cb, 6);
+    if (!capture_scene_rgba(h, 0, 0, h->width, h->height, px)) { rc = -1; goto out; }
+    if (!mt_pixel_is(px, h->width * 4, 85, 55, 0x20, 0x20, 0x20)) goto out;
+    rc = 1;
+out:
+    free(px);
+    if (popup != NULL) zwp_input_popup_surface_v2_destroy(popup);
+    if (popup_surface != NULL) wl_surface_destroy(popup_surface);
+    if (popup_shm.buffer != NULL || popup_shm.data != NULL) mt_shm_destroy(&popup_shm);
+    if (im != NULL) zwp_input_method_v2_destroy(im);
+    if (imm != NULL) zwp_input_method_manager_v2_destroy(imm);
+    if (ti != NULL) zwp_text_input_v3_destroy(ti);
+    if (tim != NULL) zwp_text_input_manager_v3_destroy(tim);
+    mt_top_destroy(&top);
+    mt_close(&cb);
+    mt_close(&ca);
+    return rc;
+}
+
+/* ========================================================================= */
+/* 2. ext-image-copy-capture-v1                                              */
+/* ========================================================================= */
+
+typedef struct MtSession {
+    int buffer_size_events;
+    uint32_t w, h;
+    int shm_format_events;
+    uint32_t format;
+    int done;
+    int stopped;
+    int dmabuf;
+} MtSession;
+
+static void mt_ses_size(void *d, struct ext_image_copy_capture_session_v1 *s,
+                        uint32_t w, uint32_t h) {
+    (void)s; MtSession *st = d; st->w = w; st->h = h; st->buffer_size_events++;
+}
+static void mt_ses_shm(void *d, struct ext_image_copy_capture_session_v1 *s, uint32_t fmt) {
+    (void)s; MtSession *st = d; st->format = fmt; st->shm_format_events++;
+}
+static void mt_ses_dma_dev(void *d, struct ext_image_copy_capture_session_v1 *s,
+                           struct wl_array *a) {
+    (void)s; (void)a; ((MtSession *)d)->dmabuf++;
+}
+static void mt_ses_dma_fmt(void *d, struct ext_image_copy_capture_session_v1 *s,
+                           uint32_t f, struct wl_array *a) {
+    (void)s; (void)f; (void)a; ((MtSession *)d)->dmabuf++;
+}
+static void mt_ses_done(void *d, struct ext_image_copy_capture_session_v1 *s) {
+    (void)s; ((MtSession *)d)->done++;
+}
+static void mt_ses_stopped(void *d, struct ext_image_copy_capture_session_v1 *s) {
+    (void)s; ((MtSession *)d)->stopped++;
+}
+static const struct ext_image_copy_capture_session_v1_listener mt_session_listener = {
+    .buffer_size = mt_ses_size, .shm_format = mt_ses_shm,
+    .dmabuf_device = mt_ses_dma_dev, .dmabuf_format = mt_ses_dma_fmt,
+    .done = mt_ses_done, .stopped = mt_ses_stopped,
+};
+
+typedef struct MtFrame {
+    int transform;
+    uint32_t transform_value;
+    int damage_events;
+    uint32_t dx, dy, dw, dh;
+    int presentation;
+    int ready;
+    int failed;
+    uint32_t failure_reason;
+} MtFrame;
+
+static void mt_fr_transform(void *d, struct ext_image_copy_capture_frame_v1 *f, uint32_t t) {
+    (void)f; MtFrame *st = d; st->transform++; st->transform_value = t;
+}
+static void mt_fr_damage(void *d, struct ext_image_copy_capture_frame_v1 *f,
+                         int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)f; MtFrame *st = d; st->damage_events++; st->dx = (uint32_t)x; st->dy = (uint32_t)y;
+    st->dw = (uint32_t)w; st->dh = (uint32_t)h;
+}
+static void mt_fr_time(void *d, struct ext_image_copy_capture_frame_v1 *f,
+                       uint32_t a, uint32_t b, uint32_t c) {
+    (void)f; (void)a; (void)b; (void)c; ((MtFrame *)d)->presentation++;
+}
+static void mt_fr_ready(void *d, struct ext_image_copy_capture_frame_v1 *f) {
+    (void)f; ((MtFrame *)d)->ready++;
+}
+static void mt_fr_failed(void *d, struct ext_image_copy_capture_frame_v1 *f, uint32_t reason) {
+    (void)f; MtFrame *st = d; st->failed++; st->failure_reason = reason;
+}
+static const struct ext_image_copy_capture_frame_v1_listener mt_frame_listener = {
+    .transform = mt_fr_transform, .damage = mt_fr_damage, .presentation_time = mt_fr_time,
+    .ready = mt_fr_ready, .failed = mt_fr_failed,
+};
+
+typedef struct MtCursorSess {
+    int enter, leave, position, hotspot;
+    int32_t px, py, hx, hy;
+} MtCursorSess;
+static void mt_cs_enter(void *d, struct ext_image_copy_capture_cursor_session_v1 *s) {
+    (void)s; ((MtCursorSess *)d)->enter++;
+}
+static void mt_cs_leave(void *d, struct ext_image_copy_capture_cursor_session_v1 *s) {
+    (void)s; ((MtCursorSess *)d)->leave++;
+}
+static void mt_cs_pos(void *d, struct ext_image_copy_capture_cursor_session_v1 *s,
+                      int32_t x, int32_t y) {
+    (void)s; MtCursorSess *st = d; st->position++; st->px = x; st->py = y;
+}
+static void mt_cs_hotspot(void *d, struct ext_image_copy_capture_cursor_session_v1 *s,
+                          int32_t x, int32_t y) {
+    (void)s; MtCursorSess *st = d; st->hotspot++; st->hx = x; st->hy = y;
+}
+static const struct ext_image_copy_capture_cursor_session_v1_listener mt_cursor_sess_listener = {
+    .enter = mt_cs_enter, .leave = mt_cs_leave, .position = mt_cs_pos, .hotspot = mt_cs_hotspot,
+};
+
+typedef struct MtForeignHandle {
+    struct ext_foreign_toplevel_handle_v1 *handle;
+    char title[128];
+    int done;
+    int closed;
+} MtForeignHandle;
+static void mt_fh_closed(void *d, struct ext_foreign_toplevel_handle_v1 *h) {
+    (void)h; ((MtForeignHandle *)d)->closed++;
+}
+static void mt_fh_done(void *d, struct ext_foreign_toplevel_handle_v1 *h) {
+    (void)h; ((MtForeignHandle *)d)->done++;
+}
+static void mt_fh_title(void *d, struct ext_foreign_toplevel_handle_v1 *h, const char *t) {
+    (void)h; MtForeignHandle *fh = d;
+    if (t != NULL) snprintf(fh->title, sizeof fh->title, "%s", t);
+}
+static void mt_fh_app_id(void *d, struct ext_foreign_toplevel_handle_v1 *h, const char *a) {
+    (void)d; (void)h; (void)a;
+}
+static void mt_fh_identifier(void *d, struct ext_foreign_toplevel_handle_v1 *h, const char *i) {
+    (void)d; (void)h; (void)i;
+}
+static const struct ext_foreign_toplevel_handle_v1_listener mt_fh_listener = {
+    .closed = mt_fh_closed, .done = mt_fh_done, .title = mt_fh_title,
+    .app_id = mt_fh_app_id, .identifier = mt_fh_identifier,
+};
+static void mt_ftl_toplevel(void *d, struct ext_foreign_toplevel_list_v1 *l,
+                            struct ext_foreign_toplevel_handle_v1 *h) {
+    (void)l;
+    MtForeignHandle *fh = d;
+    fh->handle = h;
+    ext_foreign_toplevel_handle_v1_add_listener(h, &mt_fh_listener, fh);
+}
+static void mt_ftl_finished(void *d, struct ext_foreign_toplevel_list_v1 *l) {
+    (void)d; (void)l;
+}
+static const struct ext_foreign_toplevel_list_v1_listener mt_ftl_listener = {
+    .toplevel = mt_ftl_toplevel, .finished = mt_ftl_finished,
+};
+
+static int mt_capture_output_session(MtClient *c, MtTop *optional_top,
+                                     struct ext_image_copy_capture_manager_v1 *mgr,
+                                     struct ext_image_capture_source_v1 *source,
+                                     uint32_t expect_w, uint32_t expect_h,
+                                     int check_output_bar, int check_toplevel_color) {
+    struct ext_image_copy_capture_session_v1 *ses =
+        ext_image_copy_capture_manager_v1_create_session(mgr, source, 0);
+    if (ses == NULL) return 0;
+    MtSession ss;
+    memset(&ss, 0, sizeof ss);
+    ext_image_copy_capture_session_v1_add_listener(ses, &mt_session_listener, &ss);
+    mt_pump(c, 6);
+    if (!ss.done || ss.buffer_size_events != 1 || ss.w != expect_w || ss.h != expect_h
+        || ss.shm_format_events < 1 || ss.format != WL_SHM_FORMAT_XRGB8888 || ss.dmabuf != 0) {
+        fprintf(stderr, "instantwm[test]: capture constraints w=%u h=%u done=%d fmt=%u/%d\n",
+                ss.w, ss.h, ss.done, ss.format, ss.shm_format_events);
+        return 0;
+    }
+    MtShm shm;
+    memset(&shm, 0, sizeof shm);
+    shm.fd = -1;
+    if (!mt_shm_create(c, &shm, (int32_t)expect_w, (int32_t)expect_h,
+                       WL_SHM_FORMAT_XRGB8888, 0u)) return 0;
+    struct ext_image_copy_capture_frame_v1 *frame =
+        ext_image_copy_capture_session_v1_create_frame(ses);
+    MtFrame fs;
+    memset(&fs, 0, sizeof fs);
+    ext_image_copy_capture_frame_v1_add_listener(frame, &mt_frame_listener, &fs);
+    ext_image_copy_capture_frame_v1_attach_buffer(frame, shm.buffer);
+    ext_image_copy_capture_frame_v1_damage_buffer(frame, 0, 0, (int32_t)expect_w, (int32_t)expect_h);
+    ext_image_copy_capture_frame_v1_capture(frame);
+    mt_pump(c, 8);
+    int ok = 1;
+    if (fs.failed != 0 || fs.ready != 1 || fs.transform != 1 || fs.transform_value != 0
+        || fs.damage_events < 1 || fs.presentation != 1) {
+        fprintf(stderr, "instantwm[test]: capture frame ready=%d failed=%d reason=%u\n",
+                fs.ready, fs.failed, fs.failure_reason);
+        ok = 0;
+    } else if (check_output_bar) {
+        /* red bar at (0..64, 0..10), background dark below it */
+        const uint8_t *p = shm.data + ((size_t)5 * expect_w + 5u) * 4u;
+        const uint8_t *q = shm.data + ((size_t)20 * expect_w + 5u) * 4u;
+        int red = p[2] > 200 && p[1] < 60 && p[0] < 60;
+        int dark = q[2] < 80 && q[1] < 80 && q[0] < 80;
+        if (!red || !dark) {
+            fprintf(stderr, "instantwm[test]: output capture pixels %02x%02x%02x / %02x%02x%02x\n",
+                    p[0], p[1], p[2], q[0], q[1], q[2]);
+            ok = 0;
+        }
+    } else if (check_toplevel_color) {
+        const uint8_t *p = shm.data + ((size_t)(expect_h / 2u) * expect_w + expect_w / 2u) * 4u;
+        if (!(p[0] > 200 && p[1] < 60 && p[2] < 60)) {
+            fprintf(stderr, "instantwm[test]: toplevel capture pixel %02x%02x%02x\n",
+                    p[0], p[1], p[2]);
+            ok = 0;
+        }
+    }
+    ext_image_copy_capture_frame_v1_destroy(frame);
+    mt_pump(c, 2);
+    if (ok) {
+        /* Wrong-size buffer must produce failed(buffer_constraints), no ready. */
+        MtShm bad;
+        memset(&bad, 0, sizeof bad);
+        bad.fd = -1;
+        if (mt_shm_create(c, &bad, 8, 8, WL_SHM_FORMAT_XRGB8888, 0u)) {
+            struct ext_image_copy_capture_frame_v1 *bf =
+                ext_image_copy_capture_session_v1_create_frame(ses);
+            MtFrame bfs;
+            memset(&bfs, 0, sizeof bfs);
+            ext_image_copy_capture_frame_v1_add_listener(bf, &mt_frame_listener, &bfs);
+            ext_image_copy_capture_frame_v1_attach_buffer(bf, bad.buffer);
+            ext_image_copy_capture_frame_v1_capture(bf);
+            mt_pump(c, 6);
+            if (bfs.failed != 1 || bfs.ready != 0 || bfs.failure_reason
+                != EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS) {
+                fprintf(stderr, "instantwm[test]: bad capture failed=%d ready=%d reason=%u\n",
+                        bfs.failed, bfs.ready, bfs.failure_reason);
+                ok = 0;
+            }
+            ext_image_copy_capture_frame_v1_destroy(bf);
+            mt_shm_destroy(&bad);
+        }
+    }
+    if (optional_top != NULL) {
+        /* Session stopped notification when a foreign toplevel disappears is
+         * verified by the caller after this helper returns; here just report
+         * the session alive state via ss.stopped. */
+        (void)optional_top;
+    }
+    mt_shm_destroy(&shm);
+    return ok;
+}
+
+int32_t wmwl_test_image_capture(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    MtClient c;
+    MtTop top;
+    memset(&c, 0, sizeof c);
+    memset(&top, 0, sizeof top);
+    struct ext_image_copy_capture_manager_v1 *mgr = NULL;
+    struct ext_output_image_capture_source_manager_v1 *osrc_mgr = NULL;
+    struct ext_foreign_toplevel_image_capture_source_manager_v1 *fsrc_mgr = NULL;
+    struct ext_foreign_toplevel_list_v1 *ftl = NULL;
+    struct ext_image_capture_source_v1 *src_out = NULL;
+    struct ext_image_capture_source_v1 *src_top = NULL;
+    struct ext_image_copy_capture_session_v1 *top_session = NULL;
+    struct ext_image_copy_capture_session_v1 *cursor_ses = NULL;
+    struct ext_image_copy_capture_cursor_session_v1 *cs = NULL;
+    struct wl_pointer *pointer = NULL;
+    MtForeignHandle fh;
+    MtCursorSess css;
+    MtSession top_ss;
+    MtShm cursor_shm;
+    memset(&fh, 0, sizeof fh);
+    memset(&css, 0, sizeof css);
+    memset(&top_ss, 0, sizeof top_ss);
+    memset(&cursor_shm, 0, sizeof cursor_shm);
+    cursor_shm.fd = -1;
+    int32_t rc = 0;
+    if (!mt_open(h, handle, &c)) return -1;
+    mgr = mt_bind(&c, "ext_image_copy_capture_manager_v1",
+                  &ext_image_copy_capture_manager_v1_interface, 1);
+    osrc_mgr = mt_bind(&c, "ext_output_image_capture_source_manager_v1",
+                       &ext_output_image_capture_source_manager_v1_interface, 1);
+    fsrc_mgr = mt_bind(&c, "ext_foreign_toplevel_image_capture_source_manager_v1",
+                       &ext_foreign_toplevel_image_capture_source_manager_v1_interface, 1);
+    if (mgr == NULL || osrc_mgr == NULL || fsrc_mgr == NULL || c.output == NULL) goto out;
+
+    /* Known red bar for output pixel verification. */
+    uint32_t bar = wmwl_create_bar(handle, 0, 0, 64, 10);
+    if (bar == 0) goto out;
+    if (!wmwl_draw_begin(handle, bar, 64, 10)) goto out;
+    if (!wmwl_draw_rect(handle, 0, 0, 64, 10, 0xFFFF0000u)) goto out;
+    if (!wmwl_draw_present(handle, bar)) goto out;
+
+    /* Output source session. */
+    src_out = ext_output_image_capture_source_manager_v1_create_source(osrc_mgr, c.output);
+    if (src_out == NULL) goto out;
+    if (!mt_capture_output_session(&c, NULL, mgr, src_out, (uint32_t)h->width,
+                                   (uint32_t)h->height, 1, 0)) {
+        /* capture needs GL: probe once to decide skip vs fail */
+        uint8_t probe[4];
+        if (!capture_scene_rgba(h, 0, 0, 1, 1, probe)) { rc = -1; goto out; }
+        goto out;
+    }
+
+    /* Foreign-toplevel source: map a blue 80x60 toplevel. */
+    if (!mt_top_create(&c, &top, "capture-target", 120, 30, 80, 60, 0xFF0000FFu)) goto out;
+    ftl = mt_bind(&c, "ext_foreign_toplevel_list_v1", &ext_foreign_toplevel_list_v1_interface, 1);
+    if (ftl == NULL) goto out;
+    ext_foreign_toplevel_list_v1_add_listener(ftl, &mt_ftl_listener, &fh);
+    mt_pump(&c, 6);
+    if (fh.handle == NULL || strcmp(fh.title, "capture-target") != 0) goto out;
+    src_top = ext_foreign_toplevel_image_capture_source_manager_v1_create_source(fsrc_mgr, fh.handle);
+    if (src_top == NULL) goto out;
+    top_session = ext_image_copy_capture_manager_v1_create_session(mgr, src_top, 0);
+    if (top_session == NULL) goto out;
+    ext_image_copy_capture_session_v1_add_listener(top_session, &mt_session_listener, &top_ss);
+    /* Reuse a fresh session through a tiny direct capture (helper creates its own
+     * session; instead drive this session directly to also observe `stopped`). */
+    mt_pump(&c, 4);
+    if (!top_ss.done || top_ss.w != 80u || top_ss.h != 60u) goto out;
+    {
+        MtShm tshm;
+        memset(&tshm, 0, sizeof tshm);
+        tshm.fd = -1;
+        if (!mt_shm_create(&c, &tshm, 80, 60, WL_SHM_FORMAT_XRGB8888, 0u)) goto out;
+        struct ext_image_copy_capture_frame_v1 *tf =
+            ext_image_copy_capture_session_v1_create_frame(top_session);
+        MtFrame tfs;
+        memset(&tfs, 0, sizeof tfs);
+        ext_image_copy_capture_frame_v1_add_listener(tf, &mt_frame_listener, &tfs);
+        ext_image_copy_capture_frame_v1_attach_buffer(tf, tshm.buffer);
+        ext_image_copy_capture_frame_v1_damage_buffer(tf, 0, 0, 80, 60);
+        ext_image_copy_capture_frame_v1_capture(tf);
+        mt_pump(&c, 8);
+        int ok = tfs.ready == 1 && tfs.failed == 0;
+        if (ok) {
+            const uint8_t *p = tshm.data + ((size_t)30 * 80u + 40u) * 4u;
+            /* Scene content is blue (RGBA 0,0,255); the captured shm buffer
+             * is XRGB8888 memory order B,G,R,X -> p[0] is blue. */
+            ok = p[0] > 200 && p[1] < 60 && p[2] < 60;
+            if (!ok) fprintf(stderr, "instantwm[test]: foreign toplevel pixel %02x%02x%02x\n",
+                             p[0], p[1], p[2]);
+        }
+        ext_image_copy_capture_frame_v1_destroy(tf);
+        mt_shm_destroy(&tshm);
+        if (!ok) goto out;
+    }
+
+    /* Pointer cursor session + cursor capture session (built-in cursor bitmap). */
+    if (c.seat != NULL) {
+        pointer = wl_seat_get_pointer(c.seat);
+        mt_pump(&c, 2);
+    }
+    if (pointer != NULL) {
+        cs = ext_image_copy_capture_manager_v1_create_pointer_cursor_session(mgr, src_out, pointer);
+        if (cs == NULL) goto out;
+        ext_image_copy_capture_cursor_session_v1_add_listener(cs, &mt_cursor_sess_listener, &css);
+        mt_pump(&c, 6);
+        if (css.enter < 1 || css.position < 1 || css.hotspot < 1) goto out;
+        cursor_ses = ext_image_copy_capture_cursor_session_v1_get_capture_session(cs);
+        if (cursor_ses == NULL) goto out;
+        MtSession cur_ss;
+        memset(&cur_ss, 0, sizeof cur_ss);
+        ext_image_copy_capture_session_v1_add_listener(cursor_ses, &mt_session_listener, &cur_ss);
+        mt_pump(&c, 4);
+        if (!cur_ss.done || cur_ss.w != 16u || cur_ss.h != 16u
+            || cur_ss.format != WL_SHM_FORMAT_ARGB8888) goto out;
+        if (!mt_shm_create(&c, &cursor_shm, 16, 16, WL_SHM_FORMAT_ARGB8888, 0u)) goto out;
+        struct ext_image_copy_capture_frame_v1 *cf =
+            ext_image_copy_capture_session_v1_create_frame(cursor_ses);
+        MtFrame cfs;
+        memset(&cfs, 0, sizeof cfs);
+        ext_image_copy_capture_frame_v1_add_listener(cf, &mt_frame_listener, &cfs);
+        ext_image_copy_capture_frame_v1_attach_buffer(cf, cursor_shm.buffer);
+        ext_image_copy_capture_frame_v1_damage_buffer(cf, 0, 0, 16, 16);
+        ext_image_copy_capture_frame_v1_capture(cf);
+        mt_pump(&c, 6);
+        if (cfs.ready != 1 || cfs.failed != 0) goto out;
+        int any = 0;
+        for (int i = 0; i < 256; i++) {
+            if (cursor_shm.data[i * 4 + 3] != 0) { any = 1; break; }
+        }
+        if (!any) goto out;
+        ext_image_copy_capture_frame_v1_destroy(cf);
+    }
+
+    /* Destroying the toplevel stops its capture session. */
+    mt_top_destroy(&top);
+    mt_pump(&c, 8);
+    if (top_ss.stopped < 1) {
+        fprintf(stderr, "instantwm[test]: toplevel capture not stopped (stopped=%d)\n",
+                top_ss.stopped);
+        goto out;
+    }
+    rc = 1;
+out:
+    if (top_session != NULL) ext_image_copy_capture_session_v1_destroy(top_session);
+    if (cursor_ses != NULL) ext_image_copy_capture_session_v1_destroy(cursor_ses);
+    if (cs != NULL) ext_image_copy_capture_cursor_session_v1_destroy(cs);
+    if (pointer != NULL) wl_pointer_destroy(pointer);
+    if (cursor_shm.buffer != NULL || cursor_shm.data != NULL) mt_shm_destroy(&cursor_shm);
+    if (top.surface != NULL) mt_top_destroy(&top);
+    if (src_top != NULL) ext_image_capture_source_v1_destroy(src_top);
+    if (src_out != NULL) ext_image_capture_source_v1_destroy(src_out);
+    if (ftl != NULL) ext_foreign_toplevel_list_v1_destroy(ftl);
+    if (fsrc_mgr != NULL) ext_foreign_toplevel_image_capture_source_manager_v1_destroy(fsrc_mgr);
+    if (osrc_mgr != NULL) ext_output_image_capture_source_manager_v1_destroy(osrc_mgr);
+    if (mgr != NULL) ext_image_copy_capture_manager_v1_destroy(mgr);
+    mt_close(&c);
+    return rc;
+}
+
+/* ========================================================================= */
+/* 3. wlr-gamma-control-unstable-v1                                          */
+/* ========================================================================= */
+
+typedef struct MtGamma {
+    int failed;
+    int size_events;
+    uint32_t size;
+} MtGamma;
+static void mt_gamma_size(void *d, struct zwlr_gamma_control_v1 *g, uint32_t size) {
+    (void)g; MtGamma *st = d; st->size = size; st->size_events++;
+}
+static void mt_gamma_failed(void *d, struct zwlr_gamma_control_v1 *g) {
+    (void)g; ((MtGamma *)d)->failed++;
+}
+static const struct zwlr_gamma_control_v1_listener mt_gamma_listener = {
+    .gamma_size = mt_gamma_size, .failed = mt_gamma_failed,
+};
+
+int32_t wmwl_test_gamma(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    MtClient c1, c2, c3;
+    memset(&c1, 0, sizeof c1); memset(&c2, 0, sizeof c2); memset(&c3, 0, sizeof c3);
+    struct zwlr_gamma_control_manager_v1 *m1 = NULL, *m2 = NULL, *m3 = NULL;
+    struct zwlr_gamma_control_v1 *g1 = NULL, *g2 = NULL, *g3 = NULL;
+    MtGamma s1, s2, s3;
+    memset(&s1, 0, sizeof s1); memset(&s2, 0, sizeof s2); memset(&s3, 0, sizeof s3);
+    int32_t rc = 0;
+    int stage = 0;
+    if (!mt_open(h, handle, &c1)) return -1;
+    m1 = mt_bind(&c1, "zwlr_gamma_control_manager_v1",
+                 &zwlr_gamma_control_manager_v1_interface, 1);
+    if (m1 == NULL || c1.output == NULL) goto out;
+    stage = 1;
+    g1 = zwlr_gamma_control_manager_v1_get_gamma_control(m1, c1.output);
+    zwlr_gamma_control_v1_add_listener(g1, &mt_gamma_listener, &s1);
+    mt_pump(&c1, 6);
+    if (s1.size_events != 1 || s1.size != 256u || s1.failed != 0) goto out;
+    stage = 2;
+
+    /* Exclusive: second control fails on the same output. */
+    if (!mt_open(h, handle, &c2)) goto out;
+    m2 = mt_bind(&c2, "zwlr_gamma_control_manager_v1",
+                 &zwlr_gamma_control_manager_v1_interface, 1);
+    if (m2 == NULL || c2.output == NULL) goto out;
+    g2 = zwlr_gamma_control_manager_v1_get_gamma_control(m2, c2.output);
+    zwlr_gamma_control_v1_add_listener(g2, &mt_gamma_listener, &s2);
+    mt_pump(&c2, 6);
+    if (s2.failed != 1 || s2.size_events != 0) { fprintf(stderr, "gamma2 failed=%d size=%d\n", s2.failed, s2.size_events); goto out; }
+    stage = 3;
+
+    /* Valid table: cached in the host and queried back exactly. */
+    size_t tsize = 3u * 256u * 2u;
+    int fd = memfd_create("instantwm-gamma", MFD_CLOEXEC);
+    if (fd < 0) goto out;
+    if (ftruncate(fd, (off_t)tsize) != 0) { close(fd); goto out; }
+    uint16_t *tab = mmap(NULL, tsize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (tab == MAP_FAILED) { close(fd); goto out; }
+    for (uint32_t ch = 0; ch < 3u; ch++) {
+        for (uint32_t i = 0; i < 256u; i++)
+            tab[ch * 256u + i] = (uint16_t)(ch * 20000u + i * 100u);
+    }
+    munmap(tab, tsize);
+    zwlr_gamma_control_v1_set_gamma(g1, fd);
+    mt_pump(&c1, 4);
+    close(fd);
+    if (wmwl_gamma_active(handle) != 1) { fprintf(stderr, "gamma active %d\n", wmwl_gamma_active(handle)); goto out; }
+    uint16_t q[768];
+    if (wmwl_gamma_table(handle, q, 768) != 768) goto out;
+    for (uint32_t ch = 0; ch < 3u; ch++) {
+        for (uint32_t i = 0; i < 256u; i++) {
+            if (q[ch * 256u + i] != (uint16_t)(ch * 20000u + i * 100u)) { fprintf(stderr, "table mismatch ch=%u i=%u got=%u\n", ch, i, q[ch*256u+i]); goto out; }
+        }
+    }
+    stage = 4;
+
+    /* GL gamma post-process: red content must become green with a constant
+     * green LUT. Skipped when capture has no GL context. */
+    {
+        uint32_t bar = wmwl_create_bar(handle, 0, 0, 32, 32);
+        uint8_t px[32 * 32 * 4];
+        if (bar != 0 && wmwl_draw_begin(handle, bar, 32, 32)
+            && wmwl_draw_rect(handle, 0, 0, 32, 32, 0xFFFF0000u)
+            && wmwl_draw_present(handle, bar)
+            && wmwl_capture_rgba(handle, 0, 0, 32, 32, px, sizeof px)) {
+            /* set all-green table */
+            int gfd = memfd_create("instantwm-gamma-green", MFD_CLOEXEC);
+            if (gfd >= 0 && ftruncate(gfd, (off_t)tsize) == 0) {
+                uint16_t *gt = mmap(NULL, tsize, PROT_READ | PROT_WRITE, MAP_SHARED, gfd, 0);
+                if (gt != MAP_FAILED) {
+                    for (uint32_t i = 0; i < 256u; i++) {
+                        gt[0 * 256u + i] = 0u;
+                        gt[1 * 256u + i] = 65535u;
+                        gt[2 * 256u + i] = 0u;
+                    }
+                    munmap(gt, tsize);
+                }
+                zwlr_gamma_control_v1_set_gamma(g1, gfd);
+                mt_pump(&c1, 4);
+                close(gfd);
+                uint8_t px2[32 * 32 * 4];
+                if (wmwl_capture_rgba(handle, 0, 0, 32, 32, px2, sizeof px2)) {
+                    if (!(px2[1] > 200 && px2[0] < 60 && px2[2] < 60)) {
+                        fprintf(stderr, "instantwm[test]: gamma shader pixel %02x%02x%02x\n",
+                                px2[0], px2[1], px2[2]);
+                        goto out;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Destroying the control restores the identity table. */
+    zwlr_gamma_control_v1_destroy(g1);
+    g1 = NULL;
+    mt_pump(&c1, 4);
+    if (wmwl_gamma_active(handle) != 0) { fprintf(stderr, "gamma not restored after destroy\n"); goto out; }
+    stage = 5;
+
+    /* Invalid table size posts invalid_gamma and drops that client. */
+    stage = 51;
+    if (!mt_open(h, handle, &c3)) goto out;
+    stage = 52;
+    m3 = mt_bind(&c3, "zwlr_gamma_control_manager_v1",
+                 &zwlr_gamma_control_manager_v1_interface, 1);
+    if (m3 == NULL || c3.output == NULL) goto out;
+    stage = 53;
+    g3 = zwlr_gamma_control_manager_v1_get_gamma_control(m3, c3.output);
+    zwlr_gamma_control_v1_add_listener(g3, &mt_gamma_listener, &s3);
+    stage = 54;
+    mt_pump(&c3, 4);
+    if (s3.size_events != 1) { fprintf(stderr, "c3 size=%d failed=%d alive=%d\n", s3.size_events, s3.failed, c3.alive); goto out; }
+    stage = 55;
+    int badfd = memfd_create("instantwm-gamma-bad", MFD_CLOEXEC);
+    if (badfd < 0) goto out;
+    if (ftruncate(badfd, 16) != 0) { close(badfd); goto out; }
+    zwlr_gamma_control_v1_set_gamma(g3, badfd);
+    mt_pump(&c3, 8);
+    close(badfd);
+    if (c3.alive) {
+        fprintf(stderr, "gamma invalid table did not disconnect client\n");
+        goto out;
+    }
+    g3 = NULL;
+    /* Server still alive and control slot free for a follow-up client. */
+    if (wmwl_gamma_active(handle) != 0) goto out;
+    stage = 6;
+    rc = 1;
+out:
+    if (rc == 0) fprintf(stderr, "gamma failed at stage %d\n", stage);
+    if (g1 != NULL) zwlr_gamma_control_v1_destroy(g1);
+    if (g2 != NULL) zwlr_gamma_control_v1_destroy(g2);
+    if (g3 != NULL) zwlr_gamma_control_v1_destroy(g3);
+    if (m1 != NULL) zwlr_gamma_control_manager_v1_destroy(m1);
+    if (m2 != NULL) zwlr_gamma_control_manager_v1_destroy(m2);
+    if (m3 != NULL) zwlr_gamma_control_manager_v1_destroy(m3);
+    mt_close(&c3);
+    mt_close(&c2);
+    mt_close(&c1);
+    return rc;
+}
+
+/* ========================================================================= */
+/* 4. wp_drm_lease_v1                                                        */
+/* ========================================================================= */
+
+typedef struct MtLeaseConn {
+    char name[64];
+    char desc[128];
+    uint32_t id;
+    int id_events;
+    int done_events;
+} MtLeaseConn;
+
+typedef struct MtLeaseDev {
+    int drm_fd_events;
+    int connector_events;
+    int done_events;
+    int released_events;
+    struct wp_drm_lease_connector_v1 *connectors[8];
+    MtLeaseConn conns[8];
+    int con_count;
+} MtLeaseDev;
+
+static void mt_lc_name(void *d, struct wp_drm_lease_connector_v1 *c, const char *n) {
+    (void)c; if (n != NULL) snprintf(((MtLeaseConn *)d)->name, 64, "%s", n);
+}
+static void mt_lc_desc(void *d, struct wp_drm_lease_connector_v1 *c, const char *s) {
+    (void)c; if (s != NULL) snprintf(((MtLeaseConn *)d)->desc, 128, "%s", s);
+}
+static void mt_lc_id(void *d, struct wp_drm_lease_connector_v1 *c, uint32_t id) {
+    (void)c; MtLeaseConn *lc = d; lc->id = id; lc->id_events++;
+}
+static void mt_lc_done(void *d, struct wp_drm_lease_connector_v1 *c) {
+    (void)c; ((MtLeaseConn *)d)->done_events++;
+}
+static const struct wp_drm_lease_connector_v1_listener mt_lc_listener = {
+    .name = mt_lc_name, .description = mt_lc_desc,
+    .connector_id = mt_lc_id, .done = mt_lc_done,
+};
+
+static void mt_ld_drm_fd(void *d, struct wp_drm_lease_device_v1 *dev, int32_t fd) {
+    (void)dev; MtLeaseDev *ld = d; ld->drm_fd_events++; if (fd >= 0) close(fd);
+}
+static void mt_ld_connector(void *d, struct wp_drm_lease_device_v1 *dev,
+                            struct wp_drm_lease_connector_v1 *id) {
+    (void)dev; MtLeaseDev *ld = d;
+    if (ld->con_count < 8) {
+        int i = ld->con_count++;
+        ld->connectors[i] = id;
+        memset(&ld->conns[i], 0, sizeof ld->conns[i]);
+        wp_drm_lease_connector_v1_add_listener(id, &mt_lc_listener, &ld->conns[i]);
+    }
+    ld->connector_events++;
+}
+static void mt_ld_done(void *d, struct wp_drm_lease_device_v1 *dev) {
+    (void)dev; ((MtLeaseDev *)d)->done_events++;
+}
+static void mt_ld_released(void *d, struct wp_drm_lease_device_v1 *dev) {
+    (void)dev; ((MtLeaseDev *)d)->released_events++;
+}
+static const struct wp_drm_lease_device_v1_listener mt_ld_listener = {
+    .drm_fd = mt_ld_drm_fd, .connector = mt_ld_connector,
+    .done = mt_ld_done, .released = mt_ld_released,
+};
+
+typedef struct MtLeaseResult {
+    int got_fd;
+    int finished;
+} MtLeaseResult;
+static void mt_lease_fd(void *d, struct wp_drm_lease_v1 *l, int32_t fd) {
+    (void)l; MtLeaseResult *r = d; r->got_fd++; if (fd >= 0) close(fd);
+}
+static void mt_lease_finished(void *d, struct wp_drm_lease_v1 *l) {
+    (void)l; ((MtLeaseResult *)d)->finished++;
+}
+static const struct wp_drm_lease_v1_listener mt_lease_listener = {
+    .lease_fd = mt_lease_fd, .finished = mt_lease_finished,
+};
+
+int32_t wmwl_test_drm_lease(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    MtClient c1, c2;
+    memset(&c1, 0, sizeof c1); memset(&c2, 0, sizeof c2);
+    struct wp_drm_lease_device_v1 *dev = NULL;
+    MtLeaseDev ld;
+    memset(&ld, 0, sizeof ld);
+    int32_t rc = 0;
+    int stage = 0;
+    if (!mt_open(h, handle, &c1)) return -1;
+    stage = 1;
+    dev = mt_bind(&c1, "wp_drm_lease_device_v1", &wp_drm_lease_device_v1_interface, 1);
+    if (dev == NULL) goto out;
+    wp_drm_lease_device_v1_add_listener(dev, &mt_ld_listener, &ld);
+    mt_pump(&c1, 6);
+    if (ld.done_events != 1 || ld.connector_events != 0) {
+        fprintf(stderr, "instantwm[test]: lease empty device done=%d conns=%d\n",
+                ld.done_events, ld.connector_events);
+        goto out;
+    }
+    stage = 2;
+    drm_lease_test_offer(h, 77u);
+    mt_pump(&c1, 6);
+    if (ld.connector_events != 1 || ld.con_count != 1 || ld.done_events < 2) { fprintf(stderr, "lease offer conns=%d done=%d\n", ld.connector_events, ld.done_events); goto out; }
+    stage = 3;
+    mt_pump(&c1, 4);
+    MtLeaseConn lc = ld.conns[0];
+    if (lc.id != 77u || strcmp(lc.name, "TEST-77") != 0 || lc.id_events != 1
+        || lc.done_events != 1) { fprintf(stderr, "lease conn id=%u name=%s ev=%d done=%d\n", lc.id, lc.name, lc.id_events, lc.done_events); goto out; }
+    stage = 4;
+
+    /* Lease request on a host without hardware lease support is denied. */
+    struct wp_drm_lease_request_v1 *req =
+        wp_drm_lease_device_v1_create_lease_request(dev);
+    if (req == NULL) goto out;
+    wp_drm_lease_request_v1_request_connector(req, ld.connectors[0]);
+    struct wp_drm_lease_v1 *lease = wp_drm_lease_request_v1_submit(req);
+    if (lease == NULL) goto out;
+    MtLeaseResult lr;
+    memset(&lr, 0, sizeof lr);
+    wp_drm_lease_v1_add_listener(lease, &mt_lease_listener, &lr);
+    mt_pump(&c1, 6);
+    int lease_ok = lr.finished == 1 && lr.got_fd == 0;
+    wp_drm_lease_v1_destroy(lease);
+    if (!lease_ok) { fprintf(stderr, "lease denial finished=%d fd=%d\n", lr.finished, lr.got_fd); goto out; }
+    stage = 5;
+
+    /* Empty lease request is the protocol's empty_lease error. */
+    if (!mt_open(h, handle, &c2)) goto out;
+    struct wp_drm_lease_device_v1 *dev2 =
+        mt_bind(&c2, "wp_drm_lease_device_v1", &wp_drm_lease_device_v1_interface, 1);
+    if (dev2 == NULL) goto out;
+    struct wp_drm_lease_request_v1 *req2 =
+        wp_drm_lease_device_v1_create_lease_request(dev2);
+    if (req2 == NULL) goto out;
+    struct wp_drm_lease_v1 *lease2 = wp_drm_lease_request_v1_submit(req2);
+    (void)lease2;
+    mt_pump(&c2, 8);
+    if (c2.alive) { fprintf(stderr, "empty lease did not disconnect client\n"); goto out; }
+    stage = 6;
+
+    /* Device release answers with released and destroys the object. */
+    wp_drm_lease_device_v1_release(dev);
+    mt_pump(&c1, 6);
+    if (ld.released_events != 1) { fprintf(stderr, "lease release events=%d\n", ld.released_events); goto out; }
+    stage = 7;
+    rc = 1;
+out:
+    if (rc == 0) fprintf(stderr, "lease failed at stage %d\n", stage);
+    mt_close(&c1);
+    mt_close(&c2);
+    return rc;
+}
+
+/* ========================================================================= */
+/* 5. wp_security_context_manager_v1                                         */
+/* ========================================================================= */
+
+static int mt_make_listener_socket(struct sockaddr_un *addr, socklen_t *addr_len) {
+    static unsigned counter = 0;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    memset(addr, 0, sizeof *addr);
+    addr->sun_family = AF_UNIX;
+    int n = snprintf(addr->sun_path + 1, sizeof addr->sun_path - 1,
+                     "instantwm-sec-%d-%u", (int)getpid(), counter++);
+    if (n <= 0) { close(fd); return -1; }
+    *addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1u + (size_t)n);
+    if (bind(fd, (struct sockaddr *)addr, *addr_len) != 0) { close(fd); return -1; }
+    if (listen(fd, 8) != 0) { close(fd); return -1; }
+    return fd;
+}
+
+static int mt_connect_abstract(const struct sockaddr_un *addr, socklen_t addr_len) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (const struct sockaddr *)addr, addr_len) != 0) { close(fd); return -1; }
+    return fd;
+}
+
+int32_t wmwl_test_security_context(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    MtClient creator, sandbox;
+    memset(&creator, 0, sizeof creator);
+    memset(&sandbox, 0, sizeof sandbox);
+    struct wp_security_context_manager_v1 *mgr = NULL;
+    struct wp_security_context_v1 *ctx = NULL;
+    struct sockaddr_un addr;
+    socklen_t addr_len = 0;
+    int lfd = -1;
+    int pipefd[2] = { -1, -1 };
+    int32_t rc = 0;
+    if (!mt_open(h, handle, &creator)) return -1;
+    mgr = mt_bind(&creator, "wp_security_context_manager_v1",
+                  &wp_security_context_manager_v1_interface, 1);
+    if (mgr == NULL) goto out;
+    lfd = mt_make_listener_socket(&addr, &addr_len);
+    if (lfd < 0) goto out;
+    if (pipe2(pipefd, O_CLOEXEC) != 0) goto out;
+    ctx = wp_security_context_manager_v1_create_listener(mgr, lfd, pipefd[0]);
+    if (ctx == NULL) goto out;
+    wp_security_context_v1_set_sandbox_engine(ctx, "org.example.Sandbox");
+    wp_security_context_v1_set_app_id(ctx, "app.test");
+    wp_security_context_v1_set_instance_id(ctx, "instance-1");
+    wp_security_context_v1_commit(ctx);
+    mt_pump(&creator, 4);
+    close(lfd); lfd = -1;
+    close(pipefd[0]); pipefd[0] = -1;
+
+    /* First sandboxed client: globals are filtered and metadata tracked. */
+    int sfd = mt_connect_abstract(&addr, addr_len);
+    if (sfd < 0) goto out;
+    if (!mt_open_fd(h, handle, &sandbox, sfd)) { close(sfd); goto out; }
+    if (!mt_has_global(&sandbox, "wl_compositor") || !mt_has_global(&sandbox, "xdg_wm_base")
+        || sandbox.compositor == NULL || sandbox.shm == NULL) goto out;
+    if (mt_has_global(&sandbox, "wp_security_context_manager_v1")
+        || mt_has_global(&sandbox, "ext_image_copy_capture_manager_v1")
+        || mt_has_global(&sandbox, "zwlr_screencopy_manager_v1")
+        || mt_has_global(&sandbox, "zwp_input_method_manager_v2")
+        || mt_has_global(&sandbox, "wp_drm_lease_device_v1")
+        || mt_has_global(&sandbox, "zwlr_gamma_control_manager_v1")) {
+        fprintf(stderr, "instantwm[test]: sandboxed client saw restricted global\n");
+        goto out;
+    }
+    if (!mt_has_global(&sandbox, "wp_cursor_shape_manager_v1")) goto out;
+    if (wmwl_security_context_accepted(handle) != 1u
+        || wmwl_security_context_clients(handle) != 1u) goto out;
+    mt_close(&sandbox);
+    if (wmwl_security_context_clients(handle) != 0u) goto out;
+
+    /* The listener survives the creating client disconnecting. */
+    wp_security_context_v1_destroy(ctx);
+    ctx = NULL;
+    wp_security_context_manager_v1_destroy(mgr);
+    mgr = NULL;
+    mt_close(&creator);
+    sfd = mt_connect_abstract(&addr, addr_len);
+    if (sfd < 0) goto out;
+    if (!mt_open_fd(h, handle, &sandbox, sfd)) { close(sfd); goto out; }
+    if (!mt_has_global(&sandbox, "wl_compositor")
+        || mt_has_global(&sandbox, "wp_security_context_manager_v1")) goto out;
+    if (wmwl_security_context_accepted(handle) != 2u) goto out;
+    mt_close(&sandbox);
+
+    /* Closing the hangup fd stops accepting new connections. */
+    close(pipefd[1]); pipefd[1] = -1;
+    for (int i = 0; i < 6; i++) {
+        wl_event_loop_dispatch(h->loop, 0);
+        wl_display_flush_clients(h->display);
+    }
+    sfd = mt_connect_abstract(&addr, addr_len);
+    if (sfd >= 0) { close(sfd); goto out; }
+    rc = 1;
+out:
+    if (ctx != NULL) wp_security_context_v1_destroy(ctx);
+    if (mgr != NULL) wp_security_context_manager_v1_destroy(mgr);
+    if (lfd >= 0) close(lfd);
+    if (pipefd[0] >= 0) close(pipefd[0]);
+    if (pipefd[1] >= 0) close(pipefd[1]);
+    mt_close(&sandbox);
+    mt_close(&creator);
+    return rc;
+}
+
+/* ========================================================================= */
+/* 6. global advertisement mask                                              */
+/* ========================================================================= */
+
+int32_t wmwl_test_more_protocol_globals(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    MtClient c;
+    if (!mt_open(h, handle, &c)) return 0;
+    int32_t mask = 0;
+    if (mt_has_global(&c, "ext_image_copy_capture_manager_v1")) mask |= 1;
+    if (mt_has_global(&c, "ext_output_image_capture_source_manager_v1")) mask |= 2;
+    if (mt_has_global(&c, "ext_foreign_toplevel_image_capture_source_manager_v1")) mask |= 4;
+    if (mt_has_global(&c, "zwlr_gamma_control_manager_v1")) mask |= 8;
+    if (mt_has_global(&c, "wp_drm_lease_device_v1")) mask |= 16;
+    if (mt_has_global(&c, "wp_security_context_manager_v1")) mask |= 32;
+    mt_close(&c);
+    return mask;
+}
