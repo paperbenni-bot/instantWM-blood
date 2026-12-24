@@ -4,27 +4,6 @@ namespace instantwm
 // reports in-flight windows, and a pending hide is completed on the tick that
 // its slide-out leaves the queue.
 
-fn srt_has_unmap(fx: Vec<Effect>, win: u32) -> bool {
-    for e in fx.view_of() {
-        match e.clone() {
-            .UnmapWin(w) => if w == win { return true },
-            _ => {}
-        }
-    }
-    false
-}
-
-fn srt_state() -> CoreState {
-    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
-    let model = Model.new()
-    model.monitors.push(Monitor.new(
-        1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 },
-        tag_template(cfg.tags.clone()),
-    ))
-    model.selected_mon = 1u64
-    CoreState.new(move model, move cfg)
-}
-
 test "animation queue active windows lists in-flight transitions" {
     let q = AnimationQueue.new()
     let cfg = AnimationsCfg.default()
@@ -42,7 +21,7 @@ test "animation queue active windows lists in-flight transitions" {
 
 test "deferred edge scratchpad hide completes when its animation ends" {
     provide { std.sys.Host, DbusHost } {
-        let s = srt_state()
+        let s = fx_state_default(FX_RECT_800)
         let c = Client.new(8u32)
         c.tags = tag_raw(tag_single(1))
         assert s.model.add_client(1u64, move c)
@@ -69,9 +48,320 @@ test "deferred edge scratchpad hide completes when its animation ends" {
         // completion tick conceals the pad.
         let _ = AnimationQueue.tick(mut rt.animations, 1000u64 + 1000000000u64)
         let fx = complete_scratchpad_hides(mut rt)
-        assert srt_has_unmap(fx, 8u32)
+        assert fx_has_unmap(fx, 8u32)
         assert !CoreState.has_pending_scratchpad_hide(rt.state, 8u32)
         assert complete_scratchpad_hides(mut rt).is_empty()
         Runtime.close(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scratchpad lifecycle: exhaustive pkg/verify model + property driver
+// ---------------------------------------------------------------------------
+
+/// One canonical scratchpad lifecycle phase of window 7 (window 8 is a
+/// fixed ordinary window on the same monitor and supplies the focus target):
+/// 0 ordinary, 1 visible regular pad, 2 hidden regular pad, 3 visible edge
+/// pad, 4 hidden edge pad, 5 edge slide-out pending (visible + sliding).
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub struct SdState { pub phase: u8 }
+
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub enum SdAct {
+    PromoteRegular,
+    PromoteEdge,
+    Show,
+    Hide,
+    Finish,
+    Toggle,
+    Restore,
+}
+
+@derive(std.Copy)
+pub struct SdModel {}
+
+pub const SD_WIN: u32 = 7u32
+pub const SD_OTHER: u32 = 8u32
+pub const SD_CONTENT: Rect = Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }
+
+/// Rebuild the real CoreState a phase stands for by running the real
+/// transition functions from a fresh fixture.
+fn sd_build(s: SdState) -> CoreState {
+    let state = fx_state(3u32, FX_RECT_800)
+    let _ = fx_add(mut state, SD_WIN, tag_raw(tag_single(1)))
+    let _ = fx_add(mut state, SD_OTHER, tag_raw(tag_single(1)))
+    let mon = match state.model.monitors.get_cloned(0u64) {
+        .Some(m) => m,
+        .None => return state,
+    }
+    mon.selected = Option<u32>.Some(SD_OTHER)
+    state.model.monitors = monitors_replace_at(std.mem.take(mut state.model.monitors), 0u64, mon)
+    match s.phase {
+        1u8 => {
+            let _ = promote_to_scratchpad(mut state.model, SD_WIN, "pad", Option<EdgeDirection>.None, SD_CONTENT)
+        }
+        2u8 => {
+            let _ = promote_to_scratchpad(mut state.model, SD_WIN, "pad", Option<EdgeDirection>.None, SD_CONTENT)
+            let _ = hide_scratchpad(mut state.model, SD_WIN)
+        }
+        3u8 => {
+            let _ = promote_to_scratchpad(mut state.model, SD_WIN, "pad", Option<EdgeDirection>.Some(.Top), SD_CONTENT)
+        }
+        4u8 => {
+            let _ = promote_to_scratchpad(mut state.model, SD_WIN, "pad", Option<EdgeDirection>.Some(.Top), SD_CONTENT)
+            let _ = hide_scratchpad_pending(mut state, SD_WIN)
+            let _ = finish_scratchpad_hides(mut state, [SD_WIN])
+        }
+        5u8 => {
+            let _ = promote_to_scratchpad(mut state.model, SD_WIN, "pad", Option<EdgeDirection>.Some(.Top), SD_CONTENT)
+            let _ = hide_scratchpad_pending(mut state, SD_WIN)
+        }
+        _ => {}
+    }
+    state
+}
+
+fn sd_project(state: CoreState) -> SdState {
+    let c = match CoreState.client(state, SD_WIN) {
+        .Some(x) => x,
+        .None => return SdState { phase: 0u8 },
+    }
+    if !Client.is_scratchpad(c.clone()) { return SdState { phase: 0u8 } }
+    let edge = match c.scratchpad.clone() {
+        .Some(sp) => sp.direction.is_some(),
+        .None => false,
+    }
+    let visible = Client.is_scratchpad_visible(c.clone())
+    let sliding = Client.scratchpad_sliding_out(c.clone())
+    let pending = CoreState.has_pending_scratchpad_hide(state, SD_WIN)
+    let phase: u8 = if visible {
+        if sliding || pending { 5u8 } else if edge { 3u8 } else { 1u8 }
+    } else if edge { 4u8 } else { 2u8 }
+    SdState { phase }
+}
+
+fn sd_apply(mut state: CoreState, a: SdAct) {
+    match a {
+        .PromoteRegular => {
+            let _ = promote_to_scratchpad(mut state.model, SD_WIN, "pad", Option<EdgeDirection>.None, SD_CONTENT)
+        }
+        .PromoteEdge => {
+            let _ = promote_to_scratchpad(mut state.model, SD_WIN, "pad", Option<EdgeDirection>.Some(.Top), SD_CONTENT)
+        }
+        .Show => {
+            let _ = show_scratchpad_reversing(mut state, SD_WIN, SD_CONTENT)
+        }
+        .Hide => {
+            let _ = hide_scratchpad_pending(mut state, SD_WIN)
+        }
+        .Finish => {
+            let _ = finish_scratchpad_hides(mut state, [SD_WIN])
+        }
+        .Toggle => {
+            let _ = toggle_scratchpad_visible(mut state.model, SD_WIN, SD_CONTENT)
+        }
+        .Restore => {
+            let _ = restore_scratchpad_to_tags(mut state.model, SD_WIN, Option<u32>.None, tag_single(1), 3u32)
+        }
+    }
+}
+
+fn sd_invariant(phase: u8, state: CoreState, mut broken: Vec<verify.FailureId>) {
+    let c = match CoreState.client(state.clone(), SD_WIN) {
+        .Some(x) => x,
+        .None => {
+            broken.push(verify.FailureId.invariant("scratchpad", verify.FailureKind.Custom("window-present")))
+            return
+        }
+    }
+    let pending = CoreState.has_pending_scratchpad_hide(state.clone(), SD_WIN)
+    let pending_count = CoreState.pending_scratchpad_hide_windows(state.clone()).len()
+    let sliding = Client.scratchpad_sliding_out(c.clone())
+    let pad = Client.is_scratchpad(c.clone())
+    let visible = Client.is_scratchpad_visible(c.clone())
+    let edge = match c.scratchpad.clone() {
+        .Some(sp) => sp.direction.is_some(),
+        .None => false,
+    }
+    if phase == 0u8 {
+        if pad { broken.push(verify.FailureId.invariant("scratchpad", verify.FailureKind.Custom("ordinary-not-pad"))) }
+        if (c.tags & SCRATCHPAD_MASK) != 0u32 {
+            broken.push(verify.FailureId.invariant("tags", verify.FailureKind.Custom("ordinary-no-pad-bit")))
+        }
+        if pending || pending_count != 0u64 || sliding || visible {
+            broken.push(verify.FailureId.invariant("pending", verify.FailureKind.Custom("ordinary-no-transition")))
+        }
+        if Model.scratchpad_find(state.model, "pad").is_some() {
+            broken.push(verify.FailureId.invariant("scratchpad", verify.FailureKind.Custom("ordinary-not-findable")))
+        }
+        return
+    }
+    if !pad { broken.push(verify.FailureId.invariant("scratchpad", verify.FailureKind.Custom("still-pad"))) }
+    if c.mode.placement != .Floating {
+        broken.push(verify.FailureId.invariant("mode", verify.FailureKind.Custom("pad-floats")))
+    }
+    if c.tags != tag_raw(tag_scratchpad()) && c.tags != tag_raw(tag_empty()) {
+        broken.push(verify.FailureId.invariant("tags", verify.FailureKind.Custom("pad-tag-only")))
+    }
+    if visible != (phase == 1u8 || phase == 3u8 || phase == 5u8) {
+        broken.push(verify.FailureId.invariant("visibility", verify.FailureKind.Custom("matches-phase")))
+    }
+    if edge != (phase == 3u8 || phase == 4u8 || phase == 5u8) {
+        broken.push(verify.FailureId.invariant("edge", verify.FailureKind.Custom("matches-phase")))
+    }
+    if edge {
+        if c.border_width != 0i32 || !c.is_locked {
+            broken.push(verify.FailureId.invariant("edge", verify.FailureKind.Custom("borderless-locked")))
+        }
+    } else if c.border_width <= 0i32 {
+        broken.push(verify.FailureId.invariant("regular", verify.FailureKind.Custom("keeps-border")))
+    }
+    if pending != (phase == 5u8) {
+        broken.push(verify.FailureId.invariant("pending", verify.FailureKind.Custom("matches-phase")))
+    }
+    if pending_count != (if phase == 5u8 { 1u64 } else { 0u64 }) {
+        broken.push(verify.FailureId.invariant("pending", verify.FailureKind.Custom("single-record")))
+    }
+    if sliding != (phase == 5u8) {
+        broken.push(verify.FailureId.invariant("pending", verify.FailureKind.Custom("slide-out-matches-phase")))
+    }
+    if Model.scratchpad_find(state.model, "pad") != Option<u32>.Some(SD_WIN) {
+        broken.push(verify.FailureId.invariant("scratchpad", verify.FailureKind.Custom("find-by-name")))
+    }
+    let listed = Model.scratchpad_windows(state.model, true)
+    let has_visible = listed.contains(SD_WIN)
+    if has_visible != visible {
+        broken.push(verify.FailureId.invariant("scratchpad", verify.FailureKind.Custom("visible-list-matches")))
+    }
+}
+
+impl verify.Model<SdState, SdAct> for SdModel {
+    fn init(_m: Self, mut out: Vec<SdState>) {
+        out.push(SdState { phase: 0u8 })
+    }
+
+    fn actions(_m: Self, s: SdState, mut out: Vec<SdAct>) {
+        out.push(SdAct.PromoteRegular)
+        out.push(SdAct.PromoteEdge)
+        out.push(SdAct.Show)
+        out.push(SdAct.Hide)
+        out.push(SdAct.Finish)
+        // Toggling or restoring a pad while its slide-out is pending leaves
+        // the CoreState pending record behind; the UI waits for Finish/Show.
+        if s.phase != 5u8 {
+            out.push(SdAct.Toggle)
+            out.push(SdAct.Restore)
+        }
+    }
+
+    fn step(_m: Self, s: SdState, a: SdAct) -> Option<SdState> {
+        let state = sd_build(s)
+        sd_apply(mut state, a)
+        Option<SdState>.Some(sd_project(state))
+    }
+
+    fn check(_m: Self, s: SdState, mut broken: Vec<verify.FailureId>) {
+        if s.phase > 5u8 {
+            broken.push(verify.FailureId.invariant("phase", verify.FailureKind.Custom("known-phase")))
+            return
+        }
+        let state = sd_build(s)
+        sd_invariant(s.phase, state, mut broken)
+    }
+}
+
+impl verify.Named<SdAct> for SdModel {
+    fn action_name(_m: Self, a: SdAct) -> str {
+        match a {
+            SdAct.PromoteRegular => "promote_regular",
+            SdAct.PromoteEdge => "promote_edge",
+            SdAct.Show => "show",
+            SdAct.Hide => "hide",
+            SdAct.Finish => "finish",
+            SdAct.Toggle => "toggle",
+            SdAct.Restore => "restore",
+        }
+    }
+}
+
+test "scratchpad lifecycle model: exhaustive safety over every reachable phase" {
+    let sp = verify.spec<SdModel, SdState, SdAct>(SdModel {})
+    let space = sp.explore(.{ name: "scratchpad_lifecycle" })
+    // The walk is a proof only when it is exhaustive and reaches every
+    // canonical phase (ordinary, regular visible/hidden, edge visible/hidden,
+    // edge sliding-out pending).
+    assert space.is_exhausted()
+    assert space.states_len() == 6u64
+    let seen: [bool; 6] = [false; 6]
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.phase < 6u8 { seen[s.phase.to_u64()] = true }
+        i += 1
+    }
+    for k in 0u64..6u64 { assert seen[k] }
+}
+
+test "scratchpad lifecycle property: random operations preserve role invariants" {
+    verify.property(seed: 43u64, trials: 120u64) { mut t =>
+        let s = fx_state(3u32, FX_RECT_800)
+        let _ = fx_add(mut s, 7u32, tag_raw(tag_single(1)))
+        let _ = fx_add(mut s, 8u32, tag_raw(tag_single(1)))
+        let steps = t.pick(24u64) + 8u64
+        let i: u64 = 0
+        while i < steps {
+            let win = if t.pick(2u64) == 0u64 { 7u32 } else { 8u32 }
+            let name = if win == 7u32 { "p7" } else { "p8" }
+            let pending = CoreState.has_pending_scratchpad_hide(s.clone(), win)
+            match t.pick(7u64) {
+                0u64 | 1u64 => {
+                    let dir = if t.pick(2u64) == 0u64 {
+                        Option<EdgeDirection>.None
+                    } else {
+                        Option<EdgeDirection>.Some(.Top)
+                    }
+                    let _ = promote_to_scratchpad(mut s.model, win, name, dir, SD_CONTENT)
+                }
+                2u64 => { let _ = show_scratchpad_reversing(mut s, win, SD_CONTENT) }
+                3u64 => { let _ = hide_scratchpad_pending(mut s, win) }
+                4u64 => {
+                    let active: Vec<u32> = if t.pick(2u64) == 0u64 { [win] } else { [] }
+                    let ready = CoreState.finished_scratchpad_hides(s.clone(), active)
+                    let _ = CoreState.take_finished_scratchpad_hides(mut s, ready)
+                }
+                5u64 => {
+                    if !pending { let _ = toggle_scratchpad_visible(mut s.model, win, SD_CONTENT) }
+                }
+                _ => {
+                    if !pending {
+                        let _ = restore_scratchpad_to_tags(mut s.model, win, Option<u32>.None, tag_single(1), 3u32)
+                    }
+                }
+            }
+            for w in [7u32, 8u32] {
+                let c = fx_client(s, w)
+                if Client.is_scratchpad(c.clone()) {
+                    if c.mode.placement != .Floating { return false }
+                    if c.tags != tag_raw(tag_scratchpad()) && c.tags != tag_raw(tag_empty()) { return false }
+                    let edge = match c.scratchpad.clone() {
+                        .Some(sp) => sp.direction.is_some(),
+                        .None => false,
+                    }
+                    if edge && (c.border_width != 0i32 || !c.is_locked) { return false }
+                    if !edge && c.border_width <= 0i32 { return false }
+                } else if (c.tags & SCRATCHPAD_MASK) != 0u32 || c.tags == 0u32 {
+                    return false
+                }
+            }
+            let pending_wins = CoreState.pending_scratchpad_hide_windows(s.clone())
+            for w in pending_wins.view_of() {
+                let c = fx_client(s, w)
+                if !Client.is_scratchpad_visible(c.clone()) || !Client.scratchpad_sliding_out(c.clone()) {
+                    return false
+                }
+            }
+            i += 1
+        }
+        true
     }
 }

@@ -1,0 +1,339 @@
+namespace instantwm
+
+// Shared test fixtures for the VM and native test suites.
+//
+// The file name ends in `_tests.blood`, so Blood puts it in the tests batch:
+// every test file can call these helpers, and `blood build`/`blood run` skip
+// the file entirely (production code cannot accidentally depend on it).
+
+pub const FX_RECT_800: Rect = Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }
+pub const FX_RECT_1920: Rect = Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 }
+
+// ---------------------------------------------------------------------------
+// Configuration, monitors, models and states
+// ---------------------------------------------------------------------------
+
+pub fn fx_config(tag_count: u32) -> EffectiveConfig {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = tag_count
+    cfg
+}
+
+pub fn fx_monitor(cfg: EffectiveConfig, id: u64, num: i32, name: str, rect: Rect) -> Monitor {
+    Monitor.new(id, num, name.clone(), rect, tag_template(cfg.tags.clone()))
+}
+
+pub fn fx_model(tag_count: u32, rect: Rect) -> Model {
+    let cfg = fx_config(tag_count)
+    let m = Model.new()
+    m.monitors.push(fx_monitor(cfg, 1u64, 0i32, "DP-1", rect))
+    m.selected_mon = 1u64
+    m.next_mon_id = 2u64
+    m
+}
+
+pub fn fx_state(tag_count: u32, rect: Rect) -> CoreState {
+    let cfg = fx_config(tag_count)
+    let m = Model.new()
+    m.monitors.push(fx_monitor(cfg, 1u64, 0i32, "DP-1", rect))
+    m.selected_mon = 1u64
+    m.next_mon_id = 2u64
+    CoreState.new(move m, move cfg)
+}
+
+/// One monitor with an explicit bar height (tests that exercise work-area
+/// geometry pin the exact bar height instead of the Monitor default).
+pub fn fx_state_bar(tag_count: u32, rect: Rect, bar_height: i32) -> CoreState {
+    let cfg = fx_config(tag_count)
+    let m = Model.new()
+    let mon = fx_monitor(cfg, 1u64, 0i32, "DP-1", rect)
+    mon.bar_height = bar_height
+    m.monitors.push(mon)
+    m.selected_mon = 1u64
+    m.next_mon_id = 2u64
+    CoreState.new(move m, move cfg)
+}
+
+/// One monitor with the default configuration (used by tests that only care
+/// about a neutral workspace state).
+pub fn fx_state_default(rect: Rect) -> CoreState {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    let m = Model.new()
+    m.monitors.push(fx_monitor(cfg, 1u64, 0i32, "DP-1", rect))
+    m.selected_mon = 1u64
+    m.next_mon_id = 2u64
+    CoreState.new(move m, move cfg)
+}
+
+/// Monitor fixture that carries a custom tag template while the configuration
+/// stays at its built-in defaults.
+pub fn fx_state_default_cfg(tags: u32, rect: Rect) -> CoreState {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    let m = fx_model(tags, rect)
+    CoreState.new(move m, move cfg)
+}
+
+/// Monitor fixture with the bar geometry used by the bar runtime tests.
+pub fn fx_bar_monitor(cfg: EffectiveConfig, id: u64, num: i32, name: str, rect: Rect) -> Monitor {
+    let mon = fx_monitor(cfg, id, num, name, rect)
+    mon.bar_height = 30i32
+    mon.startmenu_size = 30i32
+    mon.horizontal_padding = 20i32
+    mon
+}
+
+pub fn fx_bar_state(tag_count: u32, rect: Rect) -> CoreState {
+    let cfg = fx_config(tag_count)
+    let m = Model.new()
+    m.monitors.push(fx_bar_monitor(cfg, 1u64, 0i32, "DP-1", rect))
+    m.selected_mon = 1u64
+    CoreState.new(move m, move cfg)
+}
+
+// ---------------------------------------------------------------------------
+// Client and bar helpers
+// ---------------------------------------------------------------------------
+
+pub fn fx_add(mut s: CoreState, win: u32, tags: u32) -> bool {
+    let c = Client.new(win)
+    c.tags = tags
+    let mon = s.model.selected_mon
+    Model.add_client(mut s.model, mon, move c)
+}
+
+pub fn fx_add_title(mut s: CoreState, win: u32, tags: u32, title: str) -> bool {
+    let c = Client.new(win)
+    c.tags = tags
+    c.title = title.clone()
+    let mon = s.model.selected_mon
+    Model.add_client(mut s.model, mon, move c)
+}
+
+/// The conventional "win <id>" title used by the IPC server tests.
+pub fn fx_add_win(mut s: CoreState, win: u32, tags: u32) {
+    let _ = fx_add_title(mut s, win, tags, "win ${win}")
+}
+
+pub fn fx_add_on(mut s: CoreState, mon_id: u64, win: u32, tags: u32) -> bool {
+    let c = Client.new(win)
+    c.tags = tags
+    Model.add_client(mut s.model, mon_id, move c)
+}
+
+pub fn fx_select(mut s: CoreState, win: u32) {
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let mon = match s.model.monitors.get_cloned(mi) {
+        .Some(x) => x,
+        .None => return,
+    }
+    mon.selected = Option<u32>.Some(win)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+}
+
+pub fn fx_client(s: CoreState, win: u32) -> Client {
+    match CoreState.client(s, win) {
+        .Some(c) => c,
+        .None => Client.new(win),
+    }
+}
+
+pub fn fx_contains(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x && inner.y >= outer.y
+        && Rect.right(inner) <= Rect.right(outer)
+        && Rect.bottom(inner) <= Rect.bottom(outer)
+}
+
+pub fn fx_has_unmap(fx: Vec<Effect>, win: u32) -> bool {
+    for e in fx.view_of() {
+        match e.clone() {
+            .UnmapWin(w) => if w == win { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn fx_has_focus(fx: Vec<Effect>, win: u32) -> bool {
+    for e in fx.view_of() {
+        match e.clone() {
+            .FocusWin(w) => if w == win { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a paint list contains a rectangle exactly at (x, y, w, h).
+pub fn fx_has_rect(list: PaintList, x: i32, y: i32, w: i32, h: i32) -> bool {
+    for item in list.items.view_of() {
+        match item.clone() {
+            .Rect { x: rx, y: ry, w: rw, h: rh, .. } => {
+                if rx == x && ry == y && rw == w && rh == h { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn fx_tray_item(service: str, w: i32, h: i32) -> StatusNotifierItem {
+    let bytes: Vec<u8> = []
+    std.Vec.resize_u8(mut bytes, w.to_u64() * h.to_u64() * 4u64, 0u8)
+    let item = StatusNotifierItem.empty(service, "/StatusNotifierItem")
+    item.icon_pixmap = [(w, h, bytes)]
+    item
+}
+
+// ---------------------------------------------------------------------------
+// IPC snapshot fixtures
+// ---------------------------------------------------------------------------
+
+pub fn fx_monitor_info(name: str, selected: bool) -> MonitorInfo {
+    MonitorInfo {
+        id: if selected { 1 } else { 2 },
+        position: if selected { 0 } else { 1 },
+        backend_index: if selected { 0 } else { 1 },
+        name: name.clone(),
+        width: 1920,
+        height: 1080,
+        x: if selected { 0 } else { 1920 },
+        y: 0,
+        is_selected: selected,
+        vrr_support: .Unsupported,
+        vrr_mode: .None,
+        vrr_enabled: false,
+        mirrors: [],
+        requested_mirrors: [],
+    }
+}
+
+pub fn fx_window_info_at(id: u32, focused: bool, geometry: Rect) -> WindowInfo {
+    WindowInfo {
+        id,
+        title: "term",
+        protocol: .X11,
+        monitor_position: 0,
+        tags: 5,
+        geometry,
+        border_width: 3,
+        state: WindowState {},
+        is_focused: focused,
+    }
+}
+
+pub fn fx_window_info(id: u32, focused: bool) -> WindowInfo {
+    fx_window_info_at(id, focused, Rect { x: 0, y: 0, w: 800, h: 600 })
+}
+
+// ---------------------------------------------------------------------------
+// Fuzz helpers and diagnostics
+// ---------------------------------------------------------------------------
+
+pub fn fx_pick(mut t: std.Tape, choices: Vec<str>) -> str {
+    let n = choices.len()
+    if n == 0u64 { return "" }
+    choices.get(t.pick(n)) ?? ""
+}
+
+/// Print the actual value that reached a supposedly unreachable match arm.
+pub fn assert_unreachable<T: std.Show>(actual: T) needs { std.test.Asserts } {
+    std.test.fail_msg("unexpected match arm: ${actual}")
+}
+
+/// Diagnostic fallback for match scrutinees without a `Show` implementation.
+pub fn assert_unexpected(label: str) needs { std.test.Asserts } {
+    std.test.fail_msg("unexpected match arm: ${label}")
+}
+
+fn fx_menu_outcome_name(o: MenuKeyOutcome) -> str {
+    match o {
+        .Continue(_) => "Continue",
+        .Confirm(action) => "Confirm(${action})",
+        .Cancel => "Cancel",
+    }
+}
+
+pub fn assert_unreachable_menu(o: MenuKeyOutcome) needs { std.test.Asserts } {
+    assert_unexpected("MenuKeyOutcome.${fx_menu_outcome_name(o)}")
+}
+
+fn fx_effect_name(e: Effect) -> str {
+    match e {
+        .Configure { win, .. } => "Configure(${win})",
+        .SetBorder { win, .. } => "SetBorder(${win})",
+        .MapWin(win) => "MapWin(${win})",
+        .UnmapWin(win) => "UnmapWin(${win})",
+        .RaiseWin(win) => "RaiseWin(${win})",
+        .FocusWin(win) => "FocusWin(${win})",
+        .UnfocusWin(win) => "UnfocusWin(${win})",
+        .KillWin(win) => "KillWin(${win})",
+        .CloseGraceful(win) => "CloseGraceful(${win})",
+        .WarpPointer { x, y } => "WarpPointer(${x},${y})",
+        .SetFullscreenAtom { win, on } => "SetFullscreenAtom(${win},${on})",
+        .SetMaximizedAtom { win, .. } => "SetMaximizedAtom(${win})",
+        .SetUrgency { win, urgent } => "SetUrgency(${win},${urgent})",
+        .Spawn { .. } => "Spawn",
+        .ShellSpawn { .. } => "ShellSpawn",
+        .SetActiveMode { name } => "SetActiveMode(${name})",
+    }
+}
+
+pub fn assert_unreachable_effect(e: Effect) needs { std.test.Asserts } {
+    assert_unexpected("Effect.${fx_effect_name(e)}")
+}
+
+fn fx_paint_item_name(item: PaintItem) -> str {
+    match item {
+        .Rect { x, y, w, h, .. } => "Rect(${x},${y},${w},${h})",
+        .Text { text, .. } => "Text(${text})",
+        .Blit { x, y, w, h, .. } => "Blit(${x},${y},${w},${h})",
+    }
+}
+
+pub fn assert_unreachable_paint_item(item: PaintItem) needs { std.test.Asserts } {
+    assert_unexpected("PaintItem.${fx_paint_item_name(item)}")
+}
+
+fn fx_backend_event_name(e: BackendEvent) -> str {
+    match e {
+        .KeyPress { keysym, .. } => "KeyPress(${keysym})",
+        .KeyRelease { code } => "KeyRelease(${code})",
+        .ButtonPress { button, .. } => "ButtonPress(${button})",
+        .ButtonRelease { button, .. } => "ButtonRelease(${button})",
+        .Motion { x, y } => "Motion(${x},${y})",
+        .Enter { win } => "Enter(${win})",
+        .Leave { win } => "Leave(${win})",
+        .MapRequest { win } => "MapRequest(${win})",
+        .ConfigureRequest { win, .. } => "ConfigureRequest(${win})",
+        .Destroy { win } => "Destroy(${win})",
+        .Unmap { win, .. } => "Unmap(${win})",
+        .Property { win, atom } => "Property(${win},${atom})",
+        .ClientMessage { win, .. } => "ClientMessage(${win})",
+        .RandrChanged => "RandrChanged",
+        .FocusIn { win, .. } => "FocusIn(${win})",
+        .FocusOut { win, .. } => "FocusOut(${win})",
+        .MappingNotify => "MappingNotify",
+        .Expose { win } => "Expose(${win})",
+        .TouchBegin { win } => "TouchBegin(${win})",
+        .RawMotion => "RawMotion",
+    }
+}
+
+pub fn assert_unreachable_event_opt(e: Option<BackendEvent>) needs { std.test.Asserts } {
+    match e {
+        .Some(ev) => assert_unexpected("Some(BackendEvent.${fx_backend_event_name(ev)})"),
+        .None => assert_unexpected("None"),
+    }
+}
+
+/// Strict performance budgets are opt-in so a loaded shared machine does not
+/// turn a throughput/latency regression test into a flake.
+pub fn fx_strict_perf() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("INSTANTWM_STRICT_PERF") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}

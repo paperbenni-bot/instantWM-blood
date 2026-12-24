@@ -622,7 +622,16 @@ impl verify.Named<FocusAct> for FocusModel {
 test "focus model: exhaustive safety over every reachable state" {
     let sp = verify.spec<FocusModel, FocusState, FocusAct>(FocusModel {})
     let space = sp.explore(.{ name: "focus" })
+    assert space.is_exhausted()
     assert space.states_len() >= 100u64
+
+    // Non-vacuity: the walk reaches visible, selected, sticky, multi-tag view
+    // and shrunk-stack states, so the invariants above are not vacuous.
+    let saw_visible = false
+    let saw_selected = false
+    let saw_sticky = false
+    let saw_multi_view = false
+    let saw_shrunk = false
 
     // "focus_stack always terminates with a selected element when any window
     // is visible" is a property of one transition, so check it exhaustively on
@@ -630,6 +639,11 @@ test "focus model: exhaustive safety over every reachable state" {
     let i: u64 = 0
     while i < space.states_len() {
         let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if fm_any_visible(s) { saw_visible = true }
+        if s.selected != 0u32 { saw_selected = true }
+        if s.sticky != 0u32 { saw_sticky = true }
+        if tag_number_of_single(s.view) == 0u32 { saw_multi_view = true }
+        if s.stack[2] == 0u32 { saw_shrunk = true }
         if fm_any_visible(s) {
             for dir in [StackDirection.Next, StackDirection.Previous] {
                 let m = fm_model(s)
@@ -641,5 +655,135 @@ test "focus model: exhaustive safety over every reachable state" {
             }
         }
         i += 1
+    }
+    assert saw_visible
+    assert saw_selected
+    assert saw_sticky
+    assert saw_multi_view
+    assert saw_shrunk
+}
+
+// ---------------------------------------------------------------------------
+// Focus resolution property
+// ---------------------------------------------------------------------------
+
+test "focus resolution property: selection stays visible and z-order consistent" {
+    verify.property(seed: 37u64, trials: 120u64) { mut t =>
+        let m = fx_model(3u32, FX_RECT_1920)
+        let wins: Vec<u32> = [10u32, 11u32, 12u32]
+        let a: u64 = 0
+        while a < 3u64 {
+            let c = Client.new(wins[a])
+            c.tags = tag_raw(tag_single((t.pick(3u64) + 1u64).to_u32()))
+            c.is_sticky = t.pick(2u64) == 0u64
+            let _ = m.add_client(1u64, move c)
+            a += 1
+        }
+        let steps = t.pick(16u64) + 4u64
+        let j: u64 = 0
+        while j < steps {
+            match t.pick(7u64) {
+                0u64 => {
+                    let mask = match t.pick(3u64) {
+                        0u64 => tag_single(1),
+                        1u64 => tag_single(2),
+                        _ => tag_single(3),
+                    }
+                    if view_tags(mut m, 1u64, mask, 3u32) {
+                        let target = focus_resolve(m.clone(), 1u64, Option<u32>.None)
+                        let (_, fx) = focus_commit(mut m, 1u64, target)
+                        let _ = fx
+                    }
+                }
+                1u64 => {
+                    let dir = if t.pick(2u64) == 0u64 {
+                        StackDirection.Next
+                    } else {
+                        StackDirection.Previous
+                    }
+                    let _ = focus_stack(mut m, 1u64, dir)
+                }
+                2u64 => {
+                    let idx = t.pick(3u64)
+                    let _ = activate_client(mut m, wins[idx])
+                }
+                3u64 => {
+                    let idx = t.pick(3u64)
+                    let _ = Model.remove_client(mut m, wins[idx])
+                }
+                4u64 => {
+                    let idx = t.pick(3u64)
+                    let w = wins[idx]
+                    if Model.client_location(m.clone(), w).is_none() {
+                        let c = Client.new(w)
+                        c.tags = tag_raw(tag_single((t.pick(3u64) + 1u64).to_u32()))
+                        c.is_sticky = t.pick(2u64) == 0u64
+                        let _ = Model.add_client(mut m, 1u64, move c)
+                    }
+                }
+                5u64 => {
+                    let idx = t.pick(3u64)
+                    let _ = toggle_sticky(mut m, wins[idx])
+                    // Removing sticky visibility can hide the selected client;
+                    // resolve and commit focus again like the runtime does.
+                    let target = focus_resolve(m.clone(), 1u64, Option<u32>.None)
+                    let (_, fx) = focus_commit(mut m, 1u64, target)
+                    let _ = fx
+                }
+                _ => {
+                    let requested = if t.pick(2u64) == 0u64 {
+                        Option<u32>.None
+                    } else {
+                        let idx = t.pick(3u64)
+                        Option<u32>.Some(wins[idx])
+                    }
+                    let target = focus_resolve(m.clone(), 1u64, requested)
+                    let (_, fx) = focus_commit(mut m, 1u64, target)
+                    let _ = fx
+                }
+            }
+            let mon = match m.monitors.get_cloned(0u64) {
+                .Some(x) => x,
+                .None => return false,
+            }
+            let sel = Monitor.selected_tags(mon.clone())
+            if sel == 0u32 { return false }
+            if (sel & (4294967295u32 ^ tag_all(3u32))) != 0u32 { return false }
+            if mon.z_order.len() != mon.stack.len() { return false }
+            for w in mon.stack.view_of() {
+                if !mon.z_order.contains(w) { return false }
+            }
+            for w in mon.z_order.view_of() {
+                if !mon.stack.contains(w) { return false }
+            }
+            let any_visible = false
+            for c in mon.clients.view_of() {
+                if (c.tags & (4294967295u32 ^ tag_all(3u32))) != 0u32 { return false }
+                if Client.is_visible(c.clone(), sel) { any_visible = true }
+            }
+            let resolved = focus_resolve(m.clone(), 1u64, Option<u32>.None)
+            if any_visible && resolved.is_none() { return false }
+            match mon.selected {
+                .Some(w) => {
+                    match Model.client_location(m.clone(), w) {
+                        .Some((mi, ci)) => {
+                            let mon_now = match m.monitors.get_cloned(mi) {
+                                .Some(x) => x,
+                                .None => return false,
+                            }
+                            let c = match mon_now.clients.get_cloned(ci) {
+                                .Some(x) => x,
+                                .None => return false,
+                            }
+                            if !Client.is_visible(c, sel) { return false }
+                        }
+                        .None => return false,
+                    }
+                }
+                .None => {}
+            }
+            j += 1
+        }
+        true
     }
 }

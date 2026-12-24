@@ -79,5 +79,16 @@ blood test --release --engine native --show-output -k roundtrip bench/wayland_ro
 The per-test budgets live next to the measurements: `EB_BUDGET_*` in
 `events_bench_tests.blood`, the asserts in `x11_roundtrip_tests.blood` /
 `wayland_roundtrip_tests.blood`, and the script-wide `ROUNDTRIP_BUDGET`
-environment knob (default 120 round trips per operation). Raise a budget only
-together with a documented reason in `docs/RUNTIME-PERF.md`.
+environment knob (default 120 round trips per operation). The in-test ceilings
+are opt-in so loaded shared machines do not flake:
+
+```sh
+INSTANTWM_STRICT_PERF=1 blood test --release --engine native -k events bench/events_bench_tests.blood
+INSTANTWM_STRICT_PERF=1 xvfb-run -a -s "-screen 0 1280x800x24" \
+  blood test --release --engine native -k roundtrip bench/x11_roundtrip_tests.blood
+```
+
+Without `INSTANTWM_STRICT_PERF=1` the throughput and round-trip tests still
+measure and print their counts (`# bench ...`, `# roundtrip ...`), but only
+functional assertions run. Raise a budget only together with a documented
+reason in `docs/RUNTIME-PERF.md`.

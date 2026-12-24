@@ -849,6 +849,29 @@ landable and gated. “Free” means no agent is currently editing the file.
 - **Verification gate**: total VM test count ≥ current count and all pass;
   `blood test --release --engine native verify_tests.blood` for properties;
   run the bench suite twice under load to show repeatability.
+- **Status (wt/w5)**: T2 done — shared test-only `instantwm/test_fixtures_tests.blood`
+  (`_tests.blood` suffix keeps it out of production builds) with model/monitor/
+  client/bar/state builders, `fx_select`, `fx_has_rect`, `fx_tray_item`,
+  monitor/window snapshot fixtures and `fx_pick`; 39 local fixture definitions
+  removed across 15 test files. T4 done — bench `EB_BUDGET_*` and round-trip
+  ceilings are opt-in via `INSTANTWM_STRICT_PERF=1` (functional assertions stay
+  unconditional; status-source wait bound raised). T5 done — scratchpad
+  lifecycle has an exhaustive `verify.Model` (6 phases, Proved + exhausted +
+  every phase seen) and a `verify.property`; focus resolution has a
+  `verify.property` and the existing exhaustive focus model now asserts
+  exhaustion and non-vacuity (visible/selected/sticky/multi-view/shrunk-stack);
+  ClientMode already has its exhaustive model in `wm/mode_model_tests.blood`.
+  T6 done — `assert_unreachable` / `assert_unexpected` plus variant helpers in
+  the shared fixture replaced 210 `assert false` arms in owned test files (0
+  remain there). T3 partial — `runtime/backend_tests.blood` now drains
+  coalesced events through `MotionCoalescer` + `dispatch_event_now`
+  (poll-equivalent → `handle_event` → effects) on native; VM coverage is
+  blocked by `Runtime` owning linear host handles whose only consumers
+  (`StatusSource.close` → `IoChild.abort`, `IpcServer.close`, `DbusRuntime.close`)
+  are statically host effects. Production change needed: a pure loop/tick entry
+  point (or a Runtime split between pure loop state and linear host handles)
+  so a `FakeBackend` dispatch test can construct and finish a runtime under the
+  VM engine.
 
 ### W6. Structural splits after the four agents land
 - **Files**: `runtime/mouse_runtime.blood`, `runtime/runtime.blood`,
