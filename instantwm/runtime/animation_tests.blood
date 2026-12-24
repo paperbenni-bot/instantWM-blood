@@ -1,0 +1,671 @@
+namespace instantwm
+
+// Tests for spawn / tag-slide / layout-preview animation policy and runtime
+// sequencing (Rust src/animation.rs + src/constants/animation.rs).
+
+// ---------------------------------------------------------------------------
+// Pure model tests: curves, constants and start rectangles
+// ---------------------------------------------------------------------------
+
+test "animation constants match the Rust originals" {
+    assert DEFAULT_ANIMATION_MS == 167u64
+    assert FLOAT_MOVE_ANIMATION_MS == 117u64
+    assert EMPHASIZED_ANIMATION_MS == 233u64
+    assert DECORATIVE_SHOW_ANIMATION_MS == 333u64
+    assert LAYOUT_PREVIEW_ANIMATION_MS == 129u64
+    assert SPAWN_SLIDE_DISTANCE == 70i32
+    assert TAG_SLIDE_DISTANCE == 70i32
+    assert ANIMATION_DISTANCE_THRESHOLD == 5i32
+}
+
+test "spawn animation starts a fixed distance above every target" {
+    let target = Rect { x: -1200i32, y: 500i32, w: 700i32, h: 400i32 }
+    let lower = Rect { x: -1200i32, y: 900i32, w: 700i32, h: 400i32 }
+    assert spawn_animation_start(target) == Rect { x: -1200i32, y: 430i32, w: 700i32, h: 400i32 }
+    assert target.y - spawn_animation_start(target).y == SPAWN_SLIDE_DISTANCE
+    assert lower.y - spawn_animation_start(lower).y == SPAWN_SLIDE_DISTANCE
+}
+
+test "decorative show origin sits at the top edge like Rust X11 show" {
+    let target = Rect { x: 40i32, y: 120i32, w: 300i32, h: 200i32 }
+    assert decorative_show_start(target) == Rect { x: 40i32, y: -50i32, w: 300i32, h: 200i32 }
+}
+
+test "tag slide starts one fixed distance to the travel side" {
+    let target = Rect { x: -1200i32, y: 40i32, w: 1200i32, h: 760i32 }
+    assert tag_slide_start(target, -1i32)
+        == Rect { x: -1200i32 - TAG_SLIDE_DISTANCE, y: 40i32, w: 1200i32, h: 760i32 }
+    assert tag_slide_start(target, 1i32)
+        == Rect { x: -1200i32 + TAG_SLIDE_DISTANCE, y: 40i32, w: 1200i32, h: 760i32 }
+}
+
+test "tag slide delta recognizes only adjacent single-tag switches" {
+    let t1 = tag_raw(tag_single(1))
+    let t2 = tag_raw(tag_single(2))
+    let t3 = tag_raw(tag_single(3))
+    assert tag_slide_delta(t1, t2) == Option<i32>.Some(1i32)
+    assert tag_slide_delta(t2, t1) == Option<i32>.Some(-1i32)
+    assert tag_slide_delta(t1, t3).is_none()
+    assert tag_slide_delta(t1, t1).is_none()
+    assert tag_slide_delta(t1 | t2, t3).is_none()
+    let q = AnimationQueue.new()
+    assert AnimationQueue.arm_tag_slide(mut q, 1u64, t1, t2)
+    match q.tag_slide {
+        .Some(p) => {
+            assert p.monitor_id == 1u64
+            assert p.old_tags == t1
+            assert p.direction == 1i32
+        }
+        .None => assert false,
+    }
+    assert !AnimationQueue.arm_tag_slide(mut q, 1u64, t1, t3)
+}
+
+test "preview duration scales 129ms by speed and honors enabled" {
+    let cfg = AnimationsCfg.default()
+    assert animation_preview_duration_ns(cfg, LAYOUT_PREVIEW_ANIMATION_MS)
+        == LAYOUT_PREVIEW_ANIMATION_MS * 1000000u64
+    let fast = AnimationsCfg.default()
+    fast.speed = 2.0
+    assert animation_preview_duration_ns(fast, LAYOUT_PREVIEW_ANIMATION_MS)
+        == (LAYOUT_PREVIEW_ANIMATION_MS * 1000000u64) / 2u64
+    let off = AnimationsCfg.default()
+    off.enabled = false
+    assert animation_preview_duration_ns(off, LAYOUT_PREVIEW_ANIMATION_MS) == 0u64
+    let stalled = AnimationsCfg.default()
+    stalled.speed = 0.0
+    assert animation_preview_duration_ns(stalled, LAYOUT_PREVIEW_ANIMATION_MS) == 0u64
+}
+
+test "role durations pass through the same speed and threshold policy" {
+    let cfg = AnimationsCfg.default()
+    let a = Rect { x: 0i32, y: 0i32, w: 100i32, h: 100i32 }
+    let b = Rect { x: 0i32, y: 40i32, w: 100i32, h: 100i32 }
+    assert animation_duration_ns_base(cfg, a, b, FLOAT_MOVE_ANIMATION_MS)
+        == FLOAT_MOVE_ANIMATION_MS * 1000000u64
+    assert animation_duration_ns_base(cfg, a, b, EMPHASIZED_ANIMATION_MS)
+        == EMPHASIZED_ANIMATION_MS * 1000000u64
+    assert animation_duration_ns_base(cfg, a, b, DECORATIVE_SHOW_ANIMATION_MS)
+        == DECORATIVE_SHOW_ANIMATION_MS * 1000000u64
+    let fast = AnimationsCfg.default()
+    fast.speed = 2.0
+    assert animation_duration_ns_base(fast, a, b, FLOAT_MOVE_ANIMATION_MS)
+        == (FLOAT_MOVE_ANIMATION_MS * 1000000u64) / 2u64
+    let near = Rect { x: 2i32, y: 3i32, w: 100i32, h: 100i32 }
+    assert animation_duration_ns_base(cfg, a, near, EMPHASIZED_ANIMATION_MS) == 0u64
+}
+
+test "explicit animation origin queues from the supplied frame" {
+    let q = AnimationQueue.new()
+    let cfg = AnimationsCfg.default()
+    let from = Rect { x: 0i32, y: 0i32, w: 100i32, h: 100i32 }
+    let to = Rect { x: 0i32, y: 70i32, w: 100i32, h: 100i32 }
+    assert AnimationQueue.start_from(mut q, 5u32, from, to, 1000u64, cfg, DEFAULT_ANIMATION_MS)
+    assert AnimationQueue.is_active(q)
+    assert AnimationQueue.displayed_rect(q, 5u32) == Option<Rect>.Some(from)
+    let at_start = AnimationQueue.tick(mut q, 1000u64)
+    match at_start[0].clone() {
+        .Configure { win, rect } => { assert win == 5u32; assert rect == from }
+        _ => assert false,
+    }
+    let mid = AnimationQueue.tick(mut q, 1000u64 + (DEFAULT_ANIMATION_MS * 1000000u64) / 2u64)
+    match mid[0].clone() {
+        .Configure { rect, .. } => {
+            assert rect.y > from.y && rect.y < to.y
+            assert rect.y == interpolate_rect(from, to, 0.5).y
+        }
+        _ => assert false,
+    }
+    let end = AnimationQueue.tick(mut q, 1000u64 + DEFAULT_ANIMATION_MS * 1000000u64)
+    match end[0].clone() {
+        .Configure { rect, .. } => assert rect == to,
+        _ => assert false,
+    }
+    assert !AnimationQueue.is_active(q)
+    assert AnimationQueue.displayed_rect(q, 5u32) == Option<Rect>.Some(to)
+}
+
+test "explicit animation origin obeys disabled, speed and threshold policy" {
+    let from = Rect { x: 0i32, y: 0i32, w: 100i32, h: 100i32 }
+    let to = Rect { x: 0i32, y: 70i32, w: 100i32, h: 100i32 }
+    let off = AnimationsCfg.default()
+    off.enabled = false
+    let q = AnimationQueue.new()
+    assert !AnimationQueue.start_from(mut q, 5u32, from, to, 0u64, off, DEFAULT_ANIMATION_MS)
+    assert !AnimationQueue.is_active(q)
+    assert AnimationQueue.displayed_rect(q, 5u32) == Option<Rect>.Some(to)
+
+    let fast = AnimationsCfg.default()
+    fast.speed = 2.0
+    let q2 = AnimationQueue.new()
+    assert AnimationQueue.start_from(mut q2, 5u32, from, to, 0u64, fast, DEFAULT_ANIMATION_MS)
+    assert q2.entries[0].duration_ns == (DEFAULT_ANIMATION_MS * 1000000u64) / 2u64
+
+    let near = Rect { x: 2i32, y: 1i32, w: 100i32, h: 100i32 }
+    let q3 = AnimationQueue.new()
+    assert !AnimationQueue.start_from(mut q3, 5u32, from, near, 0u64, AnimationsCfg.default(), DEFAULT_ANIMATION_MS)
+    assert !AnimationQueue.is_active(q3)
+}
+
+test "layout preview retargets from the displayed rectangle and eases out" {
+    let q = AnimationQueue.new()
+    let first = Rect { x: 0i32, y: 0i32, w: 100i32, h: 100i32 }
+    let second = Rect { x: 100i32, y: 0i32, w: 100i32, h: 100i32 }
+    let third = Rect { x: 200i32, y: 0i32, w: 100i32, h: 100i32 }
+    let duration = LAYOUT_PREVIEW_ANIMATION_MS * 1000000u64
+    assert AnimationQueue.set_preview_target(mut q, Option<Rect>.Some(first), true, duration, 0u64)
+    assert q.preview.displayed == Option<Rect>.Some(first)
+    assert !AnimationQueue.is_active(q)
+    // Starting from no outline snaps; the first move animates from the shown
+    // rectangle and does not jump to the new target immediately.
+    assert !AnimationQueue.set_preview_target(mut q, Option<Rect>.Some(second), true, duration, 1000u64)
+    assert q.preview.displayed == Option<Rect>.Some(first)
+    assert AnimationQueue.is_active(q)
+    let mid_time = 1000u64 + duration / 2u64
+    assert AnimationQueue.tick_preview(mut q, mid_time)
+    match q.preview.displayed {
+        .Some(rect) => assert rect.x == 88i32,
+        .None => assert false,
+    }
+    // Retargeting mid-flight continues from the current displayed rect.
+    let shown = q.preview.displayed
+    assert !AnimationQueue.set_preview_target(mut q, Option<Rect>.Some(third), true, duration, mid_time)
+    assert q.preview.displayed == shown
+    assert AnimationQueue.is_active(q)
+    let end = AnimationQueue.tick_preview(mut q, mid_time + duration)
+    assert end
+    assert q.preview.displayed == Option<Rect>.Some(third)
+    assert !AnimationQueue.is_active(q)
+}
+
+test "layout preview snaps without animation and hides immediately on clear" {
+    let q = AnimationQueue.new()
+    let first = Rect { x: 0i32, y: 0i32, w: 100i32, h: 100i32 }
+    let second = Rect { x: 100i32, y: 0i32, w: 100i32, h: 100i32 }
+    let duration = LAYOUT_PREVIEW_ANIMATION_MS * 1000000u64
+    assert AnimationQueue.set_preview_target(mut q, Option<Rect>.Some(first), true, duration, 0u64)
+    assert AnimationQueue.set_preview_target(mut q, Option<Rect>.Some(second), false, duration, 100u64)
+    assert q.preview.displayed == Option<Rect>.Some(second)
+    assert !AnimationQueue.is_active(q)
+    // Clearing while a transition is active cancels it and hides.
+    let _ = AnimationQueue.set_preview_target(mut q, Option<Rect>.Some(first), true, duration, 200u64)
+    assert !AnimationQueue.tick_preview(mut q, 200u64)
+    assert AnimationQueue.is_active(q)
+    assert AnimationQueue.set_preview_target(mut q, Option<Rect>.None, true, duration, 300u64)
+    assert q.preview.displayed.is_none()
+    assert q.preview.desired.is_none()
+    assert !AnimationQueue.is_active(q)
+    // Toggling animation off mid-transition snaps to the desired target.
+    assert AnimationQueue.set_preview_target(mut q, Option<Rect>.Some(first), true, duration, 400u64)
+    let _ = AnimationQueue.set_preview_target(mut q, Option<Rect>.Some(second), true, duration, 500u64)
+    assert AnimationQueue.is_active(q)
+    assert AnimationQueue.set_preview_target(mut q, Option<Rect>.Some(second), false, 0u64, 600u64)
+    assert q.preview.displayed == Option<Rect>.Some(second)
+    assert !AnimationQueue.is_active(q)
+}
+
+test "tag scroll actions are recognized without animating direct view tags" {
+    let s = fixture_state(3u32, FX_RECT_800)
+    assert action_scrolls_tags(s.clone(), named_action("scroll_left"))
+    assert action_scrolls_tags(s.clone(), named_action("scroll_right"))
+    assert action_scrolls_tags(s.clone(), named_action("focus_left"))
+    assert !action_scrolls_tags(s.clone(), named_action("view_tag"))
+    assert !action_scrolls_tags(s.clone(), .ViewTag(2u32))
+    let wrapped = fixture_state(3u32, FX_RECT_800)
+    wrapped.config.focus.horizontal_edge = .Wrap
+    assert !action_scrolls_tags(wrapped, named_action("focus_left"))
+}
+
+test "animation config defaults and preview flags parse and update at runtime" {
+    let defaults = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    assert defaults.animations.enabled
+    assert defaults.animations.keyboard_placement_preview
+    assert defaults.animations.tiled_drag_preview
+    assert defaults.animations.speed == 1.0
+    let text = """
+[animations]
+enabled = false
+keyboard_placement_preview = false
+tiled_drag_preview = false
+speed = 2.0
+"""
+    let load = parse_config(text, Option<str>.None, Option<str>.None)
+    assert load.errors.is_empty()
+    assert !load.config.animations.enabled
+    assert !load.config.animations.keyboard_placement_preview
+    assert !load.config.animations.tiled_drag_preview
+    assert load.config.animations.speed == 2.0
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    match config_set_runtime_field(mut cfg, "animations.keyboard_placement_preview", "false") {
+        .Ok(_) => assert !cfg.animations.keyboard_placement_preview,
+        .Err(e) => assert_unreachable(e),
+    }
+    match config_set_runtime_field(mut cfg, "animations.tiled_drag_preview", "false") {
+        .Ok(_) => assert !cfg.animations.tiled_drag_preview,
+        .Err(e) => assert_unreachable(e),
+    }
+    match config_toggle_runtime_field(mut cfg, "animations.keyboard_placement_preview") {
+        .Ok((_, value)) => {
+            assert value == "true"
+            assert cfg.animations.keyboard_placement_preview
+        }
+        .Err(e) => assert_unreachable(e),
+    }
+    let template = config_template()
+    assert template.contains("[animations]")
+    assert template.contains("keyboard_placement_preview = true")
+    assert template.contains("tiled_drag_preview = true")
+}
+
+// ---------------------------------------------------------------------------
+// Runtime tests
+// ---------------------------------------------------------------------------
+
+fn animation_fixture_state() -> CoreState {
+    fixture_state(3u32, FX_RECT_800)
+}
+
+fn animation_fixture_tiled_state() -> CoreState {
+    let s = animation_fixture_state()
+    for win in [1u32, 2u32, 3u32] {
+        fixture_add(mut s, win, tag_raw(tag_single(1)))
+    }
+    fixture_select(mut s, 1u32)
+    let monitor = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return s }
+    let tags = Monitor.selected_tags(monitor.clone())
+    let pt = Monitor.per_tag_for(mut monitor, tags)
+    pt.tree = pt.tree.apply_preset(.MasterStack, [1u32, 2u32, 3u32], 1u32)
+    let work = Monitor.work_rect(monitor.clone())
+    for (win, rect) in pt.tree.assign(work).view_of() {
+        match managed_client_of(s.model, win.clone()) {
+            .Some(c) => {
+                let cc = c
+                cc.geo = rect
+                let _ = Model.update_client(mut s.model, win.clone(), move cc)
+            }
+            .None => {}
+        }
+    }
+    let _ = store_per_tag_tree(mut s.model, monitor.id, tags, move pt)
+    s
+}
+
+fn animation_fixture_slot(s: CoreState, win: u32) -> Rect {
+    let (monitor, pt) = match drag_view_of(s, 1u64) { .Some(v) => v, .None => return Rect { x: 0, y: 0, w: 1, h: 1 } }
+    let work = Monitor.work_rect(monitor)
+    for (w, rect) in pt.tree.assign(work).view_of() {
+        if w == win { return rect }
+    }
+    Rect { x: 0, y: 0, w: 1, h: 1 }
+}
+
+fn animation_fixture_configure_rect(effects: Vec<Effect>, win: u32) -> Option<Rect> {
+    for e in effects.view_of() {
+        match e.clone() {
+            .Configure { win: w, rect } => if w == win { return Option<Rect>.Some(rect) },
+            _ => {}
+        }
+    }
+    Option<Rect>.None
+}
+
+fn animation_fixture_rect_in(effects: Vec<Effect>, win: u32) -> Rect {
+    match animation_fixture_configure_rect(effects, win) {
+        .Some(rect) => rect,
+        .None => Rect { x: 0, y: 0, w: 0, h: 0 },
+    }
+}
+
+test "spawn animation slides a mapped window down from the fixed spawn origin" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let rt = Runtime.new(animation_fixture_state(), StatusSource.new(), IpcServer.empty())
+        let fx = handle_event(mut rt, .MapRequest { win: 7u32 })
+        let target = fixture_client(rt.state.clone(), 7u32).geo
+        let now = 1000000000u64
+        let _ = enqueue_animations(mut rt, fx, now)
+        assert rt.animations.entries.len() == 1u64
+        let animation = rt.animations.entries[0]
+        assert animation.win == 7u32
+        assert animation.from == spawn_animation_start(target)
+        assert animation.to == target
+        assert animation.duration_ns == DEFAULT_ANIMATION_MS * 1000000u64
+        // Final model geometry, focus and visibility are authoritative before
+        // presentation completes; the visibility transaction projects the
+        // currently displayed spawn frame, not the final target.
+        assert fixture_client(rt.state.clone(), 7u32).geo == target
+        assert rt.state.model.monitors[0].selected == Option<u32>.Some(7u32)
+        let start_plan = animated_visibility_plan(rt)
+        for entry in start_plan.view_of() {
+            if entry.win == 7u32 {
+                assert entry.visible
+                assert entry.rect == spawn_animation_start(target)
+            }
+        }
+
+        let start = animation_fixture_rect_in(AnimationQueue.tick(mut rt.animations, now), 7u32)
+        assert start == spawn_animation_start(target)
+        let mid_time = now + (DEFAULT_ANIMATION_MS * 1000000u64) / 2u64
+        let mid = animation_fixture_rect_in(AnimationQueue.tick(mut rt.animations, mid_time), 7u32)
+        assert mid.y > start.y && mid.y < target.y
+        assert mid == interpolate_rect(start, target, 0.5)
+        let end_time = now + DEFAULT_ANIMATION_MS * 1000000u64
+        let end = animation_fixture_rect_in(AnimationQueue.tick(mut rt.animations, end_time), 7u32)
+        assert end == target
+        assert !AnimationQueue.is_active(rt.animations)
+        assert AnimationQueue.displayed_rect(rt.animations, 7u32) == Option<Rect>.Some(target)
+        assert rt.state.model.monitors[0].selected == Option<u32>.Some(7u32)
+        let plan = visibility_plan(rt.state.clone())
+        for entry in plan.view_of() {
+            if entry.win == 7u32 { assert entry.visible; assert entry.rect == target }
+        }
+        Runtime.close(move rt)
+    }
+}
+
+test "spawn animation is disabled by animations.enabled" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let rt = Runtime.new(animation_fixture_state(), StatusSource.new(), IpcServer.empty())
+        rt.state.config.animations.enabled = false
+        let fx = handle_event(mut rt, .MapRequest { win: 7u32 })
+        let target = fixture_client(rt.state.clone(), 7u32).geo
+        let out = enqueue_animations(mut rt, fx, 1000000000u64)
+        assert rt.animations.entries.is_empty()
+        assert !AnimationQueue.is_active(rt.animations)
+        assert animation_fixture_configure_rect(out, 7u32) == Option<Rect>.Some(target)
+        assert AnimationQueue.tick(mut rt.animations, 2000000000u64).is_empty()
+        assert fixture_client(rt.state.clone(), 7u32).geo == target
+        Runtime.close(move rt)
+    }
+}
+
+test "tag slide animates only the incoming tag's windows horizontally" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = animation_fixture_state()
+        fixture_add(mut s, 10u32, tag_raw(tag_single(1)))
+        fixture_add(mut s, 20u32, tag_raw(tag_single(2)))
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let now = 1000000000u64
+        let fx = handle_event(mut rt, .KeyPress { keysym: XK_RIGHT, mods: 0u16, code: 0u8 })
+        assert rt.state.model.monitors[0].selected_tags() == tag_raw(tag_single(2))
+        let target = fixture_client(rt.state.clone(), 20u32).geo
+        assert target.w > 1i32 && target.h > 1i32
+        let _ = enqueue_animations(mut rt, fx, now)
+        assert rt.animations.entries.len() == 1u64
+        let animation = rt.animations.entries[0]
+        assert animation.win == 20u32
+        assert animation.to == target
+        assert animation.from == tag_slide_start(target, 1i32)
+        assert animation.from.x == target.x + TAG_SLIDE_DISTANCE
+        assert animation.duration_ns == DEFAULT_ANIMATION_MS * 1000000u64
+        let start_plan = animated_visibility_plan(rt)
+        for entry in start_plan.view_of() {
+            if entry.win == 20u32 {
+                assert entry.visible
+                assert entry.rect == tag_slide_start(target, 1i32)
+            }
+            if entry.win == 10u32 { assert !entry.visible }
+        }
+
+        let start = animation_fixture_rect_in(AnimationQueue.tick(mut rt.animations, now), 20u32)
+        assert start == tag_slide_start(target, 1i32)
+        let mid_time = now + (DEFAULT_ANIMATION_MS * 1000000u64) / 2u64
+        let mid = animation_fixture_rect_in(AnimationQueue.tick(mut rt.animations, mid_time), 20u32)
+        assert mid.x > target.x && mid.x < start.x
+        let end_time = now + DEFAULT_ANIMATION_MS * 1000000u64
+        let end = animation_fixture_rect_in(AnimationQueue.tick(mut rt.animations, end_time), 20u32)
+        assert end == target
+        assert !AnimationQueue.is_active(rt.animations)
+        // View, final geometry and visibility are unchanged by the transition.
+        assert rt.state.model.monitors[0].selected_tags() == tag_raw(tag_single(2))
+        assert fixture_client(rt.state.clone(), 20u32).geo == target
+        let plan = visibility_plan(rt.state.clone())
+        for entry in plan.view_of() {
+            if entry.win == 20u32 { assert entry.visible }
+            if entry.win == 10u32 { assert !entry.visible }
+        }
+        assert AnimationQueue.displayed_rect(rt.animations, 20u32) == Option<Rect>.Some(target)
+        Runtime.close(move rt)
+    }
+}
+
+test "tag slide is skipped when animations.enabled is false" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = animation_fixture_state()
+        fixture_add(mut s, 10u32, tag_raw(tag_single(1)))
+        fixture_add(mut s, 20u32, tag_raw(tag_single(2)))
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        rt.state.config.animations.enabled = false
+        let fx = handle_event(mut rt, .KeyPress { keysym: XK_RIGHT, mods: 0u16, code: 0u8 })
+        let target = fixture_client(rt.state.clone(), 20u32).geo
+        let out = enqueue_animations(mut rt, fx, 1000000000u64)
+        assert rt.animations.entries.is_empty()
+        assert !AnimationQueue.is_active(rt.animations)
+        assert animation_fixture_configure_rect(out, 20u32) == Option<Rect>.Some(target)
+        assert rt.state.model.monitors[0].selected_tags() == tag_raw(tag_single(2))
+        assert fixture_client(rt.state.clone(), 20u32).geo == target
+        Runtime.close(move rt)
+    }
+}
+
+test "keyboard placement preview animates target changes and hides on cancel" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let rt = Runtime.new(animation_fixture_tiled_state(), StatusSource.new(), IpcServer.empty())
+        let now = 1000000000u64
+        let _ = handle_event(mut rt, .KeyPress { keysym: 109u32, mods: MOD_SUPER, code: 0u8 })
+        assert rt.state.mode == .PlacementSession
+        assert rt.state.placement.is_some()
+        process_preview_animation(mut rt, now)
+        let initial = match placement_preview_rect(rt.state.clone()) {
+            .Some(rect) => rect,
+            .None => { assert false; return }
+        }
+        assert rt.overlay.preview_shown
+        assert rt.overlay.preview_rect == Option<Rect>.Some(initial)
+        assert !AnimationQueue.is_active(rt.animations)
+
+        let now2 = now + 100000000u64
+        let _ = handle_event(mut rt, .KeyPress { keysym: XK_TAB, mods: 0u16, code: 0u8 })
+        let next = match placement_preview_rect(rt.state.clone()) {
+            .Some(rect) => rect,
+            .None => { assert false; return }
+        }
+        assert next != initial
+        process_preview_animation(mut rt, now2)
+        // The transition started from the previously displayed outline.
+        assert rt.overlay.preview_rect == Option<Rect>.Some(initial)
+        assert AnimationQueue.is_active(rt.animations)
+        let duration = LAYOUT_PREVIEW_ANIMATION_MS * 1000000u64
+        process_preview_animation(mut rt, now2 + duration / 2u64)
+        match rt.overlay.preview_rect {
+            .Some(rect) => {
+                assert rect != initial
+                assert rect != next
+            }
+            .None => assert false,
+        }
+        process_preview_animation(mut rt, now2 + duration)
+        assert rt.overlay.preview_rect == Option<Rect>.Some(next)
+        assert !AnimationQueue.is_active(rt.animations)
+
+        // keyboard_placement_preview = false snaps immediately.
+        rt.state.config.animations.keyboard_placement_preview = false
+        let now3 = now2 + duration + 100000000u64
+        let _ = handle_event(mut rt, .KeyPress { keysym: XK_TAB, mods: 0u16, code: 0u8 })
+        let third = match placement_preview_rect(rt.state.clone()) {
+            .Some(rect) => rect,
+            .None => { assert false; return }
+        }
+        assert third != next
+        process_preview_animation(mut rt, now3)
+        assert rt.overlay.preview_rect == Option<Rect>.Some(third)
+        assert !AnimationQueue.is_active(rt.animations)
+
+        // animations.enabled = false snaps as well, even with the flag on.
+        rt.state.config.animations.keyboard_placement_preview = true
+        rt.state.config.animations.enabled = false
+        let _ = handle_event(mut rt, .KeyPress { keysym: XK_TAB, mods: 0u16, code: 0u8 })
+        let fourth = match placement_preview_rect(rt.state.clone()) {
+            .Some(rect) => rect,
+            .None => { assert false; return }
+        }
+        assert fourth != third
+        process_preview_animation(mut rt, now3 + 100000000u64)
+        assert rt.overlay.preview_rect == Option<Rect>.Some(fourth)
+        assert !AnimationQueue.is_active(rt.animations)
+
+        // Cancelling the session hides the outline immediately at the end of
+        // the animation step and leaves the view/focus state clean.
+        rt.state.config.animations.enabled = true
+        let _ = handle_event(mut rt, .KeyPress { keysym: XK_ESCAPE, mods: 0u16, code: 0u8 })
+        process_preview_animation(mut rt, now3 + 200000000u64)
+        assert rt.state.mode == .Default
+        assert rt.state.placement.is_none()
+        assert !rt.overlay.preview_shown
+        assert rt.overlay.preview_rect.is_none()
+        assert !AnimationQueue.is_active(rt.animations)
+        Runtime.close(move rt)
+    }
+}
+
+test "tiled drag preview uses tiled_drag_preview and snaps when disabled" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = animation_fixture_tiled_state()
+        let slot2 = animation_fixture_slot(s.clone(), 2u32)
+        let slot3 = animation_fixture_slot(s.clone(), 3u32)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let begin = Point { x: Rect.center_x(animation_fixture_slot(rt.state.clone(), 1u32)), y: Rect.center_y(animation_fixture_slot(rt.state.clone(), 1u32)) }
+        match tiled_move_begin(rt.state.clone(), 1u32, 1u8, begin) {
+            .Some(d) => { rt.tiled_move = Option<TiledMoveDrag>.Some(d) },
+            .None => { assert false; return }
+        }
+        let now = 1000000000u64
+        update_tiled_move(mut rt, Rect.center_x(slot2), Rect.center_y(slot2))
+        process_preview_animation(mut rt, now)
+        let first = match rt.overlay.preview_rect {
+            .Some(rect) => rect,
+            .None => { assert false; return }
+        }
+        assert rt.overlay.preview_shown
+        assert !AnimationQueue.is_active(rt.animations)
+
+        let now2 = now + 100000000u64
+        update_tiled_move(mut rt, Rect.center_x(slot3), Rect.center_y(slot3))
+        process_preview_animation(mut rt, now2)
+        let second = match placement_preview_rect(rt.state.clone()) {
+            .Some(_) => Rect { x: 0, y: 0, w: 0, h: 0 },
+            .None => match rt.tiled_move {
+                .Some(d) => match d.preview { .Some(rect) => rect, .None => Rect { x: 0, y: 0, w: 0, h: 0 } },
+                .None => Rect { x: 0, y: 0, w: 0, h: 0 },
+            },
+        }
+        assert second != first
+        // Transition starts from the old displayed preview.
+        assert rt.overlay.preview_rect == Option<Rect>.Some(first)
+        assert AnimationQueue.is_active(rt.animations)
+        let duration = LAYOUT_PREVIEW_ANIMATION_MS * 1000000u64
+        process_preview_animation(mut rt, now2 + duration / 2u64)
+        match rt.overlay.preview_rect {
+            .Some(rect) => assert rect != first && rect != second,
+            .None => assert false,
+        }
+        process_preview_animation(mut rt, now2 + duration)
+        assert rt.overlay.preview_rect == Option<Rect>.Some(second)
+        assert !AnimationQueue.is_active(rt.animations)
+
+        // tiled_drag_preview = false snaps immediately to the next target.
+        rt.state.config.animations.tiled_drag_preview = false
+        update_tiled_move(mut rt, Rect.center_x(slot2), Rect.center_y(slot2))
+        process_preview_animation(mut rt, now2 + duration + 100000000u64)
+        assert rt.overlay.preview_rect == Option<Rect>.Some(first)
+        assert !AnimationQueue.is_active(rt.animations)
+        Runtime.close(move rt)
+    }
+}
+
+test "floating keyboard move returns a configure and uses the 117ms role duration" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = animation_fixture_state()
+        let c = Client.new(9u32)
+        c.geo = Rect { x: 100i32, y: 100i32, w: 200i32, h: 150i32 }
+        c.tags = tag_raw(tag_single(1))
+        c.mode.placement = .Floating
+        let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+        fixture_select(mut s, 9u32)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        AnimationQueue.remember(
+            mut rt.animations, 9u32, Rect { x: 100i32, y: 100i32, w: 200i32, h: 150i32 },
+        )
+        let fx = handle_event(mut rt, .KeyPress { keysym: 108u32, mods: MOD_SUPER | MOD_SHIFT, code: 0u8 })
+        let now = 1000000000u64
+        let _ = enqueue_animations(mut rt, fx, now)
+        assert rt.animations.entries.len() == 1u64
+        assert rt.animations.entries[0].win == 9u32
+        assert rt.animations.entries[0].duration_ns == FLOAT_MOVE_ANIMATION_MS * 1000000u64
+        assert rt.animations.entries[0].from.x == 100i32
+        assert rt.animations.entries[0].to.x == 140i32
+        let _ = AnimationQueue.tick(mut rt.animations, now + FLOAT_MOVE_ANIMATION_MS * 1000000u64)
+        assert !AnimationQueue.is_active(rt.animations)
+        Runtime.close(move rt)
+    }
+}
+
+test "decorative show animates from y=-50 with the 333ms role duration" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = animation_fixture_state()
+        let c = Client.new(7u32)
+        c.tags = tag_raw(tag_single(1))
+        let target = Rect { x: 40i32, y: 120i32, w: 300i32, h: 200i32 }
+        c.geo = target
+        c.is_hidden = true
+        c.is_mapped = false
+        let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let fx = show_window_state(mut rt.state, 7u32)
+        let now = 1000000000u64
+        let _ = enqueue_animations(mut rt, fx, now)
+        assert rt.animations.entries.len() == 1u64
+        let animation = rt.animations.entries[0]
+        assert animation.win == 7u32
+        assert animation.from == decorative_show_start(target)
+        assert animation.from.y == -50i32
+        assert animation.to == target
+        assert animation.duration_ns == DECORATIVE_SHOW_ANIMATION_MS * 1000000u64
+        let start = animation_fixture_rect_in(AnimationQueue.tick(mut rt.animations, now), 7u32)
+        assert start == decorative_show_start(target)
+        let end_time = now + DECORATIVE_SHOW_ANIMATION_MS * 1000000u64
+        let end = animation_fixture_rect_in(AnimationQueue.tick(mut rt.animations, end_time), 7u32)
+        assert end == target
+        assert !AnimationQueue.is_active(rt.animations)
+        Runtime.close(move rt)
+    }
+}
+
+test "floating spawn without a configure effect still slides from the spawn origin" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = animation_fixture_state()
+        let c = Client.new(9u32)
+        c.tags = tag_raw(tag_single(1))
+        c.mode.placement = .Floating
+        let target = Rect { x: 100i32, y: 120i32, w: 300i32, h: 200i32 }
+        c.geo = target
+        let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        AnimationQueue.mark_spawn(mut rt.animations, 9u32)
+        let now = 1000000000u64
+        let fx: Vec<Effect> = []
+        let _ = enqueue_animations(mut rt, fx, now)
+        assert rt.animations.entries.len() == 1u64
+        assert rt.animations.entries[0].win == 9u32
+        assert rt.animations.entries[0].from == spawn_animation_start(target)
+        assert rt.animations.entries[0].to == target
+        let start = animation_fixture_rect_in(AnimationQueue.tick(mut rt.animations, now), 9u32)
+        assert start == spawn_animation_start(target)
+        let end = animation_fixture_rect_in(
+            AnimationQueue.tick(mut rt.animations, now + DEFAULT_ANIMATION_MS * 1000000u64),
+            9u32,
+        )
+        assert end == target
+        assert !AnimationQueue.is_active(rt.animations)
+        Runtime.close(move rt)
+    }
+}

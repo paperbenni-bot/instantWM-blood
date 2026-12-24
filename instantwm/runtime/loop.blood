@@ -52,8 +52,11 @@ fn dispatch_event_now(mut rt: Runtime, ev: BackendEvent) needs { Backend, std.sy
     let animated = enqueue_animations(mut rt, fx, now)
     apply_effects_rt(mut rt, animated)
     // Apply the visibility transaction after the event's Configure/SetBorder
-    // effects so parked windows stay offscreen on the final pass.
-    Backend.apply_visibility(visibility_plan(rt.state.clone()))
+    // effects so parked windows stay offscreen on the final pass; animated
+    // windows keep their currently displayed frame instead of snapping to the
+    // final layout rectangle.
+    apply_animated_visibility(rt)
+    process_preview_animation(mut rt, now)
 }
 
 /// Entry point: the whole loop. Registers the backend and IPC fds, drains
@@ -207,11 +210,16 @@ fn tick_monitor_hooks(mut rt: Runtime) needs { Backend, std.sys.Host } {
 /// Animation frames: one Configure per active window per tick, plus deferred
 /// edge-scratchpad slide-outs whose animation just ended.
 fn tick_animations_and_scratchpad(mut rt: Runtime) needs { Backend, std.sys.Host } {
-    let frames = AnimationQueue.tick(mut rt.animations, std.sys.Clock.now())
+    let now = std.sys.Clock.now()
+    let frames = AnimationQueue.tick(mut rt.animations, now)
     if !frames.is_empty() {
         apply_effects_rt(mut rt, frames)
+        // Keep hidden windows parked and visible animated windows on their
+        // displayed frame (never snap to the target mid-flight).
+        apply_animated_visibility(rt)
         rt.dirty_bar = true
     }
+    process_preview_animation(mut rt, now)
     let pad_fx = complete_scratchpad_hides(mut rt)
     if !pad_fx.is_empty() {
         apply_effects_rt(mut rt, pad_fx)
@@ -235,8 +243,13 @@ fn tick_status_source(mut rt: Runtime) needs { std.sys.Host } {
 
 /// IPC: accept/read/answer, then apply what routing produced.
 fn tick_ipc(mut rt: Runtime) needs { Backend, std.sys.Host } {
+    let slide_monitor = rt.state.model.selected_mon
+    let slide_old_tags = monitor_selected_tags_of(rt.state.clone(), slide_monitor)
     let responses = ipc_poll(mut rt.ipc_server, mut rt.state, std.sys.Clock.now())
     if !responses.is_empty() {
+        // IPC RunAction scroll_left/right and adjacent tag views use the same
+        // tag-slide transition as key/bar dispatch.
+        arm_tag_slide_from_view(mut rt, slide_monitor, slide_old_tags)
         rt.dirty_layout = true
         rt.dirty_bar = true
     }
@@ -332,8 +345,9 @@ fn tick_layout_and_paint(mut rt: Runtime) needs { Backend, TextMetrics, std.sys.
         rt.dirty_bar = true
     }
     // IPC/config/D-Bus/menu mutations bypass handle_event; refresh the
-    // backend EWMH/visibility projection once per tick (backend-hashed).
-    sync_backend_protocols(rt.state.clone())
+    // backend EWMH/visibility projection once per tick (backend-hashed),
+    // preserving displayed frames during in-flight animations.
+    sync_backend_protocols_animated(rt)
     if rt.dirty_bar {
         paint_runtime_bars(mut rt)
         rt.dirty_bar = false

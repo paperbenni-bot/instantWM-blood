@@ -50,7 +50,9 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
         .TouchBegin { win } => event_touch_begin(mut rt, win),
         .RawMotion => event_raw_motion(mut rt),
     }
-    finish_event(mut rt, move fx, pointer_noise, overview_drag_before)
+    let out = finish_event(mut rt, move fx, pointer_noise, overview_drag_before)
+    sync_keyboard_placement_preview(mut rt)
+    out
 }
 
 /// Post-dispatch reconciliation shared by every backend event: overview drag
@@ -91,6 +93,31 @@ fn event_key_press(
 ) -> Vec<Effect> needs { Backend, std.sys.Process, std.sys.Stdio } {
     let fx: Vec<Effect> = []
     let cleaned = mod_clean(mods, rt.numlock)
+    let slide_monitor = rt.state.model.selected_mon
+    let slide_old_tags = monitor_selected_tags_of(rt.state.clone(), slide_monitor)
+    let action_before = key_press_action(rt.state.clone(), keysym, mods, rt.numlock)
+    let slide_requested = match action_before.clone() {
+        .Some(action) => action_scrolls_tags(rt.state.clone(), action),
+        .None => false,
+    }
+    let float_move_win = match action_before.clone() {
+        .Some(action) => if action_is_key_move(action) {
+            match CoreState.selected_window(rt.state.clone()) {
+                .Some(win) => match CoreState.client(rt.state.clone(), win) {
+                    .Some(client) => if ClientMode.is_normal_floating(client.mode) {
+                        Option<u32>.Some(win)
+                    } else {
+                        Option<u32>.None
+                    },
+                    .None => Option<u32>.None,
+                },
+                .None => Option<u32>.None,
+            }
+        } else {
+            Option<u32>.None
+        },
+        .None => Option<u32>.None,
+    }
     let gesture_active = rt.tiled_move.is_some() || rt.tiled_resize.is_some()
         || rt.pointer.slop.is_some() || rt.pointer.title_drag.is_some() || rt.tag_drag.is_some()
         || rt.float_drag.is_some()
@@ -137,6 +164,17 @@ fn event_key_press(
         } else {
             let (matched, out) = handle_keysym(mut rt.state, keysym, mods, rt.numlock)
             consumed = matched
+            if slide_requested {
+                arm_tag_slide_from_view(mut rt, slide_monitor, slide_old_tags)
+            }
+            match float_move_win {
+                .Some(win) => if effects_have_configure(out.clone(), win) {
+                    AnimationQueue.set_duration_override(
+                        mut rt.animations, win, FLOAT_MOVE_ANIMATION_MS,
+                    )
+                },
+                .None => {}
+            }
             // `window_menu` & co. spawn helper binaries that do not exist:
             // open the external instantMENU chooser instead.
             for e in intercept_menu_spawns(mut rt, out).view_of() { fx.push(e.clone()) }
@@ -159,7 +197,15 @@ fn event_button_press(
     mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32, mods: u16,
 ) -> Vec<Effect> needs { Backend, std.sys.Process, std.sys.Stdio } {
     let fx: Vec<Effect> = []
+    let slide_monitor = rt.state.model.selected_mon
+    let slide_old_tags = monitor_selected_tags_of(rt.state.clone(), slide_monitor)
+    let slide_requested = bar_press_scrolls_tags(
+        rt.state.clone(), button, x, y, mods, rt.numlock,
+    )
     let out = handle_button_press(mut rt, target, button, x, y, mods)
+    if slide_requested {
+        arm_tag_slide_from_view(mut rt, slide_monitor, slide_old_tags)
+    }
     // The bar's layout symbol opens `layout_menu` through the same action
     // table; intercept its helper spawn like the key path.
     for e in intercept_menu_spawns(mut rt, out).view_of() { fx.push(e.clone()) }
@@ -213,7 +259,11 @@ fn event_map_request(mut rt: Runtime, win: u32) -> Vec<Effect> needs { Backend }
     let maximized_hint = props.maximized_hint
     let modal_hint = props.modal_hint
     rt.ipc_server.window_protocols.insert(win, Backend.window_protocol(win))
+    let was_managed = Model.client_location(rt.state.model, win).is_some()
     let out = manage_client(mut rt.state, props, rt.now_ms)
+    if !was_managed && Model.client_location(rt.state.model, win).is_some() {
+        AnimationQueue.mark_spawn(mut rt.animations, win)
+    }
     for e in out.view_of() { fx.push(e.clone()) }
     // Apply _NET_WM_STATE hints read at adoption in Rust update_window_type
     // order: modal, fullscreen, maximize.
@@ -346,4 +396,26 @@ fn event_raw_motion(mut rt: Runtime) -> Vec<Effect> needs { Backend } {
         }
         .None => [],
     }
+}
+
+
+/// Whether a resolved key action is one of the keyboard floating-move steps
+/// whose Rust transition uses FLOAT_MOVE_ANIMATION_MILLIS (117 ms).
+fn action_is_key_move(action: KeyAction) -> bool {
+    match action {
+        .Named(call) => call.name == "key_move_up" || call.name == "key_move_down"
+            || call.name == "key_move_left" || call.name == "key_move_right"
+            || call.name == "push_up" || call.name == "push_down",
+        _ => false,
+    }
+}
+
+fn effects_have_configure(effects: Vec<Effect>, win: u32) -> bool {
+    for e in effects.view_of() {
+        match e.clone() {
+            .Configure { win: w, rect: _ } => if w == win { return true },
+            _ => {}
+        }
+    }
+    false
 }

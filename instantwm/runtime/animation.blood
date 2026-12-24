@@ -1,19 +1,34 @@
 namespace instantwm
 
 // Interpolated geometry transitions (animation queue, timing and
-// Configure effect interception). Split from runtime/runtime.blood (W6).
+// Configure effect interception) plus spawn / tag-slide / layout-preview
+// presentation. Split from runtime/runtime.blood (W6).
+// Ported from Rust src/animation.rs and src/constants/animation.rs.
 
 // ---------------------------------------------------------------------------
-// Animation queue
+// Animation constants
 // ---------------------------------------------------------------------------
-//
-// Minimal geometry-transition engine: layout asks for a target Configure, the
-// queue interpolates from the last displayed rectangle and the poll timeout
-// drives the frames. Ported from Rust src/animation.rs (ease-out cubic,
-// duration policy, distance threshold) and src/constants/animation.rs.
 
 /// Default animation duration in milliseconds (Rust DEFAULT_ANIMATION_MILLIS).
 pub const DEFAULT_ANIMATION_MS: u64 = 167
+
+/// Fixed vertical travel for a newly managed window's entrance transition
+/// (Rust SPAWN_SLIDE_DISTANCE).
+pub const SPAWN_SLIDE_DISTANCE: i32 = 70
+
+/// Fixed horizontal travel for windows entering during an adjacent tag switch
+/// (Rust TAG_SLIDE_DISTANCE).
+pub const TAG_SLIDE_DISTANCE: i32 = 70
+
+/// Small keyboard-driven floating moves (Rust FLOAT_MOVE_ANIMATION_MILLIS).
+pub const FLOAT_MOVE_ANIMATION_MS: u64 = 117
+
+/// Decorative show/unhide slide-ins (Rust DECORATIVE_SHOW_ANIMATION_MILLIS).
+pub const DECORATIVE_SHOW_ANIMATION_MS: u64 = 333
+
+/// Interaction-outline transitions (Rust WAYLAND_DEFAULT_ANIMATION_MILLIS;
+/// the core outline projection uses it on every backend).
+pub const LAYOUT_PREVIEW_ANIMATION_MS: u64 = 129
 
 /// Below this maximum axis delta a move is not worth animating
 /// (Rust DISTANCE_THRESHOLD).
@@ -39,22 +54,103 @@ pub struct WindowAnimation {
     pub duration_ns: u64,
 }
 
+/// One in-flight hollow layout-preview outline transition.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct PreviewTransition {
+    pub from: Rect,
+    pub to: Rect,
+    pub started_ns: u64,
+    pub duration_ns: u64,
+}
+
+/// Displayed/target state of the shared layout-preview outline (the Rust
+/// `LayoutPreviewAnimation` plus the core's authoritative target).
+pub struct PreviewState {
+    /// Authoritative target requested by placement/drag policy.
+    pub desired: Option<Rect>,
+    /// Rectangle currently shown by the outline windows.
+    pub displayed: Option<Rect>,
+    /// Active retarget transition, if any.
+    pub transition: Option<PreviewTransition>,
+    /// True while the keyboard placement session owns the outline, so generic
+    /// event reconciliation can hide it when the session ends.
+    pub keyboard_owned: bool,
+}
+
+pub fn PreviewState.new() -> PreviewState {
+    PreviewState {
+        desired: Option<Rect>.None,
+        displayed: Option<Rect>.None,
+        transition: Option<PreviewTransition>.None,
+        keyboard_owned: false,
+    }
+}
+
+/// Deferred layout-preview request (the runtime loop supplies the clock when
+/// draining it, so event handlers stay clock-free).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct PreviewRequest {
+    pub target: Option<Rect>,
+    pub animate: bool,
+}
+
+/// A tag scroll waiting for the layout pass to produce the incoming targets.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct PendingTagSlide {
+    pub monitor_id: u64,
+    pub old_tags: u32,
+    /// +1 right (new tag enters from x + distance), -1 left.
+    pub direction: i32,
+}
+
 /// Geometry animations plus the last displayed rectangle per window (the
-/// origin a retarget continues from).
+/// origin a retarget continues from), spawn/tag-slide bookkeeping and the
+/// layout-preview animation state.
 pub struct AnimationQueue {
     pub entries: Vec<WindowAnimation>,
     pub displayed: Map<u32, Rect>,
+    /// Newly managed windows waiting for their first authoritative Configure.
+    pub spawn_pending: Vec<u32>,
+    /// Adjacent tag scroll whose incoming windows should slide in.
+    pub tag_slide: Option<PendingTagSlide>,
+    /// Layout-preview outline state.
+    pub preview: PreviewState,
+    /// Pending layout-preview target from event/drag handlers.
+    pub preview_pending: Option<PreviewRequest>,
+    /// One-shot base durations selected by event/action roles (e.g. keyboard
+    /// floating moves); consumed by the next matching Configure.
+    pub duration_overrides: Map<u32, u64>,
 }
 
 pub fn AnimationQueue.new() -> AnimationQueue {
-    AnimationQueue { entries: [], displayed: Map.new() }
+    AnimationQueue {
+        entries: [],
+        displayed: Map.new(),
+        spawn_pending: [],
+        tag_slide: Option<PendingTagSlide>.None,
+        preview: PreviewState.new(),
+        preview_pending: Option<PreviewRequest>.None,
+        duration_overrides: Map.new(),
+    }
 }
 
-pub fn AnimationQueue.is_active(q: AnimationQueue) -> bool { !q.entries.is_empty() }
+pub fn AnimationQueue.is_active(q: AnimationQueue) -> bool {
+    !q.entries.is_empty()
+        || q.preview.transition.is_some()
+        || q.preview_pending.is_some()
+}
 
 /// The last rectangle shown for `win`, if any.
 pub fn AnimationQueue.displayed_rect(q: AnimationQueue, win: u32) -> Option<Rect> {
     q.displayed.lookup(win)
+}
+
+/// Whether `win` currently has an in-flight geometry transition.
+pub fn AnimationQueue.is_animating(q: AnimationQueue, win: u32) -> bool {
+    for a in q.entries.view_of() {
+        if a.win == win { return true }
+    }
+    false
 }
 
 /// Windows with an animation still in flight.
@@ -62,6 +158,57 @@ pub fn AnimationQueue.active_windows(q: AnimationQueue) -> Vec<u32> {
     let out: Vec<u32> = []
     for a in q.entries.view_of() { out.push(a.win) }
     out
+}
+
+/// Mark a newly managed window so its first Configure starts at the spawn
+/// origin instead of applying immediately.
+pub fn AnimationQueue.mark_spawn(mut q: AnimationQueue, win: u32) {
+    if !q.spawn_pending.contains(win) { q.spawn_pending.push(win) }
+}
+
+pub fn AnimationQueue.is_spawn_pending(q: AnimationQueue, win: u32) -> bool {
+    q.spawn_pending.contains(win)
+}
+
+/// Consume the spawn marker for `win`; true only for the first Configure.
+pub fn AnimationQueue.take_spawn_pending(mut q: AnimationQueue, win: u32) -> bool {
+    if !q.spawn_pending.contains(win) { return false }
+    let kept: Vec<u32> = []
+    for w in q.spawn_pending.view_of() { if w != win { kept.push(w) } }
+    q.spawn_pending = move kept
+    true
+}
+
+pub fn AnimationQueue.arm_tag_slide(
+    mut q: AnimationQueue, monitor_id: u64, old_tags: u32, new_tags: u32,
+) -> bool {
+    let old_num = tag_number_of_single(old_tags)
+    let new_num = tag_number_of_single(new_tags)
+    if old_num == 0u32 || new_num == 0u32 { return false }
+    let direction = if new_num == old_num + 1u32 {
+        1i32
+    } else if old_num == new_num + 1u32 {
+        -1i32
+    } else {
+        return false
+    };
+    q.tag_slide = Option<PendingTagSlide>.Some(PendingTagSlide {
+        monitor_id,
+        old_tags,
+        direction,
+    })
+    true
+}
+
+pub fn AnimationQueue.set_duration_override(mut q: AnimationQueue, win: u32, ms: u64) {
+    q.duration_overrides.insert(win, ms)
+}
+
+pub fn AnimationQueue.take_duration_override(mut q: AnimationQueue, win: u32) -> Option<u64> {
+    match q.duration_overrides.remove(win) {
+        .Some(ms) => Option<u64>.Some(ms),
+        .None => Option<u64>.None,
+    }
 }
 
 /// Complete deferred edge-scratchpad hides whose slide-out animation has left
@@ -110,11 +257,45 @@ pub fn rect_max_delta(a: Rect, b: Rect) -> i32 {
     d
 }
 
+/// Spawn entrance origin: the arranged target shifted up by the fixed slide
+/// distance (Rust spawn_animation_start).
+pub fn spawn_animation_start(target: Rect) -> Rect {
+    Rect { x: target.x, y: target.y - SPAWN_SLIDE_DISTANCE, w: target.w, h: target.h }
+}
+
+/// Decorative show origin (Rust X11 visibility::show): target width/height
+/// starting above the top of the screen at y = -50.
+pub fn decorative_show_start(target: Rect) -> Rect {
+    Rect { x: target.x, y: -50i32, w: target.w, h: target.h }
+}
+
+/// Adjacent tag-slide origin: direction +1 (right) enters from the right,
+/// -1 (left) from the left (Rust tag_slide_start).
+pub fn tag_slide_start(target: Rect, direction: i32) -> Rect {
+    let x = if direction < 0i32 {
+        target.x - TAG_SLIDE_DISTANCE
+    } else {
+        target.x + TAG_SLIDE_DISTANCE
+    };
+    Rect { x, y: target.y, w: target.w, h: target.h }
+}
+
+/// Direction (+1 right / -1 left) of an adjacent single-tag view change.
+pub fn tag_slide_delta(old_tags: u32, new_tags: u32) -> Option<i32> {
+    let old_num = tag_number_of_single(old_tags)
+    let new_num = tag_number_of_single(new_tags)
+    if old_num == 0u32 || new_num == 0u32 { return Option<i32>.None }
+    if new_num == old_num + 1u32 { return Option<i32>.Some(1i32) }
+    if old_num == new_num + 1u32 { return Option<i32>.Some(-1i32) }
+    Option<i32>.None
+}
+
 /// Duration policy: no animation when disabled, when the transition is
 /// shorter than the distance threshold, or for a non-positive speed. Speed
 /// scales the base duration (2x speed = half the time). `base_ms` is the
-/// default 167 ms except for emphasized transitions (edge scratchpad slides
-/// use Rust's 233 ms emphasized duration).
+/// default 167 ms except for role-selected durations (emphasized edge
+/// scratchpads/fullscreen 233 ms, floating key moves 117 ms, decorative show
+/// 333 ms).
 pub fn animation_duration_ns_base(cfg: AnimationsCfg, from: Rect, to: Rect, base_ms: u64) -> u64 {
     if !cfg.enabled { return 0u64 }
     if rect_max_delta(from, to) <= ANIMATION_DISTANCE_THRESHOLD { return 0u64 }
@@ -128,18 +309,39 @@ pub fn animation_duration_ns(cfg: AnimationsCfg, from: Rect, to: Rect) -> u64 {
     animation_duration_ns_base(cfg, from, to, DEFAULT_ANIMATION_MS)
 }
 
+/// Outline transition duration: Rust scales the 129 ms base by animation
+/// speed and gates on animations.enabled, without the geometry distance
+/// threshold (the core only requests a transition between distinct targets).
+pub fn animation_preview_duration_ns(cfg: AnimationsCfg, base_ms: u64) -> u64 {
+    if !cfg.enabled { return 0u64 }
+    if cfg.speed <= 0.0 { return 0u64 }
+    let ms = base_ms.to_f64() / cfg.speed
+    if ms <= 0.0 { return 0u64 }
+    (ms * 1000000.0).to_u64()
+}
+
 /// Record a rectangle as displayed, bounding the cache.
 pub fn AnimationQueue.remember(mut q: AnimationQueue, win: u32, rect: Rect) {
     q.displayed.insert(win, rect)
     if q.displayed.len() > ANIMATION_DISPLAYED_CAP { q.displayed = Map.new() }
 }
 
-/// Forget a destroyed/unmapped window.
-pub fn AnimationQueue.forget(mut q: AnimationQueue, win: u32) {
+fn AnimationQueue.drop_entries(mut q: AnimationQueue, win: u32) {
     let kept: Vec<WindowAnimation> = []
     let entries = std.mem.take(mut q.entries)
     for a in entries.view_of() { if a.win != win { kept.push(a) } }
     q.entries = move kept
+}
+
+/// Forget a destroyed/unmapped window.
+pub fn AnimationQueue.forget(mut q: AnimationQueue, win: u32) {
+    AnimationQueue.drop_entries(mut q, win)
+    if q.spawn_pending.contains(win) {
+        let kept: Vec<u32> = []
+        for w in q.spawn_pending.view_of() { if w != win { kept.push(w) } }
+        q.spawn_pending = move kept
+    }
+    let _ = q.duration_overrides.remove(win)
 }
 
 /// Arm a transition to `to` with the default duration. Returns true when it
@@ -151,14 +353,40 @@ pub fn AnimationQueue.start(
     AnimationQueue.start_base_ms(mut q, win, to, now_ns, cfg, DEFAULT_ANIMATION_MS)
 }
 
+/// Arm a transition from an explicit visible origin (Rust
+/// `MoveResizeOptions::animate_from`): spawn, tag-slide, decorative show.
+/// Returns true when queued; false means apply the target immediately.
+pub fn AnimationQueue.start_from(
+    mut q: AnimationQueue, win: u32, from: Rect, to: Rect, now_ns: u64, cfg: AnimationsCfg,
+    base_ms: u64,
+) -> bool {
+    AnimationQueue.drop_entries(mut q, win)
+    let duration = if from == to { 0u64 } else {
+        animation_duration_ns_base(cfg, from, to, base_ms)
+    }
+    if duration == 0u64 {
+        AnimationQueue.remember(mut q, win, to)
+        return false
+    }
+    q.displayed.insert(win, from)
+    q.entries.push(WindowAnimation { win, from, to, started_ns: now_ns, duration_ns: duration })
+    true
+}
+
 /// Arm a transition with an explicit base duration in milliseconds (the
-/// Effect vocabulary carries no duration, so the runtime selects emphasized
-/// transitions from the window's role and still applies the speed/disable
+/// Effect vocabulary carries no duration, so the runtime selects role-based
+/// durations from the window's state and still applies the speed/disable
 /// policy in `animation_duration_ns_base`).
 pub fn AnimationQueue.start_base_ms(
     mut q: AnimationQueue, win: u32, to: Rect, now_ns: u64, cfg: AnimationsCfg,
     base_ms: u64,
 ) -> bool {
+    // Preserve an in-flight transition already heading to this target (a
+    // layout pass may emit the same Configure twice, and repeated layout
+    // samples must not restart a slide).
+    for a in q.entries.view_of() {
+        if a.win == win && a.to == to { return true }
+    }
     let from = match q.displayed.lookup(win) {
         .Some(r) => r,
         .None => {
@@ -170,14 +398,12 @@ pub fn AnimationQueue.start_base_ms(
     if from == to { return false }
     let duration = animation_duration_ns_base(cfg, from, to, base_ms)
     if duration == 0u64 {
+        AnimationQueue.drop_entries(mut q, win)
         AnimationQueue.remember(mut q, win, to)
         return false
     }
     // Retarget: keep the newest transition only.
-    let kept: Vec<WindowAnimation> = []
-    let entries = std.mem.take(mut q.entries)
-    for a in entries.view_of() { if a.win != win { kept.push(a) } }
-    q.entries = move kept
+    AnimationQueue.drop_entries(mut q, win)
     q.entries.push(WindowAnimation { win, from, to, started_ns: now_ns, duration_ns: duration })
     true
 }
@@ -208,41 +434,469 @@ pub fn AnimationQueue.tick(mut q: AnimationQueue, now_ns: u64) -> Vec<Effect> {
     fx
 }
 
+// ---------------------------------------------------------------------------
+// Layout preview outline transition
+// ---------------------------------------------------------------------------
+
+/// Set the preview target and advance/start its transition to `now_ns`.
+/// Returns true when the displayed rectangle changed and the outline must be
+/// re-rendered. Ported from Rust LayoutPreviewAnimation::set_target.
+pub fn AnimationQueue.set_preview_target(
+    mut q: AnimationQueue, target: Option<Rect>, animate: bool, duration_ns: u64, now_ns: u64,
+) -> bool {
+    if q.preview.desired == target {
+        // A live transition whose animation was switched off snaps to target.
+        if target.is_some() && q.preview.transition.is_some()
+            && (!animate || duration_ns == 0u64) {
+            let final_rect = match target {
+                .Some(rect) => rect,
+                .None => Rect { x: 0, y: 0, w: 1, h: 1 },
+            }
+            q.preview.transition = Option<PreviewTransition>.None
+            let changed = q.preview.displayed != Option<Rect>.Some(final_rect)
+            q.preview.displayed = Option<Rect>.Some(final_rect)
+            return changed
+        }
+        return false
+    }
+    match target {
+        .None => {
+            let changed = q.preview.desired.is_some() || q.preview.displayed.is_some()
+            q.preview.desired = Option<Rect>.None
+            q.preview.displayed = Option<Rect>.None
+            q.preview.transition = Option<PreviewTransition>.None
+            return changed
+        }
+        .Some(to) => {
+            if q.preview.transition.is_some() {
+                let _ = AnimationQueue.tick_preview(mut q, now_ns)
+            }
+            let previous = q.preview.displayed
+            q.preview.desired = Option<Rect>.Some(to)
+            if !animate || duration_ns == 0u64 || previous == Option<Rect>.None {
+                q.preview.transition = Option<PreviewTransition>.None
+                let changed = previous != Option<Rect>.Some(to)
+                q.preview.displayed = Option<Rect>.Some(to)
+                return changed
+            }
+            let from = match previous {
+                .Some(rect) => rect,
+                .None => to,
+            }
+            if from == to {
+                q.preview.transition = Option<PreviewTransition>.None
+                q.preview.displayed = Option<Rect>.Some(to)
+                return false
+            }
+            q.preview.transition = Option<PreviewTransition>.Some(PreviewTransition {
+                from,
+                to,
+                started_ns: now_ns,
+                duration_ns,
+            })
+            q.preview.displayed = Option<Rect>.Some(from)
+            false
+        }
+    }
+}
+
+/// Advance the active preview transition to `now_ns`; true when displayed
+/// changed (including reaching the final target).
+pub fn AnimationQueue.tick_preview(mut q: AnimationQueue, now_ns: u64) -> bool {
+    let transition = match q.preview.transition.clone() {
+        .Some(t) => t,
+        .None => return false,
+    }
+    let elapsed = if now_ns > transition.started_ns { now_ns - transition.started_ns } else { 0u64 }
+    let t = if transition.duration_ns == 0u64 {
+        1.0
+    } else {
+        let raw = elapsed.to_f64() / transition.duration_ns.to_f64()
+        if raw > 1.0 { 1.0 } else { raw }
+    }
+    let rect = interpolate_rect(transition.from, transition.to, t)
+    let before = q.preview.displayed
+    let changed = before != Option<Rect>.Some(rect)
+    q.preview.displayed = Option<Rect>.Some(rect)
+    if t >= 1.0 {
+        let final_changed = before != Option<Rect>.Some(transition.to)
+        q.preview.displayed = Option<Rect>.Some(transition.to)
+        q.preview.transition = Option<PreviewTransition>.None
+        return changed || final_changed
+    }
+    changed
+}
+
+/// Publish the currently displayed preview outline through the WM overlay
+/// strips (existing overlay_preview_show/hide keep the window lifecycle).
+fn render_layout_preview(mut rt: Runtime) needs { Backend } {
+    match rt.animations.preview.displayed {
+        .Some(rect) => overlay_preview_show(mut rt, rect),
+        .None => overlay_preview_hide(mut rt),
+    }
+}
+
+/// Request a layout-preview target from placement/drag policy. The runtime
+/// loop drains the request with its clock, starting/advancing the transition.
+pub fn update_layout_preview_animated(mut rt: Runtime, target: Option<Rect>, animate: bool) {
+    rt.animations.preview_pending = Option<PreviewRequest>.Some(PreviewRequest {
+        target,
+        animate,
+    })
+}
+
+/// Drain the pending preview request, advance the preview transition to
+/// `now_ns`, and render the outline strips when they changed. Also discards a
+/// stale preview when another feature (overview close outline) hid the
+/// overlay behind the layout-preview state's back.
+pub fn process_preview_animation(mut rt: Runtime, now_ns: u64) needs { Backend } {
+    let request = rt.animations.preview_pending
+    rt.animations.preview_pending = Option<PreviewRequest>.None
+    match request {
+        .Some(r) => {
+            let duration = animation_preview_duration_ns(
+                rt.state.config.animations, LAYOUT_PREVIEW_ANIMATION_MS,
+            )
+            let _ = AnimationQueue.set_preview_target(
+                mut rt.animations, r.target, r.animate, duration, now_ns,
+            )
+            let _ = AnimationQueue.tick_preview(mut rt.animations, now_ns)
+            render_layout_preview(mut rt)
+        }
+        .None => {
+            if rt.animations.preview.desired.is_some() && !rt.overlay.preview_shown {
+                rt.animations.preview.desired = Option<Rect>.None
+                rt.animations.preview.displayed = Option<Rect>.None
+                rt.animations.preview.transition = Option<PreviewTransition>.None
+            } else if AnimationQueue.tick_preview(mut rt.animations, now_ns) {
+                render_layout_preview(mut rt)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Policy helpers (tag slide actions, placement preview ownership)
+// ---------------------------------------------------------------------------
+
+/// Whether a key action drives an adjacent tag scroll that Rust animates with
+/// the horizontal tag-slide transition (ScrollLeft/Right and horizontal
+/// focus-edge overflow).
+pub fn action_scrolls_tags(state: CoreState, action: KeyAction) -> bool {
+    match action {
+        .Named(call) => match call.name {
+            "scroll_left" | "scroll_right" => true,
+            "focus_left" | "focus_right" => state.config.focus.horizontal_edge == .Overflow,
+            _ => false,
+        },
+        .Sequence(parts) => {
+            for part in parts.view_of() {
+                if action_scrolls_tags(state.clone(), part.clone()) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Resolve the key press against the current bindings using handle_keysym's
+/// binding mask (placement sessions ignore the Super modifier bit).
+pub fn key_press_action(
+    state: CoreState, keysym: u32, mods: u16, numlock_mask: u16,
+) -> Option<KeyAction> {
+    let cleaned = mod_clean(mods, numlock_mask)
+    let binding_mask = if state.mode == .PlacementSession {
+        cleaned & (65535u16 ^ MOD_SUPER)
+    } else {
+        cleaned
+    }
+    match resolve_key_action(
+        state.config.clone(),
+        CoreState.selected_window(state.clone()),
+        state.mode.clone(),
+        keysym,
+        binding_mask,
+        numlock_mask,
+    ) {
+        .Some(resolved) => Option<KeyAction>.Some(resolved.action),
+        .None => Option<KeyAction>.None,
+    }
+}
+
+/// Whether a resolved key press action is a horizontal tag scroll.
+pub fn key_press_scrolls_tags(
+    state: CoreState, keysym: u32, mods: u16, numlock_mask: u16,
+) -> bool {
+    match key_press_action(state.clone(), keysym, mods, numlock_mask) {
+        .Some(action) => action_scrolls_tags(state, action),
+        .None => false,
+    }
+}
+
+/// Selected tag mask of one monitor id.
+pub fn monitor_selected_tags_of(state: CoreState, monitor_id: u64) -> u32 {
+    match Model.monitor_index(state.model, monitor_id) {
+        .Some(i) => match state.model.monitors.get_view(i) {
+            .Some(monitor) => Monitor.selected_tags(monitor),
+            .None => 0u32,
+        },
+        .None => 0u32,
+    }
+}
+
+/// Arm a tag-slide transition if the view moved to an adjacent single tag.
+pub fn arm_tag_slide_from_view(mut rt: Runtime, monitor_id: u64, old_tags: u32) {
+    let new_tags = monitor_selected_tags_of(rt.state.clone(), monitor_id)
+    let _ = AnimationQueue.arm_tag_slide(mut rt.animations, monitor_id, old_tags, new_tags)
+}
+
+/// Whether a bar click at root (x, y) resolves to a horizontal tag scroll.
+pub fn bar_press_scrolls_tags(
+    state: CoreState, button: u8, x: i32, y: i32, mods: u16, numlock_mask: u16,
+) -> bool {
+    let cleaned = mod_clean(mods, numlock_mask)
+    match bar_position_at_root(state.clone(), x, y) {
+        .Some(hit) => match bar_press_for_config(state.config.clone(), hit.2, button, cleaned) {
+            .Key(action) => action_scrolls_tags(state, action),
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Reconcile the keyboard placement session's outline preview. Only touches
+/// the overlay when placement owns it (or owned it on the previous event), so
+/// pointer drag previews and overview close outlines are unaffected.
+pub fn sync_keyboard_placement_preview(mut rt: Runtime) {
+    let active = rt.state.mode == .PlacementSession || rt.state.placement.is_some()
+    if !active && !rt.animations.preview.keyboard_owned { return }
+    let rect = if active {
+        placement_preview_rect(rt.state.clone())
+    } else {
+        Option<Rect>.None
+    };
+    rt.animations.preview.keyboard_owned = active
+    let animate = rt.state.config.animations.keyboard_placement_preview
+    update_layout_preview_animated(mut rt, rect, animate)
+}
+
+// ---------------------------------------------------------------------------
+// Configure interception
+// ---------------------------------------------------------------------------
+
+fn animation_client_visible(rt: Runtime, win: u32) -> bool {
+    let (mi, ci) = match Model.client_location(rt.state.model, win) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let monitor = match rt.state.model.monitors.get_cloned(mi) {
+        .Some(m) => m,
+        .None => return false,
+    }
+    let c = match monitor.clients.get_cloned(ci) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    Client.is_visible(c, Monitor.visible_tags(monitor))
+}
+
+fn animation_client_fullscreen(rt: Runtime, win: u32) -> bool {
+    match CoreState.client(rt.state, win) {
+        .Some(c) => ClientMode.is_fullscreen(c.mode),
+        .None => false,
+    }
+}
+
+fn animation_client_scratchpad_edge(rt: Runtime, win: u32) -> bool {
+    match CoreState.client(rt.state, win) {
+        .Some(c) => match c.scratchpad.clone() {
+            .Some(sp) => sp.direction.is_some(),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Decide one Configure effect's animation policy. Returns true when the
+/// transition was queued (drop the immediate Configure), false when it should
+/// be applied immediately.
+fn handle_configure_animation(
+    mut rt: Runtime, win: u32, rect: Rect, now_ns: u64, spawn_animation: bool,
+    decorative_show: bool,
+) -> bool {
+    if pointer_gesture_active(rt) {
+        AnimationQueue.forget(mut rt.animations, win)
+        AnimationQueue.remember(mut rt.animations, win, rect)
+        return false
+    }
+    let cfg = rt.state.config.animations
+    if spawn_animation {
+        // Fullscreen and hidden/off-tag windows skip the decorative entrance
+        // (Rust run_spawn_animation fullscreen guard / Wayland unmapped skip).
+        if animation_client_fullscreen(rt, win) || !animation_client_visible(rt, win) {
+            AnimationQueue.forget(mut rt.animations, win)
+            AnimationQueue.remember(mut rt.animations, win, rect)
+            return false
+        }
+        let from = spawn_animation_start(rect)
+        let queued = AnimationQueue.start_from(
+            mut rt.animations, win, from, rect, now_ns, cfg, DEFAULT_ANIMATION_MS,
+        )
+        return queued
+    }
+    if decorative_show {
+        let from = decorative_show_start(rect)
+        let queued = AnimationQueue.start_from(
+            mut rt.animations, win, from, rect, now_ns, cfg, DECORATIVE_SHOW_ANIMATION_MS,
+        )
+        return queued
+    }
+    let base_ms = DEFAULT_ANIMATION_MS
+    let override_ms = AnimationQueue.take_duration_override(mut rt.animations, win)
+    match override_ms {
+        .Some(ms) => { base_ms = ms },
+        .None => {}
+    }
+    if animation_client_scratchpad_edge(rt, win) {
+        base_ms = EMPHASIZED_ANIMATION_MS
+    } else if animation_client_fullscreen(rt, win) {
+        base_ms = EMPHASIZED_ANIMATION_MS
+    }
+    AnimationQueue.start_base_ms(mut rt.animations, win, rect, now_ns, cfg, base_ms)
+}
+
+/// Process one tag-slide armed before the layout pass: every client that
+/// enters the new tag view slides in from ±70 px while windows visible on both
+/// tags (sticky) keep normal Configure policy (Rust scroll_view_with_slide).
+fn enqueue_tag_slide(mut rt: Runtime, now_ns: u64) {
+    let pending = match rt.animations.tag_slide.clone() {
+        .Some(p) => p,
+        .None => return,
+    }
+    rt.animations.tag_slide = Option<PendingTagSlide>.None
+    let mi = match Model.monitor_index(rt.state.model, pending.monitor_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let monitor = match rt.state.model.monitors.get_cloned(mi) {
+        .Some(m) => m,
+        .None => return,
+    }
+    let new_tags = Monitor.selected_tags(monitor)
+    let clients = monitor.clients.clone()
+    for c in clients.view_of() {
+        let visible_new = Client.is_visible(c.clone(), new_tags)
+        let visible_old = Client.is_visible(c.clone(), pending.old_tags)
+        if !visible_new || visible_old { continue }
+        if ClientMode.is_true_fullscreen(c.mode) { continue }
+        if c.geo.w <= 0i32 || c.geo.h <= 0i32 { continue }
+        let target = c.geo
+        let from = tag_slide_start(target, pending.direction)
+        let _ = AnimationQueue.start_from(
+            mut rt.animations, c.win, from, target, now_ns, rt.state.config.animations,
+            DEFAULT_ANIMATION_MS,
+        )
+    }
+}
+
 /// Route Configure effects through the queue, returning what to apply now.
 pub fn enqueue_animations(mut rt: Runtime, fx: Vec<Effect>, now_ns: u64) -> Vec<Effect> {
+    // The view change has already been arranged by the caller's layout pass.
+    enqueue_tag_slide(mut rt, now_ns)
     let out: Vec<Effect> = []
+    // Newly shown ordinary windows get Rust's decorative show transition.
+    let show_pending: Vec<u32> = []
     for e in fx.view_of() {
+        // Track MapWin for windows that are not spawn-managed. Scratchpads
+        // keep their displayed-origin slide policy.
+        match e.clone() {
+            .MapWin(win) => {
+                if !AnimationQueue.is_spawn_pending(rt.animations, win) {
+                    match CoreState.client(rt.state, win) {
+                        .Some(c) => if !Client.is_scratchpad(c) && !show_pending.contains(win) {
+                            show_pending.push(win)
+                        },
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
         match e.clone() {
             .Configure { win, rect } => {
-                // An interactive drag tracks the pointer 1:1 (the Rust
-                // interactive move applies geometry directly). Animating it
-                // would queue a frame per motion sample, keep the loop at
-                // frame rate, and repaint the bar for every frame.
-                if pointer_gesture_active(rt) {
-                    AnimationQueue.forget(mut rt.animations, win)
-                    AnimationQueue.remember(mut rt.animations, win, rect)
-                    out.push(e.clone())
+                let spawn_animation = AnimationQueue.take_spawn_pending(mut rt.animations, win)
+                let decorative_show = if !spawn_animation && show_pending.contains(win) {
+                    let kept: Vec<u32> = []
+                    for w in show_pending.view_of() { if w != win { kept.push(w) } }
+                    show_pending = move kept
+                    true
                 } else {
-                    // Edge scratchpad slides use Rust's emphasized duration
-                    // (233 ms) instead of the default 167 ms. The Effect
-                    // carries no duration, so the window's role selects it.
-                    let is_edge_pad = match CoreState.client(rt.state, win) {
-                        .Some(c) => match c.scratchpad.clone() {
-                            .Some(sp) => sp.direction.is_some(),
-                            .None => false,
-                        },
-                        .None => false,
-                    }
-                    let base_ms = if is_edge_pad { EMPHASIZED_ANIMATION_MS } else { DEFAULT_ANIMATION_MS }
-                    if !AnimationQueue.start_base_ms(
-                        mut rt.animations, win, rect, now_ns, rt.state.config.animations, base_ms,
-                    ) {
-                        out.push(e.clone())
-                    }
+                    false
+                }
+                if !handle_configure_animation(
+                    mut rt, win, rect, now_ns, spawn_animation, decorative_show,
+                ) {
+                    out.push(e.clone())
                 }
             }
             other => out.push(other.clone()),
         }
     }
+    // Floating new windows (and any manage path whose authoritative geometry
+    // is already in the model without a Configure effect) still get the
+    // entrance slide. Start it from the client's final rect; visibility
+    // projects the spawn origin on the same event.
+    let pending_spawns = rt.animations.spawn_pending.clone()
+    for win in pending_spawns.view_of() {
+        if !AnimationQueue.take_spawn_pending(mut rt.animations, win.clone()) { continue }
+        match CoreState.client(rt.state.clone(), win.clone()) {
+            .Some(c) => {
+                if c.geo.w <= 0i32 || c.geo.h <= 0i32
+                    || animation_client_fullscreen(rt, win.clone())
+                    || !animation_client_visible(rt, win.clone()) {
+                    AnimationQueue.remember(mut rt.animations, win.clone(), c.geo)
+                } else {
+                    let from = spawn_animation_start(c.geo)
+                    let _ = AnimationQueue.start_from(
+                        mut rt.animations, win.clone(), from, c.geo, now_ns,
+                        rt.state.config.animations, DEFAULT_ANIMATION_MS,
+                    )
+                }
+            }
+            .None => {}
+        }
+    }
+    // Duration overrides are one-shot for this event batch.
+    rt.animations.duration_overrides = Map.new()
     out
+}
+
+/// Visibility plan adjusted for in-flight geometry animations: visible
+/// animated windows keep their currently displayed frame instead of snapping
+/// to the final layout rect, while hidden windows stay parked offscreen.
+pub fn animated_visibility_plan(rt: Runtime) -> Vec<VisibilityEntry> {
+    let entries = visibility_plan(rt.state.clone())
+    let out: Vec<VisibilityEntry> = []
+    for e in entries.view_of() {
+        let entry = e.clone()
+        if AnimationQueue.is_animating(rt.animations, entry.win) {
+            match AnimationQueue.displayed_rect(rt.animations, entry.win) {
+                .Some(rect) => { entry.rect = rect },
+                .None => {}
+            }
+        }
+        out.push(entry)
+    }
+    out
+}
+
+pub fn apply_animated_visibility(rt: Runtime) needs { Backend } {
+    Backend.apply_visibility(animated_visibility_plan(rt))
+}
+
+/// EWMH + visibility refresh matching sync_backend_protocols, but keeping the
+/// displayed frame of animated windows so tick-time sync cannot snap a slide.
+pub fn sync_backend_protocols_animated(rt: Runtime) needs { Backend } {
+    Backend.apply_visibility(animated_visibility_plan(rt))
+    Backend.sync_ewmh(ewmh_snapshot(rt.state.clone(), Backend.screen_rect()))
 }
