@@ -283,8 +283,10 @@ design decision). Severity is user impact.
   this is likely intentional parity; evidence `shots/x11d_centered.png`.
 - **Overview cards preserve unscaled tiled sizes and overlap heavily.**
   With four large windows the cards overlap and cover each other; this
-  matches Rust's documented "unscaled card hand" design (`card_field_rects`),
-  though it looks chaotic to a user. Evidence `shots/x11f_overview.png`.
+  matches Rust's documented "unscaled card hand" design (`card_field_rects`).
+  **User decision: intentional** — like a hand of playing cards, overlapping
+  is the desired look. Do not change; keep as-is. Evidence
+  `shots/x11f_overview.png`.
 - **Floating layout lens leaves tiled windows at their previous geometry.**
   Switching from bottom-stack to `set_layout floating` left windows in their
   stacked rects (Rust `PresentationMode::Floating` only applies snap moves);
@@ -297,7 +299,9 @@ design decision). Severity is user impact.
 - **`toggle_fake_fullscreen` only arms fake-armed state** (no geometry/visual
   change until the client requests fullscreen), matching Rust's fake
   fullscreen policy; bar title badge uses a Nerd Font glyph that may fall back
-  to a box if the font is missing.
+  to a box if the font is missing. **User decision: intentional** — the top
+  bar changes, nothing about the window appearance itself does. Do not
+  change; keep as-is.
 
 ## 3. Fixes implemented on wt/qa
 
