@@ -128,6 +128,184 @@ test "xwayland net wm state actions" {
 }
 
 // ---------------------------------------------------------------------------
+// Native cross-checks against the C host (wayland_xwayland.c)
+// ---------------------------------------------------------------------------
+
+test "xwayland launcher focus matches override_redirect_takes_focus" {
+    provide { XwlHost } {
+        let _ = xwayland_hooks_install()
+        let names: [str; 16] = [
+            "dmenu", "Dmenu", "dmenu_ext", "instantmenu", "INSTANTMENU",
+            "rofi", "rofi-wayland", "bemenu", "xmessage", "Xmessage",
+            "tooltip", "", "dm", "xdmenu", "org.gnome.Rofi", "   dmenu",
+        ]
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let bytes = std.bytes.of_str(names[i])
+            let want = if override_redirect_takes_focus(names[i].clone()) { 1i32 } else { 0i32 }
+            assert XwlHost.test_launcher_focus(bytes.view_of()) == want
+            assert XwlHost.test_launcher_focus_fallback(bytes.view_of()) == want
+            i += 1u64
+        }
+    }
+}
+
+test "xwayland net wm state decoding matches the runtime slots" {
+    provide { XwlHost } {
+        let _ = xwayland_hooks_install()
+        let modal: u32 = 10u32
+        let max_v: u32 = 11u32
+        let max_h: u32 = 12u32
+        let fullscreen: u32 = 13u32
+        let atoms: [u32; 6] = [0u32, modal, max_v, max_h, fullscreen, 99u32]
+        let slots: [u32; 6] = [0u32, 1u32, 2u32, 3u32, 4u32, 0u32]
+        let actions: [u32; 5] = [0u32, 1u32, 2u32, 3u32, 9u32]
+        let ai: u64 = 0u64
+        while ai < 5u64 {
+            let action = actions[ai]
+            let valid = xwl_net_wm_state_action_valid(action)
+            let fi: u64 = 0u64
+            while fi < 6u64 {
+                let si: u64 = 0u64
+                while si < 6u64 {
+                    let first = atoms[fi]
+                    let second = atoms[si]
+                    let want = if valid {
+                        (1u64 << 16u64)
+                            | (action.to_u64() << 24u64)
+                            | (slots[si].to_u64() << 8u64)
+                            | slots[fi].to_u64()
+                    } else {
+                        0u64
+                    }
+                    assert xwl_net_wm_state_decode(
+                        action, first, second, modal, max_v, max_h, fullscreen,
+                    ) == want
+                    assert XwlHost.test_net_wm_state(
+                        action, first, second, modal, max_v, max_h, fullscreen,
+                    ) == want
+                    assert XwlHost.test_net_wm_state_fallback(
+                        action, first, second, modal, max_v, max_h, fullscreen,
+                    ) == want
+                    si += 1u64
+                }
+                fi += 1u64
+            }
+            ai += 1u64
+        }
+        // Runtime slots: modal 1, max-vert 2, max-horz 3, fullscreen 4;
+        // action codes stay 0 remove, 1 add, 2 toggle.
+        assert XwlHost.test_net_wm_state(1u32, modal, 0u32, modal, max_v, max_h, fullscreen)
+            == ((1u64 << 16u64) | (1u64 << 24u64) | 1u64)
+        assert XwlHost.test_net_wm_state_fallback(1u32, max_v, max_h, modal, max_v, max_h, fullscreen)
+            == ((1u64 << 16u64) | (1u64 << 24u64) | (3u64 << 8u64) | 2u64)
+        assert XwlHost.test_net_wm_state(1u32, fullscreen, 0u32, modal, max_v, max_h, fullscreen)
+            == ((1u64 << 16u64) | (1u64 << 24u64) | 4u64)
+        assert XwlHost.test_net_wm_state(2u32, max_v, max_h, modal, max_v, max_h, fullscreen)
+            == ((1u64 << 16u64) | (2u64 << 24u64) | (3u64 << 8u64) | 2u64)
+        // Note slot 0 has no state effect; an invalid action decodes to zero.
+        assert XwlHost.test_net_wm_state(7u32, fullscreen, modal, modal, max_v, max_h, fullscreen) == 0u64
+    }
+}
+
+test "xwayland displayfd parsing agrees with parse_display_number" {
+    provide { XwlHost } {
+        let inputs: [str; 14] = [
+            "12\n", ":7\n", "0\n", "  :42 ", "123", "", "\n", ":", "abc\n",
+            "1x\n", "99999999999\n", "4294967295", "  :1 \n", "2147483648",
+        ]
+        let expected: [i32; 14] = [
+            12i32, 7i32, 0i32, 42i32, 123i32, -1i32, -1i32, -1i32, -1i32,
+            -1i32, -1i32, -1i32, 1i32, -1i32,
+        ]
+        let i: u64 = 0u64
+        while i < 14u64 {
+            let bytes = std.bytes.of_str(inputs[i])
+            assert XwlHost.test_display_number(bytes.view_of()) == expected[i]
+            // The reference parser must agree on every representable result.
+            let parsed = parse_display_number(bytes.view_of())
+            match parsed {
+                .Some(n) => {
+                    let v = if n > 2147483647u32 { -1i32 } else { n.to_i32() }
+                    assert v == expected[i]
+                }
+                .None => assert expected[i] < 0i32,
+            }
+            i += 1u64
+        }
+        // NUL terminates the number, matching the parser's stop byte.
+        assert XwlHost.test_display_number(b"1\0x") == 1i32
+        // Exact i32 boundary values pass through unchanged.
+        let max_i32 = std.bytes.of_str("2147483647")
+        assert XwlHost.test_display_number(max_i32.view_of()) == 2147483647i32
+    }
+}
+
+test "xwayland WM_STATE transitions agree with wm_state_step" {
+    provide { XwlHost } {
+        let _ = xwayland_hooks_install()
+        let states: [u32; 5] = [0u32, 1u32, 3u32, 4u32, 99u32]
+        let events: [u32; 6] = [1u32, 2u32, 3u32, 4u32, 5u32, 9u32]
+        let si: u64 = 0u64
+        while si < 5u64 {
+            let state = states[si]
+            let ei: u64 = 0u64
+            while ei < 6u64 {
+                let ev = events[ei]
+                let step = match ev {
+                    1u32 => wm_state_step(state, .Map),
+                    2u32 => wm_state_step(state, .Hide),
+                    3u32 => wm_state_step(state, .Iconify),
+                    4u32 => wm_state_step(state, .Unmap),
+                    5u32 => wm_state_step(state, .Destroy),
+                    _ => WmStateStep { state, notify: false, unmanage: false },
+                }
+                let want = xwl_wm_state_step_pack(step)
+                assert XwlHost.test_wm_state_step(state, ev) == want
+                assert XwlHost.test_wm_state_step_fallback(state, ev) == want
+                ei += 1u64
+            }
+            si += 1u64
+        }
+    }
+}
+
+test "xwayland props flags agree with the Blood snapshot conversion" {
+    provide { XwlHost } {
+        let _ = xwayland_hooks_install()
+        let mask: u32 = 0u32
+        while mask < 128u32 {
+            let mapped = if mask & 1u32 != 0u32 { 1u32 } else { 0u32 }
+            let configured = if mask & 2u32 != 0u32 { 1u32 } else { 0u32 }
+            let fullscreen = if mask & 4u32 != 0u32 { 1u32 } else { 0u32 }
+            let max_v = if mask & 8u32 != 0u32 { 1u32 } else { 0u32 }
+            let max_h = if mask & 16u32 != 0u32 { 1u32 } else { 0u32 }
+            let transient = if mask & 32u32 != 0u32 { 1u32 } else { 0u32 }
+            let activated = if mask & 64u32 != 0u32 { 1u32 } else { 0u32 }
+            let want = xwl_props_flags(
+                mapped != 0u32, configured != 0u32, fullscreen != 0u32,
+                max_v != 0u32, max_h != 0u32, transient != 0u32,
+                activated != 0u32,
+            )
+            assert XwlHost.test_props_flags(
+                mapped, configured, fullscreen, max_v, max_h, transient, activated,
+            ) == want
+            assert XwlHost.test_props_flags_fallback(
+                mapped, configured, fullscreen, max_v, max_h, transient, activated,
+            ) == want
+            // The assembled flags feed the shared WindowProps conversion.
+            let raw = WmwlProps.zero()
+            raw.win = 5u32
+            raw.flags = want
+            let props = wmwl_props_to_window_props(raw)
+            assert props.win == 5u32
+            assert props.dialog_type == (transient != 0u32)
+            mask += 1u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Native integration with the nested host
 // ---------------------------------------------------------------------------
 

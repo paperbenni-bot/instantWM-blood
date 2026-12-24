@@ -50,6 +50,16 @@ pub fn parse_display_number(raw: [u8]) -> Option<u32> {
     Option<u32>.Some(value.to_u32())
 }
 
+/// C entry (wayland_xwayland.c): parse the bytes read from Xwayland's
+/// `-displayfd` pipe; -1 when malformed or outside i32.
+@c_fn("wmwl_xwl_parse_display")
+pub fn parse_display_host(raw: [u8]) -> i32 {
+    match parse_display_number(raw) {
+        .Some(n) => if n > 2147483647u32 { -1i32 } else { n.to_i32() },
+        .None => -1i32,
+    }
+}
+
 /// Lock file the reservation holds for display `n` (`/tmp/.X<n>-lock`).
 pub fn display_lock_path(n: u32) -> str { "/tmp/.X${n}-lock" }
 
@@ -96,6 +106,14 @@ fn class_prefix(class_name: str, needle: str) -> bool {
     true
 }
 
+/// C entry (wayland_xwayland.c): the XWM emits an override-focus request
+/// with the window class bytes; Blood decides with the launcher policy.
+@c_fn("wmwl_xwl_override_focus")
+pub fn override_focus_host(app_id: [u8]) -> i32 {
+    let name = std.text.from_utf8_lossy(app_id)
+    if override_redirect_takes_focus(name) { 1i32 } else { 0i32 }
+}
+
 // ---------------------------------------------------------------------------
 // ICCCM WM_STATE
 // ---------------------------------------------------------------------------
@@ -134,6 +152,68 @@ pub fn wm_state_step(current: u32, ev: WmStateEvent) -> WmStateStep {
         .Unmap => WmStateStep { state: WM_STATE_WITHDRAWN, notify: current != WM_STATE_WITHDRAWN, unmanage: true },
         .Destroy => WmStateStep { state: WM_STATE_WITHDRAWN, notify: false, unmanage: true },
     }
+}
+
+/// Event codes the XWM passes to the WM_STATE hook (mirror the C host).
+pub const XWL_WM_STATE_EV_MAP: u32 = 1
+pub const XWL_WM_STATE_EV_HIDE: u32 = 2
+pub const XWL_WM_STATE_EV_ICONIFY: u32 = 3
+pub const XWL_WM_STATE_EV_UNMAP: u32 = 4
+pub const XWL_WM_STATE_EV_DESTROY: u32 = 5
+
+/// Decode the raw event code from the C host into the ICCCM transition.
+pub fn xwl_wm_state_step_event(current: u32, ev: u32) -> WmStateStep {
+    match ev {
+        XWL_WM_STATE_EV_MAP => wm_state_step(current, .Map),
+        XWL_WM_STATE_EV_HIDE => wm_state_step(current, .Hide),
+        XWL_WM_STATE_EV_ICONIFY => wm_state_step(current, .Iconify),
+        XWL_WM_STATE_EV_UNMAP => wm_state_step(current, .Unmap),
+        XWL_WM_STATE_EV_DESTROY => wm_state_step(current, .Destroy),
+        _ => WmStateStep { state: current, notify: false, unmanage: false },
+    }
+}
+
+/// Pack a transition step for the C hook: state | notify << 32 | unmanage << 33.
+pub fn xwl_wm_state_step_pack(step: WmStateStep) -> u64 {
+    step.state.to_u64()
+        | (if step.notify { 1u64 << 32u64 } else { 0u64 })
+        | (if step.unmanage { 1u64 << 33u64 } else { 0u64 })
+}
+
+/// C entry (wayland_xwayland.c): the XWM reports the current WM_STATE value
+/// and a semantic event; Blood returns the ICCCM transition.
+@c_fn("wmwl_xwl_wm_state_step")
+pub fn wm_state_step_host(current: u32, ev: u32) -> u64 {
+    xwl_wm_state_step_pack(xwl_wm_state_step_event(current, ev))
+}
+
+// ---------------------------------------------------------------------------
+// Window props flag assembly
+// ---------------------------------------------------------------------------
+
+/// WM_PROP_* flags for an X11 window snapshot from the raw C window state.
+/// The host marshals the WmwlProps record; the flag semantics stay here.
+pub fn xwl_props_flags(mapped: bool, configured: bool, fullscreen: bool,
+                       maximized_v: bool, maximized_h: bool, transient: bool,
+                       activated: bool) -> u32 {
+    let flags: u32 = 0u32
+    if mapped { flags |= WM_PROP_MAPPED }
+    if configured { flags |= WM_PROP_CONFIGURED }
+    if fullscreen { flags |= WM_PROP_FULLSCREEN }
+    if maximized_v && maximized_h { flags |= WM_PROP_MAXIMIZED }
+    if transient { flags |= WM_PROP_TRANSIENT }
+    if activated { flags |= WM_PROP_ACTIVATED }
+    flags
+}
+
+/// C entry (wayland_xwayland.c): raw window state bits -> WmwlProps.flags.
+@c_fn("wmwl_xwl_props_flags")
+pub fn props_flags_host(mapped: u32, configured: u32, fullscreen: u32,
+                        maximized_v: u32, maximized_h: u32,
+                        transient: u32, activated: u32) -> u32 {
+    xwl_props_flags(mapped != 0u32, configured != 0u32, fullscreen != 0u32,
+        maximized_v != 0u32, maximized_h != 0u32, transient != 0u32,
+        activated != 0u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -228,4 +308,94 @@ pub fn xwl_net_wm_state_apply(current: bool, action: u32) -> bool {
         NET_WM_STATE_TOGGLE => !current,
         _ => current,
     }
+}
+
+/// Semantic runtime slot for one raw `_NET_WM_STATE_*` atom id (0 ignored).
+pub fn xwl_net_wm_state_slot(atom: u32, modal: u32, maximized_v: u32,
+                             maximized_h: u32, fullscreen: u32) -> u32 {
+    if atom == 0u32 { return 0u32 }
+    if atom == modal { NET_WM_STATE_SLOT_MODAL }
+    else if atom == maximized_v { NET_WM_STATE_SLOT_MAX_VERT }
+    else if atom == maximized_h { NET_WM_STATE_SLOT_MAX_HORZ }
+    else if atom == fullscreen { NET_WM_STATE_SLOT_FULLSCREEN }
+    else { 0u32 }
+}
+
+/// Decode an XWM `_NET_WM_STATE` client message: validate the action against
+/// the apply table and map the raw atom pair to the runtime's semantic slots.
+/// Packed result: low byte first slot, next byte second slot, bit 16 valid,
+/// bits 24.. action normalized through `xwl_net_wm_state_apply`; invalid
+/// actions decode to 0 so the host emits no event.
+pub fn xwl_net_wm_state_decode(action: u32, first: u32, second: u32,
+                               modal: u32, maximized_v: u32,
+                               maximized_h: u32, fullscreen: u32) -> u64 {
+    if !xwl_net_wm_state_action_valid(action) { return 0u64 }
+    let from_off = xwl_net_wm_state_apply(false, action)
+    let from_on = xwl_net_wm_state_apply(true, action)
+    let norm = if from_off && from_on { NET_WM_STATE_ADD }
+        else if !from_off && !from_on { NET_WM_STATE_REMOVE }
+        else if from_off && !from_on { NET_WM_STATE_TOGGLE }
+        else { return 0u64 }
+    let f = xwl_net_wm_state_slot(first, modal, maximized_v, maximized_h, fullscreen)
+    let s = xwl_net_wm_state_slot(second, modal, maximized_v, maximized_h, fullscreen)
+    (1u64 << 16u64) | (norm.to_u64() << 24u64)
+        | (s.to_u64() << 8u64) | f.to_u64()
+}
+
+/// C entry (wayland_xwayland.c): raw atom pair + action -> semantic decode.
+@c_fn("wmwl_xwl_net_wm_state")
+pub fn net_wm_state_host(action: u32, first: u32, second: u32,
+                         modal: u32, maximized_v: u32, maximized_h: u32,
+                         fullscreen: u32) -> u64 {
+    xwl_net_wm_state_decode(action, first, second, modal, maximized_v,
+                            maximized_h, fullscreen)
+}
+
+// ---------------------------------------------------------------------------
+// Host entries for the XWayland hooks and native cross-checks
+// ---------------------------------------------------------------------------
+
+/// C-side hook refs, installer and test cross-checks (wayland_xwayland.c).
+pub extern service XwlHost {
+    @c_symbol("wmwl_xwl_override_focus")
+    fn override_focus_ref() -> std.ffi.CFn<fn([u8]) -> i32>
+    @c_symbol("wmwl_xwl_net_wm_state")
+    fn net_wm_state_ref() -> std.ffi.CFn<fn(u32, u32, u32, u32, u32, u32, u32) -> u64>
+    @c_symbol("wmwl_xwl_wm_state_step")
+    fn wm_state_step_ref() -> std.ffi.CFn<fn(u32, u32) -> u64>
+    @c_symbol("wmwl_xwl_props_flags")
+    fn props_flags_ref() -> std.ffi.CFn<fn(u32, u32, u32, u32, u32, u32, u32) -> u32>
+    /// Install the Blood XWayland policy hooks (process-global, idempotent).
+    fn set_hooks(override_focus: std.ffi.CFn<fn([u8]) -> i32>,
+                 net_wm_state: std.ffi.CFn<fn(u32, u32, u32, u32, u32, u32, u32) -> u64>,
+                 wm_state_step: std.ffi.CFn<fn(u32, u32) -> u64>,
+                 props_flags: std.ffi.CFn<fn(u32, u32, u32, u32, u32, u32, u32) -> u32>) = "wmwl_set_xwayland_hooks"
+    fn test_launcher_focus(app_id: [u8]) -> i32 = "wmwl_test_xwayland_launcher_focus"
+    fn test_launcher_focus_fallback(app_id: [u8]) -> i32 = "wmwl_test_xwayland_launcher_focus_fallback"
+    fn test_net_wm_state(action: u32, first: u32, second: u32,
+                         modal_atom: u32, max_vert_atom: u32, max_horz_atom: u32,
+                         fullscreen_atom: u32) -> u64 = "wmwl_test_xwayland_net_wm_state"
+    fn test_net_wm_state_fallback(action: u32, first: u32, second: u32,
+                                  modal_atom: u32, max_vert_atom: u32,
+                                  max_horz_atom: u32, fullscreen_atom: u32) -> u64 = "wmwl_test_xwayland_net_wm_state_fallback"
+    fn test_wm_state_step(current: u32, ev: u32) -> u64 = "wmwl_test_xwayland_wm_state_step"
+    fn test_wm_state_step_fallback(current: u32, ev: u32) -> u64 = "wmwl_test_xwayland_wm_state_step_fallback"
+    fn test_props_flags(mapped: u32, configured: u32, fullscreen: u32,
+                        max_v: u32, max_h: u32, transient: u32,
+                        activated: u32) -> u32 = "wmwl_test_xwayland_props_flags"
+    fn test_props_flags_fallback(mapped: u32, configured: u32, fullscreen: u32,
+                                 max_v: u32, max_h: u32, transient: u32,
+                                 activated: u32) -> u32 = "wmwl_test_xwayland_props_flags_fallback"
+    fn test_display_number(raw: [u8]) -> i32 = "wmwl_test_xwayland_display_number"
+}
+
+/// Install the Blood XWayland policy hooks (process-global, idempotent).
+pub fn xwayland_hooks_install() -> u64 needs { XwlHost } {
+    XwlHost.set_hooks(
+        XwlHost.override_focus_ref(),
+        XwlHost.net_wm_state_ref(),
+        XwlHost.wm_state_step_ref(),
+        XwlHost.props_flags_ref(),
+    )
+    1u64
 }
