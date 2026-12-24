@@ -71,13 +71,8 @@ pub fn set_placement(mut m: Model, win: u32, floating: bool) -> Vec<Effect> {
     if ClientMode.is_true_fullscreen(c.mode) {
         c.mode = ClientMode.restore_mode(c.mode)
     }
-    if ClientMode.is_maximized(c.mode) && !ClientMode.is_fake_fullscreen(c.mode) {
-        // leave client-maximized: drop to its base mode
-        c.mode = ClientMode { placement: c.mode.placement, presentation: Presentation.restored(c.mode.presentation) }
-        // restored() of Maximized is Maximized; force Normal here
-        if c.mode.presentation == .Maximized {
-            c.mode.presentation = .Normal
-        }
+    if ClientMode.is_maximized(c.mode) {
+        c.mode = ClientMode.with_maximized(c.mode, false)
     }
     let work = work_of(m.clone(), win)
     if floating && c.mode.placement != .Floating {
@@ -220,13 +215,17 @@ pub fn set_fullscreen(mut m: Model, win: u32, on: bool) -> Vec<Effect> {
     let work = work_of(m.clone(), win)
     let effects: Vec<Effect> = []
     if on {
-        if ClientMode.is_true_fullscreen(c.mode) { return effects }
-        if ClientMode.is_normal_floating(c.mode) {
-            Client.save_floating_geometry(mut c, c.geo, work)
-        }
-        let was_true = ClientMode.is_true_fullscreen(c.mode)
-        c.mode = ClientMode.enter_real_fullscreen(c.mode)
-        if !was_true {
+        if ClientMode.is_fullscreen(c.mode) { return effects }
+        if ClientMode.is_fake_armed(c.mode) {
+            // An armed policy intercepts the request as fake active instead
+            // of entering real fullscreen.
+            c.mode = ClientMode.app_fullscreen_request(c.mode, true)
+            effects.push(.SetFullscreenAtom { win, on: true })
+        } else {
+            if ClientMode.is_normal_floating(c.mode) {
+                Client.save_floating_geometry(mut c, c.geo, work)
+            }
+            c.mode = ClientMode.enter_real_fullscreen(c.mode)
             effects.push(.SetFullscreenAtom { win, on: true })
             c.border_width = 0
             effects.push(.SetBorder { win, width: 0 })
@@ -272,7 +271,9 @@ pub fn toggle_fake_fullscreen(mut m: Model, win: u32) -> Vec<Effect> {
 /// App maximize intent (_NET_WM_STATE_MAXIMIZED_*). Rejected for fixed-size,
 /// transient, and scratchpad windows. In a Floating lens this is literal;
 /// otherwise maximize forces Tiling placement and restore forces Floating
-/// (the protocol lie), with geometry from the arrange pass.
+/// (the protocol lie), with geometry from the arrange pass. Temporary
+/// presentations (true/fake fullscreen, armed) are never destroyed: only
+/// their restore target is edited.
 pub fn app_maximize_request(
     mut m: Model, win: u32, on: bool, presentation_is_floating: bool,
 ) -> Vec<Effect> {
@@ -283,36 +284,51 @@ pub fn app_maximize_request(
     let work = work_of(m.clone(), win)
     let effects: Vec<Effect> = []
     if presentation_is_floating {
-        if on {
-            if !ClientMode.has_maximized_presentation(c.mode) {
-                if ClientMode.is_normal_floating(c.mode) {
-                    Client.save_floating_geometry(mut c, c.geo, work)
-                }
-                c.mode.presentation = .Maximized
-                let b = 0
-                let r = Rect { x: work.x + b, y: work.y + b, w: work.w - 2 * b, h: work.h - 2 * b }
+        let was_maximized = ClientMode.has_maximized_presentation(c.mode)
+        if on && !was_maximized && !ClientMode.is_true_fullscreen(c.mode) {
+            Client.save_floating_geometry(mut c, c.geo, work)
+        }
+        let previous = c.mode
+        c.mode = ClientMode.with_maximized(c.mode, on)
+        if c.mode != previous && !ClientMode.is_true_fullscreen(c.mode) {
+            if ClientMode.is_maximized(c.mode) {
+                let r = Rect { x: work.x, y: work.y, w: work.w, h: work.h }
                 Client.update_geometry(mut c, r)
                 effects.push(.Configure { win, rect: r })
-            }
-        } else if ClientMode.has_maximized_presentation(c.mode) {
-            c.mode = ClientMode.restore_mode(c.mode)
-            if ClientMode.is_normal_floating(c.mode) {
+            } else {
                 let r = Client.resolve_float_rect(c, work)
                 Client.update_geometry(mut c, r)
                 effects.push(.Configure { win, rect: r })
             }
         }
     } else {
+        // A client-maximized presentation can survive a layout-presentation
+        // switch. Once tiling is available, collapse it into the tiled policy
+        // before applying the new intent; fullscreen survives as its kind and
+        // only loses the maximized restore target.
+        if ClientMode.has_maximized_presentation(c.mode) {
+            c.mode = ClientMode.with_maximized(c.mode, false)
+        }
         if on {
-            c.mode.placement = .Tiling
-            if c.mode.presentation == .Normal { c.mode.presentation = .Maximized }
-        } else {
-            // collapse any maximized presentation, then float (the lie)
-            if ClientMode.has_maximized_presentation(c.mode) {
-                c.mode = ClientMode.restore_mode(c.mode)
-                if c.mode.presentation == .Maximized { c.mode.presentation = .Normal }
+            if c.mode.placement != .Tiling {
+                if ClientMode.is_normal_floating(c.mode) {
+                    Client.save_floating_geometry(mut c, c.geo, work)
+                }
+                c.mode.placement = .Tiling
             }
-            c.mode.placement = .Floating
+        } else {
+            if c.mode.placement != .Floating {
+                let restored = Client.resolve_float_rect(c, work)
+                c.mode.placement = .Floating
+                Client.save_floating_geometry(mut c, restored, work)
+                if ClientMode.is_normal_floating(c.mode) {
+                    c.border_width = Client.restored_border_width(c)
+                    Client.update_geometry(mut c, restored)
+                    effects.push(.Configure { win, rect: restored })
+                }
+            } else if ClientMode.is_normal_floating(c.mode) {
+                effects.push(.Configure { win, rect: c.geo })
+            }
         }
     }
     let vert = ClientMode.protocol_maximized(c.mode, presentation_is_floating)

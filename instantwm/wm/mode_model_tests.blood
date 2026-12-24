@@ -331,11 +331,16 @@ test "client mode model: exhaustive safety over every reachable state" {
                     let after = ModeState.to_mode(t)
                     match a {
                         .RestoreMode => {
-                            // Always a base mode, placement preserved.
+                            // Always a base mode, placement preserved; a direct
+                            // maximized presentation restores to Normal (Rust
+                            // ClientMode::restored).
                             match after.presentation {
                                 .Normal => {},
                                 .Maximized => {},
                                 _ => std.test.fail_msg("restore_mode left a temporary presentation"),
+                            }
+                            if before.presentation == .Maximized && after.presentation != .Normal {
+                                std.test.fail_msg("restore_mode kept a direct maximized presentation")
                             }
                             if !mode_placement_same(before, after) {
                                 std.test.fail_msg("restore_mode changed the placement")
@@ -380,38 +385,64 @@ test "client mode model: exhaustive safety over every reachable state" {
                             }
                             // Explicit placement is the user/IPC escape from a
                             // temporary presentation: true fullscreen is left,
-                            // and a maximized presentation survives only as
-                            // fake active (the documented preserve case).
+                            // client-maximized presentation is collapsed to its
+                            // base mode, and fake-active/fake-armed kinds keep
+                            // their kind with a Normal restore target.
                             if ClientMode.is_true_fullscreen(after) {
                                 std.test.fail_msg("set_placement left true fullscreen")
                             }
-                            match after.presentation {
-                                .Maximized => std.test.fail_msg("set_placement left a maximized presentation"),
-                                .FakeActive { .. } => {},
-                                _ => {},
+                            if ClientMode.has_maximized_presentation(after) {
+                                std.test.fail_msg("set_placement left a maximized presentation")
                             }
                         }
                         .MaximizeOnTiled | .MaximizeOffTiled
                         | .MaximizeOnFloating | .MaximizeOffFloating => {
-                            // Maximize intent never introduces true
-                            // fullscreen; it only edits the restore target or
-                            // the placement.
+                            // Maximize intent never introduces true fullscreen
+                            // and never destroys it: on a fullscreen client it
+                            // only edits the restore target (Rust
+                            // set_client_maximized).
+                            if ClientMode.is_true_fullscreen(before)
+                                && !ClientMode.is_true_fullscreen(after)
+                            {
+                                std.test.fail_msg("maximize intent dropped true fullscreen")
+                            }
                             if !ClientMode.is_true_fullscreen(before)
                                 && ClientMode.is_true_fullscreen(after)
                             {
                                 std.test.fail_msg("maximize intent introduced true fullscreen")
                             }
                             match a {
-                                .MaximizeOnTiled => if after.placement != .Tiling {
-                                    std.test.fail_msg("maximize-on in a tiled lens did not tile")
+                                .MaximizeOnTiled => {
+                                    if after.placement != .Tiling {
+                                        std.test.fail_msg("maximize-on in a tiled lens did not tile")
+                                    }
+                                    if ClientMode.has_maximized_presentation(after) {
+                                        std.test.fail_msg("maximize-on in a tiled lens left a client-maximized presentation")
+                                    }
                                 },
-                                .MaximizeOffTiled => if after.placement != .Floating {
-                                    std.test.fail_msg("maximize-off in a tiled lens did not float")
+                                .MaximizeOffTiled => {
+                                    if after.placement != .Floating {
+                                        std.test.fail_msg("maximize-off in a tiled lens did not float")
+                                    }
+                                    if ClientMode.has_maximized_presentation(after) {
+                                        std.test.fail_msg("maximize-off in a tiled lens left a client-maximized presentation")
+                                    }
                                 },
-                                .MaximizeOnFloating => if ClientMode.has_normal_geometry(before)
-                                    && !ClientMode.has_maximized_presentation(after)
-                                {
-                                    std.test.fail_msg("maximize-on in a floating lens did not maximize a normal window")
+                                .MaximizeOnFloating => {
+                                    if !mode_placement_same(before, after) {
+                                        std.test.fail_msg("maximize-on in a floating lens changed placement")
+                                    }
+                                    if !ClientMode.has_maximized_presentation(after) {
+                                        std.test.fail_msg("maximize-on in a floating lens did not maximize")
+                                    }
+                                },
+                                .MaximizeOffFloating => {
+                                    if !mode_placement_same(before, after) {
+                                        std.test.fail_msg("maximize-off in a floating lens changed placement")
+                                    }
+                                    if ClientMode.has_maximized_presentation(after) {
+                                        std.test.fail_msg("maximize-off in a floating lens left a maximized presentation")
+                                    }
                                 },
                                 _ => {},
                             }
@@ -426,31 +457,16 @@ test "client mode model: exhaustive safety over every reachable state" {
 }
 
 // ---------------------------------------------------------------------------
-// Divergences met while building this model (reported, not asserted)
+// Former divergences now proved by the walk above
 // ---------------------------------------------------------------------------
 //
-// These are real behaviours of the port that differ from the Rust original.
-// They are documented here instead of asserted so the walk above stays a
-// statement of the invariants that do hold; each line names the exact
-// transition that was run.
+// * ClientMode.restore_mode on a direct Maximized presentation yields Normal
+//   (Rust ClientMode::restored).
+// * Maximize intent during true fullscreen preserves RealFullscreen in both
+//   lenses and only edits the restore target (Rust set_client_maximized).
+// * Maximize remove in the floating lens from every presentation yields a
+//   non-maximized restore/base presentation (e.g. FakeActive{Normal}), not a
+//   left-maximized one.
 //
-// 1. restore_mode on a direct maximized presentation keeps it maximized:
-//      ClientMode.restore_mode({placement: Floating, presentation: Maximized})
-//        == {placement: Floating, presentation: Maximized}
-//    Rust ClientMode::restored() maps ClientPresentation::Maximized to
-//    Normal. set_placement (wm/floating.blood:74-81) works around this by
-//    forcing Normal after the restore; app_maximize_request (297-304) does
-//    not, so a maximize *remove* in the floating lens leaves the client
-//    maximized (see the KNOWN BUG X11 test).
-//
-// 2. Maximize intent during true fullscreen drops fullscreen:
-//      app_maximize_request(RealFullscreen{Normal}, on, floating-lens)
-//        == Maximized
-//      app_maximize_request(RealFullscreen{Maximized}, off, tiled-lens)
-//        == Floating/Normal
-//    Rust's set_client_maximized only edits the restore target of a
-//    fullscreen presentation and keeps RealFullscreen.
-//
-// 3. Maximize remove in the floating lens from FakeActive{Maximized} stays
-//    maximized: app_maximize_request -> restore_mode -> Maximized. Rust's
-//    with_maximized(false) yields FakeActive{Normal}.
+// The transition invariants above assert these on every reachable mode, so
+// none of them can regress without the exploration refuting an invariant.

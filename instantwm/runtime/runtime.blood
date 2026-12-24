@@ -363,8 +363,22 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
         }
         .MapRequest { win } => {
             let props = Backend.read_props(win)
+            let fullscreen_hint = props.fullscreen_hint
+            let maximized_hint = props.maximized_hint
+            let modal_hint = props.modal_hint
             let out = manage_client(mut rt.state, props, 0)
             for e in out.view_of() { fx.push(e.clone()) }
+            // Apply _NET_WM_STATE hints read at adoption in Rust
+            // update_window_type order: modal, fullscreen, maximize.
+            if modal_hint {
+                for e in net_wm_state(mut rt, win, 1u32, 1u32, 0u32).view_of() { fx.push(e.clone()) }
+            }
+            if fullscreen_hint {
+                for e in net_wm_state(mut rt, win, 1u32, 4u32, 0u32).view_of() { fx.push(e.clone()) }
+            }
+            if maximized_hint {
+                for e in net_wm_state(mut rt, win, 1u32, 2u32, 3u32).view_of() { fx.push(e.clone()) }
+            }
             rt.dirty_layout = true
         }
         .ConfigureRequest { win, x, y, w, h, border } => {
@@ -1293,19 +1307,86 @@ pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> 
     }
 }
 
-/// Atom ids are backend-specific; the backend sends the semantic request
-/// through these well-known slots: 1 modal, 2 maximized vert, 3 maximized
-/// horiz, 4 fullscreen.
-fn net_wm_state(mut rt: Runtime, win: u32, action: u32, first: u32, second: u32) -> Vec<Effect> {
+/// The EWMH `_NET_WM_STATE` action to apply given the feature's current state:
+/// 0 remove, 1 add, 2 toggle once from the current state. Invalid actions
+/// ignore the request (Rust `requested` closure).
+fn net_wm_state_requested(action: u32, current: bool) -> Option<bool> {
     match action {
-        0 => net_wm_state_apply(mut rt, win, first, second, false),
-        1 => net_wm_state_apply(mut rt, win, first, second, true),
-        _ => {
-            let fx = net_wm_state_apply(mut rt, win, first, second, false)
-            for e in net_wm_state_apply(mut rt, win, first, second, true).view_of() { fx.push(e.clone()) }
-            fx
+        0u32 => Option<bool>.Some(false),
+        1u32 => Option<bool>.Some(true),
+        2u32 => Option<bool>.Some(!current),
+        _ => Option<bool>.None,
+    }
+}
+
+fn net_wm_state(mut rt: Runtime, win: u32, action: u32, first: u32, second: u32) -> Vec<Effect> {
+    let fx: Vec<Effect> = []
+    let has_modal = first == 1u32 || second == 1u32
+    let has_maximize = first == 2u32 || first == 3u32 || second == 2u32 || second == 3u32
+    let has_fullscreen = first == 4u32 || second == 4u32
+
+    if has_modal {
+        let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
+        let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return fx }
+        let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return fx }
+        match net_wm_state_requested(action, c.is_modal) {
+            .Some(on) => {
+                c.is_modal = on
+                mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+                rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+            }
+            .None => {}
         }
     }
+
+    if has_maximize {
+        let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
+        let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return fx }
+        let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return fx }
+        let floating_lens = {
+            let sel = Monitor.selected_tags(mon.clone())
+            match mon.per_tag.lookup(sel) {
+                .Some(pt) => pt.presentation == .Floating,
+                .None => false,
+            }
+        }
+        let current = ClientMode.protocol_maximized(c.mode, floating_lens)
+        match net_wm_state_requested(action, current) {
+            .Some(on) => {
+                for e in app_maximize_request(mut rt.state.model, win, on, floating_lens).view_of() {
+                    fx.push(e.clone())
+                }
+                Runtime.dirty_layout_mark(mut rt)
+            }
+            .None => {}
+        }
+    }
+
+    if has_fullscreen {
+        // app fullscreen request via the mode machine
+        let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
+        let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return fx }
+        let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return fx }
+        let current = ClientMode.is_fullscreen(c.mode)
+        match net_wm_state_requested(action, current) {
+            .Some(on) => {
+                // Already advertised exactly this state: no transition and no
+                // protocol write (Rust FullscreenChange::Unchanged).
+                if on != current {
+                    c.mode = ClientMode.app_fullscreen_request(c.mode, on)
+                    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+                    rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+                    fx.push(.SetFullscreenAtom { win, on })
+                    // Geometry, border strip and bar suppression follow the
+                    // mode change in the same event (Rust set_fullscreen
+                    // arranges).
+                    Runtime.dirty_layout_mark(mut rt)
+                }
+            }
+            .None => {}
+        }
+    }
+    fx
 }
 
 // small helper kept so net_wm_state can flag a relayout
@@ -1728,50 +1809,6 @@ fn paint_runtime_bars(mut rt: Runtime) needs { Backend, TextMetrics } {
         .None => {}
     }
 }
-
-fn net_wm_state_apply(mut rt: Runtime, win: u32, first: u32, second: u32, on: bool) -> Vec<Effect> {
-        let fx: Vec<Effect> = []
-        for atom in [first, second] {
-            match atom {
-                1 => {
-                    {
-                        let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
-                        let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return fx }
-                        let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return fx }
-                        c.is_modal = on
-                        mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
-                        rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
-                    }
-                }
-                2 | 3 => {
-                    let floating_lens = {
-                        let mon = rt.state.selected_monitor()
-                        match mon {
-                            .Some(mn) => {
-                                let pt = match mn.per_tag.lookup(Monitor.selected_tags(mn.clone())) { .Some(p) => p, .None => PerTagState.new() }
-                                pt.presentation == .Floating
-                            }
-                            .None => false,
-                        }
-                    }
-                    for e in app_maximize_request(mut rt.state.model, win, on, floating_lens).view_of() { fx.push(e.clone()) }
-                    Runtime.dirty_layout_mark(mut rt)
-                }
-                4 => {
-                    // app fullscreen request via the mode machine
-                    let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
-                    let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return fx }
-                    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return fx }
-                    c.mode = ClientMode.app_fullscreen_request(c.mode, on)
-                    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
-                    rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
-                    fx.push(.SetFullscreenAtom { win, on })
-                }
-                _ => {}
-            }
-        }
-        fx
-    }
 
 // ---------------------------------------------------------------------------
 // Animation queue

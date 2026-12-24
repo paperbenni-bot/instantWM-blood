@@ -1772,21 +1772,12 @@ test "x11 fullscreen client message strips the border, fills the monitor and hid
             paint_bars(mut rt.state)
             assert !xt_mapped(bar)
 
-            // The client-message path changes the mode and the atom but does
-            // not mark the layout dirty (the maximize path does); geometry and
-            // border only change on the next layout pass. Documented here as
-            // the observed behaviour, not as the desired one.
-            let stale = xt_geometry(w1)
-            assert stale.border == 3i32
-            assert stale.w < scr.width
-
-            // The next layout pass gives the fullscreen client the whole
-            // monitor and a zero border.
-            apply_effects(layout_all(mut rt.state))
-            let g = xt_geometry(w1)
-            assert g.x == 0i32 && g.y == 0i32
-            assert g.w == scr.width && g.h == scr.height
-            assert g.border == 0i32
+            // The client-message path marks the layout dirty, so the layout
+            // geometry and border apply in the same handled event.
+            let full = xt_geometry(w1)
+            assert full.x == 0i32 && full.y == 0i32
+            assert full.w == scr.width && full.h == scr.height
+            assert full.border == 0i32
 
             // Removing fullscreen restores the tile slot, the border and the
             // bar.
@@ -1795,7 +1786,6 @@ test "x11 fullscreen client message strips the border, fills the monitor and hid
             let c2 = xt_client(rt.state.model, w1)
             assert !ClientMode.is_fullscreen(c2.mode)
             assert !xt_has_state(w1, fs, net_state)
-            apply_effects(layout_all(mut rt.state))
             paint_bars(mut rt.state)
             assert Monitor.shows_bar(xt_mon(rt))
             assert xt_mapped(bar)
@@ -1810,11 +1800,10 @@ test "x11 fullscreen client message strips the border, fills the monitor and hid
     }
 }
 
-// EWMH _NET_WM_STATE action 2 is a toggle. The runtime implements it as
-// remove-then-add (runtime.blood net_wm_state), so a fullscreen client that
-// asks to toggle ends fullscreen again instead of leaving. Rust computes the
-// requested value from the current state and flips it once.
-test "KNOWN BUG: fullscreen toggle client message keeps fullscreen on" {
+// EWMH _NET_WM_STATE action 2 toggles from the current state once (Rust
+// handle_net_wm_state), so a fullscreen client that asks to toggle leaves
+// fullscreen instead of staying fullscreen through remove-then-add.
+test "x11 fullscreen toggle client message leaves fullscreen" {
     provide { XcbHost, std.sys.Host, DbusHost } {
         let h = XcbHost.open(b"")
         if h == 0u64 { return }
@@ -1835,15 +1824,18 @@ test "KNOWN BUG: fullscreen toggle client message keeps fullscreen on" {
             xt_send_state(h, w1, net_state, fs, 1i64)
             xt_pump(mut rt, scr.root, 3u64)
             assert ClientMode.is_true_fullscreen(xt_client(rt.state.model, w1).mode)
+            assert xt_has_state(w1, fs, net_state)
             xt_send_state(h, w1, net_state, fs, 2i64)
             xt_pump(mut rt, scr.root, 3u64)
             let c = xt_client(rt.state.model, w1)
-            // The bug: remove-then-add ends where it started.
-            assert ClientMode.is_true_fullscreen(c.mode)
+            assert !ClientMode.is_fullscreen(c.mode)
+            assert !xt_has_state(w1, fs, net_state)
+            // Toggling again re-enters fullscreen and re-advertises it.
+            xt_send_state(h, w1, net_state, fs, 2i64)
+            xt_pump(mut rt, scr.root, 3u64)
+            let c2 = xt_client(rt.state.model, w1)
+            assert ClientMode.is_true_fullscreen(c2.mode)
             assert xt_has_state(w1, fs, net_state)
-            // EWMH/Rust would end here:
-            // assert !ClientMode.is_fullscreen(c.mode)
-            // assert !xt_has_state(w1, fs, net_state)
             assert XcbHost.error_count(h) == 0u32
             Runtime.close(move rt)
         }
@@ -1872,13 +1864,16 @@ test "x11 maximize client message flips placement in a tiled lens and maximizes 
             let max_vert = XcbHost.intern_atom(h, b"_NET_WM_STATE_MAXIMIZED_VERT")
             let max_horz = XcbHost.intern_atom(h, b"_NET_WM_STATE_MAXIMIZED_HORZ")
 
-            // Tiled lens, maximize add: placement stays Tiling, the maximized
-            // presentation is set and both EWMH atoms are advertised.
+            // Tiled lens, maximize add: placement stays Tiling, the
+            // max intent only reasserts the tiled policy (no literal
+            // client-maximized presentation), and both EWMH atoms advertise
+            // the tiled projection.
             xt_send_state(h, w1, net_state, max_vert, 1i64)
             xt_pump(mut rt, scr.root, 3u64)
             let c1 = xt_client(rt.state.model, w1)
             assert c1.mode.placement == .Tiling
-            assert ClientMode.has_maximized_presentation(c1.mode)
+            assert !ClientMode.has_maximized_presentation(c1.mode)
+            assert ClientMode.is_normal_tiling(c1.mode)
             assert xt_has_state(w1, max_vert, net_state)
             assert xt_has_state(w1, max_horz, net_state)
 
@@ -1908,21 +1903,32 @@ test "x11 maximize client message flips placement in a tiled lens and maximizes 
             let g = xt_geometry(w1)
             assert g.x == work.x && g.y == work.y
             assert g.w == work.w && g.h == work.h
+
+            // Action 2 toggles literal maximization off once from the
+            // current state, and toggles it back on.
+            xt_send_state(h, w1, net_state, max_vert, 2i64)
+            xt_pump(mut rt, scr.root, 3u64)
+            let c4 = xt_client(rt.state.model, w1)
+            assert !ClientMode.has_maximized_presentation(c4.mode)
+            assert !xt_has_state(w1, max_vert, net_state)
+            assert !xt_has_state(w1, max_horz, net_state)
+            xt_send_state(h, w1, net_state, max_vert, 2i64)
+            xt_pump(mut rt, scr.root, 3u64)
+            let c5 = xt_client(rt.state.model, w1)
+            assert ClientMode.has_maximized_presentation(c5.mode)
+            assert xt_has_state(w1, max_vert, net_state)
+            assert xt_has_state(w1, max_horz, net_state)
             assert XcbHost.error_count(h) == 0u32
             Runtime.close(move rt)
         }
     }
 }
 
-// KNOWN BUG (diverges from the Rust original): in the floating lens a
-// maximize *remove* does not leave the maximized presentation. The cause is
-// core/model.blood `Presentation.restored`: it maps a direct `.Maximized`
-// presentation back to `.Maximized`, while Rust's `ClientMode::restored()`
-// maps it to `Normal`. `app_maximize_request` (wm/floating.blood:297-304)
-// calls restore_mode and only re-configures when the result is normal
-// floating, so the client stays maximized (and keeps advertising
-// _NET_WM_STATE_MAXIMIZED_*) after asking to be restored.
-test "KNOWN BUG: floating-lens maximize remove keeps the client maximized" {
+// A floating-lens maximize *remove* restores the client to a Normal
+// presentation with its floating geometry/atoms cleared: `Presentation.restored`
+// maps a direct `.Maximized` presentation back to `.Normal`, like Rust
+// `ClientMode::restored()`.
+test "x11 floating-lens maximize remove restores the client" {
     provide { XcbHost, std.sys.Host, DbusHost } {
         let h = XcbHost.open(b"")
         if h == 0u64 { return }
@@ -1943,18 +1949,19 @@ test "KNOWN BUG: floating-lens maximize remove keeps the client maximized" {
             apply_effects(layout_all(mut rt.state))
             let net_state = XcbHost.intern_atom(h, b"_NET_WM_STATE")
             let max_vert = XcbHost.intern_atom(h, b"_NET_WM_STATE_MAXIMIZED_VERT")
+            let max_horz = XcbHost.intern_atom(h, b"_NET_WM_STATE_MAXIMIZED_HORZ")
             xt_send_state(h, w1, net_state, max_vert, 1i64)
             xt_pump(mut rt, scr.root, 3u64)
             assert ClientMode.has_maximized_presentation(xt_client(rt.state.model, w1).mode)
             xt_send_state(h, w1, net_state, max_vert, 0i64)
             xt_pump(mut rt, scr.root, 3u64)
             let c = xt_client(rt.state.model, w1)
-            // The bug: the WM still believes (and advertises) maximized.
-            assert ClientMode.has_maximized_presentation(c.mode)
-            assert xt_has_state(w1, max_vert, net_state)
-            // Rust would end here: Normal presentation, atom removed.
-            // assert !ClientMode.has_maximized_presentation(c.mode)
-            // assert !xt_has_state(w1, max_vert, net_state)
+            assert !ClientMode.has_maximized_presentation(c.mode)
+            assert c.mode.presentation == .Normal
+            // The floating lens preserves the persistent behavioral placement.
+            assert c.mode.placement == .Tiling
+            assert !xt_has_state(w1, max_vert, net_state)
+            assert !xt_has_state(w1, max_horz, net_state)
             assert XcbHost.error_count(h) == 0u32
             Runtime.close(move rt)
         }
@@ -1963,11 +1970,11 @@ test "KNOWN BUG: floating-lens maximize remove keeps the client maximized" {
 
 // A game sets _NET_WM_STATE_FULLSCREEN before its window is mapped. Rust
 // reads _NET_WM_STATE at adoption (backend/x11/properties.rs update_window_type)
-// and enters fullscreen; this port's read_props never reads that property, so
-// the window is adopted as an ordinary tiled client. The test drives the real
-// X map path (xmessage, a normal non-override-redirect window) and writes the
-// property between MapRequest and its handling.
-test "x11 game-like client: fullscreen set before map is ignored at adoption" {
+// and enters fullscreen; the X11 read_props carries the same hints into the
+// runtime map path. The test drives the real X map path (xmessage, a normal
+// non-override-redirect window) and writes the property before the MapRequest
+// is handled.
+test "x11 game-like client: fullscreen set before map is applied at adoption" {
     provide { XcbHost, std.sys.Host, DbusHost } {
         let h = XcbHost.open(b"")
         if h == 0u64 { return }
@@ -2021,17 +2028,95 @@ test "x11 game-like client: fullscreen set before map is ignored at adoption" {
             xt_pump(mut rt, scr.root, 4u64)
             assert Model.client_count(rt.state.model) == 1u64
             assert Model.client_location(rt.state.model, win).is_some()
+            // The pre-map fullscreen request is honored at adoption.
             let c = xt_client(rt.state.model, win)
-            // Divergence: the pre-map fullscreen request was dropped.
-            assert !ClientMode.is_fullscreen(c.mode)
+            assert ClientMode.is_true_fullscreen(c.mode)
             assert c.mode.placement == .Tiling
-            // The normal EWMH client-message path is honored afterwards.
-            let _ = handle_client_message(mut rt, win, .NetWmState { action: 1u32, first: 4u32, second: 0u32 })
-            apply_effects(layout_all(mut rt.state))
-            assert ClientMode.is_true_fullscreen(xt_client(rt.state.model, win).mode)
+            assert xt_has_state(win, fs, net_state)
             let g = xt_geometry(win)
+            assert g.x == 0i32 && g.y == 0i32
             assert g.w == scr.width && g.h == scr.height
+            assert g.border == 0i32
             // Leave through the runtime's unmanage path.
+            let fx = unmanage_client(mut rt.state, win)
+            apply_effects(fx)
+            Backend.apply(.UnmapWin(win))
+            Backend.flush()
+            Runtime.close(move rt)
+        }
+    }
+}
+
+// A client sets the EWMH maximized atoms before mapping. In a floating lens
+// adoption applies the literal maximize: the client enters the Maximized
+// presentation, fills the work area, and advertises both maximized atoms.
+test "x11 game-like client: maximized set before map is applied at adoption" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            // Put the monitor's selected tag view in the floating lens.
+            let tags = tag_single(1)
+            let pt = Monitor.per_tag_for(mut rt.state.model.monitors[0], tags)
+            pt.presentation = .Floating
+            let _ = store_per_tag_tree(mut rt.state.model, 1u64, tags, move pt)
+            let before_kids: [u32; 64] = [0u32; 64]
+            let before_n = XcbHost.query_tree_of(0u64, mut before_kids)
+            let cmd = std.sys.command("xmessage")
+            std.sys.arg(mut cmd, "-geometry")
+            std.sys.arg(mut cmd, "60x30+30+30")
+            std.sys.arg(mut cmd, "game-max")
+            let opts = std.sys.SpawnOptions.piped()
+            let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => { Runtime.close(move rt); return } }
+            let pid = match std.sys.IoChild.detach(move child) {
+                .Ok(p) => p,
+                .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                    std.sys.IoChild.abort(move leaked)
+                    0u32
+                },
+            }
+            defer { kill_test_child(pid.to_u64()) }
+            let new_kids: Vec<u32> = []
+            let rounds: u64 = 0
+            while rounds < 400u64 && new_kids.is_empty() {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                let kids: [u32; 64] = [0u32; 64]
+                let n = XcbHost.query_tree_of(0u64, mut kids)
+                let i: u64 = 0
+                while i < n.to_u64() && i < 64u64 {
+                    if xt_index_of(before_kids, before_n, kids[i]) < 0i64 { new_kids.push(kids[i]) }
+                    i += 1u64
+                }
+                rounds += 1u64
+            }
+            assert !new_kids.is_empty()
+            let win = new_kids[0]
+            let net_state = XcbHost.intern_atom(h, b"_NET_WM_STATE")
+            let max_vert = XcbHost.intern_atom(h, b"_NET_WM_STATE_MAXIMIZED_VERT")
+            let max_horz = XcbHost.intern_atom(h, b"_NET_WM_STATE_MAXIMIZED_HORZ")
+            let states: [u32; 2] = [max_vert.to_u32(), max_horz.to_u32()]
+            for w in new_kids.view_of() {
+                let _ = XcbHost.change_property32(w.to_u64(), net_state, XA_ATOM, states)
+            }
+            let _ = XcbHost.flush(h)
+            xt_pump(mut rt, scr.root, 4u64)
+            assert Model.client_count(rt.state.model) == 1u64
+            assert Model.client_location(rt.state.model, win).is_some()
+            let c = xt_client(rt.state.model, win)
+            assert ClientMode.has_maximized_presentation(c.mode)
+            assert c.mode.presentation == .Maximized
+            assert !ClientMode.is_true_fullscreen(c.mode)
+            assert xt_has_state(win, max_vert, net_state)
+            assert xt_has_state(win, max_horz, net_state)
+            let work = Monitor.work_rect(xt_mon(rt))
+            let g = xt_geometry(win)
+            assert g.x == work.x && g.y == work.y
+            assert g.w == work.w && g.h == work.h
             let fx = unmanage_client(mut rt.state, win)
             apply_effects(fx)
             Backend.apply(.UnmapWin(win))

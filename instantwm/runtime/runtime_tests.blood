@@ -1556,3 +1556,130 @@ test "a pointer gesture bypasses configure animations" {
         Runtime.close(move rt)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Layout presentation filtering
+// ---------------------------------------------------------------------------
+
+// Maximize intent on a true-fullscreen client must never exit fullscreen or
+// emit a fullscreen atom removal; it only edits the restore target.
+test "maximize intent during true fullscreen keeps fullscreen" {
+    let s = rtt_state()
+    let c1 = Client.new(20u32)
+    c1.tags = tag_raw(tag_single(1))
+    c1.mode = ClientMode.enter_real_fullscreen(ClientMode.tiled())
+    assert Model.add_client(mut s.model, 1u64, move c1)
+
+    let entered = app_maximize_request(mut s.model, 20u32, true, true)
+    let a = CoreState.client(s, 20u32) ?? Client.new(0u32)
+    assert ClientMode.is_true_fullscreen(a.mode)
+    assert a.mode.presentation == Presentation.RealFullscreen { restore: BaseMode.Maximized }
+    let saw_max = false
+    for e in entered.view_of() {
+        match e.clone() {
+            .SetMaximizedAtom { vert, horz, .. } => {
+                assert vert && horz
+                saw_max = true
+            }
+            .SetFullscreenAtom { .. } => std.test.fail_msg("maximize entry touched the fullscreen atom"),
+            _ => {}
+        }
+    }
+    assert saw_max
+
+    let left = app_maximize_request(mut s.model, 20u32, false, true)
+    let b = CoreState.client(s, 20u32) ?? Client.new(0u32)
+    assert ClientMode.is_true_fullscreen(b.mode)
+    assert b.mode.presentation == Presentation.RealFullscreen { restore: BaseMode.Normal }
+    assert !ClientMode.has_maximized_presentation(b.mode)
+    let saw_max_off = false
+    for e in left.view_of() {
+        match e.clone() {
+            .SetMaximizedAtom { vert, horz, .. } => {
+                assert !vert && !horz
+                saw_max_off = true
+            }
+            .SetFullscreenAtom { .. } => std.test.fail_msg("maximize removal touched the fullscreen atom"),
+            _ => {}
+        }
+    }
+    assert saw_max_off
+
+    // Tiled-lens restore from a maximized-restore fullscreen keeps fullscreen
+    // and clears the restore target instead of dropping the presentation.
+    let c2 = Client.new(21u32)
+    c2.tags = tag_raw(tag_single(1))
+    c2.mode = ClientMode {
+        placement: .Tiling,
+        presentation: Presentation.RealFullscreen { restore: BaseMode.Maximized },
+    }
+    assert Model.add_client(mut s.model, 1u64, move c2)
+    let fx = app_maximize_request(mut s.model, 21u32, false, false)
+    let d = CoreState.client(s, 21u32) ?? Client.new(0u32)
+    assert ClientMode.is_true_fullscreen(d.mode)
+    assert d.mode.presentation == Presentation.RealFullscreen { restore: BaseMode.Normal }
+    assert d.mode.placement == .Floating
+    for e in fx.view_of() {
+        match e.clone() {
+            .SetFullscreenAtom { .. } => std.test.fail_msg("tiled-lens maximize touched the fullscreen atom"),
+            _ => {}
+        }
+    }
+}
+
+test "set_fullscreen honors an armed fake policy" {
+    let s = rtt_state()
+    let c = Client.new(30u32)
+    c.tags = tag_raw(tag_single(1))
+    c.mode = ClientMode.toggle_fake(c.mode)
+    assert ClientMode.is_fake_armed(c.mode)
+    assert Model.add_client(mut s.model, 1u64, move c)
+
+    let fx = set_fullscreen(mut s.model, 30u32, true)
+    let after = CoreState.client(s, 30u32) ?? Client.new(0u32)
+    assert ClientMode.is_fake_fullscreen(after.mode)
+    assert !ClientMode.is_true_fullscreen(after.mode)
+    let saw_atom = false
+    for e in fx.view_of() {
+        match e.clone() {
+            .SetFullscreenAtom { on, .. } => {
+                assert on
+                saw_atom = true
+            }
+            _ => {}
+        }
+    }
+    assert saw_atom
+
+    // Asking again while fake-active is a no-op (already fullscreen).
+    let fx2 = set_fullscreen(mut s.model, 30u32, true)
+    assert fx2.is_empty()
+    assert ClientMode.is_fake_fullscreen((CoreState.client(s, 30u32) ?? Client.new(0u32)).mode)
+}
+
+// A client-maximized presentation keeps its leaf in the tiling tree, but its
+// geometry belongs to the maximize transition/arrange pass, not to the tiled
+// slot calculator (Rust compute_manual_tree filters `is_normal_tiling`
+// before emitting Configure).
+test "tiled arrange does not emit a slot configure for a client-maximized window" {
+    let s = rtt_state()
+    let c1 = Client.new(10u32)
+    c1.tags = tag_raw(tag_single(1))
+    let c2 = Client.new(11u32)
+    c2.tags = tag_raw(tag_single(1))
+    c2.mode = ClientMode.with_maximized(c2.mode, true)
+    assert ClientMode.has_maximized_presentation(c2.mode)
+    assert !ClientMode.is_normal_tiling(c2.mode)
+    assert Model.add_client(mut s.model, 1u64, move c1)
+    assert Model.add_client(mut s.model, 1u64, move c2)
+    let plan = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3i32, false)
+    let seen_normal = false
+    let seen_maximized = false
+    for mv in plan.moves.view_of() {
+        if mv.win == 10u32 { seen_normal = true }
+        if mv.win == 11u32 { seen_maximized = true }
+    }
+    assert seen_normal
+    assert !seen_maximized
+    assert plan.fullscreen_moves.is_empty()
+}
