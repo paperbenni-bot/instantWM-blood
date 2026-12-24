@@ -22,7 +22,7 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [~] text-input-v3 + input-method-v2 (stub only)
 - [x] xdg-foreign (v1/v2)
 - [x] xdg-dialog-v1
-- [ ] xdg-toplevel-icon-v1
+- [x] xdg-toplevel-icon-v1 (manager/icon objects, name + shm buffers, double-buffered on commit; stored for the WM via `WlHost.toplevel_icon_*`; bar rendering not wired yet)
 - [~] xdg-toplevel-drag-v1
 - [x] xdg-output-unstable-v1
 
@@ -37,7 +37,7 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [ ] zwp_tablet_v2 + tablet pad
 - [~] wp_cursor_shape (done), wp_pointer_gestures_v1
 - [ ] zwp_input_method_v2 full flow
-- [ ] ext_transient_seat_v1
+- [x] ext_transient_seat_v1 (empty-capability wl_seat per created seat, ready with global name, global removed on destroy)
 - [ ] touchpad hints (wl_touchpad_hints)
 
 ## Data / clipboard
@@ -65,12 +65,12 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [x] wp_alpha_modifier_v1
 - [x] wp_fifo_v1, wp_commit_timing_v1
 - [x] wp_content_type_v1
-- [ ] xdg_toplevel_icon
+- [x] xdg_toplevel_icon (see xdg-toplevel-icon-v1 above)
 
 ## WM-facing / workspace
 - [x] ext_foreign_toplevel_list_v1
 - [x] zwlr_foreign_toplevel_management_v1
-- [ ] ext_workspace_v1
+- [~] ext_workspace_v1 (one group per output, workspaces = instantWM tags 1..20; commit/stop/create/activate/remove; activate switches the WM tag via NetCurrentDesktop; state/name sync hooks `WlHost.workspaces_sync`/`workspace_set_name` + policy exist, runtime call sites pending)
 - [ ] hyprland-style global shortcuts (use the freedesktop portal instead)
 - [ ] ext_focus_object / focus grab (if standardised)
 - [ ] security-context-v1 (for sandboxes)
@@ -80,3 +80,26 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [x] dmabuf import (linux-dmabuf) + explicit sync (linux-drm-syncobj)
 
 Note: DRM/KMS hardware paths remain TODO(hw) until tested on a machine with a GPU.
+
+## Extra protocol notes
+
+- `ext_workspace_manager_v1` maps the nested host's single output to one
+  workspace group. Workspaces are instantWM tags: default 20 workspaces named
+  `"1".."20"` with ids `"tag-1".."tag-20"`, 1-D coordinates 0..n-1, and
+  active/urgent state from the same bitmask layout as `TagMask`.
+  `activate` commits a single active tag and pushes
+  `WM_CLIENT_MSG_WORKSPACE_ACTIVATE`, which the backend translates to
+  `ClientMsgKind.NetCurrentDesktop`. `deactivate` clears the active bit only
+  while another workspace remains active (the WM always views a tag).
+  `create_workspace` appends a dynamic workspace (removable with `remove`);
+  removing the active workspace activates the first remaining one.
+- `xdg_toplevel_icon_v1` copies square wl_shm icon buffers to RGBA when
+  `set_icon` is requested, applies them on the next `wl_surface.commit`, keeps
+  the icon after the icon object is destroyed, resets on null/empty icons,
+  and posts `immutable`/`no_buffer`/`invalid_buffer` protocol errors. Applied
+  icons queue a property notify with `WM_PROP_ID_ICON` and are queried with
+  `WlHost.toplevel_icon_name/size/pixels`.
+- `ext_transient_seat_v1` creates a new wl_seat global per transient seat
+  object with no capabilities; requests for pointer/keyboard/touch raise
+  `missing_capability`. Destroying the transient seat destroys bound seat
+  resources and removes the global; destroying the manager leaves seats alive.

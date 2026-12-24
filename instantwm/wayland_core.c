@@ -7,6 +7,7 @@
 
 #define _GNU_SOURCE
 #include "wayland_host.h"
+#include "wayland_protocols_extra.h"
 #include "host_text_util.h"
 WmwlHost g_host;
 
@@ -291,6 +292,7 @@ static void output_bind(struct wl_client *client, void *data, uint32_t version, 
         wl_output_send_description(res, "instantWM nested output");
     }
     if (version >= 2) wl_output_send_done(res);
+    workspace_output_bound(h, client, res);
 }
 static void host_disconnect(WmwlHost *h) {
     if (h->host_source != NULL) { wl_event_source_remove(h->host_source); h->host_source = NULL; }
@@ -357,7 +359,9 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     h->cursor_shape_global = wl_global_create(h->display, &wp_cursor_shape_manager_v1_interface, 1, h, cursor_shape_bind);
     h->fractional_scale_global = wl_global_create(h->display, &wp_fractional_scale_manager_v1_interface, 1, h, fractional_scale_bind);
     h->text_input_global = wl_global_create(h->display, &zwp_text_input_manager_v3_interface, 1, h, text_input_bind);
-    h->toplevel_icon_global = wl_global_create(h->display, &xdg_toplevel_icon_manager_v1_interface, 1, h, toplevel_icon_bind);
+    workspace_register(h);
+    toplevel_icon_register(h);
+    transient_seat_register(h);
     dmabuf_register(h);
     input_ext_register(h);
     desktop_ext_register(h);
@@ -527,6 +531,7 @@ fail:
     xwl_shutdown(h);
     host_disconnect(h);
     display_teardown(h);
+    protocols_extra_teardown(h);
     xkb_teardown(h);
     memset(h, 0, sizeof *h);
     return 0;
@@ -549,6 +554,7 @@ uint64_t wmwl_open_headless(const uint8_t *name, size_t name_len, int32_t width,
 fail:
     xwl_shutdown(h);
     display_teardown(h);
+    protocols_extra_teardown(h);
     xkb_teardown(h);
     memset(h, 0, sizeof *h);
     return 0;
@@ -581,6 +587,7 @@ void wmwl_close(uint64_t handle) {
     xwl_shutdown(h);
     host_disconnect(h);
     display_teardown(h);
+    protocols_extra_teardown(h);
     xkb_teardown(h);
     syncobj_teardown(h);
     wm_selection_clear(h);
@@ -600,6 +607,7 @@ int32_t wmwl_flush(uint64_t handle) {
     if (h == NULL) return 0;
     /* Wake the frame for explicit-sync points the client's GPU has finished. */
     sync_pump(h);
+    toplevel_icon_sync(h);
     if (h->dirty) render(h);
     wl_display_flush_clients(h->display);
     if (h->host_display != NULL) wl_display_flush(h->host_display);
@@ -630,6 +638,7 @@ static void pump(WmwlHost *h) {
          * for benchmarks; the timeout is 0, so this does not block). */
         wmwl_rt_tick();
         wl_event_loop_dispatch(h->loop, 0);
+        toplevel_icon_sync(h);
     }
     if (h->host_display != NULL) wl_display_flush(h->host_display);
     /* No rendering here: event fetching must never wait on a vsync swap.

@@ -68,12 +68,16 @@ pub const WM_CONFIGURE_MINIMIZE: u32 = 3
 pub const WM_CLIENT_MSG_NET_WM_STATE: u32 = 1
 pub const WM_CLIENT_MSG_NET_ACTIVE_WINDOW: u32 = 2
 pub const WM_CLIENT_MSG_CLOSE: u32 = 3
+/// ext-workspace-v1 activation: data[1] is the zero-based desktop index.
+pub const WM_CLIENT_MSG_WORKSPACE_ACTIVATE: u32 = 4
 
 /// Property ids carried in `WmwlEvent.mode` for WLEV_PROPERTY_NOTIFY.
 pub const WM_PROP_ID_TITLE: u32 = 1
 pub const WM_PROP_ID_APP_ID: u32 = 2
 pub const WM_PROP_ID_PARENT: u32 = 3
 pub const WM_PROP_ID_SIZE: u32 = 4
+/// xdg-toplevel-icon-v1 applied icon changed; query via WlHost.toplevel_icon_*.
+pub const WM_PROP_ID_ICON: u32 = 5
 
 /// Pseudo atom base for translated property events (the runtime ignores the
 /// atom and re-reads the snapshot, but callers may log it).
@@ -347,6 +351,15 @@ pub fn wmwl_client_message(ev: WmwlEvent) -> Option<BackendEvent> {
                 first: ev.data[2].to_u32(),
                 second: ev.data[3].to_u32(),
             },
+        })
+    }
+    if kind == WM_CLIENT_MSG_WORKSPACE_ACTIVATE {
+        // ext-workspace-v1 activate request: desktop = monitor_pos * tag_count
+        // + (tag - 1); the host maps one workspace group to the primary
+        // output's tags, so data[1] is already the desktop index.
+        return Option<BackendEvent>.Some(BackendEvent.ClientMessage {
+            win: ev.win,
+            kind: ClientMsgKind.NetCurrentDesktop { desktop: ev.data[1].to_u32() },
         })
     }
     Option<BackendEvent>.None
@@ -874,6 +887,46 @@ pub fn idle_decide(now_ms: u64, last_activity_ms: u64, timeout_ms: u64,
 // globals (xdg-decoration, xdg-activation, cursor-shape, fractional-scale,
 // text-input-v3, xdg-toplevel-icon). The Rust original gets these behaviours
 // from Smithay delegates (see src/backend/wayland/compositor/state.rs).
+
+/// ext-workspace-v1 state bits (mirrors ext-workspace-v1 XML and
+/// wmwl_test_workspace_state_bits in wayland_workspace.c).
+pub const WORKSPACE_STATE_ACTIVE: u32 = 1
+pub const WORKSPACE_STATE_URGENT: u32 = 2
+pub const WORKSPACE_STATE_HIDDEN: u32 = 4
+pub const WORKSPACE_GROUP_CAP_CREATE: u32 = 1
+pub const WORKSPACE_CAP_ACTIVATE: u32 = 1
+pub const WORKSPACE_CAP_DEACTIVATE: u32 = 2
+pub const WORKSPACE_CAP_REMOVE: u32 = 4
+/// Default workspace count (matches TagsCfg.default and the host's
+/// WM_WORKSPACES_DEFAULT): one workspace per instantWM tag.
+pub const WORKSPACE_DEFAULT_COUNT: u32 = 20
+
+/// State bits for workspace `index` from instantWM-style tag masks.
+/// `active_mask`/`urgent_mask` use the same bit layout as TagMask (bit i =
+/// tag i+1 / workspace index i). Mirrors the host's state computation.
+pub fn workspace_state_bits(active_mask: u32, urgent_mask: u32, index: u32) -> u32 {
+    if index >= 32u32 { return 0u32 }
+    let bit: u32 = 1u32 << index
+    let out: u32 = 0u32
+    if active_mask & bit != 0u32 { out = out | WORKSPACE_STATE_ACTIVE }
+    if urgent_mask & bit != 0u32 { out = out | WORKSPACE_STATE_URGENT }
+    out
+}
+
+/// Human name for a default tag-backed workspace (1-based number).
+pub fn workspace_default_name(index: u32) -> str {
+    "${index + 1u32}"
+}
+
+/// ext-workspace activation maps a workspace index directly to the EWMH
+/// desktop index for the single nested output (monitor 0).
+pub fn workspace_desktop_index(index: u32) -> u32 { index }
+
+/// An xdg_toplevel_icon_v1 with neither a name nor any pixel buffer resets
+/// the toplevel icon (mirrors wmwl_test_icon_is_empty).
+pub fn icon_is_empty(has_name: bool, buffer_count: u32) -> bool {
+    !has_name && buffer_count == 0u32
+}
 
 /// zxdg_toplevel_decoration_v1 modes.
 pub const XDG_DECORATION_MODE_CLIENT_SIDE: u32 = 1
@@ -1739,6 +1792,34 @@ pub extern service WlHost {
     /// 1 xdg-decoration, 2 xdg-activation, 3 cursor-shape, 4 fractional-scale,
     /// 5 text-input-v3, 6 xdg-toplevel-icon).
     fn test_extra_globals(handle: u64) -> i32 = "wmwl_test_extra_globals"
+    // Extra protocols (ext-workspace-v1, xdg-toplevel-icon-v1,
+    // ext-transient-seat-v1): host state queries for the WM/bar.
+    /// Number of ext-workspace workspaces currently advertised.
+    fn workspaces_count(handle: u64) -> u32 = "wmwl_workspaces_count"
+    /// Active workspace mask (instantWM tag-mask bit layout).
+    fn workspaces_state(handle: u64) -> u32 = "wmwl_workspaces_state"
+    /// Sync workspace count/active/urgent masks from instantWM tag state;
+    /// pushes name/state/coordinates updates + done to bound clients.
+    fn workspaces_sync(handle: u64, count: u32, active_mask: u32, urgent_mask: u32) -> i32 = "wmwl_workspaces_sync"
+    /// Rename one workspace by index and notify clients.
+    fn workspace_set_name(handle: u64, index: u32, name: [u8]) -> i32 = "wmwl_workspace_set_name"
+    /// Pure C reference for workspace_state_bits (native cross-check).
+    fn test_workspace_state_bits(active_mask: u32, urgent_mask: u32, index: u32) -> i32 = "wmwl_test_workspace_state_bits"
+    /// Applied xdg-toplevel-icon name for `win`, or -1 when unset.
+    fn toplevel_icon_name(handle: u64, win: u32, mut out: [u8]) -> i32 = "wmwl_toplevel_icon_name"
+    /// Applied icon dimensions/scale ([w, h, scale]); 0 when no buffer.
+    fn toplevel_icon_size(handle: u64, win: u32, mut out: [i32]) -> i32 = "wmwl_toplevel_icon_size"
+    /// Applied icon pixels as RGBA8; returns bytes copied or -1.
+    fn toplevel_icon_pixels(handle: u64, win: u32, mut out: [u8]) -> i32 = "wmwl_toplevel_icon_pixels"
+    fn test_icon_is_empty(has_name: i32, buffer_count: u32) -> i32 = "wmwl_test_icon_is_empty"
+    /// Bitmask of the new protocol globals (bit 0 ext_workspace_manager_v1,
+    /// 1 ext_transient_seat_manager_v1, 2 xdg_toplevel_icon_manager_v1).
+    fn test_protocol_globals(handle: u64) -> i32 = "wmwl_test_protocol_globals"
+    /// In-process client roundtrips for the extra protocols (1 ok, 0 fail,
+    /// -1 no socket).
+    fn test_workspace(handle: u64) -> i32 = "wmwl_test_workspace"
+    fn test_toplevel_icon(handle: u64) -> i32 = "wmwl_test_toplevel_icon"
+    fn test_transient_seat(handle: u64) -> i32 = "wmwl_test_transient_seat"
     /// Clipboard bridge roundtrip X11 <-> Wayland (needs Xwayland + xclip);
     /// -1 when unavailable, 0 on mismatch, 1 on success.
     fn test_xwayland_clipboard(handle: u64) -> i32 = "wmwl_test_xwayland_clipboard"
