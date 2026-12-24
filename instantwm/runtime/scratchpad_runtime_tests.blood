@@ -1,0 +1,77 @@
+namespace instantwm
+
+// Runtime wiring for deferred edge-scratchpad slide-outs: the animation queue
+// reports in-flight windows, and a pending hide is completed on the tick that
+// its slide-out leaves the queue.
+
+fn srt_has_unmap(fx: Vec<Effect>, win: u32) -> bool {
+    for e in fx.view_of() {
+        match e.clone() {
+            .UnmapWin(w) => if w == win { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+fn srt_state() -> CoreState {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    let model = Model.new()
+    model.monitors.push(Monitor.new(
+        1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 },
+        tag_template(cfg.tags.clone()),
+    ))
+    model.selected_mon = 1u64
+    CoreState.new(move model, move cfg)
+}
+
+test "animation queue active windows lists in-flight transitions" {
+    let q = AnimationQueue.new()
+    let cfg = AnimationsCfg.default()
+    cfg.speed = 1.0
+    let a = Rect { x: 0i32, y: 0i32, w: 100i32, h: 50i32 }
+    let b = Rect { x: 100i32, y: 0i32, w: 100i32, h: 50i32 }
+    AnimationQueue.remember(mut q, 7u32, a)
+    assert AnimationQueue.start(mut q, 7u32, b, 1000u64, cfg)
+    let active = AnimationQueue.active_windows(q)
+    assert active.len() == 1u64
+    assert active[0] == 7u32
+    let _ = AnimationQueue.tick(mut q, 1000u64 + 1000000000u64)
+    assert AnimationQueue.active_windows(q).len() == 0u64
+}
+
+test "deferred edge scratchpad hide completes when its animation ends" {
+    provide { std.sys.Host, DbusHost } {
+        let s = srt_state()
+        let c = Client.new(8u32)
+        c.tags = tag_raw(tag_single(1))
+        assert s.model.add_client(1u64, move c)
+        let content = Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }
+        let _ = promote_to_scratchpad(
+            mut s.model, 8u32, "edge", Option<EdgeDirection>.Some(.Top), content,
+        )
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let hid = hide_scratchpad_pending(mut rt.state, 8u32)
+        assert hid.len() == 1u64
+        assert CoreState.has_pending_scratchpad_hide(rt.state, 8u32)
+        // With the slide-out animation still in flight the hide stays pending.
+        let anim_cfg = AnimationsCfg.default()
+        anim_cfg.speed = 1.0
+        AnimationQueue.remember(mut rt.animations, 8u32, content)
+        let target = match hid[0].clone() {
+            .Configure { rect, .. } => rect,
+            _ => content,
+        }
+        assert AnimationQueue.start(mut rt.animations, 8u32, target, 1000u64, anim_cfg)
+        assert complete_scratchpad_hides(mut rt).is_empty()
+        assert CoreState.has_pending_scratchpad_hide(rt.state, 8u32)
+        // Finishing the animation removes it from the queue and the next
+        // completion tick conceals the pad.
+        let _ = AnimationQueue.tick(mut rt.animations, 1000u64 + 1000000000u64)
+        let fx = complete_scratchpad_hides(mut rt)
+        assert srt_has_unmap(fx, 8u32)
+        assert !CoreState.has_pending_scratchpad_hide(rt.state, 8u32)
+        assert complete_scratchpad_hides(mut rt).is_empty()
+        Runtime.close(move rt)
+    }
+}
