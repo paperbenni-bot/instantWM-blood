@@ -53,10 +53,11 @@ instantWM-blood/
 
 ## Building
 
-Requires Blood 0.0.19+ and Clang 16+ (19 recommended):
+Requires Blood 0.0.21+ (run `blood pkg update` after a toolchain bump) and Clang 16+ (19 recommended):
 
 ```sh
 blood check
+blood lint                        # soundness/style/dead-code lints (0.0.21+)
 blood test --engine vm            # fast, no display needed
 blood run --release               # start on X11 (uses $DISPLAY)
 blood run --release --backend nested  # inside another Wayland compositor

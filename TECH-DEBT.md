@@ -948,3 +948,39 @@ and the dead C functions behind them (`wm_grab_buttons`, `wm_ungrab_buttons`,
 
 Fields: `Runtime.exiting`, `CoreState.last_client`, `CoreState.pending_hides`,
 `CoreState.overview_saved_view`, `Monitor.bottom_indicator_win`.
+
+## Appendix C. `blood lint` baseline (Blood 0.0.21+)
+
+`blood lint` is new in 0.0.21. Baseline on this tree (project files only,
+after the mechanical `--fix` pass that removed redundant self-copies and
+needless clones it can prove safe):
+
+```
+1332 needless_clone       (advice; many are in Copy-struct hot paths)
+ 225 unwired_export       (public + tested, no production caller)
+ 126 clone_in_loop
+  71 empty_catch_swallow
+  29 silent_catch
+  16 large_copy_struct
+  13 shadowed_param
+  11 bool_param_flag
+   5 swappable_str_params
+   5 sleep_in_test
+   4 conditional_assert
+   3 redundant_self_copy
+   2 unused_local
+   2 remove_front_in_loop
+   1 unused_needs
+   1 unsafe_text_push_byte
+   1 map_double_probe
+   1 assertless_test
+```
+
+`unwired_export` is a direct port-completeness worklist: functions that are
+implemented and tested but never reached from production code (e.g.
+`AnimationQueue.displayed_rect`, `Client.restored_border_width`,
+`Client.scratchpad_restore_focus`, `CoreState.take_finished_scratchpad_hides`,
+`DrmSessionState.begin_flip`, `DbusRuntime.for_connections`). Each should be
+either wired into its real call site or deleted with its tests. The
+`empty_catch_swallow`/`silent_catch` clusters and `clone_in_loop` are the
+next lint-driven cleanup waves.
