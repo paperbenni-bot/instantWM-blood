@@ -7,7 +7,13 @@ regressions are caught with numbers instead of eyeballing PNGs.
 ```
 scripts/capture_scenarios.sh [OUTDIR]      # run the WM, capture scenarios
 scripts/analyze_screenshots.py OUTDIR       # check the captures, non-zero on FAIL
+scripts/capture_cursor_shapes.sh            # nested-session nine-cursor check
 ```
+
+`capture_cursor_shapes.sh` runs the nested Wayland backend under
+Xvfb + weston with one floating window, moves the pointer over the interior
+and the eight resize-band directions, and checks that nine distinct cursor
+bitmaps appear (crops + metrics land in `scripts/cursor-out/`).
 
 `OUTDIR` defaults to `/tmp/instantwm-scenarios`.
 
