@@ -238,7 +238,7 @@ pub fn apply_reload_side_effects(mut rt: Runtime, rerun_exec: bool) -> Vec<Effec
     rt.applied_theme = theme
     // Re-install the passive grabs for the new binding table.
     let binds = passive_bindings(rt.state.config.clone(), rt.state.selected_window(), rt.state.mode.clone())
-    Backend.grab_bindings(binds, compiled_mouse_binds())
+    Backend.grab_bindings(binds, mouse_binds_for_config(rt.state.config.clone()))
     let fx: Vec<Effect> = []
     if rerun_exec {
         for command in rt.state.config.exec.view_of() {
@@ -535,7 +535,7 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
         }
         .MappingNotify => {
             let binds = passive_bindings(rt.state.config.clone(), rt.state.selected_window(), rt.state.mode.clone())
-            Backend.grab_bindings(binds, compiled_mouse_binds())
+            Backend.grab_bindings(binds, mouse_binds_for_config(rt.state.config.clone()))
         }
         .Expose { win } => {
             let _ = win
@@ -1087,12 +1087,15 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
     if rt.slop.is_some() { return finish_slop(mut rt, button) }
     match target {
         .Bar(win) => {
-            // The tray strip owns its cells; everything else keeps the
-            // compiled bar map.
+            // The tray strip owns its cells; the bottom strip uses the
+            // BottomBar binding target, the top bar resolves per-cell config.
             if tray_press_record(mut rt, x, y, button) {
                 []
             } else {
-                apply_bar_press(mut rt, win, button, x, y, cleaned)
+                match bar_owner(rt.state.model, win) {
+                    .Some((_, true)) => apply_bottom_bar_press(mut rt, button, x, y, cleaned),
+                    _ => apply_bar_press(mut rt, win, button, x, y, cleaned),
+                }
             }
         }
         .Client(win) => {
@@ -1128,7 +1131,13 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
                 return []
             }
             match bar_position_at_root(rt.state, x, y) {
-                .Some(hit) => apply_bar_position(mut rt, hit.0, hit.2, button, x, y, cleaned),
+                .Some(hit) => {
+                    if hit.1 {
+                        apply_bottom_bar_press(mut rt, button, x, y, cleaned)
+                    } else {
+                        apply_bar_position(mut rt, hit.0, hit.2, button, x, y, cleaned)
+                    }
+                }
                 .None => {
                     if rt.state.mode == .Overview {
                         match overview_card_at_point(rt.state.clone(), Point { x, y }) {
@@ -1187,10 +1196,86 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
     }
 }
 
-/// Press on a client: floating-edge resize, Super+drag move/resize, compiled
-/// chord, or plain focus+raise. Client-side title bars are not modeled (this
-/// backend draws none), so Super+LMB anywhere on the client moves; the bar's
-/// title cells are handled by the title drag subsystem in mouse_runtime.
+/// Focus and optionally raise the pressed client (Rust press policy step 7:
+/// focus/raise runs before configured button bindings dispatch).
+fn client_press_focus(mut rt: Runtime, win: u32, button: u8, c: Client) -> Vec<Effect> {
+    let sel_mon = rt.state.model.selected_mon
+    let fx = focus_resolve_commit(mut rt.state, sel_mon, Option<u32>.Some(win))
+    let out = fx
+    if button == 1u8 && rt.state.config.window.raise_floating_on_click && c.mode.placement == .Floating {
+        out.push(.RaiseWin(win))
+    }
+    out
+}
+
+/// Begin the configured ClientMoveDrag action: tiled windows arm the tree
+/// move/reorder drag, floating windows use the shared FloatDrag move policy.
+fn client_begin_move_drag(
+    mut rt: Runtime, win: u32, button: u8, p: Point, c: Client,
+) -> Vec<Effect> needs { Backend } {
+    if pointer_gesture_active(rt) { return client_press_focus(mut rt, win, button, c) }
+    match tiled_move_begin(rt.state, win, button, p) {
+        .Some(d) => {
+            clear_hover_offer(mut rt)
+            rt.tiled_move = Option<TiledMoveDrag>.Some(d)
+            let _ = pointer_grab_begin(mut rt)
+            set_pointer_cursor(mut rt, CURSOR_GRABBING)
+            client_press_focus(mut rt, win, button, c)
+        }
+        .None => match begin_float_move_drag(mut rt, win, button, p) {
+            .Some(fx) => fx,
+            .None => client_press_focus(mut rt, win, button, c),
+        },
+    }
+}
+
+/// Begin the configured ResizeMouseFromCursor / ResizeSelectedAspect action:
+/// tiled seams arm the tree resize, floating windows resize through FloatDrag
+/// (the aspect variant preserves the window's start aspect ratio).
+fn client_begin_resize_drag(
+    mut rt: Runtime, win: u32, button: u8, p: Point, c: Client, aspect: bool,
+) -> Vec<Effect> needs { Backend } {
+    if pointer_gesture_active(rt) { return client_press_focus(mut rt, win, button, c) }
+    let tiled_edges = tiled_resize_edges_at(rt.state, win, p)
+    let use_tiled_for_aspect = aspect && !hover_accepts_floating_resize(rt.state, c.clone())
+    if ResizeEdges.any(tiled_edges) && (!aspect || use_tiled_for_aspect) {
+        match tiled_resize_begin(rt.state, win, button, tiled_edges, p) {
+            .Some(d) => {
+                clear_hover_offer(mut rt)
+                rt.tiled_resize = Option<TiledTreeResize>.Some(d)
+                let _ = pointer_grab_begin(mut rt)
+                set_pointer_cursor(mut rt, edge_cursor(tiled_edges))
+                return client_press_focus(mut rt, win, button, c)
+            }
+            .None => {}
+        }
+    }
+    if hover_accepts_floating_resize(rt.state, c.clone()) {
+        clear_hover_offer(mut rt)
+        let kind = if aspect {
+            FloatDragKind.ResizeAspect
+        } else {
+            let hit = Point { x: p.x - c.geo.x, y: p.y - c.geo.y }
+            let edges = resize_edges_from_hit(Size { w: c.geo.w, h: c.geo.h }, hit)
+            FloatDragKind.Resize(edges)
+        };
+        match float_drag_begin(rt.state, win, button, kind, p) {
+            .Some(d) => {
+                rt.float_drag = Option<FloatDrag>.Some(d)
+                let shape = float_drag_cursor(d)
+                set_pointer_cursor(mut rt, shape)
+                Backend.grab_drag_pointer(shape)
+                return hover_focus_raise(mut rt, win)
+            }
+            .None => {}
+        }
+    }
+    client_press_focus(mut rt, win, button, c)
+}
+
+/// Press on a client: plain hover/border interactions first, then the
+/// configured ClientWin mouse binding (Super+Shift+LMB toggle, Super+drag
+/// move/resize, custom chords), or plain focus+raise when no binding matches.
 fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: u16) -> Vec<Effect> needs { Backend } {
     let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
     let p = Point { x, y }
@@ -1209,94 +1294,30 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
             .None => {}
         }
     }
-    // Tiled tree interaction: Super+RMB on a real seam starts a tree resize.
-    // Super+LMB reorders the window in the tree. Both grab the pointer through
-    // a WM overlay so the backend's drag transport never moves the client.
-    let resize_press = button == 3u8 && cleaned == MOD_SUPER
-    // Super+right uses the whole window like the Rust directional resize.
-    let tiled_edges = if button == 3u8 {
-        tiled_resize_edges_at(rt.state, win, p)
-    } else {
-        tiled_resize_edges_at_border(rt.state, win, p)
-    }
-    if resize_press && ResizeEdges.any(tiled_edges) && !pointer_gesture_active(rt) {
-        match tiled_resize_begin(rt.state, win, button, tiled_edges, p) {
-            .Some(d) => {
-                clear_hover_offer(mut rt)
-                rt.tiled_resize = Option<TiledTreeResize>.Some(d)
-                let _ = pointer_grab_begin(mut rt)
-                set_pointer_cursor(mut rt, edge_cursor(tiled_edges))
-                return []
+    let action = chord_action(rt.state.config.clone(), .ClientWin, cleaned, button);
+    match action {
+        .Some(a) => match a.clone() {
+            .Named(call) if call.name == BTN_CLIENT_MOVE_DRAG => {
+                client_begin_move_drag(mut rt, win, button, p, c)
             }
-            .None => {}
-        }
-    }
-    if button == 1u8 && cleaned == MOD_SUPER && !pointer_gesture_active(rt) {
-        match tiled_move_begin(rt.state, win, button, p) {
-            .Some(d) => {
-                clear_hover_offer(mut rt)
-                rt.tiled_move = Option<TiledMoveDrag>.Some(d)
-                let _ = pointer_grab_begin(mut rt)
-                set_pointer_cursor(mut rt, CURSOR_GRABBING)
-                return []
+            .Named(call) if call.name == BTN_RESIZE_MOUSE_FROM_CURSOR => {
+                client_begin_resize_drag(mut rt, win, button, p, c, false)
             }
-            .None => {}
-        }
-        // Not tiled: Super+LMB moves a floating window through the shared
-        // FloatDrag policy (snapping, bar drop, hover highlight, cursor).
-        match begin_float_move_drag(mut rt, win, button, p) {
-            .Some(fx) => return fx,
-            .None => {}
-        }
-    }
-    // Super+drag: interactive move (LMB) / resize (RMB).
-    if cleaned & MOD_SUPER != 0u16 {
-        if button == 1u8 {
-            clear_hover_offer(mut rt)
-            Backend.begin_interactive(win, false)
-            set_pointer_cursor(mut rt, CURSOR_GRABBING)
-            return []
-        }
-        if button == 3u8 {
-            // A floating (or non-tiled-lens) window resizes through the same
-            // runtime FloatDrag policy as hover-border resizes, so the model
-            // geometry and the backend Configure stay in sync.
-            if hover_accepts_floating_resize(rt.state, c.clone()) {
-                clear_hover_offer(mut rt)
-                let hit = Point { x: p.x - c.geo.x, y: p.y - c.geo.y }
-                let edges = resize_edges_from_hit(Size { w: c.geo.w, h: c.geo.h }, hit)
-                match float_drag_begin(rt.state, win, button, FloatDragKind.Resize(edges), p) {
-                    .Some(d) => {
-                        rt.float_drag = Option<FloatDrag>.Some(d)
-                        let shape = float_drag_cursor(d)
-                        set_pointer_cursor(mut rt, shape)
-                        Backend.grab_drag_pointer(shape)
-                        return hover_focus_raise(mut rt, win)
-                    }
-                    .None => {}
-                }
+            .Named(call) if call.name == BTN_RESIZE_SELECTED_ASPECT => {
+                client_begin_resize_drag(mut rt, win, button, p, c, true)
             }
-            clear_hover_offer(mut rt)
-            Backend.begin_interactive(win, true)
-            set_pointer_cursor(mut rt, CURSOR_FLEUR)
-            return []
-        }
-    }
-    let key = chord_action(rt.state.config.clone(), .ClientWin, cleaned, button)
-    match key {
-        .Some(a) => execute_action(mut rt.state, a),
-        .None => {
-            // focus + raise on click, resolved through the focus transaction
-            let sel_mon = rt.state.model.selected_mon
-            let fx = focus_resolve_commit(mut rt.state, sel_mon, Option<u32>.Some(win))
-            if rt.state.config.window.raise_floating_on_click && c.mode.placement == .Floating {
-                let out = fx
-                out.push(.RaiseWin(win))
-                out
-            } else {
+            .Named(call) if call.name == "draw_window" => {
+                let fx = client_press_focus(mut rt, win, button, c)
+                let _ = slop_start(mut rt, win, button, p)
                 fx
             }
-        }
+            _ => {
+                let fx = client_press_focus(mut rt, win, button, c)
+                for e in execute_action(mut rt.state, a).view_of() { fx.push(e.clone()) }
+                fx
+            }
+        },
+        .None => client_press_focus(mut rt, win, button, c),
     }
 }
 
@@ -1343,26 +1364,25 @@ fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i
     out
 }
 
-/// Compiled default button bindings (subset of buttons.rs). Root bindings
-/// mirror the Rust defaults: left/right launch the start menu, middle opens
-/// the run menu, wheel shows/hides the edge scratchpad, Super+left toggles it
-/// and Super+right opens the notification center.
+/// Evaluate the effective config's mouse binding table for one screen-level
+/// chord. Bar cells are resolved by `bar_press_for_config` (they need the
+/// clicked cell's window/tag payload); this covers ClientWin, Root, BottomBar
+/// and the coarse Bar target.
 fn chord_action(cfg: EffectiveConfig, target: ButtonBindTarget, mods: u16, button: u8) -> Option<KeyAction> {
-    let _ = cfg
-    match (target, mods, button) {
-        (ButtonBindTarget.ClientWin, m, 1) if m == MOD_SUPER => .Some(named_action("draw_window")),
-        (ButtonBindTarget.ClientWin, m, 2) if m == MOD_SUPER => .Some(named_action("toggle_floating")),
-        (ButtonBindTarget.ClientWin, m, 3) if m == MOD_SUPER => .Some(named_action("key_resize_right")),
-        (ButtonBindTarget.ClientWin, m, 1) if m == MOD_SUPER | MOD_SHIFT => .Some(named_action("toggle_floating")),
-        (ButtonBindTarget.Root, 0u16, 1) => .Some(named_action_args("spawn", ["ins", "launch"])),
-        (ButtonBindTarget.Root, 0u16, 2) => .Some(named_action_args("spawn", ["instantmenu_run"])),
-        (ButtonBindTarget.Root, 0u16, 3) => .Some(named_action_args("spawn", ["ins", "launch"])),
-        (ButtonBindTarget.Root, 0u16, 4) => .Some(named_action("edge_scratchpad_hide")),
-        (ButtonBindTarget.Root, 0u16, 5) => .Some(named_action("edge_scratchpad_show")),
-        (ButtonBindTarget.Root, m, 1) if m == MOD_SUPER => .Some(named_action("edge_scratchpad_toggle")),
-        (ButtonBindTarget.Root, m, 3) if m == MOD_SUPER => .Some(named_action_args("spawn", ["instantnotify"])),
-        _ => Option<KeyAction>.None,
+    let cleaned = mod_clean(mods, 0u16)
+    for b in cfg.buttons.view_of() {
+        let target_matches = match (target.clone(), b.target.clone()) {
+            (ButtonBindTarget.ClientWin, ButtonBindingTarget.ClientWin) => true,
+            (ButtonBindTarget.Root, ButtonBindingTarget.Root) => true,
+            (ButtonBindTarget.BottomBar, ButtonBindingTarget.BottomBar) => true,
+            (ButtonBindTarget.Bar, ButtonBindingTarget.Bar(_)) => true,
+            _ => false,
+        };
+        if target_matches && b.button == button && mod_clean(b.mods, 0u16) == cleaned {
+            return Option<KeyAction>.Some(b.action.clone())
+        }
     }
+    Option<KeyAction>.None
 }
 
 /// The `draw_window` key binding starts the WM's own region gesture instead of

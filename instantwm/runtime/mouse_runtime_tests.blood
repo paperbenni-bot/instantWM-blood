@@ -2722,3 +2722,287 @@ test "visible border ring picks the topmost surface and only exposed ring pixels
         _ => assert false,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Config-driven mouse chords (H6)
+// ---------------------------------------------------------------------------
+
+test "mouse grabs derive from config and cover client and root default chords" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    let binds = mouse_binds_for_config(cfg.clone())
+    // 6 ClientWin entries (5 Rust + Super+Shift+LMB compat) + 7 Root entries.
+    assert binds.len() == 13u64
+    assert compiled_mouse_binds().len() == binds.len()
+    let saw_ms_lmb = false
+    let saw_root_super_rmb = false
+    let saw_aspect = false
+    for b in binds.view_of() {
+        assert b.target == ButtonBindTarget.ClientWin || b.target == ButtonBindTarget.Root
+        if b.target == ButtonBindTarget.ClientWin && b.button == 1u8 && b.mods == MOD_SUPER | MOD_SHIFT { saw_ms_lmb = true }
+        if b.target == ButtonBindTarget.Root && b.button == 3u8 && b.mods == MOD_SUPER { saw_root_super_rmb = true }
+        if b.target == ButtonBindTarget.ClientWin && b.button == 3u8 && b.mods == MOD_SUPER | MOD_SHIFT { saw_aspect = true }
+    }
+    assert saw_ms_lmb && saw_root_super_rmb && saw_aspect
+    // No duplicate (target, mods, button) entries.
+    let i: u64 = 0
+    while i < binds.len() {
+        let j: u64 = i + 1u64
+        while j < binds.len() {
+            assert !(binds[i].target == binds[j].target && binds[i].mods == binds[j].mods && binds[i].button == binds[j].button)
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+test "mouse grabs dedupe config entries and skip bar bindings" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    let custom = ButtonBinding {
+        target: .ClientWin, mods: MOD_CONTROL | MOD_SHIFT, button: 2u8,
+        action: named_action("toggle_floating"), origin: .User,
+    }
+    let once = cfg.clone()
+    once.buttons.push(custom.clone())
+    assert mouse_binds_for_config(once.clone()).len() == 14u64
+    let twice = once.clone()
+    twice.buttons.push(custom.clone())
+    assert mouse_binds_for_config(twice).len() == 14u64
+
+    let bar_only = cfg
+    bar_only.buttons = [
+        ButtonBinding {
+            target: .Bar(.LayoutSymbol), mods: 0u16, button: 1u8,
+            action: named_action("toggle_floating"), origin: .User,
+        },
+        ButtonBinding {
+            target: .BottomBar, mods: MOD_CONTROL, button: 3u8,
+            action: named_action("focus_next"), origin: .User,
+        },
+    ]
+    assert mouse_binds_for_config(bar_only).is_empty()
+}
+
+test "bar press resolves configured overrides, custom entries and unbind" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    assert bar_press_for_config(cfg.clone(), BarPosition.LayoutSymbol, 1u8, 0u16)
+        == BarPress.Key(named_action("layout_menu"))
+    assert bar_press_for_config(cfg.clone(), BarPosition.Tag(2u64), 1u8, 0u16)
+        == BarPress.DragTag(2u64)
+    assert bar_press_for_config(cfg.clone(), BarPosition.WinTitle(7u32), 4u8, MOD_SHIFT)
+        == BarPress.ReorderWindow { win: 7u32, dir: .Previous }
+
+    let overrides: Vec<ButtonBinding> = [
+        ButtonBinding {
+            target: .Bar(.LayoutSymbol), mods: 0u16, button: 1u8,
+            action: named_action("toggle_floating"), origin: .User,
+        },
+        ButtonBinding {
+            target: .Bar(.Tag), mods: 0u16, button: 3u8,
+            action: named_action("focus_next"), origin: .User,
+        },
+        ButtonBinding {
+            target: .Bar(.StatusText), mods: 0u16, button: 1u8,
+            action: .None, origin: .User,
+        },
+        ButtonBinding {
+            target: .Bar(.WinTitle), mods: MOD_CONTROL | MOD_SHIFT, button: 2u8,
+            action: named_action_args("spawn", ["custom-mouse"]), origin: .User,
+        },
+    ]
+    let cfg2 = cfg.clone()
+    cfg2.buttons = merge_button_bindings(cfg.buttons.clone(), overrides)
+    assert bar_press_for_config(cfg2.clone(), BarPosition.LayoutSymbol, 1u8, 0u16)
+        == BarPress.Key(named_action("toggle_floating"))
+    assert bar_press_for_config(cfg2.clone(), BarPosition.Tag(2u64), 3u8, 0u16)
+        == BarPress.Key(named_action("focus_next"))
+    // Unbound default cell now does nothing.
+    assert bar_press_for_config(cfg2.clone(), BarPosition.StatusText, 1u8, 0u16) == BarPress.None
+    assert bar_press_for_config(cfg2.clone(), BarPosition.WinTitle(3u32), 2u8, MOD_CONTROL | MOD_SHIFT)
+        == BarPress.Spawn(["custom-mouse"])
+    // Unrelated default cells keep working.
+    assert bar_press_for_config(cfg2, BarPosition.WinTitle(3u32), 1u8, 0u16)
+        == BarPress.TitleDrag(3u32)
+}
+
+test "chord lookup matches exact modifiers without precedence shadowing" {
+    let cfg = mouse_fixture_config()
+    let custom: Vec<ButtonBinding> = [
+        ButtonBinding {
+            target: .ClientWin, mods: MOD_SUPER, button: 1u8,
+            action: named_action("focus_next"), origin: .User,
+        },
+        ButtonBinding {
+            target: .ClientWin, mods: MOD_SUPER | MOD_SHIFT, button: 1u8,
+            action: named_action("toggle_floating"), origin: .User,
+        },
+        ButtonBinding {
+            target: .Root, mods: MOD_CONTROL | MOD_SHIFT, button: 3u8,
+            action: named_action("edge_scratchpad_toggle"), origin: .User,
+        },
+    ]
+    cfg.buttons = merge_button_bindings(cfg.buttons.clone(), custom)
+    assert chord_action(cfg.clone(), .ClientWin, MOD_SUPER, 1u8)
+        == Option<KeyAction>.Some(named_action("focus_next"))
+    assert chord_action(cfg.clone(), .ClientWin, MOD_SUPER | MOD_SHIFT, 1u8)
+        == Option<KeyAction>.Some(named_action("toggle_floating"))
+    assert chord_action(cfg.clone(), .Root, MOD_CONTROL | MOD_SHIFT, 3u8)
+        == Option<KeyAction>.Some(named_action("edge_scratchpad_toggle"))
+    // Super+Shift+RMB is the Rust aspect-resize binding, not the generic
+    // Super+RMB resize.
+    assert chord_action(cfg.clone(), .ClientWin, MOD_SUPER | MOD_SHIFT, 3u8)
+        == Option<KeyAction>.Some(named_action("resize_selected_aspect"))
+    assert chord_action(cfg.clone(), .ClientWin, MOD_SUPER, 3u8)
+        == Option<KeyAction>.Some(named_action("resize_mouse_from_cursor"))
+    // BottomBar resolves from the same config table.
+    assert chord_action(cfg.clone(), .BottomBar, 0u16, 1u8)
+        == Option<KeyAction>.Some(named_action("bottom_bar_drag"))
+    assert chord_action(cfg, .ClientWin, MOD_SUPER | MOD_CONTROL, 1u8) == Option<KeyAction>.None
+}
+
+test "super shift lmb toggles floating instead of starting a move drag" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mouse_fixture_tiled_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let centre = Rect.center(mouse_fixture_slot(rt.state, 2u32))
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(2u32), button: 1u8,
+            x: centre.x, y: centre.y, mods: MOD_SUPER | MOD_SHIFT,
+        })
+        assert rt.tiled_move.is_none()
+        assert rt.float_drag.is_none()
+        match managed_client_of(rt.state.model, 2u32) {
+            .Some(c) => assert c.mode.placement == .Floating,
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
+test "configured client chord dispatches the configured action" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mouse_fixture_state()
+        mouse_fixture_add_floating(mut s, 9u32, Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 })
+        s.config.buttons = merge_button_bindings(s.config.buttons.clone(), [
+            ButtonBinding {
+                target: .ClientWin, mods: MOD_CONTROL | MOD_ALT, button: 2u8,
+                action: named_action_args("spawn", ["custom-mouse-chord"]), origin: .User,
+            },
+        ])
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let fx = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(9u32), button: 2u8,
+            x: 150i32, y: 150i32, mods: MOD_CONTROL | MOD_ALT,
+        })
+        let spawned = false
+        for e in fx.view_of() {
+            match e.clone() {
+                .Spawn { argv } => if argv == ["custom-mouse-chord"] { spawned = true },
+                _ => {}
+            }
+        }
+        assert spawned
+        // Focus/raise side effects still happen for the pressed client.
+        assert rt.state.selected_window() == Option<u32>.Some(9u32)
+        Runtime.close(move rt)
+    }
+}
+
+test "configured super right override runs its action instead of resize" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mouse_fixture_state()
+        mouse_fixture_add_floating(mut s, 9u32, Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 })
+        s.config.buttons = merge_button_bindings(s.config.buttons.clone(), [
+            ButtonBinding {
+                target: .ClientWin, mods: MOD_SUPER, button: 3u8,
+                action: named_action("toggle_floating"), origin: .User,
+            },
+        ])
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(9u32), button: 3u8,
+            x: 150i32, y: 150i32, mods: MOD_SUPER,
+        })
+        assert rt.float_drag.is_none()
+        match managed_client_of(rt.state.model, 9u32) {
+            .Some(c) => assert c.mode.placement == .Tiling,
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
+test "configured root chord dispatches the configured action" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = mouse_fixture_state()
+        mouse_fixture_add_floating(mut s, 9u32, Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 })
+        let _ = focus_resolve_commit(mut s, 1u64, Option<u32>.Some(9u32))
+        s.config.buttons = merge_button_bindings(s.config.buttons.clone(), [
+            ButtonBinding {
+                target: .Root, mods: MOD_CONTROL | MOD_SHIFT, button: 3u8,
+                action: named_action("toggle_floating"), origin: .User,
+            },
+        ])
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Root, button: 3u8,
+            x: 500i32, y: 400i32, mods: MOD_CONTROL | MOD_SHIFT,
+        })
+        match managed_client_of(rt.state.model, 9u32) {
+            .Some(c) => assert c.mode.placement == .Tiling,
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
+test "bottom bar press resolves the BottomBar config binding" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = mouse_fixture_state()
+        mouse_fixture_add_floating(mut s, 9u32, Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 })
+        let _ = focus_resolve_commit(mut s, 1u64, Option<u32>.Some(9u32))
+        s.config.buttons = merge_button_bindings(s.config.buttons.clone(), [
+            ButtonBinding {
+                target: .BottomBar, mods: MOD_CONTROL, button: 3u8,
+                action: named_action("toggle_floating"), origin: .User,
+            },
+        ])
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = apply_bottom_bar_press(mut rt, 3u8, 100i32, 585i32, MOD_CONTROL)
+        match managed_client_of(rt.state.model, 9u32) {
+            .Some(c) => assert c.mode.placement == .Tiling,
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
+test "super shift right drag preserves aspect ratio" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mouse_fixture_state()
+        mouse_fixture_add_floating(mut s, 9u32, Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 })
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(9u32), button: 3u8,
+            x: 150i32, y: 150i32, mods: MOD_SUPER | MOD_SHIFT,
+        })
+        match rt.float_drag.clone() {
+            .Some(d) => assert d.kind == FloatDragKind.ResizeAspect,
+            .None => assert false,
+        }
+        let _ = handle_event(mut rt, .Motion { x: 200i32, y: 150i32 })
+        match managed_client_of(rt.state.model, 9u32) {
+            .Some(c) => {
+                // 200x100 grows by 50 px in width: 250x125 keeps the 2:1
+                // ratio anchored at the top-left.
+                assert c.geo.x == 100i32 && c.geo.y == 100i32
+                assert c.geo.w == 250i32 && c.geo.h == 125i32
+            }
+            .None => assert false,
+        }
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Client(9u32), button: 3u8, x: 200i32, y: 150i32,
+        })
+        assert rt.float_drag.is_none()
+        Runtime.close(move rt)
+    }
+}

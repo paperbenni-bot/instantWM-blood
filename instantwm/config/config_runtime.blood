@@ -26,6 +26,7 @@ pub enum ConfigEffect {
     Input,
     Monitors,
     Cursor,
+    Bindings,
 }
 
 pub fn config_value_is_valid_number(v: str) -> bool {
@@ -331,6 +332,7 @@ pub fn config_key_effect(section: str, field: str) -> ConfigEffect {
         "keyboard" => .Keyboard,
         "input" => .Input,
         "monitors" => if field.ends_with("tag_slots") { .BarContent } else { .Monitors },
+        "buttons" => .Bindings,
         _ => .None,
     }
 }
@@ -1030,6 +1032,13 @@ pub fn config_get_runtime(cfg: EffectiveConfig, key: str) -> Option<str> {
     match section {
         "colors" => colors_get(cfg, rest.clone()),
         "keyboard" => keyboard_get(cfg, rest.clone()),
+        "buttons" => match parse_button_runtime_key(rest.clone()) {
+            .Some((target, mods, button)) => match find_button_binding(cfg, target, mods, button) {
+                .Some(binding) => Option<str>.Some(KeyAction.describe(binding.action)),
+                .None => Option<str>.None,
+            },
+            .None => Option<str>.None,
+        },
         "input" => match split_map_key(rest.clone()) {
             .Some((id, field)) => match input_get(cfg, id, field) {
                 .Ok(v) => Option<str>.Some(v),
@@ -1058,6 +1067,29 @@ pub fn config_set_runtime_field(mut cfg: EffectiveConfig, key: str, value: str) 
         "colors" => {
             colors_set(mut cfg, rest.clone(), value)?;
             Result.Ok(config_key_effect("colors", rest))
+        }
+        "buttons" => {
+            let (target, mods, button) = match parse_button_runtime_key(rest.clone()) {
+                .Some(v) => v,
+                .None => return Result.Err("buttons key must be 'buttons.<target>.<modifiers>.<button>'"),
+            };
+            let action = match parse_action_spec(value.clone()) {
+                .Some(a) => a,
+                .None => return Result.Err("invalid action for ${key}"),
+            };
+            let cleaned_mods = mod_clean(mods, 0u16)
+            let next: Vec<ButtonBinding> = []
+            for b in cfg.buttons.view_of() {
+                let same = b.target == target && mod_clean(b.mods, 0u16) == cleaned_mods && b.button == button
+                if !same { next.push(b.clone()) }
+            }
+            if action != KeyAction.None {
+                next.push(ButtonBinding {
+                    target, mods: cleaned_mods, button, action, origin: .User,
+                })
+            }
+            cfg.buttons = move next
+            Result.Ok(.Bindings)
         }
         "keyboard" => {
             keyboard_set(mut cfg, rest.clone(), value)?;
@@ -1142,6 +1174,12 @@ pub fn config_key_effect_checked(key: str) -> Result<ConfigEffect, str> {
         "keyboard" => {
             if !keyboard_field_known(rest.clone()) { return Result.Err("unknown field '${rest}' on section 'keyboard'") }
             rest
+        }
+        "buttons" => {
+            if parse_button_runtime_key(rest.clone()).is_none() {
+                return Result.Err("buttons key must be 'buttons.<target>.<modifiers>.<button>'")
+            }
+            "action"
         }
         "input" => {
             let (_, field) = match split_map_key(rest.clone()) {
@@ -1287,7 +1325,7 @@ pub fn apply_config_effect_to_state(mut s: CoreState, effect: ConfigEffect) -> V
             }
             .None => [],
         },
-        .Input | .Monitors | .Cursor => [],
+        .Input | .Monitors | .Cursor | .Bindings => [],
     }
 }
 
@@ -1357,6 +1395,25 @@ pub fn config_inherit_runtime_field(
     mut cfg: EffectiveConfig, disk: EffectiveConfig, key: str,
 ) -> Result<ConfigEffect, str> {
     let (section, rest) = split_section_key(key.clone())?
+    if section == "buttons" {
+        let (target, mods, button) = match parse_button_runtime_key(rest.clone()) {
+            .Some(v) => v,
+            .None => return Result.Err("buttons key must be 'buttons.<target>.<modifiers>.<button>'"),
+        };
+        match config_get_runtime(disk, key.clone()) {
+            .Some(v) => return config_set_runtime_field(mut cfg, key.clone(), v),
+            .None => {
+                let cleaned_mods = mod_clean(mods, 0u16)
+                let next: Vec<ButtonBinding> = []
+                for b in cfg.buttons.view_of() {
+                    let same = b.target == target && mod_clean(b.mods, 0u16) == cleaned_mods && b.button == button
+                    if !same { next.push(b.clone()) }
+                }
+                cfg.buttons = move next
+                return Result.Ok(.Bindings)
+            }
+        }
+    }
     let value = match config_get_runtime(disk.clone(), key.clone()) {
         .Some(v) => v,
         .None => {
@@ -1489,6 +1546,10 @@ pub fn config_list(cfg: EffectiveConfig, prefix: Option<str>) -> Vec<(str, str)>
         out.push(("input.${id}.pointer_accel", match patch.pointer_accel { .Some(v) => "${v}", .None => "null".clone() }))
         out.push(("input.${id}.scroll_factor", match patch.scroll_factor { .Some(v) => "${v}", .None => "null".clone() }))
         out.push(("input.${id}.map_to_output", option_str_get(patch.map_to_output)))
+    }
+    // mouse button bindings (config keys mirror the [[buttons]] entries)
+    for b in cfg.buttons.view_of() {
+        out.push((button_runtime_key(b.target, b.mods, b.button), KeyAction.describe(b.action.clone())))
     }
     // monitor map entries
     cfg.monitors.for_each { (id: str, patch: MonitorCfgPatch) -> () =>

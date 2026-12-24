@@ -200,7 +200,7 @@ pub fn X11Atoms.new(handle: u64) -> X11Atoms needs { XcbHost } {
 /// `grab_bindings` cannot release it again; the layer warns once when that
 /// first happens.
 pub const GRAB_KEY_CAP: u64 = 1024
-pub const GRAB_BUTTON_CAP: u64 = 64
+pub const GRAB_BUTTON_CAP: u64 = 256
 
 /// Warning slots understood by `XcbHost.warn_once` (see host_text_util.h).
 pub const WARN_BORDER_CAP: u32 = 0
@@ -221,7 +221,7 @@ pub fn overflow_warns(warned: bool, count: u64, cap: u64) -> bool {
 pub struct GrabState {
     pub keys: [u64; 1024],
     pub key_count: u64,
-    pub buttons: [u64; 64],
+    pub buttons: [u64; 256],
     pub button_count: u64,
     /// A grab was dropped at capacity; the layer already warned (once).
     pub warned: bool,
@@ -230,7 +230,7 @@ pub struct GrabState {
 pub fn GrabState.empty() -> GrabState {
     GrabState {
         keys: [0u64; 1024], key_count: 0u64,
-        buttons: [0u64; 64], button_count: 0u64,
+        buttons: [0u64; 256], button_count: 0u64,
         warned: false,
     }
 }
@@ -354,17 +354,17 @@ pub fn PendingPress.empty() -> PendingPress {
 /// backend installs these plus plain Button1/3 click-to-focus grabs on every
 /// managed client window (the managed list lives in this layer, not in the
 /// Backend interface used by the runtime).
-pub const CLIENT_BIND_CAP: u64 = 16
+pub const CLIENT_BIND_CAP: u64 = 64
 
 @derive(Copy)
 pub struct ClientBindTable {
-    pub mods: [u16; 16],
-    pub buttons: [u8; 16],
+    pub mods: [u16; 64],
+    pub buttons: [u8; 64],
     pub count: u64,
 }
 
 pub fn ClientBindTable.empty() -> ClientBindTable {
-    ClientBindTable { mods: [0u16; 16], buttons: [0u8; 16], count: 0u64 }
+    ClientBindTable { mods: [0u16; 64], buttons: [0u8; 64], count: 0u64 }
 }
 
 pub fn ClientBindTable.add(t: ClientBindTable, mods: u16, button: u8) -> ClientBindTable {
@@ -1749,6 +1749,39 @@ fn host_numlock_mask(handle: u64) -> u16 needs { XcbHost } {
     numlock_mask_from(modmap, len, per, syms)
 }
 
+/// Lock-modifier variants installed on every passive grab: none, CapsLock,
+/// NumLock and both. Duplicate masks are dropped (servers without a NumLock
+/// key report mask 0, which would otherwise grab every chord twice).
+pub fn grab_lock_masks(numlock: u16) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for lock in [0u16, MOD_CAPS, numlock, MOD_CAPS | numlock] {
+        if !out.contains(lock) { out.push(lock) }
+    }
+    out
+}
+
+/// Passive root grabs derived from ClientWin/Root mouse bindings. XGrabButton
+/// on the root covers presses over descendant windows too, so both targets
+/// share one grab slot; duplicates are dropped. Bar/BottomBar bindings are
+/// excluded because their windows deliver ButtonPress directly.
+pub fn root_button_grab_combos(buttons: Vec<MouseBind>) -> Vec<(u16, u8)> {
+    let out: Vec<(u16, u8)> = []
+    for bind in buttons.view_of() {
+        if bind.target != .ClientWin && bind.target != .Root { continue }
+        let mods = mod_clean(bind.mods, 0u16)
+        // Plain (unmodified) presses arrive through the root window's normal
+        // ButtonPress selection. A passive grab here would intercept clicks
+        // over children and freeze/discard plain content clicks.
+        if mods == 0u16 { continue }
+        let dup = false
+        for pair in out.view_of() {
+            if pair.0 == mods && pair.1 == bind.button { dup = true }
+        }
+        if !dup { out.push((mods, bind.button)) }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // The layer
 // ---------------------------------------------------------------------------
@@ -2570,11 +2603,11 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost, std.sys.Process, std
         let bind_table = ClientBindTable.empty()
         for bind in buttons.view_of() {
             if bind.target == .ClientWin {
-                bind_table = ClientBindTable.add(bind_table, bind.mods, bind.button)
+                bind_table = ClientBindTable.add(bind_table, mod_clean(bind.mods, 0u16), bind.button)
             }
         }
         std.cell.Cell.set(client_binds, bind_table)
-        let locks: [u16; 4] = [0u16, MOD_CAPS, nl, MOD_CAPS | nl]
+        let locks = grab_lock_masks(nl)
 
         // Keys: resolve each binding's keysym to every keycode producing it in
         // column 0, then grab each lock variant (the CapsLock/NumLock dance).
@@ -2612,35 +2645,27 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost, std.sys.Process, std
             }
         }
 
-        // Root and bar passive grabs. Client windows get the same ClientWin
-        // chords plus plain click-to-focus buttons installed directly on each
-        // managed window, where they take precedence over the client's own
-        // implicit button grab.
+        // Root passive grabs for ClientWin/Root chords. One root grab serves
+        // all descendants, so overlapping targets are deduplicated. Bar and
+        // BottomBar windows select ButtonPress themselves; client windows get
+        // the same ClientWin chords plus plain click-to-focus buttons installed
+        // directly on each managed window, where they take precedence over the
+        // client's own implicit button grab.
         let root = screen_of(handle).root
-        for bind in buttons.view_of() {
-            let wins: Vec<u32> = []
-            if bind.target == .ClientWin || bind.target == .Root {
-                wins.push(root)
-            } else {
-                let bars_now = std.cell.Cell.get(bars)
-                let bi: u64 = 0
-                while bi < bars_now.count && bi < BAR_LIST_CAP {
-                    wins.push(bars_now.wins[bi])
-                    bi += 1
-                }
-            }
-            for w in wins.view_of() {
-                for lock in locks {
-                    let mods = bind.mods | lock
-                    if XcbHost.grab_button(w.to_u64(), bind.button, mods, 0u32) == 1 {
-                        let before = std.cell.Cell.get(grabs)
-                        let after = GrabState.add_button(
-                            before, pack_button(w.to_u64(), mods, bind.button))
-                        if !before.warned && after.warned {
-                            XcbHost.warn_once(WARN_GRAB_CAP)
-                        }
-                        std.cell.Cell.set(grabs, after)
+        let root_grabs = root_button_grab_combos(buttons.clone())
+        for grab in root_grabs.view_of() {
+            let base_mods = grab.0
+            let button = grab.1
+            for lock in locks.view_of() {
+                let mods = base_mods | lock
+                if XcbHost.grab_button(root.to_u64(), button, mods, 0u32) == 1 {
+                    let before = std.cell.Cell.get(grabs)
+                    let after = GrabState.add_button(
+                        before, pack_button(root.to_u64(), mods, button))
+                    if !before.warned && after.warned {
+                        XcbHost.warn_once(WARN_GRAB_CAP)
                     }
+                    std.cell.Cell.set(grabs, after)
                 }
             }
         }
@@ -2744,13 +2769,13 @@ pub fn x11_grab_client_buttons(
 ) needs { XcbHost } {
     let w64 = win.to_u64()
     let _ = XcbHost.ungrab_buttons(w64)
-    let locks: [u16; 4] = [0u16, MOD_CAPS, nl, MOD_CAPS | nl]
+    let locks = grab_lock_masks(nl)
     let i: u64 = 0
     let plain: [u8; 3] = [1u8, 2u8, 3u8]
     while i < 3u64 {
         let b = plain[i]
-        for lock in locks {
-            let _ = XcbHost.grab_button(w64, b, lock, 0u32)
+        for lock in locks.view_of() {
+            let _ = XcbHost.grab_button(w64, b, lock.clone(), 0u32)
         }
         i += 1u64
     }
@@ -2758,9 +2783,10 @@ pub fn x11_grab_client_buttons(
     while bi < binds.count && bi < CLIENT_BIND_CAP {
         let mods = binds.mods[bi]
         let button = binds.buttons[bi]
-        if !is_focused || mods != 0u16 {
-            for lock in locks {
-                let _ = XcbHost.grab_button(w64, button, mods | lock, 0u32)
+        let plain_already = mods == 0u16 && (button == 1u8 || button == 2u8 || button == 3u8)
+        if !plain_already && (!is_focused || mods != 0u16) {
+            for lock in locks.view_of() {
+                let _ = XcbHost.grab_button(w64, button, mods | lock.clone(), 0u32)
             }
         }
         bi += 1

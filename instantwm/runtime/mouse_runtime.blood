@@ -1041,6 +1041,9 @@ pub fn drag_border_width(c: Client) -> i32 {
 pub enum FloatDragKind {
     Move,
     Resize(ResizeEdges),
+    /// Resize anchored at the top-left while preserving the start aspect
+    /// ratio (`ButtonAction::ResizeSelectedAspect`).
+    ResizeAspect,
 }
 
 /// Active floating move/resize drag committed from a hover offer.
@@ -1063,6 +1066,7 @@ pub fn float_drag_cursor(d: FloatDrag) -> u32 {
     match d.kind {
         .Move => CURSOR_GRABBING,
         .Resize(edges) => edge_cursor(edges),
+        .ResizeAspect => edge_cursor(ResizeEdges { left: false, right: true, top: false, bottom: true }),
     }
 }
 
@@ -1111,6 +1115,30 @@ pub fn float_drag_geometry(d: FloatDrag, p: Point) -> Rect {
             )
             Rect { x, y, w, h }
         }
+        .ResizeAspect => {
+            let raw_w = d.start_geo.w + dx
+            let raw_h = d.start_geo.h + dy
+            let w1 = if raw_w < FLOAT_DRAG_MIN_SIZE { FLOAT_DRAG_MIN_SIZE } else { raw_w }
+            let h1 = if raw_h < FLOAT_DRAG_MIN_SIZE { FLOAT_DRAG_MIN_SIZE } else { raw_h }
+            let sw = if d.start_geo.w < 1 { 1 } else { d.start_geo.w }
+            let sh = if d.start_geo.h < 1 { 1 } else { d.start_geo.h }
+            let rx = w1.to_f64() / sw.to_f64()
+            let ry = h1.to_f64() / sh.to_f64()
+            let w2: i32 = if rx >= ry {
+                w1
+            } else {
+                let scaled = (h1.to_f64() * sw.to_f64() / sh.to_f64()).to_i32()
+                if scaled < FLOAT_DRAG_MIN_SIZE { FLOAT_DRAG_MIN_SIZE } else { scaled }
+            }
+            let h2: i32 = if rx >= ry {
+                let scaled = (w1.to_f64() * sh.to_f64() / sw.to_f64()).to_i32()
+                if scaled < FLOAT_DRAG_MIN_SIZE { FLOAT_DRAG_MIN_SIZE } else { scaled }
+            } else {
+                h1
+            }
+            // Keep the top-left anchor and preserve the start aspect ratio.
+            Rect { x: d.start_geo.x, y: d.start_geo.y, w: w2, h: h2 }
+        }
     }
 }
 
@@ -1127,7 +1155,7 @@ pub fn float_drag_applied_geometry(s: CoreState, d: FloatDrag, p: Point) -> Rect
             let pos = move_drag_position(s, d.start_geo, d.start_pointer, p, border)
             Rect { x: pos.x, y: pos.y, w: d.start_geo.w, h: d.start_geo.h }
         }
-        .Resize(_) => float_drag_geometry(d, p),
+        .Resize(_) | .ResizeAspect => float_drag_geometry(d, p),
     }
 }
 
@@ -1209,7 +1237,7 @@ pub fn update_float_drag(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs {
     let p = Point { x, y }
     match d.kind {
         .Move => move_drag_update_hover(mut rt, p, true),
-        .Resize(_) => {}
+        .Resize(_) | .ResizeAspect => {}
     }
     let fx: Vec<Effect> = []
     match float_drag_apply(mut rt.state, d, p) {
@@ -1246,7 +1274,7 @@ pub fn finish_float_drag(
             }
             move_drag_finish_hover(mut rt, p)
         }
-        .Resize(_) => {
+        .Resize(_) | .ResizeAspect => {
             match float_drag_release(mut rt.state, d, p) {
                 .Some(e) => fx.push(e),
                 .None => {}
@@ -1508,176 +1536,198 @@ pub enum BarPress {
 
 fn bar_spawn(move argv: Vec<str>) -> BarPress { BarPress.Spawn(argv) }
 
-fn bar_tag_press(idx: u64, button: u8, mods: u16) -> BarPress {
-    let tag = idx.to_u32() + 1u32
-    match button {
-        1u8 => {
-            if mods & MOD_SUPER != 0u16 { return BarPress.Key(.SetClientTag(tag)) }
-            // Plain, Alt and Shift left all arm the drag; release decides.
-            BarPress.DragTag(idx)
-        }
-        3u8 => {
-            if mods & MOD_SUPER != 0u16 { BarPress.Key(.ToggleClientTag(tag)) }
-            else { BarPress.Key(.ToggleViewTag(tag)) }
-        }
-        4u8 => {
-            if mods & MOD_SUPER != 0u16 { BarPress.Key(named_action("shift_view_left")) }
-            else { BarPress.Key(named_action("scroll_left")) }
-        }
-        5u8 => {
-            if mods & MOD_SUPER != 0u16 { BarPress.Key(named_action("shift_view_right")) }
-            else { BarPress.Key(named_action("scroll_right")) }
-        }
-        _ => BarPress.None,
-    }
-}
-
-fn bar_layout_press(button: u8) -> BarPress {
-    match button {
-        1u8 => BarPress.Key(named_action("layout_menu")),
-        2u8 => BarPress.Key(named_action("reset_layout")),
-        3u8 => BarPress.Key(named_action("cycle_layout_next")),
-        _ => BarPress.None,
-    }
-}
-
-fn bar_title_press(win: u32, button: u8, mods: u16) -> BarPress {
-    match button {
-        1u8 => if mods & MOD_SUPER != 0u16 {
-            BarPress.Key(named_action("edge_scratchpad_toggle"))
-        } else {
-            BarPress.TitleDrag(win)
-        },
-        2u8 => BarPress.CloseWindow(win),
-        3u8 => if mods & MOD_SUPER != 0u16 {
-            bar_spawn(["instantnotify"])
-        } else {
-            BarPress.TitleDrag(win)
-        },
-        4u8 => if mods & MOD_SHIFT != 0u16 {
-            BarPress.ReorderWindow { win, dir: .Previous }
-        } else if mods & MOD_CONTROL != 0u16 {
-            BarPress.ScaleWindow { win, percent: 110u32 }
-        } else {
-            BarPress.Key(named_action("focus_prev"))
-        },
-        5u8 => if mods & MOD_SHIFT != 0u16 {
-            BarPress.ReorderWindow { win, dir: .Next }
-        } else if mods & MOD_CONTROL != 0u16 {
-            BarPress.ScaleWindow { win, percent: 90u32 }
-        } else {
-            BarPress.Key(named_action("focus_next"))
-        },
-        _ => BarPress.None,
-    }
-}
-
-fn bar_status_press(button: u8, mods: u16) -> BarPress {
-    let super_held = mods & MOD_SUPER != 0u16
-    let shift_held = mods & MOD_SHIFT != 0u16
-    let ctrl_held = mods & MOD_CONTROL != 0u16
-    match button {
-        1u8 => if super_held && ctrl_held {
-            bar_spawn(["instantnotify"])
-        } else if super_held && shift_held {
-            bar_spawn(["pavucontrol"])
-        } else if super_held {
-            bar_spawn(["ins", "settings", "--gui"])
-        } else {
-            bar_spawn(["ins", "launch"])
-        },
-        2u8 => if super_held {
-            bar_spawn(["ins", "assist", "volume", "mute"])
-        } else {
-            BarPress.Key(named_action("terminal"))
-        },
-        3u8 => if super_held {
-            bar_spawn(["spoticli", "m"])
-        } else {
-            // Rust ROFI_WINDOW_SWITCH (src/config/commands_common.rs).
-            bar_spawn([
-                "rofi", "-show", "window",
-                "-kb-row-down", "Alt+Tab,Down",
-                "-kb-row-up", "Alt+Ctrl+Tab,Up",
-                "-kb-accept-entry", "!Alt_L,!Alt+Tab,Return",
-                "-me-select-entry", "",
-                "-me-accept-entry", "MousePrimary",
-                "-theme", "/usr/share/instantdotfiles/rootconfig/rofi/appmenu.rasi",
-            ])
-        },
-        4u8 => if super_held {
-            bar_spawn(["ins", "assist", "bright", "+"])
-        } else {
-            bar_spawn(["ins", "assist", "volume", "+"])
-        },
-        5u8 => if super_held {
-            bar_spawn(["ins", "assist", "bright", "-"])
-        } else {
-            bar_spawn(["ins", "assist", "volume", "-"])
-        },
-        _ => BarPress.None,
-    }
-}
-
-fn bar_startmenu_press(button: u8, mods: u16) -> BarPress {
-    match button {
-        1u8 => if mods & MOD_SHIFT != 0u16 {
-            BarPress.Key(named_action_args("mode_toggle", ["prefix"]))
-        } else {
-            // instantstartmenu may not be installed: the script tries it,
-            // then the instantOS launcher, then native menus.
-            BarPress.Shell(startmenu_script())
-        },
-        3u8 => bar_spawn(["quickmenu"]),
-        _ => BarPress.None,
-    }
-}
-
-fn bar_shutdown_press(button: u8) -> BarPress {
-    match button {
-        1u8 => bar_spawn(["instantshutdown"]),
-        2u8 => bar_spawn(["instantlock", "-o"]),
-        3u8 => bar_spawn([".config/instantos/default/lockscreen"]),
-        _ => BarPress.None,
-    }
-}
-
-/// Map a bar position plus button/modifiers to the compiled default action.
-/// `mods` must already be cleaned of CapsLock/numlock.
-pub fn bar_press_for(pos: BarPosition, button: u8, mods: u16) -> BarPress {
+fn bar_position_slot(pos: BarPosition) -> ButtonBarSlot {
     match pos {
-        .StartMenu => bar_startmenu_press(button, mods),
-        .Tag(idx) => bar_tag_press(idx, button, mods),
-        .LayoutSymbol => bar_layout_press(button),
-        .WinTitle(win) => bar_title_press(win, button, mods),
-        .CloseButton(win) => match button {
-            1u8 => BarPress.CloseWindow(win),
-            3u8 => BarPress.ToggleLockWindow(win),
-            _ => BarPress.None,
-        },
-        .ResizeWidget(_) => if button == 1u8 { BarPress.DrawWindow } else { BarPress.None },
-        .StatusText => bar_status_press(button, mods),
-        .ShutDown => bar_shutdown_press(button),
-        // The systray host owns its own items; the WM has no tray model here.
-        .SystrayItem(_) => BarPress.None,
-        .SystrayMenuItem(_) => BarPress.None,
-        .Root => BarPress.None,
+        .StartMenu => .StartMenu,
+        .Tag(_) => .Tag,
+        .LayoutSymbol => .LayoutSymbol,
+        .ShutDown => .ShutDown,
+        .WinTitle(_) => .WinTitle,
+        .CloseButton(_) => .CloseButton,
+        .ResizeWidget(_) => .ResizeWidget,
+        .StatusText => .StatusText,
+        .SystrayItem(_) => .SystrayItem,
+        .SystrayMenuItem(_) => .SystrayMenuItem,
+        .Root => .Root,
     }
 }
 
-/// Button grabs the runtime asks the backend for. Bar bindings arrive without
-/// grabs (the bar window selects button events itself); client and root chords
-/// need a passive grab to reach the WM at all.
+fn bar_position_window(pos: BarPosition) -> Option<u32> {
+    match pos {
+        .WinTitle(w) | .CloseButton(w) | .ResizeWidget(w) => Option<u32>.Some(w),
+        _ => Option<u32>.None,
+    }
+}
+
+fn bar_position_tag(pos: BarPosition) -> Option<u32> {
+    match pos {
+        .Tag(idx) => Option<u32>.Some(idx.to_u32() + 1u32),
+        _ => Option<u32>.None,
+    }
+}
+
+/// Convert a configured action into the bar-press vocabulary. Rust
+/// `ButtonAction` variants that depend on the clicked cell (`WinTitle(w)`,
+/// `Tag(idx)`, `CloseButton(w)`) resolve their payload here; internal action
+/// names encode those variants and plain `KeyAction`s pass through.
+pub fn bar_press_from_action(action: KeyAction, pos: BarPosition) -> BarPress {
+    match action.clone() {
+        .Named(call) => {
+            let name = call.name.clone()
+            let args = call.args.clone()
+            match name {
+                "spawn" => {
+                    if pos == .StartMenu && args.len() == 1u64 && args[0] == "instantstartmenu" {
+                        // instantstartmenu may not be installed: keep the
+                        // script fallback chain (Rust spawns the binary).
+                        BarPress.Shell(startmenu_script())
+                    } else {
+                        BarPress.Spawn(args)
+                    }
+                }
+                "window_title_mouse_handler" => match bar_position_window(pos) {
+                    .Some(w) => BarPress.TitleDrag(w),
+                    .None => BarPress.None,
+                },
+                "close_clicked_title_window" => match bar_position_window(pos) {
+                    .Some(w) => BarPress.CloseWindow(w),
+                    .None => BarPress.None,
+                },
+                "drag_tag_begin" => match bar_position_tag(pos) {
+                    .Some(tag) => BarPress.DragTag(tag.to_u64() - 1u64),
+                    .None => BarPress.None,
+                },
+                "toggle_clicked_view_tag" => match bar_position_tag(pos) {
+                    .Some(tag) => BarPress.Key(.ToggleViewTag(tag)),
+                    .None => BarPress.None,
+                },
+                "set_selected_client_clicked_tag" => match bar_position_tag(pos) {
+                    .Some(tag) => BarPress.Key(.SetClientTag(tag)),
+                    .None => BarPress.None,
+                },
+                "toggle_selected_client_clicked_tag" => match bar_position_tag(pos) {
+                    .Some(tag) => BarPress.Key(.ToggleClientTag(tag)),
+                    .None => BarPress.None,
+                },
+                "close_selected_client" => match bar_position_window(pos) {
+                    .Some(w) => BarPress.CloseWindow(w),
+                    .None => BarPress.Key(named_action("kill")),
+                },
+                "toggle_lock_selected_client" => match bar_position_window(pos) {
+                    .Some(w) => BarPress.ToggleLockWindow(w),
+                    .None => BarPress.Key(named_action("toggle_locked")),
+                },
+                "draw_window_on_release" => BarPress.DrawWindow,
+                "reorder_selected" => {
+                    if args.is_empty() { return BarPress.None }
+                    let first: str = args[0].clone()
+                    let dir = match first {
+                        "previous" | "prev" | "up" => StackDirection.Previous,
+                        "next" | "down" => StackDirection.Next,
+                        _ => return BarPress.None,
+                    };
+                    match bar_position_window(pos) {
+                        .Some(w) => BarPress.ReorderWindow { win: w, dir },
+                        .None => BarPress.None,
+                    }
+                }
+                "scale_selected" => {
+                    if args.is_empty() { return BarPress.None }
+                    let first: str = args[0].clone()
+                    let percent: Option<u64> = try { .Some(std.num.parse_u64(first)?) } catch { _ => Option<u64>.None }
+                    match percent {
+                        .Some(p) => match bar_position_window(pos) {
+                            .Some(w) => BarPress.ScaleWindow { win: w, percent: p.to_u32() },
+                            .None => BarPress.None,
+                        },
+                        .None => BarPress.None,
+                    }
+                }
+                "bottom_bar_drag" => bar_spawn(["ins", "launch"]),
+                _ => BarPress.Key(KeyAction.Named(call)),
+            }
+        }
+        other => BarPress.Key(other),
+    }
+}
+
+/// Resolve one bar cell press against the effective config table.
+pub fn bar_press_for_bindings(
+    bindings: Vec<ButtonBinding>, pos: BarPosition, button: u8, mods: u16,
+) -> BarPress {
+    let slot = bar_position_slot(pos)
+    let cleaned = mod_clean(mods, 0u16)
+    for b in bindings.view_of() {
+        match b.target {
+            .Bar(target_slot) => if target_slot == slot
+                && b.button == button
+                && mod_clean(b.mods, 0u16) == cleaned {
+                return bar_press_from_action(b.action.clone(), pos)
+            },
+            _ => {}
+        }
+    }
+    // Tag left presses with extra non-Super modifiers stay drags even when no
+    // exact table row exists (Ctrl+left carries the bulk-transfer release
+    // modifier). The Rust table has explicit Alt/Shift rows and shares the
+    // plain press handler for the rest.
+    let tag_pos = match pos {
+        .Tag(_) => true,
+        _ => false,
+    };
+    if tag_pos && button == 1u8 && cleaned & MOD_SUPER == 0u16 {
+        for b in bindings.view_of() {
+            match b.target {
+                .Bar(.Tag) => if b.button == 1u8 && mod_clean(b.mods, 0u16) == 0u16 {
+                    return bar_press_from_action(b.action.clone(), pos)
+                },
+                _ => {}
+            }
+        }
+    }
+    BarPress.None
+}
+
+pub fn bar_press_for_config(cfg: EffectiveConfig, pos: BarPosition, button: u8, mods: u16) -> BarPress {
+    bar_press_for_bindings(cfg.buttons, pos, button, mods)
+}
+
+/// Map a bar position plus button/modifiers to the compiled default action
+/// (kept as a convenience wrapper for callers/tests without a config).
+pub fn bar_press_for(pos: BarPosition, button: u8, mods: u16) -> BarPress {
+    bar_press_for_bindings(default_buttons(), pos, button, mods)
+}
+
+/// Mouse chords that need a passive grab: the effective config's ClientWin
+/// and Root bindings, deduplicated by target/mods/button. Bar and BottomBar
+/// bindings are delivered by their windows/compositor and are not grabbed.
+pub fn mouse_binds_for_config(cfg: EffectiveConfig) -> Vec<MouseBind> {
+    let out: Vec<MouseBind> = []
+    for b in cfg.buttons.view_of() {
+        let target = match b.target {
+            .ClientWin => ButtonBindTarget.ClientWin,
+            .Root => ButtonBindTarget.Root,
+            .BottomBar => ButtonBindTarget.BottomBar,
+            .Bar(_) => ButtonBindTarget.Bar,
+        };
+        if target != ButtonBindTarget.ClientWin && target != ButtonBindTarget.Root { continue }
+        let mods = mod_clean(b.mods, 0u16)
+        let dup = false
+        for m in out.view_of() {
+            if m.target == target && m.mods == mods && m.button == b.button {
+                dup = true
+            }
+        }
+        if !dup {
+            out.push(MouseBind { target, mods, button: b.button })
+        }
+    }
+    out
+}
+
+/// Compiled default grabs (config-derived from EffectiveConfig defaults).
 pub fn compiled_mouse_binds() -> Vec<MouseBind> {
-    [
-        MouseBind { target: .ClientWin, mods: MOD_SUPER, button: 1u8 },
-        MouseBind { target: .ClientWin, mods: MOD_SUPER, button: 2u8 },
-        MouseBind { target: .ClientWin, mods: MOD_SUPER, button: 3u8 },
-        MouseBind { target: .ClientWin, mods: MOD_SUPER | MOD_SHIFT, button: 1u8 },
-        MouseBind { target: .ClientWin, mods: MOD_SUPER | MOD_ALT, button: 3u8 },
-        MouseBind { target: .Root, mods: MOD_SUPER, button: 1u8 },
-        MouseBind { target: .Root, mods: MOD_SUPER, button: 3u8 },
-    ]
+    mouse_binds_for_config(EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
 }
 
 // ---------------------------------------------------------------------------
@@ -2683,6 +2733,25 @@ pub fn apply_bar_press(
     }
 }
 
+/// Execute a press on the visible bottom gesture strip through the
+/// `BottomBar` binding target. The default `bottom_bar_drag` binding has no
+/// gesture state machine yet (M8), so its short-click action is dispatched
+/// directly; custom BottomBar bindings execute their configured action.
+pub fn apply_bottom_bar_press(
+    mut rt: Runtime, button: u8, x: i32, y: i32, mods: u16,
+) -> Vec<Effect> needs { Backend } {
+    let _ = (x, y)
+    match chord_action(rt.state.config.clone(), ButtonBindTarget.BottomBar, mods, button) {
+        .Some(a) => match a.clone() {
+            .Named(call) if call.name == BTN_BOTTOM_BAR_DRAG => {
+                execute_action(mut rt.state, named_action_args("spawn", ["ins", "launch"]))
+            }
+            _ => execute_action(mut rt.state, a),
+        },
+        .None => [],
+    }
+}
+
 /// Execute a press already resolved to a bar control (shared by real bar
 /// events and grabbed root events that land over a bar).
 pub fn apply_bar_position(
@@ -2723,7 +2792,7 @@ pub fn apply_bar_position(
             .None => {}
         }
     }
-    let bar_press = bar_press_for(pos, button, mods)
+    let bar_press = bar_press_for_config(rt.state.config.clone(), pos, button, mods)
     if rt.state.mode == .Overview {
         // Title, tag-drag and other pointer gestures are suspended while the
         // overview card field owns the pointer.

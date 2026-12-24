@@ -1751,7 +1751,7 @@ test "x11 grab state capacity warns once" {
     assert g.warned
     // Buttons have their own cap and warning flag.
     let b = GrabState.empty()
-    for i in 0u64..70u64 {
+    for i in 0u64..GRAB_BUTTON_CAP + 6u64 {
         b = GrabState.add_button(b, i)
     }
     assert b.button_count == GRAB_BUTTON_CAP
@@ -4433,5 +4433,154 @@ test "x11 backend keyboard layout effect spawns setxkbmap with plan argv" {
         let joined = std.text.join(layout_plan_argv(plan), "|")
         let want = "${joined}|"
         assert got.trim() == want
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Config-derived mouse grabs (H6)
+// ---------------------------------------------------------------------------
+
+test "x11 passive button grab plan dedupes root combos and lock variants" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    let binds = mouse_binds_for_config(cfg.clone())
+    assert binds.len() == 13u64
+    let combos = root_button_grab_combos(binds)
+    // Modified chords only: 6 unique (Super/Alt/Shift/Control variants) after
+    // overlapping ClientWin/Root rows collapse and plain presses are skipped
+    // (they use the root window's normal ButtonPress selection).
+    assert combos.len() == 6u64
+    let saw_ms_lmb = false
+    let saw_client_super_middle = false
+    let saw_aspect = false
+    let i: u64 = 0
+    while i < combos.len() {
+        if combos[i].0 == MOD_SUPER | MOD_SHIFT && combos[i].1 == 1u8 { saw_ms_lmb = true }
+        if combos[i].0 == MOD_SUPER && combos[i].1 == 2u8 { saw_client_super_middle = true }
+        if combos[i].0 == MOD_SUPER | MOD_SHIFT && combos[i].1 == 3u8 { saw_aspect = true }
+        assert combos[i].0 != 0u16
+        let j: u64 = i + 1u64
+        while j < combos.len() {
+            assert !(combos[i].0 == combos[j].0 && combos[i].1 == combos[j].1)
+            j += 1u64
+        }
+        i += 1u64
+    }
+    assert saw_ms_lmb && saw_client_super_middle && saw_aspect
+    // Bar/BottomBar and plain Root bindings are never turned into passive
+    // root grabs.
+    let only_bar: Vec<MouseBind> = [
+        MouseBind { target: .Bar, mods: MOD_SUPER, button: 1u8 },
+        MouseBind { target: .BottomBar, mods: 0u16, button: 1u8 },
+        MouseBind { target: .Root, mods: 0u16, button: 1u8 },
+    ]
+    assert root_button_grab_combos(only_bar).is_empty()
+    // Lock variants collapse when NumLock is absent and expand otherwise.
+    assert grab_lock_masks(0u16) == [0u16, MOD_CAPS]
+    assert grab_lock_masks(MOD2).len() == 4u64
+}
+
+test "x11 config-derived grabs dispatch super shift toggle and custom root chord" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = x11_fixture_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            rt.state.config.window.ffm = .Off
+            let win = x11_fixture_window(60i32, 60i32, 140i32, 100i32)
+            if win == 0u32 { Runtime.close(move rt); return }
+            defer { let _ = XcbHost.kill(win.to_u64()) }
+            let c = Client.new(win)
+            c.tags = tag_raw(tag_single(1))
+            c.mode.placement = .Floating
+            c.geo = Rect { x: 60i32, y: 60i32, w: 140i32, h: 100i32 }
+            c.border_width = 3i32
+            c.old_border_width = 3i32
+            let _ = Model.add_client(mut rt.state.model, 1u64, move c)
+            rt.state.model.monitors[0].selected = Option<u32>.Some(win)
+            rt.state.config.buttons = merge_button_bindings(rt.state.config.buttons.clone(), [
+                ButtonBinding {
+                    target: .Root, mods: MOD_CONTROL | MOD_SHIFT, button: 3u8,
+                    action: named_action("toggle_floating"), origin: .User,
+                },
+            ])
+            apply_effects([
+                .MapWin(win),
+                .Configure { win, rect: Rect { x: 60i32, y: 60i32, w: 140i32, h: 100i32 } },
+                .SetBorder { win, width: 3i32 },
+                .RaiseWin(win),
+            ])
+            Backend.grab_bindings([], mouse_binds_for_config(rt.state.config.clone()))
+            Backend.flush()
+            x11_fixture_pump(mut rt, scr.root, 2u64)
+
+            // Custom Root Ctrl+Shift+RMB toggles the selected floating window.
+            let rx = scr.width - 80i32
+            let ry = scr.height - 80i32
+            x11_fixture_run_xdotool([
+                "keydown", "Control_L", "keydown", "Shift_L",
+                "mousemove", "${rx}", "${ry}",
+                "mousedown", "3", "sleep", "0.1", "mouseup", "3",
+                "keyup", "Shift_L", "keyup", "Control_L",
+            ])
+            let toggled = false
+            let rounds: u64 = 0
+            while rounds < 250u64 && !toggled {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                x11_fixture_pump(mut rt, scr.root, 1u64)
+                if x11_fixture_client(rt.state.model, win).mode.placement == .Tiling { toggled = true }
+                rounds += 1u64
+            }
+            assert toggled
+            assert x11_fixture_client(rt.state.model, win).mode.placement == .Tiling
+            Backend.flush()
+            let slot = x11_fixture_geometry(win)
+            let cx = slot.x + slot.w / 2i32
+            let cy = slot.y + slot.h / 2i32
+            assert client_at_root(rt.state, Point { x: cx, y: cy }) == Option<u32>.Some(win)
+            // Let the detached xdotool finish releasing Ctrl/Shift and button 3
+            // before starting the second gesture.
+            let settle: u64 = 0
+            while settle < 20u64 {
+                std.sys.Clock.sleep(std.time.millis(20i64))
+                x11_fixture_pump(mut rt, scr.root, 1u64)
+                settle += 1u64
+            }
+
+            // Default Super+Shift+LMB on the managed client (a real passive
+            // ClientWin grab) toggles it back to floating, not a move drag.
+            x11_fixture_run_xdotool([
+                "keydown", "Super_L", "keydown", "Shift_L",
+                "mousemove", "${cx}", "${cy}",
+                "mousedown", "1", "sleep", "0.1", "mouseup", "1",
+                "keyup", "Shift_L", "keyup", "Super_L",
+            ])
+            let back = false
+            let rounds2: u64 = 0
+            while rounds2 < 250u64 && !back {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                x11_fixture_pump(mut rt, scr.root, 1u64)
+                if x11_fixture_client(rt.state.model, win).mode.placement == .Floating { back = true }
+                rounds2 += 1u64
+            }
+            assert back
+            // Wait for the detached xdotool to release Super+Shift and button
+            // 1 before returning: leaving held modifiers would poison later
+            // tests sharing this X display.
+            let settle2: u64 = 0
+            while settle2 < 20u64 {
+                std.sys.Clock.sleep(std.time.millis(20i64))
+                x11_fixture_pump(mut rt, scr.root, 1u64)
+                settle2 += 1u64
+            }
+            assert rt.tiled_move.is_none()
+            assert rt.float_drag.is_none()
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
     }
 }

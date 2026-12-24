@@ -136,6 +136,7 @@ pub fn apply_config_entries(base_in: EffectiveConfig, entries: Vec<toml.Entry>) 
     apply_exec_and_status(entries, mut cfg)
     apply_hooks(entries, mut cfg, mut errors)
     apply_tablet_buttons(entries, mut cfg, mut errors)
+    apply_buttons(entries, mut cfg, mut errors)
     apply_keybinds_and_modes(entries, mut cfg, mut errors)
     ConfigLoad { config: cfg, errors }
 }
@@ -638,6 +639,53 @@ fn apply_tablet_buttons(entries: Vec<toml.Entry>, mut cfg: EffectiveConfig, mut 
     }
 }
 
+fn collect_button_leaves(entries: Vec<toml.Entry>, path: Vec<str>, mut out: Vec<(str, toml.Value)>) {
+    for e in entries.view_of() {
+        let p2 = path.clone()
+        p2.push(e.key.clone())
+        match e.value.clone() {
+            .Table { entries: sub } => collect_button_leaves(sub, p2, mut out),
+            other => out.push((std.text.join(p2, "."), other)),
+        }
+    }
+}
+
+fn decode_button_table(tbl: Vec<toml.Entry>, mut errors: Vec<str>) -> Vec<ButtonBinding> {
+    let leaves: Vec<(str, toml.Value)> = []
+    collect_button_leaves(tbl, [], mut leaves)
+    let out: Vec<ButtonBinding> = []
+    for (path, v) in leaves.view_of() {
+        let action: Option<KeyAction> = match v.clone() {
+            .Str { v } => parse_action_spec(v.clone()),
+            _ => Option<KeyAction>.None,
+        };
+        match parse_button_runtime_key(path.clone()) {
+            .Some((target, mods, button)) => match action {
+                .Some(a) => out.push(ButtonBinding { target, mods, button, action: a, origin: .User }),
+                .None => errors.push("buttons.${path}: invalid action"),
+            },
+            .None => errors.push("buttons.${path}: invalid button binding key"),
+        }
+    }
+    out
+}
+
+fn apply_buttons(entries: Vec<toml.Entry>, mut cfg: EffectiveConfig, mut errors: Vec<str>) {
+    match get_array(entries.clone(), "buttons") {
+        .Some(items) => {
+            let parsed = decode_button_array(items, mut errors)
+            cfg.buttons = merge_button_bindings(cfg.buttons.clone(), parsed)
+        }
+        .None => match get_table(entries, "buttons") {
+            .Some(tbl) => {
+                let parsed = decode_button_table(tbl, mut errors)
+                cfg.buttons = merge_button_bindings(cfg.buttons.clone(), parsed)
+            }
+            .None => {}
+        },
+    }
+}
+
 fn apply_keybinds_and_modes(entries: Vec<toml.Entry>, mut cfg: EffectiveConfig, mut errors: Vec<str>) {
     if cfg.disable_default_desktop_keybinds { cfg.desktop_keybinds = [] }
     match get_array(entries.clone(), "keybinds") {
@@ -1136,6 +1184,83 @@ pub fn decode_keybind_array(items: Vec<toml.Value>, mut errors: Vec<str>) -> Vec
                 }
             }
             .None => errors.push("keybinds[${idx}]: must be a table"),
+        }
+        idx += 1
+    }
+    out
+}
+
+pub fn decode_button_array(items: Vec<toml.Value>, mut errors: Vec<str>) -> Vec<ButtonBinding> {
+    let out: Vec<ButtonBinding> = []
+    let idx: u64 = 0
+    for it in items.view_of() {
+        match value_table(it.clone()) {
+            .Some(fields) => {
+                reject_unknown_keys(fields.clone(), "buttons[${idx}]", ["target", "modifiers", "button", "action"], mut errors)
+                let target: Option<ButtonBindingTarget> = match get_str(fields.clone(), "target") {
+                    .Some(t) => match parse_button_target(t.clone()) {
+                        .Some(parsed) => Option<ButtonBindingTarget>.Some(parsed),
+                        .None => {
+                            errors.push("buttons[${idx}]: unknown target '${t}'")
+                            Option<ButtonBindingTarget>.None
+                        }
+                    },
+                    .None => {
+                        errors.push("buttons[${idx}]: missing target")
+                        Option<ButtonBindingTarget>.None
+                    }
+                }
+                let mods_names = match get_array(fields.clone(), "modifiers") {
+                    .Some(ms) => str_list(ms),
+                    .None => [],
+                }
+                let mods: u16 = 0
+                let bad_mod = false
+                for nm in mods_names.view_of() {
+                    match mod_parse(nm.clone()) {
+                        .Some(mb) => mods = mods | mb,
+                        .None => {
+                            bad_mod = true
+                            errors.push("buttons[${idx}]: unknown modifier '${nm}'")
+                        }
+                    }
+                }
+                let button: Option<u8> = match get_int(fields.clone(), "button") {
+                    .Some(v) => if v >= 1 && v <= 5 {
+                        Option<u8>.Some(v.to_u8())
+                    } else {
+                        errors.push("buttons[${idx}]: button must be 1..5 or left/middle/right/scroll_up/scroll_down")
+                        Option<u8>.None
+                    },
+                    .None => match get_str(fields.clone(), "button") {
+                        .Some(s) => match parse_mouse_button(s.clone()) {
+                            .Some(b) => Option<u8>.Some(b),
+                            .None => {
+                                errors.push("buttons[${idx}]: invalid button '${s}'")
+                                Option<u8>.None
+                            }
+                        },
+                        .None => {
+                            errors.push("buttons[${idx}]: missing button")
+                            Option<u8>.None
+                        }
+                    },
+                }
+                let action: Option<KeyAction> = match table_get(fields, "action") {
+                    .Some(av) => decode_action(av),
+                    .None => Option<KeyAction>.None,
+                }
+                match (target, button, action) {
+                    (.Some(t), .Some(b), .Some(a)) => {
+                        if !bad_mod {
+                            out.push(ButtonBinding { target: t, mods, button: b, action: a, origin: .User })
+                        }
+                    }
+                    (_, _, .None) => errors.push("buttons[${idx}]: missing or invalid action"),
+                    _ => {}
+                }
+            }
+            .None => errors.push("buttons[${idx}] must be a table"),
         }
         idx += 1
     }
