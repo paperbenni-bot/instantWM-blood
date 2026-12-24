@@ -623,7 +623,7 @@ fn x11_test_messages(handle: u64, win: u64, type_atom: u64) -> (u64, i64) needs 
 }
 
 test "x11 backend native host roundtrip" {
-    provide { XcbHost } {
+    provide { XcbHost, std.sys.Host } {
         let h = XcbHost.open(b"")
         if h == 0u64 { return } // no DISPLAY: nothing to test
         defer { XcbHost.close(h) }
@@ -1467,7 +1467,7 @@ extern service X11RandrHook {
 }
 
 test "x11 numlock mask matches the host table" {
-    provide { XcbHost } {
+    provide { XcbHost, std.sys.Host } {
         let h = XcbHost.open(b"")
         if h == 0u64 { return } // no DISPLAY: nothing to test
         defer { XcbHost.close(h) }
@@ -1489,7 +1489,7 @@ test "x11 numlock mask matches the host table" {
 }
 
 test "x11 wm delete is sent only when advertised" {
-    provide { XcbHost } {
+    provide { XcbHost, std.sys.Host } {
         let h = XcbHost.open(b"")
         if h == 0u64 { return } // no DISPLAY: nothing to test
         defer { XcbHost.close(h) }
@@ -2522,7 +2522,7 @@ test "x11 backend theme change clears applied border colour bits" {
 }
 
 test "x11 backend create_overlay and theme colors roundtrip" {
-    provide { XcbHost } {
+    provide { XcbHost, std.sys.Host } {
         let h = XcbHost.open(b"")
         if h == 0u64 { return } // no DISPLAY: nothing to test
         defer { XcbHost.close(h) }
@@ -3758,7 +3758,7 @@ test "x11 session environment helpers update and clear the process env" {
 }
 
 test "x11 WM_TAKE_FOCUS is sent only to clients advertising it" {
-    provide { XcbHost } {
+    provide { XcbHost, std.sys.Host } {
         let h = XcbHost.open(b"")
         if h == 0u64 { return }
         defer { XcbHost.close(h) }
@@ -4335,5 +4335,58 @@ test "x11 root setup receives XI2 motion over clients that select XI2 themselves
             rounds += 1u64
         }
         assert saw
+    }
+}
+
+/// Native end-to-end check of the X11 keyboard-layout policy: an action's
+/// SetKeyboardLayout effect is dispatched by the runtime to X11Backend, which
+/// spawns `setxkbmap` with the resolved plan argv. A fake setxkbmap earlier
+/// on PATH records the exact argv so no X server keymap is touched.
+test "x11 backend keyboard layout effect spawns setxkbmap with plan argv" {
+    provide { XcbHost, std.sys.Host } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let tmp = try { std.test.TempDir.with_prefix("x11kbd")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = try { std.test.TempDir.join(tmp, "setxkbmap")? } catch { _ => return }
+        let log = try { std.test.TempDir.join(tmp, "argv.log")? } catch { _ => return }
+        let body = "#!/bin/sh\n{ printf 'setxkbmap'; for a in \"$@\"; do printf '|%s' \"$$a\"; done; printf '|\\n'; } > '${log}'\nexit 0\n"
+        try { std.sys.write_text(script.clone(), body)? } catch { _ => return }
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, script.clone())
+        let _ = try { std.sys.Process.run_status(chmod)? } catch { _ => return }
+        let path_saved = std.sys.Env.var("PATH")
+        defer {
+            match path_saved {
+                .Some(value) => { let _ = XcbHost.env_set("PATH", value) },
+                .None => { let _ = XcbHost.env_unset("PATH") },
+            }
+        }
+        let old_path = match path_saved { .Some(value) => value, .None => "" }
+        assert XcbHost.env_set("PATH", "${std.test.TempDir.path(tmp)}:${old_path}") == 1i32
+
+        let plan = KeyboardLayoutPlan {
+            layout: "de",
+            variant: Option<str>.Some("nodeadkeys"),
+            options: Option<str>.Some("grp:alt_shift_toggle,caps:swapescape"),
+            model: Option<str>.Some("pc105"),
+        }
+        provide { X11Backend(h) } {
+            apply_effects([.SetKeyboardLayout { plan: plan.clone() }])
+        }
+        let got = ""
+        let rounds: u64 = 0
+        while rounds < 400u64 {
+            let text = try { std.sys.Fs.read_text(log.clone())? } catch { _ => "" }
+            if !text.is_empty() { got = text; break }
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            rounds += 1
+        }
+        assert !got.is_empty()
+        let joined = std.text.join(layout_plan_argv(plan), "|")
+        let want = "${joined}|"
+        assert got.trim() == want
     }
 }

@@ -118,6 +118,51 @@ void xkb_init_default(WmwlHost *h) {
     if (km != NULL) keymap_set(h, km);
 }
 
+/* Apply a configured XKB layout to the host seat keymap (Rust
+ * WaylandState::set_keyboard_layout). Rebuilds the keymap from the rule
+ * names, installs it for WM keysym translation and re-sends wl_keyboard.keymap
+ * to every existing keyboard client (and the input-method grab). An invalid
+ * layout fails before touching the active keymap. */
+int32_t wmwl_set_keyboard_layout(uint64_t handle,
+                                 const uint8_t *rules, size_t rules_len,
+                                 const uint8_t *layout, size_t layout_len,
+                                 const uint8_t *variant, size_t variant_len,
+                                 const uint8_t *options, size_t options_len,
+                                 const uint8_t *model, size_t model_len) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->xkb_ctx == NULL) return 0;
+    char rules_buf[64], layout_buf[64], variant_buf[64], model_buf[64];
+    char options_buf[512];
+    const char *r = cstr_arg(rules, rules_len, rules_buf, sizeof rules_buf);
+    const char *l = cstr_arg(layout, layout_len, layout_buf, sizeof layout_buf);
+    const char *v = cstr_arg(variant, variant_len, variant_buf, sizeof variant_buf);
+    const char *o = cstr_arg(options, options_len, options_buf, sizeof options_buf);
+    const char *m = cstr_arg(model, model_len, model_buf, sizeof model_buf);
+    if (l == NULL || l[0] == 0) return 0;
+    struct xkb_rule_names names;
+    memset(&names, 0, sizeof names);
+    names.rules = (r != NULL && r[0] != 0) ? r : "evdev";
+    names.model = (m != NULL) ? m : "";
+    names.layout = l;
+    names.variant = (v != NULL) ? v : "";
+    names.options = (o != NULL && o[0] != 0) ? o : NULL;
+    struct xkb_keymap *km = xkb_keymap_new_from_names(
+        h->xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (km == NULL) return 0;
+    keymap_set(h, km);
+    if (h->keymap_str == NULL || h->keymap_size == 0) return 0;
+    WmwlKbd *k;
+    wl_list_for_each(k, &h->keyboard_resources, link) send_keymap_to(h, k->resource);
+    im_keyboard_grab_keymap(h);
+    h->mods_depressed = 0;
+    h->mods_latched = 0;
+    h->mods_locked = 0;
+    h->mods_group = 0;
+    modifiers_send(h);
+    h->xkb_layout_configured = 1;
+    return 1;
+}
+
 /* Level-0 keysym for a keycode in the active layout, ignoring Shift/Caps.
  * The WM matches bindings against the unshifted base symbol plus an X11
  * modifier mask (Rust Keysym::raw_syms().first()): Shift+2 must arrive as
@@ -784,6 +829,7 @@ void xkb_teardown(WmwlHost *h) {
     h->xkb_ctx = NULL;
     h->keymap_str = NULL;
     h->keymap_size = 0;
+    h->xkb_layout_configured = 0;
 }
 int32_t wmwl_pointer_location(uint64_t handle, WmwlPoint *out) {
     WmwlHost *h = host_of(handle);
@@ -826,4 +872,284 @@ uint32_t wmwl_test_seat_caps(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 0;
     return h->host_seat_caps;
+}
+
+/* --- keyboard layout native test hooks ---------------------------------- */
+
+int32_t wmwl_test_keyboard_raw_keysym(uint64_t handle, uint32_t evdev) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    return (int32_t)xkb_raw_keysym(h, (xkb_keycode_t)(evdev + 8u));
+}
+
+typedef struct KbTestClient {
+    WmwlHost *host;
+    uint64_t handle;
+    struct wl_display *display;
+    struct wl_registry *registry;
+    struct wl_compositor *compositor;
+    struct wl_shm *shm;
+    struct wl_seat *seat;
+    struct wl_keyboard *keyboard;
+    struct xdg_wm_base *xdg;
+    struct wl_surface *surface;
+    struct xdg_surface *xdg_surface;
+    struct xdg_toplevel *toplevel;
+    uint32_t win;
+    int enter_count;
+    int keymap_count;
+    char *keymap;
+} KbTestClient;
+
+static int kbt_pump(KbTestClient *c, int rounds) {
+    WmwlHost *h = c->host;
+    for (int i = 0; i < rounds; i++) {
+        wl_display_flush(c->display);
+        wl_event_loop_dispatch(h->loop, 0);
+        wl_display_flush_clients(h->display);
+        if (wl_display_dispatch_pending(c->display) < 0) return 0;
+        if (wl_display_prepare_read(c->display) == 0) {
+            struct pollfd p = { wl_display_get_fd(c->display), POLLIN, 0 };
+            if (poll(&p, 1, 0) > 0) {
+                wl_display_read_events(c->display);
+                if (wl_display_dispatch_pending(c->display) < 0) return 0;
+            } else {
+                wl_display_cancel_read(c->display);
+            }
+        }
+    }
+    return 1;
+}
+
+static void kbt_registry_global(void *data, struct wl_registry *reg, uint32_t name,
+                                const char *iface, uint32_t version) {
+    KbTestClient *c = data;
+    if (strcmp(iface, wl_compositor_interface.name) == 0) {
+        c->compositor = wl_registry_bind(reg, name, &wl_compositor_interface,
+                                         version < 4u ? version : 4u);
+    } else if (strcmp(iface, wl_shm_interface.name) == 0) {
+        c->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1u);
+    } else if (strcmp(iface, wl_seat_interface.name) == 0) {
+        uint32_t v = version < 7u ? version : 7u;
+        c->seat = wl_registry_bind(reg, name, &wl_seat_interface, v);
+    } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
+        c->xdg = wl_registry_bind(reg, name, &xdg_wm_base_interface,
+                                  version < 2u ? version : 2u);
+    }
+}
+
+static void kbt_registry_remove(void *data, struct wl_registry *reg, uint32_t name) {
+    (void)data; (void)reg; (void)name;
+}
+
+static const struct wl_registry_listener kbt_registry_listener = {
+    .global = kbt_registry_global,
+    .global_remove = kbt_registry_remove,
+};
+
+static void kbt_xs_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
+    (void)data;
+    xdg_surface_ack_configure(xs, serial);
+}
+
+static const struct xdg_surface_listener kbt_xs_listener = { .configure = kbt_xs_configure };
+
+static void kbt_tl_configure(void *data, struct xdg_toplevel *tl, int32_t w, int32_t h,
+                             struct wl_array *states) {
+    (void)data; (void)tl; (void)w; (void)h; (void)states;
+}
+static void kbt_tl_close(void *data, struct xdg_toplevel *tl) { (void)data; (void)tl; }
+static void kbt_tl_bounds(void *data, struct xdg_toplevel *tl, int32_t w, int32_t h) {
+    (void)data; (void)tl; (void)w; (void)h;
+}
+static void kbt_tl_caps(void *data, struct xdg_toplevel *tl, struct wl_array *caps) {
+    (void)data; (void)tl; (void)caps;
+}
+
+static const struct xdg_toplevel_listener kbt_tl_listener = {
+    .configure = kbt_tl_configure,
+    .close = kbt_tl_close,
+    .configure_bounds = kbt_tl_bounds,
+    .wm_capabilities = kbt_tl_caps,
+};
+
+static void kbt_kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format,
+                          int32_t fd, uint32_t size) {
+    (void)kb;
+    KbTestClient *c = data;
+    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size == 0u) {
+        close(fd);
+        return;
+    }
+    char *buf = malloc((size_t)size + 1u);
+    if (buf == NULL) { close(fd); return; }
+    size_t got = 0;
+    while (got < (size_t)size) {
+        ssize_t n = read(fd, buf + got, (size_t)size - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    buf[got] = 0;
+    free(c->keymap);
+    c->keymap = buf;
+    c->keymap_count++;
+}
+
+static void kbt_kb_enter(void *data, struct wl_keyboard *kb, uint32_t serial,
+                         struct wl_surface *surface, struct wl_array *keys) {
+    (void)kb; (void)serial; (void)surface; (void)keys;
+    ((KbTestClient *)data)->enter_count++;
+}
+static void kbt_kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial,
+                         struct wl_surface *surface) {
+    (void)data; (void)kb; (void)serial; (void)surface;
+}
+static void kbt_kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time,
+                       uint32_t key, uint32_t state) {
+    (void)data; (void)kb; (void)serial; (void)time; (void)key; (void)state;
+}
+static void kbt_kb_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
+                             uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    (void)data; (void)kb; (void)serial; (void)a; (void)b; (void)c; (void)d;
+}
+static void kbt_kb_repeat(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay) {
+    (void)data; (void)kb; (void)rate; (void)delay;
+}
+
+static const struct wl_keyboard_listener kbt_kb_listener = {
+    .keymap = kbt_kb_keymap,
+    .enter = kbt_kb_enter,
+    .leave = kbt_kb_leave,
+    .key = kbt_kb_key,
+    .modifiers = kbt_kb_modifiers,
+    .repeat_info = kbt_kb_repeat,
+};
+
+static int kbt_keymap_resolves(const char *keymap, xkb_keycode_t kc, xkb_keysym_t want) {
+    if (keymap == NULL) return 0;
+    struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (ctx == NULL) return 0;
+    struct xkb_keymap *km = xkb_keymap_new_from_string(
+        ctx, keymap, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    int ok = 0;
+    if (km != NULL) {
+        struct xkb_state *st = xkb_state_new(km);
+        if (st != NULL) {
+            ok = xkb_state_key_get_one_sym(st, kc) == want;
+            xkb_state_unref(st);
+        }
+        xkb_keymap_unref(km);
+    }
+    xkb_context_unref(ctx);
+    return ok;
+}
+
+static int kbt_map(KbTestClient *c) {
+    if (c->compositor == NULL || c->xdg == NULL) return 0;
+    c->surface = wl_compositor_create_surface(c->compositor);
+    if (c->surface == NULL) return 0;
+    c->xdg_surface = xdg_wm_base_get_xdg_surface(c->xdg, c->surface);
+    xdg_surface_add_listener(c->xdg_surface, &kbt_xs_listener, c);
+    c->toplevel = xdg_surface_get_toplevel(c->xdg_surface);
+    xdg_toplevel_add_listener(c->toplevel, &kbt_tl_listener, c);
+    wl_surface_commit(c->surface);
+    kbt_pump(c, 6);
+    WmwlEvent ev;
+    for (int i = 0; i < 4096; i++) {
+        if (!pop_event(c->host, &ev)) break;
+        if (ev.kind == WM_EVENT_MAP_REQUEST) { c->win = ev.win; break; }
+    }
+    if (c->win == 0u) return 0;
+    if (!wmwl_configure(c->handle, c->win, 0, 0, 200, 200)) return 0;
+    if (!wmwl_map(c->handle, c->win)) return 0;
+    kbt_pump(c, 6);
+    if (!wmwl_focus(c->handle, c->win)) return 0;
+    kbt_pump(c, 6);
+    if (c->seat == NULL) return 0;
+    c->keyboard = wl_seat_get_keyboard(c->seat);
+    if (c->keyboard == NULL) return 0;
+    wl_keyboard_add_listener(c->keyboard, &kbt_kb_listener, c);
+    kbt_pump(c, 6);
+    return kbt_pump(c, 2);
+}
+
+static void kbt_close(KbTestClient *c) {
+    if (c->toplevel != NULL) { xdg_toplevel_destroy(c->toplevel); c->toplevel = NULL; }
+    if (c->xdg_surface != NULL) { xdg_surface_destroy(c->xdg_surface); c->xdg_surface = NULL; }
+    if (c->surface != NULL) { wl_surface_destroy(c->surface); c->surface = NULL; }
+    if (c->keyboard != NULL) { wl_keyboard_release(c->keyboard); c->keyboard = NULL; }
+    if (c->seat != NULL) { wl_seat_release(c->seat); c->seat = NULL; }
+    if (c->xdg != NULL) { xdg_wm_base_destroy(c->xdg); c->xdg = NULL; }
+    if (c->shm != NULL) { wl_shm_destroy(c->shm); c->shm = NULL; }
+    if (c->compositor != NULL) { wl_compositor_destroy(c->compositor); c->compositor = NULL; }
+    if (c->registry != NULL) { wl_registry_destroy(c->registry); c->registry = NULL; }
+    if (c->display != NULL) {
+        wl_display_flush(c->display);
+        wl_event_loop_dispatch(c->host->loop, 0);
+        wl_display_flush_clients(c->host->display);
+        wl_display_disconnect(c->display);
+        c->display = NULL;
+        for (int i = 0; i < 4; i++) {
+            wl_event_loop_dispatch(c->host->loop, 0);
+            wl_display_flush_clients(c->host->display);
+        }
+    }
+    free(c->keymap);
+    c->keymap = NULL;
+}
+
+static int kbt_apply(uint64_t handle, const char *layout, const char *variant,
+                     const char *options, const char *model) {
+    return wmwl_set_keyboard_layout(
+        handle,
+        (const uint8_t *)"evdev", 5u,
+        (const uint8_t *)layout, layout != NULL ? strlen(layout) : 0u,
+        (const uint8_t *)(variant != NULL ? variant : ""), variant != NULL ? strlen(variant) : 0u,
+        (const uint8_t *)(options != NULL ? options : ""), options != NULL ? strlen(options) : 0u,
+        (const uint8_t *)(model != NULL ? model : ""), model != NULL ? strlen(model) : 0u);
+}
+
+int32_t wmwl_test_keyboard_layout(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    if (kbt_apply(handle, "us", "", "", "") != 1) return 0;
+    KbTestClient c;
+    memset(&c, 0, sizeof c);
+    c.host = h;
+    c.handle = handle;
+    c.display = wl_display_connect(h->socket);
+    if (c.display == NULL) return 0;
+    c.registry = wl_display_get_registry(c.display);
+    wl_registry_add_listener(c.registry, &kbt_registry_listener, &c);
+    if (!kbt_pump(&c, 6)) goto fail;
+    if (!kbt_map(&c)) goto fail;
+    if (c.keymap_count < 1 || c.keymap == NULL || c.enter_count < 1) goto fail;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_y) goto fail;
+    if (!kbt_keymap_resolves(c.keymap, 29u, XKB_KEY_y)) goto fail;
+
+    int before = c.keymap_count;
+    if (kbt_apply(handle, "de", "", "", "") != 1) goto fail;
+    if (!kbt_pump(&c, 6)) goto fail;
+    if (c.keymap_count <= before) goto fail;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_z) goto fail;
+    if (!kbt_keymap_resolves(c.keymap, 29u, XKB_KEY_z)) goto fail;
+
+    before = c.keymap_count;
+    if (kbt_apply(handle, "de", "", "caps:swapescape", "") != 1) goto fail;
+    if (!kbt_pump(&c, 6)) goto fail;
+    if (c.keymap_count <= before) goto fail;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 58u) != XKB_KEY_Escape) goto fail;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 1u) != XKB_KEY_Caps_Lock) goto fail;
+    if (!kbt_keymap_resolves(c.keymap, 66u, XKB_KEY_Escape)) goto fail;
+
+    /* Invalid layout leaves the previous keymap active and rejects. */
+    if (kbt_apply(handle, "definitely_no_such_layout_xyz", "", "", "") != 0) goto fail;
+    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_z) goto fail;
+
+    kbt_close(&c);
+    return 1;
+fail:
+    kbt_close(&c);
+    return 0;
 }

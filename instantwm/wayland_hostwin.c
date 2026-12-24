@@ -463,6 +463,13 @@ static void host_kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, 
         close(fd);
         return;
     }
+    /* A configured layout (wmwl_set_keyboard_layout) owns the keymap: parent
+     * layout updates must not clobber it while physical keycodes keep arriving
+     * through the parent seat. */
+    if (h->xkb_layout_configured) {
+        close(fd);
+        return;
+    }
     char *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (map == MAP_FAILED) return;

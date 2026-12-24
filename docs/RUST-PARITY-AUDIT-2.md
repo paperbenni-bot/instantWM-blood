@@ -181,6 +181,24 @@ evidence rows below remain the audit snapshot. Implemented:
   modeset/position/transform/scale hardware paths TODO(hw); Wayland
   `mirror_fit` contain/cover scaling still the X11-style fit ladder.
 
+**Keyboard layout wave update (branch `wt/keymap`, 2026-12-24, based on
+`69b4522`):** H13 is implemented. `core/keyboard_layout.blood` produces
+`KeyboardLayoutPlan`/`XkbKeymapPlan` (`layout_plan`, `layout_plan_at`,
+`layout_plan_argv`, `layout_keymap_plan`); actions, IPC keyboard/reload and
+config runtime keyboard changes emit `.SetKeyboardLayout` routed by
+`runtime.apply_effects` to `Backend.set_keyboard_layout`. X11 spawns
+`setxkbmap` with the plan argv; nested Wayland/DRM call
+`wmwl_set_keyboard_layout` (`wayland_input.c`) rebuilding the host keymap via
+`xkb_keymap_new_from_names`, re-sending `wl_keyboard.keymap` to clients and the
+input-method grab, updating WM keysym/shortcut translation and ignoring parent
+keymap clobbering once configured. `run_session` applies the layout at startup
+for x11/nested/drm. Verified by pure VM tests, action/IPC/config tests, native
+X11 fake-setxkbmap argv test, native Wayland focused-client keymap/WM-keysym/
+shortcut test, native DRM shared-host keymap test. Full VM: picked=1178,
+executed=809, refused=369, 0 failures; full native: picked=1178, executed=1166,
+refused=12, 0 failures; release build ok. Residual: DRM/libinput hardware paths
+TODO(hw); X11 argv keeps Blood's split `-option` shape (same semantics).
+
 ---
 
 ## 1. Executive summary
@@ -227,8 +245,11 @@ The biggest user-visible gaps found by this audit, in order:
    **fixed on `wt/monitors`** (X11 mirror/refresh/VRR/lid, Wayland/DRM apply
    with DRM hardware TODO(hw), hotplug metrics, bar lifecycle, per-monitor
    `tag_slots`; residual X11 CRTC scale parity and Wayland mirror_fit).
-9. **Keyboard layout switching does not work on Wayland/DRM** (H13); Blood
-   always spawns `setxkbmap` instead of calling the backend keymap API.
+9. **~~Keyboard layout switching does not work on Wayland/DRM~~** (H13; fixed
+   on `wt/keymap`): layout switches now route through
+   `Backend.set_keyboard_layout` — X11 spawns `setxkbmap`, Wayland/DRM rebuild
+   the host xkb keymap, re-send `wl_keyboard.keymap` and apply configured
+   layouts at startup/reload/config runtime.
 10. **Wayland touch/tablet/menu/protocol gaps remain** (H14, H15, M13).
     Touch is silent in nested and only `TouchBegin` in DRM; tablet, pointer
     gestures and input-method-v2 are missing. Systray has no embedded watcher,
@@ -308,7 +329,7 @@ but semantics differ.
 | H10 | reload | partial → **implemented (wt/config)** | `apply_reload_side_effects` (`runtime/runtime.blood:169-210`) only clears icon cache, reseeds bar policy/tag templates, re-grabs bindings and optionally reruns exec; the tick additionally reapplies monitor config (`:1636-1656`). IPC `Reload` goes through `desktop.reload_config` (`wm/desktop.blood:353-383`), which uses plain `parse_config` and silently drops `includes` (startup uses include-aware `load_config_at`, `config_load.blood:84-106`; `ipc_reload` at `ipc/ipc_server.blood:278` is dead). Missing vs Rust `src/reload.rs:25-62`: keyboard-layout re-init, status-source restart when `status_command` changes, font/colour reload, monitor UI metric resync, EWMH desktop prop update, focus refresh and input/cursor apply queues. |
 | H11 | config runtime | partial → **implemented (wt/config)** | Runtime registry has 43 keys (`config/config.blood:674-719`) and omits `colors.*`, `keyboard.*`, `input.*`, `monitors.*`. `config_get_runtime` returns `None` for them (`config/config_runtime.blood:180-187`); `config_apply_runtime` accepts `input.*`/`monitors.*` and returns `true` without storing anything (`:191-205`); `Config Unset` errors out (`ipc/ipc_server.blood:1636`) while `PersistConfig Unset` works (`:305,338,431`). `config_set_runtime` (`wm/actions.blood:553-570`) discards return/effect information and never applies host/bar/font/cursor/monitor changes; Rust maps every section to `ConfigEffect` (`src/config/runtime.rs:26-130`). Parsed but unused fields: `window.decor_hints`, `window.ffm_float`, `systray.menu_backend`, `animations.keyboard_placement_preview`, `animations.tiled_drag_preview`, `cursor.theme`, `cursor.size`, per-monitor `monitors.<name>.tag_slots`. |
 | H12 | monitors / outputs | partial → **implemented (`wt/monitors`)** | Original audit snapshot: X11 `apply_monitor_config` only planned CRTCs, Wayland/DRM inherited the no-op, mirror/refresh/scale/VRR/lid were missing, hotplug monitors used `Monitor.new` metrics, removed bars leaked and surviving bars were not reconfigured. **`wt/monitors` update:** X11 `monitor_apply_requests` now honors `mirror_of` (true clone/crop/disable via `plan_mirror_fit_oriented`), refresh-aware mode selection and `monitor_vrr_requests` (`_VARIABLE_REFRESH` property); `monitor_policy.blood` ports `LidOutputPolicy`/`is_internal_connector`/suppression and X11 `apply_monitor_config` probes UPower (`wm_lid_state`) with saved-CRTC restore. Nested `WaylandBackend.apply_monitor_config` applies resolution/refresh/scale/transform/position/enable via `wmwl_apply_output_config`, with host/`outputs()` reporting transform/scale/refresh/active state. `WaylandDrmBackend.apply_monitor_config` plans with `drm_monitor_plan` and applies enable/disable + `LidPolicyState` suppression/restore/repaint via existing host paths; DRM mode/position/transform/scale hardware is explicit TODO(hw). `reconcile_monitors` resyncs configured UI metrics, creates hotplug monitors with config metrics/scale/bar policy, emits `.KillWin` for removed monitor bars and `.Configure` for moved/sized bars, and keeps monitors when outputs are empty; `session.blood` applies monitor config at startup; `paint_bars` reconfigures changed bars; per-monitor `tag_slots` resolves at render time. Residual: X11 CRTC scale stays 1.0 (Rust parity), nested Wayland scene scaling/rotation not rendered, DRM modeset/position/transform/scale TODO(hw), Wayland `mirror_fit` contain/cover. Tests: pure/native X11/RandR/lid, runtime hotplug/bar, Wayland output-config native, DRM plan/lid. |
-| H13 | keyboard layout | divergent | Blood's `layout_argv` always builds `setxkbmap` (`core/keyboard_layout.blood:59-97`) and actions/IPC emit it as `.Spawn` (`wm/actions.blood:577-580`; `ipc/ipc_server.blood:1257-1270`). Wayland/DRM therefore never change the compositor keymap; Rust calls `ctx.apply_keyboard_layout` (`src/contexts.rs:226-240`) which routes to backend `set_keyboard_layout` (`src/backend/wayland/compositor/state.rs:867`). No keyboard-layout init at startup and none on reload. |
+| H13 | keyboard layout | divergent → **fixed on `wt/keymap`** | Blood `layout_argv` always built `setxkbmap` and actions/IPC emitted `.Spawn`; Wayland/DRM never changed keymap. **Update (`wt/keymap`):** `layout_plan`/`layout_plan_at`/`layout_keymap_plan` + `.SetKeyboardLayout` effect routed by `runtime.apply_effects` to `Backend.set_keyboard_layout` (`runtime/backend.blood`); X11 spawns `setxkbmap`; nested Wayland/DRM call `wmwl_set_keyboard_layout` (`wayland_input.c`) which rebuilds with `xkb_keymap_new_from_names`, re-sends `wl_keyboard.keymap` to keyboard clients/input-method grab and updates WM keysym/binding translation; parent keymap updates cannot clobber configured layout; startup/reload/config runtime apply the plan. Native/pure tests cover argv, focused-client Wayland keymap event/translation/shortcut, DRM shared-keymap apply and failing-before baseline evidence. Residual: DRM/libinput hardware paths TODO(hw); X11 argv keeps Blood split `-option` shape. |
 | H14 | Wayland input | missing / partial | Nested host advertises no touch capability and accepts `wl_touch` silently (`wayland_input.c:453-460,528-542`); DRM translates `TouchBegin` only and drops `TouchEnd` (`wayland_drm.blood:1150-1165`); runtime on `TouchBegin` only focuses (`runtime/runtime.blood:451-454`). No touch drag/WM gesture/pointer emulation (Rust `src/backend/wayland/input/touch.rs:150-395`). No tablet-v2, pointer gestures, full input-method-v2, transient seat or touchpad hints (zero occurrences in host C/headers; `PROTOCOLS.md` marks missing). |
 | H15 | systray | partial | Themed icon lookup is now wired (`runtime/runtime.blood:515-530`), and X11 host starts/manages XEmbed (`x11_tray.c:178-188`), but the runtime only records dock requests (`runtime/runtime.blood:62,1286-1288`), bar tray width reserves only SNI items (`ui/bar_runtime.blood:213`), and `systray.show` does not gate host tray start. Missing: embedded `org.kde.StatusNotifierWatcher` (`src/systray/status_notifier/watcher.rs:103,233-277`; Blood `dbus_runtime.blood:155-166` only registers against an existing watcher), `systray.menu_backend`/instantmenu host (`src/systray/instantmenu.rs:62-150`), icon preference order is reversed (Blood prefers pixmap, `sni.blood:97-116`; Rust tries theme first, `src/systray/status_notifier/icon.rs:149-159`), and signal refresh only watches `NewIcon`/`NewIconThemePath` (`dbus_runtime.blood:155-163,420-445`). |
 

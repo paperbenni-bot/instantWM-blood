@@ -1016,6 +1016,9 @@ struct WmwlHost {
     struct xkb_state *xkb_state;
     char *keymap_str;
     size_t keymap_size;
+    /* Set once an explicit configured layout was applied; later parent
+     * wl_keyboard.keymap updates must not clobber it. */
+    int xkb_layout_configured;
     uint32_t mods_depressed, mods_latched, mods_locked, mods_group;
 
     /* parent (host window) side */
@@ -1339,6 +1342,23 @@ int32_t wmwl_test_positioner_solve(int32_t width, int32_t height, int32_t ax, in
 uint16_t x11_mods_of(struct xkb_state *st);
 void keymap_set(WmwlHost *h, struct xkb_keymap *km);
 void xkb_init_default(WmwlHost *h);
+/* Apply a configured keyboard layout to the host seat keymap (rules/layout/
+ * variant/options/model, NUL optional fields), rebuild it through
+ * xkb_keymap_new_from_names, re-send wl_keyboard.keymap to every existing
+ * keyboard client (and the input-method grab) and use it for WM keysym
+ * translation. Returns 1 on success, 0 when the layout cannot be compiled
+ * (the previous keymap stays active). */
+int32_t wmwl_set_keyboard_layout(uint64_t handle,
+                                 const uint8_t *rules, size_t rules_len,
+                                 const uint8_t *layout, size_t layout_len,
+                                 const uint8_t *variant, size_t variant_len,
+                                 const uint8_t *options, size_t options_len,
+                                 const uint8_t *model, size_t model_len);
+int32_t wmwl_test_keyboard_raw_keysym(uint64_t handle, uint32_t evdev);
+/* Native regression hook: maps a focused real client, verifies a layout
+ * switch rebuilds the host keymap, re-sends wl_keyboard.keymap to that client
+ * and updates WM raw keysym translation (including caps:swapescape). */
+int32_t wmwl_test_keyboard_layout(uint64_t handle);
 /* Level-0 (unshifted) keysym for WM binding chords; see wayland_input.c. */
 struct xkb_state;
 struct xkb_keymap;

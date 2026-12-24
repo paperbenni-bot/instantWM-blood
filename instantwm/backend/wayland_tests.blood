@@ -2992,3 +2992,133 @@ test "xwayland displayfd accumulator waits for the newline write" {
         assert XwlHost.test_displayfd_chunks(b"", b"\n") == -1i32
     }
 }
+
+// ---------------------------------------------------------------------------
+// Keyboard layout apply (H13)
+// ---------------------------------------------------------------------------
+
+test "wayland host keyboard layout rebuild reaches focused client and WM keysyms" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        // The test hook builds a real focused xdg toplevel client, asserts the
+        // initial US keymap, switches to de and verifies: a fresh
+        // wl_keyboard.keymap event reaches that focused client, both the client
+        // keymap and the WM raw keysym translate Y as 'z', options
+        // (caps:swapescape) are forwarded, and an invalid layout keeps the old
+        // keymap active.
+        assert WlHost.test_keyboard_layout(h) == 1i32
+        assert WlHost.test_keyboard_raw_keysym(h, 21u32) == 0x7Ai32
+    }
+}
+
+test "wayland backend applies keyboard layout action through host keymap" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        // A fake setxkbmap on PATH must never be spawned on Wayland: the
+        // layout applies through the host keymap API instead.
+        let tmp = try { std.test.TempDir.with_prefix("wlkbd")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = try { std.test.TempDir.join(tmp, "setxkbmap")? } catch { _ => return }
+        let marker = try { std.test.TempDir.join(tmp, "spawned")? } catch { _ => return }
+        let body = "#!/bin/sh\necho spawned > '${marker}'\nexit 0\n"
+        try { std.sys.write_text(script.clone(), body)? } catch { _ => return }
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, script.clone())
+        let _ = try { std.sys.Process.run_status(chmod)? } catch { _ => return }
+        let path_saved = std.sys.Env.var("PATH")
+        defer {
+            match path_saved {
+                .Some(value) => { let _ = XcbHost.env_set("PATH", value) },
+                .None => { let _ = XcbHost.env_unset("PATH") },
+            }
+        }
+        let old_path = match path_saved { .Some(value) => value, .None => "" }
+        assert XcbHost.env_set("PATH", "${std.test.TempDir.path(tmp)}:${old_path}") == 1i32
+        provide { WlHost } {
+            let h = WlHost.open_headless(b"", 640i32, 480i32)
+            if h == 0u64 { return }
+            defer { WlHost.close(h) }
+            provide { WaylandBackend(h), WaylandBackendPolicy(h) } {
+                let s = fx_state_default(FX_RECT_800)
+                s.config.keyboard = KeyboardCfg {
+                    layouts: [
+                        KeyboardLayout { name: "us", variant: .None },
+                        KeyboardLayout { name: "de", variant: .Some("nodeadkeys") },
+                    ],
+                    swapescape: true,
+                    options: .Some("grp:alt_shift_toggle"),
+                    model: .Some("pc105"),
+                }
+                s.config.global_keybinds = [Keybind {
+                    mods: MOD_SUPER | MOD_ALT,
+                    keysym: XK_SPACE,
+                    action: named_action("next_keyboard_layout"),
+                    origin: .User,
+                }, Keybind {
+                    mods: 0u16,
+                    keysym: 0x7Au32, // 'z': only reachable from physical Y after de
+                    action: named_action("quit"),
+                    origin: .User,
+                }]
+                s.config.desktop_keybinds = []
+                let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+
+                // Startup layout apply path (run_session calls the same plan).
+                match layout_plan_at(rt.state.config.keyboard.clone(), 0u64) {
+                    .Some(pair) => Backend.set_keyboard_layout(pair.1),
+                    .None => assert false,
+                }
+                assert WlHost.test_keyboard_raw_keysym(h, 21u32) == 0x79i32 // 'y'
+                // Physical Y (evdev 21) resolves to 'y' under the US keymap and
+                // does not match the 'z' binding.
+                let _ = WlHost.inject_key(h, 21u32, 1i32)
+                match wl_next_key_event() {
+                    .Some(ev) => { let _ = handle_event(mut rt, ev) },
+                    .None => assert false,
+                }
+                let _ = WlHost.inject_key(h, 21u32, 0i32)
+                match wl_next_key_event() {
+                    .Some(ev) => { let _ = handle_event(mut rt, ev) },
+                    .None => assert false,
+                }
+                assert rt.state.running
+
+                // The bound Super+Alt+Space action emits the backend-neutral
+                // layout effect; apply_effects dispatches it to the Wayland
+                // host keymap (never an unconditional setxkbmap spawn).
+                let fx = handle_event(mut rt, .KeyPress {
+                    keysym: XK_SPACE, mods: MOD_SUPER | MOD_ALT, code: 57u8,
+                })
+                assert rt.state.kbd_active == 1u64
+                assert fx.len() == 1u64
+                match fx[0].clone() {
+                    .SetKeyboardLayout { plan } => {
+                        assert plan.layout == "de"
+                        assert plan.variant == Option<str>.Some("nodeadkeys")
+                        assert plan.options == Option<str>.Some("grp:alt_shift_toggle,caps:swapescape")
+                        assert plan.model == Option<str>.Some("pc105")
+                    }
+                    _ => assert false,
+                }
+                apply_effects(fx)
+                assert WlHost.test_keyboard_raw_keysym(h, 21u32) == 0x7Ai32 // 'z'
+                let spawned = try { std.sys.Fs.exists(marker.clone())? } catch { _ => false }
+                assert !spawned
+                // After the switch physical Y now resolves to WM keysym 'z',
+                // so the shortcut binding matches through the rebuilt keymap.
+                let _ = WlHost.inject_key(h, 21u32, 1i32)
+                match wl_next_key_event() {
+                    .Some(ev) => { let _ = handle_event(mut rt, ev) },
+                    .None => assert false,
+                }
+                assert !rt.state.running
+                let _ = WlHost.inject_key(h, 21u32, 0i32)
+                let _ = wl_next_key_event()
+                let _ = handle_event(mut rt, .KeyRelease { code: 57u8 })
+                Runtime.close(move rt)
+            }
+        }
+    }
+}

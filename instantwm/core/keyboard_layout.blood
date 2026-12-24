@@ -1,14 +1,16 @@
 namespace instantwm
 
-// XKB keyboard layout state and command generation.
-// Ported from Rust src/keyboard_layout.rs.
+// XKB keyboard layout state and backend-neutral apply plans.
+// Ported from Rust src/keyboard_layout.rs + src/types/keyboard.rs.
 //
-// The WM does not set the XKB layout through the protocol: it shells out to
-// setxkbmap (exactly like the Rust original), so the state machine here is
-// the source of truth for what the next invocation should be.
+// A layout switch is policy, not a command: `layout_plan` folds the active
+// layout entry plus options/model/swap-escape into one backend-neutral plan.
+// X11 turns the plan into a `setxkbmap` argv (`layout_plan_argv`), while the
+// Wayland/DRM host compiles the same fields into a live xkb keymap
+// (`layout_keymap_plan`). The state machine here is the source of truth for
+// what the next apply should be.
 
-/// Mutable XKB layout configuration; the source of truth for the next
-/// `setxkbmap` invocation.
+/// Mutable XKB layout configuration plus the active layout index.
 pub struct LayoutState {
     pub layouts: Vec<KeyboardLayout>,
     /// Index of the active layout (kept by identity across reconfigures).
@@ -58,24 +60,44 @@ pub fn layout_same(a: KeyboardLayout, b: KeyboardLayout) -> bool {
     a.name == b.name && a.variant == b.variant
 }
 
-/// setxkbmap argv for the active layout. `-option ""` clears first, then the
-/// configured options string is split on commas (Rust behaviour), plus the
-/// swap-escape option when enabled.
-pub fn layout_argv(st: LayoutState) -> Vec<str> {
+/// Backend-neutral keyboard-layout apply fields (Rust `apply_keyboard_layout`
+/// arguments after resolving the active entry and swap-escape option).
+@derive(std.Eq, std.Show)
+pub struct KeyboardLayoutPlan {
+    pub layout: str,
+    pub variant: Option<str>,
+    /// Comma-separated xkb options, including `caps:swapescape` when enabled.
+    pub options: Option<str>,
+    pub model: Option<str>,
+}
+
+/// Resolved xkbcommon keymap rule_names (mirrors Rust `XkbConfig`).
+@derive(std.Eq, std.Show)
+pub struct XkbKeymapPlan {
+    pub rules: str,
+    pub model: str,
+    pub layout: str,
+    pub variant: str,
+    pub options: Option<str>,
+}
+
+/// Plan for the active layout at `active`, clamping an out-of-range index to
+/// zero like the UI/IPC paths, or None when no layout is configured.
+pub fn layout_plan_at(cfg: KeyboardCfg, active: u64) -> Option<(u64, KeyboardLayoutPlan)> {
+    let st = LayoutState.new(cfg)
+    if st.layouts.is_empty() { return Option<(u64, KeyboardLayoutPlan)>.None }
+    let idx = if active < st.layouts.len() { active } else { 0u64 }
+    st.active = idx
+    Option<(u64, KeyboardLayoutPlan)>.Some((idx, layout_plan(st)))
+}
+
+/// Fold the active layout entry and global options into the variables handed
+/// to the backend (Rust `switch_to_configured_layout`).
+pub fn layout_plan(st: LayoutState) -> KeyboardLayoutPlan {
     let active = match st.layouts.get_cloned(st.active) {
         .Some(l) => l.clone(),
         .None => KeyboardLayout { name: "us", variant: .None },
     }
-    let argv: Vec<str> = ["setxkbmap", "-layout", active.name.clone()]
-    match active.variant {
-        .Some(v) => {
-            argv.push("-variant")
-            argv.push(v)
-        }
-        .None => {}
-    }
-    argv.push("-option")
-    argv.push("")
     let options: Vec<str> = []
     match st.options {
         .Some(o) => {
@@ -87,18 +109,87 @@ pub fn layout_argv(st: LayoutState) -> Vec<str> {
         .None => {}
     }
     if st.swapescape { options.push("caps:swapescape") }
-    for o in options.view_of() {
-        argv.push("-option")
-        argv.push(o.clone())
+    let options_joined: Option<str> = if options.is_empty() {
+        Option<str>.None
+    } else {
+        Option<str>.Some(std.text.join(options, ","))
     }
-    match st.model {
+    let model: Option<str> = match st.model {
         .Some(mdl) => {
-            argv.push("-model")
-            argv.push(mdl.clone())
+            if mdl.trim().is_empty() { Option<str>.None } else { Option<str>.Some(mdl.clone()) }
+        }
+        .None => Option<str>.None,
+    }
+    KeyboardLayoutPlan {
+        layout: active.name,
+        variant: active.variant,
+        options: options_joined,
+        model,
+    }
+}
+
+/// X11 argv for a resolved layout plan. `-option ""` clears the previous
+/// configuration first, then each configured option (including
+/// `caps:swapescape`) is passed separately, matching the historical Blood
+/// command shape.
+pub fn layout_plan_argv(plan: KeyboardLayoutPlan) -> Vec<str> {
+    let argv: Vec<str> = ["setxkbmap", "-layout", plan.layout.clone()]
+    match plan.variant {
+        .Some(v) => {
+            if !v.is_empty() {
+                argv.push("-variant")
+                argv.push(v.clone())
+            }
+        }
+        .None => {}
+    }
+    argv.push("-option")
+    argv.push("")
+    match plan.options {
+        .Some(o) => {
+            for part in o.split(",").view_of() {
+                let p = part.trim()
+                if !p.is_empty() {
+                    argv.push("-option")
+                    argv.push(p.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    match plan.model {
+        .Some(mdl) => {
+            if !mdl.is_empty() {
+                argv.push("-model")
+                argv.push(mdl.clone())
+            }
         }
         .None => {}
     }
     argv
+}
+
+/// setxkbmap argv for the active layout (compatibility wrapper).
+pub fn layout_argv(st: LayoutState) -> Vec<str> {
+    layout_plan_argv(layout_plan(st))
+}
+
+/// xkbcommon `xkb_rule_names` plan for a layout plan (Rust Wayland backend
+/// `XkbConfig { rules: "evdev", layout, variant, options, model }`).
+pub fn layout_keymap_plan(plan: KeyboardLayoutPlan) -> XkbKeymapPlan {
+    XkbKeymapPlan {
+        rules: "evdev",
+        model: match plan.model {
+            .Some(m) => m.clone(),
+            .None => "",
+        },
+        layout: plan.layout.clone(),
+        variant: match plan.variant {
+            .Some(v) => v.clone(),
+            .None => "",
+        },
+        options: plan.options.clone(),
+    }
 }
 
 pub fn LayoutState.cycle_next(mut st: LayoutState) -> LayoutState {
