@@ -241,15 +241,20 @@ or parity question).
    Super/Shift press; their releases can be dropped when focus moves to
    another tag), harmless in terminals but a possible stuck-modifier source.
 
-10. **OPEN (low, config/* reserved) — Invalid TOML values are silently
-    ignored and `config_errors` stays empty.**
-    `[window] border_width_px = -2` and unknown keys (`bogus_key = 1`) reload
-    with response `"Ok"`, no `config_errors`, and the negative value is
-    dropped to the default while other sections in the same file apply
-    (`layout.inner_gap = 22` took effect). Registry kind for border_width is
-    `.IntNonNeg` (silent ignore) instead of `.IntNonNegErr`; Rust rejects
-    `border_width_px = -2` with an error naming the key.
-    Evidence: `rig/wl8/logs/wm.log` config tail and `Config Get` responses.
+10. **FIXED — Invalid TOML values were silently ignored and
+    `config_errors` stayed empty.**
+    `[window] border_width_px = -2` reloaded with no `config_errors` and the
+    negative value was dropped to the default. Fixed: registry validation
+    now reports `window.border_width_px`/`snap_threshold`,
+    `layout.inner_gap`/`outer_gap`, `cursor.size`, `systray.pinning`,
+    `fonts.text_family`/`icon_family`, non-positive font sizes and empty
+    `tags.names` entries as errors naming the key; reload keeps the active
+    configuration on any error (`reload_config`), matching Rust
+    `resolve_config`. Unknown keys are rejected in the sections Rust marks
+    `deny_unknown_fields` (`bar`, `focus`, `tags`, `monitors.*`); other
+    sections ignore unknown keys just like Rust's serde structs. Test:
+    `invalid negative and empty config values are reported instead of
+    ignored` (`config/config_tests.blood`).
 
 11. **UX/parity questions (not changed):**
     - Reload with a new `border_width_px` affects newly managed windows only;
