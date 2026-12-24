@@ -594,7 +594,7 @@ static void sync_apply_pending(WmwlSurface *s) {
 }
 
 /* The kernel does not allow syncobj fds in epoll (EPERM), so readiness is
- * checked once per event-loop iteration instead (sync_pump from pump()): the
+ * checked once per event-loop iteration instead (sync_pump from host_pump_events()): the
  * wait is a zero-timeout ioctl, and a ready acquire point marks the frame
  * dirty so the next flush presents it. */
 void sync_pump(WmwlHost *h) {

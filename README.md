@@ -24,32 +24,33 @@ Captured on Xvfb (1600×900) with the X11 backend:
 
 ```
 instantWM-blood/
-├── STATUS.md              # what is implemented, what remains
-├── instantwm/             # the WM package
-│   ├── package.blood      # manifest (deps: toml; test: verify; C: x11/wayland hosts)
-│   ├── main.blood         # CLI entry, backend selection
-│   ├── types.blood        # geometry, tags, snap graph, modifiers, colors, hints
-│   ├── model.blood        # monitors own clients; placement x presentation modes
-│   ├── layout.blood       # weighted split tree, presets, auto/force insertion
-│   ├── layout_manager.blood
-│   ├── arrange.blood      # borders, gaps, snap, fullscreen, z-order projection
-│   ├── focus.blood        # focus resolution, modal redirect, directional focus
-│   ├── tags.blood         # tag views, client tagging, sticky, distribute
-│   ├── floating.blood     # floating/snap/fullscreen/scratchpad transitions
-│   ├── rules.blood        # window rules
-│   ├── manage.blood       # client lifecycle, visibility projection
-│   ├── actions.blood      # 110 named actions, catalog and dispatcher
-│   ├── config*.blood      # typed config, themes, TOML decode, runtime keys
-│   ├── keyboard*.blood    # binding scopes, layout state
-│   ├── backend.blood      # Backend effect service (swappable in tests)
-│   ├── runtime.blood      # event loop
-│   ├── x11*.blood, x11_host.c        # X11 backend (xcb + Xft)
-│   ├── wayland*.blood, wayland_host.c # Wayland nested host (libwayland-server + EGL)
-│   ├── bar*.blood         # bar scene, paint list, hit test, status
-│   ├── ipc*.blood         # JSON IPC protocol and server
-│   ├── overview.blood, menus.blood, desktop.blood, ctl.blood
-│   └── *_tests.blood
+├── STATUS.md, TECH-DEBT.md, C-AUDIT.md, PARITY.md, PROTOCOLS.md
+├── docs/                  # architecture map, audit, backlog, perf/QA notes
+│   ├── CODEMAP.md         # file map, data flow, host boundaries, recipes
+│   └── READABILITY-AUDIT.md
+├── instantwm/             # the WM package (entry: instantwm.main)
+│   ├── package.blood      # manifest (deps: toml; test: verify; C hosts)
+│   ├── main.blood, session.blood, config_load.blood
+│   ├── core/              # types, model, core_state, keyboard, startup
+│   ├── layout/            # split tree, presets, insertion targets, arrange
+│   ├── wm/                # actions, focus, tags, rules, manage, floating,
+│   │                      # overview, menus, desktop
+│   ├── config/            # typed config, themes, TOML decode, runtime keys
+│   ├── runtime/           # event loop, Backend/TextMetrics services, mouse/drag
+│   ├── backend/           # X11/Wayland/DRM backends, host services, tray/selection
+│   ├── ui/                # bar scene/runtime, paint list, status, tray menu
+│   ├── ipc/               # JSON IPC protocol, server, instantwmctl client
+│   ├── systray/           # icon theme lookup
+│   ├── dbus*.blood, portal.blood, sni.blood, wayland_drm.blood
+│   ├── x11_*.c, wayland_*.c, x11_host.h, wayland_host.h, dbus_host.c
+│   ├── bench/, fuzz/      # benchmarks and stress tests
+│   └── *_tests.blood      # tests (shared fixtures: test_fixtures_tests.blood)
+├── ctl/                   # standalone instantwmctl package
+└── scripts/               # worktree helper, screenshot harness, benchmarks
 ```
+
+See [`docs/CODEMAP.md`](docs/CODEMAP.md) for the per-file map, event/effect
+flow, C host boundaries and "how to change X" recipes.
 
 ## Building
 
@@ -68,6 +69,11 @@ Native tests (X11/Wayland hosts) run under Xvfb:
 ```sh
 xvfb-run -a -s "-screen 0 1280x800x24" blood test --release --engine native
 ```
+
+Contributors and agents: start with [`AGENTS.md`](AGENTS.md) and
+[`docs/CODEMAP.md`](docs/CODEMAP.md). Worktrees share the main build store via
+`BLOOD_CC=clang-19 blood <verb> --db <main-repo>/.blood` (see
+[`scripts/README.md`](scripts/README.md)).
 
 ## What Blood buys over the Rust original
 

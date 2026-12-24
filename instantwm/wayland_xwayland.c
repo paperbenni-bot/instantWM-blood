@@ -327,7 +327,7 @@ static void xwl_overlay_focus(WmwlHost *h, XwlWindow *w);
  * handled below for older Xwayland).
  */
 
-static void xws_set_serial(struct wl_client *client, struct wl_resource *res,
+static void xwayland_surface_set_serial(struct wl_client *client, struct wl_resource *res,
                           uint32_t serial_lo, uint32_t serial_hi) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
@@ -337,17 +337,17 @@ static void xws_set_serial(struct wl_client *client, struct wl_resource *res,
     NESTED_DEBUG("xws set_serial %llx on surface id=%u\n", (unsigned long long)s->xwl_serial_pending, (unsigned)s->id);
 }
 
-static void xws_destroy_req(struct wl_client *client, struct wl_resource *res) {
+static void xwayland_surface_destroy_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     wl_resource_destroy(res);
 }
 
-static const struct xwayland_surface_v1_interface xws_impl = {
-    .destroy = xws_destroy_req,
-    .set_serial = xws_set_serial,
+static const struct xwayland_surface_v1_interface xwayland_surface_impl = {
+    .destroy = xwayland_surface_destroy_req,
+    .set_serial = xwayland_surface_set_serial,
 };
 
-static void xws_resource_destroy(struct wl_resource *res) {
+static void xwayland_surface_resource_destroy(struct wl_resource *res) {
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s != NULL && s->xwl_surface_res == res) s->xwl_surface_res = NULL;
 }
@@ -359,7 +359,7 @@ static void xwayland_shell_get_surface(struct wl_client *client, struct wl_resou
     struct wl_resource *r = wl_resource_create(client, &xwayland_surface_v1_interface, 1, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
     if (s != NULL) s->xwl_surface_res = r;
-    wl_resource_set_implementation(r, &xws_impl, s, xws_resource_destroy);
+    wl_resource_set_implementation(r, &xwayland_surface_impl, s, xwayland_surface_resource_destroy);
 }
 
 static void xwayland_shell_destroy_req(struct wl_client *client, struct wl_resource *res) {

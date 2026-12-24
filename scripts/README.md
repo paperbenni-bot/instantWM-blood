@@ -30,6 +30,14 @@ refuses a symlinked `.blood`). Inside a worktree run
 Remove every worktree right after merging its branch; the `rm` subcommand
 prunes and deletes the merged branch too.
 
+The shared store records which checkout it last synced in
+`.blood/k2-cache/checkout-root.main`. When several worktrees use the same
+`--db`, point that marker at your worktree before running Blood:
+`printf '%s' "$PWD" > <main-repo>/.blood/k2-cache/checkout-root.main`.
+Concurrent runs race on this marker (a test/build can transiently pick up the
+other checkout or be superseded); rerun when the store is quiet if you see a
+workspace warning naming another worktree.
+
 `OUTDIR` defaults to `/tmp/instantwm-scenarios`.
 
 ## Requirements

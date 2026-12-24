@@ -1,5 +1,23 @@
 namespace instantwm
 
+// Insertion-target enumeration and planning for drag-to-tile placement.
+//
+// Given a layout tree, a dragged source window, the monitor work area and
+// size hints, this module enumerates every legal drop outcome (swap a leaf,
+// insert beside a leaf, or insert across an aligned range) and materializes
+// each unique topology once. It is pure layout math: no model/runtime state,
+// no effects. The runtime calls insertion_targets/plan_insertion/apply_insertion
+// from the drag/placement code; layout_fingerprint and the *key helpers exist
+// for de-duplication and tests.
+//
+// Conventions:
+// - Axis.Vertical means the split line is vertical (children run left->right).
+// - "scope" is one candidate insertion site in the tree (a node, a child
+//   range, or an aligned range); ScopeMemoKey packs the inputs that identify
+//   the resulting topology so duplicate scopes are not rebuilt.
+// - Float math uses FRect (defined in layout.blood) to avoid i32 rounding
+//   during weight/seam calculations; results are converted back to Rect.
+
 @derive(std.Eq, std.Show, std.Copy)
 pub struct InsertionTarget {
     pub target: u32,
@@ -36,8 +54,22 @@ struct EdgeCandidate { scope: InsertionScope, scope_depth: u64, cross_span: f64 
 /// resulting candidate tree. Two scopes with the same key materialize to the
 /// same tree, so the second one can be counted without being rebuilt (its plan
 /// is either already in the global topology set or invalid for both).
+///
+/// Fields are packed integers (kept Copy/Hash for the map):
+/// - `kind`: 1 Node, 2 ChildRange, 3 AlignedNode, 4 AlignedChildRange
+/// - `owner`: split/scope key for Node/AlignedNode, parent split id for ranges
+/// - `first_child`: key code of the first child for ranges, else 0
+/// - `child_count`: number of children for ranges, else 0
+/// - `side_target`: side code, XORed with the target window (shifted 32) for
+///   AlignedChildRange
 @derive(std.Eq, std.Hash, std.Show, std.Copy)
-struct ScopeMemoKey { kind: u64, a: u64, b: u64, c: u64, d: u64 }
+struct ScopeMemoKey {
+    kind: u64,
+    owner: u64,
+    first_child: u64,
+    child_count: u64,
+    side_target: u64,
+}
 
 /// A materialized insertion outcome: the target that produced it, the
 /// resulting tree, and where the source ends up in the constrained layout.
@@ -78,29 +110,29 @@ fn topology_hash(n: Node, seed: u64) -> u64 {
 
 fn topology_key(n: Node) -> u64 { topology_hash(n, 0xcbf29ce484222325) }
 
-fn frect_of(r: Rect) -> FRect {
+fn to_float_rect(r: Rect) -> FRect {
     FRect { x: r.x.to_f64(), y: r.y.to_f64(), w: r.w.to_f64(), h: r.h.to_f64() }
 }
 
-fn fr_right(r: FRect) -> f64 { r.x + r.w }
+fn float_rect_right(r: FRect) -> f64 { r.x + r.w }
 
-fn fr_bottom(r: FRect) -> f64 { r.y + r.h }
+fn float_rect_bottom(r: FRect) -> f64 { r.y + r.h }
 
-fn fr_axis_start(r: FRect, axis: Axis) -> f64 {
+fn float_rect_axis_start(r: FRect, axis: Axis) -> f64 {
     match axis { .Vertical => r.x, .Horizontal => r.y }
 }
 
-fn fr_axis_size(r: FRect, axis: Axis) -> f64 {
+fn float_rect_axis_size(r: FRect, axis: Axis) -> f64 {
     match axis { .Vertical => r.w, .Horizontal => r.h }
 }
 
-fn cross_size(r: FRect, axis: Axis) -> f64 {
+fn cross_axis_size(r: FRect, axis: Axis) -> f64 {
     match axis { .Vertical => r.h, .Horizontal => r.w }
 }
 
-fn fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+fn min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
 
-fn fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
 
 fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
     let out = v
@@ -312,7 +344,7 @@ fn constrained_node_bounds(
             true
         }
         .Split { axis, children, .. } => {
-            let available = fr_axis_size(rect, axis)
+            let available = float_rect_axis_size(rect, axis)
             let weights: Vec<f64> = Vec.with_capacity<f64>(children.len())
             let required: Vec<f64> = Vec.with_capacity<f64>(children.len())
             for c in children.view_of() {
@@ -360,7 +392,7 @@ fn constrained_bounds(
             let required = required_size(root, minimums)
             if required.w > rect.w || required.h > rect.h { return .None }
             let out: Map<u32, FRect> = Map.new()
-            if !constrained_node_bounds(root, frect_of(rect), minimums, mut out) { return .None }
+            if !constrained_node_bounds(root, to_float_rect(rect), minimums, mut out) { return .None }
             let converted: Map<u32, Rect> = Map.new()
             out.for_each { (k: u32, r: FRect) -> () =>
                 converted.insert(k, FRect.to_rect(r))
@@ -458,14 +490,14 @@ fn bounding_rect(rects: Vec<FRect>) -> Option<FRect> {
     let first = rects[0]
     let left = first.x
     let top = first.y
-    let right = fr_right(first)
-    let bottom = fr_bottom(first)
+    let right = float_rect_right(first)
+    let bottom = float_rect_bottom(first)
     let rest = rects.slice(1, rects.len())
     for r in rest.view_of() {
-        left = fmin(left, r.x)
-        top = fmin(top, r.y)
-        right = fmax(right, fr_right(r))
-        bottom = fmax(bottom, fr_bottom(r))
+        left = min_f64(left, r.x)
+        top = min_f64(top, r.y)
+        right = max_f64(right, float_rect_right(r))
+        bottom = max_f64(bottom, float_rect_bottom(r))
     }
     .Some(FRect { x: left, y: top, w: right - left, h: bottom - top })
 }
@@ -497,8 +529,8 @@ fn child_leaf_spans(
         for w in leaves.view_of() {
             match rects.lookup(.Window(w)) {
                 .Some(r) => {
-                    let start = fr_axis_start(r, axis)
-                    one.push((w, start, start + fr_axis_size(r, axis)))
+                    let start = float_rect_axis_start(r, axis)
+                    one.push((w, start, start + float_rect_axis_size(r, axis)))
                 }
                 .None => ok = false,
             }
@@ -570,9 +602,9 @@ fn edge_scopes(
         exposed.push(.Split(e.id))
     }
 
-    let seam = fr_axis_start(target_rect, axis)
-        + if Side.is_leading(side) { 0.0 } else { fr_axis_size(target_rect, axis) }
-    let target_cross_size = cross_size(target_rect, axis)
+    let seam = float_rect_axis_start(target_rect, axis)
+        + if Side.is_leading(side) { 0.0 } else { float_rect_axis_size(target_rect, axis) }
+    let target_cross_size = cross_axis_size(target_rect, axis)
 
     let candidates: Vec<EdgeCandidate> = Vec.with_capacity<EdgeCandidate>(exposed.len() + rev.len())
     let depth: u64 = 0
@@ -582,7 +614,7 @@ fn edge_scopes(
             candidates.push(EdgeCandidate {
                 scope: .Node(key),
                 scope_depth: depth,
-                cross_span: cross_size(rect, axis),
+                cross_span: cross_axis_size(rect, axis),
             })
         }
         depth += 1
@@ -598,11 +630,11 @@ fn edge_scopes(
         let scope_key = NodeKey.Split(e.id)
         match rects.lookup(scope_key) {
             .Some(rect) => {
-                let tolerance = fr_axis_size(rect, axis) * 0.04
-                let parent_cross_size = cross_size(rect, axis)
+                let tolerance = float_rect_axis_size(rect, axis) * 0.04
+                let parent_cross_size = cross_axis_size(rect, axis)
                 if parent_cross_size > target_cross_size + tolerance
-                    && seam > fr_axis_start(rect, axis) + tolerance
-                    && seam < fr_axis_start(rect, axis) + fr_axis_size(rect, axis) - tolerance
+                    && seam > float_rect_axis_start(rect, axis) + tolerance
+                    && seam < float_rect_axis_start(rect, axis) + float_rect_axis_size(rect, axis) - tolerance
                 {
                     match split_children_by_id(root, e.id) {
                         .Some(children) => {
@@ -644,14 +676,14 @@ fn edge_scopes(
                                             if !have {
                                                 left = r.x
                                                 top = r.y
-                                                right = fr_right(r)
-                                                bottom = fr_bottom(r)
+                                                right = float_rect_right(r)
+                                                bottom = float_rect_bottom(r)
                                                 have = true
                                             } else {
-                                                left = fmin(left, r.x)
-                                                top = fmin(top, r.y)
-                                                right = fmax(right, fr_right(r))
-                                                bottom = fmax(bottom, fr_bottom(r))
+                                                left = min_f64(left, r.x)
+                                                top = min_f64(top, r.y)
+                                                right = max_f64(right, float_rect_right(r))
+                                                bottom = max_f64(bottom, float_rect_bottom(r))
                                             }
                                         }
                                         .None => {}
@@ -662,11 +694,11 @@ fn edge_scopes(
                                         }
                                         let full = first == 0 && last + 1 == children.len()
                                         if !full {
-                                            let tol = fr_axis_size(range_rect, axis) * 0.04
+                                            let tol = float_rect_axis_size(range_rect, axis) * 0.04
                                             let range_len = last - first + 1
                                             if e.axis != axis && range_len > 1 {
-                                                let range_edge = fr_axis_start(range_rect, axis)
-                                                    + if Side.is_leading(side) { 0.0 } else { fr_axis_size(range_rect, axis) }
+                                                let range_edge = float_rect_axis_start(range_rect, axis)
+                                                    + if Side.is_leading(side) { 0.0 } else { float_rect_axis_size(range_rect, axis) }
                                                 if (range_edge - seam).abs() <= tol {
                                                     candidates.push(EdgeCandidate {
                                                         scope: .ChildRange {
@@ -674,13 +706,13 @@ fn edge_scopes(
                                                             children: child_keys_range(children, first, last),
                                                         },
                                                         scope_depth,
-                                                        cross_span: cross_size(range_rect, axis),
+                                                        cross_span: cross_axis_size(range_rect, axis),
                                                     })
                                                 }
                                             }
-                                            if cross_size(range_rect, axis) > target_cross_size + tol
-                                                && seam > fr_axis_start(range_rect, axis) + tol
-                                                && seam < fr_axis_start(range_rect, axis) + fr_axis_size(range_rect, axis) - tol
+                                            if cross_axis_size(range_rect, axis) > target_cross_size + tol
+                                                && seam > float_rect_axis_start(range_rect, axis) + tol
+                                                && seam < float_rect_axis_start(range_rect, axis) + float_rect_axis_size(range_rect, axis) - tol
                                             {
                                                 match seam_partition_range(
                                                     spans, valid, first, last, seam, tol,
@@ -693,7 +725,7 @@ fn edge_scopes(
                                                             before,
                                                         },
                                                         scope_depth,
-                                                        cross_span: cross_size(range_rect, axis),
+                                                        cross_span: cross_axis_size(range_rect, axis),
                                                     }),
                                                     .None => {}
                                                 }
@@ -934,8 +966,8 @@ fn aligned_replacement(
         .None => return (Option<Node>.None, nid2),
     }
     let ratio = clamp_f64(
-        (insertion.seam - fr_axis_start(scope_rect, insertion.axis))
-            / fr_axis_size(scope_rect, insertion.axis),
+        (insertion.seam - float_rect_axis_start(scope_rect, insertion.axis))
+            / float_rect_axis_size(scope_rect, insertion.axis),
         0.05,
         0.95,
     )
@@ -1262,19 +1294,23 @@ fn first_child_code(children: Vec<NodeKey>) -> u64 {
 fn scope_memo_key(scope: InsertionScope, side: Side, target: u32) -> ScopeMemoKey {
     let sc = side_code(side)
     match scope {
-        .Node(key) => ScopeMemoKey { kind: 1, a: scope_key_code(key), b: 0, c: 0, d: sc },
+        .Node(key) => ScopeMemoKey {
+            kind: 1, owner: scope_key_code(key), first_child: 0, child_count: 0, side_target: sc,
+        },
         .ChildRange { parent, children } => ScopeMemoKey {
-            kind: 2, a: parent, b: first_child_code(children), c: children.len(), d: sc,
+            kind: 2, owner: parent, first_child: first_child_code(children),
+            child_count: children.len(), side_target: sc,
         },
         .AlignedNode { key, .. } => ScopeMemoKey {
-            kind: 3, a: scope_key_code(key), b: target.to_u64(), c: 0, d: sc,
+            kind: 3, owner: scope_key_code(key), first_child: target.to_u64(),
+            child_count: 0, side_target: sc,
         },
         .AlignedChildRange { parent, children, .. } => ScopeMemoKey {
             kind: 4,
-            a: parent,
-            b: first_child_code(children),
-            c: children.len(),
-            d: sc ^ (target.to_u64() << 32),
+            owner: parent,
+            first_child: first_child_code(children),
+            child_count: children.len(),
+            side_target: sc ^ (target.to_u64() << 32),
         },
     }
 }
@@ -1517,7 +1553,7 @@ pub fn insertion_targets_key(
 /// Distance from a slot edge, in pixels, that belongs to an edge band.
 /// Callers pass an already-sanitized fraction (Rust HitboxEdges).
 pub fn edge_depth(length: i32, fraction: f64) -> f64 {
-    fmin(length.to_f64() * fraction, ((length - 1) / 2).to_f64())
+    min_f64(length.to_f64() * fraction, ((length - 1) / 2).to_f64())
 }
 
 /// Which edge (0 Left, 1 Right, 2 Top, 3 Bottom) of `rect` claims `point`, and

@@ -18,31 +18,31 @@
 
 typedef struct TransientSeat TransientSeat;
 
-typedef struct TsSeatRes {
+typedef struct TransientSeatResource {
     struct wl_list link;
     struct wl_resource *resource;
     TransientSeat *seat;
-} TsSeatRes;
+} TransientSeatResource;
 
 struct TransientSeat {
-    struct wl_list link;   /* g_ts.seats */
+    struct wl_list link;   /* g_transient_seat.seats */
     struct wl_resource *resource;
     struct wl_global *seat_global;
     char name[64];
-    struct wl_list bound;  /* TsSeatRes.link */
+    struct wl_list bound;  /* TransientSeatResource.link */
 };
 
-typedef struct TsState {
+typedef struct TransientSeatState {
     WmwlHost *host;
     int ready;
     uint32_t counter;
     struct wl_list seats;
-} TsState;
+} TransientSeatState;
 
-static TsState g_ts;
+static TransientSeatState g_transient_seat;
 
-static void ts_seat_resource_destroy(struct wl_resource *res) {
-    TsSeatRes *sr = wl_resource_get_user_data(res);
+static void transient_wl_seat_resource_destroy(struct wl_resource *res) {
+    TransientSeatResource *sr = wl_resource_get_user_data(res);
     if (sr == NULL) return;
     wl_list_remove(&sr->link);
     free(sr);
@@ -50,138 +50,138 @@ static void ts_seat_resource_destroy(struct wl_resource *res) {
 
 /* The protocol states that the generated wl_seat has no capabilities; asking
  * for a device on it is a missing_capability error. */
-static void ts_seat_missing(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+static void transient_wl_seat_missing(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     (void)client; (void)id;
     wl_resource_post_error(res, WL_SEAT_ERROR_MISSING_CAPABILITY,
                            "transient seat has no input capabilities");
 }
 
-static void ts_seat_get_pointer(struct wl_client *client, struct wl_resource *res, uint32_t id) {
-    ts_seat_missing(client, res, id);
+static void transient_wl_seat_get_pointer(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    transient_wl_seat_missing(client, res, id);
 }
 
-static void ts_seat_get_keyboard(struct wl_client *client, struct wl_resource *res, uint32_t id) {
-    ts_seat_missing(client, res, id);
+static void transient_wl_seat_get_keyboard(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    transient_wl_seat_missing(client, res, id);
 }
 
-static void ts_seat_get_touch(struct wl_client *client, struct wl_resource *res, uint32_t id) {
-    ts_seat_missing(client, res, id);
+static void transient_wl_seat_get_touch(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    transient_wl_seat_missing(client, res, id);
 }
 
-static void ts_seat_release(struct wl_client *client, struct wl_resource *res) {
+static void transient_wl_seat_release(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     wl_resource_destroy(res);
 }
 
-static const struct wl_seat_interface ts_seat_impl = {
-    .get_pointer = ts_seat_get_pointer,
-    .get_keyboard = ts_seat_get_keyboard,
-    .get_touch = ts_seat_get_touch,
-    .release = ts_seat_release,
+static const struct wl_seat_interface transient_wl_seat_impl = {
+    .get_pointer = transient_wl_seat_get_pointer,
+    .get_keyboard = transient_wl_seat_get_keyboard,
+    .get_touch = transient_wl_seat_get_touch,
+    .release = transient_wl_seat_release,
 };
 
-static void ts_seat_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
-    TransientSeat *ts = data;
-    if (ts == NULL || !g_ts.ready) return;
+static void transient_wl_seat_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    TransientSeat *seat = data;
+    if (seat == NULL || !g_transient_seat.ready) return;
     struct wl_resource *res = wl_resource_create(client, &wl_seat_interface, version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
-    TsSeatRes *sr = calloc(1, sizeof *sr);
+    TransientSeatResource *sr = calloc(1, sizeof *sr);
     if (sr == NULL) { wl_resource_destroy(res); wl_client_post_no_memory(client); return; }
     sr->resource = res;
-    sr->seat = ts;
-    wl_list_insert(ts->bound.prev, &sr->link);
-    wl_resource_set_implementation(res, &ts_seat_impl, sr, ts_seat_resource_destroy);
+    sr->seat = seat;
+    wl_list_insert(seat->bound.prev, &sr->link);
+    wl_resource_set_implementation(res, &transient_wl_seat_impl, sr, transient_wl_seat_resource_destroy);
     wl_seat_send_capabilities(res, 0);
-    if (version >= 2) wl_seat_send_name(res, ts->name);
+    if (version >= 2) wl_seat_send_name(res, seat->name);
 }
 
-static void ts_destroy(TransientSeat *ts) {
-    if (ts == NULL) return;
-    TsSeatRes *sr, *tmp;
-    wl_list_for_each_safe(sr, tmp, &ts->bound, link) {
+static void transient_seat_destroy(TransientSeat *seat) {
+    if (seat == NULL) return;
+    TransientSeatResource *sr, *tmp;
+    wl_list_for_each_safe(sr, tmp, &seat->bound, link) {
         struct wl_resource *r = sr->resource;
         sr->resource = NULL;
         if (r != NULL) wl_resource_destroy(r);
     }
-    if (ts->seat_global != NULL) {
-        wl_global_destroy(ts->seat_global);
-        ts->seat_global = NULL;
+    if (seat->seat_global != NULL) {
+        wl_global_destroy(seat->seat_global);
+        seat->seat_global = NULL;
     }
-    wl_list_remove(&ts->link);
-    free(ts);
+    wl_list_remove(&seat->link);
+    free(seat);
 }
 
-static void ts_resource_destroy(struct wl_resource *res) {
-    TransientSeat *ts = wl_resource_get_user_data(res);
-    if (ts == NULL) return;
-    ts->resource = NULL;
-    ts_destroy(ts);
+static void transient_seat_resource_destroy(struct wl_resource *res) {
+    TransientSeat *seat = wl_resource_get_user_data(res);
+    if (seat == NULL) return;
+    seat->resource = NULL;
+    transient_seat_destroy(seat);
 }
 
-static void ts_destroy_req(struct wl_client *client, struct wl_resource *res) {
+static void transient_seat_destroy_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     wl_resource_destroy(res);
 }
 
-static const struct ext_transient_seat_v1_interface ts_impl = {
-    .destroy = ts_destroy_req,
+static const struct ext_transient_seat_v1_interface transient_seat_impl = {
+    .destroy = transient_seat_destroy_req,
 };
 
-static void ts_manager_create(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+static void transient_seat_manager_create(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     (void)res;
     struct wl_resource *r = wl_resource_create(client, &ext_transient_seat_v1_interface, 1, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
-    TransientSeat *ts = calloc(1, sizeof *ts);
-    if (ts == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
-    ts->resource = r;
-    wl_list_init(&ts->bound);
-    g_ts.counter++;
-    snprintf(ts->name, sizeof ts->name, "transient-seat-%u", (unsigned)g_ts.counter);
-    ts->seat_global = wl_global_create(g_ts.host->display, &wl_seat_interface, 5, ts, ts_seat_bind);
-    wl_list_insert(g_ts.seats.prev, &ts->link);
-    wl_resource_set_implementation(r, &ts_impl, ts, ts_resource_destroy);
-    if (ts->seat_global == NULL) {
+    TransientSeat *seat = calloc(1, sizeof *seat);
+    if (seat == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    seat->resource = r;
+    wl_list_init(&seat->bound);
+    g_transient_seat.counter++;
+    snprintf(seat->name, sizeof seat->name, "transient-seat-%u", (unsigned)g_transient_seat.counter);
+    seat->seat_global = wl_global_create(g_transient_seat.host->display, &wl_seat_interface, 5, seat, transient_wl_seat_bind);
+    wl_list_insert(g_transient_seat.seats.prev, &seat->link);
+    wl_resource_set_implementation(r, &transient_seat_impl, seat, transient_seat_resource_destroy);
+    if (seat->seat_global == NULL) {
         ext_transient_seat_v1_send_denied(r);
         return;
     }
-    uint32_t gname = wl_global_get_name(ts->seat_global, client);
+    uint32_t gname = wl_global_get_name(seat->seat_global, client);
     ext_transient_seat_v1_send_ready(r, gname);
 }
 
-static void ts_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
+static void transient_seat_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     wl_resource_destroy(res);
 }
 
-static const struct ext_transient_seat_manager_v1_interface ts_manager_impl = {
-    .create = ts_manager_create,
-    .destroy = ts_manager_destroy_req,
+static const struct ext_transient_seat_manager_v1_interface transient_seat_manager_impl = {
+    .create = transient_seat_manager_create,
+    .destroy = transient_seat_manager_destroy_req,
 };
 
-static void ts_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+static void transient_seat_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     (void)data;
     struct wl_resource *res = wl_resource_create(client, &ext_transient_seat_manager_v1_interface, version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
-    wl_resource_set_implementation(res, &ts_manager_impl, NULL, NULL);
+    wl_resource_set_implementation(res, &transient_seat_manager_impl, NULL, NULL);
 }
 
 void transient_seat_register(WmwlHost *h) {
-    memset(&g_ts, 0, sizeof g_ts);
-    wl_list_init(&g_ts.seats);
-    g_ts.host = h;
-    g_ts.ready = 1;
-    wl_global_create(h->display, &ext_transient_seat_manager_v1_interface, 1, h, ts_manager_bind);
+    memset(&g_transient_seat, 0, sizeof g_transient_seat);
+    wl_list_init(&g_transient_seat.seats);
+    g_transient_seat.host = h;
+    g_transient_seat.ready = 1;
+    wl_global_create(h->display, &ext_transient_seat_manager_v1_interface, 1, h, transient_seat_manager_bind);
 }
 
 void transient_seat_teardown(WmwlHost *h) {
     (void)h;
-    TransientSeat *ts, *tmp;
-    wl_list_for_each_safe(ts, tmp, &g_ts.seats, link) {
-        wl_list_remove(&ts->link);
-        free(ts);
+    TransientSeat *seat, *tmp;
+    wl_list_for_each_safe(seat, tmp, &g_transient_seat.seats, link) {
+        wl_list_remove(&seat->link);
+        free(seat);
     }
-    wl_list_init(&g_ts.seats);
-    g_ts.ready = 0;
-    g_ts.host = NULL;
-    g_ts.counter = 0;
+    wl_list_init(&g_transient_seat.seats);
+    g_transient_seat.ready = 0;
+    g_transient_seat.host = NULL;
+    g_transient_seat.counter = 0;
 }

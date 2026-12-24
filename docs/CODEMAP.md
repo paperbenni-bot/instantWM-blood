@@ -1,0 +1,384 @@
+# Code map: instantWM Blood port
+
+This is the jump table for humans and agents. It maps files to
+responsibilities, shows the event/effect flow and host boundaries, and lists
+recipes for common changes. It does not repeat the feature matrix (`STATUS.md`),
+parity notes (`PARITY.md`), protocol notes (`PROTOCOLS.md`), C host audit
+(`C-AUDIT.md`), or debt list (`TECH-DEBT.md`).
+
+## 1. Repository layout
+
+```
+instantwm/                 Blood WM package (entry: instantwm.main)
+  main.blood               CLI dispatch: help/version/actions/config, pick backend
+  session.blood            backend session constructors (x11/nested/drm) + shared loop setup
+  config_load.blood        config root + include tree loading
+  core/                    value types, model, session state, keyboard
+  layout/                  split tree, presets, layout commands, insertion targets, arrange
+  wm/                      actions, focus, tags, rules, manage, floating, overview, menus, desktop
+  config/                  effective config, TOML decode, runtime key get/set, default keybinds
+  runtime/                 event loop, Backend/TextMetrics services, mouse/hover/drag policy, menu process
+  backend/                 X11/Wayland/DRM Backend implementations, host extern services, tray/selection/policy
+  ui/                      bar scene + runtime bridge, paint list, status source, tray menu model
+  ipc/                     JSON IPC types + query handler, Unix-socket server, instantwmctl client
+  systray/                 freedesktop icon theme lookup
+  dbus.blood               D-Bus host wrapper (flat declarations over dbus_host.c)
+  dbus_runtime.blood       tray/portal connections and per-tick pumping
+  sni.blood                StatusNotifierItem model + DBusMenu parsing
+  portal.blood             GlobalShortcuts portal policy/client
+  wayland_drm.blood        DRM/KMS backend + pure DRM policy
+  x11_*.c, wayland_*.c     C host shims (split from x11_host.c / wayland_host.c)
+  x11_host.h, wayland_host.h  shared private C interfaces + @repr(C) wire structs
+  dbus_host.c, host_text_util.c  libdbus-1 shim, shared UTF-8/text policy
+  *_tests.blood            tests beside the code; test_fixtures_tests.blood is the shared fixture library
+  bench/                   microbenchmarks + round-trip tests (see bench/README.md)
+  fuzz/                    property/fuzz-style stress tests (VM)
+  *-protocol.c/.h, *.xml   generated or vendored Wayland protocol bindings (do not hand-edit)
+ctl/                       instantwmctl package (entry ctl.main -> instantwm.ctl_main)
+scripts/                   worktree helper, screenshot harness, benchmarks (see scripts/README.md)
+docs/                      iteration/perf/QA/backlog notes + this map + READABILITY-AUDIT.md
+```
+
+## 2. Module map
+
+### Core state (backend-neutral, pure)
+
+| File | Owns | Notes |
+|---|---|---|
+| `core/types.blood` | `Point`, `Size`, `Rect`, `Insets`, tag masks/refinement types, `Direction`, `SnapPosition`, modifier masks, keysyms, `SizeHints`, `Rgba` | no model/runtime deps; `TagMask` bit 20 is scratchpad |
+| `core/geom.blood` | shared saturating numeric helpers | tiny; call sites may keep local copies |
+| `core/model.blood` | `Client`, `Monitor`, `Model`, `ClientMode`/`Presentation`, scratchpad snapshots, `Effect` enum, `vec_without` | each `Monitor` owns its clients; `Effect` is the runtime->backend output vocabulary |
+| `core/core_state.blood` | `CoreState` (model + config + mode + focus memory + pending hides/tmp rules + status) | modes: Default/Overview/PlacementSession/Named |
+| `core/keyboard.blood` | binding scope selection, key resolution, numlock cleanup, mode reset, passive bindings | `handle_keysym` is called by runtime |
+| `core/keyboard_layout.blood` | XKB layout list state and `setxkbmap` argv | shells out like the Rust original |
+| `core/startup.blood` | CLI parsing, backend auto-detect, help/config template, `BackendColors`, config path | pure; used by `main.blood` |
+
+### Layout
+
+| File | Owns | Notes |
+|---|---|---|
+| `layout/layout.blood` | weighted split tree (`Node`/`LayoutTree`), presets, insert/reconcile, resize/swap/promote, `FRect` float math | `Axis.Vertical` = vertical split line, children left->right |
+| `layout/layout_manager.blood` | `LayoutCommand` (Tile/Grid/Floating/Maximized/BottomStack), lens vs slot semantics, master count, key move/resize | presentation lives in arrange |
+| `layout/insertion_targets.blood` | enumerate unique drop targets/plans for drag-to-tile placement, nearest/directional hit testing, apply plan | pure; memo key de-dupes topologies; see module header |
+| `layout/arrange.blood` | border widths, gaps, slot hints, fullscreen/z-order projection, bar/title/focus-cycle order | mutates layout trees via reconcile |
+
+### Window-manager logic
+
+| File | Owns | Notes |
+|---|---|---|
+| `wm/actions.blood` | named action catalog (`action_catalog`) + dispatcher `execute_named`/`execute_action` | action names are stable CLI/IPC identifiers |
+| `wm/focus.blood` | focus resolve/commit, modal redirect, directional focus, `FfmMode` (focus-follows-mouse) | `EdgePolicy`: Overflow/Wrap/None |
+| `wm/tags.blood` | view ops, client tag assignment, shift/swap/sticky/distribute/rename | pure `Model` helpers |
+| `wm/rules.blood` | rule matching/defaults/apply, monitor selectors, scratchpad identity, launch/pending tmp rules | rules apply at manage time |
+| `wm/manage.blood` | `WindowProps` -> adopt client, unmanage, visibility projection, `layout_all` | monitor ownership invariant |
+| `wm/floating.blood` | floating/snap/fullscreen/maximize transitions, scratchpad geometry/promote/hide/show/restore | edge scratchpad slide-out pending state |
+| `wm/overview.blood` | overview card layout/order/navigation/projection | projects all tags of selected monitor |
+| `wm/menus.blood` | instantMENU command/input models, window switcher, layout chooser, property editor, tray menu specs | external process spec builders |
+| `wm/desktop.blood` | exec/autostart, monitor snapshots/hooks, wallpaper argv, TOML persist edits, config reload | host process spawning delegated to runtime |
+
+### Configuration
+
+| File | Owns | Notes |
+|---|---|---|
+| `config/config.blood` | `EffectiveConfig` structs/defaults, theme palettes, `ConfigKind`/`ConfigSlot`/`ConfigKey` registry, config key lookup | registry drives `--print-config` and runtime config keys |
+| `config/config_toml.blood` | TOML decode/validation, includes merge, keybind/action decode, colour tables | mirrors Rust schema; unknown keys rejected |
+| `config/config_decode.blood` | keysym name table, compiled default keybinds, placement keybinds, keybind merge/find | `keybind*` builders |
+| `config/config_runtime.blood` | runtime `section.field` get/set/toggle and list | used by IPC config commands and actions |
+| `config_load.blood` | read config root + recursive includes, decode effective config | host Fs/Host effects |
+| `ui/status_source.blood` | status producer process, i3bar/plain frame ingestion, source precedence, click events | bounded reads; built-in clock fallback |
+
+### Runtime and backend boundary
+
+| File | Owns | Notes |
+|---|---|---|
+| `runtime/backend.blood` | `Backend` and `TextMetrics` effect services, `BackendEvent`, `BackendOutput`, cursor constants, `FakeBackend`/`FakeBackendLive`, `TextMetrics.Approx` | tests `provide { FakeBackendLive }` |
+| `runtime/runtime.blood` | `Runtime` struct, event loop `run`, `handle_event`, `apply_effects`, menu process wiring, tray/dbus change application, animation queue, monitor reconcile, startup/reload side effects | central dispatch; largest file |
+| `runtime/mouse_runtime.blood` | hover-offer state machine, resize/title/tag drags, floating drag geometry, tag/bar hit resolution, sloppy focus, overlays | pure policy + runtime helpers |
+| `runtime/menu_process.blood` | external instantmenu process lifecycle (spawn/read/write/reap) | tested natively |
+| `ipc/ipc.blood` | wire types (`IpcCommand`, `Response`, snapshots), JSON encode/decode, version check, read-only `handle_query` | JSON shape is a stable external contract |
+| `ipc/ipc_server.blood` | Unix socket bind/adopt/poll, request routing onto model/actions/config/persist, test commands | linear FDs; bounded per tick |
+| `ipc/ctl.blood` | `instantwmctl` argv parse, socket request, response text/JSON formatting | CLI flags/action names stable |
+| `ui/bar.blood` | model-free bar scene: snapshots, tag/window/title colouring, status block layout, paint list, hit test | pure, no CoreState |
+| `ui/bar_runtime.blood` | `CoreState` -> `BarInputs`/`MonitorBarSnapshot`, widths via `TextMetrics`, `paint_bars*`, tray slots/menu, title drag order | bridge to backend bar windows |
+| `ui/paint.blood` | `PaintColor`, `TextRole`, `PaintItem` (Rect/Text/Blit), `PaintList`, baseline + RGBA nearest scaling | backend-neutral display list |
+| `ui/menu_ui.blood` | native tray-menu row model, filter/selection/key routing | used when tray menu is rendered by WM |
+| `backend/bar_list.blood` | fixed-capacity `Copy` bar window list | used in `std.cell.Cell` |
+
+### Backends and system integration
+
+| File | Owns | Notes |
+|---|---|---|
+| `backend/x11.blood` | `XcbHost` extern service, `WmEvent`/wire structs, event-kind constants/names | mirrors `x11_host.h` |
+| `backend/x11_backend.blood` | `X11Backend(handle)` layer implementing `Backend`, `X11TextMetrics`, event translation, grabs/drags, XEmbed tray bridge | mutable state in `std.cell.Cell`; `@repr(C)` mirrors |
+| `backend/wayland.blood` | `WlHost` extern service, Wayland wire structs/events, pure protocol policy (xdg positioner, layer reserves, idle, cursor, selection MIME, activation, text input, popup, capture, scale, buffer draw mode) | mirrors `wayland_host.h`; `wl_*` exports are called by backends/DRM |
+| `backend/wayland_backend.blood` | `WaylandBackend`/`WaylandTextMetrics` layers, `apply_wl_effect`, bar creation | uses `WlHost` |
+| `backend/wayland_scene.blood` | pure hit-test mirror of `wayland_core.c` (`WmwlSceneItem`, layer constants) | native test cross-checks C |
+| `backend/wayland_commit.blood` | pure surface attach/commit state machine mirroring `wayland_surface.c` | native test cross-checks snapshots |
+| `backend/selection.blood` | X11<->Wayland clipboard ownership and Wayland selection/DnD policy + packed C hook codes | C peers: `wayland_data.c`, `wayland_xwayland.c` |
+| `backend/monitor_policy.blood` | `[monitors]` patch resolution, mode matching, mirror fit ladder, output layout/compaction | pure data decisions |
+| `backend/xwayland.blood` | display parsing/paths, window classification, ICCCM WM_STATE, `_NET_WM_STATE` decode, `XwlHost` service | C peer: `wayland_xwayland.c` |
+| `backend/systray.blood` | XEmbed tray model/layout, atoms, C bridge (`@c_fn` callbacks + `XEmbedTrayCState`) | C peer: `x11_tray.c` |
+| `wayland_drm.blood` | pure DRM policy + `DrmHost`/`WaylandDrmBackend` | C peer: `wayland_drm.c` |
+| `dbus.blood` | flat Blood wrapper over `dbus_host.c` (`DbusHost` extern service, message/iterator helpers) | handles are opaque u64 |
+| `dbus_runtime.blood` | tray/portal connections, polling, SNI fetch/discovery, portal apply/rebind | bounded per tick |
+| `sni.blood` | `StatusNotifierItem` model, icon resolution, layout cells, DBusMenu decode, item calls | C peer via `DbusHost` |
+| `portal.blood` | GlobalShortcuts portal state machine, shortcut ids/chords/actions, session calls | |
+| `systray/icon_theme.blood` | freedesktop icon theme index/search/cache/decode | pure helpers + Fs |
+| `ui/menu_ui.blood` | native tray menu model/key handling | |
+
+### C host modules
+
+The C hosts are flat, handle-based shims; Blood never sees Xlib/xcb/Wayland/libdbus
+structs. Shared private interfaces live in `x11_host.h` / `wayland_host.h` (wire
+structs + prototypes), while implementations are split by subsystem:
+
+| C files | Role |
+|---|---|
+| `x11_core.c` | connection lifecycle, error counter, atom cache, event pump |
+| `x11_window.c` | configure/map/focus/raise/kill, properties, messages, bar/overlay windows |
+| `x11_input.c` | keymap/modmap, grabs, XInput2, cursor shapes |
+| `x11_draw.c` | Xft fonts, text decode/measure/draw, rect/image drawing, release |
+| `x11_randr.c` | RandR outputs/modes/CRTC apply |
+| `x11_tray.c` | XEmbed manager window/selection, live tray bridge |
+| `wayland_core.c` | display/socket setup, event loop, output bind, scene snapshot, hit test |
+| `wayland_surface.c` | wl_surface/compositor/region, subcompositor/subsurfaces |
+| `wayland_xdg.c` | xdg-shell wm_base/surface/toplevel/popup/positioner |
+| `wayland_desktop.c` | layer-shell, idle inhibit/notify, session lock, screencopy |
+| `wayland_desktop_ext.c` | presentation, viewporter, single-pixel, alpha, content-type, fifo, commit-timing, tearing, xdg-output/dialog/foreign/toplevel-drag |
+| `wayland_data.c` | data device manager, primary selection, drag-and-drop |
+| `wayland_input.c` | seat/keyboard/pointer/touch, key policy deferral, layer focus |
+| `wayland_input_ext.c` | relative pointer, pointer constraints/warp, keyboard-shortcuts inhibit, virtual keyboard/pointer, tablet |
+| `wayland_hostwin.c` | parent compositor connection + host window/cursor/seat/output listeners |
+| `wayland_render.c` | wl_shm buffers, GLES2 scene renderer, capture FBO |
+| `wayland_bar.c` | bar overlay fonts/fallback/text/fill drawing |
+| `wayland_xwayland.c` | XWayland display reservation, XWM, xwayland-shell, clipboard bridge |
+| `wayland_dmabuf.c` | linux-dmabuf import/feedback, linux-drm-syncobj explicit sync |
+| `wayland_xdg` helpers / `wayland_extra.c` | xdg-decoration, activation, cursor-shape, fractional-scale, text-input-v3, toplevel-icon |
+| `wayland_toplevel_ext.c`, `wayland_toplevel_icon.c`, `wayland_workspace.c`, `wayland_transient_seat.c`, `wayland_output_ext.c`, `wayland_protocols.c` | foreign toplevels, icons, ext-workspace, transient seat, output management/power, embedded generated protocol tables |
+| `wayland_window.c` | flat window ABI shared by Wayland surfaces and X11 windows |
+| `wayland_drm.c` | DRM/KMS/GBM/EGL/libinput/seat session |
+| `dbus_host.c` | libdbus-1 connection/message/iterator ownership (`wmdbus_*`) |
+| `host_text_util.c` | shared UTF-8 decode, icon role table, nomatch FIFO |
+| `*-protocol.c/.h`, `xdg-shell.xml`, etc. | generated/vendored protocol bindings (treat as read-only) |
+
+`@c_fn("wmwl_...")` / `@c_symbol("...")` names and `wm_*`/`wmwl_*`/`wmdbus_*`
+functions are the C ABI; keep Blood declarations and C definitions in sync.
+
+## 3. Core data flow
+
+```
+C host event pump (x11_core.c / wayland_core.c)
+  -> extern service XcbHost / WlHost (backend/x11.blood / backend/wayland.blood)
+  -> backend layer (X11Backend / WaylandBackend / WaylandDrmBackend)
+       translates wire events into BackendEvent
+  -> Runtime.handle_event (runtime/runtime.blood)
+       mutates CoreState via pure wm/* + layout/* functions
+       returns Vec<Effect>
+  -> Runtime.apply_effects
+       Effect::Spawn/ShellSpawn -> std.sys.Process
+       other Effect -> Backend.apply(effect)
+  -> backend layer -> C host op (wm_* / wmwl_*)
+```
+
+Secondary paths:
+
+- **Bars:** `Runtime` -> `paint_bars*` (`ui/bar_runtime.blood`) -> `BarInputs`
+  -> `build_bar_snapshot` -> `paint_snapshot` (`ui/bar.blood`) -> `PaintList`
+  -> `Backend.paint_bar` -> C draw (Xft or Wayland bar overlay).
+- **Keyboard:** C key event -> `BackendEvent.KeyPress` -> `handle_event` ->
+  `handle_keysym` (`core/keyboard.blood`) -> `KeyAction` -> `wm/actions.blood`
+  -> `Effect`s. On Wayland, `key_policy` withholds consumed keys from clients.
+- **IPC:** `instantwmctl` -> JSON over Unix socket -> `IpcServer` poll in
+  runtime loop -> `route_command` (`ipc/ipc_server.blood`) -> `IpcSnapshot`
+  (`ipc/ipc.blood`) / actions / config persist -> JSON `Response`.
+- **Status:** `ui/status_source.blood` child process (or clock) -> frames ->
+  `CoreState.ipc_status_text` -> bar status snapshot/paint; clicks go back via
+  stdin (`click_event_line`).
+- **Tray:** D-Bus watcher/item discovery (`dbus_runtime.blood`, `sni.blood`) ->
+  `Runtime.tray_items` -> bar slots; clicks -> SNI calls / DBusMenu menu
+  (`ui/menu_ui.blood` or external instantmenu via `wm/menus.blood`).
+- **Config reload:** IPC/runtime -> `reload_config` (`wm/desktop.blood`) ->
+  `apply_config_to_state` -> `apply_reload_side_effects` (runtime) re-grabs
+  bindings, repaints bars, reloads theme/layout/status.
+
+## 4. Effects, services and conventions
+
+- **Effect service** (`pub service Backend` / `TextMetrics` in
+  `runtime/backend.blood`): swapped in tests with `provide { FakeBackendLive }`
+  or `TextMetrics.Approx`; production provides `X11Backend`, `WaylandBackend`,
+  `WaylandDrmBackend` and matching text metrics layers.
+- **Extern services** wrap C shims: `XcbHost` (`backend/x11.blood`),
+  `WlHost` (`backend/wayland.blood`), `XwlHost` (`backend/xwayland.blood`),
+  `DrmHost` (`wayland_drm.blood`), `DbusHost` (`dbus.blood`). Host effects are
+  refused by the VM engine; they need the native engine.
+- **`std.cell.Cell`**: backend state that must mutate from inside an effect
+  service op is held in cells (see `backend/x11_backend.blood`,
+  `backend/wayland_backend.blood`, `wayland_drm.blood`). `bar_list.blood`
+  documents why backend records stay `Copy`.
+- **C hook convention:** pure Blood policy mirrors that C calls back into use a
+  `*_ref`/`*_fallback` reference implementation and an `*_apply`/`*_decide`
+  wrapper that consults the installed hook when present, falling back to the
+  reference before hooks are installed. Native tests compare both sides.
+- **Linear handles:** `Runtime`, `StatusSource`, `IpcServer`, `IpcPending`,
+  D-Bus handles and `std.os.Fd` are linear; close/consume them on every path
+  (`Runtime.close`, `StatusSource.close`, `IpcServer.close`).
+- **Stable identifiers:** see root `AGENTS.md`. Wire/ABI names (`wm_*`,
+  `wmwl_*`, `wmdbus_*`, IPC JSON keys, TOML keys, action strings, X11 atoms,
+  Wayland protocol interfaces, `@repr(C)` layouts) are not refactor targets.
+- **Naming:** full words in new code; `*_fixture_*` test helpers; no new
+  `fx_*`/`rtt_*`/`brt_*` prefixes. Legacy `fx_*` shared fixtures in
+  `test_fixtures_tests.blood` are queued for rename in
+  `docs/READABILITY-AUDIT.md`; `wl_*` in `backend/wayland.blood` is the
+  Wayland host-policy namespace (also queued for a clearer split).
+
+## 5. Tests, fuzz, benchmarks
+
+- **Test discovery:** any `*_tests.blood` file joins the test batch. Shared
+  fixtures live in `instantwm/test_fixtures_tests.blood` (suffix puts it in the
+  tests batch only; production builds skip it). It has no `test` blocks itself.
+- **Engines:**
+  - `--engine vm`: pure tests + `pkg/verify` model/property tests. Host-effect
+    tests are refused (expected). Current full run: picked=1066, executed=750,
+    refused=316, 0 failures.
+  - `--release --engine native` under Xvfb: real X11/Wayland/D-Bus/process
+    tests; current full run: picked=1066, executed=1054, refused=12, 0 failures
+    (exit status 2 is normal due to refusals).
+- **Verify models:** `wm/mode_model_tests.blood` (ClientMode),
+  `wm/verify_model_tests.blood` (tags), `runtime/hover_model_tests.blood`,
+  `runtime/drag_model_tests.blood`, `runtime/tag_drag_model_tests.blood`,
+  `runtime/scratchpad_runtime_tests.blood`, `layout/verify_tests.blood`,
+  `layout/verify_border_tests.blood`, `ui/verify_paint_tests.blood`. They project
+  a real `CoreState` fixture, run real functions, and let `pkg/verify` explore
+  transitions/invariants.
+- **Native host tests:** `backend/x11_backend_tests.blood`,
+  `backend/wayland_tests.blood`, `backend/xwayland_tests.blood`,
+  `backend/protocol_tests.blood`, `wayland_drm_tests.blood`, `sni_tests.blood`,
+  `dbus_runtime_tests.blood`, `runtime/menu_process_tests.blood`,
+  `bench/*_roundtrip_tests.blood`, etc. They create real X/headless Wayland
+  clients or compare C host snapshots with the pure Blood models.
+- **Fuzz/stress:** `fuzz/*_tests.blood` (VM tape/search based).
+- **Benchmarks:** `bench/README.md`; run `blood bench bench/layout_bench.blood`
+  etc; full harness `scripts/bench-runtime.sh` updates `docs/RUNTIME-PERF.md`.
+- **Screenshot/QA harness:** `scripts/README.md` (`capture_scenarios.sh`,
+  `analyze_screenshots.py`, `capture_cursor_shapes.sh`).
+
+Commands (from `instantwm/`, shared store passed explicitly):
+
+```sh
+BLOOD_CC=clang-19 blood check --db /home/benjamin/stuff/instantWM-blood/.blood
+BLOOD_CC=clang-19 blood test --engine vm --db /home/benjamin/stuff/instantWM-blood/.blood
+xvfb-run -a -s "-screen 0 1280x800x24" \
+  BLOOD_CC=clang-19 blood test --release --engine native --db /home/benjamin/stuff/instantWM-blood/.blood
+BLOOD_CC=clang-19 blood build --release --db /home/benjamin/stuff/instantWM-blood/.blood
+```
+
+## 6. How to change X
+
+### Add or change a named action
+
+1. Add the string + args/description in `wm/actions.blood` (`action_catalog`,
+   `action_overview_policy` if needed).
+2. Implement handling in `execute_named` (or add a private helper in the same
+   file / relevant `wm/*` module) returning `Vec<Effect>`.
+3. Add/adjust tests in `wm/actions_tests.blood` (and `config/config_tests.blood`
+   if default keybinds reference it). Action names are external identifiers:
+   don't rename existing ones.
+
+### Add a config key
+
+1. Add the field + default to the relevant struct in `config/config.blood` and
+   register it in `config_keys()` (section, field, `ConfigKind`/`ConfigSlot`).
+   This feeds `--print-config` (`core/startup.blood`) and runtime config keys.
+2. Decode/validate it in `config/config_toml.blood` (and template tests if
+   needed).
+3. Implement runtime get/set/toggle in `config/config_runtime.blood`; if a
+   reload is required, handle it in `wm/desktop.blood` (`apply_config_to_state`)
+   and `runtime/runtime.blood` (`apply_reload_side_effects`).
+4. Add tests in `config/config_tests.blood` / `wm/desktop_tests.blood`.
+
+### Add an IPC command or query
+
+1. Add the enum variant and wire shape in `ipc/ipc.blood`; implement read-only
+   queries in `handle_query` with an `IpcSnapshot` field if needed.
+2. Route mutating commands in `ipc/ipc_server.blood` (`route_command`), using
+   `wm/actions.blood`/model helpers and returning `(Response, Vec<Effect>)`.
+   Persisted edits go through `persist_*_edits` + `apply_persist_edits`.
+3. Update `ipc/ctl.blood` argv parsing + text formatting if `instantwmctl`
+   exposes it.
+4. Add tests in `ipc/ipc_tests.blood`, `ipc/ipc_server_tests.blood`,
+   `ipc/ctl_tests.blood`. Do not change existing JSON field/command names.
+
+### Add a Backend effect
+
+1. Add the variant to `Effect` in `core/model.blood` (or a `Backend` service
+   method with a default in `runtime/backend.blood` if it is an op, not data).
+2. Handle it in `runtime/runtime.blood` `apply_effects` if it needs process
+   spawning/special routing; otherwise it goes to `Backend.apply`.
+3. Implement in `backend/x11_backend.blood`, `backend/wayland_backend.blood`,
+   `wayland_drm.blood` (and `FakeBackendLive` in `runtime/backend.blood` for
+   tests). Add the C op + prototype in `x11_*.c`/`x11_host.h` or
+   `wayland_*.c`/`wayland_host.h` and declare it in the extern service.
+4. Add VM tests with `FakeBackendLive` and native tests where the wire/host
+   behavior matters.
+
+### Add or change a bar widget / paint item
+
+1. Model/snapshot/colour/hit-test changes: `ui/bar.blood` (pure; no CoreState).
+2. CoreState -> snapshot inputs, widths (`TextMetrics`), hover/tray wiring:
+   `ui/bar_runtime.blood`.
+3. New primitive: `ui/paint.blood` (`PaintItem`) + renderers in
+   `backend/x11_backend.blood`/`backend/wayland_backend.blood` and C draw code
+   (`x11_draw.c`, `wayland_bar.c`/`wayland_render.c`).
+4. Tests: `ui/bar_tests.blood`, `ui/bar_runtime_tests.blood`,
+   `ui/paint_tests.blood`, `ui/verify_paint_tests.blood`, native backend tests.
+
+### Change layout or insertion behavior
+
+1. Tree ops/presets/reconcile: `layout/layout.blood`.
+2. Layout command semantics: `layout/layout_manager.blood`.
+3. Drop targets/plans/hit testing: `layout/insertion_targets.blood` (keep the
+   memo/topology de-duplication invariants; see its header).
+4. Borders/gaps/z-order/fullscreen placement: `layout/arrange.blood`.
+5. Run `layout/layout_tests.blood`, `layout/insertion_targets_tests.blood`,
+   `layout/verify_tests.blood`, `layout/verify_border_tests.blood`, and
+   `bench/layout_bench.blood`.
+
+### Add a C host operation
+
+1. Declare in the extern service (`backend/x11.blood` `XcbHost`,
+   `backend/wayland.blood` `WlHost`, `backend/xwayland.blood` `XwlHost`,
+   `wayland_drm.blood` `DrmHost`, or `dbus.blood` `DbusHost`) with
+   `@c_symbol("wm_..."/"wmwl_..."/"wmdbus_...")`; keep the `wm_*`/`wmwl_*`
+   naming convention (ABI).
+2. Add the prototype to `x11_host.h` / `wayland_host.h` / `dbus_host.c` header
+   comment and implement in the owning C module (`x11_core/window/input/draw/
+   randr/tray.c`, `wayland_*.c`). New C files must be added to
+   `instantwm/package.blood` `c_sources`.
+3. If a `@repr(C)` record crosses the boundary, update both sides and the
+   `_Static_assert` layout checks in the header.
+4. Add a native test (Xvfb for X11; headless Wayland host for Wayland) and a VM
+   test for any pure translation in Blood.
+
+### Add tests / fixtures
+
+- Put unit tests beside the module as `<name>_tests.blood` with a short header
+  comment. Use `test_fixtures_tests.blood` for shared fixtures; new fixture
+  helpers should use descriptive names (e.g. `runtime_fixture_state`,
+  `mouse_fixture_state`) and be `pub` only when shared across files.
+- Pure logic tests run on VM; any `XcbHost`/`WlHost`/`DbusHost`/`Process` test
+  needs the native engine (and Xvfb for X11). Guard host tests with `provide`
+  and early-return when the display is unreachable, as existing tests do.
+- Property/model tests use `pkg/verify` (`impl verify.Model<State, Act>`); see
+  `runtime/hover_model_tests.blood` for the fixture/projection pattern.
+
+## 7. Existing docs index
+
+- [`../README.md`](../README.md) — overview, screenshots, build commands, benchmark.
+- [`../STATUS.md`](../STATUS.md) — implemented/remaining feature matrix.
+- [`../TECH-DEBT.md`](../TECH-DEBT.md) — known debt, lint baseline, deferred items.
+- [`../C-AUDIT.md`](../C-AUDIT.md) — C host audit details.
+- [`../PARITY.md`](../PARITY.md), [`../PROTOCOLS.md`](../PROTOCOLS.md) — Rust parity and Wayland protocol coverage.
+- [`../docs/BACKLOG.md`](../docs/BACKLOG.md), [`../docs/ITERATION.md`](../docs/ITERATION.md), [`../docs/RUNTIME-PERF.md`](../docs/RUNTIME-PERF.md), [`../docs/QA-FINDINGS.md`](../docs/QA-FINDINGS.md), [`../docs/RUST-PARITY-AUDIT-2.md`](../docs/RUST-PARITY-AUDIT-2.md).
+- [`../scripts/README.md`](../scripts/README.md) — worktree flow + screenshot harness.
+- [`../instantwm/bench/README.md`](../instantwm/bench/README.md) — benchmarks.
+- [`READABILITY-AUDIT.md`](READABILITY-AUDIT.md) — readability audit, renames performed/deferred.

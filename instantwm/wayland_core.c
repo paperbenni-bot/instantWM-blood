@@ -99,7 +99,7 @@ struct wl_client *surface_client(WmwlSurface *s) {
     return s->resource ? wl_resource_get_client(s->resource) : NULL;
 }
 
-static WmwlBar *bar_at(WmwlHost *h, int32_t x, int32_t y) {
+static WmwlBar *bar_at_point(WmwlHost *h, int32_t x, int32_t y) {
     for (int i = 0; i < h->bar_count; i++) {
         WmwlBar *b = &h->bars[i];
         if (x >= b->x && x < b->x + b->w && y >= b->y && y < b->y + b->h) return b;
@@ -117,7 +117,7 @@ static int surface_visible_at(WmwlSurface *s, int32_t x, int32_t y) {
 
 /* Topmost client surface under the point, or NULL. Bars occlude clients. */
 WmwlSurface *surface_at(WmwlHost *h, int32_t x, int32_t y) {
-    if (bar_at(h, x, y) != NULL) return NULL;
+    if (bar_at_point(h, x, y) != NULL) return NULL;
     WmwlSurface *s;
     /* overlay, top layers first. Within one layer render_scene paints the
      * list head to tail, so the tail is on top: hit test it first. */
@@ -144,7 +144,7 @@ WmwlSurface *surface_at(WmwlHost *h, int32_t x, int32_t y) {
 }
 
 uint32_t window_at(WmwlHost *h, int32_t x, int32_t y) {
-    WmwlBar *b = bar_at(h, x, y);
+    WmwlBar *b = bar_at_point(h, x, y);
     if (b != NULL) return b->id;
     WmwlSurface *s = surface_at(h, x, y);
     return s != NULL ? s->id : 0u;
@@ -633,7 +633,7 @@ int32_t wmwl_screen(uint64_t handle, WmwlScreen *out) {
     return 1;
 }
 
-static void pump(WmwlHost *h) {
+static void host_pump_events(WmwlHost *h) {
     if (h->display != NULL) {
         /* One dispatch of the server display per event-loop tick (counted
          * for benchmarks; the timeout is 0, so this does not block). */
@@ -648,7 +648,7 @@ static void pump(WmwlHost *h) {
 }
 
 /* Round-trip accounting for benchmarks: one tick per server-display dispatch
- * in pump() and per explicit wl_display_roundtrip (macro in wayland_host.h).
+ * in host_pump_events() and per explicit wl_display_roundtrip (macro in wayland_host.h).
  * Process-global like g_host. */
 static uint64_t g_round_trips;
 
@@ -661,7 +661,7 @@ void wmwl_reset_round_trips(void) { g_round_trips = 0; }
 int32_t wmwl_poll_event(uint64_t handle, WmwlEvent *ev) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || ev == NULL) return 0;
-    pump(h);
+    host_pump_events(h);
     xwl_process_pending(h);
     return pop_event(h, ev);
 }

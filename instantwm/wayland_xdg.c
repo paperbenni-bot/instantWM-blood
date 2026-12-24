@@ -540,7 +540,7 @@ static void xdg_surface_resource_destroy(struct wl_resource *res) {
  * The anchor/gravity wire enums are ordered enums (0..8), not bitfields.
  */
 
-static int pos_has_edge(uint32_t value, uint32_t edge) {
+static int positioner_has_edge(uint32_t value, uint32_t edge) {
     switch (edge) {
     case XDG_POSITIONER_ANCHOR_TOP:
         return value == XDG_POSITIONER_ANCHOR_TOP
@@ -562,7 +562,7 @@ static int pos_has_edge(uint32_t value, uint32_t edge) {
     return 0;
 }
 
-static uint32_t pos_invert_x(uint32_t v) {
+static uint32_t positioner_invert_x(uint32_t v) {
     switch (v) {
     case XDG_POSITIONER_ANCHOR_LEFT: return XDG_POSITIONER_ANCHOR_RIGHT;
     case XDG_POSITIONER_ANCHOR_RIGHT: return XDG_POSITIONER_ANCHOR_LEFT;
@@ -574,7 +574,7 @@ static uint32_t pos_invert_x(uint32_t v) {
     return v;
 }
 
-static uint32_t pos_invert_y(uint32_t v) {
+static uint32_t positioner_invert_y(uint32_t v) {
     switch (v) {
     case XDG_POSITIONER_ANCHOR_TOP: return XDG_POSITIONER_ANCHOR_BOTTOM;
     case XDG_POSITIONER_ANCHOR_BOTTOM: return XDG_POSITIONER_ANCHOR_TOP;
@@ -594,20 +594,20 @@ static WmwlRect positioner_geometry(const WmwlPositioner *p) {
     geo.h = p->height;
 
     int32_t ax;
-    if (pos_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_LEFT)) ax = p->anchor_x;
-    else if (pos_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_RIGHT)) ax = p->anchor_x + p->anchor_w;
+    if (positioner_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_LEFT)) ax = p->anchor_x;
+    else if (positioner_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_RIGHT)) ax = p->anchor_x + p->anchor_w;
     else ax = p->anchor_x + p->anchor_w / 2;
     int32_t ay;
-    if (pos_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_TOP)) ay = p->anchor_y;
-    else if (pos_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_BOTTOM)) ay = p->anchor_y + p->anchor_h;
+    if (positioner_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_TOP)) ay = p->anchor_y;
+    else if (positioner_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_BOTTOM)) ay = p->anchor_y + p->anchor_h;
     else ay = p->anchor_y + p->anchor_h / 2;
     geo.x += ax;
     geo.y += ay;
 
-    if (pos_has_edge(p->gravity, XDG_POSITIONER_GRAVITY_TOP)) geo.y -= geo.h;
-    else if (!pos_has_edge(p->gravity, XDG_POSITIONER_GRAVITY_BOTTOM)) geo.y -= geo.h / 2;
-    if (pos_has_edge(p->gravity, XDG_POSITIONER_GRAVITY_LEFT)) geo.x -= geo.w;
-    else if (!pos_has_edge(p->gravity, XDG_POSITIONER_GRAVITY_RIGHT)) geo.x -= geo.w / 2;
+    if (positioner_has_edge(p->gravity, XDG_POSITIONER_GRAVITY_TOP)) geo.y -= geo.h;
+    else if (!positioner_has_edge(p->gravity, XDG_POSITIONER_GRAVITY_BOTTOM)) geo.y -= geo.h / 2;
+    if (positioner_has_edge(p->gravity, XDG_POSITIONER_GRAVITY_LEFT)) geo.x -= geo.w;
+    else if (!positioner_has_edge(p->gravity, XDG_POSITIONER_GRAVITY_RIGHT)) geo.x -= geo.w / 2;
     return geo;
 }
 
@@ -624,8 +624,8 @@ static WmwlRect positioner_solve(WmwlPositioner p, WmwlRect target) {
     if ((off_l > 0 || off_r > 0)
         && (cur.constraint & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X)) {
         WmwlPositioner flipped = cur;
-        flipped.anchor = pos_invert_x(cur.anchor);
-        flipped.gravity = pos_invert_x(cur.gravity);
+        flipped.anchor = positioner_invert_x(cur.anchor);
+        flipped.gravity = positioner_invert_x(cur.gravity);
         WmwlRect ng = positioner_geometry(&flipped);
         int32_t nl = target.x - ng.x;
         int32_t nr = (ng.x + ng.w) - (target.x + target.w);
@@ -640,8 +640,8 @@ static WmwlRect positioner_solve(WmwlPositioner p, WmwlRect target) {
     if ((off_t > 0 || off_b > 0)
         && (cur.constraint & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y)) {
         WmwlPositioner flipped = cur;
-        flipped.anchor = pos_invert_y(cur.anchor);
-        flipped.gravity = pos_invert_y(cur.gravity);
+        flipped.anchor = positioner_invert_y(cur.anchor);
+        flipped.gravity = positioner_invert_y(cur.gravity);
         WmwlRect ng = positioner_geometry(&flipped);
         int32_t nt = target.y - ng.y;
         int32_t nb = (ng.y + ng.h) - (target.y + target.h);
