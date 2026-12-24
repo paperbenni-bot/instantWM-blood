@@ -57,10 +57,8 @@ pub struct CoreState {
     pub config_errors: Vec<str>,
     /// Index of the active XKB keyboard layout.
     pub kbd_active: u64,
-    /// Client geometries saved when overview opened so floating/transient
-    /// windows return to their pre-overview positions on exit (Rust
-    /// OverviewState.restore_geometry).
-    pub overview_restore: Vec<(u32, Rect)>,
+    /// Captured overview card press gesture (Rust OverviewCardDrag).
+    pub overview_drag: Option<OverviewCardDrag>,
 }
 
 pub fn CoreState.new(move model: Model, move cfg: EffectiveConfig) -> CoreState {
@@ -79,7 +77,7 @@ pub fn CoreState.new(move model: Model, move cfg: EffectiveConfig) -> CoreState 
         status_click_events: false,
         config_errors: [],
         kbd_active: 0,
-        overview_restore: [],
+        overview_drag: Option<OverviewCardDrag>.None,
     }
 }
 
@@ -142,17 +140,53 @@ pub fn CoreState.visible_content_rect(s: CoreState) -> Rect {
     CoreState.work_rect(s)
 }
 
-/// Overview: save the current view, project all tags, on the selected monitor.
+/// Overview: capture window_order, per-window restore geometry, active card
+/// and pointer history on the selected monitor, then project every tag. No
+/// focus effect is emitted: the real selection stays where it was until exit.
 pub fn CoreState.enter_overview(mut s: CoreState) -> Vec<Effect> {
     if s.mode == .Overview { return [] }
     let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return [] }
     let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
     if mon.overview.is_some() { return [] }
-    mon.overview = .Some(OverviewState { saved_tags: Monitor.selected_tags(mon), saved_selected: mon.selected })
-    let saved: Vec<(u32, Rect)> = []
-    for c in mon.clients.view_of() { saved.push((c.win, c.geo)) }
-    s.overview_restore = move saved
-    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    let projected = overview_all_tags(mon.clone())
+    let saved_tags = Monitor.selected_tags(mon.clone())
+    let saved_selected = mon.selected
+    let window_order = initial_window_order(mon.clone(), projected)
+    let active_window: Option<u32> = match saved_selected {
+        .Some(win) => if window_order.contains(win) {
+            Option<u32>.Some(win)
+        } else {
+            match window_order.get_cloned(0) {
+                .Some(first) => Option<u32>.Some(first),
+                .None => Option<u32>.None,
+            }
+        },
+        .None => match window_order.get_cloned(0) {
+            .Some(first) => Option<u32>.Some(first),
+            .None => Option<u32>.None,
+        },
+    }
+    let restore_geometry: Vec<(u32, Rect)> = []
+    for win in window_order.view_of() {
+        match Monitor.client_index(mon.clone(), win.clone()) {
+            .Some(ci) => match mon.clients.get_cloned(ci) {
+                .Some(c) => restore_geometry.push((win.clone(), c.geo)),
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    let mon2 = mon
+    mon2.overview = Option<OverviewState>.Some(OverviewState {
+        saved_tags,
+        saved_selected,
+        window_order,
+        restore_geometry,
+        active_window,
+        last_pointer_position: Option<Point>.None,
+    })
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
+    s.overview_drag = Option<OverviewCardDrag>.None
     s.mode = .Overview
     []
 }
@@ -160,83 +194,115 @@ pub fn CoreState.enter_overview(mut s: CoreState) -> Vec<Effect> {
 @derive(Copy)
 pub enum OverviewExit { RestorePrevious, ToSelectedWindow }
 
+/// Leave overview in Rust order: cancel any card gesture, resolve the target
+/// card/tag from the overview-local selection, restore pre-overview geometry,
+/// commit the view, then apply real focus and z-order sync.
 pub fn CoreState.exit_overview(mut s: CoreState, how: OverviewExit) -> Vec<Effect> {
     if s.mode != .Overview { return [] }
+    s.overview_drag = Option<OverviewCardDrag>.None
     let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return [] }
     let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
-    let ov = match mon.overview { .Some(o) => o, .None => return [] }
+    let state = match mon.overview.clone() { .Some(o) => o, .None => return [] }
     let mon_id = mon.id
-    let requested = match how {
+    let previous_focus = CoreState.selected_window(s)
+    let requested: Option<u32> = match how {
         .RestorePrevious => Option<u32>.None,
-        .ToSelectedWindow => mon.selected,
-    }
-    // Confirming the selected overview card must also switch the view to the
-    // tag(s) that card lives on (Rust exit_overview(ToSelectedWindow) commits
-    // the overview's active window tags, not just focus).
-    let target_mask = match how {
-        .RestorePrevious => Monitor.selected_tags(mon.clone()),
-        .ToSelectedWindow => match mon.selected {
-            .Some(win) => match CoreState.client(s.clone(), win) {
-                .Some(c) => {
-                    let tags = tag_without_scratchpad(c.tags)
-                    if tags != 0 { tag_raw(tags) } else { Monitor.selected_tags(mon.clone()) }
-                },
-                .None => Monitor.selected_tags(mon.clone()),
-            },
-            .None => Monitor.selected_tags(mon.clone()),
-        },
-    }
-    mon.overview = .None
-    match how {
-        .RestorePrevious => {
-            mon.set_selected_tags_with_history(ov.saved_tags)
-        }
         .ToSelectedWindow => {
-            if target_mask != Monitor.selected_tags(mon.clone()) {
-                mon.set_selected_tags_with_history(target_mask)
+            let picked: Option<u32> = .None
+            match state.active_window {
+                .Some(win) => match Model.client_location(s.model.clone(), win) {
+                    .Some((owner_index, _)) => {
+                        let owner_id = match s.model.monitors.get_cloned(owner_index) {
+                            .Some(owner) => owner.id,
+                            .None => 0u64,
+                        }
+                        if owner_id == mon_id { picked = Option<u32>.Some(win) }
+                    }
+                    .None => {}
+                },
+                .None => {}
+            }
+            match picked {
+                .Some(win) => Option<u32>.Some(win),
+                .None => mon.selected,
             }
         }
     }
-    // Restore pre-overview client geometry: arrange programs the overview
-    // card origins into client.geo, and unlike tiled windows a floating
-    // window is not repositioned by the next tiled arrange, so without this
-    // it would stay parked at its card corner/size after leaving overview.
+    let restore_mask = Monitor.selected_tags(mon.clone())
+    let target_mask = match how {
+        .RestorePrevious => if state.saved_tags != 0 { state.saved_tags } else { restore_mask },
+        .ToSelectedWindow => {
+            let card_tags = 0u32
+            match requested {
+                .Some(win) => match CoreState.client(s.clone(), win) {
+                    .Some(c) => card_tags = tag_raw(tag_without_scratchpad(c.tags)),
+                    .None => {}
+                },
+                .None => {}
+            }
+            if card_tags != 0 { card_tags } else { restore_mask }
+        }
+    }
+    let mon2 = mon
+    mon2.overview = Option<OverviewState>.None
+    match how {
+        .RestorePrevious => {
+            if state.saved_tags != 0 && Monitor.selected_tags(mon2.clone()) != state.saved_tags {
+                mon2.set_selected_tags_with_history(state.saved_tags)
+            }
+        }
+        .ToSelectedWindow => {
+            if target_mask != 0 && target_mask != Monitor.selected_tags(mon2.clone()) {
+                mon2.set_selected_tags_with_history(target_mask)
+            }
+        }
+    }
+    // Restore every snapshotted card geometry, not just floating ones: the
+    // overview rewrote client.geo while cards moved. The Configure effects are
+    // emitted before focus/raise so the backend observes the restored rects.
     let geometry_fx: Vec<Effect> = []
-    let restore = s.overview_restore.clone()
-    for item in restore.view_of() {
+    for item in state.restore_geometry.view_of() {
         let win = item.0
         let rect = item.1
-        match Monitor.client_index(mon.clone(), win) {
-            .Some(ci) => match mon.clients.get_cloned(ci) {
+        match Monitor.client_index(mon2.clone(), win) {
+            .Some(ci) => match mon2.clients.get_cloned(ci) {
                 .Some(c) => {
                     let cc = c
                     Client.update_geometry(mut cc, rect)
-                    let is_floating = ClientMode.is_normal_floating(cc.mode)
-                    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
-                    if is_floating {
-                        geometry_fx.push(.Configure { win, rect })
-                    }
-                },
+                    mon2.clients = clients_replace_at(std.mem.take(mut mon2.clients), ci, cc)
+                    geometry_fx.push(.Configure { win, rect })
+                }
                 .None => {}
             },
             .None => {}
         }
     }
-    s.overview_restore = []
-    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
+    s.overview_drag = Option<OverviewCardDrag>.None
     s.mode = .Default
-    // Rust exit_overview focuses after restoring the projected view: None
-    // (RestorePrevious) resolves MRU/first-visible, ToSelectedWindow resolves
-    // the active card. The view handoff must never leave focus on a window
-    // that the restored view hides.
+    // Focus/handoff happens only after the overview projection is gone and
+    // geometry/tags are restored: None (cancel) resolves MRU/first-visible on
+    // the restored view; the active card (confirm) is requested explicitly.
     let focus_mon = if Model.monitor_index(s.model, s.model.selected_mon).is_some() {
         s.model.selected_mon
     } else {
         mon_id
     };
-    let focus_fx = focus_resolve_commit(mut s, focus_mon, requested)
+    let focus_fx = focus_resolve_commit_previous(mut s, focus_mon, previous_focus, requested)
+    let has_raise = false
+    for e in focus_fx.view_of() {
+        match e.clone() {
+            .RaiseWin(_) => has_raise = true,
+            _ => {}
+        }
+    }
     let out = geometry_fx
     for e in focus_fx.view_of() { out.push(e.clone()) }
+    // The projected overview z-order disappears with the mode; re-assert the
+    // normal layer order even when focus itself did not change.
+    if !has_raise {
+        for e in z_order_sync_effects(s.model.clone()).view_of() { out.push(e.clone()) }
+    }
     out
 }
 

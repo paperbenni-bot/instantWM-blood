@@ -1,23 +1,25 @@
 namespace instantwm
 
-// Overview mode: arrangement, navigation and projection.
+// Overview mode: card state, arrangement, navigation, hover and gestures.
 // Ported from Rust src/overview.rs.
 //
 // The overview projects EVERY tag of the selected monitor and lays its
 // eligible clients out as a staggered card field. Card sizes are preserved
 // (only origins move), so every card keeps an exposed activation corner.
 //
-// Known model gap (reported, model.blood is outside this port's scope):
-// Monitor.visible_tags returns `overview.saved_tags` while Rust returns the
-// overview's projected all-tags mask, and OverviewState only stores
-// saved_tags/saved_selected - Rust also keeps window_order, restore_geometry
-// and active_window. This port therefore derives the card order from the
-// monitor stack and uses Monitor.selected as the active card.
+// Overview owns a private card selection (`OverviewState.active_window`).
+// Pointer hover and directional navigation update only that state; they never
+// write `Monitor.selected` or project `FocusWin` to clients. Confirming or
+// cancelling exits the overview first and then commits tags, geometry and
+// focus in Rust order.
 
 pub const OVERVIEW_MODE_NAME: str = "overview"
 
 /// Sort key that places clients without an ordinary tag after tagged ones.
 const UNTAGGED_SORT_KEY: u32 = 4294967295u32
+
+/// XKB keysym for ISO_Left_Tab (Shift+Tab on X11).
+const XK_ISO_LEFT_TAB: u32 = 65056u32
 
 /// Ordinary tag mask of every tag a monitor knows.
 pub fn overview_all_tags(mon: Monitor) -> u32 {
@@ -37,16 +39,117 @@ fn overview_eligible(c: Client, projected: u32) -> bool {
     Client.is_visible(c, projected) && !is_edge_scratchpad(c)
 }
 
+fn overview_abs(v: i32) -> i32 {
+    if v < 0 { 0 - v } else { v }
+}
+
+/// Compositor-owned card press gesture (Rust OverviewCardDrag). A release
+/// inside the threshold selects the card, a predominantly upward drag closes
+/// it, and every other drag cancels without leaving overview.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct OverviewCardDrag {
+    pub window: u32,
+    pub button: u8,
+    pub start: Point,
+    pub last: Point,
+    pub threshold: i32,
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum OverviewCardAction {
+    Select(u32),
+    Close(u32),
+    Cancel,
+}
+
+pub fn OverviewCardDrag.new(window: u32, button: u8, start: Point, threshold: i32) -> OverviewCardDrag {
+    OverviewCardDrag {
+        window,
+        button,
+        start,
+        last: start,
+        threshold: if threshold < 1 { 1 } else { threshold },
+    }
+}
+
+/// Record motion and report a close-threshold transition, if one occurred.
+pub fn OverviewCardDrag.update(mut drag: OverviewCardDrag, root: Point) -> (OverviewCardDrag, Option<bool>) {
+    let was_armed = OverviewCardDrag.close_armed(drag)
+    drag.last = root
+    let is_armed = OverviewCardDrag.close_armed(drag)
+    let transition: Option<bool> = if was_armed != is_armed { .Some(is_armed) } else { .None }
+    (drag, transition)
+}
+
+pub fn OverviewCardDrag.close_armed(drag: OverviewCardDrag) -> bool {
+    let dx = drag.last.x - drag.start.x
+    let up = drag.start.y - drag.last.y
+    up >= drag.threshold && up >= overview_abs(dx)
+}
+
+pub fn OverviewCardDrag.action(drag: OverviewCardDrag) -> OverviewCardAction {
+    let dx = drag.last.x - drag.start.x
+    let dy = drag.last.y - drag.start.y
+    if overview_abs(dx) < drag.threshold && overview_abs(dy) < drag.threshold {
+        OverviewCardAction.Select(drag.window)
+    } else if OverviewCardDrag.close_armed(drag) {
+        OverviewCardAction.Close(drag.window)
+    } else {
+        OverviewCardAction.Cancel
+    }
+}
+
+/// What a plain overview key means while overview owns the keyboard.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum OverviewKeyAction {
+    Left,
+    Right,
+    Up,
+    Down,
+    Next,
+    Previous,
+    Confirm,
+    Cancel,
+}
+
+/// Map an unmodified navigation/confirm/cancel key to its overview action.
+/// Modified chords keep going through the regular binding table.
+pub fn overview_key_action(keysym: u32, cleaned_mods: u16) -> Option<OverviewKeyAction> {
+    if cleaned_mods == 0u16 {
+        if keysym == XK_ESCAPE { return .Some(.Cancel) }
+        if keysym == XK_RETURN { return .Some(.Confirm) }
+        if keysym == XK_LEFT { return .Some(.Left) }
+        if keysym == XK_RIGHT { return .Some(.Right) }
+        if keysym == XK_UP { return .Some(.Up) }
+        if keysym == XK_DOWN { return .Some(.Down) }
+        if keysym == XK_TAB { return .Some(.Next) }
+        if keysym == XK_ISO_LEFT_TAB { return .Some(.Previous) }
+    }
+    if cleaned_mods == MOD_SHIFT && keysym == XK_TAB {
+        return .Some(.Previous)
+    }
+    Option<OverviewKeyAction>.None
+}
+
 /// Rust initial_window_order: eligible clients grouped by their first tag,
-/// stable within a group by adoption index.
-fn initial_window_order(mon: Monitor, projected: u32) -> Vec<u32> {
+/// stable within a group by monitor focus-stack order (newest first, as Rust's
+/// OrderedClients walks Monitor.stack).
+pub fn initial_window_order(mon: Monitor, projected: u32) -> Vec<u32> {
     let keyed: Vec<(u32, u64, u32)> = []
     let index: u64 = 0
-    for c in mon.clients.view_of() {
-        if overview_eligible(c.clone(), projected) {
-            let first = tag_number_of_single(tag_without_scratchpad(c.tags))
-            let tag = if first == 0 { UNTAGGED_SORT_KEY } else { first }
-            keyed.push((tag, index, c.win))
+    for win in mon.stack.view_of() {
+        match Monitor.client_index(mon.clone(), win) {
+            .Some(ci) => match mon.clients.get_cloned(ci) {
+                .Some(c) => {
+                    if overview_eligible(c.clone(), projected) {
+                        let first = tag_number_of_single(tag_without_scratchpad(c.tags))
+                        let tag = if first == 0 { UNTAGGED_SORT_KEY } else { first }
+                        keyed.push((tag, index, c.win))
+                    }
+                }
+                .None => {}
+            },
+            .None => {}
         }
         index += 1
     }
@@ -62,29 +165,80 @@ fn initial_window_order(mon: Monitor, projected: u32) -> Vec<u32> {
     out
 }
 
-/// Bottom-to-top card order. The monitor stack (stable adoption/focus order)
-/// is the preferred order, exactly like Rust's captured window_order; any
-/// eligible client missing from it follows in first-tag order.
-pub fn overview_card_order(m: Model, mon_id: u64) -> Vec<u32> {
-    let mon = match Model.monitor_index(m, mon_id) {
-        .Some(i) => match m.monitors.get_cloned(i) { .Some(x) => x, .None => return [] },
-        .None => return [],
-    }
+fn eligible_order(mon: Monitor, preferred: Vec<u32>) -> Vec<u32> {
     let projected = overview_all_tags(mon.clone())
     let out: Vec<u32> = []
-    for win in mon.stack.view_of() {
-        match Monitor.client_index(mon.clone(), win) {
-            .Some(ci) => match mon.clients.get_view(ci) {
-                .Some(c) => if overview_eligible(c, projected) && !out.contains(win) { out.push(win) },
+    for win in preferred.view_of() {
+        match Monitor.client_index(mon.clone(), win.clone()) {
+            .Some(ci) => match mon.clients.get_cloned(ci) {
+                .Some(c) => if overview_eligible(c, projected) { out.push(win.clone()) },
                 .None => {}
             },
             .None => {}
         }
     }
-    for win in initial_window_order(mon.clone(), projected).view_of() {
-        if !out.contains(win) { out.push(win) }
+    out
+}
+
+fn card_order_from_state(mon: Monitor, state: OverviewState) -> Vec<u32> {
+    let projected = overview_all_tags(mon.clone())
+    let out: Vec<u32> = []
+    for win in state.window_order.view_of() {
+        match Monitor.client_index(mon.clone(), win.clone()) {
+            .Some(ci) => match mon.clients.get_cloned(ci) {
+                .Some(c) => {
+                    if overview_eligible(c, projected) && !out.contains(win) { out.push(win.clone()) }
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    for win in mon.stack.view_of() {
+        match Monitor.client_index(mon.clone(), win.clone()) {
+            .Some(ci) => match mon.clients.get_cloned(ci) {
+                .Some(c) => {
+                    if overview_eligible(c, projected) && !out.contains(win) { out.push(win.clone()) }
+                }
+                .None => {}
+            },
+            .None => {}
+        }
     }
     out
+}
+
+/// Bottom-to-top card order. With overview active the saved window_order wins
+/// (filtered by current eligibility); newly eligible clients are appended in
+/// focus-stack order. Without overview state the stack order is used.
+pub fn overview_card_order(m: Model, mon_id: u64) -> Vec<u32> {
+    let mon = match Model.monitor_index(m, mon_id) {
+        .Some(i) => match m.monitors.get_cloned(i) { .Some(x) => x, .None => return [] },
+        .None => return [],
+    }
+    match mon.overview.clone() {
+        .Some(state) => card_order_from_state(mon, state),
+        .None => card_order_from_state(mon, OverviewState {
+            saved_tags: 0u32,
+            saved_selected: Option<u32>.None,
+            window_order: [],
+            restore_geometry: [],
+            active_window: Option<u32>.None,
+            last_pointer_position: Option<Point>.None,
+        }),
+    }
+}
+
+/// Overview-local selected card. Falls back to the real monitor selection
+/// only when no overview session is active.
+pub fn overview_active_window(s: CoreState) -> Option<u32> {
+    match CoreState.selected_monitor(s) {
+        .Some(mon) => match mon.overview {
+            .Some(state) => state.active_window,
+            .None => mon.selected,
+        },
+        .None => Option<u32>.None,
+    }
 }
 
 /// Columns/rows of the card grid: the aspect ratio of the work area decides
@@ -227,19 +381,49 @@ pub fn grid_neighbor(windows: Vec<u32>, active: Option<u32>, dir: Direction, wor
     }
 }
 
-/// Arrange the overview card field for one monitor. Returns the moves only;
-/// borders, gaps and the tiling tree are bypassed while overview projects.
+/// Arrange the overview card field for one monitor. Updates the overview
+/// state (restore_geometry snapshots, reconciled window_order/active_window)
+/// and the model client geometry, returning the moves for the backend.
+/// Borders, gaps and the tiling tree are bypassed while overview projects.
 pub fn overview_arrange(mut m: Model, mon_id: u64) -> Vec<LayoutOutput> {
-    let mon = match Model.monitor_index(m, mon_id) {
-        .Some(i) => match m.monitors.get_cloned(i) { .Some(x) => x, .None => return [] },
-        .None => return [],
+    let mi = match Model.monitor_index(m, mon_id) { .Some(i) => i, .None => return [] }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let state0 = match mon.overview.clone() { .Some(s) => s, .None => return [] }
+    let projected = overview_all_tags(mon.clone())
+    let state = state0
+    // Snapshot the pre-overview geometry of cards that became visible after
+    // entry exactly once (Rust compute's entry().or_insert()).
+    for c in mon.clients.view_of() {
+        if overview_eligible(c.clone(), projected) {
+            let known = false
+            for item in state.restore_geometry.view_of() {
+                if item.0 == c.win { known = true }
+            }
+            if !known { state.restore_geometry.push((c.win, c.geo)) }
+        }
     }
-    let windows = overview_card_order(m.clone(), mon_id)
-    if windows.is_empty() { return [] }
+    let windows = card_order_from_state(mon.clone(), state.clone())
+    state.window_order = windows.clone()
+    let active_valid = match state.active_window {
+        .Some(active) => windows.contains(active),
+        .None => false,
+    }
+    if !active_valid {
+        state.active_window = match windows.get_cloned(0) {
+            .Some(first) => Option<u32>.Some(first),
+            .None => Option<u32>.None,
+        }
+    }
+    if windows.is_empty() {
+        let mon2 = mon
+        mon2.overview = Option<OverviewState>.Some(state)
+        m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon2)
+        return []
+    }
     let sizes: Vec<Size> = []
     for win in windows.view_of() {
-        match Monitor.client_index(mon.clone(), win) {
-            .Some(ci) => match mon.clients.get_view(ci) {
+        match Monitor.client_index(mon.clone(), win.clone()) {
+            .Some(ci) => match mon.clients.get_cloned(ci) {
                 .Some(c) => {
                     let w = if c.geo.w < 1 { 1 } else { c.geo.w }
                     let h = if c.geo.h < 1 { 1 } else { c.geo.h }
@@ -252,7 +436,7 @@ pub fn overview_arrange(mut m: Model, mon_id: u64) -> Vec<LayoutOutput> {
     }
     let work = Monitor.work_rect(mon.clone())
     let active_index: u64 = 0
-    match mon.selected {
+    match state.active_window {
         .Some(sel) => {
             let i: u64 = 0
             for win in windows.view_of() {
@@ -270,9 +454,23 @@ pub fn overview_arrange(mut m: Model, mon_id: u64) -> Vec<LayoutOutput> {
             .Some(r) => r,
             .None => Rect { x: work.x, y: work.y, w: 1, h: 1 },
         }
-        out.push(LayoutOutput { win: win, rect })
+        out.push(LayoutOutput { win: win.clone(), rect })
         i += 1
     }
+    // Keep model client geometry in sync with the projected card positions:
+    // hover/card hit tests and IPC queries read client.geo.
+    let out_clients: Vec<Client> = []
+    for c in mon.clients.view_of() {
+        let cc = c.clone()
+        for mv in out.view_of() {
+            if mv.win == cc.win { Client.update_geometry(mut cc, mv.rect) }
+        }
+        out_clients.push(move cc)
+    }
+    let mon2 = mon
+    mon2.clients = move out_clients
+    mon2.overview = Option<OverviewState>.Some(state)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon2)
     out
 }
 
@@ -297,24 +495,136 @@ pub fn overview_has_cards(m: Model, mon_id: u64) -> bool {
     !overview_card_order(m, mon_id).is_empty()
 }
 
-/// Move the overview selection in a direction (Rust overview::focus_direction).
+/// Move the overview's private selection in a direction (Rust focus_direction).
+/// Never writes Monitor.selected or projects FocusWin while overview is open.
 pub fn overview_focus_direction(mut s: CoreState, dir: Direction) -> Vec<Effect> {
     if s.mode != .Overview { return [] }
-    let mon = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
-    let windows = overview_card_order(s.model.clone(), mon.id)
-    let target = grid_neighbor(windows, mon.selected, dir, Monitor.work_rect(mon.clone()))
-    match target {
-        .Some(win) => focus_resolve_commit(mut s, mon.id, Option<u32>.Some(win)),
-        .None => [],
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let state0 = match mon.overview.clone() { .Some(st) => st, .None => return [] }
+    let state = state0
+    let windows = eligible_order(mon.clone(), state.window_order.clone())
+    let active = match state.active_window {
+        .Some(win) => Option<u32>.Some(win),
+        .None => mon.selected,
     }
+    let target = grid_neighbor(windows, active, dir, Monitor.work_rect(mon.clone()))
+    match target {
+        .Some(win) => {
+            state.active_window = Option<u32>.Some(win)
+            let mon2 = mon
+            mon2.overview = Option<OverviewState>.Some(state)
+            s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
+        }
+        .None => {}
+    }
+    []
 }
 
-/// Pointer hover over the overview field selects the topmost card under the
-/// point without sending focus to the application (Rust hover_window).
-pub fn overview_hover_at(mut s: CoreState, x: i32, y: i32) -> Vec<Effect> {
+/// Cycle the overview selection through window_order (Tab / focus_stack).
+pub fn overview_focus_cycle(mut s: CoreState, forward: bool) -> Vec<Effect> {
     if s.mode != .Overview { return [] }
-    let mon = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
-    if !Rect.contains_point(mon.rect, Point { x, y }) { return [] }
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let state0 = match mon.overview.clone() { .Some(st) => st, .None => return [] }
+    let state = state0
+    let windows = eligible_order(mon.clone(), state.window_order.clone())
+    if windows.is_empty() { return [] }
+    let index: i64 = -1
+    match state.active_window {
+        .Some(active) => {
+            let i: u64 = 0
+            for win in windows.view_of() {
+                if win == active { index = i.to_i64() }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    let count = windows.len()
+    let next: u64 = if forward {
+        if index < 0 { 0u64 } else { ((index + 1).to_u64()) % count }
+    } else {
+        if index <= 0 { count - 1 } else { index.to_u64() - 1 }
+    }
+    match windows.get_cloned(next) {
+        .Some(win) => {
+            state.active_window = Option<u32>.Some(win)
+            let mon2 = mon
+            mon2.overview = Option<OverviewState>.Some(state)
+            s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
+        }
+        .None => {}
+    }
+    []
+}
+
+/// Rust hover_window: update the overview-local selection from pointer motion
+/// without sending keyboard focus to the hovered application. Returns whether
+/// the selection changed.
+pub fn overview_hover_window(mut s: CoreState, hovered_window: Option<u32>, pointer_position: Option<Point>) -> bool {
+    if s.mode != .Overview { return false }
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return false }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    let state0 = match mon.overview.clone() { .Some(st) => st, .None => return false }
+    let state = state0
+    let projected = overview_all_tags(mon.clone())
+    let target: Option<u32> = .None
+    match hovered_window {
+        .Some(win) => match Monitor.client_index(mon.clone(), win) {
+            .Some(ci) => match mon.clients.get_cloned(ci) {
+                .Some(c) => if overview_eligible(c, projected) { target = Option<u32>.Some(win) },
+                .None => {}
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    let same_position = false
+    match pointer_position {
+        .Some(p) => match state.last_pointer_position {
+            .Some(last) => if last == p { same_position = true },
+            .None => {}
+        },
+        .None => {}
+    }
+    let changed = false
+    let dirty = false
+    if !same_position {
+        match pointer_position {
+            .Some(p) => {
+                state.last_pointer_position = Option<Point>.Some(p)
+                dirty = true
+            }
+            .None => {}
+        }
+        match target {
+            .None => {}
+            .Some(win) => {
+                let same_target = match state.active_window {
+                    .Some(active) => active == win,
+                    .None => false,
+                }
+                if !same_target {
+                    state.active_window = Option<u32>.Some(win)
+                    changed = true
+                    dirty = true
+                }
+            }
+        }
+    }
+    if dirty {
+        let mon2 = mon
+        mon2.overview = Option<OverviewState>.Some(state)
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
+    }
+    changed
+}
+
+/// Topmost eligible overview card under a root point on the selected monitor.
+pub fn overview_card_at_point(s: CoreState, point: Point) -> Option<u32> {
+    let mon = match CoreState.selected_monitor(s) { .Some(m) => m, .None => return Option<u32>.None }
+    if !Rect.contains_point(mon.rect, point) { return Option<u32>.None }
     let projected = overview_all_tags(mon.clone())
     let z = overview_z_order(s.model.clone(), mon.id)
     let target: Option<u32> = .None
@@ -325,9 +635,8 @@ pub fn overview_hover_at(mut s: CoreState, x: i32, y: i32) -> Vec<Effect> {
         match Monitor.client_index(mon.clone(), win) {
             .Some(ci) => match mon.clients.get_cloned(ci) {
                 .Some(c) => {
-                    if overview_eligible(c.clone(), projected) && Rect.contains_point(c.geo, Point { x, y }) {
-                        target = .Some(win)
-                        break
+                    if overview_eligible(c.clone(), projected) && Rect.contains_point(c.geo, point) {
+                        return Option<u32>.Some(win)
                     }
                 }
                 .None => {}
@@ -335,54 +644,141 @@ pub fn overview_hover_at(mut s: CoreState, x: i32, y: i32) -> Vec<Effect> {
             .None => {}
         }
     }
-    match target {
-        .Some(win) => {
-            let mi = match Model.monitor_index(s.model, mon.id) { .Some(i) => i, .None => return [] }
-            let mon2 = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
-            if mon2.selected == .Some(win) { return [] }
-            mon2.selected = .Some(win)
-            s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
-            []
+    target
+}
+
+/// Pointer hover over the overview field selects the topmost card under the
+/// point without sending focus to the application (Rust hover_window).
+pub fn overview_hover_at(mut s: CoreState, x: i32, y: i32) -> Vec<Effect> {
+    if s.mode != .Overview { return [] }
+    let point = Point { x, y }
+    let target = overview_card_at_point(s.clone(), point)
+    let _ = overview_hover_window(mut s, target, Option<Point>.Some(point))
+    []
+}
+
+/// Keep the overview emphasis aligned with a real focus change (Rust
+/// follow_focus). Focused windows outside the captured card order are ignored.
+pub fn overview_apply_follow_focus(mut mon: Monitor, focused: Option<u32>) {
+    match mon.overview.clone() {
+        .Some(state0) => {
+            let state = state0
+            match focused {
+                .Some(win) => {
+                    if state.window_order.contains(win) && state.active_window != Option<u32>.Some(win) {
+                        state.active_window = Option<u32>.Some(win)
+                    }
+                }
+                .None => {}
+            }
+            mon.overview = Option<OverviewState>.Some(state)
         }
-        .None => [],
+        .None => {}
     }
 }
 
-/// Confirm overview: commit the selected card's tag view, leave overview and
-/// focus the card (Rust exit_overview(ToSelectedWindow) plus commit tags).
-pub fn overview_confirm(mut s: CoreState) -> Vec<Effect> {
-    if s.mode != .Overview { return [] }
-    let mon = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
-    let selected = mon.selected
-    let restore_mask = Monitor.selected_tags(mon.clone())
-    let target_mask = restore_mask
-    match selected {
-        .Some(win) => match CoreState.client(s, win) {
-            .Some(c) => {
-                let tags = tag_without_scratchpad(c.tags)
-                if tags != 0 { target_mask = tag_raw(tags) }
+/// Reconcile the selected monitor's overview selection with the real focus.
+pub fn overview_follow_focus(mut s: CoreState) -> bool {
+    if s.mode != .Overview { return false }
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return false }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return false }
+    let before = match mon.overview.clone() {
+        .Some(state) => state.active_window,
+        .None => return false,
+    }
+    let focused = mon.selected
+    overview_apply_follow_focus(mut mon, focused)
+    let after = match mon.overview.clone() {
+        .Some(state) => state.active_window,
+        .None => return false,
+    }
+    if before == after { return false }
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    true
+}
+
+/// Begin a left-button card gesture (Rust begin_card_gesture). Selection is
+/// deferred until release so the press/release pair never leaks to a client.
+pub fn begin_card_gesture(mut s: CoreState, window: u32, button: u8, root: Point) -> bool {
+    if s.mode != .Overview || button != 1u8 { return false }
+    if s.overview_drag.is_some() { return false }
+    let mon = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return false }
+    if mon.overview.is_none() { return false }
+    let projected = overview_all_tags(mon.clone())
+    let client = match Monitor.client_index(mon.clone(), window) {
+        .Some(ci) => match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return false },
+        .None => return false,
+    }
+    if !overview_eligible(client, projected) { return false }
+    let raw_threshold = mon.rect.h / 30
+    let threshold = if raw_threshold < 1 { 1 } else { raw_threshold }
+    s.overview_drag = Option<OverviewCardDrag>.Some(OverviewCardDrag.new(window, button, root, threshold))
+    true
+}
+
+/// Record card-gesture motion (Rust update_card_gesture). Returns false when
+/// no card gesture is captured.
+pub fn update_card_gesture(mut s: CoreState, root: Point) -> bool {
+    match s.overview_drag.clone() {
+        .Some(found) => {
+            let drag = found
+            let (updated, _transition) = OverviewCardDrag.update(mut drag, root)
+            s.overview_drag = Option<OverviewCardDrag>.Some(updated)
+            true
+        }
+        .None => false,
+    }
+}
+
+pub fn overview_card_close_armed(s: CoreState) -> bool {
+    match s.overview_drag {
+        .Some(drag) => OverviewCardDrag.close_armed(drag),
+        .None => false,
+    }
+}
+
+/// Finish a card gesture on release (Rust finish_card_gesture): tap selects
+/// and confirms, a predominantly upward drag requests a graceful close and
+/// stays in overview, any other drag cancels.
+pub fn finish_card_gesture(mut s: CoreState, button: u8) -> (bool, Vec<Effect>) {
+    let drag = match s.overview_drag {
+        .Some(d) => d,
+        .None => return (false, []),
+    }
+    if drag.button != button { return (false, []) }
+    s.overview_drag = Option<OverviewCardDrag>.None
+    match OverviewCardDrag.action(drag) {
+        .Select(window) => {
+            let _ = overview_hover_window(mut s, Option<u32>.Some(window), Option<Point>.None)
+            (true, overview_confirm(mut s))
+        }
+        .Close(window) => {
+            let fx: Vec<Effect> = []
+            if Model.client_is_closable(s.model.clone(), window) {
+                fx.push(.CloseGraceful(window))
             }
-            .None => {}
-        },
-        .None => {}
+            (true, move fx)
+        }
+        .Cancel => (true, []),
     }
-    let mi = match Model.monitor_index(s.model, mon.id) { .Some(i) => i, .None => return [] }
-    let mon2 = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
-    if target_mask != Monitor.selected_tags(mon2.clone()) {
-        mon2.set_selected_tags_with_history(target_mask)
-    }
-    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
-    // exit_overview(ToSelectedWindow) resolves the active card on the now
-    // visible tag and commits focus through the transaction.
-    let _ = selected
+}
+
+/// Confirm overview: commit the active card's tag, restore geometry and focus
+/// it (the single production entry point for ToSelectedWindow exits).
+pub fn overview_confirm(mut s: CoreState) -> Vec<Effect> {
     CoreState.exit_overview(mut s, .ToSelectedWindow)
+}
+
+/// Cancel overview: restore the previous view, geometry and focus.
+pub fn overview_cancel(mut s: CoreState) -> Vec<Effect> {
+    CoreState.exit_overview(mut s, .RestorePrevious)
 }
 
 /// Toggle overview on the selected monitor (Rust toggle_overview): refuses to
 /// enter when the monitor has no clients.
 pub fn overview_toggle(mut s: CoreState) -> Vec<Effect> {
     if s.mode == .Overview {
-        return CoreState.exit_overview(mut s, .ToSelectedWindow)
+        return overview_confirm(mut s)
     }
     match CoreState.selected_monitor(s) {
         .Some(mon) => if mon.clients.is_empty() { return [] },

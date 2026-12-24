@@ -16,22 +16,22 @@ pub enum OverviewPolicy { Confirm, Preserve, Cancel }
 
 pub fn action_overview_policy(name: str) -> OverviewPolicy {
     match name {
-        // navigation/cosmetic inside overview
+        // Rust src/actions/named.rs: actions that run inside overview unchanged.
         "focus_next" | "focus_prev" | "focus_up" | "focus_down" | "focus_left" | "focus_right"
-        | "focus_last" | "down_key" | "up_key"
-        | "placement_left" | "placement_right" | "placement_up" | "placement_down"
-        | "placement_swap_left" | "placement_swap_right" | "placement_swap_up" | "placement_swap_down"
-        | "placement_resize_left" | "placement_resize_right" | "placement_resize_up" | "placement_resize_down"
-        | "placement_next" | "placement_previous" | "placement_center"
-        | "layout_menu" | "toggle_bar" | "toggle_bottom_bar" | "edge_scratchpad_toggle"
-        | "edge_scratchpad_show" | "edge_scratchpad_hide" | "edge_scratchpad_direction_up"
-        | "edge_scratchpad_direction_down" | "edge_scratchpad_direction_left" | "edge_scratchpad_direction_right"
-        | "spawn" | "terminal" | "terminal_file_manager" | "terminal_exec" | "warp_focus"
-        | "config_set" | "config_toggle" | "next_keyboard_layout" | "keyboard_layout"
-        | "toggle_overview" | "cancel_overview" | "draw_window" => .Preserve,
-        // explicit cancels
-        "last_view" | "scroll_left" | "scroll_right" | "shift_view_left" | "shift_view_right"
-        | "view_all" | "view_tag" | "focus_mon" | "focus_stack" => .Cancel,
+        | "down_key" | "up_key"
+        | "toggle_overview" | "cancel_overview"
+        | "edge_scratchpad_toggle" | "edge_scratchpad_show" | "edge_scratchpad_hide"
+        | "edge_scratchpad_direction_up" | "edge_scratchpad_direction_down"
+        | "edge_scratchpad_direction_left" | "edge_scratchpad_direction_right"
+        | "toggle_bar" | "toggle_bottom_bar" | "config_set" | "config_toggle"
+        | "next_keyboard_layout" | "prev_keyboard_layout" | "keyboard_layout"
+        | "terminal" | "terminal_file_manager" | "terminal_exec" | "spawn"
+        | "layout_menu" | "focus_stack" | "warp_focus" => .Preserve,
+        // Explicit overview cancels: exit RestorePrevious, then run the action.
+        "focus_last" | "last_view" | "scroll_left" | "scroll_right"
+        | "shift_view_left" | "shift_view_right" | "view_all" | "view_tag" | "focus_mon" => .Cancel,
+        // Default Confirm: exit ToSelectedWindow (committing the active card)
+        // before the action runs.
         _ => .Confirm,
     }
 }
@@ -729,8 +729,28 @@ fn send_to_monitor(mut s: CoreState, dir: MonitorDirection, follow: bool) -> Vec
     effects
 }
 
-/// Execute one named action (after arg parsing).
+/// Execute one named action after applying the Rust overview transition
+/// policy: Confirm exits (committing the active card) before running the
+/// action, Cancel exits restoring the previous view, Preserve runs in place.
 pub fn execute_named(mut s: CoreState, call: NamedCall) -> Vec<Effect> {
+    let fx: Vec<Effect> = []
+    if s.mode == .Overview {
+        match action_overview_policy(call.name.clone()) {
+            .Confirm => {
+                for e in overview_confirm(mut s).view_of() { fx.push(e.clone()) }
+            }
+            .Cancel => {
+                for e in overview_cancel(mut s).view_of() { fx.push(e.clone()) }
+            }
+            .Preserve => {}
+        }
+    }
+    for e in execute_named_inner(mut s, call).view_of() { fx.push(e.clone()) }
+    fx
+}
+
+/// Execute one named action (after arg parsing).
+fn execute_named_inner(mut s: CoreState, call: NamedCall) -> Vec<Effect> {
     let name = call.name.clone()
     let args = call.args.clone()
     let arg0: str = if args.is_empty() { "" } else { args[0].clone() }
@@ -748,15 +768,32 @@ pub fn execute_named(mut s: CoreState, call: NamedCall) -> Vec<Effect> {
         "kill" => close_selected(mut s),
         "shut_kill" => shutdown_or_kill(mut s),
         "quit" => { s.running = false; [] }
-        "focus_next" => focus_stack_state(mut s, mon_id, .Next),
-        "focus_prev" => focus_stack_state(mut s, mon_id, .Previous),
+        "focus_next" => {
+            if s.mode == .Overview { overview_focus_cycle(mut s, true) }
+            else { focus_stack_state(mut s, mon_id, .Next) }
+        }
+        "focus_prev" => {
+            if s.mode == .Overview { overview_focus_cycle(mut s, false) }
+            else { focus_stack_state(mut s, mon_id, .Previous) }
+        }
         "focus_last" => focus_last_client(mut s),
         "focus_stack" => {
             let dir = StackDirection.parse(arg0.clone()) ?? .Next
-            focus_stack_state(mut s, mon_id, dir)
+            if s.mode == .Overview {
+                let forward = match dir { .Next => true, .Previous => false }
+                overview_focus_cycle(mut s, forward)
+            } else {
+                focus_stack_state(mut s, mon_id, dir)
+            }
         }
-        "down_key" => focus_stack_state(mut s, mon_id, .Next),
-        "up_key" => focus_stack_state(mut s, mon_id, .Previous),
+        "down_key" => {
+            if s.mode == .Overview { overview_focus_direction(mut s, .Down) }
+            else { focus_stack_state(mut s, mon_id, .Next) }
+        }
+        "up_key" => {
+            if s.mode == .Overview { overview_focus_direction(mut s, .Up) }
+            else { focus_stack_state(mut s, mon_id, .Previous) }
+        }
         "focus_up" => focus_action(mut s, .Up),
         "focus_down" => focus_action(mut s, .Down),
         "focus_left" => focus_action(mut s, .Left),
@@ -976,12 +1013,12 @@ pub fn execute_named(mut s: CoreState, call: NamedCall) -> Vec<Effect> {
         "toggle_bottom_bar" => toggle_bottom_bar(mut s),
         "toggle_overview" => {
             if s.mode == .Overview {
-                CoreState.exit_overview(mut s, .ToSelectedWindow)
+                overview_confirm(mut s)
             } else {
                 CoreState.enter_overview(mut s)
             }
         }
-        "cancel_overview" => CoreState.exit_overview(mut s, .RestorePrevious),
+        "cancel_overview" => overview_cancel(mut s),
         "set_mode" => set_mode(mut s, arg0.clone()),
         "mode_toggle" => mode_toggle(mut s, arg0.clone()),
         "config_set" => {
@@ -1041,25 +1078,12 @@ pub fn execute_named(mut s: CoreState, call: NamedCall) -> Vec<Effect> {
     }
 }
 
-/// Typed tag actions and sequences from KeyAction.
+/// Typed tag actions and sequences from KeyAction. Mirrors Rust
+/// prepare_key_action: ViewTag/ToggleViewTag/SwapTags cancel overview first,
+/// other typed actions confirm it; sequences preserve it for each part.
 pub fn execute_action(mut s: CoreState, a: KeyAction) -> Vec<Effect> {
-    match a {
+    match a.clone() {
         .Named(call) => execute_named(mut s, call),
-        .ViewTag(n) => {
-            let mon = s.model.selected_mon
-            view_tags_state(mut s, mon, tag_single(n), s.config.tags.count)
-        }
-        .ToggleViewTag(n) => {
-            let mon = s.model.selected_mon
-            toggle_view_tags_state(mut s, mon, tag_single(n), s.config.tags.count)
-        }
-        .SetClientTag(n) => set_client_tag(mut s, n - 1, false),
-        .FollowClientTag(n) => set_client_tag(mut s, n - 1, true),
-        .ToggleClientTag(n) => toggle_tag_client(mut s, n - 1, false),
-        .SwapTags(n) => {
-            let mon = s.model.selected_mon
-            swap_tags_state(mut s, mon, tag_single(n), s.config.tags.count)
-        }
         .Sequence(parts) => {
             let effects: Vec<Effect> = []
             for p in parts.view_of() {
@@ -1067,7 +1091,51 @@ pub fn execute_action(mut s: CoreState, a: KeyAction) -> Vec<Effect> {
             }
             effects
         }
-        .None => [],
+        other => {
+            let effects: Vec<Effect> = []
+            if s.mode == .Overview {
+                let cancel = match other.clone() {
+                    .ViewTag(_) | .ToggleViewTag(_) | .SwapTags(_) => true,
+                    _ => false,
+                }
+                if cancel {
+                    for e in overview_cancel(mut s).view_of() { effects.push(e.clone()) }
+                } else {
+                    for e in overview_confirm(mut s).view_of() { effects.push(e.clone()) }
+                }
+            }
+            match other {
+                .ViewTag(n) => {
+                    let mon = s.model.selected_mon
+                    for e in view_tags_state(mut s, mon, tag_single(n), s.config.tags.count).view_of() {
+                        effects.push(e.clone())
+                    }
+                }
+                .ToggleViewTag(n) => {
+                    let mon = s.model.selected_mon
+                    for e in toggle_view_tags_state(mut s, mon, tag_single(n), s.config.tags.count).view_of() {
+                        effects.push(e.clone())
+                    }
+                }
+                .SetClientTag(n) => {
+                    for e in set_client_tag(mut s, n - 1, false).view_of() { effects.push(e.clone()) }
+                }
+                .FollowClientTag(n) => {
+                    for e in set_client_tag(mut s, n - 1, true).view_of() { effects.push(e.clone()) }
+                }
+                .ToggleClientTag(n) => {
+                    for e in toggle_tag_client(mut s, n - 1, false).view_of() { effects.push(e.clone()) }
+                }
+                .SwapTags(n) => {
+                    let mon = s.model.selected_mon
+                    for e in swap_tags_state(mut s, mon, tag_single(n), s.config.tags.count).view_of() {
+                        effects.push(e.clone())
+                    }
+                }
+                _ => {}
+            }
+            effects
+        }
     }
 }
 

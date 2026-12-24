@@ -127,13 +127,18 @@ test "hover selects the topmost card under the pointer" {
     let _ = ov_add(mut m, 11, tag_single(1), Rect { x: 400, y: 100, w: 200, h: 200 })
     let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
     let _ = CoreState.enter_overview(mut s)
-    let _ = overview_hover_at(mut s, 450, 150)
-    assert s.model.monitors[0].selected == .Some(11)
+    let fx1 = overview_hover_at(mut s, 450, 150)
+    assert fx1.is_empty()
+    // Hover is overview-local: it never mutates the real monitor selection
+    // and never projects FocusWin.
+    assert s.model.monitors[0].selected == Option<u32>.None
+    assert overview_active_window(s.clone()) == Option<u32>.Some(11)
     let _ = overview_hover_at(mut s, 50, 150)
-    assert s.model.monitors[0].selected == .Some(10)
+    assert s.model.monitors[0].selected == Option<u32>.None
+    assert overview_active_window(s.clone()) == Option<u32>.Some(10)
     // outside every card: selection stays
     let _ = overview_hover_at(mut s, 900, 600)
-    assert s.model.monitors[0].selected == .Some(10)
+    assert overview_active_window(s.clone()) == Option<u32>.Some(10)
 }
 
 test "focus direction moves to the grid neighbour" {
@@ -144,15 +149,18 @@ test "focus direction moves to the grid neighbour" {
     let _ = ov_add(mut m, 13, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
     let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
     let _ = CoreState.enter_overview(mut s)
-    // stack order is newest first: [13, 12, 11, 10]
-    s.model.monitors[0].selected = .Some(13)
-    let _ = overview_focus_direction(mut s, .Right)
-    assert s.model.monitors[0].selected == .Some(12)
+    // stack order is newest first: [13, 12, 11, 10]; active card starts at 13
+    assert overview_active_window(s.clone()) == Option<u32>.Some(13)
+    let fx = overview_focus_direction(mut s, .Right)
+    assert fx.is_empty()
+    assert overview_active_window(s.clone()) == Option<u32>.Some(12)
+    // Keyboard navigation is overview-local: real selection/focus untouched.
+    assert s.model.monitors[0].selected == Option<u32>.None
     let _ = overview_focus_direction(mut s, .Left)
-    assert s.model.monitors[0].selected == .Some(13)
+    assert overview_active_window(s.clone()) == Option<u32>.Some(13)
     // no wrap: left edge stays
     let _ = overview_focus_direction(mut s, .Left)
-    assert s.model.monitors[0].selected == .Some(13)
+    assert overview_active_window(s.clone()) == Option<u32>.Some(13)
 }
 
 test "exit restores the saved view and confirm commits the selected tags" {
@@ -172,13 +180,14 @@ test "exit restores the saved view and confirm commits the selected tags" {
     assert s.mode == .Default
     assert s.model.monitors[0].selected_tags() == tag_single(1)
 
-    // confirm: the selected card's tags become the view
+    // confirm: the active card's tags become the view
     let _ = CoreState.enter_overview(mut s)
-    s.model.monitors[0].selected = .Some(11)
-    let _ = overview_confirm(mut s)
+    let _ = overview_hover_window(mut s, Option<u32>.Some(11), Option<Point>.None)
+    let fx = overview_confirm(mut s)
     assert s.mode == .Default
     assert s.model.monitors[0].selected_tags() == tag_single(2)
     assert s.model.monitors[0].selected == .Some(11)
+    assert fx_has_focus(fx, 11u32)
 }
 
 test "toggle enters only when clients exist" {
@@ -191,4 +200,323 @@ test "toggle enters only when clients exist" {
     assert s.mode == .Overview
     let _ = overview_toggle(mut s)
     assert s.mode == .Default
+}
+
+// ---------------------------------------------------------------------------
+// H9: overview state, restore, hover/focus isolation and card gestures
+// ---------------------------------------------------------------------------
+
+test "overview captures window_order grouped by first tag then stack order" {
+    let m = fx_model(3u32, Rect { x: 0i32, y: 0i32, w: 1200i32, h: 700i32 })
+    // Stack order is newest first: adding 1, then 2, then 3 yields [3, 2, 1].
+    let _ = ov_add(mut m, 1, tag_single(2), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let _ = ov_add(mut m, 2, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let _ = ov_add(mut m, 3, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let mon = m.monitors[0].clone()
+    assert initial_window_order(mon, overview_all_tags(mon.clone())) == [3u32, 2u32, 1u32]
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    let _ = CoreState.enter_overview(mut s)
+    match s.model.monitors[0].overview.clone() {
+        .Some(ov) => {
+            assert ov.window_order == [3u32, 2u32, 1u32]
+            assert ov.active_window == Option<u32>.Some(3u32)
+        }
+        .None => assert false,
+    }
+    // Hover changes only the active card, never the captured order.
+    let _ = overview_hover_window(mut s, Option<u32>.Some(2u32), Option<Point>.None)
+    match s.model.monitors[0].overview.clone() {
+        .Some(ov) => {
+            assert ov.window_order == [3u32, 2u32, 1u32]
+            assert ov.active_window == Option<u32>.Some(2u32)
+        }
+        .None => assert false,
+    }
+}
+
+test "overview restores pre-entry geometry after cards move on confirm" {
+    let m = fx_model(3u32, Rect { x: 0i32, y: 0i32, w: 1200i32, h: 700i32 })
+    let orig10 = Rect { x: 100, y: 120, w: 300, h: 200 }
+    let orig11 = Rect { x: 500, y: 240, w: 280, h: 180 }
+    let _ = ov_add(mut m, 10, tag_single(1), orig10)
+    let _ = ov_add(mut m, 11, tag_single(1), orig11)
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    s.model.monitors[0].selected = Option<u32>.Some(10u32)
+    let _ = CoreState.enter_overview(mut s)
+    match s.model.monitors[0].overview.clone() {
+        .Some(ov) => {
+            assert ov.window_order == [11u32, 10u32]
+            assert ov.active_window == Option<u32>.Some(10u32)
+            assert ov.restore_geometry.len() == 2u64
+        }
+        .None => assert false,
+    }
+    let _ = arrange_monitor(mut s.model, 1, GapConfig.default(), 3, true)
+    // Cards actually moved away from the saved geometry.
+    assert s.model.monitors[0].clients[0].geo != orig10
+    assert s.model.monitors[0].clients[1].geo != orig11
+    // Move the active card, which changes the weighted field and origins again.
+    let _ = overview_focus_direction(mut s, .Left)
+    let _ = arrange_monitor(mut s.model, 1, GapConfig.default(), 3, true)
+    let fx = overview_confirm(mut s)
+    assert s.mode == .Default
+    assert s.model.monitors[0].clients[0].geo == orig10
+    assert s.model.monitors[0].clients[1].geo == orig11
+    let saw10 = false
+    let saw11 = false
+    for e in fx.view_of() {
+        match e.clone() {
+            .Configure { win, rect } => {
+                if win == 10u32 && rect == orig10 { saw10 = true }
+                if win == 11u32 && rect == orig11 { saw11 = true }
+            }
+            _ => {}
+        }
+    }
+    assert saw10 && saw11
+    assert s.model.monitors[0].selected == Option<u32>.Some(11u32)
+    assert fx_has_focus(fx, 11u32)
+}
+
+test "overview cancel restores view focus and geometry after hover" {
+    let m = fx_model(3u32, Rect { x: 0i32, y: 0i32, w: 1200i32, h: 700i32 })
+    let orig10 = Rect { x: 100, y: 120, w: 300, h: 200 }
+    let orig11 = Rect { x: 500, y: 240, w: 280, h: 180 }
+    let _ = ov_add(mut m, 10, tag_single(1), orig10)
+    let _ = ov_add(mut m, 11, tag_single(2), orig11)
+    let _ = view_tags(mut m, 1, tag_single(1), 3)
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    s.model.monitors[0].selected = Option<u32>.Some(10u32)
+    let _ = CoreState.enter_overview(mut s)
+    let _ = overview_hover_window(mut s, Option<u32>.Some(11u32), Option<Point>.None)
+    assert overview_active_window(s.clone()) == Option<u32>.Some(11u32)
+    let _ = arrange_monitor(mut s.model, 1, GapConfig.default(), 3, true)
+    assert s.model.monitors[0].clients[1].geo != orig11
+    let fx = overview_cancel(mut s)
+    assert s.mode == .Default
+    assert Monitor.selected_tags(s.model.monitors[0].clone()) == tag_single(1)
+    assert s.model.monitors[0].selected == Option<u32>.Some(10u32)
+    assert s.model.monitors[0].clients[0].geo == orig10
+    assert s.model.monitors[0].clients[1].geo == orig11
+    assert fx_has_focus(fx, 10u32)
+    assert !fx_has_focus(fx, 11u32)
+    // Geometry Configure still emitted for the restored floating/card rects.
+    let saw11 = false
+    for e in fx.view_of() {
+        match e.clone() {
+            .Configure { win, rect } => if win == 11u32 && rect == orig11 { saw11 = true },
+            _ => {}
+        }
+    }
+    assert saw11
+}
+
+test "overview stationary pointer cannot retarget a moving card field" {
+    let m = fx_model(3u32, Rect { x: 0i32, y: 0i32, w: 1200i32, h: 700i32 })
+    let _ = ov_add(mut m, 10, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let _ = ov_add(mut m, 11, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    s.model.monitors[0].selected = Option<u32>.Some(10u32)
+    let _ = CoreState.enter_overview(mut s)
+    let p = Point { x: 400, y: 300 }
+    assert overview_hover_window(mut s, Option<u32>.Some(11u32), Option<Point>.Some(p))
+    assert overview_active_window(s.clone()) == Option<u32>.Some(11u32)
+    // Hover is overview-local: the real selection stays on the pre-view card.
+    assert s.model.monitors[0].selected == Option<u32>.Some(10u32)
+    // Synthetic crossing from the animation at the same physical point does
+    // not feed back into the selection.
+    assert !overview_hover_window(mut s, Option<u32>.Some(10u32), Option<Point>.Some(p))
+    assert overview_active_window(s.clone()) == Option<u32>.Some(11u32)
+    // A real pointer move updates the stored position and retargets.
+    let moved = Point { x: 401, y: 300 }
+    assert overview_hover_window(mut s, Option<u32>.Some(10u32), Option<Point>.Some(moved))
+    assert overview_active_window(s.clone()) == Option<u32>.Some(10u32)
+    match s.model.monitors[0].overview.clone() {
+        .Some(ov) => assert ov.last_pointer_position == Option<Point>.Some(moved),
+        .None => assert false,
+    }
+    // Hovering empty space updates the pointer history but keeps the card.
+    let empty = Point { x: 900, y: 650 }
+    let _ = overview_hover_window(mut s, Option<u32>.None, Option<Point>.Some(empty))
+    assert overview_active_window(s.clone()) == Option<u32>.Some(10u32)
+    match s.model.monitors[0].overview.clone() {
+        .Some(ov) => assert ov.last_pointer_position == Option<Point>.Some(empty),
+        .None => assert false,
+    }
+}
+
+test "overview follow_focus keeps active card in sync with real focus" {
+    let m = fx_model(3u32, Rect { x: 0i32, y: 0i32, w: 1200i32, h: 700i32 })
+    let _ = ov_add(mut m, 10, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let _ = ov_add(mut m, 11, tag_single(1), Rect { x: 0, y: 0, w: 100, h: 100 })
+    let hidden = Client.new(12u32)
+    hidden.tags = tag_raw(tag_single(1))
+    hidden.geo = Rect { x: 0, y: 0, w: 100, h: 100 }
+    hidden.is_hidden = true
+    let _ = Model.add_client(mut m, 1u64, move hidden)
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    s.model.monitors[0].selected = Option<u32>.Some(10u32)
+    let _ = CoreState.enter_overview(mut s)
+    assert overview_active_window(s.clone()) == Option<u32>.Some(10u32)
+    let _ = focus_commit(mut s.model, 1u64, Option<u32>.Some(11u32))
+    assert s.model.monitors[0].selected == Option<u32>.Some(11u32)
+    assert overview_active_window(s.clone()) == Option<u32>.Some(11u32)
+    assert !overview_follow_focus(mut s)
+    s.model.monitors[0].selected = Option<u32>.Some(10u32)
+    assert overview_follow_focus(mut s)
+    assert overview_active_window(s.clone()) == Option<u32>.Some(10u32)
+    // Focus on a window outside the captured card order is ignored.
+    let _ = focus_commit(mut s.model, 1u64, Option<u32>.Some(12u32))
+    assert s.model.monitors[0].selected == Option<u32>.Some(12u32)
+    assert overview_active_window(s.clone()) == Option<u32>.Some(10u32)
+}
+
+test "overview card tap selects on release and confirms" {
+    let m = fx_model(3u32, Rect { x: 0i32, y: 0i32, w: 1200i32, h: 700i32 })
+    let orig10 = Rect { x: 100, y: 120, w: 300, h: 200 }
+    let orig11 = Rect { x: 500, y: 240, w: 280, h: 180 }
+    let _ = ov_add(mut m, 10, tag_single(1), orig10)
+    let _ = ov_add(mut m, 11, tag_single(2), orig11)
+    let _ = view_tags(mut m, 1, tag_single(1), 3)
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    let _ = CoreState.enter_overview(mut s)
+    assert overview_active_window(s.clone()) == Option<u32>.Some(10u32)
+    assert begin_card_gesture(mut s, 11u32, 1u8, Point { x: 500, y: 400 })
+    assert s.overview_drag.is_some()
+    // A press alone never selects, focuses or leaves overview.
+    assert s.mode == .Overview
+    assert overview_active_window(s.clone()) == Option<u32>.Some(10u32)
+    assert s.model.monitors[0].selected == Option<u32>.None
+    assert update_card_gesture(mut s, Point { x: 505, y: 395 })
+    let (handled, fx) = finish_card_gesture(mut s, 1u8)
+    assert handled
+    assert s.overview_drag.is_none()
+    assert s.mode == .Default
+    assert Monitor.selected_tags(s.model.monitors[0].clone()) == tag_single(2)
+    assert s.model.monitors[0].selected == Option<u32>.Some(11u32)
+    assert fx_has_focus(fx, 11u32)
+}
+
+test "overview upward drag closes the card and stays in overview" {
+    let m = fx_model(3u32, Rect { x: 0i32, y: 0i32, w: 1200i32, h: 700i32 })
+    let _ = ov_add(mut m, 10, tag_single(1), Rect { x: 100, y: 120, w: 300, h: 200 })
+    let _ = ov_add(mut m, 11, tag_single(1), Rect { x: 500, y: 240, w: 280, h: 180 })
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    let _ = CoreState.enter_overview(mut s)
+    assert begin_card_gesture(mut s, 11u32, 1u8, Point { x: 500, y: 400 })
+    assert update_card_gesture(mut s, Point { x: 510, y: 350 })
+    assert overview_card_close_armed(s.clone())
+    let (handled, fx) = finish_card_gesture(mut s, 1u8)
+    assert handled
+    assert s.mode == .Overview
+    assert s.overview_drag.is_none()
+    assert s.model.monitors[0].selected == Option<u32>.None
+    assert overview_active_window(s.clone()) == Option<u32>.Some(11u32)
+    let saw_close = false
+    for e in fx.view_of() {
+        match e.clone() {
+            .CloseGraceful(w) => if w == 11u32 { saw_close = true },
+            _ => {}
+        }
+    }
+    assert saw_close
+}
+
+test "overview horizontal card drag cancels without selecting" {
+    let m = fx_model(3u32, Rect { x: 0i32, y: 0i32, w: 1200i32, h: 700i32 })
+    let _ = ov_add(mut m, 10, tag_single(1), Rect { x: 100, y: 120, w: 300, h: 200 })
+    let _ = ov_add(mut m, 11, tag_single(1), Rect { x: 500, y: 240, w: 280, h: 180 })
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    let _ = CoreState.enter_overview(mut s)
+    assert begin_card_gesture(mut s, 11u32, 1u8, Point { x: 500, y: 400 })
+    assert update_card_gesture(mut s, Point { x: 600, y: 400 })
+    assert !overview_card_close_armed(s.clone())
+    let (handled, fx) = finish_card_gesture(mut s, 1u8)
+    assert handled
+    assert fx.is_empty()
+    assert s.mode == .Overview
+    assert s.overview_drag.is_none()
+    assert overview_active_window(s.clone()) == Option<u32>.Some(11u32)
+    assert s.model.monitors[0].selected == Option<u32>.None
+}
+
+test "overview confirm policy commits hovered card before running the action" {
+    let m = fx_model(3u32, Rect { x: 0i32, y: 0i32, w: 1200i32, h: 700i32 })
+    let _ = ov_add(mut m, 10, tag_single(1), Rect { x: 100, y: 120, w: 300, h: 200 })
+    let _ = ov_add(mut m, 11, tag_single(2), Rect { x: 500, y: 240, w: 280, h: 180 })
+    let _ = view_tags(mut m, 1, tag_single(1), 3)
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    let _ = CoreState.enter_overview(mut s)
+    let _ = overview_hover_window(mut s, Option<u32>.Some(11u32), Option<Point>.None)
+    let _ = execute_named(mut s, NamedCall { name: "toggle_tiling_maximized", args: [] })
+    assert s.mode == .Default
+    assert Monitor.selected_tags(s.model.monitors[0].clone()) == tag_single(2)
+    assert s.model.monitors[0].selected == Option<u32>.Some(11u32)
+    let pt = match s.model.monitors[0].per_tag.lookup(tag_single(2)) {
+        .Some(p) => p,
+        .None => PerTagState.new(),
+    }
+    assert pt.presentation == PresentationMode.Maximized
+}
+
+test "overview state invariants hold across hover navigation gesture and exit" {
+    let m = fx_model(3u32, Rect { x: 0i32, y: 0i32, w: 1200i32, h: 700i32 })
+    let orig10 = Rect { x: 100, y: 120, w: 300, h: 200 }
+    let orig11 = Rect { x: 500, y: 240, w: 280, h: 180 }
+    let orig12 = Rect { x: 700, y: 100, w: 200, h: 150 }
+    let _ = ov_add(mut m, 10, tag_single(1), orig10)
+    let _ = ov_add(mut m, 11, tag_single(1), orig11)
+    let _ = ov_add(mut m, 12, tag_single(2), orig12)
+    let _ = view_tags(mut m, 1, tag_single(1), 3)
+    let s = CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    s.model.monitors[0].selected = Option<u32>.Some(10u32)
+    let _ = CoreState.enter_overview(mut s)
+    let _ = overview_hover_window(mut s, Option<u32>.Some(11u32), Option<Point>.Some(Point { x: 300, y: 300 }))
+    let _ = overview_focus_direction(mut s, .Right)
+    let _ = overview_focus_cycle(mut s, true)
+    assert begin_card_gesture(mut s, 12u32, 1u8, Point { x: 400, y: 400 })
+    let _ = update_card_gesture(mut s, Point { x: 402, y: 401 })
+    let _ = finish_card_gesture(mut s, 1u8)
+    // Gesture tap selected 12 and confirmed, but before exit every invariant
+    // must have held; re-enter to check the captured state shape explicitly.
+    assert s.mode == .Default
+    assert s.model.monitors[0].clients[0].geo == orig10
+    assert s.model.monitors[0].clients[1].geo == orig11
+    assert s.model.monitors[0].clients[2].geo == orig12
+    let _ = CoreState.enter_overview(mut s)
+    overview_check_invariants(s.clone())
+    let _ = overview_hover_window(mut s, Option<u32>.Some(10u32), Option<Point>.None)
+    overview_check_invariants(s.clone())
+    let _ = overview_cancel(mut s)
+    assert s.mode == .Default
+    assert s.model.monitors[0].overview.is_none()
+    assert s.model.monitors[0].clients[0].geo == orig10
+    assert s.model.monitors[0].clients[1].geo == orig11
+    assert s.model.monitors[0].clients[2].geo == orig12
+}
+
+fn overview_check_invariants(s: CoreState) {
+    match s.model.monitors[0].overview.clone() {
+        .Some(ov) => {
+            let seen: Vec<u32> = []
+            for win in ov.window_order.view_of() {
+                assert !seen.contains(win)
+                seen.push(win.clone())
+                assert s.model.monitors[0].has_client(win.clone())
+            }
+            match ov.active_window {
+                .Some(active) => assert ov.window_order.contains(active),
+                .None => assert ov.window_order.is_empty(),
+            }
+            let restore_wins: Vec<u32> = []
+            for item in ov.restore_geometry.view_of() {
+                assert !restore_wins.contains(item.0)
+                restore_wins.push(item.0)
+            }
+            for win in ov.window_order.view_of() {
+                assert restore_wins.contains(win)
+            }
+        }
+        .None => assert false,
+    }
 }

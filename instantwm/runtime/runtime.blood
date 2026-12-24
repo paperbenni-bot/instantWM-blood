@@ -32,9 +32,6 @@ pub struct Runtime {
     pub tiled_resize: Option<TiledTreeResize>,
     /// Freehand draw gesture (`draw_window`).
     pub slop: Option<SlopGesture>,
-    /// Overview card pressed with the left button, awaiting release to
-    /// confirm the card and leave overview (Rust OverviewCardDrag tap).
-    pub overview_press: Option<u32>,
     /// Passive hover offer (border/gap move-resize hitbox), authoritative for
     /// the cursor and a plain press.
     pub hover_offer: HoverOffer,
@@ -142,7 +139,6 @@ pub fn Runtime.new_with_dbus(
         tiled_move: Option<TiledMoveDrag>.None,
         tiled_resize: Option<TiledTreeResize>.None,
         slop: Option<SlopGesture>.None,
-        overview_press: Option<u32>.None,
         hover_offer: HoverOffer.None,
         resize_hover_origin: Option<u32>.None,
         overlay: OverlayState.new(),
@@ -326,6 +322,7 @@ fn sync_backend_ewmh(s: CoreState) needs { Backend } {
 pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
     needs { Backend, std.sys.Process, std.sys.Stdio } {
     let fx: Vec<Effect> = []
+    let overview_drag_before = rt.state.overview_drag.is_some()
     let pointer_noise = match ev {
         .Motion { .. } | .RawMotion | .Enter { .. } | .Leave { .. } => true,
         _ => false,
@@ -333,28 +330,59 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
     match ev {
         .KeyPress { keysym, mods, code } => {
             let _ = code
+            let cleaned = mod_clean(mods, rt.numlock)
             let gesture_active = rt.tiled_move.is_some() || rt.tiled_resize.is_some()
                 || rt.slop.is_some() || rt.title_drag.is_some() || rt.tag_drag.is_some()
                 || rt.float_drag.is_some()
             // The WM consumes active menus, gestures, draw mode and matched
             // keybindings; unbound keys must still reach the focused client.
             let consumed = true
-            if gesture_active && keysym == XK_ESCAPE {
-                // Escape abandons a pointer gesture; its grab ends on release.
-                cancel_pointer_drags(mut rt)
-            } else if rt.tray_menu.is_some() {
-                // The open native tray menu owns the keyboard until it closes.
-                tray_menu_key(mut rt, keysym)
-            } else if !gesture_active && try_start_draw(mut rt, keysym, mods) {
-                // draw_window took the pointer; the action itself is a no-op.
-            } else {
-                let (matched, out) = handle_keysym(mut rt.state, keysym, mods, rt.numlock)
-                consumed = matched
-                // `window_menu` & co. spawn helper binaries that do not exist:
-                // open the external instantMENU chooser instead.
-                for e in intercept_menu_spawns(mut rt, out).view_of() { fx.push(e.clone()) }
-                rt.dirty_layout = true
-                rt.dirty_bar = true
+            let overview_key_handled = false
+            if rt.state.mode == .Overview && rt.tray_menu.is_none()
+                && !(gesture_active && keysym == XK_ESCAPE) {
+                match overview_key_action(keysym, cleaned) {
+                    .Some(action) => {
+                        overview_key_handled = true
+                        let out: Vec<Effect> = []
+                        match action {
+                            .Cancel => {
+                                for e in overview_cancel(mut rt.state).view_of() { out.push(e.clone()) }
+                            }
+                            .Confirm => {
+                                for e in overview_confirm(mut rt.state).view_of() { out.push(e.clone()) }
+                            }
+                            .Left => { let _ = overview_focus_direction(mut rt.state, .Left) }
+                            .Right => { let _ = overview_focus_direction(mut rt.state, .Right) }
+                            .Up => { let _ = overview_focus_direction(mut rt.state, .Up) }
+                            .Down => { let _ = overview_focus_direction(mut rt.state, .Down) }
+                            .Next => { let _ = overview_focus_cycle(mut rt.state, true) }
+                            .Previous => { let _ = overview_focus_cycle(mut rt.state, false) }
+                        }
+                        for e in out.view_of() { fx.push(e.clone()) }
+                        rt.dirty_layout = true
+                        rt.dirty_bar = true
+                    }
+                    .None => {}
+                }
+            }
+            if !overview_key_handled {
+                if gesture_active && keysym == XK_ESCAPE {
+                    // Escape abandons a pointer gesture; its grab ends on release.
+                    cancel_pointer_drags(mut rt)
+                } else if rt.tray_menu.is_some() {
+                    // The open native tray menu owns the keyboard until it closes.
+                    tray_menu_key(mut rt, keysym)
+                } else if !gesture_active && try_start_draw(mut rt, keysym, mods) {
+                    // draw_window took the pointer; the action itself is a no-op.
+                } else {
+                    let (matched, out) = handle_keysym(mut rt.state, keysym, mods, rt.numlock)
+                    consumed = matched
+                    // `window_menu` & co. spawn helper binaries that do not exist:
+                    // open the external instantMENU chooser instead.
+                    for e in intercept_menu_spawns(mut rt, out).view_of() { fx.push(e.clone()) }
+                    rt.dirty_layout = true
+                    rt.dirty_bar = true
+                }
             }
             Backend.key_policy(consumed)
         }
@@ -379,16 +407,8 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
         }
         .Motion { x, y } => {
             if rt.state.mode == .Overview {
-                // Overview owns pointer semantics: hover selects a card
-                // without sending keyboard focus to the application, and a
-                // resize offer armed before entering must not keep borrowing
-                // the pointer.
-                clear_hover_offer(mut rt)
-                set_pointer_cursor(mut rt, CURSOR_LEFT_PTR)
-                let before = rt.state.selected_window()
-                let out = overview_hover_at(mut rt.state, x, y)
+                let out = handle_overview_motion(mut rt, Point { x, y })
                 for e in out.view_of() { fx.push(e.clone()) }
-                if before != rt.state.selected_window() { rt.dirty_layout = true }
             } else {
                 let out = handle_motion(mut rt, x, y)
                 for e in out.view_of() { fx.push(e.clone()) }
@@ -519,12 +539,8 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
             match Backend.pointer_location() {
                 .Some(p) => {
                     if rt.state.mode == .Overview {
-                        clear_hover_offer(mut rt)
-                        set_pointer_cursor(mut rt, CURSOR_LEFT_PTR)
-                        let before = rt.state.selected_window()
-                        let out = overview_hover_at(mut rt.state, p.x, p.y)
+                        let out = handle_overview_motion(mut rt, p)
                         for e in out.view_of() { fx.push(e.clone()) }
-                        if before != rt.state.selected_window() { rt.dirty_layout = true }
                     } else {
                         let out = handle_motion(mut rt, p.x, p.y)
                         for e in out.view_of() { fx.push(e.clone()) }
@@ -533,6 +549,16 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
                 .None => {}
             }
         }
+    }
+    // Entering overview suspends every non-card pointer gesture; leaving a
+    // captured card drag (keyboard exit, event cancellation, empty click)
+    // releases its grab and preview.
+    if rt.state.mode == .Overview && pointer_gesture_active(rt) {
+        cancel_pointer_drags(mut rt)
+    }
+    if overview_drag_before && rt.state.overview_drag.is_none() {
+        let _ = Backend.ungrab_drag_pointer()
+        overlay_preview_hide(mut rt)
     }
     let layout_changed = rt.dirty_layout
     if rt.dirty_layout {
@@ -1059,16 +1085,13 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
                 // confirms it; other buttons are consumed without poking the
                 // client beneath the projected card.
                 if button == 1u8
-                    && overview_card_order(rt.state.model.clone(), rt.state.model.selected_mon).contains(win) {
-                    rt.overview_press = Option<u32>.Some(win)
-                    // Own the pointer so the press is not replayed to the
-                    // client under the card and the release comes back here
-                    // to confirm the card.
+                    && begin_card_gesture(mut rt.state, win, button, Point { x, y }) {
+                    clear_hover_offer(mut rt)
                     Backend.grab_drag_pointer(CURSOR_LEFT_PTR)
                     return []
                 }
                 if button == 1u8 && cleaned == 0u16 {
-                    return CoreState.exit_overview(mut rt.state, .RestorePrevious)
+                    return overview_cancel(mut rt.state)
                 }
                 return []
             }
@@ -1089,55 +1112,54 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
             }
             match bar_position_at_root(rt.state, x, y) {
                 .Some(hit) => apply_bar_position(mut rt, hit.0, hit.2, button, x, y, cleaned),
-                .None => match client_at_root(rt.state, Point { x, y }) {
-                    .Some(win) => {
-                        if rt.state.mode == .Overview {
-                            if button == 1u8
-                                && overview_card_order(rt.state.model.clone(), rt.state.model.selected_mon).contains(win) {
-                                rt.overview_press = Option<u32>.Some(win)
-                                Backend.grab_drag_pointer(CURSOR_LEFT_PTR)
-                                return []
-                            }
-                            if button == 1u8 && cleaned == 0u16 {
-                                return CoreState.exit_overview(mut rt.state, .RestorePrevious)
-                            }
-                            return []
-                        }
-                        client_press(mut rt, win, button, x, y, cleaned)
-                    }
-                    .None => {
-                        if rt.state.mode == .Overview {
-                            if button == 1u8 && cleaned == 0u16 {
-                                return CoreState.exit_overview(mut rt.state, .RestorePrevious)
-                            }
-                            return []
-                        }
-                        // A plain press on empty desktop still commits (or
-                        // invalidates) a hover offer before bindings run.
-                        if cleaned == 0u16 {
-                            match hover_press(mut rt, Point { x, y }, button) {
-                                .Some(fx) => return fx,
-                                .None => {}
-                            }
-                        }
-                        let key = chord_action(rt.state.config.clone(), .Root, cleaned, button)
-                        match key {
-                            .Some(a) => execute_action(mut rt.state, a),
-                            .None => {
-                                // clicking an empty monitor area selects that monitor
-                                let target_mon: Option<u64> = .None
-                                for mon in rt.state.model.monitors.view_of() {
-                                    if Rect.contains_point(mon.rect, Point { x, y }) { target_mon = .Some(mon.id) }
+                .None => {
+                    if rt.state.mode == .Overview {
+                        match overview_card_at_point(rt.state.clone(), Point { x, y }) {
+                            .Some(win) => {
+                                if button == 1u8
+                                    && begin_card_gesture(mut rt.state, win, button, Point { x, y }) {
+                                    clear_hover_offer(mut rt)
+                                    Backend.grab_drag_pointer(CURSOR_LEFT_PTR)
+                                    return []
                                 }
-                                match target_mon {
-                                    .Some(id) => {
-                                        let previous = CoreState.selected_window(rt.state.clone())
-                                        rt.state.model.selected_mon = id
-                                        focus_resolve_commit_previous(
-                                            mut rt.state, id, previous, Option<u32>.None,
-                                        )
+                            }
+                            .None => {}
+                        }
+                        if button == 1u8 && cleaned == 0u16 {
+                            return overview_cancel(mut rt.state)
+                        }
+                        return []
+                    }
+                    match client_at_root(rt.state, Point { x, y }) {
+                        .Some(win) => client_press(mut rt, win, button, x, y, cleaned),
+                        .None => {
+                            // A plain press on empty desktop still commits (or
+                            // invalidates) a hover offer before bindings run.
+                            if cleaned == 0u16 {
+                                match hover_press(mut rt, Point { x, y }, button) {
+                                    .Some(fx) => return fx,
+                                    .None => {}
+                                }
+                            }
+                            let key = chord_action(rt.state.config.clone(), .Root, cleaned, button)
+                            match key {
+                                .Some(a) => execute_action(mut rt.state, a),
+                                .None => {
+                                    // clicking an empty monitor area selects that monitor
+                                    let target_mon: Option<u64> = .None
+                                    for mon in rt.state.model.monitors.view_of() {
+                                        if Rect.contains_point(mon.rect, Point { x, y }) { target_mon = .Some(mon.id) }
                                     }
-                                    .None => [],
+                                    match target_mon {
+                                        .Some(id) => {
+                                            let previous = CoreState.selected_window(rt.state.clone())
+                                            rt.state.model.selected_mon = id
+                                            focus_resolve_commit_previous(
+                                                mut rt.state, id, previous, Option<u32>.None,
+                                            )
+                                        }
+                                        .None => [],
+                                    }
                                 }
                             }
                         }
@@ -1267,36 +1289,21 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
 fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32) -> Vec<Effect>
     needs { Backend, std.sys.Process, std.sys.Stdio } {
     let _ = target
-    match rt.overview_press {
-        .Some(win) if button == 1u8 => {
-            rt.overview_press = Option<u32>.None
+    if rt.state.mode == .Overview || rt.state.overview_drag.is_some() {
+        let (handled, out) = finish_card_gesture(mut rt.state, button)
+        if handled {
             let _ = Backend.ungrab_drag_pointer()
-            if rt.state.mode != .Overview { return [] }
-            // Confirm the pressed card: make it overview's selected window,
-            // commit its tag view, leave overview and focus it.
-            let sel_mon = rt.state.model.selected_mon
-            match Model.monitor_index(rt.state.model.clone(), sel_mon) {
-                .Some(mi) => match rt.state.model.monitors.get_cloned(mi) {
-                    .Some(mon) => {
-                        if mon.overview.is_some() {
-                            let mon2 = mon
-                            mon2.selected = Option<u32>.Some(win)
-                            rt.state.model.monitors = monitors_replace_at(
-                                std.mem.take(mut rt.state.model.monitors), mi, mon2,
-                            )
-                        }
-                    },
-                    .None => {}
-                },
-                .None => {}
-            }
-            let fx = overview_confirm(mut rt.state)
+            overlay_preview_hide(mut rt)
             rt.dirty_layout = true
             rt.dirty_bar = true
-            return fx
+            return out
         }
-        .Some(_) if button == 1u8 => { rt.overview_press = Option<u32>.None },
-        _ => {}
+        if rt.state.mode == .Overview {
+            // Consume releases while overview is active so no suspended
+            // title/tag/float gesture can complete underneath the card hand.
+            return []
+        }
+        return []
     }
     match finish_float_drag(mut rt, button, x, y) {
         .Some(fx) => return fx,
@@ -1355,6 +1362,46 @@ fn try_start_draw(mut rt: Runtime, keysym: u32, mods: u16) -> bool needs { Backe
     if resolved.action != named_action("draw_window") { return false }
     let p = match Backend.pointer_location() { .Some(p) => p, .None => Point { x: 0, y: 0 } }
     slop_start(mut rt, win, 0u8, p)
+}
+
+/// Update the card close-preview overlay from the captured drag state.
+fn update_overview_card_preview(mut rt: Runtime) needs { Backend } {
+    if overview_card_close_armed(rt.state.clone()) {
+        match rt.state.overview_drag {
+            .Some(drag) => match managed_client_of(rt.state.model.clone(), drag.window) {
+                .Some(c) => overlay_preview_show(mut rt, client_total_rect(c)),
+                .None => overlay_preview_hide(mut rt),
+            },
+            .None => overlay_preview_hide(mut rt),
+        }
+    } else {
+        overlay_preview_hide(mut rt)
+    }
+}
+
+/// Overview pointer motion: card drags update the captured gesture and close
+/// preview; otherwise hover drives the overview-local card selection without
+/// mutating real focus or emitting FocusWin.
+fn handle_overview_motion(mut rt: Runtime, p: Point) -> Vec<Effect> needs { Backend } {
+    clear_hover_offer(mut rt)
+    set_pointer_cursor(mut rt, CURSOR_LEFT_PTR)
+    let fx: Vec<Effect> = []
+    if rt.state.overview_drag.is_some() {
+        let _ = update_card_gesture(mut rt.state, p)
+        update_overview_card_preview(mut rt)
+        return fx
+    }
+    let before = overview_active_window(rt.state.clone())
+    for e in apply_hover_focus_state(
+        mut rt.state, Option<u32>.None, Option<Point>.Some(p),
+        HoverTrigger.PointerMotion, false,
+    ).view_of() {
+        fx.push(e.clone())
+    }
+    if before != overview_active_window(rt.state.clone()) {
+        rt.dirty_layout = true
+    }
+    fx
 }
 
 fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend } {
@@ -1473,7 +1520,7 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
 fn handle_hover(mut rt: Runtime, win: u32) -> Vec<Effect> {
     // A captured pointer gesture owns focus until it ends; hover must not
     // steal it from under a drag.
-    if pointer_gesture_active(rt) { return [] }
+    if pointer_gesture_active(rt) || rt.state.overview_drag.is_some() { return [] }
     if win == 0 { rt.hover_win = Option<u32>.None; return [] }
     // Only managed clients take focus. A pointer enter on the bar (or any
     // other non-client window) must not become the selected "client": that
