@@ -561,6 +561,24 @@ fn scratchpad_restore_focus_effects(mut m: Model, win: u32, preferred: Option<u3
     fx
 }
 
+/// CoreState focus hand-off after a scratchpad is concealed, tracking
+/// `last_client` (Rust hide_with_focus -> focus(ctx, next)).
+pub fn scratchpad_restore_focus_state(
+    mut s: CoreState, win: u32, preferred: Option<u32>,
+) -> Vec<Effect> {
+    let mon_id = match Model.monitor_of_client(s.model.clone(), win) { .Some(id) => id, .None => return [] }
+    let mi = match Model.monitor_index(s.model.clone(), mon_id) { .Some(i) => i, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    if mon.selected != Option<u32>.Some(win) { return [] }
+    let requested = match preferred {
+        .Some(w) => Option<u32>.Some(w),
+        .None => scratchpad_top_of_z_order(s.model.clone(), mon_id, win),
+    }
+    let previous = CoreState.selected_window(s)
+    let target = focus_resolve(s.model.clone(), mon_id, requested)
+    focus_commit_with_previous(mut s, mon_id, previous, target)
+}
+
 /// Logical concealment of a visible scratchpad: empty tags take it out of every
 /// tag view (and the bar). Focus hand-off stays a separate policy step.
 pub fn scratchpad_conceal(mut m: Model, win: u32) -> bool {
@@ -661,6 +679,33 @@ pub fn show_scratchpad(mut m: Model, win: u32, content: Rect) -> Vec<Effect> {
     [.MapWin(win), .Configure { win, rect: r }, .RaiseWin(win)]
 }
 
+/// Show a scratchpad by window id on the selected monitor and focus it with
+/// the normal focus transaction (Rust ScratchpadShowOptions::focused, used by
+/// `focus_last` and IPC scratchpad show).
+pub fn scratchpad_show_focused(mut s: CoreState, win: u32) -> Vec<Effect> {
+    let target_mon = s.model.selected_mon
+    let previous = CoreState.selected_window(s)
+    let _ = Model.move_client_to_monitor(mut s.model, win, target_mon)
+    let content = match CoreState.selected_monitor(s.clone()) {
+        .Some(mon) => Monitor.visible_content_rect(mon),
+        .None => return [],
+    }
+    let fx = show_scratchpad_reversing(mut s, win, content)
+    let sel_mon = s.model.selected_mon
+    for e in focus_resolve_commit_previous(mut s, sel_mon, previous, Option<u32>.Some(win)).view_of() {
+        fx.push(e.clone())
+    }
+    if s.config.window.ffm != .Off {
+        match CoreState.client(s.clone(), win) {
+            .Some(c) => fx.push(.WarpPointer {
+                x: Rect.center_x(c.geo), y: Rect.center_y(c.geo),
+            }),
+            .None => {}
+        }
+    }
+    fx
+}
+
 /// Hide a scratchpad (logical hide; the backend unmaps via visibility).
 /// Consumes the one-shot restore target and hands focus back when the pad
 /// owned it.
@@ -672,6 +717,20 @@ pub fn hide_scratchpad(mut m: Model, win: u32) -> Vec<Effect> {
         fx.push(.UnmapWin(win))
         let restore = Model.take_scratchpad_restore_focus(mut m, win)
         for e in scratchpad_restore_focus_effects(mut m, win, restore).view_of() { fx.push(e.clone()) }
+    }
+    fx
+}
+
+/// CoreState logical hide of a (regular) scratchpad: conceal its tags, unmap
+/// and restore focus with last_client tracking (Rust hide_with_focus).
+pub fn hide_scratchpad_state(mut s: CoreState, win: u32) -> Vec<Effect> {
+    let c = match get_client(s.model.clone(), win) { .Some(c) => c, .None => return [] }
+    if !Client.is_scratchpad(c.clone()) { return [] }
+    let fx: Vec<Effect> = []
+    if scratchpad_conceal(mut s.model, win) {
+        fx.push(.UnmapWin(win))
+        let restore = Model.take_scratchpad_restore_focus(mut s.model, win)
+        for e in scratchpad_restore_focus_state(mut s, win, restore).view_of() { fx.push(e.clone()) }
     }
     fx
 }
@@ -690,7 +749,7 @@ pub fn hide_scratchpad_pending(mut s: CoreState, win: u32) -> Vec<Effect> {
         .None => Option<EdgeDirection>.None,
     }
     match dir {
-        .None => hide_scratchpad(mut s.model, win),
+        .None => hide_scratchpad_state(mut s, win),
         .Some(d) => {
             if !Client.is_scratchpad_visible(c) { return [] }
             if CoreState.has_pending_scratchpad_hide(s.clone(), win) { return [] }
@@ -773,4 +832,30 @@ pub fn restore_scratchpad_to_tags(
     effects.push(.Configure { win, rect: c.geo })
     effects.push(Model.border_color_effect(m, win))
     effects
+}
+
+
+/// CoreState restore of a scratchpad to an ordinary window: when the pad was
+/// hidden, reveal/focus it through the focus transaction (Rust
+/// scratchpad_restore_window show_window + refresh_focus_after_selection).
+pub fn restore_scratchpad_to_tags_state(
+    mut s: CoreState, win: u32, explicit_tags: Option<u32>, fallback_tags: u32, num_tags: u32,
+) -> Vec<Effect> {
+    let was_hidden = match CoreState.client(s.clone(), win) {
+        .Some(c) => !Client.is_scratchpad_visible(c),
+        .None => return [],
+    }
+    let previous_focus = CoreState.selected_window(s)
+    let fx = restore_scratchpad_to_tags(
+        mut s.model, win, explicit_tags, fallback_tags, num_tags,
+    )
+    if was_hidden {
+        let sel_mon = s.model.selected_mon
+        for e in focus_resolve_commit_previous(
+            mut s, sel_mon, previous_focus, Option<u32>.Some(win),
+        ).view_of() {
+            fx.push(e.clone())
+        }
+    }
+    fx
 }

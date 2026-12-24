@@ -83,7 +83,9 @@ fn modal_redirect(mon: Monitor, sel: u32, start: u32) -> u32 {
 /// per-tag MRU -> first visible -> modal redirect.
 pub fn focus_resolve(m: Model, mon_id: u64, requested: Option<u32>) -> Option<u32> {
     let mon = match monitor_of(m, mon_id) { .Some(x) => x, .None => return .None }
-    let sel = Monitor.selected_tags(mon)
+    // Rust resolve_focus_target resolves against visible_tags (overview's
+    // all-tags projection while overview is active).
+    let sel = Monitor.visible_tags(mon)
     let target: Option<u32> = .None
     match requested {
         .Some(w) => {
@@ -131,10 +133,15 @@ pub fn focus_commit(mut m: Model, mon_id: u64, target: Option<u32>) -> (Option<u
         .None => {}
     }
     mon.selected = target
+    let overview_active = mon.overview.is_some()
     match target {
         .Some(w) => {
-            let sel = Monitor.selected_tags(mon)
-            mon.record_focus(sel, w)
+            // Rust update_focus_state records per-tag and global MRU only when
+            // no overview is active; overview selection is committed on exit.
+            if !overview_active {
+                let sel = Monitor.selected_tags(mon)
+                mon.record_focus(sel, w)
+            }
             // clear urgency on the target
             match Monitor.client_index(mon, w) {
                 .Some(ci) => {
@@ -153,17 +160,125 @@ pub fn focus_commit(mut m: Model, mon_id: u64, target: Option<u32>) -> (Option<u
     }
     m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
     match target {
-        .Some(w) => { m.record_global_focus(w) }
+        .Some(w) => { if !overview_active { m.record_global_focus(w) } }
         .None => {}
     }
     (prev, effects)
 }
 
-/// Focus the next/previous window in the cycle order (wraps).
-pub fn focus_stack(mut m: Model, mon_id: u64, dir: StackDirection) -> Vec<Effect> {
+/// Commit a resolved focus target and remember the previously selected window
+/// in `CoreState.last_client` when the selection moved (Rust
+/// commit_focus_transition). `previous_focus` is passed explicitly so monitor
+/// switches and removal paths can preserve the pre-transaction backend focus.
+pub fn focus_commit_with_previous(
+    mut s: CoreState, mon_id: u64, previous_focus: Option<u32>, target: Option<u32>,
+) -> Vec<Effect> {
+    if Model.monitor_index(s.model, mon_id).is_none() { return [] }
+    let (_, raw_effects) = focus_commit(mut s.model, mon_id, target)
+    let effects = raw_effects
+    if previous_focus != target {
+        match previous_focus {
+            .Some(p) => {
+                s.last_client = Option<u32>.Some(p)
+                // The model selection may already be cleared (unmanage) or
+                // belong to another monitor (monitor switch); project the
+                // explicit previous backend focus like Rust FocusProjection.
+                let has_unfocus = false
+                for e in effects.view_of() {
+                    match e.clone() {
+                        .UnfocusWin(w) => if w == p { has_unfocus = true },
+                        _ => {}
+                    }
+                }
+                if !has_unfocus {
+                    let out: Vec<Effect> = [.UnfocusWin(p)]
+                    for e in effects.view_of() { out.push(e.clone()) }
+                    effects = out
+                }
+            }
+            .None => {}
+        }
+    }
+    effects
+}
+
+/// Focus commit that captures the selected monitor's previous window first.
+pub fn focus_commit_tracked(mut s: CoreState, mon_id: u64, target: Option<u32>) -> Vec<Effect> {
+    let previous = CoreState.selected_window(s)
+    focus_commit_with_previous(mut s, mon_id, previous, target)
+}
+
+/// Resolve a focus request on `mon_id` then commit it with explicit previous
+/// focus (Rust `focus_impl` / `refresh_focus_after_selection`).
+pub fn focus_resolve_commit_previous(
+    mut s: CoreState, mon_id: u64, previous_focus: Option<u32>, requested: Option<u32>,
+) -> Vec<Effect> {
+    if Model.monitor_index(s.model, mon_id).is_none() { return [] }
+    let target = focus_resolve(s.model, mon_id, requested)
+    focus_commit_with_previous(mut s, mon_id, previous_focus, target)
+}
+
+/// Resolve a focus request on `mon_id` against the live model and commit it,
+/// tracking `last_client` from the currently selected monitor's old focus.
+pub fn focus_resolve_commit(mut s: CoreState, mon_id: u64, requested: Option<u32>) -> Vec<Effect> {
+    let previous = CoreState.selected_window(s)
+    focus_resolve_commit_previous(mut s, mon_id, previous, requested)
+}
+
+/// Rust `focus(ctx, win)` on the selected monitor: resolve target then commit.
+pub fn focus_request_state(mut s: CoreState, requested: Option<u32>) -> Vec<Effect> {
+    let mon_id = s.model.selected_mon
+    focus_resolve_commit(mut s, mon_id, requested)
+}
+
+/// Rust `focus::select_monitor`: switch the selected monitor (if different),
+/// exiting overview first, then re-resolve focus from the destination
+/// monitor's own history/first-visible. Returns whether the monitor changed.
+pub fn select_monitor_focus(mut s: CoreState, mon_id: u64) -> (bool, Vec<Effect>) {
+    if Model.monitor_index(s.model, mon_id).is_none() { return (false, []) }
+    if s.model.selected_mon == mon_id { return (false, []) }
+    let fx: Vec<Effect> = []
+    if s.mode == .Overview {
+        for e in CoreState.exit_overview(mut s, .RestorePrevious).view_of() { fx.push(e.clone()) }
+    }
+    let previous = CoreState.selected_window(s)
+    s.model.selected_mon = mon_id
+    for e in focus_resolve_commit_previous(mut s, mon_id, previous, Option<u32>.None).view_of() {
+        fx.push(e.clone())
+    }
+    (true, move fx)
+}
+
+/// Rust `reconcile_modal_focus`: if the selected window is the parent of a
+/// visible modal transient, resolve focus through the modal chain again.
+pub fn reconcile_modal_focus(mut s: CoreState) -> Vec<Effect> {
+    let selected = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    let mon_id = s.model.selected_mon
+    let resolved = match focus_resolve(s.model.clone(), mon_id, Option<u32>.Some(selected)) {
+        .Some(w) => w,
+        .None => return [],
+    }
+    if resolved == selected { return [] }
+    let previous = CoreState.selected_window(s)
+    focus_commit_with_previous(mut s, mon_id, previous, Option<u32>.Some(resolved))
+}
+
+/// Rust `update_modality`: flip `is_modal` and reconcile focus when it changed.
+pub fn update_modality(mut s: CoreState, win: u32, modal: bool) -> Vec<Effect> {
+    let (mi, ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
+    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return [] }
+    if c.is_modal == modal { return [] }
+    c.is_modal = modal
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    reconcile_modal_focus(mut s)
+}
+
+fn focus_stack_target(m: Model, mon_id: u64, dir: StackDirection) -> Option<u32> {
     let order = focus_cycle_order(m, mon_id)
-    if order.is_empty() { return [] }
-    let mon = match monitor_of(m, mon_id) { .Some(x) => x, .None => return [] }
+    if order.is_empty() { return Option<u32>.None }
+    let mon = match monitor_of(m, mon_id) { .Some(x) => x, .None => return Option<u32>.None }
     let current = mon.selected
     let idx: i64 = -1
     let i: u64 = 0
@@ -176,8 +291,37 @@ pub fn focus_stack(mut m: Model, mon_id: u64, dir: StackDirection) -> Vec<Effect
         .Next => if idx < 0 { 0 } else if idx.to_u64() + 1 >= n { 0 } else { idx.to_u64() + 1 },
         .Previous => if idx <= 0 { n - 1 } else { idx.to_u64() - 1 },
     }
-    let target = order.get(next_idx) ?? 0u32
-    let (_, effects) = focus_commit(mut m, mon_id, .Some(target))
+    order.get_cloned(next_idx)
+}
+
+/// Focus the next/previous window in the cycle order (wraps).
+pub fn focus_stack(mut m: Model, mon_id: u64, dir: StackDirection) -> Vec<Effect> {
+    match focus_stack_target(m.clone(), mon_id, dir) {
+        .Some(target) => {
+            let resolved = match focus_resolve(m.clone(), mon_id, Option<u32>.Some(target)) {
+                .Some(w) => Option<u32>.Some(w),
+                .None => Option<u32>.None,
+            }
+            let (_, effects) = focus_commit(mut m, mon_id, resolved)
+            effects
+        }
+        .None => [],
+    }
+}
+
+/// CoreState focus-stack transaction: resolves the cycle target and records
+/// `last_client` (Rust focus_stack -> focus(Some(target))).
+pub fn focus_stack_state(mut s: CoreState, mon_id: u64, dir: StackDirection) -> Vec<Effect> {
+    match focus_stack_target(s.model.clone(), mon_id, dir) {
+        .Some(target) => focus_resolve_commit(mut s, mon_id, Option<u32>.Some(target)),
+        .None => [],
+    }
+}
+
+/// Commit a resolved target from the pure directional-focus policy.
+fn commit_focus_requested(mut m: Model, mon_id: u64, requested: Option<u32>) -> Vec<Effect> {
+    let target = focus_resolve(m.clone(), mon_id, requested);
+    let (_, effects) = focus_commit(mut m, mon_id, target)
     effects
 }
 
@@ -295,7 +439,7 @@ pub fn focus_direction(
         }
         match best {
             .Some(w) => {
-                let (_, effects) = focus_commit(mut m, mon_id, .Some(w))
+                let effects = commit_focus_requested(mut m, mon_id, Option<u32>.Some(w))
                 return (effects, .Focused(w))
             }
             .None => {}
@@ -304,7 +448,7 @@ pub fn focus_direction(
 
     match geometric_candidate(mon.clone(), sel, source, dir) {
         .Some(w) => {
-            let (_, effects) = focus_commit(mut m, mon_id, .Some(w))
+            let effects = commit_focus_requested(mut m, mon_id, Option<u32>.Some(w))
             (effects, .Focused(w))
         }
         .None => {
@@ -319,13 +463,32 @@ pub fn focus_direction(
                         .Left | .Up => order[order.len() - 1],
                     }
                     if target == source { return ([], .Consumed) }
-                    let (_, effects) = focus_commit(mut m, mon_id, .Some(target))
+                    let effects = commit_focus_requested(mut m, mon_id, Option<u32>.Some(target))
                     (effects, .Focused(target))
                 }
                 .None => ([], .Consumed),
             }
         }
     }
+}
+
+/// CoreState directional-focus transaction: wraps the pure policy and keeps
+/// `last_client` current when the selection moved on the selected monitor.
+pub fn focus_direction_state(
+    mut s: CoreState, mon_id: u64, dir: Direction, h_policy: EdgePolicy, v_policy: EdgePolicy,
+) -> (Vec<Effect>, FocusOutcome) {
+    let previous = CoreState.selected_window(s)
+    let (effects, outcome) = focus_direction(mut s.model, mon_id, dir, h_policy, v_policy)
+    if mon_id == s.model.selected_mon {
+        let current = selected_window_on(s.model.clone(), mon_id)
+        if previous != current {
+            match previous {
+                .Some(p) => { s.last_client = Option<u32>.Some(p) }
+                .None => {}
+            }
+        }
+    }
+    (move effects, outcome)
 }
 
 /// External activation (_NET_ACTIVE_WINDOW): select owner monitor, view the
@@ -349,10 +512,63 @@ pub fn activate_client(mut m: Model, win: u32) -> Vec<Effect> {
     m.selected_mon = mon_id
     mon.raise_client(win)
     m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
-    let (_, effects) = focus_commit(mut m, mon_id, .Some(win))
+    // Pure/model helper keeps the direct commit for fixture models without
+    // tag masks; production callers use activate_client_state below.
+    let (_, effects) = focus_commit(mut m, mon_id, Option<u32>.Some(win))
     let out = effects
     out.push(.RaiseWin(win))
     out
+}
+
+/// CoreState activation (Rust focus::activate_client): select the client's
+/// monitor, reveal disjoint tags, resolve and commit focus with history
+/// preserved, raise persistently, and return the applied effects.
+pub fn activate_client_state(mut s: CoreState, win: u32) -> Vec<Effect> {
+    let (mi, ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
+    let mon_id = mon.id
+    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return [] }
+    let history = s.model.focus_history.clone()
+    let tag_count = s.config.tags.count
+    let fx: Vec<Effect> = []
+    if s.model.selected_mon != mon_id {
+        if s.mode == .Overview {
+            for e in CoreState.exit_overview(mut s, .RestorePrevious).view_of() { fx.push(e.clone()) }
+        }
+        let previous = CoreState.selected_window(s)
+        s.model.selected_mon = mon_id
+        for e in focus_resolve_commit_previous(mut s, mon_id, previous, Option<u32>.None).view_of() {
+            fx.push(e.clone())
+        }
+    }
+    let target_tags = tag_without_scratchpad(c.tags)
+    let visible_tags = match CoreState.selected_monitor(s.clone()) {
+        .Some(m) => Monitor.visible_tags(m),
+        .None => 0u32,
+    }
+    if target_tags != 0u32 && !tag_intersects(target_tags, visible_tags) {
+        for e in view_tags_state(mut s, mon_id, target_tags, tag_count).view_of() { fx.push(e.clone()) }
+    }
+    for e in focus_resolve_commit(mut s, mon_id, Option<u32>.Some(win)).view_of() { fx.push(e.clone()) }
+    // Restore the global MRU captured before activation's view churn, then
+    // make the activated target the newest entry (Rust activate_client).
+    s.model.focus_history = move history
+    match CoreState.selected_window(s) {
+        .Some(target) => s.model.record_global_focus(target),
+        .None => {}
+    }
+    match Model.monitor_index(s.model, mon_id) {
+        .Some(idx) => match s.model.monitors.get_cloned(idx) {
+            .Some(mon2) => {
+                mon2.raise_client(win)
+                s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), idx, mon2)
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    fx.push(.RaiseWin(win))
+    fx
 }
 
 /// Focus-follows-mouse policy: `Off`, `Normal` (focus when the pointer
@@ -368,4 +584,106 @@ pub fn FfmMode.parse(s: str) -> Option<FfmMode> {
         "force" => .Some(.Force),
         _ => .None,
     }
+}
+
+/// What caused the window below the pointer to be reevaluated
+/// (Rust `types::HoverFocusTrigger`).
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub enum HoverTrigger { PointerMotion, SceneChange }
+
+/// Rust `FocusFollowsMouseMode::allows`: physical pointer motion is eligible
+/// in Normal and Force; a scene-change crossing only in Force.
+pub fn ffm_allows(mode: FfmMode, trigger: HoverTrigger) -> bool {
+    match (mode, trigger) {
+        (.Off, _) => false,
+        (.Normal, .PointerMotion) => true,
+        (.Normal, .SceneChange) => false,
+        (.Force, _) => true,
+    }
+}
+
+/// Rust `should_hover_focus`: whether a pointer hover on `win` should focus it.
+/// Floating windows obey `window.focus_follows_float_mouse` unless crossing
+/// the root or the monitor presents a floating lens; `never_focus`, hidden
+/// and off-view windows are ineligible. Modal redirection happens when the
+/// resolved target is committed.
+pub fn should_hover_focus(
+    s: CoreState, win: u32, trigger: HoverTrigger, entering_root: bool,
+) -> bool {
+    if !ffm_allows(s.config.window.ffm, trigger) { return false }
+    if CoreState.selected_window(s) == Option<u32>.Some(win) { return false }
+    let (mi, ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => return false }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return false }
+    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return false }
+    if c.never_focus { return false }
+    let sel = Monitor.visible_tags(mon.clone())
+    if !Client.is_visible(c.clone(), sel) { return false }
+    // Rust HoveredClient.is_floating is placement == Floating.
+    let is_floating = c.mode.placement == .Floating
+    if is_floating && !s.config.window.ffm_float && !entering_root {
+        // Rust `!monitor.is_tiling_layout()`: PresentationMode::is_tiling
+        // counts both Tiled and Maximized; only the Floating lens is free.
+        let pt = match mon.per_tag.lookup(Monitor.selected_tags(mon.clone())) {
+            .Some(p) => p,
+            .None => PerTagState.new(),
+        };
+        if pt.presentation != .Floating { return false }
+    }
+    true
+}
+
+/// Rust `apply_hover_focus`: gate by trigger policy, route overview hover
+/// without focusing applications, skip placement sessions, refresh the
+/// monitor owning the pointer/hovered client and focus through focus_resolve.
+pub fn apply_hover_focus_state(
+    mut s: CoreState,
+    hovered_win: Option<u32>,
+    pointer_pos: Option<Point>,
+    trigger: HoverTrigger,
+    entering_root: bool,
+) -> Vec<Effect> {
+    let fx: Vec<Effect> = []
+    if !ffm_allows(s.config.window.ffm, trigger) { return fx }
+    if s.mode == .Overview {
+        match pointer_pos {
+            .Some(p) => {
+                for e in overview_hover_at(mut s, p.x, p.y).view_of() { fx.push(e.clone()) }
+            }
+            .None => {}
+        }
+        return fx
+    }
+    if s.mode == .PlacementSession || s.placement.is_some() { return fx }
+    let win = match hovered_win {
+        .Some(w) => w,
+        .None => {
+            match pointer_pos {
+                .Some(p) => {
+                    match monitor_under_point(s.model.clone(), p) {
+                        .Some(mon) => {
+                            let (_, sel_fx) = select_monitor_focus(mut s, mon.id)
+                            for e in sel_fx.view_of() { fx.push(e.clone()) }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            return fx
+        }
+    };
+    let (mi, _ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => return fx }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return fx }
+    let hovered_mon_id = mon.id
+    if s.model.selected_mon != hovered_mon_id {
+        let (_, sel_fx) = select_monitor_focus(mut s, hovered_mon_id)
+        for e in sel_fx.view_of() { fx.push(e.clone()) }
+    }
+    if should_hover_focus(s.clone(), win, trigger, entering_root) {
+        let selected_mon = s.model.selected_mon
+        for e in focus_resolve_commit(mut s, selected_mon, Option<u32>.Some(win)).view_of() {
+            fx.push(e.clone())
+        }
+    }
+    fx
 }

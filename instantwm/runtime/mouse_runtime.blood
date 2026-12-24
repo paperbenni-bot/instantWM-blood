@@ -99,10 +99,6 @@ pub fn edge_cursor(e: ResizeEdges) -> u32 {
 // Scene changes (`HoverTrigger.SceneChange`) revalidate an active offer but
 // never create one.
 
-/// Why the pointer position was reevaluated (Rust HoverFocusTrigger).
-@derive(std.Eq, std.Hash, std.Show, std.Copy)
-pub enum HoverTrigger { PointerMotion, SceneChange }
-
 /// The passive interaction offered before a press commits it (Rust
 /// core_state::HoverOffer). The sidebar variant is not modeled: this port has
 /// no sidebar gesture state.
@@ -298,10 +294,12 @@ pub fn monitor_under_point(m: Model, p: Point) -> Option<Monitor> {
     Option<Monitor>.None
 }
 
-/// Whether a monitor currently presents its tags as a tiled layout.
+/// Whether a monitor currently presents its tags as a tiled layout
+/// (Rust `PresentationMode::is_tiling`: Tiled and Maximized; only the
+/// Floating lens is free-positioned).
 pub fn monitor_is_tiling_layout(s: CoreState, mon_id: u64) -> bool {
     match drag_view_of(s, mon_id) {
-        .Some(v) => v.1.presentation == .Tiled,
+        .Some(v) => v.1.presentation != .Floating,
         .None => false,
     }
 }
@@ -776,16 +774,6 @@ pub fn direct_border_press_plan(s: CoreState, root: Point, button: u8) -> HoverP
     }
 }
 
-/// Rust FocusFollowsMouseMode::allows.
-pub fn ffm_allows(mode: FfmMode, trigger: HoverTrigger) -> bool {
-    match (mode, trigger) {
-        (.Off, _) => false,
-        (.Normal, .PointerMotion) => true,
-        (.Normal, .SceneChange) => false,
-        (.Force, _) => true,
-    }
-}
-
 /// Whether any visible client on the selected monitor is tiled (Rust
 /// has_visible_tiled_client).
 pub fn has_visible_tiled_client(s: CoreState) -> bool {
@@ -794,7 +782,7 @@ pub fn has_visible_tiled_client(s: CoreState) -> bool {
         .Some(p) => p,
         .None => PerTagState.new(),
     }
-    if pt.presentation != .Tiled { return false }
+    if pt.presentation == .Floating { return false }
     let sel = Monitor.visible_tags(mon.clone())
     for c in mon.clients.view_of() {
         if Client.is_visible(c.clone(), sel) && !ClientMode.is_normal_floating(c.mode) { return true }
@@ -811,6 +799,10 @@ pub fn hover_offer_focus_target(s: CoreState, offer: HoverOffer) -> Option<u32> 
     let win = match HoverOffer.target(offer) { .Some((w, _)) => w, .None => return Option<u32>.None }
     if !ffm_allows(s.config.window.ffm, .PointerMotion) { return Option<u32>.None }
     if CoreState.selected_window(s) == Option<u32>.Some(win) { return Option<u32>.None }
+    match CoreState.client(s.clone(), win) {
+        .Some(c) => if c.never_focus { return Option<u32>.None },
+        .None => return Option<u32>.None,
+    }
     if has_visible_tiled_client(s) { return Option<u32>.None }
     Option<u32>.Some(win)
 }
@@ -873,7 +865,7 @@ fn hover_focus_raise(mut rt: Runtime, win: u32) -> Vec<Effect> {
         .Some(id) => id,
         .None => return [],
     };
-    let (_, fx) = focus_commit(mut rt.state.model, mon_id, Option<u32>.Some(win))
+    let fx = focus_resolve_commit(mut rt.state, mon_id, Option<u32>.Some(win))
     let out = fx
     let mi = match Model.monitor_index(rt.state.model, mon_id) { .Some(i) => i, .None => return out }
     let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return out }
@@ -1869,6 +1861,52 @@ pub fn apply_tag_release_model(
     }
 }
 
+/// CoreState tag-release application (Rust apply_tag_release): view changes,
+/// window drops and bulk transfers all finalize focus and return effects.
+pub fn apply_tag_release_state(
+    mut s: CoreState, action: TagRelease, num_tags: u32,
+) -> Vec<Effect> {
+    match action {
+        .None => [],
+        .View(mask) => {
+            let mon = s.model.selected_mon
+            view_tags_state(mut s, mon, mask, num_tags)
+        }
+        .DropWindow { win, tags, follow } => {
+            let effects = set_client_tags_state(mut s, win, tags, num_tags)
+            if follow {
+                let sel_mon = s.model.selected_mon
+                for e in view_tags_state(mut s, sel_mon, tags, num_tags).view_of() {
+                    effects.push(e.clone())
+                }
+                for e in focus_resolve_commit(mut s, sel_mon, Option<u32>.Some(win)).view_of() {
+                    effects.push(e.clone())
+                }
+            }
+            effects
+        }
+        .TransferTags { monitor_id, source, target, mode, follow } => {
+            let effects: Vec<Effect> = []
+            if transfer_tag_clients(mut s.model, monitor_id, source, target, mode, num_tags) {
+                if s.model.selected_mon == monitor_id {
+                    for e in focus_request_state(mut s, Option<u32>.None).view_of() {
+                        effects.push(e.clone())
+                    }
+                }
+            }
+            if follow {
+                let (_, sel_fx) = select_monitor_focus(mut s, monitor_id)
+                for e in sel_fx.view_of() { effects.push(e.clone()) }
+                let mon = s.model.selected_mon
+                for e in view_tags_state(mut s, mon, target, num_tags).view_of() {
+                    effects.push(e.clone())
+                }
+            }
+            effects
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Title-bar drag (src/mouse/drag/title.rs)
 // ---------------------------------------------------------------------------
@@ -2125,20 +2163,12 @@ pub fn title_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32) -> Vec
 /// (Rust's show/focus/raise preamble on threshold crossing).
 fn title_show_and_focus(mut rt: Runtime, win: u32) -> Vec<Effect> {
     let fx: Vec<Effect> = []
-    let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
+    let mi = match Model.client_location(rt.state.model, win) { .Some(v) => v.0, .None => return fx }
     let mon_id = match Model.monitor_of_client(rt.state.model, win) { .Some(id) => id, .None => return fx }
-    let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return fx }
-    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return fx }
-    if c.is_hidden {
-        let cc = c
-        cc.is_hidden = false
-        mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
-        rt.state.pending_hides = vec_without(rt.state.pending_hides.clone(), win)
-        rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
-        fx.push(.MapWin(win))
+    for e in show_window_state(mut rt.state, win).view_of() { fx.push(e.clone()) }
+    for e in focus_resolve_commit(mut rt.state, mon_id, Option<u32>.Some(win)).view_of() {
+        fx.push(e.clone())
     }
-    let (_, focus_fx) = focus_commit(mut rt.state.model, mon_id, Option<u32>.Some(win))
-    for e in focus_fx.view_of() { fx.push(e.clone()) }
     let mon2 = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return fx }
     mon2.raise_client(win)
     rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon2)
@@ -2149,25 +2179,9 @@ fn title_show_and_focus(mut rt: Runtime, win: u32) -> Vec<Effect> {
 /// Hide a client and move focus to the next visible window
 /// (Rust `hide_for_user` / `hide_with_focus`).
 fn title_hide(mut rt: Runtime, win: u32) -> Vec<Effect> {
-    let fx: Vec<Effect> = []
-    let mon_id = match Model.monitor_of_client(rt.state.model, win) { .Some(id) => id, .None => return fx }
-    let (mi, ci) = match Model.client_location(rt.state.model, win) { .Some(v) => v, .None => return fx }
-    let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return fx }
-    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return fx }
-    if c.is_hidden { return fx }
-    let cc = c
-    cc.is_hidden = true
-    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
-    rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
-    fx.push(.UnmapWin(win))
-    let order = focus_cycle_order(rt.state.model, mon_id)
-    let next: Option<u32> = .None
-    for w in order.view_of() {
-        if w != win { next = Option<u32>.Some(w); break }
-    }
-    let (_, focus_fx) = focus_commit(mut rt.state.model, mon_id, next)
-    for e in focus_fx.view_of() { fx.push(e.clone()) }
+    let fx = hide_client_with_focus(mut rt.state, win, Option<u32>.None)
     rt.dirty_layout = true
+    rt.dirty_bar = true
     fx
 }
 
@@ -2564,19 +2578,40 @@ fn title_apply_bar_drop(
             save_free_drop(mut rt, win)
         }
         .Tag { monitor_id, tags, follow } => {
+            let selected_before = rt.state.model.selected_mon
+            let previous_focus = CoreState.selected_window(rt.state.clone())
             // A drop on another monitor's bar transfers the client there.
             if Model.monitor_of_client(rt.state.model, win) != Option<u64>.Some(monitor_id) {
-                let _ = Model.move_client_to_monitor(mut rt.state.model, win, monitor_id)
+                let outcome = Model.move_client_to_monitor(mut rt.state.model, win, monitor_id)
+                match outcome {
+                    .Some(o) => {
+                        if o.was_selected && selected_before == o.source_monitor && !follow {
+                            let sm = rt.state.model.selected_mon
+                            for e in focus_resolve_commit_previous(
+                                mut rt.state, sm, previous_focus, Option<u32>.None,
+                            ).view_of() {
+                                fx.push(e.clone())
+                            }
+                        }
+                    }
+                    .None => {}
+                }
             }
             save_bar_drop_float_restore(mut rt, win, grab_start_rect)
             let c = match managed_client_of(rt.state.model, win) { .Some(c) => c, .None => return fx }
             if !ClientMode.is_true_fullscreen(c.mode) {
                 for e in set_placement(mut rt.state.model, win, false).view_of() { fx.push(e.clone()) }
             }
-            let _ = set_client_tags(mut rt.state.model, win, tags, rt.state.config.tags.count)
+            let tag_count = rt.state.config.tags.count
+            for e in set_client_tags_state(mut rt.state, win, tags, tag_count).view_of() {
+                fx.push(e.clone())
+            }
             if follow {
-                rt.state.model.selected_mon = monitor_id
-                let _ = view_tags(mut rt.state.model, monitor_id, tags, rt.state.config.tags.count)
+                let (_, sel_fx) = select_monitor_focus(mut rt.state, monitor_id)
+                for e in sel_fx.view_of() { fx.push(e.clone()) }
+                for e in view_tags_state(mut rt.state, monitor_id, tags, tag_count).view_of() {
+                    fx.push(e.clone())
+                }
             }
             rt.dirty_layout = true
         }
@@ -2627,8 +2662,14 @@ pub fn apply_bar_press(
 pub fn apply_bar_position(
     mut rt: Runtime, mon_id: u64, pos: BarPosition, button: u8, x: i32, y: i32, mods: u16,
 ) -> Vec<Effect> needs { Backend } {
-    // Bar actions act on the monitor the bar belongs to.
-    rt.state.model.selected_mon = mon_id
+    // Bar actions act on the monitor the bar belongs to. A press on another
+    // monitor's bar selects that monitor through the normal focus transaction
+    // (Rust dispatch_press_policy step 1 -> focus::select_monitor).
+    let base: Vec<Effect> = []
+    if rt.state.model.selected_mon != mon_id {
+        let (_, sel_fx) = select_monitor_focus(mut rt.state, mon_id)
+        for e in sel_fx.view_of() { base.push(e.clone()) }
+    }
     // A bar click outside the hosted tray menu dismisses it (menu rows are
     // routed by tray_press_record before this).
     if rt.tray_menu.is_some() {
@@ -2651,19 +2692,23 @@ pub fn apply_bar_position(
         match status_block_at_root(rt.state, rt.tray_items.clone(), x, y) {
             .Some(idx) => {
                 let _ = send_click(mut rt.status_source, idx, button, x, y, mods)
-                return []
+                return base
             },
             .None => {}
         }
     }
     match bar_press_for(pos, button, mods) {
-        .None => [],
-        .Key(a) => execute_action(mut rt.state, a),
+        .None => base,
+        .Key(a) => {
+            let out = base
+            for e in execute_action(mut rt.state, a).view_of() { out.push(e.clone()) }
+            out
+        }
         .DragTag(idx) => {
             // One captured pointer interaction at a time (Rust `begin` fails
             // while a title drag owns the pointer) and a capture invalidates
             // the passive hover offer.
-            if pointer_gesture_active(rt) { return [] }
+            if pointer_gesture_active(rt) { return base }
             match tag_press_plan(mon_id, idx, Point { x, y }, button) {
                 .Some(d) => {
                     clear_hover_offer(mut rt)
@@ -2675,41 +2720,66 @@ pub fn apply_bar_position(
                 }
                 .None => {}
             }
-            []
+            base
         }
-        .TitleDrag(w) => title_press(mut rt, w, button, x, y),
+        .TitleDrag(w) => {
+            let out = base
+            for e in title_press(mut rt, w, button, x, y).view_of() { out.push(e.clone()) }
+            out
+        }
         .ReorderWindow { win: w, dir } => {
             title_reorder_window(mut rt, w, dir)
-            []
+            base
         }
-        .ScaleWindow { win: w, percent } => title_scale_window(mut rt, w, percent),
+        .ScaleWindow { win: w, percent } => {
+            let out = base
+            for e in title_scale_window(mut rt, w, percent).view_of() { out.push(e.clone()) }
+            out
+        }
         .FocusWindow(w) => {
-            let (_, fx) = focus_commit(mut rt.state.model, mon_id, Option<u32>.Some(w))
-            fx
+            let out = base
+            for e in focus_resolve_commit(mut rt.state, mon_id, Option<u32>.Some(w)).view_of() {
+                out.push(e.clone())
+            }
+            out
         }
         .CloseWindow(w) => {
-            if Model.client_is_closable(rt.state.model, w) { [.CloseGraceful(w)] } else { [] }
+            let out = base
+            if Model.client_is_closable(rt.state.model, w) { out.push(.CloseGraceful(w)) }
+            out
         }
-        .ToggleLockWindow(w) => toggle_lock_window(mut rt, w, mon_id),
-        .Spawn(argv) => [.Spawn { argv }],
-        .Shell(command) => [.ShellSpawn { command }],
+        .ToggleLockWindow(w) => {
+            let out = base
+            for e in toggle_lock_window(mut rt, w, mon_id).view_of() { out.push(e.clone()) }
+            out
+        }
+        .Spawn(argv) => {
+            let out = base
+            out.push(.Spawn { argv })
+            out
+        }
+        .Shell(command) => {
+            let out = base
+            out.push(.ShellSpawn { command })
+            out
+        }
         .DrawWindow => {
-            if pointer_gesture_active(rt) { return [] }
+            if pointer_gesture_active(rt) { return base }
             match rt.state.selected_window() {
                 .Some(w) => {
                     let p = match Backend.pointer_location() { .Some(p) => p, .None => Point { x: 0, y: 0 } }
                     let _ = slop_start(mut rt, w, button, p)
-                    []
                 }
-                .None => [],
+                .None => {}
             }
+            base
         }
     }
 }
 
 /// Focus `win` on `mon_id`, then run the selected-window lock toggle on it.
 fn toggle_lock_window(mut rt: Runtime, win: u32, mon_id: u64) -> Vec<Effect> {
-    let (_, fx) = focus_commit(mut rt.state.model, mon_id, Option<u32>.Some(win))
+    let fx = focus_resolve_commit(mut rt.state, mon_id, Option<u32>.Some(win))
     let out = fx
     for e in execute_action(mut rt.state, named_action("toggle_locked")).view_of() { out.push(e.clone()) }
     out
@@ -2719,7 +2789,7 @@ fn toggle_lock_window(mut rt: Runtime, win: u32, mon_id: u64) -> Vec<Effect> {
 /// title, Rust `ButtonAction::ReorderSelected`).
 fn title_reorder_window(mut rt: Runtime, win: u32, dir: StackDirection) {
     let mon_id = match Model.monitor_of_client(rt.state.model, win) { .Some(id) => id, .None => return }
-    let _ = focus_commit(mut rt.state.model, mon_id, Option<u32>.Some(win))
+    let _ = focus_resolve_commit(mut rt.state, mon_id, Option<u32>.Some(win))
     let mi = match Model.monitor_index(rt.state.model, mon_id) { .Some(i) => i, .None => return }
     let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return }
     // Monitor's own method mutates in place; the model has to take the value
@@ -2778,10 +2848,12 @@ pub fn apply_bar_release(mut rt: Runtime, button: u8, x: i32, y: i32) -> Vec<Eff
     match action {
         .None => {}
         _ => {
-            let _ = apply_tag_release_model(
-                mut rt.state.model, action, rt.state.config.tags.count,
-            )
+            let tag_count = rt.state.config.tags.count
+            for e in apply_tag_release_state(mut rt.state, action, tag_count).view_of() {
+                out.push(e.clone())
+            }
             rt.dirty_layout = true
+            rt.dirty_bar = true
         }
     }
     restore_pointer_cursor(mut rt)

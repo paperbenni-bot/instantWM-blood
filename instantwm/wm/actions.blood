@@ -43,15 +43,16 @@ pub fn action_overview_policy(name: str) -> OverviewPolicy {
 fn focus_action(mut s: CoreState, dir: Direction) -> Vec<Effect> {
     if s.mode == .Overview { return overview_focus_direction(mut s, dir) }
     let mon_id = s.model.selected_mon
-    let (effects, outcome) = focus_direction(
-        mut s.model, mon_id, dir,
-        s.config.focus.horizontal_edge, s.config.focus.vertical_edge,
+    let tag_count = s.config.tags.count
+    let h_edge = s.config.focus.horizontal_edge
+    let v_edge = s.config.focus.vertical_edge
+    let (effects, outcome) = focus_direction_state(
+        mut s, mon_id, dir, h_edge, v_edge,
     )
     match outcome {
         .ScrollTag(d) => {
             let delta: i64 = if d == .Left || d == .Up { -1 } else { 1 }
-            let _ = scroll_view(mut s.model, mon_id, delta, s.config.tags.count)
-            []
+            scroll_view_state(mut s, mon_id, delta, tag_count)
         }
         _ => effects,
     }
@@ -69,11 +70,12 @@ pub fn select_monitor(mut s: CoreState, dir: MonitorDirection) -> Vec<Effect> {
     let mon = match s.model.monitors.get_cloned(next) { .Some(x) => x, .None => return [] }
     let mon_id = mon.id
     let rect = mon.rect
-    s.model.selected_mon = mon_id
-    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), next, mon)
-    let effects: Vec<Effect> = [.WarpPointer { x: Rect.center_x(rect), y: Rect.center_y(rect) }]
-    let (_, ffx) = focus_commit(mut s.model, mon_id, .None)
-    for e in ffx.view_of() { effects.push(e.clone()) }
+    // focus::select_monitor semantics: switch + re-resolve focus from the
+    // destination monitor's history (never leave selection cleared).
+    let (changed, effects) = select_monitor_focus(mut s, mon_id)
+    if changed {
+        effects.push(.WarpPointer { x: Rect.center_x(rect), y: Rect.center_y(rect) })
+    }
     effects
 }
 
@@ -190,11 +192,14 @@ fn set_mode(mut s: CoreState, name: str) -> Vec<Effect> {
     let lower = name.lower()
     match lower {
         "" | "default" => {
+            let effects: Vec<Effect> = []
             if s.mode == .Overview {
-                let _ = CoreState.exit_overview(mut s, .RestorePrevious)
+                for e in CoreState.exit_overview(mut s, .RestorePrevious).view_of() {
+                    effects.push(e.clone())
+                }
             }
             s.mode = .Default
-            []
+            effects
         }
         "overview" => CoreState.enter_overview(mut s),
         "placement" => {
@@ -220,33 +225,67 @@ fn mode_toggle(mut s: CoreState, name: str) -> Vec<Effect> {
     }
 }
 
-fn toggle_tag_client(mut s: CoreState, tag_idx0: u32, follow: bool) {
-    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return }
+fn toggle_tag_client(mut s: CoreState, tag_idx0: u32, follow: bool) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
     let mask = tag_from_index(tag_idx0)
-    let _ = toggle_client_tags(mut s.model, win, mask, s.config.tags.count)
+    let tag_count = s.config.tags.count
+    let effects = toggle_client_tags_state(mut s, win, mask, tag_count)
     if follow {
-        let _ = view_tags(mut s.model, s.model.selected_mon, mask, s.config.tags.count)
+        let sel_mon = s.model.selected_mon
+        for e in view_tags_state(mut s, sel_mon, mask, tag_count).view_of() {
+            effects.push(e.clone())
+        }
     }
+    effects
 }
 
-fn set_client_tag(mut s: CoreState, tag_idx0: u32, follow: bool) {
-    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return }
+fn set_client_tag(mut s: CoreState, tag_idx0: u32, follow: bool) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
     let mask = tag_from_index(tag_idx0)
-    let _ = set_client_tags(mut s.model, win, mask, s.config.tags.count)
+    let tag_count = s.config.tags.count
+    let effects = set_client_tags_state(mut s, win, mask, tag_count)
     if follow {
-        let _ = view_tags(mut s.model, s.model.selected_mon, mask, s.config.tags.count)
+        let sel_mon = s.model.selected_mon
+        for e in view_tags_state(mut s, sel_mon, mask, tag_count).view_of() {
+            effects.push(e.clone())
+        }
+        // Rust follow_tag ends by focusing the followed window when visible.
+        for e in focus_resolve_commit(mut s, sel_mon, Option<u32>.Some(win)).view_of() {
+            effects.push(e.clone())
+        }
     }
+    effects
 }
 
 fn move_client_dir(mut s: CoreState, right: bool) -> Vec<Effect> {
     let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
-    if shift_client_tag(mut s.model, win, right) {
-        let wanted = match CoreState.client(s, win) { .Some(c) => c.tags, .None => 0 }
-        if wanted != 0 {
-            let _ = view_tags(mut s.model, s.model.selected_mon, wanted, s.config.tags.count)
+    let effects = shift_client_tag_state(mut s, win, right)
+    let wanted = match CoreState.client(s, win) { .Some(c) => c.tags, .None => 0 }
+    if wanted != 0 {
+        let sel_mon = s.model.selected_mon
+        let tag_count = s.config.tags.count
+        for e in view_tags_state(mut s, sel_mon, wanted, tag_count).view_of() {
+            effects.push(e.clone())
+        }
+        // Rust move_client_follow_view keeps focus on the moved window when
+        // it is visible on the destination tag.
+        if Model.monitor_of_client(s.model.clone(), win) == Option<u64>.Some(sel_mon) {
+            match CoreState.client(s.clone(), win) {
+                .Some(c) => match CoreState.selected_monitor(s.clone()) {
+                    .Some(m) => {
+                        if Client.is_visible(c, Monitor.visible_tags(m)) {
+                            for e in focus_resolve_commit(mut s, sel_mon, Option<u32>.Some(win)).view_of() {
+                                effects.push(e.clone())
+                            }
+                        }
+                    }
+                    .None => {}
+                },
+                .None => {}
+            }
         }
     }
-    []
+    effects
 }
 
 fn last_view(mut s: CoreState) -> Vec<Effect> {
@@ -259,22 +298,44 @@ fn last_view(mut s: CoreState) -> Vec<Effect> {
                 // same tag: focus last client
                 return focus_last_client(mut s)
             }
-            let _ = view_tags(mut s.model, s.model.selected_mon, tag_single(p), s.config.tags.count)
-            []
+            let sel_mon = s.model.selected_mon
+            let tag_count = s.config.tags.count
+            view_tags_state(mut s, sel_mon, tag_single(p), tag_count)
         }
         .None => [],
     }
 }
 
+/// Rust focus_last_client: restore the last focused window (showing a
+/// scratchpad by name), selecting its monitor/tag and swapping last_client
+/// with the window that held focus before the jump.
 fn focus_last_client(mut s: CoreState) -> Vec<Effect> {
-    match s.last_client {
-        .Some(win) => {
-            if s.model.client_location(win).is_some() {
-                activate_client(mut s.model, win)
-            } else { [] }
-        }
-        .None => [],
+    let win = match s.last_client { .Some(w) => w, .None => return [] }
+    let c = match CoreState.client(s.clone(), win) { .Some(c) => c, .None => return [] }
+    if Client.is_scratchpad(c.clone()) {
+        return scratchpad_show_focused(mut s, win)
     }
+    let tags = c.tags
+    let last_mon = match Model.monitor_of_client(s.model.clone(), win) { .Some(id) => id, .None => return [] }
+    let effects: Vec<Effect> = []
+    if s.model.selected_mon != last_mon {
+        let (_, sel_fx) = select_monitor_focus(mut s, last_mon)
+        for e in sel_fx.view_of() { effects.push(e.clone()) }
+    }
+    // The window selected on the destination monitor becomes the new
+    // "last" so invoking focus_last again swaps back (Rust focus.rs).
+    match CoreState.selected_window(s) {
+        .Some(cur) => { s.last_client = Option<u32>.Some(cur) }
+        .None => {}
+    }
+    let tag_count = s.config.tags.count
+    for e in view_tags_state(mut s, last_mon, tags, tag_count).view_of() {
+        effects.push(e.clone())
+    }
+    for e in focus_resolve_commit(mut s, last_mon, Option<u32>.Some(win)).view_of() {
+        effects.push(e.clone())
+    }
+    effects
 }
 
 fn view_selected_window_tags(mut s: CoreState) -> Vec<Effect> {
@@ -286,10 +347,17 @@ fn view_selected_window_tags(mut s: CoreState) -> Vec<Effect> {
     } else {
         tag_raw(tag_without_scratchpad(c.tags))
     }
+    let effects: Vec<Effect> = []
+    let sel_mon = s.model.selected_mon
+    let tag_count = s.config.tags.count
     if mask != 0 {
-        let _ = view_tags(mut s.model, s.model.selected_mon, mask, s.config.tags.count)
+        for e in view_tags_state(mut s, sel_mon, mask, tag_count).view_of() {
+            effects.push(e.clone())
+        }
     }
-    let (_, effects) = focus_commit(mut s.model, s.model.selected_mon, .Some(win))
+    for e in focus_resolve_commit(mut s, sel_mon, Option<u32>.Some(win)).view_of() {
+        effects.push(e.clone())
+    }
     effects
 }
 
@@ -300,9 +368,13 @@ fn send_selected_to_previous_view(mut s: CoreState) -> Vec<Effect> {
         .Some(p) => tag_single(p),
         .None => return [],
     }
-    let _ = set_client_tags(mut s.model, win, target, s.config.tags.count)
-    let _ = view_tags(mut s.model, s.model.selected_mon, target, s.config.tags.count)
-    []
+    let tag_count = s.config.tags.count
+    let sel_mon = s.model.selected_mon
+    let effects = set_client_tags_state(mut s, win, target, tag_count)
+    for e in view_tags_state(mut s, sel_mon, target, tag_count).view_of() {
+        effects.push(e.clone())
+    }
+    effects
 }
 
 fn close_selected(mut s: CoreState) -> Vec<Effect> {
@@ -366,7 +438,8 @@ fn toggle_scratchpad_state(mut s: CoreState, win: u32, content: Rect) -> Vec<Eff
     if visible {
         hide_scratchpad_pending(mut s, win)
     } else {
-        show_scratchpad(mut s.model, win, content)
+        let _ = content
+        scratchpad_show_focused(mut s, win)
     }
 }
 
@@ -399,8 +472,8 @@ fn edge_scratchpad_toggle(mut s: CoreState) -> Vec<Effect> {
 fn edge_scratchpad_create(mut s: CoreState) -> Vec<Effect> {
     let content = CoreState.visible_content_rect(s)
     match s.model.scratchpad_find(DEFAULT_EDGE_SCRATCHPAD_NAME.clone()) {
-        .Some(win) => restore_scratchpad_to_tags(
-            mut s.model, win, .None, Monitor.selected_tags(CoreState.selected_monitor(s) ?? Monitor.new(0, 0, "", Rect { x: 0, y: 0, w: 1, h: 1 }, [])),
+        .Some(win) => restore_scratchpad_to_tags_state(
+            mut s, win, .None, Monitor.selected_tags(CoreState.selected_monitor(s) ?? Monitor.new(0, 0, "", Rect { x: 0, y: 0, w: 1, h: 1 }, [])),
             s.config.tags.count,
         ),
         .None => {
@@ -418,7 +491,7 @@ fn scratchpad_restore(mut s: CoreState) -> Vec<Effect> {
         .Some(mon) => Monitor.selected_tags(mon),
         .None => tag_raw(tag_single(1)),
     }
-    restore_scratchpad_to_tags(mut s.model, win, .None, fallback, s.config.tags.count)
+    restore_scratchpad_to_tags_state(mut s, win, .None, fallback, s.config.tags.count)
 }
 
 fn edge_scratchpad_direction(mut s: CoreState, dir: EdgeDirection) -> Vec<Effect> {
@@ -533,16 +606,14 @@ fn placement_apply(mut s: CoreState) -> Vec<Effect> {
     s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
     s.placement = .None
     s.mode = .Default
-    let (_, effects) = focus_commit(mut s.model, sess.monitor_id, .Some(sess.source))
-    effects
+    focus_resolve_commit(mut s, sess.monitor_id, Option<u32>.Some(sess.source))
 }
 
 fn placement_cancel(mut s: CoreState) -> Vec<Effect> {
     let sess = match s.placement.clone() { .Some(x) => x, .None => return [] }
     s.placement = .None
     s.mode = .Default
-    let (_, effects) = focus_commit(mut s.model, sess.monitor_id, .Some(sess.source))
-    effects
+    focus_resolve_commit(mut s, sess.monitor_id, Option<u32>.Some(sess.source))
 }
 
 fn layout_menu(mut s: CoreState) -> Vec<Effect> {
@@ -623,14 +694,41 @@ fn send_to_monitor(mut s: CoreState, dir: MonitorDirection, follow: bool) -> Vec
     let next = match dir {
         .Next => (cur + 1) % n,
         .Previous => if cur == 0 { n - 1 } else { cur - 1 },
+    };
+    let target_mon = match s.model.monitors.get_cloned(next) { .Some(x) => x, .None => return [] }
+    let target = target_mon.id
+    let target_rect = target_mon.rect
+    let selected_mon_before = s.model.selected_mon
+    let previous_focus = CoreState.selected_window(s)
+    let outcome = match Model.move_client_to_monitor(mut s.model, win, target) {
+        .Some(o) => o,
+        .None => return [],
     }
-    let target = match s.model.monitors.get_view(next) { .Some(x) => x.id, .None => return [] }
-    let _ = Model.move_client_to_monitor(mut s.model, win, target)
+    let effects: Vec<Effect> = []
+    // Rust transfer_client(TransferFocus::Preserve): when the selected
+    // window leaves the selected monitor, resolve a replacement there.
+    if selected_mon_before == outcome.source_monitor && outcome.was_selected {
+        let source_mon = s.model.selected_mon
+        for e in focus_resolve_commit_previous(
+            mut s, source_mon, previous_focus, Option<u32>.None,
+        ).view_of() {
+            effects.push(e.clone())
+        }
+    }
     if follow {
-        select_monitor(mut s, dir)
-    } else {
-        []
+        let previous_after_send = CoreState.selected_window(s)
+        s.model.selected_mon = target
+        for e in focus_resolve_commit_previous(
+            mut s, target, previous_after_send, Option<u32>.Some(win),
+        ).view_of() {
+            effects.push(e.clone())
+        }
+        effects.push(.RaiseWin(win))
+        effects.push(.WarpPointer {
+            x: Rect.center_x(target_rect), y: Rect.center_y(target_rect),
+        })
     }
+    effects
 }
 
 /// Execute one named action (after arg parsing).
@@ -652,15 +750,15 @@ pub fn execute_named(mut s: CoreState, call: NamedCall) -> Vec<Effect> {
         "kill" => close_selected(mut s),
         "shut_kill" => shutdown_or_kill(mut s),
         "quit" => { s.running = false; [] }
-        "focus_next" => focus_stack(mut s.model, mon_id, .Next),
-        "focus_prev" => focus_stack(mut s.model, mon_id, .Previous),
+        "focus_next" => focus_stack_state(mut s, mon_id, .Next),
+        "focus_prev" => focus_stack_state(mut s, mon_id, .Previous),
         "focus_last" => focus_last_client(mut s),
         "focus_stack" => {
             let dir = StackDirection.parse(arg0.clone()) ?? .Next
-            focus_stack(mut s.model, mon_id, dir)
+            focus_stack_state(mut s, mon_id, dir)
         }
-        "down_key" => focus_stack(mut s.model, mon_id, .Next),
-        "up_key" => focus_stack(mut s.model, mon_id, .Previous),
+        "down_key" => focus_stack_state(mut s, mon_id, .Next),
+        "up_key" => focus_stack_state(mut s, mon_id, .Previous),
         "focus_up" => focus_action(mut s, .Up),
         "focus_down" => focus_action(mut s, .Down),
         "focus_left" => focus_action(mut s, .Left),
@@ -782,15 +880,15 @@ pub fn execute_named(mut s: CoreState, call: NamedCall) -> Vec<Effect> {
         "last_view" => last_view(mut s),
         "follow_view" => send_selected_to_previous_view(mut s),
         "win_view" => view_selected_window_tags(mut s),
-        "scroll_left" => { let _ = scroll_view(mut s.model, mon_id, -1, s.config.tags.count); [] }
-        "scroll_right" => { let _ = scroll_view(mut s.model, mon_id, 1, s.config.tags.count); [] }
+        "scroll_left" => scroll_view_state(mut s, mon_id, -1, s.config.tags.count),
+        "scroll_right" => scroll_view_state(mut s, mon_id, 1, s.config.tags.count),
         "move_client_left" => move_client_dir(mut s, false),
         "move_client_right" => move_client_dir(mut s, true),
-        "shift_tag_left" => { match sel_win { .Some(w) => { let _ = shift_client_tag(mut s.model, w, false); [] }, .None => [] } }
-        "shift_tag_right" => { match sel_win { .Some(w) => { let _ = shift_client_tag(mut s.model, w, true); [] }, .None => [] } }
-        "shift_view_left" => { let _ = shift_view(mut s.model, mon_id, false, s.config.tags.count); [] }
-        "shift_view_right" => { let _ = shift_view(mut s.model, mon_id, true, s.config.tags.count); [] }
-        "view_all" => { let _ = view_all(mut s.model, mon_id, s.config.tags.count); [] }
+        "shift_tag_left" => { match sel_win { .Some(w) => shift_client_tag_state(mut s, w, false), .None => [] } }
+        "shift_tag_right" => { match sel_win { .Some(w) => shift_client_tag_state(mut s, w, true), .None => [] } }
+        "shift_view_left" => shift_view_state(mut s, mon_id, false, s.config.tags.count),
+        "shift_view_right" => shift_view_state(mut s, mon_id, true, s.config.tags.count),
+        "view_all" => view_all_state(mut s, mon_id, s.config.tags.count),
         "view_tag" => {
             // Named form of the typed ViewTag action: 1-based, range-checked
             // against tags.count (Rust named.rs ViewTag).
@@ -798,15 +896,14 @@ pub fn execute_named(mut s: CoreState, call: NamedCall) -> Vec<Effect> {
             match parsed {
                 .Some(n) => {
                     if n >= 1 && n <= s.config.tags.count.to_u64() {
-                        let _ = view_tags(mut s.model, mon_id, tag_single(n.to_u32()), s.config.tags.count)
-                    }
-                    []
+                        view_tags_state(mut s, mon_id, tag_single(n.to_u32()), s.config.tags.count)
+                    } else { [] }
                 }
                 .None => [],
             }
         }
-        "tag_all" => { match sel_win { .Some(w) => { let _ = set_client_tags(mut s.model, w, tag_all_bits(), s.config.tags.count); [] }, .None => [] } }
-        "distribute_clients" => { distribute_clients(mut s.model, mon_id, s.config.tags.count); [] }
+        "tag_all" => { match sel_win { .Some(w) => set_client_tags_state(mut s, w, tag_all_bits(), s.config.tags.count), .None => [] } }
+        "distribute_clients" => distribute_clients_state(mut s, mon_id, s.config.tags.count)
         // ---- floating / scratchpad ----
         "toggle_floating" => { match sel_win { .Some(w) => toggle_floating(mut s.model, w), .None => [] } }
         "toggle_fake_fullscreen" => { match sel_win { .Some(w) => toggle_fake_fullscreen(mut s.model, w), .None => [] } }
@@ -827,36 +924,33 @@ pub fn execute_named(mut s: CoreState, call: NamedCall) -> Vec<Effect> {
         }
         "hide" => {
             match sel_win {
-                .Some(w) => {
-                    let (mi, ci) = match Model.client_location(s.model, w) { .Some(v) => v, .None => return [] }
-                    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
-                    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return [] }
-                    c.is_hidden = true
-                    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
-                    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
-                    [.UnmapWin(w)]
-                }
+                .Some(w) => match CoreState.client(s.clone(), w) {
+                    .Some(c) => {
+                        if Client.is_scratchpad(c) {
+                            hide_scratchpad_pending(mut s, w)
+                        } else {
+                            hide_client_with_focus(mut s, w, Option<u32>.None)
+                        }
+                    }
+                    .None => []
+                },
                 .None => [],
             }
         }
         "unhide_all" => {
-            let mons = s.model.monitors.clone()
-            let mi: u64 = 0
-            for mon in mons.view_of() {
-                let mon2 = mon.clone()
-                let ci: u64 = 0
+            // Rust toggles::unhide_all: show every hidden ordinary window
+            // without moving focus.
+            let hidden: Vec<u32> = []
+            for mon in s.model.monitors.view_of() {
                 for c in mon.clients.view_of() {
-                    if !Client.is_scratchpad(c.clone()) && c.is_hidden {
-                        let cc = c.clone()
-                        cc.is_hidden = false
-                        mon2.clients = clients_replace_at(std.mem.take(mut mon2.clients), ci, cc)
-                    }
-                    ci += 1
+                    if !Client.is_scratchpad(c.clone()) && c.is_hidden { hidden.push(c.win) }
                 }
-                s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon2)
-                mi += 1
             }
-            []
+            let effects: Vec<Effect> = []
+            for w in hidden.view_of() {
+                for e in show_window_state(mut s, w.clone()).view_of() { effects.push(e.clone()) }
+            }
+            effects
         }
         "scratchpad_toggle" => scratchpad_toggle(mut s),
         "scratchpad_restore" => scratchpad_restore(mut s),
@@ -953,12 +1047,21 @@ pub fn execute_named(mut s: CoreState, call: NamedCall) -> Vec<Effect> {
 pub fn execute_action(mut s: CoreState, a: KeyAction) -> Vec<Effect> {
     match a {
         .Named(call) => execute_named(mut s, call),
-        .ViewTag(n) => { let _ = view_tags(mut s.model, s.model.selected_mon, tag_single(n), s.config.tags.count); [] }
-        .ToggleViewTag(n) => { let _ = toggle_view_tags(mut s.model, s.model.selected_mon, tag_single(n), s.config.tags.count); [] }
-        .SetClientTag(n) => { set_client_tag(mut s, n - 1, false); [] }
-        .FollowClientTag(n) => { set_client_tag(mut s, n - 1, true); [] }
-        .ToggleClientTag(n) => { toggle_tag_client(mut s, n - 1, false); [] }
-        .SwapTags(n) => { let _ = swap_tags(mut s.model, s.model.selected_mon, tag_single(n), s.config.tags.count); [] }
+        .ViewTag(n) => {
+            let mon = s.model.selected_mon
+            view_tags_state(mut s, mon, tag_single(n), s.config.tags.count)
+        }
+        .ToggleViewTag(n) => {
+            let mon = s.model.selected_mon
+            toggle_view_tags_state(mut s, mon, tag_single(n), s.config.tags.count)
+        }
+        .SetClientTag(n) => set_client_tag(mut s, n - 1, false),
+        .FollowClientTag(n) => set_client_tag(mut s, n - 1, true),
+        .ToggleClientTag(n) => toggle_tag_client(mut s, n - 1, false),
+        .SwapTags(n) => {
+            let mon = s.model.selected_mon
+            swap_tags_state(mut s, mon, tag_single(n), s.config.tags.count)
+        }
         .Sequence(parts) => {
             let effects: Vec<Effect> = []
             for p in parts.view_of() {

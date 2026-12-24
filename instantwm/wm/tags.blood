@@ -216,3 +216,142 @@ pub fn rename_tags(mut m: Model, names: Vec<str>) {
         mi += 1
     }
 }
+
+// ---------------------------------------------------------------------------
+// CoreState transactions (Rust tags/view.rs finalize_view_change and the
+// client-tags focus refresh)
+// ---------------------------------------------------------------------------
+//
+// The pure Model helpers above stay available for fuzz/model tests and the
+// benchmark crate. Production callers use these wrappers so every view or
+// tag-set change resolves focus through focus_resolve (MRU/first-visible/
+// modal) and returns the resulting focus effects instead of dropping them.
+// EWMH desktop root properties are still part of H7; the focus effects keep
+// _NET_ACTIVE_WINDOW/FocusWin consistent.
+
+fn selected_tags_of_mon(m: Model, mon_id: u64) -> u32 {
+    match Model.monitor_index(m, mon_id) {
+        .Some(mi) => match m.monitors.get_view(mi) {
+            .Some(mon) => Monitor.selected_tags(mon),
+            .None => 0u32,
+        },
+        .None => 0u32,
+    }
+}
+
+fn tags_refresh_selected_focus(mut s: CoreState, mon_id: u64) -> Vec<Effect> {
+    if s.model.selected_mon == mon_id {
+        focus_request_state(mut s, Option<u32>.None)
+    } else {
+        []
+    }
+}
+
+/// Rust `finalize_view_change`: after a view change resolve focus on the
+/// selected monitor (MRU per-tag -> first visible -> modal redirect). Bar and
+/// layout invalidation are the caller/runtime's dirty flags.
+pub fn finalize_view_change(mut s: CoreState, selmon_id: u64) -> Vec<Effect> {
+    let focus_mon = if Model.monitor_index(s.model, s.model.selected_mon).is_some() {
+        s.model.selected_mon
+    } else {
+        selmon_id
+    };
+    focus_resolve_commit(mut s, focus_mon, Option<u32>.None)
+}
+
+/// View a tag mask on `mon_id` and finalize the view change (focus handoff).
+pub fn view_tags_state(
+    mut s: CoreState, mon_id: u64, requested_mask: u32, num_tags: u32,
+) -> Vec<Effect> {
+    let mask = requested_mask & valid_tag_mask(num_tags)
+    if mask == 0 { return [] }
+    let mi = match monitor_index_of(s.model.clone(), mon_id) { .Some(i) => i, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    if Monitor.selected_tags(mon) == mask { return [] }
+    if !view_tags(mut s.model, mon_id, mask, num_tags) { return [] }
+    finalize_view_change(mut s, mon_id)
+}
+
+pub fn toggle_view_tags_state(
+    mut s: CoreState, mon_id: u64, requested_mask: u32, num_tags: u32,
+) -> Vec<Effect> {
+    let mi = match monitor_index_of(s.model.clone(), mon_id) { .Some(i) => i, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let cur = Monitor.selected_tags(mon)
+    let next = (cur ^ requested_mask) & valid_tag_mask(num_tags)
+    if next == 0 || next == cur { return [] }
+    view_tags_state(mut s, mon_id, next, num_tags)
+}
+
+pub fn scroll_view_state(
+    mut s: CoreState, mon_id: u64, delta: i64, num_tags: u32,
+) -> Vec<Effect> {
+    let mi = match monitor_index_of(s.model.clone(), mon_id) { .Some(i) => i, .None => return [] }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let cur = tag_number_of_single(Monitor.selected_tags(mon))
+    if cur == 0 { return [] }
+    let next = cur.to_i64() + delta
+    if next < 1 || next > num_tags.to_i64() { return [] }
+    view_tags_state(mut s, mon_id, tag_single(next.to_u32()), num_tags)
+}
+
+pub fn shift_view_state(
+    mut s: CoreState, mon_id: u64, right: bool, num_tags: u32,
+) -> Vec<Effect> {
+    let before = selected_tags_of_mon(s.model.clone(), mon_id)
+    if !shift_view(mut s.model, mon_id, right, num_tags) { return [] }
+    if selected_tags_of_mon(s.model.clone(), mon_id) == before { return [] }
+    finalize_view_change(mut s, mon_id)
+}
+
+pub fn view_all_state(mut s: CoreState, mon_id: u64, num_tags: u32) -> Vec<Effect> {
+    view_tags_state(mut s, mon_id, valid_tag_mask(num_tags), num_tags)
+}
+
+pub fn swap_tags_state(
+    mut s: CoreState, mon_id: u64, target: u32, num_tags: u32,
+) -> Vec<Effect> {
+    let before = selected_tags_of_mon(s.model.clone(), mon_id)
+    if !swap_tags(mut s.model, mon_id, target, num_tags) { return [] }
+    let after = selected_tags_of_mon(s.model.clone(), mon_id)
+    if after == before { return [] }
+    finalize_view_change(mut s, mon_id)
+}
+
+/// Assign a client's tags and refresh focus when its owner monitor is the
+/// selected one (Rust client_tags::apply_client_tags).
+pub fn set_client_tags_state(
+    mut s: CoreState, win: u32, requested_mask: u32, num_tags: u32,
+) -> Vec<Effect> {
+    let owner = Model.monitor_of_client(s.model.clone(), win)
+    if !set_client_tags(mut s.model, win, requested_mask, num_tags) { return [] }
+    match owner {
+        .Some(id) => tags_refresh_selected_focus(mut s, id),
+        .None => [],
+    }
+}
+
+pub fn toggle_client_tags_state(
+    mut s: CoreState, win: u32, requested_mask: u32, num_tags: u32,
+) -> Vec<Effect> {
+    let owner = Model.monitor_of_client(s.model.clone(), win)
+    if !toggle_client_tags(mut s.model, win, requested_mask, num_tags) { return [] }
+    match owner {
+        .Some(id) => tags_refresh_selected_focus(mut s, id),
+        .None => [],
+    }
+}
+
+pub fn shift_client_tag_state(mut s: CoreState, win: u32, right: bool) -> Vec<Effect> {
+    let owner = Model.monitor_of_client(s.model.clone(), win)
+    if !shift_client_tag(mut s.model, win, right) { return [] }
+    match owner {
+        .Some(id) => tags_refresh_selected_focus(mut s, id),
+        .None => [],
+    }
+}
+
+pub fn distribute_clients_state(mut s: CoreState, mon_id: u64, num_tags: u32) -> Vec<Effect> {
+    distribute_clients(mut s.model, mon_id, num_tags)
+    tags_refresh_selected_focus(mut s, mon_id)
+}

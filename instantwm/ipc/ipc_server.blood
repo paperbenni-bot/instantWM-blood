@@ -633,16 +633,15 @@ fn ipc_concrete_monitor(s: CoreState, selector: MonitorSelector, raw: str, conte
     }
 }
 
-/// Select one monitor by id: warp to it and commit focus there.
+/// Select one monitor by id: re-resolve focus there (Rust focus::select_monitor)
+/// and warp to it when the selection changed.
 fn ipc_select_monitor_id(mut s: CoreState, id: u64) -> Vec<Effect> {
     let mi = match Model.monitor_index(s.model, id) { .Some(i) => i, .None => return [] }
     let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
     let rect = mon.rect
-    let changed = s.model.selected_mon != id
-    s.model.selected_mon = id
+    let (changed, ffx) = select_monitor_focus(mut s, id)
     let fx: Vec<Effect> = []
     if changed { fx.push(.WarpPointer { x: Rect.center_x(rect), y: Rect.center_y(rect) }) }
-    let (_, ffx) = focus_commit(mut s.model, id, Option<u32>.None)
     for e in ffx.view_of() { fx.push(e.clone()) }
     fx
 }
@@ -992,12 +991,16 @@ fn ipc_resize_window(
         }
         for mv in plan.moves.view_of() { fx.push(.Configure { win: mv.win, rect: mv.rect }) }
     }
+    let previous_focus = CoreState.selected_window(s)
     let outcome = Model.move_client_to_monitor(mut s.model, win, target_monitor_id)
     match outcome {
         .Some(o) => {
             if o.was_selected && s.model.selected_mon == o.source_monitor {
-                let (_, ffx) = focus_commit(mut s.model, o.source_monitor, Option<u32>.None)
-                for e in ffx.view_of() { fx.push(e.clone()) }
+                for e in focus_resolve_commit_previous(
+                    mut s, o.source_monitor, previous_focus, Option<u32>.None,
+                ).view_of() {
+                    fx.push(e.clone())
+                }
             }
         }
         .None => {}
@@ -1018,18 +1021,8 @@ fn ipc_resize_window(
 }
 
 /// Unhide a window before an explicit activation (Rust client::show_window).
-/// The full show path is not ported; this clears the logical hide and asks the
-/// backend to map it again.
 fn ipc_unhide_window(mut s: CoreState, win: u32) -> Vec<Effect> {
-    let (mi, ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => return [] }
-    let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
-    let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return [] }
-    if !c.is_hidden { return [] }
-    c.is_hidden = false
-    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
-    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
-    s.pending_hides = vec_without(s.pending_hides.clone(), win)
-    [.MapWin(win)]
+    show_window_state(mut s, win)
 }
 
 // ---------------------------------------------------------------------------
@@ -1053,21 +1046,7 @@ fn ipc_content_for_window(s: CoreState, win: u32) -> Rect {
 /// focuses the pad and, when focus-follows-mouse is enabled, warps the pointer
 /// onto it (Rust ScratchpadShowOptions::focused).
 fn ipc_show_scratchpad(mut s: CoreState, win: u32) -> Vec<Effect> {
-    let target = s.model.selected_mon
-    let _ = Model.move_client_to_monitor(mut s.model, win, target)
-    let content = CoreState.visible_content_rect(s)
-    let fx = show_scratchpad_reversing(mut s, win, content)
-    let owner = match Model.monitor_of_client(s.model, win) { .Some(id) => id, .None => target }
-    let geo = match CoreState.client(s, win) {
-        .Some(c) => c.geo,
-        .None => Rect { x: 0, y: 0, w: 1, h: 1 },
-    }
-    let (_, ffx) = focus_commit(mut s.model, owner, Option<u32>.Some(win))
-    for e in ffx.view_of() { fx.push(e.clone()) }
-    if s.config.window.ffm != .Off {
-        fx.push(.WarpPointer { x: Rect.center_x(geo), y: Rect.center_y(geo) })
-    }
-    fx
+    scratchpad_show_focused(mut s, win)
 }
 
 fn ipc_scratchpad_show(mut s: CoreState, name: str, all: bool) -> (Response, Vec<Effect>) {
@@ -1223,7 +1202,7 @@ fn ipc_scratchpad_create(
     for e in set_placement(mut s.model, win, true).view_of() { fx.push(e.clone()) }
     let content = ipc_content_for_window(s, win)
     for e in promote_to_scratchpad(mut s.model, win, name.clone(), dir, content).view_of() { fx.push(e.clone()) }
-    for e in hide_scratchpad(mut s.model, win).view_of() { fx.push(e.clone()) }
+    for e in hide_scratchpad_state(mut s, win).view_of() { fx.push(e.clone()) }
     match status {
         .Shown => {
             let content2 = CoreState.visible_content_rect(s)
@@ -1259,8 +1238,8 @@ fn ipc_scratchpad_restore(mut s: CoreState, name: Option<str>, window_id: Option
     }
     let fallback = CoreState.visible_tags(s)
     CoreState.cancel_pending_scratchpad_hide(mut s, win)
-    let fx = restore_scratchpad_to_tags(
-        mut s.model, win, Option<u32>.None, fallback, s.config.tags.count,
+    let fx = restore_scratchpad_to_tags_state(
+        mut s, win, Option<u32>.None, fallback, s.config.tags.count,
     )
     (Response.Message("restored scratchpad '${sp.name}' as a normal window"), fx)
 }
@@ -1461,9 +1440,11 @@ pub fn route_test_command(mut s: CoreState, cmd: TestCommand, enabled: bool) -> 
                 .Some(id) => id,
                 .None => return (Response.err("window ${window_id} not found"), []),
             }
+            let previous = CoreState.selected_window(s)
             s.model.selected_mon = mon_id
-            let target = focus_resolve(s.model, mon_id, Option<u32>.Some(window_id))
-            let (_, fx) = focus_commit(mut s.model, mon_id, target)
+            let fx = focus_resolve_commit_previous(
+                mut s, mon_id, previous, Option<u32>.Some(window_id),
+            )
             (Response.ok(), fx)
         }
         .TagWindow { window_id, tag } => {
@@ -1474,8 +1455,8 @@ pub fn route_test_command(mut s: CoreState, cmd: TestCommand, enabled: bool) -> 
             if tag > s.config.tags.count {
                 return (Response.err("tag ${tag} is not configured"), [])
             }
-            let moved = set_client_tags(mut s.model, window_id, tag_raw(tag_single(tag)), s.config.tags.count)
-            if moved { (Response.ok(), []) } else { (Response.err("window ${window_id} not found"), []) }
+            let fx = set_client_tags_state(mut s, window_id, tag_raw(tag_single(tag)), s.config.tags.count)
+            (Response.ok(), fx)
         }
         .SetWindowFloating { window_id, floating } => {
             if Model.client_location(s.model, window_id).is_none() {
@@ -1584,7 +1565,7 @@ fn route_command_full(
                         } else {
                             let fx: Vec<Effect> = []
                             for e in ipc_unhide_window(mut s, win).view_of() { fx.push(e.clone()) }
-                            for e in activate_client(mut s.model, win).view_of() { fx.push(e.clone()) }
+                            for e in activate_client_state(mut s, win).view_of() { fx.push(e.clone()) }
                             (Response.ok(), move fx)
                         }
                     }

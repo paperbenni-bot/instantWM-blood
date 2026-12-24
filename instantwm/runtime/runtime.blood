@@ -479,8 +479,12 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
             rt.dirty_bar = true
         }
         .TouchBegin { win } => {
-            let (_, out) = focus_commit(mut rt.state.model, rt.state.model.selected_mon, .Some(win))
-            for e in out.view_of() { fx.push(e.clone()) }
+            if Model.client_location(rt.state.model, win).is_some() {
+                let sel_mon = rt.state.model.selected_mon
+                for e in focus_resolve_commit(mut rt.state, sel_mon, Option<u32>.Some(win)).view_of() {
+                    fx.push(e.clone())
+                }
+            }
         }
         .RawMotion => {
             match Backend.pointer_location() {
@@ -872,7 +876,15 @@ pub fn menu_process_tick(mut rt: Runtime) -> Vec<Effect> needs { std.sys.Process
     if answer.generation != rt.menu_process.generation { return fx }
     match answer.apply {
         .WindowSwitcher(windows) => {
+            let previous_focus = CoreState.selected_window(rt.state.clone())
             let applied = apply_window_switcher(mut rt.state, windows, answer.answer.clone())
+            let current_focus = CoreState.selected_window(rt.state.clone())
+            if previous_focus != current_focus {
+                match previous_focus {
+                    .Some(p) => { rt.state.last_client = Option<u32>.Some(p) }
+                    .None => {}
+                }
+            }
             if !answer.answer.is_empty() {
                 rt.dirty_layout = true
                 rt.dirty_bar = true
@@ -1035,9 +1047,11 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
                                 }
                                 match target_mon {
                                     .Some(id) => {
+                                        let previous = CoreState.selected_window(rt.state.clone())
                                         rt.state.model.selected_mon = id
-                                        let (_, fx) = focus_commit(mut rt.state.model, id, .None)
-                                        fx
+                                        focus_resolve_commit_previous(
+                                            mut rt.state, id, previous, Option<u32>.None,
+                                        )
                                     }
                                     .None => [],
                                 }
@@ -1149,8 +1163,9 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
     match key {
         .Some(a) => execute_action(mut rt.state, a),
         .None => {
-            // focus + raise on click
-            let (_, fx) = focus_commit(mut rt.state.model, rt.state.model.selected_mon, .Some(win))
+            // focus + raise on click, resolved through the focus transaction
+            let sel_mon = rt.state.model.selected_mon
+            let fx = focus_resolve_commit(mut rt.state, sel_mon, Option<u32>.Some(win))
             if rt.state.config.window.raise_floating_on_click && c.mode.placement == .Floating {
                 let out = fx
                 out.push(.RaiseWin(win))
@@ -1240,35 +1255,45 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
     update_tag_drag(mut rt, x, y)
     if update_bar_hover(mut rt, x, y) { rt.dirty_bar = true }
 
-    // hover selection: pointer over a monitor selects it (focus follows
-    // mouse policy gates client focusing, not monitor selection).
-    for mon in rt.state.model.monitors.view_of() {
-        if Rect.contains_point(mon.rect, Point { x, y }) {
-            if rt.state.model.selected_mon != mon.id {
-                rt.state.model.selected_mon = mon.id
+    let fx: Vec<Effect> = []
+    let p = Point { x, y }
+    // Pointer over another output selects it only when focus-follows-mouse
+    // allows physical motion (Off never) and no overview/placement session
+    // owns the pointer (Rust physical_pointer_motion + apply_hover_focus).
+    let can_select_monitor = ffm_allows(rt.state.config.window.ffm, HoverTrigger.PointerMotion)
+        && rt.state.mode != .Overview
+        && rt.state.mode != .PlacementSession
+        && rt.state.placement.is_none()
+    if can_select_monitor {
+        match monitor_under_point(rt.state.model.clone(), p) {
+            .Some(mon) => {
+                if rt.state.model.selected_mon != mon.id {
+                    let (_, sel_fx) = select_monitor_focus(mut rt.state, mon.id)
+                    for e in sel_fx.view_of() { fx.push(e.clone()) }
+                }
             }
+            .None => {}
         }
     }
     // A tag drag or a bar hover owns the pointer until release/leave. The bar
     // band is not a resize surface: its motion clears any stale offer (Rust
     // MotionBand::Bar).
-    if rt.tag_drag.is_some() { return [] }
+    if rt.tag_drag.is_some() { return fx }
     if rt.bar_hover.is_some() {
         clear_hover_offer(mut rt)
         if rt.tag_drag.is_none() { update_resize_cursor(mut rt, x, y) }
-        return []
+        return fx
     }
     // A foreground menu surface owns the pointer: no offer may arm beneath it
     // (Rust MotionBand::AboveBar).
     if rt.tray_menu.is_some() {
         clear_hover_offer(mut rt)
         update_resize_cursor(mut rt, x, y)
-        return []
+        return fx
     }
 
     // Passive hover offer: border/gap hitbox with enter/leave hysteresis.
     let target = update_hover_offer(mut rt, x, y, .PointerMotion)
-    let fx: Vec<Effect> = []
     match target {
         .Some(_) => {
             // X11's historical rule: an active resize offer may take focus.
@@ -1278,8 +1303,9 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
                         .Some(id) => id,
                         .None => return fx,
                     };
-                    let (_, focus_fx) = focus_commit(mut rt.state.model, mon_id, Option<u32>.Some(win))
-                    for e in focus_fx.view_of() { fx.push(e.clone()) }
+                    for e in focus_resolve_commit(mut rt.state, mon_id, Option<u32>.Some(win)).view_of() {
+                        fx.push(e.clone())
+                    }
                 }
                 .None => {}
             }
@@ -1289,11 +1315,15 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
         .None => {}
     }
 
-    // hover focus
-    if rt.state.config.window.ffm == .Off { return fx }
+    // Ordinary hover focus obeys the trigger and floating policy. When the
+    // trigger is disallowed (Off), just clear the remembered hover target.
+    if !ffm_allows(rt.state.config.window.ffm, HoverTrigger.PointerMotion) {
+        rt.hover_win = Option<u32>.None
+        return fx
+    }
     let hovered: Option<u32> = .None
     for mon in rt.state.model.monitors.view_of() {
-        if !Rect.contains_point(mon.rect, Point { x, y }) { continue }
+        if !Rect.contains_point(mon.rect, p) { continue }
         let sel = Monitor.visible_tags(mon.clone())
         // topmost visible window containing the point
         let z = mon.z_order.clone()
@@ -1303,7 +1333,7 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
             let w = z.get(i) ?? 0u32
             for c in mon.clients.view_of() {
                 if c.win == w && Client.is_visible(c.clone(), sel)
-                    && Rect.contains_point(client_total_rect(c.clone()), Point { x, y }) {
+                    && Rect.contains_point(client_total_rect(c.clone()), p) {
                     hovered = .Some(w)
                 }
             }
@@ -1312,68 +1342,86 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
     }
     match hovered {
         .Some(w) => {
-            if rt.hover_win != .Some(w) {
-                rt.hover_win = .Some(w)
-                let mon_id = rt.state.model.selected_mon
-                let (_, focus_fx) = focus_commit(mut rt.state.model, mon_id, .Some(w))
-                for e in focus_fx.view_of() { fx.push(e.clone()) }
-                fx
-            } else { fx }
+            rt.hover_win = Option<u32>.Some(w)
+            for e in apply_hover_focus_state(
+                mut rt.state, Option<u32>.Some(w), Option<Point>.Some(p),
+                HoverTrigger.PointerMotion, false,
+            ).view_of() {
+                fx.push(e.clone())
+            }
         }
-        .None => { rt.hover_win = .None; fx }
+        .None => { rt.hover_win = Option<u32>.None }
     }
+    fx
 }
 
 fn handle_hover(mut rt: Runtime, win: u32) -> Vec<Effect> {
-    if rt.state.config.window.ffm == .Off { return [] }
     // A captured pointer gesture owns focus until it ends; hover must not
     // steal it from under a drag.
     if pointer_gesture_active(rt) { return [] }
-    if win == 0 { rt.hover_win = .None; return [] }
+    if win == 0 { rt.hover_win = Option<u32>.None; return [] }
     // Only managed clients take focus. A pointer enter on the bar (or any
     // other non-client window) must not become the selected "client": that
     // would leave `selected_window` pointing at the bar and disable every
     // desktop-scope keybinding.
     if rt.state.model.client_location(win).is_none() {
-        rt.hover_win = .None
+        rt.hover_win = Option<u32>.None
         return []
     }
-    rt.hover_win = .Some(win)
-    let mon_id = rt.state.model.selected_mon
-    let (_, fx) = focus_commit(mut rt.state.model, mon_id, .Some(win))
-    fx
+    rt.hover_win = Option<u32>.Some(win)
+    // Crossing events are scene changes (Rust HoverFocusTrigger::SceneChange):
+    // Normal mode ignores them, Force resolves focus; the trigger/floating
+    // policy is shared with physical motion in apply_hover_focus_state.
+    apply_hover_focus_state(
+        mut rt.state, Option<u32>.Some(win), Option<Point>.None,
+        HoverTrigger.SceneChange, false,
+    )
 }
 
 /// Property refresh for a managed window: title/size hints + re-run of
 /// floating policy on the new values (same pipeline, no scratchpad promotion).
+/// Modal flags and transient-parent changes reconcile focus (Rust
+/// update_modality / update_transient_for).
 pub fn refresh_properties(mut s: CoreState, props: WindowProps) -> Vec<Effect> {
     let (mi, ci) = match Model.client_location(s.model, props.win) { .Some(v) => v, .None => return [] }
     let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
     let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return [] }
-    let changed = false
-    if !props.title.is_empty() && c.title != props.title { c.title = props.title.clone(); changed = true }
+    if !props.title.is_empty() && c.title != props.title { c.title = props.title.clone() }
     if props.size_hints_valid && c.size_hints != props.size_hints {
         c.size_hints = props.size_hints
         c.size_hints_valid = true
         c.is_fixed_size = SizeHints.is_fixed_size(props.size_hints)
-        changed = true
     }
+    let transient_changed = false
     if c.transient_for != props.transient_for {
         c.transient_for = props.transient_for
         if props.transient_for.is_some() && c.mode.placement != .Floating {
             c.mode.placement = .Floating
         }
-        changed = true
+        transient_changed = true
     }
+    let modal_changed = c.is_modal != props.modal_hint
+    if modal_changed { c.is_modal = props.modal_hint }
     mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
     s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
-    if changed { [] } else { [] }
+    if modal_changed || (transient_changed && props.modal_hint) {
+        reconcile_modal_focus(mut s)
+    } else {
+        []
+    }
 }
 
 /// EWMH client messages (from the backend's atom decoding).
 pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> Vec<Effect> {
     match kind {
-        .NetActiveWindow { win: w } => activate_client(mut rt.state.model, w),
+        .NetActiveWindow { win: w } => {
+            // Rust handle_active_window reveals a hidden client first, then
+            // routes activation through the normal focus transaction.
+            let fx: Vec<Effect> = []
+            for e in show_window_state(mut rt.state, w).view_of() { fx.push(e.clone()) }
+            for e in activate_client_state(mut rt.state, w).view_of() { fx.push(e.clone()) }
+            fx
+        }
         .NetCurrentDesktop { desktop } => {
             // desktop index = monitor_pos * tag_count + (tag - 1)
             let per_mon = rt.state.config.tags.count
@@ -1382,29 +1430,77 @@ pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> 
             let tag_idx = desktop % per_mon
             match rt.state.model.monitors.get_cloned(mon_pos.to_u64()) {
                 .Some(mon) => {
-                    let _ = view_tags(mut rt.state.model, mon.id, tag_single(tag_idx + 1), per_mon)
+                    let fx: Vec<Effect> = []
+                    // Rust handle_current_desktop exits overview, selects the
+                    // target monitor, then views the tag (all focus handoffs).
+                    if rt.state.mode == .Overview {
+                        for e in CoreState.exit_overview(mut rt.state, .RestorePrevious).view_of() {
+                            fx.push(e.clone())
+                        }
+                    }
+                    let (_, sel_fx) = select_monitor_focus(mut rt.state, mon.id)
+                    for e in sel_fx.view_of() { fx.push(e.clone()) }
+                    let sel_mon = rt.state.model.selected_mon
+                    let has_mon = Model.monitor_index(rt.state.model, sel_mon).is_some()
+                    if has_mon {
+                        for e in view_tags_state(
+                            mut rt.state, sel_mon, tag_single(tag_idx + 1), per_mon,
+                        ).view_of() {
+                            fx.push(e.clone())
+                        }
+                    }
+                    fx
                 }
-                .None => {}
+                .None => []
             }
-            []
         }
         .NetWmDesktop { win: w, desktop } => {
+            let c = match CoreState.client(rt.state.clone(), w) { .Some(c) => c, .None => return [] }
             if desktop == 4294967295i64 {
-                let _ = toggle_sticky(mut rt.state.model, w)
-            } else if desktop >= 0 {
-                let per_mon = rt.state.config.tags.count.to_i64()
-                if per_mon > 0 {
-                    let mon_pos = desktop / per_mon
-                    let tag_idx = desktop % per_mon
-                    let mask = tag_single(tag_idx.to_u32() + 1)
-                    let _ = set_client_tags(mut rt.state.model, w, mask, rt.state.config.tags.count)
-                    match rt.state.model.monitors.get_cloned(mon_pos.to_u64()) {
-                        .Some(mon) => { let _ = Model.move_client_to_monitor(mut rt.state.model, w, mon.id) }
-                        .None => {}
-                    }
+                // Rust sets sticky on an all-desktops request (never toggles);
+                // scratchpads are already on every desktop.
+                if !Client.is_scratchpad(c) {
+                    let (mi, ci) = match Model.client_location(rt.state.model, w) { .Some(v) => v, .None => return [] }
+                    let mon = match rt.state.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+                    let cc = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return [] }
+                    cc.is_sticky = true
+                    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
+                    rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+                    rt.dirty_layout = true
                 }
+                return []
             }
-            []
+            if desktop < 0 { return [] }
+            let per_mon = rt.state.config.tags.count.to_i64()
+            if per_mon <= 0 { return [] }
+            let mon_pos = desktop / per_mon
+            let tag_idx = desktop % per_mon
+            let target_mon = match rt.state.model.monitors.get_cloned(mon_pos.to_u64()) {
+                .Some(mon) => mon,
+                .None => return [],
+            }
+            let mask = tag_raw(tag_single(tag_idx.to_u32() + 1))
+            let previous_focus = CoreState.selected_window(rt.state.clone())
+            let fx: Vec<Effect> = []
+            if Client.is_scratchpad(c) {
+                for e in restore_scratchpad_to_tags(
+                    mut rt.state.model, w, Option<u32>.Some(mask), mask, rt.state.config.tags.count,
+                ).view_of() {
+                    fx.push(e.clone())
+                }
+                let _ = Model.reassign_client_monitor(mut rt.state.model, w, target_mon.id)
+            } else {
+                let _ = set_client_tags(mut rt.state.model, w, mask, rt.state.config.tags.count)
+                let _ = Model.move_client_to_monitor(mut rt.state.model, w, target_mon.id)
+            }
+            let sel_mon = rt.state.model.selected_mon
+            for e in focus_resolve_commit_previous(
+                mut rt.state, sel_mon, previous_focus, Option<u32>.None,
+            ).view_of() {
+                fx.push(e.clone())
+            }
+            rt.dirty_layout = true
+            fx
         }
         .NetWmState { action, first, second } => {
             // atoms resolved by the backend against _NET_WM_STATE_* names;
@@ -1452,9 +1548,8 @@ fn net_wm_state(mut rt: Runtime, win: u32, action: u32, first: u32, second: u32)
         let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return fx }
         match net_wm_state_requested(action, c.is_modal) {
             .Some(on) => {
-                c.is_modal = on
-                mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
-                rt.state.model.monitors = monitors_replace_at(std.mem.take(mut rt.state.model.monitors), mi, mon)
+                // Rust update_modality: set is_modal then reconcile modal focus.
+                for e in update_modality(mut rt.state, win, on).view_of() { fx.push(e.clone()) }
             }
             .None => {}
         }
@@ -1594,6 +1689,7 @@ pub fn reconcile_monitors(mut rt: Runtime, outs: Vec<BackendOutput>) -> Vec<Effe
     for mon in rt.state.model.monitors.view_of() { existing_names.push(mon.name.clone()) }
     let seen: Vec<str> = []
     for o in outs.view_of() { seen.push(o.name.clone()) }
+    let previous_focus = CoreState.selected_window(rt.state.clone())
 
     // remove monitors whose output vanished
     let kept: Vec<Monitor> = []
@@ -1635,18 +1731,29 @@ pub fn reconcile_monitors(mut rt: Runtime, outs: Vec<BackendOutput>) -> Vec<Effe
     }
     rt.state.model.next_mon_id = next_id
     if rt.state.model.monitors.is_empty() { return [] }
+    let selected_changed = false
     if Model.monitor_index(rt.state.model, rt.state.model.selected_mon).is_none() {
         let first = rt.state.model.monitors[0].clone()
         rt.state.model.selected_mon = first.id
+        selected_changed = true
     }
     // rehome orphaned clients to the selected monitor, preserving tags
     let target = rt.state.model.selected_mon
     for c in removed_clients.view_of() {
         let _ = rt.state.model.add_client(target, c.clone())
     }
-    let _ = removed_selected
-    if existing_names.is_empty() { existing_names.push("") }
     let fx: Vec<Effect> = []
+    if selected_changed || removed_selected {
+        // Output topology changes can invalidate the selected client or move
+        // it between monitors; refresh through resolution, never clear.
+        let sel_mon = rt.state.model.selected_mon
+        for e in focus_resolve_commit_previous(
+            mut rt.state, sel_mon, previous_focus, Option<u32>.None,
+        ).view_of() {
+            fx.push(e.clone())
+        }
+    }
+    if existing_names.is_empty() { existing_names.push("") }
     // rerun bar reconciliation and layout
     fx.push(.SetActiveMode { name: "reconfigured" })
     fx

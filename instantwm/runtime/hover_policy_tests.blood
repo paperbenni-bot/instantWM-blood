@@ -1,0 +1,175 @@
+namespace instantwm
+
+// Pure model tests for the H3 hover focus policy (Rust should_hover_focus /
+// apply_hover_focus).
+
+fn hp_state(ffm: FfmMode, ffm_float: bool) -> CoreState {
+    let s = fx_state_default_cfg(3u32, FX_RECT_800)
+    s.config.window.ffm = ffm
+    s.config.window.ffm_float = ffm_float
+    s
+}
+
+fn hp_add(mut s: CoreState, mon_id: u64, win: u32, tags: u32, placement: Placement) {
+    let c = Client.new(win)
+    c.tags = tags
+    c.geo = Rect { x: 100, y: 100, w: 200, h: 200 }
+    c.mode.placement = placement
+    let _ = Model.add_client(mut s.model, mon_id, move c)
+}
+
+fn hp_set_presentation(mut s: CoreState, presentation: PresentationMode) {
+    let mon = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return }
+    let sel = Monitor.selected_tags(mon.clone())
+    let pt = match mon.per_tag.lookup(sel) { .Some(p) => p, .None => PerTagState.new() }
+    pt.presentation = presentation
+    mon.per_tag.insert(sel, pt)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), 0u64, mon)
+}
+
+test "hover policy mode and trigger matrix" {
+    let s = hp_state(FfmMode.Normal, true)
+    hp_add(mut s, 1u64, 10u32, tag_raw(tag_single(1)), .Tiling)
+    hp_add(mut s, 1u64, 11u32, tag_raw(tag_single(1)), .Tiling)
+    fx_select(mut s, 10u32)
+    // Normal: motion allowed, scene change ignored.
+    s.config.window.ffm = FfmMode.Normal
+    assert should_hover_focus(s.clone(), 11u32, HoverTrigger.PointerMotion, false)
+    assert !should_hover_focus(s.clone(), 11u32, HoverTrigger.SceneChange, false)
+    // Off: never.
+    s.config.window.ffm = FfmMode.Off
+    assert !should_hover_focus(s.clone(), 11u32, HoverTrigger.PointerMotion, false)
+    assert !should_hover_focus(s.clone(), 11u32, HoverTrigger.SceneChange, false)
+    // Force: both triggers.
+    s.config.window.ffm = FfmMode.Force
+    assert should_hover_focus(s.clone(), 11u32, HoverTrigger.PointerMotion, false)
+    assert should_hover_focus(s.clone(), 11u32, HoverTrigger.SceneChange, false)
+    // Selected window never re-focuses itself.
+    fx_select(mut s, 11u32)
+    assert !should_hover_focus(s, 11u32, HoverTrigger.PointerMotion, false)
+}
+
+test "hover policy ffm_float gates floating windows only in tiled lenses" {
+    let s = hp_state(FfmMode.Normal, false)
+    hp_add(mut s, 1u64, 10u32, tag_raw(tag_single(1)), .Tiling)
+    hp_add(mut s, 1u64, 11u32, tag_raw(tag_single(1)), .Floating)
+    fx_select(mut s, 10u32)
+    // Floating window in a tiled presentation needs ffm_float or entering root.
+    assert !should_hover_focus(s.clone(), 11u32, HoverTrigger.PointerMotion, false)
+    assert should_hover_focus(s.clone(), 11u32, HoverTrigger.PointerMotion, true)
+    s.config.window.ffm_float = true
+    assert should_hover_focus(s.clone(), 11u32, HoverTrigger.PointerMotion, false)
+    // Floating lens frees it even with ffm_float disabled.
+    s.config.window.ffm_float = false
+    hp_set_presentation(mut s, .Floating)
+    assert should_hover_focus(s.clone(), 11u32, HoverTrigger.PointerMotion, false)
+    // Maximized is still a tiling presentation (Rust !is_tiling_layout).
+    hp_set_presentation(mut s, .Maximized)
+    assert !should_hover_focus(s, 11u32, HoverTrigger.PointerMotion, false)
+}
+
+test "hover policy rejects never_focus hidden and invisible windows" {
+    let s = hp_state(FfmMode.Normal, true)
+    hp_add(mut s, 1u64, 10u32, tag_raw(tag_single(1)), .Tiling)
+    hp_add(mut s, 1u64, 11u32, tag_raw(tag_single(1)), .Tiling)
+    hp_add(mut s, 1u64, 12u32, tag_raw(tag_single(2)), .Tiling)
+    fx_select(mut s, 10u32)
+    // Off-tag window is not hover-focusable.
+    assert !should_hover_focus(s.clone(), 12u32, HoverTrigger.PointerMotion, false)
+    // Hidden window is not hover-focusable.
+    let mon = s.model.monitors[0].clone()
+    let ci = Monitor.client_index(mon.clone(), 11u32) ?? 0u64
+    let c = mon.clients.get_cloned(ci) ?? Client.new(11u32)
+    c.is_hidden = true
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), 0u64, mon)
+    assert !should_hover_focus(s.clone(), 11u32, HoverTrigger.PointerMotion, false)
+    // never_focus is skipped.
+    let mon2 = s.model.monitors[0].clone()
+    let c2 = mon2.clients.get_cloned(ci) ?? Client.new(11u32)
+    c2.is_hidden = false
+    c2.never_focus = true
+    mon2.clients = clients_replace_at(std.mem.take(mut mon2.clients), ci, c2)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), 0u64, mon2)
+    assert !should_hover_focus(s, 11u32, HoverTrigger.PointerMotion, false)
+}
+
+test "apply_hover_focus redirects a modal parent to its modal child" {
+    let s = hp_state(FfmMode.Force, true)
+    hp_add(mut s, 1u64, 12u32, tag_raw(tag_single(1)), .Tiling)
+    hp_add(mut s, 1u64, 10u32, tag_raw(tag_single(1)), .Tiling)
+    hp_add(mut s, 1u64, 11u32, tag_raw(tag_single(1)), .Tiling)
+    let mi = Model.monitor_index(s.model, 1u64) ?? 0u64
+    let mon = s.model.monitors.get_cloned(mi) ?? Monitor.new(1u64, 0, "DP-1", FX_RECT_800, [])
+    let ci = Monitor.client_index(mon.clone(), 11u32) ?? 0u64
+    let modal = mon.clients.get_cloned(ci) ?? Client.new(11u32)
+    modal.transient_for = Option<u32>.Some(10u32)
+    modal.is_modal = true
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, modal)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+    fx_select(mut s, 12u32)
+    let effects = apply_hover_focus_state(
+        mut s, Option<u32>.Some(10u32), Option<Point>.None, HoverTrigger.PointerMotion, false,
+    )
+    assert s.model.monitors[0].selected == Option<u32>.Some(11u32)
+    assert fx_has_focus(effects, 11u32)
+}
+
+test "apply_hover_focus skips placement sessions and overview" {
+    let s = hp_state(FfmMode.Force, true)
+    hp_add(mut s, 1u64, 10u32, tag_raw(tag_single(1)), .Tiling)
+    hp_add(mut s, 1u64, 11u32, tag_raw(tag_single(1)), .Tiling)
+    fx_select(mut s, 10u32)
+    s.mode = .PlacementSession
+    s.placement = Option<PlacementSession>.Some(PlacementSession {
+        source: 10u32, monitor_id: 1u64, tags: tag_single(1), targets: [], selected: 0,
+    })
+    let fx = apply_hover_focus_state(
+        mut s, Option<u32>.Some(11u32), Option<Point>.None, HoverTrigger.PointerMotion, false,
+    )
+    assert fx.is_empty()
+    assert s.model.monitors[0].selected == Option<u32>.Some(10u32)
+    // Overview hover must not focus the application window.
+    s.mode = .Overview
+    s.placement = Option<PlacementSession>.None
+    let fx2 = apply_hover_focus_state(
+        mut s, Option<u32>.Some(11u32), Option<Point>.None, HoverTrigger.SceneChange, false,
+    )
+    assert fx2.is_empty()
+    assert s.model.monitors[0].selected == Option<u32>.Some(10u32)
+}
+
+test "apply_hover_focus on another monitor selects it and tracks last_client" {
+    let s = hp_state(FfmMode.Normal, true)
+    hp_add(mut s, 1u64, 10u32, tag_raw(tag_single(1)), .Tiling)
+    let mon2 = Monitor.new(
+        2u64, 1i32, "HDMI-1", Rect { x: 800, y: 0, w: 800, h: 600 },
+        tag_template(s.config.tags.clone()),
+    )
+    s.model.monitors.push(mon2)
+    hp_add(mut s, 2u64, 20u32, tag_raw(tag_single(1)), .Tiling)
+    fx_select(mut s, 10u32)
+    let fx = apply_hover_focus_state(
+        mut s, Option<u32>.Some(20u32), Option<Point>.None, HoverTrigger.PointerMotion, false,
+    )
+    assert s.model.selected_mon == 2u64
+    assert s.model.monitors[1].selected == Option<u32>.Some(20u32)
+    assert s.last_client == Option<u32>.Some(10u32)
+    assert fx_has_focus(fx, 20u32)
+    // Scene change in Normal does not select or focus.
+    let s2 = hp_state(FfmMode.Normal, true)
+    hp_add(mut s2, 1u64, 10u32, tag_raw(tag_single(1)), .Tiling)
+    let mon2b = Monitor.new(
+        2u64, 1i32, "HDMI-1", Rect { x: 800, y: 0, w: 800, h: 600 },
+        tag_template(s2.config.tags.clone()),
+    )
+    s2.model.monitors.push(mon2b)
+    hp_add(mut s2, 2u64, 20u32, tag_raw(tag_single(1)), .Tiling)
+    fx_select(mut s2, 10u32)
+    let fx2 = apply_hover_focus_state(
+        mut s2, Option<u32>.Some(20u32), Option<Point>.None, HoverTrigger.SceneChange, false,
+    )
+    assert fx2.is_empty()
+    assert s2.model.selected_mon == 1u64
+    assert s2.model.monitors[1].selected == Option<u32>.None
+}
