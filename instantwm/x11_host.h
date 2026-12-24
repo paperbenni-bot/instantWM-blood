@@ -104,6 +104,7 @@ typedef struct WmOutput {
     uint8_t primary;
     uint8_t pad;
     uint32_t refresh_milli;
+    uint32_t rotation;
 } WmOutput;
 
 /* Event kinds; mirrored by instantwm.EV_* constants in x11.blood. */
@@ -166,7 +167,7 @@ _Static_assert(sizeof(WmPoint) == 8, "WmPoint layout");
 _Static_assert(sizeof(WmGeometry) == 20, "WmGeometry layout");
 _Static_assert(sizeof(WmVisEntry) == 28, "WmVisEntry layout");
 _Static_assert(sizeof(WmWinAttrs) == 8, "WmWinAttrs layout");
-_Static_assert(sizeof(WmOutput) == 56, "WmOutput layout");
+_Static_assert(sizeof(WmOutput) == 60, "WmOutput layout");
 _Static_assert(sizeof(WmEvent) == 96, "WmEvent layout");
 _Static_assert(offsetof(WmEvent, win) == 8, "WmEvent.win offset");
 _Static_assert(offsetof(WmEvent, data) == 48, "WmEvent.data offset");
@@ -183,6 +184,8 @@ typedef struct WmRandrOutput {
     int32_t x, y;
     uint32_t w, h;
     uint32_t rotation;
+    uint32_t refresh_milli;
+    uint32_t rotations;
     uint8_t connected;
     uint8_t active;
     uint8_t pad[2];
@@ -203,7 +206,7 @@ typedef struct WmRandrCrtc {
     uint32_t rotation;
 } WmRandrCrtc;
 
-_Static_assert(sizeof(WmRandrOutput) == 68, "WmRandrOutput layout");
+_Static_assert(sizeof(WmRandrOutput) == 76, "WmRandrOutput layout");
 _Static_assert(sizeof(WmModeInfo) == 16, "WmModeInfo layout");
 _Static_assert(sizeof(WmRandrCrtc) == 32, "WmRandrCrtc layout");
 
@@ -404,6 +407,10 @@ uint32_t wm_outputs(uint64_t handle, WmOutput *out, size_t out_len);
 uint32_t wm_randr_outputs(uint64_t handle, WmRandrOutput *out, size_t out_len);
 uint32_t wm_output_modes(uint64_t handle, uint32_t output, WmModeInfo *out, size_t out_len);
 int32_t wm_randr_apply(uint64_t handle, const WmRandrCrtc *reqs, size_t len);
+/* Write the RandR `_VARIABLE_REFRESH` output property (VRR on/off). */
+int32_t wm_randr_set_vrr(uint64_t handle, uint32_t output, int32_t enabled);
+/* UPower LidIsClosed: 1 closed, 0 open, -1 unavailable (cached ~500 ms). */
+int32_t wm_lid_state(void);
 /* Test hook: the mode refresh formula on a synthetic timing. */
 uint32_t wm_test_mode_refresh_milli(uint32_t dot_clock, uint16_t htotal, uint16_t vtotal, uint32_t flags);
 

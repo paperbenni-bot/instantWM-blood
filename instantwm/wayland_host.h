@@ -290,8 +290,7 @@ typedef struct WmwlProps {
     uint8_t app_id[128];
 } WmwlProps;
 
-/* Same layout as WmOutput in x11_host.c so the Blood side can reuse the
- * WmOutput wire struct and its output conversion. */
+/* Output wire record mirrored by WmwlOutput in wayland.blood. */
 typedef struct WmwlOutput {
     uint8_t name[32];
     int32_t x, y, w, h;
@@ -300,6 +299,8 @@ typedef struct WmwlOutput {
     uint8_t primary;
     uint8_t pad;
     uint32_t refresh_milli;
+    int32_t transform;     /* wl_output_transform 0..7 */
+    uint32_t scale_milli;
 } WmwlOutput;
 
 /* Event kinds mirror the X11 WM_EVENT_* vocabulary (see wayland.blood). */
@@ -1087,6 +1088,10 @@ struct WmwlHost {
     uint32_t output_serial;
     int output_enabled;
     int output_power_off;
+    /* Logical output config applied from [monitors] (nested single head). */
+    int32_t output_x, output_y;
+    int32_t output_transform;   /* wl_output_transform */
+    uint32_t output_refresh;    /* millihertz */
     /* A client asked for tearing (async presentation): skip frame pacing. */
     int tearing_async;
 
@@ -1220,6 +1225,13 @@ uint32_t wmwl_test_scene_window_at(uint64_t handle, int32_t x, int32_t y);
 uint32_t wmwl_test_scene_surface_at(uint64_t handle, int32_t x, int32_t y);
 struct wl_resource *output_res_for_client(WmwlHost *h, struct wl_client *client);
 void output_send_mode(WmwlHost *h);
+/* Re-send geometry/mode/scale/done to every bound wl_output. */
+void output_send_state(WmwlHost *h);
+/* Apply one nested output configuration (wlr-output-management equivalent). */
+int32_t wmwl_apply_output_config(uint64_t handle, int32_t enabled, int32_t width,
+                                 int32_t height, int32_t refresh_milli,
+                                 int32_t x, int32_t y, int32_t transform,
+                                 int32_t scale);
 uint64_t wmwl_open(const uint8_t *name, size_t name_len);
 uint64_t wmwl_open_headless(const uint8_t *name, size_t name_len, int32_t width, int32_t height);
 void wmwl_close(uint64_t handle);

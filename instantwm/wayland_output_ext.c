@@ -50,7 +50,8 @@ typedef struct WmwlConfig {
 static void head_send_mode(WmwlHost *h, WmwlOutputHead *head) {
     if (head->mode_resource == NULL) return;
     zwlr_output_mode_v1_send_size(head->mode_resource, h->width, h->height);
-    zwlr_output_mode_v1_send_refresh(head->mode_resource, 60000);
+    zwlr_output_mode_v1_send_refresh(head->mode_resource,
+                                      h->output_refresh > 0 ? (int32_t)h->output_refresh : 60000);
     zwlr_output_mode_v1_send_preferred(head->mode_resource);
 }
 
@@ -67,8 +68,8 @@ static void head_send_all(WmwlHost *h, WmwlOutputHead *head) {
     head_send_mode(h, head);
     zwlr_output_head_v1_send_enabled(res, h->output_enabled ? 1 : 0);
     zwlr_output_head_v1_send_current_mode(res, head->mode_resource);
-    zwlr_output_head_v1_send_position(res, 0, 0);
-    zwlr_output_head_v1_send_transform(res, WL_OUTPUT_TRANSFORM_NORMAL);
+    zwlr_output_head_v1_send_position(res, h->output_x, h->output_y);
+    zwlr_output_head_v1_send_transform(res, h->output_transform);
     zwlr_output_head_v1_send_scale(res, wl_fixed_from_int(h->scale > 0 ? h->scale : 1));
     zwlr_output_head_v1_send_make(res, "instantWM");
     zwlr_output_head_v1_send_model(res, "nested");
@@ -175,9 +176,21 @@ static int config_head_apply(WmwlConfigHead *ch, WmwlHost *h, int commit) {
     if (ch->mode_set) {
         h->width = ch->w;
         h->height = ch->h;
+        if (ch->refresh > 0) h->output_refresh = (uint32_t)ch->refresh;
     }
     if (ch->have_scale) h->scale = wl_fixed_to_int(ch->scale);
-    /* Transforms are recorded but composition does not rotate yet. */
+    if (ch->have_transform) {
+        int32_t t = ch->transform;
+        if (t < 0) t = 0;
+        if (t > 7) t = 7;
+        h->output_transform = t;
+    }
+    if (ch->have_position) {
+        h->output_x = ch->x;
+        h->output_y = ch->y;
+    }
+    /* Transforms are recorded and reported; composition does not rotate yet
+     * (TODO(hw): rotate the scene/presentation for non-normal transforms). */
     return 1;
 }
 
@@ -188,7 +201,7 @@ static void config_apply(WmwlConfig *cfg, WmwlHost *h, int only_test) {
         if (!config_head_apply(ch, h, !only_test)) ok = 0;
     }
     if (ok && !only_test) {
-        output_send_mode(h);
+        output_send_state(h);
         xdg_outputs_update(h);
         output_heads_broadcast(h);
         mark_dirty(h);
@@ -371,4 +384,45 @@ void output_ext_register(WmwlHost *h) {
                      (int)zwlr_output_power_manager_v1_interface.version, h, power_manager_bind);
     h->output_serial = 1;
     h->output_enabled = 1;
+}
+
+/* Apply the WM's `[monitors]` output policy to the single nested head.
+ * Returns 1 when accepted (including unchanged), 0 for an invalid request. */
+int32_t wmwl_apply_output_config(uint64_t handle, int32_t enabled, int32_t width,
+                                 int32_t height, int32_t refresh_milli,
+                                 int32_t x, int32_t y, int32_t transform,
+                                 int32_t scale) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    if (enabled != 0) {
+        if (width <= 0) width = h->width;
+        if (height <= 0) height = h->height;
+        if (width <= 0 || height <= 0) return 0;
+        if (refresh_milli <= 0) refresh_milli = (int32_t)(h->output_refresh > 0 ? h->output_refresh : 60000u);
+        if (scale < 1) scale = 1;
+        if (transform < 0 || transform > 7) transform = 0;
+    }
+    int changed = h->output_enabled != (enabled != 0);
+    if (enabled != 0) {
+        changed = changed || h->width != width || h->height != height
+            || (int32_t)h->output_refresh != refresh_milli
+            || h->output_x != x || h->output_y != y
+            || h->output_transform != transform || h->scale != scale;
+    }
+    if (!changed) return 1;
+    h->output_enabled = enabled != 0;
+    if (enabled != 0) {
+        h->width = width;
+        h->height = height;
+        h->output_refresh = (uint32_t)refresh_milli;
+        h->output_x = x;
+        h->output_y = y;
+        h->output_transform = transform;
+        h->scale = scale;
+    }
+    output_send_state(h);
+    xdg_outputs_update(h);
+    output_heads_broadcast(h);
+    mark_dirty(h);
+    return 1;
 }

@@ -8,14 +8,15 @@ namespace instantwm
 // mirror,mode}.rs. This module is pure data decisions on purpose: applying an
 // assignment (SetCrtcConfig, framebuffer resize, output properties) is X11 host
 // work. TODO for the host side:
-// - `vrr` has no OutputAssignment field yet: the X11 host must write the
-//   RandR `_VARIABLE_REFRESH` output property (needs an xcb-randr property op).
-// - `scale`/`transform` are carried as data. X11 CRTCs can only apply rotation;
-//   Wayland applies both. The assignment rect is the mode size in output
-//   pixels (X11 hardcodes scale 1.0), so scale never resizes it here.
-// - Mirror rotation is not modelled: BackendOutput has no rotation field, so
-//   the fit ladder compares unrotated mode sizes (Rust tries the source's
-//   rotation first, then ROTATE0).
+// - `vrr` is carried in OutputAssignment and mapped by the X11 backend to
+//   the RandR `_VARIABLE_REFRESH` output property. Other backends report no
+//   VRR support yet.
+// - `scale`/`transform` are carried as data. X11 CRTCs apply rotation and
+//   keep scale at 1.0 like the Rust X11 backend; the Wayland host advertises
+//   scale/transform to clients. The assignment rect is the rotation-adjusted
+//   mode size in framebuffer pixels (scale never resizes it here).
+// - Mirror fit tries the source's rotation first, then ROTATE0, matching
+//   Rust randr/mirror.rs.
 //
 // Rules, in the Rust original's order:
 // 1. one effective patch per output: its named entry, else the wildcard "*";
@@ -39,6 +40,12 @@ pub struct OutputAssignment {
     pub mirror_of: Option<str>,
     pub scale: f64,
     pub transform: str,
+    /// Requested refresh rate in Hz, passed to mode selection (None keeps
+    /// the current mode / fastest matching mode).
+    pub refresh_hz: Option<f64>,
+    /// Requested VRR policy (`vrr` in `[monitors]`), applied as the RandR
+    /// `_VARIABLE_REFRESH` property on X11; None leaves the property alone.
+    pub vrr: Option<bool>,
 }
 
 /// The patch governing output `name`: its named entry shadows the wildcard.
@@ -84,16 +91,16 @@ pub fn match_output_mode(
 
 /// The nearest same-aspect mode no larger than the source: the rung-2 crop.
 /// Area decides, the higher refresh breaks ties.
-fn nearest_crop_mode(modes: Vec<(u32, u32, u32)>, source: Rect) -> Option<(u32, u32, u32)> {
-    let source_area = source.w.to_i64() * source.h.to_i64()
+fn nearest_crop_mode_for(modes: Vec<(u32, u32, u32)>, source_w: i32, source_h: i32) -> Option<(u32, u32, u32)> {
+    let source_area = source_w.to_i64() * source_h.to_i64()
     if source_area <= 0i64 { return .None }
     let best: Option<(u32, u32, u32)> = .None
     for m in modes.view_of() {
         let mw = m.0.to_i64()
         let mh = m.1.to_i64()
         if mw <= 0i64 || mh <= 0i64 { continue }
-        // same aspect: mw / mh == source.w / source.h
-        if mw * source.h.to_i64() != mh * source.w.to_i64() { continue }
+        // same aspect: mw / mh == source_w / source_h
+        if mw * source_h.to_i64() != mh * source_w.to_i64() { continue }
         let area = mw * mh
         if area > source_area { continue }
         match best {
@@ -109,12 +116,19 @@ fn nearest_crop_mode(modes: Vec<(u32, u32, u32)>, source: Rect) -> Option<(u32, 
     best
 }
 
+fn rotated_dims(w: i32, h: i32, transform: str) -> (i32, i32) {
+    if transform_swaps_dims(transform) { (h, w) } else { (w, h) }
+}
+
 /// Result of the X11 mirror fit ladder for one head.
-@derive(std.Eq, std.Show, Copy)
+@derive(std.Eq, std.Show)
 pub struct MirrorFitPlan {
     pub rect: Rect,
     pub enabled: bool,
     pub mode: Option<(u32, u32, u32)>,
+    /// Rotation name selected for the mirror mode (`normal` or the source's
+    /// transform when the mirror mode only fits rotated).
+    pub rotation: str,
 }
 
 /// X11 mirror fit ladder (Rust randr/mirror.rs mirror_policy_for, data only):
@@ -122,40 +136,86 @@ pub struct MirrorFitPlan {
 /// - otherwise the nearest smaller same-aspect mode shows a centered 1:1 crop;
 /// - otherwise the head is disabled (a larger or different-aspect mode would
 ///   show neighboring framebuffer garbage).
-pub fn plan_mirror_fit(source: Rect, modes: Vec<(u32, u32, u32)>) -> MirrorFitPlan {
-    // Rung 1: exact size, fastest refresh.
-    let exact: Option<(u32, u32, u32)> = .None
-    for m in modes.view_of() {
-        if m.0 != source.w.to_u32() || m.1 != source.h.to_u32() { continue }
-        match exact {
-            .Some(e) => if m.2 > e.2 { exact = .Some(m) },
-            .None => exact = .Some(m),
-        }
+///
+/// Tries the source's rotation first, then `normal`, like Rust
+/// `preferred_mirror_rotation` + `mirror_policy_for`.
+pub fn plan_mirror_fit_oriented(
+    source: Rect, modes: Vec<(u32, u32, u32)>, source_transform: str,
+) -> MirrorFitPlan {
+    let preferred = match source_transform {
+        "90" | "270" | "flipped-90" | "flipped-270" => source_transform,
+        _ => "normal",
     }
-    match exact {
-        .Some(m) => return MirrorFitPlan { rect: source, enabled: true, mode: .Some(m) },
-        .None => {}
-    }
-    // Rung 2: centered crop.
-    match nearest_crop_mode(modes, source) {
-        .Some(m) => {
-            let w = m.0.to_i32()
-            let h = m.1.to_i32()
-            return MirrorFitPlan {
-                rect: Rect {
-                    x: source.x + (source.w - w) / 2,
-                    y: source.y + (source.h - h) / 2,
-                    w,
-                    h,
-                },
-                enabled: true,
-                mode: .Some(m),
+    let rotations: Vec<str> = []
+    rotations.push(preferred.clone())
+    if preferred != "normal" { rotations.push("normal".clone()) }
+    for rotation in rotations.view_of() {
+        // Unrotated mode dimensions that scan out as the source rectangle.
+        let (want_w, want_h) = rotated_dims(source.w, source.h, rotation.clone())
+        let exact: Option<(u32, u32, u32)> = .None
+        for m in modes.view_of() {
+            if m.0 != want_w.to_u32() || m.1 != want_h.to_u32() { continue }
+            match exact {
+                .Some(e) => if m.2 > e.2 { exact = .Some(m) },
+                .None => exact = .Some(m),
             }
         }
+        match exact {
+            .Some(m) => return MirrorFitPlan {
+                rect: source, enabled: true, mode: .Some(m), rotation: rotation.clone(),
+            },
+            .None => {}
+        }
+    }
+    // Rung 2: centered 1:1 crop. Choose the rotation leaving the smallest
+    // unused area (Rust min_by_key over rotations).
+    let source_area = source.w.to_i64() * source.h.to_i64()
+    let chosen: Option<(i64, (u32, u32, u32), MirrorFitPlan)> = .None
+    for rotation in rotations.view_of() {
+        let (want_w, want_h) = rotated_dims(source.w, source.h, rotation.clone())
+        let crop = match nearest_crop_mode_for(modes.clone(), want_w, want_h) {
+            .Some(m) => m,
+            .None => continue,
+        };
+        let mw = crop.0.to_i32()
+        let mh = crop.1.to_i32()
+        let (crop_w, crop_h) = rotated_dims(mw, mh, rotation.clone())
+        let unused = source_area - crop.0.to_i64() * crop.1.to_i64()
+        let fit = MirrorFitPlan {
+            rect: Rect {
+                x: source.x + (source.w - crop_w) / 2,
+                y: source.y + (source.h - crop_h) / 2,
+                w: crop_w,
+                h: crop_h,
+            },
+            enabled: true,
+            mode: .Some(crop),
+            rotation: rotation.clone(),
+        }
+        match chosen {
+            .Some((best_unused, _, _)) => if unused < best_unused {
+                chosen = .Some((unused, crop, fit))
+            },
+            .None => chosen = .Some((unused, crop, fit)),
+        }
+    }
+    match chosen {
+        .Some((_, _, fit)) => return fit,
         .None => {}
     }
     // Rung 3: no mode can show only source pixels.
-    MirrorFitPlan { rect: Rect { x: source.x, y: source.y, w: 0, h: 0 }, enabled: false, mode: .None }
+    MirrorFitPlan {
+        rect: Rect { x: 0, y: 0, w: 0, h: 0 },
+        enabled: false,
+        mode: .None,
+        rotation: "normal".clone(),
+    }
+}
+
+/// Unrotated mirror fit ladder (kept for callers/tests without a source
+/// transform; equivalent to a normal source rotation).
+pub fn plan_mirror_fit(source: Rect, modes: Vec<(u32, u32, u32)>) -> MirrorFitPlan {
+    plan_mirror_fit_oriented(source, modes, "normal")
 }
 
 /// Internal working record for one output while the plan is resolved.
@@ -167,6 +227,8 @@ struct PlannedOutput {
     position: Option<MonitorPosition>,
     scale: f64,
     transform: str,
+    refresh_hz: Option<f64>,
+    vrr: Option<bool>,
     /// No explicit position: eligible for automatic placement/compaction.
     automatic: bool,
     /// Position is final (anchored, automatic or mirror).
@@ -261,19 +323,25 @@ pub fn plan_outputs(
         let refresh = patch.refresh_rate
         let position = patch.position
         let scale = match patch.scale { .Some(v) => v, .None => o.scale }
-        let transform = match patch.transform { .Some(t) => t, .None => "normal" }
-        let size = match resolution {
+        let current_transform = if o.transform.is_empty() { "normal".clone() } else { o.transform.clone() }
+        let transform = match patch.transform { .Some(t) => t, .None => current_transform.clone() }
+        // BackendOutput.rect is the rotation-adjusted framebuffer region, so
+        // undo the current rotation before applying the requested one.
+        let (cur_mode_w, cur_mode_h) = rotated_dims(o.rect.w, o.rect.h, current_transform.clone())
+        let current_mode_size = Size { w: cur_mode_w, h: cur_mode_h }
+        let mode_size = match resolution {
             .Some(want) => match modes.lookup(o.name.clone()) {
                 .Some(list) => match match_output_mode(list, want, refresh) {
                     .Some(m) => Size { w: m.0.to_i32(), h: m.1.to_i32() },
                     // Unavailable request keeps the current size, like the
                     // Rust mode fallback (current, then preferred).
-                    .None => Size { w: o.rect.w, h: o.rect.h },
+                    .None => current_mode_size,
                 },
-                .None => Size { w: o.rect.w, h: o.rect.h },
+                .None => current_mode_size,
             },
-            .None => Size { w: o.rect.w, h: o.rect.h },
+            .None => current_mode_size,
         }
+        let (rect_w, rect_h) = rotated_dims(mode_size.w, mode_size.h, transform.clone())
         let mirror_of = mirrors.lookup(o.name.clone())
         let glued = match mirror_of.clone() {
             .Some(source) => source_enabled.lookup(source) ?? false,
@@ -281,16 +349,18 @@ pub fn plan_outputs(
         }
         plan.push(PlannedOutput {
             name: o.name.clone(),
-            size,
+            size: Size { w: rect_w, h: rect_h },
             enabled,
             mirror_of,
             position,
             scale,
             transform,
+            refresh_hz: refresh,
+            vrr: patch.vrr,
             automatic: false,
             resolved: false,
             glued: glued && enabled,
-            rect: Rect { x: o.rect.x, y: o.rect.y, w: size.w, h: size.h },
+            rect: Rect { x: o.rect.x, y: o.rect.y, w: rect_w, h: rect_h },
         })
     }
 
@@ -397,9 +467,15 @@ pub fn plan_outputs(
                             .Some(list) => list,
                             .None => [],
                         };
-                        let fit = plan_mirror_fit(plan[si].rect, modes_for)
+                        let fit = plan_mirror_fit_oriented(
+                            plan[si].rect, modes_for, plan[si].transform.clone(),
+                        )
                         plan[i2].rect = fit.rect
                         plan[i2].enabled = fit.enabled
+                        plan[i2].refresh_hz = match fit.mode {
+                            .Some(m) => Option<f64>.Some(m.2.to_f64() / 1000.0),
+                            .None => Option<f64>.None,
+                        }
                         // A mirror presents the source's desktop region: its
                         // own position and scale are shadowed.
                         plan[i2].scale = plan[si].scale
@@ -423,9 +499,154 @@ pub fn plan_outputs(
             mirror_of: if p.glued { p.mirror_of.clone() } else { Option<str>.None },
             scale: p.scale,
             transform: p.transform.clone(),
+            refresh_hz: p.refresh_hz,
+            vrr: p.vrr,
         })
     }
     result
+}
+
+// ---------------------------------------------------------------------------
+// Lid suppression policy (Rust backend/output/lid.rs + x11/randr/lid.rs)
+// ---------------------------------------------------------------------------
+
+/// One connected head as the lid policy sees it.
+@derive(std.Eq, std.Show)
+pub struct LidOutputView {
+    pub name: str,
+    pub internal: bool,
+    pub active: bool,
+}
+
+/// Whether a connector name belongs to an internal panel, matching Rust
+/// `is_internal_connector`: `eDP`, `LVDS` or `DSI` followed by end, `-` or a
+/// digit.
+pub fn is_internal_connector(name: str) -> bool {
+    let bytes = std.bytes.of_str(name)
+    let prefixes: Vec<str> = ["eDP".clone(), "LVDS".clone(), "DSI".clone()]
+    for prefix in prefixes.view_of() {
+        let pb = std.bytes.of_str(prefix.clone())
+        if bytes.len() < pb.len() { continue }
+        let matched = true
+        let i: u64 = 0
+        while i < pb.len() {
+            if bytes[i] != pb[i] {
+                matched = false
+                break
+            }
+            i += 1
+        }
+        if !matched { continue }
+        if bytes.len() == pb.len() { return true }
+        let next = bytes[pb.len()]
+        if next == 45u8 || (next >= 48u8 && next <= 57u8) { return true }
+    }
+    false
+}
+
+/// Closed-lid suppression set (Rust `lid_suppressed_outputs`):
+/// - open lid suppresses nothing;
+/// - closed lid suppresses connected internal panels that are not explicitly
+///   disabled by the `[monitors]` policy, whether they are currently active
+///   or were already saved by an earlier closed-lid pass (so undocking keeps
+///   the panel suppressed until the lid opens);
+/// - external heads and explicitly disabled panels are never suppressed.
+pub fn lid_suppressed_outputs(
+    closed: bool, heads: Vec<LidOutputView>, explicitly_disabled: Vec<str>, saved: Vec<str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if !closed { return out }
+    for head in heads.view_of() {
+        if !head.internal { continue }
+        if explicitly_disabled.contains(head.name.clone()) { continue }
+        if !(head.active || saved.contains(head.name.clone())) { continue }
+        if !out.contains(head.name.clone()) { out.push(head.name.clone()) }
+    }
+    out
+}
+
+/// Names whose active scanout state a closed-lid pass must remember before
+/// disabling them (Rust `lid_restore.insert` only for active CRTCs).
+pub fn lid_restore_names(closed: bool, heads: Vec<LidOutputView>, enforced: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if !closed { return out }
+    for head in heads.view_of() {
+        if !enforced.contains(head.name.clone()) { continue }
+        if !head.active { continue }
+        if !out.contains(head.name.clone()) { out.push(head.name.clone()) }
+    }
+    out
+}
+
+fn monitor_patch_copy(move p: MonitorCfgPatch) -> MonitorCfgPatch {
+    let out = MonitorCfgPatch.new()
+    out.resolution = p.resolution
+    out.refresh_rate = p.refresh_rate
+    out.position = p.position
+    out.scale = p.scale
+    out.transform = p.transform
+    out.enable = p.enable
+    out.vrr = p.vrr
+    out.has_mirror_key = p.has_mirror_key
+    out.mirror = p.mirror
+    out.mirror_fit = p.mirror_fit
+    out.tag_slots = p.tag_slots
+    out
+}
+
+/// Overlay transient lid suppression on the configured patches without
+/// mutating or persisting them: suppressed outputs get `enable = false`.
+pub fn lid_effective_patches(
+    patches: Map<str, MonitorCfgPatch>, suppressed: Vec<str>,
+) -> Map<str, MonitorCfgPatch> {
+    let out: Map<str, MonitorCfgPatch> = Map.new()
+    patches.for_each { (name: str, patch: MonitorCfgPatch) -> () =>
+        let pc = patch.clone()
+        out.insert(name.clone(), monitor_patch_copy(move pc))
+    }
+    for name in suppressed.view_of() {
+        let p = match out.lookup(name.clone()) {
+            .Some(existing) => {
+                let ec = existing.clone()
+                monitor_patch_copy(move ec)
+            }
+            .None => MonitorCfgPatch.new(),
+        }
+        p.enable = Option<bool>.Some(false)
+        out.insert(name.clone(), p)
+    }
+    out
+}
+
+/// Plan outputs with transient lid suppression applied on top of `patches`.
+pub fn plan_outputs_with_lid(
+    outputs: Vec<BackendOutput>,
+    patches: Map<str, MonitorCfgPatch>,
+    modes: Map<str, Vec<(u32, u32, u32)>>,
+    closed: bool,
+    saved: Vec<str>,
+) -> Vec<OutputAssignment> {
+    let heads: Vec<LidOutputView> = []
+    for o in outputs.view_of() {
+        heads.push(LidOutputView {
+            name: o.name.clone(),
+            internal: is_internal_connector(o.name.clone()),
+            active: o.rect.w > 0i32 && o.rect.h > 0i32,
+        })
+    }
+    let disabled: Vec<str> = []
+    for o in outputs.view_of() {
+        match effective_monitor_patch(patches.clone(), o.name.clone()) {
+            .Some(p) => match p.enable {
+                .Some(false) => disabled.push(o.name.clone()),
+                _ => {}
+            },
+            .None => {}
+        }
+    }
+    let suppressed = lid_suppressed_outputs(closed, heads, disabled, saved)
+    let effective = lid_effective_patches(patches, suppressed)
+    plan_outputs(outputs, effective, modes)
 }
 
 /// Insertion-sort `indices` by `(xs[i], names[i])`, stable on ties. This is the

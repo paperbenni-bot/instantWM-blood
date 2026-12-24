@@ -1248,7 +1248,11 @@ pub fn x11_backend_outputs(handle: u64) -> Vec<BackendOutput> needs { XcbHost } 
     while i < n {
         let o = raw[i].to_output()
         if o.active && o.rect.w > 0i32 && o.rect.h > 0i32 {
-            out.push(BackendOutput.new(o.name.clone(), o.rect))
+            let bo = BackendOutput.new(o.name.clone(), o.rect)
+            bo.transform = o.transform.clone()
+            bo.refresh_milli = o.refresh
+            bo.scale = o.scale
+            out.push(bo)
         }
         i += 1
     }
@@ -1259,7 +1263,11 @@ pub fn x11_backend_outputs(handle: u64) -> Vec<BackendOutput> needs { XcbHost } 
     while i < n {
         let o = raw[i].to_output()
         if o.connected && o.rect.w > 0i32 && o.rect.h > 0i32 {
-            out.push(BackendOutput.new(o.name.clone(), o.rect))
+            let bo = BackendOutput.new(o.name.clone(), o.rect)
+            bo.transform = o.transform.clone()
+            bo.refresh_milli = o.refresh
+            bo.scale = o.scale
+            out.push(bo)
         }
         i += 1
     }
@@ -1290,15 +1298,30 @@ pub fn transform_rotation(transform: str) -> u32 {
     }
 }
 
-/// Pick the mode for a planned size: the current mode when it already has the
-/// size, else the fastest exact-size mode, else none.
-pub fn pick_output_mode(modes: Vec<WmModeInfo>, w: u32, h: u32, current: u32) -> Option<u32> {
+/// Whether a RandR mode refresh (millihertz) matches a requested Hz within
+/// the same 0.1 Hz tolerance as `match_output_mode`.
+fn randr_refresh_matches(refresh_milli: u32, refresh_hz: Option<f64>) -> bool {
+    match refresh_hz {
+        .Some(hz) => (refresh_milli.to_f64() / 1000.0 - hz).abs() < 0.1,
+        .None => true,
+    }
+}
+
+/// Pick the mode for a planned size and optional refresh: the current mode
+/// when it already has the size and refresh, else the fastest exact-size mode
+/// matching the refresh, else none.
+pub fn pick_output_mode_at(
+    modes: Vec<WmModeInfo>, w: u32, h: u32, refresh_hz: Option<f64>, current: u32,
+) -> Option<u32> {
     for m in modes.view_of() {
-        if m.id == current && m.w == w && m.h == h { return .Some(current) }
+        if m.id == current && m.w == w && m.h == h && randr_refresh_matches(m.refresh_milli, refresh_hz) {
+            return .Some(current)
+        }
     }
     let best: Option<WmModeInfo> = .None
     for m in modes.view_of() {
         if m.w != w || m.h != h { continue }
+        if !randr_refresh_matches(m.refresh_milli, refresh_hz) { continue }
         match best {
             .Some(b) => if m.refresh_milli > b.refresh_milli { best = .Some(m) },
             .None => best = .Some(m),
@@ -1308,6 +1331,71 @@ pub fn pick_output_mode(modes: Vec<WmModeInfo>, w: u32, h: u32, current: u32) ->
         .Some(m) => .Some(m.id),
         .None => .None,
     }
+}
+
+/// Pick the mode for a planned size with no refresh constraint.
+pub fn pick_output_mode(modes: Vec<WmModeInfo>, w: u32, h: u32, current: u32) -> Option<u32> {
+    pick_output_mode_at(modes, w, h, Option<f64>.None, current)
+}
+
+fn rotated_request_size(w: i32, h: i32, transform: str) -> (u32, u32) {
+    if transform_swaps_dims(transform) {
+        (h.to_u32(), w.to_u32())
+    } else {
+        (w.to_u32(), h.to_u32())
+    }
+}
+
+fn unrotated_request_size(w: i32, h: i32, transform: str) -> (u32, u32) {
+    if transform_swaps_dims(transform) {
+        (h.to_u32(), w.to_u32())
+    } else {
+        (w.to_u32(), h.to_u32())
+    }
+}
+
+fn assignment_by_name(assignments: Vec<OutputAssignment>, name: str) -> Option<OutputAssignment> {
+    for a in assignments.view_of() {
+        if a.name == name { return .Some(a.clone()) }
+    }
+    Option<OutputAssignment>.None
+}
+
+fn mode_id_for(info: Vec<WmModeInfo>, want: (u32, u32, u32)) -> Option<u32> {
+    for m in info.view_of() {
+        if m.w == want.0 && m.h == want.1 && randr_refresh_matches(m.refresh_milli, Option<f64>.Some(want.2.to_f64() / 1000.0)) {
+            return .Some(m.id)
+        }
+    }
+    Option<u32>.None
+}
+
+/// One VRR output-property request.
+@derive(std.Eq, std.Show, Copy)
+pub struct WmRandrVrr {
+    pub output: u32,
+    pub enabled: bool,
+}
+
+/// Pure VRR request planning: every assignment with an explicit `vrr` patch
+/// becomes a `_VARIABLE_REFRESH` property write (disabled heads always ask
+/// for off).
+pub fn monitor_vrr_requests(
+    assignments: Vec<OutputAssignment>, outputs: Vec<WmRandrOutput>,
+) -> Vec<WmRandrVrr> {
+    let out: Vec<WmRandrVrr> = []
+    for a in assignments.view_of() {
+        let want = match a.vrr {
+            .Some(v) => v,
+            .None => continue,
+        };
+        let o = match randr_output_by_name(outputs.clone(), a.name.clone()) {
+            .Some(o) => o,
+            .None => continue,
+        };
+        out.push(WmRandrVrr { output: o.output, enabled: want && a.enabled })
+    }
+    out
 }
 
 fn randr_output_by_name(outputs: Vec<WmRandrOutput>, name: str) -> Option<WmRandrOutput> {
@@ -1423,6 +1511,12 @@ pub fn requests_are_current(reqs: Vec<WmRandrCrtc>, outputs: Vec<WmRandrOutput>)
 /// enabled output with the matching mode at the planned position, or a
 /// disable request (mode 0) for a disabled head. Outputs without a usable
 /// CRTC and duplicate CRTC claims are dropped.
+///
+/// Mirrors are true clones: the mirror CRTC gets the source's final
+/// rectangle, a mode from the Rust mirror fit ladder (exact clone, centered
+/// 1:1 crop, or disabled) and the source/rotated orientation. Non-mirror
+/// heads pick a mode matching their planned framebuffer size (unrotated back
+/// for 90/270 transforms), requested refresh and current mode preference.
 pub fn monitor_apply_requests(
     assignments: Vec<OutputAssignment>,
     outputs: Vec<WmRandrOutput>,
@@ -1438,29 +1532,202 @@ pub fn monitor_apply_requests(
         if o.crtc == RANDR_NONE { continue }
         if used.contains(o.crtc) { continue }
         used.push(o.crtc)
-        let mode = if a.enabled {
-            let info = modes.lookup(a.name.clone()) ?? []
-            match pick_output_mode(info, a.rect.w.to_u32(), a.rect.h.to_u32(), o.mode) {
+        let info = modes.lookup(a.name.clone()) ?? []
+        let mirror_source = match a.mirror_of.clone() {
+            .Some(name) => assignment_by_name(assignments.clone(), name),
+            .None => Option<OutputAssignment>.None,
+        };
+        if a.enabled && endpoint_is_presenting(mirror_source.clone()) {
+            let s = mirror_source.clone() ?? a.clone()
+            let fit = plan_mirror_fit_oriented(
+                s.rect, randr_modes_for_plan(info.clone()), s.transform.clone(),
+            )
+            if !fit.enabled {
+                reqs.push(WmRandrCrtc {
+                    crtc: o.crtc, output: o.output, mode: 0u32,
+                    x: 0i32, y: 0i32, w: 0u32, h: 0u32, rotation: 1u32,
+                })
+                continue
+            }
+            let mode = match fit.mode {
+                .Some(m) => match mode_id_for(info.clone(), m) {
+                    .Some(id) => id,
+                    .None => o.mode,
+                },
+                .None => o.mode,
+            }
+            reqs.push(WmRandrCrtc {
+                crtc: o.crtc,
+                output: o.output,
+                mode,
+                x: fit.rect.x,
+                y: fit.rect.y,
+                w: fit.rect.w.to_u32(),
+                h: fit.rect.h.to_u32(),
+                rotation: transform_rotation(fit.rotation),
+            })
+            continue
+        }
+        if a.enabled {
+            let (want_w, want_h) = unrotated_request_size(a.rect.w, a.rect.h, a.transform.clone())
+            let mode = match pick_output_mode_at(
+                info.clone(), want_w, want_h, a.refresh_hz, o.mode,
+            ) {
                 .Some(m) => m,
                 // No advertised mode matches: keep the current mode rather
                 // than disabling the head.
                 .None => o.mode,
-            }
+            };
+            let rotation = transform_rotation(a.transform.clone());
+            let (extent_w, extent_h) = match randr_mode_by_id(info, mode) {
+                .Some(m) => rotated_request_size(m.w.to_i32(), m.h.to_i32(), a.transform.clone()),
+                .None => (a.rect.w.to_u32(), a.rect.h.to_u32()),
+            };
+            reqs.push(WmRandrCrtc {
+                crtc: o.crtc,
+                output: o.output,
+                mode,
+                x: a.rect.x,
+                y: a.rect.y,
+                w: extent_w,
+                h: extent_h,
+                rotation,
+            })
         } else {
-            0u32
-        };
-        reqs.push(WmRandrCrtc {
-            crtc: o.crtc,
-            output: o.output,
-            mode,
-            x: if a.enabled { a.rect.x } else { 0i32 },
-            y: if a.enabled { a.rect.y } else { 0i32 },
-            w: if a.enabled { a.rect.w.to_u32() } else { 0u32 },
-            h: if a.enabled { a.rect.h.to_u32() } else { 0u32 },
-            rotation: if a.enabled { transform_rotation(a.transform.clone()) } else { 1u32 },
-        })
+            reqs.push(WmRandrCrtc {
+                crtc: o.crtc,
+                output: o.output,
+                mode: 0u32,
+                x: 0i32,
+                y: 0i32,
+                w: 0u32,
+                h: 0u32,
+                rotation: 1u32,
+            })
+        }
     }
     reqs
+}
+
+fn endpoint_is_presenting(source: Option<OutputAssignment>) -> bool {
+    match source {
+        .Some(s) => s.enabled,
+        .None => false,
+    }
+}
+
+fn randr_mode_by_id(info: Vec<WmModeInfo>, id: u32) -> Option<WmModeInfo> {
+    for m in info.view_of() {
+        if m.id == id { return .Some(m) }
+    }
+    Option<WmModeInfo>.None
+}
+
+// ---------------------------------------------------------------------------
+// X11 lid suppression state (Rust backend/x11/randr/lid.rs)
+// ---------------------------------------------------------------------------
+
+const X11_LID_SAVED_CAP: u64 = 8u64
+
+@derive(Copy)
+pub struct X11LidSavedEntry {
+    pub name: [u8; 32],
+    pub output: u32,
+    pub crtc: u32,
+    pub mode: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub rotation: u32,
+}
+
+pub fn X11LidSavedEntry.zero() -> X11LidSavedEntry {
+    X11LidSavedEntry {
+        name: [0u8; 32], output: 0u32, crtc: 0u32, mode: 0u32,
+        x: 0i32, y: 0i32, w: 0u32, h: 0u32, rotation: 1u32,
+    }
+}
+
+@derive(Copy)
+pub struct X11LidSaved {
+    pub count: u64,
+    pub entries: [X11LidSavedEntry; 8],
+}
+
+pub fn X11LidSaved.empty() -> X11LidSaved {
+    X11LidSaved {
+        count: 0u64,
+        entries: [
+            X11LidSavedEntry.zero(), X11LidSavedEntry.zero(),
+            X11LidSavedEntry.zero(), X11LidSavedEntry.zero(),
+            X11LidSavedEntry.zero(), X11LidSavedEntry.zero(),
+            X11LidSavedEntry.zero(), X11LidSavedEntry.zero(),
+        ],
+    }
+}
+
+fn x11_lid_saved_find(saved: X11LidSaved, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < saved.count && i < X11_LID_SAVED_CAP {
+        if output_name(saved.entries[i].name) == name { return .Some(i) }
+        i += 1
+    }
+    Option<u64>.None
+}
+
+fn x11_lid_saved_upsert(saved: X11LidSaved, entry: X11LidSavedEntry) -> X11LidSaved {
+    let out = saved
+    let name = output_name(entry.name)
+    match x11_lid_saved_find(out, name) {
+        .Some(i) => out.entries[i] = entry,
+        .None => if out.count < X11_LID_SAVED_CAP {
+            out.entries[out.count] = entry
+            out.count += 1
+        },
+    }
+    out
+}
+
+fn x11_lid_saved_add(saved: X11LidSaved, entry: X11LidSavedEntry) -> X11LidSaved {
+    let out = saved
+    let name = output_name(entry.name)
+    if x11_lid_saved_find(out, name).is_none() && out.count < X11_LID_SAVED_CAP {
+        out.entries[out.count] = entry
+        out.count += 1
+    }
+    out
+}
+
+fn x11_lid_saved_remove(saved: X11LidSaved, name: str) -> X11LidSaved {
+    let out = X11LidSaved.empty()
+    let i: u64 = 0
+    while i < saved.count && i < X11_LID_SAVED_CAP {
+        if output_name(saved.entries[i].name) != name {
+            out.entries[out.count] = saved.entries[i]
+            out.count += 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn X11LidSaved.add(saved: X11LidSaved, entry: X11LidSavedEntry) -> X11LidSaved {
+    x11_lid_saved_add(saved, entry)
+}
+
+pub fn X11LidSaved.upsert(saved: X11LidSaved, entry: X11LidSavedEntry) -> X11LidSaved {
+    x11_lid_saved_upsert(saved, entry)
+}
+
+fn x11_patch_disabled(patches: Map<str, MonitorCfgPatch>, name: str) -> bool {
+    match effective_monitor_patch(patches, name) {
+        .Some(p) => match p.enable {
+            .Some(v) => !v,
+            .None => false,
+        },
+        .None => false,
+    }
 }
 
 /// Num Lock modifier bit resolved in Blood from the host's modifier map and
@@ -1518,10 +1785,24 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     // border width on top of it instead of asking the server (XGetGeometry is
     // a synchronous round trip on every arrange).
     let geometries: std.cell.Cell<GeoState> = std.cell.Cell.new(GeoState.empty())
+    // X11 lid suppression: saved CRTC state for active internal panels
+    // disabled while the lid is closed, and the last observed lid state.
+    let lid_saved: std.cell.Cell<X11LidSaved> = std.cell.Cell.new(X11LidSaved.empty())
+    let lid_last: std.cell.Cell<i32> = std.cell.Cell.new(-2i32)
 
     fn fd() -> i32 { XcbHost.fd(handle) }
 
     fn next_event() -> Option<BackendEvent> {
+        // Notice UPower lid transitions without a separate thread: the host
+        // caches the query, so this stays cheap between changes.
+        let lid = XcbHost.lid_state()
+        let prev_lid = std.cell.Cell.get(lid_last)
+        if lid >= 0i32 && lid != prev_lid {
+            std.cell.Cell.set(lid_last, lid)
+            if prev_lid >= 0i32 {
+                return Option<BackendEvent>.Some(.RandrChanged)
+            }
+        }
         // A press delivered through a synchronous passive grab was already
         // handled by the runtime (focus/raise/drag effects queued on the
         // connection); thaw the pointer before reading the next event.
@@ -1649,13 +1930,56 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
 
     fn outputs() -> Vec<BackendOutput> { x11_backend_outputs(handle) }
 
-    /// Monitor configuration policy: resolve the `[monitors]` patches against
-    /// the connected outputs, write the CRTC assignments, and report the
-    /// geometry the server now has. The Backend interface gives this a default
-    /// no-op, so only the X11 backend applies it.
+    /// Monitor configuration policy: restore any closed-lid panel state,
+    /// project lid suppression, resolve the `[monitors]` patches against the
+    /// connected outputs, write CRTC/VRR assignments, and report the geometry
+    /// the server now has.
     fn apply_monitor_config(patches: Map<str, MonitorCfgPatch>) -> Vec<BackendOutput> {
         let outs = x11_randr_outputs(handle)
         if outs.is_empty() { return [] }
+        let closed = XcbHost.lid_state() == 1i32
+
+        // Lid opened: replay the scanout state saved before suppression
+        // (Rust project_lid_policy restore step), then re-apply the policy.
+        if !closed {
+            let saved = std.cell.Cell.get(lid_saved)
+            if saved.count > 0u64 {
+                let restore: Vec<WmRandrCrtc> = []
+                let kept = X11LidSaved.empty()
+                let i: u64 = 0
+                while i < saved.count && i < X11_LID_SAVED_CAP {
+                    let e = saved.entries[i]
+                    let name = output_name(e.name)
+                    match randr_output_by_name(outs.clone(), name.clone()) {
+                        .Some(cur) => {
+                            if cur.connected != 0u8 && x11_patch_disabled(patches.clone(), name.clone()) {
+                                // Explicit disable wins; forget the saved state.
+                            } else if cur.connected != 0u8 && cur.active != 0u8 && cur.mode != 0u32 {
+                                // Already scanning out again; policy owns it now.
+                            } else if cur.connected != 0u8 && cur.crtc != RANDR_NONE && e.mode != 0u32 {
+                                restore.push(WmRandrCrtc {
+                                    crtc: cur.crtc,
+                                    output: cur.output,
+                                    mode: e.mode,
+                                    x: e.x, y: e.y, w: e.w, h: e.h,
+                                    rotation: e.rotation,
+                                })
+                            } else {
+                                kept = X11LidSaved.add(kept, e)
+                            }
+                        }
+                        .None => kept = X11LidSaved.add(kept, e),
+                    }
+                    i += 1
+                }
+                if !restore.is_empty() {
+                    let _ = XcbHost.randr_apply(handle, restore.view_of())
+                    outs = x11_randr_outputs(handle)
+                }
+                std.cell.Cell.set(lid_saved, kept)
+            }
+        }
+
         let mode_infos: Map<str, Vec<WmModeInfo>> = Map.new()
         let plan_modes: Map<str, Vec<(u32, u32, u32)>> = Map.new()
         for o in outs.view_of() {
@@ -1663,30 +1987,111 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
             plan_modes.insert(o.name(), randr_modes_for_plan(infos.clone()))
             mode_infos.insert(o.name(), infos)
         }
+
+        // Lid closed: suppress enabled internal panels not explicitly
+        // disabled and remember their active scanout state.
+        let saved_names: Vec<str> = []
+        if closed {
+            let heads: Vec<LidOutputView> = []
+            let disabled: Vec<str> = []
+            let saved = std.cell.Cell.get(lid_saved)
+            let saved_list: Vec<str> = []
+            let si: u64 = 0
+            while si < saved.count && si < X11_LID_SAVED_CAP {
+                saved_list.push(output_name(saved.entries[si].name))
+                si += 1
+            }
+            for o in outs.view_of() {
+                if o.connected == 0u8 { continue }
+                let name = o.name()
+                heads.push(LidOutputView {
+                    name: name.clone(),
+                    internal: is_internal_connector(name.clone()),
+                    active: o.active != 0u8 && o.mode != 0u32 && o.w > 0u32 && o.h > 0u32,
+                })
+                if x11_patch_disabled(patches.clone(), name) { disabled.push(name) }
+            }
+            let suppressed = lid_suppressed_outputs(true, heads.clone(), disabled, saved_list)
+            let restore_names = lid_restore_names(true, heads, suppressed)
+            let updated = saved
+            for name in restore_names.view_of() {
+                if x11_lid_saved_find(updated, name.clone()).is_some() { continue }
+                match randr_output_by_name(outs.clone(), name.clone()) {
+                    .Some(o) => if o.active != 0u8 && o.mode != 0u32 {
+                        updated = X11LidSaved.upsert(updated, X11LidSavedEntry {
+                            name: o.name,
+                            output: o.output,
+                            crtc: o.crtc,
+                            mode: o.mode,
+                            x: o.x, y: o.y, w: o.w, h: o.h,
+                            rotation: if o.rotation != 0u32 { o.rotation } else { 1u32 },
+                        })
+                    },
+                    .None => {}
+                }
+            }
+            std.cell.Cell.set(lid_saved, updated)
+            let cur = std.cell.Cell.get(lid_saved)
+            let i: u64 = 0
+            while i < cur.count && i < X11_LID_SAVED_CAP {
+                saved_names.push(output_name(cur.entries[i].name))
+                i += 1
+            }
+        }
+
         let connected: Vec<BackendOutput> = []
         for o in outs.view_of() {
             if o.connected != 0u8 {
-                connected.push(BackendOutput.new(
+                // Inactive output: seed the plan with the preferred (first
+                // advertised) mode size so re-enabling without an explicit
+                // resolution selects a real mode instead of size 0.
+                let fallback_w = o.w.to_i32()
+                let fallback_h = o.h.to_i32()
+                if o.active == 0u8 || fallback_w <= 0i32 || fallback_h <= 0i32 {
+                    match mode_infos.lookup(o.name()) {
+                        .Some(infos) => if !infos.is_empty() {
+                            fallback_w = infos[0].w.to_i32()
+                            fallback_h = infos[0].h.to_i32()
+                        },
+                        .None => {}
+                    }
+                }
+                let bo = BackendOutput.new(
                     o.name(),
-                    Rect { x: o.x, y: o.y, w: o.w.to_i32(), h: o.h.to_i32() },
-                ))
+                    Rect { x: o.x, y: o.y, w: fallback_w, h: fallback_h },
+                )
+                bo.transform = transform_name_of_rotation(o.rotation)
+                bo.refresh_milli = o.refresh_milli
+                connected.push(bo)
             }
         }
-        let assignments = plan_outputs(connected, patches, plan_modes)
-        let reqs = monitor_apply_requests(assignments, outs.clone(), mode_infos)
-        if requests_are_current(reqs.clone(), outs) { return x11_backend_outputs(handle) }
-        let _ = XcbHost.randr_apply(handle, reqs.view_of())
+        let assignments = plan_outputs_with_lid(
+            connected, patches, plan_modes, closed, saved_names,
+        )
+        let reqs = monitor_apply_requests(assignments.clone(), outs.clone(), mode_infos)
+        if !requests_are_current(reqs.clone(), outs) {
+            let _ = XcbHost.randr_apply(handle, reqs.view_of())
+        }
+        for v in monitor_vrr_requests(assignments, outs).view_of() {
+            let _ = XcbHost.randr_set_vrr(
+                handle, v.output, if v.enabled { 1i32 } else { 0i32 },
+            )
+        }
         x11_backend_outputs(handle)
     }
 
     fn apply(one: Effect) {
         match one {
             .Configure { win, rect } => {
-                let border = std.cell.Cell.get(borders).get(win) ?? BORDER_PX
+                // Bars and WM-owned overlays are borderless; only client
+                // windows use the tracked border width.
+                let wm_owned = BarList.contains(std.cell.Cell.get(bars), win)
+                    || OwnedWins.contains(std.cell.Cell.get(overlays), win)
+                let border = if wm_owned { 0i32 } else { std.cell.Cell.get(borders).get(win) ?? BORDER_PX }
                 let _ = XcbHost.configure(win.to_u64(), rect.x, rect.y, rect.w, rect.h, border)
                 let cur = std.cell.Cell.get(borders)
                 let was_warned = cur.warned
-                let updated = BorderState.set(mut cur, win, border)
+                let updated = if wm_owned { cur } else { BorderState.set(mut cur, win, border) }
                 if !was_warned && updated.warned { XcbHost.warn_once(WARN_BORDER_CAP) }
                 std.cell.Cell.set(borders, updated)
                 std.cell.Cell.set(geometries, GeoState.set(

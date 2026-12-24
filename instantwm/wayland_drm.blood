@@ -1164,6 +1164,17 @@ pub fn drm_event_to_backend(ev: WmwlEvent, bars: WlBarList) -> Option<BackendEve
     wmwl_event_to_backend(ev, bars)
 }
 
+/// Live DRM backend outputs with fallback when no output is active.
+pub fn drm_backend_outputs(handle: u64) -> Vec<BackendOutput> needs { WlHost } {
+    let raw: [WmDrmOutput; 16] = [WmDrmOutput.zero(); 16]
+    let total = WlHost.drm_outputs(handle, mut raw)
+    let outs = drm_outputs_to_backend(raw, total.to_u64())
+    if outs.is_empty() {
+        return [BackendOutput.new("DRM-1", Rect { x: 0i32, y: 0i32, w: 1280i32, h: 720i32 })]
+    }
+    outs
+}
+
 /// Output list to monitor outputs: names from the wire field, rectangles from
 /// the automatic layout compaction (gap-free, left to right at y=0).
 pub fn drm_outputs_to_backend(raw: [WmDrmOutput], count: u64) -> Vec<BackendOutput> {
@@ -1184,9 +1195,48 @@ pub fn drm_outputs_to_backend(raw: [WmDrmOutput], count: u64) -> Vec<BackendOutp
     let placed = drm_compact_layout(placements)
     let out: Vec<BackendOutput> = []
     for p in placed.view_of() {
-        out.push(BackendOutput.new(p.name.clone(), p.rect))
+        let bo = BackendOutput.new(p.name.clone(), p.rect)
+        // Carry the connector's refresh for monitor policy/status.
+        let i: u64 = 0
+        while i < n {
+            if cstr_at(raw[i].name) == p.name {
+                bo.refresh_milli = raw[i].refresh_mhz
+                break
+            }
+            i += 1
+        }
+        out.push(bo)
     }
     out
+}
+
+/// Plan DRM output enable/positions from the host's raw output records.
+/// Modes are limited to the current mode until a per-output DRM mode-setting
+/// host path exists (TODO(hw) in WaylandDrmBackend.apply_monitor_config).
+pub fn drm_monitor_plan(
+    raw: [WmDrmOutput], count: u64, patches: Map<str, MonitorCfgPatch>,
+    closed: bool, saved: Vec<str>,
+) -> Vec<OutputAssignment> {
+    let n = if count > 16u64 { 16u64 } else { count }
+    let outs: Vec<BackendOutput> = []
+    let modes: Map<str, Vec<(u32, u32, u32)>> = Map.new()
+    let i: u64 = 0
+    while i < n {
+        let o = raw[i]
+        if o.width > 0i32 && o.height > 0i32 {
+            let name = cstr_at(o.name)
+            let bo = BackendOutput.new(
+                name.clone(),
+                Rect { x: o.x, y: o.y, w: o.width, h: o.height },
+            )
+            bo.refresh_milli = o.refresh_mhz
+            outs.push(bo)
+            let refresh = if o.refresh_mhz > 0u32 { o.refresh_mhz } else { 60000u32 }
+            modes.insert(name, [(o.width.to_u32(), o.height.to_u32(), refresh)])
+        }
+        i += 1u64
+    }
+    plan_outputs_with_lid(outs, patches, modes, closed, saved)
 }
 
 // ---------------------------------------------------------------------------
@@ -1233,10 +1283,22 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
     let borders: std.cell.Cell<WlBorderState> = std.cell.Cell.new(WlBorderState.empty())
     let focused: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
     let session: std.cell.Cell<DrmSessionState> = std.cell.Cell.new(DrmSessionState.new())
+    let lid_policy: std.cell.Cell<LidPolicyState> = std.cell.Cell.new(LidPolicyState.new())
+    let lid_last: std.cell.Cell<i32> = std.cell.Cell.new(-2i32)
 
     fn fd() -> i32 { WlHost.drm_fd(handle) }
 
     fn next_event() -> Option<BackendEvent> {
+        // Notice libinput lid transitions without a hardware event queue:
+        // the host aggregates switch state; surface changes as RandrChanged.
+        let lid = WlHost.drm_lid_state(handle)
+        let prev_lid = std.cell.Cell.get(lid_last)
+        if lid >= 0i32 && lid != prev_lid {
+            std.cell.Cell.set(lid_last, lid)
+            if prev_lid >= 0i32 {
+                return Option<BackendEvent>.Some(.RandrChanged)
+            }
+        }
         // Session (VT) events first: a paused session must not render, and a
         // resume marks every output dirty before the next poll.
         let st = std.cell.Cell.get(session)
@@ -1263,6 +1325,13 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
     fn flush() { let _ = WlHost.drm_flush(handle) }
 
     fn apply(one: Effect) {
+        match one.clone() {
+            .KillWin(win) => {
+                std.cell.Cell.set(bars,
+                    WlBarList.remove(std.cell.Cell.get(bars), win))
+            }
+            _ => {}
+        }
         wl_apply_effect_tracked(handle, one, colors, borders, focused)
     }
 
@@ -1278,14 +1347,67 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
         Rect { x: 0i32, y: 0i32, w: scr.width, h: scr.height }
     }
 
-    fn outputs() -> Vec<BackendOutput> {
+    fn outputs() -> Vec<BackendOutput> { drm_backend_outputs(handle) }
+
+    /// Apply the `[monitors]` policy to the DRM host where the existing host
+    /// surface allows it: enable/disable per output (including lid policy
+    /// suppression via LidPolicyState) and relayout/repaint. Mode timing,
+    /// position, transform, scale and per-output CRTC modesetting need a new
+    /// DRM host entry point and stay TODO(hw).
+    fn apply_monitor_config(patches: Map<str, MonitorCfgPatch>) -> Vec<BackendOutput> {
         let raw: [WmDrmOutput; 16] = [WmDrmOutput.zero(); 16]
         let total = WlHost.drm_outputs(handle, mut raw)
-        let outs = drm_outputs_to_backend(raw, total.to_u64())
-        if outs.is_empty() {
-            return [BackendOutput.new("DRM-1", Rect { x: 0i32, y: 0i32, w: 1280i32, h: 720i32 })]
+        let n = if total.to_u64() > 16u64 { 16u64 } else { total.to_u64() }
+        if n == 0u64 { return drm_backend_outputs(handle) }
+        let lid_raw = WlHost.drm_lid_state(handle)
+        let closed = lid_raw == 1i32
+        let policy = std.cell.Cell.get(lid_policy)
+        if lid_raw >= 0i32 {
+            let _ = LidPolicyState.set_closed(mut policy, closed)
         }
-        outs
+        let entries: Vec<LidOutputEntry> = []
+        let i: u64 = 0
+        while i < n {
+            entries.push(LidOutputEntry {
+                index: i.to_u32(),
+                internal: raw[i].internal != 0u32,
+                enabled: raw[i].enabled != 0u32,
+            })
+            i += 1u64
+        }
+        let _action = LidPolicyState.evaluate(mut policy, entries)
+        std.cell.Cell.set(lid_policy, policy)
+        let saved: Vec<str> = []
+        let k: u64 = 0
+        while k < n {
+            if policy.saved_mask & drm_crtc_bit(k.to_u32()) != 0u32 {
+                saved.push(cstr_at(raw[k].name))
+            }
+            k += 1u64
+        }
+        let assignments = drm_monitor_plan(raw, n, patches, closed, saved)
+        for a in assignments.view_of() {
+            let j: u64 = 0
+            while j < n {
+                if cstr_at(raw[j].name) == a.name {
+                    let current = raw[j].enabled != 0u32
+                    if a.enabled != current {
+                        let _ = WlHost.drm_set_output_enabled(
+                            handle, j.to_u32(), if a.enabled { 1i32 } else { 0i32 },
+                        )
+                    }
+                    break
+                }
+                j += 1u64
+            }
+            // TODO(hw): apply resolution/refresh mode-setting, position,
+            // transform and scale through DRM atomic CRTC commits. The
+            // current host only exposes whole-output enable/disable and
+            // automatic relayout; Blood still plans them for when that path
+            // exists.
+        }
+        let _ = WlHost.drm_repaint(handle)
+        drm_backend_outputs(handle)
     }
 
     fn read_props(win: u32) -> WindowProps {

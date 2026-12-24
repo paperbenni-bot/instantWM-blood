@@ -1851,6 +1851,30 @@ pub fn monitor_config_fingerprint(patches: Map<str, MonitorCfgPatch>) -> str {
     out
 }
 
+/// Re-apply only the logical UI metrics from the active config to one
+/// monitor (Rust `MonitorUiMetrics`); existing monitors keep their current
+/// bar visibility overrides.
+pub fn monitor_apply_ui_metrics(mut mon: Monitor, cfg: EffectiveConfig) -> Monitor {
+    let height = bar_height_for_fonts(cfg.fonts.clone(), cfg.bar.height)
+    let padding = config_font_line_height(cfg.fonts.clone())
+    let startmenu = if cfg.bar.startmenu_size > 0 { cfg.bar.startmenu_size } else { 1 }
+    let out = mon.clone()
+    out.bar_height = if height > 0 { height } else { 1 }
+    out.horizontal_padding = if padding > 0 { padding } else { 1 }
+    out.startmenu_size = startmenu
+    out
+}
+
+/// Seed a newly created monitor with the configured UI metrics and bar
+/// visibility policy (Rust `MonitorUiMetrics` + `TagBarPolicy.apply_to`).
+/// Hotplug monitors must not keep `Monitor.new` placeholder metrics.
+pub fn monitor_apply_ui_config(mut mon: Monitor, cfg: EffectiveConfig) -> Monitor {
+    let out = monitor_apply_ui_metrics(mut mon, cfg.clone())
+    out.bar_default_show = cfg.bar.show
+    out.show_bottom_bar = cfg.bar.show_bottom
+    out
+}
+
 /// Monitor hotplug reconciliation: apply the `[monitors]` policy to the
 /// outputs first (backend-side where supported), then diff the resulting
 /// outputs against the model by name.
@@ -1862,8 +1886,14 @@ pub fn reconcile_outputs(mut rt: Runtime) -> Vec<Effect> needs { Backend } {
 
 /// Model half of monitor reconciliation: keep stable ids for surviving
 /// outputs (updating their rects from the backend), rehome removed monitors'
-/// clients to the selected survivor.
+/// clients to the selected survivor, create hotplug monitors with configured
+/// UI metrics, destroy removed monitor bars and reconfigure bars whose
+/// monitor rect changed.
 pub fn reconcile_monitors(mut rt: Runtime, outs: Vec<BackendOutput>) -> Vec<Effect> {
+    // Rust sync_monitors_from_outputs keeps the current model when the
+    // backend reports no active output (e.g. one disabled head).
+    if outs.is_empty() { return [] }
+    resync_monitor_ui_metrics(mut rt.state)
     let existing_names: Vec<str> = []
     for mon in rt.state.model.monitors.view_of() { existing_names.push(mon.name.clone()) }
     let seen: Vec<str> = []
@@ -1873,12 +1903,15 @@ pub fn reconcile_monitors(mut rt: Runtime, outs: Vec<BackendOutput>) -> Vec<Effe
     // remove monitors whose output vanished
     let kept: Vec<Monitor> = []
     let removed_clients: Vec<Client> = []
+    let removed_bars: Vec<u32> = []
+    let removed_bars_configure: Vec<(u32, Rect)> = []
     let removed_selected = false
-    let mi: u64 = 0
     for mon in rt.state.model.monitors.clone().view_of() {
-        let _ = mi
         if seen.contains(mon.name.clone()) {
             let mon2 = mon.clone()
+            let old_rect = mon.rect
+            let old_bar_rect = mon.bar_rect
+            let old_bottom_rect = mon.bottom_bar_rect
             // update rect from output
             for o in outs.view_of() {
                 if o.name == mon.name {
@@ -1887,15 +1920,33 @@ pub fn reconcile_monitors(mut rt: Runtime, outs: Vec<BackendOutput>) -> Vec<Effe
                     mon2.scale = o.scale
                 }
             }
+            mon2 = monitor_apply_ui_metrics(mut mon2, rt.state.config.clone())
+            let top = bar_top_rect(mon2)
+            let bottom = bar_bottom_rect(mon2)
+            if mon2.rect != old_rect || top != old_bar_rect {
+                if mon2.bar_win != 0u32 && top != mon2.bar_rect {
+                    removed_bars_configure.push((mon2.bar_win, top))
+                }
+                mon2.bar_rect = top
+            }
+            if mon2.rect != old_rect || bottom != old_bottom_rect {
+                if mon2.bottom_bar_win != 0u32 && bottom != mon2.bottom_bar_rect {
+                    removed_bars_configure.push((mon2.bottom_bar_win, bottom))
+                }
+                mon2.bottom_bar_rect = bottom
+            }
             kept.push(mon2)
         } else {
             if mon.selected.is_some() { removed_selected = true }
+            if mon.bar_win != 0u32 { removed_bars.push(mon.bar_win) }
+            if mon.bottom_bar_win != 0u32 { removed_bars.push(mon.bottom_bar_win) }
+            if mon.bottom_indicator_win != 0u32 { removed_bars.push(mon.bottom_indicator_win) }
             for c in mon.clients.view_of() { removed_clients.push(c.clone()) }
         }
-        mi += 1
     }
     rt.state.model.monitors = move kept
-    // add newly-connected monitors
+    // add newly-connected monitors with configured metrics, scale and bar
+    // visibility policy
     let next_id = rt.state.model.next_mon_id
     let pos: i32 = 0
     for o in outs.view_of() {
@@ -1903,7 +1954,10 @@ pub fn reconcile_monitors(mut rt: Runtime, outs: Vec<BackendOutput>) -> Vec<Effe
         for mon in rt.state.model.monitors.view_of() { if mon.name == o.name { found = true } }
         if !found {
             let tags = tag_template(rt.state.config.tags.clone())
-            rt.state.model.monitors.push(Monitor.new(next_id, pos, o.name.clone(), o.rect, tags))
+            let mon = Monitor.new(next_id, pos, o.name.clone(), o.rect, tags)
+            mon.scale = o.scale
+            let mon = monitor_apply_ui_config(mut mon, rt.state.config.clone())
+            rt.state.model.monitors.push(mon)
             next_id += 1
         }
         pos += 1
@@ -1922,6 +1976,14 @@ pub fn reconcile_monitors(mut rt: Runtime, outs: Vec<BackendOutput>) -> Vec<Effe
         let _ = rt.state.model.add_client(target, c.clone())
     }
     let fx: Vec<Effect> = []
+    for pair in removed_bars_configure.view_of() {
+        fx.push(.Configure { win: pair.0, rect: pair.1 })
+    }
+    for bar in removed_bars.view_of() {
+        // KillWin on a WM-owned bar destroys the host window without closing
+        // the WM connection (X11) / reclaims the overlay slot (Wayland).
+        fx.push(.KillWin(bar))
+    }
     if selected_changed || removed_selected {
         // Output topology changes can invalidate the selected client or move
         // it between monitors; refresh through resolution, never clear.
@@ -2159,6 +2221,8 @@ pub fn run(mut rt: Runtime) needs {
             // re-emitted by the reload command itself.
             let exec = apply_reload_side_effects(mut rt, false)
             apply_effects(exec)
+            rt.dirty_layout = true
+            rt.dirty_bar = true
         }
         if rt.ipc_server.pending_status_restart {
             rt.ipc_server.pending_status_restart = false

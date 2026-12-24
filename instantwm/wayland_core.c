@@ -240,8 +240,28 @@ void output_send_mode(WmwlHost *h) {
     wl_list_for_each(o, &h->output_resources, link) {
         wl_output_send_mode(o->resource,
                             WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
-                            h->width, h->height, 60000);
+                            h->width, h->height, (int32_t)h->output_refresh);
         if (wl_resource_get_version(o->resource) >= 2) wl_output_send_done(o->resource);
+    }
+}
+
+void output_send_state(WmwlHost *h) {
+    WmwlOutputRes *o;
+    int32_t scale = h->scale > 0 ? h->scale : 1;
+    wl_list_for_each(o, &h->output_resources, link) {
+        int32_t version = wl_resource_get_version(o->resource);
+        wl_output_send_geometry(o->resource, h->output_x, h->output_y, 300, 200,
+                                WL_OUTPUT_SUBPIXEL_UNKNOWN, "instantWM", "nested",
+                                h->output_transform);
+        wl_output_send_mode(o->resource,
+                            WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+                            h->width, h->height, (int32_t)h->output_refresh);
+        if (version >= 2) wl_output_send_scale(o->resource, scale);
+        if (version >= 4) {
+            wl_output_send_name(o->resource, "WL-1");
+            wl_output_send_description(o->resource, "instantWM nested output");
+        }
+        if (version >= 2) wl_output_send_done(o->resource);
     }
 }
 
@@ -282,10 +302,11 @@ static void output_bind(struct wl_client *client, void *data, uint32_t version, 
     o->resource = res;
     wl_list_insert(&h->output_resources, &o->link);
     wl_resource_set_implementation(res, &output_impl, o, output_resource_destroy);
-    wl_output_send_geometry(res, 0, 0, 300, 200, WL_OUTPUT_SUBPIXEL_UNKNOWN,
-                           "instantWM", "nested", WL_OUTPUT_TRANSFORM_NORMAL);
+    wl_output_send_geometry(res, h->output_x, h->output_y, 300, 200,
+                           WL_OUTPUT_SUBPIXEL_UNKNOWN,
+                           "instantWM", "nested", h->output_transform);
     wl_output_send_mode(res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
-                        h->width, h->height, 60000);
+                        h->width, h->height, (int32_t)h->output_refresh);
     if (version >= 2) wl_output_send_scale(res, h->scale > 0 ? h->scale : 1);
     if (version >= 4) {
         wl_output_send_name(res, "WL-1");
@@ -446,6 +467,10 @@ static void host_reset(WmwlHost *h) {
     wl_list_init(&h->foreign_handles);
     wl_list_init(&h->output_heads);
     h->output_enabled = 1;
+    h->output_x = 0;
+    h->output_y = 0;
+    h->output_transform = 0;
+    h->output_refresh = 60000;
     h->scale = 1;
     h->scroll_factor = 1.0;
     h->idle_last_activity = now_ms();
@@ -685,14 +710,16 @@ uint32_t wmwl_outputs(uint64_t handle, WmwlOutput *out, size_t out_len) {
     if (h == NULL || out == NULL || out_len == 0) return 0;
     memset(&out[0], 0, sizeof out[0]);
     snprintf((char *)out[0].name, sizeof out[0].name, "%s", "WL-1");
-    out[0].x = 0;
-    out[0].y = 0;
+    out[0].x = h->output_x;
+    out[0].y = h->output_y;
     out[0].w = h->width;
     out[0].h = h->height;
     out[0].connected = 1;
-    out[0].active = 1;
+    out[0].active = h->output_enabled ? 1 : 0;
     out[0].primary = 1;
-    out[0].refresh_milli = 60000;
+    out[0].refresh_milli = h->output_refresh > 0 ? h->output_refresh : 60000u;
+    out[0].transform = h->output_transform;
+    out[0].scale_milli = (uint32_t)(h->scale > 0 ? h->scale : 1) * 1000u;
     return 1;
 }
 

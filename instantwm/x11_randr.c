@@ -5,7 +5,11 @@
  * shared with the other modules is x11_host.h.
  */
 
+#define _POSIX_C_SOURCE 200809L
 #include "x11_host.h"
+
+#include <dbus/dbus.h>
+#include <time.h>
 
 /* ------------------------------------------------------------------------- */
 /* RandR outputs                                                              */
@@ -116,6 +120,7 @@ uint32_t wm_outputs(uint64_t handle, WmOutput *out, size_t out_len) {
             o->w = (int32_t)crtc_replies[i]->width;
             o->h = (int32_t)crtc_replies[i]->height;
             o->active = o->connected ? 1 : 0;
+            o->rotation = crtc_replies[i]->rotation;
             for (int mi = 0; mi < mode_count; mi++) {
                 if (modes[mi].id == crtc_replies[i]->mode) {
                     o->refresh_milli = mode_refresh_milli(&modes[mi]);
@@ -164,6 +169,8 @@ uint32_t wm_randr_outputs(uint64_t handle, WmRandrOutput *out, size_t out_len) {
         xcb_randr_get_screen_resources_current_outputs(res);
     xcb_randr_crtc_t *crtcs = xcb_randr_get_screen_resources_current_crtcs(res);
     int crtc_count = res->num_crtcs;
+    xcb_randr_mode_info_t *modes = xcb_randr_get_screen_resources_current_modes(res);
+    int mode_count = res->num_modes;
 
     xcb_randr_get_output_info_cookie_t *info_cookies =
         calloc(total, sizeof *info_cookies);
@@ -232,6 +239,13 @@ uint32_t wm_randr_outputs(uint64_t handle, WmRandrOutput *out, size_t out_len) {
             o->h = crtc_replies[i]->height;
             o->mode = crtc_replies[i]->mode;
             o->rotation = crtc_replies[i]->rotation;
+            o->rotations = crtc_replies[i]->rotations;
+            for (int mi = 0; mi < mode_count; mi++) {
+                if (modes[mi].id == crtc_replies[i]->mode) {
+                    o->refresh_milli = mode_refresh_milli(&modes[mi]);
+                    break;
+                }
+            }
             o->active = o->connected ? 1 : 0;
         } else if (infos[i]->crtc == XCB_NONE) {
             /* Head without a CRTC: offer a free one so it can be enabled. */
@@ -368,4 +382,83 @@ int32_t wm_randr_apply(uint64_t handle, const WmRandrCrtc *reqs, size_t len) {
         if (err != NULL) free(err);
     }
     return applied;
+}
+
+/* Write the RandR output property `_VARIABLE_REFRESH` (VRR on/off). The
+ * property is driver-defined; success only means the server accepted the
+ * change, not that the GPU enables adaptive sync. */
+int32_t wm_randr_set_vrr(uint64_t handle, uint32_t output, int32_t enabled) {
+    (void)handle;
+    if (!host_ready() || output == XCB_NONE) return 0;
+    xcb_atom_t atom = (xcb_atom_t)atom_intern_cached("_VARIABLE_REFRESH");
+    if (atom == XCB_ATOM_NONE) return 0;
+    uint32_t value = enabled != 0 ? 1u : 0u;
+    xcb_generic_error_t *err = NULL;
+    xcb_void_cookie_t cookie = xcb_randr_change_output_property_checked(
+        g_host.conn, (xcb_randr_output_t)output, atom, XCB_ATOM_INTEGER, 32,
+        0, 1, &value);
+    err = xcb_request_check(g_host.conn, cookie);
+    if (err != NULL) {
+        free(err);
+        return 0;
+    }
+    return 1;
+}
+
+static uint64_t lid_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+/* UPower `LidIsClosed` on the system bus, cached for half a second so the
+ * poll loop can cheaply notice a lid transition without spawning a thread.
+ * Returns -1 when no system bus/UPower property is reachable. */
+int32_t wm_lid_state(void) {
+    static int cached = -1;
+    static uint64_t checked_ms = 0;
+    uint64_t now = lid_monotonic_ms();
+    if (checked_ms != 0 && now >= checked_ms && now - checked_ms < 500u) {
+        return cached;
+    }
+    checked_ms = now;
+    int state = -1;
+    DBusError err;
+    dbus_error_init(&err);
+    DBusConnection *conn = dbus_bus_get_private(DBUS_BUS_SYSTEM, &err);
+    if (conn != NULL) {
+        dbus_connection_set_exit_on_disconnect(conn, FALSE);
+        DBusMessage *msg = dbus_message_new_method_call(
+            "org.freedesktop.UPower", "/org/freedesktop/UPower",
+            "org.freedesktop.DBus.Properties", "Get");
+        if (msg != NULL) {
+            const char *iface = "org.freedesktop.UPower";
+            const char *prop = "LidIsClosed";
+            if (dbus_message_append_args(msg, DBUS_TYPE_STRING, &iface,
+                                         DBUS_TYPE_STRING, &prop, DBUS_TYPE_INVALID)) {
+                DBusMessage *reply = dbus_connection_send_with_reply_and_block(
+                    conn, msg, 100, &err);
+                if (reply != NULL) {
+                    DBusMessageIter it;
+                    if (dbus_message_iter_init(reply, &it)
+                        && dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_VARIANT) {
+                        DBusMessageIter vit;
+                        dbus_message_iter_recurse(&it, &vit);
+                        if (dbus_message_iter_get_arg_type(&vit) == DBUS_TYPE_BOOLEAN) {
+                            dbus_bool_t closed = FALSE;
+                            dbus_message_iter_get_basic(&vit, &closed);
+                            state = closed ? 1 : 0;
+                        }
+                    }
+                    dbus_message_unref(reply);
+                }
+            }
+            dbus_message_unref(msg);
+        }
+        dbus_connection_close(conn);
+        dbus_connection_unref(conn);
+    }
+    dbus_error_free(&err);
+    cached = state;
+    return state;
 }

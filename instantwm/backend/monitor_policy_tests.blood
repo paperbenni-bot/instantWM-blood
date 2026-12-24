@@ -46,6 +46,7 @@ fn find(list: Vec<OutputAssignment>, name: str) -> OutputAssignment {
     OutputAssignment {
         name: "?", rect: Rect { x: 0, y: 0, w: 0, h: 0 }, enabled: false,
         mirror_of: Option<str>.None, scale: 0.0, transform: "",
+        refresh_hz: Option<f64>.None, vrr: Option<bool>.None,
     }
 }
 
@@ -366,4 +367,112 @@ test "monitor policy disabled output is not compacted around" {
     // B is skipped by compaction, so C follows A directly.
     assert find(list.clone(), "A").rect.x == 0
     assert find(list, "C").rect.x == 100
+}
+
+test "monitor policy carries refresh, vrr and scale into the assignment" {
+    let p = MonitorCfgPatch.new()
+    p.refresh_rate = .Some(144.0)
+    p.scale = .Some(2.0)
+    p.vrr = .Some(true)
+    let modes = modes_of([("DP-1", [(1920u32, 1080u32, 60000u32), (1920u32, 1080u32, 144000u32)])])
+    let list = plan_outputs(
+        outs1(out("DP-1", 0, 0, 1920, 1080)), patches_of([("DP-1", p)]), modes,
+    )
+    let a = find(list, "DP-1")
+    assert a.rect.w == 1920 && a.rect.h == 1080
+    assert a.refresh_hz == Option<f64>.Some(144.0)
+    assert a.vrr == Option<bool>.Some(true)
+    assert a.scale == 2.0
+}
+
+test "monitor policy rotates the planned framebuffer rect for 90 degree transforms" {
+    let p = MonitorCfgPatch.new()
+    p.resolution = .Some(Size { w: 1920, h: 1080 })
+    p.transform = .Some("90")
+    p.position = MonitorPosition.parse("40,20")
+    let modes = modes_of([("DP-1", [(1920u32, 1080u32, 60000u32)])])
+    let list = plan_outputs(
+        outs1(out("DP-1", 40, 20, 1920, 1080)), patches_of([("DP-1", p)]), modes,
+    )
+    let a = find(list, "DP-1")
+    assert a.transform == "90"
+    assert a.rect.x == 40 && a.rect.y == 20
+    assert a.rect.w == 1080 && a.rect.h == 1920
+}
+
+test "monitor policy rotated mirror fit follows the source rotation" {
+    // Portrait source region (1080x1920) at 90 degrees: a 1920x1080 mode
+    // rotated 90 matches exactly and takes the source rect.
+    let source = Rect { x: 10, y: 20, w: 1080, h: 1920 }
+    let exact = plan_mirror_fit_oriented(
+        source, [(1920u32, 1080u32, 60000u32)], "90",
+    )
+    assert exact.enabled && exact.mode == Option<(u32, u32, u32)>.Some((1920u32, 1080u32, 60000u32))
+    assert exact.rect == source
+    assert exact.rotation == "90"
+    // A smaller landscape mode is rotated and centered as a 720x1280 crop.
+    let crop = plan_mirror_fit_oriented(
+        source, [(1280u32, 720u32, 60000u32)], "90",
+    )
+    assert crop.enabled && crop.rotation == "90"
+    assert crop.rect.w == 720 && crop.rect.h == 1280
+    assert crop.rect.x == 10 + (1080 - 720) / 2
+    assert crop.rect.y == 20 + (1920 - 1280) / 2
+}
+
+// ---------------------------------------------------------------------------
+// Lid suppression policy
+// ---------------------------------------------------------------------------
+
+test "lid connector classification matches xorg naming" {
+    assert is_internal_connector("eDP")
+    assert is_internal_connector("eDP-1")
+    assert is_internal_connector("eDP1")
+    assert is_internal_connector("LVDS-1-1")
+    assert is_internal_connector("DSI-1")
+    assert !is_internal_connector("DP-1")
+    assert !is_internal_connector("HDMI-1")
+    assert !is_internal_connector("eDPfake")
+    assert !is_internal_connector("LVDSfake")
+}
+
+test "lid closed suppresses only enabled internal panels not explicitly disabled" {
+    let heads: Vec<LidOutputView> = [
+        LidOutputView { name: "eDP-1", internal: true, active: true },
+        LidOutputView { name: "DP-1", internal: false, active: true },
+        LidOutputView { name: "eDP-2", internal: true, active: false },
+    ]
+    // Open lid: nothing suppressed.
+    assert lid_suppressed_outputs(false, heads.clone(), [], []).is_empty()
+    // Closed: active internal panel suppressed; external untouched;
+    // inactive internal head is not being scanned out.
+    let a = lid_suppressed_outputs(true, heads.clone(), [], [])
+    assert a.len() == 1u64 && a[0] == "eDP-1"
+    // Saved state keeps the panel suppressed even when its CRTC is off
+    // after undocking/replugging cycles, until the lid opens.
+    let b = lid_suppressed_outputs(true, heads.clone(), [], ["eDP-2".clone()])
+    assert b.len() == 2u64 && b.contains("eDP-1".clone()) && b.contains("eDP-2".clone())
+    // Explicit disable wins and is never overridden/restored by the lid.
+    let c = lid_suppressed_outputs(true, heads.clone(), ["eDP-1".clone()], [])
+    assert c.is_empty()
+    // Only active suppressed panels need scanout restore records.
+    let r = lid_restore_names(true, heads, a)
+    assert r.len() == 1u64 && r[0] == "eDP-1"
+}
+
+test "lid policy plan disables the panel and keeps the external layout" {
+    let outputs: Vec<BackendOutput> = [out("eDP-1", 0, 0, 1920, 1080), out("DP-1", 1920, 0, 1920, 1080)]
+    let anchors = MonitorCfgPatch.new()
+    anchors.position = MonitorPosition.parse("0,0")
+    let anchor_dp = MonitorCfgPatch.new()
+    anchor_dp.position = MonitorPosition.parse("1920,0")
+    let patches = patches_of([("eDP-1", anchors), ("DP-1", anchor_dp)])
+    let list = plan_outputs_with_lid(outputs.clone(), patches.clone(), no_modes(), true, [])
+    assert !find(list.clone(), "eDP-1").enabled
+    assert find(list.clone(), "DP-1").enabled
+    assert find(list, "DP-1").rect.x == 1920
+    // Open lid restores the configured panel.
+    let open = plan_outputs_with_lid(outputs, patches, no_modes(), false, [])
+    assert find(open.clone(), "eDP-1").enabled
+    assert find(open, "DP-1").enabled
 }

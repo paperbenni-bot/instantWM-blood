@@ -1321,6 +1321,114 @@ test "reconcile updates monitor rects from backend outputs" {
     }
 }
 
+test "reconcile creates hotplug monitors with configured metrics" {
+    provide { std.sys.Host, DbusHost } {
+        let s = runtime_fixture_state()
+        s.config.fonts.text_size = 20.0
+        s.config.bar.startmenu_size = 42i32
+        s.config.bar.show = false
+        s.config.bar.show_bottom = true
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let a = BackendOutput.new("DP-1", Rect { x: 0i32, y: 0i32, w: 1600i32, h: 900i32 })
+        a.scale = 1.5
+        let b = BackendOutput.new("HDMI-1", Rect { x: 1600i32, y: 0i32, w: 1280i32, h: 720i32 })
+        b.scale = 2.0
+        let _ = reconcile_monitors(mut rt, [a, b])
+        assert rt.state.model.monitors.len() == 2u64
+        let mon = rt.state.model.monitors.get_cloned(1u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        assert mon.name == "HDMI-1"
+        assert mon.num == 1i32
+        // Metrics come from the active config, not Monitor.new's 33/21/30.
+        assert mon.bar_height == bar_height_for_fonts(rt.state.config.fonts.clone(), rt.state.config.bar.height)
+        assert mon.horizontal_padding == config_font_line_height(rt.state.config.fonts.clone())
+        assert mon.startmenu_size == 42i32
+        assert mon.bar_height != 33i32 || mon.horizontal_padding != 21i32
+        assert mon.scale == 2.0
+        assert !mon.bar_default_show
+        assert mon.show_bottom_bar
+        // Existing monitor metrics are resynced too.
+        let first = rt.state.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        assert first.bar_height == mon.bar_height
+        assert first.horizontal_padding == mon.horizontal_padding
+        assert first.startmenu_size == 42i32
+        Runtime.close(move rt)
+    }
+}
+
+test "reconcile reconfigures surviving bars and destroys removed monitor bars" {
+    provide { std.sys.Host, DbusHost } {
+        let s = runtime_fixture_state()
+        s.config.bar.height = 26i32
+        s.config.bar.show_bottom = true
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let mon = rt.state.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        let mon2 = monitor_apply_ui_config(mut mon, rt.state.config.clone())
+        mon2.bar_win = 501u32
+        mon2.bar_rect = bar_top_rect(mon2)
+        mon2.bottom_bar_win = 502u32
+        mon2.bottom_bar_rect = bar_bottom_rect(mon2)
+        assert mon2.show_bottom_bar
+        rt.state.model.monitors = monitors_replace_at(
+            std.mem.take(mut rt.state.model.monitors), 0u64, mon2,
+        )
+        let widened = BackendOutput.new("DP-1", Rect { x: 0i32, y: 0i32, w: 1600i32, h: 900i32 })
+        let fx = reconcile_monitors(mut rt, [widened])
+        let saw_top = false
+        let saw_bottom = false
+        for e in fx.view_of() {
+            match e.clone() {
+                .Configure { win, rect } => {
+                    if win == 501u32 {
+                        assert rect.w == 1600i32 && rect.h == 26i32
+                        saw_top = true
+                    }
+                    if win == 502u32 {
+                        assert rect.w == 1600i32 && rect.y == 900i32 - 16i32
+                        saw_bottom = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert saw_top && saw_bottom
+
+        // Removing DP-1 destroys its bar windows and creates the new monitor
+        // with configured metrics.
+        let removed = reconcile_monitors(mut rt, [
+            BackendOutput.new("HDMI-1", Rect { x: 0i32, y: 0i32, w: 1280i32, h: 720i32 }),
+        ])
+        let killed_top = false
+        let killed_bottom = false
+        for e in removed.view_of() {
+            match e.clone() {
+                .KillWin(win) => {
+                    if win == 501u32 { killed_top = true }
+                    if win == 502u32 { killed_bottom = true }
+                }
+                _ => {}
+            }
+        }
+        assert killed_top && killed_bottom
+        assert rt.state.model.monitors.len() == 1u64
+        let next = rt.state.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, [])
+        assert next.name == "HDMI-1"
+        assert next.bar_height == bar_height_for_fonts(rt.state.config.fonts.clone(), rt.state.config.bar.height)
+        Runtime.close(move rt)
+    }
+}
+
+test "reconcile keeps monitors when the backend reports no active output" {
+    provide { std.sys.Host, DbusHost } {
+        let s = runtime_fixture_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let fx = reconcile_monitors(mut rt, [])
+        assert fx.is_empty()
+        assert rt.state.model.monitors.len() == 1u64
+        assert rt.state.model.monitors[0].name == "DP-1"
+        Runtime.close(move rt)
+    }
+}
+
 test "reload reseeds bar policy, clears overrides and re-runs exec" {
     provide { FakeBackendLive, std.sys.Host, DbusHost } {
         let s = runtime_fixture_state()

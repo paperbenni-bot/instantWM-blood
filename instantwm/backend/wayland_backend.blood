@@ -325,6 +325,138 @@ pub fn wl_create_bar(handle: u64, rect: Rect, bars: std.cell.Cell<WlBarList>) ->
     win
 }
 
+/// Live nested outputs for monitor reconciliation: active outputs only, with
+/// the host's reported scale/transform/refresh and layer-shell work area.
+pub fn wayland_backend_outputs(handle: u64) -> Vec<BackendOutput> needs { WlHost } {
+    let raw: [WmwlOutput; 16] = [WmwlOutput.zero(); 16]
+    let total = WlHost.outputs(handle, mut raw)
+    let infos: [WmwlLayerInfo; 16] = [WmwlLayerInfo.zero(); 16]
+    let in_count = WlHost.layer_infos(handle, mut infos)
+    let reserves: [WmwlReserve; 16] = [WmwlReserve.zero(); 16]
+    let rn = layer_reserves(infos, in_count.to_u64(), mut reserves)
+    let scale_i = WlHost.output_scale(handle)
+    let fallback_scale = if scale_i > 0i32 { scale_i.to_f64() } else { 1.0 }
+    let out: Vec<BackendOutput> = []
+    let n = if total.to_u64() > 16u64 { 16u64 } else { total.to_u64() }
+    let i: u64 = 0
+    while i < n {
+        let o = raw[i].to_output()
+        if o.connected && !o.active {
+            i += 1
+            continue
+        }
+        if o.rect.w > 0i32 && o.rect.h > 0i32 {
+            // BackendOutput rect is the rotation-adjusted framebuffer region
+            // (mode size rotated by the reported transform).
+            let rect = if transform_swaps_dims(o.transform.clone()) {
+                Rect { x: o.rect.x, y: o.rect.y, w: o.rect.h, h: o.rect.w }
+            } else {
+                o.rect
+            }
+            let bo = BackendOutput.new(o.name.clone(), layer_work_area(rect, reserves, rn))
+            bo.scale = if o.scale > 0.0 { o.scale } else { fallback_scale }
+            bo.transform = o.transform.clone()
+            bo.refresh_milli = o.refresh
+            out.push(bo)
+        }
+        i += 1
+    }
+    if total.to_u64() > 0u64 { return out }
+    let scr: WmwlScreen = WmwlScreen { width: 0i32, height: 0i32 }
+    let _ = WlHost.screen(handle, mut scr)
+    let bo = BackendOutput.new("WL-1", Rect { x: 0i32, y: 0i32, w: scr.width, h: scr.height })
+    bo.scale = fallback_scale
+    out.push(bo)
+    out
+}
+
+/// Resolve one output's planned assignment by name (None if absent).
+fn wayland_assignment_for(
+    assignments: Vec<OutputAssignment>, name: str,
+) -> Option<OutputAssignment> {
+    for a in assignments.view_of() {
+        if a.name == name { return .Some(a.clone()) }
+    }
+    Option<OutputAssignment>.None
+}
+
+/// Apply the `[monitors]` policy to the single nested output through the host
+/// output-management state: resolution/refresh (custom mode), scale,
+/// transform, position and enable. Returns the resulting active outputs.
+pub fn wayland_apply_monitor_config(
+    handle: u64, patches: Map<str, MonitorCfgPatch>,
+) -> Vec<BackendOutput> needs { WlHost } {
+    let raw: [WmwlOutput; 16] = [WmwlOutput.zero(); 16]
+    let total = WlHost.outputs(handle, mut raw)
+    let n = if total.to_u64() > 16u64 { 16u64 } else { total.to_u64() }
+    if n == 0u64 { return wayland_backend_outputs(handle) }
+    let outs: Vec<BackendOutput> = []
+    let modes: Map<str, Vec<(u32, u32, u32)>> = Map.new()
+    let i: u64 = 0
+    while i < n {
+        let o = raw[i].to_output()
+        let w = if o.rect.w > 0i32 { o.rect.w } else { 1i32 }
+        let h = if o.rect.h > 0i32 { o.rect.h } else { 1i32 }
+        let bo = BackendOutput.new(o.name.clone(), Rect { x: o.rect.x, y: o.rect.y, w, h })
+        bo.scale = o.scale
+        bo.transform = o.transform.clone()
+        bo.refresh_milli = o.refresh
+        outs.push(bo)
+        let refresh = if o.refresh > 0u32 { o.refresh } else { 60000u32 }
+        modes.insert(o.name.clone(), [(w.to_u32(), h.to_u32(), refresh)])
+        i += 1u64
+    }
+    let assignments = plan_outputs(outs, patches.clone(), modes)
+    i = 0
+    while i < n {
+        let o = raw[i].to_output()
+        let patch = match effective_monitor_patch(patches.clone(), o.name.clone()) {
+            .Some(p) => p,
+            .None => MonitorCfgPatch.new(),
+        }
+        let assignment = match wayland_assignment_for(assignments.clone(), o.name.clone()) {
+            .Some(a) => a,
+            .None => OutputAssignment {
+                name: o.name.clone(),
+                rect: Rect { x: o.rect.x, y: o.rect.y, w: o.rect.w, h: o.rect.h },
+                enabled: match patch.enable { .Some(v) => v, .None => o.active },
+                mirror_of: Option<str>.None,
+                scale: o.scale,
+                transform: o.transform.clone(),
+                refresh_hz: patch.refresh_rate,
+                vrr: patch.vrr,
+            },
+        };
+        let cur_w = if o.rect.w > 0i32 { o.rect.w } else { 1280i32 }
+        let cur_h = if o.rect.h > 0i32 { o.rect.h } else { 720i32 }
+        let want_w = match patch.resolution {
+            .Some(r) => r.w,
+            .None => cur_w,
+        }
+        let want_h = match patch.resolution {
+            .Some(r) => r.h,
+            .None => cur_h,
+        };
+        let cur_refresh = if o.refresh > 0u32 { o.refresh.to_i32() } else { 60000i32 }
+        let want_refresh = match patch.refresh_rate {
+            .Some(hz) => (hz * 1000.0 + 0.5).to_i32(),
+            .None => cur_refresh,
+        };
+        let scale = if assignment.scale < 1.0 { 1.0 } else { assignment.scale };
+        let scale_i = (scale + 0.5).to_i32();
+        let transform = wl_transform_from_name(assignment.transform.clone())
+        let _ = WlHost.apply_output_config(
+            handle,
+            if assignment.enabled { 1i32 } else { 0i32 },
+            want_w, want_h, want_refresh,
+            assignment.rect.x, assignment.rect.y,
+            transform, scale_i,
+        )
+        i += 1u64
+    }
+    wayland_backend_outputs(handle)
+}
+
 pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     // Install the C-callable host hooks (C calls back into Blood for them).
     let hooks: u64 = host_hooks_install()
@@ -353,6 +485,13 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     fn flush() { let _ = WlHost.flush(handle) }
 
     fn apply(one: Effect) {
+        match one.clone() {
+            .KillWin(win) => {
+                std.cell.Cell.set(bars,
+                    WlBarList.remove(std.cell.Cell.get(bars), win))
+            }
+            _ => {}
+        }
         wl_apply_effect_tracked(handle, one, colors, borders, focused)
     }
 
@@ -368,37 +507,12 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
         Rect { x: 0i32, y: 0i32, w: scr.width, h: scr.height }
     }
 
-    fn outputs() -> Vec<BackendOutput> {
-        let raw: [WmOutput; 16] = [WmOutput.zero(); 16]
-        let total = WlHost.outputs(handle, mut raw)
-        // Layer-shell exclusive zones shrink the usable area the WM sees.
-        // The host reports raw layer fields; the edge/amount policy is here.
-        let infos: [WmwlLayerInfo; 16] = [WmwlLayerInfo.zero(); 16]
-        let in_count = WlHost.layer_infos(handle, mut infos)
-        let reserves: [WmwlReserve; 16] = [WmwlReserve.zero(); 16]
-        let rn = layer_reserves(infos, in_count.to_u64(), mut reserves)
-        let scale_i = WlHost.output_scale(handle)
-        let scale = if scale_i > 0i32 { scale_i.to_f64() } else { 1.0 }
-        let out: Vec<BackendOutput> = []
-        let n = if total.to_u64() > 16u64 { 16u64 } else { total.to_u64() }
-        let i: u64 = 0
-        while i < n {
-            let o = raw[i].to_output()
-            if o.rect.w > 0i32 && o.rect.h > 0i32 {
-                let bo = BackendOutput.new(o.name.clone(), layer_work_area(o.rect, reserves, rn))
-                bo.scale = scale
-                out.push(bo)
-            }
-            i += 1
-        }
-        if out.is_empty() {
-            let scr: WmwlScreen = WmwlScreen { width: 0i32, height: 0i32 }
-            let _ = WlHost.screen(handle, mut scr)
-            let bo = BackendOutput.new("WL-1", Rect { x: 0i32, y: 0i32, w: scr.width, h: scr.height })
-            bo.scale = scale
-            out.push(bo)
-        }
-        out
+    fn outputs() -> Vec<BackendOutput> { wayland_backend_outputs(handle) }
+
+    /// Monitor configuration policy for the nested host: project resolution,
+    /// refresh, scale, transform, position and enable onto the output state.
+    fn apply_monitor_config(patches: Map<str, MonitorCfgPatch>) -> Vec<BackendOutput> {
+        wayland_apply_monitor_config(handle, patches)
     }
 
     fn read_props(win: u32) -> WindowProps {

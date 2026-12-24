@@ -1138,13 +1138,16 @@ test "x11 backend maps planned assignments onto CRTC requests" {
     let assignments: Vec<OutputAssignment> = [
         OutputAssignment {
             name: "DP-1",
-            rect: Rect { x: 100i32, y: 50i32, w: 1024i32, h: 768i32 },
+            // 1024x768 mode at 90 degrees scans out as a 768x1024 region.
+            rect: Rect { x: 100i32, y: 50i32, w: 768i32, h: 1024i32 },
             enabled: true, mirror_of: Option<str>.None, scale: 1.0, transform: "90",
+            refresh_hz: Option<f64>.None, vrr: Option<bool>.None,
         },
         OutputAssignment {
             name: "HDMI-1",
             rect: Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 },
             enabled: false, mirror_of: Option<str>.None, scale: 1.0, transform: "normal",
+            refresh_hz: Option<f64>.None, vrr: Option<bool>.None,
         },
     ]
     let reqs = monitor_apply_requests(assignments, outs, modes)
@@ -1154,7 +1157,7 @@ test "x11 backend maps planned assignments onto CRTC requests" {
     assert reqs[0].output == 11u32
     assert reqs[0].mode == 101u32
     assert reqs[0].x == 100i32 && reqs[0].y == 50i32
-    assert reqs[0].w == 1024u32 && reqs[0].h == 768u32
+    assert reqs[0].w == 768u32 && reqs[0].h == 1024u32
     assert reqs[0].rotation == 2u32
     // Disabled head: mode 0 (SetCrtcConfig with no output).
     assert reqs[1].crtc == 5u32
@@ -1173,6 +1176,103 @@ test "x11 backend mode picking prefers the current mode and the fastest match" {
     assert pick_output_mode(modes.clone(), 800u32, 600u32, 9u32) == Option<u32>.Some(2u32)
     // No exact size: none, so the caller keeps the current mode.
     assert pick_output_mode(modes, 1280u32, 1024u32, 3u32).is_none()
+}
+
+test "x11 backend mode picking honors a requested refresh rate" {
+    let modes: Vec<WmModeInfo> = [
+        x11_test_mode(1u32, 1920u32, 1080u32, 60000u32),
+        x11_test_mode(2u32, 1920u32, 1080u32, 144000u32),
+    ]
+    // 144 Hz selects the high-refresh timing, not the current 60 Hz mode.
+    assert pick_output_mode_at(modes.clone(), 1920u32, 1080u32, Option<f64>.Some(144.0), 1u32) == Option<u32>.Some(2u32)
+    // 59.94 Hz within the 0.1 Hz tolerance matches 60 Hz.
+    assert pick_output_mode_at(modes.clone(), 1920u32, 1080u32, Option<f64>.Some(59.94), 2u32) == Option<u32>.Some(1u32)
+    // Unknown rate finds no match; the request planner keeps the current mode.
+    assert pick_output_mode_at(modes, 1920u32, 1080u32, Option<f64>.Some(165.0), 1u32).is_none()
+}
+
+test "x11 backend mirror planning clones, crops and disables the mirror head" {
+    let outs: Vec<WmRandrOutput> = [
+        WmRandrOutput {
+            name: x11_test_output_name("eDP-1"),
+            output: 11u32, crtc: 4u32, mode: 100u32,
+            x: 100i32, y: 40i32, w: 2560u32, h: 1440u32, rotation: 1u32,
+            connected: 1u8, active: 1u8,
+            ..WmRandrOutput.zero()
+        },
+        WmRandrOutput {
+            name: x11_test_output_name("DP-1"),
+            output: 12u32, crtc: 5u32, mode: 200u32,
+            x: 3000i32, y: 0i32, w: 1280u32, h: 720u32, rotation: 1u32,
+            connected: 1u8, active: 1u8,
+            ..WmRandrOutput.zero()
+        },
+    ]
+    let source = OutputAssignment {
+        name: "eDP-1", rect: Rect { x: 100i32, y: 40i32, w: 2560i32, h: 1440i32 },
+        enabled: true, mirror_of: Option<str>.None, scale: 1.0, transform: "normal",
+        refresh_hz: Option<f64>.None, vrr: Option<bool>.None,
+    }
+    // Exact source-sized mode clones the source rectangle.
+    let mirror = OutputAssignment {
+        name: "DP-1", rect: Rect { x: 100i32, y: 40i32, w: 2560i32, h: 1440i32 },
+        enabled: true, mirror_of: Option<str>.Some("eDP-1"), scale: 1.0, transform: "normal",
+        refresh_hz: Option<f64>.None, vrr: Option<bool>.None,
+    }
+    let exact: Map<str, Vec<WmModeInfo>> = Map.new()
+    exact.insert("DP-1", [x11_test_mode(201u32, 2560u32, 1440u32, 60000u32)])
+    let reqs = monitor_apply_requests([source.clone(), mirror.clone()], outs.clone(), exact)
+    assert reqs.len() == 2u64
+    assert reqs[1].mode == 201u32
+    assert reqs[1].x == 100i32 && reqs[1].y == 40i32
+    assert reqs[1].w == 2560u32 && reqs[1].h == 1440u32
+    // Nearest smaller same-aspect mode shows a centered 1:1 crop.
+    let crop: Map<str, Vec<WmModeInfo>> = Map.new()
+    crop.insert("DP-1", [x11_test_mode(202u32, 1920u32, 1080u32, 60000u32)])
+    let reqs_crop = monitor_apply_requests([source.clone(), mirror.clone()], outs.clone(), crop)
+    assert reqs_crop[1].mode == 202u32
+    assert reqs_crop[1].x == 100i32 + (2560i32 - 1920i32) / 2i32
+    assert reqs_crop[1].y == 40i32 + (1440i32 - 1080i32) / 2i32
+    assert reqs_crop[1].w == 1920u32 && reqs_crop[1].h == 1080u32
+    // No compatible mode switches the mirror head off.
+    let odd: Map<str, Vec<WmModeInfo>> = Map.new()
+    odd.insert("DP-1", [x11_test_mode(203u32, 1024u32, 768u32, 60000u32)])
+    let reqs_off = monitor_apply_requests([source, mirror], outs, odd)
+    assert reqs_off[1].mode == 0u32
+}
+
+test "x11 backend vrr request planning maps explicit vrr policies" {
+    let outs: Vec<WmRandrOutput> = [
+        WmRandrOutput {
+            name: x11_test_output_name("DP-1"),
+            output: 11u32, crtc: 4u32, mode: 100u32,
+            w: 1920u32, h: 1080u32, rotation: 1u32,
+            connected: 1u8, active: 1u8,
+            ..WmRandrOutput.zero()
+        },
+        WmRandrOutput {
+            name: x11_test_output_name("HDMI-1"),
+            output: 12u32, crtc: 5u32, mode: 200u32,
+            w: 1920u32, h: 1080u32, rotation: 1u32,
+            connected: 1u8, active: 1u8,
+            ..WmRandrOutput.zero()
+        },
+    ]
+    let a = OutputAssignment {
+        name: "DP-1", rect: Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 },
+        enabled: true, mirror_of: Option<str>.None, scale: 1.0, transform: "normal",
+        refresh_hz: Option<f64>.None, vrr: Option<bool>.Some(true),
+    }
+    let b = OutputAssignment {
+        name: "HDMI-1", rect: Rect { x: 1920i32, y: 0i32, w: 1920i32, h: 1080i32 },
+        enabled: false, mirror_of: Option<str>.None, scale: 1.0, transform: "normal",
+        refresh_hz: Option<f64>.None, vrr: Option<bool>.Some(true),
+    }
+    let vrr = monitor_vrr_requests([a, b], outs)
+    assert vrr.len() == 2u64
+    assert vrr[0].output == 11u32 && vrr[0].enabled
+    // Disabled heads always request adaptive sync off.
+    assert vrr[1].output == 12u32 && !vrr[1].enabled
 }
 
 test "x11 backend transform names map to RandR rotation bits" {
@@ -1204,10 +1304,12 @@ test "x11 backend drops duplicate CRTC claims" {
         OutputAssignment {
             name: "A", rect: Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 },
             enabled: true, mirror_of: Option<str>.None, scale: 1.0, transform: "normal",
+            refresh_hz: Option<f64>.None, vrr: Option<bool>.None,
         },
         OutputAssignment {
             name: "B", rect: Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 },
             enabled: true, mirror_of: Option<str>.None, scale: 1.0, transform: "normal",
+            refresh_hz: Option<f64>.None, vrr: Option<bool>.None,
         },
     ]
     let reqs = monitor_apply_requests(assignments, outs, Map.new())
@@ -1224,6 +1326,14 @@ test "x11 backend randr apply roundtrip under Xvfb" {
         assert outs[0].output != RANDR_NONE
         let modes = x11_output_modes(h, outs[0].output)
         assert !modes.is_empty()
+        // UPower may be absent under Xvfb, but the probe must be safe.
+        let lid = XcbHost.lid_state()
+        assert lid >= -1i32 && lid <= 1i32
+        // Real RandR outputs carry geometry/rotation metadata the policy
+        // planner consumes (Xvfb reports a synthetic 0 MHz timing, so refresh
+        // may be 0 there).
+        assert outs[0].w > 0u32 && outs[0].h > 0u32
+        assert outs[0].rotation != 0u32
 
         // Plan with no patches: every connected output is placed at its
         // current size. Applying it must be accepted without X errors.
@@ -1282,6 +1392,36 @@ test "x11 backend randr apply roundtrip under Xvfb" {
                 let _ = XcbHost.randr_apply(h, restore.view_of())
             }
             .None => {}
+        }
+    }
+}
+
+test "x11 backend apply monitor config runs under Xvfb" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            // With no patches the configured apply accepts the current layout
+            // without X errors and reports the active output.
+            let applied = Backend.apply_monitor_config(Map.new())
+            assert !applied.is_empty()
+            assert Backend.outputs().len() >= 1u64
+            // A planned scale is carried on the assignment (X11 CRTCs keep
+            // Rust parity scale 1.0), and refresh/VRR/unknown fields do not
+            // break the apply path.
+            let patches: Map<str, MonitorCfgPatch> = Map.new()
+            let p = MonitorCfgPatch.new()
+            p.scale = Option<f64>.Some(1.5)
+            p.vrr = Option<bool>.Some(true)
+            p.enable = Option<bool>.Some(true)
+            patches.insert(applied[0].name.clone(), p)
+            let scaled = Backend.apply_monitor_config(patches)
+            assert !scaled.is_empty()
+            assert XcbHost.error_count(h) == 0u32
         }
     }
 }
