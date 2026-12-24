@@ -3,99 +3,95 @@
 Rewrite of instantWM (Rust, `../instantWM`) in Blood. Package: `instantwm/`
 (entry `instantwm.main`). Built with Blood 0.0.22; `BLOOD_CC=clang-19`
 (debug native linking currently needs `--release`; VM tests work in debug).
+Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
+`docs/RUST-PARITY-AUDIT-2.md`, `TECH-DEBT.md`, `C-AUDIT.md`,
+`docs/QA-FINDINGS*.md` and `docs/BACKLOG.md`; module map in `docs/CODEMAP.md`.
 
 ## Done
 
-- **Types** (`types.blood`): geometry, tag masks, refined `TagNumber`/`Percent`,
-  snap graph, modifiers, colors, size hints, monitor position parsing.
-- **Layout engine** (`layout.blood`, `layout_manager.blood`): weighted split
-  tree with invariants, MasterStack/Grid/BottomStack presets, Auto/Force
-  insertion scoring, constrained spans, resize/swap/promote, lenses vs slots
-  with per-tag tree memory, master count, gaps.
-- **Model** (`model.blood`): monitors own clients (Vec + stack + z-order +
-  per-tag state), placement x presentation modes (real/fake/armed fullscreen,
-  maximized), saved floating geometry, scratchpad snapshots.
-- **Core logic** (`arrange.blood`, `focus.blood`, `tags.blood`,
-  `floating.blood`, `rules.blood`, `manage.blood`): arrange pipeline, focus
-  resolution + modal redirect + directional edge policies, tag ops, floating
-  transitions, fullscreen protocol, scratchpad lifecycle, rules engine,
-  client lifecycle and visibility projection.
-- **Actions** (`actions.blood`): 110-name catalog and dispatcher,
-  `config_runtime.blood` get/set/toggle.
-- **Config** (`config.blood`, `config_toml.blood`, `config_decode.blood`):
-  typed effective config, 7 themes, TOML decoding, keysym table, default
-  keybind chords, merge semantics.
-- **Keyboard** (`keyboard.blood`): binding scopes, sticky-lock cleanup,
-  placement chord rules, transient modes.
-- **Backend boundary** (`backend.blood`): Blood effect service `Backend`
-  with a `FakeBackend` layer for tests.
-- **Runtime** (`runtime.blood`): event loop, effect application, EWMH
-  messages, output reconciliation.
-- **X11 backend** (`x11.blood`, `x11_host.h`, `x11_backend.blood`): 75-method
-  flat `XcbHost` extern service over one xcb connection, Xft drawing in C;
-  `X11Backend` layer translating events/effects, property decoding, key and
-  button grabs, pointer drags. A real client is adopted and tiled under Xvfb.
-- **Bar** (`bar.blood`): snapshot model, tag/window schemes, i3bar block
-  parsing, paint list, exact hit-test order.
-- **D-Bus** (`dbus.blood`, `dbus_host.c`, `sni.blood`, `portal.blood`):
-  StatusNotifierItem tray model/watcher/icons/menus and the GlobalShortcuts
-  portal state machine (Unix-fd passing and themed icon lookup are TODO).
-- **DRM/KMS session** (`wayland_drm.blood`): libseat, udev discovery,
-  libinput, GBM/EGL, atomic flips and VT switching. Hardware paths are
-  `TODO(hw)`: this machine has no GPU, so only the policy is unit-tested.
-- **IPC** (`ipc.blood`): request/response types over std.Json, pure query
-  dispatcher, socket path rules; `ipc_server.blood` binds/accepts/routes.
-- **Bar runtime** (`bar_runtime.blood`), **status source** (`status_source.blood`,
-  i3bar protocol, i3status-rs autodetect, clock fallback).
-- **Overview** (`overview.blood`), **menus** (`menus.blood`), **desktop
-  integration** (`desktop.blood`: hooks, autostart, persist-config, reload),
-  **ctl client** (`ctl.blood`).
-- **Wayland backend** (`wayland_*.c`, `wayland.blood`,
-  `wayland_backend.blood`): nested compositor over libwayland-server with a
-  parent-side host window, EGL/GLES2 composition, xdg-shell + layer-shell,
-  shm buffers, seat input via xkbcommon, headless mode for tests.
+- **Types / model / layout**: geometry, tag masks, refined tag numbers,
+  snap graph, modifiers, colors, size hints, monitor-position parsing; weighted
+  split tree with invariants, presets, Auto/Force insertion, constrained spans,
+  resize/swap/promote, lenses/slots, per-tag tree memory, gaps, insertion-target
+  planner, placement session; monitors own clients with stack/z-order/history,
+  placement × presentation modes (real/fake/armed fullscreen, maximized), saved
+  floating geometry, scratchpads, invariant diagnostics (`Model.invariant_violations`).
+- **Core logic**: arrange pipeline, focus resolution/transactions/modal
+  redirect/directional edge policy/`last_client`, tag/view ops with focus
+  handoff, floating transitions/fullscreen protocol/scratchpad lifecycle, rules
+  engine (including pending temporary rules and explicit security-context
+  sandbox matchers), client lifecycle/visibility projection, property-change
+  rule/urgency/transient handling, window management with focus tracking.
+- **Actions / config / keyboard**: full action catalog with runtime dispatch,
+  config get/set/toggle/list runtime API and `ConfigEffect` application;
+  validated full TOML schema (themes/colors, fonts, window, bar, layout, tags,
+  focus, animations, cursor, systray, keyboard, input, monitors, rules,
+  keybinds, desktop keybinds, modes, hooks, tablet buttons, mouse buttons),
+  include-aware loading/reload, full `--print-config` template, generated
+  xkbcommon keysym table with hints, keyboard layout application on every
+  backend, config-driven mouse chords and button bindings.
+- **Runtime**: single backend-neutral event loop split into events/input/
+  client_messages/tray/menu_runtime/monitors/loop/animation; hover/drag/title-
+  drag/tag-drag/tree-resize/slop/overlay modules; focus/hover policies;
+  thresholded Super+client drags; hover/drag/drop paths;
+  animations (spawn, tag-slide, layout preview, per-effect durations); spawn
+  environment (`DESKTOP_STARTUP_ID`, hook env, `INSTANTWM_SOCKET`,
+  `INSTANTWM`/`INSTANTWM_BACKEND`, display env, `XDG_ACTIVATION_TOKEN` on
+  Wayland/DRM, pending-launch tracking); `INSTANTWM_LOG` leveled logger.
+- **Backends**:
+  - **X11**: xcb connection with C host for Xft/FreeType drawing, RandR
+    mirror/refresh/VRR/lid policy, EWMH/ICCCM properties, `WM_STATE`,
+    `WM_TAKE_FOCUS`, `_NET_WM_MOVERESIZE` (CSD grips), offscreen-parking
+    visibility transactions, themed libxcb-cursor cache shared by root/bar and
+    active grabs, XEmbed systray, X11 session environment export.
+  - **Nested Wayland**: libwayland-server compositor with EGL/GLES2
+    composition, xdg-shell/layer-shell, XWayland, clipboard/primary/DnD,
+    popup grabs, layer exclusive zones, idle/session-lock/screencopy,
+    dmabuf+explicit sync, presentation/viewporter/fractions/tearing, activation
+    tokens, cursor-shape, pointer constraints/relative/warp/shortcuts-inhibit/
+    virtual input, gestures, tablet-v2, touch, text-input-v3/input-method-v2
+    with popup compositing, foreign-toplevel, output management/power,
+    ext-workspace, transient seat, xdg-toplevel-icon display in bar title
+    cells, image-copy-capture (shm/dmabuf/cursor), gamma-control (GLES2),
+    DRM-lease protocol paths, security-context filtering and sandbox metadata.
+  - **DRM/KMS**: libseat/udev/libinput/GBM/EGL/atomic-flip/VT policy and pure
+    session state model; hardware paths remain `TODO(hw)` (no GPU/seat on this
+    machine).
+- **UI**: bar model/paint/hit-test/i3bar status parsing/status sources/clock
+  fallback, per-monitor tag slots, xdg-toplevel-icon icons, external
+  `instantmenu` integration for choosers/tray, in-process chooser models, tray
+  (embedded StatusNotifierWatcher + XEmbed + theme-first icons + DBusMenu
+  refresh), GlobalShortcuts portal client state machine (backend service is
+  being ported).
+- **D-Bus / IPC / session**: JSON IPC server/`ctl` split into socket/persist/
+  query/command modules; desktop hooks, autostart, reload, monitor lifecycle;
+  D-Bus host helpers; systray watcher/SNI.
 
-Tests: `blood test --engine vm` (debug), `blood test --release --engine native`
-under `xvfb-run` for the host tests, plus property tests in `verify_tests.blood`
-(`blood test --release --engine native verify_tests.blood`).
+## Remaining / limits
 
-## Not done yet
+- See `docs/BACKLOG.md`, `PARITY.md`, `PROTOCOLS.md`, and
+  `docs/RUST-PARITY-AUDIT-2.md` for the live checklist. Highlights:
+  - DRM/KMS hardware verification (`TODO(hw)`) and hardware-dependent protocol
+    paths (KMS gamma, DRM lease output handover, DRM modeset/transform/scale).
+  - Remaining protocol partials (touch/tablet hardware wiring, dmabuf feedback
+    v4, xdg-toplevel-drag, workspace runtime sync, WM touch drag capture).
+  - Remaining parity items (Wayland scene scale/rotation/mirror_fit rendering,
+    Wayland wallpaper, native opacity/scale animations, menu/prompt polish,
+    input backend apply, portal backend wiring, adversarial-client wave).
+  - TECH-DEBT W6 residual items and C-AUDIT deferred mirrors/waves.
+  - UX/design questions collected in `docs/QA-FINDINGS*.md` awaiting user
+    decisions (never encoded into tests before confirmation).
+- `instantwmctl` is provided via the `ctl` IPC client in this package; separate
+  helper binaries (`instantwm-*`) are replaced by instantmenu/in-process paths.
 
-- Wallpaper spawn (no config field yet) and `INSTANTWM_SOCKET` export (Host
-  Env has no setter; needs a `setenv` FFI symbol).
-- `instantwmctl` needs a second binary entry (single `entry` per package).
-- Systray (XEmbed), layout/window menu and property editor UI presentation,
-  animations, monitor configuration policy, mouse workflows beyond drags
-  (resize edges, tag dragging, slop drawing).
-- Wayland: clipboard transfer, popup constraint math, layer exclusive
-  zones, screenshots, XWayland absent; the DRM session needs hardware
-  verification.
-- Systray: StatusNotifier integration into the bar (model exists), themed
-  icon lookup, D-Bus menu presentation; XEmbed tray wired only in part.
-- Bar text measurement uses a 7px/byte fallback until backend metrics flow.
-- `focus in overview`/hover polish and per-feature tests keep growing.
+## Verification
 
-Tests: 666 pass on the VM engine; 889 pass natively under Xvfb (the 12
-VM-only fuzz/tape tests are refused natively). Counts move as tests are added.
-
-## Known issues found while capturing screenshots
-
-- `Super+Shift+2` (set client tag) had no visible effect: the window stayed on tag 1.
-- `Super+Shift+space` (toggle floating) once unmapped every client; switching tags re-mapped them.
-- Newly mapped clients can take 2-5 s before they are redrawn into the layout.
-- Overview renders xterm windows as ~1px dots (card size derived from a bad client size) while other clients get real thumbnails.
-
-## Known issues (nested backend, found 2026-12-23)
-
-- IPC status hardcodes `backend: "x11"` even in a nested session.
-- Bar windows ignore Map/Unmap: a hidden or fullscreen bar is still composited.
-- Bar geometry is fixed at creation; host-window resizes leave it stale.
-- Concurrent `blood` builds in one store can transiently fail on a missing
-  `dbus-arch-deps.h` include; a retry succeeds.
-
-## Known environment notes
-
-- Use `BLOOD_CC=clang-19`. The 0.0.19 dev std archive has a TLS mismatch that
-  GNU ld.bfd rejects (upstream issue #59, fixed after 0.0.19). With `lld`
-  installed (or `--release`, or the VM engine) debug native builds link fine.
-- Wayland nested compositor support depends on wayland/wlroots dev packages.
+- `BLOOD_CC=clang-19 blood check`
+- `BLOOD_CC=clang-19 blood test --engine vm` — **1327 picked, 899 executed,
+  899 passed, 0 failed, 428 refused** (Blood 0.0.22, commit `98edcdb`).
+- `TMPDIR=/home/benjamin/stuff/.tmp xvfb-run -a -s "-screen 0 1280x800x24"
+  BLOOD_CC=clang-19 blood test --release --engine native` — **1327 picked,
+  1315 executed, 1315 passed, 0 failed, 12 refused**.
+- `cd instantwm && BLOOD_CC=clang-19 blood build --release` — ok.
+- Counts move as tests are added; refused tests are VM-only tape/fuzz or
+  native-only host tests as appropriate.
