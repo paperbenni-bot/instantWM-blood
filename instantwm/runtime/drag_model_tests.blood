@@ -1,0 +1,626 @@
+namespace instantwm
+
+// Exhaustive model checking of the floating hover move/resize drag state
+// machine (runtime/mouse_runtime.blood) with pkg/verify.
+//
+// The abstract state is a projection of a real `CoreState` fixture (one
+// monitor, one floating window) plus the drag fields: start geometry grid,
+// active operation/button, press and current pointer grid, the real
+// `HoverOffer`, remembered interior, projected cursor and the last action
+// outcome. Every transition rebuilds the fixture, calls the real policy
+// functions (`hover_offer_update`, `hover_press_plan`, `float_drag_begin`,
+// `float_drag_apply`, `float_drag_release`, `float_drag_matches_button`,
+// `float_drag_geometry`, `float_drag_cursor`, `HoverOffer.cursor`), and
+// projects the answer back.
+//
+// Pointer positions are a small grid relative to the drag's start geometry:
+// the strict interior, the eight border-band directions (E/N/NE/... around a
+// 30 px band), and four points far outside the band. This covers arming an
+// offer from the desktop, pressing left/right/middle, moving every side and
+// corner, dragging past the opposite edge (minimum size), and leaving the
+// band mid-drag. Escape and release end the drag.
+//
+// A top-only resize is not reachable from `hover_press_plan` (the top-middle
+// band is the move handle); `Begin(dir)` starts each of the eight resize
+// directions directly through `float_drag_begin` so that geometry invariant is
+// checked for every direction, not just the seven a press can produce.
+
+// ---------------------------------------------------------------------------
+// Abstract state
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub struct DragModelState {
+    /// 0: (100,100,300,200), 1: (60,60,80,50).
+    pub start_geo: u8,
+    /// 0 Idle, 1 Move, 2..9 Resize(dir 0..7: N, NE, E, SE, S, SW, W, NW).
+    pub mode: u8,
+    /// Active drag button (0 while idle).
+    pub button: u8,
+    /// Pointer code where the drag was pressed (0 while idle).
+    pub start_ptr: u8,
+    /// Current pointer grid position.
+    pub pointer: u8,
+    /// Real passive offer (None or Resize on DM_WIN).
+    pub offer: HoverOffer,
+    /// Remembered interior window: 0 none, 1 DM_WIN.
+    pub origin: u8,
+    /// Projected cursor shape.
+    pub cursor: u32,
+    /// Last transition outcome: 0 none, 1 Configure, 2 released/cancelled,
+    /// 3 middle-click close.
+    pub last: u8,
+    /// Model client geometry matched the emitted Configure rectangle (and the
+    /// floating rect saved on release).
+    pub geo_ok: bool,
+}
+
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub enum DragModelAct {
+    /// Move the pointer to a grid position (also arms/renews/clears offers
+    /// while idle, or advances the active drag).
+    Motion(u8),
+    /// Crossing / scene-change sample at the current pointer.
+    Enter,
+    Press(u8),
+    Release(u8),
+    Escape,
+    /// Synthetic direct resize start for every direction (see header).
+    Begin(u8),
+}
+
+@derive(std.Copy)
+pub struct DragModel {}
+
+pub const DM_WIN: u32 = 10u32;
+pub const DM_POINTERS: u8 = 13u8;
+pub const DM_GEOS: u8 = 2u8;
+
+// ---------------------------------------------------------------------------
+// Abstract <-> real geometry and fixture
+// ---------------------------------------------------------------------------
+
+fn dm_geo(code: u8) -> Rect {
+    match code {
+        1u8 => Rect { x: 60i32, y: 60i32, w: 80i32, h: 50i32 },
+        _ => Rect { x: 100i32, y: 100i32, w: 300i32, h: 200i32 },
+    }
+}
+
+fn dm_point(g: Rect, code: u8) -> Point {
+    match code {
+        0u8 => Point { x: Rect.center_x(g), y: Rect.center_y(g) },  // interior
+        1u8 => Point { x: Rect.center_x(g), y: g.y - 5i32 },         // N band
+        2u8 => Point { x: Rect.right(g) + 5i32, y: g.y - 5i32 },     // NE
+        3u8 => Point { x: Rect.right(g) + 5i32, y: Rect.center_y(g) }, // E
+        4u8 => Point { x: Rect.right(g) + 5i32, y: Rect.bottom(g) + 5i32 }, // SE
+        5u8 => Point { x: Rect.center_x(g), y: Rect.bottom(g) + 5i32 }, // S
+        6u8 => Point { x: g.x - 5i32, y: Rect.bottom(g) + 5i32 },    // SW
+        7u8 => Point { x: g.x - 5i32, y: Rect.center_y(g) },         // W
+        8u8 => Point { x: g.x - 5i32, y: g.y - 5i32 },               // NW
+        9u8 => Point { x: Rect.right(g) + 60i32, y: Rect.center_y(g) }, // far E
+        10u8 => Point { x: g.x - 60i32, y: Rect.center_y(g) },       // far W
+        11u8 => Point { x: Rect.center_x(g), y: Rect.bottom(g) + 60i32 }, // far S
+        _ => Point { x: Rect.center_x(g), y: g.y - 60i32 },          // far N
+    }
+}
+
+fn dm_edges(dir: u8) -> ResizeEdges {
+    match dir {
+        0u8 => ResizeEdges { left: false, right: false, top: true, bottom: false },
+        1u8 => ResizeEdges { left: false, right: true, top: true, bottom: false },
+        2u8 => ResizeEdges { left: false, right: true, top: false, bottom: false },
+        3u8 => ResizeEdges { left: false, right: true, top: false, bottom: true },
+        4u8 => ResizeEdges { left: false, right: false, top: false, bottom: true },
+        5u8 => ResizeEdges { left: true, right: false, top: false, bottom: true },
+        6u8 => ResizeEdges { left: true, right: false, top: false, bottom: false },
+        _ => ResizeEdges { left: true, right: false, top: true, bottom: false },
+    }
+}
+
+fn dm_dir_of_edges(e: ResizeEdges) -> u8 {
+    let d: u8 = 255u8
+    let i: u8 = 0u8
+    while i < 8u8 {
+        if e == dm_edges(i) { d = i }
+        i += 1u8
+    }
+    d
+}
+
+fn dm_origin_opt(code: u8) -> Option<u32> {
+    if code == 1u8 { Option<u32>.Some(DM_WIN) } else { Option<u32>.None }
+}
+
+fn dm_origin_code(o: Option<u32>) -> u8 {
+    match o { .Some(_) => 1u8, .None => 0u8 }
+}
+
+fn dm_core_with_geo(g: Rect) -> CoreState {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 3u32
+    let model = Model.new()
+    let mon = Monitor.new(
+        1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 },
+        tag_template(cfg.tags.clone()),
+    )
+    mon.bar_height = 30i32
+    model.monitors.push(mon)
+    model.selected_mon = 1u64
+    let c = Client.new(DM_WIN)
+    c.mode.placement = .Floating
+    c.geo = g
+    c.tags = tag_raw(tag_single(1))
+    let _ = model.add_client(1u64, move c)
+    CoreState.new(move model, move cfg)
+}
+
+fn dm_core(s: DragModelState) -> CoreState {
+    dm_core_with_geo(dm_geo(s.start_geo))
+}
+
+fn dm_kind(mode: u8) -> FloatDragKind {
+    if mode == 1u8 {
+        FloatDragKind.Move
+    } else {
+        FloatDragKind.Resize(dm_edges(mode - 2u8))
+    }
+}
+
+fn dm_drag(s: DragModelState) -> FloatDrag {
+    let g = dm_geo(s.start_geo)
+    FloatDrag {
+        win: DM_WIN,
+        button: s.button,
+        kind: dm_kind(s.mode),
+        start_geo: g,
+        start_pointer: dm_point(g, s.start_ptr),
+    }
+}
+
+fn dm_client_geo(m: Model) -> Rect {
+    match managed_client_of(m, DM_WIN) {
+        .Some(c) => c.geo,
+        .None => Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 },
+    }
+}
+
+fn dm_clamp(v: i32) -> i32 {
+    if v < FLOAT_DRAG_MIN_SIZE { FLOAT_DRAG_MIN_SIZE } else { v }
+}
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+impl verify.Model<DragModelState, DragModelAct> for DragModel {
+    fn init(_m: Self, mut out: Vec<DragModelState>) {
+        out.push(DragModelState {
+            start_geo: 0u8,
+            mode: 0u8,
+            button: 0u8,
+            start_ptr: 0u8,
+            pointer: 0u8,
+            offer: HoverOffer.None,
+            origin: 0u8,
+            cursor: CURSOR_LEFT_PTR,
+            last: 0u8,
+            geo_ok: true,
+        })
+    }
+
+    fn actions(_m: Self, s: DragModelState, mut out: Vec<DragModelAct>) {
+        let p: u8 = 0u8
+        while p < DM_POINTERS {
+            out.push(DragModelAct.Motion(p))
+            p += 1u8
+        }
+        out.push(DragModelAct.Enter)
+        if s.mode == 0u8 {
+            for b in [1u8, 2u8, 3u8] { out.push(DragModelAct.Press(b)) }
+            out.push(DragModelAct.Escape)
+            if s.pointer == 0u8 {
+                let d: u8 = 0u8
+                while d < 8u8 {
+                    out.push(DragModelAct.Begin(d))
+                    d += 1u8
+                }
+            }
+        } else {
+            for b in [1u8, 2u8, 3u8] { out.push(DragModelAct.Release(b)) }
+            out.push(DragModelAct.Escape)
+            // Presses during a capture are ignored; include both buttons so
+            // the walk checks they cannot replace or disturb the active drag.
+            out.push(DragModelAct.Press(1u8))
+            out.push(DragModelAct.Press(3u8))
+        }
+    }
+
+    fn step(_m: Self, s: DragModelState, a: DragModelAct) -> Option<DragModelState> {
+        let g = dm_geo(s.start_geo)
+        match a {
+            .Motion(code) => {
+                let p = dm_point(g, code)
+                if s.mode != 0u8 {
+                    let d = dm_drag(s)
+                    let prev = float_drag_geometry(d, dm_point(g, s.pointer))
+                    let core = dm_core_with_geo(prev)
+                    let eff = float_drag_apply(mut core.model, d, p)
+                    let expect = float_drag_geometry(d, p)
+                    let actual = dm_client_geo(core.model)
+                    let next = s
+                    next.pointer = code
+                    next.cursor = float_drag_cursor(d)
+                    next.last = 0u8
+                    next.geo_ok = actual == expect
+                    match eff {
+                        .Some(.Configure { win, rect }) => {
+                            if win != DM_WIN || rect != actual { next.geo_ok = false }
+                            next.last = 1u8
+                        }
+                        .Some(_) => { next.geo_ok = false }
+                        .None => {
+                            // No effect means the pointer sample did not move
+                            // the rectangle from the previous state.
+                            if actual != prev { next.geo_ok = false }
+                        }
+                    }
+                    Option<DragModelState>.Some(next)
+                } else {
+                    let core = dm_core(s)
+                    let hovered = client_at_root(core, p)
+                    let u = hover_offer_update(
+                        core,
+                        HoverState { offer: s.offer, origin: dm_origin_opt(s.origin) },
+                        p, hovered, .PointerMotion, false,
+                    )
+                    let next = s
+                    next.pointer = code
+                    next.offer = u.state.offer
+                    next.origin = dm_origin_code(u.state.origin)
+                    next.cursor = HoverOffer.cursor(u.state.offer)
+                    next.last = 0u8
+                    next.geo_ok = true
+                    Option<DragModelState>.Some(next)
+                }
+            }
+            .Enter => {
+                if s.mode != 0u8 {
+                    // Captured drag: crossing events do not touch it.
+                    let next = s
+                    next.last = 0u8
+                    next.geo_ok = true
+                    return Option<DragModelState>.Some(next)
+                }
+                let core = dm_core(s)
+                let p = dm_point(g, s.pointer)
+                let hovered = client_at_root(core, p)
+                let u = hover_offer_update(
+                    core,
+                    HoverState { offer: s.offer, origin: dm_origin_opt(s.origin) },
+                    p, hovered, .SceneChange, false,
+                )
+                let next = s
+                next.offer = u.state.offer
+                next.origin = dm_origin_code(u.state.origin)
+                next.cursor = HoverOffer.cursor(u.state.offer)
+                next.last = 0u8
+                next.geo_ok = true
+                Option<DragModelState>.Some(next)
+            }
+            .Press(button) => {
+                if s.mode != 0u8 { return Option<DragModelState>.None }
+                let core = dm_core(s)
+                let p = dm_point(g, s.pointer)
+                let plan = hover_press_plan(core, s.offer, p, button)
+                match plan {
+                    .Move { win } => {
+                        match float_drag_begin(core, win, button, FloatDragKind.Move, p) {
+                            .Some(d) => {
+                                let next = s
+                                next.mode = 1u8
+                                next.button = button
+                                next.start_ptr = s.pointer
+                                next.offer = HoverOffer.None
+                                next.origin = 0u8
+                                next.cursor = float_drag_cursor(d)
+                                next.last = 0u8
+                                next.geo_ok = true
+                                Option<DragModelState>.Some(next)
+                            }
+                            .None => Option<DragModelState>.None,
+                        }
+                    }
+                    .Resize { win, edges } => {
+                        let dir = dm_dir_of_edges(edges)
+                        if dir >= 8u8 { return Option<DragModelState>.None }
+                        match float_drag_begin(
+                            core, win, button, FloatDragKind.Resize(edges), p,
+                        ) {
+                            .Some(d) => {
+                                let next = s
+                                next.mode = 2u8 + dir
+                                next.button = button
+                                next.start_ptr = s.pointer
+                                next.offer = HoverOffer.None
+                                next.origin = 0u8
+                                next.cursor = float_drag_cursor(d)
+                                next.last = 0u8
+                                next.geo_ok = true
+                                Option<DragModelState>.Some(next)
+                            }
+                            .None => Option<DragModelState>.None,
+                        }
+                    }
+                    .Close { .. } => {
+                        let next = s
+                        next.offer = HoverOffer.None
+                        next.origin = 0u8
+                        next.cursor = CURSOR_LEFT_PTR
+                        next.last = 3u8
+                        next.geo_ok = true
+                        Option<DragModelState>.Some(next)
+                    }
+                    .Stale => {
+                        let next = s
+                        next.offer = HoverOffer.None
+                        next.origin = 0u8
+                        next.cursor = CURSOR_LEFT_PTR
+                        next.last = 0u8
+                        next.geo_ok = true
+                        Option<DragModelState>.Some(next)
+                    }
+                    .None | .TreeResize { .. } => Option<DragModelState>.None,
+                }
+            }
+            .Release(button) => {
+                if s.mode == 0u8 { return Option<DragModelState>.None }
+                let d = dm_drag(s)
+                if !float_drag_matches_button(d, button) {
+                    return Option<DragModelState>.None
+                }
+                let p = dm_point(g, s.pointer)
+                let prev = float_drag_geometry(d, p)
+                let core = dm_core_with_geo(prev)
+                let eff = float_drag_release(mut core.model, d, p)
+                let expect = float_drag_geometry(d, p)
+                let actual = dm_client_geo(core.model)
+                let ok = actual == expect
+                match eff {
+                    .Some(.Configure { win, rect }) => {
+                        if win != DM_WIN || rect != actual { ok = false }
+                    }
+                    .Some(_) => ok = false,
+                    .None => if actual != prev { ok = false },
+                }
+                let saved_ok = match managed_client_of(core.model, DM_WIN) {
+                    .Some(c) => match c.saved_float {
+                        .Some(sf) => sf.rect == actual,
+                        .None => false,
+                    },
+                    .None => false,
+                }
+                if !saved_ok { ok = false }
+                let next = s
+                next.mode = 0u8
+                next.button = 0u8
+                next.start_ptr = 0u8
+                next.offer = HoverOffer.None
+                next.origin = 0u8
+                next.cursor = CURSOR_LEFT_PTR
+                next.last = 2u8
+                next.geo_ok = ok
+                Option<DragModelState>.Some(next)
+            }
+            .Escape => {
+                if s.mode == 0u8 { return Option<DragModelState>.None }
+                let next = s
+                next.mode = 0u8
+                next.button = 0u8
+                next.start_ptr = 0u8
+                next.offer = HoverOffer.None
+                next.origin = 0u8
+                next.cursor = CURSOR_LEFT_PTR
+                next.last = 4u8
+                next.geo_ok = true
+                Option<DragModelState>.Some(next)
+            }
+            .Begin(dir) => {
+                if s.mode != 0u8 || s.pointer != 0u8 || dir >= 8u8 {
+                    return Option<DragModelState>.None
+                }
+                let core = dm_core(s)
+                let p = dm_point(g, s.pointer)
+                match float_drag_begin(core, DM_WIN, 1u8, FloatDragKind.Resize(dm_edges(dir)), p) {
+                    .Some(d) => {
+                        let next = s
+                        next.mode = 2u8 + dir
+                        next.button = 1u8
+                        next.start_ptr = s.pointer
+                        next.offer = HoverOffer.None
+                        next.origin = 0u8
+                        next.cursor = float_drag_cursor(d)
+                        next.last = 0u8
+                        next.geo_ok = true
+                        Option<DragModelState>.Some(next)
+                    }
+                    .None => Option<DragModelState>.None,
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: DragModelState, mut broken: Vec<verify.FailureId>) {
+        let g = dm_geo(s.start_geo)
+        if s.start_geo >= DM_GEOS || s.pointer >= DM_POINTERS {
+            broken.push(verify.FailureId.invariant("grid", verify.FailureKind.Custom("in-range")))
+        }
+        if !s.geo_ok {
+            broken.push(verify.FailureId.invariant("geometry", verify.FailureKind.Custom("configure-matches-model")))
+        }
+        if s.mode != 0u8 {
+            // ---- active drag ----
+            if s.button != 1u8 && s.button != 3u8 {
+                broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("valid-button")))
+            }
+            if s.mode >= 2u8 && s.button != 1u8 {
+                broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("resize-is-left")))
+            }
+            if HoverOffer.is_active(s.offer) {
+                broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("offer-cleared")))
+            }
+            if s.origin != 0u8 {
+                broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("origin-cleared")))
+            }
+            let d = dm_drag(s)
+            let p = dm_point(g, s.pointer)
+            let p0 = dm_point(g, s.start_ptr)
+            let out = float_drag_geometry(d, p)
+            if out.w < FLOAT_DRAG_MIN_SIZE || out.h < FLOAT_DRAG_MIN_SIZE {
+                broken.push(verify.FailureId.invariant("geometry", verify.FailureKind.Custom("minimum-size")))
+            }
+            let want_cursor = float_drag_cursor(d)
+            if s.cursor != want_cursor || s.cursor == CURSOR_LEFT_PTR {
+                broken.push(verify.FailureId.invariant("cursor", verify.FailureKind.Custom("directional-while-active")))
+            }
+            if s.last == 2u8 || s.last == 3u8 {
+                broken.push(verify.FailureId.invariant("drag", verify.FailureKind.Custom("ended-is-idle")))
+            }
+            if s.mode == 1u8 {
+                let dx = p.x - p0.x
+                let dy = p.y - p0.y
+                if out.w != g.w || out.h != g.h {
+                    broken.push(verify.FailureId.invariant("move", verify.FailureKind.Custom("size-preserved")))
+                }
+                if out.x != g.x + dx || out.y != g.y + dy {
+                    broken.push(verify.FailureId.invariant("move", verify.FailureKind.Custom("delta-translation")))
+                }
+            } else {
+                let edges = dm_edges(s.mode - 2u8)
+                let dx = p.x - p0.x
+                let dy = p.y - p0.y
+                if (edges.left && edges.right) || (edges.top && edges.bottom) {
+                    broken.push(verify.FailureId.invariant("resize", verify.FailureKind.Custom("one-edge-per-axis")))
+                }
+                // Horizontal axis.
+                if !edges.left && !edges.right {
+                    if out.x != g.x || out.w != g.w {
+                        broken.push(verify.FailureId.invariant("resize", verify.FailureKind.Custom("x-untouched-anchor")))
+                    }
+                } else if edges.right {
+                    if out.x != g.x || out.w != dm_clamp(g.w + dx) {
+                        broken.push(verify.FailureId.invariant("resize", verify.FailureKind.Custom("right-follows-pointer")))
+                    }
+                } else {
+                    if out.w != dm_clamp(g.w - dx) || Rect.right(out) != Rect.right(g) {
+                        broken.push(verify.FailureId.invariant("resize", verify.FailureKind.Custom("left-anchors-right")))
+                    }
+                }
+                // Vertical axis.
+                if !edges.top && !edges.bottom {
+                    if out.y != g.y || out.h != g.h {
+                        broken.push(verify.FailureId.invariant("resize", verify.FailureKind.Custom("y-untouched-anchor")))
+                    }
+                } else if edges.bottom {
+                    if out.y != g.y || out.h != dm_clamp(g.h + dy) {
+                        broken.push(verify.FailureId.invariant("resize", verify.FailureKind.Custom("bottom-follows-pointer")))
+                    }
+                } else {
+                    if out.h != dm_clamp(g.h - dy) || Rect.bottom(out) != Rect.bottom(g) {
+                        broken.push(verify.FailureId.invariant("resize", verify.FailureKind.Custom("top-anchors-bottom")))
+                    }
+                }
+            }
+        } else {
+            // ---- idle ----
+            if s.button != 0u8 || s.start_ptr != 0u8 {
+                broken.push(verify.FailureId.invariant("idle", verify.FailureKind.Custom("no-drag-fields")))
+            }
+            if s.cursor != HoverOffer.cursor(s.offer) {
+                broken.push(verify.FailureId.invariant("idle", verify.FailureKind.Custom("cursor-follows-offer")))
+            }
+            match s.offer {
+                .None => {}
+                .Resize { win, .. } => if win != DM_WIN {
+                    broken.push(verify.FailureId.invariant("idle", verify.FailureKind.Custom("offer-window")))
+                },
+                .TreeResize { .. } => broken.push(verify.FailureId.invariant("idle", verify.FailureKind.Custom("no-tree-offer"))),
+            }
+            if s.last == 2u8 || s.last == 4u8 {
+                if s.offer != HoverOffer.None || s.cursor != CURSOR_LEFT_PTR
+                    || s.button != 0u8 || s.mode != 0u8 {
+                    broken.push(verify.FailureId.invariant("idle", verify.FailureKind.Custom("release-restores-arrow")))
+                }
+            }
+            if s.last == 3u8 {
+                if s.offer != HoverOffer.None || s.cursor != CURSOR_LEFT_PTR {
+                    broken.push(verify.FailureId.invariant("idle", verify.FailureKind.Custom("close-clears-offer")))
+                }
+            }
+            if s.last > 4u8 {
+                broken.push(verify.FailureId.invariant("idle", verify.FailureKind.Custom("known-outcome")))
+            }
+            // Escape is only legal while captured; it must not fire from idle.
+            // (The step returns no successor for Escape when idle, so a state
+            // with last=4 always came from an active drag.)
+        }
+    }
+}
+
+impl verify.Named<DragModelAct> for DragModel {
+    fn action_name(_m: Self, a: DragModelAct) -> str {
+        match a {
+            DragModelAct.Motion(code) => "motion(${code})",
+            DragModelAct.Enter => "enter",
+            DragModelAct.Press(b) => "press(${b})",
+            DragModelAct.Release(b) => "release(${b})",
+            DragModelAct.Escape => "escape",
+            DragModelAct.Begin(d) => "begin(${d})",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive proof
+// ---------------------------------------------------------------------------
+
+test "drag model: exhaustive safety over every reachable state" {
+    let sp = verify.spec<DragModel, DragModelState, DragModelAct>(DragModel {})
+    let space = sp.explore(.{ name: "floating_hover_drag" })
+    // The walk is a proof only when it is non-trivial.
+    assert space.is_exhausted()
+    assert space.states_len() >= 300u64
+    let saw_move = false
+    let saw_resize: [bool; 8] = [false; 8]
+    let saw_configure = false
+    let saw_release = false
+    let saw_escape = false
+    let saw_close = false
+    let saw_offer = false
+    let saw_min_size = false
+    let i: u64 = 0
+    while i < space.states_len() {
+        let s = match space.get_cloned(i) { .Some(x) => x, .None => break }
+        if s.mode == 1u8 { saw_move = true }
+        if s.mode >= 2u8 && s.mode <= 9u8 { saw_resize[s.mode - 2u8] = true }
+        if s.last == 1u8 { saw_configure = true }
+        if s.last == 2u8 && s.cursor == CURSOR_LEFT_PTR && s.offer == HoverOffer.None { saw_release = true }
+        if s.last == 4u8 && s.mode == 0u8 && s.geo_ok && s.cursor == CURSOR_LEFT_PTR { saw_escape = true }
+        if s.last == 3u8 { saw_close = true }
+        if s.mode == 0u8 && HoverOffer.is_active(s.offer) { saw_offer = true }
+        if s.mode >= 2u8 && s.mode <= 9u8 {
+            let d = dm_drag(s)
+            let out = float_drag_geometry(d, dm_point(dm_geo(s.start_geo), s.pointer))
+            if out.w == FLOAT_DRAG_MIN_SIZE || out.h == FLOAT_DRAG_MIN_SIZE { saw_min_size = true }
+        }
+        i += 1u64
+    }
+    assert saw_move
+    for k in 0u64..8u64 { assert saw_resize[k] }
+    assert saw_configure
+    assert saw_release
+    assert saw_escape
+    assert saw_close
+    assert saw_offer
+    assert saw_min_size
+}

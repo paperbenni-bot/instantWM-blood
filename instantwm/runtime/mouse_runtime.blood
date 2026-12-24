@@ -655,10 +655,207 @@ fn hover_focus_raise(mut rt: Runtime, win: u32) -> Vec<Effect> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Floating hover move/resize drag
+// ---------------------------------------------------------------------------
+//
+// A committed hover offer (Rust hover_drag_begin + apply_move_drag_motion /
+// apply_resize_drag_motion) lives in the runtime, not in a backend: X11 and
+// Wayland apply the same geometry policy and the same `Configure` effects.
+// The press clears the passive offer, grabs the pointer (X11; Wayland routes
+// all pointer input to the WM already) and stays captured until release or
+// Escape.
+
+/// Operation of an active floating hover drag.
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub enum FloatDragKind {
+    Move,
+    Resize(ResizeEdges),
+}
+
+/// Active floating move/resize drag committed from a hover offer.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct FloatDrag {
+    pub win: u32,
+    pub button: u8,
+    pub kind: FloatDragKind,
+    pub start_geo: Rect,
+    pub start_pointer: Point,
+}
+
+/// Smallest width/height an interactive resize produces. Matches Rust
+/// compute_axis_resize's max(1); mouse::constants MIN_WINDOW_SIZE (50) is the
+/// slop region minimum, not a window minimum.
+pub const FLOAT_DRAG_MIN_SIZE: i32 = 1
+
+/// Cursor the active drag projects; never the plain arrow while captured.
+pub fn float_drag_cursor(d: FloatDrag) -> u32 {
+    match d.kind {
+        .Move => CURSOR_FLEUR,
+        .Resize(edges) => edge_cursor(edges),
+    }
+}
+
+/// One axis of an edge-aware resize. `delta` is pointer travel since the
+/// press. Dragging a start edge (left/top) moves the origin and anchors the
+/// opposite edge; dragging an end edge (right/bottom) anchors the origin.
+/// The length clamps at `min_size` without moving the anchored edge.
+pub fn drag_resize_axis(
+    start_pos: i32, start_len: i32, delta: i32, min_size: i32,
+    affects_start: bool, affects_end: bool,
+) -> (i32, i32) {
+    let m = if min_size < 1 { 1 } else { min_size }
+    if affects_start {
+        let raw = start_len - delta
+        if raw < m {
+            let end = start_pos + start_len
+            (end - m, m)
+        } else {
+            (start_pos + delta, raw)
+        }
+    } else if affects_end {
+        let raw = start_len + delta
+        (start_pos, if raw < m { m } else { raw })
+    } else {
+        (start_pos, start_len)
+    }
+}
+
+/// Geometry an active drag produces at root pointer `p`.
+pub fn float_drag_geometry(d: FloatDrag, p: Point) -> Rect {
+    let dx = p.x - d.start_pointer.x
+    let dy = p.y - d.start_pointer.y
+    match d.kind {
+        .Move => Rect {
+            x: d.start_geo.x + dx, y: d.start_geo.y + dy,
+            w: d.start_geo.w, h: d.start_geo.h,
+        },
+        .Resize(edges) => {
+            let (x, w) = drag_resize_axis(
+                d.start_geo.x, d.start_geo.w, dx, FLOAT_DRAG_MIN_SIZE,
+                edges.left, edges.right,
+            )
+            let (y, h) = drag_resize_axis(
+                d.start_geo.y, d.start_geo.h, dy, FLOAT_DRAG_MIN_SIZE,
+                edges.top, edges.bottom,
+            )
+            Rect { x, y, w, h }
+        }
+    }
+}
+
+/// Arm a floating drag for `win` from the client's current geometry.
+pub fn float_drag_begin(
+    s: CoreState, win: u32, button: u8, kind: FloatDragKind, start: Point,
+) -> Option<FloatDrag> {
+    let c = match managed_client_of(s.model, win) {
+        .Some(c) => c,
+        .None => return Option<FloatDrag>.None,
+    };
+    Option<FloatDrag>.Some(FloatDrag {
+        win, button, kind, start_geo: c.geo, start_pointer: start,
+    })
+}
+
+/// Whether a release of `button` owns the active drag (Rust: another button
+/// does not finish an interaction).
+pub fn float_drag_matches_button(d: FloatDrag, button: u8) -> bool {
+    d.button == button
+}
+
+/// Apply one pointer sample of an active floating drag: update the client's
+/// tracked geometry and return the `Configure` effect when it changed. Pure
+/// policy; the runtime glue forwards the effect and projects the cursor.
+pub fn float_drag_apply(mut m: Model, d: FloatDrag, p: Point) -> Option<Effect> {
+    let geo = float_drag_geometry(d, p)
+    let (mi, ci) = match Model.client_location(m, d.win) {
+        .Some(v) => v,
+        .None => return Option<Effect>.None,
+    }
+    let mon = match m.monitors.get_cloned(mi) {
+        .Some(x) => x,
+        .None => return Option<Effect>.None,
+    }
+    let c = match mon.clients.get_cloned(ci) {
+        .Some(c) => c,
+        .None => return Option<Effect>.None,
+    }
+    if c.geo == geo { return Option<Effect>.None }
+    let cc = c
+    Client.update_geometry(mut cc, geo)
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    Option<Effect>.Some(.Configure { win: d.win, rect: geo })
+}
+
+/// Commit the final drag geometry and remember it for later float
+/// transitions. Returns the final `Configure` when the geometry changed.
+pub fn float_drag_release(mut m: Model, d: FloatDrag, p: Point) -> Option<Effect> {
+    let eff = float_drag_apply(mut m, d, p)
+    let (mi, ci) = match Model.client_location(m, d.win) {
+        .Some(v) => v,
+        .None => return eff,
+    }
+    let mon = match m.monitors.get_cloned(mi) {
+        .Some(x) => x,
+        .None => return eff,
+    }
+    let c = match mon.clients.get_cloned(ci) {
+        .Some(c) => c,
+        .None => return eff,
+    }
+    let cc = c
+    let geo = cc.geo
+    let work = Monitor.work_rect(mon.clone())
+    Client.save_floating_geometry(mut cc, geo, work)
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+    eff
+}
+
+/// Advance the active floating drag on a motion sample.
+pub fn update_float_drag(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend } {
+    let d = match rt.float_drag {
+        .Some(d) => d,
+        .None => return [],
+    }
+    let fx: Vec<Effect> = []
+    match float_drag_apply(mut rt.state.model, d, Point { x, y }) {
+        .Some(e) => fx.push(e),
+        .None => {}
+    }
+    set_pointer_cursor(mut rt, float_drag_cursor(d))
+    if !fx.is_empty() { rt.dirty_bar = true }
+    fx
+}
+
+/// Finish the active floating drag on release. `Some(effects)` means the
+/// release belonged to this drag; `None` lets ordinary release handling run.
+pub fn finish_float_drag(
+    mut rt: Runtime, button: u8, x: i32, y: i32,
+) -> Option<Vec<Effect>> needs { Backend } {
+    let d = match rt.float_drag {
+        .Some(d) => d,
+        .None => return Option<Vec<Effect>>.None,
+    }
+    if !float_drag_matches_button(d, button) { return Option<Vec<Effect>>.None }
+    let fx: Vec<Effect> = []
+    match float_drag_release(mut rt.state.model, d, Point { x, y }) {
+        .Some(e) => fx.push(e),
+        .None => {}
+    }
+    rt.float_drag = Option<FloatDrag>.None
+    Backend.ungrab_drag_pointer()
+    rt.dirty_bar = true
+    if !pointer_gesture_active(rt) { restore_pointer_cursor(mut rt) }
+    Option<Vec<Effect>>.Some(fx)
+}
+
 /// Commit the passive offer on a press. `Some(effects)` means the press is
 /// WM-owned (the effects must be applied); `None` falls through to ordinary
 /// focus/binding/replay handling.
 pub fn hover_press(mut rt: Runtime, p: Point, button: u8) -> Option<Vec<Effect>> needs { Backend } {
+    if pointer_gesture_active(rt) { return Option<Vec<Effect>>.None }
     match hover_press_plan(rt.state, rt.hover_offer, p, button) {
         .None => Option<Vec<Effect>>.None,
         .Stale => {
@@ -675,15 +872,33 @@ pub fn hover_press(mut rt: Runtime, p: Point, button: u8) -> Option<Vec<Effect>>
         }
         .Move { win } => {
             clear_hover_offer(mut rt)
-            Backend.begin_interactive(win, false)
-            set_pointer_cursor(mut rt, CURSOR_FLEUR)
-            Option<Vec<Effect>>.Some(hover_focus_raise(mut rt, win))
+            match float_drag_begin(rt.state, win, button, FloatDragKind.Move, p) {
+                .Some(d) => {
+                    rt.float_drag = Option<FloatDrag>.Some(d)
+                    Backend.grab_drag_pointer()
+                    set_pointer_cursor(mut rt, float_drag_cursor(d))
+                    Option<Vec<Effect>>.Some(hover_focus_raise(mut rt, win))
+                }
+                .None => {
+                    restore_pointer_cursor(mut rt)
+                    Option<Vec<Effect>>.None
+                }
+            }
         }
         .Resize { win, edges } => {
             clear_hover_offer(mut rt)
-            Backend.begin_interactive(win, true)
-            set_pointer_cursor(mut rt, edge_cursor(edges))
-            Option<Vec<Effect>>.Some(hover_focus_raise(mut rt, win))
+            match float_drag_begin(rt.state, win, button, FloatDragKind.Resize(edges), p) {
+                .Some(d) => {
+                    rt.float_drag = Option<FloatDrag>.Some(d)
+                    Backend.grab_drag_pointer()
+                    set_pointer_cursor(mut rt, float_drag_cursor(d))
+                    Option<Vec<Effect>>.Some(hover_focus_raise(mut rt, win))
+                }
+                .None => {
+                    restore_pointer_cursor(mut rt)
+                    Option<Vec<Effect>>.None
+                }
+            }
         }
         .TreeResize { win, edges } => {
             clear_hover_offer(mut rt)
@@ -1433,7 +1648,7 @@ fn title_tiled_count(mon: Monitor) -> u64 {
 /// next to a tag drag, tiled move, resize or slop.
 pub fn pointer_gesture_active(rt: Runtime) -> bool {
     rt.tag_drag.is_some() || rt.tiled_move.is_some() || rt.tiled_resize.is_some()
-        || rt.slop.is_some() || rt.title_drag.is_some()
+        || rt.slop.is_some() || rt.title_drag.is_some() || rt.float_drag.is_some()
 }
 
 /// Set the bar hover for one monitor, flagging a repaint when it changed.
@@ -3188,13 +3403,19 @@ pub fn finish_slop(mut rt: Runtime, button: u8) -> Vec<Effect> needs { Backend }
 pub fn cancel_pointer_drags(mut rt: Runtime) needs { Backend } {
     let had_title = rt.title_drag.is_some()
     let had_tag = rt.tag_drag.is_some()
+    let had_float = rt.float_drag.is_some()
     rt.title_drag = Option<TitleDrag>.None
     rt.tag_drag = Option<TagDragState>.None
+    rt.float_drag = Option<FloatDrag>.None
     rt.tiled_move = Option<TiledMoveDrag>.None
     rt.tiled_resize = Option<TiledTreeResize>.None
     rt.slop = Option<SlopGesture>.None
     if had_title || had_tag {
         rt.bar_hover = Option<BarHoverState>.None
+        rt.dirty_bar = true
+    }
+    if had_float {
+        Backend.ungrab_drag_pointer()
         rt.dirty_bar = true
     }
     overlay_preview_hide(mut rt)
