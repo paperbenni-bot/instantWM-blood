@@ -406,3 +406,193 @@ test "scratchpad resize rejects edge pads and invalid percentages" {
         .Ok(v) => assert_unreachable(v),
     }
 }
+
+fn floating_snap_fixture_client(win: u32, geo: Rect, border: i32) -> Client {
+    let c = Client.new(win)
+    c.tags = tag_raw(tag_single(1))
+    c.mode.placement = .Floating
+    c.geo = geo
+    c.border_width = border
+    c.old_border_width = border
+    c
+}
+
+test "snap advance saves free geometry and border then cycles back" {
+    let s = floating_fixture_state()
+    let free = Rect { x: 120i32, y: 80i32, w: 300i32, h: 200i32 }
+    assert s.model.add_client(1u64, floating_snap_fixture_client(100u32, free, 3i32))
+    let work = Monitor.work_rect(s.model.monitors[0].clone())
+    let fx = snap_advance(mut s.model, 100u32, .Left, 3i32)
+    let c1 = fixture_client(s, 100u32)
+    assert c1.snap == .Left
+    match c1.saved_float {
+        .Some(sf) => {
+            assert sf.rect == free
+            assert sf.reference_work == work
+        }
+        .None => assert false,
+    }
+    let left_rect = match SnapPosition.target_rect(.Left, 3i32, work.clone()) {
+        .Some(r) => r,
+        .None => { assert false; return }
+    }
+    assert c1.geo == left_rect
+    let raised = false
+    let bordered = false
+    let configured = false
+    let warped = false
+    for e in fx.view_of() {
+        match e.clone() {
+            .RaiseWin(w) => if w == 100u32 { raised = true },
+            .SetBorder { win, width } => if win == 100u32 && width == 3i32 { bordered = true },
+            .Configure { win, rect } => if win == 100u32 && rect == left_rect { configured = true },
+            .WarpPointer { x, y } => {
+                if x == Rect.center_x(left_rect) && y == Rect.center_y(left_rect) { warped = true }
+            }
+            _ => {}
+        }
+    }
+    assert raised && bordered && configured && warped
+    // Left + Left enters Maximized: zero border while remembering 3.
+    let fx_max = snap_advance(mut s.model, 100u32, .Left, 3i32)
+    let c2 = fixture_client(s, 100u32)
+    assert c2.snap == .Maximized
+    assert c2.border_width == 0
+    assert c2.old_border_width == 3
+    assert c2.geo == work
+    let zero_border = false
+    for e in fx_max.view_of() {
+        match e.clone() {
+            .SetBorder { win, width } => if win == 100u32 && width == 0 { zero_border = true },
+            _ => {}
+        }
+    }
+    assert zero_border
+    // Maximized + Up -> Top restores border; Top + Up -> None restores the
+    // saved free geometry and border.
+    let _ = snap_advance(mut s.model, 100u32, .Up, 3i32)
+    let c3 = fixture_client(s, 100u32)
+    assert c3.snap == .Top
+    assert c3.border_width == 3
+    let fx_none = snap_advance(mut s.model, 100u32, .Up, 3i32)
+    let c4 = fixture_client(s, 100u32)
+    assert c4.snap == .None
+    assert c4.border_width == 3
+    assert c4.geo == free
+    let saw_none_configure = false
+    let saw_none_warp = false
+    for e in fx_none.view_of() {
+        match e.clone() {
+            .Configure { win, rect } => if win == 100u32 && rect == free { saw_none_configure = true },
+            .WarpPointer { x, y } => {
+                if x == Rect.center_x(free) && y == Rect.center_y(free) { saw_none_warp = true }
+            }
+            _ => {}
+        }
+    }
+    assert saw_none_configure && saw_none_warp
+}
+
+test "reset snap restores saved geometry border and raise" {
+    let s = floating_fixture_state()
+    let free = Rect { x: 100i32, y: 100i32, w: 320i32, h: 180i32 }
+    assert s.model.add_client(1u64, floating_snap_fixture_client(101u32, free, 4i32))
+    let _ = snap_advance(mut s.model, 101u32, .Left, 4i32)
+    let _ = snap_advance(mut s.model, 101u32, .Left, 4i32)
+    let snapped = fixture_client(s, 101u32)
+    assert snapped.snap == .Maximized && snapped.border_width == 0
+    // Add another client after the snap so the raise is observable.
+    let other = floating_snap_fixture_client(102u32, Rect { x: 10, y: 10, w: 100, h: 100 }, 3i32)
+    assert s.model.add_client(1u64, other)
+    let fx = reset_snap(mut s.model, 101u32)
+    let restored = fixture_client(s, 101u32)
+    assert restored.snap == .None
+    assert restored.border_width == 4
+    assert restored.geo == free
+    match restored.saved_float {
+        .Some(sf) => assert sf.rect == free,
+        .None => assert false,
+    }
+    let z = s.model.monitors[0].z_order.clone()
+    assert z[z.len() - 1u64] == 101u32
+    let raised = false
+    let bordered = false
+    let configured = false
+    for e in fx.view_of() {
+        match e.clone() {
+            .RaiseWin(w) => if w == 101u32 { raised = true },
+            .SetBorder { win, width } => if win == 101u32 && width == 4i32 { bordered = true },
+            .Configure { win, rect } => if win == 101u32 && rect == free { configured = true },
+            _ => {}
+        }
+    }
+    assert raised && bordered && configured
+    // An unsnapped window is a no-op.
+    assert reset_snap(mut s.model, 101u32).is_empty()
+}
+
+test "resizing a snapped float restores free geometry border first" {
+    let s = floating_fixture_state()
+    let free = Rect { x: 120i32, y: 90i32, w: 300i32, h: 200i32 }
+    assert s.model.add_client(1u64, floating_snap_fixture_client(103u32, free, 3i32))
+    let _ = snap_advance(mut s.model, 103u32, .Left, 3i32)
+    let _ = snap_advance(mut s.model, 103u32, .Left, 3i32)
+    assert fixture_client(s, 103u32).snap == .Maximized
+    let fx = float_resize_step(mut s.model, 103u32, 40i32, 0i32)
+    let c = fixture_client(s, 103u32)
+    assert c.snap == .None
+    assert c.border_width == 3
+    assert c.geo == Rect { x: 120i32, y: 90i32, w: 340i32, h: 200i32 }
+    match c.saved_float {
+        .Some(sf) => assert sf.rect == c.geo,
+        .None => assert false,
+    }
+    let bordered = false
+    let last_rect = Rect { x: 0, y: 0, w: 0, h: 0 }
+    for e in fx.view_of() {
+        match e.clone() {
+            .SetBorder { win, width } => if win == 103u32 && width == 3i32 { bordered = true },
+            .Configure { win, rect } => if win == 103u32 { last_rect = rect },
+            _ => {}
+        }
+    }
+    assert bordered
+    assert last_rect == c.geo
+}
+
+test "moving a snapped float restores free geometry border first" {
+    let s = floating_fixture_state()
+    let free = Rect { x: 200i32, y: 120i32, w: 260i32, h: 160i32 }
+    assert s.model.add_client(1u64, floating_snap_fixture_client(104u32, free, 3i32))
+    let _ = snap_advance(mut s.model, 104u32, .Left, 3i32)
+    let _ = snap_advance(mut s.model, 104u32, .Left, 3i32)
+    assert fixture_client(s, 104u32).snap == .Maximized
+    let fx = float_move_step(mut s.model, 104u32, 40i32, 10i32)
+    let c = fixture_client(s, 104u32)
+    assert c.snap == .None
+    assert c.border_width == 3
+    assert c.geo == Rect { x: 240i32, y: 130i32, w: 260i32, h: 160i32 }
+    let bordered = false
+    for e in fx.view_of() {
+        match e.clone() {
+            .SetBorder { win, width } => if win == 104u32 && width == 3i32 { bordered = true },
+            _ => {}
+        }
+    }
+    assert bordered
+}
+
+test "manage client adopts window props aspect hints" {
+    let s = floating_fixture_state()
+    let p = WindowProps.new(110u32)
+    p.class_name = "VideoPlayer".clone()
+    p.geo = Rect { x: 20i32, y: 20i32, w: 320i32, h: 180i32 }
+    p.size_hints_valid = true
+    p.min_aspect = 4i32.to_f32() / 3i32.to_f32()
+    p.max_aspect = 16i32.to_f32() / 9i32.to_f32()
+    let _ = manage_client(mut s, p, 0u64)
+    let c = fixture_client(s, 110u32)
+    assert c.size_hints_valid
+    assert c.min_aspect == 4i32.to_f32() / 3i32.to_f32()
+    assert c.max_aspect == 16i32.to_f32() / 9i32.to_f32()
+}

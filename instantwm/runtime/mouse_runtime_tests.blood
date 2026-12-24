@@ -2726,6 +2726,115 @@ test "floating drag resize clamps at the minimum size without moving anchors" {
     assert x3 == 100i32 && w3 == 1i32
 }
 
+fn mouse_fixture_set_client_hints(
+    mut s: CoreState, win: u32, hints: SizeHints, min_aspect: f32, max_aspect: f32,
+) {
+    let c = match managed_client_of(s.model, win) { .Some(c) => c, .None => return }
+    c.size_hints_valid = true
+    c.size_hints = hints
+    c.min_aspect = min_aspect
+    c.max_aspect = max_aspect
+    let _ = Model.update_client(mut s.model, win, move c)
+}
+
+test "hover float resize enforces min max increments aspect and anchors edges" {
+    let s = mouse_fixture_state()
+    mouse_fixture_add_floating(mut s, 9u32, Rect { x: 100i32, y: 100i32, w: 400i32, h: 200i32 })
+    mouse_fixture_set_client_hints(
+        mut s, 9u32,
+        SizeHints {
+            min_width: 200, min_height: 100, max_width: 500, max_height: 400,
+            width_inc: 25, height_inc: 25, base_width: 0, base_height: 0,
+        },
+        1.5, 2.5,
+    )
+    // Right edge grows past max width and max aspect: width clamps to the
+    // 2.5 ratio (500) and snaps to 25 px increments, origin fixed.
+    let right = match float_drag_begin(
+        s, 9u32, 3u8,
+        FloatDragKind.Resize(ResizeEdges { left: false, right: true, top: false, bottom: false }),
+        Point { x: 500i32, y: 200i32 },
+    ) { .Some(d) => d, .None => { assert false; return } }
+    let rg = float_drag_applied_geometry(s, right, Point { x: 650i32, y: 200i32 })
+    assert rg == Rect { x: 100i32, y: 100i32, w: 500i32, h: 200i32 }
+
+    // Left edge drag keeps the opposite (right) edge anchored and moves the
+    // origin when the constrained width shrinks.
+    let left = match float_drag_begin(
+        s, 9u32, 3u8,
+        FloatDragKind.Resize(ResizeEdges { left: true, right: false, top: false, bottom: false }),
+        Point { x: 100i32, y: 200i32 },
+    ) { .Some(d) => d, .None => { assert false; return } }
+    let lg = float_drag_applied_geometry(s, left, Point { x: -100i32, y: 200i32 })
+    assert lg == Rect { x: 0i32, y: 100i32, w: 500i32, h: 200i32 }
+
+    // Top edge drag: height clamps to min_aspect (400 / 1.5 rounded), snaps
+    // to increment 25, and anchors the bottom edge.
+    let top = match float_drag_begin(
+        s, 9u32, 3u8,
+        FloatDragKind.Resize(ResizeEdges { left: false, right: false, top: true, bottom: false }),
+        Point { x: 250i32, y: 100i32 },
+    ) { .Some(d) => d, .None => { assert false; return } }
+    let tg = float_drag_applied_geometry(s, top, Point { x: 250i32, y: 0i32 })
+    assert tg == Rect { x: 100i32, y: 50i32, w: 400i32, h: 250i32 }
+
+    // Unconstrained clients keep the raw delta geometry unchanged.
+    let free = mouse_fixture_state()
+    mouse_fixture_add_floating(mut free, 9u32, Rect { x: 100i32, y: 100i32, w: 400i32, h: 200i32 })
+    let d_free = match float_drag_begin(
+        free, 9u32, 3u8, FloatDragKind.Resize(ResizeEdges.none()),
+        Point { x: 0i32, y: 0i32 },
+    ) { .Some(d) => d, .None => { assert false; return } }
+    assert float_drag_applied_geometry(free, d_free, Point { x: 0i32, y: 0i32 })
+        == Rect { x: 100i32, y: 100i32, w: 400i32, h: 200i32 }
+}
+
+test "constrain resize rect anchors left and top edges" {
+    let c = Client.new(9u32)
+    c.size_hints_valid = true
+    c.size_hints = SizeHints {
+        min_width: 200, min_height: 100, max_width: 300, max_height: 200,
+        width_inc: 0, height_inc: 0, base_width: 0, base_height: 0,
+    }
+    let raw = Rect { x: 0i32, y: 50i32, w: 500i32, h: 300i32 }
+    // Right/bottom edges keep top-left fixed.
+    let rb = constrain_resize_rect(c.clone(), raw, ResizeEdges { left: false, right: true, top: false, bottom: true })
+    assert rb == Rect { x: 0i32, y: 50i32, w: 300i32, h: 200i32 }
+    // Left/top edges adjust the origin so right/bottom stay anchored.
+    let lt = constrain_resize_rect(c.clone(), raw, ResizeEdges { left: true, right: false, top: true, bottom: false })
+    assert lt == Rect { x: 200i32, y: 150i32, w: 300i32, h: 200i32 }
+    // Unconstrained client bypasses every clamp.
+    let plain = Client.new(9u32)
+    assert constrain_resize_rect(plain, raw, ResizeEdges { left: true, right: false, top: true, bottom: false }) == raw
+}
+
+test "float drag on a snapped client restores free geometry border on first apply" {
+    let s = mouse_fixture_state()
+    mouse_fixture_add_floating(mut s, 9u32, Rect { x: 0i32, y: 30i32, w: 394i32, h: 540i32 })
+    let c = match managed_client_of(s.model, 9u32) { .Some(c) => c, .None => return }
+    let work = Monitor.work_rect(s.model.monitors[0].clone())
+    let free = Rect { x: 200i32, y: 150i32, w: 300i32, h: 200i32 }
+    c.snap = .Left
+    c.border_width = 0i32
+    c.old_border_width = 3i32
+    c.saved_float = Option<SavedFloatingGeometry>.Some(SavedFloatingGeometry {
+        rect: free,
+        reference_work: work,
+    })
+    let _ = Model.update_client(mut s.model, 9u32, move c)
+    let d = match float_drag_begin(
+        s, 9u32, 1u8,
+        FloatDragKind.Resize(ResizeEdges { left: false, right: true, top: false, bottom: false }),
+        Point { x: 500i32, y: 250i32 },
+    ) { .Some(d) => d, .None => { assert false; return } }
+    assert d.start_geo == free
+    let _ = float_drag_apply(mut s, d, Point { x: 520i32, y: 250i32 })
+    let after = match managed_client_of(s.model, 9u32) { .Some(c) => c, .None => { assert false; return } }
+    assert after.snap == .None
+    assert after.border_width == 3i32
+    assert after.geo == Rect { x: 200i32, y: 150i32, w: 320i32, h: 200i32 }
+}
+
 test "floating drag begin, apply and release update the model and save geometry" {
     let s = mouse_fixture_state()
     mouse_fixture_add_floating(mut s, 9u32, Rect { x: 100i32, y: 100i32, w: 300i32, h: 200i32 })
@@ -3296,6 +3405,145 @@ test "super shift right drag preserves aspect ratio" {
             target: ButtonTarget.Client(9u32), button: 3u8, x: 200i32, y: 150i32,
         })
         assert rt.float_drag.is_none()
+        Runtime.close(move rt)
+    }
+}
+
+test "tree resize keeps weight policy with client size hints present" {
+    let s = mouse_fixture_tiled_state()
+    let c = match managed_client_of(s.model, 2u32) { .Some(c) => c, .None => return }
+    c.size_hints_valid = true
+    c.size_hints = SizeHints {
+        min_width: 250, min_height: 120, max_width: 500, max_height: 400,
+        width_inc: 10, height_inc: 10, base_width: 0, base_height: 0,
+    }
+    c.min_aspect = 1.5
+    c.max_aspect = 1.5
+    let _ = Model.update_client(mut s.model, 2u32, move c)
+    let slot = mouse_fixture_slot(s, 2u32)
+    let p = Point { x: slot.x + 2i32, y: Rect.center_y(slot) }
+    let edges = tiled_resize_edges_at(s, 2u32, p)
+    assert ResizeEdges.any(edges)
+    let d = match tiled_resize_begin(s, 2u32, 1u8, edges, p) {
+        .Some(d) => d,
+        .None => { assert false; return }
+    }
+    let before = mouse_fixture_slot(s, 2u32)
+    let _ = tiled_resize_motion(mut s, move d, Point { x: p.x - 60i32, y: p.y })
+    let after = mouse_fixture_slot(s, 2u32)
+    assert after.w > before.w
+    let c2 = match managed_client_of(s.model, 2u32) { .Some(c) => c, .None => { assert false; return } }
+    assert c2.size_hints_valid && c2.size_hints.min_width == 250
+    assert c2.min_aspect == 1.5 && c2.max_aspect == 1.5
+}
+
+test "title right drag resize enforces hints and keeps origin anchored" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mouse_fixture_title_bar_state()
+        let win = bar_client_order(s.model, 1u64)[0]
+        let (mi, ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => { assert false; return } }
+        let monitor = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => { assert false; return } }
+        let c = match monitor.clients.get_cloned(ci) { .Some(c) => c, .None => { assert false; return } }
+        c.mode.placement = .Floating
+        c.geo = Rect { x: 100i32, y: 100i32, w: 400i32, h: 200i32 }
+        c.border_width = 3i32
+        c.old_border_width = 3i32
+        c.size_hints_valid = true
+        c.size_hints = SizeHints {
+            min_width: 200, min_height: 100, max_width: 500, max_height: 400,
+            width_inc: 25, height_inc: 25, base_width: 0, base_height: 0,
+        }
+        c.min_aspect = 1.0
+        c.max_aspect = 3.0
+        monitor.clients = clients_replace_at(std.mem.take(mut monitor.clients), ci, c)
+        let _ = Model.update_monitor_at(mut s.model, mi, move monitor)
+        let x = mouse_fixture_title_cell_x(s, win)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Bar(10u32), button: 3u8, x, y: 5, mods: 0u16,
+        })
+        // Crossing the threshold switches to the bottom-right resize handle.
+        let _ = handle_event(mut rt, .Motion { x: x + 20i32, y: 5 })
+        let anchor = match rt.pointer.title_drag {
+            .Some(d) => {
+                assert d.phase == TitleDragPhase.Moving
+                assert d.move_kind == TitleMoveKind.Resize
+                assert d.resize_edges.right && d.resize_edges.bottom
+                d.move_start
+            }
+            .None => { assert false; return }
+        }
+        // Raw 550x300 is clamped by max_width 500 and 25 px increments; the
+        // right/bottom origin stays fixed.
+        let p = Point { x: anchor.x + 150i32, y: anchor.y + 100i32 }
+        let _ = handle_event(mut rt, .Motion { x: p.x, y: p.y })
+        match managed_client_of(rt.state.model, win) {
+            .Some(after) => assert after.geo == Rect { x: 100i32, y: 100i32, w: 500i32, h: 300i32 },
+            .None => assert false,
+        }
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Bar(10u32), button: 3u8, x: p.x, y: p.y,
+        })
+        Runtime.close(move rt)
+    }
+}
+
+test "title drag of snapped float restores free geometry and border" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = mouse_fixture_title_bar_state()
+        let win = bar_client_order(s.model, 1u64)[0]
+        let free = Rect { x: 100i32, y: 100i32, w: 200i32, h: 100i32 }
+        let (mi, ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => { assert false; return } }
+        let monitor = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => { assert false; return } }
+        let c = match monitor.clients.get_cloned(ci) { .Some(c) => c, .None => { assert false; return } }
+        c.mode.placement = .Floating
+        c.geo = Rect { x: 0i32, y: 30i32, w: 394i32, h: 540i32 }
+        c.snap = .Left
+        c.border_width = 0i32
+        c.old_border_width = 3i32
+        c.saved_float = Option<SavedFloatingGeometry>.Some(SavedFloatingGeometry {
+            rect: free,
+            reference_work: Monitor.work_rect(monitor.clone()),
+        })
+        monitor.clients = clients_replace_at(std.mem.take(mut monitor.clients), ci, c)
+        let _ = Model.update_monitor_at(mut s.model, mi, move monitor)
+        let x = mouse_fixture_title_cell_x(s, win)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Bar(10u32), button: 1u8, x, y: 5, mods: 0u16,
+        })
+        // Leaving the strip crosses the threshold and starts the free move;
+        // reset_snap restores the saved free rectangle and border first.
+        let _ = handle_event(mut rt, .Motion { x, y: 105i32 })
+        let anchor = match rt.pointer.title_drag {
+            .Some(d) => {
+                assert d.phase == TitleDragPhase.Moving
+                assert d.move_kind == TitleMoveKind.Free
+                d.move_start
+            }
+            .None => { assert false; return }
+        }
+        match managed_client_of(rt.state.model, win) {
+            .Some(after) => {
+                assert after.snap == .None
+                assert after.border_width == 3i32
+                assert after.geo == free
+            }
+            .None => assert false,
+        }
+        let p = Point { x: anchor.x + 30i32, y: anchor.y + 20i32 }
+        let _ = handle_event(mut rt, .Motion { x: p.x, y: p.y })
+        match managed_client_of(rt.state.model, win) {
+            .Some(after) => {
+                assert after.snap == .None
+                assert after.border_width == 3i32
+                assert after.geo == Rect { x: 130i32, y: 120i32, w: 200i32, h: 100i32 }
+            }
+            .None => assert false,
+        }
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Bar(10u32), button: 1u8, x: p.x, y: p.y,
+        })
         Runtime.close(move rt)
     }
 }

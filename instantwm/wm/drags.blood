@@ -200,6 +200,26 @@ pub fn drag_resize_axis(
     }
 }
 
+/// Constrain an interactive resize rectangle to a client's ICCCM hints and
+/// aspect bounds. Ending edges (right/bottom) leave the origin fixed; starting
+/// edges (left/top) move the origin so the opposite edge stays anchored.
+/// Unconstrained clients return `raw` unchanged, preserving the existing raw
+/// delta policy.
+pub fn constrain_resize_rect(c: Client, raw: Rect, edges: ResizeEdges) -> Rect {
+    let has_aspect = c.min_aspect > 0.0 && c.max_aspect > 0.0
+    if !c.size_hints_valid && !has_aspect { return raw }
+    let hints = if c.size_hints_valid { c.size_hints } else { SizeHints.empty() }
+    let size = SizeHints.constrain_with_aspect(
+        hints, raw.w, raw.h, c.min_aspect, c.max_aspect,
+    )
+    let out = raw
+    out.w = size.w
+    out.h = size.h
+    if edges.left && !edges.right { out.x = Rect.right(raw) - size.w }
+    if edges.top && !edges.bottom { out.y = Rect.bottom(raw) - size.h }
+    out
+}
+
 /// Geometry an active drag produces at root pointer `p`.
 pub fn float_drag_geometry(d: FloatDrag, p: Point) -> Rect {
     let dx = p.x - d.start_pointer.x
@@ -249,7 +269,8 @@ pub fn float_drag_geometry(d: FloatDrag, p: Point) -> Rect {
 
 /// Geometry of an active drag at root pointer `p`, with the shared move
 /// policy applied: floating moves get the bar snap and work-area edge snap;
-/// resizes stay raw (Rust apply_move_drag_motion handles only Move).
+/// resizes apply the client's size hints/aspect bounds and keep the anchored
+/// opposite edge fixed. Raw geometry is unchanged for unconstrained clients.
 pub fn float_drag_applied_geometry(s: CoreState, d: FloatDrag, p: Point) -> Rect {
     match d.kind {
         .Move => {
@@ -260,7 +281,33 @@ pub fn float_drag_applied_geometry(s: CoreState, d: FloatDrag, p: Point) -> Rect
             let pos = move_drag_position(s, d.start_geo, d.start_pointer, p, border)
             Rect { x: pos.x, y: pos.y, w: d.start_geo.w, h: d.start_geo.h }
         }
-        .Resize(_) | .ResizeAspect => float_drag_geometry(d, p),
+        .Resize(edges) => {
+            let raw = float_drag_geometry(d, p)
+            match managed_client_of(s.model, d.win) {
+                .Some(c) => constrain_resize_rect(c, raw, edges),
+                .None => raw,
+            }
+        }
+        .ResizeAspect => {
+            let raw = float_drag_geometry(d, p)
+            match managed_client_of(s.model, d.win) {
+                .Some(c) => {
+                    let has_aspect = c.min_aspect > 0.0 && c.max_aspect > 0.0
+                    if !c.size_hints_valid && !has_aspect {
+                        raw
+                    } else {
+                        let hints = if c.size_hints_valid { c.size_hints } else { SizeHints.empty() }
+                        let aspect = constrain_aspect_size(
+                            hints, c.min_aspect, c.max_aspect,
+                            Size { w: raw.w, h: raw.h },
+                        )
+                        let aspect_rect = Rect { x: raw.x, y: raw.y, w: aspect.w, h: aspect.h }
+                        constrain_resize_rect(c, aspect_rect, ResizeEdges.none())
+                    }
+                }
+                .None => raw,
+            }
+        }
     }
 }
 
@@ -272,8 +319,24 @@ pub fn float_drag_begin(
         .Some(c) => c,
         .None => return Option<FloatDrag>.None,
     };
+    // Direct aspect-drag starts (runtime/input.blood) cannot emit reset_snap
+    // effects before begin; start from the resolved free rect and let the
+    // first apply clear the snap (hover/title/key paths reset up front).
+    let mut_geo = c.geo
+    if c.snap != .None && ClientMode.is_normal_floating(c.mode) {
+        let work = match Model.monitor_of_client(s.model, win) {
+            .Some(id) => match monitor_by_id(s.model, id) {
+                .Some(mon) => Monitor.work_rect(mon),
+                .None => Rect { x: 0, y: 0, w: 1, h: 1 },
+            },
+            .None => Rect { x: 0, y: 0, w: 1, h: 1 },
+        }
+        let cc = c.clone()
+        cc.border_width = Client.restored_border_width(cc)
+        mut_geo = Client.resolve_float_rect(cc, work)
+    }
     Option<FloatDrag>.Some(FloatDrag {
-        win, button, kind, start_geo: c.geo, start_pointer: start,
+        win, button, kind, start_geo: mut_geo, start_pointer: start,
     })
 }
 
@@ -287,6 +350,13 @@ pub fn float_drag_matches_button(d: FloatDrag, button: u8) -> bool {
 /// tracked geometry and return the `Configure` effect when it changed. Pure
 /// policy; the runtime glue forwards the effect and projects the cursor.
 pub fn float_drag_apply(mut s: CoreState, d: FloatDrag, p: Point) -> Option<Effect> {
+    let was_snapped = match managed_client_of(s.model, d.win) {
+        .Some(c) => c.snap != .None,
+        .None => false,
+    }
+    if was_snapped {
+        let _ = reset_snap(mut s.model, d.win)
+    }
     let geo = float_drag_applied_geometry(s, d, p)
     let (mi, ci) = match Model.client_location(s.model, d.win) {
         .Some(v) => v,
@@ -300,7 +370,14 @@ pub fn float_drag_apply(mut s: CoreState, d: FloatDrag, p: Point) -> Option<Effe
         .Some(c) => c,
         .None => return Option<Effect>.None,
     }
-    if c.geo == geo { return Option<Effect>.None }
+    if c.geo == geo {
+        if was_snapped {
+            // A no-motion apply on a snapped window still projects the
+            // restored free geometry after clearing snap.
+            return Option<Effect>.Some(.Configure { win: d.win, rect: geo })
+        }
+        return Option<Effect>.None
+    }
     let cc = c
     Client.update_geometry(mut cc, geo)
     let _ = Model.update_client_at(mut s.model, mi, ci, move cc)
@@ -398,17 +475,25 @@ pub fn begin_float_move_drag(
     mut rt: Runtime, win: u32, button: u8, p: Point,
 ) -> Option<Vec<Effect>> needs { Backend } {
     clear_hover_offer(mut rt)
+    // A snapped window restores its free geometry/border/raise before the
+    // move begins (Rust begin_move_drag -> reset_snap).
+    let fx = reset_snap(mut rt.state.model, win)
     match float_drag_begin(rt.state, win, button, FloatDragKind.Move, p) {
         .Some(d) => {
             rt.float_drag = Option<FloatDrag>.Some(d)
             let shape = float_drag_cursor(d)
             set_pointer_cursor(mut rt, shape)
             Backend.grab_drag_pointer(shape)
-            Option<Vec<Effect>>.Some(hover_focus_raise(mut rt, win))
+            for e in hover_focus_raise(mut rt, win).view_of() { fx.push(e.clone()) }
+            Option<Vec<Effect>>.Some(fx)
         }
         .None => {
             restore_pointer_cursor(mut rt)
-            Option<Vec<Effect>>.None
+            if fx.is_empty() {
+                Option<Vec<Effect>>.None
+            } else {
+                Option<Vec<Effect>>.Some(fx)
+            }
         }
     }
 }
@@ -439,17 +524,25 @@ pub fn commit_hover_press_plan(
         },
         .Resize { win, edges } => {
             clear_hover_offer(mut rt)
+            // Resizing a snapped float restores its free geometry/border
+            // before the drag starts (Rust reset_snap semantics).
+            let fx = reset_snap(mut rt.state.model, win)
             match float_drag_begin(rt.state, win, button, FloatDragKind.Resize(edges), p) {
                 .Some(d) => {
                     rt.float_drag = Option<FloatDrag>.Some(d)
                     let shape = float_drag_cursor(d)
                     set_pointer_cursor(mut rt, shape)
                     Backend.grab_drag_pointer(shape)
-                    Option<Vec<Effect>>.Some(hover_focus_raise(mut rt, win))
+                    for e in hover_focus_raise(mut rt, win).view_of() { fx.push(e.clone()) }
+                    Option<Vec<Effect>>.Some(fx)
                 }
                 .None => {
                     restore_pointer_cursor(mut rt)
-                    Option<Vec<Effect>>.None
+                    if fx.is_empty() {
+                        Option<Vec<Effect>>.None
+                    } else {
+                        Option<Vec<Effect>>.Some(fx)
+                    }
                 }
             }
         }

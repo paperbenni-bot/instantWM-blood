@@ -374,6 +374,73 @@ The Wayland/DRM adoption-prop and spawn-metadata residuals listed under `wt/audi
 - Verification: full VM picked=1299 executed=880 passed=880 refused=419 0 failures (exit 2); full native release under Xvfb picked=1299 executed=1287 passed=1287 refused=12 0 failures (exit 2); `blood check` ok; release build ok. Failing-before (temporary behavior-disable, restored): dropping pid/startup copy in conversion → 2/2 VM pending-context tests failed; dropping process identity → 2/2 VM spawn-env tests failed; portal plain `apply_effects` → native portal spawn test failed at the `XDG_ACTIVATION_TOKEN` assertion.
 - Residual/UX: Wayland activation-token startup id is attached only if the child activates the token before adoption props are read; otherwise Wayland launches match by exact peer pid (Rust additionally resolves descendant process groups from `/proc/PID/stat`). Startup pool tokens expire 5 s after session start and carry no startup id. `wayland_extra.c` was not in the edited owner set, so consumption is detected through the host `push_event` watcher, app-created tokens get expiry lazily on first prune, and expired activation is silently ignored per protocol. `INSTANTWM`/`INSTANTWM_BACKEND` are injected into child env only (not the WM's own process/D-Bus environment). Portal shortcut actions still bypass `intercept_menu_spawns`. Hardware DRM modeset/input paths remain TODO(hw).
 
+**Size hints/aspect + floating snap wave update (branch `wt/hints`, 2026-12-24, base `65616cf`):**
+M2 and M3 are implemented; the original evidence rows below remain the
+audit snapshot.
+- M2: `WindowProps`/`Client` now carry `min_aspect`/`max_aspect`; X11
+  `size_aspect_at` decodes `PAspect` min/max aspect words into ratios,
+  `read_props` populates them (including XWayland windows read through the
+  X11 backend), and `manage_client` adopts them
+  (`backend/x11_backend.blood`, `wm/manage.blood`). `SizeHints`
+  `constrain_with_aspect` and pure `constrain_aspect_size` enforce
+  min/max/increments/aspect (`core/types.blood`); interactive `FloatDrag`
+  free/aspect resizes, title-driven resizes (both ends of each axis) and
+  keyboard floating resize apply constraints and keep the anchored opposite
+  edge fixed when a left/top edge moves (`wm/drags.blood`,
+  `wm/title_drag.blood`, `wm/floating.blood`). Unconstrained clients keep
+  existing raw-delta geometry. `resize_selected_aspect` is a catalogued named
+  action (112 catalog entries, a Blood extension matching Rust
+  `ButtonAction::ResizeSelectedAspect`), validated by config binding lookup
+  and dispatching a hint/aspect-constrained resize of the selected float
+  (`wm/actions.blood`). `wm/qa_regression_tests.blood`'s tiled-fill policy is
+  unchanged: tree resize remains weight-based (Rust's tiled fill behavior).
+- M3: `snap_advance`/`change_snap` save free geometry on entry, save/restore
+  border width across `Maximized`, restore saved free geometry on `None`,
+  raise/configure (hint-constrained)/warp pointer and focus
+  (`wm/floating.blood`). `reset_snap` restores saved free geometry/border and
+  raises, and is invoked before resizing/moving a snapped float in
+  `float_resize_step`, `float_move_step`, hover `FloatDrag` move/resize
+  begin, `title_start_move`, and `resize_selected_aspect`.  `down_key`/
+  `up_key` actions now call `snap_advance_state` (change_snap + focus) when
+  the selected monitor is not in a tiling presentation, matching Rust
+  `alt_tab_key` in the Floating lens; tiled lenses keep focus-stack cycling.
+- Tests: `core/types_tests.blood` (hint/aspect/constraint pure),
+  `backend/x11_backend_tests.blood` (`PAspect` decode, aspect-only validity),
+  `wm/floating_tests.blood` (manage aspect adoption, snap cycles/saved
+  geometry/border, reset raise, snapped resize/move restoration),
+  `runtime/mouse_runtime_tests.blood` (hover free/aspect constraints and
+  left/top anchoring, title right-drag constraints, tree resize with hints,
+  clicked-title snapped move), `wm/actions_tests.blood` (catalog count 112,
+  `resize_selected_aspect` dispatch + button lookup, `down_key`/`up_key` snap
+  cycle with focus/warp). Full VM: picked=1306, executed=891, refused=415,
+  0 failures; full native: picked=1306, executed=1294, refused=12, 0
+  failures; release build ok. Failing-before evidence (temporary
+  behavior-disable, source restored by hash): targeted M2/M3 VM filter
+  picked=17 executed=17 passed=4 failed=13 (all 12 new constraint/aspect/
+  action/snap cases plus the existing shared `size hints fixed and constrain`
+  case; tree-resize-with-hints stayed green); targeted native title tests
+  picked=2 executed=2 passed=0 failed=2 (title right-drag constraints and
+  snapped title move/reset).
+- Residual/UX: nested Wayland's `WmwlProps` host wire struct has only
+  min/max hints (no aspect fields; `backend/wayland.blood`/`wayland_host.h`
+  out of scope) and xdg-shell has no aspect hint, so aspect parsing is
+  X11/XWayland via the X11 backend only. `runtime/client_messages.blood`
+  (out of scope) copies `size_hints`/`is_fixed_size` on property refresh but
+  does not copy `WindowProps.min_aspect`/`max_aspect` into the client, so a
+  later `WM_NORMAL_HINTS` aspect change is not reapplied until re-manage.
+  Rust `SizeHints::constrain_size` has an inverted min-aspect condition
+  (`min_aspect < h/w`, `h = w * min_aspect`), while Rust's
+  `constrain_aspect_size` uses the correct `w/h` ratio; Blood implements the
+  `constrain_aspect_size` ratio math in both paths and flags the Rust
+  discrepancy rather than silently copying it. Rust `key_move` does not
+  reset snap, while Blood clears/restores snap on keyboard move per the
+  requested lifecycle (UX sanity note). Rust has no named snap action; the
+  inherited `down_key`/`up_key` implicit snap behavior in floating layouts is
+  wired as-is. `resize_selected_aspect` as a named action grows an
+  already-floating window by `FLOAT_STEP_PX` preserving the current or
+  declared ratio; Rust only has the mouse-drag aspect action (the binding
+  path keeps the interactive `ResizeAspect` drag).
+
 ---
 
 ## 1. Executive summary
@@ -511,8 +578,8 @@ but semantics differ.
 | ID | Area | Class | Gap and evidence |
 |---|---|---|---|
 | M1 | menus | partial | In-process choosers open on key and bar-press paths (`runtime/runtime.blood:300-320,729-880`), but there is no pointer hit-test or click routing for chooser rows: `handle_button_press` has no `wm_menu` branch (`:885-950`) and `ui/menu_ui.blood` has no hit-test function. Actions still return `.Spawn` of `instantwm-window-menu`, `instantwm-layout-menu`, `instantwm-window-properties` (`wm/actions.blood:536-538,920-922`); key/bar paths intercept them, but IPC `RunAction` applies `pending_effects` through plain `apply_effects` with no intercept (`runtime/runtime.blood:1617-1620`), so IPC still spawns missing binaries. UX question: keyboard-only in-process choosers may be an intentional interim state. |
-| M2 | size hints / aspect | missing | `Client.min_aspect`/`max_aspect` exist (`core/model.blood:238-239,264-265`) but are never parsed or read. X11 `size_hints_at` ignores `HINT_P_ASPECT` and aspect words 11-14 (`backend/x11_backend.blood:391-414`); Wayland props only carry min/max (`backend/wayland.blood:407-425`). Rust enforces aspect with `constrain_aspect_size` (`src/mouse/resize.rs:47-75`, called `mouse/drag/interactive.rs:420`). Blood hover float resize uses raw deltas (`mouse_runtime.blood:725-745`), title right-resize ignores size hints and border anchoring (`:1903-1911`), and `ResizeSelectedAspect` has no implementation. |
-| M3 | floating snap state | partial | `snap_advance` (`wm/floating.blood:174-210`) has no caller (no snap action/keybinding wiring). `float_resize_step` sets `c.snap = .None` without restoring saved free geometry (`:152-170`); `title_start_move` similarly clears snap without restoring geometry/border (`mouse_runtime.blood:1845-1857`); Rust `reset_snap` restores geometry, border, raise, animation, pointer warp and focus (`src/floating/snap.rs:33-148`; called from `src/mouse/drag/title.rs:129-131`). |
+| M2 | size hints / aspect | missing → **fixed on `wt/hints`** | Original snapshot: `Client.min_aspect`/`max_aspect` exist (`core/model.blood:238-239,264-265`) but are never parsed or read. X11 `size_hints_at` ignores `HINT_P_ASPECT` and aspect words 11-14 (`backend/x11_backend.blood:391-414`); Wayland props only carry min/max (`backend/wayland.blood:407-425`). Rust enforces aspect with `constrain_aspect_size` (`src/mouse/resize.rs:47-75`, called `mouse/drag/interactive.rs:420`). Blood hover float resize uses raw deltas (`mouse_runtime.blood:725-745`), title right-resize ignores size hints and border anchoring (`:1903-1911`), and `ResizeSelectedAspect` has no implementation. **Update (`wt/hints`):** `size_aspect_at` decodes `PAspect` into `WindowProps`/`Client` `min_aspect`/`max_aspect` (`backend/x11_backend.blood`, `wm/manage.blood`); `SizeHints.constrain_with_aspect` + pure `constrain_aspect_size` enforce min/max/increments/aspect (`core/types.blood`); hover `FloatDrag` free/aspect resizes, title drag resizes (both axes, anchored opposite edges) and keyboard floating resize apply constraints (`wm/drags.blood`, `wm/title_drag.blood`, `wm/floating.blood`), keeping raw geometry for unconstrained clients and tree resize weights unchanged; named action `resize_selected_aspect` added to catalog/dispatch/config binding lookup (catalog 112) and resizes the selected float within hints/aspect. Residual: Wayland host `WmwlProps` has no aspect fields (xdg has no aspect hint); `runtime/client_messages.blood` refresh copies size hints but not aspect fields; Rust `constrain_size` min-aspect inversion corrected to `constrain_aspect_size` math (UX note). Tests: pure decode/constraint, adoption, hover/title/tree geometry, action dispatch. |
+| M3 | floating snap state | partial → **fixed on `wt/hints`** | Original snapshot: `snap_advance` (`wm/floating.blood:174-210`) has no caller (no snap action/keybinding wiring). `float_resize_step` sets `c.snap = .None` without restoring saved free geometry (`:152-170`); `title_start_move` similarly clears snap without restoring geometry/border (`mouse_runtime.blood:1845-1857`); Rust `reset_snap` restores geometry, border, raise, animation, pointer warp and focus (`src/floating/snap.rs:33-148`; called from `src/mouse/drag/title.rs:129-131`). **Update (`wt/hints`):** snap saves free geometry/border, cycles with hint-constrained configure/warp/focus and restores free rect/border on `None` (`snap_advance`/`change_snap`); `reset_snap` restores saved geometry/border and raises, called before snapped float resize/move (`float_resize_step`, `float_move_step`, hover FloatDrag begin, `title_start_move`, `resize_selected_aspect`); `down_key`/`up_key` wire `snap_advance_state` in Floating lenses with tiled focus-stack fallback matching Rust `alt_tab_key`. Residual/UX: Rust `key_move` did not reset snap (Blood does per lifecycle); Rust `reset_snap` restores geometry/border/raise while warp/focus belong to `change_snap`/callers; direct `RESIZE_ASPECT` drag started from `runtime/input.blood` (out of scope) resolves the free rect in `float_drag_begin` and clears snap/restores model border on its first apply, but the one-effect `float_drag_apply` seam emits only `Configure` (no separate `SetBorder` effect). Tests: snap cycle/border save, reset raise, snapped resize/move restore, direct float-drag snap reset, down/up action snap + focus/warp, existing floating drag tests. |
 | M4 | region selection (slop) | divergent | Blood draws the rectangle itself and spawns `slop_argv` with an extra positional geometry argument (`mouse_runtime.blood:3075-3077,3383-3399`); the gesture starts on press (`:3363-3371`) and does not consume asynchronous tool output or pin on release like Rust (`src/mouse/slop.rs:172-479`). Named `draw_window` only reconstitutes current geometry when reached through the action table (`wm/actions.blood:754-764`); only the key intercept/bar resize widget starts a real gesture (`runtime/runtime.blood:299-305`, `mouse_runtime.blood:2203-2212`). Verify tool contract for the extra positional arg; UX question if the self-drawn path is intentional. |
 | M5 | hide / unmanage | partial → **fixed on `wt/focus`** | `hide` action sets `is_hidden` and emits `UnmapWin` with no focus handoff or scratchpad hide path (`wm/actions.blood:816-828`); `unhide_all` only clears flags (`:830-847`); unmanage calls `focus_commit(None)` (H2). Rust `hide_for_user`/`hide_with_focus` (`src/client/visibility.rs:68-120`, used in `actions/named.rs:237`) selects a replacement focus and handles scratchpads. **Update:** `hide_client_with_focus`/`show_window_state` (`wm/manage.blood:305-345`) select a z-order/preferred replacement through `focus_resolve` and map on `unhide_all`; scratchpad hide/show/restore use `hide_scratchpad_state`/`scratchpad_show_focused`/`restore_scratchpad_to_tags_state` (`wm/floating.blood:685-860`); unmanage resolves replacement focus (`wm/manage.blood:245-275`). Protocol `WM_STATE`/offscreen parking remains H8. |
 | M6 | client rules / properties | partial | `PendingTmpRule` is accepted and stored by IPC (`ipc/ipc_server.blood:701-795`) but `manage_client` never calls `pending_tmp_take` (`wm/rules.blood:263` exists; `wm/manage.blood:113-121` only scans config rules). `launch_target` ignores pending launches and startup ids (`wm/manage.blood:43-61`; `wm/rules.blood:237`; X11 reads `_NET_STARTUP_ID` at `x11_backend.blood:1277-1279` and drops it). PropertyNotify calls `refresh_properties` (`runtime/runtime.blood:406-414,1214-1236`), which only updates title/hints/transient and always returns `[]`: no rule re-evaluation, urgency update, bar invalidation or transient stacking. Rust applies pending rules first (`src/client/rules.rs:190-235`) and re-runs rules/queues layout+bar on property changes (`:268-334`, transient at `:341+`). **Update (`wt/auditgaps`):** `manage_client` consumes matching `PendingTmpRule` before config rules and pending launch contexts by startup id/pid; `refresh_properties_outcome` applies metadata/urgency (`SetUrgency`)/never-focus/transient/dialog updates, re-runs config rules on title/class/instance changes without scratchpad promotion or pending-rule consumption, preserves tags/floating when unmatched, emits layout/bar invalidation (event handler sets dirty flags, re-resolves changed selection) and re-projects transient stacking; tests cover failing-before manage/property/urgency paths. **`wt/secicon`:** `refresh_properties` also updates/clears `Client` icon and sandbox metadata from backend props; `manage_client` matches explicit sandbox metadata rule fields (`Rule.matches_meta`; unsandboxed clients unchanged). Still open: config TOML parse keys for sandbox matchers and implicit sandbox app_id→class fallback policy. |

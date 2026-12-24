@@ -131,10 +131,69 @@ pub fn center_window(mut m: Model, win: u32) -> Vec<Effect> {
     [.Configure { win, rect: r }]
 }
 
+/// Constrain a floating rect's size to the client's hints/aspect bounds,
+/// leaving the position alone. Unconstrained clients keep `raw` unchanged.
+fn constrain_floating_size(c: Client, raw: Size) -> Size {
+    let has_aspect = c.min_aspect > 0.0 && c.max_aspect > 0.0
+    if !c.size_hints_valid && !has_aspect { return raw }
+    let hints = if c.size_hints_valid { c.size_hints } else { SizeHints.empty() }
+    SizeHints.constrain_with_aspect(hints, raw.w, raw.h, c.min_aspect, c.max_aspect)
+}
+
+/// Move `win` to the top of its owning monitor's persistent z-order.
+fn raise_client_in_monitor(mut m: Model, win: u32) {
+    let (mi, _) = match Model.client_location(m, win) { .Some(v) => v, .None => return }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return }
+    mon.raise_client(win)
+    let _ = Model.update_monitor_at(mut m, mi, move mon)
+}
+
+/// Rust `expect_selected_monitor().is_tiling_layout()`: Tiled/Maximized are
+/// tiling presentations; only the Floating lens is free-positioned.
+fn selected_monitor_is_tiling(m: Model) -> bool {
+    match Model.monitor_index(m, m.selected_mon) {
+        .Some(mi) => match m.monitors.get_cloned(mi) {
+            .Some(mon) => {
+                let sel = Monitor.selected_tags(mon.clone())
+                match mon.per_tag.lookup(sel) {
+                    .Some(pt) => pt.presentation != .Floating,
+                    .None => true,
+                }
+            }
+            .None => true,
+        }
+        .None => true,
+    }
+}
+
+/// Whether the monitor owning `win` currently presents the Floating lens.
+fn owning_monitor_is_floating(m: Model, win: u32) -> bool {
+    match Model.monitor_of_client(m, win) {
+        .Some(id) => match Model.monitor_index(m, id) {
+            .Some(mi) => match m.monitors.get_cloned(mi) {
+                .Some(mon) => {
+                    let sel = Monitor.selected_tags(mon.clone())
+                    match mon.per_tag.lookup(sel) {
+                        .Some(pt) => pt.presentation == .Floating,
+                        .None => false,
+                    }
+                }
+                .None => false,
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
 /// Keyboard floating move by a step, clamped inside the monitor rect.
+/// A snapped window first restores its saved free geometry/border (reset_snap
+/// semantics) so the move starts from the free rectangle.
 pub fn float_move_step(mut m: Model, win: u32, dx: i32, dy: i32) -> Vec<Effect> {
-    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
-    if !ClientMode.is_normal_floating(c.mode) { return [] }
+    let c0 = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
+    if !ClientMode.is_normal_floating(c0.mode) { return [] }
+    let effects = reset_snap(mut m, win)
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return effects }
     let mrect = monitor_rect_for_client(m.clone(), win)
     let r = c.geo
     r.x += dx
@@ -146,68 +205,172 @@ pub fn float_move_step(mut m: Model, win: u32, dx: i32, dy: i32) -> Vec<Effect> 
     Client.update_geometry(mut c, r)
     Client.save_floating_geometry(mut c, r, work_area_for_client(m.clone(), win))
     store_client(mut m, win, c)
-    [.Configure { win, rect: r }, .WarpPointer { x: Rect.center_x(r), y: Rect.center_y(r) }]
+    effects.push(.Configure { win, rect: r })
+    effects.push(.WarpPointer { x: Rect.center_x(r), y: Rect.center_y(r) })
+    effects
 }
 
-/// Keyboard floating resize by a step (resets snap first).
+/// Keyboard floating resize by a step (resets snap first, then constrains the
+/// new size to hints/aspect bounds).
 pub fn float_resize_step(mut m: Model, win: u32, dw: i32, dh: i32) -> Vec<Effect> {
-    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
-    if !ClientMode.is_normal_floating(c.mode) { return [] }
-    c.snap = .None
+    let c0 = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
+    if !ClientMode.is_normal_floating(c0.mode) { return [] }
+    let effects = reset_snap(mut m, win)
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return effects }
     let r = c.geo
     r.w += dw
     r.h += dh
     if r.w < 1 { r.w = 1 }
     if r.h < 1 { r.h = 1 }
-    if c.size_hints_valid {
-        let s = SizeHints.constrain(c.size_hints, r.w, r.h)
-        r.w = s.w
-        r.h = s.h
-    }
+    let size = constrain_floating_size(c.clone(), Size { w: r.w, h: r.h })
+    r.w = size.w
+    r.h = size.h
     Client.update_geometry(mut c, r)
     Client.save_floating_geometry(mut c, r, work_area_for_client(m.clone(), win))
     store_client(mut m, win, c)
-    [.Configure { win, rect: r }]
+    effects.push(.Configure { win, rect: r })
+    effects
 }
 
-/// Advance the snap position in a direction. Entering a snap saves the
-/// floating geometry; Maximized snap zeroes the border; None restores.
+/// Resize a selected floating client by `step` pixels of width while keeping
+/// its declared aspect range (or its current ratio when no aspect hint is
+/// set), then apply the full size-hint constraint (min/max/increments).
+pub fn resize_selected_aspect(mut m: Model, win: u32, step: i32) -> Vec<Effect> {
+    let c0 = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
+    if !ClientMode.is_normal_floating(c0.mode) { return [] }
+    let effects = reset_snap(mut m, win)
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return effects }
+    let step_w = if step <= 0 { FLOAT_STEP_PX } else { step }
+    let base_w = if c.geo.w < 1 { 1 } else { c.geo.w }
+    let base_h = if c.geo.h < 1 { 1 } else { c.geo.h }
+    let new_w = base_w + step_w
+    let raw_ratio = base_w.to_f32() / base_h.to_f32()
+    let target_ratio = if c.min_aspect > 0.0 && c.max_aspect > 0.0 {
+        if raw_ratio < c.min_aspect { c.min_aspect }
+        else if raw_ratio > c.max_aspect { c.max_aspect }
+        else { raw_ratio }
+    } else {
+        raw_ratio
+    }
+    let scaled_h = (new_w.to_f32() / target_ratio + 0.5).to_i32()
+    let new_h = if scaled_h < 1 { 1 } else { scaled_h }
+    let size = constrain_floating_size(c.clone(), Size { w: new_w, h: new_h })
+    let r = Rect { x: c.geo.x, y: c.geo.y, w: size.w, h: size.h }
+    if r == c.geo { return effects }
+    Client.update_geometry(mut c, r)
+    Client.save_floating_geometry(mut c, r, work_area_for_client(m.clone(), win))
+    store_client(mut m, win, c)
+    effects.push(.Configure { win, rect: r })
+    effects
+}
+
+/// Rust `reset_snap`: cancel the current snap, restoring the saved free
+/// floating rectangle, the saved border width, and raising the window. Does
+/// nothing for an unsnapped window, or for a tiled client while the selected
+/// monitor is in a tiling presentation (matching Rust's gate).
+pub fn reset_snap(mut m: Model, win: u32) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return effects }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return effects }
+    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return effects }
+    if c.snap == .None { return effects }
+    let is_floating = ClientMode.is_normal_floating(c.mode)
+    if !is_floating && selected_monitor_is_tiling(m.clone()) { return effects }
+    let mon2 = mon.clone()
+    mon2.raise_client(win)
+    c.snap = .None
+    c.border_width = Client.restored_border_width(c)
+    let border = c.border_width
+    let work = Monitor.work_rect(mon2.clone())
+    let r = Client.resolve_float_rect(c.clone(), work)
+    Client.update_geometry(mut c, r)
+    Client.save_floating_geometry(mut c, r, work)
+    mon2.clients = clients_replace_at(std.mem.take(mut mon2.clients), ci, c)
+    let _ = Model.update_monitor_at(mut m, mi, move mon2)
+    effects.push(.RaiseWin(win))
+    effects.push(.SetBorder { win, width: border })
+    effects.push(.Configure { win, rect: r })
+    effects.push(Model.border_color_effect(m, win))
+    effects
+}
+
+/// Advance the snap position in a direction (Rust `change_snap`). Entering a
+/// snap saves the free floating geometry; Maximized saves and zeroes the
+/// border; other targets restore the saved border; None restores the saved
+/// free geometry. Raises the window, configures the target (hint-constrained),
+/// warps the pointer to its center and returns the effects.
 pub fn snap_advance(mut m: Model, win: u32, dir: Direction, default_border: i32) -> Vec<Effect> {
-    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return [] }
-    if !ClientMode.is_normal_floating(c.mode) { return [] }
+    let _ = default_border
+    let effects: Vec<Effect> = []
+    let c0 = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return effects }
+    // Rust change_snap begins with leave_maximized. Clear a literal client
+    // maximization, restore the saved free rect when the placement is
+    // floating, and project the resulting protocol maximized atom.
+    if ClientMode.is_maximized(c0.mode) {
+        let lens_floating = owning_monitor_is_floating(m.clone(), win)
+        let floating_placement = c0.mode.placement == .Floating
+        let c1 = c0
+        c1.mode = ClientMode.with_maximized(c1.mode, false)
+        let r = Client.resolve_float_rect(c1.clone(), work_area_for_client(m.clone(), win))
+        if floating_placement {
+            Client.update_geometry(mut c1, r)
+            effects.push(.Configure { win, rect: r })
+        }
+        let vert = ClientMode.protocol_maximized(c1.mode, lens_floating)
+        store_client(mut m, win, c1)
+        effects.push(.SetMaximizedAtom { win, vert, horz: vert })
+    }
+    let c = match floating_client_by_window(m.clone(), win) { .Some(c) => c, .None => return effects }
+    if !ClientMode.is_normal_floating(c.mode) { return effects }
     let work = work_area_for_client(m.clone(), win)
     if c.snap == .None {
         Client.save_floating_geometry(mut c, c.geo, work)
     }
     let next = SnapPosition.next(c.snap, dir)
     c.snap = next
-    let effects: Vec<Effect> = []
     if next == .Maximized {
+        Client.save_border_width(mut c, c.border_width)
         c.border_width = 0
-        effects.push(.SetBorder { win, width: 0 })
     } else {
         c.border_width = Client.restored_border_width(c)
-        effects.push(.SetBorder { win, width: c.border_width })
     }
-    match SnapPosition.target_rect(next, c.border_width, work) {
-        .Some(r) => {
-            Client.update_geometry(mut c, r)
-            effects.push(.Configure { win, rect: r })
-            effects.push(.WarpPointer { x: Rect.center_x(r), y: Rect.center_y(r) })
-        }
-        .None => {
-            match c.saved_float {
-                .Some(s) => {
-                    Client.update_geometry(mut c, s.rect)
-                    effects.push(.Configure { win, rect: s.rect })
-                }
-                .None => {}
-            }
-        }
+    let target_raw = match SnapPosition.target_rect(next, c.border_width, work) {
+        .Some(r) => r,
+        .None => match c.saved_float {
+            .Some(s) => s.rect,
+            .None => c.geo,
+        },
     }
-    let _ = default_border
+    let size = constrain_floating_size(c.clone(), Size { w: target_raw.w, h: target_raw.h })
+    let r = Rect { x: target_raw.x, y: target_raw.y, w: size.w, h: size.h }
+    Client.update_geometry(mut c, r)
+    let border = c.border_width
     store_client(mut m, win, c)
+    raise_client_in_monitor(mut m, win)
+    effects.push(.RaiseWin(win))
+    effects.push(.SetBorder { win, width: border })
+    effects.push(.Configure { win, rect: r })
+    effects.push(.WarpPointer { x: Rect.center_x(r), y: Rect.center_y(r) })
     effects.push(Model.border_color_effect(m, win))
+    effects
+}
+
+/// Alias matching the Rust name for `snap_advance`.
+pub fn change_snap(mut m: Model, win: u32, dir: Direction, default_border: i32) -> Vec<Effect> {
+    snap_advance(mut m, win, dir, default_border)
+}
+
+/// State-level `change_snap`: snap then resolve/commit focus on `win`
+/// (Rust `change_snap` ends with `focus(ctx, Some(win))`).
+pub fn snap_advance_state(mut s: CoreState, win: u32, dir: Direction) -> Vec<Effect> {
+    let effects = snap_advance(mut s.model, win, dir, s.config.window.border_width)
+    let mon_id = match Model.monitor_of_client(s.model, win) { .Some(id) => id, .None => return effects }
+    let previous = CoreState.selected_window(s)
+    for e in focus_resolve_commit_previous(
+        mut s, mon_id, previous, Option<u32>.Some(win),
+    ).view_of() {
+        effects.push(e.clone())
+    }
     effects
 }
 
