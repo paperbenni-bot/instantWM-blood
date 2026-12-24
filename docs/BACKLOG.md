@@ -1,5 +1,59 @@
 # Queued work
 
+## Rust→Blood parity audit 2 follow-ups
+
+Source: `docs/RUST-PARITY-AUDIT-2.md` (function/behaviour audit at Blood
+`d582511`, Rust `dc307359`). Work the high-severity gaps first, each with a
+model/runtime regression test; mark UX questions for the user before encoding.
+
+- **Focus transaction layer**: route tag/view changes, unmanage, monitor
+  switch and modal state changes through `focus_resolve`/`finalize_view_change`;
+  assign `last_client` for `focus_last`; honor `ffm_float` and
+  `HoverTrigger::SceneChange` in hover focus and gate monitor selection.
+- **Move/drop + edge snap**: port `snap_window_to_monitor_edges`,
+  `resolve_move_drop`, `complete_move_drop`, `handle_bar_drop`; give float,
+  tiled and title drags one completion path with bar drop, monitor transfer,
+  free clamp and snap commit; add destination tests (bar/tag/drop/monitor
+  transfer) beyond geometry/cursor tests.
+- **Super+client drag parity**: implement thresholded client drag across X11,
+  Wayland and DRM; stop the X11 server-side drag bypass; fix the unreachable
+  Super+Shift+LMB chord and replace the hard-coded `chord_action` subset.
+- **X11 EWMH/ICCCM wave**: root/client properties (`_NET_CLIENT_LIST`,
+  `_NET_NUMBER_OF_DESKTOPS`, `_NET_CURRENT_DESKTOP`, `_NET_DESKTOP_NAMES`,
+  `_NET_WORKAREA`, `_NET_CLIENT_INFO`, `_NET_WM_DESKTOP` writes), `WM_STATE`
+  transitions, `WM_TAKE_FOCUS`, offscreen-parking visibility transactions,
+  focus-aware border schemes and X11 session environment export.
+- **Overview state/restore**: persist `window_order`, `restore_geometry`,
+  `active_window`, `last_pointer_position`; restore geometry on exit; wire
+  `overview_confirm` and card gestures/`follow_focus`; avoid emitting real
+  focus while hovered.
+- **Reload/config effects**: include-aware reload (drop plain `parse_config`
+  path), status restart, keyboard-layout init, fonts/colours, UI metric
+  resync, EWMH/focus refresh; expose/apply runtime `colors.*`, `keyboard.*`,
+  `input.*`, `monitors.*`; use parsed fields (`decor_hints`, `ffm_float`,
+  `menu_backend`, animation preview flags, cursor theme/size, per-monitor
+  `tag_slots`).
+- **Monitor/output application**: Wayland/DRM output-management apply; X11
+  mirror/scale/refresh/VRR/lid policy; hotplug monitor metrics; destroyed/
+  reconfigured bars on output changes.
+- **Keyboard layout**: call backend `set_keyboard_layout` instead of spawning
+  `setxkbmap` on Wayland/DRM; init on startup and reload.
+- **Wayland input/protocol surface**: touch delivery/emulation and WM gesture
+  capture, tablet-v2/pad, pointer gestures, input-method-v2, transient seat,
+  touchpad hints; remaining globals (`ext_workspace`, gamma, drm-lease,
+  image-copy-capture, security-context); finish output-management wiring and
+  toplevel-icon display.
+- **Systray/menus/bar**: embedded `StatusNotifierWatcher`, `menu_backend` /
+  instantmenu tray host, theme-first icon preference, XEmbed width reservation;
+  pointer row selection for in-process choosers and intercept menu spawns on
+  IPC `RunAction`; status-click mode reset; per-monitor `tag_slots`.
+- **Smaller parities**: size-hint/aspect constraints and `ResizeSelectedAspect`,
+  floating snap lifecycle (`change_snap`/`reset_snap`, restore border/geometry),
+  sidebar/bottom-bar gestures, hot corners, warp policy, spawn/hook env
+  (`DESKTOP_STARTUP_ID`, `INSTANTWM_HOOK_*`, `INSTANTWM_SOCKET`), spawn/tag-slide/
+  layout-preview animations with per-effect durations, `--print-config` full
+  template, logging.
+
 ## Adversarial client robustness wave (queued after the current worktrees land)
 
 Dispatch one or more subagents to write small adversarial X11 and Wayland

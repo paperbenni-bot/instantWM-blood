@@ -1,0 +1,427 @@
+# Rust → Blood parity audit 2: function and behaviour level
+
+Audit date: 2026-12-24.
+
+| Input | Revision | Snapshot |
+|---|---|---|
+| Rust original (read-only) | `dc307359` | `src/` 139,606 lines |
+| Blood port (`wt/audit2`) | `d582511` (Blood 0.0.22) | 62 production `.blood` files, 37,654 lines; 55 test files, 25,451 lines; 28 host `.c` files, 22,600 lines |
+| Previous audit (`PARITY.md`) | `cfd004c` | 53 commits behind `d582511` |
+
+Scope: static audit, no source edits and no Blood runtime commands. Line
+references are relative to the repo roots (`instantwm/...` in Blood,
+`src/...` in Rust) at those revisions. This document is the companion to
+`PARITY.md`; it supersedes the rows and claims marked "Audit 2" there.
+Everything here is evidence-based code inspection; items marked "UX question"
+are behaviour where the Rust contract is clear but the right product decision
+is worth confirming before encoding it in tests.
+
+---
+
+## 1. Executive summary
+
+The port is broad and has landed several large waves since `cfd004c`
+(XWayland, in-process choosers, X11 RandR apply, Wayland protocol wave 2,
+systray icon theme wiring, selection/DnD, floating hover drags). The main
+remaining problem is no longer missing modules; it is **missing call-site
+wiring and missing completion halves of interaction pipelines**.
+
+The biggest user-visible gaps found by this audit, in order:
+
+1. **Focus is not re-resolved on tag/view changes or lifecycle events**
+   (H1, H2). `view_tags` only mutates the model; monitor switches and
+   unmanaging a window call `focus_commit(None)` and clear focus; `focus_last`
+   is permanently dead because `last_client` is never assigned.
+2. **Move/drop and edge snapping are absent** (H4, H5). Rust's
+   `snap_window_to_monitor_edges`, `resolve_move_drop`, `complete_move_drop`
+   and `handle_bar_drop` have no Blood counterpart. Floating hover drags end
+   by saving geometry only: no bar drop, no monitor transfer, no snap commit.
+3. **Hover focus ignores the float and trigger policies** (H3).
+   `focus_follows_float_mouse` is parsed but unused, Enter focuses any window
+   when FFM is on, and monitor selection under the pointer happens even with
+   FFM off.
+4. **Super+drag is broken outside tiled windows** (H6). Wayland and DRM
+   `begin_interactive` are no-ops; X11 drags the server window directly with
+   no model/drop/snap update. The Super+Shift+LMB chord is unreachable and
+   `chord_action` hard-codes seven chords while ignoring config.
+5. **X11 EWMH/ICCCM protocol surface is missing** (H7, H8). No root
+   `_NET_*` properties, no client list/tag/desktop property sync, no
+   `WM_STATE` transitions or `WM_TAKE_FOCUS`, direct map/unmap instead of
+   offscreen parking, and a single border colour instead of focus-aware
+   border schemes.
+6. **Overview loses state on exit** (H9). Only tags/selection are saved;
+   moved card geometry is never restored, `overview_confirm` has no caller,
+   hover writes real `mon.selected`, direction focus emits real `FocusWin`,
+   and card gestures/`follow_focus` are absent.
+7. **Reload/config effects are incomplete** (H10, H11). Reload bypasses the
+   include-aware loader (dropping `includes`), never restarts the status
+   source, never re-inits keyboard layout or fonts/colours, and runtime
+   config get/set omits `colors`/`keyboard`/`input`/`monitors` while map
+   sections silently report success.
+8. **Monitor configuration is X11-only and partial** (H12). Wayland/DRM
+   keep the default no-op `apply_monitor_config`; X11 ignores mirror, scale,
+   refresh and VRR in its request mapping and has no lid policy; hotplug
+   monitors get default metrics and removed monitor bars are not destroyed.
+9. **Keyboard layout switching does not work on Wayland/DRM** (H13); Blood
+   always spawns `setxkbmap` instead of calling the backend keymap API.
+10. **Wayland touch/tablet/menu/protocol gaps remain** (H14, H15, M13).
+    Touch is silent in nested and only `TouchBegin` in DRM; tablet, pointer
+    gestures and input-method-v2 are missing. Systray has no embedded watcher,
+    ignores `systray.menu_backend`, reverses icon preference and never reserves
+    XEmbed tray width in the bar.
+
+---
+
+## 2. Why audit 1 missed snap/drop and the other gaps
+
+Audit 1 (`PARITY.md` at `cfd004c`) was a good module inventory but not a
+function/behaviour audit. The misses have concrete, repeatable causes:
+
+1. **Stale snapshot, no re-audit trigger.** `PARITY.md` audits `cfd004c`;
+   `d582511` is 53 commits later (the diff touches 228 files, +73,186/-15,312
+   lines in `instantwm/`). Landings such as title dragging (`206b48e`),
+   in-process menus / monitor apply / reload side effects (`a64ce3a`),
+   XWayland (`3101a21`), Wayland lifecycle (`e800e7a`), systray wiring
+   (`92ff09d`), selection/DnD (`b3ef5eb`) and floating hover drags
+   (`d582511`) are not reflected in it.
+2. **Public-surface extraction hides policy functions.** Rust's
+   `resolve_move_drop` is `pub(crate) fn` in `mouse/drag/move_drop.rs:81`;
+   `MoveDropTarget` is `pub(crate)` too (`:61`). A scan for public `pub fn`
+   names drops it. `snap_window_to_monitor_edges` is public
+   (`move_drop.rs:25`) but lives in a nested drag submodule that audit 1's
+   mouse walk never listed; `complete_move_drop` (`:254`) and
+   `handle_bar_drop` (`:172`) were similarly never enumerated.
+3. **Feature labels, not lifecycle semantics.** Audit 1's mouse row asked
+   checklist questions ("title drag?", "hover offers?", "bottom bar?",
+   "aspect resize?") and recorded the newly landed pieces (tiled reorder,
+   edge resize, slop, tag drag). It never walked the **move start → motion
+   → preview → finish/drop** state machine where destination resolution and
+   snap live (`src/mouse/drag/interactive.rs:280-482`).
+4. **Tests gave false confidence.** Blood's drag tests exercise pure geometry
+   and cursor selection (`drag_model_tests.blood`, `mouse_runtime_tests.blood`),
+   plus `title_bar_drop_plan` as a pure plan
+   (`mouse_runtime_tests.blood:1606-1618`). No test calls `finish_float_drag`
+   with a bar under the pointer, checks monitor transfer, or checks edge snap.
+   Rust's `move_drop.rs:405-650` has exactly those destination tests.
+5. **Presence was mistaken for wiring.** Several Rust behaviours are present
+   as Blood definitions but never called: `focus_resolve` has two non-test
+   callers, `overview_confirm` has none, `snap_advance` has none,
+   `ipc_reload` has none, `floating_edges_at` has none, and `last_client` is
+   never written. A symbol-presence check reports "present"; behaviour does
+   not.
+6. **No per-module function matrix.** Audit 1 listed 11 mouse capability
+   topics but did not compare each Rust handler's completion path, tests and
+   backend seam. A systematic function diff (Section 4 script) plus a
+   call-site check would have flagged `handle_bar_drop` and
+   `complete_move_drop` immediately.
+
+Corrective rule for future waves: audit **check-out/check-in pairs** (begin +
+motion + finish), **callee call sites** (who calls `focus_resolve`?), and
+**tests per policy** — not just module presence.
+
+---
+
+## 3. Ranked gaps
+
+Classification: **missing** = no implementation; **partial** = some path
+exists but completion/wiring differs; **divergent** = both sides have policy
+but semantics differ.
+
+### 3.1 High severity (user-visible core behaviour)
+
+| ID | Area | Class | Gap and evidence |
+|---|---|---|---|
+| H1 | tags → focus | missing | View changes never run a focus handoff. `view_tags` only edits `tag_set` (`instantwm/wm/tags.blood:13-21`); `.ViewTag`/`.ToggleViewTag`/`.SwapTags` return `[]` (`instantwm/wm/actions.blood:941-949`); bar tag release drops effects (`instantwm/runtime/mouse_runtime.blood:2274-2295`); `layout_all` never touches focus (`instantwm/wm/manage.blood:300-320`). Rust's `finalize_view_change` runs on every view change: EWMH props, `focus(ctx, None)`, bar invalidation, layout queue (`src/tags/view.rs:6-12,59-74,246`). |
+| H2 | focus lifecycle | missing | `focus_resolve` (`instantwm/wm/focus.blood:81-114`) has only two production callers (`ipc/ipc_server.blood:1453` and `wm/floating.blood:543`; otherwise only a benchmark). Most paths call `focus_commit(..., .None)`, which sets `mon.selected = None` instead of resolving MRU/first/modal: monitor switch (`wm/actions.blood:75`), unmanage (`wm/manage.blood:247`), empty-desktop click (`runtime/runtime.blood:939`), IPC monitor select/transfer (`ipc/ipc_server.blood:637,988`). Rust refreshes focus via `focus.rs:240-260,443-461` and `client/lifecycle.rs:70`. Modal redirect (`wm/focus.blood:54-76`) is skipped by direct commits; `_NET_WM_STATE_MODAL` only sets `is_modal` (`runtime/runtime.blood:1735-1744`) with no `update_modality`/`reconcile_modal_focus` (`src/focus.rs:69-79`). `CoreState.last_client` (`core/core_state.blood:42,68`) is never assigned, so `focus_last_client` (`wm/actions.blood:269-278`) always returns empty; Rust tracks/swaps it and shows scratchpads (`src/focus.rs:591-620`). |
+| H3 | focus → hover | divergent | `handle_motion` selects the monitor under the pointer unconditionally (`runtime/runtime.blood:1109-1117`); `handle_hover` focuses any managed client on Enter whenever `window.ffm != Off` (`runtime/runtime.blood:1192-1210`), ignoring `window.ffm_float` (`config/config.blood:202`; setter `config/config_runtime.blood:116`) and the floating/tiling and `HoverTrigger::SceneChange` guards in Rust `should_hover_focus`/`apply_hover_focus` (`src/focus.rs:317-437`; trigger rules `src/types/commands.rs:77-84`). Rust also gates monitor selection through `focus_follows_mouse.allows(trigger)` and skips it during overview/placement (`src/focus.rs:324-375`). |
+| H4 | mouse snap | missing | `snap_window_to_monitor_edges` (`src/mouse/drag/move_drop.rs:25-57`, called in `interactive.rs:360`) has no Blood equivalent. Floating hover move uses raw pointer delta (`runtime/mouse_runtime.blood:725-745`); `update_float_drag` only reconfigures/saves (`:817-851`); title free move only clamps into a work rect (`:1873-1923`). `floating_edges_at` (`:2359-2371`) is uncalled and keyed to `snap_threshold` rather than the resize band. |
+| H5 | mouse move/drop | missing | Rust `resolve_move_drop` (`move_drop.rs:81-110`), `complete_move_drop` (`:254-340`), `handle_bar_drop` (`:172-251`) and `update_bar_hover_simple`/`clear_bar_hover` (`:131-170`) are absent. Blood `finish_float_drag` only saves geometry (`mouse_runtime.blood:834-851`) — no bar drop, destination monitor transfer, free-rect clamp, tiling/tag action or snap commit. `finish_tiled_move` only applies tree insertion (`:3332-3342`) and has no bar-drop path. `title_apply_bar_drop` (`:2057-2102`) is partial: `Tile { monitor_id }` discards the id (`:2093-2099`), free `.None` drops never transfer monitors, and bar hover is not updated during float/tiled drags. Rust's destination tests live at `move_drop.rs:405-650`. |
+| H6 | mouse Super drag / chords | divergent | `client_press` routes Super+LMB/RMB on non-tiled paths to `Backend.begin_interactive` (`runtime/runtime.blood:1003-1016`). Wayland (`backend/wayland_backend.blood:238-243`) and DRM (`wayland_drm.blood:1351-1355`) implement it as a no-op; X11 drags the X window directly from server geometry (`x11_backend.blood:641-658,1474-1482`) without updating the model, drop destination, snap, focus or layout. The Super+Shift+LMB chord (`runtime/runtime.blood:1068`, intended for toggling floating) is unreachable because the Super branch returns first. `chord_action` ignores `cfg` and hard-codes 7 client/root chords (`runtime/runtime.blood:1062-1077`); `compiled_mouse_binds` registers 7 grabs (`mouse_runtime.blood:1228-1238`) versus 58 `btn!` entries in Rust `config/buttons.rs:32-101` (bar tables cover many bar entries; client/root coverage is far smaller). Rust uses thresholded client drags for both backends (`src/mouse/drag/title.rs:503-520`). |
+| H7 | X11 EWMH/ICCCM | missing | X11 interns 25 atoms (`backend/x11_backend.blood:69-137`) and writes only client `_NET_WM_STATE`/`WM_HINTS` (`:660-685`) plus active window via host (`:1178-1187`). Missing: root `_NET_NUMBER_OF_DESKTOPS`, `_NET_CURRENT_DESKTOP`, `_NET_DESKTOP_NAMES`, `_NET_WORKAREA`, `_NET_CLIENT_LIST`, `_NET_CLIENT_INFO`, per-client `_NET_WM_DESKTOP`, `_NET_SUPPORTED`; no `WM_STATE` normal/iconic transitions (only tray icon uses `WM_STATE`, `backend/systray.blood:413-471`) and no `WM_TAKE_FOCUS`; no property refresh on tag changes. Rust publishes all of these (`src/backend/x11/properties.rs:150-344,591-610`) and syncs them from `contexts.rs:442-479,767`. |
+| H8 | X11 visibility / border | divergent | Blood projects visibility as direct `MapWin`/`UnmapWin` (`wm/manage.blood:268-295`; `x11_backend.blood:1167-1176`): no offscreen parking, no transaction ordering/grab, no `WM_STATE` writes and no suppression of our own UnmapNotify beyond `PendingUnmaps`. Rust parks hidden windows offscreen in a server grab, writes `WM_STATE` iconic/normal and suppresses unmap events (`src/backend/x11/visibility.rs:44-156`). Border colour is one theme colour (`session.blood:97-116`; `x11_backend.blood:60-61,1152-1157,1229-1238`); Rust chooses normal/tile-focus/float-focus per client (`src/backend/x11/focus.rs:108-144`; Wayland equivalent `src/backend/wayland/render/borders.rs:45-60`). Blood Wayland paints a single `border_argb` (`wayland_render.c:576-579`). |
+| H9 | overview | partial / divergent | Blood saves only `saved_tags`/`saved_selected` (`core/core_state.blood:141-170`). Rust also saves `window_order`, `restore_geometry`, `active_window`, `last_pointer_position` and restores moved geometry on exit (`src/overview.rs:72-105,283-380`). Blood exit restores tag view only; moved floating cards stay at card geometry. `overview_confirm` (`wm/overview.blood:353-385`) has no caller (actions call `CoreState.exit_overview`, `wm/actions.blood:873-880`). Hover writes real `mon.selected` (`overview.blood:338-345`) and `overview_focus_direction` sends real `FocusWin` through `focus_commit` (`:298-309`). Card gestures/`follow_focus` (`src/overview.rs:182-264,467`) are missing; a press during overview falls through normal client/desktop handling (`runtime/runtime.blood:885-950`). |
+| H10 | reload | partial | `apply_reload_side_effects` (`runtime/runtime.blood:169-210`) only clears icon cache, reseeds bar policy/tag templates, re-grabs bindings and optionally reruns exec; the tick additionally reapplies monitor config (`:1636-1656`). IPC `Reload` goes through `desktop.reload_config` (`wm/desktop.blood:353-383`), which uses plain `parse_config` and silently drops `includes` (startup uses include-aware `load_config_at`, `config_load.blood:84-106`; `ipc_reload` at `ipc/ipc_server.blood:278` is dead). Missing vs Rust `src/reload.rs:25-62`: keyboard-layout re-init, status-source restart when `status_command` changes, font/colour reload, monitor UI metric resync, EWMH desktop prop update, focus refresh and input/cursor apply queues. |
+| H11 | config runtime | partial | Runtime registry has 43 keys (`config/config.blood:674-719`) and omits `colors.*`, `keyboard.*`, `input.*`, `monitors.*`. `config_get_runtime` returns `None` for them (`config/config_runtime.blood:180-187`); `config_apply_runtime` accepts `input.*`/`monitors.*` and returns `true` without storing anything (`:191-205`); `Config Unset` errors out (`ipc/ipc_server.blood:1636`) while `PersistConfig Unset` works (`:305,338,431`). `config_set_runtime` (`wm/actions.blood:553-570`) discards return/effect information and never applies host/bar/font/cursor/monitor changes; Rust maps every section to `ConfigEffect` (`src/config/runtime.rs:26-130`). Parsed but unused fields: `window.decor_hints`, `window.ffm_float`, `systray.menu_backend`, `animations.keyboard_placement_preview`, `animations.tiled_drag_preview`, `cursor.theme`, `cursor.size`, per-monitor `monitors.<name>.tag_slots`. |
+| H12 | monitors / outputs | partial | X11 now implements `apply_monitor_config` (`backend/x11_backend.blood:1085-1109`) and calls `plan_outputs` plus `XcbHost.randr_apply` (`x11_randr.c:327-371`). Wayland and DRM inherit the default no-op (`runtime/backend.blood:70`) even though the host advertises output-management globals (`wayland_output_ext.c:368-370`). X11 `monitor_apply_requests` ignores `mirror_of`, planned scale, refresh rate and VRR and only re-picks a mode by size (`x11_backend.blood:932-970`); there is no X11 lid policy (`src/backend/x11/randr/lid.rs:12-99`, called from `randr/policy.rs:38`). `reconcile_monitors` (`runtime/runtime.blood:1390-1450`) creates hotplug monitors with `Monitor.new` defaults (33/21/30, `core/model.blood:549`) instead of configured metrics, never resyncs metrics after reload (`src/monitor.rs:698`), never destroys removed monitor bar windows and never reconfigures existing bars when output rects change (`ui/bar_runtime.blood:764-808`). |
+| H13 | keyboard layout | divergent | Blood's `layout_argv` always builds `setxkbmap` (`core/keyboard_layout.blood:59-97`) and actions/IPC emit it as `.Spawn` (`wm/actions.blood:577-580`; `ipc/ipc_server.blood:1257-1270`). Wayland/DRM therefore never change the compositor keymap; Rust calls `ctx.apply_keyboard_layout` (`src/contexts.rs:226-240`) which routes to backend `set_keyboard_layout` (`src/backend/wayland/compositor/state.rs:867`). No keyboard-layout init at startup and none on reload. |
+| H14 | Wayland input | missing / partial | Nested host advertises no touch capability and accepts `wl_touch` silently (`wayland_input.c:453-460,528-542`); DRM translates `TouchBegin` only and drops `TouchEnd` (`wayland_drm.blood:1150-1165`); runtime on `TouchBegin` only focuses (`runtime/runtime.blood:451-454`). No touch drag/WM gesture/pointer emulation (Rust `src/backend/wayland/input/touch.rs:150-395`). No tablet-v2, pointer gestures, full input-method-v2, transient seat or touchpad hints (zero occurrences in host C/headers; `PROTOCOLS.md` marks missing). |
+| H15 | systray | partial | Themed icon lookup is now wired (`runtime/runtime.blood:515-530`), and X11 host starts/manages XEmbed (`x11_tray.c:178-188`), but the runtime only records dock requests (`runtime/runtime.blood:62,1286-1288`), bar tray width reserves only SNI items (`ui/bar_runtime.blood:213`), and `systray.show` does not gate host tray start. Missing: embedded `org.kde.StatusNotifierWatcher` (`src/systray/status_notifier/watcher.rs:103,233-277`; Blood `dbus_runtime.blood:155-166` only registers against an existing watcher), `systray.menu_backend`/instantmenu host (`src/systray/instantmenu.rs:62-150`), icon preference order is reversed (Blood prefers pixmap, `sni.blood:97-116`; Rust tries theme first, `src/systray/status_notifier/icon.rs:149-159`), and signal refresh only watches `NewIcon`/`NewIconThemePath` (`dbus_runtime.blood:155-163,420-445`). |
+
+### 3.2 Medium severity (feature or policy gaps)
+
+| ID | Area | Class | Gap and evidence |
+|---|---|---|---|
+| M1 | menus | partial | In-process choosers open on key and bar-press paths (`runtime/runtime.blood:300-320,729-880`), but there is no pointer hit-test or click routing for chooser rows: `handle_button_press` has no `wm_menu` branch (`:885-950`) and `ui/menu_ui.blood` has no hit-test function. Actions still return `.Spawn` of `instantwm-window-menu`, `instantwm-layout-menu`, `instantwm-window-properties` (`wm/actions.blood:536-538,920-922`); key/bar paths intercept them, but IPC `RunAction` applies `pending_effects` through plain `apply_effects` with no intercept (`runtime/runtime.blood:1617-1620`), so IPC still spawns missing binaries. UX question: keyboard-only in-process choosers may be an intentional interim state. |
+| M2 | size hints / aspect | missing | `Client.min_aspect`/`max_aspect` exist (`core/model.blood:238-239,264-265`) but are never parsed or read. X11 `size_hints_at` ignores `HINT_P_ASPECT` and aspect words 11-14 (`backend/x11_backend.blood:391-414`); Wayland props only carry min/max (`backend/wayland.blood:407-425`). Rust enforces aspect with `constrain_aspect_size` (`src/mouse/resize.rs:47-75`, called `mouse/drag/interactive.rs:420`). Blood hover float resize uses raw deltas (`mouse_runtime.blood:725-745`), title right-resize ignores size hints and border anchoring (`:1903-1911`), and `ResizeSelectedAspect` has no implementation. |
+| M3 | floating snap state | partial | `snap_advance` (`wm/floating.blood:174-210`) has no caller (no snap action/keybinding wiring). `float_resize_step` sets `c.snap = .None` without restoring saved free geometry (`:152-170`); `title_start_move` similarly clears snap without restoring geometry/border (`mouse_runtime.blood:1845-1857`); Rust `reset_snap` restores geometry, border, raise, animation, pointer warp and focus (`src/floating/snap.rs:33-148`; called from `src/mouse/drag/title.rs:129-131`). |
+| M4 | region selection (slop) | divergent | Blood draws the rectangle itself and spawns `slop_argv` with an extra positional geometry argument (`mouse_runtime.blood:3075-3077,3383-3399`); the gesture starts on press (`:3363-3371`) and does not consume asynchronous tool output or pin on release like Rust (`src/mouse/slop.rs:172-479`). Named `draw_window` only reconstitutes current geometry when reached through the action table (`wm/actions.blood:754-764`); only the key intercept/bar resize widget starts a real gesture (`runtime/runtime.blood:299-305`, `mouse_runtime.blood:2203-2212`). Verify tool contract for the extra positional arg; UX question if the self-drawn path is intentional. |
+| M5 | hide / unmanage | partial | `hide` action sets `is_hidden` and emits `UnmapWin` with no focus handoff or scratchpad hide path (`wm/actions.blood:816-828`); `unhide_all` only clears flags (`:830-847`); unmanage calls `focus_commit(None)` (H2). Rust `hide_for_user`/`hide_with_focus` (`src/client/visibility.rs:68-120`, used in `actions/named.rs:237`) selects a replacement focus and handles scratchpads. |
+| M6 | client rules / properties | partial | `PendingTmpRule` is accepted and stored by IPC (`ipc/ipc_server.blood:701-795`) but `manage_client` never calls `pending_tmp_take` (`wm/rules.blood:263` exists; `wm/manage.blood:113-121` only scans config rules). `launch_target` ignores pending launches and startup ids (`wm/manage.blood:43-61`; `wm/rules.blood:237`; X11 reads `_NET_STARTUP_ID` at `x11_backend.blood:1277-1279` and drops it). PropertyNotify calls `refresh_properties` (`runtime/runtime.blood:406-414,1214-1236`), which only updates title/hints/transient and always returns `[]`: no rule re-evaluation, urgency update, bar invalidation or transient stacking. Rust applies pending rules first (`src/client/rules.rs:190-235`) and re-runs rules/queues layout+bar on property changes (`:268-334`, transient at `:341+`). |
+| M7 | spawn / hooks | partial | `hook_dispatch` computes `INSTANTWM_HOOK_EVENT`/`INSTANTWM_MONITORS`/`INSTANTWM_MONITOR` env pairs (`wm/desktop.blood:198-224`), but `monitor_hook_tick` discards the env and executes only the action (`runtime/runtime.blood:1572-1584,1699-1710`). Spawns do not set `DESKTOP_STARTUP_ID`, hook env, launch context or pending-launch tracking; `INSTANTWM_SOCKET` is documented as not exported (`runtime/runtime.blood:1685-1690`). Rust `prepare_spawn_command` sets startup id, hook env, display/launch env, stdio null and process group (`src/util.rs:97-119`, `src/hooks.rs:93-147`). |
+| M8 | pointer warp / gestures | missing | No warp policy functions (`src/mouse/warp.rs:28-110`); Blood always warps to centre on monitor switch (`wm/actions.blood:74`), IPC monitor select (`ipc/ipc_server.blood:636`), `warp_focus` (`wm/actions.blood:599-604`) and snap resize (`wm/floating.blood:148,195`). Sidebar swipe/targets, bottom-bar swipe/click-hold gestures and hot corners are absent even though `ButtonBindTarget.BottomBar` and bottom-bar rendering exist (`runtime/backend.blood:53`; `ui/bar_runtime.blood:790-804`); `HoverOffer` explicitly notes no sidebar state (`mouse_runtime.blood:107-108`). Rust implements them in `src/mouse/pointer.rs:57-125`, `src/mouse/drag/gesture.rs`, `src/mouse/hot_corner.rs`. |
+| M9 | bar | partial | Status-block click sends an i3bar click without first resetting overview/named mode (`mouse_runtime.blood:2154-2164`; Rust `src/bar.rs:313-330` exits overview/named modes). Per-monitor `tag_slots` is parsed/persisted (`ipc/ipc_server.blood:805-808`) but bar painting always uses global `config.bar.tag_slots` (`ui/bar_runtime.blood:160`). No `BarChange` invalidation/coalescing (single `dirty_bar` flag); no bar image support. |
+| M10 | animations | partial | Blood has a generic `Configure` interpolation queue with fixed 167 ms default, speed scaling and distance threshold (`runtime/runtime.blood:1782-1985`). Missing: spawn animation (`src/animation.rs:141-198`), tag-slide animation (`:229-277`; Blood `scroll_view` is immediate), layout-preview animation and per-effect durations (117/233/333 ms constants; `MoveResizeOptions.animate_to/from` equivalents absent). `animations.tiled_drag_preview` and `keyboard_placement_preview` are parsed but unused. |
+| M11 | actions | partial | Catalog still 111/111 with all arms, but edge behaviour differs: `draw_window` squashes to the current geometry (`wm/actions.blood:754-764`); `toggle_bottom_bar` ignores `[toggle/on/off]` (`:341-353`); `set_mode placement` is a no-op (`:200-203`); invalid numeric args to `inc_gaps`/`inc_master_count` silently become 0 (`:629-631`; Rust returns an error, `named.rs` docs). The 22 overview-transition policy divergences recorded in `PARITY.md` were not re-measured here. |
+| M12 | IPC apply | partial | `Input` runtime commands (`PointerAccel`, `AccelProfile`, `NaturalScroll`, `ScrollFactor`, `LeftHanded`) only mutate config and emit no apply effect or backend call (`ipc/ipc_server.blood:1674-1722`); there is no backend input-config operation in the `Backend` service (`runtime/backend.blood:58-95`). Wire format remains JSON rather than bincode (`ipc/ipc.blood:8-16`), documented but still a client-compatibility gap. |
+| M13 | Wayland protocol / rendering surface | partial | Host globals present (`wayland_core.c:341-360`, `wayland_desktop_ext.c:1142-1156`, `wayland_input_ext.c:601-606`, `wayland_toplevel_ext.c:318-319`, `wayland_output_ext.c:368-370`, `wayland_dmabuf.c:833-834`) cover core shells, data device/primary, idle/session-lock/screencopy, XWayland shell, decoration (client-side only), activation, cursor-shape, fractional-scale, text-input-v3 (stub), toplevel-icon (accepted, not displayed), dmabuf/syncobj, presentation/viewporter/single-pixel/alpha/content-type/fifo/commit-timing/tearing, xdg-output/dialog/exporter/importer/toplevel-drag, pointer constraints/relative/warp/shortcuts-inhibit/virtual kb+pointer, foreign-toplevel, output manager/power. Missing globals: tablet-v2, input-method-v2, pointer gestures, transient seat, touchpad hints, ext-workspace, wlr-gamma-control, wp_drm_lease, ext_image_copy_capture, security-context (zero occurrences; `PROTOCOLS.md` is stale for `xdg_toplevel_icon`, whose global now exists but is not displayed). Host limitations: client cursor surfaces and buffer transforms ignored (`wayland_host.h:676-704`); output-management globals are not wired to `Backend.apply_monitor_config` (H12). |
+| M14 | startup / session | partial | X11 session does not export session environment (`src/backend/x11/session.rs:33-69` called from `startup.rs:39`): no `XDG_SESSION_TYPE=x11`, Wayland-var cleanup or `systemctl`/`dbus-update-activation-environment` (`session.blood:48-75`). `--print-config` is generated from the 43-key runtime registry (`core/startup.blood:68-91`), so it omits colours, keyboard, input, monitors, keybinds, desktop keybinds, rules, hooks, modes and tablet buttons; Rust serializes full default `UserConfig` (`src/startup/mod.rs:83-88`). `run_startup` runs aliases/autostart/exec without launch metadata or `INSTANTWM_SOCKET` (`runtime/runtime.blood:1681-1697`). |
+| M15 | config keysyms | partial | Keysym name table has 112 hand-written entries (`config/config_decode.blood:14-76`); Rust resolves arbitrary XKB names via `xkb::keysym_from_name` (`src/types/keysym.rs:120-136`). Modifier parsing matches, but names such as `dead_*`, F13+, and the wider XF86 set cannot be bound. |
+
+### 3.3 Low severity (cleanup, docs, niche features)
+
+| ID | Area | Class | Gap and evidence |
+|---|---|---|---|
+| L1 | logging | missing | No leveled logger or `INSTANTWM_LOG` handling; only ad-hoc `Stdio.eprintln`. Rust `src/logging.rs`. |
+| L2 | wallpaper | missing | No Wayland wallpaper surface; `wallpaper_argv` is uncalled (`wm/desktop.blood:70`) and IPC `Wallpaper` spawns external tools (`ipc/ipc_server.blood:1538-1552`; Rust `src/backend/wayland/wallpaper.rs`). |
+| L3 | portal shortcuts | partial | `portal.blood` implements the client half of GlobalShortcuts; Rust implements the portal backend with persistence and prompt UI (`src/shortcuts/`). Role divergence, lower priority unless global shortcut persistence is required. |
+| L4 | documentation | stale | `instantwm.1` (69 lines) lacks the Rust man page's command/modifier/key tables (313 lines); README layout says 110 actions (111); `PROTOCOLS.md` is stale for `xdg_toplevel_icon` (global now exists, not displayed); the output-management globals exist but their apply path is still unwired (H12). |
+| L5 | dead/placeholder helpers | cleanup | `snap_advance` (`wm/floating.blood:174`), `floating_edges_at` (`mouse_runtime.blood:2359`), `ipc_reload` (`ipc/ipc_server.blood:278`), `title_clamp_into` is labelled a port of Rust `warp::clamp_into` but omits its inset padding and uses exclusive right/bottom edges (`mouse_runtime.blood:1610-1617` vs `src/mouse/warp.rs:28-42`), and unused parsed config fields listed in H11. Some are harmless, but they mislead symbol-presence checks. |
+
+---
+
+## 4. Repeatable audit checklist and script
+
+### 4.1 Checklist
+
+1. **Pin the snapshot.** Record Blood and Rust commit hashes, dates, production/test line counts, and list commits since the previous audit. Re-run whenever either side advances.
+2. **Build both function inventories at every visibility.** Include `pub`, `pub(crate)`, private functions and `impl` methods; include nested Rust modules and Blood files with no obvious name match.
+3. **Pair lifecycle handlers.** For every `begin`/`start`/`arm`/`press` handler, find its motion, preview, finish/release/cancel and completion policy. Missing halves (snap/drop) hide in the paired Rust file, not in the start handler.
+4. **Grep the whole tree for semantic aliases.** Search the Rust name, its snake-word parts and likely Blood renames across all `.blood`, `.c` and `.h` files. Example: `resolve_move_drop` has no match; `snap_window_to_monitor_edges` has no match; `title_apply_bar_drop` exists but only covers title drags.
+5. **Verify call sites and effects.** A definition is not parity: count non-test callers of `focus_resolve`, `snap_advance`, `overview_confirm`, `ipc_reload`, and inspect whether returned `Effect`s are applied (e.g. IPC pending effects bypass `intercept_menu_spawns`).
+6. **Check backend seams.** For every new `Backend` method, inspect X11, Wayland nested and DRM implementations and defaults. `apply_monitor_config` has an X11 implementation and silent no-ops elsewhere; `begin_interactive` only matters on X11 but silently drops Super-drags elsewhere.
+7. **Check protocol contracts, not just atoms.** For each X11 atom, find all writes/reads (root and client) and compare with `backend/x11/properties.rs`. For Wayland, compare advertised globals with host behavior and backend wiring, not just `wl_global_create`.
+8. **Check effects at the tick boundary.** Trace config/action/reload effects until the poll loop applies them (`dirty_layout`, `dirty_bar`, monitor fingerprint, IPC pending effects, spawn env). This catches silent success paths.
+9. **Require tests for the policy, not just the geometry.** Any pure planner test (e.g. `title_bar_drop_plan`) must be complemented by a runtime/model test that asserts destination transfer, snap state, focus handoff and border restoration, plus one regression per fixed gap.
+10. **Mark UX questions explicitly.** Where Rust behavior is surprising or platform-specific (warp-always, hide-on-title-click, keyboard-only chooser), flag it for the user instead of baking it into tests.
+11. **Update `PARITY.md` rows with evidence and date/HEAD.** Do not leave `MISSING` rows after features land; do not mark a row `PORTED` when only the definition exists.
+12. **Exercise the running app when the environment allows it.** Build/check first; run with the shared store and temp dir:
+    `blood check --db /home/benjamin/stuff/instantWM-blood/.blood` (from Blood tree, with `TMPDIR=/home/benjamin/stuff/.tmp`), then targeted tests. This audit did not run Blood commands (static only).
+
+### 4.2 Lead-generator script (static scan)
+
+Save as `parity_scan.py` and run:
+
+```sh
+python3 parity_scan.py /path/to/instantWM /path/to/instantWM-blood
+```
+
+```python
+#!/usr/bin/env python3
+"""Heuristic Rust->Blood parity scanner (lead generator, not a proof).
+
+Usage: python3 parity_scan.py /path/to/instantWM /path/to/instantWM-blood
+1. Revision/size snapshot.
+2. Non-test fn-declaration counts per Rust module and for Blood production files.
+3. Public Rust function names absent from all Blood .blood/.c/.h identifier tokens.
+Exact-name misses are only leads: renames and policy split across files are
+common, so verify each by reading the call sites.
+"""
+import pathlib, re, subprocess, sys
+from collections import Counter
+
+rust, blood = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+rsrc, bsrc = rust / "src", blood / "instantwm"
+fn_re = re.compile(r"^\s*(?:(pub(?:\([^)]*\))?)\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)")
+tok_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+def head(root):
+    try:
+        return subprocess.check_output(["git", "-C", str(root), "rev-parse", "--short", "HEAD"], text=True).strip()
+    except Exception:
+        return "?"
+
+def group(rel):
+    if rel in ("bar.rs", "overview.rs", "focus.rs", "keyboard.rs", "keyboard_layout.rs",
+               "reload.rs", "animation.rs", "util.rs", "geometry.rs", "monitor.rs",
+               "output_mirror.rs", "core_state.rs", "runtime.rs", "contexts.rs"):
+        return {"bar.rs": "bar", "monitor.rs": "monitor/output", "output_mirror.rs": "monitor/output",
+                "runtime.rs": "runtime/contexts", "contexts.rs": "runtime/contexts"}.get(rel, rel.rsplit(".", 1)[0])
+    for pref, name in [("mouse/", "mouse"), ("layouts/", "layouts"), ("floating/", "floating"),
+             ("bar/", "bar"), ("client/", "client"), ("config/", "config"),
+             ("backend/x11", "backend/x11"), ("backend/wayland", "backend/wayland"),
+             ("systray/", "systray"), ("shortcuts/", "shortcuts"), ("types/", "types"),
+             ("actions/", "actions"), ("ipc/", "ipc"), ("startup/", "startup"),
+             ("core_state/", "core_state"), ("backend/output", "monitor/output")]:
+        if rel.startswith(pref):
+            return name
+    return "other"
+
+def strip_test_mods(text):
+    """Drop `#[cfg(test)] mod ... { ... }` blocks (brace-count heuristic)."""
+    lines, out, i, pending = text.splitlines(), [], 0, False
+    while i < len(lines):
+        s = lines[i].strip()
+        if s.startswith("#[cfg(test)]"):
+            pending = True; out.append(""); i += 1; continue
+        if pending and re.match(r"(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{", s):
+            pending = False
+            depth = lines[i].count("{") - lines[i].count("}")
+            i += 1
+            while i < len(lines) and depth > 0:
+                depth += lines[i].count("{") - lines[i].count("}")
+                i += 1
+            out.append(""); continue
+        pending = False; out.append(lines[i]); i += 1
+    return "\n".join(out)
+
+print(f"Rust  HEAD: {head(rust)}")
+print(f"Blood HEAD: {head(blood)}")
+bfiles = sorted(p for p in bsrc.rglob("*.blood") if not p.name.endswith("_tests.blood"))
+tfiles = sorted(p for p in bsrc.rglob("*.blood") if p.name.endswith("_tests.blood"))
+cfiles = sorted(p for p in bsrc.glob("*.c") if not p.name.endswith("-protocol.c"))
+chfiles = sorted(p for p in bsrc.glob("*.h"))
+print(f"Blood snapshot: {len(bfiles)} prod .blood / {sum(len(p.read_text().splitlines()) for p in bfiles)} lines; "
+      f"{len(tfiles)} test .blood / {sum(len(p.read_text().splitlines()) for p in tfiles)} lines; "
+      f"{len(cfiles)} host .c / {sum(len(p.read_text().splitlines()) for p in cfiles)} lines")
+
+rc, rust_names = Counter(), set()
+for p in sorted(rsrc.rglob("*.rs")):
+    rel = p.relative_to(rsrc).as_posix()
+    if "/protocols/" in rel or "tests" in p.name or "tests" in p.parts:
+        continue
+    g = group(rel)
+    for line in strip_test_mods(p.read_text(errors="ignore")).splitlines():
+        m = fn_re.match(line)
+        if m:
+            rc[g] += 1
+            if m.group(1):
+                rust_names.add(m.group(2))
+
+btokens, blood_fns = set(), 0
+for p in bfiles:
+    text = p.read_text(errors="ignore")
+    btokens.update(tok_re.findall(text))
+    blood_fns += sum(1 for line in text.splitlines() if fn_re.match(line))
+for p in cfiles + chfiles:
+    btokens.update(tok_re.findall(p.read_text(errors="ignore")))
+
+print("\nRust non-test fn declarations (heuristic):")
+for k, v in rc.most_common():
+    print(f"  {k:18s} {v}")
+print(f"  {'TOTAL':18s} {sum(rc.values())}")
+print(f"Blood raw fn declarations (production .blood only): {blood_fns}")
+missing = sorted(n for n in rust_names if len(n) > 3 and not n.startswith("__") and n not in btokens)
+print(f"\nPublic Rust fn names with no exact identifier match in Blood prod .blood/.c/.h: {len(missing)} / {len(rust_names)}")
+print(", ".join(missing[:120]))
+```
+
+The scanner is deliberately a lead generator: exact-name matching flags
+renames (`warp_to_point` vs `WarpPointer`, `open_from_title` vs
+`wm_menu_open`), while lifecycle gaps such as snap/drop require the checklist
+above. Run it as a first pass, then read the call sites.
+
+### 4.3 Useful one-off probes from this audit
+
+```sh
+# Every non-test caller of a policy function
+rg -n 'focus_resolve\(|focus_commit\(' instantwm --glob '*.blood' --glob '!*_tests.blood'
+
+# Is a definition wired?
+rg -n 'snap_advance|floating_edges_at|overview_confirm|ipc_reload|pending_tmp_take' instantwm --glob '*.blood' --glob '!*_tests.blood'
+
+# X11 root/client property writes (expect a near-empty list for root topology)
+rg -n 'change_property32|_NET_CLIENT_LIST|_NET_WORKAREA|_NET_CURRENT_DESKTOP' instantwm --glob '*.blood' --glob '*.c' --glob '!*_tests.blood'
+
+# Backend methods that are default no-ops or stubbed
+rg -n 'fn apply_monitor_config|fn begin_interactive|fn set_keyboard_layout' instantwm --glob '*.blood' --glob '!*_tests.blood'
+
+# Tests touching drop/snap completion
+rg -n 'finish_float_drag|handle_bar_drop|complete_move_drop|snap_window_to_monitor_edges' instantwm --glob '*_tests.blood'
+```
+
+---
+
+## 5. Per-module counts
+
+### 5.1 Findings from this audit (Section 3 tables)
+
+| Module | High | Medium | Low | Total |
+|---|---:|---:|---:|---:|
+| mouse (incl. drag/drop, slop, warp) | 3 | 3 | 0 | 6 |
+| backend/wayland (incl. protocols, touch) | 1 | 1 | 1 | 3 |
+| focus / hover | 2 | 0 | 0 | 2 |
+| config / keysyms | 1 | 1 | 0 | 2 |
+| backend/x11 | 2 | 0 | 0 | 2 |
+| client / rules / manage | 0 | 2 | 0 | 2 |
+| tags | 1 | 0 | 0 | 1 |
+| overview | 1 | 0 | 0 | 1 |
+| reload | 1 | 0 | 0 | 1 |
+| monitor / output | 1 | 0 | 0 | 1 |
+| keyboard_layout | 1 | 0 | 0 | 1 |
+| systray | 1 | 0 | 0 | 1 |
+| floating | 0 | 1 | 0 | 1 |
+| menus | 0 | 1 | 0 | 1 |
+| util / hooks / spawn | 0 | 1 | 0 | 1 |
+| bar | 0 | 1 | 0 | 1 |
+| animation | 0 | 1 | 0 | 1 |
+| actions | 0 | 1 | 0 | 1 |
+| ipc | 0 | 1 | 0 | 1 |
+| startup / session | 0 | 1 | 0 | 1 |
+| logging | 0 | 0 | 1 | 1 |
+| shortcuts / portal | 0 | 0 | 1 | 1 |
+| docs | 0 | 0 | 1 | 1 |
+| cleanup / dead helpers | 0 | 0 | 1 | 1 |
+| **Total** | **15** | **15** | **5** | **35** |
+
+### 5.2 Function-surface snapshot (not a parity ratio)
+
+Counts below come from the Section 4.2 script's declaration scan. Blood
+values are raw production `.blood` function declarations; Rust values are
+non-test `fn` declarations excluding `tests` files and generated protocol
+modules. Architectures differ (Blood combines modules and uses `impl`-style
+free functions), so use these as relative-surface indicators, not a quality
+score.
+
+| Area | Rust fn decls | Blood fn decls | Blood files counted |
+|---|---:|---:|---|
+| mouse | 117 | 172 | `runtime/mouse_runtime.blood` |
+| backend/wayland | 993 | 402 | `wayland_backend`, `wayland`, `wayland_drm`, `xwayland` |
+| backend/x11 | 413 | 185 | `x11_backend.blood`, `x11.blood` |
+| layouts | 219 | 154 | `layout.blood`, `layout_manager.blood`, `arrange.blood`, `insertion_targets.blood` |
+| core_state | 177 | 50 | `core_state`, `keyboard`, `keyboard_layout`, `startup` |
+| bar | 165 | 131 | `ui/bar.blood`, `ui/bar_runtime.blood` |
+| systray | 125 | 153 | `backend/systray`, `dbus_runtime`, `sni`, `systray/icon_theme` |
+| monitor/output | 93 | 11 | `backend/monitor_policy.blood` |
+| config | 93 | 123 | `config.blood`, `config_toml`, `config_decode`, `config_runtime`, `config_load` |
+| client | 88 | 20 | `wm/manage.blood`, `wm/rules.blood` |
+| runtime/contexts | 86 | 116 | `runtime.blood`, `runtime/backend.blood` |
+| actions | 67 | 54 | `wm/actions.blood` |
+| ipc | 61 | 158 | `ipc_server`, `ipc`, `ctl` |
+| shortcuts | 60 | 0 (portal 476 lines) | `portal.blood` not counted by scanner (host/client split) |
+| floating | 43 | 36 | `wm/floating.blood` |
+| overview | 37 | 17 | `wm/overview.blood` |
+| focus | 33 | 13 | `wm/focus.blood` |
+| geometry | 13 | spread across `core/types.blood`, layout, mouse | — |
+| animation | 12 | integrated in `runtime/runtime.blood` | — |
+| util | 8 | integrated in `runtime/runtime.blood` | — |
+| startup | 7 | 9 (+ desktop) | `core/startup.blood` |
+| keyboard | 6 | 9 | `core/keyboard.blood` |
+| keyboard_layout | 5 | 13 | `core/keyboard_layout.blood` |
+| reload | 4 | 25 (mixed desktop file) | `wm/desktop.blood` |
+| **Total scanned** | **3,492** | **2,249** | 62 production `.blood` files |
+
+Test snapshot: 55 Blood `*_tests.blood` files, 25,451 lines, 990 top-level
+`test "..."` declarations; no test exercises `finish_float_drag`/bar drop
+targets, edge snapping, tag-switch focus handoff, modal focus refresh or
+X11 EWMH property writes.
+
+---
+
+## 6. Suggested order of work after this audit
+
+1. Focus transaction layer: add `focus_resolve`-based `focus(None)` and route
+   view changes, unmanage, monitor switch and modal changes through it; assign
+   `last_client`; implement `finalize_view_change` (H1, H2).
+2. Port move-drop destination policy: `snap_window_to_monitor_edges`,
+   `resolve_move_drop`, `complete_move_drop`, `handle_bar_drop`; give float,
+   tiled and title drags one finish path; add destination tests (H4, H5).
+3. Unify hover focus and Super/client drags across all three backends; remove
+   the hard-coded chord trap or wire thresholded drags (H3, H6).
+4. X11 protocol wave: root/client EWMH properties, `WM_STATE`, `WM_TAKE_FOCUS`,
+   offscreen visibility transactions, focus border schemes and session env
+   (H7, H8, M14).
+5. Overview state/restore + chooser mouse input + IPC intercept (H9, M1).
+6. Reload/config effect engine and monitor apply on Wayland/DRM/lid/metrics
+   (H10, H11, H12, H13).
+7. Wayland input (touch/tablet/gesture/input-method) and systray host
+   completeness (H14, H15, M13).
