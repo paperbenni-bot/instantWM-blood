@@ -826,3 +826,115 @@ test "bar local x needs a visible top bar" {
     monitor.bar_default_show = false
     assert bar_local_x_on_monitor(monitor, Point { x: 40, y: 10 }).is_none()
 }
+
+// ---------------------------------------------------------------------------
+// Tray menu pointer selection
+// ---------------------------------------------------------------------------
+
+fn bar_runtime_fixture_tray_menu_state() -> CoreState needs { TextMetrics } {
+    let s = fixture_bar_state(3u32, FX_RECT_800)
+    fixture_add_title(mut s, 7u32, tag_raw(tag_single(1)), "term")
+    fixture_add_title(mut s, 8u32, tag_raw(tag_single(1)), "edit")
+    fixture_select(mut s, 7u32)
+    let monitor = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return s }
+    monitor.bar_win = 10u32
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), 0u64, monitor)
+    s
+}
+
+fn bar_runtime_fixture_tray_menu_slot(rt: Runtime, index: u64) -> BarHitSlot {
+    let menu = match rt.tray_menu.clone() { .Some(m) => m, .None => return BarHitSlot { index: 0u64, start: 0i32, end: 0i32 } }
+    let monitor = match rt.state.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return BarHitSlot { index: 0u64, start: 0i32, end: 0i32 } }
+    let tray_start = tray_strip_start(rt.tray_items.clone(), monitor.rect.w, monitor.bar_height)
+    let geo = tray_menu_geometry(menu, Widths.new(), tray_start)
+    for slot in geo.slots.view_of() {
+        if slot.index == index { return slot.clone() }
+    }
+    BarHitSlot { index: 0u64, start: 0i32, end: 0i32 }
+}
+
+test "tray menu pointer hover selects the hovered row without stealing focus" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = bar_runtime_fixture_tray_menu_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        rt.tray_menu = Option<Menu>.Some(bar_runtime_fixture_tray_menu())
+        let slot = bar_runtime_fixture_tray_menu_slot(rt, 1u64)
+        let x = slot.start + 1i32
+        let _ = handle_event(mut rt, .Motion { x, y: 5i32 })
+        match rt.tray_menu.clone() {
+            .Some(m) => assert m.selected == 1u64,
+            .None => assert false,
+        }
+        match rt.pointer.bar_hover {
+            .Some(h) => assert h.hover.gesture == BarGesture.TrayMenuEntry(1u64),
+            .None => assert false,
+        }
+        // Pointer hover over the bar menu never steals client focus.
+        assert rt.state.model.monitors[0].selected == Option<u32>.Some(7u32)
+        assert rt.pointer.hover_win.is_none()
+        Runtime.close(move rt)
+    }
+}
+
+test "tray menu pointer press confirms and cancels rows through the loop queue" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = bar_runtime_fixture_tray_menu_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        rt.tray_menu = Option<Menu>.Some(bar_runtime_fixture_tray_menu())
+        let slot = bar_runtime_fixture_tray_menu_slot(rt, 1u64)
+        let x = slot.start + 1i32
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Bar(10u32), button: 1u8, x, y: 5i32, mods: 0u16,
+        })
+        assert rt.pending_tray_menu.len() == 1u64
+        match rt.pending_tray_menu[0].clone() {
+            .Click(idx) => assert idx == 1u64,
+            other => assert_unreachable(other),
+        }
+        // Releasing the pressed row must not queue a second action.
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Bar(10u32), button: 1u8, x, y: 5i32,
+        })
+        assert rt.pending_tray_menu.len() == 1u64
+        assert rt.tray_menu.is_some()
+        let cmd = rt.pending_tray_menu[0].clone()
+        rt.pending_tray_menu = []
+        tray_menu_run(mut rt, cmd)
+        assert rt.tray_menu.is_none()
+        assert rt.pending_tray_menu.len() == 1u64
+        match rt.pending_tray_menu[0].clone() {
+            .Activate(id) => assert id == 2i32,
+            other => assert_unreachable(other),
+        }
+
+        // Right click cancels the open menu without dispatching a row action.
+        rt.tray_menu = Option<Menu>.Some(bar_runtime_fixture_tray_menu())
+        rt.pending_tray_menu = []
+        let _ = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Bar(10u32), button: 3u8, x, y: 5i32, mods: 0u16,
+        })
+        match rt.pending_tray_menu[0].clone() {
+            .Close => {},
+            other => assert_unreachable(other),
+        }
+        let cmd2 = rt.pending_tray_menu[0].clone()
+        rt.pending_tray_menu = []
+        tray_menu_run(mut rt, cmd2)
+        assert rt.tray_menu.is_none()
+        assert rt.pending_tray_menu.is_empty()
+        assert rt.state.model.monitors[0].selected == Option<u32>.Some(7u32)
+
+        // A press on a client while the bar menu is open dismisses the menu
+        // and is consumed instead of leaking to the client underneath.
+        rt.tray_menu = Option<Menu>.Some(bar_runtime_fixture_tray_menu())
+        rt.pending_tray_menu = []
+        let click_effects = handle_event(mut rt, .ButtonPress {
+            target: ButtonTarget.Client(8u32), button: 1u8, x: 100i32, y: 100i32, mods: 0u16,
+        })
+        assert rt.tray_menu.is_none()
+        assert rt.pending_tray_menu.is_empty()
+        assert rt.state.model.monitors[0].selected == Option<u32>.Some(7u32)
+        assert !fixture_has_focus(click_effects, 8u32)
+        Runtime.close(move rt)
+    }
+}

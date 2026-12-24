@@ -538,3 +538,182 @@ test "down_key snaps a selected floating window in the floating lens" {
     assert maximized.snap == .Maximized
     assert maximized.border_width == 0
 }
+
+// ---------------------------------------------------------------------------
+// M11 edge behaviour: typed argument validation and action modes
+// ---------------------------------------------------------------------------
+
+test "parse_named_action rejects invalid typed arguments" {
+    assert parse_named_action("inc_gaps", ["x"]).is_none()
+    assert parse_named_action("inc_gaps", ["1", "2"]).is_none()
+    assert parse_named_action("inc_master_count", ["x"]).is_none()
+    assert parse_named_action("dec_gaps", ["1.5"]).is_none()
+    assert parse_named_action("set_border", ["-1"]).is_none()
+    assert parse_named_action("toggle_bottom_bar", ["maybe"]).is_none()
+    assert parse_named_action("set_layout", ["bogus"]).is_none()
+    assert parse_named_action("focus_stack", ["sideways"]).is_none()
+    assert parse_named_action("spawn", []).is_none()
+    // Valid values still parse.
+    assert parse_named_action("inc_gaps", ["3"]).is_some()
+    assert parse_named_action("inc_gaps", ["-2"]).is_some()
+    assert parse_named_action("toggle_bottom_bar", ["on"]).is_some()
+    assert parse_named_action("toggle_bottom_bar", ["0"]).is_some()
+    assert parse_named_action("set_border", ["4"]).is_some()
+}
+
+test "toggle_bottom_bar action honors on off and toggle arguments" {
+    let s = fixture_state_default_cfg(3u32, FIXTURE_RECT_1920)
+    s.config.bar.show_bottom = true
+    s.model.monitors[0].show_bottom_bar = true
+    let _ = execute_named(mut s, NamedCall { name: "toggle_bottom_bar", args: ["on"] })
+    assert s.model.monitors[0].show_bottom_bar
+    let _ = execute_named(mut s, NamedCall { name: "toggle_bottom_bar", args: ["off"] })
+    assert !s.model.monitors[0].show_bottom_bar
+    let _ = execute_named(mut s, NamedCall { name: "toggle_bottom_bar", args: [] })
+    assert s.model.monitors[0].show_bottom_bar
+    let _ = execute_named(mut s, NamedCall { name: "toggle_bottom_bar", args: ["false"] })
+    assert !s.model.monitors[0].show_bottom_bar
+    let _ = execute_named(mut s, NamedCall { name: "toggle_bottom_bar", args: ["1"] })
+    assert s.model.monitors[0].show_bottom_bar
+    let _ = execute_named(mut s, NamedCall { name: "toggle_bottom_bar", args: ["toggle"] })
+    assert !s.model.monitors[0].show_bottom_bar
+}
+
+test "draw_window action requests the interactive gesture" {
+    let s = fixture_state_default_cfg(3u32, FIXTURE_RECT_1920)
+    assert fixture_add(mut s, 10u32, tag_single(1))
+    s.model.monitors[0].selected = Option<u32>.Some(10u32)
+    let effects = execute_named(mut s, NamedCall { name: "draw_window", args: [] })
+    assert effects.len() == 1u64
+    match effects[0].clone() {
+        .Spawn { argv } => assert argv == ["instantwm-draw-request"],
+        other => { let _ = other; assert false },
+    }
+}
+
+test "set_border rejects invalid width instead of zeroing" {
+    let s = fixture_state_default_cfg(3u32, FIXTURE_RECT_1920)
+    assert fixture_add(mut s, 10u32, tag_single(1))
+    s.model.monitors[0].selected = Option<u32>.Some(10u32)
+    let _ = execute_named(mut s, NamedCall { name: "set_border", args: ["4"] })
+    assert fixture_client(s.clone(), 10u32).border_width == 4i32
+    let _ = execute_named(mut s, NamedCall { name: "set_border", args: ["nope"] })
+    assert fixture_client(s.clone(), 10u32).border_width == 4i32
+    let _ = execute_named(mut s, NamedCall { name: "set_border", args: ["-1"] })
+    assert fixture_client(s, 10u32).border_width == 4i32
+}
+
+test "window menu actions emit presenter requests not missing helpers" {
+    let s = fixture_state_default_cfg(3u32, FIXTURE_RECT_1920)
+    let names: Vec<str> = ["window_menu", "window_menu_reverse", "layout_menu", "window_properties"]
+    for name in names.view_of() {
+        let effects = execute_named(mut s, NamedCall { name: name.clone(), args: [] })
+        assert effects.len() == 1u64
+        match effects[0].clone() {
+            .Spawn { argv } => {
+                assert argv.len() == 2u64
+                assert argv[0] == "instantwm-menu-request"
+                assert argv[1] == name
+            }
+            other => { let _ = other; assert false },
+        }
+    }
+}
+
+test "set_mode placement unknown and named modes follow Rust validation" {
+    let s = fixture_state_default_cfg(3u32, FIXTURE_RECT_1920)
+    s.config.modes.insert("resize", ModeCfg {
+        name: "resize", description: "Resize windows", transient: false, keybinds: [],
+    })
+    let placement = execute_named_checked(mut s, NamedCall { name: "set_mode", args: ["placement"] })
+    match placement {
+        .Err(msg) => assert msg.contains("begin_tree_placement"),
+        .Ok(_) => assert false,
+    }
+    assert s.mode == .Default
+    let unknown = execute_named_checked(mut s, NamedCall { name: "set_mode", args: ["missing"] })
+    match unknown {
+        .Err(msg) => assert msg.contains("not found"),
+        .Ok(_) => assert false,
+    }
+    assert s.mode == .Default
+    let toggle_placement = execute_named_checked(mut s, NamedCall { name: "mode_toggle", args: ["placement"] })
+    match toggle_placement {
+        .Err(msg) => assert msg.contains("begin_tree_placement"),
+        .Ok(_) => assert false,
+    }
+    let ok = execute_named_checked(mut s, NamedCall { name: "set_mode", args: ["resize"] })
+    assert ok.is_ok()
+    assert s.mode == .Named("resize")
+    let back = execute_named_checked(mut s, NamedCall { name: "mode_toggle", args: ["resize"] })
+    assert back.is_ok()
+    assert s.mode == .Default
+    // Leaving a named mode for overview restores the default transition.
+    let _ = execute_named_checked(mut s, NamedCall { name: "set_mode", args: ["resize"] })
+    assert s.mode == .Named("resize")
+    let _ = execute_named_checked(mut s, NamedCall { name: "set_mode", args: ["overview"] })
+    assert s.mode == .Overview
+    let _ = execute_named_checked(mut s, NamedCall { name: "set_mode", args: ["resize"] })
+    assert s.mode == .Named("resize")
+}
+
+test "config and view_tag runtime errors surface through checked execution" {
+    let s = fixture_state_default_cfg(3u32, FIXTURE_RECT_1920)
+    let toggle = execute_named_checked(mut s, NamedCall { name: "config_toggle", args: ["layout.inner_gap"] })
+    match toggle {
+        .Err(msg) => assert msg.contains("only works on boolean options"),
+        .Ok(_) => assert false,
+    }
+    let set = execute_named_checked(mut s, NamedCall { name: "config_set", args: ["layout.inner_gap", "bogus"] })
+    assert set.is_err()
+    let range = execute_named_checked(mut s, NamedCall { name: "view_tag", args: ["99"] })
+    match range {
+        .Err(msg) => assert msg.contains("out of range"),
+        .Ok(_) => assert false,
+    }
+    let zero = execute_named_checked(mut s, NamedCall { name: "view_tag", args: ["0"] })
+    assert zero.is_err()
+    // Direct execution (key/bar path) still treats errors as a no-op.
+    let effects = execute_named(mut s, NamedCall { name: "view_tag", args: ["nope"] })
+    assert effects.is_empty()
+    assert s.model.monitors[0].selected_tags() == tag_single(1)
+}
+
+test "parse_named_action_checked reports Rust style typed argument errors" {
+    match parse_named_action_checked("inc_gaps", ["x"]) {
+        .Err(msg) => assert msg == "action 'inc_gaps': invalid value 'x'; expected an integer",
+        .Ok(_) => assert false,
+    }
+    match parse_named_action_checked("inc_gaps", ["1", "2"]) {
+        .Err(msg) => assert msg.contains("expected at most 1 argument, got 2"),
+        .Ok(_) => assert false,
+    }
+    match parse_named_action_checked("toggle_bottom_bar", ["maybe"]) {
+        .Err(msg) => assert msg.contains("expected toggle|off|on"),
+        .Ok(_) => assert false,
+    }
+    match parse_named_action_checked("set_layout", ["bogus"]) {
+        .Err(msg) => assert msg.contains("invalid layout 'bogus'"),
+        .Ok(_) => assert false,
+    }
+    match parse_named_action_checked("focus_stack", ["sideways"]) {
+        .Err(msg) => assert msg.contains("expected next|prev"),
+        .Ok(_) => assert false,
+    }
+    match parse_named_action_checked("config_set", ["onlykey"]) {
+        .Err(msg) => assert msg.contains("expected KEY VALUE, got 1 arguments"),
+        .Ok(_) => assert false,
+    }
+    match parse_named_action_checked("spawn", []) {
+        .Err(msg) => assert msg.contains("expected a command"),
+        .Ok(_) => assert false,
+    }
+    match parse_named_action_checked("zoom", ["extra"]) {
+        .Err(msg) => assert msg == "action 'zoom' takes no arguments",
+        .Ok(_) => assert false,
+    }
+    match parse_named_action_checked("missing", []) {
+        .Err(msg) => assert msg == "unknown action 'missing'",
+        .Ok(_) => assert false,
+    }
+}
