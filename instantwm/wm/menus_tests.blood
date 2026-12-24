@@ -1,112 +1,301 @@
 namespace instantwm
 
-// Tests for menus.blood: filtering, wrapping selection, confirm/cancel and
-// the three chooser fillers.
+// Pure VM tests for the external instantMENU models in wm/menus.blood:
+// command-line options, item markup/sanitizing, shortcut hints, chooser
+// snapshots and answer application.
 
-fn sample_menu() -> Menu {
-    let items: Vec<MenuItem> = [
-        MenuItem.new("Editor", "edit"),
-        MenuItem { label: "Terminal", detail: .Some("shell"), action: "term", enabled: true },
-        MenuItem { label: "Files", detail: Option<str>.None, action: "files", enabled: false },
-        MenuItem.new("Firefox", "browse"),
+// ---------------------------------------------------------------------------
+// Markup
+// ---------------------------------------------------------------------------
+
+test "menu choice markup serializes headings items and metadata" {
+    assert MenuChoice.heading("Windows").to_line() == "{heading} Windows"
+    assert MenuChoice.heading("Windows")
+        .color(.Blue)
+        .icon("mdwindow")
+        .to_line() == "{heading blue icon=mdwindow} Windows"
+    assert MenuChoice.item("2", "Editor")
+        .icon("codwindow")
+        .color(.Green)
+        .shortcut(Option<str>.Some("alt-tab"))
+        .to_line() == "{green icon=codwindow value=2 shortcut=alt-tab} Editor"
+    assert MenuChoice.item("x", "Plain").to_line() == "{value=x} Plain"
+    assert MenuChoice.item("x", "Faded")
+        .color(.Fade)
+        .to_line() == "{fade value=x} Faded"
+
+    let heading = MenuChoice.heading("No value")
+        .shortcut(Option<str>.Some("ignored"))
+        .to_line()
+    assert !heading.contains("value=")
+    assert !heading.contains("shortcut=")
+}
+
+test "menu choice labels lose braces control characters and excess length" {
+    assert sanitize_label("a\nb\tc", 200u64) == "a b c"
+    assert sanitize_label("{injected} value=evil}", 200u64) == "injected value=evil"
+    let long = sanitize_label("x".repeat(300u64), 200u64)
+    assert long.len() == 200u64
+    let line = MenuChoice.item("1", "{bad}\nvalue=2").to_line()
+    assert line == "{value=1} bad value=2"
+    let braces: u64 = 0
+    for c in line.chars() { if c == 125u32 { braces += 1u64 } }
+    assert braces == 1u64
+}
+
+test "menu choice unsafe values become identifiers" {
+    assert MenuChoice.item("2 3", "x").to_line() == "{value=2-3} x"
+    assert MenuChoice.item("", "x").to_line() == "{value=item} x"
+    let line = MenuChoice.item("{a}\n", "x").to_line()
+    let close_at: u64 = 0u64
+    for j in 0..line.len() {
+        if line.byte(j) == 125u8 { close_at = j }
+    }
+    let metadata = line[0..close_at].clone()
+    assert metadata == "{value=-a--"
+    assert !metadata.contains(" ")
+    assert !metadata.contains("\n")
+    let long = MenuChoice.item("a".repeat(100u64), "x").to_line()
+    let close_long: u64 = 0u64
+    for j in 0..long.len() {
+        if long.byte(j) == 125u8 { close_long = j }
+    }
+    let meta = long[0..close_long].clone()
+    assert meta.len() == "{value=".len() + 64u64
+}
+
+// ---------------------------------------------------------------------------
+// Command line
+// ---------------------------------------------------------------------------
+
+fn args_contain_pair(argv: Vec<str>, flag: str, value: str) -> bool {
+    let i: u64 = 1u64
+    while i + 1u64 < argv.len() {
+        if argv[i] == flag && argv[i + 1u64] == value { return true }
+        i += 1u64
+    }
+    false
+}
+
+test "default menu options match Rust defaults" {
+    let spec = MenuSpec { options: MenuOptions.default(), choices: [] }
+    assert spec.command() == [
+        "instantmenu",
+        "--border-width", "4",
+        "--position", "center",
+        "--insensitive",
+        "--reject-no-match",
     ]
-    Menu.open("apps", move items)
+    assert spec.input() == ""
 }
 
-test "open selects the first enabled row" {
-    let items: Vec<MenuItem> = [
-        MenuItem.heading("heading"),
-        MenuItem { label: "off", detail: Option<str>.None, action: "off", enabled: false },
-        MenuItem.new("on", "on"),
+test "menu options command has Rust argument order and values" {
+    let options = MenuOptions.default()
+    options.prompt = Option<str>.Some("windows")
+    options.placeholder = Option<str>.Some("Choose a window")
+    options.position = .TopLeft
+    options.monitor = Option<str>.Some("1")
+    options.x_offset = Option<i32>.Some(0)
+    options.y_offset = Option<i32>.Some(-4)
+    options.width = Option<str>.Some("auto")
+    options.line_height = Option<str>.Some("auto")
+    options.columns = Option<u32>.Some(2)
+    options.lines = Option<u32>.Some(4)
+    options.preselect = Option<str>.Some("2")
+    options.alt_tab = true
+    let spec = MenuSpec {
+        options,
+        choices: [MenuChoice.item("2", "Editor")],
+    }
+    assert spec.command() == [
+        "instantmenu",
+        "--border-width", "4",
+        "--position", "top-left",
+        "--insensitive",
+        "--reject-no-match",
+        "--prompt", "windows",
+        "--placeholder", "Choose a window",
+        "--monitor", "1",
+        "--x-offset", "0",
+        "--y-offset", "-4",
+        "--width", "auto",
+        "--line-height", "auto",
+        "--columns", "2",
+        "--lines", "4",
+        "--alt-tab",
+        "--preselect", "2",
     ]
-    let m = Menu.open("t", move items)
-    assert m.selected == 2
-    assert Menu.confirm(m) == .Some("on")
+    assert spec.input() == "{value=2} Editor\n"
 }
 
-test "filter is a case-insensitive substring over label and detail" {
-    let m = sample_menu()
-    Menu.set_filter(mut m, "EDIT")
-    assert Menu.visible_count(m.clone()) == 1
-    assert m.selected == 0
-    assert Menu.confirm(m.clone()) == .Some("edit")
-
-    Menu.set_filter(mut m, "shell")
-    assert Menu.visible_count(m.clone()) == 1
-    assert m.selected == 1
-    assert Menu.confirm(m) == .Some("term")
-
-    Menu.set_filter(mut m, "")
-    assert Menu.visible_count(m.clone()) == 4
-    // filter matching only a disabled row leaves the selection on the first
-    // enabled row of the filtered set (none) - it does not jump to the row
-    Menu.set_filter(mut m, "files")
-    assert Menu.visible_count(m.clone()) == 1
-    assert m.selected == 0
+test "menu options may omit insensitive reject and flags" {
+    let options = MenuOptions.default()
+    options.insensitive = false
+    options.reject_no_match = false
+    let argv = MenuSpec { options, choices: [] }.command()
+    assert argv == [
+        "instantmenu",
+        "--border-width", "4",
+        "--position", "center",
+    ]
 }
 
-test "selection wraps and skips disabled rows" {
-    let m = sample_menu()
-    assert m.selected == 0
-    Menu.selection_previous(mut m)
-    assert m.selected == 3
-    Menu.selection_next(mut m)
-    assert m.selected == 0
-    Menu.selection_next(mut m)
-    assert m.selected == 1
-    // Files (2) is disabled: next goes to Firefox (3)
-    Menu.selection_next(mut m)
-    assert m.selected == 3
+test "anchor below bar uses monitor work origin and available bar top" {
+    let monitor = Monitor.new(
+        7u64, 1i32, "DP-1",
+        Rect { x: -1920i32, y: -200i32, w: 1920i32, h: 1080i32 },
+        [],
+    )
+    monitor.available = Rect { x: -1900i32, y: -200i32, w: 1900i32, h: 1080i32 }
+    monitor.bar_height = 36i32
+    let options = MenuOptions.default()
+    options.anchor_below_bar(monitor, 140i32)
+    assert options.position == .TopLeft
+    assert options.monitor == Option<str>.Some("1")
+    assert options.x_offset == Option<i32>.Some(160i32)
+    assert options.y_offset == Option<i32>.Some(36i32)
 }
 
-test "confirm returns the action and cancel returns nothing" {
-    let m = sample_menu()
-    Menu.selection_next(mut m)
-    assert Menu.confirm(m.clone()) == .Some("term")
-    assert Menu.cancel(m) == .None
+// ---------------------------------------------------------------------------
+// Shortcut hints
+// ---------------------------------------------------------------------------
+
+fn keybind(mods: u16, keysym: u32, name: str) -> Keybind {
+    Keybind {
+        mods,
+        keysym,
+        action: named_action(name),
+        origin: .User,
+    }
 }
+
+fn call(name: str) -> NamedCall { NamedCall { name: name.clone(), args: [] } }
+
+test "shortcut hints follow actions and supported chords" {
+    let bindings: Vec<Keybind> = [
+        keybind(MOD_SUPER, 99u32, "window_menu"),
+        keybind(MOD_CONTROL, 65472u32, "reset_layout_to"),
+        keybind(MOD_ALT, 65365u32, "window_menu_reverse"),
+    ]
+    assert shortcut_hint(bindings.clone(), call("window_menu")) == Option<str>.Some("super-c")
+    assert shortcut_hint(bindings.clone(), call("reset_layout_to")) == Option<str>.Some("ctrl-f3")
+    assert shortcut_hint(bindings.clone(), call("window_menu_reverse")) == Option<str>.Some("alt-page-up")
+    assert shortcut_hint(bindings.clone(), call("missing")) == Option<str>.None
+}
+
+test "shortcut hints omit unsupported modifiers and reserved chords" {
+    let unsupported: Vec<Keybind> = [
+        keybind(MOD3, 103u32, "window_menu"),
+        keybind(0u16, 65293u32, "window_menu"),
+        keybind(0u16, 65289u32, "window_menu"),
+        keybind(MOD_CONTROL, 99u32, "window_menu"),
+        keybind(MOD_CONTROL, 103u32, "window_menu"),
+    ]
+    assert shortcut_hint(unsupported, call("window_menu")) == Option<str>.None
+}
+
+test "shortcut hints accept named keys and function keys and preserve order" {
+    let bindings: Vec<Keybind> = [
+        keybind(MOD_SUPER | MOD_SHIFT, 32u32, "a"),
+        keybind(MOD_SUPER, 65472u32, "b"),
+        keybind(MOD_CONTROL | MOD_ALT, 65361u32, "c"),
+        keybind(MOD_SUPER | MOD_SHIFT, 65470u32, "d"),
+        keybind(MOD_SUPER, 65470u32 + 33u32, "e"),
+        keybind(MOD_SUPER, 65470u32 + 34u32, "f"),
+        keybind(MOD_SUPER, 65470u32 + 35u32, "g"),
+    ]
+    assert shortcut_hint(bindings.clone(), call("a")) == Option<str>.Some("super-shift-space")
+    assert shortcut_hint(bindings.clone(), call("b")) == Option<str>.Some("super-f3")
+    assert shortcut_hint(bindings.clone(), call("c")) == Option<str>.Some("ctrl-alt-left")
+    assert shortcut_hint(bindings.clone(), call("d")) == Option<str>.Some("super-shift-f1")
+    assert shortcut_hint(bindings.clone(), call("e")) == Option<str>.Some("super-f34")
+    assert shortcut_hint(bindings.clone(), call("f")) == Option<str>.Some("super-f35")
+    assert shortcut_hint(bindings, call("g")) == Option<str>.None
+}
+
+test "shortcut alternative action maps layout float and maximize" {
+    let bindings: Vec<Keybind> = [
+        keybind(MOD_SUPER, 102u32, "layout_float"),
+        keybind(MOD_SUPER, 119u32, "toggle_tiling_maximized"),
+    ]
+    let set_float = NamedCall { name: "set_layout", args: ["floating"] }
+    assert shortcut_hint_alt(
+        bindings.clone(), set_float,
+        Option<NamedCall>.Some(call("layout_float")),
+    ) == Option<str>.Some("super-f")
+    let set_max = NamedCall { name: "set_layout", args: ["maximized"] }
+    assert shortcut_hint_alt(
+        bindings, set_max,
+        Option<NamedCall>.Some(call("toggle_tiling_maximized")),
+    ) == Option<str>.Some("super-w")
+}
+
+// ---------------------------------------------------------------------------
+// Window switcher
+// ---------------------------------------------------------------------------
 
 fn menu_model() -> Model {
     let m = Model.new()
     let template: Vec<Tag> = [Tag { name: "1", icon: "" }, Tag { name: "2", icon: "" }]
-    m.monitors.push(Monitor.new(1, 0, "DP-1", Rect { x: 0, y: 0, w: 1200, h: 700 }, template))
-    m.selected_mon = 1
-    m.next_mon_id = 2
-    let ids: Vec<u32> = [7, 3, 9, 5]
+    m.monitors.push(Monitor.new(1u64, 0i32, "DP-1", Rect { x: 0, y: 0, w: 1200, h: 700 }, template))
+    m.selected_mon = 1u64
+    m.next_mon_id = 2u64
+    let ids: Vec<u32> = [7u32, 3u32, 9u32, 5u32]
     for win in ids.view_of() {
         let c = Client.new(win)
         c.title = "Window ${win}"
-        let _ = m.add_client(1, move c)
+        let _ = m.add_client(1u64, move c)
     }
     // most recent first, as focus_commit records it
-    m.focus_history = [5, 9]
-    m.monitors[0].selected = .Some(3)
+    m.focus_history = [5u32, 9u32]
+    m.monitors[0].selected = Option<u32>.Some(3u32)
     m
+}
+
+fn menu_state_of(m: Model) -> CoreState {
+    CoreState.new(m.clone(), EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
 }
 
 test "window switcher puts the current window then MRU first" {
     let m = menu_model()
     let candidates = window_switcher_candidates(m.clone())
-    assert candidates == [3, 5, 9, 7]
-    let menu = window_switcher_menu(m.clone(), false)
-    assert menu.items.len() == 4
-    assert menu.items[0].action == "3"
-    assert menu.items[1].action == "5"
-    // reverse starts at the last candidate
-    let rev = window_switcher_menu(m, true)
-    assert rev.selected == 3
-    assert rev.items[3].action == "7"
+    assert candidates == [3u32, 5u32, 9u32, 7u32]
+    let pair = window_menu_spec(m.clone(), false).unwrap_or(
+        (MenuSpec { options: MenuOptions.default(), choices: [] }, []),
+    )
+    let (spec, windows) = pair
+    assert windows == candidates
+    assert spec.choices.len() == 4u64
+    assert spec.choices[0].to_line() == "{icon=codwindowactive value=3} Window 3"
+    assert spec.choices[1].to_line() == "{icon=codwindow value=5} Window 5"
+    assert spec.options.prompt == Option<str>.Some("windows")
+    assert spec.options.position == .Center
+    assert spec.options.width == Option<str>.Some("700")
+    assert spec.options.lines == Option<u32>.Some(40u32)
+    assert spec.options.alt_tab
+    assert spec.options.preselect == Option<str>.Some("5")
+    assert spec.input().lines().len() == 4u64
+}
+
+test "reverse window menu preselects the last candidate" {
+    let m = menu_model()
+    let (spec, _) = window_menu_spec(m, true).unwrap_or(
+        (MenuSpec { options: MenuOptions.default(), choices: [] }, []),
+    )
+    assert spec.options.preselect == Option<str>.Some("7")
+    assert args_contain_pair(spec.command(), "--preselect", "7")
+    assert spec.command().contains("--alt-tab")
 }
 
 test "window switcher skips never-focus and hidden scratchpads" {
     let m = menu_model()
     m.monitors[0].clients[1].never_focus = true
-    let c = Client.new(20)
-    c.scratchpad = .Some(ScratchpadData {
+    let c = Client.new(20u32)
+    c.scratchpad = Option<ScratchpadData>.Some(ScratchpadData {
         name: "notes",
         direction: Option<EdgeDirection>.None,
         restore: ScratchpadSnapshot {
-            tags: 0,
+            tags: 0u32,
             mode: ClientMode.tiled(),
             is_sticky: false,
             is_locked: false,
@@ -120,10 +309,10 @@ test "window switcher skips never-focus and hidden scratchpads" {
         },
         restore_focus: Option<u32>.None,
     })
-    let _ = m.add_client(1, move c)
+    let _ = m.add_client(1u64, move c)
     let candidates = window_switcher_candidates(m)
-    assert !candidates.contains(3)
-    assert !candidates.contains(20)
+    assert !candidates.contains(3u32)
+    assert !candidates.contains(20u32)
 }
 
 test "per-monitor switcher follows bar order with MRU prefix" {
@@ -133,53 +322,366 @@ test "per-monitor switcher follows bar order with MRU prefix" {
         m.monitors[0].clients[i].tags = tag_raw(tag_single(1))
         i += 1
     }
-    let order = bar_client_order(m.clone(), 1)
-    assert order.len() == 4
-    let candidates = window_switcher_candidates_on(m.clone(), 1)
-    assert candidates == [3, 5, 9, 7]
-    let menu = window_switcher_menu_on(m, 1, false)
-    assert menu.items.len() == 4
-    assert menu.items[0].action == "3"
+    let order = bar_client_order(m.clone(), 1u64)
+    assert order.len() == 4u64
+    let candidates = window_switcher_candidates_on(m.clone(), 1u64)
+    assert candidates == [3u32, 5u32, 9u32, 7u32]
 }
 
-test "layout chooser mirrors the bar menu entries" {
-    let entries = layout_menu_entries()
-    let menu = layout_chooser_menu()
-    assert entries.len() == menu.items.len()
-    assert menu.items[0].action == "tile"
-    assert menu.items[3].action == "floating"
-    assert menu.items[4].action == "reset-tile"
-    assert menu.items[7].action == "maximized"
+test "window switcher answer activates only a valid id and shows hidden windows" {
+    let m = menu_model()
+    let state = menu_state_of(m)
+    // Lock an invalid answer in as a no-op: selected stays 3.
+    let _ = apply_window_switcher(mut state, [3u32, 5u32, 9u32, 7u32], "999")
+    assert CoreState.selected_window(state.clone()) == Option<u32>.Some(3u32)
+    let _ = apply_window_switcher(mut state, [3u32, 5u32, 9u32, 7u32], "5")
+    assert CoreState.selected_window(state.clone()) == Option<u32>.Some(5u32)
+
+    let hidden = CoreState.new(move m.clone(), EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+    let (mi, ci) = Model.client_location(hidden.model, 5u32) ?? (0u64, 0u64)
+    hidden.model.monitors[mi].clients[ci].is_hidden = true
+    let fx = apply_window_switcher(mut hidden, [3u32, 5u32], "5")
+    assert hidden.model.monitors[mi].clients[ci].is_hidden == false
+    let mapped = false
+    for e in fx.view_of() {
+        match e.clone() { .MapWin(w) => if w == 5u32 { mapped = true }, _ => {} }
+    }
+    assert mapped
+    assert hidden.model.selected_mon == 1u64
+    let _ = m
 }
+
+test "hero invalid and empty switcher answers do not change focus" {
+    let m = menu_model()
+    let state = menu_state_of(m)
+    let answers: Vec<str> = ["", "Window 5", "5\n9"]
+    for answer in answers.view_of() {
+        let fx = apply_window_switcher(mut state, [3u32, 5u32, 9u32], answer.clone())
+        assert fx.is_empty()
+        assert CoreState.selected_window(state.clone()) == Option<u32>.Some(3u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layout chooser
+// ---------------------------------------------------------------------------
+
+fn layout_state() -> CoreState {
+    let m = menu_model()
+    let s = menu_state_of(m)
+    s.config.global_keybinds = default_keybinds()
+    s
+}
+
+test "layout chooser mirrors Rust entries colors icons and shortcuts" {
+    let s = layout_state()
+    let (spec, state) = layout_menu_spec(
+        s.clone(), s.config.global_keybinds.clone(), Option<(Monitor, i32)>.None,
+    ).unwrap_or((MenuSpec { options: MenuOptions.default(), choices: [] }, LayoutMenuState {
+        context: LayoutMenuContext { monitor: 0, tags: 0 },
+        entries: [],
+    }))
+    assert spec.choices.len() == 8u64
+    assert state.entries.len() == 8u64
+    assert spec.choices[0].value == Option<str>.Some("tile")
+    assert spec.choices[1].value == Option<str>.Some("grid")
+    assert spec.choices[3].value == Option<str>.Some("floating")
+    assert spec.choices[4].value == Option<str>.Some("reset-tile")
+    assert spec.choices[7].value == Option<str>.Some("maximized")
+    assert spec.choices[0].to_line()
+        .contains("{green icon=\u{f056d} value=tile} Main window on left (current)")
+    assert spec.choices[1].to_line()
+        .contains("{blue icon=\u{f0570} value=grid shortcut=super-c} Grid")
+    assert spec.choices[4].to_line()
+        .contains("{yellow icon=fa-arrow-rotate-left value=reset-tile} Reset main window on left")
+    assert spec.choices[1].shortcut == Option<str>.Some("super-c")
+    assert spec.choices[2].shortcut == Option<str>.None
+    assert spec.choices[3].shortcut == Option<str>.Some("super-f")
+    assert spec.choices[4].shortcut == Option<str>.None
+    assert spec.choices[7].shortcut == Option<str>.Some("super-w")
+    assert spec.options.prompt == Option<str>.None
+    assert spec.options.placeholder == Option<str>.Some("Choose window layout")
+    assert spec.options.monitor == Option<str>.Some("auto")
+    assert spec.options.x_offset == Option<i32>.Some(0i32)
+    assert spec.options.y_offset == Option<i32>.Some(0i32)
+    assert spec.options.width == Option<str>.Some("auto")
+    assert spec.options.line_height == Option<str>.Some("auto")
+    assert spec.options.columns == Option<u32>.Some(2u32)
+    assert spec.options.lines == Option<u32>.Some(4u32)
+    assert spec.options.preselect == Option<str>.Some("tile")
+}
+
+test "layout chooser anchors below the bar when hit geometry is supplied" {
+    let s = layout_state()
+    let mon = s.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0, y: 0, w: 1, h: 1 }, [])
+    mon.num = 1i32
+    mon.rect = Rect { x: -1920i32, y: -200i32, w: 1920i32, h: 1080i32 }
+    mon.available = Rect { x: -1900i32, y: -200i32, w: 1900i32, h: 1080i32 }
+    mon.bar_height = 36i32
+    let (spec, _) = layout_menu_spec(
+        s, s.config.global_keybinds.clone(), Option<(Monitor, i32)>.Some((mon.clone(), 140i32)),
+    ).unwrap_or((MenuSpec { options: MenuOptions.default(), choices: [] }, LayoutMenuState {
+        context: LayoutMenuContext { monitor: 0, tags: 0 },
+        entries: [],
+    }))
+    assert spec.options.position == .TopLeft
+    assert spec.options.monitor == Option<str>.Some("1")
+    assert spec.options.x_offset == Option<i32>.Some(160i32)
+    assert spec.options.y_offset == Option<i32>.Some(36i32)
+    let argv = spec.command()
+    assert args_contain_pair(argv.clone(), "--position", "top-left")
+    assert args_contain_pair(argv.clone(), "--monitor", "1")
+    assert args_contain_pair(argv.clone(), "--x-offset", "160")
+    assert args_contain_pair(argv.clone(), "--y-offset", "36")
+    assert args_contain_pair(argv, "--preselect", "tile")
+}
+
+test "layout chooser applies valid actions and ignores stale context" {
+    let s = layout_state()
+    let (_, state) = layout_menu_spec(
+        s.clone(), s.config.global_keybinds.clone(), Option<(Monitor, i32)>.None,
+    ).unwrap_or((MenuSpec { options: MenuOptions.default(), choices: [] }, LayoutMenuState {
+        context: LayoutMenuContext { monitor: 0, tags: 0 },
+        entries: [],
+    }))
+    let _ = apply_layout_menu(mut s, state.clone(), "grid")
+    let mon = s.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0, y: 0, w: 1, h: 1 }, [])
+    let pt = mon.per_tag.lookup(Monitor.selected_tags(mon.clone())) ?? PerTagState.new()
+    assert current_layout_command(pt) == LayoutCommand.Grid
+
+    // Current active layout entry is a no-op even if answered.
+    let before = mon.clone()
+    let _ = apply_layout_menu(mut s, state.clone(), "grid")
+    let mon2 = s.model.monitors.get_cloned(0u64) ?? before.clone()
+    let pt2 = mon2.per_tag.lookup(Monitor.selected_tags(mon2.clone())) ?? PerTagState.new()
+    assert current_layout_command(pt2) == LayoutCommand.Grid
+
+    // Unknown, empty, and arbitrary typed text do nothing.
+    let answers: Vec<str> = ["", "typed text", "preset-grid"]
+    for answer in answers.view_of() {
+        let _ = apply_layout_menu(mut s, state.clone(), answer.clone())
+    }
+    let mon3 = s.model.monitors.get_cloned(0u64) ?? before
+    let pt3 = mon3.per_tag.lookup(Monitor.selected_tags(mon3.clone())) ?? PerTagState.new()
+    assert current_layout_command(pt3) == LayoutCommand.Grid
+}
+
+test "layout chooser ignores answers after monitor/tag context changes" {
+    let s = layout_state()
+    let (_, state) = layout_menu_spec(
+        s.clone(), s.config.global_keybinds.clone(), Option<(Monitor, i32)>.None,
+    ).unwrap_or((MenuSpec { options: MenuOptions.default(), choices: [] }, LayoutMenuState {
+        context: LayoutMenuContext { monitor: 0, tags: 0 },
+        entries: [],
+    }))
+    let other = LayoutMenuContext { monitor: 99u64, tags: state.context.tags }
+    let stale = LayoutMenuState { context: other, entries: state.entries.clone() }
+    let _ = apply_layout_menu(mut s, stale, "grid")
+    let mon = s.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0, y: 0, w: 1, h: 1 }, [])
+    let pt = mon.per_tag.lookup(Monitor.selected_tags(mon.clone())) ?? PerTagState.new()
+    assert current_layout_command(pt) == LayoutCommand.Tile
+}
+
+// ---------------------------------------------------------------------------
+// Window properties
+// ---------------------------------------------------------------------------
 
 fn prop_state() -> CoreState {
     let m = Model.new()
     let template: Vec<Tag> = [Tag { name: "1", icon: "" }, Tag { name: "2", icon: "" }]
-    m.monitors.push(Monitor.new(1, 0, "DP-1", Rect { x: 0, y: 0, w: 1200, h: 700 }, template))
-    m.selected_mon = 1
-    m.next_mon_id = 2
-    let c = Client.new(42)
+    m.monitors.push(Monitor.new(1u64, 0i32, "DP-1", Rect { x: 0, y: 0, w: 1200, h: 700 }, template))
+    m.selected_mon = 1u64
+    m.next_mon_id = 2u64
+    let c = Client.new(42u32)
     c.title = "Editor"
     c.tags = tag_raw(tag_single(1))
     c.is_sticky = true
     c.is_locked = true
     c.border_width = 4
     m.monitors[0].clients.push(move c)
-    m.monitors[0].selected = .Some(42)
+    m.monitors[0].selected = Option<u32>.Some(42u32)
     CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
 }
 
-test "property editor lists the focused window's editable properties" {
+fn property_session(s: CoreState, origin: PropertyMenuOrigin, anchor: Option<i32>)
+    -> (MenuSpec, WindowPropertiesState) {
+    window_properties_spec(s.clone(), s.config.global_keybinds.clone(), 42u32, origin, anchor)
+        .unwrap_or((
+            MenuSpec { options: MenuOptions.default(), choices: [] },
+            WindowPropertiesState { win: 0u32, origin: .Keyboard, choices: [] },
+        ))
+}
+
+test "property editor lists Rust actions labels and metadata" {
     let s = prop_state()
-    let menu = window_properties_menu(s)
-    assert menu.items[0].label == "Editor"
-    assert !menu.items[0].enabled
-    let values: Vec<str> = []
-    for item in menu.items.view_of() { values.push(item.action.clone()) }
-    assert values.contains("toggle_sticky")
-    assert values.contains("toggle_locked")
-    assert values.contains("config_set window.tags 1")
-    assert values.contains("config_set window.border_width 4")
-    let sticky = menu.items.get_cloned(3) ?? MenuItem.new("", "")
-    assert sticky.label == "Sticky: on"
+    let (spec, state) = property_session(s, .Keyboard, Option<i32>.None)
+    assert spec.choices.len() == 5u64
+    assert spec.choices[0].to_line() == "{heading blue icon=codwindowactive} Editor"
+    assert spec.choices[1].to_line() == "{green icon=codlock value=lock} Unlock window (allow closing)"
+    assert spec.choices[2].to_line() == "{green icon=codpin value=sticky shortcut=super-ctrl-s} Disable sticky (assigned tags only)"
+    assert spec.choices[3].to_line() == "{blue icon=codwindow value=floating shortcut=super-shift-space} Float window"
+    assert spec.choices[4].to_line() == "{blue icon=mdfullscreen value=fake-policy shortcut=super-shift-f} Enable fake fullscreen for this window"
+    assert spec.options.placeholder == Option<str>.Some("Find a window action")
+    assert spec.options.position == .Center
+    assert spec.options.width == Option<str>.Some("auto")
+    assert spec.options.line_height == Option<str>.Some("auto")
+    assert spec.options.lines == Option<u32>.Some(5u32)
+    assert state.choices.len() == 4u64
+}
+
+test "property labels describe the reverse action" {
+    let s = prop_state()
+    let c = CoreState.client(s.clone(), 42u32) ?? Client.new(42u32)
+    c.is_locked = true
+    c.is_sticky = true
+    // Client width state test: derive choices directly.
+    let (spec, _) = property_session(s, .Keyboard, Option<i32>.None)
+    assert spec.choices[1].label == "Unlock window (allow closing)"
+    assert spec.choices[2].label == "Disable sticky (assigned tags only)"
+    assert spec.choices[3].label == "Float window"
+    assert spec.choices[4].label == "Enable fake fullscreen for this window"
+}
+
+test "property editor anchors below the bar from a title cell" {
+    let s = prop_state()
+    s.model.monitors[0].num = 1i32
+    s.model.monitors[0].bar_height = 30i32
+    let mon = s.model.monitors.get_cloned(0u64) ?? Monitor.new(0u64, 0i32, "", Rect { x: 0, y: 0, w: 1, h: 1 }, [])
+    let (spec, _) = property_session(s, .Bar, Option<i32>.Some(300i32))
+    assert spec.options.position == .TopLeft
+    assert spec.options.monitor == Option<str>.Some("1")
+    assert spec.options.x_offset == Option<i32>.Some(mon.available.x - mon.rect.x + 300i32)
+    assert spec.options.y_offset == Option<i32>.Some(mon.available.y + mon.bar_height - mon.rect.y)
+    assert spec.options.lines == Option<u32>.Some(5u32)
+}
+
+test "property editor applies toggles to the captured window" {
+    let s = prop_state()
+    let (_, state) = property_session(s.clone(), .Keyboard, Option<i32>.None)
+    let _ = apply_window_properties(mut s, state.clone(), "lock")
+    assert !CoreState.client(s.clone(), 42u32).unwrap_or(Client.new(0u32)).is_locked
+    let _ = apply_window_properties(mut s, state.clone(), "sticky")
+    assert !CoreState.client(s.clone(), 42u32).unwrap_or(Client.new(0u32)).is_sticky
+    let _ = apply_window_properties(mut s, state.clone(), "floating")
+    let c = CoreState.client(s.clone(), 42u32) ?? Client.new(0u32)
+    assert c.mode.placement == .Floating
+    let _ = apply_window_properties(mut s, state.clone(), "fake-policy")
+    let c2 = CoreState.client(s.clone(), 42u32) ?? Client.new(0u32)
+    assert ClientMode.is_fake_armed(c2.mode)
+}
+
+test "property editor invalid and stale answers are no-ops" {
+    let s = prop_state()
+    let (_, state) = property_session(s.clone(), .Keyboard, Option<i32>.None)
+    let answers: Vec<str> = ["", "arbitrary typed text", "fullscreen-exit", "scratchpad-restore"]
+    for answer in answers.view_of() {
+        let _ = apply_window_properties(mut s, state.clone(), answer.clone())
+    }
+    assert CoreState.client(s.clone(), 42u32).unwrap_or(Client.new(0u32)).is_locked
+    // Keyboard-origin menus only apply while the same window is selected.
+    s.model.monitors[0].selected = Option<u32>.Some(43u32)
+    let _ = apply_window_properties(mut s, state, "lock")
+    assert CoreState.client(s, 42u32).unwrap_or(Client.new(0u32)).is_locked
+}
+
+test "property editor shows fullscreen exit and scratchpad restore" {
+    let s = prop_state()
+    let mode = s.model.monitors[0].clients[0].mode
+    s.model.monitors[0].clients[0].mode = ClientMode {
+        placement: mode.placement,
+        presentation: .RealFullscreen { restore: .Normal },
+    }
+    let (spec, state) = property_session(s, .Keyboard, Option<i32>.None)
+    assert spec.input().contains("value=fullscreen-exit")
+    assert spec.input().contains("Exit fullscreen")
+    let has_exit = state.choices.contains(.ExitFullscreen(.Windowed))
+        || state.choices.contains(.ExitFullscreen(.Armed))
+        || state.choices.contains(.ExitFullscreen(.Fake))
+        || state.choices.contains(.ExitFullscreen(.Real))
+    assert has_exit
+
+    // Scratchpad: restore choice is offered; applying restores to a normal client.
+    let sp = prop_state()
+    let client = CoreState.client(sp.clone(), 42u32) ?? Client.new(42u32)
+    client.scratchpad = Option<ScratchpadData>.Some(ScratchpadData {
+        name: "notes",
+        direction: Option<EdgeDirection>.None,
+        restore: ScratchpadSnapshot {
+            tags: tag_raw(tag_single(1)),
+            mode: ClientMode.tiled(),
+            is_sticky: false,
+            is_locked: false,
+            snap: SnapPosition.None,
+            geo: Rect { x: 0, y: 0, w: 100, h: 100 },
+            old_geo: Rect { x: 0, y: 0, w: 100, h: 100 },
+            border_width: 2,
+            old_border_width: 2,
+            saved_float: Option<SavedFloatGeo>.None,
+            preferred_size: Option<Size>.None,
+        },
+        restore_focus: Option<u32>.None,
+    })
+    sp.model.monitors[0].clients[0] = client
+    let (sp_spec, sp_state) = property_session(sp.clone(), .Keyboard, Option<i32>.None)
+    assert sp_spec.input().contains("value=scratchpad-restore")
+    assert sp_spec.input().contains("Restore scratchpad notes as a normal window")
+    let _ = apply_window_properties(mut sp, sp_state, "scratchpad-restore")
+    let restored = CoreState.client(sp, 42u32) ?? Client.new(0u32)
+    assert !Client.is_scratchpad(restored)
+}
+
+// ---------------------------------------------------------------------------
+// Tray menu external spec
+// ---------------------------------------------------------------------------
+
+fn tray_menu() -> Menu {
+    let items: Vec<MenuItem> = [
+        MenuItem.new("Open", "activate:1"),
+        MenuItem { label: "Quit", detail: Option<str>.None, action: "activate:2", enabled: false },
+        MenuItem.heading("---"),
+        MenuItem.new("Settings", "submenu:3"),
+    ]
+    Menu.open("Tray", move items)
+}
+
+test "tray menu choices use item indexes fade disabled and map icons" {
+    let menu = tray_menu()
+    let choices = tray_menu_choices(menu.clone())
+    assert choices.len() == 3u64
+    assert choices[0].to_line() == "{icon=open-in-new value=0} Open"
+    assert choices[1].to_line() == "{fade icon=logout value=1} Quit"
+    assert choices[2].to_line() == "{icon=chevron-right value=3} Settings"
+}
+
+test "tray menu external options match Rust instantmenu_command" {
+    let menu = tray_menu()
+    let (spec, _) = tray_menu_spec(menu, 32i32)
+    assert spec.options.position == .TopRight
+    assert spec.options.border_width == 3u32
+    assert !spec.options.insensitive
+    assert !spec.options.reject_no_match
+    assert spec.options.lines == Option<u32>.Some(3u32)
+    assert spec.options.width == Option<str>.Some("340")
+    assert spec.options.y_offset == Option<i32>.Some(32i32)
+    assert spec.options.monitor == Option<str>.Some("auto")
+    let argv = spec.command()
+    assert args_contain_pair(argv.clone(), "--position", "top-right")
+    assert args_contain_pair(argv.clone(), "--border-width", "3")
+    assert args_contain_pair(argv.clone(), "--width", "340")
+    assert args_contain_pair(argv.clone(), "--lines", "3")
+    assert args_contain_pair(argv.clone(), "--y-offset", "32")
+    assert args_contain_pair(argv.clone(), "--monitor", "auto")
+    assert !argv.contains("--insensitive")
+    assert !argv.contains("--reject-no-match")
+}
+
+test "tray selected entry resolves by index or sanitized label and rejects empty" {
+    let menu = tray_menu()
+    assert tray_selected_index(menu.clone(), "0") == Option<u64>.Some(0u64)
+    assert tray_selected_index(menu.clone(), "3") == Option<u64>.Some(3u64)
+    assert tray_selected_index(menu.clone(), "Open") == Option<u64>.Some(0u64)
+    assert tray_selected_index(menu.clone(), "---") == Option<u64>.None
+    assert tray_selected_index(menu.clone(), "") == Option<u64>.None
+    assert tray_selected_index(menu.clone(), "unknown") == Option<u64>.None
+    assert tray_selected_index(menu, "99") == Option<u64>.None
 }

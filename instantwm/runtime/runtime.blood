@@ -1,5 +1,9 @@
 namespace instantwm
 
+/// Which WM-owned chooser to open.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum WmMenuKind { WindowSwitcher, WindowSwitcherReverse, LayoutChooser, WindowProperties }
+
 // The backend-neutral event loop. One source of truth for both backends:
 // drain backend events, run the same handlers, apply effects, arrange.
 
@@ -72,8 +76,15 @@ pub struct Runtime {
     pub tray_menu_owner: Option<TrayMenuOwner>,
     /// Tray-menu work deferred to the run loop (which holds DbusHost).
     pub pending_tray_menu: Vec<TrayMenuCommand>,
-    /// Open WM-owned chooser (window switcher, layout chooser, property editor).
-    pub wm_menu: Option<WmMenuState>,
+    /// Optional external instantMENU binary path override for tests/embedding;
+    /// None resolves `instantmenu` through PATH like Rust.
+    pub menu_program: Option<str>,
+    /// External instantMENU process session (WM choosers + tray menu).
+    pub menu_process: MenuProcess,
+    /// Cached availability of the external tray menu backend.
+    pub tray_menu_available: Option<bool>,
+    /// Backend string the availability cache was scanned for.
+    pub tray_menu_backend_seen: str,
     /// Fingerprint of the monitor config last applied to the outputs.
     pub monitor_config_fp: str,
 }
@@ -146,7 +157,10 @@ pub fn Runtime.new_with_dbus(
         tray_menu: Option<Menu>.None,
         tray_menu_owner: Option<TrayMenuOwner>.None,
         pending_tray_menu: [],
-        wm_menu: Option<WmMenuState>.None,
+        menu_program: Option<str>.None,
+        menu_process: MenuProcess.new(),
+        tray_menu_available: Option<bool>.None,
+        tray_menu_backend_seen: "",
         monitor_config_fp: "",
     }
 }
@@ -155,6 +169,7 @@ pub fn Runtime.new_with_dbus(
 /// connections. Every Runtime value must end here (or in another `move`
 /// consumer).
 pub fn Runtime.close(move rt: Runtime) needs { std.sys.Process, std.sys.Net, std.sys.Fs, DbusHost } {
+    MenuProcess.close(move rt.menu_process)
     StatusSource.close(move rt.status_source)
     IpcServer.close(move rt.ipc_server)
     DbusRuntime.close(move rt.dbus)
@@ -279,7 +294,8 @@ fn spawn_child(cmd: std.sys.Command, name: str, inherit_stderr: bool)
 }
 
 /// Handle one backend event. Returns whether the event was consumed by the WM.
-pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Backend } {
+pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
+    needs { Backend, std.sys.Process, std.sys.Stdio } {
     let fx: Vec<Effect> = []
     match ev {
         .KeyPress { keysym, mods, code } => {
@@ -291,17 +307,14 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
                 // Escape abandons a pointer gesture; its grab ends on release.
                 cancel_pointer_drags(mut rt)
             } else if rt.tray_menu.is_some() {
-                // The open tray menu owns the keyboard until it closes.
+                // The open native tray menu owns the keyboard until it closes.
                 tray_menu_key(mut rt, keysym)
-            } else if rt.wm_menu.is_some() {
-                // The open WM chooser owns the keyboard until it closes.
-                for e in wm_menu_key(mut rt, keysym).view_of() { fx.push(e.clone()) }
             } else if !gesture_active && try_start_draw(mut rt, keysym, mods) {
                 // draw_window took the pointer; the action itself is a no-op.
             } else {
                 let (consumed, out) = handle_keysym(mut rt.state, keysym, mods, rt.numlock)
                 // `window_menu` & co. spawn helper binaries that do not exist:
-                // open the in-process chooser instead.
+                // open the external instantMENU chooser instead.
                 for e in intercept_menu_spawns(mut rt, out).view_of() { fx.push(e.clone()) }
                 let _ = consumed
                 rt.dirty_layout = true
@@ -396,12 +409,6 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
             }
         }
         .Destroy { win } => {
-            // A destroyed menu window (closed by us or by the server) drops
-            // the menu state with it.
-            match rt.wm_menu.clone() {
-                .Some(st) => if st.win == win.to_u64() { rt.wm_menu = Option<WmMenuState>.None },
-                .None => {}
-            }
             let out = unmanage_client(mut rt.state, win)
             for e in out.view_of() { fx.push(e.clone()) }
             AnimationQueue.forget(mut rt.animations, win)
@@ -454,11 +461,7 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect> needs { Ba
             Backend.grab_bindings(binds, compiled_mouse_binds())
         }
         .Expose { win } => {
-            // The menu window is not a bar: repaint it from its own model.
-            match rt.wm_menu.clone() {
-                .Some(st) => if st.win == win.to_u64() { wm_menu_repaint(mut rt) },
-                .None => {}
-            }
+            let _ = win
             rt.dirty_bar = true
         }
         .TouchBegin { win } => {
@@ -716,29 +719,14 @@ fn tray_menu_run(mut rt: Runtime, cmd: TrayMenuCommand) needs { DbusHost } {
 // WM-owned menus (window switcher, layout chooser, property editor)
 // ---------------------------------------------------------------------------
 //
-// The named actions `window_menu`, `window_menu_reverse`, `layout_menu` and
-// `window_properties` used to spawn helper binaries that exist nowhere. The
-// runtime intercepts those spawns, fills the menus.blood model from the window
-// list / layout entries / property rows, paints it through menu_ui into a WM
-// window, and owns the keyboard until the menu closes. Confirm dispatches the
-// selected action, cancel drops it.
+// Presentation is the external instantmenu process (runtime/menu_process.
+// blood), matching Rust src/menu.rs/menu_presenter.rs. Builders in
+// wm/menus.blood snapshot live state; answers are validated against that
+// snapshot before applying.
 
-/// Which in-process chooser is open.
-@derive(std.Eq, std.Show, std.Copy)
-pub enum WmMenuKind { WindowSwitcher, WindowSwitcherReverse, LayoutChooser, WindowProperties }
-
-/// An open chooser: the menu model, its WM window and the screen rectangle it
-/// was laid out in.
-pub struct WmMenuState {
-    pub kind: WmMenuKind,
-    pub menu: Menu,
-    pub win: u64,
-    pub rect: Rect,
-}
-
-/// Map a spawn request from the action dispatcher onto a built-in menu. The
-/// helper binaries are not part of either repository; anything else stays a
-/// real spawn.
+/// Map a spawn request from the action dispatcher onto a built-in chooser.
+/// The old helper binaries are not part of either repository; the runtime
+/// intercepts those argv forms and delegates to the external instantMENU.
 pub fn wm_menu_kind_for_argv(argv: Vec<str>) -> Option<WmMenuKind> {
     if argv.is_empty() { return .None }
     let prog = argv[0].clone()
@@ -751,8 +739,8 @@ pub fn wm_menu_kind_for_argv(argv: Vec<str>) -> Option<WmMenuKind> {
     .None
 }
 
-/// Resolve the menu kind of an action name (`window_menu`, ...), for callers
-/// that dispatch actions directly (IPC, tests).
+/// Resolve the chooser kind of an action name (`window_menu`, ...), for
+/// callers that dispatch actions directly (IPC, tests).
 pub fn wm_menu_kind_for_action(name: str) -> Option<WmMenuKind> {
     match name {
         "window_menu" => .Some(.WindowSwitcher),
@@ -763,134 +751,219 @@ pub fn wm_menu_kind_for_action(name: str) -> Option<WmMenuKind> {
     }
 }
 
-/// Fill the menu model for one chooser from the live state.
-pub fn wm_menu_model(s: CoreState, kind: WmMenuKind) -> Menu {
-    match kind {
-        .WindowSwitcher => window_switcher_menu(s.model, false),
-        .WindowSwitcherReverse => window_switcher_menu(s.model, true),
-        .LayoutChooser => layout_chooser_menu(),
-        .WindowProperties => window_properties_menu(s),
+fn start_menu_process(mut rt: Runtime, spec: MenuSpec, move apply: MenuApply) -> bool
+    needs { std.sys.Process, std.sys.Stdio } {
+    let argv = MenuSpec.command(spec.clone())
+    match rt.menu_program.clone() {
+        .Some(program) => if !argv.is_empty() && argv[0] == INSTANTMENU_BIN {
+            argv[0] = program
+        },
+        .None => {}
     }
+    let input = MenuSpec.input(spec)
+    rt.menu_process.start(argv, input, move apply)
 }
 
-/// Open a chooser: fill it, lay it out on the requested screen, create the WM
-/// window and paint it. Returns the effects that present the window.
-pub fn wm_menu_open(mut rt: Runtime, kind: WmMenuKind) -> Vec<Effect> needs { Backend } {
-    // Replacing an open menu must not leak its window.
-    let fx = wm_menu_close(mut rt)
-    let menu = wm_menu_model(rt.state, kind)
-    let screen = Backend.screen_rect()
-    let rect = menu_default_rect(menu.clone(), screen)
-    // A menu is a popup like the tray menu: any tray menu still open closes.
-    rt.tray_menu = Option<Menu>.None
-    let win = Backend.create_bar(OVERLAY_MONITOR, rect).to_u64()
-    if win != 0u64 {
-        Backend.paint_bar(win.to_u32(), paint_menu(menu.clone(), rect))
-        fx.push(.MapWin(win.to_u32()))
-    }
-    rt.wm_menu = Option<WmMenuState>.Some(WmMenuState { kind, menu, win, rect })
-    fx
-}
-
-/// Repaint the open menu after its model changed.
-fn wm_menu_repaint(mut rt: Runtime) needs { Backend } {
-    match rt.wm_menu.clone() {
-        .Some(st) => {
-            if st.win != 0u64 {
-                Backend.paint_bar(st.win.to_u32(), paint_menu(st.menu, st.rect))
-            }
+/// Open the property editor for one window. Caller checks single-session via
+/// menu_process; `anchor_local_x` is the bar title cell start for bar origin.
+pub fn open_window_properties(
+    mut rt: Runtime, win: u32, origin: PropertyMenuOrigin, anchor_local_x: Option<i32>,
+) -> Vec<Effect> needs { std.sys.Process, std.sys.Stdio } {
+    if rt.menu_process.is_open() { return [] }
+    let bindings = rt.state.config.global_keybinds.clone()
+    match window_properties_spec(
+        rt.state.clone(), bindings, win, origin, anchor_local_x,
+    ) {
+        .Some(pair) => {
+            let (spec, state) = pair
+            let _ = start_menu_process(mut rt, spec, MenuApply.WindowProperties(state))
         }
         .None => {}
     }
+    []
 }
 
-/// Close the open menu, destroying its window.
-pub fn wm_menu_close(mut rt: Runtime) -> Vec<Effect> {
-    let fx: Vec<Effect> = []
-    match rt.wm_menu.clone() {
-        .Some(st) => if st.win != 0u64 { fx.push(.KillWin(st.win.to_u32())) },
-        .None => {}
-    }
-    rt.wm_menu = Option<WmMenuState>.None
-    fx
+pub fn open_window_properties_from_title(
+    mut rt: Runtime, win: u32, press: Point,
+) -> Vec<Effect> needs { std.sys.Process, std.sys.Stdio } {
+    let tray = rt.tray_items.clone()
+    let local_x = window_properties_title_local_x(rt.state.clone(), win, tray, press)
+    open_window_properties(mut rt, win, .Bar, Option<i32>.Some(local_x))
 }
 
-/// Parse a window id out of a switcher row's action string.
-fn wm_menu_window_id(action: str) -> Option<u32> {
-    try { Option<u32>.Some(std.num.parse_u64(action)?.to_u32()) } catch { _ => Option<u32>.None }
-}
-
-/// Map a layout chooser value (`grid`, `reset-grid`, `preset-...`) onto the
-/// named action the dispatcher understands.
-pub fn layout_menu_key_action(value: str) -> KeyAction {
-    if value.starts_with("reset-") {
-        let name = value["reset-".len()..].clone()
-        named_action_args("reset_layout_to", [name])
-    } else if value.starts_with("preset-") {
-        let name = value["preset-".len()..].clone()
-        named_action_args("set_layout", [name])
-    } else {
-        named_action_args("set_layout", [value.clone()])
-    }
-}
-
-/// Turn a confirmed menu row into its action.
-fn wm_menu_dispatch(mut rt: Runtime, kind: WmMenuKind, action: str) -> Vec<Effect> {
+/// Open one WM-owned chooser through instantMENU. A second trigger while a
+/// menu is already presenting is ignored (Rust MenuManager single session).
+pub fn wm_menu_open(mut rt: Runtime, kind: WmMenuKind) -> Vec<Effect>
+    needs { std.sys.Process, std.sys.Stdio } {
+    if rt.menu_process.is_open() { return [] }
     match kind {
         .WindowSwitcher | .WindowSwitcherReverse => {
-            match wm_menu_window_id(action) {
-                .Some(win) => activate_client(mut rt.state.model, win),
-                .None => [],
+            let reverse = kind == .WindowSwitcherReverse
+            match window_menu_spec(rt.state.model.clone(), reverse) {
+                .Some(pair) => {
+                    let (spec, windows) = pair
+                    let _ = start_menu_process(mut rt, spec, MenuApply.WindowSwitcher(windows))
+                }
+                .None => {}
             }
         }
         .LayoutChooser => {
-            let key = layout_menu_key_action(action)
-            execute_action(mut rt.state, key)
+            let anchor = layout_menu_anchor(rt.state.clone())
+            let bindings = rt.state.config.global_keybinds.clone()
+            match layout_menu_spec(rt.state.clone(), bindings, anchor) {
+                .Some(pair) => {
+                    let (spec, state) = pair
+                    let _ = start_menu_process(mut rt, spec, MenuApply.Layout(state))
+                }
+                .None => {}
+            }
         }
         .WindowProperties => {
-            match parse_action_spec(action) {
-                .Some(key) => execute_action(mut rt.state, key),
-                .None => [],
+            match rt.state.selected_window() {
+                .Some(win) => {
+                    let _ = open_window_properties(mut rt, win, .Keyboard, Option<i32>.None)
+                }
+                .None => {}
             }
         }
     }
+    []
 }
 
-/// Route one key to the open menu: navigate, confirm (dispatch and close) or
-/// cancel. Every key is consumed while a menu is open.
-pub fn wm_menu_key(mut rt: Runtime, keysym: u32) -> Vec<Effect> needs { Backend } {
-    let st = match rt.wm_menu.clone() { .Some(s) => s, .None => return [] }
-    match menu_key(st.menu.clone(), keysym) {
-        .Continue(m) => {
-            st.menu = m
-            rt.wm_menu = Option<WmMenuState>.Some(st)
-            wm_menu_repaint(mut rt)
-            []
-        }
-        .Confirm(action) => {
-            let fx = wm_menu_close(mut rt)
-            for e in wm_menu_dispatch(mut rt, st.kind, action).view_of() {
-                fx.push(e.clone())
-            }
-            fx
-        }
-        .Cancel => wm_menu_close(mut rt),
-    }
-}
-
-/// Replace helper-menu spawns in an effect list with the in-process menu.
-fn intercept_menu_spawns(mut rt: Runtime, fx: Vec<Effect>) -> Vec<Effect> needs { Backend } {
+/// Replace helper-menu spawns in an effect list with the external instantMENU
+/// chooser; unrelated spawns stay normal effects.
+fn intercept_menu_spawns(mut rt: Runtime, fx: Vec<Effect>) -> Vec<Effect>
+    needs { std.sys.Process, std.sys.Stdio } {
     let out: Vec<Effect> = []
     for e in fx.view_of() {
         match e.clone() {
             .Spawn { argv } => match wm_menu_kind_for_argv(argv.clone()) {
-                .Some(kind) => for o in wm_menu_open(mut rt, kind).view_of() { out.push(o.clone()) },
+                .Some(kind) => { let _ = wm_menu_open(mut rt, kind) },
                 .None => out.push(e.clone()),
             },
             other => out.push(other.clone()),
         }
     }
     out
+}
+
+/// Poll the external menu process, validate the answer generation and apply
+/// it against the snapshot captured at open. Returns backend effects to apply.
+pub fn menu_process_tick(mut rt: Runtime) -> Vec<Effect> needs { std.sys.Process } {
+    let fx: Vec<Effect> = []
+    let answer = match rt.menu_process.poll() {
+        .Some(a) => a,
+        .None => return fx,
+    }
+    if answer.generation != rt.menu_process.generation { return fx }
+    match answer.apply {
+        .WindowSwitcher(windows) => {
+            let applied = apply_window_switcher(mut rt.state, windows, answer.answer.clone())
+            if !answer.answer.is_empty() {
+                rt.dirty_layout = true
+                rt.dirty_bar = true
+            }
+            for e in applied.view_of() { fx.push(e.clone()) }
+        }
+        .Layout(state) => {
+            let applied = apply_layout_menu(mut rt.state, state, answer.answer.clone())
+            if !answer.answer.is_empty() {
+                rt.dirty_layout = true
+                rt.dirty_bar = true
+            }
+            for e in applied.view_of() { fx.push(e.clone()) }
+        }
+        .WindowProperties(state) => {
+            let applied = apply_window_properties(mut rt.state, state, answer.answer.clone())
+            if !answer.answer.is_empty() {
+                rt.dirty_layout = true
+                rt.dirty_bar = true
+            }
+            for e in applied.view_of() { fx.push(e.clone()) }
+        }
+        .Tray(state) => {
+            let text = answer.answer.clone()
+            if !text.is_empty() {
+                match tray_selected_index(state.menu.clone(), text.clone()) {
+                    .Some(index) => match state.menu.items.get_cloned(index) {
+                        .Some(item) => {
+                            if !item.action.is_empty() && item.enabled {
+                                rt.tray_menu_owner = Option<TrayMenuOwner>.Some(state.owner.clone())
+                                match parse_menu_action(item.action.clone()) {
+                                    .Some(.Activate(id)) => rt.pending_tray_menu.push(TrayMenuCommand.Activate(id)),
+                                    .Some(.OpenSubmenu(id)) => rt.pending_tray_menu.push(TrayMenuCommand.OpenSubmenu(id)),
+                                    .None => {}
+                                }
+                                rt.dirty_bar = true
+                            }
+                        }
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            }
+        }
+    }
+    fx
+}
+
+// ---------------------------------------------------------------------------
+// Tray menu external presentation (Rust src/systray/instantmenu.rs)
+// ---------------------------------------------------------------------------
+
+/// Match Rust `InstantMenuHost::hosting`/`refresh_availability`: `auto` and
+/// `instantmenu` use the external presenter when the binary is on PATH;
+/// `statusbar` always stays in the bar; a failed spawn disables external
+/// presentation until the backend setting changes.
+fn tray_menu_external_hosting(mut rt: Runtime) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let backend = rt.state.config.systray.menu_backend.clone()
+    if backend != rt.tray_menu_backend_seen {
+        rt.tray_menu_backend_seen = backend.clone()
+        rt.tray_menu_available = Option<bool>.None
+    }
+    if backend == "statusbar" { return false }
+    if rt.tray_menu_available.is_none() {
+        rt.tray_menu_available = Option<bool>.Some(instantmenu_available(rt.menu_program.clone()))
+    }
+    match rt.tray_menu_available {
+        .Some(true) => true,
+        _ => false,
+    }
+}
+
+/// Present the bar's tray menu model with external instantMENU when the
+/// configured backend allows it; otherwise leave `rt.tray_menu` for the
+/// native bar-rendered presentation.
+pub fn tray_menu_reconcile_external(mut rt: Runtime)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if rt.menu_process.is_open() { return }
+    let menu = match rt.tray_menu.clone() {
+        .Some(m) => m,
+        .None => return,
+    }
+    if !tray_menu_external_hosting(mut rt) { return }
+    let choices = tray_menu_choices(menu.clone())
+    if choices.is_empty() {
+        rt.tray_menu = Option<Menu>.None
+        rt.dirty_bar = true
+        return
+    }
+    let bar_h = bar_height_for_fonts(rt.state.config.fonts.clone(), rt.state.config.bar.height)
+    let (spec, _) = tray_menu_spec(menu.clone(), bar_h)
+    let owner = match rt.tray_menu_owner.clone() {
+        .Some(o) => o,
+        .None => TrayMenuOwner { service: "", menu_path: "" },
+    }
+    let apply = MenuApply.Tray(TrayMenuState { menu: menu.clone(), owner })
+    if start_menu_process(mut rt, spec, apply) {
+        // External process owns presentation; hide the native bar overlay.
+        rt.tray_menu = Option<Menu>.None
+        rt.dirty_bar = true
+    } else {
+        // Retain the model for bar-native fallback; retry only after config change.
+        rt.tray_menu_available = Option<bool>.Some(false)
+        rt.dirty_bar = true
+    }
 }
 
 /// Button press routing: bar windows first, then client title/interaction
@@ -1054,7 +1127,8 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
 /// Button release: finish an active pointer gesture, else finish an armed tag
 /// click/drag. Releases carry no modifier state in the backend event, so the
 /// press-time mask is used.
-fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32) -> Vec<Effect> needs { Backend } {
+fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32) -> Vec<Effect>
+    needs { Backend, std.sys.Process, std.sys.Stdio } {
     let _ = target
     match finish_float_drag(mut rt, button, x, y) {
         .Some(fx) => return fx,
@@ -1148,7 +1222,7 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
     }
     // A foreground menu surface owns the pointer: no offer may arm beneath it
     // (Rust MotionBand::AboveBar).
-    if rt.wm_menu.is_some() || rt.tray_menu.is_some() {
+    if rt.tray_menu.is_some() {
         clear_hover_offer(mut rt)
         update_resize_cursor(mut rt, x, y)
         return []
@@ -1627,8 +1701,15 @@ pub fn run(mut rt: Runtime) needs {
     Backend.flush()
     loop {
         if rt.state.running == false { break }
-        // Animation frames need a short poll timeout; otherwise stay idle.
-        let timeout = if AnimationQueue.is_active(rt.animations) { ANIMATION_FRAME_NS } else { IDLE_POLL_NS }
+        // Animation frames and an open external menu need a short poll
+        // timeout; otherwise stay idle.
+        let timeout = if AnimationQueue.is_active(rt.animations) {
+            ANIMATION_FRAME_NS
+        } else if rt.menu_process.is_open() {
+            MENU_POLL_NS
+        } else {
+            IDLE_POLL_NS
+        }
         let events: Vec<std.sys.PollEvent> = []
         let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(timeout))? } catch { std.sys.IoError { .. } => 0u64 }
         let guard: u64 = 0
@@ -1651,6 +1732,15 @@ pub fn run(mut rt: Runtime) needs {
         }
         for ready in MotionCoalescer.finish(mut motion).view_of() {
             dispatch_event_now(mut rt, ready)
+        }
+
+        // Feed the external instantMENU process, reap TERM'ed children and
+        // read one bounded answer line against its captured snapshot.
+        let menu_fx = menu_process_tick(mut rt)
+        if !menu_fx.is_empty() {
+            apply_effects(menu_fx)
+            rt.dirty_layout = true
+            rt.dirty_bar = true
         }
 
         // D-Bus: one bounded pump of both connections per tick.
@@ -1750,6 +1840,9 @@ pub fn run(mut rt: Runtime) needs {
         // Tray-menu commands queued by key/mouse routing.
         let menu_cmds = std.mem.take(mut rt.pending_tray_menu)
         for cmd in menu_cmds.view_of() { tray_menu_run(mut rt, cmd) }
+        // Present a freshly opened/submenu tray menu through instantMENU when
+        // the configured backend asks for it, else keep the bar-rendered menu.
+        tray_menu_reconcile_external(mut rt)
 
         if rt.dirty_layout {
             let fx = layout_all(mut rt.state)
@@ -1798,23 +1891,13 @@ fn monitor_hook_tick(mut rt: Runtime) -> Vec<HookRun> {
     hook_dispatch(rt.state.config.clone(), events, monitors)
 }
 
-/// Paint every bar with the runtime's current pointer hover and tray items,
-/// then the open WM menu (mapped earlier in the same tick, so its contents
-/// survive the map).
+/// Paint every bar with the runtime's current pointer hover and tray items.
 fn paint_runtime_bars(mut rt: Runtime) needs { Backend, TextMetrics } {
     let tray = rt.tray_items.clone()
     let tray_menu = rt.tray_menu.clone()
     match rt.bar_hover {
         .Some(h) => paint_bars_tray(mut rt.state, h.monitor_id, h.hover, tray, tray_menu),
         .None => paint_bars_tray(mut rt.state, 0u64, BarHover.new(.None), tray, tray_menu),
-    }
-    match rt.wm_menu.clone() {
-        .Some(st) => {
-            if st.win != 0u64 {
-                Backend.paint_bar(st.win.to_u32(), paint_menu(st.menu, st.rect))
-            }
-        }
-        .None => {}
     }
 }
 

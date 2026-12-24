@@ -1,0 +1,301 @@
+namespace instantwm
+
+// Native integration tests for the external instantMENU process lifecycle
+// (runtime/menu_process.blood). These need real child processes, so they run
+// on the native engine under std.sys.Host; a fake `instantmenu` shell script
+// records argv/stdin, echoes a choice, and is selected through Runtime's
+// menu_program path override for the runtime path (the default resolves
+// `instantmenu` on PATH like Rust).
+
+fn mpt_write_script(path: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let text = "#!/bin/sh\n${body}\n"
+    std.sys.write_text(path.clone(), text)?
+    let chmod = std.sys.command("chmod")
+    std.sys.arg(mut chmod, "+x")
+    std.sys.arg(mut chmod, path.clone())
+    let _ = std.sys.Process.run_status(chmod)?
+}
+
+fn mpt_read(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+fn mpt_wait_for(path: str, needle: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let rounds: u64 = 0
+    while rounds < 400u64 {
+        if mpt_read(path.clone()).contains(needle.clone()) { return true }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        rounds += 1
+    }
+    false
+}
+
+fn mpt_wait_nonempty(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let rounds: u64 = 0
+    while rounds < 400u64 {
+        if mpt_read(path.clone()).len() > 0u64 { return true }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        rounds += 1
+    }
+    false
+}
+
+fn mpt_state() -> CoreState {
+    let m = Model.new()
+    let template: Vec<Tag> = [Tag { name: "1", icon: "" }, Tag { name: "2", icon: "" }]
+    m.monitors.push(Monitor.new(
+        1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 1200i32, h: 700i32 }, template,
+    ))
+    m.selected_mon = 1u64
+    m.next_mon_id = 2u64
+    let ids: Vec<(u32, str)> = [(7u32, "Seven"), (5u32, "Five")]
+    for pair in ids.view_of() {
+        let c = Client.new(pair.0)
+        c.title = pair.1.clone()
+        c.tags = tag_raw(tag_single(1))
+        let _ = Model.add_client(mut m, 1u64, move c)
+    }
+    m.monitors[0].selected = Option<u32>.Some(7u32)
+    CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+}
+
+fn mpt_parse_pid(path: str) -> u64 needs { std.sys.Fs } {
+    let text = mpt_read(path).trim()
+    let parsed = try {
+        Option<u64>.Some(std.num.parse_u64(text.clone())?)
+    } catch {
+        _ => Option<u64>.None,
+    }
+    match parsed {
+        .Some(pid) => pid,
+        .None => 0u64,
+    }
+}
+
+fn mpt_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 { return false }
+    let alive = try {
+        std.sys.Process.kill(pid, 0i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    alive
+}
+
+test "runtime opens instantmenu with exact argv and stdin and applies the answer" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let tmp = std.test.TempDir.with_prefix("menu")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = std.test.TempDir.join(tmp, "instantmenu")?
+        let argv_path = std.test.TempDir.join(tmp, "argv")?
+        let stdin_path = std.test.TempDir.join(tmp, "stdin")?
+        let pid_path = std.test.TempDir.join(tmp, "pid")?
+        mpt_write_script(script.clone(),
+            "echo $$$$ > '${pid_path}'\nprintf '%s\\n' \"$@\" > '${argv_path}'\ncat > '${stdin_path}'\nprintf '5\\n'\n",
+        )?
+        let s = mpt_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        rt.menu_program = Option<str>.Some(script.clone())
+        let _ = handle_event(mut rt, .KeyPress { keysym: 120u32, mods: MOD_SUPER, code: 0u8 })
+        assert rt.menu_process.is_open()
+        assert rt.menu_process.child.len_linear() == 1u64
+
+        // Repeated trigger while open is ignored (single-session rule).
+        let _ = wm_menu_open(mut rt, .WindowSwitcher)
+        let _ = handle_event(mut rt, .KeyPress { keysym: 120u32, mods: MOD_SUPER, code: 0u8 })
+        assert rt.menu_process.child.len_linear() == 1u64
+
+        let rounds: u64 = 0
+        while rounds < 600u64 && rt.state.selected_window() != Option<u32>.Some(5u32) {
+            let _ = menu_process_tick(mut rt)
+            std.sys.Clock.sleep(std.time.millis(2i64))
+            rounds += 1
+        }
+        assert rt.state.selected_window() == Option<u32>.Some(5u32)
+        let argv_text = mpt_read(argv_path.clone())
+        assert argv_text == "--border-width\n4\n--position\ncenter\n--insensitive\n--reject-no-match\n--prompt\nwindows\n--width\n700\n--lines\n40\n--alt-tab\n--preselect\n5\n"
+        let stdin_text = mpt_read(stdin_path.clone())
+        assert stdin_text == "{icon=codwindowactive value=7} Seven\n{icon=codwindow value=5} Five\n"
+
+        // Finish polling/reaping: the process is gone and the menu is closed.
+        let more: u64 = 0
+        while more < 200u64 && (rt.menu_process.is_open() || !rt.menu_process.child.is_empty_linear()) {
+            let _ = menu_process_tick(mut rt)
+            std.sys.Clock.sleep(std.time.millis(2i64))
+            more += 1
+        }
+        assert !rt.menu_process.is_open()
+        assert rt.menu_process.child.is_empty_linear()
+        let pid = mpt_parse_pid(pid_path.clone())
+        let gone_wait: u64 = 0
+        while gone_wait < 200u64 && mpt_pid_alive(pid) {
+            let _ = menu_process_tick(mut rt)
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            gone_wait += 1
+        }
+        assert !mpt_pid_alive(pid)
+        Runtime.close(move rt)
+    }
+}
+
+test "empty output dismissal leaves focus unchanged and closes the session" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let tmp = std.test.TempDir.with_prefix("menu")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = std.test.TempDir.join(tmp, "instantmenu")?
+        mpt_write_script(script.clone(), "cat >/dev/null\n")?
+        let s = mpt_state()
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        rt.menu_program = Option<str>.Some(script.clone())
+        let _ = wm_menu_open(mut rt, .WindowSwitcher)
+        assert rt.menu_process.is_open()
+        let rounds: u64 = 0
+        while rounds < 400u64 && rt.menu_process.is_open() {
+            let _ = menu_process_tick(mut rt)
+            std.sys.Clock.sleep(std.time.millis(2i64))
+            rounds += 1
+        }
+        assert !rt.menu_process.is_open()
+        assert rt.state.selected_window() == Option<u32>.Some(7u32)
+        Runtime.close(move rt)
+    }
+}
+
+test "large menu input is fed without blocking the event loop" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("menu")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = std.test.TempDir.join(tmp, "fake-menu")?
+        let stdin_path = std.test.TempDir.join(tmp, "stdin")?
+        mpt_write_script(script.clone(),
+            "cat > '${stdin_path}'\nprintf 'chosen-id\\n'\n",
+        )?
+        let input = "x".repeat(180000u64)
+        let argv: Vec<str> = [script.clone(), "--border-width", "4"]
+        let proc = MenuProcess.new()
+        let ok = proc.start(argv, input.clone(), move MenuApply.Tray(TrayMenuState {
+            menu: Menu.open("Tray", []),
+            owner: TrayMenuOwner { service: "", menu_path: "" },
+        }))
+        assert ok
+        // Poll returns None while input is streaming; repeat until the answer.
+        let rounds: u64 = 0
+        let done = false
+        while rounds < 2000u64 && !done {
+            match proc.poll() {
+                .Some(a) => {
+                    assert a.answer == "chosen-id"
+                    done = true
+                }
+                .None => {}
+            }
+            if !done {
+                std.sys.Clock.sleep(std.time.millis(1i64))
+                rounds += 1
+            }
+        }
+        assert done
+        let recorded = mpt_read(stdin_path)
+        assert recorded.len() == 180000u64
+        assert recorded == input
+        // Consume the process.
+        proc.close()
+    }
+}
+
+test "cancel sends TERM to the menu process group and reaps it" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("menu")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = std.test.TempDir.join(tmp, "fake-menu")?
+        let std_pid_path = std.test.TempDir.join(tmp, "pid")?
+        let std_term_path = std.test.TempDir.join(tmp, "term")?
+        let child_pid_path = std.test.TempDir.join(tmp, "childpid")?
+        mpt_write_script(script.clone(),
+            "trap 'echo TERM > \"${std_term_path}\"; exit 0' TERM\ncat >/dev/null\nsleep 30 &\necho $! > \"${child_pid_path}\"\necho $$$$ > \"${std_pid_path}\"\nwhile true; do sleep 1; done\n",
+        )?
+        let argv: Vec<str> = [script.clone()]
+        let proc = MenuProcess.new()
+        let ok = proc.start(argv, "menu input\n".clone(), move MenuApply.Tray(TrayMenuState {
+            menu: Menu.open("Tray", []),
+            owner: TrayMenuOwner { service: "", menu_path: "" },
+        }))
+        assert ok
+        assert mpt_wait_nonempty(std_pid_path.clone())
+        assert mpt_wait_nonempty(child_pid_path.clone())
+        let child_pid = mpt_parse_pid(child_pid_path)
+        proc.cancel()
+        assert mpt_wait_for(std_term_path.clone(), "TERM")
+        let rounds: u64 = 0
+        while rounds < 400u64 {
+            let _ = proc.poll()
+            std.sys.Clock.sleep(std.time.millis(2i64))
+            rounds += 1
+        }
+        assert !mpt_pid_alive(child_pid)
+        proc.close()
+    }
+}
+
+test "tray menu auto uses external instantmenu and statusbar stays native" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let tmp = std.test.TempDir.with_prefix("menu")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = std.test.TempDir.join(tmp, "instantmenu")?
+        let stdin_path = std.test.TempDir.join(tmp, "stdin")?
+        mpt_write_script(script.clone(),
+            "cat > '${stdin_path}'\nprintf '0\\n'\n",
+        )?
+        let s = mpt_state()
+        let items: Vec<MenuItem> = [
+            MenuItem.new("Open", "activate:7"),
+            MenuItem.new("Settings", "submenu:9"),
+        ]
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        rt.menu_program = Option<str>.Some(script.clone())
+        rt.tray_menu = Option<Menu>.Some(Menu.open("Tray", move items))
+        rt.tray_menu_owner = Option<TrayMenuOwner>.Some(TrayMenuOwner {
+            service: "org.test", menu_path: "/Menu",
+        })
+        tray_menu_reconcile_external(mut rt)
+        assert rt.menu_process.is_open()
+        assert rt.tray_menu.is_none()
+        let rounds: u64 = 0
+        while rounds < 400u64 && rt.pending_tray_menu.is_empty() {
+            let _ = menu_process_tick(mut rt)
+            std.sys.Clock.sleep(std.time.millis(2i64))
+            rounds += 1
+        }
+        assert rt.pending_tray_menu.len() == 1u64
+        match rt.pending_tray_menu[0].clone() {
+            .Activate(id) => assert id == 7i32,
+            _ => assert false,
+        }
+        let recorded = mpt_read(stdin_path)
+        assert recorded == "{icon=open-in-new value=0} Open\n{icon=chevron-right value=1} Settings\n"
+
+        // StatusBar explicitly keeps the native bar-rendered menu.
+        rt.state.config.systray.menu_backend = "statusbar"
+        let items2: Vec<MenuItem> = [MenuItem.new("Open", "activate:7")]
+        rt.tray_menu = Option<Menu>.Some(Menu.open("Tray", move items2))
+        tray_menu_reconcile_external(mut rt)
+        assert rt.tray_menu.is_some()
+        assert !rt.menu_process.is_open()
+
+        // Explicit instantmenu with a missing binary falls back to native and
+        // stops retrying until the backend setting changes.
+        rt.state.config.systray.menu_backend = "instantmenu"
+        rt.menu_program = Option<str>.Some("/nonexistent/instantmenu")
+        tray_menu_reconcile_external(mut rt)
+        assert rt.tray_menu.is_some()
+        assert rt.tray_menu_available == Option<bool>.Some(false)
+        assert !rt.menu_process.is_open()
+        Runtime.close(move rt)
+    }
+}

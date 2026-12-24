@@ -1,0 +1,419 @@
+namespace instantwm
+
+// External instantMENU process lifecycle shared by WM-owned choosers and the
+// tray menu (Rust src/menu_presenter.rs). Presentation is always the external
+// `instantmenu` binary: this module spawns it with piped stdin/stdout in its
+// own process group, feeds the markup without blocking the WM event loop,
+// reads one bounded line from stdout non-blockingly, and terminates/reaps the
+// child on answer, cancel or WM exit.
+//
+// No imports; MenuApply and the chooser apply helpers live in wm/menus.blood.
+
+pub const MENU_MAX_ANSWER_BYTES: u64 = 128;
+pub const MENU_INPUT_WRITE_CHUNK: u64 = 4096;
+pub const MENU_INPUT_WRITES_PER_TICK: u64 = 16;
+pub const MENU_READS_PER_TICK: u64 = 16;
+/// Poll interval while a menu process is open so answers and stdin feeding
+/// stay prompt without spinning the event loop.
+pub const MENU_POLL_NS: u64 = 4000000;
+
+/// One completed presenter session ready to apply.
+pub struct MenuAnswer {
+    pub generation: u64,
+    pub apply: MenuApply,
+    pub answer: str,
+}
+
+/// The menu child and its stdin/output state. The active child lives in a
+/// linear Vec (linear values cannot be plain fields); retired children that
+/// received SIGTERM wait here for a bounded non-blocking reap.
+pub struct MenuProcess {
+    pub generation: u64,
+    pub child: Vec<std.sys.IoChild>,
+    pub retired: Vec<std.sys.IoChild>,
+    pub input: std.bytes.Bytes,
+    pub input_offset: u64,
+    pub input_closed: bool,
+    pub read_buf: std.bytes.Bytes,
+    pub pending: Option<MenuApply>,
+}
+
+/// Whether the external instantMENU backend is available. `auto` (Rust's
+/// default) and `instantmenu` host the tray menu externally only when this is
+/// true; `statusbar` and the fallback stay in the bar. A non-empty runtime
+/// program override (tests/embedding) counts as available.
+pub fn instantmenu_available(program: Option<str>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match program {
+        .Some(path) => !path.is_empty(),
+        .None => match std.sys.which(INSTANTMENU_BIN, std.sys.WhichMode.BinaryOnly) {
+            .Some(_) => true,
+            .None => false,
+        },
+    }
+}
+
+pub fn MenuProcess.new() -> MenuProcess {
+    MenuProcess {
+        generation: 0u64,
+        child: std.Vec.new_linear<std.sys.IoChild>(),
+        retired: std.Vec.new_linear<std.sys.IoChild>(),
+        input: std.bytes.Bytes.new(),
+        input_offset: 0u64,
+        input_closed: false,
+        read_buf: std.bytes.Bytes.new(),
+        pending: Option<MenuApply>.None,
+    }
+}
+
+pub fn MenuProcess.is_open(p: MenuProcess) -> bool {
+    p.pending.is_some()
+}
+
+/// Send a signal to the child's own process group; the child was spawned
+/// with own_group so its pid is the group id. `std.sys.Process` is the only
+/// signal authority Host exposes to package code (its kill rejects process
+/// groups), so use the shell's kill builtin; this only runs when finishing or
+/// cancelling an open menu.
+fn signal_menu_group(pid: u32, sig: i32) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "kill -${sig} -${pid}")
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return false,
+    }
+    match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+/// Terminate and release one child: close stdin, send TERM to the process
+/// group when it is still running, and either keep it in the retired list for
+/// a non-blocking reap or release it immediately when it already exited.
+fn retire_child(mut p: MenuProcess, move child: std.sys.IoChild) needs { std.sys.Process } {
+    std.sys.IoChild.close_stdin(mut child)
+    let pid = std.sys.IoChild.pid(child)
+    let wait = menu_wait_child(mut child)
+    match wait {
+        .Running => {
+            let _ = signal_menu_group(pid, 15i32)
+            p.retired.push_linear(move child)
+        }
+        .Exited | .Failed => std.sys.IoChild.abort(move child),
+    }
+}
+
+/// Current names of the child wait result (separate enum so the helper can
+/// report a wait error without an Option<Option<_>>).
+enum MenuWait { Running, Exited, Failed }
+
+fn menu_wait_child(mut child: std.sys.IoChild) -> MenuWait {
+    let done = try {
+        std.sys.IoChild.try_wait(mut child)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Failed,
+    }
+    match done {
+        .Some(_) => .Exited,
+        .None => .Running,
+    }
+}
+
+/// One non-blocking stdout read result.
+@derive(Copy)
+enum MenuRead { Eof, Bytes(u64), Timeout, Failed }
+
+fn menu_read_chunk(
+    mut child: std.sys.IoChild, mut into: std.bytes.Bytes,
+) -> MenuRead {
+    let n = try {
+        std.sys.IoChild.read_stdout_within(mut child, mut into, 0u64)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .TimedOut | .WouldBlock => return .Timeout,
+            _ => return .Failed,
+        },
+    }
+    if n == 0u64 { .Eof } else { .Bytes(n) }
+}
+
+/// Drain TERM'ed children that have exited without blocking.
+fn reap_retired(mut p: MenuProcess) needs { std.sys.Process } {
+    let count = p.retired.len_linear()
+    let i: u64 = 0
+    while i < count {
+        let popped: Option<std.sys.IoChild> = try {
+            Option<std.sys.IoChild>.Some(p.retired.pop_linear()?)
+        } catch {
+            _ => Option<std.sys.IoChild>.None
+        }
+        match popped {
+            .Some(child) => {
+                let wait = menu_wait_child(mut child)
+                match wait {
+                    .Running => p.retired.push_linear(move child),
+                    .Exited | .Failed => std.sys.IoChild.abort(move child),
+                }
+            }
+            .None => break,
+        }
+        i += 1u64
+    }
+}
+
+@derive(Copy)
+enum MenuWrite { Wrote(u64), Blocked, Failed }
+
+fn menu_write_chunk(mut child: std.sys.IoChild, bytes: [u8]) -> MenuWrite {
+    let n = try {
+        std.sys.IoChild.write_some(mut child, bytes)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .WouldBlock => return .Blocked,
+            _ => return .Failed,
+        },
+    }
+    .Wrote(n)
+}
+
+/// Feed as much pending markup to stdin as the non-blocking pipe accepts and
+/// close stdin once everything is written. A full pipe (WouldBlock) resumes
+/// on the next tick; the event loop never waits for the child to read.
+pub fn MenuProcess.feed(mut p: MenuProcess) needs { std.sys.Process } {
+    if p.input_closed || p.child.is_empty_linear() { return }
+    let input = p.input.clone()
+    let total = input.len()
+    let offset = p.input_offset
+    let closed = p.input_closed
+    for child in mut p.child {
+        if closed { continue }
+        let rounds: u64 = 0
+        while offset < total && rounds < MENU_INPUT_WRITES_PER_TICK {
+            let end_raw = offset + MENU_INPUT_WRITE_CHUNK
+            let end = if end_raw > total { total } else { end_raw }
+            let bytes = input.view_range(offset, end)
+            let w = menu_write_chunk(mut child, bytes)
+            match w {
+                .Blocked => break,
+                .Failed => {
+                    closed = true
+                    break
+                }
+                .Wrote(n) => {
+                    if n == 0u64 { break }
+                    offset += n
+                    rounds += 1
+                }
+            }
+        }
+        if !closed && offset >= total {
+            std.sys.IoChild.close_stdin(mut child)
+            closed = true
+        }
+    }
+    p.input_offset = offset
+    p.input_closed = closed
+}
+
+/// Start a presenter process. Cancels any previous session first (Rust
+/// menu_presenter::start). Returns false and logs when spawn fails.
+pub fn MenuProcess.start(
+    mut p: MenuProcess, argv: Vec<str>, input: str, move apply: MenuApply,
+) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    MenuProcess.cancel(mut p)
+    if argv.is_empty() { return false }
+    let program = argv[0].clone()
+    let cmd = std.sys.command(program)
+    let i: u64 = 1
+    while i < argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+        i += 1
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = std.sys.Stdio.eprintln(
+                "instantwm: cannot open instantmenu: ${std.sys.IoKind.message(kind)} (${path})\n",
+            )
+            return false
+        }
+    }
+    p.pending = Option<MenuApply>.Some(apply)
+    p.input = std.bytes.Bytes.from_vec(std.bytes.of_str(input))
+    p.input_offset = 0u64
+    p.input_closed = false
+    p.read_buf.clear()
+    p.child.push_linear(move child)
+    MenuProcess.feed(mut p)
+    true
+}
+
+/// Cancel the open session: bump the generation, drop the apply context and
+/// terminate the child's process group.
+pub fn MenuProcess.cancel(mut p: MenuProcess) needs { std.sys.Process } {
+    p.generation = p.generation.wrapping_add(1u64)
+    p.pending = Option<MenuApply>.None
+    p.input.clear()
+    p.input_offset = 0u64
+    p.input_closed = false
+    p.read_buf.clear()
+    while !p.child.is_empty_linear() {
+        let popped: Option<std.sys.IoChild> = try {
+            Option<std.sys.IoChild>.Some(p.child.pop_linear()?)
+        } catch {
+            _ => Option<std.sys.IoChild>.None
+        }
+        match popped {
+            .Some(child) => retire_child(mut p, move child),
+            .None => break,
+        }
+    }
+}
+
+/// Consume the completed session and return its trimmed answer with the
+/// captured apply context; the child is terminated/released like Rust's
+/// `MenuHost::complete` + `finish_child`.
+fn complete_session(mut p: MenuProcess, answer: str) -> Option<MenuAnswer> needs { std.sys.Process } {
+    let apply = match p.pending.take() {
+        .Some(a) => a,
+        .None => return Option<MenuAnswer>.None,
+    }
+    let generation = p.generation
+    while !p.child.is_empty_linear() {
+        let popped: Option<std.sys.IoChild> = try {
+            Option<std.sys.IoChild>.Some(p.child.pop_linear()?)
+        } catch {
+            _ => Option<std.sys.IoChild>.None
+        }
+        match popped {
+            .Some(child) => retire_child(mut p, move child),
+            .None => break,
+        }
+    }
+    p.input.clear()
+    p.input_offset = 0u64
+    p.input_closed = false
+    p.read_buf.clear()
+    Option<MenuAnswer>.Some(MenuAnswer {
+        generation,
+        apply,
+        answer: std.text.trim_end(answer),
+    })
+}
+
+fn find_newline(bytes: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 10u8 { return Option<u64>.Some(i) }
+        i += 1
+    }
+    Option<u64>.None
+}
+
+fn buffer_prefix_str(buffer: std.bytes.Bytes, end: u64) -> str {
+    try {
+        buffer.to_str_range(0u64, end)?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+fn buffer_str(buffer: std.bytes.Bytes) -> str {
+    try {
+        buffer.to_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Advance the open menu process: reap retired children, feed stdin, poll
+/// stdout once (bounded), and complete with the answer, dismissal (empty
+/// output/EOF), or read failure (logged/empty like Rust menu_presenter).
+pub fn MenuProcess.poll(mut p: MenuProcess) -> Option<MenuAnswer> needs { std.sys.Process } {
+    reap_retired(mut p)
+    if p.pending.is_none() { return Option<MenuAnswer>.None }
+    MenuProcess.feed(mut p)
+    let buffer = p.read_buf.clone()
+    let buffer = buffer
+    let finished = false
+    let answer = ""
+    let rounds: u64 = 0
+    for child in mut p.child {
+        while rounds < MENU_READS_PER_TICK && !finished {
+            match menu_read_chunk(mut child, mut buffer) {
+                .Timeout => break,
+                .Failed => {
+                    answer = ""
+                    finished = true
+                    break
+                }
+                .Eof => {
+                    if buffer.len() > MENU_MAX_ANSWER_BYTES {
+                        answer = ""
+                    } else {
+                        answer = buffer_str(buffer.clone())
+                    }
+                    finished = true
+                    break
+                }
+                .Bytes(n) => {
+                    let _ = n
+                    // Rust reads at most 128 bytes per chunk: a newline in
+                    // that chunk wins over the overlong check, while a line
+                    // that exceeds the bound before a newline dismisses.
+                    let scan_len = if buffer.len() > MENU_MAX_ANSWER_BYTES {
+                        MENU_MAX_ANSWER_BYTES
+                    } else {
+                        buffer.len()
+                    }
+                    let head = buffer.view_range(0u64, scan_len)
+                    match find_newline(head) {
+                        .Some(at) => {
+                            answer = buffer_prefix_str(buffer.clone(), at)
+                            finished = true
+                            break
+                        }
+                        .None => {}
+                    }
+                    if buffer.len() > MENU_MAX_ANSWER_BYTES {
+                        answer = ""
+                        finished = true
+                        break
+                    }
+                }
+            }
+        }
+        if finished { break }
+    }
+    if finished {
+        return complete_session(mut p, answer.clone())
+    }
+    p.read_buf = move buffer
+    Option<MenuAnswer>.None
+}
+
+/// Consume a runtime's menu process. Called from Runtime.close: sends TERM to
+/// every live/retired child's process group, then releases all handles.
+pub fn MenuProcess.close(move p: MenuProcess) needs { std.sys.Process } {
+    for child in move p.child {
+        let pid = std.sys.IoChild.pid(child)
+        let _ = signal_menu_group(pid, 15i32)
+        std.sys.IoChild.close_stdin(mut child)
+        std.sys.IoChild.abort(move child)
+    }
+    for child in move p.retired {
+        let pid = std.sys.IoChild.pid(child)
+        let _ = signal_menu_group(pid, 15i32)
+        std.sys.IoChild.abort(move child)
+    }
+}

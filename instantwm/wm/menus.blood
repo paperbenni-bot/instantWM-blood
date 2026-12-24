@@ -1,12 +1,460 @@
 namespace instantwm
 
-// Snapshot builders for the generic keyboard-navigable menu (window switcher,
-// layout chooser and window property editor). The `Menu` model and its state
-// transitions live with `Menu.layout` and the paint list in ui/menu_ui.blood.
-// Ported from Rust src/menu.rs and src/window_menu.rs.
+// Pure instantMENU spec models and WM-owned chooser snapshots/apply logic.
+// Ported from Rust src/menu.rs, src/window_menu.rs, src/bar/layout_menu.rs and
+// src/window_properties.rs.
+//
+// Presentation is always the external `instantmenu` process (runtime/
+// menu_process.blood). Nothing here paints or reads keys: builders produce a
+// MenuSpec (argv + newline-delimited item markup) and an apply context; the
+// runtime applies the process's stdout answer against the captured snapshot.
+
+pub const INSTANTMENU_BIN: str = "instantmenu";
+pub const MAX_MENU_LABEL_CHARS: u64 = 200;
 
 // ---------------------------------------------------------------------------
-// Snapshot helpers (filling the three choosers)
+// Menu markup (Rust menu.rs: MenuChoice, MenuColor, sanitize)
+// ---------------------------------------------------------------------------
+
+/// Cell color understood by instantMENU.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum MenuColor { Normal, Fade, Blue, Green, Yellow, Red }
+
+pub fn MenuColor.as_str(c: MenuColor) -> str {
+    match c {
+        .Normal => "normal",
+        .Fade => "fade",
+        .Blue => "blue",
+        .Green => "green",
+        .Yellow => "yellow",
+        .Red => "red",
+    }
+}
+
+/// One presenter row.
+pub struct MenuChoice {
+    pub value: Option<str>,
+    pub label: str,
+    pub icon: Option<str>,
+    pub color: Option<MenuColor>,
+    pub shortcut: Option<str>,
+}
+
+pub fn MenuChoice.item(value: str, label: str) -> MenuChoice {
+    MenuChoice {
+        value: Option<str>.Some(sanitize_value(value)),
+        label: label.clone(),
+        icon: Option<str>.None,
+        color: Option<MenuColor>.None,
+        shortcut: Option<str>.None,
+    }
+}
+
+pub fn MenuChoice.heading(label: str) -> MenuChoice {
+    MenuChoice {
+        value: Option<str>.None,
+        label: label.clone(),
+        icon: Option<str>.None,
+        color: Option<MenuColor>.None,
+        shortcut: Option<str>.None,
+    }
+}
+
+pub fn MenuChoice.icon(move c: MenuChoice, icon: str) -> MenuChoice {
+    let out = c
+    out.icon = Option<str>.Some(icon.clone())
+    out
+}
+
+pub fn MenuChoice.color(move c: MenuChoice, color: MenuColor) -> MenuChoice {
+    let out = c
+    out.color = Option<MenuColor>.Some(color)
+    out
+}
+
+pub fn MenuChoice.shortcut(move c: MenuChoice, shortcut: Option<str>) -> MenuChoice {
+    let out = c
+    out.shortcut = shortcut.clone()
+    out
+}
+
+pub fn MenuChoice.to_line(c: MenuChoice) -> str {
+    let line = "{"
+    let first = true
+    if c.value.is_none() {
+        line.push("heading")
+        first = false
+    }
+    match c.color.clone() {
+        .Some(color) => {
+            if !first { line.push(" ") }
+            line.push(color.as_str())
+            first = false
+        }
+        .None => {}
+    }
+    match c.icon.clone() {
+        .Some(icon) => {
+            if !first { line.push(" ") }
+            line.push("icon=")
+            line.push(icon)
+            first = false
+        }
+        .None => {}
+    }
+    match c.value.clone() {
+        .Some(value) => {
+            if !first { line.push(" ") }
+            line.push("value=")
+            line.push(value)
+            first = false
+            match c.shortcut.clone() {
+                .Some(shortcut) => {
+                    line.push(" shortcut=")
+                    line.push(shortcut)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let _ = first
+    line.push("} ")
+    line.push(sanitize_label(c.label.clone(), MAX_MENU_LABEL_CHARS))
+    line
+}
+
+/// Make untrusted text safe for one presenter row: tabs/newlines/control
+/// characters become spaces, brace syntax is dropped, characters are bounded
+/// before filtering (Rust `sanitize_label`), and trailing whitespace is
+/// trimmed.
+pub fn sanitize_label(text: str, max_chars: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    for c in text.chars() {
+        if seen >= max_chars { break }
+        seen += 1
+        if c == 123u32 || c == 125u32 { continue }
+        if c < 32u32 || (c >= 127u32 && c <= 159u32) {
+            out.push_byte(32u8)
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    std.text.trim_end(s)
+}
+
+/// Values are short identifiers, never presentation text. Anything that could
+/// terminate a row or split the metadata field becomes a dash.
+fn sanitize_value(value: str) -> str {
+    let out = ""
+    let seen: u64 = 0
+    for c in value.chars() {
+        if seen >= 64u64 { break }
+        seen += 1
+        let ok = (c >= 65u32 && c <= 90u32)
+            || (c >= 97u32 && c <= 122u32)
+            || (c >= 48u32 && c <= 57u32)
+            || c == 45u32 || c == 95u32 || c == 46u32 || c == 58u32
+        if ok {
+            std.text.push_scalar(mut out, c)
+        } else {
+            out.push_byte(45u8)
+        }
+    }
+    if out.is_empty() { "item" } else { out }
+}
+
+// ---------------------------------------------------------------------------
+// Command-line options (Rust menu.rs: MenuOptions, MenuPosition, MenuSpec)
+// ---------------------------------------------------------------------------
+
+/// Anchor understood by instantMENU.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum MenuPosition {
+    Center, TopLeft, Top, TopRight, Left, Right, BottomLeft, Bottom, BottomRight,
+}
+
+pub fn MenuPosition.as_str(p: MenuPosition) -> str {
+    match p {
+        .Center => "center",
+        .TopLeft => "top-left",
+        .Top => "top",
+        .TopRight => "top-right",
+        .Left => "left",
+        .Right => "right",
+        .BottomLeft => "bottom-left",
+        .Bottom => "bottom",
+        .BottomRight => "bottom-right",
+    }
+}
+
+pub struct MenuOptions {
+    pub prompt: Option<str>,
+    pub placeholder: Option<str>,
+    pub position: MenuPosition,
+    pub border_width: u32,
+    pub insensitive: bool,
+    pub reject_no_match: bool,
+    pub monitor: Option<str>,
+    pub x_offset: Option<i32>,
+    pub y_offset: Option<i32>,
+    pub width: Option<str>,
+    pub line_height: Option<str>,
+    pub columns: Option<u32>,
+    pub lines: Option<u32>,
+    pub alt_tab: bool,
+    pub preselect: Option<str>,
+}
+
+pub fn MenuOptions.default() -> MenuOptions {
+    MenuOptions {
+        prompt: Option<str>.None,
+        placeholder: Option<str>.None,
+        position: MenuPosition.Center,
+        border_width: 4u32,
+        insensitive: true,
+        reject_no_match: true,
+        monitor: Option<str>.None,
+        x_offset: Option<i32>.None,
+        y_offset: Option<i32>.None,
+        width: Option<str>.None,
+        line_height: Option<str>.None,
+        columns: Option<u32>.None,
+        lines: Option<u32>.None,
+        alt_tab: false,
+        preselect: Option<str>.None,
+    }
+}
+
+/// Anchor a bar-attached menu below the bar on `monitor`.
+pub fn MenuOptions.anchor_below_bar(mut o: MenuOptions, monitor: Monitor, local_x: i32) {
+    o.position = .TopLeft
+    let num = if monitor.num < 0 { 0 } else { monitor.num }
+    o.monitor = Option<str>.Some("${num}")
+    let work = Monitor.work_rect(monitor.clone())
+    o.x_offset = Option<i32>.Some(work.x - monitor.rect.x + local_x)
+    o.y_offset = Option<i32>.Some(monitor.available.y + monitor.bar_height - monitor.rect.y)
+}
+
+/// The option arguments in the exact order of Rust `MenuOptions::command`.
+pub fn MenuOptions.args(o: MenuOptions) -> Vec<str> {
+    let args: Vec<str> = [
+        "--border-width",
+        "${o.border_width}",
+        "--position",
+        o.position.as_str(),
+    ]
+    if o.insensitive { args.push("--insensitive") }
+    if o.reject_no_match { args.push("--reject-no-match") }
+    match o.prompt.clone() {
+        .Some(prompt) => {
+            args.push("--prompt")
+            args.push(prompt)
+        }
+        .None => {}
+    }
+    match o.placeholder.clone() {
+        .Some(placeholder) => {
+            args.push("--placeholder")
+            args.push(placeholder)
+        }
+        .None => {}
+    }
+    match o.monitor.clone() {
+        .Some(monitor) => {
+            args.push("--monitor")
+            args.push(monitor)
+        }
+        .None => {}
+    }
+    match o.x_offset {
+        .Some(offset) => {
+            args.push("--x-offset")
+            args.push("${offset}")
+        }
+        .None => {}
+    }
+    match o.y_offset {
+        .Some(offset) => {
+            args.push("--y-offset")
+            args.push("${offset}")
+        }
+        .None => {}
+    }
+    match o.width.clone() {
+        .Some(width) => {
+            args.push("--width")
+            args.push(width)
+        }
+        .None => {}
+    }
+    match o.line_height.clone() {
+        .Some(line_height) => {
+            args.push("--line-height")
+            args.push(line_height)
+        }
+        .None => {}
+    }
+    match o.columns {
+        .Some(columns) => {
+            args.push("--columns")
+            args.push("${columns}")
+        }
+        .None => {}
+    }
+    match o.lines {
+        .Some(lines) => {
+            args.push("--lines")
+            args.push("${lines}")
+        }
+        .None => {}
+    }
+    if o.alt_tab { args.push("--alt-tab") }
+    match o.preselect.clone() {
+        .Some(preselect) => {
+            args.push("--preselect")
+            args.push(preselect)
+        }
+        .None => {}
+    }
+    args
+}
+
+/// A complete instantMENU invocation for a WM chooser.
+pub struct MenuSpec {
+    pub options: MenuOptions,
+    pub choices: Vec<MenuChoice>,
+}
+
+/// Full argv including the program name, matching Rust `MenuSpec::command`.
+pub fn MenuSpec.command(s: MenuSpec) -> Vec<str> {
+    let argv: Vec<str> = [INSTANTMENU_BIN.clone()]
+    for a in MenuOptions.args(s.options).view_of() { argv.push(a.clone()) }
+    argv
+}
+
+pub fn MenuSpec.input(s: MenuSpec) -> str {
+    menu_input(s.choices)
+}
+
+pub fn menu_input(choices: Vec<MenuChoice>) -> str {
+    let input = ""
+    for choice in choices.view_of() {
+        input.push(choice.to_line())
+        input.push("\n")
+    }
+    input
+}
+
+// ---------------------------------------------------------------------------
+// Shortcut hints (Rust menu.rs: shortcut_hint / binding_shortcut)
+// ---------------------------------------------------------------------------
+
+/// First binding for `action` (a named action call) that instantMENU can
+/// render as a chord.
+pub fn shortcut_hint(bindings: Vec<Keybind>, action: NamedCall) -> Option<str> {
+    shortcut_hint_alt(bindings, action, Option<NamedCall>.None)
+}
+
+/// Like [`shortcut_hint`], also accepting one alternative binding action
+/// (layout float/maximize use their equivalent default action names).
+pub fn shortcut_hint_alt(
+    bindings: Vec<Keybind>, action: NamedCall, alt: Option<NamedCall>,
+) -> Option<str> {
+    for binding in bindings.view_of() {
+        match binding.action.clone() {
+            .Named(bound) => {
+                let matches_action = bound == action
+                    || match alt.clone() {
+                        .Some(other) => bound == other,
+                        .None => false,
+                    }
+                if matches_action {
+                    match binding_shortcut(binding.clone()) {
+                        .Some(shortcut) => return Option<str>.Some(shortcut),
+                        .None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Option<str>.None
+}
+
+/// Convert a keysym to the lower-case key token instantMENU understands.
+/// Mirrors Rust `Keysym::to_string().to_lowercase()` for every key that can
+/// appear in a shortcut hint; other keys return None.
+fn keysym_shortcut_key(keysym: u32) -> Option<str> {
+    if keysym >= 0x21u32 && keysym <= 0x7eu32 {
+        let s = std.text.from_scalar(keysym)
+        return Option<str>.Some(s.lower())
+    }
+    if keysym == 32u32 { return Option<str>.Some("space") }
+    match keysym {
+        65293u32 => Option<str>.Some("enter"),
+        65289u32 => Option<str>.Some("tab"),
+        65288u32 => Option<str>.Some("backspace"),
+        65535u32 => Option<str>.Some("delete"),
+        65379u32 => Option<str>.Some("insert"),
+        65361u32 => Option<str>.Some("left"),
+        65363u32 => Option<str>.Some("right"),
+        65362u32 => Option<str>.Some("up"),
+        65364u32 => Option<str>.Some("down"),
+        65360u32 => Option<str>.Some("home"),
+        65367u32 => Option<str>.Some("end"),
+        65365u32 => Option<str>.Some("page-up"),
+        65366u32 => Option<str>.Some("page-down"),
+        _ => {
+            if keysym >= 65470u32 && keysym <= 65504u32 {
+                let n = keysym - 65470u32 + 1u32
+                Option<str>.Some("f${n}")
+            } else {
+                Option<str>.None
+            }
+        }
+    }
+}
+
+/// Translate only chords supported by instantMENU; invalid metadata would
+/// otherwise cause it to treat the whole decorated row as ordinary text.
+fn binding_shortcut(binding: Keybind) -> Option<str> {
+    let mods = binding.mods
+    if mods & (MOD_CAPS | MOD2 | MOD3 | MOD5) != 0u16 { return Option<str>.None }
+    let shortcut = ""
+    if mods & MOD_SUPER != 0u16 { shortcut.push("super-") }
+    if mods & MOD_CONTROL != 0u16 { shortcut.push("ctrl-") }
+    if mods & MOD_SHIFT != 0u16 { shortcut.push("shift-") }
+    if mods & MOD_ALT != 0u16 { shortcut.push("alt-") }
+    let key = match keysym_shortcut_key(binding.keysym) {
+        .Some(key) => key,
+        .None => return Option<str>.None,
+    }
+    let character = key.len() == 1u64
+    let function = key.starts_with("f") && key.len() > 1u64
+    let named = key == "enter" || key == "tab" || key == "space"
+        || key == "backspace" || key == "delete" || key == "insert"
+        || key == "left" || key == "right" || key == "up" || key == "down"
+        || key == "home" || key == "end"
+        || key == "page-up" || key == "page-down"
+    if !character && !function && !named { return Option<str>.None }
+    let only_mods = mods & (MOD_SUPER | MOD_CONTROL | MOD_SHIFT | MOD_ALT)
+    if only_mods == 0u16 && (key == "enter" || key == "tab") {
+        return Option<str>.None
+    }
+    if mods & MOD_CONTROL != 0u16
+        && mods & (MOD_ALT | MOD_SUPER) == 0u16
+        && (key == "c" || key == "g") {
+        return Option<str>.None
+    }
+    shortcut.push(key)
+    Option<str>.Some(shortcut)
+}
+
+// ---------------------------------------------------------------------------
+// Window switcher snapshot (Rust window_menu.rs)
 // ---------------------------------------------------------------------------
 
 fn client_of(m: Model, win: u32) -> Option<Client> {
@@ -27,12 +475,18 @@ fn all_window_ids(m: Model) -> Vec<u32> {
     out
 }
 
+pub fn selected_window_of(m: Model) -> Option<u32> {
+    match Model.selected_monitor(m.clone()) {
+        .Some(mon) => mon.selected,
+        .None => Option<u32>.None,
+    }
+}
+
 /// Rust window_menu::candidates: current window, then committed MRU history,
 /// then unvisited clients in stable id order. Hidden scratchpads and clients
 /// that decline focus are not candidates.
 pub fn window_switcher_candidates(m: Model) -> Vec<u32> {
     let unvisited = all_window_ids(m.clone())
-    // stable insertion sort by numeric id
     let i: u64 = 1
     while i < unvisited.len() {
         let key = unvisited[i]
@@ -44,18 +498,14 @@ pub fn window_switcher_candidates(m: Model) -> Vec<u32> {
         unvisited[j] = key
         i += 1
     }
-    let seen: Vec<u32> = []
     let ordered: Vec<u32> = []
-    // selected window of the model's selected monitor
-    match Model.selected_monitor(m.clone()) {
-        .Some(mon) => match mon.selected {
-            .Some(w) => ordered.push(w),
-            .None => {}
-        },
+    match selected_window_of(m.clone()) {
+        .Some(w) => ordered.push(w),
         .None => {}
     }
     for w in m.focus_history.view_of() { ordered.push(w) }
     for w in unvisited.view_of() { ordered.push(w) }
+    let seen: Vec<u32> = []
     let out: Vec<u32> = []
     for w in ordered.view_of() {
         if seen.contains(w) { continue }
@@ -71,9 +521,7 @@ pub fn window_switcher_candidates(m: Model) -> Vec<u32> {
     out
 }
 
-/// Candidates restricted to one monitor's bar order, MRU first. The bar order
-/// is tag-filtered, so this is the per-monitor switcher; [`window_switcher_candidates`]
-/// is the global Rust behaviour.
+/// Candidates restricted to one monitor's bar order, MRU first.
 pub fn window_switcher_candidates_on(m: Model, mon_id: u64) -> Vec<u32> {
     let order = bar_client_order(m.clone(), mon_id)
     let out: Vec<u32> = []
@@ -93,89 +541,789 @@ pub fn window_switcher_candidates_on(m: Model, mon_id: u64) -> Vec<u32> {
     out
 }
 
-fn window_switcher_items(m: Model, windows: Vec<u32>) -> Vec<MenuItem> {
-    let items: Vec<MenuItem> = []
+fn window_menu_options(windows: Vec<u32>, selected: Option<u32>, reverse: bool) -> MenuOptions {
+    // The triggering Tab was consumed by the WM, before the menu existed.
+    // Account for that first step here; subsequent Tab presses go to the menu.
+    let index: u64 = if reverse {
+        if windows.len() > 0u64 { windows.len() - 1u64 } else { 0u64 }
+    } else {
+        if windows.len() > 1u64 && windows.get_cloned(0u64) == selected { 1u64 } else { 0u64 }
+    }
+    let options = MenuOptions.default()
+    options.prompt = Option<str>.Some("windows")
+    options.position = .Center
+    options.width = Option<str>.Some("700")
+    options.lines = Option<u32>.Some(40u32)
+    options.alt_tab = true
+    options.preselect = match windows.get_cloned(index) {
+        .Some(win) => Option<str>.Some("${win}"),
+        .None => Option<str>.None,
+    }
+    options
+}
+
+fn window_menu_choices(m: Model, windows: Vec<u32>, selected: Option<u32>) -> Vec<MenuChoice> {
+    let choices: Vec<MenuChoice> = []
     for win in windows.view_of() {
-        let title = match client_of(m.clone(), win) {
-            .Some(c) => c.title.clone(),
-            .None => "",
+        let client = match client_of(m.clone(), win) {
+            .Some(c) => c,
+            .None => continue,
         }
-        let label = if title.is_empty() { "Window ${win}" } else { title }
-        let item = MenuItem.new(label, std.text.show(win))
-        items.push(item)
+        let icon = if selected == Option<u32>.Some(win) { "codwindowactive" } else { "codwindow" }
+        choices.push(MenuChoice.item("${win}", client.title.clone()).icon(icon))
     }
-    items
+    choices
 }
 
-/// Window switcher menu. `reverse` starts at the last candidate, matching the
-/// reverse Alt-Tab binding.
-pub fn window_switcher_menu(m: Model, reverse: bool) -> Menu {
+/// Build the external instantMENU invocation and the window snapshot used to
+/// validate its answer. None when there are no candidates.
+pub fn window_menu_spec(m: Model, reverse: bool) -> Option<(MenuSpec, Vec<u32>)> {
     let windows = window_switcher_candidates(m.clone())
-    let items = window_switcher_items(m, windows)
-    let menu = Menu.open("windows", move items)
-    if reverse && menu.items.len() > 1 {
-        let last = menu.items.len() - 1
-        menu.selected = last
+    if windows.is_empty() { return Option<(MenuSpec, Vec<u32>)>.None }
+    let selected = selected_window_of(m.clone())
+    let spec = MenuSpec {
+        options: window_menu_options(windows.clone(), selected, reverse),
+        choices: window_menu_choices(m, windows.clone(), selected),
     }
-    menu
+    Option<(MenuSpec, Vec<u32>)>.Some((spec, windows))
 }
 
-/// Per-monitor window switcher: bar client order with the MRU prefix.
-pub fn window_switcher_menu_on(m: Model, mon_id: u64, reverse: bool) -> Menu {
-    let windows = window_switcher_candidates_on(m.clone(), mon_id)
-    let items = window_switcher_items(m, windows)
-    let menu = Menu.open("windows", move items)
-    if reverse && menu.items.len() > 1 {
-        let last = menu.items.len() - 1
-        menu.selected = last
-    }
-    menu
-}
-
-/// Layout chooser menu; rows and action values come from
-/// bar.layout_menu_entries (the same labels the Rust chooser shows).
-pub fn layout_chooser_menu() -> Menu {
-    let items: Vec<MenuItem> = []
-    for (label, action) in layout_menu_entries().view_of() {
-        items.push(MenuItem.new(label.clone(), action.clone()))
-    }
-    Menu.open("Layout", move items)
-}
-
-fn mode_name(m: ClientMode) -> str {
-    if ClientMode.is_true_fullscreen(m) { return "fullscreen" }
-    if ClientMode.is_fake_fullscreen(m) { return "fake-fullscreen" }
-    if ClientMode.is_fake_armed(m) { return "fake-armed" }
-    if ClientMode.is_maximized(m) { return "maximized" }
-    if m.placement == .Floating { "floating" } else { "tiled" }
-}
-
-/// Property editor for the selected window. Each row carries the runtime
-/// config-style action string the runtime applies. `class` is not part of the
-/// Blood Client yet (reported: it only exists in the Rust model), so the title
-/// is the identity row here.
-pub fn window_properties_menu(s: CoreState) -> Menu {
-    let items: Vec<MenuItem> = []
-    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return Menu.open("Window", items) }
-    let c = match CoreState.client(s, win) { .Some(c) => c, .None => return Menu.open("Window", items) }
-    let title = if c.title.is_empty() { "Untitled window" } else { c.title.clone() }
-    items.push(MenuItem.heading(title))
-    let tags = c.tags
-    items.push(MenuItem.new("Tags: ${tags}", "config_set window.tags ${tags}"))
-    items.push(MenuItem.new("Mode: ${mode_name(c.mode)}", "config_set window.mode ${mode_name(c.mode)}"))
-    let sticky_label = if c.is_sticky { "Sticky: on" } else { "Sticky: off" }
-    items.push(MenuItem.new(sticky_label, "toggle_sticky"))
-    let border = c.border_width
-    items.push(MenuItem.new("Border width: ${border}", "config_set window.border_width ${border}"))
-    let lock_label = if c.is_locked { "Lock: on" } else { "Lock: off" }
-    items.push(MenuItem.new(lock_label, "toggle_locked"))
-    match Client.scratchpad_name(c.clone()) {
-        .Some(name) => {
-            let item = MenuItem.new("Scratchpad: ${name}", "scratchpad_restore ${name}")
-            item.detail = .Some("restore as a normal window")
-            items.push(item)
+/// Apply a switcher answer against the candidate snapshot captured at open.
+pub fn apply_window_switcher(
+    mut s: CoreState, windows: Vec<u32>, answer: str,
+) -> Vec<Effect> {
+    let win_found: Option<u32> = .None
+    for win in windows.view_of() {
+        if "${win}" == answer {
+            win_found = Option<u32>.Some(win)
+            break
         }
+    }
+    let win = match win_found {
+        .Some(w) => w,
+        .None => return [],
+    }
+    let c = match client_of(s.model.clone(), win) {
+        .Some(c) => c,
+        .None => return [],
+    }
+    if c.never_focus || (Client.is_scratchpad(c.clone()) && !Client.is_scratchpad_visible(c.clone())) {
+        return []
+    }
+    let fx: Vec<Effect> = []
+    if c.is_hidden {
+        let (mi, ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => return fx }
+        let mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return fx }
+        let shown = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return fx }
+        let cc = shown
+        cc.is_hidden = false
+        mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, cc)
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
+        s.pending_hides = vec_without(s.pending_hides.clone(), win)
+        fx.push(.MapWin(win))
+    }
+    let activated = activate_client(mut s.model, win)
+    for e in activated.view_of() { fx.push(e.clone()) }
+    fx
+}
+
+// ---------------------------------------------------------------------------
+// Layout chooser snapshot (Rust bar/layout_menu.rs)
+// ---------------------------------------------------------------------------
+
+/// A layout chooser action, resolved against the captured entry list.
+pub struct LayoutChoice {
+    pub value: str,
+    pub label: str,
+    pub icon: str,
+    pub color: MenuColor,
+    pub action: Option<NamedCall>,
+    pub shortcut: Option<str>,
+}
+
+fn layout_label(layout: LayoutCommand) -> str {
+    match layout {
+        .Tile => "Main window on left",
+        .Grid => "Grid",
+        .BottomStack => "Main window on top",
+        .Floating => "Floating windows",
+        .Maximized => "Maximized windows",
+    }
+}
+
+fn layout_choice(layout: LayoutCommand, active: LayoutCommand) -> LayoutChoice {
+    let label = layout_label(layout)
+    let current = layout == active
+    let final_label = if current { "${label} (current)" } else { label }
+    let action: Option<NamedCall> = if !current {
+        Option<NamedCall>.Some(NamedCall {
+            name: "set_layout",
+            args: [LayoutCommand.name(layout)],
+        })
+    } else {
+        Option<NamedCall>.None
+    }
+    LayoutChoice {
+        value: LayoutCommand.name(layout),
+        label: final_label,
+        icon: LayoutCommand.symbol(layout),
+        color: if current { .Green } else { .Blue },
+        action,
+        shortcut: Option<str>.None,
+    }
+}
+
+fn layout_choices(active: LayoutCommand) -> Vec<LayoutChoice> {
+    // instantMENU fills columns top to bottom. Each tiling layout has its
+    // reset to the right; floating and maximized share the final row since
+    // they have no independent arrangement to reset.
+    let layouts: Vec<LayoutCommand> = [.Tile, .Grid, .BottomStack]
+    let entries: Vec<LayoutChoice> = []
+    for layout in layouts.view_of() {
+        entries.push(layout_choice(layout.clone(), active))
+    }
+    entries.push(layout_choice(.Floating, active))
+    for layout in layouts.view_of() {
+        let choice = layout_choice(layout.clone(), active)
+        let base_label = layout_label(layout.clone())
+        let reset_label = if choice.label.ends_with(" (current)") {
+            "Reset ${base_label.lower()}"
+        } else {
+            "Reset ${base_label.lower()}"
+        }
+        entries.push(LayoutChoice {
+            value: "reset-${LayoutCommand.name(layout.clone())}",
+            label: reset_label,
+            icon: "fa-arrow-rotate-left",
+            color: .Yellow,
+            action: Option<NamedCall>.Some(NamedCall {
+                name: "reset_layout_to",
+                args: [LayoutCommand.name(layout.clone())],
+            }),
+            shortcut: Option<str>.None,
+        })
+    }
+    entries.push(layout_choice(.Maximized, active))
+    entries
+}
+
+fn layout_choice_menu_choice(c: LayoutChoice) -> MenuChoice {
+    MenuChoice.item(c.value.clone(), c.label.clone())
+        .icon(c.icon.clone())
+        .color(c.color)
+        .shortcut(c.shortcut.clone())
+}
+
+fn apply_layout_shortcuts(mut entries: Vec<LayoutChoice>, bindings: Vec<Keybind>) {
+    for entry in mut entries {
+        let action: Option<NamedCall> = match entry.action.clone() {
+            .Some(action) => Option<NamedCall>.Some(action),
+            .None => match LayoutCommand.parse(entry.value.clone()) {
+                .Some(cmd) => Option<NamedCall>.Some(NamedCall {
+                    name: "set_layout",
+                    args: [LayoutCommand.name(cmd)],
+                }),
+                .None => Option<NamedCall>.None,
+            },
+        }
+        match action {
+            .Some(call) => {
+                let alt: Option<NamedCall> = if call.name == "set_layout" && call.args.len() == 1u64 {
+                    if call.args[0] == "floating" {
+                        Option<NamedCall>.Some(NamedCall { name: "layout_float", args: [] })
+                    } else if call.args[0] == "maximized" {
+                        Option<NamedCall>.Some(NamedCall { name: "toggle_tiling_maximized", args: [] })
+                    } else {
+                        Option<NamedCall>.None
+                    }
+                } else {
+                    Option<NamedCall>.None
+                }
+                entry.shortcut = shortcut_hint_alt(bindings.clone(), call, alt)
+            }
+            .None => {}
+        }
+    }
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct LayoutMenuContext {
+    pub monitor: u64,
+    pub tags: u32,
+}
+
+pub fn LayoutMenuContext.from_monitor(monitor: Monitor) -> LayoutMenuContext {
+    LayoutMenuContext {
+        monitor: monitor.id,
+        tags: Monitor.visible_tags(monitor.clone()),
+    }
+}
+
+/// Snapshot captured when the layout chooser opened. Only a value from this
+/// list may be applied, and only while the selected monitor and tags match.
+pub struct LayoutMenuState {
+    pub context: LayoutMenuContext,
+    pub entries: Vec<LayoutChoice>,
+}
+
+fn monitor_current_layout(mon: Monitor) -> LayoutCommand {
+    let sel = Monitor.selected_tags(mon.clone())
+    let pt = match mon.per_tag.lookup(sel) {
+        .Some(p) => p,
+        .None => PerTagState.new(),
+    }
+    current_layout_command(pt)
+}
+
+fn layout_menu_options(active: LayoutCommand, anchor: Option<(Monitor, i32)>) -> MenuOptions {
+    let options = MenuOptions.default()
+    options.placeholder = Option<str>.Some("Choose window layout")
+    options.monitor = Option<str>.Some("auto")
+    options.x_offset = Option<i32>.Some(0)
+    options.y_offset = Option<i32>.Some(0)
+    options.width = Option<str>.Some("auto")
+    options.line_height = Option<str>.Some("auto")
+    options.columns = Option<u32>.Some(2u32)
+    options.lines = Option<u32>.Some(4u32)
+    options.preselect = Option<str>.Some(LayoutCommand.name(active))
+    match anchor {
+        .Some((mon, local_x)) => options.anchor_below_bar(mon, local_x),
         .None => {}
     }
-    Menu.open("Window properties", move items)
+    options
+}
+
+fn layout_menu_spec_with(
+    active: LayoutCommand, anchor: Option<(Monitor, i32)>, entries: Vec<LayoutChoice>,
+) -> MenuSpec {
+    let choices: Vec<MenuChoice> = []
+    for entry in entries.view_of() {
+        choices.push(layout_choice_menu_choice(entry.clone()))
+    }
+    MenuSpec {
+        options: layout_menu_options(active, anchor),
+        choices,
+    }
+}
+
+/// Build the layout chooser spec and its apply snapshot. `anchor_local_x` is
+/// the bar-local layout symbol cell start when the bar has hit geometry.
+pub fn layout_menu_spec(
+    s: CoreState, bindings: Vec<Keybind>, anchor: Option<(Monitor, i32)>,
+) -> Option<(MenuSpec, LayoutMenuState)> {
+    let monitor = match CoreState.selected_monitor(s.clone()) {
+        .Some(m) => m,
+        .None => return Option<(MenuSpec, LayoutMenuState)>.None,
+    }
+    let context = LayoutMenuContext.from_monitor(monitor.clone())
+    let active = monitor_current_layout(monitor.clone())
+    let entries = layout_choices(active)
+    apply_layout_shortcuts(mut entries, bindings)
+    let spec = layout_menu_spec_with(active, anchor, entries.clone())
+    Option<(MenuSpec, LayoutMenuState)>.Some((
+        spec,
+        LayoutMenuState { context, entries },
+    ))
+}
+
+/// Apply a layout chooser answer against the captured monitor/tags snapshot.
+pub fn apply_layout_menu(mut s: CoreState, state: LayoutMenuState, answer: str) -> Vec<Effect> {
+    let monitor = match CoreState.selected_monitor(s.clone()) {
+        .Some(m) => m,
+        .None => return [],
+    }
+    if state.context != LayoutMenuContext.from_monitor(monitor.clone()) {
+        return []
+    }
+    let choice_found: Option<LayoutChoice> = .None
+    for entry in state.entries.view_of() {
+        if entry.value == answer {
+            choice_found = Option<LayoutChoice>.Some(entry.clone())
+            break
+        }
+    }
+    let choice = match choice_found {
+        .Some(c) => c,
+        .None => return [],
+    }
+    let action = match choice.action {
+        .Some(a) => a,
+        .None => return [],
+    }
+    if action.name == "set_layout" && action.args.len() == 1u64
+        && action.args[0] == LayoutCommand.name(monitor_current_layout(monitor.clone())) {
+        return []
+    }
+    execute_action(mut s, .Named(action))
+}
+
+// ---------------------------------------------------------------------------
+// Window properties snapshot (Rust window_properties.rs)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum PropertyMenuOrigin { Keyboard, Bar }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum FullscreenState { Windowed, Armed, Fake, Real }
+
+pub fn FullscreenState.of(mode: ClientMode) -> FullscreenState {
+    if ClientMode.is_true_fullscreen(mode) {
+        .Real
+    } else if ClientMode.is_fake_fullscreen(mode) {
+        .Fake
+    } else if ClientMode.is_fake_armed(mode) {
+        .Armed
+    } else {
+        .Windowed
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum PropertyChoice {
+    Lock(bool),
+    Sticky(bool),
+    Placement(ClientMode),
+    FakePolicy(FullscreenState),
+    ExitFullscreen(FullscreenState),
+    RestoreScratchpad { name: str, visible: bool },
+}
+
+pub fn PropertyChoice.for_client(client: Client) -> Vec<PropertyChoice> {
+    let mode = client.mode
+    let fullscreen = FullscreenState.of(mode)
+    let choices: Vec<PropertyChoice> = [.Lock(client.is_locked)]
+    if !Client.is_scratchpad(client.clone()) {
+        choices.push(.Sticky(client.is_sticky))
+        if fullscreen != .Real && !(client.is_fixed_size && mode.placement == .Floating) {
+            choices.push(.Placement(mode))
+        }
+        choices.push(.FakePolicy(fullscreen))
+    }
+    if ClientMode.is_fullscreen(mode) {
+        choices.push(.ExitFullscreen(fullscreen))
+    }
+    match Client.scratchpad_name(client.clone()) {
+        .Some(name) => choices.push(.RestoreScratchpad { name, visible: Client.is_scratchpad_visible(client.clone()) }),
+        .None => {}
+    }
+    choices
+}
+
+pub fn PropertyChoice.value(c: PropertyChoice) -> str {
+    match c {
+        .Lock(_) => "lock",
+        .Sticky(_) => "sticky",
+        .Placement(_) => "floating",
+        .FakePolicy(_) => "fake-policy",
+        .ExitFullscreen(_) => "fullscreen-exit",
+        .RestoreScratchpad { .. } => "scratchpad-restore",
+    }
+}
+
+fn toggle_property_choice(
+    value: str, label: str, icon: str, on: bool, shortcut: Option<str>,
+) -> MenuChoice {
+    MenuChoice.item(value, label)
+        .icon(icon)
+        .color(if on { .Green } else { .Blue })
+        .shortcut(shortcut)
+}
+
+pub fn PropertyChoice.row(c: PropertyChoice, bindings: Vec<Keybind>) -> MenuChoice {
+    let value = PropertyChoice.value(c.clone())
+    match c {
+        .Lock(locked) => toggle_property_choice(
+            value,
+            if locked { "Unlock window (allow closing)" } else { "Lock window (prevent closing)" },
+            if locked { "codlock" } else { "codunlock" },
+            locked,
+            shortcut_hint(bindings, NamedCall { name: "toggle_locked", args: [] }),
+        ),
+        .Sticky(sticky) => toggle_property_choice(
+            value,
+            if sticky { "Disable sticky (assigned tags only)" } else { "Enable sticky (show on all tags)" },
+            "codpin",
+            sticky,
+            shortcut_hint(bindings, NamedCall { name: "toggle_sticky", args: [] }),
+        ),
+        .Placement(mode) => {
+            let floating = mode.placement == .Floating
+            toggle_property_choice(
+                value,
+                if floating { "Tile window" } else { "Float window" },
+                "codwindow",
+                floating,
+                shortcut_hint(bindings, NamedCall { name: "toggle_floating", args: [] }),
+            )
+        }
+        .FakePolicy(state) => {
+            let armed = match state {
+                .Armed | .Fake => true,
+                _ => false,
+            }
+            let label = match state {
+                .Windowed => "Enable fake fullscreen for this window",
+                .Armed => "Disable fake fullscreen for this window",
+                .Fake => "Switch to real fullscreen",
+                .Real => "Switch to fake fullscreen",
+            }
+            toggle_property_choice(
+                value,
+                label,
+                "mdfullscreen",
+                armed,
+                shortcut_hint(bindings, NamedCall { name: "toggle_fake_fullscreen", args: [] }),
+            )
+        }
+        .ExitFullscreen(_) => MenuChoice.item(value, "Exit fullscreen")
+            .icon("mdfullscreen")
+            .color(.Blue),
+        .RestoreScratchpad { name, .. } => MenuChoice.item(
+            value,
+            "Restore scratchpad ${name} as a normal window",
+        )
+            .icon("codlayers")
+            .color(.Blue),
+    }
+}
+
+pub struct WindowPropertiesState {
+    pub win: u32,
+    pub origin: PropertyMenuOrigin,
+    pub choices: Vec<PropertyChoice>,
+}
+
+/// Build the property chooser spec and its apply snapshot. `anchor_local_x`
+/// is the bar title cell start when opened from a bar title; ignored for
+/// keyboard-origin menus (which center).
+pub fn window_properties_spec(
+    s: CoreState, bindings: Vec<Keybind>, win: u32,
+    origin: PropertyMenuOrigin, anchor_local_x: Option<i32>,
+) -> Option<(MenuSpec, WindowPropertiesState)> {
+    let client = match CoreState.client(s.clone(), win) {
+        .Some(c) => c,
+        .None => return Option<(MenuSpec, WindowPropertiesState)>.None,
+    }
+    let properties = PropertyChoice.for_client(client.clone())
+    let title = if client.title.trim().is_empty() { "Untitled window" } else { client.title.clone() }
+    let choices: Vec<MenuChoice> = [
+        MenuChoice.heading(title)
+            .icon("codwindowactive")
+            .color(.Blue),
+    ]
+    for property in properties.view_of() {
+        choices.push(PropertyChoice.row(property.clone(), bindings.clone()))
+    }
+    let options = MenuOptions.default()
+    options.placeholder = Option<str>.Some("Find a window action")
+    options.width = Option<str>.Some("auto")
+    options.line_height = Option<str>.Some("auto")
+    options.lines = Option<u32>.Some(choices.len().to_u32())
+    if origin == .Bar {
+        let mon_id = match Model.monitor_of_client(s.model.clone(), win) {
+            .Some(id) => id,
+            .None => 0u64,
+        }
+        match Model.monitor_index(s.model.clone(), mon_id) {
+            .Some(mi) => match s.model.monitors.get_cloned(mi) {
+                .Some(mon) => {
+                    let local_x = match anchor_local_x {
+                        .Some(x) => x,
+                        .None => 0i32 - Monitor.work_rect(mon.clone()).x,
+                    }
+                    options.anchor_below_bar(mon, local_x)
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    Option<(MenuSpec, WindowPropertiesState)>.Some((
+        MenuSpec { options, choices },
+        WindowPropertiesState {
+            win,
+            origin,
+            choices: properties,
+        },
+    ))
+}
+
+fn toggle_locked_client(mut m: Model, win: u32) {
+    let (mi, ci) = match Model.client_location(m, win) { .Some(v) => v, .None => return }
+    let mon = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return }
+    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return }
+    c.is_locked = !c.is_locked
+    mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
+    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, mon)
+}
+
+/// Apply a property editor answer against the captured client/origin snapshot.
+pub fn apply_window_properties(
+    mut s: CoreState, state: WindowPropertiesState, answer: str,
+) -> Vec<Effect> {
+    let chosen: Option<PropertyChoice> = .None
+    for choice in state.choices.view_of() {
+        if PropertyChoice.value(choice.clone()) == answer {
+            chosen = Option<PropertyChoice>.Some(choice.clone())
+            break
+        }
+    }
+    let choice = match chosen {
+        .Some(c) => c,
+        .None => return [],
+    }
+    if state.origin == .Keyboard && CoreState.selected_window(s.clone()) != Option<u32>.Some(state.win) {
+        return []
+    }
+    let client = match CoreState.client(s.clone(), state.win) {
+        .Some(c) => c,
+        .None => return [],
+    }
+    if !PropertyChoice.for_client(client).contains(choice.clone()) {
+        return []
+    }
+    let win = state.win
+    match choice {
+        .Lock(_) => {
+            toggle_locked_client(mut s.model, win)
+            []
+        }
+        .Sticky(_) => {
+            let _ = toggle_sticky(mut s.model, win)
+            []
+        }
+        .Placement(_) => toggle_floating(mut s.model, win),
+        .FakePolicy(_) => toggle_fake_fullscreen(mut s.model, win),
+        .ExitFullscreen(_) => set_fullscreen(mut s.model, win, false),
+        .RestoreScratchpad { .. } => {
+            let fallback = match CoreState.selected_monitor(s.clone()) {
+                .Some(mon) => Monitor.selected_tags(mon),
+                .None => tag_raw(tag_single(1)),
+            }
+            CoreState.cancel_pending_scratchpad_hide(mut s, win)
+            restore_scratchpad_to_tags(
+                mut s.model, win, Option<u32>.None, fallback, s.config.tags.count,
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tray menu external presentation (Rust systray/instantmenu.rs)
+// ---------------------------------------------------------------------------
+
+/// Keyword-to-icon mapping for tray labels, consulted in order. Every name
+/// exists in instantMENU's icon catalog; an unknown icon= would make
+/// instantMENU render the whole attribute block as literal text.
+const TRAY_LABEL_ICONS: Vec<(str, str)> = [
+    ("restart", "restart"),
+    ("reboot", "restart"),
+    ("display", "monitor"),
+    ("screen", "monitor"),
+    ("monitor", "monitor"),
+    ("settings", "settings"),
+    ("preferences", "settings"),
+    ("options", "settings"),
+    ("configure", "settings"),
+    ("check for updates", "refresh"),
+    ("update", "refresh"),
+    ("refresh", "refresh"),
+    ("reload", "refresh"),
+    ("sync", "refresh"),
+    ("documentation", "book"),
+    ("manual", "book"),
+    ("help", "help-circle"),
+    ("support", "help-circle"),
+    ("about", "information"),
+    ("sign out", "logout"),
+    ("logout", "logout"),
+    ("log off", "logout"),
+    ("quit", "logout"),
+    ("exit", "exit-to-app"),
+    ("shut down", "poweroff"),
+    ("shutdown", "poweroff"),
+    ("power off", "poweroff"),
+    ("power", "poweroff"),
+    ("suspend", "power-sleep"),
+    ("sleep", "power-sleep"),
+    ("lock", "lock"),
+    ("new", "plus"),
+    ("create", "plus"),
+    ("add", "plus"),
+    ("open", "open-in-new"),
+    ("launch", "open-in-new"),
+    ("notifications", "bell"),
+    ("mute", "mute"),
+    ("unmute", "volume"),
+    ("volume", "volume"),
+    ("audio", "volume"),
+    ("sound", "volume"),
+    ("pause", "pause"),
+    ("play", "play"),
+    ("resume", "play"),
+    ("start", "play"),
+    ("enable", "toggle-switch"),
+    ("disable", "toggle-switch"),
+    ("toggle", "toggle-switch"),
+    ("close", "window-close"),
+    ("hide", "window-close"),
+    ("keyboard", "keyboard"),
+    ("network", "wifi"),
+    ("wifi", "wifi"),
+    ("wlan", "wifi"),
+    ("bluetooth", "bluetooth"),
+    ("battery", "battery"),
+    ("folder", "folder"),
+    ("directory", "folder"),
+    ("file", "file"),
+]
+
+fn tray_icon_for_item(item: MenuItem) -> Option<str> {
+    if item.action.starts_with("submenu:") {
+        return Option<str>.Some("chevron-right")
+    }
+    let label = item.label.lower()
+    for pair in TRAY_LABEL_ICONS.view_of() {
+        if label.contains(pair.0.clone()) {
+            return Option<str>.Some(pair.1.clone())
+        }
+    }
+    Option<str>.None
+}
+
+/// Values are indexes into the menu's item list, including skipped
+/// separator/heading rows (matching Rust's view-index values).
+pub fn tray_menu_choices(menu: Menu) -> Vec<MenuChoice> {
+    let choices: Vec<MenuChoice> = []
+    let index: u64 = 0
+    for item in menu.items.view_of() {
+        if !item.action.is_empty() {
+            let choice = MenuChoice.item("${index}", item.label.clone())
+            if !item.enabled { choice = choice.color(.Fade) }
+            match tray_icon_for_item(item.clone()) {
+                .Some(icon) => { choice = choice.icon(icon) },
+                .None => {}
+            }
+            choices.push(choice)
+        }
+        index += 1u64
+    }
+    choices
+}
+
+pub fn tray_menu_options(count: u32, bar_height: i32) -> MenuOptions {
+    let options = MenuOptions.default()
+    options.position = .TopRight
+    options.border_width = 3u32
+    options.insensitive = false
+    options.reject_no_match = false
+    options.lines = Option<u32>.Some(count)
+    options.width = Option<str>.Some("340")
+    options.y_offset = Option<i32>.Some(if bar_height < 0 { 0 } else { bar_height })
+    options.monitor = Option<str>.Some("auto")
+    options
+}
+
+/// Build the external instantMENU invocation for one tray menu view.
+pub fn tray_menu_spec(menu: Menu, bar_height: i32) -> (MenuSpec, Vec<MenuChoice>) {
+    let choices = tray_menu_choices(menu)
+    let options = tray_menu_options(choices.len().to_u32(), bar_height)
+    (MenuSpec { options, choices: choices.clone() }, choices)
+}
+
+/// The chosen row index from a tray menu answer, validating it against the
+/// captured item list (Rust `selected_entry`). Answers that parse as an index
+/// select that item; otherwise a sanitized label match picks the first
+/// matching non-separator row.
+pub fn tray_selected_index(menu: Menu, answer: str) -> Option<u64> {
+    let parsed: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(answer.clone())?) } catch { _ => Option<u64>.None }
+    match parsed {
+        .Some(index) => if index < menu.items.len() { Option<u64>.Some(index) } else { Option<u64>.None },
+        .None => {
+            if answer.is_empty() { return Option<u64>.None }
+            let index: u64 = 0
+            for item in menu.items.view_of() {
+                if !item.action.is_empty()
+                    && sanitize_label(item.label.clone(), MAX_MENU_LABEL_CHARS) == answer {
+                    return Option<u64>.Some(index)
+                }
+                index += 1u64
+            }
+            Option<u64>.None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime apply context for an open external menu process
+// ---------------------------------------------------------------------------
+
+pub struct TrayMenuState {
+    pub menu: Menu,
+    pub owner: TrayMenuOwner,
+}
+
+pub enum MenuApply {
+    WindowSwitcher(Vec<u32>),
+    Layout(LayoutMenuState),
+    WindowProperties(WindowPropertiesState),
+    Tray(TrayMenuState),
+}
+
+// ---------------------------------------------------------------------------
+// Bar anchors (Rust MonitorHitCache geometry, derived from the cached bar)
+// ---------------------------------------------------------------------------
+
+/// Anchor of the layout chooser under the bar's layout symbol cell, when the
+/// selected monitor has painted bar geometry (Rust `hit.layout_start`).
+pub fn layout_menu_anchor(s: CoreState) -> Option<(Monitor, i32)> {
+    let mon = match CoreState.selected_monitor(s.clone()) {
+        .Some(m) => m,
+        .None => return Option<(Monitor, i32)>.None,
+    }
+    if !Monitor.shows_bar(mon.clone()) { return Option<(Monitor, i32)>.None }
+    if mon.bar_widths.entries.is_empty() { return Option<(Monitor, i32)>.None }
+    let snap = bar_snapshot_for_monitor(s, mon.clone(), bar_top_rect(mon.clone()))
+    let widths = mon.bar_widths.clone()
+    let x = snap.startmenu_size
+    for tag in snap.tags.view_of() {
+        let text_w = widths.width(tag.label.clone())
+        let want = text_w + snap.horizontal_padding
+        let cell = if want < snap.horizontal_padding { snap.horizontal_padding } else { want }
+        x += cell
+    }
+    Option<(Monitor, i32)>.Some((mon, x))
+}
+
+/// Bar-local x for a title-cell property menu: the cached title cell start
+/// when the bar names `win`, else Rust's `press.x - work_rect.x` fallback.
+pub fn window_properties_title_local_x(
+    s: CoreState, win: u32, tray: Vec<StatusNotifierItem>, press: Point,
+) -> i32 {
+    let mon_id = match Model.monitor_of_client(s.model.clone(), win) {
+        .Some(id) => id,
+        .None => return 0i32,
+    }
+    let mi = match Model.monitor_index(s.model.clone(), mon_id) {
+        .Some(i) => i,
+        .None => return 0i32,
+    }
+    let mon = match s.model.monitors.get_cloned(mi) {
+        .Some(m) => m,
+        .None => return 0i32,
+    }
+    let fallback = press.x - Monitor.work_rect(mon.clone()).x
+    if mon.bar_widths.entries.is_empty() { return fallback }
+    let snap = bar_snapshot_for_monitor_tray(s.clone(), mon.clone(), bar_top_rect(mon.clone()), tray)
+    let ranges = bar_title_ranges(snap, mon.bar_widths.clone())
+    let order = bar_client_order(s.model, mon.id)
+    let i: u64 = 0
+    for w in order.view_of() {
+        if w == win && i < ranges.len() {
+            return ranges[i].start
+        }
+        i += 1u64
+    }
+    fallback
 }
