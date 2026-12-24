@@ -50,13 +50,14 @@ pub const CLIENT_EVENT_MASK: u32 = 0x00020000u32 // StructureNotify
 /// The X atom type `ATOM` (predefined atom 4), used for atom-list properties.
 pub const XA_ATOM: u64 = 4u64
 
-/// Pixel used for bar backgrounds: the status background of the default
-/// theme (catppuccin-mocha `#1e1e2e`). The `Backend` interface does not carry
-/// the color scheme yet, so the layer cannot see the effective config.
+/// Default bar background pixel: the status background of the default theme
+/// (catppuccin-mocha `#1e1e2e`). `Backend.set_colors` overrides it at session
+/// startup from the effective theme; `BackendColors.default()` is the
+/// runtime value.
 pub const BAR_BG_PIXEL: u32 = 0x1E1E2Eu32
 
-/// Pixel used for window borders: the focused tile accent of the default
-/// theme (catppuccin-mocha primary `#89b4fa`).
+/// Default window border pixel: the focused tile accent of the default theme
+/// (catppuccin-mocha primary `#89b4fa`). `Backend.set_colors` overrides it.
 pub const BORDER_PIXEL: u32 = 0xFF89B4FAu32
 
 // ---------------------------------------------------------------------------
@@ -988,6 +989,14 @@ fn host_numlock_mask(handle: u64) -> u16 needs { XcbHost } {
 // The layer
 // ---------------------------------------------------------------------------
 
+/// Create an X11 override-redirect helper window (unmapped, transparent).
+/// Shared by `create_overlay` and the legacy `OVERLAY_MONITOR` sentinel path
+/// kept in `create_bar` until runtime callers migrate.
+pub fn x11_create_overlay(rect: Rect) -> u32 needs { XcbHost } {
+    let win = XcbHost.create_overlay_window(rect.x, rect.y, rect.w, rect.h, 0u32)
+    if win == 0u64 { 0u32 } else { win.to_u32() }
+}
+
 pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     let atoms: X11Atoms = X11Atoms.new(handle)
     let bars: std.cell.Cell<BarList> = std.cell.Cell.new(BarList.empty())
@@ -995,6 +1004,9 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     let drag: std.cell.Cell<DragState> = std.cell.Cell.new(DragState.empty())
     let pending_unmaps: std.cell.Cell<PendingUnmaps> = std.cell.Cell.new(PendingUnmaps.empty())
     let managed: std.cell.Cell<ManagedWins> = std.cell.Cell.new(ManagedWins.empty())
+    // Theme-derived host pixels (bar background + window border accent),
+    // replaced by `set_colors` at session startup.
+    let colors: std.cell.Cell<BackendColors> = std.cell.Cell.new(BackendColors.default())
     // Desired border width per window, so Configure never resurrects the
     // server's original (often zero) border, plus whether the theme border
     // pixel was applied already.
@@ -1140,7 +1152,8 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
                         if u.set_color {
                             // A fresh window still carries the client's border
                             // pixel: paint the theme colour exactly once.
-                            let _ = XcbHost.set_border_color(win.to_u64(), BORDER_PIXEL)
+                            let _ = XcbHost.set_border_color(
+                                win.to_u64(), std.cell.Cell.get(colors).border)
                         }
                         let was_warned = cur.warned
                         let updated = BorderState.set(mut cur, win, width)
@@ -1211,6 +1224,17 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
             .ShellSpawn { command } => { let _ = command }
             .SetActiveMode { name } => { let _ = name }
         }
+    }
+
+    fn set_colors(theme: str) {
+        let next = BackendColors.for_theme(theme)
+        if next.border != std.cell.Cell.get(colors).border {
+            // Existing windows carry the old accent bit; clear it so their
+            // next SetBorder repaints with the new theme colour.
+            let cur = std.cell.Cell.get(borders)
+            std.cell.Cell.set(borders, BorderState.clear_colored(mut cur))
+        }
+        std.cell.Cell.set(colors, next)
     }
 
     fn read_props(win: u32) -> WindowProps {
@@ -1288,17 +1312,22 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         props
     }
 
+    fn create_overlay(rect: Rect) -> u32 {
+        x11_create_overlay(rect)
+    }
+
     fn create_bar(mon_id: u64, rect: Rect) -> u32 {
         // Overlay helper windows (insertion preview strips, slop path, grab
-        // window) share this creation path through a sentinel monitor id.
-        // They are never hit-tested, never enter the bar list, and stay
-        // unmapped until the caller maps them.
+        // window) used to share this creation path through a sentinel monitor
+        // id. They are never hit-tested, never enter the bar list, and stay
+        // unmapped until the caller maps them. `create_overlay` is the real
+        // entry point; keep the sentinel branch while runtime callers
+        // (mouse_runtime/runtime) still pass OVERLAY_MONITOR.
         if mon_id == OVERLAY_MONITOR {
-            let win = XcbHost.create_overlay_window(rect.x, rect.y, rect.w, rect.h, 0u32)
-            if win == 0u64 { return 0u32 }
-            return win.to_u32()
+            return x11_create_overlay(rect)
         }
-        let win = XcbHost.create_bar_window(rect.x, rect.y, rect.w, rect.h, BAR_BG_PIXEL)
+        let win = XcbHost.create_bar_window(
+            rect.x, rect.y, rect.w, rect.h, std.cell.Cell.get(colors).bar_bg)
         if win == 0u64 { return 0u32 }
         let w = win.to_u32()
         std.cell.Cell.set(bars, BarList.push(std.cell.Cell.get(bars), w))
@@ -1562,6 +1591,17 @@ pub fn BorderState.mark_colored(mut b: BorderState, win: u32) -> BorderState {
             b.colored[w] = b.colored[w] | (1u64 << (i % 64u64))
         }
         .None => {}
+    }
+    b
+}
+
+/// Forget every applied border-colour bit (the theme accent changed). Widths
+/// stay cached; the next SetBorder repaints each window's border pixel.
+pub fn BorderState.clear_colored(mut b: BorderState) -> BorderState {
+    let i: u64 = 0
+    while i < 8u64 {
+        b.colored[i] = 0u64
+        i += 1
     }
     b
 }

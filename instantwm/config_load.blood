@@ -1,0 +1,112 @@
+namespace instantwm
+
+// Config loading (root file + include tree) and effective-config decode.
+// Split out of main.blood (TECH-DEBT S4); the pure config template lives in
+// core/startup.blood.
+
+// ---------------------------------------------------------------------------
+// Config loading (root file + includes)
+// ---------------------------------------------------------------------------
+
+/// Bounds read recursion. Cycles are reported by the merge itself; this only
+/// keeps a hostile include tree from reading forever.
+const MAX_CONFIG_INCLUDE_DEPTH: u64 = 16
+
+/// Read one config file, or "" when it does not exist or is not UTF-8.
+fn read_config_text(path: str) -> str needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return "" }
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Read every file reachable through `includes`, keyed by resolved path, for
+/// `parse_config_with_includes`. The root text is passed separately, so the
+/// root path is skipped when a file includes it back. Missing files stay out
+/// of the map: the merge reports them as errors. Diamond includes read once
+/// (already present in `files`).
+fn collect_config_includes(
+    including_path: str, text: str, home: str,
+    move files: Map<str, str>, depth: u64,
+) -> Map<str, str> needs { std.sys.Fs } {
+    if depth >= MAX_CONFIG_INCLUDE_DEPTH { return files }
+    let doc = try { toml.parse(text)? } catch { _ => return files }
+    let entries = match doc {
+        .Table { entries } => entries,
+        _ => return files,
+    }
+    let includes: Option<toml.Value> = .None
+    for e in entries.view_of() {
+        if e.key == "includes" { includes = .Some(e.value.clone()) }
+    }
+    let items = match includes {
+        .Some(v) => match v { .Array { items } => items, _ => return files },
+        .None => return files,
+    }
+    for item in items.view_of() {
+        let file: Option<str> = match item.clone() {
+            .Table { entries } => {
+                let found: Option<str> = .None
+                for e in entries.view_of() {
+                    if e.key == "file" {
+                        match e.value.clone() { .Str { v } => found = .Some(v), _ => {} }
+                    }
+                }
+                found
+            }
+            _ => .None,
+        }
+        let f = match file { .Some(x) => x, .None => continue }
+        let resolved = match resolve_include_path(including_path.clone(), f, home.clone()) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        if files.contains(resolved.clone()) { continue }
+        // A missing file stays out of the map so the merge reports it as an
+        // error instead of inlining an empty document.
+        let exists = try { std.sys.Fs.exists(resolved.clone())? } catch { std.sys.IoError { .. } => false }
+        if !exists { continue }
+        let included = read_config_text(resolved.clone())
+        files.insert(resolved.clone(), included.clone())
+        let nested = collect_config_includes(
+            resolved, included, home.clone(), move files, depth + 1u64,
+        )
+        files = move nested
+    }
+    files
+}
+
+/// Read the root config plus its include tree and decode it. The caller passes
+/// path, home and XKB overrides, so this works with just an Fs capability
+/// (the IPC reload path provides MemFs in tests).
+pub fn load_config_at(
+    root: str, home: str, env_layout: Option<str>, env_variant: Option<str>,
+) -> ConfigLoad needs { std.sys.Fs } {
+    let text = if root.is_empty() { "" } else { read_config_text(root.clone()) }
+    let files: Map<str, str> = Map.new()
+    // The root is seeded so a file including it back reports a cycle (the
+    // merge checks its stack before the file map) instead of a missing file.
+    if !root.is_empty() { files.insert(root.clone(), text.clone()) }
+    let included = collect_config_includes(root.clone(), text.clone(), home.clone(), files, 0u64)
+    parse_config_with_includes(root, text, included, home, env_layout, env_variant)
+}
+
+/// The real on-disk config: $XDG_CONFIG_HOME/instantwm/config.toml (or
+/// ~/.config) with every include resolved through std.sys.Fs.
+pub fn load_config_from_disk() -> ConfigLoad needs { std.sys.Host } {
+    let path = config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
+    let root = match path { .Some(p) => p, .None => "" }
+    let home = match std.sys.Env.var("HOME") { .Some(h) => h, .None => "" }
+    load_config_at(root, home, std.sys.Env.var("XKB_DEFAULT_LAYOUT"), std.sys.Env.var("XKB_DEFAULT_VARIANT"))
+}
+
+/// Parse the config with the XKB env overrides and report errors.
+fn load_effective_config() -> EffectiveConfig needs { std.sys.Host } {
+    let loaded = load_config_from_disk()
+    for err in loaded.errors.view_of() {
+        let _ = std.sys.Stdio.eprintln("instantwm: config: ${err}\n")
+    }
+    loaded.config
+}

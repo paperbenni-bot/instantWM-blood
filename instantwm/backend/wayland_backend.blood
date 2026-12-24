@@ -20,19 +20,80 @@ namespace instantwm
 // - TODO: screenshot/region selection and systray have no Backend methods
 //   yet; when they land they will need host-side implementations here.
 
-/// Bar background: the status background of the default theme
-/// (catppuccin-mocha `#1e1e2e`), same value as the X11 backend.
+/// Bar background of the default theme (catppuccin-mocha `#1e1e2e`), same
+/// value as the X11 backend. `Backend.set_colors` overrides it at startup.
 pub const WL_BAR_BG_PIXEL: u32 = 0x1E1E2Eu32
 
 /// Border accent of the default theme (catppuccin-mocha `#89b4fa`), opaque:
 /// the host paints it with alpha blending, a zero alpha hides every border.
+/// `Backend.set_colors` overrides it at startup.
 pub const WL_BORDER_PIXEL: u32 = 0xFF89B4FAu32
+
+/// Apply one backend-neutral effect to a Wayland host handle. Shared by the
+/// nested Wayland backend and the DRM/KMS backend: the compositor operations
+/// are identical; only the host handle and the configured border color differ.
+pub fn apply_wl_effect(handle: u64, one: Effect, border_pixel: u32) needs { WlHost } {
+    match one {
+        .Configure { win, rect } => {
+            let _ = WlHost.configure(handle, win, rect.x, rect.y, rect.w, rect.h)
+        }
+        .SetBorder { win, width } => {
+            // The WM draws borders itself: store width + accent color and
+            // the host paints a rect behind the window during composition.
+            let _ = WlHost.set_border(handle, win, width, border_pixel)
+        }
+        .MapWin(win) => { let _ = WlHost.map(handle, win) }
+        .UnmapWin(win) => { let _ = WlHost.unmap(handle, win) }
+        .RaiseWin(win) => { let _ = WlHost.raise(handle, win) }
+        .FocusWin(win) => { let _ = WlHost.focus(handle, win) }
+        .UnfocusWin(win) => {
+            let _ = win
+            let _ = WlHost.focus(handle, 0u32)
+        }
+        .KillWin(win) => { let _ = WlHost.kill(handle, win) }
+        .CloseGraceful(win) => { let _ = WlHost.close_win(handle, win) }
+        .WarpPointer { x, y } => {
+            // Unsupported on Wayland (no pointer warp); the host reports 0.
+            let _ = WlHost.warp_pointer(handle, x, y)
+        }
+        .SetFullscreenAtom { win, on } => {
+            let _ = WlHost.set_fullscreen(handle, win, if on { 1i32 } else { 0i32 })
+        }
+        .SetMaximizedAtom { win, vert, horz } => {
+            let _ = WlHost.set_maximized(
+                handle, win,
+                if vert { 1i32 } else { 0i32 },
+                if horz { 1i32 } else { 0i32 },
+            )
+        }
+        .SetUrgency { win, urgent } => {
+            // TODO: no urgency protocol for xdg-shell clients.
+            let _ = (win, urgent)
+        }
+        // Process effects are handled by runtime.apply_effects before they
+        // reach the backend; they never become host requests. `SetActiveMode`
+        // is emitted by wm/actions.blood but consumed by nobody (no-op until
+        // the Effect split removes the dead variant; see TECH-DEBT M5).
+        .Spawn { argv } => { let _ = argv }
+        .ShellSpawn { command } => { let _ = command }
+        .SetActiveMode { name } => { let _ = name }
+    }
+}
+
+/// Create a Wayland bar/overlay surface and remember its id for button routing.
+pub fn wl_create_bar(handle: u64, rect: Rect, bars: std.cell.Cell<WlBarList>) -> u32 needs { WlHost } {
+    let win = WlHost.create_bar(handle, rect.x, rect.y, rect.w, rect.h)
+    if win == 0u32 { return 0u32 }
+    std.cell.Cell.set(bars, WlBarList.push(std.cell.Cell.get(bars), win))
+    win
+}
 
 pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     // Install the C-callable host hooks (C calls back into Blood for them).
     let hooks: u64 = host_hooks_install()
     let bars: std.cell.Cell<WlBarList> = std.cell.Cell.new(WlBarList.empty())
     let pointer: std.cell.Cell<WmwlPoint> = std.cell.Cell.new(WmwlPoint { x: 0i32, y: 0i32 })
+    let colors: std.cell.Cell<BackendColors> = std.cell.Cell.new(BackendColors.default())
 
     fn fd() -> i32 {
         if hooks == 0u64 { return -1i32 }
@@ -53,49 +114,11 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     fn flush() { let _ = WlHost.flush(handle) }
 
     fn apply(one: Effect) {
-        match one {
-            .Configure { win, rect } => {
-                let _ = WlHost.configure(handle, win, rect.x, rect.y, rect.w, rect.h)
-            }
-            .SetBorder { win, width } => {
-                // The WM draws borders itself: store width + accent color and
-                // the host paints a rect behind the window during composition.
-                let _ = WlHost.set_border(handle, win, width, WL_BORDER_PIXEL)
-            }
-            .MapWin(win) => { let _ = WlHost.map(handle, win) }
-            .UnmapWin(win) => { let _ = WlHost.unmap(handle, win) }
-            .RaiseWin(win) => { let _ = WlHost.raise(handle, win) }
-            .FocusWin(win) => { let _ = WlHost.focus(handle, win) }
-            .UnfocusWin(win) => {
-                let _ = win
-                let _ = WlHost.focus(handle, 0u32)
-            }
-            .KillWin(win) => { let _ = WlHost.kill(handle, win) }
-            .CloseGraceful(win) => { let _ = WlHost.close_win(handle, win) }
-            .WarpPointer { x, y } => {
-                // Unsupported on Wayland (no pointer warp); the host reports 0.
-                let _ = WlHost.warp_pointer(handle, x, y)
-            }
-            .SetFullscreenAtom { win, on } => {
-                let _ = WlHost.set_fullscreen(handle, win, if on { 1i32 } else { 0i32 })
-            }
-            .SetMaximizedAtom { win, vert, horz } => {
-                let _ = WlHost.set_maximized(
-                    handle, win,
-                    if vert { 1i32 } else { 0i32 },
-                    if horz { 1i32 } else { 0i32 },
-                )
-            }
-            .SetUrgency { win, urgent } => {
-                // TODO: no urgency protocol for xdg-shell clients.
-                let _ = (win, urgent)
-            }
-            // Process effects are handled by runtime.apply_effects before
-            // they reach the backend; they never become host requests.
-            .Spawn { argv } => { let _ = argv }
-            .ShellSpawn { command } => { let _ = command }
-            .SetActiveMode { name } => { let _ = name }
-        }
+        apply_wl_effect(handle, one, std.cell.Cell.get(colors).border)
+    }
+
+    fn set_colors(theme: str) {
+        std.cell.Cell.set(colors, BackendColors.for_theme(theme))
     }
 
     fn screen_rect() -> Rect {
@@ -149,10 +172,11 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
 
     fn create_bar(mon_id: u64, rect: Rect) -> u32 {
         let _ = mon_id
-        let win = WlHost.create_bar(handle, rect.x, rect.y, rect.w, rect.h)
-        if win == 0u32 { return 0u32 }
-        std.cell.Cell.set(bars, WlBarList.push(std.cell.Cell.get(bars), win))
-        win
+        wl_create_bar(handle, rect, bars)
+    }
+
+    fn create_overlay(rect: Rect) -> u32 {
+        wl_create_bar(handle, rect, bars)
     }
 
     fn paint_bar(win: u32, list: PaintList) {

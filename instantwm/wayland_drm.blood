@@ -283,13 +283,9 @@ fn drm_augment(start: u64, candidates: Vec<Vec<u32>>, mut assigned: Vec<Option<u
 // Output layout and pointer hit regions
 // ---------------------------------------------------------------------------
 
-/// Saturating i32 add (the Rust layout uses saturating_add).
-pub fn drm_sat_add_i32(a: i32, b: i32) -> i32 {
-    let s = a.to_i64() + b.to_i64()
-    if s > 2147483647i64 { 2147483647 }
-    else if s < -2147483648i64 { -2147483648 }
-    else { s.to_i32() }
-}
+/// Saturating i32 add kept as a DRM-local compatibility alias for the shared
+/// `sat_add_i32` in core/geom.blood (TECH-DEBT D9).
+pub fn drm_sat_add_i32(a: i32, b: i32) -> i32 { sat_add_i32(a, b) }
 
 /// Bounds of the output rectangles, origin included (a layout above/left of
 /// the origin keeps its negative coordinates for absolute input mapping).
@@ -301,8 +297,8 @@ pub fn drm_output_layout_bounds(rects: Vec<Rect>, fallback: Size) -> Rect {
     let max_x: Option<i32> = .None
     let max_y: Option<i32> = .None
     for r in rects.view_of() {
-        let right = drm_sat_add_i32(r.x, r.w)
-        let bottom = drm_sat_add_i32(r.y, r.h)
+        let right = sat_add_i32(r.x, r.w)
+        let bottom = sat_add_i32(r.y, r.h)
         min_x = .Some(match min_x { .Some(v) => if v < r.x { v } else { r.x }, .None => r.x })
         min_y = .Some(match min_y { .Some(v) => if v < r.y { v } else { r.y }, .None => r.y })
         max_x = .Some(match max_x { .Some(v) => if v > right { v } else { right }, .None => right })
@@ -1219,46 +1215,11 @@ pub fn drm_apply_input_config(handle: u64, configs: Map<str, InputCfgPatch>) nee
     }
 }
 
-/// Apply one backend-neutral effect through the shared Wayland host ops
+/// Apply one backend-neutral effect through the shared Wayland effect handler
 /// (the compositor side is identical for nested and DRM; only output/input
 /// ownership differs).
-pub fn drm_apply_effect(handle: u64, one: Effect) needs { WlHost } {
-    match one {
-        .Configure { win, rect } => {
-            let _ = WlHost.configure(handle, win, rect.x, rect.y, rect.w, rect.h)
-        }
-        .SetBorder { win, width } => {
-            let _ = WlHost.set_border(handle, win, width, WL_BORDER_PIXEL)
-        }
-        .MapWin(win) => { let _ = WlHost.map(handle, win) }
-        .UnmapWin(win) => { let _ = WlHost.unmap(handle, win) }
-        .RaiseWin(win) => { let _ = WlHost.raise(handle, win) }
-        .FocusWin(win) => { let _ = WlHost.focus(handle, win) }
-        .UnfocusWin(win) => {
-            let _ = win
-            let _ = WlHost.focus(handle, 0u32)
-        }
-        .KillWin(win) => { let _ = WlHost.kill(handle, win) }
-        .CloseGraceful(win) => { let _ = WlHost.close_win(handle, win) }
-        .WarpPointer { x, y } => { let _ = WlHost.warp_pointer(handle, x, y) }
-        .SetFullscreenAtom { win, on } => {
-            let _ = WlHost.set_fullscreen(handle, win, if on { 1i32 } else { 0i32 })
-        }
-        .SetMaximizedAtom { win, vert, horz } => {
-            let _ = WlHost.set_maximized(
-                handle, win,
-                if vert { 1i32 } else { 0i32 },
-                if horz { 1i32 } else { 0i32 },
-            )
-        }
-        .SetUrgency { win, urgent } => {
-            // TODO: no urgency protocol for xdg-shell clients.
-            let _ = (win, urgent)
-        }
-        .Spawn { argv } => { let _ = argv }
-        .ShellSpawn { command } => { let _ = command }
-        .SetActiveMode { name } => { let _ = name }
-    }
+pub fn drm_apply_effect(handle: u64, one: Effect, border_pixel: u32) needs { WlHost } {
+    apply_wl_effect(handle, one, border_pixel)
 }
 
 // ---------------------------------------------------------------------------
@@ -1268,6 +1229,7 @@ pub fn drm_apply_effect(handle: u64, one: Effect) needs { WlHost } {
 pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
     let bars: std.cell.Cell<WlBarList> = std.cell.Cell.new(WlBarList.empty())
     let pointer: std.cell.Cell<WmwlPoint> = std.cell.Cell.new(WmwlPoint { x: 0i32, y: 0i32 })
+    let colors: std.cell.Cell<BackendColors> = std.cell.Cell.new(BackendColors.default())
     let session: std.cell.Cell<DrmSessionState> = std.cell.Cell.new(DrmSessionState.new())
 
     fn fd() -> i32 { WlHost.drm_fd(handle) }
@@ -1298,7 +1260,13 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
 
     fn flush() { let _ = WlHost.drm_flush(handle) }
 
-    fn apply(one: Effect) { drm_apply_effect(handle, one) }
+    fn apply(one: Effect) {
+        drm_apply_effect(handle, one, std.cell.Cell.get(colors).border)
+    }
+
+    fn set_colors(theme: str) {
+        std.cell.Cell.set(colors, BackendColors.for_theme(theme))
+    }
 
     fn screen_rect() -> Rect {
         let scr: WmwlScreen = WmwlScreen { width: 0i32, height: 0i32 }
@@ -1328,10 +1296,11 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
 
     fn create_bar(mon_id: u64, rect: Rect) -> u32 {
         let _ = mon_id
-        let win = WlHost.create_bar(handle, rect.x, rect.y, rect.w, rect.h)
-        if win == 0u32 { return 0u32 }
-        std.cell.Cell.set(bars, WlBarList.push(std.cell.Cell.get(bars), win))
-        win
+        wl_create_bar(handle, rect, bars)
+    }
+
+    fn create_overlay(rect: Rect) -> u32 {
+        wl_create_bar(handle, rect, bars)
     }
 
     fn paint_bar(win: u32, list: PaintList) {
