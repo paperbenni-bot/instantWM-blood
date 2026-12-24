@@ -35,6 +35,12 @@ static const char *const xwl_atom_names[XWL_A_COUNT] = {
     "_WL_SURFACE_ID", "_NET_WM_PID", "_NET_WM_DESKTOP",
     "CLIPBOARD", "TARGETS", "TIMESTAMP", "TEXT", "INCR",
     "_INSTANTWM_SELECTION", "WM_S0", "WL_SURFACE_SERIAL",
+    "_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_NUMBER_OF_DESKTOPS",
+    "_NET_CURRENT_DESKTOP", "_NET_DESKTOP_NAMES", "_NET_DESKTOP_VIEWPORT",
+    "_NET_DESKTOP_GEOMETRY", "_NET_WORKAREA", "_NET_CLIENT_LIST",
+    "_NET_CLIENT_INFO", "_NET_WM_STATE_MODAL", "_NET_SYSTEM_TRAY_S0",
+    "_NET_SYSTEM_TRAY_OPCODE", "_NET_SYSTEM_TRAY_ORIENTATION",
+    "_NET_WM_WINDOW_TYPE_DIALOG",
 };
 
 /* Forward declarations within this section (mutually recursive lifecycle). */
@@ -44,6 +50,7 @@ static int xwl_setup_conn(WmwlHost *h);
 static int xwl_listen_cb(int fd, uint32_t mask, void *data);
 int32_t xwl_map_win(WmwlHost *h, XwlWindow *w);
 int32_t xwl_focus_win(WmwlHost *h, XwlWindow *w);
+static void xwl_net_wm_state_update(WmwlHost *h, XwlWindow *w, xcb_atom_t atom, int on);
 
 /* --- Blood policy hooks (backend/xwayland.blood) -------------------------
  * The XWM reports raw decisions (an override-focus request, a _NET_WM_STATE
@@ -432,6 +439,8 @@ static void xwl_set_wm_state(WmwlHost *h, XwlWindow *w, uint32_t ev) {
     uint32_t data[2] = { state, 0 };
     xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, w->xid, x->atoms[XWL_A_WM_STATE],
                         x->atoms[XWL_A_WM_STATE], 32, 2, data);
+    xwl_net_wm_state_update(h, w, x->atoms[XWL_A_NET_WM_STATE_HIDDEN],
+                            state == XWL_WM_STATE_ICONIC ? 1 : 0);
     xcb_flush(x->conn);
 }
 
@@ -704,6 +713,28 @@ static void xwl_handle_client_message(WmwlHost *h, xcb_client_message_event_t *e
     Xwl *x = &h->xwl;
     XwlWindow *w = xwl_win_by_xid(h, e->window);
     NESTED_DEBUG("xwm clientmsg win=%u type=%u d0=%u d1=%u\n", (unsigned)e->window, (unsigned)e->type, (unsigned)e->data.data32[0], (unsigned)e->data.data32[1]);
+
+    /* Root _NET_CURRENT_DESKTOP: event.window is the root window and the
+     * requested desktop index is data.l[0]. */
+    if (e->type == x->atoms[XWL_A_NET_CURRENT_DESKTOP]) {
+        WmwlEvent ev = event_new(WM_EVENT_CLIENT_MESSAGE, 0);
+        ev.data[0] = 5; /* semantic enum: NetCurrentDesktop */
+        ev.data[1] = (int64_t)(uint32_t)e->data.data32[0];
+        push_event(h, ev);
+        return;
+    }
+    /* Some _NET_ACTIVE_WINDOW senders address the message to root with the
+     * target window in data.l[0]; others set event.window to the client. */
+    if (e->type == x->atoms[XWL_A_NET_ACTIVE_WINDOW] && w == NULL && e->window == x->root) {
+        XwlWindow *target = xwl_win_by_xid(h, (xcb_window_t)e->data.data32[0]);
+        if (target != NULL) {
+            WmwlEvent ev = event_new(WM_EVENT_CLIENT_MESSAGE, target->id);
+            ev.data[0] = 2; /* NetActiveWindow */
+            ev.data[1] = (int64_t)target->id;
+            push_event(h, ev);
+        }
+        return;
+    }
     if (w == NULL) return;
     WmwlEvent ev = event_new(WM_EVENT_CLIENT_MESSAGE, w->id);
     if (e->type == x->atoms[XWL_A_WM_CHANGE_STATE]) {
@@ -756,6 +787,12 @@ static void xwl_handle_client_message(WmwlHost *h, xcb_client_message_event_t *e
     if (e->type == x->atoms[XWL_A_NET_ACTIVE_WINDOW]) {
         ev.data[0] = 2; /* NetActiveWindow */
         ev.data[1] = (int64_t)w->id;
+        push_event(h, ev);
+        return;
+    }
+    if (e->type == x->atoms[XWL_A_NET_WM_DESKTOP]) {
+        ev.data[0] = 6; /* semantic enum: NetWmDesktop */
+        ev.data[1] = (int64_t)(uint32_t)e->data.data32[0];
         push_event(h, ev);
         return;
     }
@@ -1475,6 +1512,7 @@ static void xwl_stop(WmwlHost *h, int failed) {
     x->displayfd_buf[0] = 0;
     if (failed) x->failures++;
     x->focused_xid = 0;
+    x->wm_check_window = 0;
     xwl_sel_data_clear(h);
     /* Tell the WM every managed X11 window is gone, then forget them. */
     for (int i = 0; i < x->win_count; i++) {
@@ -1594,6 +1632,173 @@ static int xwl_listen_cb(int fd, uint32_t mask, void *data) {
     return 0;
 }
 
+/* --- EWMH root/client properties --- */
+
+/* Write the cached EWMH snapshot to the current XWM connection. Client ids in
+ * the snapshot are WM-visible ids; X11 properties carry the X window ids. */
+static void xwl_ewmh_write(WmwlHost *h) {
+    Xwl *x = &h->xwl;
+    if (x->conn == NULL || x->root == 0 || !x->ewmh_valid) return;
+
+    uint32_t count = x->ewmh_desktop_count;
+    xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, x->root,
+                        x->atoms[XWL_A_NET_NUMBER_OF_DESKTOPS], XCB_ATOM_CARDINAL,
+                        32, 1, &count);
+    uint32_t current = x->ewmh_current_desktop;
+    xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, x->root,
+                        x->atoms[XWL_A_NET_CURRENT_DESKTOP], XCB_ATOM_CARDINAL,
+                        32, 1, &current);
+    xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, x->root,
+                        x->atoms[XWL_A_NET_DESKTOP_NAMES],
+                        x->atoms[XWL_A_UTF8_STRING], 8,
+                        (uint32_t)x->ewmh_names_len, x->ewmh_names);
+
+    uint32_t viewport[XWL_EWMH_DESKTOPS_MAX * 2];
+    memset(viewport, 0, sizeof viewport);
+    uint32_t viewport_desktops = count > XWL_EWMH_DESKTOPS_MAX ? XWL_EWMH_DESKTOPS_MAX : count;
+    xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, x->root,
+                        x->atoms[XWL_A_NET_DESKTOP_VIEWPORT], XCB_ATOM_CARDINAL,
+                        32, viewport_desktops * 2u, viewport);
+    uint32_t geometry[2] = { x->ewmh_desktop_w, x->ewmh_desktop_h };
+    xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, x->root,
+                        x->atoms[XWL_A_NET_DESKTOP_GEOMETRY], XCB_ATOM_CARDINAL,
+                        32, 2, geometry);
+    xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, x->root,
+                        x->atoms[XWL_A_NET_WORKAREA], XCB_ATOM_CARDINAL,
+                        32, (uint32_t)x->ewmh_workarea_count, x->ewmh_workareas);
+
+    xcb_window_t client_list[XWL_EWMH_CLIENTS_MAX];
+    uint32_t client_n = 0;
+    for (size_t i = 0; i < x->ewmh_client_count; i++) {
+        XwlWindow *w = xwl_win_by_id(h, x->ewmh_clients[i].win);
+        if (w == NULL || !w->managed) continue;
+        if (client_n < XWL_EWMH_CLIENTS_MAX) client_list[client_n++] = w->xid;
+        uint32_t info[2] = { x->ewmh_clients[i].tags, x->ewmh_clients[i].monitor_num };
+        xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, w->xid,
+                            x->atoms[XWL_A_NET_CLIENT_INFO], XCB_ATOM_CARDINAL,
+                            32, 2, info);
+        uint32_t desk = x->ewmh_clients[i].desktop;
+        xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, w->xid,
+                            x->atoms[XWL_A_NET_WM_DESKTOP], XCB_ATOM_CARDINAL,
+                            32, 1, &desk);
+    }
+    xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, x->root,
+                        x->atoms[XWL_A_NET_CLIENT_LIST], XCB_ATOM_WINDOW,
+                        32, client_n, client_list);
+
+    XwlWindow *active = xwl_win_by_id(h, x->ewmh_active_window);
+    if (active != NULL && active->managed) {
+        xcb_window_t active_xid = active->xid;
+        xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, x->root,
+                            x->atoms[XWL_A_NET_ACTIVE_WINDOW], XCB_ATOM_WINDOW,
+                            32, 1, &active_xid);
+    } else {
+        xcb_delete_property(x->conn, x->root, x->atoms[XWL_A_NET_ACTIVE_WINDOW]);
+    }
+}
+
+/* One-time EWMH setup for a fresh XWM connection (Rust setup_root): publish
+ * _NET_SUPPORTING_WM_CHECK + _NET_WM_NAME and _NET_SUPPORTED, then clear
+ * stale client properties and apply the cached snapshot. */
+static void xwl_ewmh_setup_root(WmwlHost *h) {
+    Xwl *x = &h->xwl;
+    if (x->conn == NULL || x->root == 0) return;
+    x->wm_check_window = xcb_generate_id(x->conn);
+    xcb_create_window(x->conn, 0, x->wm_check_window, x->root, 0, 0, 1, 1, 0,
+                      XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT,
+                      0, NULL);
+    xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, x->wm_check_window,
+                        x->atoms[XWL_A_NET_SUPPORTING_WM_CHECK], XCB_ATOM_WINDOW,
+                        32, 1, &x->wm_check_window);
+    static const char wm_name[] = "instantwm";
+    xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, x->wm_check_window,
+                        x->atoms[XWL_A_NET_WM_NAME], x->atoms[XWL_A_UTF8_STRING],
+                        8, (uint32_t)(sizeof wm_name - 1u), wm_name);
+    xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, x->root,
+                        x->atoms[XWL_A_NET_SUPPORTING_WM_CHECK], XCB_ATOM_WINDOW,
+                        32, 1, &x->wm_check_window);
+    xcb_atom_t supported[] = {
+        x->atoms[XWL_A_NET_ACTIVE_WINDOW],
+        x->atoms[XWL_A_NET_SUPPORTED],
+        x->atoms[XWL_A_NET_SYSTEM_TRAY_S0],
+        x->atoms[XWL_A_NET_SYSTEM_TRAY_OPCODE],
+        x->atoms[XWL_A_NET_SYSTEM_TRAY_ORIENTATION],
+        x->atoms[XWL_A_NET_WM_NAME],
+        x->atoms[XWL_A_NET_WM_STATE],
+        x->atoms[XWL_A_NET_SUPPORTING_WM_CHECK],
+        x->atoms[XWL_A_NET_WM_STATE_FULLSCREEN],
+        x->atoms[XWL_A_NET_WM_STATE_MODAL],
+        x->atoms[XWL_A_NET_WM_STATE_MAXIMIZED_VERT],
+        x->atoms[XWL_A_NET_WM_STATE_MAXIMIZED_HORZ],
+        x->atoms[XWL_A_NET_WM_WINDOW_TYPE],
+        x->atoms[XWL_A_NET_WM_WINDOW_TYPE_DIALOG],
+        x->atoms[XWL_A_NET_CLIENT_LIST],
+        x->atoms[XWL_A_NET_CLIENT_INFO],
+        x->atoms[XWL_A_NET_NUMBER_OF_DESKTOPS],
+        x->atoms[XWL_A_NET_CURRENT_DESKTOP],
+        x->atoms[XWL_A_NET_DESKTOP_NAMES],
+        x->atoms[XWL_A_NET_DESKTOP_VIEWPORT],
+        x->atoms[XWL_A_NET_DESKTOP_GEOMETRY],
+        x->atoms[XWL_A_NET_WORKAREA],
+        x->atoms[XWL_A_NET_WM_DESKTOP],
+    };
+    xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, x->root,
+                        x->atoms[XWL_A_NET_SUPPORTED], XCB_ATOM_ATOM, 32,
+                        (uint32_t)(sizeof supported / sizeof supported[0]),
+                        supported);
+    xcb_delete_property(x->conn, x->root, x->atoms[XWL_A_NET_CLIENT_LIST]);
+    xcb_delete_property(x->conn, x->root, x->atoms[XWL_A_NET_CLIENT_INFO]);
+    xcb_delete_property(x->conn, x->root, x->atoms[XWL_A_NET_ACTIVE_WINDOW]);
+    xwl_ewmh_write(h);
+}
+
+int32_t wmwl_xwl_sync_ewmh(uint64_t handle, uint32_t desktop_count, uint32_t current_desktop,
+                           const uint8_t *names, size_t names_len,
+                           uint32_t desktop_w, uint32_t desktop_h,
+                           const uint32_t *workareas, size_t workareas_len,
+                           const WmwlEwmhClient *clients, size_t clients_len,
+                           uint32_t active_window) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || !h->xwl.available) return 0;
+    Xwl *x = &h->xwl;
+    x->ewmh_desktop_count = desktop_count;
+    x->ewmh_current_desktop = current_desktop;
+    x->ewmh_desktop_w = desktop_w;
+    x->ewmh_desktop_h = desktop_h;
+    x->ewmh_active_window = active_window;
+    if (names_len > XWL_EWMH_NAMES_MAX) names_len = XWL_EWMH_NAMES_MAX;
+    if (names != NULL && names_len > 0) memcpy(x->ewmh_names, names, names_len);
+    x->ewmh_names_len = names_len;
+    size_t wa_cap = XWL_EWMH_DESKTOPS_MAX * 4u;
+    if (workareas_len > wa_cap) workareas_len = wa_cap;
+    if (workareas != NULL && workareas_len > 0) {
+        memcpy(x->ewmh_workareas, workareas, workareas_len * sizeof(uint32_t));
+    }
+    x->ewmh_workarea_count = workareas_len;
+    if (clients_len > XWL_EWMH_CLIENTS_MAX) clients_len = XWL_EWMH_CLIENTS_MAX;
+    if (clients != NULL && clients_len > 0) {
+        memcpy(x->ewmh_clients, clients, clients_len * sizeof(WmwlEwmhClient));
+    }
+    x->ewmh_client_count = clients_len;
+    x->ewmh_valid = 1;
+    if (x->conn != NULL && x->root != 0) {
+        xwl_ewmh_write(h);
+        xcb_flush(x->conn);
+    }
+    return 1;
+}
+
+int32_t wmwl_xwl_set_modal_atom(uint64_t handle, uint32_t win, int32_t modal) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->xwl.conn == NULL) return 0;
+    XwlWindow *w = xwl_win_by_id(h, win);
+    if (w == NULL) return 0;
+    xcb_atom_t atom = h->xwl.atoms[XWL_A_NET_WM_STATE_MODAL];
+    if (atom == XCB_ATOM_NONE) return 0;
+    xwl_net_wm_state_update(h, w, atom, modal != 0);
+    return 1;
+}
+
 /* --- connection setup --- */
 
 static int xwl_setup_conn(WmwlHost *h) {
@@ -1610,13 +1815,7 @@ static int xwl_setup_conn(WmwlHost *h) {
         x->atoms[i] = r->atom;
         free(r);
     }
-    {
-        const char *name = "_NET_WM_STATE_MODAL";
-        xcb_intern_atom_cookie_t c = xcb_intern_atom(x->conn, 0, (uint16_t)strlen(name), name);
-        xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(x->conn, c, NULL);
-        g_xwl_modal_atom = r != NULL ? r->atom : XCB_ATOM_NONE;
-        free(r);
-    }
+    g_xwl_modal_atom = x->atoms[XWL_A_NET_WM_STATE_MODAL];
     uint32_t mask = XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY
                   | XCB_EVENT_MASK_PROPERTY_CHANGE | XCB_EVENT_MASK_FOCUS_CHANGE;
     xcb_change_window_attributes(x->conn, x->root, XCB_CW_EVENT_MASK, &mask);
@@ -1632,6 +1831,10 @@ static int xwl_setup_conn(WmwlHost *h) {
                       XCB_WINDOW_CLASS_INPUT_ONLY, XCB_COPY_FROM_PARENT,
                       XCB_CW_OVERRIDE_REDIRECT, &ov);
     x->sel_prop = x->atoms[XWL_A_INSTANTWM_SELECTION];
+    /* Publish the EWMH root identity and cached desktop/client snapshot
+     * before advertising the WM_S0 selection: Xwayland serves queued client
+     * connections as soon as that selection is owned. */
+    xwl_ewmh_setup_root(h);
     /* Xwayland registers the -listenfd sockets only once the WM owns the
      * WM_S0 manager selection (hw/xwayland/xwayland.c: wm_selection_callback).
      * Until then clients queue in the socket backlog and are never served. */
@@ -2228,6 +2431,52 @@ int32_t wmwl_test_xwayland_overlay(uint64_t handle) {
     NESTED_DEBUG("overlay focus=%d xfocus=%d key=%d cleared=%d\n", focused, xfocus, got_key, cleared);
     rc = (focused && xfocus && got_key && cleared) ? 1 : 0;
 out:
+    xcb_disconnect(cc);
+    return rc;
+}
+
+/* Send one X11 ClientMessage to root with SubstructureRedirect|Notify so the
+ * XWM receives it exactly like a real EWMH client, with an explicit event
+ * window. Returns 1 on delivery, 0 on mismatch, -1 when the XWM is not up. */
+int32_t wmwl_test_xwayland_send_root_message(uint64_t handle, uint32_t window,
+                                             const uint8_t *kind, size_t kind_len,
+                                             uint32_t d0, uint32_t d1, uint32_t d2,
+                                             uint32_t d3) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || !h->xwl.available || !h->xwl.ready || kind == NULL || kind_len == 0) {
+        return -1;
+    }
+    char disp[32];
+    snprintf(disp, sizeof disp, ":%d", h->xwl.display_number);
+    int screen = 0;
+    xcb_connection_t *cc = xcb_connect(disp, &screen);
+    if (cc == NULL || xcb_connection_has_error(cc)) {
+        if (cc != NULL) xcb_disconnect(cc);
+        return -1;
+    }
+    int32_t rc = 0;
+    xcb_screen_t *scr = xcb_setup_roots_iterator(xcb_get_setup(cc)).data;
+    xcb_intern_atom_reply_t *ar = xcb_intern_atom_reply(cc,
+        xcb_intern_atom(cc, 0, (uint16_t)kind_len, (const char *)kind), NULL);
+    if (scr != NULL && ar != NULL) {
+        xcb_client_message_event_t ev;
+        memset(&ev, 0, sizeof ev);
+        ev.response_type = XCB_CLIENT_MESSAGE;
+        ev.format = 32;
+        ev.window = (xcb_window_t)window;
+        ev.type = ar->atom;
+        ev.data.data32[0] = d0;
+        ev.data.data32[1] = d1;
+        ev.data.data32[2] = d2;
+        ev.data.data32[3] = d3;
+        uint32_t mask = XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY;
+        xcb_send_event(cc, 0, scr->root, mask, (const char *)&ev);
+        xcb_flush(cc);
+        xcb_get_input_focus_reply_t *fr =
+            xcb_get_input_focus_reply(cc, xcb_get_input_focus(cc), NULL);
+        if (fr != NULL) { rc = 1; free(fr); }
+    }
+    if (ar != NULL) free(ar);
     xcb_disconnect(cc);
     return rc;
 }

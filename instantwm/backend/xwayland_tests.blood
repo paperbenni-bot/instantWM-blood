@@ -756,3 +756,485 @@ test "nested XWayland floating top hover keeps xterm content and border" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// H7 (XWayland): root/client EWMH properties and root client messages
+// ---------------------------------------------------------------------------
+
+fn xwt_prop_word(win: u32, prop: u64) -> u32 needs { XcbHost } {
+    let words: [u32; 8] = [0u32; 8]
+    let n = XcbHost.get_property32(win.to_u64(), prop, mut words)
+    if n == 0u32 { 0u32 } else { words[0] }
+}
+
+fn xwt_prop_has(win: u32, prop: u64, want: u64) -> bool needs { XcbHost } {
+    let words: [u32; 64] = [0u32; 64]
+    let n = XcbHost.get_property32(win.to_u64(), prop, mut words)
+    let i: u64 = 0
+    while i < n.to_u64() && i < 64u64 {
+        if words[i].to_u64() == want { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn xwt_new_child(before: [u32; 64], before_n: u32) -> u32 needs { XcbHost } {
+    let kids: [u32; 64] = [0u32; 64]
+    let n = XcbHost.query_tree_of(0u64, mut kids)
+    let i: u64 = 0
+    while i < n.to_u64() && i < 64u64 {
+        let found = false
+        let j: u64 = 0
+        while j < before_n.to_u64() && j < 64u64 {
+            if before[j] == kids[i] { found = true }
+            j += 1u64
+        }
+        if !found { return kids[i] }
+        i += 1u64
+    }
+    0u32
+}
+
+test "xwayland EWMH snapshot serializes desktop names, workareas and clients" {
+    let s = fx_state_default_cfg(3u32, FX_RECT_800)
+    s.config.tags.count = 3u32
+    let mon = s.model.monitors[0].clone()
+    mon.bar_height = 30i32
+    s.model.monitors[0] = mon
+    let c = Client.new(10u32)
+    c.tags = tag_raw(tag_single(1))
+    assert s.model.add_client(1u64, move c)
+    let sticky = Client.new(11u32)
+    sticky.tags = tag_raw(tag_single(2))
+    sticky.is_sticky = true
+    assert s.model.add_client(1u64, move sticky)
+    let snap = ewmh_snapshot(s, FX_RECT_800)
+    let names = xwl_ewmh_names_bytes(snap.clone())
+    assert names.len() == 6u64
+    assert names[0] == 49u8 && names[1] == 0u8
+    assert names[2] == 50u8 && names[3] == 0u8
+    assert names[4] == 51u8 && names[5] == 0u8
+    let work = xwl_ewmh_workareas(snap.clone())
+    assert work.len() == 12u64
+    assert work[0] == 0u32 && work[1] == 30u32
+    assert work[2] == 800u32 && work[3] == 570u32
+    let clients = xwl_ewmh_clients(snap)
+    assert clients.len() == 2u64
+    let found_ten = false
+    let found_sticky = false
+    for cl in clients.view_of() {
+        if cl.win == 10u32 {
+            found_ten = true
+            assert cl.tags == tag_raw(tag_single(1))
+            assert cl.monitor_num == 0u32 && cl.desktop == 0u32
+        }
+        if cl.win == 11u32 {
+            found_sticky = true
+            assert cl.desktop == 4294967295u32
+        }
+    }
+    assert found_ten && found_sticky
+}
+
+test "nested XWayland publishes root EWMH properties and syncs client state" {
+    provide { WlHost, XcbHost, XwlHost, std.sys.Host, DbusHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let disp = WlHost.x11_display(h)
+        if disp < 0i32 { return }
+        provide { WaylandBackend(h) } {
+            let scr: WmwlScreen = WmwlScreen { width: 0i32, height: 0i32 }
+            let _ = WlHost.screen(h, mut scr)
+            let state = xwt_state_for(scr.width, scr.height)
+            let rt = Runtime.new(move state, StatusSource.new(), IpcServer.empty())
+            sync_backend_protocols(rt.state.clone())
+
+            let _ = WlHost.x11_start(h)
+            let ready = false
+            let wait_ready: u64 = 0u64
+            while wait_ready < 800u64 && !ready {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                xwt_pump_events(mut rt, h, 1u64)
+                if WlHost.x11_ready(h) == 1i32 { ready = true }
+                wait_ready += 1u64
+            }
+            if !ready { Runtime.close(move rt); return }
+
+            let dpy = display_env(disp.to_u32())
+            let dpy_bytes = std.bytes.of_str(dpy.clone())
+            let xh = XcbHost.open(dpy_bytes.view_of())
+            if xh == 0u64 { Runtime.close(move rt); return }
+            defer { XcbHost.close(xh) }
+            let sm: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+            if XcbHost.screen(xh, mut sm) != 1 { Runtime.close(move rt); return }
+            xwt_pump_events(mut rt, h, 2u64)
+
+            let supported = XcbHost.intern_atom(xh, b"_NET_SUPPORTED")
+            let wm_check = XcbHost.intern_atom(xh, b"_NET_SUPPORTING_WM_CHECK")
+            let net_wm_name = XcbHost.intern_atom(xh, b"_NET_WM_NAME")
+            let num_desktops = XcbHost.intern_atom(xh, b"_NET_NUMBER_OF_DESKTOPS")
+            let cur_desktop = XcbHost.intern_atom(xh, b"_NET_CURRENT_DESKTOP")
+            let desktop_names = XcbHost.intern_atom(xh, b"_NET_DESKTOP_NAMES")
+            let viewport = XcbHost.intern_atom(xh, b"_NET_DESKTOP_VIEWPORT")
+            let geometry = XcbHost.intern_atom(xh, b"_NET_DESKTOP_GEOMETRY")
+            let workarea = XcbHost.intern_atom(xh, b"_NET_WORKAREA")
+            let client_list = XcbHost.intern_atom(xh, b"_NET_CLIENT_LIST")
+            let client_info = XcbHost.intern_atom(xh, b"_NET_CLIENT_INFO")
+            let wm_desktop = XcbHost.intern_atom(xh, b"_NET_WM_DESKTOP")
+            let active = XcbHost.intern_atom(xh, b"_NET_ACTIVE_WINDOW")
+            let wm_state = XcbHost.intern_atom(xh, b"WM_STATE")
+            let net_wm_state = XcbHost.intern_atom(xh, b"_NET_WM_STATE")
+            let fs = XcbHost.intern_atom(xh, b"_NET_WM_STATE_FULLSCREEN")
+            let modal = XcbHost.intern_atom(xh, b"_NET_WM_STATE_MODAL")
+            let max_v = XcbHost.intern_atom(xh, b"_NET_WM_STATE_MAXIMIZED_VERT")
+            let max_h = XcbHost.intern_atom(xh, b"_NET_WM_STATE_MAXIMIZED_HORZ")
+            assert supported != 0u64 && wm_check != 0u64 && fs != 0u64
+
+            // Root identity + atom advertisement.
+            let check_win = xwt_prop_word(sm.root, wm_check)
+            assert check_win != 0u32
+            assert xwt_prop_word(check_win, wm_check) == check_win
+            let name_buf: [u8; 64] = [0u8; 64]
+            let name_len = XcbHost.get_property8(check_win.to_u64(), net_wm_name, mut name_buf)
+            assert name_len == 9u32
+            assert std.text.from_utf8_lossy(name_buf[0..9u64]) == "instantwm"
+            assert xwt_prop_has(sm.root, supported, supported)
+            assert xwt_prop_has(sm.root, supported, active)
+            assert xwt_prop_has(sm.root, supported, client_list)
+            assert xwt_prop_has(sm.root, supported, client_info)
+            assert xwt_prop_has(sm.root, supported, num_desktops)
+            assert xwt_prop_has(sm.root, supported, cur_desktop)
+            assert xwt_prop_has(sm.root, supported, desktop_names)
+            assert xwt_prop_has(sm.root, supported, viewport)
+            assert xwt_prop_has(sm.root, supported, geometry)
+            assert xwt_prop_has(sm.root, supported, workarea)
+            assert xwt_prop_has(sm.root, supported, wm_desktop)
+            assert xwt_prop_has(sm.root, supported, net_wm_state)
+            assert xwt_prop_has(sm.root, supported, fs)
+            assert xwt_prop_has(sm.root, supported, modal)
+            assert xwt_prop_has(sm.root, supported, max_v)
+            assert xwt_prop_has(sm.root, supported, max_h)
+            assert xwt_prop_has(sm.root, supported, wm_check)
+
+            // Desktop properties from the synced snapshot.
+            assert xwt_prop_word(sm.root, num_desktops) == 3u32
+            assert xwt_prop_word(sm.root, cur_desktop) == 0u32
+            let names_buf: [u8; 64] = [0u8; 64]
+            let nb = XcbHost.get_property8(sm.root.to_u64(), desktop_names, mut names_buf)
+            assert nb == 6u32
+            assert names_buf[0] == 49u8 && names_buf[1] == 0u8
+            assert names_buf[2] == 50u8 && names_buf[3] == 0u8
+            assert names_buf[4] == 51u8 && names_buf[5] == 0u8
+            let geom_words: [u32; 4] = [0u32; 4]
+            assert XcbHost.get_property32(sm.root.to_u64(), geometry, mut geom_words) == 2u32
+            assert geom_words[0] == scr.width.to_u32() && geom_words[1] == scr.height.to_u32()
+            let vp_words: [u32; 16] = [0u32; 16]
+            assert XcbHost.get_property32(sm.root.to_u64(), viewport, mut vp_words) == 6u32
+            let wa_words: [u32; 32] = [0u32; 32]
+            assert XcbHost.get_property32(sm.root.to_u64(), workarea, mut wa_words) == 12u32
+            let work = Monitor.work_rect(rt.state.model.monitors[0].clone())
+            assert work.x == 0i32 && work.y == 33i32
+            let wi: u64 = 0u64
+            while wi < 3u64 {
+                let off = wi * 4u64
+                assert wa_words[off] == work.x.to_u32()
+                assert wa_words[off + 1u64] == work.y.to_u32()
+                assert wa_words[off + 2u64] == work.w.to_u32()
+                assert wa_words[off + 3u64] == work.h.to_u32()
+                wi += 1u64
+            }
+            let cl_empty: [u32; 8] = [0u32; 8]
+            assert XcbHost.get_property32(sm.root.to_u64(), client_list, mut cl_empty) == 0u32
+
+            // Spawn an X11 client and let the runtime adopt it.
+            let before: [u32; 64] = [0u32; 64]
+            let bn = XcbHost.query_tree_of(sm.root.to_u64(), mut before)
+            let cmd = std.sys.command("sh")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd,
+                "DISPLAY=${display_env(disp.to_u32())} exec xmessage -geometry 80x40+11+13 blood-xwayland")
+            let opts = std.sys.SpawnOptions.piped()
+            let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+                std.sys.IoError { .. } => { Runtime.close(move rt); return },
+            }
+            let pid = match std.sys.IoChild.detach(move child) {
+                .Ok(p) => p,
+                .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                    std.sys.IoChild.abort(move leaked)
+                    0u32
+                },
+            }
+            if pid == 0u32 { Runtime.close(move rt); return }
+            defer { xwt_kill_child(pid.to_u64()) }
+
+            let rounds: u64 = 0u64
+            while rounds < 800u64 && Model.client_count(rt.state.model) == 0u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                xwt_pump_events(mut rt, h, 1u64)
+                rounds += 1u64
+            }
+            if Model.client_count(rt.state.model) == 0u64 { Runtime.close(move rt); return }
+            xwt_pump_events(mut rt, h, 4u64)
+            let wm_win = xwt_first_win(rt.state.model)
+            assert wm_win != 0u32
+            let (_, ffx) = focus_commit(mut rt.state.model, 1u64, Option<u32>.Some(wm_win))
+            apply_effects(ffx)
+            sync_backend_protocols(rt.state.clone())
+
+            let new_xid = xwt_new_child(before, bn)
+            assert new_xid != 0u32
+            let cl_words: [u32; 8] = [0u32; 8]
+            let cl_n = 0u32
+            let wait_cl: u64 = 0u64
+            while wait_cl < 300u64 && cl_n == 0u32 {
+                xwt_pump_events(mut rt, h, 1u64)
+                sync_backend_protocols(rt.state.clone())
+                cl_n = XcbHost.get_property32(sm.root.to_u64(), client_list, mut cl_words)
+                if cl_n == 0u32 { std.sys.Clock.sleep(std.time.millis(5i64)) }
+                wait_cl += 1u64
+            }
+            assert cl_n == 1u32
+            assert cl_words[0] == new_xid
+            assert xwt_prop_word(sm.root, active) == new_xid
+            assert xwt_prop_word(new_xid, wm_desktop) == 0u32
+            assert xwt_prop_word(new_xid, wm_state) == 1u32
+            let ci_words: [u32; 4] = [0u32; 4]
+            assert XcbHost.get_property32(new_xid.to_u64(), client_info, mut ci_words) == 2u32
+            assert ci_words[0] == tag_raw(tag_single(1)) && ci_words[1] == 0u32
+            // The client owns its window and starts without fullscreen state.
+            assert !xwt_prop_has(new_xid, net_wm_state, fs)
+
+            // Tag switch through the model updates _NET_CURRENT_DESKTOP.
+            let vf = view_tags_state(mut rt.state, 1u64, tag_single(2), 3u32)
+            apply_effects(vf)
+            sync_backend_protocols(rt.state.clone())
+            assert xwt_prop_word(sm.root, cur_desktop) == 1u32
+            assert xwt_prop_word(new_xid, wm_desktop) == 0u32
+
+            // Root _NET_CURRENT_DESKTOP ClientMessage switches back to desktop 0.
+            let sent = XwlHost.test_send_root_message(
+                h, sm.root, b"_NET_CURRENT_DESKTOP", 0u32, 0u32, 0u32, 0u32)
+            assert sent == 1i32
+            let cur_now = xwt_prop_word(sm.root, cur_desktop)
+            let wait_cur: u64 = 0u64
+            let cur_ok = false
+            while wait_cur < 300u64 && !cur_ok {
+                xwt_pump_events(mut rt, h, 1u64)
+                sync_backend_protocols(rt.state.clone())
+                if xwt_prop_word(sm.root, cur_desktop) == 0u32 { cur_ok = true }
+                else { std.sys.Clock.sleep(std.time.millis(5i64)) }
+                wait_cur += 1u64
+            }
+            let _ = cur_now
+            assert cur_ok
+
+            // Root _NET_WM_DESKTOP ClientMessage moves the client to desktop 2.
+            let sent_move = XwlHost.test_send_root_message(
+                h, new_xid, b"_NET_WM_DESKTOP", 2u32, 0u32, 0u32, 0u32)
+            assert sent_move == 1i32
+            let move_ok = false
+            let wait_move: u64 = 0u64
+            while wait_move < 300u64 && !move_ok {
+                xwt_pump_events(mut rt, h, 1u64)
+                sync_backend_protocols(rt.state.clone())
+                if xwt_prop_word(new_xid, wm_desktop) == 2u32 { move_ok = true }
+                else { std.sys.Clock.sleep(std.time.millis(5i64)) }
+                wait_move += 1u64
+            }
+            assert move_ok
+            let ci2: [u32; 4] = [0u32; 4]
+            assert XcbHost.get_property32(new_xid.to_u64(), client_info, mut ci2) == 2u32
+            assert ci2[0] == tag_raw(tag_single(3))
+
+            // Show the moved desktop before testing fullscreen geometry.
+            let sent_cur2 = XwlHost.test_send_root_message(
+                h, sm.root, b"_NET_CURRENT_DESKTOP", 2u32, 0u32, 0u32, 0u32)
+            assert sent_cur2 == 1i32
+            let cur2_ok = false
+            let wait_cur2: u64 = 0u64
+            while wait_cur2 < 300u64 && !cur2_ok {
+                xwt_pump_events(mut rt, h, 1u64)
+                sync_backend_protocols(rt.state.clone())
+                if xwt_prop_word(sm.root, cur_desktop) == 2u32 { cur2_ok = true }
+                else { std.sys.Clock.sleep(std.time.millis(5i64)) }
+                wait_cur2 += 1u64
+            }
+            assert cur2_ok
+
+            // Root _NET_WM_STATE fullscreen add enters true fullscreen and
+            // mirrors the atom on the client; remove restores tiled geometry.
+            let sent_fs = XwlHost.test_send_root_message(
+                h, new_xid, b"_NET_WM_STATE", 1u32, fs.to_u32(), 0u32, 1u32)
+            assert sent_fs == 1i32
+            let fs_ok = false
+            let wait_fs: u64 = 0u64
+            while wait_fs < 400u64 && !fs_ok {
+                xwt_pump_events(mut rt, h, 1u64)
+                match managed_client_of(rt.state.model, wm_win) {
+                    .Some(c) => {
+                        if ClientMode.is_true_fullscreen(c.mode) {
+                            fs_ok = true
+                        }
+                    }
+                    .None => {}
+                }
+                if !fs_ok { std.sys.Clock.sleep(std.time.millis(5i64)) }
+                wait_fs += 1u64
+            }
+            assert fs_ok
+            xwt_pump_events(mut rt, h, 3u64)
+            assert xwt_prop_has(new_xid, net_wm_state, fs)
+            let gfs: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            let _ = XcbHost.get_geometry(new_xid.to_u64(), mut gfs)
+            assert gfs.x == 0i32 && gfs.y == 0i32
+            assert gfs.w == scr.width && gfs.h == scr.height
+
+            let sent_unfs = XwlHost.test_send_root_message(
+                h, new_xid, b"_NET_WM_STATE", 0u32, fs.to_u32(), 0u32, 1u32)
+            assert sent_unfs == 1i32
+            let unfs_ok = false
+            let wait_unfs: u64 = 0u64
+            while wait_unfs < 400u64 && !unfs_ok {
+                xwt_pump_events(mut rt, h, 1u64)
+                match managed_client_of(rt.state.model, wm_win) {
+                    .Some(c) => {
+                        if !ClientMode.is_fullscreen(c.mode) { unfs_ok = true }
+                    }
+                    .None => {}
+                }
+                if !unfs_ok { std.sys.Clock.sleep(std.time.millis(5i64)) }
+                wait_unfs += 1u64
+            }
+            assert unfs_ok
+            xwt_pump_events(mut rt, h, 2u64)
+            assert !xwt_prop_has(new_xid, net_wm_state, fs)
+
+            // Modal _NET_WM_STATE add/remove mirrors on the client property.
+            let sent_modal = XwlHost.test_send_root_message(
+                h, new_xid, b"_NET_WM_STATE", 1u32, modal.to_u32(), 0u32, 1u32)
+            assert sent_modal == 1i32
+            let modal_ok = false
+            let wait_modal: u64 = 0u64
+            while wait_modal < 200u64 && !modal_ok {
+                xwt_pump_events(mut rt, h, 1u64)
+                if xwt_prop_has(new_xid, net_wm_state, modal) { modal_ok = true }
+                else { std.sys.Clock.sleep(std.time.millis(5i64)) }
+                wait_modal += 1u64
+            }
+            assert modal_ok
+            let _ = XwlHost.test_send_root_message(
+                h, new_xid, b"_NET_WM_STATE", 0u32, modal.to_u32(), 0u32, 1u32)
+            let modal_done = false
+            let wait_modal2: u64 = 0u64
+            while wait_modal2 < 200u64 && !modal_done {
+                xwt_pump_events(mut rt, h, 1u64)
+                if !xwt_prop_has(new_xid, net_wm_state, modal) { modal_done = true }
+                else { std.sys.Clock.sleep(std.time.millis(5i64)) }
+                wait_modal2 += 1u64
+            }
+            assert modal_done
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "nested XWayland xterm -fullscreen enters fullscreen via EWMH" {
+    provide { WlHost, XcbHost, XwlHost, std.sys.Host, DbusHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let disp = WlHost.x11_display(h)
+        if disp < 0i32 { return }
+        provide { WaylandBackend(h) } {
+            let scr: WmwlScreen = WmwlScreen { width: 0i32, height: 0i32 }
+            let _ = WlHost.screen(h, mut scr)
+            let state = xwt_state_for(scr.width, scr.height)
+            let rt = Runtime.new(move state, StatusSource.new(), IpcServer.empty())
+            sync_backend_protocols(rt.state.clone())
+
+            let _ = WlHost.x11_start(h)
+            let ready = false
+            let wait_ready: u64 = 0u64
+            while wait_ready < 800u64 && !ready {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                xwt_pump_events(mut rt, h, 1u64)
+                if WlHost.x11_ready(h) == 1i32 { ready = true }
+                wait_ready += 1u64
+            }
+            if !ready { Runtime.close(move rt); return }
+
+            let dpy = display_env(disp.to_u32())
+            let dpy_bytes = std.bytes.of_str(dpy.clone())
+            let xh = XcbHost.open(dpy_bytes.view_of())
+            if xh == 0u64 { Runtime.close(move rt); return }
+            defer { XcbHost.close(xh) }
+            let sm: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+            if XcbHost.screen(xh, mut sm) != 1 { Runtime.close(move rt); return }
+            let before: [u32; 64] = [0u32; 64]
+            let bn = XcbHost.query_tree_of(sm.root.to_u64(), mut before)
+
+            let cmd = std.sys.command("sh")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd,
+                "DISPLAY=${display_env(disp.to_u32())} exec xterm -fullscreen -geometry 40x10+20+20")
+            let opts = std.sys.SpawnOptions.piped()
+            let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+                std.sys.IoError { .. } => { Runtime.close(move rt); return },
+            }
+            let pid = match std.sys.IoChild.detach(move child) {
+                .Ok(p) => p,
+                .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                    std.sys.IoChild.abort(move leaked)
+                    0u32
+                },
+            }
+            if pid == 0u32 { Runtime.close(move rt); return }
+            defer { xwt_kill_child(pid.to_u64()) }
+
+            let rounds: u64 = 0u64
+            while rounds < 1000u64 && Model.client_count(rt.state.model) == 0u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                xwt_pump_events(mut rt, h, 1u64)
+                rounds += 1u64
+            }
+            if Model.client_count(rt.state.model) == 0u64 { Runtime.close(move rt); return }
+            let win = xwt_first_win(rt.state.model)
+            assert win != 0u32
+
+            let fs_ok = false
+            let tries: u64 = 0u64
+            while tries < 1000u64 && !fs_ok {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                xwt_pump_events(mut rt, h, 1u64)
+                match managed_client_of(rt.state.model, win) {
+                    .Some(c) => {
+                        if ClientMode.is_true_fullscreen(c.mode) { fs_ok = true }
+                    }
+                    .None => {}
+                }
+                tries += 1u64
+            }
+            assert fs_ok
+            xwt_pump_events(mut rt, h, 4u64)
+            let xid = xwt_new_child(before, bn)
+            assert xid != 0u32
+            let net_wm_state = XcbHost.intern_atom(xh, b"_NET_WM_STATE")
+            let fs = XcbHost.intern_atom(xh, b"_NET_WM_STATE_FULLSCREEN")
+            let gfs: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            let _ = XcbHost.get_geometry(xid.to_u64(), mut gfs)
+            assert gfs.x == 0i32 && gfs.y == 0i32
+            assert gfs.w == scr.width && gfs.h == scr.height
+            let wait_prop: u64 = 0u64
+            let fs_prop = false
+            while wait_prop < 100u64 && !fs_prop {
+                xwt_pump_events(mut rt, h, 1u64)
+                if xwt_prop_has(xid, net_wm_state, fs) { fs_prop = true }
+                else { std.sys.Clock.sleep(std.time.millis(5i64)) }
+                wait_prop += 1u64
+            }
+            assert fs_prop
+            Runtime.close(move rt)
+        }
+    }
+}

@@ -776,6 +776,13 @@ enum {
     XWL_A_WL_SURFACE_ID, XWL_A_NET_WM_PID, XWL_A_NET_WM_DESKTOP,
     XWL_A_CLIPBOARD, XWL_A_TARGETS, XWL_A_TIMESTAMP, XWL_A_TEXT, XWL_A_INCR,
     XWL_A_INSTANTWM_SELECTION, XWL_A_WM_S0, XWL_A_WL_SURFACE_SERIAL,
+    XWL_A_NET_SUPPORTED, XWL_A_NET_SUPPORTING_WM_CHECK,
+    XWL_A_NET_NUMBER_OF_DESKTOPS, XWL_A_NET_CURRENT_DESKTOP,
+    XWL_A_NET_DESKTOP_NAMES, XWL_A_NET_DESKTOP_VIEWPORT,
+    XWL_A_NET_DESKTOP_GEOMETRY, XWL_A_NET_WORKAREA, XWL_A_NET_CLIENT_LIST,
+    XWL_A_NET_CLIENT_INFO, XWL_A_NET_WM_STATE_MODAL,
+    XWL_A_NET_SYSTEM_TRAY_S0, XWL_A_NET_SYSTEM_TRAY_OPCODE,
+    XWL_A_NET_SYSTEM_TRAY_ORIENTATION, XWL_A_NET_WM_WINDOW_TYPE_DIALOG,
     XWL_A_COUNT
 };
 
@@ -783,6 +790,18 @@ enum {
 #define XWL_WM_STATE_WITHDRAWN 0u
 #define XWL_WM_STATE_NORMAL 1u
 #define XWL_WM_STATE_ICONIC 3u
+
+#define XWL_EWMH_DESKTOPS_MAX 256
+#define XWL_EWMH_NAMES_MAX 8192
+#define XWL_EWMH_CLIENTS_MAX 512
+
+/* One client record of the EWMH snapshot (matches backend/xwayland.blood). */
+typedef struct WmwlEwmhClient {
+    uint32_t win;
+    uint32_t tags;
+    uint32_t monitor_num;
+    uint32_t desktop;
+} WmwlEwmhClient;
 
 /* One X11 window tracked by the XWM. */
 typedef struct XwlWindow {
@@ -833,6 +852,21 @@ typedef struct Xwl {
     xcb_connection_t *conn;
     xcb_window_t root;
     xcb_atom_t atoms[XWL_A_COUNT];
+    xcb_window_t wm_check_window; /* EWMH _NET_SUPPORTING_WM_CHECK window */
+    /* Last EWMH snapshot pushed from the WM model (applied whenever the XWM
+     * connection comes up or restarts). */
+    int ewmh_valid;
+    uint32_t ewmh_desktop_count;
+    uint32_t ewmh_current_desktop;
+    uint32_t ewmh_desktop_w;
+    uint32_t ewmh_desktop_h;
+    uint32_t ewmh_active_window; /* WM-visible window id */
+    size_t ewmh_names_len;
+    uint8_t ewmh_names[XWL_EWMH_NAMES_MAX];
+    size_t ewmh_workarea_count;
+    uint32_t ewmh_workareas[XWL_EWMH_DESKTOPS_MAX * 4];
+    size_t ewmh_client_count;
+    WmwlEwmhClient ewmh_clients[XWL_EWMH_CLIENTS_MAX];
     xcb_window_t sel_window;  /* proxy clipboard owner/requestor */
     xcb_atom_t sel_prop;
     /* Clipboard bridge: the X11 owner changed (check it), or the Wayland
@@ -1731,12 +1765,23 @@ int32_t xwl_set_border_win(WmwlHost *h, XwlWindow *w, int32_t width, uint32_t ar
 int32_t xwl_read_props_win(WmwlHost *h, XwlWindow *w, WmwlProps *out);
 int32_t wmwl_x11_display(uint64_t handle);
 int32_t wmwl_x11_ready(uint64_t handle);
+int32_t wmwl_xwl_sync_ewmh(uint64_t handle, uint32_t desktop_count, uint32_t current_desktop,
+                           const uint8_t *names, size_t names_len,
+                           uint32_t desktop_w, uint32_t desktop_h,
+                           const uint32_t *workareas, size_t workareas_len,
+                           const WmwlEwmhClient *clients, size_t clients_len,
+                           uint32_t active_window);
+int32_t wmwl_xwl_set_modal_atom(uint64_t handle, uint32_t win, int32_t modal);
 int32_t wmwl_x11_start(uint64_t handle);
 int32_t wmwl_x11_stop(uint64_t handle);
 int32_t wmwl_test_xwayland_clipboard(uint64_t handle);
 int32_t wmwl_test_xwayland_input(uint64_t handle);
 int32_t wmwl_test_xwayland_overlay(uint64_t handle);
 int32_t wmwl_test_xwayland_restart(uint64_t handle);
+int32_t wmwl_test_xwayland_send_root_message(uint64_t handle, uint32_t window,
+                                             const uint8_t *kind, size_t kind_len,
+                                             uint32_t d0, uint32_t d1, uint32_t d2,
+                                             uint32_t d3);
 int32_t wmwl_test_xwayland_displayfd_chunks(const uint8_t *first, size_t n1,
                                             const uint8_t *second, size_t n2);
 

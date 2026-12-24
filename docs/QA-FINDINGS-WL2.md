@@ -178,19 +178,43 @@ or parity question).
    `rig/wl8/shots/wl8_layoutmenu_open.png` vs IPC error log. Belongs to
    `ipc/ipc_server.blood` / `runtime/runtime.blood` (reserved).
 
-8. **OPEN (medium, XWayland — `wayland_xwayland.c`) — XWayland root window
-   publishes no EWMH properties, so xterm -fullscreen/-maximized never sends
-   `_NET_WM_STATE` and stays tiled.**
-   `xprop -root _NET_SUPPORTING_WM_CHECK _NET_SUPPORTED _NET_CLIENT_LIST
-   _NET_ACTIVE_WINDOW` on the inner display returns only `_NET_ACTIVE_WINDOW`
-   (set by the client or XWM? `_NET_SUPPORTING_WM_CHECK`/`_NET_SUPPORTED`/
-   `_NET_CLIENT_LIST` are "not found"/"no such atom"). `xterm -fullscreen`
-   mapped as normal tiled 394x861; a direct `_NET_WM_STATE` ClientMessage
-   (`x11msg.c`) did enter real-fullscreen (X window 1600x900+0+0, bar covered,
-   `real-fullscreen` in IPC). Evidence: `rig/wl8/shots/wl8_xterm_fullscreen.png`
-   (tiled) vs `wl8_xterm_fullscreen_msg.png` (fullscreen via message),
-   `wl8_xterm_unfullscreen_msg.png` (restores tiled). Fix belongs to
-   `wayland_xwayland.c` / Wayland EWMH snapshot sync (not touched).
+8. **FIXED (medium, XWayland — `wayland_xwayland.c` / `backend/xwayland.blood`,
+   branch `wt/xwlroot`) — XWayland root window published no EWMH properties,
+   so xterm -fullscreen/-maximized never sent `_NET_WM_STATE` and stayed
+   tiled.**
+   Before: `xprop -root _NET_SUPPORTING_WM_CHECK _NET_SUPPORTED
+   _NET_CLIENT_LIST _NET_ACTIVE_WINDOW` on the inner display returned only
+   `_NET_ACTIVE_WINDOW` (set by the client or XWM? `_NET_SUPPORTING_WM_CHECK`/
+   `_NET_SUPPORTED`/`_NET_CLIENT_LIST` are "not found"/"no such atom").
+   `xterm -fullscreen` mapped as normal tiled 394x861; a direct `_NET_WM_STATE`
+   ClientMessage (`x11msg.c`) did enter real-fullscreen (X window
+   1600x900+0+0, bar covered, `real-fullscreen` in IPC). Evidence:
+   `rig/wl8/shots/wl8_xterm_fullscreen.png` (tiled) vs
+   `wl8_xterm_fullscreen_msg.png` (fullscreen via message),
+   `wl8_xterm_unfullscreen_msg.png` (restores tiled). Failing-before
+   regression run on this branch: the new native test
+   `nested XWayland publishes root EWMH properties and syncs client state`
+   failed at `_NET_SUPPORTING_WM_CHECK != 0` (`0 == 0`, before the fix).
+   Fix: the XWM connection now interns and publishes the EWMH root surface:
+   a `_NET_SUPPORTING_WM_CHECK` window with `_NET_WM_NAME` UTF-8 `"instantwm"`
+   (and the matching root pointer), the full Rust `_NET_SUPPORTED` list,
+   `_NET_NUMBER_OF_DESKTOPS`, `_NET_CURRENT_DESKTOP`, `_NET_DESKTOP_NAMES`
+   (UTF-8 NUL-separated), `_NET_DESKTOP_VIEWPORT`, `_NET_DESKTOP_GEOMETRY`,
+   `_NET_WORKAREA`, `_NET_CLIENT_LIST` and `_NET_ACTIVE_WINDOW`.
+   `WaylandBackend.sync_ewmh` forwards the existing `ewmh_snapshot` through
+   `wmwl_xwl_sync_ewmh` (deduped by snapshot hash), the XWM caches it so the
+   root is populated before `WM_S0` starts serving queued clients and after
+   Xwayland restarts, and the snapshot mirrors per-client `_NET_WM_DESKTOP`,
+   `_NET_CLIENT_INFO`, `_NET_WM_STATE` (fullscreen/maximized/modal/hidden) and
+   `WM_STATE`. Root ClientMessages `_NET_CURRENT_DESKTOP`, `_NET_WM_DESKTOP`,
+   `_NET_ACTIVE_WINDOW` (including root-addressed targets) and
+   `_NET_WM_STATE` are decoded to the existing runtime client-message path;
+   `WM_CLOSE`/`_NET_CLOSE_WINDOW`, selection/clipboard and override-redirect
+   menu focus are unchanged. Native tests in `backend/xwayland_tests.blood`
+   verify root properties before and after adoption, tag/desktop changes,
+   root `_NET_CURRENT_DESKTOP`/`_NET_WM_DESKTOP`/`_NET_WM_STATE` messages,
+   modal/fullscreen atom mirroring, X geometry on fullscreen, and a real
+   `xterm -fullscreen` entering true fullscreen through EWMH.
 
 9. **OPEN (low, perf — reserved runtime/runtime.blood) — `layout_all` now
    raises every visible client on each dirty-layout pass.**

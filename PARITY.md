@@ -174,6 +174,38 @@ below retain the original snapshot. Implemented:
 **Keyboard layout wave update (branch `wt/keymap`, 2026-12-24, based on `69b4522`):**
 H13 is implemented. `core/keyboard_layout.blood` resolves active layout/variant/options/model/swap-escape into `KeyboardLayoutPlan`/`XkbKeymapPlan` (`layout_plan`, `layout_plan_at`, `layout_plan_argv`, `layout_keymap_plan`). Actions, IPC keyboard/reload and config runtime keyboard changes emit a focused `.SetKeyboardLayout` effect routed by `runtime.apply_effects` to `Backend.set_keyboard_layout`. X11 spawns `setxkbmap` with the plan argv; nested Wayland and DRM call `wmwl_set_keyboard_layout` (`wayland_input.c`), rebuild the host xkb keymap with `xkb_keymap_new_from_names`, re-send `wl_keyboard.keymap` to existing keyboard clients and the input-method grab, update WM keysym translation/bindings and refuse later parent keymap clobbering once configured. `run_session` applies the configured layout at startup for x11/nested/drm. Verified by pure VM tests, action/IPC/config tests, native X11 fake-setxkbmap argv test, native Wayland focused-client keymap event/WM keysym/shortcut test, native DRM shared-host keymap test. Full VM: picked=1178, executed=809, refused=369, 0 failures; full native: picked=1178, executed=1166, refused=12, 0 failures; release build ok. Residual: DRM/libinput hardware paths TODO(hw); X11 argv keeps Blood's split `-option` shape (same semantics).
 
+**XWayland EWMH root wave update (branch `wt/xwlroot`, 2026-12-24, base `255c569`):**
+QA finding 8 (nested XWayland root EWMH) is fixed without touching
+`runtime/runtime.blood`: `WaylandBackend.sync_ewmh` forwards the existing
+`ewmh_snapshot` through `wmwl_xwl_sync_ewmh` (`backend/wayland.blood`,
+`backend/wayland_backend.blood`, `backend/xwayland.blood`,
+`wayland_xwayland.c`, `wayland_host.h`), deduped by snapshot hash and cached
+in the XWM so a fresh or restarted Xwayland connection publishes before
+`WM_S0` serves clients. The root publishes `_NET_SUPPORTING_WM_CHECK` (check
+window with `_NET_WM_NAME` UTF-8 `"instantwm"`), the full Rust
+`_NET_SUPPORTED` list, `_NET_NUMBER_OF_DESKTOPS`, `_NET_CURRENT_DESKTOP`,
+`_NET_DESKTOP_NAMES`, `_NET_DESKTOP_VIEWPORT`, `_NET_DESKTOP_GEOMETRY`,
+`_NET_WORKAREA`, `_NET_CLIENT_LIST` and `_NET_ACTIVE_WINDOW`; clients mirror
+`_NET_WM_DESKTOP`, `_NET_CLIENT_INFO`, `_NET_WM_STATE`
+(fullscreen/maximized/modal/hidden) and `WM_STATE`. Root
+`_NET_CURRENT_DESKTOP`, `_NET_WM_DESKTOP`, `_NET_ACTIVE_WINDOW` (including
+root-addressed targets) and `_NET_WM_STATE` ClientMessages decode into the
+existing runtime path; override-redirect menus, selection/clipboard and
+existing XWayland controls are unchanged, and adoption hints now carry
+XWayland fullscreen/maximized flags. Verified by a pure snapshot
+serialization test and native tests in `backend/xwayland_tests.blood` (root
+props before/after adoption, tag/desktop sync, root ClientMessages,
+modal/fullscreen atom mirroring, X fullscreen geometry, real
+`xterm -fullscreen` entering true fullscreen); failing-before evidence: the
+new root EWMH test failed at `_NET_SUPPORTING_WM_CHECK != 0` before the fix.
+Full VM: picked=1210, executed=831, refused=379, 0 failures; full native:
+picked=1210, executed=1198, refused=12, 0 failures; release build ok.
+Residual/UX: XWayland still lacks `WM_TAKE_FOCUS` delivery, X11↔Wayland DnD,
+keyboard grabs, XI2/tablet/touch and Xauthority auth; `_NET_SUPPORTED`
+advertises the Rust tray atoms even though the nested host has no XEmbed tray;
+the client's own X server border width (e.g. xterm 1 px) is not stripped
+(compositor-drawn borders are separate).
+
 Notable environment facts at `d582511`:
 
 - **DRM/KMS hardware paths remain TODO(hw).** `wayland_drm.blood` ports the
@@ -198,7 +230,7 @@ of the Rust module was found in Blood.
 
 | Rust module (lines) | Blood file(s) (lines) | Status | Missing items / evidence |
 |---|---|:--:|---|
-| `backend/wayland/{compositor/xwayland.rs,session/xwayland.rs}` (2,049) | `backend/xwayland.blood`, `wayland_xwayland.c` | **PARTIAL** | **Audit 2:** XWayland is implemented in the Wayland host: display reservation, XWM over xcb, `xwayland-shell-v1` (`wayland_core.c:354`), WM_STATE/`_NET_WM_STATE` policy (`backend/xwayland.blood:118-280`). Documented limits (`wayland_host.h:695-704`): no `zwp_xwayland_keyboard_grab_manager_v1`, no X11↔Wayland DnD, text-only eager clipboard (no INCR), no XI2/tablet/touch forwarding, `-ac` without Xauthority, `WM_TAKE_FOCUS` not sent. |
+| `backend/wayland/{compositor/xwayland.rs,session/xwayland.rs}` (2,049) | `backend/xwayland.blood`, `wayland_xwayland.c` | **PARTIAL** | **Audit 2:** XWayland is implemented in the Wayland host: display reservation, XWM over xcb, `xwayland-shell-v1` (`wayland_core.c:354`), WM_STATE/`_NET_WM_STATE` policy (`backend/xwayland.blood:118-280`). **`wt/xwlroot` update:** the nested XWayland root now publishes `_NET_SUPPORTING_WM_CHECK`+`_NET_WM_NAME`, `_NET_SUPPORTED`, desktop names/viewport/geometry/number/current, workarea, client list, active window and per-client `_NET_WM_DESKTOP`/`_NET_CLIENT_INFO`/`_NET_WM_STATE`/`WM_STATE`, synced via `Backend.sync_ewmh`/`wmwl_xwl_sync_ewmh` and root `_NET_CURRENT_DESKTOP`/`_NET_WM_DESKTOP`/`_NET_ACTIVE_WINDOW`/`_NET_WM_STATE` ClientMessages; `xterm -fullscreen` works (native tests). Documented limits (`wayland_host.h:754-764`): no `zwp_xwayland_keyboard_grab_manager_v1`, no X11↔Wayland DnD, text-only eager clipboard (no INCR), no XI2/tablet/touch forwarding, `-ac` without Xauthority, `WM_TAKE_FOCUS` not sent. |
 | `backend/wayland/compositor/protocols/{ext_workspace,foreign_toplevel,output_management/,output_power}.rs` (2,941) | `wayland_toplevel_ext.c`, `wayland_output_ext.c` | **PARTIAL** (`wt/monitors`) | **Audit 2:** foreign-toplevel list (`wayland_toplevel_ext.c:318-319`), output-management and output-power globals are advertised; `ext_workspace_v1` is still absent. **`wt/monitors` update:** output management is wired to the WM: `wmwl_apply_output_config` applies nested resolution/refresh/scale/transform/position/enable and updates bound `wl_output`/xdg-output/head state, `WaylandBackend.outputs()` reports transform/scale/refresh and active state; `WaylandBackend`/`WaylandDrmBackend.apply_monitor_config` now project policy (DRM enable/disable/lid via existing host path; DRM modeset positions/transform/scale TODO(hw)). |
 | `backend/wayland/compositor/window/animations/` (3,892) | none | **MISSING** | Still no Wayland-side window animations (spawn, tag slide, offscreen transitions, layout preview). Blood has only a generic 167 ms `Configure` interpolation queue (`runtime/runtime.blood:1782-1985`) with no per-effect durations; `animations.keyboard_placement_preview` and `tiled_drag_preview` have no animation behind them. |
 | `backend/wayland/input/{touch.rs,tablet*,pointer/gestures,pointer/constraints.rs,pointer/virtual_pointer.rs}` (1,119+) | `wayland_input_ext.c`, `wayland_touch.c`, `wayland_gestures.c`, `wayland_tablet.c`, `wayland_text_input.c`, `wayland_drm.blood` | **PARTIAL** | **Update (wt/wlinput + wt/protocols):** pointer constraints, relative pointer, warp, shortcuts-inhibit, virtual keyboard/pointer remain. Touch is now delivered: seat touch capability is advertised from the parent/DRM/test path, `wl_touch` down/motion/up/frame/cancel + v6 shape/orientation forward with per-contact surface focus, clients without `wl_touch` get pointer-button emulation, `WM_EVENT_TOUCH_*` focuses the touched window, and DRM libinput touch feeds the same senders (down/motion/up/cancel/frame all reach clients). Pointer gestures serve swipe/pinch/hold objects and bind/forward the parent manager; tablet-v2 serves the full manager/seat/tablet/tool/pad/group/ring/strip/dial object tree with descriptors and event families plus parent binding and host-injected paths; text-input-v3 + input-method-v2 implement focus/enable/commit/preedit/commit-string/delete/serial/state, keyboard grab, popup rectangle/role, and input-method popup surfaces are now sized, positioned at the focused text input origin + text_input_rectangle, composited in the popup layer while active, hidden on deactivate/focus loss and repositioned with the parent (native pixel test). Still partial: WM touch drag/gesture capture (`claim_touch_down_for_wm`), tablet DRM/libinput device wiring (still pointer fallback), parent tablet/gesture forwarding hardware untested, touchpad hints absent (no standard XML found; pointer-gestures covers gestures). |
