@@ -242,3 +242,89 @@ test "manage adopts sandbox metadata and icon and applies metadata rules" {
     assert c2.mode.placement == .Tiling
     assert Client.icon(c2).is_none()
 }
+
+// ---------------------------------------------------------------------------
+// Pending launch contexts + manage-time pending tmp rule consumption
+// ---------------------------------------------------------------------------
+
+test "pending launch startup id selects monitor tags and is consumed once" {
+    let s = rt_state()
+    let context = LaunchContext {
+        monitor_id: 1u64, tags: tag_raw(tag_single(2)), floating: true,
+    }
+    s.pending_launches = pending_launch_record(
+        [], .Some("instantwm-99"), 4242u32, context, 1000u64,
+    )
+    let p = rt_props(20u32, "SomeApp")
+    p.startup_id = .Some("instantwm-99")
+    p.pid = 9999u32
+    let _ = manage_client(mut s, p, 1500u64)
+    // Went to the launch context's monitor and tag, floating, not the
+    // selected monitor (HDMI) or its selected tag.
+    assert Model.client_location(s.model, 20u32) == .Some((0, 0))
+    let c = CoreState.client(s, 20u32) ?? return
+    assert c.tags == tag_raw(tag_single(2))
+    assert c.mode.placement == .Floating
+    // One-shot: the record was consumed.
+    assert s.pending_launches.is_empty()
+}
+
+test "pending launch pid match and expiry" {
+    let s = rt_state()
+    let context = LaunchContext {
+        monitor_id: 1u64, tags: tag_raw(tag_single(2)), floating: false,
+    }
+    s.pending_launches = pending_launch_record(
+        [], .None, 777u32, context.clone(), 1000u64,
+    )
+    // A mismatched pid leaves the record; the matching pid consumes it.
+    let (rest, miss) = pending_launch_take(
+        s.pending_launches.clone(), 1500u64, Option<str>.None, 888u32,
+    )
+    assert miss.is_none()
+    assert rest.len() == 1u64
+    let (rest2, hit) = pending_launch_take(rest, 1500u64, Option<str>.None, 777u32)
+    assert rest2.is_empty()
+    assert hit == Option<LaunchContext>.Some(context.clone())
+    // Past the recorded TTL the record is pruned and cannot match.
+    let expired = pending_launch_record([], .Some("instantwm-old"), 5u32, context, 1000u64)
+    let (rest3, late) = pending_launch_take(
+        expired, 1000u64 + LAUNCH_TTL_MS, .Some("instantwm-old"), 5u32,
+    )
+    assert late.is_none()
+    assert rest3.is_empty()
+}
+
+test "manage consumes matching pending tmp rule before config rules" {
+    let s = rt_state()
+    // Config rule would tile; the one-shot pending rule floats and wins.
+    let cfg_rule = rt_rule_for("TmpApp", .Any)
+    cfg_rule.float = .Some(.Tiled)
+    s.config.rules = [cfg_rule]
+    let tmp = Rule.new()
+    tmp.class_name = .Some("TmpApp")
+    tmp.float = .Some(.Float)
+    let tmp_rule = PendingTmpRule { id: 7u64, rule: tmp, deadline_ms: 5000u64 }
+    s.pending_tmp_rules = [move tmp_rule]
+    let _ = manage_client(mut s, rt_props(21u32, "TmpApp"), 1000u64)
+    let c = CoreState.client(s, 21u32) ?? return
+    assert c.mode.placement == .Floating
+    assert s.pending_tmp_rules.is_empty()
+}
+
+test "expired pending tmp rule is dropped and config rule applies" {
+    let s = rt_state()
+    let cfg_rule = rt_rule_for("TmpApp", .Any)
+    cfg_rule.float = .Some(.Tiled)
+    s.config.rules = [cfg_rule]
+    let tmp = Rule.new()
+    tmp.class_name = .Some("TmpApp")
+    tmp.float = .Some(.Float)
+    let tmp_rule = PendingTmpRule { id: 8u64, rule: tmp, deadline_ms: 1000u64 }
+    s.pending_tmp_rules = [move tmp_rule]
+    let _ = manage_client(mut s, rt_props(22u32, "TmpApp"), 1000u64)
+    let c = CoreState.client(s, 22u32) ?? return
+    // Pending entry expired at the deadline; config tiled rule applied.
+    assert c.mode.placement == .Tiling
+    assert s.pending_tmp_rules.is_empty()
+}

@@ -687,25 +687,129 @@ fn warp_focus(mut s: CoreState) -> Vec<Effect> {
     }
 }
 
+/// How a client crosses to the target monitor (Rust
+/// `tags/send_mon_impl.rs::SendToMonitorStrategy`): floating windows keep
+/// their relative position on the new output; every other client is derived
+/// and re-placed by the tiling layout.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum SendToMonitorStrategy {
+    FloatingProportional,
+    DirectTransfer,
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct SendToMonitorPlan {
+    pub win: u32,
+    pub target_id: u64,
+    pub strategy: SendToMonitorStrategy,
+}
+
+/// Pure planner for monitor transfer: the selected monitor's selected window
+/// chooses FloatingProportional when floating, DirectTransfer otherwise, and
+/// the destination comes from `Model.id_in_direction` (spatial order, wrap).
+pub fn plan_send_to_monitor(m: Model, dir: MonitorDirection) -> Option<SendToMonitorPlan> {
+    if m.monitors.len() <= 1 { return Option<SendToMonitorPlan>.None }
+    let selected_id = m.selected_mon
+    let mi = match Model.monitor_index(m, selected_id) { .Some(i) => i, .None => return Option<SendToMonitorPlan>.None }
+    let monitor = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return Option<SendToMonitorPlan>.None }
+    let win = match monitor.selected { .Some(w) => w, .None => return Option<SendToMonitorPlan>.None }
+    let ci = match Monitor.client_index(monitor.clone(), win) { .Some(i) => i, .None => return Option<SendToMonitorPlan>.None }
+    let client = match monitor.clients.get_cloned(ci) { .Some(c) => c, .None => return Option<SendToMonitorPlan>.None }
+    let strategy = if client.mode.placement == .Floating {
+        SendToMonitorStrategy.FloatingProportional
+    } else {
+        SendToMonitorStrategy.DirectTransfer
+    }
+    let target_id = match Model.id_in_direction(m, selected_id, dir) {
+        .Some(id) => id,
+        .None => return Option<SendToMonitorPlan>.None,
+    }
+    Option<SendToMonitorPlan>.Some(SendToMonitorPlan { win, target_id, strategy })
+}
+
+/// Move the client within its monitor's persistent z-order to the top.
+fn raise_client_z_order(mut s: CoreState, win: u32) {
+    let (mi, _) = match Model.client_location(s.model.clone(), win) { .Some(v) => v, .None => return }
+    let monitor = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return }
+    monitor.raise_client(win)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, monitor)
+}
+
 fn send_to_monitor(mut s: CoreState, dir: MonitorDirection, follow: bool) -> Vec<Effect> {
-    let n = s.model.monitors.len()
-    if n < 2 { return [] }
-    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
-    let cur = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return [] }
-    let next = match dir {
-        .Next => (cur + 1) % n,
-        .Previous => if cur == 0 { n - 1 } else { cur - 1 },
-    };
-    let target_mon = match s.model.monitors.get_cloned(next) { .Some(x) => x, .None => return [] }
-    let target = target_mon.id
-    let target_rect = target_mon.rect
+    let plan = match plan_send_to_monitor(s.model.clone(), dir) {
+        .Some(p) => p,
+        .None => return [],
+    }
+    let win = plan.win
+    let target = plan.target_id
     let selected_mon_before = s.model.selected_mon
     let previous_focus = CoreState.selected_window(s)
+    let effects: Vec<Effect> = []
+
+    // FloatingProportional snapshots the source fraction and target geometry
+    // before ownership moves (Rust transfer_floating_to_monitor).
+    let xfact: f64 = 0.0
+    let yfact: f64 = 0.0
+    let tgt_monitor_x: i32 = 0
+    let tgt_monitor_y: i32 = 0
+    let tgt_work_w: i32 = 0
+    let tgt_work_h: i32 = 0
+    let proportional = plan.strategy == SendToMonitorStrategy.FloatingProportional
+    if proportional {
+        let (mi, ci) = match Model.client_location(s.model.clone(), win) { .Some(v) => v, .None => return [] }
+        let src_mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
+        let src_client = match src_mon.clients.get_cloned(ci) { .Some(c) => c, .None => return [] }
+        let src_work = Monitor.work_rect(src_mon.clone())
+        let src_x = src_client.geo.x
+        let src_y = src_client.geo.y
+        xfact = if src_work.w > 0i32 {
+            (src_x - src_mon.rect.x).to_f64() / src_work.w.to_f64()
+        } else { 0.0 }
+        yfact = if src_work.h > 0i32 {
+            (src_y - src_mon.rect.y).to_f64() / src_work.h.to_f64()
+        } else { 0.0 }
+        let ti = match Model.monitor_index(s.model.clone(), target) { .Some(i) => i, .None => return [] }
+        let tgt = match s.model.monitors.get_cloned(ti) { .Some(m) => m, .None => return [] }
+        let tgt_work = Monitor.work_rect(tgt.clone())
+        tgt_monitor_x = tgt.rect.x
+        tgt_monitor_y = tgt.rect.y
+        tgt_work_w = tgt_work.w
+        tgt_work_h = tgt_work.h
+    }
+
     let outcome = match Model.move_client_to_monitor(mut s.model, win, target) {
         .Some(o) => o,
         .None => return [],
     }
-    let effects: Vec<Effect> = []
+    if proportional {
+        // Apply the proportional position on the new monitor and record it as
+        // the saved floating geometry (Rust record_client_geometry).
+        match Model.client_location(s.model.clone(), win) {
+            .Some((mi, ci)) => match s.model.monitors.get_cloned(mi) {
+                .Some(monitor) => match monitor.clients.get_cloned(ci) {
+                    .Some(c) => {
+                        let rect = Rect {
+                            x: tgt_monitor_x + (tgt_work_w.to_f64() * xfact).to_i32(),
+                            y: tgt_monitor_y + (tgt_work_h.to_f64() * yfact).to_i32(),
+                            ..c.geo
+                        }
+                        Client.update_geometry(mut c, rect)
+                        let work = Monitor.work_rect(monitor.clone())
+                        if ClientMode.is_normal_floating(c.mode) && c.snap == .None {
+                            Client.save_floating_geometry(mut c, rect, work)
+                        }
+                        let _ = Model.update_client_at(
+                            mut s.model, mi, ci, move c,
+                        )
+                    }
+                    .None => {}
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+
     // Rust transfer_client(TransferFocus::Preserve): when the selected
     // window leaves the selected monitor, resolve a replacement there.
     if selected_mon_before == outcome.source_monitor && outcome.was_selected {
@@ -713,6 +817,15 @@ fn send_to_monitor(mut s: CoreState, dir: MonitorDirection, follow: bool) -> Vec
         for e in focus_resolve_commit_previous(
             mut s, source_mon, previous_focus, Option<u32>.None,
         ).view_of() {
+            effects.push(e.clone())
+        }
+    }
+    if proportional {
+        // Raise so the moved floating window is immediately visible on the
+        // new monitor and stays on top of its layer (Rust raise_client runs
+        // after the transfer's focus preserve).
+        raise_client_z_order(mut s, win)
+        for e in z_order_sync_effects(s.model.clone()).view_of() {
             effects.push(e.clone())
         }
     }
@@ -724,10 +837,18 @@ fn send_to_monitor(mut s: CoreState, dir: MonitorDirection, follow: bool) -> Vec
         ).view_of() {
             effects.push(e.clone())
         }
-        effects.push(.RaiseWin(win))
-        effects.push(.WarpPointer {
-            x: Rect.center_x(target_rect), y: Rect.center_y(target_rect),
-        })
+        // follow_mon raises the moved client and warps the pointer to it
+        // (Rust move_to_monitor_and_follow).
+        raise_client_z_order(mut s, win)
+        for e in z_order_sync_effects(s.model.clone()).view_of() {
+            effects.push(e.clone())
+        }
+        match CoreState.client(s.clone(), win) {
+            .Some(c) => effects.push(.WarpPointer {
+                x: Rect.center_x(c.geo), y: Rect.center_y(c.geo),
+            }),
+            .None => {}
+        }
     }
     effects
 }

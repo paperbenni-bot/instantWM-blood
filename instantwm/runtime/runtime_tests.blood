@@ -2074,3 +2074,184 @@ test "overview keyboard arrows move local selection and escape cancels" {
         Runtime.close(move rt)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Spawn environment + launch metadata (M7/M14)
+// ---------------------------------------------------------------------------
+
+test "spawn environment overlays startup id hook env socket and display" {
+    let base: Vec<(str, str)> = [
+        ("PATH", "/usr/bin"),
+        ("DESKTOP_STARTUP_ID", "old-id"),
+        ("INSTANTWM_HOOK_EVENT", "stale"),
+        ("DISPLAY", ":0"),
+    ]
+    let hook: Vec<(str, str)> = [
+        ("INSTANTWM_HOOK_EVENT", "monitors_changed"),
+        ("INSTANTWM_MONITORS", "eDP-1 DP-1"),
+    ]
+    let display: Vec<(str, str)> = [
+        ("DISPLAY", ":4"),
+        ("XDG_ACTIVATION_TOKEN", "token-7"),
+    ]
+    let pairs = spawn_environment_pairs(
+        base, "instantwm-42", hook, .Some("/run/instantwm.sock"), display,
+    )
+    assert env_pairs_lookup(pairs.clone(), "PATH") == .Some("/usr/bin")
+    assert env_pairs_lookup(pairs.clone(), "DESKTOP_STARTUP_ID") == .Some("instantwm-42")
+    assert env_pairs_lookup(pairs.clone(), "INSTANTWM_HOOK_EVENT") == .Some("monitors_changed")
+    assert env_pairs_lookup(pairs.clone(), "INSTANTWM_MONITORS") == .Some("eDP-1 DP-1")
+    assert env_pairs_lookup(pairs.clone(), "INSTANTWM_SOCKET") == .Some("/run/instantwm.sock")
+    assert env_pairs_lookup(pairs.clone(), "DISPLAY") == .Some(":4")
+    assert env_pairs_lookup(pairs.clone(), "XDG_ACTIVATION_TOKEN") == .Some("token-7")
+    // No stale duplicate key survives an override.
+    let entries = env_entries_from_pairs(pairs)
+    let hooks = 0u64
+    for e in entries.view_of() { if e.starts_with("INSTANTWM_HOOK_EVENT=") { hooks += 1u64 } }
+    assert hooks == 1u64
+    assert entries.contains("DESKTOP_STARTUP_ID=instantwm-42")
+}
+
+test "spawn environment omits empty socket and keeps inherited display" {
+    let base: Vec<(str, str)> = [("WAYLAND_DISPLAY", "wayland-9")]
+    let pairs = spawn_environment_pairs(
+        base, "instantwm-7", [], Option<str>.None, [],
+    )
+    assert env_pairs_lookup(pairs.clone(), "INSTANTWM_SOCKET").is_none()
+    assert env_pairs_lookup(pairs.clone(), "WAYLAND_DISPLAY") == .Some("wayland-9")
+    assert env_pairs_lookup(pairs, "DESKTOP_STARTUP_ID") == .Some("instantwm-7")
+}
+
+test "startup ids match Rust spelling and stay unique across sequence" {
+    let first = new_startup_id(123456789u64, 0u64)
+    let second = new_startup_id(123456789u64, 1u64)
+    assert first == "instantwm-123456789"
+    assert second == "instantwm-123456789-1"
+    assert first != second
+}
+
+fn runtime_spawn_fixture_read(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+test "monitor hook spawn inherits hook env startup id and socket" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let tmp = try { std.test.TempDir.with_prefix("hookenv")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let out = try { std.test.TempDir.join(tmp, "env.txt")? } catch { _ => return }
+        let command = "env > '${out}'"
+        let s = runtime_fixture_state()
+        s.config.hooks = [Hook {
+            event: "monitor_connected",
+            monitor: Option<str>.Some("HDMI-1"),
+            action: named_action_args("spawn", ["sh", "-c", command]),
+        }]
+        let rt = Runtime.new(
+            move s, StatusSource.new(), IpcServer.empty_at("/tmp/instantwm-test-hook.sock"),
+        )
+        // Seed the first topology silently, then hotplug a monitor.
+        assert monitor_hook_tick(mut rt).is_empty()
+        let tags = tag_template(rt.state.config.tags.clone())
+        rt.state.model.monitors.push(Monitor.new(
+            2u64, 1i32, "HDMI-1", Rect { x: 800i32, y: 0i32, w: 800i32, h: 600i32 }, move tags,
+        ))
+        tick_monitor_hooks(mut rt)
+        assert rt.state.hook_env.is_empty()
+        let text = ""
+        let rounds: u64 = 0
+        while rounds < 400u64 {
+            text = runtime_spawn_fixture_read(out.clone())
+            if text.len() > 0u64 { break }
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            rounds += 1u64
+        }
+        assert text.contains("DESKTOP_STARTUP_ID=instantwm-")
+        assert text.contains("INSTANTWM_SOCKET=/tmp/instantwm-test-hook.sock")
+        assert text.contains("INSTANTWM_HOOK_EVENT=monitor_connected")
+        assert text.contains("INSTANTWM_MONITORS=DP-1 HDMI-1")
+        assert text.contains("INSTANTWM_MONITOR=HDMI-1")
+        // The hook spawn recorded a pending launch with startup id and pid.
+        assert rt.state.pending_launches.len() == 1u64
+        let pending = rt.state.pending_launches[0].clone()
+        assert pending.pid != 0u32
+        match pending.startup_id {
+            .Some(id) => assert text.contains("DESKTOP_STARTUP_ID=${id}"),
+            .None => assert false,
+        }
+        assert pending.context.monitor_id == 1u64
+        assert pending.context.tags == tag_raw(tag_single(1))
+        Runtime.close(move rt)
+    }
+}
+
+// Test-only Backend that reports a fixed PropertyNotify snapshot for win 7.
+priv layer PropertyEventBackend: Backend {
+    fn fd() -> i32 { -1 }
+    fn next_event() -> Option<BackendEvent> { Option<BackendEvent>.None }
+    fn flush() {}
+    fn apply(effect: Effect) {}
+    fn screen_rect() -> Rect { Rect { x: 0, y: 0, w: 1920, h: 1080 } }
+    fn outputs() -> Vec<BackendOutput> { [] }
+    fn read_props(win: u32) -> WindowProps {
+        let p = WindowProps.new(win)
+        if win == 7u32 {
+            p.title = "borderless-now"
+            p.urgent = true
+        }
+        p
+    }
+    fn create_bar(mon_id: u64, rect: Rect) -> u32 { 0 }
+    fn paint_bar(win: u32, list: PaintList) {}
+    fn grab_bindings(binds: Vec<Keybind>, buttons: Vec<MouseBind>) {}
+    fn numlock_mask() -> u16 { 0 }
+    fn pointer_location() -> Option<Point> { Option<Point>.None }
+    fn set_cursor(shape: u32) {}
+    fn grab_server() {}
+    fn ungrab_server() {}
+    fn begin_interactive(win: u32, resize: bool) {}
+}
+
+test "property event re-evaluates rules updates urgency and dirties layout+bar" {
+    provide { PropertyEventBackend, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let s = runtime_fixture_state()
+        let c = Client.new(7u32)
+        c.tags = tag_raw(tag_single(1))
+        c.title = "before"
+        let _ = Model.add_client(mut s.model, 1u64, move c)
+        let rule = Rule.new()
+        rule.title = .Some("borderless-now")
+        rule.borderless = true
+        s.config.rules = [move rule]
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        let effects = handle_event(mut rt, .Property { win: 7u32, atom: 0u32 })
+        assert rt.dirty_bar
+        // The rule changed borderless/border width, so layout was invalidated
+        // and finish_event ran layout_all in the same event (producing
+        // border/config effects), while urgency emitted SetUrgency.
+        let saw_urgency = false
+        let saw_border = false
+        for e in effects.view_of() {
+            match e.clone() {
+                .SetUrgency { win, urgent } => if win == 7u32 && urgent { saw_urgency = true },
+                .SetBorder { .. } | .Configure { .. } => saw_border = true,
+                _ => {}
+            }
+        }
+        assert saw_urgency
+        assert saw_border
+        match CoreState.client(rt.state.clone(), 7u32) {
+            .Some(client) => {
+                assert client.title == "borderless-now"
+                assert client.is_borderless
+                assert client.is_urgent
+            }
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}

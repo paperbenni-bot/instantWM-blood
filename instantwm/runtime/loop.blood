@@ -46,9 +46,11 @@ pub fn MotionCoalescer.finish(mut c: MotionCoalescer) -> Vec<BackendEvent> {
 /// Handle one backend event and apply its effects (with animation
 /// interception) immediately. The run loop drains events through this.
 fn dispatch_event_now(mut rt: Runtime, ev: BackendEvent) needs { Backend, std.sys.Host } {
-    let fx = handle_event(mut rt, ev)
     let now = std.sys.Clock.now()
-    apply_effects(enqueue_animations(mut rt, fx, now))
+    rt.now_ms = now / 1000000u64
+    let fx = handle_event(mut rt, ev)
+    let animated = enqueue_animations(mut rt, fx, now)
+    apply_effects_rt(mut rt, animated)
     // Apply the visibility transaction after the event's Configure/SetBorder
     // effects so parked windows stay offscreen on the final pass.
     Backend.apply_visibility(visibility_plan(rt.state.clone()))
@@ -126,7 +128,8 @@ fn run_initial_setup(mut rt: Runtime) needs { Backend, TextMetrics, TrayHost, st
     // Configure applies immediately.
     let now = std.sys.Clock.now()
     let initial = layout_all(mut rt.state)
-    apply_effects(enqueue_animations(mut rt, initial, now))
+    let animated_initial = enqueue_animations(mut rt, initial, now)
+    apply_effects_rt(mut rt, animated_initial)
     sync_backend_protocols(rt.state.clone())
     paint_runtime_bars(mut rt)
     // The initial paint created the bar windows; point the XEmbed host at
@@ -170,7 +173,7 @@ fn drain_backend_events(mut rt: Runtime) needs { Backend, std.sys.Host } {
 fn tick_menu_process(mut rt: Runtime) needs { Backend, std.sys.Host } {
     let menu_fx = menu_process_tick(mut rt)
     if !menu_fx.is_empty() {
-        apply_effects(menu_fx)
+        apply_effects_rt(mut rt, menu_fx)
         rt.dirty_layout = true
         rt.dirty_bar = true
     }
@@ -183,15 +186,18 @@ fn tick_dbus(mut rt: Runtime) needs { Backend, std.sys.Host, DbusHost } {
     rt.portal = rt.dbus.portal.clone()
 }
 
-/// Monitor hooks: topology diff -> configured actions. The Rust original
-/// exports INSTANTWM_HOOK_EVENT/MONITOR(S) around the spawn; Host Env has no
-/// setter, so the actions run without those variables (see run_startup).
+/// Monitor hooks: topology diff -> configured actions. Each action runs with
+/// its INSTANTWM_HOOK_EVENT / INSTANTWM_MONITORS / INSTANTWM_MONITOR env
+/// pairs staged on CoreState.hook_env so every process it spawns inherits
+/// them (Rust hooks::dispatch_monitor_hooks).
 fn tick_monitor_hooks(mut rt: Runtime) needs { Backend, std.sys.Host } {
     let hooks = monitor_hook_tick(mut rt)
     if !hooks.is_empty() {
         for hook in hooks.view_of() {
+            rt.state.hook_env = hook.env.clone()
             let fx = execute_action(mut rt.state, hook.action.clone())
-            apply_effects(fx)
+            apply_effects_rt(mut rt, fx)
+            rt.state.hook_env = []
         }
         rt.dirty_layout = true
         rt.dirty_bar = true
@@ -203,12 +209,12 @@ fn tick_monitor_hooks(mut rt: Runtime) needs { Backend, std.sys.Host } {
 fn tick_animations_and_scratchpad(mut rt: Runtime) needs { Backend, std.sys.Host } {
     let frames = AnimationQueue.tick(mut rt.animations, std.sys.Clock.now())
     if !frames.is_empty() {
-        apply_effects(frames)
+        apply_effects_rt(mut rt, frames)
         rt.dirty_bar = true
     }
     let pad_fx = complete_scratchpad_hides(mut rt)
     if !pad_fx.is_empty() {
-        apply_effects(pad_fx)
+        apply_effects_rt(mut rt, pad_fx)
         rt.dirty_bar = true
     }
 }
@@ -241,7 +247,7 @@ fn tick_ipc(mut rt: Runtime) needs { Backend, std.sys.Host } {
         // the built-in instantMENU chooser instead of spawning a missing
         // helper.
         let filtered = intercept_menu_spawns(mut rt, ipc_fx)
-        apply_effects(filtered)
+        apply_effects_rt(mut rt, filtered)
         rt.dirty_bar = true
     }
     // A view of rt cannot stay live across mutation: take the override out.
@@ -269,7 +275,7 @@ fn tick_reload_and_theme(mut rt: Runtime) needs { Backend, std.sys.Host, DbusHos
         // the new config (Rust reload.rs). `exec` commands were already
         // re-emitted by the reload command itself.
         let exec = apply_reload_side_effects(mut rt, false)
-        apply_effects(exec)
+        apply_effects_rt(mut rt, exec)
         rt.dirty_layout = true
         rt.dirty_bar = true
     }
@@ -295,7 +301,7 @@ fn tick_monitor_config(mut rt: Runtime) needs { Backend, std.sys.Host } {
     if monitor_fp != rt.monitor_config_fp {
         rt.monitor_config_fp = monitor_fp
         let fx = reconcile_outputs(mut rt)
-        apply_effects(fx)
+        apply_effects_rt(mut rt, fx)
         rt.dirty_layout = true
         rt.dirty_bar = true
     }
@@ -320,7 +326,8 @@ fn tick_layout_and_paint(mut rt: Runtime) needs { Backend, TextMetrics, std.sys.
     if rt.dirty_layout {
         let fx = layout_all(mut rt.state)
         let now = std.sys.Clock.now()
-        apply_effects(enqueue_animations(mut rt, fx, now))
+        let animated = enqueue_animations(mut rt, fx, now)
+        apply_effects_rt(mut rt, animated)
         rt.dirty_layout = false
         rt.dirty_bar = true
     }
@@ -335,20 +342,21 @@ fn tick_layout_and_paint(mut rt: Runtime) needs { Backend, TextMetrics, std.sys.
 
 /// Startup work of the Rust original (runtime.rs run_startup_commands):
 /// default application aliases, autostart unless INSTANTWM_AUTOSTART=0, then
-/// exec_once and exec commands.
+/// exec_once and exec commands. Every spawn runs through the runtime context
+/// so children receive INSTANTWM_SOCKET, display env and launch metadata.
 ///
-/// Two startup pieces stay unwired, deliberately:
-/// - INSTANTWM_SOCKET cannot be exported to children: Host Env has no setter,
-///   and reaching libc's setenv would need a `setenv` entry in package.blood's
-///   ffi symbol list.
-/// - The wallpaper is not spawned: EffectiveConfig has no wallpaper field
-///   (the Rust original sets it through the IPC `wallpaper` command).
-fn run_startup(mut rt: Runtime) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
-    spawn_argv(ensure_default_aliases_argv())
+/// The wallpaper is not spawned here: the Rust original sets it through the
+/// IPC `wallpaper` command.
+fn run_startup(mut rt: Runtime) needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let _ = spawn_argv_runtime(mut rt, ensure_default_aliases_argv())
     let autostart = autostart_enabled(std.sys.Env.var("INSTANTWM_AUTOSTART"))
-    spawn_argv(autostart_argv(autostart))
-    run_exec_once(rt.state.config.exec_once.clone())
-    run_exec(rt.state.config.exec.clone())
+    let _ = spawn_argv_runtime(mut rt, autostart_argv(autostart))
+    for command in rt.state.config.exec_once.view_of() {
+        let _ = spawn_shell_runtime(mut rt, command.clone())
+    }
+    for command in rt.state.config.exec.view_of() {
+        let _ = spawn_shell_runtime(mut rt, command.clone())
+    }
 }
 
 /// One monitor-hook step: snapshot the topology, let the tracker diff it, and

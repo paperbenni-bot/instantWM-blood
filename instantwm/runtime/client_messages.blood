@@ -3,40 +3,222 @@ namespace instantwm
 // Client property refresh and EWMH client message handling. Split from
 // runtime/runtime.blood (W6).
 
-/// Property refresh for a managed window: title/size hints + re-run of
-/// floating policy on the new values (same pipeline, no scratchpad promotion).
-/// Modal flags and transient-parent changes reconcile focus (Rust
-/// update_modality / update_transient_for).
-pub fn refresh_properties(mut s: CoreState, props: WindowProps) -> Vec<Effect> {
-    let (mi, ci) = match Model.client_location(s.model, props.win) { .Some(v) => v, .None => return [] }
-    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
-    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return [] }
-    if !props.title.is_empty() && c.title != props.title { c.title = props.title.clone() }
+/// Derived work queued by one property refresh (Rust
+/// `PropertyUpdateOutcome`): layout for old/new monitors, bar invalidation,
+/// and the focus/urgency/border effects returned by the transaction.
+pub struct PropertyRefreshOutcome {
+    pub effects: Vec<Effect>,
+    pub layout_changed: bool,
+    pub bar_changed: bool,
+}
+
+/// Property refresh for a managed window (Rust `apply_property_change` +
+/// `update_window_properties` + `update_transient_for`):
+/// - updates title/class/instance, size hints, never-focus and urgency
+///   (`SetUrgency` when the WM_HINTS urgency bit changes);
+/// - re-runs window rules when the matching properties changed, preserving
+///   existing tags/floating placement when no rule matches and never
+///   consuming a PendingTmpRule on a refresh;
+/// - moves/updates the client and emits layout/bar invalidation when rules,
+///   geometry, borders or tags changed;
+/// - records transient-parent changes, floats a new transient, reconciles
+///   modal focus and re-projects transient stacking order.
+pub fn refresh_properties_outcome(mut s: CoreState, props: WindowProps) -> PropertyRefreshOutcome {
+    let empty = PropertyRefreshOutcome { effects: [], layout_changed: false, bar_changed: false }
+    let (mi, ci) = match Model.client_location(s.model.clone(), props.win) { .Some(v) => v, .None => return empty }
+    let mon = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return empty }
+    let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return empty }
+
+    let effects: Vec<Effect> = []
+    let layout_changed = false
+    let bar_changed = false
+
+    // --- metadata fields ---------------------------------------------------
+    let title_changed = !props.title.is_empty() && c.title != props.title
+    if title_changed {
+        c.title = props.title.clone()
+        bar_changed = true
+    }
+    let class_changed = !props.class_name.is_empty() && c.class_name != props.class_name
+    if class_changed {
+        c.class_name = props.class_name.clone()
+        bar_changed = true
+    }
+    let instance_changed = !props.instance.is_empty() && c.instance != props.instance
+    if instance_changed {
+        c.instance = props.instance.clone()
+        bar_changed = true
+    }
     // Icon changes (including clearing) and sandbox metadata arrive with the
     // backend property snapshot; keep the model authoritative.
+    let had_icon = c.has_icon
+    let old_name = c.icon_name.clone()
+    let old_width = c.icon_width
+    let old_height = c.icon_height
     Client.set_icon(mut c, props.icon.clone())
-    c.sandbox = props.sandbox.clone()
-    if props.size_hints_valid && c.size_hints != props.size_hints {
+    if had_icon != c.has_icon || old_name != c.icon_name
+        || old_width != c.icon_width || old_height != c.icon_height {
+        bar_changed = true
+    }
+    if c.sandbox.sandbox_engine != props.sandbox.sandbox_engine
+        || c.sandbox.app_id != props.sandbox.app_id
+        || c.sandbox.instance_id != props.sandbox.instance_id {
+        c.sandbox = props.sandbox.clone()
+    }
+    if props.size_hints_valid && (!c.size_hints_valid || c.size_hints != props.size_hints) {
         c.size_hints = props.size_hints
         c.size_hints_valid = true
         c.is_fixed_size = SizeHints.is_fixed_size(props.size_hints)
+        layout_changed = true
     }
-    let transient_changed = false
-    if c.transient_for != props.transient_for {
+    if c.never_focus != props.never_focus {
+        c.never_focus = props.never_focus
+        bar_changed = true
+    }
+
+    // --- urgency (WM_HINTS) -------------------------------------------------
+    if c.is_urgent != props.urgent {
+        c.is_urgent = props.urgent
+        effects.push(.SetUrgency { win: props.win, urgent: props.urgent })
+        bar_changed = true
+    }
+
+    // --- transient parent / modality ---------------------------------------
+    let transient_changed = c.transient_for != props.transient_for
+    let modal_parent_changed = c.is_modal && transient_changed
+    if transient_changed {
         c.transient_for = props.transient_for
         if props.transient_for.is_some() && c.mode.placement != .Floating {
             c.mode.placement = .Floating
         }
-        transient_changed = true
+        layout_changed = true
+        bar_changed = true
     }
     let modal_changed = c.is_modal != props.modal_hint
-    if modal_changed { c.is_modal = props.modal_hint }
-    let _ = Model.update_client_at(mut s.model, mi, ci, move c)
-    if modal_changed || (transient_changed && props.modal_hint) {
-        reconcile_modal_focus(mut s)
-    } else {
-        []
+    if modal_changed {
+        c.is_modal = props.modal_hint
+        bar_changed = true
     }
+    // Window type hint: a dialog/utility window floats like at manage time
+    // (Rust update_window_type / should_float_for_x11_type).
+    if props.dialog_type && c.mode.placement != .Floating {
+        c.mode.placement = .Floating
+        layout_changed = true
+        bar_changed = true
+    }
+
+    // --- rule re-evaluation on property refresh -----------------------------
+    // Rust routes title/app-id updates through apply_rules_impl with
+    // RuleApplication::PropertyRefresh: no scratchpad promotion, no pending
+    // tmp rule consumption, existing tags preserved when no rule matches.
+    let scratchpad = Client.is_scratchpad(c)
+    let rule_props_changed = title_changed || class_changed || instance_changed
+    let target_mi = mi
+    let target_mon_id = mon.id
+    if rule_props_changed && !scratchpad {
+        let before_mode = c.mode
+        let before_tags = c.tags
+        let before_geo = c.geo
+        let before_sticky = c.is_sticky
+        let before_borderless = c.is_borderless
+        let before_border = c.border_width
+        let before_old_border = c.old_border_width
+        let original_tags = c.tags
+        let was_floating = c.mode.placement == .Floating
+
+        // Match the config rule list only (pending tmp rules are initial
+        // application only).
+        let rule: Option<Rule> = .None
+        for r in s.config.rules.view_of() {
+            if r.matches_meta(props.class_name.clone(), props.instance.clone(), props.title.clone(), props.sandbox.clone()) {
+                rule = .Some(r.clone())
+                break
+            }
+        }
+
+        // Reset to the existing placement/tags state before applying the
+        // matching rule, mirroring Rust's apply_rules_impl initialisation.
+        c.mode.placement = if was_floating { .Floating } else { .Tiling }
+        c.tags = 0u32
+
+        if rule is .Some(r) {
+            // Monitor selector first; an unmatched selector leaves ownership.
+            let resolved = resolve_monitor_selector(s.model.clone(), r.monitor.clone())
+            if resolved is .Some(mid) {
+                if mid != mon.id {
+                    if Model.monitor_index(s.model.clone(), mid) is .Some(tmi) {
+                        target_mi = tmi
+                        target_mon_id = mid
+                    }
+                }
+            }
+            let target_mon = match s.model.monitors.get_cloned(target_mi) {
+                .Some(m) => m,
+                .None => mon.clone(),
+            }
+            let work = Monitor.work_rect(target_mon.clone())
+            let valid = tag_all(s.config.tags.count)
+            // scratchpad rules never promote on a refresh; apply_rule_to_client
+            // keeps such a window floating (Rust apply_rule).
+            let rule_effects = apply_rule_to_client(
+                mut c, r, props.class_name.clone(), work, valid, false, false,
+            )
+            for e in rule_effects.view_of() { effects.push(e.clone()) }
+        }
+
+        // Clamp rule tags; fall back to the client's existing tags (Rust
+        // clamp_client_tags with launch_context.tags), then the target
+        // monitor's selected tags.
+        let valid = tag_all(s.config.tags.count)
+        let final_tags = c.tags & valid
+        if final_tags == 0u32 { final_tags = original_tags & valid }
+        if final_tags == 0u32 {
+            let target_mon = match s.model.monitors.get_cloned(target_mi) {
+                .Some(m) => m,
+                .None => mon.clone(),
+            }
+            final_tags = Monitor.selected_tags(target_mon) & valid
+        }
+        c.tags = final_tags
+
+        let after_moved = target_mon_id != mon.id
+        if c.mode != before_mode || c.tags != before_tags || c.geo != before_geo
+            || c.is_sticky != before_sticky || c.is_borderless != before_borderless
+            || c.border_width != before_border || c.old_border_width != before_old_border
+            || after_moved {
+            layout_changed = true
+            bar_changed = true
+        }
+    }
+
+    // Persist the client, then move ownership if a rule selected another
+    // monitor (Model.reassign_client_monitor preserves selection and fields).
+    let _ = Model.update_client_at(mut s.model, mi, ci, move c)
+    if target_mon_id != mon.id {
+        let _ = Model.reassign_client_monitor(mut s.model, props.win, target_mon_id)
+    }
+
+    // --- focus / stacking consequences -------------------------------------
+    if modal_changed || modal_parent_changed {
+        for e in reconcile_modal_focus(mut s).view_of() { effects.push(e.clone()) }
+    }
+    if transient_changed {
+        // Rust handle_update_transient_for: re-project stacking layers so a
+        // new/removed transient parent places the client in the right layer.
+        for e in z_order_sync_effects(s.model.clone()).view_of() { effects.push(e.clone()) }
+    }
+
+    PropertyRefreshOutcome {
+        effects,
+        layout_changed,
+        bar_changed,
+    }
+}
+
+/// Backwards-compatible wrapper used by pure focus tests: returns the
+/// effects and discards the layout/bar invalidation flags.
+pub fn refresh_properties(mut s: CoreState, props: WindowProps) -> Vec<Effect> {
+    refresh_properties_outcome(mut s, props).effects
 }
 
 /// EWMH client messages (from the backend's atom decoding).

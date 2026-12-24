@@ -209,28 +209,34 @@ pub fn apply_rule_to_client(
     // Onboard quirk from the Rust original: exact class match is sticky.
     if class_name == "Onboard" { c.is_sticky = true }
     let _ = initial
-    match r.float {
-        .Some(.Tiled) => { c.mode.placement = .Tiling }
-        .Some(.Float) => {
-            c.mode.placement = .Floating
-            c.geo.y = work.y
-        }
-        .Some(.FloatCenter) => {
-            c.mode.placement = .Floating
-            let r2 = Client.resolve_float_rect(c, work)
-            let centered = Rect {
-                x: work.x + (work.w - r2.w) / 2,
-                y: work.y + (work.h - r2.h) / 2,
-                w: r2.w, h: r2.h,
+    // A scratchpad rule owns placement: on a property refresh promotion is
+    // skipped, but the window still stays floating (Rust apply_rule).
+    if r.scratchpad.is_some() {
+        if !scratchpad_promoted { c.mode.placement = .Floating }
+    } else {
+        match r.float {
+            .Some(.Tiled) => { c.mode.placement = .Tiling }
+            .Some(.Float) => {
+                c.mode.placement = .Floating
+                c.geo.y = work.y
             }
-            Client.update_geometry(mut c, centered)
+            .Some(.FloatCenter) => {
+                c.mode.placement = .Floating
+                let r2 = Client.resolve_float_rect(c, work)
+                let centered = Rect {
+                    x: work.x + (work.w - r2.w) / 2,
+                    y: work.y + (work.h - r2.h) / 2,
+                    w: r2.w, h: r2.h,
+                }
+                Client.update_geometry(mut c, centered)
+            }
+            .Some(.FloatFullscreen) => {
+                c.mode.placement = .Floating
+                let r2 = Rect { x: work.x, y: work.y, w: work.w, h: work.h }
+                Client.update_geometry(mut c, r2)
+            }
+            .None => {}
         }
-        .Some(.FloatFullscreen) => {
-            c.mode.placement = .Floating
-            let r2 = Rect { x: work.x, y: work.y, w: work.w, h: work.h }
-            Client.update_geometry(mut c, r2)
-        }
-        .None => {}
     }
     match r.geometry {
         .Some(g) => {
@@ -264,7 +270,7 @@ pub fn apply_rule_to_client(
 // Pending launch context (startup-id / pid matching)
 // ---------------------------------------------------------------------------
 
-@derive(Copy)
+@derive(std.Eq, std.Show, std.Copy)
 pub struct LaunchContext {
     pub monitor_id: u64,
     pub tags: u32,
@@ -272,7 +278,7 @@ pub struct LaunchContext {
 }
 
 pub struct PendingLaunch {
-    pub startup_id: str,
+    pub startup_id: Option<str>,
     pub pid: u32,
     pub context: LaunchContext,
     pub expires_at_ms: u64,
@@ -280,6 +286,81 @@ pub struct PendingLaunch {
 
 pub const LAUNCH_TTL_MS: u64 = 30000
 pub const MAX_PENDING_LAUNCHES: u64 = 128
+
+/// Drop expired launches (Rust `prune_pending_launches`) and append one
+/// record, keeping at most MAX_PENDING_LAUNCHES newest entries. Pid 0 means
+/// no pid was known (match by startup id only).
+pub fn pending_launch_record(
+    launches: Vec<PendingLaunch>, startup_id: Option<str>, pid: u32,
+    context: LaunchContext, now_ms: u64,
+) -> Vec<PendingLaunch> {
+    let out = pending_launch_prune(launches, now_ms)
+    out.push(PendingLaunch {
+        startup_id: startup_id.clone(),
+        pid,
+        context,
+        expires_at_ms: now_ms + LAUNCH_TTL_MS,
+    })
+    while out.len() > MAX_PENDING_LAUNCHES {
+        let rest: Vec<PendingLaunch> = []
+        let i: u64 = 0
+        for p in out.view_of() {
+            if i != 0u64 { rest.push(p.clone()) }
+            i += 1u64
+        }
+        out = move rest
+    }
+    out
+}
+
+pub fn pending_launch_prune(launches: Vec<PendingLaunch>, now_ms: u64) -> Vec<PendingLaunch> {
+    let out: Vec<PendingLaunch> = []
+    for p in launches.view_of() {
+        if now_ms < p.expires_at_ms { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Consume the first pending launch matching `startup_id` (DESKTOP_STARTUP_ID),
+/// falling back to an exact spawned-pid match (Rust `take_pending_launch`).
+/// Returns the pruned/remaining queue and the launch context when matched.
+pub fn pending_launch_take(
+    launches: Vec<PendingLaunch>, now_ms: u64,
+    startup_id: Option<str>, pid: u32,
+) -> (Vec<PendingLaunch>, Option<LaunchContext>) {
+    let live = pending_launch_prune(launches, now_ms)
+    let wanted_startup = match startup_id {
+        .Some(s) if !s.is_empty() => Option<str>.Some(s.clone()),
+        _ => Option<str>.None,
+    }
+    let idx: i64 = -1
+    if wanted_startup.is_some() {
+        let i: u64 = 0
+        for p in live.view_of() {
+            if idx < 0 && p.startup_id == wanted_startup { idx = i.to_i64() }
+            i += 1u64
+        }
+    }
+    if idx < 0 && pid != 0u32 {
+        let i: u64 = 0
+        for p in live.view_of() {
+            if idx < 0 && p.pid == pid { idx = i.to_i64() }
+            i += 1u64
+        }
+    }
+    let out: Vec<PendingLaunch> = []
+    let found: Option<LaunchContext> = .None
+    let i: u64 = 0
+    for p in live.view_of() {
+        if i.to_i64() == idx {
+            found = .Some(p.context)
+        } else {
+            out.push(p.clone())
+        }
+        i += 1u64
+    }
+    (move out, found)
+}
 
 /// A temporary one-shot rule added at runtime (IPC `PendingTmpRule`); it is
 /// applied to the next matching window before config rules and expires at

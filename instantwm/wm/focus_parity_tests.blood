@@ -299,3 +299,253 @@ test "send_to_monitor preserves source focus and follow focuses moved window" {
     assert s.last_client == Option<u32>.Some(11u32)
     assert fixture_has_focus(effects2, 11u32)
 }
+
+// ---------------------------------------------------------------------------
+// Property-change rule re-evaluation, urgency and transient stacking (M6)
+// ---------------------------------------------------------------------------
+
+fn parity_has_urgency_effect(effects: Vec<Effect>, want_win: u32, want: bool) -> bool {
+    for e in effects.view_of() {
+        match e.clone() {
+            .SetUrgency { win, urgent } => if win == want_win && urgent == want { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+fn parity_has_raise(effects: Vec<Effect>, want_win: u32) -> bool {
+    for e in effects.view_of() {
+        match e.clone() {
+            .RaiseWin(w) => if w == want_win { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+test "property title change re-evaluates a matching rule and dirties layout+bar" {
+    let s = fixture_state_default_cfg(3u32, FIXTURE_RECT_1920)
+    assert fixture_add(mut s, 10u32, tag_raw(tag_single(1)))
+    fixture_select(mut s, 10u32)
+    let rule = Rule.new()
+    rule.title = .Some("borderless-now")
+    rule.borderless = true
+    s.config.rules = [move rule]
+    let props = WindowProps.new(10u32)
+    props.title = "borderless-now"
+    let out = refresh_properties_outcome(mut s, props)
+    let c = fixture_client(s, 10u32)
+    assert c.is_borderless
+    assert c.border_width == 0
+    assert out.layout_changed
+    assert out.bar_changed
+}
+
+test "property title change without a rule preserves tags/floating and only dirties bar" {
+    let s = fixture_state_default_cfg(3u32, FIXTURE_RECT_1920)
+    assert fixture_add(mut s, 10u32, tag_raw(tag_single(2)))
+    fixture_select(mut s, 10u32)
+    // Manually floating client with existing title.
+    let c = fixture_client(s, 10u32)
+    c.mode.placement = .Floating
+    c.title = "before"
+    let _ = Model.update_client(mut s.model, 10u32, move c)
+    let props = WindowProps.new(10u32)
+    props.title = "after"
+    let out = refresh_properties_outcome(mut s, props)
+    let after = fixture_client(s, 10u32)
+    assert after.title == "after"
+    assert after.tags == tag_raw(tag_single(2))
+    assert after.mode.placement == .Floating
+    assert !out.layout_changed
+    assert out.bar_changed
+}
+
+test "property urgency update emits SetUrgency and dirties the bar" {
+    let s = fixture_state_default_cfg(3u32, FIXTURE_RECT_1920)
+    assert fixture_add(mut s, 10u32, tag_raw(tag_single(1)))
+    fixture_select(mut s, 10u32)
+    let props = WindowProps.new(10u32)
+    props.urgent = true
+    let out = refresh_properties_outcome(mut s, props)
+    assert fixture_client(s, 10u32).is_urgent
+    assert out.bar_changed
+    assert !out.layout_changed
+    assert parity_has_urgency_effect(out.effects.clone(), 10u32, true)
+    // Clearing the hint also updates the model and emits the clear effect.
+    let props2 = WindowProps.new(10u32)
+    let out2 = refresh_properties_outcome(mut s, props2)
+    assert !fixture_client(s, 10u32).is_urgent
+    assert parity_has_urgency_effect(out2.effects.clone(), 10u32, false)
+}
+
+test "property transient change floats and re-projects stacking order" {
+    let s = fixture_state_default_cfg(3u32, FIXTURE_RECT_1920)
+    assert fixture_add(mut s, 10u32, tag_raw(tag_single(1)))
+    assert fixture_add(mut s, 11u32, tag_raw(tag_single(1)))
+    fixture_select(mut s, 10u32)
+    let props = WindowProps.new(11u32)
+    props.transient_for = Option<u32>.Some(10u32)
+    let out = refresh_properties_outcome(mut s, props)
+    let child = fixture_client(s, 11u32)
+    assert child.transient_for == Option<u32>.Some(10u32)
+    assert child.mode.placement == .Floating
+    assert out.layout_changed
+    assert out.bar_changed
+    assert parity_has_raise(out.effects.clone(), 11u32)
+}
+
+test "property refresh does not consume a pending tmp rule" {
+    let s = fixture_state_default_cfg(3u32, FIXTURE_RECT_1920)
+    assert fixture_add(mut s, 10u32, tag_raw(tag_single(1)))
+    fixture_select(mut s, 10u32)
+    let tmp = Rule.new()
+    tmp.class_name = .Some("renamed-app")
+    tmp.float = .Some(.Float)
+    s.pending_tmp_rules = [PendingTmpRule { id: 3u64, rule: tmp, deadline_ms: 999999u64 }]
+    let props = WindowProps.new(10u32)
+    props.title = "renamed-app"
+    let _ = refresh_properties_outcome(mut s, props)
+    assert s.pending_tmp_rules.len() == 1u64
+    assert fixture_client(s, 10u32).mode.placement != .Floating
+}
+
+// ---------------------------------------------------------------------------
+// send_to_monitor strategy: FloatingProportional vs DirectTransfer + focus
+// ---------------------------------------------------------------------------
+
+fn parity_send_state() -> CoreState {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 3u32
+    let model = Model.new()
+    model.monitors.push(Monitor.new(
+        1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 1000i32, h: 800i32 },
+        tag_template(cfg.tags.clone()),
+    ))
+    model.monitors.push(Monitor.new(
+        2u64, 1i32, "HDMI-1", Rect { x: 1000i32, y: 0i32, w: 1200i32, h: 900i32 },
+        tag_template(cfg.tags.clone()),
+    ))
+    model.selected_mon = 1u64
+    model.next_mon_id = 3u64
+    CoreState.new(move model, move cfg)
+}
+
+fn parity_send_add(mut s: CoreState, win: u32, placement: Placement, geo: Rect) {
+    let c = Client.new(win)
+    c.tags = tag_raw(tag_single(1))
+    c.mode.placement = placement
+    c.geo = geo
+    c.old_geo = geo
+    let _ = Model.add_client(mut s.model, 1u64, move c)
+}
+
+fn parity_send_has_raise(effects: Vec<Effect>, win: u32) -> bool {
+    for e in effects.view_of() {
+        match e.clone() {
+            .RaiseWin(w) => if w == win { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+test "send_to_monitor planner picks strategy and wraps monitor direction" {
+    let s = parity_send_state()
+    parity_send_add(mut s, 10u32, .Floating, Rect { x: 200i32, y: 80i32, w: 400i32, h: 300i32 })
+    fixture_select(mut s, 10u32)
+    // Floating client -> FloatingProportional.
+    assert plan_send_to_monitor(s.model.clone(), .Next) == Option<SendToMonitorPlan>.Some(
+        SendToMonitorPlan { win: 10u32, target_id: 2u64, strategy: .FloatingProportional },
+    )
+    // Tiled client -> DirectTransfer.
+    let c = fixture_client(s, 10u32)
+    c.mode.placement = .Tiling
+    let _ = Model.update_client(mut s.model, 10u32, move c)
+    assert plan_send_to_monitor(s.model.clone(), .Next) == Option<SendToMonitorPlan>.Some(
+        SendToMonitorPlan { win: 10u32, target_id: 2u64, strategy: .DirectTransfer },
+    )
+    // Three monitors: Next wraps position 2 -> 0 (id 1), Previous goes 2 -> 1.
+    let tags = tag_template(s.config.tags.clone())
+    s.model.monitors.push(Monitor.new(
+        3u64, 2i32, "DP-2", Rect { x: 2200i32, y: 0i32, w: 800i32, h: 600i32 }, move tags,
+    ))
+    let c3 = Client.new(30u32)
+    c3.tags = tag_raw(tag_single(1))
+    c3.mode.placement = .Tiling
+    let _ = Model.add_client(mut s.model, 3u64, move c3)
+    s.model.selected_mon = 3u64
+    s.model.monitors[2].selected = Option<u32>.Some(30u32)
+    assert plan_send_to_monitor(s.model.clone(), .Next) == Option<SendToMonitorPlan>.Some(
+        SendToMonitorPlan { win: 30u32, target_id: 1u64, strategy: .DirectTransfer },
+    )
+    assert plan_send_to_monitor(s.model.clone(), .Previous) == Option<SendToMonitorPlan>.Some(
+        SendToMonitorPlan { win: 30u32, target_id: 2u64, strategy: .DirectTransfer },
+    )
+    // The planner reads the selected monitor's own selection, not a window on
+    // another monitor; no selected window / single monitor -> no plan.
+    s.model.monitors[2].selected = Option<u32>.None
+    assert plan_send_to_monitor(s.model.clone(), .Next).is_none()
+}
+
+test "floating send_mon transfers proportionally and raises without following" {
+    let s = parity_send_state()
+    parity_send_add(mut s, 10u32, .Floating, Rect { x: 200i32, y: 80i32, w: 400i32, h: 300i32 })
+    parity_send_add(mut s, 11u32, .Tiling, Rect { x: 0i32, y: 33i32, w: 500i32, h: 400i32 })
+    fixture_select(mut s, 10u32)
+    let effects = execute_named(mut s, NamedCall { name: "send_mon", args: ["next"] })
+    // Geometry mirrored 20% across / ~10.4% down on the target monitor.
+    let moved = fixture_client(s, 10u32)
+    assert Model.monitor_of_client(s.model.clone(), 10u32) == Option<u64>.Some(2u64)
+    assert moved.geo == Rect { x: 1240i32, y: 90i32, w: 400i32, h: 300i32 }
+    // Saved floating geometry follows the target work area.
+    assert moved.saved_float.is_some()
+    // Focus preserved on the source monitor with the surviving window.
+    assert s.model.selected_mon == 1u64
+    assert s.model.monitors[0].selected == Option<u32>.Some(11u32)
+    assert s.model.monitors[1].selected == Option<u32>.Some(10u32)
+    assert s.last_client == Option<u32>.Some(10u32)
+    assert fixture_has_focus(effects.clone(), 11u32)
+    // Floating transfer raises the moved window (persistent z-order + effect).
+    assert s.model.monitors[1].z_order[s.model.monitors[1].z_order.len() - 1u64] == 10u32
+    assert parity_send_has_raise(effects, 10u32)
+}
+
+test "tiled direct transfer does not raise and follow_mon focuses moved window" {
+    let s = parity_send_state()
+    parity_send_add(mut s, 10u32, .Tiling, Rect { x: 0i32, y: 33i32, w: 500i32, h: 400i32 })
+    parity_send_add(mut s, 11u32, .Tiling, Rect { x: 500i32, y: 33i32, w: 500i32, h: 400i32 })
+    fixture_select(mut s, 10u32)
+    // Direct transfer does not add a persistent-raise effect (focus effects
+    // may raise by projection, but the planner strategy is DirectTransfer).
+    let effects = execute_named(mut s, NamedCall { name: "send_mon", args: ["next"] })
+    assert Model.monitor_of_client(s.model.clone(), 10u32) == Option<u64>.Some(2u64)
+    // Target selected tags are inherited by the transferred tiled window.
+    assert fixture_client(s, 10u32).tags == tag_raw(tag_single(1))
+    assert s.model.selected_mon == 1u64
+    assert fixture_has_focus(effects, 11u32)
+    // follow_mon moves the surviving selected window (11) to the target
+    // monitor, selects it, focuses/raises it and leaves the source empty.
+    let effects2 = execute_named(mut s, NamedCall { name: "follow_mon", args: ["next"] })
+    assert s.model.selected_mon == 2u64
+    assert s.model.monitors[0].selected == Option<u32>.None
+    assert s.model.monitors[1].selected == Option<u32>.Some(11u32)
+    assert s.last_client == Option<u32>.Some(11u32)
+    assert fixture_has_focus(effects2.clone(), 11u32)
+    assert parity_send_has_raise(effects2.clone(), 11u32)
+    // Target monitor's per-tag history gained the followed window.
+    let hist = match s.model.monitors[1].focus_history.lookup(tag_raw(tag_single(1))) {
+        .Some(h) => h, .None => [],
+    }
+    assert hist.len() > 0u64
+    assert hist[hist.len() - 1u64] == 11u32
+}
+
+test "send_mon previous direction wraps from first to last monitor" {
+    let s = parity_send_state()
+    parity_send_add(mut s, 10u32, .Tiling, Rect { x: 0i32, y: 33i32, w: 500i32, h: 400i32 })
+    fixture_select(mut s, 10u32)
+    let _ = execute_named(mut s, NamedCall { name: "send_mon", args: ["prev"] })
+    assert Model.monitor_of_client(s.model.clone(), 10u32) == Option<u64>.Some(2u64)
+}

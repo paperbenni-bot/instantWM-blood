@@ -115,6 +115,13 @@ pub struct Runtime {
     pub monitor_config_fp: str,
     /// Theme last pushed to `Backend.set_colors` (live SetTheme/reload).
     pub applied_theme: str,
+    /// Monotonic clock in milliseconds for the event being dispatched
+    /// (pending tmp-rule / pending launch deadlines). Updated per event by
+    /// the loop; direct test dispatches leave it at 0, matching the old
+    /// explicit `now_ms = 0` manage argument.
+    pub now_ms: u64,
+    /// Monotonic sequence for unique DESKTOP_STARTUP_ID values and spawn env.
+    pub spawn_seq: u64,
 }
 
 /// Runtime wired to a status producer and an IPC server. Both may be empty
@@ -192,6 +199,8 @@ pub fn Runtime.new_with_dbus(
         tray_menu_backend_seen: "",
         monitor_config_fp: "",
         applied_theme,
+        now_ms: 0u64,
+        spawn_seq: 0u64,
     }
 }
 
@@ -261,8 +270,88 @@ pub fn apply_reload_side_effects(mut rt: Runtime, rerun_exec: bool) -> Vec<Effec
     fx
 }
 
-/// Apply an effect list: spawns go to the process service, everything else
-/// to the backend.
+/// Unique DESKTOP_STARTUP_ID: Rust `new_startup_id` uses
+/// `instantwm-<nanoseconds>`; the runtime sequence suffix keeps ids unique
+/// when two launches share a timestamp tick while preserving the exact Rust
+/// spelling for the first launch (`seq == 0`).
+pub fn new_startup_id(now_ns: u64, seq: u64) -> str {
+    if seq == 0u64 { "instantwm-${now_ns}" } else { "instantwm-${now_ns}-${seq}" }
+}
+
+/// Replace `key` in place or append it (POSIX env keys match exactly).
+pub fn env_pairs_set(pairs: Vec<(str, str)>, key: str, value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let replaced = false
+    for (k, v) in pairs.view_of() {
+        if k == key {
+            if !replaced {
+                out.push((key.clone(), value.clone()))
+                replaced = true
+            }
+        } else {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    if !replaced { out.push((key.clone(), value.clone())) }
+    out
+}
+
+/// Pure lookup of the final value of `key` in an env pair list.
+pub fn env_pairs_lookup(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (k, v) in pairs.view_of() {
+        if found.is_none() && k == key { found = .Some(v.clone()) }
+    }
+    found
+}
+
+/// Build the child's complete environment (Rust `prepare_spawn_command`):
+/// inherited variables, then DESKTOP_STARTUP_ID, monitor-hook variables
+/// (INSTANTWM_HOOK_EVENT / INSTANTWM_MONITORS / INSTANTWM_MONITOR),
+/// INSTANTWM_SOCKET when the control socket is bound, and any backend launch
+/// environment (DISPLAY / WAYLAND_DISPLAY / XDG_ACTIVATION_TOKEN overrides).
+pub fn spawn_environment_pairs(
+    base: Vec<(str, str)>, startup_id: str, hook_env: Vec<(str, str)>,
+    socket_path: Option<str>, display_env: Vec<(str, str)>,
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (k, v) in base.view_of() {
+        // Rust removes the bind override from the process environment on
+        // bind; it is a launch-time input, not session state for children.
+        if k != "INSTANTWM_SOCKET_BIND" { out.push((k.clone(), v.clone())) }
+    }
+    out = env_pairs_set(out, "DESKTOP_STARTUP_ID", startup_id.clone())
+    for (k, v) in hook_env.view_of() {
+        out = env_pairs_set(out, k.clone(), v.clone())
+    }
+    match socket_path {
+        .Some(path) => if !path.is_empty() {
+            out = env_pairs_set(out, "INSTANTWM_SOCKET", path.clone())
+        },
+        .None => {}
+    }
+    for (k, v) in display_env.view_of() {
+        out = env_pairs_set(out, k.clone(), v.clone())
+    }
+    out
+}
+
+/// Flatten env pairs to the `KEY=VALUE` entries `std.sys.Command.env` wants.
+pub fn env_entries_from_pairs(pairs: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, v) in pairs.view_of() { out.push("${k}=${v}") }
+    out
+}
+
+/// Display/launch variables for action spawns. X11 inherits DISPLAY; the
+/// Wayland host already exports its WAYLAND_DISPLAY (and XWayland DISPLAY
+/// when available) process-wide before startup. XDG_ACTIVATION_TOKEN needs
+/// a host token seam (documented residual); the pure builder accepts
+/// explicit display pairs for tests/future wiring.
+fn runtime_display_env() -> Vec<(str, str)> { [] }
+
+/// Apply an effect list without runtime context (tests / backend shims):
+/// spawns are still detached with null stdio and their own process group.
 pub fn apply_effects(fx: Vec<Effect>) needs { Backend, std.sys.Process, std.sys.Stdio } {
     for e in fx.view_of() {
         match e.clone() {
@@ -271,9 +360,7 @@ pub fn apply_effects(fx: Vec<Effect>) needs { Backend, std.sys.Process, std.sys.
                 let cmd = std.sys.command("sh")
                 std.sys.arg(mut cmd, "-c")
                 std.sys.arg(mut cmd, command)
-                // The snippet reports its own failures ("no launcher
-                // found"); hand it the WM's stderr so they are visible.
-                spawn_child(cmd, "sh -c", true)
+                let _ = spawn_child_pid(cmd, "sh -c")
             }
             .SetActiveMode { name } => {}
             .SetKeyboardLayout { plan } => Backend.set_keyboard_layout(plan),
@@ -282,7 +369,24 @@ pub fn apply_effects(fx: Vec<Effect>) needs { Backend, std.sys.Process, std.sys.
     }
 }
 
-/// Spawn one argv detached from the WM (empty argv is a no-op).
+/// Apply an effect list with the live Runtime: action/startup spawns receive
+/// DESKTOP_STARTUP_ID, hook env, INSTANTWM_SOCKET, the inherited display env
+/// and are recorded as pending launches for startup-id/pid rule matching.
+pub fn apply_effects_rt(mut rt: Runtime, fx: Vec<Effect>)
+    needs { Backend, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    for e in fx.view_of() {
+        match e.clone() {
+            .Spawn { argv } => { let _ = spawn_argv_runtime(mut rt, argv) }
+            .ShellSpawn { command } => { let _ = spawn_shell_runtime(mut rt, command) }
+            .SetActiveMode { name } => {}
+            .SetKeyboardLayout { plan } => Backend.set_keyboard_layout(plan),
+            other => Backend.apply(other),
+        }
+    }
+}
+
+/// Spawn one argv detached from the WM with the default inherited env (used
+/// by backend shims outside the runtime loop; empty argv is a no-op).
 pub fn spawn_argv(argv: Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
     if argv.is_empty() { return }
     let prog = argv[0].clone()
@@ -292,33 +396,86 @@ pub fn spawn_argv(argv: Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
         std.sys.arg(mut cmd, argv[i].clone())
         i += 1
     }
-    spawn_child(cmd, prog, false)
+    let _ = spawn_child_pid(cmd, prog)
 }
 
-/// Launch a detached child. A failure is written to the WM's stderr instead
-/// of being swallowed: a missing launcher is otherwise completely invisible.
-/// `inherit_stderr` is for shell snippets whose diagnostics belong in the log.
-fn spawn_child(cmd: std.sys.Command, name: str, inherit_stderr: bool)
-    needs { std.sys.Process, std.sys.Stdio } {
-    let opts = if inherit_stderr {
-        std.sys.SpawnOptions {
-            stdin: std.sys.StdinMode.Null,
-            stdout: std.sys.Stream.Null,
-            stderr: std.sys.Stream.Inherit,
-            own_group: true,
-            reset_sigpipe: true,
-        }
-    } else {
-        std.sys.SpawnOptions.piped()
+/// Runtime-context argv spawn: applies launch environment and records the
+/// pending launch metadata. Returns the spawned pid when successful.
+pub fn spawn_argv_runtime(mut rt: Runtime, argv: Vec<str>) -> Option<u32>
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    if argv.is_empty() { return Option<u32>.None }
+    let prog = argv[0].clone()
+    let cmd = std.sys.command(prog.clone())
+    let i: u64 = 1
+    while i < argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+        i += 1
     }
-    let _ = try {
+    spawn_runtime_command(mut rt, mut cmd, prog)
+}
+
+/// Runtime-context `sh -c` spawn (exec / terminal / launcher snippets).
+pub fn spawn_shell_runtime(mut rt: Runtime, command: str) -> Option<u32>
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    if command.trim().is_empty() { return Option<u32>.None }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    spawn_runtime_command(mut rt, mut cmd, "sh -c")
+}
+
+fn spawn_runtime_command(
+    mut rt: Runtime, mut cmd: std.sys.Command, name: str,
+) -> Option<u32>
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let startup_id = new_startup_id(now_ns, rt.spawn_seq)
+    rt.spawn_seq += 1u64
+    let context = CoreState.launch_context(rt.state.clone())
+    let base = std.sys.Env.vars()
+    let socket_path = if rt.ipc_server.path.is_empty() {
+        Option<str>.None
+    } else {
+        Option<str>.Some(rt.ipc_server.path.clone())
+    }
+    let pairs = spawn_environment_pairs(
+        base, startup_id.clone(), rt.state.hook_env.clone(), socket_path, runtime_display_env(),
+    )
+    cmd.env = Option<Vec<str>>.Some(env_entries_from_pairs(pairs))
+    let pid = spawn_child_pid(cmd, name)
+    match pid {
+        .Some(child_pid) => {
+            let now_ms = now_ns / 1000000u64
+            rt.state.pending_launches = pending_launch_record(
+                rt.state.pending_launches.clone(), Option<str>.Some(startup_id),
+                child_pid, context, now_ms,
+            )
+            Option<u32>.Some(child_pid)
+        }
+        .None => Option<u32>.None,
+    }
+}
+
+/// Launch a detached child with Rust's prepare_spawn_command process policy:
+/// stdin/stdout/stderr on /dev/null (no terminal or compositor pipes leak)
+/// and its own process group. Returns the pid when the spawn succeeded.
+fn spawn_child_pid(cmd: std.sys.Command, name: str) -> Option<u32>
+    needs { std.sys.Process, std.sys.Stdio } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let pid: Option<u32> = try {
         let child = std.sys.spawn_io(cmd, opts)?
         let detached = std.sys.IoChild.detach(move child)
         match detached {
-            .Ok(_) => true,
+            .Ok(pid) => Option<u32>.Some(pid),
             .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
                 std.sys.IoChild.abort(move leaked)
-                false
+                Option<u32>.None
             }
         }
     } catch {
@@ -326,9 +483,10 @@ fn spawn_child(cmd: std.sys.Command, name: str, inherit_stderr: bool)
             let _ = std.sys.Stdio.eprintln(
                 "instantwm: cannot launch '${name}': ${std.sys.IoKind.message(kind)} (${path})\n",
             )
-            false
+            Option<u32>.None
         }
     }
+    pid
 }
 
 /// Publish the backend-neutral EWMH snapshot and visibility plan to the
