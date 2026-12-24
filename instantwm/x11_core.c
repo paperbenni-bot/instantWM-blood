@@ -214,8 +214,66 @@ uint64_t wm_intern_atom(uint64_t handle, const uint8_t *name, size_t name_len) {
 
 static void event_zero(WmEvent *ev) { memset(ev, 0, sizeof *ev); }
 
-/* Read one xcb event. Unknown events are skipped by looping. Returns 1 when
- * `ev` was filled, 0 when the queue is empty. */
+/* A MapNotify for a window owned by this connection is used by host/smoke
+ * diagnostics; MapNotify for client/override-redirect windows has no
+ * BackendEvent translation. MapNotify for a client window is skipped below so
+ * an override-redirect map storm cannot leave the backend returning None with
+ * xcb-buffered events behind it (which stalls the runtime for one poll
+ * timeout per event). */
+static int window_is_ours_event(uint32_t win) {
+    const xcb_setup_t *setup = xcb_get_setup(g_host.conn);
+    if (setup == NULL) return 0;
+    return (win & ~setup->resource_id_mask) == setup->resource_id_base;
+}
+
+/* True when `atom` has the cached name `name` (cache filled by X11Atoms.new
+ * at backend creation; unknown/uncached atoms never match). */
+static int atom_name_is(uint32_t atom, const char *name) {
+    for (int i = 0; i < g_host.atom_count; i++) {
+        if (g_host.atoms[i].atom == atom) {
+            return strcmp(g_host.atoms[i].name, name) == 0;
+        }
+    }
+    return 0;
+}
+
+/* PropertyNotify feedback filter. The WM publishes EWMH/ICCCM mirror
+ * properties on the root and on every managed client (and updates them on
+ * every snapshot change), while its root/client event masks include
+ * PropertyChange. Reading our own mirror write back as a client property
+ * change made every snapshot change trigger O(clients) PropertyNotify events,
+ * each doing a full read_props round-trip batch and another snapshot build:
+ * with ~60 top-level windows the event loop fell behind indefinitely (~85%
+ * CPU, new MapRequests unhandled). None of these WM-owned mirror properties
+ * affect runtime property refresh (desktop/client-info/state are only read at
+ * map time; root properties are ignored by runtime event_property), so skip
+ * their echo notifications here. Client-owned properties (title, class,
+ * hints, protocols, _NET_WM_STATE, ...) are still delivered. */
+static int property_notify_ignored(uint32_t win, uint32_t atom) {
+    if (win == g_host.root) {
+        return atom_name_is(atom, "_NET_CLIENT_LIST")
+            || atom_name_is(atom, "_NET_ACTIVE_WINDOW")
+            || atom_name_is(atom, "_NET_NUMBER_OF_DESKTOPS")
+            || atom_name_is(atom, "_NET_CURRENT_DESKTOP")
+            || atom_name_is(atom, "_NET_DESKTOP_NAMES")
+            || atom_name_is(atom, "_NET_DESKTOP_VIEWPORT")
+            || atom_name_is(atom, "_NET_DESKTOP_GEOMETRY")
+            || atom_name_is(atom, "_NET_WORKAREA");
+    }
+    return atom_name_is(atom, "_NET_WM_DESKTOP")
+        || atom_name_is(atom, "_NET_CLIENT_INFO")
+        || atom_name_is(atom, "WM_STATE");
+}
+
+/* Read one xcb event. Unknown events, and event kinds the Blood backend has
+ * no translation for (errors, configure/reparent/create/selection
+ * notifications, and non-WM-owned MapNotify), are skipped by looping. This
+ * matters because xcb may have already buffered further events in userspace
+ * when we consume one; returning None from the backend for a dropped event
+ * would stop the runtime's drain while the X fd is no longer readable, costing
+ * one poll timeout per dropped event and delaying client MapRequests behind a
+ * burst (for example the ConfigureNotify pairs every animation frame emits).
+ * Returns 1 when `ev` was filled, 0 when the queue is empty. */
 int32_t wm_poll_event(uint64_t handle, WmEvent *ev) {
     (void)handle;
     if (!host_ready() || ev == NULL) return 0;
@@ -226,13 +284,8 @@ int32_t wm_poll_event(uint64_t handle, WmEvent *ev) {
         event_zero(ev);
         int known = 1;
         switch (type) {
-            case 0: { /* error */
-                xcb_generic_error_t *e = (xcb_generic_error_t *)raw;
-                ev->kind = WM_EVENT_ERROR;
-                ev->win = e->resource_id;
-                ev->data[0] = e->error_code;
-                ev->data[1] = e->major_code;
-                ev->data[2] = e->minor_code;
+            case 0: { /* error: no BackendEvent translation; skip */
+                known = 0;
                 break;
             }
             case XCB_BUTTON_PRESS: {
@@ -295,6 +348,28 @@ int32_t wm_poll_event(uint64_t handle, WmEvent *ev) {
             }
             case XCB_MAP_REQUEST: {
                 xcb_map_request_event_t *e = (xcb_map_request_event_t *)raw;
+                xcb_get_window_attributes_reply_t *attrs =
+                    xcb_get_window_attributes_reply(
+                        g_host.conn,
+                        xcb_get_window_attributes(g_host.conn, e->window), NULL);
+                if (attrs == NULL) {
+                    /* The window vanished before we could inspect it. */
+                    known = 0;
+                    break;
+                }
+                int input_only = attrs->_class == XCB_WINDOW_CLASS_INPUT_ONLY;
+                free(attrs);
+                if (input_only) {
+                    /* InputOnly windows have no drawable content and cannot
+                     * carry a frame/tile slot. WMs traditionally leave them
+                     * unmanaged, but a redirected MapRequest still has to be
+                     * granted or the client stays unmapped and stalls. Map it
+                     * directly and keep it out of the managed model. */
+                    xcb_map_window(g_host.conn, e->window);
+                    xcb_flush(g_host.conn);
+                    known = 0;
+                    break;
+                }
                 ev->kind = WM_EVENT_MAP_REQUEST;
                 ev->win = e->window;
                 ev->data[0] = e->parent;
@@ -334,6 +409,10 @@ int32_t wm_poll_event(uint64_t handle, WmEvent *ev) {
             }
             case XCB_PROPERTY_NOTIFY: {
                 xcb_property_notify_event_t *e = (xcb_property_notify_event_t *)raw;
+                if (property_notify_ignored(e->window, e->atom)) {
+                    known = 0;
+                    break;
+                }
                 ev->kind = WM_EVENT_PROPERTY_NOTIFY;
                 ev->win = e->window;
                 ev->atom = e->atom;
@@ -391,64 +470,24 @@ int32_t wm_poll_event(uint64_t handle, WmEvent *ev) {
                 ev->data[1] = e->count;
                 break;
             }
-            case XCB_CONFIGURE_NOTIFY: {
-                xcb_configure_notify_event_t *e = (xcb_configure_notify_event_t *)raw;
-                ev->kind = WM_EVENT_CONFIGURE_NOTIFY;
-                ev->win = e->window;
-                ev->x = e->x;
-                ev->y = e->y;
-                ev->w = (int32_t)e->width;
-                ev->h = (int32_t)e->height;
-                ev->border = e->border_width;
-                ev->atom = e->above_sibling;
-                ev->data[0] = e->event;
-                ev->data[1] = e->override_redirect;
-                break;
-            }
-            case XCB_REPARENT_NOTIFY: {
-                xcb_reparent_notify_event_t *e = (xcb_reparent_notify_event_t *)raw;
-                ev->kind = WM_EVENT_REPARENT_NOTIFY;
-                ev->win = e->window;
-                ev->atom = e->parent;
-                ev->x = e->x;
-                ev->y = e->y;
-                ev->data[0] = e->event;
-                break;
-            }
-            case XCB_CREATE_NOTIFY: {
-                xcb_create_notify_event_t *e = (xcb_create_notify_event_t *)raw;
-                ev->kind = WM_EVENT_CREATE_NOTIFY;
-                ev->win = e->window;
-                ev->atom = e->parent;
-                ev->x = e->x;
-                ev->y = e->y;
-                ev->w = (int32_t)e->width;
-                ev->h = (int32_t)e->height;
-                ev->border = e->border_width;
-                ev->data[0] = e->override_redirect;
-                break;
-            }
-            case XCB_SELECTION_CLEAR: {
-                xcb_selection_clear_event_t *e = (xcb_selection_clear_event_t *)raw;
-                ev->kind = WM_EVENT_SELECTION_CLEAR;
-                ev->win = e->owner;
-                ev->atom = e->selection;
-                ev->data[0] = e->time;
-                break;
-            }
+            case XCB_CONFIGURE_NOTIFY:
+            case XCB_REPARENT_NOTIFY:
+            case XCB_CREATE_NOTIFY:
+            case XCB_SELECTION_CLEAR:
             case XCB_SELECTION_REQUEST: {
-                xcb_selection_request_event_t *e = (xcb_selection_request_event_t *)raw;
-                ev->kind = WM_EVENT_SELECTION_REQUEST;
-                ev->win = e->owner;
-                ev->atom = e->selection;
-                ev->data[0] = e->requestor;
-                ev->data[1] = e->target;
-                ev->data[2] = e->property;
-                ev->data[3] = e->time;
+                /* No BackendEvent translation: skip rather than returning a
+                 * dropped event that would still incur a poll timeout. */
+                known = 0;
                 break;
             }
             case XCB_MAP_NOTIFY: {
                 xcb_map_notify_event_t *e = (xcb_map_notify_event_t *)raw;
+                if (!window_is_ours_event(e->window)) {
+                    /* Client/override-redirect mapping: dropped by the
+                     * backend translation; skip without a poll stall. */
+                    known = 0;
+                    break;
+                }
                 ev->kind = WM_EVENT_MAP_NOTIFY;
                 ev->win = e->window;
                 ev->data[0] = e->event;

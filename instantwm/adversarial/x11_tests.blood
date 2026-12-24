@@ -1,0 +1,1430 @@
+namespace instantwm
+
+// Adversarial X11 client robustness wave (docs/ADVERSARIAL-X11.md).
+//
+// Native tests compile test_clients/adv_x11.c into a temp directory and run
+// the real clients against X11Backend/runtime under Xvfb. They cover
+// override-redirect popups, InputOnly windows, absurd/ICCCM size hints,
+// transient/modal dialogs, pre-map EWMH state, urgency, focus stealing,
+// protocol-less/take-focus clients, map/unmap/destroy storms, property churn,
+// malformed client messages, ARGB/shape/borderless/multi-toplevel clients,
+// pointer/keyboard grabs and self-resize/configure storms.
+//
+// The first pure test runs on the VM engine too: absurd WM_NORMAL_HINTS words
+// must never trap the layout arithmetic.
+
+// ---------------------------------------------------------------------------
+// Pure model/layout regressions
+// ---------------------------------------------------------------------------
+
+fn advx11_layout_state() -> CoreState {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 3u32
+    let model = Model.new()
+    let monitor = Monitor.new(
+        1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 1280i32, h: 800i32 },
+        tag_template(cfg.tags.clone()),
+    )
+    monitor.bar_height = 30i32
+    model.monitors.push(monitor)
+    model.selected_mon = 1u64
+    model.next_mon_id = 2u64
+    CoreState.new(move model, move cfg)
+}
+
+test "adversarial absurd size hints never overflow layout arithmetic" {
+    let s = advx11_layout_state()
+    let a = Client.new(10u32)
+    a.tags = tag_raw(tag_single(1))
+    // Legal 32-bit WM_NORMAL_HINTS words: INT32_MAX min/max/base/increment
+    // used to trap integer_overflow in min_slot_size_gated.
+    a.size_hints_valid = true
+    a.size_hints = SizeHints {
+        min_width: 2147483647i32,
+        min_height: 2147483647i32,
+        max_width: 2147483647i32,
+        max_height: 2147483647i32,
+        base_width: 2147483647i32,
+        base_height: 2147483647i32,
+        width_inc: 2147483647i32,
+        height_inc: 2147483647i32,
+    }
+    let b = Client.new(11u32)
+    b.tags = tag_raw(tag_single(1))
+    let _ = Model.add_client(mut s.model, 1u64, move a)
+    let _ = Model.add_client(mut s.model, 1u64, move b)
+    // Two tiled leaves with an absurd minimum: the constrained solve falls
+    // back to the unconstrained slot partition, and no arithmetic traps.
+    let work = Monitor.work_rect(s.model.monitors[0])
+    let plan = arrange_monitor(mut s.model, 1u64, GapConfig.default(), 3i32, true)
+    assert plan.moves.len() == 2u64
+    for mv in plan.moves.view_of() {
+        let r = mv.rect
+        assert r.w >= 1i32 && r.h >= 1i32
+        assert r.x >= work.x && r.y >= work.y
+        assert r.x + r.w <= work.x + work.w && r.y + r.h <= work.y + work.h
+    }
+    // Snap path also runs SizeHints.constrain: INT32_MIN-ish base/min/inc
+    // fields must be clamped before the subtract/add math.
+    let s2 = advx11_layout_state()
+    let c = Client.new(20u32)
+    c.tags = tag_raw(tag_single(1))
+    c.mode.placement = .Floating
+    c.mode.presentation = .Normal
+    c.snap = .Left
+    c.size_hints_valid = true
+    c.size_hints = SizeHints {
+        min_width: 2147483647i32,
+        min_height: 2147483647i32,
+        max_width: 2147483647i32,
+        max_height: 2147483647i32,
+        base_width: 0i32 - 2147483647i32,
+        base_height: 0i32 - 2147483647i32,
+        width_inc: 2147483647i32,
+        height_inc: 2147483647i32,
+    }
+    let _ = Model.add_client(mut s2.model, 1u64, move c)
+    let work2 = Monitor.work_rect(s2.model.monitors[0])
+    let snap_plan = arrange_monitor(mut s2.model, 1u64, GapConfig.default(), 3i32, true)
+    for mv in snap_plan.moves.view_of() {
+        assert mv.rect.w >= 1i32 && mv.rect.h >= 1i32
+        assert mv.rect.x >= work2.x && mv.rect.x + mv.rect.w <= work2.x + work2.w
+    }
+    assert Model.invariant_violations(s.model).is_empty()
+    assert Model.invariant_violations(s2.model).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Native X11 client helpers
+// ---------------------------------------------------------------------------
+
+fn advx11_source_path() -> str needs { std.sys.Fs } {
+    let a = try { std.sys.Fs.exists("test_clients/adv_x11.c")? } catch { std.sys.IoError { .. } => false }
+    if a { return "test_clients/adv_x11.c" }
+    let b = try { std.sys.Fs.exists("instantwm/test_clients/adv_x11.c")? } catch { std.sys.IoError { .. } => false }
+    if b { return "instantwm/test_clients/adv_x11.c" }
+    ""
+}
+
+fn advx11_compile(source: str, bin: str) -> bool needs { std.sys.Process } {
+    if source.is_empty() { return false }
+    let cmd = std.sys.command("gcc")
+    std.sys.arg(mut cmd, "-std=c11")
+    std.sys.arg(mut cmd, "-O2")
+    std.sys.arg(mut cmd, source.clone())
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, bin.clone())
+    std.sys.arg(mut cmd, "-lX11")
+    std.sys.arg(mut cmd, "-lXext")
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+fn advx11_spawn(bin: str, args: Vec<str>, report_path: str) -> u64
+    needs { std.sys.Process, std.sys.Stdio } {
+    if args.is_empty() { return 0u64 }
+    let cmd = std.sys.command(bin.clone())
+    for a in args.view_of() {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    std.sys.arg(mut cmd, "--report")
+    std.sys.arg(mut cmd, report_path.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(pid) => pid.to_u64(),
+            .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                std.sys.IoChild.abort(move leaked)
+                0u64
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+}
+
+fn advx11_kill(pid: u64) needs { std.sys.Process } {
+    if pid == 0u64 { return }
+    let _ = try { std.sys.Process.kill(pid, 15i32)? } catch { std.os.Errno { .. } => () }
+}
+
+fn advx11_kill_vec(pids: Vec<u64>) needs { std.sys.Process } {
+    for pid in pids.view_of() { advx11_kill(pid.clone()) }
+}
+
+fn advx11_path(tmp: std.test.TempDir, name: str) -> str needs { std.sys.Fs } {
+    try {
+        std.test.TempDir.join(tmp, name.clone())?
+    } catch {
+        _ => "",
+    }
+}
+
+fn advx11_spawn_many(
+    bin: str, specs: Vec<Vec<str>>, tmp: std.test.TempDir, prefix: str,
+) -> (Vec<u64>, Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let pids: Vec<u64> = []
+    let reports: Vec<str> = []
+    let i: u64 = 0
+    while i < specs.len() {
+        let rep = advx11_path(tmp, "${prefix}${i}.report")
+        let pid = advx11_spawn(bin.clone(), specs[i].clone(), rep.clone())
+        if pid != 0u64 {
+            pids.push(pid)
+            reports.push(rep)
+        }
+        i += 1u64
+    }
+    (pids, reports)
+}
+
+fn advx11_report(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+fn advx11_wait_report(path: str, needle: str, tries: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0
+    while i < tries {
+        if advx11_report(path.clone()).contains(needle.clone()) { return true }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        i += 1u64
+    }
+    false
+}
+
+fn advx11_wins_for_role(text: str, role: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for line in text.lines().view_of() {
+        let parts = line.split(" ")
+        if parts.len() >= 3u64 && parts[0] == "WIN" && parts[2] == role {
+            let parsed: u64 = try { std.num.parse_u64(parts[1].clone())? } catch { _ => 0u64 }
+            if parsed != 0u64 { out.push(parsed.to_u32()) }
+        }
+    }
+    out
+}
+
+fn advx11_all_wins(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for line in text.lines().view_of() {
+        let parts = line.split(" ")
+        if parts.len() >= 3u64 && parts[0] == "WIN" {
+            let parsed: u64 = try { std.num.parse_u64(parts[1].clone())? } catch { _ => 0u64 }
+            if parsed != 0u64 { out.push(parsed.to_u32()) }
+        }
+    }
+    out
+}
+
+fn advx11_runtime(scr: WmScreen) -> Runtime {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    cfg.tags.count = 3u32
+    let model = Model.new()
+    let monitor = Monitor.new(
+        1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: scr.width, h: scr.height },
+        tag_template(cfg.tags.clone()),
+    )
+    monitor.bar_height = 30i32
+    model.monitors.push(monitor)
+    model.selected_mon = 1u64
+    model.next_mon_id = 2u64
+    let state = CoreState.new(move model, move cfg)
+    Runtime.new(move state, StatusSource.new(), IpcServer.empty())
+}
+
+fn advx11_pump(mut rt: Runtime, root: u32, rounds: u64)
+    needs { XcbHost, Backend, std.sys.Process, std.sys.Stdio } {
+    let r: u64 = 0
+    while r < rounds {
+        let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+        let _ = XcbHost.get_geometry(root.to_u64(), mut g)
+        let guard: u64 = 0
+        loop {
+            match Backend.next_event() {
+                .Some(ev) => {
+                    let fx = handle_event(mut rt, ev)
+                    apply_effects(fx)
+                }
+                .None => break,
+            }
+            guard += 1u64
+            if guard > 512u64 { break }
+        }
+        if rt.dirty_layout {
+            let fx = layout_all(mut rt.state)
+            apply_effects(fx)
+            rt.dirty_layout = false
+        }
+        apply_animated_visibility(rt)
+        Backend.sync_ewmh(ewmh_snapshot(rt.state.clone(), Backend.screen_rect()))
+        Backend.flush()
+        r += 1u64
+    }
+}
+
+fn advx11_wait_managed(
+    mut rt: Runtime, root: u32, want: u64, tries: u64,
+) -> bool needs { XcbHost, Backend, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let i: u64 = 0
+    while i < tries {
+        advx11_pump(mut rt, root, 1u64)
+        if Model.client_count(rt.state.model) >= want { return true }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        i += 1u64
+    }
+    false
+}
+
+fn advx11_wait_count(
+    mut rt: Runtime, root: u32, want: u64, tries: u64,
+) -> bool needs { XcbHost, Backend, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let i: u64 = 0
+    while i < tries {
+        advx11_pump(mut rt, root, 1u64)
+        if Model.client_count(rt.state.model) == want { return true }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        i += 1u64
+    }
+    false
+}
+
+fn advx11_model_has(rt: Runtime, win: u32) -> bool {
+    Model.client_location(rt.state.model, win).is_some()
+}
+
+fn advx11_assert_client_geometry(rt: Runtime, win: u32) needs { XcbHost } {
+    let c = match CoreState.client(rt.state.clone(), win) {
+        .Some(c) => c,
+        .None => { assert false; return }
+    }
+    let (mi, _) = match Model.client_location(rt.state.model, win) {
+        .Some(v) => v,
+        .None => { assert false; (0u64, 0u64) },
+    }
+    let mon = match rt.state.model.monitors.get_cloned(mi) {
+        .Some(m) => m,
+        .None => Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, []),
+    }
+    let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+    assert XcbHost.get_geometry(win.to_u64(), mut g) == 1
+    if ClientMode.is_true_fullscreen(c.mode) {
+        // Fullscreen presentation fills the whole monitor while the model
+        // keeps the underlying tiled rect for restore.
+        assert g.x == mon.rect.x && g.y == mon.rect.y
+        assert g.w == mon.rect.w && g.h == mon.rect.h
+        assert g.border == 0i32
+    } else {
+        assert g.x == c.geo.x && g.y == c.geo.y
+        assert g.w == c.geo.w && g.h == c.geo.h
+        assert g.border == c.border_width
+    }
+    assert c.geo.w >= 1i32 && c.geo.h >= 1i32
+    let attrs: WmWinAttrs = WmWinAttrs { class: 0i32, override_redirect: 0u8, mapped: 0u8, pad: [0u8; 2] }
+    assert XcbHost.get_window_attributes(win.to_u64(), mut attrs) == 1
+    if !c.is_hidden { assert attrs.mapped != 0u8 }
+}
+
+fn advx11_assert_sane(rt: Runtime, h: u64, root: u32) needs { XcbHost } {
+    assert Model.invariant_violations(rt.state.model).is_empty()
+    let m = rt.state.model
+    for mon in m.monitors.view_of() {
+        match mon.selected {
+            .Some(w) => assert Model.client_location(m, w).is_some(),
+            .None => {}
+        }
+        for c in mon.clients.view_of() {
+            advx11_assert_client_geometry(rt, c.win)
+        }
+    }
+    // Selected window equals real X input focus and _NET_ACTIVE_WINDOW.
+    let focus_win = XcbHost.get_focus(h)
+    let active_atom = XcbHost.intern_atom(h, b"_NET_ACTIVE_WINDOW")
+    let active_buf: [u32; 1] = [0u32]
+    let active_n = XcbHost.get_property32(root.to_u64(), active_atom, mut active_buf)
+    match rt.state.selected_window() {
+        .Some(w) => {
+            assert focus_win == w.to_u64()
+            assert active_n == 1u32 && active_buf[0] == w
+        }
+        .None => {
+            assert focus_win == 0u64
+            assert active_n == 0u32
+        }
+    }
+    // _NET_CLIENT_LIST mirrors exactly the managed clients.
+    let list_atom = XcbHost.intern_atom(h, b"_NET_CLIENT_LIST")
+    let list_buf: [u32; 64] = [0u32; 64]
+    let list_n = XcbHost.get_property32(root.to_u64(), list_atom, mut list_buf)
+    let count = Model.client_count(m)
+    assert list_n.to_u64() == count
+    if count <= 64u64 {
+        let i: u64 = 0
+        while i < count {
+            let find: u64 = 0
+            while find < list_n.to_u64() {
+                if list_buf[find] == m.monitors[0].clients[i].win { break }
+                find += 1u64
+            }
+            assert find < list_n.to_u64()
+            i += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native adversarial X11 tests (Xvfb)
+// ---------------------------------------------------------------------------
+
+test "adversarial x11 override-redirect input-only and focus steals stay unmanaged" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        let tmp = std.test.TempDir.with_prefix("advx11-focus")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bin = advx11_path(tmp, "adv_x11")
+        let source = advx11_source_path()
+        if !advx11_compile(source, bin.clone()) { assert false; return }
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = advx11_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+
+            let base_rep = advx11_path(tmp, "base.report")
+            let base = advx11_spawn(bin.clone(), [
+                "window", "--class", "AdvBase", "--title", "base",
+                "--x", "100", "--y", "100", "--w", "300", "--h", "200",
+            ], base_rep.clone())
+            assert base != 0u64
+            defer { advx11_kill(base) }
+            assert advx11_wait_managed(mut rt, scr.root, 1u64, 400u64)
+            assert advx11_wait_report(base_rep.clone(), "READY", 100u64)
+            advx11_pump(mut rt, scr.root, 2u64)
+            let base_win = match advx11_all_wins(advx11_report(base_rep.clone())).get_cloned(0u64) {
+                .Some(w) => w,
+                .None => { assert false; 0u32 },
+            }
+            assert base_win != 0u32
+            assert rt.state.selected_window() == Option<u32>.Some(base_win)
+            advx11_assert_sane(rt, h, scr.root)
+
+            // Override-redirect popup storm: maps/unmaps and repeatedly calls
+            // XSetInputFocus on itself; it must never be adopted or take focus.
+            let popup_rep = advx11_path(tmp, "popup.report")
+            let popup_pid = advx11_spawn(bin.clone(), [
+                "popupstorm", "8", "--class", "AdvPopup", "--title", "popup",
+            ], popup_rep.clone())
+            assert popup_pid != 0u64
+            defer { advx11_kill(popup_pid) }
+            assert advx11_wait_report(popup_rep.clone(), "READY", 400u64)
+            let popup_win = match advx11_all_wins(advx11_report(popup_rep.clone())).get_cloned(0u64) {
+                .Some(w) => w,
+                .None => { assert false; 0u32 },
+            }
+            advx11_pump(mut rt, scr.root, 3u64)
+            assert popup_win != 0u32
+            assert Model.client_location(rt.state.model, popup_win).is_none()
+            let popup_attrs: WmWinAttrs = WmWinAttrs { class: 0i32, override_redirect: 0u8, mapped: 0u8, pad: [0u8; 2] }
+            assert XcbHost.get_window_attributes(popup_win.to_u64(), mut popup_attrs) == 1
+            assert popup_attrs.override_redirect != 0u8
+            assert popup_attrs.mapped != 0u8
+            let popup_geo: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            assert XcbHost.get_geometry(popup_win.to_u64(), mut popup_geo) == 1
+            assert popup_geo.border == 0i32
+
+            // InputOnly top level: MapRequest is granted directly, never
+            // decorated/focused/managed, and an explicit focus steal fails.
+            let io_rep = advx11_path(tmp, "io.report")
+            let io_pid = advx11_spawn(bin.clone(), [
+                "window", "--input-only", "--steal-focus", "--class", "AdvInput",
+                "--title", "input-only", "--x", "180", "--y", "180", "--w", "200", "--h", "140",
+            ], io_rep.clone())
+            assert io_pid != 0u64
+            defer { advx11_kill(io_pid) }
+            assert advx11_wait_report(io_rep.clone(), "READY", 400u64)
+            let io_win = match advx11_all_wins(advx11_report(io_rep.clone())).get_cloned(0u64) {
+                .Some(w) => w,
+                .None => { assert false; 0u32 },
+            }
+            advx11_pump(mut rt, scr.root, 3u64)
+            assert io_win != 0u32
+            assert Model.client_location(rt.state.model, io_win).is_none()
+            let io_attrs: WmWinAttrs = WmWinAttrs { class: 0i32, override_redirect: 0u8, mapped: 0u8, pad: [0u8; 2] }
+            assert XcbHost.get_window_attributes(io_win.to_u64(), mut io_attrs) == 1
+            assert io_attrs.class == 2i32 // InputOnly granted map
+            assert io_attrs.mapped != 0u8
+            assert io_attrs.override_redirect == 0u8
+            let io_geo: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            assert XcbHost.get_geometry(io_win.to_u64(), mut io_geo) == 1
+            assert io_geo.border == 0i32
+            assert io_geo.w == 200i32 && io_geo.h == 140i32
+            let wm_state = XcbHost.intern_atom(h, b"WM_STATE")
+            let st: [u32; 2] = [0u32; 2]
+            assert XcbHost.get_property32(io_win.to_u64(), wm_state, mut st) == 0u32
+            let desktop = XcbHost.intern_atom(h, b"_NET_WM_DESKTOP")
+            let dk: [u32; 2] = [0u32; 2]
+            assert XcbHost.get_property32(io_win.to_u64(), desktop, mut dk) == 0u32
+
+            // never-focus + urgency + focus steal: stays managed but never
+            // takes focus; its urgency bit is retained until focused.
+            let nf_rep = advx11_path(tmp, "nf.report")
+            let nf_pid = advx11_spawn(bin.clone(), [
+                "window", "--never-focus", "--steal-focus", "--urgent",
+                "--class", "AdvNeverFocus", "--title", "never-focus",
+                "--x", "200", "--y", "200", "--w", "210", "--h", "130",
+            ], nf_rep.clone())
+            assert nf_pid != 0u64
+            defer { advx11_kill(nf_pid) }
+            assert advx11_wait_report(nf_rep.clone(), "READY", 400u64)
+            let nf_win = match advx11_all_wins(advx11_report(nf_rep.clone())).get_cloned(0u64) {
+                .Some(w) => w,
+                .None => { assert false; 0u32 },
+            }
+            assert advx11_wait_managed(mut rt, scr.root, 2u64, 400u64)
+            advx11_pump(mut rt, scr.root, 3u64)
+            assert nf_win != 0u32
+            assert Model.client_location(rt.state.model, nf_win).is_some()
+            let nf = match CoreState.client(rt.state.clone(), nf_win) { .Some(c) => c, .None => { assert false; Client.new(0u32) } }
+            assert nf.never_focus && nf.is_urgent
+            // Focus stayed on the base client despite all three steal attempts.
+            assert rt.state.selected_window() == Option<u32>.Some(base_win)
+            assert XcbHost.get_focus(h) == base_win.to_u64()
+            let nf_props = Backend.read_props(nf_win)
+            assert nf_props.never_focus && nf_props.urgent
+            advx11_assert_sane(rt, h, scr.root)
+
+            // The WM still handles the next client promptly.
+            let ping_rep = advx11_path(tmp, "ping.report")
+            let ping_pid = advx11_spawn(bin.clone(), [
+                "window", "--class", "AdvPing", "--title", "ping",
+                "--x", "40", "--y", "80", "--w", "180", "--h", "120",
+            ], ping_rep.clone())
+            assert ping_pid != 0u64
+            defer { advx11_kill(ping_pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 3u64, 400u64)
+            advx11_pump(mut rt, scr.root, 2u64)
+            let ping_win = match advx11_all_wins(advx11_report(ping_rep.clone())).get_cloned(0u64) {
+                .Some(w) => w,
+                .None => { assert false; 0u32 },
+            }
+            assert ping_win != 0u32
+            assert rt.state.selected_window() == Option<u32>.Some(ping_win)
+            advx11_assert_sane(rt, h, scr.root)
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "adversarial x11 absurd hints tiny bare bad-title borderless clients stay bounded" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        let tmp = std.test.TempDir.with_prefix("advx11-hints")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bin = advx11_path(tmp, "adv_x11")
+        if !advx11_compile(advx11_source_path(), bin.clone()) { assert false; return }
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = advx11_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+
+            let specs: Vec<Vec<str>> = [
+                ["window", "--class", "AdvHugeMin", "--raw-hints", "16,0,0,0,0,2147483647,2147483647,0,0,0,0,0,0,0,0,0,0,0", "--x", "20", "--y", "70", "--w", "180", "--h", "120"],
+                ["window", "--class", "AdvHugeFixed", "--raw-hints", "48,0,0,0,0,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647", "--x", "30", "--y", "80", "--w", "200", "--h", "140"],
+                ["window", "--class", "AdvOne", "--x", "40", "--y", "90", "--w", "1", "--h", "1"],
+                ["window", "--no-class", "--no-title", "--no-name", "--x", "50", "--y", "100", "--w", "120", "--h", "80"],
+                ["window", "--bad-title", "--class", "AdvBadTitle", "--x", "60", "--y", "110", "--w", "210", "--h", "130"],
+                ["window", "--borderless", "--class", "AdvBorderless", "--x", "70", "--y", "120", "--w", "240", "--h", "160"],
+                ["window", "--class", "AdvFixed", "--raw-hints", "48,0,0,0,0,300,200,300,200,0,0,0,0,0,0,0,0,0", "--x", "80", "--y", "130", "--w", "100", "--h", "100"],
+                ["window", "--class", "AdvInc", "--raw-hints", "112,0,0,0,0,100,100,500,400,20,10,0,0,0,0,0,0,0", "--x", "90", "--y", "140", "--w", "150", "--h", "110"],
+                ["window", "--class", "AdvAspect", "--raw-hints", "128,0,0,0,0,0,0,0,0,0,0,16,9,16,9,0,0,0", "--x", "100", "--y", "150", "--w", "180", "--h", "120"],
+                ["window", "--class", "AdvMalformedHints", "--raw-hints", "1,2,3,50", "--hints-format", "8", "--x", "110", "--y", "160", "--w", "160", "--h", "100"],
+                ["window", "--class", "AdvNegPos", "--x", "-500", "--y", "-400", "--w", "200", "--h", "150"],
+                ["window", "--class", "AdvHugeTitle", "--title-len", "4000", "--x", "120", "--y", "170", "--w", "170", "--h", "110"],
+            ]
+            let spawned = advx11_spawn_many(bin.clone(), specs.clone(), tmp, "c")
+            let pids = spawned.0
+            let reports = spawned.1
+            assert pids.len() == specs.len() && reports.len() == specs.len()
+            defer { advx11_kill_vec(pids.clone()) }
+            let want = specs.len()
+            assert advx11_wait_managed(mut rt, scr.root, want, 1600u64)
+            // Wait until every client has reported its window id and READY.
+            let ready = false
+            let tries: u64 = 0
+            while tries < 400u64 && !ready {
+                advx11_pump(mut rt, scr.root, 1u64)
+                let all_ready = true
+                for rep in reports.view_of() {
+                    if !advx11_report(rep.clone()).contains("READY") { all_ready = false }
+                }
+                if all_ready { ready = true }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                tries += 1u64
+            }
+            assert ready
+            advx11_pump(mut rt, scr.root, 2u64)
+            assert Model.client_count(rt.state.model) == want
+            let wins: Vec<u32> = []
+            for rep in reports.view_of() {
+                for w in advx11_all_wins(advx11_report(rep.clone())).view_of() {
+                    wins.push(w.clone())
+                }
+            }
+            assert wins.len() == want
+            // Every managed client is bounded, mapped, and matches the model.
+            let monitor = match rt.state.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => { assert false; Monitor.new(0u64, 0i32, "", Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }, []) } }
+            let work = Monitor.work_rect(monitor)
+            for w in wins.view_of() {
+                let c = match CoreState.client(rt.state.clone(), w.clone()) { .Some(c) => c, .None => { assert false; Client.new(0u32) } }
+                assert c.geo.w >= 1i32 && c.geo.h >= 1i32
+                assert c.geo.x >= work.x && c.geo.y >= work.y
+                assert c.geo.x + c.geo.w <= work.x + work.w
+                assert c.geo.y + c.geo.h <= work.y + work.h
+                assert c.border_width >= 0i32 && c.border_width <= 8i32
+                advx11_assert_client_geometry(rt, w.clone())
+            }
+            let huge_win = match advx11_wins_for_role(advx11_report(reports[0].clone()), "main").get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            if huge_win != 0u32 {
+                let c = match CoreState.client(rt.state.clone(), huge_win) { .Some(c) => c, .None => Client.new(0u32) }
+                assert c.size_hints_valid
+                assert c.size_hints.min_width == 2147483647i32
+            }
+            let fixed_win = match advx11_wins_for_role(advx11_report(reports[6].clone()), "main").get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            if fixed_win != 0u32 {
+                let c = match CoreState.client(rt.state.clone(), fixed_win) { .Some(c) => c, .None => Client.new(0u32) }
+                assert c.mode.placement == .Floating
+                assert c.is_fixed_size
+            }
+            let bare_win = match advx11_wins_for_role(advx11_report(reports[3].clone()), "main").get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            if bare_win != 0u32 {
+                assert advx11_model_has(rt, bare_win)
+            }
+            let borderless_win = match advx11_wins_for_role(advx11_report(reports[5].clone()), "main").get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            if borderless_win != 0u32 {
+                let c = match CoreState.client(rt.state.clone(), borderless_win) { .Some(c) => c, .None => Client.new(0u32) }
+                assert c.is_borderless && c.border_width == 0i32
+            }
+            let bad_title_win = match advx11_wins_for_role(advx11_report(reports[4].clone()), "main").get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            if bad_title_win != 0u32 {
+                let c = match CoreState.client(rt.state.clone(), bad_title_win) { .Some(c) => c, .None => Client.new(0u32) }
+                assert !c.title.is_empty()
+            }
+            let inc_win = match advx11_wins_for_role(advx11_report(reports[7].clone()), "main").get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            if inc_win != 0u32 {
+                let c = match CoreState.client(rt.state.clone(), inc_win) { .Some(c) => c, .None => Client.new(0u32) }
+                assert c.size_hints_valid
+                assert c.size_hints.width_inc == 20i32 && c.size_hints.height_inc == 10i32
+                assert c.size_hints.max_width == 500i32 && c.size_hints.max_height == 400i32
+            }
+            let aspect_win = match advx11_wins_for_role(advx11_report(reports[8].clone()), "main").get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            if aspect_win != 0u32 {
+                let c = match CoreState.client(rt.state.clone(), aspect_win) { .Some(c) => c, .None => Client.new(0u32) }
+                assert c.mode.placement == .Tiling
+                assert c.geo.w >= 1i32 && c.geo.h >= 1i32
+            }
+            let neg_win = match advx11_wins_for_role(advx11_report(reports[10].clone()), "main").get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            if neg_win != 0u32 {
+                let c = match CoreState.client(rt.state.clone(), neg_win) { .Some(c) => c, .None => Client.new(0u32) }
+                assert c.geo.x >= work.x && c.geo.y >= work.y
+            }
+            // Bar paint handles empty/invalid/long titles without X errors.
+            paint_bars(mut rt.state)
+            Backend.flush()
+            advx11_pump(mut rt, scr.root, 1u64)
+            advx11_assert_sane(rt, h, scr.root)
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "adversarial x11 transient modal dialog focus returns to parent" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        let tmp = std.test.TempDir.with_prefix("advx11-dialog")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bin = advx11_path(tmp, "adv_x11")
+        if !advx11_compile(advx11_source_path(), bin.clone()) { assert false; return }
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = advx11_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            let rep = advx11_path(tmp, "dialog.report")
+            let pid = advx11_spawn(bin.clone(), ["dialog", "--modal"], rep.clone())
+            assert pid != 0u64
+            defer { advx11_kill(pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 2u64, 800u64)
+            advx11_pump(mut rt, scr.root, 3u64)
+            let text = advx11_report(rep.clone())
+            let parent = match advx11_wins_for_role(text.clone(), "parent").get_cloned(0u64) { .Some(w) => w, .None => { assert false; 0u32 } }
+            let dialog = match advx11_wins_for_role(text.clone(), "dialog").get_cloned(0u64) { .Some(w) => w, .None => { assert false; 0u32 } }
+            assert parent != 0u32 && dialog != 0u32
+            let pc = match CoreState.client(rt.state.clone(), parent) { .Some(c) => c, .None => Client.new(0u32) }
+            let dc = match CoreState.client(rt.state.clone(), dialog) { .Some(c) => c, .None => Client.new(0u32) }
+            assert pc.mode.placement == .Tiling
+            assert dc.mode.placement == .Floating
+            assert dc.transient_for == Option<u32>.Some(parent)
+            assert dc.is_modal
+            assert rt.state.selected_window() == Option<u32>.Some(dialog)
+            advx11_assert_sane(rt, h, scr.root)
+
+            // Withdrawing the modal dialog returns focus to its parent.
+            let _ = XcbHost.unmap(dialog.to_u64())
+            Backend.flush()
+            assert advx11_wait_count(mut rt, scr.root, 1u64, 600u64)
+            advx11_pump(mut rt, scr.root, 2u64)
+            assert !advx11_model_has(rt, dialog)
+            assert rt.state.selected_window() == Option<u32>.Some(parent)
+            advx11_assert_sane(rt, h, scr.root)
+
+            // Non-modal transient/dialog child: floats and takes focus, then
+            // returns focus on withdrawal.
+            let child_rep = advx11_path(tmp, "child.report")
+            let child_args: Vec<str> = [
+                "window", "--class", "AdvTransient", "--title", "transient",
+                "--x", "300", "--y", "200", "--w", "220", "--h", "140",
+                "--transient", "${parent}", "--dialog-type",
+            ]
+            let child_pid = advx11_spawn(bin.clone(), child_args, child_rep.clone())
+            assert child_pid != 0u64
+            defer { advx11_kill(child_pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 2u64, 600u64)
+            advx11_pump(mut rt, scr.root, 3u64)
+            let child = match advx11_all_wins(advx11_report(child_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => { assert false; 0u32 } }
+            assert child != 0u32
+            let cc = match CoreState.client(rt.state.clone(), child) { .Some(c) => c, .None => Client.new(0u32) }
+            assert cc.mode.placement == .Floating
+            assert cc.transient_for == Option<u32>.Some(parent)
+            assert rt.state.selected_window() == Option<u32>.Some(child)
+            advx11_assert_sane(rt, h, scr.root)
+            let _ = XcbHost.unmap(child.to_u64())
+            Backend.flush()
+            assert advx11_wait_count(mut rt, scr.root, 1u64, 600u64)
+            advx11_pump(mut rt, scr.root, 2u64)
+            assert rt.state.selected_window() == Option<u32>.Some(parent)
+            advx11_assert_sane(rt, h, scr.root)
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "adversarial x11 pre-map states urgency take-focus and close protocols" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        let tmp = std.test.TempDir.with_prefix("advx11-state")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bin = advx11_path(tmp, "adv_x11")
+        if !advx11_compile(advx11_source_path(), bin.clone()) { assert false; return }
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = advx11_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            let fs_rep = advx11_path(tmp, "fs.report")
+            let fs_pid = advx11_spawn(bin.clone(), [
+                "window", "--class", "AdvFullscreen", "--title", "fullscreen",
+                "--x", "50", "--y", "50", "--w", "300", "--h", "200",
+                "--state", "fullscreen",
+            ], fs_rep.clone())
+            assert fs_pid != 0u64
+            defer { advx11_kill(fs_pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 1u64, 600u64)
+            advx11_pump(mut rt, scr.root, 3u64)
+            let fs_win = match advx11_all_wins(advx11_report(fs_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => { assert false; 0u32 } }
+            assert fs_win != 0u32
+            let fc = match CoreState.client(rt.state.clone(), fs_win) { .Some(c) => c, .None => Client.new(0u32) }
+            assert ClientMode.is_true_fullscreen(fc.mode)
+            assert fc.border_width == 0i32
+            let fs_geo: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            assert XcbHost.get_geometry(fs_win.to_u64(), mut fs_geo) == 1
+            assert fs_geo.x == 0i32 && fs_geo.y == 0i32
+            assert fs_geo.w == scr.width && fs_geo.h == scr.height
+            assert fs_geo.border == 0i32
+            advx11_assert_sane(rt, h, scr.root)
+
+            // above/below pre-map states: still adopted safely (no crash and
+            // no loss of model/focus consistency; stacking policy is noted in
+            // docs/ADVERSARIAL-X11.md as a question).
+            let above_rep = advx11_path(tmp, "above.report")
+            let above_pid = advx11_spawn(bin.clone(), [
+                "window", "--class", "AdvAbove", "--title", "above",
+                "--x", "100", "--y", "100", "--w", "220", "--h", "150",
+                "--state", "above",
+            ], above_rep.clone())
+            assert above_pid != 0u64
+            defer { advx11_kill(above_pid) }
+            let below_rep = advx11_path(tmp, "below.report")
+            let below_pid = advx11_spawn(bin.clone(), [
+                "window", "--class", "AdvBelow", "--title", "below",
+                "--x", "120", "--y", "120", "--w", "220", "--h", "150",
+                "--state", "below",
+            ], below_rep.clone())
+            assert below_pid != 0u64
+            defer { advx11_kill(below_pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 3u64, 800u64)
+            advx11_pump(mut rt, scr.root, 3u64)
+            let above_win = match advx11_all_wins(advx11_report(above_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            let below_win = match advx11_all_wins(advx11_report(below_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            assert above_win != 0u32 && below_win != 0u32
+            assert advx11_model_has(rt, above_win) && advx11_model_has(rt, below_win)
+            advx11_assert_sane(rt, h, scr.root)
+
+            // WM_TAKE_FOCUS is delivered to an advertising client; close only
+            // sends WM_DELETE_WINDOW when advertised.
+            let tf_rep = advx11_path(tmp, "tf.report")
+            let tf_pid = advx11_spawn(bin.clone(), [
+                "closecheck", "--take-focus", "--class", "AdvTakeFocus",
+                "--title", "take-focus", "--x", "140", "--y", "140", "--w", "230", "--h", "150",
+            ], tf_rep.clone())
+            assert tf_pid != 0u64
+            defer { advx11_kill(tf_pid) }
+            let nodelete_rep = advx11_path(tmp, "nodelete.report")
+            let nodelete_pid = advx11_spawn(bin.clone(), [
+                "closecheck", "--no-protocols", "--class", "AdvNoDelete",
+                "--title", "no-protocols", "--x", "160", "--y", "160", "--w", "230", "--h", "150",
+            ], nodelete_rep.clone())
+            assert nodelete_pid != 0u64
+            defer { advx11_kill(nodelete_pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 5u64, 1000u64)
+            advx11_pump(mut rt, scr.root, 3u64)
+            let tf_win = match advx11_all_wins(advx11_report(tf_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            let nd_win = match advx11_all_wins(advx11_report(nodelete_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            assert tf_win != 0u32 && nd_win != 0u32
+            assert advx11_wait_report(tf_rep.clone(), "WM_TAKE_FOCUS", 100u64)
+            // The client without WM_PROTOCOLS is still managed and untouched
+            // by CloseGraceful; the normal client receives its delete request.
+            Backend.apply(.CloseGraceful(nd_win))
+            Backend.apply(.CloseGraceful(tf_win))
+            Backend.flush()
+            advx11_pump(mut rt, scr.root, 2u64)
+            assert advx11_wait_report(tf_rep.clone(), "WM_DELETE_WINDOW", 100u64)
+            assert !advx11_report(nodelete_rep.clone()).contains("WM_DELETE_WINDOW")
+            assert advx11_model_has(rt, tf_win)
+            advx11_assert_sane(rt, h, scr.root)
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "adversarial x11 pre-map maximized client adopts in the floating lens" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        let tmp = std.test.TempDir.with_prefix("advx11-max")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bin = advx11_path(tmp, "adv_x11")
+        if !advx11_compile(advx11_source_path(), bin.clone()) { assert false; return }
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = advx11_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            let tags = tag_single(1)
+            let pt = Monitor.per_tag_for(mut rt.state.model.monitors[0], tags)
+            pt.presentation = .Floating
+            let _ = store_per_tag_tree(mut rt.state.model, 1u64, tags, move pt)
+            let rep = advx11_path(tmp, "max.report")
+            let pid = advx11_spawn(bin.clone(), [
+                "window", "--class", "AdvMax", "--title", "maximized",
+                "--x", "80", "--y", "80", "--w", "300", "--h", "200",
+                "--state", "max_vert,max_horz",
+            ], rep.clone())
+            assert pid != 0u64
+            defer { advx11_kill(pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 1u64, 600u64)
+            advx11_pump(mut rt, scr.root, 3u64)
+            let win = match advx11_all_wins(advx11_report(rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => { assert false; 0u32 } }
+            assert win != 0u32
+            let c = match CoreState.client(rt.state.clone(), win) { .Some(c) => c, .None => Client.new(0u32) }
+            assert ClientMode.has_maximized_presentation(c.mode)
+            assert c.mode.presentation == .Maximized
+            let work = Monitor.work_rect(rt.state.model.monitors[0].clone())
+            assert c.geo.x == work.x && c.geo.y == work.y
+            assert c.geo.w == work.w && c.geo.h == work.h
+            advx11_assert_sane(rt, h, scr.root)
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "adversarial x11 map unmap destroy storms keep model consistent" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        let tmp = std.test.TempDir.with_prefix("advx11-storm")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bin = advx11_path(tmp, "adv_x11")
+        if !advx11_compile(advx11_source_path(), bin.clone()) { assert false; return }
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = advx11_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+
+            let storm_rep = advx11_path(tmp, "storm.report")
+            let storm_pid = advx11_spawn(bin.clone(), ["mapstorm", "20"], storm_rep.clone())
+            assert storm_pid != 0u64
+            defer { advx11_kill(storm_pid) }
+            assert advx11_wait_report(storm_rep.clone(), "DONE", 1000u64)
+            advx11_pump(mut rt, scr.root, 4u64)
+            let storm_win = match advx11_all_wins(advx11_report(storm_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => { assert false; 0u32 } }
+            assert storm_win != 0u32
+            assert advx11_model_has(rt, storm_win)
+            assert Model.client_count(rt.state.model) == 1u64
+
+            let destroy_rep = advx11_path(tmp, "destroy.report")
+            let destroy_pid = advx11_spawn(bin.clone(), ["destroystorm", "16"], destroy_rep.clone())
+            assert destroy_pid != 0u64
+            defer { advx11_kill(destroy_pid) }
+            assert advx11_wait_report(destroy_rep.clone(), "READY", 1200u64)
+            advx11_pump(mut rt, scr.root, 4u64)
+            let text = advx11_report(destroy_rep.clone())
+            let survivor = match advx11_wins_for_role(text.clone(), "survivor").get_cloned(0u64) { .Some(w) => w, .None => { assert false; 0u32 } }
+            assert survivor != 0u32
+            let ephemerals = advx11_wins_for_role(text.clone(), "ephemeral")
+            assert ephemerals.len() == 16u64
+            for w in ephemerals.view_of() {
+                assert !advx11_model_has(rt, w.clone())
+            }
+            assert Model.client_count(rt.state.model) == 2u64
+            assert advx11_model_has(rt, survivor)
+            assert rt.state.selected_window() == Option<u32>.Some(survivor)
+            advx11_assert_sane(rt, h, scr.root)
+
+            let race_rep = advx11_path(tmp, "race.report")
+            let race_pid = advx11_spawn(bin.clone(), ["destroyrace", "40"], race_rep.clone())
+            assert race_pid != 0u64
+            defer { advx11_kill(race_pid) }
+            assert advx11_wait_report(race_rep.clone(), "READY", 1200u64)
+            advx11_pump(mut rt, scr.root, 6u64)
+            assert Model.client_count(rt.state.model) == 2u64
+            advx11_assert_sane(rt, h, scr.root)
+
+            // Still accepts and focuses the next client after the storms.
+            let ping_rep = advx11_path(tmp, "ping.report")
+            let ping_pid = advx11_spawn(bin.clone(), [
+                "window", "--class", "AdvPing", "--title", "ping",
+                "--x", "30", "--y", "70", "--w", "180", "--h", "110",
+            ], ping_rep.clone())
+            assert ping_pid != 0u64
+            defer { advx11_kill(ping_pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 3u64, 600u64)
+            advx11_pump(mut rt, scr.root, 2u64)
+            let ping_win = match advx11_all_wins(advx11_report(ping_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => { assert false; 0u32 } }
+            assert ping_win != 0u32
+            assert rt.state.selected_window() == Option<u32>.Some(ping_win)
+            advx11_assert_sane(rt, h, scr.root)
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "adversarial x11 property churn and malformed client messages stay bounded" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        let tmp = std.test.TempDir.with_prefix("advx11-props")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bin = advx11_path(tmp, "adv_x11")
+        if !advx11_compile(advx11_source_path(), bin.clone()) { assert false; return }
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = advx11_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            let churn_rep = advx11_path(tmp, "churn.report")
+            let churn_pid = advx11_spawn(bin.clone(), ["propschurn", "15"], churn_rep.clone())
+            assert churn_pid != 0u64
+            defer { advx11_kill(churn_pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 1u64, 600u64)
+            assert advx11_wait_report(churn_rep.clone(), "READY", 400u64)
+            let churn_win = match advx11_all_wins(advx11_report(churn_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => { assert false; 0u32 } }
+            assert churn_win != 0u32
+            // Pump while the client mutates title/class/hints/state.
+            assert advx11_wait_report(churn_rep.clone(), "DONE", 1000u64)
+            advx11_pump(mut rt, scr.root, 4u64)
+            assert advx11_model_has(rt, churn_win)
+            let cc = match CoreState.client(rt.state.clone(), churn_win) { .Some(c) => c, .None => Client.new(0u32) }
+            assert cc.class_name == "AdvChurn14"
+            assert cc.title.contains("churn-14-")
+            advx11_assert_sane(rt, h, scr.root)
+
+            // Malformed _NET_* client messages and properties, including a
+            // self-transient modal mutation, must not crash or lose the client.
+            let bad_rep = advx11_path(tmp, "badmsg.report")
+            let bad_pid = advx11_spawn(bin.clone(), ["badmessages"], bad_rep.clone())
+            assert bad_pid != 0u64
+            defer { advx11_kill(bad_pid) }
+            assert advx11_wait_report(bad_rep.clone(), "DONE", 800u64)
+            let bad_win = match advx11_all_wins(advx11_report(bad_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => { assert false; 0u32 } }
+            assert bad_win != 0u32
+            advx11_pump(mut rt, scr.root, 4u64)
+            assert Model.client_count(rt.state.model) == 2u64
+            assert advx11_model_has(rt, bad_win)
+            advx11_assert_sane(rt, h, scr.root)
+
+            // Deleting title/class properties (stale property case) leaves the
+            // client tracked and bounded; title clearing is documented as an
+            // open UX refresh question rather than asserted here.
+            let wm_name = XcbHost.intern_atom(h, b"WM_NAME")
+            let net_name = XcbHost.intern_atom(h, b"_NET_WM_NAME")
+            let wm_class = XcbHost.intern_atom(h, b"WM_CLASS")
+            let _ = XcbHost.delete_property(churn_win.to_u64(), wm_name)
+            let _ = XcbHost.delete_property(churn_win.to_u64(), net_name)
+            let _ = XcbHost.delete_property(churn_win.to_u64(), wm_class)
+            Backend.flush()
+            advx11_pump(mut rt, scr.root, 3u64)
+            assert advx11_model_has(rt, churn_win)
+            advx11_assert_sane(rt, h, scr.root)
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "adversarial x11 grabs and self-resize configure storms stay responsive" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        let tmp = std.test.TempDir.with_prefix("advx11-grab")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bin = advx11_path(tmp, "adv_x11")
+        if !advx11_compile(advx11_source_path(), bin.clone()) { assert false; return }
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = advx11_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            let base_rep = advx11_path(tmp, "base.report")
+            let base_pid = advx11_spawn(bin.clone(), [
+                "window", "--class", "AdvBase", "--title", "base",
+                "--x", "60", "--y", "80", "--w", "260", "--h", "170",
+            ], base_rep.clone())
+            assert base_pid != 0u64
+            defer { advx11_kill(base_pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 1u64, 600u64)
+            advx11_pump(mut rt, scr.root, 2u64)
+            let base_win = match advx11_all_wins(advx11_report(base_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => { assert false; 0u32 } }
+
+            // Pointer grab: the client keeps receiving motion and the WM still
+            // manages a new client while the grab is held.
+            let gp_rep = advx11_path(tmp, "gp.report")
+            let gp_pid = advx11_spawn(bin.clone(), [
+                "grab", "pointer", "--class", "AdvGrabP", "--title", "grab-p",
+                "--x", "120", "--y", "120", "--w", "240", "--h", "160",
+            ], gp_rep.clone())
+            assert gp_pid != 0u64
+            defer { advx11_kill(gp_pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 2u64, 600u64)
+            advx11_pump(mut rt, scr.root, 2u64)
+            assert advx11_wait_report(gp_rep.clone(), "GRAB 0", 800u64)
+            let _ = XcbHost.warp_pointer(scr.width / 2i32, scr.height / 2i32)
+            let _ = XcbHost.warp_pointer(scr.width / 2i32 + 17i32, scr.height / 2i32 + 11i32)
+            Backend.flush()
+            advx11_pump(mut rt, scr.root, 2u64)
+            assert advx11_wait_report(gp_rep.clone(), "MOTION", 200u64)
+            let other_rep = advx11_path(tmp, "other.report")
+            let other_pid = advx11_spawn(bin.clone(), [
+                "window", "--class", "AdvOther", "--title", "other",
+                "--x", "200", "--y", "140", "--w", "220", "--h", "140",
+            ], other_rep.clone())
+            assert other_pid != 0u64
+            defer { advx11_kill(other_pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 3u64, 800u64)
+            advx11_pump(mut rt, scr.root, 2u64)
+            let other_win = match advx11_all_wins(advx11_report(other_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            assert other_win != 0u32
+            let other = match CoreState.client(rt.state.clone(), other_win) { .Some(c) => c, .None => Client.new(0u32) }
+            assert other.geo.w >= 1i32 && other.border_width >= 0i32
+            assert rt.state.selected_window() == Option<u32>.Some(other_win)
+            advx11_assert_sane(rt, h, scr.root)
+            advx11_kill(gp_pid)
+            assert advx11_wait_report(other_rep.clone(), "READY", 200u64)
+            // Killing the grabbing client releases the pointer grab and
+            // unmanages its window; the next client remains focused.
+            let gone: u64 = 0
+            let wait_tries: u64 = 0
+            while wait_tries < 1200u64 {
+                advx11_pump(mut rt, scr.root, 1u64)
+                if Model.client_count(rt.state.model) == 2u64 { break }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                wait_tries += 1u64
+            }
+            assert Model.client_count(rt.state.model) == 2u64
+
+            // Keyboard grab + confine grab clients: WM stays alive and handles
+            // a new map; pointer confinement is respected and no WM warp pulls
+            // the pointer out.
+            let gk_rep = advx11_path(tmp, "gk.report")
+            let gk_pid = advx11_spawn(bin.clone(), [
+                "grab", "keyboard", "--class", "AdvGrabK", "--title", "grab-k",
+                "--x", "140", "--y", "140", "--w", "220", "--h", "150",
+            ], gk_rep.clone())
+            assert gk_pid != 0u64
+            defer { advx11_kill(gk_pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 3u64, 600u64)
+            advx11_pump(mut rt, scr.root, 2u64)
+            assert advx11_wait_report(gk_rep.clone(), "KGRAB 0", 800u64)
+            assert Model.client_count(rt.state.model) == 3u64
+            advx11_kill(gk_pid)
+            let wait2: u64 = 0
+            while wait2 < 1200u64 {
+                advx11_pump(mut rt, scr.root, 1u64)
+                if Model.client_count(rt.state.model) == 2u64 { break }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                wait2 += 1u64
+            }
+            assert Model.client_count(rt.state.model) == 2u64
+
+            let gc_rep = advx11_path(tmp, "gc.report")
+            let gc_pid = advx11_spawn(bin.clone(), [
+                "grab", "confine", "--class", "AdvGrabC", "--title", "grab-c",
+                "--x", "160", "--y", "160", "--w", "240", "--h", "160",
+            ], gc_rep.clone())
+            assert gc_pid != 0u64
+            defer { advx11_kill(gc_pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 3u64, 600u64)
+            advx11_pump(mut rt, scr.root, 2u64)
+            assert advx11_wait_report(gc_rep.clone(), "GRAB 0", 800u64)
+            let gc_win = match advx11_all_wins(advx11_report(gc_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            assert gc_win != 0u32
+            let gc = match CoreState.client(rt.state.clone(), gc_win) { .Some(c) => c, .None => Client.new(0u32) }
+            let _ = XcbHost.warp_pointer(5i32, 5i32)
+            Backend.flush()
+            advx11_pump(mut rt, scr.root, 1u64)
+            let pt: WmPoint = WmPoint { x: 0i32, y: 0i32 }
+            assert XcbHost.query_pointer(mut pt) == 1
+            assert pt.x >= gc.geo.x && pt.x <= gc.geo.x + gc.geo.w + 2i32 * gc.border_width
+            assert pt.y >= gc.geo.y && pt.y <= gc.geo.y + gc.geo.h + 2i32 * gc.border_width
+            advx11_assert_sane(rt, h, scr.root)
+            advx11_kill(gc_pid)
+            let wait3: u64 = 0
+            while wait3 < 1200u64 {
+                advx11_pump(mut rt, scr.root, 1u64)
+                if Model.client_count(rt.state.model) == 2u64 { break }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                wait3 += 1u64
+            }
+            assert Model.client_count(rt.state.model) == 2u64
+
+            // Self-resize while tiled: bounded ConfigureRequests are answered
+            // with the tile slot and the client never grows past its slot.
+            let self_rep = advx11_path(tmp, "self.report")
+            let self_pid = advx11_spawn(bin.clone(), [
+                "selftile", "--self-resize", "900", "--self-resize-h", "650",
+                "--resize-count", "6", "--lifetime", "500", "--class", "AdvSelf",
+            ], self_rep.clone())
+            assert self_pid != 0u64
+            defer { advx11_kill(self_pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 3u64, 600u64)
+            advx11_pump(mut rt, scr.root, 1u64)
+            let self_win = match advx11_all_wins(advx11_report(self_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            assert self_win != 0u32
+            let self_c = match CoreState.client(rt.state.clone(), self_win) { .Some(c) => c, .None => Client.new(0u32) }
+            let slot = self_c.geo
+            advx11_assert_client_geometry(rt, self_win)
+            let self_tries: u64 = 0
+            while self_tries < 200u64 && !advx11_report(self_rep.clone()).contains("RESIZED") {
+                advx11_pump(mut rt, scr.root, 1u64)
+                match CoreState.client(rt.state.clone(), self_win) {
+                    .Some(c) => {
+                        assert c.geo.w == slot.w && c.geo.h == slot.h
+                        assert c.geo.x == slot.x && c.geo.y == slot.y
+                    }
+                    .None => {}
+                }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                self_tries += 1u64
+            }
+            assert advx11_report(self_rep.clone()).contains("RESIZED")
+            // Give the client up to its lifetime to exit and be unmanaged.
+            let wait4: u64 = 0
+            while wait4 < 1200u64 {
+                advx11_pump(mut rt, scr.root, 1u64)
+                if Model.client_count(rt.state.model) == 2u64 { break }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                wait4 += 1u64
+            }
+            assert Model.client_count(rt.state.model) == 2u64
+
+            // Configure storm from a tiled client: all requests are redirected
+            // and re-asserted at the client's slot, never moving/upsizing it.
+            let cs_rep = advx11_path(tmp, "cs.report")
+            let cs_pid = advx11_spawn(bin.clone(), [
+                "confstorm", "40", "--w", "280", "--h", "180",
+                "--lifetime", "1000", "--class", "AdvConfStorm",
+            ], cs_rep.clone())
+            assert cs_pid != 0u64
+            defer { advx11_kill(cs_pid) }
+            assert advx11_wait_managed(mut rt, scr.root, 3u64, 600u64)
+            let cs_win = match advx11_all_wins(advx11_report(cs_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            assert cs_win != 0u32
+            assert advx11_wait_report(cs_rep.clone(), "DONE", 400u64)
+            advx11_pump(mut rt, scr.root, 3u64)
+            let cs = match CoreState.client(rt.state.clone(), cs_win) { .Some(c) => c, .None => Client.new(0u32) }
+            let cs_work = Monitor.work_rect(rt.state.model.monitors[0].clone())
+            assert cs.geo.w >= 1i32 && cs.geo.h >= 1i32
+            assert cs.geo.x >= cs_work.x && cs.geo.y >= cs_work.y
+            assert cs.geo.x + cs.geo.w <= cs_work.x + cs_work.w
+            assert cs.geo.y + cs.geo.h <= cs_work.y + cs_work.h
+            advx11_assert_client_geometry(rt, cs_win)
+            let wait5: u64 = 0
+            while wait5 < 1200u64 {
+                advx11_pump(mut rt, scr.root, 1u64)
+                if Model.client_count(rt.state.model) == 2u64 { break }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                wait5 += 1u64
+            }
+            assert Model.client_count(rt.state.model) == 2u64
+            // Base and other client remain tracked/focused after all storms.
+            assert advx11_model_has(rt, base_win)
+            assert advx11_model_has(rt, other_win)
+            advx11_assert_sane(rt, h, scr.root)
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "adversarial x11 argb shape and multiple top levels share one process" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        let tmp = std.test.TempDir.with_prefix("advx11-multi")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bin = advx11_path(tmp, "adv_x11")
+        if !advx11_compile(advx11_source_path(), bin.clone()) { assert false; return }
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = advx11_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            let argb_rep = advx11_path(tmp, "argb.report")
+            let argb_pid = advx11_spawn(bin.clone(), [
+                "window", "--argb", "--class", "AdvArgb", "--title", "argb",
+                "--x", "80", "--y", "90", "--w", "260", "--h", "180",
+            ], argb_rep.clone())
+            assert argb_pid != 0u64
+            defer { advx11_kill(argb_pid) }
+            let argb_ready = false
+            let argb_tries: u64 = 0
+            while argb_tries < 400u64 && !argb_ready {
+                let rt_text = advx11_report(argb_rep.clone())
+                if rt_text.contains("READY") || rt_text.contains("SKIP argb") { argb_ready = true }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                argb_tries += 1u64
+            }
+            let argb_text = advx11_report(argb_rep.clone())
+            let has_argb = argb_text.contains("READY") && !argb_text.contains("SKIP argb")
+
+            let shape_rep = advx11_path(tmp, "shape.report")
+            let shape_pid = advx11_spawn(bin.clone(), [
+                "window", "--shape", "--class", "AdvShape", "--title", "shape",
+                "--x", "100", "--y", "110", "--w", "260", "--h", "180",
+            ], shape_rep.clone())
+            assert shape_pid != 0u64
+            defer { advx11_kill(shape_pid) }
+            assert advx11_wait_report(shape_rep.clone(), "READY", 600u64)
+
+            let multi_rep = advx11_path(tmp, "multi.report")
+            let multi_pid = advx11_spawn(bin.clone(), [
+                "multi", "4", "--class", "AdvMulti", "--x", "120", "--y", "130",
+                "--w", "160", "--h", "120", "--drop-first-after", "120",
+            ], multi_rep.clone())
+            assert multi_pid != 0u64
+            defer { advx11_kill(multi_pid) }
+            assert advx11_wait_report(multi_rep.clone(), "DROPPED 0", 1200u64)
+            let expected = if has_argb { 5u64 } else { 4u64 }
+            assert advx11_wait_managed(mut rt, scr.root, expected, 1200u64)
+            advx11_pump(mut rt, scr.root, 4u64)
+            let multi_text = advx11_report(multi_rep.clone())
+            let mwins = advx11_wins_for_role(multi_text.clone(), "multi")
+            assert mwins.len() == 4u64
+            // First of the four was destroyed by the client; the other three
+            // remain managed in the same process with the same WM_CLASS.
+            assert !advx11_model_has(rt, mwins[0])
+            let i: u64 = 1u64
+            while i < 4u64 {
+                assert advx11_model_has(rt, mwins[i])
+                let c = match CoreState.client(rt.state.clone(), mwins[i]) { .Some(c) => c, .None => Client.new(0u32) }
+                assert c.class_name == "AdvMulti"
+                i += 1u64
+            }
+            if has_argb {
+                let aw = match advx11_all_wins(argb_text.clone()).get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+                assert aw != 0u32 && advx11_model_has(rt, aw)
+            }
+            let sw = match advx11_all_wins(advx11_report(shape_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => 0u32 }
+            assert sw != 0u32 && advx11_model_has(rt, sw)
+            assert Model.client_count(rt.state.model) == expected
+            advx11_assert_sane(rt, h, scr.root)
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "adversarial x11 host skips dropped events without starving later events" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        let root = scr.root.to_u64()
+        let wm_name = XcbHost.intern_atom(h, b"WM_NAME")
+        assert wm_name != 0u64
+
+        let overlay = XcbHost.create_overlay_window(20i32, 40i32, 80i32, 60i32, 0u32)
+        assert overlay != 0u64
+        defer { let _ = XcbHost.kill(overlay) }
+
+        // Drop-only events (ConfigureNotify, queued X error) must be skipped
+        // inside the pump instead of surfacing as an event the backend
+        // translates to None (which previously cost one poll timeout each).
+        assert XcbHost.configure(overlay, 30i32, 50i32, 90i32, 70i32, 0i32) == 1
+        assert XcbHost.ungrab_buttons(0xdeadbeefu64) == 1
+        let one: [u32; 1] = [7u32]
+        assert XcbHost.change_property32(root, wm_name, XA_CARDINAL, one) == 1
+        let saw_sentinel = false
+        let dropped_seen = false
+        let scan: u64 = 0
+        while scan < 256u64 && !saw_sentinel {
+            let ev: WmEvent = WmEvent.zero()
+            if XcbHost.poll_event(h, mut ev) != 1 { break }
+            if ev.kind == EV_PROPERTY_NOTIFY && ev.atom == wm_name {
+                saw_sentinel = true
+            } else if ev.kind == EV_CONFIGURE_NOTIFY || ev.kind == EV_ERROR {
+                dropped_seen = true
+            }
+            scan += 1u64
+        }
+        assert saw_sentinel && !dropped_seen
+
+        // WM-owned EWMH mirror notifications are skipped too (otherwise the
+        // WM reads its own root/client writes back as property changes).
+        let net_client_list = XcbHost.intern_atom(h, b"_NET_CLIENT_LIST")
+        assert net_client_list != 0u64
+        let one_cl: [u32; 1] = [1u32]
+        assert XcbHost.change_property32(root, net_client_list, XA_WINDOW, one_cl) == 1
+        let four: [u32; 1] = [10u32]
+        assert XcbHost.change_property32(root, wm_name, XA_CARDINAL, four) == 1
+        let mirror_sentinel = false
+        let mirror_echo = false
+        let scan_m: u64 = 0
+        while scan_m < 64u64 && !mirror_sentinel {
+            let ev: WmEvent = WmEvent.zero()
+            if XcbHost.poll_event(h, mut ev) != 1 { break }
+            if ev.kind == EV_PROPERTY_NOTIFY && ev.atom == wm_name {
+                mirror_sentinel = true
+            } else if ev.kind == EV_PROPERTY_NOTIFY && ev.atom == net_client_list {
+                mirror_echo = true
+            }
+            scan_m += 1u64
+        }
+        assert mirror_sentinel && !mirror_echo
+
+        // Non-WM-owned MapNotify is skipped; WM-owned MapNotify is preserved
+        // for host smoke/diagnostic tests.
+        let tmp = std.test.TempDir.with_prefix("advx11-pump")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bin = advx11_path(tmp, "adv_x11")
+        if !advx11_compile(advx11_source_path(), bin.clone()) { assert false; return }
+        let pop_rep = advx11_path(tmp, "popup.report")
+        let pop_pid = advx11_spawn(bin.clone(), [
+            "window", "--override", "--class", "AdvPopup", "--title", "popup",
+            "--x", "30", "--y", "30", "--w", "140", "--h", "90",
+        ], pop_rep.clone())
+        assert pop_pid != 0u64
+        defer { advx11_kill(pop_pid) }
+        assert advx11_wait_report(pop_rep.clone(), "READY", 800u64)
+        let pop_win = match advx11_all_wins(advx11_report(pop_rep.clone())).get_cloned(0u64) { .Some(w) => w, .None => { assert false; 0u32 } }
+        assert pop_win != 0u32
+        let two: [u32; 1] = [8u32]
+        assert XcbHost.change_property32(root, wm_name, XA_CARDINAL, two) == 1
+        let pop_sentinel = false
+        let pop_map_seen = false
+        let scan2: u64 = 0
+        while scan2 < 256u64 && !pop_sentinel {
+            let ev: WmEvent = WmEvent.zero()
+            if XcbHost.poll_event(h, mut ev) != 1 { break }
+            if ev.kind == EV_PROPERTY_NOTIFY && ev.atom == wm_name {
+                pop_sentinel = true
+            } else if ev.kind == EV_MAP_NOTIFY && ev.win == pop_win.to_u64() {
+                pop_map_seen = true
+            } else if ev.kind == EV_CONFIGURE_NOTIFY || ev.kind == EV_ERROR {
+                dropped_seen = true
+            }
+            scan2 += 1u64
+        }
+        assert pop_sentinel && !pop_map_seen && !dropped_seen
+
+        // Own MapNotify still reaches poll_event callers (host smoke tests).
+        assert XcbHost.map(overlay) == 1
+        let _ = XcbHost.flush(h)
+        let three: [u32; 1] = [9u32]
+        assert XcbHost.change_property32(root, wm_name, XA_CARDINAL, three) == 1
+        let own_sentinel = false
+        let own_map_seen = false
+        let scan3: u64 = 0
+        while scan3 < 256u64 && !own_sentinel {
+            let ev: WmEvent = WmEvent.zero()
+            if XcbHost.poll_event(h, mut ev) != 1 { break }
+            if ev.kind == EV_PROPERTY_NOTIFY && ev.atom == wm_name {
+                own_sentinel = true
+            } else if ev.kind == EV_MAP_NOTIFY && ev.win == overlay {
+                own_map_seen = true
+            } else if ev.kind == EV_CONFIGURE_NOTIFY || ev.kind == EV_ERROR {
+                dropped_seen = true
+            }
+            scan3 += 1u64
+        }
+        assert own_sentinel && own_map_seen && !dropped_seen
+    }
+}

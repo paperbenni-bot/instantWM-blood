@@ -58,31 +58,49 @@ model/runtime regression test; mark UX questions for the user before encoding.
   layout-preview animations with per-effect durations, `--print-config` full
   template, logging.
 
-## Adversarial client robustness wave (queued after the current worktrees land)
+## Adversarial client robustness wave (X11 wave done on `wt/advx`; Wayland queued)
 
 Dispatch one or more subagents to write small adversarial X11 and Wayland
 clients, run them through instantWM Blood on both backends, and harden the WM
 wherever it mishandles them. The point is to find gaps in real-client
 handling that the normal happy-path apps never exercise.
 
-- **X11 adversarial apps** (build in a scratch dir, run under X11 in Xvfb and
-  nested XWayland): override-redirect popups/tooltips/menus and borderless
-  windows, input-only windows, windows with min/max/aspect/size-increment
-  hints, transient-for dialogs and modal windows, zero/1x1 size windows,
-  clients that ignore ConfigureNotify (ICCCM negotiation), map/unmap/withdraw
-  storms, pre-map `_NET_WM_STATE` (fullscreen/maximized/above/below),
-  urgency hints, clients without `WM_DELETE_WINDOW`, multiple top levels in
-  one process / same WM_CLASS, missing WM_CLASS or WM_NAME, ARGB/shape
-  clients, pointer/keyboard grabs and confined pointers, `WM_TAKE_FOCUS`
-  clients, clients that resize themselves while tiled.
-- **Wayland adversarial clients**: xdg popups with grabs, repositioning and
-  constraint violations, nested subsurfaces, layer-shell surfaces with
-  exclusive zones/margins/all four anchors/resizes, fractional-scale and
-  buffer-scale changes, client-destroyed buffers on commit, fifo/commit
-  timing misuse, dmabuf imports with odd formats/modifiers, pointer
-  constraints/locks and relative pointer, keyboard-shortcuts inhibit,
-  xdg-activation token reuse, clients that commit before configure,
-  multiple seats/touch, xdg-toplevel-icon and transient seat misuse.
+- **X11 adversarial apps** — **done on `wt/advx` (base `98edcdb`)**:
+  `instantwm/test_clients/adv_x11.c` + `instantwm/adversarial/x11_tests.blood`
+  (1 VM + 10 native Xvfb tests), findings/evidence in
+  [`docs/ADVERSARIAL-X11.md`](ADVERSARIAL-X11.md). Fixed: InputOnly
+  MapRequests adopted as tiled/focused clients; dropped-event event-pump
+  stalls (`ConfigureNotify`/error/non-owned `MapNotify`/selection bursts,
+  measured 3.6 s dialog delay); EWMH mirror property feedback plus
+  synchronous property write acks (60-window CPU/unresponsive storm);
+  `INT32_MAX`/negative `WM_NORMAL_HINTS` overflow trap in layout; pre-map
+  `_NET_WM_STATE_FULLSCREEN` being overwritten back to the work area by the
+  visibility transaction. Pending in reserved files (details + exact
+  locations in the report): `SizeHints.constrain` malformed-negative-hint
+  overflow (`core/types.blood` + `wm/floating.blood` call site),
+  `ManagedWins` 128 cap (`backend/x11_backend.blood`), `PendingUnmaps` 32
+  cap/stale destroy entries, missing Rust `XKillClient` close fallback for
+  clients without `WM_DELETE_WINDOW`, missing `sane_floating_spawn_rect`
+  offscreen floating spawn clamp/center, aspect hints/`PAspect`, pre-map
+  `_NET_WM_STATE_ABOVE`/`BELOW`, >100-window layout/animation scaling, and
+  UX questions (Rust `"broken"` placeholder vs empty title/class; stale
+  title after property deletion; override-redirect focus when nothing is
+  selected). Covered cases: override-redirect/popups/borderless, InputOnly,
+  min/max/aspect/increment hints, 1x1/zero, transient/modal dialogs,
+  missing WM_CLASS/WM_NAME, map/unmap/withdraw and destroy races, pre-map
+  fullscreen/maximized/above/below, urgency, no-WM_DELETE and WM_TAKE_FOCUS
+  clients, multi-toplevel same WM_CLASS, ARGB/shape, pointer/keyboard/
+  confined grabs, self-resize/ignore-ConfigureNotify/configure storms,
+  huge/negative geometry, stale/malformed properties and bad UTF-8 titles.
+- **Wayland adversarial clients** (still queued): xdg popups with grabs,
+  repositioning and constraint violations, nested subsurfaces, layer-shell
+  surfaces with exclusive zones/margins/all four anchors/resizes,
+  fractional-scale and buffer-scale changes, client-destroyed buffers on
+  commit, fifo/commit timing misuse, dmabuf imports with odd
+  formats/modifiers, pointer constraints/locks and relative pointer,
+  keyboard-shortcuts inhibit, xdg-activation token reuse, clients that
+  commit before configure, multiple seats/touch, xdg-toplevel-icon and
+  transient seat misuse.
 - **Hardening goal**: the WM must not crash, hang, leak, steal focus, lose
   track of a client, misplace borders or leave a client unresponsive when any
   of these misbehaves. Every fix needs a regression test; genuine UX/design

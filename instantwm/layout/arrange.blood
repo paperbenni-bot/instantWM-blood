@@ -59,18 +59,51 @@ pub fn effective_border(
 /// raised to at least the bar height per axis (Rust minimums rule).
 /// `respect_hints` mirrors the `window.resize_hints` config gate: when off,
 /// client minimums collapse to 1x1 and only the bar-height floor applies.
+///
+/// Client-supplied hints are untrusted integers: an absurd positive minimum
+/// (for example INT32_MAX from a legal 32-bit WM_NORMAL_HINTS word) plus the
+/// border/gap terms used to trap integer_overflow. Sum with saturating
+/// arithmetic so the tree solver's own sat_add/soft-constrained fallback sees
+/// a bounded minimum and a single client can never crash the layout pass.
 pub fn min_slot_size_gated(
     c: Client, border: i32, inner_gap: i32, bar_height: i32, respect_hints: bool,
 ) -> Size {
     let mw = if respect_hints && c.size_hints_valid && c.size_hints.min_width > 0 { c.size_hints.min_width } else { 1 }
     let mh = if respect_hints && c.size_hints_valid && c.size_hints.min_height > 0 { c.size_hints.min_height } else { 1 }
-    let w = mw + 2 * border + inner_gap
-    let h = mh + 2 * border + inner_gap
-    let floor_w = bar_height + 2 * border + inner_gap
-    let floor_h = bar_height + 2 * border + inner_gap
-    if w < floor_w { w = floor_w }
-    if h < floor_h { h = floor_h }
-    Size { w, h }
+    let double_border = sat_add_i32(border, border)
+    let edges = sat_add_i32(double_border, inner_gap)
+    let w = sat_add_i32(mw, edges)
+    let h = sat_add_i32(mh, edges)
+    let floor = sat_add_i32(bar_height, edges)
+    let floor_w = if floor < 1 { 1 } else { floor }
+    let floor_h = floor_w
+    Size {
+        w: if w < floor_w { floor_w } else { w },
+        h: if h < floor_h { floor_h } else { h },
+    }
+}
+
+/// Clamp client-supplied hint fields to meaningful window dimensions before
+/// handing them to `SizeHints.constrain` (whose subtract/add math can trap on
+/// negative or INT32_MAX base/min/max/increment fields). 65535 is the maximum
+/// X11 window dimension; larger values have no layout meaning.
+const HINT_FIELD_CAP: i32 = 65535i32
+
+fn clamp_hint_dimension(v: i32) -> i32 {
+    if v < 0 { 0 } else if v > HINT_FIELD_CAP { HINT_FIELD_CAP } else { v }
+}
+
+fn sanitized_size_hints(h: SizeHints) -> SizeHints {
+    SizeHints {
+        base_width: clamp_hint_dimension(h.base_width),
+        base_height: clamp_hint_dimension(h.base_height),
+        width_inc: clamp_hint_dimension(h.width_inc),
+        height_inc: clamp_hint_dimension(h.height_inc),
+        max_width: clamp_hint_dimension(h.max_width),
+        max_height: clamp_hint_dimension(h.max_height),
+        min_width: clamp_hint_dimension(h.min_width),
+        min_height: clamp_hint_dimension(h.min_height),
+    }
 }
 
 /// Hint-aware minimum slot size (insertion previews, default resize_hints on).
@@ -122,7 +155,7 @@ fn hinted_size(apply_hints: bool, c: Client, size: Size) -> Size {
     let w = if size.w < 1 { 1 } else { size.w }
     let h = if size.h < 1 { 1 } else { size.h }
     if apply_hints && c.size_hints_valid {
-        let constrained = SizeHints.constrain(c.size_hints, w, h)
+        let constrained = SizeHints.constrain(sanitized_size_hints(c.size_hints), w, h)
         let cw = if constrained.w < w { constrained.w } else { w }
         let ch = if constrained.h < h { constrained.h } else { h }
         Size { w: if cw < 1 { 1 } else { cw }, h: if ch < 1 { 1 } else { ch } }
