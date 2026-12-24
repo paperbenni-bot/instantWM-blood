@@ -949,31 +949,29 @@ and the dead C functions behind them (`wm_grab_buttons`, `wm_ungrab_buttons`,
 Fields: `Runtime.exiting`, `CoreState.last_client`, `CoreState.pending_hides`,
 `CoreState.overview_saved_view`, `Monitor.bottom_indicator_win`.
 
-## Appendix C. `blood lint` baseline (Blood 0.0.21+)
+## Appendix C. `blood lint` baseline (Blood 0.0.21/0.0.22)
 
-`blood lint` is new in 0.0.21. Baseline on this tree (project files only,
-after the mechanical `--fix` pass that removed redundant self-copies and
-needless clones it can prove safe):
+`blood lint` is new in 0.0.21. Baseline on this tree at the 0.0.22 upgrade
+(project files only; W4/W5 and systray work already landed):
 
 ```
-1332 needless_clone       (advice; many are in Copy-struct hot paths)
- 225 unwired_export       (public + tested, no production caller)
- 126 clone_in_loop
-  71 empty_catch_swallow
-  29 silent_catch
-  16 large_copy_struct
+1375 needless_clone       (advice; many are in Copy-struct hot paths)
+ 173 unwired_export       (public + tested, no production caller)
+ 132 clone_in_loop
+  74 empty_catch_swallow
+  30 silent_catch
+  19 large_copy_struct
   13 shadowed_param
-  11 bool_param_flag
+  13 bool_param_flag
+   9 conditional_assert
    5 swappable_str_params
    5 sleep_in_test
-   4 conditional_assert
    3 redundant_self_copy
    2 unused_local
    2 remove_front_in_loop
-   1 unused_needs
+   2 assertless_test
    1 unsafe_text_push_byte
    1 map_double_probe
-   1 assertless_test
 ```
 
 `unwired_export` is a direct port-completeness worklist: functions that are

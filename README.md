@@ -53,7 +53,7 @@ instantWM-blood/
 
 ## Building
 
-Requires Blood 0.0.21+ (run `blood pkg update` after a toolchain bump) and Clang 16+ (19 recommended):
+Requires Blood 0.0.22+ (run `blood pkg update` after a toolchain bump) and Clang 16+ (19 recommended):
 
 ```sh
 blood check

@@ -1,7 +1,7 @@
 # instantWM in Blood — implementation status
 
 Rewrite of instantWM (Rust, `../instantWM`) in Blood. Package: `instantwm/`
-(entry `instantwm.main`). Built with Blood 0.0.21; `BLOOD_CC=clang-19`
+(entry `instantwm.main`). Built with Blood 0.0.22; `BLOOD_CC=clang-19`
 (debug native linking currently needs `--release`; VM tests work in debug).
 
 ## Done
