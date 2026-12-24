@@ -27,7 +27,12 @@ typedef struct TiRes {
     struct wl_list link;
     struct wl_resource *resource;
     struct wl_client *client;
-    uint32_t entered_id;
+    /* Surface currently entered, or NULL. Stored as a pointer rather than a
+     * numeric id: roleless surfaces have id 0 (the old "no enter" sentinel),
+     * so a destroyed roleless surface matched every idle text input and sent
+     * leave with a different client's surface - libwayland then killed that
+     * client's connection (kitty's EGL init failed mid-roundtrip). */
+    WmwlSurface *entered;
     uint32_t commit_count;
     int enabled;
     int pending_enable, pending_disable;
@@ -145,6 +150,15 @@ static void im_send_popup_rects(ImRes *im, TiRes *ti) {
 
 static void im_deactivate_for(TiRes *ti);
 
+/* text-input enter/leave carry a wl_surface argument, and libwayland-server
+ * poisons the whole client when an event references another client's object.
+ * Only ever address a text input with a surface belonging to its own client. */
+static void ti_send_leave(TiRes *ti, WmwlSurface *surface) {
+    if (ti == NULL || ti->resource == NULL || surface == NULL || surface->resource == NULL) return;
+    if (wl_resource_get_client(ti->resource) != wl_resource_get_client(surface->resource)) return;
+    zwp_text_input_v3_send_leave(ti->resource, surface->resource);
+}
+
 static void im_send_state(TiRes *ti, int activate) {
     ImRes *im = g_text.primary_im;
     if (ti == NULL || im == NULL || im->resource == NULL || im->unavailable) return;
@@ -196,7 +210,7 @@ static void ti_destroy_req(struct wl_client *client, struct wl_resource *res) {
 static void ti_enable_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     TiRes *ti = wl_resource_get_user_data(res);
-    if (ti == NULL || ti->entered_id == 0u) return;
+    if (ti == NULL || ti->entered == NULL) return;
     ti_clear_pending(ti);
     ti->pending_enable = 1;
     ti->pending_disable = 0;
@@ -205,7 +219,7 @@ static void ti_enable_req(struct wl_client *client, struct wl_resource *res) {
 static void ti_disable_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     TiRes *ti = wl_resource_get_user_data(res);
-    if (ti == NULL || ti->entered_id == 0u) return;
+    if (ti == NULL || ti->entered == NULL) return;
     ti_clear_pending(ti);
     ti->pending_disable = 1;
     ti->pending_enable = 0;
@@ -215,7 +229,7 @@ static void ti_set_surrounding_req(struct wl_client *client, struct wl_resource 
                                    const char *text, int32_t cursor, int32_t anchor) {
     (void)client;
     TiRes *ti = wl_resource_get_user_data(res);
-    if (ti == NULL || ti->entered_id == 0u) return;
+    if (ti == NULL || ti->entered == NULL) return;
     if (text != NULL) {
         size_t n = strlen(text);
         if (n >= sizeof ti->pending_surrounding) n = sizeof ti->pending_surrounding - 1u;
@@ -233,7 +247,7 @@ static void ti_set_change_cause_req(struct wl_client *client, struct wl_resource
                                     uint32_t cause) {
     (void)client;
     TiRes *ti = wl_resource_get_user_data(res);
-    if (ti == NULL || ti->entered_id == 0u) return;
+    if (ti == NULL || ti->entered == NULL) return;
     ti->pending_cause = cause;
 }
 
@@ -241,7 +255,7 @@ static void ti_set_content_type_req(struct wl_client *client, struct wl_resource
                                     uint32_t hint, uint32_t purpose) {
     (void)client;
     TiRes *ti = wl_resource_get_user_data(res);
-    if (ti == NULL || ti->entered_id == 0u) return;
+    if (ti == NULL || ti->entered == NULL) return;
     ti->pending_hint = hint;
     ti->pending_purpose = purpose;
 }
@@ -250,7 +264,7 @@ static void ti_set_cursor_rectangle_req(struct wl_client *client, struct wl_reso
                                         int32_t x, int32_t y, int32_t width, int32_t height) {
     (void)client;
     TiRes *ti = wl_resource_get_user_data(res);
-    if (ti == NULL || ti->entered_id == 0u) return;
+    if (ti == NULL || ti->entered == NULL) return;
     ti->pending_rect = 1;
     ti->pending_rx = x; ti->pending_ry = y;
     ti->pending_rw = width; ti->pending_rh = height;
@@ -259,7 +273,7 @@ static void ti_set_cursor_rectangle_req(struct wl_client *client, struct wl_reso
 static void ti_commit_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     TiRes *ti = wl_resource_get_user_data(res);
-    if (ti == NULL || ti->entered_id == 0u) return;
+    if (ti == NULL || ti->entered == NULL) return;
     ti->commit_count++;
     int just_enabled = 0;
     if (ti->pending_enable) {
@@ -559,7 +573,7 @@ static void im_commit_req(struct wl_client *client, struct wl_resource *res, uin
         return;
     }
     TiRes *ti = g_text.active_ti;
-    if (ti != NULL && ti->enabled && ti->entered_id != 0u && ti->resource != NULL) {
+    if (ti != NULL && ti->enabled && ti->entered != NULL && ti->resource != NULL) {
         if (im->has_preedit || ti->last_preedit_len > 0) {
             if (im->has_preedit)
                 zwp_text_input_v3_send_preedit_string(ti->resource, im->preedit_text,
@@ -647,17 +661,16 @@ static void input_method_bind(struct wl_client *client, void *data, uint32_t ver
 /* --- focus hooks --------------------------------------------------------- */
 
 void text_input_focus_update(WmwlHost *h, WmwlSurface *target) {
+    (void)h;
     if (!g_text.ready) return;
     TiRes *ti;
     wl_list_for_each(ti, &g_text.inputs, link) {
         WmwlSurface *want = NULL;
-        if (target != NULL && surface_client(target) == ti->client) want = target;
-        uint32_t want_id = want != NULL ? want->id : 0u;
-        if (ti->entered_id == want_id) continue;
-        if (ti->entered_id != 0u) {
-            WmwlSurface *old = surface_by_id(h, ti->entered_id);
-            if (old != NULL && old->resource != NULL)
-                zwp_text_input_v3_send_leave(ti->resource, old->resource);
+        if (target != NULL && target->resource != NULL && surface_client(target) == ti->client)
+            want = target;
+        if (ti->entered == want) continue;
+        if (ti->entered != NULL) {
+            ti_send_leave(ti, ti->entered);
             if (ti->enabled && g_text.active_ti == ti) {
                 im_deactivate_for(ti);
                 g_text.active_ti = NULL;
@@ -665,11 +678,11 @@ void text_input_focus_update(WmwlHost *h, WmwlSurface *target) {
             ti->enabled = 0;
             ti_clear_pending(ti);
             ti_clear_state(ti);
-            ti->entered_id = 0u;
+            ti->entered = NULL;
         }
-        if (want != NULL && want->resource != NULL) {
+        if (want != NULL && ti->resource != NULL) {
             zwp_text_input_v3_send_enter(ti->resource, want->resource);
-            ti->entered_id = want->id;
+            ti->entered = want;
             ti_clear_pending(ti);
             ti_clear_state(ti);
         }
@@ -681,15 +694,14 @@ void text_input_surface_gone(WmwlHost *h, WmwlSurface *s) {
     if (!g_text.ready || s == NULL) return;
     TiRes *ti;
     wl_list_for_each(ti, &g_text.inputs, link) {
-        if (ti->entered_id != s->id) continue;
+        if (ti->entered != s) continue;
         if (ti->enabled && g_text.active_ti == ti) {
             im_deactivate_for(ti);
             g_text.active_ti = NULL;
         }
-        if (s->resource != NULL)
-            zwp_text_input_v3_send_leave(ti->resource, s->resource);
+        ti_send_leave(ti, s);
         ti->enabled = 0;
-        ti->entered_id = 0u;
+        ti->entered = NULL;
         ti_clear_pending(ti);
         ti_clear_state(ti);
     }

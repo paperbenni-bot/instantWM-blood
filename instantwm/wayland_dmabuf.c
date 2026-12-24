@@ -28,6 +28,21 @@
 /* Format probing                                                             */
 /* ------------------------------------------------------------------------- */
 
+/* Wire encoders shared by feedback_send and the native encoding tests. */
+static size_t dmabuf_encode_format_entry(uint8_t *out, uint32_t format, uint64_t modifier) {
+    uint32_t pad = 0;
+    memcpy(out, &format, 4);
+    memcpy(out + 4, &pad, 4);
+    memcpy(out + 8, &modifier, 8);
+    return 16u;
+}
+
+static size_t dmabuf_encode_device(uint8_t *out, size_t cap, dev_t device) {
+    if (out == NULL || cap < sizeof device) return 0;
+    memcpy(out, &device, sizeof device);
+    return sizeof device;
+}
+
 static PFNEGLCREATEIMAGEKHRPROC p_eglCreateImage;
 static PFNEGLDESTROYIMAGEKHRPROC p_eglDestroyImage;
 static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC p_glEGLImageTargetTexture;
@@ -121,9 +136,32 @@ static dev_t dmabuf_egl_device(WmwlHost *h) {
     if (query_attr == NULL || query_dev_str == NULL) return 0;
     EGLAttrib dev = 0;
     if (!query_attr(h->egl_display, EGL_DEVICE_EXT, &dev) || dev == 0) return 0;
-    const char *path = query_dev_str((EGLDeviceEXT)(uintptr_t)dev, EGL_DRM_DEVICE_FILE_EXT);
+    EGLDeviceEXT edev = (EGLDeviceEXT)(uintptr_t)dev;
+    /* Mesa's Wayland platform fills EGL_DEVICE_EXT even for a software
+     * display, where the device is not a DRM device; only query a node path
+     * when the device advertises the matching EGL_EXT_device_drm* extension,
+     * preferring the render node over the primary node. */
+    const char *dext = query_dev_str(edev, EGL_EXTENSIONS);
+    if (dext == NULL) return 0;
+    const char *path = NULL;
+    if (strstr(dext, "EGL_EXT_device_drm_render_node") != NULL)
+        path = query_dev_str(edev, EGL_DRM_RENDER_NODE_FILE_EXT);
+    if (path == NULL && strstr(dext, "EGL_EXT_device_drm") != NULL)
+        path = query_dev_str(edev, EGL_DRM_DEVICE_FILE_EXT);
+    if (path == NULL) return 0;
     struct stat st;
-    if (path == NULL || stat(path, &st) != 0) return 0;
+    if (stat(path, &st) != 0 || !S_ISCHR(st.st_mode)) return 0;
+    return st.st_rdev;
+}
+
+/* dev_t of a real DRM character device at `path`, or 0. */
+static dev_t dmabuf_drm_node(const char *path) {
+    if (path == NULL || path[0] == 0) return 0;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISCHR(st.st_mode)) return 0;
+    drmDevicePtr dev = NULL;
+    if (drmGetDeviceFromDevId(st.st_rdev, 0, &dev) != 0 || dev == NULL) return 0;
+    drmFreeDevice(&dev);
     return st.st_rdev;
 }
 
@@ -133,15 +171,14 @@ static dev_t dmabuf_egl_device(WmwlHost *h) {
 static dev_t dmabuf_node_device(WmwlHost *h) {
     if (h->drm_fd >= 0) {
         struct stat st;
-        if (fstat(h->drm_fd, &st) == 0) return st.st_rdev;
+        if (fstat(h->drm_fd, &st) == 0 && S_ISCHR(st.st_mode)) return st.st_rdev;
     }
     const char *env = getenv("INSTANTWM_DRM_NODE");
     static const char *const candidates[] = { "/dev/dri/renderD128", "/dev/dri/card0" };
     for (size_t i = 0; i <= sizeof candidates / sizeof candidates[0]; i++) {
         const char *path = i == 0 ? env : candidates[i - 1];
-        if (path == NULL || path[0] == 0) continue;
-        struct stat st;
-        if (stat(path, &st) == 0) return st.st_rdev;
+        dev_t dev = dmabuf_drm_node(path);
+        if (dev != 0) return dev;
     }
     return 0;
 }
@@ -196,10 +233,7 @@ static void feedback_send(WmwlHost *h, struct wl_resource *res) {
     for (int i = 0; i < h->dmabuf_format_count; i++) {
         for (int m = 0; m < h->dmabuf_mod_counts[i]; m++) {
             uint8_t *e = map + (size_t)n * 16u;
-            memcpy(e, &h->dmabuf_formats[i], 4);
-            uint32_t pad = 0;
-            memcpy(e + 4, &pad, 4);
-            memcpy(e + 8, &h->dmabuf_mods[i][m], 8);
+            dmabuf_encode_format_entry(e, h->dmabuf_formats[i], h->dmabuf_mods[i][m]);
             n++;
         }
     }
@@ -208,10 +242,12 @@ static void feedback_send(WmwlHost *h, struct wl_resource *res) {
     zwp_linux_dmabuf_feedback_v1_send_format_table(res, fd, (uint32_t)size);
     close(fd);
 
+    uint8_t devbuf[sizeof(dev_t)];
+    size_t devlen = dmabuf_encode_device(devbuf, sizeof devbuf, main_dev);
     struct wl_array dev;
     wl_array_init(&dev);
-    void *slot = wl_array_add(&dev, sizeof main_dev);
-    if (slot != NULL) memcpy(slot, &main_dev, sizeof main_dev);
+    void *slot = devlen > 0 ? wl_array_add(&dev, devlen) : NULL;
+    if (slot != NULL) memcpy(slot, devbuf, devlen);
     zwp_linux_dmabuf_feedback_v1_send_main_device(res, &dev);
     zwp_linux_dmabuf_feedback_v1_send_tranche_target_device(res, &dev);
     wl_array_release(&dev);
@@ -835,15 +871,27 @@ void dmabuf_register(WmwlHost *h) {
 }
 
 /* Open the render node once for syncobj waits/signals. -1 when none exists
- * (explicit sync then degrades to "always ready", documented). */
+ * (explicit sync then degrades to "always ready", documented). Reject
+ * non-DRM nodes (for example $INSTANTWM_DRM_NODE pointing at a regular file):
+ * libdrm's version ioctl is the validity check. */
 void syncobj_init(WmwlHost *h) {
     h->drm_fd = -1;
     const char *path = getenv("INSTANTWM_DRM_NODE");
     if (path == NULL || path[0] == 0) path = "/dev/dri/renderD128";
     int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd >= 0) {
+        drmVersionPtr ver = drmGetVersion(fd);
+        if (ver != NULL) drmFreeVersion(ver);
+        else { close(fd); fd = -1; }
+    }
     if (fd < 0) {
         path = "/dev/dri/card0";
         fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd >= 0) {
+            drmVersionPtr ver = drmGetVersion(fd);
+            if (ver != NULL) drmFreeVersion(ver);
+            else { close(fd); fd = -1; }
+        }
     }
     h->drm_fd = fd;
 }
@@ -931,4 +979,17 @@ int32_t wmwl_test_dmabuf_import(uint64_t handle) {
         return 0;
     }
     return 1;
+}
+
+/* Serialization hooks for the native Blood tests: the exact bytes written
+ * into the feedback table / device arrays, independent of EGL/DRM. */
+int32_t wmwl_test_dmabuf_encode_entry(uint32_t format, uint64_t modifier,
+                                      uint8_t *out, size_t cap) {
+    if (out == NULL || cap < 16u) return 0;
+    dmabuf_encode_format_entry(out, format, modifier);
+    return 16;
+}
+
+int32_t wmwl_test_dmabuf_encode_device(uint64_t device_bits, uint8_t *out, size_t cap) {
+    return (int32_t)dmabuf_encode_device(out, cap, (dev_t)device_bits);
 }

@@ -13,6 +13,7 @@
 
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "linux-drm-syncobj-v1-client-protocol.h"
+#include "text-input-unstable-v3-client-protocol.h"
 #include "pointer-constraints-unstable-v1-client-protocol.h"
 #include "relative-pointer-unstable-v1-client-protocol.h"
 #include "pointer-warp-v1-client-protocol.h"
@@ -1761,14 +1762,22 @@ static void *tc_bind(TClient *c, const char *iface, const struct wl_interface *i
 
 typedef struct TDmabuf {
     int feedback_done, tranche_done;
+    int tranche_done_count;
     int have_main_device;
     dev_t main_device;
+    int have_tranche_target;
+    dev_t tranche_target;
+    int have_tranche_flags;
+    uint32_t tranche_flags;
     int tranche_formats, table_entries, have_table;
+    int table_bad_size;
     uint32_t table_format;
     uint64_t table_modifier;
     int table_count;
-    uint32_t formats[128];
-    uint64_t modifiers[128];
+    uint32_t formats[512];
+    uint64_t modifiers[512];
+    int tranche_index_count;
+    uint16_t tranche_indices[512];
     int format_events;
     uint32_t first_format;
     uint64_t first_modifier;
@@ -1780,9 +1789,11 @@ static void tdm_format_table(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb
                              int32_t fd, uint32_t size) {
     (void)fb;
     TDmabuf *d = data;
+    if ((size % 16u) != 0u) d->table_bad_size = 1;
     d->table_entries = (int)(size / 16u);
     uint8_t ent[16];
-    for (int i = 0; i < d->table_entries && d->table_count < 128; i++) {
+    int cap = (int)(sizeof d->formats / sizeof d->formats[0]);
+    for (int i = 0; i < d->table_entries && d->table_count < cap; i++) {
         if (pread(fd, ent, sizeof ent, (off_t)i * 16) != (ssize_t)sizeof ent) break;
         uint32_t fmt;
         uint64_t mod;
@@ -1810,26 +1821,41 @@ static void tdm_main_device(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb,
 }
 
 static void tdm_tranche_target(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb, struct wl_array *device) {
-    (void)data; (void)fb; (void)device;
+    (void)fb;
+    TDmabuf *d = data;
+    if (device->size == sizeof(dev_t)) {
+        memcpy(&d->tranche_target, device->data, sizeof d->tranche_target);
+        d->have_tranche_target = 1;
+    }
 }
 
 static void tdm_tranche_formats(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb, struct wl_array *indices) {
     (void)fb;
     TDmabuf *d = data;
+    if ((indices->size % 2u) != 0u) return;
     uint16_t *ix = indices->data;
     int n = (int)(indices->size / 2u);
     int ok = 1;
-    for (int i = 0; i < n; i++) if ((int)ix[i] >= d->table_entries) ok = 0;
+    for (int i = 0; i < n; i++) {
+        if ((int)ix[i] >= d->table_entries) ok = 0;
+        if (i < (int)(sizeof d->tranche_indices / sizeof d->tranche_indices[0]))
+            d->tranche_indices[d->tranche_index_count++] = ix[i];
+    }
     if (n > 0 && ok) d->tranche_formats = n;
 }
 
 static void tdm_tranche_flags(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb, uint32_t flags) {
-    (void)data; (void)fb; (void)flags;
+    (void)fb;
+    TDmabuf *d = data;
+    d->tranche_flags = flags;
+    d->have_tranche_flags = 1;
 }
 
 static void tdm_tranche_done(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb) {
     (void)fb;
-    ((TDmabuf *)data)->tranche_done = 1;
+    TDmabuf *d = data;
+    d->tranche_done = 1;
+    d->tranche_done_count++;
 }
 
 static void tdm_done(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb) {
@@ -1906,14 +1932,78 @@ int32_t wmwl_test_dmabuf(uint64_t handle) {
         fb = zwp_linux_dmabuf_v1_get_default_feedback(dm);
         zwp_linux_dmabuf_feedback_v1_add_listener(fb, &tdm_feedback_listener, &d);
         tc_pump(c, 12);
-        if (!d.feedback_done || !d.tranche_done) goto out;
+        if (!d.feedback_done || d.tranche_done_count != 1) {
+            fprintf(stderr, "instantwm[test]: dmabuf feedback incomplete done=%d tranches=%d\n",
+                    d.feedback_done, d.tranche_done_count);
+            goto out;
+        }
         /* A v4 feedback must name a real main device: Mesa opens it for the
          * client's EGL init, and dev_t 0 breaks that (kitty's EGL failure). */
         if (!d.have_main_device || d.main_device == 0) {
             fprintf(stderr, "instantwm[test]: dmabuf main_device missing or zero\n");
             goto out;
         }
-        if (d.have_table && d.tranche_formats <= 0) goto out; /* advertised table must be indexed */
+        if (d.main_device != h->dmabuf_main_device) {
+            fprintf(stderr, "instantwm[test]: dmabuf main_device %llu != host %llu\n",
+                    (unsigned long long)d.main_device, (unsigned long long)h->dmabuf_main_device);
+            goto out;
+        }
+        if (!d.have_tranche_target || d.tranche_target != d.main_device) {
+            fprintf(stderr, "instantwm[test]: dmabuf tranche_target_device mismatch\n");
+            goto out;
+        }
+        if (!d.have_tranche_flags || d.tranche_flags != 0u) {
+            fprintf(stderr, "instantwm[test]: dmabuf tranche_flags unexpected\n");
+            goto out;
+        }
+        if (d.table_bad_size) {
+            fprintf(stderr, "instantwm[test]: dmabuf format_table size not a multiple of 16\n");
+            goto out;
+        }
+        int host_entries = 0;
+        for (int i = 0; i < h->dmabuf_format_count; i++) host_entries += h->dmabuf_mod_counts[i];
+        if (host_entries == 0) return -1; /* nothing advertised: skip */
+        if (d.table_entries != host_entries || d.table_count != host_entries) {
+            fprintf(stderr, "instantwm[test]: dmabuf table entries %d/%d want %d\n",
+                    d.table_entries, d.table_count, host_entries);
+            goto out;
+        }
+        for (int i = 0; i < d.table_count; i++) {
+            if (!dmabuf_supported(h, d.formats[i], d.modifiers[i])) {
+                fprintf(stderr, "instantwm[test]: dmabuf table advertises unsupported %08x/%llx\n",
+                        d.formats[i], (unsigned long long)d.modifiers[i]);
+                goto out;
+            }
+            for (int j = 0; j < i; j++) {
+                if (d.formats[j] == d.formats[i] && d.modifiers[j] == d.modifiers[i]) {
+                    fprintf(stderr, "instantwm[test]: duplicate dmabuf table entry\n");
+                    goto out;
+                }
+            }
+        }
+        if (d.tranche_formats != d.table_entries || d.tranche_index_count != d.table_entries) {
+            fprintf(stderr, "instantwm[test]: dmabuf tranche indices count %d/%d want %d\n",
+                    d.tranche_formats, d.tranche_index_count, d.table_entries);
+            goto out;
+        }
+        {
+            uint8_t seen_indices[512];
+            memset(seen_indices, 0, sizeof seen_indices);
+            for (int i = 0; i < d.tranche_index_count; i++) {
+                uint16_t ix = d.tranche_indices[i];
+                if (ix >= (uint16_t)d.table_entries || seen_indices[ix]) {
+                    fprintf(stderr, "instantwm[test]: bad/duplicate dmabuf tranche index %u\n", ix);
+                    goto out;
+                }
+                seen_indices[ix] = 1;
+            }
+            for (int i = 0; i < d.table_entries; i++) {
+                if (!seen_indices[i]) {
+                    fprintf(stderr, "instantwm[test]: dmabuf table entry %d not indexed\n", i);
+                    goto out;
+                }
+            }
+        }
         if (d.have_table) { fmt = d.table_format; mod = d.table_modifier; }
     } else {
         zwp_linux_dmabuf_v1_add_listener(dm, &tdm_v3_listener, &d);
@@ -4252,4 +4342,163 @@ void wmwl_test_key_client_close(uint64_t handle) {
         wl_event_loop_dispatch(h->loop, 0);
         wl_display_flush_clients(h->display);
     }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Regression: destroying a roleless surface must not poison other clients    */
+/* ------------------------------------------------------------------------- */
+
+typedef struct TTiState {
+    int enter, leave;
+} TTiState;
+
+static void t_ti_enter(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *s) {
+    (void)ti; (void)s;
+    ((TTiState *)data)->enter++;
+}
+static void t_ti_leave(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *s) {
+    (void)ti; (void)s;
+    ((TTiState *)data)->leave++;
+}
+static const struct zwp_text_input_v3_listener t_ti_listener = {
+    .enter = t_ti_enter, .leave = t_ti_leave,
+};
+
+typedef struct TSyncState { int done; } TSyncState;
+static void t_sync_done(void *data, struct wl_callback *cb, uint32_t time) {
+    (void)cb; (void)time;
+    ((TSyncState *)data)->done = 1;
+}
+static const struct wl_callback_listener t_sync_listener = { .done = t_sync_done };
+
+/* A roleless wl_surface has no WM id (surface->id == 0). Destroying one used
+ * to make text_input_surface_gone() send wl_text_input_v3.leave with that
+ * surface to every text-input object whose entered id was also 0 - i.e. every
+ * other client. libwayland-server rejects an event carrying another client's
+ * object, marks the target client's connection broken and closes it on its
+ * next request ("compositor bug ... for a different client" then "error in
+ * client communication (pid)"). kitty's Mesa eglInitialize roundtrip then
+ * failed with EGL_NOT_INITIALIZED. This drives two clients through the exact
+ * sequence and requires the idle text input client to stay alive and get no
+ * spurious leave, for both a foreign and a same-client roleless surface. */
+int32_t wmwl_test_text_input_isolation(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *idle = tc_open(h);
+    TClient *other = tc_open(h);
+    if (idle == NULL || other == NULL) {
+        tc_close(idle);
+        tc_close(other);
+        return 0;
+    }
+    int32_t rc = 0;
+    struct zwp_text_input_manager_v3 *tim = NULL;
+    struct zwp_text_input_v3 *ti = NULL;
+    struct wl_surface *roleless = NULL;
+    TTiState ti_state;
+    memset(&ti_state, 0, sizeof ti_state);
+    if (idle->seat == NULL || idle->compositor == NULL || other->compositor == NULL) goto out;
+    tim = tc_bind(idle, "zwp_text_input_manager_v3", &zwp_text_input_manager_v3_interface, 1);
+    if (tim == NULL) goto out;
+    ti = zwp_text_input_manager_v3_get_text_input(tim, idle->seat);
+    if (ti == NULL) goto out;
+    zwp_text_input_v3_add_listener(ti, &t_ti_listener, &ti_state);
+    tc_pump(idle, 6);
+    if (ti_state.enter != 0 || ti_state.leave != 0) goto out;
+
+    /* Another client creates and destroys a roleless surface. */
+    roleless = wl_compositor_create_surface(other->compositor);
+    if (roleless == NULL) goto out;
+    tc_pump(other, 4);
+    wl_surface_destroy(roleless);
+    roleless = NULL;
+    tc_pump(other, 4);
+
+    /* The idle client must still be able to complete a sync roundtrip and
+     * must not have received a leave for a surface it never entered. */
+    TSyncState sync;
+    memset(&sync, 0, sizeof sync);
+    struct wl_callback *cb = wl_display_sync(idle->display);
+    if (cb == NULL) goto out;
+    wl_callback_add_listener(cb, &t_sync_listener, &sync);
+    if (!tc_pump(idle, 8)) {
+        fprintf(stderr, "instantwm[test]: text input isolation killed idle client\n");
+        goto out;
+    }
+    if (!sync.done) {
+        fprintf(stderr, "instantwm[test]: text input isolation client sync unanswered\n");
+        goto out;
+    }
+    if (ti_state.leave != 0) {
+        fprintf(stderr, "instantwm[test]: text input isolation got spurious cross-client leave\n");
+        goto out;
+    }
+
+    /* A same-client roleless surface destroy must not send a leave either. */
+    struct wl_surface *own = wl_compositor_create_surface(idle->compositor);
+    if (own == NULL) goto out;
+    tc_pump(idle, 4);
+    wl_surface_destroy(own);
+    tc_pump(idle, 6);
+    if (ti_state.leave != 0 || ti_state.enter != 0) {
+        fprintf(stderr, "instantwm[test]: text input isolation spurious same-client event\n");
+        goto out;
+    }
+    rc = 1;
+out:
+    if (roleless != NULL) wl_surface_destroy(roleless);
+    if (ti != NULL) zwp_text_input_v3_destroy(ti);
+    if (tim != NULL) zwp_text_input_manager_v3_destroy(tim);
+    tc_close(other);
+    tc_close(idle);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Real client-side EGL init against this host                                */
+/* ------------------------------------------------------------------------- */
+
+/* Drive the Wayland EGL client path (EGL_PLATFORM_WAYLAND_KHR +
+ * eglInitialize) against our display in a child process while the parent
+ * services the server event loop. This is the path Mesa/kitty takes; it
+ * exercises the advertised globals and dmabuf feedback (v4 when a device is
+ * available, v3 otherwise) through a real EGL implementation. Returns 1 on
+ * success, 0 on failure, -1 when the platform lacks Wayland EGL. */
+int32_t wmwl_test_egl_client_init(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform =
+        (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    if (get_platform == NULL) return -1;
+    const char *client_ext = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+    if (client_ext == NULL || strstr(client_ext, "EGL_EXT_platform_wayland") == NULL) return -1;
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        struct wl_display *dpy = wl_display_connect(h->socket);
+        if (dpy == NULL) _exit(2);
+        EGLDisplay edpy = get_platform(EGL_PLATFORM_WAYLAND_KHR, dpy, NULL);
+        if (edpy == EGL_NO_DISPLAY) _exit(3);
+        EGLint major = 0, minor = 0;
+        if (!eglInitialize(edpy, &major, &minor)) _exit(1);
+        eglTerminate(edpy);
+        wl_display_disconnect(dpy);
+        _exit(0);
+    }
+    int status = 0;
+    uint64_t deadline = (uint64_t)now_ms() + 8000u;
+    for (;;) {
+        wl_event_loop_dispatch(h->loop, 5);
+        wl_display_flush_clients(h->display);
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) break;
+        if (r < 0 || (uint64_t)now_ms() >= deadline) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            return 0;
+        }
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 1;
+    if (WIFEXITED(status) && (WEXITSTATUS(status) == 2 || WEXITSTATUS(status) == 3)) return -1;
+    return 0;
 }

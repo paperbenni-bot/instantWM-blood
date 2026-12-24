@@ -1346,23 +1346,45 @@ static int xwl_reserve_display(WmwlHost *h) {
 
 static int xwl_listen_cb(int fd, uint32_t mask, void *data);
 
-static int xwl_displayfd_cb(int fd, uint32_t mask, void *data) {
-    (void)mask;
-    WmwlHost *h = data;
+/* Accumulate one chunk from Xwayland's -displayfd pipe. Xwayland's
+ * NotifyParentProcess() writes the display number, then the newline with a
+ * second write() call. The compositor must keep the read end open until the
+ * line is complete: closing as soon as the digits arrive turns the newline
+ * write into EPIPE and Xwayland exits with "Cannot write display number to
+ * fd N". Returns 1 when a newline completes the line, 0 when more bytes are
+ * needed, -1 when the buffer overflows. */
+static int xwl_displayfd_accumulate(char *buf, size_t *len, size_t cap,
+                                    const char *data, size_t n) {
+    if (buf == NULL || len == NULL || cap == 0 || (data == NULL && n > 0)) return -1;
+    for (size_t i = 0; i < n; i++) {
+        if (*len + 1u >= cap) return -1;
+        buf[*len] = data[i];
+        (*len)++;
+        if (data[i] == '\n') {
+            buf[*len] = 0;
+            return 1;
+        }
+    }
+    buf[*len] = 0;
+    return 0;
+}
+
+/* The display number line is complete: validate it, close the pipe and wire
+ * the XWM connection on the -wm socketpair end. */
+static int xwl_displayfd_complete(WmwlHost *h) {
     Xwl *x = &h->xwl;
-    char buf[32];
-    ssize_t n = read(fd, buf, sizeof buf - 1);
-    if (n <= 0) return 0;
-    int32_t num = wmwl_xwl_parse_display((const uint8_t *)buf, (size_t)n);
+    int32_t num = wmwl_xwl_parse_display((const uint8_t *)x->displayfd_buf, x->displayfd_len);
     if (num < 0 || num != x->display_number) {
         xwl_stop(h, 1);
         return 0;
     }
     if (x->displayfd_src != NULL) { wl_event_source_remove(x->displayfd_src); x->displayfd_src = NULL; }
-    close(x->displayfd[0]);
+    if (x->displayfd[0] >= 0) close(x->displayfd[0]);
     x->displayfd[0] = -1;
-    close(x->displayfd[1]);
+    if (x->displayfd[1] >= 0) close(x->displayfd[1]);
     x->displayfd[1] = -1;
+    x->displayfd_len = 0;
+    x->displayfd_buf[0] = 0;
     /* Connect the XWM on the -wm socketpair end. */
     if (x->wm_src != NULL) { wl_event_source_remove(x->wm_src); x->wm_src = NULL; }
     x->conn = xcb_connect_to_fd(x->wm_fd, NULL);
@@ -1385,6 +1407,32 @@ static int xwl_displayfd_cb(int fd, uint32_t mask, void *data) {
         wl_event_source_timer_update(x->sel_timer, 250);
     }
     return 0;
+}
+
+static int xwl_displayfd_cb(int fd, uint32_t mask, void *data) {
+    (void)mask;
+    WmwlHost *h = data;
+    Xwl *x = &h->xwl;
+    char chunk[32];
+    ssize_t n = read(fd, chunk, sizeof chunk);
+    if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        xwl_stop(h, 1);
+        return 0;
+    }
+    if (n == 0) {
+        /* EOF without a newline: accept a bare number if one was buffered. */
+        if (x->displayfd_len == 0) { xwl_stop(h, 1); return 0; }
+        return xwl_displayfd_complete(h);
+    }
+    int state = xwl_displayfd_accumulate(x->displayfd_buf, &x->displayfd_len,
+                                         sizeof x->displayfd_buf, chunk, (size_t)n);
+    if (state < 0) {
+        xwl_stop(h, 1);
+        return 0;
+    }
+    if (state == 0) return 0;
+    return xwl_displayfd_complete(h);
 }
 
 static void xwl_close_fd(int *fd) {
@@ -1420,6 +1468,8 @@ static void xwl_stop(WmwlHost *h, int failed) {
     }
     x->started = 0;
     x->ready = 0;
+    x->displayfd_len = 0;
+    x->displayfd_buf[0] = 0;
     if (failed) x->failures++;
     x->focused_xid = 0;
     xwl_sel_data_clear(h);
@@ -1441,6 +1491,8 @@ static void xwl_stop(WmwlHost *h, int failed) {
 static void xwl_start(WmwlHost *h) {
     Xwl *x = &h->xwl;
     if (!x->available || x->started) return;
+    x->displayfd_len = 0;
+    x->displayfd_buf[0] = 0;
     int wl_pair[2] = { -1, -1 };
     int wm_pair[2] = { -1, -1 };
     int dfd[2] = { -1, -1 };
@@ -1828,6 +1880,22 @@ uint32_t wmwl_test_xwayland_props_flags_fallback(uint32_t mapped, uint32_t confi
 
 int32_t wmwl_test_xwayland_display_number(const uint8_t *raw, size_t len) {
     return wmwl_xwl_parse_display(raw, len);
+}
+
+/* Feed a split -displayfd write ("<digits>" then "\n", as Xwayland does) through
+ * the same line accumulator as xwl_displayfd_cb. Returns the parsed display
+ * number when the first chunk is incomplete and the second completes a valid
+ * line; -1 when a chunk boundary or parse is wrong. */
+int32_t wmwl_test_xwayland_displayfd_chunks(const uint8_t *first, size_t n1,
+                                            const uint8_t *second, size_t n2) {
+    char buf[32];
+    size_t len = 0;
+    int a = xwl_displayfd_accumulate(buf, &len, sizeof buf, (const char *)first, n1);
+    if (a != 0) return -1;
+    int b = xwl_displayfd_accumulate(buf, &len, sizeof buf, (const char *)second, n2);
+    if (b != 1) return -1;
+    int32_t num = wmwl_xwl_parse_display((const uint8_t *)buf, len);
+    return num >= 0 ? num : -1;
 }
 
 /* --- XWayland hooks --- */

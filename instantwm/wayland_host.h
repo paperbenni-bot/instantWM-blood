@@ -820,6 +820,11 @@ typedef struct Xwl {
     pid_t pid;
     int wm_fd;
     int displayfd[2];
+    /* -displayfd line accumulator: Xwayland writes the number and the
+     * trailing newline in two separate writes, so a single read can split
+     * the line. See xwl_displayfd_cb(). */
+    char displayfd_buf[32];
+    size_t displayfd_len;
     struct wl_event_source *displayfd_src;
     struct wl_event_source *wm_src;
     struct wl_event_source *xcb_src;
@@ -1426,6 +1431,7 @@ int32_t wmwl_test_touch(uint64_t handle);
 int32_t wmwl_test_gestures(uint64_t handle);
 int32_t wmwl_test_tablet(uint64_t handle);
 int32_t wmwl_test_text_input(uint64_t handle);
+int32_t wmwl_test_text_input_isolation(uint64_t handle);
 int32_t wmwl_test_input_protocol_globals(uint64_t handle);
 void xkb_teardown(WmwlHost *h);
 int32_t wmwl_pointer_location(uint64_t handle, WmwlPoint *out);
@@ -1555,6 +1561,10 @@ void sync_surface_reset(WmwlSurface *s);
 int dmabuf_supported(WmwlHost *h, uint32_t format, uint64_t modifier);
 int dmabuf_can_import(WmwlHost *h, uint32_t format, uint64_t modifier);
 int32_t wmwl_test_dmabuf_import(uint64_t handle);
+int32_t wmwl_test_dmabuf_encode_entry(uint32_t format, uint64_t modifier,
+                                      uint8_t *out, size_t cap);
+int32_t wmwl_test_dmabuf_encode_device(uint64_t device_bits, uint8_t *out, size_t cap);
+int32_t wmwl_test_egl_client_init(uint64_t handle);
 void dmabuf_probe(WmwlHost *h);
 void dmabuf_register(WmwlHost *h);
 void syncobj_init(WmwlHost *h);
@@ -1641,6 +1651,8 @@ int32_t wmwl_test_xwayland_clipboard(uint64_t handle);
 int32_t wmwl_test_xwayland_input(uint64_t handle);
 int32_t wmwl_test_xwayland_overlay(uint64_t handle);
 int32_t wmwl_test_xwayland_restart(uint64_t handle);
+int32_t wmwl_test_xwayland_displayfd_chunks(const uint8_t *first, size_t n1,
+                                            const uint8_t *second, size_t n2);
 
 /* --- wayland_window.c: flat per-window ABI shared by Wayland surfaces and X11 windows --- */
 int32_t wmwl_configure(uint64_t handle, uint32_t win, int32_t x, int32_t y, int32_t w, int32_t ht);
