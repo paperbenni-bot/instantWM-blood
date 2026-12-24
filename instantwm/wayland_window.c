@@ -10,15 +10,39 @@
 
 /* --- window management --- */
 
+/* Bars live in their own id space but share the window API surface. */
+static WmwlBar *window_bar(WmwlHost *h, uint32_t id) {
+    for (int i = 0; i < h->bar_count; i++) {
+        if (h->bars[i].id == id && h->bars[i].id != 0 && !h->bars[i].dead)
+            return &h->bars[i];
+    }
+    return NULL;
+}
+
 int32_t wmwl_configure(uint64_t handle, uint32_t win, int32_t x, int32_t y, int32_t w, int32_t ht) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 0;
+    WmwlBar *b = window_bar(h, win);
+    if (b != NULL) {
+        b->x = x;
+        b->y = y;
+        if (w > 0) b->want_w = w;
+        if (ht > 0) b->want_h = ht;
+        b->w = b->mapped ? b->want_w : 0;
+        b->h = b->mapped ? b->want_h : 0;
+        mark_dirty(h);
+        return 1;
+    }
     XwlWindow *xw = xwl_win_by_id(h, win);
     if (xw != NULL) return xwl_configure_win(h, xw, x, y, w, ht);
     WmwlSurface *s = surface_by_id(h, win);
     if (s == NULL) return 0;
-    s->sx = x;
-    s->sy = y;
+    int32_t border = s->border_w > 0 ? s->border_w : 0;
+    /* Configure rects use the model convention: outer origin, content size.
+     * The surface itself is content, inset by the border so the compositor
+     * can paint the ring inside the slot (matching X11). */
+    s->sx = x + border;
+    s->sy = y + border;
     /* The compositor positions the window itself; the client only needs a
      * configure when its *size* changed (or for state changes elsewhere). */
     int changed = 0;
@@ -33,6 +57,14 @@ int32_t wmwl_configure(uint64_t handle, uint32_t win, int32_t x, int32_t y, int3
 int32_t wmwl_map(uint64_t handle, uint32_t win) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 0;
+    WmwlBar *b = window_bar(h, win);
+    if (b != NULL) {
+        b->mapped = 1;
+        b->w = b->want_w;
+        b->h = b->want_h;
+        mark_dirty(h);
+        return 1;
+    }
     XwlWindow *xw = xwl_win_by_id(h, win);
     if (xw != NULL) return xwl_map_win(h, xw);
     WmwlSurface *s = surface_by_id(h, win);
@@ -61,6 +93,14 @@ int32_t wmwl_map(uint64_t handle, uint32_t win) {
 int32_t wmwl_unmap(uint64_t handle, uint32_t win) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 0;
+    WmwlBar *b = window_bar(h, win);
+    if (b != NULL) {
+        b->mapped = 0;
+        b->w = 0;
+        b->h = 0;
+        mark_dirty(h);
+        return 1;
+    }
     XwlWindow *xw = xwl_win_by_id(h, win);
     if (xw != NULL) return xwl_unmap_win(h, xw);
     WmwlSurface *s = surface_by_id(h, win);
@@ -126,6 +166,20 @@ int32_t wmwl_focus(uint64_t handle, uint32_t win) {
 int32_t wmwl_kill(uint64_t handle, uint32_t win) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 0;
+    WmwlBar *b = window_bar(h, win);
+    if (b != NULL) {
+        /* Destroying a WM-owned overlay/menu bar must hide it (and let the
+         * slot be reused), not leak a ghost surface or kill a client. */
+        b->dead = 1;
+        b->mapped = 0;
+        b->w = 0;
+        b->h = 0;
+        free(b->pixels);
+        b->pixels = NULL;
+        b->tex_valid = 0;
+        mark_dirty(h);
+        return 1;
+    }
     XwlWindow *xw = xwl_win_by_id(h, win);
     if (xw != NULL) return xwl_kill_win(h, xw);
     WmwlSurface *s = surface_by_id(h, win);

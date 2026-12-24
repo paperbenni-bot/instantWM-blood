@@ -1,0 +1,243 @@
+namespace instantwm
+
+// Regression tests for QA-reported geometry, preview and host lifecycle bugs.
+
+fn qa_state_1600() -> CoreState {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    let model = Model.new()
+    let template: Vec<Tag> = [
+        Tag { name: "1", icon: "" }, Tag { name: "2", icon: "" }, Tag { name: "3", icon: "" },
+    ]
+    model.monitors.push(Monitor.new(1, 0, "DP-1", Rect { x: 0, y: 0, w: 1600, h: 900 }, template))
+    model.selected_mon = 1
+    model.next_mon_id = 2
+    CoreState.new(move model, move cfg)
+}
+
+fn qa_add(mut s: CoreState, win: u32, tags: u32) -> bool {
+    let c = Client.new(win)
+    c.tags = tags
+    Model.add_client(mut s.model, 1, move c)
+}
+
+// ---------------------------------------------------------------------------
+// Floating geometry / snap border accounting
+// ---------------------------------------------------------------------------
+
+test "snap target rect starts at the work corner and leaves outer border room" {
+    let work = Rect { x: 100, y: 40, w: 800, h: 600 }
+    let left = SnapPosition.target_rect(.Left, 3, work) ?? Rect { x: 0, y: 0, w: 0, h: 0 }
+    assert left == Rect { x: 100, y: 40, w: 394, h: 594 }
+    // The complete outer rect (content + 3 px border) stays inside the work area.
+    assert left.x + left.w + 6 == 500
+    assert left.y + left.h + 6 == 640
+}
+
+test "first float centers the decorated window inside the work area" {
+    let c = Client.new(1)
+    c.border_width = 3
+    c.geo = Rect { x: 0, y: 33, w: 790, h: 849 }
+    let work = Rect { x: 0, y: 33, w: 1600, h: 867 }
+    let r = Client.resolve_float_rect(c, work)
+    // Height capped to 3/4 work minus the borders, then centered.
+    assert r.w == 790
+    assert r.h == 644
+    assert r.x == 402
+    assert r.y == 141
+    assert r.x + r.w + 6 == 1198
+    assert r.y + r.h + 6 == 791
+}
+
+test "saved float rebase preserves size and outer containment" {
+    let old_work = Rect { x: 0, y: 30, w: 1920, h: 1050 }
+    let new_work = Rect { x: 1920, y: 0, w: 1280, h: 1024 }
+    let c = Client.new(2)
+    c.border_width = 2
+    c.old_border_width = 2
+    c.saved_float = Option<SavedFloatGeo>.Some(SavedFloatGeo {
+        rect: Rect { x: 1116, y: 476, w: 800, h: 600 },
+        reference_work: old_work,
+    })
+    let r = Client.resolve_float_rect(c, new_work)
+    assert r.w == 800 && r.h == 600
+    assert r.x + r.w + 4 == 3200
+    assert r.y + r.h + 4 == 1024
+}
+
+test "preferred floating size centers with borders" {
+    let c = Client.new(3)
+    c.border_width = 4
+    c.preferred_size = Option<Size>.Some(Size { w: 480, h: 360 })
+    let work = Rect { x: 20, y: 50, w: 1000, h: 700 }
+    let r = Client.resolve_float_rect(c, work)
+    assert r.w == 480 && r.h == 360
+    assert r.x == 20 + (1000 - 488) / 2
+    assert r.y == 50 + (700 - 368) / 2
+}
+
+// ---------------------------------------------------------------------------
+// Tiled insertion preview vs applied drop
+// ---------------------------------------------------------------------------
+
+/// Nested tree matching what incremental auto-insertion produces on X11:
+/// root [inner(vertical)[1,2] weight .5, 3 weight .5] over 1600x867.
+fn qa_nested_tree() -> LayoutTree {
+    let inner = Node.Split {
+        id: 10u64,
+        axis: .Vertical,
+        children: [
+            WeightedNode { node: .Window(1u32), weight: 0.5 },
+            WeightedNode { node: .Window(2u32), weight: 0.5 },
+        ],
+    }
+    let root = Node.Split {
+        id: 11u64,
+        axis: .Vertical,
+        children: [
+            WeightedNode { node: inner, weight: 0.5 },
+            WeightedNode { node: .Window(3u32), weight: 0.5 },
+        ],
+    }
+    LayoutTree { root: Option<Node>.Some(root), next_split_id: 12u64, untouched_force: [] }
+}
+
+fn qa_slot(t: LayoutTree, work: Rect, win: u32) -> Rect {
+    for (w, r) in t.assign(work).view_of() {
+        if w == win { return r }
+    }
+    Rect { x: 0, y: 0, w: 0, h: 0 }
+}
+
+test "applied insertion matches the planned preview slot for every target" {
+    let tree = qa_nested_tree()
+    let work = Rect { x: 0, y: 33, w: 1600, h: 867 }
+    let source = 3u32
+    let targets = insertion_targets(tree.clone(), work, Option<u32>.Some(source), 0.34, Map.new())
+    assert targets.len() > 4
+    // The edge-band candidates beyond the first scope used to preview one
+    // rectangle and apply another (moved_beside ignored candidate_index).
+    let edge_cases: u64 = 0
+    for t in targets.view_of() {
+        match plan_insertion(tree.clone(), source, t.clone(), work, Map.new()) {
+            .Some(plan) => {
+                let applied = apply_insertion(tree.clone(), source, t.clone(), tree.next_split_id)
+                let slot = qa_slot(applied, work, source)
+                assert slot == plan.source_slot
+                if t.side != Option<Side>.None && t.candidate_index > 0u64 { edge_cases += 1 }
+            }
+            .None => assert false,
+        }
+    }
+    assert edge_cases > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Overview / scratchpad arrange geometry
+// ---------------------------------------------------------------------------
+
+test "overview arrange updates model geometry and hover targets moved cards" {
+    let s = qa_state_1600()
+    assert qa_add(mut s, 10, tag_single(1))
+    assert qa_add(mut s, 11, tag_single(1))
+    assert qa_add(mut s, 12, tag_single(1))
+    let _ = CoreState.enter_overview(mut s)
+    let _ = arrange_monitor(mut s.model, 1, GapConfig.default(), 3, true)
+    let before_hover = s.model.monitors[0].clients.clone()
+    let c10 = before_hover[0].clone()
+    // Card origins actually moved from the old pre-overview geometry.
+    assert c10.geo.x > 0 || c10.geo.y > 0
+    // Hover at the visible center of the second card selects that window,
+    // even though the old geometry of every window was 1x1 at the origin.
+    let cards = overview_card_order(s.model.clone(), 1u64)
+    assert cards.len() == 3
+    let target_win = match cards.get_cloned(1) { .Some(w) => w, .None => 0u32 }
+    let target = match managed_client_of(s.model.clone(), target_win) {
+        .Some(c) => c,
+        .None => return,
+    }
+    assert target.geo.x > 0 || target.geo.y > 0
+    let _ = overview_hover_at(mut s, Rect.center_x(target.geo), Rect.center_y(target.geo))
+    assert s.model.monitors[0].selected == Option<u32>.Some(target_win)
+}
+
+test "edge scratchpad keeps border 0 through arrange and uses visible content" {
+    let s = qa_state_1600()
+    assert qa_add(mut s, 20, tag_single(1))
+    let content = Monitor.visible_content_rect(s.model.monitors[0].clone())
+    assert content == Rect { x: 0, y: 33, w: 1600, h: 867 }
+    let _ = promote_to_scratchpad(
+        mut s.model, 20, DEFAULT_EDGE_SCRATCHPAD_NAME.clone(), Option<EdgeDirection>.Some(.Top), content,
+    )
+    let fx = execute_action(mut s, named_action("edge_scratchpad_direction_down"))
+    assert fx.len() == 1
+    match fx[0] {
+        .Configure { win, rect } => {
+            assert win == 20
+            // Bottom edge inside the visible content (bar excluded): 900-289.
+            assert rect == Rect { x: 20, y: 611, w: 1560, h: 289 }
+        }
+        _ => assert false,
+    }
+    let _ = arrange_monitor(mut s.model, 1, GapConfig.default(), 3, true)
+    let c = s.model.monitors[0].clients[0].clone()
+    assert c.border_width == 0
+}
+
+test "regular scratchpad promotion includes borders in its percentages" {
+    let s = qa_state_1600()
+    assert qa_add(mut s, 21, tag_single(1))
+    let content = Rect { x: 0, y: 33, w: 1600, h: 867 }
+    let _ = promote_to_scratchpad(
+        mut s.model, 21, DEFAULT_SCRATCHPAD_NAME.clone(), Option<EdgeDirection>.None, content,
+    )
+    let c = s.model.monitors[0].clients[0].clone()
+    assert c.border_width == 3
+    // 50% x 60% of 1600x867 = 800x520 total -> 794x514 content.
+    assert c.geo.w == 794 && c.geo.h == 514
+    assert c.geo.x == 400
+    assert c.geo.y == 33 + (867 - 520) / 2
+}
+
+test "preview strip effects clear border before configure and map" {
+    let r = Rect { x: 800, y: 33, w: 800, h: 2 }
+    let fx = preview_strip_effects(77u32, r)
+    assert fx.len() == 3
+    match fx[0] {
+        .SetBorder { win, width } => { assert win == 77u32; assert width == 0i32 }
+        _ => assert false,
+    }
+    match fx[1] {
+        .Configure { win, rect } => { assert win == 77u32; assert rect == r }
+        _ => assert false,
+    }
+    match fx[2] {
+        .MapWin(win) => assert win == 77u32,
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Wayland host checks
+// ---------------------------------------------------------------------------
+
+test "wayland bars configure map unmap and kill cleanly" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 200i32, 150i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlHost.test_bar_lifecycle(h)
+        if rc < 0i32 { return }
+        assert rc == 1i32
+    }
+}
+
+test "wayland border ring and content align with the outer rect" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 200i32, 150i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlHost.test_border_layout(h)
+        if rc < 0i32 { return }
+        assert rc == 1i32
+    }
+}

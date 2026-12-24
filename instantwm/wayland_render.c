@@ -574,9 +574,22 @@ void draw_surface_tree(WmwlHost *h, WmwlSurface *s) {
     }
     if (s->wm_mapped || s->layer_mapped || s->role == WM_ROLE_POPUP) {
         if (s->border_w > 0 && s->wm_mapped) {
-            draw_solid(h, s->sx - s->border_w, s->sy - s->border_w,
-                       (s->sw > 0 ? s->sw : s->bw) + 2 * s->border_w,
-                       (s->sh > 0 ? s->sh : s->bh) + 2 * s->border_w, s->border_argb);
+            int32_t bw = s->border_w;
+            int32_t outer_w = (s->sw > 0 ? s->sw : s->bw) + 2 * bw;
+            int32_t outer_h = (s->sh > 0 ? s->sh : s->bh) + 2 * bw;
+            int32_t outer_x = s->sx - bw;
+            int32_t outer_y = s->sy - bw;
+            /* Paint a ring, not a filled rect behind the client: transparent
+             * surfaces must reveal the background, not the border accent. */
+            if (outer_w > 0 && outer_h > 0) {
+                draw_solid(h, outer_x, outer_y, outer_w, bw, s->border_argb);
+                draw_solid(h, outer_x, outer_y + outer_h - bw, outer_w, bw, s->border_argb);
+                int32_t mid_h = outer_h - 2 * bw;
+                if (mid_h > 0) {
+                    draw_solid(h, outer_x, outer_y + bw, bw, mid_h, s->border_argb);
+                    draw_solid(h, outer_x + outer_w - bw, outer_y + bw, bw, mid_h, s->border_argb);
+                }
+            }
         }
         draw_surface_quad(h, s, s->sx, s->sy);
         WmwlSurface *child;

@@ -1879,6 +1879,108 @@ static int check_color_quadrants(const uint8_t *px, int32_t w, int32_t ht) {
     return ok;
 }
 
+int32_t wmwl_test_bar_lifecycle(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    int32_t rc = 0;
+    uint32_t bar = wmwl_create_bar(handle, 100, 50, 40, 10);
+    if (bar == 0) return 0;
+    if (window_at(h, 120, 55) != bar) goto out;
+    if (window_at(h, 5, 5) != 0) goto out;
+    /* Unmapped bars are neither drawn nor hit-testable. */
+    if (!wmwl_unmap(handle, bar)) goto out;
+    if (window_at(h, 120, 55) != 0) goto out;
+    if (!wmwl_map(handle, bar)) goto out;
+    if (window_at(h, 120, 55) != bar) goto out;
+    /* Configure moves a bar (the insertion preview relies on this). */
+    if (!wmwl_configure(handle, bar, 200, 60, 20, 5)) goto out;
+    if (window_at(h, 210, 62) != bar) goto out;
+    if (window_at(h, 120, 55) != 0) goto out;
+    if (!wmwl_kill(handle, bar)) goto out;
+    if (window_at(h, 210, 62) != 0) goto out;
+    /* A preview-style overlay: created 1x1, configured to the slot edge
+     * strips, mapped, painted, then unmapped again. */
+    uint32_t pv = wmwl_create_bar(handle, 0, 0, 1, 1);
+    if (pv == 0) goto out;
+    if (!wmwl_unmap(handle, pv)) goto out;
+    if (!wmwl_configure(handle, pv, 800, 33, 800, 2)) goto out;
+    if (window_at(h, 810, 34) != 0) goto out;
+    if (!wmwl_map(handle, pv)) goto out;
+    if (window_at(h, 810, 34) != pv) goto out;
+    if (!wmwl_draw_begin(handle, pv, 800, 2)) goto out;
+    if (!wmwl_draw_rect(handle, 0, 0, 800, 2, 0xFFF9E2AFu)) goto out;
+    if (!wmwl_draw_present(handle, pv)) goto out;
+    if (!wmwl_unmap(handle, pv)) goto out;
+    if (window_at(h, 810, 34) != 0) goto out;
+    if (!wmwl_kill(handle, pv)) goto out;
+    /* Dead slots are reused instead of exhausting WM_MAX_BARS. */
+    uint32_t again = wmwl_create_bar(handle, 1, 1, 2, 2);
+    if (again == 0) goto out;
+    if (window_at(h, 1, 1) != again) goto out;
+    wmwl_kill(handle, again);
+    rc = 1;
+out:
+    if (rc == 0) fprintf(stderr, "instantwm[test]: bar lifecycle failed\n");
+    return rc;
+}
+
+int32_t wmwl_test_border_layout(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    TMapWin mw;
+    memset(&mw, 0, sizeof mw);
+    struct wl_buffer *buf = NULL;
+    uint8_t *data = NULL;
+    if (!tc_map_toplevel(c, 10, 20, 100, 80, &mw)) goto out;
+    wmwl_set_border(handle, mw.win, 3, 0xFFFF0000u);
+    if (!wmwl_configure(handle, mw.win, 10, 20, 100, 80)) goto out;
+    buf = tc_shm_buffer(c, 100, 80, &data);
+    if (buf == NULL) goto out;
+    for (size_t i = 0; i < (size_t)100 * 80; i++) {
+        data[i * 4 + 0] = 0x20; /* B */
+        data[i * 4 + 1] = 0xB0; /* G */
+        data[i * 4 + 2] = 0x40; /* R */
+        data[i * 4 + 3] = 0xFF; /* A */
+    }
+    wl_surface_attach(mw.surf, buf, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 100, 80);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 8);
+    uint8_t px[200 * 150 * 4];
+    if (!capture_scene_rgba(h, 0, 0, 200, 150, px)) { rc = -1; goto out; }
+    const uint8_t *left = px + ((size_t)63 * 200u + 11u) * 4u;
+    const uint8_t *right = px + ((size_t)63 * 200u + 114u) * 4u;
+    const uint8_t *top = px + ((size_t)21 * 200u + 60u) * 4u;
+    const uint8_t *bottom = px + ((size_t)104 * 200u + 60u) * 4u;
+    const uint8_t *content = px + ((size_t)63 * 200u + 60u) * 4u;
+    const uint8_t *outside = px + ((size_t)63 * 200u + 9u) * 4u;
+    int ring_ok = pixel_near(left, 0xFF, 0, 0, 8)
+        && pixel_near(right, 0xFF, 0, 0, 8)
+        && pixel_near(top, 0xFF, 0, 0, 8)
+        && pixel_near(bottom, 0xFF, 0, 0, 8);
+    int content_ok = content[0] < 0x70 && content[1] > 0x90 && content[2] < 0x60;
+    int outside_ok = !(outside[0] > 0xC0 && outside[1] < 0x40 && outside[2] < 0x40);
+    rc = (ring_ok && content_ok && outside_ok) ? 1 : 0;
+    if (rc == 0) {
+        fprintf(stderr, "instantwm[test]: border pixels ring=%d content=%d outside=%d\n",
+                ring_ok, content_ok, outside_ok);
+        fprintf(stderr, "  left=%02x%02x%02x top=%02x%02x%02x right=%02x%02x%02x bottom=%02x%02x%02x content=%02x%02x%02x outside=%02x%02x%02x\n",
+                left[0], left[1], left[2], top[0], top[1], top[2],
+                right[0], right[1], right[2], bottom[0], bottom[1], bottom[2],
+                content[0], content[1], content[2], outside[0], outside[1], outside[2]);
+    }
+out:
+    if (buf != NULL) wl_buffer_destroy(buf);
+    if (data != NULL) munmap(data, 100u * 80u * 4u);
+    tc_map_win_destroy(&mw);
+    tc_pump(c, 4);
+    tc_close(c);
+    return rc;
+}
+
 int32_t wmwl_test_color_capture(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;

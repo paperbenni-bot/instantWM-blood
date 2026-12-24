@@ -243,17 +243,33 @@ static FT_Face face_for_cp(WmwlHost *h, uint32_t role, uint32_t cp) {
 uint32_t wmwl_create_bar(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t h) {
     WmwlHost *host = host_of(handle);
     if (host == NULL || w <= 0 || h <= 0) return 0;
-    if (host->bar_count >= WM_MAX_BARS) return 0;
-    WmwlBar *b = &host->bars[host->bar_count++];
+    WmwlBar *b = NULL;
+    /* Reuse slots whose bar was destroyed (WM overlays/menus), so repeated
+     * opens cannot exhaust the fixed bar table. */
+    for (int i = 0; i < host->bar_count; i++) {
+        if (host->bars[i].dead) { b = &host->bars[i]; break; }
+    }
+    if (b == NULL) {
+        if (host->bar_count >= WM_MAX_BARS) return 0;
+        b = &host->bars[host->bar_count++];
+    }
     memset(b, 0, sizeof *b);
     b->id = host->next_bar++;
     b->x = x;
     b->y = y;
+    b->want_w = w;
+    b->want_h = h;
+    b->buf_w = w;
+    b->buf_h = h;
     b->w = w;
     b->h = h;
+    b->mapped = 1;
     b->pixels = calloc((size_t)w * (size_t)h, sizeof(uint32_t));
     if (b->pixels == NULL) {
-        host->bar_count--;
+        b->dead = 1;
+        b->mapped = 0;
+        b->w = 0;
+        b->h = 0;
         return 0;
     }
     mark_dirty(host);
@@ -264,19 +280,28 @@ int32_t wmwl_draw_begin(uint64_t handle, uint32_t bar, int32_t w, int32_t h) {
     WmwlHost *host = host_of(handle);
     if (host == NULL) return 0;
     WmwlBar *b = bar_by_id(host, bar);
-    if (b == NULL) return 0;
-    if (w > 0 && h > 0 && (w != b->w || h != b->h)) {
+    if (b == NULL || b->dead) return 0;
+    if (w > 0 && h > 0 && (w != b->buf_w || h != b->buf_h || b->pixels == NULL)) {
         uint32_t *px = calloc((size_t)w * (size_t)h, sizeof(uint32_t));
         if (px == NULL) return 0;
         free(b->pixels);
         b->pixels = px;
-        b->w = w;
-        b->h = h;
+        b->buf_w = w;
+        b->buf_h = h;
     }
-    if (b->pixels != NULL) memset(b->pixels, 0, (size_t)b->w * (size_t)b->h * sizeof(uint32_t));
+    if (w > 0) b->want_w = w;
+    if (h > 0) b->want_h = h;
+    if (b->mapped) {
+        b->w = b->want_w;
+        b->h = b->want_h;
+    } else {
+        b->w = 0;
+        b->h = 0;
+    }
+    if (b->pixels != NULL) memset(b->pixels, 0, (size_t)b->buf_w * (size_t)b->buf_h * sizeof(uint32_t));
     host->draw_bar = b;
-    host->draw_w = b->w;
-    host->draw_h = b->h;
+    host->draw_w = b->want_w;
+    host->draw_h = b->want_h;
     return 1;
 }
 

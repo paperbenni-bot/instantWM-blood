@@ -641,7 +641,11 @@ struct WmwlSurface {
 
 typedef struct WmwlBar {
     uint32_t id;
-    int32_t x, y, w, h;
+    int32_t x, y, w, h; /* active geometry (w/h are 0 while unmapped) */
+    int32_t want_w, want_h; /* configured size restored on map */
+    int32_t buf_w, buf_h; /* allocated pixel buffer dimensions */
+    int mapped;
+    int dead;
     uint32_t *pixels; /* ARGB (0xAARRGGBB), opaque unless alpha-blended */
     GLuint tex;
     int tex_valid;
@@ -1461,6 +1465,8 @@ int32_t wmwl_read_props(uint64_t handle, uint32_t win, WmwlProps *out);
 
 /* --- wayland_tests.c: selftest and per-feature protocol tests (in-process clients) --- */
 int32_t wmwl_test_capture(uint64_t handle, uint8_t *out, size_t len);
+int32_t wmwl_test_bar_lifecycle(uint64_t handle);
+int32_t wmwl_test_border_layout(uint64_t handle);
 int32_t wmwl_test_color_capture(uint64_t handle);
 int32_t wmwl_test_dmabuf_capture(uint64_t handle);
 int32_t wmwl_selftest(uint64_t handle);
