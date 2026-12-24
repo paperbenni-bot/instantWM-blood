@@ -297,10 +297,28 @@ fn spawn_child(cmd: std.sys.Command, name: str, inherit_stderr: bool)
     }
 }
 
+/// Publish the backend-neutral EWMH snapshot and visibility plan to the
+/// active backend. X11 writes root/client properties and parks invisible
+/// windows offscreen; other backends keep the no-op defaults.
+pub fn sync_backend_protocols(s: CoreState) needs { Backend } {
+    Backend.apply_visibility(visibility_plan(s.clone()))
+    Backend.sync_ewmh(ewmh_snapshot(s.clone(), Backend.screen_rect()))
+}
+
+/// Publish only the EWMH property snapshot (safe before queued effects are
+/// applied; property writes do not alter window geometry).
+fn sync_backend_ewmh(s: CoreState) needs { Backend } {
+    Backend.sync_ewmh(ewmh_snapshot(s.clone(), Backend.screen_rect()))
+}
+
 /// Handle one backend event. Returns whether the event was consumed by the WM.
 pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
     needs { Backend, std.sys.Process, std.sys.Stdio } {
     let fx: Vec<Effect> = []
+    let pointer_noise = match ev {
+        .Motion { .. } | .RawMotion | .Enter { .. } | .Leave { .. } => true,
+        _ => false,
+    }
     match ev {
         .KeyPress { keysym, mods, code } => {
             let _ = code
@@ -505,12 +523,21 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
             }
         }
     }
+    let layout_changed = rt.dirty_layout
     if rt.dirty_layout {
         for e in layout_all(mut rt.state).view_of() { fx.push(e.clone()) }
         rt.dirty_layout = false
         rt.dirty_bar = true
     }
     if !fx.is_empty() { rt.dirty_bar = true }
+    // Keep the EWMH root/client property surface current after every state
+    // change. The visibility transaction runs after effects are applied
+    // (dispatch_event_now / run loop) so a queued Configure/SetBorder cannot
+    // overwrite the offscreen parking position. Pointer-only events with no
+    // effects cannot change tags/focus/clients and skip the snapshot build.
+    if !pointer_noise || layout_changed || !fx.is_empty() {
+        sync_backend_ewmh(rt.state.clone())
+    }
     fx
 }
 
@@ -1412,7 +1439,8 @@ pub fn refresh_properties(mut s: CoreState, props: WindowProps) -> Vec<Effect> {
 }
 
 /// EWMH client messages (from the backend's atom decoding).
-pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> Vec<Effect> {
+pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> Vec<Effect>
+    needs { Backend } {
     match kind {
         .NetActiveWindow { win: w } => {
             // Rust handle_active_window reveals a hidden client first, then
@@ -1420,6 +1448,7 @@ pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> 
             let fx: Vec<Effect> = []
             for e in show_window_state(mut rt.state, w).view_of() { fx.push(e.clone()) }
             for e in activate_client_state(mut rt.state, w).view_of() { fx.push(e.clone()) }
+            rt.dirty_layout = true
             fx
         }
         .NetCurrentDesktop { desktop } => {
@@ -1449,6 +1478,7 @@ pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> 
                             fx.push(e.clone())
                         }
                     }
+                    rt.dirty_layout = true
                     fx
                 }
                 .None => []
@@ -1491,7 +1521,10 @@ pub fn handle_client_message(mut rt: Runtime, win: u32, kind: ClientMsgKind) -> 
                 let _ = Model.reassign_client_monitor(mut rt.state.model, w, target_mon.id)
             } else {
                 let _ = set_client_tags(mut rt.state.model, w, mask, rt.state.config.tags.count)
-                let _ = Model.move_client_to_monitor(mut rt.state.model, w, target_mon.id)
+                // Keep the requested desktop's tag while moving ownership
+                // (move_client_to_monitor would retag to the target's
+                // selected view; Rust reassign_client_monitor preserves it).
+                let _ = Model.reassign_client_monitor(mut rt.state.model, w, target_mon.id)
             }
             let sel_mon = rt.state.model.selected_mon
             for e in focus_resolve_commit_previous(
@@ -1536,7 +1569,8 @@ fn net_wm_state_requested(action: u32, current: bool) -> Option<bool> {
     }
 }
 
-fn net_wm_state(mut rt: Runtime, win: u32, action: u32, first: u32, second: u32) -> Vec<Effect> {
+fn net_wm_state(mut rt: Runtime, win: u32, action: u32, first: u32, second: u32) -> Vec<Effect>
+    needs { Backend } {
     let fx: Vec<Effect> = []
     let has_modal = first == 1u32 || second == 1u32
     let has_maximize = first == 2u32 || first == 3u32 || second == 2u32 || second == 3u32
@@ -1548,7 +1582,9 @@ fn net_wm_state(mut rt: Runtime, win: u32, action: u32, first: u32, second: u32)
         let c = match mon.clients.get_cloned(ci) { .Some(x) => x, .None => return fx }
         match net_wm_state_requested(action, c.is_modal) {
             .Some(on) => {
-                // Rust update_modality: set is_modal then reconcile modal focus.
+                // Rust handle_net_wm_state updates the _NET_WM_STATE_MODAL
+                // atom before update_modality.
+                Backend.sync_modal_atom(win, on)
                 for e in update_modality(mut rt.state, win, on).view_of() { fx.push(e.clone()) }
             }
             .None => {}
@@ -1805,6 +1841,9 @@ fn dispatch_event_now(mut rt: Runtime, ev: BackendEvent) needs { Backend, std.sy
     let fx = handle_event(mut rt, ev)
     let now = std.sys.Clock.now()
     apply_effects(enqueue_animations(mut rt, fx, now))
+    // Apply the visibility transaction after the event's Configure/SetBorder
+    // effects so parked windows stay offscreen on the final pass.
+    Backend.apply_visibility(visibility_plan(rt.state.clone()))
 }
 
 /// Entry point: the whole loop. Registers the backend and IPC fds, drains
@@ -1835,6 +1874,10 @@ pub fn run(mut rt: Runtime) needs {
         }
         bus_token += 1u64
     }
+    // Publish the initial EWMH desktop/topology surface before startup
+    // commands and session services inspect it (Rust setup_root).
+    sync_backend_protocols(rt.state.clone())
+
     // Startup integration (exec/exec_once, aliases, autostart).
     run_startup(mut rt)
 
@@ -1843,6 +1886,7 @@ pub fn run(mut rt: Runtime) needs {
     let now = std.sys.Clock.now()
     let initial = layout_all(mut rt.state)
     apply_effects(enqueue_animations(mut rt, initial, now))
+    sync_backend_protocols(rt.state.clone())
     paint_runtime_bars(mut rt)
     Backend.flush()
     loop {
@@ -2006,6 +2050,9 @@ pub fn run(mut rt: Runtime) needs {
             rt.dirty_layout = false
             rt.dirty_bar = true
         }
+        // IPC/config/D-Bus/menu mutations bypass handle_event; refresh the
+        // backend EWMH/visibility projection once per tick (backend-hashed).
+        sync_backend_protocols(rt.state.clone())
         if rt.dirty_bar {
             paint_runtime_bars(mut rt)
             rt.dirty_bar = false

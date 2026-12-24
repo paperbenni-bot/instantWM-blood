@@ -78,6 +78,17 @@ typedef struct WmGeometry {
     int32_t x, y, w, h, border;
 } WmGeometry;
 
+/* One entry of the X11 visibility transaction (see backend/x11/visibility.rs
+ * in the Rust original): visible clients are positioned at x/y/w/h first,
+ * invisible/hidden clients are parked at negative x. `border` is the client's
+ * model border width, used to compute the parked offset. */
+typedef struct WmVisEntry {
+    uint32_t win;
+    int32_t x, y, w, h, border;
+    uint8_t visible;
+    uint8_t pad[3];
+} WmVisEntry;
+
 typedef struct WmWinAttrs {
     int32_t class_;
     uint8_t override_redirect;
@@ -153,6 +164,7 @@ typedef struct WmEvent {
 _Static_assert(sizeof(WmScreen) == 12, "WmScreen layout");
 _Static_assert(sizeof(WmPoint) == 8, "WmPoint layout");
 _Static_assert(sizeof(WmGeometry) == 20, "WmGeometry layout");
+_Static_assert(sizeof(WmVisEntry) == 28, "WmVisEntry layout");
 _Static_assert(sizeof(WmWinAttrs) == 8, "WmWinAttrs layout");
 _Static_assert(sizeof(WmOutput) == 56, "WmOutput layout");
 _Static_assert(sizeof(WmEvent) == 96, "WmEvent layout");
@@ -201,7 +213,7 @@ _Static_assert(sizeof(WmRandrCrtc) == 32, "WmRandrCrtc layout");
 
 #define WM_MAX_FONTS 32
 #define WM_MAX_CURSORS 16
-#define WM_MAX_ATOMS 64
+#define WM_MAX_ATOMS 128
 #define WM_NOMATCH 64
 
 typedef struct WmFont {
@@ -331,6 +343,25 @@ uint64_t wm_create_overlay_window(int32_t x, int32_t y, int32_t w, int32_t h, ui
 int32_t wm_set_cursor(uint32_t shape);
 int32_t wm_change_save_set(uint64_t win, uint32_t insert);
 int32_t wm_set_selection_owner(uint64_t win, uint64_t atom);
+
+/* --- EWMH / visibility transaction helpers (x11_window.c) --- */
+/* Create the 1x1 _NET_SUPPORTING_WM_CHECK window (unmapped). */
+uint64_t wm_create_wm_check_window(void);
+/* Map/unmap a managed client without generating MapNotify/UnmapNotify for
+ * this connection's root/client masks; restores the masks under a server
+ * grab, mirroring Rust subscriptions::suppress_unmap. */
+int32_t wm_map_client(uint64_t win, uint32_t root_mask, uint32_t client_mask);
+int32_t wm_unmap_client(uint64_t win, uint32_t root_mask, uint32_t client_mask);
+/* Apply the visibility transaction (visible entries first, then parked
+ * offscreen entries) under one server grab. */
+int32_t wm_apply_visibility(const WmVisEntry *entries, size_t len);
+
+/* --- X11 session environment (x11_core.c; Rust backend/x11/session.rs) --- */
+int32_t wm_wayland_session_alive(void);
+int32_t wm_env_set(const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len);
+int32_t wm_env_unset(const uint8_t *name, size_t name_len);
+/* Best-effort systemctl/dbus-update-activation-environment notification. */
+int32_t wm_session_env_notify(void);
 
 /* --- x11_input.c: keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2 --- */
 uint32_t wm_get_keymap(uint32_t *out, size_t out_len);

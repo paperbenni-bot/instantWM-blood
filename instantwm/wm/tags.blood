@@ -355,3 +355,150 @@ pub fn distribute_clients_state(mut s: CoreState, mon_id: u64, num_tags: u32) ->
     distribute_clients(mut s.model, mon_id, num_tags)
     tags_refresh_selected_focus(mut s, mon_id)
 }
+
+// ---------------------------------------------------------------------------
+// EWMH desktop snapshot (Rust src/backend/x11/properties.rs)
+// ---------------------------------------------------------------------------
+
+/// 1-based index of the lowest set tag bit (Rust `TagMask::first_tag`), or 0
+/// when the mask is empty.
+pub fn ewmh_first_tag(mask: u32) -> u32 {
+    let i: u32 = 0
+    while i < 32u32 {
+        if mask & (1u32 << i) != 0u32 { return i + 1u32 }
+        i += 1u32
+    }
+    0u32
+}
+
+/// Desktop index for a 1-based tag on the monitor at `monitor_pos` (Rust
+/// `desktop_for_monitor_tag`).
+pub fn ewmh_desktop_for_monitor_tag(monitor_pos: u64, tag_index: u32, tag_count: u32) -> Option<u32> {
+    let tags = if tag_count == 0u32 { 1u32 } else { tag_count }
+    if tag_index == 0u32 || tag_index > tags { return Option<u32>.None }
+    let pos = if monitor_pos > 4294967295u64 { return Option<u32>.None } else { monitor_pos.to_u32() }
+    Option<u32>.Some(pos * tags + (tag_index - 1u32))
+}
+
+/// EWMH desktop index of a client on the monitor at `monitor_pos`: sticky and
+/// scratchpad clients are on every desktop (`u32::MAX`).
+pub fn ewmh_client_desktop(c: Client, monitor_pos: u64, tag_count: u32) -> u32 {
+    if c.is_sticky || Client.is_scratchpad(c) { return 4294967295u32 }
+    let first = ewmh_first_tag(c.tags)
+    let tag = if first == 0u32 { 1u32 } else { first }
+    match ewmh_desktop_for_monitor_tag(monitor_pos, tag, tag_count) {
+        .Some(d) => d,
+        .None => 0u32,
+    }
+}
+
+fn ewmh_u32_coord(v: i32, minimum: i32) -> u32 {
+    if v < minimum { minimum.to_u32() } else { v.to_u32() }
+}
+
+fn ewmh_work_rect(r: Rect) -> Rect {
+    Rect {
+        x: ewmh_u32_coord(r.x, 0i32).to_i32(),
+        y: ewmh_u32_coord(r.y, 0i32).to_i32(),
+        w: ewmh_u32_coord(r.w, 1i32).to_i32(),
+        h: ewmh_u32_coord(r.h, 1i32).to_i32(),
+    }
+}
+
+/// Build the EWMH property snapshot from `CoreState` (Rust
+/// `publish_desktop_props`, `update_client_list`).
+pub fn ewmh_snapshot(s: CoreState, screen: Rect) -> EwmhSnapshot {
+    let tag_count = if s.config.tags.count == 0u32 { 1u32 } else { s.config.tags.count }
+    let monitor_count = s.model.monitors.len()
+    let desktop_count = if monitor_count == 0u64 {
+        tag_count
+    } else {
+        (monitor_count * tag_count.to_u64()).to_u32()
+    }
+    let names: Vec<str> = []
+    let workareas: Vec<Rect> = []
+    let clients: Vec<EwmhClientInfo> = []
+    let selected_pos: Option<u64> = Option<u64>.None
+    let pos: u64 = 0
+    for mon in s.model.monitors.view_of() {
+        if mon.id == s.model.selected_mon { selected_pos = Option<u64>.Some(pos) }
+        let multi = monitor_count > 1u64
+        let work = ewmh_work_rect(Monitor.work_rect(mon.clone()))
+        let ti: u32 = 1u32
+        while ti <= tag_count {
+            let tag_name = match mon.tags.get_cloned(ti.to_u64() - 1u64) {
+                .Some(t) => t.name.clone(),
+                .None => "",
+            }
+            let label = if multi { "${pos + 1u64}:${tag_name}" } else { tag_name }
+            names.push(move label)
+            workareas.push(work)
+            ti += 1u32
+        }
+        // Focus order = monitor.stack order (Rust iter_clients).
+        let seen: Vec<u32> = []
+        for w in mon.stack.view_of() {
+            match Monitor.client_index(mon.clone(), w.clone()) {
+                .Some(ci) => match mon.clients.get_cloned(ci) {
+                    .Some(c) => {
+                        let desktop = ewmh_client_desktop(c.clone(), pos, tag_count)
+                        let mnum = if mon.num < 0i32 { 0u32 } else { mon.num.to_u32() }
+                        clients.push(EwmhClientInfo {
+                            win: c.win, tags: c.tags, monitor_num: mnum, desktop,
+                        })
+                        seen.push(c.win)
+                    }
+                    .None => {}
+                },
+                .None => {}
+            }
+        }
+        // Defensive fallback for a model whose stack is out of sync.
+        for c in mon.clients.view_of() {
+            if seen.contains(c.win) { continue }
+            let desktop = ewmh_client_desktop(c.clone(), pos, tag_count)
+            let mnum = if mon.num < 0i32 { 0u32 } else { mon.num.to_u32() }
+            clients.push(EwmhClientInfo {
+                win: c.win, tags: c.tags, monitor_num: mnum, desktop,
+            })
+        }
+        pos += 1u64
+    }
+    if workareas.is_empty() {
+        let fallback = ewmh_work_rect(screen)
+        let i: u32 = 0
+        while i < desktop_count {
+            workareas.push(fallback)
+            i += 1u32
+        }
+    }
+    let current_desktop = match selected_pos {
+        .Some(sp) => {
+            let sel_tags = match s.model.monitors.get_view(sp) {
+                .Some(mon) => Monitor.selected_tags(mon),
+                .None => tag_raw(tag_single(1)),
+            }
+            let first = ewmh_first_tag(sel_tags)
+            let tag = if first == 0u32 { 1u32 } else { first }
+            match ewmh_desktop_for_monitor_tag(sp, tag, tag_count) {
+                .Some(d) => d,
+                .None => 0u32,
+            }
+        }
+        .None => 0u32,
+    }
+    let active = match CoreState.selected_window(s.clone()) {
+        .Some(w) => w,
+        .None => 0u32,
+    }
+    EwmhSnapshot {
+        desktop_count,
+        current_desktop,
+        desktop_names: move names,
+        desktop_width: ewmh_u32_coord(screen.w, 1i32),
+        desktop_height: ewmh_u32_coord(screen.h, 1i32),
+        workareas: move workareas,
+        clients: move clients,
+        active_window: active,
+    }
+}

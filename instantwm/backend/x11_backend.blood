@@ -58,6 +58,9 @@ pub const BAR_EVENT_MASK: u32 = 0x00000004u32 // ButtonPress
 
 /// The X atom type `ATOM` (predefined atom 4), used for atom-list properties.
 pub const XA_ATOM: u64 = 4u64
+pub const XA_CARDINAL: u64 = 6u64
+pub const XA_WINDOW: u64 = 33u64
+
 
 /// Default bar background pixel: the status background of the default theme
 /// (catppuccin-mocha `#1e1e2e`). `Backend.set_colors` overrides it at session
@@ -103,7 +106,19 @@ pub struct X11Atoms {
     pub net_active_window: u64,
     pub net_current_desktop: u64,
     pub net_system_tray_opcode: u64,
+    pub net_system_tray: u64,
+    pub net_system_tray_orientation: u64,
     pub motif_wm_hints: u64,
+    pub wm_take_focus: u64,
+    pub net_supported: u64,
+    pub net_supporting_wm_check: u64,
+    pub net_number_of_desktops: u64,
+    pub net_desktop_names: u64,
+    pub net_desktop_viewport: u64,
+    pub net_desktop_geometry: u64,
+    pub net_workarea: u64,
+    pub net_client_list: u64,
+    pub net_client_info: u64,
 }
 
 pub fn X11Atoms.empty() -> X11Atoms {
@@ -116,7 +131,12 @@ pub fn X11Atoms.empty() -> X11Atoms {
         net_wm_state_max_vert: 0u64, net_wm_state_max_horz: 0u64,
         net_wm_state_fullscreen: 0u64, net_active_window: 0u64,
         net_current_desktop: 0u64, net_system_tray_opcode: 0u64,
-        motif_wm_hints: 0u64,
+        net_system_tray: 0u64, net_system_tray_orientation: 0u64,
+        motif_wm_hints: 0u64, wm_take_focus: 0u64,
+        net_supported: 0u64, net_supporting_wm_check: 0u64,
+        net_number_of_desktops: 0u64, net_desktop_names: 0u64,
+        net_desktop_viewport: 0u64, net_desktop_geometry: 0u64,
+        net_workarea: 0u64, net_client_list: 0u64, net_client_info: 0u64,
     }
 }
 
@@ -146,7 +166,19 @@ pub fn X11Atoms.new(handle: u64) -> X11Atoms needs { XcbHost } {
     a.net_active_window = XcbHost.intern_atom(handle, b"_NET_ACTIVE_WINDOW")
     a.net_current_desktop = XcbHost.intern_atom(handle, b"_NET_CURRENT_DESKTOP")
     a.net_system_tray_opcode = XcbHost.intern_atom(handle, b"_NET_SYSTEM_TRAY_OPCODE")
+    a.net_system_tray = XcbHost.intern_atom(handle, b"_NET_SYSTEM_TRAY_S0")
+    a.net_system_tray_orientation = XcbHost.intern_atom(handle, b"_NET_SYSTEM_TRAY_ORIENTATION")
     a.motif_wm_hints = XcbHost.intern_atom(handle, b"_MOTIF_WM_HINTS")
+    a.wm_take_focus = XcbHost.intern_atom(handle, b"WM_TAKE_FOCUS")
+    a.net_supported = XcbHost.intern_atom(handle, b"_NET_SUPPORTED")
+    a.net_supporting_wm_check = XcbHost.intern_atom(handle, b"_NET_SUPPORTING_WM_CHECK")
+    a.net_number_of_desktops = XcbHost.intern_atom(handle, b"_NET_NUMBER_OF_DESKTOPS")
+    a.net_desktop_names = XcbHost.intern_atom(handle, b"_NET_DESKTOP_NAMES")
+    a.net_desktop_viewport = XcbHost.intern_atom(handle, b"_NET_DESKTOP_VIEWPORT")
+    a.net_desktop_geometry = XcbHost.intern_atom(handle, b"_NET_DESKTOP_GEOMETRY")
+    a.net_workarea = XcbHost.intern_atom(handle, b"_NET_WORKAREA")
+    a.net_client_list = XcbHost.intern_atom(handle, b"_NET_CLIENT_LIST")
+    a.net_client_info = XcbHost.intern_atom(handle, b"_NET_CLIENT_INFO")
     a
 }
 
@@ -797,6 +829,240 @@ pub fn cursor_x11_shape(shape: u32) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
+// EWMH / visibility helpers
+// ---------------------------------------------------------------------------
+
+fn hash_word(h: u64, v: u64) -> u64 {
+    h.wrapping_mul(1099511628211u64) ^ v
+}
+
+fn hash_text(h: u64, text: str) -> u64 {
+    let out = hash_word(h, text.len())
+    for ch in text.chars() { out = hash_word(out, ch.to_u64()) }
+    out
+}
+
+/// Content hash of an EWMH snapshot, used to skip redundant property writes
+/// while keeping the build side allocation-free on the steady path.
+pub fn ewmh_snapshot_hash(snapshot: EwmhSnapshot) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    h = hash_word(h, snapshot.desktop_count.to_u64())
+    h = hash_word(h, snapshot.current_desktop.to_u64())
+    h = hash_word(h, snapshot.desktop_width.to_u64())
+    h = hash_word(h, snapshot.desktop_height.to_u64())
+    h = hash_word(h, snapshot.active_window.to_u64())
+    for n in snapshot.desktop_names.view_of() { h = hash_text(h, n.clone()) }
+    h = hash_word(h, snapshot.desktop_names.len())
+    for r in snapshot.workareas.view_of() {
+        h = hash_word(h, r.x.to_u32().to_u64())
+        h = hash_word(h, r.y.to_u32().to_u64())
+        h = hash_word(h, r.w.to_u32().to_u64())
+        h = hash_word(h, r.h.to_u32().to_u64())
+    }
+    for c in snapshot.clients.view_of() {
+        h = hash_word(h, c.win.to_u64())
+        h = hash_word(h, c.tags.to_u64())
+        h = hash_word(h, c.monitor_num.to_u64())
+        h = hash_word(h, c.desktop.to_u64())
+    }
+    h = hash_word(h, snapshot.clients.len())
+    h
+}
+
+/// Stable visibility transaction order (Rust
+/// `visibility_transaction_order`): incoming/visible windows are positioned
+/// before outgoing/invisible windows are parked offscreen, so the root
+/// wallpaper is never exposed between two Configure requests.
+pub fn visibility_transaction_order(entries: Vec<VisibilityEntry>) -> Vec<VisibilityEntry> {
+    let out: Vec<VisibilityEntry> = []
+    for e in entries.view_of() {
+        if e.visible { out.push(e.clone()) }
+    }
+    for e in entries.view_of() {
+        if !e.visible { out.push(e.clone()) }
+    }
+    out
+}
+
+fn visibility_wire_entries(entries: Vec<VisibilityEntry>) -> Vec<WmVisEntry> {
+    let ordered = visibility_transaction_order(entries)
+    let out: Vec<WmVisEntry> = []
+    for e in ordered.view_of() {
+        let vis = if e.visible { 1u8 } else { 0u8 }
+        out.push(WmVisEntry {
+            win: e.win,
+            x: e.rect.x, y: e.rect.y, w: e.rect.w, h: e.rect.h,
+            border: e.border_width,
+            visible: vis,
+            pad: [0u8; 3],
+        })
+    }
+    out
+}
+
+pub fn visibility_entries_hash(entries: Vec<VisibilityEntry>) -> u64 {
+    let ordered = visibility_transaction_order(entries)
+    let h = 0x84222325cbf29ce4u64
+    for e in ordered.view_of() {
+        h = hash_word(h, e.win.to_u64())
+        h = hash_word(h, e.rect.x.to_u32().to_u64())
+        h = hash_word(h, e.rect.y.to_u32().to_u64())
+        h = hash_word(h, e.rect.w.to_u32().to_u64())
+        h = hash_word(h, e.rect.h.to_u32().to_u64())
+        h = hash_word(h, e.border_width.to_u32().to_u64())
+        h = hash_word(h, if e.visible { 1u64 } else { 0u64 })
+        h = hash_word(h, if e.position_on_reveal { 1u64 } else { 0u64 })
+    }
+    hash_word(h, ordered.len())
+}
+
+/// Write the ICCCM `WM_STATE` property (format 32, type WM_STATE, two words
+/// [state, 0]).
+pub fn set_client_state(win: u32, state: u32, atoms: X11Atoms) needs { XcbHost } {
+    let data: [u32; 2] = [state, 0u32]
+    let _ = XcbHost.change_property32(win.to_u64(), atoms.wm_state, atoms.wm_state, data)
+}
+
+/// Deliver `WM_TAKE_FOCUS` to a client that advertises it in WM_PROTOCOLS
+/// (Rust focus::send_event + set_focus). Clients without the protocol are
+/// left to the server-side SetInputFocus already issued by FocusWin.
+pub fn send_take_focus(win: u32, atoms: X11Atoms) needs { XcbHost } {
+    if atoms.wm_take_focus == 0u64 { return }
+    let protos: [u32; 16] = [0u32; 16]
+    let n = XcbHost.get_property32(win.to_u64(), atoms.wm_protocols, mut protos)
+    if atom_list_has(protos, n, atoms.wm_take_focus) {
+        let data: [i64; 5] = [
+            atoms.wm_take_focus.to_i64(), 0i64, 0i64, 0i64, 0i64,
+        ]
+        let _ = XcbHost.send_client_message_slice(
+            win.to_u64(), atoms.wm_protocols, data,
+        )
+    }
+}
+
+/// One-time EWMH root setup at backend creation (Rust events::setup_root):
+/// `_NET_SUPPORTING_WM_CHECK` window with `_NET_WM_NAME`, `_NET_SUPPORTED`,
+/// and stale client list cleanup.
+pub fn x11_ewmh_setup(handle: u64, atoms: X11Atoms) -> bool needs { XcbHost } {
+    let root = screen_of(handle).root
+    let check = XcbHost.create_wm_check_window()
+    if check != 0u64 {
+        let one: [u32; 1] = [check.to_u32()]
+        let _ = XcbHost.change_property32(
+            check, atoms.net_supporting_wm_check, XA_WINDOW, one,
+        )
+        let _ = XcbHost.change_property32(
+            root.to_u64(), atoms.net_supporting_wm_check, XA_WINDOW, one,
+        )
+        let _ = XcbHost.change_property8(
+            check, atoms.net_wm_name, atoms.utf8_string, b"instantwm",
+        )
+    }
+    let supported: [u32; 23] = [
+        atoms.net_active_window.to_u32(),
+        atoms.net_supported.to_u32(),
+        atoms.net_system_tray.to_u32(),
+        atoms.net_system_tray_opcode.to_u32(),
+        atoms.net_system_tray_orientation.to_u32(),
+        atoms.net_wm_name.to_u32(),
+        atoms.net_wm_state.to_u32(),
+        atoms.net_supporting_wm_check.to_u32(),
+        atoms.net_wm_state_fullscreen.to_u32(),
+        atoms.net_wm_state_modal.to_u32(),
+        atoms.net_wm_state_max_vert.to_u32(),
+        atoms.net_wm_state_max_horz.to_u32(),
+        atoms.net_wm_window_type.to_u32(),
+        atoms.net_wm_window_type_dialog.to_u32(),
+        atoms.net_client_list.to_u32(),
+        atoms.net_client_info.to_u32(),
+        atoms.net_number_of_desktops.to_u32(),
+        atoms.net_current_desktop.to_u32(),
+        atoms.net_desktop_names.to_u32(),
+        atoms.net_desktop_viewport.to_u32(),
+        atoms.net_desktop_geometry.to_u32(),
+        atoms.net_workarea.to_u32(),
+        atoms.net_wm_desktop.to_u32(),
+    ]
+    let _ = XcbHost.change_property32(
+        root.to_u64(), atoms.net_supported, XA_ATOM, supported,
+    )
+    let _ = XcbHost.delete_property(root.to_u64(), atoms.net_client_list)
+    let _ = XcbHost.delete_property(root.to_u64(), atoms.net_client_info)
+    let _ = XcbHost.flush(handle)
+    true
+}
+
+/// Publish the full EWMH root and per-client property surface from a
+/// snapshot (Rust properties.rs publish_desktop_props + update_client_list).
+pub fn x11_write_ewmh(handle: u64, snapshot: EwmhSnapshot, atoms: X11Atoms) needs { XcbHost } {
+    let root = screen_of(handle).root
+    let count: [u32; 1] = [snapshot.desktop_count]
+    let _ = XcbHost.change_property32(
+        root.to_u64(), atoms.net_number_of_desktops, XA_CARDINAL, count,
+    )
+    let current: [u32; 1] = [snapshot.current_desktop]
+    let _ = XcbHost.change_property32(
+        root.to_u64(), atoms.net_current_desktop, XA_CARDINAL, current,
+    )
+    let names = std.bytes.Bytes.new()
+    for n in snapshot.desktop_names.view_of() {
+        names.push_str(n)
+        names.push_byte(0u8)
+    }
+    let _ = XcbHost.change_property8(
+        root.to_u64(), atoms.net_desktop_names, atoms.utf8_string, names.view_of(),
+    )
+    let viewport: Vec<u32> = []
+    let vi: u32 = 0
+    while vi < snapshot.desktop_count {
+        viewport.push(0u32)
+        viewport.push(0u32)
+        vi += 1u32
+    }
+    let _ = XcbHost.change_property32(
+        root.to_u64(), atoms.net_desktop_viewport, XA_CARDINAL, viewport.view_of(),
+    )
+    let geometry: [u32; 2] = [snapshot.desktop_width, snapshot.desktop_height]
+    let _ = XcbHost.change_property32(
+        root.to_u64(), atoms.net_desktop_geometry, XA_CARDINAL, geometry,
+    )
+    let workarea: Vec<u32> = []
+    for r in snapshot.workareas.view_of() {
+        workarea.push(r.x.to_u32())
+        workarea.push(r.y.to_u32())
+        workarea.push(r.w.to_u32())
+        workarea.push(r.h.to_u32())
+    }
+    let _ = XcbHost.change_property32(
+        root.to_u64(), atoms.net_workarea, XA_CARDINAL, workarea.view_of(),
+    )
+    let client_list: Vec<u32> = []
+    for c in snapshot.clients.view_of() { client_list.push(c.win) }
+    let _ = XcbHost.change_property32(
+        root.to_u64(), atoms.net_client_list, XA_WINDOW, client_list.view_of(),
+    )
+    if snapshot.active_window != 0u32 {
+        let active: [u32; 1] = [snapshot.active_window]
+        let _ = XcbHost.change_property32(
+            root.to_u64(), atoms.net_active_window, XA_WINDOW, active,
+        )
+    } else {
+        let _ = XcbHost.delete_property(root.to_u64(), atoms.net_active_window)
+    }
+    for c in snapshot.clients.view_of() {
+        let info: [u32; 2] = [c.tags, c.monitor_num]
+        let _ = XcbHost.change_property32(
+            c.win.to_u64(), atoms.net_client_info, XA_CARDINAL, info,
+        )
+        let desk: [u32; 1] = [c.desktop]
+        let _ = XcbHost.change_property32(
+            c.win.to_u64(), atoms.net_wm_desktop, XA_CARDINAL, desk,
+        )
+    }
+    let _ = XcbHost.flush(handle)
+}
+
+// ---------------------------------------------------------------------------
 // Query helpers
 // ---------------------------------------------------------------------------
 
@@ -1218,6 +1484,9 @@ pub fn x11_create_overlay(rect: Rect) -> u32 needs { XcbHost } {
 
 pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     let atoms: X11Atoms = X11Atoms.new(handle)
+    let ewmh_initialized: bool = x11_ewmh_setup(handle, atoms)
+    let ewmh_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let visibility_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     let bars: std.cell.Cell<BarList> = std.cell.Cell.new(BarList.empty())
     let grabs: std.cell.Cell<GrabState> = std.cell.Cell.new(GrabState.empty())
     let drag: std.cell.Cell<DragState> = std.cell.Cell.new(DragState.empty())
@@ -1282,6 +1551,13 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
             let was_managed = ManagedWins.contains(std.cell.Cell.get(managed), dying)
             if was_managed {
                 let _ = XcbHost.ungrab_buttons(ev.win)
+                if ev.kind == EV_UNMAP_NOTIFY {
+                    // ICCCM withdrawal (Rust unmanage): a client-initiated
+                    // unmap leaves the window withdrawn and clears the EWMH
+                    // desktop mirror; our own UnmapWin is suppressed above.
+                    set_client_state(dying, WM_STATE_WITHDRAWN, atoms)
+                    let _ = XcbHost.delete_property(ev.win, atoms.net_wm_desktop)
+                }
             }
             std.cell.Cell.set(managed,
                 ManagedWins.remove(std.cell.Cell.get(managed), dying))
@@ -1483,23 +1759,45 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
                     // they were created with (button press/release, motion,
                     // exposure, leave); overwriting it with the client mask
                     // would silently kill every bar click.
+                    let _ = XcbHost.map(win.to_u64())
                 } else {
                     std.cell.Cell.set(managed, ManagedWins.add(std.cell.Cell.get(managed), w))
                     let _ = XcbHost.select_input(win.to_u64(), CLIENT_EVENT_MASK)
                     x11_grab_client_buttons(w, std.cell.Cell.get(focused_win) == w,
                         std.cell.Cell.get(numlock_cell), std.cell.Cell.get(client_binds))
+                    // Managed reveal: suppress our own MapNotify, then mark
+                    // the window ICCCM Normal (Rust visibility::show/manage).
+                    let _ = XcbHost.map_client(win.to_u64(), ROOT_EVENT_MASK, CLIENT_EVENT_MASK)
+                    set_client_state(w, WM_STATE_NORMAL, atoms)
                 }
-                let _ = XcbHost.map(win.to_u64())
             }
             .UnmapWin(win) => {
-                std.cell.Cell.set(pending_unmaps, PendingUnmaps.add(std.cell.Cell.get(pending_unmaps), win))
-                let _ = XcbHost.unmap(win.to_u64())
+                let w = win
+                let bars_now = std.cell.Cell.get(bars)
+                let overlays_now = std.cell.Cell.get(overlays)
+                if BarList.contains(bars_now, w) || OwnedWins.contains(overlays_now, w) {
+                    std.cell.Cell.set(pending_unmaps, PendingUnmaps.add(std.cell.Cell.get(pending_unmaps), w))
+                    let _ = XcbHost.unmap(win.to_u64())
+                } else {
+                    std.cell.Cell.set(pending_unmaps, PendingUnmaps.add(std.cell.Cell.get(pending_unmaps), w))
+                    let managed_now = ManagedWins.contains(std.cell.Cell.get(managed), w)
+                    if managed_now {
+                        let _ = XcbHost.unmap_client(win.to_u64(), ROOT_EVENT_MASK, CLIENT_EVENT_MASK)
+                    } else {
+                        let _ = XcbHost.unmap(win.to_u64())
+                    }
+                    set_client_state(w, WM_STATE_ICONIC, atoms)
+                }
             }
             .RaiseWin(win) => { let _ = XcbHost.raise(win.to_u64()) }
             .FocusWin(win) => {
                 let w = win
                 let _ = XcbHost.focus(win.to_u64())
                 let _ = XcbHost.set_active_window(win.to_u64())
+                // ICCCM WM_TAKE_FOCUS: clients advertising the protocol get
+                // the message alongside the server focus fallback, matching
+                // Rust focus::set_focus.
+                send_take_focus(w, atoms)
                 let old = std.cell.Cell.get(focused_win)
                 if old != w {
                     std.cell.Cell.set(focused_win, w)
@@ -1637,6 +1935,31 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         }
     }
 
+    fn sync_modal_atom(win: u32, modal: bool) {
+        let add: Vec<u32> = []
+        let remove: Vec<u32> = []
+        if modal { add.push(atoms.net_wm_state_modal.to_u32()) }
+        else { remove.push(atoms.net_wm_state_modal.to_u32()) }
+        wm_state_update(win, add, remove, atoms)
+    }
+
+    fn sync_ewmh(snapshot: EwmhSnapshot) {
+        let h = ewmh_snapshot_hash(snapshot.clone())
+        if h == std.cell.Cell.get(ewmh_hash) { return }
+        std.cell.Cell.set(ewmh_hash, h)
+        x11_write_ewmh(handle, snapshot, atoms)
+    }
+
+    fn apply_visibility(entries: Vec<VisibilityEntry>) {
+        let h = visibility_entries_hash(entries.clone())
+        if h == std.cell.Cell.get(visibility_hash) { return }
+        std.cell.Cell.set(visibility_hash, h)
+        let wire = visibility_wire_entries(entries)
+        if !wire.is_empty() {
+            let _ = XcbHost.apply_visibility(wire.view_of())
+        }
+    }
+
     fn read_props(win: u32) -> WindowProps {
         let props = WindowProps.new(win)
         let attrs: WmWinAttrs = WmWinAttrs {
@@ -1709,6 +2032,16 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         let dh: [u32; 8] = [0u32; 8]
         let dhn = XcbHost.get_property32(win.to_u64(), atoms.net_wm_desktop, mut dh)
         props.desktop_hint = desktop_at(dh, dhn)
+        // _NET_CLIENT_INFO: persisted [tag mask, monitor number] (Rust
+        // read_client_info restores the full mask after the desktop hint).
+        let ciw: [u32; 8] = [0u32; 8]
+        let cin = XcbHost.get_property32(win.to_u64(), atoms.net_client_info, mut ciw)
+        if cin > 0u32 {
+            props.client_info_tags = Option<u32>.Some(ciw[0])
+            if cin > 1u32 {
+                props.client_info_monitor = Option<u32>.Some(ciw[1])
+            }
+        }
         // _NET_WM_STATE: pre-map fullscreen/maximized/modal hints applied
         // at adoption (Rust update_window_type).
         let nw: [u32; 16] = [0u32; 16]

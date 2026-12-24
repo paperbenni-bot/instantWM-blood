@@ -5,6 +5,82 @@ namespace instantwm
 // (TECH-DEBT S4).
 
 // ---------------------------------------------------------------------------
+// X11 session environment (Rust src/backend/x11/session.rs)
+// ---------------------------------------------------------------------------
+
+/// Variables describing the X11 session to activated services.
+pub fn session_env_names() -> Vec<str> {
+    ["DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP",
+     "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"]
+}
+
+/// Variables that only make sense inside a Wayland session.
+pub fn session_env_wayland_vars() -> Vec<str> {
+    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+}
+
+/// Fixed values exported for an X11 session.
+pub fn session_env_set_pairs() -> Vec<(str, str)> {
+    [("XDG_SESSION_TYPE", "x11"), ("XDG_CURRENT_DESKTOP", "instantwm"),
+     ("XDG_SESSION_DESKTOP", "instantwm"), ("DESKTOP_SESSION", "instantwm")]
+}
+
+@derive(std.Eq, std.Show)
+pub struct SessionEnvPlan {
+    pub export: bool,
+    pub set_vars: Vec<(str, str)>,
+    pub unset_vars: Vec<str>,
+    pub present_session_vars: Vec<str>,
+}
+
+/// Pure environment decision mirroring Rust `export_session_env`: a live
+/// nested Wayland session owns the activation environment (skip entirely);
+/// otherwise set the X11 identity variables, unset stale Wayland variables,
+/// and import the present non-empty session variables into systemd/D-Bus.
+pub fn session_env_plan(wayland_alive: bool, current: Map<str, str>) -> SessionEnvPlan {
+    if wayland_alive {
+        return SessionEnvPlan {
+            export: false, set_vars: [], unset_vars: [], present_session_vars: [],
+        }
+    }
+    let present: Vec<str> = []
+    for name in session_env_names().view_of() {
+        match current.lookup(name.clone()) {
+            .Some(value) => if !value.is_empty() { present.push(name.clone()) },
+            .None => {}
+        }
+    }
+    SessionEnvPlan {
+        export: true,
+        set_vars: session_env_set_pairs(),
+        unset_vars: session_env_wayland_vars(),
+        present_session_vars: move present,
+    }
+}
+
+/// Export the X11 session environment before autostart/D-Bus services start.
+/// Uses the C host for setenv/unsetenv and shell-free helper spawning.
+fn export_x11_session_env() needs { XcbHost, std.sys.Env } {
+    let current: Map<str, str> = Map.new()
+    for name in session_env_names().view_of() {
+        match std.sys.Env.var(name.clone()) {
+            .Some(value) => if !value.is_empty() { current.insert(name.clone(), value) },
+            .None => {}
+        }
+    }
+    let plan = session_env_plan(XcbHost.wayland_session_alive() != 0i32, current)
+    if !plan.export { return }
+    for pair in plan.set_vars.view_of() {
+        let (name, value) = pair
+        let _ = XcbHost.env_set(name, value)
+    }
+    for name in plan.unset_vars.view_of() {
+        let _ = XcbHost.env_unset(name.clone())
+    }
+    let _ = XcbHost.session_env_notify()
+}
+
+// ---------------------------------------------------------------------------
 // Sessions
 // ---------------------------------------------------------------------------
 
@@ -20,6 +96,9 @@ fn x11_session() -> u8 needs { XcbHost, std.sys.Host, DbusHost } {
         let _ = std.sys.Stdio.eprintln("instantwm: cannot open the X display\n")
         1u8
     } else {
+        // Before autostart and session services read the environment (Rust
+        // startup.rs:39).
+        export_x11_session_env()
         let code = run_x11(handle)
         XcbHost.close(handle)
         code

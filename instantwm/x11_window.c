@@ -92,7 +92,7 @@ int32_t wm_focus(uint64_t win) {
         return check_void(xcb_set_input_focus_checked(
             g_host.conn, XCB_INPUT_FOCUS_POINTER_ROOT, g_host.root, XCB_CURRENT_TIME));
     }
-    return check_void(xcb_set_input_focus_checked(g_host.conn, XCB_INPUT_FOCUS_PARENT,
+    return check_void(xcb_set_input_focus_checked(g_host.conn, XCB_INPUT_FOCUS_POINTER_ROOT,
                                                  (xcb_window_t)win, XCB_CURRENT_TIME));
 }
 
@@ -443,4 +443,96 @@ int32_t wm_set_selection_owner(uint64_t win, uint64_t atom) {
     if (!host_ready()) return 0;
     return check_void(xcb_set_selection_owner_checked(
         g_host.conn, (xcb_window_t)win, (xcb_atom_t)atom, XCB_CURRENT_TIME));
+}
+
+/* ------------------------------------------------------------------------- */
+/* EWMH / visibility transaction helpers                                      */
+/* ------------------------------------------------------------------------- */
+
+/* Create the small 1x1 window advertised by _NET_SUPPORTING_WM_CHECK. It is
+ * an ordinary (not override-redirect) unmapped InputOutput window, like the
+ * Rust backend's wmcheckwin. */
+uint64_t wm_create_wm_check_window(void) {
+    if (!host_ready()) return 0;
+    xcb_window_t win = xcb_generate_id(g_host.conn);
+    xcb_void_cookie_t cookie = xcb_create_window_checked(
+        g_host.conn, XCB_COPY_FROM_PARENT, win, g_host.root, 0, 0, 1, 1, 0,
+        XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT, 0, NULL);
+    if (!check_void(cookie)) return 0;
+    return (uint64_t)win;
+}
+
+static void set_window_event_mask_unchecked(xcb_window_t win, uint32_t mask) {
+    uint32_t values[1] = {mask};
+    xcb_change_window_attributes(g_host.conn, win, XCB_CW_EVENT_MASK, values);
+}
+
+/* Map a managed client while hiding the resulting MapNotify from this WM:
+ * temporarily clear SUBSTRUCTURE_NOTIFY on the root and STRUCTURE_NOTIFY on
+ * the client under a server grab, map, restore both masks, then release the
+ * grab. The server never queues the suppressed notification for us; the
+ * caller's masks are restored before another client can run. */
+int32_t wm_map_client(uint64_t win, uint32_t root_mask, uint32_t client_mask) {
+    if (!host_ready()) return 0;
+    xcb_window_t xwin = (xcb_window_t)win;
+    xcb_grab_server(g_host.conn);
+    set_window_event_mask_unchecked(
+        g_host.root, root_mask & ~(uint32_t)XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY);
+    set_window_event_mask_unchecked(
+        xwin, client_mask & ~(uint32_t)XCB_EVENT_MASK_STRUCTURE_NOTIFY);
+    xcb_map_window(g_host.conn, xwin);
+    set_window_event_mask_unchecked(g_host.root, root_mask);
+    set_window_event_mask_unchecked(xwin, client_mask);
+    xcb_ungrab_server(g_host.conn);
+    xcb_flush(g_host.conn);
+    return 1;
+}
+
+/* Unmap a managed client with the same notification suppression as
+ * wm_map_client (ICCCM minimize/hide and WM-initiated unmaps). */
+int32_t wm_unmap_client(uint64_t win, uint32_t root_mask, uint32_t client_mask) {
+    if (!host_ready()) return 0;
+    xcb_window_t xwin = (xcb_window_t)win;
+    xcb_grab_server(g_host.conn);
+    set_window_event_mask_unchecked(
+        g_host.root, root_mask & ~(uint32_t)XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY);
+    set_window_event_mask_unchecked(
+        xwin, client_mask & ~(uint32_t)XCB_EVENT_MASK_STRUCTURE_NOTIFY);
+    xcb_unmap_window(g_host.conn, xwin);
+    set_window_event_mask_unchecked(g_host.root, root_mask);
+    set_window_event_mask_unchecked(xwin, client_mask);
+    xcb_ungrab_server(g_host.conn);
+    xcb_flush(g_host.conn);
+    return 1;
+}
+
+/* Apply the whole visibility transaction under one server grab. The caller
+ * orders entries visible-first so incoming windows cover their destination
+ * before outgoing windows are parked. No per-window round trips are issued;
+ * the grab keeps other clients (compositors) from observing intermediate
+ * frames. */
+int32_t wm_apply_visibility(const WmVisEntry *entries, size_t len) {
+    if (!host_ready()) return 0;
+    xcb_grab_server(g_host.conn);
+    for (size_t i = 0; i < len; i++) {
+        const WmVisEntry *e = &entries[i];
+        xcb_window_t xwin = (xcb_window_t)e->win;
+        uint16_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
+                        XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
+        if (e->visible) {
+            uint32_t values[4] = {(uint32_t)e->x, (uint32_t)e->y,
+                                  (uint32_t)e->w, (uint32_t)e->h};
+            xcb_configure_window(g_host.conn, xwin, mask, values);
+        } else {
+            int32_t border = e->border > 0 ? e->border : 0;
+            int32_t total_width = e->w + 2 * border;
+            int32_t parked_x = -2 * total_width;
+            uint32_t values[4] = {(uint32_t)parked_x, (uint32_t)e->y,
+                                  (uint32_t)e->w, (uint32_t)e->h};
+            xcb_configure_window(g_host.conn, xwin, mask, values);
+        }
+    }
+    xcb_ungrab_server(g_host.conn);
+    xcb_flush(g_host.conn);
+    return 1;
 }

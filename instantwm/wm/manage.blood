@@ -29,6 +29,10 @@ pub struct WindowProps {
     pub fullscreen_hint: bool,
     pub maximized_hint: bool,
     pub modal_hint: bool,
+    /// `_NET_CLIENT_INFO` persisted tag mask / monitor number (restored
+    /// after the lossy `_NET_WM_DESKTOP` hint, Rust read_client_info).
+    pub client_info_tags: Option<u32>,
+    pub client_info_monitor: Option<u32>,
 }
 
 pub fn WindowProps.new(win: u32) -> WindowProps {
@@ -40,6 +44,8 @@ pub fn WindowProps.new(win: u32) -> WindowProps {
         dialog_type: false, border_width: BORDER_PX,
         geo: Rect { x: 0, y: 0, w: 1, h: 1 }, desktop_hint: .None,
         fullscreen_hint: false, maximized_hint: false, modal_hint: false,
+        client_info_tags: Option<u32>.None,
+        client_info_monitor: Option<u32>.None,
     }
 }
 
@@ -94,6 +100,10 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
     c.tags = target.tags
     c.mode = if target.floating { ClientMode.floating() } else { ClientMode.tiled() }
     c.is_fixed_size = SizeHints.is_fixed_size(props.size_hints)
+    // Rust manage: WM_STATE Iconic adopts hidden (unmapped, no MapWin effect);
+    // ordinary clients are mapped once and stay mapped while off-tag.
+    c.is_hidden = props.wm_state_iconic
+    c.is_mapped = !props.wm_state_iconic
 
     // identity scratchpad promotion before rules
     let ident = scratchpad_identity_name(props.class_name.clone(), props.instance.clone())
@@ -201,17 +211,52 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
                     if mon_pos < s.model.monitors.len().to_i64() {
                         let tm = s.model.monitors.get_cloned(mon_pos.to_u64()) ?? monitor
                         c.tags = tag_raw(tag_single(tag_idx.to_u32() + 1))
-                        let _ = tm
+                        monitor = tm
                     }
                 }
             }
         }
         _ => {}
     }
+    // _NET_CLIENT_INFO refines the lossy desktop hint with the full tag mask
+    // and owning monitor number without clearing the sticky flag (Rust
+    // read_client_info).
+    if !promoted && !Client.is_scratchpad(c) {
+        match props.client_info_tags {
+            .Some(bits) => {
+                let masked = bits & tag_all(s.config.tags.count)
+                if masked != 0u32 {
+                    c.tags = tag_raw(masked)
+                    match props.client_info_monitor {
+                        .Some(want_num) => {
+                            let mi: u64 = 0
+                            let found = monitor
+                            for m in s.model.monitors.view_of() {
+                                if m.num >= 0i32 && m.num.to_u32() == want_num {
+                                    match s.model.monitors.get_cloned(mi) {
+                                        .Some(mm) => { found = mm },
+                                        .None => {}
+                                    }
+                                }
+                                mi += 1
+                            }
+                            monitor = found
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
     let win = props.win
     let added = s.model.add_client(monitor.id, move c)
     if !added { return [] }
-    let effects: Vec<Effect> = [.MapWin(win), .RaiseWin(win)]
+    let effects: Vec<Effect> = if props.wm_state_iconic {
+        []
+    } else {
+        [.MapWin(win), .RaiseWin(win)]
+    }
     // arrange the owning monitor
     let plan = arrange_monitor(mut s.model, monitor.id, s.config.layout.gaps(), s.config.window.border_width, s.config.window.resize_hints)
     for (w, b) in plan.borders.view_of() {
@@ -312,6 +357,7 @@ pub fn hide_client_with_focus(
     if c.is_hidden { return [] }
     let was_selected = mon.selected == Option<u32>.Some(win)
     c.is_hidden = true
+    c.is_mapped = false
     mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
     s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
     s.pending_hides = vec_without(s.pending_hides.clone(), win)
@@ -337,29 +383,37 @@ pub fn show_window_state(mut s: CoreState, win: u32) -> Vec<Effect> {
     let c = match mon.clients.get_cloned(ci) { .Some(c) => c, .None => return [] }
     if !c.is_hidden { return [] }
     c.is_hidden = false
+    c.is_mapped = true
+    let geo = c.geo
     mon.clients = clients_replace_at(std.mem.take(mut mon.clients), ci, c)
     s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, mon)
     s.pending_hides = vec_without(s.pending_hides.clone(), win)
-    [.MapWin(win)]
+    // Rust reveal_client/show: map, reset WM_STATE Normal, restore geometry
+    // and stack the window above its siblings.
+    [.MapWin(win), .Configure { win, rect: geo }, .RaiseWin(win)]
 }
 
 // ---------------------------------------------------------------------------
 // Visibility projection
 // ---------------------------------------------------------------------------
 
-/// Desired mapped state for every client: visible windows map, others unmap
-/// (hidden windows and scratchpads that are not showing stay unmapped).
-/// Emits Map/Unmap only on transitions, tracked in Client.is_mapped.
+/// Desired mapped state for every client: ordinary clients stay mapped so
+/// tag switches can park them offscreen (Rust visibility plan); hidden
+/// clients and concealed scratchpads unmap. Emits Map/Unmap only on
+/// transitions, tracked in Client.is_mapped.
 pub fn apply_visibility(mut s: CoreState) -> Vec<Effect> {
     let effects: Vec<Effect> = []
     let mons = s.model.monitors.clone()
     let mi: u64 = 0
     for mon in mons.view_of() {
-        let sel = Monitor.visible_tags(mon.clone())
         let mon2 = mon.clone()
         let ci: u64 = 0
         for c in mon.clients.view_of() {
-            let want = Client.is_visible(c.clone(), sel)
+            let want = if Client.is_scratchpad(c.clone()) {
+                Client.is_scratchpad_visible(c.clone())
+            } else {
+                !c.is_hidden
+            }
             if want != c.is_mapped {
                 let cc = c.clone()
                 cc.is_mapped = want
@@ -377,6 +431,38 @@ pub fn apply_visibility(mut s: CoreState) -> Vec<Effect> {
         mi += 1
     }
     effects
+}
+
+/// Visibility plan for the X11 transaction (Rust
+/// `client::visibility::visibility_plan`): every managed client with its
+/// target rectangle and selected-tag visibility. Invisible entries are parked
+/// offscreen by the backend while hidden ones are unmapped by their own
+/// reveal/conceal effects.
+pub fn visibility_plan(s: CoreState) -> Vec<VisibilityEntry> {
+    let out: Vec<VisibilityEntry> = []
+    for mon in s.model.monitors.view_of() {
+        let selected = Monitor.visible_tags(mon.clone())
+        let sel_tags = Monitor.selected_tags(mon.clone())
+        let presentation = match mon.per_tag.lookup(sel_tags) {
+            .Some(pt) => pt.presentation,
+            .None => PresentationMode.Tiled,
+        }
+        let tiling_layout = presentation == PresentationMode.Tiled
+        for c in mon.clients.view_of() {
+            let position_on_reveal = ClientMode.is_normal_floating(c.mode)
+                || ClientMode.is_maximized(c.mode)
+                || ClientMode.is_fake_fullscreen(c.mode)
+                || (ClientMode.is_normal_tiling(c.mode) && !tiling_layout)
+            out.push(VisibilityEntry {
+                win: c.win,
+                rect: c.geo,
+                border_width: c.border_width,
+                position_on_reveal,
+                visible: Client.is_visible(c.clone(), selected),
+            })
+        }
+    }
+    out
 }
 
 /// Full layout transaction: arrange every monitor, project visibility and

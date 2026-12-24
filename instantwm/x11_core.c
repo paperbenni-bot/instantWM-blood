@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 /*
  * x11_core.c - host state, connection lifecycle, error handling, atom cache, event pump.
  *
@@ -7,6 +9,13 @@
 
 #include "x11_host.h"
 #include "host_text_util.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 WmHost g_host;
 
@@ -124,6 +133,17 @@ uint64_t wm_open(const uint8_t *display, size_t display_len) {
 /* Close both connections and release every resource. */
 void wm_close(uint64_t handle) {
     (void)handle;
+    if (g_host.conn != NULL && host_ready()) {
+        /* Rust lifecycle::cleanup clears the WM identity properties so a
+         * later WM does not inherit this connection's check window. */
+        for (int i = 0; i < g_host.atom_count; i++) {
+            if (strcmp(g_host.atoms[i].name, "_NET_SUPPORTED") == 0 ||
+                strcmp(g_host.atoms[i].name, "_NET_SUPPORTING_WM_CHECK") == 0) {
+                xcb_delete_property(g_host.conn, g_host.root, g_host.atoms[i].atom);
+            }
+        }
+        xcb_flush(g_host.conn);
+    }
     release_fonts();
     release_draw();
     if (g_host.dpy != NULL) XCloseDisplay(g_host.dpy);
@@ -489,4 +509,115 @@ int32_t wm_poll_event(uint64_t handle, WmEvent *ev) {
         free(raw);
         if (known) return 1;
     }
+}
+
+/* ------------------------------------------------------------------------- */
+/* X11 session environment (Rust backend/x11/session.rs)                      */
+/* ------------------------------------------------------------------------- */
+
+/* True when WAYLAND_DISPLAY names a compositor socket that accepts a
+ * connection. A stale variable pointing at a dead socket is not live. */
+int32_t wm_wayland_session_alive(void) {
+    const char *display = getenv("WAYLAND_DISPLAY");
+    if (display == NULL || display[0] == 0) return 0;
+    char path[512];
+    if (display[0] == '/') {
+        if (strlen(display) >= sizeof path) return 0;
+        snprintf(path, sizeof path, "%s", display);
+    } else {
+        const char *runtime = getenv("XDG_RUNTIME_DIR");
+        if (runtime == NULL || runtime[0] == 0) return 0;
+        if (strlen(runtime) + 1 + strlen(display) >= sizeof path) return 0;
+        snprintf(path, sizeof path, "%s/%s", runtime, display);
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof addr.sun_path) {
+        close(fd);
+        return 0;
+    }
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", path);
+    int ok = connect(fd, (struct sockaddr *)&addr, sizeof addr) == 0;
+    close(fd);
+    return ok ? 1 : 0;
+}
+
+int32_t wm_env_set(const uint8_t *name, size_t name_len, const uint8_t *value,
+                   size_t value_len) {
+    char namebuf[128];
+    char valuebuf[1024];
+    const char *n = cstr_arg(name, name_len, namebuf, sizeof namebuf);
+    const char *v = cstr_arg(value, value_len, valuebuf, sizeof valuebuf);
+    if (n == NULL || v == NULL) return 0;
+    return setenv(n, v, 1) == 0 ? 1 : 0;
+}
+
+int32_t wm_env_unset(const uint8_t *name, size_t name_len) {
+    char namebuf[128];
+    const char *n = cstr_arg(name, name_len, namebuf, sizeof namebuf);
+    if (n == NULL) return 0;
+    return unsetenv(n) == 0 ? 1 : 0;
+}
+
+/* Best-effort helper run: fork/exec with stdio on /dev/null, wait quietly.
+ * Returns 1 only when the helper ran and exited successfully. */
+static int run_quiet_argv(char *const argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return 0;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/* Update systemd's user manager and the D-Bus activation environment, like
+ * Rust export_session_env's helper invocations. `dbus-update-activation-
+ * environment` can only set variables, so stale Wayland variables are
+ * removed from systemd explicitly; without --systemd support we fall back to
+ * a plain notification. */
+int32_t wm_session_env_notify(void) {
+    char *unset_argv[] = {"systemctl", "--user", "unset-environment",
+                          "WAYLAND_DISPLAY", "WAYLAND_SOCKET", NULL};
+    (void)run_quiet_argv(unset_argv);
+
+    static const char *const names[] = {
+        "DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP", "DESKTOP_SESSION",
+    };
+    const char *present[6];
+    size_t count = 0;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        const char *v = getenv(names[i]);
+        if (v != NULL && v[0] != 0) present[count++] = names[i];
+    }
+    if (count == 0) return 1;
+
+    char *argv[10];
+    size_t at = 0;
+    argv[at++] = "dbus-update-activation-environment";
+    argv[at++] = "--systemd";
+    for (size_t i = 0; i < count; i++) argv[at++] = (char *)present[i];
+    argv[at] = NULL;
+    if (run_quiet_argv(argv)) return 1;
+
+    at = 0;
+    argv[at++] = "dbus-update-activation-environment";
+    for (size_t i = 0; i < count; i++) argv[at++] = (char *)present[i];
+    argv[at] = NULL;
+    return run_quiet_argv(argv) ? 1 : 0;
 }

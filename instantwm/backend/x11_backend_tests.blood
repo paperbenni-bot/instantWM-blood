@@ -3429,3 +3429,549 @@ test "x11 border ring click starts resize and content click reaches the client" 
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// H7 / H8 / M14: EWMH surface, visibility transactions, WM_TAKE_FOCUS and
+// X11 session environment
+// ---------------------------------------------------------------------------
+
+fn x11_test_prop_word(win: u32, prop: u64) -> u32 needs { XcbHost } {
+    let words: [u32; 8] = [0u32; 8]
+    let n = XcbHost.get_property32(win.to_u64(), prop, mut words)
+    if n == 0u32 { 0u32 } else { words[0] }
+}
+
+fn x11_test_prop_count(win: u32, prop: u64) -> u32 needs { XcbHost } {
+    let words: [u32; 64] = [0u32; 64]
+    XcbHost.get_property32(win.to_u64(), prop, mut words)
+}
+
+fn x11_test_prop_has(win: u32, prop: u64, want: u64) -> bool needs { XcbHost } {
+    let words: [u32; 64] = [0u32; 64]
+    let n = XcbHost.get_property32(win.to_u64(), prop, mut words)
+    let i: u64 = 0
+    while i < n.to_u64() && i < 64u64 {
+        if words[i].to_u64() == want { return true }
+        i += 1u64
+    }
+    false
+}
+
+test "x11 visibility transaction orders visible entries before parked ones" {
+    let entries: Vec<VisibilityEntry> = [
+        VisibilityEntry {
+            win: 1u32, rect: Rect { x: 0, y: 0, w: 100, h: 100 },
+            border_width: 1i32, position_on_reveal: false, visible: false,
+        },
+        VisibilityEntry {
+            win: 2u32, rect: Rect { x: 0, y: 0, w: 100, h: 100 },
+            border_width: 1i32, position_on_reveal: false, visible: true,
+        },
+        VisibilityEntry {
+            win: 3u32, rect: Rect { x: 0, y: 0, w: 100, h: 100 },
+            border_width: 1i32, position_on_reveal: false, visible: false,
+        },
+        VisibilityEntry {
+            win: 4u32, rect: Rect { x: 0, y: 0, w: 100, h: 100 },
+            border_width: 1i32, position_on_reveal: false, visible: true,
+        },
+    ]
+    let ordered = visibility_transaction_order(entries)
+    assert ordered.len() == 4u64
+    assert ordered[0].win == 2u32 && ordered[1].win == 4u32
+    assert ordered[2].win == 1u32 && ordered[3].win == 3u32
+    let wire = visibility_wire_entries(ordered)
+    assert wire[0].win == 2u32 && wire[0].visible == 1u8
+    assert wire[2].win == 1u32 && wire[2].visible == 0u8
+}
+
+test "x11 EWMH snapshot maps desktops, names and workareas" {
+    let s = fx_state_default_cfg(3u32, FX_RECT_800)
+    s.config.tags.count = 3u32
+    let mon = s.model.monitors[0].clone()
+    mon.bar_height = 30i32
+    s.model.monitors[0] = mon
+    let c = Client.new(10u32)
+    c.tags = tag_raw(tag_single(1))
+    assert s.model.add_client(1u64, move c)
+    let sticky = Client.new(11u32)
+    sticky.tags = tag_raw(tag_single(2))
+    sticky.is_sticky = true
+    assert s.model.add_client(1u64, move sticky)
+    let snap = ewmh_snapshot(s.clone(), FX_RECT_800)
+    assert snap.desktop_count == 3u32
+    assert snap.current_desktop == 0u32
+    assert snap.desktop_width == 800u32 && snap.desktop_height == 600u32
+    assert snap.desktop_names.len() == 3u64
+    assert snap.desktop_names[0] == "1" && snap.desktop_names[2] == "3"
+    assert snap.workareas.len() == 3u64
+    assert snap.workareas[0].y == 30i32 && snap.workareas[0].h == 570i32
+    assert snap.clients.len() == 2u64
+    let found_ten = false
+    let found_sticky = false
+    for info in snap.clients.view_of() {
+        if info.win == 10u32 {
+            found_ten = true
+            assert info.tags == tag_raw(tag_single(1))
+            assert info.desktop == 0u32
+            assert info.monitor_num == 0u32
+        }
+        if info.win == 11u32 {
+            found_sticky = true
+            assert info.desktop == 4294967295u32
+        }
+    }
+    assert found_ten && found_sticky
+    let _ = view_tags(mut s.model, 1u64, tag_single(2), 3u32)
+    let snap2 = ewmh_snapshot(s, FX_RECT_800)
+    assert snap2.current_desktop == 1u32
+}
+
+test "session env plan mirrors Rust X11 export rules" {
+    let names = session_env_names()
+    assert names.contains("DISPLAY")
+    assert names.contains("XDG_SESSION_TYPE")
+    let wl = session_env_wayland_vars()
+    assert wl.contains("WAYLAND_DISPLAY") && wl.contains("WAYLAND_SOCKET")
+    for name in wl.view_of() { assert !names.contains(name.clone()) }
+
+    let current: Map<str, str> = Map.new()
+    current.insert("DISPLAY", ":99")
+    current.insert("XAUTHORITY", "")
+    current.insert("XDG_SESSION_TYPE", "wayland")
+    let plan = session_env_plan(false, current.clone())
+    assert plan.export
+    assert plan.set_vars.len() == 4u64
+    assert plan.unset_vars.len() == 2u64
+    assert plan.unset_vars.contains("WAYLAND_DISPLAY")
+    assert plan.unset_vars.contains("WAYLAND_SOCKET")
+    assert plan.present_session_vars.len() == 2u64
+    assert plan.present_session_vars[0] == "DISPLAY"
+    assert plan.present_session_vars[1] == "XDG_SESSION_TYPE"
+    let has_type = false
+    for pair in plan.set_vars.view_of() {
+        let (k, v) = pair
+        if k == "XDG_SESSION_TYPE" && v == "x11" { has_type = true }
+    }
+    assert has_type
+
+    let skipped = session_env_plan(true, current)
+    assert !skipped.export
+    assert skipped.set_vars.is_empty()
+    assert skipped.unset_vars.is_empty()
+    assert skipped.present_session_vars.is_empty()
+}
+
+test "x11 session environment helpers update and clear the process env" {
+    provide { XcbHost, std.sys.Host } {
+        let key = "INSTANTWM_BLOOD_ENV_PROBE"
+        let saved = std.sys.Env.var(key)
+        defer {
+            match saved {
+                .Some(v) => { let _ = XcbHost.env_set(key, v) },
+                .None => { let _ = XcbHost.env_unset(key) },
+            }
+        }
+        assert XcbHost.env_set(key, "x11-env") == 1i32
+        match std.sys.Env.var(key) {
+            .Some(v) => assert v == "x11-env",
+            .None => assert false,
+        }
+        assert XcbHost.env_unset(key) == 1i32
+        assert std.sys.Env.var(key).is_none()
+
+        let wl_saved = std.sys.Env.var("WAYLAND_DISPLAY")
+        defer {
+            match wl_saved {
+                .Some(v) => { let _ = XcbHost.env_set("WAYLAND_DISPLAY", v) },
+                .None => { let _ = XcbHost.env_unset("WAYLAND_DISPLAY") },
+            }
+        }
+        // A stale Wayland variable pointing at a dead socket is not a live
+        // session (Rust host_wayland_session_alive).
+        let _ = XcbHost.env_set("WAYLAND_DISPLAY", "/nonexistent/instantwm-blood-wl")
+        assert XcbHost.wayland_session_alive() == 0i32
+        let _ = XcbHost.env_unset("WAYLAND_DISPLAY")
+        assert XcbHost.wayland_session_alive() == 0i32
+
+        // Safe spawn check: with PATH pointing at a nonexistent directory the
+        // best-effort systemctl/dbus helpers cannot run, so the notifier must
+        // fork/exec, reap and fail quietly without touching the real session.
+        let path_saved = std.sys.Env.var("PATH")
+        defer {
+            match path_saved {
+                .Some(v) => { let _ = XcbHost.env_set("PATH", v) },
+                .None => { let _ = XcbHost.env_unset("PATH") },
+            }
+        }
+        let _ = XcbHost.env_set("PATH", "/nonexistent-instantwm-blood-bin")
+        assert XcbHost.session_env_notify() == 0i32
+    }
+}
+
+test "x11 WM_TAKE_FOCUS is sent only to clients advertising it" {
+    provide { XcbHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h) } {
+            let protocols = XcbHost.intern_atom(h, b"WM_PROTOCOLS")
+            let take = XcbHost.intern_atom(h, b"WM_TAKE_FOCUS")
+            let other = XcbHost.intern_atom(h, b"WM_DELETE_WINDOW")
+            assert protocols != 0u64 && take != 0u64 && other != 0u64
+            let raw = XcbHost.create_overlay_window(20i32, 20i32, 80i32, 50i32, 0u32)
+            assert raw != 0u64
+            defer { let _ = XcbHost.kill(raw) }
+            Backend.apply(.MapWin(raw.to_u32()))
+            Backend.flush()
+            let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            let _ = XcbHost.get_geometry(raw, mut g)
+
+            // No WM_PROTOCOLS: server focus only, no client message.
+            Backend.apply(.FocusWin(raw.to_u32()))
+            Backend.flush()
+            let _ = XcbHost.get_geometry(raw, mut g)
+            assert XcbHost.get_focus(h) == raw
+            let (n0, _) = x11_test_messages(h, raw, protocols)
+            assert n0 == 0u64
+
+            // WM_TAKE_FOCUS advertised: focus delivers the ICCCM message
+            // with the protocol atom as data[0] and CURRENT_TIME (0) after.
+            let one: [u32; 1] = [take.to_u32()]
+            let _ = XcbHost.change_property32(raw, protocols, XA_ATOM, one)
+            Backend.apply(.FocusWin(raw.to_u32()))
+            Backend.flush()
+            let _ = XcbHost.get_geometry(raw, mut g)
+            let (n1, first) = x11_test_messages(h, raw, protocols)
+            assert n1 == 1u64
+            assert first == take.to_i64()
+
+            // Advertises another protocol only: nothing is sent.
+            let other_arr: [u32; 1] = [other.to_u32()]
+            let _ = XcbHost.change_property32(raw, protocols, XA_ATOM, other_arr)
+            Backend.apply(.FocusWin(raw.to_u32()))
+            Backend.flush()
+            let _ = XcbHost.get_geometry(raw, mut g)
+            let (n2, _) = x11_test_messages(h, raw, protocols)
+            assert n2 == 0u64
+        }
+    }
+}
+
+test "x11 EWMH root and client properties stay in sync" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = x11_fixture_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            rt.state.config.window.ffm = .Off
+            Backend.flush()
+
+            let before: [u32; 64] = [0u32; 64]
+            let bn = XcbHost.query_tree_of(0u64, mut before)
+            let cmd = std.sys.command("xmessage")
+            std.sys.arg(mut cmd, "-geometry")
+            std.sys.arg(mut cmd, "80x40+11+13")
+            std.sys.arg(mut cmd, "ewmh")
+            let opts = std.sys.SpawnOptions.piped()
+            let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+                std.sys.IoError { .. } => { Runtime.close(move rt); return },
+            }
+            let pid = match std.sys.IoChild.detach(move child) {
+                .Ok(p) => p,
+                .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                    std.sys.IoChild.abort(move leaked)
+                    0u32
+                },
+            }
+            defer { kill_test_child(pid.to_u64()) }
+            let win: u32 = 0u32
+            let rounds: u64 = 0
+            while rounds < 400u64 && win == 0u32 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                win = x11_fixture_new_window_since(before, bn)
+                rounds += 1u64
+            }
+            assert win != 0u32
+            if !x11_fixture_wait_managed(mut rt, scr.root, 1u64) {
+                Runtime.close(move rt)
+                return
+            }
+            assert Model.client_count(rt.state.model) == 1u64
+            Backend.flush()
+            // A round trip orders the queued property writes.
+            let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            let _ = XcbHost.get_geometry(scr.root.to_u64(), mut g)
+
+            let supported = XcbHost.intern_atom(h, b"_NET_SUPPORTED")
+            let num_desktops = XcbHost.intern_atom(h, b"_NET_NUMBER_OF_DESKTOPS")
+            let cur_desktop = XcbHost.intern_atom(h, b"_NET_CURRENT_DESKTOP")
+            let desktop_names = XcbHost.intern_atom(h, b"_NET_DESKTOP_NAMES")
+            let desktop_viewport = XcbHost.intern_atom(h, b"_NET_DESKTOP_VIEWPORT")
+            let desktop_geometry = XcbHost.intern_atom(h, b"_NET_DESKTOP_GEOMETRY")
+            let workarea = XcbHost.intern_atom(h, b"_NET_WORKAREA")
+            let client_list = XcbHost.intern_atom(h, b"_NET_CLIENT_LIST")
+            let client_info = XcbHost.intern_atom(h, b"_NET_CLIENT_INFO")
+            let wm_desktop = XcbHost.intern_atom(h, b"_NET_WM_DESKTOP")
+            let active = XcbHost.intern_atom(h, b"_NET_ACTIVE_WINDOW")
+            let wm_state = XcbHost.intern_atom(h, b"WM_STATE")
+            let net_wm_state = XcbHost.intern_atom(h, b"_NET_WM_STATE")
+            let wm_check = XcbHost.intern_atom(h, b"_NET_SUPPORTING_WM_CHECK")
+            let net_wm_name = XcbHost.intern_atom(h, b"_NET_WM_NAME")
+            let wm_take_focus = XcbHost.intern_atom(h, b"WM_TAKE_FOCUS")
+            let utf8 = XcbHost.intern_atom(h, b"UTF8_STRING")
+            assert supported != 0u64 && utf8 != 0u64 && wm_take_focus != 0u64
+
+            // _NET_SUPPORTED advertises the Rust atom set.
+            assert x11_test_prop_has(scr.root, supported, supported)
+            assert x11_test_prop_has(scr.root, supported, active)
+            assert x11_test_prop_has(scr.root, supported, client_list)
+            assert x11_test_prop_has(scr.root, supported, client_info)
+            assert x11_test_prop_has(scr.root, supported, num_desktops)
+            assert x11_test_prop_has(scr.root, supported, cur_desktop)
+            assert x11_test_prop_has(scr.root, supported, desktop_names)
+            assert x11_test_prop_has(scr.root, supported, desktop_viewport)
+            assert x11_test_prop_has(scr.root, supported, desktop_geometry)
+            assert x11_test_prop_has(scr.root, supported, workarea)
+            assert x11_test_prop_has(scr.root, supported, wm_desktop)
+            assert x11_test_prop_has(scr.root, supported, net_wm_state)
+            assert x11_test_prop_has(scr.root, supported, wm_check)
+
+            // Supporting WM check window + name.
+            let check_win = x11_test_prop_word(scr.root, wm_check)
+            assert check_win != 0u32
+            assert x11_test_prop_word(check_win, wm_check) == check_win
+            let name_buf: [u8; 64] = [0u8; 64]
+            let name_len = XcbHost.get_property8(check_win.to_u64(), net_wm_name, mut name_buf)
+            assert name_len == 9u32
+            assert std.text.from_utf8_lossy(name_buf[0..9u64]) == "instantwm"
+
+            // Desktop properties.
+            assert x11_test_prop_word(scr.root, num_desktops) == 3u32
+            assert x11_test_prop_word(scr.root, cur_desktop) == 0u32
+            let names_bytes: [u8; 64] = [0u8; 64]
+            let nb = XcbHost.get_property8(scr.root.to_u64(), desktop_names, mut names_bytes)
+            assert nb == 6u32
+            assert names_bytes[0] == 49u8 && names_bytes[1] == 0u8
+            assert names_bytes[2] == 50u8 && names_bytes[3] == 0u8
+            assert names_bytes[4] == 51u8 && names_bytes[5] == 0u8
+            let geom_words: [u32; 4] = [0u32; 4]
+            assert XcbHost.get_property32(scr.root.to_u64(), desktop_geometry, mut geom_words) == 2u32
+            assert geom_words[0] == scr.width.to_u32() && geom_words[1] == scr.height.to_u32()
+            let vp_words: [u32; 16] = [0u32; 16]
+            assert XcbHost.get_property32(scr.root.to_u64(), desktop_viewport, mut vp_words) == 6u32
+            let wa_words: [u32; 32] = [0u32; 32]
+            assert XcbHost.get_property32(scr.root.to_u64(), workarea, mut wa_words) == 12u32
+            let expected_wa_y = 30u32
+            let expected_wa_h = (scr.height - 30i32).to_u32()
+            let wi: u64 = 0
+            while wi < 3u64 {
+                let off = wi * 4u64
+                assert wa_words[off] == 0u32 && wa_words[off + 1u64] == expected_wa_y
+                assert wa_words[off + 2u64] == scr.width.to_u32()
+                assert wa_words[off + 3u64] == expected_wa_h
+                wi += 1u64
+            }
+
+            // Client list and per-client mirrors.
+            let cl_words: [u32; 8] = [0u32; 8]
+            assert XcbHost.get_property32(scr.root.to_u64(), client_list, mut cl_words) == 1u32
+            assert cl_words[0] == win
+            assert x11_test_prop_word(win, wm_desktop) == 0u32
+            let ci_words: [u32; 4] = [0u32; 4]
+            assert XcbHost.get_property32(win.to_u64(), client_info, mut ci_words) == 2u32
+            assert ci_words[0] == tag_raw(tag_single(1))
+            assert ci_words[1] == 0u32
+            let state_words: [u32; 4] = [0u32; 4]
+            assert XcbHost.get_property32(win.to_u64(), wm_state, mut state_words) == 2u32
+            assert state_words[0] == 1u32 && state_words[1] == 0u32
+            assert x11_test_prop_word(scr.root, active) == win
+
+            // Tag move via _NET_WM_DESKTOP client message: client on tag 3 is
+            // mirrored as desktop 2 and parked offscreen while still mapped.
+            let fx_move = handle_event(mut rt, .ClientMessage {
+                win: scr.root, kind: ClientMsgKind.NetWmDesktop { win, desktop: 2i64 },
+            })
+            apply_effects(fx_move)
+            sync_backend_protocols(rt.state)
+            Backend.flush()
+            let _ = XcbHost.get_geometry(scr.root.to_u64(), mut g)
+            assert x11_test_prop_word(win, wm_desktop) == 2u32
+            let ci2: [u32; 4] = [0u32; 4]
+            assert XcbHost.get_property32(win.to_u64(), client_info, mut ci2) == 2u32
+            assert ci2[0] == tag_raw(tag_single(3))
+            assert x11_fixture_mapped(win)
+            let g_parked = x11_fixture_geometry(win)
+            let c_model = x11_fixture_client(rt.state.model, win)
+            assert g_parked.x < 0i32
+            assert g_parked.x == -2i32 * (c_model.geo.w + 2i32 * c_model.border_width)
+
+            // Switch to desktop 2: client revealed at its layout slot and
+            // current desktop property updated.
+            let fx_cur = handle_event(mut rt, .ClientMessage {
+                win: scr.root, kind: ClientMsgKind.NetCurrentDesktop { desktop: 2u32 },
+            })
+            apply_effects(fx_cur)
+            sync_backend_protocols(rt.state)
+            Backend.flush()
+            let _ = XcbHost.get_geometry(scr.root.to_u64(), mut g)
+            assert x11_test_prop_word(scr.root, cur_desktop) == 2u32
+            assert x11_fixture_mapped(win)
+            let g_shown = x11_fixture_geometry(win)
+            assert g_shown.x >= 0i32 && g_shown.w > 0i32 && g_shown.h > 0i32
+            let state2: [u32; 4] = [0u32; 4]
+            assert XcbHost.get_property32(win.to_u64(), wm_state, mut state2) == 2u32
+            assert state2[0] == 1u32
+
+            // _NET_WM_DESKTOP all-desktops request: sticky mirror u32::MAX.
+            let fx_sticky = handle_event(mut rt, .ClientMessage {
+                win: scr.root, kind: ClientMsgKind.NetWmDesktop { win, desktop: 4294967295i64 },
+            })
+            apply_effects(fx_sticky)
+            Backend.flush()
+            let _ = XcbHost.get_geometry(scr.root.to_u64(), mut g)
+            assert x11_test_prop_word(win, wm_desktop) == 4294967295u32
+
+            // Unmanage removes the client from _NET_CLIENT_LIST.
+            let fx_rm = unmanage_client(mut rt.state, win)
+            apply_effects(fx_rm)
+            let _ = handle_event(mut rt, .Property { win, atom: 0u32 })
+            Backend.flush()
+            let _ = XcbHost.get_geometry(scr.root.to_u64(), mut g)
+            assert x11_test_prop_count(scr.root, client_list) == 0u32
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "x11 client hide and show use suppressed WM_STATE transactions" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = x11_fixture_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            rt.state.config.window.ffm = .Off
+            Backend.flush()
+            let before: [u32; 64] = [0u32; 64]
+            let bn = XcbHost.query_tree_of(0u64, mut before)
+            let cmd = std.sys.command("xmessage")
+            std.sys.arg(mut cmd, "-geometry")
+            std.sys.arg(mut cmd, "80x40+11+13")
+            std.sys.arg(mut cmd, "visibility")
+            let opts = std.sys.SpawnOptions.piped()
+            let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+                std.sys.IoError { .. } => { Runtime.close(move rt); return },
+            }
+            let pid = match std.sys.IoChild.detach(move child) {
+                .Ok(p) => p,
+                .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                    std.sys.IoChild.abort(move leaked)
+                    0u32
+                },
+            }
+            defer { kill_test_child(pid.to_u64()) }
+            let win: u32 = 0u32
+            let rounds: u64 = 0
+            while rounds < 400u64 && win == 0u32 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                win = x11_fixture_new_window_since(before, bn)
+                rounds += 1u64
+            }
+            assert win != 0u32
+            if !x11_fixture_wait_managed(mut rt, scr.root, 1u64) {
+                Runtime.close(move rt)
+                return
+            }
+            Backend.flush()
+            let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            let _ = XcbHost.get_geometry(scr.root.to_u64(), mut g)
+            let wm_state = XcbHost.intern_atom(h, b"WM_STATE")
+            assert x11_fixture_mapped(win)
+            let state0: [u32; 4] = [0u32; 4]
+            assert XcbHost.get_property32(win.to_u64(), wm_state, mut state0) == 2u32
+            assert state0[0] == 1u32
+            let geo0 = x11_fixture_geometry(win)
+
+            // Hide: unmapped under the server grab with WM_STATE Iconic; our
+            // own UnmapNotify is suppressed and masks are restored.
+            let hide_fx = hide_client_with_focus(mut rt.state, win, Option<u32>.None)
+            apply_effects(hide_fx)
+            sync_backend_protocols(rt.state)
+            Backend.flush()
+            assert !x11_fixture_mapped(win)
+            // Hidden windows are also parked offscreen (Rust
+            // visibility::apply_visibility still configures invisible clients).
+            assert x11_fixture_geometry(win).x < 0i32
+            let state1: [u32; 4] = [0u32; 4]
+            assert XcbHost.get_property32(win.to_u64(), wm_state, mut state1) == 2u32
+            assert state1[0] == 3u32
+            assert XcbHost.get_event_mask(scr.root.to_u64()) == ROOT_EVENT_MASK
+            assert XcbHost.get_event_mask(win.to_u64()) == CLIENT_EVENT_MASK
+            let seen_unmap = false
+            let drain_round: u64 = 0
+            while drain_round < 6u64 && !seen_unmap {
+                let gg: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+                let _ = XcbHost.get_geometry(scr.root.to_u64(), mut gg)
+                let guard: u64 = 0
+                loop {
+                    match Backend.next_event() {
+                        .Some(ev) => match ev {
+                            .Unmap { win: w, synthetic } => {
+                                if w == win && !synthetic { seen_unmap = true }
+                            },
+                            _ => {}
+                        },
+                        .None => break,
+                    }
+                    guard += 1u64
+                    if guard > 256u64 { break }
+                }
+                drain_round += 1u64
+            }
+            assert !seen_unmap
+
+            // A sibling mapped above the hidden client must end up below it
+            // when the hidden client is shown again (restore stacking).
+            let sibling = x11_fixture_window(300i32, 200i32, 80i32, 60i32)
+            assert sibling != 0u32
+            defer { let _ = XcbHost.kill(sibling.to_u64()) }
+            Backend.apply(.MapWin(sibling))
+            Backend.flush()
+            let show_fx = show_window_state(mut rt.state, win)
+            apply_effects(show_fx)
+            sync_backend_protocols(rt.state)
+            Backend.flush()
+            let _ = XcbHost.get_geometry(scr.root.to_u64(), mut g)
+            assert x11_fixture_mapped(win)
+            let state2: [u32; 4] = [0u32; 4]
+            assert XcbHost.get_property32(win.to_u64(), wm_state, mut state2) == 2u32
+            assert state2[0] == 1u32
+            let geo1 = x11_fixture_geometry(win)
+            assert geo1.x == geo0.x && geo1.y == geo0.y
+            assert geo1.w == geo0.w && geo1.h == geo0.h
+            let kids: [u32; 64] = [0u32; 64]
+            let nkids = XcbHost.query_tree_of(0u64, mut kids)
+            let i_win = x11_fixture_index_of(kids, nkids, win)
+            let i_sib = x11_fixture_index_of(kids, nkids, sibling)
+            assert i_win > i_sib
+            assert XcbHost.get_event_mask(scr.root.to_u64()) == ROOT_EVENT_MASK
+            assert XcbHost.get_event_mask(win.to_u64()) == CLIENT_EVENT_MASK
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
