@@ -3,9 +3,10 @@
 
 Every scenario directory contains:
   screen.png          full-screen capture (import -window root)
-  root-children.txt   xwininfo -root -children (stacking order, bottom -> top)
+  root-children.txt   xwininfo -root -children (stacking order)
   windows/*.xwininfo  one xwininfo dump per top-level window
-  windows/*.props     WM_CLASS / WM_NAME for identification
+  windows/*.props     WM_CLASS / WM_NAME / _MOTIF_WM_HINTS for identification
+  windows/*.state     placement/focus recorded from the WM's IPC WindowList
   meta.txt            scenario expectations written by the capture script
 
 Geometry convention: xwininfo reports the *outer* upper-left corner (the X
@@ -19,16 +20,34 @@ The analyzer checks the capture against the WM's contracts:
   bar_presence   exactly one 1600x33 override-redirect window at y=0
   bar_text       the bar contains real antialiased text (>100 unique colours
                  plus a light-on-dark / dark-on-light pixel cluster)
-  window_count   number of mapped managed clients == expected_visible
-  border_width   every mapped client's border width == expected_border
+  window_count   number of mapped on-screen managed clients == expected_visible
+                 (tag-hidden windows parked off-screen are reported separately)
+  border_width   every on-screen managed client's border matches the contract:
+                 meta expected_border, or 0 when the client asks for no
+                 decorations via _MOTIF_WM_HINTS (e.g. gtk3-demo CSD)
   border_color   for windows with a border >= 2: >=50% of the visible ring
                  pixels (the band between content and outer rect) are the
-                 theme border colour 0x89B4FA, checked on all four sides.
-                 Pixels covered by a window stacked above are not judged.
-  tiling_overlap tiling scenarios only: outer rects of managed clients do
-                 not overlap pairwise
+                 focus-aware border colour for the captured state:
+                   normal      0x313244 unfocused (tiled or floating)
+                   tile_focus  0x89B4FA focused tiled
+                   float_focus 0xA6E3A1 focused floating
+                 checked on all four sides. Pixels covered by a window stacked
+                 above are not judged.
+  tiling_overlap tiling scenarios only: outer rects of on-screen managed
+                 clients do not overlap pairwise
   work_area      tiling scenarios only: every outer rect lies inside the
                  screen minus the bar
+  tiling_fill    tiling scenarios only: the union of outer rects covers the
+                 whole work area with no gaps
+  menu_present   menu scenarios (expected_menu=1): instantmenu's override-
+                 redirect dmenu-style chooser is mapped inside the screen
+                 below the bar
+  menu_text      the chooser crop has >100 unique colours and a light-on-dark
+                 antialiased text cluster (catches an empty instantmenu)
+
+Overview cards keep their unscaled sizes and may intentionally overlap or
+extend off-screen, so overview scenarios set tiling=0 and only the bar,
+window-count and focus-aware border checks apply.
 
 Usage:
   scripts/analyze_screenshots.py OUTDIR [--only NAME ...] [--verbose]
@@ -51,8 +70,12 @@ except ImportError:  # pragma: no cover - environment guard
     )
     sys.exit(2)
 
-BORDER_RGB = (0x89, 0xB4, 0xFA)
-BORDER_HEX = "0x89B4FA"
+NORMAL_RGB = (0x31, 0x32, 0x44)
+NORMAL_HEX = "0x313244"
+TILE_FOCUS_RGB = (0x89, 0xB4, 0xFA)
+TILE_FOCUS_HEX = "0x89B4FA"
+FLOAT_FOCUS_RGB = (0xA6, 0xE3, 0xA1)
+FLOAT_FOCUS_HEX = "0xA6E3A1"
 
 
 @dataclass
@@ -66,6 +89,9 @@ class Window:
     viewable: bool
     override: bool
     name: str = ""
+    placement: str = "tiling"
+    focused: bool = False
+    motif_borderless: bool = False
 
     @property
     def outer(self):
@@ -103,12 +129,15 @@ def parse_xwininfo(path):
     )
 
 
-def read_props_name(path):
+def read_text(path):
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
+            return fh.read()
     except OSError:
         return ""
+
+
+def read_props_name(text):
     # WM_CLASS(STRING) = "instance", "Class"
     m = re.search(r'WM_CLASS\(STRING\) = "([^"]*)", "([^"]*)"', text)
     if m:
@@ -118,6 +147,27 @@ def read_props_name(path):
         return m.group(1)
     m = re.search(r'WM_NAME\(STRING\) = "(.*)"', text)
     return m.group(1) if m else ""
+
+
+def motif_requests_borderless(text):
+    """True when _MOTIF_WM_HINTS asks for no decorations (CSD client)."""
+    m = re.search(r"_MOTIF_WM_HINTS\([^)]*\)\s*=\s*([^\n]*)", text)
+    if not m:
+        return False
+    values = []
+    for token in m.group(1).split(","):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            values.append(int(token, 0))
+        except ValueError:
+            return False
+    if len(values) < 3:
+        return False
+    flags, decorations = values[0], values[2]
+    # MWM_HINTS_DECORATIONS(2): MWM_DECOR_ALL(1)|BORDER(2)|TITLE(8) absent.
+    return (flags & 2) != 0 and (decorations & (1 | 2 | 8)) == 0
 
 
 def read_meta(path):
@@ -134,8 +184,22 @@ def read_meta(path):
     return meta
 
 
+def read_window_state(path):
+    state = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if "=" in line:
+                    key, _, value = line.partition("=")
+                    state[key] = value
+    except OSError:
+        pass
+    return state
+
+
 def read_stack_order(path):
-    """Top-level window ids in stacking order, bottom first (QueryTree order)."""
+    """Top-level window ids in root-children order (topmost first)."""
     order = []
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -150,17 +214,27 @@ def read_stack_order(path):
 
 def load_scenario(directory):
     meta = read_meta(os.path.join(directory, "meta.txt"))
+    focused_meta = meta.get("focused_window", "").lower()
     windows = []
     win_dir = os.path.join(directory, "windows")
     if os.path.isdir(win_dir):
         for entry in sorted(os.listdir(win_dir)):
             if not entry.endswith(".xwininfo"):
                 continue
+            wid_file = entry[: -len(".xwininfo")]
             win = parse_xwininfo(os.path.join(win_dir, entry))
             if win is None:
                 continue
-            props = os.path.join(win_dir, entry[: -len(".xwininfo")] + ".props")
+            props = read_text(os.path.join(win_dir, wid_file + ".props"))
             win.name = read_props_name(props)
+            win.motif_borderless = motif_requests_borderless(props)
+            state = read_window_state(os.path.join(win_dir, wid_file + ".state"))
+            if state:
+                win.placement = state.get("placement", "tiling")
+                win.focused = state.get("focused", "false").lower() == "true"
+            elif focused_meta:
+                # Older captures without .state still recorded active window.
+                win.focused = win.wid.lower() == focused_meta
             windows.append(win)
     png = os.path.join(directory, "screen.png")
     image = Image.open(png).convert("RGB") if os.path.exists(png) else None
@@ -202,7 +276,13 @@ class Report:
         print(f"TOTAL: {total} checks, {total - failed} PASS, {failed} FAIL")
 
 
-def ring_fractions(win, image, occluders):
+def parked_offscreen(win):
+    """Hidden-tag windows stay mapped, parked at x = -2 * outer width."""
+    outer_w = win.w + 2 * win.border
+    return outer_w > 0 and win.x == -2 * outer_w
+
+
+def ring_fractions(win, image, occluders, border_rgb):
     """Colour statistics of the border ring between content and outer rect.
 
     Samples the band 1..min(2, border) pixels wide on each side. Samples that
@@ -232,7 +312,7 @@ def ring_fractions(win, image, occluders):
             sides[side][2] += 1
             return
         sides[side][1] += 1
-        if px[xx, yy] == BORDER_RGB:
+        if px[xx, yy] == border_rgb:
             sides[side][0] += 1
 
     for off in offsets:
@@ -245,6 +325,47 @@ def ring_fractions(win, image, occluders):
             sample("left", cx - off, yy)
             sample("right", cx + cw - 1 + off, yy)
     return sides
+
+
+def union_area(rects):
+    """Exact union area of integer (x, y, w, h) rectangles."""
+    xs = sorted({x for x, y, w, h in rects for x in (x, x + w)})
+    area = 0
+    for i in range(len(xs) - 1):
+        x0, x1 = xs[i], xs[i + 1]
+        if x1 <= x0:
+            continue
+        spans = sorted((y, y + h) for x, y, w, h in rects
+                       if x <= x0 and x + w >= x1)
+        covered = 0
+        start = end = None
+        for y0, y1 in spans:
+            if start is None:
+                start, end = y0, y1
+            elif y0 > end:
+                covered += end - start
+                start, end = y0, y1
+            elif y1 > end:
+                end = y1
+        if start is not None:
+            covered += end - start
+        area += (x1 - x0) * covered
+    return area
+
+
+def text_stats(image):
+    """Unique colours, light-on-dark text pixels and antialias pixels."""
+    colors = image.getcolors(maxcolors=1 << 21) or []
+
+    def lum(c):
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+    bg = max(colors)[1] if colors else (0, 0, 0)
+    bg_lum = lum(bg)
+    strong = sum(count for count, c in colors if abs(lum(c) - bg_lum) > 60)
+    mid = sum(count for count, c in colors
+              if 10 < abs(lum(c) - bg_lum) <= 60)
+    return len(colors), strong, mid, bg
 
 
 def check_scenario(directory, report, verbose=False):
@@ -268,7 +389,9 @@ def check_scenario(directory, report, verbose=False):
     bars = [w for w in windows
             if w.override and w.viewable and w.w == screen_w and w.h == bar_h
             and w.y == 0]
-    managed = [w for w in windows if w.viewable and not w.override]
+    mapped = [w for w in windows if w.viewable and not w.override]
+    parked = [w for w in mapped if parked_offscreen(w)]
+    managed = [w for w in mapped if not parked_offscreen(w)]
 
     # --- bar presence -------------------------------------------------------
     report.add(name, "bar_presence", len(bars) == 1,
@@ -278,45 +401,52 @@ def check_scenario(directory, report, verbose=False):
     if bars:
         bar = bars[0]
         crop = image.crop((bar.x, bar.y, bar.x + bar.w, bar.y + bar.h))
-        colors = crop.getcolors(maxcolors=1 << 21) or []
-
-        def lum(c):
-            return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
-
-        bg = max(colors)[1] if colors else (0, 0, 0)
-        bg_lum = lum(bg)
-        strong = sum(count for count, c in colors if abs(lum(c) - bg_lum) > 60)
-        mid = sum(count for count, c in colors
-                  if 10 < abs(lum(c) - bg_lum) <= 60)
-        ok = len(colors) > 100 and strong >= 50 and mid >= 10
+        ncolors, strong, mid, bg = text_stats(crop)
+        ok = ncolors > 100 and strong >= 50 and mid >= 10
         report.add(name, "bar_text", ok,
-                   f"{len(colors)} unique colours, {strong} text, "
+                   f"{ncolors} unique colours, {strong} text, "
                    f"{mid} antialias px (bg #{bg[0]:02x}{bg[1]:02x}{bg[2]:02x})")
     else:
         report.add(name, "bar_text", False, "no bar window to sample")
 
     # --- window count -------------------------------------------------------
+    count_detail = (f"{len(managed)} mapped on-screen managed window(s), "
+                    f"expected {expected_visible}")
+    if parked:
+        count_detail += f" ({len(parked)} parked off-screen for hidden tags)"
+    if verbose:
+        count_detail += " [" + ", ".join(w.label() for w in managed) + "]"
     report.add(name, "window_count", len(managed) == expected_visible,
-               f"{len(managed)} mapped managed window(s), expected {expected_visible}"
-               + (" [" + ", ".join(w.label() for w in managed) + "]" if verbose else ""))
+               count_detail)
 
     # --- borders ------------------------------------------------------------
     for win in managed:
+        want_border = 0 if win.motif_borderless else expected_border
+        border_detail = f"border={win.border}, expected {want_border}"
+        if win.motif_borderless:
+            border_detail += " (client requests no decorations)"
         report.add(name, f"border_width {win.label()}",
-                   win.border == expected_border,
-                   f"border={win.border}, expected {expected_border}")
+                   win.border == want_border, border_detail)
         if win.border <= 0:
             continue
         occluders = [o for o in windows
                      if o is not win and o.stack < win.stack]
-        sides = ring_fractions(win, image, occluders)
+        if win.focused and win.placement == "floating":
+            tone, expected_rgb, expected_hex = "float_focus", FLOAT_FOCUS_RGB, FLOAT_FOCUS_HEX
+        elif win.focused:
+            tone, expected_rgb, expected_hex = "tile_focus", TILE_FOCUS_RGB, TILE_FOCUS_HEX
+        else:
+            tone, expected_rgb, expected_hex = "normal", NORMAL_RGB, NORMAL_HEX
+        sides = ring_fractions(win, image, occluders, expected_rgb)
         total_m = sum(v[0] for v in sides.values())
         total_n = sum(v[1] for v in sides.values())
         hidden = sum(v[2] for v in sides.values())
         frac = total_m / total_n if total_n else 0.0
         per_side = " ".join(
             f"{s}:{(m / n if n else 0):.0%}" for s, (m, n, _) in sides.items())
-        detail = f"{frac:.1%} of {total_n} visible ring px are {BORDER_HEX} ({per_side})"
+        detail = (f"{frac:.1%} of {total_n} visible ring px are {expected_hex} "
+                  f"({tone}, focus={'yes' if win.focused else 'no'}, "
+                  f"placement={win.placement}; {per_side})")
         if hidden:
             detail += f", {hidden} px hidden/off-screen"
         # Judge a side only when at least half of its band is visible: a
@@ -359,6 +489,63 @@ def check_scenario(directory, report, verbose=False):
         report.add(name, "work_area", not outside,
                    "all outer rects inside work area" if not outside
                    else "; ".join(outside))
+
+        # Exact tiling fill: clipped outer rects must cover the work area.
+        work_w = screen_w
+        work_h = screen_h - bar_h
+        work_area_px = work_w * work_h
+        clipped = []
+        for win in managed:
+            ox, oy, ow, oh = win.outer
+            x0, y0 = max(ox, 0), max(oy, bar_h)
+            x1, y1 = min(ox + ow, screen_w), min(oy + oh, screen_h)
+            if x1 > x0 and y1 > y0:
+                clipped.append((x0, y0, x1 - x0, y1 - y0))
+        covered = union_area(clipped)
+        gap = work_area_px - covered
+        if gap > 0:
+            fill_detail = (f"outer rects cover {covered} of {work_area_px} "
+                           f"work-area px ({gap} px gap)")
+        elif gap < 0:
+            fill_detail = (f"outer rects cover {covered} of {work_area_px} "
+                           f"work-area px ({-gap} px overlap)")
+        else:
+            fill_detail = (f"outer rects cover all {work_area_px} work-area px")
+        report.add(name, "tiling_fill", gap == 0, fill_detail)
+
+    # --- instantmenu chooser ------------------------------------------------
+    if meta.get("expected_menu", "0") == "1":
+        menus = [w for w in windows
+                 if w.override and w.viewable and w.name == "dmenu"]
+        menu = None
+        if len(menus) == 1:
+            m = menus[0]
+            ox, oy, ow, oh = m.outer
+            inside = (ox >= 0 and oy >= bar_h and
+                      ox + ow <= screen_w and oy + oh <= screen_h)
+            if m.w >= 200 and m.h >= 100 and inside:
+                menu = m
+                report.add(name, "menu_present", True,
+                           f"dmenu chooser {m.w}x{m.h} at ({m.x},{m.y}) "
+                           f"border {m.border}")
+            else:
+                report.add(name, "menu_present", False,
+                           f"dmenu chooser {m.w}x{m.h} at ({m.x},{m.y}) "
+                           f"outer ({ox},{oy} {ow}x{oh}) not a usable in-screen menu")
+        else:
+            report.add(name, "menu_present", False,
+                       f"{len(menus)} dmenu override-redirect menu window(s)")
+        if menu is not None:
+            ox, oy, ow, oh = menu.outer
+            crop = image.crop((max(ox, 0), max(oy, 0),
+                               min(ox + ow, screen_w), min(oy + oh, screen_h)))
+            ncolors, strong, mid, bg = text_stats(crop)
+            ok = ncolors > 100 and strong >= 50 and mid >= 10
+            report.add(name, "menu_text", ok,
+                       f"{ncolors} unique colours, {strong} text, "
+                       f"{mid} antialias px (bg #{bg[0]:02x}{bg[1]:02x}{bg[2]:02x})")
+        else:
+            report.add(name, "menu_text", False, "no menu window to sample")
 
 
 # ---------------------------------------------------------------------------

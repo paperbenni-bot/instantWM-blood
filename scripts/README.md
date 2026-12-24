@@ -42,10 +42,16 @@ workspace warning naming another worktree.
 
 ## Requirements
 
-- `Xvfb`, `xdotool`, `xwininfo`, `xprop`, ImageMagick `import`
-- `python3` with PIL (`apt install python3-pil`)
+- `Xvfb`, `xdotool`, `xwininfo`, `xprop`, `xdpyinfo`, `python3`
+- ImageMagick `import`
+- `python3` with PIL (`apt install python3-pil`) for the analyzer
 - the X clients the scenarios launch: `xclock`, `xterm`, `gtk3-demo`,
-  `kitty` (optional: skipped when it does not map), `xmessage`
+  `kitty` (optional: skipped when it does not map), `xmessage`, `instantmenu`
+  (optional: the menu scenario is skipped when it is missing)
+
+Missing primary clients are substituted by another installed X client where
+possible (e.g. `xmessage` for `xclock`); the CSD-borderless coverage from
+`gtk3-demo` is only present when `gtk3-demo` itself is installed.
 
 ## Capturing
 
@@ -64,7 +70,8 @@ OUTDIR/<scenario>/
   screen.png            import -window root
   root-children.txt     xwininfo -root -children (stacking order)
   windows/<id>.xwininfo geometry, border width, map state per top level
-  windows/<id>.props    WM_CLASS / WM_NAME
+  windows/<id>.props    WM_CLASS / WM_NAME / _MOTIF_WM_HINTS
+  windows/<id>.state    placement (tiling/floating) and focus from WM IPC
   meta.txt              expectations read by the analyzer
   wm.log, clients.log   process output
 ```
@@ -75,11 +82,12 @@ Scenarios:
 |---|---|---:|---:|
 | `tiling_1` | one tiled client | 1 | 0 (single tile strips the border) |
 | `tiling_2` | xclock + xterm | 2 | 3 |
-| `tiling_3` | + gtk3-demo | 3 | 3 |
-| `tiling_4` | + kitty (or xeyes when kitty does not map) | 4 | 3 |
-| `floating` | toggle one window floating (`Super+Shift+Space`), center it, xmessage dialog | 4 | 3 |
-| `tags` | `Super+2`, then two clients on the second tag | 2 | 3 |
-| `overview` | `Super+E` | 2 | 3 |
+| `tiling_3` | + gtk3-demo | 3 | 3 (gtk3-demo CSD is borderless: 0) |
+| `tiling_4` | + kitty (or xeyes when kitty does not map) | 4 | 3 (gtk3-demo CSD is borderless: 0) |
+| `floating` | toggle xterm floating (`Super+Shift+Space`), center it, xmessage dialog, refocus the floating window | 4 | 3 (gtk3-demo CSD is borderless: 0) |
+| `tags` | `Super+2`, then two clients on the second tag (xclock stays parked off-screen) | 2 | 3 |
+| `overview` | `Super+E` (cards keep unscaled size and may extend off-screen/overlap) | 2 | 3 |
+| `menu` | `layout_menu` IPC action opens the real `instantmenu` chooser (skipped without instantmenu) | 2 | 3 |
 
 Everything is torn down by PID / process group; the script never kills
 processes by name. Environment knobs: `INSTANTWM_BIN`, `SCENARIOS`,
@@ -87,7 +95,11 @@ processes by name. Environment knobs: `INSTANTWM_BIN`, `SCENARIOS`,
 
 Key chords are sent with the modifier press spaced out from the key press and
 retried until the visible layout changes: xdotool's default zero-delay chord
-is racy under XTEST and a key grab can silently miss it.
+is racy under XTEST and a key grab can silently miss it. Focus setup uses the
+WM's IPC `Window.Focus` command (a raw `XSetInputFocus` is intentionally
+rejected by the WM's focus-stealing guard). Each session binds a private
+`INSTANTWM_SOCKET_BIND` inside its capture directory so it cannot collide
+with another running WM.
 
 ## Analysis
 
@@ -98,14 +110,29 @@ and checks:
   `1600x33` at `y=0`
 - `bar_text` - the bar crop has > 100 unique colours and an antialiased
   light-on-dark cluster (catches an empty/undrawn bar)
-- `window_count` - mapped managed clients == `meta.txt` expectation
-- `border_width` - every mapped client's border equals the expected width
+- `window_count` - mapped on-screen managed clients == `meta.txt` expectation.
+  Tag-hidden windows stay mapped but parked at `x = -2 * outer_width`; those
+  are reported separately and not counted as visible.
+- `border_width` - every mapped client's border equals the expected width.
+  Clients whose `_MOTIF_WM_HINTS` request decorations=0 (GTK CSD, e.g.
+  gtk3-demo) expect 0 instead of the config default.
 - `border_color` - for borders >= 2, at least 50 % of the visible ring
-  pixels are the theme colour `0x89B4FA`, on all four sides. Ring pixels
-  covered by a window stacked above (or off-screen) are not judged
-- `tiling_overlap` - tiling scenarios only: outer rects do not overlap
-- `work_area` - tiling scenarios only: outer rects stay inside the
+  pixels are the focus-aware colour for the captured state, on all four sides:
+  `0x313244` (normal, unfocused tiled or floating), `0x89B4FA` (tile_focus,
+  focused tiled), `0xA6E3A1` (float_focus, focused floating). Ring pixels
+  covered by a window stacked above (or off-screen) are not judged.
+- `tiling_overlap` - tiling scenarios only: visible outer rects do not overlap
+- `work_area` - tiling scenarios only: visible outer rects stay inside the
   screen minus the bar
+- `tiling_fill` - tiling scenarios only: the union of visible outer rects
+  covers the entire work area (catches gaps as well as overcommit)
+- `menu_present` / `menu_text` - menu scenarios: the override-redirect
+  `instantmenu` chooser is mapped in-screen below the bar and has a non-blank
+  antialiased text crop
+
+The `overview` scenario has `tiling=0`: overview cards preserve their unscaled
+sizes and intentionally overlap or extend off-screen, so only the bar,
+window-count and border checks apply there.
 
 Geometry follows the X convention that `xwininfo` reports: `x, y` is the
 outer upper-left corner (the border is drawn inside it) and `Width/Height`
@@ -114,7 +141,7 @@ is the content size, so `outer = (x, y, w + 2b, h + 2b)`.
 ```
 $ scripts/analyze_screenshots.py /tmp/instantwm-scenarios
 ...
-TOTAL: 66 checks, 66 PASS, 0 FAIL
+TOTAL: 77 checks, 77 PASS, 0 FAIL
 ```
 
 Exit status is 1 when any check fails, so it plugs into CI directly.
@@ -126,4 +153,9 @@ Exit status is 1 when any check fails, so it plugs into CI directly.
   the WM sets it; that is client behaviour, not a WM bug, so the scenarios use
   other clients.
 - The overview cards are only as good as the current overview layout; the
-  harness reports what is actually on screen, ugly or not.
+  harness reports what is actually on screen, ugly or not, and skips the
+  tiling fill/overlap/work-area checks because overview cards may overlap and
+  extend off-screen by design.
+- Hidden-tag windows stay mapped on X11 (Rust visibility parking): the capture
+  helper excludes them from visible waits/counts and the analyzer reports how
+  many were parked off-screen instead of silently dropping them.
