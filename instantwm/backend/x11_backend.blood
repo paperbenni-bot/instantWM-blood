@@ -345,6 +345,18 @@ pub fn mods_are_plain(mods: u16, numlock: u16) -> bool {
     (mods & (MOD_CAPS | numlock)) == mods
 }
 
+/// Whether a press at root `(px, py)` on a managed client belongs to the
+/// client's content (replay after focus/raise) rather than its visible border
+/// ring (WM-owned handle: consume the press). `g` is the X server geometry
+/// (outer origin, content width/height, server border width). Non-plain
+/// modifier chords are always consumed by the WM's bindings/gestures.
+pub fn x11_press_replays_to_client(g: WmGeometry, px: i32, py: i32, plain: bool) -> bool {
+    if !plain { return false }
+    let b = if g.border > 0 { g.border } else { 0 }
+    px >= g.x + b && px < g.x + b + g.w
+        && py >= g.y + b && py < g.y + b + g.h
+}
+
 /// WM-owned helper windows (bars are tracked separately in `BarList`):
 /// insertion previews, slop surface, grab transport, in-process menus. They
 /// are mapped/configured through the effects but must not receive the client
@@ -1237,7 +1249,9 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         // connection); thaw the pointer before reading the next event.
         let pp = std.cell.Cell.get(pending_press)
         if pp.active {
-            let mode = if pp.replay { 2u8 } else { 1u8 }
+            // 2 = ReplayPointer (deliver the press to the client), 0 =
+            // AsyncPointer (discard the press and thaw).
+            let mode = if pp.replay { 2u8 } else { 0u8 }
             let _ = XcbHost.allow_events(mode)
             std.cell.Cell.set(pending_press, PendingPress.empty())
         }
@@ -1246,13 +1260,9 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
             return Option<BackendEvent>.None
         }
         // Passive button grabs run with pointer mode Sync (the Rust X11
-        // backend does the same). Thaw the pointer before dispatching the
-        // press so motion/release keep flowing while the runtime decides
-        // whether to begin an active grab or consume the chord.
-        if ev.kind == EV_BUTTON_PRESS {
-            let _ = XcbHost.allow_events(0u8); // XCB_ALLOW_ASYNC_POINTER
-            let _ = XcbHost.flush(handle);
-        }
+        // backend does the same). The pointer stays frozen until the runtime
+        // has decided the press: an active drag thaws it before grabbing, a
+        // content click replays it, and a WM-consumed press discards it.
         // The C shim fills `keysym` from its mapping cache; fall back to a
         // per-code lookup when the cache was not primed yet.
         if ev.kind == EV_KEY_PRESS && ev.keysym == 0u32 {
@@ -1324,7 +1334,13 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
             let w = ev.win.to_u32()
             if w != root && ManagedWins.contains(std.cell.Cell.get(managed), w) {
                 let plain = mods_are_plain(ev.mods, std.cell.Cell.get(numlock_cell))
-                std.cell.Cell.set(pending_press, PendingPress { active: true, replay: plain })
+                // Replay plain presses inside the content rect; a press on the
+                // visible border ring belongs to the WM (resize/move/close).
+                let replay = match geometry_of(w) {
+                    .Some(g) => x11_press_replays_to_client(g, ev.w, ev.h, plain),
+                    .None => plain,
+                }
+                std.cell.Cell.set(pending_press, PendingPress { active: true, replay })
             } else if w == root {
                 std.cell.Cell.set(pending_press, PendingPress { active: true, replay: false })
             }
@@ -1335,7 +1351,7 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     fn flush() {
         let pp = std.cell.Cell.get(pending_press)
         if pp.active {
-            let mode = if pp.replay { 2u8 } else { 1u8 }
+            let mode = if pp.replay { 2u8 } else { 0u8 }
             let _ = XcbHost.allow_events(mode)
             std.cell.Cell.set(pending_press, PendingPress.empty())
         }
@@ -1900,7 +1916,7 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         // grab; thaw before taking the active pointer grab.
         let pp = std.cell.Cell.get(pending_press)
         if pp.active {
-            let _ = XcbHost.allow_events(1u8)
+            let _ = XcbHost.allow_events(0u8)
             std.cell.Cell.set(pending_press, PendingPress.empty())
         }
         let shape = if resize { CURSOR_FLEUR } else { CURSOR_GRABBING }
@@ -1931,7 +1947,7 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     fn grab_drag_pointer(shape: u32) {
         let pp = std.cell.Cell.get(pending_press)
         if pp.active {
-            let _ = XcbHost.allow_events(1u8)
+            let _ = XcbHost.allow_events(0u8)
             std.cell.Cell.set(pending_press, PendingPress.empty())
         }
         let root = screen_of(handle).root
@@ -1957,25 +1973,24 @@ pub layer X11TextMetrics: TextMetrics needs { XcbHost } {
 }
 
 /// Install the passive button grabs on one managed client window: plain
-/// Button1/Button3 for click-to-focus while unfocused, plus every configured
-/// ClientWin chord (always, including the focused client). Lock variants
-/// mirror the root/key grab pass.
+/// Button1/2/3 on every managed client (focused or not, so border-ring
+/// presses reach the WM while content presses replay to the client), plus
+/// every configured ClientWin chord. Lock variants mirror the root/key grab
+/// pass.
 pub fn x11_grab_client_buttons(
     win: u32, is_focused: bool, nl: u16, binds: ClientBindTable,
 ) needs { XcbHost } {
     let w64 = win.to_u64()
     let _ = XcbHost.ungrab_buttons(w64)
     let locks: [u16; 4] = [0u16, MOD_CAPS, nl, MOD_CAPS | nl]
-    if !is_focused {
-        let i: u64 = 0
-        let plain: [u8; 2] = [1u8, 3u8]
-        while i < 2u64 {
-            let b = plain[i]
-            for lock in locks {
-                let _ = XcbHost.grab_button(w64, b, lock, 0u32)
-            }
-            i += 1
+    let i: u64 = 0
+    let plain: [u8; 3] = [1u8, 2u8, 3u8]
+    while i < 3u64 {
+        let b = plain[i]
+        for lock in locks {
+            let _ = XcbHost.grab_button(w64, b, lock, 0u32)
         }
+        i += 1u64
     }
     let bi: u64 = 0
     while bi < binds.count && bi < CLIENT_BIND_CAP {

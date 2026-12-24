@@ -947,6 +947,10 @@ struct WmwlHost {
     uint32_t hover_win;
     uint32_t last_pointer_serial;
     uint32_t last_key_serial;
+    /* WM-claimed border-ring buttons: matching releases stay withheld from
+     * the focused client even after a drag moves the pointer into content. */
+    uint32_t wm_claimed_buttons[8];
+    uint32_t wm_claimed_button_count;
 
     WmwlEvent events[WM_EVENT_CAP];
     uint32_t ev_head, ev_tail;
@@ -1295,6 +1299,10 @@ void layer_focus_reconcile(WmwlHost *h);
 void layer_focus_user_request(WmwlHost *h, WmwlSurface *s);
 int layer_exclusive_focused(WmwlHost *h);
 void pointer_focus_update(WmwlHost *h, int motion);
+/* Topmost mapped toplevel whose visible border ring (outer rect minus content
+ * surface) contains the point, or NULL when content/bars/layers/popups win.
+ * Border-ring presses are claimed by the WM and never forwarded to clients. */
+WmwlSurface *wmwl_border_ring_surface_at(WmwlHost *h, int32_t x, int32_t y);
 void pointer_button_send(WmwlHost *h, uint32_t button, int pressed);
 void key_send_to_focus(WmwlHost *h, uint32_t evdev_code, int pressed);
 int key_policy_defer(WmwlHost *h, uint32_t evdev_code, int pressed);

@@ -391,7 +391,8 @@ void host_pointer_motion(WmwlHost *h, double x, double y) {
         } else {
             push_event(h, ev);
         }
-        uint32_t win = window_at(h, (int32_t)x, (int32_t)y);
+        WmwlSurface *ring = wmwl_border_ring_surface_at(h, (int32_t)x, (int32_t)y);
+        uint32_t win = ring != NULL ? ring->id : window_at(h, (int32_t)x, (int32_t)y);
         if (win != h->hover_win) {
             if (h->hover_win != 0) push_event(h, event_new(WM_EVENT_LEAVE, h->hover_win));
             if (win != 0) push_event(h, event_new(WM_EVENT_ENTER, win));
@@ -425,7 +426,8 @@ void host_pointer_button(WmwlHost *h, uint32_t button, int pressed) {
         pointer_button_send(h, button, pressed);
         return;
     }
-    uint32_t win = window_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
+    WmwlSurface *ring = wmwl_border_ring_surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
+    uint32_t win = ring != NULL ? ring->id : window_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
     if (h->session_lock == NULL) {
         WmwlEvent ev = event_new(pressed ? WM_EVENT_BUTTON_PRESS : WM_EVENT_BUTTON_RELEASE, win);
         ev.x = (int32_t)h->pointer_x;

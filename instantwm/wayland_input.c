@@ -253,10 +253,92 @@ int layer_exclusive_focused(WmwlHost *h) {
 }
 
 
+/* Mirrors surface_visible_at in wayland_core.c: mapped/layer/popup/lock with
+ * a buffer, inside its content rectangle. */
+static int border_hit_content_at(WmwlSurface *s, int32_t x, int32_t y) {
+    if (!s->wm_mapped && !s->layer_mapped && s->role != WM_ROLE_POPUP && s->role != WM_ROLE_LOCK)
+        return 0;
+    if (!s->buffer) return 0;
+    int32_t w = s->sw > 0 ? s->sw : s->bw;
+    int32_t ht = s->sh > 0 ? s->sh : s->bh;
+    return x >= s->sx && x < s->sx + w && y >= s->sy && y < s->sy + ht;
+}
+
+/* Topmost mapped toplevel whose visible border ring contains (x, y). Mirrors
+ * render_scene's stacking: bars occlude, top layers occlude, toplevels are
+ * tested topmost first (content wins over lower rings), then popups and
+ * bottom layers. Returns NULL over content, bars, layers and empty root. */
+WmwlSurface *wmwl_border_ring_surface_at(WmwlHost *h, int32_t x, int32_t y) {
+    if (h == NULL) return NULL;
+    for (int i = 0; i < h->bar_count; i++) {
+        WmwlBar *b = &h->bars[i];
+        if (x >= b->x && x < b->x + b->w && y >= b->y && y < b->y + b->h) return NULL;
+    }
+    WmwlSurface *s;
+    for (int l = 3; l >= 2; l--) {
+        wl_list_for_each_reverse(s, &h->layers[l], link_layer) {
+            if (border_hit_content_at(s, x, y)) return NULL;
+        }
+    }
+    for (s = wl_container_of(h->stack.next, s, link_stack);
+         &s->link_stack != &h->stack;
+         s = wl_container_of(s->link_stack.next, s, link_stack)) {
+        if (!border_hit_content_at(s, x, y)) {
+            /* Not the content rect; check the WM-drawn border ring. */
+            int mapped = s->wm_mapped || s->layer_mapped || s->role == WM_ROLE_POPUP
+                || s->role == WM_ROLE_LOCK;
+            if (!mapped || !s->buffer) continue;
+            int32_t w = s->sw > 0 ? s->sw : s->bw;
+            int32_t ht = s->sh > 0 ? s->sh : s->bh;
+            int32_t bw = s->border_w > 0 ? s->border_w : 0;
+            if (s->wm_mapped && bw > 0) {
+                int32_t ox = s->sx - bw, oy = s->sy - bw;
+                int32_t ow = w + 2 * bw, oh = ht + 2 * bw;
+                if (x >= ox && x < ox + ow && y >= oy && y < oy + oh) return s;
+            }
+            continue;
+        }
+        return NULL; /* content of the topmost toplevel */
+    }
+    wl_list_for_each_reverse(s, &h->popups, link_popup) {
+        if (border_hit_content_at(s, x, y)) return NULL;
+    }
+    for (int l = 1; l >= 0; l--) {
+        wl_list_for_each_reverse(s, &h->layers[l], link_layer) {
+            if (border_hit_content_at(s, x, y)) return NULL;
+        }
+    }
+    return NULL;
+}
+
+static int claimed_button_add(WmwlHost *h, uint32_t button) {
+    for (uint32_t i = 0; i < h->wm_claimed_button_count; i++) {
+        if (h->wm_claimed_buttons[i] == button) return 0;
+    }
+    if (h->wm_claimed_button_count >= 8u) return 0;
+    h->wm_claimed_buttons[h->wm_claimed_button_count++] = button;
+    return 1;
+}
+
+static int claimed_button_take(WmwlHost *h, uint32_t button) {
+    for (uint32_t i = 0; i < h->wm_claimed_button_count; i++) {
+        if (h->wm_claimed_buttons[i] == button) {
+            h->wm_claimed_buttons[i] = h->wm_claimed_buttons[h->wm_claimed_button_count - 1u];
+            h->wm_claimed_button_count--;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Effective pointer focus, same redirection plus hit testing normally. */
 static WmwlSurface *input_pointer_target(WmwlHost *h) {
     if (h->session_lock != NULL) return h->lock_focus;
     if (h->popup_grab != NULL) return h->popup_grab;
+    /* A topmost visible border ring is a WM handle: do not focus the client
+     * surface underneath it. */
+    if (wmwl_border_ring_surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y) != NULL)
+        return NULL;
     return surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
 }
 
@@ -364,6 +446,18 @@ void pointer_button_send(WmwlHost *h, uint32_t button, int pressed) {
             h->xwl_kbd_id = 0;
             keyboard_focus_update(h);
         }
+    }
+    /* A press on a visible border ring belongs to the WM: claim it (and its
+     * matching release) instead of delivering it to the inner client surface.
+     * This also covers DRM input, which calls this sender directly. */
+    if (pressed) {
+        if (h->session_lock == NULL && h->popup_grab == NULL && !h->drag_active
+            && wmwl_border_ring_surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y) != NULL) {
+            (void)claimed_button_add(h, button);
+            return;
+        }
+    } else if (claimed_button_take(h, button)) {
+        return;
     }
     uint32_t serial = wl_display_next_serial(h->display);
     h->last_pointer_serial = serial;

@@ -2084,6 +2084,78 @@ int32_t wmwl_test_border_layout(uint64_t handle) {
                 right[0], right[1], right[2], bottom[0], bottom[1], bottom[2],
                 content[0], content[1], content[2], outside[0], outside[1], outside[2]);
     }
+
+    /* Border-ring click routing: the WM claims clicks on the visible ring
+     * (even over a lower client surface underneath the ring) and content
+     * clicks still reach the inner client. A larger lower client is mapped
+     * under the bordered window so pointer focus would otherwise target it. */
+    TClient *lower = NULL;
+    TMapWin lw;
+    memset(&lw, 0, sizeof lw);
+    struct wl_buffer *lbuf = NULL;
+    uint8_t *ldata = NULL;
+    if (rc == 1) {
+        lower = tc_open(h);
+        if (lower == NULL) { rc = 0; goto out; }
+        tc_get_input(c);
+        tc_get_input(lower);
+        if (!tc_map_toplevel(lower, 0, 0, 200, 200, &lw)) { rc = 0; goto out_lower; }
+        lbuf = tc_shm_buffer(lower, 200, 200, &ldata);
+        if (lbuf == NULL) { rc = 0; goto out_lower; }
+        wl_surface_attach(lw.surf, lbuf, 0, 0);
+        wl_surface_damage(lw.surf, 0, 0, 200, 200);
+        wl_surface_commit(lw.surf);
+        tc_pump(lower, 6);
+        (void)wmwl_raise(handle, mw.win); /* bordered window stays on top */
+        tc_pump(lower, 4);
+        tc_pump(c, 4);
+        WmwlEvent ev;
+        while (pop_event(h, &ev)) {}
+        c->ptr_button_count = 0;
+        lower->ptr_button_count = 0;
+        /* Right border ring is x=113..115, y=23..102; (114,63) also lies over
+         * the lower client's content (0..199). */
+        (void)wmwl_test_inject_pointer(handle, 114, 63, 0, 0);
+        tc_pump(lower, 4);
+        tc_pump(c, 4);
+        int press_win = 0, release_win = 0;
+        (void)wmwl_test_inject_pointer(handle, 114, 63, 0x110u, 1);
+        (void)wmwl_test_inject_pointer(handle, 114, 63, 0x110u, 0);
+        tc_pump(lower, 6);
+        tc_pump(c, 6);
+        while (pop_event(h, &ev)) {
+            if (ev.kind == WM_EVENT_BUTTON_PRESS && ev.code == 0x110u) press_win = (int)ev.win;
+            if (ev.kind == WM_EVENT_BUTTON_RELEASE && ev.code == 0x110u) release_win = (int)ev.win;
+        }
+        int border_ok = press_win == (int)mw.win && release_win == (int)mw.win
+            && c->ptr_button_count == 0 && lower->ptr_button_count == 0;
+        /* A content click at the window centre reaches the top client. */
+        c->ptr_button_count = 0;
+        lower->ptr_button_count = 0;
+        (void)wmwl_test_inject_pointer(handle, 63, 63, 0, 0);
+        tc_pump(c, 4);
+        tc_pump(lower, 4);
+        (void)wmwl_test_inject_pointer(handle, 63, 63, 0x110u, 1);
+        (void)wmwl_test_inject_pointer(handle, 63, 63, 0x110u, 0);
+        tc_pump(c, 6);
+        tc_pump(lower, 6);
+        int content_click_ok = c->ptr_button_count >= 2 && lower->ptr_button_count == 0;
+        while (pop_event(h, &ev)) {}
+        if (!border_ok || !content_click_ok) {
+            fprintf(stderr, "instantwm[test]: border click press_win=%d release_win=%d want=%u counts top=%d lower=%d content_ok=%d\n",
+                    press_win, release_win, (unsigned)mw.win,
+                    c->ptr_button_count, lower->ptr_button_count, content_click_ok);
+            rc = 0;
+        }
+    }
+out_lower:
+    if (lbuf != NULL) wl_buffer_destroy(lbuf);
+    if (ldata != NULL) munmap(ldata, 200u * 200u * 4u);
+    tc_map_win_destroy(&lw);
+    if (lower != NULL) {
+        tc_pump(lower, 4);
+        tc_close(lower);
+    }
 out:
     if (buf != NULL) wl_buffer_destroy(buf);
     if (data != NULL) munmap(data, 100u * 80u * 4u);

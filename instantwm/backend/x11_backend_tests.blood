@@ -3261,3 +3261,171 @@ test "x11 maximize remove from tiled lens resolves centered floating geometry" {
         }
     }
 }
+
+test "x11 press replay decision keeps content clicks and consumes the border ring" {
+    let g = WmGeometry { x: 100i32, y: 100i32, w: 200i32, h: 100i32, border: 3i32 }
+    // Content rect is (103,103)-(303,203): plain presses replay.
+    assert x11_press_replays_to_client(g, 103i32, 103i32, true)
+    assert x11_press_replays_to_client(g, 150i32, 150i32, true)
+    assert x11_press_replays_to_client(g, 302i32, 202i32, true)
+    // Every visible border ring side/corner is consumed by the WM.
+    assert !x11_press_replays_to_client(g, 100i32, 150i32, true)
+    assert !x11_press_replays_to_client(g, 102i32, 150i32, true)
+    assert !x11_press_replays_to_client(g, 150i32, 100i32, true)
+    assert !x11_press_replays_to_client(g, 150i32, 102i32, true)
+    assert !x11_press_replays_to_client(g, 303i32, 150i32, true)
+    assert !x11_press_replays_to_client(g, 305i32, 150i32, true)
+    assert !x11_press_replays_to_client(g, 150i32, 203i32, true)
+    assert !x11_press_replays_to_client(g, 150i32, 205i32, true)
+    assert !x11_press_replays_to_client(g, 100i32, 100i32, true)
+    assert !x11_press_replays_to_client(g, 305i32, 205i32, true)
+    // Modifier chords are never replayed.
+    assert !x11_press_replays_to_client(g, 150i32, 150i32, false)
+    // Border width 0: the whole window is content.
+    let bare = WmGeometry { x: 100i32, y: 100i32, w: 200i32, h: 100i32, border: 0i32 }
+    assert x11_press_replays_to_client(bare, 100i32, 100i32, true)
+    assert x11_press_replays_to_client(bare, 299i32, 199i32, true)
+    assert !x11_press_replays_to_client(bare, 300i32, 150i32, true)
+}
+
+/// Spawn xev with its event log redirected to `path` (line-buffered so the
+/// test can observe delivered ButtonPress events without waiting for exit).
+fn x11_fixture_spawn_xev_log(x: i32, y: i32, w: i32, h: i32, path: str) -> u64 needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "exec stdbuf -oL xev -geometry ${w}x${h}+${x}+${y} > '${path}' 2>&1")
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let pid: u64 = 0u64
+    let _ = try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(p) => { pid = p.to_u64() },
+            .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                std.sys.IoChild.abort(move leaked)
+            },
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    pid
+}
+
+fn x11_fixture_read_log(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+fn x11_fixture_count_buttonpress(text: str) -> u64 {
+    if text.is_empty() { return 0u64 }
+    text.split("ButtonPress").len() - 1u64
+}
+
+test "x11 border ring click starts resize and content click reaches the client" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = x11_fixture_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            rt.state.config.window.ffm = .Off
+            Backend.grab_bindings([], compiled_mouse_binds())
+            Backend.flush()
+            let tmp = try { std.test.TempDir.with_prefix("x11border")? } catch {
+                std.sys.IoError { .. } => { Runtime.close(move rt); return },
+            }
+            defer std.test.TempDir.close_quiet(move tmp)
+            let log_path = try { std.test.TempDir.join(tmp, "xev.log")? } catch {
+                std.sys.IoError { .. } => { Runtime.close(move rt); return },
+            }
+            let before: [u32; 64] = [0u32; 64]
+            let bn = XcbHost.query_tree_of(0u64, mut before)
+            let pid = x11_fixture_spawn_xev_log(140i32, 140i32, 320i32, 220i32, log_path.clone())
+            if pid == 0u64 { Runtime.close(move rt); return }
+            defer { kill_test_child(pid) }
+            let win: u32 = 0u32
+            let rounds: u64 = 0
+            while rounds < 400u64 && win == 0u32 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                win = x11_fixture_new_window_since(before, bn)
+                rounds += 1u64
+            }
+            assert win != 0u32
+            let _ = x11_fixture_wait_managed(mut rt, scr.root, 1u64)
+            assert Model.client_count(rt.state.model) == 1u64
+            apply_effects(set_placement(mut rt.state.model, win, true))
+            apply_effects(layout_all(mut rt.state))
+            Backend.flush()
+            x11_fixture_pump(mut rt, scr.root, 2u64)
+            let (_, ffx) = focus_commit(mut rt.state.model, 1u64, Option<u32>.Some(win))
+            apply_effects(ffx)
+            Backend.flush()
+            x11_fixture_pump(mut rt, scr.root, 2u64)
+            assert rt.state.selected_window() == Option<u32>.Some(win)
+            let g0 = x11_fixture_geometry(win)
+            assert g0.border > 0i32
+            assert g0.w > 100i32 && g0.h > 100i32
+            // Right visible border ring column and vertical middle.
+            let px = g0.x + g0.border + g0.w
+            let py = g0.y + g0.border + g0.h / 2i32
+            x11_fixture_run_xdotool([
+                "mousemove", "${px}", "${py}", "mousedown", "1",
+                "sleep", "0.2", "mousemove", "${px + 40i32}", "${py}",
+                "sleep", "0.4", "mouseup", "1",
+            ])
+            let saw_drag = false
+            let done = false
+            let rounds_drag: u64 = 0
+            while rounds_drag < 300u64 && !done {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                x11_fixture_pump(mut rt, scr.root, 1u64)
+                match rt.float_drag {
+                    .Some(_) => { saw_drag = true },
+                    .None => if saw_drag { done = true },
+                }
+                rounds_drag += 1u64
+            }
+            assert saw_drag
+            x11_fixture_pump(mut rt, scr.root, 4u64)
+            let g1 = x11_fixture_geometry(win)
+            assert g1.w > g0.w + 20i32
+            assert g1.x == g0.x && g1.h == g0.h
+            assert rt.float_drag.is_none()
+            // The border press was consumed: the client saw no click yet.
+            let log_before = x11_fixture_read_log(log_path.clone())
+            let presses_before = x11_fixture_count_buttonpress(log_before)
+            assert presses_before == 0u64
+            // A content click must still be replayed to the client.
+            let cx = g1.x + g1.border + g1.w / 2i32
+            let cy = g1.y + g1.border + g1.h / 2i32
+            x11_fixture_run_xdotool(["mousemove", "${cx}", "${cy}", "click", "1"])
+            let got_click = false
+            let rounds_click: u64 = 0
+            while rounds_click < 200u64 && !got_click {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                x11_fixture_pump(mut rt, scr.root, 1u64)
+                if x11_fixture_count_buttonpress(x11_fixture_read_log(log_path.clone())) > presses_before {
+                    got_click = true
+                }
+                rounds_click += 1u64
+            }
+            assert got_click
+            // The content click did not start a drag or change geometry.
+            let g2 = x11_fixture_geometry(win)
+            assert g2.x == g1.x && g2.y == g1.y && g2.w == g1.w && g2.h == g1.h
+            assert rt.float_drag.is_none()
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}

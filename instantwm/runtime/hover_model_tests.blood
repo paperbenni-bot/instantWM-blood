@@ -10,10 +10,12 @@ namespace instantwm
 // projects the answer back, so the BFS checks the port rather than a
 // re-implementation.
 //
-// Zones are relative to window 10 at (100, 100, 200, 100) on an 800x600
-// monitor: strict interior, the eight border-band directions, just outside the
-// band, and far away. The eight border zones cover the four sides and four
-// corners the cursor must distinguish.
+// Zones are relative to window 10 at (100, 100, 200, 100) with a 3 px border
+// on an 800x600 monitor: strict interior, the eight outward border-band
+// directions, just outside the band, far away, and the eight visible border
+// ring directions (inside the outer rect, outside the content rect). The ring
+// zones prove that every drawn border pixel arms a resize/tree offer directly
+// while content pixels never do.
 
 // ---------------------------------------------------------------------------
 // Abstract state
@@ -21,8 +23,9 @@ namespace instantwm
 
 @derive(std.Eq, std.Hash, std.Show, std.Copy)
 pub struct HoverModelState {
-    /// 0 inside, 1..8 border bands (N, NE, E, SE, S, SW, W, NW),
-    /// 9 outside the band, 10 far.
+    /// 0 inside, 1..8 outward border bands (N, NE, E, SE, S, SW, W, NW),
+    /// 9 outside the band, 10 far, 11..18 visible border ring pixels
+    /// (N, NE, E, SE, S, SW, W, NW).
     pub zone: u8,
     pub offer: HoverOffer,
     /// Remembered interior window, 0 = none (a plain u32 keeps it hashable).
@@ -55,7 +58,7 @@ pub struct HoverModel {}
 
 pub const HOVER_FIXTURE_WIN: u32 = 10u32
 pub const HOVER_FIXTURE_OTHER: u32 = 11u32
-pub const HOVER_FIXTURE_ZONES: u8 = 11u8
+pub const HOVER_FIXTURE_ZONES: u8 = 19u8
 
 // ---------------------------------------------------------------------------
 // State <-> real fixture
@@ -68,23 +71,40 @@ fn hover_fixture_point(zone: u8) -> Point {
         2u8 => Point { x: 310, y: 95 },   // NE corner band
         3u8 => Point { x: 310, y: 150 },  // E border band
         4u8 => Point { x: 310, y: 205 },  // SE corner band
-        5u8 => Point { x: 200, y: 205 },  // S border band
+        5u8 => Point { x: 200, y: 205 },  // S border band (bottom ring)
         6u8 => Point { x: 90, y: 205 },   // SW corner band
         7u8 => Point { x: 90, y: 150 },   // W border band
         8u8 => Point { x: 90, y: 95 },    // NW corner band
         9u8 => Point { x: 340, y: 150 },  // past the band
-        _ => Point { x: 700, y: 500 },    // far away
+        10u8 => Point { x: 700, y: 500 }, // far away
+        // Visible border ring (outer 100..306 x 100..206, content 103..303 x
+        // 103..203): one pixel inside each side/corner.
+        11u8 => Point { x: 200, y: 101 }, // ring N (top-middle move zone)
+        12u8 => Point { x: 304, y: 101 }, // ring NE
+        13u8 => Point { x: 304, y: 150 }, // ring E
+        14u8 => Point { x: 304, y: 204 }, // ring SE
+        15u8 => Point { x: 200, y: 204 }, // ring S
+        16u8 => Point { x: 101, y: 204 }, // ring SW
+        17u8 => Point { x: 101, y: 150 }, // ring W
+        _ => Point { x: 101, y: 101 },    // ring NW
     }
 }
 
-/// The backend hit test for a zone: only the strict interior names a client.
+/// The backend hit test for a zone: the strict interior and visible border
+/// ring name a client; outward bands over the desktop do not.
 fn hover_fixture_hovered(zone: u8) -> Option<u32> {
-    if zone == 0u8 { Option<u32>.Some(HOVER_FIXTURE_WIN) } else { Option<u32>.None }
+    let in_ring = zone >= 11u8 && zone <= 18u8
+    if zone == 0u8 || zone == 5u8 || in_ring {
+        Option<u32>.Some(HOVER_FIXTURE_WIN)
+    } else {
+        Option<u32>.None
+    }
 }
 
 /// Resize edges a border-band zone requests (hover_fixture_point's geometry).
 fn hover_fixture_edges(zone: u8) -> ResizeEdges {
-    match zone {
+    let dir = if zone >= 11u8 && zone <= 18u8 { zone - 10u8 } else { zone }
+    match dir {
         1u8 => ResizeEdges { left: false, right: false, top: true, bottom: false },
         2u8 => ResizeEdges { left: false, right: true, top: true, bottom: false },
         3u8 => ResizeEdges { left: false, right: true, top: false, bottom: false },
@@ -99,7 +119,8 @@ fn hover_fixture_edges(zone: u8) -> ResizeEdges {
 
 /// Cursor shape each zone projects while it owns an active offer.
 fn hover_fixture_cursor(zone: u8) -> u32 {
-    match zone {
+    let dir = if zone >= 11u8 && zone <= 18u8 { zone - 10u8 } else { zone }
+    match dir {
         1u8 => CURSOR_RESIZE_N,
         2u8 => CURSOR_RESIZE_NE,
         3u8 => CURSOR_RESIZE_E,
@@ -268,9 +289,16 @@ impl verify.Model<HoverModelState, HoverModelAct> for HoverModel {
     fn check(_m: Self, s: HoverModelState, mut broken: Vec<verify.FailureId>) {
         let offer_active = HoverOffer.is_active(s.offer)
         // An offer only exists while the pointer is in one of the eight
-        // border-band directions, with the edges and cursor that zone implies.
-        if offer_active && (s.zone < 1u8 || s.zone > 8u8) {
+        // border-band directions or one of the eight visible-ring directions,
+        // with the edges and cursor that zone implies.
+        let in_offer_zone = (s.zone >= 1u8 && s.zone <= 8u8)
+            || (s.zone >= 11u8 && s.zone <= 18u8)
+        if offer_active && !in_offer_zone {
             broken.push(verify.FailureId.invariant("offer", verify.FailureKind.Custom("within-band")))
+        }
+        // Strict content pixels never become a WM resize/move offer.
+        if s.zone == 0u8 && offer_active {
+            broken.push(verify.FailureId.invariant("offer", verify.FailureKind.Custom("content-no-offer")))
         }
         if offer_active {
             match s.offer {
@@ -355,6 +383,7 @@ test "hover offer model: exhaustive safety over every reachable state" {
     let saw_left_full = false
     let saw_capture = false
     let saw_root_reoffer = false
+    let saw_ring_offer = false
     let saw_cursor: [bool; 9] = [false; 9]
     let i: u64 = 0
     while i < space.states_len() {
@@ -363,6 +392,7 @@ test "hover offer model: exhaustive safety over every reachable state" {
         if s.left_full { saw_left_full = true }
         if s.captured { saw_capture = true }
         if s.left_full && s.zone >= 1u8 && s.zone <= 8u8 && HoverOffer.is_active(s.offer) { saw_root_reoffer = true }
+        if s.zone >= 11u8 && s.zone <= 18u8 && HoverOffer.is_active(s.offer) { saw_ring_offer = true }
         // Index 0 is the default arrow (no offer), 1..8 the resize shapes.
         if HoverOffer.is_active(s.offer) {
             let shape = HoverOffer.cursor(s.offer)
@@ -383,5 +413,6 @@ test "hover offer model: exhaustive safety over every reachable state" {
     assert saw_left_full
     assert saw_capture
     assert saw_root_reoffer
+    assert saw_ring_offer
     for k in 0u64..9u64 { assert saw_cursor[k] }
 }
