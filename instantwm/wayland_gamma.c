@@ -4,8 +4,10 @@
  * Holds the validated per-output gamma table (three 256-entry 16-bit ramps)
  * and applies it in the GLES2 scene path (see wayland_render.c) because the
  * nested host has no KMS gamma property. One control owns the output at a
- * time; destroying it (or its client) restores the identity table. Invalid
- * table sizes are rejected with the protocol's invalid_gamma error.
+ * time; destroying it (or its client) restores the identity table. Controls
+ * request a live wl_output resource of this host; invalid or later-bound
+ * output requests follow the same exclusive/failed path. Invalid table sizes
+ * are rejected with the protocol's invalid_gamma error.
  */
 
 #define _GNU_SOURCE
@@ -111,6 +113,18 @@ static const struct zwlr_gamma_control_v1_interface gamma_control_impl = {
     .destroy = gamma_control_destroy_req,
 };
 
+static int gamma_output_valid(WmwlHost *h, struct wl_client *client,
+                              struct wl_resource *output) {
+    if (h == NULL || client == NULL || output == NULL
+        || wl_resource_get_client(output) != client)
+        return 0;
+    WmwlOutputRes *o;
+    wl_list_for_each(o, &h->output_resources, link) {
+        if (o->resource == output) return 1;
+    }
+    return 0;
+}
+
 static void gamma_manager_get(struct wl_client *client, struct wl_resource *res,
                               uint32_t id, struct wl_resource *output) {
     struct wl_resource *r = wl_resource_create(client, &zwlr_gamma_control_v1_interface,
@@ -120,7 +134,11 @@ static void gamma_manager_get(struct wl_client *client, struct wl_resource *res,
     if (gc == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
     gc->resource = r;
     wl_resource_set_implementation(r, &gamma_control_impl, gc, gamma_control_resource_destroy);
-    (void)output;
+    if (!gamma_output_valid(g_gamma.host, client, output)) {
+        gc->valid = 0;
+        zwlr_gamma_control_v1_send_failed(r);
+        return;
+    }
     if (g_gamma.control_res != NULL) {
         gc->valid = 0;
         zwlr_gamma_control_v1_send_failed(r);

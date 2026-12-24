@@ -1021,3 +1021,60 @@ int capture_scene_rgba(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht,
     return 1;
 }
 
+/* Write a top-down RGBA image into a client dmabuf wl_buffer. The buffer's
+ * EGLImage is imported through dmabuf_texture(), attached to an offscreen FBO
+ * and filled with a single textured quad. EGL/DRM buffer row 0 is the top
+ * row, while the renderer's shader normally maps output y=0 to GL's top
+ * (texture v=1); drawing the quad with a negative height inverts that once so
+ * the captured frame lands upright in the client's memory. */
+int capture_rgba_to_dmabuf(WmwlHost *h, WmwlBuffer *b, int32_t w, int32_t ht,
+                           const uint8_t *rgba) {
+    if (h == NULL || b == NULL || rgba == NULL || w <= 0 || ht <= 0) return 0;
+    if (b->kind != WM_BUF_DMABUF || b->w != w || b->h != ht) return 0;
+    if (!h->gl_ready && !gl_init_headless(h)) return 0;
+    GLuint dst = dmabuf_texture(b);
+    if (dst == 0) return 0;
+    GLuint tex = 0, fbo = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, ht, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &tex);
+        return 0;
+    }
+    GLint save_vp[4];
+    glGetIntegerv(GL_VIEWPORT, save_vp);
+    GLboolean blend_was = glIsEnabled(GL_BLEND);
+    int32_t save_w = h->width, save_h = h->height;
+    int save_gamma = h->gamma_draw_enabled;
+    h->width = w;
+    h->height = ht;
+    h->gamma_draw_enabled = 0;
+    glViewport(0, 0, w, ht);
+    glDisable(GL_BLEND);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    draw_quad_uv(h, 0.0f, (float)ht, (float)w, -(float)ht, tex, WM_DRAW_RGBA,
+                 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0, 0, 0);
+    glFinish();
+    if (blend_was) glEnable(GL_BLEND);
+    h->gamma_draw_enabled = save_gamma;
+    h->width = save_w;
+    h->height = save_h;
+    glViewport(save_vp[0], save_vp[1], save_vp[2], save_vp[3]);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+    return 1;
+}
+

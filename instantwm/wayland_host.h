@@ -1153,6 +1153,18 @@ struct WmwlHost {
     char cursor_theme_name[64];
     int32_t cursor_theme_size;
     int cursor_buffer_owned;    /* buffer came from the theme: never destroy */
+    /* Current cursor image exported for image-copy capture (theme pixels when
+     * the xcursor file is readable, built-in fallback otherwise). RGBA8 rows
+     * top-down; colors are multiplied by alpha like wl_cursor shm buffers. */
+    uint8_t *cursor_img_rgba;
+    int32_t cursor_img_w, cursor_img_h;
+    int32_t cursor_img_hot_x, cursor_img_hot_y;
+    int cursor_img_valid;
+    int cursor_img_from_theme;
+    uint32_t cursor_img_kind;
+    uint32_t cursor_img_shape;
+    int32_t cursor_img_size;
+    char cursor_img_theme[64];
     /* Test counter: a leave that would have marshalled a NULL surface was
      * suppressed (see wmwl_test_leave_once). */
     int32_t leave_null_attempts;
@@ -1446,6 +1458,9 @@ void gamma_teardown(WmwlHost *h);
 void image_capture_register(WmwlHost *h);
 void image_capture_teardown(WmwlHost *h);
 void image_capture_toplevel_gone(WmwlHost *h, uint32_t surface_id);
+void image_capture_cursor_changed(WmwlHost *h);
+void image_capture_pointer_motion(WmwlHost *h);
+void image_capture_output_changed(WmwlHost *h);
 /* wp_drm_lease_v1 (wayland_drm_lease.c + wayland_drm.c hardware bridge) */
 void drm_lease_register(WmwlHost *h);
 void drm_lease_teardown(WmwlHost *h);
@@ -1461,9 +1476,30 @@ void security_context_register(WmwlHost *h);
 void security_context_teardown(WmwlHost *h);
 uint32_t wmwl_security_context_accepted(uint64_t handle);
 uint32_t wmwl_security_context_clients(uint64_t handle);
+/* Sandbox metadata (wp_security_context_v1) for the WM/policy layer. Both
+ * return a bitmask: 1 = sandbox_engine, 2 = app_id, 4 = instance_id; 0 when
+ * the window/client is unsandboxed or unknown. Output buffers receive a
+ * NUL-terminated string (empty when the field is absent). The window variant
+ * resolves the wl_client owning that mapped Wayland surface; the indexed
+ * variant walks currently connected sandboxed clients. */
+uint32_t wmwl_security_context_window_meta(uint64_t handle, uint32_t win,
+                                           uint8_t *sandbox_engine, size_t engine_cap,
+                                           uint8_t *app_id, size_t app_id_cap,
+                                           uint8_t *instance_id, size_t instance_cap);
+uint32_t wmwl_security_context_client_meta(uint64_t handle, uint32_t index,
+                                           uint8_t *sandbox_engine, size_t engine_cap,
+                                           uint8_t *app_id, size_t app_id_cap,
+                                           uint8_t *instance_id, size_t instance_cap);
 /* ext-foreign-toplevel handle -> surface id (0 when not a live handle). */
 uint32_t toplevel_ext_surface_for_handle(struct wl_resource *handle_res);
 int32_t host_cursor_bitmap_rgba(WmwlHost *h, uint8_t *out, size_t cap);
+/* Current compositor cursor image as RGBA8 (top-down rows, premultiplied
+ * alpha, matching the wl_cursor surface pixels). Uses the configured xcursor
+ * theme when readable and the built-in glyph otherwise. Passing out == NULL
+ * only queries the dimensions/hotspot; returns 1 when an image is available. */
+int32_t host_cursor_rgba(WmwlHost *h, uint8_t *out, size_t cap,
+                         int32_t *width, int32_t *height,
+                         int32_t *hot_x, int32_t *hot_y);
 const uint16_t *gamma_table_current(WmwlHost *h);
 uint32_t gamma_generation(WmwlHost *h);
 int32_t wmwl_gamma_active(uint64_t handle);
@@ -1540,10 +1576,15 @@ int32_t wmwl_test_text_input(uint64_t handle);
 int32_t wmwl_test_text_input_isolation(uint64_t handle);
 int32_t wmwl_test_more_protocol_globals(uint64_t handle);
 int32_t wmwl_test_im_popup(uint64_t handle);
+int32_t wmwl_test_im_popup_edges(uint64_t handle);
 int32_t wmwl_test_image_capture(uint64_t handle);
+int32_t wmwl_test_image_capture_cursor(uint64_t handle);
+int32_t wmwl_test_image_capture_dmabuf(uint64_t handle);
 int32_t wmwl_test_gamma(uint64_t handle);
 int32_t wmwl_test_drm_lease(uint64_t handle);
+int32_t wmwl_test_drm_lease_errors(uint64_t handle);
 int32_t wmwl_test_security_context(uint64_t handle);
+int32_t wmwl_test_security_context_meta(uint64_t handle);
 int32_t wmwl_test_input_protocol_globals(uint64_t handle);
 void xkb_teardown(WmwlHost *h);
 int32_t wmwl_pointer_location(uint64_t handle, WmwlPoint *out);
@@ -1724,6 +1765,10 @@ int32_t wmwl_test_shm_buffer_bounds(int32_t offset, int32_t stride, int32_t heig
 int32_t wmwl_test_buffer_mode(int32_t kind, uint32_t format, uint32_t solid_argb);
 int capture_scene_rgba(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out);
 int capture_surface_rgba(WmwlHost *h, WmwlSurface *s, int32_t w, int32_t ht, uint8_t *out);
+/* Write a top-down RGBA image (same layout as capture_scene_rgba) into an
+ * imported client dmabuf wl_buffer through its EGLImage texture/FBO. */
+int capture_rgba_to_dmabuf(WmwlHost *h, WmwlBuffer *b, int32_t w, int32_t ht,
+                           const uint8_t *rgba);
 
 /* --- wayland_bar.c: compositor-drawn bar overlay: fonts/fallback faces, text and fill, draw entry points --- */
 void fallbacks_clear(WmwlHost *h);

@@ -9,8 +9,10 @@
  * filter that hides the security-context manager (nested contexts are
  * forbidden) and other privileged/control globals. The listener keeps
  * running after the creating client disconnects until close_fd hangs up.
- * Sandbox metadata is kept host-side for future policy; it is not yet
- * forwarded to the WM (e.g. as an xdg app_id / rule source).
+ * Sandbox metadata is kept host-side for WM policy and exposed through
+ * wmwl_security_context_window_meta / wmwl_security_context_client_meta
+ * (bitmask of present fields + NUL-terminated strings); the WM rule/manage
+ * call sites still need to consume it.
  */
 
 #define _GNU_SOURCE
@@ -89,6 +91,7 @@ static const char *const sec_restricted_globals[] = {
     "ext_output_image_capture_source_manager_v1",
     "ext_foreign_toplevel_image_capture_source_manager_v1",
     "zwlr_output_manager_v1",
+    "zxdg_output_manager_v1",
     "zwlr_output_power_manager_v1",
     "zwp_input_method_manager_v2",
     "zwp_virtual_keyboard_manager_v1",
@@ -101,6 +104,15 @@ static const char *const sec_restricted_globals[] = {
     "ext_workspace_manager_v1",
     "zwlr_foreign_toplevel_manager_v1",
     "ext_foreign_toplevel_list_v1",
+    /* Shell/overlay and cross-client surface access: match sway/labwc's
+     * privileged list so a sandboxed client cannot impersonate panels or
+     * inject/steal surfaces. Normal clipboard/primary/data-device stays. */
+    "zwlr_layer_shell_v1",
+    "ext_idle_notifier_v1",
+    "zxdg_exporter_v1",
+    "zxdg_importer_v1",
+    "zxdg_exporter_v2",
+    "zxdg_importer_v2",
     NULL,
 };
 
@@ -420,4 +432,74 @@ uint32_t wmwl_security_context_clients(uint64_t handle) {
     SecClient *sc;
     wl_list_for_each(sc, &g_sec.clients, link) n++;
     return n;
+}
+
+static void sec_copy_field(uint8_t *out, size_t cap, const char *value, int has) {
+    if (out == NULL || cap == 0) return;
+    const char *src = (has && value != NULL) ? value : "";
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1u;
+    memcpy(out, src, n);
+    out[n] = 0;
+}
+
+static uint32_t sec_copy_meta(const SecClient *sc,
+                              uint8_t *sandbox_engine, size_t engine_cap,
+                              uint8_t *app_id, size_t app_id_cap,
+                              uint8_t *instance_id, size_t instance_cap) {
+    if (sc == NULL) {
+        sec_copy_field(sandbox_engine, engine_cap, "", 0);
+        sec_copy_field(app_id, app_id_cap, "", 0);
+        sec_copy_field(instance_id, instance_cap, "", 0);
+        return 0u;
+    }
+    sec_copy_field(sandbox_engine, engine_cap, sc->sandbox_engine, sc->has_sandbox);
+    sec_copy_field(app_id, app_id_cap, sc->app_id, sc->has_app);
+    sec_copy_field(instance_id, instance_cap, sc->instance_id, sc->has_instance);
+    uint32_t bits = 0u;
+    if (sc->has_sandbox) bits |= 1u;
+    if (sc->has_app) bits |= 2u;
+    if (sc->has_instance) bits |= 4u;
+    return bits;
+}
+
+uint32_t wmwl_security_context_window_meta(uint64_t handle, uint32_t win,
+                                           uint8_t *sandbox_engine, size_t engine_cap,
+                                           uint8_t *app_id, size_t app_id_cap,
+                                           uint8_t *instance_id, size_t instance_cap) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || !g_sec.ready || g_sec.host != h) {
+        sec_copy_field(sandbox_engine, engine_cap, "", 0);
+        sec_copy_field(app_id, app_id_cap, "", 0);
+        sec_copy_field(instance_id, instance_cap, "", 0);
+        return 0u;
+    }
+    WmwlSurface *s = surface_by_id(h, win);
+    struct wl_client *client = s != NULL ? surface_client(s) : NULL;
+    SecClient *sc = client != NULL ? sec_client_find(client) : NULL;
+    return sec_copy_meta(sc, sandbox_engine, engine_cap, app_id, app_id_cap,
+                         instance_id, instance_cap);
+}
+
+uint32_t wmwl_security_context_client_meta(uint64_t handle, uint32_t index,
+                                           uint8_t *sandbox_engine, size_t engine_cap,
+                                           uint8_t *app_id, size_t app_id_cap,
+                                           uint8_t *instance_id, size_t instance_cap) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || !g_sec.ready || g_sec.host != h) {
+        sec_copy_field(sandbox_engine, engine_cap, "", 0);
+        sec_copy_field(app_id, app_id_cap, "", 0);
+        sec_copy_field(instance_id, instance_cap, "", 0);
+        return 0u;
+    }
+    uint32_t i = 0;
+    SecClient *sc;
+    wl_list_for_each(sc, &g_sec.clients, link) {
+        if (i == index)
+            return sec_copy_meta(sc, sandbox_engine, engine_cap, app_id, app_id_cap,
+                                 instance_id, instance_cap);
+        i++;
+    }
+    return sec_copy_meta(NULL, sandbox_engine, engine_cap, app_id, app_id_cap,
+                         instance_id, instance_cap);
 }

@@ -243,6 +243,7 @@ void output_send_mode(WmwlHost *h) {
                             h->width, h->height, (int32_t)h->output_refresh);
         if (wl_resource_get_version(o->resource) >= 2) wl_output_send_done(o->resource);
     }
+    image_capture_output_changed(h);
 }
 
 void output_send_state(WmwlHost *h) {
@@ -344,6 +345,9 @@ static void host_disconnect(WmwlHost *h) {
     if (h->host_cursor_buffer != NULL && h->cursor_buffer_owned) wl_buffer_destroy(h->host_cursor_buffer);
     h->host_cursor_buffer = NULL;
     h->cursor_buffer_owned = 0;
+    free(h->cursor_img_rgba);
+    h->cursor_img_rgba = NULL;
+    h->cursor_img_valid = 0;
     if (h->cursor_theme != NULL) { wl_cursor_theme_destroy(h->cursor_theme); h->cursor_theme = NULL; }
     if (h->host_toplevel != NULL) { xdg_toplevel_destroy(h->host_toplevel); h->host_toplevel = NULL; }
     if (h->host_xdg_surface != NULL) { xdg_surface_destroy(h->host_xdg_surface); h->host_xdg_surface = NULL; }

@@ -231,8 +231,7 @@ int32_t wmwl_test_cursor_pixels(uint32_t shape, uint32_t *out, size_t out_len) {
 }
 
 /* Built-in fallback cursor bitmap as RGBA8 (16x16), used by the image-copy
- * capture pointer-cursor session. Theme images are not readable through
- * libwayland-cursor, so this reports the compositor's fallback glyph. */
+ * capture pointer-cursor session when no theme image is readable. */
 int32_t host_cursor_bitmap_rgba(WmwlHost *h, uint8_t *out, size_t cap) {
     if (h == NULL || out == NULL || cap < 16u * 16u * 4u) return 0;
     uint32_t px[256];
@@ -243,6 +242,327 @@ int32_t host_cursor_bitmap_rgba(WmwlHost *h, uint8_t *out, size_t cap) {
         out[i * 4 + 1] = (uint8_t)((argb >> 8) & 0xFFu);
         out[i * 4 + 2] = (uint8_t)(argb & 0xFFu);
         out[i * 4 + 3] = (uint8_t)((argb >> 24) & 0xFFu);
+    }
+    return 1;
+}
+
+/* --- xcursor theme image reader ------------------------------------------ *
+ * libwayland-cursor keeps the shm mapping private, so the capture path reads
+ * the same xcursor file directly (Xcur header/TOC/image chunks) and caches
+ * the decoded RGBA pixels alongside the host cursor. The selection rule
+ * matches libXcursor: pick the smallest nominal size >= requested, or the
+ * largest when none is big enough. */
+
+#define XCUR_MAGIC 0x72756358u
+#define XCUR_IMAGE_TYPE 0xfffd0002u
+#define XCUR_MAX_FILE (4u * 1024u * 1024u)
+#define XCUR_MAX_DIM 256
+#define XCUR_THEME_MAX 8
+#define XCUR_ROOT_MAX 16
+
+static uint32_t xcur_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+/* Parse one Xcursor file. When match_w/h/hot are non-zero, prefer the chunk
+ * whose image matches the wl_cursor_image libwayland-cursor picked. */
+static int xcursor_parse_file(const char *path, int32_t want_size,
+                              int32_t match_w, int32_t match_h,
+                              int32_t match_hx, int32_t match_hy,
+                              uint8_t **out_rgba, int32_t *out_w, int32_t *out_h,
+                              int32_t *out_hx, int32_t *out_hy, int32_t *out_subtype) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 16 || (uint64_t)st.st_size > XCUR_MAX_FILE) {
+        close(fd);
+        return 0;
+    }
+    size_t size = (size_t)st.st_size;
+    uint8_t *data = malloc(size);
+    if (data == NULL) { close(fd); return 0; }
+    size_t got = 0;
+    while (got < size) {
+        ssize_t n = read(fd, data + got, size - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got != size) { free(data); return 0; }
+    if (xcur_u32(data) != XCUR_MAGIC) { free(data); return 0; }
+    uint32_t header_len = xcur_u32(data + 4);
+    uint32_t ntoc = xcur_u32(data + 12);
+    if (header_len < 16u || header_len > size || ntoc > 4096u
+        || (uint64_t)header_len + (uint64_t)ntoc * 12u > size) {
+        free(data);
+        return 0;
+    }
+    uint32_t target_subtype = 0;
+    uint32_t best_ge = 0, largest = 0;
+    for (uint32_t i = 0; i < ntoc; i++) {
+        const uint8_t *e = data + header_len + (size_t)i * 12u;
+        if (xcur_u32(e) != XCUR_IMAGE_TYPE) continue;
+        uint32_t sub = xcur_u32(e + 4);
+        if (sub == 0u) continue;
+        if (sub >= (uint32_t)want_size) {
+            if (best_ge == 0u || sub < best_ge) best_ge = sub;
+        }
+        if (sub > largest) largest = sub;
+    }
+    target_subtype = best_ge != 0u ? best_ge : largest;
+    int chosen = -1;
+    uint32_t chosen_w = 0, chosen_h = 0, chosen_hx = 0, chosen_hy = 0;
+    size_t chosen_data = 0;
+    int exact = 0;
+    for (uint32_t i = 0; i < ntoc; i++) {
+        const uint8_t *e = data + header_len + (size_t)i * 12u;
+        if (xcur_u32(e) != XCUR_IMAGE_TYPE) continue;
+        uint32_t sub = xcur_u32(e + 4);
+        uint32_t pos = xcur_u32(e + 8);
+        if (pos > size || (size_t)size - pos < 36u) continue;
+        uint32_t chunk_hdr = xcur_u32(data + pos);
+        uint32_t ctype = xcur_u32(data + pos + 4);
+        uint32_t csub = xcur_u32(data + pos + 8);
+        if (ctype != XCUR_IMAGE_TYPE || chunk_hdr < 36u || pos + chunk_hdr > size) continue;
+        uint32_t w = xcur_u32(data + pos + 16);
+        uint32_t h = xcur_u32(data + pos + 20);
+        uint32_t hx = xcur_u32(data + pos + 24);
+        uint32_t hy = xcur_u32(data + pos + 28);
+        if (w == 0u || h == 0u || w > XCUR_MAX_DIM || h > XCUR_MAX_DIM) continue;
+        if (hx >= w) hx = w - 1u;
+        if (hy >= h) hy = h - 1u;
+        size_t data_off = (size_t)pos + chunk_hdr;
+        uint64_t need = (uint64_t)w * (uint64_t)h * 4u;
+        if (data_off > size || need > (uint64_t)(size - data_off)) continue;
+        int is_exact = match_w > 0 && (int32_t)w == match_w && (int32_t)h == match_h
+                    && (int32_t)hx == match_hx && (int32_t)hy == match_hy;
+        int sub_ok = (target_subtype == 0u) || sub == target_subtype || csub == target_subtype;
+        if (match_w > 0 && is_exact) {
+            chosen = (int)i; chosen_w = w; chosen_h = h; chosen_hx = hx; chosen_hy = hy;
+            chosen_data = data_off; exact = 1; break;
+        }
+        if (!sub_ok) continue;
+        if (chosen < 0) {
+            chosen = (int)i; chosen_w = w; chosen_h = h; chosen_hx = hx; chosen_hy = hy;
+            chosen_data = data_off;
+        }
+    }
+    if (chosen < 0 || (match_w > 0 && !exact)) {
+        free(data);
+        return 0;
+    }
+    size_t len = (size_t)chosen_w * (size_t)chosen_h * 4u;
+    uint8_t *rgba = malloc(len);
+    if (rgba == NULL) { free(data); return 0; }
+    const uint8_t *src = data + chosen_data;
+    for (size_t i = 0; i < (size_t)chosen_w * (size_t)chosen_h; i++) {
+        /* Xcursor pixels are little-endian ARGB words: B,G,R,A in memory. */
+        rgba[i * 4 + 0] = src[i * 4 + 2];
+        rgba[i * 4 + 1] = src[i * 4 + 1];
+        rgba[i * 4 + 2] = src[i * 4 + 0];
+        rgba[i * 4 + 3] = src[i * 4 + 3];
+    }
+    free(data);
+    *out_rgba = rgba;
+    *out_w = (int32_t)chosen_w;
+    *out_h = (int32_t)chosen_h;
+    *out_hx = (int32_t)chosen_hx;
+    *out_hy = (int32_t)chosen_hy;
+    if (out_subtype != NULL) *out_subtype = (int32_t)target_subtype;
+    return 1;
+}
+
+static int xcursor_root_list(char roots[][256], int max) {
+    int n = 0;
+    const char *env = getenv("XCURSOR_PATH");
+    if (env != NULL && env[0] != 0) {
+        const char *p = env;
+        while (*p != 0 && n < max) {
+            const char *colon = strchr(p, ':');
+            size_t len = colon != NULL ? (size_t)(colon - p) : strlen(p);
+            if (len > 0 && len < 255u) {
+                memcpy(roots[n], p, len);
+                roots[n][len] = 0;
+                n++;
+            }
+            if (colon == NULL) break;
+            p = colon + 1;
+        }
+        if (n > 0) return n;
+    }
+    const char *home = getenv("HOME");
+    const char *xdg = getenv("XDG_DATA_HOME");
+    if (xdg != NULL && xdg[0] != 0 && n < max)
+        snprintf(roots[n++], 256, "%s/icons", xdg);
+    if (home != NULL && home[0] != 0) {
+        if (n < max) snprintf(roots[n++], 256, "%s/.icons", home);
+        if (n < max) snprintf(roots[n++], 256, "%s/.local/share/icons", home);
+    }
+    static const char *const defaults[] = {
+        "/usr/local/share/icons", "/usr/share/icons", "/usr/share/pixmaps",
+    };
+    for (size_t i = 0; i < sizeof defaults / sizeof defaults[0] && n < max; i++)
+        snprintf(roots[n++], 256, "%s", defaults[i]);
+    return n;
+}
+
+static void xcursor_add_theme(char themes[][64], int *count, int max, const char *name) {
+    if (name == NULL || name[0] == 0 || *count >= max) return;
+    for (int i = 0; i < *count; i++) {
+        if (strcmp(themes[i], name) == 0) return;
+    }
+    snprintf(themes[*count], 64, "%s", name);
+    (*count)++;
+}
+
+static void xcursor_add_inherits(char themes[][64], int *count, int max,
+                                 const char *root, const char *theme) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s/index.theme", root, theme);
+    FILE *f = fopen(path, "r");
+    if (f == NULL) return;
+    char line[512];
+    while (fgets(line, sizeof line, f) != NULL) {
+        if (strncmp(line, "Inherits=", 9) != 0) continue;
+        char *v = line + 9;
+        char *nl = strpbrk(v, "\r\n");
+        if (nl != NULL) *nl = 0;
+        char *save = NULL;
+        char *tok = strtok_r(v, ",", &save);
+        while (tok != NULL) {
+            while (*tok == ' ' || *tok == '\t') tok++;
+            xcursor_add_theme(themes, count, max, tok);
+            tok = strtok_r(NULL, ",", &save);
+        }
+        break;
+    }
+    fclose(f);
+}
+
+static void xcursor_build_themes(char themes[][64], int *count, int max, const char *wanted) {
+    *count = 0;
+    xcursor_add_theme(themes, count, max, wanted);
+    for (int pass = 0; pass < 2; pass++) {
+        char roots[XCUR_ROOT_MAX][256];
+        int nr = xcursor_root_list(roots, XCUR_ROOT_MAX);
+        int existing = *count;
+        for (int t = 0; t < existing && *count < max; t++) {
+            for (int r = 0; r < nr; r++) xcursor_add_inherits(themes, count, max, roots[r], themes[t]);
+        }
+        if (pass == 0) xcursor_add_theme(themes, count, max, "default");
+    }
+}
+
+static int xcursor_lookup(const char *wanted_theme, int32_t size, const char *alias,
+                          int32_t match_w, int32_t match_h, int32_t match_hx, int32_t match_hy,
+                          uint8_t **out_rgba, int32_t *out_w, int32_t *out_h,
+                          int32_t *out_hx, int32_t *out_hy) {
+    char roots[XCUR_ROOT_MAX][256];
+    int nr = xcursor_root_list(roots, XCUR_ROOT_MAX);
+    char themes[XCUR_THEME_MAX][64];
+    int nt = 0;
+    xcursor_build_themes(themes, &nt, XCUR_THEME_MAX, wanted_theme);
+    for (int t = 0; t < nt; t++) {
+        for (int r = 0; r < nr; r++) {
+            char path[768];
+            snprintf(path, sizeof path, "%s/%s/cursors/%s", roots[r], themes[t], alias);
+            if (xcursor_parse_file(path, size, match_w, match_h, match_hx, match_hy,
+                                   out_rgba, out_w, out_h, out_hx, out_hy, NULL))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static void cursor_cache_store(WmwlHost *h, int32_t w, int32_t ht, int32_t hx, int32_t hy,
+                               uint8_t *rgba, int from_theme) {
+    free(h->cursor_img_rgba);
+    h->cursor_img_rgba = rgba;
+    h->cursor_img_w = w;
+    h->cursor_img_h = ht;
+    h->cursor_img_hot_x = hx;
+    h->cursor_img_hot_y = hy;
+    h->cursor_img_valid = rgba != NULL;
+    h->cursor_img_from_theme = from_theme;
+}
+
+static void cursor_effective_style(WmwlHost *h, char *theme, size_t cap, int32_t *size) {
+    const char *name = h->cursor_theme_name[0] != 0 ? h->cursor_theme_name : getenv("XCURSOR_THEME");
+    if (name == NULL || name[0] == 0) name = "Adwaita";
+    snprintf(theme, cap, "%s", name);
+    int32_t sz = h->cursor_theme_size;
+    if (sz <= 0) {
+        const char *env = getenv("XCURSOR_SIZE");
+        sz = (env != NULL && atoi(env) > 0) ? atoi(env) : 24;
+    }
+    *size = sz;
+}
+
+static void host_cursor_cache_refresh(WmwlHost *h) {
+    if (h == NULL) return;
+    char theme[64];
+    int32_t size = 24;
+    cursor_effective_style(h, theme, sizeof theme, &size);
+    if (h->cursor_img_valid && h->cursor_img_kind == h->cursor_kind
+        && h->cursor_img_shape == h->cursor_shape && h->cursor_img_size == size
+        && strcmp(h->cursor_img_theme, theme) == 0)
+        return;
+    uint8_t *rgba = NULL;
+    int32_t w = 0, ht = 0, hx = 0, hy = 0;
+    int found = 0;
+    if (g_wmwl_cursor_name != NULL) {
+        char alias[64];
+        for (uint32_t i = 0; ; i++) {
+            int32_t n = g_wmwl_cursor_name(h->cursor_kind, i, (uint8_t *)alias, sizeof alias - 1u);
+            if (n <= 0) break;
+            alias[n < (int32_t)sizeof alias ? n : (int32_t)sizeof alias - 1] = 0;
+            if (xcursor_lookup(theme, size, alias, 0, 0, 0, 0, &rgba, &w, &ht, &hx, &hy)) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        int32_t sz = 16;
+        rgba = malloc((size_t)sz * (size_t)sz * 4u);
+        if (rgba != NULL) {
+            uint32_t px[256];
+            make_cursor_pixels(px, sz, h->cursor_shape);
+            for (int i = 0; i < sz * sz; i++) {
+                uint32_t argb = px[i];
+                rgba[i * 4 + 0] = (uint8_t)((argb >> 16) & 0xFFu);
+                rgba[i * 4 + 1] = (uint8_t)((argb >> 8) & 0xFFu);
+                rgba[i * 4 + 2] = (uint8_t)(argb & 0xFFu);
+                rgba[i * 4 + 3] = (uint8_t)((argb >> 24) & 0xFFu);
+            }
+            w = ht = sz;
+            hx = hy = 0;
+        }
+    }
+    cursor_cache_store(h, w, ht, hx, hy, rgba, found);
+    h->cursor_img_kind = h->cursor_kind;
+    h->cursor_img_shape = h->cursor_shape;
+    h->cursor_img_size = size;
+    snprintf(h->cursor_img_theme, sizeof h->cursor_img_theme, "%s", theme);
+}
+
+int32_t host_cursor_rgba(WmwlHost *h, uint8_t *out, size_t cap,
+                         int32_t *width, int32_t *height,
+                         int32_t *hot_x, int32_t *hot_y) {
+    if (h == NULL) return 0;
+    host_cursor_cache_refresh(h);
+    if (!h->cursor_img_valid || h->cursor_img_rgba == NULL
+        || h->cursor_img_w <= 0 || h->cursor_img_h <= 0)
+        return 0;
+    if (width != NULL) *width = h->cursor_img_w;
+    if (height != NULL) *height = h->cursor_img_h;
+    if (hot_x != NULL) *hot_x = h->cursor_img_hot_x;
+    if (hot_y != NULL) *hot_y = h->cursor_img_hot_y;
+    if (out != NULL) {
+        size_t need = (size_t)h->cursor_img_w * (size_t)h->cursor_img_h * 4u;
+        if (cap < need) return 0;
+        memcpy(out, h->cursor_img_rgba, need);
     }
     return 1;
 }
@@ -261,7 +581,12 @@ static void host_cursor_apply(WmwlHost *h, struct wl_buffer *buf, int32_t hot_x,
 }
 
 void host_ensure_cursor(WmwlHost *h) {
-    if (h->host_shm == NULL || h->host_compositor == NULL || h->host_pointer == NULL) return;
+    if (h == NULL) return;
+    if (h->host_shm == NULL || h->host_compositor == NULL || h->host_pointer == NULL) {
+        host_cursor_cache_refresh(h);
+        image_capture_cursor_changed(h);
+        return;
+    }
     if (h->host_cursor_surface == NULL) {
         h->host_cursor_surface = wl_compositor_create_surface(h->host_compositor);
     }
@@ -302,6 +627,8 @@ void host_ensure_cursor(WmwlHost *h) {
             h->cursor_buffer_owned = 0;
             host_cursor_apply(h, buf, (int32_t)img->hotspot_x, (int32_t)img->hotspot_y,
                               (int32_t)img->width, (int32_t)img->height);
+            host_cursor_cache_refresh(h);
+            image_capture_cursor_changed(h);
             return;
         }
     }
@@ -311,21 +638,29 @@ void host_ensure_cursor(WmwlHost *h) {
     int sz = 16;
     size_t stride = (size_t)sz * 4u, size = stride * (size_t)sz;
     int fd = memfd_create("instantwm-cursor", MFD_CLOEXEC);
-    if (fd < 0) return;
-    if (ftruncate(fd, (off_t)size) != 0) { close(fd); return; }
-    uint32_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (px == MAP_FAILED) { close(fd); return; }
-    make_cursor_pixels(px, sz, h->cursor_shape);
-    struct wl_shm_pool *pool = wl_shm_create_pool(h->host_shm, fd, (int32_t)size);
-    if (h->host_cursor_buffer != NULL && h->cursor_buffer_owned) {
-        wl_buffer_destroy(h->host_cursor_buffer);
+    if (fd >= 0) {
+        if (ftruncate(fd, (off_t)size) != 0) { close(fd); fd = -1; }
     }
-    h->host_cursor_buffer = wl_shm_pool_create_buffer(pool, 0, sz, sz, (int32_t)stride, WL_SHM_FORMAT_ARGB8888);
-    h->cursor_buffer_owned = 1;
-    wl_shm_pool_destroy(pool);
-    munmap(px, size);
-    close(fd);
-    host_cursor_apply(h, h->host_cursor_buffer, 0, 0, sz, sz);
+    uint32_t *px = fd >= 0 ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    if (px != MAP_FAILED) {
+        make_cursor_pixels(px, sz, h->cursor_shape);
+        struct wl_shm_pool *pool = wl_shm_create_pool(h->host_shm, fd, (int32_t)size);
+        if (pool != NULL) {
+            if (h->host_cursor_buffer != NULL && h->cursor_buffer_owned) {
+                wl_buffer_destroy(h->host_cursor_buffer);
+            }
+            h->host_cursor_buffer = wl_shm_pool_create_buffer(pool, 0, sz, sz, (int32_t)stride, WL_SHM_FORMAT_ARGB8888);
+            h->cursor_buffer_owned = 1;
+            wl_shm_pool_destroy(pool);
+            if (h->host_cursor_buffer != NULL)
+                host_cursor_apply(h, h->host_cursor_buffer, 0, 0, sz, sz);
+        }
+        munmap(px, size);
+    } else if (fd >= 0) {
+        close(fd);
+    }
+    host_cursor_cache_refresh(h);
+    image_capture_cursor_changed(h);
 }
 void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
     if (h->xkb_state == NULL) return;
@@ -402,6 +737,7 @@ void host_pointer_motion(WmwlHost *h, double x, double y) {
         h->pointer_x = x;
         h->pointer_y = y;
     }
+    image_capture_pointer_motion(h);
     idle_activity(h);
     NESTED_DEBUG("motion %.1f,%.1f%s\n", x, y, locked ? " (locked)" : "");
     if (!locked && h->session_lock == NULL) {
@@ -930,7 +1266,7 @@ int32_t wmwl_set_cursor(uint64_t handle, uint32_t shape) {
     if (h == NULL) return 0;
     h->cursor_shape = shape;
     h->cursor_kind = wm_cursor_kind(shape);
-    if (h->host_display != NULL) host_ensure_cursor(h);
+    host_ensure_cursor(h);
     return 1;
 }
 
