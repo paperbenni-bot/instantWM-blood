@@ -6,6 +6,7 @@
  */
 
 #define _GNU_SOURCE
+#define WM_WAYLAND_HOST_IMPL
 #include "wayland_host.h"
 #include "wayland_protocols_extra.h"
 #include "host_text_util.h"
@@ -55,6 +56,126 @@ void push_event(WmwlHost *h, WmwlEvent ev) {
     }
     h->events[h->ev_head] = ev;
     h->ev_head = next;
+}
+
+/* --- launch metadata + xdg-activation token minting ---------------------- */
+
+static uint64_t activation_valid_bits(WmwlHost *h) {
+    uint64_t bits = 0;
+    for (int i = 0; i < WM_ACTIVATION_TOKENS; i++) {
+        if (h->activation_tokens[i].valid) bits |= (uint64_t)1u << (unsigned)i;
+    }
+    return bits;
+}
+
+static uint64_t mono_ms(void) { return now_ns() / 1000000ull; }
+
+void wmwl_activation_tokens_prune(WmwlHost *h) {
+    if (h == NULL) return;
+    uint64_t now = mono_ms();
+    for (int i = 0; i < WM_ACTIVATION_TOKENS; i++) {
+        WmwlActivationToken *t = &h->activation_tokens[i];
+        if (!t->valid) continue;
+        if (t->expires_ms == 0ULL) {
+            t->expires_ms = (uint64_t)now + WM_ACTIVATION_TOKEN_TTL_MS;
+            continue;
+        }
+        if ((uint64_t)now >= t->expires_ms) {
+            t->valid = 0;
+            t->token[0] = 0;
+            h->activation_valid_mask &= ~((uint64_t)1u << (unsigned)i);
+        }
+    }
+}
+
+/* Every push_event outside wayland_core.c funnels through here. When an
+ * activation just consumed a minted token (valid 1 -> 0), the token's launch
+ * startup id is copied onto the target surface so adoption props can match
+ * the pending launch. */
+void wmwl_push_event_activation(WmwlHost *h, WmwlEvent ev) {
+    if (h == NULL) { push_event(h, ev); return; }
+    uint64_t cur = activation_valid_bits(h);
+    uint64_t consumed = h->activation_valid_mask & ~cur;
+    if (consumed != 0ULL && ev.kind == WM_EVENT_CLIENT_MESSAGE && ev.data[0] == 2) {
+        WmwlSurface *s = surface_by_id(h, ev.win);
+        if (s != NULL) {
+            for (int i = 0; i < WM_ACTIVATION_TOKENS; i++) {
+                if ((consumed & ((uint64_t)1u << (unsigned)i)) == 0ULL) continue;
+                WmwlActivationToken *t = &h->activation_tokens[i];
+                if (t->has_launch && t->startup_id[0] != 0) {
+                    snprintf((char *)s->startup_id, sizeof s->startup_id, "%s",
+                             (const char *)t->startup_id);
+                }
+            }
+        }
+    }
+    /* Newly committed client tokens appear as 0 -> 1 and are simply latched;
+     * consumed/expired ones are dropped from the mask. */
+    h->activation_valid_mask = cur;
+    push_event(h, ev);
+}
+
+int32_t wmwl_window_launch_meta(uint64_t handle, uint32_t win, WmwlLaunchMeta *out) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || out == NULL) return 0;
+    memset(out, 0, sizeof *out);
+    XwlWindow *xw = xwl_win_by_id(h, win);
+    if (xw != NULL) {
+        out->pid = xw->pid;
+        snprintf((char *)out->startup_id, sizeof out->startup_id, "%s", xw->startup_id);
+        return 1;
+    }
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s == NULL) return 0;
+    struct wl_client *client = surface_client(s);
+    if (client != NULL) {
+        pid_t pid = 0;
+        uid_t uid = 0;
+        gid_t gid = 0;
+        wl_client_get_credentials(client, &pid, &uid, &gid);
+        if (pid > 0) out->pid = (uint32_t)pid;
+    }
+    snprintf((char *)out->startup_id, sizeof out->startup_id, "%s", (const char *)s->startup_id);
+    return 1;
+}
+
+int32_t wmwl_activation_token_mint_ttl(uint64_t handle, const uint8_t *startup_id,
+                                       size_t startup_id_len, int32_t ttl_ms,
+                                       uint8_t *out, size_t out_cap) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || out == NULL || out_cap == 0u) return 0;
+    wmwl_activation_tokens_prune(h);
+    h->activation_counter += 1u;
+    uint32_t idx = h->activation_next % WM_ACTIVATION_TOKENS;
+    h->activation_next += 1u;
+    WmwlActivationToken *slot = &h->activation_tokens[idx];
+    memset(slot, 0, sizeof *slot);
+    snprintf(slot->token, sizeof slot->token, "instantwm-%llu",
+             (unsigned long long)h->activation_counter);
+    slot->surface_id = 0;
+    slot->valid = 1;
+    uint32_t ttl = ttl_ms >= 0 ? (uint32_t)ttl_ms : WM_ACTIVATION_TOKEN_TTL_MS;
+    slot->expires_ms = mono_ms() + (uint64_t)ttl;
+    if (startup_id != NULL && startup_id_len > 0u) {
+        size_t n = startup_id_len < sizeof slot->startup_id - 1u
+            ? startup_id_len : sizeof slot->startup_id - 1u;
+        memcpy(slot->startup_id, startup_id, n);
+        slot->startup_id[n] = 0;
+        slot->has_launch = 1;
+    }
+    h->activation_valid_mask |= (uint64_t)1u << (unsigned)idx;
+    size_t len = strlen(slot->token);
+    if (len >= out_cap) len = out_cap - 1u;
+    memcpy(out, slot->token, len);
+    out[len] = 0;
+    return (int32_t)len;
+}
+
+int32_t wmwl_activation_token_mint(uint64_t handle, const uint8_t *startup_id,
+                                   size_t startup_id_len, uint8_t *out, size_t out_cap) {
+    return wmwl_activation_token_mint_ttl(handle, startup_id, startup_id_len,
+                                          (int32_t)WM_ACTIVATION_TOKEN_TTL_MS,
+                                          out, out_cap);
 }
 
 int pop_event(WmwlHost *h, WmwlEvent *out) {
@@ -653,6 +774,7 @@ int32_t wmwl_fd(uint64_t handle) {
 int32_t wmwl_flush(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 0;
+    wmwl_activation_tokens_prune(h);
     /* Wake the frame for explicit-sync points the client's GPU has finished. */
     sync_pump(h);
     toplevel_icon_sync(h);
@@ -682,6 +804,8 @@ int32_t wmwl_screen(uint64_t handle, WmwlScreen *out) {
 
 static void host_pump_events(WmwlHost *h) {
     if (h->display != NULL) {
+        /* Expire activation tokens before dispatching activate requests. */
+        wmwl_activation_tokens_prune(h);
         /* One dispatch of the server display per event-loop tick (counted
          * for benchmarks; the timeout is 0, so this does not block). */
         wmwl_rt_tick();

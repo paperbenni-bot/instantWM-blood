@@ -372,3 +372,13 @@ rig WM pids removed by `rig/down.sh` (wl9 cleanup run at end). No changes
 were made outside `/home/benjamin/stuff/.worktrees/qa3` and
 `/home/benjamin/stuff/.tmp/qa3` (shared Blood store used read/build with
 `--db /home/benjamin/stuff/instantWM-blood/.blood` only).
+
+## 6. Host props / spawn metadata residual wave (branch wt/hostwire, base 65616cf)
+
+No nested-session UX regression was observed in this wave; the remaining audit residuals from `wt/auditgaps` were wired in the host/Blood seam:
+
+- Wayland/DRM `read_props` now expose host launch metadata (Wayland SO_PEERCRED pid, XWayland `_NET_WM_PID`/`_NET_STARTUP_ID`) alongside sandbox metadata and xdg-toplevel-icon; `WaylandDrmBackend.read_props` shares the nested helper. Pending-launch matching therefore covers launched Wayland and XWayland windows.
+- `xdg-activation-v1` host state mints single-use tokens (`wmwl_activation_token_mint*`, 5 s expiry, reuse rejected); nested Wayland/DRM spawns receive a fresh `XDG_ACTIVATION_TOKEN` through `Backend.spawn_env`, with an 8-token startup pool for autostart/exec spawns and portal shortcut actions routed through `apply_effects_rt`.
+- Spawn env now sets `INSTANTWM=1` and `INSTANTWM_BACKEND=x11|wayland-nested|wayland-drm` exactly as Rust `startup/mod.rs`.
+
+Residual/UX: Wayland activation-token startup id only reaches the surface when the child activates the token before props are read; otherwise peer-pid matching is exact (no descendant process-group walk like Rust). Startup pool tokens expire 5 s after session start and are not bound to the spawned `DESKTOP_STARTUP_ID`. `INSTANTWM`/`INSTANTWM_BACKEND` are child-env only (the WM does not mutate its own process env or D-Bus activation env). Portal shortcut actions still bypass menu-spawn interception. Full validation on this branch: VM picked=1299 executed=880 refused=419, 0 failures; native release under Xvfb picked=1299 executed=1287 refused=12, 0 failures; release build ok.

@@ -292,6 +292,7 @@ pub struct WmwlProps {
     pub pid: u32,
     pub title: [u8; 256],
     pub app_id: [u8; 128],
+    pub startup_id: [u8; 256],
 }
 
 pub fn WmwlProps.zero() -> WmwlProps {
@@ -299,8 +300,21 @@ pub fn WmwlProps.zero() -> WmwlProps {
         win: 0u32, parent: 0u32, x: 0i32, y: 0i32, w: 0i32, h: 0i32,
         min_w: 0i32, min_h: 0i32, max_w: 0i32, max_h: 0i32,
         flags: 0u32, pid: 0u32,
-        title: [0u8; 256], app_id: [0u8; 128],
+        title: [0u8; 256], app_id: [0u8; 128], startup_id: [0u8; 256],
     }
+}
+
+/// Host launch metadata for one window: peer pid (SO_PEERCRED on Wayland,
+/// _NET_WM_PID on XWayland) and startup id (_NET_STARTUP_ID or the
+/// DESKTOP_STARTUP_ID carried by the xdg-activation token that activated it).
+@repr(C) @derive(Copy)
+pub struct WmwlLaunchMeta {
+    pub pid: u32,
+    pub startup_id: [u8; 256],
+}
+
+pub fn WmwlLaunchMeta.zero() -> WmwlLaunchMeta {
+    WmwlLaunchMeta { pid: 0u32, startup_id: [0u8; 256] }
 }
 
 // ---------------------------------------------------------------------------
@@ -506,12 +520,17 @@ pub fn wmwl_event_to_backend(ev: WmwlEvent, bars: WlBarList) -> Option<BackendEv
 
 /// Window metadata from the host snapshot. Wayland has no WM hints: app_id
 /// stands in for both WM_CLASS parts, a parent means transient/dialog, and
-/// min/max sizes become size hints. PID and desktop hints stay empty.
+/// min/max sizes become size hints. PID and startup id are copied from the
+/// host snapshot when present; Wayland surfaces additionally merge peer pid
+/// and activation-token startup id via `read_window_launch_meta`.
 pub fn wmwl_props_to_window_props(raw: WmwlProps) -> WindowProps {
     let p = WindowProps.new(raw.win)
     p.title = cstr_at(raw.title)
     p.class_name = cstr_at(raw.app_id)
     p.instance = cstr_at(raw.app_id)
+    p.pid = raw.pid
+    let startup = cstr_at(raw.startup_id)
+    if !startup.is_empty() { p.startup_id = Option<str>.Some(startup) }
     if raw.parent != 0u32 { p.transient_for = Option<u32>.Some(raw.parent) }
     p.geo = Rect { x: raw.x, y: raw.y, w: raw.w, h: raw.h }
     p.dialog_type = raw.flags & (WM_PROP_TRANSIENT | WM_PROP_DIALOG) != 0u32
@@ -608,6 +627,85 @@ pub fn read_window_icon(handle: u64, win: u32) -> Option<WindowIcon> needs { WlH
     }
     if !WindowIcon.is_valid(icon) { return Option<WindowIcon>.None }
     Option<WindowIcon>.Some(icon)
+}
+
+/// Host launch metadata (peer pid / XWayland _NET_WM_PID and startup id)
+/// for `win`. Returns defaults when the window is unknown to the host.
+pub fn read_window_launch_meta(handle: u64, win: u32) -> WmwlLaunchMeta needs { WlHost } {
+    let meta = WmwlLaunchMeta.zero()
+    if win == 0u32 { return meta }
+    let _ = WlHost.window_launch_meta(handle, win, mut meta)
+    meta
+}
+
+/// Shared Wayland/DRM window-props read: raw host snapshot plus launch
+/// metadata, security-context sandbox metadata and applied toplevel icon.
+/// Nested `WaylandBackend.read_props` and `WaylandDrmBackend.read_props`
+/// both use this so DRM-managed Wayland windows get the same metadata.
+pub fn wayland_read_window_props(handle: u64, win: u32) -> WindowProps needs { WlHost } {
+    let raw: WmwlProps = WmwlProps.zero()
+    if WlHost.read_props(handle, win, mut raw) != 1i32 {
+        return WindowProps.new(win)
+    }
+    let p = wmwl_props_to_window_props(raw)
+    // XWayland reports _NET_WM_STATE hints in raw.flags; the shared
+    // conversion does not carry them into adoption hints yet.
+    p.fullscreen_hint = raw.flags & WM_PROP_FULLSCREEN != 0u32
+    p.maximized_hint = raw.flags & WM_PROP_MAXIMIZED != 0u32
+    // Peer pid (SO_PEERCRED) and activation-token startup id live outside the
+    // WmwlProps snapshot; merge them for pending-launch matching.
+    let meta = read_window_launch_meta(handle, win)
+    if meta.pid != 0u32 { p.pid = meta.pid }
+    let startup = cstr_at(meta.startup_id)
+    if !startup.is_empty() { p.startup_id = Option<str>.Some(startup) }
+    // Host-side security-context metadata and applied toplevel icon.
+    p.sandbox = read_window_sandbox_meta(handle, win)
+    p.icon = read_window_icon(handle, win)
+    p
+}
+
+/// Mint a single-use xdg-activation token for a spawned child and return its
+/// launch startup id association. None when the host has no token ring.
+pub fn mint_activation_token(handle: u64, startup_id: str) -> Option<str> needs { WlHost } {
+    let out: [u8; 64] = [0u8; 64]
+    let n = WlHost.activation_token_mint(handle, startup_id, mut out)
+    if n <= 0i32 { return Option<str>.None }
+    let end: u64 = 0
+    while end < out.len() && end < n.to_u64() && out[end] != 0u8 { end += 1 }
+    if end == 0u64 { return Option<str>.None }
+    Option<str>.Some(std.text.from_utf8_lossy(out[0..end]))
+}
+
+/// Spawn-environment pair for a compositor-minted activation token.
+pub fn activation_env_pairs(token: str) -> Vec<(str, str)> {
+    if token.is_empty() { return [] }
+    [("XDG_ACTIVATION_TOKEN", token.clone())]
+}
+
+/// Backend spawn env for nested Wayland/DRM: mints a fresh token tied to
+/// `startup_id` so launched apps' xdg-activation.activate succeeds and carries
+/// launch context back to adoption.
+pub fn wayland_spawn_activation_env(handle: u64, startup_id: str) -> Vec<(str, str)> needs { WlHost } {
+    match mint_activation_token(handle, startup_id) {
+        .Some(token) => activation_env_pairs(token),
+        .None => [],
+    }
+}
+
+/// Mint a batch of activation tokens for the startup spawns that run before
+/// the runtime holds a backend capability (session autostart/exec). Consumed
+/// one per startup spawn by `spawn_runtime_command`.
+pub fn wayland_mint_activation_tokens(handle: u64, count: u64) -> Vec<str> needs { WlHost } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < count {
+        match mint_activation_token(handle, "") {
+            .Some(token) => out.push(token),
+            .None => break,
+        }
+        i += 1u64
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1703,6 +1801,11 @@ pub extern service WlHost {
     fn set_maximized(handle: u64, win: u32, vert: i32, horz: i32) -> i32 = "wmwl_set_maximized"
     fn set_border(handle: u64, win: u32, width: i32, argb: u32) -> i32 = "wmwl_set_border"
     fn read_props(handle: u64, win: u32, mut out: WmwlProps) -> i32 = "wmwl_read_props"
+    /// Peer pid / XWayland _NET_WM_PID + startup id for one window.
+    fn window_launch_meta(handle: u64, win: u32, mut out: WmwlLaunchMeta) -> i32 = "wmwl_window_launch_meta"
+    /// Mint a single-use xdg-activation token for a spawned child; returns
+    /// token length (0 on failure) into `out`.
+    fn activation_token_mint(handle: u64, startup_id: [u8], mut out: [u8]) -> i32 = "wmwl_activation_token_mint"
     /// Cache/publish the EWMH snapshot on the XWayland XWM root window.
     fn xwl_sync_ewmh(handle: u64, desktop_count: u32, current_desktop: u32,
                      names: [u8], desktop_w: u32, desktop_h: u32,

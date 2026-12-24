@@ -288,6 +288,7 @@ typedef struct WmwlProps {
     uint32_t pid;
     uint8_t title[256];
     uint8_t app_id[128];
+    uint8_t startup_id[256];   /* XWayland _NET_STARTUP_ID / launch token context */
 } WmwlProps;
 
 /* Output wire record mirrored by WmwlOutput in wayland.blood. */
@@ -526,6 +527,9 @@ struct WmwlSurface {
 
     char *title;
     char *app_id;
+    /* DESKTOP_STARTUP_ID carried by the xdg-activation token that activated
+     * this surface (empty when none); exposed via wmwl_window_launch_meta. */
+    uint8_t startup_id[128];
     uint32_t parent_id;
     int state_fullscreen, state_maximized_v, state_maximized_h, state_activated;
     int32_t min_w, min_h, max_w, max_h;
@@ -783,6 +787,7 @@ enum {
     XWL_A_NET_CLIENT_INFO, XWL_A_NET_WM_STATE_MODAL,
     XWL_A_NET_SYSTEM_TRAY_S0, XWL_A_NET_SYSTEM_TRAY_OPCODE,
     XWL_A_NET_SYSTEM_TRAY_ORIENTATION, XWL_A_NET_WM_WINDOW_TYPE_DIALOG,
+    XWL_A_NET_STARTUP_ID,
     XWL_A_COUNT
 };
 
@@ -823,6 +828,7 @@ typedef struct XwlWindow {
     int serial_valid;
     char title[256];
     char app_id[128];
+    char startup_id[128];
 } XwlWindow;
 
 /* XWayland host state, owned by WmwlHost. */
@@ -887,12 +893,18 @@ typedef struct Xwl {
     int win_count;
 } Xwl;
 
-/* One committed xdg-activation token (bounded ring). */
+/* One committed xdg-activation token (bounded ring). Externally minted
+ * tokens (XDG_ACTIVATION_TOKEN for spawned children) also carry the launch
+ * startup id so an activation can tag the target surface for adoption. */
 #define WM_ACTIVATION_TOKENS 64
+#define WM_ACTIVATION_TOKEN_TTL_MS 5000u
 typedef struct WmwlActivationToken {
     char token[48];
     uint32_t surface_id;
     int valid;
+    uint64_t expires_ms;       /* monotonic ms; 0 = stamped on first prune */
+    uint8_t startup_id[128];
+    uint32_t has_launch;
 } WmwlActivationToken;
 
 /* One lazily loaded fallback face covering a single codepoint. */
@@ -945,8 +957,11 @@ struct WmwlHost {
     dev_t dmabuf_main_device;
     int drm_fd;               /* render node for syncobj waits, -1 when none */
 
-    /* xdg-activation tokens: committed tokens with their target surface. */
+    /* xdg-activation tokens: committed tokens with their target surface.
+     * activation_valid_mask mirrors valid bits as last seen by push_event so
+     * an activation can be matched to the token it consumed. */
     WmwlActivationToken activation_tokens[WM_ACTIVATION_TOKENS];
+    uint64_t activation_valid_mask;
     uint32_t activation_next;
     uint64_t activation_counter;
 
@@ -1266,6 +1281,7 @@ uint64_t now_ns(void);
 void mark_dirty(WmwlHost *h);
 int nested_debug_enabled(void);
 void push_event(WmwlHost *h, WmwlEvent ev);
+void wmwl_push_event_activation(WmwlHost *h, WmwlEvent ev);
 int pop_event(WmwlHost *h, WmwlEvent *out);
 WmwlEvent event_new(uint32_t kind, uint32_t win);
 const char *cstr_arg(const uint8_t *data, size_t len, char *buf, size_t cap);
@@ -1585,6 +1601,7 @@ int32_t wmwl_test_drm_lease(uint64_t handle);
 int32_t wmwl_test_drm_lease_errors(uint64_t handle);
 int32_t wmwl_test_security_context(uint64_t handle);
 int32_t wmwl_test_security_context_meta(uint64_t handle);
+int32_t wmwl_test_activation_launch_meta(uint64_t handle);
 int32_t wmwl_test_input_protocol_globals(uint64_t handle);
 void xkb_teardown(WmwlHost *h);
 int32_t wmwl_pointer_location(uint64_t handle, WmwlPoint *out);
@@ -1830,6 +1847,24 @@ int32_t wmwl_test_xwayland_send_root_message(uint64_t handle, uint32_t window,
 int32_t wmwl_test_xwayland_displayfd_chunks(const uint8_t *first, size_t n1,
                                             const uint8_t *second, size_t n2);
 
+/* --- wayland_core.c: launch metadata + activation token minting --- */
+typedef struct WmwlLaunchMeta {
+    uint32_t pid;
+    uint8_t startup_id[256];
+} WmwlLaunchMeta;
+/* Client pid (SO_PEERCRED for Wayland surfaces, _NET_WM_PID for XWayland) and
+ * startup id (XWayland _NET_STARTUP_ID or activation-token launch context). */
+int32_t wmwl_window_launch_meta(uint64_t handle, uint32_t win, WmwlLaunchMeta *out);
+/* Mint a single-use xdg-activation token into the host token ring. The
+ * optional startup id is attached to the surface if the child presents the
+ * token via xdg_activation_v1.activate. Returns token length or 0. */
+int32_t wmwl_activation_token_mint(uint64_t handle, const uint8_t *startup_id,
+                                   size_t startup_id_len, uint8_t *out, size_t out_cap);
+int32_t wmwl_activation_token_mint_ttl(uint64_t handle, const uint8_t *startup_id,
+                                       size_t startup_id_len, int32_t ttl_ms,
+                                       uint8_t *out, size_t out_cap);
+void wmwl_activation_tokens_prune(WmwlHost *h);
+
 /* --- wayland_window.c: flat per-window ABI shared by Wayland surfaces and X11 windows --- */
 int32_t wmwl_configure(uint64_t handle, uint32_t win, int32_t x, int32_t y, int32_t w, int32_t ht);
 int32_t wmwl_map(uint64_t handle, uint32_t win);
@@ -1968,5 +2003,12 @@ void wmwl_reset_round_trips(void);
  * as the X11 host: the macro does not expand inside its own expansion, so the
  * call still reaches the real libwayland function. */
 #define wl_display_roundtrip(...) (wmwl_rt_tick(), wl_display_roundtrip(__VA_ARGS__))
+
+/* Route every other translation unit's event pushes through the activation
+ * watcher (wayland_core.c defines WM_WAYLAND_HOST_IMPL before including this
+ * header so its real definition and internal call stay unchanged). */
+#ifndef WM_WAYLAND_HOST_IMPL
+#define push_event(h, ev) wmwl_push_event_activation((h), (ev))
+#endif
 
 #endif /* INSTANTWM_WAYLAND_HOST_H */

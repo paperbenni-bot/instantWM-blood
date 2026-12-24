@@ -40,7 +40,7 @@ static const char *const xwl_atom_names[XWL_A_COUNT] = {
     "_NET_DESKTOP_GEOMETRY", "_NET_WORKAREA", "_NET_CLIENT_LIST",
     "_NET_CLIENT_INFO", "_NET_WM_STATE_MODAL", "_NET_SYSTEM_TRAY_S0",
     "_NET_SYSTEM_TRAY_OPCODE", "_NET_SYSTEM_TRAY_ORIENTATION",
-    "_NET_WM_WINDOW_TYPE_DIALOG",
+    "_NET_WM_WINDOW_TYPE_DIALOG", "_NET_STARTUP_ID",
 };
 
 /* Forward declarations within this section (mutually recursive lifecycle). */
@@ -515,6 +515,9 @@ static void xwl_refresh_props(WmwlHost *h, XwlWindow *w) {
     xwl_get_window_prop(h, w->xid, x->atoms[XWL_A_WM_TRANSIENT_FOR], &w->parent_xid);
     w->pid = 0;
     xwl_get_cardinal(h, w->xid, x->atoms[XWL_A_NET_WM_PID], &w->pid);
+    w->startup_id[0] = 0;
+    xwl_get_text_prop(h, w->xid, x->atoms[XWL_A_NET_STARTUP_ID],
+                      w->startup_id, sizeof w->startup_id);
 
     w->min_w = w->min_h = w->max_w = w->max_h = 0;
     xcb_get_property_cookie_t hc = xcb_get_property(x->conn, 0, w->xid,
@@ -2073,6 +2076,7 @@ int32_t xwl_read_props_win(WmwlHost *h, XwlWindow *w, WmwlProps *out) {
     out->pid = w->pid;
     snprintf((char *)out->title, sizeof out->title, "%s", w->title);
     snprintf((char *)out->app_id, sizeof out->app_id, "%s", w->app_id);
+    snprintf((char *)out->startup_id, sizeof out->startup_id, "%s", w->startup_id);
     return 1;
 }
 

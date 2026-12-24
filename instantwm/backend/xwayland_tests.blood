@@ -1139,6 +1139,70 @@ test "nested XWayland publishes root EWMH properties and syncs client state" {
     }
 }
 
+test "nested XWayland reads pid and _NET_STARTUP_ID into adoption props" {
+    provide { WlHost, XcbHost, XwlHost, std.sys.Host, DbusHost } {
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let disp = WlHost.x11_display(h)
+        if disp < 0i32 { return }
+        provide { WaylandBackend(h) } {
+            let scr: WmwlScreen = WmwlScreen { width: 0i32, height: 0i32 }
+            let _ = WlHost.screen(h, mut scr)
+            let state = xwt_state_for(scr.width, scr.height)
+            let rt = Runtime.new(move state, StatusSource.new(), IpcServer.empty())
+            sync_backend_protocols(rt.state.clone())
+            let _ = WlHost.x11_start(h)
+            let ready = false
+            let wait_ready: u64 = 0u64
+            while wait_ready < 800u64 && !ready {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                xwt_pump_events(mut rt, h, 1u64)
+                if WlHost.x11_ready(h) == 1i32 { ready = true }
+                wait_ready += 1u64
+            }
+            if !ready { Runtime.close(move rt); return }
+
+            let dpy = display_env(disp.to_u32())
+            let dpy_bytes = std.bytes.of_str(dpy.clone())
+            let xh = XcbHost.open(dpy_bytes.view_of())
+            if xh == 0u64 { Runtime.close(move rt); return }
+            defer { XcbHost.close(xh) }
+            let sm: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+            if XcbHost.screen(xh, mut sm) != 1 { Runtime.close(move rt); return }
+
+            let win_raw = XcbHost.test_create_client_window(120i32, 80i32)
+            if win_raw == 0u64 { Runtime.close(move rt); return }
+            let win = win_raw.to_u32()
+            defer { let _ = XcbHost.kill(win_raw) }
+            let pid_atom = XcbHost.intern_atom(xh, b"_NET_WM_PID")
+            let startup_atom = XcbHost.intern_atom(xh, b"_NET_STARTUP_ID")
+            assert pid_atom != 0u64 && startup_atom != 0u64
+            let pid_words: [u32; 1] = [4242u32]
+            let _ = XcbHost.change_property32(win_raw, pid_atom, XA_CARDINAL, pid_words)
+            let startup_bytes = std.bytes.of_str("instantwm-xwl-native")
+            let _ = XcbHost.change_property8(win_raw, startup_atom, 31u64,
+                startup_bytes.view_of())
+            let _ = XcbHost.map(win_raw)
+            let _ = XcbHost.flush(xh)
+
+            let adopted: u64 = 0u64
+            while adopted < 800u64 && Model.client_count(rt.state.model) == 0u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                xwt_pump_events(mut rt, h, 1u64)
+                adopted += 1u64
+            }
+            if Model.client_count(rt.state.model) == 0u64 { Runtime.close(move rt); return }
+            let wm_win = xwt_first_win(rt.state.model)
+            assert wm_win != 0u32
+            let props = Backend.read_props(wm_win)
+            assert props.pid == 4242u32
+            assert props.startup_id == Option<str>.Some("instantwm-xwl-native")
+            Runtime.close(move rt)
+        }
+    }
+}
+
 test "nested XWayland sends WM_TAKE_FOCUS to advertising clients" {
     provide { WlHost, XcbHost, XwlHost, std.sys.Host, DbusHost } {
         let h = WlHost.open_headless(b"", 640i32, 480i32)

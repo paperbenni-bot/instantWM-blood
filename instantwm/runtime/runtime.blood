@@ -122,6 +122,14 @@ pub struct Runtime {
     pub now_ms: u64,
     /// Monotonic sequence for unique DESKTOP_STARTUP_ID values and spawn env.
     pub spawn_seq: u64,
+    /// Value exported as INSTANTWM_BACKEND to spawned children
+    /// (Rust startup.rs sets it process-wide): "x11", "wayland-nested" or
+    /// "wayland-drm".
+    pub environment_backend: str,
+    /// Pre-minted xdg-activation tokens for startup spawns (session
+    /// autostart/exec) that run without a backend capability; each plain
+    /// `spawn_argv_runtime`/`spawn_shell_runtime` takes one.
+    pub startup_activation_tokens: Vec<str>,
 }
 
 /// Runtime wired to a status producer and an IPC server. Both may be empty
@@ -148,6 +156,12 @@ pub fn Runtime.new_with_dbus(
     backend_name: str,
 ) -> Runtime {
     ipc_server.backend_name = backend_name.clone()
+    let environment_backend = match backend_name.clone() {
+        "x11" => "x11",
+        "wayland-drm" | "drm" => "wayland-drm",
+        "nested" | "wayland" | "wayland-nested" => "wayland-nested",
+        other => other,
+    }
     let shortcut_table = shortcut_table_from_config(state.config.clone())
     let theme_name = icon_theme_name(state.config.systray.icon_theme.clone())
     let applied_theme = state.config.theme.clone()
@@ -201,6 +215,8 @@ pub fn Runtime.new_with_dbus(
         applied_theme,
         now_ms: 0u64,
         spawn_seq: 0u64,
+        environment_backend,
+        startup_activation_tokens: [],
     }
 }
 
@@ -305,14 +321,24 @@ pub fn env_pairs_lookup(pairs: Vec<(str, str)>, key: str) -> Option<str> {
     found
 }
 
+/// Process identity variables Rust sets process-wide in `startup::run` and
+/// every spawned child inherits: INSTANTWM=1 and INSTANTWM_BACKEND set to
+/// "x11", "wayland-nested" or "wayland-drm". Blood does not mutate its own
+/// process environment, so the runtime injects these into each child env.
+pub fn process_identity_pairs(backend_env: str) -> Vec<(str, str)> {
+    let value = if backend_env.is_empty() { "x11" } else { backend_env }
+    [("INSTANTWM", "1"), ("INSTANTWM_BACKEND", value.clone())]
+}
+
 /// Build the child's complete environment (Rust `prepare_spawn_command`):
 /// inherited variables, then DESKTOP_STARTUP_ID, monitor-hook variables
 /// (INSTANTWM_HOOK_EVENT / INSTANTWM_MONITORS / INSTANTWM_MONITOR),
-/// INSTANTWM_SOCKET when the control socket is bound, and any backend launch
-/// environment (DISPLAY / WAYLAND_DISPLAY / XDG_ACTIVATION_TOKEN overrides).
+/// process identity (INSTANTWM=1 / INSTANTWM_BACKEND), INSTANTWM_SOCKET when
+/// the control socket is bound, and any backend launch environment (DISPLAY /
+/// WAYLAND_DISPLAY / XDG_ACTIVATION_TOKEN overrides).
 pub fn spawn_environment_pairs(
     base: Vec<(str, str)>, startup_id: str, hook_env: Vec<(str, str)>,
-    socket_path: Option<str>, display_env: Vec<(str, str)>,
+    socket_path: Option<str>, display_env: Vec<(str, str)>, backend_env: str,
 ) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for (k, v) in base.view_of() {
@@ -322,6 +348,9 @@ pub fn spawn_environment_pairs(
     }
     out = env_pairs_set(out, "DESKTOP_STARTUP_ID", startup_id.clone())
     for (k, v) in hook_env.view_of() {
+        out = env_pairs_set(out, k.clone(), v.clone())
+    }
+    for (k, v) in process_identity_pairs(backend_env).view_of() {
         out = env_pairs_set(out, k.clone(), v.clone())
     }
     match socket_path {
@@ -345,9 +374,8 @@ pub fn env_entries_from_pairs(pairs: Vec<(str, str)>) -> Vec<str> {
 
 /// Display/launch variables for action spawns. X11 inherits DISPLAY; the
 /// Wayland host already exports its WAYLAND_DISPLAY (and XWayland DISPLAY
-/// when available) process-wide before startup. XDG_ACTIVATION_TOKEN needs
-/// a host token seam (documented residual); the pure builder accepts
-/// explicit display pairs for tests/future wiring.
+/// when available) process-wide before startup. The Wayland/DRM
+/// `Backend.spawn_env` seam adds a fresh XDG_ACTIVATION_TOKEN per spawn.
 fn runtime_display_env() -> Vec<(str, str)> { [] }
 
 /// Apply an effect list without runtime context (tests / backend shims):
@@ -376,8 +404,8 @@ pub fn apply_effects_rt(mut rt: Runtime, fx: Vec<Effect>)
     needs { Backend, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     for e in fx.view_of() {
         match e.clone() {
-            .Spawn { argv } => { let _ = spawn_argv_runtime(mut rt, argv) }
-            .ShellSpawn { command } => { let _ = spawn_shell_runtime(mut rt, command) }
+            .Spawn { argv } => { let _ = spawn_argv_runtime_backend(mut rt, argv) }
+            .ShellSpawn { command } => { let _ = spawn_shell_runtime_backend(mut rt, command) }
             .SetActiveMode { name } => {}
             .SetKeyboardLayout { plan } => Backend.set_keyboard_layout(plan),
             other => Backend.apply(other),
@@ -401,7 +429,16 @@ pub fn spawn_argv(argv: Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
 
 /// Runtime-context argv spawn: applies launch environment and records the
 /// pending launch metadata. Returns the spawned pid when successful.
+/// This variant needs no backend capability (startup autostart/exec paths);
+/// action/IPC spawns use `spawn_argv_runtime_backend` for activation tokens.
 pub fn spawn_argv_runtime(mut rt: Runtime, argv: Vec<str>) -> Option<u32>
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    spawn_argv_runtime_with_env(mut rt, argv, [])
+}
+
+fn spawn_argv_runtime_with_env(
+    mut rt: Runtime, argv: Vec<str>, launch_env: Vec<(str, str)>,
+) -> Option<u32>
     needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     if argv.is_empty() { return Option<u32>.None }
     let prog = argv[0].clone()
@@ -411,7 +448,29 @@ pub fn spawn_argv_runtime(mut rt: Runtime, argv: Vec<str>) -> Option<u32>
         std.sys.arg(mut cmd, argv[i].clone())
         i += 1
     }
-    spawn_runtime_command(mut rt, mut cmd, prog)
+    let now_ns = std.sys.Clock.now()
+    let startup_id = new_startup_id(now_ns, rt.spawn_seq)
+    rt.spawn_seq += 1u64
+    spawn_runtime_command(mut rt, mut cmd, prog, startup_id, now_ns, launch_env)
+}
+
+/// Action/IPC argv spawn with backend launch environment
+/// (`Backend.spawn_env`: XDG_ACTIVATION_TOKEN on Wayland/DRM).
+pub fn spawn_argv_runtime_backend(mut rt: Runtime, argv: Vec<str>) -> Option<u32>
+    needs { Backend, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    if argv.is_empty() { return Option<u32>.None }
+    let prog = argv[0].clone()
+    let cmd = std.sys.command(prog.clone())
+    let i: u64 = 1
+    while i < argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+        i += 1
+    }
+    let now_ns = std.sys.Clock.now()
+    let startup_id = new_startup_id(now_ns, rt.spawn_seq)
+    rt.spawn_seq += 1u64
+    let launch_env = Backend.spawn_env(startup_id.clone())
+    spawn_runtime_command(mut rt, mut cmd, prog, startup_id, now_ns, launch_env)
 }
 
 /// Runtime-context `sh -c` spawn (exec / terminal / launcher snippets).
@@ -421,16 +480,31 @@ pub fn spawn_shell_runtime(mut rt: Runtime, command: str) -> Option<u32>
     let cmd = std.sys.command("sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, command)
-    spawn_runtime_command(mut rt, mut cmd, "sh -c")
+    let now_ns = std.sys.Clock.now()
+    let startup_id = new_startup_id(now_ns, rt.spawn_seq)
+    rt.spawn_seq += 1u64
+    spawn_runtime_command(mut rt, mut cmd, "sh -c", startup_id, now_ns, [])
+}
+
+/// Action/IPC `sh -c` spawn with backend launch environment.
+pub fn spawn_shell_runtime_backend(mut rt: Runtime, command: str) -> Option<u32>
+    needs { Backend, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    if command.trim().is_empty() { return Option<u32>.None }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    let now_ns = std.sys.Clock.now()
+    let startup_id = new_startup_id(now_ns, rt.spawn_seq)
+    rt.spawn_seq += 1u64
+    let launch_env = Backend.spawn_env(startup_id.clone())
+    spawn_runtime_command(mut rt, mut cmd, "sh -c", startup_id, now_ns, launch_env)
 }
 
 fn spawn_runtime_command(
     mut rt: Runtime, mut cmd: std.sys.Command, name: str,
+    startup_id: str, now_ns: u64, launch_env: Vec<(str, str)>,
 ) -> Option<u32>
     needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
-    let now_ns = std.sys.Clock.now()
-    let startup_id = new_startup_id(now_ns, rt.spawn_seq)
-    rt.spawn_seq += 1u64
     let context = CoreState.launch_context(rt.state.clone())
     let base = std.sys.Env.vars()
     let socket_path = if rt.ipc_server.path.is_empty() {
@@ -438,8 +512,19 @@ fn spawn_runtime_command(
     } else {
         Option<str>.Some(rt.ipc_server.path.clone())
     }
+    let overrides = launch_env.clone()
+    for pair in runtime_display_env().view_of() { overrides.push(pair.clone()) }
+    if overrides.is_empty() {
+        let token = std.Vec.pop(mut rt.startup_activation_tokens) ?? ""
+        if !token.is_empty() {
+            for pair in activation_env_pairs(token).view_of() {
+                overrides.push(pair.clone())
+            }
+        }
+    }
     let pairs = spawn_environment_pairs(
-        base, startup_id.clone(), rt.state.hook_env.clone(), socket_path, runtime_display_env(),
+        base, startup_id.clone(), rt.state.hook_env.clone(), socket_path, overrides,
+        rt.environment_backend.clone(),
     )
     cmd.env = Option<Vec<str>>.Some(env_entries_from_pairs(pairs))
     let pid = spawn_child_pid(cmd, name)
@@ -447,7 +532,7 @@ fn spawn_runtime_command(
         .Some(child_pid) => {
             let now_ms = now_ns / 1000000u64
             rt.state.pending_launches = pending_launch_record(
-                rt.state.pending_launches.clone(), Option<str>.Some(startup_id),
+                rt.state.pending_launches.clone(), Option<str>.Some(startup_id.clone()),
                 child_pid, context, now_ms,
             )
             Option<u32>.Some(child_pid)

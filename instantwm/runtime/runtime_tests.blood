@@ -1115,6 +1115,49 @@ test "portal activations dispatch through the shortcut table" {
     }
 }
 
+test "portal shortcut spawns get launch env and pending launch context" {
+    provide { ActiveSpawnBackend, FakeBackendLive, std.sys.Host, DbusHost } {
+        let tmp = try { std.test.TempDir.with_prefix("portalenv")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let out = try { std.test.TempDir.join(tmp, "env.txt")? } catch { _ => return }
+        let command = "env > '${out}'"
+        let s = runtime_fixture_state()
+        let rt = Runtime.new_with_dbus(
+            move s, StatusSource.new(), IpcServer.empty_at("/tmp/instantwm-test-portal.sock"),
+            DbusRuntime.empty(), "wayland",
+        )
+        let spawn_action = named_action_args("spawn", ["sh", "-c", command])
+        rt.shortcut_table.insert("spawn-portal-env", spawn_action)
+        let activation = DbusChanges {
+            tray_added: [], tray_removed: [], bar_dirty: false,
+            shortcut_activations: [("spawn-portal-env", 9u64)], tray_menu_layout_updated: false }
+        apply_dbus_changes(mut rt, activation)
+        let text = ""
+        let rounds: u64 = 0
+        while rounds < 400u64 {
+            text = runtime_spawn_fixture_read(out.clone())
+            if text.len() > 0u64 { break }
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            rounds += 1u64
+        }
+        assert text.contains("DESKTOP_STARTUP_ID=instantwm-")
+        assert text.contains("XDG_ACTIVATION_TOKEN=test-token-instantwm-")
+        assert text.contains("INSTANTWM=1")
+        assert text.contains("INSTANTWM_BACKEND=wayland-nested")
+        assert text.contains("INSTANTWM_SOCKET=/tmp/instantwm-test-portal.sock")
+        // The launch was recorded so adoption can match it by pid/startup id.
+        assert rt.state.pending_launches.len() == 1u64
+        let pending = rt.state.pending_launches[0].clone()
+        assert pending.pid != 0u32
+        match pending.startup_id {
+            .Some(id) => assert text.contains("DESKTOP_STARTUP_ID=${id}")
+                && text.contains("XDG_ACTIVATION_TOKEN=test-token-${id}"),
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
 test "runtime carries the backend name into the ipc server" {
     provide { std.sys.Host, DbusHost } {
         let s = runtime_fixture_state()
@@ -2143,6 +2186,7 @@ test "spawn environment overlays startup id hook env socket and display" {
         ("PATH", "/usr/bin"),
         ("DESKTOP_STARTUP_ID", "old-id"),
         ("INSTANTWM_HOOK_EVENT", "stale"),
+        ("INSTANTWM_BACKEND", "stale-backend"),
         ("DISPLAY", ":0"),
     ]
     let hook: Vec<(str, str)> = [
@@ -2154,12 +2198,15 @@ test "spawn environment overlays startup id hook env socket and display" {
         ("XDG_ACTIVATION_TOKEN", "token-7"),
     ]
     let pairs = spawn_environment_pairs(
-        base, "instantwm-42", hook, .Some("/run/instantwm.sock"), display,
+        base, "instantwm-42", hook, .Some("/run/instantwm.sock"), display, "wayland-nested",
     )
     assert env_pairs_lookup(pairs.clone(), "PATH") == .Some("/usr/bin")
     assert env_pairs_lookup(pairs.clone(), "DESKTOP_STARTUP_ID") == .Some("instantwm-42")
     assert env_pairs_lookup(pairs.clone(), "INSTANTWM_HOOK_EVENT") == .Some("monitors_changed")
     assert env_pairs_lookup(pairs.clone(), "INSTANTWM_MONITORS") == .Some("eDP-1 DP-1")
+    // Process identity mirrors Rust startup.rs and overrides inherited values.
+    assert env_pairs_lookup(pairs.clone(), "INSTANTWM") == .Some("1")
+    assert env_pairs_lookup(pairs.clone(), "INSTANTWM_BACKEND") == .Some("wayland-nested")
     assert env_pairs_lookup(pairs.clone(), "INSTANTWM_SOCKET") == .Some("/run/instantwm.sock")
     assert env_pairs_lookup(pairs.clone(), "DISPLAY") == .Some(":4")
     assert env_pairs_lookup(pairs.clone(), "XDG_ACTIVATION_TOKEN") == .Some("token-7")
@@ -2174,11 +2221,53 @@ test "spawn environment overlays startup id hook env socket and display" {
 test "spawn environment omits empty socket and keeps inherited display" {
     let base: Vec<(str, str)> = [("WAYLAND_DISPLAY", "wayland-9")]
     let pairs = spawn_environment_pairs(
-        base, "instantwm-7", [], Option<str>.None, [],
+        base, "instantwm-7", [], Option<str>.None, [], "x11",
     )
     assert env_pairs_lookup(pairs.clone(), "INSTANTWM_SOCKET").is_none()
     assert env_pairs_lookup(pairs.clone(), "WAYLAND_DISPLAY") == .Some("wayland-9")
-    assert env_pairs_lookup(pairs, "DESKTOP_STARTUP_ID") == .Some("instantwm-7")
+    assert env_pairs_lookup(pairs.clone(), "DESKTOP_STARTUP_ID") == .Some("instantwm-7")
+    assert env_pairs_lookup(pairs.clone(), "INSTANTWM") == .Some("1")
+    assert env_pairs_lookup(pairs, "INSTANTWM_BACKEND") == .Some("x11")
+    // Exact Rust backend spellings, with an empty name falling back to x11.
+    assert env_pairs_lookup(process_identity_pairs("wayland-drm"), "INSTANTWM_BACKEND") == .Some("wayland-drm")
+    assert env_pairs_lookup(process_identity_pairs(""), "INSTANTWM_BACKEND") == .Some("x11")
+}
+
+test "startup spawn consumes a pre-minted activation token" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let tmp = try { std.test.TempDir.with_prefix("startuptok")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let out = try { std.test.TempDir.join(tmp, "env.txt")? } catch { _ => return }
+        let command = "env > '${out}'"
+        let s = runtime_fixture_state()
+        let rt = Runtime.new_with_dbus(
+            move s, StatusSource.new(), IpcServer.empty(), DbusRuntime.empty(), "x11",
+        )
+        rt.startup_activation_tokens = ["instantwm-startup-token"]
+        let _ = spawn_shell_runtime(mut rt, command)
+        let text = ""
+        let rounds: u64 = 0
+        while rounds < 400u64 {
+            text = runtime_spawn_fixture_read(out.clone())
+            if text.len() > 0u64 { break }
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            rounds += 1u64
+        }
+        assert text.contains("XDG_ACTIVATION_TOKEN=instantwm-startup-token")
+        assert text.contains("INSTANTWM=1")
+        assert text.contains("INSTANTWM_BACKEND=x11")
+        assert rt.startup_activation_tokens.is_empty()
+        assert rt.state.pending_launches.len() == 1u64
+        Runtime.close(move rt)
+    }
+}
+
+// Test-only Backend that supplies an activation token spawn env pair.
+layer ActiveSpawnBackend: Backend needs { Backend } {
+    fn spawn_env(startup_id: str) -> Vec<(str, str)> {
+        activation_env_pairs("test-token-${startup_id}")
+    }
+    ..
 }
 
 test "startup ids match Rust spelling and stay unique across sequence" {

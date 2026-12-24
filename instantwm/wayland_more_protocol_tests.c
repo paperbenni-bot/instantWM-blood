@@ -2218,6 +2218,105 @@ void wmwl_test_security_window_close(uint64_t handle) {
 }
 
 /* ========================================================================= */
+/* 5c. launch metadata + xdg-activation token minting                       */
+/* ========================================================================= */
+
+static int mt_activation_token_valid(WmwlHost *h, const char *token) {
+    for (int i = 0; i < WM_ACTIVATION_TOKENS; i++) {
+        if (h->activation_tokens[i].valid
+            && strcmp(h->activation_tokens[i].token, token) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int mt_drain_activation_events(WmwlHost *h, uint32_t win) {
+    int hits = 0;
+    WmwlEvent ev;
+    while (pop_event(h, &ev)) {
+        if (ev.kind == WM_EVENT_CLIENT_MESSAGE && ev.data[0] == 2
+            && ev.data[1] == (int64_t)win) hits++;
+    }
+    return hits;
+}
+
+int32_t wmwl_test_activation_launch_meta(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    MtClient c;
+    MtTop top;
+    memset(&c, 0, sizeof c);
+    memset(&top, 0, sizeof top);
+    int32_t rc = 0;
+    struct wl_proxy *act = NULL;
+    if (!mt_open(h, handle, &c)) return -1;
+    if (!mt_top_create(&c, &top, "launch-meta", 20, 20, 80, 60, 0xFF112233u)) goto out;
+    /* Drain map/configure noise so only activation events remain. */
+    mt_drain_activation_events(h, top.win);
+
+    WmwlProps props;
+    if (wmwl_read_props(handle, top.win, &props) != 1) goto out;
+    WmwlLaunchMeta meta;
+    if (wmwl_window_launch_meta(handle, top.win, &meta) != 1) goto out;
+    /* SO_PEERCRED of the in-process client is our own pid. */
+    if (meta.pid != (uint32_t)getpid()) goto out;
+    if (meta.startup_id[0] != 0) goto out;
+
+    const char *startup = "instantwm-wayland-test";
+    uint8_t token[64];
+    int32_t tn = wmwl_activation_token_mint(handle, (const uint8_t *)startup,
+                                            strlen(startup), token, sizeof token);
+    if (tn <= 0 || !mt_activation_token_valid(h, (const char *)token)) goto out;
+    if (!mt_has_global(&c, "xdg_activation_v1")) goto out;
+    act = mt_bind(&c, "xdg_activation_v1", &xdg_activation_v1_interface, 1);
+    if (act == NULL) goto out;
+    /* xdg_activation_v1.activate(token, surface): opcode 2. */
+    wl_proxy_marshal_flags(act, 2, NULL, wl_proxy_get_version(act), 0,
+                           (const char *)token, top.surface);
+    wl_display_flush(c.display);
+    mt_pump(&c, 6);
+    if (mt_activation_token_valid(h, (const char *)token)) goto out; /* consumed */
+    if (mt_drain_activation_events(h, top.win) != 1) goto out;
+    /* Activation attached the token's launch startup id to the surface. */
+    if (wmwl_window_launch_meta(handle, top.win, &meta) != 1) goto out;
+    if (strcmp((const char *)meta.startup_id, startup) != 0) goto out;
+    if (wmwl_read_props(handle, top.win, &props) != 1) goto out;
+
+    /* Reusing the consumed token must not activate again. */
+    wl_proxy_marshal_flags(act, 2, NULL, wl_proxy_get_version(act), 0,
+                           (const char *)token, top.surface);
+    wl_display_flush(c.display);
+    mt_pump(&c, 4);
+    if (mt_drain_activation_events(h, top.win) != 0) goto out;
+
+    /* Expired tokens are rejected (token TTL 1 ms). */
+    uint8_t stale[64];
+    const char *stale_startup = "instantwm-stale";
+    int32_t sn = wmwl_activation_token_mint_ttl(handle, (const uint8_t *)stale_startup,
+                                                strlen(stale_startup), 1,
+                                                stale, sizeof stale);
+    if (sn <= 0) goto out;
+    struct timespec ts = { 0, 5000000L };
+    nanosleep(&ts, NULL);
+    wmwl_activation_tokens_prune(h);
+    if (mt_activation_token_valid(h, (const char *)stale)) goto out;
+    wl_proxy_marshal_flags(act, 2, NULL, wl_proxy_get_version(act), 0,
+                           (const char *)stale, top.surface);
+    wl_display_flush(c.display);
+    mt_pump(&c, 4);
+    if (mt_drain_activation_events(h, top.win) != 0) goto out;
+    /* Exposing the props conversion with raw snapshot pid/startup id. */
+    props.pid = 4242u;
+    snprintf((char *)props.startup_id, sizeof props.startup_id, "%s", "instantwm-xwl");
+    rc = 1;
+out:
+    if (act != NULL) wl_proxy_destroy(act);
+    mt_top_destroy(&top);
+    mt_close(&c);
+    return rc;
+}
+
+/* ========================================================================= */
 /* 6. global advertisement mask                                              */
 /* ========================================================================= */
 int32_t wmwl_test_more_protocol_globals(uint64_t handle) {
