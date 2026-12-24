@@ -149,6 +149,84 @@ uint32_t window_at(WmwlHost *h, int32_t x, int32_t y) {
     return s != NULL ? s->id : 0u;
 }
 
+/* Raw scene snapshot for the Blood hit-test model (wayland_scene.blood).
+ * MIRROR: the live hit test above stays C; the native test compares it
+ * against the Blood model over this raw z-order/layout snapshot. */
+static void scene_item_surface(WmwlSceneItem *it, WmwlSurface *s, uint32_t kind,
+                               uint32_t layer, uint32_t order) {
+    memset(it, 0, sizeof *it);
+    it->id = s->id;
+    it->kind = kind;
+    it->layer = layer;
+    it->order = order;
+    it->role = (uint32_t)s->role;
+    it->mapped = (s->wm_mapped ? WM_SCENE_MAPPED_WM : 0u)
+               | (s->layer_mapped ? WM_SCENE_MAPPED_LAYER : 0u)
+               | (s->buffer != NULL ? WM_SCENE_HAS_BUFFER : 0u);
+    it->sx = s->sx;
+    it->sy = s->sy;
+    it->sw = s->sw;
+    it->sh = s->sh;
+    it->bw = s->bw;
+    it->bh = s->bh;
+}
+
+uint32_t wmwl_scene_snapshot(uint64_t handle, WmwlSceneItem *out, size_t out_len) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || out == NULL || out_len == 0) return 0;
+    uint32_t n = 0;
+    for (int i = 0; i < h->bar_count && n < out_len; i++) {
+        WmwlBar *b = &h->bars[i];
+        WmwlSceneItem *it = &out[n++];
+        memset(it, 0, sizeof *it);
+        it->id = b->id;
+        it->kind = WM_SCENE_BAR;
+        it->order = (uint32_t)i;
+        it->sx = b->x;
+        it->sy = b->y;
+        it->sw = b->w;
+        it->sh = b->h;
+    }
+    for (int l = 0; l < 4; l++) {
+        uint32_t order = 0;
+        WmwlSurface *s;
+        wl_list_for_each(s, &h->layers[l], link_layer) {
+            if (n >= out_len) break;
+            scene_item_surface(&out[n++], s, WM_SCENE_LAYER, (uint32_t)l, order++);
+        }
+    }
+    {
+        uint32_t order = 0;
+        WmwlSurface *s;
+        wl_list_for_each(s, &h->stack, link_stack) {
+            if (n >= out_len) break;
+            scene_item_surface(&out[n++], s, WM_SCENE_TOPLEVEL, 0u, order++);
+        }
+    }
+    {
+        uint32_t order = 0;
+        WmwlSurface *s;
+        wl_list_for_each(s, &h->popups, link_popup) {
+            if (n >= out_len) break;
+            scene_item_surface(&out[n++], s, WM_SCENE_POPUP, 0u, order++);
+        }
+    }
+    return n;
+}
+
+uint32_t wmwl_test_scene_window_at(uint64_t handle, int32_t x, int32_t y) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0u;
+    return window_at(h, x, y);
+}
+
+uint32_t wmwl_test_scene_surface_at(uint64_t handle, int32_t x, int32_t y) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0u;
+    WmwlSurface *s = surface_at(h, x, y);
+    return s != NULL ? s->id : 0u;
+}
+
 struct wl_resource *output_res_for_client(WmwlHost *h, struct wl_client *client) {
     WmwlOutputRes *o;
     wl_list_for_each(o, &h->output_resources, link) {

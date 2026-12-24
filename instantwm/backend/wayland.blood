@@ -91,6 +91,14 @@ pub const WM_PROP_TRANSIENT: u32 = 16
 pub const WM_PROP_ACTIVATED: u32 = 32
 pub const WM_PROP_DIALOG: u32 = 64
 
+// Surface roles (mirror the WM_ROLE_* enum in wayland_host.h).
+pub const WM_ROLE_NONE: u32 = 0
+pub const WM_ROLE_TOPLEVEL: u32 = 1
+pub const WM_ROLE_POPUP: u32 = 2
+pub const WM_ROLE_LAYER: u32 = 3
+pub const WM_ROLE_SUBSURFACE: u32 = 4
+pub const WM_ROLE_LOCK: u32 = 5
+
 // ---------------------------------------------------------------------------
 // Wire structs (must match wayland_host.c field for field)
 // ---------------------------------------------------------------------------
@@ -1184,6 +1192,103 @@ pub fn lock_focus_allowed(locked: bool, lock_surface: u32, requested: u32) -> bo
     lock_surface != 0u32 && requested == lock_surface
 }
 
+/// C entry point (wayland_desktop.c): the host reports whether a lock is
+/// active and the first usable lock surface; Blood decides the focus target.
+@c_fn("wmwl_lock_focus")
+pub fn lock_focus_host(locked: u32, lock_surface: u32, requested: u32) -> u32 {
+    lock_keyboard_target(locked != 0u32, lock_surface, requested)
+}
+
+// ---------------------------------------------------------------------------
+// Popup grab tree membership (pure)
+// ---------------------------------------------------------------------------
+
+/// One surface in the popup-parent table reported by the host. `parent` and
+/// `popup_parent` are 1-based indices into the node list (0 = none).
+@repr(C) @derive(Copy)
+pub struct WmwlPopupNode {
+    pub id: u32,
+    pub role: u32,
+    pub parent: u32,
+    pub popup_parent: u32,
+}
+
+pub fn WmwlPopupNode.zero() -> WmwlPopupNode {
+    WmwlPopupNode { id: 0u32, role: 0u32, parent: 0u32, popup_parent: 0u32 }
+}
+
+/// The root of the popup chain starting at 1-based `target`: follow
+/// popup_parent links while they exist (popup_root in wayland_xdg.c).
+pub fn popup_root_index(target: u32, nodes: [WmwlPopupNode]) -> u32 {
+    if target == 0u32 || target > nodes.len().to_u32() { return 0u32 }
+    let cur = target
+    let steps: u64 = 0u64
+    while cur != 0u32 && steps <= nodes.len() {
+        if cur > nodes.len().to_u32() { return 0u32 }
+        let node = nodes[(cur - 1u32).to_u64()]
+        let p = node.popup_parent
+        if p == 0u32 { return cur }
+        cur = p
+        steps += 1u64
+    }
+    cur
+}
+
+/// Is the 1-based `target` inside the grab tree rooted at 1-based `grab`?
+/// A zero grab means no grab (everything is inside); otherwise walk from
+/// target through subsurfaces (surface parent) and popups (popup_parent)
+/// until the grab node is reached. Mirrors popup_within_grab in
+/// wayland_xdg.c / popup_member_ref there.
+pub fn popup_grab_member(grab: u32, target: u32, nodes: [WmwlPopupNode]) -> bool {
+    if grab == 0u32 { return true }
+    let cur = target
+    let steps: u64 = 0u64
+    while cur != 0u32 && steps <= nodes.len() {
+        if cur == grab { return true }
+        if nodes.len() == 0u64 || cur > nodes.len().to_u32() { return false }
+        let node = nodes[(cur - 1u32).to_u64()]
+        cur = if node.role == WM_ROLE_SUBSURFACE { node.parent } else { node.popup_parent }
+        steps += 1u64
+    }
+    false
+}
+
+/// C entry point (wayland_xdg.c): the host reports the surface-parent table
+/// and the grab/target indices; Blood decides membership.
+@c_fn("wmwl_popup_within_grab")
+pub fn popup_within_grab_host(grab: u32, target: u32, nodes: [WmwlPopupNode]) -> u32 {
+    if popup_grab_member(grab, target, nodes) { 1u32 } else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// xkb modifier state -> X11 modifier mask (pure)
+// ---------------------------------------------------------------------------
+
+/// xkb effective modifier booleans -> X11 modifier mask bits (shift=1,
+/// caps=2, ctrl=4, mod1=8, mod2=16, mod3=32, mod4=64, mod5=128). The host
+/// strips NumLock from Mod2 before reporting, as documented in wayland_input.c.
+pub fn x11_mods_mask(shift: bool, caps: bool, ctrl: bool, mod1: bool,
+                     mod2: bool, mod3: bool, mod4: bool, mod5: bool) -> u16 {
+    let m: u16 = 0u16
+    if shift { m |= 1u16 }
+    if caps { m |= 2u16 }
+    if ctrl { m |= 4u16 }
+    if mod1 { m |= 8u16 }
+    if mod2 { m |= 16u16 }
+    if mod3 { m |= 32u16 }
+    if mod4 { m |= 64u16 }
+    if mod5 { m |= 128u16 }
+    m
+}
+
+/// C entry point (wayland_input.c): eight raw modifier booleans -> mask.
+@c_fn("wmwl_mods_mask")
+pub fn mods_mask_host(shift: u32, caps: u32, ctrl: u32, mod1: u32,
+                      mod2: u32, mod3: u32, mod4: u32, mod5: u32) -> u32 {
+    x11_mods_mask(shift != 0u32, caps != 0u32, ctrl != 0u32, mod1 != 0u32,
+                  mod2 != 0u32, mod3 != 0u32, mod4 != 0u32, mod5 != 0u32).to_u32()
+}
+
 // ---------------------------------------------------------------------------
 // Capture buffer layout (pure)
 // ---------------------------------------------------------------------------
@@ -1413,6 +1518,12 @@ pub extern service WlHost {
     /// Mapped layer surfaces in stacking order with their raw reservation
     /// inputs; feed them to `layer_reserves` + `layer_work_area`.
     fn layer_infos(handle: u64, mut out: [WmwlLayerInfo]) -> u32 = "wmwl_layer_infos"
+    /// Raw scene snapshot (bars, layers, stack, popups in host list order)
+    /// for the Blood hit-test model in wayland_scene.blood.
+    fn scene_snapshot(handle: u64, mut out: [WmwlSceneItem]) -> u32 = "wmwl_scene_snapshot"
+    /// Live C hit test at a point, compared with scene_window_hit/scene_surface_hit.
+    fn test_scene_window_at(handle: u64, x: i32, y: i32) -> u32 = "wmwl_test_scene_window_at"
+    fn test_scene_surface_at(handle: u64, x: i32, y: i32) -> u32 = "wmwl_test_scene_surface_at"
     /// Output scale advertised to clients (>= 1).
     fn output_scale(handle: u64) -> i32 = "wmwl_output_scale"
     /// 1 while a session lock client holds the session.
@@ -1438,6 +1549,15 @@ pub extern service WlHost {
     fn set_hooks(buffer_mode: std.ffi.CFn<fn(u32, u32, u32) -> u32>,
                  idle: std.ffi.CFn<fn(u64, u64, u64, u32, u32) -> u64>,
                  fractional: std.ffi.CFn<fn(i32) -> i32>) = "wmwl_set_hooks"
+    @c_symbol("wmwl_mods_mask")
+    fn mods_mask_ref() -> std.ffi.CFn<fn(u32, u32, u32, u32, u32, u32, u32, u32) -> u32>
+    fn set_mod_hooks(mods: std.ffi.CFn<fn(u32, u32, u32, u32, u32, u32, u32, u32) -> u32>) = "wmwl_set_mod_hooks"
+    @c_symbol("wmwl_lock_focus")
+    fn lock_focus_ref() -> std.ffi.CFn<fn(u32, u32, u32) -> u32>
+    fn set_lock_hooks(lock: std.ffi.CFn<fn(u32, u32, u32) -> u32>) = "wmwl_set_lock_hooks"
+    @c_symbol("wmwl_popup_within_grab")
+    fn popup_member_ref() -> std.ffi.CFn<fn(u32, u32, [WmwlPopupNode]) -> u32>
+    fn set_popup_hooks(popup: std.ffi.CFn<fn(u32, u32, [WmwlPopupNode]) -> u32>) = "wmwl_set_popup_hooks"
     @c_symbol("wmwl_cursor_shape")
     fn cursor_shape_ref() -> std.ffi.CFn<fn(u32) -> u32>
     @c_symbol("wmwl_cursor_kind")
@@ -1563,6 +1683,22 @@ pub extern service WlHost {
     /// Destroying a focused surface sends exactly one leave per device, with
     /// a real surface (never NULL).
     fn test_leave_once(handle: u64) -> i32 = "wmwl_test_leave_once"
+    /// Build/tear down a small multi-layer/toplevel/popup scene for the
+    /// hit-test model test.
+    fn test_scene_build(handle: u64) -> i32 = "wmwl_test_scene_build"
+    fn test_scene_release(handle: u64) = "wmwl_test_scene_release"
+    /// Drive attach/commit/fifo-hold permutations through a real client and
+    /// return the live surface snapshots for wayland_commit.blood.
+    fn test_commit_trace(handle: u64, mut out: [WmwlCommitSnapshot]) -> i32 = "wmwl_test_commit_trace"
+    /// Pure C modifier table reference (bit flags are the eight booleans).
+    fn test_mods_mask(flags: u32) -> u32 = "wmwl_test_mods_mask"
+    fn test_mods_mask_fallback(flags: u32) -> u32 = "wmwl_test_mods_mask_fallback"
+    /// Pure C lock-focus reference and hook path.
+    fn test_lock_focus(locked: u32, lock_surface: u32, requested: u32) -> u32 = "wmwl_test_lock_focus"
+    fn test_lock_focus_fallback(locked: u32, lock_surface: u32, requested: u32) -> u32 = "wmwl_test_lock_focus_fallback"
+    /// Pure C popup-membership reference and hook path over a node table.
+    fn test_popup_member(grab: u32, target: u32, nodes: [WmwlPopupNode]) -> i32 = "wmwl_test_popup_member"
+    fn test_popup_member_fallback(grab: u32, target: u32, nodes: [WmwlPopupNode]) -> i32 = "wmwl_test_popup_member_fallback"
     /// The parent-compositor environment for spawned clients: WAYLAND_DISPLAY
     /// is this host's socket and DISPLAY is cleared while the host is open.
     fn test_child_env(handle: u64) -> i32 = "wmwl_test_child_env"
@@ -1625,5 +1761,8 @@ pub fn host_hooks_install() -> u64 needs { WlHost } {
                      WlHost.fractional_scale_ref())
     WlHost.set_cursor_hooks(WlHost.cursor_shape_ref(), WlHost.cursor_kind_ref(),
                             WlHost.cursor_kind_builtin_ref(), WlHost.cursor_name_ref())
+    WlHost.set_mod_hooks(WlHost.mods_mask_ref())
+    WlHost.set_lock_hooks(WlHost.lock_focus_ref())
+    WlHost.set_popup_hooks(WlHost.popup_member_ref())
     1u64
 }

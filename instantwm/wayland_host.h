@@ -210,6 +210,69 @@ typedef struct WmwlLayerInfo {
     int32_t margin_top, margin_bottom, margin_left, margin_right;
 } WmwlLayerInfo;
 
+/* One entry in the scene snapshot used by the Blood hit-test model. Kinds:
+ * 0 bar, 1 layer, 2 toplevel, 3 popup. The mapped bits mirror the host's
+ * visibility predicate (bit 0 wm_mapped, bit 1 layer_mapped, bit 2 has
+ * buffer). Mirrors WmwlSceneItem in wayland_scene.blood. */
+typedef struct WmwlSceneItem {
+    uint32_t id;
+    uint32_t kind;
+    uint32_t layer;      /* layer index for kind 1 */
+    uint32_t order;      /* index in the host list, 0 = head */
+    uint32_t role;
+    uint32_t mapped;
+    int32_t sx, sy, sw, sh;
+    int32_t bw, bh;
+} WmwlSceneItem;
+
+enum {
+    WM_SCENE_BAR = 0,
+    WM_SCENE_LAYER,
+    WM_SCENE_TOPLEVEL,
+    WM_SCENE_POPUP,
+};
+
+enum {
+    WM_SCENE_MAPPED_WM = 1u,
+    WM_SCENE_MAPPED_LAYER = 2u,
+    WM_SCENE_HAS_BUFFER = 4u,
+};
+
+/* One surface's observable commit state. The live C state machine in
+ * wayland_surface.c is the hot path; the pure model in wayland_commit.blood
+ * is cross-checked against snapshots of this record by the native test. */
+typedef struct WmwlCommitSnapshot {
+    uint32_t role;
+    uint32_t buffer;           /* token: 0 none, 1.. test buffers */
+    uint32_t held_prev;
+    uint32_t pending_buffer;
+    uint32_t attach_pending;
+    uint32_t ever_committed;
+    uint32_t map_requested;
+    uint32_t wm_mapped;
+    uint32_t drawable;
+    uint32_t configured;
+    uint32_t popup_configured;
+    uint32_t popup_listed;
+    uint32_t layer_mapped;
+    uint32_t layer_configured;
+    uint32_t xwl_serial_valid;
+    uint32_t xwl_serial_pending_valid;
+    uint32_t has_geometry;
+    int32_t geo_x, geo_y, geo_w, geo_h;
+    int32_t sx, sy, sw, sh;
+    int32_t bw, bh;
+} WmwlCommitSnapshot;
+
+/* One surface in a popup-parent table used by the Blood popup-grab model.
+ * `parent` and `popup_parent` are 1-based indices into the table (0 none). */
+typedef struct WmwlPopupNode {
+    uint32_t id;
+    uint32_t role;
+    uint32_t parent;
+    uint32_t popup_parent;
+} WmwlPopupNode;
+
 typedef struct WmwlProps {
     uint32_t win;
     uint32_t parent;
@@ -1008,6 +1071,9 @@ WmwlBar *bar_by_id(WmwlHost *h, uint32_t id);
 struct wl_client *surface_client(WmwlSurface *s);
 WmwlSurface *surface_at(WmwlHost *h, int32_t x, int32_t y);
 uint32_t window_at(WmwlHost *h, int32_t x, int32_t y);
+uint32_t wmwl_scene_snapshot(uint64_t handle, WmwlSceneItem *out, size_t out_len);
+uint32_t wmwl_test_scene_window_at(uint64_t handle, int32_t x, int32_t y);
+uint32_t wmwl_test_scene_surface_at(uint64_t handle, int32_t x, int32_t y);
 struct wl_resource *output_res_for_client(WmwlHost *h, struct wl_client *client);
 void output_send_mode(WmwlHost *h);
 uint64_t wmwl_open(const uint8_t *name, size_t name_len);
@@ -1041,6 +1107,12 @@ typedef int32_t (*WmwlFractionalScaleFn)(int32_t scale);
 typedef uint32_t (*WmwlCursorShapeFn)(uint32_t shape);
 typedef uint32_t (*WmwlCursorKindFn)(uint32_t shape);
 typedef int32_t (*WmwlCursorNameFn)(uint32_t kind, uint32_t index, uint8_t *out, size_t cap);
+typedef uint32_t (*WmwlModsMaskFn)(uint32_t shift, uint32_t caps, uint32_t ctrl,
+                                   uint32_t mod1, uint32_t mod2, uint32_t mod3,
+                                   uint32_t mod4, uint32_t mod5);
+typedef uint32_t (*WmwlLockFocusFn)(uint32_t locked, uint32_t lock_surface, uint32_t requested);
+typedef uint32_t (*WmwlPopupMemberFn)(uint32_t grab_idx, uint32_t target_idx,
+                                      const WmwlPopupNode *nodes, size_t nodes_len);
 extern WmwlBufferModeFn g_wmwl_buffer_mode;
 extern WmwlIdleDecideFn g_wmwl_idle_decide;
 extern WmwlFractionalScaleFn g_wmwl_fractional_scale;
@@ -1048,10 +1120,16 @@ extern WmwlCursorShapeFn g_wmwl_cursor_shape;
 extern WmwlCursorKindFn g_wmwl_cursor_kind;
 extern WmwlCursorKindFn g_wmwl_cursor_kind_builtin;
 extern WmwlCursorNameFn g_wmwl_cursor_name;
+extern WmwlModsMaskFn g_wmwl_mods_mask;
+extern WmwlLockFocusFn g_wmwl_lock_focus;
+extern WmwlPopupMemberFn g_wmwl_popup_member;
 void wmwl_set_hooks(WmwlBufferModeFn buffer_mode, WmwlIdleDecideFn idle,
                     WmwlFractionalScaleFn fractional);
 void wmwl_set_cursor_hooks(WmwlCursorShapeFn shape, WmwlCursorKindFn kind,
                           WmwlCursorKindFn kind_builtin, WmwlCursorNameFn name);
+void wmwl_set_mod_hooks(WmwlModsMaskFn mods);
+void wmwl_set_lock_hooks(WmwlLockFocusFn lock);
+void wmwl_set_popup_hooks(WmwlPopupMemberFn popup);
 
 /* --- wayland_surface.c: wl_surface/compositor/region state plus subcompositor/subsurfaces --- */
 void surface_send_frame_done(WmwlSurface *s, uint32_t time);
@@ -1075,6 +1153,10 @@ void toplevel_configure_send(WmwlSurface *s);
 void popup_place(WmwlSurface *s);
 void popup_configure_send(WmwlSurface *s);
 int popup_within_grab(WmwlHost *h, WmwlSurface *s);
+int32_t wmwl_test_popup_member(uint32_t grab_idx, uint32_t target_idx,
+                               const WmwlPopupNode *nodes, size_t nodes_len);
+int32_t wmwl_test_popup_member_fallback(uint32_t grab_idx, uint32_t target_idx,
+                                        const WmwlPopupNode *nodes, size_t nodes_len);
 void popup_grab_end(WmwlHost *h, int dismissed);
 void popup_grab_forget(WmwlHost *h, WmwlSurface *s);
 void popup_dismiss_tree(WmwlHost *h, WmwlSurface *root);
@@ -1103,6 +1185,8 @@ void seat_bind(struct wl_client *client, void *data, uint32_t version, uint32_t 
 void xkb_teardown(WmwlHost *h);
 int32_t wmwl_pointer_location(uint64_t handle, WmwlPoint *out);
 uint32_t wmwl_numlock_mask(uint64_t handle);
+uint32_t wmwl_test_mods_mask(uint32_t flags);
+uint32_t wmwl_test_mods_mask_fallback(uint32_t flags);
 int32_t wmwl_warp_pointer(uint64_t handle, int32_t x, int32_t y);
 int32_t wmwl_test_inject_key(uint64_t handle, uint32_t keycode, int32_t pressed);
 int32_t wmwl_test_inject_pointer(uint64_t handle, int32_t x, int32_t y, uint32_t button, int32_t pressed);
@@ -1120,6 +1204,8 @@ void idle_notifier_bind(struct wl_client *client, void *data, uint32_t version, 
 void session_lock_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void screencopy_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 uint32_t wmwl_layer_infos(uint64_t handle, WmwlLayerInfo *out, size_t out_len);
+uint32_t wmwl_test_lock_focus(uint32_t locked, uint32_t lock_surface, uint32_t requested);
+uint32_t wmwl_test_lock_focus_fallback(uint32_t locked, uint32_t lock_surface, uint32_t requested);
 int32_t wmwl_session_locked(uint64_t handle);
 int32_t wmwl_idle_inhibited(uint64_t handle);
 
@@ -1299,6 +1385,9 @@ int32_t wmwl_test_popup_placement(uint64_t handle, WmwlRect *out);
 int32_t wmwl_test_offset_buffer(uint64_t handle);
 int32_t wmwl_test_window_geometry(uint64_t handle);
 int32_t wmwl_test_leave_once(uint64_t handle);
+int32_t wmwl_test_scene_build(uint64_t handle);
+void wmwl_test_scene_release(uint64_t handle);
+int32_t wmwl_test_commit_trace(uint64_t handle, WmwlCommitSnapshot *out, size_t out_len);
 int32_t wmwl_test_layer_zone(uint64_t handle, WmwlLayerInfo *out, size_t out_len);
 int32_t wmwl_test_layer_focus(uint64_t handle);
 int32_t wmwl_test_layer_focus_policy(uint32_t layer, uint32_t interactivity, int32_t mapped, int32_t user);

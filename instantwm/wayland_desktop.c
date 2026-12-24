@@ -460,13 +460,46 @@ void idle_notifier_bind(struct wl_client *client, void *data, uint32_t version, 
  * live in the Structures section (the renderer needs them).
  */
 
+/* Blood owns the lock-focus policy (lock_keyboard_target in wayland.blood):
+ * the host reports whether a lock is active and the first usable lock
+ * surface; the hook decides the target. A NULL hook keeps the C rule. */
+WmwlLockFocusFn g_wmwl_lock_focus = NULL;
+
+void wmwl_set_lock_hooks(WmwlLockFocusFn lock) {
+    g_wmwl_lock_focus = lock;
+}
+
+static uint32_t lock_focus_ref(uint32_t locked, uint32_t lock_surface, uint32_t requested) {
+    return locked != 0u ? lock_surface : requested;
+}
+
+static uint32_t lock_focus_decide(uint32_t locked, uint32_t lock_surface, uint32_t requested) {
+    if (g_wmwl_lock_focus != NULL) return g_wmwl_lock_focus(locked, lock_surface, requested);
+    return lock_focus_ref(locked, lock_surface, requested);
+}
+
+uint32_t wmwl_test_lock_focus(uint32_t locked, uint32_t lock_surface, uint32_t requested) {
+    return lock_focus_decide(locked, lock_surface, requested);
+}
+
+uint32_t wmwl_test_lock_focus_fallback(uint32_t locked, uint32_t lock_surface, uint32_t requested) {
+    return lock_focus_ref(locked, lock_surface, requested);
+}
+
 static void lock_update_focus(WmwlHost *h) {
-    WmwlSurface *want = NULL;
-    if (h->session_lock != NULL && h->session_lock->active) {
+    WmwlSurface *candidate = NULL;
+    uint32_t active = h->session_lock != NULL && h->session_lock->active ? 1u : 0u;
+    if (active != 0u) {
         WmwlLockSurface *ls;
         wl_list_for_each(ls, &h->session_lock->surfaces, link) {
-            if (ls->surface != NULL && ls->surface->resource != NULL) { want = ls->surface; break; }
+            if (ls->surface != NULL && ls->surface->resource != NULL) { candidate = ls->surface; break; }
         }
+    }
+    uint32_t target = lock_focus_decide(active, candidate != NULL ? candidate->id : 0u, 0u);
+    WmwlSurface *want = NULL;
+    if (target != 0u) {
+        if (candidate != NULL && candidate->id == target) want = candidate;
+        else want = surface_by_id(h, target);
     }
     h->lock_focus = want;
     keyboard_focus_update(h);

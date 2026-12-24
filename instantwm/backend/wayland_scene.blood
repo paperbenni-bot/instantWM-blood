@@ -1,0 +1,167 @@
+namespace instantwm
+
+// Scene hit testing: the pure mirror of wayland_core.c bar_at /
+// surface_visible_at / surface_at / window_at. The live C path stays C
+// (hot path); the native test snapshots the host scene into WmwlSceneItem
+// records and compares both implementations over a layout grid.
+
+pub const WM_SCENE_BAR: u32 = 0
+pub const WM_SCENE_LAYER: u32 = 1
+pub const WM_SCENE_TOPLEVEL: u32 = 2
+pub const WM_SCENE_POPUP: u32 = 3
+
+pub const WM_SCENE_MAPPED_WM: u32 = 1
+pub const WM_SCENE_MAPPED_LAYER: u32 = 2
+pub const WM_SCENE_HAS_BUFFER: u32 = 4
+
+/// One raw scene entry from the host snapshot. Mirrors WmwlSceneItem in
+/// wayland_host.h field for field.
+@repr(C) @derive(Copy)
+pub struct WmwlSceneItem {
+    pub id: u32,
+    pub kind: u32,
+    pub layer: u32,
+    pub order: u32,
+    pub role: u32,
+    pub mapped: u32,
+    pub sx: i32,
+    pub sy: i32,
+    pub sw: i32,
+    pub sh: i32,
+    pub bw: i32,
+    pub bh: i32,
+}
+
+pub fn WmwlSceneItem.zero() -> WmwlSceneItem {
+    WmwlSceneItem {
+        id: 0u32, kind: 0u32, layer: 0u32, order: 0u32, role: 0u32, mapped: 0u32,
+        sx: 0i32, sy: 0i32, sw: 0i32, sh: 0i32, bw: 0i32, bh: 0i32,
+    }
+}
+
+fn scene_bar_contains(it: WmwlSceneItem, x: i32, y: i32) -> bool {
+    if it.kind != WM_SCENE_BAR { return false }
+    x >= it.sx && x < it.sx + it.sw && y >= it.sy && y < it.sy + it.sh
+}
+
+/// Visibility predicate: mapped/layer/popup/lock with a buffer, then the
+/// logical rectangle (or buffer size when the WM size is unset). Mirrors
+/// surface_visible_at in wayland_core.c.
+pub fn scene_surface_visible(it: WmwlSceneItem, x: i32, y: i32) -> bool {
+    let wm_mapped = (it.mapped & WM_SCENE_MAPPED_WM) != 0u32
+    let layer_mapped = (it.mapped & WM_SCENE_MAPPED_LAYER) != 0u32
+    let popup_like = it.role == WM_ROLE_POPUP || it.role == WM_ROLE_LOCK
+    if !wm_mapped && !layer_mapped && !popup_like { return false }
+    if (it.mapped & WM_SCENE_HAS_BUFFER) == 0u32 { return false }
+    let w = if it.sw > 0i32 { it.sw } else { it.bw }
+    let ht = if it.sh > 0i32 { it.sh } else { it.bh }
+    x >= it.sx && x < it.sx + w && y >= it.sy && y < it.sy + ht
+}
+
+/// First bar in host order containing the point, or 0.
+pub fn scene_bar_hit(items: [WmwlSceneItem], count: u64, x: i32, y: i32) -> u32 {
+    let best_id: u32 = 0u32
+    let best_ord: u32 = 0u32
+    let have: bool = false
+    let i: u64 = 0u64
+    while i < count && i < items.len() {
+        let it = items[i]
+        if scene_bar_contains(it, x, y) {
+            if !have || it.order < best_ord {
+                have = true
+                best_id = it.id
+                best_ord = it.order
+            }
+        }
+        i += 1u64
+    }
+    best_id
+}
+
+fn scene_layer_phase(items: [WmwlSceneItem], count: u64, layer: u32,
+                     x: i32, y: i32) -> u32 {
+    // Layer lists are painted head to tail, so the tail (highest order) is
+    // on top and is hit first (wl_list_for_each_reverse in C).
+    let best_id: u32 = 0u32
+    let best_ord: u32 = 0u32
+    let have: bool = false
+    let i: u64 = 0u64
+    while i < count && i < items.len() {
+        let it = items[i]
+        if it.kind == WM_SCENE_LAYER && it.layer == layer && scene_surface_visible(it, x, y) {
+            if !have || it.order > best_ord {
+                have = true
+                best_id = it.id
+                best_ord = it.order
+            }
+        }
+        i += 1u64
+    }
+    best_id
+}
+
+fn scene_toplevel_phase(items: [WmwlSceneItem], count: u64, x: i32, y: i32) -> u32 {
+    // Stack list head is topmost; order 0 is hit first.
+    let best_id: u32 = 0u32
+    let best_ord: u32 = 0u32
+    let have: bool = false
+    let i: u64 = 0u64
+    while i < count && i < items.len() {
+        let it = items[i]
+        if it.kind == WM_SCENE_TOPLEVEL && scene_surface_visible(it, x, y) {
+            if !have || it.order < best_ord {
+                have = true
+                best_id = it.id
+                best_ord = it.order
+            }
+        }
+        i += 1u64
+    }
+    best_id
+}
+
+fn scene_popup_phase(items: [WmwlSceneItem], count: u64, x: i32, y: i32) -> u32 {
+    // Popups list is hit in reverse: the newest (tail, highest order) wins.
+    let best_id: u32 = 0u32
+    let best_ord: u32 = 0u32
+    let have: bool = false
+    let i: u64 = 0u64
+    while i < count && i < items.len() {
+        let it = items[i]
+        if it.kind == WM_SCENE_POPUP && scene_surface_visible(it, x, y) {
+            if !have || it.order > best_ord {
+                have = true
+                best_id = it.id
+                best_ord = it.order
+            }
+        }
+        i += 1u64
+    }
+    best_id
+}
+
+/// Topmost client surface under the point, or 0. Bars occlude clients
+/// (surface_at returns NULL when a bar covers the point).
+pub fn scene_surface_hit(items: [WmwlSceneItem], count: u64, x: i32, y: i32) -> u32 {
+    if scene_bar_hit(items, count, x, y) != 0u32 { return 0u32 }
+    let hit = scene_layer_phase(items, count, 3u32, x, y)
+    if hit != 0u32 { return hit }
+    let hit2 = scene_layer_phase(items, count, 2u32, x, y)
+    if hit2 != 0u32 { return hit2 }
+    let top = scene_toplevel_phase(items, count, x, y)
+    if top != 0u32 { return top }
+    let pop = scene_popup_phase(items, count, x, y)
+    if pop != 0u32 { return pop }
+    let low = scene_layer_phase(items, count, 1u32, x, y)
+    if low != 0u32 { return low }
+    let low0 = scene_layer_phase(items, count, 0u32, x, y)
+    if low0 != 0u32 { return low0 }
+    0u32
+}
+
+/// window_at in wayland_core.c: a bar id wins, else the topmost surface id.
+pub fn scene_window_hit(items: [WmwlSceneItem], count: u64, x: i32, y: i32) -> u32 {
+    let bar = scene_bar_hit(items, count, x, y)
+    if bar != 0u32 { return bar }
+    scene_surface_hit(items, count, x, y)
+}

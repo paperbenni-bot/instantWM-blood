@@ -3130,3 +3130,258 @@ out:
     tc_close(c);
     return rc;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Wave 5: scene hit-test fixture, commit trace and popup model hooks          */
+/* ------------------------------------------------------------------------- */
+
+/* The scene fixture keeps one in-process client connected so its surfaces
+ * stay alive while the native test snapshots the scene and probes points. */
+static TClient *g_scene_client = NULL;
+
+void wmwl_test_scene_release(uint64_t handle) {
+    (void)handle;
+    if (g_scene_client != NULL) {
+        tc_close(g_scene_client);
+        g_scene_client = NULL;
+    }
+}
+
+static int tc_attach_commit(TClient *c, struct wl_surface *surf, int32_t w, int32_t ht) {
+    struct wl_buffer *buf = tc_shm_buffer(c, w, ht, NULL);
+    if (buf == NULL) return 0;
+    wl_surface_attach(surf, buf, 0, 0);
+    wl_surface_damage(surf, 0, 0, w, ht);
+    wl_surface_commit(surf);
+    tc_pump(c, 4);
+    return 1;
+}
+
+int32_t wmwl_test_scene_build(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    wmwl_test_scene_release(handle);
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    g_scene_client = c;
+    if (c->compositor == NULL || c->xdg == NULL || c->layer_shell == NULL || c->shm == NULL) return 0;
+    uint32_t bar = wmwl_create_bar(handle, 0, 0, h->width, 10);
+    if (bar == 0) return 0;
+    /* Background and bottom layers; top and overlay layers sit below the bar
+     * after the per-tick arrangement, and a second overlay is mapped later so
+     * the tail of that layer list is on top. */
+    TLayer l0 = { 0 }, l1 = { 0 }, l2 = { 0 }, l3 = { 0 }, l4 = { 0 };
+    if (!tc_layer_map(c, 1u | 4u, -1, 6, 0u, 0u, &l0)) return 0;
+    if (!tc_layer_map(c, 2u | 4u, -1, 8, 1u, 0u, &l1)) return 0;
+    if (!tc_layer_map(c, 1u | 4u, -1, 16, 2u, 0u, &l2)) return 0;
+    if (!tc_layer_map(c, 1u | 4u, -1, 24, 3u, 0u, &l3)) return 0;
+    if (!tc_layer_map(c, 1u | 4u, -1, 18, 3u, 0u, &l4)) return 0;
+    /* Two overlapping toplevels with buffers, mapped in stack order A then B
+     * (B becomes the topmost stack entry). */
+    TMapWin a, b;
+    if (!tc_map_toplevel(c, 8, 12, 32, 24, &a)) return 0;
+    if (!tc_attach_commit(c, a.surf, 32, 24)) return 0;
+    if (!tc_map_toplevel(c, 20, 18, 32, 24, &b)) return 0;
+    if (!tc_attach_commit(c, b.surf, 32, 24)) return 0;
+    /* One mapped popup over toplevel A. */
+    struct wl_surface *psurf = wl_compositor_create_surface(c->compositor);
+    struct xdg_surface *pxs = xdg_wm_base_get_xdg_surface(c->xdg, psurf);
+    TWin btw;
+    memset(&btw, 0, sizeof btw);
+    xdg_surface_add_listener(pxs, &tc_xs_listener, &btw);
+    struct xdg_positioner *pos = xdg_wm_base_create_positioner(c->xdg);
+    xdg_positioner_set_size(pos, 16, 16);
+    xdg_positioner_set_anchor_rect(pos, 4, 4, 8, 8);
+    xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+    xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+    TPopup pu;
+    memset(&pu, 0, sizeof pu);
+    struct xdg_popup *pop = xdg_surface_get_popup(pxs, a.xs, pos);
+    xdg_popup_add_listener(pop, &tc_popup_listener, &pu);
+    xdg_positioner_destroy(pos);
+    wl_surface_commit(psurf);
+    tc_pump(c, 12);
+    if (!tc_attach_commit(c, psurf, 16, 16)) return 0;
+    tc_pump(c, 4);
+    if (wl_list_empty(&h->popups)) return 0;
+    return 1;
+}
+
+/* Snapshot one live surface in the shape the Blood commit model consumes. */
+static uint32_t commit_token_of(WmwlBuffer *b, WmwlBuffer **tokens) {
+    if (b == NULL) return 0u;
+    for (uint32_t i = 1u; i <= 3u; i++) {
+        if (tokens[i] == b) return i;
+    }
+    return 0u;
+}
+
+static void commit_fill_snapshot(WmwlSurface *s, WmwlBuffer **tokens, WmwlCommitSnapshot *out) {
+    memset(out, 0, sizeof *out);
+    out->role = (uint32_t)s->role;
+    out->buffer = commit_token_of(s->buffer, tokens);
+    out->held_prev = commit_token_of(s->held_prev, tokens);
+    out->pending_buffer = commit_token_of(s->pending_buffer, tokens);
+    out->attach_pending = s->attach_pending ? 1u : 0u;
+    out->ever_committed = s->ever_committed ? 1u : 0u;
+    out->map_requested = s->map_requested ? 1u : 0u;
+    out->wm_mapped = s->wm_mapped ? 1u : 0u;
+    out->drawable = s->drawable ? 1u : 0u;
+    out->configured = s->configured ? 1u : 0u;
+    out->popup_configured = s->popup_configured ? 1u : 0u;
+    out->popup_listed = !wl_list_empty(&s->link_popup) ? 1u : 0u;
+    out->layer_mapped = s->layer_mapped ? 1u : 0u;
+    out->layer_configured = s->layer_configured ? 1u : 0u;
+    out->xwl_serial_valid = s->xwl_serial_valid ? 1u : 0u;
+    out->xwl_serial_pending_valid = s->xwl_serial_pending_valid ? 1u : 0u;
+    out->has_geometry = s->has_geometry ? 1u : 0u;
+    out->geo_x = s->geo_x;
+    out->geo_y = s->geo_y;
+    out->geo_w = s->geo_w;
+    out->geo_h = s->geo_h;
+    out->sx = s->sx;
+    out->sy = s->sy;
+    out->sw = s->sw;
+    out->sh = s->sh;
+    out->bw = s->bw;
+    out->bh = s->bh;
+}
+
+static struct wl_buffer *trace_make_buffer(TClient *c, WmwlHost *h, int32_t w, int32_t ht,
+                                           WmwlBuffer **slot) {
+    struct wl_list *old_head = h->buffers.next;
+    struct wl_buffer *proxy = tc_shm_buffer(c, w, ht, NULL);
+    if (proxy == NULL) return NULL;
+    tc_pump(c, 3);
+    if (h->buffers.next == old_head) return NULL;
+    WmwlBuffer *nb = NULL;
+    nb = wl_container_of(h->buffers.next, nb, link);
+    *slot = nb;
+    return proxy;
+}
+
+static void trace_xs_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
+    (void)data; (void)xs; (void)serial;
+}
+static const struct xdg_surface_listener trace_xs_listener = { .configure = trace_xs_configure };
+
+int32_t wmwl_test_commit_trace(uint64_t handle, WmwlCommitSnapshot *out, size_t out_len) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0 || out == NULL || out_len == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    size_t n = 0;
+    struct wl_surface *surf = NULL;
+    struct xdg_surface *xs = NULL;
+    struct xdg_toplevel *tl = NULL;
+    struct wl_buffer *a = NULL, *b = NULL, *cc = NULL;
+    WmwlBuffer *tokens[4] = { NULL, NULL, NULL, NULL };
+    struct wp_fifo_manager_v1 *fm = NULL;
+    struct wp_fifo_v1 *fifo = NULL;
+    if (c->compositor == NULL || c->xdg == NULL || c->shm == NULL) goto out;
+    a = trace_make_buffer(c, h, 64, 48, &tokens[1]);
+    b = trace_make_buffer(c, h, 48, 32, &tokens[2]);
+    cc = trace_make_buffer(c, h, 80, 40, &tokens[3]);
+    if (a == NULL || b == NULL || cc == NULL || tokens[1] == NULL || tokens[2] == NULL || tokens[3] == NULL) goto out;
+    fm = tc_bind(c, "wp_fifo_manager_v1", &wp_fifo_manager_v1_interface, 1);
+    if (fm == NULL) goto out;
+    surf = wl_compositor_create_surface(c->compositor);
+    xs = xdg_wm_base_get_xdg_surface(c->xdg, surf);
+    TWin tw;
+    memset(&tw, 0, sizeof tw);
+    xdg_surface_add_listener(xs, &trace_xs_listener, &tw);
+    tl = xdg_surface_get_toplevel(xs);
+    xdg_toplevel_add_listener(tl, &tc_tl_listener, &tw);
+    tc_pump(c, 4);
+    WmwlSurface *ds = NULL;
+    WmwlSurface *it;
+    wl_list_for_each(it, &h->surfaces, link) {
+        if (it->role == WM_ROLE_TOPLEVEL) { ds = it; break; }
+    }
+    if (ds == NULL) goto out;
+    fifo = wp_fifo_manager_v1_get_fifo(fm, surf);
+    tc_pump(c, 3);
+#define TRACE_SNAP() do { \
+        if (n < out_len) commit_fill_snapshot(ds, tokens, &out[n]); \
+        n++; \
+    } while (0)
+    /* 1-2: attach A, first commit (MAP_REQUEST, sizes come from the buffer). */
+    wl_surface_attach(surf, a, 0, 0);
+    wl_surface_damage(surf, 0, 0, 64, 48);
+    tc_pump(c, 3);
+    TRACE_SNAP();
+    wl_surface_commit(surf);
+    tc_pump(c, 3);
+    TRACE_SNAP();
+    /* 3: WM configures and maps the toplevel. */
+    wmwl_configure(handle, ds->id, 0, 0, 64, 48);
+    wmwl_map(handle, ds->id);
+    tc_pump(c, 3);
+    TRACE_SNAP();
+    /* 4-5: attach a different buffer, then commit it. */
+    wl_surface_attach(surf, b, 0, 0);
+    wl_surface_damage(surf, 0, 0, 48, 32);
+    tc_pump(c, 3);
+    TRACE_SNAP();
+    wl_surface_commit(surf);
+    tc_pump(c, 3);
+    TRACE_SNAP();
+    /* 6: attach C; 7: fifo hold keeps B current and puts C in pending_buffer. */
+    wl_surface_attach(surf, cc, 0, 0);
+    wl_surface_damage(surf, 0, 0, 80, 40);
+    tc_pump(c, 3);
+    TRACE_SNAP();
+    wp_fifo_v1_set_barrier(fifo);
+    wp_fifo_v1_wait_barrier(fifo);
+    wl_surface_commit(surf);
+    tc_pump(c, 3);
+    TRACE_SNAP();
+    /* 8-9: re-attach the current buffer B and hold that commit too
+     * (attach_same path: held_prev is B, pending_buffer becomes B). */
+    wl_surface_attach(surf, b, 0, 0);
+    wl_surface_damage(surf, 0, 0, 48, 32);
+    tc_pump(c, 3);
+    TRACE_SNAP();
+    wp_fifo_v1_wait_barrier(fifo);
+    wl_surface_commit(surf);
+    tc_pump(c, 3);
+    TRACE_SNAP();
+    /* 10-11: attach NULL withdraws the buffer; the held buffer is released. */
+    wl_surface_attach(surf, NULL, 0, 0);
+    tc_pump(c, 3);
+    TRACE_SNAP();
+    wl_surface_commit(surf);
+    tc_pump(c, 3);
+    TRACE_SNAP();
+    /* 12-13: attach A and commit while mapped: drawable again. */
+    wl_surface_attach(surf, a, 0, 0);
+    wl_surface_damage(surf, 0, 0, 64, 48);
+    tc_pump(c, 3);
+    TRACE_SNAP();
+    wl_surface_commit(surf);
+    tc_pump(c, 3);
+    TRACE_SNAP();
+    /* 14-16: WM unmap, a buffer commit while unmapped, then WM map again. */
+    wmwl_unmap(handle, ds->id);
+    tc_pump(c, 2);
+    TRACE_SNAP();
+    wl_surface_commit(surf);
+    tc_pump(c, 2);
+    TRACE_SNAP();
+    wmwl_map(handle, ds->id);
+    tc_pump(c, 2);
+    TRACE_SNAP();
+    if (n <= out_len) rc = (int32_t)n;
+    else rc = (int32_t)out_len;
+#undef TRACE_SNAP
+out:
+    if (fifo != NULL) wp_fifo_v1_destroy(fifo);
+    if (fm != NULL) wp_fifo_manager_v1_destroy(fm);
+    if (tl != NULL) xdg_toplevel_destroy(tl);
+    if (xs != NULL) xdg_surface_destroy(xs);
+    if (surf != NULL) wl_surface_destroy(surf);
+    tc_pump(c, 2);
+    tc_close(c);
+    return rc;
+}

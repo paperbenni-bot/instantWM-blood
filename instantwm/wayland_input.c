@@ -12,21 +12,71 @@
 /* xkb: keymap, state, modifier translation                                    */
 /* ------------------------------------------------------------------------- */
 
-uint16_t x11_mods_of(struct xkb_state *st) {
+/* Blood-callable modifier table hook (wayland.blood x11_mods_mask). The host
+ * reports the eight raw modifier booleans; callers keep this C fallback when
+ * no hook is installed yet. */
+WmwlModsMaskFn g_wmwl_mods_mask = NULL;
+
+void wmwl_set_mod_hooks(WmwlModsMaskFn mods) {
+    g_wmwl_mods_mask = mods;
+}
+
+static uint16_t x11_mods_mask_ref(uint32_t shift, uint32_t caps, uint32_t ctrl,
+                                  uint32_t mod1, uint32_t mod2, uint32_t mod3,
+                                  uint32_t mod4, uint32_t mod5) {
     uint16_t m = 0;
+    if (shift != 0u) m |= 1u;
+    if (caps != 0u) m |= 2u;
+    if (ctrl != 0u) m |= 4u;
+    if (mod1 != 0u) m |= 8u;
+    if (mod2 != 0u) m |= 16u;
+    if (mod3 != 0u) m |= 32u;
+    if (mod4 != 0u) m |= 64u;
+    if (mod5 != 0u) m |= 128u;
+    return m;
+}
+
+static uint16_t x11_mods_decide(uint32_t shift, uint32_t caps, uint32_t ctrl,
+                                uint32_t mod1, uint32_t mod2, uint32_t mod3,
+                                uint32_t mod4, uint32_t mod5) {
+    if (g_wmwl_mods_mask != NULL) {
+        return (uint16_t)(g_wmwl_mods_mask(shift, caps, ctrl, mod1, mod2,
+                                           mod3, mod4, mod5) & 0xFFFFu);
+    }
+    return x11_mods_mask_ref(shift, caps, ctrl, mod1, mod2, mod3, mod4, mod5);
+}
+
+uint16_t x11_mods_of(struct xkb_state *st) {
     if (st == NULL) return 0;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= 1u;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_EFFECTIVE) > 0) m |= 2u;
-    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) m |= 4u;
-    if (xkb_state_mod_name_is_active(st, "Mod1", XKB_STATE_MODS_EFFECTIVE) > 0) m |= 8u;
+    uint32_t shift = xkb_state_mod_name_is_active(st, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0 ? 1u : 0u;
+    uint32_t caps = xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_EFFECTIVE) > 0 ? 1u : 0u;
+    uint32_t ctrl = xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0 ? 1u : 0u;
+    uint32_t mod1 = xkb_state_mod_name_is_active(st, "Mod1", XKB_STATE_MODS_EFFECTIVE) > 0 ? 1u : 0u;
     /* NumLock usually lives on Mod2; the wayland backend reports numlock_mask
      * 0, so strip it here instead (documented). */
-    if (xkb_state_mod_name_is_active(st, "Mod2", XKB_STATE_MODS_EFFECTIVE) > 0
-        && xkb_state_mod_name_is_active(st, XKB_MOD_NAME_NUM, XKB_STATE_MODS_EFFECTIVE) <= 0) m |= 16u;
-    if (xkb_state_mod_name_is_active(st, "Mod3", XKB_STATE_MODS_EFFECTIVE) > 0) m |= 32u;
-    if (xkb_state_mod_name_is_active(st, "Mod4", XKB_STATE_MODS_EFFECTIVE) > 0) m |= 64u;
-    if (xkb_state_mod_name_is_active(st, "Mod5", XKB_STATE_MODS_EFFECTIVE) > 0) m |= 128u;
-    return m;
+    uint32_t mod2 = (xkb_state_mod_name_is_active(st, "Mod2", XKB_STATE_MODS_EFFECTIVE) > 0
+                     && xkb_state_mod_name_is_active(st, XKB_MOD_NAME_NUM, XKB_STATE_MODS_EFFECTIVE) <= 0) ? 1u : 0u;
+    uint32_t mod3 = xkb_state_mod_name_is_active(st, "Mod3", XKB_STATE_MODS_EFFECTIVE) > 0 ? 1u : 0u;
+    uint32_t mod4 = xkb_state_mod_name_is_active(st, "Mod4", XKB_STATE_MODS_EFFECTIVE) > 0 ? 1u : 0u;
+    uint32_t mod5 = xkb_state_mod_name_is_active(st, "Mod5", XKB_STATE_MODS_EFFECTIVE) > 0 ? 1u : 0u;
+    return x11_mods_decide(shift, caps, ctrl, mod1, mod2, mod3, mod4, mod5);
+}
+
+/* Native-test entries: flags bit i is the i-th raw modifier boolean
+ * (shift, caps, ctrl, mod1, mod2, mod3, mod4, mod5); the live entry goes
+ * through the Blood callback when installed, the fallback is the C table. */
+uint32_t wmwl_test_mods_mask(uint32_t flags) {
+    return (uint32_t)x11_mods_decide(flags & 1u, (flags >> 1) & 1u, (flags >> 2) & 1u,
+                                     (flags >> 3) & 1u, (flags >> 4) & 1u,
+                                     (flags >> 5) & 1u, (flags >> 6) & 1u,
+                                     (flags >> 7) & 1u);
+}
+
+uint32_t wmwl_test_mods_mask_fallback(uint32_t flags) {
+    return (uint32_t)x11_mods_mask_ref(flags & 1u, (flags >> 1) & 1u, (flags >> 2) & 1u,
+                                       (flags >> 3) & 1u, (flags >> 4) & 1u,
+                                       (flags >> 5) & 1u, (flags >> 6) & 1u,
+                                       (flags >> 7) & 1u);
 }
 
 static void keymap_refresh_string(WmwlHost *h) {

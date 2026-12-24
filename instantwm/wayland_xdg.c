@@ -235,9 +235,80 @@ static WmwlSurface *popup_root(WmwlSurface *s) {
     return cur;
 }
 
+/* Blood owns popup-grab membership (popup_grab_member in wayland.blood):
+ * the host reports the surface-parent table and the two endpoints; the hook
+ * walks the popup/subsurface chain. The C loop below is the NULL-hook fallback. */
+WmwlPopupMemberFn g_wmwl_popup_member = NULL;
+
+void wmwl_set_popup_hooks(WmwlPopupMemberFn popup) {
+    g_wmwl_popup_member = popup;
+}
+
+static int popup_member_ref(uint32_t grab_idx, uint32_t target_idx,
+                            const WmwlPopupNode *nodes, size_t nodes_len) {
+    if (grab_idx == 0u) return 1;
+    uint32_t cur = target_idx;
+    size_t steps = 0;
+    while (cur != 0u && steps <= nodes_len) {
+        if (cur == grab_idx) return 1;
+        if (nodes == NULL || cur > nodes_len) return 0;
+        const WmwlPopupNode *n = &nodes[cur - 1u];
+        cur = n->role == (uint32_t)WM_ROLE_SUBSURFACE ? n->parent : n->popup_parent;
+        steps++;
+    }
+    return 0;
+}
+
+int32_t wmwl_test_popup_member(uint32_t grab_idx, uint32_t target_idx,
+                               const WmwlPopupNode *nodes, size_t nodes_len) {
+    if (g_wmwl_popup_member != NULL) {
+        return g_wmwl_popup_member(grab_idx, target_idx, nodes, nodes_len) != 0u ? 1 : 0;
+    }
+    return popup_member_ref(grab_idx, target_idx, nodes, nodes_len);
+}
+
+int32_t wmwl_test_popup_member_fallback(uint32_t grab_idx, uint32_t target_idx,
+                                        const WmwlPopupNode *nodes, size_t nodes_len) {
+    return popup_member_ref(grab_idx, target_idx, nodes, nodes_len);
+}
+
+#define WM_POPUP_NODES_MAX 128
+
+static uint32_t popup_index_of(WmwlSurface **ptrs, size_t count, WmwlSurface *s) {
+    if (s == NULL) return 0u;
+    for (size_t i = 0; i < count; i++) {
+        if (ptrs[i] == s) return (uint32_t)(i + 1u);
+    }
+    return 0u;
+}
+
 /* Is `s` part of the grab popup's surface tree (popup chain + subsurfaces)? */
 int popup_within_grab(WmwlHost *h, WmwlSurface *s) {
     if (h->popup_grab == NULL) return 1;
+    if (g_wmwl_popup_member != NULL) {
+        WmwlSurface *ptrs[WM_POPUP_NODES_MAX];
+        WmwlPopupNode nodes[WM_POPUP_NODES_MAX];
+        size_t count = 0;
+        WmwlSurface *it;
+        wl_list_for_each(it, &h->surfaces, link) {
+            if (count >= WM_POPUP_NODES_MAX) { count = 0; break; }
+            ptrs[count++] = it;
+        }
+        if (count > 0) {
+            uint32_t grab_idx = popup_index_of(ptrs, count, h->popup_grab);
+            uint32_t target_idx = popup_index_of(ptrs, count, s);
+            if (grab_idx != 0 && (s == NULL || target_idx != 0)) {
+                for (size_t i = 0; i < count; i++) {
+                    WmwlSurface *cur = ptrs[i];
+                    nodes[i].id = cur->id;
+                    nodes[i].role = (uint32_t)cur->role;
+                    nodes[i].parent = popup_index_of(ptrs, count, cur->parent);
+                    nodes[i].popup_parent = popup_index_of(ptrs, count, cur->popup_parent);
+                }
+                return g_wmwl_popup_member(grab_idx, target_idx, nodes, count) != 0u ? 1 : 0;
+            }
+        }
+    }
     WmwlSurface *cur = s;
     while (cur != NULL) {
         if (cur == h->popup_grab) return 1;

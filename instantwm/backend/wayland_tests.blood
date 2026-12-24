@@ -788,6 +788,11 @@ test "wayland backend headless effects" {
             assert outs[0].rect.w == 800i32
             let bar = Backend.create_bar(1u64, Rect { x: 0i32, y: 0i32, w: 200i32, h: 24i32 })
             assert bar != 0u32
+            let overlay = Backend.create_overlay(Rect { x: 0i32, y: 0i32, w: 40i32, h: 10i32 })
+            assert overlay != 0u32
+            Backend.set_colors("nord")
+            Backend.set_colors("catppuccin-mocha")
+            Backend.apply(.SetBorder { win: overlay, width: 1i32 })
             let list = PaintList.new(200i32, 24i32)
             list.items.push(.Rect {
                 x: 0i32, y: 0i32, w: 200i32, h: 24i32,
@@ -1166,6 +1171,7 @@ test "wayland session lock takes and releases the session" {
         let h = WlHost.open_headless(b"", 640i32, 480i32)
         if h == 0u64 { return }
         defer { WlHost.close(h) }
+        let _ = host_hooks_install()
         assert WlHost.session_locked(h) == 0i32
         let rc = WlHost.test_session_lock(h)
         if rc < 0i32 { return }
@@ -1884,5 +1890,428 @@ test "wayland output power blanks and restores the output" {
         let rc = WlHost.test_output_power(h)
         if rc < 0i32 { return } // no GL driver: skip
         assert rc == 1i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 5: scene hit testing, commit mirror, lock focus, modifier mask, popup
+// ---------------------------------------------------------------------------
+
+fn popup_node(id: u32, role: u32, parent: u32, popup_parent: u32) -> WmwlPopupNode {
+    WmwlPopupNode { id, role, parent, popup_parent }
+}
+
+fn assert_commit_same(got: WmwlCommitSnapshot, want: WmwlCommitSnapshot) {
+    assert got.role == want.role
+    assert got.buffer == want.buffer
+    assert got.held_prev == want.held_prev
+    assert got.pending_buffer == want.pending_buffer
+    assert got.attach_pending == want.attach_pending
+    assert got.ever_committed == want.ever_committed
+    assert got.map_requested == want.map_requested
+    assert got.wm_mapped == want.wm_mapped
+    assert got.drawable == want.drawable
+    assert got.configured == want.configured
+    assert got.popup_configured == want.popup_configured
+    assert got.popup_listed == want.popup_listed
+    assert got.layer_mapped == want.layer_mapped
+    assert got.layer_configured == want.layer_configured
+    assert got.xwl_serial_valid == want.xwl_serial_valid
+    assert got.xwl_serial_pending_valid == want.xwl_serial_pending_valid
+    assert got.has_geometry == want.has_geometry
+    assert got.geo_x == want.geo_x && got.geo_y == want.geo_y
+    assert got.geo_w == want.geo_w && got.geo_h == want.geo_h
+    assert got.sx == want.sx && got.sy == want.sy
+    assert got.sw == want.sw && got.sh == want.sh
+    assert got.bw == want.bw && got.bh == want.bh
+}
+
+test "wayland scene hit testing model" {
+    let items: [WmwlSceneItem; 12] = [WmwlSceneItem.zero(); 12]
+    let mapped_layer = WM_SCENE_MAPPED_LAYER | WM_SCENE_HAS_BUFFER
+    let mapped_wm = WM_SCENE_MAPPED_WM | WM_SCENE_HAS_BUFFER
+    // 0: bar at the top; 1: background layer; 2: bottom layer; 3/4: top layer
+    // pair; 5/6: toplevel stack pair; 7/11: popup pair; 8: overlay layer;
+    // 9: fallback-size toplevel; 10: no-buffer toplevel.
+    items[0].id = 100u32
+    items[0].kind = WM_SCENE_BAR
+    items[0].sw = 64i32
+    items[0].sh = 10i32
+    items[1].id = 10u32
+    items[1].kind = WM_SCENE_LAYER
+    items[1].layer = 0u32
+    items[1].role = WM_ROLE_LAYER
+    items[1].mapped = mapped_layer
+    items[1].sx = 0i32; items[1].sy = 40i32; items[1].sw = 64i32; items[1].sh = 8i32
+    items[2].id = 11u32
+    items[2].kind = WM_SCENE_LAYER
+    items[2].layer = 1u32
+    items[2].order = 0u32
+    items[2].role = WM_ROLE_LAYER
+    items[2].mapped = mapped_layer
+    items[2].sx = 0i32; items[2].sy = 42i32; items[2].sw = 64i32; items[2].sh = 6i32
+    items[3].id = 20u32
+    items[3].kind = WM_SCENE_LAYER
+    items[3].layer = 2u32
+    items[3].order = 0u32
+    items[3].role = WM_ROLE_LAYER
+    items[3].mapped = mapped_layer
+    items[3].sx = 0i32; items[3].sy = 10i32; items[3].sw = 20i32; items[3].sh = 12i32
+    items[4].id = 21u32
+    items[4].kind = WM_SCENE_LAYER
+    items[4].layer = 2u32
+    items[4].order = 1u32
+    items[4].role = WM_ROLE_LAYER
+    items[4].mapped = mapped_layer
+    items[4].sx = 0i32; items[4].sy = 10i32; items[4].sw = 20i32; items[4].sh = 6i32
+    items[5].id = 40u32
+    items[5].kind = WM_SCENE_TOPLEVEL
+    items[5].order = 0u32
+    items[5].role = WM_ROLE_TOPLEVEL
+    items[5].mapped = mapped_wm
+    items[5].sx = 10i32; items[5].sy = 12i32; items[5].sw = 30i32; items[5].sh = 20i32
+    items[6].id = 41u32
+    items[6].kind = WM_SCENE_TOPLEVEL
+    items[6].order = 1u32
+    items[6].role = WM_ROLE_TOPLEVEL
+    items[6].mapped = mapped_wm
+    items[6].sx = 20i32; items[6].sy = 14i32; items[6].sw = 20i32; items[6].sh = 20i32
+    items[7].id = 50u32
+    items[7].kind = WM_SCENE_POPUP
+    items[7].order = 0u32
+    items[7].role = WM_ROLE_POPUP
+    items[7].mapped = WM_SCENE_HAS_BUFFER
+    items[7].sx = 42i32; items[7].sy = 10i32; items[7].sw = 6i32; items[7].sh = 8i32
+    items[8].id = 30u32
+    items[8].kind = WM_SCENE_LAYER
+    items[8].layer = 3u32
+    items[8].order = 0u32
+    items[8].role = WM_ROLE_LAYER
+    items[8].mapped = mapped_layer
+    items[8].sx = 0i32; items[8].sy = 10i32; items[8].sw = 8i32; items[8].sh = 20i32
+    items[9].id = 60u32
+    items[9].kind = WM_SCENE_TOPLEVEL
+    items[9].order = 2u32
+    items[9].role = WM_ROLE_TOPLEVEL
+    items[9].mapped = mapped_wm
+    items[9].sx = 50i32; items[9].sy = 20i32; items[9].sw = 0i32; items[9].sh = 0i32
+    items[9].bw = 6i32; items[9].bh = 4i32
+    items[10].id = 70u32
+    items[10].kind = WM_SCENE_TOPLEVEL
+    items[10].order = 3u32
+    items[10].role = WM_ROLE_TOPLEVEL
+    items[10].mapped = WM_SCENE_MAPPED_WM // no buffer: invisible
+    items[10].sx = 0i32; items[10].sy = 36i32; items[10].sw = 10i32; items[10].sh = 4i32
+    items[11].id = 51u32
+    items[11].kind = WM_SCENE_POPUP
+    items[11].order = 1u32
+    items[11].role = WM_ROLE_POPUP
+    items[11].mapped = WM_SCENE_HAS_BUFFER
+    items[11].sx = 42i32; items[11].sy = 10i32; items[11].sw = 4i32; items[11].sh = 4i32
+
+    // Bars occlude clients and win window_at.
+    assert scene_surface_hit(items, 12u64, 5i32, 5i32) == 0u32
+    assert scene_window_hit(items, 12u64, 5i32, 5i32) == 100u32
+    // Overlay layer beats top layers, toplevels and popups.
+    assert scene_surface_hit(items, 12u64, 5i32, 12i32) == 30u32
+    // Within a layer the tail (higher order) is on top.
+    assert scene_surface_hit(items, 12u64, 10i32, 12i32) == 21u32
+    // Toplevels: stack head (order 0) wins over later entries.
+    assert scene_surface_hit(items, 12u64, 25i32, 13i32) == 40u32
+    assert scene_surface_hit(items, 12u64, 25i32, 15i32) == 40u32
+    // Popups are checked after toplevels in the live order; a point where no
+    // toplevel covers still reaches the popup, newest (higher order) first.
+    assert scene_surface_hit(items, 12u64, 15i32, 25i32) == 40u32
+    assert scene_surface_hit(items, 12u64, 44i32, 12i32) == 51u32
+    assert scene_surface_hit(items, 12u64, 47i32, 16i32) == 50u32
+    // Lower layers are hit tail-first (layer 1 over layer 0).
+    assert scene_surface_hit(items, 12u64, 45i32, 45i32) == 11u32
+    assert scene_surface_hit(items, 12u64, 45i32, 41i32) == 10u32
+    // Buffer-size fallback when sw/sh are unset; no buffer -> invisible.
+    assert scene_surface_hit(items, 12u64, 52i32, 22i32) == 60u32
+    assert scene_surface_hit(items, 12u64, 56i32, 22i32) == 0u32
+    assert scene_surface_hit(items, 12u64, 2i32, 37i32) == 0u32
+    assert scene_window_hit(items, 12u64, 2i32, 37i32) == 0u32
+    // Visibility predicate matches the host's mapped/buffer/rect rules.
+    assert scene_surface_visible(items[7], 42i32, 10i32)
+    assert !scene_surface_visible(items[7], 48i32, 10i32)
+    assert !scene_surface_visible(items[10], 1i32, 37i32)
+    assert scene_surface_visible(items[9], 55i32, 23i32)
+    // Lock surfaces are visible with even without wm_mapped/layer_mapped.
+    let lock = WmwlSceneItem.zero()
+    lock.role = WM_ROLE_LOCK
+    lock.mapped = WM_SCENE_HAS_BUFFER
+    lock.sx = 5i32; lock.sy = 5i32; lock.sw = 3i32; lock.sh = 3i32
+    assert scene_surface_visible(lock, 5i32, 5i32)
+    assert !scene_surface_visible(lock, 8i32, 5i32)
+}
+
+test "wayland commit state model" {
+    let s = CommitState.new(WM_ROLE_TOPLEVEL)
+    // First attach and commit: map requested, size from the buffer.
+    s = commit_attach(s, 1u32, 64i32, 48i32)
+    assert s.attach_pending && s.buffer == 1u32 && s.held_prev == 0u32
+    assert s.bw == 64i32 && s.bh == 48i32 && !s.drawable
+    s = commit_commit(s, false)
+    assert s.ever_committed && s.map_requested
+    assert s.sw == 64i32 && s.sh == 48i32
+    assert !s.wm_mapped && !s.drawable
+    // WM map makes the attached buffer drawable.
+    s = commit_map(s)
+    assert s.wm_mapped && s.drawable
+    // Attaching a new buffer clears drawable until commit; a fifo hold keeps
+    // the old buffer current and parks the new one in pending_buffer.
+    s = commit_attach(s, 2u32, 48i32, 32i32)
+    assert s.held_prev == 1u32 && s.buffer == 2u32 && !s.drawable
+    s = commit_commit(s, true)
+    assert s.buffer == 1u32 && s.held_prev == 0u32 && s.pending_buffer == 2u32
+    assert s.bw == 64i32 && s.bh == 48i32 && s.drawable
+    // Re-attaching the current buffer then holding keeps it current and
+    // stores it in pending_buffer too (attach_same path).
+    s = commit_attach(s, 1u32, 64i32, 48i32)
+    assert s.pending_buffer == 0u32 && s.attach_pending
+    s = commit_commit(s, true)
+    assert s.buffer == 1u32 && s.pending_buffer == 1u32 && s.held_prev == 0u32
+    assert s.drawable
+    // Attaching NULL releases pending and parks the previous buffer in
+    // held_prev; commit releases it and leaves the surface size alone.
+    s = commit_attach(s, 0u32, 0i32, 0i32)
+    assert s.held_prev == 1u32 && s.buffer == 0u32 && s.pending_buffer == 0u32
+    assert !s.drawable && s.bw == 64i32 && s.bh == 48i32
+    s = commit_commit(s, false)
+    assert s.held_prev == 0u32 && s.buffer == 0u32 && !s.attach_pending
+    assert s.wm_mapped && !s.drawable
+    // Geometry is staged and latched on commit; it sizes the logical rect.
+    s = commit_attach(s, 3u32, 80i32, 40i32)
+    s = commit_set_geometry(s, 1i32, -2i32, 70i32, 36i32)
+    assert !s.has_geometry
+    s = commit_commit(s, false)
+    assert s.has_geometry && s.geo_x == 1i32 && s.geo_y == -2i32
+    assert s.geo_w == 70i32 && s.geo_h == 36i32
+    assert s.sw == 64i32 && s.sh == 48i32 // first commit already sized it
+    // Unmap/map transitions.
+    s = commit_unmap(s)
+    assert !s.wm_mapped && !s.drawable
+    s = commit_map(s)
+    assert s.wm_mapped && s.drawable
+
+    // Popup list append waits for an acked configure and requires a buffer.
+    let p = CommitState.new(WM_ROLE_POPUP)
+    p = commit_commit(p, false)
+    assert p.ever_committed && p.popup_configured
+    p = commit_attach(p, 4u32, 10i32, 10i32)
+    p = commit_commit(p, false)
+    assert !p.popup_listed // configured is still false
+    p.configured = true
+    p = commit_attach(p, 4u32, 10i32, 10i32)
+    p = commit_commit(p, false)
+    assert p.popup_listed
+    // Lock surface sizing latches logical size on commit.
+    let lk = CommitState.new(WM_ROLE_LOCK)
+    lk = commit_attach(lk, 5u32, 100i32, 50i32)
+    lk = commit_commit(lk, false)
+    assert lk.sw == 100i32 && lk.sh == 50i32
+    // Layer surfaces resolve a zero size from anchors/margins and output and
+    // stay mapped only while they have a buffer.
+    let ly = CommitState.new(WM_ROLE_LAYER)
+    ly.out_w = 640i32
+    ly.out_h = 480i32
+    ly.anchor = 1u32 | 2u32 | 4u32 | 8u32
+    ly.margin_top = 4i32
+    ly.margin_bottom = 6i32
+    ly.margin_left = 2i32
+    ly.margin_right = 3i32
+    ly.sw = 0i32
+    ly.sh = 0i32
+    ly = commit_commit(ly, false)
+    assert ly.layer_configured
+    assert ly.sw == 635i32 && ly.sh == 470i32
+    assert !ly.layer_mapped
+    ly = commit_attach(ly, 6u32, 635i32, 470i32)
+    ly = commit_commit(ly, false)
+    assert ly.layer_mapped
+    ly = commit_attach(ly, 0u32, 0i32, 0i32)
+    ly = commit_commit(ly, false)
+    assert !ly.layer_mapped
+}
+
+test "wayland popup tree model" {
+    // 1 root toplevel, 2 popup under it, 3 child popup under 2, 4 subsurface
+    // under 3.
+    let nodes: [WmwlPopupNode; 4] = [
+        popup_node(1u32, WM_ROLE_TOPLEVEL, 0u32, 0u32),
+        popup_node(2u32, WM_ROLE_POPUP, 0u32, 1u32),
+        popup_node(3u32, WM_ROLE_POPUP, 0u32, 2u32),
+        popup_node(4u32, WM_ROLE_SUBSURFACE, 3u32, 0u32),
+    ]
+    assert popup_grab_member(0u32, 1u32, nodes)
+    assert popup_grab_member(2u32, 2u32, nodes)
+    assert popup_grab_member(2u32, 3u32, nodes) // child popup is inside
+    assert popup_grab_member(2u32, 4u32, nodes) // subsurface follows parent
+    assert !popup_grab_member(2u32, 1u32, nodes) // parent is outside grab
+    assert !popup_grab_member(3u32, 2u32, nodes) // parent not in child tree
+    assert !popup_grab_member(2u32, 0u32, nodes)
+    assert popup_root_index(3u32, nodes) == 1u32
+    assert popup_root_index(2u32, nodes) == 1u32
+    assert popup_root_index(1u32, nodes) == 1u32
+    // A malformed self-parent cycle terminates instead of looping.
+    let cyc: [WmwlPopupNode; 1] = [ popup_node(9u32, WM_ROLE_POPUP, 0u32, 1u32) ]
+    assert !popup_grab_member(2u32, 1u32, cyc)
+}
+
+test "wayland lock focus policy matches lock_keyboard_target" {
+    provide { WlHost } {
+        let _ = host_hooks_install()
+        let locked: u32 = 0u32
+        while locked < 2u32 {
+            let lock_surface: u32 = 0u32
+            while lock_surface < 4u32 {
+                let requested: u32 = 0u32
+                while requested < 8u32 {
+                    let want = lock_keyboard_target(locked != 0u32, lock_surface, requested)
+                    assert WlHost.test_lock_focus(locked, lock_surface, requested) == want
+                    assert WlHost.test_lock_focus_fallback(locked, lock_surface, requested) == want
+                    requested += 1u32
+                }
+                lock_surface += 1u32
+            }
+            locked += 1u32
+        }
+    }
+}
+
+test "wayland modifier mask matches the host table" {
+    provide { WlHost } {
+        let _ = host_hooks_install()
+        let flags: u32 = 0u32
+        while flags < 256u32 {
+            let want = x11_mods_mask(
+                (flags & 1u32) != 0u32, (flags & 2u32) != 0u32,
+                (flags & 4u32) != 0u32, (flags & 8u32) != 0u32,
+                (flags & 16u32) != 0u32, (flags & 32u32) != 0u32,
+                (flags & 64u32) != 0u32, (flags & 128u32) != 0u32)
+            assert WlHost.test_mods_mask(flags) == want.to_u32()
+            assert WlHost.test_mods_mask_fallback(flags) == want.to_u32()
+            flags += 1u32
+        }
+    }
+}
+
+test "wayland popup grab membership matches the model" {
+    provide { WlHost } {
+        let _ = host_hooks_install()
+        let nodes: [WmwlPopupNode; 4] = [
+            popup_node(1u32, WM_ROLE_TOPLEVEL, 0u32, 0u32),
+            popup_node(2u32, WM_ROLE_POPUP, 0u32, 1u32),
+            popup_node(3u32, WM_ROLE_POPUP, 0u32, 2u32),
+            popup_node(4u32, WM_ROLE_SUBSURFACE, 3u32, 0u32),
+        ]
+        let grab: u32 = 0u32
+        while grab <= 5u32 {
+            let target: u32 = 0u32
+            while target <= 5u32 {
+                let want = if popup_grab_member(grab, target, nodes) { 1i32 } else { 0i32 }
+                assert WlHost.test_popup_member(grab, target, nodes) == want
+                assert WlHost.test_popup_member_fallback(grab, target, nodes) == want
+                target += 1u32
+            }
+            grab += 1u32
+        }
+        // Live popup grab through a real client with the Blood hook installed.
+        let h = WlHost.open_headless(b"", 640i32, 480i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let r = WmwlRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+        let rc = WlHost.test_popup_placement(h, mut r)
+        if rc >= 0i32 { assert rc == 1i32 }
+    }
+}
+
+test "wayland scene hit testing matches the model" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 64i32, 48i32)
+        if h == 0u64 { return }
+        defer {
+            WlHost.test_scene_release(h)
+            WlHost.close(h)
+        }
+        let built = WlHost.test_scene_build(h)
+        if built < 0i32 { return }
+        assert built == 1i32
+        let items: [WmwlSceneItem; 32] = [WmwlSceneItem.zero(); 32]
+        let n = WlHost.scene_snapshot(h, mut items)
+        assert n > 0u32
+        let have_bar = false
+        let have_layer = false
+        let have_top = false
+        let have_popup = false
+        let k: u64 = 0u64
+        while k < n.to_u64() {
+            let kind = items[k].kind
+            if kind == WM_SCENE_BAR { have_bar = true }
+            else if kind == WM_SCENE_LAYER { have_layer = true }
+            else if kind == WM_SCENE_TOPLEVEL { have_top = true }
+            else if kind == WM_SCENE_POPUP { have_popup = true }
+            k += 1u64
+        }
+        assert have_bar && have_layer && have_top && have_popup
+        let xs: [i32; 12] = [0i32, 1i32, 4i32, 8i32, 10i32, 12i32,
+                             16i32, 20i32, 28i32, 40i32, 56i32, 63i32]
+        let ys: [i32; 10] = [0i32, 1i32, 9i32, 10i32, 12i32,
+                             16i32, 20i32, 24i32, 32i32, 47i32]
+        for x in xs {
+            for y in ys {
+                assert WlHost.test_scene_window_at(h, x, y)
+                    == scene_window_hit(items, n.to_u64(), x, y)
+                assert WlHost.test_scene_surface_at(h, x, y)
+                    == scene_surface_hit(items, n.to_u64(), x, y)
+            }
+        }
+    }
+}
+
+test "wayland commit transitions match the model" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 64i32, 48i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let trace: [WmwlCommitSnapshot; 24] = [WmwlCommitSnapshot.zero(); 24]
+        let got_n = WlHost.test_commit_trace(h, mut trace)
+        if got_n < 0i32 { return }
+        assert got_n == 16i32
+        let s = CommitState.new(WM_ROLE_TOPLEVEL)
+        s = commit_attach(s, 1u32, 64i32, 48i32)
+        assert_commit_same(trace[0u64], commit_snapshot(s))
+        s = commit_commit(s, false)
+        assert_commit_same(trace[1u64], commit_snapshot(s))
+        s = commit_configure(s, 0i32, 0i32, 64i32, 48i32)
+        s = commit_map(s)
+        assert_commit_same(trace[2u64], commit_snapshot(s))
+        s = commit_attach(s, 2u32, 48i32, 32i32)
+        assert_commit_same(trace[3u64], commit_snapshot(s))
+        s = commit_commit(s, false)
+        assert_commit_same(trace[4u64], commit_snapshot(s))
+        s = commit_attach(s, 3u32, 80i32, 40i32)
+        assert_commit_same(trace[5u64], commit_snapshot(s))
+        s = commit_commit(s, true)
+        assert_commit_same(trace[6u64], commit_snapshot(s))
+        s = commit_attach(s, 2u32, 48i32, 32i32)
+        assert_commit_same(trace[7u64], commit_snapshot(s))
+        s = commit_commit(s, true)
+        assert_commit_same(trace[8u64], commit_snapshot(s))
+        s = commit_attach(s, 0u32, 0i32, 0i32)
+        assert_commit_same(trace[9u64], commit_snapshot(s))
+        s = commit_commit(s, false)
+        assert_commit_same(trace[10u64], commit_snapshot(s))
+        s = commit_attach(s, 1u32, 64i32, 48i32)
+        assert_commit_same(trace[11u64], commit_snapshot(s))
+        s = commit_commit(s, false)
+        assert_commit_same(trace[12u64], commit_snapshot(s))
+        s = commit_unmap(s)
+        assert_commit_same(trace[13u64], commit_snapshot(s))
+        s = commit_commit(s, false)
+        assert_commit_same(trace[14u64], commit_snapshot(s))
+        s = commit_map(s)
+        assert_commit_same(trace[15u64], commit_snapshot(s))
     }
 }

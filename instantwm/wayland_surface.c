@@ -240,6 +240,9 @@ static void surface_resource_destroy(struct wl_resource *res) {
 }
 
 /* --- wl_surface requests --- */
+/* Pure transition model: wayland_commit.blood (attach/commit/hold/map/unmap).
+ * The live path below stays C; the native test drives it through the protocol
+ * and compares each state snapshot against the model. */
 
 static void surface_destroy_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
