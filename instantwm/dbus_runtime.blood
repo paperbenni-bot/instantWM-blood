@@ -101,6 +101,11 @@ pub struct DbusRuntime {
     pub portal_pending_token: str,
     /// Activations decoded since the last poll.
     pub pending_activations: Vec<(str, u64)>,
+    /// Decoded portal activations waiting for the run loop to dispatch with
+    /// launch metadata (`apply_effects_rt`), instead of the tray action path.
+    pub pending_shortcut_actions: Vec<(str, u64)>,
+    /// Embedded GlobalShortcuts backend service (org.freedesktop.impl.portal.desktop.instantwm).
+    pub backend: PortalBackend,
 }
 
 pub fn DbusRuntime.empty() -> DbusRuntime {
@@ -123,6 +128,8 @@ pub fn DbusRuntime.empty() -> DbusRuntime {
         portal_pending: "",
         portal_pending_token: "",
         pending_activations: [],
+        pending_shortcut_actions: [],
+        backend: PortalBackend.new(),
     }
 }
 
@@ -132,18 +139,37 @@ pub fn DbusRuntime.empty() -> DbusRuntime {
 ///
 /// A missing session bus is not an error: both connections stay 0 and the
 /// runtime keeps working without a tray or portal shortcuts.
-pub fn DbusRuntime.connect(cfg: EffectiveConfig) -> DbusRuntime needs { DbusHost } {
-    DbusRuntime.for_connections(cfg, DbusHost.open(), DbusHost.open())
+pub fn DbusRuntime.connect(cfg: EffectiveConfig) -> DbusRuntime needs { DbusHost, std.sys.Env, std.sys.Fs } {
+    let d = DbusRuntime.empty()
+    // Load saved app approvals before the backend starts serving.
+    d.backend.store = portal_store_load_env()
+    d.tray_conn = DbusHost.open()
+    d.portal_conn = DbusHost.open()
+    dbus_start_with_backend(mut d, cfg, DbusHost.open())
+    d
 }
 
 /// Runtime wired to explicit connections (tests, or a bus address handed in).
 /// `tray` and `portal` may both be 0. The caller gives up ownership of the
-/// handles: DbusRuntime.close releases them.
+/// handles: DbusRuntime.close releases them. No backend service is started.
 pub fn DbusRuntime.for_connections(cfg: EffectiveConfig, tray: u64, portal: u64) -> DbusRuntime needs { DbusHost } {
     let d = DbusRuntime.empty()
     d.tray_conn = tray
     d.portal_conn = portal
-    dbus_start(mut d, cfg)
+    dbus_start_with_backend(mut d, cfg, 0u64)
+    d
+}
+
+/// Runtime wired to explicit tray/portal/backend connections. The backend
+/// claims the portal backend name on `backend` (0 disables it). The caller
+/// gives up ownership of all handles.
+pub fn DbusRuntime.for_connections_with_backend(
+    cfg: EffectiveConfig, tray: u64, portal: u64, backend: u64,
+) -> DbusRuntime needs { DbusHost } {
+    let d = DbusRuntime.empty()
+    d.tray_conn = tray
+    d.portal_conn = portal
+    dbus_start_with_backend(mut d, cfg, backend)
     d
 }
 
@@ -248,8 +274,23 @@ fn dbus_tray_announce(mut d: DbusRuntime) needs { DbusHost } {
 
 /// Start both channels for `cfg`: the tray host plus the portal session.
 pub fn dbus_start(mut d: DbusRuntime, cfg: EffectiveConfig) needs { DbusHost } {
-    d.requested = portal_shortcuts_from_config(cfg)
+    dbus_start_with_backend(mut d, cfg, 0u64)
+}
+
+/// Start tray, client-portal and the embedded GlobalShortcuts backend
+/// service. A missing session bus or another compositor already owning the
+/// backend name leaves the service inactive without affecting the WM.
+fn dbus_start_with_backend(
+    mut d: DbusRuntime, cfg: EffectiveConfig, backend_conn: u64,
+) needs { DbusHost } {
+    d.requested = portal_shortcuts_from_config(cfg.clone())
     dbus_tray_start(mut d)
+    if backend_conn != 0u64 {
+        let reserved = portal_reserved_config(cfg.clone())
+        if !portal_backend_start(mut d.backend, backend_conn, reserved) {
+            DbusHost.close(backend_conn)
+        }
+    }
     if d.portal_conn != 0u64 {
         let _ = portal_add_matches(d.portal_conn)
         d.portal_available = dbus_name_has_owner(d.portal_conn, PORTAL_SERVICE)
@@ -296,7 +337,7 @@ fn dbus_request_item(conn: u64, service: str, path: str) -> u64 needs { DbusHost
 /// Dispatch both connections once and drain a bounded number of messages.
 /// Applies tray discovery and portal session events; the caller applies the
 /// returned changes to the WM model.
-pub fn dbus_poll(mut d: DbusRuntime) -> DbusChanges needs { DbusHost } {
+pub fn dbus_poll(mut d: DbusRuntime) -> DbusChanges needs { DbusHost, std.sys.Fs } {
     let changes = DbusChanges.none()
     if d.tray_conn != 0u64 {
         let _ = DbusHost.dispatch(d.tray_conn, 0i32)
@@ -324,9 +365,18 @@ pub fn dbus_poll(mut d: DbusRuntime) -> DbusChanges needs { DbusHost } {
             n += 1u64
         }
     }
-    let activations = std.mem.take(mut d.pending_activations)
-    for a in activations.view_of() { changes.shortcut_activations.push(a.clone()) }
+    portal_backend_tick(mut d.backend, DBUS_DRAIN_PER_TICK)
+    portal_queue_pending_activations(mut d)
     changes
+}
+
+/// Move decoded client-portal activations onto the runtime action queue.
+/// The run loop (runtime/loop.blood tick_dbus) dispatches them through
+/// `apply_effects_rt` so spawned actions carry launch metadata; the
+/// DbusChanges shortcut_activations path remains for direct callers/tests.
+pub fn portal_queue_pending_activations(mut d: DbusRuntime) {
+    let activations = std.mem.take(mut d.pending_activations)
+    for a in activations.view_of() { d.pending_shortcut_actions.push(a.clone()) }
 }
 
 /// The connection fds to register in the poller, in tray/portal order.
@@ -340,6 +390,7 @@ pub fn dbus_fds(d: DbusRuntime) -> Vec<i32> needs { DbusHost } {
 /// Close everything: in-flight calls, both connections, and the portal
 /// session. Every DbusRuntime value must end here.
 pub fn DbusRuntime.close(move d: DbusRuntime) needs { DbusHost } {
+    portal_backend_shutdown(mut d.backend)
     for f in d.fetches.view_of() { DbusHost.pending_unref(f.pending) }
     if d.watcher_query != 0u64 { DbusHost.pending_unref(d.watcher_query) }
     if d.tray_conn != 0u64 {
@@ -943,9 +994,11 @@ fn portal_execute(mut d: DbusRuntime, intents: Vec<PortalIntent>) needs { DbusHo
     }
 }
 
-/// The WM's binding table changed: offer the new list and rebind the session.
+/// The WM's binding table changed: offer the new list, rebind the client
+/// session and withdraw backend grants whose trigger is now WM-reserved.
 pub fn dbus_rebind(mut d: DbusRuntime, cfg: EffectiveConfig) needs { DbusHost } {
-    d.requested = portal_shortcuts_from_config(cfg)
+    d.requested = portal_shortcuts_from_config(cfg.clone())
+    let _ = portal_backend_sync(mut d.backend, portal_reserved_config(cfg), 0u64)
     let intents = portal_apply(mut d, .ConfigChanged)
     portal_execute(mut d, intents)
 }

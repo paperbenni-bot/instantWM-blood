@@ -1,0 +1,307 @@
+namespace instantwm
+
+// GlobalShortcuts preference store (Rust src/shortcuts/store.rs).
+//
+// Location: $XDG_STATE_HOME/instantwm/global-shortcuts.toml (absolute
+// XDG_STATE_HOME only), else $HOME/.local/state/instantwm/global-shortcuts.toml.
+// Format: TOML `[[apps."<app_id>"]]` array-of-tables entries with id/
+// description/trigger (trigger omitted when unbound), matching the Rust serde
+// layout. Writes are atomic (0600 temp + rename + durable commit) and a
+// missing/unreadable/oversized (>1 MiB) or malformed store loads empty.
+
+pub const PORTAL_STORE_MAX_BYTES: u64 = 1048576u64
+
+@derive(std.Eq, std.Show)
+pub struct PortalSavedShortcut {
+    pub id: str,
+    pub description: str,
+    pub trigger: Option<str>,
+}
+
+pub struct PortalStore {
+    pub path: Option<str>,
+    pub apps: Map<str, Vec<PortalSavedShortcut>>,
+    /// Last saved configuration generation per app; an older async save must
+    /// never overwrite a newer grant.
+    pub generations: Map<str, u64>,
+}
+
+pub fn PortalStore.new() -> PortalStore {
+    PortalStore {
+        path: Option<str>.None,
+        apps: Map.new(),
+        generations: Map.new(),
+    }
+}
+
+pub fn PortalStore.with_path(path: Option<str>) -> PortalStore {
+    let store = PortalStore.new()
+    store.path = path.clone()
+    store
+}
+
+/// Resolve the store path from XDG_STATE_HOME/HOME (Rust store::Store::load).
+pub fn portal_store_path(xdg_state: Option<str>, home: Option<str>) -> Option<str> {
+    let base: Option<str> = match xdg_state {
+        .Some(state) => {
+            if !state.is_empty() && state.starts_with("/") {
+                Option<str>.Some(state.clone())
+            } else {
+                match home {
+                    .Some(home_dir) => {
+                        if home_dir.is_empty() { Option<str>.None }
+                        else { Option<str>.Some("${home_dir}/.local/state") }
+                    }
+                    .None => Option<str>.None,
+                }
+            }
+        }
+        .None => match home {
+            .Some(home_dir) => {
+                if home_dir.is_empty() { Option<str>.None }
+                else { Option<str>.Some("${home_dir}/.local/state") }
+            }
+            .None => Option<str>.None,
+        },
+    }
+    match base {
+        .Some(dir) => Option<str>.Some("${dir}/instantwm/global-shortcuts.toml"),
+        .None => Option<str>.None,
+    }
+}
+
+/// Quote a value as a TOML basic string.
+pub fn portal_store_quote(text: str) -> str {
+    let escaped = text
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    "\"${escaped}\""
+}
+
+/// Serialize the store to Rust-compatible TOML. Apps are sorted like Rust's
+/// BTreeMap; entries keep their saved order.
+pub fn portal_store_encode(store: PortalStore) -> str {
+    let names: Vec<str> = []
+    store.apps.for_each { (app: str, _saved: Vec<PortalSavedShortcut>) -> () =>
+        names.push(app.clone())
+    }
+    names.sort()
+    let out = ""
+    for app in names.view_of() {
+        let saved = match store.apps.get_cloned(app.clone()) {
+            .Some(list) => list,
+            .None => [],
+        }
+        for entry in saved.view_of() {
+            std.text.push(mut out, "[[apps.${portal_store_quote(app.clone())}]]\n")
+            std.text.push(mut out, "id = ${portal_store_quote(entry.id.clone())}\n")
+            std.text.push(mut out, "description = ${portal_store_quote(entry.description.clone())}\n")
+            match entry.trigger.clone() {
+                .Some(trigger) => {
+                    std.text.push(mut out, "trigger = ${portal_store_quote(trigger)}\n")
+                }
+                .None => {}
+            }
+            std.text.push(mut out, "\n")
+        }
+    }
+    out
+}
+
+fn portal_store_toml_str(value: toml.Value) -> Option<str> {
+    match value {
+        .Str { v } => Option<str>.Some(v.clone()),
+        _ => Option<str>.None,
+    }
+}
+
+/// Decode a TOML document written by this store (or by Rust's toml crate).
+/// Malformed documents yield an empty store, never an error.
+pub fn portal_store_decode(text: str) -> PortalStore {
+    let store = PortalStore.new()
+    let root = try { toml.parse(text)? } catch { _ => return store }
+    let entries = match root {
+        .Table { entries } => entries,
+        _ => return store,
+    }
+    for entry in entries.view_of() {
+        if entry.key != "apps" { continue }
+        let app_entries = match entry.value.clone() {
+            .Table { entries: list } => list,
+            _ => continue,
+        }
+        for app_entry in app_entries.view_of() {
+            let app = app_entry.key.clone()
+            let items = match app_entry.value.clone() {
+                .Array { items } => items,
+                _ => continue,
+            }
+            let saved: Vec<PortalSavedShortcut> = []
+            for item in items.view_of() {
+                let fields = match item.clone() {
+                    .Table { entries: table } => table,
+                    _ => continue,
+                }
+                let id = ""
+                let description = ""
+                let trigger = Option<str>.None
+                for field in fields.view_of() {
+                    match field.key.clone() {
+                        "id" => match portal_store_toml_str(field.value.clone()) {
+                            .Some(value) => id = value,
+                            .None => {}
+                        },
+                        "description" => match portal_store_toml_str(field.value.clone()) {
+                            .Some(value) => description = value,
+                            .None => {}
+                        },
+                        "trigger" => match portal_store_toml_str(field.value.clone()) {
+                            .Some(value) => trigger = Option<str>.Some(value),
+                            .None => {}
+                        },
+                        _ => {}
+                    }
+                }
+                if !id.is_empty() {
+                    saved.push(PortalSavedShortcut {
+                        id: id,
+                        description: description,
+                        trigger: trigger,
+                    })
+                }
+            }
+            store.apps.insert(app, move saved)
+        }
+    }
+    store
+}
+
+/// Remembered shortcuts for an application (Rust Store::shortcuts): empty app
+/// ids are never shared, triggers are re-parsed through the strict portal
+/// trigger grammar so stale/invalid saved values stay unbound.
+pub fn portal_store_shortcuts(store: PortalStore, app: str) -> Vec<PortalShortcut> {
+    let out: Vec<PortalShortcut> = []
+    if app.is_empty() { return out }
+    let saved = match store.apps.get_cloned(app) {
+        .Some(list) => list,
+        .None => return out,
+    }
+    for entry in saved.view_of() {
+        let trigger = match entry.trigger.clone() {
+            .Some(text) => match portal_parse_trigger(text) {
+                .Some((mods, key)) => portal_trigger_text(mods, key),
+                .None => "",
+            },
+            .None => "",
+        }
+        out.push(PortalShortcut {
+            id: entry.id.clone(),
+            description: entry.description.clone(),
+            preferred: "",
+            trigger: trigger,
+        })
+    }
+    out
+}
+
+/// Load the store from the XDG state path resolved from the environment.
+pub fn portal_store_load_env() -> PortalStore needs { std.sys.Env, std.sys.Fs } {
+    let path = portal_store_path(std.sys.Env.var("XDG_STATE_HOME"), std.sys.Env.var("HOME"))
+    portal_store_load(path)
+}
+
+/// Load a store from an explicit path. Missing files load empty; files over
+/// the 1 MiB limit or malformed TOML are ignored like the Rust loader.
+pub fn portal_store_load(path: Option<str>) -> PortalStore needs { std.sys.Fs } {
+    let store = PortalStore.with_path(path.clone())
+    match path {
+        .Some(file) => {
+            let text = try { std.sys.Fs.read_text(file.clone())? } catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
+            if !text.is_empty() && text.len() <= PORTAL_STORE_MAX_BYTES {
+                let decoded = portal_store_decode(text)
+                store.apps = decoded.apps
+            }
+        }
+        .None => {}
+    }
+    store
+}
+
+/// In-memory half of a save: ignore older generations, update the per-app
+/// entry (empty app ids only bump the generation counter). Returns false when
+/// the save was ignored as stale.
+pub fn portal_store_record(
+    mut s: PortalStore, app: str, shortcuts: Vec<PortalShortcut>, generation: u64,
+) -> bool {
+    match s.generations.lookup(app.clone()) {
+        .Some(previous) => if previous > generation { return false },
+        .None => {}
+    }
+    s.generations.insert(app.clone(), generation)
+    if app.is_empty() { return true }
+    let saved: Vec<PortalSavedShortcut> = []
+    for sc in shortcuts.view_of() {
+        let trigger = if sc.trigger.is_empty() {
+            Option<str>.None
+        } else {
+            Option<str>.Some(sc.trigger.clone())
+        }
+        saved.push(PortalSavedShortcut {
+            id: sc.id.clone(),
+            description: sc.description.clone(),
+            trigger: trigger,
+        })
+    }
+    s.apps.insert(app.clone(), move saved)
+    true
+}
+
+/// Persist one app's approved shortcuts. Older generations are ignored (out
+/// of order saves); an empty app id updates only the generation counter.
+/// The in-memory mapping is updated before the filesystem write so a failed
+/// write never revokes the current grant.
+pub fn PortalStore.save(
+    mut s: PortalStore, app: str, shortcuts: Vec<PortalShortcut>, generation: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let recorded = portal_store_record(mut s, app.clone(), shortcuts, generation)
+    if !recorded || app.is_empty() { return Result.Ok(()) }
+    let path = match s.path.clone() {
+        .Some(file) => file,
+        .None => return Result.Err("No state directory"),
+    }
+    let dir = try { std.path.parent(path.clone())? } catch { std.NotFound { .. } => "" }
+    if !dir.is_empty() {
+        let exists = try { std.sys.Fs.exists(dir.clone())? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            try { std.sys.Fs.make_dir_all(dir.clone())? } catch {
+                std.sys.IoError { .. } => return Result.Err("Cannot create state directory"),
+            }
+        }
+    }
+    let text = portal_store_encode(s.clone())
+    let bytes: [u8] = text
+    let file = try { std.sys.AtomicFile.create(path.clone(), 0o600u32)? } catch {
+        std.sys.IoError { .. } => return Result.Err("Cannot write global shortcuts"),
+    }
+    let wrote = try { std.sys.AtomicFile.write_all(file, bytes)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        std.sys.AtomicFile.abort(move file)
+        return Result.Err("Cannot write global shortcuts")
+    }
+    let committed = try {
+        std.sys.AtomicFile.commit_durable(move file, std.os.SyncMode.Ordered)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !committed { return Result.Err("Cannot commit global shortcuts") }
+    Result.Ok(())
+}

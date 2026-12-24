@@ -1,0 +1,1089 @@
+namespace instantwm
+
+// Tests for the GlobalShortcuts backend: pure prompt/store/config policy
+// tests run on the VM engine; the D-Bus service integration tests start a
+// private dbus-daemon and run on the native engine.
+
+// ---------------------------------------------------------------------------
+// Pure prompt model
+// ---------------------------------------------------------------------------
+
+test "portal prompt headless policy withdraws reserved and duplicate triggers" {
+    let reserved: Vec<(u16, u32)> = [(MOD_SUPER, keysym_from_name("t") ?? 0u32)]
+    let requested = match portal_validate_shortcuts([
+        PortalShortcut.new("reserved", "Reserved action", "LOGO+t"),
+        PortalShortcut.new("free", "Free action", "CTRL+ALT+space"),
+        PortalShortcut.new("duplicate", "Duplicate action", "CTRL+ALT+space"),
+    ]) {
+        .Ok(list) => list,
+        .Err(_) => [],
+    }
+    let prompt = portal_prompt_new("test.app", requested, reserved, [])
+    assert portal_prompt_has_conflict(prompt.clone())
+    // A conflicting prompt cannot be allowed before editing.
+    assert !portal_prompt_step(mut prompt.clone(), .Allow)
+    let resolved = prompt.clone()
+    assert portal_prompt_auto_allow(mut resolved)
+    assert resolved.phase == PortalPromptPhase.Allowed
+    let granted = portal_prompt_shortcuts(resolved)
+    assert granted.len() == 3u64
+    assert granted[0].trigger == ""
+    assert granted[1].trigger == "CTRL+ALT+space"
+    assert granted[2].trigger == ""
+}
+
+test "portal prompt edit allow and cancel transitions" {
+    let reserved: Vec<(u16, u32)> = [(MOD_SUPER, keysym_from_name("t") ?? 0u32)]
+    let requested = match portal_validate_shortcuts([
+        PortalShortcut.new("talk", "Start voice input", "LOGO+t"),
+    ]) { .Ok(list) => list, .Err(_) => [] }
+    let prompt = portal_prompt_new("test.app", requested, reserved, [])
+    let rejected = prompt.clone()
+    assert !portal_prompt_step(mut rejected, .Allow)
+    assert !rejected.error.is_empty()
+    assert rejected.phase == PortalPromptPhase.Open
+    // Editing rejects invalid and still-conflicting input, accepts a free one.
+    assert portal_prompt_step(mut rejected, .BeginEdit(0u64))
+    assert !portal_prompt_step(mut rejected, .SetInput("not a trigger"))
+    assert !portal_prompt_step(mut rejected, .SetInput("LOGO+t"))
+    let edited = prompt.clone()
+    assert portal_prompt_step(mut edited, .BeginEdit(0u64))
+    assert portal_prompt_step(mut edited, .SetInput("CTRL+ALT+x"))
+    assert edited.phase == PortalPromptPhase.Open
+    assert portal_prompt_step(mut edited, .Allow)
+    assert edited.phase == PortalPromptPhase.Allowed
+    let granted = portal_prompt_shortcuts(edited)
+    assert granted.len() == 1u64
+    assert granted[0].trigger == "CTRL+ALT+x"
+    // Empty input disables the binding; Cancel closes the prompt unapproved.
+    let disabled = prompt.clone()
+    assert portal_prompt_step(mut disabled, .BeginEdit(0u64))
+    assert portal_prompt_step(mut disabled, .SetInput(""))
+    assert portal_prompt_step(mut disabled, .Allow)
+    assert portal_prompt_shortcuts(disabled)[0].trigger == ""
+    let cancelled = prompt.clone()
+    assert portal_prompt_step(mut cancelled, .Cancel)
+    assert cancelled.phase == PortalPromptPhase.Cancelled
+    assert !portal_prompt_step(mut cancelled, .Allow)
+}
+
+// ---------------------------------------------------------------------------
+// Runtime queue wiring
+// ---------------------------------------------------------------------------
+
+test "dbus portal activations queue for launch-metadata runtime dispatch" {
+    let d = DbusRuntime.empty()
+    d.portal = .Bound("/org/freedesktop/portal/desktop/session/1/a", [])
+    let intents = portal_apply(
+        mut d, .Activated("/org/freedesktop/portal/desktop/session/1/a", "spawn-kitty", 42u64),
+    )
+    assert intents.len() == 1u64
+    assert d.pending_activations.len() == 1u64
+    portal_queue_pending_activations(mut d)
+    assert d.pending_activations.is_empty()
+    assert d.pending_shortcut_actions == [("spawn-kitty", 42u64)]
+    // The legacy DbusChanges list stays empty; loop.blood drains this queue.
+    let changes = DbusChanges.none()
+    assert changes.shortcut_activations.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Store format / path / MemFs persistence
+// ---------------------------------------------------------------------------
+
+fn portal_backend_test_store() -> PortalStore {
+    let store = PortalStore.new()
+    let talk = PortalShortcut.new("talk", "Start voice input", "")
+    talk.trigger = "LOGO+ALT+space"
+    let muted = PortalShortcut.new("muted", "Muted action", "")
+    store.apps.insert("test.app", [
+        PortalSavedShortcut { id: talk.id.clone(), description: talk.description.clone(), trigger: Option<str>.Some(talk.trigger.clone()) },
+        PortalSavedShortcut { id: muted.id.clone(), description: muted.description.clone(), trigger: Option<str>.None },
+    ])
+    let other = PortalSavedShortcut { id: "zoom".clone(), description: "Zoom".clone(), trigger: Option<str>.Some("CTRL+ALT+z".clone()) }
+    store.apps.insert("org.example.App", [other])
+    store
+}
+
+test "portal store encodes Rust-compatible TOML and decodes it back" {
+    let store = portal_backend_test_store()
+    let text = portal_store_encode(store.clone())
+    assert text.contains("[[apps.\"org.example.App\"]]")
+    assert text.contains("[[apps.\"test.app\"]]")
+    assert text.contains("id = \"talk\"")
+    assert text.contains("trigger = \"LOGO+ALT+space\"")
+    // A disabled shortcut omits the trigger key.
+    assert text.contains("id = \"muted\"\ndescription = \"Muted action\"\n\n")
+    assert !text.contains("trigger = \"\"")
+    let decoded = portal_store_decode(text)
+    let talk = portal_store_shortcuts(decoded.clone(), "test.app")
+    assert talk.len() == 2u64
+    assert talk[0].id == "talk"
+    assert talk[0].trigger == "LOGO+ALT+space"
+    assert talk[1].id == "muted"
+    assert talk[1].trigger == ""
+    let other = portal_store_shortcuts(decoded.clone(), "org.example.App")
+    assert other.len() == 1u64
+    assert other[0].trigger == "CTRL+ALT+z"
+    // Empty/unshared app ids and malformed TOML yield no shortcuts.
+    assert portal_store_shortcuts(decoded, "").is_empty()
+    assert portal_store_shortcuts(portal_store_decode("[broken"), "test.app").is_empty()
+    let roundtrip = portal_store_decode(portal_store_encode(decoded))
+    assert portal_store_shortcuts(roundtrip, "org.example.App")[0].trigger == "CTRL+ALT+z"
+}
+
+test "portal store path follows XDG_STATE_HOME and HOME rules" {
+    assert portal_store_path(Option<str>.Some("/state"), Option<str>.Some("/home/u"))
+        == Option<str>.Some("/state/instantwm/global-shortcuts.toml")
+    // Relative XDG_STATE_HOME is ignored in favour of HOME.
+    assert portal_store_path(Option<str>.Some("relative"), Option<str>.Some("/home/u"))
+        == Option<str>.Some("/home/u/.local/state/instantwm/global-shortcuts.toml")
+    assert portal_store_path(Option<str>.Some("relative"), Option<str>.None)
+        == Option<str>.None
+    assert portal_store_path(Option<str>.None, Option<str>.Some("/home/u"))
+        == Option<str>.Some("/home/u/.local/state/instantwm/global-shortcuts.toml")
+    assert portal_store_path(Option<str>.None, Option<str>.None) == Option<str>.None
+}
+
+test "portal store record ignores older generations and empty app ids" {
+    let store = PortalStore.new()
+    let newer = PortalShortcut.new("talk", "Start voice input", "")
+    newer.trigger = "CTRL+ALT+space"
+    assert portal_store_record(mut store, "test.app", [newer.clone()], 20u64)
+    assert portal_store_shortcuts(store.clone(), "test.app")[0].trigger == "CTRL+ALT+space"
+    let older = PortalShortcut.new("talk", "Start voice input", "")
+    older.trigger = "ALT+space"
+    // A stale save is ignored and does not overwrite the newer grant.
+    assert !portal_store_record(mut store, "test.app", [older], 10u64)
+    assert portal_store_shortcuts(store.clone(), "test.app")[0].trigger == "CTRL+ALT+space"
+    // Empty app ids bump only their generation and are never shared.
+    assert portal_store_record(mut store, "", [newer.clone()], 21u64)
+    assert portal_store_shortcuts(store.clone(), "").is_empty()
+    // Encoding/decode round-trips the recorded state with disabled entries.
+    let disabled = PortalShortcut.new("muted", "Muted action", "")
+    assert portal_store_record(mut store, "test.app", [newer, disabled], 22u64)
+    let decoded = portal_store_decode(portal_store_encode(store))
+    let talk = portal_store_shortcuts(decoded.clone(), "test.app")
+    assert talk.len() == 2u64
+    assert talk[0].trigger == "CTRL+ALT+space"
+    assert talk[1].trigger == ""
+}
+
+test "portal store saves atomically rejects older generations and loads back" {
+    provide { std.sys.MemFs() } {
+        let path = "/state/instantwm/global-shortcuts.toml"
+        let store = PortalStore.with_path(Option<str>.Some(path.clone()))
+        let newer = PortalShortcut.new("talk", "Start voice input", "")
+        newer.trigger = "CTRL+ALT+space"
+        match store.save("test.app", [newer.clone()], 20u64) {
+            .Ok(_) => {}
+            .Err(_) => assert_unexpected("save failed"),
+        }
+        let loaded = portal_store_load(Option<str>.Some(path.clone()))
+        let talk = portal_store_shortcuts(loaded, "test.app")
+        assert talk.len() == 1u64
+        assert talk[0].id == "talk"
+        assert talk[0].trigger == "CTRL+ALT+space"
+        // Older out-of-order save is ignored.
+        let older = PortalShortcut.new("talk", "Start voice input", "")
+        older.trigger = "ALT+space"
+        match store.save("test.app", [older], 10u64) {
+            .Ok(_) => {}
+            .Err(_) => assert_unexpected("older save failed"),
+        }
+        assert portal_store_shortcuts(store.clone(), "test.app")[0].trigger == "CTRL+ALT+space"
+        // Empty app ids are never persisted/shared.
+        match store.save("", [newer.clone()], 21u64) {
+            .Ok(_) => {}
+            .Err(_) => assert_unexpected("empty app save failed"),
+        }
+        assert portal_store_shortcuts(store.clone(), "").is_empty()
+        // Reloaded text still has the newer trigger.
+        let loaded2 = portal_store_load(Option<str>.Some(path))
+        assert portal_store_shortcuts(loaded2, "test.app")[0].trigger == "CTRL+ALT+space"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private-bus D-Bus integration helpers
+// ---------------------------------------------------------------------------
+
+fn portal_test_bus() -> Option<(str, u64)> needs { std.sys.Host, DbusHost } {
+    let cmd = std.sys.command("dbus-daemon")
+    std.sys.arg(mut cmd, "--session")
+    std.sys.arg(mut cmd, "--print-address")
+    std.sys.arg(mut cmd, "--fork")
+    std.sys.arg(mut cmd, "--nopidfile")
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return Option<(str, u64)>.None,
+        std.sys.Nonzero { .. } => return Option<(str, u64)>.None,
+    }
+    let address = trim_bus_address(out.stdout.clone())
+    if address.is_empty() { return Option<(str, u64)>.None }
+    let probe = DbusHost.open_at(address.clone())
+    if probe == 0u64 { return Option<(str, u64)>.None }
+    let args: Vec<DbusValue> = [.Str("org.freedesktop.DBus")]
+    let values = call_method_values(
+        probe, DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "GetConnectionUnixProcessID",
+        args, 2000i32, 2u64,
+    )
+    let pid = 0u64
+    match values.get_cloned(0u64) {
+        .Some(.U32(value)) => pid = value.to_u64(),
+        _ => {}
+    }
+    DbusHost.close(probe)
+    Option<(str, u64)>.Some((address, pid))
+}
+
+fn portal_test_name_has_owner(conn: u64, name: str) -> bool needs { DbusHost } {
+    let args: Vec<DbusValue> = [.Str(name.clone())]
+    let values = call_method_values(
+        conn, DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "NameHasOwner", args, 1000i32, 1u64,
+    )
+    match values.get_cloned(0u64) {
+        .Some(value) => value.number() != 0i64,
+        .None => false,
+    }
+}
+
+fn portal_test_create_call(session: str, request: str, app_id: str) -> u64 needs { DbusHost } {
+    let msg = DbusHost.new_method_call(
+        PORTAL_BACKEND_SERVICE, PORTAL_BACKEND_PATH, PORTAL_BACKEND_IFACE, "CreateSession",
+    )
+    if msg == 0u64 { return 0u64 }
+    let it = DbusHost.append_new(msg)
+    if it != 0u64 {
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_OBJECT_PATH, request, 0i64)
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_OBJECT_PATH, session, 0i64)
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_STRING, app_id, 0i64)
+        let opts = DbusHost.append_container(it, DBUS_TYPE_ARRAY, "{sv}")
+        if opts != 0u64 { let _ = DbusHost.append_close(it, opts) }
+        DbusHost.iter_free(it)
+    }
+    msg
+}
+
+fn portal_test_append_request_shortcuts(it: u64, shortcuts: Vec<PortalShortcut>) needs { DbusHost } {
+    let array = DbusHost.append_container(it, DBUS_TYPE_ARRAY, "(sa{sv})")
+    if array == 0u64 { return }
+    for sc in shortcuts.view_of() {
+        let item = DbusHost.append_container(array, DBUS_TYPE_STRUCT, "")
+        if item != 0u64 {
+            let _ = DbusHost.append_basic(item, DBUS_TYPE_STRING, sc.id.clone(), 0i64)
+            let dict = DbusHost.append_container(item, DBUS_TYPE_ARRAY, "{sv}")
+            if dict != 0u64 {
+                let _ = append_dict_sv(dict, "description", .Str(sc.description.clone()))
+                if !sc.preferred.is_empty() {
+                    let _ = append_dict_sv(dict, "preferred_trigger", .Str(sc.preferred.clone()))
+                }
+                let _ = DbusHost.append_close(item, dict)
+            }
+            let _ = DbusHost.append_close(array, item)
+        }
+    }
+    let _ = DbusHost.append_close(it, array)
+}
+
+fn portal_test_shortcut_vec(id: str, description: str, preferred: str) -> Vec<PortalShortcut> {
+    let out: Vec<PortalShortcut> = []
+    out.push(PortalShortcut.new(id, description, preferred))
+    out
+}
+
+fn portal_test_bind_call(
+    session: str, request: str, shortcuts: Vec<PortalShortcut>,
+) -> u64 needs { DbusHost } {
+    let msg = DbusHost.new_method_call(
+        PORTAL_BACKEND_SERVICE, PORTAL_BACKEND_PATH, PORTAL_BACKEND_IFACE, "BindShortcuts",
+    )
+    if msg == 0u64 { return 0u64 }
+    let it = DbusHost.append_new(msg)
+    if it != 0u64 {
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_OBJECT_PATH, request, 0i64)
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_OBJECT_PATH, session, 0i64)
+        portal_test_append_request_shortcuts(it, shortcuts)
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_STRING, "", 0i64)
+        let opts = DbusHost.append_container(it, DBUS_TYPE_ARRAY, "{sv}")
+        if opts != 0u64 { let _ = DbusHost.append_close(it, opts) }
+        DbusHost.iter_free(it)
+    }
+    msg
+}
+
+fn portal_test_list_call(session: str, request: str) -> u64 needs { DbusHost } {
+    let msg = DbusHost.new_method_call(
+        PORTAL_BACKEND_SERVICE, PORTAL_BACKEND_PATH, PORTAL_BACKEND_IFACE, "ListShortcuts",
+    )
+    if msg == 0u64 { return 0u64 }
+    let it = DbusHost.append_new(msg)
+    if it != 0u64 {
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_OBJECT_PATH, request, 0i64)
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_OBJECT_PATH, session, 0i64)
+        DbusHost.iter_free(it)
+    }
+    msg
+}
+
+fn portal_test_configure_call(session: str) -> u64 needs { DbusHost } {
+    let msg = DbusHost.new_method_call(
+        PORTAL_BACKEND_SERVICE, PORTAL_BACKEND_PATH, PORTAL_BACKEND_IFACE, "ConfigureShortcuts",
+    )
+    if msg == 0u64 { return 0u64 }
+    let it = DbusHost.append_new(msg)
+    if it != 0u64 {
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_OBJECT_PATH, session, 0i64)
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_STRING, "", 0i64)
+        let opts = DbusHost.append_container(it, DBUS_TYPE_ARRAY, "{sv}")
+        if opts != 0u64 { let _ = DbusHost.append_close(it, opts) }
+        DbusHost.iter_free(it)
+    }
+    msg
+}
+
+fn portal_test_simple_call(path: str, iface: str, method: str) -> u64 needs { DbusHost } {
+    DbusHost.new_method_call(PORTAL_BACKEND_SERVICE, path, iface, method)
+}
+
+fn portal_test_property_call(path: str, iface: str, property: str) -> u64 needs { DbusHost } {
+    let msg = DbusHost.new_method_call(
+        PORTAL_BACKEND_SERVICE, path, PROPERTIES_IFACE, "Get",
+    )
+    if msg == 0u64 { return 0u64 }
+    let it = DbusHost.append_new(msg)
+    if it != 0u64 {
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_STRING, iface, 0i64)
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_STRING, property, 0i64)
+        DbusHost.iter_free(it)
+    }
+    msg
+}
+
+/// Send one method call and pump the backend until the reply arrives.
+fn portal_test_call(
+    frontend: u64, mut backend: PortalBackend, msg: u64,
+) -> u64 needs { DbusHost, std.sys.Fs, std.sys.Clock } {
+    if msg == 0u64 { return 0u64 }
+    let pending = DbusHost.send(frontend, msg)
+    if pending == 0u64 { return 0u64 }
+    let reply: u64 = 0u64
+    let rounds: u64 = 0u64
+    while rounds < 3000u64 && reply == 0u64 {
+        let _ = DbusHost.dispatch(frontend, 0i32)
+        portal_backend_tick(mut backend, 64u64)
+        reply = DbusHost.pending_pop(pending)
+        if reply == 0u64 { std.sys.Clock.sleep(std.time.millis(1i64)) }
+        rounds += 1u64
+    }
+    DbusHost.pending_unref(pending)
+    reply
+}
+
+fn portal_test_start_async(frontend: u64, msg: u64) -> u64 needs { DbusHost } {
+    if msg == 0u64 { return 0u64 }
+    DbusHost.send(frontend, msg)
+}
+
+fn portal_test_wait_async(
+    frontend: u64, mut backend: PortalBackend, pending: u64,
+) -> u64 needs { DbusHost, std.sys.Fs, std.sys.Clock } {
+    if pending == 0u64 { return 0u64 }
+    let reply: u64 = 0u64
+    let rounds: u64 = 0u64
+    while rounds < 3000u64 && reply == 0u64 {
+        let _ = DbusHost.dispatch(frontend, 0i32)
+        portal_backend_tick(mut backend, 64u64)
+        reply = DbusHost.pending_pop(pending)
+        if reply == 0u64 { std.sys.Clock.sleep(std.time.millis(1i64)) }
+        rounds += 1u64
+    }
+    DbusHost.pending_unref(pending)
+    reply
+}
+
+fn portal_test_decode_response(reply: u64) -> (u32, Vec<PortalShortcut>) needs { DbusHost } {
+    if reply == 0u64 || DbusHost.message_type(reply) != DBUS_MESSAGE_METHOD_RETURN {
+        return (999u32, [])
+    }
+    let it = DbusHost.iter_new(reply)
+    if it == 0u64 { return (999u32, []) }
+    let code: u32 = 999u32
+    if DbusHost.iter_type(it) == DBUS_TYPE_UINT32.to_i32() { code = iter_u32(it) }
+    let shortcuts: Vec<PortalShortcut> = []
+    if DbusHost.iter_next(it) != 0 {
+        let results = DbusHost.iter_recurse(it)
+        if results != 0u64 {
+            let stop = false
+            while !stop {
+                if DbusHost.iter_type(results) == DBUS_TYPE_INVALID { break }
+                let entry = DbusHost.iter_recurse(results)
+                if entry != 0u64 {
+                    let key = iter_string(entry)
+                    let _ = DbusHost.iter_next(entry)
+                    if key == "shortcuts" {
+                        let variant = DbusHost.iter_recurse(entry)
+                        if variant != 0u64 {
+                            let array = DbusHost.iter_recurse(variant)
+                            if array != 0u64 {
+                                shortcuts = read_shortcut_array(array)
+                                DbusHost.iter_free(array)
+                            }
+                            DbusHost.iter_free(variant)
+                        }
+                    }
+                    DbusHost.iter_free(entry)
+                }
+                if DbusHost.iter_next(results) == 0 { stop = true }
+            }
+            DbusHost.iter_free(results)
+        }
+    }
+    DbusHost.iter_free(it)
+    (code, shortcuts)
+}
+
+fn portal_test_variant_u32(reply: u64) -> i64 needs { DbusHost } {
+    if reply == 0u64 || DbusHost.message_type(reply) != DBUS_MESSAGE_METHOD_RETURN { return -1i64 }
+    let it = DbusHost.iter_new(reply)
+    if it == 0u64 { return -1i64 }
+    let value: i64 = -1i64
+    if DbusHost.iter_type(it) == DBUS_TYPE_VARIANT.to_i32() {
+        let variant = DbusHost.iter_recurse(it)
+        if variant != 0u64 {
+            if DbusHost.iter_type(variant) == DBUS_TYPE_UINT32.to_i32() {
+                value = iter_u32(variant).to_u64().to_i64()
+            }
+            DbusHost.iter_free(variant)
+        }
+    }
+    DbusHost.iter_free(it)
+    value
+}
+
+struct PortalObserved {
+    pub activated: Vec<(str, str, u64)>,
+    pub deactivated: Vec<(str, str, u64)>,
+    pub changed: Vec<(str, Vec<PortalShortcut>)>,
+}
+
+fn portal_test_observe(observer: u64, mut seen: PortalObserved) needs { DbusHost } {
+    let _ = DbusHost.dispatch(observer, 0i32)
+    loop {
+        let msg = DbusHost.next_call(observer)
+        if msg == 0u64 { break }
+        if DbusHost.message_type(msg) == DBUS_MESSAGE_SIGNAL
+            && message_text_field(msg, DBUS_FIELD_INTERFACE) == PORTAL_BACKEND_IFACE {
+            let member = message_text_field(msg, DBUS_FIELD_MEMBER)
+            if member == "Activated" || member == "Deactivated" {
+                let it = DbusHost.iter_new(msg)
+                if it != 0u64 {
+                    let session = if DbusHost.iter_type(it) == DBUS_TYPE_OBJECT_PATH.to_i32() {
+                        iter_object_path(it)
+                    } else { "" }
+                    let id = if DbusHost.iter_next(it) != 0 { iter_string(it) } else { "" }
+                    let timestamp = if DbusHost.iter_next(it) != 0 { iter_u64(it) } else { 0u64 }
+                    DbusHost.iter_free(it)
+                    if member == "Activated" {
+                        seen.activated.push((session, id, timestamp))
+                    } else {
+                        seen.deactivated.push((session, id, timestamp))
+                    }
+                }
+            } else if member == "ShortcutsChanged" {
+                let it = DbusHost.iter_new(msg)
+                if it != 0u64 {
+                    let session = if DbusHost.iter_type(it) == DBUS_TYPE_OBJECT_PATH.to_i32() {
+                        iter_object_path(it)
+                    } else { "" }
+                    let shortcuts: Vec<PortalShortcut> = []
+                    if DbusHost.iter_next(it) != 0 {
+                        let array = DbusHost.iter_recurse(it)
+                        if array != 0u64 {
+                            shortcuts = read_shortcut_array(array)
+                            DbusHost.iter_free(array)
+                        }
+                    }
+                    DbusHost.iter_free(it)
+                    seen.changed.push((session, shortcuts))
+                }
+            }
+        }
+        DbusHost.message_unref(msg)
+    }
+}
+
+fn portal_test_observer_add_matches(observer: u64) needs { DbusHost } {
+    let _ = DbusHost.add_match(observer, signal_match_rule(PORTAL_BACKEND_IFACE, "Activated"))
+    let _ = DbusHost.add_match(observer, signal_match_rule(PORTAL_BACKEND_IFACE, "Deactivated"))
+    let _ = DbusHost.add_match(observer, signal_match_rule(PORTAL_BACKEND_IFACE, "ShortcutsChanged"))
+}
+
+fn portal_test_wait_signal(
+    observer: u64, mut seen: PortalObserved, field: str, count: u64,
+) needs { DbusHost, std.sys.Clock } {
+    let rounds: u64 = 0u64
+    while rounds < 400u64 {
+        portal_test_observe(observer, mut seen)
+        let got = if field == "activated" { seen.activated.len() }
+            else if field == "deactivated" { seen.deactivated.len() }
+            else { seen.changed.len() }
+        if got >= count { return }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+        rounds += 1u64
+    }
+}
+
+fn portal_test_wait_changed_contains(
+    observer: u64, mut seen: PortalObserved, session: str, id: str,
+) needs { DbusHost, std.sys.Clock } {
+    let rounds: u64 = 0u64
+    while rounds < 400u64 {
+        portal_test_observe(observer, mut seen)
+        for (changed_session, shortcuts) in seen.changed.view_of() {
+            if changed_session == session {
+                for shortcut in shortcuts.view_of() {
+                    if shortcut.id == id { return }
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+        rounds += 1u64
+    }
+}
+
+fn portal_test_wait_changed_empty(
+    observer: u64, mut seen: PortalObserved, session: str, before: u64,
+) needs { DbusHost, std.sys.Clock } {
+    let rounds: u64 = 0u64
+    while rounds < 400u64 {
+        portal_test_observe(observer, mut seen)
+        if seen.changed.len() > before {
+            let (changed_session, shortcuts) = seen.changed[seen.changed.len() - 1u64].clone()
+            if changed_session == session && shortcuts.is_empty() { return }
+        }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+        rounds += 1u64
+    }
+}
+
+fn portal_test_drain(conn: u64) needs { DbusHost } {
+    let _ = DbusHost.dispatch(conn, 0i32)
+    loop {
+        let msg = DbusHost.next_call(conn)
+        if msg == 0u64 { break }
+        DbusHost.message_unref(msg)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private-bus integration tests (native engine only)
+// ---------------------------------------------------------------------------
+
+test "dbus runtime starts and stops the embedded portal backend service" {
+    provide { DbusHost, std.sys.Host } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let probe = DbusHost.open_at(address.clone())
+        if probe == 0u64 { return }
+        defer DbusHost.close(probe)
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let runtime = DbusRuntime.for_connections_with_backend(cfg, 0u64, 0u64, backend_conn)
+        assert runtime.backend.active
+        assert portal_test_name_has_owner(probe, PORTAL_BACKEND_SERVICE)
+        // Polling the runtime pumps the backend connection without a session
+        // bus client-connection or tray connection.
+        let _ = dbus_poll(mut runtime)
+        DbusRuntime.close(move runtime)
+        assert !portal_test_name_has_owner(probe, PORTAL_BACKEND_SERVICE)
+        portal_test_drain(probe)
+        assert DbusHost.live_messages() == 0u32
+        assert DbusHost.live_iters() == 0u32
+    }
+}
+
+test "runtime tick dispatches queued portal activation with launch metadata" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let state = CoreState.new(
+            Model.new(), EffectiveConfig.defaults(Option<str>.None, Option<str>.None),
+        )
+        let runtime = Runtime.new_with_dbus(
+            move state, StatusSource.new(), IpcServer.empty(), DbusRuntime.empty(), "x11",
+        )
+        runtime.shortcut_table.insert("spawn-true", named_action_args("spawn", ["true"]))
+        runtime.dbus.pending_shortcut_actions.push(("spawn-true", 7u64))
+        tick_dbus(mut runtime)
+        assert runtime.state.pending_launches.len() == 1u64
+        let launch = runtime.state.pending_launches[0].clone()
+        assert launch.pid != 0u32
+        match launch.startup_id {
+            .Some(id) => assert id.starts_with("instantwm-"),
+            .None => assert false,
+        }
+        assert runtime.dirty_layout
+        assert runtime.dirty_bar
+        Runtime.close(move runtime)
+    }
+}
+
+test "portal backend claims service name with coexistence and replies CreateSession/version" {
+    provide { DbusHost, std.sys.Host } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let probe = DbusHost.open_at(address.clone())
+        if probe == 0u64 { return }
+        defer DbusHost.close(probe)
+        let contender = DbusHost.open_at(address.clone())
+        if contender == 0u64 { return }
+        defer DbusHost.close(contender)
+
+        let owned = name_owned(DbusHost.request_name(frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE))
+        assert owned
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let backend = PortalBackend.new()
+        let reserved = portal_reserved_config(cfg)
+        assert portal_backend_start(mut backend, backend_conn, reserved.clone())
+        defer portal_backend_shutdown(mut backend)
+        assert portal_backend_attached(backend)
+        assert portal_test_name_has_owner(probe, PORTAL_BACKEND_SERVICE)
+
+        // A second compositor must neither take nor replace the name.
+        let contender_backend = PortalBackend.new()
+        assert !portal_backend_start(mut contender_backend, contender, reserved)
+        assert portal_test_name_has_owner(probe, PORTAL_BACKEND_SERVICE)
+        let replace = DbusHost.request_name(
+            contender, PORTAL_BACKEND_SERVICE,
+            DBUS_NAME_FLAG_REPLACE_EXISTING | DBUS_NAME_FLAG_DO_NOT_QUEUE,
+        )
+        assert !name_owned(replace)
+        assert portal_test_name_has_owner(probe, PORTAL_BACKEND_SERVICE)
+
+        // Interface version property is 2.
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_property_call(PORTAL_BACKEND_PATH, PORTAL_BACKEND_IFACE, "version"),
+        )
+        assert portal_test_variant_u32(reply) == 2i64
+        DbusHost.message_unref(reply)
+
+        // CreateSession exports the session object and replies (0, {}).
+        let session = "/org/freedesktop/portal/desktop/session/1/one"
+        let request = "/org/freedesktop/portal/desktop/request/1/one"
+        let reply2 = portal_test_call(
+            frontend, mut backend,
+            portal_test_create_call(session, request, "test.app"),
+        )
+        let (code, shortcuts) = portal_test_decode_response(reply2)
+        DbusHost.message_unref(reply2)
+        assert code == 0u32
+        assert shortcuts.is_empty()
+        assert backend.sessions.len() == 1u64
+        let session_reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_property_call(session, PORTAL_BACKEND_SESSION_IFACE, "version"),
+        )
+        assert portal_test_variant_u32(session_reply) == 1i64
+        DbusHost.message_unref(session_reply)
+
+        // Unauthorized callers are refused before touching the registry.
+        let outsider = DbusHost.open_at(address)
+        if outsider != 0u64 {
+            let reply3 = portal_test_call(
+                outsider, mut backend,
+                portal_test_create_call(
+                    "/org/freedesktop/portal/desktop/session/1/evil",
+                    "/org/freedesktop/portal/desktop/request/1/evil",
+                    "evil.app",
+                ),
+            )
+            assert DbusHost.message_type(reply3) == DBUS_MESSAGE_ERROR
+            DbusHost.message_unref(reply3)
+            DbusHost.close(outsider)
+        }
+        assert backend.sessions.len() == 1u64
+    }
+}
+
+test "portal backend bind list validates triggers persists and emits signals" {
+    provide { DbusHost, std.sys.Host } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let observer = DbusHost.open_at(address.clone())
+        if observer == 0u64 { return }
+        defer DbusHost.close(observer)
+        portal_test_observer_add_matches(observer)
+        let owned = name_owned(DbusHost.request_name(frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE))
+        assert owned
+        let tmp = try { std.test.TempDir.with_prefix("portal-store")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let store_path = try { std.test.TempDir.join(tmp, "global-shortcuts.toml")? } catch { _ => return }
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let backend = PortalBackend.with_store(PortalStore.with_path(Option<str>.Some(store_path.clone())))
+        let reserved = portal_reserved_config(cfg)
+        assert portal_backend_start(mut backend, backend_conn, reserved.clone())
+        defer portal_backend_shutdown(mut backend)
+        let seen = PortalObserved { activated: [], deactivated: [], changed: [] }
+
+        let session = "/org/freedesktop/portal/desktop/session/1/one"
+        let request = "/org/freedesktop/portal/desktop/request/1/one"
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_create_call(session, request, "test.app"),
+        )
+        let (code, _) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+
+        // ListShortcuts before bind returns the store view (empty).
+        let reply = portal_test_call(
+            frontend, mut backend, portal_test_list_call(session, request),
+        )
+        let (code, empty_list) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+        assert empty_list.is_empty()
+
+        // BindShortcuts validates reserved/available and returns only granted
+        // shortcuts. The reserved Super+t and invalid preferred are withdrawn.
+        let requested: Vec<PortalShortcut> = [
+            PortalShortcut.new("reserved", "Reserved action", "LOGO+t"),
+            PortalShortcut.new("talk", "Start voice input", "CTRL+ALT+space"),
+            PortalShortcut.new("disabled", "Disabled action", "not a trigger"),
+        ]
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_bind_call(session, request, requested),
+        )
+        let (code, granted) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+        assert granted.len() == 1u64
+        assert granted[0].id == "talk"
+        assert granted[0].trigger == "CTRL+ALT+space"
+        assert portal_backend_triggers(backend) == [(MOD_CONTROL | MOD_ALT, 32u32)]
+        portal_test_wait_changed_contains(observer, mut seen, session, "talk")
+        assert !seen.changed.is_empty()
+
+        // ListShortcuts now reflects the bound list.
+        let reply = portal_test_call(
+            frontend, mut backend, portal_test_list_call(session, request),
+        )
+        let (code, listed) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+        assert listed.len() == 1u64
+        assert listed[0].id == "talk"
+        assert listed[0].trigger == "CTRL+ALT+space"
+
+        // A second BindShortcuts on the same session is rejected.
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_bind_call(session, request, requested),
+        )
+        assert DbusHost.message_type(reply) == DBUS_MESSAGE_ERROR
+        DbusHost.message_unref(reply)
+
+        // Preferences were persisted atomically in the Rust-compatible format.
+        let text = try { std.sys.Fs.read_text(store_path.clone())? } catch { _ => "" }
+        assert text.contains("[[apps.\"test.app\"]]")
+        assert text.contains("description = \"Start voice input\"")
+        assert text.contains("trigger = \"CTRL+ALT+space\"")
+        let loaded = portal_store_load(Option<str>.Some(store_path.clone()))
+        let saved = portal_store_shortcuts(loaded, "test.app")
+        assert saved.len() == 3u64
+        assert saved[1].id == "talk"
+        assert saved[1].trigger == "CTRL+ALT+space"
+
+        // ConfigureShortcuts succeeds, emits ShortcutsChanged and keeps bindings.
+        let before = seen.changed.len()
+        let reply = portal_test_call(
+            frontend, mut backend, portal_test_configure_call(session),
+        )
+        assert DbusHost.message_type(reply) == DBUS_MESSAGE_METHOD_RETURN
+        DbusHost.message_unref(reply)
+        portal_test_wait_signal(observer, mut seen, "changed", before + 1u64)
+        assert seen.changed.len() > before
+
+        // Activation pairs physical keys, suppresses repeat and emits
+        // Activated/Deactivated with the backend session/id/timestamp.
+        assert portal_backend_press(mut backend, MOD_CONTROL | MOD_ALT, 32u32, 65u8, 1234u64)
+        portal_test_wait_signal(observer, mut seen, "activated", 1u64)
+        assert seen.activated.len() == 1u64
+        assert seen.activated[0].0 == session
+        assert seen.activated[0].1 == "talk"
+        assert seen.activated[0].2 == 1234u64
+        // Repeat and a second physical key do not duplicate Activated.
+        assert portal_backend_press(mut backend, MOD_CONTROL | MOD_ALT, 32u32, 65u8, 1235u64)
+        assert portal_backend_press(mut backend, MOD_CONTROL | MOD_ALT, 32u32, 66u8, 1236u64)
+        portal_test_observe(observer, mut seen)
+        assert seen.activated.len() == 1u64
+        // Reserved chord is not matched.
+        assert !portal_backend_press(mut backend, MOD_SUPER, keysym_from_name("t") ?? 0u32, 70u8, 1237u64)
+        // Releasing one key keeps the activation held; releasing the last
+        // emits exactly one Deactivated.
+        assert portal_backend_release(mut backend, 65u8, 1240u64)
+        portal_test_observe(observer, mut seen)
+        assert seen.deactivated.is_empty()
+        assert portal_backend_release(mut backend, 66u8, 1241u64)
+        portal_test_wait_signal(observer, mut seen, "deactivated", 1u64)
+        assert seen.deactivated.len() == 1u64
+        assert seen.deactivated[0].1 == "talk"
+        assert seen.deactivated[0].2 == 1241u64
+        assert !portal_backend_release(mut backend, 66u8, 1242u64)
+
+        // Config reload reserving the granted chord withdraws it and emits
+        // ShortcutsChanged with an empty granted list.
+        let before_withdraw = seen.changed.len()
+        let next_reserved: Vec<(u16, u32)> = reserved.clone()
+        next_reserved.push((MOD_CONTROL | MOD_ALT, 32u32))
+        assert portal_backend_sync(mut backend, next_reserved.clone(), 1300u64)
+        portal_test_wait_changed_empty(observer, mut seen, session, before_withdraw)
+        let reply = portal_test_call(
+            frontend, mut backend, portal_test_list_call(session, request),
+        )
+        let (code, after_sync) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+        assert after_sync.is_empty()
+        assert !portal_backend_press(mut backend, MOD_CONTROL | MOD_ALT, 32u32, 67u8, 1301u64)
+
+        // Session Close removes the session object.
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_simple_call(session, PORTAL_BACKEND_SESSION_IFACE, "Close"),
+        )
+        assert DbusHost.message_type(reply) == DBUS_MESSAGE_METHOD_RETURN
+        DbusHost.message_unref(reply)
+        assert backend.sessions.is_empty()
+        let reply = portal_test_call(
+            frontend, mut backend, portal_test_list_call(session, request),
+        )
+        assert DbusHost.message_type(reply) == DBUS_MESSAGE_ERROR
+        DbusHost.message_unref(reply)
+
+        // Leaving the daemon/probe/frontend queues clean: drain queued
+        // signals and verify no owned D-Bus message/iterator leaked.
+        portal_backend_shutdown(mut backend)
+        portal_test_drain(observer)
+        portal_test_drain(frontend)
+        assert DbusHost.live_messages() == 0u32
+        assert DbusHost.live_iters() == 0u32
+    }
+}
+
+test "portal backend remembers grants and interactive Request.Close cancels" {
+    provide { DbusHost, std.sys.Host } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let owned = name_owned(DbusHost.request_name(frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE))
+        assert owned
+        let tmp = try { std.test.TempDir.with_prefix("portal-remember")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let store_path = try { std.test.TempDir.join(tmp, "global-shortcuts.toml")? } catch { _ => return }
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let backend = PortalBackend.with_store(PortalStore.with_path(Option<str>.Some(store_path.clone())))
+        let reserved = portal_reserved_config(cfg)
+        assert portal_backend_start(mut backend, backend_conn, reserved)
+        defer portal_backend_shutdown(mut backend)
+
+        // First bind persists the grant for test.app.
+        let session_one = "/org/freedesktop/portal/desktop/session/1/one"
+        let request_one = "/org/freedesktop/portal/desktop/request/1/one"
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_create_call(session_one, request_one, "test.app"),
+        )
+        DbusHost.message_unref(reply)
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_bind_call(
+                session_one, request_one,
+                portal_test_shortcut_vec("talk", "Start voice input", "CTRL+ALT+space"),
+            ),
+        )
+        let (code, granted) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+        assert granted.len() == 1u64
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_simple_call(session_one, PORTAL_BACKEND_SESSION_IFACE, "Close"),
+        )
+        DbusHost.message_unref(reply)
+
+        // A new session for the same app/description is remembered without a
+        // prompt even when the request omits preferred_trigger.
+        let session_two = "/org/freedesktop/portal/desktop/session/1/two"
+        let request_two = "/org/freedesktop/portal/desktop/request/1/two"
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_create_call(session_two, request_two, "test.app"),
+        )
+        DbusHost.message_unref(reply)
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_bind_call(
+                session_two, request_two,
+                portal_test_shortcut_vec("talk", "Start voice input", ""),
+            ),
+        )
+        let (code, remembered) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+        assert remembered.len() == 1u64
+        assert remembered[0].trigger == "CTRL+ALT+space"
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_simple_call(session_two, PORTAL_BACKEND_SESSION_IFACE, "Close"),
+        )
+        DbusHost.message_unref(reply)
+
+        // Interactive mode: BindShortcuts stays pending, Request.Close cancels
+        // it with response 1 and leaves the session bound with no shortcuts.
+        backend.interactive = true
+        let session_three = "/org/freedesktop/portal/desktop/session/1/three"
+        let request_three = "/org/freedesktop/portal/desktop/request/1/three"
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_create_call(session_three, request_three, "other.app"),
+        )
+        DbusHost.message_unref(reply)
+        let pending_bind = portal_test_start_async(
+            frontend,
+            portal_test_bind_call(
+                session_three, request_three,
+                portal_test_shortcut_vec("record", "Record screen", "CTRL+ALT+r"),
+            ),
+        )
+        assert pending_bind != 0u64
+        let rounds: u64 = 0u64
+        while rounds < 400u64 && portal_backend_pending_prompts(backend).is_empty() {
+            portal_backend_tick(mut backend, 64u64)
+            std.sys.Clock.sleep(std.time.millis(1i64))
+            rounds += 1u64
+        }
+        assert portal_backend_pending_prompts(backend) == [request_three.clone()]
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_simple_call(request_three, PORTAL_BACKEND_REQUEST_IFACE, "Close"),
+        )
+        assert DbusHost.message_type(reply) == DBUS_MESSAGE_METHOD_RETURN
+        DbusHost.message_unref(reply)
+        let cancelled = portal_test_wait_async(frontend, mut backend, pending_bind)
+        let (code, no_shortcuts) = portal_test_decode_response(cancelled)
+        DbusHost.message_unref(cancelled)
+        assert code == 1u32
+        assert no_shortcuts.is_empty()
+        assert portal_backend_pending_prompts(backend).is_empty()
+        let reply = portal_test_call(
+            frontend, mut backend, portal_test_list_call(session_three, request_three),
+        )
+        let (code, listed) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+        assert listed.is_empty()
+        assert portal_backend_press(mut backend, MOD_CONTROL | MOD_ALT, keysym_from_name("r") ?? 0u32, 65u8, 2000u64) == false
+
+        // Interactive Allow resolves the held call with response 0 and binds.
+        let session_four = "/org/freedesktop/portal/desktop/session/1/four"
+        let request_four = "/org/freedesktop/portal/desktop/request/1/four"
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_create_call(session_four, request_four, "four.app"),
+        )
+        DbusHost.message_unref(reply)
+        let pending_allow = portal_test_start_async(
+            frontend,
+            portal_test_bind_call(
+                session_four, request_four,
+                portal_test_shortcut_vec("record", "Record screen", "CTRL+ALT+r"),
+            ),
+        )
+        assert pending_allow != 0u64
+        let rounds2: u64 = 0u64
+        while rounds2 < 400u64 && portal_backend_pending_prompts(backend).is_empty() {
+            portal_backend_tick(mut backend, 64u64)
+            std.sys.Clock.sleep(std.time.millis(1i64))
+            rounds2 += 1u64
+        }
+        assert portal_backend_prompt_step(mut backend, request_four, .Allow, 2100u64)
+        let allowed = portal_test_wait_async(frontend, mut backend, pending_allow)
+        let (code, bound) = portal_test_decode_response(allowed)
+        DbusHost.message_unref(allowed)
+        assert code == 0u32
+        assert bound.len() == 1u64
+        assert bound[0].id == "record"
+        assert bound[0].trigger == "CTRL+ALT+r"
+        assert portal_backend_press(mut backend, MOD_CONTROL | MOD_ALT, keysym_from_name("r") ?? 0u32, 65u8, 2101u64)
+        assert portal_backend_release(mut backend, 65u8, 2102u64)
+
+        // Frontend name loss closes its sessions and cancels pending prompts.
+        let pending_lost = portal_test_start_async(
+            frontend,
+            portal_test_bind_call(
+                session_three, "/org/freedesktop/portal/desktop/request/1/lost",
+                portal_test_shortcut_vec("lost", "Lost action", "CTRL+ALT+l"),
+            ),
+        )
+        // Session three is already bound, so this call gets an immediate error.
+        let rejected = portal_test_wait_async(frontend, mut backend, pending_lost)
+        DbusHost.message_unref(rejected)
+        let _ = DbusHost.release_name(frontend, PORTAL_SERVICE)
+        let rounds3: u64 = 0u64
+        while rounds3 < 400u64 && !backend.sessions.is_empty() {
+            portal_backend_tick(mut backend, 64u64)
+            std.sys.Clock.sleep(std.time.millis(2i64))
+            rounds3 += 1u64
+        }
+        assert backend.sessions.is_empty()
+        // Shutdown explicitly so the deferred shutdown is a no-op.
+        portal_backend_shutdown(mut backend)
+        portal_test_drain(frontend)
+        assert DbusHost.live_messages() == 0u32
+        assert DbusHost.live_iters() == 0u32
+    }
+}

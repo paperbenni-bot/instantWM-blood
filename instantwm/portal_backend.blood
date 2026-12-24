@@ -1,0 +1,1360 @@
+namespace instantwm
+
+// GlobalShortcuts portal backend (org.freedesktop.impl.portal.desktop.instantwm).
+// Ported from Rust src/shortcuts/{portal,mod}.rs.
+//
+// The backend runs on a dedicated D-Bus connection inside the WM process. A
+// registered object queues incoming method calls in dbus_host.c; the runtime
+// pump calls portal_backend_tick, which handles them single-threaded (no
+// worker thread and no blocking nested dispatch). Only the unique owner of
+// org.freedesktop.portal.Desktop may call the service.
+//
+// Prompt handling: when BindShortcuts/ConfigureShortcuts needs approval the
+// pure PortalPrompt state machine is created. The default headless policy
+// auto-withdraws triggers reserved by WM bindings or already in use and
+// grants the rest, so xdg-desktop-portal never hangs. Interactive mode keeps
+// the method call pending and exports a Request object whose Close (or
+// portal_backend_prompt_step Allow/Edit/Cancel) resolves it.
+
+@derive(std.Eq, std.Show)
+pub struct PortalBackendSession {
+    pub path: str,
+    pub app: str,
+    pub owner: str,
+    pub bound: bool,
+    pub shortcuts: Vec<PortalShortcut>,
+    pub generation: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PortalBackendRequest {
+    pub path: str,
+    pub session: str,
+    pub owner: str,
+    pub app: str,
+    /// "bind" or "configure"
+    pub kind: str,
+    pub prompt: PortalPrompt,
+    pub remembered: bool,
+    /// Owned method call message held until the prompt resolves (0 for none).
+    pub call_msg: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PortalActiveKey {
+    pub code: u8,
+    pub session: str,
+    pub id: str,
+    pub trigger: str,
+    /// Session generation the activation was bound under; a reconfigure
+    /// stops held keys even when the trigger text stayed the same.
+    pub generation: u64,
+}
+
+pub struct PortalBackend {
+    pub conn: u64,
+    pub active: bool,
+    pub interactive: bool,
+    pub reserved: Vec<(u16, u32)>,
+    pub sessions: Vec<PortalBackendSession>,
+    pub requests: Vec<PortalBackendRequest>,
+    pub active_keys: Vec<PortalActiveKey>,
+    pub store: PortalStore,
+    pub revision: u64,
+    pub last_error: str,
+}
+
+pub fn PortalBackend.new() -> PortalBackend {
+    PortalBackend {
+        conn: 0u64,
+        active: false,
+        interactive: false,
+        reserved: [],
+        sessions: [],
+        requests: [],
+        active_keys: [],
+        store: PortalStore.new(),
+        revision: 0u64,
+        last_error: "",
+    }
+}
+
+pub fn PortalBackend.with_store(store: PortalStore) -> PortalBackend {
+    let backend = PortalBackend.new()
+    backend.store = store.clone()
+    backend
+}
+
+pub fn portal_backend_attached(b: PortalBackend) -> bool {
+    b.conn != 0u64 && b.active
+}
+
+// ---------------------------------------------------------------------------
+// Service startup / shutdown
+// ---------------------------------------------------------------------------
+
+/// Claim org.freedesktop.impl.portal.desktop.instantwm (no replacement, no
+/// queue: a second compositor keeps its own WM but stays backend-inactive)
+/// and register /org/freedesktop/portal/desktop. Returns false without
+/// touching the existing owner on conflict; b.conn stays 0 in that case.
+pub fn portal_backend_start(
+    mut b: PortalBackend, conn: u64, reserved: Vec<(u16, u32)>,
+) -> bool needs { DbusHost } {
+    if conn == 0u64 { return false }
+    b.conn = conn
+    b.active = false
+    b.reserved = reserved.clone()
+    let requested = DbusHost.request_name(conn, PORTAL_BACKEND_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE)
+    if !name_owned(requested) {
+        b.conn = 0u64
+        return false
+    }
+    if DbusHost.register_object(conn, PORTAL_BACKEND_PATH, conn, DbusHost.method_hook()) != 1 {
+        let _ = DbusHost.release_name(conn, PORTAL_BACKEND_SERVICE)
+        b.conn = 0u64
+        return false
+    }
+    // Watch the portal frontend's unique owner: a restart closes its sessions.
+    let rule = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.portal.Desktop'"
+    let _ = DbusHost.add_match(conn, rule)
+    b.active = true
+    true
+}
+
+/// Cancel pending prompts, emit Deactivated for held keys, release the bus
+/// name and close the backend connection.
+pub fn portal_backend_shutdown(mut b: PortalBackend) needs { DbusHost } {
+    if b.conn == 0u64 { return }
+    let conn = b.conn
+    let request_paths: Vec<str> = []
+    for request in b.requests.view_of() { request_paths.push(request.path.clone()) }
+    for path in request_paths.view_of() { portal_backend_cancel_request(mut b, path.clone()) }
+    portal_backend_suspend(mut b, 0u64)
+    let session_paths: Vec<str> = []
+    for session in b.sessions.view_of() { session_paths.push(session.path.clone()) }
+    for path in session_paths.view_of() { let _ = DbusHost.unregister_object(conn, path.clone()) }
+    b.sessions = []
+    if b.active { let _ = DbusHost.release_name(conn, PORTAL_BACKEND_SERVICE) }
+    b.conn = 0u64
+    b.active = false
+    DbusHost.close(conn)
+}
+
+// ---------------------------------------------------------------------------
+// Call argument parsing
+// ---------------------------------------------------------------------------
+
+struct PortalCreateArgs {
+    pub handle: str,
+    pub session: str,
+    pub app_id: str,
+}
+
+struct PortalBindArgs {
+    pub handle: str,
+    pub session: str,
+    pub shortcuts: Vec<PortalShortcut>,
+}
+
+fn portal_backend_parse_create_args(msg: u64) -> Option<PortalCreateArgs> needs { DbusHost } {
+    let it = DbusHost.iter_new(msg)
+    if it == 0u64 { return Option<PortalCreateArgs>.None }
+    let valid = true
+    let handle = ""
+    let session = ""
+    let app_id = ""
+    if DbusHost.iter_type(it) == DBUS_TYPE_OBJECT_PATH.to_i32() {
+        handle = iter_object_path(it)
+    } else { valid = false }
+    if valid {
+        if DbusHost.iter_next(it) != 0 && DbusHost.iter_type(it) == DBUS_TYPE_OBJECT_PATH.to_i32() {
+            session = iter_object_path(it)
+        } else { valid = false }
+    }
+    if valid {
+        if DbusHost.iter_next(it) != 0 && DbusHost.iter_type(it) == DBUS_TYPE_STRING.to_i32() {
+            app_id = iter_string(it)
+        } else { valid = false }
+    }
+    DbusHost.iter_free(it)
+    if !valid { return Option<PortalCreateArgs>.None }
+    Option<PortalCreateArgs>.Some(PortalCreateArgs {
+        handle: handle, session: session, app_id: app_id,
+    })
+}
+
+fn portal_backend_parse_bind_args(msg: u64) -> Option<PortalBindArgs> needs { DbusHost } {
+    let it = DbusHost.iter_new(msg)
+    if it == 0u64 { return Option<PortalBindArgs>.None }
+    let valid = true
+    let handle = ""
+    let session = ""
+    if DbusHost.iter_type(it) == DBUS_TYPE_OBJECT_PATH.to_i32() {
+        handle = iter_object_path(it)
+    } else { valid = false }
+    if valid {
+        if DbusHost.iter_next(it) != 0 && DbusHost.iter_type(it) == DBUS_TYPE_OBJECT_PATH.to_i32() {
+            session = iter_object_path(it)
+        } else { valid = false }
+    }
+    let shortcuts: Vec<PortalShortcut> = []
+    if valid {
+        if DbusHost.iter_next(it) != 0 && DbusHost.iter_type(it) == DBUS_TYPE_ARRAY.to_i32() {
+            let array = DbusHost.iter_recurse(it)
+            if array != 0u64 {
+                shortcuts = read_shortcut_array(array)
+                DbusHost.iter_free(array)
+            } else { valid = false }
+        } else { valid = false }
+    }
+    DbusHost.iter_free(it)
+    if !valid { return Option<PortalBindArgs>.None }
+    Option<PortalBindArgs>.Some(PortalBindArgs {
+        handle: handle, session: session, shortcuts: shortcuts,
+    })
+}
+
+fn portal_backend_parse_list_args(msg: u64) -> Option<(str, str)> needs { DbusHost } {
+    let it = DbusHost.iter_new(msg)
+    if it == 0u64 { return Option<(str, str)>.None }
+    if DbusHost.iter_type(it) != DBUS_TYPE_OBJECT_PATH.to_i32() {
+        DbusHost.iter_free(it)
+        return Option<(str, str)>.None
+    }
+    let handle = iter_object_path(it)
+    if DbusHost.iter_next(it) == 0 || DbusHost.iter_type(it) != DBUS_TYPE_OBJECT_PATH.to_i32() {
+        DbusHost.iter_free(it)
+        return Option<(str, str)>.None
+    }
+    let session = iter_object_path(it)
+    DbusHost.iter_free(it)
+    Option<(str, str)>.Some((handle, session))
+}
+
+fn portal_backend_parse_first_object(msg: u64) -> Option<str> needs { DbusHost } {
+    let it = DbusHost.iter_new(msg)
+    if it == 0u64 { return Option<str>.None }
+    let out = if DbusHost.iter_type(it) == DBUS_TYPE_OBJECT_PATH.to_i32() {
+        Option<str>.Some(iter_object_path(it))
+    } else { Option<str>.None }
+    DbusHost.iter_free(it)
+    out
+}
+
+fn portal_backend_read_string_args(msg: u64) -> Vec<str> needs { DbusHost } {
+    let out: Vec<str> = []
+    let it = DbusHost.iter_new(msg)
+    if it == 0u64 { return out }
+    let stop = false
+    while !stop {
+        if DbusHost.iter_type(it) != DBUS_TYPE_STRING.to_i32() {
+            stop = true
+        } else {
+            out.push(iter_string(it))
+            if DbusHost.iter_next(it) == 0 { stop = true }
+        }
+    }
+    DbusHost.iter_free(it)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Authorization, replies and encoding
+// ---------------------------------------------------------------------------
+
+/// Only the unique owner of org.freedesktop.portal.Desktop may manage
+/// sessions, bind shortcuts or query them (Rust authorize()).
+fn portal_backend_authorize(conn: u64, msg: u64) -> Option<str> needs { DbusHost } {
+    let sender = message_text_field(msg, DBUS_FIELD_SENDER)
+    if sender.is_empty() { return Option<str>.None }
+    let args: Vec<DbusValue> = [.Str(PORTAL_SERVICE)]
+    let values = call_method_values(
+        conn, DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "GetNameOwner", args, 1000i32, 1u64,
+    )
+    match values.get_cloned(0u64) {
+        .Some(value) => {
+            let owner = value.text()
+            if !owner.is_empty() && owner == sender {
+                Option<str>.Some(sender)
+            } else {
+                Option<str>.None
+            }
+        }
+        .None => Option<str>.None,
+    }
+}
+
+fn portal_backend_reply_error(conn: u64, msg: u64, name: str, text: str) needs { DbusHost } {
+    let reply = DbusHost.new_error(msg, name, text)
+    if reply != 0u64 { let _ = DbusHost.send_no_reply(conn, reply) }
+}
+
+fn portal_backend_reply_empty_method(conn: u64, msg: u64) needs { DbusHost } {
+    let reply = DbusHost.new_method_return(msg)
+    if reply != 0u64 { let _ = DbusHost.send_no_reply(conn, reply) }
+}
+
+fn portal_backend_append_shortcuts_array(parent: u64, shortcuts: Vec<PortalShortcut>) -> bool needs { DbusHost } {
+    let array = DbusHost.append_container(parent, DBUS_TYPE_ARRAY, "(sa{sv})")
+    if array == 0u64 { return false }
+    for shortcut in shortcuts.view_of() {
+        // Rust list(): only granted/bound shortcuts are exposed.
+        if shortcut.trigger.is_empty() { continue }
+        let item = DbusHost.append_container(array, DBUS_TYPE_STRUCT, "")
+        if item != 0u64 {
+            let _ = DbusHost.append_basic(item, DBUS_TYPE_STRING, shortcut.id.clone(), 0i64)
+            let dict = DbusHost.append_container(item, DBUS_TYPE_ARRAY, "{sv}")
+            if dict != 0u64 {
+                let _ = append_dict_sv(dict, "description", .Str(shortcut.description.clone()))
+                let _ = append_dict_sv(dict, "trigger_description", .Str(shortcut.trigger.clone()))
+                let _ = DbusHost.append_close(item, dict)
+            }
+            let _ = DbusHost.append_close(array, item)
+        }
+    }
+    DbusHost.append_close(parent, array) == 1
+}
+
+/// Reply `(ua{sv})` used by CreateSession, BindShortcuts and ListShortcuts.
+fn portal_backend_reply_response(
+    conn: u64, msg: u64, code: u32, with_shortcuts: bool, shortcuts: Vec<PortalShortcut>,
+) needs { DbusHost } {
+    let reply = DbusHost.new_method_return(msg)
+    if reply == 0u64 { return }
+    let root = DbusHost.append_new(reply)
+    if root != 0u64 {
+        let _ = DbusHost.append_basic(root, DBUS_TYPE_UINT32, "", code.to_u64().to_i64())
+        let results = DbusHost.append_container(root, DBUS_TYPE_ARRAY, "{sv}")
+        if results != 0u64 {
+            if with_shortcuts && code == 0u32 {
+                let entry = DbusHost.append_container(results, DBUS_TYPE_DICT_ENTRY, "")
+                if entry != 0u64 {
+                    let _ = DbusHost.append_basic(entry, DBUS_TYPE_STRING, "shortcuts", 0i64)
+                    let variant = DbusHost.append_container(entry, DBUS_TYPE_VARIANT, "a(sa{sv})")
+                    if variant != 0u64 {
+                        let _ = portal_backend_append_shortcuts_array(variant, shortcuts)
+                        let _ = DbusHost.append_close(entry, variant)
+                    }
+                    let _ = DbusHost.append_close(results, entry)
+                }
+            }
+            let _ = DbusHost.append_close(root, results)
+        }
+        DbusHost.iter_free(root)
+    }
+    let _ = DbusHost.send_no_reply(conn, reply)
+}
+
+fn portal_backend_reply_property_u32(conn: u64, msg: u64, value: u32) needs { DbusHost } {
+    let reply = DbusHost.new_method_return(msg)
+    if reply == 0u64 { return }
+    let root = DbusHost.append_new(reply)
+    if root != 0u64 {
+        let variant = DbusHost.append_container(root, DBUS_TYPE_VARIANT, "u")
+        if variant != 0u64 {
+            let _ = DbusHost.append_basic(variant, DBUS_TYPE_UINT32, "", value.to_u64().to_i64())
+            let _ = DbusHost.append_close(root, variant)
+        }
+        DbusHost.iter_free(root)
+    }
+    let _ = DbusHost.send_no_reply(conn, reply)
+}
+
+fn portal_backend_reply_get_all_version(conn: u64, msg: u64, value: u32) needs { DbusHost } {
+    let reply = DbusHost.new_method_return(msg)
+    if reply == 0u64 { return }
+    let root = DbusHost.append_new(reply)
+    if root != 0u64 {
+        let dict = DbusHost.append_container(root, DBUS_TYPE_ARRAY, "{sv}")
+        if dict != 0u64 {
+            let _ = append_dict_sv(dict, "version", .U32(value))
+            let _ = DbusHost.append_close(root, dict)
+        }
+        DbusHost.iter_free(root)
+    }
+    let _ = DbusHost.send_no_reply(conn, reply)
+}
+
+fn portal_backend_reply_introspect(conn: u64, msg: u64, xml: str) needs { DbusHost } {
+    let reply = DbusHost.new_method_return(msg)
+    if reply == 0u64 { return }
+    let root = DbusHost.append_new(reply)
+    if root != 0u64 {
+        let _ = DbusHost.append_basic(root, DBUS_TYPE_STRING, xml, 0i64)
+        DbusHost.iter_free(root)
+    }
+    let _ = DbusHost.send_no_reply(conn, reply)
+}
+
+const PORTAL_BACKEND_XML: str = "<node><interface name=\"org.freedesktop.impl.portal.GlobalShortcuts\"><property name=\"version\" type=\"u\" access=\"read\"/><method name=\"CreateSession\"><arg type=\"o\" name=\"handle\" direction=\"in\"/><arg type=\"o\" name=\"session_handle\" direction=\"in\"/><arg type=\"s\" name=\"app_id\" direction=\"in\"/><arg type=\"a{sv}\" name=\"options\" direction=\"in\"/><arg type=\"u\" name=\"response\" direction=\"out\"/><arg type=\"a{sv}\" name=\"results\" direction=\"out\"/></method><method name=\"BindShortcuts\"><arg type=\"o\" name=\"handle\" direction=\"in\"/><arg type=\"o\" name=\"session_handle\" direction=\"in\"/><arg type=\"a(sa{sv})\" name=\"shortcuts\" direction=\"in\"/><arg type=\"s\" name=\"parent_window\" direction=\"in\"/><arg type=\"a{sv}\" name=\"options\" direction=\"in\"/><arg type=\"u\" name=\"response\" direction=\"out\"/><arg type=\"a{sv}\" name=\"results\" direction=\"out\"/></method><method name=\"ListShortcuts\"><arg type=\"o\" name=\"handle\" direction=\"in\"/><arg type=\"o\" name=\"session_handle\" direction=\"in\"/><arg type=\"u\" name=\"response\" direction=\"out\"/><arg type=\"a{sv}\" name=\"results\" direction=\"out\"/></method><method name=\"ConfigureShortcuts\"><arg type=\"o\" name=\"session_handle\" direction=\"in\"/><arg type=\"s\" name=\"parent_window\" direction=\"in\"/><arg type=\"a{sv}\" name=\"options\" direction=\"in\"/></method><signal name=\"Activated\"><arg type=\"o\" name=\"session_handle\"/><arg type=\"s\" name=\"shortcut_id\"/><arg type=\"t\" name=\"timestamp\"/><arg type=\"a{sv}\" name=\"options\"/></signal><signal name=\"Deactivated\"><arg type=\"o\" name=\"session_handle\"/><arg type=\"s\" name=\"shortcut_id\"/><arg type=\"t\" name=\"timestamp\"/><arg type=\"a{sv}\" name=\"options\"/></signal><signal name=\"ShortcutsChanged\"><arg type=\"o\" name=\"session_handle\"/><arg type=\"a(sa{sv})\" name=\"shortcuts\"/></signal></interface></node>"
+const PORTAL_SESSION_XML: str = "<node><interface name=\"org.freedesktop.impl.portal.Session\"><property name=\"version\" type=\"u\" access=\"read\"/><method name=\"Close\"/><signal name=\"Closed\"/></interface></node>"
+const PORTAL_REQUEST_XML: str = "<node><interface name=\"org.freedesktop.impl.portal.Request\"><method name=\"Close\"/></interface></node>"
+
+// ---------------------------------------------------------------------------
+// Signals
+// ---------------------------------------------------------------------------
+
+pub fn portal_backend_emit_activation(
+    conn: u64, session: str, id: str, timestamp: u64, pressed: bool,
+) needs { DbusHost } {
+    if conn == 0u64 { return }
+    let member = if pressed { "Activated" } else { "Deactivated" }
+    let msg = DbusHost.new_signal(PORTAL_BACKEND_PATH, PORTAL_BACKEND_IFACE, member)
+    if msg == 0u64 { return }
+    let it = DbusHost.append_new(msg)
+    if it != 0u64 {
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_OBJECT_PATH, session, 0i64)
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_STRING, id, 0i64)
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_UINT64, "", timestamp.to_i64())
+        let options = DbusHost.append_container(it, DBUS_TYPE_ARRAY, "{sv}")
+        if options != 0u64 { let _ = DbusHost.append_close(it, options) }
+        DbusHost.iter_free(it)
+    }
+    let _ = DbusHost.send_no_reply(conn, msg)
+}
+
+fn portal_backend_emit_shortcuts_changed(
+    conn: u64, session: str, shortcuts: Vec<PortalShortcut>,
+) needs { DbusHost } {
+    if conn == 0u64 { return }
+    let msg = DbusHost.new_signal(PORTAL_BACKEND_PATH, PORTAL_BACKEND_IFACE, "ShortcutsChanged")
+    if msg == 0u64 { return }
+    let it = DbusHost.append_new(msg)
+    if it != 0u64 {
+        let _ = DbusHost.append_basic(it, DBUS_TYPE_OBJECT_PATH, session, 0i64)
+        let _ = portal_backend_append_shortcuts_array(it, shortcuts)
+        DbusHost.iter_free(it)
+    }
+    let _ = DbusHost.send_no_reply(conn, msg)
+}
+
+// ---------------------------------------------------------------------------
+// Session / request registry helpers
+// ---------------------------------------------------------------------------
+
+fn portal_backend_find_session(b: PortalBackend, path: str) -> i64 {
+    let i: u64 = 0
+    while i < b.sessions.len() {
+        if b.sessions[i].path == path { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn portal_backend_find_request(b: PortalBackend, path: str) -> i64 {
+    let i: u64 = 0
+    while i < b.requests.len() {
+        if b.requests[i].path == path { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn portal_backend_drop_request(mut b: PortalBackend, path: str) {
+    let kept: Vec<PortalBackendRequest> = []
+    for request in b.requests.view_of() {
+        if request.path != path { kept.push(request.clone()) }
+    }
+    b.requests = move kept
+}
+
+fn portal_backend_session_trigger(sessions: Vec<PortalBackendSession>, session: str, id: str) -> str {
+    for entry in sessions.view_of() {
+        if entry.path == session {
+            for shortcut in entry.shortcuts.view_of() {
+                if shortcut.id == id && !shortcut.trigger.is_empty() {
+                    return shortcut.trigger.clone()
+                }
+            }
+        }
+    }
+    ""
+}
+
+fn portal_backend_chord_reserved(reserved: Vec<(u16, u32)>, mods: u16, keysym: u32) -> bool {
+    reserved.contains((mods, portal_keysym_raw(keysym_for_binding(keysym))))
+}
+
+/// Emit Deactivated for active keys whose session/id binding disappeared or
+/// changed, and drop their active-key records.
+fn portal_backend_reconcile_active(mut b: PortalBackend, timestamp: u64) needs { DbusHost } {
+    let kept: Vec<PortalActiveKey> = []
+    let stopped: Vec<(str, str)> = []
+    for active in b.active_keys.view_of() {
+        let current = portal_backend_session_trigger(
+            b.sessions.clone(), active.session.clone(), active.id.clone(),
+        )
+        let active_generation = 0u64
+        for session in b.sessions.view_of() {
+            if session.path == active.session { active_generation = session.generation }
+        }
+        let live = !current.is_empty() && current == active.trigger
+            && active_generation == active.generation
+        let allowed = live
+        if allowed {
+            match portal_parse_trigger(current) {
+                .Some((mods, keysym)) => {
+                    if portal_backend_chord_reserved(b.reserved.clone(), mods, keysym) {
+                        allowed = false
+                    }
+                }
+                .None => allowed = false,
+            }
+        }
+        if allowed {
+            kept.push(active.clone())
+        } else {
+            let known = false
+            for (session, id) in stopped.view_of() {
+                if session == active.session && id == active.id { known = true }
+            }
+            if !known { stopped.push((active.session.clone(), active.id.clone())) }
+        }
+    }
+    b.active_keys = move kept
+    for (session, id) in stopped.view_of() {
+        portal_backend_emit_activation(b.conn, session.clone(), id.clone(), timestamp, false)
+    }
+}
+
+/// Commit a configured shortcut list: bump generation, update the session,
+/// stop stale held activations, emit ShortcutsChanged and persist.
+fn portal_backend_commit(
+    mut b: PortalBackend, session: str, app: str, shortcuts: Vec<PortalShortcut>,
+    save: bool, timestamp: u64,
+) needs { DbusHost, std.sys.Fs } {
+    let idx = portal_backend_find_session(b, session.clone())
+    if idx < 0i64 { return }
+    let si = idx.to_u64()
+    b.revision += 1u64
+    let generation = b.revision
+    b.sessions[si].shortcuts = shortcuts.clone()
+    b.sessions[si].generation = generation
+    portal_backend_reconcile_active(mut b, timestamp)
+    portal_backend_emit_shortcuts_changed(b.conn, session, shortcuts.clone())
+    if save {
+        match b.store.save(app, shortcuts, generation) {
+            .Ok(_) => {}
+            .Err(error) => b.last_error = error,
+        }
+    }
+}
+
+/// Cancel one pending request: unexport the Request object and answer the
+/// held method call (BindShortcuts response 1, ConfigureShortcuts empty).
+fn portal_backend_cancel_request(mut b: PortalBackend, path: str) needs { DbusHost } {
+    let idx = portal_backend_find_request(b, path.clone())
+    if idx < 0i64 { return }
+    let request = b.requests[idx.to_u64()].clone()
+    portal_backend_drop_request(mut b, path)
+    let _ = DbusHost.unregister_object(b.conn, request.path.clone())
+    if request.call_msg != 0u64 {
+        if request.kind == "configure" {
+            portal_backend_reply_empty_method(b.conn, request.call_msg)
+        } else {
+            portal_backend_reply_response(b.conn, request.call_msg, 1u32, false, [])
+        }
+        DbusHost.message_unref(request.call_msg)
+    }
+}
+
+fn portal_backend_remove_session(
+    mut b: PortalBackend, session_path: str, timestamp: u64,
+) needs { DbusHost } {
+    let request_paths: Vec<str> = []
+    for request in b.requests.view_of() {
+        if request.session == session_path { request_paths.push(request.path.clone()) }
+    }
+    for path in request_paths.view_of() {
+        portal_backend_cancel_request(mut b, path.clone())
+    }
+    let found = false
+    let kept: Vec<PortalBackendSession> = []
+    for session in b.sessions.view_of() {
+        if session.path == session_path { found = true } else { kept.push(session.clone()) }
+    }
+    if !found { return }
+    b.sessions = move kept
+    let _ = DbusHost.unregister_object(b.conn, session_path)
+    portal_backend_reconcile_active(mut b, timestamp)
+}
+
+fn portal_backend_frontend_lost(mut b: PortalBackend, old_owner: str) needs { DbusHost } {
+    let paths: Vec<str> = []
+    for session in b.sessions.view_of() {
+        if session.owner == old_owner { paths.push(session.path.clone()) }
+    }
+    for path in paths.view_of() {
+        portal_backend_remove_session(mut b, path.clone(), 0u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Method implementations
+// ---------------------------------------------------------------------------
+
+fn portal_backend_create_session(mut b: PortalBackend, msg: u64) needs { DbusHost } {
+    let sender = match portal_backend_authorize(b.conn, msg) {
+        .Some(sender) => sender,
+        .None => {
+            portal_backend_reply_error(
+                b.conn, msg, "org.freedesktop.DBus.Error.AccessDenied",
+                "Only xdg-desktop-portal may call this backend",
+            )
+            return
+        }
+    }
+    let args = match portal_backend_parse_create_args(msg) {
+        .Some(args) => args,
+        .None => {
+            portal_backend_reply_error(
+                b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid arguments",
+            )
+            return
+        }
+    }
+    if !args.handle.starts_with(PORTAL_REQUEST_PREFIX)
+        || !args.session.starts_with(PORTAL_SESSION_PREFIX) {
+        portal_backend_reply_error(
+            b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid portal object path",
+        )
+        return
+    }
+    if args.app_id.len() > PORTAL_MAX_APP_ID {
+        portal_backend_reply_error(
+            b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "App ID too long",
+        )
+        return
+    }
+    let conflict = b.sessions.len() >= PORTAL_MAX_SESSIONS
+    for session in b.sessions.view_of() {
+        if session.path == args.session { conflict = true }
+    }
+    if conflict {
+        portal_backend_reply_error(
+            b.conn, msg, "org.freedesktop.DBus.Error.Failed",
+            "Session already exists or session limit reached",
+        )
+        return
+    }
+    if DbusHost.register_object(b.conn, args.session.clone(), b.conn, DbusHost.method_hook()) != 1 {
+        portal_backend_reply_error(
+            b.conn, msg, "org.freedesktop.DBus.Error.Failed", "Could not export session",
+        )
+        return
+    }
+    b.sessions.push(PortalBackendSession {
+        path: args.session,
+        app: args.app_id,
+        owner: sender,
+        bound: false,
+        shortcuts: [],
+        generation: 0u64,
+    })
+    portal_backend_reply_response(b.conn, msg, 0u32, false, [])
+}
+
+fn portal_backend_collect_used(b: PortalBackend, session_path: str) -> Vec<(u16, u32)> {
+    let used: Vec<(u16, u32)> = []
+    for session in b.sessions.view_of() {
+        if session.path == session_path { continue }
+        for shortcut in session.shortcuts.view_of() {
+            if shortcut.trigger.is_empty() { continue }
+            match portal_parse_trigger(shortcut.trigger.clone()) {
+                .Some(chord) => if !used.contains(chord) { used.push(chord) },
+                .None => {}
+            }
+        }
+    }
+    used
+}
+
+/// Shared configure path for BindShortcuts and ConfigureShortcuts. Returns
+/// true when the method call message is held pending an interactive prompt.
+fn portal_backend_configure(
+    mut b: PortalBackend, call_msg: u64, handle: str, session_path: str, owner: str,
+    app: str, shortcuts: Vec<PortalShortcut>, remembered: bool, kind: str,
+) -> bool needs { DbusHost, std.sys.Fs } {
+    if !handle.starts_with(PORTAL_REQUEST_PREFIX) {
+        portal_backend_reply_error(
+            b.conn, call_msg, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid portal object path",
+        )
+        return false
+    }
+    let open = false
+    for request in b.requests.view_of() {
+        if request.session == session_path { open = true }
+    }
+    if open {
+        portal_backend_reply_error(
+            b.conn, call_msg, "org.freedesktop.DBus.Error.Failed", "Configuration already open",
+        )
+        return false
+    }
+    let used = portal_backend_collect_used(b, session_path.clone())
+    let prompt = portal_prompt_new(app.clone(), shortcuts.clone(), b.reserved.clone(), used)
+    let conflict = portal_prompt_has_conflict(prompt.clone())
+    // Remembered approvals with no conflicts skip the prompt (Rust configure).
+    if kind == "bind" && remembered && !conflict {
+        let granted = portal_prompt_shortcuts(prompt.clone())
+        portal_backend_commit(mut b, session_path, app, granted.clone(), true, 0u64)
+        portal_backend_reply_response(b.conn, call_msg, 0u32, true, granted)
+        return false
+    }
+    if !b.interactive {
+        // Headless approval policy: withdraw conflicting triggers and grant
+        // the remaining valid bindings, so the frontend never hangs.
+        let resolved = prompt.clone()
+        portal_prompt_auto_allow(mut resolved)
+        let granted = portal_prompt_shortcuts(resolved)
+        portal_backend_commit(mut b, session_path, app, granted.clone(), true, 0u64)
+        portal_backend_reply_response(b.conn, call_msg, 0u32, true, granted)
+        return false
+    }
+    if DbusHost.register_object(b.conn, handle.clone(), b.conn, DbusHost.method_hook()) != 1 {
+        portal_backend_reply_error(
+            b.conn, call_msg, "org.freedesktop.DBus.Error.Failed", "Could not export request",
+        )
+        return false
+    }
+    b.requests.push(PortalBackendRequest {
+        path: handle.clone(),
+        session: session_path.clone(),
+        owner: owner.clone(),
+        app: app.clone(),
+        kind: kind.clone(),
+        prompt: prompt,
+        remembered: remembered,
+        call_msg: call_msg,
+    })
+    true
+}
+
+fn portal_backend_bind_shortcuts(mut b: PortalBackend, msg: u64) -> bool needs { DbusHost, std.sys.Fs } {
+    let sender = match portal_backend_authorize(b.conn, msg) {
+        .Some(sender) => sender,
+        .None => {
+            portal_backend_reply_error(
+                b.conn, msg, "org.freedesktop.DBus.Error.AccessDenied",
+                "Only xdg-desktop-portal may call this backend",
+            )
+            return false
+        }
+    }
+    let args = match portal_backend_parse_bind_args(msg) {
+        .Some(args) => args,
+        .None => {
+            portal_backend_reply_error(
+                b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid arguments",
+            )
+            return false
+        }
+    }
+    // Validation errors must not consume the session's one BindShortcuts call.
+    let validated = match portal_validate_shortcuts(args.shortcuts.clone()) {
+        .Ok(list) => list,
+        .Err(error) => {
+            portal_backend_reply_error(
+                b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", error,
+            )
+            return false
+        }
+    }
+    let idx = portal_backend_find_session(b, args.session.clone())
+    if idx < 0i64 {
+        portal_backend_reply_error(
+            b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Unknown session",
+        )
+        return false
+    }
+    let si = idx.to_u64()
+    if b.sessions[si].owner != sender || b.sessions[si].bound {
+        portal_backend_reply_error(
+            b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs",
+            "Session already bound or wrong owner",
+        )
+        return false
+    }
+    b.sessions[si].bound = true
+    let app = b.sessions[si].app.clone()
+    let saved = portal_store_shortcuts(b.store.clone(), app.clone())
+    let shortcuts: Vec<PortalShortcut> = []
+    let remembered = !app.is_empty()
+    for sc in validated.view_of() {
+        let next = sc.clone()
+        let found = false
+        for previous in saved.view_of() {
+            if previous.id == sc.id && previous.description == sc.description {
+                next.trigger = previous.trigger.clone()
+                found = true
+            }
+        }
+        if !found { remembered = false }
+        shortcuts.push(next)
+    }
+    portal_backend_configure(
+        mut b, msg, args.handle.clone(), args.session.clone(), sender, app,
+        shortcuts, remembered, "bind",
+    )
+}
+
+fn portal_backend_list_shortcuts(mut b: PortalBackend, msg: u64) needs { DbusHost } {
+    match portal_backend_authorize(b.conn, msg) {
+        .Some(_) => {}
+        .None => {
+            portal_backend_reply_error(
+                b.conn, msg, "org.freedesktop.DBus.Error.AccessDenied",
+                "Only xdg-desktop-portal may call this backend",
+            )
+            return
+        }
+    }
+    let (handle, session_path) = match portal_backend_parse_list_args(msg) {
+        .Some(pair) => pair,
+        .None => {
+            portal_backend_reply_error(
+                b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid arguments",
+            )
+            return
+        }
+    }
+    if !handle.starts_with(PORTAL_REQUEST_PREFIX) {
+        portal_backend_reply_error(
+            b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid portal object path",
+        )
+        return
+    }
+    let idx = portal_backend_find_session(b, session_path.clone())
+    if idx < 0i64 {
+        portal_backend_reply_error(
+            b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Unknown session",
+        )
+        return
+    }
+    let session = b.sessions[idx.to_u64()].clone()
+    if session.bound {
+        portal_backend_reply_response(b.conn, msg, 0u32, true, session.shortcuts)
+    } else {
+        let saved = portal_store_shortcuts(b.store.clone(), session.app)
+        portal_backend_reply_response(b.conn, msg, 0u32, true, saved)
+    }
+}
+
+fn portal_backend_configure_shortcuts(mut b: PortalBackend, msg: u64) -> bool needs { DbusHost, std.sys.Fs } {
+    let sender = match portal_backend_authorize(b.conn, msg) {
+        .Some(sender) => sender,
+        .None => {
+            portal_backend_reply_error(
+                b.conn, msg, "org.freedesktop.DBus.Error.AccessDenied",
+                "Only xdg-desktop-portal may call this backend",
+            )
+            return false
+        }
+    }
+    let session_path = match portal_backend_parse_first_object(msg) {
+        .Some(path) => path,
+        .None => {
+            portal_backend_reply_error(
+                b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid arguments",
+            )
+            return false
+        }
+    }
+    let idx = portal_backend_find_session(b, session_path.clone())
+    if idx < 0i64 {
+        portal_backend_reply_error(
+            b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Unknown session",
+        )
+        return false
+    }
+    let session = b.sessions[idx.to_u64()].clone()
+    if !session.bound {
+        portal_backend_reply_error(
+            b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs",
+            "Session has not bound its shortcuts",
+        )
+        return false
+    }
+    if !session_path.starts_with(PORTAL_SESSION_PREFIX) {
+        portal_backend_reply_error(
+            b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid portal object path",
+        )
+        return false
+    }
+    let suffix = session_path[PORTAL_SESSION_PREFIX.len()..].clone()
+    let handle = "${PORTAL_REQUEST_PREFIX}${suffix}/configure"
+    portal_backend_configure(
+        mut b, msg, handle, session_path, sender, session.app,
+        session.shortcuts, false, "configure",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Prompt resolution (interactive mode / tests)
+// ---------------------------------------------------------------------------
+
+pub fn portal_backend_pending_prompts(b: PortalBackend) -> Vec<str> {
+    let out: Vec<str> = []
+    for request in b.requests.view_of() { out.push(request.path.clone()) }
+    out
+}
+
+/// Drive one pending prompt. Allow commits the current bindings and answers
+/// the held call; Cancel answers response 1 (ConfigureShortcuts empty);
+/// BeginEdit/SetInput/Back edit the prompt state only.
+pub fn portal_backend_prompt_step(
+    mut b: PortalBackend, request_path: str, action: PortalPromptAction, timestamp: u64,
+) -> bool needs { DbusHost, std.sys.Fs } {
+    let idx = portal_backend_find_request(b, request_path.clone())
+    if idx < 0i64 { return false }
+    let ri = idx.to_u64()
+    if action == PortalPromptAction.Cancel {
+        portal_backend_cancel_request(mut b, request_path)
+        return true
+    }
+    if action == PortalPromptAction.Allow {
+        let prompt = b.requests[ri].prompt.clone()
+        let allowed = portal_prompt_step(mut prompt, .Allow)
+        b.requests[ri].prompt = prompt
+        if !allowed { return false }
+        let request = b.requests[ri].clone()
+        let granted = portal_prompt_shortcuts(request.prompt.clone())
+        portal_backend_drop_request(mut b, request_path.clone())
+        let _ = DbusHost.unregister_object(b.conn, request_path)
+        portal_backend_commit(
+            mut b, request.session.clone(), request.app.clone(), granted.clone(), true, timestamp,
+        )
+        if request.kind == "configure" {
+            portal_backend_reply_empty_method(b.conn, request.call_msg)
+        } else {
+            portal_backend_reply_response(b.conn, request.call_msg, 0u32, true, granted)
+        }
+        if request.call_msg != 0u64 { DbusHost.message_unref(request.call_msg) }
+        return true
+    }
+    let prompt = b.requests[ri].prompt.clone()
+    let ok = portal_prompt_step(mut prompt, action)
+    b.requests[ri].prompt = prompt
+    let _ = timestamp
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Message dispatch / pump
+// ---------------------------------------------------------------------------
+
+fn portal_backend_handle_properties_call(
+    conn: u64, msg: u64, member: str, version: u32, expected_iface: str,
+) -> bool needs { DbusHost } {
+    if member == "Get" {
+        let args = portal_backend_read_string_args(msg)
+        let requested_iface = args.get_cloned(0u64) ?? ""
+        let property = args.get_cloned(1u64) ?? ""
+        if requested_iface != expected_iface {
+            portal_backend_reply_error(
+                conn, msg, "org.freedesktop.DBus.Error.UnknownInterface", "unknown interface",
+            )
+            return false
+        }
+        if property != "version" {
+            portal_backend_reply_error(
+                conn, msg, "org.freedesktop.DBus.Error.UnknownProperty", "no such property",
+            )
+            return false
+        }
+        portal_backend_reply_property_u32(conn, msg, version)
+        return false
+    }
+    if member == "GetAll" {
+        let args = portal_backend_read_string_args(msg)
+        let requested_iface = args.get_cloned(0u64) ?? ""
+        if requested_iface != expected_iface {
+            portal_backend_reply_error(
+                conn, msg, "org.freedesktop.DBus.Error.UnknownInterface", "unknown interface",
+            )
+            return false
+        }
+        portal_backend_reply_get_all_version(conn, msg, version)
+        return false
+    }
+    if member == "Set" {
+        portal_backend_reply_error(
+            conn, msg, "org.freedesktop.DBus.Error.PropertyReadOnly",
+            "portal properties are read-only",
+        )
+        return false
+    }
+    portal_backend_reply_error(
+        conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown properties method",
+    )
+    false
+}
+
+fn portal_backend_handle_root_call(
+    mut b: PortalBackend, msg: u64, iface: str, member: str,
+) -> bool needs { DbusHost, std.sys.Fs } {
+    if iface == PORTAL_BACKEND_IFACE || iface.is_empty() {
+        if member == "CreateSession" {
+            portal_backend_create_session(mut b, msg)
+            return false
+        }
+        if member == "BindShortcuts" {
+            return portal_backend_bind_shortcuts(mut b, msg)
+        }
+        if member == "ListShortcuts" {
+            portal_backend_list_shortcuts(mut b, msg)
+            return false
+        }
+        if member == "ConfigureShortcuts" {
+            return portal_backend_configure_shortcuts(mut b, msg)
+        }
+        portal_backend_reply_error(
+            b.conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown GlobalShortcuts method",
+        )
+        return false
+    }
+    if iface == PROPERTIES_IFACE {
+        return portal_backend_handle_properties_call(
+            b.conn, msg, member, PORTAL_BACKEND_VERSION, PORTAL_BACKEND_IFACE,
+        )
+    }
+    if iface == INTROSPECTABLE_IFACE {
+        if member == "Introspect" {
+            portal_backend_reply_introspect(b.conn, msg, PORTAL_BACKEND_XML)
+        } else {
+            portal_backend_reply_error(
+                b.conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown method",
+            )
+        }
+        return false
+    }
+    portal_backend_reply_error(
+        b.conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown method",
+    )
+    false
+}
+
+fn portal_backend_handle_session_call(
+    mut b: PortalBackend, msg: u64, path: str, iface: str, member: str,
+) -> bool needs { DbusHost } {
+    if iface == PORTAL_BACKEND_SESSION_IFACE || iface.is_empty() {
+        if member == "Close" {
+            match portal_backend_authorize(b.conn, msg) {
+                .Some(_) => {}
+                .None => {
+                    portal_backend_reply_error(
+                        b.conn, msg, "org.freedesktop.DBus.Error.AccessDenied",
+                        "Only xdg-desktop-portal may call this backend",
+                    )
+                    return false
+                }
+            }
+            if portal_backend_find_session(b, path.clone()) < 0i64 {
+                portal_backend_reply_error(
+                    b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Unknown session",
+                )
+                return false
+            }
+            portal_backend_remove_session(mut b, path, 0u64)
+            portal_backend_reply_empty_method(b.conn, msg)
+            return false
+        }
+        portal_backend_reply_error(
+            b.conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown Session method",
+        )
+        return false
+    }
+    if iface == PROPERTIES_IFACE {
+        return portal_backend_handle_properties_call(
+            b.conn, msg, member, PORTAL_BACKEND_SESSION_VERSION, PORTAL_BACKEND_SESSION_IFACE,
+        )
+    }
+    if iface == INTROSPECTABLE_IFACE {
+        if member == "Introspect" {
+            portal_backend_reply_introspect(b.conn, msg, PORTAL_SESSION_XML)
+        } else {
+            portal_backend_reply_error(
+                b.conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown method",
+            )
+        }
+        return false
+    }
+    portal_backend_reply_error(
+        b.conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown method",
+    )
+    false
+}
+
+fn portal_backend_handle_request_call(
+    mut b: PortalBackend, msg: u64, path: str, iface: str, member: str,
+) -> bool needs { DbusHost } {
+    if iface == PORTAL_BACKEND_REQUEST_IFACE || iface.is_empty() {
+        if member == "Close" {
+            match portal_backend_authorize(b.conn, msg) {
+                .Some(_) => {}
+                .None => {
+                    portal_backend_reply_error(
+                        b.conn, msg, "org.freedesktop.DBus.Error.AccessDenied",
+                        "Only xdg-desktop-portal may call this backend",
+                    )
+                    return false
+                }
+            }
+            if portal_backend_find_request(b, path.clone()) < 0i64 {
+                portal_backend_reply_error(
+                    b.conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Unknown request",
+                )
+                return false
+            }
+            portal_backend_cancel_request(mut b, path)
+            portal_backend_reply_empty_method(b.conn, msg)
+            return false
+        }
+        portal_backend_reply_error(
+            b.conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown Request method",
+        )
+        return false
+    }
+    if iface == INTROSPECTABLE_IFACE {
+        if member == "Introspect" {
+            portal_backend_reply_introspect(b.conn, msg, PORTAL_REQUEST_XML)
+        } else {
+            portal_backend_reply_error(
+                b.conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown method",
+            )
+        }
+        return false
+    }
+    portal_backend_reply_error(
+        b.conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown method",
+    )
+    false
+}
+
+fn portal_backend_handle_call(mut b: PortalBackend, msg: u64) -> bool needs { DbusHost, std.sys.Fs } {
+    let path = message_text_field(msg, DBUS_FIELD_PATH)
+    let iface = message_text_field(msg, DBUS_FIELD_INTERFACE)
+    let member = message_text_field(msg, DBUS_FIELD_MEMBER)
+    if path == PORTAL_BACKEND_PATH {
+        return portal_backend_handle_root_call(mut b, msg, iface, member)
+    }
+    if path.starts_with(PORTAL_SESSION_PREFIX) {
+        return portal_backend_handle_session_call(mut b, msg, path, iface, member)
+    }
+    if path.starts_with(PORTAL_REQUEST_PREFIX) {
+        return portal_backend_handle_request_call(mut b, msg, path, iface, member)
+    }
+    portal_backend_reply_error(
+        b.conn, msg, "org.freedesktop.DBus.Error.UnknownObject", "unknown object path",
+    )
+    false
+}
+
+fn portal_backend_handle_message(mut b: PortalBackend, msg: u64) -> bool needs { DbusHost, std.sys.Fs } {
+    let kind = DbusHost.message_type(msg)
+    if kind == DBUS_MESSAGE_METHOD_CALL {
+        return portal_backend_handle_call(mut b, msg)
+    }
+    if kind == DBUS_MESSAGE_SIGNAL {
+        let iface = message_text_field(msg, DBUS_FIELD_INTERFACE)
+        if iface == DBUS_IFACE {
+            match name_owner_changed(msg) {
+                .Some(event) => {
+                    if event.name == PORTAL_SERVICE && !event.old_owner.is_empty() {
+                        portal_backend_frontend_lost(mut b, event.old_owner.clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    false
+}
+
+pub fn portal_backend_tick(mut b: PortalBackend, max_messages: u64) needs { DbusHost, std.sys.Fs } {
+    if b.conn == 0u64 || !b.active { return }
+    let _ = DbusHost.dispatch(b.conn, 0i32)
+    let handled: u64 = 0
+    while handled < max_messages {
+        let msg = DbusHost.next_call(b.conn)
+        if msg == 0u64 { break }
+        let held = portal_backend_handle_message(mut b, msg)
+        if !held { DbusHost.message_unref(msg) }
+        handled += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reserved chord sync and activation dispatch
+// ---------------------------------------------------------------------------
+
+/// Config reload: withdraw triggers newly claimed by WM keybinds and notify
+/// affected sessions (Rust Shortcuts::sync). Returns whether anything changed.
+pub fn portal_backend_sync(
+    mut b: PortalBackend, reserved: Vec<(u16, u32)>, timestamp: u64,
+) -> bool needs { DbusHost } {
+    if b.reserved == reserved { return false }
+    b.reserved = reserved.clone()
+    let changed_paths: Vec<str> = []
+    let si: u64 = 0
+    while si < b.sessions.len() {
+        let updated: Vec<PortalShortcut> = []
+        let changed = false
+        for sc in b.sessions[si].shortcuts.view_of() {
+            let next = sc.clone()
+            if !next.trigger.is_empty() {
+                match portal_parse_trigger(next.trigger.clone()) {
+                    .Some(chord) => if b.reserved.contains(chord) {
+                        next.trigger = ""
+                        changed = true
+                    },
+                    .None => {}
+                }
+            }
+            updated.push(next)
+        }
+        if changed {
+            b.sessions[si].shortcuts = updated
+            changed_paths.push(b.sessions[si].path.clone())
+        }
+        si += 1u64
+    }
+    let ri: u64 = 0
+    while ri < b.requests.len() {
+        let prompt = b.requests[ri].prompt.clone()
+        portal_prompt_update_reserved(mut prompt, b.reserved.clone())
+        b.requests[ri].prompt = prompt
+        ri += 1u64
+    }
+    if !changed_paths.is_empty() {
+        portal_backend_reconcile_active(mut b, timestamp)
+        for path in changed_paths.view_of() {
+            let idx = portal_backend_find_session(b, path.clone())
+            if idx >= 0i64 {
+                let shortcuts = b.sessions[idx.to_u64()].shortcuts.clone()
+                portal_backend_emit_shortcuts_changed(b.conn, path.clone(), shortcuts)
+            }
+        }
+    }
+    true
+}
+
+/// Granted, non-reserved trigger chords the native input layer must route to
+/// portal_backend_press/release (Rust `Shortcuts::triggers`). X11 passive
+/// grabs and the runtime key hook consume this list.
+pub fn portal_backend_triggers(b: PortalBackend) -> Vec<(u16, u32)> {
+    let out: Vec<(u16, u32)> = []
+    for session in b.sessions.view_of() {
+        for shortcut in session.shortcuts.view_of() {
+            if shortcut.trigger.is_empty() { continue }
+            match portal_parse_trigger(shortcut.trigger.clone()) {
+                .Some(chord) => {
+                    if !out.contains(chord)
+                        && !portal_backend_chord_reserved(b.reserved.clone(), chord.0, chord.1) {
+                        out.push(chord)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    out
+}
+
+/// Physical key press: match a granted portal trigger, remember the physical
+/// keycode for repeat suppression/pairing and emit Activated once per
+/// activation. Returns true when the key was consumed by a portal shortcut.
+pub fn portal_backend_press(
+    mut b: PortalBackend, mods: u16, keysym: u32, code: u8, timestamp: u64,
+) -> bool needs { DbusHost } {
+    if b.conn == 0u64 || !b.active { return false }
+    for active in b.active_keys.view_of() {
+        if active.code == code { return true }
+    }
+    let want_key = portal_keysym_raw(keysym_for_binding(keysym))
+    let found = false
+    let session = ""
+    let id = ""
+    let trigger = ""
+    let generation = 0u64
+    for entry in b.sessions.view_of() {
+        for shortcut in entry.shortcuts.view_of() {
+            if found || shortcut.trigger.is_empty() { continue }
+            match portal_parse_trigger(shortcut.trigger.clone()) {
+                .Some((tmods, tkey)) => {
+                    if tmods == mods && portal_keysym_raw(keysym_for_binding(tkey)) == want_key
+                        && !portal_backend_chord_reserved(b.reserved.clone(), tmods, tkey) {
+                        found = true
+                        session = entry.path.clone()
+                        id = shortcut.id.clone()
+                        trigger = shortcut.trigger.clone()
+                        generation = entry.generation
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    if !found { return false }
+    let already = false
+    for active in b.active_keys.view_of() {
+        if active.session == session && active.id == id { already = true }
+    }
+    b.active_keys.push(PortalActiveKey {
+        code: code, session: session.clone(), id: id.clone(), trigger: trigger,
+        generation: generation,
+    })
+    if !already {
+        portal_backend_emit_activation(b.conn, session, id, timestamp, true)
+    }
+    true
+}
+
+/// Physical key release: pair with the active press and emit Deactivated
+/// once the last physical key holding an activation is released.
+pub fn portal_backend_release(
+    mut b: PortalBackend, code: u8, timestamp: u64,
+) -> bool needs { DbusHost } {
+    if b.conn == 0u64 { return false }
+    let found = false
+    let session = ""
+    let id = ""
+    let kept: Vec<PortalActiveKey> = []
+    for active in b.active_keys.view_of() {
+        if !found && active.code == code {
+            found = true
+            session = active.session.clone()
+            id = active.id.clone()
+        } else {
+            kept.push(active.clone())
+        }
+    }
+    if !found { return false }
+    b.active_keys = move kept
+    let still_held = false
+    for active in b.active_keys.view_of() {
+        if active.session == session && active.id == id { still_held = true }
+    }
+    if !still_held {
+        portal_backend_emit_activation(b.conn, session, id, timestamp, false)
+    }
+    true
+}
+
+/// Suspend/lock/close: emit Deactivated for every held activation and clear.
+pub fn portal_backend_suspend(mut b: PortalBackend, timestamp: u64) needs { DbusHost } {
+    let active = std.mem.take(mut b.active_keys)
+    let emitted: Vec<(str, str)> = []
+    for entry in active.view_of() {
+        let seen = false
+        for (session, id) in emitted.view_of() {
+            if session == entry.session && id == entry.id { seen = true }
+        }
+        if !seen {
+            emitted.push((entry.session.clone(), entry.id.clone()))
+            portal_backend_emit_activation(
+                b.conn, entry.session.clone(), entry.id.clone(), timestamp, false,
+            )
+        }
+    }
+}

@@ -23,9 +23,12 @@ instantwm/                 Blood WM package (entry: instantwm.main)
   ipc/                     JSON IPC types + query handler, Unix-socket server, instantwmctl client
   systray/                 freedesktop icon theme lookup
   dbus.blood               D-Bus host wrapper (flat declarations over dbus_host.c)
-  dbus_runtime.blood       tray/portal connections and per-tick pumping
+  dbus_runtime.blood       tray/portal/backend connections and per-tick pumping
   sni.blood                StatusNotifierItem model + DBusMenu parsing
-  portal.blood             GlobalShortcuts portal policy/client
+  portal.blood             GlobalShortcuts portal policy/client + trigger parsing
+  portal_backend.blood     impl.portal.desktop.instantwm backend service, sessions/requests/signals
+  portal_store.blood       global-shortcuts.toml persistence (Rust-compatible TOML, atomic)
+  portal_prompt.blood      pure shortcut approval prompt state machine
   wayland_drm.blood        DRM/KMS backend + pure DRM policy
   x11_*.c, wayland_*.c     C host shims (split from x11_host.c / wayland_host.c)
   x11_host.h, wayland_host.h  shared private C interfaces + @repr(C) wire structs
@@ -120,9 +123,12 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/systray.blood` | XEmbed tray model/layout, atoms, C bridge (`@c_fn` callbacks + `XEmbedTrayCState`) | C peer: `x11_tray.c` |
 | `wayland_drm.blood` | pure DRM policy + `DrmHost`/`WaylandDrmBackend` | C peer: `wayland_drm.c` |
 | `dbus.blood` | flat Blood wrapper over `dbus_host.c` (`DbusHost` extern service, message/iterator helpers) | handles are opaque u64 |
-| `dbus_runtime.blood` | tray/portal connections, polling, SNI fetch/discovery, portal apply/rebind | bounded per tick |
+| `dbus_runtime.blood` | tray/portal/backend connections, polling, SNI fetch/discovery, portal apply/rebind, pending action queue | bounded per tick |
 | `sni.blood` | `StatusNotifierItem` model, icon resolution, layout cells, DBusMenu decode, item calls | C peer via `DbusHost` |
-| `portal.blood` | GlobalShortcuts portal state machine, shortcut ids/chords/actions, session calls | |
+| `portal.blood` | GlobalShortcuts client state machine, shortcut ids/chords/actions, trigger parse/text/validation, reserved-chord config | |
+| `portal_backend.blood` | `org.freedesktop.impl.portal.desktop.instantwm` service: CreateSession/BindShortcuts/ListShortcuts/ConfigureShortcuts, Session/Request objects, ShortcutsChanged/Activated/Deactivated, key press/release matching, config reserved sync | needs `DbusHost`; startup via `DbusRuntime.connect`/`portal_backend_start` |
+| `portal_store.blood` | Rust-compatible `global-shortcuts.toml` store (XDG state path, 0600 atomic durable write, generation ordering) | pure encode/decode + `std.sys.Fs` save |
+| `portal_prompt.blood` | Pure shortcut approval prompt state machine (edit/allow/cancel/conflicts, headless auto-allow policy) | no host effects |
 | `systray/icon_theme.blood` | freedesktop icon theme index/search/cache/decode | pure helpers + Fs |
 | `ui/menu_ui.blood` | native tray menu model/key handling | |
 
@@ -197,6 +203,14 @@ Secondary paths:
 - **Tray:** D-Bus watcher/item discovery (`dbus_runtime.blood`, `sni.blood`) ->
   `Runtime.tray_items` -> bar slots; clicks -> SNI calls / DBusMenu menu
   (`ui/menu_ui.blood` or external instantmenu via `wm/menus.blood`).
+- **Portal shortcuts:** client session (`portal.blood`/`dbus_runtime.blood`) offers
+  WM keybinds to xdg-desktop-portal; decoded activations queue in
+  `DbusRuntime.pending_shortcut_actions` and `runtime/loop.blood` runs them via
+  `apply_effects_rt` (launch metadata). The embedded backend
+  (`portal_backend.blood`) serves `org.freedesktop.impl.portal.desktop.instantwm`
+  on its own connection, persists approvals in `portal_store.blood`, and emits
+  Activated/Deactivated when `portal_backend_press`/`release` match a granted
+  trigger (`portal_backend_triggers` feeds native grabs/key hooks).
 - **Config reload:** IPC/runtime -> `reload_config` (`wm/desktop.blood`) ->
   `apply_config_to_state` -> `apply_reload_side_effects` (runtime) re-grabs
   bindings, repaints bars, reloads theme/layout/status.
@@ -240,10 +254,10 @@ Secondary paths:
   tests batch only; production builds skip it). It has no `test` blocks itself.
 - **Engines:**
   - `--engine vm`: pure tests + `pkg/verify` model/property tests. Host-effect
-    tests are refused (expected). Current full run: picked=1066, executed=750,
-    refused=316, 0 failures.
+    tests are refused (expected). Current full run: picked=1329, executed=901,
+    refused=428, 0 failures.
   - `--release --engine native` under Xvfb: real X11/Wayland/D-Bus/process
-    tests; current full run: picked=1066, executed=1054, refused=12, 0 failures
+    tests; current full run: picked=1329, executed=1317, refused=12, 0 failures
     (exit status 2 is normal due to refusals).
 - **Verify models:** `wm/mode_model_tests.blood` (ClientMode),
   `wm/verify_model_tests.blood` (tags), `runtime/hover_model_tests.blood`,
@@ -255,7 +269,7 @@ Secondary paths:
 - **Native host tests:** `backend/x11_backend_tests.blood`,
   `backend/wayland_tests.blood`, `backend/xwayland_tests.blood`,
   `backend/protocol_tests.blood`, `wayland_drm_tests.blood`, `sni_tests.blood`,
-  `dbus_runtime_tests.blood`, `runtime/menu_process_tests.blood`,
+  `dbus_runtime_tests.blood`, `portal_backend_tests.blood`, `runtime/menu_process_tests.blood`,
   `bench/*_roundtrip_tests.blood`, etc. They create real X/headless Wayland
   clients or compare C host snapshots with the pure Blood models.
 - **Fuzz/stress:** `fuzz/*_tests.blood` (VM tape/search based).

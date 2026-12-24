@@ -201,3 +201,97 @@ test "portal begin returns the create intent without owning the state" {
     let intents2 = portal_begin(PortalState.Bound("/session/a", []), "token")
     assert intents2.is_empty()
 }
+
+// ---------------------------------------------------------------------------
+// Backend trigger parsing / shortcut validation (Xdg trigger grammar)
+// ---------------------------------------------------------------------------
+
+test "portal trigger parser accepts xdg spellings and rejects unsafe chords" {
+    for text in [
+        "CTRL+ALT+space",
+        "LOGO+SHIFT+F12",
+        "XF86AudioMute",
+        "CTRL+plus",
+        "ALT+Return",
+    ] {
+        match portal_parse_trigger(text) {
+            .Some((mods, key)) => {
+                let round = portal_trigger_text(mods, key)
+                assert portal_parse_trigger(round) == Option<(u16, u32)>.Some((mods, key))
+            }
+            .None => assert_unexpected("valid trigger rejected"),
+        }
+    }
+    // Keysym names are case-insensitive and ASCII letters fold.
+    assert portal_parse_trigger("CTRL+A") == portal_parse_trigger("CTRL+a")
+    for text in [
+        "",
+        "CTRL+",
+        "CTRL+CTRL+a",
+        "META+a",
+        "CTRL+ALT+F1",
+        "LOGO+SHIFT+Escape",
+        "Control_L",
+        "Shift_L",
+        "caps_lock",
+        "XF86Switch_VT_1",
+        "CTRL+not_a_keysym",
+        "CTRL+a;echo",
+    ] {
+        assert portal_parse_trigger(text) == Option<(u16, u32)>.None
+    }
+    assert portal_trigger_text(MOD_SUPER | MOD_SHIFT, keysym_from_name("t") ?? 0u32) == "LOGO+SHIFT+t"
+    assert portal_trigger_text(MOD_CONTROL | MOD_ALT, 32u32) == "CTRL+ALT+space"
+}
+
+test "portal shortcut validation enforces Rust parse_shortcuts bounds" {
+    let ok = portal_validate_shortcuts([
+        portal_request("talk", "CTRL+ALT+space"),
+        portal_request("disabled", "not a trigger"),
+    ])
+    match ok {
+        .Ok(list) => {
+            assert list.len() == 2u64
+            assert list[0].trigger == "CTRL+ALT+space"
+            assert list[1].trigger == ""
+        }
+        .Err(_) => assert_unexpected("valid list rejected"),
+    }
+    let duplicate = portal_validate_shortcuts([
+        portal_request("same", "CTRL+ALT+space"),
+        portal_request("same", "CTRL+ALT+x"),
+    ])
+    assert duplicate.is_err()
+    let empty_id = portal_validate_shortcuts([PortalShortcut.new("", "desc", "")])
+    assert empty_id.is_err()
+    let empty_desc = portal_validate_shortcuts([PortalShortcut.new("id", "", "")])
+    assert empty_desc.is_err()
+    let long_id = portal_validate_shortcuts([PortalShortcut.new("x".repeat(257u64), "desc", "")])
+    assert long_id.is_err()
+    let long_trigger = portal_validate_shortcuts([PortalShortcut.new("id", "desc", "x".repeat(257u64))])
+    assert long_trigger.is_err()
+    let too_many: Vec<PortalShortcut> = []
+    loop (i: u64 = 0u64) {
+        if i >= 65u64 { break }
+        too_many.push(PortalShortcut.new("id${i}", "desc", ""))
+        continue(i + 1u64)
+    }
+    assert portal_validate_shortcuts(too_many).is_err()
+    let exactly_64: Vec<PortalShortcut> = []
+    loop (i: u64 = 0u64) {
+        if i >= 64u64 { break }
+        exactly_64.push(PortalShortcut.new("id${i}", "desc", ""))
+        continue(i + 1u64)
+    }
+    assert portal_validate_shortcuts(exactly_64).is_ok()
+}
+
+test "portal reserved config covers global and desktop tables" {
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    let reserved = portal_reserved_config(cfg)
+    // Super+t (global) and bare Return (desktop) are both reserved.
+    assert reserved.contains((MOD_SUPER, keysym_from_name("t") ?? 0u32))
+    assert reserved.contains((0u16, XK_RETURN))
+    // An unbound free chord is not reserved.
+    assert !reserved.contains((MOD_CONTROL | MOD_ALT, 32u32))
+}

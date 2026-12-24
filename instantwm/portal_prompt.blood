@@ -1,0 +1,255 @@
+namespace instantwm
+
+// GlobalShortcuts approval prompt model (Rust src/shortcuts/ui.rs).
+//
+// Pure state machine: a prompt owns the app label and proposed bindings,
+// tracks per-entry reserved/cross-session/duplicate conflicts, lets the user
+// edit one binding at a time, and only Allow with zero conflicts completes.
+// The D-Bus backend drives this model; the visual instantMENU overlay is not
+// wired here yet (the backend's headless policy auto-allows available
+// triggers so requests never hang).
+
+@derive(std.Eq, std.Show)
+pub enum PortalPromptPhase {
+    Open,
+    Allowed,
+    Cancelled,
+    Failed,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PortalPromptEntry {
+    pub id: str,
+    pub description: str,
+    pub preferred: str,
+    pub trigger: str,
+    pub conflict: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PortalPrompt {
+    pub app: str,
+    pub entries: Vec<PortalPromptEntry>,
+    /// WM-reserved chords (configured global + desktop bindings).
+    pub reserved: Vec<(u16, u32)>,
+    /// Chords already granted to other portal sessions.
+    pub used: Vec<(u16, u32)>,
+    pub phase: PortalPromptPhase,
+    pub error: str,
+    /// Entry currently edited by the input prompt (-1 = none).
+    pub editing: i64,
+}
+
+@derive(std.Eq, std.Show)
+pub enum PortalPromptAction {
+    Allow,
+    Cancel,
+    BeginEdit(u64),
+    SetInput(str),
+    Back,
+}
+
+fn portal_prompt_conflict_at(
+    entries: Vec<PortalPromptEntry>, reserved: Vec<(u16, u32)>, used: Vec<(u16, u32)>,
+    index: u64,
+) -> bool {
+    let trigger = entries[index].trigger.clone()
+    if trigger.is_empty() { return false }
+    let chord = match portal_parse_trigger(trigger) {
+        .Some(pair) => pair,
+        .None => return true,
+    }
+    if reserved.contains(chord) || used.contains(chord) { return true }
+    let i: u64 = 0
+    while i < entries.len() {
+        if i != index {
+            let other = entries[i].trigger.clone()
+            if !other.is_empty() {
+                match portal_parse_trigger(other) {
+                    .Some(other_chord) => if other_chord == chord { return true },
+                    .None => {}
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Recompute every entry's conflict flag in place.
+pub fn portal_prompt_refresh(mut p: PortalPrompt) {
+    let i: u64 = 0
+    while i < p.entries.len() {
+        let conflict = portal_prompt_conflict_at(
+            p.entries.clone(), p.reserved.clone(), p.used.clone(), i,
+        )
+        p.entries[i].conflict = conflict
+        i += 1u64
+    }
+}
+
+pub fn portal_prompt_new(
+    app: str, shortcuts: Vec<PortalShortcut>, reserved: Vec<(u16, u32)>, used: Vec<(u16, u32)>,
+) -> PortalPrompt {
+    let entries: Vec<PortalPromptEntry> = []
+    for sc in shortcuts.view_of() {
+        entries.push(PortalPromptEntry {
+            id: sc.id.clone(),
+            description: sc.description.clone(),
+            preferred: sc.preferred.clone(),
+            trigger: sc.trigger.clone(),
+            conflict: false,
+        })
+    }
+    let prompt = PortalPrompt {
+        app: app.clone(),
+        entries: entries,
+        reserved: reserved.clone(),
+        used: used.clone(),
+        phase: PortalPromptPhase.Open,
+        error: "",
+        editing: -1i64,
+    }
+    portal_prompt_refresh(mut prompt)
+    prompt
+}
+
+pub fn portal_prompt_has_conflict(p: PortalPrompt) -> bool {
+    let q = p.clone()
+    portal_prompt_refresh(mut q)
+    for entry in q.entries.view_of() {
+        if entry.conflict { return true }
+    }
+    false
+}
+
+/// Update the reserved chord set after a config reload.
+pub fn portal_prompt_update_reserved(mut p: PortalPrompt, reserved: Vec<(u16, u32)>) {
+    p.reserved = reserved.clone()
+    portal_prompt_refresh(mut p)
+}
+
+/// One pure prompt transition. Returns true when the action was accepted
+/// (the caller inspects `phase`/`error` for the outcome).
+pub fn portal_prompt_step(mut p: PortalPrompt, action: PortalPromptAction) -> bool {
+    match action {
+        .Cancel => {
+            if p.phase != PortalPromptPhase.Open { return false }
+            p.phase = PortalPromptPhase.Cancelled
+            p.editing = -1i64
+            p.error = ""
+            true
+        }
+        .Allow => {
+            if p.phase != PortalPromptPhase.Open { return false }
+            portal_prompt_refresh(mut p)
+            let conflict = false
+            for entry in p.entries.view_of() {
+                if entry.conflict { conflict = true }
+            }
+            if conflict {
+                p.error = "A shortcut is already in use. Edit it before allowing."
+                return false
+            }
+            p.phase = PortalPromptPhase.Allowed
+            p.editing = -1i64
+            p.error = ""
+            true
+        }
+        .BeginEdit(index) => {
+            if p.phase != PortalPromptPhase.Open || index >= p.entries.len() { return false }
+            p.editing = index.to_i64()
+            p.error = ""
+            true
+        }
+        .Back => {
+            if p.phase != PortalPromptPhase.Open { return false }
+            p.editing = -1i64
+            p.error = ""
+            true
+        }
+        .SetInput(text) => {
+            if p.phase != PortalPromptPhase.Open || p.editing < 0i64
+                || p.editing.to_u64() >= p.entries.len() {
+                return false
+            }
+            let index = p.editing.to_u64()
+            let trimmed = text.trim()
+            if trimmed.is_empty() {
+                p.entries[index].trigger = ""
+                p.editing = -1i64
+                p.error = ""
+                portal_prompt_refresh(mut p)
+                return true
+            }
+            let parsed = match portal_parse_trigger(trimmed) {
+                .Some(pair) => pair,
+                .None => {
+                    p.error = "Use an XKB key name, e.g. CTRL+ALT+space"
+                    return false
+                }
+            }
+            let candidate = portal_trigger_text(parsed.0, parsed.1)
+            let entries = p.entries.clone()
+            entries[index].trigger = candidate.clone()
+            if portal_prompt_conflict_at(
+                entries, p.reserved.clone(), p.used.clone(), index,
+            ) {
+                p.error = "Shortcut already in use"
+                return false
+            }
+            p.entries[index].trigger = candidate
+            p.editing = -1i64
+            p.error = ""
+            portal_prompt_refresh(mut p)
+            true
+        }
+    }
+}
+
+/// Headless approval policy: withdraw any trigger that conflicts with a WM
+/// binding, another session, or an earlier entry in this request, then
+/// allow. This keeps the D-Bus backend non-blocking until the visual prompt
+/// overlay is wired.
+pub fn portal_prompt_auto_allow(mut p: PortalPrompt) -> bool {
+    if p.phase != PortalPromptPhase.Open { return false }
+    let seen: Vec<(u16, u32)> = []
+    let i: u64 = 0
+    while i < p.entries.len() {
+        let trigger = p.entries[i].trigger.clone()
+        if !trigger.is_empty() {
+            match portal_parse_trigger(trigger) {
+                .Some(chord) => {
+                    if p.reserved.contains(chord) || p.used.contains(chord)
+                        || seen.contains(chord) {
+                        p.entries[i].trigger = ""
+                    } else {
+                        seen.push(chord)
+                    }
+                }
+                .None => p.entries[i].trigger = "",
+            }
+        }
+        i += 1u64
+    }
+    p.editing = -1i64
+    p.error = ""
+    portal_prompt_refresh(mut p)
+    p.phase = PortalPromptPhase.Allowed
+    true
+}
+
+/// Complete proposed shortcut list (including unbound entries, which the
+/// store remembers as disabled).
+pub fn portal_prompt_shortcuts(p: PortalPrompt) -> Vec<PortalShortcut> {
+    let out: Vec<PortalShortcut> = []
+    for entry in p.entries.view_of() {
+        out.push(PortalShortcut {
+            id: entry.id.clone(),
+            description: entry.description.clone(),
+            preferred: entry.preferred.clone(),
+            trigger: entry.trigger.clone(),
+        })
+    }
+    out
+}

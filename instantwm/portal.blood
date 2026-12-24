@@ -27,6 +27,25 @@ pub const PORTAL_IFACE: str = "org.freedesktop.portal.GlobalShortcuts"
 pub const PORTAL_REQUEST_IFACE: str = "org.freedesktop.portal.Request"
 pub const PORTAL_SESSION_IFACE: str = "org.freedesktop.portal.Session"
 
+// Backend service (Rust src/shortcuts/portal.rs): xdg-desktop-portal calls
+// these methods and listens for the signals on this connection.
+pub const PORTAL_BACKEND_SERVICE: str = "org.freedesktop.impl.portal.desktop.instantwm"
+pub const PORTAL_BACKEND_PATH: str = "/org/freedesktop/portal/desktop"
+pub const PORTAL_BACKEND_IFACE: str = "org.freedesktop.impl.portal.GlobalShortcuts"
+pub const PORTAL_BACKEND_REQUEST_IFACE: str = "org.freedesktop.impl.portal.Request"
+pub const PORTAL_BACKEND_SESSION_IFACE: str = "org.freedesktop.impl.portal.Session"
+pub const PORTAL_BACKEND_VERSION: u32 = 2u32
+pub const PORTAL_BACKEND_SESSION_VERSION: u32 = 1u32
+pub const PORTAL_SESSION_PREFIX: str = "/org/freedesktop/portal/desktop/session/"
+pub const PORTAL_REQUEST_PREFIX: str = "/org/freedesktop/portal/desktop/request/"
+
+/// Backend limits mirror src/shortcuts/portal.rs.
+pub const PORTAL_MAX_SESSIONS: u64 = 128u64
+pub const PORTAL_MAX_APP_ID: u64 = 256u64
+pub const PORTAL_MAX_SHORTCUT_ID: u64 = 256u64
+pub const PORTAL_MAX_DESCRIPTION: u64 = 1024u64
+pub const PORTAL_MAX_TRIGGER_LEN: u64 = 256u64
+
 /// At most 64 shortcuts per BindShortcuts call (portal.rs parse_shortcuts).
 pub const PORTAL_MAX_SHORTCUTS: u64 = 64u64
 
@@ -186,6 +205,179 @@ pub fn chord_text(mods: u16, keysym: u32) -> str {
     let parts = mod_display_names(mods)
     let base = std.text.join(parts, "+")
     if base.is_empty() { portal_key_label(keysym) } else { "${base}+${portal_key_label(keysym)}" }
+}
+
+/// Canonical XKB keysym name for portal trigger text (Rust `Trigger::text`
+/// uses `xkb_keysym_get_name`). The Blood keysym table stores lowercase
+/// names; restore the xkbcommon spelling for the common named keys.
+fn portal_canonical_key_name(name: str) -> str {
+    match name.clone() {
+        "return" => "Return".clone(),
+        "escape" => "Escape".clone(),
+        "tab" => "Tab".clone(),
+        "backspace" => "BackSpace".clone(),
+        "delete" => "Delete".clone(),
+        "insert" => "Insert".clone(),
+        "home" => "Home".clone(),
+        "end" => "End".clone(),
+        "prior" => "Prior".clone(),
+        "next" => "Next".clone(),
+        "left" => "Left".clone(),
+        "up" => "Up".clone(),
+        "right" => "Right".clone(),
+        "down" => "Down".clone(),
+        _ => {
+            if name.starts_with("f") && name.len() >= 2u64 && name.len() <= 3u64 {
+                let digits = name[1..].clone()
+                let number = try { std.num.parse_u64(digits)? } catch { _ => 0u64 }
+                if number >= 1u64 && number <= 35u64 { return "F${number}" }
+            }
+            name.clone()
+        }
+    }
+}
+
+/// XKB/keysym name for a portal trigger key. Scans the full keysym table so
+/// punctuation and function/media keys round-trip (keysym_label only knows a
+/// small named set and falls back to decimal).
+pub fn portal_trigger_key_name(keysym: u32) -> str {
+    if keysym == XK_SPACE { return "space".clone() }
+    for (name, value) in keysym_table().view_of() {
+        if value.clone() == keysym {
+            return portal_canonical_key_name(name.clone())
+        }
+    }
+    portal_key_label(keysym)
+}
+
+/// Portal trigger text in XDG/Rust `Trigger::text` spelling:
+/// LOGO/CTRL/SHIFT/ALT in that order plus the XKB keysym name.
+pub fn portal_trigger_text(mods: u16, keysym: u32) -> str {
+    let parts: Vec<str> = []
+    if (mods & MOD_SUPER) != 0 { parts.push("LOGO".clone()) }
+    if (mods & MOD_CONTROL) != 0 { parts.push("CTRL".clone()) }
+    if (mods & MOD_SHIFT) != 0 { parts.push("SHIFT".clone()) }
+    if (mods & MOD_ALT) != 0 { parts.push("ALT".clone()) }
+    parts.push(portal_trigger_key_name(keysym))
+    std.text.join(parts, "+")
+}
+
+/// Parse an XDG/Rust `Trigger::parse` text into `(mods, keysym)`:
+/// - modifiers are the exact uppercase tokens CTRL/ALT/SHIFT/LOGO (no repeats),
+/// - the key is a non-empty ASCII alphanumeric/underscore XKB keysym name,
+/// - modifier keys and reserved recovery/VT chords are rejected.
+pub fn portal_parse_trigger(text: str) -> Option<(u16, u32)> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return Option<(u16, u32)>.None }
+    let parts = trimmed.split("+")
+    if parts.is_empty() { return Option<(u16, u32)>.None }
+    let name = parts[parts.len() - 1u64].clone()
+    if name.is_empty() { return Option<(u16, u32)>.None }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8) || b == 95u8
+        if !ok { return Option<(u16, u32)>.None }
+        i += 1u64
+    }
+    let mods = 0u16
+    let idx: u64 = 0
+    while idx + 1u64 < parts.len() {
+        let part = parts[idx].clone()
+        match part.clone() {
+            "CTRL" => {
+                if (mods & MOD_CONTROL) != 0 { return Option<(u16, u32)>.None }
+                mods |= MOD_CONTROL
+            }
+            "ALT" => {
+                if (mods & MOD_ALT) != 0 { return Option<(u16, u32)>.None }
+                mods |= MOD_ALT
+            }
+            "SHIFT" => {
+                if (mods & MOD_SHIFT) != 0 { return Option<(u16, u32)>.None }
+                mods |= MOD_SHIFT
+            }
+            "LOGO" => {
+                if (mods & MOD_SUPER) != 0 { return Option<(u16, u32)>.None }
+                mods |= MOD_SUPER
+            }
+            _ => return Option<(u16, u32)>.None,
+        }
+        idx += 1u64
+    }
+    let raw = match keysym_from_name(name.clone()) {
+        .Some(k) => k,
+        .None => return Option<(u16, u32)>.None,
+    }
+    let key = portal_keysym_raw(keysym_for_binding(raw))
+    if is_modifier_keysym(key)
+        || key == 0xffe5u32 || key == 0xff7fu32 || key == 0xff14u32
+        || key == 0xffe7u32 || key == 0xffe8u32 || key == 0xffedu32 || key == 0xffeeu32 {
+        return Option<(u16, u32)>.None
+    }
+    // Keep emergency recovery and VT switching outside application control.
+    let super_shift_escape = key == XK_ESCAPE && mods == (MOD_SUPER | MOD_SHIFT)
+    let ctrl_alt_fkeys = (mods & (MOD_CONTROL | MOD_ALT)) == (MOD_CONTROL | MOD_ALT)
+        && key >= 0xffbeu32 && key <= 0xffc9u32
+    let vt_switch = key >= 0x1008fe01u32 && key <= 0x1008fe0cu32
+    if super_shift_escape || ctrl_alt_fkeys || vt_switch {
+        return Option<(u16, u32)>.None
+    }
+    Option<(u16, u32)>.Some((mods, key))
+}
+
+/// Refinement-erased keysym value for tuple/chord storage.
+pub fn portal_keysym_raw(k: Keysym) -> u32 { k }
+
+/// Reserved chords from the configured global + desktop binding tables,
+/// normalized the way portal trigger matching compares them.
+pub fn portal_reserved_config(cfg: EffectiveConfig) -> Vec<(u16, u32)> {
+    let out: Vec<(u16, u32)> = []
+    for bind in cfg.global_keybinds.view_of() {
+        let chord = (bind.mods, portal_keysym_raw(keysym_for_binding(bind.keysym)))
+        if !out.contains(chord) { out.push(chord) }
+    }
+    for bind in cfg.desktop_keybinds.view_of() {
+        let chord = (bind.mods, portal_keysym_raw(keysym_for_binding(bind.keysym)))
+        if !out.contains(chord) { out.push(chord) }
+    }
+    out
+}
+
+/// Validate and normalize one BindShortcuts request list (Rust
+/// `parse_shortcuts`): at most 64 entries, non-empty bounded id/description,
+/// unique ids, and each preferred trigger parsed into its canonical trigger
+/// text (invalid or reserved-system preferred triggers simply stay unbound).
+pub fn portal_validate_shortcuts(requested: Vec<PortalShortcut>) -> Result<Vec<PortalShortcut>, str> {
+    if requested.len() > PORTAL_MAX_SHORTCUTS {
+        return Result.Err("At most 64 shortcuts per session")
+    }
+    let ids: Vec<str> = []
+    let out: Vec<PortalShortcut> = []
+    for sc in requested.view_of() {
+        let id = sc.id.clone()
+        let description = sc.description.clone()
+        let preferred = sc.preferred.clone()
+        if id.is_empty() || id.len() > PORTAL_MAX_SHORTCUT_ID
+            || description.is_empty() || description.len() > PORTAL_MAX_DESCRIPTION
+            || preferred.len() > PORTAL_MAX_TRIGGER_LEN
+            || ids.contains(id.clone()) {
+            return Result.Err("Invalid or duplicate shortcut")
+        }
+        ids.push(id.clone())
+        let trigger = match portal_parse_trigger(preferred.clone()) {
+            .Some((mods, key)) => portal_trigger_text(mods, key),
+            .None => "",
+        }
+        out.push(PortalShortcut {
+            id: id,
+            description: description,
+            preferred: preferred,
+            trigger: trigger,
+        })
+    }
+    Result.Ok(move out)
 }
 
 /// Stable, portal-safe shortcut id derived from the action's describe string
