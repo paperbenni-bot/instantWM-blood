@@ -227,18 +227,21 @@ or parity question).
    advertising clients` (advertising client receives the message; removing the
    protocol stops delivery).
 
-9. **OPEN (low, perf — reserved runtime/runtime.blood) — `layout_all` now
-   raises every visible client on each dirty-layout pass.**
-   Correct projection, but `handle_event` sets `dirty_layout` on every key and
-   button press (`runtime.blood`), so each keystroke emits N `RaiseWin`
-   backend calls (X11 configure_window, Wayland stack move/repaint). Suggest
-   caching the last applied z-order in the runtime (Rust `apply_z_order`
-   dedupes in the X11 backend) or only raising on order/focus/layout changes.
-   Functionally verified no key leak: Super+B toggled the bar while wterm's
-   `wl_keyboard.key` log only saw the Super modifier (125), not 'b' (48);
-   Super+Shift+2 moved the window without delivering '2' or '@'. Observed
-   modifier presses are forwarded before a chord is consumed (client saw
-   Super/Shift press; their releases can be dropped when focus moves to
+9. **FIXED (perf) — `layout_all` no longer runs on every unbound key/button.**
+   `event_key_press` now sets `dirty_layout`/`dirty_bar` only when a WM key
+   binding matched (or portal shortcut handled), so typing in a terminal does
+   not emit N `RaiseWin` calls per keystroke; `event_button_press` only dirties
+   layout when the press produced effects (bar repaint stays dirty for tray
+   hover/menu state). Test: `an unbound key press does not dirty layout or
+   bar` (`runtime/runtime_tests.blood`). Also in this wave: `event_key_press`
+   routes granted GlobalShortcuts portal triggers through `portal_backend_press`
+   (key policy consumes the key, WM binding table stays quiet) and
+   `event_key_release` forwards to `portal_backend_release`.
+   Functionally verified no key leak earlier: Super+B toggled the bar while
+   wterm's `wl_keyboard.key` log only saw the Super modifier (125), not 'b'
+   (48); Super+Shift+2 moved the window without delivering '2' or '@'.
+   Observed modifier presses are forwarded before a chord is consumed (client
+   saw Super/Shift press; their releases can be dropped when focus moves to
    another tag), harmless in terminals but a possible stuck-modifier source.
 
 10. **FIXED — Invalid TOML values were silently ignored and

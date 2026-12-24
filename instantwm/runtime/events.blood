@@ -8,15 +8,15 @@ namespace instantwm
 /// Handle one backend event. Returns the effects produced by its handler.
 /// Post-event layout/overview/EWMH reconciliation lives in finish_event.
 pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
-    needs { Backend, std.sys.Process, std.sys.Stdio } {
+    needs { Backend, DbusHost, std.sys.Process, std.sys.Stdio } {
     let overview_drag_before = rt.state.overview_drag.is_some()
     let pointer_noise = match ev {
         .Motion { .. } | .RawMotion | .Enter { .. } | .Leave { .. } => true,
         _ => false,
     }
     let fx = match ev {
-        .KeyPress { keysym, mods, code } => event_key_press(mut rt, keysym, mods),
-        .KeyRelease { code } => event_key_release(code),
+        .KeyPress { keysym, mods, code } => event_key_press(mut rt, keysym, mods, code),
+        .KeyRelease { code } => event_key_release(mut rt, code),
         .ButtonPress { target, button, x, y, mods } => {
             event_button_press(mut rt, target, button, x, y, mods)
         }
@@ -90,8 +90,8 @@ fn finish_event(
 }
 
 fn event_key_press(
-    mut rt: Runtime, keysym: u32, mods: u16,
-) -> Vec<Effect> needs { Backend, std.sys.Process, std.sys.Stdio } {
+    mut rt: Runtime, keysym: u32, mods: u16, code: u8,
+) -> Vec<Effect> needs { Backend, DbusHost, std.sys.Process, std.sys.Stdio } {
     let fx: Vec<Effect> = []
     let cleaned = mod_clean(mods, rt.numlock)
     let slide_monitor = rt.state.model.selected_mon
@@ -162,6 +162,14 @@ fn event_key_press(
             tray_menu_key(mut rt, keysym)
         } else if !gesture_active && try_start_draw(mut rt, keysym, mods) {
             // draw_window took the pointer; the action itself is a no-op.
+        } else if rt.state.mode == .Default
+            && portal_backend_press(
+                mut rt.dbus.backend, cleaned, keysym, code, rt.now_ms,
+            ) {
+            // A granted GlobalShortcuts portal trigger owns this physical key
+            // press (the backend emits Activated/Deactivated over D-Bus); the
+            // WM keybinding table stays quiet because portal chords exclude
+            // reserved WM bindings.
         } else {
             let (matched, out) = handle_keysym(mut rt.state, keysym, mods, rt.numlock)
             consumed = matched
@@ -179,17 +187,22 @@ fn event_key_press(
             // `window_menu` & co. spawn helper binaries that do not exist:
             // open the external instantMENU chooser instead.
             for e in intercept_menu_spawns(mut rt, out).view_of() { fx.push(e.clone()) }
-            rt.dirty_layout = true
-            rt.dirty_bar = true
+            // Unbound keys (typing in a terminal) must not trigger a full
+            // layout pass / z-order raise per keystroke.
+            if matched {
+                rt.dirty_layout = true
+                rt.dirty_bar = true
+            }
         }
     }
     Backend.key_policy(consumed)
     fx
 }
 
-fn event_key_release(_code: u8) -> Vec<Effect> needs { Backend } {
-    // portal shortcut release tracking lives in the shortcut store;
-    // release delivery mirrors the matching press's policy outcome.
+fn event_key_release(mut rt: Runtime, code: u8) -> Vec<Effect>
+    needs { Backend, DbusHost } {
+    let _ = portal_backend_release(mut rt.dbus.backend, code, rt.now_ms)
+    // Release delivery mirrors the matching press's policy outcome.
     Backend.key_policy(false)
     []
 }
@@ -210,7 +223,7 @@ fn event_button_press(
     // The bar's layout symbol opens `layout_menu` through the same action
     // table; intercept its helper spawn like the key path.
     for e in intercept_menu_spawns(mut rt, out).view_of() { fx.push(e.clone()) }
-    rt.dirty_layout = true
+    if !fx.is_empty() { rt.dirty_layout = true }
     rt.dirty_bar = true
     fx
 }
