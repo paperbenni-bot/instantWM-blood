@@ -150,6 +150,45 @@ test "xwayland net wm state actions" {
     assert xwl_net_wm_state_apply(true, 9u32)
 }
 
+test "xwayland net wm moveresize message translates to runtime drag request" {
+    let ev = WmwlEvent.zero()
+    ev.kind = WLEV_CLIENT_MESSAGE
+    ev.win = 42u32
+    ev.data[0] = WM_CLIENT_MSG_NET_WM_MOVERESIZE.to_i64()
+    ev.x = 320i32
+    ev.y = 200i32
+    ev.data[1] = 5i64
+    ev.data[2] = 3i64
+    match wmwl_event_to_backend(ev, WlBarList.empty()) {
+        .Some(.ClientMessage { win, kind }) => {
+            assert win == 42u32
+            assert kind == ClientMsgKind.NetWmMoveresize {
+                win: 42u32, x_root: 320i32, y_root: 200i32,
+                direction: 5u32, button: 3u32,
+            }
+        },
+        _ => assert false,
+    }
+    // Root coordinates are signed and survive the translation.
+    let neg = WmwlEvent.zero()
+    neg.kind = WLEV_CLIENT_MESSAGE
+    neg.win = 7u32
+    neg.data[0] = WM_CLIENT_MSG_NET_WM_MOVERESIZE.to_i64()
+    neg.x = -12i32
+    neg.y = -34i32
+    neg.data[1] = 0i64
+    neg.data[2] = 0i64
+    match wmwl_event_to_backend(neg, WlBarList.empty()) {
+        .Some(.ClientMessage { kind, .. }) => {
+            assert kind == ClientMsgKind.NetWmMoveresize {
+                win: 7u32, x_root: -12i32, y_root: -34i32,
+                direction: 0u32, button: 0u32,
+            }
+        },
+        _ => assert false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Native cross-checks against the C host (wayland_xwayland.c)
 // ---------------------------------------------------------------------------
@@ -883,6 +922,7 @@ test "nested XWayland publishes root EWMH properties and syncs client state" {
             let client_info = XcbHost.intern_atom(xh, b"_NET_CLIENT_INFO")
             let wm_desktop = XcbHost.intern_atom(xh, b"_NET_WM_DESKTOP")
             let active = XcbHost.intern_atom(xh, b"_NET_ACTIVE_WINDOW")
+            let moveresize = XcbHost.intern_atom(xh, b"_NET_WM_MOVERESIZE")
             let wm_state = XcbHost.intern_atom(xh, b"WM_STATE")
             let net_wm_state = XcbHost.intern_atom(xh, b"_NET_WM_STATE")
             let fs = XcbHost.intern_atom(xh, b"_NET_WM_STATE_FULLSCREEN")
@@ -910,6 +950,7 @@ test "nested XWayland publishes root EWMH properties and syncs client state" {
             assert xwt_prop_has(sm.root, supported, geometry)
             assert xwt_prop_has(sm.root, supported, workarea)
             assert xwt_prop_has(sm.root, supported, wm_desktop)
+            assert xwt_prop_has(sm.root, supported, moveresize)
             assert xwt_prop_has(sm.root, supported, net_wm_state)
             assert xwt_prop_has(sm.root, supported, fs)
             assert xwt_prop_has(sm.root, supported, modal)
@@ -1004,6 +1045,28 @@ test "nested XWayland publishes root EWMH properties and syncs client state" {
             assert ci_words[0] == tag_raw(tag_single(1)) && ci_words[1] == 0u32
             // The client owns its window and starts without fullscreen state.
             assert !xwt_prop_has(new_xid, net_wm_state, fs)
+
+            // _NET_WM_MOVERESIZE from the XWM starts the runtime drag path
+            // (CSD title bar / edge grip under nested XWayland).
+            let mg: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+            let _ = XcbHost.get_geometry(new_xid.to_u64(), mut mg)
+            let mx = mg.x + mg.w / 2i32
+            let my = mg.y + mg.h / 2i32
+            let sent_mr = XwlHost.test_send_root_message(
+                h, new_xid, b"_NET_WM_MOVERESIZE", mx.to_u32(), my.to_u32(), 0u32, 1u32)
+            assert sent_mr == 1i32
+            let move_drag = false
+            let wait_mr: u64 = 0u64
+            while wait_mr < 300u64 && !move_drag {
+                xwt_pump_events(mut rt, h, 1u64)
+                if rt.tiled_move.is_some() || rt.float_drag.is_some() { move_drag = true }
+                else { std.sys.Clock.sleep(std.time.millis(5i64)) }
+                wait_mr += 1u64
+            }
+            assert move_drag
+            cancel_pointer_drags(mut rt)
+            xwt_pump_events(mut rt, h, 2u64)
+            assert !pointer_gesture_active(rt)
 
             // Tag switch through the model updates _NET_CURRENT_DESKTOP.
             let vf = view_tags_state(mut rt.state, 1u64, tag_single(2), 3u32)

@@ -236,32 +236,48 @@ static int surface_visible_at(WmwlSurface *s, int32_t x, int32_t y) {
     return x >= s->sx && x < s->sx + w && y >= s->sy && y < s->sy + ht;
 }
 
+static int surface_hit_allowed(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y,
+                               int skip_drag_target) {
+    if (!surface_visible_at(s, x, y)) return 0;
+    if (skip_drag_target && toplevel_drag_surface_excluded(h, s)) return 0;
+    return 1;
+}
+
 /* Topmost client surface under the point, or NULL. Bars occlude clients. */
-WmwlSurface *surface_at(WmwlHost *h, int32_t x, int32_t y) {
+static WmwlSurface *surface_at_filtered(WmwlHost *h, int32_t x, int32_t y,
+                                        int skip_drag_target) {
     if (bar_at_point(h, x, y) != NULL) return NULL;
     WmwlSurface *s;
     /* overlay, top layers first. Within one layer render_scene paints the
      * list head to tail, so the tail is on top: hit test it first. */
     for (int l = 3; l >= 2; l--) {
         wl_list_for_each_reverse(s, &h->layers[l], link_layer) {
-            if (surface_visible_at(s, x, y)) return s;
+            if (surface_hit_allowed(h, s, x, y, skip_drag_target)) return s;
         }
     }
     /* toplevels, topmost first */
     for (s = wl_container_of(h->stack.next, s, link_stack); &s->link_stack != &h->stack; s = wl_container_of(s->link_stack.next, s, link_stack)) {
-        if (surface_visible_at(s, x, y)) return s;
+        if (surface_hit_allowed(h, s, x, y, skip_drag_target)) return s;
     }
     /* popups on top of toplevels, newest first */
     wl_list_for_each_reverse(s, &h->popups, link_popup) {
-        if (surface_visible_at(s, x, y)) return s;
+        if (surface_hit_allowed(h, s, x, y, skip_drag_target)) return s;
     }
     /* bottom, background layers (same head-to-tail paint order) */
     for (int l = 1; l >= 0; l--) {
         wl_list_for_each_reverse(s, &h->layers[l], link_layer) {
-            if (surface_visible_at(s, x, y)) return s;
+            if (surface_hit_allowed(h, s, x, y, skip_drag_target)) return s;
         }
     }
     return NULL;
+}
+
+WmwlSurface *surface_at(WmwlHost *h, int32_t x, int32_t y) {
+    return surface_at_filtered(h, x, y, 0);
+}
+
+WmwlSurface *drag_target_surface_at(WmwlHost *h, int32_t x, int32_t y) {
+    return surface_at_filtered(h, x, y, 1);
 }
 
 uint32_t window_at(WmwlHost *h, int32_t x, int32_t y) {
@@ -778,6 +794,7 @@ int32_t wmwl_flush(uint64_t handle) {
     /* Wake the frame for explicit-sync points the client's GPU has finished. */
     sync_pump(h);
     toplevel_icon_sync(h);
+    toplevel_drag_sync(h);
     if (h->dirty) render(h);
     wl_display_flush_clients(h->display);
     if (h->host_display != NULL) wl_display_flush(h->host_display);
@@ -811,6 +828,7 @@ static void host_pump_events(WmwlHost *h) {
         wmwl_rt_tick();
         wl_event_loop_dispatch(h->loop, 0);
         toplevel_icon_sync(h);
+        toplevel_drag_sync(h);
     }
     if (h->host_display != NULL) wl_display_flush(h->host_display);
     /* No rendering here: event fetching must never wait on a vsync swap.

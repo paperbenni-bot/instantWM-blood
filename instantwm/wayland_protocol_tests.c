@@ -427,6 +427,45 @@ out:
     return rc;
 }
 
+/* Query one adapter-visible workspace name (by 1-D coordinate index) through
+ * a fresh ext-workspace client: proves the WM runtime's synced name reached
+ * the protocol model and is sent to bound clients. */
+int32_t wmwl_test_workspace_name(uint64_t handle, uint32_t index,
+                                 uint8_t *out, size_t cap) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    PTClient *c = pt_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    Tws t;
+    memset(&t, 0, sizeof t);
+    t.c = c;
+    uint32_t mgr_name = pt_global_name(c, "ext_workspace_manager_v1");
+    if (mgr_name == 0) goto out;
+    t.manager = wl_registry_bind(c->registry, mgr_name, &ext_workspace_manager_v1_interface, 1);
+    if (t.manager == NULL) goto out;
+    ext_workspace_manager_v1_add_listener(t.manager, &tws_manager_listener, &t);
+    if (!pt_pump(c, 10)) goto out;
+    if (t.done < 1) goto out;
+    for (int i = 0; i < t.ws_count; i++) {
+        if (t.ws[i].removed || !t.ws[i].have_coord) continue;
+        if (t.ws[i].coord != index) continue;
+        if (out != NULL && cap > 0) {
+            size_t len = strlen(t.ws[i].name);
+            if (len >= cap) len = cap - 1u;
+            memcpy(out, t.ws[i].name, len);
+            out[len] = 0;
+        }
+        rc = 1;
+        break;
+    }
+    if (t.manager != NULL) ext_workspace_manager_v1_stop(t.manager);
+    pt_pump(c, 2);
+out:
+    pt_close(c);
+    return rc;
+}
+
 /* ------------------------------------------------------------------------- */
 /* xdg-toplevel-icon-v1                                                       */
 /* ------------------------------------------------------------------------- */

@@ -788,6 +788,7 @@ enum {
     XWL_A_NET_SYSTEM_TRAY_S0, XWL_A_NET_SYSTEM_TRAY_OPCODE,
     XWL_A_NET_SYSTEM_TRAY_ORIENTATION, XWL_A_NET_WM_WINDOW_TYPE_DIALOG,
     XWL_A_NET_STARTUP_ID,
+    XWL_A_NET_WM_MOVERESIZE,
     XWL_A_COUNT
 };
 
@@ -944,6 +945,8 @@ struct WmwlHost {
     struct wl_global *toplevel_icon_global;
     struct wl_global *dmabuf_global;
     struct wl_global *syncobj_global;
+    struct wl_global *wl_drm_global;
+    char wl_drm_device[128];
 
     /* linux-dmabuf: formats/modifiers the GL stack can import (probed once;
      * empty when EGL has no dma-buf import, then only shm is advertised). */
@@ -955,7 +958,11 @@ struct WmwlHost {
     int dmabuf_mod_counts[32];
     uint64_t dmabuf_mods[32][16];
     dev_t dmabuf_main_device;
+    /* Optional KMS scanout device for a scanout feedback tranche; stays 0 in
+     * nested/headless (no direct scanout), hardware DRM wiring TODO(hw). */
+    dev_t dmabuf_scanout_device;
     int drm_fd;               /* render node for syncobj waits, -1 when none */
+    char drm_node_path[128];  /* path backing drm_fd (empty when none) */
 
     /* xdg-activation tokens: committed tokens with their target surface.
      * activation_valid_mask mirrors valid bits as last seen by push_event so
@@ -1260,6 +1267,9 @@ struct WmwlDataSource {
     int primary;
     int kind;      /* WM_DATA_* */
     int alive;
+    /* Reserved by xdg_toplevel_drag_manager_v1.get_xdg_toplevel_drag: the
+     * source cannot be used for set_selection or a second toplevel drag. */
+    int drag_reserved;
 };
 
 /* ------------------------------------------------------------------------- */
@@ -1289,6 +1299,9 @@ WmwlSurface *surface_by_id(WmwlHost *h, uint32_t id);
 WmwlBar *bar_by_id(WmwlHost *h, uint32_t id);
 struct wl_client *surface_client(WmwlSurface *s);
 WmwlSurface *surface_at(WmwlHost *h, int32_t x, int32_t y);
+/* Drag-and-drop target hit test: skips the toplevel attached to the active
+ * xdg_toplevel_drag_v1 (it must not participate in drag target selection). */
+WmwlSurface *drag_target_surface_at(WmwlHost *h, int32_t x, int32_t y);
 uint32_t window_at(WmwlHost *h, int32_t x, int32_t y);
 uint32_t wmwl_scene_snapshot(uint64_t handle, WmwlSceneItem *out, size_t out_len);
 uint32_t wmwl_test_scene_window_at(uint64_t handle, int32_t x, int32_t y);
@@ -1591,6 +1604,8 @@ int32_t wmwl_test_tablet(uint64_t handle);
 int32_t wmwl_test_text_input(uint64_t handle);
 int32_t wmwl_test_text_input_isolation(uint64_t handle);
 int32_t wmwl_test_more_protocol_globals(uint64_t handle);
+int32_t wmwl_test_workspace_name(uint64_t handle, uint32_t index,
+                                 uint8_t *out, size_t cap);
 int32_t wmwl_test_im_popup(uint64_t handle);
 int32_t wmwl_test_im_popup_edges(uint64_t handle);
 int32_t wmwl_test_image_capture(uint64_t handle);
@@ -1602,6 +1617,7 @@ int32_t wmwl_test_drm_lease_errors(uint64_t handle);
 int32_t wmwl_test_security_context(uint64_t handle);
 int32_t wmwl_test_security_context_meta(uint64_t handle);
 int32_t wmwl_test_activation_launch_meta(uint64_t handle);
+int32_t wmwl_test_toplevel_drag(uint64_t handle);
 int32_t wmwl_test_input_protocol_globals(uint64_t handle);
 void xkb_teardown(WmwlHost *h);
 int32_t wmwl_pointer_location(uint64_t handle, WmwlPoint *out);
@@ -1684,6 +1700,15 @@ int32_t wmwl_test_cursor_theme(uint64_t handle);
  * content-type, fifo, commit-timing, tearing, xdg-output, xdg-dialog,
  * xdg-foreign, xdg-toplevel-drag --- */
 void desktop_ext_register(WmwlHost *h);
+/* xdg-toplevel-drag-v1 integration (wayland_desktop_ext.c). */
+void toplevel_drag_sync(WmwlHost *h);
+void toplevel_drag_surface_unmapped(WmwlSurface *s);
+void toplevel_drag_source_gone(WmwlDataSource *src);
+void toplevel_drag_drag_started(WmwlHost *h, WmwlDataSource *src);
+void toplevel_drag_drag_ended(WmwlHost *h, WmwlDataSource *src);
+int toplevel_drag_source_reserved(WmwlDataSource *src);
+void toplevel_drag_reject_selection(WmwlDataSource *src);
+int toplevel_drag_surface_excluded(WmwlHost *h, WmwlSurface *s);
 void surface_ext_init(WmwlSurface *s);
 void surface_ext_free(WmwlSurface *s);
 int surface_ext_commit(WmwlSurface *s);
@@ -1720,6 +1745,8 @@ int32_t wmwl_set_scroll_factor(uint64_t handle, int32_t factor_x10000);
 
 /* --- wayland_dmabuf.c: linux-dmabuf import/feedback and explicit sync --- */
 void dmabuf_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void wl_drm_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void wl_drm_register_with_device(WmwlHost *h, const char *device);
 void syncobj_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void dmabuf_buffer_cleanup(WmwlBuffer *b);
 GLuint dmabuf_texture(WmwlBuffer *b);
@@ -1740,6 +1767,11 @@ void dmabuf_register(WmwlHost *h);
 void syncobj_init(WmwlHost *h);
 void syncobj_teardown(WmwlHost *h);
 int32_t wmwl_test_dmabuf(uint64_t handle);
+int32_t wmwl_test_dmabuf_feedback_v4(uint64_t handle);
+int32_t wmwl_test_dmabuf_set_scanout(uint64_t handle, uint64_t device_bits);
+int32_t wmwl_test_dmabuf_seed_formats(uint64_t handle);
+int32_t wmwl_test_wl_drm_enable(uint64_t handle);
+int32_t wmwl_test_wl_drm(uint64_t handle);
 int32_t wmwl_test_explicit_sync(uint64_t handle);
 int32_t wmwl_test_input_protocols(uint64_t handle);
 int32_t wmwl_test_presentation(uint64_t handle);

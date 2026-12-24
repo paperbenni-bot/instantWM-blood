@@ -467,12 +467,21 @@ static void data_source_resource_destroy(struct wl_resource *res) {
             if ((flags & WLSEL_ACT_BROADCAST) != 0u)
                 selection_broadcast(&g_host, 1, NULL);
         }
-        if (g_host.drag_source == src) g_host.drag_source = NULL;
+        if (g_host.drag_source == src) {
+            g_host.drag_source = NULL;
+            g_host.drag_active = 0;
+            g_host.drag_focus = NULL;
+        }
     } else {
         if (g_host.selection_source == src) g_host.selection_source = NULL;
         if (g_host.primary_source == src) g_host.primary_source = NULL;
-        if (g_host.drag_source == src) g_host.drag_source = NULL;
+        if (g_host.drag_source == src) {
+            g_host.drag_source = NULL;
+            g_host.drag_active = 0;
+            g_host.drag_focus = NULL;
+        }
     }
+    toplevel_drag_source_gone(src);
     if (src->kind == WM_DATA_WL) g_host.xwl.sel_push_wayland = 1;
     for (int i = 0; i < src->mime_count; i++) free(src->mimes[i]);
     free(src->mimes);
@@ -494,6 +503,7 @@ static void data_device_start_drag(struct wl_client *client, struct wl_resource 
     h->drag_origin = origin_s;
     h->drag_focus = NULL;
     h->drag_serial = serial;
+    toplevel_drag_drag_started(h, src);
     NESTED_DEBUG("drag start serial=%u source=%p\n", serial, (void *)src);
 }
 
@@ -535,6 +545,13 @@ static void selection_client_set_primary(WmwlHost *h, struct wl_resource *source
 static void data_device_set_selection(struct wl_client *client, struct wl_resource *res,
                                      struct wl_resource *source, uint32_t serial) {
     (void)res; (void)serial;
+    if (source != NULL) {
+        WmwlDataSource *src = wl_resource_get_user_data(source);
+        if (toplevel_drag_source_reserved(src)) {
+            toplevel_drag_reject_selection(src);
+            return;
+        }
+    }
     selection_client_set(&g_host, source, client);
 }
 
@@ -635,7 +652,8 @@ uint32_t wmwl_test_dnd_drop_step_fallback(uint32_t has_target, uint32_t has_sour
 }
 
 void drag_motion(WmwlHost *h) {
-    WmwlSurface *under = surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
+    toplevel_drag_sync(h);
+    WmwlSurface *under = drag_target_surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
     uint32_t cur_id = h->drag_focus != NULL ? h->drag_focus->id : 0u;
     uint32_t target_id = under != NULL ? under->id : 0u;
     uint64_t step = dnd_focus_decide(1, cur_id, target_id);
@@ -699,6 +717,7 @@ void drag_drop(WmwlHost *h) {
         wl_data_device_send_leave(dev->resource);
         if (dev->drag_offer != NULL) { wl_resource_destroy(dev->drag_offer); dev->drag_offer = NULL; }
     }
+    toplevel_drag_drag_ended(h, src);
     h->drag_active = 0;
     h->drag_source = NULL;
     h->drag_focus = NULL;

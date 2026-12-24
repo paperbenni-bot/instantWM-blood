@@ -77,6 +77,9 @@ pub const WM_CLIENT_MSG_WORKSPACE_ACTIVATE: u32 = 4
 pub const WM_CLIENT_MSG_NET_CURRENT_DESKTOP: u32 = 5
 /// X11 `_NET_WM_DESKTOP` message: data[1] desktop index or u32::MAX.
 pub const WM_CLIENT_MSG_NET_WM_DESKTOP: u32 = 6
+/// X11 `_NET_WM_MOVERESIZE`: x/y carry the root coordinates, data[1] the
+/// direction (0 move, 1..8 edges), data[2] the button (0 -> left).
+pub const WM_CLIENT_MSG_NET_WM_MOVERESIZE: u32 = 7
 
 /// Property ids carried in `WmwlEvent.mode` for WLEV_PROPERTY_NOTIFY.
 pub const WM_PROP_ID_TITLE: u32 = 1
@@ -462,6 +465,18 @@ pub fn wmwl_client_message(ev: WmwlEvent) -> Option<BackendEvent> {
         return Option<BackendEvent>.Some(BackendEvent.ClientMessage {
             win: ev.win,
             kind: ClientMsgKind.NetWmDesktop { win: ev.win, desktop: ev.data[1] },
+        })
+    }
+    if kind == WM_CLIENT_MSG_NET_WM_MOVERESIZE {
+        return Option<BackendEvent>.Some(BackendEvent.ClientMessage {
+            win: ev.win,
+            kind: ClientMsgKind.NetWmMoveresize {
+                win: ev.win,
+                x_root: ev.x,
+                y_root: ev.y,
+                direction: ev.data[1].to_u32(),
+                button: ev.data[2].to_u32(),
+            },
         })
     }
     Option<BackendEvent>.None
@@ -1191,6 +1206,91 @@ pub fn workspace_default_name(index: u32) -> str {
 /// ext-workspace activation maps a workspace index directly to the EWMH
 /// desktop index for the single nested output (monitor 0).
 pub fn workspace_desktop_index(index: u32) -> u32 { index }
+
+/// Build the ext-workspace snapshot from the live WM tags. The nested host's
+/// single workspace group follows the selected monitor's tag template:
+/// active bits come from `Monitor.selected_tags`, urgent bits from the tags of
+/// urgent clients (scratchpad bit stripped, like the bar), and names use the
+/// tag display label (configured name or icon when icons are shown).
+pub fn workspace_snapshot(s: CoreState) -> WorkspaceSnapshot {
+    let cfg_count = if s.config.tags.count == 0u32 { 1u32 }
+        else if s.config.tags.count > 21u32 { 21u32 }
+        else { s.config.tags.count }
+    let names: Vec<str> = []
+    let active: u32 = 1u32
+    let urgent: u32 = 0u32
+    let count: u32 = cfg_count
+    match CoreState.selected_monitor(s.clone()) {
+        .Some(m) => {
+            let tag_len = m.tags.len().to_u32()
+            if tag_len > 0u32 {
+                count = if tag_len > 21u32 { 21u32 } else { tag_len }
+            }
+            let mask = tag_raw(tag_all(count))
+            let ti: u32 = 0u32
+            while ti < count {
+                let label = match m.tags.get_cloned(ti.to_u64()) {
+                    .Some(t) => {
+                        let d = Tag.display_label(t, s.config.tags.show_icons)
+                        if d.is_empty() { workspace_default_name(ti) } else { d }
+                    },
+                    .None => workspace_default_name(ti),
+                }
+                names.push(label)
+                ti += 1u32
+            }
+            active = tag_raw(Monitor.selected_tags(m.clone())) & mask
+            if active == 0u32 { active = 1u32 }
+            for c in m.clients.view_of() {
+                if c.is_urgent {
+                    urgent |= tag_raw(tag_without_scratchpad(c.tags))
+                }
+            }
+            urgent &= mask
+        },
+        .None => {
+            let ti: u32 = 0u32
+            while ti < count {
+                names.push(workspace_default_name(ti))
+                ti += 1u32
+            }
+        },
+    }
+    WorkspaceSnapshot {
+        count,
+        active_mask: active,
+        urgent_mask: urgent,
+        names,
+    }
+}
+
+fn workspace_hash_word(h: u64, v: u64) -> u64 {
+    h.wrapping_mul(1099511628211u64) ^ v
+}
+
+fn workspace_hash_text(h: u64, text: str) -> u64 {
+    let out = workspace_hash_word(h, text.len())
+    for ch in text.chars() { out = workspace_hash_word(out, ch.to_u64()) }
+    out
+}
+
+/// Content hash of the count/mask half of a workspace snapshot (names have
+/// their own hash so a rename need not re-send every state event).
+pub fn workspace_state_hash(snapshot: WorkspaceSnapshot) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    h = workspace_hash_word(h, snapshot.count.to_u64())
+    h = workspace_hash_word(h, snapshot.active_mask.to_u64())
+    h = workspace_hash_word(h, snapshot.urgent_mask.to_u64())
+    h
+}
+
+/// Content hash of the workspace name list.
+pub fn workspace_names_hash(names: Vec<str>) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    for n in names.view_of() { h = workspace_hash_text(h, n.clone()) }
+    h = workspace_hash_word(h, names.len())
+    h
+}
 
 /// An xdg_toplevel_icon_v1 with neither a name nor any pixel buffer resets
 /// the toplevel icon (mirrors wmwl_test_icon_is_empty).
@@ -2055,6 +2155,12 @@ pub extern service WlHost {
     /// Every advertised single-plane RGB dmabuf entry must import; -1 when
     /// the environment cannot check (nothing advertised / software EGL).
     fn test_dmabuf_import(handle: u64) -> i32 = "wmwl_test_dmabuf_import"
+    /// linux-dmabuf v4 per-surface feedback + scanout/render tranches.
+    fn test_dmabuf_feedback_v4(handle: u64) -> i32 = "wmwl_test_dmabuf_feedback_v4"
+    /// Force-enable the legacy wl_drm global for its native protocol test.
+    fn test_wl_drm_enable(handle: u64) -> i32 = "wmwl_test_wl_drm_enable"
+    /// wl_drm device/format/authenticate/create_prime_buffer roundtrip.
+    fn test_wl_drm(handle: u64) -> i32 = "wmwl_test_wl_drm"
     /// Explicit sync: acquire gates presentation, release is signalled after.
     fn test_explicit_sync(handle: u64) -> i32 = "wmwl_test_explicit_sync"
     /// Relative pointer, confine/lock constraints, shortcuts inhibit and
@@ -2190,6 +2296,8 @@ pub extern service WlHost {
     /// In-process client roundtrips for the extra protocols (1 ok, 0 fail,
     /// -1 no socket).
     fn test_workspace(handle: u64) -> i32 = "wmwl_test_workspace"
+    /// Query a synced workspace name through an ext-workspace client.
+    fn test_workspace_name(handle: u64, index: u32, mut out: [u8]) -> i32 = "wmwl_test_workspace_name"
     fn test_toplevel_icon(handle: u64) -> i32 = "wmwl_test_toplevel_icon"
     fn test_transient_seat(handle: u64) -> i32 = "wmwl_test_transient_seat"
     /// Clipboard bridge roundtrip X11 <-> Wayland (needs Xwayland + xclip);

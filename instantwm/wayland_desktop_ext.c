@@ -1061,25 +1061,109 @@ static const struct zxdg_importer_v2_interface importer_v2_impl = {
 /* ------------------------------------------------------------------------- */
 /* xdg-toplevel-drag                                                          */
 /* ------------------------------------------------------------------------- */
+/*
+ * Protocol state per xdg_toplevel_drag_v1 object: the reserving wl_data_source,
+ * the (optional) attached toplevel and the drag offset relative to the
+ * toplevel's window geometry. While the source's wl_data_device drag is active
+ * the attached mapped toplevel follows the pointer (position = pointer -
+ * offset, so the client's CSD geometry origin stays aligned); the attached
+ * window is excluded from drag target hit testing. The toplevel is detached on
+ * unmap/destroy, when the drag ends, or when the source goes away. The drag
+ * object may outlive its manager (protocol requirement); manager_res is
+ * cleared when the manager resource is destroyed and protocol errors fall back
+ * to the drag resource.
+ */
+typedef struct WmwlToplevelDrag {
+    struct wl_list link;
+    struct wl_resource *resource;
+    struct wl_resource *manager_res;
+    WmwlDataSource *source;
+    WmwlSurface *toplevel;
+    int32_t offset_x, offset_y;
+    int started;
+    int ended;
+} WmwlToplevelDrag;
+
+static struct wl_list g_toplevel_drags;
+static int g_toplevel_drags_ready;
+
+static void toplevel_drags_ensure(void) {
+    if (g_toplevel_drags_ready) return;
+    wl_list_init(&g_toplevel_drags);
+    g_toplevel_drags_ready = 1;
+}
+
+static WmwlToplevelDrag *toplevel_drag_for_source(WmwlDataSource *src) {
+    if (src == NULL || !g_toplevel_drags_ready) return NULL;
+    WmwlToplevelDrag *drag;
+    wl_list_for_each(drag, &g_toplevel_drags, link) {
+        if (drag->source == src) return drag;
+    }
+    return NULL;
+}
+
+static void toplevel_drag_clear_toplevel(WmwlToplevelDrag *drag) {
+    drag->toplevel = NULL;
+    drag->offset_x = 0;
+    drag->offset_y = 0;
+}
+
+static void toplevel_drag_resource_destroy(struct wl_resource *res) {
+    WmwlToplevelDrag *drag = wl_resource_get_user_data(res);
+    if (drag == NULL) return;
+    if (drag->source != NULL) drag->source->drag_reserved = 0;
+    wl_list_remove(&drag->link);
+    free(drag);
+}
 
 static void toplevel_drag_destroy_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
+    WmwlToplevelDrag *drag = wl_resource_get_user_data(res);
+    if (drag == NULL) { wl_resource_destroy(res); return; }
+    if (drag->source != NULL && !drag->ended) {
+        WmwlHost *h = &g_host;
+        int active = drag->started && h->drag_active && h->drag_source == drag->source;
+        if (!drag->started || active) {
+            wl_resource_post_error(res, XDG_TOPLEVEL_DRAG_V1_ERROR_ONGOING_DRAG,
+                                   "drag has not ended");
+            return;
+        }
+        drag->ended = 1;
+        toplevel_drag_clear_toplevel(drag);
+    }
     wl_resource_destroy(res);
 }
 
 static void toplevel_drag_attach(struct wl_client *client, struct wl_resource *res,
                                  struct wl_resource *toplevel, int32_t x_offset, int32_t y_offset) {
-    (void)client; (void)res;
+    (void)client;
+    WmwlToplevelDrag *drag = wl_resource_get_user_data(res);
+    if (drag == NULL) return;
+    if (drag->toplevel != NULL) {
+        wl_resource_post_error(res, XDG_TOPLEVEL_DRAG_V1_ERROR_TOPLEVEL_ATTACHED,
+                               "valid toplevel already attached");
+        return;
+    }
     WmwlSurface *s = wl_resource_get_user_data(toplevel);
-    if (s == NULL) return;
-    s->drag_x_offset = x_offset;
-    s->drag_y_offset = y_offset;
+    if (s == NULL || s->xdg_toplevel != toplevel || s->role != WM_ROLE_TOPLEVEL) return;
+    drag->toplevel = s;
+    drag->offset_x = x_offset;
+    drag->offset_y = y_offset;
+    toplevel_drag_sync(&g_host);
 }
 
 static const struct xdg_toplevel_drag_v1_interface toplevel_drag_impl = {
     .destroy = toplevel_drag_destroy_req,
     .attach = toplevel_drag_attach,
 };
+
+static void toplevel_drag_manager_resource_destroy(struct wl_resource *res) {
+    if (!g_toplevel_drags_ready) return;
+    WmwlToplevelDrag *drag;
+    wl_list_for_each(drag, &g_toplevel_drags, link) {
+        if (drag->manager_res == res) drag->manager_res = NULL;
+    }
+}
 
 static void toplevel_drag_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
@@ -1088,11 +1172,27 @@ static void toplevel_drag_manager_destroy_req(struct wl_client *client, struct w
 
 static void toplevel_drag_manager_get(struct wl_client *client, struct wl_resource *res,
                                       uint32_t id, struct wl_resource *data_source) {
-    (void)data_source;
+    WmwlHost *h = &g_host;
+    toplevel_drags_ensure();
+    WmwlDataSource *src = data_source != NULL ? wl_resource_get_user_data(data_source) : NULL;
+    if (src == NULL || src->resource == NULL || src->primary || src->kind != WM_DATA_WL
+        || src->drag_reserved || h->selection_source == src || h->primary_source == src
+        || (h->drag_active && h->drag_source == src)) {
+        wl_resource_post_error(res, XDG_TOPLEVEL_DRAG_MANAGER_V1_ERROR_INVALID_SOURCE,
+                               "data_source cannot be used for a toplevel drag");
+        return;
+    }
     struct wl_resource *r = wl_resource_create(client, &xdg_toplevel_drag_v1_interface,
                                               wl_resource_get_version(res), id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
-    wl_resource_set_implementation(r, &toplevel_drag_impl, NULL, NULL);
+    WmwlToplevelDrag *drag = calloc(1, sizeof *drag);
+    if (drag == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    drag->resource = r;
+    drag->manager_res = res;
+    drag->source = src;
+    src->drag_reserved = 1;
+    wl_list_insert(g_toplevel_drags.prev, &drag->link);
+    wl_resource_set_implementation(r, &toplevel_drag_impl, drag, toplevel_drag_resource_destroy);
 }
 
 static const struct xdg_toplevel_drag_manager_v1_interface toplevel_drag_manager_impl = {
@@ -1104,7 +1204,95 @@ static void toplevel_drag_bind(struct wl_client *client, void *data, uint32_t ve
     (void)data;
     struct wl_resource *res = wl_resource_create(client, &xdg_toplevel_drag_manager_v1_interface, version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
-    wl_resource_set_implementation(res, &toplevel_drag_manager_impl, NULL, NULL);
+    wl_resource_set_implementation(res, &toplevel_drag_manager_impl, NULL,
+                                   toplevel_drag_manager_resource_destroy);
+}
+
+/* --- host integration (called from wayland_data.c / surface / xdg) --- */
+
+int toplevel_drag_source_reserved(WmwlDataSource *src) {
+    return src != NULL && src->drag_reserved;
+}
+
+void toplevel_drag_reject_selection(WmwlDataSource *src) {
+    WmwlToplevelDrag *drag = toplevel_drag_for_source(src);
+    if (drag == NULL) return;
+    struct wl_resource *target = drag->manager_res != NULL ? drag->manager_res : drag->resource;
+    if (target != NULL) {
+        wl_resource_post_error(target, XDG_TOPLEVEL_DRAG_MANAGER_V1_ERROR_INVALID_SOURCE,
+                               "data_source is reserved for a toplevel drag");
+    }
+}
+
+void toplevel_drag_surface_unmapped(WmwlSurface *s) {
+    if (s == NULL || !g_toplevel_drags_ready) return;
+    WmwlToplevelDrag *drag;
+    wl_list_for_each(drag, &g_toplevel_drags, link) {
+        if (drag->toplevel == s) toplevel_drag_clear_toplevel(drag);
+    }
+}
+
+void toplevel_drag_source_gone(WmwlDataSource *src) {
+    if (src == NULL || !g_toplevel_drags_ready) return;
+    WmwlToplevelDrag *drag;
+    wl_list_for_each(drag, &g_toplevel_drags, link) {
+        if (drag->source != src) continue;
+        drag->source = NULL;
+        drag->ended = 1;
+        toplevel_drag_clear_toplevel(drag);
+    }
+}
+
+void toplevel_drag_drag_started(WmwlHost *h, WmwlDataSource *src) {
+    WmwlToplevelDrag *drag = toplevel_drag_for_source(src);
+    if (drag == NULL) return;
+    drag->started = 1;
+    drag->ended = 0;
+    toplevel_drag_sync(h);
+}
+
+void toplevel_drag_drag_ended(WmwlHost *h, WmwlDataSource *src) {
+    (void)h;
+    WmwlToplevelDrag *drag = toplevel_drag_for_source(src);
+    if (drag == NULL) return;
+    drag->ended = 1;
+    toplevel_drag_clear_toplevel(drag);
+}
+
+void toplevel_drag_sync(WmwlHost *h) {
+    if (h == NULL || !g_toplevel_drags_ready) return;
+    WmwlToplevelDrag *drag;
+    wl_list_for_each(drag, &g_toplevel_drags, link) {
+        if (drag->source == NULL) continue;
+        int active = h->drag_active && h->drag_source == drag->source;
+        if (active && !drag->started) drag->started = 1;
+        if (drag->started && !active && !drag->ended) {
+            drag->ended = 1;
+            toplevel_drag_clear_toplevel(drag);
+            continue;
+        }
+        if (!active || drag->ended || drag->toplevel == NULL) continue;
+        WmwlSurface *s = drag->toplevel;
+        if (!s->wm_mapped || s->xdg_toplevel == NULL || s->role != WM_ROLE_TOPLEVEL) continue;
+        int32_t nx = (int32_t)h->pointer_x - drag->offset_x;
+        int32_t ny = (int32_t)h->pointer_y - drag->offset_y;
+        if (s->sx != nx || s->sy != ny) {
+            s->sx = nx;
+            s->sy = ny;
+            mark_dirty(h);
+        }
+    }
+}
+
+int toplevel_drag_surface_excluded(WmwlHost *h, WmwlSurface *s) {
+    if (h == NULL || s == NULL || !g_toplevel_drags_ready) return 0;
+    while (s->role == WM_ROLE_SUBSURFACE && s->parent != NULL) s = s->parent;
+    WmwlToplevelDrag *drag;
+    wl_list_for_each(drag, &g_toplevel_drags, link) {
+        if (drag->toplevel != s || drag->source == NULL || drag->ended) continue;
+        if (h->drag_active && h->drag_source == drag->source) return 1;
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1136,6 +1324,7 @@ static void importer_v2_bind(struct wl_client *client, void *data, uint32_t vers
 }
 
 void desktop_ext_register(WmwlHost *h) {
+    toplevel_drags_ensure();
     wl_global_create(h->display, &wp_presentation_interface, 1, h, presentation_bind);
     wl_global_create(h->display, &wp_viewporter_interface, 1, h, viewporter_bind);
     wl_global_create(h->display, &wp_single_pixel_buffer_manager_v1_interface, 1, h, single_pixel_bind);

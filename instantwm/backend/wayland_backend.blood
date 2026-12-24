@@ -473,6 +473,40 @@ pub fn wayland_apply_monitor_config(
     wayland_backend_outputs(handle)
 }
 
+/// Push the workspace count/active/urgent masks to the host when they changed.
+pub fn wayland_workspaces_apply_state(
+    handle: u64, count: u32, active_mask: u32, urgent_mask: u32,
+    state_hash_cell: std.cell.Cell<u64>,
+) needs { WlHost } {
+    let probe = WorkspaceSnapshot {
+        count,
+        active_mask,
+        urgent_mask,
+        names: [],
+    }
+    let hash = workspace_state_hash(probe)
+    if hash == std.cell.Cell.get(state_hash_cell) { return }
+    if WlHost.workspaces_sync(handle, count, active_mask, urgent_mask) == 1i32 {
+        std.cell.Cell.set(state_hash_cell, hash)
+    }
+}
+
+/// Push workspace names to every ext-workspace handle when the list changed.
+pub fn wayland_workspaces_apply_names(
+    handle: u64, names: Vec<str>, names_hash_cell: std.cell.Cell<u64>,
+) needs { WlHost } {
+    let hash = workspace_names_hash(names.clone())
+    if hash == std.cell.Cell.get(names_hash_cell) { return }
+    let i: u64 = 0
+    while i < names.len() {
+        let label = names.get_cloned(i) ?? ""
+        let bytes = std.bytes.of_str(label)
+        let _ = WlHost.workspace_set_name(handle, i.to_u32(), bytes.view_of())
+        i += 1u64
+    }
+    std.cell.Cell.set(names_hash_cell, hash)
+}
+
 pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     // Install the C-callable host hooks (C calls back into Blood for them).
     let hooks: u64 = host_hooks_install()
@@ -482,6 +516,10 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     let borders: std.cell.Cell<WlBorderState> = std.cell.Cell.new(WlBorderState.empty())
     let focused: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
     let ewmh_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let ewmh_names_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let workspace_state_hash_cell: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let workspace_names_hash_cell: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let workspace_urgent: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
 
     fn fd() -> i32 {
         if hooks == 0u64 { return -1i32 }
@@ -525,6 +563,27 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     }
 
     fn sync_ewmh(snapshot: EwmhSnapshot) {
+        // Tick/startup workspace sync (handle_event passes the full snapshot
+        // through sync_workspaces; this covers IPC tag renames, config tag
+        // changes and the initial publish through sync_backend_protocols).
+        let desktop_count = snapshot.desktop_names.len().to_u32()
+        if desktop_count > 0u32 && desktop_count <= 21u32 {
+            let active: u32 = if snapshot.current_desktop < 32u32 {
+                1u32 << snapshot.current_desktop
+            } else { 1u32 }
+            let urgent = std.cell.Cell.get(workspace_urgent)
+            wayland_workspaces_apply_state(
+                handle, desktop_count, active, urgent, workspace_state_hash_cell,
+            )
+            let names = snapshot.desktop_names.clone()
+            let names_hash = workspace_names_hash(names.clone())
+            if names_hash != std.cell.Cell.get(ewmh_names_hash) {
+                wayland_workspaces_apply_names(
+                    handle, names, workspace_names_hash_cell,
+                )
+                std.cell.Cell.set(ewmh_names_hash, names_hash)
+            }
+        }
         let h = ewmh_snapshot_hash(snapshot.clone())
         if h == std.cell.Cell.get(ewmh_hash) { return }
         std.cell.Cell.set(ewmh_hash, h)
@@ -535,6 +594,17 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
             handle, snapshot.desktop_count, snapshot.current_desktop,
             names.view_of(), snapshot.desktop_width, snapshot.desktop_height,
             workareas.view_of(), clients.view_of(), snapshot.active_window,
+        )
+    }
+
+    fn sync_workspaces(snapshot: WorkspaceSnapshot) {
+        std.cell.Cell.set(workspace_urgent, snapshot.urgent_mask)
+        wayland_workspaces_apply_state(
+            handle, snapshot.count, snapshot.active_mask, snapshot.urgent_mask,
+            workspace_state_hash_cell,
+        )
+        wayland_workspaces_apply_names(
+            handle, snapshot.names.clone(), workspace_names_hash_cell,
         )
     }
 

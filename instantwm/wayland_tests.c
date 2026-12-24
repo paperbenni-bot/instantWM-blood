@@ -13,6 +13,7 @@
 
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "linux-drm-syncobj-v1-client-protocol.h"
+#include "wayland-drm-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
 #include "pointer-constraints-unstable-v1-client-protocol.h"
 #include "relative-pointer-unstable-v1-client-protocol.h"
@@ -2035,6 +2036,299 @@ int32_t wmwl_test_dmabuf(uint64_t handle) {
 out:
     if (fb != NULL) zwp_linux_dmabuf_feedback_v1_destroy(fb);
     zwp_linux_dmabuf_v1_destroy(dm);
+    tc_close(c);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* linux-dmabuf v4: per-surface feedback and scanout/render tranches          */
+/* ------------------------------------------------------------------------- */
+
+typedef struct TFeed {
+    int done;
+    int tranche_done_count;
+    int have_main;
+    dev_t main_device;
+    dev_t targets[4];
+    int target_count;
+    uint32_t flags[4];
+    int flag_count;
+    int table_count;
+    uint32_t formats[512];
+    uint64_t modifiers[512];
+    int tranche_indices[4];
+    int bad_index;
+} TFeed;
+
+static void tf_format_table(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb,
+                            int32_t fd, uint32_t size) {
+    (void)fb;
+    TFeed *t = data;
+    int entries = (int)(size / 16u);
+    if (entries > (int)(sizeof t->formats / sizeof t->formats[0])) entries = (int)(sizeof t->formats / sizeof t->formats[0]);
+    for (int i = 0; i < entries; i++) {
+        uint8_t ent[16];
+        if (pread(fd, ent, sizeof ent, (off_t)i * 16) != (ssize_t)sizeof ent) break;
+        uint32_t fmt;
+        uint64_t mod;
+        memcpy(&fmt, ent, 4);
+        memcpy(&mod, ent + 8, 8);
+        t->formats[t->table_count] = fmt;
+        t->modifiers[t->table_count] = mod;
+        t->table_count++;
+    }
+    close(fd);
+}
+
+static void tf_main_device(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb,
+                           struct wl_array *device) {
+    (void)fb;
+    TFeed *t = data;
+    if (device->size == sizeof(dev_t)) {
+        memcpy(&t->main_device, device->data, sizeof t->main_device);
+        t->have_main = 1;
+    }
+}
+
+static void tf_tranche_target(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb,
+                              struct wl_array *device) {
+    (void)fb;
+    TFeed *t = data;
+    if (t->target_count < 4 && device->size == sizeof(dev_t)) {
+        memcpy(&t->targets[t->target_count], device->data, sizeof(dev_t));
+        t->target_count++;
+    }
+}
+
+static void tf_tranche_formats(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb,
+                               struct wl_array *indices) {
+    (void)fb;
+    TFeed *t = data;
+    int n = (int)(indices->size / sizeof(uint16_t));
+    int ti = t->tranche_done_count;
+    if (ti >= 0 && ti < 4) t->tranche_indices[ti] += n;
+    if ((indices->size % sizeof(uint16_t)) != 0u) t->bad_index = 1;
+    uint16_t *ix = indices->data;
+    for (int i = 0; i < n; i++) {
+        if ((int)ix[i] >= t->table_count) t->bad_index = 1;
+    }
+}
+
+static void tf_tranche_flags(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb,
+                             uint32_t flags) {
+    (void)fb;
+    TFeed *t = data;
+    if (t->flag_count < 4) t->flags[t->flag_count++] = flags;
+}
+
+static void tf_tranche_done(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb) {
+    (void)fb;
+    ((TFeed *)data)->tranche_done_count++;
+}
+
+static void tf_done(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb) {
+    (void)fb;
+    ((TFeed *)data)->done = 1;
+}
+
+static const struct zwp_linux_dmabuf_feedback_v1_listener tf_listener = {
+    .format_table = tf_format_table,
+    .main_device = tf_main_device,
+    .tranche_target_device = tf_tranche_target,
+    .tranche_formats = tf_tranche_formats,
+    .tranche_flags = tf_tranche_flags,
+    .tranche_done = tf_tranche_done,
+    .done = tf_done,
+};
+
+int32_t wmwl_test_dmabuf_feedback_v4(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    wmwl_test_dmabuf_seed_formats(handle);
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    struct zwp_linux_dmabuf_v1 *dm = NULL;
+    struct wl_surface *surf = NULL;
+    struct zwp_linux_dmabuf_feedback_v1 *fb_def = NULL;
+    struct zwp_linux_dmabuf_feedback_v1 *fb_surf = NULL;
+    struct zwp_linux_dmabuf_feedback_v1 *fb_scan = NULL;
+    dm = tc_bind(c, "zwp_linux_dmabuf_v1", &zwp_linux_dmabuf_v1_interface, 4);
+    if (dm == NULL || wl_proxy_get_version((struct wl_proxy *)dm) < 4) goto out;
+    int host_entries = 0;
+    for (int i = 0; i < h->dmabuf_format_count; i++) host_entries += h->dmabuf_mod_counts[i];
+    if (host_entries <= 0 || h->dmabuf_main_device == 0) goto out; /* nothing to check: skip */
+
+    /* Default and per-surface feedback carry the same render/transfer
+     * tranche in the nested/headless host (one import device, no scanout). */
+    TFeed d1;
+    TFeed d2;
+    memset(&d1, 0, sizeof d1);
+    memset(&d2, 0, sizeof d2);
+    fb_def = zwp_linux_dmabuf_v1_get_default_feedback(dm);
+    zwp_linux_dmabuf_feedback_v1_add_listener(fb_def, &tf_listener, &d1);
+    surf = wl_compositor_create_surface(c->compositor);
+    if (surf == NULL) goto out;
+    fb_surf = zwp_linux_dmabuf_v1_get_surface_feedback(dm, surf);
+    zwp_linux_dmabuf_feedback_v1_add_listener(fb_surf, &tf_listener, &d2);
+    tc_pump(c, 12);
+    if (!d1.done || !d2.done) goto out;
+    if (d1.tranche_done_count != 1 || d2.tranche_done_count != 1) goto out;
+    if (d1.flag_count != 1 || d1.flags[0] != 0u) goto out;
+    if (d2.flag_count != 1 || d2.flags[0] != 0u) goto out;
+    if (!d1.have_main || d1.main_device != h->dmabuf_main_device) goto out;
+    if (!d2.have_main || d2.main_device != h->dmabuf_main_device) goto out;
+    if (d1.target_count != 1 || d1.targets[0] != h->dmabuf_main_device) goto out;
+    if (d2.target_count != 1 || d2.targets[0] != h->dmabuf_main_device) goto out;
+    if (d1.table_count != host_entries || d2.table_count != host_entries) goto out;
+    if (d1.bad_index || d2.bad_index) goto out;
+    if (d1.tranche_indices[0] != host_entries) goto out;
+    for (int i = 0; i < d1.table_count; i++) {
+        if (!dmabuf_supported(h, d1.formats[i], d1.modifiers[i])) goto out;
+    }
+    /* The surface feedback object becomes inert (no further events, destroy is
+     * safe) when the surface goes away first. */
+    wl_surface_destroy(surf);
+    surf = NULL;
+    tc_pump(c, 4);
+    zwp_linux_dmabuf_feedback_v1_destroy(fb_surf);
+    fb_surf = NULL;
+    tc_pump(c, 2);
+    if (wl_display_get_error(c->display) != 0) goto out;
+
+    /* With a scanout device present, the higher-preference SCANOUT tranche
+     * comes first with the 32-bit RGB subset and the render/transfer tranche
+     * still indexes every table entry. */
+    uint64_t fake_scanout = 0x12345678u;
+    if (!wmwl_test_dmabuf_set_scanout(handle, fake_scanout)) goto out;
+    TFeed d3;
+    memset(&d3, 0, sizeof d3);
+    fb_scan = zwp_linux_dmabuf_v1_get_default_feedback(dm);
+    zwp_linux_dmabuf_feedback_v1_add_listener(fb_scan, &tf_listener, &d3);
+    tc_pump(c, 12);
+    wmwl_test_dmabuf_set_scanout(handle, 0u);
+    if (!d3.done || d3.tranche_done_count != 2) goto out;
+    if (d3.flag_count != 2 || d3.flags[0] != ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT
+        || d3.flags[1] != 0u) goto out;
+    if (d3.target_count != 2 || d3.targets[0] != (dev_t)fake_scanout
+        || d3.targets[1] != h->dmabuf_main_device) goto out;
+    if (d3.table_count != host_entries || d3.bad_index) goto out;
+    if (d3.tranche_indices[0] <= 0 || d3.tranche_indices[0] >= host_entries) goto out;
+    if (d3.tranche_indices[1] != host_entries) goto out;
+    rc = 1;
+out:
+    wmwl_test_dmabuf_set_scanout(handle, 0u);
+    if (fb_scan != NULL) zwp_linux_dmabuf_feedback_v1_destroy(fb_scan);
+    if (fb_surf != NULL) zwp_linux_dmabuf_feedback_v1_destroy(fb_surf);
+    if (fb_def != NULL) zwp_linux_dmabuf_feedback_v1_destroy(fb_def);
+    if (surf != NULL) wl_surface_destroy(surf);
+    if (dm != NULL) zwp_linux_dmabuf_v1_destroy(dm);
+    tc_close(c);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Mesa wl_drm: device/formats/authenticate/create_prime_buffer               */
+/* ------------------------------------------------------------------------- */
+
+typedef struct TWlDrm {
+    char device[128];
+    uint32_t formats[64];
+    int format_count;
+    int authenticated;
+    uint32_t caps;
+    int have_caps;
+} TWlDrm;
+
+static void twd_device(void *data, struct wl_drm *drm, const char *name) {
+    (void)drm;
+    TWlDrm *d = data;
+    if (name != NULL) snprintf(d->device, sizeof d->device, "%s", name);
+}
+static void twd_format(void *data, struct wl_drm *drm, uint32_t format) {
+    (void)drm;
+    TWlDrm *d = data;
+    if (d->format_count < (int)(sizeof d->formats / sizeof d->formats[0])) {
+        d->formats[d->format_count++] = format;
+    }
+}
+static void twd_authenticated(void *data, struct wl_drm *drm) {
+    (void)drm;
+    ((TWlDrm *)data)->authenticated++;
+}
+static void twd_capabilities(void *data, struct wl_drm *drm, uint32_t value) {
+    (void)drm;
+    TWlDrm *d = data;
+    d->caps = value;
+    d->have_caps = 1;
+}
+static const struct wl_drm_listener twd_listener = {
+    .device = twd_device,
+    .format = twd_format,
+    .authenticated = twd_authenticated,
+    .capabilities = twd_capabilities,
+};
+
+int32_t wmwl_test_wl_drm(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    wmwl_test_dmabuf_seed_formats(handle);
+    if (!wmwl_test_wl_drm_enable(handle)) return 0;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    struct wl_drm *drm = NULL;
+    struct wl_buffer *buf = NULL;
+    int fd = -1;
+    drm = tc_bind(c, "wl_drm", &wl_drm_interface, 2);
+    if (drm == NULL) goto out;
+    TWlDrm d;
+    memset(&d, 0, sizeof d);
+    wl_drm_add_listener(drm, &twd_listener, &d);
+    tc_pump(c, 10);
+    if (strcmp(d.device, h->wl_drm_device) != 0) goto out;
+    if (!d.have_caps || (d.caps & 1u) == 0u) goto out;
+    /* The format event list carries each importable fourcc once. */
+    int uniq = 0;
+    for (int i = 0; i < h->dmabuf_format_count; i++) {
+        int dup = 0;
+        for (int j = 0; j < i; j++) {
+            if (h->dmabuf_formats[j] == h->dmabuf_formats[i]) { dup = 1; break; }
+        }
+        if (!dup) uniq++;
+    }
+    if (d.format_count != uniq) goto out;
+    for (int i = 0; i < d.format_count; i++) {
+        if (!dmabuf_supported(h, d.formats[i], 0u)) {
+            int found = 0;
+            for (int j = 0; j < h->dmabuf_format_count; j++) {
+                if (h->dmabuf_formats[j] == d.formats[i] && h->dmabuf_mod_counts[j] > 0) found = 1;
+            }
+            if (!found) goto out;
+        }
+    }
+    wl_drm_authenticate(drm, 0x1234u);
+    tc_pump(c, 6);
+    if (d.authenticated != 1) goto out;
+    if (h->dmabuf_format_count > 0 && h->dmabuf_mod_counts[0] > 0 && h->dmabuf_import_ok) {
+        fd = memfd_create("instantwm-wl-drm-test", MFD_CLOEXEC);
+        if (fd < 0 || ftruncate(fd, 64 * 64 * 4) != 0) goto out;
+        uint32_t fmt = h->dmabuf_formats[0];
+        uint64_t mod = h->dmabuf_mods[0][0];
+        buf = wl_drm_create_prime_buffer(drm, fd, 64, 64, fmt, 0, 64 * 4,
+                                         0, 0, 0, 0,
+                                         (uint32_t)(mod >> 32), (uint32_t)mod);
+        close(fd);
+        fd = -1;
+        if (buf == NULL) goto out;
+        tc_pump(c, 6);
+        if (wl_display_get_error(c->display) != 0) goto out;
+    }
+    rc = 1;
+out:
+    if (fd >= 0) close(fd);
+    if (buf != NULL) wl_buffer_destroy(buf);
+    if (drm != NULL) wl_drm_destroy(drm);
     tc_close(c);
     return rc;
 }

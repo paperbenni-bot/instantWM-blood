@@ -179,6 +179,7 @@ static void xdg_toplevel_resource_destroy(struct wl_resource *res) {
     if (s == NULL) return;
     s->xdg_toplevel = NULL;
     if (s->role == WM_ROLE_TOPLEVEL) {
+        toplevel_drag_surface_unmapped(s);
         surface_emit_destroy(s);
         stack_remove(s);
         s->wm_mapped = 0;
@@ -517,6 +518,7 @@ static void xdg_surface_resource_destroy(struct wl_resource *res) {
     s->has_geometry = 0;
     s->geo_pending_valid = 0;
     if (s->role == WM_ROLE_TOPLEVEL || s->role == WM_ROLE_POPUP) {
+        if (s->role == WM_ROLE_TOPLEVEL) toplevel_drag_surface_unmapped(s);
         surface_emit_destroy(s);
         stack_remove(s);
         popup_remove(s);

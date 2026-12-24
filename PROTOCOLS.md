@@ -24,7 +24,7 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [x] xdg-foreign (v1/v2)
 - [x] xdg-dialog-v1
 - [x] xdg-toplevel-icon-v1 (manager/icon objects, name + shm buffers, double-buffered on commit; stored for the WM via `WlHost.toplevel_icon_*` plus `WM_PROP_ID_ICON` notify; `WaylandBackend.read_props` carries the icon into `WindowProps`/`Client`, `wm` bar title cell paints it scaled to bar height before the title text, scales/resamples through `PaintList.Blit` on both X11 and Wayland backends, and falls back to title text when absent/invalid or cleared)
-- [~] xdg-toplevel-drag-v1
+- [~] xdg-toplevel-drag-v1 (attach/detach, offset-relative-to-geometry surface following with pointer motion, drag-target exclusion, auto-detach on unmap/destroy/source loss/drag end, protocol errors invalid_source/toplevel_attached/ongoing_drag; native roundtrip tests; remaining: host-side direct surface relocation does not update the WM tiling/layout model, so a tiled dragged window can be reconfigured back on the next layout pass and is not promoted to floating; `xdg_toplevel.move`/`resize` serials remain TODO)
 - [x] xdg-output-unstable-v1
 
 ## Input
@@ -46,7 +46,7 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [x] wp_primary_selection
 - [x] ext_data_control_v1
 - [x] zwlr_data_control_v1
-- [~] wl_drm / linux-dmabuf feedback v4
+- [x] wl_drm / linux-dmabuf feedback v4 (linux-dmabuf v4 default + per-surface feedback, render/transfer tranche flags=0 for every importable format/modifier, optional higher-preference SCANOUT tranche with 32-bit packed RGB subset when a scanout device is supplied; wl_drm v2 global advertised when the host actually opened a DRM node, device/format/capabilities events, authenticate->authenticated, create_prime_buffer through the shared dmabuf wl_buffer path; flink create_buffer/create_planar_buffer rejected with a protocol error; native protocol tests seed deterministic formats for headless protocol checks; hardware limits: nested/headless has no KMS scanout device so only the render/transfer tranche is emitted in production and wl_drm stays absent when no DRM node is accessible; DRM-backend scanout-device wiring and multi-plane/KMS hardware paths are TODO(hw))
 
 ## Session / idle / power
 - [x] ext_idle_notifier_v1, zwp_idle_inhibit_manager_v1
@@ -71,7 +71,7 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 ## WM-facing / workspace
 - [x] ext_foreign_toplevel_list_v1
 - [x] zwlr_foreign_toplevel_management_v1
-- [~] ext_workspace_v1 (one group per output, workspaces = instantWM tags 1..20; commit/stop/create/activate/remove; activate switches the WM tag via NetCurrentDesktop; state/name sync hooks `WlHost.workspaces_sync`/`workspace_set_name` + policy exist, runtime call sites pending)
+- [x] ext_workspace_v1 (one group per output, workspaces = instantWM tags 1..20; commit/stop/create/activate/remove; activate switches the WM tag via NetCurrentDesktop; runtime call sites wired: `workspace_snapshot` builds count/active/urgent/names from the selected monitor tag template and is pushed through the default `Backend.sync_workspaces` method from `runtime/events.blood` on state changes plus the `WaylandBackend.sync_ewmh` startup/IPC/monitor tick path with hash-deduped state/name updates; `WlHost.workspaces_sync`/`workspace_set_name` host hooks update bound handles and emit done; native tests cover tag switch active state and tag rename names, pure tests cover TagMask active/urgent/names/icons)
 - [ ] hyprland-style global shortcuts (use the freedesktop portal instead)
 - [ ] ext_focus_object / focus grab (if standardised)
 - [x] security-context-v1 (manager, create_listener validation + metadata single-shot/set/commit errors, listener event source accepts connections directly into the host wl_display and keeps listening after creator disconnect until close_fd hangs up; accepted clients recorded host-side and filtered from the security-context manager plus privileged/control globals including layer-shell, xdg-output, idle-notify and xdg-foreign exporter/importer; sandbox metadata exposed host-side via `WlHost`/C queries `wmwl_security_context_client_meta`/`wmwl_security_context_window_meta`; `WaylandBackend.read_props` carries the presence bitmask + engine/app_id/instance_id into `WindowProps.sandbox`/`Client.sandbox` for Wayland windows, and `Rule.matches_meta` supports explicit `sandbox_engine`/`sandbox_app_id`/`sandbox_instance_id` matchers with unsandboxed clients unaffected; `class`/`instance` do not implicitly fall back to sandbox app_id)
@@ -83,6 +83,74 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 Note: DRM/KMS hardware paths remain TODO(hw) until tested on a machine with a GPU.
 
 ## Extra protocol notes
+
+- `ext_workspace_v1` runtime sync: `workspace_snapshot(CoreState)` derives the
+  workspace count/names from the selected monitor's tag template (display
+  label = configured tag name, or icon when `tags.show_icons` is set), active
+  bits from `Monitor.selected_tags` and urgent bits from urgent clients' tag
+  masks (scratchpad bit stripped), preserving the host's stable `tag-N` ids and
+  single group/output mapping. `runtime/events.blood` calls the default
+  `Backend.sync_workspaces` on state changes; `WaylandBackend.sync_ewmh` also
+  syncs state/names from the EWMH snapshot so startup, IPC tag renames and
+  monitor tick reconciliation reach ext-workspace clients without touching
+  `runtime/runtime.blood` or `runtime/loop.blood`. `activate` still commits to
+  `WM_CLIENT_MSG_WORKSPACE_ACTIVATE` -> `ClientMsgKind.NetCurrentDesktop`;
+  `create_workspace`/`remove` host behavior is unchanged and still covered by
+  the lifecycle test. Tests: `backend/protocol_tests.blood` (pure snapshot
+  state/urgent/rename/icon + native runtime tag-switch/rename via a fresh
+  ext-workspace client query) and existing `wayland ext-workspace lifecycle,
+  activation and sync`.
+
+- `xdg-toplevel-drag-v1` lives in `wayland_desktop_ext.c` with small hooks in
+  `wayland_data.c`, `wayland_surface.c`, `wayland_xdg.c`,
+  `wayland_toplevel_ext.c` and `wayland_core.c`. `get_xdg_toplevel_drag`
+  reserves a `wl_data_source` (duplicate reservations, selection use and
+  reserved-source `set_selection` raise `invalid_source`), `attach` enforces
+  one attached toplevel (`toplevel_attached`) and stores the offset relative to
+  the toplevel's window geometry, and `destroy` rejects an ongoing/not-ended
+  drag (`ongoing_drag`). While the source's drag is active the attached mapped
+  toplevel follows the pointer at `pointer - offset` (renderer still applies
+  `set_window_geometry`), is excluded from drag-target hit testing (its
+  subsurfaces included), and detaches automatically on unmap/destroy, drag end
+  or source loss. Native tests in `wayland_more_protocol_tests.c` cover target
+  exclusion (the window underneath receives `wl_data_device.enter`), pointer
+  following, auto-detach/reattach after `wmwl_unmap`, final position after
+  drop, and all four protocol-error constraints. Remaining gap: positioning is
+  host-side only, so the WM layout model is not updated (tiled windows can be
+  reconfigured back by layout; no floating promotion/persisted move result) and
+  `xdg_toplevel.move`/`resize` request serials are still TODO.
+
+- `wl_drm` / linux-dmabuf feedback v4: `wayland_dmabuf.c` sends v4 default and
+  per-surface feedback (`format_table`, `main_device`, tranche target/formats/
+  flags/done, `done`); per-surface feedback currently shares the default table
+  and naturally becomes inert after surface destruction (no further events).
+  The render/transfer tranche uses `flags = 0` and all probed/importable
+  entries; if `dmabuf_scanout_device` is set a `SCANOUT` tranche with the
+  32-bit packed RGB subset is emitted first (native test injects a synthetic
+  scanout device to verify ordering/targets/indices). Production nested/headless
+  hosts have no KMS scanout device, so only the render/transfer tranche is
+  emitted; real DRM scanout-device wiring and hardware KMS import paths remain
+  TODO(hw). `wl_drm` v2 is created only when the host successfully opened a DRM
+  node (`drm_fd >= 0`), exposes `device`, unique `format` events,
+  `capabilities(PRIME)`, replies `authenticated` to `authenticate`, and wraps
+  `create_prime_buffer` fds in the same `WmwlBuffer`/dma-buf import path as
+  linux-dmabuf (flink requests raise a protocol error). Headless protocol tests
+  force-enable the global with a synthetic device and seed deterministic
+  linear formats (ARGB8888/XRGB8888/RGB565) so table/tranche/wl_drm behavior is
+  checked even without GPU/EGL dma-buf import; existing import checks still
+  compare every advertised entry against `eglCreateImageKHR` where available.
+  Hardware note: on a host with no accessible DRM device, `wl_drm` is not
+  advertised and linux-dmabuf v4 (or v3 format fallback) remains the path.
+
+- XWayland XWM `_NET_WM_MOVERESIZE`: `wayland_xwayland.c` now interns and
+  advertises `_NET_WM_MOVERESIZE` in root `_NET_SUPPORTED` and decodes client
+  messages on X11 windows into `WM_CLIENT_MSG_NET_WM_MOVERESIZE` (signed root
+  x/y, direction, button), translated by `backend/wayland.blood` to
+  `ClientMsgKind.NetWmMoveresize` so the existing runtime CSD edge-grip drag
+  path (directions 0..8, invalid/fullscreen ignored, button 0->left) starts
+  move/resize drags for XWayland clients (xterm/CSD apps). Pure translation
+  test plus native XWayland client-message test (supported atom + runtime
+  drag start/cancel).
 
 - `ext_workspace_manager_v1` maps the nested host's single output to one
   workspace group. Workspaces are instantWM tags: default 20 workspaces named

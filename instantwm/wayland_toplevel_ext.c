@@ -252,6 +252,7 @@ uint32_t toplevel_ext_surface_for_handle(struct wl_resource *handle_res) {
 /* A toplevel is gone (unmap or destroy): close all its handles. */
 void toplevel_ext_unmap(WmwlSurface *s) {
     if (s == NULL) return;
+    toplevel_drag_surface_unmapped(s);
     image_capture_toplevel_gone(&g_host, s->id);
     WmwlForeignHandle *hd, *tmp;
     wl_list_for_each_safe(hd, tmp, &g_host.foreign_handles, link) {

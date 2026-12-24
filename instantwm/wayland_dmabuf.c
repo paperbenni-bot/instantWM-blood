@@ -23,6 +23,12 @@
 
 #include "linux-dmabuf-v1-server-protocol.h"
 #include "linux-drm-syncobj-v1-server-protocol.h"
+#include "wayland-drm-server-protocol.h"
+
+/* Defined with the import checks below; used for the scanout tranche filter. */
+static int fourcc_rgb_bpp(uint32_t format);
+/* Feedback wire helpers (defined above the protocol handlers). */
+static void dmabuf_feedback_send_device(struct wl_resource *res, dev_t dev, int target);
 
 /* ------------------------------------------------------------------------- */
 /* Format probing                                                             */
@@ -209,6 +215,36 @@ static const struct zwp_linux_dmabuf_feedback_v1_interface feedback_impl = {
     .destroy = feedback_destroy_req,
 };
 
+static void dmabuf_feedback_send_device(struct wl_resource *res, dev_t dev, int target) {
+    uint8_t devbuf[sizeof(dev_t)];
+    size_t devlen = dmabuf_encode_device(devbuf, sizeof devbuf, dev);
+    struct wl_array array;
+    wl_array_init(&array);
+    void *slot = devlen > 0 ? wl_array_add(&array, devlen) : NULL;
+    if (slot != NULL) memcpy(slot, devbuf, devlen);
+    if (target) zwp_linux_dmabuf_feedback_v1_send_tranche_target_device(res, &array);
+    else zwp_linux_dmabuf_feedback_v1_send_main_device(res, &array);
+    wl_array_release(&array);
+}
+
+/* Emit one preference tranche. The format table indexes are 16-bit indices
+ * into the table sent above; `indices` are table entry indices. */
+static void dmabuf_feedback_send_tranche(struct wl_resource *res, dev_t dev,
+                                         uint32_t flags, const uint16_t *indices,
+                                         int count) {
+    dmabuf_feedback_send_device(res, dev, 1);
+    struct wl_array array;
+    wl_array_init(&array);
+    for (int i = 0; i < count; i++) {
+        uint16_t *ix = wl_array_add(&array, sizeof *ix);
+        if (ix != NULL) *ix = indices[i];
+    }
+    zwp_linux_dmabuf_feedback_v1_send_tranche_formats(res, &array);
+    wl_array_release(&array);
+    zwp_linux_dmabuf_feedback_v1_send_tranche_flags(res, flags);
+    zwp_linux_dmabuf_feedback_v1_send_tranche_done(res);
+}
+
 static void feedback_send(WmwlHost *h, struct wl_resource *res) {
     dev_t main_dev = h->dmabuf_main_device;
     /* v4 requires a real main device (clients open it to pick their GPU). A
@@ -242,26 +278,40 @@ static void feedback_send(WmwlHost *h, struct wl_resource *res) {
     zwp_linux_dmabuf_feedback_v1_send_format_table(res, fd, (uint32_t)size);
     close(fd);
 
-    uint8_t devbuf[sizeof(dev_t)];
-    size_t devlen = dmabuf_encode_device(devbuf, sizeof devbuf, main_dev);
-    struct wl_array dev;
-    wl_array_init(&dev);
-    void *slot = devlen > 0 ? wl_array_add(&dev, devlen) : NULL;
-    if (slot != NULL) memcpy(slot, devbuf, devlen);
-    zwp_linux_dmabuf_feedback_v1_send_main_device(res, &dev);
-    zwp_linux_dmabuf_feedback_v1_send_tranche_target_device(res, &dev);
-    wl_array_release(&dev);
+    dmabuf_feedback_send_device(res, main_dev, 0);
 
-    struct wl_array indices;
-    wl_array_init(&indices);
-    for (int i = 0; i < entries; i++) {
-        uint16_t *ix = wl_array_add(&indices, sizeof *ix);
-        if (ix != NULL) *ix = (uint16_t)i;
+    /* Render/transfer tranche: every importable format/modifier pair, on the
+     * main device with flags 0 (the protocol has no separate transfer flag;
+     * flags 0 means the compositor imports/renders, not direct scanout).
+     * Nested/headless hosts have no KMS scanout device and emit only this
+     * tranche. A scanout device (future DRM hardware wiring / native test)
+     * adds a higher-preference SCANOUT tranche with the 32-bit packed RGB
+     * subset first; the table still carries every entry once. */
+    uint16_t *all_indices = entries > 0 ? calloc((size_t)entries, sizeof *all_indices) : NULL;
+    uint16_t *scanout_indices = entries > 0 ? calloc((size_t)entries, sizeof *scanout_indices) : NULL;
+    int scanout_count = 0;
+    int idx = 0;
+    for (int i = 0; i < h->dmabuf_format_count; i++) {
+        for (int m = 0; m < h->dmabuf_mod_counts[i]; m++) {
+            if (all_indices != NULL) all_indices[idx] = (uint16_t)idx;
+            if (scanout_indices != NULL && fourcc_rgb_bpp(h->dmabuf_formats[i]) == 4) {
+                scanout_indices[scanout_count++] = (uint16_t)idx;
+            }
+            idx++;
+        }
     }
-    zwp_linux_dmabuf_feedback_v1_send_tranche_formats(res, &indices);
-    wl_array_release(&indices);
-    zwp_linux_dmabuf_feedback_v1_send_tranche_flags(res, 0);
-    zwp_linux_dmabuf_feedback_v1_send_tranche_done(res);
+    if (all_indices != NULL && h->dmabuf_scanout_device != 0 && scanout_count > 0) {
+        dmabuf_feedback_send_tranche(res, h->dmabuf_scanout_device,
+            ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT,
+            scanout_indices, scanout_count);
+    }
+    if (all_indices != NULL) {
+        dmabuf_feedback_send_tranche(res, main_dev, 0, all_indices, entries);
+    } else {
+        dmabuf_feedback_send_tranche(res, main_dev, 0, NULL, 0);
+    }
+    free(all_indices);
+    free(scanout_indices);
     zwp_linux_dmabuf_feedback_v1_send_done(res);
 }
 
@@ -856,6 +906,159 @@ void syncobj_bind(struct wl_client *client, void *data, uint32_t version, uint32
     wl_resource_set_implementation(res, &syncobj_manager_impl, NULL, NULL);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Mesa wl_drm (legacy EGL/DRM prime buffer factory)                          */
+/* ------------------------------------------------------------------------- */
+/*
+ * Client-visible stub matching wlroots' wl_drm: advertises the DRM device
+ * node, the importable DRM fourcc formats and PRIME capability, answers
+ * authenticate with authenticated, and wraps create_prime_buffer fds in the
+ * same WmwlBuffer/dma-buf import path as linux-dmabuf. Flink names are not
+ * supported (handled with a protocol error). The global is only created when
+ * the host actually opened a DRM node (or through the native test enabling
+ * hook): on a headless/software host without an accessible DRM device, the
+ * linux-dmabuf v4 feedback / v3 format list remains the advertised path.
+ */
+static void wl_drm_destroy_req(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static void wl_drm_authenticate(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    (void)client; (void)id;
+    wl_drm_send_authenticated(res);
+}
+
+static void wl_drm_create_buffer(struct wl_client *client, struct wl_resource *res,
+                                 uint32_t id, uint32_t name, int32_t width, int32_t height,
+                                 uint32_t stride, uint32_t format) {
+    (void)client; (void)id; (void)name; (void)width; (void)height; (void)stride; (void)format;
+    wl_resource_post_error(res, 0, "wl_drm flink handles are not supported");
+}
+
+static void wl_drm_create_planar_buffer(struct wl_client *client, struct wl_resource *res,
+                                        uint32_t id, uint32_t name, int32_t width,
+                                        int32_t height, uint32_t format, int32_t offset0,
+                                        int32_t stride0, int32_t offset1, int32_t stride1,
+                                        int32_t offset2, int32_t stride2) {
+    (void)client; (void)id; (void)name; (void)width; (void)height; (void)format;
+    (void)offset0; (void)stride0; (void)offset1; (void)stride1; (void)offset2; (void)stride2;
+    wl_resource_post_error(res, 0, "wl_drm flink handles are not supported");
+}
+
+static void wl_drm_create_prime_buffer(struct wl_client *client, struct wl_resource *res,
+                                       uint32_t id, int32_t fd, int32_t width, int32_t height,
+                                       uint32_t format, int32_t offset0, int32_t stride0,
+                                       int32_t offset1, int32_t stride1, int32_t offset2,
+                                       int32_t stride2, uint32_t modifier_hi,
+                                       uint32_t modifier_lo) {
+    WmwlHost *h = wl_resource_get_user_data(res);
+    if (h == NULL || fd < 0) {
+        if (fd >= 0) close(fd);
+        wl_resource_post_error(res, 0, "wl_drm invalid prime buffer");
+        return;
+    }
+    uint64_t modifier = ((uint64_t)modifier_hi << 32) | (uint64_t)modifier_lo;
+    dmabuf_probe(h);
+    if (modifier == DRM_FORMAT_MOD_INVALID || modifier == DRM_FORMAT_MOD_LINEAR) {
+        /* Legacy clients often pass 0 or MOD_INVALID for linear buffers. */
+        if (!dmabuf_supported(h, format, modifier)) {
+            uint64_t chosen = 0;
+            int found = 0;
+            for (int i = 0; i < h->dmabuf_format_count && !found; i++) {
+                if (h->dmabuf_formats[i] != format) continue;
+                for (int m = 0; m < h->dmabuf_mod_counts[i]; m++) {
+                    if (h->dmabuf_mods[i][m] == DRM_FORMAT_MOD_LINEAR) { chosen = DRM_FORMAT_MOD_LINEAR; found = 1; break; }
+                }
+                if (!found && h->dmabuf_mod_counts[i] > 0) {
+                    chosen = h->dmabuf_mods[i][0];
+                    found = 1;
+                }
+            }
+            if (found) modifier = chosen;
+        }
+    }
+    int width_ok = width > 0 && height > 0;
+    if (!width_ok || !h->dmabuf_import_ok || !dmabuf_supported(h, format, modifier)) {
+        close(fd);
+        struct wl_resource *dead = wl_resource_create(client, &wl_buffer_interface, 1, id);
+        if (dead != NULL) wl_resource_set_implementation(dead, &buffer_impl, NULL, NULL);
+        return;
+    }
+    int nplanes = 1;
+    if (stride1 > 0 && offset1 >= 0) nplanes = 2;
+    if (stride2 > 0 && offset2 >= 0) nplanes = 3;
+    if (nplanes > 4) nplanes = 4;
+    struct wl_resource *bres = wl_resource_create(client, &wl_buffer_interface, 1, id);
+    if (bres == NULL) { close(fd); wl_client_post_no_memory(client); return; }
+    WmwlBuffer *b = calloc(1, sizeof *b);
+    if (b == NULL) { wl_resource_destroy(bres); close(fd); wl_client_post_no_memory(client); return; }
+    b->resource = bres;
+    b->kind = WM_BUF_DMABUF;
+    b->w = width;
+    b->h = height;
+    b->format = format;
+    b->modifier = modifier;
+    b->nplanes = nplanes;
+    b->egl_image = EGL_NO_IMAGE_KHR;
+    for (int i = 0; i < nplanes; i++) {
+        int pfd = i == 0 ? fd : dup(fd);
+        if (pfd < 0) {
+            for (int j = 0; j < i; j++) if (b->plane_fd[j] >= 0) close(b->plane_fd[j]);
+            close(fd);
+            free(b);
+            wl_resource_destroy(bres);
+            wl_resource_post_error(res, 0, "wl_drm cannot duplicate prime fd");
+            return;
+        }
+        b->plane_fd[i] = pfd;
+        if (i == 0) { b->plane_offset[i] = (uint32_t)offset0; b->plane_stride[i] = (uint32_t)stride0; }
+        else if (i == 1) { b->plane_offset[i] = (uint32_t)offset1; b->plane_stride[i] = (uint32_t)stride1; }
+        else { b->plane_offset[i] = (uint32_t)offset2; b->plane_stride[i] = (uint32_t)stride2; }
+    }
+    wl_list_insert(&h->buffers, &b->link);
+    wl_resource_set_implementation(bres, &buffer_impl, b, buffer_resource_destroy);
+}
+
+static const struct wl_drm_interface wl_drm_impl = {
+    .authenticate = wl_drm_authenticate,
+    .create_buffer = wl_drm_create_buffer,
+    .create_planar_buffer = wl_drm_create_planar_buffer,
+    .create_prime_buffer = wl_drm_create_prime_buffer,
+};
+
+void wl_drm_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    WmwlHost *h = data;
+    if (h == NULL) return;
+    dmabuf_probe(h);
+    struct wl_resource *res = wl_resource_create(client, &wl_drm_interface, version, id);
+    if (res == NULL) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(res, &wl_drm_impl, h, NULL);
+    const char *name = h->wl_drm_device[0] != 0 ? h->wl_drm_device : "drm-test";
+    wl_drm_send_device(res, name);
+    uint32_t last_format = 0;
+    int have_last = 0;
+    for (int i = 0; i < h->dmabuf_format_count; i++) {
+        if (have_last && h->dmabuf_formats[i] == last_format) continue;
+        wl_drm_send_format(res, h->dmabuf_formats[i]);
+        last_format = h->dmabuf_formats[i];
+        have_last = 1;
+    }
+    if (version >= 2) wl_drm_send_capabilities(res, 1u /* prime */);
+}
+
+void wl_drm_register_with_device(WmwlHost *h, const char *device) {
+    if (h == NULL || h->display == NULL) return;
+    if (device != NULL && device[0] != 0) {
+        snprintf(h->wl_drm_device, sizeof h->wl_drm_device, "%s", device);
+    } else if (h->wl_drm_device[0] == 0) {
+        snprintf(h->wl_drm_device, sizeof h->wl_drm_device, "%s", "drm-test");
+    }
+    if (h->wl_drm_global == NULL) {
+        h->wl_drm_global = wl_global_create(h->display, &wl_drm_interface, 2, h, wl_drm_bind);
+    }
+}
+
 /* Create both globals and open the render node used for timeline waits. */
 void dmabuf_register(WmwlHost *h) {
     syncobj_init(h);
@@ -868,6 +1071,12 @@ void dmabuf_register(WmwlHost *h) {
     uint32_t version = h->dmabuf_main_device != 0 ? 4u : 3u;
     h->dmabuf_global = wl_global_create(h->display, &zwp_linux_dmabuf_v1_interface, version, h, dmabuf_bind);
     h->syncobj_global = wl_global_create(h->display, &wp_linux_drm_syncobj_manager_v1_interface, 1, h, syncobj_bind);
+    /* Legacy EGL acceleration path: advertise wl_drm only when the host has a
+     * usable DRM node open (clients can open the same device). The headless
+     * test hook enables it explicitly to exercise the protocol offline. */
+    if (h->drm_fd >= 0 && h->drm_node_path[0] != 0) {
+        wl_drm_register_with_device(h, h->drm_node_path);
+    }
 }
 
 /* Open the render node once for syncobj waits/signals. -1 when none exists
@@ -876,21 +1085,26 @@ void dmabuf_register(WmwlHost *h) {
  * libdrm's version ioctl is the validity check. */
 void syncobj_init(WmwlHost *h) {
     h->drm_fd = -1;
+    h->drm_node_path[0] = 0;
     const char *path = getenv("INSTANTWM_DRM_NODE");
     if (path == NULL || path[0] == 0) path = "/dev/dri/renderD128";
     int fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd >= 0) {
         drmVersionPtr ver = drmGetVersion(fd);
-        if (ver != NULL) drmFreeVersion(ver);
-        else { close(fd); fd = -1; }
+        if (ver != NULL) {
+            drmFreeVersion(ver);
+            snprintf(h->drm_node_path, sizeof h->drm_node_path, "%s", path);
+        } else { close(fd); fd = -1; }
     }
     if (fd < 0) {
         path = "/dev/dri/card0";
         fd = open(path, O_RDWR | O_CLOEXEC);
         if (fd >= 0) {
             drmVersionPtr ver = drmGetVersion(fd);
-            if (ver != NULL) drmFreeVersion(ver);
-            else { close(fd); fd = -1; }
+            if (ver != NULL) {
+                drmFreeVersion(ver);
+                snprintf(h->drm_node_path, sizeof h->drm_node_path, "%s", path);
+            } else { close(fd); fd = -1; }
         }
     }
     h->drm_fd = fd;
@@ -992,4 +1206,42 @@ int32_t wmwl_test_dmabuf_encode_entry(uint32_t format, uint64_t modifier,
 
 int32_t wmwl_test_dmabuf_encode_device(uint64_t device_bits, uint8_t *out, size_t cap) {
     return (int32_t)dmabuf_encode_device(out, cap, (dev_t)device_bits);
+}
+
+/* Deterministic format/modifier table for protocol tests on headless hosts
+ * without an import-capable EGL stack. Production probing is unchanged: this
+ * only fills an empty table with three linear formats (two 32-bit RGB and one
+ * 16-bit RGB) so feedback/tranche/wl_drm protocol behavior can be checked
+ * without a GPU. */
+int32_t wmwl_test_dmabuf_seed_formats(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    if (h->dmabuf_format_count == 0) {
+        h->dmabuf_probed = 1;
+        h->dmabuf_import_ok = 1;
+        h->dmabuf_format_count = 3;
+        const uint32_t fmts[3] = { DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_RGB565 };
+        for (int i = 0; i < 3; i++) {
+            h->dmabuf_formats[i] = fmts[i];
+            h->dmabuf_mod_counts[i] = 1;
+            h->dmabuf_mods[i][0] = DRM_FORMAT_MOD_LINEAR;
+        }
+    }
+    return h->dmabuf_format_count > 0 ? 1 : 0;
+}
+
+int32_t wmwl_test_wl_drm_enable(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->display == NULL) return 0;
+    const char *device = h->drm_node_path;
+    if (device[0] == 0) device = "/dev/dri/renderD128";
+    wl_drm_register_with_device(h, device);
+    return h->wl_drm_global != NULL ? 1 : 0;
+}
+
+int32_t wmwl_test_dmabuf_set_scanout(uint64_t handle, uint64_t device_bits) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    h->dmabuf_scanout_device = (dev_t)device_bits;
+    return 1;
 }

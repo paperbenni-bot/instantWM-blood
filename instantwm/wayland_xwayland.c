@@ -41,6 +41,7 @@ static const char *const xwl_atom_names[XWL_A_COUNT] = {
     "_NET_CLIENT_INFO", "_NET_WM_STATE_MODAL", "_NET_SYSTEM_TRAY_S0",
     "_NET_SYSTEM_TRAY_OPCODE", "_NET_SYSTEM_TRAY_ORIENTATION",
     "_NET_WM_WINDOW_TYPE_DIALOG", "_NET_STARTUP_ID",
+    "_NET_WM_MOVERESIZE",
 };
 
 /* Forward declarations within this section (mutually recursive lifecycle). */
@@ -832,6 +833,18 @@ static void xwl_handle_client_message(WmwlHost *h, xcb_client_message_event_t *e
     if (e->type == x->atoms[XWL_A_NET_WM_DESKTOP]) {
         ev.data[0] = 6; /* semantic enum: NetWmDesktop */
         ev.data[1] = (int64_t)(uint32_t)e->data.data32[0];
+        push_event(h, ev);
+        return;
+    }
+    if (e->type == x->atoms[XWL_A_NET_WM_MOVERESIZE]) {
+        /* EWMH _NET_WM_MOVERESIZE: x_root, y_root, direction, button,
+         * source indication. Coordinates are signed X root coordinates; the
+         * runtime mirrors the X11 backend's CSD edge-grip handling. */
+        ev.data[0] = 7; /* semantic enum: NetWmMoveresize */
+        ev.x = (int32_t)e->data.data32[0];
+        ev.y = (int32_t)e->data.data32[1];
+        ev.data[1] = (int64_t)(uint32_t)e->data.data32[2];
+        ev.data[2] = (int64_t)(uint32_t)e->data.data32[3];
         push_event(h, ev);
         return;
     }
@@ -1780,6 +1793,7 @@ static void xwl_ewmh_setup_root(WmwlHost *h) {
         x->atoms[XWL_A_NET_DESKTOP_GEOMETRY],
         x->atoms[XWL_A_NET_WORKAREA],
         x->atoms[XWL_A_NET_WM_DESKTOP],
+        x->atoms[XWL_A_NET_WM_MOVERESIZE],
     };
     xcb_change_property(x->conn, XCB_PROP_MODE_REPLACE, x->root,
                         x->atoms[XWL_A_NET_SUPPORTED], XCB_ATOM_ATOM, 32,

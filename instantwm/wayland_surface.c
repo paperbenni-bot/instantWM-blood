@@ -509,6 +509,11 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
             if (out_res != NULL) wl_surface_send_enter(s->resource, out_res);
             push_event(h, event_new(WM_EVENT_EXPOSE, s->id));
         }
+        if (!s->buffer && s->map_requested) {
+            /* An attached xdg_toplevel_drag toplevel detaches on unmap
+             * (withdrawing the buffer). */
+            toplevel_drag_surface_unmapped(s);
+        }
         if (!s->buffer && s->drawable) {
             /* The client withdrew its content: same meaning as an X11
              * unmap. Reset the request state so a later re-attach maps it

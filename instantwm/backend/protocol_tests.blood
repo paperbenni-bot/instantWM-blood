@@ -32,6 +32,50 @@ test "workspace protocol state mapping matches tag masks" {
     assert WORKSPACE_CAP_REMOVE == 4u32
 }
 
+test "workspace snapshot mirrors tag active urgent and names" {
+    let s = fixture_state_default_cfg(4u32, FX_RECT_800)
+    let snap0 = workspace_snapshot(s.clone())
+    assert snap0.count == 4u32
+    assert snap0.active_mask == 1u32
+    assert snap0.urgent_mask == 0u32
+    assert snap0.names.len() == 4u64
+    assert snap0.names[0] == "1" && snap0.names[3] == "4"
+
+    // View tag 3: active bit follows the TagMask layout.
+    let _ = view_tags_state(mut s, 1u64, tag_single(3), 4u32)
+    // An urgent client on tag 2 marks workspace index 1 urgent.
+    let urgent = Client.new(9u32)
+    urgent.tags = tag_raw(tag_single(2))
+    urgent.is_urgent = true
+    assert Model.add_client(mut s.model, 1u64, move urgent)
+    let snap1 = workspace_snapshot(s.clone())
+    assert snap1.active_mask == tag_raw(tag_single(3))
+    assert snap1.urgent_mask == tag_raw(tag_single(2))
+
+    // Renaming tags updates the snapshot names.
+    let names: Vec<str> = ["web", "dev", "chat", "misc"]
+    rename_tags(mut s.model, names)
+    let snap2 = workspace_snapshot(s.clone())
+    assert snap2.names[0] == "web"
+    assert snap2.names[1] == "dev"
+    assert snap2.names[2] == "chat"
+    assert snap2.names[3] == "misc"
+
+    // With icons shown, a tag icon becomes the workspace label.
+    let mon = s.model.monitors[0].clone()
+    let tag0 = match mon.tags.get_cloned(0u64) {
+        .Some(t) => t,
+        .None => Tag { name: "web", icon: "" },
+    }
+    tag0.icon = "W"
+    mon.tags[0] = tag0
+    s.model.monitors[0] = mon
+    s.config.tags.show_icons = true
+    let snap3 = workspace_snapshot(s.clone())
+    assert snap3.names[0] == "W"
+    assert snap3.names[1] == "dev"
+}
+
 test "workspace populate icon policy" {
     assert icon_is_empty(false, 0u32)
     assert !icon_is_empty(true, 0u32)
@@ -96,6 +140,44 @@ test "wayland extra protocol globals are advertised" {
         // bit 0 ext_workspace_manager_v1, 1 ext_transient_seat_manager_v1,
         // 2 xdg_toplevel_icon_manager_v1
         assert mask == 7i32
+    }
+}
+
+test "wayland runtime syncs workspace active state and tag renames" {
+    provide { std.sys.Host, DbusHost } {
+        provide { WlHost } {
+            let h = WlHost.open_headless(b"", 320i32, 200i32)
+            if h == 0u64 { return }
+            defer { WlHost.close(h) }
+            provide { WaylandBackend(h) } {
+                let s = fixture_state_default_cfg(20u32, FX_RECT_800)
+                let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+                sync_backend_protocols(rt.state.clone())
+                assert WlHost.workspaces_count(h) == 20u32
+                assert WlHost.workspaces_state(h) == 1u32
+                // Switch to tag 3 via the runtime client-message path.
+                let _ = handle_event(mut rt, .ClientMessage {
+                    win: 0u32,
+                    kind: ClientMsgKind.NetCurrentDesktop { desktop: 2u32 },
+                })
+                assert WlHost.workspaces_state(h) == (1u32 << 2u32)
+                // Rename tag 1 and publish through the backend sync path used
+                // by the runtime tick after an IPC tag rename.
+                let mon = rt.state.model.monitors[0].clone()
+                let names: Vec<str> = []
+                for t in mon.tags.view_of() { names.push(t.name.clone()) }
+                names[0u64] = "dev"
+                rename_tags(mut rt.state.model, names)
+                sync_backend_protocols(rt.state.clone())
+                let name: [u8; 64] = [0u8; 64]
+                assert WlHost.test_workspace_name(h, 0u32, mut name) == 1i32
+                assert cstr_at(name) == "dev"
+                let name3: [u8; 64] = [0u8; 64]
+                assert WlHost.test_workspace_name(h, 2u32, mut name3) == 1i32
+                assert cstr_at(name3) == "3"
+                Runtime.close(move rt)
+            }
+        }
     }
 }
 

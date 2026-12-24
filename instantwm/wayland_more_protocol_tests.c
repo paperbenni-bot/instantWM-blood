@@ -26,6 +26,7 @@
 #include "drm-lease-v1-client-protocol.h"
 #include "security-context-v1-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
+#include "xdg-toplevel-drag-v1-client-protocol.h"
 #include <drm_fourcc.h>
 #include <sys/ioctl.h>
 #include <linux/udmabuf.h>
@@ -2313,6 +2314,331 @@ out:
     if (act != NULL) wl_proxy_destroy(act);
     mt_top_destroy(&top);
     mt_close(&c);
+    return rc;
+}
+
+/* ========================================================================= */
+/* 5d. xdg-toplevel-drag-v1                                                  */
+/* ========================================================================= */
+
+typedef struct MtDndSource {
+    int target;
+    int cancelled;
+    int drop_performed;
+    int finished;
+} MtDndSource;
+
+static void mt_td_src_target(void *data, struct wl_data_source *src, const char *mime) {
+    (void)src; (void)mime;
+    ((MtDndSource *)data)->target++;
+}
+static void mt_td_src_send(void *data, struct wl_data_source *src, const char *mime, int32_t fd) {
+    (void)data; (void)src; (void)mime;
+    if (fd >= 0) close(fd);
+}
+static void mt_td_src_cancelled(void *data, struct wl_data_source *src) {
+    (void)src;
+    ((MtDndSource *)data)->cancelled++;
+}
+static void mt_td_src_drop(void *data, struct wl_data_source *src) {
+    (void)src;
+    ((MtDndSource *)data)->drop_performed++;
+}
+static void mt_td_src_finished(void *data, struct wl_data_source *src) {
+    (void)src;
+    ((MtDndSource *)data)->finished++;
+}
+static void mt_td_src_action(void *data, struct wl_data_source *src, uint32_t action) {
+    (void)data; (void)src; (void)action;
+}
+static const struct wl_data_source_listener mt_td_src_listener = {
+    .target = mt_td_src_target,
+    .send = mt_td_src_send,
+    .cancelled = mt_td_src_cancelled,
+    .dnd_drop_performed = mt_td_src_drop,
+    .dnd_finished = mt_td_src_finished,
+    .action = mt_td_src_action,
+};
+
+typedef struct MtDndTarget {
+    struct wl_surface *entered;
+    int enters;
+    int leaves;
+} MtDndTarget;
+
+static void mt_td_offer_offer(void *data, struct wl_data_offer *offer, const char *mime) {
+    (void)data; (void)offer; (void)mime;
+}
+static void mt_td_offer_source_actions(void *data, struct wl_data_offer *offer, uint32_t actions) {
+    (void)data; (void)offer; (void)actions;
+}
+static void mt_td_offer_action(void *data, struct wl_data_offer *offer, uint32_t action) {
+    (void)data; (void)offer; (void)action;
+}
+static const struct wl_data_offer_listener mt_td_offer_listener = {
+    .offer = mt_td_offer_offer,
+    .source_actions = mt_td_offer_source_actions,
+    .action = mt_td_offer_action,
+};
+
+static void mt_td_dd_offer(void *data, struct wl_data_device *dd, struct wl_data_offer *offer) {
+    (void)data; (void)dd;
+    if (offer != NULL) wl_data_offer_add_listener(offer, &mt_td_offer_listener, NULL);
+}
+static void mt_td_dd_enter(void *data, struct wl_data_device *dd, uint32_t serial,
+                           struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y,
+                           struct wl_data_offer *offer) {
+    (void)dd; (void)serial; (void)x; (void)y; (void)offer;
+    MtDndTarget *t = data;
+    t->entered = surface;
+    t->enters++;
+}
+static void mt_td_dd_leave(void *data, struct wl_data_device *dd) {
+    (void)dd;
+    ((MtDndTarget *)data)->leaves++;
+}
+static void mt_td_dd_motion(void *data, struct wl_data_device *dd, uint32_t time,
+                            wl_fixed_t x, wl_fixed_t y) {
+    (void)data; (void)dd; (void)time; (void)x; (void)y;
+}
+static void mt_td_dd_drop(void *data, struct wl_data_device *dd) {
+    (void)data; (void)dd;
+}
+static void mt_td_dd_selection(void *data, struct wl_data_device *dd, struct wl_data_offer *offer) {
+    (void)data; (void)dd;
+    if (offer != NULL) wl_data_offer_destroy(offer);
+}
+static const struct wl_data_device_listener mt_td_dd_listener = {
+    .data_offer = mt_td_dd_offer,
+    .enter = mt_td_dd_enter,
+    .leave = mt_td_dd_leave,
+    .motion = mt_td_dd_motion,
+    .drop = mt_td_dd_drop,
+    .selection = mt_td_dd_selection,
+};
+
+static int mt_td_error_seen(MtClient *c, const struct wl_interface *want_iface,
+                            uint32_t want_code) {
+    for (int i = 0; i < 10; i++) {
+        if (wl_display_get_error(c->display) == EPROTO) break;
+        wl_display_flush(c->display);
+        wl_event_loop_dispatch(c->host->loop, 0);
+        wl_display_flush_clients(c->host->display);
+        if (wl_display_dispatch_pending(c->display) < 0) break;
+        if (wl_display_prepare_read(c->display) == 0) {
+            struct pollfd p = { wl_display_get_fd(c->display), POLLIN, 0 };
+            if (poll(&p, 1, 0) > 0) {
+                wl_display_read_events(c->display);
+                if (wl_display_dispatch_pending(c->display) < 0) break;
+            } else {
+                wl_display_cancel_read(c->display);
+            }
+        }
+    }
+    if (wl_display_get_error(c->display) != EPROTO) return 0;
+    const struct wl_interface *iface = NULL;
+    uint32_t id = 0;
+    uint32_t code = wl_display_get_protocol_error(c->display, &iface, &id);
+    return iface == want_iface && code == want_code;
+}
+
+/* Protocol-error constraints: duplicate source reservation and selecting a
+ * reserved source (invalid_source), double attach (toplevel_attached), and
+ * destroying a drag that has not ended (ongoing_drag). Each runs on its own
+ * client because a protocol error disconnects the connection. */
+static int mt_td_constraint_errors(WmwlHost *h, uint64_t handle) {
+    int ok = 1;
+    /* 1. duplicate get_xdg_toplevel_drag for one source -> invalid_source. */
+    {
+        MtClient c;
+        if (!mt_open(h, handle, &c)) return 0;
+        struct wl_data_device_manager *ddm = mt_bind(&c, "wl_data_device_manager",
+                                                     &wl_data_device_manager_interface, 3);
+        struct xdg_toplevel_drag_manager_v1 *mgr = mt_bind(&c, "xdg_toplevel_drag_manager_v1",
+                                                           &xdg_toplevel_drag_manager_v1_interface, 1);
+        if (ddm == NULL || mgr == NULL) ok = 0;
+        else {
+            struct wl_data_source *src = wl_data_device_manager_create_data_source(ddm);
+            (void)xdg_toplevel_drag_manager_v1_get_xdg_toplevel_drag(mgr, src);
+            (void)xdg_toplevel_drag_manager_v1_get_xdg_toplevel_drag(mgr, src);
+            if (!mt_td_error_seen(&c, &xdg_toplevel_drag_manager_v1_interface,
+                                  XDG_TOPLEVEL_DRAG_MANAGER_V1_ERROR_INVALID_SOURCE)) ok = 0;
+        }
+        mt_close(&c);
+    }
+    /* 2. set_selection on a reserved source -> invalid_source. */
+    {
+        MtClient c;
+        if (!mt_open(h, handle, &c)) return 0;
+        struct wl_data_device_manager *ddm = mt_bind(&c, "wl_data_device_manager",
+                                                     &wl_data_device_manager_interface, 3);
+        struct xdg_toplevel_drag_manager_v1 *mgr = mt_bind(&c, "xdg_toplevel_drag_manager_v1",
+                                                           &xdg_toplevel_drag_manager_v1_interface, 1);
+        if (ddm == NULL || mgr == NULL || c.seat == NULL) ok = 0;
+        else {
+            struct wl_data_device *dev = wl_data_device_manager_get_data_device(ddm, c.seat);
+            struct wl_data_source *src = wl_data_device_manager_create_data_source(ddm);
+            (void)xdg_toplevel_drag_manager_v1_get_xdg_toplevel_drag(mgr, src);
+            mt_pump(&c, 2);
+            wl_data_device_set_selection(dev, src, 1u);
+            if (!mt_td_error_seen(&c, &xdg_toplevel_drag_manager_v1_interface,
+                                  XDG_TOPLEVEL_DRAG_MANAGER_V1_ERROR_INVALID_SOURCE)) ok = 0;
+        }
+        mt_close(&c);
+    }
+    /* 3. attaching a second toplevel while one is attached -> toplevel_attached. */
+    {
+        MtClient c;
+        MtTop top;
+        memset(&top, 0, sizeof top);
+        if (!mt_open(h, handle, &c)) return 0;
+        if (!mt_top_create(&c, &top, "td-attach", 20, 20, 80, 60, 0xFF223344u)) ok = 0;
+        else {
+            struct wl_data_device_manager *ddm = mt_bind(&c, "wl_data_device_manager",
+                                                         &wl_data_device_manager_interface, 3);
+            struct xdg_toplevel_drag_manager_v1 *mgr = mt_bind(&c, "xdg_toplevel_drag_manager_v1",
+                                                               &xdg_toplevel_drag_manager_v1_interface, 1);
+            if (ddm == NULL || mgr == NULL) ok = 0;
+            else {
+                struct wl_data_source *src = wl_data_device_manager_create_data_source(ddm);
+                struct xdg_toplevel_drag_v1 *drag =
+                    xdg_toplevel_drag_manager_v1_get_xdg_toplevel_drag(mgr, src);
+                xdg_toplevel_drag_v1_attach(drag, top.tl, 0, 0);
+                xdg_toplevel_drag_v1_attach(drag, top.tl, 1, 1);
+                if (!mt_td_error_seen(&c, &xdg_toplevel_drag_v1_interface,
+                                      XDG_TOPLEVEL_DRAG_V1_ERROR_TOPLEVEL_ATTACHED)) ok = 0;
+            }
+        }
+        mt_top_destroy(&top);
+        mt_close(&c);
+    }
+    /* 4. destroying a drag before it ended -> ongoing_drag. */
+    {
+        MtClient c;
+        MtTop top;
+        memset(&top, 0, sizeof top);
+        if (!mt_open(h, handle, &c)) return 0;
+        if (!mt_top_create(&c, &top, "td-ongoing", 20, 20, 80, 60, 0xFF334455u)) ok = 0;
+        else {
+            struct wl_data_device_manager *ddm = mt_bind(&c, "wl_data_device_manager",
+                                                         &wl_data_device_manager_interface, 3);
+            struct xdg_toplevel_drag_manager_v1 *mgr = mt_bind(&c, "xdg_toplevel_drag_manager_v1",
+                                                               &xdg_toplevel_drag_manager_v1_interface, 1);
+            if (ddm == NULL || mgr == NULL || c.seat == NULL) ok = 0;
+            else {
+                struct wl_data_device *dev = wl_data_device_manager_get_data_device(ddm, c.seat);
+                struct wl_data_source *src = wl_data_device_manager_create_data_source(ddm);
+                wl_data_source_offer(src, "text/plain");
+                struct xdg_toplevel_drag_v1 *drag =
+                    xdg_toplevel_drag_manager_v1_get_xdg_toplevel_drag(mgr, src);
+                wl_data_device_start_drag(dev, src, top.surface, NULL, 1u);
+                mt_pump(&c, 4);
+                wl_proxy_marshal_flags((struct wl_proxy *)drag, XDG_TOPLEVEL_DRAG_V1_DESTROY,
+                                       NULL, wl_proxy_get_version((struct wl_proxy *)drag), 0);
+                if (!mt_td_error_seen(&c, &xdg_toplevel_drag_v1_interface,
+                                      XDG_TOPLEVEL_DRAG_V1_ERROR_ONGOING_DRAG)) ok = 0;
+            }
+        }
+        mt_top_destroy(&top);
+        mt_close(&c);
+    }
+    return ok;
+}
+
+int32_t wmwl_test_toplevel_drag(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    if (!mt_td_constraint_errors(h, handle)) return 0;
+
+    MtClient a, b;
+    MtTop a1, a2, bt;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    memset(&a1, 0, sizeof a1);
+    memset(&a2, 0, sizeof a2);
+    memset(&bt, 0, sizeof bt);
+    struct wl_data_source *src = NULL;
+    struct xdg_toplevel_drag_v1 *drag = NULL;
+    struct xdg_toplevel_drag_manager_v1 *mgr = NULL;
+    int32_t rc = 0;
+    if (!mt_open(h, handle, &a)) return 0;
+    if (!mt_open(h, handle, &b)) { mt_close(&a); return 0; }
+    if (!mt_top_create(&b, &bt, "td-target", 100, 100, 200, 200, 0xFF445566u)) goto out;
+    if (!mt_top_create(&a, &a2, "td-second", 20, 20, 80, 60, 0xFF556677u)) goto out;
+    if (!mt_top_create(&a, &a1, "td-dragged", 40, 60, 120, 90, 0xFF667788u)) goto out;
+    if (!wmwl_raise(handle, a1.win)) goto out;
+
+    struct wl_data_device_manager *ddm_b = mt_bind(&b, "wl_data_device_manager",
+                                                   &wl_data_device_manager_interface, 3);
+    if (ddm_b == NULL || b.seat == NULL) goto out;
+    struct wl_data_device *dev_b = wl_data_device_manager_get_data_device(ddm_b, b.seat);
+    MtDndTarget target;
+    memset(&target, 0, sizeof target);
+    wl_data_device_add_listener(dev_b, &mt_td_dd_listener, &target);
+
+    struct wl_data_device_manager *ddm_a = mt_bind(&a, "wl_data_device_manager",
+                                                   &wl_data_device_manager_interface, 3);
+    mgr = mt_bind(&a, "xdg_toplevel_drag_manager_v1",
+                  &xdg_toplevel_drag_manager_v1_interface, 1);
+    if (ddm_a == NULL || mgr == NULL || a.seat == NULL) goto out;
+    struct wl_data_device *dev_a = wl_data_device_manager_get_data_device(ddm_a, a.seat);
+    src = wl_data_device_manager_create_data_source(ddm_a);
+    MtDndSource src_state;
+    memset(&src_state, 0, sizeof src_state);
+    wl_data_source_add_listener(src, &mt_td_src_listener, &src_state);
+    wl_data_source_offer(src, "text/plain");
+    drag = xdg_toplevel_drag_manager_v1_get_xdg_toplevel_drag(mgr, src);
+    xdg_toplevel_drag_v1_attach(drag, a1.tl, 10, 20);
+    wl_data_device_start_drag(dev_a, src, a1.surface, NULL, 1u);
+    mt_pump(&a, 4);
+    mt_pump(&b, 4);
+
+    /* The attached toplevel follows the pointer at pointer - offset and is
+     * excluded from the drag target (B underneath receives enter instead). */
+    wmwl_test_inject_pointer(handle, 150, 150, 0u, 0);
+    mt_pump(&a, 4);
+    mt_pump(&b, 6);
+    WmwlSurface *sa1 = surface_by_id(h, a1.win);
+    if (sa1 == NULL || sa1->sx != 140 || sa1->sy != 130) goto out;
+    if (target.enters == 0 || target.entered != bt.surface) goto out;
+
+    /* Unmapping the attached toplevel auto-detaches it, so attaching the
+     * second toplevel succeeds and it follows the pointer with its offset. */
+    if (!wmwl_unmap(handle, a1.win)) goto out;
+    mt_pump(&a, 2);
+    xdg_toplevel_drag_v1_attach(drag, a2.tl, 5, 7);
+    mt_pump(&a, 4);
+    wmwl_test_inject_pointer(handle, 220, 180, 0u, 0);
+    mt_pump(&a, 4);
+    mt_pump(&b, 4);
+    WmwlSurface *sa2 = surface_by_id(h, a2.win);
+    if (sa2 == NULL || sa2->sx != 215 || sa2->sy != 173) goto out;
+
+    /* Dropping the drag ends it, notifies the source and leaves the final
+     * position; the drag object can then be destroyed without error. */
+    wmwl_test_inject_pointer(handle, 220, 180, BTN_LEFT, 0);
+    mt_pump(&a, 6);
+    mt_pump(&b, 4);
+    if (src_state.drop_performed == 0) goto out;
+    xdg_toplevel_drag_v1_destroy(drag);
+    drag = NULL;
+    mt_pump(&a, 4);
+    if (wl_display_get_error(a.display) != 0) goto out;
+    wmwl_test_inject_pointer(handle, 300, 250, 0u, 0);
+    mt_pump(&a, 4);
+    sa2 = surface_by_id(h, a2.win);
+    if (sa2 == NULL || sa2->sx != 215 || sa2->sy != 173) goto out;
+    rc = 1;
+
+out:
+    if (drag != NULL) xdg_toplevel_drag_v1_destroy(drag);
+    if (src != NULL) wl_data_source_destroy(src);
+    if (mgr != NULL) xdg_toplevel_drag_manager_v1_destroy(mgr);
+    mt_top_destroy(&a1);
+    mt_top_destroy(&a2);
+    mt_top_destroy(&bt);
+    mt_close(&a);
+    mt_close(&b);
     return rc;
 }
 
