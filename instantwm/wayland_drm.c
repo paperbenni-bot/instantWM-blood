@@ -78,9 +78,10 @@
 #define WMDRM_CAP_GESTURE 8u
 #define WMDRM_CAP_SWITCH 16u
 
-/* DRM-only event kinds (match WLDRM_EV_* in wayland_drm.blood). */
-#define WMDRM_EV_TOUCH_BEGIN 21u
-#define WMDRM_EV_TOUCH_END 22u
+/* DRM-only event kinds (match WLDRM_EV_* in wayland_drm.blood). Shared with
+ * the nested host's WM_EVENT_TOUCH_* vocabulary. */
+#define WMDRM_EV_TOUCH_BEGIN WM_EVENT_TOUCH_BEGIN
+#define WMDRM_EV_TOUCH_END WM_EVENT_TOUCH_END
 
 /* Wire structs shared with wayland_drm.blood (keep both sides in sync). */
 typedef struct WmDrmOutput {
@@ -1213,6 +1214,10 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
     switch (type) {
     case LIBINPUT_EVENT_DEVICE_ADDED:
         if (d->input_dev_count < WMDRM_MAX_DEVICES) d->input_devs[d->input_dev_count++] = dev;
+        if (libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TOUCH)) {
+            h->touch_available = 1;
+            seat_capabilities_update(h);
+        }
         drm_lid_device_added(d, dev);
         drm_apply_config_to_device(d, dev);
         return;
@@ -1276,24 +1281,32 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
         struct libinput_event_touch *te = libinput_event_get_touch_event(ev);
         double x = libinput_event_touch_get_x_transformed(te, d->width > 0 ? (uint32_t)d->width : 1u);
         double y = libinput_event_touch_get_y_transformed(te, d->height > 0 ? (uint32_t)d->height : 1u);
-        drm_pointer_move(d, x, y);
+        int32_t slot = libinput_event_touch_get_slot(te);
+        if (slot < 0) slot = 0;
+        uint32_t time = libinput_event_touch_get_time(te);
         if (type == LIBINPUT_EVENT_TOUCH_DOWN) {
-            uint32_t win = window_at(h, (int32_t)x, (int32_t)y);
-            WmwlEvent wev = event_new(WMDRM_EV_TOUCH_BEGIN, win);
-            wev.x = (int32_t)x;
-            wev.y = (int32_t)y;
-            push_event(h, wev);
+            host_touch_down(h, slot, time, x, y);
+        } else {
+            host_touch_motion(h, slot, time, x, y);
         }
         mark_dirty(h);
         return;
     }
-    case LIBINPUT_EVENT_TOUCH_UP:
-    case LIBINPUT_EVENT_TOUCH_CANCEL: {
-        WmwlEvent wev = event_new(WMDRM_EV_TOUCH_END, 0);
-        push_event(h, wev);
+    case LIBINPUT_EVENT_TOUCH_UP: {
+        struct libinput_event_touch *te = libinput_event_get_touch_event(ev);
+        int32_t slot = libinput_event_touch_get_slot(te);
+        if (slot < 0) slot = 0;
+        host_touch_up(h, slot, libinput_event_touch_get_time(te));
+        mark_dirty(h);
         return;
     }
+    case LIBINPUT_EVENT_TOUCH_CANCEL:
+        host_touch_cancel(h);
+        mark_dirty(h);
+        return;
     case LIBINPUT_EVENT_TOUCH_FRAME:
+        host_touch_frame(h);
+        mark_dirty(h);
         return;
     case LIBINPUT_EVENT_TABLET_TOOL_AXIS:
     case LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY: {

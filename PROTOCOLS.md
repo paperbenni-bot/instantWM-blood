@@ -19,7 +19,8 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [x] xdg-activation-v1
 - [x] cursor-shape-v1
 - [x] wp-fractional-scale-v1
-- [~] text-input-v3 + input-method-v2 (stub only)
+- [x] text-input-v3 (enter/leave focus, enable/disable, double-buffered surrounding/content/cause/rect state, commit done serial, IME preedit/commit/delete delivery)
+- [~] input-method-v2 (activate/deactivate + state events, preedit/commit/delete applied on commit(serial), unavailable, popup object/text_input_rectangle, keyboard grab; popup surface role is tracked but the popup surface itself is not positioned/composited yet)
 - [x] xdg-foreign (v1/v2)
 - [x] xdg-dialog-v1
 - [x] xdg-toplevel-icon-v1 (manager/icon objects, name + shm buffers, double-buffered on commit; stored for the WM via `WlHost.toplevel_icon_*`; bar rendering not wired yet)
@@ -27,16 +28,16 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [x] xdg-output-unstable-v1
 
 ## Input
-- [x] wl_seat pointer/keyboard/touch (via parent seat)
+- [x] wl_seat pointer/keyboard (via parent seat)
+- [~] wl_seat touch (parent capability forwarded, wl_touch down/up/motion/frame/cancel + shape/orientation v6+, per-contact surface focus, pointer-button emulation for clients without wl_touch, WM TouchBegin focus; touch drag/WM touch gesture capture pending)
 - [x] zwp_pointer_constraints_v1
 - [x] zwp_relative_pointer_v1
 - [x] zwp_pointer_warp_v1
 - [x] zwp_keyboard_shortcuts_inhibit_v1
 - [x] zwp_virtual_keyboard_v1
 - [x] zwlr_virtual_pointer_v1
-- [ ] zwp_tablet_v2 + tablet pad
-- [~] wp_cursor_shape (done), wp_pointer_gestures_v1
-- [ ] zwp_input_method_v2 full flow
+- [~] zwp_tablet_v2 + tablet pad (manager/seat/tablet/tool/pad/group/ring/strip/dial objects, descriptors, tool axes/tip/buttons/frame, pad button/ring/strip/dial/mode events; parent manager binding + forwarding and host-injected path; DRM/libinput tablet devices still use pointer fallback)
+- [x] wp_cursor_shape, wp_pointer_gestures_v1 (swipe/pinch/hold objects on wl_pointer, v1-v3 gating, focused-pointer routing, parent manager binding + forwarding, host-injected path)
 - [x] ext_transient_seat_v1 (empty-capability wl_seat per created seat, ready with global name, global removed on destroy)
 - [ ] touchpad hints (wl_touchpad_hints)
 
@@ -103,3 +104,39 @@ Note: DRM/KMS hardware paths remain TODO(hw) until tested on a machine with a GP
   object with no capabilities; requests for pointer/keyboard/touch raise
   `missing_capability`. Destroying the transient seat destroys bound seat
   resources and removes the global; destroying the manager leaves seats alive.
+- `wl_touch` capability is pushed to bound wl_seat objects when the parent
+  seat advertises touch, when a DRM/libinput touch device appears, or through
+  the native test hook. `wayland_touch.c` owns contact state: down targets the
+  surface under the point (creating a per-contact focus), motion/up/frame/
+  cancel and v6 shape/orientation forward to that client's wl_touch objects,
+  and clients without any wl_touch object get wl_pointer enter/motion/left
+  button emulation. Touch-down queues `WM_EVENT_TOUCH_BEGIN` so the runtime
+  focuses the touched window; DRM libinput touch feeds the same entry points
+  (so down/motion/up/cancel/frame all reach clients). Session lock still only
+  cancels sequences, and compositor-owned touch drag/gesture capture is not
+  ported yet.
+- `wp_pointer_gestures_v1` serves swipe/pinch (v1/v2) and hold (v3) gesture
+  objects created on a wl_pointer; events are only delivered while that
+  pointer has a focused surface. The parent compositor's gesture manager, if
+  present, is bound and its gesture objects forward into the same path.
+- `zwp_tablet_v2` advertises version 2 and keeps a host-side model of
+  tablets, tools and pads. Existing devices are announced to newly bound
+  tablet seats; tool events target the client whose surface is under the tool
+  (proximity in/out, motion, pressure/distance/tilt/rotation/slider/wheel,
+  buttons, tip down/up, frame, descriptor bursts), and a tip-down focuses the
+  hovered window via NetActiveWindow. Pad groups announce buttons, ring,
+  strip and dial, and forward button/ring/strip/dial/mode/enter/leave events.
+  Parent tablet devices are bound and described lazily on their done event;
+  host-injected devices/events are covered by the native roundtrip test.
+- `zwp_text_input_manager_v3` and `zwp_input_method_manager_v2` share one
+  state machine in `wayland_text_input.c`. Text-input focus follows the seat
+  keyboard focus; committed enable/disable and state updates drive the single
+  input method per seat (activate/deactivate, surrounding_text,
+  text_change_cause, content_type, done). Input-method commits apply
+  preedit/commit/delete onto the enabled text input only when the serial
+  matches the number of done events issued, then send the text-input done
+  serial. Keyboard grabs get keymap/modifiers/repeat/key events and divert
+  seat keys while active. Input popup surfaces receive the input_popup role
+  (role conflicts post `role`), receive text_input_rectangle, and are
+  destroyed with their input method; rendering/positioning the popup surface
+  is still pending.

@@ -1,5 +1,5 @@
 /*
- * wayland_extra.c - compatibility globals: xdg-decoration, xdg-activation, cursor-shape, fractional-scale, text-input-v3, toplevel-icon.
+ * wayland_extra.c - compatibility globals: xdg-decoration, xdg-activation, cursor-shape, fractional-scale, toplevel-icon.
  *
  * Split from wayland_host.c; behaviour is unchanged. The private
  * interface shared with the other modules is wayland_host.h.
@@ -197,15 +197,6 @@ void activation_bind(struct wl_client *client, void *data, uint32_t version, uin
 
 /* --- cursor-shape-v1 --- */
 
-/* The generated cursor-shape type table references the tablet-tool interface
- * even though this host has no tablet support (and links no tablet protocol).
- * A weak placeholder satisfies the symbol; a future tablet-v2 protocol would
- * provide the strong definition. */
-__attribute__((weak)) const struct wl_interface zwp_tablet_tool_v2_interface = {
-    "zwp_tablet_tool_v2", 1, 0, NULL, 0, NULL,
-};
-
-
 static void cursor_shape_device_destroy_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     wl_resource_destroy(res);
@@ -319,118 +310,6 @@ void fractional_scale_bind(struct wl_client *client, void *data, uint32_t versio
     struct wl_resource *res = wl_resource_create(client, &wp_fractional_scale_manager_v1_interface, version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(res, &fractional_scale_manager_impl, NULL, NULL);
-}
-
-/* --- text-input-v3 (stub) --- */
-
-typedef struct WmwlTextInput {
-    uint32_t entered_id; /* surface id: never a dangling pointer */
-    int enabled;
-} WmwlTextInput;
-
-static void text_input_resource_destroy(struct wl_resource *res) {
-    free(wl_resource_get_user_data(res));
-}
-
-static void text_input_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
-static void text_input_enable(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    WmwlTextInput *ti = wl_resource_get_user_data(res);
-    if (ti != NULL) ti->enabled = 1;
-}
-
-static void text_input_disable(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    WmwlTextInput *ti = wl_resource_get_user_data(res);
-    if (ti == NULL || !ti->enabled) return;
-    ti->enabled = 0;
-    if (ti->entered_id != 0) {
-        WmwlSurface *old = surface_by_id(&g_host, ti->entered_id);
-        if (old != NULL && old->resource != NULL) zwp_text_input_v3_send_leave(res, old->resource);
-        ti->entered_id = 0;
-    }
-    zwp_text_input_v3_send_done(res, wl_display_next_serial(g_host.display));
-}
-
-static void text_input_set_surrounding(struct wl_client *client, struct wl_resource *res,
-                                      const char *text, int32_t cursor, int32_t anchor) {
-    (void)client; (void)res; (void)text; (void)cursor; (void)anchor;
-}
-
-static void text_input_set_change_cause(struct wl_client *client, struct wl_resource *res, uint32_t cause) {
-    (void)client; (void)res; (void)cause;
-}
-
-static void text_input_set_content_type(struct wl_client *client, struct wl_resource *res,
-                                       uint32_t hint, uint32_t purpose) {
-    (void)client; (void)res; (void)hint; (void)purpose;
-}
-
-static void text_input_set_cursor_rect(struct wl_client *client, struct wl_resource *res,
-                                      int32_t x, int32_t y, int32_t w, int32_t h) {
-    (void)client; (void)res; (void)x; (void)y; (void)w; (void)h;
-}
-
-/* Minimal IME stub: announce the focused surface on commit and answer with
- * done. Preedit/commit strings are not produced (TODO: real IME support). */
-static void text_input_commit(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    WmwlTextInput *ti = wl_resource_get_user_data(res);
-    WmwlHost *h = &g_host;
-    if (ti == NULL || !ti->enabled) return;
-    WmwlSurface *s = h->focused;
-    if (s != NULL && ti->entered_id != s->id) {
-        if (ti->entered_id != 0) {
-            WmwlSurface *old = surface_by_id(h, ti->entered_id);
-            if (old != NULL && old->resource != NULL) zwp_text_input_v3_send_leave(res, old->resource);
-        }
-        zwp_text_input_v3_send_enter(res, s->resource);
-        ti->entered_id = s->id;
-    }
-    zwp_text_input_v3_send_done(res, wl_display_next_serial(h->display));
-}
-
-static const struct zwp_text_input_v3_interface text_input_impl = {
-    .destroy = text_input_destroy_req,
-    .enable = text_input_enable,
-    .disable = text_input_disable,
-    .set_surrounding_text = text_input_set_surrounding,
-    .set_text_change_cause = text_input_set_change_cause,
-    .set_content_type = text_input_set_content_type,
-    .set_cursor_rectangle = text_input_set_cursor_rect,
-    .commit = text_input_commit,
-};
-
-static void text_input_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
-static void text_input_manager_get(struct wl_client *client, struct wl_resource *res,
-                                   uint32_t id, struct wl_resource *seat) {
-    (void)seat;
-    struct wl_resource *r = wl_resource_create(client, &zwp_text_input_v3_interface,
-                                              wl_resource_get_version(res), id);
-    if (r == NULL) { wl_client_post_no_memory(client); return; }
-    WmwlTextInput *ti = calloc(1, sizeof *ti);
-    if (ti == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
-    wl_resource_set_implementation(r, &text_input_impl, ti, text_input_resource_destroy);
-}
-
-static const struct zwp_text_input_manager_v3_interface text_input_manager_impl = {
-    .destroy = text_input_manager_destroy_req,
-    .get_text_input = text_input_manager_get,
-};
-
-void text_input_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
-    (void)data;
-    struct wl_resource *res = wl_resource_create(client, &zwp_text_input_manager_v3_interface, version, id);
-    if (res == NULL) { wl_client_post_no_memory(client); return; }
-    wl_resource_set_implementation(res, &text_input_manager_impl, NULL, NULL);
 }
 
 /* --- xdg-toplevel-icon-v1 --- */

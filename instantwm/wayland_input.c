@@ -139,7 +139,7 @@ void send_keymap_to(WmwlHost *h, struct wl_resource *kbd) {
 /* Effective keyboard focus: the session lock surface while locked, the grab
  * popup while a popup grab is active, an interactive layer-shell menu while
  * one owns the keyboard, else the WM's focused window. */
-static WmwlSurface *input_keyboard_target(WmwlHost *h) {
+WmwlSurface *input_keyboard_target(WmwlHost *h) {
     if (h->session_lock != NULL) return h->lock_focus;
     if (h->popup_grab != NULL) return h->popup_grab;
     if (h->layer_kbd_id != 0) {
@@ -348,6 +348,8 @@ static WmwlSurface *input_pointer_target(WmwlHost *h) {
  * run later in the destroy path cannot marshal leave with a NULL surface. */
 void surface_focus_leave(WmwlHost *h, WmwlSurface *s) {
     if (s->resource == NULL) return;
+    touch_surface_gone(h, s);
+    text_input_surface_gone(h, s);
     uint32_t serial = wl_display_next_serial(h->display);
     WmwlKbd *k;
     wl_list_for_each(k, &h->keyboard_resources, link) {
@@ -368,6 +370,7 @@ void surface_focus_leave(WmwlHost *h, WmwlSurface *s) {
 void keyboard_focus_update(WmwlHost *h) {
     WmwlKbd *k;
     WmwlSurface *target = input_keyboard_target(h);
+    if (h->session_lock != NULL && h->session_lock->active) touch_lock_reset(h);
     wl_list_for_each(k, &h->keyboard_resources, link) {
         struct wl_client *cl = wl_resource_get_client(k->resource);
         WmwlSurface *want = NULL;
@@ -388,6 +391,7 @@ void keyboard_focus_update(WmwlHost *h) {
         }
         k->focused = want;
     }
+    text_input_focus_update(h, target);
 }
 
 /* Pointer enter/leave/motion per pointer resource. Lock surfaces and grab
@@ -559,6 +563,7 @@ void modifiers_send(WmwlHost *h) {
                                   h->mods_depressed, h->mods_latched,
                                   h->mods_locked, h->mods_group);
     }
+    im_keyboard_grab_modifiers(h);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -602,6 +607,7 @@ static void pointer_resource_destroy(struct wl_resource *res) {
     WmwlPtr *p = wl_resource_get_user_data(res);
     if (p == NULL) return;
     relative_ptrs_pointer_gone(p);
+    gestures_pointer_gone(p);
     wl_list_remove(&p->link);
     free(p);
 }
@@ -609,6 +615,20 @@ static void pointer_resource_destroy(struct wl_resource *res) {
 static void touch_release_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     wl_resource_destroy(res);
+}
+
+static void seat_caps_send(WmwlHost *h, struct wl_resource *res) {
+    uint32_t caps = WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD;
+    if (h != NULL && h->touch_available) caps |= WL_SEAT_CAPABILITY_TOUCH;
+    wl_seat_send_capabilities(res, caps);
+}
+
+void seat_capabilities_update(WmwlHost *h) {
+    if (h == NULL) return;
+    WmwlSeatRes *sr;
+    wl_list_for_each(sr, &h->seat_resources, link) {
+        seat_caps_send(h, sr->resource);
+    }
 }
 
 static const struct wl_touch_interface touch_impl = {
@@ -622,8 +642,13 @@ static void touch_resource_destroy(struct wl_resource *res) {
     free(t);
 }
 
+static WmwlHost *seat_res_host(struct wl_resource *res) {
+    WmwlSeatRes *sr = wl_resource_get_user_data(res);
+    return sr != NULL && sr->host != NULL ? sr->host : &g_host;
+}
+
 static void seat_get_pointer(struct wl_client *client, struct wl_resource *res, uint32_t id) {
-    WmwlHost *h = wl_resource_get_user_data(res);
+    WmwlHost *h = seat_res_host(res);
     struct wl_resource *r = wl_resource_create(client, &wl_pointer_interface,
                                               wl_resource_get_version(res), id);
     if (r == NULL) {
@@ -653,7 +678,7 @@ static void seat_get_pointer(struct wl_client *client, struct wl_resource *res, 
 }
 
 static void seat_get_keyboard(struct wl_client *client, struct wl_resource *res, uint32_t id) {
-    WmwlHost *h = wl_resource_get_user_data(res);
+    WmwlHost *h = seat_res_host(res);
     struct wl_resource *r = wl_resource_create(client, &wl_keyboard_interface,
                                               wl_resource_get_version(res), id);
     if (r == NULL) {
@@ -682,6 +707,7 @@ static void seat_get_keyboard(struct wl_client *client, struct wl_resource *res,
 }
 
 static void seat_get_touch(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    WmwlHost *h = seat_res_host(res);
     struct wl_resource *r = wl_resource_create(client, &wl_touch_interface,
                                               wl_resource_get_version(res), id);
     if (r == NULL) {
@@ -691,10 +717,15 @@ static void seat_get_touch(struct wl_client *client, struct wl_resource *res, ui
     WmwlTouch *t = calloc(1, sizeof *t);
     if (t == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
     t->resource = r;
-    wl_list_insert(&g_host.touch_resources, &t->link);
+    wl_list_insert(&h->touch_resources, &t->link);
     wl_resource_set_implementation(r, &touch_impl, t, touch_resource_destroy);
-    /* No touch capability is advertised; the object is accepted but silent
-     * until one exists (then lock transitions cancel its sequences). */
+}
+
+static void seat_resource_destroy(struct wl_resource *res) {
+    WmwlSeatRes *sr = wl_resource_get_user_data(res);
+    if (sr == NULL) return;
+    wl_list_remove(&sr->link);
+    free(sr);
 }
 
 static void seat_release_req(struct wl_client *client, struct wl_resource *res) {
@@ -710,14 +741,23 @@ static const struct wl_seat_interface seat_impl = {
 };
 
 void seat_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
-    (void)data;
+    WmwlHost *h = data != NULL ? data : &g_host;
     struct wl_resource *res = wl_resource_create(client, &wl_seat_interface, version, id);
     if (res == NULL) {
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(res, &seat_impl, &g_host, NULL);
-    wl_seat_send_capabilities(res, WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
+    WmwlSeatRes *sr = calloc(1, sizeof *sr);
+    if (sr == NULL) {
+        wl_resource_destroy(res);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    sr->resource = res;
+    sr->host = h;
+    wl_list_insert(&h->seat_resources, &sr->link);
+    wl_resource_set_implementation(res, &seat_impl, sr, seat_resource_destroy);
+    seat_caps_send(h, res);
     if (version >= 2) wl_seat_send_name(res, "seat0");
 }
 void xkb_teardown(WmwlHost *h) {

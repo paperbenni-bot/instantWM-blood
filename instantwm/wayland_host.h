@@ -325,6 +325,10 @@ enum {
     WM_EVENT_RANDR_SCREEN_CHANGE = 18,
     WM_EVENT_RANDR_NOTIFY = 19,
     WM_EVENT_RAW_MOTION = 20,
+    /* Touch down/up shared by nested parent touch and DRM/libinput touch.
+     * WM_EVENT_TOUCH_BEGIN focuses the touched window in the runtime. */
+    WM_EVENT_TOUCH_BEGIN = 21,
+    WM_EVENT_TOUCH_END = 22,
 };
 
 /* Props flags (WM_PROP_* in wayland.blood). */
@@ -481,6 +485,8 @@ struct WmwlSurface {
 
     uint32_t id;
     int role;
+    /* zwp_input_popup_surface_v2 owns this surface's role. */
+    int input_popup_role;
 
     WmwlBuffer *buffer;       /* attached, holds the busy ref */
     int32_t bw, bh;           /* buffer size */
@@ -698,6 +704,28 @@ typedef struct WmwlTouch {
     struct wl_list link;
 } WmwlTouch;
 
+/* One seat resource bound by an inner client: seat capability changes
+ * (parent touch appearing/disappearing, DRM touch devices, tests) are pushed
+ * to every bound seat object. */
+typedef struct WmwlSeatRes {
+    struct wl_resource *resource;
+    WmwlHost *host;
+    struct wl_list link;
+} WmwlSeatRes;
+
+/* Active touch point tracked across down/motion/up/frame/cancel. The surface
+ * id is resolved on each event: surface ids are never reused, and a destroyed
+ * surface cancels its points in touch_surface_gone(). */
+#define WM_TOUCH_MAX_POINTS 16
+typedef struct WmwlTouchPoint {
+    int active;
+    int32_t id;
+    uint32_t surface_id;
+    double x, y;             /* host global coordinates */
+    int pointer_emulated;    /* client had no wl_touch: pointer fallback */
+    uint32_t time;
+} WmwlTouchPoint;
+
 typedef struct WmwlOutputRes {
     struct wl_resource *resource;
     struct wl_list link;
@@ -891,6 +919,7 @@ struct WmwlHost {
     struct wl_list pointer_resources;
     struct wl_list output_resources;
     struct wl_list touch_resources;
+    struct wl_list seat_resources;
     struct wl_list relative_pointers;
 
     /* clipboard / primary selection / drag-and-drop */
@@ -993,7 +1022,12 @@ struct WmwlHost {
     struct wl_seat *host_seat;
     struct wl_keyboard *host_keyboard;
     struct wl_pointer *host_pointer;
+    struct wl_touch *host_touch;
     uint32_t host_seat_caps;
+    /* Touch capability on our own seat: set from the parent wl_seat (nested),
+     * from libinput touch devices (DRM) or by the native test hook. */
+    int touch_available;
+    WmwlTouchPoint touch_points[WM_TOUCH_MAX_POINTS];
     struct wl_surface *host_surface;
     struct xdg_surface *host_xdg_surface;
     struct xdg_toplevel *host_toplevel;
@@ -1308,6 +1342,91 @@ void key_send_to_focus(WmwlHost *h, uint32_t evdev_code, int pressed);
 int key_policy_defer(WmwlHost *h, uint32_t evdev_code, int pressed);
 void modifiers_send(WmwlHost *h);
 void seat_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+void seat_capabilities_update(WmwlHost *h);
+/* Touch focusing/delivery (wayland_touch.c). Parent wl_touch and DRM libinput
+ * both feed these; inner wl_touch resources receive version-gated events and
+ * clients without wl_touch get pointer-button emulation. */
+void host_touch_down(WmwlHost *h, int32_t id, uint32_t time, double x, double y);
+void host_touch_motion(WmwlHost *h, int32_t id, uint32_t time, double x, double y);
+void host_touch_up(WmwlHost *h, int32_t id, uint32_t time);
+void host_touch_frame(WmwlHost *h);
+void host_touch_cancel(WmwlHost *h);
+void host_touch_shape(WmwlHost *h, int32_t id, wl_fixed_t major, wl_fixed_t minor);
+void host_touch_orientation(WmwlHost *h, int32_t id, wl_fixed_t orientation);
+void touch_surface_gone(WmwlHost *h, WmwlSurface *s);
+void touch_lock_reset(WmwlHost *h);
+void text_input_focus_update(WmwlHost *h, WmwlSurface *target);
+void text_input_surface_gone(WmwlHost *h, WmwlSurface *s);
+int im_keyboard_grab_active(WmwlHost *h);
+void im_keyboard_grab_key(WmwlHost *h, uint32_t evdev, int pressed, uint32_t time);
+void im_keyboard_grab_modifiers(WmwlHost *h);
+void gestures_register(WmwlHost *h);
+void gestures_teardown(WmwlHost *h);
+void gestures_host_global(WmwlHost *h, struct wl_registry *reg, uint32_t name, uint32_t version);
+void gestures_host_attach(WmwlHost *h);
+void gestures_host_disconnect(WmwlHost *h);
+void gestures_pointer_gone(WmwlPtr *p);
+void host_gesture_swipe_begin(WmwlHost *h, uint32_t time, uint32_t fingers);
+void host_gesture_swipe_update(WmwlHost *h, uint32_t time, wl_fixed_t dx, wl_fixed_t dy);
+void host_gesture_swipe_end(WmwlHost *h, uint32_t time, int cancelled);
+void host_gesture_pinch_begin(WmwlHost *h, uint32_t time, uint32_t fingers);
+void host_gesture_pinch_update(WmwlHost *h, uint32_t time, wl_fixed_t dx, wl_fixed_t dy,
+                               wl_fixed_t scale, wl_fixed_t rotation);
+void host_gesture_pinch_end(WmwlHost *h, uint32_t time, int cancelled);
+void host_gesture_hold_begin(WmwlHost *h, uint32_t time, uint32_t fingers);
+void host_gesture_hold_end(WmwlHost *h, uint32_t time, int cancelled);
+void tablet_register(WmwlHost *h);
+void tablet_teardown(WmwlHost *h);
+void tablet_host_disconnect(WmwlHost *h);
+void tablet_host_global(WmwlHost *h, struct wl_registry *reg, uint32_t name, uint32_t version);
+void tablet_host_attach(WmwlHost *h);
+int32_t host_tablet_add(WmwlHost *h, const char *name, uint32_t vid, uint32_t pid,
+                        const char *path, uint32_t bustype);
+int32_t host_tablet_tool_add(WmwlHost *h, uint32_t type, uint64_t serial,
+                             uint64_t wacom_id, uint32_t caps_mask);
+int32_t host_tablet_pad_add(WmwlHost *h, const char *path, uint32_t buttons,
+                            int has_ring, int has_strip, int has_dial);
+void host_tablet_tool_proximity_in(WmwlHost *h, int tool_idx, int tablet_idx,
+                                   double x, double y, uint32_t time);
+void host_tablet_tool_proximity_out(WmwlHost *h, int tool_idx, uint32_t time);
+void host_tablet_tool_motion(WmwlHost *h, int tool_idx, uint32_t time, double x, double y);
+void host_tablet_tool_down(WmwlHost *h, int tool_idx, uint32_t time);
+void host_tablet_tool_up(WmwlHost *h, int tool_idx, uint32_t time);
+void host_tablet_tool_pressure(WmwlHost *h, int tool_idx, uint32_t pressure);
+void host_tablet_tool_distance(WmwlHost *h, int tool_idx, uint32_t distance);
+void host_tablet_tool_tilt(WmwlHost *h, int tool_idx, wl_fixed_t tx, wl_fixed_t ty);
+void host_tablet_tool_rotation(WmwlHost *h, int tool_idx, wl_fixed_t deg);
+void host_tablet_tool_slider(WmwlHost *h, int tool_idx, int32_t position);
+void host_tablet_tool_wheel(WmwlHost *h, int tool_idx, wl_fixed_t degrees, int32_t clicks);
+void host_tablet_tool_button(WmwlHost *h, int tool_idx, uint32_t button, int pressed);
+void host_tablet_tool_frame(WmwlHost *h, int tool_idx, uint32_t time);
+void host_tablet_pad_button(WmwlHost *h, int pad_idx, uint32_t time, uint32_t button,
+                            int pressed);
+void host_tablet_pad_enter(WmwlHost *h, int pad_idx, uint32_t time);
+void host_tablet_pad_leave(WmwlHost *h, int pad_idx, uint32_t time);
+void host_tablet_pad_ring_source(WmwlHost *h, int pad_idx, uint32_t source);
+void host_tablet_pad_ring_angle(WmwlHost *h, int pad_idx, wl_fixed_t degrees);
+void host_tablet_pad_ring_stop(WmwlHost *h, int pad_idx);
+void host_tablet_pad_ring_frame(WmwlHost *h, int pad_idx, uint32_t time);
+void host_tablet_pad_strip_source(WmwlHost *h, int pad_idx, uint32_t source);
+void host_tablet_pad_strip_position(WmwlHost *h, int pad_idx, uint32_t position);
+void host_tablet_pad_strip_stop(WmwlHost *h, int pad_idx);
+void host_tablet_pad_strip_frame(WmwlHost *h, int pad_idx, uint32_t time);
+void host_tablet_pad_dial_delta(WmwlHost *h, int pad_idx, int32_t value120);
+void host_tablet_pad_dial_frame(WmwlHost *h, int pad_idx, uint32_t time);
+void host_tablet_pad_mode(WmwlHost *h, int pad_idx, uint32_t time, uint32_t mode);
+void text_input_register(WmwlHost *h);
+void text_input_teardown(WmwlHost *h);
+WmwlSurface *input_keyboard_target(WmwlHost *h);
+void im_keyboard_grab_keymap(WmwlHost *h);
+void input_protocols_register(WmwlHost *h);
+void input_protocols_teardown(WmwlHost *h);
+int32_t wmwl_test_set_touch_capable(uint64_t handle, int32_t on);
+int32_t wmwl_test_touch(uint64_t handle);
+int32_t wmwl_test_gestures(uint64_t handle);
+int32_t wmwl_test_tablet(uint64_t handle);
+int32_t wmwl_test_text_input(uint64_t handle);
+int32_t wmwl_test_input_protocol_globals(uint64_t handle);
 void xkb_teardown(WmwlHost *h);
 int32_t wmwl_pointer_location(uint64_t handle, WmwlPoint *out);
 uint32_t wmwl_numlock_mask(uint64_t handle);
@@ -1378,7 +1497,6 @@ void activation_bind(struct wl_client *client, void *data, uint32_t version, uin
 void cursor_shape_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void fractional_scale_update_all(WmwlHost *h);
 void fractional_scale_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
-void text_input_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void toplevel_icon_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 int32_t wmwl_test_cursor_shape(uint32_t shape);
 uint32_t wmwl_test_cursor_kind(uint32_t shape);

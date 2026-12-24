@@ -38,11 +38,15 @@ model/runtime regression test; mark UX questions for the user before encoding.
   reconfigured bars on output changes.
 - **Keyboard layout**: call backend `set_keyboard_layout` instead of spawning
   `setxkbmap` on Wayland/DRM; init on startup and reload.
-- **Wayland input/protocol surface**: touch delivery/emulation and WM gesture
-  capture, tablet-v2/pad, pointer gestures, input-method-v2, transient seat,
-  touchpad hints; remaining globals (`ext_workspace`, gamma, drm-lease,
-  image-copy-capture, security-context); finish output-management wiring and
-  toplevel-icon display.
+- **Wayland input/protocol surface** (progress in `wt/wlinput`): touch
+  delivery/capability/focus/pointer emulation, pointer gestures, tablet-v2
+  objects/events with parent forwarding + host test path, and the
+  text-input-v3 + input-method-v2 state machine (including keyboard grab and
+  popup rectangle) are implemented. Remaining: WM touch drag/gesture capture,
+  compositing/positioning input-method popup surfaces, DRM/libinput tablet
+  devices through tablet-v2, touchpad hints, transient seat (landed),
+  remaining globals (`ext_workspace`, gamma, drm-lease, image-copy-capture,
+  security-context); finish output-management wiring and toplevel-icon display.
 - **Systray/menus/bar**: embedded `StatusNotifierWatcher`, `menu_backend` /
   instantmenu tray host, theme-first icon preference, XEmbed width reservation;
   pointer row selection for in-process choosers and intercept menu spawns on
@@ -88,9 +92,10 @@ handling that the normal happy-path apps never exercise.
 
 - DRM/KMS hardware verification (`TODO(hw)`: no GPU on this machine; policy
   is tested).
-- Unchecked Wayland protocols in `PROTOCOLS.md` (tablet-v2, input-method-v2
-  full flow, wlr-gamma-control, wp_drm_lease, touchpad hints,
-  ext_image_copy_capture, security-context, transient seat if not landed).
+- Unchecked/partial Wayland protocols in `PROTOCOLS.md` (tablet-v2 DRM
+  libinput device wiring + parent path hardware check, input-method-v2 popup
+  surface compositing, wlr-gamma-control, wp_drm_lease, touchpad hints,
+  ext_image_copy_capture, security-context, WM touch gesture capture).
 - TECH-DEBT W6 (structural splits after W4/W5), remaining C-AUDIT waves
   (7+ after wave 6 selection/DnD).
 - `blood lint` clusters: 173 `unwired_export` entries and the remaining

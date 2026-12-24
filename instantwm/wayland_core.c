@@ -326,7 +326,10 @@ static void host_disconnect(WmwlHost *h) {
     if (h->host_toplevel != NULL) { xdg_toplevel_destroy(h->host_toplevel); h->host_toplevel = NULL; }
     if (h->host_xdg_surface != NULL) { xdg_surface_destroy(h->host_xdg_surface); h->host_xdg_surface = NULL; }
     if (h->host_surface != NULL) { wl_surface_destroy(h->host_surface); h->host_surface = NULL; }
+    gestures_host_disconnect(h);
+    tablet_host_disconnect(h);
     if (h->host_pointer != NULL) { wl_pointer_destroy(h->host_pointer); h->host_pointer = NULL; }
+    if (h->host_touch != NULL) { wl_touch_destroy(h->host_touch); h->host_touch = NULL; }
     if (h->host_keyboard != NULL) { wl_keyboard_destroy(h->host_keyboard); h->host_keyboard = NULL; }
     if (h->host_seat != NULL) { wl_seat_destroy(h->host_seat); h->host_seat = NULL; }
     if (h->host_output != NULL) { wl_output_destroy(h->host_output); h->host_output = NULL; }
@@ -358,12 +361,14 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     h->activation_global = wl_global_create(h->display, &xdg_activation_v1_interface, 1, h, activation_bind);
     h->cursor_shape_global = wl_global_create(h->display, &wp_cursor_shape_manager_v1_interface, 1, h, cursor_shape_bind);
     h->fractional_scale_global = wl_global_create(h->display, &wp_fractional_scale_manager_v1_interface, 1, h, fractional_scale_bind);
-    h->text_input_global = wl_global_create(h->display, &zwp_text_input_manager_v3_interface, 1, h, text_input_bind);
     workspace_register(h);
     toplevel_icon_register(h);
     transient_seat_register(h);
     dmabuf_register(h);
     input_ext_register(h);
+    gestures_register(h);
+    tablet_register(h);
+    text_input_register(h);
     desktop_ext_register(h);
     data_control_register(h);
     toplevel_ext_register(h);
@@ -391,6 +396,9 @@ static void display_teardown(WmwlHost *h) {
     wl_display_destroy(h->display);
     h->display = NULL;
     h->loop = NULL;
+    gestures_teardown(h);
+    tablet_teardown(h);
+    text_input_teardown(h);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -422,6 +430,7 @@ static void host_reset(WmwlHost *h) {
     wl_list_init(&h->pointer_resources);
     wl_list_init(&h->output_resources);
     wl_list_init(&h->touch_resources);
+    wl_list_init(&h->seat_resources);
     wl_list_init(&h->relative_pointers);
     wl_list_init(&h->data_sources);
     wl_list_init(&h->data_devices);

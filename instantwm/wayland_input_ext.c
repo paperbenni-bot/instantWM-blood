@@ -412,6 +412,7 @@ static void vkbd_keymap(struct wl_client *client, struct wl_resource *res,
     keymap_set(h, km);
     WmwlKbd *k;
     wl_list_for_each(k, &h->keyboard_resources, link) send_keymap_to(h, k->resource);
+    im_keyboard_grab_keymap(h);
 }
 
 static void vkbd_key(struct wl_client *client, struct wl_resource *res,

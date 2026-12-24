@@ -8,6 +8,9 @@
 #define _GNU_SOURCE
 #include "wayland_host.h"
 
+#include "pointer-gestures-unstable-v1-client-protocol.h"
+#include "tablet-v2-client-protocol.h"
+
 /* ------------------------------------------------------------------------- */
 /* Extra protocol globals                                                     */
 /* ------------------------------------------------------------------------- */
@@ -24,10 +27,9 @@
  *   (arrow/crosshair/move/hand/v-arrows/h-arrows).
  * - fractional-scale-v1: preferred_scale = output scale * 120 (the protocol's
  *   fixed-point unit), refreshed when the parent output scale changes.
- * - text-input-v3: a stub. The manager and objects are advertised, enable/
- *   disable/commit are tracked and enter/leave/done are sent so IME-aware
- *   clients do not warn; actual IME processing (preedit/commit) is not
- *   implemented (TODO).
+ * - text-input-v3 + input-method-v2: real enable/commit state machine and
+ *   input-method flow (wayland_text_input.c); popup surfaces get role and
+ *   text_input_rectangle but are not composited/positioned yet.
  * - xdg-toplevel-icon-v1: accepted (icon name/buffers) but icons are not
  *   displayed anywhere yet.
  *
@@ -86,6 +88,10 @@ static void host_registry_global(void *data, struct wl_registry *reg, uint32_t n
          * dropped by libwayland and never replayed, which would leave the
          * nested session with no pointer and no keyboard at all. */
         wl_seat_add_listener(h->host_seat, &host_seat_listener, h);
+    } else if (strcmp(iface, zwp_pointer_gestures_v1_interface.name) == 0) {
+        gestures_host_global(h, reg, name, version);
+    } else if (strcmp(iface, zwp_tablet_manager_v2_interface.name) == 0) {
+        tablet_host_global(h, reg, name, version);
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
         /* First output only: the nested host has one output. Scale events
          * arrive on it and are forwarded to our clients. */
@@ -310,6 +316,10 @@ void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
     xkb_state_update_key(h->xkb_state, kc, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
     uint32_t mods = x11_mods_of(h->xkb_state);
     idle_activity(h);
+    if (im_keyboard_grab_active(h)) {
+        im_keyboard_grab_key(h, evdev, pressed, now_ms());
+        return;
+    }
     /* While locked, the lock client owns the keyboard: forward only. */
     if (h->session_lock != NULL) {
         key_send_to_focus(h, evdev, pressed);
@@ -461,6 +471,7 @@ static void host_kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, 
         /* clients need the new keymap too */
         WmwlKbd *k;
         wl_list_for_each(k, &h->keyboard_resources, link) send_keymap_to(h, k->resource);
+        im_keyboard_grab_keymap(h);
     }
 }
 
@@ -582,6 +593,59 @@ static const struct wl_pointer_listener host_pointer_listener = {
     .axis_relative_direction = host_ptr_axis_relative_direction,
 };
 
+/* --- parent touch listener --- */
+
+static void host_touch_down_cb(void *data, struct wl_touch *touch, uint32_t serial,
+                               uint32_t time, struct wl_surface *surface, int32_t id,
+                               wl_fixed_t x, wl_fixed_t y) {
+    (void)touch; (void)serial; (void)surface;
+    host_touch_down(data, id, time, wl_fixed_to_double(x), wl_fixed_to_double(y));
+}
+
+static void host_touch_up_cb(void *data, struct wl_touch *touch, uint32_t serial,
+                             uint32_t time, int32_t id) {
+    (void)touch; (void)serial;
+    host_touch_up(data, id, time);
+}
+
+static void host_touch_motion_cb(void *data, struct wl_touch *touch, uint32_t time,
+                                 int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    (void)touch;
+    host_touch_motion(data, id, time, wl_fixed_to_double(x), wl_fixed_to_double(y));
+}
+
+static void host_touch_frame_cb(void *data, struct wl_touch *touch) {
+    (void)touch;
+    host_touch_frame(data);
+}
+
+static void host_touch_cancel_cb(void *data, struct wl_touch *touch) {
+    (void)touch;
+    host_touch_cancel(data);
+}
+
+static void host_touch_shape_cb(void *data, struct wl_touch *touch, int32_t id,
+                                wl_fixed_t major, wl_fixed_t minor) {
+    (void)touch;
+    host_touch_shape(data, id, major, minor);
+}
+
+static void host_touch_orientation_cb(void *data, struct wl_touch *touch, int32_t id,
+                                      wl_fixed_t orientation) {
+    (void)touch;
+    host_touch_orientation(data, id, orientation);
+}
+
+static const struct wl_touch_listener host_touch_listener = {
+    .down = host_touch_down_cb,
+    .up = host_touch_up_cb,
+    .motion = host_touch_motion_cb,
+    .frame = host_touch_frame_cb,
+    .cancel = host_touch_cancel_cb,
+    .shape = host_touch_shape_cb,
+    .orientation = host_touch_orientation_cb,
+};
+
 static void host_output_geometry(void *data, struct wl_output *o, int32_t x, int32_t y,
                                  int32_t pw, int32_t ph, int32_t subpixel,
                                  const char *make, const char *model, int32_t transform) {
@@ -632,8 +696,11 @@ static const struct wl_output_listener host_output_listener = {
 static void host_seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
     WmwlHost *h = data;
     h->host_seat_caps = caps;
-    NESTED_DEBUG("seat capabilities 0x%x (keyboard=%d pointer=%d)\n", caps,
-                 (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0, (caps & WL_SEAT_CAPABILITY_POINTER) != 0);
+    int touch = (caps & WL_SEAT_CAPABILITY_TOUCH) != 0;
+    h->touch_available = touch;
+    NESTED_DEBUG("seat capabilities 0x%x (keyboard=%d pointer=%d touch=%d)\n", caps,
+                 (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0,
+                 (caps & WL_SEAT_CAPABILITY_POINTER) != 0, touch);
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && h->host_keyboard == NULL) {
         h->host_keyboard = wl_seat_get_keyboard(seat);
         wl_keyboard_add_listener(h->host_keyboard, &host_keyboard_listener, h);
@@ -642,6 +709,13 @@ static void host_seat_capabilities(void *data, struct wl_seat *seat, uint32_t ca
         h->host_pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(h->host_pointer, &host_pointer_listener, h);
     }
+    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && h->host_touch == NULL) {
+        h->host_touch = wl_seat_get_touch(seat);
+        wl_touch_add_listener(h->host_touch, &host_touch_listener, h);
+    }
+    seat_capabilities_update(h);
+    if (h->host_pointer != NULL) gestures_host_attach(h);
+    tablet_host_attach(h);
 }
 
 static void host_seat_name(void *data, struct wl_seat *seat, const char *name) {
