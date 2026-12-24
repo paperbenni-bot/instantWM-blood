@@ -110,6 +110,29 @@ test "xwayland selection clear from the owning side keeps the copy" {
     assert o2 == SelectionOwner.None && a2 == SelectionAction.Nothing
 }
 
+test "xwayland selection step code decoding" {
+    // Valid wire codes decode to the enum transition packed for the hook.
+    assert selection_step_code(XWL_SEL_OWNER_NONE, XWL_SEL_EV_X11_CHANGED)
+        == selection_step_pack(SelectionOwner.X11, SelectionAction.ReadX11)
+    assert selection_step_code(XWL_SEL_OWNER_X11, XWL_SEL_EV_X11_CHANGED)
+        == selection_step_pack(SelectionOwner.X11, SelectionAction.IgnoreEcho)
+    assert selection_step_code(XWL_SEL_OWNER_X11, XWL_SEL_EV_WAYLAND_CHANGED)
+        == selection_step_pack(SelectionOwner.Wayland, SelectionAction.ServeX11)
+    assert selection_step_code(XWL_SEL_OWNER_WAYLAND, XWL_SEL_EV_WAYLAND_CHANGED)
+        == selection_step_pack(SelectionOwner.Wayland, SelectionAction.IgnoreEcho)
+    assert selection_step_code(XWL_SEL_OWNER_WAYLAND, XWL_SEL_EV_WAYLAND_CLEARED)
+        == selection_step_pack(SelectionOwner.None, SelectionAction.ClearBoth)
+    assert selection_step_code(XWL_SEL_OWNER_X11, XWL_SEL_EV_X11_CLEARED)
+        == selection_step_pack(SelectionOwner.None, SelectionAction.Nothing)
+    // Unknown owners normalize to None; unknown events leave the owner alone.
+    assert selection_step_code(9u32, XWL_SEL_EV_X11_CHANGED)
+        == selection_step_pack(SelectionOwner.X11, SelectionAction.ReadX11)
+    assert selection_step_code(9u32, 9u32)
+        == selection_step_pack(SelectionOwner.None, SelectionAction.Nothing)
+    assert selection_step_code(XWL_SEL_OWNER_X11, 9u32)
+        == selection_step_pack(SelectionOwner.X11, SelectionAction.Nothing)
+}
+
 // ---------------------------------------------------------------------------
 // _NET_WM_STATE decoding
 // ---------------------------------------------------------------------------
@@ -205,6 +228,52 @@ test "xwayland net wm state decoding matches the runtime slots" {
             == ((1u64 << 16u64) | (2u64 << 24u64) | (3u64 << 8u64) | 2u64)
         // Note slot 0 has no state effect; an invalid action decodes to zero.
         assert XwlHost.test_net_wm_state(7u32, fullscreen, modal, modal, max_v, max_h, fullscreen) == 0u64
+    }
+}
+
+test "xwayland selection bridge agrees with selection_step" {
+    provide { WlHost, XwlHost } {
+        let _ = host_hooks_install()
+        let owners: [u32; 4] = [0u32, 1u32, 2u32, 3u32]
+        let events: [u32; 5] = [0u32, 1u32, 2u32, 3u32, 9u32]
+        let oi: u64 = 0u64
+        while oi < 4u64 {
+            let ocode = owners[oi]
+            let ei: u64 = 0u64
+            while ei < 5u64 {
+                let ev = events[ei]
+                // Enum-level reference for valid codes; the wire decoder for
+                // malformed ones (owner 3, event 9).
+                let want = if ocode <= 2u32 && ev <= 3u32 {
+                    let owner = match ocode {
+                        1u32 => SelectionOwner.X11,
+                        2u32 => SelectionOwner.Wayland,
+                        _ => SelectionOwner.None,
+                    }
+                    let (next, act) = match ev {
+                        0u32 => selection_step(owner, .X11OwnerChanged),
+                        1u32 => selection_step(owner, .X11Cleared),
+                        2u32 => selection_step(owner, .WaylandOwnerChanged),
+                        _ => selection_step(owner, .WaylandCleared),
+                    }
+                    selection_step_pack(next, act)
+                } else {
+                    selection_step_code(ocode, ev)
+                }
+                assert XwlHost.test_selection_step(ocode, ev) == want
+                assert XwlHost.test_selection_step_fallback(ocode, ev) == want
+                assert selection_step_code(ocode, ev) == want
+                ei += 1u64
+            }
+            oi += 1u64
+        }
+        // A concrete bridge sequence: X11 owner -> Wayland push -> cleared.
+        assert XwlHost.test_selection_step(XWL_SEL_OWNER_NONE, XWL_SEL_EV_X11_CHANGED)
+            == selection_step_pack(SelectionOwner.X11, SelectionAction.ReadX11)
+        assert XwlHost.test_selection_step(XWL_SEL_OWNER_X11, XWL_SEL_EV_WAYLAND_CHANGED)
+            == selection_step_pack(SelectionOwner.Wayland, SelectionAction.ServeX11)
+        assert XwlHost.test_selection_step(XWL_SEL_OWNER_WAYLAND, XWL_SEL_EV_WAYLAND_CLEARED)
+            == selection_step_pack(SelectionOwner.None, SelectionAction.ClearBoth)
     }
 }
 

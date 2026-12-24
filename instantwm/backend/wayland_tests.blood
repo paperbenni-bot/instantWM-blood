@@ -668,6 +668,82 @@ test "wayland mime matching" {
 }
 
 // ---------------------------------------------------------------------------
+// Selection ownership, broadcast and DnD models (backend/selection.blood)
+// ---------------------------------------------------------------------------
+
+test "wayland selection owner model transitions" {
+    // Clipboard client set: clear WM bytes, broadcast, push to X11.
+    let (o, f) = wayland_selection_owner_step(WaylandSelectionOwner.None, .ClientSet, false)
+    assert o == WaylandSelectionOwner.Client
+    assert f == (WLSEL_ACT_CLEAR_WM | WLSEL_ACT_BROADCAST | WLSEL_ACT_PUSH_XWL)
+    // Primary never clears the WM clipboard or pushes to X11.
+    let (o2, f2) = wayland_selection_owner_step(WaylandSelectionOwner.None, .ClientSet, true)
+    assert o2 == WaylandSelectionOwner.Client
+    assert f2 == WLSEL_ACT_BROADCAST
+    // A different client source cancels the old one; the same source does not.
+    let (_, f3) = wayland_selection_owner_step(WaylandSelectionOwner.Client, .ClientSet, false)
+    assert (f3 & WLSEL_ACT_CANCEL_OLD) != 0u32
+    let (_, f4) = wayland_selection_owner_step(WaylandSelectionOwner.Client, .ClientSetSame, false)
+    assert (f4 & WLSEL_ACT_CANCEL_OLD) == 0u32
+    // Clearing a client selection cancels it, clears WM bytes and pushes.
+    let (o5, f5) = wayland_selection_owner_step(WaylandSelectionOwner.Client, .ClientClear, false)
+    assert o5 == WaylandSelectionOwner.None
+    assert f5 == (WLSEL_ACT_CLEAR_WM | WLSEL_ACT_CANCEL_OLD
+        | WLSEL_ACT_BROADCAST | WLSEL_ACT_PUSH_XWL)
+    // The WM taking the clipboard cancels a client source too.
+    let (o6, f6) = wayland_selection_owner_step(WaylandSelectionOwner.Client, .WmSet, false)
+    assert o6 == WaylandSelectionOwner.Wm
+    assert f6 == (WLSEL_ACT_CLEAR_WM | WLSEL_ACT_CANCEL_OLD
+        | WLSEL_ACT_BROADCAST | WLSEL_ACT_PUSH_XWL)
+    // Primary stays client-owned: a WM set is rejected without actions.
+    let (o7, f7) = wayland_selection_owner_step(WaylandSelectionOwner.None, .WmSet, true)
+    assert o7 == WaylandSelectionOwner.None && f7 == WLSEL_ACT_NONE
+    // Destroying the current source clears and broadcasts the selection.
+    let (o8, f8) = wayland_selection_owner_step(WaylandSelectionOwner.Client, .SourceGone, false)
+    assert o8 == WaylandSelectionOwner.None && f8 == WLSEL_ACT_BROADCAST
+    // A stale source destruction leaves a WM-owned clipboard alone.
+    let (o9, f9) = wayland_selection_owner_step(WaylandSelectionOwner.Wm, .SourceGone, false)
+    assert o9 == WaylandSelectionOwner.Wm && f9 == WLSEL_ACT_NONE
+}
+
+test "wayland selection broadcast policy" {
+    // Clipboard reaches every data device kind.
+    assert selection_device_receives(false, WM_DATA_WL)
+    assert selection_device_receives(false, WM_DATA_PRIMARY)
+    assert selection_device_receives(false, WM_DATA_EXT_CONTROL)
+    assert selection_device_receives(false, WM_DATA_WLR_CONTROL)
+    // Primary skips plain wl_data_device only.
+    assert !selection_device_receives(true, WM_DATA_WL)
+    assert selection_device_receives(true, WM_DATA_PRIMARY)
+    assert selection_device_receives(true, WM_DATA_EXT_CONTROL)
+    assert selection_device_receives(true, WM_DATA_WLR_CONTROL)
+    assert selection_device_receives(true, 9u32)
+    assert selection_device_receives(false, 9u32)
+}
+
+test "wayland dnd focus transitions" {
+    let (n, a) = dnd_focus_step(0u32, 0u32)
+    assert n == 0u32 && a == DND_ACT_NONE
+    let (n2, a2) = dnd_focus_step(5u32, 5u32)
+    assert n2 == 5u32 && a2 == DND_ACT_MOTION
+    let (n3, a3) = dnd_focus_step(5u32, 0u32)
+    assert n3 == 0u32 && a3 == DND_ACT_LEAVE
+    let (n4, a4) = dnd_focus_step(0u32, 7u32)
+    assert n4 == 7u32 && a4 == DND_ACT_ENTER
+    let (n5, a5) = dnd_focus_step(5u32, 7u32)
+    assert n5 == 7u32 && a5 == (DND_ACT_LEAVE | DND_ACT_ENTER)
+}
+
+test "wayland dnd drop actions" {
+    assert dnd_drop_actions(false, false) == 0u32
+    assert dnd_drop_actions(false, true) == DND_DROP_CANCELLED
+    assert dnd_drop_actions(true, false) == (DND_DROP_SEND_DROP | DND_DROP_LEAVE)
+    assert dnd_drop_actions(true, true)
+        == (DND_DROP_SEND_DROP | DND_DROP_PERFORMED | DND_DROP_FINISHED
+            | DND_DROP_LEAVE)
+}
+
+// ---------------------------------------------------------------------------
 // Native integration tests (refused by the VM engine)
 // ---------------------------------------------------------------------------
 
@@ -1026,6 +1102,107 @@ test "wayland WM-owned selection is served to clients" {
         assert std.text.from_utf8_lossy(out[0..12u64]) == "wm owns this"
         // Primary is client-owned only.
         assert WlHost.selection_write(h, 1i32, b"text/plain", b"x") == 0i32
+    }
+}
+
+test "wayland mime offer matching agrees with mime_matches" {
+    provide { WlHost } {
+        let _ = host_hooks_install()
+        let samples: [str; 14] = [
+            "text/plain", "text/plain;charset=utf-8",
+            "text/plain;charset=iso-8859-1", "text/plain;",
+            "text/html", "image/png", "UTF8_STRING", "TEXT", "*",
+            "", ";", "text/", "text", "text/plain;foo=bar;baz",
+        ]
+        let oi: u64 = 0u64
+        while oi < 14u64 {
+            let ri: u64 = 0u64
+            while ri < 14u64 {
+                let want: i32 = if mime_matches(samples[oi].clone(), samples[ri].clone()) {
+                    1i32
+                } else {
+                    0i32
+                }
+                let ob = std.bytes.of_str(samples[oi])
+                let rb = std.bytes.of_str(samples[ri])
+                assert WlHost.test_selection_mime_match(ob.view_of(), rb.view_of()) == want
+                assert WlHost.test_selection_mime_match_fallback(ob.view_of(), rb.view_of()) == want
+                ri += 1u64
+            }
+            oi += 1u64
+        }
+    }
+}
+
+test "wayland selection ownership matches the model" {
+    provide { WlHost } {
+        let _ = host_hooks_install()
+        let owners: [u32; 4] = [0u32, 1u32, 2u32, 3u32]
+        let events: [u32; 6] = [0u32, 1u32, 2u32, 3u32, 4u32, 9u32]
+        let primaries: [u32; 2] = [0u32, 1u32]
+        let oi: u64 = 0u64
+        while oi < 4u64 {
+            let owner = owners[oi]
+            let ei: u64 = 0u64
+            while ei < 6u64 {
+                let ev = events[ei]
+                let pi: u64 = 0u64
+                while pi < 2u64 {
+                    let primary = primaries[pi]
+                    let want = wayland_selection_owner_step_code(owner, ev, primary)
+                    assert WlHost.test_selection_owner_step(owner, ev, primary) == want
+                    assert WlHost.test_selection_owner_step_fallback(owner, ev, primary) == want
+                    pi += 1u64
+                }
+                ei += 1u64
+            }
+            oi += 1u64
+        }
+        let p: u32 = 0u32
+        while p < 2u32 {
+            let kind: u32 = 0u32
+            while kind < 5u32 {
+                let want: u32 = if selection_device_receives(p != 0u32, kind) {
+                    1u32
+                } else {
+                    0u32
+                }
+                assert WlHost.test_selection_device_receives(p, kind) == want
+                assert WlHost.test_selection_device_receives_fallback(p, kind) == want
+                kind += 1u32
+            }
+            p += 1u32
+        }
+    }
+}
+
+test "wayland dnd focus transitions match the model" {
+    provide { WlHost } {
+        let _ = host_hooks_install()
+        let ids: [u32; 6] = [0u32, 1u32, 2u32, 3u32, 7u32, 42u32]
+        let ci: u64 = 0u64
+        while ci < 6u64 {
+            let ti: u64 = 0u64
+            while ti < 6u64 {
+                let (next, acts) = dnd_focus_step(ids[ci], ids[ti])
+                let want = next.to_u64() | (acts.to_u64() << 32u64)
+                assert WlHost.test_dnd_focus_step(ids[ci], ids[ti]) == want
+                assert WlHost.test_dnd_focus_step_fallback(ids[ci], ids[ti]) == want
+                ti += 1u64
+            }
+            ci += 1u64
+        }
+        let ht: u32 = 0u32
+        while ht < 2u32 {
+            let hs: u32 = 0u32
+            while hs < 2u32 {
+                let want = dnd_drop_actions(ht != 0u32, hs != 0u32)
+                assert WlHost.test_dnd_drop_step(ht, hs) == want
+                assert WlHost.test_dnd_drop_step_fallback(ht, hs) == want
+                hs += 1u32
+            }
+            ht += 1u32
+        }
     }
 }
 

@@ -950,6 +950,81 @@ static void xwl_handle_focus_in(WmwlHost *h, xcb_focus_in_event_t *e) {
 
 /* --- clipboard bridge (X11 <-> Wayland text) --- */
 
+/* Blood owns the bridge ownership state machine (selection_step in
+ * backend/selection.blood). The C fallback below is used while the hook is
+ * NULL; native tests cross-check hook and fallback against selection_step. */
+static uint64_t xwl_selection_step_ref(uint32_t owner, uint32_t ev) {
+    if (owner > XWL_SEL_OWNER_WAYLAND) owner = XWL_SEL_OWNER_NONE;
+    uint32_t next = owner;
+    uint32_t action = XWL_SEL_ACT_NOTHING;
+    switch (ev) {
+    case XWL_SEL_EV_X11_CHANGED:
+        if (owner == XWL_SEL_OWNER_X11) {
+            next = XWL_SEL_OWNER_X11;
+            action = XWL_SEL_ACT_IGNORE_ECHO;
+        } else {
+            next = XWL_SEL_OWNER_X11;
+            action = XWL_SEL_ACT_READ_X11;
+        }
+        break;
+    case XWL_SEL_EV_X11_CLEARED:
+        if (owner == XWL_SEL_OWNER_X11) next = XWL_SEL_OWNER_NONE;
+        action = XWL_SEL_ACT_NOTHING;
+        break;
+    case XWL_SEL_EV_WAYLAND_CHANGED:
+        if (owner == XWL_SEL_OWNER_WAYLAND) {
+            next = XWL_SEL_OWNER_WAYLAND;
+            action = XWL_SEL_ACT_IGNORE_ECHO;
+        } else {
+            next = XWL_SEL_OWNER_WAYLAND;
+            action = XWL_SEL_ACT_SERVE_X11;
+        }
+        break;
+    case XWL_SEL_EV_WAYLAND_CLEARED:
+        if (owner == XWL_SEL_OWNER_WAYLAND) {
+            next = XWL_SEL_OWNER_NONE;
+            action = XWL_SEL_ACT_CLEAR_BOTH;
+        } else {
+            next = owner;
+            action = XWL_SEL_ACT_NOTHING;
+        }
+        break;
+    default:
+        break;
+    }
+    return (uint64_t)next | ((uint64_t)action << 8u);
+}
+
+static uint64_t xwl_selection_step_apply(int use_hook, uint32_t owner, uint32_t ev) {
+    if (use_hook && g_wmwl_selection_step != NULL) {
+        return g_wmwl_selection_step(owner, ev);
+    }
+    return xwl_selection_step_ref(owner, ev);
+}
+
+static uint32_t xwl_sel_step(WmwlHost *h, uint32_t ev) {
+    Xwl *x = &h->xwl;
+    uint64_t step = xwl_selection_step_apply(1, (uint32_t)x->sel_owner, ev);
+    x->sel_owner = (int)(step & 0xFFu);
+    return (uint32_t)((step >> 8u) & 0xFFu);
+}
+
+void xwl_selection_notify_wayland(WmwlHost *h, int cleared) {
+    uint32_t action = xwl_sel_step(h, cleared ? XWL_SEL_EV_WAYLAND_CLEARED
+                                              : XWL_SEL_EV_WAYLAND_CHANGED);
+    if (action == XWL_SEL_ACT_SERVE_X11 || action == XWL_SEL_ACT_CLEAR_BOTH) {
+        h->xwl.sel_push_wayland = 1;
+    }
+}
+
+uint64_t wmwl_test_xwayland_selection_step(uint32_t owner, uint32_t ev) {
+    return xwl_selection_step_apply(1, owner, ev);
+}
+
+uint64_t wmwl_test_xwayland_selection_step_fallback(uint32_t owner, uint32_t ev) {
+    return xwl_selection_step_apply(0, owner, ev);
+}
+
 static void xwl_sel_data_set(WmwlHost *h, const char *mime, const uint8_t *data, size_t len) {
     Xwl *x = &h->xwl;
     free(x->sel_mime);
@@ -969,30 +1044,17 @@ static void xwl_sel_data_set(WmwlHost *h, const char *mime, const uint8_t *data,
 static void xwl_sel_data_clear(WmwlHost *h) {
     xwl_sel_data_set(h, NULL, NULL, 0);
     h->xwl.sel_owned = 0;
+    h->xwl.sel_owner = XWL_SEL_OWNER_NONE;
 }
 
-/* Install text read from an X11 owner as the WM-owned Wayland selection. */
+/* Install text read from an X11 owner as the WM-owned Wayland selection.
+ * The WM data holder lives in wayland_data.c; its owner transition runs the
+ * Blood selection owner model and triggers the X11 mirror push. */
 static void xwl_install_wayland_clip(WmwlHost *h, const uint8_t *data, size_t len) {
     if (len == 0) return;
+    static const uint8_t mime[] = "text/plain;charset=utf-8";
     h->xwl.sel_syncing = 1;
-    wm_selection_clear(h);
-    h->wm_clip_mime = strdup("text/plain;charset=utf-8");
-    h->wm_clip_data = malloc(len);
-    if (h->wm_clip_mime == NULL || h->wm_clip_data == NULL) {
-        wm_selection_clear(h);
-        h->xwl.sel_syncing = 0;
-        return;
-    }
-    memcpy(h->wm_clip_data, data, len);
-    h->wm_clip_len = len;
-    h->wm_clip_owned = 1;
-    h->xwl.sel_push_wayland = 1;
-    if (h->selection_source != NULL) {
-        WmwlDataSource *old = h->selection_source;
-        h->selection_source = NULL;
-        data_source_cancelled(old);
-    }
-    selection_broadcast(h, 0, NULL);
+    (void)wmwl_selection_write(host_handle(), 0, mime, sizeof mime - 1u, data, len);
     h->xwl.sel_syncing = 0;
 }
 
@@ -1079,11 +1141,15 @@ static void xwl_selection_check_x11(WmwlHost *h) {
         /* Keep the Wayland copy: the data was already transferred (a
          * clipboard-manager style bridge), and xclip-style owners exit after
          * one transfer. */
+        (void)xwl_sel_step(h, XWL_SEL_EV_X11_CLEARED);
         return;
     }
-    xcb_convert_selection(x->conn, x->sel_window, x->atoms[XWL_A_CLIPBOARD],
-                          x->atoms[XWL_A_UTF8_STRING], x->sel_prop, XCB_CURRENT_TIME);
-    xcb_flush(x->conn);
+    uint32_t action = xwl_sel_step(h, XWL_SEL_EV_X11_CHANGED);
+    if (action == XWL_SEL_ACT_READ_X11) {
+        xcb_convert_selection(x->conn, x->sel_window, x->atoms[XWL_A_CLIPBOARD],
+                              x->atoms[XWL_A_UTF8_STRING], x->sel_prop, XCB_CURRENT_TIME);
+        xcb_flush(x->conn);
+    }
 }
 
 /* Push the current Wayland selection into X11 (runs outside dispatch). */

@@ -1,0 +1,353 @@
+namespace instantwm
+
+// Selection, clipboard and drag-and-drop policy shared by the Wayland data
+// device host (wayland_data.c) and the XWayland clipboard bridge
+// (wayland_xwayland.c).
+//
+// The C hosts report rare owner changes and DnD focus transitions through
+// hooks installed by host_hooks_install; every call site keeps a C fallback
+// for the window before hooks are installed, cross-checked by the native
+// tests. The WM-owned clipboard data itself stays in C as a data holder.
+
+// ---------------------------------------------------------------------------
+// XWayland clipboard bridge ownership (selection_step)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum SelectionOwner { None, X11, Wayland }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum SelectionEvent {
+    /// The X11 CLIPBOARD owner is a client (not our proxy window).
+    X11OwnerChanged,
+    /// The X11 CLIPBOARD owner went away.
+    X11Cleared,
+    /// A Wayland client (or the WM) took the Wayland selection.
+    WaylandOwnerChanged,
+    /// The Wayland selection went away.
+    WaylandCleared,
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum SelectionAction {
+    Nothing,
+    /// Convert the X11 selection and install it as the Wayland selection.
+    ReadX11,
+    /// Become the X11 CLIPBOARD owner and serve the Wayland data.
+    ServeX11,
+    /// Clear the mirrored selection on both sides.
+    ClearBoth,
+    /// Our own ownership change echoed back: do nothing.
+    IgnoreEcho,
+}
+
+pub fn selection_step(owner: SelectionOwner, ev: SelectionEvent) -> (SelectionOwner, SelectionAction) {
+    match ev {
+        .X11OwnerChanged => match owner {
+            .X11 => (SelectionOwner.X11, SelectionAction.IgnoreEcho),
+            _ => (SelectionOwner.X11, SelectionAction.ReadX11),
+        },
+        // The X11 owner going away keeps the Wayland copy: the data was
+        // already transferred (clipboard-manager style bridge), and X11
+        // owners like xclip exit after one transfer.
+        .X11Cleared => match owner {
+            .X11 => (SelectionOwner.None, SelectionAction.Nothing),
+            _ => (owner, SelectionAction.Nothing),
+        },
+        .WaylandOwnerChanged => match owner {
+            .Wayland => (SelectionOwner.Wayland, SelectionAction.IgnoreEcho),
+            _ => (SelectionOwner.Wayland, SelectionAction.ServeX11),
+        },
+        .WaylandCleared => match owner {
+            .Wayland => (SelectionOwner.None, SelectionAction.ClearBoth),
+            _ => (owner, SelectionAction.Nothing),
+        },
+    }
+}
+
+// Wire codes for the C hook: low byte owner, next byte action.
+pub const XWL_SEL_OWNER_NONE: u32 = 0
+pub const XWL_SEL_OWNER_X11: u32 = 1
+pub const XWL_SEL_OWNER_WAYLAND: u32 = 2
+
+pub const XWL_SEL_EV_X11_CHANGED: u32 = 0
+pub const XWL_SEL_EV_X11_CLEARED: u32 = 1
+pub const XWL_SEL_EV_WAYLAND_CHANGED: u32 = 2
+pub const XWL_SEL_EV_WAYLAND_CLEARED: u32 = 3
+
+pub const XWL_SEL_ACT_NOTHING: u32 = 0
+pub const XWL_SEL_ACT_READ_X11: u32 = 1
+pub const XWL_SEL_ACT_SERVE_X11: u32 = 2
+pub const XWL_SEL_ACT_CLEAR_BOTH: u32 = 3
+pub const XWL_SEL_ACT_IGNORE_ECHO: u32 = 4
+
+fn selection_owner_from_code(code: u32) -> SelectionOwner {
+    match code {
+        XWL_SEL_OWNER_X11 => SelectionOwner.X11,
+        XWL_SEL_OWNER_WAYLAND => SelectionOwner.Wayland,
+        _ => SelectionOwner.None,
+    }
+}
+
+fn selection_owner_code(owner: SelectionOwner) -> u32 {
+    match owner {
+        .X11 => XWL_SEL_OWNER_X11,
+        .Wayland => XWL_SEL_OWNER_WAYLAND,
+        .None => XWL_SEL_OWNER_NONE,
+    }
+}
+
+fn selection_action_code(action: SelectionAction) -> u32 {
+    match action {
+        .Nothing => XWL_SEL_ACT_NOTHING,
+        .ReadX11 => XWL_SEL_ACT_READ_X11,
+        .ServeX11 => XWL_SEL_ACT_SERVE_X11,
+        .ClearBoth => XWL_SEL_ACT_CLEAR_BOTH,
+        .IgnoreEcho => XWL_SEL_ACT_IGNORE_ECHO,
+    }
+}
+
+pub fn selection_step_pack(owner: SelectionOwner, action: SelectionAction) -> u64 {
+    selection_owner_code(owner).to_u64()
+        | (selection_action_code(action).to_u64() << 8u64)
+}
+
+/// Decode raw C hook inputs (owner, event) through `selection_step`.
+pub fn selection_step_code(owner: u32, ev: u32) -> u64 {
+    let o = selection_owner_from_code(owner)
+    let (next, act) = match ev {
+        XWL_SEL_EV_X11_CHANGED => selection_step(o, .X11OwnerChanged),
+        XWL_SEL_EV_X11_CLEARED => selection_step(o, .X11Cleared),
+        XWL_SEL_EV_WAYLAND_CHANGED => selection_step(o, .WaylandOwnerChanged),
+        XWL_SEL_EV_WAYLAND_CLEARED => selection_step(o, .WaylandCleared),
+        _ => (o, SelectionAction.Nothing),
+    }
+    selection_step_pack(next, act)
+}
+
+/// C entry (wayland_xwayland.c): X11/wayland clipboard bridge owner step.
+@c_fn("wmwl_selection_step")
+pub fn selection_step_host(owner: u32, ev: u32) -> u64 {
+    selection_step_code(owner, ev)
+}
+
+// ---------------------------------------------------------------------------
+// Wayland selection ownership and broadcast (W-DATA)
+// ---------------------------------------------------------------------------
+
+/// Device protocol kinds, mirroring WM_DATA_* in wayland_host.h.
+pub const WM_DATA_WL: u32 = 0
+pub const WM_DATA_PRIMARY: u32 = 1
+pub const WM_DATA_EXT_CONTROL: u32 = 2
+pub const WM_DATA_WLR_CONTROL: u32 = 3
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum WaylandSelectionOwner { None, Client, Wm }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum WaylandOwnerEvent {
+    /// A different client source became the owner.
+    ClientSet,
+    /// The same client source was set again.
+    ClientSetSame,
+    /// A client set the selection to NULL.
+    ClientClear,
+    /// The WM installed its own clipboard data.
+    WmSet,
+    /// The current client source resource was destroyed.
+    SourceGone,
+}
+
+pub const WLSEL_OWNER_NONE: u32 = 0
+pub const WLSEL_OWNER_CLIENT: u32 = 1
+pub const WLSEL_OWNER_WM: u32 = 2
+
+pub const WLSEL_EV_CLIENT_SET: u32 = 0
+pub const WLSEL_EV_CLIENT_SET_SAME: u32 = 1
+pub const WLSEL_EV_CLIENT_CLEAR: u32 = 2
+pub const WLSEL_EV_WM_SET: u32 = 3
+pub const WLSEL_EV_SOURCE_GONE: u32 = 4
+
+pub const WLSEL_ACT_NONE: u32 = 0
+pub const WLSEL_ACT_CLEAR_WM: u32 = 1
+pub const WLSEL_ACT_CANCEL_OLD: u32 = 2
+pub const WLSEL_ACT_BROADCAST: u32 = 4
+pub const WLSEL_ACT_PUSH_XWL: u32 = 8
+
+/// The Wayland-side owner transition for one selection. The returned flags
+/// are the data-holder/broadcast actions the host must perform; the WM-owned
+/// bytes stay in C.
+pub fn wayland_selection_owner_step(owner: WaylandSelectionOwner,
+                                    ev: WaylandOwnerEvent,
+                                    primary: bool) -> (WaylandSelectionOwner, u32) {
+    match ev {
+        .ClientSet => {
+            let flags: u32 = WLSEL_ACT_BROADCAST
+            if !primary { flags |= WLSEL_ACT_CLEAR_WM | WLSEL_ACT_PUSH_XWL }
+            match owner {
+                .Client => flags |= WLSEL_ACT_CANCEL_OLD,
+                _ => {},
+            }
+            (WaylandSelectionOwner.Client, flags)
+        }
+        .ClientSetSame => {
+            let flags: u32 = WLSEL_ACT_BROADCAST
+            if !primary { flags |= WLSEL_ACT_CLEAR_WM | WLSEL_ACT_PUSH_XWL }
+            (WaylandSelectionOwner.Client, flags)
+        }
+        .ClientClear => {
+            let flags: u32 = WLSEL_ACT_BROADCAST
+            if !primary { flags |= WLSEL_ACT_CLEAR_WM | WLSEL_ACT_PUSH_XWL }
+            match owner {
+                .Client => flags |= WLSEL_ACT_CANCEL_OLD,
+                _ => {},
+            }
+            (WaylandSelectionOwner.None, flags)
+        }
+        .WmSet => match primary {
+            true => (owner, WLSEL_ACT_NONE),
+            false => {
+                let flags: u32 = WLSEL_ACT_BROADCAST | WLSEL_ACT_CLEAR_WM
+                    | WLSEL_ACT_PUSH_XWL
+                match owner {
+                    .Client => flags |= WLSEL_ACT_CANCEL_OLD,
+                    _ => {},
+                }
+                (WaylandSelectionOwner.Wm, flags)
+            },
+        },
+        .SourceGone => match owner {
+            .Client => (WaylandSelectionOwner.None, WLSEL_ACT_BROADCAST),
+            _ => (owner, WLSEL_ACT_NONE),
+        },
+    }
+}
+
+fn wayland_selection_owner_from_code(code: u32) -> WaylandSelectionOwner {
+    match code {
+        WLSEL_OWNER_CLIENT => WaylandSelectionOwner.Client,
+        WLSEL_OWNER_WM => WaylandSelectionOwner.Wm,
+        _ => WaylandSelectionOwner.None,
+    }
+}
+
+fn wayland_selection_owner_code(owner: WaylandSelectionOwner) -> u32 {
+    match owner {
+        .Client => WLSEL_OWNER_CLIENT,
+        .Wm => WLSEL_OWNER_WM,
+        .None => WLSEL_OWNER_NONE,
+    }
+}
+
+fn wayland_owner_event_from_code(ev: u32) -> Option<WaylandOwnerEvent> {
+    match ev {
+        WLSEL_EV_CLIENT_SET => Option<WaylandOwnerEvent>.Some(.ClientSet),
+        WLSEL_EV_CLIENT_SET_SAME => Option<WaylandOwnerEvent>.Some(.ClientSetSame),
+        WLSEL_EV_CLIENT_CLEAR => Option<WaylandOwnerEvent>.Some(.ClientClear),
+        WLSEL_EV_WM_SET => Option<WaylandOwnerEvent>.Some(.WmSet),
+        WLSEL_EV_SOURCE_GONE => Option<WaylandOwnerEvent>.Some(.SourceGone),
+        _ => Option<WaylandOwnerEvent>.None,
+    }
+}
+
+/// Decode raw C hook inputs (owner code, event code, primary flag): packed
+/// low byte owner, flags in the next byte.
+pub fn wayland_selection_owner_step_code(owner: u32, ev: u32, primary: u32) -> u64 {
+    let o = wayland_selection_owner_from_code(owner)
+    let is_primary = primary != 0u32
+    match wayland_owner_event_from_code(ev) {
+        .Some(e) => {
+            let (next, flags) = wayland_selection_owner_step(o, e, is_primary)
+            wayland_selection_owner_code(next).to_u64() | (flags.to_u64() << 8u64)
+        }
+        .None => wayland_selection_owner_code(o).to_u64(),
+    }
+}
+
+/// C entry (wayland_data.c): Wayland clipboard/primary owner transition.
+@c_fn("wmwl_selection_owner_step")
+pub fn selection_owner_host(owner: u32, ev: u32, primary: u32) -> u64 {
+    wayland_selection_owner_step_code(owner, ev, primary)
+}
+
+/// Whether a device of protocol `kind` receives the selection. The plain
+/// clipboard reaches every data device; primary selection skips plain
+/// wl_data_device (WM_DATA_WL) and reaches primary + data-control devices.
+pub fn selection_device_receives(primary: bool, kind: u32) -> bool {
+    if primary { kind != WM_DATA_WL } else { true }
+}
+
+/// C entry (wayland_data.c): selection broadcast device predicate.
+@c_fn("wmwl_selection_device_receives")
+pub fn selection_device_receives_host(primary: u32, kind: u32) -> u32 {
+    if selection_device_receives(primary != 0u32, kind) { 1u32 } else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// MIME offer matching (W-MIME alignment)
+// ---------------------------------------------------------------------------
+
+/// C entry (wayland_data.c): compare an offered MIME against a requested one
+/// using the same media-type rule as `mime_matches` in wayland.blood.
+@c_fn("wmwl_selection_mime_match")
+pub fn selection_mime_match_host(offered: [u8], requested: [u8]) -> i32 {
+    let o = std.text.from_utf8_lossy(offered)
+    let r = std.text.from_utf8_lossy(requested)
+    if mime_matches(o, r) { 1i32 } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Drag-and-drop focus and drop transitions (W-DND)
+// ---------------------------------------------------------------------------
+
+pub const DND_ACT_NONE: u32 = 0
+pub const DND_ACT_MOTION: u32 = 1
+pub const DND_ACT_LEAVE: u32 = 2
+pub const DND_ACT_ENTER: u32 = 4
+
+pub const DND_DROP_SEND_DROP: u32 = 1
+pub const DND_DROP_PERFORMED: u32 = 2
+pub const DND_DROP_FINISHED: u32 = 4
+pub const DND_DROP_CANCELLED: u32 = 8
+pub const DND_DROP_LEAVE: u32 = 16
+
+/// Focus-change transition for drag motion. Surface id 0 means no target.
+/// Returns the new focus id and the actions (motion / leave / enter) to run.
+pub fn dnd_focus_step(current: u32, target: u32) -> (u32, u32) {
+    if current == target {
+        let act = if current != 0u32 { DND_ACT_MOTION } else { DND_ACT_NONE }
+        return (current, act)
+    }
+    let flags: u32 = 0u32
+    if current != 0u32 { flags |= DND_ACT_LEAVE }
+    if target != 0u32 { flags |= DND_ACT_ENTER }
+    (target, flags)
+}
+
+/// C entry (wayland_data.c): DnD focus transition, packed new focus id low
+/// 32 bits, action bits high 32 bits.
+@c_fn("wmwl_dnd_focus_step")
+pub fn dnd_focus_host(current: u32, target: u32) -> u64 {
+    let (next, acts) = dnd_focus_step(current, target)
+    next.to_u64() | (acts.to_u64() << 32u64)
+}
+
+/// Drop/cancel/leave ordering for ending a drag.
+pub fn dnd_drop_actions(has_target: bool, has_source: bool) -> u32 {
+    let flags: u32 = 0u32
+    if has_target { flags |= DND_DROP_SEND_DROP | DND_DROP_LEAVE }
+    if has_source {
+        if has_target {
+            flags |= DND_DROP_PERFORMED | DND_DROP_FINISHED
+        } else {
+            flags |= DND_DROP_CANCELLED
+        }
+    }
+    flags
+}
+
+/// C entry (wayland_data.c): DnD drop action flags.
+@c_fn("wmwl_dnd_drop_step")
+pub fn dnd_drop_host(has_target: u32, has_source: u32) -> u32 {
+    dnd_drop_actions(has_target != 0u32, has_source != 0u32)
+}

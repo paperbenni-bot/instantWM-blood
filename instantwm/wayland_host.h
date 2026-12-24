@@ -773,6 +773,7 @@ typedef struct Xwl {
     int sel_check_x11;
     int sel_push_wayland;
     int sel_syncing;
+    int sel_owner;            /* XWL_SEL_OWNER_*: Blood selection_step state */
     xcb_window_t sel_last_owner;
     char *sel_mime;
     uint8_t *sel_data;
@@ -1032,6 +1033,58 @@ enum {
     WM_DATA_WLR_CONTROL,
 };
 
+/* Selection / clipboard / DnD model wire codes (backend/selection.blood). */
+enum {
+    XWL_SEL_OWNER_NONE = 0,
+    XWL_SEL_OWNER_X11 = 1,
+    XWL_SEL_OWNER_WAYLAND = 2,
+};
+enum {
+    XWL_SEL_EV_X11_CHANGED = 0,
+    XWL_SEL_EV_X11_CLEARED = 1,
+    XWL_SEL_EV_WAYLAND_CHANGED = 2,
+    XWL_SEL_EV_WAYLAND_CLEARED = 3,
+};
+enum {
+    XWL_SEL_ACT_NOTHING = 0,
+    XWL_SEL_ACT_READ_X11 = 1,
+    XWL_SEL_ACT_SERVE_X11 = 2,
+    XWL_SEL_ACT_CLEAR_BOTH = 3,
+    XWL_SEL_ACT_IGNORE_ECHO = 4,
+};
+enum {
+    WLSEL_OWNER_NONE = 0,
+    WLSEL_OWNER_CLIENT = 1,
+    WLSEL_OWNER_WM = 2,
+};
+enum {
+    WLSEL_EV_CLIENT_SET = 0,
+    WLSEL_EV_CLIENT_SET_SAME = 1,
+    WLSEL_EV_CLIENT_CLEAR = 2,
+    WLSEL_EV_WM_SET = 3,
+    WLSEL_EV_SOURCE_GONE = 4,
+};
+enum {
+    WLSEL_ACT_NONE = 0,
+    WLSEL_ACT_CLEAR_WM = 1,
+    WLSEL_ACT_CANCEL_OLD = 2,
+    WLSEL_ACT_BROADCAST = 4,
+    WLSEL_ACT_PUSH_XWL = 8,
+};
+enum {
+    DND_ACT_NONE = 0,
+    DND_ACT_MOTION = 1,
+    DND_ACT_LEAVE = 2,
+    DND_ACT_ENTER = 4,
+};
+enum {
+    DND_DROP_SEND_DROP = 1,
+    DND_DROP_PERFORMED = 2,
+    DND_DROP_FINISHED = 4,
+    DND_DROP_CANCELLED = 8,
+    DND_DROP_LEAVE = 16,
+};
+
 struct WmwlDataSource {
     struct wl_resource *resource;
     struct wl_list link;
@@ -1113,6 +1166,13 @@ typedef uint32_t (*WmwlModsMaskFn)(uint32_t shift, uint32_t caps, uint32_t ctrl,
 typedef uint32_t (*WmwlLockFocusFn)(uint32_t locked, uint32_t lock_surface, uint32_t requested);
 typedef uint32_t (*WmwlPopupMemberFn)(uint32_t grab_idx, uint32_t target_idx,
                                       const WmwlPopupNode *nodes, size_t nodes_len);
+typedef uint64_t (*WmwlSelectionStepFn)(uint32_t owner, uint32_t ev);
+typedef uint64_t (*WmwlSelectionOwnerFn)(uint32_t owner, uint32_t ev, uint32_t primary);
+typedef uint32_t (*WmwlSelectionReceivesFn)(uint32_t primary, uint32_t kind);
+typedef int32_t (*WmwlSelectionMimeFn)(const uint8_t *offered, size_t offered_len,
+                                       const uint8_t *requested, size_t requested_len);
+typedef uint64_t (*WmwlDndFocusFn)(uint32_t current, uint32_t target);
+typedef uint32_t (*WmwlDndDropFn)(uint32_t has_target, uint32_t has_source);
 extern WmwlBufferModeFn g_wmwl_buffer_mode;
 extern WmwlIdleDecideFn g_wmwl_idle_decide;
 extern WmwlFractionalScaleFn g_wmwl_fractional_scale;
@@ -1123,6 +1183,12 @@ extern WmwlCursorNameFn g_wmwl_cursor_name;
 extern WmwlModsMaskFn g_wmwl_mods_mask;
 extern WmwlLockFocusFn g_wmwl_lock_focus;
 extern WmwlPopupMemberFn g_wmwl_popup_member;
+extern WmwlSelectionStepFn g_wmwl_selection_step;
+extern WmwlSelectionOwnerFn g_wmwl_selection_owner_step;
+extern WmwlSelectionReceivesFn g_wmwl_selection_device_receives;
+extern WmwlSelectionMimeFn g_wmwl_selection_mime_match;
+extern WmwlDndFocusFn g_wmwl_dnd_focus_step;
+extern WmwlDndDropFn g_wmwl_dnd_drop_step;
 void wmwl_set_hooks(WmwlBufferModeFn buffer_mode, WmwlIdleDecideFn idle,
                     WmwlFractionalScaleFn fractional);
 void wmwl_set_cursor_hooks(WmwlCursorShapeFn shape, WmwlCursorKindFn kind,
@@ -1130,6 +1196,9 @@ void wmwl_set_cursor_hooks(WmwlCursorShapeFn shape, WmwlCursorKindFn kind,
 void wmwl_set_mod_hooks(WmwlModsMaskFn mods);
 void wmwl_set_lock_hooks(WmwlLockFocusFn lock);
 void wmwl_set_popup_hooks(WmwlPopupMemberFn popup);
+void wmwl_set_selection_hooks(WmwlSelectionStepFn step, WmwlSelectionOwnerFn owner,
+                              WmwlSelectionReceivesFn receives, WmwlSelectionMimeFn mime,
+                              WmwlDndFocusFn dnd_focus, WmwlDndDropFn dnd_drop);
 
 /* --- wayland_surface.c: wl_surface/compositor/region state plus subcompositor/subsurfaces --- */
 void surface_send_frame_done(WmwlSurface *s, uint32_t time);
@@ -1215,6 +1284,18 @@ void wm_selection_clear(WmwlHost *h);
 void selection_broadcast(WmwlHost *h, int primary, struct wl_client *except);
 void drag_motion(WmwlHost *h);
 void drag_drop(WmwlHost *h);
+uint64_t wmwl_test_selection_owner_step(uint32_t owner, uint32_t ev, uint32_t primary);
+uint64_t wmwl_test_selection_owner_step_fallback(uint32_t owner, uint32_t ev, uint32_t primary);
+uint32_t wmwl_test_selection_device_receives(uint32_t primary, uint32_t kind);
+uint32_t wmwl_test_selection_device_receives_fallback(uint32_t primary, uint32_t kind);
+int32_t wmwl_test_selection_mime_match(const uint8_t *offered, size_t offered_len,
+                                       const uint8_t *requested, size_t requested_len);
+int32_t wmwl_test_selection_mime_match_fallback(const uint8_t *offered, size_t offered_len,
+                                                const uint8_t *requested, size_t requested_len);
+uint64_t wmwl_test_dnd_focus_step(uint32_t current, uint32_t target);
+uint64_t wmwl_test_dnd_focus_step_fallback(uint32_t current, uint32_t target);
+uint32_t wmwl_test_dnd_drop_step(uint32_t has_target, uint32_t has_source);
+uint32_t wmwl_test_dnd_drop_step_fallback(uint32_t has_target, uint32_t has_source);
 void data_device_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void primary_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void data_control_register(WmwlHost *h);
@@ -1340,6 +1421,9 @@ void xwayland_shell_bind(struct wl_client *client, void *data, uint32_t version,
 void xwl_surface_serial_committed(WmwlHost *h, WmwlSurface *s);
 void xwl_set_input_focus(WmwlHost *h, xcb_window_t xid);
 void xwl_process_pending(WmwlHost *h);
+void xwl_selection_notify_wayland(WmwlHost *h, int cleared);
+uint64_t wmwl_test_xwayland_selection_step(uint32_t owner, uint32_t ev);
+uint64_t wmwl_test_xwayland_selection_step_fallback(uint32_t owner, uint32_t ev);
 int xwl_init(WmwlHost *h);
 void xwl_shutdown(WmwlHost *h);
 int32_t xwl_configure_win(WmwlHost *h, XwlWindow *w, int32_t x, int32_t y, int32_t width, int32_t height);
