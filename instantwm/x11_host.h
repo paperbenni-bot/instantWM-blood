@@ -318,6 +318,12 @@ int32_t wm_get_window_attributes(uint64_t win, WmWinAttrs *out);
 uint32_t wm_query_tree(uint64_t handle, uint32_t *out, size_t out_len);
 int32_t wm_get_geometry(uint64_t win, WmGeometry *out);
 int32_t wm_select_input(uint64_t win, uint32_t mask);
+/* Event mask selected on `win` by this connection (0 on failure). */
+uint32_t wm_get_event_mask(uint64_t win);
+/* Test hook: deliver a synthetic ButtonPress (kind 1) / ButtonRelease (2)
+ * through the server's event-mask selection, like a real pointer click. */
+int32_t wm_test_send_button(uint64_t win, uint32_t kind, int32_t x, int32_t y,
+                            uint8_t button, uint16_t state);
 uint64_t wm_create_bar_window(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t background);
 uint64_t wm_create_overlay_window(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t background);
 int32_t wm_set_cursor(uint32_t shape);

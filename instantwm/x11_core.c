@@ -221,6 +221,7 @@ int32_t wm_poll_event(uint64_t handle, WmEvent *ev) {
                 ev->h = e->root_y;
                 ev->button = e->detail;
                 ev->mods = e->state;
+                ev->synthetic = (raw->response_type & 0x80) ? 1 : 0;
                 ev->data[0] = e->time;
                 break;
             }
@@ -234,6 +235,7 @@ int32_t wm_poll_event(uint64_t handle, WmEvent *ev) {
                 ev->h = e->root_y;
                 ev->button = e->detail;
                 ev->mods = e->state;
+                ev->synthetic = (raw->response_type & 0x80) ? 1 : 0;
                 ev->data[0] = e->time;
                 break;
             }

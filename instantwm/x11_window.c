@@ -72,10 +72,25 @@ uint64_t wm_get_focus(uint64_t handle) {
     return focus;
 }
 
-/* Terminate every client owning `win` (XKillClient). */
+/* True when `win` is a resource of this connection (a WM-owned bar, overlay
+ * or helper window) rather than an external client's window. XKillClient on a
+ * resource owned by the requesting client closes the WM's own connection, so
+ * WM-owned windows must be destroyed instead. */
+static int window_is_ours(uint32_t win) {
+    const xcb_setup_t *setup = xcb_get_setup(g_host.conn);
+    if (setup == NULL) return 0;
+    return (win & ~setup->resource_id_mask) == setup->resource_id_base;
+}
+
+/* Terminate every client owning `win` (XKillClient), or destroy `win` when it
+ * belongs to this WM connection. Safe for both client and WM-owned windows. */
 int32_t wm_kill(uint64_t win) {
     if (!host_ready()) return 0;
-    return check_void(xcb_kill_client_checked(g_host.conn, (xcb_window_t)win));
+    xcb_window_t xwin = (xcb_window_t)win;
+    if (window_is_ours(xwin)) {
+        return check_void(xcb_destroy_window_checked(g_host.conn, xwin));
+    }
+    return check_void(xcb_kill_client_checked(g_host.conn, xwin));
 }
 
 /* Send a 32-bit ClientMessage. Root-directed messages use the substructure
@@ -268,6 +283,49 @@ int32_t wm_select_input(uint64_t win, uint32_t mask) {
     uint32_t values[1] = {mask};
     return check_void(xcb_change_window_attributes_checked(
         g_host.conn, (xcb_window_t)win, XCB_CW_EVENT_MASK, values));
+}
+
+/* Event mask this connection selected on `win`, or 0 when unreadable. */
+uint32_t wm_get_event_mask(uint64_t win) {
+    if (!host_ready()) return 0;
+    xcb_get_window_attributes_reply_t *reply = xcb_get_window_attributes_reply(
+        g_host.conn, xcb_get_window_attributes(g_host.conn, (xcb_window_t)win), NULL);
+    if (reply == NULL) return 0;
+    uint32_t mask = reply->your_event_mask;
+    free(reply);
+    return mask;
+}
+
+/* Deliver a synthetic button event through the server's event-mask selection.
+ * `kind` 1 = ButtonPress, 2 = ButtonRelease. Passing the matching event mask to
+ * XSendEvent means the event is discarded unless `win` actually selected that
+ * event type, which is exactly the bar-click regression this exercises. */
+int32_t wm_test_send_button(uint64_t win, uint32_t kind, int32_t x, int32_t y,
+                            uint8_t button, uint16_t state) {
+    if (!host_ready()) return 0;
+    xcb_button_press_event_t ev;
+    memset(&ev, 0, sizeof ev);
+    ev.event = (xcb_window_t)win;
+    ev.root = g_host.root;
+    ev.child = XCB_NONE;
+    ev.time = XCB_CURRENT_TIME;
+    ev.event_x = (int16_t)x;
+    ev.event_y = (int16_t)y;
+    ev.root_x = (int16_t)x;
+    ev.root_y = (int16_t)y;
+    ev.state = state;
+    ev.detail = button;
+    ev.same_screen = 1;
+    uint16_t mask;
+    if (kind == 2u) {
+        ev.response_type = XCB_BUTTON_RELEASE;
+        mask = XCB_EVENT_MASK_BUTTON_RELEASE;
+    } else {
+        ev.response_type = XCB_BUTTON_PRESS;
+        mask = XCB_EVENT_MASK_BUTTON_PRESS;
+    }
+    return check_void(xcb_send_event_checked(g_host.conn, 0, (xcb_window_t)win, mask,
+                                             (const char *)&ev));
 }
 
 /* ------------------------------------------------------------------------- */

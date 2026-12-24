@@ -127,13 +127,17 @@ int32_t wm_ungrab_key(uint16_t mods, uint8_t keycode) {
     return 1;
 }
 
-/* One passive button grab on `win`; 1 on success. */
+/* One passive button grab on `win`; 1 on success.
+ * The pointer mode is synchronous so the WM can focus/raise (and install an
+ * active drag grab) before replaying a plain click to the client; the backend
+ * thaws it with XAllowEvents. The keyboard stays asynchronous so a frozen
+ * pointer never blocks keyboard input. */
 int32_t wm_grab_button(uint64_t win, uint8_t button, uint16_t mods, uint32_t event_mask) {
     if (!host_ready()) return 0;
     return check_void(xcb_grab_button_checked(
         g_host.conn, 0, (xcb_window_t)win,
         event_mask != 0 ? event_mask : (XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE),
-        XCB_GRAB_MODE_SYNC, XCB_GRAB_MODE_SYNC, XCB_NONE, XCB_NONE, button, mods));
+        XCB_GRAB_MODE_SYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE, button, mods));
 }
 
 int32_t wm_ungrab_button(uint64_t win, uint8_t button, uint16_t mods) {

@@ -1599,6 +1599,82 @@ test "x11 grab state capacity warns once" {
 }
 
 // ---------------------------------------------------------------------------
+// X11 drag geometry, client grabs, kill safety and bar masks
+// ---------------------------------------------------------------------------
+
+test "x11 drag edges mirror resize direction hit thirds" {
+    let geo = WmGeometry { x: 100i32, y: 50i32, w: 300i32, h: 180i32, border: 3i32 }
+    // Left middle band.
+    let e = drag_edges_at(geo, 110i32, 140i32)
+    assert e.left && !e.right && !e.top && !e.bottom
+    // Right middle band.
+    let e = drag_edges_at(geo, 390i32, 140i32)
+    assert e.right && !e.left && !e.top && !e.bottom
+    // Top middle band.
+    let e = drag_edges_at(geo, 250i32, 60i32)
+    assert e.top && !e.bottom && !e.left && !e.right
+    // Bottom middle band.
+    let e = drag_edges_at(geo, 250i32, 220i32)
+    assert e.bottom && !e.top && !e.left && !e.right
+    // Corners in the outer thirds.
+    let e = drag_edges_at(geo, 110i32, 60i32)
+    assert e.left && e.top && !e.right && !e.bottom
+    let e = drag_edges_at(geo, 390i32, 60i32)
+    assert e.right && e.top && !e.left && !e.bottom
+    let e = drag_edges_at(geo, 110i32, 220i32)
+    assert e.left && e.bottom && !e.right && !e.top
+    let e = drag_edges_at(geo, 390i32, 220i32)
+    assert e.right && e.bottom && !e.left && !e.top
+}
+
+test "x11 drag apply anchors the grabbed edge" {
+    let g = WmGeometry { x: 100i32, y: 50i32, w: 300i32, h: 180i32, border: 3i32 }
+    // Left edge dragged left grows width and keeps the right edge fixed.
+    let left = DragState {
+        active: true, resize: true, movable: true, win: 9u32, last_x: 0i32, last_y: 0i32,
+        edges: DragEdges { left: true, right: false, top: false, bottom: false },
+    }
+    let r = drag_apply(left, g, -40i32, 0i32)
+    assert r.x == 60i32 && r.w == 340i32
+    assert r.x + r.w == g.x + g.w
+    // Top edge dragged up grows height and keeps the bottom edge fixed.
+    let top = DragState {
+        edges: DragEdges { left: false, right: false, top: true, bottom: false },
+        ..left
+    }
+    let r = drag_apply(top, g, 0i32, -30i32)
+    assert r.y == 20i32 && r.h == 210i32
+    assert r.y + r.h == g.y + g.h
+    // Right/bottom grow without moving the origin.
+    let rb = DragState {
+        edges: DragEdges { left: false, right: true, top: false, bottom: true },
+        ..left
+    }
+    let r = drag_apply(rb, g, 25i32, 15i32)
+    assert r.x == g.x && r.y == g.y && r.w == 325i32 && r.h == 195i32
+    // Shrinking below 1 px clamps without moving the anchored edge.
+    let r = drag_apply(left, g, 1000i32, 0i32)
+    assert r.w == 1i32 && r.x == g.x + g.w - 1i32
+    // Move shifts position only.
+    let mv = DragState { resize: false, ..left }
+    let r = drag_apply(mv, g, 12i32, -7i32)
+    assert r.x == 112i32 && r.y == 43i32 && r.w == 300i32 && r.h == 180i32
+}
+
+test "x11 client bind table dedupes chords and plain lock mods" {
+    let t = ClientBindTable.empty()
+    t = ClientBindTable.add(t, MOD_SUPER, 1u8)
+    t = ClientBindTable.add(t, MOD_SUPER, 1u8)
+    t = ClientBindTable.add(t, MOD_SUPER, 3u8)
+    assert t.count == 2u64
+    assert mods_are_plain(0u16, 0u16)
+    assert mods_are_plain(MOD_CAPS, 0u16)
+    assert mods_are_plain(MOD_CAPS | 16u16, 16u16)
+    assert !mods_are_plain(MOD_SUPER, 0u16)
+    assert !mods_are_plain(MOD_SUPER | MOD_CAPS, 0u16)
+}
+
+// ---------------------------------------------------------------------------
 // Fullscreen / maximize / override-redirect / pointer-grab integration
 // ---------------------------------------------------------------------------
 
@@ -2316,6 +2392,655 @@ test "x11 backend create_overlay and theme colors roundtrip" {
             assert XcbHost.get_geometry(ov.to_u64(), mut g) == 1
             assert g.border == 3i32
             assert XcbHost.error_count(h) == 0u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// X11 bar masks, client passive grabs, kill safety and maximize restore
+// ---------------------------------------------------------------------------
+
+fn xt_spawn_xev(x: i32, y: i32, w: i32, h: i32) -> u64 needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("xev")
+    std.sys.arg(mut cmd, "-geometry")
+    std.sys.arg(mut cmd, "${w}x${h}+${x}+${y}")
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let pid: u64 = 0u64
+    let _ = try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(p) => { pid = p.to_u64() },
+            .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                std.sys.IoChild.abort(move leaked)
+            },
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    pid
+}
+
+fn xt_run_xdotool(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("xdotool")
+    for a in args.view_of() {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let _ = try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => true,
+            .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                std.sys.IoChild.abort(move leaked)
+                false
+            },
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn xt_new_window_since(before: [u32; 64], before_n: u32) -> u32 needs { XcbHost } {
+    let kids: [u32; 64] = [0u32; 64]
+    let n = XcbHost.query_tree_of(0u64, mut kids)
+    let i: u64 = 0
+    while i < n.to_u64() && i < 64u64 {
+        if xt_index_of(before, before_n, kids[i]) < 0i64 { return kids[i] }
+        i += 1u64
+    }
+    0u32
+}
+
+fn xt_wait_managed(mut rt: Runtime, root: u32, want: u64) -> bool needs { XcbHost, Backend, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let rounds: u64 = 0
+    while rounds < 500u64 && Model.client_count(rt.state.model) < want {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        xt_pump(mut rt, root, 1u64)
+        rounds += 1u64
+    }
+    Model.client_count(rt.state.model) >= want
+}
+
+test "x11 bar MapWin preserves button mask and delivers clicks to Bar" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            paint_bars(mut rt.state)
+            Backend.flush()
+            let bar = xt_mon(rt).bar_win
+            assert bar != 0u32
+            xt_pump(mut rt, scr.root, 2u64)
+
+            // paint_runtime_bars maps the bar on every repaint; MapWin must
+            // not overwrite the bar's own event mask with the client mask.
+            paint_bars(mut rt.state)
+            Backend.flush()
+            xt_pump(mut rt, scr.root, 1u64)
+            let mask = XcbHost.get_event_mask(bar.to_u64())
+            assert mask & 0x00000004u32 != 0u32 // ButtonPress
+            assert mask & 0x00000008u32 != 0u32 // ButtonRelease
+            assert mask & 0x00000040u32 != 0u32 // PointerMotion
+            assert mask & 0x00008000u32 != 0u32 // Exposure
+            assert mask & 0x00000020u32 != 0u32 // LeaveWindow
+
+            // A client window still gets the client event mask on MapWin.
+            let cw = xt_window(200i32, 200i32, 160i32, 90i32)
+            if cw == 0u32 { Runtime.close(move rt); return }
+            defer { let _ = XcbHost.kill(cw.to_u64()) }
+            Backend.apply(.MapWin(cw))
+            Backend.flush()
+            assert XcbHost.get_event_mask(cw.to_u64()) == CLIENT_EVENT_MASK
+
+            // Clicking a real tag cell on the bar reaches the runtime with
+            // target Bar and commits the tag switch on release.
+            let before_tags = Monitor.selected_tags(xt_mon(rt))
+            let click_x: i32 = -1i32
+            let scan_x: i32 = 0i32
+            while scan_x < scr.width {
+                match bar_position_at_root(rt.state, scan_x, 16i32) {
+                    .Some(hit) => match hit.2 {
+                        .Tag(idx) => if click_x < 0i32 && idx == 1u64 { click_x = scan_x },
+                        _ => {},
+                    },
+                    .None => {},
+                }
+                scan_x += 1i32
+            }
+            assert click_x >= 0i32
+
+            let _ = XcbHost.test_send_button(bar.to_u64(), 1u32, click_x, 16i32, 1u8, 0u16)
+            Backend.flush()
+            let got_press = false
+            let press: Option<BackendEvent> = Option<BackendEvent>.None
+            let rounds: u64 = 0
+            while rounds < 16u64 && !got_press {
+                let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+                let _ = XcbHost.get_geometry(scr.root.to_u64(), mut g)
+                let guard: u64 = 0
+                loop {
+                    match Backend.next_event() {
+                        .Some(ev) => match ev {
+                            .ButtonPress { target, button, x, y, mods } => {
+                                assert target == ButtonTarget.Bar(bar)
+                                assert button == 1u8 && x == click_x && y == 16i32 && mods == 0u16
+                                press = Option<BackendEvent>.Some(ev)
+                                got_press = true
+                            },
+                            _ => {},
+                        },
+                        .None => break,
+                    }
+                    guard += 1u64
+                    if guard > 256u64 { break }
+                }
+                rounds += 1u64
+            }
+            assert got_press
+            match press {
+                .Some(ev) => {
+                    let fx = handle_event(mut rt, ev)
+                    apply_effects(fx)
+                },
+                .None => assert false,
+            }
+
+            let _ = XcbHost.test_send_button(bar.to_u64(), 2u32, click_x, 16i32, 1u8, 0u16)
+            Backend.flush()
+            let got_release = false
+            let rounds2: u64 = 0
+            while rounds2 < 16u64 && !got_release {
+                let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+                let _ = XcbHost.get_geometry(scr.root.to_u64(), mut g)
+                let guard: u64 = 0
+                loop {
+                    match Backend.next_event() {
+                        .Some(ev) => match ev {
+                            .ButtonRelease { target, button, x, y } => {
+                                assert target == ButtonTarget.Bar(bar)
+                                assert button == 1u8 && x == click_x && y == 16i32
+                                let fx = handle_event(mut rt, ev)
+                                apply_effects(fx)
+                                got_release = true
+                            },
+                            _ => {},
+                        },
+                        .None => break,
+                    }
+                    guard += 1u64
+                    if guard > 256u64 { break }
+                }
+                rounds2 += 1u64
+            }
+            assert got_release
+            assert Monitor.selected_tags(xt_mon(rt)) != before_tags
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "x11 KillWin destroys WM-owned windows without killing the connection" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            let bar = Backend.create_bar(1u64, Rect { x: 0i32, y: 0i32, w: 200i32, h: 24i32 })
+            let ov = Backend.create_overlay(Rect { x: 10i32, y: 10i32, w: 50i32, h: 40i32 })
+            if bar == 0u32 || ov == 0u32 { Runtime.close(move rt); return }
+            Backend.apply(.MapWin(ov))
+            Backend.flush()
+
+            // The menu-close hazard: KillWin on a WM-owned window must
+            // destroy that window, never XKillClient the WM connection.
+            Backend.apply(.KillWin(bar))
+            Backend.apply(.KillWin(ov))
+            Backend.flush()
+            let alive: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+            assert XcbHost.screen(h, mut alive) == 1
+            let attrs: WmWinAttrs = WmWinAttrs {
+                class: 0i32, override_redirect: 0u8, mapped: 0u8, pad: [0u8; 2],
+            }
+            assert XcbHost.get_window_attributes(bar.to_u64(), mut attrs) == 0
+            assert XcbHost.get_window_attributes(ov.to_u64(), mut attrs) == 0
+
+            // A real external client is still closed through XKillClient and
+            // the WM connection survives that too.
+            let before_kids: [u32; 64] = [0u32; 64]
+            let before_n = XcbHost.query_tree_of(0u64, mut before_kids)
+            let pid = xt_spawn_xev(220i32, 120i32, 160i32, 120i32)
+            if pid == 0u64 { Runtime.close(move rt); return }
+            defer { kill_test_child(pid) }
+            let win: u32 = 0u32
+            let rounds: u64 = 0
+            while rounds < 400u64 && win == 0u32 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                win = xt_new_window_since(before_kids, before_n)
+                rounds += 1u64
+            }
+            assert win != 0u32
+            Backend.apply(.KillWin(win))
+            Backend.flush()
+            assert XcbHost.screen(h, mut alive) == 1
+            assert XcbHost.get_window_attributes(win.to_u64(), mut attrs) == 0
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+/// Two real xev clients managed by the runtime, initial focus on w1.
+fn xt_two_clients(
+    mut rt: Runtime, scr: WmScreen, root: u32,
+) -> (u32, u32, u64, u64, u32) needs { XcbHost, Backend, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let w1: u32 = 0u32
+    let w2: u32 = 0u32
+    let p1: u64 = 0u64
+    let p2: u64 = 0u64
+    let dummy: u32 = 0u32
+    let before: [u32; 64] = [0u32; 64]
+    let bn = XcbHost.query_tree_of(0u64, mut before)
+    p1 = xt_spawn_xev(40i32, 90i32, 220i32, 160i32)
+    if p1 == 0u64 { return (w1, w2, p1, p2, dummy) }
+    let rounds: u64 = 0
+    while rounds < 400u64 && w1 == 0u32 {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        w1 = xt_new_window_since(before, bn)
+        rounds += 1u64
+    }
+    let before2: [u32; 64] = [0u32; 64]
+    let bn2 = XcbHost.query_tree_of(0u64, mut before2)
+    p2 = xt_spawn_xev(420i32, 90i32, 220i32, 160i32)
+    if p2 == 0u64 || w1 == 0u32 { return (w1, w2, p1, p2, dummy) }
+    let rounds2: u64 = 0
+    while rounds2 < 400u64 && w2 == 0u32 {
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        w2 = xt_new_window_since(before2, bn2)
+        rounds2 += 1u64
+    }
+    let _ = xt_wait_managed(mut rt, root, 2u64)
+    let _ = scr
+    (w1, w2, p1, p2, 1u32)
+}
+
+test "x11 client window grabs focus on plain click" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            rt.state.config.window.ffm = .Off
+            Backend.grab_bindings([], compiled_mouse_binds())
+            Backend.flush()
+            let (w1, w2, p1, p2, ok) = xt_two_clients(mut rt, scr, scr.root)
+            if p1 == 0u64 || p2 == 0u64 || ok == 0u32 { Runtime.close(move rt); return }
+            defer {
+                kill_test_child(p1)
+                kill_test_child(p2)
+            }
+            assert w1 != 0u32 && w2 != 0u32
+            assert Model.client_count(rt.state.model) == 2u64
+
+            let (_, ffx) = focus_commit(mut rt.state.model, 1u64, Option<u32>.Some(w1))
+            apply_effects(ffx)
+            Backend.flush()
+            xt_pump(mut rt, scr.root, 1u64)
+            assert rt.state.selected_window() == Option<u32>.Some(w1)
+
+            let slot2 = x11_test_slot(rt.state, w2)
+            let cx = Rect.center_x(slot2)
+            let cy = Rect.center_y(slot2)
+            xt_run_xdotool(["mousemove", "${cx}", "${cy}", "click", "1"])
+            let focused = false
+            let rounds: u64 = 0
+            while rounds < 250u64 && !focused {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                xt_pump(mut rt, scr.root, 1u64)
+                if rt.state.selected_window() == Option<u32>.Some(w2) { focused = true }
+                rounds += 1u64
+            }
+            assert focused
+            Backend.flush()
+            assert XcbHost.get_focus(h) == w2.to_u64()
+
+            // The pointer was thawed and the other window is clickable too.
+            let slot1 = x11_test_slot(rt.state, w1)
+            let cx1 = Rect.center_x(slot1)
+            let cy1 = Rect.center_y(slot1)
+            xt_run_xdotool(["mousemove", "${cx1}", "${cy1}", "click", "1"])
+            let focused1 = false
+            let rounds1: u64 = 0
+            while rounds1 < 250u64 && !focused1 {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                xt_pump(mut rt, scr.root, 1u64)
+                if rt.state.selected_window() == Option<u32>.Some(w1) { focused1 = true }
+                rounds1 += 1u64
+            }
+            assert focused1
+            Backend.flush()
+            assert XcbHost.get_focus(h) == w1.to_u64()
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "x11 client window grabs drive super move and resize" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            rt.state.config.window.ffm = .Off
+            Backend.grab_bindings([], compiled_mouse_binds())
+            Backend.flush()
+            let (w1, w2, p1, p2, ok) = xt_two_clients(mut rt, scr, scr.root)
+            if p1 == 0u64 || p2 == 0u64 || ok == 0u32 { Runtime.close(move rt); return }
+            defer {
+                kill_test_child(p1)
+                kill_test_child(p2)
+            }
+            assert w1 != 0u32 && w2 != 0u32
+            assert Model.client_count(rt.state.model) == 2u64
+            let tags = Monitor.selected_tags(xt_mon(rt))
+            assert tags == tag_single(1)
+            assert Monitor.visible_tags(xt_mon(rt)) == tags
+            let pt = Monitor.per_tag_for(mut rt.state.model.monitors[0], tags)
+            pt.tree.root = Option<Node>.None
+            pt.tree = pt.tree.apply_preset(.MasterStack, [w1, w2], 1u32)
+            let _ = store_per_tag_tree(mut rt.state.model, 1u64, tags, move pt)
+            apply_effects(layout_all(mut rt.state))
+            Backend.flush()
+            let (_, start_view) = match drag_view_of(rt.state, 1u64) {
+                .Some(v) => v,
+                .None => { Runtime.close(move rt); return },
+            }
+            let start_leaves = start_view.tree.leaves()
+            assert start_leaves[0] == w1 && start_leaves[1] == w2
+            let slot1 = x11_test_slot(rt.state, w1)
+            let slot2 = x11_test_slot(rt.state, w2)
+            assert slot1.w > 10i32 && slot2.w > 10i32
+            assert slot1.x != slot2.x || slot1.y != slot2.y
+            let cx1 = Rect.center_x(slot1)
+            let cy1 = Rect.center_y(slot1)
+            let cx2 = Rect.center_x(slot2)
+            let cy2 = Rect.center_y(slot2)
+
+            // Super+LMB on a real client: the passive grab on the client
+            // window delivers the press to the runtime, which starts the
+            // tiled move drag; dropping on the neighbour swaps the tree.
+            xt_run_xdotool([
+                "keydown", "Super_L", "mousemove", "${cx1}", "${cy1}",
+                "mousedown", "1", "sleep", "0.2", "mousemove", "${cx2}", "${cy2}",
+                "sleep", "0.4", "mouseup", "1", "keyup", "Super_L",
+            ])
+            let saw_drag = false
+            let saw_target = false
+            let target_win = 0u32
+            let done = false
+            let rounds: u64 = 0
+            while rounds < 250u64 && !done {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                xt_pump(mut rt, scr.root, 1u64)
+                match rt.tiled_move.clone() {
+                    .Some(d) => {
+                        saw_drag = true
+                        match d.target {
+                            .Some(t) => { saw_target = true; target_win = t.target },
+                            .None => {},
+                        }
+                    },
+                    .None => if saw_drag { done = true },
+                }
+                rounds += 1u64
+            }
+            assert saw_drag
+            assert saw_target
+            assert target_win == w2
+            assert rt.tiled_move.is_none()
+            let (_, after_move) = match drag_view_of(rt.state, 1u64) {
+                .Some(v) => v,
+                .None => { Runtime.close(move rt); return },
+            }
+            let leaves = after_move.tree.leaves()
+            assert leaves.len() == 2u64
+            assert leaves[0] == w2 && leaves[1] == w1
+            // WM model geometry, not just raw X configure, follows the drop.
+            for w in [w1, w2] {
+                let c = xt_client(rt.state.model, w)
+                let g = xt_geometry(w)
+                assert g.x == c.geo.x && g.y == c.geo.y
+                assert g.w == c.geo.w && g.h == c.geo.h
+            }
+
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "x11 client window grabs drive super right resize" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            rt.state.config.window.ffm = .Off
+            Backend.grab_bindings([], compiled_mouse_binds())
+            Backend.flush()
+            let (w1, w2, p1, p2, ok) = xt_two_clients(mut rt, scr, scr.root)
+            if p1 == 0u64 || p2 == 0u64 || ok == 0u32 { Runtime.close(move rt); return }
+            defer {
+                kill_test_child(p1)
+                kill_test_child(p2)
+            }
+            assert w1 != 0u32 && w2 != 0u32
+            assert Model.client_count(rt.state.model) == 2u64
+            let tags = Monitor.selected_tags(xt_mon(rt))
+            let pt = Monitor.per_tag_for(mut rt.state.model.monitors[0], tags)
+            pt.tree.root = Option<Node>.None
+            pt.tree = pt.tree.apply_preset(.MasterStack, [w1, w2], 1u32)
+            let _ = store_per_tag_tree(mut rt.state.model, 1u64, tags, move pt)
+            apply_effects(layout_all(mut rt.state))
+            Backend.flush()
+            let (_, start_view) = match drag_view_of(rt.state, 1u64) {
+                .Some(v) => v,
+                .None => { Runtime.close(move rt); return },
+            }
+            let start_leaves = start_view.tree.leaves()
+            assert start_leaves[0] == w1 && start_leaves[1] == w2
+            let slot2 = x11_test_slot(rt.state, w2)
+            // Super+RMB near the left seam of the right-hand client starts
+            // the tiled tree resize through its passive window grab.
+            let px = slot2.x + 30i32
+            let py = Rect.center_y(slot2)
+            let before_w1 = xt_client(rt.state.model, w1).geo
+            let before_w2 = xt_client(rt.state.model, w2).geo
+            xt_run_xdotool([
+                "keydown", "Super_L", "mousemove", "${px}", "${py}",
+                "mousedown", "3", "sleep", "0.2", "mousemove", "${px + 120i32}", "${py}",
+                "sleep", "0.4", "mouseup", "3", "keyup", "Super_L",
+            ])
+            let saw_resize = false
+            let done = false
+            let rounds: u64 = 0
+            while rounds < 300u64 && !done {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                xt_pump(mut rt, scr.root, 1u64)
+                match rt.tiled_resize {
+                    .Some(_) => { saw_resize = true },
+                    .None => if saw_resize { done = true },
+                }
+                rounds += 1u64
+            }
+            assert saw_resize
+            assert rt.tiled_resize.is_none()
+            let after_w1 = xt_client(rt.state.model, w1).geo
+            let after_w2 = xt_client(rt.state.model, w2).geo
+            assert after_w1.w != before_w1.w || after_w2.w != before_w2.w
+            // Tree resize updates the model geometry and Configures match.
+            for w in [w1, w2] {
+                let c = xt_client(rt.state.model, w)
+                let g = xt_geometry(w)
+                assert g.x == c.geo.x && g.y == c.geo.y
+                assert g.w == c.geo.w && g.h == c.geo.h
+            }
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "x11 floating super right drag anchors the grabbed left and top edges" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            rt.numlock = Backend.numlock_mask()
+            rt.state.config.window.ffm = .Off
+            Backend.grab_bindings([], compiled_mouse_binds())
+            Backend.flush()
+            let before: [u32; 64] = [0u32; 64]
+            let bn = XcbHost.query_tree_of(0u64, mut before)
+            let pid = xt_spawn_xev(140i32, 140i32, 320i32, 220i32)
+            if pid == 0u64 { Runtime.close(move rt); return }
+            defer { kill_test_child(pid) }
+            let win: u32 = 0u32
+            let rounds: u64 = 0
+            while rounds < 400u64 && win == 0u32 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                win = xt_new_window_since(before, bn)
+                rounds += 1u64
+            }
+            assert win != 0u32
+            let _ = xt_wait_managed(mut rt, scr.root, 1u64)
+            assert Model.client_count(rt.state.model) == 1u64
+            apply_effects(set_placement(mut rt.state.model, win, true))
+            Backend.flush()
+            xt_pump(mut rt, scr.root, 1u64)
+            let g0 = xt_geometry(win)
+            assert g0.w > 160i32 && g0.h > 120i32
+            let px = g0.x + 30i32
+            let py = g0.y + 30i32
+            xt_run_xdotool([
+                "keydown", "Super_L", "mousemove", "${px}", "${py}",
+                "mousedown", "3", "sleep", "0.2", "mousemove", "${px + 80i32}", "${py + 50i32}",
+                "sleep", "0.4", "mouseup", "3", "keyup", "Super_L",
+            ])
+            let moved = false
+            let rounds2: u64 = 0
+            while rounds2 < 250u64 && !moved {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                xt_pump(mut rt, scr.root, 1u64)
+                let g = xt_geometry(win)
+                if g.x != g0.x || g.y != g0.y { moved = true }
+                rounds2 += 1u64
+            }
+            assert moved
+            let g1 = xt_geometry(win)
+            assert g1.x == g0.x + 80i32 && g1.w == g0.w - 80i32
+            assert g1.y == g0.y + 50i32 && g1.h == g0.h - 50i32
+            // The opposite (right/bottom) outer edge stays anchored.
+            assert g1.x + g1.w == g0.x + g0.w
+            assert g1.y + g1.h == g0.y + g0.h
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
+        }
+    }
+}
+
+test "x11 maximize remove from tiled lens resolves centered floating geometry" {
+    provide { XcbHost, std.sys.Host, DbusHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer { XcbHost.close(h) }
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        provide { X11Backend(h), X11TextMetrics } {
+            let rt = xt_runtime(scr)
+            let w1 = xt_window(40i32, 40i32, 320i32, 200i32)
+            let w2 = xt_window(400i32, 40i32, 320i32, 200i32)
+            if w1 == 0u32 || w2 == 0u32 { Runtime.close(move rt); return }
+            defer { let _ = XcbHost.kill(w1.to_u64()); let _ = XcbHost.kill(w2.to_u64()) }
+            xt_add(mut rt, w1, tag_raw(tag_single(1)))
+            xt_add(mut rt, w2, tag_raw(tag_single(1)))
+            apply_effects(layout_all(mut rt.state))
+            let net_state = XcbHost.intern_atom(h, b"_NET_WM_STATE")
+            let max_vert = XcbHost.intern_atom(h, b"_NET_WM_STATE_MAXIMIZED_VERT")
+            let max_horz = XcbHost.intern_atom(h, b"_NET_WM_STATE_MAXIMIZED_HORZ")
+            // Tiled lens maximize add then remove: remove switches placement
+            // to floating and must resolve a centered floating rect in the
+            // same event, updating both model and X geometry.
+            xt_send_state(h, w1, net_state, max_vert, 1i64)
+            xt_pump(mut rt, scr.root, 3u64)
+            xt_send_state(h, w1, net_state, max_vert, 0i64)
+            xt_pump(mut rt, scr.root, 3u64)
+            let c = xt_client(rt.state.model, w1)
+            assert c.mode.placement == .Floating
+            let work = Monitor.work_rect(xt_mon(rt))
+            let want = Client.resolve_float_rect(c, work)
+            assert c.geo == want
+            let g = xt_geometry(w1)
+            assert g.x == want.x && g.y == want.y
+            assert g.w == want.w && g.h == want.h
+            assert !xt_has_state(w1, max_vert, net_state)
+            assert !xt_has_state(w1, max_horz, net_state)
+
+            // EWMH fullscreen request applies its geometry in the same event.
+            let fs = XcbHost.intern_atom(h, b"_NET_WM_STATE_FULLSCREEN")
+            xt_send_state(h, w2, net_state, fs, 1i64)
+            xt_pump(mut rt, scr.root, 2u64)
+            assert ClientMode.is_true_fullscreen(xt_client(rt.state.model, w2).mode)
+            let fg = xt_geometry(w2)
+            assert fg.x == 0i32 && fg.y == 0i32
+            assert fg.w == scr.width && fg.h == scr.height
+            assert fg.border == 0i32
+            xt_send_state(h, w2, net_state, fs, 0i64)
+            xt_pump(mut rt, scr.root, 2u64)
+            assert !ClientMode.is_fullscreen(xt_client(rt.state.model, w2).mode)
+            assert XcbHost.error_count(h) == 0u32
+            Runtime.close(move rt)
         }
     }
 }

@@ -47,6 +47,15 @@ pub const CLIENT_EVENT_MASK: u32 = 0x00020000u32 // StructureNotify
     | 0x00200000u32 // FocusChange
     | 0x00400000u32 // PropertyChange
 
+/// Event mask a WM bar window keeps: button presses/releases, pointer motion
+/// (bar hover feedback) and exposure/leave. MapWin must not overwrite this
+/// with CLIENT_EVENT_MASK.
+pub const BAR_EVENT_MASK: u32 = 0x00000004u32 // ButtonPress
+    | 0x00000008u32 // ButtonRelease
+    | 0x00000020u32 // LeaveWindow
+    | 0x00000040u32 // PointerMotion
+    | 0x00008000u32 // Exposure
+
 /// The X atom type `ATOM` (predefined atom 4), used for atom-list properties.
 pub const XA_ATOM: u64 = 4u64
 
@@ -216,19 +225,182 @@ pub fn unpack_button_win(packed: u64) -> u64 { packed >> 32 }
 pub fn unpack_button_mods(packed: u64) -> u16 { ((packed >> 8) & 0xFFFFu64).to_u16() }
 pub fn unpack_button_button(packed: u64) -> u8 { (packed & 0xFFu64).to_u8() }
 
+/// Edges of a floating window grabbed for a cursor-driven resize.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct DragEdges {
+    pub left: bool,
+    pub right: bool,
+    pub top: bool,
+    pub bottom: bool,
+}
+
+pub fn DragEdges.none() -> DragEdges {
+    DragEdges { left: false, right: false, top: false, bottom: false }
+}
+
+/// Which edges a press at root pointer `(px, py)` grabs on `geo`, matching
+/// Rust `ResizeDirection::from_hit` (thirds, corners in the outer thirds).
+pub fn drag_edges_at(geo: WmGeometry, px: i32, py: i32) -> DragEdges {
+    let hit_x = px - geo.x
+    let hit_y = py - geo.y
+    let w = geo.w
+    let h = geo.h
+    let out = DragEdges.none()
+    if hit_y > h / 2i32 {
+        if hit_x < w / 3i32 {
+            out.left = true
+            if hit_y >= 2i32 * h / 3i32 { out.bottom = true }
+        } else if hit_x > 2i32 * w / 3i32 {
+            out.right = true
+            if hit_y >= 2i32 * h / 3i32 { out.bottom = true }
+        } else {
+            out.bottom = true
+        }
+    } else if hit_x < w / 3i32 {
+        out.left = true
+        if hit_y <= h / 3i32 { out.top = true }
+    } else if hit_x > 2i32 * w / 3i32 {
+        out.right = true
+        if hit_y <= h / 3i32 { out.top = true }
+    } else {
+        out.top = true
+    }
+    out
+}
+
 /// WM-driven pointer drag. `last_*` are root coordinates of the previous
 /// motion event so each Motion advances the window by the pointer delta.
+/// `movable` is false for a grab-transport overlay (the runtime owns the
+/// gesture and drives the real client itself); the active grab is still
+/// tracked so its release thaws the pointer. `edges` anchors a resize.
 @derive(Copy)
 pub struct DragState {
     pub active: bool,
     pub resize: bool,
+    pub movable: bool,
     pub win: u32,
     pub last_x: i32,
     pub last_y: i32,
+    pub edges: DragEdges,
 }
 
 pub fn DragState.empty() -> DragState {
-    DragState { active: false, resize: false, win: 0u32, last_x: 0i32, last_y: 0i32 }
+    DragState {
+        active: false, resize: false, movable: false, win: 0u32,
+        last_x: 0i32, last_y: 0i32, edges: DragEdges.none(),
+    }
+}
+
+/// A passive-grab button press waiting for its XAllowEvents thaw. Plain
+/// clicks on an unfocused client are replayed after focus is applied; bound
+/// chords and captured gestures discard the press while an active grab takes
+/// over.
+@derive(Copy)
+pub struct PendingPress {
+    pub active: bool,
+    pub replay: bool,
+}
+
+pub fn PendingPress.empty() -> PendingPress {
+    PendingPress { active: false, replay: false }
+}
+
+/// Client-window button chords from the last `grab_bindings` call. The
+/// backend installs these plus plain Button1/3 click-to-focus grabs on every
+/// managed client window (the managed list lives in this layer, not in the
+/// Backend interface used by the runtime).
+pub const CLIENT_BIND_CAP: u64 = 16
+
+@derive(Copy)
+pub struct ClientBindTable {
+    pub mods: [u16; 16],
+    pub buttons: [u8; 16],
+    pub count: u64,
+}
+
+pub fn ClientBindTable.empty() -> ClientBindTable {
+    ClientBindTable { mods: [0u16; 16], buttons: [0u8; 16], count: 0u64 }
+}
+
+pub fn ClientBindTable.add(t: ClientBindTable, mods: u16, button: u8) -> ClientBindTable {
+    let out = t
+    if out.count >= CLIENT_BIND_CAP { return out }
+    let i: u64 = 0
+    while i < out.count {
+        if out.mods[i] == mods && out.buttons[i] == button { return out }
+        i += 1
+    }
+    out.mods[out.count] = mods
+    out.buttons[out.count] = button
+    out.count += 1
+    out
+}
+
+/// True when `mods` carries no modifiers besides CapsLock/NumLock.
+pub fn mods_are_plain(mods: u16, numlock: u16) -> bool {
+    (mods & (MOD_CAPS | numlock)) == mods
+}
+
+/// WM-owned helper windows (bars are tracked separately in `BarList`):
+/// insertion previews, slop surface, grab transport, in-process menus. They
+/// are mapped/configured through the effects but must not receive the client
+/// event mask or client button grabs.
+pub const OWNED_WIN_CAP: u64 = 64
+
+@derive(Copy)
+pub struct OwnedWins {
+    pub wins: [u32; 64],
+    pub count: u64,
+}
+
+pub fn OwnedWins.empty() -> OwnedWins {
+    OwnedWins { wins: [0u32; 64], count: 0u64 }
+}
+
+pub fn OwnedWins.contains(o: OwnedWins, win: u32) -> bool {
+    let i: u64 = 0
+    while i < o.count && i < OWNED_WIN_CAP {
+        if o.wins[i] == win { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn OwnedWins.add(o: OwnedWins, win: u32) -> OwnedWins {
+    let out = o
+    if OwnedWins.contains(out, win) { return out }
+    if out.count < OWNED_WIN_CAP {
+        out.wins[out.count] = win
+        out.count += 1
+    }
+    out
+}
+
+pub fn OwnedWins.remove(o: OwnedWins, win: u32) -> OwnedWins {
+    let out = OwnedWins.empty()
+    let i: u64 = 0
+    while i < o.count && i < OWNED_WIN_CAP {
+        if o.wins[i] != win {
+            out.wins[out.count] = o.wins[i]
+            out.count += 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Copy `bars` without `win` (a destroyed bar window).
+pub fn bar_list_remove(bars: BarList, win: u32) -> BarList {
+    let out = BarList.empty()
+    let i: u64 = 0
+    while i < bars.count && i < BAR_LIST_CAP {
+        if bars.wins[i] != win {
+            out.wins[out.count] = bars.wins[i]
+            out.count += 1
+        }
+        i += 1
+    }
+    out
 }
 
 /// Windows this WM unmapped itself. X delivers an UnmapNotify both to the
@@ -635,25 +807,55 @@ fn geometry_of(win: u32) -> Option<WmGeometry> needs { XcbHost } {
     }
 }
 
-/// Move/resize a window by the drag delta. Resize grows the inner size;
-/// move shifts the outer position. The current geometry is the source of
-/// truth, so a lost event cannot drift the window. Returns the geometry that
-/// was configured so the caller keeps its cache in sync.
+/// Result of one drag delta applied to the current window geometry. Resize
+/// honors the grabbed edges (left/top move that edge and keep the opposite
+/// edge anchored); move shifts the outer position.
+pub fn drag_apply(drag: DragState, g: WmGeometry, dx: i32, dy: i32) -> WmGeometry {
+    if drag.resize {
+        let nx = g.x
+        let ny = g.y
+        let nw = g.w
+        let nh = g.h
+        if drag.edges.left {
+            let raw = g.w - dx
+            if raw < 1i32 {
+                nw = 1i32
+                nx = g.x + g.w - 1i32
+            } else {
+                nx = g.x + dx
+                nw = raw
+            }
+        } else if drag.edges.right {
+            nw = if g.w + dx < 1i32 { 1i32 } else { g.w + dx }
+        }
+        if drag.edges.top {
+            let raw = g.h - dy
+            if raw < 1i32 {
+                nh = 1i32
+                ny = g.y + g.h - 1i32
+            } else {
+                ny = g.y + dy
+                nh = raw
+            }
+        } else if drag.edges.bottom {
+            nh = if g.h + dy < 1i32 { 1i32 } else { g.h + dy }
+        }
+        WmGeometry { x: nx, y: ny, w: nw, h: nh, border: g.border }
+    } else {
+        WmGeometry { x: g.x + dx, y: g.y + dy, w: g.w, h: g.h, border: g.border }
+    }
+}
+
+/// Move/resize a grabbed window by the drag delta. The current geometry is
+/// the source of truth, so a lost event cannot drift the window. Returns the
+/// geometry that was configured so the caller keeps its cache in sync.
 fn drag_step(drag: DragState, dx: i32, dy: i32) -> Option<WmGeometry> needs { XcbHost } {
+    if !drag.movable { return Option<WmGeometry>.None }
     let g = match geometry_of(drag.win) {
         .Some(g) => g,
         .None => return Option<WmGeometry>.None,
     }
-    let next = if drag.resize {
-        WmGeometry {
-            x: g.x, y: g.y,
-            w: if g.w + dx < 1i32 { 1i32 } else { g.w + dx },
-            h: if g.h + dy < 1i32 { 1i32 } else { g.h + dy },
-            border: g.border,
-        }
-    } else {
-        WmGeometry { x: g.x + dx, y: g.y + dy, w: g.w, h: g.h, border: g.border }
-    }
+    let next = drag_apply(drag, g, dx, dy)
     let _ = XcbHost.configure(drag.win.to_u64(), next.x, next.y, next.w, next.h, next.border)
     Option<WmGeometry>.Some(next)
 }
@@ -1005,6 +1207,12 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     let drag: std.cell.Cell<DragState> = std.cell.Cell.new(DragState.empty())
     let pending_unmaps: std.cell.Cell<PendingUnmaps> = std.cell.Cell.new(PendingUnmaps.empty())
     let managed: std.cell.Cell<ManagedWins> = std.cell.Cell.new(ManagedWins.empty())
+    let overlays: std.cell.Cell<OwnedWins> = std.cell.Cell.new(OwnedWins.empty())
+    let client_binds: std.cell.Cell<ClientBindTable> = std.cell.Cell.new(ClientBindTable.empty())
+    let focused_win: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    let numlock_cell: std.cell.Cell<u16> = std.cell.Cell.new(0u16)
+    let pending_press: std.cell.Cell<PendingPress> = std.cell.Cell.new(PendingPress.empty())
+    let grab_held: std.cell.Cell<bool> = std.cell.Cell.new(false)
     // Theme-derived host pixels (bar background + window border accent),
     // replaced by `set_colors` at session startup.
     let colors: std.cell.Cell<BackendColors> = std.cell.Cell.new(BackendColors.default())
@@ -1020,6 +1228,15 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     fn fd() -> i32 { XcbHost.fd(handle) }
 
     fn next_event() -> Option<BackendEvent> {
+        // A press delivered through a synchronous passive grab was already
+        // handled by the runtime (focus/raise/drag effects queued on the
+        // connection); thaw the pointer before reading the next event.
+        let pp = std.cell.Cell.get(pending_press)
+        if pp.active {
+            let mode = if pp.replay { 2u8 } else { 1u8 }
+            let _ = XcbHost.allow_events(mode)
+            std.cell.Cell.set(pending_press, PendingPress.empty())
+        }
         let ev: WmEvent = WmEvent.zero()
         if XcbHost.poll_event(handle, mut ev) != 1 {
             return Option<BackendEvent>.None
@@ -1047,8 +1264,22 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         // ours (our own unmaps were already swallowed above).
         if ev.kind == EV_DESTROY_NOTIFY
             || (ev.kind == EV_UNMAP_NOTIFY && ev.synthetic == 0u8) {
+            let dying = ev.win.to_u32()
+            let was_managed = ManagedWins.contains(std.cell.Cell.get(managed), dying)
+            if was_managed {
+                let _ = XcbHost.ungrab_buttons(ev.win)
+            }
             std.cell.Cell.set(managed,
-                ManagedWins.remove(std.cell.Cell.get(managed), ev.win.to_u32()))
+                ManagedWins.remove(std.cell.Cell.get(managed), dying))
+            if std.cell.Cell.get(focused_win) == dying {
+                std.cell.Cell.set(focused_win, 0u32)
+            }
+            if ev.kind == EV_DESTROY_NOTIFY {
+                std.cell.Cell.set(overlays,
+                    OwnedWins.remove(std.cell.Cell.get(overlays), dying))
+                std.cell.Cell.set(bars,
+                    bar_list_remove(std.cell.Cell.get(bars), dying))
+            }
         }
         // ICCCM 4.1.5: windows we do not manage get their ConfigureRequest
         // granted verbatim. Swallowing it would stall clients that wait for
@@ -1060,7 +1291,9 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
             return Option<BackendEvent>.None
         }
         // An active WM drag consumes motion: move/resize the captured window
-        // and end on the release the grab delivers.
+        // and end on the release the grab delivers. The grab-transport
+        // overlay of a runtime gesture has `movable = false`: it only keeps
+        // the active pointer grab alive without touching any window geometry.
         let ds = std.cell.Cell.get(drag)
         if ds.active {
             if ev.kind == EV_MOTION {
@@ -1073,13 +1306,37 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
             } else if ev.kind == EV_BUTTON_RELEASE {
                 let _ = XcbHost.ungrab_pointer()
                 std.cell.Cell.set(drag, DragState.empty())
+                std.cell.Cell.set(grab_held, false)
             }
         }
         let root = screen_of(handle).root
+        // A ButtonPress on a managed client window (or the root) came through
+        // a synchronous passive grab: the server froze the pointer until we
+        // XAllowEvents. Record how to thaw it once the runtime handled the
+        // press: plain clicks on clients replay to the client, modifier chords
+        // and captured gestures discard.
+        if ev.kind == EV_BUTTON_PRESS && ev.synthetic == 0u8
+            && !ds.active && !std.cell.Cell.get(grab_held) {
+            let w = ev.win.to_u32()
+            if w != root && ManagedWins.contains(std.cell.Cell.get(managed), w) {
+                let plain = mods_are_plain(ev.mods, std.cell.Cell.get(numlock_cell))
+                std.cell.Cell.set(pending_press, PendingPress { active: true, replay: plain })
+            } else if w == root {
+                std.cell.Cell.set(pending_press, PendingPress { active: true, replay: false })
+            }
+        }
         translate_wm_event(ev, atoms, root, std.cell.Cell.get(bars))
     }
 
-    fn flush() { let _ = XcbHost.flush(handle) }
+    fn flush() {
+        let pp = std.cell.Cell.get(pending_press)
+        if pp.active {
+            let mode = if pp.replay { 2u8 } else { 1u8 }
+            let _ = XcbHost.allow_events(mode)
+            std.cell.Cell.set(pending_press, PendingPress.empty())
+        }
+        let _ = XcbHost.flush(handle)
+    }
 
     fn screen_rect() -> Rect {
         screen_rect_of(handle)
@@ -1174,9 +1431,21 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
                 }
             }
             .MapWin(win) => {
-                std.cell.Cell.set(pending_unmaps, PendingUnmaps.remove(std.cell.Cell.get(pending_unmaps), win))
-                std.cell.Cell.set(managed, ManagedWins.add(std.cell.Cell.get(managed), win))
-                let _ = XcbHost.select_input(win.to_u64(), CLIENT_EVENT_MASK)
+                let w = win
+                std.cell.Cell.set(pending_unmaps, PendingUnmaps.remove(std.cell.Cell.get(pending_unmaps), w))
+                let bars_now = std.cell.Cell.get(bars)
+                let overlays_now = std.cell.Cell.get(overlays)
+                if BarList.contains(bars_now, w) || OwnedWins.contains(overlays_now, w) {
+                    // Bars and WM-owned helper windows keep the event mask
+                    // they were created with (button press/release, motion,
+                    // exposure, leave); overwriting it with the client mask
+                    // would silently kill every bar click.
+                } else {
+                    std.cell.Cell.set(managed, ManagedWins.add(std.cell.Cell.get(managed), w))
+                    let _ = XcbHost.select_input(win.to_u64(), CLIENT_EVENT_MASK)
+                    x11_grab_client_buttons(w, std.cell.Cell.get(focused_win) == w,
+                        std.cell.Cell.get(numlock_cell), std.cell.Cell.get(client_binds))
+                }
                 let _ = XcbHost.map(win.to_u64())
             }
             .UnmapWin(win) => {
@@ -1185,16 +1454,50 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
             }
             .RaiseWin(win) => { let _ = XcbHost.raise(win.to_u64()) }
             .FocusWin(win) => {
+                let w = win
                 let _ = XcbHost.focus(win.to_u64())
                 let _ = XcbHost.set_active_window(win.to_u64())
+                let old = std.cell.Cell.get(focused_win)
+                if old != w {
+                    std.cell.Cell.set(focused_win, w)
+                    let m = std.cell.Cell.get(managed)
+                    let nl = std.cell.Cell.get(numlock_cell)
+                    let binds = std.cell.Cell.get(client_binds)
+                    if old != 0u32 && ManagedWins.contains(m, old) {
+                        x11_grab_client_buttons(old, false, nl, binds)
+                    }
+                    if ManagedWins.contains(m, w) {
+                        x11_grab_client_buttons(w, true, nl, binds)
+                    }
+                }
             }
             .UnfocusWin(win) => {
-                let _ = win
+                let w = win
                 // 0 => PointerRoot, the ICCCM hand-back when nothing is focused.
                 let _ = XcbHost.focus(0u64)
                 let _ = XcbHost.set_active_window(0u64)
+                if std.cell.Cell.get(focused_win) == w {
+                    std.cell.Cell.set(focused_win, 0u32)
+                    if ManagedWins.contains(std.cell.Cell.get(managed), w) {
+                        x11_grab_client_buttons(w, false,
+                            std.cell.Cell.get(numlock_cell), std.cell.Cell.get(client_binds))
+                    }
+                }
             }
-            .KillWin(win) => { let _ = XcbHost.kill(win.to_u64()) }
+            .KillWin(win) => {
+                // Safe for both clients and WM-owned windows: the host
+                // destroys a window created by this connection instead of
+                // XKillClient closing the WM's own connection.
+                let w = win
+                let _ = XcbHost.kill(win.to_u64())
+                std.cell.Cell.set(overlays,
+                    OwnedWins.remove(std.cell.Cell.get(overlays), w))
+                std.cell.Cell.set(bars,
+                    bar_list_remove(std.cell.Cell.get(bars), w))
+                std.cell.Cell.set(managed,
+                    ManagedWins.remove(std.cell.Cell.get(managed), w))
+                if std.cell.Cell.get(focused_win) == w { std.cell.Cell.set(focused_win, 0u32) }
+            }
             .CloseGraceful(win) => {
                 // ICCCM 4.1.2.7: ask a client to delete itself only when it
                 // advertises WM_DELETE_WINDOW in WM_PROTOCOLS.
@@ -1330,7 +1633,12 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     }
 
     fn create_overlay(rect: Rect) -> u32 {
-        x11_create_overlay(rect)
+        let w = x11_create_overlay(rect)
+        if w != 0u32 {
+            std.cell.Cell.set(overlays,
+                OwnedWins.add(std.cell.Cell.get(overlays), w))
+        }
+        w
     }
 
     fn create_bar(mon_id: u64, rect: Rect) -> u32 {
@@ -1341,12 +1649,20 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         // entry point; keep the sentinel branch while runtime callers
         // (mouse_runtime/runtime) still pass OVERLAY_MONITOR.
         if mon_id == OVERLAY_MONITOR {
-            return x11_create_overlay(rect)
+            let w = x11_create_overlay(rect)
+            if w != 0u32 {
+                std.cell.Cell.set(overlays,
+                    OwnedWins.add(std.cell.Cell.get(overlays), w))
+            }
+            return w
         }
         let win = XcbHost.create_bar_window(
             rect.x, rect.y, rect.w, rect.h, std.cell.Cell.get(colors).bar_bg)
         if win == 0u64 { return 0u32 }
         let w = win.to_u32()
+        // The host's creation mask is also the tray interposer's bar
+        // signature; add pointer motion afterwards for bar hover feedback.
+        let _ = XcbHost.select_input(win, BAR_EVENT_MASK)
         std.cell.Cell.set(bars, BarList.push(std.cell.Cell.get(bars), w))
         // The runtime has no separate bar-map effect: a created bar is shown.
         let _ = XcbHost.map(win)
@@ -1400,6 +1716,14 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
         std.cell.Cell.set(grabs, GrabState.empty())
 
         let nl = host_numlock_mask(handle)
+        std.cell.Cell.set(numlock_cell, nl)
+        let bind_table = ClientBindTable.empty()
+        for bind in buttons.view_of() {
+            if bind.target == .ClientWin {
+                bind_table = ClientBindTable.add(bind_table, bind.mods, bind.button)
+            }
+        }
+        std.cell.Cell.set(client_binds, bind_table)
         let locks: [u16; 4] = [0u16, MOD_CAPS, nl, MOD_CAPS | nl]
 
         // Keys: resolve each binding's keysym to every keycode producing it in
@@ -1438,8 +1762,10 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
             }
         }
 
-        // Buttons: root and bar windows (client-window grabs would need the
-        // managed window list, which the Backend interface does not expose).
+        // Root and bar passive grabs. Client windows get the same ClientWin
+        // chords plus plain click-to-focus buttons installed directly on each
+        // managed window, where they take precedence over the client's own
+        // implicit button grab.
         let root = screen_of(handle).root
         for bind in buttons.view_of() {
             let wins: Vec<u32> = []
@@ -1468,6 +1794,15 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
                 }
             }
         }
+        let m = std.cell.Cell.get(managed)
+        let focused_now = std.cell.Cell.get(focused_win)
+        let binds_now = std.cell.Cell.get(client_binds)
+        let mi: u64 = 0
+        while mi < m.count && mi < 128u64 {
+            let w = m.wins[mi]
+            x11_grab_client_buttons(w, focused_now == w, nl, binds_now)
+            mi += 1u64
+        }
         let _ = XcbHost.flush(handle)
     }
 
@@ -1489,26 +1824,56 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost } {
     fn ungrab_server() { let _ = XcbHost.ungrab_server() }
 
     fn begin_interactive(win: u32, resize: bool) {
+        // A captured gesture discards the press that activated its passive
+        // grab; thaw before taking the active pointer grab.
+        let pp = std.cell.Cell.get(pending_press)
+        if pp.active {
+            let _ = XcbHost.allow_events(1u8)
+            std.cell.Cell.set(pending_press, PendingPress.empty())
+        }
         let shape = if resize { CURSOR_FLEUR } else { CURSOR_GRABBING }
         let xshape = cursor_x11_shape(shape)
         if XcbHost.grab_pointer(win.to_u64(), xshape) != 1 { return }
+        std.cell.Cell.set(grab_held, true)
         let _ = XcbHost.set_cursor(xshape)
         let pt: WmPoint = WmPoint { x: 0i32, y: 0i32 }
         let _ = XcbHost.query_pointer(mut pt)
+        // Grab-transport overlays (runtime-owned gesture windows) only need
+        // the active pointer grab; moving them would fight the runtime's own
+        // drag policy.
+        let overlay = OwnedWins.contains(std.cell.Cell.get(overlays), win)
+        let edges = if resize && !overlay {
+            match geometry_of(win) {
+                .Some(g) => drag_edges_at(g, pt.x, pt.y),
+                .None => DragEdges.none(),
+            }
+        } else {
+            DragEdges.none()
+        }
         std.cell.Cell.set(drag, DragState {
-            active: true, resize, win, last_x: pt.x, last_y: pt.y,
+            active: true, resize: resize && !overlay, movable: !overlay, win,
+            last_x: pt.x, last_y: pt.y, edges,
         })
     }
 
     fn grab_drag_pointer(shape: u32) {
+        let pp = std.cell.Cell.get(pending_press)
+        if pp.active {
+            let _ = XcbHost.allow_events(1u8)
+            std.cell.Cell.set(pending_press, PendingPress.empty())
+        }
         let root = screen_of(handle).root
         let xshape = cursor_x11_shape(shape)
         if XcbHost.grab_pointer(root.to_u64(), xshape) == 1 {
+            std.cell.Cell.set(grab_held, true)
             let _ = XcbHost.set_cursor(xshape)
         }
     }
 
-    fn ungrab_drag_pointer() { let _ = XcbHost.ungrab_pointer() }
+    fn ungrab_drag_pointer() {
+        let _ = XcbHost.ungrab_pointer()
+        std.cell.Cell.set(grab_held, false)
+    }
 }
 
 /// Real bar text metrics from the Xft font set loaded in the host.
@@ -1516,6 +1881,40 @@ pub layer X11TextMetrics: TextMetrics needs { XcbHost } {
     fn text_width(text: [u8], role: u32) -> i32 { XcbHost.text_width(text, role) }
     fn font_metrics(role: u32) -> (i32, i32) {
         (XcbHost.font_height(role), XcbHost.font_ascent(role))
+    }
+}
+
+/// Install the passive button grabs on one managed client window: plain
+/// Button1/Button3 for click-to-focus while unfocused, plus every configured
+/// ClientWin chord (always, including the focused client). Lock variants
+/// mirror the root/key grab pass.
+pub fn x11_grab_client_buttons(
+    win: u32, is_focused: bool, nl: u16, binds: ClientBindTable,
+) needs { XcbHost } {
+    let w64 = win.to_u64()
+    let _ = XcbHost.ungrab_buttons(w64)
+    let locks: [u16; 4] = [0u16, MOD_CAPS, nl, MOD_CAPS | nl]
+    if !is_focused {
+        let i: u64 = 0
+        let plain: [u8; 2] = [1u8, 3u8]
+        while i < 2u64 {
+            let b = plain[i]
+            for lock in locks {
+                let _ = XcbHost.grab_button(w64, b, lock, 0u32)
+            }
+            i += 1
+        }
+    }
+    let bi: u64 = 0
+    while bi < binds.count && bi < CLIENT_BIND_CAP {
+        let mods = binds.mods[bi]
+        let button = binds.buttons[bi]
+        if !is_focused || mods != 0u16 {
+            for lock in locks {
+                let _ = XcbHost.grab_button(w64, button, mods | lock, 0u32)
+            }
+        }
+        bi += 1
     }
 }
 
