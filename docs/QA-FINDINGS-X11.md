@@ -229,8 +229,9 @@ documented only (reserved area or design decision). Severity is user impact.
   should be updated separately (not part of this QA fix set).
 - **`maximize`/`unmaximize` EWMH on tiled windows** keeps the Rust "tile/float
   switch lie": adding maximize to a tiled window is a visual no-op and removing
-  it floats the window centered (observed xterm 402,141 790x644). Parity with
-  Rust `apply_maximize_intent_on`; documented as UX question only.
+  it floats the window at a resolved centered/capped rect. Regression test:
+  `net wm state unmaximize resolves floating geometry for a tiled client`
+  (`runtime/focus_runtime_tests.blood`).
 
 ## 1b. Follow-up QA residual fixes (branch `wt/qares`, base 4252850)
 

@@ -290,17 +290,16 @@ design decision). Severity is user impact.
     focus, floating and theme` and `drm backend border colours follow focus
     and theme` (host `wmwl_test_border_get` query hook).
 
-17. **OPEN (medium, X11 maximize/restore; other agent) — Unmaximize request
-    leaves the client floating at its old tiled geometry.**
-    Sending `_NET_WM_STATE_MAXIMIZED_VERT/HORZ` to tiled C kept geometry
-    526x849 at (0,33) border 3 (state presentation "maximized"); removing
-    maximize made C floating at the same tiled rect instead of resolving a
-    centered floating rect (Rust resolves `resolve_floating_transition`).
-    Evidence: `shots/x11f_maximize_C.png`, `shots/x11f_unmaximize_C.png`.
-    Also `_NET_WM_STATE_FULLSCREEN` request did not relayout until another
-    layout tick; after a forced arrange, fullscreen C became 1600x900 at
-    (0,0) border 0 and restored correctly (`shots/x11f_fullscreen_C_real.png`,
-    `shots/x11f_fullscreen_C_exit.png`).
+17. **FIXED — Unmaximize request on a tiled client now resolves floating
+    geometry.**
+    Regression test `net wm state unmaximize resolves floating geometry for a
+    tiled client` (`runtime/focus_runtime_tests.blood`) sends
+    `_NET_WM_STATE_MAXIMIZED_VERT/HORZ` add then remove to a tiled client and
+    asserts the mode becomes Floating, geometry is re-resolved (centered/capped
+    float rect, not the old tiled rect), and a matching `Configure` is emitted
+    in the same event. Fullscreen requests already relayout via `dirty_layout`
+    in the same event. Evidence of the original bug:
+    `shots/x11f_maximize_C.png`, `shots/x11f_unmaximize_C.png`.
 
 18. **PARTIALLY FIXED (medium, both) — Snapping is unwired; edge scratchpad
     hide animation fixed.**
