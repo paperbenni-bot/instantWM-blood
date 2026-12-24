@@ -97,8 +97,8 @@ pub const WM_PROP_DIALOG: u32 = 64
 
 /// One flat host event. Field meaning depends on `kind`:
 /// - pointer (button/motion/enter/leave): x/y are output coordinates, `win`
-///   the window (or bar) under the pointer, `button` (X11-style detail:
-///   1 left, 2 middle, 3 right, 8/9 side), `mods`, `serial`.
+///   the window (or bar) under the pointer, `code` the evdev button code
+///   (Blood maps it to the X11 detail), `mods`, `serial`.
 /// - key press/release: `keysym` (xkb), `mods` (X11-style mask), `code`
 ///   (evdev keycode), `serial`.
 /// - map request: `win`, x/y/w/h initial geometry.
@@ -265,6 +265,40 @@ pub fn wmwl_button_target(win: u32, bars: WlBarList) -> ButtonTarget {
     ButtonTarget.Root
 }
 
+// Linux evdev button codes (linux/input-event-codes.h). libinput and
+// wl_pointer both report these; the C host carries them raw in
+// WmwlEvent.code and Blood turns them into X11 button details.
+pub const BTN_MOUSE: u32 = 0x110
+pub const BTN_LEFT: u32 = 0x110
+pub const BTN_RIGHT: u32 = 0x111
+pub const BTN_MIDDLE: u32 = 0x112
+pub const BTN_SIDE: u32 = 0x113
+pub const BTN_EXTRA: u32 = 0x114
+pub const BTN_JOYSTICK: u32 = 0x120
+
+/// evdev button code -> X11 button detail, the numbering the WM core matches
+/// bindings against (1 left, 2 middle, 3 right, 8/9 side, wheel 4/5). Extra
+/// mouse buttons keep their evdev offset; anything else is clamped to 255.
+pub fn x11_button_of(evdev: u32) -> u32 {
+    match evdev {
+        BTN_LEFT => 1u32,
+        BTN_MIDDLE => 2u32,
+        BTN_RIGHT => 3u32,
+        BTN_SIDE => 8u32,
+        BTN_EXTRA => 9u32,
+        _ => {
+            if evdev >= BTN_MOUSE && evdev < BTN_JOYSTICK {
+                let n = evdev - BTN_MOUSE + 1u32
+                if n > 255u32 { 255u32 } else { n }
+            } else if evdev > 255u32 {
+                255u32
+            } else {
+                evdev
+            }
+        },
+    }
+}
+
 /// Pseudo atom id for a property notification.
 pub fn wmwl_prop_atom(prop: u32) -> u32 { WL_PROP_ATOM_BASE + prop }
 
@@ -320,11 +354,11 @@ pub fn wmwl_event_to_backend(ev: WmwlEvent, bars: WlBarList) -> Option<BackendEv
         WLEV_KEY_RELEASE => Option<BackendEvent>.Some(BackendEvent.KeyRelease { code: ev.code.to_u8() }),
         WLEV_BUTTON_PRESS => Option<BackendEvent>.Some(BackendEvent.ButtonPress {
             target: wmwl_button_target(ev.win, bars),
-            button: ev.button.to_u8(), x: ev.x, y: ev.y, mods: ev.mods.to_u16(),
+            button: x11_button_of(ev.code).to_u8(), x: ev.x, y: ev.y, mods: ev.mods.to_u16(),
         }),
         WLEV_BUTTON_RELEASE => Option<BackendEvent>.Some(BackendEvent.ButtonRelease {
             target: wmwl_button_target(ev.win, bars),
-            button: ev.button.to_u8(), x: ev.x, y: ev.y,
+            button: x11_button_of(ev.code).to_u8(), x: ev.x, y: ev.y,
         }),
         WLEV_MOTION => Option<BackendEvent>.Some(BackendEvent.Motion { x: ev.x, y: ev.y }),
         WLEV_ENTER => Option<BackendEvent>.Some(BackendEvent.Enter { win: ev.win }),
@@ -620,6 +654,28 @@ pub struct WmwlReserve {
 
 pub fn WmwlReserve.zero() -> WmwlReserve { WmwlReserve { edge: 0u32, amount: 0i32 } }
 
+/// One mapped layer surface's raw reservation inputs. The host reports these
+/// fields verbatim (anchor bits, exclusive zone, logical size, margins); the
+/// edge priority and amount rule below are the only policy.
+@repr(C) @derive(Copy)
+pub struct WmwlLayerInfo {
+    pub anchor: u32,
+    pub exclusive: i32,
+    pub w: i32,
+    pub h: i32,
+    pub margin_top: i32,
+    pub margin_bottom: i32,
+    pub margin_left: i32,
+    pub margin_right: i32,
+}
+
+pub fn WmwlLayerInfo.zero() -> WmwlLayerInfo {
+    WmwlLayerInfo {
+        anchor: 0u32, exclusive: 0i32, w: 0i32, h: 0i32,
+        margin_top: 0i32, margin_bottom: 0i32, margin_left: 0i32, margin_right: 0i32,
+    }
+}
+
 /// The edge a layer surface reserves on from its anchor bits: top, then
 /// bottom, then left, then right; 0 when it cannot reserve.
 pub fn layer_reserve_edge(anchor: u32) -> u32 {
@@ -628,6 +684,48 @@ pub fn layer_reserve_edge(anchor: u32) -> u32 {
     if anchor & WM_EDGE_LEFT != 0u32 { return WM_EDGE_LEFT }
     if anchor & WM_EDGE_RIGHT != 0u32 { return WM_EDGE_RIGHT }
     0u32
+}
+
+/// The reservation one layer surface makes: no exclusive zone reserves
+/// nothing; otherwise the edge comes from the anchor priority and the amount
+/// is the exclusive zone (or the surface's height/width for a negative one)
+/// plus that edge's margin.
+pub fn layer_reserve(info: WmwlLayerInfo) -> WmwlReserve {
+    if info.exclusive == 0i32 { return WmwlReserve.zero() }
+    let edge = layer_reserve_edge(info.anchor)
+    if edge == WM_EDGE_TOP {
+        let base = if info.exclusive > 0i32 { info.exclusive } else { info.h }
+        return WmwlReserve { edge, amount: base + info.margin_top }
+    }
+    if edge == WM_EDGE_BOTTOM {
+        let base = if info.exclusive > 0i32 { info.exclusive } else { info.h }
+        return WmwlReserve { edge, amount: base + info.margin_bottom }
+    }
+    if edge == WM_EDGE_LEFT {
+        let base = if info.exclusive > 0i32 { info.exclusive } else { info.w }
+        return WmwlReserve { edge, amount: base + info.margin_left }
+    }
+    if edge == WM_EDGE_RIGHT {
+        let base = if info.exclusive > 0i32 { info.exclusive } else { info.w }
+        return WmwlReserve { edge, amount: base + info.margin_right }
+    }
+    WmwlReserve.zero()
+}
+
+/// Collect the reservations of the first `count` infos into `out`, in order,
+/// skipping surfaces that reserve nothing. Returns how many were written.
+pub fn layer_reserves(infos: [WmwlLayerInfo], count: u64, mut out: [WmwlReserve]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < count && i < infos.len() && n < out.len() {
+        let r = layer_reserve(infos[i])
+        if r.edge != 0u32 {
+            out[n] = r
+            n += 1
+        }
+        i += 1
+    }
+    n
 }
 
 /// Apply a sequence of reservations to an output rectangle. The result never
@@ -740,6 +838,24 @@ pub fn idle_step(now_ms: u64, last_activity_ms: u64, timeout_ms: u64, inhibited:
 pub fn idle_remaining(now_ms: u64, last_activity_ms: u64, timeout_ms: u64) -> u64 {
     let elapsed = if now_ms > last_activity_ms { now_ms - last_activity_ms } else { 0u64 }
     if elapsed >= timeout_ms { 0u64 } else { timeout_ms - elapsed }
+}
+
+/// One timer decision packed for the C callback: low 32 bits are the
+/// idle_step action, high 32 bits the idle_remaining milliseconds (0 when
+/// already due, so a caller rearms only when it is > 0).
+pub fn idle_timer_decision(now_ms: u64, last_activity_ms: u64, timeout_ms: u64,
+                           inhibited: bool, idled: bool) -> u64 {
+    let action = idle_step(now_ms, last_activity_ms, timeout_ms, inhibited, idled)
+    let remaining = idle_remaining(now_ms, last_activity_ms, timeout_ms)
+    (remaining << 32) | action.to_u64()
+}
+
+/// C entry point (wayland_desktop.c): the host reports the raw clock and the
+/// notification's state, Blood decides whether to notify, resume or rearm.
+@c_fn("wmwl_idle_decide")
+pub fn idle_decide(now_ms: u64, last_activity_ms: u64, timeout_ms: u64,
+                   inhibited: u32, idled: u32) -> u64 {
+    idle_timer_decision(now_ms, last_activity_ms, timeout_ms, inhibited != 0u32, idled != 0u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -886,10 +1002,101 @@ pub fn cursor_kind_name(kind: u32) -> str {
     }
 }
 
+/// xcursor names per kind, best first (themes disagree: Adwaita uses CSS-ish
+/// names, older themes the X11 arrow names). "" means no further fallback.
+pub fn cursor_kind_aliases(kind: u32) -> [str; 3] {
+    match kind {
+        WCUR_TEXT => ["text", "xterm", "left_ptr"],
+        WCUR_CROSSHAIR => ["crosshair", "cross", "left_ptr"],
+        WCUR_MOVE => ["move", "fleur", "all-scroll"],
+        WCUR_GRAB => ["grab", "openhand", "hand1"],
+        WCUR_GRABBING => ["grabbing", "closedhand", "hand2"],
+        WCUR_POINTER => ["pointer", "hand2", "hand1"],
+        WCUR_NS => ["ns-resize", "sb_v_double_arrow", "row-resize"],
+        WCUR_EW => ["ew-resize", "sb_h_double_arrow", "col-resize"],
+        WCUR_NWSE => ["nwse-resize", "fd_double_arrow", "size_fdiag"],
+        WCUR_NESW => ["nesw-resize", "bd_double_arrow", "size_bdiag"],
+        WCUR_N => ["n-resize", "top_side", ""],
+        WCUR_S => ["s-resize", "bottom_side", ""],
+        WCUR_E => ["e-resize", "right_side", ""],
+        WCUR_W => ["w-resize", "left_side", ""],
+        WCUR_NE => ["ne-resize", "top_right_corner", ""],
+        WCUR_NW => ["nw-resize", "top_left_corner", ""],
+        WCUR_SE => ["se-resize", "bottom_right_corner", ""],
+        WCUR_SW => ["sw-resize", "bottom_left_corner", ""],
+        WCUR_WAIT => ["wait", "watch", ""],
+        WCUR_PROGRESS => ["progress", "left_ptr_watch", ""],
+        WCUR_HELP => ["help", "question_arrow", ""],
+        WCUR_CONTEXT => ["context-menu", "left_ptr", ""],
+        WCUR_NOT_ALLOWED => ["not-allowed", "crossed_circle", ""],
+        WCUR_ZOOM_IN => ["zoom-in", "left_ptr", ""],
+        WCUR_ZOOM_OUT => ["zoom-out", "left_ptr", ""],
+        WCUR_COPY => ["copy", "left_ptr", ""],
+        WCUR_ALIAS => ["alias", "left_ptr", ""],
+        WCUR_DND_ASK => ["dnd-ask", "copy", "left_ptr"],
+        _ => ["left_ptr", "default", "arrow"],
+    }
+}
+
+/// The WM's own cursor constants (CURSOR_* in backend.blood, 0..6) -> semantic
+/// kind. Mirrors the array wayland_hostwin.c used to hold.
+pub fn cursor_kind_builtin(shape: u32) -> u32 {
+    match shape {
+        1u32 => WCUR_CROSSHAIR,
+        2u32 => WCUR_MOVE,
+        3u32 => WCUR_POINTER,
+        4u32 => WCUR_NS,
+        5u32 => WCUR_EW,
+        6u32 => WCUR_GRABBING,
+        _ => WCUR_DEFAULT,
+    }
+}
+
+/// C entries (wayland_extra.c / wayland_hostwin.c): the cursor tables above
+/// are the only ones; the host asks with a raw shape or kind.
+@c_fn("wmwl_cursor_shape")
+pub fn cursor_shape_host(shape: u32) -> u32 {
+    cursor_shape_to_host(shape)
+}
+
+@c_fn("wmwl_cursor_kind")
+pub fn cursor_kind_host(shape: u32) -> u32 {
+    cursor_kind(shape)
+}
+
+@c_fn("wmwl_cursor_kind_builtin")
+pub fn cursor_kind_builtin_host(shape: u32) -> u32 {
+    cursor_kind_builtin(shape)
+}
+
+/// C entry (wayland_hostwin.c): the i-th xcursor name for a kind copied into
+/// `out`; the length written, or 0 when there is no such fallback.
+@c_fn("wmwl_cursor_name")
+pub fn cursor_name_host(kind: u32, index: u32, mut out: [u8]) -> i32 {
+    if index >= 3u32 { return 0i32 }
+    let name = cursor_kind_aliases(kind)[index.to_u64()]
+    if name == "" { return 0i32 }
+    let bytes = std.bytes.of_str(name)
+    let n = if bytes.len() < out.len() { bytes.len() } else { out.len() }
+    let i: u64 = 0
+    while i < n {
+        out[i] = bytes[i]
+        i += 1
+    }
+    n.to_i32()
+}
+
 /// wp_fractional_scale_v1.preferred_scale: the output scale in 120ths.
 pub fn fractional_scale_value(output_scale: i32) -> i32 {
     let s = if output_scale > 0i32 { output_scale } else { 1i32 }
     s * 120i32
+}
+
+/// C entry point (wayland_extra.c) for the fractional-scale sends: the host
+/// reports its raw output scale and Blood owns the 120ths conversion.
+@c_fn("wmwl_fractional_scale")
+pub fn fractional_scale_host(output_scale: i32) -> i32 {
+    fractional_scale_value(output_scale)
 }
 
 // xdg-activation token lifecycle: a token is committed once, may be
@@ -1025,6 +1232,65 @@ pub fn wm_logical_size(has_geometry: bool, geo: i32, buffer_len: i32, scale: i32
 }
 
 // ---------------------------------------------------------------------------
+// Buffer opacity and draw mode (pure)
+// ---------------------------------------------------------------------------
+//
+// The host creates WmwlBuffers with a raw (kind, format, solid colour) triple
+// and asks Blood for the draw mode; the table lives here only.
+
+/// Buffer kinds (wayland_host.h WM_BUF_*).
+pub const WM_BUF_SHM: u32 = 0
+pub const WM_BUF_DMABUF: u32 = 1
+pub const WM_BUF_SOLID: u32 = 2
+
+/// Draw modes (wayland_host.h WM_DRAW_*): whether the shader swaps red and
+/// blue (BGRX-in-memory sources) and whether alpha can be skipped.
+pub const WM_DRAW_SOLID: u32 = 0
+pub const WM_DRAW_SWAP: u32 = 1
+pub const WM_DRAW_SWAP_OPAQUE: u32 = 2
+pub const WM_DRAW_RGBA: u32 = 3
+pub const WM_DRAW_RGBA_OPAQUE: u32 = 4
+
+/// wl_shm format of an XRGB (no alpha) buffer.
+pub const WL_SHM_FORMAT_XRGB8888: u32 = 1
+
+/// DRM fourccs whose pixels carry no alpha channel (XRGB8888 lives in
+/// wayland_drm.blood with the DRM code).
+pub const DRM_FORMAT_XBGR8888: u32 = 0x34324258
+pub const DRM_FORMAT_RGBX8888: u32 = 0x34325852
+pub const DRM_FORMAT_BGRX8888: u32 = 0x34325842
+
+/// Whether a buffer's pixels are fully opaque: a solid colour with alpha 255,
+/// an XRGB-family dmabuf, or an XRGB shm buffer. All other formats may carry
+/// alpha, so they are blended.
+pub fn wl_buffer_opaque(kind: u32, format: u32, solid_argb: u32) -> bool {
+    if kind == WM_BUF_SOLID { return (solid_argb >> 24) == 0xFFu32 }
+    if kind == WM_BUF_DMABUF {
+        return format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_XBGR8888
+            || format == DRM_FORMAT_RGBX8888 || format == DRM_FORMAT_BGRX8888
+    }
+    format == WL_SHM_FORMAT_XRGB8888
+}
+
+/// Texture draw mode for a buffer: dmabuf EGLImages already sample as RGBA,
+/// shm/bar/solid sources hold BGRX in memory and need the shader's red/blue
+/// swap; opacity decides whether the alpha channel can be skipped.
+pub fn wl_buffer_draw_mode(kind: u32, format: u32, solid_argb: u32) -> u32 {
+    let opaque = wl_buffer_opaque(kind, format, solid_argb)
+    if kind == WM_BUF_DMABUF {
+        return if opaque { WM_DRAW_RGBA_OPAQUE } else { WM_DRAW_RGBA }
+    }
+    if opaque { WM_DRAW_SWAP_OPAQUE } else { WM_DRAW_SWAP }
+}
+
+/// C entry point (wayland_render.c): the renderer reports the buffer's raw
+/// (kind, format, solid) triple and Blood answers the draw mode.
+@c_fn("wmwl_buffer_draw_mode")
+pub fn buffer_mode_host(kind: u32, format: u32, solid_argb: u32) -> u32 {
+    wl_buffer_draw_mode(kind, format, solid_argb)
+}
+
+// ---------------------------------------------------------------------------
 // Clipboard MIME matching (pure)
 // ---------------------------------------------------------------------------
 
@@ -1123,9 +1389,9 @@ pub extern service WlHost {
     fn selection_write(handle: u64, primary: i32, mime: [u8], data: [u8]) -> i32 = "wmwl_selection_write"
 
     // Compositor state the WM can query.
-    /// Layer-shell reservations currently active, in stacking order; feed
-    /// them to `layer_work_area` for the usable rectangle.
-    fn exclusive_reserves(handle: u64, mut out: [WmwlReserve]) -> u32 = "wmwl_exclusive_reserves"
+    /// Mapped layer surfaces in stacking order with their raw reservation
+    /// inputs; feed them to `layer_reserves` + `layer_work_area`.
+    fn layer_infos(handle: u64, mut out: [WmwlLayerInfo]) -> u32 = "wmwl_layer_infos"
     /// Output scale advertised to clients (>= 1).
     fn output_scale(handle: u64) -> i32 = "wmwl_output_scale"
     /// 1 while a session lock client holds the session.
@@ -1139,6 +1405,30 @@ pub extern service WlHost {
     // Test hooks: drive input and a client roundtrip without a parent
     // compositor (headless mode).
     fn selftest(handle: u64) -> i32 = "wmwl_selftest"
+    /// Addresses of the C-callable hooks below, for host_hooks_install.
+    @c_symbol("wmwl_fractional_scale")
+    fn fractional_scale_ref() -> std.ffi.CFn<fn(i32) -> i32>
+    @c_symbol("wmwl_buffer_draw_mode")
+    fn buffer_mode_ref() -> std.ffi.CFn<fn(u32, u32, u32) -> u32>
+    @c_symbol("wmwl_idle_decide")
+    fn idle_ref() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32) -> u64>
+    /// Install the Blood hooks the C host calls back for (process-global and
+    /// idempotent). Until installed, the host uses its documented fallback.
+    fn set_hooks(buffer_mode: std.ffi.CFn<fn(u32, u32, u32) -> u32>,
+                 idle: std.ffi.CFn<fn(u64, u64, u64, u32, u32) -> u64>,
+                 fractional: std.ffi.CFn<fn(i32) -> i32>) = "wmwl_set_hooks"
+    @c_symbol("wmwl_cursor_shape")
+    fn cursor_shape_ref() -> std.ffi.CFn<fn(u32) -> u32>
+    @c_symbol("wmwl_cursor_kind")
+    fn cursor_kind_ref() -> std.ffi.CFn<fn(u32) -> u32>
+    @c_symbol("wmwl_cursor_kind_builtin")
+    fn cursor_kind_builtin_ref() -> std.ffi.CFn<fn(u32) -> u32>
+    @c_symbol("wmwl_cursor_name")
+    fn cursor_name_ref() -> std.ffi.CFn<fn(u32, u32, mut [u8]) -> i32>
+    fn set_cursor_hooks(shape: std.ffi.CFn<fn(u32) -> u32>,
+                        kind: std.ffi.CFn<fn(u32) -> u32>,
+                        kind_builtin: std.ffi.CFn<fn(u32) -> u32>,
+                        name: std.ffi.CFn<fn(u32, u32, mut [u8]) -> i32>) = "wmwl_set_cursor_hooks"
     fn inject_key(handle: u64, keycode: u32, pressed: i32) -> i32 = "wmwl_test_inject_key"
     fn inject_pointer(handle: u64, x: i32, y: i32, button: u32, pressed: i32) -> i32 = "wmwl_test_inject_pointer"
     /// Capabilities the parent seat announced (WL_SEAT_CAPABILITY_* bits).
@@ -1164,9 +1454,6 @@ pub extern service WlHost {
     /// Load the user's cursor theme and check left_ptr/text resolve to real
     /// images; -1 when nested-less or no theme is installed.
     fn test_cursor_theme(handle: u64) -> i32 = "wmwl_test_cursor_theme"
-    /// Pure C fractional-scale value, cross-checked against
-    /// fractional_scale_value in the native test.
-    fn test_fractional_scale(scale: i32) -> i32 = "wmwl_test_fractional_scale"
     /// Pure C positioner solver (no host needed); compared against
     /// xdg_positioner_solve in the native test.
     fn test_positioner_solve(width: i32, height: i32,
@@ -1190,9 +1477,9 @@ pub extern service WlHost {
     /// Popup placement through a real client: the solved geometry the popup
     /// was configured with.
     fn test_popup_placement(handle: u64, mut out: WmwlRect) -> i32 = "wmwl_test_popup_placement"
-    /// A client maps top/bottom exclusive layer surfaces; returns the work
-    /// area as the host-derived reservations produce it.
-    fn test_layer_zone(handle: u64) -> i32 = "wmwl_test_layer_zone"
+    /// A client maps top/bottom exclusive layer surfaces; returns their raw
+    /// reservation inputs (count) for Blood's layer_reserve/layer_work_area.
+    fn test_layer_zone(handle: u64, mut out: [WmwlLayerInfo]) -> i32 = "wmwl_test_layer_zone"
     /// A menu-like layer surface with exclusive keyboard interactivity must
     /// receive wl_keyboard.enter (and keys); on-demand only after a click.
     fn test_layer_focus(handle: u64) -> i32 = "wmwl_test_layer_focus"
@@ -1302,4 +1589,16 @@ pub extern service WlHost {
     // reset (process-global counter, no protocol calls of its own).
     fn round_trips() -> u64 = "wmwl_round_trips"
     fn reset_round_trips() = "wmwl_reset_round_trips"
+}
+
+/// Install the Blood hooks the C host calls back for (buffer draw mode, idle
+/// timer decision, fractional scale). The slots are process-global, so one
+/// call per process is enough; the Wayland backend constructor does it in
+/// production and host-driven tests do it after opening. Returns 1.
+pub fn host_hooks_install() -> u64 needs { WlHost } {
+    WlHost.set_hooks(WlHost.buffer_mode_ref(), WlHost.idle_ref(),
+                     WlHost.fractional_scale_ref())
+    WlHost.set_cursor_hooks(WlHost.cursor_shape_ref(), WlHost.cursor_kind_ref(),
+                            WlHost.cursor_kind_builtin_ref(), WlHost.cursor_name_ref())
+    1u64
 }

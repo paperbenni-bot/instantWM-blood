@@ -161,10 +161,15 @@ void host_ensure_cursor(WmwlHost *h) {
         NESTED_DEBUG("cursor theme %s@%d -> %p\n", h->cursor_theme_name, (int)size,
                      (void *)h->cursor_theme);
     }
-    if (h->cursor_theme != NULL) {
-        const char *const *names = wcursor_names[cursor_kind_clamp(h->cursor_kind)];
-        for (int i = 0; names[i] != NULL; i++) {
-            struct wl_cursor *cur = wl_cursor_theme_get_cursor(h->cursor_theme, names[i]);
+    if (h->cursor_theme != NULL && g_wmwl_cursor_name != NULL) {
+        /* The fallback chains are Blood's (cursor_kind_aliases); ask for one
+         * name at a time until there is none. */
+        char name[64];
+        for (uint32_t i = 0; ; i++) {
+            int32_t n = g_wmwl_cursor_name(h->cursor_kind, i, (uint8_t *)name, sizeof name - 1u);
+            if (n <= 0) break;
+            name[n < (int32_t)sizeof name ? n : (int32_t)sizeof name - 1] = 0;
+            struct wl_cursor *cur = wl_cursor_theme_get_cursor(h->cursor_theme, name);
             if (cur == NULL || cur->image_count == 0) continue;
             struct wl_cursor_image *img = cur->images[0];
             struct wl_buffer *buf = wl_cursor_image_get_buffer(img);
@@ -288,25 +293,10 @@ void host_pointer_motion(WmwlHost *h, double x, double y) {
     if (h->drag_active) drag_motion(h);
 }
 
-/* Linux evdev button code -> X11 button detail, the numbering the WM core
- * matches bindings against (1 left, 2 middle, 3 right, 8/9 side, wheel 4/5).
- * libinput and wl_pointer both report evdev codes (BTN_LEFT = 0x110). */
-uint32_t x11_button_of(uint32_t evdev) {
-    switch (evdev) {
-    case BTN_LEFT: return 1u;
-    case BTN_MIDDLE: return 2u;
-    case BTN_RIGHT: return 3u;
-    case BTN_SIDE: return 8u;
-    case BTN_EXTRA: return 9u;
-    default: {
-        if (evdev >= BTN_MOUSE && evdev < BTN_JOYSTICK) {
-            uint32_t n = evdev - BTN_MOUSE + 1u;
-            return n > 255u ? 255u : n;
-        }
-        return evdev > 255u ? 255u : evdev;
-    }
-    }
-}
+/* Linux evdev button codes reach the WM raw in WmwlEvent.code; Blood maps
+ * them to X11 button details (x11_button_of in wayland.blood), the numbering
+ * the WM core matches bindings against. libinput and wl_pointer both report
+ * evdev codes (BTN_LEFT = 0x110). */
 
 void host_pointer_button(WmwlHost *h, uint32_t button, int pressed) {
     idle_activity(h);
@@ -330,10 +320,10 @@ void host_pointer_button(WmwlHost *h, uint32_t button, int pressed) {
         WmwlEvent ev = event_new(pressed ? WM_EVENT_BUTTON_PRESS : WM_EVENT_BUTTON_RELEASE, win);
         ev.x = (int32_t)h->pointer_x;
         ev.y = (int32_t)h->pointer_y;
-        ev.button = x11_button_of(button);
+        ev.code = button;
         ev.mods = x11_mods_of(h->xkb_state);
         ev.serial = wl_display_next_serial(h->display);
-        NESTED_DEBUG("button %u -> %u %s at %d,%d win=%u\n", button, ev.button,
+        NESTED_DEBUG("button %u %s at %d,%d win=%u\n", button,
                      pressed ? "press" : "release", ev.x, ev.y, win);
         push_event(h, ev);
     }
@@ -692,25 +682,11 @@ int host_connect(WmwlHost *h) {
     return 1;
 }
 
-/* The WM's own cursor vocabulary (CURSOR_* in runtime/backend.blood) mapped
- * onto the semantic cursor kinds of wayland_extra.c. The numbers are that
- * file's WCUR_* enum, mirrored in backend/wayland.blood; each entry names the
- * xcursor the kind resolves to first. Kept here because a WM request and a
- * client's cursor-shape request share the same host cursor state. */
-static const uint32_t wm_cursor_kinds[] = {
-    /* CURSOR_LEFT_PTR  */ 0u,  /* left_ptr  */
-    /* CURSOR_CROSSHAIR */ 2u,  /* crosshair */
-    /* CURSOR_FLEUR     */ 3u,  /* move      */
-    /* CURSOR_HAND1     */ 6u,  /* pointer   */
-    /* CURSOR_SB_V      */ 7u,  /* ns-resize */
-    /* CURSOR_SB_H      */ 8u,  /* ew-resize */
-    /* CURSOR_GRABBING  */ 5u,  /* grabbing  */
-};
-
-/* Semantic kind for a WM cursor shape; unknown shapes fall back to the arrow. */
+/* Semantic kind for a WM cursor shape; the table is Blood's
+ * (cursor_kind_builtin in wayland.blood), the host asks through the hook. */
 static uint32_t wm_cursor_kind(uint32_t shape) {
-    if (shape >= sizeof wm_cursor_kinds / sizeof wm_cursor_kinds[0]) return 0u;
-    return wm_cursor_kinds[shape];
+    if (g_wmwl_cursor_kind_builtin == NULL) return 0u;
+    return g_wmwl_cursor_kind_builtin(shape);
 }
 
 int32_t wmwl_set_cursor(uint64_t handle, uint32_t shape) {
@@ -720,4 +696,32 @@ int32_t wmwl_set_cursor(uint64_t handle, uint32_t shape) {
     h->cursor_kind = wm_cursor_kind(shape);
     if (h->host_display != NULL) host_ensure_cursor(h);
     return 1;
+}
+
+/* --- Blood-callable hooks -------------------------------------------------
+ * The slots are filled by host_hooks_install (wayland.blood) and are NULL in
+ * a process that never installed them; the callers below keep a correct
+ * fallback for that window (production installs them before any client). */
+
+WmwlBufferModeFn g_wmwl_buffer_mode = NULL;
+WmwlIdleDecideFn g_wmwl_idle_decide = NULL;
+WmwlFractionalScaleFn g_wmwl_fractional_scale = NULL;
+WmwlCursorShapeFn g_wmwl_cursor_shape = NULL;
+WmwlCursorKindFn g_wmwl_cursor_kind = NULL;
+WmwlCursorKindFn g_wmwl_cursor_kind_builtin = NULL;
+WmwlCursorNameFn g_wmwl_cursor_name = NULL;
+
+void wmwl_set_hooks(WmwlBufferModeFn buffer_mode, WmwlIdleDecideFn idle,
+                    WmwlFractionalScaleFn fractional) {
+    g_wmwl_buffer_mode = buffer_mode;
+    g_wmwl_idle_decide = idle;
+    g_wmwl_fractional_scale = fractional;
+}
+
+void wmwl_set_cursor_hooks(WmwlCursorShapeFn shape, WmwlCursorKindFn kind,
+                           WmwlCursorKindFn kind_builtin, WmwlCursorNameFn name) {
+    g_wmwl_cursor_shape = shape;
+    g_wmwl_cursor_kind = kind;
+    g_wmwl_cursor_kind_builtin = kind_builtin;
+    g_wmwl_cursor_name = name;
 }

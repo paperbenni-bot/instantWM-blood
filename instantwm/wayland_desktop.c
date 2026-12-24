@@ -266,15 +266,24 @@ typedef struct WmwlIdleNotification {
     int idled;
 } WmwlIdleNotification;
 
-static uint64_t idle_elapsed(WmwlHost *h, uint64_t now) {
-    return now > h->idle_last_activity ? now - h->idle_last_activity : 0u;
+/* The idle decision is Blood's (idle_step / idle_remaining in wayland.blood):
+ * the host reports the raw clock and the notification state through the hook
+ * installed by host_hooks_install and applies the packed
+ * (remaining << 32 | action) answer. Without the hook the timers stay idle. */
+
+enum { IDLE_ACTION_NONE = 0, IDLE_ACTION_NOTIFY = 1, IDLE_ACTION_RESUME = 2 };
+
+static uint64_t idle_decide(WmwlHost *h, WmwlIdleNotification *n) {
+    if (g_wmwl_idle_decide == NULL) return 0u;
+    return g_wmwl_idle_decide(now_ms(), h->idle_last_activity, n->timeout_ms,
+                             h->idle_inhibited ? 1u : 0u, n->idled ? 1u : 0u);
 }
 
 static void idle_timer_arm(WmwlIdleNotification *n) {
     WmwlHost *h = &g_host;
-    if (n->timer == NULL || h->idle_inhibited) return;
-    uint64_t elapsed = idle_elapsed(h, now_ms());
-    uint64_t remaining = elapsed >= n->timeout_ms ? 0u : n->timeout_ms - elapsed;
+    if (n->timer == NULL || h->idle_inhibited || g_wmwl_idle_decide == NULL) return;
+    uint64_t d = idle_decide(h, n);
+    uint64_t remaining = d >> 32;
     wl_event_source_timer_update(n->timer, (int)(remaining > 0u ? remaining : 1u));
 }
 
@@ -282,13 +291,16 @@ static int idle_timer_cb(void *data) {
     WmwlIdleNotification *n = data;
     WmwlHost *h = &g_host;
     if (n->resource == NULL || h->idle_inhibited) return 0;
-    uint64_t elapsed = idle_elapsed(h, now_ms());
-    if (elapsed >= n->timeout_ms) {
-        if (!n->idled) {
-            ext_idle_notification_v1_send_idled(n->resource);
-            n->idled = 1;
-        }
-    } else {
+    uint64_t d = idle_decide(h, n);
+    uint32_t action = (uint32_t)d;
+    if (action == IDLE_ACTION_NOTIFY) {
+        ext_idle_notification_v1_send_idled(n->resource);
+        n->idled = 1;
+    } else if (action == IDLE_ACTION_RESUME) {
+        ext_idle_notification_v1_send_resumed(n->resource);
+        n->idled = 0;
+        idle_timer_arm(n);
+    } else if (!n->idled && (d >> 32) > 0u) {
         idle_timer_arm(n);
     }
     return 0;
@@ -793,7 +805,7 @@ void screencopy_manager_bind(struct wl_client *client, void *data, uint32_t vers
 }
 /* Defined with the idle machinery below. */
 void idle_activity(WmwlHost *h);
-uint32_t wmwl_exclusive_reserves(uint64_t handle, WmwlReserve *out, size_t out_len) {
+uint32_t wmwl_layer_infos(uint64_t handle, WmwlLayerInfo *out, size_t out_len) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || out == NULL || out_len == 0) return 0;
     uint32_t n = 0;
@@ -801,19 +813,14 @@ uint32_t wmwl_exclusive_reserves(uint64_t handle, WmwlReserve *out, size_t out_l
         WmwlSurface *s;
         wl_list_for_each(s, &h->layers[l], link_layer) {
             if (n >= out_len) break;
-            if (!s->layer_mapped || s->exclusive == 0) continue;
-            uint32_t edge = 0;
-            int32_t amount = 0;
-            if (s->exclusive > 0) amount = s->exclusive;
-            else if (s->exclusive < 0) amount = 0; /* resolved below from the surface size */
-            /* Same edge priority as layer_reserve_edge in wayland.blood. */
-            if (s->anchor & 1u) { edge = 1u; amount = s->exclusive > 0 ? s->exclusive : s->sh; amount += s->margin_top; }
-            else if (s->anchor & 2u) { edge = 2u; amount = s->exclusive > 0 ? s->exclusive : s->sh; amount += s->margin_bottom; }
-            else if (s->anchor & 4u) { edge = 4u; amount = s->exclusive > 0 ? s->exclusive : s->sw; amount += s->margin_left; }
-            else if (s->anchor & 8u) { edge = 8u; amount = s->exclusive > 0 ? s->exclusive : s->sw; amount += s->margin_right; }
-            if (edge == 0) continue;
-            out[n].edge = edge;
-            out[n].amount = amount;
+            if (!s->layer_mapped) continue;
+            /* Raw fields only: edge priority, amount and margins are decided
+             * by layer_reserve in wayland.blood. */
+            out[n] = (WmwlLayerInfo){
+                .anchor = s->anchor, .exclusive = s->exclusive, .w = s->sw, .h = s->sh,
+                .margin_top = s->margin_top, .margin_bottom = s->margin_bottom,
+                .margin_left = s->margin_left, .margin_right = s->margin_right,
+            };
             n++;
         }
     }

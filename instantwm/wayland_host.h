@@ -173,8 +173,8 @@ typedef struct WmwlEvent {
     uint32_t win;
     int32_t x, y, w, h;
     uint32_t keysym;
-    uint32_t code;      /* evdev keycode (keyboard) */
-    uint32_t button;    /* X11-style button detail (pointer): 1/2/3/8/9 */
+    uint32_t code;      /* evdev code: keycode (keyboard), button (pointer) */
+    uint32_t button;    /* raw evdev button code (pointer; see code) */
     uint32_t mods;      /* X11-style modifier mask */
     uint32_t mode;      /* sub-code, meaning depends on kind */
     uint64_t serial;
@@ -199,6 +199,16 @@ typedef struct WmwlReserve {
     uint32_t edge;
     int32_t amount;
 } WmwlReserve;
+
+/* Raw reservation inputs of one mapped layer surface. The edge priority and
+ * amount rule live in Blood (layer_reserve in wayland.blood). Mirrors
+ * WmwlLayerInfo there. */
+typedef struct WmwlLayerInfo {
+    uint32_t anchor;      /* edge bits: 1 top, 2 bottom, 4 left, 8 right */
+    int32_t exclusive;    /* exclusive zone: >0 fixed, <0 surface size */
+    int32_t w, h;         /* logical surface size */
+    int32_t margin_top, margin_bottom, margin_left, margin_right;
+} WmwlLayerInfo;
 
 typedef struct WmwlProps {
     uint32_t win;
@@ -977,7 +987,6 @@ struct WmwlDataSource {
 
 /* The single process-global host instance (defined in wayland_core.c). */
 extern WmwlHost g_host;
-extern const char *const wcursor_names[][4];
 
 /* ------------------------------------------------------------------------- */
 /* Cross-module prototypes                                                   */
@@ -1017,10 +1026,31 @@ int32_t wmwl_test_child_env(uint64_t handle);
 void host_ensure_cursor(WmwlHost *h);
 void host_key(WmwlHost *h, uint32_t evdev, int pressed);
 void host_pointer_motion(WmwlHost *h, double x, double y);
-uint32_t x11_button_of(uint32_t evdev);
 void host_pointer_button(WmwlHost *h, uint32_t button, int pressed);
 int host_connect(WmwlHost *h);
 int32_t wmwl_set_cursor(uint64_t handle, uint32_t shape);
+
+/* Blood-callable hooks: the C host calls back into Blood for these decisions.
+ * The slots are process-global and NULL until host_hooks_install
+ * (wayland.blood) runs; callers keep a correct fallback for that window. */
+typedef uint32_t (*WmwlBufferModeFn)(uint32_t kind, uint32_t format, uint32_t solid_argb);
+typedef uint64_t (*WmwlIdleDecideFn)(uint64_t now, uint64_t last_activity, uint64_t timeout,
+                                    uint32_t inhibited, uint32_t idled);
+typedef int32_t (*WmwlFractionalScaleFn)(int32_t scale);
+typedef uint32_t (*WmwlCursorShapeFn)(uint32_t shape);
+typedef uint32_t (*WmwlCursorKindFn)(uint32_t shape);
+typedef int32_t (*WmwlCursorNameFn)(uint32_t kind, uint32_t index, uint8_t *out, size_t cap);
+extern WmwlBufferModeFn g_wmwl_buffer_mode;
+extern WmwlIdleDecideFn g_wmwl_idle_decide;
+extern WmwlFractionalScaleFn g_wmwl_fractional_scale;
+extern WmwlCursorShapeFn g_wmwl_cursor_shape;
+extern WmwlCursorKindFn g_wmwl_cursor_kind;
+extern WmwlCursorKindFn g_wmwl_cursor_kind_builtin;
+extern WmwlCursorNameFn g_wmwl_cursor_name;
+void wmwl_set_hooks(WmwlBufferModeFn buffer_mode, WmwlIdleDecideFn idle,
+                    WmwlFractionalScaleFn fractional);
+void wmwl_set_cursor_hooks(WmwlCursorShapeFn shape, WmwlCursorKindFn kind,
+                          WmwlCursorKindFn kind_builtin, WmwlCursorNameFn name);
 
 /* --- wayland_surface.c: wl_surface/compositor/region state plus subcompositor/subsurfaces --- */
 void surface_send_frame_done(WmwlSurface *s, uint32_t time);
@@ -1088,7 +1118,7 @@ void idle_inhibit_bind(struct wl_client *client, void *data, uint32_t version, u
 void idle_notifier_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void session_lock_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void screencopy_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
-uint32_t wmwl_exclusive_reserves(uint64_t handle, WmwlReserve *out, size_t out_len);
+uint32_t wmwl_layer_infos(uint64_t handle, WmwlLayerInfo *out, size_t out_len);
 int32_t wmwl_session_locked(uint64_t handle);
 int32_t wmwl_idle_inhibited(uint64_t handle);
 
@@ -1110,8 +1140,6 @@ int32_t wmwl_selection_write(uint64_t handle, int32_t primary, const uint8_t *mi
 /* --- wayland_extra.c: compatibility globals: xdg-decoration, xdg-activation, cursor-shape, fractional-scale, text-input-v3, toplevel-icon --- */
 void decoration_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void activation_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
-uint32_t cursor_kind_clamp(uint32_t kind);
-uint32_t cursor_kind_builtin(uint32_t shape);
 void cursor_shape_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void fractional_scale_update_all(WmwlHost *h);
 void fractional_scale_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
@@ -1121,7 +1149,6 @@ int32_t wmwl_test_cursor_shape(uint32_t shape);
 uint32_t wmwl_test_cursor_kind(uint32_t shape);
 int32_t wmwl_test_cursor_name(uint32_t shape, uint8_t *out, size_t cap);
 int32_t wmwl_test_cursor_theme(uint64_t handle);
-int32_t wmwl_test_fractional_scale(int32_t scale);
 
 /* --- wayland_desktop_ext.c: presentation, viewporter, single-pixel, alpha,
  * content-type, fifo, commit-timing, tearing, xdg-output, xdg-dialog,
@@ -1167,7 +1194,6 @@ void dmabuf_probe(WmwlHost *h);
 void dmabuf_register(WmwlHost *h);
 void syncobj_init(WmwlHost *h);
 void syncobj_teardown(WmwlHost *h);
-int buffer_opaque(WmwlBuffer *b);
 int32_t wmwl_test_dmabuf(uint64_t handle);
 int32_t wmwl_test_explicit_sync(uint64_t handle);
 int32_t wmwl_test_input_protocols(uint64_t handle);
@@ -1271,7 +1297,7 @@ int32_t wmwl_test_popup_placement(uint64_t handle, WmwlRect *out);
 int32_t wmwl_test_offset_buffer(uint64_t handle);
 int32_t wmwl_test_window_geometry(uint64_t handle);
 int32_t wmwl_test_leave_once(uint64_t handle);
-int32_t wmwl_test_layer_zone(uint64_t handle);
+int32_t wmwl_test_layer_zone(uint64_t handle, WmwlLayerInfo *out, size_t out_len);
 int32_t wmwl_test_layer_focus(uint64_t handle);
 int32_t wmwl_test_layer_focus_policy(uint32_t layer, uint32_t interactivity, int32_t mapped, int32_t user);
 /* Pointer routing to a menu layer surface with a fullscreen shield mapped

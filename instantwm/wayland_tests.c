@@ -1052,26 +1052,23 @@ static int tc_layer_map(TClient *c, uint32_t anchor, int32_t exclusive, int32_t 
     return 1;
 }
 
-int32_t wmwl_test_layer_zone(uint64_t handle) {
+/* Maps a top and a bottom exclusive layer surface from a real client, then
+ * reports their raw reservation inputs; Blood computes the reserves and the
+ * work area (layer_reserve/layer_work_area). Returns the info count, or -1
+ * without a host socket. */
+int32_t wmwl_test_layer_zone(uint64_t handle, WmwlLayerInfo *out, size_t out_len) {
     WmwlHost *h = host_of(handle);
-    if (h == NULL || h->socket[0] == 0) return -1;
+    if (h == NULL || h->socket[0] == 0 || out == NULL || out_len == 0) return -1;
     TClient *c = tc_open(h);
     int32_t rc = 0;
     if (c == NULL) return 0;
-    TLayer top = { 0, 0, 0, 0 };
-    TLayer bottom = { 0, 0, 0, 0 };
+    TLayer top = { 0 };
+    TLayer bottom = { 0 };
     if (!tc_layer_map(c, 1u, 20, 20, 2u, 0u, &top)) goto out;      /* top edge, 20px */
     if (!tc_layer_map(c, 2u, 30, 30, 1u, 0u, &bottom)) goto out;   /* bottom edge, 30px */
     tc_pump(c, 6);
-    WmwlReserve reserves[8];
-    uint32_t n = wmwl_exclusive_reserves(handle, reserves, 8);
-    int top_ok = 0, bottom_ok = 0;
-    for (uint32_t i = 0; i < n && i < 8; i++) {
-        if (reserves[i].edge == 1u && reserves[i].amount == 20) top_ok = 1;
-        if (reserves[i].edge == 2u && reserves[i].amount == 30) bottom_ok = 1;
-    }
-    rc = (n == 2u && top_ok && bottom_ok) ? 1 : 0;
-    if (rc == 0) fprintf(stderr, "instantwm[test]: layer reserves n=%u top=%d bottom=%d\n", n, top_ok, bottom_ok);
+    rc = (int32_t)wmwl_layer_infos(handle, out, out_len);
+    if (rc == 0) fprintf(stderr, "instantwm[test]: layer infos empty\n");
 out:
     tc_close(c);
     return rc;

@@ -506,13 +506,18 @@ static GLuint buffer_texture(WmwlBuffer *b) {
  * buffers hold BGRX (0xAARRGGBB words / ARGB8888 little-endian memory)
  * uploaded as GL_RGBA, so the shader must swap red and blue. A dmabuf is
  * sampled through an EGLImage that already resolves its DRM fourcc to RGBA:
- * swapping it would tint every client. Pure; the native test checks the
- * mapping through wmwl_test_buffer_mode. */
+ * swapping it would tint every client. The table itself lives in Blood
+ * (wl_buffer_draw_mode in wayland.blood); the host reports the buffer's raw
+ * (kind, format, solid) triple through the installed hook. */
 int buffer_draw_mode(WmwlBuffer *b) {
     if (b == NULL) return WM_DRAW_SWAP;
-    int opaque = buffer_opaque(b);
-    if (b->kind == WM_BUF_DMABUF) return opaque ? WM_DRAW_RGBA_OPAQUE : WM_DRAW_RGBA;
-    return opaque ? WM_DRAW_SWAP_OPAQUE : WM_DRAW_SWAP;
+    if (g_wmwl_buffer_mode != NULL) {
+        return (int)g_wmwl_buffer_mode((uint32_t)b->kind, b->format, b->solid_argb);
+    }
+    /* Not installed yet (a host opened outside the backend): the swap depends
+     * only on the kind, and blending is correct for buffers that carry alpha.
+     * An XRGB buffer needs the registered hook to force alpha to one. */
+    return b->kind == WM_BUF_DMABUF ? WM_DRAW_RGBA : WM_DRAW_SWAP;
 }
 
 static void draw_surface_quad(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y) {

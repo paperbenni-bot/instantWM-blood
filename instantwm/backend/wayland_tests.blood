@@ -81,7 +81,7 @@ test "wayland pointer event translation" {
     let press = WmwlEvent.zero()
     press.kind = WLEV_BUTTON_PRESS
     press.win = 55u32
-    press.button = 1u32
+    press.code = BTN_LEFT
     press.x = 12i32
     press.y = 34i32
     press.mods = 4u32
@@ -97,7 +97,7 @@ test "wayland pointer event translation" {
     let release = WmwlEvent.zero()
     release.kind = WLEV_BUTTON_RELEASE
     release.win = 77u32
-    release.button = 3u32
+    release.code = BTN_RIGHT
     match wmwl_event_to_backend(release, bars) {
         .Some(.ButtonRelease { target, button, .. }) => {
             assert target == ButtonTarget.Client(77u32)
@@ -129,6 +129,23 @@ test "wayland button targets" {
         big = WlBarList.push(big, i.to_u32() + 1u32)
     }
     assert big.count == 16u64
+}
+
+test "wayland evdev button mapping matches the X11 detail table" {
+    // The five named buttons mean the same thing in X11 and Wayland.
+    assert x11_button_of(BTN_LEFT) == 1u32
+    assert x11_button_of(BTN_MIDDLE) == 2u32
+    assert x11_button_of(BTN_RIGHT) == 3u32
+    assert x11_button_of(BTN_SIDE) == 8u32
+    assert x11_button_of(BTN_EXTRA) == 9u32
+    // Extra mouse buttons keep their evdev offset (BTN_FORWARD 0x115 -> 6).
+    assert x11_button_of(0x115u32) == 6u32
+    assert x11_button_of(0x11Fu32) == 16u32
+    // Outside the mouse range the code is clamped to the X11 detail byte.
+    assert x11_button_of(BTN_JOYSTICK) == 255u32
+    assert x11_button_of(0x2FFu32) == 255u32
+    assert x11_button_of(0x8Fu32) == 0x8Fu32
+    assert x11_button_of(0u32) == 0u32
 }
 
 test "wayland window lifecycle events" {
@@ -408,6 +425,61 @@ test "wayland layer work area reserves anchored edges" {
     assert layer_work_area(full, top, 0u64) == full
 }
 
+test "wayland layer reserve rule covers anchors, margins and negative zones" {
+    // Independent statement of the wlroots rule the host used to apply:
+    // first anchored edge in top,bottom,left,right order; amount is the
+    // exclusive zone when positive, else the surface extent on that axis,
+    // plus that edge's margin. Zero exclusive reserves nothing.
+    for anchor in 0u32..16u32 {
+        for exclusive in [-40i32, -1i32, 0i32, 1i32, 25i32] {
+            let info = WmwlLayerInfo.zero()
+            info.anchor = anchor
+            info.exclusive = exclusive
+            info.w = 60i32
+            info.h = 40i32
+            info.margin_top = 1i32
+            info.margin_bottom = 2i32
+            info.margin_left = 3i32
+            info.margin_right = 4i32
+            let r = layer_reserve(info)
+            let edge: u32 = if anchor & WM_EDGE_TOP != 0u32 { WM_EDGE_TOP }
+                else if anchor & WM_EDGE_BOTTOM != 0u32 { WM_EDGE_BOTTOM }
+                else if anchor & WM_EDGE_LEFT != 0u32 { WM_EDGE_LEFT }
+                else if anchor & WM_EDGE_RIGHT != 0u32 { WM_EDGE_RIGHT }
+                else { 0u32 }
+            if edge == 0u32 || exclusive == 0i32 {
+                assert r.edge == 0u32
+            } else {
+                let base = if exclusive > 0i32 { exclusive }
+                    else if edge == WM_EDGE_TOP || edge == WM_EDGE_BOTTOM { 40i32 }
+                    else { 60i32 }
+                let margin = if edge == WM_EDGE_TOP { 1i32 }
+                    else if edge == WM_EDGE_BOTTOM { 2i32 }
+                    else if edge == WM_EDGE_LEFT { 3i32 }
+                    else { 4i32 }
+                assert r.edge == edge
+                assert r.amount == base + margin
+            }
+        }
+    }
+    // Collection skips zero zones, keeps order and never overruns `out`.
+    let infos: [WmwlLayerInfo; 3] = [WmwlLayerInfo.zero(); 3]
+    infos[0].anchor = WM_EDGE_TOP
+    infos[0].exclusive = 10i32
+    infos[1].anchor = WM_EDGE_BOTTOM
+    infos[1].exclusive = 0i32
+    infos[2].anchor = WM_EDGE_LEFT
+    infos[2].exclusive = 5i32
+    let out: [WmwlReserve; 2] = [WmwlReserve.zero(); 2]
+    let n = layer_reserves(infos, 3u64, mut out)
+    assert n == 2u64
+    assert out[0].edge == WM_EDGE_TOP && out[0].amount == 10i32
+    assert out[1].edge == WM_EDGE_LEFT && out[1].amount == 5i32
+    // A count past the end of the info slice is clamped, not a trap.
+    let n2 = layer_reserves(infos, 99u64, mut out)
+    assert n2 == 2u64
+}
+
 // ---------------------------------------------------------------------------
 // Layer-shell keyboard focus policy
 // ---------------------------------------------------------------------------
@@ -457,6 +529,32 @@ test "wayland idle remaining" {
     assert idle_remaining(20u64, 0u64, 50u64) == 30u64
     assert idle_remaining(80u64, 0u64, 50u64) == 0u64
     assert idle_remaining(10u64, 100u64, 50u64) == 50u64
+}
+
+test "wayland idle timers agree with idle_step" {
+    // The C timer callback applies this packed decision; its two fields must
+    // be exactly idle_step and idle_remaining over the whole grid.
+    let nows: [u64; 7] = [0u64, 1u64, 49u64, 50u64, 51u64, 120u64, 1000u64]
+    let lasts: [u64; 5] = [0u64, 1u64, 40u64, 100u64, 1000u64]
+    let timeouts: [u64; 5] = [0u64, 1u64, 50u64, 120u64, 1000u64]
+    for now in nows {
+        for last in lasts {
+            for timeout in timeouts {
+                for inhibited in [false, true] {
+                    for idled in [false, true] {
+                        let d = idle_timer_decision(now, last, timeout, inhibited, idled)
+                        assert (d & 0xFFFFFFFFu64).to_u32() == idle_step(now, last, timeout, inhibited, idled)
+                        assert d >> 32 == idle_remaining(now, last, timeout)
+                        // Zero remaining means "already due": the callback
+                        // must not rearm then.
+                        if d >> 32 == 0u64 {
+                            assert idle_remaining(now, last, timeout) == 0u64
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -628,18 +726,51 @@ test "wayland headless input translation" {
         assert WlHost.poll_event(h, mut ev) == 1i32
         assert ev.kind == WLEV_MOTION
         assert ev.x == 100i32 && ev.y == 50i32
-        assert WlHost.inject_pointer(h, 100i32, 50i32, 1u32, 1i32) == 1i32
+        assert WlHost.inject_pointer(h, 100i32, 50i32, BTN_LEFT, 1i32) == 1i32
         assert WlHost.poll_event(h, mut ev) == 1i32
         assert ev.kind == WLEV_MOTION
         assert WlHost.poll_event(h, mut ev) == 1i32
         assert ev.kind == WLEV_BUTTON_PRESS
-        assert ev.button == 1u32
+        assert ev.code == BTN_LEFT
         let pt: WmwlPoint = WmwlPoint { x: 0i32, y: 0i32 }
         assert WlHost.pointer_location(h, mut pt) == 1i32
         assert pt.x == 100i32 && pt.y == 50i32
         assert WlHost.numlock_mask(h) == 0u32
         // No pointer warp on Wayland.
         assert WlHost.warp_pointer(h, 10i32, 10i32) == 0i32
+    }
+}
+
+test "wayland evdev button table matches the host" {
+    // The host reports the evdev code raw in WmwlEvent.code; Blood owns the
+    // X11 detail mapping. Walk every code the detail byte can carry.
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 64i32, 48i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let code: u32 = 1u32
+        while code <= 0x2FFu32 {
+            assert WlHost.inject_pointer(h, 5i32, 5i32, code, 1i32) == 1i32
+            let ev: WmwlEvent = WmwlEvent.zero()
+            assert WlHost.poll_event(h, mut ev) == 1i32
+            assert ev.kind == WLEV_MOTION
+            assert WlHost.poll_event(h, mut ev) == 1i32
+            assert ev.kind == WLEV_BUTTON_PRESS
+            assert ev.code == code
+            match wmwl_event_to_backend(ev, WlBarList.empty()) {
+                .Some(.ButtonPress { button, .. }) => {
+                    assert button.to_u32() == x11_button_of(code)
+                },
+                _ => assert false,
+            }
+            assert WlHost.inject_pointer(h, 5i32, 5i32, code, 0i32) == 1i32
+            assert WlHost.poll_event(h, mut ev) == 1i32
+            assert ev.kind == WLEV_MOTION
+            assert WlHost.poll_event(h, mut ev) == 1i32
+            assert ev.kind == WLEV_BUTTON_RELEASE
+            assert ev.code == code
+            code += 1u32
+        }
     }
 }
 
@@ -893,14 +1024,27 @@ test "wayland WM-owned selection is served to clients" {
     }
 }
 
-test "wayland layer exclusive zones reach the WM" {
-    provide { WlHost } {
+test "wayland layer reserves match the host" {    provide { WlHost } {
         let h = WlHost.open_headless(b"", 640i32, 480i32)
         if h == 0u64 { return }
         defer { WlHost.close(h) }
-        let rc = WlHost.test_layer_zone(h)
-        if rc < 0i32 { return }
-        assert rc == 1i32
+        let infos: [WmwlLayerInfo; 8] = [WmwlLayerInfo.zero(); 8]
+        let n = WlHost.test_layer_zone(h, mut infos)
+        if n < 0i32 { return }
+        assert n == 2i32
+        let reserves: [WmwlReserve; 8] = [WmwlReserve.zero(); 8]
+        let rn = layer_reserves(infos, n.to_u64(), mut reserves)
+        assert rn == 2u64
+        // Stacking order: the bottom layer (1) comes before the top layer (2).
+        let top_ok = (reserves[0].edge == WM_EDGE_BOTTOM && reserves[0].amount == 30)
+            || (reserves[1].edge == WM_EDGE_BOTTOM && reserves[1].amount == 30)
+        let bottom_ok = (reserves[0].edge == WM_EDGE_TOP && reserves[0].amount == 20)
+            || (reserves[1].edge == WM_EDGE_TOP && reserves[1].amount == 20)
+        assert top_ok
+        assert bottom_ok
+        // The work area the WM sees comes from the same reserves.
+        let area = layer_work_area(Rect { x: 0i32, y: 0i32, w: 640i32, h: 480i32 }, reserves, rn)
+        assert area == Rect { x: 0i32, y: 20i32, w: 640i32, h: 430i32 }
     }
 }
 
@@ -1008,6 +1152,7 @@ test "wayland idle inhibit and notify" {
         let h = WlHost.open_headless(b"", 320i32, 240i32)
         if h == 0u64 { return }
         defer { WlHost.close(h) }
+        let _ = host_hooks_install()
         let rc = WlHost.test_idle_cycle(h)
         if rc < 0i32 { return }
         assert rc == 1i32
@@ -1058,22 +1203,46 @@ test "wayland capture op returns the requested region" {
     }
 }
 
-test "wayland buffer draw modes distinguish shm from dmabuf" {
+test "wayland buffer opacity table matches the host" {
     // Regression: the shader swapped red and blue for every textured quad.
     // That is right for BGRX-in-memory sources (wl_shm ARGB8888, bar pixels,
     // single-pixel buffers) but wrong for dmabuf EGLImages, which already
     // sample as RGBA - ghostty's light text came out reddish.
+    // Golden table: the XRGB family (dmabuf fourccs, wl_shm 1) carries no
+    // alpha; everything else blends. dmabuf samples RGBA, the rest swaps.
+    let dmabufs: [u32; 8] = [
+        0x34325241u32, 0x34325258u32, // AR24, XR24
+        0x34324241u32, 0x34324258u32, // AB24, XB24
+        0x34325852u32, 0x34325842u32, // RX24, BX24
+        0x36314752u32, 0u32,          // RG16, invalid
+    ]
+    let opaque_dmabuf: [bool; 8] = [false, true, false, true, true, true, false, false]
+    let i: u64 = 0
+    while i < 8u64 {
+        let opaque = opaque_dmabuf[i]
+        assert wl_buffer_opaque(WM_BUF_DMABUF, dmabufs[i], 0u32) == opaque
+        assert wl_buffer_draw_mode(WM_BUF_DMABUF, dmabufs[i], 0u32)
+            == (if opaque { WM_DRAW_RGBA_OPAQUE } else { WM_DRAW_RGBA })
+        i += 1u64
+    }
+    // wl_shm: only XRGB8888 (1) has no alpha channel.
+    assert wl_buffer_draw_mode(WM_BUF_SHM, 0u32, 0u32) == WM_DRAW_SWAP
+    assert wl_buffer_draw_mode(WM_BUF_SHM, 1u32, 0u32) == WM_DRAW_SWAP_OPAQUE
+    // Single-pixel buffers are opaque only when the colour is.
+    assert wl_buffer_draw_mode(WM_BUF_SOLID, 0u32, 0xFFFF0000u32) == WM_DRAW_SWAP_OPAQUE
+    assert wl_buffer_draw_mode(WM_BUF_SOLID, 0u32, 0x80FF0000u32) == WM_DRAW_SWAP
+    assert wl_buffer_draw_mode(WM_BUF_SOLID, 123u32, 0x00FF0000u32) == WM_DRAW_SWAP
     provide { WlHost } {
-        // kinds: 0 shm, 1 dmabuf, 2 single-pixel.
-        // wl_shm: ARGB8888 = 0, XRGB8888 = 1.
-        // DRM fourcc: ARGB8888 = 'AR24', XRGB8888 = 'XR24', ABGR8888 = 'AB24'.
-        assert WlHost.test_buffer_mode(0i32, 0u32, 0u32) == 1i32
-        assert WlHost.test_buffer_mode(0i32, 1u32, 0u32) == 2i32
-        assert WlHost.test_buffer_mode(1i32, 0x34325241u32, 0u32) == 3i32
-        assert WlHost.test_buffer_mode(1i32, 0x34325258u32, 0u32) == 4i32
-        assert WlHost.test_buffer_mode(1i32, 0x34324241u32, 0u32) == 3i32
-        assert WlHost.test_buffer_mode(2i32, 0u32, 0xFFFF0000u32) == 2i32
-        assert WlHost.test_buffer_mode(2i32, 0u32, 0x80FF0000u32) == 1i32
+        let _ = host_hooks_install()
+        // The C renderer asks Blood through wmwl_buffer_draw_mode; this hook
+        // goes through the same call site.
+        assert WlHost.test_buffer_mode(0i32, 0u32, 0u32) == WM_DRAW_SWAP.to_i32()
+        assert WlHost.test_buffer_mode(0i32, 1u32, 0u32) == WM_DRAW_SWAP_OPAQUE.to_i32()
+        assert WlHost.test_buffer_mode(1i32, 0x34325241u32, 0u32) == WM_DRAW_RGBA.to_i32()
+        assert WlHost.test_buffer_mode(1i32, 0x34325258u32, 0u32) == WM_DRAW_RGBA_OPAQUE.to_i32()
+        assert WlHost.test_buffer_mode(1i32, 0x34324241u32, 0u32) == WM_DRAW_RGBA.to_i32()
+        assert WlHost.test_buffer_mode(2i32, 0u32, 0xFFFF0000u32) == WM_DRAW_SWAP_OPAQUE.to_i32()
+        assert WlHost.test_buffer_mode(2i32, 0u32, 0x80FF0000u32) == WM_DRAW_SWAP.to_i32()
     }
 }
 
@@ -1351,13 +1520,12 @@ test "wayland text input stub lifecycle" {
 
 test "wayland cursor shape mapping matches the host" {
     provide { WlHost } {
+        let _ = host_hooks_install()
         let shape: u32 = 1u32
         while shape <= 36u32 {
             assert WlHost.test_cursor_shape(shape).to_u32() == cursor_shape_to_host(shape)
             shape += 1u32
         }
-        assert WlHost.test_fractional_scale(2i32) == fractional_scale_value(2i32)
-        assert WlHost.test_fractional_scale(0i32) == fractional_scale_value(0i32)
     }
 }
 
@@ -1385,14 +1553,22 @@ test "wayland cursor kind names" {
 
 test "wayland cursor kind and xcursor names match the host" {
     provide { WlHost } {
+        let _ = host_hooks_install()
         let shape: u32 = 0u32
         while shape <= 40u32 {
             assert WlHost.test_cursor_kind(shape) == cursor_kind(shape)
             let buf: [u8; 64] = [0u8; 64]
             assert WlHost.test_cursor_name(shape, mut buf) > 0i32
             assert cstr_at(buf) == cursor_kind_name(cursor_kind(shape))
+            // The first alias is always the primary name.
+            assert cursor_kind_aliases(cursor_kind(shape))[0u64] == cursor_kind_name(cursor_kind(shape))
             shape += 1u32
         }
+        // The fallback chain has no holes before its empty tail.
+        let names = cursor_kind_aliases(WCUR_DEFAULT)
+        assert names[0u64] == "left_ptr" && names[1u64] == "default" && names[2u64] == "arrow"
+        let short = cursor_kind_aliases(WCUR_N)
+        assert short[0u64] == "n-resize" && short[1u64] == "top_side" && short[2u64] == ""
     }
 }
 

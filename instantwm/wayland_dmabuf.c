@@ -507,25 +507,6 @@ GLuint dmabuf_texture(WmwlBuffer *b) {
     return b->tex;
 }
 
-/* Whether the buffer's pixels are fully opaque (the renderer then skips the
- * alpha channel). Covers all three buffer kinds. */
-int buffer_opaque(WmwlBuffer *b) {
-    if (b == NULL) return 0;
-    if (b->kind == WM_BUF_SOLID) return (b->solid_argb >> 24) == 0xFFu;
-    if (b->kind == WM_BUF_DMABUF) {
-        switch (b->format) {
-        case DRM_FORMAT_XRGB8888:
-        case DRM_FORMAT_XBGR8888:
-        case DRM_FORMAT_RGBX8888:
-        case DRM_FORMAT_BGRX8888:
-            return 1;
-        default:
-            return 0;
-        }
-    }
-    return b->format == WL_SHM_FORMAT_XRGB8888;
-}
-
 void dmabuf_buffer_cleanup(WmwlBuffer *b) {
     if (b->kind != WM_BUF_DMABUF) return;
     if (b->egl_image != EGL_NO_IMAGE_KHR) {

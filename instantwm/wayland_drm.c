@@ -950,7 +950,7 @@ static void drm_pointer_button(WmDrm *d, uint32_t evdev_button, int pressed) {
     WmwlEvent ev = event_new(pressed ? WM_EVENT_BUTTON_PRESS : WM_EVENT_BUTTON_RELEASE, win);
     ev.x = (int32_t)h->pointer_x;
     ev.y = (int32_t)h->pointer_y;
-    ev.button = x11_button_of(evdev_button);
+    ev.code = evdev_button;
     ev.mods = x11_mods_of(h->xkb_state);
     ev.serial = wl_display_next_serial(h->display);
     h->last_pointer_serial = (uint32_t)ev.serial;
