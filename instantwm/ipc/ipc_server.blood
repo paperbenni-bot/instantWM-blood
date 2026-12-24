@@ -45,6 +45,9 @@ pub struct IpcServer {
     pub pending_status: Option<str>,
     /// Backend name reported by the status snapshot ("x11", "nested", ...).
     pub backend_name: str,
+    /// Per-window protocol recorded when the runtime adopts a client
+    /// (Wayland native vs XWayland vs X11). Missing entries default to X11.
+    pub window_protocols: Map<u32, WindowProtocol>,
     /// A reload succeeded: the runtime re-offers its shortcuts to the portal.
     pub pending_config_changed: bool,
 }
@@ -57,6 +60,7 @@ pub fn IpcServer.empty_at(move path: str) -> IpcServer {
         pending_effects: [],
         pending_status: Option<str>.None,
         backend_name: "x11",
+        window_protocols: Map.new(),
         pending_config_changed: false,
     }
 }
@@ -103,6 +107,7 @@ pub fn IpcServer.bind(uid: u32) -> IpcServer needs { std.sys.Unix, std.sys.Fs, s
         pending_effects: [],
         pending_status: Option<str>.None,
         backend_name: "x11",
+        window_protocols: Map.new(),
         pending_config_changed: false,
     }
 }
@@ -264,7 +269,10 @@ fn process_request(mut srv: IpcServer, mut s: CoreState, text: str, now_ns: u64)
         }
         other => {
             let is_reload = match other.clone() { .Reload => true, _ => false }
-            let (resp, fx) = route_command_at(mut s, other, srv.backend_name.clone(), now_ns / 1000000u64)
+            let (resp, fx) = route_command_full(
+                mut s, other, srv.backend_name.clone(), now_ns / 1000000u64,
+                srv.window_protocols.clone(),
+            )
             for e in fx.view_of() { srv.pending_effects.push(e.clone()) }
             if is_reload && resp == Response.Ok { srv.pending_config_changed = true }
             resp
@@ -1495,6 +1503,15 @@ pub fn route_command_with(mut s: CoreState, cmd: IpcCommand, backend: str) -> (R
 /// time-based commands such as pending one-shot rules. The runtime passes its
 /// tick time; tests pass an explicit instant so expiry is deterministic.
 pub fn route_command_at(mut s: CoreState, cmd: IpcCommand, backend: str, now_ms: u64) -> (Response, Vec<Effect>) needs { std.sys.Host } {
+    route_command_full(mut s, cmd, backend, now_ms, Map.new())
+}
+
+/// Routing with the live per-window protocol map (the IPC server supplies
+/// it so Window List/Info report Wayland/XWayland/X11 per client).
+fn route_command_full(
+    mut s: CoreState, cmd: IpcCommand, backend: str, now_ms: u64,
+    protocols: Map<u32, WindowProtocol>,
+) -> (Response, Vec<Effect>) needs { std.sys.Host } {
     match cmd {
         // Reload goes through desktop.blood's reload_config so validation,
         // tag-count checks and mode normalization match the startup path.
@@ -1548,7 +1565,7 @@ pub fn route_command_at(mut s: CoreState, cmd: IpcCommand, backend: str, now_ms:
             .Next { count } => (Response.ok(), ipc_step_monitor(mut s, .Next, count)),
             .Prev { count } => (Response.ok(), ipc_step_monitor(mut s, .Previous, count)),
             .Set { identifier, config } => (ipc_set_monitor_config(mut s, identifier, config), []),
-            other => (handle_query(.Monitor(other.clone()), ipc_snapshot_with(s, backend.clone())), []),
+            other => (handle_query(.Monitor(other.clone()), ipc_snapshot_with_protocols(s, backend.clone(), protocols.clone())), []),
         },
         .Window(wc) => match wc {
             .Focus { window_id } => {
@@ -1580,10 +1597,10 @@ pub fn route_command_at(mut s: CoreState, cmd: IpcCommand, backend: str, now_ms:
                 }
                 close_window(mut s, target)
             }
-            other => (handle_query(.Window(other.clone()), ipc_snapshot_with(s, backend.clone())), []),
+            other => (handle_query(.Window(other.clone()), ipc_snapshot_with_protocols(s, backend.clone(), protocols.clone())), []),
         },
         .Tag(tc) => match tc {
-            .List => (handle_query(.Tag(.List), ipc_snapshot_with(s, backend.clone())), []),
+            .List => (handle_query(.Tag(.List), ipc_snapshot_with_protocols(s, backend.clone(), protocols.clone())), []),
             .Name { name } => {
                 rename_selected_tag(mut s, Option<str>.Some(name.clone()))
                 (Response.ok(), [])
@@ -1595,7 +1612,7 @@ pub fn route_command_at(mut s: CoreState, cmd: IpcCommand, backend: str, now_ms:
         },
         .Scratchpad(sc) => match sc {
             .Status { name } => (
-                handle_query(.Scratchpad(.Status { name: name.clone() }), ipc_snapshot_with(s, backend.clone())),
+                handle_query(.Scratchpad(.Status { name: name.clone() }), ipc_snapshot_with_protocols(s, backend.clone(), protocols.clone())),
                 [],
             ),
             .Show { name, all } => ipc_scratchpad_show(mut s, name, all),
@@ -1608,7 +1625,7 @@ pub fn route_command_at(mut s: CoreState, cmd: IpcCommand, backend: str, now_ms:
             .Restore { name, window_id } => ipc_scratchpad_restore(mut s, name, window_id),
         },
         .Keyboard(kc) => match kc {
-            .List => (handle_query(.Keyboard(.List), ipc_snapshot_with(s, backend.clone())), []),
+            .List => (handle_query(.Keyboard(.List), ipc_snapshot_with_protocols(s, backend.clone(), protocols.clone())), []),
             .Status => {
                 let st = ipc_keyboard_state(s)
                 (Response.Message(LayoutState.status_text(st)), [])
@@ -1642,7 +1659,7 @@ pub fn route_command_at(mut s: CoreState, cmd: IpcCommand, backend: str, now_ms:
                 }
                 .None => (Response.err("unknown config key: ${key}"), []),
             },
-            other => (handle_query(.Config(other.clone()), ipc_snapshot_with(s, backend.clone())), []),
+            other => (handle_query(.Config(other.clone()), ipc_snapshot_with_protocols(s, backend.clone(), protocols.clone())), []),
         },
         // Persistence edits patch the main TOML document through
         // desktop.blood's helpers (comments and formatting survive), validate
@@ -1673,11 +1690,11 @@ pub fn route_command_at(mut s: CoreState, cmd: IpcCommand, backend: str, now_ms:
         }
         .Input(ic) => match ic {
             .List { identifier } => (
-                handle_query(.Input(.List { identifier: identifier.clone() }), ipc_snapshot_with(s, backend.clone())),
+                handle_query(.Input(.List { identifier: identifier.clone() }), ipc_snapshot_with_protocols(s, backend.clone(), protocols.clone())),
                 [],
             ),
             .Devices => (
-                handle_query(.Input(.Devices), ipc_snapshot_with(s, backend.clone())),
+                handle_query(.Input(.Devices), ipc_snapshot_with_protocols(s, backend.clone(), protocols.clone())),
                 [],
             ),
             // Pointer settings are stored in the config map; pushing them to
@@ -1755,7 +1772,7 @@ pub fn route_command_at(mut s: CoreState, cmd: IpcCommand, backend: str, now_ms:
             }
         }
         .PendingTmpRule(cmd) => (ipc_pending_tmp_rule(mut s, cmd, now_ms), []),
-        other => (handle_query(other.clone(), ipc_snapshot_with(s, backend.clone())), []),
+        other => (handle_query(other.clone(), ipc_snapshot_with_protocols(s, backend.clone(), protocols.clone())), []),
     }
 }
 
@@ -1873,15 +1890,22 @@ fn ipc_size_hints(c: Client) -> Option<SizeHintsInfo> {
     })
 }
 
-fn ipc_window_info(s: CoreState, mon: Monitor, position: u64, c: Client) -> WindowInfo {
+fn ipc_window_info(
+    s: CoreState, mon: Monitor, position: u64, c: Client,
+    protocols: Map<u32, WindowProtocol>,
+) -> WindowInfo {
     let focused = s.model.selected_mon == mon.id && match mon.selected {
         .Some(w) => w == c.win,
         .None => false,
     }
+    let protocol = match protocols.lookup(c.win) {
+        .Some(p) => p,
+        .None => WindowProtocol.X11,
+    }
     WindowInfo {
         id: c.win,
         title: c.title.clone(),
-        protocol: .X11,
+        protocol: protocol,
         monitor_position: position,
         tags: c.tags,
         geometry: c.geo,
@@ -1894,11 +1918,17 @@ fn ipc_window_info(s: CoreState, mon: Monitor, position: u64, c: Client) -> Wind
 }
 
 pub fn ipc_windows(s: CoreState) -> Vec<WindowInfo> {
+    ipc_windows_with_protocols(s, Map.new())
+}
+
+pub fn ipc_windows_with_protocols(
+    s: CoreState, protocols: Map<u32, WindowProtocol>,
+) -> Vec<WindowInfo> {
     let out: Vec<WindowInfo> = []
     let position: u64 = 0
     for mon in s.model.monitors.view_of() {
         for c in mon.clients.view_of() {
-            out.push(ipc_window_info(s, mon.clone(), position, c.clone()))
+            out.push(ipc_window_info(s, mon.clone(), position, c.clone(), protocols.clone()))
         }
         position += 1
     }
@@ -2046,6 +2076,12 @@ pub fn ipc_snapshot(s: CoreState) -> IpcSnapshot {
 }
 
 pub fn ipc_snapshot_with(s: CoreState, backend: str) -> IpcSnapshot {
+    ipc_snapshot_with_protocols(s, backend, Map.new())
+}
+
+pub fn ipc_snapshot_with_protocols(
+    s: CoreState, backend: str, protocols: Map<u32, WindowProtocol>,
+) -> IpcSnapshot {
     let snap = IpcSnapshot {
         version: WM_VERSION.clone(),
         protocol_version: IPC_PROTOCOL_VERSION.clone(),
@@ -2053,7 +2089,7 @@ pub fn ipc_snapshot_with(s: CoreState, backend: str) -> IpcSnapshot {
         // that created the IPC server knows which backend it runs.
         backend: backend.clone(),
         monitors: ipc_monitors(s),
-        windows: ipc_windows(s),
+        windows: ipc_windows_with_protocols(s, protocols),
         tags: ipc_tags(s),
         config_errors: [],
     }

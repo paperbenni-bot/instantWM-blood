@@ -61,9 +61,8 @@ design decision). Severity is user impact.
    and report the new geometry back to the model; belongs in
    `backend/x11_backend.blood` / runtime.
 
-4. **OPEN (high, X11) — Left-click drag on a floating hover band does nothing
-   when approaching from outside over another client (known bug another agent
-   is fixing).**
+4. **FIXED (high, X11) — Left-click drag on a floating hover band did nothing
+   when approaching from outside over another client.**
    Repro: floating term1 outer (405,141)-(1200,796) over tiled xclock; move
    pointer from xclock (1000,700) directly to the left band (402,400), press
    and drag left: no offer, no cursor, no resize. Moving first into the
@@ -73,7 +72,12 @@ design decision). Severity is user impact.
    returns the tiled window underneath; `hover_origin_candidate` requires a
    prior interior visit. Evidence: `shots/x11d_leftband_drag.png` (no change),
    `shots/x11d_leftband_drag2.png` (resize starts). Location:
-   `runtime/mouse_runtime.blood` hover offer logic.
+   `runtime/mouse_runtime.blood` hover offer logic. Fix: the merged hover
+   model now re-offers the topmost exposed floating band from the desktop
+   (`44dcce1`) and hover-press commits a runtime floating drag with
+   edge-aware geometry on both backends (`d582511`; tests `hover drag resizes
+   a floating window from the right border`, `hover drag from the left border
+   anchors the right edge and clamps minimum size`).
 
 5. **FIXED (high, X11) — Tiled-drag insertion preview strips were 8 px black
    frames instead of 2 px theme-coloured hollow outlines.**
@@ -226,13 +230,17 @@ design decision). Severity is user impact.
     - Wayland ghost-menu part is fixed by item 10; X11 kill/menu input remains
       open in reserved files.
 
-15. **OPEN (high, nested Wayland) — Floating move/resize by mouse is dead.**
-    `WaylandBackend.begin_interactive` is a no-op; `hover_press` clears the
-    offer and calls it, so border-band drags and Super+LMB free moves do
-    nothing. Repro: float a window on nested Wayland, hover right border,
-    left-drag 50 px: geometry unchanged (394x675). Evidence:
-    `shots/wl3_hover_band.png`, `shots/wl3_hover_band_after.png`. Location:
-    `backend/wayland_backend.blood` / runtime hover drag state.
+15. **FIXED (high, nested Wayland) — Floating move/resize by mouse was dead.**
+    `WaylandBackend.begin_interactive` is a no-op; `hover_press` used to clear
+    the offer and rely on it, so border-band drags and Super+LMB free moves
+    did nothing. Repro: float a window on nested Wayland, hover right border,
+    left-drag 50 px: geometry unchanged (394x675). Evidence before:
+    `shots/wl3_hover_band.png`, `shots/wl3_hover_band_after.png`. Fix: merged
+    hover-drag runtime policy (`d582511`) owns `FloatDrag` in the runtime and
+    applies `Configure` effects itself on Wayland too; tests `hover drag
+    resizes a floating window from the right border`, `floating drag resize
+    anchors opposite edges on every side and corner`, and `a client-targeted
+    border press drags the resize`.
 
 16. **OPEN (medium, both) — Border colour does not reflect focus.**
     `BackendColors.for_theme` exposes a single border pixel (theme
@@ -255,24 +263,45 @@ design decision). Severity is user impact.
     (0,0) border 0 and restored correctly (`shots/x11f_fullscreen_C_real.png`,
     `shots/x11f_fullscreen_C_exit.png`).
 
-18. **OPEN (medium, both) — Snapping is unwired; edge scratchpad hide does
-    not animate.**
-    `snap_advance` has no production caller (no key/action/mouse path sets
-    `SnapPosition`), so drag-to-edge snapping is absent. Edge scratchpad
-    `edge_scratchpad_hide`/`toggle` actions call immediate `hide_scratchpad`
-    instead of `hide_scratchpad_pending`, so the slide-out animation only
-    runs through IPC hide paths. Evidence: grep callers; `shots/x11f_edge_hide_done.png`.
+18. **PARTIALLY FIXED (medium, both) — Snapping is unwired; edge scratchpad
+    hide animation fixed.**
+    `snap_advance` still has no production caller (no key/action/mouse path
+    sets `SnapPosition`), so drag-to-edge snapping remains absent. Animation
+    part FIXED: `edge_scratchpad_hide`/`toggle`/`show` actions now route
+    through `hide_scratchpad_pending` / `show_scratchpad_reversing`, the
+    runtime completes the deferred `UnmapWin` via `complete_scratchpad_hides`,
+    and edge-scratchpad transitions use Rust's 233 ms emphasized duration
+    (`EMPHASIZED_ANIMATION_MS`) in the runtime animation queue. Tests: `edge
+    scratchpad hide action defers concealment until slide finishes`, `edge
+    scratchpad toggle action defers hide and reverses a pending slide`, `edge
+    scratchpad slide animation uses the emphasized 233ms duration`.
 
-19. **OPEN (low, nested Wayland) — All key events are forwarded to the
+19. **FIXED (low, nested Wayland) — All key events were forwarded to the
     focused client even when the WM consumes them.**
-    `wayland_hostwin.c host_key` pushes the WM event and unconditionally calls
-    `key_send_to_focus`; menu/overview/gesture keys leak to clients (e.g.
-    Escape exited simple-shm). Evidence: `sessions/wl2/logs/client_weston-simple-shm_*.log`
-    ("simple-shm exiting"), `shots/wl2_after_esc.png`.
+    `wayland_hostwin.c host_key` pushed the WM event and unconditionally called
+    `key_send_to_focus`; menu/overview/gesture keys leaked to clients (e.g.
+    Escape exited simple-shm). Evidence before:
+    `sessions/wl2/logs/client_weston-simple-shm_*.log` ("simple-shm exiting"),
+    `shots/wl2_after_esc.png`. Fix: with the Wayland policy wrapper active,
+    `host_key` queues each key and waits for the Blood runtime's verdict
+    (`Backend.key_policy` -> `wmwl_key_result`): consumed bindings/actions,
+    menus, overview and gesture keys (including their repeats/releases) are
+    withheld while unbound keys and inhibited/lock/exclusive-layer keys still
+    reach the focused client. Tests (native): `wayland key policy withholds
+    bound keys and forwards unbound keys`, `wayland inhibited shortcuts
+    forward keys to the focused client`, `wayland key policy consumes menu
+    and overview keys`.
 
-20. **OPEN (low, both) — IPC `Window List` reports `"protocol": "X11"` for
-    native Wayland windows.** Observed in nested sessions (`wl1`/`wl2` window
-    JSON) while `Status.backend` correctly says `"wayland"`.
+20. **FIXED (low, both) — IPC `Window List` reported `"protocol": "X11"` for
+    native Wayland windows.**
+    Observed in nested sessions (`wl1`/`wl2` window JSON) while
+    `Status.backend` correctly says `"wayland"`. Fix: the host reports each
+    managed window's protocol (`wmwl_window_protocol`), the runtime records it
+    on `MapRequest`, and the IPC snapshot uses it per window; `WindowProtocol`
+    JSON names now match Rust's snake_case (`wayland`, `xwayland`, `x11`,
+    `unknown`). Tests: `wayland key policy withholds bound keys and forwards
+    unbound keys` (host + runtime), `ipc windows list reports per-window
+    backend protocol`, `window protocol wire names match Rust snake_case`.
 
 ## 2. UX / design questions (not fixed; current behaviour may be intentional Rust parity)
 
@@ -318,6 +347,9 @@ design decision). Severity is user impact.
 | `wayland_render.c` | Draw border as four ring strips instead of a filled rect behind the surface | same native border test |
 | `wayland_tests.c`, `wayland_host.h`, `backend/wayland.blood` | Native host test hooks for bar lifecycle and border layout | above two tests |
 | `wm/qa_regression_tests.blood` | New regression suite | all tests above |
+| `wayland_hostwin.c`, `wayland_input.c`, `wayland_host.h`, `backend/wayland.blood`, `runtime/runtime.blood`, `runtime/backend.blood`, `session.blood` | Deferred key forwarding policy: consumed keys withheld from focused client, unbound/inhibited keys forwarded | `wayland key policy withholds bound keys and forwards unbound keys`, `wayland inhibited shortcuts forward keys to the focused client`, `wayland key policy consumes menu and overview keys` (native) |
+| `wayland_hostwin.c`, `wayland_host.h`, `backend/wayland.blood`, `runtime/runtime.blood`, `runtime/backend.blood`, `session.blood`, `ipc/ipc.blood`, `ipc/ipc_server.blood` | Per-window protocol (Wayland/XWayland/X11) in IPC Window List; Rust snake_case JSON | `wayland key policy withholds bound keys and forwards unbound keys`, `ipc windows list reports per-window backend protocol`, `window protocol wire names match Rust snake_case` |
+| `wm/actions.blood`, `runtime/runtime.blood` | Edge scratchpad actions use deferred hide/reverse; 233 ms emphasized slide duration | `edge scratchpad hide action defers concealment until slide finishes`, `edge scratchpad toggle action defers hide and reverses a pending slide`, `edge scratchpad slide animation uses the emphasized 233ms duration` |
 
 Existing test assertions updated for intentional geometry fixes:
 `core/types_tests.blood` (snap target x/y), `wm/core_tests.blood` (regular

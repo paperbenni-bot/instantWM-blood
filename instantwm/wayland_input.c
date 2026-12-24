@@ -395,6 +395,68 @@ void key_send_to_focus(WmwlHost *h, uint32_t evdev_code, int pressed) {
     }
 }
 
+/* Deferred key policy (Rust FilterResult::Forward/Intercept): host_key queues
+ * the event for the WM and holds the client-side key until the Blood policy
+ * reports whether the WM consumed it. Returns 1 when queued (deferred), 0
+ * when the caller should forward immediately (policy disabled or queue full). */
+int key_policy_defer(WmwlHost *h, uint32_t evdev_code, int pressed) {
+    if (!h->key_policy) return 0;
+    uint32_t next = (h->pk_head + 1u) % WM_EVENT_CAP;
+    if (next == h->pk_tail) return 0;
+    h->pk_code[h->pk_head] = evdev_code;
+    h->pk_pressed[h->pk_head] = pressed ? 1u : 0u;
+    h->pk_head = next;
+    return 1;
+}
+
+int32_t wmwl_set_key_policy(uint64_t handle, int32_t enabled) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    h->key_policy = enabled != 0;
+    if (!h->key_policy) {
+        while (h->pk_tail != h->pk_head) {
+            uint32_t code = h->pk_code[h->pk_tail];
+            int pressed = h->pk_pressed[h->pk_tail] != 0;
+            h->pk_tail = (h->pk_tail + 1u) % WM_EVENT_CAP;
+            key_send_to_focus(h, code, pressed);
+        }
+        memset(h->key_forwarded, 0, sizeof h->key_forwarded);
+        memset(h->key_suppressed, 0, sizeof h->key_suppressed);
+    } else {
+        h->pk_head = h->pk_tail = 0;
+    }
+    return 1;
+}
+
+/* Blood policy outcome for the oldest pending key event. `consumed` is the
+ * WM's verdict for a press; releases follow the press that started the hold
+ * (a consumed press suppresses its release even if a repeat slipped through). */
+int32_t wmwl_key_result(uint64_t handle, int32_t consumed) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    if (h->pk_tail == h->pk_head) return 0;
+    uint32_t code = h->pk_code[h->pk_tail];
+    int pressed = h->pk_pressed[h->pk_tail] != 0;
+    h->pk_tail = (h->pk_tail + 1u) % WM_EVENT_CAP;
+    unsigned idx = code < WM_KEY_STATE_CAP ? code : 0u;
+    int forward = 0;
+    if (pressed) {
+        if (consumed != 0) {
+            h->key_suppressed[idx] = 1u;
+            h->key_forwarded[idx] = 0u;
+        } else if (!h->key_suppressed[idx]) {
+            h->key_forwarded[idx] = 1u;
+            forward = 1;
+        }
+    } else {
+        forward = h->key_forwarded[idx] != 0 && h->key_suppressed[idx] == 0;
+        h->key_forwarded[idx] = 0u;
+        h->key_suppressed[idx] = 0u;
+    }
+    if (forward) key_send_to_focus(h, code, pressed);
+    return 1;
+}
+
 void modifiers_send(WmwlHost *h) {
     WmwlKbd *k;
     uint32_t serial = wl_display_next_serial(h->display);

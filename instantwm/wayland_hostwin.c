@@ -322,6 +322,12 @@ void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
             return;
         }
     }
+    /* A popup grab owns the keyboard (Rust ShortcutSuppression::KeyboardGrab):
+     * keys go to the grab client and WM bindings stay quiet. */
+    if (h->popup_grab != NULL) {
+        key_send_to_focus(h, evdev, pressed);
+        return;
+    }
     /* keyboard-shortcuts-inhibit: an inhibited focused surface gets every key,
      * the WM sees none of them (its bindings are suppressed). An exclusive
      * layer-shell menu owns the keyboard the same way (Rust ShortcutSuppression
@@ -335,6 +341,7 @@ void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
             return;
         }
     }
+    int room = ((h->ev_head + 1u) % WM_EVENT_CAP) != h->ev_tail;
     if (pressed) {
         xkb_keysym_t sym = xkb_state_key_get_one_sym(h->xkb_state, kc);
         WmwlEvent ev = event_new(WM_EVENT_KEY_PRESS, 0);
@@ -350,6 +357,11 @@ void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
         ev.code = evdev;
         push_event(h, ev);
     }
+    /* With the Blood backend policy wrapper active, hold the client key
+     * until the WM reports whether it consumed the event (deferral keeps
+     * WM keybindings, menus, overview and gesture keys from leaking to the
+     * focused client). Queue overflow falls back to forwarding. */
+    if (room && key_policy_defer(h, evdev, pressed)) return;
     key_send_to_focus(h, evdev, pressed);
 }
 
@@ -818,6 +830,17 @@ int32_t wmwl_set_cursor(uint64_t handle, uint32_t shape) {
     h->cursor_kind = wm_cursor_kind(shape);
     if (h->host_display != NULL) host_ensure_cursor(h);
     return 1;
+}
+
+/* Protocol family of a managed window: 0 unknown, 1 X11, 2 Wayland,
+ * 3 XWayland. Bars/unknown ids report 0. */
+int32_t wmwl_window_protocol(uint64_t handle, uint32_t win) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || win == 0) return 0;
+    if (xwl_win_by_id(h, win) != NULL) return 3;
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s != NULL && s->role == WM_ROLE_TOPLEVEL) return 2;
+    return 0;
 }
 
 /* --- Blood-callable hooks -------------------------------------------------

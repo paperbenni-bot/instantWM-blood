@@ -358,6 +358,7 @@ enum {
 };
 
 #define WM_EVENT_CAP 1024
+#define WM_KEY_STATE_CAP 1024
 #define WM_MAX_BARS 16
 /* Font fallback caches: faces resolved per codepoint, and codepoints known
  * to be covered by no installed font (both bounded, FIFO eviction). */
@@ -945,6 +946,17 @@ struct WmwlHost {
     uint32_t ev_head, ev_tail;
     uint32_t dropped_events;
 
+    /* Deferred key forwarding policy: when Blood's backend wrapper enables
+     * it, each WM key event stays pending until wmwl_key_result reports
+     * whether the WM consumed it. Consumed presses are not sent to the
+     * focused client; unbound keys (and their release) are forwarded. */
+    int key_policy;
+    uint32_t pk_code[WM_EVENT_CAP];
+    uint8_t pk_pressed[WM_EVENT_CAP];
+    uint32_t pk_head, pk_tail;
+    uint8_t key_forwarded[WM_KEY_STATE_CAP];
+    uint8_t key_suppressed[WM_KEY_STATE_CAP];
+
     uint32_t next_win;
     uint32_t next_bar;
 
@@ -1279,6 +1291,7 @@ int layer_exclusive_focused(WmwlHost *h);
 void pointer_focus_update(WmwlHost *h, int motion);
 void pointer_button_send(WmwlHost *h, uint32_t button, int pressed);
 void key_send_to_focus(WmwlHost *h, uint32_t evdev_code, int pressed);
+int key_policy_defer(WmwlHost *h, uint32_t evdev_code, int pressed);
 void modifiers_send(WmwlHost *h);
 void seat_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void xkb_teardown(WmwlHost *h);
@@ -1290,6 +1303,16 @@ int32_t wmwl_warp_pointer(uint64_t handle, int32_t x, int32_t y);
 int32_t wmwl_test_inject_key(uint64_t handle, uint32_t keycode, int32_t pressed);
 int32_t wmwl_test_inject_pointer(uint64_t handle, int32_t x, int32_t y, uint32_t button, int32_t pressed);
 uint32_t wmwl_test_seat_caps(uint64_t handle);
+int32_t wmwl_test_key_client_open(uint64_t handle);
+int32_t wmwl_test_key_client_count(uint64_t handle);
+int32_t wmwl_test_key_client_reset(uint64_t handle);
+int32_t wmwl_test_key_client_inhibit(uint64_t handle, int32_t on);
+void wmwl_test_key_client_close(uint64_t handle);
+/* Deferred key forwarding policy (backend/wayland.blood wrapper). */
+int32_t wmwl_set_key_policy(uint64_t handle, int32_t enabled);
+int32_t wmwl_key_result(uint64_t handle, int32_t consumed);
+/* 0 unknown, 1 X11, 2 Wayland, 3 XWayland. */
+int32_t wmwl_window_protocol(uint64_t handle, uint32_t win);
 
 /* --- wayland_desktop.c: layer-shell, idle inhibit/notify, session lock, screencopy --- */
 void layer_shell_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);

@@ -303,6 +303,9 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
             let gesture_active = rt.tiled_move.is_some() || rt.tiled_resize.is_some()
                 || rt.slop.is_some() || rt.title_drag.is_some() || rt.tag_drag.is_some()
                 || rt.float_drag.is_some()
+            // The WM consumes active menus, gestures, draw mode and matched
+            // keybindings; unbound keys must still reach the focused client.
+            let consumed = true
             if gesture_active && keysym == XK_ESCAPE {
                 // Escape abandons a pointer gesture; its grab ends on release.
                 cancel_pointer_drags(mut rt)
@@ -312,18 +315,21 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
             } else if !gesture_active && try_start_draw(mut rt, keysym, mods) {
                 // draw_window took the pointer; the action itself is a no-op.
             } else {
-                let (consumed, out) = handle_keysym(mut rt.state, keysym, mods, rt.numlock)
+                let (matched, out) = handle_keysym(mut rt.state, keysym, mods, rt.numlock)
+                consumed = matched
                 // `window_menu` & co. spawn helper binaries that do not exist:
                 // open the external instantMENU chooser instead.
                 for e in intercept_menu_spawns(mut rt, out).view_of() { fx.push(e.clone()) }
-                let _ = consumed
                 rt.dirty_layout = true
                 rt.dirty_bar = true
             }
+            Backend.key_policy(consumed)
         }
         .KeyRelease { code } => {
             let _ = code
-            // portal shortcut release tracking lives in the shortcut store
+            // portal shortcut release tracking lives in the shortcut store;
+            // release delivery mirrors the matching press's policy outcome.
+            Backend.key_policy(false)
         }
         .ButtonPress { target, button, x, y, mods } => {
             let out = handle_button_press(mut rt, target, button, x, y, mods)
@@ -379,6 +385,7 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
             let fullscreen_hint = props.fullscreen_hint
             let maximized_hint = props.maximized_hint
             let modal_hint = props.modal_hint
+            rt.ipc_server.window_protocols.insert(win, Backend.window_protocol(win))
             let out = manage_client(mut rt.state, props, 0)
             for e in out.view_of() { fx.push(e.clone()) }
             // Apply _NET_WM_STATE hints read at adoption in Rust
@@ -409,6 +416,7 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
             }
         }
         .Destroy { win } => {
+            let _ = rt.ipc_server.window_protocols.remove(win)
             let out = unmanage_client(mut rt.state, win)
             for e in out.view_of() { fx.push(e.clone()) }
             AnimationQueue.forget(mut rt.animations, win)
@@ -417,6 +425,7 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
         }
         .Unmap { win, synthetic } => {
             if !synthetic {
+                let _ = rt.ipc_server.window_protocols.remove(win)
                 let out = unmanage_client(mut rt.state, win)
                 for e in out.view_of() { fx.push(e.clone()) }
                 AnimationQueue.forget(mut rt.animations, win)
@@ -2010,14 +2019,20 @@ pub fn rect_max_delta(a: Rect, b: Rect) -> i32 {
 
 /// Duration policy: no animation when disabled, when the transition is
 /// shorter than the distance threshold, or for a non-positive speed. Speed
-/// scales the default duration (2x speed = half the time).
-pub fn animation_duration_ns(cfg: AnimationsCfg, from: Rect, to: Rect) -> u64 {
+/// scales the base duration (2x speed = half the time). `base_ms` is the
+/// default 167 ms except for emphasized transitions (edge scratchpad slides
+/// use Rust's 233 ms emphasized duration).
+pub fn animation_duration_ns_base(cfg: AnimationsCfg, from: Rect, to: Rect, base_ms: u64) -> u64 {
     if !cfg.enabled { return 0u64 }
     if rect_max_delta(from, to) <= ANIMATION_DISTANCE_THRESHOLD { return 0u64 }
     if cfg.speed <= 0.0 { return 0u64 }
-    let ms = DEFAULT_ANIMATION_MS.to_f64() / cfg.speed
+    let ms = base_ms.to_f64() / cfg.speed
     if ms <= 0.0 { return 0u64 }
     (ms * 1000000.0).to_u64()
+}
+
+pub fn animation_duration_ns(cfg: AnimationsCfg, from: Rect, to: Rect) -> u64 {
+    animation_duration_ns_base(cfg, from, to, DEFAULT_ANIMATION_MS)
 }
 
 /// Record a rectangle as displayed, bounding the cache.
@@ -2034,10 +2049,22 @@ pub fn AnimationQueue.forget(mut q: AnimationQueue, win: u32) {
     q.entries = move kept
 }
 
-/// Arm a transition to `to`. Returns true when it was queued (the caller must
-/// not apply the target Configure now); false means apply it immediately.
+/// Arm a transition to `to` with the default duration. Returns true when it
+/// was queued (the caller must not apply the target Configure now); false
+/// means apply it immediately.
 pub fn AnimationQueue.start(
     mut q: AnimationQueue, win: u32, to: Rect, now_ns: u64, cfg: AnimationsCfg,
+) -> bool {
+    AnimationQueue.start_base_ms(mut q, win, to, now_ns, cfg, DEFAULT_ANIMATION_MS)
+}
+
+/// Arm a transition with an explicit base duration in milliseconds (the
+/// Effect vocabulary carries no duration, so the runtime selects emphasized
+/// transitions from the window's role and still applies the speed/disable
+/// policy in `animation_duration_ns_base`).
+pub fn AnimationQueue.start_base_ms(
+    mut q: AnimationQueue, win: u32, to: Rect, now_ns: u64, cfg: AnimationsCfg,
+    base_ms: u64,
 ) -> bool {
     let from = match q.displayed.lookup(win) {
         .Some(r) => r,
@@ -2048,7 +2075,7 @@ pub fn AnimationQueue.start(
         }
     }
     if from == to { return false }
-    let duration = animation_duration_ns(cfg, from, to)
+    let duration = animation_duration_ns_base(cfg, from, to, base_ms)
     if duration == 0u64 {
         AnimationQueue.remember(mut q, win, to)
         return false
@@ -2102,8 +2129,23 @@ pub fn enqueue_animations(mut rt: Runtime, fx: Vec<Effect>, now_ns: u64) -> Vec<
                     AnimationQueue.forget(mut rt.animations, win)
                     AnimationQueue.remember(mut rt.animations, win, rect)
                     out.push(e.clone())
-                } else if !AnimationQueue.start(mut rt.animations, win, rect, now_ns, rt.state.config.animations) {
-                    out.push(e.clone())
+                } else {
+                    // Edge scratchpad slides use Rust's emphasized duration
+                    // (233 ms) instead of the default 167 ms. The Effect
+                    // carries no duration, so the window's role selects it.
+                    let is_edge_pad = match CoreState.client(rt.state, win) {
+                        .Some(c) => match c.scratchpad.clone() {
+                            .Some(sp) => sp.direction.is_some(),
+                            .None => false,
+                        },
+                        .None => false,
+                    }
+                    let base_ms = if is_edge_pad { EMPHASIZED_ANIMATION_MS } else { DEFAULT_ANIMATION_MS }
+                    if !AnimationQueue.start_base_ms(
+                        mut rt.animations, win, rect, now_ns, rt.state.config.animations, base_ms,
+                    ) {
+                        out.push(e.clone())
+                    }
                 }
             }
             other => out.push(other.clone()),

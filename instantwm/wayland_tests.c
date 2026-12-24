@@ -4072,3 +4072,96 @@ int32_t wmwl_test_axis_wheel_buttons(uint64_t handle) {
     if (!failed) rc = 1;
     return rc;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Focused-keyboard client helpers for the Blood key policy tests             */
+/* ------------------------------------------------------------------------- */
+
+static TClient *g_key_client;
+static TMapWin g_key_client_mw;
+static struct zwp_keyboard_shortcuts_inhibit_manager_v1 *g_key_client_inh_mgr;
+static struct zwp_keyboard_shortcuts_inhibitor_v1 *g_key_client_inhibitor;
+
+void wmwl_test_key_client_close(uint64_t handle);
+
+int32_t wmwl_test_key_client_open(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    if (g_key_client != NULL) wmwl_test_key_client_close(handle);
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    tc_get_input(c);
+    if (c->keyboard == NULL || !tc_map_toplevel(c, 0, 0, 200, 200, &g_key_client_mw)) {
+        tc_close(c);
+        return 0;
+    }
+    if (!wmwl_focus(handle, g_key_client_mw.win)) {
+        tc_map_win_destroy(&g_key_client_mw);
+        tc_close(c);
+        return 0;
+    }
+    struct wl_buffer *buf = tc_shm_buffer(c, 200, 200, NULL);
+    if (buf != NULL) {
+        wl_surface_attach(g_key_client_mw.surf, buf, 0, 0);
+        wl_surface_commit(g_key_client_mw.surf);
+    }
+    tc_pump(c, 6);
+    g_key_client = c;
+    c->kb_key_count = 0;
+    WmwlEvent ev;
+    while (pop_event(h, &ev)) {}
+    return (int32_t)g_key_client_mw.win;
+}
+
+int32_t wmwl_test_key_client_count(uint64_t handle) {
+    if (host_of(handle) == NULL || g_key_client == NULL) return -1;
+    tc_pump(g_key_client, 4);
+    return (int32_t)g_key_client->kb_key_count;
+}
+
+int32_t wmwl_test_key_client_reset(uint64_t handle) {
+    if (host_of(handle) == NULL || g_key_client == NULL) return -1;
+    tc_pump(g_key_client, 2);
+    g_key_client->kb_key_count = 0;
+    return 1;
+}
+
+int32_t wmwl_test_key_client_inhibit(uint64_t handle, int32_t on) {
+    if (host_of(handle) == NULL || g_key_client == NULL) return -1;
+    if (on != 0) {
+        if (g_key_client_inhibitor != NULL) return 1;
+        if (g_key_client_inh_mgr == NULL) {
+            g_key_client_inh_mgr = tc_bind(g_key_client,
+                "zwp_keyboard_shortcuts_inhibit_manager_v1",
+                &zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1);
+        }
+        if (g_key_client_inh_mgr == NULL) return 0;
+        g_key_client_inhibitor = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(
+            g_key_client_inh_mgr, g_key_client_mw.surf, g_key_client->seat);
+        tc_pump(g_key_client, 4);
+        return g_key_client_inhibitor != NULL ? 1 : 0;
+    }
+    if (g_key_client_inhibitor != NULL) {
+        zwp_keyboard_shortcuts_inhibitor_v1_destroy(g_key_client_inhibitor);
+        g_key_client_inhibitor = NULL;
+    }
+    if (g_key_client_inh_mgr != NULL) {
+        zwp_keyboard_shortcuts_inhibit_manager_v1_destroy(g_key_client_inh_mgr);
+        g_key_client_inh_mgr = NULL;
+    }
+    tc_pump(g_key_client, 4);
+    return 1;
+}
+
+void wmwl_test_key_client_close(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return;
+    if (g_key_client != NULL) {
+        (void)wmwl_test_key_client_inhibit(handle, 0);
+        tc_map_win_destroy(&g_key_client_mw);
+        tc_close(g_key_client);
+        g_key_client = NULL;
+        wl_event_loop_dispatch(h->loop, 0);
+        wl_display_flush_clients(h->display);
+    }
+}

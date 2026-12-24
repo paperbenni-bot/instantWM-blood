@@ -989,6 +989,174 @@ test "wayland bar overlay composites into the frame" {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Key policy and per-window protocol (QA #19, #20)
+// ---------------------------------------------------------------------------
+
+fn wl_next_key_event() -> Option<BackendEvent> needs { Backend } {
+    let i: u64 = 0
+    while i < 64u64 {
+        match Backend.next_event() {
+            .Some(ev) => {
+                match ev.clone() {
+                    .KeyPress { .. } | .KeyRelease { .. } => return Option<BackendEvent>.Some(ev),
+                    _ => {}
+                }
+            }
+            .None => return Option<BackendEvent>.None,
+        }
+        i += 1
+    }
+    Option<BackendEvent>.None
+}
+
+fn wl_inject_key_event(h: u64, code: u32, pressed: bool, mut rt: Runtime) needs { Backend, WlHost, std.sys.Stdio, std.sys.Process } {
+    let _ = WlHost.inject_key(h, code, if pressed { 1i32 } else { 0i32 })
+    match wl_next_key_event() {
+        .Some(ev) => { let _ = handle_event(mut rt, ev) },
+        .None => assert false,
+    }
+}
+
+test "wayland key policy withholds bound keys and forwards unbound keys" {
+    provide { std.sys.Host, DbusHost } {
+        provide { WlHost } {
+            let h = WlHost.open_headless(b"", 640i32, 480i32)
+            if h == 0u64 { return }
+            defer { WlHost.close(h) }
+            let kc = WlHost.test_key_client_open(h)
+            if kc < 0i32 { return }
+            if kc == 0i32 { assert false }
+            defer {
+                WlHost.test_key_client_close(h)
+                let _ = h
+            }
+            wayland_key_policy_enable(h)
+            provide { WaylandBackend(h), WaylandBackendPolicy(h) } {
+                // The native client window reports its real protocol.
+                assert Backend.window_protocol(kc.to_u32()) == WindowProtocol.Wayland
+                let s = fx_state_default(FX_RECT_800)
+                s.config.global_keybinds = [Keybind {
+                    mods: 0u16, keysym: 0x62u32,
+                    action: named_action("toggle_bar"), origin: .User,
+                }]
+                s.config.desktop_keybinds = []
+                let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+                // Runtime MapRequest records the host-reported protocol for IPC.
+                let _ = handle_event(mut rt, .MapRequest { win: kc.to_u32() })
+                match rt.ipc_server.window_protocols.lookup(kc.to_u32()) {
+                    .Some(p) => assert p == WindowProtocol.Wayland,
+                    .None => assert false,
+                }
+                let reported = ipc_windows_with_protocols(
+                    rt.state, rt.ipc_server.window_protocols.clone(),
+                )
+                assert reported[0].protocol == WindowProtocol.Wayland
+                // Bound 'b': the WM consumes the press, key repeat and release.
+                wl_inject_key_event(h, 48u32, true, mut rt)
+                wl_inject_key_event(h, 48u32, true, mut rt)
+                wl_inject_key_event(h, 48u32, false, mut rt)
+                assert WlHost.test_key_client_count(h) == 0i32
+                // Unbound 'c': press, repeat and release all reach the client.
+                wl_inject_key_event(h, 46u32, true, mut rt)
+                wl_inject_key_event(h, 46u32, true, mut rt)
+                wl_inject_key_event(h, 46u32, false, mut rt)
+                assert WlHost.test_key_client_count(h) == 3i32
+                Runtime.close(move rt)
+            }
+        }
+    }
+}
+
+test "wayland inhibited shortcuts forward keys to the focused client" {
+    provide { std.sys.Host, DbusHost } {
+        provide { WlHost } {
+            let h = WlHost.open_headless(b"", 640i32, 480i32)
+            if h == 0u64 { return }
+            defer { WlHost.close(h) }
+            let kc = WlHost.test_key_client_open(h)
+            if kc < 0i32 { return }
+            assert kc > 0i32
+            defer {
+                WlHost.test_key_client_close(h)
+                let _ = h
+            }
+            wayland_key_policy_enable(h)
+            provide { WaylandBackend(h), WaylandBackendPolicy(h) } {
+                let s = fx_state_default(FX_RECT_800)
+                s.config.global_keybinds = [Keybind {
+                    mods: 0u16, keysym: 0x62u32,
+                    action: named_action("toggle_overview"), origin: .User,
+                }]
+                s.config.desktop_keybinds = []
+                let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+                assert WlHost.test_key_client_inhibit(h, 1i32) == 1i32
+                // While inhibited the bound key bypasses the WM and reaches
+                // the client: neither suppressed nor intercepted by bindings.
+                let _ = WlHost.inject_key(h, 48u32, 1i32)
+                let _ = WlHost.inject_key(h, 48u32, 0i32)
+                assert WlHost.test_key_client_count(h) == 2i32
+                assert rt.state.mode == .Default
+                assert wl_next_key_event().is_none()
+                let _ = WlHost.test_key_client_inhibit(h, 0i32)
+                let _ = WlHost.test_key_client_reset(h)
+                // After the inhibitor is destroyed the binding consumes it again.
+                wl_inject_key_event(h, 48u32, true, mut rt)
+                wl_inject_key_event(h, 48u32, false, mut rt)
+                assert WlHost.test_key_client_count(h) == 0i32
+                Runtime.close(move rt)
+            }
+        }
+    }
+}
+
+test "wayland key policy consumes menu and overview keys" {
+    provide { std.sys.Host, DbusHost } {
+        provide { WlHost } {
+            let h = WlHost.open_headless(b"", 640i32, 480i32)
+            if h == 0u64 { return }
+            defer { WlHost.close(h) }
+            let kc = WlHost.test_key_client_open(h)
+            if kc < 0i32 { return }
+            assert kc > 0i32
+            defer {
+                WlHost.test_key_client_close(h)
+                let _ = h
+            }
+            wayland_key_policy_enable(h)
+            provide { WaylandBackend(h), WaylandBackendPolicy(h) } {
+                let s = fx_state_default(FX_RECT_800)
+                s.config.global_keybinds = []
+                s.config.desktop_keybinds = [Keybind {
+                    mods: 0u16, keysym: 0x64u32,
+                    action: named_action("toggle_bar"), origin: .User,
+                }]
+                let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+                // An active native tray menu consumes every key, bound or not.
+                let items: Vec<MenuItem> = [MenuItem.new("Item", "activate")]
+                rt.tray_menu = Option<Menu>.Some(Menu.open("Tray", move items))
+                wl_inject_key_event(h, 44u32, true, mut rt)
+                wl_inject_key_event(h, 44u32, false, mut rt)
+                assert WlHost.test_key_client_count(h) == 0i32
+                rt.tray_menu = Option<Menu>.None
+                // Overview consumes desktop-scope bindings.
+                let _ = CoreState.enter_overview(mut rt.state)
+                assert rt.state.mode == .Overview
+                wl_inject_key_event(h, 32u32, true, mut rt)
+                wl_inject_key_event(h, 32u32, false, mut rt)
+                assert WlHost.test_key_client_count(h) == 0i32
+                // An active pointer gesture consumes Escape to cancel itself.
+                rt.slop = Option<SlopGesture>.Some(slop_begin(1u32, 1u8, Point { x: 10, y: 10 }))
+                wl_inject_key_event(h, 1u32, true, mut rt)
+                wl_inject_key_event(h, 1u32, false, mut rt)
+                assert WlHost.test_key_client_count(h) == 0i32
+                assert rt.slop.is_none()
+                Runtime.close(move rt)
+            }
+        }
+    }
+}
+
 test "wayland nested seat delivers input capabilities" {
     // Regression: the seat listener used to be installed only after the
     // initial roundtrips, so wl_seat.capabilities was dispatched with no
