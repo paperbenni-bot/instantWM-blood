@@ -1451,6 +1451,7 @@ extern WmwlHost g_host;
 /* --- wayland_core.c: host state, display/socket setup, event loop, lifecycle, output bind --- */
 uint64_t host_handle(void);
 WmwlHost *host_of(uint64_t handle);
+double output_scale_of(const WmwlHost *h);
 uint32_t now_ms(void);
 uint64_t now_ns(void);
 void mark_dirty(WmwlHost *h);
@@ -1959,6 +1960,7 @@ int surface_ext_commit(WmwlSurface *s);
 void surface_ext_presented(WmwlSurface *s);
 void presentation_present(WmwlHost *h);
 void xdg_outputs_update(WmwlHost *h);
+void output_heads_broadcast(WmwlHost *h);
 void toplevel_ext_register(WmwlHost *h);
 void output_ext_register(WmwlHost *h);
 void toplevel_ext_map(WmwlSurface *s);

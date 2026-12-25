@@ -539,7 +539,7 @@ static void projection_set_output(WmwlHost *h) {
     g_proj.origin_y = h->output_y;
     g_proj.transform = h->output_transform >= 0 && h->output_transform <= 7
         ? h->output_transform : 0;
-    g_proj.scale = h->scale > 0 ? (double)h->scale : 1.0;
+    g_proj.scale = output_scale_of(h);
     g_proj.base_clip = 1;
     g_proj.base_clip_x = 0;
     g_proj.base_clip_y = 0;
@@ -1203,7 +1203,7 @@ static void draw_client_cursor(WmwlHost *h) {
     cursor_surface_logical_size(s, b, &w, &ht);
     int32_t hx = cursor_clamp_hotspot(h->client_cursor_hot_x, w);
     int32_t hy = cursor_clamp_hotspot(h->client_cursor_hot_y, ht);
-    double scale = h->scale > 0 ? (double)h->scale : 1.0;
+    double scale = output_scale_of(h);
     double px = round((h->pointer_x - (double)hx) * scale) / scale;
     double py = round((h->pointer_y - (double)hy) * scale) / scale;
     surface_sync_origins(h);

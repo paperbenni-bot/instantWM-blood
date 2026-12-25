@@ -138,6 +138,14 @@ int32_t wmwl_test_render_output_projection(uint64_t handle) {
         const int32_t ys[4] = { 1, 1, H - 2, H - 2 };
         for (int c = 0; c < 4; c++) {
             int q = corner_quad[t][c];
+            /* At 1.5x, 60% lies beyond the midpoint even though a rounded
+             * 2x projection would still show the first quadrant there. */
+            if (s == 1500 && !pixel_is(px, (size_t)W, W * ((c & 1) ? 6 : 4) / 10,
+                                        H * ((c & 2) ? 6 : 4) / 10, q)) {
+                fprintf(stderr, "instantwm[render-test]: fractional boundary case %zu quadrant %d failed\n", ci, c);
+                free(px);
+                goto out;
+            }
             if (!pixel_is(px, (size_t)W, xs[c], ys[c], q)) {
                 const uint8_t *p = px + ((size_t)ys[c] * (size_t)W + (size_t)xs[c]) * 4u;
                 fprintf(stderr,

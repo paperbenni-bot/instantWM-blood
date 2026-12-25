@@ -88,7 +88,7 @@ static void head_send_all(WmwlHost *h, WmwlOutputHead *head) {
     }
 }
 
-static void output_heads_broadcast(WmwlHost *h) {
+void output_heads_broadcast(WmwlHost *h) {
     WmwlOutputHead *head;
     wl_list_for_each(head, &h->output_heads, link) head_send_all(h, head);
 }

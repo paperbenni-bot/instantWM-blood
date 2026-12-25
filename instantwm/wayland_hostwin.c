@@ -1313,7 +1313,9 @@ static void host_output_scale(void *data, struct wl_output *o, int32_t factor) {
     (void)o;
     WmwlHost *h = data;
     if (factor < 1) factor = 1;
-    if (factor == h->scale) return;
+    if (factor > INT32_MAX / 1000) return;
+    if (factor * 1000 == h->scale_milli) return;
+    h->scale_milli = factor * 1000;
     h->scale = factor;
     /* fractional-scale clients see the scale in 120ths. */
     fractional_scale_update_all(h);
@@ -1325,6 +1327,12 @@ static void host_output_scale(void *data, struct wl_output *o, int32_t factor) {
             wl_output_send_done(or->resource);
         }
     }
+    xdg_outputs_update(h);
+    output_heads_broadcast(h);
+    WmwlEvent ev = event_new(WM_EVENT_RANDR_NOTIFY, 0);
+    ev.w = h->width;
+    ev.h = h->height;
+    push_event(h, ev);
     mark_dirty(h);
 }
 

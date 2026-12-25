@@ -476,7 +476,6 @@ void output_send_mode(WmwlHost *h) {
     image_capture_output_changed(h);
 }
 
-static double output_scale_of(const WmwlHost *h);
 static int32_t output_scale_wl_int(const WmwlHost *h);
 static uint32_t output_scale_milli_u32(const WmwlHost *h);
 
@@ -968,7 +967,7 @@ void wmwl_transform_point(int32_t transform, double area_w, double area_h,
     if (oy != NULL) *oy = ry;
 }
 
-static double output_scale_of(const WmwlHost *h) {
+double output_scale_of(const WmwlHost *h) {
     if (h == NULL) return 1.0;
     if (h->scale_milli > 0) return (double)h->scale_milli / 1000.0;
     if (h->scale > 0) return (double)h->scale;
