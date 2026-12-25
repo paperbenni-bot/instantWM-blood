@@ -885,8 +885,10 @@ static void xdg_output_resource_destroy(struct wl_resource *res) {
 
 void xdg_output_send(WmwlHost *h, struct wl_resource *res) {
     int32_t version = wl_resource_get_version(res);
+    int32_t logical_w = h->width, logical_h = h->height;
+    wmwl_output_logical_size(h, &logical_w, &logical_h);
     zxdg_output_v1_send_logical_position(res, 0, 0);
-    zxdg_output_v1_send_logical_size(res, h->width, h->height);
+    zxdg_output_v1_send_logical_size(res, logical_w, logical_h);
     if (version >= 2) {
         zxdg_output_v1_send_name(res, "WL-1");
         zxdg_output_v1_send_description(res, "instantWM nested output");

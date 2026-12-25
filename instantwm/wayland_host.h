@@ -2185,4 +2185,8 @@ void wmwl_reset_round_trips(void);
 #define push_event(h, ev) wmwl_push_event_activation((h), (ev))
 #endif
 
+
+/* Logical output size (transformed mode / scale, rounded up). */
+void wmwl_output_logical_size(const WmwlHost *h, int32_t *w, int32_t *ht);
+
 #endif /* INSTANTWM_WAYLAND_HOST_H */
