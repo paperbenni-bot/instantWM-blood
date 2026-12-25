@@ -28,9 +28,12 @@ typedef struct WmwlOutputHead {
     int mode_announced;
 } WmwlOutputHead;
 
+struct WmwlConfig;
 typedef struct WmwlConfigHead {
     struct wl_list link;     /* WmwlConfig.heads */
+    struct WmwlConfig *cfg;  /* NULL once the configuration is destroyed */
     WmwlOutputHead *head;
+    int has_resource;        /* resource owns/frees the struct when true */
     int enabled;
     int mode_set;
     int32_t w, h, refresh;
@@ -96,7 +99,10 @@ static void mode_resource_destroy(struct wl_resource *res) {
 static void config_head_resource_destroy(struct wl_resource *res) {
     WmwlConfigHead *ch = wl_resource_get_user_data(res);
     if (ch == NULL) return;
-    wl_list_remove(&ch->link);
+    if (ch->cfg != NULL) {
+        wl_list_remove(&ch->link);
+        ch->cfg = NULL;
+    }
     free(ch);
 }
 
@@ -119,6 +125,11 @@ static void config_head_set_custom_mode(struct wl_client *client, struct wl_reso
     if (width <= 0 || height <= 0) {
         wl_resource_post_error(res, ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_CUSTOM_MODE,
                                "invalid custom mode");
+        return;
+    }
+    if (width > WM_MAX_OUTPUT_DIM || height > WM_MAX_OUTPUT_DIM) {
+        wl_resource_post_error(res, ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_CUSTOM_MODE,
+                               "custom mode too large");
         return;
     }
     ch->mode_set = 1;
@@ -169,8 +180,10 @@ static int config_head_apply(WmwlConfigHead *ch, WmwlHost *h, int commit) {
         if (commit) h->output_enabled = 0;
         return 1;
     }
-    if (ch->mode_set && (ch->w <= 0 || ch->h <= 0)) return 0;
-    if (ch->have_scale && wl_fixed_to_int(ch->scale) < 1) return 0;
+    if (ch->mode_set && (ch->w <= 0 || ch->h <= 0
+                         || ch->w > WM_MAX_OUTPUT_DIM || ch->h > WM_MAX_OUTPUT_DIM)) return 0;
+    double scale = ch->have_scale ? wl_fixed_to_double(ch->scale) : 1.0;
+    if (ch->have_scale && (scale < 1.0 || scale > (double)WM_MAX_OUTPUT_SCALE)) return 0;
     if (!commit) return 1;
     h->output_enabled = 1;
     if (ch->mode_set) {
@@ -178,7 +191,7 @@ static int config_head_apply(WmwlConfigHead *ch, WmwlHost *h, int commit) {
         h->height = ch->h;
         if (ch->refresh > 0) h->output_refresh = (uint32_t)ch->refresh;
     }
-    if (ch->have_scale) h->scale = wl_fixed_to_int(ch->scale);
+    if (ch->have_scale) h->scale = (int32_t)scale;
     if (ch->have_transform) {
         int32_t t = ch->transform;
         if (t < 0) t = 0;
@@ -220,6 +233,16 @@ static void config_destroy_req(struct wl_client *client, struct wl_resource *res
 static void config_resource_destroy(struct wl_resource *res) {
     WmwlConfig *cfg = wl_resource_get_user_data(res);
     if (cfg == NULL) return;
+    /* Detach every head before freeing the configuration list head: the
+     * client may destroy configuration-head objects later (or on disconnect
+     * in any order), and disabled heads have no resource to free them. */
+    WmwlConfigHead *ch, *tmp;
+    wl_list_for_each_safe(ch, tmp, &cfg->heads, link) {
+        wl_list_remove(&ch->link);
+        wl_list_init(&ch->link);
+        ch->cfg = NULL;
+        if (!ch->has_resource) free(ch);
+    }
     free(cfg);
 }
 
@@ -243,8 +266,10 @@ static void config_enable_head(struct wl_client *client, struct wl_resource *res
     if (r == NULL) { wl_client_post_no_memory(client); return; }
     WmwlConfigHead *ch = calloc(1, sizeof *ch);
     if (ch == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    ch->cfg = cfg;
     ch->head = wl_resource_get_user_data(head_res);
     ch->enabled = 1;
+    ch->has_resource = 1;
     wl_list_insert(&cfg->heads, &ch->link);
     wl_resource_set_implementation(r, &config_head_impl, ch, config_head_resource_destroy);
 }
@@ -256,8 +281,10 @@ static void config_disable_head(struct wl_client *client, struct wl_resource *re
     if (cfg == NULL) return;
     WmwlConfigHead *ch = calloc(1, sizeof *ch);
     if (ch == NULL) return;
+    ch->cfg = cfg;
     ch->head = wl_resource_get_user_data(head_res);
     ch->enabled = 0;
+    ch->has_resource = 0;
     wl_list_insert(&cfg->heads, &ch->link);
 }
 
@@ -397,9 +424,10 @@ int32_t wmwl_apply_output_config(uint64_t handle, int32_t enabled, int32_t width
     if (enabled != 0) {
         if (width <= 0) width = h->width;
         if (height <= 0) height = h->height;
-        if (width <= 0 || height <= 0) return 0;
+        if (width <= 0 || height <= 0
+            || width > WM_MAX_OUTPUT_DIM || height > WM_MAX_OUTPUT_DIM) return 0;
         if (refresh_milli <= 0) refresh_milli = (int32_t)(h->output_refresh > 0 ? h->output_refresh : 60000u);
-        if (scale < 1) scale = 1;
+        if (scale < 1 || scale > WM_MAX_OUTPUT_SCALE) return 0;
         if (transform < 0 || transform > 7) transform = 0;
     }
     int changed = h->output_enabled != (enabled != 0);

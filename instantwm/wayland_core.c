@@ -239,6 +239,9 @@ static int surface_visible_at(WmwlSurface *s, int32_t x, int32_t y) {
 static int surface_hit_allowed(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y,
                                int skip_drag_target) {
     if (!surface_visible_at(s, x, y)) return 0;
+    /* An explicitly empty (or non-matching) input region makes the surface
+     * transparent to pointer/touch hit testing. */
+    if (!surface_accepts_input(s, x, y)) return 0;
     if (skip_drag_target && toplevel_drag_surface_excluded(h, s)) return 0;
     return 1;
 }
@@ -383,6 +386,20 @@ void output_send_mode(WmwlHost *h) {
     image_capture_output_changed(h);
 }
 
+void surface_preferred_update_all(WmwlHost *h) {
+    if (h == NULL) return;
+    int32_t scale = h->scale > 0 ? h->scale : 1;
+    uint32_t transform = (h->output_transform >= 0 && h->output_transform <= 7)
+        ? (uint32_t)h->output_transform : 0u;
+    WmwlSurface *s;
+    wl_list_for_each(s, &h->surfaces, link) {
+        if (s->resource == NULL) continue;
+        if (wl_resource_get_version(s->resource) < 6) continue;
+        wl_surface_send_preferred_buffer_scale(s->resource, scale);
+        wl_surface_send_preferred_buffer_transform(s->resource, transform);
+    }
+}
+
 void output_send_state(WmwlHost *h) {
     WmwlOutputRes *o;
     int32_t scale = h->scale > 0 ? h->scale : 1;
@@ -401,6 +418,8 @@ void output_send_state(WmwlHost *h) {
         }
         if (version >= 2) wl_output_send_done(o->resource);
     }
+    fractional_scale_update_all(h);
+    surface_preferred_update_all(h);
 }
 
 
@@ -506,7 +525,7 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     h->display = wl_display_create();
     if (h->display == NULL) return 0;
     h->loop = wl_display_get_event_loop(h->display);
-    h->compositor_global = wl_global_create(h->display, &wl_compositor_interface, 4, h, compositor_bind);
+    h->compositor_global = wl_global_create(h->display, &wl_compositor_interface, 6, h, compositor_bind);
     h->subcompositor_global = wl_global_create(h->display, &wl_subcompositor_interface, 1, h, subcompositor_bind);
     h->shm_global = wl_global_create(h->display, &wl_shm_interface, 1, h, shm_bind);
     h->seat_global = wl_global_create(h->display, &wl_seat_interface, 9, h, seat_bind);

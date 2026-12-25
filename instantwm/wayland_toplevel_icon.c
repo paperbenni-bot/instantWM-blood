@@ -253,6 +253,7 @@ static SurfaceIcon *icon_entry_find(uint32_t surface_id) {
 static void icon_surface_destroyed(struct wl_listener *listener, void *data) {
     (void)data;
     SurfaceIcon *e = wl_container_of(listener, e, surface_destroy);
+    e->surface_res = NULL;
     wl_list_remove(&e->link);
     snap_free(&e->pending);
     snap_free(&e->applied);
@@ -368,6 +369,10 @@ void toplevel_icon_teardown(WmwlHost *h) {
     (void)h;
     SurfaceIcon *e, *tmp;
     wl_list_for_each_safe(e, tmp, &g_icon.entries, link) {
+        if (e->surface_res != NULL) {
+            wl_list_remove(&e->surface_destroy.link);
+            e->surface_res = NULL;
+        }
         wl_list_remove(&e->link);
         snap_free(&e->pending);
         snap_free(&e->applied);

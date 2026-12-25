@@ -395,7 +395,9 @@ static void params_create(WmwlHost *h, struct wl_client *client, struct wl_resou
                                "params already used");
         return;
     }
-    if (width <= 0 || height <= 0) {
+    if (width <= 0 || height <= 0
+        || width > WM_MAX_BUFFER_DIM || height > WM_MAX_BUFFER_DIM
+        || (int64_t)width * (int64_t)height > WM_MAX_BUFFER_PIXELS) {
         wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DIMENSIONS,
                                "invalid dimensions %dx%d", width, height);
         return;
@@ -404,6 +406,13 @@ static void params_create(WmwlHost *h, struct wl_client *client, struct wl_resou
         wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE,
                                "no planes added");
         return;
+    }
+    for (int i = 0; i < p->nplanes; i++) {
+        if (p->fds[i] < 0) {
+            wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE,
+                                   "plane %d has no fd", i);
+            return;
+        }
     }
     /* The per-plane modifiers from add() are the buffer modifier: they must
      * agree (the v5 rule) and the pair must be advertised. */
@@ -544,6 +553,8 @@ void dmabuf_bind(struct wl_client *client, void *data, uint32_t version, uint32_
 GLuint dmabuf_texture(WmwlBuffer *b) {
     WmwlHost *h = &g_host;
     if (b->tex_valid) return b->tex;
+    if (b->w <= 0 || b->h <= 0 || b->w > WM_MAX_BUFFER_DIM || b->h > WM_MAX_BUFFER_DIM
+        || (int64_t)b->w * (int64_t)b->h > WM_MAX_BUFFER_PIXELS) return 0;
     if (h->egl_display == EGL_NO_DISPLAY || !h->gl_ready) return 0;
     if (p_eglCreateImage == NULL) p_eglCreateImage = (PFNEGLCREATEIMAGEKHRPROC)egl_proc("eglCreateImageKHR");
     if (p_eglDestroyImage == NULL) p_eglDestroyImage = (PFNEGLDESTROYIMAGEKHRPROC)egl_proc("eglDestroyImageKHR");
@@ -978,7 +989,9 @@ static void wl_drm_create_prime_buffer(struct wl_client *client, struct wl_resou
             if (found) modifier = chosen;
         }
     }
-    int width_ok = width > 0 && height > 0;
+    int width_ok = width > 0 && height > 0
+        && width <= WM_MAX_BUFFER_DIM && height <= WM_MAX_BUFFER_DIM
+        && (int64_t)width * (int64_t)height <= WM_MAX_BUFFER_PIXELS;
     if (!width_ok || !h->dmabuf_import_ok || !dmabuf_supported(h, format, modifier)) {
         close(fd);
         struct wl_resource *dead = wl_resource_create(client, &wl_buffer_interface, 1, id);
@@ -993,6 +1006,7 @@ static void wl_drm_create_prime_buffer(struct wl_client *client, struct wl_resou
     if (bres == NULL) { close(fd); wl_client_post_no_memory(client); return; }
     WmwlBuffer *b = calloc(1, sizeof *b);
     if (b == NULL) { wl_resource_destroy(bres); close(fd); wl_client_post_no_memory(client); return; }
+    for (int i = 0; i < 4; i++) b->plane_fd[i] = -1;
     b->resource = bres;
     b->kind = WM_BUF_DMABUF;
     b->w = width;
@@ -1005,7 +1019,7 @@ static void wl_drm_create_prime_buffer(struct wl_client *client, struct wl_resou
         int pfd = i == 0 ? fd : dup(fd);
         if (pfd < 0) {
             for (int j = 0; j < i; j++) if (b->plane_fd[j] >= 0) close(b->plane_fd[j]);
-            close(fd);
+            if (nplanes == 1 && b->plane_fd[0] < 0) close(fd);
             free(b);
             wl_resource_destroy(bres);
             wl_resource_post_error(res, 0, "wl_drm cannot duplicate prime fd");

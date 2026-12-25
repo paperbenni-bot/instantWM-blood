@@ -18,6 +18,10 @@ static void layer_surface_set_size(struct wl_client *client, struct wl_resource 
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
+    /* Store sane int32 sizes; huge uint32 values must not become negative
+     * and accidentally mean "compositor decides". */
+    if (w > 2147483647u) w = 2147483647u;
+    if (h > 2147483647u) h = 2147483647u;
     s->sw = (int32_t)w;
     s->sh = (int32_t)h;
 }
@@ -25,7 +29,13 @@ static void layer_surface_set_size(struct wl_client *client, struct wl_resource 
 static void layer_surface_set_anchor(struct wl_client *client, struct wl_resource *res, uint32_t anchor) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s != NULL) s->anchor = anchor;
+    if (s == NULL) return;
+    if ((anchor & ~15u) != 0u) {
+        wl_resource_post_error(res, ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_ANCHOR,
+                               "unknown anchor bits 0x%x", anchor);
+        return;
+    }
+    s->anchor = anchor;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -46,19 +56,21 @@ static void layer_surface_set_anchor(struct wl_client *client, struct wl_resourc
  */
 static void layer_place_update(WmwlSurface *s) {
     WmwlHost *h = s->host;
-    int32_t w = s->sw > 0 ? s->sw : h->width;
-    int32_t ht = s->sh > 0 ? s->sh : h->height;
-    int32_t x;
+    int32_t w = s->sw > 0 ? s->sw : (h->width > 0 ? h->width : 1);
+    int32_t ht = s->sh > 0 ? s->sh : (h->height > 0 ? h->height : 1);
+    int64_t x;
     /* anchor bits: top=1, bottom=2, left=4, right=8 (wlr protocol) */
     if ((s->anchor & 4u) && (s->anchor & 8u)) x = s->margin_left;
-    else if (s->anchor & 8u) x = h->width - w - s->margin_right;
+    else if (s->anchor & 8u) x = (int64_t)h->width - w - s->margin_right;
     else if (s->anchor & 4u) x = s->margin_left;
-    else x = (h->width - w) / 2;
-    int32_t y;
+    else x = ((int64_t)h->width - w) / 2;
+    int64_t y;
     if ((s->anchor & 1u) && (s->anchor & 2u)) y = s->margin_top;
-    else if (s->anchor & 2u) y = h->height - ht - s->margin_bottom;
+    else if (s->anchor & 2u) y = (int64_t)h->height - ht - s->margin_bottom;
     else if (s->anchor & 1u) y = s->margin_top;
-    else y = (h->height - ht) / 2;
+    else y = ((int64_t)h->height - ht) / 2;
+    int32_t cx = layer_clamp_coord(x);
+    int32_t cy = layer_clamp_coord(y);
     /* The compositor's bar is drawn above every layer (wayland_render.c draws
      * the bar overlay last), so a top-anchored surface placed at the top edge
      * would be hidden behind it. Until the scene order can change, keep
@@ -72,10 +84,10 @@ static void layer_place_update(WmwlSurface *s) {
             if (b->w <= 0 || b->h <= 0 || b->y > 0) continue;
             if (b->y + b->h > bar_bottom) bar_bottom = b->y + b->h;
         }
-        if (y < bar_bottom) y = bar_bottom;
+        if (cy < bar_bottom) cy = bar_bottom;
     }
-    s->sx = x;
-    s->sy = y;
+    s->sx = cx;
+    s->sy = cy;
 }
 
 /* A client may redraw into the buffer it has already attached and commit it
@@ -108,12 +120,14 @@ void layer_arrange(WmwlHost *h) {
             /* A zero dimension means "the compositor decides", resolved the
              * same way the first commit resolves it (wayland_surface.c). */
             if (s->sw <= 0) {
-                if ((s->anchor & 4u) && (s->anchor & 8u)) s->sw = h->width - s->margin_left - s->margin_right;
-                else s->sw = h->width;
+                if ((s->anchor & 4u) && (s->anchor & 8u))
+                    s->sw = layer_resolved_size(h->width, s->margin_left, s->margin_right);
+                else s->sw = h->width > 0 ? h->width : 1;
             }
             if (s->sh <= 0) {
-                if ((s->anchor & 1u) && (s->anchor & 2u)) s->sh = h->height - s->margin_top - s->margin_bottom;
-                else s->sh = h->height;
+                if ((s->anchor & 1u) && (s->anchor & 2u))
+                    s->sh = layer_resolved_size(h->height, s->margin_top, s->margin_bottom);
+                else s->sh = h->height > 0 ? h->height : 1;
             }
             if (s->sw < 1) s->sw = 1;
             if (s->sh < 1) s->sh = 1;
@@ -144,7 +158,13 @@ static void layer_surface_set_margin(struct wl_client *client, struct wl_resourc
 static void layer_surface_set_keyboard_interactivity(struct wl_client *client, struct wl_resource *res, uint32_t ki) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s != NULL) s->kb_interactivity = ki; /* TODO: give exclusive layers keyboard focus */
+    if (s == NULL) return;
+    if (ki > 2u) {
+        wl_resource_post_error(res, ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_KEYBOARD_INTERACTIVITY,
+                               "invalid keyboard interactivity %u", ki);
+        return;
+    }
+    s->kb_interactivity = ki;
 }
 
 static void layer_surface_get_popup(struct wl_client *client, struct wl_resource *res, struct wl_resource *popup) {
@@ -201,19 +221,29 @@ static void layer_shell_get_layer_surface(struct wl_client *client, struct wl_re
     (void)output_res; (void)namespace_;
     WmwlSurface *s = wl_resource_get_user_data(surface_res);
     if (s == NULL) return;
-    if (s->role != WM_ROLE_NONE) {
+    if (s->role != WM_ROLE_NONE || s->subsurface_res != NULL) {
         wl_resource_post_error(res, ZWLR_LAYER_SHELL_V1_ERROR_ROLE, "surface already has a role");
         return;
     }
-    s->role = WM_ROLE_LAYER;
-    s->id = g_host.next_win++;
-    s->layer = layer < 4u ? layer : 2u;
+    if (layer > 3u) {
+        wl_resource_post_error(res, ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER,
+                               "invalid layer %u", layer);
+        return;
+    }
+    if (s->ever_committed || s->buffer != NULL) {
+        wl_resource_post_error(res, ZWLR_LAYER_SHELL_V1_ERROR_ALREADY_CONSTRUCTED,
+                               "surface already has a buffer or was committed");
+        return;
+    }
     struct wl_resource *r = wl_resource_create(client, &zwlr_layer_surface_v1_interface,
                                               wl_resource_get_version(res), id);
     if (r == NULL) {
         wl_client_post_no_memory(client);
         return;
     }
+    s->role = WM_ROLE_LAYER;
+    s->id = g_host.next_win++;
+    s->layer = layer;
     s->layer_surface = r;
     wl_resource_set_implementation(r, &layer_surface_impl, s, layer_surface_resource_destroy);
 }

@@ -159,11 +159,14 @@ static void shm_pool_create_buffer(struct wl_client *client, struct wl_resource 
                                   int32_t stride, uint32_t format) {
     WmwlShmPool *pool = wl_resource_get_user_data(res);
     if (pool == NULL) return;
-    if (width <= 0 || height <= 0) {
+    if (width <= 0 || height <= 0
+        || width > WM_MAX_BUFFER_DIM || height > WM_MAX_BUFFER_DIM
+        || (int64_t)width * (int64_t)height > WM_MAX_BUFFER_PIXELS) {
         wl_resource_post_error(res, WL_SHM_ERROR_INVALID_STRIDE, "invalid buffer size");
         return;
     }
-    if (stride < width * 4) {
+    /* 64-bit comparison: width * 4 overflows int32 for large widths. */
+    if (stride <= 0 || (uint64_t)(uint32_t)stride < (uint64_t)(uint32_t)width * 4u) {
         wl_resource_post_error(res, WL_SHM_ERROR_INVALID_STRIDE, "stride too small");
         return;
     }
@@ -531,6 +534,8 @@ static GLuint buffer_texture(WmwlBuffer *b) {
     }
     if (b->pool == NULL || b->pool->data == NULL) return 0;
     if (b->tex_valid) return b->tex;
+    if (b->w <= 0 || b->h <= 0 || b->w > WM_MAX_BUFFER_DIM || b->h > WM_MAX_BUFFER_DIM
+        || (int64_t)b->w * (int64_t)b->h > WM_MAX_BUFFER_PIXELS) return 0;
     /* The pool can be resized (even shrunk) after the buffer was created:
      * re-check the range before reading through the offset. */
     if (!shm_buffer_fits(b->pool->size, b->offset, b->stride, b->h)) return 0;
@@ -590,6 +595,8 @@ static void draw_surface_quad_at(WmwlHost *h, WmwlSurface *s, int32_t ox, int32_
     int scale = surface_scale(s);
     int32_t w = s->bw / scale;
     int32_t ht = s->bh / scale;
+    if (w < 1) w = 1;
+    if (ht < 1) ht = 1;
     int mode = buffer_draw_mode(s->buffer);
     /* wp_viewporter: destination size overrides the buffer size, source rect
      * selects a sub-rectangle (in surface coordinates, so scaled by the
@@ -616,6 +623,8 @@ static void draw_surface_quad_at(WmwlHost *h, WmwlSurface *s, int32_t ox, int32_
 static void draw_surface_quad(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y) {
     int32_t cw = s->sw > 0 ? s->sw : s->bw / surface_scale(s);
     int32_t ch = s->sh > 0 ? s->sh : s->bh / surface_scale(s);
+    if (cw < 1) cw = 1;
+    if (ch < 1) ch = 1;
     draw_surface_quad_at(h, s, x - surface_geo_x(s), y - surface_geo_y(s),
                          x, y, cw, ch, 1);
 }

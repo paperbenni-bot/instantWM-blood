@@ -39,7 +39,8 @@ static int region_copy(WmwlRegion *r, WmwlRegionRect *out, int cap) {
 }
 
 static int point_in_rect(int32_t x, int32_t y, WmwlRegionRect r) {
-    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+    return (int64_t)x >= (int64_t)r.x && (int64_t)x < (int64_t)r.x + (int64_t)r.w
+        && (int64_t)y >= (int64_t)r.y && (int64_t)y < (int64_t)r.y + (int64_t)r.h;
 }
 
 /* Clamp a surface-local point into the union of a rectangle list. Returns 0
@@ -47,26 +48,40 @@ static int point_in_rect(int32_t x, int32_t y, WmwlRegionRect r) {
 int region_clamp(WmwlRegionRect *rects, int count, int32_t *x, int32_t *y) {
     if (rects == NULL || count <= 0) return 0;
     for (int i = 0; i < count; i++) {
-        if (point_in_rect(*x, *y, rects[i])) return 1;
+        int64_t rx = rects[i].x, ry = rects[i].y;
+        if ((int64_t)*x >= rx && (int64_t)*x < rx + rects[i].w
+            && (int64_t)*y >= ry && (int64_t)*y < ry + rects[i].h) return 1;
     }
-    /* Outside: snap to the nearest rectangle edge, keeping the other axis. */
+    /* Outside: snap to the nearest rectangle edge, keeping the other axis.
+     * Compute in int64: adversarial region rectangles can have extreme
+     * coordinates whose x+w overflows int32. */
     int best = 0;
     int64_t best_d = INT64_MAX;
     for (int i = 0; i < count; i++) {
-        int32_t cx = *x, cy = *y;
-        if (cx < rects[i].x) cx = rects[i].x;
-        if (cx > rects[i].x + rects[i].w - 1) cx = rects[i].x + rects[i].w - 1;
-        if (cy < rects[i].y) cy = rects[i].y;
-        if (cy > rects[i].y + rects[i].h - 1) cy = rects[i].y + rects[i].h - 1;
-        int64_t dx = (int64_t)cx - *x, dy = (int64_t)cy - *y;
+        int64_t r0x = rects[i].x, r0y = rects[i].y;
+        int64_t r1x = r0x + rects[i].w - 1, r1y = r0y + rects[i].h - 1;
+        int64_t cx = *x, cy = *y;
+        if (cx < r0x) cx = r0x;
+        if (cx > r1x) cx = r1x;
+        if (cy < r0y) cy = r0y;
+        if (cy > r1y) cy = r1y;
+        int64_t dx = cx - (int64_t)*x, dy = cy - (int64_t)*y;
         int64_t d = dx * dx + dy * dy;
         if (d < best_d) { best_d = d; best = i; }
     }
-    WmwlRegionRect r = rects[best];
-    if (*x < r.x) *x = r.x;
-    if (*x > r.x + r.w - 1) *x = r.x + r.w - 1;
-    if (*y < r.y) *y = r.y;
-    if (*y > r.y + r.h - 1) *y = r.y + r.h - 1;
+    int64_t r0x = rects[best].x, r0y = rects[best].y;
+    int64_t r1x = r0x + rects[best].w - 1, r1y = r0y + rects[best].h - 1;
+    int64_t nx = *x, ny = *y;
+    if (nx < r0x) nx = r0x;
+    if (nx > r1x) nx = r1x;
+    if (ny < r0y) ny = r0y;
+    if (ny > r1y) ny = r1y;
+    if (nx > INT32_MAX) nx = INT32_MAX;
+    if (nx < INT32_MIN) nx = INT32_MIN;
+    if (ny > INT32_MAX) ny = INT32_MAX;
+    if (ny < INT32_MIN) ny = INT32_MIN;
+    *x = (int32_t)nx;
+    *y = (int32_t)ny;
     return 1;
 }
 
@@ -91,9 +106,10 @@ static void constraint_resource_destroy(struct wl_resource *res) {
             s->confine_res = NULL;
             s->confine_count = 0;
         }
-        if (c->locked && s->lock_res == NULL && c->host != NULL && c->host->host_pointer != NULL) {
-            host_ensure_cursor(c->host); /* unhide */
-        }
+    }
+    if (c->locked && c->host != NULL && c->host->host_pointer != NULL) {
+        /* Unlock (or surface destruction) restores the host cursor. */
+        host_ensure_cursor(c->host);
     }
     free(c);
 }
@@ -157,7 +173,9 @@ static void constraint_common(struct wl_client *client, struct wl_resource *res,
     WmwlHost *h = wl_resource_get_user_data(res);
     WmwlSurface *s = wl_resource_get_user_data(surface_res);
     if (h == NULL || s == NULL) return;
-    if ((locked && s->lock_res != NULL) || (!locked && s->confine_res != NULL)) {
+    /* At most one pointer constraint of any kind per surface (the protocol's
+     * already_constrained error covers lock+confine as well as duplicates). */
+    if (s->lock_res != NULL || s->confine_res != NULL) {
         wl_resource_post_error(res, ZWP_POINTER_CONSTRAINTS_V1_ERROR_ALREADY_CONSTRAINED,
                                "surface already constrained");
         return;
@@ -185,6 +203,27 @@ static void constraint_common(struct wl_client *client, struct wl_resource *res,
         zwp_confined_pointer_v1_send_confined(r);
     }
     mark_dirty(h);
+}
+
+/* Surface teardown: detach constraint objects without destroying them. The
+ * client still owns the wp_locked_pointer / wp_confined_pointer resource and
+ * may legally send its destroy request later; keeping the resource alive with
+ * surface == NULL makes that request valid while every other request is
+ * ignored. */
+void pointer_constraint_surface_gone(WmwlSurface *s) {
+    if (s == NULL) return;
+    if (s->lock_res != NULL) {
+        WmwlConstraint *c = wl_resource_get_user_data(s->lock_res);
+        if (c != NULL) c->surface = NULL;
+        s->lock_res = NULL;
+        if (s->host != NULL && s->host->host_pointer != NULL) host_ensure_cursor(s->host);
+    }
+    if (s->confine_res != NULL) {
+        WmwlConstraint *c = wl_resource_get_user_data(s->confine_res);
+        if (c != NULL) c->surface = NULL;
+        s->confine_res = NULL;
+        s->confine_count = 0;
+    }
 }
 
 static void constraints_lock(struct wl_client *client, struct wl_resource *res, uint32_t id,
@@ -371,8 +410,13 @@ static void inhibit_manager_destroy_req(struct wl_client *client, struct wl_reso
 
 static void inhibit_manager_inhibit(struct wl_client *client, struct wl_resource *res,
                                     uint32_t id, struct wl_resource *surface, struct wl_resource *seat) {
-    (void)res; (void)seat;
+    (void)seat;
     WmwlSurface *s = wl_resource_get_user_data(surface);
+    if (s != NULL && s->shortcuts_inhibited > 0) {
+        wl_resource_post_error(res, ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_ERROR_ALREADY_INHIBITED,
+                               "shortcuts already inhibited for this surface");
+        return;
+    }
     struct wl_resource *r = wl_resource_create(client, &zwp_keyboard_shortcuts_inhibitor_v1_interface, 1, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
     WmwlShortcutInhibitor *i = calloc(1, sizeof *i);

@@ -299,3 +299,38 @@ Note: DRM/KMS hardware paths remain TODO(hw) until tested on a machine with a GP
   removed with their input method or surface. Native tests cover initial
   placement, rectangle update reposition, null-buffer commit hide/show and
   deactivate hide.
+
+## Adversarial protocol hardening notes (wt/wladv, base 3389444)
+
+The adversarial Wayland wave (`docs/ADVERSARIAL-WAYLAND.md`) tightened
+validation and lifetime handling without changing advertised interfaces except
+`wl_compositor` (now v6, adds `preferred_buffer_scale/transform`):
+
+- `wl_subcompositor.get_subsurface` rejects parent cycles (`bad_parent`);
+  outliving `wl_subsurface` objects become inert when their surface dies.
+  Synchronized commit semantics and `place_above/place_below` stacking remain
+  open (see report §4 item 1).
+- `xdg_popup.grab` requires a non-zero current input serial, supports nested
+  parent-popup grabs with grab restoration, and popup-tree dismissal is
+  recursive; expose/reposition (`xdg-shell` v3) still requires bumping the
+  wm_base global beyond v2.
+- `wl_surface.set_input_region` is double-buffered and honored by hit testing;
+  empty regions click through to lower surfaces; contradictory regions use
+  bounded int64 math.
+- `wl_shm` buffers reject 64-bit stride overflow and dimensions beyond
+  8192/pixel cap; `linux-dmabuf` rejects missing planes and oversized
+  dimensions before import; viewport/alpha/fifo/commit-timing objects post
+  `no_surface`/`surface_destroyed` after surface death; commit-timing validates
+  `tv_nsec`, duplicate timestamps and saturates huge deadlines; fifo/commit
+  manager duplicate errors verified.
+- `wp_pointer_constraints_v1` enforces one constraint per surface and keeps
+  defunct constraint objects client-destroyable; activation-region commit state
+  is still simplified (report §4 item 6).
+- `zwp_fractional_scale_v1` rejects duplicate objects; wheel/pointer/seat
+  untouched. `wp_viewporter` source origin/negative checks and state removal on
+  object destroy fixed; `out_of_buffer` and fractional source without
+  destination remain open.
+- `xdg_toplevel_icon_v1`, `ext_transient_seat_v1`, `xdg_activation_v1`,
+  `zwp_keyboard_shortcuts_inhibit_v1`, layer-shell validation/arithmetic and
+  `wlr-output-management-unstable-v1` config-head lifetime fixed as detailed in
+  the adversarial report.

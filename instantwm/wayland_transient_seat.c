@@ -51,7 +51,10 @@ static void transient_wl_seat_resource_destroy(struct wl_resource *res) {
 /* The protocol states that the generated wl_seat has no capabilities; asking
  * for a device on it is a missing_capability error. */
 static void transient_wl_seat_missing(struct wl_client *client, struct wl_resource *res, uint32_t id) {
-    (void)client; (void)id;
+    (void)client;
+    /* get_pointer/get_keyboard/get_touch take a new_id; the id is never
+     * consumed because we raise the protocol error immediately. */
+    (void)id;
     wl_resource_post_error(res, WL_SEAT_ERROR_MISSING_CAPABILITY,
                            "transient seat has no input capabilities");
 }
@@ -97,16 +100,23 @@ static void transient_wl_seat_bind(struct wl_client *client, void *data, uint32_
 
 static void transient_seat_destroy(TransientSeat *seat) {
     if (seat == NULL) return;
-    TransientSeatResource *sr, *tmp;
-    wl_list_for_each_safe(sr, tmp, &seat->bound, link) {
-        struct wl_resource *r = sr->resource;
-        sr->resource = NULL;
-        if (r != NULL) wl_resource_destroy(r);
-    }
+    /* Unpublish the global and make already-bound wl_seat objects inert but
+     * alive: Wayland clients may legally call wl_seat.release (or simply
+     * destroy their proxy on disconnect) after the global disappeared.
+     * Destroying the server resource here would turn that harmless request
+     * into an invalid-object protocol error. */
     if (seat->seat_global != NULL) {
         wl_global_destroy(seat->seat_global);
         seat->seat_global = NULL;
     }
+    TransientSeatResource *sr, *tmp;
+    wl_list_for_each_safe(sr, tmp, &seat->bound, link) {
+        wl_list_remove(&sr->link);
+        wl_list_init(&sr->link);
+        if (sr->resource != NULL) wl_resource_set_user_data(sr->resource, NULL);
+        free(sr);
+    }
+    wl_list_init(&seat->bound);
     wl_list_remove(&seat->link);
     free(seat);
 }

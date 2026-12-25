@@ -371,6 +371,12 @@ enum {
 
 #define WM_EVENT_CAP 1024
 #define WM_KEY_STATE_CAP 1024
+/* Bound client buffer dimensions/pixels so adversarial stride/size values
+ * cannot overflow upload math or force huge allocations. */
+#define WM_MAX_BUFFER_DIM 8192
+#define WM_MAX_BUFFER_PIXELS 33554432LL
+#define WM_MAX_OUTPUT_DIM 16384
+#define WM_MAX_OUTPUT_SCALE 1024
 #define WM_MAX_BARS 16
 /* Font fallback caches: faces resolved per codepoint, and codepoints known
  * to be covered by no installed font (both bounded, FIFO eviction). */
@@ -493,10 +499,25 @@ struct WmwlSurface {
     WmwlBuffer *buffer;       /* attached, holds the busy ref */
     int32_t bw, bh;           /* buffer size */
     int32_t buffer_scale;
+    int32_t buffer_transform; /* wl_output_transform, 0..7 (stored, rendering TODO) */
+    /* wl_surface.set_input_region: double-buffered. Unset means infinite;
+     * an explicit region with zero rectangles rejects all input events. */
+    int input_region_set;
+    int input_count;
+    WmwlRegionRect *input_rects;
+    int input_pending;
+    int input_pending_set;
+    int input_pending_count;
+    WmwlRegionRect *input_pending_rects;
 
     int32_t sx, sy, sw, sh;    /* WM geometry (logical pixels) */
     int32_t configure_w, configure_h;
     uint32_t configure_serial;
+    /* Recently sent xdg-surface configure serials (bounded ring). ack_configure
+     * must reference a serial we actually sent, and each serial may only be
+     * acked once. */
+    uint32_t configure_serials[16];
+    int configure_serial_count;
     int configured;           /* acked at least one configure */
     int ever_committed;
     int map_requested;
@@ -524,6 +545,9 @@ struct WmwlSurface {
     struct wl_resource *xdg_toplevel;
     struct wl_resource *xdg_popup;
     struct wl_resource *layer_surface;
+    /* wl_subsurface role object (may outlive an already destroyed wl_surface;
+     * its user_data is cleared on surface free so later requests are inert). */
+    struct wl_resource *subsurface_res;
 
     char *title;
     char *app_id;
@@ -550,6 +574,7 @@ struct WmwlSurface {
     /* popup */
     int32_t popup_x, popup_y, popup_w, popup_h;
     WmwlSurface *popup_parent;   /* toplevel, layer or parent popup */
+    WmwlSurface *popup_grab_parent; /* previous grabbing popup in a nested chain */
     WmwlPositioner positioner;   /* copied at get_popup / reposition */
     int popup_grabbed;
     int popup_configured;
@@ -606,6 +631,7 @@ struct WmwlSurface {
     struct wl_resource *viewport_res;
     int vp_src_set, vp_dst_set;
     int vp_pending_src, vp_pending_dst;
+    int vp_pending_reset;     /* viewport destroyed: clear state on next commit */
     int vp_psrc_valid, vp_pdst_valid;
     double vp_src_x, vp_src_y, vp_src_w, vp_src_h;
     double vp_psrc_x, vp_psrc_y, vp_psrc_w, vp_psrc_h;
@@ -1394,11 +1420,21 @@ void popup_remove(WmwlSurface *s);
 void focus_clear_if(WmwlHost *h, WmwlSurface *s);
 void surface_emit_destroy(WmwlSurface *s);
 void layer_surface_configure_send(WmwlSurface *s);
+/* Track an xdg configure serial; ack_configure consumes it once. */
+void surface_track_configure(WmwlSurface *s, uint32_t serial);
+int surface_consume_configure_serial(WmwlSurface *s, uint32_t serial);
+/* Compositor-chosen layer size when the client asked for 0 on both anchored
+ * edges; int64 arithmetic clamped to [1, INT32_MAX]. */
+int32_t layer_resolved_size(int32_t total, int32_t margin_a, int32_t margin_b);
+int32_t layer_clamp_coord(int64_t value);
 int32_t surface_scale(WmwlSurface *s);
 int32_t surface_geo_x(WmwlSurface *s);
 int32_t surface_geo_y(WmwlSurface *s);
 int32_t surface_logical_w(WmwlSurface *s);
 int32_t surface_logical_h(WmwlSurface *s);
+/* Whether (x, y) in output coordinates is inside the surface's committed
+ * input region (infinite when no region was ever set). */
+int surface_accepts_input(WmwlSurface *s, int32_t x, int32_t y);
 void compositor_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void subcompositor_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 int32_t wmwl_test_geometry_select(int32_t has_geometry, int32_t geo, int32_t buffer_len, int32_t scale, int32_t fallback);
@@ -1641,6 +1677,8 @@ int32_t wmwl_window_protocol(uint64_t handle, uint32_t win);
 
 /* --- wayland_desktop.c: layer-shell, idle inhibit/notify, session lock, screencopy --- */
 void layer_shell_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+/* Send wl_surface.preferred_buffer_scale/transform (v6+) to every surface. */
+void surface_preferred_update_all(WmwlHost *h);
 /* Re-arrange layer surfaces: a changed requested size is answered with a new
  * configure, and placement (anchors/margins/size) is re-applied. */
 void layer_arrange(WmwlHost *h);
@@ -1711,6 +1749,8 @@ void toplevel_drag_reject_selection(WmwlDataSource *src);
 int toplevel_drag_surface_excluded(WmwlHost *h, WmwlSurface *s);
 void surface_ext_init(WmwlSurface *s);
 void surface_ext_free(WmwlSurface *s);
+/* Mark extension resource contexts inert before the surface is freed. */
+void surface_ext_surface_gone(WmwlSurface *s);
 int surface_ext_commit(WmwlSurface *s);
 void surface_ext_presented(WmwlSurface *s);
 void presentation_present(WmwlHost *h);
@@ -1727,6 +1767,9 @@ void toplevel_ext_state(WmwlSurface *s);
 void input_ext_register(WmwlHost *h);
 void pointer_constraints_filter(WmwlHost *h, double *x, double *y, int *locked);
 WmwlSurface *pointer_lock_surface(WmwlHost *h);
+/* Detach constraint objects from a wl_surface being destroyed; the client
+ * objects stay alive (inert) so their later destroy requests remain valid. */
+void pointer_constraint_surface_gone(WmwlSurface *s);
 void relative_motion_send(WmwlHost *h, double dx, double dy);
 void relative_ptrs_pointer_gone(WmwlPtr *p);
 int region_clamp(WmwlRegionRect *rects, int count, int32_t *x, int32_t *y);
@@ -1786,6 +1829,23 @@ int32_t wmwl_test_csd_subsurface(uint64_t handle);
 int32_t wmwl_test_raw_keysym(uint64_t handle);
 int32_t wmwl_test_output_management(uint64_t handle);
 int32_t wmwl_test_output_power(uint64_t handle);
+/* Adversarial Wayland client protocol tests (wayland_adversarial_tests.c). */
+int32_t wmwl_test_adv_subsurface(uint64_t handle);
+int32_t wmwl_test_adv_popup(uint64_t handle);
+int32_t wmwl_test_adv_layer(uint64_t handle);
+int32_t wmwl_test_adv_scale(uint64_t handle);
+int32_t wmwl_test_adv_input_region(uint64_t handle);
+int32_t wmwl_test_adv_buffer_lifecycle(uint64_t handle);
+int32_t wmwl_test_adv_fifo_timing(uint64_t handle);
+int32_t wmwl_test_adv_dmabuf(uint64_t handle);
+int32_t wmwl_test_adv_pointer_constraints(uint64_t handle);
+int32_t wmwl_test_adv_shortcuts_inhibit(uint64_t handle);
+int32_t wmwl_test_adv_activation(uint64_t handle);
+int32_t wmwl_test_adv_configure_acks(uint64_t handle);
+int32_t wmwl_test_adv_seats_touch(uint64_t handle);
+int32_t wmwl_test_adv_toplevel_icon(uint64_t handle);
+int32_t wmwl_test_adv_disconnect(uint64_t handle);
+int32_t wmwl_test_adv_malformed(uint64_t handle);
 
 /* --- wayland_render.c: wl_shm buffers, GLES2 scene renderer (shaders, textures, capture FBO) --- */
 /* The wl_buffer implementation is shared with the dmabuf/single-pixel buffer

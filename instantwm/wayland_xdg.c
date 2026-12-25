@@ -26,6 +26,7 @@ void toplevel_configure_send(WmwlSurface *s) {
     uint32_t serial = wl_display_next_serial(h->display);
     xdg_surface_send_configure(s->xdg_surface, serial);
     s->configure_serial = serial;
+    surface_track_configure(s, serial);
     s->configure_w = w;
     s->configure_h = ht;
     popup_reactive_update(h, s);
@@ -227,6 +228,7 @@ void popup_configure_send(WmwlSurface *s) {
     uint32_t serial = wl_display_next_serial(s->host->display);
     xdg_surface_send_configure(s->xdg_surface, serial);
     s->configure_serial = serial;
+    surface_track_configure(s, serial);
     s->popup_configured = 1;
 }
 
@@ -325,7 +327,14 @@ void popup_grab_end(WmwlHost *h, int dismissed) {
     WmwlSurface *s = h->popup_grab;
     if (s == NULL) return;
     if (dismissed && s->xdg_popup != NULL) xdg_popup_send_popup_done(s->xdg_popup);
-    s->popup_grabbed = 0;
+    /* Clear grab flags on the whole nested chain so no parent is left
+     * thinking it still owns a grab after a compositor-initiated dismissal. */
+    while (s != NULL) {
+        s->popup_grabbed = 0;
+        WmwlSurface *parent = s->popup_grab_parent;
+        s->popup_grab_parent = NULL;
+        s = parent;
+    }
     h->popup_grab = NULL;
     h->popup_grab_seat = NULL;
     keyboard_focus_update(h);
@@ -335,8 +344,16 @@ void popup_grab_end(WmwlHost *h, int dismissed) {
 void popup_grab_forget(WmwlHost *h, WmwlSurface *s) {
     if (h->popup_grab != s) return;
     s->popup_grabbed = 0;
-    h->popup_grab = NULL;
-    h->popup_grab_seat = NULL;
+    WmwlSurface *parent = s->popup_grab_parent;
+    s->popup_grab_parent = NULL;
+    if (parent != NULL && parent->popup_grabbed && parent->xdg_popup != NULL) {
+        /* Explicit destroy of a nested grabbing popup returns the grab to
+         * its grabbing parent popup. */
+        h->popup_grab = parent;
+    } else {
+        h->popup_grab = NULL;
+        h->popup_grab_seat = NULL;
+    }
     keyboard_focus_update(h);
     pointer_focus_update(h, 0);
 }
@@ -348,12 +365,27 @@ static void popup_dismiss(WmwlSurface *s) {
     s->popup_parent = NULL;
 }
 
-/* Dismiss every popup in the tree rooted at `root` (parent going away). */
-void popup_dismiss_tree(WmwlHost *h, WmwlSurface *root) {
-    WmwlSurface *s, *tmp;
-    wl_list_for_each_safe(s, tmp, &h->popups, link_popup) {
-        if (popup_root(s) == root) popup_dismiss(s);
+/* Dismiss every popup in the tree rooted at `root` (parent going away).
+ * Walk down the parent links before clearing them: dismissing a parent first
+ * used to detach nested children from the tree check and leave them in
+ * h->popups pointing at the dismissed parent. */
+static void popup_dismiss_subtree(WmwlHost *h, WmwlSurface *parent) {
+    /* Restart the scan after each removal: popup_remove() self-links the
+     * removed node, so a safe iterator modelled on it would loop forever. */
+    for (;;) {
+        WmwlSurface *found = NULL;
+        WmwlSurface *s;
+        wl_list_for_each(s, &h->popups, link_popup) {
+            if (s->popup_parent == parent) { found = s; break; }
+        }
+        if (found == NULL) break;
+        popup_dismiss_subtree(h, found);
+        popup_dismiss(found);
     }
+}
+
+void popup_dismiss_tree(WmwlHost *h, WmwlSurface *root) {
+    popup_dismiss_subtree(h, root);
 }
 
 /* Re-place reactive popups after their root's geometry changed. */
@@ -371,13 +403,23 @@ static void srv_xdg_popup_grab(struct wl_client *client, struct wl_resource *res
                           struct wl_resource *seat, uint32_t serial) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
-    WmwlHost *h = &g_host;
-    if (s == NULL) return;
-    if (h->popup_grab != NULL || s->popup_parent == NULL
-        || (serial != h->last_pointer_serial && serial != h->last_key_serial)) {
+    WmwlHost *h = s != NULL ? s->host : NULL;
+    if (s == NULL || h == NULL) return;
+    /* Serial 0 is never a valid user-action serial (before any input event
+     * the last_* fields are also 0, which used to accept bogus grabs). */
+    int valid_serial = serial != 0u
+        && ((h->last_pointer_serial != 0u && serial == h->last_pointer_serial)
+            || (h->last_key_serial != 0u && serial == h->last_key_serial));
+    WmwlSurface *parent = s->popup_parent;
+    int nested_ok = h->popup_grab != NULL && parent != NULL && parent == h->popup_grab
+        && parent->popup_grabbed && parent->role == WM_ROLE_POPUP;
+    int top_ok = h->popup_grab == NULL && parent != NULL
+        && (parent->role != WM_ROLE_POPUP || parent->popup_grabbed);
+    if (!valid_serial || (!top_ok && !nested_ok)) {
         wl_resource_post_error(res, XDG_POPUP_ERROR_INVALID_GRAB, "invalid popup grab");
         return;
     }
+    if (nested_ok) s->popup_grab_parent = parent;
     h->popup_grab = s;
     h->popup_grab_seat = seat;
     s->popup_grabbed = 1;
@@ -406,6 +448,8 @@ static const struct xdg_popup_interface xdg_popup_impl = {
 static void xdg_popup_resource_destroy(struct wl_resource *res) {
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
+    /* Children of a destroyed popup must not keep pointing at it. */
+    if (s->host != NULL && s->host->display != NULL) popup_dismiss_tree(s->host, s);
     s->xdg_popup = NULL;
     popup_remove(s);
     s->popup_parent = NULL;
@@ -494,9 +538,10 @@ static void srv_xdg_surface_ack_configure(struct wl_client *client, struct wl_re
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
-    /* Accept any serial we sent (acking an older configure is legal as long
-     * as it was not consumed before); only a never-sent serial is an error. */
-    if (serial > s->configure_serial) {
+    /* Only a serial we actually sent can be acknowledged, and each configure
+     * is consumed once (pending configures may be acked out of order from
+     * the bounded ring; arbitrary/duplicate/zero serials are invalid). */
+    if (!surface_consume_configure_serial(s, serial)) {
         wl_resource_post_error(res, XDG_SURFACE_ERROR_INVALID_SERIAL, "invalid configure serial");
         return;
     }
@@ -825,10 +870,14 @@ static void srv_xdg_wm_base_get_xdg_surface(struct wl_client *client, struct wl_
         return;
     }
     s->xdg_surface = r;
-    /* Window geometry belongs to this xdg_surface: a fresh one starts clean. */
+    /* Window geometry and configure serials belong to this xdg_surface: a
+     * fresh one starts clean. */
     s->has_geometry = 0;
     s->geo_pending_valid = 0;
     s->geo_x = s->geo_y = s->geo_w = s->geo_h = 0;
+    s->configure_serial = 0;
+    s->configure_serial_count = 0;
+    s->configured = 0;
     wl_resource_set_implementation(r, &xdg_surface_impl, s, xdg_surface_resource_destroy);
 }
 

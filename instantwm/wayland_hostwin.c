@@ -1033,6 +1033,7 @@ static void host_output_scale(void *data, struct wl_output *o, int32_t factor) {
     if (h->host_surface != NULL) wl_surface_set_buffer_scale(h->host_surface, factor);
     /* fractional-scale clients see the scale in 120ths. */
     fractional_scale_update_all(h);
+    surface_preferred_update_all(h);
     WmwlOutputRes *or;
     wl_list_for_each(or, &h->output_resources, link) {
         if (wl_resource_get_version(or->resource) >= 2) {

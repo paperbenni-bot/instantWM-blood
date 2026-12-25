@@ -103,21 +103,42 @@ static void surface_detach_buffer(WmwlSurface *s) {
 
 /* Sever the back pointers of protocol objects owned by surface extension
  * modules (they are client-destroyed, so they can outlive the wl_surface).
- * Their handlers all check the user data for NULL first. */
+ * Request handlers check their context/surface pointer for NULL first.
+ * viewport/alpha/fifo/commit-timer use small context objects so requests on
+ * them after the surface died can still raise the protocol's no_surface /
+ * surface_destroyed error; content-type and tearing become inert. */
 static void surface_orphan_ext_resources(WmwlSurface *s) {
-    struct wl_resource *owned[6] = {
-        s->viewport_res, s->alpha_res, s->content_type_res,
-        s->fifo_res, s->commit_timer_res, s->tearing_res,
-    };
+    surface_ext_surface_gone(s);
+    struct wl_resource *owned[2] = { s->content_type_res, s->tearing_res };
     for (size_t i = 0; i < sizeof owned / sizeof owned[0]; i++) {
         if (owned[i] != NULL) wl_resource_set_user_data(owned[i], NULL);
     }
-    s->viewport_res = NULL;
-    s->alpha_res = NULL;
     s->content_type_res = NULL;
-    s->fifo_res = NULL;
-    s->commit_timer_res = NULL;
     s->tearing_res = NULL;
+}
+
+static void input_region_free(WmwlRegionRect **rects, int *count) {
+    free(*rects);
+    *rects = NULL;
+    *count = 0;
+}
+
+static WmwlRegionRect *input_region_copy(WmwlRegion *r, int *out_count) {
+    *out_count = 0;
+    if (r == NULL || r->count <= 0) return NULL;
+    /* Bound the copy: the protocol has no limit on region rectangles, but a
+     * surface's input region is a hit-test helper, not unbounded storage. */
+    int n = r->count > 256 ? 256 : r->count;
+    WmwlRegionRect *copy = calloc((size_t)n, sizeof *copy);
+    if (copy == NULL) return NULL;
+    int kept = 0;
+    for (int i = 0; i < n; i++) {
+        WmwlRegionRect rect = r->rects[i];
+        if (rect.w <= 0 || rect.h <= 0) continue;
+        copy[kept++] = rect;
+    }
+    *out_count = kept;
+    return copy;
 }
 
 static void surface_free(WmwlSurface *s) {
@@ -130,8 +151,19 @@ static void surface_free(WmwlSurface *s) {
     stack_remove(s);
     layer_remove(s);
     popup_remove(s);
+    /* Make an outliving wl_subsurface object inert before the surface goes. */
+    if (s->subsurface_res != NULL) {
+        wl_resource_set_user_data(s->subsurface_res, NULL);
+        s->subsurface_res = NULL;
+    }
     if (h->open && h->display != NULL) popup_dismiss_tree(h, s);
     focus_clear_if(h, s);
+    if (h->lock_focus == s) h->lock_focus = NULL;
+    if (h->drag_focus == s) h->drag_focus = NULL;
+    if (h->drag_origin == s) h->drag_origin = NULL;
+    input_region_free(&s->input_rects, &s->input_count);
+    input_region_free(&s->input_pending_rects, &s->input_pending_count);
+    s->input_pending = 0;
     if (h->hover_win == s->id) h->hover_win = 0;
     /* Drop any remaining references before the surface goes away. */
     WmwlPtr *p;
@@ -178,19 +210,9 @@ static void surface_free(WmwlSurface *s) {
         s->fractional_scale_res = NULL;
         wl_resource_destroy(r);
     }
-    /* Constraint objects reference the surface: tear them down while it is
-     * still alive (the destructors read the cleared fields). */
-    if (s->lock_res != NULL) {
-        struct wl_resource *r = s->lock_res;
-        s->lock_res = NULL;
-        wl_resource_destroy(r);
-    }
-    if (s->confine_res != NULL) {
-        struct wl_resource *r = s->confine_res;
-        s->confine_res = NULL;
-        s->confine_count = 0;
-        wl_resource_destroy(r);
-    }
+    /* Constraint objects reference the surface: make them inert but keep the
+     * client resources alive so their later destroy requests stay valid. */
+    pointer_constraint_surface_gone(s);
     /* Surface extension objects (viewport, fifo, commit timer, ...) keep the
      * surface in their user data and may legally outlive it: make them inert
      * so a later request or destroy cannot reach freed memory. A held fifo
@@ -341,18 +363,55 @@ static void surface_set_opaque_region(struct wl_client *client, struct wl_resour
 
 static void surface_set_input_region(struct wl_client *client, struct wl_resource *res,
                                      struct wl_resource *region) {
-    (void)client; (void)res; (void)region;
+    (void)client;
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s == NULL) return;
+    input_region_free(&s->input_pending_rects, &s->input_pending_count);
+    s->input_pending = 1;
+    if (region == NULL) {
+        /* NULL restores the default (infinite) input region. */
+        s->input_pending_set = 0;
+        return;
+    }
+    s->input_pending_set = 1;
+    WmwlRegion *r = region_of(region);
+    s->input_pending_rects = input_region_copy(r, &s->input_pending_count);
 }
 
 static void surface_set_buffer_transform(struct wl_client *client, struct wl_resource *res, int32_t transform) {
-    (void)client; (void)res; (void)transform; /* TODO: apply transforms */
+    (void)client;
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s == NULL) return;
+    /* Rendering does not rotate the buffer yet (documented), but keep the
+     * committed value so preferred_buffer_transform and future rotation
+     * work agree; out-of-range enum values are ignored. */
+    if (transform >= 0 && transform <= 7) s->buffer_transform = transform;
 }
 
 static void surface_set_buffer_scale(struct wl_client *client, struct wl_resource *res, int32_t scale) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
-    s->buffer_scale = scale > 0 ? scale : 1;
+    if (scale < 1) scale = 1;
+    if (scale > 65536) scale = 65536;
+    s->buffer_scale = scale;
+}
+
+/* Committed input region test in output coordinates. Surface-local origin is
+ * the buffer origin (window geometry only offsets the WM rect). */
+int surface_accepts_input(WmwlSurface *s, int32_t x, int32_t y) {
+    if (s == NULL) return 0;
+    if (!s->input_region_set) return 1;
+    if (s->input_count <= 0 || s->input_rects == NULL) return 0;
+    int64_t lx = (int64_t)x - ((int64_t)s->sx - surface_geo_x(s));
+    int64_t ly = (int64_t)y - ((int64_t)s->sy - surface_geo_y(s));
+    for (int i = 0; i < s->input_count; i++) {
+        const WmwlRegionRect *r = &s->input_rects[i];
+        if (lx >= (int64_t)r->x && lx < (int64_t)r->x + (int64_t)r->w
+            && ly >= (int64_t)r->y && ly < (int64_t)r->y + (int64_t)r->h)
+            return 1;
+    }
+    return 0;
 }
 
 static void surface_damage_buffer(struct wl_client *client, struct wl_resource *res,
@@ -379,6 +438,44 @@ void layer_surface_configure_send(WmwlSurface *s) {
     s->layer_configured = 1;
 }
 
+/* Remember the configure serials we actually sent (bounded ring). A client
+ * may acknowledge pending configures in order or out of order, but never a
+ * serial we did not send, and never the same serial twice. */
+void surface_track_configure(WmwlSurface *s, uint32_t serial) {
+    if (s == NULL || serial == 0u) return;
+    if (s->configure_serial_count >= (int)(sizeof s->configure_serials / sizeof s->configure_serials[0])) {
+        memmove(&s->configure_serials[0], &s->configure_serials[1],
+                (sizeof s->configure_serials / sizeof s->configure_serials[0] - 1) * sizeof s->configure_serials[0]);
+        s->configure_serial_count--;
+    }
+    s->configure_serials[s->configure_serial_count++] = serial;
+}
+
+int surface_consume_configure_serial(WmwlSurface *s, uint32_t serial) {
+    if (s == NULL || serial == 0u) return 0;
+    for (int i = 0; i < s->configure_serial_count; i++) {
+        if (s->configure_serials[i] != serial) continue;
+        for (int j = i + 1; j < s->configure_serial_count; j++)
+            s->configure_serials[j - 1] = s->configure_serials[j];
+        s->configure_serial_count--;
+        return 1;
+    }
+    return 0;
+}
+
+int32_t layer_clamp_coord(int64_t value) {
+    if (value > (int64_t)INT32_MAX) return INT32_MAX;
+    if (value < (int64_t)INT32_MIN) return INT32_MIN;
+    return (int32_t)value;
+}
+
+int32_t layer_resolved_size(int32_t total, int32_t margin_a, int32_t margin_b) {
+    int64_t v = (int64_t)total - (int64_t)margin_a - (int64_t)margin_b;
+    if (v > (int64_t)INT32_MAX) return INT32_MAX;
+    if (v < 1) return 1;
+    return (int32_t)v;
+}
+
 /* Buffer pixels -> logical surface coordinates (wl_surface.buffer_scale). */
 int32_t surface_scale(WmwlSurface *s) { return s->buffer_scale > 0 ? s->buffer_scale : 1; }
 /* Window geometry origin in surface coordinates: where the buffer's (0,0)
@@ -394,7 +491,12 @@ static int32_t wm_logical_size(int has_geometry, int32_t geo, int32_t buffer_len
                                int32_t scale, int32_t fallback) {
     if (has_geometry && geo > 0) return geo;
     int32_t sc = scale > 0 ? scale : 1;
-    if (buffer_len > 0) return buffer_len / sc;
+    if (buffer_len > 0) {
+        int32_t logical = buffer_len / sc;
+        /* A buffer scale larger than the buffer must not collapse the
+         * surface to zero size (the WM would track a 0x0 client). */
+        return logical > 0 ? logical : 1;
+    }
     return fallback > 0 ? fallback : 1;
 }
 int32_t surface_logical_w(WmwlSurface *s) {
@@ -407,21 +509,21 @@ int32_t surface_logical_h(WmwlSurface *s) {
 }
 
 static void layer_surface_place(WmwlSurface *s) {    WmwlHost *h = s->host;
-    int32_t w = s->sw > 0 ? s->sw : h->width;
-    int32_t ht = s->sh > 0 ? s->sh : h->height;
-    int32_t x;
+    int32_t w = s->sw > 0 ? s->sw : (h->width > 0 ? h->width : 1);
+    int32_t ht = s->sh > 0 ? s->sh : (h->height > 0 ? h->height : 1);
+    int64_t x;
     /* anchor bits: top=1, bottom=2, left=4, right=8 (wlr protocol) */
     if ((s->anchor & 4u) && (s->anchor & 8u)) x = s->margin_left;
-    else if (s->anchor & 8u) x = h->width - w - s->margin_right;
+    else if (s->anchor & 8u) x = (int64_t)h->width - w - s->margin_right;
     else if (s->anchor & 4u) x = s->margin_left;
-    else x = (h->width - w) / 2;
-    int32_t y;
+    else x = ((int64_t)h->width - w) / 2;
+    int64_t y;
     if ((s->anchor & 1u) && (s->anchor & 2u)) y = s->margin_top;
-    else if (s->anchor & 2u) y = h->height - ht - s->margin_bottom;
+    else if (s->anchor & 2u) y = (int64_t)h->height - ht - s->margin_bottom;
     else if (s->anchor & 1u) y = s->margin_top;
-    else y = (h->height - ht) / 2;
-    s->sx = x;
-    s->sy = y;
+    else y = ((int64_t)h->height - ht) / 2;
+    s->sx = layer_clamp_coord(x);
+    s->sy = layer_clamp_coord(y);
 }
 
 static void surface_commit_req(struct wl_client *client, struct wl_resource *res) {
@@ -442,20 +544,22 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
         mark_dirty(h);
     }
 
+    /* Double-buffered input region (set_input_region). */
+    if (s->input_pending) {
+        s->input_pending = 0;
+        input_region_free(&s->input_rects, &s->input_count);
+        s->input_rects = s->input_pending_rects;
+        s->input_count = s->input_pending_count;
+        s->input_region_set = s->input_pending_set;
+        s->input_pending_rects = NULL;
+        s->input_pending_count = 0;
+    }
+
     /* Desktop-extension surface state (viewporter, alpha modifier,
      * content-type, fifo, commit-timing, presentation discard). When the
      * commit is held by a fifo/commit-timing constraint the newly attached
      * buffer waits in pending_buffer and the previous content stays. */
     int ext_hold = surface_ext_commit(s);
-    if (ext_hold && s->commit_timed && s->commit_timer != NULL) {
-        /* wl_event_source timers are one-shot and surface_ext_commit only
-         * arms the source when it is first created: a second timed commit
-         * would hold its buffer forever. Re-arm for this commit's deadline
-         * (the callback in wayland_desktop_ext.c releases it). */
-        uint64_t now = now_ns();
-        uint64_t wait = s->commit_time_ns > now ? s->commit_time_ns - now : 0;
-        wl_event_source_timer_update(s->commit_timer, (int)(wait / 1000000ull) + 1);
-    }
     if (ext_hold) {
         NESTED_DEBUG("commit held surface=%u fifo=%d timed=%d\n",
                      (unsigned)s->id, s->fifo_barrier != 0, s->commit_timed);
@@ -563,16 +667,18 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
         mark_dirty(h);
     } else if (s->role == WM_ROLE_LAYER) {
         if (!s->layer_configured) {
-            /* compute the size to propose */
+            /* compute the size to propose (overflow-safe for huge margins) */
             int32_t w = s->sw;
             int32_t ht = s->sh;
             if (w <= 0) {
-                if ((s->anchor & 4u) && (s->anchor & 8u)) w = h->width - s->margin_left - s->margin_right;
-                else w = h->width;
+                if ((s->anchor & 4u) && (s->anchor & 8u))
+                    w = layer_resolved_size(h->width, s->margin_left, s->margin_right);
+                else w = h->width > 0 ? h->width : 1;
             }
             if (ht <= 0) {
-                if ((s->anchor & 1u) && (s->anchor & 2u)) ht = h->height - s->margin_top - s->margin_bottom;
-                else ht = h->height;
+                if ((s->anchor & 1u) && (s->anchor & 2u))
+                    ht = layer_resolved_size(h->height, s->margin_top, s->margin_bottom);
+                else ht = h->height > 0 ? h->height : 1;
             }
             if (w < 1) w = 1;
             if (ht < 1) ht = 1;
@@ -642,6 +748,7 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
     s->sw = 1;
     s->sh = 1;
     s->buffer_scale = 1;
+    s->buffer_transform = 0;
     s->border_argb = 0xFF89B4FAu;
     s->acquire_handle = -1;
     s->release_handle = -1;
@@ -656,6 +763,11 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
     wl_list_init(&s->link_layer);
     wl_list_insert(&h->surfaces, &s->link);
     wl_resource_set_implementation(r, &surface_impl, s, surface_resource_destroy);
+    if (wl_resource_get_version(r) >= 6) {
+        wl_surface_send_preferred_buffer_scale(r, h->scale > 0 ? h->scale : 1);
+        wl_surface_send_preferred_buffer_transform(r,
+            (h->output_transform >= 0 && h->output_transform <= 7) ? h->output_transform : 0);
+    }
 }
 
 static void region_destroy_req(struct wl_client *client, struct wl_resource *res) {
@@ -665,6 +777,17 @@ static void region_destroy_req(struct wl_client *client, struct wl_resource *res
 
 static void region_append(WmwlRegion *r, int32_t x, int32_t y, int32_t w, int32_t h) {
     if (w <= 0 || h <= 0) return;
+    /* Clamp to a bounded coordinate domain so x+w / y+h arithmetic cannot
+     * overflow anywhere (adversarial regions may pass INT32_MIN/MAX). */
+    const int64_t limit = 1073741824LL;
+    int64_t x0 = x, y0 = y;
+    int64_t x1 = x0 + (int64_t)w, y1 = y0 + (int64_t)h;
+    if (x1 <= -limit || y1 <= -limit || x0 >= limit || y0 >= limit) return;
+    if (x0 < -limit) x0 = -limit;
+    if (y0 < -limit) y0 = -limit;
+    if (x1 > limit) x1 = limit;
+    if (y1 > limit) y1 = limit;
+    if (x1 <= x0 || y1 <= y0) return;
     if (r->count == r->cap) {
         int nc = r->cap > 0 ? r->cap * 2 : 4;
         WmwlRegionRect *nr = realloc(r->rects, (size_t)nc * sizeof *nr);
@@ -672,10 +795,10 @@ static void region_append(WmwlRegion *r, int32_t x, int32_t y, int32_t w, int32_
         r->rects = nr;
         r->cap = nc;
     }
-    r->rects[r->count].x = x;
-    r->rects[r->count].y = y;
-    r->rects[r->count].w = w;
-    r->rects[r->count].h = h;
+    r->rects[r->count].x = (int32_t)x0;
+    r->rects[r->count].y = (int32_t)y0;
+    r->rects[r->count].w = (int32_t)(x1 - x0);
+    r->rects[r->count].h = (int32_t)(y1 - y0);
     r->count++;
 }
 
@@ -692,22 +815,33 @@ static void region_subtract(struct wl_client *client, struct wl_resource *res, i
     (void)client;
     WmwlRegion *r = wl_resource_get_user_data(res);
     if (r == NULL || w <= 0 || h <= 0) return;
+    /* Reject pathological subtract regions whose corners overflow int32;
+     * they cannot be represented in the stored rect list anyway. */
+    int64_t sx = x, sy = y;
+    int64_t sx1 = sx + (int64_t)w, sy1 = sy + (int64_t)h;
+    if (sx1 > 1073741824LL) sx1 = 1073741824LL;
+    if (sy1 > 1073741824LL) sy1 = 1073741824LL;
+    if (sx < -1073741824LL) sx = -1073741824LL;
+    if (sy < -1073741824LL) sy = -1073741824LL;
+    if (sx1 <= sx || sy1 <= sy) return;
     WmwlRegion out;
     memset(&out, 0, sizeof out);
     for (int i = 0; i < r->count; i++) {
         WmwlRegionRect a = r->rects[i];
-        int ix = a.x < x + w && x < a.x + a.w;
-        int iy = a.y < y + h && y < a.y + a.h;
+        int64_t ax0 = a.x, ay0 = a.y;
+        int64_t ax1 = ax0 + (int64_t)a.w, ay1 = ay0 + (int64_t)a.h;
+        int ix = ax0 < sx1 && sx < ax1;
+        int iy = ay0 < sy1 && sy < ay1;
         if (!ix || !iy) {
             region_append(&out, a.x, a.y, a.w, a.h);
             continue;
         }
-        if (y > a.y) region_append(&out, a.x, a.y, a.w, y - a.y);
-        if (y + h < a.y + a.h) region_append(&out, a.x, y + h, a.w, a.y + a.h - (y + h));
-        int32_t y0 = a.y > y ? a.y : y;
-        int32_t y1 = a.y + a.h < y + h ? a.y + a.h : y + h;
-        if (x > a.x) region_append(&out, a.x, y0, x - a.x, y1 - y0);
-        if (x + w < a.x + a.w) region_append(&out, x + w, y0, a.x + a.w - (x + w), y1 - y0);
+        if (sy > ay0) region_append(&out, a.x, a.y, a.w, (int32_t)(sy - ay0));
+        if (sy1 < ay1) region_append(&out, a.x, (int32_t)sy1, a.w, (int32_t)(ay1 - sy1));
+        int64_t y0 = ay0 > sy ? ay0 : sy;
+        int64_t y1 = ay1 < sy1 ? ay1 : sy1;
+        if (sx > ax0) region_append(&out, a.x, (int32_t)y0, (int32_t)(sx - ax0), (int32_t)(y1 - y0));
+        if (sx1 < ax1) region_append(&out, (int32_t)sx1, (int32_t)y0, (int32_t)(ax1 - sx1), (int32_t)(y1 - y0));
     }
     free(r->rects);
     *r = out;
@@ -799,10 +933,11 @@ static const struct wl_subsurface_interface subsurface_impl = {
 static void subsurface_resource_destroy(struct wl_resource *res) {
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
-    s->parent = NULL;
-    if (!wl_list_empty(&s->link_sub)) {
+    if (s->subsurface_res == res) s->subsurface_res = NULL;
+    if (s->parent != NULL) {
         wl_list_remove(&s->link_sub);
         wl_list_init(&s->link_sub);
+        s->parent = NULL;
     }
 }
 
@@ -812,23 +947,30 @@ static void subcompositor_get_subsurface(struct wl_client *client, struct wl_res
     WmwlSurface *s = wl_resource_get_user_data(surface_res);
     WmwlSurface *p = wl_resource_get_user_data(parent_res);
     if (s == NULL || p == NULL) return;
-    if (s->role != WM_ROLE_NONE) {
+    if (s->role != WM_ROLE_NONE || s->subsurface_res != NULL) {
         wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "surface already has a role");
         return;
     }
-    if (s == p) {
-        wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_PARENT, "surface cannot be its own parent");
-        return;
+    /* The parent must not be the child or one of its descendants; otherwise
+     * the subsurface parent links form a cycle and tree walks (render,
+     * destroy) recurse forever. */
+    for (WmwlSurface *cur = p; cur != NULL; cur = cur->parent) {
+        if (cur == s) {
+            wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_PARENT,
+                                   "parent is the surface or one of its descendants");
+            return;
+        }
     }
-    s->role = WM_ROLE_SUBSURFACE;
-    s->parent = p;
-    wl_list_insert(&p->subsurfaces, &s->link_sub);
     struct wl_resource *r = wl_resource_create(client, &wl_subsurface_interface,
                                               wl_resource_get_version(res), id);
     if (r == NULL) {
         wl_client_post_no_memory(client);
         return;
     }
+    s->role = WM_ROLE_SUBSURFACE;
+    s->parent = p;
+    s->subsurface_res = r;
+    wl_list_insert(&p->subsurfaces, &s->link_sub);
     wl_resource_set_implementation(r, &subsurface_impl, s, subsurface_resource_destroy);
 }
 

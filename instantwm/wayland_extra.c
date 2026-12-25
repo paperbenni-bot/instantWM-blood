@@ -119,13 +119,20 @@ static void activation_token_commit(struct wl_client *client, struct wl_resource
     WmwlActivationTokenRes *t = wl_resource_get_user_data(res);
     if (t == NULL || t->committed) return;
     WmwlHost *h = t->host;
+    uint32_t idx = h->activation_next % WM_ACTIVATION_TOKENS;
+    WmwlActivationToken *slot = &h->activation_tokens[idx];
     h->activation_counter += 1u;
-    WmwlActivationToken *slot = &h->activation_tokens[h->activation_next % WM_ACTIVATION_TOKENS];
     h->activation_next += 1u;
+    /* A client-created token may reuse a ring slot that held an externally
+     * minted launch token: clear its launch startup id / expiry first so the
+     * new token cannot inherit stale launch metadata or lifetime. */
+    memset(slot, 0, sizeof *slot);
     snprintf(slot->token, sizeof slot->token, "instantwm-%llu",
              (unsigned long long)h->activation_counter);
     slot->surface_id = t->surface_id;
     slot->valid = 1;
+    slot->expires_ms = now_ns() / 1000000ull + WM_ACTIVATION_TOKEN_TTL_MS;
+    h->activation_valid_mask |= (uint64_t)1u << (unsigned)idx;
     t->committed = 1;
     xdg_activation_token_v1_send_done(res, slot->token);
 }
@@ -169,13 +176,17 @@ static void activation_activate(struct wl_client *client, struct wl_resource *re
     WmwlHost *h = &g_host;
     WmwlActivationToken *t = activation_lookup(h, token);
     if (t == NULL) return;
-    uint32_t win = t->surface_id;
+    WmwlSurface *s = NULL;
     if (surface != NULL) {
-        WmwlSurface *s = wl_resource_get_user_data(surface);
-        if (s != NULL) win = s->id;
+        s = wl_resource_get_user_data(surface);
+    } else if (t->surface_id != 0u) {
+        /* Fall back to the requesting surface recorded on the token only
+         * while it is still alive. */
+        s = surface_by_id(h, t->surface_id);
     }
     t->valid = 0;
-    if (win == 0) return;
+    if (s == NULL) return;
+    uint32_t win = s->id;
     WmwlEvent ev = event_new(WM_EVENT_CLIENT_MESSAGE, win);
     ev.data[0] = 2; /* WM_CLIENT_MSG_NET_ACTIVE_WINDOW */
     ev.data[1] = (int64_t)win;
@@ -288,8 +299,12 @@ static void fractional_scale_manager_destroy_req(struct wl_client *client, struc
 
 static void fractional_scale_get(struct wl_client *client, struct wl_resource *res,
                                  uint32_t id, struct wl_resource *surface) {
-    (void)res;
     WmwlSurface *s = wl_resource_get_user_data(surface);
+    if (s != NULL && s->fractional_scale_res != NULL) {
+        wl_resource_post_error(res, WP_FRACTIONAL_SCALE_MANAGER_V1_ERROR_FRACTIONAL_SCALE_EXISTS,
+                               "surface already has a fractional scale object");
+        return;
+    }
     struct wl_resource *r = wl_resource_create(client, &wp_fractional_scale_v1_interface, 1, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
     if (s != NULL) {

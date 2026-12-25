@@ -423,3 +423,39 @@ interception are wired and covered by pure + native tests:
   restored): no-op `sync_portal_triggers` failed X11 native test; disabled
   reserved sync failed config reload/Config Set test; removed menu interception
   failed portal menu test.
+
+## 8. Adversarial Wayland robustness wave (branch `wt/wladv`, base `3389444`)
+
+- New harness: `instantwm/wayland_adversarial_tests.c` (16 native hooks) +
+  `instantwm/backend/adversarial_wayland_tests.blood` (1 VM + 16 native
+  tests); full case table, failing-before evidence and OPEN items in
+  [`docs/ADVERSARIAL-WAYLAND.md`](ADVERSARIAL-WAYLAND.md). The focused
+  `-k adversarial` native run passes all 28 tests (17 new Wayland + 11 X11).
+- Host/protocol fixes relevant to nested QA sessions: subsurface cycles and
+  outliving `wl_subsurface` UAF; nested popup dismissal/grab chains and
+  serial-0 grab rejection; `wl_surface.set_input_region` hit testing
+  (empty/partial/huge regions); shm stride overflow and dimension caps;
+  viewport/alpha `no_surface` and viewport state reset; fifo/commit-timing
+  error reporting, saturating huge timestamps, past timestamp consumption;
+  dmabuf dimension/missing-plane validation and fd cleanup; single
+  pointer constraint per surface and inert constraint objects; duplicate
+  shortcuts inhibitor; xdg-activation ring slot stale metadata/expiry and
+  dead-surface resolution; xdg configure serial ring (ack 0/duplicate
+  rejected, out-of-order accepted); fractional duplicate error, output-config
+  scale updates, compositor v6 `preferred_buffer_scale/transform`; saturated
+  layer reserve/work-area and validation errors; transient-seat bound
+  `wl_seat.release`; output config-head lifetime UAF and size caps; drag
+  target/session-lock/focus clearing on surface destroy; icon teardown
+  listeners; huge-scale logical size >=1.
+- Updated existing tests for stricter protocol validation:
+  `wmwl_test_popup_placement` now creates a real button serial;
+  `wmwl_test_input_protocols` no longer holds confine+lock simultaneously.
+- Residual/UX/parity: OPEN items 1-12 in
+  `docs/ADVERSARIAL-WAYLAND.md` §4 (subsurface sync/desync/stacking/input
+  routing, buffer transform rendering and viewport `out_of_buffer`, positioner
+  i32 wrap, xdg-shell v2 `reposition`/topmost-popup error, pointer-constraint
+  activation/region commit semantics, shortcuts-inhibit active/inactive and
+  menu/overview key policy, layer strict `invalid_size`/global v1,
+  session-lock raw client test, defensive `wl_drm` dup-failure fix, buffer
+  dimension cap policy). No change outside the allowed Wayland host/backend
+  and docs files.

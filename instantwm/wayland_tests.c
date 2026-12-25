@@ -814,6 +814,12 @@ int32_t wmwl_test_popup_placement(uint64_t handle, WmwlRect *out) {
     /* Far enough right/down that the popup below overflows the output. */
     if (!wmwl_configure(handle, win, 400, 300, 200, 100)) goto out;
     if (!wmwl_map(handle, win)) goto out;
+    struct wl_buffer *parent_buf = tc_shm_buffer(c, 200, 100, NULL);
+    if (parent_buf != NULL) {
+        wl_surface_attach(surf, parent_buf, 0, 0);
+        wl_surface_damage(surf, 0, 0, 200, 100);
+        wl_surface_commit(surf);
+    }
     tc_pump(c, 6);
 
     /* A popup anchored at the parent's bottom-right corner: without
@@ -843,11 +849,13 @@ int32_t wmwl_test_popup_placement(uint64_t handle, WmwlRect *out) {
     out->h = pu.ht;
 
     /* Grab: needs the serial of a real input event, then a click outside
-     * dismisses the popup. */
+     * dismisses the popup. Click over the parent toplevel so the client
+     * actually receives a wl_pointer.button serial before grabbing. */
     c->pointer = wl_seat_get_pointer(c->seat);
     wl_pointer_add_listener(c->pointer, &tc_pointer_listener, c);
-    (void)wmwl_test_inject_pointer(handle, 50, 50, 0x110u, 1);
-    (void)wmwl_test_inject_pointer(handle, 50, 50, 0x110u, 0);
+    tc_pump(c, 4);
+    (void)wmwl_test_inject_pointer(handle, 450, 320, 0x110u, 1);
+    (void)wmwl_test_inject_pointer(handle, 450, 320, 0x110u, 0);
     tc_pump(c, 8);
     xdg_popup_grab(pop, c->seat, c->last_button_serial);
     tc_pump(c, 4);
@@ -2946,6 +2954,10 @@ int32_t wmwl_test_input_protocols(uint64_t handle) {
     if (!wmwl_pointer_location(handle, &pt)) goto out;
     stage = 4;
     if (pt.x != 99 || pt.y != 99) goto out;
+    /* At most one pointer constraint of any kind may exist per surface. */
+    zwp_confined_pointer_v1_destroy(t.confine);
+    t.confine = NULL;
+    tc_pump(c, 2);
 
     /* lock: the position freezes, relative motion keeps flowing */
     t.lock = zwp_pointer_constraints_v1_lock_pointer(cons, mw.surf, c->pointer, NULL,
@@ -2963,8 +2975,6 @@ int32_t wmwl_test_input_protocols(uint64_t handle) {
     if (t.locked_ev != 1 || t.confined_ev != 1) goto out;
     zwp_locked_pointer_v1_destroy(t.lock);
     t.lock = NULL;
-    zwp_confined_pointer_v1_destroy(t.confine);
-    t.confine = NULL;
 
     /* shortcuts inhibit: the WM stops seeing keys, the client still gets them */
     inh = tc_bind(c, "zwp_keyboard_shortcuts_inhibit_manager_v1",

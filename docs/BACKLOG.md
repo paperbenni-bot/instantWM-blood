@@ -73,7 +73,7 @@ model/runtime regression test; mark UX questions for the user before encoding.
   layout-preview animations with per-effect durations, `--print-config` full
   template, logging.
 
-## Adversarial client robustness wave (X11 wave done on `wt/advx`; Wayland queued)
+## Adversarial client robustness wave (X11 done on `wt/advx`; Wayland done on `wt/wladv`)
 
 Dispatch one or more subagents to write small adversarial X11 and Wayland
 clients, run them through instantWM Blood on both backends, and harden the WM
@@ -107,15 +107,33 @@ handling that the normal happy-path apps never exercise.
   clients, multi-toplevel same WM_CLASS, ARGB/shape, pointer/keyboard/
   confined grabs, self-resize/ignore-ConfigureNotify/configure storms,
   huge/negative geometry, stale/malformed properties and bad UTF-8 titles.
-- **Wayland adversarial clients** (still queued): xdg popups with grabs,
-  repositioning and constraint violations, nested subsurfaces, layer-shell
-  surfaces with exclusive zones/margins/all four anchors/resizes,
-  fractional-scale and buffer-scale changes, client-destroyed buffers on
-  commit, fifo/commit timing misuse, dmabuf imports with odd
-  formats/modifiers, pointer constraints/locks and relative pointer,
-  keyboard-shortcuts inhibit, xdg-activation token reuse, clients that
-  commit before configure, multiple seats/touch, xdg-toplevel-icon and
-  transient seat misuse.
+- **Wayland adversarial clients** — **done on `wt/wladv` (base `3389444`)**:
+  `instantwm/wayland_adversarial_tests.c` +
+  `instantwm/backend/adversarial_wayland_tests.blood` (1 VM + 16 native
+  headless tests), findings/evidence in
+  [`docs/ADVERSARIAL-WAYLAND.md`](ADVERSARIAL-WAYLAND.md). Covered xdg popups
+  (nested grabs/dismissal, invalid positioners, unmapped parent), nested
+  subsurfaces and stale role objects, layer-shell anchors/margins/exclusive
+  zones/validation/focus handoff, fractional-scale and buffer-scale/transform/
+  preferred-scale, input regions, client-destroyed/shared/shrunk/overflowing
+  buffers, fifo/commit-timing misuse, dmabuf validation/leaks, pointer
+  constraints/locks and relative pointer, shortcuts inhibit, xdg-activation
+  reuse/replay/expiry/dead client, configure ack storms/pre-configure commits,
+  max/fullscreen races, touch limits/destroy races, transient seat and
+  toplevel-icon misuse, disconnect with grabs/selection/locks/touch/drag/tablet,
+  malformed output-management requests and fd/resource bounds. Fixed 19
+  host/protocol defect groups (subsurface cycle and outliving object UAF, nested
+  popup dismissal/grab chain, input regions, shm stride overflow, viewport/
+  alpha/fifo/commit-timing errors and timestamp overflow, dmabuf validation,
+  mixed pointer constraints, duplicate inhibitor, activation stale slot,
+  configure ack ring, fractional/preferred scale, layer overflow/validation,
+  transient seat release, output config-head UAF/caps, drag/session-lock
+  focus clearing, icon teardown). Open semantic/parity residuals (subsurface
+  sync/stacking/input routing, buffer transform rendering, viewport
+  out_of_buffer, positioner i32 overflow, xdg-shell v2 reposition, pointer
+  constraint activation state, inhibit active/events and menu/overview UX,
+  layer strict invalid_size/v1, session-lock client helper) are listed with
+  exact locations/proposed fixes in `docs/ADVERSARIAL-WAYLAND.md` §4.
 - **Hardening goal**: the WM must not crash, hang, leak, steal focus, lose
   track of a client, misplace borders or leave a client unresponsive when any
   of these misbehaves. Every fix needs a regression test; genuine UX/design
@@ -123,6 +141,13 @@ handling that the normal happy-path apps never exercise.
 
 ## Remaining parity / debt
 
+- Wayland adversarial residual semantics/open decisions from `wt/wladv`:
+  see `docs/ADVERSARIAL-WAYLAND.md` §4 (subsurface sync/stacking/input
+  routing, buffer transform rendering and viewport out_of_buffer, positioner
+  i64 clamp, xdg-shell v2 reposition/topmost-popup error, pointer-constraint
+  activation/region commit semantics, shortcuts-inhibit active/inactive and
+  menu/overview key policy, layer strict invalid_size/global v1, session-lock
+  raw client test).
 - DRM/KMS hardware verification (`TODO(hw)`: no GPU on this machine; policy
   is tested).
 - Unchecked/partial Wayland protocols in `PROTOCOLS.md` (tablet-v2 DRM

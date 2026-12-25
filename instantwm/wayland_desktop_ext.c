@@ -38,6 +38,53 @@ typedef struct WmwlPresentFeedback {
     int commit_gen;
 } WmwlPresentFeedback;
 
+/* Per-object contexts for extension objects that may outlive their surface.
+ * Their handlers check `surface == NULL` and post the protocol's
+ * surface-destroyed/no-surface error instead of touching freed memory. */
+typedef struct WmwlViewportRes {
+    struct wl_resource *resource;
+    WmwlSurface *surface;
+} WmwlViewportRes;
+
+typedef struct WmwlAlphaSurfaceRes {
+    struct wl_resource *resource;
+    WmwlSurface *surface;
+} WmwlAlphaSurfaceRes;
+
+typedef struct WmwlFifoRes {
+    struct wl_resource *resource;
+    WmwlSurface *surface;
+} WmwlFifoRes;
+
+typedef struct WmwlCommitTimerRes {
+    struct wl_resource *resource;
+    WmwlSurface *surface;
+} WmwlCommitTimerRes;
+
+void surface_ext_surface_gone(WmwlSurface *s) {
+    if (s == NULL) return;
+    if (s->viewport_res != NULL) {
+        WmwlViewportRes *v = wl_resource_get_user_data(s->viewport_res);
+        if (v != NULL) v->surface = NULL;
+        s->viewport_res = NULL;
+    }
+    if (s->alpha_res != NULL) {
+        WmwlAlphaSurfaceRes *a = wl_resource_get_user_data(s->alpha_res);
+        if (a != NULL) a->surface = NULL;
+        s->alpha_res = NULL;
+    }
+    if (s->fifo_res != NULL) {
+        WmwlFifoRes *f = wl_resource_get_user_data(s->fifo_res);
+        if (f != NULL) f->surface = NULL;
+        s->fifo_res = NULL;
+    }
+    if (s->commit_timer_res != NULL) {
+        WmwlCommitTimerRes *t = wl_resource_get_user_data(s->commit_timer_res);
+        if (t != NULL) t->surface = NULL;
+        s->commit_timer_res = NULL;
+    }
+}
+
 void surface_ext_init(WmwlSurface *s) {
     wl_list_init(&s->present_feedbacks);
     s->alpha_modifier = 0x10000u;
@@ -108,6 +155,23 @@ static int pending_timed(WmwlSurface *s) {
 
 static int commit_timer_cb(void *data);
 
+/* Arm the one-shot commit-timing timer for the surface's deadline. The wait
+ * is clamped to INT_MAX milliseconds so a huge timestamp (or an overflowing
+ * multiplication) can never turn into a negative/immediate timer reload. */
+static void commit_timer_arm(WmwlSurface *s) {
+    WmwlHost *h = s->host;
+    if (h == NULL || h->loop == NULL) return;
+    if (s->commit_timer == NULL) {
+        s->commit_timer = wl_event_loop_add_timer(h->loop, commit_timer_cb, s);
+    }
+    if (s->commit_timer == NULL) return;
+    uint64_t now = now_ns();
+    uint64_t wait = s->commit_time_ns > now ? s->commit_time_ns - now : 0;
+    uint64_t wait_ms = wait / 1000000ull + 1ull;
+    if (wait_ms > 2147483647ull) wait_ms = 2147483647ull;
+    wl_event_source_timer_update(s->commit_timer, (int)wait_ms);
+}
+
 /* Called at the top of wl_surface.commit (before the buffer switch is
  * decided): latches viewport/alpha/content-type and decides whether this
  * commit's buffer must be held. Returns 1 when held. */
@@ -124,6 +188,14 @@ int surface_ext_commit(WmwlSurface *s) {
         wl_resource_destroy(fb->resource);
     }
 
+    if (s->vp_pending_reset) {
+        s->vp_pending_reset = 0;
+        s->vp_src_set = 0;
+        s->vp_dst_set = 0;
+        s->vp_pending_src = 0;
+        s->vp_pending_dst = 0;
+        mark_dirty(h);
+    }
     if (s->vp_pending_src) {
         s->vp_src_set = s->vp_psrc_valid;
         s->vp_src_x = s->vp_psrc_x;
@@ -163,20 +235,15 @@ int surface_ext_commit(WmwlSurface *s) {
     int hold = 0;
     if (s->fifo_wait_pending && s->fifo_barrier) hold = 1;
     s->fifo_wait_pending = 0;
-    if (pending_timed(s)) {
+    int timed = pending_timed(s);
+    if (timed) {
         hold = 1;
-        /* The timer source is one-shot: (re-)arm it for this commit's
-         * deadline on every held commit, not only when it is created. */
-        if (h->loop != NULL) {
-            if (s->commit_timer == NULL) {
-                s->commit_timer = wl_event_loop_add_timer(h->loop, commit_timer_cb, s);
-            }
-            if (s->commit_timer != NULL) {
-                uint64_t now = now_ns();
-                uint64_t wait = s->commit_time_ns > now ? s->commit_time_ns - now : 0;
-                wl_event_source_timer_update(s->commit_timer, (int)(wait / 1000000ull) + 1);
-            }
-        }
+        commit_timer_arm(s);
+    } else if (s->commit_timed) {
+        /* Timestamp in the past (or now): the constraint is satisfied by
+         * this commit, so a later set_timestamp is allowed again. */
+        s->commit_timed = 0;
+        s->commit_time_ns = 0;
     }
     if (hold && s->attach_same) {
         /* Keep the current buffer across the held commit: the buffer switch
@@ -273,29 +340,45 @@ static void viewport_destroy_req(struct wl_client *client, struct wl_resource *r
 static void viewport_set_source(struct wl_client *client, struct wl_resource *res,
                                 wl_fixed_t x, wl_fixed_t y, wl_fixed_t w, wl_fixed_t h) {
     (void)client;
-    WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s == NULL) return;
-    s->vp_pending_src = 1;
+    WmwlViewportRes *v = wl_resource_get_user_data(res);
+    if (v == NULL) return;
+    if (v->surface == NULL) {
+        wl_resource_post_error(res, WP_VIEWPORT_ERROR_NO_SURFACE, "surface was destroyed");
+        return;
+    }
+    WmwlSurface *s = v->surface;
     if (x == wl_fixed_from_int(-1) && y == wl_fixed_from_int(-1)
         && w == wl_fixed_from_int(-1) && h == wl_fixed_from_int(-1)) {
+        s->vp_pending_src = 1;
         s->vp_psrc_valid = 0;
         return;
     }
+    if (x < 0 || y < 0) {
+        wl_resource_post_error(res, WP_VIEWPORT_ERROR_BAD_VALUE, "negative source origin");
+        return;
+    }
+    if (w <= 0 || h <= 0) {
+        wl_resource_post_error(res, WP_VIEWPORT_ERROR_BAD_SIZE, "negative source size");
+        return;
+    }
+    s->vp_pending_src = 1;
     s->vp_psrc_valid = 1;
     s->vp_psrc_x = wl_fixed_to_double(x);
     s->vp_psrc_y = wl_fixed_to_double(y);
     s->vp_psrc_w = wl_fixed_to_double(w);
     s->vp_psrc_h = wl_fixed_to_double(h);
-    if (s->vp_psrc_w <= 0 || s->vp_psrc_h <= 0) {
-        wl_resource_post_error(res, WP_VIEWPORT_ERROR_BAD_SIZE, "negative source size");
-    }
 }
 
 static void viewport_set_destination(struct wl_client *client, struct wl_resource *res,
                                      int32_t width, int32_t height) {
     (void)client;
-    WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s == NULL) return;
+    WmwlViewportRes *v = wl_resource_get_user_data(res);
+    if (v == NULL) return;
+    if (v->surface == NULL) {
+        wl_resource_post_error(res, WP_VIEWPORT_ERROR_NO_SURFACE, "surface was destroyed");
+        return;
+    }
+    WmwlSurface *s = v->surface;
     s->vp_pending_dst = 1;
     if (width == -1 && height == -1) {
         s->vp_pdst_valid = 0;
@@ -317,8 +400,15 @@ static const struct wp_viewport_interface viewport_impl = {
 };
 
 static void viewport_resource_destroy(struct wl_resource *res) {
-    WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s != NULL && s->viewport_res == res) s->viewport_res = NULL;
+    WmwlViewportRes *v = wl_resource_get_user_data(res);
+    if (v == NULL) return;
+    if (v->surface != NULL && v->surface->viewport_res == res) {
+        v->surface->viewport_res = NULL;
+        /* Crop/scale state is removed from the surface on the next commit. */
+        v->surface->vp_pending_reset = 1;
+        mark_dirty(v->surface->host);
+    }
+    free(v);
 }
 
 static void viewporter_destroy_req(struct wl_client *client, struct wl_resource *res) {
@@ -336,8 +426,12 @@ static void viewporter_get_viewport(struct wl_client *client, struct wl_resource
     }
     struct wl_resource *r = wl_resource_create(client, &wp_viewport_interface, 1, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlViewportRes *v = calloc(1, sizeof *v);
+    if (v == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    v->resource = r;
+    v->surface = s;
     if (s != NULL) s->viewport_res = r;
-    wl_resource_set_implementation(r, &viewport_impl, s, viewport_resource_destroy);
+    wl_resource_set_implementation(r, &viewport_impl, v, viewport_resource_destroy);
 }
 
 static const struct wp_viewporter_interface viewporter_impl = {
@@ -401,11 +495,16 @@ static void alpha_surface_destroy_req(struct wl_client *client, struct wl_resour
 static void alpha_surface_set_multiplier(struct wl_client *client, struct wl_resource *res,
                                          uint32_t factor) {
     (void)client;
-    WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s == NULL) return;
+    WmwlAlphaSurfaceRes *a = wl_resource_get_user_data(res);
+    if (a == NULL) return;
+    if (a->surface == NULL) {
+        wl_resource_post_error(res, WP_ALPHA_MODIFIER_SURFACE_V1_ERROR_NO_SURFACE,
+                               "surface was destroyed");
+        return;
+    }
     if (factor > 0x10000u) factor = 0x10000u;
-    s->alpha_pending = 1;
-    s->alpha_pending_value = factor;
+    a->surface->alpha_pending = 1;
+    a->surface->alpha_pending_value = factor;
 }
 
 static const struct wp_alpha_modifier_surface_v1_interface alpha_surface_impl = {
@@ -414,8 +513,10 @@ static const struct wp_alpha_modifier_surface_v1_interface alpha_surface_impl = 
 };
 
 static void alpha_resource_destroy(struct wl_resource *res) {
-    WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s != NULL && s->alpha_res == res) s->alpha_res = NULL;
+    WmwlAlphaSurfaceRes *a = wl_resource_get_user_data(res);
+    if (a == NULL) return;
+    if (a->surface != NULL && a->surface->alpha_res == res) a->surface->alpha_res = NULL;
+    free(a);
 }
 
 static void alpha_destroy_req(struct wl_client *client, struct wl_resource *res) {
@@ -433,8 +534,12 @@ static void alpha_get_surface(struct wl_client *client, struct wl_resource *res,
     }
     struct wl_resource *r = wl_resource_create(client, &wp_alpha_modifier_surface_v1_interface, 1, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlAlphaSurfaceRes *a = calloc(1, sizeof *a);
+    if (a == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    a->resource = r;
+    a->surface = s;
     if (s != NULL) s->alpha_res = r;
-    wl_resource_set_implementation(r, &alpha_surface_impl, s, alpha_resource_destroy);
+    wl_resource_set_implementation(r, &alpha_surface_impl, a, alpha_resource_destroy);
 }
 
 static const struct wp_alpha_modifier_v1_interface alpha_impl = {
@@ -514,16 +619,26 @@ static void fifo_destroy_req(struct wl_client *client, struct wl_resource *res) 
 
 static void fifo_set_barrier(struct wl_client *client, struct wl_resource *res) {
     (void)client;
-    WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s == NULL) return;
-    s->fifo_set_pending = 1;
+    WmwlFifoRes *f = wl_resource_get_user_data(res);
+    if (f == NULL) return;
+    if (f->surface == NULL) {
+        wl_resource_post_error(res, WP_FIFO_V1_ERROR_SURFACE_DESTROYED,
+                               "surface was destroyed");
+        return;
+    }
+    f->surface->fifo_set_pending = 1;
 }
 
 static void fifo_wait_barrier(struct wl_client *client, struct wl_resource *res) {
     (void)client;
-    WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s == NULL) return;
-    s->fifo_wait_pending = 1;
+    WmwlFifoRes *f = wl_resource_get_user_data(res);
+    if (f == NULL) return;
+    if (f->surface == NULL) {
+        wl_resource_post_error(res, WP_FIFO_V1_ERROR_SURFACE_DESTROYED,
+                               "surface was destroyed");
+        return;
+    }
+    f->surface->fifo_wait_pending = 1;
 }
 
 static const struct wp_fifo_v1_interface fifo_impl = {
@@ -533,8 +648,10 @@ static const struct wp_fifo_v1_interface fifo_impl = {
 };
 
 static void fifo_resource_destroy(struct wl_resource *res) {
-    WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s != NULL && s->fifo_res == res) s->fifo_res = NULL;
+    WmwlFifoRes *f = wl_resource_get_user_data(res);
+    if (f == NULL) return;
+    if (f->surface != NULL && f->surface->fifo_res == res) f->surface->fifo_res = NULL;
+    free(f);
 }
 
 static void fifo_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
@@ -552,8 +669,12 @@ static void fifo_manager_get(struct wl_client *client, struct wl_resource *res,
     }
     struct wl_resource *r = wl_resource_create(client, &wp_fifo_v1_interface, 1, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlFifoRes *f = calloc(1, sizeof *f);
+    if (f == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    f->resource = r;
+    f->surface = s;
     if (s != NULL) s->fifo_res = r;
-    wl_resource_set_implementation(r, &fifo_impl, s, fifo_resource_destroy);
+    wl_resource_set_implementation(r, &fifo_impl, f, fifo_resource_destroy);
 }
 
 static const struct wp_fifo_manager_v1_interface fifo_manager_impl = {
@@ -574,6 +695,13 @@ static void fifo_bind(struct wl_client *client, void *data, uint32_t version, ui
 
 static int commit_timer_cb(void *data) {
     WmwlSurface *s = data;
+    if (s == NULL || s->host == NULL) return 0;
+    uint64_t now = now_ns();
+    if (s->commit_timed && s->commit_time_ns > now) {
+        /* Clamped long timer: re-arm for the remaining wait. */
+        commit_timer_arm(s);
+        return 0;
+    }
     s->commit_timed = 0;
     s->commit_time_ns = 0;
     /* The timer only clears the commit-timing constraint. A fifo barrier can
@@ -592,10 +720,32 @@ static void commit_timer_destroy_req(struct wl_client *client, struct wl_resourc
 static void commit_timer_set_timestamp(struct wl_client *client, struct wl_resource *res,
                                        uint32_t tv_sec_hi, uint32_t tv_sec_lo, uint32_t tv_nsec) {
     (void)client;
-    WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s == NULL) return;
-    uint64_t sec = ((uint64_t)tv_sec_hi << 32) | tv_sec_lo;
-    s->commit_time_ns = sec * 1000000000ull + tv_nsec;
+    WmwlCommitTimerRes *t = wl_resource_get_user_data(res);
+    if (t == NULL) return;
+    if (t->surface == NULL) {
+        wl_resource_post_error(res, WP_COMMIT_TIMER_V1_ERROR_SURFACE_DESTROYED,
+                               "surface was destroyed");
+        return;
+    }
+    WmwlSurface *s = t->surface;
+    if (tv_nsec > 999999999u) {
+        wl_resource_post_error(res, WP_COMMIT_TIMER_V1_ERROR_INVALID_TIMESTAMP,
+                               "tv_nsec out of range");
+        return;
+    }
+    if (s->commit_timed) {
+        wl_resource_post_error(res, WP_COMMIT_TIMER_V1_ERROR_TIMESTAMP_EXISTS,
+                               "timestamp already exists on the surface");
+        return;
+    }
+    uint64_t sec = ((uint64_t)tv_sec_hi << 32) | (uint64_t)tv_sec_lo;
+    uint64_t ns;
+    if (sec > (UINT64_MAX - (uint64_t)tv_nsec) / 1000000000ull) {
+        ns = UINT64_MAX;
+    } else {
+        ns = sec * 1000000000ull + (uint64_t)tv_nsec;
+    }
+    s->commit_time_ns = ns;
     s->commit_timed = 1;
 }
 
@@ -605,8 +755,11 @@ static const struct wp_commit_timer_v1_interface commit_timer_impl = {
 };
 
 static void commit_timer_resource_destroy(struct wl_resource *res) {
-    WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s != NULL && s->commit_timer_res == res) s->commit_timer_res = NULL;
+    WmwlCommitTimerRes *t = wl_resource_get_user_data(res);
+    if (t == NULL) return;
+    if (t->surface != NULL && t->surface->commit_timer_res == res)
+        t->surface->commit_timer_res = NULL;
+    free(t);
 }
 
 static void commit_timing_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
@@ -618,10 +771,19 @@ static void commit_timing_manager_get(struct wl_client *client, struct wl_resour
                                       uint32_t id, struct wl_resource *surface) {
     (void)res;
     WmwlSurface *s = wl_resource_get_user_data(surface);
+    if (s != NULL && s->commit_timer_res != NULL) {
+        wl_resource_post_error(res, WP_COMMIT_TIMING_MANAGER_V1_ERROR_COMMIT_TIMER_EXISTS,
+                               "surface already has a commit timer");
+        return;
+    }
     struct wl_resource *r = wl_resource_create(client, &wp_commit_timer_v1_interface, 1, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
+    WmwlCommitTimerRes *t = calloc(1, sizeof *t);
+    if (t == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    t->resource = r;
+    t->surface = s;
     if (s != NULL) s->commit_timer_res = r;
-    wl_resource_set_implementation(r, &commit_timer_impl, s, commit_timer_resource_destroy);
+    wl_resource_set_implementation(r, &commit_timer_impl, t, commit_timer_resource_destroy);
 }
 
 static const struct wp_commit_timing_manager_v1_interface commit_timing_manager_impl = {
