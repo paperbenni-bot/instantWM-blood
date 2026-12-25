@@ -7,6 +7,7 @@
 
 #define _GNU_SOURCE
 #include "wayland_host.h"
+#include <drm_fourcc.h>
 #include <math.h>
 
 /* Render geometry helpers (wayland_core.c). */
@@ -884,7 +885,11 @@ int buffer_draw_mode(WmwlBuffer *b) {
     /* Not installed yet (a host opened outside the backend): mirror the Blood
      * table for the common shm/solid/dmabuf formats, including the opaque
      * XRGB alpha override. */
-    if (b->kind == WM_BUF_DMABUF) return WM_DRAW_RGBA;
+    if (b->kind == WM_BUF_DMABUF) {
+        int opaque = b->format == DRM_FORMAT_XRGB8888 || b->format == DRM_FORMAT_XBGR8888
+            || b->format == DRM_FORMAT_RGBX8888 || b->format == DRM_FORMAT_BGRX8888;
+        return opaque ? WM_DRAW_RGBA_OPAQUE : WM_DRAW_RGBA;
+    }
     int opaque = b->kind == WM_BUF_SOLID ? ((b->solid_argb >> 24) == 0xFFu)
                                          : (b->format == WL_SHM_FORMAT_XRGB8888);
     return opaque ? WM_DRAW_SWAP_OPAQUE : WM_DRAW_SWAP;
@@ -1648,5 +1653,109 @@ int capture_rgba_to_dmabuf(WmwlHost *h, WmwlBuffer *b, int32_t w, int32_t ht,
     glDeleteFramebuffers(1, &fbo);
     glDeleteTextures(1, &tex);
     return 1;
+}
+
+/* Every visible node of a cursor surface tree must have a usable texture
+ * before export. Unsupported dmabuf formats/modifiers fail here instead of
+ * silently leaving holes that would differ from the on-scene cursor. */
+static int cursor_tree_textures_ready(WmwlSurface *s) {
+    if (s == NULL) return 1;
+    WmwlBuffer *b = cursor_surface_committed_buffer(s);
+    if (b == NULL) return 1; /* hidden subtree: draw_cursor_surface_tree skips it */
+    if (b->kind == WM_BUF_DMABUF) {
+        if (dmabuf_texture(b) == 0) return 0;
+    } else if (buffer_texture(b) == 0) {
+        return 0;
+    }
+    WmwlSurface *child;
+    wl_list_for_each(child, &s->subsurfaces, link_sub) {
+        if (!cursor_tree_textures_ready(child)) return 0;
+    }
+    return 1;
+}
+
+/* Render a committed cursor surface tree into an offscreen RGBA framebuffer
+ * using the same cursor overlay draw path as render_scene (premultiplied
+ * ONE/ONE_MINUS_SRC_ALPHA blending, buffer transform/scale/viewporter source,
+ * alpha modifier, child stacking). Used by host_cursor_rgba when any node is
+ * dmabuf-backed; shm/solid-only trees keep the direct software export. */
+int capture_cursor_tree_rgba(WmwlHost *h, WmwlSurface *root,
+                             int32_t box_x, int32_t box_y,
+                             int32_t cw, int32_t ch, uint8_t *out) {
+    if (h == NULL || root == NULL || out == NULL || cw <= 0 || ch <= 0) return 0;
+    if (cw > WM_MAX_BUFFER_DIM || ch > WM_MAX_BUFFER_DIM
+        || (int64_t)cw * (int64_t)ch > WM_MAX_BUFFER_PIXELS) return 0;
+    if (!h->gl_ready && !gl_ensure(h)) return 0;
+    if (!cursor_tree_textures_ready(root)) return 0;
+
+    GLint save_fbo = 0, save_vp[4] = { 0, 0, 0, 0 }, save_scissor[4] = { 0, 0, 0, 0 };
+    GLint save_src_rgb = 0, save_dst_rgb = 0, save_src_a = 0, save_dst_a = 0;
+    GLint save_active_tex = 0, save_pack = 4;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &save_fbo);
+    glGetIntegerv(GL_VIEWPORT, save_vp);
+    glGetIntegerv(GL_SCISSOR_BOX, save_scissor);
+    glGetIntegerv(GL_BLEND_SRC_RGB, &save_src_rgb);
+    glGetIntegerv(GL_BLEND_DST_RGB, &save_dst_rgb);
+    glGetIntegerv(GL_BLEND_SRC_ALPHA, &save_src_a);
+    glGetIntegerv(GL_BLEND_DST_ALPHA, &save_dst_a);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &save_active_tex);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &save_pack);
+    int scissor_was = glIsEnabled(GL_SCISSOR_TEST);
+    int blend_was = glIsEnabled(GL_BLEND);
+
+    GLuint tex = 0, fbo = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, cw, ch, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    int ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    uint8_t *tmp = ok ? malloc((size_t)cw * (size_t)ch * 4u) : NULL;
+    if (tmp == NULL) ok = 0;
+    if (ok) {
+        RenderProjection save_proj = g_proj;
+        memset(&g_proj, 0, sizeof g_proj);
+        int32_t save_w = h->width, save_h = h->height;
+        int save_gamma = h->gamma_draw_enabled;
+        h->width = cw;
+        h->height = ch;
+        h->gamma_draw_enabled = 0;
+        glViewport(0, 0, cw, ch);
+        glDisable(GL_SCISSOR_TEST);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        draw_cursor_surface_tree(h, root, -(double)box_x, -(double)box_y);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, cw, ch, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+        for (int32_t row = 0; row < ch; row++) {
+            int32_t src = ch - 1 - row;
+            memcpy(out + (size_t)row * (size_t)cw * 4u,
+                   tmp + (size_t)src * (size_t)cw * 4u, (size_t)cw * 4u);
+        }
+        h->gamma_draw_enabled = save_gamma;
+        h->width = save_w;
+        h->height = save_h;
+        g_proj = save_proj;
+    }
+    free(tmp);
+    glBindFramebuffer(GL_FRAMEBUFFER, save_fbo);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+    glViewport(save_vp[0], save_vp[1], save_vp[2], save_vp[3]);
+    glScissor(save_scissor[0], save_scissor[1], save_scissor[2], save_scissor[3]);
+    if (scissor_was) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+    glBlendFuncSeparate((GLenum)save_src_rgb, (GLenum)save_dst_rgb,
+                        (GLenum)save_src_a, (GLenum)save_dst_a);
+    if (blend_was) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    glActiveTexture((GLenum)save_active_tex);
+    glPixelStorei(GL_PACK_ALIGNMENT, save_pack);
+    return ok ? 1 : 0;
 }
 

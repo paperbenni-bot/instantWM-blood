@@ -585,9 +585,10 @@ new `backend/wayland_cursor_tests.blood`; docs only otherwise. The main
   0 for hidden/bufferless; `image_capture_cursor_changed` follows set_cursor,
   commit sync, destroy and disconnect. Output `paint_cursors` skips the manual
   pass while the scene readback already contains the client cursor overlay;
-  toplevel frames still paint the exported snapshot. dmabuf cursor export and
-  physical scaling of cursor-session snapshots on scale>1/rotated outputs remain
-  residual (logical snapshot + raw-oriented capture, same as wlrender).
+  toplevel frames still paint the exported snapshot. dmabuf cursor export was
+  closed on `wt/capcursor` (see below); physical scaling of cursor-session
+  snapshots on scale>1/rotated outputs remains residual (logical snapshot +
+  raw-oriented capture, same as wlrender).
 - **Tests:** `wayland_cursor_tests.c` + 5 native headless tests cover base
   quadrants/hotspot/negative+large clamp/premultiplied alpha/XRGB, stale
   serial, null hide, WM shape coexistence, replace, commit timing (uncommitted
@@ -833,8 +834,8 @@ Temporary behavior-disable probes (sources restored; log
 
 ### Remaining residuals / UX questions
 
-- dmabuf cursor capture export unsupported (dmabuf cursor buffers render in
-  scene but `host_cursor_rgba`/cursor sessions still require shm/solid);
+- dmabuf cursor capture export was closed on `wt/capcursor` (see the
+  `wt/capcursor` wave section below);
 - cursor capture snapshots/hotspots/positions remain logical and raw-oriented
   on scale>1/rotated outputs (same wlrender capture residual);
 - same-buffer cursor re-attach before commit hides that frame;
@@ -850,3 +851,99 @@ Temporary behavior-disable probes (sources restored; log
   accumulated per commit rather than queued per commit; invalid place
   references are ignored (existing adversarial compatibility) instead of
   `BAD_SURFACE`.
+
+## dmabuf client-cursor capture/export wave (branch `wt/capcursor`, base `b2b003f`, Blood 0.0.22)
+
+Worktree `/home/benjamin/stuff/.worktrees/capcursor`; all Blood commands used
+`--db /home/benjamin/stuff/instantWM-blood/.blood` and
+`TMPDIR=/home/benjamin/stuff/.tmp`. Edited owned files only:
+`wayland_render.c`, `wayland_hostwin.c`, `wayland_host.h`,
+`wayland_cursor_tests.c`, `backend/wayland_cursor_tests.blood`, docs.
+`wayland_image_capture.c` needed no production change: pointer-cursor session
+frames already call `host_cursor_rgba`, and dmabuf frame targets already write
+through their EGLImage/FBO.
+
+### Fixed
+
+- **dmabuf cursor export/readback:** `host_cursor_rgba` now accepts importable
+  dmabuf cursor buffers (`dmabuf_supported` format/modifier check) and cursor
+  surface trees containing dmabuf nodes. Query calls (`out == NULL`) return
+  logical tree bounds/hotspot without rendering. Trees with any visible dmabuf
+  node are rendered by `capture_cursor_tree_rgba` (`wayland_render.c`) into an
+  offscreen RGBA FBO using the same `draw_cursor_surface_tree` path as the
+  scene (premultiplied `GL_ONE/GL_ONE_MINUS_SRC_ALPHA`, buffer_scale/
+  buffer_transform/viewporter source+destination, alpha modifier, child
+  offsets/stacking, opaque XRGB draw modes), read back with `glReadPixels` and
+  flipped to top-down RGBA. Preflight verifies every visible node's
+  texture/EGLImage is usable; GL state (FBO/viewport/scissor/blend/active
+  texture/pack alignment/projection/host dimensions/gamma) is saved/restored.
+  Shm/solid-only trees keep the existing direct software export. Mixed trees
+  (dmabuf root with shm, solid and dmabuf children) composite identically to
+  the scene.
+- **Capture sessions/live updates:** ext-image-copy-capture pointer-cursor
+  sessions inherit dmabuf export through `host_cursor_rgba`; live
+  enter/leave/position/hotspot events, constraint size updates, shm frame
+  targets and dmabuf frame targets (written via EGLImage FBO) are covered by
+  the new tests. `buffer_draw_mode` fallback now mirrors the Blood dmabuf XRGB
+  opaque table for hosts opened without backend hooks.
+- **Unsupported formats/modifiers/cleanup:** unsupported dmabuf modifier/format
+  creation fails with `failed`; attaching the dead buffer is inert (no crash,
+  no pixels, export returns 0), and destroying the cursor surface restores the
+  shape cursor fallback. Surface/buffer destroy in both orders frees dmabuf
+  `WmwlBuffer`s/EGLImages/textures with no leak (verified by counting
+  `WM_BUF_DMABUF` entries in `h->buffers`).
+- **Tests:** `wayland_cursor_tests.c` / `backend/wayland_cursor_tests.blood`
+  add two native headless tests:
+  `wayland dmabuf client cursor exports pixels and capture frames` (dmabuf
+  export RGBA, scene pixels, cursor-session enter/position/hotspot, shm and
+  dmabuf frame pixels, live buffer update, motion/hotspot/hide/enter, alpha
+  export+scene blend, buffer_scale 2, buffer_transform 90, viewporter source
+  crop + destination, unsupported modifier/format, cleanup/leak check) and
+  `wayland dmabuf client cursor composites mixed subsurface tree` (dmabuf root
+  + shm/solid/dmabuf children, overlap stacking, export bounds, cursor-session
+  frame, synchronized dmabuf child commit timing, cleanup). Existing 7 cursor
+  tests still pass; targeted cursor suite 39/39 passed.
+
+### Failing-before evidence
+
+Temporary disable of `capture_cursor_tree_rgba` (source restored; log
+`/home/benjamin/stuff/.tmp/capcursor-failing-before.log`) failed both new
+native tests:
+- `dmabuf client cursor exports pixels and capture frames`:
+  `instantwm[cursor-test]: dmabuf export failed`;
+- `dmabuf client cursor composites mixed subsurface tree`:
+  `instantwm[cursor-test]: dmabuf tree export pixels wrong`.
+
+### Final validation (`wt/capcursor`)
+
+- `blood check`: **ok**
+- Targeted cursor native release: picked=39 executed=39 passed=39 failed=0
+  refused=0 (log `/home/benjamin/stuff/.tmp/capcursor-target-final2.log`).
+- Full VM (`blood test --engine vm`): picked=1533, executed=989, passed=989,
+  failed=0, skipped=0, refused=544 (exit status 2 expected; log
+  `/home/benjamin/stuff/.tmp/capcursor-vm-full.log`).
+- Full native release under Xvfb: picked=1533, executed=1519, passed=1519,
+  failed=0, skipped=0, refused=15 (exit status 2 expected; 3 refusals were
+  concurrent shared-store `superseded K2 test run` entries; log
+  `/home/benjamin/stuff/.tmp/capcursor-native-full.log`).
+- Release build: `ok: built instantwm.main -> instantwm` (log
+  `/home/benjamin/stuff/.tmp/capcursor-build.log`).
+
+### Remaining residuals / UX questions
+
+- cursor capture snapshots/hotspots/positions remain logical and raw-oriented
+  on scale>1/rotated outputs (unchanged wlrender capture UX policy);
+- fractional output scale remains integer host ABI;
+- same-buffer cursor re-attach before commit hides that frame;
+- WM non-default cursor shape does not override a focused client cursor
+  (confirm UX; Rust `icon_override` differs);
+- focus leave/re-enter shows the last stored client cursor without a fresh
+  `set_cursor` (new `set_cursor` still needs new enter serial);
+- non-opaque solid cursor software export retains its existing premultiply
+  behavior while mixed dmabuf trees use the scene GL path;
+- unsupported dmabuf cursor buffers draw/export nothing (no crash) rather than
+  substituting a shape cursor while the client cursor is active;
+- WM touch-capture mode auto-delivers touches hitting a subsurface of a
+  toplevel; non-cursor WM-managed attach x/y relocation; synchronized
+  viewport/fifo/commit-timing staging accumulated per commit; invalid place
+  references ignored for compatibility.

@@ -552,10 +552,16 @@ static void host_cursor_cache_refresh(WmwlHost *h) {
 }
 
 /* Whether a client cursor buffer can be exported as an RGBA capture image
- * (shm ARGB/XRGB and single-pixel buffers; dmabuf cursor export is residual). */
-static int client_cursor_export_supported(WmwlBuffer *b) {
+ * (shm ARGB/XRGB, single-pixel and importable dmabuf buffers). */
+static int client_cursor_export_supported(WmwlHost *h, WmwlBuffer *b) {
     if (b == NULL || b->w <= 0 || b->h <= 0) return 0;
     if (b->kind == WM_BUF_SOLID) return 1;
+    if (b->kind == WM_BUF_DMABUF) {
+        if (h == NULL) return 0;
+        if (b->w > WM_MAX_BUFFER_DIM || b->h > WM_MAX_BUFFER_DIM
+            || (int64_t)b->w * (int64_t)b->h > WM_MAX_BUFFER_PIXELS) return 0;
+        return dmabuf_supported(h, b->format, b->modifier);
+    }
     if (b->kind != WM_BUF_SHM) return 0;
     if (b->pool == NULL || b->pool->data == NULL) return 0;
     if (b->format != WL_SHM_FORMAT_ARGB8888 && b->format != WL_SHM_FORMAT_XRGB8888)
@@ -624,14 +630,14 @@ static void client_cursor_sampled_pixel(WmwlSurface *s, WmwlBuffer *b,
 
 /* Bounding box of the cursor surface tree in main-surface logical
  * coordinates. A NULL-buffer child (and its descendants) is hidden and
- * skipped; an unsupported (dmabuf) buffer makes the export fall back. */
-static int client_cursor_tree_bounds(WmwlSurface *s, int32_t ox, int32_t oy,
+ * skipped; an unsupported buffer makes the export fall back. */
+static int client_cursor_tree_bounds(WmwlHost *h, WmwlSurface *s, int32_t ox, int32_t oy,
                                      int32_t *min_x, int32_t *min_y,
                                      int32_t *max_x, int32_t *max_y,
                                      int is_root) {
     WmwlBuffer *b = cursor_surface_committed_buffer(s);
     if (b == NULL) return is_root ? 0 : 1;
-    if (!client_cursor_export_supported(b)) return 0;
+    if (!client_cursor_export_supported(h, b)) return 0;
     int32_t w = 1, ht = 1;
     cursor_surface_logical_size(s, b, &w, &ht);
     int32_t x1 = layer_clamp_coord((int64_t)ox + (int64_t)w);
@@ -644,10 +650,23 @@ static int client_cursor_tree_bounds(WmwlSurface *s, int32_t ox, int32_t oy,
     wl_list_for_each(child, &s->subsurfaces, link_sub) {
         int32_t cx = layer_clamp_coord((int64_t)ox + (int64_t)child->sub_x);
         int32_t cy = layer_clamp_coord((int64_t)oy + (int64_t)child->sub_y);
-        if (!client_cursor_tree_bounds(child, cx, cy, min_x, min_y, max_x, max_y, 0))
+        if (!client_cursor_tree_bounds(h, child, cx, cy, min_x, min_y, max_x, max_y, 0))
             return 0;
     }
     return 1;
+}
+
+/* Whether any visible node of the cursor tree needs the GL readback path. */
+static int client_cursor_tree_has_dmabuf(WmwlSurface *s) {
+    if (s == NULL) return 0;
+    WmwlBuffer *b = cursor_surface_committed_buffer(s);
+    if (b == NULL) return 0; /* hidden subtree */
+    if (b->kind == WM_BUF_DMABUF) return 1;
+    WmwlSurface *child;
+    wl_list_for_each(child, &s->subsurfaces, link_sub) {
+        if (client_cursor_tree_has_dmabuf(child)) return 1;
+    }
+    return 0;
 }
 
 static WmwlSurface *cursor_child_at(WmwlSurface *parent, int index) {
@@ -726,7 +745,7 @@ static int host_cursor_rgba_client(WmwlHost *h, uint8_t *out, size_t cap,
     if (s == NULL) return 0;
     cursor_surface_sync(h, 0);
     WmwlBuffer *b = cursor_surface_committed_buffer(s);
-    if (!client_cursor_export_supported(b)) return 0;
+    if (!client_cursor_export_supported(h, b)) return 0;
     int32_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;
     int32_t lw = 1, lh = 1;
     cursor_surface_logical_size(s, b, &lw, &lh);
@@ -734,7 +753,7 @@ static int host_cursor_rgba_client(WmwlHost *h, uint8_t *out, size_t cap,
     max_y = lh;
     WmwlSurface *child;
     wl_list_for_each(child, &s->subsurfaces, link_sub) {
-        if (!client_cursor_tree_bounds(child, child->sub_x, child->sub_y,
+        if (!client_cursor_tree_bounds(h, child, child->sub_x, child->sub_y,
                                        &min_x, &min_y, &max_x, &max_y, 0))
             return 0;
     }
@@ -752,8 +771,15 @@ static int host_cursor_rgba_client(WmwlHost *h, uint8_t *out, size_t cap,
     if (out != NULL) {
         size_t need = (size_t)cw * (size_t)ch * 4u;
         if (cap < need) return 0;
-        memset(out, 0, need);
-        client_cursor_draw_node(s, 0, 0, min_x, min_y, out, cw, ch);
+        if (client_cursor_tree_has_dmabuf(s)) {
+            /* dmabuf nodes have no CPU mapping: render the whole tree through
+             * the same GL cursor path as the scene so mixed shm/solid/dmabuf
+             * trees composite identically. */
+            if (!capture_cursor_tree_rgba(h, s, min_x, min_y, cw, ch, out)) return 0;
+        } else {
+            memset(out, 0, need);
+            client_cursor_draw_node(s, 0, 0, min_x, min_y, out, cw, ch);
+        }
     }
     return 1;
 }

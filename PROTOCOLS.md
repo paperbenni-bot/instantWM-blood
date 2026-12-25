@@ -31,7 +31,7 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 ## Input
 - [x] live `[input.*]` apply: nested Wayland updates parent pointer scroll factor (`wmwl_set_scroll_factor`), DRM reapplies tap/natural-scroll/accel/pointer-accel/left-handed to connected libinput devices (`wmwl_drm_input_devices`/`wmwl_drm_input_config`), X11 stays config-only like Rust; DRM hardware verification TODO(hw)
 - [x] wl_seat pointer/keyboard (via parent seat)
-- [x] wl_pointer.set_cursor client cursor surfaces (latest enter serial + focus-gated update, `WM_ROLE_CURSOR` with `wl_pointer.error.role` on conflicting roles, null surface hide, hotspot clamping `[0,w-1]/[0,h-1]`, ARGB/XRGB shm + solid buffers, buffer_scale/buffer_transform/viewporter source, commit-timing via committed-buffer selection, `wl_surface.attach` x/y and `wl_surface.offset` commit-delta hotspot decrement (v5+ non-zero attach raises `invalid_offset`), cursor surface subsurface tree composited at cursor position with parent-relative offsets/stacking and exported as composited shm/solid snapshot, surface destroy/pointer destroy/client disconnect fallback to the WM/compositor shape cursor; overlay drawn through wlrender output scale/transform projection with premultiplied ARGB blending; parent compositor cursor hidden while effective; exported by `host_cursor_rgba` to image-copy-capture pointer-cursor sessions/paint_cursors; residual: dmabuf cursor capture export unsupported, cursor capture snapshot logical/raw-mode scaling on scale>1/rotated outputs, fractional output scale integer host ABI, same-buffer re-attach timing, WM non-default shape precedence vs client cursor UX, focus-gated re-enter reuses last client cursor)
+- [x] wl_pointer.set_cursor client cursor surfaces (latest enter serial + focus-gated update, `WM_ROLE_CURSOR` with `wl_pointer.error.role` on conflicting roles, null surface hide, hotspot clamping `[0,w-1]/[0,h-1]`, ARGB/XRGB shm + solid + importable dmabuf buffers, buffer_scale/buffer_transform/viewporter source/destination, commit-timing via committed-buffer selection, `wl_surface.attach` x/y and `wl_surface.offset` commit-delta hotspot decrement (v5+ non-zero attach raises `invalid_offset`), cursor surface subsurface tree composited at cursor position with parent-relative offsets/stacking and exported as composited shm/solid/dmabuf snapshot via GL FBO readback for dmabuf-containing trees, surface destroy/pointer destroy/client disconnect fallback to the WM/compositor shape cursor; overlay drawn through wlrender output scale/transform projection with premultiplied ARGB blending; parent compositor cursor hidden while effective; exported by `host_cursor_rgba` to image-copy-capture pointer-cursor sessions/paint_cursors; residual: cursor capture snapshot logical/raw-mode scaling on scale>1/rotated outputs, fractional output scale integer host ABI, same-buffer re-attach timing, WM non-default shape precedence vs client cursor UX, focus-gated re-enter reuses last client cursor)
 - [x] wl_seat touch (parent capability forwarded, wl_touch down/up/motion/frame/cancel + shape/orientation v6+, per-contact surface focus, pointer-button emulation for clients without wl_touch, WM TouchBegin focus, deferred WM touch claim/deliver handshake: bar cells, border ring drag/resize, overview card gestures, sidebar/bottom-bar gestures and root/layer/popup/lock routing; one WM gesture owner with multi-touch native fallthrough, pending/captured cancel pseudo-release, surface destroy/session lock cancellation; pure policy + native headless claim/delivery/drag/cancel tests; UX question documented: release-time focus follows existing press-time/bar-click policy rather than inventing a touch release focus change)
 - [x] zwp_pointer_constraints_v1
 - [x] zwp_relative_pointer_v1
@@ -61,7 +61,7 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 ## Output / presentation
 - [x] wp_presentation_time
 - [x] zwlr_screencopy_manager_v1
-- [~] ext_image_copy_capture_v1 + ext_image_capture_source_v1 (managers + output and foreign-toplevel capture sources, sessions with buffer_size, shm_format (XRGB8888; ARGB8888 for cursors)/done + stopped, frames with attach/damage validation, buffer-constraint failure, transform/damage/presentation_time/ready, real scene/toplevel pixel readback and 1-frame-constrained sessions; dmabuf_device/dmabuf_format constraints advertised for GL-importable single-plane 32-bit RGB formats and frame capture writes client linux-dmabuf wl_buffers through their EGLImage/FBO; paint_cursors composites the real cursor from the xcursor theme file (fallback bitmap when unreadable) or the effective client cursor snapshot; pointer-cursor session handshake emits live enter/leave/position/hotspot transitions on motion/cursor changes/source updates and exports theme/built-in or ARGB/XRGB shm/solid client cursor pixels at logical surface/tree bounding-box size with clamped hotspot; output paint_cursors skips the manual pass when the client cursor is already in scene readback; remaining optional: full-buffer damage only (no per-region delta), single-plane RGB dmabuf formats only; dmabuf client cursor export unsupported)
+- [~] ext_image_copy_capture_v1 + ext_image_capture_source_v1 (managers + output and foreign-toplevel capture sources, sessions with buffer_size, shm_format (XRGB8888; ARGB8888 for cursors)/done + stopped, frames with attach/damage validation, buffer-constraint failure, transform/damage/presentation_time/ready, real scene/toplevel pixel readback and 1-frame-constrained sessions; dmabuf_device/dmabuf_format constraints advertised for GL-importable single-plane 32-bit RGB formats and frame capture writes client linux-dmabuf wl_buffers through their EGLImage/FBO; paint_cursors composites the real cursor from the xcursor theme file (fallback bitmap when unreadable) or the effective client cursor snapshot; pointer-cursor session handshake emits live enter/leave/position/hotspot transitions on motion/cursor changes/source updates and exports theme/built-in or ARGB/XRGB shm/solid/dmabuf client cursor pixels at logical surface/tree bounding-box size with clamped hotspot (dmabuf-containing trees rendered through the scene cursor GL path into an offscreen FBO and read back); output paint_cursors skips the manual pass when the client cursor is already in scene readback; remaining optional: full-buffer damage only (no per-region delta), single-plane RGB dmabuf formats only)
 - [x] zwlr_output_management_unstable_v1
 - [x] zxdg_output_manager_v1
 - [x] wp_viewporter
@@ -109,7 +109,9 @@ Note: DRM/KMS hardware paths remain TODO(hw) until tested on a machine with a GP
   Client cursor surfaces are implemented on `wt/cursor` (see the
   `wl_pointer.set_cursor` entry and the client cursor section below): the
   overlay follows this same output scale/transform projection and exports a
-  logical-resolution snapshot to capture alongside the compositor shape cursor.
+  logical-resolution snapshot to capture alongside the compositor shape cursor;
+  dmabuf-backed cursor buffers/trees are read back through the same GL cursor
+  path (`wt/capcursor`).
 - `wp_viewporter`/`single-pixel`/`alpha` compose with buffer transform;
   `wl_surface.set_buffer_transform` now rotates/swaps rendered content and
   logical fallback size in the renderer (all 8 transforms including
@@ -329,16 +331,21 @@ Note: DRM/KMS hardware paths remain TODO(hw) until tested on a machine with a GP
   pixels; headless tests cover theme pixels, paint_cursors, live motion/leave
   and shm+dmabuf frames. When a client cursor surface is effective
   (`wl_pointer.set_cursor`), `host_cursor_rgba` exports its committed
-  ARGB/XRGB shm or single-pixel buffer at logical surface size (applying
-  buffer_transform/buffer_scale/viewporter source and clamped logical
-  hotspot); set_cursor/commit/destroy/pointer-disconnect trigger live cursor
-  session enter/leave/hotspot updates, explicit NULL or bufferless hides emit
-  leave, and output frames (whose scene readback already includes the client
-  cursor overlay) avoid double-compositing under `paint_cursors`; nested tests
-  in `wayland_cursor_tests.c` cover client cursor export + cursor session +
-  paint_cursors + buffer_scale snapshot (capture coordinates remain
-  logical/raw-mode, so scale>1/transformed output capture is still the
-  wlrender residual).
+  ARGB/XRGB shm, single-pixel or importable dmabuf buffer/tree at logical
+  surface size (applying buffer_transform/buffer_scale/viewporter
+  source/destination and clamped logical hotspot; dmabuf-containing trees are
+  rendered through the scene cursor GL path into an offscreen RGBA FBO and
+  read back, preserving premultiplied alpha and child stacking); set_cursor/
+  commit/destroy/pointer-disconnect trigger live cursor session
+  enter/leave/hotspot updates, explicit NULL or bufferless hides emit leave,
+  and output frames (whose scene readback already includes the client cursor
+  overlay) avoid double-compositing under `paint_cursors`; nested tests in
+  `wayland_cursor_tests.c` cover client cursor export + cursor session +
+  paint_cursors + buffer_scale snapshot + dmabuf cursor export/session frames
+  (shm and dmabuf targets), mixed shm/solid/dmabuf cursor trees, alpha/scale/
+  transform/viewporter, unsupported dmabuf rejection and buffer cleanup
+  (capture coordinates remain logical/raw-mode, so scale>1/transformed output
+  capture is still the wlrender residual).
 - `wp_security_context_manager_v1` lives in `wayland_security_context.c`.
   `create_listener` validates a listening socket + valid close_fd and owns
   them; metadata setters are single-shot; `commit` starts an event-loop
@@ -544,14 +551,52 @@ No unowned files (`wayland_host.h`, `wayland_core.c`, `wayland_input.c`,
 - `ext_session_lock_v1` destruction orders are covered by a raw-proxy native
   regression (lock-surface role destroy, surface-then-role, lock destroy, client
   disconnect) verifying lock focus/session state clears safely.
-- Remaining residuals/UX: dmabuf cursor capture export; logical cursor-session
-  capture snapshots on scale>1/rotated outputs (same as wlrender); same-buffer
-  cursor re-attach frame timing; WM non-default shape vs client cursor
-  precedence; focus re-enter re-showing last client cursor; WM touch-capture
-  mode auto-delivery for subsurface-of-toplevel hit targets; non-cursor
-  WM-managed attach x/y relocation.
+- Remaining residuals/UX: dmabuf cursor capture export was closed on
+  `wt/capcursor` (below); logical cursor-session capture snapshots on
+  scale>1/rotated outputs (same as wlrender); same-buffer cursor re-attach
+  frame timing; WM non-default shape vs client cursor precedence; focus
+  re-enter re-showing last client cursor; WM touch-capture mode auto-delivery
+  for subsurface-of-toplevel hit targets; non-cursor WM-managed attach x/y
+  relocation.
 
 Validation (`wt/proto5`): `blood check` ok; release build ok; full VM
 picked=1518 executed=979 passed=979 refused=539 0 failures; full native
 release under Xvfb picked=1518 executed=1506 passed=1506 refused=12 0
 failures. Failing-before log `/home/benjamin/stuff/.tmp/proto5-failing-before.log`.
+
+## dmabuf cursor capture/export wave (`wt/capcursor`, base `b2b003f`)
+
+- `host_cursor_rgba` now exports dmabuf-backed client cursor buffers and
+  cursor surface trees containing dmabuf nodes (mixed with shm/solid children)
+  at logical tree size with clamped hotspot. Trees with any visible dmabuf
+  node are rendered through `capture_cursor_tree_rgba` in `wayland_render.c`
+  using the same `draw_cursor_surface_tree` GL path as the scene (premultiplied
+  `GL_ONE/GL_ONE_MINUS_SRC_ALPHA`, buffer_scale/buffer_transform/viewporter
+  source+destination, alpha modifier, child offsets/stacking, opaque XRGB draw
+  modes), read back with `glReadPixels` into top-down RGBA; shm/solid-only
+  trees keep the direct software export. Unsupported dmabuf formats/modifiers
+  fail creation/export without crashing (dead buffer attach is inert; shape
+  cursor fallback remains when the client cursor is cleared/destroyed), and
+  buffer/surface destroy frees EGLImages/textures with no `WmwlBuffer` leaks.
+- `ext-image-copy-capture` pointer-cursor sessions inherit dmabuf export
+  through `host_cursor_rgba`; live enter/leave/position/hotspot updates,
+  constraint size changes and both shm and dmabuf frame targets are covered.
+- Tests: `wayland_cursor_tests.c` / `backend/wayland_cursor_tests.blood` add
+  `wayland dmabuf client cursor exports pixels and capture frames` and
+  `wayland dmabuf client cursor composites mixed subsurface tree` (existing 7
+  cursor tests still pass; targeted cursor suite 39/39). Failing-before:
+  disabling `capture_cursor_tree_rgba` failed both new tests (log
+  `/home/benjamin/stuff/.tmp/capcursor-failing-before.log`).
+- Validation (`wt/capcursor`): `blood check` ok; release build ok; full VM
+  picked=1533 executed=989 passed=989 refused=544 0 failures; full native
+  release under Xvfb picked=1533 executed=1519 passed=1519 refused=15 0
+  failures (3 concurrent shared-store superseded refusals; logs
+  `/home/benjamin/stuff/.tmp/capcursor-{vm,native}-full.log`).
+- Residual/UX: cursor capture snapshots/hotspots/positions remain logical and
+  raw-oriented on scale>1/rotated outputs (unchanged wlrender policy);
+  fractional output scale integer host ABI; same-buffer cursor re-attach frame
+  timing; WM non-default shape vs client cursor precedence; focus re-enter
+  reuses last client cursor; non-opaque solid cursor software export retains
+  its existing premultiply behavior while mixed dmabuf trees use the scene GL
+  path; unsupported dmabuf cursor buffers export/draw nothing rather than
+  substituting a shape cursor while the client cursor is active.

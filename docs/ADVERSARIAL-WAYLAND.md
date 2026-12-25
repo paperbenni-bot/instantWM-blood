@@ -415,20 +415,24 @@ the adversarial suite.
     `WM_MAX_BUFFER_PIXELS` (32M) intentionally reject pathological buffers;
     if 8K/higher clients are expected, raise the caps while keeping 64-bit
     overflow checks (a policy choice, not a safety need).
-13. **Cursor residuals after `wt/proto5`** — `wl_surface.attach` x/y (and
-    `wl_surface.offset` for v5+) now stores a committed buffer delta and
-    decrements the active cursor surface hotspot like Smithay/Anvil
-    (negative hotspots clamp at draw/export; v5+ non-zero attach raises
-    `invalid_offset`). Cursor surface subsurfaces are composited in scene
-    draw order with parent-relative offsets/stacking, and `host_cursor_rgba`
-    exports their composited bounding box for shm/solid buffers. Remaining
-    residuals/UX: dmabuf cursor capture export unsupported (dmabuf sources
-    still draw in-scene); cursor capture snapshot/hotspot/position remain
-    logical coordinates while raw-oriented captures/scale>1 outputs are not
-    physically scaled; same-buffer re-attach before commit hides that frame;
-    WM non-default shape does not override a focused client cursor (UX
-    decision); focus-gated cursor re-shows the last stored client cursor on
-    re-enter without a fresh `set_cursor`.
+13. **Cursor residuals after `wt/proto5` / `wt/capcursor`** —
+    `wl_surface.attach` x/y (and `wl_surface.offset` for v5+) now stores a
+    committed buffer delta and decrements the active cursor surface hotspot
+    like Smithay/Anvil (negative hotspots clamp at draw/export; v5+ non-zero
+    attach raises `invalid_offset`). Cursor surface subsurfaces are composited
+    in scene draw order with parent-relative offsets/stacking, and
+    `host_cursor_rgba` exports their composited bounding box for shm/solid
+    buffers; `wt/capcursor` adds dmabuf cursor buffers and mixed
+    shm/solid/dmabuf trees via GL FBO readback through the scene cursor path
+    (unsupported dmabuf formats/modifiers fail creation/export without
+    crashing; shape cursor fallback remains when the client cursor is
+    cleared/destroyed). Remaining residuals/UX: cursor capture
+    snapshot/hotspot/position remain logical coordinates while raw-oriented
+    captures/scale>1 outputs are not physically scaled; fractional output
+    scale remains integer host ABI; same-buffer re-attach before commit hides
+    that frame; WM non-default shape does not override a focused client cursor
+    (UX decision); focus-gated cursor re-shows the last stored client cursor
+    on re-enter without a fresh `set_cursor`.
 
 ## 5. Failing-before evidence (base `3389444` C host)
 
@@ -512,12 +516,14 @@ ignored entirely (`pointer_set_cursor` no-op):
   surface, abrupt disconnect and role-error disconnect; failing-before probe
   (pointer_set_cursor disabled) fails all 5 cursor tests (log
   `/home/benjamin/stuff/.tmp/cursor_failing_before.log`).
-- **Residual not covered by adversarial inputs:** attach x/y hotspot decrement
-  is discarded in unowned `wayland_surface.c`; dmabuf client cursor capture
-  export returns unsupported/hidden; cursor surface subsurfaces are not
-  traversed; cursor-session snapshot scaling on output scale>1/transform
-  follows the wlrender raw-capture residual. See `PARITY.md` wave note for UX
-  questions (WM shape vs client cursor precedence, focus-enter cursor reuse).
+- **Residual not covered by adversarial inputs (historical `wt/cursor`
+  snapshot):** attach x/y hotspot decrement and cursor subsurface traversal
+  landed on `wt/proto5`; dmabuf client cursor capture export landed on
+  `wt/capcursor` (unsupported dmabuf formats/modifiers fail creation/export
+  without crashing and dead-buffer attach is inert); cursor-session snapshot
+  scaling on output scale>1/transform still follows the wlrender raw-capture
+  residual. See `PARITY.md` wave notes for UX questions (WM shape vs client
+  cursor precedence, focus-enter cursor reuse).
 
 ## 7. Protocol semantic residuals wave (branch `wt/proto4`, base `4eb4e1c`)
 
@@ -577,9 +583,9 @@ additions), `backend/wayland_tests.blood`, `backend/wayland_cursor_tests.blood`,
   exported as composited shm/solid cursor-tree snapshots; existing cursor tests
   stay green. Native tests: `wayland client cursor applies attach x/y hotspot
   decrement`, `wayland client cursor composites and exports subsurface tree`.
-  Remaining residuals listed in §4 item 13 (dmabuf cursor capture export,
-  logical capture snapshot scaling, same-buffer re-attach timing, WM shape
-  precedence, focus re-enter reuse).
+  Remaining residuals listed in §4 item 13 (dmabuf cursor capture export was
+  closed on `wt/capcursor`; logical capture snapshot scaling, same-buffer
+  re-attach timing, WM shape precedence, focus re-enter reuse remain).
 - **Session lock destruction regression (item 10):** raw-proxy
   `wmwl_test_lock_destroy_uaf` covers four destruction/disconnect orders and
   verifies `lock_focus`/lock state cleared with no UAF; no production change
@@ -595,3 +601,53 @@ additions), `backend/wayland_tests.blood`, `backend/wayland_cursor_tests.blood`,
   executed=979 passed=979 refused=539 0 failures; full native release under
   Xvfb picked=1518 executed=1506 passed=1506 refused=12 0 failures (logs
   `/home/benjamin/stuff/.tmp/proto5-{vm,native}-full.log`).
+
+## 9. dmabuf client-cursor capture/export wave (branch `wt/capcursor`, base `b2b003f`)
+
+Worktree `/home/benjamin/stuff/.worktrees/capcursor`; all Blood commands used
+`--db /home/benjamin/stuff/instantWM-blood/.blood` and
+`TMPDIR=/home/benjamin/stuff/.tmp`. Owned files only: `wayland_render.c`,
+`wayland_hostwin.c`, `wayland_host.h`, `wayland_cursor_tests.c`,
+`backend/wayland_cursor_tests.blood`, docs. `wayland_image_capture.c` needed no
+production change (cursor-session frames already call `host_cursor_rgba`;
+dmabuf frame targets already write through EGLImage/FBO).
+
+- **dmabuf export/readback:** `host_cursor_rgba` accepts importable dmabuf
+  cursor buffers and trees containing dmabuf nodes. Query calls return logical
+  tree bounds/hotspot without rendering; data export renders the whole tree
+  through `capture_cursor_tree_rgba` (`wayland_render.c`) into an offscreen
+  RGBA FBO using the same `draw_cursor_surface_tree` path as the scene
+  (premultiplied `GL_ONE/GL_ONE_MINUS_SRC_ALPHA`, buffer_scale/
+  buffer_transform/viewporter source+destination, alpha modifier, child
+  offsets/stacking, opaque XRGB draw modes), reads back with `glReadPixels`
+  and flips to top-down RGBA. Preflight rejects unusable textures/EGLImages;
+  GL state is saved/restored. Shm/solid-only trees keep the direct software
+  export; mixed trees composite identically to the scene.
+- **Capture sessions/live updates:** pointer-cursor sessions inherit dmabuf
+  export through `host_cursor_rgba`; live enter/leave/position/hotspot,
+  constraint size updates, shm frames and dmabuf frames are covered.
+  `buffer_draw_mode` fallback mirrors the Blood dmabuf XRGB opaque table.
+- **Unsupported formats/modifiers/cleanup:** unsupported dmabuf
+  modifier/format creation fails with `failed`; attaching the dead buffer is
+  inert (no crash/pixels/export), and destroying the cursor surface restores
+  the shape cursor fallback. Surface/buffer destroy in both orders frees
+  dmabuf `WmwlBuffer`s/EGLImages/textures with no leak.
+- **Tests:** new native headless tests `wayland dmabuf client cursor exports
+  pixels and capture frames` and `wayland dmabuf client cursor composites
+  mixed subsurface tree` (existing 7 cursor tests still pass; targeted cursor
+  suite 39/39). Failing-before: disabling `capture_cursor_tree_rgba` failed
+  both new tests (`dmabuf export failed`, `dmabuf tree export pixels wrong`;
+  log `/home/benjamin/stuff/.tmp/capcursor-failing-before.log`).
+- **Validation:** `blood check` ok; release build ok; full VM picked=1533
+  executed=989 passed=989 refused=544 0 failures; full native release under
+  Xvfb picked=1533 executed=1519 passed=1519 refused=15 0 failures (3
+  concurrent shared-store superseded refusals; logs
+  `/home/benjamin/stuff/.tmp/capcursor-{vm,native}-full.log`).
+- **Residual/UX:** cursor capture snapshots/hotspots/positions remain logical
+  and raw-oriented on scale>1/rotated outputs (unchanged wlrender policy);
+  fractional output scale integer host ABI; same-buffer cursor re-attach frame
+  timing; WM non-default shape vs client cursor precedence; focus re-enter
+  reuses last client cursor; non-opaque solid cursor software export retains
+  its existing premultiply behavior while mixed dmabuf trees use the scene GL
+  path; unsupported dmabuf cursor buffers draw/export nothing rather than
+  substituting a shape cursor while the client cursor is active.

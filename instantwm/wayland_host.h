@@ -64,10 +64,12 @@
  *   the WM-owned selection covers the clipboard only (primary stays owned by
  *   clients).
  * - Client cursor surfaces: wl_pointer.set_cursor is supported for the main
- *   seat (ARGB/XRGB shm and solid cursor buffers, buffer scale/transform,
- *   hotspot clamping, null hide, destroy/disconnect fallback). wl_surface
- *   attach x/y hotspot decrements and dmabuf cursor capture export are
- *   residual (see PROTOCOLS.md).
+ *   seat (ARGB/XRGB shm, solid and importable dmabuf cursor buffers, buffer
+ *   scale/transform, viewporter source/destination, hotspot clamping,
+ *   attach-offset decrement, subsurface trees, null hide, destroy/disconnect
+ *   fallback, and host_cursor_rgba/cursor-session export including dmabuf
+ *   readback). Capture snapshots remain logical while output captures are
+ *   raw-oriented (see PROTOCOLS.md).
  * - wl_surface buffer transforms are applied by the renderer (see wlrender).
  * - wl_shm formats are limited to ARGB8888/XRGB8888.
  * - No server-side decorations: the WM draws borders itself.
@@ -1721,11 +1723,12 @@ uint32_t toplevel_ext_surface_for_handle(struct wl_resource *handle_res);
 int32_t host_cursor_bitmap_rgba(WmwlHost *h, uint8_t *out, size_t cap);
 /* Current effective cursor image as RGBA8 (top-down rows, premultiplied
  * alpha, matching the wl_cursor surface pixels). When an effective client
- * cursor surface exists the committed cursor buffer is exported at surface
- * logical size (shm/solid); otherwise the configured xcursor theme when
- * readable and the built-in glyph are used. Explicitly hidden cursors return
- * 0. Passing out == NULL only queries the dimensions/hotspot; returns 1 when
- * an image is available. */
+ * cursor surface exists the committed cursor buffer/tree is exported at
+ * surface logical size (shm, solid and dmabuf sources; dmabuf pixels are
+ * rendered from their EGLImage into an offscreen framebuffer); otherwise the
+ * configured xcursor theme when readable and the built-in glyph are used.
+ * Explicitly hidden cursors return 0. Passing out == NULL only queries the
+ * dimensions/hotspot; returns 1 when an image is available. */
 int32_t host_cursor_rgba(WmwlHost *h, uint8_t *out, size_t cap,
                          int32_t *width, int32_t *height,
                          int32_t *hot_x, int32_t *hot_y);
@@ -2080,6 +2083,14 @@ int capture_surface_rgba(WmwlHost *h, WmwlSurface *s, int32_t w, int32_t ht, uin
  * imported client dmabuf wl_buffer through its EGLImage texture/FBO. */
 int capture_rgba_to_dmabuf(WmwlHost *h, WmwlBuffer *b, int32_t w, int32_t ht,
                            const uint8_t *rgba);
+/* Render a committed cursor surface tree (shm/solid/dmabuf nodes) into an
+ * offscreen RGBA framebuffer with the same blend/UV mapping as the on-scene
+ * cursor overlay. `(box_x, box_y)` is the tree-space top-left of the output
+ * image; `out` receives top-down premultiplied RGBA. Returns 0 when GL or a
+ * dmabuf EGLImage is unavailable. */
+int capture_cursor_tree_rgba(WmwlHost *h, WmwlSurface *root,
+                             int32_t box_x, int32_t box_y,
+                             int32_t cw, int32_t ch, uint8_t *out);
 
 /* --- wayland_bar.c: compositor-drawn bar overlay: fonts/fallback faces, text and fill, draw entry points --- */
 void fallbacks_clear(WmwlHost *h);
