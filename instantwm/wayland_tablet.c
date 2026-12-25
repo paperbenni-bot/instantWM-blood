@@ -1043,9 +1043,10 @@ static void parent_tool_up(void *data, struct zwp_tablet_tool_v2 *t) {
 static void parent_tool_motion(void *data, struct zwp_tablet_tool_v2 *t,
                                wl_fixed_t x, wl_fixed_t y) {
     (void)t; int idx = (int)(intptr_t)data;
-    if (idx >= 0 && idx < TABLET_MAX_TOOLS)
-        host_tablet_tool_motion(&g_host, idx, now_ms(), wl_fixed_to_double(x),
-                                wl_fixed_to_double(y));
+    if (idx < 0 || idx >= TABLET_MAX_TOOLS) return;
+    double lx = 0.0, ly = 0.0;
+    wmwl_output_raw_to_logical(&g_host, wl_fixed_to_double(x), wl_fixed_to_double(y), &lx, &ly);
+    host_tablet_tool_motion(&g_host, idx, now_ms(), lx, ly);
 }
 static void parent_tool_pressure(void *data, struct zwp_tablet_tool_v2 *t, uint32_t p) {
     (void)t; int idx = (int)(intptr_t)data;

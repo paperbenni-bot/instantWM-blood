@@ -2319,6 +2319,8 @@ void wmwl_reset_round_trips(void);
 
 /* Logical output size (transformed mode / scale, rounded up). */
 void wmwl_output_logical_size(const WmwlHost *h, int32_t *w, int32_t *ht);
+/* Raw output framebuffer pixel coordinates -> root logical scene point. */
+void wmwl_output_raw_to_logical(const WmwlHost *h, double rx, double ry, double *lx, double *ly);
 /* Output transform/projection helpers (wayland_core.c). */
 int32_t wmwl_transform_swaps(int32_t transform);
 int32_t wmwl_transform_invert(int32_t transform);
