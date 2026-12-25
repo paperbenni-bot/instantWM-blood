@@ -96,17 +96,17 @@ give more detail by subsystem.
 
 ## Verification
 
-Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,583
+Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,584
 tests.
 
 | Engine | Passed | Failed | Refused |
 | --- | ---: | ---: | ---: |
-| VM | 1,025 | 0 | 558 |
-| Native release under Xvfb | 1,571 | 0 | 12 |
+| VM | 1,026 | 0 | 558 |
+| Native release under Xvfb | 1,572 | 0 | 12 |
 
 Every test passed on at least one engine. The refusal lists were disjoint
 and produced exit code 2. The [visibility model](instantwm/runtime/visibility_model_tests.blood)
-exhausted all 128 states on both engines. See [benchmarks](instantwm/bench/README.md)
+exhausted all 128 frame states and 64 pointer configurations on both engines. See [benchmarks](instantwm/bench/README.md)
 for the scope of that proof and timing measurements.
 
 The [hover model](instantwm/runtime/hover_model_tests.blood) explores nine
