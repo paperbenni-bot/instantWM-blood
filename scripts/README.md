@@ -8,6 +8,7 @@ regressions are caught with numbers instead of eyeballing PNGs.
 scripts/capture_scenarios.sh [OUTDIR]      # run the WM, capture scenarios
 scripts/analyze_screenshots.py OUTDIR       # check the captures, non-zero on FAIL
 scripts/capture_cursor_shapes.sh            # nested-session nine-cursor check
+scripts/check_nested_session.sh             # release WM + ctl under headless Weston
 ```
 
 `capture_cursor_shapes.sh` runs the nested Wayland backend under
