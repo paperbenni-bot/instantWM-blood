@@ -44,7 +44,23 @@ pub const IDLE_POLL_NS: u64 = 50000000
 /// ids are recycled rarely, so this only guards against unbounded growth).
 pub const ANIMATION_DISPLAYED_CAP: u64 = 1024
 
-/// One in-flight geometry transition.
+/// Which content edge a transitioning surface follows on one axis. Ported
+/// from Rust `SurfaceAnchor` in the Wayland window animation transition.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum SurfaceAnchor { Near, Far }
+
+/// Per-axis surface anchors for one geometry transition (Rust
+/// `SurfaceAnchors`).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct SurfaceAnchors {
+    pub x: SurfaceAnchor,
+    pub y: SurfaceAnchor,
+}
+
+/// One in-flight geometry transition. The frame rectangle uses the same
+/// outer-origin/content-size convention as `Client.geo` and `Effect.Configure`;
+/// the border width animates independently from `from_border` to `to_border`
+/// and is applied through per-frame `SetBorder` effects.
 @derive(Copy)
 pub struct WindowAnimation {
     pub win: u32,
@@ -52,6 +68,10 @@ pub struct WindowAnimation {
     pub to: Rect,
     pub started_ns: u64,
     pub duration_ns: u64,
+    pub from_border: i32,
+    pub to_border: i32,
+    pub displayed_border: i32,
+    pub anchors: SurfaceAnchors,
 }
 
 /// One in-flight hollow layout-preview outline transition.
@@ -120,6 +140,10 @@ pub struct AnimationQueue {
     /// One-shot base durations selected by event/action roles (e.g. keyboard
     /// floating moves); consumed by the next matching Configure.
     pub duration_overrides: Map<u32, u64>,
+    /// Last border width visually placed per window (Rust `placed_border`),
+    /// the origin a border transition starts from even after the model's
+    /// target width has already flipped.
+    pub placed_border: Map<u32, i32>,
 }
 
 pub fn AnimationQueue.new() -> AnimationQueue {
@@ -131,6 +155,7 @@ pub fn AnimationQueue.new() -> AnimationQueue {
         preview: PreviewState.new(),
         preview_pending: Option<PreviewRequest>.None,
         duration_overrides: Map.new(),
+        placed_border: Map.new(),
     }
 }
 
@@ -143,6 +168,45 @@ pub fn AnimationQueue.is_active(q: AnimationQueue) -> bool {
 /// The last rectangle shown for `win`, if any.
 pub fn AnimationQueue.displayed_rect(q: AnimationQueue, win: u32) -> Option<Rect> {
     q.displayed.lookup(win)
+}
+
+/// The border width currently presented for `win`: the in-flight animation's
+/// interpolated width wins, then the last placed width, else `fallback`.
+pub fn AnimationQueue.presented_border(q: AnimationQueue, win: u32, fallback: i32) -> i32 {
+    for a in q.entries.view_of() {
+        if a.win == win { return a.displayed_border }
+    }
+    match q.placed_border.lookup(win) {
+        .Some(width) => width,
+        .None => border_width_clamped(fallback),
+    }
+}
+
+/// Record the border width most recently displayed (or immediately applied)
+/// for `win` so a later transition starts from the visible width instead of
+/// the model's already-updated target.
+pub fn AnimationQueue.note_border(mut q: AnimationQueue, win: u32, width: i32) {
+    q.placed_border.insert(win, border_width_clamped(width))
+}
+
+/// Surface/content location of the displayed animation frame for a client
+/// whose surface still has `committed_size` (Rust `anchored_surface_location`
+/// through the queue's selected anchors). None when `win` is not animating.
+pub fn AnimationQueue.displayed_surface_location(
+    q: AnimationQueue, win: u32, committed_size: Size,
+) -> Option<Point> {
+    for a in q.entries.view_of() {
+        if a.win == win {
+            let frame = match q.displayed.lookup(win) {
+                .Some(rect) => rect,
+                .None => a.from,
+            };
+            return Option<Point>.Some(anchored_surface_location(
+                frame, committed_size, a.displayed_border, a.anchors,
+            ))
+        }
+    }
+    Option<Point>.None
 }
 
 /// Whether `win` currently has an in-flight geometry transition.
@@ -248,6 +312,124 @@ pub fn interpolate_rect(from: Rect, to: Rect, linear_progress: f64) -> Rect {
     }
 }
 
+/// Clamp a border width to the non-negative range used by backend border
+/// rendering and Rust's anchored surface math.
+pub fn border_width_clamped(width: i32) -> i32 {
+    if width < 0i32 { 0i32 } else { width }
+}
+
+/// Interpolate a window border width with the same ease-out cubic progress
+/// and half-away-from-zero rounding as rectangles (Rust `interpolate_borders`
+/// in `compositor/window/animations/transition.rs`).
+pub fn interpolate_border(from: i32, to: i32, linear_progress: f64) -> i32 {
+    animation_lerp(from, to, ease_out_cubic(linear_progress))
+}
+
+/// Outer bounding rectangle of a displayed frame including its border ring.
+/// Blood's `Rect` convention keeps the outer origin in `x`/`y` and the content
+/// size in `w`/`h`; adding a border therefore grows only the total size, just
+/// like Rust `Rect::with_borders` / `total_width()`.
+pub fn framed_rect(frame: Rect, border_width: i32) -> Rect {
+    let border = border_width_clamped(border_width)
+    let double = sat_add_i32(border, border)
+    Rect {
+        x: frame.x,
+        y: frame.y,
+        w: sat_add_i32(frame.w, double),
+        h: sat_add_i32(frame.h, double),
+    }
+}
+
+fn animation_abs_i64(v: i64) -> i64 {
+    if v < 0i64 { 0i64 - v } else { v }
+}
+
+/// Pick the content edge that travels farther between two frames on one axis,
+/// using border-adjusted presented edges (Rust `axis_anchor`). Ties choose the
+/// near edge so symmetric expansion stays visibly anchored top-left.
+pub fn axis_anchor(
+    from_position: i32, from_size: i32, from_border: i32,
+    to_position: i32, to_size: i32, to_border: i32,
+) -> SurfaceAnchor {
+    let from_b = border_width_clamped(from_border).to_i64()
+    let to_b = border_width_clamped(to_border).to_i64()
+    let from_near = from_position.to_i64() + from_b
+    let from_far = from_near + from_size.to_i64()
+    let to_near = to_position.to_i64() + to_b
+    let to_far = to_near + to_size.to_i64()
+    let near_travel = animation_abs_i64(to_near - from_near)
+    let far_travel = animation_abs_i64(to_far - from_far)
+    if near_travel >= far_travel { .Near } else { .Far }
+}
+
+/// Select per-axis anchors for a transition between `from` and `to` with
+/// their displayed border widths (Rust `SurfaceAnchors::between`).
+pub fn surface_anchors_between(
+    from: Rect, to: Rect, from_border: i32, to_border: i32,
+) -> SurfaceAnchors {
+    SurfaceAnchors {
+        x: axis_anchor(from.x, from.w, from_border, to.x, to.w, to_border),
+        y: axis_anchor(from.y, from.h, from_border, to.y, to.h, to_border),
+    }
+}
+
+/// Pick the anchor closest to the surface's current location when retargeting
+/// a live transition; equal distance keeps the preferred anchor (Rust
+/// `closest_axis_anchor`).
+pub fn closest_axis_anchor(
+    frame_position: i32, frame_size: i32, committed_size: i32,
+    border_width: i32, current_position: i32, preferred: SurfaceAnchor,
+) -> SurfaceAnchor {
+    let border = border_width_clamped(border_width)
+    let near = frame_position + border
+    let far = near + frame_size - committed_size
+    let near_distance = animation_abs_i64(current_position.to_i64() - near.to_i64())
+    let far_distance = animation_abs_i64(current_position.to_i64() - far.to_i64())
+    if near_distance < far_distance { return .Near }
+    if near_distance > far_distance { return .Far }
+    preferred
+}
+
+/// Retargeted anchors that avoid teleporting a surface still displaying an
+/// older committed size (Rust `SurfaceAnchors::continuous_with`).
+pub fn continuous_anchors(
+    anchors: SurfaceAnchors, frame: Rect, committed_size: Size,
+    border_width: i32, current_location: Point,
+) -> SurfaceAnchors {
+    SurfaceAnchors {
+        x: closest_axis_anchor(
+            frame.x, frame.w, committed_size.w, border_width,
+            current_location.x, anchors.x,
+        ),
+        y: closest_axis_anchor(
+            frame.y, frame.h, committed_size.h, border_width,
+            current_location.y, anchors.y,
+        ),
+    }
+}
+
+/// Content/surface top-left location of `frame` for a client whose actual
+/// surface size is `committed_size` (Rust `anchored_surface_location`). Near
+/// anchors track the frame's leading edge; far anchors preserve the trailing
+/// edge while a resize is still committed at the old size.
+pub fn anchored_surface_location(
+    frame: Rect, committed_size: Size, border_width: i32, anchors: SurfaceAnchors,
+) -> Point {
+    let border = border_width_clamped(border_width)
+    let offset_x = match anchors.x {
+        .Near => 0i32,
+        .Far => frame.w - committed_size.w,
+    }
+    let offset_y = match anchors.y {
+        .Near => 0i32,
+        .Far => frame.h - committed_size.h,
+    }
+    Point {
+        x: frame.x + border + offset_x,
+        y: frame.y + border + offset_y,
+    }
+}
+
 /// Largest per-axis delta between two rectangles.
 pub fn rect_max_delta(a: Rect, b: Rect) -> i32 {
     let d = i32_abs(a.x - b.x)
@@ -342,6 +524,80 @@ pub fn AnimationQueue.forget(mut q: AnimationQueue, win: u32) {
         q.spawn_pending = move kept
     }
     let _ = q.duration_overrides.remove(win)
+    let _ = q.placed_border.remove(win)
+}
+
+/// Cancel an in-flight transition without forgetting the window's last
+/// displayed geometry or border (pointer gesture override, fullscreen/hidden
+/// spawn skip).
+pub fn AnimationQueue.cancel(mut q: AnimationQueue, win: u32) {
+    AnimationQueue.drop_entries(mut q, win)
+    let _ = q.duration_overrides.remove(win)
+}
+
+/// Arm a transition from the last displayed rectangle to `to`, updating a
+/// same-target animation's destination border when it changed.
+pub fn AnimationQueue.start_border(
+    mut q: AnimationQueue, win: u32, to: Rect, to_border: i32, now_ns: u64,
+    cfg: AnimationsCfg, base_ms: u64,
+) -> bool {
+    let target_border = border_width_clamped(to_border)
+    for a in q.entries.view_of() {
+        if a.win == win && a.to == to {
+            if a.to_border == target_border { return true }
+            let kept: Vec<WindowAnimation> = []
+            for e in q.entries.view_of() {
+                if e.win == win {
+                    let updated = e
+                    updated.to_border = target_border
+                    updated.anchors = surface_anchors_between(
+                        updated.from, updated.to, updated.from_border, target_border,
+                    )
+                    kept.push(updated)
+                } else { kept.push(e) }
+            }
+            q.entries = move kept
+            return true
+        }
+    }
+    let from = match q.displayed.lookup(win) {
+        .Some(rect) => rect,
+        .None => {
+            // First sight of this window: no origin to animate from.
+            AnimationQueue.remember(mut q, win, to)
+            q.placed_border.insert(win, target_border)
+            return false
+        }
+    }
+    if from == to {
+        AnimationQueue.drop_entries(mut q, win)
+        AnimationQueue.remember(mut q, win, to)
+        q.placed_border.insert(win, target_border)
+        return false
+    }
+    let from_border = AnimationQueue.presented_border(q, win, target_border)
+    let duration = animation_duration_ns_base(cfg, from, to, base_ms)
+    if duration == 0u64 {
+        AnimationQueue.drop_entries(mut q, win)
+        AnimationQueue.remember(mut q, win, to)
+        q.placed_border.insert(win, target_border)
+        return false
+    }
+    AnimationQueue.drop_entries(mut q, win)
+    q.displayed.insert(win, from)
+    q.placed_border.insert(win, from_border)
+    q.entries.push(WindowAnimation {
+        win,
+        from,
+        to,
+        started_ns: now_ns,
+        duration_ns: duration,
+        from_border,
+        to_border: target_border,
+        displayed_border: from_border,
+        anchors: surface_anchors_between(from, to, from_border, target_border),
+    })
+    true
 }
 
 /// Arm a transition to `to` with the default duration. Returns true when it
@@ -360,55 +616,59 @@ pub fn AnimationQueue.start_from(
     mut q: AnimationQueue, win: u32, from: Rect, to: Rect, now_ns: u64, cfg: AnimationsCfg,
     base_ms: u64,
 ) -> bool {
+    let border = AnimationQueue.presented_border(q, win, 0i32)
+    AnimationQueue.start_from_border(mut q, win, from, to, border, border, now_ns, cfg, base_ms)
+}
+
+/// Explicit-origin transition carrying the displayed and target border
+/// widths (spawn, tag-slide, decorative show, snap/fullscreen transitions).
+pub fn AnimationQueue.start_from_border(
+    mut q: AnimationQueue, win: u32, from: Rect, to: Rect,
+    from_border: i32, to_border: i32, now_ns: u64, cfg: AnimationsCfg, base_ms: u64,
+) -> bool {
+    let start_border = border_width_clamped(from_border)
+    let target_border = border_width_clamped(to_border)
     AnimationQueue.drop_entries(mut q, win)
     let duration = if from == to { 0u64 } else {
         animation_duration_ns_base(cfg, from, to, base_ms)
     }
     if duration == 0u64 {
         AnimationQueue.remember(mut q, win, to)
+        q.placed_border.insert(win, target_border)
         return false
     }
     q.displayed.insert(win, from)
-    q.entries.push(WindowAnimation { win, from, to, started_ns: now_ns, duration_ns: duration })
+    q.placed_border.insert(win, start_border)
+    q.entries.push(WindowAnimation {
+        win,
+        from,
+        to,
+        started_ns: now_ns,
+        duration_ns: duration,
+        from_border: start_border,
+        to_border: target_border,
+        displayed_border: start_border,
+        anchors: surface_anchors_between(from, to, start_border, target_border),
+    })
     true
 }
 
 /// Arm a transition with an explicit base duration in milliseconds (the
 /// Effect vocabulary carries no duration, so the runtime selects role-based
 /// durations from the window's state and still applies the speed/disable
-/// policy in `animation_duration_ns_base`).
+/// policy in `animation_duration_ns_base`). Border-less compatibility wrapper
+/// keeping the currently presented border width.
 pub fn AnimationQueue.start_base_ms(
     mut q: AnimationQueue, win: u32, to: Rect, now_ns: u64, cfg: AnimationsCfg,
     base_ms: u64,
 ) -> bool {
-    // Preserve an in-flight transition already heading to this target (a
-    // layout pass may emit the same Configure twice, and repeated layout
-    // samples must not restart a slide).
-    for a in q.entries.view_of() {
-        if a.win == win && a.to == to { return true }
-    }
-    let from = match q.displayed.lookup(win) {
-        .Some(r) => r,
-        .None => {
-            // First sight of this window: no origin to animate from.
-            AnimationQueue.remember(mut q, win, to)
-            return false
-        }
-    }
-    if from == to { return false }
-    let duration = animation_duration_ns_base(cfg, from, to, base_ms)
-    if duration == 0u64 {
-        AnimationQueue.drop_entries(mut q, win)
-        AnimationQueue.remember(mut q, win, to)
-        return false
-    }
-    // Retarget: keep the newest transition only.
-    AnimationQueue.drop_entries(mut q, win)
-    q.entries.push(WindowAnimation { win, from, to, started_ns: now_ns, duration_ns: duration })
-    true
+    let border = AnimationQueue.presented_border(q, win, 0i32)
+    AnimationQueue.start_border(mut q, win, to, border, now_ns, cfg, base_ms)
 }
 
-/// One frame per active transition, dropping finished ones.
+/// One frame per active transition, dropping finished ones. Each frame
+/// carries the interpolated border width before the frame rectangle so the
+/// backend's Configure path uses the width that belongs to this frame.
 pub fn AnimationQueue.tick(mut q: AnimationQueue, now_ns: u64) -> Vec<Effect> {
     let fx: Vec<Effect> = []
     let keep: Vec<WindowAnimation> = []
@@ -421,13 +681,20 @@ pub fn AnimationQueue.tick(mut q: AnimationQueue, now_ns: u64) -> Vec<Effect> {
             let raw = elapsed.to_f64() / a.duration_ns.to_f64()
             if raw > 1.0 { 1.0 } else { raw }
         }
-        let rect = interpolate_rect(a.from, a.to, t)
+        let done = t >= 1.0
+        let rect = if done { a.to } else { interpolate_rect(a.from, a.to, t) }
+        let border = if done { a.to_border } else { interpolate_border(a.from_border, a.to_border, t) }
+        fx.push(.SetBorder { win: a.win, width: border })
         fx.push(.Configure { win: a.win, rect })
-        if t < 1.0 {
-            keep.push(a)
+        if !done {
+            let updated = a
+            updated.displayed_border = border
+            keep.push(updated)
             q.displayed.insert(a.win, rect)
+            q.placed_border.insert(a.win, border)
         } else {
             q.displayed.insert(a.win, a.to)
+            q.placed_border.insert(a.win, a.to_border)
         }
     }
     q.entries = move keep
@@ -717,15 +984,25 @@ fn animation_client_scratchpad_edge(rt: Runtime, win: u32) -> bool {
     }
 }
 
+/// Target border width from the live model (already mutated before the
+/// effect batch is enqueued).
+fn animation_client_border(rt: Runtime, win: u32) -> i32 {
+    match CoreState.client(rt.state, win) {
+        .Some(c) => border_width_clamped(c.border_width),
+        .None => 0i32,
+    }
+}
+
 /// Decide one Configure effect's animation policy. Returns true when the
-/// transition was queued (drop the immediate Configure), false when it should
-/// be applied immediately.
+/// transition was queued (drop the immediate Configure/SetBorder), false when
+/// it should be applied immediately.
 fn handle_configure_animation(
-    mut rt: Runtime, win: u32, rect: Rect, now_ns: u64, spawn_animation: bool,
-    decorative_show: bool,
+    mut rt: Runtime, win: u32, rect: Rect, border_width: i32, now_ns: u64,
+    spawn_animation: bool, decorative_show: bool,
 ) -> bool {
+    let target_border = border_width_clamped(border_width)
     if pointer_gesture_active(rt) {
-        AnimationQueue.forget(mut rt.animations, win)
+        AnimationQueue.cancel(mut rt.animations, win)
         AnimationQueue.remember(mut rt.animations, win, rect)
         return false
     }
@@ -734,22 +1011,28 @@ fn handle_configure_animation(
         // Fullscreen and hidden/off-tag windows skip the decorative entrance
         // (Rust run_spawn_animation fullscreen guard / Wayland unmapped skip).
         if animation_client_fullscreen(rt, win) || !animation_client_visible(rt, win) {
-            AnimationQueue.forget(mut rt.animations, win)
+            AnimationQueue.cancel(mut rt.animations, win)
             AnimationQueue.remember(mut rt.animations, win, rect)
             return false
         }
         let from = spawn_animation_start(rect)
-        let queued = AnimationQueue.start_from(
-            mut rt.animations, win, from, rect, now_ns, cfg, DEFAULT_ANIMATION_MS,
+        let from_border = AnimationQueue.presented_border(
+            rt.animations, win, target_border,
         )
-        return queued
+        return AnimationQueue.start_from_border(
+            mut rt.animations, win, from, rect, from_border, target_border,
+            now_ns, cfg, DEFAULT_ANIMATION_MS,
+        )
     }
     if decorative_show {
         let from = decorative_show_start(rect)
-        let queued = AnimationQueue.start_from(
-            mut rt.animations, win, from, rect, now_ns, cfg, DECORATIVE_SHOW_ANIMATION_MS,
+        let from_border = AnimationQueue.presented_border(
+            rt.animations, win, target_border,
         )
-        return queued
+        return AnimationQueue.start_from_border(
+            mut rt.animations, win, from, rect, from_border, target_border,
+            now_ns, cfg, DECORATIVE_SHOW_ANIMATION_MS,
+        )
     }
     let base_ms = DEFAULT_ANIMATION_MS
     let override_ms = AnimationQueue.take_duration_override(mut rt.animations, win)
@@ -762,7 +1045,9 @@ fn handle_configure_animation(
     } else if animation_client_fullscreen(rt, win) {
         base_ms = EMPHASIZED_ANIMATION_MS
     }
-    AnimationQueue.start_base_ms(mut rt.animations, win, rect, now_ns, cfg, base_ms)
+    AnimationQueue.start_border(
+        mut rt.animations, win, rect, target_border, now_ns, cfg, base_ms,
+    )
 }
 
 /// Process one tag-slide armed before the layout pass: every client that
@@ -792,17 +1077,37 @@ fn enqueue_tag_slide(mut rt: Runtime, now_ns: u64) {
         if c.geo.w <= 0i32 || c.geo.h <= 0i32 { continue }
         let target = c.geo
         let from = tag_slide_start(target, pending.direction)
-        let _ = AnimationQueue.start_from(
-            mut rt.animations, c.win, from, target, now_ns, rt.state.config.animations,
-            DEFAULT_ANIMATION_MS,
+        let target_border = border_width_clamped(c.border_width)
+        let from_border = AnimationQueue.presented_border(
+            rt.animations, c.win, target_border,
+        )
+        let _ = AnimationQueue.start_from_border(
+            mut rt.animations, c.win, from, target, from_border, target_border,
+            now_ns, rt.state.config.animations, DEFAULT_ANIMATION_MS,
         )
     }
 }
 
 /// Route Configure effects through the queue, returning what to apply now.
+/// The latest SetBorder in the batch is the target border for animated frames;
+/// a border that accompanies an animated Configure is withheld and replaced by
+/// the queue's per-frame interpolated SetBorder.
 pub fn enqueue_animations(mut rt: Runtime, fx: Vec<Effect>, now_ns: u64) -> Vec<Effect> {
     // The view change has already been arranged by the caller's layout pass.
     enqueue_tag_slide(mut rt, now_ns)
+    let border_targets: Map<u32, i32> = Map.new()
+    let configure_wins: Vec<u32> = []
+    for e in fx.view_of() {
+        match e.clone() {
+            .SetBorder { win, width } => {
+                border_targets.insert(win, border_width_clamped(width))
+            }
+            .Configure { win, rect: _ } => {
+                if !configure_wins.contains(win) { configure_wins.push(win) }
+            }
+            _ => {}
+        }
+    }
     let out: Vec<Effect> = []
     // Newly shown ordinary windows get Rust's decorative show transition.
     let show_pending: Vec<u32> = []
@@ -823,7 +1128,17 @@ pub fn enqueue_animations(mut rt: Runtime, fx: Vec<Effect>, now_ns: u64) -> Vec<
             _ => {}
         }
         match e.clone() {
+            .SetBorder { win, width } => {
+                if !configure_wins.contains(win) {
+                    AnimationQueue.note_border(mut rt.animations, win, width)
+                    out.push(e.clone())
+                }
+            }
             .Configure { win, rect } => {
+                let target_border = match border_targets.lookup(win) {
+                    .Some(width) => width,
+                    .None => animation_client_border(rt, win),
+                }
                 let spawn_animation = AnimationQueue.take_spawn_pending(mut rt.animations, win)
                 let decorative_show = if !spawn_animation && show_pending.contains(win) {
                     let kept: Vec<u32> = []
@@ -834,12 +1149,35 @@ pub fn enqueue_animations(mut rt: Runtime, fx: Vec<Effect>, now_ns: u64) -> Vec<
                     false
                 }
                 if !handle_configure_animation(
-                    mut rt, win, rect, now_ns, spawn_animation, decorative_show,
+                    mut rt, win, rect, target_border, now_ns,
+                    spawn_animation, decorative_show,
                 ) {
                     out.push(e.clone())
                 }
             }
             other => out.push(other.clone()),
+        }
+    }
+    // Re-emit a withheld target border when its Configure did not animate
+    // (disabled/speed/threshold/first-sight/gesture paths need the real width).
+    let emitted_borders: Vec<u32> = []
+    for e in fx.view_of() {
+        match e.clone() {
+            .SetBorder { win, width } => {
+                if configure_wins.contains(win)
+                    && !AnimationQueue.is_animating(rt.animations, win) {
+                    let latest = match border_targets.lookup(win) {
+                        .Some(w) => w,
+                        .None => width,
+                    }
+                    if width == latest && !emitted_borders.contains(win) {
+                        AnimationQueue.note_border(mut rt.animations, win, width)
+                        out.push(.SetBorder { win, width })
+                        emitted_borders.push(win)
+                    }
+                }
+            }
+            _ => {}
         }
     }
     // Floating new windows (and any manage path whose authoritative geometry
@@ -856,9 +1194,14 @@ pub fn enqueue_animations(mut rt: Runtime, fx: Vec<Effect>, now_ns: u64) -> Vec<
                     || !animation_client_visible(rt, win.clone()) {
                     AnimationQueue.remember(mut rt.animations, win.clone(), c.geo)
                 } else {
+                    let target_border = border_width_clamped(c.border_width)
+                    let from_border = AnimationQueue.presented_border(
+                        rt.animations, win.clone(), target_border,
+                    )
                     let from = spawn_animation_start(c.geo)
-                    let _ = AnimationQueue.start_from(
-                        mut rt.animations, win.clone(), from, c.geo, now_ns,
+                    let _ = AnimationQueue.start_from_border(
+                        mut rt.animations, win.clone(), from, c.geo,
+                        from_border, target_border, now_ns,
                         rt.state.config.animations, DEFAULT_ANIMATION_MS,
                     )
                 }
@@ -906,6 +1249,9 @@ pub fn animated_visibility_plan(rt: Runtime) -> Vec<VisibilityEntry> {
                 .Some(rect) => { entry.rect = rect },
                 .None => {}
             }
+            entry.border_width = AnimationQueue.presented_border(
+                rt.animations, entry.win, entry.border_width,
+            )
         }
         out.push(entry)
     }

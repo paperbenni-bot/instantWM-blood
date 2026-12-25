@@ -437,6 +437,42 @@ scratchpad content width/height 954x622).
 - **X11:** remains a direct detached `feh --bg-fill <path>` spawn matching Rust's external setter; UX residual to review: unlike Rust's shared `reap_child_async`, Blood's detached spawn path does not wait, so a short-lived `feh` can remain a zombie until WM exit. Rust has no wallpaper config field or named action; none added.
 - **UX sanity:** repeated rapid `instantwmctl wallpaper <path>` changes in a nested/DRM session leave one swaybg child on the latest path; switching wallpapers stops the previous helper; deleting swaybg leaves the WM running with an error log and the next request recovers once the binary exists. Native tests use a temp fake-swaybg script (no real swaybg needed).
 
+### Native border/framing animation follow-up (`wt/anim2`, base `3453c51`, Blood 0.0.22)
+
+- **Rust scope verified:** inspection of
+  `src/backend/wayland/compositor/window/animations/{mod,transition,offscreen}.rs`,
+  `render/borders.rs` and tree-wide animation code shows Rust's native motion
+  transitions interpolate geometry, border width, near/far surface anchors
+  and border-aware framing. There is **no opacity or scale animation** in
+  Rust (`alpha_modifier` is a client protocol state); none was added.
+- **UX sanity:** spawn/tag-slide/decorative-show/preview geometry stays as
+  before; border-changing transitions (snap/maximize, floating<->tiled,
+  fullscreen) now ease the border with the frame instead of snapping width at
+  event time, and the final frame matches the static model rect and border
+  exactly. Native runtime sequence (`runtime/animation_tests.blood`: border
+  frames through a recording Backend at t=0/28%/end + idle cleanup) and a real
+  X11 host geometry test (`backend/x11_backend_tests.blood`: SetBorder +
+  Configure frames produce matching X server geometry/border) pass. Floating
+  toggle now restores the preferred border before resolving/centering the
+  float rect (Rust `set_window_placement_from_policy` parity), avoiding a
+  geometry mismatch between border 0 and the restored width.
+- **Residual/UX questions:** (1) Rust's Smithay committed-size
+  far-anchor placement, offscreen-resize configure timing and
+  `WindowGeometrySync` acknowledgement bookkeeping are host-internal and are
+  not modeled; Blood's Wayland host applies configured content size/border
+  immediately and already uses the same outer-origin/content-size + border
+  ring conventions. Anchors are ported, stored and queryable
+  (`displayed_surface_location`), but normal host frames have committed ==
+  frame so the far offset is zero. (2) Ease-out rounding matches Rust, so a
+  default 3 px border can reach its target width before spatial progress ends
+  (3→0 already rounds to 0 halfway); this is faithful but visually subtle.
+  (3) X11 `SetBorder` re-applies cached geometry when width changes (one extra
+  Configure request on a changing-width frame); Wayland `wmwl_configure` still
+  emits per-size xdg configures every animation frame (pre-existing geometry
+  animation behavior; Rust's single mid-animation configure is a host C
+  residual outside this owner set).
+- **Failing-before / validation:** temporary behavior-disable (skip per-frame `SetBorder` and displayed-border visibility override, source restored) failed targeted `runtime/animation_tests.blood` at VM 3 failures (picked=34 executed=23 passed=20 refused=11) and native 5 failures (picked=34 executed=34 passed=29); `blood check` ok; release build ok; full VM picked=1525 executed=989 passed=989 refused=536 0 failures (exit 2); full native release under Xvfb picked=1525 executed=1513 passed=1513 refused=12 0 failures (exit 2). Logs: `/home/benjamin/stuff/.tmp/anim2-vm-final.log`, `/home/benjamin/stuff/.tmp/anim2-native-final.log`, `/home/benjamin/stuff/.tmp/anim2-failing-before-vm.log` and `/home/benjamin/stuff/.tmp/anim2-failing-before-native.log`. UX sanity capture of the release binary under Xvfb confirmed managed floating XTerm/XMessage borders=3, CSD Gtk3-demo border=0, bar and work-area checks (capture harness also saw unrelated environment `ins-welcome` windows).
+
 ## 5. Environment / cleanup
 
 All QA rigs (`x11_rig.sh`, `wl_rig.sh`) were stopped after capture; Xvfb

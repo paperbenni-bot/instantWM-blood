@@ -104,12 +104,12 @@ test "explicit animation origin queues from the supplied frame" {
     assert AnimationQueue.is_active(q)
     assert AnimationQueue.displayed_rect(q, 5u32) == Option<Rect>.Some(from)
     let at_start = AnimationQueue.tick(mut q, 1000u64)
-    match at_start[0].clone() {
+    match at_start[1].clone() {
         .Configure { win, rect } => { assert win == 5u32; assert rect == from }
         _ => assert false,
     }
     let mid = AnimationQueue.tick(mut q, 1000u64 + (DEFAULT_ANIMATION_MS * 1000000u64) / 2u64)
-    match mid[0].clone() {
+    match mid[1].clone() {
         .Configure { rect, .. } => {
             assert rect.y > from.y && rect.y < to.y
             assert rect.y == interpolate_rect(from, to, 0.5).y
@@ -117,7 +117,7 @@ test "explicit animation origin queues from the supplied frame" {
         _ => assert false,
     }
     let end = AnimationQueue.tick(mut q, 1000u64 + DEFAULT_ANIMATION_MS * 1000000u64)
-    match end[0].clone() {
+    match end[1].clone() {
         .Configure { rect, .. } => assert rect == to,
         _ => assert false,
     }
@@ -255,6 +255,300 @@ speed = 2.0
     assert template.contains("[animations]")
     assert template.contains("keyboard_placement_preview = true")
     assert template.contains("tiled_drag_preview = true")
+}
+
+// ---------------------------------------------------------------------------
+// Border-width interpolation, framed geometry and surface anchoring
+// (Rust compositor/window/animations/transition.rs)
+// ---------------------------------------------------------------------------
+
+test "border interpolation follows ease-out rounding for growth and shrink" {
+    assert interpolate_border(0i32, 0i32, 0.5) == 0i32
+    assert interpolate_border(3i32, 3i32, 0.5) == 3i32
+    assert interpolate_border(0i32, 4i32, 0.0) == 0i32
+    assert interpolate_border(0i32, 4i32, 1.0) == 4i32
+    assert interpolate_border(0i32, 4i32, -1.0) == 0i32
+    assert interpolate_border(0i32, 4i32, 2.0) == 4i32
+    // Eased progress at 0.5 is 0.875: 4*0.875=3.5 rounds half away from zero.
+    assert interpolate_border(0i32, 4i32, 0.5) == 4i32
+    // Shrinking 4->0 gives 0.5 at the same progress, which rounds to 1.
+    assert interpolate_border(4i32, 0i32, 0.5) == 1i32
+    // Quarter-turn checks both growth and shrink through the rounding path.
+    assert interpolate_border(0i32, 3i32, 0.25) == 2i32
+    assert interpolate_border(3i32, 0i32, 0.25) == 1i32
+    assert interpolate_border(0i32, 3i32, 0.75) == 3i32
+    assert interpolate_border(3i32, 0i32, 0.75) == 0i32
+}
+
+test "framed rect includes borders around the outer origin without shifting it" {
+    let frame = Rect { x: 10i32, y: 20i32, w: 100i32, h: 80i32 }
+    assert framed_rect(frame, 0i32) == frame
+    assert framed_rect(frame, 3i32) == Rect { x: 10i32, y: 20i32, w: 106i32, h: 86i32 }
+    assert framed_rect(frame, -4i32) == frame
+    assert border_width_clamped(-7i32) == 0i32
+    assert border_width_clamped(5i32) == 5i32
+}
+
+test "surface anchors choose the farther traveling border-adjusted edge" {
+    // Ties choose Near, including symmetric border growth.
+    assert axis_anchor(0i32, 100i32, 0i32, 0i32, 100i32, 0i32) == .Near
+    assert axis_anchor(0i32, 100i32, 0i32, 0i32, 100i32, 2i32) == .Near
+    // Border growth + content shrink: near edge travels 8, far edge 4.
+    assert axis_anchor(0i32, 100i32, 0i32, 4i32, 96i32, 4i32) == .Near
+    // Symmetric position with vertical growth anchors the far edge.
+    assert axis_anchor(0i32, 80i32, 0i32, 0i32, 90i32, 4i32) == .Far
+    let anchors = surface_anchors_between(
+        Rect { x: 0i32, y: 0i32, w: 100i32, h: 80i32 },
+        Rect { x: 4i32, y: 0i32, w: 96i32, h: 90i32 },
+        0i32, 4i32,
+    )
+    assert anchors.x == .Near
+    assert anchors.y == .Far
+    // A left/top move keeps the near edge; a right-only grow follows the far edge.
+    let moved = surface_anchors_between(
+        Rect { x: 20i32, y: 30i32, w: 100i32, h: 80i32 },
+        Rect { x: 50i32, y: 30i32, w: 100i32, h: 80i32 },
+        0i32, 0i32,
+    )
+    assert moved.x == .Near
+    assert moved.y == .Near
+    let grew = surface_anchors_between(
+        Rect { x: 20i32, y: 30i32, w: 100i32, h: 80i32 },
+        Rect { x: 20i32, y: 30i32, w: 140i32, h: 80i32 },
+        0i32, 0i32,
+    )
+    assert grew.x == .Far
+    assert grew.y == .Near
+}
+
+test "anchored surface location preserves near and far edges with borders" {
+    let frame = Rect { x: 20i32, y: 30i32, w: 100i32, h: 80i32 }
+    let near = SurfaceAnchors { x: .Near, y: .Near }
+    let far_x = SurfaceAnchors { x: .Far, y: .Near }
+    let committed = Size { w: 40i32, h: 30i32 }
+    let loc = anchored_surface_location(frame, committed, 4i32, near)
+    assert loc == Point { x: 24i32, y: 34i32 }
+    let far = anchored_surface_location(frame, committed, 4i32, far_x)
+    assert far == Point { x: 84i32, y: 34i32 }
+    // Far anchors pin the trailing content edge to the frame's content edge.
+    assert far.x + committed.w == frame.x + 4i32 + frame.w
+    // Zero and negative borders clamp to 0; committed==frame offsets vanish.
+    assert anchored_surface_location(
+        frame, Size { w: 100i32, h: 80i32 }, 0i32,
+        SurfaceAnchors { x: .Far, y: .Far },
+    ) == Point { x: 20i32, y: 30i32 }
+    assert anchored_surface_location(frame, committed, -6i32, near)
+        == Point { x: 20i32, y: 30i32 }
+}
+
+test "continuous anchors keep the retargeted surface location stable" {
+    let preferred = SurfaceAnchors { x: .Near, y: .Near }
+    let anchors = continuous_anchors(
+        preferred,
+        Rect { x: 0i32, y: 0i32, w: 120i32, h: 80i32 },
+        Size { w: 100i32, h: 80i32 },
+        0i32,
+        Point { x: 20i32, y: 0i32 },
+    )
+    assert anchors.x == .Far
+    assert anchors.y == .Near
+    // Equal distance preserves the preferred anchor.
+    assert closest_axis_anchor(0i32, 120i32, 120i32, 0i32, 0i32, .Far) == .Far
+}
+
+test "animation queue grows borders and emits SetBorder and Configure per frame" {
+    let q = AnimationQueue.new()
+    let cfg = AnimationsCfg.default()
+    let from = Rect { x: 0i32, y: 0i32, w: 100i32, h: 80i32 }
+    let to = Rect { x: 20i32, y: 10i32, w: 120i32, h: 90i32 }
+    AnimationQueue.remember(mut q, 5u32, from)
+    AnimationQueue.note_border(mut q, 5u32, 0i32)
+    let now = 1000u64
+    assert AnimationQueue.start_border(
+        mut q, 5u32, to, 4i32, now, cfg, DEFAULT_ANIMATION_MS,
+    )
+    assert q.entries.len() == 1u64
+    let animation = q.entries[0]
+    assert animation.from == from && animation.to == to
+    assert animation.from_border == 0i32
+    assert animation.to_border == 4i32
+    assert animation.displayed_border == 0i32
+    assert animation.anchors == surface_anchors_between(from, to, 0i32, 4i32)
+    assert AnimationQueue.presented_border(q, 5u32, 9i32) == 0i32
+
+    let start = AnimationQueue.tick(mut q, now)
+    assert start.len() == 2u64
+    match start[0].clone() {
+        .SetBorder { win, width } => { assert win == 5u32; assert width == 0i32 }
+        _ => assert false,
+    }
+    match start[1].clone() {
+        .Configure { win, rect } => { assert win == 5u32; assert rect == from }
+        _ => assert false,
+    }
+    assert AnimationQueue.is_active(q)
+
+    let mid_time = now + (DEFAULT_ANIMATION_MS * 1000000u64) / 2u64
+    let mid = AnimationQueue.tick(mut q, mid_time)
+    let mid_border = interpolate_border(0i32, 4i32, 0.5)
+    assert mid_border == 4i32
+    match mid[0].clone() {
+        .SetBorder { width, .. } => assert width == mid_border,
+        _ => assert false,
+    }
+    match mid[1].clone() {
+        .Configure { rect, .. } => assert rect == interpolate_rect(from, to, 0.5),
+        _ => assert false,
+    }
+    assert q.entries[0].displayed_border == mid_border
+    assert AnimationQueue.presented_border(q, 5u32, 9i32) == mid_border
+
+    let end_time = now + DEFAULT_ANIMATION_MS * 1000000u64
+    let finish = AnimationQueue.tick(mut q, end_time)
+    assert finish.len() == 2u64
+    match finish[0].clone() {
+        .SetBorder { win, width } => { assert win == 5u32; assert width == 4i32 }
+        _ => assert false,
+    }
+    match finish[1].clone() {
+        .Configure { win, rect } => { assert win == 5u32; assert rect == to }
+        _ => assert false,
+    }
+    assert !AnimationQueue.is_active(q)
+    assert q.entries.is_empty()
+    assert AnimationQueue.displayed_rect(q, 5u32) == Option<Rect>.Some(to)
+    assert AnimationQueue.presented_border(q, 5u32, 9i32) == 4i32
+    assert AnimationQueue.tick(mut q, end_time + 1000000000u64).is_empty()
+}
+
+test "animation queue shrinks borders to zero and finalizes exact geometry" {
+    let q = AnimationQueue.new()
+    let cfg = AnimationsCfg.default()
+    let from = Rect { x: 100i32, y: 100i32, w: 300i32, h: 200i32 }
+    let to = Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }
+    AnimationQueue.remember(mut q, 6u32, from)
+    AnimationQueue.note_border(mut q, 6u32, 7i32)
+    let now = 5000u64
+    assert AnimationQueue.start_border(
+        mut q, 6u32, to, 0i32, now, cfg, DEFAULT_ANIMATION_MS,
+    )
+    assert q.entries[0].from_border == 7i32
+    assert q.entries[0].to_border == 0i32
+    let start = AnimationQueue.tick(mut q, now)
+    match start[0].clone() {
+        .SetBorder { width, .. } => assert width == 7i32,
+        _ => assert false,
+    }
+    let mid_time = now + (DEFAULT_ANIMATION_MS * 1000000u64) / 2u64
+    let mid = AnimationQueue.tick(mut q, mid_time)
+    let expected_mid_border = interpolate_border(7i32, 0i32, 0.5)
+    assert expected_mid_border == 1i32
+    match mid[0].clone() {
+        .SetBorder { width, .. } => assert width == expected_mid_border,
+        _ => assert false,
+    }
+    match mid[1].clone() {
+        .Configure { rect, .. } => assert rect == interpolate_rect(from, to, 0.5),
+        _ => assert false,
+    }
+    let end_time = now + DEFAULT_ANIMATION_MS * 1000000u64
+    let finish = AnimationQueue.tick(mut q, end_time)
+    match finish[0].clone() {
+        .SetBorder { width, .. } => assert width == 0i32,
+        _ => assert false,
+    }
+    match finish[1].clone() {
+        .Configure { rect, .. } => assert rect == to,
+        _ => assert false,
+    }
+    assert !AnimationQueue.is_active(q)
+    assert AnimationQueue.displayed_rect(q, 6u32) == Option<Rect>.Some(to)
+    assert AnimationQueue.presented_border(q, 6u32, 9i32) == 0i32
+    // Overshooting the end still lands on the exact target and zero border.
+    assert AnimationQueue.start_from_border(
+        mut q, 6u32, from, to, 7i32, 0i32, now, cfg, DEFAULT_ANIMATION_MS,
+    )
+    let far_future = AnimationQueue.tick(mut q, now + DEFAULT_ANIMATION_MS * 4000000u64)
+    match far_future[1].clone() {
+        .Configure { rect, .. } => assert rect == to,
+        _ => assert false,
+    }
+    match far_future[0].clone() {
+        .SetBorder { width, .. } => assert width == 0i32,
+        _ => assert false,
+    }
+    assert !AnimationQueue.is_active(q)
+}
+
+test "border transition preserves explicit spawn origin and disabled policy" {
+    let cfg = AnimationsCfg.default()
+    let target = Rect { x: 40i32, y: 120i32, w: 300i32, h: 200i32 }
+    let q = AnimationQueue.new()
+    let start = spawn_animation_start(target)
+    assert AnimationQueue.start_from_border(
+        mut q, 7u32, start, target, 3i32, 3i32, 0u64, cfg, DEFAULT_ANIMATION_MS,
+    )
+    assert q.entries.len() == 1u64
+    assert q.entries[0].from_border == 3i32
+    assert q.entries[0].to_border == 3i32
+    assert q.entries[0].anchors.y == .Near
+    let _ = AnimationQueue.tick(mut q, DEFAULT_ANIMATION_MS * 1000000u64);
+    assert AnimationQueue.presented_border(q, 7u32, 0i32) == 3i32
+
+    // Disabled animations snap to the target and record the target border.
+    let off = AnimationsCfg.default()
+    off.enabled = false
+    let q2 = AnimationQueue.new()
+    let from = Rect { x: 0i32, y: 0i32, w: 100i32, h: 80i32 }
+    AnimationQueue.remember(mut q2, 8u32, from)
+    AnimationQueue.note_border(mut q2, 8u32, 1i32)
+    assert !AnimationQueue.start_border(
+        mut q2, 8u32, target, 5i32, 0u64, off, DEFAULT_ANIMATION_MS,
+    )
+    assert !AnimationQueue.is_active(q2)
+    assert AnimationQueue.displayed_rect(q2, 8u32) == Option<Rect>.Some(target)
+    assert AnimationQueue.presented_border(q2, 8u32, 0i32) == 5i32
+    assert AnimationQueue.tick(mut q2, 1000000000u64).is_empty()
+}
+
+test "same-target animation retargets its destination border without restart" {
+    let cfg = AnimationsCfg.default()
+    let from = Rect { x: 0i32, y: 0i32, w: 100i32, h: 80i32 }
+    let to = Rect { x: 40i32, y: 0i32, w: 100i32, h: 80i32 }
+    let q = AnimationQueue.new()
+    AnimationQueue.remember(mut q, 9u32, from)
+    AnimationQueue.note_border(mut q, 9u32, 0i32)
+    assert AnimationQueue.start_border(mut q, 9u32, to, 3i32, 1000u64, cfg, DEFAULT_ANIMATION_MS)
+    let started = q.entries[0].started_ns
+    assert AnimationQueue.start_border(mut q, 9u32, to, 1i32, 2000u64, cfg, DEFAULT_ANIMATION_MS)
+    assert q.entries.len() == 1u64
+    assert q.entries[0].started_ns == started
+    assert q.entries[0].from_border == 0i32
+    assert q.entries[0].to_border == 1i32
+    assert q.entries[0].anchors == surface_anchors_between(from, to, 0i32, 1i32)
+    // A border-only change with no geometry delta snaps immediately.
+    let q2 = AnimationQueue.new()
+    AnimationQueue.remember(mut q2, 9u32, to)
+    AnimationQueue.note_border(mut q2, 9u32, 3i32)
+    assert !AnimationQueue.start_border(mut q2, 9u32, to, 0i32, 0u64, cfg, DEFAULT_ANIMATION_MS)
+    assert !AnimationQueue.is_active(q2)
+    assert AnimationQueue.presented_border(q2, 9u32, 9i32) == 0i32
+}
+
+test "cancel keeps placed border while forget drops window border state" {
+    let cfg = AnimationsCfg.default()
+    let from = Rect { x: 0i32, y: 0i32, w: 100i32, h: 80i32 }
+    let to = Rect { x: 40i32, y: 0i32, w: 100i32, h: 80i32 }
+    let q = AnimationQueue.new()
+    AnimationQueue.remember(mut q, 4u32, from)
+    AnimationQueue.note_border(mut q, 4u32, 2i32)
+    assert AnimationQueue.start_border(mut q, 4u32, to, 5i32, 0u64, cfg, DEFAULT_ANIMATION_MS)
+    AnimationQueue.cancel(mut q, 4u32)
+    assert !AnimationQueue.is_active(q)
+    assert AnimationQueue.presented_border(q, 4u32, 9i32) == 2i32
+    AnimationQueue.note_border(mut q, 4u32, 5i32)
+    AnimationQueue.forget(mut q, 4u32)
+    assert AnimationQueue.presented_border(q, 4u32, 9i32) == 9i32
 }
 
 // ---------------------------------------------------------------------------
@@ -666,6 +960,322 @@ test "floating spawn without a configure effect still slides from the spawn orig
         )
         assert end == target
         assert !AnimationQueue.is_active(rt.animations)
+        Runtime.close(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native runtime sequence: border frames through the Backend effect seam
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy)
+pub struct AnimationEffectProbe {
+    pub configures: u64,
+    pub borders: u64,
+    pub last_configure_win: u32,
+    pub last_configure: Rect,
+    pub last_border_win: u32,
+    pub last_border: i32,
+}
+
+fn animation_effect_probe_empty() -> AnimationEffectProbe {
+    AnimationEffectProbe {
+        configures: 0u64,
+        borders: 0u64,
+        last_configure_win: 0u32,
+        last_configure: Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 },
+        last_border_win: 0u32,
+        last_border: 0i32,
+    }
+}
+
+priv layer AnimationEffectProbeBackend(
+    probe: view std.cell.Cell<AnimationEffectProbe>,
+): Backend needs { Backend } {
+    fn apply(effect: Effect) {
+        let cur = std.cell.Cell.get(probe)
+        match effect.clone() {
+            .Configure { win, rect } => {
+                let next = AnimationEffectProbe {
+                    configures: cur.configures + 1u64,
+                    borders: cur.borders,
+                    last_configure_win: win,
+                    last_configure: rect,
+                    last_border_win: cur.last_border_win,
+                    last_border: cur.last_border,
+                }
+                std.cell.Cell.set(probe, next)
+            }
+            .SetBorder { win, width } => {
+                let next = AnimationEffectProbe {
+                    configures: cur.configures,
+                    borders: cur.borders + 1u64,
+                    last_configure_win: cur.last_configure_win,
+                    last_configure: cur.last_configure,
+                    last_border_win: win,
+                    last_border: width,
+                }
+                std.cell.Cell.set(probe, next)
+            }
+            _ => {}
+        }
+    }
+    ..
+}
+
+fn animation_probe_visibility(rt: Runtime, win: u32) -> VisibilityEntry {
+    for entry in animated_visibility_plan(rt).view_of() {
+        if entry.win == win { return entry }
+    }
+    VisibilityEntry {
+        win, rect: Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 },
+        border_width: 0i32, position_on_reveal: false, visible: false,
+    }
+}
+
+test "runtime border animation emits SetBorder and Configure frames then idles" {
+    let probe = std.cell.Cell.new(animation_effect_probe_empty())
+    provide {
+        AnimationEffectProbeBackend(probe), FakeBackendLive,
+        std.sys.Host, DbusHost,
+    } {
+        let s = animation_fixture_state()
+        let c = Client.new(9u32)
+        let free = Rect { x: 120i32, y: 80i32, w: 300i32, h: 200i32 }
+        c.geo = free
+        c.tags = tag_raw(tag_single(1))
+        c.mode.placement = .Floating
+        c.border_width = 8i32
+        c.old_border_width = 8i32
+        let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+        fixture_select(mut s, 9u32)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        AnimationQueue.remember(mut rt.animations, 9u32, free)
+        AnimationQueue.note_border(mut rt.animations, 9u32, 8i32)
+
+        // Snap Left: geometry moves, border stays 8.
+        let now = 1000000000u64
+        let fx = snap_advance_state(mut rt.state, 9u32, .Left)
+        let target_left = fixture_client(rt.state.clone(), 9u32).geo
+        assert target_left != free
+        let out = enqueue_animations(mut rt, fx, now)
+        apply_effects_rt(mut rt, out)
+        assert rt.animations.entries.len() == 1u64
+        assert rt.animations.entries[0].from == free
+        assert rt.animations.entries[0].to == target_left
+        assert rt.animations.entries[0].from_border == 8i32
+        assert rt.animations.entries[0].to_border == 8i32
+        assert std.cell.Cell.get(probe).configures == 0u64
+        assert std.cell.Cell.get(probe).borders == 0u64
+
+        let frames0 = AnimationQueue.tick(mut rt.animations, now)
+        assert frames0.len() == 2u64
+        apply_effects_rt(mut rt, frames0)
+        let p0 = std.cell.Cell.get(probe)
+        assert p0.configures == 1u64 && p0.borders == 1u64
+        assert p0.last_configure_win == 9u32 && p0.last_configure == free
+        assert p0.last_border_win == 9u32 && p0.last_border == 8i32
+
+        let mid_time = now + (DEFAULT_ANIMATION_MS * 1000000u64) / 2u64
+        let mid_rect = interpolate_rect(free, target_left, 0.5)
+        let frames_mid = AnimationQueue.tick(mut rt.animations, mid_time)
+        apply_effects_rt(mut rt, frames_mid)
+        let pm = std.cell.Cell.get(probe)
+        assert pm.last_configure == mid_rect
+        assert pm.last_border == 8i32
+        let vis_mid = animation_probe_visibility(rt, 9u32)
+        assert vis_mid.rect == mid_rect
+        assert vis_mid.border_width == 8i32
+        assert vis_mid.visible
+
+        let end_time = now + DEFAULT_ANIMATION_MS * 1000000u64
+        let frames_end = AnimationQueue.tick(mut rt.animations, end_time)
+        apply_effects_rt(mut rt, frames_end)
+        let pe = std.cell.Cell.get(probe)
+        assert pe.last_configure == target_left
+        assert pe.last_border == 8i32
+        assert !AnimationQueue.is_active(rt.animations)
+        assert rt.animations.entries.is_empty()
+        assert AnimationQueue.displayed_rect(rt.animations, 9u32) == Option<Rect>.Some(target_left)
+        assert AnimationQueue.presented_border(rt.animations, 9u32, 0i32) == 8i32
+        let vis_end = animation_probe_visibility(rt, 9u32)
+        assert vis_end.rect == target_left && vis_end.border_width == 8i32
+        // Idle cleanup: no more frames, ticks or probe effects after completion.
+        let counts = std.cell.Cell.get(probe)
+        assert AnimationQueue.tick(mut rt.animations, end_time + 1000000000u64).is_empty()
+        apply_effects_rt(mut rt, [])
+        let idle = std.cell.Cell.get(probe)
+        assert idle.configures == counts.configures && idle.borders == counts.borders
+
+        // Snap Left again -> Maximized: border shrinks 8 -> 0.
+        let now2 = end_time + 10000000u64
+        let fx2 = snap_advance_state(mut rt.state, 9u32, .Left)
+        let target_max = fixture_client(rt.state.clone(), 9u32).geo
+        assert fixture_client(rt.state.clone(), 9u32).border_width == 0i32
+        let out2 = enqueue_animations(mut rt, fx2, now2)
+        apply_effects_rt(mut rt, out2)
+        assert rt.animations.entries.len() == 1u64
+        assert rt.animations.entries[0].from == target_left
+        assert rt.animations.entries[0].to == target_max
+        assert rt.animations.entries[0].from_border == 8i32
+        assert rt.animations.entries[0].to_border == 0i32
+        let before_shrink = std.cell.Cell.get(probe)
+        assert before_shrink.configures == counts.configures
+        assert before_shrink.borders == counts.borders
+
+        let shrink0 = AnimationQueue.tick(mut rt.animations, now2)
+        apply_effects_rt(mut rt, shrink0)
+        let ps0 = std.cell.Cell.get(probe)
+        assert ps0.last_configure == target_left && ps0.last_border == 8i32
+
+        let shrink_mid_time = now2 + (DEFAULT_ANIMATION_MS * 1000000u64) / 2u64
+        let shrink_mid_border = interpolate_border(8i32, 0i32, 0.5)
+        assert shrink_mid_border == 1i32
+        let shrink_mid_rect = interpolate_rect(target_left, target_max, 0.5)
+        let shrink_mid = AnimationQueue.tick(mut rt.animations, shrink_mid_time)
+        apply_effects_rt(mut rt, shrink_mid)
+        let psm = std.cell.Cell.get(probe)
+        assert psm.last_configure == shrink_mid_rect
+        assert psm.last_border == shrink_mid_border
+        let vis_shrink_mid = animation_probe_visibility(rt, 9u32)
+        assert vis_shrink_mid.rect == shrink_mid_rect
+        assert vis_shrink_mid.border_width == shrink_mid_border
+
+        let shrink_end_time = now2 + DEFAULT_ANIMATION_MS * 1000000u64
+        let shrink_end = AnimationQueue.tick(mut rt.animations, shrink_end_time)
+        apply_effects_rt(mut rt, shrink_end)
+        let pse = std.cell.Cell.get(probe)
+        assert pse.last_configure == target_max && pse.last_border == 0i32
+        assert !AnimationQueue.is_active(rt.animations)
+        assert AnimationQueue.presented_border(rt.animations, 9u32, 9i32) == 0i32
+        let vis_shrink_end = animation_probe_visibility(rt, 9u32)
+        assert vis_shrink_end.rect == target_max
+        assert vis_shrink_end.border_width == 0i32
+        assert AnimationQueue.tick(mut rt.animations, shrink_end_time + 1000000000u64).is_empty()
+
+        // Maximized + Right -> Right: border grows 0 -> 8 on a new target.
+        let now3 = shrink_end_time + 10000000u64
+        let fx3 = snap_advance_state(mut rt.state, 9u32, .Right)
+        let target_right = fixture_client(rt.state.clone(), 9u32).geo
+        assert fixture_client(rt.state.clone(), 9u32).border_width == 8i32
+        let out3 = enqueue_animations(mut rt, fx3, now3)
+        apply_effects_rt(mut rt, out3)
+        assert rt.animations.entries.len() == 1u64
+        assert rt.animations.entries[0].from == target_max
+        assert rt.animations.entries[0].to == target_right
+        assert rt.animations.entries[0].from_border == 0i32
+        assert rt.animations.entries[0].to_border == 8i32
+
+        let grow0 = AnimationQueue.tick(mut rt.animations, now3)
+        apply_effects_rt(mut rt, grow0)
+        let pg0 = std.cell.Cell.get(probe)
+        assert pg0.last_configure == target_max && pg0.last_border == 0i32
+
+        let grow_mid_time = now3 + (DEFAULT_ANIMATION_MS * 1000000u64) / 2u64
+        let grow_mid_border = interpolate_border(0i32, 8i32, 0.5)
+        assert grow_mid_border == 7i32
+        let grow_mid_rect = interpolate_rect(target_max, target_right, 0.5)
+        let grow_mid = AnimationQueue.tick(mut rt.animations, grow_mid_time)
+        apply_effects_rt(mut rt, grow_mid)
+        let pgm = std.cell.Cell.get(probe)
+        assert pgm.last_configure == grow_mid_rect
+        assert pgm.last_border == grow_mid_border
+
+        let grow_end_time = now3 + DEFAULT_ANIMATION_MS * 1000000u64
+        let grow_end = AnimationQueue.tick(mut rt.animations, grow_end_time)
+        apply_effects_rt(mut rt, grow_end)
+        let pge = std.cell.Cell.get(probe)
+        assert pge.last_configure == target_right && pge.last_border == 8i32
+        assert !AnimationQueue.is_active(rt.animations)
+        assert AnimationQueue.displayed_rect(rt.animations, 9u32) == Option<Rect>.Some(target_right)
+        assert AnimationQueue.presented_border(rt.animations, 9u32, 0i32) == 8i32
+        // Final frame matches the static model target and border exactly.
+        let client = fixture_client(rt.state.clone(), 9u32)
+        assert pge.last_configure == client.geo
+        assert pge.last_border == client.border_width
+        let vis_final = animation_probe_visibility(rt, 9u32)
+        assert vis_final.rect == client.geo
+        assert vis_final.border_width == client.border_width
+        assert AnimationQueue.tick(mut rt.animations, grow_end_time + 1000000000u64).is_empty()
+        Runtime.close(move rt)
+    }
+}
+
+test "runtime toggle floating restores and animates the border width" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = animation_fixture_state()
+        let c = Client.new(12u32)
+        let tiled = Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }
+        c.geo = tiled
+        c.tags = tag_raw(tag_single(1))
+        c.mode.placement = .Tiling
+        c.border_width = 0i32
+        c.old_border_width = 3i32
+        let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
+        fixture_select(mut s, 12u32)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        AnimationQueue.remember(mut rt.animations, 12u32, tiled)
+        AnimationQueue.note_border(mut rt.animations, 12u32, 0i32)
+
+        let now = 1000000000u64
+        let fx = handle_event(mut rt, .KeyPress {
+            keysym: XK_SPACE, mods: MOD_SUPER | MOD_SHIFT, code: 0u8,
+        })
+        let out = enqueue_animations(mut rt, fx, now)
+        let target = fixture_client(rt.state.clone(), 12u32).geo
+        assert fixture_client(rt.state.clone(), 12u32).mode.placement == .Floating
+        assert fixture_client(rt.state.clone(), 12u32).border_width == 3i32
+        assert target != tiled
+        let saw_immediate_configure = animation_fixture_configure_rect(out.clone(), 12u32).is_some()
+        let saw_immediate_border = false
+        for e in out.view_of() {
+            match e.clone() {
+                .SetBorder { win, .. } => if win == 12u32 { saw_immediate_border = true },
+                _ => {}
+            }
+        }
+        assert !saw_immediate_configure
+        assert !saw_immediate_border
+        assert rt.animations.entries.len() == 1u64
+        let animation = rt.animations.entries[0]
+        assert animation.from == tiled
+        assert animation.to == target
+        assert animation.from_border == 0i32
+        assert animation.to_border == 3i32
+        assert animation.anchors == surface_anchors_between(tiled, target, 0i32, 3i32)
+
+        let start = AnimationQueue.tick(mut rt.animations, now)
+        match start[0].clone() {
+            .SetBorder { win, width } => { assert win == 12u32; assert width == 0i32 }
+            _ => assert false,
+        }
+        match start[1].clone() {
+            .Configure { win, rect } => { assert win == 12u32; assert rect == tiled }
+            _ => assert false,
+        }
+        let quarter_time = now + (DEFAULT_ANIMATION_MS * 1000000u64) / 4u64
+        let quarter = interpolate_border(0i32, 3i32, 0.25)
+        let quarter_frames = AnimationQueue.tick(mut rt.animations, quarter_time)
+        match quarter_frames[0].clone() {
+            .SetBorder { width, .. } => assert width == quarter,
+            _ => assert false,
+        }
+        let end_time = now + DEFAULT_ANIMATION_MS * 1000000u64
+        let finish = AnimationQueue.tick(mut rt.animations, end_time)
+        match finish[0].clone() {
+            .SetBorder { width, .. } => assert width == 3i32,
+            _ => assert false,
+        }
+        match finish[1].clone() {
+            .Configure { rect, .. } => {
+                assert rect == fixture_client(rt.state.clone(), 12u32).geo
+            }
+            _ => assert false,
+        }
+        assert !AnimationQueue.is_active(rt.animations)
+        assert AnimationQueue.presented_border(rt.animations, 12u32, 9i32) == 3i32
+        assert AnimationQueue.displayed_rect(rt.animations, 12u32)
+            == Option<Rect>.Some(fixture_client(rt.state.clone(), 12u32).geo)
         Runtime.close(move rt)
     }
 }
