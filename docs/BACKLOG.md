@@ -8,7 +8,12 @@
   zone (with hysteresis/cooldown if needed), so slow motion or boundary jitter
   cannot re-trigger/oscillate. Regression tests must cover slow movement and
   boundary jitter, and define sane behavior when the pointer starts inside a
-  corner. Do not copy Rust's janky semantics.
+  corner. Do not copy Rust's janky semantics. **Implemented**: nested
+  activation (20x4) / keep (40x30) hysteresis, latch-per-entry, and startup
+  `HotCornerState.Unseen` silent latch until leave + deliberate re-entry; tests
+  `hot corner slow motion and boundary jitter cannot thrash`,
+  `hot corner startup inside corner latches silently until leave and reentry`,
+  native `hot corner at startup inside corner waits for leave and reentry`.
 
 ## Rust→Blood parity audit 2 follow-ups
 

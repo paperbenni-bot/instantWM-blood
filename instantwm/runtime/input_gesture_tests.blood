@@ -471,6 +471,95 @@ test "hot corner rearms on monitor jump without firing twice" {
     assert f3 == Option<u64>.Some(2u64)
 }
 
+test "hot corner startup inside corner latches silently until leave and reentry" {
+    let monitor = 1u64
+    // Starting inside activation latches without firing.
+    let (h1, f1) = HotCornerState.update(HotCornerState.Unseen, Option<u64>.Some(monitor), true, true)
+    assert f1.is_none()
+    assert h1 == HotCornerState.Latched { monitor_id: monitor }
+    // Staying inside (even re-crossing activation) stays quiet.
+    let (h2, f2) = HotCornerState.update(h1, Option<u64>.Some(monitor), true, true)
+    assert f2.is_none()
+    assert h2 == h1
+    // Leaving the keep zone arms normally; re-entering activation fires once.
+    let (h3, f3) = HotCornerState.update(h2, Option<u64>.Some(monitor), false, false)
+    assert f3.is_none()
+    assert h3 == HotCornerState.Ready
+    let (h4, f4) = HotCornerState.update(h3, Option<u64>.Some(monitor), true, true)
+    assert f4 == Option<u64>.Some(monitor)
+    assert h4 == HotCornerState.Latched { monitor_id: monitor }
+    // Starting inside the keep zone but outside activation also latches silently.
+    let (h5, f5) = HotCornerState.update(HotCornerState.Unseen, Option<u64>.Some(monitor), false, true)
+    assert f5.is_none()
+    assert h5 == HotCornerState.Latched { monitor_id: monitor }
+    // Starting outside becomes Ready and behaves normally.
+    let (h6, f6) = HotCornerState.update(HotCornerState.Unseen, Option<u64>.Some(monitor), false, false)
+    assert f6.is_none()
+    assert h6 == HotCornerState.Ready
+}
+
+test "hot corner slow motion and boundary jitter cannot thrash" {
+    let monitor = Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }
+    let zones = top_right_zones(monitor)
+    let state = HotCornerState.Ready
+    let fires: u64 = 0u64
+    // Slow approach plus jitter around the activation boundary: only the first
+    // crossing of the activation edge fires.
+    let samples: Vec<(i32, i32)> = [
+        (700, 300), (770, 10), (779, 2), (779, 2), (780, 2),
+        (779, 2), (780, 2), (779, 1), (781, 3), (790, 4),
+        (760, 29), (790, 29),
+    ]
+    for (x, y) in samples.view_of() {
+        let p = Point { x: x.clone(), y: y.clone() }
+        let (next, fired) = HotCornerState.update(
+            state, Option<u64>.Some(1u64),
+            Rect.contains_point(zones.activation, p),
+            Rect.contains_point(zones.keep, p),
+        )
+        state = next
+        match fired { .Some(_) => fires += 1u64, .None => {} }
+    }
+    assert fires == 1u64
+    assert state == HotCornerState.Latched { monitor_id: 1u64 }
+    // Slow vertical jitter around the keep-zone bottom edge at x=790:
+    // leaving (y=30) rearms, coming back inside keep without reaching the
+    // activation strip does not fire, and only a deliberate move back to y<=4
+    // fires again.
+    let after_keep_leave: Vec<(i32, i32)> = [
+        (790, 30), (790, 29), (790, 30), (790, 29),
+        (790, 4), (790, 3), (790, 30), (790, 29),
+    ]
+    for (x, y) in after_keep_leave.view_of() {
+        let p = Point { x: x.clone(), y: y.clone() }
+        let (next, fired) = HotCornerState.update(
+            state, Option<u64>.Some(1u64),
+            Rect.contains_point(zones.activation, p),
+            Rect.contains_point(zones.keep, p),
+        )
+        state = next
+        match fired { .Some(_) => fires += 1u64, .None => {} }
+    }
+    assert fires == 2u64
+    // Jitter around the right keep boundary without reaching the activation
+    // strip cannot fire.
+    let edge_jitter: Vec<(i32, i32)> = [
+        (759, 15), (760, 15), (759, 15), (760, 20), (759, 25),
+        (760, 15), (759, 15), (760, 15),
+    ]
+    for (x, y) in edge_jitter.view_of() {
+        let p = Point { x: x.clone(), y: y.clone() }
+        let (next, fired) = HotCornerState.update(
+            state, Option<u64>.Some(1u64),
+            Rect.contains_point(zones.activation, p),
+            Rect.contains_point(zones.keep, p),
+        )
+        state = next
+        match fired { .Some(_) => fires += 1u64, .None => {} }
+    }
+    assert fires == 2u64
+}
+
 // ---------------------------------------------------------------------------
 // Runtime pointer sequences
 // ---------------------------------------------------------------------------
@@ -715,6 +804,8 @@ test "hot corner motion toggles edge scratchpad once per entry on corner monitor
             Option<EdgeDirection>.Some(.Top), content,
         )
         let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        // Mark the latch armed (the dedicated startup test covers Unseen).
+        rt.state.hot_corner = HotCornerState.Ready
         // First entry in monitor 1's top-right corner hides the visible pad.
         let fx_hide = handle_event(mut rt, .Motion { x: 790i32, y: 2i32 })
         assert CoreState.has_pending_scratchpad_hide(rt.state.clone(), 7u32)
@@ -744,6 +835,43 @@ test "hot corner motion toggles edge scratchpad once per entry on corner monitor
         assert !gesture_effects_have_warp(fx_show.clone())
         match gesture_effects_matching_configure(fx_show, 7u32) {
             .Some(rect) => assert rect.x >= 800i32,
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
+test "hot corner at startup inside corner waits for leave and reentry" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let s = gesture_fixture_state(false)
+        let c = Client.new(7u32)
+        c.tags = tag_raw(tag_single(1))
+        c.geo = Rect { x: 100, y: 100, w: 200, h: 150 }
+        let _ = Model.add_client(mut s.model, 1u64, move c)
+        let content = CoreState.visible_content_rect(s.clone())
+        let _ = promote_to_scratchpad(
+            mut s.model, 7u32, DEFAULT_EDGE_SCRATCHPAD_NAME.clone(),
+            Option<EdgeDirection>.Some(.Top), content,
+        )
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        assert rt.state.hot_corner == HotCornerState.Unseen
+        // First sample is already inside the corner: latch silently, no toggle.
+        let fx_inside = handle_event(mut rt, .Motion { x: 790i32, y: 2i32 })
+        assert !CoreState.has_pending_scratchpad_hide(rt.state.clone(), 7u32)
+        assert !gesture_effects_have_configure(fx_inside, 7u32)
+        assert rt.state.hot_corner == HotCornerState.Latched { monitor_id: 1u64 }
+        // Jitter inside the keep zone stays quiet.
+        let _ = handle_event(mut rt, .Motion { x: 790i32, y: 20i32 })
+        let _ = handle_event(mut rt, .Motion { x: 770i32, y: 5i32 })
+        assert !CoreState.has_pending_scratchpad_hide(rt.state.clone(), 7u32)
+        // Leaving the keep zone re-arms; re-entering activation fires.
+        let _ = handle_event(mut rt, .Motion { x: 759i32, y: 10i32 })
+        assert rt.state.hot_corner == HotCornerState.Ready
+        assert !CoreState.has_pending_scratchpad_hide(rt.state.clone(), 7u32)
+        let fx_fire = handle_event(mut rt, .Motion { x: 790i32, y: 2i32 })
+        assert CoreState.has_pending_scratchpad_hide(rt.state.clone(), 7u32)
+        match gesture_effects_matching_configure(fx_fire, 7u32) {
+            .Some(rect) => assert rect.y < 0i32,
             .None => assert false,
         }
         Runtime.close(move rt)

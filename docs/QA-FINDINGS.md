@@ -316,7 +316,7 @@ design decision). Severity is user impact.
     floating lens and `finish_move_drop` commits `SnapPosition.Left/Right`
     (saving free geometry, configuring the half-screen target); corner snap
     targets are not part of Rust `resolve_move_drop` (no corner drag snap
-    exists to wire). (c) `wt/input2` wires hot corners (`update_overlay_hot_corner`
+    exists to wire). (c) `wt/input2` wires hot corners (`update_overlay_hot_corner`, latched with 20x4/40x30 hysteresis and startup-silent `Unseen` state so slow motion/jitter cannot thrash; tests `hot corner slow motion and boundary jitter cannot thrash` and startup-inside pure/native tests
     in runtime motion) to toggle the default edge scratchpad on the corner
     monitor without pointer warp (`toggle_edge_scratchpad_on_monitor`), firing
     once per entry and reversing pending edge hides. Animation part fixed as
