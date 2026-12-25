@@ -1,5 +1,15 @@
 # Queued work
 
+## Confirmed UX decisions for the user
+
+- **Hot corners (M8)**: the Rust implementation was janky (slow cursor motion
+  at/around a corner caused repeated thrashing). Blood must trigger the corner
+  action exactly once on entry and latch until the pointer leaves the corner
+  zone (with hysteresis/cooldown if needed), so slow motion or boundary jitter
+  cannot re-trigger/oscillate. Regression tests must cover slow movement and
+  boundary jitter, and define sane behavior when the pointer starts inside a
+  corner. Do not copy Rust's janky semantics.
+
 ## Rust→Blood parity audit 2 follow-ups
 
 Source: `docs/RUST-PARITY-AUDIT-2.md` (function/behaviour audit at Blood
