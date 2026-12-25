@@ -137,3 +137,17 @@ The largest gains came from borrowing the split tree and focus state.
 Focus commit was essentially unchanged. The bounded tests cover pixel
 partitioning, modal graphs and animation lifecycle transitions. They
 cannot establish equivalence for arbitrary trees or event sequences.
+
+## Pointer targeting
+
+Run `blood bench --db ../.blood --samples 7 --warmup-ms 60 --min-ms 80 -k pointer_targets bench/focus_bench.blood`
+from the package. One iteration checks eight tile centres and one desktop
+point. Local median time fell from 5,993 to 289 ns per sweep when only
+overlapping clients and overview cards needed a stack projection. This
+measures Blood root lookup alone. It excludes native event dispatch, the
+Wayland surface tree and the overlapping case.
+
+The [pointer model](../runtime/visibility_model_tests.blood) checks both
+single and overlapping hits in 64 configurations. Each trace switches
+tags and back, then removes one window. It varies creation order, requested
+focus, fullscreen, sticky and hidden state, and which window is removed.

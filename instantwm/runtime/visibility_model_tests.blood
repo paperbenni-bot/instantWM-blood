@@ -92,3 +92,80 @@ test "frame visibility exhausts every combination of seven presentation conditio
     assert space.is_exhausted()
     assert space.states_len() == 128u64
 }
+
+// Cross the tag and focus transactions with the actual stack and pointer
+// lookup. A tile on both tags guarantees a focusable survivor on removal.
+@derive(std.Copy)
+pub struct PointerStackModel {}
+
+impl verify.Model<u32, u32> for PointerStackModel {
+    fn init(_model: Self, mut out: Vec<u32>) { out.push(0u32) }
+
+    fn actions(_model: Self, _state: u32, mut out: Vec<u32>) {
+        for bit in 0u32..6u32 { out.push(1u32 << bit) }
+    }
+
+    fn step(_model: Self, state: u32, action: u32) -> Option<u32> {
+        .Some(state ^ action)
+    }
+
+    fn check(_model: Self, state: u32, mut broken: Vec<verify.FailureId>) {
+        let fullscreen = state & 1u32 != 0
+        let sticky = state & 2u32 != 0
+        let hidden = state & 4u32 != 0
+        let tile_first = state & 8u32 != 0
+        let focus_tile = state & 16u32 != 0
+        let destroy_tile = state & 32u32 != 0
+        let core = fixture_state_bar(2u32, FX_RECT_800, 30i32)
+        let tile = Client.new(10u32)
+        tile.tags = 3u32
+        tile.geo = Rect { x: 0, y: 30, w: 600, h: 400 }
+        if fullscreen { tile.mode = ClientMode.enter_real_fullscreen(tile.mode) }
+        let floating = Client.new(20u32)
+        floating.tags = 1u32
+        floating.mode.placement = .Floating
+        floating.geo = Rect { x: 100, y: 100, w: 200, h: 120 }
+        floating.is_hidden = hidden
+        floating.is_sticky = sticky
+        if tile_first {
+            let _ = core.model.add_client(1u64, move tile)
+            let _ = core.model.add_client(1u64, move floating)
+        } else {
+            let _ = core.model.add_client(1u64, move floating)
+            let _ = core.model.add_client(1u64, move tile)
+        }
+        let requested = if focus_tile { 10u32 } else { 20u32 }
+        let _ = focus_resolve_commit(mut core, 1u64, .Some(requested))
+        let inside = Point { x: 150, y: 150 }
+        let outside = Point { x: 750, y: 500 }
+        for tags in [1u32, 2u32, 1u32] {
+            let _ = view_tags_state(mut core, 1u64, tags, 2u32)
+            let visible = !hidden && (sticky || tags == 1u32)
+            let stack: Vec<u32> = if !visible { [10u32] }
+                else if fullscreen { [20u32, 10u32] } else { [10u32, 20u32] }
+            let expected = if visible && !fullscreen { 20u32 } else { 10u32 }
+            let edge: Option<u32> = if fullscreen { .Some(10u32) } else { .None }
+            if z_order_projection(core.model, 1u64) != stack
+                || client_at_root(core, inside) != .Some(expected)
+                || client_at_root(core, outside) != edge
+                || !stack.contains(core.selected_window() ?? 0u32) {
+                broken.push(verify.FailureId.invariant("view", verify.FailureKind.Custom("stack-hit-focus")))
+            }
+        }
+        let removed = if destroy_tile { 10u32 } else { 20u32 }
+        let _ = unmanage_client(mut core, removed)
+        let survivor: Option<u32> = if !destroy_tile { .Some(10u32) }
+            else if hidden { .None } else { .Some(20u32) }
+        if client_at_root(core, inside) != survivor || core.selected_window() != survivor
+            || z_order_projection(core.model, 1u64).contains(removed) {
+            broken.push(verify.FailureId.invariant("unmanage", verify.FailureKind.Custom("survivor")))
+        }
+    }
+}
+
+test "pointer stack and focus agree across tag switches and destruction" {
+    let spec = verify.spec<PointerStackModel, u32, u32>(PointerStackModel {})
+    let space = spec.explore(.{ name: "pointer_stack" })
+    assert space.is_exhausted()
+    assert space.states_len() == 64u64
+}
