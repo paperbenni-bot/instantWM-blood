@@ -740,3 +740,113 @@ live extreme popup test.
 - Release build: `ok: built instantwm.main -> instantwm` (first attempt hit a
   shared-store concurrent ownership race; retry succeeded, log
   `/home/benjamin/stuff/.tmp/proto4-build.log`).
+
+
+## Subsurface, cursor and session-lock residual wave (branch `wt/proto5`, base `3453c51`, Blood 0.0.22)
+
+Worktree `/home/benjamin/stuff/.worktrees/proto5`; all Blood commands used
+`--db /home/benjamin/stuff/instantWM-blood/.blood` and
+`TMPDIR=/home/benjamin/stuff/.tmp`. Edited owned files only:
+`wayland_surface.c`, `wayland_core.c`, `wayland_host.h`, `wayland_render.c`,
+`wayland_input.c`, `wayland_hostwin.c`, new `wayland_subsurface_tests.c` +
+`package.blood`, `wayland_cursor_tests.c`, `backend/wayland_tests.blood`,
+`backend/wayland_cursor_tests.blood`, docs/QA/PARITY/PROTOCOLS. Unowned files
+(`wayland_touch.c`, `wayland_tablet.c`, `wayland_input_ext.c`,
+`wayland_desktop.c`, `wayland_xdg.c`, etc.) were not modified.
+
+### Fixed
+
+- **Subsurface synchronized commits + stacking (ADVERSARIAL §4 item 1):**
+  per-surface cache of committed state for effectively synchronized
+  subsurfaces (own sync flag or synchronized parent chain; recursive rule);
+  cached state applies atomically when parent state applies, desynchronized
+  commits and `set_desync` (when parent chain is desynced) apply immediately;
+  child addition, `set_position` and `place_above`/`place_below` are
+  double-buffered on the parent; committed child order includes children below
+  the parent and sibling reorder consumed by draw/hit testing; destroy/unmap/
+  parent-destroy ordering safe. Pixel/state tests cover sync invisible until
+  parent commit, pending geometry, desync immediate, NULL-attach sync hide,
+  nested sync (grandchild + child commits wait for root), unmap/remap and
+  parent-destroy with cached child; stacking tests cover sibling reorder,
+  below-parent and above-parent order/visibility.
+- **Recursive subsurface hit testing/routing (item 2):** recursive tree hit
+  test with parent-relative coordinates, per-subsurface committed input region
+  intersection (partial + empty), root clipping/stack order, layer/popup/lock
+  priority preserved, actual hit surface returned for pointer enter/motion/
+  button and touch delivery with surface-local coordinates, root window id
+  retained for WM events (`window_at` climbs root). Subsurfaces receive unique
+  ids on role creation so per-contact touch tracking resolves them. Test covers
+  pointer enter/motion/button WM id, partial/empty/reset input regions, sibling
+  restack, nested grandchild, touch down/motion/up with local coords.
+- **Cursor residuals (items from `wt/cursor`/WL2):**
+  `wl_surface.attach` x/y (and `wl_surface.offset`, v5+ with non-zero attach
+  raising `invalid_offset`) commit deltas decrement the active client cursor
+  hotspot, with accumulation across commits and reset by fresh `set_cursor`
+  (Smithay/Anvil semantics; clamps at draw/export). Cursor surface subsurfaces
+  are rendered at cursor position in committed stack order with offsets, sync
+  commits only apply on cursor-parent commit, and `host_cursor_rgba` exports the
+  composited shm/solid tree bounding box. Native tests added for attach x/y
+  decrement/accumulation/reset/clamp/export and cursor subsurface tree
+  sync/offset/stacking/pixels/export; existing 5 cursor tests still pass.
+- **Session-lock destruction regression (item 10):** raw client proxies
+  (`wl_proxy_marshal_flags` + registry bind to `ext_session_lock_manager_v1`,
+  no vendored client header) drive four destruction orders: lock-surface role
+  resource then wl_surface; wl_surface then stale role resource; lock object
+  destroy while surface/resource live; abrupt client disconnect while locked.
+  Asserts `h->lock_focus`, `h->session_lock` and `session_locked` clear and no
+  crash/stale pointer; no production code change was needed beyond existing
+  `surface_free` hardening.
+
+### Failing-before evidence
+
+Temporary behavior-disable probes (sources restored; log
+`/home/benjamin/stuff/.tmp/proto5-failing-before.log`):
+- forcing `surface_effectively_sync() = 0` -> sync test fails stage 2
+  (cached child state expected invisible);
+- disabling `place_above`/`place_below` reorder -> stack test fails stage 2;
+- disabling subsurface tree descent in `surface_tree_hit_at` -> hit test fails
+  stage 1;
+- disabling cursor attach-offset hotspot decrement -> cursor attach test fails
+  ("attach x/y hotspot decrement wrong");
+- disabling cursor subtree draw -> cursor subsurface test fails stage 3
+  ("cursor subsurface offset/placement wrong");
+- removing `h->lock_focus = NULL` on surface destroy -> lock test fails mode 1.
+
+### Final validation (`wt/proto5`)
+
+- `blood check`: **ok**
+- Target native tests: `wayland subsurface` 3/3 passed;
+  `wayland client cursor` 7/7 passed; lock destroy test passed.
+- Full VM (`blood test --engine vm`): picked=1518, executed=979, passed=979,
+  failed=0, skipped=0, refused=539 (exit status 2 expected; log
+  `/home/benjamin/stuff/.tmp/proto5-vm-full.log`).
+- Full native release under Xvfb: picked=1518, executed=1506, passed=1506,
+  failed=0, skipped=0, refused=12 (exit status 2 expected; log
+  `/home/benjamin/stuff/.tmp/proto5-native-full.log`).
+- Release build: `ok: built instantwm.main -> instantwm` (log
+  `/home/benjamin/stuff/.tmp/proto5-build.log`).
+- UX sanity gate (`/home/benjamin/stuff/.tmp/nested_rig.sh` with the release
+  binary under Xvfb 1600x900 + weston nested, launching `foot` (CSD subsurface
+  shells) and `weston-terminal`): both stayed alive; 1600x900 screenshot
+  captured (`/home/benjamin/stuff/.tmp/rig-1088694/shots/ux.png`, 93 KB, 6971
+  distinct colours); wm.log showed only expected libEGL/MESA/ZINK warnings.
+
+### Remaining residuals / UX questions
+
+- dmabuf cursor capture export unsupported (dmabuf cursor buffers render in
+  scene but `host_cursor_rgba`/cursor sessions still require shm/solid);
+- cursor capture snapshots/hotspots/positions remain logical and raw-oriented
+  on scale>1/rotated outputs (same wlrender capture residual);
+- same-buffer cursor re-attach before commit hides that frame;
+- WM non-default cursor shape does not override a focused client cursor
+  (confirm UX; Rust `icon_override` differs);
+- focus leave/re-enter shows the last stored client cursor without a fresh
+  `set_cursor` (new `set_cursor` still needs new enter serial);
+- WM touch-capture mode auto-delivers touches hitting a subsurface of a
+  toplevel (actual child/client/local coords still correct, but bypasses WM
+  gesture claim) because unowned `wayland_touch.c` checks target role;
+- non-cursor WM-managed surfaces store attach x/y deltas but WM geometry does
+  not relocate on them; synchronized viewport/fifo/commit-timing staging is
+  accumulated per commit rather than queued per commit; invalid place
+  references are ignored (existing adversarial compatibility) instead of
+  `BAD_SURFACE`.

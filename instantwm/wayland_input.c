@@ -277,6 +277,7 @@ void layer_focus_reconcile(WmwlHost *h) {
      * generation once per tick (also while a session lock is active) so
      * texture invalidation, redraw and image-capture cursor changes follow. */
     cursor_surface_sync(h, 1);
+    surface_sync_origins(h);
     if (h->session_lock != NULL && h->session_lock->active) return;
     /* Layer arrangement (size configures, placement) runs on the same tick:
      * a layer maps or resizes on buffer commit, which has no hook here. */
@@ -476,8 +477,10 @@ void pointer_focus_update(WmwlHost *h, int motion) {
                 h->leave_null_attempts++;
             }
             if (want != NULL) {
-                p->sx = h->pointer_x - (want->sx - surface_geo_x(want));
-                p->sy = h->pointer_y - (want->sy - surface_geo_y(want));
+                int32_t ox = 0, oy = 0;
+                surface_origin(want, &ox, &oy);
+                p->sx = h->pointer_x - (double)ox;
+                p->sy = h->pointer_y - (double)oy;
                 wl_pointer_send_enter(p->resource, serial, want->resource,
                                      wl_fixed_from_double(p->sx), wl_fixed_from_double(p->sy));
                 p->enter_serial = serial;
@@ -487,8 +490,10 @@ void pointer_focus_update(WmwlHost *h, int motion) {
             p->focused = want;
         } else if (want != NULL && motion) {
             uint32_t time = now_ms();
-            p->sx = h->pointer_x - (want->sx - surface_geo_x(want));
-            p->sy = h->pointer_y - (want->sy - surface_geo_y(want));
+            int32_t ox = 0, oy = 0;
+            surface_origin(want, &ox, &oy);
+            p->sx = h->pointer_x - (double)ox;
+            p->sy = h->pointer_y - (double)oy;
             wl_pointer_send_motion(p->resource, time, wl_fixed_from_double(p->sx), wl_fixed_from_double(p->sy));
             if (wl_resource_get_version(p->resource) >= 5) wl_pointer_send_frame(p->resource);
         }
@@ -502,7 +507,8 @@ void pointer_button_send(WmwlHost *h, uint32_t button, int pressed) {
     /* A press on an interactive layer menu (or away from an on-demand one)
      * updates the layer keyboard owner before the button is delivered. */
     if (pressed && h->session_lock == NULL && h->popup_grab == NULL) {
-        WmwlSurface *under = surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
+        WmwlSurface *hit = surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
+        WmwlSurface *under = surface_root(hit);
         if (under != NULL && under->role == WM_ROLE_LAYER) {
             layer_focus_user_request(h, under);
         }
@@ -730,17 +736,38 @@ void cursor_presentation_changed(WmwlHost *h) {
     host_ensure_cursor(h);
 }
 
-void cursor_surface_sync(WmwlHost *h, int notify_capture) {
-    if (h == NULL || h->client_cursor_mode != 1 || h->client_cursor_surface == NULL)
-        return;
-    WmwlSurface *s = h->client_cursor_surface;
-    if (s->commit_gen == h->client_cursor_commit_gen) return;
-    h->client_cursor_commit_gen = s->commit_gen;
+/* Hash of commit generations in the cursor surface tree so child subsurface
+ * commits invalidate textures/capture just like main-surface commits. */
+static uint32_t cursor_tree_signature(WmwlSurface *s) {
+    if (s == NULL) return 0;
+    uint32_t sig = ((uint32_t)s->commit_gen * 2654435761u) ^ (uint32_t)(uintptr_t)s;
+    WmwlSurface *child;
+    wl_list_for_each(child, &s->subsurfaces, link_sub) {
+        uint32_t cs = cursor_tree_signature(child);
+        sig = (sig ^ (cs + 0x9e3779b9u + (sig << 6) + (sig >> 2)));
+    }
+    return sig != 0 ? sig : 1u;
+}
+
+static void cursor_tree_invalidate(WmwlSurface *s) {
+    if (s == NULL) return;
     WmwlBuffer *b = cursor_surface_committed_buffer(s);
     if (b != NULL && b->tex_valid) {
         b->tex_valid = 0;
         b->tex_commit_gen = s->commit_gen;
     }
+    WmwlSurface *child;
+    wl_list_for_each(child, &s->subsurfaces, link_sub) cursor_tree_invalidate(child);
+}
+
+void cursor_surface_sync(WmwlHost *h, int notify_capture) {
+    if (h == NULL || h->client_cursor_mode != 1 || h->client_cursor_surface == NULL)
+        return;
+    WmwlSurface *s = h->client_cursor_surface;
+    uint32_t sig = cursor_tree_signature(s);
+    if ((uint32_t)h->client_cursor_commit_gen == sig) return;
+    h->client_cursor_commit_gen = (int)sig;
+    cursor_tree_invalidate(s);
     mark_dirty(h);
     if (notify_capture) image_capture_cursor_changed(h);
 }
@@ -830,7 +857,7 @@ static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res
     h->client_cursor_hot_y = hot_y;
     if (h->client_cursor_surface != s) {
         cursor_set_surface_listener(h, s);
-        h->client_cursor_commit_gen = s->commit_gen;
+        h->client_cursor_commit_gen = (int)cursor_tree_signature(s);
     }
     cursor_presentation_changed(h);
 }
@@ -930,8 +957,10 @@ static void seat_get_pointer(struct wl_client *client, struct wl_resource *res, 
     if (under != NULL && surface_client(under) == client) {
         uint32_t serial = wl_display_next_serial(h->display);
         p->focused = under;
-        p->sx = h->pointer_x - (under->sx - surface_geo_x(under));
-        p->sy = h->pointer_y - (under->sy - surface_geo_y(under));
+        int32_t ox = 0, oy = 0;
+        surface_origin(under, &ox, &oy);
+        p->sx = h->pointer_x - (double)ox;
+        p->sy = h->pointer_y - (double)oy;
         wl_pointer_send_enter(r, serial, under->resource,
                              wl_fixed_from_double(p->sx), wl_fixed_from_double(p->sy));
         p->enter_serial = serial;

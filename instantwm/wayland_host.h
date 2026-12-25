@@ -508,6 +508,8 @@ struct WmwlSurface {
     int32_t bw, bh;           /* buffer size */
     int32_t buffer_scale;
     int32_t buffer_transform; /* wl_output_transform, 0..7 (stored, rendering TODO) */
+    int buffer_scale_pending_valid, buffer_transform_pending_valid;
+    int32_t buffer_scale_pending, buffer_transform_pending;
     /* wl_surface.set_input_region: double-buffered. Unset means infinite;
      * an explicit region with zero rectangles rejects all input events. */
     int input_region_set;
@@ -587,9 +589,71 @@ struct WmwlSurface {
     int popup_grabbed;
     int popup_configured;
 
-    /* subsurface */
+    /* subsurface
+     * wl_subsurface position/stacking state is pending until the parent's
+     * state is applied: the committed child list (subsurfaces, bottom to top)
+     * is rebuilt from sub_pending_children; sub_parent_below counts committed
+     * children below the parent surface (children may also sit below it).
+     * Synchronized (or recursively synchronized) children cache their commit
+     * state in the sub_cached_* fields and apply it when the parent applies
+     * state (see wayland_surface.c). */
     WmwlSurface *parent;
     int32_t sub_x, sub_y;
+    int32_t sub_pending_x, sub_pending_y;
+    int sub_position_pending;
+    int sub_sync_mode;             /* direct mode flag: initial synchronized */
+    int sub_pending_listed;        /* in parent->sub_pending_children */
+    int sub_committed_listed;      /* in parent->subsurfaces */
+    struct wl_list link_sub_pending;
+    struct wl_list sub_pending_children; /* pending order, bottom to top */
+    int32_t sub_pending_below;     /* pending children below this parent */
+    int32_t sub_parent_below;      /* committed children below this parent */
+
+    /* Staged attach for a subsurface (role known at request time). Buffers
+     * referenced here are kept alive by buffer_surface_referenced. */
+    int sub_pending_attach_valid;
+    WmwlBuffer *sub_pending_attach_buffer;
+    int sub_pending_transform_valid;
+    int32_t sub_pending_transform;
+    int sub_pending_scale_valid;
+    int32_t sub_pending_scale;
+
+    /* Cached wl_surface.commit state of an effectively synchronized
+     * subsurface, applied when the parent state is applied (or on set_desync
+     * once the parent chain is desynchronized). */
+    int sub_cached_valid;
+    int sub_cached_buffer_set;
+    WmwlBuffer *sub_cached_buffer;
+    int sub_cached_offset_valid;
+    int32_t sub_cached_offset_x, sub_cached_offset_y;
+    int sub_cached_geometry_valid;
+    int32_t sub_cached_geo_x, sub_cached_geo_y, sub_cached_geo_w, sub_cached_geo_h;
+    int sub_cached_input_valid;
+    int sub_cached_input_set;
+    int sub_cached_input_count;
+    WmwlRegionRect *sub_cached_input_rects;
+    int sub_cached_transform_valid;
+    int32_t sub_cached_transform;
+    int sub_cached_scale_valid;
+    int32_t sub_cached_scale;
+    int sub_cached_vp_reset, sub_cached_vp_src, sub_cached_vp_dst;
+    int sub_cached_vp_psrc_valid, sub_cached_vp_pdst_valid;
+    double sub_cached_vp_psrc_x, sub_cached_vp_psrc_y;
+    double sub_cached_vp_psrc_w, sub_cached_vp_psrc_h;
+    int32_t sub_cached_vp_pdst_w, sub_cached_vp_pdst_h;
+    int sub_cached_alpha_pending;
+    uint32_t sub_cached_alpha_value;
+    int sub_cached_content_pending;
+    uint32_t sub_cached_content_value;
+    int sub_cached_fifo_set, sub_cached_fifo_wait;
+
+    /* wl_surface.attach x/y or wl_surface.offset: pending for this commit,
+     * attach_delta is the committed nonzero buffer delta (cursor hotspot
+     * decrement, Anvil/Smithay semantics). */
+    int attach_offset_pending;
+    int32_t attach_offset_x, attach_offset_y;
+    int attach_delta_valid;
+    int32_t attach_delta_x, attach_delta_y;
 
     /* WM-drawn border */
     int32_t border_w;
@@ -1483,6 +1547,19 @@ void wmwl_set_selection_hooks(WmwlSelectionStepFn step, WmwlSelectionOwnerFn own
                               WmwlDndFocusFn dnd_focus, WmwlDndDropFn dnd_drop);
 
 /* --- wayland_surface.c: wl_surface/compositor/region state plus subcompositor/subsurfaces --- */
+/* Effective synchronized-subsurface rule (own flag or synchronized parent
+ * chain). */
+int surface_effectively_sync(WmwlSurface *s);
+/* Global buffer origin of a surface: root WM content origin minus window
+ * geometry, or a subsurface's parent-relative position (also mirrored into
+ * child->sx/sy so existing coordinate consumers stay correct). */
+void surface_origin(WmwlSurface *s, int32_t *x, int32_t *y);
+void surface_sync_origins(WmwlHost *h);
+/* Input region test in surface-local coordinates. */
+int surface_accepts_input_local(WmwlSurface *s, int32_t lx, int32_t ly);
+/* Topmost root owning a subsurface chain (WM window id / role queries). */
+WmwlSurface *surface_root(WmwlSurface *s);
+/* Drop/finish a surface's queued subsurface state safely on teardown. */
 void surface_send_frame_done(WmwlSurface *s, uint32_t time);
 void stack_remove(WmwlSurface *s);
 void layer_remove(WmwlSurface *s);
@@ -1989,6 +2066,10 @@ void draw_quad(WmwlHost *h, float x, float y, float w, float ht, GLuint tex, int
 void draw_quad_uv(WmwlHost *h, float x, float y, float w, float ht, GLuint tex, int mode, float r, float g, float b, float a, float u0, float v0, float u1, float v1, int scissor, int scx, int scy, int scw, int sch);
 void render_gamma_release(WmwlHost *h);
 void draw_surface_tree(WmwlHost *h, WmwlSurface *s);
+/* Rendered logical size of one surface's content (buffer transform/scale,
+ * single-pixel/viewport overrides), used by recursive hit testing. */
+void surface_render_size(WmwlSurface *s, int32_t *w, int32_t *h);
+void buffer_maybe_free_orphan(WmwlBuffer *b);
 void render(WmwlHost *h);
 int32_t wmwl_capture_rgba(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out, size_t len);
 int32_t wmwl_test_shm_buffer_bounds(int32_t offset, int32_t stride, int32_t height, int32_t pool_size);

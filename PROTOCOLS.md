@@ -9,6 +9,7 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 
 ## Core / shell
 - [x] wl_compositor, wl_subcompositor, wl_shm, wl_seat, wl_output
+- [x] wl_subcompositor + wl_subsurface (synchronized/desynchronized commit caching with recursive sync rule and parent-gated application, immediate desync/`set_desync` release, double-buffered child add/position/stacking with `place_above`/`place_below` against parent or siblings including children below the parent, destroy/unmap/parent-destroy cleanup, recursive subsurface input hit testing with parent-relative coordinates and per-surface input regions while preserving layer/popup/lock priority; pointer/touch native delivery uses hit-surface-local coordinates and unique subsurface ids; residual: WM touch-capture mode auto-delivers subsurface-of-toplevel targets instead of offering WM gesture claim, viewport/fifo staging is accumulated per sync commit, invalid place references ignored for adversarial compatibility)
 - [x] xdg-shell (xdg_wm_base)
 - [x] zwlr_layer_shell_v1
 - [x] ext_session_lock_v1
@@ -30,7 +31,7 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 ## Input
 - [x] live `[input.*]` apply: nested Wayland updates parent pointer scroll factor (`wmwl_set_scroll_factor`), DRM reapplies tap/natural-scroll/accel/pointer-accel/left-handed to connected libinput devices (`wmwl_drm_input_devices`/`wmwl_drm_input_config`), X11 stays config-only like Rust; DRM hardware verification TODO(hw)
 - [x] wl_seat pointer/keyboard (via parent seat)
-- [x] wl_pointer.set_cursor client cursor surfaces (latest enter serial + focus-gated update, `WM_ROLE_CURSOR` with `wl_pointer.error.role` on conflicting roles, null surface hide, hotspot clamping `[0,w-1]/[0,h-1]`, ARGB/XRGB shm + solid buffers, buffer_scale/buffer_transform/viewporter source, commit-timing via committed-buffer selection, surface destroy/pointer destroy/client disconnect fallback to the WM/compositor shape cursor; overlay drawn through wlrender output scale/transform projection with premultiplied ARGB blending; parent compositor cursor hidden while effective; exported by `host_cursor_rgba` to image-copy-capture pointer-cursor sessions/paint_cursors; residual: wl_surface.attach x/y hotspot decrement not applied because unowned `wayland_surface.c` discards attach x/y, dmabuf cursor capture export unsupported, cursor subsurfaces not composited, fractional output scale stays integer host ABI)
+- [x] wl_pointer.set_cursor client cursor surfaces (latest enter serial + focus-gated update, `WM_ROLE_CURSOR` with `wl_pointer.error.role` on conflicting roles, null surface hide, hotspot clamping `[0,w-1]/[0,h-1]`, ARGB/XRGB shm + solid buffers, buffer_scale/buffer_transform/viewporter source, commit-timing via committed-buffer selection, `wl_surface.attach` x/y and `wl_surface.offset` commit-delta hotspot decrement (v5+ non-zero attach raises `invalid_offset`), cursor surface subsurface tree composited at cursor position with parent-relative offsets/stacking and exported as composited shm/solid snapshot, surface destroy/pointer destroy/client disconnect fallback to the WM/compositor shape cursor; overlay drawn through wlrender output scale/transform projection with premultiplied ARGB blending; parent compositor cursor hidden while effective; exported by `host_cursor_rgba` to image-copy-capture pointer-cursor sessions/paint_cursors; residual: dmabuf cursor capture export unsupported, cursor capture snapshot logical/raw-mode scaling on scale>1/rotated outputs, fractional output scale integer host ABI, same-buffer re-attach timing, WM non-default shape precedence vs client cursor UX, focus-gated re-enter reuses last client cursor)
 - [x] wl_seat touch (parent capability forwarded, wl_touch down/up/motion/frame/cancel + shape/orientation v6+, per-contact surface focus, pointer-button emulation for clients without wl_touch, WM TouchBegin focus, deferred WM touch claim/deliver handshake: bar cells, border ring drag/resize, overview card gestures, sidebar/bottom-bar gestures and root/layer/popup/lock routing; one WM gesture owner with multi-touch native fallthrough, pending/captured cancel pseudo-release, surface destroy/session lock cancellation; pure policy + native headless claim/delivery/drag/cancel tests; UX question documented: release-time focus follows existing press-time/bar-click policy rather than inventing a touch release focus change)
 - [x] zwp_pointer_constraints_v1
 - [x] zwp_relative_pointer_v1
@@ -60,7 +61,7 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 ## Output / presentation
 - [x] wp_presentation_time
 - [x] zwlr_screencopy_manager_v1
-- [~] ext_image_copy_capture_v1 + ext_image_capture_source_v1 (managers + output and foreign-toplevel capture sources, sessions with buffer_size, shm_format (XRGB8888; ARGB8888 for cursors)/done + stopped, frames with attach/damage validation, buffer-constraint failure, transform/damage/presentation_time/ready, real scene/toplevel pixel readback and 1-frame-constrained sessions; dmabuf_device/dmabuf_format constraints advertised for GL-importable single-plane 32-bit RGB formats and frame capture writes client linux-dmabuf wl_buffers through their EGLImage/FBO; paint_cursors composites the real cursor from the xcursor theme file (fallback bitmap when unreadable) or the effective client cursor snapshot; pointer-cursor session handshake emits live enter/leave/position/hotspot transitions on motion/cursor changes/source updates and exports theme/built-in or ARGB/XRGB shm/solid client cursor pixels at logical surface size with clamped hotspot; output paint_cursors skips the manual pass when the client cursor is already in scene readback; remaining optional: full-buffer damage only (no per-region delta), single-plane RGB dmabuf formats only; dmabuf client cursor export unsupported)
+- [~] ext_image_copy_capture_v1 + ext_image_capture_source_v1 (managers + output and foreign-toplevel capture sources, sessions with buffer_size, shm_format (XRGB8888; ARGB8888 for cursors)/done + stopped, frames with attach/damage validation, buffer-constraint failure, transform/damage/presentation_time/ready, real scene/toplevel pixel readback and 1-frame-constrained sessions; dmabuf_device/dmabuf_format constraints advertised for GL-importable single-plane 32-bit RGB formats and frame capture writes client linux-dmabuf wl_buffers through their EGLImage/FBO; paint_cursors composites the real cursor from the xcursor theme file (fallback bitmap when unreadable) or the effective client cursor snapshot; pointer-cursor session handshake emits live enter/leave/position/hotspot transitions on motion/cursor changes/source updates and exports theme/built-in or ARGB/XRGB shm/solid client cursor pixels at logical surface/tree bounding-box size with clamped hotspot; output paint_cursors skips the manual pass when the client cursor is already in scene readback; remaining optional: full-buffer damage only (no per-region delta), single-plane RGB dmabuf formats only; dmabuf client cursor export unsupported)
 - [x] zwlr_output_management_unstable_v1
 - [x] zxdg_output_manager_v1
 - [x] wp_viewporter
@@ -520,3 +521,37 @@ No unowned files (`wayland_host.h`, `wayland_core.c`, `wayland_input.c`,
   `backend/adversarial_wayland_tests.blood` 17/17 still pass. Full suite
   results and failing-before evidence are recorded in
   `docs/QA-FINDINGS-WL2.md`.
+
+
+## Subsurface/cursor/session-lock residual wave (`wt/proto5`, base `3453c51`)
+
+- `wayland_surface.c` now caches synchronized-subsurface commit state using
+  the recursive Wayland/Smithay sync rule and applies it with parent state;
+  desync commits apply immediately; `set_position`/child addition and
+  `place_above`/`place_below` order apply on parent commit. Children can be
+  below the parent; draw and hit testing consume the committed order.
+- `wayland_core.c` recursive subsurface hit testing intersects per-surface
+  input regions with parent-relative coordinates and root clipping, returns
+  the actual hit surface for pointer/touch focus/client dispatch while
+  `window_at` returns the root id, and unique subsurface ids keep per-contact
+  touch state resolving. `wayland_input.c` routes surface-local pointer
+  coordinates through surface origins; unowned touch/tablet consumers use
+  synced child origins.
+- `wayland_surface.c`/`wayland_input.c`/`wayland_hostwin.c`/`wayland_render.c`:
+  cursor attach x/y (`wl_surface.offset`) commit delta decrements the active
+  cursor hotspot; cursor surface trees render at cursor position in committed
+  stack order with child offsets and export composited shm/solid snapshots.
+- `ext_session_lock_v1` destruction orders are covered by a raw-proxy native
+  regression (lock-surface role destroy, surface-then-role, lock destroy, client
+  disconnect) verifying lock focus/session state clears safely.
+- Remaining residuals/UX: dmabuf cursor capture export; logical cursor-session
+  capture snapshots on scale>1/rotated outputs (same as wlrender); same-buffer
+  cursor re-attach frame timing; WM non-default shape vs client cursor
+  precedence; focus re-enter re-showing last client cursor; WM touch-capture
+  mode auto-delivery for subsurface-of-toplevel hit targets; non-cursor
+  WM-managed attach x/y relocation.
+
+Validation (`wt/proto5`): `blood check` ok; release build ok; full VM
+picked=1518 executed=979 passed=979 refused=539 0 failures; full native
+release under Xvfb picked=1518 executed=1506 passed=1506 refused=12 0
+failures. Failing-before log `/home/benjamin/stuff/.tmp/proto5-failing-before.log`.

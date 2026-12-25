@@ -306,19 +306,18 @@ new `backend/wayland_cursor_tests.blood`; docs. Implemented:
   new native tests (base foreground `204060` at cursor pixels, export query
   returned the 16x16 shape cursor hot 0,0, role error not emitted); log
   `/home/benjamin/stuff/.tmp/cursor_failing_before.log`.
-- Residual/UX questions: (1) `wl_surface.attach` x/y hotspot decrement on a
-  cursor surface is not applied because unowned `wayland_surface.c` discards
-  attach x/y (would need a cursor-surface attach hook); (2) dmabuf cursor
-  buffers draw in-scene but `host_cursor_rgba`/cursor-session export only
-  shm and single-pixel buffers (dmabuf cursor sessions leave); (3) cursor
-  capture snapshot/hotspot/position are logical surface coordinates and
-  capture frames remain raw-oriented as in wlrender, so output scale>1 /
-  rotated output pointer-cursor session exports are not physically scaled;
-  (4) WM non-default shape does not override a focused client cursor (Blood
-  has no default/None shape distinction and the requirement keeps client
-  cursor precedence; Rust's `icon_override` would show resize/crosshair over
-  client surfaces) — confirm UX; (5) cursor surface subsurfaces are not
-  composited (single surface; Rust renders the surface tree); (6) same-buffer
+- Residual/UX questions after `wt/proto5`: (1) `wl_surface.attach` x/y (and
+  `wl_surface.offset` v5+) hotspot decrement is now applied to the active
+  cursor surface, and cursor subsurface trees are composited and exported
+  (item (5) below closed); (2) dmabuf cursor buffers draw in-scene but
+  `host_cursor_rgba`/cursor-session export only shm and single-pixel buffers
+  (dmabuf cursor sessions leave); (3) cursor capture snapshot/hotspot/position
+  are logical coordinates and capture frames remain raw-oriented as in
+  wlrender, so output scale>1 / rotated output pointer-cursor session exports
+  are not physically scaled; (4) WM non-default shape does not override a
+  focused client cursor (Blood has no default/None shape distinction and the
+  requirement keeps client cursor precedence; Rust's `icon_override` would
+  show resize/crosshair over client surfaces) — confirm UX; (6) same-buffer
   re-attach before commit is hidden for that frame (distinct buffer attach
   timing keeps the previous committed buffer); (7) focus-gated cursor falls
   back to the shape cursor on focus leave and re-shows the last stored client
@@ -350,6 +349,43 @@ question). Tests added in `wayland_more_protocol_tests.c` /
 `backend/protocol_more_tests.blood`; existing Wayland protocol/adversarial
 suites stay green. Full validation numbers and failing-before log are in
 `docs/QA-FINDINGS-WL2.md` and `PROTOCOLS.md`.
+
+**Wayland subsurface/cursor/session-lock residual wave update (branch
+`wt/proto5`, 2026-12-25, base `3453c51`):** closes `docs/ADVERSARIAL-WAYLAND.md`
+§4 items 1, 2 and 10 plus cursor residual notes from `wt/cursor`/QA-FINDINGS-WL2.
+`wayland_surface.c` adds effectively-synchronized subsurface commit caching
+(recursive own/parent sync rule; parent-applied atomic state, immediate
+desync/`set_desync`, safe unmap/destroy/parent-destroy) and ordered sibling
+stacking with below-parent/above-parent `place_above`/`place_below` positions
+consumed by draw and hit testing; `wayland_core.c` recursively hit-tests
+committed subsurface trees with parent-relative coordinates, per-surface input
+regions, root clipping, actual-surface pointer/touch delivery and root window
+ids (subsurfaces now get unique ids); `wayland_input.c` fixes child-local
+pointer/touch coordinate origins. Cursor: `wl_surface.attach` x/y and
+`wl_surface.offset` commit deltas decrement the active client cursor hotspot
+(Smithay/Anvil semantics, v5+ non-zero attach raises `invalid_offset`); cursor
+surface subsurfaces are composited at cursor position in stack order with
+offsets and exported as composited shm/solid cursor-tree snapshots.
+`wmwl_test_lock_destroy_uaf` raw-proxy regression covers lock-surface/resource/
+surface destruction and disconnect orders asserting lock focus/session state
+clears with no stale pointer. New native tests: `wayland subsurface
+synchronized commits, desync and nested tree`, `wayland subsurface stacking
+above and below parent and siblings`, `wayland subsurface recursive input hit
+testing and coordinates`, `wayland client cursor applies attach x/y hotspot
+decrement`, `wayland client cursor composites and exports subsurface tree`,
+`wayland session lock destroys surface and resource without stale focus`.
+Residuals/UX: dmabuf cursor capture export unsupported; cursor capture
+snapshots logical while outputs raw-oriented on scale>1/rotation; same-buffer
+cursor re-attach frame; WM shape vs client cursor precedence (UX question);
+focus re-enter reuses last client cursor; WM touch-capture mode auto-delivers
+subsurface-of-toplevel hits (still to the actual child/client) instead of WM
+gesture claim; non-cursor WM-managed attach x/y offsets stored but not
+relocating windows; viewport/fifo sync-child staging accumulated per commit;
+invalid place references ignored for compatibility. Validation: `blood check`
+ok; release build ok; full VM picked=1518 executed=979 passed=979 refused=539
+0 failures; full native release under Xvfb picked=1518 executed=1506 passed=1506
+refused=12 0 failures; failing-before log
+`/home/benjamin/stuff/.tmp/proto5-failing-before.log`.
 
 **Keyboard layout wave update (branch `wt/keymap`, 2026-12-24, based on `69b4522`):**
 H13 is implemented. `core/keyboard_layout.blood` resolves active layout/variant/options/model/swap-escape into `KeyboardLayoutPlan`/`XkbKeymapPlan` (`layout_plan`, `layout_plan_at`, `layout_plan_argv`, `layout_keymap_plan`). Actions, IPC keyboard/reload and config runtime keyboard changes emit a focused `.SetKeyboardLayout` effect routed by `runtime.apply_effects` to `Backend.set_keyboard_layout`. X11 spawns `setxkbmap` with the plan argv; nested Wayland and DRM call `wmwl_set_keyboard_layout` (`wayland_input.c`), rebuild the host xkb keymap with `xkb_keymap_new_from_names`, re-send `wl_keyboard.keymap` to existing keyboard clients and the input-method grab, update WM keysym translation/bindings and refuse later parent keymap clobbering once configured. `run_session` applies the configured layout at startup for x11/nested/drm. Verified by pure VM tests, action/IPC/config tests, native X11 fake-setxkbmap argv test, native Wayland focused-client keymap event/WM keysym/shortcut test, native DRM shared-host keymap test. Full VM: picked=1178, executed=809, refused=369, 0 failures; full native: picked=1178, executed=1166, refused=12, 0 failures; release build ok. Residual: DRM/libinput hardware paths TODO(hw); X11 argv keeps Blood's split `-option` shape (same semantics).

@@ -62,8 +62,8 @@ tests; needs product decision).
 | Nested subsurface parent/child/grandchild destroy races | **PASS** | Destroy parent/child in differing orders with nested buffers; render/flush safe; `surface_free` unparents children. Test: subsurface hook. |
 | Subsurface parent cycle | **FIXED** | `wl_subcompositor.get_subsurface` only rejected `s == p`; a two-step cycle made `draw_surface_children` recurse forever. Ancestor walk now raises `WL_SUBCOMPOSITOR_ERROR_BAD_PARENT`. Base probe: cycle error not emitted. |
 | `wl_subsurface` object outliving its `wl_surface` | **FIXED** | Surface destruction now clears the `wl_subsurface` resource user_data; stale `set_position` is inert instead of writing through freed memory into a reused surface allocation. Regression creates a surface immediately after child destruction, sends stale `set_position(777,888)`, and asserts no host surface got those values. |
-| Subsurface sync/desync, `place_above`/`place_below`, below-parent stacking | **OPEN (safety PASS)** | Requests are accepted and tested for crash safety in the subsurface hook, but `subsurface_set_sync`/`set_desync`/`subsurface_place` remain no-ops and children always render above the parent; see OPEN item 1. |
-| Subsurface input regions and input routing | **OPEN** | Top-level/layer/popup input regions are honored; hit testing does not descend into subsurface trees independently (`wayland_core.c` `surface_at_filtered`); see OPEN item 2. |
+| Subsurface sync/desync, `place_above`/`place_below`, below-parent stacking | **FIXED (`wt/proto5`)** | `wayland_surface.c` now caches committed state of effectively synchronized subsurfaces (recursive own/parent sync rule) until parent state applies, releases cached state immediately on `set_desync`/desync commit, double-buffers child addition/position/stacking, and rebuilds committed child order with below-parent, above-parent and sibling `place_above`/`place_below` positions consumed by the renderer; destroy/unmap/parent-destroy clear cached state safely. Native pixel/state tests: `wayland subsurface synchronized commits, desync and nested tree`, `wayland subsurface stacking above and below parent and siblings`. Failing-before log `/home/benjamin/stuff/.tmp/proto5-failing-before.log`. |
+| Subsurface input regions and input routing | **FIXED (`wt/proto5`)** | `wayland_core.c` hit testing recursively descends subsurface trees in committed stack order with parent-relative coordinates, per-subsurface committed input regions, root clipping and root window identity (`window_at` climbs to the root while `surface_at` returns the actual hit surface); pointer enter/motion/button and native touch delivery use child-local coordinates. Native test: `wayland subsurface recursive input hit testing and coordinates` (partial/empty input regions, sibling restack, nested grandchild, pointer button/WM window id and touch). Failing-before log `/home/benjamin/stuff/.tmp/proto5-failing-before.log`. |
 | Layer-shell all four anchors, margins, negative/huge margins, zero/huge exclusive | **FIXED/PASS** | Placement/size arithmetic uses int64/clamped helpers (`layer_resolved_size`, `layer_clamp_coord`) in `wayland_surface.c`/`wayland_desktop.c`; Blood `layer_reserve`/`layer_work_area` saturate in `i64` and clamps work area >= 1x1. Test: layer hook + VM pure test; base pure arithmetic traps/overflows. |
 | Layer-shell validation (invalid layer/anchor/keyboard interactivity, buffer before role) | **FIXED** | `INVALID_LAYER`, `INVALID_ANCHOR`, `INVALID_KEYBOARD_INTERACTIVITY`, `ALREADY_CONSTRUCTED` errors added; base probe failed at missing `invalid_layer`. Zero-dimension without opposite anchors remains leniently accepted (existing clients rely on it; OPEN item 9). |
 | Layer-shell exclusive layer grabs/restores keyboard, destroy while exclusive | **PASS** | Auto-exclusive overlay owns `input_keyboard_target`; destroying its surface drops reservation (`layer_infos == 0`) and focus returns to the toplevel; keyboard events resume. |
@@ -281,18 +281,41 @@ safety); exact locations and proposed work are recorded so they are not lost.
 None leave the host crashed, hung, leaking or unable to serve later clients in
 the adversarial suite.
 
-1. **Subsurface synchronized commits and stacking** — `wayland_surface.c`
-   `subsurface_set_sync`, `subsurface_set_desync`, `subsurface_place` are
-   still no-ops; children always render above the parent. Proposed: per-surface
-   pending/committed buffer state gated on parent commit when synchronized
-   (recursive sync rule) and an ordered child list with `place_above`/
-   `place_below`/below-parent positions consumed in `draw_surface_children`.
-   Tests currently call these requests for crash safety only.
-2. **Subsurface input regions and focus routing** — `wayland_core.c`
-   `surface_at_filtered` hits root surfaces only; a subsurface's input region
-   is not hit-tested separately. Proposed: recursive surface-tree hit test with
-   surface-local coordinate transform and per-subsurface input region when the
-   protocol requires input delivery to child surfaces.
+1. **Subsurface synchronized commits and stacking — FIXED (`wt/proto5`)** —
+   `wayland_surface.c` implements per-surface pending/committed subsurface
+   state: attached buffers, buffer transform/scale, geometry, input region,
+   viewport/alpha/content-type/fifo staging and attach offsets are cached for
+   effectively synchronized subsurfaces (own sync flag or synchronized parent
+   chain, recursive rule) and applied when parent state applies; desynchronized
+   commits apply immediately, `set_desync` releases cached state when the
+   parent chain is desynchronized, and child addition/position/stacking are
+   double-buffered until parent state applies. Committed children are ordered
+   bottom-to-top with a below-parent count so `place_above`/`place_below`
+   against parent or siblings, including children below the parent, drive draw
+   and hit order. Teardown clears cached/staged state and unparents children in
+   any order. Tests: `wayland subsurface synchronized commits, desync and
+   nested tree`, `wayland subsurface stacking above and below parent and
+   siblings`. Residual: viewport/fifo/commit-timing staging is accumulated
+   per sync commit rather than fully queued per commit; observed-invalid place
+   references are ignored for compatibility with the existing adversarial
+   probe instead of posting `BAD_SURFACE`; general non-cursor attach offsets
+   are stored but WM-managed surfaces do not relocate on them.
+2. **Subsurface input regions and focus routing — FIXED (`wt/proto5`)** —
+   `wayland_core.c` `surface_at_filtered`/`surface_tree_hit_at` recursively
+   hit-test committed subsurface trees with parent-relative origins, root WM
+   clipping and each subsurface's committed input region (empty region falls
+   through), preserving layer/popup/lock priority and top-level bar occlusion;
+   `surface_at` returns the actual hit surface while `window_at` returns the
+   root window id. `wayland_input.c` pointer enter/motion/button delivery uses
+   surface origins (child-local coordinates), and `surface_sync_origins`
+   mirrors child global origins for unowned coordinate consumers (touch,
+   tablet, data-device, constraints). `wayland_surface.c` assigns a unique id
+   to newly created subsurfaces so per-contact touch tracking resolves child
+   surfaces. Native test: `wayland subsurface recursive input hit testing and
+   coordinates`. Residual/UX: in WM touch-capture mode the unowned
+   `wayland_touch.c` auto-delivers touches whose hit target is a non-toplevel
+   subsurface immediately (still to the actual child/client with local coords)
+   instead of offering them to the WM gesture claim path.
 3. **Buffer transform logical geometry; viewport advanced validation — FIXED
    (`wt/proto4`)** — `wayland_render.c` already renders all 8 buffer transforms
    (closed on `wt/wlrender`); `wayland_surface.c` `surface_logical_w/h` now
@@ -370,10 +393,20 @@ the adversarial suite.
    `wayland layer shell set_layer is double-buffered on commit` exercises the
    real opcode once `ls_ver >= 2` and the same handler via
    `wmwl_test_layer_set_layer_request` at v1.
-10. **Session lock destruction UAF hardening** — `wayland_surface.c` now clears
-    `h->lock_focus` when a lock surface dies; no dedicated regression hook was
-    added because the repo vendors the server protocol but no session-lock
-    client header (raw proxy helpers could be added in a follow-up).
+10. **Session lock destruction UAF hardening — regression test added
+    (`wt/proto5`)** — `wayland_surface.c` clears `h->lock_focus` when a lock
+    surface/dies and the existing lock teardown paths were already hardened;
+    the raw-proxy native test `wmwl_test_lock_destroy_uaf` (new
+    `wayland_subsurface_tests.c`, `backend/wayland_tests.blood`) binds
+    `ext_session_lock_manager_v1` with raw `wl_proxy_marshal_flags` (no
+    vendored client header) and exercises four destruction orders: destroy
+    lock-surface role resource then `wl_surface`, destroy `wl_surface` then
+    stale role resource, destroy lock object while surface/resources live, and
+    abrupt client disconnect while locked. Each asserts `h->lock_focus` and
+    `h->session_lock`/`session_locked` are cleared and no stale-pointer crash
+    occurs. A temporary probe removing the `lock_focus` clear failed mode 1
+    (log `/home/benjamin/stuff/.tmp/proto5-failing-before.log`). No production
+    change was required beyond the existing hardening.
 11. **`wl_drm` dup-failure double close** — fixed in `wayland_dmabuf.c`
     (`wl_drm_create_prime_buffer` duplicate-plane error path); triggering the
     original path requires fd exhaustion, so the dmabuf regression covers the
@@ -382,6 +415,20 @@ the adversarial suite.
     `WM_MAX_BUFFER_PIXELS` (32M) intentionally reject pathological buffers;
     if 8K/higher clients are expected, raise the caps while keeping 64-bit
     overflow checks (a policy choice, not a safety need).
+13. **Cursor residuals after `wt/proto5`** — `wl_surface.attach` x/y (and
+    `wl_surface.offset` for v5+) now stores a committed buffer delta and
+    decrements the active cursor surface hotspot like Smithay/Anvil
+    (negative hotspots clamp at draw/export; v5+ non-zero attach raises
+    `invalid_offset`). Cursor surface subsurfaces are composited in scene
+    draw order with parent-relative offsets/stacking, and `host_cursor_rgba`
+    exports their composited bounding box for shm/solid buffers. Remaining
+    residuals/UX: dmabuf cursor capture export unsupported (dmabuf sources
+    still draw in-scene); cursor capture snapshot/hotspot/position remain
+    logical coordinates while raw-oriented captures/scale>1 outputs are not
+    physically scaled; same-buffer re-attach before commit hides that frame;
+    WM non-default shape does not override a focused client cursor (UX
+    decision); focus-gated cursor re-shows the last stored client cursor on
+    re-enter without a fresh `set_cursor`.
 
 ## 5. Failing-before evidence (base `3389444` C host)
 
@@ -498,3 +545,53 @@ Validation: `blood check` ok; full VM 1498 picked / 975 executed / 975 passed
 1486 passed / 12 refused; release build ok. Failing-before log
 `/home/benjamin/stuff/.tmp/proto4-failing-before.log` (7 new tests fail with
 temporary behavior-disable); detailed matrix in `docs/QA-FINDINGS-WL2.md`.
+
+
+## 8. Subsurface, cursor and session-lock residual wave (branch `wt/proto5`, base `3453c51`)
+
+Worktree `/home/benjamin/stuff/.worktrees/proto5`; all Blood commands used
+`--db /home/benjamin/stuff/instantWM-blood/.blood` and
+`TMPDIR=/home/benjamin/stuff/.tmp`. Owned files only: `wayland_surface.c`,
+`wayland_core.c`, `wayland_host.h`, `wayland_render.c`, `wayland_input.c`,
+`wayland_hostwin.c`, `wayland_image_capture.c` (no code change needed), new
+`wayland_subsurface_tests.c` + `package.blood`, `wayland_cursor_tests.c`,
+`wayland_tests.c`/`wayland_adversarial_tests.c` (unchanged beyond earlier
+additions), `backend/wayland_tests.blood`, `backend/wayland_cursor_tests.blood`,
+`backend/adversarial_wayland_tests.blood`, docs. Unowned files
+(`wayland_touch.c`, `wayland_tablet.c`, `wayland_input_ext.c`,
+`wayland_desktop.c`, etc.) were not modified.
+
+- **Subsurface semantics (items 1 + 2):** per-surface synchronized commit
+  cache with recursive sync rule, parent-gated application, immediate
+  desync/`set_desync` application, double-buffered child add/position/stacking,
+  below-parent and sibling ordering consumed in draw/hit order, safe
+  unmap/parent-destroy/destroy teardown; recursive hit testing with input
+  region intersection, root clipping, actual-surface pointer/touch delivery and
+  child-local coordinates; unique subsurface ids for touch/resource tracking.
+  Native tests: `wayland subsurface synchronized commits, desync and nested
+  tree`, `wayland subsurface stacking above and below parent and siblings`,
+  `wayland subsurface recursive input hit testing and coordinates`.
+- **Cursor residuals:** `wl_surface.attach` x/y (`wl_surface.offset` v5+)
+  hotspot decrement on the active client cursor; cursor subsurface trees
+  composited in scene draw order at cursor position with offsets/stacking, and
+  exported as composited shm/solid cursor-tree snapshots; existing cursor tests
+  stay green. Native tests: `wayland client cursor applies attach x/y hotspot
+  decrement`, `wayland client cursor composites and exports subsurface tree`.
+  Remaining residuals listed in §4 item 13 (dmabuf cursor capture export,
+  logical capture snapshot scaling, same-buffer re-attach timing, WM shape
+  precedence, focus re-enter reuse).
+- **Session lock destruction regression (item 10):** raw-proxy
+  `wmwl_test_lock_destroy_uaf` covers four destruction/disconnect orders and
+  verifies `lock_focus`/lock state cleared with no UAF; no production change
+  needed beyond existing `surface_free` hardening.
+- **Failing-before evidence:** temporary behavior disables (source restored;
+  log `/home/benjamin/stuff/.tmp/proto5-failing-before.log`): forcing
+  `surface_effectively_sync=0` failed sync test stage 2; disabling place
+  reorder failed stack test stage 2; disabling tree descent failed hit test
+  stage 1; disabling cursor offset decrement failed attach-offset test;
+  disabling cursor tree draw failed cursor-subsurface test stage 3; removing
+  `lock_focus` clear failed lock mode 1.
+- **Validation:** `blood check` ok; release build ok; full VM picked=1518
+  executed=979 passed=979 refused=539 0 failures; full native release under
+  Xvfb picked=1518 executed=1506 passed=1506 refused=12 0 failures (logs
+  `/home/benjamin/stuff/.tmp/proto5-{vm,native}-full.log`).

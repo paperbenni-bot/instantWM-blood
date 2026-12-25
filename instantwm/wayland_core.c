@@ -239,14 +239,97 @@ static int surface_visible_at(WmwlSurface *s, int32_t x, int32_t y) {
     return x >= s->sx && x < s->sx + w && y >= s->sy && y < s->sy + ht;
 }
 
-static int surface_hit_allowed(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y,
-                               int skip_drag_target) {
-    if (!surface_visible_at(s, x, y)) return 0;
-    /* An explicitly empty (or non-matching) input region makes the surface
-     * transparent to pointer/touch hit testing. */
-    if (!surface_accepts_input(s, x, y)) return 0;
-    if (skip_drag_target && toplevel_drag_surface_excluded(h, s)) return 0;
+static int surface_tree_root_ready(WmwlSurface *s) {
+    if (s == NULL || s->buffer == NULL) return 0;
+    if (!s->wm_mapped && !s->layer_mapped && s->role != WM_ROLE_POPUP && s->role != WM_ROLE_LOCK)
+        return 0;
     return 1;
+}
+
+static WmwlSurface *surface_child_at(WmwlSurface *parent, int index) {
+    int i = 0;
+    WmwlSurface *child;
+    wl_list_for_each(child, &parent->subsurfaces, link_sub) {
+        if (i == index) return child;
+        i++;
+    }
+    return NULL;
+}
+
+/* Recursive subsurface tree hit test. `(ox, oy)` is this surface's buffer
+ * origin in output coordinates; child positions are parent-relative surface
+ * coordinates. Above-parent children are hit topmost first, then the parent
+ * itself, then below-parent children topmost first (matching draw order).
+ * The root clip rect is the WM content rect, and each subsurface applies its
+ * own committed input region in its own surface-local coordinates. */
+static WmwlSurface *surface_tree_hit_at(WmwlHost *h, WmwlSurface *s,
+                                        int32_t ox, int32_t oy,
+                                        int32_t clip_x, int32_t clip_y,
+                                        int32_t clip_w, int32_t clip_h,
+                                        int32_t x, int32_t y, int skip_drag_target) {
+    if (s == NULL || s->buffer == NULL || clip_w <= 0 || clip_h <= 0) return NULL;
+    if (x < clip_x || y < clip_y || x >= clip_x + clip_w || y >= clip_y + clip_h)
+        return NULL;
+    int count = 0;
+    WmwlSurface *child;
+    wl_list_for_each(child, &s->subsurfaces, link_sub) count++;
+    int below = s->sub_parent_below;
+    if (below < 0) below = 0;
+    if (below > count) below = count;
+    for (int idx = count - 1; idx >= below; idx--) {
+        child = surface_child_at(s, idx);
+        if (child == NULL || child->buffer == NULL) continue;
+        int32_t cox = layer_clamp_coord((int64_t)ox + (int64_t)child->sub_x);
+        int32_t coy = layer_clamp_coord((int64_t)oy + (int64_t)child->sub_y);
+        child->sx = cox;
+        child->sy = coy;
+        WmwlSurface *hit = surface_tree_hit_at(h, child, cox, coy,
+                                               clip_x, clip_y, clip_w, clip_h,
+                                               x, y, skip_drag_target);
+        if (hit != NULL) return hit;
+    }
+    if (s->role == WM_ROLE_SUBSURFACE && s->parent != NULL) {
+        int64_t lx = (int64_t)x - (int64_t)ox;
+        int64_t ly = (int64_t)y - (int64_t)oy;
+        int32_t w = 1, ht = 1;
+        surface_render_size(s, &w, &ht);
+        if (lx >= 0 && lx < (int64_t)w && ly >= 0 && ly < (int64_t)ht
+            && surface_accepts_input_local(s, (int32_t)lx, (int32_t)ly))
+            return s;
+    } else {
+        if (surface_visible_at(s, x, y) && surface_accepts_input(s, x, y)) return s;
+    }
+    for (int idx = below - 1; idx >= 0; idx--) {
+        child = surface_child_at(s, idx);
+        if (child == NULL || child->buffer == NULL) continue;
+        int32_t cox = layer_clamp_coord((int64_t)ox + (int64_t)child->sub_x);
+        int32_t coy = layer_clamp_coord((int64_t)oy + (int64_t)child->sub_y);
+        child->sx = cox;
+        child->sy = coy;
+        WmwlSurface *hit = surface_tree_hit_at(h, child, cox, coy,
+                                               clip_x, clip_y, clip_w, clip_h,
+                                               x, y, skip_drag_target);
+        if (hit != NULL) return hit;
+    }
+    return NULL;
+}
+
+static WmwlSurface *surface_tree_hit_root(WmwlHost *h, WmwlSurface *s,
+                                          int32_t x, int32_t y, int skip_drag_target) {
+    if (!surface_tree_root_ready(s)) return NULL;
+    if (skip_drag_target && toplevel_drag_surface_excluded(h, s)) return NULL;
+    int32_t ox = 0, oy = 0;
+    surface_origin(s, &ox, &oy);
+    int32_t cw = s->sw > 0 ? s->sw : s->bw;
+    int32_t ch = s->sh > 0 ? s->sh : s->bh;
+    if (s->sw <= 0 || s->sh <= 0) {
+        int32_t rw = 1, rh = 1;
+        surface_render_size(s, &rw, &rh);
+        if (s->sw <= 0) cw = rw;
+        if (s->sh <= 0) ch = rh;
+    }
+    return surface_tree_hit_at(h, s, ox, oy, s->sx, s->sy, cw, ch,
+                               x, y, skip_drag_target);
 }
 
 /* Topmost client surface under the point, or NULL. Bars occlude clients. */
@@ -258,21 +341,25 @@ static WmwlSurface *surface_at_filtered(WmwlHost *h, int32_t x, int32_t y,
      * list head to tail, so the tail is on top: hit test it first. */
     for (int l = 3; l >= 2; l--) {
         wl_list_for_each_reverse(s, &h->layers[l], link_layer) {
-            if (surface_hit_allowed(h, s, x, y, skip_drag_target)) return s;
+            WmwlSurface *hit = surface_tree_hit_root(h, s, x, y, skip_drag_target);
+            if (hit != NULL) return hit;
         }
     }
     /* toplevels, topmost first */
     for (s = wl_container_of(h->stack.next, s, link_stack); &s->link_stack != &h->stack; s = wl_container_of(s->link_stack.next, s, link_stack)) {
-        if (surface_hit_allowed(h, s, x, y, skip_drag_target)) return s;
+        WmwlSurface *hit = surface_tree_hit_root(h, s, x, y, skip_drag_target);
+        if (hit != NULL) return hit;
     }
     /* popups on top of toplevels, newest first */
     wl_list_for_each_reverse(s, &h->popups, link_popup) {
-        if (surface_hit_allowed(h, s, x, y, skip_drag_target)) return s;
+        WmwlSurface *hit = surface_tree_hit_root(h, s, x, y, skip_drag_target);
+        if (hit != NULL) return hit;
     }
     /* bottom, background layers (same head-to-tail paint order) */
     for (int l = 1; l >= 0; l--) {
         wl_list_for_each_reverse(s, &h->layers[l], link_layer) {
-            if (surface_hit_allowed(h, s, x, y, skip_drag_target)) return s;
+            WmwlSurface *hit = surface_tree_hit_root(h, s, x, y, skip_drag_target);
+            if (hit != NULL) return hit;
         }
     }
     return NULL;
@@ -289,7 +376,7 @@ WmwlSurface *drag_target_surface_at(WmwlHost *h, int32_t x, int32_t y) {
 uint32_t window_at(WmwlHost *h, int32_t x, int32_t y) {
     WmwlBar *b = bar_at_point(h, x, y);
     if (b != NULL) return b->id;
-    WmwlSurface *s = surface_at(h, x, y);
+    WmwlSurface *s = surface_root(surface_at(h, x, y));
     return s != NULL ? s->id : 0u;
 }
 

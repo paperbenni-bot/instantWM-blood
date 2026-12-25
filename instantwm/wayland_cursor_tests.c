@@ -33,6 +33,7 @@ typedef struct CtClient {
     struct wl_display *display;
     struct wl_registry *registry;
     struct wl_compositor *compositor;
+    struct wl_subcompositor *subcompositor;
     struct wl_shm *shm;
     struct wl_seat *seat;
     struct wl_output *output;
@@ -89,6 +90,8 @@ static void ct_registry_global(void *data, struct wl_registry *reg, uint32_t nam
     }
     if (strcmp(iface, wl_compositor_interface.name) == 0)
         c->compositor = wl_registry_bind(reg, name, &wl_compositor_interface, version < 4 ? version : 4);
+    else if (strcmp(iface, wl_subcompositor_interface.name) == 0)
+        c->subcompositor = wl_registry_bind(reg, name, &wl_subcompositor_interface, 1);
     else if (strcmp(iface, wl_shm_interface.name) == 0)
         c->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
     else if (strcmp(iface, wl_seat_interface.name) == 0)
@@ -1128,6 +1131,246 @@ out:
     if (src != NULL) ext_image_capture_source_v1_destroy(src);
     if (osrc_mgr != NULL) ext_output_image_capture_source_manager_v1_destroy(osrc_mgr);
     if (mgr != NULL) ext_image_copy_capture_manager_v1_destroy(mgr);
+    ct_close(&c);
+    (void)wmwl_apply_output_config(handle, 1, 120, 120, 60000, 0, 0, 0, 1);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* wl_surface.attach x/y hotspot decrement on a client cursor surface         */
+/* ------------------------------------------------------------------------- */
+
+int32_t wmwl_test_client_cursor_attach_offset(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    uint8_t probe[4];
+    if (!capture_scene_rgba(h, 0, 0, 1, 1, probe)) return -1;
+    if (!wmwl_apply_output_config(handle, 1, 120, 120, 60000, 0, 0, 0, 1)) return 0;
+    CtClient c;
+    if (!ct_open(&c, h, handle)) return 0;
+    int32_t rc = 0;
+    uint8_t px[120 * 120 * 4];
+    if (!ct_map_toplevel(&c, 0, 0, 120, 120, 0x20, 0x40, 0x60)) goto out;
+    if (!wmwl_test_inject_pointer(handle, 50, 50, 0, 0)) goto out;
+    if (ct_get_pointer(&c) == NULL || c.enter_serial == 0u) goto out;
+
+    CtShm *base = ct_shm_create(&c, 4, 4, WL_SHM_FORMAT_ARGB8888);
+    if (base == NULL) goto out;
+    ct_shm_quadrants(base);
+    struct wl_surface *cs = ct_cursor_surface(&c, base, 1, 0);
+    if (cs == NULL) goto out;
+    ct_set_cursor(&c, cs, c.enter_serial, 3, 3);
+    if (!ct_capture(h, px, 120, 120)
+        || !ct_px_near(px, 120, 47, 47, 255, 0, 0, 10)
+        || !ct_px_near(px, 120, 49, 49, 255, 255, 255, 10)) {
+        fprintf(stderr, "instantwm[cursor-test]: base attach-offset hotspot setup wrong\n");
+        goto out;
+    }
+
+    /* Attach a new buffer at (1,2): hotspot (3,3) decrements to (2,1), so the
+     * image origin moves from (47,47) to (48,49). */
+    CtShm *yellow = ct_shm_create(&c, 4, 4, WL_SHM_FORMAT_ARGB8888);
+    if (yellow == NULL) goto out;
+    ct_shm_fill(yellow, 255, 255, 0, 255);
+    wl_surface_attach(cs, yellow->buffer, 1, 2);
+    wl_surface_damage(cs, 0, 0, 4, 4);
+    wl_surface_commit(cs);
+    ct_pump(&c, 6);
+    if (!ct_capture(h, px, 120, 120)
+        || !ct_px_near(px, 120, 48, 49, 255, 255, 0, 10)
+        || !ct_px_near(px, 120, 51, 52, 255, 255, 0, 10)
+        || !ct_px_near(px, 120, 47, 49, 0x20, 0x40, 0x60, 8)
+        || !ct_px_near(px, 120, 52, 49, 0x20, 0x40, 0x60, 8)) {
+        fprintf(stderr, "instantwm[cursor-test]: attach x/y hotspot decrement wrong\n");
+        goto out;
+    }
+    int32_t ew = 0, eh = 0, ehx = 0, ehy = 0;
+    if (!host_cursor_rgba(h, NULL, 0, &ew, &eh, &ehx, &ehy)
+        || ew != 4 || eh != 4 || ehx != 2 || ehy != 1) {
+        fprintf(stderr, "instantwm[cursor-test]: attach x/y exported hotspot %d,%d size %dx%d\n",
+                ehx, ehy, ew, eh);
+        goto out;
+    }
+
+    /* A second attach offset (0,1) accumulates the decrement: hotspot (2,0). */
+    CtShm *green = ct_shm_create(&c, 4, 4, WL_SHM_FORMAT_ARGB8888);
+    if (green == NULL) goto out;
+    ct_shm_fill(green, 0, 255, 0, 255);
+    wl_surface_attach(cs, green->buffer, 0, 1);
+    wl_surface_damage(cs, 0, 0, 4, 4);
+    wl_surface_commit(cs);
+    ct_pump(&c, 6);
+    if (!ct_capture(h, px, 120, 120)
+        || !ct_px_near(px, 120, 48, 50, 0, 255, 0, 10)
+        || !ct_px_near(px, 120, 51, 53, 0, 255, 0, 10)
+        || !ct_px_near(px, 120, 47, 50, 0x20, 0x40, 0x60, 8)
+        || !host_cursor_rgba(h, NULL, 0, &ew, &eh, &ehx, &ehy)
+        || ew != 4 || eh != 4 || ehx != 2 || ehy != 0) {
+        fprintf(stderr, "instantwm[cursor-test]: accumulated attach offset wrong (%d,%d)\n",
+                ehx, ehy);
+        goto out;
+    }
+
+    /* A fresh set_cursor on the same surface resets the hotspot before the
+     * next commit (no further offset request). */
+    ct_set_cursor(&c, cs, c.enter_serial, 3, 3);
+    if (!ct_capture(h, px, 120, 120)
+        || !ct_px_near(px, 120, 47, 47, 0, 255, 0, 10)
+        || !ct_px_near(px, 120, 50, 50, 0, 255, 0, 10)) {
+        fprintf(stderr, "instantwm[cursor-test]: set_cursor reset hotspot wrong\n");
+        goto out;
+    }
+
+    /* Large offset drives the hotspot negative; rendering/hotspot clamp to
+     * the leading edge exactly like the existing hotspot clamp tests. */
+    CtShm *blue = ct_shm_create(&c, 4, 4, WL_SHM_FORMAT_ARGB8888);
+    if (blue == NULL) goto out;
+    ct_shm_fill(blue, 0, 0, 255, 255);
+    wl_surface_attach(cs, blue->buffer, 4, 4);
+    wl_surface_damage(cs, 0, 0, 4, 4);
+    wl_surface_commit(cs);
+    ct_pump(&c, 6);
+    if (!ct_capture(h, px, 120, 120)
+        || !ct_px_near(px, 120, 50, 50, 0, 0, 255, 10)
+        || !ct_px_near(px, 120, 53, 53, 0, 0, 255, 10)
+        || !host_cursor_rgba(h, NULL, 0, &ew, &eh, &ehx, &ehy)
+        || ehx != 0 || ehy != 0) {
+        fprintf(stderr, "instantwm[cursor-test]: negative attach-offset hotspot clamp wrong\n");
+        goto out;
+    }
+    rc = 1;
+out:
+    ct_close(&c);
+    (void)wmwl_apply_output_config(handle, 1, 120, 120, 60000, 0, 0, 0, 1);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Cursor surface subsurface tree: offsets, sync, stacking and export         */
+/* ------------------------------------------------------------------------- */
+
+int32_t wmwl_test_client_cursor_subsurface(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    uint8_t probe[4];
+    if (!capture_scene_rgba(h, 0, 0, 1, 1, probe)) return -1;
+    if (!wmwl_apply_output_config(handle, 1, 120, 120, 60000, 0, 0, 0, 1)) return 0;
+    CtClient c;
+    if (!ct_open(&c, h, handle)) return 0;
+    int32_t rc = 0;
+    uint8_t px[120 * 120 * 4];
+    if (!ct_map_toplevel(&c, 0, 0, 120, 120, 0x20, 0x40, 0x60)) goto out;
+    if (!wmwl_test_inject_pointer(handle, 50, 50, 0, 0)) goto out;
+    if (ct_get_pointer(&c) == NULL || c.enter_serial == 0u) goto out;
+    if (c.subcompositor == NULL) goto out;
+
+    CtShm *main_shm = ct_shm_create(&c, 8, 8, WL_SHM_FORMAT_ARGB8888);
+    if (main_shm == NULL) goto out;
+    ct_shm_fill(main_shm, 255, 0, 0, 255);
+    struct wl_surface *cs = ct_cursor_surface(&c, main_shm, 1, 0);
+    if (cs == NULL) goto out;
+    ct_set_cursor(&c, cs, c.enter_serial, 0, 0);
+    if (!ct_capture(h, px, 120, 120) || !ct_px_near(px, 120, 55, 55, 255, 0, 0, 10)) {
+        fprintf(stderr, "instantwm[cursor-test]: cursor tree base wrong\n");
+        goto out;
+    }
+
+    /* Child A at (4,0): synchronized commit is invisible until the cursor
+     * surface itself commits, then renders at the parent-relative offset. */
+    struct wl_surface *ca = wl_compositor_create_surface(c.compositor);
+    struct wl_subsurface *sa = wl_subcompositor_get_subsurface(c.subcompositor, ca, cs);
+    if (ca == NULL || sa == NULL) goto out;
+    wl_subsurface_set_position(sa, 4, 0);
+    CtShm *ga = ct_shm_create(&c, 4, 4, WL_SHM_FORMAT_ARGB8888);
+    if (ga == NULL) goto out;
+    ct_shm_fill(ga, 0, 255, 0, 255);
+    wl_surface_attach(ca, ga->buffer, 0, 0);
+    wl_surface_damage(ca, 0, 0, 4, 4);
+    wl_surface_commit(ca);
+    ct_pump(&c, 6);
+    if (!ct_capture(h, px, 120, 120) || !ct_px_near(px, 120, 55, 51, 255, 0, 0, 10)) {
+        fprintf(stderr, "instantwm[cursor-test]: cursor subsurface committed before parent\n");
+        goto out;
+    }
+    wl_surface_commit(cs);
+    ct_pump(&c, 6);
+    if (!ct_capture(h, px, 120, 120)
+        || !ct_px_near(px, 120, 55, 51, 0, 255, 0, 10)
+        || !ct_px_near(px, 120, 53, 51, 255, 0, 0, 10)
+        || !ct_px_near(px, 120, 58, 51, 0x20, 0x40, 0x60, 8)) {
+        fprintf(stderr, "instantwm[cursor-test]: cursor subsurface offset/placement wrong\n");
+        goto out;
+    }
+    int32_t ew = 0, eh = 0, ehx = 0, ehy = 0;
+    uint8_t exp[8 * 8 * 4];
+    if (!host_cursor_rgba(h, exp, sizeof exp, &ew, &eh, &ehx, &ehy)
+        || ew != 8 || eh != 8 || ehx != 0 || ehy != 0
+        || !(exp[((size_t)1 * 8u + 5u) * 4u + 1u] > 200u)
+        || !(exp[((size_t)1 * 8u + 0u) * 4u + 0u] > 200u)) {
+        fprintf(stderr, "instantwm[cursor-test]: cursor tree export wrong %dx%d\n", ew, eh);
+        goto out;
+    }
+
+    /* Child B at (4,2) overlaps A; default stacking puts B above A. */
+    struct wl_surface *cb = wl_compositor_create_surface(c.compositor);
+    struct wl_subsurface *sb = wl_subcompositor_get_subsurface(c.subcompositor, cb, cs);
+    if (cb == NULL || sb == NULL) goto out;
+    wl_subsurface_set_position(sb, 4, 2);
+    CtShm *gb = ct_shm_create(&c, 4, 4, WL_SHM_FORMAT_ARGB8888);
+    if (gb == NULL) goto out;
+    ct_shm_fill(gb, 255, 255, 0, 255);
+    wl_surface_attach(cb, gb->buffer, 0, 0);
+    wl_surface_damage(cb, 0, 0, 4, 4);
+    wl_surface_commit(cb);
+    wl_surface_commit(cs);
+    ct_pump(&c, 6);
+    if (!ct_capture(h, px, 120, 120)
+        || !ct_px_near(px, 120, 55, 51, 0, 255, 0, 10)
+        || !ct_px_near(px, 120, 55, 53, 255, 255, 0, 10)
+        || !ct_px_near(px, 120, 55, 54, 255, 255, 0, 10)) {
+        fprintf(stderr, "instantwm[cursor-test]: cursor sibling default stacking wrong\n");
+        goto out;
+    }
+
+    /* place_below(B, A) brings A back on top of the overlap. */
+    wl_subsurface_place_below(sb, ca);
+    wl_surface_commit(cs);
+    ct_pump(&c, 6);
+    if (!ct_capture(h, px, 120, 120)
+        || !ct_px_near(px, 120, 55, 53, 0, 255, 0, 10)
+        || !ct_px_near(px, 120, 55, 54, 255, 255, 0, 10)) {
+        fprintf(stderr, "instantwm[cursor-test]: cursor sibling restack wrong\n");
+        goto out;
+    }
+
+    /* Synchronized child buffer update waits for the cursor parent commit. */
+    CtShm *blue = ct_shm_create(&c, 4, 4, WL_SHM_FORMAT_ARGB8888);
+    if (blue == NULL) goto out;
+    ct_shm_fill(blue, 0, 0, 255, 255);
+    wl_surface_attach(ca, blue->buffer, 0, 0);
+    wl_surface_damage(ca, 0, 0, 4, 4);
+    wl_surface_commit(ca);
+    ct_pump(&c, 6);
+    if (!ct_capture(h, px, 120, 120) || !ct_px_near(px, 120, 55, 53, 0, 255, 0, 10)) {
+        fprintf(stderr, "instantwm[cursor-test]: cursor child sync commit visible early\n");
+        goto out;
+    }
+    wl_surface_commit(cs);
+    ct_pump(&c, 6);
+    if (!ct_capture(h, px, 120, 120)
+        || !ct_px_near(px, 120, 55, 53, 0, 0, 255, 10)
+        || !ct_px_near(px, 120, 55, 54, 255, 255, 0, 10)) {
+        fprintf(stderr, "instantwm[cursor-test]: cursor child sync commit not applied\n");
+        goto out;
+    }
+
+    wl_subsurface_destroy(sa);
+    wl_subsurface_destroy(sb);
+    wl_surface_destroy(ca);
+    wl_surface_destroy(cb);
+    ct_pump(&c, 4);
+    rc = 1;
+out:
     ct_close(&c);
     (void)wmwl_apply_output_config(handle, 1, 120, 120, 60000, 0, 0, 0, 1);
     return rc;

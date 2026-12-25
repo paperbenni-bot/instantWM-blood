@@ -586,14 +586,13 @@ static void client_cursor_buffer_pixel(WmwlBuffer *b, int32_t bx, int32_t by, ui
     out[3] = b->format == WL_SHM_FORMAT_XRGB8888 ? 0xFFu : p[3];
 }
 
-/* Export a committed client cursor buffer as top-down RGBA at its logical
- * surface size, applying wl_surface.buffer_scale, buffer_transform and
- * viewporter source (same mapping as the scene renderer). */
-static int client_cursor_export_rgba(WmwlHost *h, WmwlSurface *s, WmwlBuffer *b,
-                                     int32_t lw, int32_t lh, uint8_t *out) {
-    (void)h;
+/* Sample one logical pixel of a committed client cursor buffer, applying
+ * wl_surface.buffer_scale, buffer_transform and viewporter source (same
+ * mapping as the scene renderer). Returns premultiplied RGBA. */
+static void client_cursor_sampled_pixel(WmwlSurface *s, WmwlBuffer *b,
+                                        int32_t lw, int32_t lh,
+                                        int32_t x, int32_t y, uint8_t out[4]) {
     int32_t bw = b->w, bh = b->h;
-    if (bw <= 0 || bh <= 0 || lw <= 0 || lh <= 0) return 0;
     int32_t Tb = s->buffer_transform >= 0 && s->buffer_transform <= 7
         ? s->buffer_transform : 0;
     int swaps = wmwl_transform_swaps(Tb);
@@ -601,41 +600,125 @@ static int client_cursor_export_rgba(WmwlHost *h, WmwlSurface *s, WmwlBuffer *b,
     double th = (double)(swaps ? bw : bh);
     int32_t sc = surface_scale(s);
     if (sc < 1) sc = 1;
-    for (int32_t y = 0; y < lh; y++) {
-        for (int32_t x = 0; x < lw; x++) {
-            double nx = ((double)x + 0.5) / (double)lw;
-            double ny = ((double)y + 0.5) / (double)lh;
-            double sx_px, sy_px;
-            if (s->vp_src_set) {
-                sx_px = (s->vp_src_x + nx * s->vp_src_w) * (double)sc;
-                sy_px = (s->vp_src_y + ny * s->vp_src_h) * (double)sc;
-            } else {
-                sx_px = nx * tw;
-                sy_px = ny * th;
-            }
-            double bx = 0.0, by = 0.0;
-            wmwl_transform_point(wmwl_transform_invert(Tb), tw, th,
-                                 sx_px, sy_px, &bx, &by);
-            int32_t ix = (int32_t)bx;
-            int32_t iy = (int32_t)by;
-            if (ix < 0) ix = 0;
-            if (iy < 0) iy = 0;
-            if (ix >= bw) ix = bw - 1;
-            if (iy >= bh) iy = bh - 1;
-            uint8_t px[4];
-            client_cursor_buffer_pixel(b, ix, iy, px);
-            uint8_t *dst = out + ((size_t)y * (size_t)lw + (size_t)x) * 4u;
-            dst[0] = px[0];
-            dst[1] = px[1];
-            dst[2] = px[2];
-            dst[3] = px[3];
-        }
+    double nx = ((double)x + 0.5) / (double)lw;
+    double ny = ((double)y + 0.5) / (double)lh;
+    double sx_px, sy_px;
+    if (s->vp_src_set) {
+        sx_px = (s->vp_src_x + nx * s->vp_src_w) * (double)sc;
+        sy_px = (s->vp_src_y + ny * s->vp_src_h) * (double)sc;
+    } else {
+        sx_px = nx * tw;
+        sy_px = ny * th;
+    }
+    double bx = 0.0, by = 0.0;
+    wmwl_transform_point(wmwl_transform_invert(Tb), tw, th,
+                         sx_px, sy_px, &bx, &by);
+    int32_t ix = (int32_t)bx;
+    int32_t iy = (int32_t)by;
+    if (ix < 0) ix = 0;
+    if (iy < 0) iy = 0;
+    if (ix >= bw) ix = bw - 1;
+    if (iy >= bh) iy = bh - 1;
+    client_cursor_buffer_pixel(b, ix, iy, out);
+}
+
+/* Bounding box of the cursor surface tree in main-surface logical
+ * coordinates. A NULL-buffer child (and its descendants) is hidden and
+ * skipped; an unsupported (dmabuf) buffer makes the export fall back. */
+static int client_cursor_tree_bounds(WmwlSurface *s, int32_t ox, int32_t oy,
+                                     int32_t *min_x, int32_t *min_y,
+                                     int32_t *max_x, int32_t *max_y,
+                                     int is_root) {
+    WmwlBuffer *b = cursor_surface_committed_buffer(s);
+    if (b == NULL) return is_root ? 0 : 1;
+    if (!client_cursor_export_supported(b)) return 0;
+    int32_t w = 1, ht = 1;
+    cursor_surface_logical_size(s, b, &w, &ht);
+    int32_t x1 = layer_clamp_coord((int64_t)ox + (int64_t)w);
+    int32_t y1 = layer_clamp_coord((int64_t)oy + (int64_t)ht);
+    if (ox < *min_x) *min_x = ox;
+    if (oy < *min_y) *min_y = oy;
+    if (x1 > *max_x) *max_x = x1;
+    if (y1 > *max_y) *max_y = y1;
+    WmwlSurface *child;
+    wl_list_for_each(child, &s->subsurfaces, link_sub) {
+        int32_t cx = layer_clamp_coord((int64_t)ox + (int64_t)child->sub_x);
+        int32_t cy = layer_clamp_coord((int64_t)oy + (int64_t)child->sub_y);
+        if (!client_cursor_tree_bounds(child, cx, cy, min_x, min_y, max_x, max_y, 0))
+            return 0;
     }
     return 1;
 }
 
+static WmwlSurface *cursor_child_at(WmwlSurface *parent, int index) {
+    int i = 0;
+    WmwlSurface *child;
+    wl_list_for_each(child, &parent->subsurfaces, link_sub) {
+        if (i == index) return child;
+        i++;
+    }
+    return NULL;
+}
+
+static void client_cursor_draw_node(WmwlSurface *s, int32_t ox, int32_t oy,
+                                    int32_t box_x, int32_t box_y,
+                                    uint8_t *rgba, int32_t cw, int32_t ch) {
+    WmwlBuffer *b = cursor_surface_committed_buffer(s);
+    if (b == NULL) return; /* hidden subtree */
+    int count = 0;
+    WmwlSurface *child;
+    wl_list_for_each(child, &s->subsurfaces, link_sub) count++;
+    int below = s->sub_parent_below;
+    if (below < 0) below = 0;
+    if (below > count) below = count;
+    for (int i = 0; i < below; i++) {
+        child = cursor_child_at(s, i);
+        if (child != NULL)
+            client_cursor_draw_node(child,
+                                    layer_clamp_coord((int64_t)ox + child->sub_x),
+                                    layer_clamp_coord((int64_t)oy + child->sub_y),
+                                    box_x, box_y, rgba, cw, ch);
+    }
+    int32_t lw = 1, lh = 1;
+    cursor_surface_logical_size(s, b, &lw, &lh);
+    int32_t dx0 = ox - box_x;
+    int32_t dy0 = oy - box_y;
+    for (int32_t y = 0; y < lh; y++) {
+        int32_t dy = dy0 + y;
+        if (dy < 0 || dy >= ch) continue;
+        for (int32_t x = 0; x < lw; x++) {
+            int32_t dx = dx0 + x;
+            if (dx < 0 || dx >= cw) continue;
+            uint8_t src[4];
+            client_cursor_sampled_pixel(s, b, lw, lh, x, y, src);
+            uint8_t *dst = rgba + ((size_t)dy * (size_t)cw + (size_t)dx) * 4u;
+            uint32_t a = src[3];
+            if (a == 0u) continue;
+            if (a == 255u) {
+                dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = 255u;
+                continue;
+            }
+            uint32_t inv = 255u - a;
+            dst[0] = (uint8_t)(src[0] + (dst[0] * inv + 127u) / 255u);
+            dst[1] = (uint8_t)(src[1] + (dst[1] * inv + 127u) / 255u);
+            dst[2] = (uint8_t)(src[2] + (dst[2] * inv + 127u) / 255u);
+            dst[3] = (uint8_t)(a + (dst[3] * inv + 127u) / 255u);
+        }
+    }
+    for (int i = below; i < count; i++) {
+        child = cursor_child_at(s, i);
+        if (child != NULL)
+            client_cursor_draw_node(child,
+                                    layer_clamp_coord((int64_t)ox + child->sub_x),
+                                    layer_clamp_coord((int64_t)oy + child->sub_y),
+                                    box_x, box_y, rgba, cw, ch);
+    }
+}
+
 /* Export the effective client cursor (when active) as RGBA; returns 1 when
- * the cursor is a client surface with a usable committed image. */
+ * the cursor is a client surface tree with a usable committed image. The
+ * exported image is the tree's bounding box relative to the main surface,
+ * with children composited in their stacking order. */
 static int host_cursor_rgba_client(WmwlHost *h, uint8_t *out, size_t cap,
                                    int32_t *width, int32_t *height,
                                    int32_t *hot_x, int32_t *hot_y) {
@@ -644,18 +727,33 @@ static int host_cursor_rgba_client(WmwlHost *h, uint8_t *out, size_t cap,
     cursor_surface_sync(h, 0);
     WmwlBuffer *b = cursor_surface_committed_buffer(s);
     if (!client_cursor_export_supported(b)) return 0;
+    int32_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;
     int32_t lw = 1, lh = 1;
     cursor_surface_logical_size(s, b, &lw, &lh);
-    int32_t hx = cursor_clamp_hotspot(h->client_cursor_hot_x, lw);
-    int32_t hy = cursor_clamp_hotspot(h->client_cursor_hot_y, lh);
-    if (width != NULL) *width = lw;
-    if (height != NULL) *height = lh;
+    max_x = lw;
+    max_y = lh;
+    WmwlSurface *child;
+    wl_list_for_each(child, &s->subsurfaces, link_sub) {
+        if (!client_cursor_tree_bounds(child, child->sub_x, child->sub_y,
+                                       &min_x, &min_y, &max_x, &max_y, 0))
+            return 0;
+    }
+    int64_t cw64 = (int64_t)max_x - (int64_t)min_x;
+    int64_t ch64 = (int64_t)max_y - (int64_t)min_y;
+    if (cw64 <= 0 || ch64 <= 0 || cw64 > WM_MAX_BUFFER_DIM || ch64 > WM_MAX_BUFFER_DIM)
+        return 0;
+    int32_t cw = (int32_t)cw64, ch = (int32_t)ch64;
+    int32_t hx = cursor_clamp_hotspot(layer_clamp_coord((int64_t)h->client_cursor_hot_x - min_x), cw);
+    int32_t hy = cursor_clamp_hotspot(layer_clamp_coord((int64_t)h->client_cursor_hot_y - min_y), ch);
+    if (width != NULL) *width = cw;
+    if (height != NULL) *height = ch;
     if (hot_x != NULL) *hot_x = hx;
     if (hot_y != NULL) *hot_y = hy;
     if (out != NULL) {
-        size_t need = (size_t)lw * (size_t)lh * 4u;
+        size_t need = (size_t)cw * (size_t)ch * 4u;
         if (cap < need) return 0;
-        return client_cursor_export_rgba(h, s, b, lw, lh, out);
+        memset(out, 0, need);
+        client_cursor_draw_node(s, 0, 0, min_x, min_y, out, cw, ch);
     }
     return 1;
 }

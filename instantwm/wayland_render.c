@@ -37,16 +37,25 @@ static void buffer_free(WmwlBuffer *b);
 static int buffer_surface_referenced(WmwlBuffer *b) {
     WmwlSurface *s;
     wl_list_for_each(s, &g_host.surfaces, link) {
-        if (s->buffer == b || s->held_prev == b || s->pending_buffer == b) return 1;
+        if (s->buffer == b || s->held_prev == b || s->pending_buffer == b
+            || s->sub_pending_attach_buffer == b || s->sub_cached_buffer == b)
+            return 1;
     }
     return 0;
 }
+
 
 /* Free a resource-less buffer once nothing references it any more. */
 static void buffer_maybe_free(WmwlBuffer *b) {
     if (b == NULL || b->resource != NULL) return;
     if (buffer_surface_referenced(b)) return;
     buffer_free(b);
+}
+
+/* Release an unreferenced client-destroyed buffer after a staged/cached
+ * subsurface reference was dropped. */
+void buffer_maybe_free_orphan(WmwlBuffer *b) {
+    if (b != NULL) buffer_maybe_free(b);
 }
 
 /* Tell the client it may reuse the buffer. It stays attached to the surface
@@ -939,18 +948,13 @@ static void surface_uv_at(WmwlSurface *s, double nx, double ny, double *u, doubl
 
 /// Draw one surface buffer with its local origin at `(ox, oy)` in output
 /// coordinates, clipped to `(clip_x, clip_y, clip_w, clip_h)` when `has_clip`.
-static void draw_surface_quad_at(WmwlHost *h, WmwlSurface *s, int32_t ox, int32_t oy,
-                                 int32_t clip_x, int32_t clip_y, int32_t clip_w, int32_t clip_h,
-                                 int has_clip) {
-    if (s->buffer == NULL) return;
-    GLuint tex = buffer_texture(s->buffer);
-    if (tex == 0) return;
+/* Rendered logical size of a surface's content (buffer transform/scale,
+ * single-pixel override, viewporter destination). Mirrors the quad size in
+ * draw_surface_quad_at; hit testing uses the same extent. */
+void surface_render_size(WmwlSurface *s, int32_t *ow, int32_t *oh) {
     int32_t w = 1, ht = 1;
     surface_content_size(s, &w, &ht);
-    int mode = buffer_draw_mode(s->buffer);
-    /* wp_viewporter: destination size overrides the buffer size, source rect
-     * selects a sub-rectangle of surface coordinates. */
-    if (s->buffer->kind == WM_BUF_SOLID && s->sw > 0) {
+    if (s->buffer != NULL && s->buffer->kind == WM_BUF_SOLID && s->sw > 0) {
         w = s->sw;
         ht = s->sh > 0 ? s->sh : s->sw;
     }
@@ -960,6 +964,19 @@ static void draw_surface_quad_at(WmwlHost *h, WmwlSurface *s, int32_t ox, int32_
     }
     if (w < 1) w = 1;
     if (ht < 1) ht = 1;
+    if (ow != NULL) *ow = w;
+    if (oh != NULL) *oh = ht;
+}
+
+static void draw_surface_quad_at(WmwlHost *h, WmwlSurface *s, int32_t ox, int32_t oy,
+                                 int32_t clip_x, int32_t clip_y, int32_t clip_w, int32_t clip_h,
+                                 int has_clip) {
+    if (s->buffer == NULL) return;
+    GLuint tex = buffer_texture(s->buffer);
+    if (tex == 0) return;
+    int32_t w = 1, ht = 1;
+    surface_render_size(s, &w, &ht);
+    int mode = buffer_draw_mode(s->buffer);
     float alpha = (float)s->alpha_modifier / 65536.0f;
     double utl = 0.0, vtl = 0.0, utr = 1.0, vtr = 0.0;
     double ubr = 1.0, vbr = 1.0, ubl = 0.0, vbl = 1.0;
@@ -990,21 +1007,37 @@ static void draw_surface_quad(WmwlHost *h, WmwlSurface *s, int32_t x, int32_t y)
                          x, y, cw, ch, 1);
 }
 
-/// Draw subsurface descendants (arbitrary depth) relative to their parent's
-/// composited surface origin. Foot's CSD titlebar is a child at (0, -26) with
-/// nested button subsurfaces; it must follow the parent's geometry offset
-/// (the parent window geometry starts 26 px above the content surface) and
-/// stay clipped to the root WM rect, otherwise the titlebar is drawn 26 px
-/// too high over the neighbouring tile and the top of its own tile is empty.
-static void draw_surface_children(WmwlHost *h, WmwlSurface *parent,
-                                  int32_t parent_ox, int32_t parent_oy,
-                                  int32_t clip_x, int32_t clip_y, int32_t clip_w, int32_t clip_h) {
+/* Draw one surface stack (children below the parent, the surface itself,
+ * then children above it, recursively). Subsurface stacking order is rebuilt
+ * from place_above/place_below in wayland_surface.c; sub_parent_below is the
+ * number of committed children below the parent in parent->subsurfaces.
+ * Foot's CSD titlebar is a child at (0, -26) with nested button subsurfaces;
+ * the parent's geometry offset anchors the buffer origin and the root WM
+ * rect clips the whole tree. */
+static void draw_surface_stack_at(WmwlHost *h, WmwlSurface *s,
+                                  int32_t ox, int32_t oy,
+                                  int32_t clip_x, int32_t clip_y,
+                                  int32_t clip_w, int32_t clip_h) {
+    if (s->buffer == NULL) return;
+    int count = 0;
     WmwlSurface *child;
-    wl_list_for_each(child, &parent->subsurfaces, link_sub) {
-        int32_t cox = parent_ox + child->sub_x;
-        int32_t coy = parent_oy + child->sub_y;
-        draw_surface_quad_at(h, child, cox, coy, clip_x, clip_y, clip_w, clip_h, 1);
-        draw_surface_children(h, child, cox, coy, clip_x, clip_y, clip_w, clip_h);
+    wl_list_for_each(child, &s->subsurfaces, link_sub) count++;
+    int below = s->sub_parent_below;
+    if (below < 0) below = 0;
+    if (below > count) below = count;
+    int idx = 0;
+    wl_list_for_each(child, &s->subsurfaces, link_sub) {
+        if (idx >= below) break;
+        draw_surface_stack_at(h, child, ox + child->sub_x, oy + child->sub_y,
+                              clip_x, clip_y, clip_w, clip_h);
+        idx++;
+    }
+    draw_surface_quad_at(h, s, ox, oy, clip_x, clip_y, clip_w, clip_h, 1);
+    idx = 0;
+    wl_list_for_each(child, &s->subsurfaces, link_sub) {
+        if (idx++ < below) continue;
+        draw_surface_stack_at(h, child, ox + child->sub_x, oy + child->sub_y,
+                              clip_x, clip_y, clip_w, clip_h);
     }
 }
 
@@ -1040,8 +1073,28 @@ void draw_surface_tree(WmwlHost *h, WmwlSurface *s) {
         int32_t oy = s->sy - surface_geo_y(s);
         int32_t cw = s->sw > 0 ? s->sw : content_w;
         int32_t ch = s->sh > 0 ? s->sh : content_h;
+        if (s->buffer == NULL) return;
+        surface_sync_origins(h);
+        int count = 0;
+        WmwlSurface *child;
+        wl_list_for_each(child, &s->subsurfaces, link_sub) count++;
+        int below = s->sub_parent_below;
+        if (below < 0) below = 0;
+        if (below > count) below = count;
+        int idx = 0;
+        wl_list_for_each(child, &s->subsurfaces, link_sub) {
+            if (idx >= below) break;
+            draw_surface_stack_at(h, child, ox + child->sub_x, oy + child->sub_y,
+                                  s->sx, s->sy, cw, ch);
+            idx++;
+        }
         draw_surface_quad_at(h, s, ox, oy, s->sx, s->sy, cw, ch, 1);
-        draw_surface_children(h, s, ox, oy, s->sx, s->sy, cw, ch);
+        idx = 0;
+        wl_list_for_each(child, &s->subsurfaces, link_sub) {
+            if (idx++ < below) continue;
+            draw_surface_stack_at(h, child, ox + child->sub_x, oy + child->sub_y,
+                                  s->sx, s->sy, cw, ch);
+        }
     }
 }
 
@@ -1078,6 +1131,58 @@ static void cursor_uv_at(WmwlSurface *s, WmwlBuffer *b, double nx, double ny,
     *v = by / (double)bh;
 }
 
+/* Draw one cursor-surface node's own content (the committed buffer, not a
+ * pending attach) at logical origin (ox, oy). */
+static void draw_cursor_quad_at(WmwlHost *h, WmwlSurface *s, double ox, double oy) {
+    WmwlBuffer *b = cursor_surface_committed_buffer(s);
+    if (b == NULL) return;
+    GLuint tex = buffer_texture(b);
+    if (tex == 0) return;
+    int32_t w = 1, ht = 1;
+    cursor_surface_logical_size(s, b, &w, &ht);
+    double utl = 0.0, vtl = 0.0, utr = 1.0, vtr = 0.0;
+    double ubr = 1.0, vbr = 1.0, ubl = 0.0, vbl = 1.0;
+    cursor_uv_at(s, b, 0.0, 0.0, &utl, &vtl);
+    cursor_uv_at(s, b, 1.0, 0.0, &utr, &vtr);
+    cursor_uv_at(s, b, 1.0, 1.0, &ubr, &vbr);
+    cursor_uv_at(s, b, 0.0, 1.0, &ubl, &vbl);
+    float alpha = (float)s->alpha_modifier / 65536.0f;
+    int mode = buffer_draw_mode(b);
+    scene_quad_uv_corners(h, ox, oy, (double)w, (double)ht, tex, mode,
+                          1.0f, 1.0f, 1.0f, alpha,
+                          (float)utl, (float)vtl, (float)utr, (float)vtr,
+                          (float)ubr, (float)vbr, (float)ubl, (float)vbl,
+                          0, 0.0, 0.0, 0.0, 0.0);
+}
+
+/* Composite a cursor surface and its subsurface tree at `(ox, oy)` (the main
+ * surface origin). Subsurface offsets are parent-relative and children follow
+ * the same below-parent/above-parent stacking order as scene surfaces. */
+static void draw_cursor_surface_tree(WmwlHost *h, WmwlSurface *s,
+                                     double ox, double oy) {
+    if (s == NULL || cursor_surface_committed_buffer(s) == NULL) return;
+    int count = 0;
+    WmwlSurface *child;
+    wl_list_for_each(child, &s->subsurfaces, link_sub) count++;
+    int below = s->sub_parent_below;
+    if (below < 0) below = 0;
+    if (below > count) below = count;
+    int idx = 0;
+    wl_list_for_each(child, &s->subsurfaces, link_sub) {
+        if (idx >= below) break;
+        draw_cursor_surface_tree(h, child, ox + (double)child->sub_x,
+                                 oy + (double)child->sub_y);
+        idx++;
+    }
+    draw_cursor_quad_at(h, s, ox, oy);
+    idx = 0;
+    wl_list_for_each(child, &s->subsurfaces, link_sub) {
+        if (idx++ < below) continue;
+        draw_cursor_surface_tree(h, child, ox + (double)child->sub_x,
+                                 oy + (double)child->sub_y);
+    }
+}
+
 /* Draw the effective client cursor surface (wl_pointer.set_cursor) over the
  * scene, with its hotspot at the pointer. Hidden/unfocused client cursors and
  * NULL-buffer cursor surfaces draw nothing; the parent compositor/theme cursor
@@ -1089,8 +1194,6 @@ static void draw_client_cursor(WmwlHost *h) {
     if (s == NULL) return;
     WmwlBuffer *b = cursor_surface_committed_buffer(s);
     if (b == NULL) return;
-    GLuint tex = buffer_texture(b);
-    if (tex == 0) return;
     int32_t w = 1, ht = 1;
     cursor_surface_logical_size(s, b, &w, &ht);
     int32_t hx = cursor_clamp_hotspot(h->client_cursor_hot_x, w);
@@ -1098,20 +1201,9 @@ static void draw_client_cursor(WmwlHost *h) {
     double scale = h->scale > 0 ? (double)h->scale : 1.0;
     double px = round((h->pointer_x - (double)hx) * scale) / scale;
     double py = round((h->pointer_y - (double)hy) * scale) / scale;
-    double utl = 0.0, vtl = 0.0, utr = 1.0, vtr = 0.0;
-    double ubr = 1.0, vbr = 1.0, ubl = 0.0, vbl = 1.0;
-    cursor_uv_at(s, b, 0.0, 0.0, &utl, &vtl);
-    cursor_uv_at(s, b, 1.0, 0.0, &utr, &vtr);
-    cursor_uv_at(s, b, 1.0, 1.0, &ubr, &vbr);
-    cursor_uv_at(s, b, 0.0, 1.0, &ubl, &vbl);
-    float alpha = (float)s->alpha_modifier / 65536.0f;
-    int mode = buffer_draw_mode(b);
+    surface_sync_origins(h);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    scene_quad_uv_corners(h, px, py, (double)w, (double)ht, tex, mode,
-                          1.0f, 1.0f, 1.0f, alpha,
-                          (float)utl, (float)vtl, (float)utr, (float)vtr,
-                          (float)ubr, (float)vbr, (float)ubl, (float)vbl,
-                          0, 0.0, 0.0, 0.0, 0.0);
+    draw_cursor_surface_tree(h, s, px, py);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 }
 
