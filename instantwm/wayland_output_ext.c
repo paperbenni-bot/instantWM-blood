@@ -76,7 +76,10 @@ static void head_send_all(WmwlHost *h, WmwlOutputHead *head) {
     zwlr_output_head_v1_send_current_mode(res, head->mode_resource);
     zwlr_output_head_v1_send_position(res, h->output_x, h->output_y);
     zwlr_output_head_v1_send_transform(res, h->output_transform);
-    zwlr_output_head_v1_send_scale(res, wl_fixed_from_int(h->scale > 0 ? h->scale : 1));
+    {
+        int32_t sm = (h->scale_milli > 0 ? h->scale_milli : (h->scale > 0 ? h->scale * 1000 : 1000));
+        zwlr_output_head_v1_send_scale(res, wl_fixed_from_double((double)sm / 1000.0));
+    }
     zwlr_output_head_v1_send_make(res, "instantWM");
     zwlr_output_head_v1_send_model(res, "nested");
     zwlr_output_head_v1_send_serial_number(res, "1");
@@ -186,7 +189,7 @@ static int config_head_apply(WmwlConfigHead *ch, WmwlHost *h, int commit) {
     if (ch->mode_set && (ch->w <= 0 || ch->h <= 0
                          || ch->w > WM_MAX_OUTPUT_DIM || ch->h > WM_MAX_OUTPUT_DIM)) return 0;
     double scale = ch->have_scale ? wl_fixed_to_double(ch->scale) : 1.0;
-    if (ch->have_scale && (scale < 1.0 || scale > (double)WM_MAX_OUTPUT_SCALE)) return 0;
+    if (ch->have_scale && (scale < 0.1 || scale > (double)WM_MAX_OUTPUT_SCALE)) return 0;
     if (!commit) return 1;
     h->output_enabled = 1;
     if (ch->mode_set) {
@@ -194,7 +197,13 @@ static int config_head_apply(WmwlConfigHead *ch, WmwlHost *h, int commit) {
         h->height = ch->h;
         if (ch->refresh > 0) h->output_refresh = (uint32_t)ch->refresh;
     }
-    if (ch->have_scale) h->scale = (int32_t)scale;
+    if (ch->have_scale) {
+        int32_t sm = (int32_t)(scale * 1000.0 + 0.5);
+        if (sm < 100) sm = 100;
+        h->scale_milli = sm;
+        h->scale = (int32_t)((sm + 999) / 1000);
+        if (h->scale < 1) h->scale = 1;
+    }
     if (ch->have_transform) {
         int32_t t = ch->transform;
         if (t < 0) t = 0;
@@ -423,21 +432,27 @@ int32_t wmwl_apply_output_config(uint64_t handle, int32_t enabled, int32_t width
                                  int32_t scale) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 0;
+    /* `scale` is an integer whole-unit scale (1..16, legacy API callers) or
+     * a milli-scale (100..1024000, e.g. 1500 = 1.5x). */
+    int32_t scale_milli = scale;
+    if (scale_milli > 0 && scale_milli <= 16) scale_milli *= 1000;
     if (enabled != 0) {
         if (width <= 0) width = h->width;
         if (height <= 0) height = h->height;
         if (width <= 0 || height <= 0
             || width > WM_MAX_OUTPUT_DIM || height > WM_MAX_OUTPUT_DIM) return 0;
         if (refresh_milli <= 0) refresh_milli = (int32_t)(h->output_refresh > 0 ? h->output_refresh : 60000u);
-        if (scale < 1 || scale > WM_MAX_OUTPUT_SCALE) return 0;
+        if (scale_milli < 100 || scale_milli > WM_MAX_OUTPUT_SCALE * 1000) return 0;
         if (transform < 0 || transform > 7) transform = 0;
     }
+    int32_t scale_int = (scale_milli > 0 ? (int32_t)((scale_milli + 999) / 1000) : 1);
+    if (scale_int < 1) scale_int = 1;
     int changed = h->output_enabled != (enabled != 0);
     if (enabled != 0) {
         changed = changed || h->width != width || h->height != height
             || (int32_t)h->output_refresh != refresh_milli
             || h->output_x != x || h->output_y != y
-            || h->output_transform != transform || h->scale != scale;
+            || h->output_transform != transform || h->scale_milli != scale_milli;
     }
     if (!changed) return 1;
     h->output_enabled = enabled != 0;
@@ -448,7 +463,8 @@ int32_t wmwl_apply_output_config(uint64_t handle, int32_t enabled, int32_t width
         h->output_x = x;
         h->output_y = y;
         h->output_transform = transform;
-        h->scale = scale;
+        h->scale_milli = scale_milli;
+        h->scale = scale_int;
     }
     host_window_sync_output(h);
     output_send_state(h);

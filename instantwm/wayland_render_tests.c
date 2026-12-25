@@ -79,6 +79,9 @@ int32_t wmwl_test_render_output_projection(uint64_t handle) {
         { 320, 240, 6, 1, 320, 240 },
         { 320, 240, 7, 1, 240, 320 },
         { 240, 320, 1, 2, 160, 120 },
+        /* Fractional scale: 1500 milli = 1.5x. Logical = ceil(mode / 1.5). */
+        { 300, 200, 0, 1500, 200, 134 },
+        { 300, 200, 1, 1500, 134, 200 },
     };
     /* Raw framebuffer corner quadrants [TL, TR, BL, BR] for each transform. */
     static const int corner_quad[8][4] = {
@@ -107,10 +110,18 @@ int32_t wmwl_test_render_output_projection(uint64_t handle) {
         }
         WmwlOutput raw;
         memset(&raw, 0, sizeof raw);
+        uint32_t want_scale_milli = (s > 0 && s <= 16) ? (uint32_t)s * 1000u : (uint32_t)s;
+        int32_t want_wl_scale = (int32_t)((want_scale_milli + 999u) / 1000u);
         if (wmwl_outputs(handle, &raw, 1) != 1u
             || raw.w != W || raw.h != H || raw.transform != t
-            || raw.scale_milli != (uint32_t)s * 1000u) {
-            fprintf(stderr, "instantwm[render-test]: output case %zu raw state mismatch\n", ci);
+            || raw.scale_milli != want_scale_milli) {
+            fprintf(stderr, "instantwm[render-test]: output case %zu raw state mismatch (scale_milli=%u want %u)\n",
+                    ci, raw.scale_milli, want_scale_milli);
+            goto out;
+        }
+        if (wmwl_output_scale(handle) != want_wl_scale) {
+            fprintf(stderr, "instantwm[render-test]: output case %zu wl_output scale %d want %d\n",
+                    ci, wmwl_output_scale(handle), want_wl_scale);
             goto out;
         }
         uint32_t bar = draw_quadrant_bar(handle, 0, 0, cases[ci].logical_w, cases[ci].logical_h);
@@ -169,8 +180,11 @@ int32_t wmwl_test_render_output_projection(uint64_t handle) {
         case 6: ex = raw_x; ey = H - raw_y; break;
         case 7: ex = raw_y; ey = raw_x; break;
         }
-        ex /= (double)s;
-        ey /= (double)s;
+        {
+            double s_factor = (s > 0 && s <= 16) ? (double)s : (double)s / 1000.0;
+            ex /= s_factor;
+            ey /= s_factor;
+        }
         if (pt.x != (int32_t)ex || pt.y != (int32_t)ey) {
             fprintf(stderr,
                     "instantwm[render-test]: pointer case %zu t=%d s=%d raw(10,10) -> (%d,%d) want (%d,%d)\n",

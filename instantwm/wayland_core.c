@@ -476,9 +476,13 @@ void output_send_mode(WmwlHost *h) {
     image_capture_output_changed(h);
 }
 
+static double output_scale_of(const WmwlHost *h);
+static int32_t output_scale_wl_int(const WmwlHost *h);
+static uint32_t output_scale_milli_u32(const WmwlHost *h);
+
 void surface_preferred_update_all(WmwlHost *h) {
     if (h == NULL) return;
-    int32_t scale = h->scale > 0 ? h->scale : 1;
+    int32_t scale = output_scale_wl_int(h);
     uint32_t transform = (h->output_transform >= 0 && h->output_transform <= 7)
         ? (uint32_t)h->output_transform : 0u;
     WmwlSurface *s;
@@ -489,10 +493,9 @@ void surface_preferred_update_all(WmwlHost *h) {
         wl_surface_send_preferred_buffer_transform(s->resource, transform);
     }
 }
-
 void output_send_state(WmwlHost *h) {
     WmwlOutputRes *o;
-    int32_t scale = h->scale > 0 ? h->scale : 1;
+    int32_t scale = output_scale_wl_int(h);
     wl_list_for_each(o, &h->output_resources, link) {
         int32_t version = wl_resource_get_version(o->resource);
         wl_output_send_geometry(o->resource, h->output_x, h->output_y, 300, 200,
@@ -554,7 +557,7 @@ static void output_bind(struct wl_client *client, void *data, uint32_t version, 
                            "instantWM", "nested", h->output_transform);
     wl_output_send_mode(res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
                         h->width, h->height, (int32_t)h->output_refresh);
-    if (version >= 2) wl_output_send_scale(res, h->scale > 0 ? h->scale : 1);
+    if (version >= 2) wl_output_send_scale(res, output_scale_wl_int(h));
     if (version >= 4) {
         wl_output_send_name(res, "WL-1");
         wl_output_send_description(res, "instantWM nested output");
@@ -731,6 +734,7 @@ static void host_reset(WmwlHost *h) {
     h->output_transform = 0;
     h->output_refresh = 60000;
     h->scale = 1;
+    h->scale_milli = 1000;
     h->scroll_factor = 1.0;
     h->idle_last_activity = now_ms();
 }
@@ -965,7 +969,23 @@ void wmwl_transform_point(int32_t transform, double area_w, double area_h,
 }
 
 static double output_scale_of(const WmwlHost *h) {
-    return h->scale > 0 ? (double)h->scale : 1.0;
+    if (h == NULL) return 1.0;
+    if (h->scale_milli > 0) return (double)h->scale_milli / 1000.0;
+    if (h->scale > 0) return (double)h->scale;
+    return 1.0;
+}
+
+static int32_t output_scale_wl_int(const WmwlHost *h) {
+    double sc = output_scale_of(h);
+    int32_t i = (int32_t)ceil(sc);
+    return i > 0 ? i : 1;
+}
+
+static uint32_t output_scale_milli_u32(const WmwlHost *h) {
+    if (h == NULL) return 1000u;
+    if (h->scale_milli > 0) return (uint32_t)h->scale_milli;
+    if (h->scale > 0) return (uint32_t)h->scale * 1000u;
+    return 1000u;
 }
 
 /* Physical transformed mode size (upright display orientation). */
@@ -1074,7 +1094,7 @@ int32_t wmwl_poll_event(uint64_t handle, WmwlEvent *ev) {
 int32_t wmwl_output_scale(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 1;
-    return h->scale > 0 ? h->scale : 1;
+    return output_scale_wl_int(h);
 }
 
 uint32_t wmwl_outputs(uint64_t handle, WmwlOutput *out, size_t out_len) {
@@ -1091,7 +1111,7 @@ uint32_t wmwl_outputs(uint64_t handle, WmwlOutput *out, size_t out_len) {
     out[0].primary = 1;
     out[0].refresh_milli = h->output_refresh > 0 ? h->output_refresh : 60000u;
     out[0].transform = h->output_transform;
-    out[0].scale_milli = (uint32_t)(h->scale > 0 ? h->scale : 1) * 1000u;
+    out[0].scale_milli = output_scale_milli_u32(h);
     return 1;
 }
 

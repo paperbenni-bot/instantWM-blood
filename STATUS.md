@@ -90,8 +90,7 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
   - DRM/KMS hardware verification (`TODO(hw)`) and hardware-dependent protocol
     paths (KMS gamma, DRM lease output handover, DRM modeset/transform/scale).
   - Remaining protocol/parity items: cursor capture snapshot
-    scale/orientation policy (UX), fractional output scale host ABI (integer
-    scale only), screenshot/capture orientation policy (UX), parent tablet
+    scale/orientation policy (UX), screenshot/capture orientation policy (UX), parent tablet
     scaled-coordinate mapping (DRM/nested host), tablet hardware verification
     (`TODO(hw)`), DRM touch `map_to_output` live config refresh / hardware
     verification (`TODO(hw)`; mapping/transform semantics wired), portal visual

@@ -291,6 +291,11 @@ static void fractional_scale_resource_destroy(struct wl_resource *res) {
  * host only reports its raw output scale through the installed hook. With no
  * hook (a host opened outside the backend) no preferred_scale is sent. */
 static uint32_t fractional_scale_value(WmwlHost *h) {
+    /* Prefer the canonical fractional scale (milli) so 1.25x is reported as
+     * 150 (120ths) rather than the integer wl_output scale. */
+    if (h != NULL && h->scale_milli > 0) {
+        return (uint32_t)(((uint64_t)h->scale_milli * 120u + 500u) / 1000u);
+    }
     if (g_wmwl_fractional_scale == NULL) return 0u;
     return (uint32_t)g_wmwl_fractional_scale(h->scale);
 }

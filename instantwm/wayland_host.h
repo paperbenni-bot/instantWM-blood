@@ -1160,8 +1160,11 @@ struct WmwlHost {
     WmwlSurface *popup_grab;
     struct wl_resource *popup_grab_seat;
 
-    /* advertised output scale and the parent output it came from */
+    /* advertised output scale and the parent output it came from.
+     * `scale` is the integer wl_output scale (ceil of fractional).
+     * `scale_milli` is the fractional source of truth (1000 = 1.0). */
     int32_t scale;
+    int32_t scale_milli;
     struct wl_output *host_output;
 
     /* wlr-screencopy frames */
