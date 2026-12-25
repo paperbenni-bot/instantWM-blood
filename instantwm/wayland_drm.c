@@ -181,6 +181,7 @@ typedef struct WmDrmOut {
     int in_use;
     int enabled;
     int dirty;
+    int needs_modeset;
     int conn_index;
     int crtc_index;
     uint32_t width, height;
@@ -288,6 +289,7 @@ typedef struct WmDrm {
     int out_count;
     WmDrmFb fbs[WMDRM_MAX_FBS];
     int fb_count;
+    int min_x, min_y;
     int width, height;
 } WmDrm;
 
@@ -1453,6 +1455,7 @@ static void drm_relayout(WmDrm *d) {
         d->outs[i].x = out_x[i];
         d->outs[i].y = 0;
     }
+    d->min_x = d->min_y = 0;
     d->width = (int32_t)(packed >> 32);
     d->height = (int32_t)(packed & 0xFFFFFFFFu);
     g_host.width = d->width;
@@ -1661,9 +1664,11 @@ static int drm_render(WmDrm *d) {
         if (bo == NULL) continue;
         uint32_t fb = drm_fb_for_bo(d, o, bo);
         if (fb == 0) { gbm_surface_release_buffer(o->gbm, bo); continue; }
-        int first = o->front == NULL;
+        int first = o->front == NULL || o->needs_modeset;
         if (drm_commit_output(d, o, fb, first)) {
             if (first) {
+                if (o->front) gbm_surface_release_buffer(o->gbm, o->front);
+                o->needs_modeset = 0;
                 o->front = bo;
             } else {
                 o->pending = bo;
@@ -1961,14 +1966,15 @@ static void drm_tablet_pad_sync_mode(WmDrm *d, WmDrmTabletDev *slot,
 
 /* --- libinput dispatch --------------------------------------------------- */
 
+static double drm_clamp_axis(double value, int origin, int extent) {
+    double last = (double)origin + (extent > 0 ? extent - 1 : 0);
+    return value < origin ? origin : value > last ? last : value;
+}
+
 static void drm_pointer_move(WmDrm *d, double x, double y) {
     WmwlHost *h = &g_host;
-    double max_x = d->width > 0 ? (double)d->width - 1.0 : 0.0;
-    double max_y = d->height > 0 ? (double)d->height - 1.0 : 0.0;
-    if (x < 0.0) x = 0.0;
-    if (y < 0.0) y = 0.0;
-    if (x > max_x) x = max_x;
-    if (y > max_y) y = max_y;
+    x = drm_clamp_axis(x, d->min_x, d->width);
+    y = drm_clamp_axis(y, d->min_y, d->height);
     host_pointer_motion(h, x, y);
 }
 
@@ -2068,7 +2074,7 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
         struct libinput_event_pointer *pe = libinput_event_get_pointer_event(ev);
         double x = libinput_event_pointer_get_absolute_x_transformed(pe, d->width > 0 ? (uint32_t)d->width : 1u);
         double y = libinput_event_pointer_get_absolute_y_transformed(pe, d->height > 0 ? (uint32_t)d->height : 1u);
-        drm_pointer_move(d, x, y);
+        drm_pointer_move(d, x + d->min_x, y + d->min_y);
         mark_dirty(h);
         return;
     }
@@ -2160,12 +2166,8 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
         if (tool_idx < 0) return;
         double x = libinput_event_tablet_tool_get_x_transformed(te, d->width > 0 ? (uint32_t)d->width : 1u);
         double y = libinput_event_tablet_tool_get_y_transformed(te, d->height > 0 ? (uint32_t)d->height : 1u);
-        double max_x = d->width > 0 ? (double)d->width - 1.0 : 0.0;
-        double max_y = d->height > 0 ? (double)d->height - 1.0 : 0.0;
-        if (x < 0.0) x = 0.0;
-        if (y < 0.0) y = 0.0;
-        if (x > max_x) x = max_x;
-        if (y > max_y) y = max_y;
+        x = drm_clamp_axis(x + d->min_x, d->min_x, d->width);
+        y = drm_clamp_axis(y + d->min_y, d->min_y, d->height);
         h->pointer_x = x;
         h->pointer_y = y;
         uint32_t time = libinput_event_tablet_tool_get_time(te);
@@ -2209,12 +2211,8 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
         }
         double x = libinput_event_tablet_tool_get_x_transformed(te, d->width > 0 ? (uint32_t)d->width : 1u);
         double y = libinput_event_tablet_tool_get_y_transformed(te, d->height > 0 ? (uint32_t)d->height : 1u);
-        double max_x = d->width > 0 ? (double)d->width - 1.0 : 0.0;
-        double max_y = d->height > 0 ? (double)d->height - 1.0 : 0.0;
-        if (x < 0.0) x = 0.0;
-        if (y < 0.0) y = 0.0;
-        if (x > max_x) x = max_x;
-        if (y > max_y) y = max_y;
+        x = drm_clamp_axis(x + d->min_x, d->min_x, d->width);
+        y = drm_clamp_axis(y + d->min_y, d->min_y, d->height);
         h->pointer_x = x;
         h->pointer_y = y;
         host_tablet_tool_proximity_in(h, tool_idx, tablet_idx, x, y, time);
@@ -2826,7 +2824,8 @@ int32_t wmwl_drm_set_projection(uint64_t handle, uint32_t index, int32_t x, int3
     output->y = y;
     output->transform = transform;
     output->scale_milli = (int32_t)scale_milli;
-    int64_t right = 1, bottom = 1;
+    int64_t right = 0, bottom = 0;
+    int found = 0;
     for (int i = 0; i < d->out_count; ++i) {
         const WmDrmOut *head = &d->outs[i];
         if (!head->enabled || head->mirror.enabled) continue;
@@ -2836,9 +2835,15 @@ int32_t wmwl_drm_set_projection(uint64_t handle, uint32_t index, int32_t x, int3
         int64_t scale = head->scale_milli > 0 ? head->scale_milli : 1000;
         int64_t r = head->x + (width * 1000 + scale - 1) / scale;
         int64_t b = head->y + (height * 1000 + scale - 1) / scale;
-        if (r > right) right = r;
-        if (b > bottom) bottom = b;
+        if (!found || head->x < d->min_x) d->min_x = head->x;
+        if (!found || head->y < d->min_y) d->min_y = head->y;
+        if (!found || r > right) right = r;
+        if (!found || b > bottom) bottom = b;
+        found = 1;
     }
+    if (!found) d->min_x = d->min_y = 0;
+    right -= d->min_x;
+    bottom -= d->min_y;
     g_host.width = d->width = right > INT32_MAX ? INT32_MAX : (int32_t)right;
     g_host.height = d->height = bottom > INT32_MAX ? INT32_MAX : (int32_t)bottom;
     drm_mark_all(d);
@@ -2860,6 +2865,8 @@ int32_t wmwl_drm_set_output_enabled(uint64_t handle, uint32_t index, int32_t ena
     }
     if (!o->enabled) return 1;
     o->enabled = 0;
+    // Disabling detaches the CRTC even if we still own its front buffer.
+    o->needs_modeset = 1;
     o->dirty = 0;
     if (d->session_active) {
         drmModeSetCrtc(d->drm_fd, d->crtcs[o->crtc_index].id, 0, 0, 0, NULL, 0, NULL);
@@ -3283,4 +3290,14 @@ void wmwl_drm_lease_revoke(uint32_t lessee_id) {
     if (drmModeRevokeLease(g_drm.drm_fd, lessee_id) != 0 && errno != ENOENT) return;
     for (int i = 0; i < g_drm.conn_count; i++)
         if (g_drm.conns[i].lessee == lessee_id) g_drm.conns[i].lessee = 0;
+}
+
+
+int32_t wmwl_test_drm_pointer_bounds(uint64_t handle) {
+    WmDrm *d = drm_of(handle);
+    if (!d || d != &g_test_drm || d->out_count != 2) return 0;
+    drm_pointer_move(d, -3000, -3000);
+    if (g_host.pointer_x != -1920 || g_host.pointer_y != -360) return 0;
+    drm_pointer_move(d, 3000, 3000);
+    return g_host.pointer_x == 1279 && g_host.pointer_y == 719 && d->outs[0].needs_modeset;
 }

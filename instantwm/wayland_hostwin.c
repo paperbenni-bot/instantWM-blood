@@ -1429,9 +1429,9 @@ static void host_xdg_toplevel_configure(void *data, struct xdg_toplevel *tl, int
 static void host_xdg_toplevel_close(void *data, struct xdg_toplevel *tl) {
     (void)tl;
     WmwlHost *h = data;
-    /* TODO: no BackendEvent represents "host window closed"; the runtime has
-     * no quit path from the backend yet. Stop rendering into it. */
+    if (h->host_closed) return;
     h->host_closed = 1;
+    push_event(h, event_new(WM_EVENT_HOST_CLOSED, 0));
 }
 
 static void host_xdg_toplevel_configure_bounds(void *data, struct xdg_toplevel *tl, int32_t w, int32_t h) {
@@ -1454,7 +1454,11 @@ static const struct xdg_toplevel_listener host_xdg_toplevel_listener = {
 static int host_fd_cb(int fd, uint32_t mask, void *data) {
     (void)fd;
     WmwlHost *h = data;
-    if (h->host_display == NULL) return 0;
+    if (h->host_display == NULL || h->host_closed) return 0;
+    if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
+        host_xdg_toplevel_close(h, NULL);
+        return 0;
+    }
     if (mask & WL_EVENT_READABLE) {
         if (wl_display_prepare_read(h->host_display) == 0) {
             wl_display_read_events(h->host_display);
