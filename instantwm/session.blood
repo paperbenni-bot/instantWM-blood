@@ -4,10 +4,6 @@ namespace instantwm
 // backend-neutral session setup/event loop. Split out of main.blood
 // (TECH-DEBT S4).
 
-/// Scale applied to the configured pointer scroll factor for the host
-/// (`wl_pointer.set_scroll_factor` takes 1/10000 units).
-const SCROLL_FACTOR_SCALE: f64 = 10000.0
-
 // ---------------------------------------------------------------------------
 // X11 session environment (Rust src/backend/x11/session.rs)
 // ---------------------------------------------------------------------------
@@ -173,9 +169,9 @@ fn run_x11(handle: u64) -> u8 needs { XcbHost, std.sys.Host, DbusHost } {
     }
 }
 
-/// The Wayland nested session: the host owns the compositor and bar overlays.
-/// The standalone DRM/KMS session (TTY): opens the seat, applies input
-/// config and runs the shared loop on WaylandDrmBackend.
+/// The standalone DRM/KMS session (TTY): opens the seat and runs the shared
+/// loop on WaylandDrmBackend. Input config is applied once by `run_session`
+/// through `Backend.apply_input_config`.
 fn drm_session() -> u8 needs { WlHost, WlInputHost, std.sys.Host, DbusHost } {
     let seat = drm_seat_name(std.sys.Env.var("SEAT"))
     let handle = WlHost.drm_open(seat)
@@ -190,7 +186,6 @@ fn drm_session() -> u8 needs { WlHost, WlInputHost, std.sys.Host, DbusHost } {
             cfg.fonts.text_family, (cfg.fonts.text_size * 10.0).to_i32(),
             cfg.fonts.icon_family, (cfg.fonts.icon_size * 10.0).to_i32(),
         )
-        drm_apply_input_config(handle, cfg.input.clone())
         let startup_tokens = wayland_mint_activation_tokens(handle, 8u64)
         let code = provide {
             WaylandTextMetrics(handle), WaylandDrmBackend(handle), WaylandInputPolicy(handle), WaylandBackendPolicy(handle), NoTrayHost, DbusHost,
@@ -212,10 +207,6 @@ fn run_wayland(handle: u64) -> u8 needs { WlHost, WlInputHost, std.sys.Host, Dbu
         cfg.fonts.icon_family,
         (cfg.fonts.icon_size * 10.0).to_i32(),
     )
-    // Apply the configured scroll factor to nested pointer axis forwarding
-    // (mirrors Rust resolve_scroll_factor at session start).
-    let sf = scroll_factor_of(cfg.input.clone())
-    let _ = WlHost.set_scroll_factor(handle, (sf * SCROLL_FACTOR_SCALE).to_i32())
     let startup_tokens = wayland_mint_activation_tokens(handle, 8u64)
     provide {
         WaylandTextMetrics(handle), WaylandBackend(handle), WaylandInputPolicy(handle), WaylandBackendPolicy(handle), NoTrayHost, DbusHost,
@@ -227,6 +218,14 @@ fn run_wayland(handle: u64) -> u8 needs { WlHost, WlInputHost, std.sys.Host, Dbu
 // ---------------------------------------------------------------------------
 // Shared session
 // ---------------------------------------------------------------------------
+
+/// Apply the configured input settings once at session startup (Rust DRM
+/// `reconfigure_all_devices` plus the nested Wayland scroll factor). The
+/// runtime seeds `Runtime.input_config_fp` from the same config, so its first
+/// tick does not apply again; later edits go through `tick_input_config`.
+pub fn session_apply_input_config(cfg: EffectiveConfig) needs { Backend } {
+    Backend.apply_input_config(cfg.input.clone())
+}
 
 /// Backend-neutral session setup and event loop, shared by X11 and Wayland:
 /// monitor model from the backend's outputs, passive grabs, status producer,
@@ -249,6 +248,10 @@ fn run_session(move cfg: EffectiveConfig, backend_name: str, backend_env: str, m
         .Some(pair) => Backend.set_keyboard_layout(pair.1),
         .None => {}
     }
+    // Apply `[input.*]` once for every backend: nested Wayland updates the
+    // parent scroll factor, DRM reapplies connected libinput devices, X11
+    // keeps the config-only behavior of the Rust original.
+    session_apply_input_config(cfg.clone())
     let outs = if applied.is_empty() { Backend.outputs() } else { applied }
     let model = Model.new()
     let num: i32 = 0

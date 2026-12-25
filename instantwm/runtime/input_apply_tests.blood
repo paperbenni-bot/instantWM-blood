@@ -1,0 +1,417 @@
+namespace instantwm
+
+// Tests for live input configuration application (Audit 2 M12):
+// - pure input config fingerprint / nested Wayland fixed-point encoding,
+// - runtime tick / startup-once / IPC Input / Config Set / reload dispatch
+//   against a recording Backend,
+// - native backend seam smoke for nested Wayland (host scroll factor).
+
+@derive(std.Copy)
+pub struct InputApplyProbe {
+    pub calls: u64,
+    pub touchpad: LibinputConfig,
+    pub pointer: LibinputConfig,
+    pub scroll_factor: f64,
+}
+
+fn input_apply_probe_empty() -> InputApplyProbe {
+    let flat = drm_libinput_config(drm_input_patch_empty())
+    InputApplyProbe {
+        calls: 0u64,
+        touchpad: flat,
+        pointer: flat,
+        scroll_factor: 1.0,
+    }
+}
+
+priv layer InputApplyProbeBackend(
+    probe: view std.cell.Cell<InputApplyProbe>,
+): Backend needs { Backend } {
+    fn apply_input_config(patches: Map<str, InputCfgPatch>) {
+        let cur = std.cell.Cell.get(probe)
+        let next = InputApplyProbe {
+            calls: cur.calls + 1u64,
+            touchpad: drm_libinput_config(
+                drm_resolve_device_patch(patches.clone(), "type:touchpad")),
+            pointer: drm_libinput_config(
+                drm_resolve_device_patch(patches.clone(), "type:pointer")),
+            scroll_factor: scroll_factor_of(patches),
+        }
+        std.cell.Cell.set(probe, next)
+    }
+    ..
+}
+
+// ---------------------------------------------------------------------------
+// Pure fingerprint / encoding
+// ---------------------------------------------------------------------------
+
+test "input config fingerprint is empty and stable across key order" {
+    let empty: Map<str, InputCfgPatch> = Map.new()
+    assert input_config_fingerprint(empty.clone()) == ""
+
+    let touch = InputCfgPatch.new()
+    touch.tap = Option<bool>.Some(false)
+    touch.scroll_factor = Option<f64>.Some(1.5)
+    let pointer = InputCfgPatch.new()
+    pointer.pointer_accel = Option<f64>.Some(0.25)
+    pointer.accel_profile = Option<str>.Some("adaptive")
+
+    let a: Map<str, InputCfgPatch> = Map.new()
+    a.insert("type:touchpad", touch.clone())
+    a.insert("type:pointer", pointer.clone())
+    let b: Map<str, InputCfgPatch> = Map.new()
+    b.insert("type:pointer", pointer.clone())
+    b.insert("type:touchpad", touch.clone())
+    let fp = input_config_fingerprint(a.clone())
+    assert fp.len() > 0u64
+    assert input_config_fingerprint(a) == fp
+    assert input_config_fingerprint(b) == fp
+}
+
+test "input config fingerprint tracks every input field" {
+    let base: Map<str, InputCfgPatch> = Map.new()
+    let p = InputCfgPatch.new()
+    p.tap = Option<bool>.Some(false)
+    p.natural_scroll = Option<bool>.Some(true)
+    p.accel_profile = Option<str>.Some("flat")
+    p.pointer_accel = Option<f64>.Some(0.5)
+    p.scroll_factor = Option<f64>.Some(1.25)
+    p.left_handed = Option<bool>.Some(true)
+    p.map_to_output = Option<str>.Some("DP-1")
+    base.insert("type:touchpad", p.clone())
+    let fp = input_config_fingerprint(base.clone())
+
+    let changed_tap = base.clone()
+    let patch = changed_tap.lookup("type:touchpad") ?? return
+    patch.tap = Option<bool>.Some(true)
+    changed_tap.insert("type:touchpad", move patch)
+    assert input_config_fingerprint(changed_tap) != fp
+
+    let changed_scroll = base.clone()
+    let patch2 = changed_scroll.lookup("type:touchpad") ?? return
+    patch2.scroll_factor = Option<f64>.Some(2.0)
+    changed_scroll.insert("type:touchpad", move patch2)
+    assert input_config_fingerprint(changed_scroll) != fp
+
+    let changed_output = base.clone()
+    let patch3 = changed_output.lookup("type:touchpad") ?? return
+    patch3.map_to_output = Option<str>.Some("HDMI-1")
+    changed_output.insert("type:touchpad", move patch3)
+    assert input_config_fingerprint(changed_output) != fp
+
+    let renamed: Map<str, InputCfgPatch> = Map.new()
+    renamed.insert("type:pointer", p)
+    assert input_config_fingerprint(renamed) != fp
+
+    // Untouched maps fingerprint identically (used to skip redundant applies).
+    assert input_config_fingerprint(base.clone()) == fp
+}
+
+test "wayland scroll factor host encoding resolves and clamps" {
+    let empty: Map<str, InputCfgPatch> = Map.new()
+    assert wayland_scroll_factor_x10000(empty) == 10000i32
+
+    let cfgs: Map<str, InputCfgPatch> = Map.new()
+    let wild = InputCfgPatch.new()
+    wild.scroll_factor = Option<f64>.Some(0.5)
+    cfgs.insert("*", wild)
+    assert wayland_scroll_factor_x10000(cfgs.clone()) == 5000i32
+
+    let touch = InputCfgPatch.new()
+    touch.scroll_factor = Option<f64>.Some(1.25)
+    cfgs.insert("type:touchpad", touch)
+    assert wayland_scroll_factor_x10000(cfgs.clone()) == 12500i32
+
+    // type:pointer wins over type:touchpad and wildcard.
+    let pointer = InputCfgPatch.new()
+    pointer.scroll_factor = Option<f64>.Some(2.0)
+    cfgs.insert("type:pointer", pointer)
+    assert wayland_scroll_factor_x10000(cfgs.clone()) == 20000i32
+
+    // Negative clamps to zero; excessive values clamp at the host's 1000x.
+    let negative = InputCfgPatch.new()
+    negative.scroll_factor = Option<f64>.Some(-3.0)
+    cfgs.insert("type:pointer", negative)
+    assert wayland_scroll_factor_x10000(cfgs.clone()) == 0i32
+
+    let huge = InputCfgPatch.new()
+    huge.scroll_factor = Option<f64>.Some(5000.0)
+    cfgs.insert("type:pointer", huge)
+    assert wayland_scroll_factor_x10000(cfgs) == 10000000i32
+}
+
+// ---------------------------------------------------------------------------
+// Runtime dispatch (native: Host for Runtime/IpcServer lifecycles)
+// ---------------------------------------------------------------------------
+
+fn input_apply_send_ipc(
+    mut rt: Runtime, cmd: IpcCommand,
+) -> Response needs { Backend, std.sys.Host } {
+    let pair: (std.os.Fd, std.os.Fd) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => return Response.err("socketpair failed") }
+    let (server_fd, client_fd) = move pair
+    if !IpcServer.adopt(mut rt.ipc_server, move server_fd, std.sys.Clock.now()) {
+        let _ = try { std.sys.Net.close(move client_fd)? } catch { std.sys.IoError { .. } => () }
+        return Response.err("adopt failed")
+    }
+    let req = IpcRequest.new(cmd.clone(), false)
+    let bytes = std.bytes.of_str(encode_request(move req))
+    let sent = try { std.sys.Net.send(client_fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Net.shutdown_write(client_fd)? } catch { std.sys.IoError { .. } => () }
+    if !sent {
+        let _ = try { std.sys.Net.close(move client_fd)? } catch { std.sys.IoError { .. } => () }
+        return Response.err("send failed")
+    }
+    tick_ipc(mut rt)
+    let buf = std.bytes.Bytes.new()
+    let n = try { std.sys.Net.recv_upto(client_fd, mut buf, 65536u64)? } catch { std.sys.IoError { .. } => 0u64 }
+    let text = if n > 0u64 { std.text.from_utf8_lossy(buf.view_of()) } else { "" }
+    let _ = try { std.sys.Net.close(move client_fd)? } catch { std.sys.IoError { .. } => () }
+    match decode_response(text) {
+        .Ok(resp) => resp,
+        .Err(e) => Response.err(e),
+    }
+}
+
+test "ipc input commands and config set reach backend once per change" {
+    let probe = std.cell.Cell.new(input_apply_probe_empty())
+    provide {
+        InputApplyProbeBackend(probe), FakeBackendLive,
+        std.sys.Host, DbusHost,
+    } {
+        let s = fixture_state_bar(3u32, FX_RECT_800, 30i32)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        // Runtime startup fp is seeded from the current config: nothing pending.
+        tick_input_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 0u64
+
+        // Actual IPC Input command over the socket. Routing only mutates the
+        // config (no immediate Effect); the loop tick applies it.
+        let resp = input_apply_send_ipc(mut rt, .Input(.Tap {
+            state: false, identifier: Option<str>.Some("type:touchpad"),
+        }))
+        assert resp == Response.Ok
+        assert rt.state.config.input.lookup("type:touchpad").is_some()
+        let before_tick = std.cell.Cell.get(probe)
+        assert before_tick.calls == 0u64
+        tick_input_config(mut rt)
+        let p1 = std.cell.Cell.get(probe)
+        assert p1.calls == 1u64
+        assert p1.touchpad.tap == 0i32
+
+        // Unchanged config: no redundant backend apply.
+        tick_input_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 1u64
+
+        // Remaining IPC Input commands all reach the backend via the tick.
+        let (r2, fx2) = route_command(mut rt.state, .Input(.NaturalScroll {
+            state: true, identifier: Option<str>.None,
+        }))
+        assert r2 == Response.Ok && fx2.is_empty()
+        tick_input_config(mut rt)
+        let p2 = std.cell.Cell.get(probe)
+        assert p2.calls == 2u64
+        assert p2.pointer.natural_scroll == 1i32
+
+        let (r3, _) = route_command(mut rt.state, .Input(.LeftHanded {
+            state: true, identifier: Option<str>.Some("type:touchpad"),
+        }))
+        assert r3 == Response.Ok
+        tick_input_config(mut rt)
+        assert std.cell.Cell.get(probe).touchpad.left_handed == 1i32
+        assert std.cell.Cell.get(probe).calls == 3u64
+
+        let (r4, _) = route_command(mut rt.state, .Input(.PointerAccel {
+            value: 0.5, identifier: Option<str>.Some("type:touchpad"),
+        }))
+        assert r4 == Response.Ok
+        tick_input_config(mut rt)
+        let p4 = std.cell.Cell.get(probe)
+        assert p4.touchpad.accel_speed_set
+        assert p4.touchpad.accel_speed == 0.5
+        assert p4.calls == 4u64
+
+        let (r5, _) = route_command(mut rt.state, .Input(.AccelProfile {
+            profile: "adaptive", identifier: Option<str>.Some("type:touchpad"),
+        }))
+        assert r5 == Response.Ok
+        tick_input_config(mut rt)
+        assert std.cell.Cell.get(probe).touchpad.accel_profile == 1i32
+        assert std.cell.Cell.get(probe).calls == 5u64
+
+        let (r6, _) = route_command(mut rt.state, .Input(.ScrollFactor {
+            value: 1.5, identifier: Option<str>.Some("type:touchpad"),
+        }))
+        assert r6 == Response.Ok
+        tick_input_config(mut rt)
+        let p6 = std.cell.Cell.get(probe)
+        assert p6.scroll_factor == 1.5
+        assert p6.calls == 6u64
+
+        // Config Set on input.* uses the same ConfigEffect.Input path and
+        // reaches the backend on the next tick.
+        let (r7, fx7) = route_command(mut rt.state, .Config(.Set {
+            key: "input.type:pointer.pointer_accel", value: "0.75",
+        }))
+        assert r7 == Response.Ok && fx7.is_empty()
+        tick_input_config(mut rt)
+        let p7 = std.cell.Cell.get(probe)
+        assert p7.pointer.accel_speed_set
+        assert p7.pointer.accel_speed == 0.75
+        assert p7.calls == 7u64
+
+        // Re-setting the same value is a fingerprint no-op.
+        let (r8, _) = route_command(mut rt.state, .Config(.Set {
+            key: "input.type:pointer.pointer_accel", value: "0.75",
+        }))
+        assert r8 == Response.Ok
+        tick_input_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 7u64
+
+        // Unrelated config keys never touch the input backend.
+        let (r9, _) = route_command(mut rt.state, .Config(.Set {
+            key: "bar.show", value: "false",
+        }))
+        assert r9 == Response.Ok
+        tick_input_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 7u64
+
+        // Config SetMany with an input assignment also applies once.
+        let (r10, _) = route_command(mut rt.state, .Config(.SetMany {
+            assignments: ["input.type:touchpad.tap=true", "input.type:touchpad.left_handed=false"],
+        }))
+        assert r10 == Response.Ok
+        tick_input_config(mut rt)
+        let p10 = std.cell.Cell.get(probe)
+        assert p10.calls == 8u64
+        assert p10.touchpad.tap == 1i32
+        assert p10.touchpad.left_handed == 0i32
+
+        Runtime.close(move rt)
+    }
+}
+
+test "session startup input apply is applied once and first tick is a no-op" {
+    let probe = std.cell.Cell.new(input_apply_probe_empty())
+    provide {
+        InputApplyProbeBackend(probe), FakeBackendLive,
+        std.sys.Host, DbusHost,
+    } {
+        let cfg = fixture_config(3u32)
+        let patch = InputCfgPatch.new()
+        patch.tap = Option<bool>.Some(false)
+        patch.natural_scroll = Option<bool>.Some(true)
+        patch.accel_profile = Option<str>.Some("adaptive")
+        patch.pointer_accel = Option<f64>.Some(0.25)
+        patch.scroll_factor = Option<f64>.Some(1.5)
+        patch.left_handed = Option<bool>.Some(true)
+        cfg.input.insert("type:touchpad", move patch)
+
+        session_apply_input_config(cfg.clone())
+        let p0 = std.cell.Cell.get(probe)
+        assert p0.calls == 1u64
+        assert p0.touchpad.tap == 0i32
+        assert p0.touchpad.natural_scroll == 1i32
+        assert p0.touchpad.accel_profile == 1i32
+        assert p0.touchpad.accel_speed_set
+        assert p0.touchpad.accel_speed == 0.25
+        assert p0.touchpad.left_handed == 1i32
+        assert p0.scroll_factor == 1.5
+
+        // Runtime seeds its fingerprint from the startup config, so the first
+        // loop tick does not apply a duplicate copy.
+        let s = fixture_state_bar(3u32, FX_RECT_800, 30i32)
+        s.config = cfg
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        tick_input_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 1u64
+
+        // A later edit applies once more.
+        let (r, _) = route_command(mut rt.state, .Input(.Tap {
+            state: true, identifier: Option<str>.Some("type:touchpad"),
+        }))
+        assert r == Response.Ok
+        tick_input_config(mut rt)
+        let p2 = std.cell.Cell.get(probe)
+        assert p2.calls == 2u64
+        assert p2.touchpad.tap == 1i32
+        Runtime.close(move rt)
+    }
+}
+
+test "config reload reapplies changed input config and skips unchanged" {
+    let env = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/cfg")]) ?? std.sys.EnvMap.empty()
+    let probe = std.cell.Cell.new(input_apply_probe_empty())
+    provide { std.sys.Host, DbusHost } {
+        provide { std.sys.MemFs(), std.sys.Env.Fixed(move env) } {
+            provide { InputApplyProbeBackend(probe), FakeBackendLive } {
+                let _ = try { std.sys.Fs.make_dir_all("/cfg/instantwm")? } catch { std.sys.IoError { .. } => () }
+                let _ = try { std.sys.write_text(
+                    "/cfg/instantwm/config.toml",
+                    "[input.\"type:touchpad\"]\ntap = false\nscroll_factor = 1.25\n",
+                )? } catch { std.sys.IoError { .. } => () }
+                let s = fixture_state_bar(3u32, FX_RECT_800, 30i32)
+                let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+
+                let (r1, _) = route_command(mut rt.state, .Reload)
+                assert r1 == Response.Ok
+                assert rt.state.config.input.lookup("type:touchpad").is_some()
+                tick_input_config(mut rt)
+                let p1 = std.cell.Cell.get(probe)
+                assert p1.calls == 1u64
+                assert p1.touchpad.tap == 0i32
+                assert p1.scroll_factor == 1.25
+
+                // Reloading the identical file does not reapply.
+                let (r2, _) = route_command(mut rt.state, .Reload)
+                assert r2 == Response.Ok
+                tick_input_config(mut rt)
+                assert std.cell.Cell.get(probe).calls == 1u64
+
+                // A changed reload applies once.
+                let _ = try { std.sys.write_text(
+                    "/cfg/instantwm/config.toml",
+                    "[input.\"type:touchpad\"]\ntap = false\nscroll_factor = 1.25\nnatural_scroll = true\n",
+                )? } catch { std.sys.IoError { .. } => () }
+                let (r3, _) = route_command(mut rt.state, .Reload)
+                assert r3 == Response.Ok
+                tick_input_config(mut rt)
+                let p3 = std.cell.Cell.get(probe)
+                assert p3.calls == 2u64
+                assert p3.touchpad.natural_scroll == 1i32
+                Runtime.close(move rt)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backend seams (native)
+// ---------------------------------------------------------------------------
+
+test "nested wayland backend applies input config to host scroll factor" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 320i32, 200i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        provide { WaylandBackend(h), WaylandBackendPolicy(h) } {
+            // Production nested session stack: policy wrapper forwards
+            // apply_input_config to WaylandBackend, which encodes the
+            // resolved factor and pushes WlHost.set_scroll_factor.
+            let cfg = fixture_config(3u32)
+            let startup_patch = InputCfgPatch.new()
+            startup_patch.scroll_factor = Option<f64>.Some(1.25)
+            cfg.input.insert("type:pointer", move startup_patch)
+            session_apply_input_config(cfg)
+
+            let cfgs: Map<str, InputCfgPatch> = Map.new()
+            let patch = InputCfgPatch.new()
+            patch.scroll_factor = Option<f64>.Some(2.0)
+            cfgs.insert("type:touchpad", move patch)
+            Backend.apply_input_config(cfgs)
+            let empty: Map<str, InputCfgPatch> = Map.new()
+            assert wayland_apply_input_config(h, empty.clone()) == 1i32
+            assert wayland_apply_input_config(0u64, empty) == 0i32
+        }
+    }
+}

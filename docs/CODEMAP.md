@@ -102,8 +102,9 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 
 | File | Owns | Notes |
 |---|---|---|
-| `runtime/backend.blood` | `Backend` (including `sync_portal_triggers` default no-op) and `TextMetrics` effect services, `BackendEvent`, `BackendOutput`, cursor constants, `FakeBackend`/`FakeBackendLive`, `TextMetrics.Approx` | tests `provide { FakeBackendLive }` |
+| `runtime/backend.blood` | `Backend` (including `apply_input_config` and `sync_portal_triggers` default no-ops) and `TextMetrics` effect services, `BackendEvent`, `BackendOutput`, cursor constants, `FakeBackend`/`FakeBackendLive`, `TextMetrics.Approx` | tests `provide { FakeBackendLive }` |
 | `runtime/runtime.blood` | `Runtime` struct, event loop `run`, `handle_event`, `apply_effects`, menu process wiring, tray/dbus change application, animation queue, monitor reconcile, startup/reload side effects, `portal_trigger_fingerprint`/`sync_portal_trigger_grabs` | central dispatch; largest file |
+| `runtime/input_apply.blood` | sorted-key `input_config_fingerprint` and `tick_input_config` (`Runtime.input_config_fp` diff → `Backend.apply_input_config` only on change) | live IPC Input/Config Set/reload input application (M12) |
 | `runtime/mouse_runtime.blood` | hover-offer state machine, resize/title/tag drags, floating drag geometry, tag/bar hit resolution, sloppy focus, overlays | pure policy + runtime helpers |
 | `runtime/menu_process.blood` | external instantmenu process lifecycle (spawn/read/write/reap) | tested natively |
 | `wallpaper.blood` | Wayland/DRM/nested wallpaper helper lifecycle: pure `WallpaperModel` (coalesce latest, replace/exit/timeout) + tick-driven `WallpaperProcess` owning one `swaybg -i <path> -m fill`; IPC spawn interception and runtime shutdown | pure VM + native fake-swaybg tests in `wallpaper_tests.blood` |
@@ -123,7 +124,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/x11.blood` | `XcbHost` extern service, `WmEvent`/wire structs, event-kind constants/names | mirrors `x11_host.h` |
 | `backend/x11_backend.blood` | `X11Backend(handle)` layer implementing `Backend`, `X11TextMetrics`, event translation, config + portal passive grabs (`portal_grab_plan`/`x11_reinstall_portal_grabs`), drags, XEmbed tray bridge | mutable state in `std.cell.Cell`; `@repr(C)` mirrors |
 | `backend/wayland.blood` | `WlHost` extern service, Wayland wire structs/events, pure protocol policy (xdg positioner, layer reserves, idle, cursor, selection MIME, activation, text input, popup, capture, scale, buffer draw mode) | mirrors `wayland_host.h`; `wl_*` exports are called by backends/DRM |
-| `backend/wayland_backend.blood` | `WaylandBackend`/`WaylandTextMetrics` layers, `apply_wayland_effect`, bar creation | uses `WlHost`; shared border/effect helpers use `wayland_*` |
+| `backend/wayland_backend.blood` | `WaylandBackend`/`WaylandTextMetrics` layers, `apply_wayland_effect`, `wayland_scroll_factor_x10000`/`wayland_apply_input_config`, bar creation | uses `WlHost`; shared border/effect helpers use `wayland_*`; live `[input.*]` scroll factor |
 | `backend/wayland_scene.blood` | pure hit-test mirror of `wayland_core.c` (`WmwlSceneItem`, layer constants) | native test cross-checks C |
 | `backend/wayland_input_policy.blood` | `WaylandInputPolicy`/`WlInputHost` service: deferred touch claim verdict + host touch bridge | C peer `wayland_touch.c` |
 | `backend/tablet_policy.blood` | pure libinput tool/pad translation policy for tablet-v2 | C peer `wayland_drm.c`/`wayland_tablet.c` |
@@ -132,7 +133,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/monitor_policy.blood` | `[monitors]` patch resolution, mode matching, mirror fit ladder, output layout/compaction | pure data decisions |
 | `backend/xwayland.blood` | display parsing/paths, window classification, ICCCM WM_STATE, `_NET_WM_STATE` decode, `XwlHost` service | C peer: `wayland_xwayland.c` |
 | `backend/systray.blood` | XEmbed tray model/layout, atoms, C bridge (`@c_fn` callbacks + `XEmbedTrayCState`) | C peer: `x11_tray.c` |
-| `wayland_drm.blood` | pure DRM policy + `DrmHost`/`WaylandDrmBackend` | C peer: `wayland_drm.c` |
+| `wayland_drm.blood` | pure DRM policy + `DrmHost`/`WaylandDrmBackend`; `drm_plan_input_configs`/`drm_apply_input_config` live libinput device apply | C peer: `wayland_drm.c`; hardware TODO(hw) |
 | `dbus.blood` | flat Blood wrapper over `dbus_host.c` (`DbusHost` extern service, message/iterator helpers) | handles are opaque u64 |
 | `dbus_runtime.blood` | tray/portal/backend connections, polling, SNI fetch/discovery, portal apply/rebind, pending action queue | bounded per tick |
 | `sni.blood` | `StatusNotifierItem` model, icon resolution, layout cells, DBusMenu decode, item calls | C peer via `DbusHost` |
@@ -273,10 +274,10 @@ Secondary paths:
   tests batch only; production builds skip it). It has no `test` blocks itself.
 - **Engines:**
   - `--engine vm`: pure tests + `pkg/verify` model/property tests. Host-effect
-    tests are refused (expected). Current full run: picked=1329, executed=901,
-    refused=428, 0 failures.
+    tests are refused (expected). Current full run: picked=1498, executed=979,
+    refused=519, 0 failures.
   - `--release --engine native` under Xvfb: real X11/Wayland/D-Bus/process
-    tests; current full run: picked=1329, executed=1317, refused=12, 0 failures
+    tests; current full run: picked=1498, executed=1486, refused=12, 0 failures
     (exit status 2 is normal due to refusals).
 - **Verify models:** `wm/mode_model_tests.blood` (ClientMode),
   `wm/verify_model_tests.blood` (tags), `runtime/hover_model_tests.blood`,
@@ -288,7 +289,7 @@ Secondary paths:
 - **Native host tests:** `backend/x11_backend_tests.blood`,
   `backend/wayland_tests.blood`, `backend/xwayland_tests.blood`,
   `backend/protocol_tests.blood`, `wayland_drm_tests.blood`, `sni_tests.blood`,
-  `dbus_runtime_tests.blood`, `portal_backend_tests.blood`, `runtime/menu_process_tests.blood`,
+  `dbus_runtime_tests.blood`, `portal_backend_tests.blood`, `runtime/input_apply_tests.blood`, `runtime/menu_process_tests.blood`,
   `bench/*_roundtrip_tests.blood`, etc. They create real X/headless Wayland
   clients or compare C host snapshots with the pure Blood models.
 - **Fuzz/stress:** `fuzz/*_tests.blood` (VM tape/search based).

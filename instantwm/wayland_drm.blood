@@ -801,8 +801,9 @@ pub fn drm_device_type_key(caps: u32) -> str {
     else { "type:keyboard" }
 }
 
-/// A patch with every option unset: the fallback when no selector matches.
-/// (`InputCfgPatch.new()` is the *config default*, which enables tap.)
+/// A patch with every option unset (used by tests to build partial patches).
+/// The selector fallback is `InputCfgPatch.new()` (the config default, which
+/// enables tap), mirroring Rust `configure_device`'s `InputConfig::default()`.
 pub fn drm_input_patch_empty() -> InputCfgPatch {
     InputCfgPatch {
         tap: Option<bool>.None,
@@ -815,15 +816,16 @@ pub fn drm_input_patch_empty() -> InputCfgPatch {
     }
 }
 
-/// Device settings selector: type key first, then "*". This mirrors Rust
-/// configure_device; a device id/name entry does not override the type key
+/// Device settings selector: type key first, then "*", then the config
+/// default (`InputCfgPatch.new()`, tap enabled). This mirrors Rust
+/// `configure_device`; a device id/name entry does not override the type key
 /// for tap/scroll/accel settings.
 pub fn drm_resolve_device_patch(configs: Map<str, InputCfgPatch>, type_key: str) -> InputCfgPatch {
     match configs.lookup(type_key) {
         .Some(p) => p,
         .None => match configs.lookup("*") {
             .Some(p) => p,
-            .None => drm_input_patch_empty(),
+            .None => InputCfgPatch.new(),
         },
     }
 }
@@ -1247,32 +1249,78 @@ pub fn drm_monitor_plan(
 // Host-facing helpers
 // ---------------------------------------------------------------------------
 
-/// Apply the WM's input configuration to every tracked libinput device: read
-/// the device list, resolve each device's patch in Blood, then push the flat
-/// settings to the host. Port of Rust reconfigure_all_devices.
+/// One libinput device's resolved host call arguments. Kept `Copy` so the
+/// pure device-list planning can be tested without hardware.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct DrmInputCall {
+    pub index: u32,
+    pub tap: i32,
+    pub natural_scroll: i32,
+    pub accel_profile: i32,
+    pub speed_x1000: i32,
+    pub speed_set: bool,
+    pub left_handed: i32,
+}
+
 /// libinput pointer acceleration config is an integer thousandths value.
 const DRM_ACCEL_SPEED_SCALE: f64 = 1000.0
-/// Initial lid cache value: no switch state reported yet.
-const LID_STATE_UNKNOWN: i32 = -2
 
+/// Resolve one flat libinput config to the host call's thousandths speed.
+pub fn drm_input_call_from_config(
+    index: u32, flat: LibinputConfig,
+) -> DrmInputCall {
+    DrmInputCall {
+        index,
+        tap: flat.tap,
+        natural_scroll: flat.natural_scroll,
+        accel_profile: flat.accel_profile,
+        speed_x1000: (flat.accel_speed * DRM_ACCEL_SPEED_SCALE).to_i32(),
+        speed_set: flat.accel_speed_set,
+        left_handed: flat.left_handed,
+    }
+}
+
+/// Plan the host calls for a freshly queried libinput device list. `caps`
+/// holds each connected device's `WMDRM_CAP_*` bitmask in host index order;
+/// the runtime calls this on every apply so hot-added devices are included.
+pub fn drm_plan_input_configs(
+    caps: Vec<u32>, configs: Map<str, InputCfgPatch>,
+) -> Vec<DrmInputCall> {
+    let calls: Vec<DrmInputCall> = []
+    let i: u64 = 0
+    while i < caps.len() {
+        let type_key = drm_device_type_key(caps[i])
+        let flat = drm_libinput_config(drm_resolve_device_patch(configs.clone(), type_key))
+        calls.push(drm_input_call_from_config(i.to_u32(), flat))
+        i += 1
+    }
+    calls
+}
+
+/// Apply the WM's input configuration to every connected libinput device:
+/// read the live device list, resolve each device's patch in Blood, then push
+/// the flat settings to the host. Port of Rust reconfigure_all_devices.
 pub fn drm_apply_input_config(handle: u64, configs: Map<str, InputCfgPatch>) needs { WlHost } {
     let raw: [WmDrmInputDevice; 16] = [WmDrmInputDevice.zero(); 16]
     let total = WlHost.drm_input_devices(handle, mut raw)
     let n = if total.to_u64() > 16u64 { 16u64 } else { total.to_u64() }
+    let caps: Vec<u32> = []
     let i: u64 = 0
     while i < n {
-        let dev = raw[i]
-        let type_key = drm_device_type_key(dev.caps)
-        let flat = drm_libinput_config(drm_resolve_device_patch(configs, type_key))
-        let speed_x1000 = (flat.accel_speed * DRM_ACCEL_SPEED_SCALE).to_i32()
-        let speed_set = if flat.accel_speed_set { 1i32 } else { 0i32 }
-        let _ = WlHost.drm_input_config(
-            handle, i.to_u32(), flat.tap, flat.natural_scroll, flat.accel_profile,
-            speed_x1000, speed_set, flat.left_handed,
-        )
+        caps.push(raw[i].caps)
         i += 1
     }
+    let calls = drm_plan_input_configs(caps, configs)
+    for call in calls.view_of() {
+        let _ = WlHost.drm_input_config(
+            handle, call.index, call.tap, call.natural_scroll, call.accel_profile,
+            call.speed_x1000, if call.speed_set { 1i32 } else { 0i32 }, call.left_handed,
+        )
+    }
 }
+
+/// Initial lid cache value: no switch state reported yet.
+const LID_STATE_UNKNOWN: i32 = -2
 
 /// Apply one backend-neutral effect through the shared Wayland effect handler
 /// (the compositor side is identical for nested and DRM; only output/input
@@ -1353,6 +1401,10 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
         // through the same xkb_state), so applying the configured layout here
         // updates WM bindings and inner clients (virtual keyboard/input).
         wayland_apply_keyboard_layout(handle, plan)
+    }
+
+    fn apply_input_config(patches: Map<str, InputCfgPatch>) {
+        drm_apply_input_config(handle, patches)
     }
 
     fn screen_rect() -> Rect {

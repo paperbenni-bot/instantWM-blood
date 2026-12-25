@@ -422,12 +422,79 @@ test "drm device settings use the type key then wildcard" {
     let q = drm_resolve_device_patch(cfgs, "type:touch")
     assert q.tap == Option<bool>.None
     assert q.natural_scroll == Option<bool>.Some(true)
-    // No matching entry: every option unset (not InputCfgPatch.new, which
-    // enables tap by default).
+    // No matching entry falls back to the config default
+    // (InputCfgPatch.new(), tap enabled), mirroring Rust configure_device's
+    // InputConfig::default(); unset fields stay unset.
     let none: Map<str, InputCfgPatch> = Map.new()
     let r = drm_resolve_device_patch(none, "type:touch")
-    assert r.tap == Option<bool>.None
+    assert r.tap == Option<bool>.Some(true)
     assert r.natural_scroll == Option<bool>.None
+    assert r.accel_profile.is_none()
+    assert r.pointer_accel.is_none()
+    assert r.left_handed.is_none()
+}
+
+test "drm input call plan resolves each live device and host arguments" {
+    let cfgs: Map<str, InputCfgPatch> = Map.new()
+    let touchpad = drm_input_patch_empty()
+    touchpad.tap = Option<bool>.Some(false)
+    touchpad.natural_scroll = Option<bool>.Some(true)
+    touchpad.accel_profile = Option<str>.Some("flat")
+    touchpad.pointer_accel = Option<f64>.Some(0.5)
+    touchpad.left_handed = Option<bool>.Some(true)
+    cfgs.insert("type:touchpad", touchpad)
+    let wild = drm_input_patch_empty()
+    wild.natural_scroll = Option<bool>.Some(false)
+    wild.accel_profile = Option<str>.Some("adaptive")
+    wild.pointer_accel = Option<f64>.Some(-0.25)
+    cfgs.insert("*", wild)
+
+    // Fresh device list from the host: touchpad, pointer, touch and keyboard.
+    // The pointer/touch/keyboard devices match the wildcard except for tap,
+    // which comes from the config default (enabled) like Rust.
+    let calls = drm_plan_input_configs(
+        [DRM_DEV_CAP_GESTURE | DRM_DEV_CAP_POINTER, DRM_DEV_CAP_POINTER,
+         DRM_DEV_CAP_TOUCH, DRM_DEV_CAP_KEYBOARD],
+        cfgs.clone(),
+    )
+    assert calls.len() == 4u64
+    assert calls[0].index == 0u32
+    assert calls[0].tap == 0i32
+    assert calls[0].natural_scroll == 1i32
+    assert calls[0].accel_profile == 0i32
+    assert calls[0].speed_x1000 == 500i32
+    assert calls[0].speed_set
+    assert calls[0].left_handed == 1i32
+    assert calls[1].index == 1u32
+    assert calls[1].tap == -1i32 // wildcard patch leaves tap unset
+    assert calls[1].natural_scroll == 0i32
+    assert calls[1].accel_profile == 1i32
+    assert calls[1].speed_x1000 == -250i32
+    assert calls[1].speed_set
+    assert calls[1].left_handed == -1i32
+    assert calls[2].tap == -1i32
+    assert calls[2].natural_scroll == 0i32
+    assert calls[3].tap == -1i32
+
+    // Empty config map: every device uses the default patch (tap enabled,
+    // all other libinput options left untouched).
+    let defaults = drm_plan_input_configs([DRM_DEV_CAP_GESTURE], Map.new())
+    assert defaults.len() == 1u64
+    assert defaults[0].tap == 1i32
+    assert defaults[0].natural_scroll == -1i32
+    assert defaults[0].accel_profile == -1i32
+    assert !defaults[0].speed_set
+    assert defaults[0].left_handed == -1i32
+
+    // A device added after the previous apply appears at its new index on the
+    // next plan call because the caller passes the freshly queried list.
+    let grown = drm_plan_input_configs(
+        [DRM_DEV_CAP_POINTER, DRM_DEV_CAP_POINTER, DRM_DEV_CAP_GESTURE], cfgs,
+    )
+    assert grown.len() == 3u64
+    assert grown[2].index == 2u32
+    assert grown[2].tap == 0i32
+    assert grown[2].accel_profile == 0i32
 }
 
 test "drm libinput config mapping clamps and skips unset values" {
@@ -1062,6 +1129,29 @@ test "drm backend applies keyboard layout effect to the host xkb keymap" {
                 assert WlHost.set_keyboard_layout(h, b"evdev", b"not_a_layout", b"", b"", b"") == 0i32
                 assert WlHost.test_keyboard_raw_keysym(h, 21u32) == 0x7Ai32
             }
+        }
+    }
+}
+
+test "drm backend apply input config reaches the host seam without a session" {
+    // Hardware libinput devices are TODO(hw): without a DRM session the host
+    // returns an empty device list, so the backend seam is exercised compile
+    // and native path only; drm_plan_input_configs covers the host arguments.
+    provide { WlHost } {
+        provide { WaylandDrmBackend(0u64), WaylandBackendPolicy(0u64) } {
+            let cfg = fixture_config(3u32)
+            let startup_patch = drm_input_patch_empty()
+            startup_patch.tap = Option<bool>.Some(false)
+            cfg.input.insert("type:touchpad", move startup_patch)
+            session_apply_input_config(cfg)
+            let cfgs: Map<str, InputCfgPatch> = Map.new()
+            let patch = drm_input_patch_empty()
+            patch.tap = Option<bool>.Some(false)
+            patch.pointer_accel = Option<f64>.Some(0.5)
+            cfgs.insert("type:touchpad", move patch)
+            Backend.apply_input_config(cfgs)
+            let empty: Map<str, InputCfgPatch> = Map.new()
+            Backend.apply_input_config(empty)
         }
     }
 }
