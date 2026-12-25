@@ -812,6 +812,12 @@ int32_t wmwl_test_client_cursor(uint64_t handle) {
         goto out;
     }
 
+    if (!capture_scene_with_cursor(h, 0, 0, 120, 120, px, CURSOR_PASS_NONE) ||
+        !ct_px_near(px, 120, 49, 49, 0x20, 0x40, 0x60, 8)) {
+        fprintf(stderr, "instantwm[cursor-test]: clean capture included a client cursor\n");
+        goto out;
+    }
+
     /* Replace with cursor B (yellow) and verify pixels update. */
     CtShm *shm2 = ct_shm_create(&c, 4, 4, WL_SHM_FORMAT_ARGB8888);
     if (shm2 == NULL) goto out;

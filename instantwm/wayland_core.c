@@ -512,6 +512,7 @@ void output_send_state(WmwlHost *h) {
     }
     fractional_scale_update_all(h);
     surface_preferred_update_all(h);
+    image_capture_output_changed(h);
 }
 
 
@@ -568,6 +569,7 @@ static void host_disconnect(WmwlHost *h) {
     if (h->host_source != NULL) { wl_event_source_remove(h->host_source); h->host_source = NULL; }
     if (h->gl_ready) {
         render_gamma_release(h);
+        if (h->cursor_texture) glDeleteTextures(1, &h->cursor_texture);
         for (int i = 0; i < h->bar_count; i++) {
             if (h->bars[i].tex != 0) glDeleteTextures(1, &h->bars[i].tex);
             h->bars[i].tex = 0;

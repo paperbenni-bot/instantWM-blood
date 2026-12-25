@@ -1236,6 +1236,23 @@ int32_t wmwl_test_image_capture_cursor(uint64_t handle) {
             goto out;
         }
     }
+    /* The 8x8 theme cursor with hotspot (2,3) becomes a 12x12 raw
+     * buffer at 1.5x. The inverse quarter turn maps (3,4.5) to (4.5,9). */
+    if (!wmwl_apply_output_config(handle, 1, out_w, out_h, 60000, 20, 10, 1, 1500)) goto out;
+    host_pointer_motion(h, 100.0, 80.0);
+    mt_pump(&c, 8);
+    if (cur_ss.w != 12 || cur_ss.h != 12 || css.px != 105 || css.py != out_h - 120 ||
+        css.hx != 5 || css.hy != 9) {
+        fprintf(stderr, "instantwm[test]: transformed cursor %ux%u pos %d,%d hotspot %d,%d\n",
+                cur_ss.w, cur_ss.h, css.px, css.py, css.hx, css.hy);
+        goto out;
+    }
+    uint8_t sample[4];
+    /* Logical top left (98,77) is at raw (100.5, height-117). */
+    if (!capture_scene_with_cursor(h, 101, out_h - 118, 1, 1, sample, CURSOR_PASS_ALL) ||
+        sample[0] < 200 || sample[1] > 60 || sample[2] > 60) goto out;
+    if (!capture_scene_with_cursor(h, 101, out_h - 118, 1, 1, sample, CURSOR_PASS_NONE) ||
+        sample[0] > 80) goto out;
     rc = 1;
 out:
     if (plain_ses != NULL) ext_image_copy_capture_session_v1_destroy(plain_ses);

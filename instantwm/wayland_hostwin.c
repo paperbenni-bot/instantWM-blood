@@ -483,6 +483,7 @@ static void cursor_cache_store(WmwlHost *h, int32_t w, int32_t ht, int32_t hx, i
                                uint8_t *rgba, int from_theme) {
     free(h->cursor_img_rgba);
     h->cursor_img_rgba = rgba;
+    h->cursor_texture_valid = 0;
     h->cursor_img_w = w;
     h->cursor_img_h = ht;
     h->cursor_img_hot_x = hx;
@@ -1327,6 +1328,7 @@ static void host_output_scale(void *data, struct wl_output *o, int32_t factor) {
             wl_output_send_done(or->resource);
         }
     }
+    image_capture_output_changed(h);
     xdg_outputs_update(h);
     output_heads_broadcast(h);
     WmwlEvent ev = event_new(WM_EVENT_RANDR_NOTIFY, 0);
@@ -1570,6 +1572,7 @@ int32_t wmwl_set_cursor(uint64_t handle, uint32_t shape) {
     if (h == NULL) return 0;
     h->cursor_shape = shape;
     h->cursor_kind = wm_cursor_kind(shape);
+    if (!h->nested) mark_dirty(h);
     host_ensure_cursor(h);
     return 1;
 }

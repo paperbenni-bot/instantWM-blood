@@ -1655,7 +1655,7 @@ static int drm_render(WmDrm *d) {
         if (!eglMakeCurrent(d->egl_display, o->egl, o->egl, d->egl_context)) continue;
         h->egl_surface = o->egl;
         render_output_scene(h, o->width, o->height, o->x, o->y,
-                            o->transform, o->scale_milli / 1000.0, o->mirror);
+                            o->transform, o->scale_milli / 1000.0, o->mirror, CURSOR_PASS_ALL);
         if (!eglSwapBuffers(d->egl_display, o->egl)) continue;
         struct gbm_bo *bo = gbm_surface_lock_front_buffer(o->gbm);
         if (bo == NULL) continue;
@@ -2796,7 +2796,7 @@ int32_t wmwl_drm_set_mode(uint64_t handle, uint32_t index, uint32_t mode_index) 
     if (!eglMakeCurrent(d->egl_display, next.egl, next.egl, d->egl_context)) goto fail;
     g_host.egl_surface = next.egl;
     render_output_scene(&g_host, next.width, next.height, next.x, next.y,
-                        next.transform, next.scale_milli / 1000.0, next.mirror);
+                        next.transform, next.scale_milli / 1000.0, next.mirror, CURSOR_PASS_ALL);
     if (!eglSwapBuffers(d->egl_display, next.egl)) goto fail;
     next.front = gbm_surface_lock_front_buffer(next.gbm);
     if (!next.front) goto fail;

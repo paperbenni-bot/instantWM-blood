@@ -23,11 +23,11 @@
 #include "ext-image-copy-capture-v1-server-protocol.h"
 #include "ext-image-capture-source-v1-server-protocol.h"
 #include <drm_fourcc.h>
+#include <math.h>
 
 enum {
     CAP_SRC_OUTPUT = 0,
     CAP_SRC_TOPLEVEL = 1,
-    CAP_SRC_CURSOR = 2,
 };
 
 typedef struct CaptureSource {
@@ -128,11 +128,52 @@ static void session_stop(CaptureSession *s) {
     }
 }
 
+/* Output frames are raw mode pixels, while toplevel frames use logical
+ * surface coordinates. Keep cursor buffers, hotspots and positions in the
+ * coordinate space of their source. */
+static int cursor_snapshot(WmwlHost *h, int kind, uint8_t *out, size_t capacity,
+                           int32_t *width, int32_t *height, int32_t *hot_x, int32_t *hot_y) {
+    double scale = output_scale_of(h);
+    int transform = h->output_transform;
+    if (kind != CAP_SRC_OUTPUT || (scale == 1.0 && transform == 0))
+        return host_cursor_rgba(h, out, capacity, width, height, hot_x, hot_y);
+    int32_t w, ht, hx, hy;
+    if (!host_cursor_rgba(h, NULL, 0, &w, &ht, &hx, &hy) || w <= 0 || ht <= 0) return 0;
+    double sw = ceil(w * scale), sh = ceil(ht * scale);
+    if (sw > WM_MAX_OUTPUT_DIM || sh > WM_MAX_OUTPUT_DIM) return 0;
+    int swap = wmwl_transform_swaps(transform);
+    *width = (int32_t)(swap ? sh : sw);
+    *height = (int32_t)(swap ? sw : sh);
+    double x, y;
+    wmwl_transform_point(wmwl_transform_invert(transform), sw, sh,
+                         hx * scale, hy * scale, &x, &y);
+    if (hot_x) *hot_x = (int32_t)round(x);
+    if (hot_y) *hot_y = (int32_t)round(y);
+    if (!out) return 1;
+    if (capacity < (size_t)*width * (size_t)*height * 4) return 0;
+    size_t bytes = (size_t)w * (size_t)ht * 4;
+    uint8_t *pixels = malloc(bytes);
+    if (!pixels) return 0;
+    if (!host_cursor_rgba(h, pixels, bytes, &w, &ht, NULL, NULL)) {
+        free(pixels);
+        return 0;
+    }
+    for (int row = 0; row < *height; ++row) {
+        for (int col = 0; col < *width; ++col) {
+            wmwl_transform_point(transform, *width, *height, col + 0.5, row + 0.5, &x, &y);
+            size_t source = (size_t)(y * ht / sh) * w + (size_t)(x * w / sw);
+            memcpy(out + ((size_t)row * *width + col) * 4, pixels + source * 4, 4);
+        }
+    }
+    free(pixels);
+    return 1;
+}
+
 static int session_target_size(CaptureSession *s, WmwlHost *h,
                                int32_t *w, int32_t *ht, WmwlSurface **toplevel) {
     *toplevel = NULL;
     if (s->cursor_mode) {
-        if (!host_cursor_rgba(h, NULL, 0, w, ht, NULL, NULL)) {
+        if (!cursor_snapshot(h, s->kind, NULL, 0, w, ht, NULL, NULL)) {
             *w = 16;
             *ht = 16;
         }
@@ -284,11 +325,9 @@ static int session_accepts_dmabuf(CaptureSession *s, WmwlBuffer *b, int32_t w, i
 
 static void capture_paint_cursor(WmwlHost *h, CaptureSession *s, WmwlSurface *toplevel,
                                  uint8_t *rgba, int32_t w, int32_t ht) {
-    /* Output frames read back the composited scene, which already contains
-     * an effective client cursor overlay (drawn by render_scene). Only
-     * toplevel frames (surface tree without overlay) and the compositor
-     * shape cursor fallback need this manual pass. */
-    if (s->kind == CAP_SRC_OUTPUT && client_cursor_presentation(h) == 1) return;
+    /* Output frames use the projected GL pass. Toplevel capture reads
+     * only the surface tree, so composite its cursor in local coordinates. */
+    if (s->kind != CAP_SRC_TOPLEVEL) return;
     int32_t cw = 0, ch = 0, hx = 0, hy = 0;
     if (!host_cursor_rgba(h, NULL, 0, &cw, &ch, &hx, &hy)) return;
     if (cw <= 0 || ch <= 0) return;
@@ -388,9 +427,11 @@ static void frame_capture(struct wl_client *client, struct wl_resource *res) {
     int ok;
     if (want_cursor) {
         int32_t cw = 0, ch = 0, hx = 0, hy = 0;
-        ok = host_cursor_rgba(h, rgba, len, &cw, &ch, &hx, &hy) && cw == w && ch == ht;
+        ok = cursor_snapshot(h, s->kind, rgba, len, &cw, &ch, &hx, &hy) && cw == w && ch == ht;
     } else if (s->kind == CAP_SRC_OUTPUT) {
-        ok = capture_scene_rgba(h, 0, 0, w, ht, rgba);
+        ok = capture_scene_with_cursor(h, 0, 0, w, ht, rgba,
+            s->options & EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS
+                ? CURSOR_PASS_ALL : CURSOR_PASS_NONE);
     } else {
         ok = capture_surface_rgba(h, toplevel, w, ht, rgba);
     }
@@ -488,7 +529,7 @@ static CaptureSession *session_create(WmwlHost *h, struct wl_client *client, str
     s->refs = 1;
     s->host = h;
     s->resource = r;
-    s->kind = cursor_mode ? CAP_SRC_CURSOR : src->kind;
+    s->kind = src->kind;
     s->surface_id = src->surface_id;
     s->options = options;
     s->alive = 1;
@@ -578,7 +619,7 @@ static void cursor_session_sync(CaptureCursorSession *cs) {
     int32_t tx = 0, ty = 0, tw = 0, th = 0;
     int32_t cw = 0, ch = 0, hx = 0, hy = 0;
     int have_area = cursor_session_target_rect(cs, &tx, &ty, &tw, &th);
-    int have_cursor = have_area && host_cursor_rgba(cs->host, NULL, 0, &cw, &ch, &hx, &hy)
+    int have_cursor = have_area && cursor_snapshot(cs->host, cs->kind, NULL, 0, &cw, &ch, &hx, &hy)
                    && cw > 0 && ch > 0;
     if (!have_cursor) {
         if (cs->entered) {
@@ -589,8 +630,10 @@ static void cursor_session_sync(CaptureCursorSession *cs) {
         }
         return;
     }
-    int32_t img_x = (int32_t)cs->host->pointer_x - hx;
-    int32_t img_y = (int32_t)cs->host->pointer_y - hy;
+    double px = cs->host->pointer_x, py = cs->host->pointer_y;
+    if (cs->kind == CAP_SRC_OUTPUT) wmwl_output_logical_to_raw(cs->host, px, py, &px, &py);
+    int32_t img_x = (int32_t)px - hx;
+    int32_t img_y = (int32_t)py - hy;
     int inside = img_x < tx + tw && img_x + cw > tx
               && img_y < ty + th && img_y + ch > ty;
     if (!inside) {
@@ -602,8 +645,8 @@ static void cursor_session_sync(CaptureCursorSession *cs) {
         }
         return;
     }
-    int32_t pos_x = (int32_t)cs->host->pointer_x - tx;
-    int32_t pos_y = (int32_t)cs->host->pointer_y - ty;
+    int32_t pos_x = (int32_t)px - tx;
+    int32_t pos_y = (int32_t)py - ty;
     if (!cs->entered) {
         ext_image_copy_capture_cursor_session_v1_send_enter(cs->resource);
         cs->entered = 1;
@@ -782,14 +825,12 @@ void image_capture_toplevel_gone(WmwlHost *h, uint32_t surface_id) {
 
 void image_capture_cursor_changed(WmwlHost *h) {
     if (h == NULL || !g_capture.ready || g_capture.host != h) return;
-    int32_t cw = 0, ch = 0;
-    if (!host_cursor_rgba(h, NULL, 0, &cw, &ch, NULL, NULL) || cw <= 0 || ch <= 0) {
-        cw = 16;
-        ch = 16;
-    }
     CaptureSession *s;
     wl_list_for_each(s, &g_capture.sessions, link) {
         if (!s->cursor_mode || s->resource == NULL || !s->alive) continue;
+        int32_t cw, ch;
+        WmwlSurface *surface;
+        if (!session_target_size(s, h, &cw, &ch, &surface)) continue;
         if (!s->constraints_sent || s->constraint_w != cw || s->constraint_h != ch)
             session_send_constraints(s);
     }
@@ -809,5 +850,5 @@ void image_capture_output_changed(WmwlHost *h) {
         if (!s->constraints_sent || s->constraint_w != h->width || s->constraint_h != h->height)
             session_send_constraints(s);
     }
-    cursor_session_sync_all(h);
+    image_capture_cursor_changed(h);
 }

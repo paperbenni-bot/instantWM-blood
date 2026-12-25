@@ -1252,7 +1252,34 @@ void render_gamma_release(WmwlHost *h) {
  * framebuffer is currently bound. The caller has configured g_proj (output
  * projection or mirror projection). No presentation: render() swaps the host
  * window surface, and capture hooks render into an offscreen FBO. */
-static void render_scene_run(WmwlHost *h) {
+static void draw_scene_cursor(WmwlHost *h, CursorPass cursors) {
+    if (cursors == CURSOR_PASS_NONE) return;
+    if (client_cursor_presentation(h) != 0 || cursors == CURSOR_PASS_CLIENT) {
+        draw_client_cursor(h);
+        return;
+    }
+    int32_t width, height, hot_x, hot_y;
+    if (!host_cursor_rgba(h, NULL, 0, &width, &height, &hot_x, &hot_y)) return;
+    if (!h->cursor_texture_valid) {
+        if (!h->cursor_texture) glGenTextures(1, &h->cursor_texture);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, h->cursor_texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, h->cursor_img_rgba);
+        h->cursor_texture_valid = 1;
+    }
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    /* Shader mode 3 consumes premultiplied RGBA without the shm BGRA swap. */
+    draw_quad(h, h->pointer_x - hot_x, h->pointer_y - hot_y, width, height,
+              h->cursor_texture, 3, 1, 1, 1, 1, 0, 0, 0, 0, 0);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+}
+
+static void render_scene_run(WmwlHost *h, CursorPass cursors) {
     int vp_w = g_proj.active ? g_proj.mode_w : h->width;
     int vp_h = g_proj.active ? g_proj.mode_h : h->height;
     glViewport(0, 0, vp_w, vp_h);
@@ -1281,7 +1308,7 @@ static void render_scene_run(WmwlHost *h) {
             if (ls->surface == NULL || ls->surface->buffer == NULL || !ls->configured) continue;
             draw_surface_quad(h, ls->surface, 0, 0);
         }
-        draw_client_cursor(h);
+        draw_scene_cursor(h, cursors);
         return;
     }
 
@@ -1316,7 +1343,7 @@ static void render_scene_run(WmwlHost *h) {
                   1.0f, 1.0f, 1.0f, 1.0f, 0, 0, 0, 0, 0);
     }
     /* Client cursor overlay sits above every scene band and bar. */
-    draw_client_cursor(h);
+    draw_scene_cursor(h, cursors);
 }
 
 static void projection_set_mirror_clip(void) {
@@ -1343,18 +1370,18 @@ static void projection_set_mirror_clip(void) {
 /* Both GBM scanout and nested presentation must obey the same lock,
  * power, gamma, stacking and cursor policy. Keep global seat geometry intact. */
 void render_output_scene(WmwlHost *h, int width, int height, int x, int y,
-                         int transform, double scale, WmwlMirror mirror) {
+                         int transform, double scale, WmwlMirror mirror, CursorPass cursors) {
     cursor_surface_sync(h, 0);
     projection_clear();
     if (width > 0 && height > 0) projection_set_output(width, height, x, y, transform, scale, mirror);
     projection_set_mirror_clip();
-    render_scene_run(h);
+    render_scene_run(h, cursors);
     projection_clear();
 }
 
-static void render_scene(WmwlHost *h) {
+static void render_scene(WmwlHost *h, CursorPass cursors) {
     render_output_scene(h, h->width, h->height, h->output_x, h->output_y,
-                        h->output_transform, output_scale_of(h), g_output_mirror);
+                        h->output_transform, output_scale_of(h), g_output_mirror, cursors);
 }
 
 static void host_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
@@ -1431,7 +1458,7 @@ void render(WmwlHost *h) {
         }
     }
 
-    render_scene(h);
+    render_scene(h, CURSOR_PASS_CLIENT);
 
     eglSwapBuffers(h->egl_display, h->egl_surface);
     h->last_present_ns = now;
@@ -1546,6 +1573,11 @@ int capture_surface_rgba(WmwlHost *h, WmwlSurface *s, int32_t w, int32_t ht, uin
  * (x, y, w, ht), top-down, into `out`. Works nested (EGL surface current) and
  * headless (surfaceless EGL context created on demand). */
 int capture_scene_rgba(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out) {
+    return capture_scene_with_cursor(h, x, y, w, ht, out, CURSOR_PASS_CLIENT);
+}
+
+int capture_scene_with_cursor(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht,
+                              uint8_t *out, CursorPass cursors) {
     if (h == NULL || out == NULL) return 0;
     if (h->width <= 0 || h->height <= 0) return 0;
     if (x < 0) x = 0;
@@ -1571,7 +1603,7 @@ int capture_scene_rgba(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht,
         return 0;
     }
 
-    render_scene(h);
+    render_scene(h, cursors);
 
     size_t full = (size_t)h->width * 4u * (size_t)h->height;
     uint8_t *tmp = malloc(full);

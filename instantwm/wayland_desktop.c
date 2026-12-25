@@ -799,8 +799,7 @@ void session_lock_bind(struct wl_client *client, void *data, uint32_t version, u
  * so screenshots and region selection work inside the nested session. The
  * WM's own path is wmwl_capture_rgba, which returns RGBA directly.
  *
- * Cursor overlay is ignored: the host cursor is a parent-session object and
- * is not part of our scene.
+ * Request the cursor pass before cropping so transformed regions align.
  */
 
 typedef struct WmwlCopyFrame {
@@ -809,6 +808,7 @@ typedef struct WmwlCopyFrame {
     int32_t x, y, w, h;
     int used;
     int with_damage;
+    int overlay_cursor;
 } WmwlCopyFrame;
 
 static void screencopy_frame_destroy_req(struct wl_client *client, struct wl_resource *res) {
@@ -837,7 +837,8 @@ static void screencopy_copy_common(struct wl_resource *res, struct wl_resource *
     }
     size_t len = (size_t)f->w * (size_t)f->h * 4u;
     uint8_t *rgba = malloc(len);
-    if (rgba == NULL || !capture_scene_rgba(h, f->x, f->y, f->w, f->h, rgba)) {
+    if (rgba == NULL || !capture_scene_with_cursor(h, f->x, f->y, f->w, f->h, rgba,
+            f->overlay_cursor ? CURSOR_PASS_ALL : CURSOR_PASS_NONE)) {
         free(rgba);
         zwlr_screencopy_frame_v1_send_failed(res);
         return;
@@ -887,7 +888,7 @@ static void screencopy_frame_resource_destroy(struct wl_resource *res) {
 }
 
 static void screencopy_start(struct wl_client *client, struct wl_resource *manager,
-                             uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h) {
+                             uint32_t id, int32_t overlay_cursor, int32_t x, int32_t y, int32_t w, int32_t h) {
     WmwlHost *host = &g_host;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
@@ -905,6 +906,7 @@ static void screencopy_start(struct wl_client *client, struct wl_resource *manag
     WmwlCopyFrame *f = calloc(1, sizeof *f);
     if (f == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
     f->resource = r;
+    f->overlay_cursor = overlay_cursor;
     f->x = x;
     f->y = y;
     f->w = w;
@@ -922,15 +924,15 @@ static void screencopy_start(struct wl_client *client, struct wl_resource *manag
 
 static void screencopy_capture_output(struct wl_client *client, struct wl_resource *res,
                                       uint32_t id, int32_t overlay_cursor, struct wl_resource *output) {
-    (void)overlay_cursor; (void)output;
-    screencopy_start(client, res, id, 0, 0, g_host.width, g_host.height);
+    (void)output;
+    screencopy_start(client, res, id, overlay_cursor, 0, 0, g_host.width, g_host.height);
 }
 
 static void screencopy_capture_output_region(struct wl_client *client, struct wl_resource *res,
                                              uint32_t id, int32_t overlay_cursor, struct wl_resource *output,
                                              int32_t x, int32_t y, int32_t w, int32_t h) {
-    (void)overlay_cursor; (void)output;
-    screencopy_start(client, res, id, x, y, w, h);
+    (void)output;
+    screencopy_start(client, res, id, overlay_cursor, x, y, w, h);
 }
 
 static void screencopy_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {

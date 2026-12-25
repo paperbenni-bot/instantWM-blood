@@ -1331,6 +1331,8 @@ struct WmwlHost {
      * the xcursor file is readable, built-in fallback otherwise). RGBA8 rows
      * top-down; colors are multiplied by alpha like wl_cursor shm buffers. */
     uint8_t *cursor_img_rgba;
+    GLuint cursor_texture;
+    int cursor_texture_valid;
     int32_t cursor_img_w, cursor_img_h;
     int32_t cursor_img_hot_x, cursor_img_hot_y;
     int cursor_img_valid;
@@ -2086,8 +2088,14 @@ typedef struct WmwlMirror {
     int32_t fit; /* 0 contain, 1 cover */
 } WmwlMirror;
 
+typedef enum CursorPass {
+    CURSOR_PASS_NONE,     /* clean capture */
+    CURSOR_PASS_CLIENT,   /* parent compositor draws the theme cursor */
+    CURSOR_PASS_ALL       /* DRM scanout or explicit cursor capture */
+} CursorPass;
+
 void render_output_scene(WmwlHost *h, int width, int height, int x, int y,
-                         int transform, double scale, WmwlMirror mirror);
+                         int transform, double scale, WmwlMirror mirror, CursorPass cursors);
 void draw_surface_tree(WmwlHost *h, WmwlSurface *s);
 /* Rendered logical size of one surface's content (buffer transform/scale,
  * single-pixel/viewport overrides), used by recursive hit testing. */
@@ -2097,6 +2105,8 @@ void render(WmwlHost *h);
 int32_t wmwl_capture_rgba(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out, size_t len);
 int32_t wmwl_test_shm_buffer_bounds(int32_t offset, int32_t stride, int32_t height, int32_t pool_size);
 int32_t wmwl_test_buffer_mode(int32_t kind, uint32_t format, uint32_t solid_argb);
+int capture_scene_with_cursor(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht,
+                              uint8_t *out, CursorPass cursors);
 int capture_scene_rgba(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out);
 int capture_surface_rgba(WmwlHost *h, WmwlSurface *s, int32_t w, int32_t ht, uint8_t *out);
 /* Write a top-down RGBA image (same layout as capture_scene_rgba) into an
