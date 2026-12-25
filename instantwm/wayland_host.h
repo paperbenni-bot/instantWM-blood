@@ -1321,6 +1321,8 @@ struct WmwlHost {
     int host_frame_pending;
     uint64_t host_frame_requested_ns;
     uint64_t last_present_ns;
+    uint32_t app_cursor_shape, app_cursor_kind;
+    int wm_cursor_active;
     uint32_t cursor_shape;      /* built-in fallback set index (0..5) */
     uint32_t cursor_kind;       /* WCUR_*: semantic shape for theme lookup */
     struct wl_cursor_theme *cursor_theme;
@@ -1687,6 +1689,7 @@ void cursor_surface_logical_size(WmwlSurface *s, WmwlBuffer *b,
 int32_t cursor_clamp_hotspot(int32_t hotspot, int32_t logical_extent);
 /* 0 = compositor shape cursor, 1 = client surface cursor, 2 = hidden. */
 int client_cursor_presentation(WmwlHost *h);
+void cursor_apply_app_shape(WmwlHost *h, uint32_t shape, uint32_t kind);
 void cursor_surface_sync(WmwlHost *h, int notify_capture);
 void cursor_presentation_changed(WmwlHost *h);
 /* wlr-gamma-control (wayland_gamma.c) */
@@ -2354,6 +2357,13 @@ void wmwl_output_logical_size(const WmwlHost *h, int32_t *w, int32_t *ht);
 void wmwl_output_raw_to_logical(const WmwlHost *h, double rx, double ry, double *lx, double *ly);
 /* Output transform/projection helpers (wayland_core.c). */
 int32_t wmwl_transform_swaps(int32_t transform);
+/* Capture frames follow the visible desktop axes at full pixel density. */
+static inline int32_t capture_width(const WmwlHost *h) {
+    return wmwl_transform_swaps(h->output_transform) ? h->height : h->width;
+}
+static inline int32_t capture_height(const WmwlHost *h) {
+    return wmwl_transform_swaps(h->output_transform) ? h->width : h->height;
+}
 int32_t wmwl_transform_invert(int32_t transform);
 void wmwl_transform_point(int32_t transform, double area_w, double area_h,
                           double x, double y, double *ox, double *oy);

@@ -1236,22 +1236,22 @@ int32_t wmwl_test_image_capture_cursor(uint64_t handle) {
             goto out;
         }
     }
-    /* The 8x8 theme cursor with hotspot (2,3) becomes a 12x12 raw
-     * buffer at 1.5x. The inverse quarter turn maps (3,4.5) to (4.5,9). */
+    /* The 8x8 theme cursor with hotspot (2,3) becomes a 12x12 upright
+     * buffer at 1.5x. The hotspot stays on the desktop axes. */
     if (!wmwl_apply_output_config(handle, 1, out_w, out_h, 60000, 20, 10, 1, 1500)) goto out;
     host_pointer_motion(h, 100.0, 80.0);
     mt_pump(&c, 8);
-    if (cur_ss.w != 12 || cur_ss.h != 12 || css.px != 105 || css.py != out_h - 120 ||
-        css.hx != 5 || css.hy != 9) {
+    if (cur_ss.w != 12 || cur_ss.h != 12 || css.px != 120 || css.py != 105 ||
+        css.hx != 3 || css.hy != 5 || paint_ss.w != (uint32_t)out_h || paint_ss.h != (uint32_t)out_w) {
         fprintf(stderr, "instantwm[test]: transformed cursor %ux%u pos %d,%d hotspot %d,%d\n",
                 cur_ss.w, cur_ss.h, css.px, css.py, css.hx, css.hy);
         goto out;
     }
     uint8_t sample[4];
-    /* Logical top left (98,77) is at raw (100.5, height-117). */
-    if (!capture_scene_with_cursor(h, 101, out_h - 118, 1, 1, sample, CURSOR_PASS_ALL) ||
+    /* Logical top left (98,77) is at (117,100.5). */
+    if (!capture_scene_with_cursor(h, 117, 101, 1, 1, sample, CURSOR_PASS_ALL) ||
         sample[0] < 200 || sample[1] > 60 || sample[2] > 60) goto out;
-    if (!capture_scene_with_cursor(h, 101, out_h - 118, 1, 1, sample, CURSOR_PASS_NONE) ||
+    if (!capture_scene_with_cursor(h, 117, 101, 1, 1, sample, CURSOR_PASS_NONE) ||
         sample[0] > 80) goto out;
     rc = 1;
 out:

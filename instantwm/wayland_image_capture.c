@@ -128,27 +128,22 @@ static void session_stop(CaptureSession *s) {
     }
 }
 
-/* Output frames are raw mode pixels, while toplevel frames use logical
+/* Output frames are upright display pixels, while toplevel frames use logical
  * surface coordinates. Keep cursor buffers, hotspots and positions in the
  * coordinate space of their source. */
 static int cursor_snapshot(WmwlHost *h, int kind, uint8_t *out, size_t capacity,
                            int32_t *width, int32_t *height, int32_t *hot_x, int32_t *hot_y) {
     double scale = output_scale_of(h);
-    int transform = h->output_transform;
-    if (kind != CAP_SRC_OUTPUT || (scale == 1.0 && transform == 0))
+    if (kind != CAP_SRC_OUTPUT || scale == 1.0)
         return host_cursor_rgba(h, out, capacity, width, height, hot_x, hot_y);
     int32_t w, ht, hx, hy;
     if (!host_cursor_rgba(h, NULL, 0, &w, &ht, &hx, &hy) || w <= 0 || ht <= 0) return 0;
     double sw = ceil(w * scale), sh = ceil(ht * scale);
     if (sw > WM_MAX_OUTPUT_DIM || sh > WM_MAX_OUTPUT_DIM) return 0;
-    int swap = wmwl_transform_swaps(transform);
-    *width = (int32_t)(swap ? sh : sw);
-    *height = (int32_t)(swap ? sw : sh);
-    double x, y;
-    wmwl_transform_point(wmwl_transform_invert(transform), sw, sh,
-                         hx * scale, hy * scale, &x, &y);
-    if (hot_x) *hot_x = (int32_t)round(x);
-    if (hot_y) *hot_y = (int32_t)round(y);
+    *width = (int32_t)sw;
+    *height = (int32_t)sh;
+    if (hot_x) *hot_x = cursor_clamp_hotspot((int32_t)round(hx * scale), *width);
+    if (hot_y) *hot_y = cursor_clamp_hotspot((int32_t)round(hy * scale), *height);
     if (!out) return 1;
     if (capacity < (size_t)*width * (size_t)*height * 4) return 0;
     size_t bytes = (size_t)w * (size_t)ht * 4;
@@ -160,7 +155,7 @@ static int cursor_snapshot(WmwlHost *h, int kind, uint8_t *out, size_t capacity,
     }
     for (int row = 0; row < *height; ++row) {
         for (int col = 0; col < *width; ++col) {
-            wmwl_transform_point(transform, *width, *height, col + 0.5, row + 0.5, &x, &y);
+            double x = col + 0.5, y = row + 0.5;
             size_t source = (size_t)(y * ht / sh) * w + (size_t)(x * w / sw);
             memcpy(out + ((size_t)row * *width + col) * 4, pixels + source * 4, 4);
         }
@@ -180,8 +175,8 @@ static int session_target_size(CaptureSession *s, WmwlHost *h,
         return s->alive && *w > 0 && *ht > 0;
     }
     if (s->kind == CAP_SRC_OUTPUT) {
-        *w = h->width;
-        *ht = h->height;
+        *w = capture_width(h);
+        *ht = capture_height(h);
         return s->alive && h->output_enabled && *w > 0 && *ht > 0;
     }
     WmwlSurface *surf = surface_by_id(h, s->surface_id);
@@ -601,8 +596,8 @@ static int cursor_session_target_rect(CaptureCursorSession *cs, int32_t *rx, int
                                       int32_t *rw, int32_t *rh) {
     WmwlHost *h = cs->host;
     if (cs->kind == CAP_SRC_OUTPUT) {
-        if (!h->output_enabled || h->width <= 0 || h->height <= 0) return 0;
-        *rx = 0; *ry = 0; *rw = h->width; *rh = h->height;
+        if (!h->output_enabled || capture_width(h) <= 0 || capture_height(h) <= 0) return 0;
+        *rx = 0; *ry = 0; *rw = capture_width(h); *rh = capture_height(h);
         return 1;
     }
     WmwlSurface *s = surface_by_id(h, cs->surface_id);
@@ -631,7 +626,11 @@ static void cursor_session_sync(CaptureCursorSession *cs) {
         return;
     }
     double px = cs->host->pointer_x, py = cs->host->pointer_y;
-    if (cs->kind == CAP_SRC_OUTPUT) wmwl_output_logical_to_raw(cs->host, px, py, &px, &py);
+    if (cs->kind == CAP_SRC_OUTPUT) {
+        double scale = output_scale_of(cs->host);
+        px = (px - cs->host->output_x) * scale;
+        py = (py - cs->host->output_y) * scale;
+    }
     int32_t img_x = (int32_t)px - hx;
     int32_t img_y = (int32_t)py - hy;
     int inside = img_x < tx + tw && img_x + cw > tx
@@ -847,7 +846,7 @@ void image_capture_output_changed(WmwlHost *h) {
     CaptureSession *s;
     wl_list_for_each(s, &g_capture.sessions, link) {
         if (s->kind != CAP_SRC_OUTPUT || s->cursor_mode || s->resource == NULL || !s->alive) continue;
-        if (!s->constraints_sent || s->constraint_w != h->width || s->constraint_h != h->height)
+        if (!s->constraints_sent || s->constraint_w != capture_width(h) || s->constraint_h != capture_height(h))
             session_send_constraints(s);
     }
     image_capture_cursor_changed(h);

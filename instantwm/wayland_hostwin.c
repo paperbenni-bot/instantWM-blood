@@ -1184,6 +1184,7 @@ static void host_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial,
 }
 
 static void host_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis, wl_fixed_t value) {
+    (void)time;
     WmwlHost *h = data;
     host_axis_add(h, axis, value);
     /* Parent pointers older than v5 have no wl_pointer.frame event. */
@@ -1574,10 +1575,12 @@ static uint32_t wm_cursor_kind(uint32_t shape) {
 int32_t wmwl_set_cursor(uint64_t handle, uint32_t shape) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 0;
-    h->cursor_shape = shape;
-    h->cursor_kind = wm_cursor_kind(shape);
-    if (!h->nested) mark_dirty(h);
-    host_ensure_cursor(h);
+    /* CURSOR_LEFT_PTR releases the gesture or edge offer. Client surface
+     * and hide requests remain live throughout the override. */
+    h->wm_cursor_active = shape != 0;
+    h->cursor_shape = shape ? shape : h->app_cursor_shape;
+    h->cursor_kind = shape ? wm_cursor_kind(shape) : h->app_cursor_kind;
+    cursor_presentation_changed(h);
     return 1;
 }
 

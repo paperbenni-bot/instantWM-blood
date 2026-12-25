@@ -781,9 +781,11 @@ int32_t wmwl_test_client_cursor(uint64_t handle) {
         goto out;
     }
 
-    /* NULL surface hides the cursor completely (also over a WM shape). */
+    /* A hide request made during a move takes effect when the move ends. */
     wmwl_set_cursor(handle, 2u);
     ct_set_cursor(&c, NULL, c.enter_serial, 0, 0);
+    if (client_cursor_presentation(h) != 0 || h->cursor_shape != 2u) goto out;
+    wmwl_set_cursor(handle, 0u);
     if (client_cursor_presentation(h) != 2) {
         fprintf(stderr, "instantwm[cursor-test]: null cursor presentation=%d\n",
                 client_cursor_presentation(h));
@@ -801,11 +803,13 @@ int32_t wmwl_test_client_cursor(uint64_t handle) {
         goto out;
     }
 
-    /* WM/compositor shape remains stored while client cursor wins. */
+    /* Resizing masks a new surface request until release or cancellation. */
     wmwl_set_cursor(handle, 4u);
     if (h->cursor_shape != 4u) goto out;
     ct_set_cursor(&c, cs1, c.enter_serial, 1, 1);
-    if (h->cursor_shape != 4u || client_cursor_presentation(h) != 1) goto out;
+    if (h->cursor_shape != 4u || client_cursor_presentation(h) != 0) goto out;
+    wmwl_set_cursor(handle, 0u);
+    if (client_cursor_presentation(h) != 1) goto out;
     if (!ct_capture(h, px, 120, 120)) { rc = -1; goto out; }
     if (!ct_px_near(px, 120, 49, 49, 255, 0, 0, 10)) {
         fprintf(stderr, "instantwm[cursor-test]: WM shape overwrote client cursor\n");
@@ -920,7 +924,7 @@ int32_t wmwl_test_client_cursor(uint64_t handle) {
         fprintf(stderr, "instantwm[cursor-test]: destroy fallback state mismatch\n");
         goto out;
     }
-    if (h->cursor_shape != 4u) goto out;
+    if (h->cursor_shape != 0u) goto out;
     if (!host_cursor_rgba(h, NULL, 0, &qw, &qh, NULL, NULL) || qw <= 0 || qh <= 0) {
         fprintf(stderr, "instantwm[cursor-test]: shape cursor fallback missing\n");
         goto out;

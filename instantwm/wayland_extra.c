@@ -233,9 +233,9 @@ static void cursor_shape_device_set_shape(struct wl_client *client, struct wl_re
     WmwlHost *h = wl_resource_get_user_data(res);
     if (h == NULL) return;
     /* The shape tables are Blood's (cursor_shape_to_host/cursor_kind). */
-    h->cursor_shape = g_wmwl_cursor_shape != NULL ? g_wmwl_cursor_shape(shape) : 0u;
-    h->cursor_kind = g_wmwl_cursor_kind != NULL ? g_wmwl_cursor_kind(shape) : 0u;
-    host_ensure_cursor(h);
+    uint32_t fallback = g_wmwl_cursor_shape != NULL ? g_wmwl_cursor_shape(shape) : 0u;
+    uint32_t kind = g_wmwl_cursor_kind != NULL ? g_wmwl_cursor_kind(shape) : 0u;
+    cursor_apply_app_shape(h, fallback, kind);
 }
 
 static const struct wp_cursor_shape_device_v1_interface cursor_shape_device_impl = {

@@ -7,6 +7,7 @@
 
 #define _GNU_SOURCE
 #include "wayland_host.h"
+#include <math.h>
 /* Defined with the idle machinery below. */
 void idle_surface_gone(struct wl_resource *surface);
 
@@ -892,10 +893,10 @@ static void screencopy_start(struct wl_client *client, struct wl_resource *manag
     WmwlHost *host = &g_host;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
-    if (x > host->width) x = host->width;
-    if (y > host->height) y = host->height;
-    if (w <= 0 || x + w > host->width) w = host->width - x;
-    if (h <= 0 || y + h > host->height) h = host->height - y;
+    if (x > capture_width(host)) x = capture_width(host);
+    if (y > capture_height(host)) y = capture_height(host);
+    if (w <= 0 || w > capture_width(host) - x) w = capture_width(host) - x;
+    if (h <= 0 || h > capture_height(host) - y) h = capture_height(host) - y;
     if (w <= 0 || h <= 0) {
         wl_resource_post_error(manager, WL_DISPLAY_ERROR_INVALID_OBJECT, "empty capture region");
         return;
@@ -925,14 +926,23 @@ static void screencopy_start(struct wl_client *client, struct wl_resource *manag
 static void screencopy_capture_output(struct wl_client *client, struct wl_resource *res,
                                       uint32_t id, int32_t overlay_cursor, struct wl_resource *output) {
     (void)output;
-    screencopy_start(client, res, id, overlay_cursor, 0, 0, g_host.width, g_host.height);
+    screencopy_start(client, res, id, overlay_cursor, 0, 0, capture_width(&g_host), capture_height(&g_host));
 }
 
 static void screencopy_capture_output_region(struct wl_client *client, struct wl_resource *res,
                                              uint32_t id, int32_t overlay_cursor, struct wl_resource *output,
                                              int32_t x, int32_t y, int32_t w, int32_t h) {
     (void)output;
-    screencopy_start(client, res, id, overlay_cursor, x, y, w, h);
+    /* Region requests use output-local logical units. Round outward. */
+    double scale = output_scale_of(&g_host);
+    double left = fmax(0, floor(x * scale)), top = fmax(0, floor(y * scale));
+    double right = fmin(capture_width(&g_host), ceil(((double)x + w) * scale));
+    double bottom = fmin(capture_height(&g_host), ceil(((double)y + h) * scale));
+    if (right <= left || bottom <= top) {
+        wl_resource_post_error(res, WL_DISPLAY_ERROR_INVALID_OBJECT, "empty capture region");
+        return;
+    }
+    screencopy_start(client, res, id, overlay_cursor, left, top, right - left, bottom - top);
 }
 
 static void screencopy_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {

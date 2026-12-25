@@ -715,7 +715,7 @@ int32_t cursor_clamp_hotspot(int32_t hotspot, int32_t logical_extent) {
  * resources is focused on one of its surfaces); otherwise the compositor's
  * shape cursor is shown. */
 int client_cursor_presentation(WmwlHost *h) {
-    if (h == NULL || h->client_cursor_mode == 0 || h->client_cursor_client == NULL)
+    if (h == NULL || h->wm_cursor_active || h->client_cursor_mode == 0 || h->client_cursor_client == NULL)
         return 0;
     int focused = 0;
     WmwlPtr *p;
@@ -807,6 +807,20 @@ static void cursor_set_surface_listener(WmwlHost *h, WmwlSurface *s) {
 static void cursor_clear_surface(WmwlHost *h) {
     cursor_remove_listener(h);
     h->client_cursor_surface = NULL;
+}
+
+/* Retain the latest shape request even while a WM gesture owns presentation. */
+void cursor_apply_app_shape(WmwlHost *h, uint32_t shape, uint32_t kind) {
+    cursor_clear_surface(h);
+    h->client_cursor_mode = 0;
+    h->client_cursor_client = NULL;
+    h->app_cursor_shape = shape;
+    h->app_cursor_kind = kind;
+    if (!h->wm_cursor_active) {
+        h->cursor_shape = shape;
+        h->cursor_kind = kind;
+        cursor_presentation_changed(h);
+    }
 }
 
 static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res,

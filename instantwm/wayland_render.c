@@ -1565,25 +1565,21 @@ int capture_surface_rgba(WmwlHost *h, WmwlSurface *s, int32_t w, int32_t ht, uin
     return 1;
 }
 
-/* Composite the scene into an offscreen RGBA framebuffer and copy it to `out`
- * (top-down rows, 4 bytes per pixel, h->width * h->height pixels). Works in
- * headless mode through gl_init_headless; returns 0 when GL is unavailable or
- * the buffer is too small. */
 /* Render the scene into an offscreen RGBA framebuffer and copy the region
  * (x, y, w, ht), top-down, into `out`. Works nested (EGL surface current) and
- * headless (surfaceless EGL context created on demand). */
-int capture_scene_rgba(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out) {
-    return capture_scene_with_cursor(h, x, y, w, ht, out, CURSOR_PASS_CLIENT);
-}
-
-int capture_scene_with_cursor(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht,
-                              uint8_t *out, CursorPass cursors) {
+ * headless (surfaceless EGL context created on demand). `upright` renders the
+ * visible desktop axes at full pixel density without the output transform;
+ * otherwise the raw scanout (including its transform) is inspected. */
+static int capture_frame(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht,
+                         uint8_t *out, CursorPass cursors, int upright) {
     if (h == NULL || out == NULL) return 0;
-    if (h->width <= 0 || h->height <= 0) return 0;
+    int width = upright ? capture_width(h) : h->width;
+    int height = upright ? capture_height(h) : h->height;
+    if (width <= 0 || height <= 0) return 0;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
-    if (w <= 0 || x + w > h->width) w = h->width - x;
-    if (ht <= 0 || y + ht > h->height) ht = h->height - y;
+    if (w <= 0 || w > width - x) w = width - x;
+    if (ht <= 0 || ht > height - y) ht = height - y;
     if (w <= 0 || ht <= 0) return 0;
     if (!h->gl_ready && !gl_init_headless(h)) return 0;
 
@@ -1592,7 +1588,7 @@ int capture_scene_with_cursor(WmwlHost *h, int32_t x, int32_t y, int32_t w, int3
     glBindTexture(GL_TEXTURE_2D, tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, h->width, h->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
@@ -1603,9 +1599,11 @@ int capture_scene_with_cursor(WmwlHost *h, int32_t x, int32_t y, int32_t w, int3
         return 0;
     }
 
-    render_scene(h, cursors);
+    render_output_scene(h, width, height, h->output_x, h->output_y,
+                        upright ? WL_OUTPUT_TRANSFORM_NORMAL : h->output_transform,
+                        output_scale_of(h), g_output_mirror, cursors);
 
-    size_t full = (size_t)h->width * 4u * (size_t)h->height;
+    size_t full = (size_t)width * 4u * (size_t)height;
     uint8_t *tmp = malloc(full);
     if (tmp == NULL) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1613,12 +1611,12 @@ int capture_scene_with_cursor(WmwlHost *h, int32_t x, int32_t y, int32_t w, int3
         glDeleteTextures(1, &tex);
         return 0;
     }
-    glReadPixels(0, 0, h->width, h->height, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
     /* GL rows are bottom-up; hand the caller a top-down image. */
     for (int32_t row = 0; row < ht; row++) {
-        int32_t src = h->height - 1 - (y + row);
+        int32_t src = height - 1 - (y + row);
         memcpy(out + (size_t)row * (size_t)w * 4u,
-               tmp + (size_t)src * (size_t)h->width * 4u + (size_t)x * 4u,
+               tmp + (size_t)src * (size_t)width * 4u + (size_t)x * 4u,
                (size_t)w * 4u);
     }
     free(tmp);
@@ -1626,6 +1624,16 @@ int capture_scene_with_cursor(WmwlHost *h, int32_t x, int32_t y, int32_t w, int3
     glDeleteFramebuffers(1, &fbo);
     glDeleteTextures(1, &tex);
     return 1;
+}
+
+/* Renderer probes inspect the actual scanout, including its transform. */
+int capture_scene_rgba(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out) {
+    return capture_frame(h, x, y, w, ht, out, CURSOR_PASS_CLIENT, 0);
+}
+
+int capture_scene_with_cursor(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t ht,
+                              uint8_t *out, CursorPass cursors) {
+    return capture_frame(h, x, y, w, ht, out, cursors, 1);
 }
 
 /* Write a top-down RGBA image into a client dmabuf wl_buffer. The buffer's
