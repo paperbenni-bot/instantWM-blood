@@ -779,6 +779,7 @@ static void xwl_handle_client_message(WmwlHost *h, xcb_client_message_event_t *e
     WmwlEvent ev = event_new(WM_EVENT_CLIENT_MESSAGE, w->id);
     if (e->type == x->atoms[XWL_A_WM_CHANGE_STATE]) {
         if (e->data.data32[0] == XWL_WM_STATE_ICONIC) {
+            ev.kind = WM_EVENT_CONFIGURE_REQUEST;
             ev.mode = WM_CONFIGURE_MINIMIZE;
             ev.data[0] = 1;
             push_event(h, ev);

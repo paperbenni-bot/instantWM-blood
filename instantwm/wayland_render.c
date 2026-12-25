@@ -494,16 +494,8 @@ typedef struct RenderProjection {
 
 static RenderProjection g_proj;
 
-/* Nested renderer mirror projection for the single nested head (Rust
- * MirrorProjection::fit): source content logical rect (0,0,content_w,
- * content_h) fitted into this head's transformed mode area with contain
- * (letterbox) or cover (crop). Set via wmwl_set_output_mirror; multi-head
- * host realization / DRM hardware mirrors remain TODO(hw). */
-static struct {
-    int enabled;
-    int32_t content_w, content_h;
-    int32_t fit; /* 0 contain, 1 cover */
-} g_output_mirror;
+/* Nested has one head. DRM stores this state per scanout. */
+static WmwlMirror g_output_mirror;
 
 void wmwl_output_mirror_reset(void) {
     memset(&g_output_mirror, 0, sizeof g_output_mirror);
@@ -530,31 +522,30 @@ int32_t wmwl_set_output_mirror(uint64_t handle, int32_t enabled,
 
 static void projection_clear(void) { memset(&g_proj, 0, sizeof g_proj); }
 
-static void projection_set_output(WmwlHost *h) {
+static void projection_set_output(int width, int height, int x, int y, int transform, double scale, WmwlMirror mirror) {
     projection_clear();
     g_proj.active = 1;
-    g_proj.mode_w = h->width > 0 ? h->width : 1;
-    g_proj.mode_h = h->height > 0 ? h->height : 1;
-    g_proj.origin_x = h->output_x;
-    g_proj.origin_y = h->output_y;
-    g_proj.transform = h->output_transform >= 0 && h->output_transform <= 7
-        ? h->output_transform : 0;
-    g_proj.scale = output_scale_of(h);
+    g_proj.mode_w = width;
+    g_proj.mode_h = height;
+    g_proj.origin_x = x;
+    g_proj.origin_y = y;
+    g_proj.transform = transform >= 0 && transform <= 7 ? transform : 0;
+    g_proj.scale = scale;
     g_proj.base_clip = 1;
     g_proj.base_clip_x = 0;
     g_proj.base_clip_y = 0;
     g_proj.base_clip_w = g_proj.mode_w;
     g_proj.base_clip_h = g_proj.mode_h;
-    if (g_output_mirror.enabled) {
+    if (mirror.enabled) {
         /* Target is the mirror head's transformed physical mode area; the
          * output transform is applied to the fitted content afterwards. */
         int swaps = wmwl_transform_swaps(g_proj.transform);
         double tw = (double)(swaps ? g_proj.mode_h : g_proj.mode_w);
         double th = (double)(swaps ? g_proj.mode_w : g_proj.mode_h);
-        double cw = (double)g_output_mirror.content_w;
-        double ch = (double)g_output_mirror.content_h;
+        double cw = (double)mirror.content_w;
+        double ch = (double)mirror.content_h;
         double rw = tw / cw, rh = th / ch;
-        double fit_scale = g_output_mirror.fit == 1
+        double fit_scale = mirror.fit == 1
             ? (rw > rh ? rw : rh) : (rw < rh ? rw : rh);
         int32_t scaled_w = (int32_t)round(cw * fit_scale);
         int32_t scaled_h = (int32_t)round(ch * fit_scale);
@@ -562,8 +553,8 @@ static void projection_set_output(WmwlHost *h) {
         g_proj.mirror_scale = fit_scale;
         g_proj.mirror_off_x = (double)(((int32_t)tw - scaled_w) / 2);
         g_proj.mirror_off_y = (double)(((int32_t)th - scaled_h) / 2);
-        g_proj.mirror_src_x = 0.0;
-        g_proj.mirror_src_y = 0.0;
+        g_proj.mirror_src_x = x;
+        g_proj.mirror_src_y = y;
         g_proj.mirror_src_w = cw;
         g_proj.mirror_src_h = ch;
     }
@@ -1203,7 +1194,7 @@ static void draw_client_cursor(WmwlHost *h) {
     cursor_surface_logical_size(s, b, &w, &ht);
     int32_t hx = cursor_clamp_hotspot(h->client_cursor_hot_x, w);
     int32_t hy = cursor_clamp_hotspot(h->client_cursor_hot_y, ht);
-    double scale = output_scale_of(h);
+    double scale = g_proj.active ? g_proj.scale : output_scale_of(h);
     double px = round((h->pointer_x - (double)hx) * scale) / scale;
     double py = round((h->pointer_y - (double)hy) * scale) / scale;
     surface_sync_origins(h);
@@ -1349,13 +1340,21 @@ static void projection_set_mirror_clip(void) {
     g_proj.base_clip_h = y1 - y0;
 }
 
-static void render_scene(WmwlHost *h) {
+/* Both GBM scanout and nested presentation must obey the same lock,
+ * power, gamma, stacking and cursor policy. Keep global seat geometry intact. */
+void render_output_scene(WmwlHost *h, int width, int height, int x, int y,
+                         int transform, double scale, WmwlMirror mirror) {
     cursor_surface_sync(h, 0);
     projection_clear();
-    if (h->width > 0 && h->height > 0) projection_set_output(h);
+    if (width > 0 && height > 0) projection_set_output(width, height, x, y, transform, scale, mirror);
     projection_set_mirror_clip();
     render_scene_run(h);
     projection_clear();
+}
+
+static void render_scene(WmwlHost *h) {
+    render_output_scene(h, h->width, h->height, h->output_x, h->output_y,
+                        h->output_transform, output_scale_of(h), g_output_mirror);
 }
 
 static void host_frame_done(void *data, struct wl_callback *cb, uint32_t time) {

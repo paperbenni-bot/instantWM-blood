@@ -747,7 +747,7 @@ void wmwl_close(uint64_t handle);
  * compositor, not in the parent session: while the host is open,
  * WAYLAND_DISPLAY points at our socket and DISPLAY is cleared (there is no
  * XWayland yet). wmwl_close restores both, which also keeps the test process
- * usable for later X11/nested tests. Only wmwl_open (a real nested session)
+ * usable for later X11/nested tests. Only a real nested or DRM session
  * does this; headless test instances leave the environment alone.
  */
 static char *saved_wl_display;
@@ -756,7 +756,7 @@ static char *saved_display;
 static int saved_display_set;
 static int child_env_active;
 
-static void child_env_apply(WmwlHost *h) {
+void child_env_apply(WmwlHost *h) {
     if (h->socket[0] == 0 || child_env_active) return;
     const char *wl = getenv("WAYLAND_DISPLAY");
     const char *xd = getenv("DISPLAY");

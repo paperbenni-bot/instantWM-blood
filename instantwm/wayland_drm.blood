@@ -635,6 +635,7 @@ pub fn drm_crtc_bit(n: u32) -> u32 {
 pub const DRM_SESSION_EVENT_NONE: u32 = 0u32
 pub const DRM_SESSION_EVENT_PAUSE: u32 = 1u32
 pub const DRM_SESSION_EVENT_RESUME: u32 = 2u32
+pub const DRM_SESSION_EVENT_HOTPLUG: u32 = 3u32
 
 /// What the backend should do after a session event.
 @derive(std.Eq, std.Show, std.Copy)
@@ -707,6 +708,10 @@ pub fn DrmSessionState.has_renderable(s: DrmSessionState) -> bool {
 
 /// Feed one session event (from the host's VT notifier).
 pub fn DrmSessionState.step(mut s: DrmSessionState, kind: u32) -> DrmSessionActions {
+    if kind == DRM_SESSION_EVENT_HOTPLUG {
+        s.needs_reprobe = true
+        return DrmSessionActions { render: s.active, reprobe: s.active }
+    }
     if kind == DRM_SESSION_EVENT_PAUSE { return DrmSessionState.pause(mut s) }
     if kind == DRM_SESSION_EVENT_RESUME { return DrmSessionState.resume(mut s) }
     DrmSessionActions { render: false, reprobe: false }
@@ -928,7 +933,7 @@ pub struct WmDrmOutput {
     pub enabled: u32,
     pub internal: u32,
     pub mode_count: u32,
-    pub pad: u32,
+    pub mirrored: u32,
     /// Current output presentation transform/scale as reported by the host
     /// (wl_output_transform 0..7, scale x1000). Filled by wmwl_drm_outputs
     /// and consumed by drm_monitor_plan / touch mapping tests.
@@ -940,7 +945,7 @@ pub fn WmDrmOutput.zero() -> WmDrmOutput {
     WmDrmOutput {
         name: [0u8; 32], connector: 0u32, crtc: 0u32, x: 0i32, y: 0i32,
         width: 0i32, height: 0i32, refresh_mhz: 0u32, enabled: 0u32,
-        internal: 0u32, mode_count: 0u32, pad: 0u32,
+        internal: 0u32, mode_count: 0u32, mirrored: 0u32,
         transform: 0u32, scale_milli: 0u32,
     }
 }
@@ -1628,48 +1633,59 @@ pub fn drm_backend_outputs(handle: u64) -> Vec<BackendOutput> needs { WlHost } {
     outs
 }
 
-/// Output list to monitor outputs: names from the wire field, rectangles from
-/// the automatic layout compaction (gap-free, left to right at y=0).
+/// Live connectors already have positions. Older records with no scale
+/// metadata use the host's default horizontal packing.
 pub fn drm_outputs_to_backend(raw: [WmDrmOutput], count: u64) -> Vec<BackendOutput> {
-    let n = if count > 16u64 { 16u64 } else { count }
-    let placements: Vec<DrmPlacement> = []
-    let i: u64 = 0
-    while i < n {
-        let o = raw[i]
-        if o.enabled != 0u32 && o.width > 0i32 && o.height > 0i32 {
-            placements.push(DrmPlacement {
-                name: cstr_at(o.name),
-                rect: Rect { x: 0i32, y: 0i32, w: o.width, h: o.height },
-                automatic: true,
-            })
-        }
-        i += 1
-    }
-    let placed = drm_compact_layout(placements)
     let out: Vec<BackendOutput> = []
-    for p in placed.view_of() {
-        let bo = BackendOutput.new(p.name.clone(), p.rect)
-        // Carry the connector's refresh for monitor policy/status.
-        let i: u64 = 0
-        while i < n {
-            if cstr_at(raw[i].name) == p.name {
-                bo.refresh_milli = raw[i].refresh_mhz
-                bo.transform = wl_transform_name(raw[i].transform.to_i32())
-                bo.scale = if raw[i].scale_milli > 0u32 {
-                    raw[i].scale_milli.to_f64() / 1000.0
-                } else { 1.0 }
-                break
-            }
-            i += 1
-        }
-        out.push(bo)
+    let i: u64 = 0
+    let next_x = 0i32
+    while i < count && i < raw.len() {
+        let o = raw[i]
+        i += 1
+        if o.enabled == 0u32 || o.mirrored != 0u32 || o.width <= 0i32 || o.height <= 0i32 { continue }
+        let transform = wl_transform_name(o.transform.to_i32())
+        let scale = if o.scale_milli > 0u32 { o.scale_milli.to_f64() / 1000.0 } else { 1.0 }
+        let size = output_logical_size(o.width, o.height, transform.clone(), scale)
+        let x = if o.scale_milli == 0u32 && o.x == 0i32 && o.y == 0i32 { next_x } else { o.x }
+        let output = BackendOutput.new(cstr_at(o.name), Rect { x, y: o.y, w: size.w, h: size.h })
+        output.refresh_milli = o.refresh_mhz
+        output.transform = transform
+        output.scale = scale
+        next_x = x + size.w
+        out.push(output)
     }
     out
 }
 
-/// Plan DRM output enable/positions from the host's raw output records.
-/// Modes are limited to the current mode until a per-output DRM mode-setting
-/// host path exists (TODO(hw) in WaylandDrmBackend.apply_monitor_config).
+/// Match an explicit mode request against the connector's advertised timings.
+/// An unsupported request leaves the current scanout in place.
+pub fn drm_requested_mode(modes: [WmDrmModeInfo], count: u32, current: Size,
+                      patch: MonitorCfgPatch) -> Option<u32> {
+    if patch.resolution.is_none() && patch.refresh_rate.is_none() { return .None }
+    let size = patch.resolution ?? current
+    let candidates: Vec<(u32, u32, u32)> = []
+    let i: u64 = 0
+    while i < count.to_u64() && i < modes.len() {
+        let mode = modes[i]
+        candidates.push((mode.width, mode.height, mode.refresh_mhz))
+        i += 1
+    }
+    match match_output_mode(candidates, size, patch.refresh_rate) {
+        .Some(selected) => {
+            let j: u64 = 0
+            while j < i {
+                let mode = modes[j]
+                if mode.width == selected.0 && mode.height == selected.1
+                    && mode.refresh_mhz == selected.2 { return .Some(mode.index) }
+                j += 1
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+/// Resolve logical positions from the actual connector modes after modesetting.
 pub fn drm_monitor_plan(
     raw: [WmDrmOutput], count: u64, patches: Map<str, MonitorCfgPatch>,
     closed: bool, saved: Vec<str>,
@@ -1682,9 +1698,10 @@ pub fn drm_monitor_plan(
         let o = raw[i]
         if o.width > 0i32 && o.height > 0i32 {
             let name = cstr_at(o.name)
+            let current = output_transformed_size(o.width, o.height, wl_transform_name(o.transform.to_i32()))
             let bo = BackendOutput.new(
                 name.clone(),
-                Rect { x: o.x, y: o.y, w: o.width, h: o.height },
+                Rect { x: o.x, y: o.y, w: current.w, h: current.h },
             )
             bo.refresh_milli = o.refresh_mhz
             bo.transform = wl_transform_name(o.transform.to_i32())
@@ -1697,7 +1714,7 @@ pub fn drm_monitor_plan(
         }
         i += 1u64
     }
-    plan_outputs_with_lid(outs, patches, modes, closed, saved)
+    plan_outputs_with_lid_in_space(outs, patches, modes, closed, saved, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1877,6 +1894,7 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
     }
 
     fn apply_input_config(patches: Map<str, InputCfgPatch>) {
+        let _ = wayland_apply_input_config(handle, patches.clone())
         drm_apply_input_config(handle, patches)
     }
 
@@ -1890,11 +1908,7 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
 
     fn outputs() -> Vec<BackendOutput> { drm_backend_outputs(handle) }
 
-    /// Apply the `[monitors]` policy to the DRM host where the existing host
-    /// surface allows it: enable/disable per output (including lid policy
-    /// suppression via LidPolicyState) and relayout/repaint. Mode timing,
-    /// position, transform, scale and per-output CRTC modesetting need a new
-    /// DRM host entry point and stay TODO(hw).
+    /// Select advertised modes first, then lay out the realized heads.
     fn apply_monitor_config(patches: Map<str, MonitorCfgPatch>) -> Vec<BackendOutput> {
         let raw: [WmDrmOutput; 16] = [WmDrmOutput.zero(); 16]
         let total = WlHost.drm_outputs(handle, mut raw)
@@ -1935,8 +1949,8 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
             }
             k += 1u64
         }
-        let assignments = drm_monitor_plan(raw, n, patches, closed, saved)
-        for a in assignments.view_of() {
+        let initial = drm_monitor_plan(raw, n, patches, closed, saved)
+        for a in initial.view_of() {
             let j: u64 = 0
             while j < n {
                 if cstr_at(raw[j].name) == a.name {
@@ -1946,17 +1960,51 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
                             handle, j.to_u32(), if a.enabled { 1i32 } else { 0i32 },
                         )
                     }
+                    if a.enabled {
+                        match effective_monitor_patch(patches, a.name) {
+                            .Some(patch) => {
+                                let modes = [WmDrmModeInfo.zero(); 32]
+                                let count = WlHost.drm_modes(handle, j.to_u32(), mut modes)
+                                let current_size = Size { w: raw[j].width, h: raw[j].height }
+                                match drm_requested_mode(modes, count, current_size, patch) {
+                                    .Some(mode) => { let _ = WlHost.drm_set_mode(handle, j.to_u32(), mode) }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
                     break
                 }
                 j += 1u64
             }
-            // TODO(hw): apply resolution/refresh mode-setting, position,
-            // transform and scale through DRM atomic CRTC commits. The
-            // current host only exposes whole-output enable/disable and
-            // automatic relayout; Blood still plans them for when that path
-            // exists.
         }
-        let out_touch_calls = drm_plan_touch_output_calls(assignments.clone())
+        let _ = WlHost.drm_outputs(handle, mut raw)
+        let assignments = drm_monitor_plan(raw, n, patches, closed, saved)
+        // Enabling a connector resets the host's automatic placement. Apply
+        // explicit positions only after every enable/disable has completed.
+        let index: u64 = 0
+        while index < assignments.len() {
+            let assignment = assignments[index].clone()
+            let transform = wl_transform_from_name(assignment.transform)
+            let mirrored = assignment.mirror_of.is_some()
+            let cover = match effective_monitor_patch(patches, assignment.name) {
+                .Some(patch) => patch.mirror_fit == Option<str>.Some("cover"),
+                .None => false,
+            }
+            let _ = WlHost.drm_set_projection(handle, index.to_u32(),
+                assignment.rect.x, assignment.rect.y, transform,
+                drm_touch_scale_milli(assignment.scale),
+                if mirrored { assignment.rect.w } else { 0i32 },
+                if mirrored { assignment.rect.h } else { 0i32 },
+                if cover { 1i32 } else { 0i32 })
+            // The input snapshot carries transformed physical dimensions.
+            let physical = output_transformed_size(raw[index].width, raw[index].height, assignment.transform)
+            assignments[index].rect.w = physical.w
+            assignments[index].rect.h = physical.h
+            index += 1
+        }
+        let out_touch_calls = drm_plan_touch_output_calls(assignments)
         for call in out_touch_calls.view_of() {
             let _ = WlHost.drm_input_config(
                 handle, call.index, call.arg0, call.arg1, call.arg2, call.arg3,

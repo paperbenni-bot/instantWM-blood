@@ -26,9 +26,8 @@
  * (libinput dispatch, lid switch, device configuration) and runtime/drm.rs
  * (session/VT handling).
  *
- * TODO(hw): this machine has no GPU, DRM node, seat or input device, so every
- * path below is compiled and linked but cannot be exercised here. Verified on
- * hardware: nothing yet. Known simplifications, all deliberate:
+ * TODO(hw): validate physical scanout and libinput delivery on a dedicated seat.
+ * Known simplifications:
  * - one GPU: the card node is used for KMS, GBM and EGL (no split render GPU,
  *   unlike init/drm.rs which opens a separate render node);
  * - a reprobe (hotplug/resume) tears the outputs down and rebuilds them
@@ -39,9 +38,7 @@
  *   map_to_output selector / LIBINPUT_OUTPUT_NAME / automatic output transform
  *   rules (matching Rust input/drm.rs + input/touch.rs) into host touch
  *   delivery; hardware event extraction itself stays TODO(hw), pointer
- *   absolute devices keep mapping across the whole layout; pointer
- *   axis/gesture events are dropped (the BackendEvent vocabulary has no axis
- *   event), and tablet tools are treated as absolute pointers;
+ *   absolute devices keep mapping across the whole layout;
  * - the primary-plane scanout optimization is not implemented: every frame is
  *   composited by GL into the primary plane. Plane rotation/zpos/IN_FORMATS
  *   are discovered but only recorded (see drm_pick_primary_plane).
@@ -53,6 +50,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <poll.h>
 
 #include <linux/input.h>
 
@@ -68,13 +66,14 @@
 #define WMDRM_MAX_MODES 32
 #define WMDRM_MAX_DEVICES 16
 #define WMDRM_MAX_TABLET_TOOLS 16
-#define WMDRM_MAX_FBS 8
+#define WMDRM_MAX_FBS (WMDRM_MAX_OUTPUTS * 4 + 1)
 #define WMDRM_MAX_LIDS 8
 #define WMDRM_SESSION_QUEUE 16
 
 /* Session event kinds (match DRM_SESSION_EVENT_* in wayland_drm.blood). */
 #define WMDRM_SESSION_EVENT_PAUSE 1u
 #define WMDRM_SESSION_EVENT_RESUME 2u
+#define WMDRM_SESSION_EVENT_HOTPLUG 3u
 
 /* Input capability bits (match DRM_DEV_CAP_* in wayland_drm.blood). */
 #define WMDRM_CAP_KEYBOARD 1u
@@ -99,7 +98,7 @@ typedef struct WmDrmOutput {
     uint32_t enabled;
     uint32_t internal;
     uint32_t mode_count;
-    uint32_t pad;
+    uint32_t mirrored;
     /* Current presentation transform/scale reported to Blood (wl_output
      * transform 0..7, scale x1000). Appended to the private wire struct;
      * wayland_drm.blood keeps the matching layout. */
@@ -163,6 +162,8 @@ typedef struct WmDrmConn {
     uint32_t crtc_prop;
     uint32_t possible_crtcs;
     int internal;
+    int non_desktop;
+    uint32_t lessee;
     int crtc_index;          /* index into WmDrm.crtcs, -1 unassigned */
     int mode_index;
     int mode_count;
@@ -171,6 +172,7 @@ typedef struct WmDrmConn {
 } WmDrmConn;
 
 typedef struct WmDrmFb {
+    struct gbm_surface *owner;
     struct gbm_bo *bo;
     uint32_t fb;
 } WmDrmFb;
@@ -185,6 +187,7 @@ typedef struct WmDrmOut {
     int32_t x, y;
     int32_t transform;       /* wl_output_transform 0..7 */
     int32_t scale_milli;     /* presentation scale x1000 (default 1000) */
+    WmwlMirror mirror;
     struct gbm_surface *gbm;
     EGLSurface egl;
     struct gbm_bo *front;     /* currently scanned out */
@@ -249,6 +252,8 @@ typedef struct WmDrm {
     int seat_fd;
     struct wl_event_source *seat_source;
     struct udev *udev;
+    struct udev_monitor *monitor;
+    struct wl_event_source *monitor_source;
     int drm_fd;
     char drm_path[PATH_MAX];
     struct gbm_device *gbm;
@@ -353,12 +358,10 @@ static void drm_install_default_hooks(void) {
 }
 
 static WmDrm *drm_of(uint64_t handle) {
-    if (g_test_drm_active && handle == (uint64_t)(uintptr_t)&g_test_drm) {
-        return &g_test_drm;
-    }
-    if (!g_drm.open) return NULL;
-    if (handle != (uint64_t)(uintptr_t)&g_drm) return NULL;
-    return &g_drm;
+    /* The DRM and Wayland services share one session handle. */
+    if (handle != host_handle()) return NULL;
+    if (g_test_drm_active) return &g_test_drm;
+    return g_drm.open ? &g_drm : NULL;
 }
 
 static void drm_mark_all(WmDrm *d) {
@@ -375,6 +378,34 @@ static void drm_push_session_event(WmDrm *d, uint32_t kind) {
     d->session_tail = next;
 }
 
+/* Coalesce connector changes from the selected card. The Blood session
+ * state machine defers reprobes while another VT owns the seat. */
+static int drm_hotplug_dispatch(int fd, uint32_t mask, void *data) {
+    (void)fd;
+    WmDrm *d = data;
+    if (!(mask & WL_EVENT_READABLE)) return 0;
+    int changed = 0;
+    struct udev_device *device;
+    while ((device = udev_monitor_receive_device(d->monitor)) != NULL) {
+        const char *node = udev_device_get_devnode(device);
+        const char *hotplug = udev_device_get_property_value(device, "HOTPLUG");
+        if (node && strcmp(node, d->drm_path) == 0 && hotplug && strcmp(hotplug, "1") == 0)
+            changed = 1;
+        udev_device_unref(device);
+    }
+    if (changed) drm_push_session_event(d, WMDRM_SESSION_EVENT_HOTPLUG);
+    return 0;
+}
+
+static void drm_watch_connectors(WmDrm *d) {
+    d->monitor = udev_monitor_new_from_netlink(d->udev, "udev");
+    if (!d->monitor) return;
+    if (udev_monitor_filter_add_match_subsystem_devtype(d->monitor, "drm", NULL) < 0 ||
+        udev_monitor_enable_receiving(d->monitor) < 0) return;
+    d->monitor_source = wl_event_loop_add_fd(g_host.loop, udev_monitor_get_fd(d->monitor),
+                                             WL_EVENT_READABLE, drm_hotplug_dispatch, d);
+}
+
 /* --- libseat session callbacks (VT switching) ---------------------------- */
 
 static void drm_restore_outputs(WmDrm *d);
@@ -387,13 +418,16 @@ static void drm_seat_enable(struct libseat *seat, void *data) {
     /* Master was re-acquired: re-commit every output that has a buffer, then
      * repaint. The Blood session state machine marks the repaint. */
     drm_restore_outputs(d);
+    drm_lease_refresh();
     drm_push_session_event(d, WMDRM_SESSION_EVENT_RESUME);
 }
 
 static void drm_seat_disable(struct libseat *seat, void *data) {
     (void)seat;
     WmDrm *d = data;
+    drm_lease_finish_all();
     d->session_active = 0;
+    drm_lease_refresh();
     if (d->li != NULL) libinput_suspend(d->li);
     /* The kernel drops pending page flips with DRM master. Retire them here:
      * no flip event will ever arrive for them (TODO(hw): verify on hardware). */
@@ -825,7 +859,7 @@ static int drm_touch_collect_geoms(const WmDrm *d, WmDrmTouchGeom *out, int max)
     int n = 0;
     for (int i = 0; i < d->out_count && n < max; i++) {
         const WmDrmOut *o = &d->outs[i];
-        if (!o->enabled) continue;
+        if (!o->enabled || o->mirror.enabled) continue;
         const char *name = "";
         if (o->conn_index >= 0 && o->conn_index < d->conn_count) {
             name = d->conns[o->conn_index].name;
@@ -1334,6 +1368,9 @@ static int drm_discover(WmDrm *d) {
         WmDrmConn *c = &d->conns[d->conn_count];
         memset(c, 0, sizeof *c);
         c->id = conn->connector_id;
+        uint64_t non_desktop = 0;
+        drm_prop_id(d->drm_fd, c->id, DRM_MODE_OBJECT_CONNECTOR, "non-desktop", &non_desktop);
+        c->non_desktop = non_desktop != 0;
         c->internal = (int)drm_connector_internal_check(1, conn->connector_type);
         c->mode_count = conn->count_modes > WMDRM_MAX_MODES ? WMDRM_MAX_MODES : conn->count_modes;
         for (int m = 0; m < c->mode_count; m++) c->modes[m] = conn->modes[m];
@@ -1356,6 +1393,14 @@ static int drm_discover(WmDrm *d) {
         drmModeFreeConnector(conn);
     }
 
+    /* Keep desktop heads first when fewer controllers than connectors exist. */
+    for (int i = 1; i < d->conn_count; i++) {
+        for (int j = i; j > 0 && !d->conns[j].non_desktop && d->conns[j-1].non_desktop; --j) {
+            WmDrmConn swap = d->conns[j-1];
+            d->conns[j-1] = d->conns[j];
+            d->conns[j] = swap;
+        }
+    }
     drm_discover_planes(d);
     drm_match_crtcs(d);
     drmModeFreeResources(res);
@@ -1414,8 +1459,25 @@ static void drm_relayout(WmDrm *d) {
     g_host.height = d->height;
 }
 
-static void drm_teardown_outputs(WmDrm *d) {
+static void drm_release_scanout(WmDrm *d, WmDrmOut *o) {
     WmwlHost *h = &g_host;
+    for (int i = 0; i < d->fb_count;) {
+        if (d->fbs[i].owner != o->gbm) { i++; continue; }
+        drmModeRmFB(d->drm_fd, d->fbs[i].fb);
+        d->fbs[i] = d->fbs[--d->fb_count];
+    }
+    if (o->pending != NULL) { gbm_surface_release_buffer(o->gbm, o->pending); o->pending = NULL; }
+    if (o->front != NULL) { gbm_surface_release_buffer(o->gbm, o->front); o->front = NULL; }
+    if (o->egl != EGL_NO_SURFACE) {
+        if (h->egl_surface == o->egl) h->egl_surface = EGL_NO_SURFACE;
+        eglDestroySurface(d->egl_display, o->egl);
+        o->egl = EGL_NO_SURFACE;
+    }
+    if (o->gbm != NULL) { gbm_surface_destroy(o->gbm); o->gbm = NULL; }
+    if (o->mode_blob != 0) { drmModeDestroyPropertyBlob(d->drm_fd, o->mode_blob); o->mode_blob = 0; }
+}
+
+static void drm_teardown_outputs(WmDrm *d) {
     if (d->egl_display != EGL_NO_DISPLAY) {
         eglMakeCurrent(d->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     }
@@ -1426,15 +1488,7 @@ static void drm_teardown_outputs(WmDrm *d) {
         if (o->crtc_index >= 0 && d->session_active) {
             drmModeSetCrtc(d->drm_fd, d->crtcs[o->crtc_index].id, 0, 0, 0, NULL, 0, NULL);
         }
-        if (o->pending != NULL) { gbm_surface_release_buffer(o->gbm, o->pending); o->pending = NULL; }
-        if (o->front != NULL) { gbm_surface_release_buffer(o->gbm, o->front); o->front = NULL; }
-        if (o->egl != EGL_NO_SURFACE) {
-            if (h->egl_surface == o->egl) h->egl_surface = EGL_NO_SURFACE;
-            eglDestroySurface(d->egl_display, o->egl);
-            o->egl = EGL_NO_SURFACE;
-        }
-        if (o->gbm != NULL) { gbm_surface_destroy(o->gbm); o->gbm = NULL; }
-        if (o->mode_blob != 0) { drmModeDestroyPropertyBlob(d->drm_fd, o->mode_blob); o->mode_blob = 0; }
+        drm_release_scanout(d, o);
         o->flip_pending = 0;
         o->enabled = 0;
         o->dirty = 0;
@@ -1447,10 +1501,25 @@ static void drm_teardown_outputs(WmDrm *d) {
     d->fb_count = 0;
 }
 
+static int drm_allocate_scanout(WmDrm *d, WmDrmOut *o, drmModeModeInfo *mode) {
+    o->width = mode->hdisplay;
+    o->height = mode->vdisplay;
+    o->gbm = gbm_surface_create(d->gbm, o->width, o->height, GBM_FORMAT_XRGB8888,
+                                GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+    if (!o->gbm) return 0;
+    o->egl = eglCreateWindowSurface(d->egl_display, d->egl_config, (EGLNativeWindowType)o->gbm, NULL);
+    if (o->egl == EGL_NO_SURFACE ||
+        drmModeCreatePropertyBlob(d->drm_fd, mode, sizeof *mode, &o->mode_blob) != 0) {
+        drm_release_scanout(d, o);
+        return 0;
+    }
+    return 1;
+}
+
 static int drm_setup_outputs(WmDrm *d) {
     for (int i = 0; i < d->conn_count; i++) {
         WmDrmConn *c = &d->conns[i];
-        if (c->crtc_index < 0 || c->mode_index < 0) continue;
+        if (c->non_desktop || c->crtc_index < 0 || c->mode_index < 0) continue;
         if (d->out_count >= WMDRM_MAX_OUTPUTS) break;
         drmModeModeInfo *mode = &c->modes[c->mode_index];
         WmDrmOut *o = &d->outs[d->out_count];
@@ -1465,24 +1534,7 @@ static int drm_setup_outputs(WmDrm *d) {
         o->transform = 0;
         o->scale_milli = 1000;
         o->egl = EGL_NO_SURFACE;
-        o->gbm = gbm_surface_create(d->gbm, o->width, o->height, GBM_FORMAT_XRGB8888,
-                                   GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
-        if (o->gbm == NULL) { o->in_use = 0; continue; }
-        o->egl = eglCreateWindowSurface(d->egl_display, d->egl_config, (EGLNativeWindowType)o->gbm, NULL);
-        if (o->egl == EGL_NO_SURFACE) {
-            gbm_surface_destroy(o->gbm);
-            o->gbm = NULL;
-            o->in_use = 0;
-            continue;
-        }
-        if (drmModeCreatePropertyBlob(d->drm_fd, mode, sizeof *mode, &o->mode_blob) != 0) {
-            eglDestroySurface(d->egl_display, o->egl);
-            o->egl = EGL_NO_SURFACE;
-            gbm_surface_destroy(o->gbm);
-            o->gbm = NULL;
-            o->in_use = 0;
-            continue;
-        }
+        if (!drm_allocate_scanout(d, o, mode)) { o->in_use = 0; continue; }
         d->out_count++;
     }
     drm_relayout(d);
@@ -1491,7 +1543,7 @@ static int drm_setup_outputs(WmDrm *d) {
 
 /* --- framebuffer cache and atomic commits -------------------------------- */
 
-static uint32_t drm_fb_for_bo(WmDrm *d, struct gbm_bo *bo) {
+static uint32_t drm_fb_for_bo(WmDrm *d, WmDrmOut *o, struct gbm_bo *bo) {
     for (int i = 0; i < d->fb_count; i++) {
         if (d->fbs[i].bo == bo) return d->fbs[i].fb;
     }
@@ -1509,6 +1561,7 @@ static uint32_t drm_fb_for_bo(WmDrm *d, struct gbm_bo *bo) {
         /* Fallback for drivers without AddFB2 support. */
         if (drmModeAddFB(d->drm_fd, w, h, 24, 32, stride, handle, &fb) != 0) return 0;
     }
+    d->fbs[d->fb_count].owner = o->gbm;
     d->fbs[d->fb_count].bo = bo;
     d->fbs[d->fb_count].fb = fb;
     d->fb_count++;
@@ -1536,8 +1589,8 @@ static int drm_commit_output(WmDrm *d, WmDrmOut *o, uint32_t fb, int modeset) {
     ok &= drmModeAtomicAddProperty(req, cr->plane_id, cr->p_src_y, 0) >= 0;
     ok &= drmModeAtomicAddProperty(req, cr->plane_id, cr->p_src_w, (uint64_t)o->width << 16) >= 0;
     ok &= drmModeAtomicAddProperty(req, cr->plane_id, cr->p_src_h, (uint64_t)o->height << 16) >= 0;
-    ok &= drmModeAtomicAddProperty(req, cr->plane_id, cr->p_crtc_x, (uint64_t)o->x) >= 0;
-    ok &= drmModeAtomicAddProperty(req, cr->plane_id, cr->p_crtc_y, (uint64_t)o->y) >= 0;
+    ok &= drmModeAtomicAddProperty(req, cr->plane_id, cr->p_crtc_x, 0) >= 0;
+    ok &= drmModeAtomicAddProperty(req, cr->plane_id, cr->p_crtc_y, 0) >= 0;
     ok &= drmModeAtomicAddProperty(req, cr->plane_id, cr->p_crtc_w, o->width) >= 0;
     ok &= drmModeAtomicAddProperty(req, cr->plane_id, cr->p_crtc_h, o->height) >= 0;
     uint32_t flags = modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET
@@ -1556,7 +1609,7 @@ static void drm_page_flip_handler(int fd, unsigned int frame, unsigned int sec,
     o->front = o->pending;
     o->pending = NULL;
     o->flip_pending = 0;
-    o->dirty = 1;
+    if (o->dirty) mark_dirty(&g_host);
 }
 
 static int drm_fd_dispatch(int fd, uint32_t mask, void *data) {
@@ -1579,7 +1632,7 @@ static void drm_restore_outputs(WmDrm *d) {
         o->flip_pending = 0;
         o->pending = NULL;
         if (o->front == NULL) { o->dirty = 1; continue; }
-        uint32_t fb = drm_fb_for_bo(d, o->front);
+        uint32_t fb = drm_fb_for_bo(d, o, o->front);
         if (fb == 0 || !drm_commit_output(d, o, fb, 1)) {
             fprintf(stderr, "instantwm: failed to restore output %d after VT switch\n", i);
         }
@@ -1590,26 +1643,6 @@ static void drm_restore_outputs(WmDrm *d) {
 
 /* --- render -------------------------------------------------------------- */
 
-static void drm_draw_bar(WmwlHost *h, WmwlBar *b) {
-    if (b->pixels == NULL || b->w <= 0 || b->h <= 0) return;
-    if (!b->tex_valid) {
-        if (b->tex == 0) glGenTextures(1, &b->tex);
-        glBindTexture(GL_TEXTURE_2D, b->tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, b->w, b->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, b->pixels);
-        b->tex_valid = 1;
-    }
-    draw_quad(h, (float)b->x, (float)b->y, (float)b->w, (float)b->h, b->tex, 1,
-              1.0f, 1.0f, 1.0f, 1.0f, 0, 0, 0, 0, 0);
-}
-
-/* Composite the shared scene into each output's GBM surface and queue a
- * flip. The viewport is shifted by the output origin and clipped to the
- * output, so scene coordinates stay in the global layout space. */
 static int drm_render(WmDrm *d) {
     WmwlHost *h = &g_host;
     if (!d->session_active || !h->gl_ready) return 0;
@@ -1621,31 +1654,12 @@ static int drm_render(WmDrm *d) {
         if (o->flip_pending) { o->dirty = 1; continue; }
         if (!eglMakeCurrent(d->egl_display, o->egl, o->egl, d->egl_context)) continue;
         h->egl_surface = o->egl;
-        h->width = d->width;
-        h->height = d->height;
-        glViewport(-o->x, o->y, d->width, d->height);
-        glEnable(GL_SCISSOR_TEST);
-        glScissor(0, 0, (GLsizei)o->width, (GLsizei)o->height);
-        glClearColor(0.09f, 0.10f, 0.13f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        WmwlSurface *s;
-        for (int l = 0; l <= 1; l++) {
-            wl_list_for_each(s, &h->layers[l], link_layer) draw_surface_tree(h, s);
-        }
-        for (s = wl_container_of(h->stack.prev, s, link_stack); &s->link_stack != &h->stack;
-             s = wl_container_of(s->link_stack.prev, s, link_stack)) {
-            draw_surface_tree(h, s);
-        }
-        wl_list_for_each(s, &h->popups, link_popup) draw_surface_tree(h, s);
-        for (int l = 2; l <= 3; l++) {
-            wl_list_for_each(s, &h->layers[l], link_layer) draw_surface_tree(h, s);
-        }
-        for (int b = 0; b < h->bar_count; b++) drm_draw_bar(h, &h->bars[b]);
-        glDisable(GL_SCISSOR_TEST);
+        render_output_scene(h, o->width, o->height, o->x, o->y,
+                            o->transform, o->scale_milli / 1000.0, o->mirror);
         if (!eglSwapBuffers(d->egl_display, o->egl)) continue;
         struct gbm_bo *bo = gbm_surface_lock_front_buffer(o->gbm);
         if (bo == NULL) continue;
-        uint32_t fb = drm_fb_for_bo(d, bo);
+        uint32_t fb = drm_fb_for_bo(d, o, bo);
         if (fb == 0) { gbm_surface_release_buffer(o->gbm, bo); continue; }
         int first = o->front == NULL;
         if (drm_commit_output(d, o, fb, first)) {
@@ -1958,20 +1972,36 @@ static void drm_pointer_move(WmDrm *d, double x, double y) {
     host_pointer_motion(h, x, y);
 }
 
-static void drm_pointer_button(WmDrm *d, uint32_t evdev_button, int pressed) {
-    (void)d;
-    WmwlHost *h = &g_host;
-    uint32_t win = window_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
-    WmwlEvent ev = event_new(pressed ? WM_EVENT_BUTTON_PRESS : WM_EVENT_BUTTON_RELEASE, win);
-    ev.x = (int32_t)h->pointer_x;
-    ev.y = (int32_t)h->pointer_y;
-    ev.code = evdev_button;
-    ev.mods = x11_mods_of(h->xkb_state);
-    ev.serial = wl_display_next_serial(h->display);
-    h->last_pointer_serial = (uint32_t)ev.serial;
-    push_event(h, ev);
-    /* Clients receive the real evdev button code. */
-    pointer_button_send(h, evdev_button, pressed);
+/* Use the same axis batching for clients and WM wheel bindings as nested
+ * Wayland. A zero finger delta ends just that axis. */
+void drm_scroll_axis(WmwlHost *h, uint32_t source, uint32_t axis, uint32_t time,
+                     double amount, double steps120) {
+    host_axis_set_source(h, source);
+    if (source == WL_POINTER_AXIS_SOURCE_FINGER && amount == 0.0) {
+        host_axis_set_stop(h, axis, time);
+        return;
+    }
+    host_axis_add(h, axis, wl_fixed_from_double(amount));
+    if (source == WL_POINTER_AXIS_SOURCE_WHEEL)
+        host_axis_set_value120(h, axis, (int32_t)round(steps120));
+}
+
+static void drm_scroll(WmwlHost *h, struct libinput_event_pointer *event,
+                       enum libinput_event_type type) {
+    uint32_t source = type == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL ? WL_POINTER_AXIS_SOURCE_WHEEL :
+                      type == LIBINPUT_EVENT_POINTER_SCROLL_FINGER ? WL_POINTER_AXIS_SOURCE_FINGER :
+                      WL_POINTER_AXIS_SOURCE_CONTINUOUS;
+    for (int i = 0; i < 2; ++i) {
+        enum libinput_pointer_axis axis = i ? LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL :
+                                              LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL;
+        if (!libinput_event_pointer_has_axis(event, axis)) continue;
+        double steps = source == WL_POINTER_AXIS_SOURCE_WHEEL ?
+            libinput_event_pointer_get_scroll_value_v120(event, axis) : 0.0;
+        drm_scroll_axis(h, source, i ? WL_POINTER_AXIS_HORIZONTAL_SCROLL : WL_POINTER_AXIS_VERTICAL_SCROLL,
+                        libinput_event_pointer_get_time(event),
+                        libinput_event_pointer_get_scroll_value(event, axis), steps);
+    }
+    host_axis_frame(h);
 }
 
 static void drm_send_modifiers(WmwlHost *h) {
@@ -2046,13 +2076,50 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
         struct libinput_event_pointer *pe = libinput_event_get_pointer_event(ev);
         uint32_t button = libinput_event_pointer_get_button(pe);
         int pressed = libinput_event_pointer_get_button_state(pe) == LIBINPUT_BUTTON_STATE_PRESSED;
-        drm_pointer_button(d, button, pressed);
+        host_pointer_button(h, button, pressed);
         mark_dirty(h);
         return;
     }
-    case LIBINPUT_EVENT_POINTER_AXIS: {
-        /* TODO: BackendEvent has no axis event; the Rust backend sends
-         * PointerAxis commands. Dropped until the vocabulary grows. */
+    case LIBINPUT_EVENT_POINTER_AXIS:
+        return; /* compatibility duplicate of the source-specific events */
+    case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
+    case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
+    case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS:
+        drm_scroll(h, libinput_event_get_pointer_event(ev), type);
+        return;
+    case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN:
+    case LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE:
+    case LIBINPUT_EVENT_GESTURE_SWIPE_END:
+    case LIBINPUT_EVENT_GESTURE_PINCH_BEGIN:
+    case LIBINPUT_EVENT_GESTURE_PINCH_UPDATE:
+    case LIBINPUT_EVENT_GESTURE_PINCH_END:
+    case LIBINPUT_EVENT_GESTURE_HOLD_BEGIN:
+    case LIBINPUT_EVENT_GESTURE_HOLD_END: {
+        struct libinput_event_gesture *gesture = libinput_event_get_gesture_event(ev);
+        uint32_t time = libinput_event_gesture_get_time(gesture);
+        uint32_t fingers = libinput_event_gesture_get_finger_count(gesture);
+        idle_activity(h);
+        switch (type) {
+        case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN: host_gesture_swipe_begin(h, time, fingers); break;
+        case LIBINPUT_EVENT_GESTURE_PINCH_BEGIN: host_gesture_pinch_begin(h, time, fingers); break;
+        case LIBINPUT_EVENT_GESTURE_HOLD_BEGIN: host_gesture_hold_begin(h, time, fingers); break;
+        case LIBINPUT_EVENT_GESTURE_PINCH_UPDATE:
+        case LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE: {
+            wl_fixed_t dx = wl_fixed_from_double(libinput_event_gesture_get_dx(gesture));
+            wl_fixed_t dy = wl_fixed_from_double(libinput_event_gesture_get_dy(gesture));
+            if (type == LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE) host_gesture_swipe_update(h, time, dx, dy);
+            else host_gesture_pinch_update(h, time, dx, dy,
+                wl_fixed_from_double(libinput_event_gesture_get_scale(gesture)),
+                wl_fixed_from_double(libinput_event_gesture_get_angle_delta(gesture)));
+            break;
+        }
+        default: {
+            int cancelled = libinput_event_gesture_get_cancelled(gesture);
+            if (type == LIBINPUT_EVENT_GESTURE_SWIPE_END) host_gesture_swipe_end(h, time, cancelled);
+            else if (type == LIBINPUT_EVENT_GESTURE_PINCH_END) host_gesture_pinch_end(h, time, cancelled);
+            else host_gesture_hold_end(h, time, cancelled);
+        }
+        }
         return;
     }
     case LIBINPUT_EVENT_TOUCH_DOWN:
@@ -2382,11 +2449,21 @@ static int drm_egl_init(WmDrm *d) {
     EGLint cfg_attr[] = {
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 0,
         EGL_NONE,
     };
     EGLint ncfg = 0;
-    if (!eglChooseConfig(d->egl_display, cfg_attr, &d->egl_config, 1, &ncfg) || ncfg < 1) return 0;
+    EGLConfig configs[128];
+    if (!eglChooseConfig(d->egl_display, cfg_attr, configs, 128, &ncfg)) return 0;
+    for (int i = 0; i < ncfg; i++) {
+        EGLint format = 0;
+        if (eglGetConfigAttrib(d->egl_display, configs[i], EGL_NATIVE_VISUAL_ID, &format)
+            && (uint32_t)format == GBM_FORMAT_XRGB8888) {
+            d->egl_config = configs[i];
+            break;
+        }
+    }
+    if (!d->egl_config) return 0;
     EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
     d->egl_context = eglCreateContext(d->egl_display, d->egl_config, EGL_NO_CONTEXT, ctx_attr);
     if (d->egl_context == EGL_NO_CONTEXT) return 0;
@@ -2402,9 +2479,12 @@ void wmwl_drm_close(uint64_t handle);
  * udev. Safe on a partially initialized session. */
 static void drm_teardown(WmDrm *d) {
     WmwlHost *h = &g_host;
+    if (d->monitor_source) { wl_event_source_remove(d->monitor_source); d->monitor_source = NULL; }
+    if (d->monitor) d->monitor = udev_monitor_unref(d->monitor);
     if (d->drm_source != NULL) { wl_event_source_remove(d->drm_source); d->drm_source = NULL; }
     if (d->li_source != NULL) { wl_event_source_remove(d->li_source); d->li_source = NULL; }
     if (d->seat_source != NULL) { wl_event_source_remove(d->seat_source); d->seat_source = NULL; }
+    drm_lease_finish_all();
     drm_teardown_outputs(d);
     if (d->li != NULL) { libinput_unref(d->li); d->li = NULL; }
     if (h->open) {
@@ -2438,7 +2518,7 @@ int32_t wmwl_drm_lid_state(uint64_t handle);
 int32_t wmwl_drm_set_output_enabled(uint64_t handle, uint32_t index, int32_t enabled);
 
 uint64_t wmwl_drm_open(const uint8_t *seat_name, size_t seat_len) {
-    if (g_drm.open) wmwl_drm_close((uint64_t)(uintptr_t)&g_drm);
+    if (g_drm.open) wmwl_drm_close(host_handle());
     drm_install_default_hooks();
     WmDrm *d = &g_drm;
     WmwlHost *h = &g_host;
@@ -2504,9 +2584,11 @@ uint64_t wmwl_drm_open(const uint8_t *seat_name, size_t seat_len) {
                                        drm_li_dispatch, d);
     if (d->li_source == NULL) goto fail;
 
+    drm_watch_connectors(d);
     drm_relayout(d);
     drm_mark_all(d);
-    return (uint64_t)(uintptr_t)d;
+    child_env_apply(h);
+    return host_handle();
 
 fail:
     drm_teardown(d);
@@ -2577,6 +2659,7 @@ uint32_t wmwl_drm_outputs(uint64_t handle, WmDrmOutput *out, size_t out_len) {
         out[i].refresh_mhz = (uint32_t)c->modes[c->mode_index].vrefresh * 1000u;
         out[i].enabled = o->enabled ? 1u : 0u;
         out[i].internal = c->internal ? 1u : 0u;
+        out[i].mirrored = o->mirror.enabled;
         out[i].mode_count = (uint32_t)c->mode_count;
         out[i].transform = (uint32_t)(o->transform >= 0 && o->transform <= 7 ? o->transform : 0);
         out[i].scale_milli = (uint32_t)(o->scale_milli > 0 ? o->scale_milli : 1000);
@@ -2613,9 +2696,18 @@ int32_t wmwl_drm_reprobe(uint64_t handle) {
      * output, which is fine for a rare hotplug but not for flicker-free
      * incremental changes (runtime/drm/topology.rs keeps existing heads). */
     if (!d->session_active) return 0;
+    drm_lease_finish_all();
     drm_teardown_outputs(d);
-    if (!drm_discover(d)) return 0;
-    if (drm_setup_outputs(d) == 0) return 0;
+    int connected = drm_discover(d);
+    drm_lease_refresh();
+    if (connected && drm_setup_outputs(d) > 0) {
+        EGLSurface surface = d->outs[0].egl;
+        if (eglMakeCurrent(d->egl_display, surface, surface, d->egl_context))
+            g_host.egl_surface = surface;
+    } else {
+        d->width = g_host.width = 0;
+        d->height = g_host.height = 0;
+    }
     WmwlEvent ev = event_new(WM_EVENT_RANDR_NOTIFY, 0);
     ev.w = d->width;
     ev.h = d->height;
@@ -2662,6 +2754,95 @@ int32_t wmwl_drm_lid_state(uint64_t handle) {
     WmDrm *d = drm_of(handle);
     if (d == NULL) return -1;
     return d->lid;
+}
+
+uint32_t wmwl_drm_modes(uint64_t handle, uint32_t index, WmDrmModeInfo *out, size_t capacity) {
+    WmDrm *d = drm_of(handle);
+    if (!d || index >= (uint32_t)d->out_count || !out) return 0;
+    WmDrmConn *connector = &d->conns[d->outs[index].conn_index];
+    size_t count = (size_t)connector->mode_count;
+    if (count > capacity) count = capacity;
+    for (size_t i = 0; i < count; ++i) {
+        drmModeModeInfo *mode = &connector->modes[i];
+        out[i] = (WmDrmModeInfo){ .width = mode->hdisplay, .height = mode->vdisplay,
+            .refresh_mhz = mode->vrefresh * 1000u, .index = (uint32_t)i,
+            .preferred = !!(mode->type & DRM_MODE_TYPE_PREFERRED) };
+    }
+    return (uint32_t)count;
+}
+
+/* A blocking modeset replaces scanout only after the new framebuffer is
+ * accepted. A pending flip still owns the old output, so drain it first. */
+int32_t wmwl_drm_set_mode(uint64_t handle, uint32_t index, uint32_t mode_index) {
+    WmDrm *d = drm_of(handle);
+    if (!d || index >= (uint32_t)d->out_count) return 0;
+    WmDrmOut *output = &d->outs[index];
+    WmDrmConn *connector = &d->conns[output->conn_index];
+    if (mode_index >= (uint32_t)connector->mode_count) return 0;
+    if (mode_index == (uint32_t)connector->mode_index) return 1;
+    if (!d->session_active || !output->enabled) return 0;
+    if (output->flip_pending) {
+        struct pollfd fd = { .fd = d->drm_fd, .events = POLLIN };
+        if (poll(&fd, 1, 100) <= 0 || !(fd.revents & POLLIN)) return 0;
+        drm_fd_dispatch(fd.fd, 0, d);
+        if (output->flip_pending) return 0;
+    }
+    WmDrmOut next = { .in_use = 1, .enabled = 1, .dirty = 1,
+        .conn_index = output->conn_index, .crtc_index = output->crtc_index,
+        .x = output->x, .y = output->y, .transform = output->transform,
+        .scale_milli = output->scale_milli, .mirror = output->mirror };
+    if (!drm_allocate_scanout(d, &next, &connector->modes[mode_index])) return 0;
+    EGLSurface previous = g_host.egl_surface;
+    if (!eglMakeCurrent(d->egl_display, next.egl, next.egl, d->egl_context)) goto fail;
+    g_host.egl_surface = next.egl;
+    render_output_scene(&g_host, next.width, next.height, next.x, next.y,
+                        next.transform, next.scale_milli / 1000.0, next.mirror);
+    if (!eglSwapBuffers(d->egl_display, next.egl)) goto fail;
+    next.front = gbm_surface_lock_front_buffer(next.gbm);
+    if (!next.front) goto fail;
+    uint32_t fb = drm_fb_for_bo(d, &next, next.front);
+    if (!fb || !drm_commit_output(d, &next, fb, 1)) goto fail;
+    drm_release_scanout(d, output);
+    *output = next;
+    connector->mode_index = (int)mode_index;
+    drm_mark_all(d);
+    return 1;
+fail:
+    eglMakeCurrent(d->egl_display, previous, previous, d->egl_context);
+    g_host.egl_surface = previous;
+    drm_release_scanout(d, &next);
+    return 0;
+}
+
+int32_t wmwl_drm_set_projection(uint64_t handle, uint32_t index, int32_t x, int32_t y,
+                                 int32_t transform, uint32_t scale_milli, int32_t source_w,
+                                 int32_t source_h, int32_t cover) {
+    WmDrm *d = drm_of(handle);
+    if (!d || index >= (uint32_t)d->out_count || transform < 0 || transform > 7 ||
+        scale_milli == 0 || scale_milli > INT32_MAX) return 0;
+    WmDrmOut *output = &d->outs[index];
+    output->mirror = (WmwlMirror){ source_w > 0 && source_h > 0, source_w, source_h, cover };
+    output->x = x;
+    output->y = y;
+    output->transform = transform;
+    output->scale_milli = (int32_t)scale_milli;
+    int64_t right = 1, bottom = 1;
+    for (int i = 0; i < d->out_count; ++i) {
+        const WmDrmOut *head = &d->outs[i];
+        if (!head->enabled || head->mirror.enabled) continue;
+        int swap = wmwl_transform_swaps(head->transform);
+        int64_t width = swap ? head->height : head->width;
+        int64_t height = swap ? head->width : head->height;
+        int64_t scale = head->scale_milli > 0 ? head->scale_milli : 1000;
+        int64_t r = head->x + (width * 1000 + scale - 1) / scale;
+        int64_t b = head->y + (height * 1000 + scale - 1) / scale;
+        if (r > right) right = r;
+        if (b > bottom) bottom = b;
+    }
+    g_host.width = d->width = right > INT32_MAX ? INT32_MAX : (int32_t)right;
+    g_host.height = d->height = bottom > INT32_MAX ? INT32_MAX : (int32_t)bottom;
+    drm_mark_all(d);
+    return 1;
 }
 
 int32_t wmwl_drm_set_output_enabled(uint64_t handle, uint32_t index, int32_t enabled) {
@@ -2938,7 +3119,7 @@ uint64_t wmwl_test_drm_touch_host_open(void) {
     g_test_drm_active = 1;
     memset(&g_test_touch_dev, 0, sizeof g_test_touch_dev);
     g_test_touch_dev.caps = WMDRM_CAP_TOUCH;
-    return (uint64_t)(uintptr_t)&g_test_drm;
+    return host_handle();
 }
 
 void wmwl_test_drm_touch_host_close(void) {
@@ -3055,8 +3236,10 @@ int32_t wmwl_drm_lease_connector_count(void) {
 int32_t wmwl_drm_lease_connector_info(int32_t index, uint32_t *id,
                                       char *name, size_t name_cap,
                                       char *desc, size_t desc_cap) {
-    if (!g_drm.open || index < 0 || index >= g_drm.conn_count) return 0;
+    if (!g_drm.open || !g_drm.session_active || index < 0 || index >= g_drm.conn_count) return 0;
     WmDrmConn *c = &g_drm.conns[index];
+    if (!c->non_desktop || c->lessee || c->crtc_index < 0 ||
+        !g_drm.crtcs[c->crtc_index].plane_id) return 0;
     if (id != NULL) *id = c->id;
     if (name != NULL && name_cap > 0 && c->name[0] != 0) snprintf(name, name_cap, "%s", c->name);
     else if (name != NULL && name_cap > 0) snprintf(name, name_cap, "DRM-%u", c->id);
@@ -3067,24 +3250,22 @@ int32_t wmwl_drm_lease_connector_info(int32_t index, uint32_t *id,
 int32_t wmwl_drm_lease_create(const uint32_t *connector_ids, uint32_t count, uint32_t *lessee_id) {
     if (lessee_id != NULL) *lessee_id = 0;
     if (!g_drm.open || g_drm.drm_fd < 0 || connector_ids == NULL || count == 0u) return -1;
-    /* Include each connector's assigned CRTC and primary plane; lease without
-     * them cannot drive the output. TODO(hw): output handover/withdrawal when
-     * a lease is granted is not implemented yet, so this path is unverified. */
+    /* Lease only kernel-designated non-desktop heads. They never enter
+     * compositor scanout and each has a dedicated CRTC and primary plane. */
+    if (!g_drm.session_active || count > WMDRM_MAX_OUTPUTS ||
+        (g_host.session_lock && g_host.session_lock->active)) return -1;
     uint32_t objects[WMDRM_MAX_OUTPUTS * 3];
+    WmDrmConn *selected[WMDRM_MAX_OUTPUTS];
     uint32_t n = 0;
-    for (uint32_t i = 0; i < count && n + 3u <= sizeof objects / sizeof objects[0]; i++) {
-        int found = -1;
-        for (int k = 0; k < g_drm.conn_count; k++) {
-            if (g_drm.conns[k].id == connector_ids[i]) { found = k; break; }
-        }
-        if (found < 0) return -1;
-        WmDrmConn *c = &g_drm.conns[found];
+    for (uint32_t i = 0; i < count; ++i) {
+        int k = 0;
+        while (k < g_drm.conn_count && g_drm.conns[k].id != connector_ids[i]) ++k;
+        if (!wmwl_drm_lease_connector_info(k, NULL, NULL, 0, NULL, 0)) return -1;
+        WmDrmConn *c = selected[i] = &g_drm.conns[k];
+        WmDrmCrtc *crtc = &g_drm.crtcs[c->crtc_index];
         objects[n++] = c->id;
-        if (c->crtc_index >= 0 && c->crtc_index < g_drm.crtc_count) {
-            WmDrmCrtc *crtc = &g_drm.crtcs[c->crtc_index];
-            objects[n++] = crtc->id;
-            if (crtc->plane_id != 0u) objects[n++] = crtc->plane_id;
-        }
+        objects[n++] = crtc->id;
+        objects[n++] = crtc->plane_id;
     }
     uint32_t lid = 0;
     int fd = drmModeCreateLease(g_drm.drm_fd, objects, (int)n, O_CLOEXEC, &lid);
@@ -3092,11 +3273,14 @@ int32_t wmwl_drm_lease_create(const uint32_t *connector_ids, uint32_t count, uin
         NESTED_DEBUG("drm lease create failed: %d\n", fd);
         return -1;
     }
+    for (uint32_t i = 0; i < count; ++i) selected[i]->lessee = lid;
     if (lessee_id != NULL) *lessee_id = lid;
     return fd;
 }
 
 void wmwl_drm_lease_revoke(uint32_t lessee_id) {
     if (!g_drm.open || g_drm.drm_fd < 0 || lessee_id == 0u) return;
-    drmModeRevokeLease(g_drm.drm_fd, lessee_id);
+    if (drmModeRevokeLease(g_drm.drm_fd, lessee_id) != 0 && errno != ENOENT) return;
+    for (int i = 0; i < g_drm.conn_count; i++)
+        if (g_drm.conns[i].lessee == lessee_id) g_drm.conns[i].lessee = 0;
 }

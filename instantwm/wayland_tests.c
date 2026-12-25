@@ -3394,7 +3394,7 @@ out:
 
 typedef struct TToplevel {
     int toplevels;
-    int title_seen, app_id_seen, done;
+    int title_seen, app_id_seen, done, minimized;
     char title[128];
     struct zwlr_foreign_toplevel_handle_v1 *handle;
 } TToplevel;
@@ -3427,7 +3427,14 @@ static void ttl_app_id(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, co
 }
 static void ttl_output_enter(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_output *o) { (void)data; (void)h; (void)o; }
 static void ttl_output_leave(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_output *o) { (void)data; (void)h; (void)o; }
-static void ttl_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_array *st) { (void)data; (void)h; (void)st; }
+static void ttl_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_array *states) {
+    (void)h;
+    TToplevel *t = data;
+    t->minimized = 0;
+    uint32_t *state;
+    wl_array_for_each(state, states)
+        if (*state == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED) t->minimized = 1;
+}
 static void ttl_done(void *data, struct zwlr_foreign_toplevel_handle_v1 *h) { (void)h; ((TToplevel *)data)->done = 1; }
 static void ttl_closed(void *data, struct zwlr_foreign_toplevel_handle_v1 *h) { (void)data; (void)h; }
 static void ttl_parent(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct zwlr_foreign_toplevel_handle_v1 *p) { (void)data; (void)h; (void)p; }
@@ -3467,6 +3474,22 @@ int32_t wmwl_test_foreign_toplevel(uint64_t handle) {
     tc_pump(c, 8);
     if (!t.title_seen || !t.app_id_seen || !t.done) goto out;
     if (strcmp(t.title, "foreign-test") != 0) goto out;
+    for (int minimized = 1; minimized >= 0; --minimized) {
+        if (minimized) zwlr_foreign_toplevel_handle_v1_set_minimized(t.handle);
+        else zwlr_foreign_toplevel_handle_v1_unset_minimized(t.handle);
+        tc_pump(c, 6);
+        WmwlEvent event;
+        int found = 0;
+        while (pop_event(h, &event)) {
+            if (event.kind == WM_EVENT_CONFIGURE_REQUEST && event.win == mw.win &&
+                event.mode == WM_CONFIGURE_MINIMIZE && event.data[0] == minimized) found++;
+        }
+        if (found != 1) goto out;
+        if (minimized) wmwl_unmap(handle, mw.win);
+        else wmwl_map(handle, mw.win);
+        tc_pump(c, 6);
+        if (t.minimized != minimized || t.toplevels != 1) goto out;
+    }
     rc = 1;
 out:
     if (mgr != NULL) zwlr_foreign_toplevel_manager_v1_destroy(mgr);
@@ -4461,9 +4484,8 @@ int32_t wmwl_test_axis_forward(uint64_t handle) {
          * direction (v9), axis and frame in the protocol order. */
         tc_reset_axis(tc);
         ta_drain_host(h);
-        host_axis_set_source(h, WL_POINTER_AXIS_SOURCE_WHEEL);
-        host_axis_add(h, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(-15.0));
-        host_axis_set_value120(h, WL_POINTER_AXIS_VERTICAL_SCROLL, -120);
+        drm_scroll_axis(h, WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                        1200u, -15.0, -120.0);
         host_axis_set_relative(h, WL_POINTER_AXIS_VERTICAL_SCROLL,
                                WL_POINTER_AXIS_RELATIVE_DIRECTION_INVERTED);
         host_axis_frame(h);
@@ -4517,8 +4539,8 @@ int32_t wmwl_test_axis_forward(uint64_t handle) {
 
         /* Finger stop sequence: axis_stop (v5+), no axis event. */
         tc_reset_axis(tc);
-        host_axis_set_source(h, WL_POINTER_AXIS_SOURCE_FINGER);
-        host_axis_set_stop(h, WL_POINTER_AXIS_VERTICAL_SCROLL, 1234u);
+        drm_scroll_axis(h, WL_POINTER_AXIS_SOURCE_FINGER, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                        1234u, 0.0, 0.0);
         host_axis_frame(h);
         tc_pump(tc, 6);
         ok = tc->axis_count == 0;

@@ -110,13 +110,23 @@ static void wlr_handle_unset_maximized(struct wl_client *client, struct wl_resou
     if (hd != NULL) wmwl_set_maximized(host_handle(), hd->surface_id, 0, 0);
 }
 
+static void wlr_request_minimize(struct wl_resource *res, int minimized) {
+    WmwlForeignHandle *handle = wl_resource_get_user_data(res);
+    if (!handle) return;
+    WmwlEvent event = event_new(WM_EVENT_CONFIGURE_REQUEST, handle->surface_id);
+    event.mode = WM_CONFIGURE_MINIMIZE;
+    event.data[0] = minimized;
+    push_event(&g_host, event);
+}
+
 static void wlr_handle_set_minimized(struct wl_client *client, struct wl_resource *res) {
-    (void)client; (void)res;
-    /* No minimize state in this WM: the request is accepted and ignored. */
+    (void)client;
+    wlr_request_minimize(res, 1);
 }
 
 static void wlr_handle_unset_minimized(struct wl_client *client, struct wl_resource *res) {
-    (void)client; (void)res;
+    (void)client;
+    wlr_request_minimize(res, 0);
 }
 
 static void wlr_handle_set_fullscreen(struct wl_client *client, struct wl_resource *res,
@@ -174,6 +184,10 @@ static void handle_send_props(WmwlForeignHandle *hd, WmwlSurface *s, int initial
         }
         struct wl_array states;
         wl_array_init(&states);
+        if (s->wm_minimized) {
+            uint32_t *v = wl_array_add(&states, sizeof *v);
+            if (v != NULL) *v = ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED;
+        }
         if (s->state_activated) {
             uint32_t *v = wl_array_add(&states, sizeof *v);
             if (v != NULL) *v = ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED;
@@ -252,6 +266,7 @@ uint32_t toplevel_ext_surface_for_handle(struct wl_resource *handle_res) {
 /* A toplevel is gone (unmap or destroy): close all its handles. */
 void toplevel_ext_unmap(WmwlSurface *s) {
     if (s == NULL) return;
+    s->wm_minimized = 0;
     toplevel_drag_surface_unmapped(s);
     image_capture_toplevel_gone(&g_host, s->id);
     WmwlForeignHandle *hd, *tmp;
@@ -309,6 +324,8 @@ static void ext_list_bind(struct wl_client *client, void *data, uint32_t version
     wl_resource_set_implementation(res, &ext_list_impl, m, foreign_manager_resource_destroy);
     WmwlSurface *s;
     wl_list_for_each(s, &h->stack, link_stack) handle_create(m, s);
+    wl_list_for_each(s, &h->surfaces, link)
+        if (s->wm_minimized && s->role == WM_ROLE_TOPLEVEL) handle_create(m, s);
 }
 
 static void wlr_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
@@ -323,6 +340,8 @@ static void wlr_manager_bind(struct wl_client *client, void *data, uint32_t vers
     wl_resource_set_implementation(res, &wlr_manager_impl, m, foreign_manager_resource_destroy);
     WmwlSurface *s;
     wl_list_for_each(s, &h->stack, link_stack) handle_create(m, s);
+    wl_list_for_each(s, &h->surfaces, link)
+        if (s->wm_minimized && s->role == WM_ROLE_TOPLEVEL) handle_create(m, s);
 }
 
 void toplevel_ext_register(WmwlHost *h) {

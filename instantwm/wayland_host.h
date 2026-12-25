@@ -535,6 +535,7 @@ struct WmwlSurface {
     int ever_committed;
     int map_requested;
     int wm_mapped;
+    int wm_minimized; /* WM hide retains foreign handles for restore. */
     int drawable;             /* buffer attached while wm-mapped */
     int destroy_emitted;
 
@@ -1451,6 +1452,7 @@ extern WmwlHost g_host;
 
 /* --- wayland_core.c: host state, display/socket setup, event loop, lifecycle, output bind --- */
 uint64_t host_handle(void);
+void child_env_apply(WmwlHost *h);
 WmwlHost *host_of(uint64_t handle);
 double output_scale_of(const WmwlHost *h);
 uint32_t now_ms(void);
@@ -1695,6 +1697,8 @@ void image_capture_cursor_changed(WmwlHost *h);
 void image_capture_pointer_motion(WmwlHost *h);
 void image_capture_output_changed(WmwlHost *h);
 /* wp_drm_lease_v1 (wayland_drm_lease.c + wayland_drm.c hardware bridge) */
+void drm_lease_finish_all(void);
+void drm_lease_refresh(void);
 void drm_lease_register(WmwlHost *h);
 void drm_lease_teardown(WmwlHost *h);
 void drm_lease_test_offer(WmwlHost *h, uint32_t connector_id);
@@ -1984,6 +1988,8 @@ WmwlRegion *region_of(struct wl_resource *res);
 /* Batched pointer axis forwarding (parent wl_pointer and wlr virtual pointer).
  * host_axis_* feed one frame; host_axis_frame delivers it to focused wl_pointer
  * resources with per-resource version gating. */
+void drm_scroll_axis(WmwlHost *h, uint32_t source, uint32_t axis, uint32_t time,
+                     double amount, double steps120);
 void host_axis_add(WmwlHost *h, uint32_t axis, wl_fixed_t value);
 void host_axis_set_source(WmwlHost *h, uint32_t source);
 void host_axis_set_stop(WmwlHost *h, uint32_t axis, uint32_t time);
@@ -2074,6 +2080,14 @@ int gl_ensure(WmwlHost *h);
 void draw_quad(WmwlHost *h, float x, float y, float w, float ht, GLuint tex, int mode, float r, float g, float b, float a, int scissor, int scx, int scy, int scw, int sch);
 void draw_quad_uv(WmwlHost *h, float x, float y, float w, float ht, GLuint tex, int mode, float r, float g, float b, float a, float u0, float v0, float u1, float v1, int scissor, int scx, int scy, int scw, int sch);
 void render_gamma_release(WmwlHost *h);
+typedef struct WmwlMirror {
+    int enabled;
+    int32_t content_w, content_h;
+    int32_t fit; /* 0 contain, 1 cover */
+} WmwlMirror;
+
+void render_output_scene(WmwlHost *h, int width, int height, int x, int y,
+                         int transform, double scale, WmwlMirror mirror);
 void draw_surface_tree(WmwlHost *h, WmwlSurface *s);
 /* Rendered logical size of one surface's content (buffer transform/scale,
  * single-pixel/viewport overrides), used by recursive hit testing. */

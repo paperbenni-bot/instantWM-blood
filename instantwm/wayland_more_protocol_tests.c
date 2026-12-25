@@ -1696,6 +1696,7 @@ typedef struct MtLeaseConn {
     char desc[128];
     uint32_t id;
     int id_events;
+    int withdrawn;
     int done_events;
 } MtLeaseConn;
 
@@ -1721,7 +1722,12 @@ static void mt_lc_id(void *d, struct wp_drm_lease_connector_v1 *c, uint32_t id) 
 static void mt_lc_done(void *d, struct wp_drm_lease_connector_v1 *c) {
     (void)c; ((MtLeaseConn *)d)->done_events++;
 }
+static void mt_lc_withdrawn(void *data, struct wp_drm_lease_connector_v1 *connector) {
+    (void)connector;
+    ((MtLeaseConn *)data)->withdrawn++;
+}
 static const struct wp_drm_lease_connector_v1_listener mt_lc_listener = {
+    .withdrawn = mt_lc_withdrawn,
     .name = mt_lc_name, .description = mt_lc_desc,
     .connector_id = mt_lc_id, .done = mt_lc_done,
 };
@@ -1812,6 +1818,11 @@ int32_t wmwl_test_drm_lease(uint64_t handle) {
     wp_drm_lease_v1_destroy(lease);
     if (!lease_ok) { fprintf(stderr, "lease denial finished=%d fd=%d\n", lr.finished, lr.got_fd); goto out; }
     stage = 5;
+
+    drm_lease_refresh();
+    mt_pump(&c1, 8);
+    if (ld.conns[0].withdrawn != 1 || ld.con_count != 2 || ld.conns[1].id != 77u ||
+        ld.conns[1].done_events != 1 || ld.done_events != 3) goto out;
 
     /* Empty lease request is the protocol's empty_lease error. */
     if (!mt_open(h, handle, &c2)) goto out;

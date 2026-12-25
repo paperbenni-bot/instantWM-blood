@@ -346,12 +346,17 @@ test "drm session pause keeps flips and resume repaints without completing them"
     assert s.pending_flips == 1u64
     assert s.pauses == 1u64
 
-    // Hotplug may arrive while paused; the state machine never renders.
+    // A real connector event while paused defers the reprobe to resume.
+    let paused_change = DrmSessionState.step(mut s, DRM_SESSION_EVENT_HOTPLUG)
+    assert !paused_change.render && !paused_change.reprobe && s.needs_reprobe
     assert !DrmSessionState.has_renderable(s)
 
     let b = DrmSessionState.step(mut s, DRM_SESSION_EVENT_RESUME)
     assert b.render && b.reprobe
     assert s.active
+    assert s.resumes == 1u64
+    let active_change = DrmSessionState.step(mut s, DRM_SESSION_EVENT_HOTPLUG)
+    assert active_change.render && active_change.reprobe
     assert s.resumes == 1u64
     // Activation must not fabricate flip completion.
     assert s.pending_flips == 1u64
@@ -1719,6 +1724,9 @@ test "drm touch mapping output config updates transform and disabled fallback" {
             hdmi.position = MonitorPosition.parse("1000,200")
             monitors.insert("HDMI-A-1", hdmi)
             let _applied = Backend.apply_monitor_config(monitors)
+            assert _applied.len() == 2u64
+            assert _applied[1].rect.x == 1000i32 && _applied[1].rect.y == 200i32
+            assert _applied[1].rect.w == 720i32 && _applied[1].rect.h == 1280i32
             let counts: [i32; 2] = [0i32; 2]
             assert DrmTouchTestHost.config_counts(h, mut counts) == 1i32
             assert counts[1] == 2i32
@@ -1735,6 +1743,60 @@ test "drm touch mapping output config updates transform and disabled fallback" {
             let _applied2 = Backend.apply_monitor_config(monitors2)
             assert DrmTouchTestHost.touch_map(h, 250i32, 750i32, mut out) == 1i32
             assert out[0] == 480000i32 && out[1] == 810000i32
+        }
+    }
+}
+
+test "drm explicit mode uses advertised index and keeps unsupported requests unchanged" {
+    let modes = [
+        drm_test_mode_info(1920u32, 1080u32, 60000u32, 1u32, 4u32),
+        drm_test_mode_info(1920u32, 1080u32, 144000u32, 0u32, 7u32),
+    ]
+    let current = Size { w: 1920, h: 1080 }
+    let patch = MonitorCfgPatch.new()
+    assert drm_requested_mode(modes, 2u32, current, patch.clone()).is_none()
+    patch.refresh_rate = .Some(144.0)
+    assert drm_requested_mode(modes, 2u32, current, patch.clone()) == Option<u32>.Some(7u32)
+    assert drm_requested_mode(modes, 1u32, current, patch.clone()).is_none()
+    patch.refresh_rate = .None
+    patch.resolution = .Some(Size { w: 3840, h: 2160 })
+    assert drm_requested_mode(modes, 2u32, current, patch).is_none()
+}
+
+test "drm fractional scaling packs logical outputs and survives reapplication" {
+    provide { WlHost, DrmTouchTestHost } {
+        let host = WlHost.open_headless(b"", 3200i32, 1080i32)
+        if host == 0u64 { return }
+        defer { WlHost.close(host) }
+        let handle = DrmTouchTestHost.host_open()
+        assert WlHost.output_scale(handle) == 1i32
+        defer { DrmTouchTestHost.host_close() }
+        assert DrmTouchTestHost.add_output(handle, 0, 0, 1920, 1080, 0, 1000, 1, b"A") == 1
+        assert DrmTouchTestHost.add_output(handle, 1920, 0, 1280, 720, 0, 1000, 1, b"B") == 1
+        provide { WaylandDrmBackend(handle), WaylandBackendPolicy(handle) } {
+            let patches: Map<str, MonitorCfgPatch> = Map.new()
+            let patch = MonitorCfgPatch.new()
+            patch.scale = .Some(1.5)
+            patch.transform = .Some("90")
+            patches.insert("A", patch)
+            for i in 0..2 {
+                let outputs = Backend.apply_monitor_config(patches.clone())
+                assert outputs.len() == 2u64
+                assert outputs[0].rect.w == 720i32 && outputs[0].rect.h == 1280i32
+                assert outputs[1].rect.x == 720i32
+            }
+            let mirror = MonitorCfgPatch.new()
+            mirror.mirror = .Some("A")
+            mirror.mirror_fit = .Some("cover")
+            patches.insert("B", mirror)
+            let mirrored = Backend.apply_monitor_config(patches)
+            assert mirrored.len() == 1u64 && mirrored[0].name == "A"
+            let raw = [WmDrmOutput.zero(); 2]
+            assert WlHost.drm_outputs(handle, mut raw) == 2u32
+            assert raw[1].enabled == 1u32 && raw[1].mirrored == 1u32
+            let restored = Backend.apply_monitor_config(Map.new())
+            assert restored.len() == 2u64
+
         }
     }
 }

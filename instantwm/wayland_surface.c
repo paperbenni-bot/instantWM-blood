@@ -910,7 +910,8 @@ static void surface_commit_apply_now(WmwlSurface *s) {
              * (withdrawing the buffer). */
             toplevel_drag_surface_unmapped(s);
         }
-        if (!s->buffer && s->drawable) {
+        if (!s->buffer && (s->drawable || s->wm_minimized)) {
+            toplevel_ext_unmap(s);
             /* The client withdrew its content: same meaning as an X11
              * unmap. Reset the request state so a later re-attach maps it
              * again through the WM (a fresh MapRequest). */

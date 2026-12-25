@@ -363,7 +363,7 @@ static void xdg_toplevel_resource_destroy(struct wl_resource *res) {
     if (s == NULL) return;
     s->xdg_toplevel = NULL;
     if (s->role == WM_ROLE_TOPLEVEL) {
-        toplevel_drag_surface_unmapped(s);
+        toplevel_ext_unmap(s);
         surface_emit_destroy(s);
         stack_remove(s);
         s->wm_mapped = 0;

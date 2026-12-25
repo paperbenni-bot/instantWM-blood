@@ -415,6 +415,15 @@ pub fn plan_outputs(
     patches: Map<str, MonitorCfgPatch>,
     modes: Map<str, Vec<(u32, u32, u32)>>,
 ) -> Vec<OutputAssignment> {
+    plan_outputs_in_space(outputs, patches, modes, false)
+}
+
+pub fn plan_outputs_in_space(
+    outputs: Vec<BackendOutput>,
+    patches: Map<str, MonitorCfgPatch>,
+    modes: Map<str, Vec<(u32, u32, u32)>>,
+    logical: bool,
+) -> Vec<OutputAssignment> {
     let mirrors = declared_mirrors(patches, outputs)
     // Effective enable decision per output, before any positions exist.
     let source_enabled: Map<str, bool> = Map.new()
@@ -456,7 +465,10 @@ pub fn plan_outputs(
             },
             .None => current_mode_size,
         }
-        let (rect_w, rect_h) = rotated_dims(mode_size.w, mode_size.h, transform.clone())
+        // Relative anchors and automatic packing use the compositor's
+        // logical dimensions on DRM. RandR keeps framebuffer coordinates.
+        let size = output_logical_size(mode_size.w, mode_size.h, transform.clone(),
+            if logical { scale } else { 1.0 })
         let mirror_of = mirrors.lookup(o.name.clone())
         let glued = match mirror_of.clone() {
             .Some(source) => source_enabled.lookup(source) ?? false,
@@ -464,7 +476,7 @@ pub fn plan_outputs(
         }
         plan.push(PlannedOutput {
             name: o.name.clone(),
-            size: Size { w: rect_w, h: rect_h },
+            size,
             enabled,
             mirror_of,
             position,
@@ -475,7 +487,7 @@ pub fn plan_outputs(
             automatic: false,
             resolved: false,
             glued: glued && enabled,
-            rect: Rect { x: o.rect.x, y: o.rect.y, w: rect_w, h: rect_h },
+            rect: Rect { x: o.rect.x, y: o.rect.y, w: size.w, h: size.h },
         })
     }
 
@@ -578,18 +590,24 @@ pub fn plan_outputs(
             match plan[i2].mirror_of.clone() {
                 .Some(source) => match planned_output_index(plan.clone(), source.clone()) {
                     .Some(si) => if plan[si].enabled {
-                        let modes_for = match modes.lookup(plan[i2].name.clone()) {
-                            .Some(list) => list,
-                            .None => [],
-                        };
-                        let fit = plan_mirror_fit_oriented(
-                            plan[si].rect, modes_for, plan[si].transform.clone(),
-                        )
-                        plan[i2].rect = fit.rect
-                        plan[i2].enabled = fit.enabled
-                        plan[i2].refresh_hz = match fit.mode {
-                            .Some(m) => Option<f64>.Some(m.2.to_f64() / 1000.0),
-                            .None => Option<f64>.None,
+                        if logical {
+                            // GPU composition can fit any physical mode to the
+                            // source. Only RandR needs a compatible clone mode.
+                            plan[i2].rect = plan[si].rect
+                        } else {
+                            let modes_for = match modes.lookup(plan[i2].name.clone()) {
+                                .Some(list) => list,
+                                .None => [],
+                            };
+                            let fit = plan_mirror_fit_oriented(
+                                plan[si].rect, modes_for, plan[si].transform.clone(),
+                            )
+                            plan[i2].rect = fit.rect
+                            plan[i2].enabled = fit.enabled
+                            plan[i2].refresh_hz = match fit.mode {
+                                .Some(m) => Option<f64>.Some(m.2.to_f64() / 1000.0),
+                                .None => Option<f64>.None,
+                            }
                         }
                         // A mirror presents the source's desktop region: its
                         // own position and scale are shadowed.
@@ -741,6 +759,17 @@ pub fn plan_outputs_with_lid(
     closed: bool,
     saved: Vec<str>,
 ) -> Vec<OutputAssignment> {
+    plan_outputs_with_lid_in_space(outputs, patches, modes, closed, saved, false)
+}
+
+pub fn plan_outputs_with_lid_in_space(
+    outputs: Vec<BackendOutput>,
+    patches: Map<str, MonitorCfgPatch>,
+    modes: Map<str, Vec<(u32, u32, u32)>>,
+    closed: bool,
+    saved: Vec<str>,
+    logical: bool,
+) -> Vec<OutputAssignment> {
     let heads: Vec<LidOutputView> = []
     for o in outputs.view_of() {
         heads.push(LidOutputView {
@@ -761,7 +790,7 @@ pub fn plan_outputs_with_lid(
     }
     let suppressed = lid_suppressed_outputs(closed, heads, disabled, saved)
     let effective = lid_effective_patches(patches, suppressed)
-    plan_outputs(outputs, effective, modes)
+    plan_outputs_in_space(outputs, effective, modes, logical)
 }
 
 /// Insertion-sort `indices` by `(xs[i], names[i])`, stable on ties. This is the

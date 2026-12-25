@@ -86,7 +86,10 @@ int32_t wmwl_map(uint64_t handle, uint32_t win) {
         }
     }
     toplevel_configure_send(s);
+    int restored = s->wm_minimized;
+    s->wm_minimized = 0;
     toplevel_ext_map(s);
+    if (restored) toplevel_ext_state(s);
     mark_dirty(h);
     return 1;
 }
@@ -109,7 +112,10 @@ int32_t wmwl_unmap(uint64_t handle, uint32_t win) {
     stack_remove(s);
     s->wm_mapped = 0;
     s->drawable = 0;
-    toplevel_ext_unmap(s);
+    s->wm_minimized = 1;
+    toplevel_drag_surface_unmapped(s);
+    image_capture_toplevel_gone(h, s->id);
+    toplevel_ext_state(s);
     focus_clear_if(h, s);
     mark_dirty(h);
     return 1;
