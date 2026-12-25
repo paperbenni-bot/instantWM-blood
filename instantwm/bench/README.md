@@ -92,3 +92,27 @@ Without `INSTANTWM_STRICT_PERF=1` the throughput and round-trip tests still
 measure and print their counts (`# bench ...`, `# roundtrip ...`), but only
 functional assertions run. Raise a budget only together with a documented
 reason in `docs/RUNTIME-PERF.md`.
+
+## Visibility and tag lookup
+
+Run from `instantwm/` with the shared store.
+
+```sh
+BLOOD_CC=clang-19 blood bench --db ../.blood --samples 9 --warmup-ms 100 --min-ms 100 bench/tags_bench.blood
+```
+
+On Blood 0.0.23 at -O3, the 20-client visibility projection took a median
+215.4 ns versus 221,357 ns for the implementation from `3b1d9e2`. Both ran
+in one benchmark binary with an empty animation queue and consumed the
+window id, width, border and visibility of each result. The old path cloned
+the core state and searched the model for each client. The new path borrows
+the owning monitor during traversal and indexes live borders once. This
+measurement excludes drawing, IPC and host calls. The two tag lookups
+together took 2.44 ns versus 9.25 ns in separate runs cycling 21 tags.
+
+[The frame model](../runtime/visibility_model_tests.blood) requires exhaustive
+exploration of 128 combinations of fullscreen, overview, active transition,
+cached geometry, tag selection, sticky and hidden state. It checks both
+plans against expected entries for two monitors. The second monitor keeps
+a fullscreen window with stale animation data. Arbitrary monitor counts,
+protocol ordering and GPU rendering remain outside this model.
