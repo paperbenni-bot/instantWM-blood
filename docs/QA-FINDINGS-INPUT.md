@@ -121,9 +121,11 @@ compile against base.
    seam plus `wmwl_set_scroll_factor` valid/invalid handle returns and pure
    fixed-point encoding; host-internal factor readback is not observable
    without adding C test hooks. Existing C axis tests cover factor scaling.
-5. **`map_to_output`** is stored/fingerprinted (so changes trigger a reapply)
-   but the DRM host hook does not apply touch output mapping yet; touch
-   mapping remains a residual of the DRM input path.
+5. **`map_to_output`** is stored/fingerprinted and DRM touch mapping/transform
+   resolution is wired (selector precedence, LIBINPUT_OUTPUT_NAME fallback,
+   automatic sole-output/layout behavior, output rect/transform/scale mapping,
+   live config/output refresh). Real DRM/libinput hardware verification remains
+   TODO(hw) on this machine; native coverage is host-injected/pure-policy.
 6. **`PersistInput`** writes TOML only and does not mutate live state until
    reload, unlike `PersistConfig Set input.*` (live) and Rust's persisted input
    edit path; left unchanged to keep the existing persist module untouched.

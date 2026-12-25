@@ -89,12 +89,14 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
   `docs/RUST-PARITY-AUDIT-2.md` for the live checklist. Highlights:
   - DRM/KMS hardware verification (`TODO(hw)`) and hardware-dependent protocol
     paths (KMS gamma, DRM lease output handover, DRM modeset/transform/scale).
-  - Remaining protocol/parity items: dmabuf cursor capture export, cursor
-    capture snapshot scale/orientation policy, fractional output scale host
-    ABI, screenshot/capture orientation policy, parent tablet scaled coords,
-    `xdg_toplevel.move`/`resize` serials, tablet hardware verification,
-    DRM touch `map_to_output` wiring, portal visual prompt UX, residual
-    adversarial OPEN items in `docs/ADVERSARIAL-X11.md`/`docs/ADVERSARIAL-WAYLAND.md`.
+  - Remaining protocol/parity items: cursor capture snapshot
+    scale/orientation policy (UX), fractional output scale host ABI (integer
+    scale only), screenshot/capture orientation policy (UX), parent tablet
+    scaled-coordinate mapping (DRM/nested host), tablet hardware verification
+    (`TODO(hw)`), DRM touch `map_to_output` live config refresh / hardware
+    verification (`TODO(hw)`; mapping/transform semantics wired), portal visual
+    prompt UX, and residual adversarial OPEN items in
+    `docs/ADVERSARIAL-X11.md`/`docs/ADVERSARIAL-WAYLAND.md`.
   - TECH-DEBT W6 residual items and C-AUDIT deferred mirrors/waves.
   - UX/design questions collected in `docs/QA-FINDINGS*.md` awaiting user
     decisions (never encoded into tests before confirmation).
@@ -104,14 +106,15 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
 ## Verification
 
 - `BLOOD_CC=clang-19 blood check`
-- `BLOOD_CC=clang-19 blood test --engine vm` — **1531 picked, 989 executed,
-  989 passed, 0 failed, 542 refused** (Blood 0.0.22, commit `e42e4fa`).
+- `BLOOD_CC=clang-19 blood test --engine vm` — **1559 picked, 997 executed,
+  997 passed, 0 failed, 562 refused** (Blood 0.0.22, commit `bcf5b2c`).
 - `TMPDIR=/home/benjamin/stuff/.tmp xvfb-run -a -s "-screen 0 1280x800x24"
-  BLOOD_CC=clang-19 blood test --release --engine native` — **1531 picked,
-  1519 executed, 1519 passed, 0 failed, 12 refused**.
+  BLOOD_CC=clang-19 blood test --release --engine native` — **1559 picked,
+  1547 executed, 1547 passed, 0 failed, 12 refused** (one earlier rerun
+  reported one uncaptured transient failure; two subsequent full runs passed).
 - Benchmarks were refreshed against `d717177` (`README.md`/`docs/ITERATION.md`;
-  108,133 `.blood` lines then); current tree at `e42e4fa` has 110,192 `.blood`
-  lines and 56,999 hand-written C/host+harness lines (+49,780 generated).
+  108,133 `.blood` lines then); current tree is larger (new protocol/DRM
+  tests and host wiring merged after that snapshot).
 - `cd instantwm && BLOOD_CC=clang-19 blood build --release` — ok.
 - Counts move as tests are added; refused tests are VM-only tape/fuzz or
   native-only host tests as appropriate.

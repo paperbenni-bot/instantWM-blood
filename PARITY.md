@@ -923,7 +923,9 @@ rather than bincode.
   optional XI2 apply); DRM/libinput hardware verification TODO(hw); C host
   hotplug applies the last stored cfg until the next Blood reapply; nested host
   scroll factor has no query API (pure encoding + handle-return tested);
-  `map_to_output` is stored/fingerprinted but not applied to touch mapping;
+  `map_to_output` touch mapping/transform semantics are wired (selector
+  precedence + output rect/transform/scale + live refresh; hardware
+  verification TODO(hw));
   `PersistInput` remains disk-only until reload; live apply lands on the next
   runtime tick.
 
