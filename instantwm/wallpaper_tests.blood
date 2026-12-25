@@ -1,0 +1,597 @@
+namespace instantwm
+
+// Pure VM tests for the wallpaper lifecycle model and `swaybg` argv routing,
+// plus native process tests (real children, fake swaybg script, runtime IPC
+// integration). Native tests run under std.sys.Host and are refused by the VM
+// engine; no test requires a real swaybg binary.
+
+// ---------------------------------------------------------------------------
+// Pure VM tests: argv shape and state machine
+// ---------------------------------------------------------------------------
+
+test "wallpaper swaybg argv matches the Rust flag order" {
+    assert wallpaper_swaybg_argv("swaybg", "/tmp/wall one.png") == [
+        "swaybg", "-i", "/tmp/wall one.png", "-m", "fill",
+    ]
+    let parsed = wallpaper_request_path(["swaybg", "-i", "/tmp/wall one.png", "-m", "fill"])
+    match parsed {
+        .Some(path) => assert path == "/tmp/wall one.png",
+        .None => assert_unexpected("expected wallpaper path"),
+    }
+    // The old hand-built order put the path after the mode; it must not match.
+    assert wallpaper_request_path(["swaybg", "-i", "-m", "fill", "/tmp/w.png"]).is_none()
+    assert wallpaper_request_path(["swaybg", "-i", "/tmp/w.png", "-m", "stretch"]).is_none()
+    assert wallpaper_request_path(["swaybg", "-i", "/tmp/w.png"]).is_none()
+    assert wallpaper_request_path(["feh", "--bg-fill", "/tmp/w.png"]).is_none()
+    assert wallpaper_request_path([]).is_none()
+
+    assert wallpaper_argv("/tmp/w.png", "x11") == ["feh", "--bg-fill", "/tmp/w.png"]
+    assert wallpaper_argv("/tmp/w.png", "wayland") == [
+        "swaybg", "-i", "/tmp/w.png", "-m", "fill",
+    ]
+    assert wallpaper_argv("/tmp/w.png", "nested") == [
+        "swaybg", "-i", "/tmp/w.png", "-m", "fill",
+    ]
+    assert wallpaper_argv("/tmp/w.png", "wayland-drm") == [
+        "swaybg", "-i", "/tmp/w.png", "-m", "fill",
+    ]
+}
+
+test "wallpaper model coalesces pending requests to the latest" {
+    let model = WallpaperModel.new()
+    assert model.set("/tmp/first.png")
+    assert model.set("/tmp/second.png")
+    assert model.set("/tmp/third.png")
+    assert model.pending == Option<str>.Some("/tmp/third.png")
+    // Only the latest request is launched; obsolete ones never were.
+    match model.next_launch() {
+        .Launch { path, replace } => {
+            assert path == "/tmp/third.png"
+            assert replace.is_none()
+        }
+        .Idle => assert_unexpected("expected launch"),
+    }
+    assert model.pending.is_none()
+    assert model.next_launch() == WallpaperLaunch.Idle
+
+    model.launch_succeeded("/tmp/third.png", 11u64)
+    assert model.running == Option<u64>.Some(11u64)
+    assert model.running_path == "/tmp/third.png"
+
+    // A running helper is replaced only with the newest queued path.
+    assert model.set("/tmp/old.png")
+    assert model.set("/tmp/new.png")
+    match model.next_launch() {
+        .Launch { path, replace } => {
+            assert path == "/tmp/new.png"
+            assert replace == Option<u64>.Some(11u64)
+        }
+        .Idle => assert_unexpected("expected replacement launch"),
+    }
+    model.launch_succeeded("/tmp/new.png", 12u64)
+    assert model.running == Option<u64>.Some(12u64)
+    assert model.running_path == "/tmp/new.png"
+}
+
+test "wallpaper model keeps only the latest request queued during a launch" {
+    let model = WallpaperModel.new()
+    assert model.set("/tmp/inflight-first.png")
+    match model.next_launch() {
+        .Launch { path, replace } => {
+            assert path == "/tmp/inflight-first.png"
+            assert replace.is_none()
+        }
+        .Idle => assert_unexpected("expected first launch"),
+    }
+    // Requests arriving while the first spawn is in flight overwrite each other.
+    assert model.set("/tmp/inflight-obsolete.png")
+    assert model.set("/tmp/inflight-latest.png")
+    assert model.pending == Option<str>.Some("/tmp/inflight-latest.png")
+    model.launch_succeeded("/tmp/inflight-first.png", 5u64)
+    match model.next_launch() {
+        .Launch { path, replace } => {
+            assert path == "/tmp/inflight-latest.png"
+            assert replace == Option<u64>.Some(5u64)
+        }
+        .Idle => assert_unexpected("expected latest replacement"),
+    }
+    assert model.next_launch() == WallpaperLaunch.Idle
+}
+
+test "wallpaper model keeps the old helper when a replacement launch fails" {
+    let model = WallpaperModel.new()
+    assert model.set("/tmp/first.png")
+    let _ = model.next_launch()
+    model.launch_succeeded("/tmp/first.png", 7u64)
+
+    assert model.set("/tmp/broken.png")
+    match model.next_launch() {
+        .Launch { path, replace } => {
+            assert path == "/tmp/broken.png"
+            assert replace == Option<u64>.Some(7u64)
+        }
+        .Idle => assert_unexpected("expected launch"),
+    }
+    model.launch_failed()
+    assert model.launch_failures == 1u64
+    assert model.running == Option<u64>.Some(7u64)
+    assert model.running_path == "/tmp/first.png"
+    assert model.pending.is_none()
+    assert model.next_launch() == WallpaperLaunch.Idle
+}
+
+test "wallpaper model tracks exits and warns only for owned failures" {
+    let model = WallpaperModel.new()
+    assert model.set("/tmp/a.png")
+    let _ = model.next_launch()
+    model.launch_succeeded("/tmp/a.png", 20u64)
+    // An unrelated pid cannot clear the owned helper or produce a warning.
+    assert model.child_exited(99u64, .Code { code: 3u8 }).is_none()
+    assert model.running == Option<u64>.Some(20u64)
+    assert model.exit_count == 0u64
+    assert model.last_exit.is_none()
+
+    // A clean exit is tracked without a warning.
+    assert model.child_exited(20u64, .Code { code: 0u8 }).is_none()
+    assert model.running.is_none()
+    assert model.exit_count == 1u64
+    assert model.last_exit == Option<std.sys.Exit>.Some(.Code { code: 0u8 })
+    assert model.warning_count == 0u64
+    assert model.last_warning.is_none()
+
+    // Non-zero exit warns once.
+    assert model.set("/tmp/b.png")
+    let _ = model.next_launch()
+    model.launch_succeeded("/tmp/b.png", 21u64)
+    match model.child_exited(21u64, .Code { code: 2u8 }) {
+        .Some(message) => {
+            assert message == "wallpaper helper exited with exit status: 2"
+            assert model.last_warning == Option<str>.Some(message)
+        }
+        .None => assert_unexpected("expected nonzero exit warning"),
+    }
+    assert model.warning_count == 1u64
+    assert model.last_exit == Option<std.sys.Exit>.Some(.Code { code: 2u8 })
+    assert model.exit_count == 2u64
+
+    // Signal termination also warns; unknown pid after exit is ignored.
+    assert model.set("/tmp/c.png")
+    let _ = model.next_launch()
+    model.launch_succeeded("/tmp/c.png", 22u64)
+    match model.child_exited(22u64, .Signal { number: 9u8 }) {
+        .Some(message) => assert message == "wallpaper helper exited with signal: 9",
+        .None => assert_unexpected("expected signal exit warning"),
+    }
+    assert model.warning_count == 2u64
+    assert model.running.is_none()
+    assert model.child_exited(22u64, .Signal { number: 9u8 }).is_none()
+    assert model.exit_count == 3u64
+}
+
+test "wallpaper model shutdown rejects requests and times out once" {
+    let model = WallpaperModel.new()
+    assert model.set("/tmp/before.png")
+    let _ = model.next_launch()
+    model.launch_succeeded("/tmp/before.png", 30u64)
+    assert model.set("/tmp/pending.png")
+    let old = model.begin_shutdown(1000000u64, 100000000u64)
+    assert old == Option<u64>.Some(30u64)
+    assert model.stopped
+    assert model.running.is_none()
+    assert model.pending.is_none()
+    assert !model.set("/tmp/after.png")
+    assert model.pending.is_none()
+    assert model.next_launch() == WallpaperLaunch.Idle
+
+    assert model.shutdown_tick(50000000u64).is_none()
+    assert !model.shutdown_timeout
+    match model.shutdown_tick(101000000u64) {
+        .Some(message) => assert message == WALLPAPER_SHUTDOWN_TIMEOUT_MESSAGE,
+        .None => assert_unexpected("expected timeout warning"),
+    }
+    assert model.shutdown_timeout
+    assert model.shutdown_timeout_logged
+    assert model.warning_count == 1u64
+    // The deadline warning is emitted only once.
+    assert model.shutdown_tick(200000000u64).is_none()
+
+    // Finishing before the deadline records no timeout warning.
+    let clean = WallpaperModel.new()
+    let _ = clean.begin_shutdown(0u64, 100000000u64)
+    assert clean.shutdown_tick(50000000u64).is_none()
+    clean.shutdown_finished()
+    assert clean.shutdown_tick(200000000u64).is_none()
+    assert !clean.shutdown_timeout
+}
+
+// ---------------------------------------------------------------------------
+// Native tests: fake swaybg helper and runtime integration
+// ---------------------------------------------------------------------------
+
+fn wallpaper_fixture_write_script(
+    path: str, body: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let text = "#!/bin/sh\n${body}\n"
+    std.sys.write_text(path.clone(), text)?
+    let chmod = std.sys.command("chmod")
+    std.sys.arg(mut chmod, "+x")
+    std.sys.arg(mut chmod, path.clone())
+    let _ = std.sys.Process.run_status(chmod)?
+}
+
+fn wallpaper_fixture_read(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+fn wallpaper_fixture_wait_nonempty(path: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let rounds: u64 = 0
+    while rounds < 400u64 {
+        if wallpaper_fixture_read(path.clone()).len() > 0u64 { return true }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        rounds += 1u64
+    }
+    false
+}
+
+fn wallpaper_fixture_wait_contains(path: str, needle: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let rounds: u64 = 0
+    while rounds < 400u64 {
+        if wallpaper_fixture_read(path.clone()).contains(needle.clone()) { return true }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        rounds += 1u64
+    }
+    false
+}
+
+fn wallpaper_fixture_parse_pid(path: str) -> u64 needs { std.sys.Fs } {
+    let parsed = try {
+        Option<u64>.Some(std.num.parse_u64(wallpaper_fixture_read(path.clone()).trim())?)
+    } catch {
+        _ => Option<u64>.None,
+    }
+    match parsed {
+        .Some(pid) => pid,
+        .None => 0u64,
+    }
+}
+
+fn wallpaper_fixture_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 { return false }
+    let alive = try {
+        std.sys.Process.kill(pid, 0i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    alive
+}
+
+fn wallpaper_fixture_wait_gone(pid: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let rounds: u64 = 0
+    while rounds < 400u64 {
+        if !wallpaper_fixture_pid_alive(pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        rounds += 1u64
+    }
+    false
+}
+
+fn wallpaper_fixture_state() -> CoreState {
+    let m = Model.new()
+    let template: Vec<Tag> = [Tag { name: "1", icon: "" }, Tag { name: "2", icon: "" }]
+    m.monitors.push(Monitor.new(
+        1u64, 0i32, "DP-1", Rect { x: 0i32, y: 0i32, w: 1200i32, h: 700i32 }, template,
+    ))
+    m.selected_mon = 1u64
+    m.next_mon_id = 2u64
+    CoreState.new(move m, EffectiveConfig.defaults(Option<str>.None, Option<str>.None))
+}
+
+test "wallpaper process coalesces rapid requests and launches the latest argv" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("wallpaper")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = std.test.TempDir.join(tmp, "fake-swaybg")?
+        let log_path = std.test.TempDir.join(tmp, "launches")?
+        let pid_path = std.test.TempDir.join(tmp, "pid")?
+        wallpaper_fixture_write_script(script.clone(),
+            "printf '%s\\n' \"$$*\" >> '${log_path}'\nprintf '%s' \"$$$$\" > '${pid_path}'\nexec sleep 30\n",
+        )?
+        let proc = WallpaperProcess.new()
+        proc.program = Option<str>.Some(script.clone())
+        assert proc.set("/tmp/wall-first.png")
+        assert proc.set("/tmp/wall-second.png")
+        assert proc.set("/tmp/wall-latest.png")
+        assert proc.model.pending == Option<str>.Some("/tmp/wall-latest.png")
+        proc.tick()
+        assert wallpaper_fixture_wait_nonempty(pid_path.clone())
+        let launches = wallpaper_fixture_read(log_path.clone())
+        assert launches == "-i /tmp/wall-latest.png -m fill\n"
+        let pid = wallpaper_fixture_parse_pid(pid_path.clone())
+        assert pid > 0u64
+        assert wallpaper_fixture_pid_alive(pid)
+        assert proc.model.running == Option<u64>.Some(pid)
+        assert proc.model.running_path == "/tmp/wall-latest.png"
+        proc.close()
+        assert wallpaper_fixture_wait_gone(pid)
+    }
+}
+
+test "wallpaper replacement kills and reaps only the owned previous helper" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("wallrepl")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = std.test.TempDir.join(tmp, "fake-swaybg")?
+        wallpaper_fixture_write_script(script.clone(),
+            "printf '%s' \"$$$$\" > \"$$2.pid\"\nexec sleep 30\n",
+        )?
+        let first = std.test.TempDir.join(tmp, "first.png")?
+        let second = std.test.TempDir.join(tmp, "second.png")?
+        // Unrelated process that must survive replacement and shutdown.
+        let sleep_cmd = std.sys.command("sleep")
+        std.sys.arg(mut sleep_cmd, "30")
+        let unrelated = try {
+            std.sys.spawn_io(sleep_cmd, std.sys.SpawnOptions {
+                stdin: std.sys.StdinMode.Null,
+                stdout: std.sys.Stream.Null,
+                stderr: std.sys.Stream.Null,
+                own_group: true,
+                reset_sigpipe: true,
+            })?
+        } catch {
+            std.sys.IoError { .. } => return,
+        }
+        let unrelated_pid = std.sys.IoChild.pid(unrelated).to_u64()
+
+        let proc = WallpaperProcess.new()
+        proc.program = Option<str>.Some(script.clone())
+        assert proc.set(first.clone())
+        proc.tick()
+        let first_pid_path = "${first}.pid"
+        assert wallpaper_fixture_wait_nonempty(first_pid_path.clone())
+        let first_pid = wallpaper_fixture_parse_pid(first_pid_path.clone())
+        assert first_pid > 0u64
+        assert wallpaper_fixture_pid_alive(first_pid)
+
+        // A failed spawn keeps the old helper alive (Rust worker semantics).
+        proc.program = Option<str>.Some("/nonexistent/instantwm-swaybg-test")
+        assert proc.set("/tmp/unreachable-wallpaper.png")
+        proc.tick()
+        assert proc.model.launch_failures == 1u64
+        assert proc.model.running == Option<u64>.Some(first_pid)
+        assert wallpaper_fixture_pid_alive(first_pid)
+
+        // A successful replacement spawns new, kills/reaps old, keeps others.
+        proc.program = Option<str>.Some(script.clone())
+        assert proc.set(second.clone())
+        proc.tick()
+        let second_pid_path = "${second}.pid"
+        assert wallpaper_fixture_wait_nonempty(second_pid_path.clone())
+        let second_pid = wallpaper_fixture_parse_pid(second_pid_path.clone())
+        assert second_pid > 0u64
+        assert second_pid != first_pid
+        assert wallpaper_fixture_wait_gone(first_pid)
+        assert wallpaper_fixture_pid_alive(second_pid)
+        assert wallpaper_fixture_pid_alive(unrelated_pid)
+        assert proc.model.running == Option<u64>.Some(second_pid)
+
+        proc.close()
+        assert wallpaper_fixture_wait_gone(second_pid)
+        assert wallpaper_fixture_pid_alive(unrelated_pid)
+        std.sys.IoChild.abort(move unrelated)
+    }
+}
+
+test "wallpaper exited helper is reaped and failures log a warning" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("wallexit")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = std.test.TempDir.join(tmp, "fake-swaybg")?
+        let fail_path = std.test.TempDir.join(tmp, "fail.png")?
+        let ok_path = std.test.TempDir.join(tmp, "ok.png")?
+        // Exit status depends on the wallpaper argument path.
+        wallpaper_fixture_write_script(script.clone(),
+            "case \"$$2\" in *fail.png) printf '%s' \"$$$$\" > \"$$2.pid\"; exit 3;; esac\nprintf '%s' \"$$$$\" > \"$$2.pid\"\nexit 0\n",
+        )?
+        let proc = WallpaperProcess.new()
+        proc.program = Option<str>.Some(script.clone())
+        assert proc.set(fail_path.clone())
+        proc.tick()
+        let fail_pid_path = "${fail_path}.pid"
+        assert wallpaper_fixture_wait_nonempty(fail_pid_path.clone())
+        let fail_pid = wallpaper_fixture_parse_pid(fail_pid_path.clone())
+        assert fail_pid > 0u64
+        let rounds: u64 = 0
+        while rounds < 400u64 && proc.model.exit_count == 0u64 {
+            proc.tick()
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            rounds += 1u64
+        }
+        assert proc.model.exit_count == 1u64
+        assert proc.model.last_exit == Option<std.sys.Exit>.Some(.Code { code: 3u8 })
+        assert proc.model.warning_count == 1u64
+        match proc.model.last_warning {
+            .Some(message) => assert message == "wallpaper helper exited with exit status: 3",
+            .None => assert_unexpected("expected exit warning"),
+        }
+        assert proc.model.running.is_none()
+        assert wallpaper_fixture_wait_gone(fail_pid)
+
+        // Clean exit is reaped without another warning.
+        assert proc.set(ok_path.clone())
+        proc.tick()
+        let ok_pid_path = "${ok_path}.pid"
+        assert wallpaper_fixture_wait_nonempty(ok_pid_path.clone())
+        let more: u64 = 0
+        while more < 400u64 && proc.model.exit_count < 2u64 {
+            proc.tick()
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            more += 1u64
+        }
+        assert proc.model.exit_count == 2u64
+        assert proc.model.last_exit == Option<std.sys.Exit>.Some(.Code { code: 0u8 })
+        assert proc.model.warning_count == 1u64
+        assert proc.model.running.is_none()
+        proc.close()
+    }
+}
+
+test "missing wallpaper helper logs and keeps the manager usable" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("wallmissing")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = std.test.TempDir.join(tmp, "fake-swaybg")?
+        let pid_path = std.test.TempDir.join(tmp, "pid")?
+        wallpaper_fixture_write_script(script.clone(),
+            "printf '%s' \"$$$$\" > '${pid_path}'\nexec sleep 30\n",
+        )?
+        let proc = WallpaperProcess.new()
+        proc.program = Option<str>.Some("/nonexistent/instantwm-swaybg-test")
+        assert proc.set("/tmp/missing.png")
+        proc.tick()
+        assert proc.model.launch_failures == 1u64
+        assert proc.model.running.is_none()
+        assert proc.model.pending.is_none()
+        // A later valid request still works after the failed launch.
+        proc.program = Option<str>.Some(script.clone())
+        assert proc.set("/tmp/recovered.png")
+        proc.tick()
+        assert wallpaper_fixture_wait_nonempty(pid_path.clone())
+        let pid = wallpaper_fixture_parse_pid(pid_path.clone())
+        assert pid > 0u64
+        assert proc.model.running == Option<u64>.Some(pid)
+        proc.close()
+        assert wallpaper_fixture_wait_gone(pid)
+    }
+}
+
+test "wallpaper shutdown reaps a cooperative helper within the deadline" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("wallshut")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = std.test.TempDir.join(tmp, "fake-swaybg")?
+        let pid_path = std.test.TempDir.join(tmp, "pid")?
+        wallpaper_fixture_write_script(script.clone(),
+            "printf '%s' \"$$$$\" > '${pid_path}'\nexec sleep 30\n",
+        )?
+        let proc = WallpaperProcess.new()
+        proc.program = Option<str>.Some(script.clone())
+        assert proc.set("/tmp/shutdown.png")
+        proc.tick()
+        assert wallpaper_fixture_wait_nonempty(pid_path.clone())
+        let pid = wallpaper_fixture_parse_pid(pid_path.clone())
+        assert pid > 0u64
+        let started = std.sys.Clock.now()
+        let warnings = WallpaperProcess.shutdown_with_timeout(move proc, WALLPAPER_SHUTDOWN_TIMEOUT_NS)
+        let elapsed = std.sys.Clock.now() - started
+        assert warnings.is_empty()
+        assert elapsed < 500000000u64
+        assert wallpaper_fixture_wait_gone(pid)
+    }
+}
+
+test "wallpaper shutdown timeout logs once and force-reaps a stubborn helper" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("wallstub")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = std.test.TempDir.join(tmp, "fake-swaybg")?
+        let pid_path = std.test.TempDir.join(tmp, "pid")?
+        wallpaper_fixture_write_script(script.clone(),
+            "trap '' TERM\nprintf '%s' \"$$$$\" > '${pid_path}'\nwhile true; do sleep 1; done\n",
+        )?
+        let proc = WallpaperProcess.new()
+        proc.program = Option<str>.Some(script.clone())
+        assert proc.set("/tmp/stubborn.png")
+        proc.tick()
+        assert wallpaper_fixture_wait_nonempty(pid_path.clone())
+        let pid = wallpaper_fixture_parse_pid(pid_path.clone())
+        assert pid > 0u64
+        assert wallpaper_fixture_pid_alive(pid)
+        let timeout_ns = 50000000u64
+        let started = std.sys.Clock.now()
+        let warnings = WallpaperProcess.shutdown_with_timeout(move proc, timeout_ns)
+        let elapsed = std.sys.Clock.now() - started
+        assert warnings.len() == 1u64
+        assert warnings[0] == WALLPAPER_SHUTDOWN_TIMEOUT_MESSAGE
+        assert elapsed >= 30000000u64
+        assert elapsed < 1000000000u64
+        assert wallpaper_fixture_wait_gone(pid)
+    }
+}
+
+test "IPC wallpaper route coalesces into the runtime manager and launches latest" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let tmp = std.test.TempDir.with_prefix("wallipc")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = std.test.TempDir.join(tmp, "fake-swaybg")?
+        let log_path = std.test.TempDir.join(tmp, "launches")?
+        let pid_path = std.test.TempDir.join(tmp, "pid")?
+        wallpaper_fixture_write_script(script.clone(),
+            "printf '%s\\n' \"$$*\" >> '${log_path}'\nprintf '%s' \"$$$$\" > '${pid_path}'\nexec sleep 30\n",
+        )?
+        let rt = Runtime.new(wallpaper_fixture_state(), StatusSource.new(), IpcServer.empty())
+        rt.ipc_server.backend_name = "wayland"
+        rt.wallpaper.program = Option<str>.Some(script.clone())
+
+        // Route three rapid IPC Wallpaper requests exactly as ipc_poll does.
+        let (r1, fx1) = route_command_with(mut rt.state, .Wallpaper("/tmp/ipc-first.png"), "wayland")
+        match r1 { .Message(msg) => assert msg.contains("/tmp/ipc-first.png"), other => assert_unreachable(other) }
+        for e in fx1.view_of() { rt.ipc_server.pending_effects.push(e.clone()) }
+        let (r2, fx2) = route_command_with(mut rt.state, .Wallpaper("/tmp/ipc-second.png"), "nested")
+        match r2 { .Message(msg) => assert msg.contains("/tmp/ipc-second.png"), other => assert_unreachable(other) }
+        for e in fx2.view_of() { rt.ipc_server.pending_effects.push(e.clone()) }
+        let (r3, fx3) = route_command_with(mut rt.state, .Wallpaper("/tmp/ipc-latest.png"), "wayland-drm")
+        match r3 { .Message(msg) => assert msg.contains("/tmp/ipc-latest.png"), other => assert_unreachable(other) }
+        for e in fx3.view_of() { rt.ipc_server.pending_effects.push(e.clone()) }
+
+        tick_ipc(mut rt)
+        assert rt.ipc_server.pending_effects.is_empty()
+        assert rt.wallpaper.model.pending == Option<str>.Some("/tmp/ipc-latest.png")
+        tick_wallpaper(mut rt)
+        assert wallpaper_fixture_wait_nonempty(pid_path.clone())
+        let launches = wallpaper_fixture_read(log_path.clone())
+        assert launches == "-i /tmp/ipc-latest.png -m fill\n"
+        let pid = wallpaper_fixture_parse_pid(pid_path.clone())
+        assert pid > 0u64
+        assert wallpaper_fixture_pid_alive(pid)
+        assert rt.wallpaper.model.running == Option<u64>.Some(pid)
+
+        // Session exit stops/reaps the owned helper.
+        Runtime.close(move rt)
+        assert wallpaper_fixture_wait_gone(pid)
+    }
+}
+
+test "X11 IPC wallpaper request stays a direct feh spawn" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let (resp, effects) = route_command_with(
+            mut wallpaper_fixture_state(), .Wallpaper("/tmp/x11-wall.png"), "x11",
+        )
+        match resp {
+            .Message(msg) => assert msg.contains("/tmp/x11-wall.png"),
+            other => assert_unreachable(other),
+        }
+        assert effects.len() == 1u64
+        match effects[0].clone() {
+            .Spawn { argv } => assert argv == ["feh", "--bg-fill", "/tmp/x11-wall.png"],
+            other => assert_unreachable_effect(other),
+        }
+        // The runtime interception only consumes exact swaybg shapes.
+        let rt = Runtime.new(wallpaper_fixture_state(), StatusSource.new(), IpcServer.empty())
+        let kept = intercept_wallpaper_spawns(mut rt, effects.clone())
+        assert kept.len() == 1u64
+        assert rt.wallpaper.model.pending.is_none()
+        match kept[0].clone() {
+            .Spawn { argv } => assert argv == ["feh", "--bg-fill", "/tmp/x11-wall.png"],
+            other => assert_unreachable_effect(other),
+        }
+        Runtime.close(move rt)
+    }
+}

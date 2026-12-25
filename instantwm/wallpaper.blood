@@ -1,0 +1,396 @@
+namespace instantwm
+
+// Wallpaper helper lifecycle, ported from Rust
+// `src/backend/wayland/wallpaper.rs`.
+//
+// Wayland/DRM/nested sessions own at most one `swaybg -i <path> -m fill`
+// helper. Requests coalesce to a single latest pending path; only the runtime
+// tick launches it, so rapid IPC wallpaper commands never launch obsolete
+// helpers. Replacing a running helper spawns the new child first (Rust worker
+// semantics), then kills and reaps only the previously owned child. Exits are
+// polled from the tick, failed helpers log a warning, and shutdown stops the
+// owned helper with a bounded wait before forcing a kill/reap.
+//
+// X11 keeps its Rust fire-and-forget `feh --bg-fill` spawn; `wallpaper_argv`
+// in wm/desktop.blood is the shared argv builder for both backends.
+
+pub const WALLPAPER_HELPER: str = "swaybg"
+pub const WALLPAPER_MODE: str = "fill"
+pub const WALLPAPER_SHUTDOWN_TIMEOUT_NS: u64 = 1000000000
+pub const WALLPAPER_SHUTDOWN_TIMEOUT_MESSAGE: str = "wallpaper worker did not stop before the shutdown deadline"
+
+/// The `swaybg` argv shape shared with IPC routing and runtime interception.
+pub fn wallpaper_swaybg_argv(program: str, path: str) -> Vec<str> {
+    [program.clone(), "-i", path.clone(), "-m", WALLPAPER_MODE.clone()]
+}
+
+/// Extract the wallpaper path from an exact `swaybg -i <path> -m fill` spawn
+/// effect. Other spawns (including X11 `feh --bg-fill`) stay normal effects.
+pub fn wallpaper_request_path(argv: Vec<str>) -> Option<str> {
+    if argv.len() != 5u64 { return Option<str>.None }
+    if argv[0] != WALLPAPER_HELPER { return Option<str>.None }
+    if argv[1] != "-i" || argv[3] != "-m" || argv[4] != WALLPAPER_MODE {
+        return Option<str>.None
+    }
+    Option<str>.Some(argv[2].clone())
+}
+
+/// Pure success predicate for `std::process::ExitStatus::success()`.
+pub fn wallpaper_exit_success(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+/// Human-readable exit description for the warning line (Rust logs the
+/// Display form of `ExitStatus`).
+pub fn wallpaper_exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit status: ${code}",
+        .Signal { number } => "signal: ${number}",
+        .Unknown => "unknown status",
+    }
+}
+
+/// What the host should do next for the model: launch the latest pending
+/// request (optionally replacing the currently running helper id) or idle.
+@derive(std.Eq, std.Show)
+pub enum WallpaperLaunch {
+    Idle,
+    Launch { path: str, replace: Option<u64> },
+}
+
+/// Pure lifecycle model for one wallpaper helper owner.
+pub struct WallpaperModel {
+    /// Latest unlaunched request. Intermediate requests are overwritten.
+    pub pending: Option<str>,
+    /// Owned running helper id (host pid), if any.
+    pub running: Option<u64>,
+    pub running_path: str,
+    pub stopped: bool,
+    pub last_exit: Option<std.sys.Exit>,
+    pub exit_count: u64,
+    pub launch_failures: u64,
+    pub warning_count: u64,
+    pub last_warning: Option<str>,
+    pub shutdown_deadline_ns: Option<u64>,
+    pub shutdown_timeout: bool,
+    pub shutdown_timeout_logged: bool,
+}
+
+pub fn WallpaperModel.new() -> WallpaperModel {
+    WallpaperModel {
+        pending: Option<str>.None,
+        running: Option<u64>.None,
+        running_path: "",
+        stopped: false,
+        last_exit: Option<std.sys.Exit>.None,
+        exit_count: 0u64,
+        launch_failures: 0u64,
+        warning_count: 0u64,
+        last_warning: Option<str>.None,
+        shutdown_deadline_ns: Option<u64>.None,
+        shutdown_timeout: false,
+        shutdown_timeout_logged: false,
+    }
+}
+
+/// Queue a replacement. Returns false once shutdown has begun (Rust's
+/// "wallpaper worker stopped" rejection).
+pub fn WallpaperModel.set(mut m: WallpaperModel, path: str) -> bool {
+    if m.stopped { return false }
+    m.pending = Option<str>.Some(path.clone())
+    true
+}
+
+/// Take the latest pending request for launch. Obsolete queued requests were
+/// overwritten and are never returned.
+pub fn WallpaperModel.next_launch(mut m: WallpaperModel) -> WallpaperLaunch {
+    if m.stopped { return WallpaperLaunch.Idle }
+    let path = match m.pending.take() {
+        .Some(path) => path,
+        .None => return WallpaperLaunch.Idle,
+    }
+    let replace = m.running
+    WallpaperLaunch.Launch { path, replace }
+}
+
+/// The new helper started successfully; it replaces any prior owned child.
+pub fn WallpaperModel.launch_succeeded(mut m: WallpaperModel, path: str, pid: u64) {
+    m.running = Option<u64>.Some(pid)
+    m.running_path = path.clone()
+}
+
+/// The new helper failed to spawn. Like the Rust worker, the old helper stays
+/// alive and the failed pending request is consumed.
+pub fn WallpaperModel.launch_failed(mut m: WallpaperModel) {
+    m.launch_failures += 1u64
+}
+
+/// Account for an owned helper exit. Unknown pids are ignored (an unrelated
+/// process can never clear or warn for the owned helper). Returns the warning
+/// line for a non-zero/signal exit.
+pub fn WallpaperModel.child_exited(
+    mut m: WallpaperModel, pid: u64, exit: std.sys.Exit,
+) -> Option<str> {
+    match m.running {
+        .Some(current) => if current != pid { return Option<str>.None },
+        .None => return Option<str>.None,
+    }
+    m.running = Option<u64>.None
+    m.running_path = ""
+    m.last_exit = Option<std.sys.Exit>.Some(exit)
+    m.exit_count += 1u64
+    if wallpaper_exit_success(exit) { return Option<str>.None }
+    let message = "wallpaper helper exited with ${wallpaper_exit_text(exit)}"
+    m.warning_count += 1u64
+    m.last_warning = Option<str>.Some(message.clone())
+    Option<str>.Some(message)
+}
+
+/// Begin shutdown: reject future requests, drop pending work and arm the
+/// bounded deadline. Returns the previously owned helper id so the host can
+/// stop only that process.
+pub fn WallpaperModel.begin_shutdown(
+    mut m: WallpaperModel, now_ns: u64, timeout_ns: u64,
+) -> Option<u64> {
+    if m.stopped { return Option<u64>.None }
+    m.stopped = true
+    m.pending = Option<str>.None
+    let old = m.running
+    m.running = Option<u64>.None
+    m.running_path = ""
+    m.shutdown_deadline_ns = Option<u64>.Some(now_ns.saturating_add(timeout_ns))
+    m.shutdown_timeout = false
+    m.shutdown_timeout_logged = false
+    old
+}
+
+/// Report the shutdown deadline once when it expires without the helper
+/// stopping.
+pub fn WallpaperModel.shutdown_timed_out(mut m: WallpaperModel) -> str {
+    m.shutdown_timeout = true
+    m.shutdown_timeout_logged = true
+    m.warning_count += 1u64
+    m.last_warning = Option<str>.Some(WALLPAPER_SHUTDOWN_TIMEOUT_MESSAGE.clone())
+    WALLPAPER_SHUTDOWN_TIMEOUT_MESSAGE.clone()
+}
+
+/// Pure deadline check: returns the warning once at/after the deadline.
+pub fn WallpaperModel.shutdown_tick(mut m: WallpaperModel, now_ns: u64) -> Option<str> {
+    if !m.stopped || m.shutdown_timeout_logged { return Option<str>.None }
+    match m.shutdown_deadline_ns {
+        .Some(deadline) => if now_ns < deadline { return Option<str>.None },
+        .None => return Option<str>.None,
+    }
+    Option<str>.Some(WallpaperModel.shutdown_timed_out(mut m))
+}
+
+pub fn WallpaperModel.shutdown_finished(mut m: WallpaperModel) {
+    m.shutdown_deadline_ns = Option<u64>.None
+}
+
+/// Host process manager: linear `IoChild` handles in a linear-element Vec
+/// (Blood cannot store a linear child directly in a plain field).
+pub struct WallpaperProcess {
+    pub model: WallpaperModel,
+    pub children: Vec<std.sys.IoChild>,
+    /// Helper program override for tests/embedding; None resolves `swaybg`.
+    pub program: Option<str>,
+}
+
+pub fn WallpaperProcess.new() -> WallpaperProcess {
+    WallpaperProcess {
+        model: WallpaperModel.new(),
+        children: std.Vec.new_linear<std.sys.IoChild>(),
+        program: Option<str>.None,
+    }
+}
+
+pub fn WallpaperProcess.set(mut p: WallpaperProcess, path: str) -> bool {
+    WallpaperModel.set(mut p.model, path)
+}
+
+pub fn WallpaperProcess.helper_program(p: WallpaperProcess) -> str {
+    match p.program {
+        .Some(program) => program.clone(),
+        .None => WALLPAPER_HELPER.clone(),
+    }
+}
+
+/// Poll owned helpers for exits and launch the latest pending request.
+fn spawn_wallpaper_helper(program: str, path: str) -> Option<std.sys.IoChild> needs { std.sys.Host } {
+    let argv = wallpaper_swaybg_argv(program, path)
+    let cmd = std.sys.command(program)
+    let i: u64 = 1
+    while i < argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+        i += 1
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: Option<std.sys.IoChild> = try {
+        Option<std.sys.IoChild>.Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { kind, path: error_path } => {
+            log_error("failed to launch wallpaper: ${std.sys.IoKind.message(kind)} (${error_path})")
+            Option<std.sys.IoChild>.None
+        }
+    }
+    child
+}
+
+/// Kill and reap every owned helper (replacement/unexpected-exit cleanup).
+/// `IoChild.abort` signals only the owned process group and reaps it.
+fn stop_owned_children(mut p: WallpaperProcess) needs { std.sys.Process } {
+    while !p.children.is_empty_linear() {
+        let popped: Option<std.sys.IoChild> = try {
+            Option<std.sys.IoChild>.Some(p.children.pop_linear()?)
+        } catch {
+            std.NotFound { .. } => Option<std.sys.IoChild>.None,
+        }
+        match popped {
+            .Some(child) => std.sys.IoChild.abort(move child),
+            .None => break,
+        }
+    }
+}
+
+fn reap_exited_children(mut p: WallpaperProcess) needs { std.sys.Host } {
+    let count = p.children.len_linear()
+    let i: u64 = 0
+    while i < count {
+        let popped: Option<std.sys.IoChild> = try {
+            Option<std.sys.IoChild>.Some(p.children.pop_linear()?)
+        } catch {
+            std.NotFound { .. } => Option<std.sys.IoChild>.None,
+        }
+        match popped {
+            .Some(child) => {
+                let pid = std.sys.IoChild.pid(child).to_u64()
+                let wait: Option<std.sys.Exit> = try {
+                    std.sys.IoChild.try_wait(mut child)?
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        log_warn("wallpaper helper wait failed: ${std.sys.IoKind.message(kind)} (${path})")
+                        Option<std.sys.Exit>.Some(std.sys.Exit.Unknown)
+                    }
+                }
+                match wait {
+                    .Some(exit) => {
+                        // Release the handle/pipes and any surviving owned group
+                        // members after the leader exited.
+                        std.sys.IoChild.abort(move child)
+                        match WallpaperModel.child_exited(mut p.model, pid, exit) {
+                            .Some(message) => log_warn(message),
+                            .None => {}
+                        }
+                    }
+                    .None => p.children.push_linear(move child),
+                }
+            }
+            .None => break,
+        }
+        i += 1u64
+    }
+}
+
+/// One runtime tick: reap exited helpers (warning on failures), then launch
+/// the latest pending request if any. Spawning and replacement never block the
+/// event loop; the old child is killed/reaped only after the new spawn
+/// succeeds, matching the Rust worker's replace semantics.
+pub fn WallpaperProcess.tick(mut p: WallpaperProcess) needs { std.sys.Host } {
+    reap_exited_children(mut p)
+    if p.model.stopped { return }
+    let decision = WallpaperModel.next_launch(mut p.model)
+    match decision {
+        .Idle => {}
+        .Launch { path, replace } => {
+            let _ = replace
+            let program = WallpaperProcess.helper_program(p)
+            match spawn_wallpaper_helper(program, path) {
+                .Some(child) => {
+                    let pid = std.sys.IoChild.pid(child).to_u64()
+                    stop_owned_children(mut p)
+                    p.children.push_linear(move child)
+                    WallpaperModel.launch_succeeded(mut p.model, path, pid)
+                }
+                .None => WallpaperModel.launch_failed(mut p.model),
+            }
+        }
+    }
+}
+
+/// Stop and reap the owned helper with a bounded wait. Returns warning lines
+/// for the caller to log; the runtime loop logs them, while Runtime.close
+/// discards them as a last-resort cleanup path.
+pub fn WallpaperProcess.shutdown_with_timeout(
+    move p: WallpaperProcess, timeout_ns: u64,
+) -> Vec<str> needs { std.sys.Process } {
+    let model = move p.model
+    let children = move p.children
+    let program = move p.program
+    let _ = program
+    let _ = WallpaperModel.begin_shutdown(mut model, 0u64, timeout_ns)
+    let warnings: Vec<str> = []
+    for child in move children {
+        let pid = std.sys.IoChild.pid(child)
+        // Ask the owned helper to exit, then wait only up to the deadline.
+        let signalled = try {
+            std.sys.Process.kill(pid.to_u64(), 15i32)?
+            true
+        } catch {
+            std.os.Errno { .. } => false
+        }
+        let _ = signalled
+        let wait: Option<std.sys.Exit> = try {
+            std.sys.IoChild.wait_within(mut child, timeout_ns)?
+        } catch {
+            std.sys.IoError { .. } => Option<std.sys.Exit>.None
+        }
+        match wait {
+            .Some(exit) => {
+                let _ = exit
+                std.sys.IoChild.abort(move child)
+            }
+            .None => {
+                let message = match WallpaperModel.shutdown_tick(mut model, timeout_ns) {
+                    .Some(message) => message,
+                    .None => WallpaperModel.shutdown_timed_out(mut model),
+                }
+                warnings.push(message.clone())
+                // Deadline expired: force-kill the owned process group and reap.
+                std.sys.IoChild.abort(move child)
+            }
+        }
+    }
+    WallpaperModel.shutdown_finished(mut model)
+    warnings
+}
+
+/// Consume the manager (Runtime.close): bounded stop/reap of any owned helper.
+pub fn WallpaperProcess.close(move p: WallpaperProcess) needs { std.sys.Process } {
+    let _ = WallpaperProcess.shutdown_with_timeout(move p, WALLPAPER_SHUTDOWN_TIMEOUT_NS)
+}
+
+/// Convert exact `swaybg -i <path> -m fill` spawn effects into queued model
+/// requests. All other effects (including X11 `feh`) pass through unchanged.
+pub fn intercept_wallpaper_spawns(mut rt: Runtime, fx: Vec<Effect>) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    for e in fx.view_of() {
+        match e.clone() {
+            .Spawn { argv } => match wallpaper_request_path(argv) {
+                .Some(path) => { let _ = WallpaperProcess.set(mut rt.wallpaper, path) },
+                .None => out.push(e.clone()),
+            },
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}

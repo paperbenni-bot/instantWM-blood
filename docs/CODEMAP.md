@@ -80,7 +80,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `wm/floating.blood` | floating/snap/fullscreen/maximize transitions, scratchpad geometry/promote/hide/show/restore | edge scratchpad slide-out pending state |
 | `wm/overview.blood` | overview card layout/order/navigation/projection | projects all tags of selected monitor |
 | `wm/menus.blood` | instantMENU command/input models, window switcher, layout chooser, property editor, tray menu specs | external process spec builders |
-| `wm/desktop.blood` | exec/autostart, monitor snapshots/hooks, wallpaper argv, TOML persist edits, config reload | host process spawning delegated to runtime |
+| `wm/desktop.blood` | exec/autostart, monitor snapshots/hooks, wallpaper argv (`feh`/`swaybg` shape shared with `wallpaper.blood`), TOML persist edits, config reload | host process spawning delegated to runtime |
 
 ### Configuration
 
@@ -102,6 +102,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `runtime/runtime.blood` | `Runtime` struct, event loop `run`, `handle_event`, `apply_effects`, menu process wiring, tray/dbus change application, animation queue, monitor reconcile, startup/reload side effects, `portal_trigger_fingerprint`/`sync_portal_trigger_grabs` | central dispatch; largest file |
 | `runtime/mouse_runtime.blood` | hover-offer state machine, resize/title/tag drags, floating drag geometry, tag/bar hit resolution, sloppy focus, overlays | pure policy + runtime helpers |
 | `runtime/menu_process.blood` | external instantmenu process lifecycle (spawn/read/write/reap) | tested natively |
+| `wallpaper.blood` | Wayland/DRM/nested wallpaper helper lifecycle: pure `WallpaperModel` (coalesce latest, replace/exit/timeout) + tick-driven `WallpaperProcess` owning one `swaybg -i <path> -m fill`; IPC spawn interception and runtime shutdown | pure VM + native fake-swaybg tests in `wallpaper_tests.blood` |
 | `ipc/ipc.blood` | wire types (`IpcCommand`, `Response`, snapshots), JSON encode/decode, version check, read-only `handle_query` | JSON shape is a stable external contract |
 | `ipc/ipc_server.blood` | Unix socket bind/adopt/poll, request routing onto model/actions/config/persist, test commands | linear FDs; bounded per tick |
 | `ipc/ctl.blood` | `instantwmctl` argv parse, socket request, response text/JSON formatting | CLI flags/action names stable |

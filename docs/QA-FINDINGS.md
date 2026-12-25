@@ -431,6 +431,12 @@ scratchpad content width/height 954x622).
   `/home/benjamin/stuff/.tmp/borders_vm.log`,
   `/home/benjamin/stuff/.tmp/borders_native.log`.
 
+### Wallpaper lifecycle follow-up (`wt/wallpaper`, base `7d0c834`, Blood 0.0.22)
+
+- **Wayland/DRM/nested:** IPC `wallpaper` now routes into the runtime `WallpaperProcess` manager (`instantwm/wallpaper.blood`): rapid requests coalesce to one latest pending path, the tick launches exactly `swaybg -i <path> -m fill`, replacement spawns the new helper then kills/reaps only the owned previous helper (failed spawn keeps the old helper alive), helper exits are reaped with `wallpaper helper exited with ...` warnings on failure, missing swaybg logs `failed to launch wallpaper` without crashing, and session exit stops/reaps the helper with a 1 s bounded wait (TERM, timeout warning, forced owned-group kill).
+- **X11:** remains a direct detached `feh --bg-fill <path>` spawn matching Rust's external setter; UX residual to review: unlike Rust's shared `reap_child_async`, Blood's detached spawn path does not wait, so a short-lived `feh` can remain a zombie until WM exit. Rust has no wallpaper config field or named action; none added.
+- **UX sanity:** repeated rapid `instantwmctl wallpaper <path>` changes in a nested/DRM session leave one swaybg child on the latest path; switching wallpapers stops the previous helper; deleting swaybg leaves the WM running with an error log and the next request recovers once the binary exists. Native tests use a temp fake-swaybg script (no real swaybg needed).
+
 ## 5. Environment / cleanup
 
 All QA rigs (`x11_rig.sh`, `wl_rig.sh`) were stopped after capture; Xvfb
