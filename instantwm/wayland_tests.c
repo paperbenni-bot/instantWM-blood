@@ -4281,6 +4281,23 @@ int32_t wmwl_test_presentation_hide(uint64_t handle) {
     if (!s->wm_mapped || s->wm_presentation_hidden || s->wm_minimized) goto out;
     if (!capture_scene_rgba(h, 60, 50, 1, 1, restored)) goto out;
     if (abs(restored[0] - shown[0]) + abs(restored[1] - shown[1]) + abs(restored[2] - shown[2]) > 6) goto out;
+    /* Simulate an XWayland window first associated while its tag is
+     * hidden. Returning to the tag must link it exactly once. */
+    if (h->xwl.win_count >= XWL_MAX_WINDOWS) goto out;
+    XwlWindow *late = &h->xwl.wins[h->xwl.win_count++];
+    *late = (XwlWindow){ .id = mw.win, .managed = 1, .mapped = 1 };
+    int ok = wmwl_set_presented(handle, mw.win, 0) && late->presentation_hidden;
+    stack_remove(s);
+    s->wm_mapped = 0;
+    late->surface = s;
+    ok = ok && wmwl_set_presented(handle, mw.win, 1) && s->in_stack &&
+         wmwl_set_presented(handle, mw.win, 1) && !late->presentation_hidden;
+    h->xwl.win_count--;
+    *late = (XwlWindow){0};
+    if (!ok || wmwl_test_scene_window_at(handle, 60, 50) != mw.win) goto out;
+    if (!wmwl_unmap(handle, mw.win) || !wmwl_set_presented(handle, mw.win, 0)) goto out;
+    if (wmwl_set_presented(handle, mw.win, 1) || !s->wm_minimized || s->wm_mapped ||
+        s->wm_presentation_hidden || s->in_stack) goto out;
     rc = 1;
 out:
     if (buf != NULL) wl_buffer_destroy(buf);

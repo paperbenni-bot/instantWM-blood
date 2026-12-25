@@ -135,24 +135,23 @@ int32_t wmwl_set_presented(uint64_t handle, uint32_t win, int32_t visible) {
     if (h == NULL) return 0;
     int show = visible != 0;
     XwlWindow *xw = xwl_win_by_id(h, win);
+    WmwlSurface *s;
     if (xw != NULL) {
         xw->presentation_hidden = !show;
-        WmwlSurface *s = xw->surface;
-        if (s == NULL) { mark_dirty(h); return 1; }
-        if (!show && h->focused == s) focus_clear_if(h, s);
-        s->wm_presentation_hidden = !show;
-        s->wm_mapped = show;
-        if (show && s->buffer != NULL && !s->drawable) {
-            s->drawable = 1;
-            struct wl_resource *out_res = output_res_for_client(h, surface_client(s));
-            if (out_res != NULL) wl_surface_send_enter(s->resource, out_res);
-            push_event(h, event_new(WM_EVENT_EXPOSE, s->id));
-        }
-        mark_dirty(h);
-        return 1;
+        s = xw->surface;
+        if (s == NULL) return 1; /* X11 map can precede surface association. */
+        if (show && xw->managed && !xw->mapped) return 0;
+    } else {
+        s = surface_by_id(h, win);
+        if (s == NULL || s->role != WM_ROLE_TOPLEVEL) return 0;
+        /* Minimize is undone by wmwl_map, never by a tag switch. */
+        if (s->wm_minimized) return !show;
     }
-    WmwlSurface *s = surface_by_id(h, win);
-    if (s == NULL || s->role != WM_ROLE_TOPLEVEL) return 0;
+    /* A surface associated on an inactive tag has never been stacked. */
+    if (show && !s->in_stack) {
+        wl_list_insert(&h->stack, &s->link_stack);
+        s->in_stack = 1;
+    }
     if (!show && h->focused == s) focus_clear_if(h, s);
     s->wm_presentation_hidden = !show;
     s->wm_mapped = show;
