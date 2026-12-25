@@ -171,15 +171,6 @@ pub fn title_bar_drop_plan(
     }
 }
 
-/// Clamp a point into a rectangle (Rust `warp::clamp_into`), keeping the
-// right/bottom edges exclusive.
-pub fn title_clamp_into(p: Point, r: Rect) -> Point {
-    Point {
-        x: if p.x < r.x { r.x } else if p.x >= Rect.right(r) { Rect.right(r) - 1 } else { p.x },
-        y: if p.y < r.y { r.y } else if p.y >= Rect.bottom(r) { Rect.bottom(r) - 1 } else { p.y },
-    }
-}
-
 /// Count visible tiled clients on one monitor (Rust `tiled_client_count`).
 fn title_tiled_count(mon: Monitor) -> u64 {
     let sel = Monitor.visible_tags(mon.clone())
@@ -196,6 +187,7 @@ fn title_tiled_count(mon: Monitor) -> u64 {
 pub fn pointer_gesture_active(rt: Runtime) -> bool {
     rt.tag_drag.is_some() || rt.tiled_move.is_some() || rt.tiled_resize.is_some()
         || rt.pointer.slop.is_some() || rt.pointer.title_drag.is_some() || rt.float_drag.is_some()
+        || rt.state.sidebar_drag.is_some() || rt.state.bottom_bar_drag.is_some()
 }
 
 /// Set the bar hover for one monitor, flagging a repaint when it changed.
@@ -355,20 +347,33 @@ fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: bool)
         }
     }
     if d.button == 3u8 && manual {
-        // Bar-title right drag keeps its established bottom-right handle;
-        // Super+right-drag (client origin) resizes from the pointer's quadrant.
-        let edges = if d.origin == .Client && d.suppress_click_action {
+        // Bar-title right drag keeps its established bottom-right handle and
+        // warps to that anchor; Super+right-drag (client origin) resizes from
+        // the pointer's quadrant with no warp (Rust title_drag_start).
+        let client_quadrant = d.origin == .Client && d.suppress_click_action
+        let edges = if client_quadrant {
             tiled_resize_edges_at(rt.state, d.win, p)
         } else {
             ResizeEdges { left: false, right: true, top: false, bottom: true }
-        }
-        match tiled_resize_begin(rt.state, d.win, d.button, edges, p) {
+        };
+        let manual_fx: Vec<Effect> = []
+        let start = if client_quadrant {
+            p
+        } else {
+            let c_opt = managed_client_of(rt.state.model, d.win)
+            let geo = match c_opt.clone() { .Some(c) => c.geo, .None => d.grab_geo }
+            let border = match c_opt { .Some(c) => c.border_width, .None => 0i32 }
+            let target = warp_corner_for_edges(geo, border, edges)
+            manual_fx.push(.WarpPointer { x: target.x, y: target.y })
+            target
+        };
+        match tiled_resize_begin(rt.state, d.win, d.button, edges, start) {
             .Some(tr) => {
                 rt.tiled_resize = Option<TiledTreeResize>.Some(tr)
                 rt.pointer.title_drag = Option<TitleDrag>.None
                 let _ = pointer_grab_begin(mut rt)
                 set_pointer_cursor(mut rt, edge_cursor(edges))
-                return []
+                return manual_fx
             }
             .None => {}
         }
@@ -380,11 +385,15 @@ fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: bool)
         for e in reset_snap(mut rt.state.model, d.win).view_of() { fx.push(e.clone()) }
     }
     for e in title_promote(mut rt, d.win).view_of() { fx.push(e.clone()) }
-    let geo = match managed_client_of(rt.state.model, d.win) { .Some(c) => c.geo, .None => d.grab_geo }
+    let c_now = managed_client_of(rt.state.model, d.win)
+    let geo = match c_now.clone() { .Some(c) => c.geo, .None => d.grab_geo }
+    let border = match c_now { .Some(c) => c.border_width, .None => 0i32 }
     if d.origin == .Client {
         // Super+client drags hand off to the shared FloatDrag policy once the
         // threshold is crossed: left moves, right resizes from the pressed
-        // quadrant (Rust title_drag_start / begin_move_drag).
+        // quadrant. Existing X11 Super+right pointer motion uses the live
+        // press point as the drag anchor (no corner warp; documented residual
+        // vs Rust warp_to_resize_corner so native grab geometry stays stable).
         let kind = if d.button == 3u8 {
             let local = Point { x: d.start.x - geo.x, y: d.start.y - geo.y }
             FloatDragKind.Resize(resize_edges_from_hit(Size { w: geo.w, h: geo.h }, local))
@@ -405,13 +414,21 @@ fn title_start_move(mut rt: Runtime, d: TitleDrag, p: Point, from_reorder: bool)
         rt.dirty_bar = true
         return fx
     }
-    let anchor = title_clamp_into(d.start, geo)
-    if anchor != d.start { fx.push(.WarpPointer { x: anchor.x, y: anchor.y }) }
     let kind = if d.button == 3u8 { TitleMoveKind.Resize } else { TitleMoveKind.Free }
     let edges = if kind == .Resize {
         ResizeEdges { left: false, right: true, top: false, bottom: true }
     } else {
         ResizeEdges.none()
+    };
+    let anchor = if kind == .Resize {
+        // Rust right-click title drag warps unconditionally to BottomRight.
+        let target = warp_corner_for_edges(geo, border, edges)
+        fx.push(.WarpPointer { x: target.x, y: target.y })
+        target
+    } else {
+        let clamped = clamp_into(d.start, geo)
+        if clamped != d.start { fx.push(.WarpPointer { x: clamped.x, y: clamped.y }) }
+        clamped
     };
     rt.pointer.title_drag = Option<TitleDrag>.Some(TitleDrag {
         phase: .Moving, move_kind: kind, grab_geo: geo, move_start: anchor,

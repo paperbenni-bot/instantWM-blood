@@ -1,0 +1,383 @@
+namespace instantwm
+
+// Pointer gesture policy: right-edge sidebar volume swipe and bottom-bar
+// swipe/click/hold gesture (Rust src/mouse/pointer.rs + src/mouse/drag/gesture.rs).
+// Pure target/state helpers live here; runtime glue emits effects for the
+// shared event loop.
+
+/// Minimum press duration (ms) for a no-swipe bottom-bar release to count as
+/// a hold rather than a click (Rust BOTTOM_BAR_HOLD_MS).
+pub const BOTTOM_BAR_HOLD_MS: u64 = 400;
+
+// ---------------------------------------------------------------------------
+// Pointer regions and targets (Rust src/mouse/pointer.rs)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum PointerRegion {
+    Bar { monitor_id: u64, pos: BarPosition },
+    Client(u32),
+    BottomBar { monitor_id: u64 },
+    Root { monitor_id: u64 },
+}
+
+/// Minimum sidebar y: below the top bar plus a 60 px guard band.
+fn sidebar_min_y(monitor_rect: Rect, bar_height: i32) -> i32 {
+    monitor_rect.y + (if bar_height > 1 { bar_height } else { 1 }) + 60
+}
+
+/// Right-edge vertical sidebar strip; `bottom_band` is the visible bottom bar
+/// height (0 when no bottom bar is visible).
+pub fn right_sidebar_rect(monitor_rect: Rect, bar_height: i32, bottom_band: i32) -> Rect {
+    let min_y = sidebar_min_y(monitor_rect, bar_height)
+    let band = if bottom_band > 0 { bottom_band } else { 0 }
+    let bottom = Rect.bottom(monitor_rect) - band
+    let max_y = if bottom > min_y { bottom } else { min_y }
+    Rect {
+        x: Rect.right(monitor_rect) - SIDEBAR_WIDTH,
+        y: min_y,
+        w: SIDEBAR_WIDTH,
+        h: if max_y - min_y > 0 { max_y - min_y } else { 0 },
+    }
+}
+
+/// Sidebar target under `root`, scoped to the monitor containing the point.
+pub fn sidebar_target_at(m: Model, root: Point) -> Option<SidebarTarget> {
+    let monitor = match monitor_under_point(m.clone(), root) {
+        .Some(mon) => mon,
+        .None => return Option<SidebarTarget>.None,
+    };
+    let bottom_band = if Monitor.bottom_bar_visible(monitor.clone()) {
+        monitor.bottom_bar_height
+    } else {
+        0
+    };
+    let rect = right_sidebar_rect(monitor.rect, monitor.bar_height, bottom_band);
+    if !Rect.contains_point(rect, root) {
+        return Option<SidebarTarget>.None;
+    }
+    let threshold = if monitor.rect.h / 30 > 1 { monitor.rect.h / 30 } else { 1 };
+    Option<SidebarTarget>.Some(SidebarTarget {
+        monitor_id: monitor.id,
+        edge: .Right,
+        rect,
+        gesture_threshold: threshold,
+    })
+}
+
+/// Bottom-bar gesture target under `root`, scoped to the monitor containing
+/// the point (Rust `bottom_bar_target_at`).
+pub fn bottom_bar_target_at(m: Model, root: Point) -> Option<BottomBarTarget> {
+    let monitor = match monitor_under_point(m.clone(), root) {
+        .Some(mon) => mon,
+        .None => return Option<BottomBarTarget>.None,
+    };
+    if !Monitor.bottom_bar_contains_y(monitor.clone(), root.y) {
+        return Option<BottomBarTarget>.None;
+    }
+    let threshold = if monitor.rect.w / 30 > 1 { monitor.rect.w / 30 } else { 1 };
+    Option<BottomBarTarget>.Some(BottomBarTarget {
+        monitor_id: monitor.id,
+        gesture_threshold: threshold,
+    })
+}
+
+/// Full click classification shared by pointer handlers (Rust
+/// `button_region_at`). Top bar wins, then the pointer monitor's visible
+/// bottom strip, then a clicked client, then desktop root.
+pub fn button_region_at(s: CoreState, root: Point, clicked_win: Option<u32>) -> PointerRegion {
+    match bar_position_at_root(s, root.x, root.y) {
+        .Some(hit) => {
+            if !hit.1 {
+                return PointerRegion.Bar { monitor_id: hit.0, pos: hit.2 };
+            }
+            return PointerRegion.BottomBar { monitor_id: hit.0 };
+        }
+        .None => {}
+    }
+    match clicked_win {
+        .Some(win) => return PointerRegion.Client(win),
+        .None => {}
+    }
+    let monitor_id = match monitor_under_point(s.model, root) {
+        .Some(mon) => mon.id,
+        .None => s.model.selected_mon,
+    };
+    PointerRegion.Root { monitor_id }
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar volume swipe (Rust SidebarVolumeDrag)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct SidebarDrag {
+    pub button: u8,
+    pub monitor_id: u64,
+    pub anchor_y: i32,
+    pub threshold: i32,
+}
+
+pub fn SidebarDrag.new(button: u8, target: SidebarTarget, anchor_y: i32) -> SidebarDrag {
+    SidebarDrag {
+        button,
+        monitor_id: target.monitor_id,
+        anchor_y,
+        threshold: if target.gesture_threshold > 1 { target.gesture_threshold } else { 1 },
+    }
+}
+
+fn gesture_abs(v: i32) -> i32 {
+    if v < 0 { 0 - v } else { v }
+}
+
+/// Consume pointer distance and return signed volume steps. Positive means
+/// volume-up; the anchor advances only by complete thresholds so sub-threshold
+/// movement survives across motion samples (Rust `SidebarVolumeDrag::update`).
+pub fn SidebarDrag.update(d: SidebarDrag, root_y: i32) -> (SidebarDrag, i32) {
+    let next = d
+    let threshold = if next.threshold > 1 { next.threshold } else { 1 }
+    let delta = next.anchor_y - root_y
+    let sign = if delta < 0 { -1 } else { 1 }
+    let steps = sign * (gesture_abs(delta) / threshold)
+    next.anchor_y -= steps * threshold
+    (next, steps)
+}
+
+// ---------------------------------------------------------------------------
+// Bottom-bar swipe / click-hold (Rust BottomBarDrag)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum SwipeDirection { Left, Right, Up }
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct BottomBarDrag {
+    pub button: u8,
+    pub monitor_id: u64,
+    pub anchor_x: i32,
+    pub anchor_y: i32,
+    pub threshold: i32,
+    pub press_time_ms: u64,
+    pub direction: Option<SwipeDirection>,
+}
+
+pub fn BottomBarDrag.new(
+    button: u8, target: BottomBarTarget, start: Point, press_time_ms: u64,
+) -> BottomBarDrag {
+    BottomBarDrag {
+        button,
+        monitor_id: target.monitor_id,
+        anchor_x: start.x,
+        anchor_y: start.y,
+        threshold: if target.gesture_threshold > 1 { target.gesture_threshold } else { 1 },
+        press_time_ms,
+        direction: Option<SwipeDirection>.None,
+    }
+}
+
+/// Latch the swipe direction the first time the pointer travels at least
+/// `threshold` pixels from the press point. Dominant axis wins; upward is
+/// `up = anchor_y - root.y`; latch is permanent once set.
+pub fn BottomBarDrag.update(
+    d: BottomBarDrag, root: Point,
+) -> (BottomBarDrag, Option<SwipeDirection>) {
+    if d.direction.is_some() {
+        return (d, Option<SwipeDirection>.None);
+    }
+    let threshold = if d.threshold > 1 { d.threshold } else { 1 }
+    let dx = root.x - d.anchor_x
+    let up = d.anchor_y - root.y
+    if gesture_abs(dx) < threshold && up < threshold {
+        return (d, Option<SwipeDirection>.None);
+    }
+    let direction = if up >= gesture_abs(dx) {
+        SwipeDirection.Up
+    } else if dx > 0 {
+        SwipeDirection.Right
+    } else {
+        SwipeDirection.Left
+    };
+    let next = d
+    next.direction = Option<SwipeDirection>.Some(direction)
+    (next, Option<SwipeDirection>.Some(direction))
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum BottomBarGestureAction { Left, Right, Up, Click, Hold }
+
+/// Elapsed press duration with Rust u32 wrapping_sub semantics.
+pub fn bottom_bar_elapsed_ms(press_ms: u64, release_ms: u64) -> u64 {
+    let p = press_ms & 0xFFFFFFFFu64
+    let r = release_ms & 0xFFFFFFFFu64
+    if r >= p { r - p } else { (0x100000000u64 - p) + r }
+}
+
+/// Resolve the single action a completed bottom-bar gesture runs. A latched
+/// swipe wins regardless of duration; otherwise a short press is a click and
+/// a press of at least BOTTOM_BAR_HOLD_MS is a hold.
+pub fn bottom_bar_gesture_action(
+    d: BottomBarDrag, release_ms: u64,
+) -> BottomBarGestureAction {
+    match d.direction {
+        .Some(.Left) => BottomBarGestureAction.Left,
+        .Some(.Right) => BottomBarGestureAction.Right,
+        .Some(.Up) => BottomBarGestureAction.Up,
+        .None => if bottom_bar_elapsed_ms(d.press_time_ms, release_ms) >= BOTTOM_BAR_HOLD_MS {
+            BottomBarGestureAction.Hold
+        } else {
+            BottomBarGestureAction.Click
+        },
+    }
+}
+
+/// Cursor projected by an active bottom-bar gesture (Rust AltCursor mapping).
+pub fn bottom_bar_gesture_cursor(d: BottomBarDrag) -> u32 {
+    match d.direction {
+        .Some(.Up) => CURSOR_SB_V,
+        .Some(.Left) | .Some(.Right) => CURSOR_SB_H,
+        .None => CURSOR_GRABBING,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime glue
+// ---------------------------------------------------------------------------
+
+/// Select the monitor under `point` before a pointer gesture begins (Rust
+/// press policy step 1).
+pub fn select_monitor_at_point(mut rt: Runtime, point: Point) -> Vec<Effect> {
+    match monitor_under_point(rt.state.model.clone(), point) {
+        .Some(mon) => if rt.state.model.selected_mon != mon.id {
+            let (_, fx) = select_monitor_focus(mut rt.state, mon.id)
+            fx
+        } else {
+            []
+        },
+        .None => [],
+    }
+}
+
+pub fn begin_sidebar_gesture(
+    mut rt: Runtime, button: u8, target: SidebarTarget, start: Point,
+) -> bool needs { Backend } {
+    if pointer_gesture_active(rt) { return false }
+    clear_hover_offer(mut rt)
+    rt.state.sidebar_drag = Option<SidebarDrag>.Some(SidebarDrag.new(button, target, start.y))
+    set_pointer_cursor(mut rt, CURSOR_SB_V)
+    Backend.grab_drag_pointer(CURSOR_SB_V)
+    true
+}
+
+pub fn update_sidebar_gesture(mut rt: Runtime, root_y: i32) -> Vec<Effect> needs { Backend } {
+    let drag = match rt.state.sidebar_drag {
+        .Some(d) => d,
+        .None => return [],
+    };
+    if Model.monitor_index(rt.state.model, drag.monitor_id).is_none() {
+        rt.state.sidebar_drag = Option<SidebarDrag>.None
+        Backend.ungrab_drag_pointer()
+        restore_pointer_cursor(mut rt)
+        return [];
+    }
+    let (next, steps) = SidebarDrag.update(drag, root_y)
+    rt.state.sidebar_drag = Option<SidebarDrag>.Some(next)
+    if steps == 0 { return [] }
+    let fx: Vec<Effect> = []
+    let volume = if steps > 0 { "+" } else { "-" }
+    let count = if steps < 0 { (0 - steps).to_u64() } else { steps.to_u64() }
+    let i: u64 = 0
+    while i < count {
+        fx.push(.Spawn { argv: ["ins", "assist", "volume", volume.clone()] })
+        i += 1u64
+    }
+    fx
+}
+
+/// Finish a sidebar swipe on the matching button. Restores the passive
+/// sidebar hover offer (and its vertical-adjust cursor) when the release is
+/// still over the exposed sidebar edge.
+pub fn finish_sidebar_gesture(
+    mut rt: Runtime, button: u8, x: i32, y: i32,
+) -> Option<Vec<Effect>> needs { Backend } {
+    let drag = match rt.state.sidebar_drag {
+        .Some(d) => d,
+        .None => return Option<Vec<Effect>>.None,
+    };
+    if drag.button != button {
+        return Option<Vec<Effect>>.None;
+    }
+    rt.state.sidebar_drag = Option<SidebarDrag>.None
+    Backend.ungrab_drag_pointer()
+    let root = Point { x, y }
+    let target = if client_at_root(rt.state, root).is_none() {
+        sidebar_target_at(rt.state.model.clone(), root)
+    } else {
+        Option<SidebarTarget>.None
+    };
+    let _ = update_sidebar_offer(mut rt, target)
+    Option<Vec<Effect>>.Some([])
+}
+
+pub fn begin_bottom_bar_gesture(
+    mut rt: Runtime, button: u8, target: BottomBarTarget, start: Point,
+) -> bool needs { Backend } {
+    if pointer_gesture_active(rt) { return false }
+    clear_hover_offer(mut rt)
+    rt.state.bottom_bar_drag = Option<BottomBarDrag>.Some(
+        BottomBarDrag.new(button, target, start, rt.now_ms),
+    )
+    set_pointer_cursor(mut rt, CURSOR_GRABBING)
+    Backend.grab_drag_pointer(CURSOR_GRABBING)
+    true
+}
+
+pub fn update_bottom_bar_gesture(mut rt: Runtime, root: Point) needs { Backend } {
+    let drag = match rt.state.bottom_bar_drag {
+        .Some(d) => d,
+        .None => return,
+    };
+    if Model.monitor_index(rt.state.model, drag.monitor_id).is_none() {
+        rt.state.bottom_bar_drag = Option<BottomBarDrag>.None
+        Backend.ungrab_drag_pointer()
+        restore_pointer_cursor(mut rt)
+        return;
+    }
+    let (next, latched) = BottomBarDrag.update(drag, root)
+    rt.state.bottom_bar_drag = Option<BottomBarDrag>.Some(next)
+    match latched {
+        .Some(_) => {
+            let shape = bottom_bar_gesture_cursor(next)
+            set_pointer_cursor(mut rt, shape)
+            Backend.grab_drag_pointer(shape)
+        }
+        .None => {}
+    }
+}
+
+/// Finish a bottom-bar gesture on the matching button: run exactly one action
+/// (swipe direction, click or hold) and release the capture.
+pub fn finish_bottom_bar_gesture(
+    mut rt: Runtime, button: u8, x: i32, y: i32,
+) -> Option<Vec<Effect>> needs { Backend } {
+    let _ = (x, y)
+    let drag = match rt.state.bottom_bar_drag {
+        .Some(d) => d,
+        .None => return Option<Vec<Effect>>.None,
+    };
+    if drag.button != button {
+        return Option<Vec<Effect>>.None;
+    }
+    rt.state.bottom_bar_drag = Option<BottomBarDrag>.None
+    Backend.ungrab_drag_pointer()
+    restore_pointer_cursor(mut rt)
+    let action = bottom_bar_gesture_action(drag, rt.now_ms)
+    let call = match action {
+        .Left => named_action("scroll_left"),
+        .Right => named_action("scroll_right"),
+        .Up => named_action("toggle_overview"),
+        .Click => named_action_args("spawn", ["ins", "launch"]),
+        .Hold => named_action_args("spawn", ["ins", "settings", "--gui"]),
+    };
+    Option<Vec<Effect>>.Some(execute_action(mut rt.state, call))
+}

@@ -8,8 +8,10 @@ namespace instantwm
 fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32, mods: u16) -> Vec<Effect> needs { Backend } {
     let cleaned = mod_clean(mods, rt.numlock)
     rt.pointer.last_mods = cleaned
+    rt.state.pointer_pos = Option<Point>.Some(Point { x, y })
     // A drawing gesture started by a key ends at the next press.
     if rt.pointer.slop.is_some() { return finish_slop(mut rt, button) }
+    if rt.state.sidebar_drag.is_some() || rt.state.bottom_bar_drag.is_some() { return [] }
     match target {
         .Bar(win) => {
             // The tray strip owns its cells; the bottom strip uses the
@@ -92,6 +94,20 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
                     match client_at_root(rt.state, Point { x, y }) {
                         .Some(win) => client_press(mut rt, win, button, x, y, cleaned),
                         .None => {
+                            // Rust press policy step 5: an unmodified left
+                            // press on the exposed right edge begins the
+                            // sidebar volume swipe before hover/bindings.
+                            if cleaned == 0u16 && button == 1u8 {
+                                let p = Point { x, y }
+                                match sidebar_target_at(rt.state.model.clone(), p) {
+                                    .Some(st) => {
+                                        let sel_fx = select_monitor_at_point(mut rt, p)
+                                        let _ = begin_sidebar_gesture(mut rt, button, st, p)
+                                        return sel_fx
+                                    }
+                                    .None => {}
+                                }
+                            }
                             // A plain press on empty desktop still commits (or
                             // invalidates) a hover offer before bindings run.
                             if cleaned == 0u16 {
@@ -268,6 +284,7 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
 fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32) -> Vec<Effect>
     needs { Backend, std.sys.Process, std.sys.Stdio } {
     let _ = target
+    rt.state.pointer_pos = Option<Point>.Some(Point { x, y })
     if rt.state.mode == .Overview || rt.state.overview_drag.is_some() {
         let (handled, out) = finish_card_gesture(mut rt.state, button)
         if handled {
@@ -283,6 +300,14 @@ fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i
             return []
         }
         return []
+    }
+    match finish_bottom_bar_gesture(mut rt, button, x, y) {
+        .Some(fx) => return fx,
+        .None => {}
+    }
+    match finish_sidebar_gesture(mut rt, button, x, y) {
+        .Some(fx) => return fx,
+        .None => {}
     }
     match finish_float_drag(mut rt, button, x, y) {
         .Some(fx) => return fx,
@@ -385,6 +410,13 @@ fn update_overview_card_preview(mut rt: Runtime) needs { Backend } {
 /// preview; otherwise hover drives the overview-local card selection without
 /// mutating real focus or emitting FocusWin.
 fn handle_overview_motion(mut rt: Runtime, p: Point) -> Vec<Effect> needs { Backend } {
+    rt.state.pointer_pos = Option<Point>.Some(p)
+    let (hot_triggered, hot_fx) = update_overlay_hot_corner(mut rt, p)
+    if hot_triggered {
+        clear_hover_offer(mut rt)
+        restore_pointer_cursor(mut rt)
+        return hot_fx
+    }
     clear_hover_offer(mut rt)
     set_pointer_cursor(mut rt, CURSOR_LEFT_PTR)
     let fx: Vec<Effect> = []
@@ -407,6 +439,22 @@ fn handle_overview_motion(mut rt: Runtime, p: Point) -> Vec<Effect> needs { Back
 }
 
 fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend } {
+    let p = Point { x, y }
+    rt.state.pointer_pos = Option<Point>.Some(p)
+    // Hot corners are compositor-owned pointer interactions, evaluated on
+    // every motion sample (active captures only rearm the latch).
+    let (hot_triggered, hot_fx) = update_overlay_hot_corner(mut rt, p)
+    if hot_triggered {
+        clear_hover_offer(mut rt)
+        restore_pointer_cursor(mut rt)
+        return hot_fx
+    }
+    // Captured sidebar/bottom-bar gestures own the pointer until release.
+    if rt.state.sidebar_drag.is_some() { return update_sidebar_gesture(mut rt, y) }
+    if rt.state.bottom_bar_drag.is_some() {
+        update_bottom_bar_gesture(mut rt, p)
+        return []
+    }
     // A captured floating hover drag owns the pointer until release.
     if rt.float_drag.is_some() { return update_float_drag(mut rt, x, y) }
     // A captured title drag owns the pointer: it may reorder the strip, move
@@ -421,7 +469,6 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
     sync_tray_menu_hover_selection(mut rt)
 
     let fx: Vec<Effect> = []
-    let p = Point { x, y }
     // Pointer over another output selects it only when focus-follows-mouse
     // allows physical motion (Off never) and no overview/placement session
     // owns the pointer (Rust physical_pointer_motion + apply_hover_focus).
@@ -456,6 +503,16 @@ fn handle_motion(mut rt: Runtime, x: i32, y: i32) -> Vec<Effect> needs { Backend
         update_resize_cursor(mut rt, x, y)
         return fx
     }
+    // Sidebar edge offer: only on exposed desktop (no client surface under
+    // the pointer), and it suppresses resize/hover offers while active.
+    let sidebar_blocked = client_at_root(rt.state.clone(), p).is_some();
+    let sidebar_target = if sidebar_blocked {
+        Option<SidebarTarget>.None
+    } else {
+        sidebar_target_at(rt.state.model.clone(), p)
+    };
+    let sidebar_update = update_sidebar_offer(mut rt, sidebar_target);
+    if sidebar_update == SidebarOfferUpdate.Active { return fx }
 
     // Passive hover offer: border/gap hitbox with enter/leave hysteresis.
     let target = update_hover_offer(mut rt, x, y, .PointerMotion)

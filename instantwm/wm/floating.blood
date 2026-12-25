@@ -350,7 +350,12 @@ pub fn snap_advance(mut m: Model, win: u32, dir: Direction, default_border: i32)
     effects.push(.RaiseWin(win))
     effects.push(.SetBorder { win, width: border })
     effects.push(.Configure { win, rect: r })
-    effects.push(.WarpPointer { x: Rect.center_x(r), y: Rect.center_y(r) })
+    // Rust change_snap warps to the unresolved target rectangle's centre
+    // (before size-hint constraining) whenever a target exists.
+    match warp_target_for_snap(Option<Rect>.Some(target_raw)) {
+        .Some(p) => effects.push(.WarpPointer { x: p.x, y: p.y }),
+        .None => {}
+    }
     effects.push(Model.border_color_effect(m, win))
     effects
 }
@@ -857,10 +862,9 @@ pub fn show_scratchpad(mut m: Model, win: u32, content: Rect) -> Vec<Effect> {
     [.MapWin(win), .Configure { win, rect: r }, .RaiseWin(win)]
 }
 
-/// Show a scratchpad by window id on the selected monitor and focus it with
-/// the normal focus transaction (Rust ScratchpadShowOptions::focused, used by
-/// `focus_last` and IPC scratchpad show).
-pub fn scratchpad_show_focused(mut s: CoreState, win: u32) -> Vec<Effect> {
+/// Show/focus a scratchpad on the currently selected monitor without the
+/// optional focus-follows-mouse warp.
+fn scratchpad_show_focused_core(mut s: CoreState, win: u32) -> Vec<Effect> {
     let target_mon = s.model.selected_mon
     let previous = CoreState.selected_window(s)
     let _ = Model.move_client_to_monitor(mut s.model, win, target_mon)
@@ -873,6 +877,14 @@ pub fn scratchpad_show_focused(mut s: CoreState, win: u32) -> Vec<Effect> {
     for e in focus_resolve_commit_previous(mut s, selected_monitor_id, previous, Option<u32>.Some(win)).view_of() {
         effects.push(e.clone())
     }
+    effects
+}
+
+/// Show a scratchpad by window id on the selected monitor and focus it with
+/// the normal focus transaction (Rust ScratchpadShowOptions::focused, used by
+/// `focus_last` and IPC scratchpad show).
+pub fn scratchpad_show_focused(mut s: CoreState, win: u32) -> Vec<Effect> {
+    let effects = scratchpad_show_focused_core(mut s, win)
     if s.config.window.ffm != .Off {
         match CoreState.client(s.clone(), win) {
             .Some(c) => effects.push(.WarpPointer {
@@ -882,6 +894,33 @@ pub fn scratchpad_show_focused(mut s: CoreState, win: u32) -> Vec<Effect> {
         }
     }
     effects
+}
+
+/// Hot-corner toggle of the default edge scratchpad on the corner's monitor
+/// (Rust `scratchpad_toggle_from_hot_corner`): hide when shown, otherwise make
+/// the corner monitor current, attach/focus there and never warp the pointer.
+pub fn toggle_edge_scratchpad_on_monitor(mut s: CoreState, monitor_id: u64) -> Vec<Effect> {
+    if s.mode == .Overview { return [] }
+    if Model.monitor_index(s.model.clone(), monitor_id).is_none() { return [] }
+    let win = match s.model.scratchpad_find(DEFAULT_EDGE_SCRATCHPAD_NAME.clone()) {
+        .Some(w) => w,
+        .None => return [],
+    };
+    let pending = CoreState.has_pending_scratchpad_hide(s.clone(), win);
+    let visible = match CoreState.client(s.clone(), win) {
+        .Some(c) => Client.is_scratchpad_visible(c),
+        .None => false,
+    };
+    if !pending && visible {
+        return hide_scratchpad_pending(mut s, win);
+    }
+    let fx: Vec<Effect> = []
+    if s.model.selected_mon != monitor_id {
+        let (_, sel_fx) = select_monitor_focus(mut s, monitor_id)
+        for e in sel_fx.view_of() { fx.push(e.clone()) }
+    }
+    for e in scratchpad_show_focused_core(mut s, win).view_of() { fx.push(e.clone()) }
+    fx
 }
 
 /// Hide a scratchpad (logical hide; the backend unmaps via visibility).

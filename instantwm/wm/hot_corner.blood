@@ -1,0 +1,101 @@
+namespace instantwm
+
+// Top-right overlay hot-corner policy (Rust src/mouse/hot_corner.rs).
+//
+// Recognition is hardware-neutral: entering the small activation zone fires
+// once, a larger keep zone holds the latch until the pointer clearly leaves.
+
+pub const HOT_CORNER_ACTIVATION_WIDTH: i32 = 20;
+pub const HOT_CORNER_ACTIVATION_HEIGHT: i32 = 4;
+pub const HOT_CORNER_KEEP_WIDTH: i32 = 40;
+pub const HOT_CORNER_KEEP_HEIGHT: i32 = 30;
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct HotCornerZones { pub activation: Rect, pub keep: Rect }
+
+fn hot_corner_zone(monitor: Rect, width: i32, height: i32) -> Rect {
+    let max_w = if monitor.w > 0 { monitor.w } else { 0 }
+    let max_h = if monitor.h > 0 { monitor.h } else { 0 }
+    let w = if width < max_w { width } else { max_w }
+    let h = if height < max_h { height } else { max_h }
+    Rect { x: Rect.right(monitor) - w, y: monitor.y, w, h }
+}
+
+/// Nested activation/keep rectangles anchored to the monitor's top-right.
+pub fn top_right_zones(monitor: Rect) -> HotCornerZones {
+    HotCornerZones {
+        activation: hot_corner_zone(monitor, HOT_CORNER_ACTIVATION_WIDTH, HOT_CORNER_ACTIVATION_HEIGHT),
+        keep: hot_corner_zone(monitor, HOT_CORNER_KEEP_WIDTH, HOT_CORNER_KEEP_HEIGHT),
+    }
+}
+
+/// Monitor and hot-corner zones under a root point.
+pub fn hot_corner_at(m: Model, root: Point) -> Option<(u64, HotCornerZones)> {
+    let monitor = match monitor_under_point(m, root) {
+        .Some(mon) => mon,
+        .None => return Option<(u64, HotCornerZones)>.None,
+    };
+    Option<(u64, HotCornerZones)>.Some((monitor.id, top_right_zones(monitor.rect)))
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum HotCornerState {
+    Ready,
+    Latched { monitor_id: u64 },
+}
+
+/// Update the hot-corner latch. Returns the monitor whose corner was entered
+/// when the caller should toggle the edge scratchpad; a monitor jump or
+/// leaving the keep zone only rearms the latch (no same-sample double fire).
+pub fn HotCornerState.update(
+    h: HotCornerState, monitor_id: Option<u64>, inside_activation: bool,
+    inside_keep: bool,
+) -> (HotCornerState, Option<u64>) {
+    match h {
+        .Ready => match monitor_id {
+            .Some(id) => if inside_activation {
+                (HotCornerState.Latched { monitor_id: id }, Option<u64>.Some(id))
+            } else {
+                (HotCornerState.Ready, Option<u64>.None)
+            },
+            .None => (HotCornerState.Ready, Option<u64>.None),
+        },
+        .Latched { monitor_id: latched } => {
+            if monitor_id == Option<u64>.Some(latched) && inside_keep {
+                (h, Option<u64>.None)
+            } else {
+                (HotCornerState.Ready, Option<u64>.None)
+            }
+        }
+    }
+}
+
+/// Evaluate one pointer motion sample for the top-right overlay hot corner.
+/// Returns `(triggered, effects)`; active captures only rearm the latch.
+pub fn update_overlay_hot_corner(mut rt: Runtime, root: Point) -> (bool, Vec<Effect>) {
+    if pointer_gesture_active(rt) || rt.state.overview_drag.is_some() {
+        // Active drags own pointer motion. Rearming here ensures releasing
+        // outside the corner cannot leave an old latch behind.
+        let (next, _) = HotCornerState.update(rt.state.hot_corner, Option<u64>.None, false, false)
+        rt.state.hot_corner = next
+        return (false, [])
+    }
+    let corner = hot_corner_at(rt.state.model.clone(), root)
+    let (monitor_id, inside_activation, inside_keep) = match corner {
+        .Some((id, zones)) => {
+            (Option<u64>.Some(id), Rect.contains_point(zones.activation, root), Rect.contains_point(zones.keep, root))
+        }
+        .None => (Option<u64>.None, false, false),
+    };
+    let (next, triggered) = HotCornerState.update(
+        rt.state.hot_corner, monitor_id, inside_activation, inside_keep,
+    )
+    rt.state.hot_corner = next
+    match triggered {
+        .Some(id) => {
+            let fx = toggle_edge_scratchpad_on_monitor(mut rt.state, id)
+            (true, fx)
+        }
+        .None => (false, []),
+    }
+}

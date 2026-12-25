@@ -301,18 +301,33 @@ design decision). Severity is user impact.
     in the same event. Evidence of the original bug:
     `shots/x11f_maximize_C.png`, `shots/x11f_unmaximize_C.png`.
 
-18. **PARTIALLY FIXED (medium, both) — Snapping is unwired; edge scratchpad
-    hide animation fixed.**
-    `snap_advance` still has no production caller (no key/action/mouse path
-    sets `SnapPosition`), so drag-to-edge snapping remains absent. Animation
-    part FIXED: `edge_scratchpad_hide`/`toggle`/`show` actions now route
-    through `hide_scratchpad_pending` / `show_scratchpad_reversing`, the
-    runtime completes the deferred `UnmapWin` via `complete_scratchpad_hides`,
-    and edge-scratchpad transitions use Rust's 233 ms emphasized duration
-    (`EMPHASIZED_ANIMATION_MS`) in the runtime animation queue. Tests: `edge
-    scratchpad hide action defers concealment until slide finishes`, `edge
-    scratchpad toggle action defers hide and reverses a pending slide`, `edge
-    scratchpad slide animation uses the emphasized 233ms duration`.
+18. **FIXED (snap lifecycle on `wt/hints`; edge scratchpad hide animation;
+    drag-to-edge and hot-corner snap entry on `wt/input2`).**
+    Original finding: `snap_advance` had no production caller (no key/action/
+    mouse path set `SnapPosition`), so snapping was unwired. Current branch:
+    (a) `wt/hints` wired the snap lifecycle: `down_key`/`up_key` call
+    `snap_advance_state` in Floating lenses (tiled layouts keep focus-stack
+    cycling), `snap_advance`/`change_snap` save free geometry/border, restrict
+    to work area with size hints, raise, warp pointer to the unresolved target
+    centre and focus; `reset_snap` restores saved free geometry/border and
+    raise and is called before snapped resize/move/drag paths; tile focus
+    fallback remains. (b) Drag-to-edge snapping is wired for floating moves:
+    `resolve_move_drop` classifies the left/right 50 px overlay zone in a
+    floating lens and `finish_move_drop` commits `SnapPosition.Left/Right`
+    (saving free geometry, configuring the half-screen target); corner snap
+    targets are not part of Rust `resolve_move_drop` (no corner drag snap
+    exists to wire). (c) `wt/input2` wires hot corners (`update_overlay_hot_corner`
+    in runtime motion) to toggle the default edge scratchpad on the corner
+    monitor without pointer warp (`toggle_edge_scratchpad_on_monitor`), firing
+    once per entry and reversing pending edge hides. Animation part fixed as
+    before: `edge_scratchpad_hide`/`toggle`/`show` actions route through
+    `hide_scratchpad_pending` / `show_scratchpad_reversing`, runtime completes
+    deferred `UnmapWin` via `complete_scratchpad_hides`, and edge-scratchpad
+    transitions use Rust's 233 ms emphasized duration
+    (`EMPHASIZED_ANIMATION_MS`). Tests: snap cycle/border save, reset raise,
+    snapped resize/move restore, drag-drop snap classification, edge
+    scratchpad hide/toggle/animation tests, and hot-corner pure/runtime motion
+    tests (`runtime/input_gesture_tests.blood`).
 
 19. **FIXED (low, nested Wayland) — All key events were forwarded to the
     focused client even when the WM consumes them.**

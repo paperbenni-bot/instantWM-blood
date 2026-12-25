@@ -93,8 +93,7 @@ pub fn edge_cursor(e: ResizeEdges) -> u32 {
 // never create one.
 
 /// The passive interaction offered before a press commits it (Rust
-/// core_state::HoverOffer). The sidebar variant is not modeled: this port has
-/// no sidebar gesture state.
+/// core_state::HoverOffer), including the right-edge sidebar drag target.
 @derive(std.Eq, std.Hash, std.Show, std.Copy)
 pub enum HoverOffer {
     None,
@@ -102,15 +101,25 @@ pub enum HoverOffer {
     Resize { win: u32, edges: ResizeEdges },
     /// Pointer is in an inner gap on an adjustable tiled-tree seam.
     TreeResize { win: u32, edges: ResizeEdges },
+    /// Pointer is on the right-edge sidebar drag strip.
+    Sidebar { target: SidebarTarget },
 }
 
 pub fn HoverOffer.is_active(o: HoverOffer) -> bool { o != HoverOffer.None }
+
+pub fn HoverOffer.is_sidebar(o: HoverOffer) -> bool {
+    match o {
+        .Sidebar { .. } => true,
+        _ => false,
+    }
+}
 
 /// The window and edges this offer names, if any.
 pub fn HoverOffer.target(o: HoverOffer) -> Option<(u32, ResizeEdges)> {
     match o {
         .Resize { win, edges } => Option<(u32, ResizeEdges)>.Some((win, edges)),
         .TreeResize { win, edges } => Option<(u32, ResizeEdges)>.Some((win, edges)),
+        .Sidebar { .. } => Option<(u32, ResizeEdges)>.None,
         .None => Option<(u32, ResizeEdges)>.None,
     }
 }
@@ -144,6 +153,7 @@ pub fn HoverOffer.cursor(o: HoverOffer) -> u32 {
     match o {
         .Resize { edges, .. } => edge_cursor(edges),
         .TreeResize { edges, .. } => edge_cursor(edges),
+        .Sidebar { .. } => CURSOR_SB_V,
         .None => CURSOR_LEFT_PTR,
     }
 }
@@ -163,7 +173,37 @@ pub fn HoverOffer.projected_cursor(o: HoverOffer) -> u32 {
             }
         }
         .TreeResize { edges, .. } => edge_cursor(edges),
+        .Sidebar { .. } => CURSOR_SB_V,
         .None => CURSOR_LEFT_PTR,
+    }
+}
+
+/// Result of one sidebar-offer update (Rust `SidebarOfferUpdate`).
+@derive(std.Eq, std.Show, std.Copy)
+pub enum SidebarOfferUpdate { None, Active, Cleared }
+
+/// Update the sidebar hover offer (Rust `set_sidebar_offer`): a target
+/// replaces any passive offer, `None` clears only an active sidebar offer.
+pub fn HoverState.set_sidebar_offer(
+    h: HoverState, target: Option<SidebarTarget>, captured: bool,
+) -> (HoverState, SidebarOfferUpdate) {
+    match target {
+        .Some(t) => {
+            if captured { return (h, SidebarOfferUpdate.None) }
+            let next = HoverState {
+                offer: HoverOffer.Sidebar { target: t },
+                origin: Option<u32>.None,
+            };
+            (next, SidebarOfferUpdate.Active)
+        }
+        .None => {
+            if HoverOffer.is_sidebar(h.offer) {
+                let next = HoverState { offer: HoverOffer.None, origin: Option<u32>.None };
+                (next, SidebarOfferUpdate.Cleared)
+            } else {
+                (h, SidebarOfferUpdate.None)
+            }
+        },
     }
 }
 
@@ -742,6 +782,7 @@ pub fn hover_press_plan(s: CoreState, offer: HoverOffer, root: Point, button: u8
                 HoverPressPlan.Resize { win: hit.win, edges: hit.edges }
             }
         }
+        .Sidebar { .. } => HoverPressPlan.None,
         .None => HoverPressPlan.None,
     }
 }
@@ -817,6 +858,35 @@ pub fn set_hover_offer(mut rt: Runtime, offer: HoverOffer) -> bool {
     rt.hover_offer = state.offer
     rt.resize_hover_origin = state.origin
     changed
+}
+
+/// Project the right-edge sidebar gesture offer (Rust `set_sidebar_offer`).
+/// Replaces any passive resize offer; does not take the hover resize grab.
+pub fn update_sidebar_offer(
+    mut rt: Runtime, target: Option<SidebarTarget>,
+) -> SidebarOfferUpdate needs { Backend } {
+    let captured = pointer_gesture_active(rt)
+    let before = rt.hover_offer
+    let (state, update) = HoverState.set_sidebar_offer(
+        HoverState { offer: rt.hover_offer, origin: rt.resize_hover_origin },
+        target, captured,
+    )
+    rt.hover_offer = state.offer
+    rt.resize_hover_origin = state.origin
+    match update {
+        .Active => {
+            // Transitioning from a resize offer drops its pointer grab.
+            if HoverOffer.is_active(before) && !HoverOffer.is_sidebar(before) {
+                Backend.ungrab_drag_pointer()
+            }
+            set_pointer_cursor(mut rt, CURSOR_SB_V)
+        }
+        .Cleared => {
+            set_pointer_cursor(mut rt, HoverOffer.projected_cursor(rt.hover_offer))
+        }
+        .None => {}
+    }
+    update
 }
 
 /// Clear the runtime offer and remembered interior. Also releases the

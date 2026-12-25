@@ -269,12 +269,24 @@ fn focus_action(mut s: CoreState, dir: Direction) -> Vec<Effect> {
 fn key_move_effects(mut s: CoreState, win: u32, dir: Direction) -> Vec<Effect> {
     match CoreState.client(s.clone(), win) {
         .Some(c) => if ClientMode.is_normal_floating(c.mode) {
-            match dir {
+            let raw = match dir {
                 .Up => float_move_step(mut s.model, win, 0i32, -FLOAT_STEP_PX),
                 .Down => float_move_step(mut s.model, win, 0i32, FLOAT_STEP_PX),
                 .Left => float_move_step(mut s.model, win, -FLOAT_STEP_PX, 0i32),
                 .Right => float_move_step(mut s.model, win, FLOAT_STEP_PX, 0i32),
+            };
+            // Rust key_move ends with warp_cursor_to_client: keep the
+            // pointer put when it is already inside the moved window or on
+            // the bar, and never warp when the pointer position is unknown.
+            let warp_ok = warp_target_for_client_state(s.clone(), win, s.pointer_pos).is_some();
+            let out: Vec<Effect> = []
+            for e in raw.view_of() {
+                match e.clone() {
+                    .WarpPointer { .. } => if warp_ok { out.push(e.clone()) },
+                    _ => out.push(e.clone()),
+                }
             }
+            out
         } else {
             match key_move(mut s.model, win, dir) {
                 .Some(_) => match dir {
@@ -289,6 +301,34 @@ fn key_move_effects(mut s: CoreState, win: u32, dir: Direction) -> Vec<Effect> {
     }
 }
 
+/// Keyboard floating resize helper: Rust key_resize reads the free geometry
+/// after reset_snap, warps only when the pointer lies outside the client and
+/// off the bar (warp_cursor_to_client), then applies the hinted resize. Tiled
+/// clients keep the existing tree-resize path.
+fn key_resize_effects(
+    mut s: CoreState, win: u32, side: Side, step: f64, minw: f64,
+) -> Vec<Effect> {
+    let floating = match CoreState.client(s.clone(), win) {
+        .Some(c) => ClientMode.is_normal_floating(c.mode),
+        .None => false,
+    };
+    if !floating { return key_resize(mut s.model, win, side, step, minw) }
+    let fx: Vec<Effect> = []
+    for e in reset_snap(mut s.model, win).view_of() { fx.push(e.clone()) }
+    match warp_target_for_client_state(s.clone(), win, s.pointer_pos) {
+        .Some(p) => fx.push(.WarpPointer { x: p.x, y: p.y }),
+        .None => {}
+    }
+    let resized = match side {
+        .Left => float_resize_step(mut s.model, win, -FLOAT_STEP_PX, 0),
+        .Right => float_resize_step(mut s.model, win, FLOAT_STEP_PX, 0),
+        .Top => float_resize_step(mut s.model, win, 0, -FLOAT_STEP_PX),
+        .Bottom => float_resize_step(mut s.model, win, 0, FLOAT_STEP_PX),
+    };
+    for e in resized.view_of() { fx.push(e.clone()) }
+    fx
+}
+
 /// Select the monitor adjacent in spatial wrap order.
 pub fn select_monitor(mut s: CoreState, dir: MonitorDirection) -> Vec<Effect> {
     let n = s.model.monitors.len()
@@ -300,12 +340,15 @@ pub fn select_monitor(mut s: CoreState, dir: MonitorDirection) -> Vec<Effect> {
     }
     let monitor = match s.model.monitors.get_cloned(next) { .Some(x) => x, .None => return [] }
     let mon_id = monitor.id
-    let rect = monitor.rect
+    let warp_target = warp_target_for_monitor_state(s.model.clone(), mon_id, s.pointer_pos)
     // focus::select_monitor semantics: switch + re-resolve focus from the
     // destination monitor's history (never leave selection cleared).
     let (changed, effects) = select_monitor_focus(mut s, mon_id)
     if changed {
-        effects.push(.WarpPointer { x: Rect.center_x(rect), y: Rect.center_y(rect) })
+        match warp_target {
+            .Some(p) => effects.push(.WarpPointer { x: p.x, y: p.y }),
+            .None => {}
+        }
     }
     effects
 }
@@ -932,8 +975,15 @@ fn set_keyboard_layout_by_name(mut s: CoreState, arg: str) -> Vec<Effect> {
 }
 
 fn warp_focus(mut s: CoreState) -> Vec<Effect> {
-    match CoreState.selected_client(s) {
-        .Some(c) => [.WarpPointer { x: Rect.center_x(c.geo), y: Rect.center_y(c.geo) }],
+    let win = match CoreState.selected_window(s) {
+        .Some(w) => w,
+        .None => return [],
+    };
+    // Rust warp_to_focus -> warp_cursor_to_client: skip when the pointer is
+    // already inside the client's total rect or on the bar; unknown pointer
+    // does not warp.
+    match warp_target_for_client_state(s.clone(), win, s.pointer_pos) {
+        .Some(p) => [.WarpPointer { x: p.x, y: p.y }],
         .None => [],
     }
 }
@@ -1088,16 +1138,15 @@ fn send_to_monitor(mut s: CoreState, dir: MonitorDirection, follow: bool) -> Vec
         ).view_of() {
             effects.push(e.clone())
         }
-        // follow_mon raises the moved client and warps the pointer to it
-        // (Rust move_to_monitor_and_follow).
+        // follow_mon raises the moved client and calls warp_cursor_to_client
+        // (Rust move_to_monitor_and_follow): keep the pointer when it is
+        // already inside the moved window or on the bar.
         raise_client_z_order(mut s, win)
         for e in z_order_sync_effects(s.model.clone()).view_of() {
             effects.push(e.clone())
         }
-        match CoreState.client(s.clone(), win) {
-            .Some(c) => effects.push(.WarpPointer {
-                x: Rect.center_x(c.geo), y: Rect.center_y(c.geo),
-            }),
+        match warp_target_for_client_state(s.clone(), win, s.pointer_pos) {
+            .Some(p) => effects.push(.WarpPointer { x: p.x, y: p.y }),
             .None => {}
         }
     }
@@ -1280,10 +1329,10 @@ fn execute_named_inner(mut s: CoreState, call: NamedCall) -> Vec<Effect> {
         }
         "layout_menu" => layout_menu(mut s),
         // ---- resize / move ----
-        "key_resize_up" => { match sel_win { .Some(w) => key_resize(mut s.model, w, .Top, step, minw), .None => [] } }
-        "key_resize_down" => { match sel_win { .Some(w) => key_resize(mut s.model, w, .Bottom, step, minw), .None => [] } }
-        "key_resize_left" => { match sel_win { .Some(w) => key_resize(mut s.model, w, .Left, step, minw), .None => [] } }
-        "key_resize_right" => { match sel_win { .Some(w) => key_resize(mut s.model, w, .Right, step, minw), .None => [] } }
+        "key_resize_up" => { match sel_win { .Some(w) => key_resize_effects(mut s, w, .Top, step, minw), .None => [] } }
+        "key_resize_down" => { match sel_win { .Some(w) => key_resize_effects(mut s, w, .Bottom, step, minw), .None => [] } }
+        "key_resize_left" => { match sel_win { .Some(w) => key_resize_effects(mut s, w, .Left, step, minw), .None => [] } }
+        "key_resize_right" => { match sel_win { .Some(w) => key_resize_effects(mut s, w, .Right, step, minw), .None => [] } }
         "key_move_up" => { match sel_win { .Some(w) => key_move_effects(mut s, w, .Up), .None => [] } }
         "key_move_down" => { match sel_win { .Some(w) => key_move_effects(mut s, w, .Down), .None => [] } }
         "key_move_left" => { match sel_win { .Some(w) => key_move_effects(mut s, w, .Left), .None => [] } }
