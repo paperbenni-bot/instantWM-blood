@@ -12,11 +12,14 @@ namespace instantwm
 //   the RandR `_VARIABLE_REFRESH` output property. Other backends report no
 //   VRR support yet.
 // - `scale`/`transform` are carried as data. X11 CRTCs apply rotation and
-//   keep scale at 1.0 like the Rust X11 backend; the Wayland host advertises
-//   scale/transform to clients. The assignment rect is the rotation-adjusted
-//   mode size in framebuffer pixels (scale never resizes it here).
-// - Mirror fit tries the source's rotation first, then ROTATE0, matching
-//   Rust randr/mirror.rs.
+//   keep scale at 1.0 like the Rust X11 backend; the nested Wayland renderer
+//   projects the logical scene through the output transform, scale and
+//   rotation (raw framebuffer = mode dimensions; logical geometry =
+//   `output_logical_size`). The assignment rect remains the rotation-adjusted
+//   framebuffer region; backend output reporting converts it to logical.
+// - X11 mirror fit tries the source's rotation first, then ROTATE0, matching
+//   Rust randr/mirror.rs. Wayland mirror heads use `MirrorProjection` fit
+//   (contain letterbox / cover crop, `mirror_projection_fit[_rotated]`).
 //
 // Rules, in the Rust original's order:
 // 1. one effective patch per output: its named entry, else the wildcard "*";
@@ -62,6 +65,118 @@ pub fn transform_swaps_dims(transform: str) -> bool {
     match transform {
         "90" | "270" | "flipped-90" | "flipped-270" => true,
         _ => false,
+    }
+}
+
+/// Physical output size after rotation/flip (Rust
+/// `OutputHeadConfiguration::logical_size`'s transformed mode size): 90/270
+/// and their flipped variants swap width and height.
+pub fn output_transformed_size(mode_w: i32, mode_h: i32, transform: str) -> Size {
+    if transform_swaps_dims(transform) {
+        Size { w: mode_h, h: mode_w }
+    } else {
+        Size { w: mode_w, h: mode_h }
+    }
+}
+
+/// Logical output size: transformed mode size divided by scale and rounded
+/// up, matching Rust `OutputHeadConfiguration::logical_size` (and Smithay
+/// `Space::output_geometry`). The default/invalid scale is 1.0.
+pub fn output_logical_size(mode_w: i32, mode_h: i32, transform: str, scale: f64) -> Size {
+    let t = output_transformed_size(mode_w, mode_h, transform)
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+    let lw = monitor_ceil_pos(t.w.to_f64() / s)
+    let lh = monitor_ceil_pos(t.h.to_f64() / s)
+    Size { w: lw, h: lh }
+}
+
+fn monitor_ceil_pos(v: f64) -> i32 {
+    if v <= 0.0 { return 1 }
+    let t = v.to_i64()
+    if v > t.to_f64() { (t + 1i64).to_i32() } else { t.to_i32() }
+}
+
+/// Rust `MirrorProjection` (src/backend/wayland/render/mirror.rs): how a
+/// source output's physical content maps into a mirror head's framebuffer.
+/// `scale` is the uniform source-to-mirror pixel factor; `offset_x/offset_y`
+/// is the mirror position of the scaled content's top-left corner. Negative
+/// components crop (cover), positive ones leave letterbox/pillarbox bars
+/// (contain). Both sizes are physical and in each output's transformed
+/// orientation, so rotation-aware fit is handled by `output_transformed_size`
+/// before calling `mirror_projection_fit`.
+@derive(std.Eq, std.Show)
+pub struct MirrorProjection {
+    pub content_w: i32,
+    pub content_h: i32,
+    pub scale: f64,
+    pub offset_x: i32,
+    pub offset_y: i32,
+}
+
+/// Rust `MirrorProjection::fit`: fit `content` into `target`, letterboxed
+/// (contain) or cropped to fill (cover), centered either way (integer
+/// division rounds toward zero like Rust/C). Returns None for degenerate
+/// sizes.
+pub fn mirror_projection_fit(
+    content_w: i32, content_h: i32, target_w: i32, target_h: i32, fit: str,
+) -> Option<MirrorProjection> {
+    if content_w <= 0 || content_h <= 0 || target_w <= 0 || target_h <= 0 {
+        return Option<MirrorProjection>.None
+    }
+    let ratio_w = target_w.to_f64() / content_w.to_f64()
+    let ratio_h = target_h.to_f64() / content_h.to_f64()
+    let scale = if fit == "cover" {
+        if ratio_w > ratio_h { ratio_w } else { ratio_h }
+    } else {
+        if ratio_w < ratio_h { ratio_w } else { ratio_h }
+    }
+    let scaled_w = monitor_round_i32(content_w.to_f64() * scale)
+    let scaled_h = monitor_round_i32(content_h.to_f64() * scale)
+    Option<MirrorProjection>.Some(MirrorProjection {
+        content_w,
+        content_h,
+        scale,
+        offset_x: (target_w - scaled_w) / 2,
+        offset_y: (target_h - scaled_h) / 2,
+    })
+}
+
+/// Rust f64::round (half away from zero) for finite positive/negative sizes.
+fn monitor_round_i32(v: f64) -> i32 {
+    if v >= 0.0 {
+        let t = v.to_i64()
+        if v - t.to_f64() >= 0.5 { (t + 1i64).to_i32() } else { t.to_i32() }
+    } else {
+        let t = v.to_i64()
+        if t.to_f64() - v >= 0.5 { (t - 1i64).to_i32() } else { t.to_i32() }
+    }
+}
+
+/// Mirror fit for two outputs given their raw modes and transforms: both
+/// sides are converted to transformed orientation first (Rust
+/// `transformed_mode_size`).
+pub fn mirror_projection_fit_rotated(
+    content_w: i32, content_h: i32, content_transform: str,
+    target_w: i32, target_h: i32, target_transform: str, fit: str,
+) -> Option<MirrorProjection> {
+    let content = output_transformed_size(content_w, content_h, content_transform)
+    let target = output_transformed_size(target_w, target_h, target_transform)
+    mirror_projection_fit(content.w, content.h, target.w, target.h, fit)
+}
+
+/// Rust `MirrorProjection::unproject`: map a mirror framebuffer point back
+/// into source content, or None inside a contain mirror's bars / outside the
+/// source content.
+pub fn mirror_projection_unproject(
+    p: MirrorProjection, x: f64, y: f64,
+) -> Option<(f64, f64)> {
+    if p.scale <= 0.0 { return Option<(f64, f64)>.None }
+    let sx = (x - p.offset_x.to_f64()) / p.scale
+    let sy = (y - p.offset_y.to_f64()) / p.scale
+    if sx >= 0.0 && sy >= 0.0 && sx < p.content_w.to_f64() && sy < p.content_h.to_f64() {
+        Option<(f64, f64)>.Some((sx, sy))
+    } else {
+        Option<(f64, f64)>.None
     }
 }
 

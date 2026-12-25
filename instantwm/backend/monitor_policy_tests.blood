@@ -476,3 +476,88 @@ test "lid policy plan disables the panel and keeps the external layout" {
     assert find(open.clone(), "eDP-1").enabled
     assert find(open, "DP-1").enabled
 }
+
+// ---------------------------------------------------------------------------
+// Output geometry and Rust MirrorProjection (wayland render/mirror.rs)
+// ---------------------------------------------------------------------------
+
+test "output logical size rotates and divides by scale with ceil" {
+    let normal = output_logical_size(1921i32, 1081i32, "normal", 1.0)
+    assert normal.w == 1921i32 && normal.h == 1081i32
+    let scaled = output_logical_size(1921i32, 1081i32, "normal", 2.0)
+    assert scaled.w == 961i32 && scaled.h == 541i32
+    let rotated = output_logical_size(1920i32, 1080i32, "90", 1.0)
+    assert rotated.w == 1080i32 && rotated.h == 1920i32
+    let rotated_scaled = output_logical_size(1920i32, 1080i32, "270", 2.0)
+    assert rotated_scaled.w == 540i32 && rotated_scaled.h == 960i32
+    let flipped = output_logical_size(800i32, 600i32, "flipped-90", 1.5)
+    assert flipped.w == 400i32 && flipped.h == 534i32
+    // Invalid/default scale falls back to 1.
+    let bad = output_logical_size(800i32, 600i32, "normal", 0.0)
+    assert bad.w == 800i32 && bad.h == 600i32
+    let tr = output_transformed_size(800i32, 600i32, "flipped-270")
+    assert tr.w == 600i32 && tr.h == 800i32
+}
+
+test "mirror projection fit matches Rust contain and cover vectors" {
+    // identical sizes
+    let same = mirror_projection_fit(1920i32, 1080i32, 1920i32, 1080i32, "contain") ?? MirrorProjection {
+        content_w: 0, content_h: 0, scale: 0.0, offset_x: 0, offset_y: 0,
+    }
+    assert same.scale == 1.0 && same.offset_x == 0 && same.offset_y == 0
+    // same aspect scale
+    let down = mirror_projection_fit(2560i32, 1440i32, 1920i32, 1080i32, "contain") ?? same.clone()
+    assert down.scale == 0.75 && down.offset_x == 0 && down.offset_y == 0
+    // contain letterboxes 16:9 on 16:10: bars (1200-1080)/2 = 60
+    let contain = mirror_projection_fit(2560i32, 1440i32, 1920i32, 1200i32, "contain") ?? same.clone()
+    assert contain.scale == 0.75 && contain.offset_x == 0 && contain.offset_y == 60
+    // cover fills height, crops horizontally: (1920-2133)/2 = -106 trunc toward zero
+    let cover = mirror_projection_fit(2560i32, 1440i32, 1920i32, 1200i32, "cover") ?? same.clone()
+    assert (cover.scale - 1200.0 / 1440.0).abs() < 1e-12
+    assert cover.offset_x == -106 && cover.offset_y == 0
+    // degenerate sizes have no projection
+    assert mirror_projection_fit(0i32, 1080i32, 1920i32, 1080i32, "contain") == Option<MirrorProjection>.None
+    assert mirror_projection_fit(1920i32, 1080i32, 1920i32, 0i32, "cover") == Option<MirrorProjection>.None
+}
+
+test "mirror projection unprojects and rejects contain bars" {
+    let p = mirror_projection_fit(2560i32, 1440i32, 1920i32, 1200i32, "contain") ?? MirrorProjection {
+        content_w: 0, content_h: 0, scale: 0.0, offset_x: 0, offset_y: 0,
+    }
+    match mirror_projection_unproject(p.clone(), 960.0, 600.0) {
+        .Some((x, y)) => assert (x - 1280.0).abs() < 1e-9 && (y - 720.0).abs() < 1e-9,
+        .None => assert false,
+    }
+    assert mirror_projection_unproject(p.clone(), 960.0, 30.0) == Option<(f64, f64)>.None
+    assert mirror_projection_unproject(p.clone(), 960.0, 1170.0) == Option<(f64, f64)>.None
+    // cover keeps points outside the letterbox bars
+    let c = mirror_projection_fit(2560i32, 1440i32, 1920i32, 1200i32, "cover") ?? p.clone()
+    match mirror_projection_unproject(c, 0.0, 0.0) {
+        .Some((x, y)) => assert x > 0.0 && y >= 0.0,
+        .None => assert false,
+    }
+}
+
+test "mirror projection rotated fit uses transformed dimensions" {
+    // Portrait source region (1080x1920) is a 1920x1080 mode at 90 degrees.
+    let p = mirror_projection_fit_rotated(
+        1920i32, 1080i32, "90", 1920i32, 1080i32, "normal", "contain",
+    ) ?? MirrorProjection {
+        content_w: 0, content_h: 0, scale: 0.0, offset_x: 0, offset_y: 0,
+    }
+    // content 1080x1920 into target 1920x1080: scale = min(1.777, 0.5625)
+    assert p.content_w == 1080i32 && p.content_h == 1920i32
+    assert (p.scale - 1080.0 / 1920.0).abs() < 1e-12
+    assert p.offset_x == 656 && p.offset_y == 0
+    let cover = mirror_projection_fit_rotated(
+        1920i32, 1080i32, "90", 1920i32, 1080i32, "normal", "cover",
+    ) ?? p.clone()
+    // cover scale = max(1.777, 0.5625) = 16/9; scaled content 1920x3413
+    assert (cover.scale - 1920.0 / 1080.0).abs() < 1e-12
+    assert cover.offset_x == 0 && cover.offset_y == -1166
+    // Same transform and mode is an exact fit.
+    let same = mirror_projection_fit_rotated(
+        1280i32, 720i32, "flipped-90", 1280i32, 720i32, "flipped-90", "contain",
+    ) ?? p.clone()
+    assert same.scale == 1.0 && same.offset_x == 0 && same.offset_y == 0
+}

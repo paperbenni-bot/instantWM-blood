@@ -16,6 +16,9 @@
 #include "wlr-output-management-unstable-v1-server-protocol.h"
 #include "wlr-output-power-management-unstable-v1-server-protocol.h"
 
+/* wayland_hostwin.c: resize the nested host window to the output mode. */
+void host_window_sync_output(WmwlHost *h);
+
 /* ------------------------------------------------------------------------- */
 /* Output management                                                          */
 /* ------------------------------------------------------------------------- */
@@ -202,8 +205,7 @@ static int config_head_apply(WmwlConfigHead *ch, WmwlHost *h, int commit) {
         h->output_x = ch->x;
         h->output_y = ch->y;
     }
-    /* Transforms are recorded and reported; composition does not rotate yet
-     * (TODO(hw): rotate the scene/presentation for non-normal transforms). */
+    host_window_sync_output(h);
     return 1;
 }
 
@@ -448,6 +450,7 @@ int32_t wmwl_apply_output_config(uint64_t handle, int32_t enabled, int32_t width
         h->output_transform = transform;
         h->scale = scale;
     }
+    host_window_sync_output(h);
     output_send_state(h);
     xdg_outputs_update(h);
     output_heads_broadcast(h);

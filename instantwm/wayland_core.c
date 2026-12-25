@@ -10,6 +10,9 @@
 #include "wayland_host.h"
 #include "wayland_protocols_extra.h"
 #include "host_text_util.h"
+#include <math.h>
+/* wayland_render.c: clear per-host mirror projection when a host opens. */
+void wmwl_output_mirror_reset(void);
 WmwlHost g_host;
 
 /* ------------------------------------------------------------------------- */
@@ -702,6 +705,7 @@ static void child_env_restore(void) {
 uint64_t wmwl_open(const uint8_t *name, size_t name_len) {
     if (g_host.open) wmwl_close(host_handle());
     host_reset(&g_host);
+    wmwl_output_mirror_reset();
     WmwlHost *h = &g_host;
     h->nested = 1;
     char namebuf[256];
@@ -744,6 +748,7 @@ fail:
 uint64_t wmwl_open_headless(const uint8_t *name, size_t name_len, int32_t width, int32_t height) {
     if (g_host.open) wmwl_close(host_handle());
     host_reset(&g_host);
+    wmwl_output_mirror_reset();
     WmwlHost *h = &g_host;
     h->nested = 0;
     h->width = width > 0 ? width : 1280;
@@ -830,11 +835,115 @@ int32_t wmwl_socket_name(uint64_t handle, uint8_t *out, size_t cap) {
     return (int32_t)n;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Output geometry and transform projection helpers (shared by renderer,      */
+/* host pointer/touch mapping and nested output reporting).                    */
+/* ------------------------------------------------------------------------- */
+
+/* wl_output_transform 0..7 swaps axes for 90/270 and their flipped variants. */
+int32_t wmwl_transform_swaps(int32_t transform) {
+    return transform == 1 || transform == 3 || transform == 5 || transform == 7;
+}
+
+int32_t wmwl_transform_invert(int32_t transform) {
+    switch (transform) {
+    case 1: return 3;
+    case 3: return 1;
+    /* Flipped variants are reflections (order 2): each is its own inverse. */
+    case 2: case 4: case 5: case 6: case 7: return transform;
+    default: return 0;
+    }
+}
+
+/* Transform over continuous coordinates: point (x, y) inside an area
+ * (area_w, area_h) maps to the transformed area. 0..7 follow the Wayland /
+ * Smithay transform group (flips are reflections, so Flipped90/270 are their
+ * own inverses here; matches Smithay transform_rect_in semantics). */
+void wmwl_transform_point(int32_t transform, double area_w, double area_h,
+                          double x, double y, double *ox, double *oy) {
+    double rx = x, ry = y;
+    switch (transform) {
+    case 1: rx = area_h - y; ry = x; break;
+    case 2: rx = area_w - x; ry = area_h - y; break;
+    case 3: rx = y; ry = area_w - x; break;
+    case 4: rx = area_w - x; ry = y; break;
+    case 5: rx = area_h - y; ry = area_w - x; break;
+    case 6: rx = x; ry = area_h - y; break;
+    case 7: rx = y; ry = x; break;
+    default: break;
+    }
+    if (ox != NULL) *ox = rx;
+    if (oy != NULL) *oy = ry;
+}
+
+static double output_scale_of(const WmwlHost *h) {
+    return h->scale > 0 ? (double)h->scale : 1.0;
+}
+
+/* Physical transformed mode size (upright display orientation). */
+void wmwl_output_transformed_size(const WmwlHost *h, int32_t *w, int32_t *ht) {
+    if (h == NULL) { if (w) *w = 1; if (ht) *ht = 1; return; }
+    if (wmwl_transform_swaps(h->output_transform)) {
+        if (w) *w = h->height > 0 ? h->height : 1;
+        if (ht) *ht = h->width > 0 ? h->width : 1;
+    } else {
+        if (w) *w = h->width > 0 ? h->width : 1;
+        if (ht) *ht = h->height > 0 ? h->height : 1;
+    }
+}
+
+/* Logical output size = transformed mode size / scale rounded up (Rust
+ * OutputHeadConfiguration::logical_size / Space::output_geometry). */
+void wmwl_output_logical_size(const WmwlHost *h, int32_t *w, int32_t *ht) {
+    int32_t tw = 1, th = 1;
+    wmwl_output_transformed_size(h, &tw, &th);
+    double s = h != NULL ? output_scale_of(h) : 1.0;
+    int32_t lw = (int32_t)ceil((double)tw / s);
+    int32_t lh = (int32_t)ceil((double)th / s);
+    if (lw < 1) lw = 1;
+    if (lh < 1) lh = 1;
+    if (w) *w = lw;
+    if (ht) *ht = lh;
+}
+
+/* Root logical scene point (global WM layout coordinates) -> raw output
+ * framebuffer pixel coordinates. Scale + output transform are applied once;
+ * the raw framebuffer is the configured mode size (h->width x h->height). */
+void wmwl_output_logical_to_raw(const WmwlHost *h, double lx, double ly,
+                                double *rx, double *ry) {
+    if (h == NULL) { if (rx) *rx = lx; if (ry) *ry = ly; return; }
+    double s = output_scale_of(h);
+    double ux = (lx - (double)h->output_x) * s;
+    double uy = (ly - (double)h->output_y) * s;
+    int32_t aw = 1, ah = 1;
+    wmwl_output_transformed_size(h, &aw, &ah);
+    int32_t t = h->output_transform >= 0 && h->output_transform <= 7 ? h->output_transform : 0;
+    double ox = 0.0, oy = 0.0;
+    wmwl_transform_point(wmwl_transform_invert(t), (double)aw, (double)ah, ux, uy, &ox, &oy);
+    if (rx) *rx = ox;
+    if (ry) *ry = oy;
+}
+
+/* Raw output framebuffer pixel coordinates -> root logical scene point. */
+void wmwl_output_raw_to_logical(const WmwlHost *h, double rx, double ry,
+                                double *lx, double *ly) {
+    if (h == NULL) { if (lx) *lx = rx; if (ly) *ly = ry; return; }
+    double s = output_scale_of(h);
+    int32_t t = h->output_transform >= 0 && h->output_transform <= 7 ? h->output_transform : 0;
+    double ux = rx, uy = ry;
+    wmwl_transform_point(t, h->width > 0 ? (double)h->width : 1.0,
+                         h->height > 0 ? (double)h->height : 1.0, rx, ry, &ux, &uy);
+    if (lx) *lx = ux / s + (double)h->output_x;
+    if (ly) *ly = uy / s + (double)h->output_y;
+}
+
 int32_t wmwl_screen(uint64_t handle, WmwlScreen *out) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || out == NULL) return 0;
-    out->width = h->width;
-    out->height = h->height;
+    int32_t lw = 1, lh = 1;
+    wmwl_output_logical_size(h, &lw, &lh);
+    out->width = lw;
+    out->height = lh;
     return 1;
 }
 

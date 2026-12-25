@@ -44,6 +44,10 @@
 /* Defined below (parent-side cursor image update). */
 void host_ensure_cursor(WmwlHost *h);
 
+/* Render geometry helpers (wayland_core.c). */
+void wmwl_output_raw_to_logical(const WmwlHost *h, double rx, double ry,
+                                double *lx, double *ly);
+
 /* ------------------------------------------------------------------------- */
 /* Parent (host window) side                                                  */
 /* ------------------------------------------------------------------------- */
@@ -883,6 +887,17 @@ static const struct wl_keyboard_listener host_keyboard_listener = {
     .repeat_info = host_kb_repeat_info,
 };
 
+/* Parent pointer coordinates arrive in host-window surface-local pixels
+ * (buffer scale 1) = raw output framebuffer coordinates. Convert through the
+ * configured output transform/scale into root logical scene coordinates
+ * before they enter the WM/input path. */
+void host_pointer_parent_motion(WmwlHost *h, double sx, double sy) {
+    if (h == NULL) return;
+    double lx = sx, ly = sy;
+    wmwl_output_raw_to_logical(h, sx, sy, &lx, &ly);
+    host_pointer_motion(h, lx, ly);
+}
+
 static void host_ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
                            struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy) {
     (void)ptr;
@@ -890,7 +905,7 @@ static void host_ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
     WmwlHost *h = data;
     h->host_pointer_enter_serial = serial;
     host_ensure_cursor(h);
-    host_pointer_motion(h, wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+    host_pointer_parent_motion(h, wl_fixed_to_double(sx), wl_fixed_to_double(sy));
 }
 
 static void host_ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial, struct wl_surface *surface) {
@@ -900,7 +915,7 @@ static void host_ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial, 
 static void host_ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time, wl_fixed_t sx, wl_fixed_t sy) {
     (void)ptr; (void)time;
     WmwlHost *h = data;
-    host_pointer_motion(h, wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+    host_pointer_parent_motion(h, wl_fixed_to_double(sx), wl_fixed_to_double(sy));
 }
 
 static void host_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint32_t time,
@@ -957,11 +972,19 @@ static const struct wl_pointer_listener host_pointer_listener = {
 
 /* --- parent touch listener --- */
 
+static void host_touch_parent_motion(WmwlHost *h, double rx, double ry,
+                                      double *lx, double *ly) {
+    wmwl_output_raw_to_logical(h, rx, ry, lx, ly);
+}
+
 static void host_touch_down_cb(void *data, struct wl_touch *touch, uint32_t serial,
                                uint32_t time, struct wl_surface *surface, int32_t id,
                                wl_fixed_t x, wl_fixed_t y) {
     (void)touch; (void)serial; (void)surface;
-    host_touch_down(data, id, time, wl_fixed_to_double(x), wl_fixed_to_double(y));
+    WmwlHost *h = data;
+    double lx = 0.0, ly = 0.0;
+    host_touch_parent_motion(h, wl_fixed_to_double(x), wl_fixed_to_double(y), &lx, &ly);
+    host_touch_down(h, id, time, lx, ly);
 }
 
 static void host_touch_up_cb(void *data, struct wl_touch *touch, uint32_t serial,
@@ -973,7 +996,10 @@ static void host_touch_up_cb(void *data, struct wl_touch *touch, uint32_t serial
 static void host_touch_motion_cb(void *data, struct wl_touch *touch, uint32_t time,
                                  int32_t id, wl_fixed_t x, wl_fixed_t y) {
     (void)touch;
-    host_touch_motion(data, id, time, wl_fixed_to_double(x), wl_fixed_to_double(y));
+    WmwlHost *h = data;
+    double lx = 0.0, ly = 0.0;
+    host_touch_parent_motion(h, wl_fixed_to_double(x), wl_fixed_to_double(y), &lx, &ly);
+    host_touch_motion(h, id, time, lx, ly);
 }
 
 static void host_touch_frame_cb(void *data, struct wl_touch *touch) {
@@ -1022,15 +1048,16 @@ static void host_output_mode(void *data, struct wl_output *o, uint32_t flags,
 
 static void host_output_done(void *data, struct wl_output *o) { (void)data; (void)o; }
 
-/* The parent output's scale is our output's scale: clients render at it and
- * the host window surface advertises it to the parent. */
+/* The parent output's scale seeds our output's scale: clients render at it.
+ * The host window surface stays at buffer scale 1 (1 surface pixel = 1 raw
+ * output framebuffer pixel) so parent pointer/touch coordinates map through
+ * the output transform/scale projection instead of being pre-divided. */
 static void host_output_scale(void *data, struct wl_output *o, int32_t factor) {
     (void)o;
     WmwlHost *h = data;
     if (factor < 1) factor = 1;
     if (factor == h->scale) return;
     h->scale = factor;
-    if (h->host_surface != NULL) wl_surface_set_buffer_scale(h->host_surface, factor);
     /* fractional-scale clients see the scale in 120ths. */
     fractional_scale_update_all(h);
     surface_preferred_update_all(h);
@@ -1178,6 +1205,18 @@ static int host_fd_cb(int fd, uint32_t mask, void *data) {
     return 0;
 }
 
+/* Keep the nested host window framebuffer in sync with the configured output
+ * mode (raw framebuffer dimensions = h->width x h->height). Called after
+ * output-management / [monitors] output configuration applies. The host
+ * surface stays at buffer scale 1. */
+void host_window_sync_output(WmwlHost *h) {
+    if (h == NULL) return;
+    if (h->host_surface != NULL) wl_surface_set_buffer_scale(h->host_surface, 1);
+    if (h->host_egl_window != NULL && h->width > 0 && h->height > 0) {
+        wl_egl_window_resize(h->host_egl_window, h->width, h->height, 0, 0);
+    }
+}
+
 int host_connect(WmwlHost *h) {
     if (h->host_display == NULL) return 0; /* the parent connection is opened first */
     h->host_registry = wl_display_get_registry(h->host_display);
@@ -1190,7 +1229,6 @@ int host_connect(WmwlHost *h) {
     xdg_wm_base_add_listener(h->host_xdg_wm_base, &host_xdg_wm_base_listener, h);
     h->host_surface = wl_compositor_create_surface(h->host_compositor);
     if (h->host_surface == NULL) return 0;
-    if (h->scale > 1) wl_surface_set_buffer_scale(h->host_surface, h->scale);
     h->host_xdg_surface = xdg_wm_base_get_xdg_surface(h->host_xdg_wm_base, h->host_surface);
     if (h->host_xdg_surface == NULL) return 0;
     xdg_surface_add_listener(h->host_xdg_surface, &host_xdg_surface_listener, h);

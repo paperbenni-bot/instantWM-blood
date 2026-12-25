@@ -82,6 +82,49 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 
 Note: DRM/KMS hardware paths remain TODO(hw) until tested on a machine with a GPU.
 
+## Nested output rendering projection (branch `wt/wlrender`)
+- `wl_output` mode stays the configured raw resolution (`WmwlOutput.w/h`),
+  while logical geometry is Rust `OutputHeadConfiguration::logical_size`:
+  `wl_output_transform` swaps width/height for 90/270/flipped-90/270 and
+  divides by integer output scale with ceil (`output_logical_size` in
+  `backend/monitor_policy.blood`). `BackendOutput.rect` / `WmwlScreen` report
+  logical size; `WaylandBackend.apply_monitor_config` projects raw mode,
+  refresh, position, transform and scale through `wmwl_apply_output_config`
+  and syncs the nested host EGL window.
+- The nested/headless GLES2 renderer maps logical WM scene coordinates to the
+  raw mode-sized framebuffer through the output transform inverse and integer
+  scale (`wmwl_transform_point` / `output_logical_to_raw` in
+  `wayland_core.c`); scene quads (layers, toplevels, popups, borders, bars,
+  lock surfaces) and their texture UVs all follow the rotation/flip/flip
+  rotation. Host pointer and touch events invert the same projection into
+  root logical coordinates. All 8 transforms + scale 2 verified by native
+  pixel/pointer tests (`wayland_render_tests.c`); normal scale 1 path is
+  unchanged. Residual: fractional scale is rounded to an integer in the host
+  ABI; `xdg-output` logical_size still sends raw `h->width/h->height`
+  (`wayland_desktop_ext.c` unowned); captures/screencopy report raw
+  framebuffer pixels (image-capture `transform` event still `normal`);
+  client cursor surfaces still ignored (`wayland_input.c pointer_set_cursor`).
+- `wp_viewporter`/`single-pixel`/`alpha` compose with buffer transform;
+  `wl_surface.set_buffer_transform` now rotates/swaps rendered content and
+  logical fallback size in the renderer (all 8 transforms including
+  non-square buffers; tested natively). `wayland_surface.c`
+  `surface_logical_w/h` still ignores buffer transform for WM geometry when
+  the client sets no xdg window geometry (unowned file).
+- `MirrorProjection` (`backend/monitor_policy.blood`) ports Rust
+  `render/mirror.rs`: `mirror_projection_fit` contain/cover ratio/round/
+  centered offsets, `mirror_projection_fit_rotated` transformed sizes, and
+  `unproject` rejecting contain bars. The renderer mirror path
+  (`wmwl_set_output_mirror`, forwarded from Wayland `apply_monitor_config`
+  when a distinct source head exists) letterboxes contain or crops cover
+  with source-content clipping; native pixel tests verify both fits and
+  off-content clipping. Single nested host has one head so a distinct mirror
+  source is not configurable in nested mode; DRM hardware mirror TODO(hw).
+- `zwlr_screencopy_manager_v1` captures the raw composited framebuffer
+  (projected output pixels) with mode dimensions; `ext-image-copy-capture`
+  continues to advertise raw mode dimensions and sends `transform(normal)`
+  (per-region logical mapping and output transform metadata remain
+  pending in unowned capture files).
+
 ## Extra protocol notes
 
 - `ext_workspace_v1` runtime sync: `workspace_snapshot(CoreState)` derives the

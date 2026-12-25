@@ -459,3 +459,49 @@ interception are wired and covered by pure + native tests:
   session-lock raw client test, defensive `wl_drm` dup-failure fix, buffer
   dimension cap policy). No change outside the allowed Wayland host/backend
   and docs files.
+
+## Wayland render projection wave (branch `wt/wlrender`, base `7d0c834`)
+
+Closes the nested-Wayland output scale/transform rendering + mirror_fit
+contain/cover gaps without editing `wayland_host.h`, input/touch/xdg/drm or
+the main working tree. Files: `wayland_render.c`, `wayland_hostwin.c`,
+`wayland_output_ext.c`, `wayland_core.c` (geometry helpers),
+`backend/monitor_policy.blood`/`_tests.blood`,
+`backend/wayland.blood`, `backend/wayland_backend.blood`,
+`backend/wayland_tests.blood`, new `wayland_render_tests.c` + `package.blood`.
+
+- **Output scale/transform:** raw output framebuffer remains configured mode
+  size; logical geometry is transformed mode / integer scale ceil. Renderer
+  projects every scene quad + UV through the output transform inverse and
+  scale; host pointer/touch raw coords invert the projection into root logical
+  coords; `wmwl_screen`/`Backend.outputs()` report logical geometry while
+  `WmwlOutput` keeps raw mode. Verified natively over normal/90/180/270/all
+  four flipped transforms, scale 2, logical dims, raw corner pixels and
+  pointer round-trip (9 cases).
+- **Mirror fit:** pure `MirrorProjection` ports Rust `MirrorProjection::fit`
+  (contain letterbox/cover crop, half-away round, truncating centered
+  offsets, degenerate None), rotated fit via transformed dims, and unproject
+  rejecting bars; renderer mirror path (`wmwl_set_output_mirror`) clips
+  source overhang and bars, wired from `apply_monitor_config` for future
+  multi-head; native pixels verify contain bars, cover crop, quadrants and an
+  off-content element hidden. Single nested head cannot declare a distinct
+  mirror source; DRM hardware mirror TODO(hw).
+- **Buffer transform:** `wl_surface.buffer_transform` all 8 values rotate/swap
+  content dimensions and UVs (non-square 90 swap verified natively);
+  viewporter/alpha path composes. Client cursor surfaces remain ignored
+  (`wayland_input.c pointer_set_cursor` + `WmwlPtr` cursor binding table not
+  in owned files — exact residual patch needed there).
+- **Residual/UX:** `xdg-output` logical_size still raw (`wayland_desktop_ext.c`
+  unowned; needs `wmwl_output_logical_size`); image-capture transform event
+  still normal and raw mode size; screencopy regions raw-coordinate;
+  fractional scale rounds to int host ABI; output transform rotates scene
+  inside raw mode host window and captures are raw-oriented (confirm desired
+  screenshot UX vs upright capture); `wayland_surface.c` logical size ignores
+  buffer_transform without explicit xdg geometry (unowned).
+- **Validation:** `blood check` ok; release build ok; full VM picked=1452
+  executed=961 passed=961 refused=491 0 failures; full native release under
+  Xvfb picked=1452 executed=1440 passed=1440 refused=12 0 failures.
+  Failing-before: base lacks new pure symbols/MirrorProjection; temporary
+  behavior-disable (skip projection setup + ignore buffer transform, source
+  restored) failed the 3 new native tests at scale quadrant mismatch,
+  mirror pixels mismatch, and buffer transform 1 mismatch.

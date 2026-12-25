@@ -362,15 +362,16 @@ pub fn wayland_backend_outputs(handle: u64) -> Vec<BackendOutput> needs { WlHost
             continue
         }
         if o.rect.w > 0i32 && o.rect.h > 0i32 {
-            // BackendOutput rect is the rotation-adjusted framebuffer region
-            // (mode size rotated by the reported transform).
-            let rect = if transform_swaps_dims(o.transform.clone()) {
-                Rect { x: o.rect.x, y: o.rect.y, w: o.rect.h, h: o.rect.w }
-            } else {
-                o.rect
-            }
+            // Logical output geometry: mode size rotated by the transform and
+            // divided by scale (ceiling), matching Rust
+            // OutputHeadConfiguration::logical_size / Space::output_geometry.
+            let scale = if o.scale > 0.0 { o.scale } else { fallback_scale }
+            let logical = output_logical_size(
+                o.rect.w, o.rect.h, o.transform.clone(), scale,
+            )
+            let rect = Rect { x: o.rect.x, y: o.rect.y, w: logical.w, h: logical.h }
             let bo = BackendOutput.new(o.name.clone(), layer_work_area(rect, reserves, rn))
-            bo.scale = if o.scale > 0.0 { o.scale } else { fallback_scale }
+            bo.scale = scale
             bo.transform = o.transform.clone()
             bo.refresh_milli = o.refresh
             out.push(bo)
@@ -413,7 +414,11 @@ pub fn wayland_apply_monitor_config(
         let o = raw[i].to_output()
         let w = if o.rect.w > 0i32 { o.rect.w } else { 1i32 }
         let h = if o.rect.h > 0i32 { o.rect.h } else { 1i32 }
-        let bo = BackendOutput.new(o.name.clone(), Rect { x: o.rect.x, y: o.rect.y, w, h })
+        // plan_outputs expects BackendOutput.rect in rotation-adjusted
+        // framebuffer pixels while modes carry the raw mode dimensions.
+        let rw = if transform_swaps_dims(o.transform.clone()) { h } else { w }
+        let rh = if transform_swaps_dims(o.transform.clone()) { w } else { h }
+        let bo = BackendOutput.new(o.name.clone(), Rect { x: o.rect.x, y: o.rect.y, w: rw, h: rh })
         bo.scale = o.scale
         bo.transform = o.transform.clone()
         bo.refresh_milli = o.refresh
@@ -434,7 +439,9 @@ pub fn wayland_apply_monitor_config(
             .Some(a) => a,
             .None => OutputAssignment {
                 name: o.name.clone(),
-                rect: Rect { x: o.rect.x, y: o.rect.y, w: o.rect.w, h: o.rect.h },
+                rect: if transform_swaps_dims(o.transform.clone()) {
+                    Rect { x: o.rect.x, y: o.rect.y, w: o.rect.h, h: o.rect.w }
+                } else { o.rect },
                 enabled: match patch.enable { .Some(v) => v, .None => o.active },
                 mirror_of: Option<str>.None,
                 scale: o.scale,
@@ -468,6 +475,37 @@ pub fn wayland_apply_monitor_config(
             assignment.rect.x, assignment.rect.y,
             transform, scale_i,
         )
+        // Mirror heads render their source content fitted into the mirror's
+        // transformed mode area (Rust MirrorProjection::fit contain/cover).
+        // The nested host currently has one head, so mirror_of cannot name
+        // another present output; wire the projected mirror state when a
+        // future multi-head host provides the source, otherwise clear it.
+        let mirror_enabled = 0i32
+        let mirror_w = 0i32
+        let mirror_h = 0i32
+        let mirror_fit = 0i32
+        match assignment.mirror_of.clone() {
+            .Some(src) => {
+                let j: u64 = 0
+                while j < n {
+                    let so = raw[j].to_output()
+                    if so.name == src && so.active && so.rect.w > 0i32 && so.rect.h > 0i32 {
+                        let st = output_transformed_size(so.rect.w, so.rect.h, so.transform.clone())
+                        mirror_w = st.w
+                        mirror_h = st.h
+                        mirror_enabled = 1i32
+                    }
+                    j += 1u64
+                }
+                let fit = match effective_monitor_patch(patches.clone(), o.name.clone()) {
+                    .Some(p) => match p.mirror_fit { .Some(f) => f, .None => "contain".clone() },
+                    .None => "contain".clone(),
+                }
+                mirror_fit = if fit == "cover" { 1i32 } else { 0i32 }
+            },
+            .None => {}
+        }
+        let _ = WlHost.set_output_mirror(handle, mirror_enabled, mirror_w, mirror_h, mirror_fit)
         i += 1u64
     }
     wayland_backend_outputs(handle)
