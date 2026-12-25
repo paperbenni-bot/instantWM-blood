@@ -11,8 +11,11 @@ parity notes (`PARITY.md`), protocol notes (`PROTOCOLS.md`), C host audit
 ```
 instantwm/                 Blood WM package (entry: instantwm.main)
   main.blood               CLI dispatch: help/version/actions/config, pick backend
+  logging.blood            INSTANTWM_LOG leveled stderr logger (Rust logging.rs)
   session.blood            backend session constructors (x11/nested/drm) + shared loop setup
   config_load.blood        config root + include tree loading
+  adversarial/             hostile-client regression suites (x11_tests, wayland_tests)
+  test_clients/             standalone C adversarial client sources (adv_x11.c, ...)
   core/                    value types, model, session state, keyboard
   layout/                  split tree, presets, layout commands, insertion targets, arrange
   wm/                      actions, focus, tags, rules, manage, floating, overview, menus, desktop
@@ -88,6 +91,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `config/config_decode.blood` | keysym name table, compiled default keybinds, placement keybinds, keybind merge/find | `keybind*` builders |
 | `config/config_runtime.blood` | runtime `section.field` get/set/toggle and list | used by IPC config commands and actions |
 | `config_load.blood` | read config root + recursive includes, decode effective config | host Fs/Host effects |
+| `logging.blood` | `INSTANTWM_LOG` level parsing/default warning, gating, stderr line format, `log_*` helpers | Rust `src/logging.rs`; pure helpers tested VM |
 | `ui/status_source.blood` | status producer process, i3bar/plain frame ingestion, source precedence, click events | bounded reads; built-in clock fallback |
 
 ### Runtime and backend boundary
