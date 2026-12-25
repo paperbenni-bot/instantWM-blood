@@ -81,6 +81,10 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `wm/overview.blood` | overview card layout/order/navigation/projection | projects all tags of selected monitor |
 | `wm/menus.blood` | instantMENU command/input models, window switcher, layout chooser, property editor, tray menu specs | external process spec builders |
 | `wm/desktop.blood` | exec/autostart, monitor snapshots/hooks, wallpaper argv (`feh`/`swaybg` shape shared with `wallpaper.blood`), TOML persist edits, config reload | host process spawning delegated to runtime |
+| `wm/warp.blood` | pointer warp policy (`clamp_into` with 10 px inset, monitor/client/snap/resize-corner targets) | Rust `mouse/warp.rs`; pure |
+| `wm/gestures.blood` | sidebar volume swipe + bottom-bar swipe/click-hold gesture state machines/targets | pure policy + runtime updates |
+| `wm/hot_corner.blood` | latched/hysteretic top-right hot corner (20x4 activate / 40x30 keep, startup-silent `Unseen` latch) toggling edge scratchpad | Rust `mouse/hot_corner.rs` + anti-thrash UX; pure + native runtime tests |
+| `wm/touch.blood` | WM touch press claim/gesture routing (bar cells, borders, overview, sidebar/root, layer/popup/lock) | paired with `WaylandInputPolicy`/`wayland_touch.c` |
 
 ### Configuration
 
@@ -121,6 +125,8 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/wayland.blood` | `WlHost` extern service, Wayland wire structs/events, pure protocol policy (xdg positioner, layer reserves, idle, cursor, selection MIME, activation, text input, popup, capture, scale, buffer draw mode) | mirrors `wayland_host.h`; `wl_*` exports are called by backends/DRM |
 | `backend/wayland_backend.blood` | `WaylandBackend`/`WaylandTextMetrics` layers, `apply_wayland_effect`, bar creation | uses `WlHost`; shared border/effect helpers use `wayland_*` |
 | `backend/wayland_scene.blood` | pure hit-test mirror of `wayland_core.c` (`WmwlSceneItem`, layer constants) | native test cross-checks C |
+| `backend/wayland_input_policy.blood` | `WaylandInputPolicy`/`WlInputHost` service: deferred touch claim verdict + host touch bridge | C peer `wayland_touch.c` |
+| `backend/tablet_policy.blood` | pure libinput tool/pad translation policy for tablet-v2 | C peer `wayland_drm.c`/`wayland_tablet.c` |
 | `backend/wayland_commit.blood` | pure surface attach/commit state machine mirroring `wayland_surface.c` | native test cross-checks snapshots |
 | `backend/selection.blood` | X11<->Wayland clipboard ownership and Wayland selection/DnD policy + packed C hook codes | C peers: `wayland_data.c`, `wayland_xwayland.c` |
 | `backend/monitor_policy.blood` | `[monitors]` patch resolution, mode matching, mirror fit ladder, output layout/compaction | pure data decisions |
