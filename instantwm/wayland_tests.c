@@ -1748,6 +1748,35 @@ int32_t wmwl_test_screencopy(uint64_t handle) {
     }
     munmap(fr.data, (size_t)fr.stride * (size_t)fr.h);
     wl_buffer_destroy(fr.buffer);
+
+    /* Zero width/height region captures to the output edge (0,0,0,0 = whole
+     * output) per wlr-screencopy; check it produces the full framebuffer. */
+    if (rc == 1) {
+        memset(&fr, 0, sizeof fr);
+        fr.client = c;
+        frame = wl_proxy_marshal_flags(c->screencopy, 1 /* capture_output_region */,
+                                       &zwlr_screencopy_frame_v1_interface,
+                                       wl_proxy_get_version(c->screencopy), 0,
+                                       NULL, 0, c->output, 0, 0, 0, 0);
+        if (frame == NULL) { rc = 0; goto out; }
+        wl_proxy_add_listener(frame, (void (**)(void))&tc_frame_listener, &fr);
+        tc_pump(c, 6);
+        if (!fr.have_buffer || !fr.buffer_done || fr.w != h->width || fr.h != h->height) {
+            rc = 0;
+        } else {
+            wl_proxy_marshal_flags(frame, 0 /* copy */, NULL, wl_proxy_get_version(frame),
+                                   0, fr.buffer);
+            tc_pump(c, 8);
+            if (fr.failed) rc = -1;
+            else if (!fr.ready || fr.data == NULL) rc = 0;
+            else {
+                size_t i = (5u * (size_t)fr.stride) + 5u * 4u;
+                rc = (fr.data[i + 2] > 200u && fr.data[i + 1] < 60u) ? 1 : 0;
+            }
+        }
+        munmap(fr.data, (size_t)fr.stride * (size_t)fr.h);
+        wl_buffer_destroy(fr.buffer);
+    }
 out:
     tc_close(c);
     return rc;

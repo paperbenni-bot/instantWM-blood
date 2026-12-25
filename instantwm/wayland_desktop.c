@@ -933,11 +933,15 @@ static void screencopy_capture_output_region(struct wl_client *client, struct wl
                                              uint32_t id, int32_t overlay_cursor, struct wl_resource *output,
                                              int32_t x, int32_t y, int32_t w, int32_t h) {
     (void)output;
-    /* Region requests use output-local logical units. Round outward. */
+    /* Region requests use output-local logical units. Round outward. A zero
+     * width or height captures from (x, y) to the output edge (0,0,0,0 is
+     * the whole output), matching wlr-screencopy. */
     double scale = output_scale_of(&g_host);
     double left = fmax(0, floor(x * scale)), top = fmax(0, floor(y * scale));
-    double right = fmin(capture_width(&g_host), ceil(((double)x + w) * scale));
-    double bottom = fmin(capture_height(&g_host), ceil(((double)y + h) * scale));
+    double x_end = w <= 0 ? (double)capture_width(&g_host) : (double)x + (double)w;
+    double y_end = h <= 0 ? (double)capture_height(&g_host) : (double)y + (double)h;
+    double right = fmin(capture_width(&g_host), ceil(x_end * scale));
+    double bottom = fmin(capture_height(&g_host), ceil(y_end * scale));
     if (right <= left || bottom <= top) {
         wl_resource_post_error(res, WL_DISPLAY_ERROR_INVALID_OBJECT, "empty capture region");
         return;

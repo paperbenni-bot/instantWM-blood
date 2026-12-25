@@ -8,8 +8,16 @@ regressions are caught with numbers instead of eyeballing PNGs.
 scripts/capture_scenarios.sh [OUTDIR]      # run the WM, capture scenarios
 scripts/analyze_screenshots.py OUTDIR       # check the captures, non-zero on FAIL
 scripts/capture_cursor_shapes.sh            # nested-session nine-cursor check
-scripts/check_nested_session.sh             # release WM + ctl under headless Weston
+scripts/check_nested_session.sh             # release WM + ctl + xterm tag visibility under headless Weston
+scripts/check_backend_conformance.py        # machine-checked Backend service matrix
 ```
+
+`check_nested_session.sh` builds `scripts/nested_capture.c` against the inner
+Wayland compositor's `zwlr_screencopy_manager_v1`, spawns `xterm` via `ctl`, and
+asserts that switching to an empty tag removes its pixels from the composed
+scene and switching back restores them. `check_backend_conformance.py` checks
+[the Backend conformance matrix](../docs/BACKEND-CONFORMANCE.md) against
+`pub service Backend` and the production layers.
 
 `capture_cursor_shapes.sh` runs the nested Wayland backend under
 Xvfb + weston with one floating window, moves the pointer over the interior

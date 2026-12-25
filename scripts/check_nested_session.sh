@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# Exercise both release entry points against a private headless Weston.
+# Exercise both release entry points against a private headless Weston, plus
+# an XWayland xterm tag-switch pixel check through instantWM's screencopy.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$(mktemp -d)
+cc=${BLOOD_CC:-clang-19}
+"$cc" -std=c11 -Wall -Wextra -Iinstantwm scripts/nested_capture.c \
+    instantwm/wayland_protocols.c -lwayland-client -o "$root/capture"
 export HOME=$root XDG_RUNTIME_DIR=$root XDG_CONFIG_HOME=$root/config INSTANTWM_AUTOSTART=0
 export INSTANTWM_SOCKET=$root/wm.sock INSTANTWM_SOCKET_BIND=$root/wm.sock
 unset DISPLAY WAYLAND_DISPLAY
@@ -32,6 +36,13 @@ for scale in 1 2; do
     WAYLAND_DISPLAY=qa-parent instantwm/instantwm --backend nested >"$root/wm.log" 2>&1 &
     wm=$!
     wait_socket "$INSTANTWM_SOCKET"
+    # instantWM's inner compositor socket is auto-assigned in XDG_RUNTIME_DIR;
+    # INSTANTWM_SOCKET is the separate JSON IPC socket.
+    iwm_display=
+    for candidate in "$XDG_RUNTIME_DIR"/wayland-*; do
+        if [[ -S $candidate ]]; then iwm_display=$(basename "$candidate"); break; fi
+    done
+    test -n "$iwm_display"
     timeout 5 ctl/ctl status >/dev/null
     timeout 5 ctl/ctl --json monitor list | python3 -c '
 import json, sys
@@ -41,6 +52,47 @@ size = monitor["width"], monitor["height"]
 assert size == (1200 // scale, 800 // scale), size
 print(f"Weston scale {scale} reported {size}")
 ' "$scale"
+    if [[ $scale == 1 ]]; then
+        timeout 10 ctl/ctl spawn xterm &
+        seen=0
+        for _ in {1..80}; do
+            if timeout 3 ctl/ctl --json window list | grep -q '"title": "xterm"'; then
+                seen=1
+                break
+            fi
+            sleep .1
+        done
+        test "$seen" == 1
+        sleep 1
+        WAYLAND_DISPLAY=$iwm_display "$root/capture" "$root/before.ppm"
+        timeout 5 ctl/ctl tag view 2
+        sleep 1
+        WAYLAND_DISPLAY=$iwm_display "$root/capture" "$root/hidden.ppm"
+        timeout 5 ctl/ctl tag view 1
+        sleep 1
+        WAYLAND_DISPLAY=$iwm_display "$root/capture" "$root/restored.ppm"
+        python3 - "$root" <<'PY'
+import os, sys
+from PIL import Image
+root = sys.argv[1]
+def content(name):
+    im = Image.open(os.path.join(root, name + '.ppm')).convert('RGB')
+    w, h = im.size
+    p = im.load()
+    count = 0
+    for y in range(40, h - 40, 6):
+        for x in range(20, w - 20, 6):
+            r, g, b = p[x, y]
+            if abs(r - 23) + abs(g - 26) + abs(b - 33) > 45:
+                count += 1
+    return count
+before, hidden, restored = (content(n) for n in ('before', 'hidden', 'restored'))
+print(f"nested tag visibility pixels: before={before} hidden={hidden} restored={restored}")
+assert before > 100, before
+assert hidden < before * 0.1, (hidden, before)
+assert restored > before * 0.5, (restored, before)
+PY
+    fi
     kill "$parent"
     wait "$parent" || true
     parent=

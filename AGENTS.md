@@ -39,6 +39,7 @@ and the C host shims sit next to the Blood files in `instantwm/*.c|*.h`.
 Run from `instantwm/` unless noted (see `scripts/README.md` for the worktree flow):
 
 ```sh
+scripts/check_backend_conformance.py
 BLOOD_CC=clang-19 blood check --db /home/benjamin/stuff/instantWM-blood/.blood
 BLOOD_CC=clang-19 blood lint  --db /home/benjamin/stuff/instantWM-blood/.blood
 BLOOD_CC=clang-19 BLOOD_JOBS=1 blood test --engine vm --db /home/benjamin/stuff/instantWM-blood/.blood
@@ -108,5 +109,8 @@ named constant or an inline explanation.
 ## Submitting changes
 
 - Keep diffs focused; don't mix mechanical renames with behavior changes.
-- Run `blood check`, VM tests, native tests (under Xvfb) and the release build.
+- Run `scripts/check_backend_conformance.py`, `blood check`, VM tests, native
+  tests (under Xvfb), `scripts/check_nested_session.sh` and the release build.
+  Classify any new default-bodied `Backend` method in
+  `docs/BACKEND-CONFORMANCE.md`.
 - Commit on your worktree branch; do not push/merge unless asked.

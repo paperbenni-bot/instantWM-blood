@@ -107,6 +107,8 @@ tests.
 Refusals are engine-specific and produce exit code 2. Blood 0.0.23 executes
 test cohorts in parallel by default; `BLOOD_JOBS=1` serializes native tests
 because the X11 cases share the `xvfb-run` display. Blood check, the release
-build (`instantwm` and `ctl`) and `scripts/check_nested_session.sh` passed.
+build (`instantwm` and `ctl`), `scripts/check_backend_conformance.py` and
+`scripts/check_nested_session.sh` (including an XWayland `xterm` tag-switch
+pixel check) passed.
 Lint still reports advice warnings. See [AGENTS.md](AGENTS.md) for commands
 and [iteration notes](docs/ITERATION.md) for benchmarks.
