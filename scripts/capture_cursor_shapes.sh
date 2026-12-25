@@ -336,6 +336,7 @@ fi
 # --- instantwm nested + inner client ------------------------------------
 start_bg wm "$OUT/logs/wm.log" \
     env DISPLAY="$DISP" XDG_RUNTIME_DIR="$RT" WAYLAND_DISPLAY="$WSOCK" \
+        INSTANTWM_AUTOSTART=0 XDG_CONFIG_HOME="$OUT/config" \
         INSTANTWM_SOCKET="$OUT/iwm.sock" INSTANTWM_SOCKET_BIND="$OUT/iwm.sock" \
         HOME="$OUT/home" TMPDIR="$TMPDIR" \
         "$WM_BIN" --backend nested
