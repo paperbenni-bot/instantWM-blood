@@ -180,15 +180,13 @@ monitor geometry + focus invariants.
 These need edits in files the wave was told not to touch. Each entry gives
 the exact location and proposed fix; no failing test was left in the suite.
 
-1. **`SizeHints.constrain` overflow** — `instantwm/core/types.blood:398-424`
-   (called with raw client hints from `instantwm/wm/floating.blood:163`).
-   With `base_width = 0x80000000` (parsed as `i32::MIN`) and a normal
-   floating resize, `w -= sub_w` overflows and traps. Proposed: clamp hint
-   fields and use saturating arithmetic inside `SizeHints.constrain` (same
-   `0..65535` clamp now used in `arrange.blood`), or sanitize at both X11
-   `read_props`/`size_hints_at` and Wayland `size_hints` parse sites.
-   Regression: pure test with negative/INT_MAX fields around
-   `float_resize_step` + `constrain`.
+1. **`SizeHints.constrain` overflow — FIXED** (`core/types.blood`).
+   `SizeHints.sanitized` clamps every ICCCM hint field to `0..65535`;
+   `constrain_with_aspect`/`constrain_aspect_size` sanitize hints and clamp
+   input sizes to `1..65535` before arithmetic, so `base_width = i32::MIN`,
+   negative increments or `i32::MAX` limits cannot overflow/trap. Regression:
+   VM `absurd negative or extreme size hints cannot overflow constrain`
+   (`core/types_tests.blood`).
 2. **`ManagedWins` cap 128** — `instantwm/backend/x11_backend.blood:526-551`
    (check at `:1926-1929`). The 129th+ managed window is silently missing
    from the set, so its `ConfigureRequest` is treated as unmanaged and
