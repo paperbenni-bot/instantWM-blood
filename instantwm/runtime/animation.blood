@@ -504,15 +504,26 @@ pub fn animation_preview_duration_ns(cfg: AnimationsCfg, base_ms: u64) -> u64 {
 
 /// Record a rectangle as displayed, bounding the cache.
 pub fn AnimationQueue.remember(mut q: AnimationQueue, win: u32, rect: Rect) {
+    if q.displayed.len() >= ANIMATION_DISPLAYED_CAP && !q.displayed.contains(win) {
+        // Only evict idle history. A transition needs its displayed origin
+        // for retargeting even when the cache is full.
+        let live: Map<u32, Rect> = Map.new()
+        for entry in q.entries.view_of() {
+            live.insert(entry.win, q.displayed.lookup(entry.win) ?? entry.from)
+        }
+        q.displayed = move live
+    }
     q.displayed.insert(win, rect)
-    if q.displayed.len() > ANIMATION_DISPLAYED_CAP { q.displayed = Map.new() }
 }
 
 fn AnimationQueue.drop_entries(mut q: AnimationQueue, win: u32) {
-    let kept: Vec<WindowAnimation> = []
-    let entries = std.mem.take(mut q.entries)
-    for a in entries.view_of() { if a.win != win { kept.push(a) } }
-    q.entries = move kept
+    for i in 0..q.entries.len() {
+        if q.entries[i].win == win {
+            let removed = q.entries[i]
+            let _ = q.entries.remove_copy(i) ?? removed
+            return
+        }
+    }
 }
 
 /// Forget a destroyed/unmapped window.
@@ -525,6 +536,7 @@ pub fn AnimationQueue.forget(mut q: AnimationQueue, win: u32) {
     }
     let _ = q.duration_overrides.remove(win)
     let _ = q.placed_border.remove(win)
+    let _ = q.displayed.remove(win)
 }
 
 /// Cancel an in-flight transition without forgetting the window's last
@@ -542,21 +554,15 @@ pub fn AnimationQueue.start_border(
     cfg: AnimationsCfg, base_ms: u64,
 ) -> bool {
     let target_border = border_width_clamped(to_border)
-    for a in q.entries.view_of() {
-        if a.win == win && a.to == to {
-            if a.to_border == target_border { return true }
-            let kept: Vec<WindowAnimation> = []
-            for e in q.entries.view_of() {
-                if e.win == win {
-                    let updated = e
-                    updated.to_border = target_border
-                    updated.anchors = surface_anchors_between(
-                        updated.from, updated.to, updated.from_border, target_border,
-                    )
-                    kept.push(updated)
-                } else { kept.push(e) }
+    for i in 0..q.entries.len() {
+        let entry = q.entries[i]
+        if entry.win == win && entry.to == to {
+            if entry.to_border != target_border {
+                q.entries[i].to_border = target_border
+                q.entries[i].anchors = surface_anchors_between(
+                    entry.from, entry.to, entry.from_border, target_border,
+                )
             }
-            q.entries = move kept
             return true
         }
     }
@@ -569,35 +575,8 @@ pub fn AnimationQueue.start_border(
             return false
         }
     }
-    if from == to {
-        AnimationQueue.drop_entries(mut q, win)
-        AnimationQueue.remember(mut q, win, to)
-        q.placed_border.insert(win, target_border)
-        return false
-    }
     let from_border = AnimationQueue.presented_border(q, win, target_border)
-    let duration = animation_duration_ns_base(cfg, from, to, base_ms)
-    if duration == 0u64 {
-        AnimationQueue.drop_entries(mut q, win)
-        AnimationQueue.remember(mut q, win, to)
-        q.placed_border.insert(win, target_border)
-        return false
-    }
-    AnimationQueue.drop_entries(mut q, win)
-    q.displayed.insert(win, from)
-    q.placed_border.insert(win, from_border)
-    q.entries.push(WindowAnimation {
-        win,
-        from,
-        to,
-        started_ns: now_ns,
-        duration_ns: duration,
-        from_border,
-        to_border: target_border,
-        displayed_border: from_border,
-        anchors: surface_anchors_between(from, to, from_border, target_border),
-    })
-    true
+    AnimationQueue.start_from_border(mut q, win, from, to, from_border, target_border, now_ns, cfg, base_ms)
 }
 
 /// Arm a transition to `to` with the default duration. Returns true when it
@@ -671,9 +650,10 @@ pub fn AnimationQueue.start_base_ms(
 /// backend's Configure path uses the width that belongs to this frame.
 pub fn AnimationQueue.tick(mut q: AnimationQueue, now_ns: u64) -> Vec<Effect> {
     let fx: Vec<Effect> = []
-    let keep: Vec<WindowAnimation> = []
-    let entries = std.mem.take(mut q.entries)
-    for a in entries.view_of() {
+    // Compact survivors in place, retaining their event order and capacity.
+    let kept = 0u64
+    for i in 0..q.entries.len() {
+        let a = q.entries[i]
         let elapsed = if now_ns > a.started_ns { now_ns - a.started_ns } else { 0u64 }
         let t = if a.duration_ns == 0u64 {
             1.0
@@ -686,18 +666,15 @@ pub fn AnimationQueue.tick(mut q: AnimationQueue, now_ns: u64) -> Vec<Effect> {
         let border = if done { a.to_border } else { interpolate_border(a.from_border, a.to_border, t) }
         fx.push(.SetBorder { win: a.win, width: border })
         fx.push(.Configure { win: a.win, rect })
+        q.displayed.insert(a.win, rect)
+        q.placed_border.insert(a.win, border)
         if !done {
-            let updated = a
-            updated.displayed_border = border
-            keep.push(updated)
-            q.displayed.insert(a.win, rect)
-            q.placed_border.insert(a.win, border)
-        } else {
-            q.displayed.insert(a.win, a.to)
-            q.placed_border.insert(a.win, a.to_border)
+            q.entries[kept] = a
+            q.entries[kept].displayed_border = border
+            kept += 1
         }
     }
-    q.entries = move keep
+    q.entries.truncate(kept)
     fx
 }
 
