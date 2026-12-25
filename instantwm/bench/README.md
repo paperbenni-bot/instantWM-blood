@@ -116,3 +116,24 @@ cached geometry, tag selection, sticky and hidden state. It checks both
 plans against expected entries for two monitors. The second monitor keeps
 a fullscreen window with stale animation data. Arbitrary monitor counts,
 protocol ordering and GPU rendering remain outside this model.
+
+## Split traversal, focus and animation queue
+
+Local Blood 0.0.23 release medians in ns/iteration, seven samples with
+`--warmup-ms 60 --min-ms 80`. These measure individual operations. They
+do not measure frame latency or pointer motion.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Assign 4 windows | 391.9 | 188.3 |
+| Assign 16 windows | 2,006.3 | 530.4 |
+| Assign 64 windows | 28,855 | 1,422.8 |
+| Resolve most recent focus | 8,250.3 | 770.7 |
+| Resolve requested focus | 8,010.0 | 737.7 |
+| Commit focus | 1,572.9 | 1,564.9 |
+| Animation queue | 1,125.7 | 960.9 |
+
+The largest gains came from borrowing the split tree and focus state.
+Focus commit was essentially unchanged. The bounded tests cover pixel
+partitioning, modal graphs and animation lifecycle transitions. They
+cannot establish equivalence for arbitrary trees or event sequences.
