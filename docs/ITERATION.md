@@ -40,6 +40,37 @@ Per executed test: VM went from 110 ms to 165 ms (1.97x wall time for 1.32x
 tests); native from 37.7 ms to 46.6 ms (1.87x wall time for 1.51x tests).
 The native suite still exits 2 due to refused (VM-only) tests, 0 failures.
 
+## Refresh 2026-12-25 (`d717177`, Blood 0.0.22)
+
+The port grew again (adversarial X11/Wayland harnesses, portal backend,
+M8 gestures/hot corners, animations, touch/tablet wiring, output projection,
+wallpaper manager, logging, and many test suites). Re-measured on a clean
+snapshot of `d717177` with Blood 0.0.22, clang 19.1.1, 32-vCPU EPYC-Rome.
+Load average during the runs was **3.3-7.0** (lower than the 11-27 of the
+`bf6adb3` refresh), so cold-build improvements are partly lower contention;
+treat differences under ~20 % as noise. Rust numbers were not re-run.
+
+| Command | State | Median | Notes |
+|---|---|---:|---|
+| `blood check` | no-op | **0.03** | |
+| `blood build instantwm.main --release` | no-op | **2.46** | relink floor (2.45 / 2.48 implied by no-op runs; build script no-op 2.50/2.57) |
+| `blood build instantwm.main --release` | cold | **14.6** | best-of-two (19.10 / 14.59 s); first run warms package cache |
+| `blood build instantwm.main` | cold | **13.5** | best-of-two (13.78 / 13.54 s) |
+| `blood build instantwm.main` | warm, one edit | **2.46** | (2.46 / 2.51 s) |
+| `blood build instantwm.main --release` | warm, one edit | **2.94** | (2.94 / 2.97 s) |
+| `blood test --engine vm` | no-op | **183.7** | 1489 picked, 975 executed/passed, 514 refused (184.25 / 183.19 s) |
+| `blood test --release --engine native` | no-op (Xvfb) | **91.2** | 1489 picked, 1477 executed/passed, 12 refused (91.02 / 91.45 s) |
+| native, single target `backend/x11_backend.blood` | no-op (Xvfb) | **63.8** | 120 picked, 118 passed, 2 refused |
+
+Per executed test: VM 165 -> 188 ms (1.43x wall time for 1.25x tests); native
+46.6 -> 61.8 ms (1.76x wall time for 1.33x tests). The native suite still
+exits 2 due to refused (VM-only) tests, 0 failures.
+
+Lines at `d717177`: **108,133** `.blood` lines (was 73,839 at `bf6adb3`),
+**51,472** hand-written C/host+harness lines (was 34,923), **49,780**
+generated protocol lines (was 43,583). Raw build logs are in
+`/home/benjamin/stuff/.tmp/bench-final/logs/`.
+
 ## Environment and method
 
 | | |

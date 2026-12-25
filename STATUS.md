@@ -33,8 +33,13 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
 - **Runtime**: single backend-neutral event loop split into events/input/
   client_messages/tray/menu_runtime/monitors/loop/animation; hover/drag/title-
   drag/tag-drag/tree-resize/slop/overlay modules; focus/hover policies;
-  thresholded Super+client drags; hover/drag/drop paths;
-  animations (spawn, tag-slide, layout preview, per-effect durations); spawn
+  thresholded Super+client drags; hover/drag/drop paths; pointer warp policy
+  (`wm/warp.blood`), sidebar volume swipe and bottom-bar swipe/click-hold
+  gestures (`wm/gestures.blood`), latched/hysteretic top-right hot corners
+  (`wm/hot_corner.blood`, deliberately immune to slow-motion/jitter thrash),
+  WM touch drag capture (`wm/touch.blood` + deferred touch claim handshake),
+  wallpaper helper lifecycle manager (`wallpaper.blood`), animations (spawn,
+  tag-slide, layout preview, per-effect durations); spawn
   environment (`DESKTOP_STARTUP_ID`, hook env, `INSTANTWM_SOCKET`,
   `INSTANTWM`/`INSTANTWM_BACKEND`, display env, `XDG_ACTIVATION_TOKEN` on
   Wayland/DRM, pending-launch tracking); `INSTANTWM_LOG` leveled logger.
@@ -51,18 +56,24 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
     tokens, cursor-shape, pointer constraints/relative/warp/shortcuts-inhibit/
     virtual input, gestures, tablet-v2, touch, text-input-v3/input-method-v2
     with popup compositing, foreign-toplevel, output management/power,
-    ext-workspace, transient seat, xdg-toplevel-icon display in bar title
-    cells, image-copy-capture (shm/dmabuf/cursor), gamma-control (GLES2),
-    DRM-lease protocol paths, security-context filtering and sandbox metadata.
+    ext-workspace (runtime tag sync), transient seat, xdg-toplevel-icon display
+    in bar title cells, xdg-toplevel-drag with WM drag handshake, renderer
+    output scale/rotation/transform + buffer transforms + mirror-fit projection
+    (contain/cover), tablet-v2 DRM/libinput translation, image-copy-capture
+    (shm/dmabuf/cursor), gamma-control (GLES2), DRM-lease protocol paths,
+    security-context filtering and sandbox metadata.
   - **DRM/KMS**: libseat/udev/libinput/GBM/EGL/atomic-flip/VT policy and pure
     session state model; hardware paths remain `TODO(hw)` (no GPU/seat on this
     machine).
 - **UI**: bar model/paint/hit-test/i3bar status parsing/status sources/clock
   fallback, per-monitor tag slots, xdg-toplevel-icon icons, external
-  `instantmenu` integration for choosers/tray, in-process chooser models, tray
-  (embedded StatusNotifierWatcher + XEmbed + theme-first icons + DBusMenu
-  refresh), GlobalShortcuts portal client state machine (backend service is
-  being ported).
+  `instantmenu` integration for choosers/tray, native tray menu pointer
+  selection, tray (embedded StatusNotifierWatcher + XEmbed + theme-first icons
+  + DBusMenu refresh), GlobalShortcuts portal client and
+  `org.freedesktop.impl.portal.desktop.instantwm` backend service with
+  persistence/prompt model, X11 portal trigger grabs, menu/draw interception
+  and config-reload reserved-chord sync. Highlight clipping, status-click mode
+  reset and action edge parity landed.
 - **D-Bus / IPC / session**: JSON IPC server/`ctl` split into socket/persist/
   query/command modules; desktop hooks, autostart, reload, monitor lifecycle;
   D-Bus host helpers; systray watcher/SNI.
@@ -73,11 +84,12 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
   `docs/RUST-PARITY-AUDIT-2.md` for the live checklist. Highlights:
   - DRM/KMS hardware verification (`TODO(hw)`) and hardware-dependent protocol
     paths (KMS gamma, DRM lease output handover, DRM modeset/transform/scale).
-  - Remaining protocol partials (touch/tablet hardware wiring, dmabuf feedback
-    v4, xdg-toplevel-drag, workspace runtime sync, WM touch drag capture).
-  - Remaining parity items (Wayland scene scale/rotation/mirror_fit rendering,
-    Wayland wallpaper, native opacity/scale animations, menu/prompt polish,
-    input backend apply, portal backend wiring, adversarial-client wave).
+  - Remaining protocol/parity items: client cursor surfaces, xdg-output
+    logical size, screenshot/capture orientation policy, fractional output
+    scale, parent tablet scaled coords, `xdg_toplevel.move`/`resize` serials,
+    tablet hardware verification, native opacity/scale animations, portal
+    visual prompt UX, live input-config apply, residual adversarial OPEN items
+    in `docs/ADVERSARIAL-X11.md`/`docs/ADVERSARIAL-WAYLAND.md`.
   - TECH-DEBT W6 residual items and C-AUDIT deferred mirrors/waves.
   - UX/design questions collected in `docs/QA-FINDINGS*.md` awaiting user
     decisions (never encoded into tests before confirmation).
@@ -87,11 +99,12 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
 ## Verification
 
 - `BLOOD_CC=clang-19 blood check`
-- `BLOOD_CC=clang-19 blood test --engine vm` — **1327 picked, 899 executed,
-  899 passed, 0 failed, 428 refused** (Blood 0.0.22, commit `98edcdb`).
+- `BLOOD_CC=clang-19 blood test --engine vm` — **1489 picked, 975 executed,
+  975 passed, 0 failed, 514 refused** (Blood 0.0.22, commit `d717177`).
 - `TMPDIR=/home/benjamin/stuff/.tmp xvfb-run -a -s "-screen 0 1280x800x24"
-  BLOOD_CC=clang-19 blood test --release --engine native` — **1327 picked,
-  1315 executed, 1315 passed, 0 failed, 12 refused**.
+  BLOOD_CC=clang-19 blood test --release --engine native` — **1489 picked,
+  1477 executed, 1477 passed, 0 failed, 12 refused**.
+- Benchmarks refreshed against `d717177` (see `README.md`/`docs/ITERATION.md`).
 - `cd instantwm && BLOOD_CC=clang-19 blood build --release` — ok.
 - Counts move as tests are added; refused tests are VM-only tape/fuzz or
   native-only host tests as appropriate.
