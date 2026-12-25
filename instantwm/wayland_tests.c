@@ -4455,7 +4455,7 @@ int32_t wmwl_test_commit_trace(uint64_t handle, WmwlCommitSnapshot *out, size_t 
     wl_surface_commit(surf);
     tc_pump(c, 3);
     TRACE_SNAP();
-    /* 12-13: attach A and commit while mapped: drawable again. */
+    /* 12-13: a new attach after withdrawal requests a new map. */
     wl_surface_attach(surf, a, 0, 0);
     wl_surface_damage(surf, 0, 0, 64, 48);
     tc_pump(c, 3);
@@ -4473,6 +4473,16 @@ int32_t wmwl_test_commit_trace(uint64_t handle, WmwlCommitSnapshot *out, size_t 
     wmwl_map(handle, ds->id);
     tc_pump(c, 2);
     TRACE_SNAP();
+    /* A held NULL attach must withdraw exactly when the barrier clears. */
+    ds->fifo_barrier = 1;
+    wp_fifo_v1_wait_barrier(fifo);
+    wl_surface_attach(surf, NULL, 0, 0);
+    wl_surface_commit(surf);
+    tc_pump(c, 3);
+    if (!ds->pending_detach || !ds->wm_mapped || !ds->buffer) goto out;
+    surface_ext_presented(ds);
+    if (ds->pending_detach || ds->wm_mapped || ds->buffer || ds->map_requested || ds->in_stack)
+        goto out;
     if (n <= out_len) rc = (int32_t)n;
     else rc = (int32_t)out_len;
 #undef TRACE_SNAP

@@ -456,6 +456,7 @@ static void surface_attach_req(struct wl_client *client, struct wl_resource *res
         if (old != NULL && old != nb) buffer_maybe_free_orphan(old);
         return;
     }
+    s->pending_detach = 0;
     /* The buffer switch is finalized at commit: a fifo or commit-timing
      * constraint may hold this commit, in which case the previous buffer is
      * restored (see the surface_ext_commit block in surface_commit_req). */
@@ -781,6 +782,56 @@ static void surface_assign_buffer(WmwlSurface *s, WmwlBuffer *nb) {
     s->attach_pending = 1;
 }
 
+/* Action ABI from backend/wayland_commit.blood. */
+enum { COMMIT_FIRST = 1, COMMIT_REQUEST_MAP = 2, COMMIT_EXPOSE = 4, COMMIT_WITHDRAW = 8 };
+extern uint32_t wmwl_toplevel_commit_plan(uint32_t started, uint32_t requested,
+    uint32_t mapped, uint32_t drawable, uint32_t content, uint32_t buffered, uint32_t attached);
+
+void surface_apply_toplevel(WmwlSurface *s, int attached) {
+    WmwlHost *h = s->host;
+    uint32_t actions = wmwl_toplevel_commit_plan(s->ever_committed, s->map_requested,
+        s->wm_mapped, s->drawable, s->committed_content, s->buffer != NULL, attached);
+    if (attached || s->buffer != NULL) s->committed_content = s->buffer != NULL;
+    if (actions & COMMIT_FIRST) {
+        s->ever_committed = 1;
+        if (s->buffer != NULL) {
+            s->sw = surface_logical_w(s);
+            s->sh = surface_logical_h(s);
+        } else if (s->sw <= 0 || s->sh <= 0) {
+            s->sw = s->min_w > 0 ? s->min_w : 1;
+            s->sh = s->min_h > 0 ? s->min_h : 1;
+        }
+    }
+    if (actions & COMMIT_REQUEST_MAP) {
+        s->map_requested = 1;
+        WmwlEvent ev = event_new(WM_EVENT_MAP_REQUEST, s->id);
+        ev.x = s->sx; ev.y = s->sy; ev.w = s->sw; ev.h = s->sh;
+        push_event(h, ev);
+    }
+    if (actions & COMMIT_EXPOSE) {
+        s->drawable = 1;
+        struct wl_resource *out_res = output_res_for_client(h, surface_client(s));
+        if (out_res != NULL) wl_surface_send_enter(s->resource, out_res);
+        push_event(h, event_new(WM_EVENT_EXPOSE, s->id));
+    }
+    if (actions & COMMIT_WITHDRAW) {
+        toplevel_ext_unmap(s);
+        /* The client withdrew its content: same meaning as an X11
+         * unmap. Reset the request state so a later re-attach maps it
+         * again through the WM (a fresh MapRequest). */
+        s->drawable = 0;
+        s->wm_mapped = 0;
+        s->wm_presentation_hidden = 0;
+        s->map_requested = 0;
+        s->ever_committed = 0;
+        stack_remove(s);
+        focus_clear_if(h, s);
+        WmwlEvent ev = event_new(WM_EVENT_UNMAP_NOTIFY, s->id);
+        ev.mode = 0;
+        push_event(h, ev);
+    }
+}
+
 /* Apply the surface's current pending state. This is the original
  * wl_surface.commit body, now also called for cached synchronized-subsurface
  * state once its parent applies state. */
@@ -883,49 +934,10 @@ static void surface_commit_apply_now(WmwlSurface *s) {
     layer_surface_commit(s);
 
     if (s->role == WM_ROLE_TOPLEVEL) {
-        if (!s->ever_committed) {
-            s->ever_committed = 1;
-            if (s->buffer != NULL) {
-                s->sw = surface_logical_w(s);
-                s->sh = surface_logical_h(s);
-            } else if (s->sw <= 0 || s->sh <= 0) {
-                s->sw = s->min_w > 0 ? s->min_w : 1;
-                s->sh = s->min_h > 0 ? s->min_h : 1;
-            }
-            if (!s->map_requested) {
-                s->map_requested = 1;
-                WmwlEvent ev = event_new(WM_EVENT_MAP_REQUEST, s->id);
-                ev.x = s->sx; ev.y = s->sy; ev.w = s->sw; ev.h = s->sh;
-                push_event(h, ev);
-            }
-        }
-        if (s->wm_mapped && s->buffer != NULL && !s->drawable) {
-            s->drawable = 1;
-            struct wl_resource *out_res = output_res_for_client(h, surface_client(s));
-            if (out_res != NULL) wl_surface_send_enter(s->resource, out_res);
-            push_event(h, event_new(WM_EVENT_EXPOSE, s->id));
-        }
-        if (!s->buffer && s->map_requested) {
-            /* An attached xdg_toplevel_drag toplevel detaches on unmap
-             * (withdrawing the buffer). */
-            toplevel_drag_surface_unmapped(s);
-        }
-        if (!s->buffer && (s->drawable || s->wm_minimized)) {
-            toplevel_ext_unmap(s);
-            /* The client withdrew its content: same meaning as an X11
-             * unmap. Reset the request state so a later re-attach maps it
-             * again through the WM (a fresh MapRequest). */
-            s->drawable = 0;
-            s->wm_mapped = 0;
-            s->wm_presentation_hidden = 0;
-            s->map_requested = 0;
-            s->ever_committed = 0;
-            stack_remove(s);
-            focus_clear_if(h, s);
-            WmwlEvent ev = event_new(WM_EVENT_UNMAP_NOTIFY, s->id);
-            ev.mode = 0;
-            push_event(h, ev);
-        }
+        int attached = s->attach_pending && !ext_hold;
+        if (ext_hold && s->attach_pending && s->pending_buffer == NULL)
+            s->pending_detach = 1;
+        surface_apply_toplevel(s, attached);
     } else if (s->role == WM_ROLE_POPUP) {
         if (s->input_popup_role) {
             /* Input-method popup: compositor-positioned at the focused text

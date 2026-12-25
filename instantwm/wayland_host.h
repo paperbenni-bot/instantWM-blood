@@ -539,6 +539,8 @@ struct WmwlSurface {
     int wm_presentation_hidden; /* off-tag presentation hide, not a protocol unmap */
     int wm_minimized; /* WM hide retains foreign handles for restore. */
     int drawable;             /* buffer attached while wm-mapped */
+    int pending_detach;       /* FIFO or commit timer holds a NULL attach */
+    int committed_content;    /* survives attach, off-tag hide and minimize */
     int destroy_emitted;
 
     /* xdg_surface.set_window_geometry: the client-visible bounds inside its
@@ -1971,6 +1973,7 @@ void surface_ext_free(WmwlSurface *s);
 void surface_ext_surface_gone(WmwlSurface *s);
 int surface_ext_commit(WmwlSurface *s);
 void surface_ext_presented(WmwlSurface *s);
+void surface_apply_toplevel(WmwlSurface *s, int attached);
 void presentation_present(WmwlHost *h);
 void xdg_outputs_update(WmwlHost *h);
 void output_heads_broadcast(WmwlHost *h);

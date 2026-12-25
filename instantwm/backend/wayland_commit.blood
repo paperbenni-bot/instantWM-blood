@@ -1,10 +1,33 @@
 namespace instantwm
 
-// wl_surface attach/commit state machine: a pure mirror of surface_attach_req
-// and surface_commit_req in wayland_surface.c (plus the wmwl_configure/map/
-// unmap surface transitions in wayland_window.c). The live C code stays the
-// hot path; the native test drives the real protocol path over an
-// attach/commit/hold trace and compares every snapshot with this model.
+// Toplevel lifecycle policy shared by the live C host and the pure buffer
+// model. C owns resource references, protocol events and stack mutation.
+// These flags are the result ABI of wmwl_toplevel_commit_plan.
+const COMMIT_FIRST: u32 = 1
+const COMMIT_REQUEST_MAP: u32 = 2
+const COMMIT_EXPOSE: u32 = 4
+const COMMIT_WITHDRAW: u32 = 8
+
+/// An initial empty commit asks for configuration. A committed null attach
+/// after content withdraws the window, even while hidden or minimized.
+/// "drawable" is cleared on attach and cannot answer whether content existed.
+pub fn toplevel_commit_plan(started: u32, requested: u32, mapped: u32, drawable: u32,
+                            content: u32, buffered: u32, attached: u32) -> u32 {
+    if attached != 0 && buffered == 0 && content != 0 { return COMMIT_WITHDRAW }
+    let actions = 0u32
+    if started == 0 {
+        actions = COMMIT_FIRST
+        if requested == 0 { actions = actions | COMMIT_REQUEST_MAP }
+    }
+    if mapped != 0 && buffered != 0 && drawable == 0 { actions = actions | COMMIT_EXPOSE }
+    actions
+}
+
+@c_fn("wmwl_toplevel_commit_plan")
+pub fn toplevel_commit_host(started: u32, requested: u32, mapped: u32, drawable: u32,
+                            content: u32, buffered: u32, attached: u32) -> u32 {
+    toplevel_commit_plan(started, requested, mapped, drawable, content, buffered, attached)
+}
 
 /// Observable commit state of one surface. Mirrors WmwlCommitSnapshot in
 /// wayland_host.h field for field.
@@ -73,6 +96,7 @@ pub struct CommitState {
     pub pending_buffer: u32,
     pub attach_pending: bool,
     pub ever_committed: bool,
+    pub committed_content: bool,
     pub map_requested: bool,
     pub wm_mapped: bool,
     pub drawable: bool,
@@ -118,7 +142,7 @@ pub struct CommitState {
 pub fn CommitState.new(role: u32) -> CommitState {
     CommitState {
         role, buffer: 0u32, held_prev: 0u32, pending_buffer: 0u32,
-        attach_pending: false, ever_committed: false, map_requested: false,
+        attach_pending: false, ever_committed: false, committed_content: false, map_requested: false,
         wm_mapped: false, drawable: false, configured: false,
         popup_configured: false, popup_listed: false, layer_mapped: false,
         layer_configured: false, xwl_serial_valid: false,
@@ -256,7 +280,11 @@ pub fn commit_commit(s: CommitState, ext_hold: bool) -> CommitState {
     }
 
     if cur.role == WM_ROLE_TOPLEVEL {
-        if !cur.ever_committed {
+        let actions = toplevel_commit_plan(bool_to_flag(cur.ever_committed),
+            bool_to_flag(cur.map_requested), bool_to_flag(cur.wm_mapped), bool_to_flag(cur.drawable),
+            bool_to_flag(cur.committed_content), cur.buffer, bool_to_flag(cur.attach_pending && !ext_hold))
+        if cur.buffer != 0u32 || (cur.attach_pending && !ext_hold) { cur.committed_content = cur.buffer != 0u32 }
+        if actions & COMMIT_FIRST != 0 {
             cur.ever_committed = true
             if cur.buffer != 0u32 {
                 cur.sw = commit_logical_len(cur.has_geometry, cur.geo_w, cur.bw,
@@ -267,12 +295,10 @@ pub fn commit_commit(s: CommitState, ext_hold: bool) -> CommitState {
                 cur.sw = if cur.min_w > 0i32 { cur.min_w } else { 1i32 }
                 cur.sh = if cur.min_h > 0i32 { cur.min_h } else { 1i32 }
             }
-            if !cur.map_requested { cur.map_requested = true }
         }
-        if cur.wm_mapped && cur.buffer != 0u32 && !cur.drawable {
-            cur.drawable = true
-        }
-        if cur.buffer == 0u32 && cur.drawable {
+        if actions & COMMIT_REQUEST_MAP != 0 { cur.map_requested = true }
+        if actions & COMMIT_EXPOSE != 0 { cur.drawable = true }
+        if actions & COMMIT_WITHDRAW != 0 {
             cur.drawable = false
             cur.wm_mapped = false
             cur.map_requested = false

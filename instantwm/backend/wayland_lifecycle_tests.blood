@@ -1,0 +1,83 @@
+namespace instantwm
+
+// Explore client commits interleaved with WM map and minimize. The five
+// protocol states describe obligations independently of the host action bits.
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SurfacePhase { Fresh, Requested, MappedEmpty, Buffered, Visible, Invalid }
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum SurfaceOperation { Commit, Attach, Detach, Show, Hide }
+
+@derive(std.Copy)
+pub struct SurfaceLifecycle {}
+
+fn surface_phase_of(state: CommitState) -> SurfacePhase {
+    if state.map_requested != state.ever_committed || state.attach_pending
+        || state.committed_content != (state.buffer != 0u32)
+        || state.drawable != (state.wm_mapped && state.committed_content) {
+        return .Invalid
+    }
+    if !state.map_requested {
+        return if state.wm_mapped || state.committed_content { .Invalid } else { .Fresh }
+    }
+    if state.wm_mapped { return if state.committed_content { .Visible } else { .MappedEmpty } }
+    if state.committed_content { .Buffered } else { .Requested }
+}
+
+impl verify.Model<SurfacePhase, SurfaceOperation> for SurfaceLifecycle {
+    fn init(_model: Self, mut out: Vec<SurfacePhase>) { out.push(.Fresh) }
+
+    fn actions(_model: Self, phase: SurfacePhase, mut out: Vec<SurfaceOperation>) {
+        out.push(.Commit)
+        out.push(.Attach)
+        out.push(.Detach)
+        if phase != .Fresh { out.push(.Show); out.push(.Hide) }
+    }
+
+    fn step(_model: Self, phase: SurfacePhase, op: SurfaceOperation) -> Option<SurfacePhase> {
+        let state = CommitState.new(WM_ROLE_TOPLEVEL)
+        let content = phase == .Visible || phase == .Buffered
+        let mapped = phase == .Visible || phase == .MappedEmpty
+        if content { state = commit_attach(state, 1, 80, 60) }
+        if phase != .Fresh { state = commit_commit(state, false) }
+        if mapped { state = commit_map(state) }
+        if surface_phase_of(state) != phase { return .Some(.Invalid) }
+        let expected = match op {
+            .Show => {
+                state = commit_map(state)
+                if content { SurfacePhase.Visible } else { SurfacePhase.MappedEmpty }
+            }
+            .Hide => {
+                state = commit_unmap(state)
+                if content { SurfacePhase.Buffered } else { SurfacePhase.Requested }
+            }
+            .Commit => {
+                state = commit_commit(state, false)
+                if phase == .Fresh { SurfacePhase.Requested } else { phase }
+            }
+            .Attach => {
+                state = commit_commit(commit_attach(state, 2, 80, 60), false)
+                if mapped { SurfacePhase.Visible } else { SurfacePhase.Buffered }
+            }
+            .Detach => {
+                state = commit_commit(commit_attach(state, 0, 0, 0), false)
+                if content { SurfacePhase.Fresh } else if mapped { SurfacePhase.MappedEmpty }
+                else { SurfacePhase.Requested }
+            }
+        }
+        if expected != surface_phase_of(state) { return .Some(.Invalid) }
+        .Some(expected)
+    }
+
+    fn check(_model: Self, phase: SurfacePhase, mut broken: Vec<verify.FailureId>) {
+        if phase == .Invalid {
+            broken.push(verify.FailureId.invariant("surface", verify.FailureKind.Custom("map-lifecycle")))
+        }
+    }
+}
+
+test "reachable toplevel commits respect withdrawal and remapping" {
+    let spec = verify.spec<SurfaceLifecycle, SurfacePhase, SurfaceOperation>(SurfaceLifecycle {})
+    let space = spec.explore(.{ name: "toplevel_lifecycle" })
+    assert space.is_exhausted() && space.states_len() == 5u64
+}

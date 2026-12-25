@@ -94,6 +94,15 @@ void surface_ext_init(WmwlSurface *s) {
 
 /* Apply a held buffer (constraint cleared). */
 static void surface_release_pending(WmwlSurface *s) {
+    if (s->pending_detach) {
+        s->pending_detach = 0;
+        WmwlBuffer *old = s->buffer;
+        s->buffer = NULL;
+        if (old != NULL) buffer_drop_surface_ref(old, s);
+        surface_apply_toplevel(s, 1);
+        mark_dirty(s->host);
+        return;
+    }
     if (s->pending_buffer == NULL) return;
     WmwlBuffer *b = s->pending_buffer;
     s->pending_buffer = NULL;
@@ -321,7 +330,7 @@ void surface_ext_presented(WmwlSurface *s) {
         s->fifo_barrier = 0;
         changed = 1;
     }
-    if (changed && s->pending_buffer != NULL && !pending_timed(s)) surface_release_pending(s);
+    if (changed && !pending_timed(s)) surface_release_pending(s);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -767,7 +776,7 @@ static int commit_timer_cb(void *data) {
     /* The timer only clears the commit-timing constraint. A fifo barrier can
      * still hold the buffer: surface_ext_presented releases it once the
      * barrier clears. */
-    if (s->pending_buffer != NULL && !s->fifo_barrier) surface_release_pending(s);
+    if (!s->fifo_barrier) surface_release_pending(s);
     mark_dirty(s->host);
     return 0;
 }
