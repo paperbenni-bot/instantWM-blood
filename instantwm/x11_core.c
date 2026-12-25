@@ -45,6 +45,10 @@ void wm_warn_once(uint32_t slot) {
         host_warn_once(1,
             "instantwm: x11 grab table at capacity; "
             "further grabs are not tracked for release");
+    } else if (slot == 2) {
+        host_warn_once(2,
+            "instantwm: x11 managed window table at capacity (1024 windows); "
+            "further windows are not tracked for configure/unmap bookkeeping");
     }
 }
 

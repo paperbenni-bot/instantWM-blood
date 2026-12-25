@@ -138,6 +138,7 @@ struct options {
     int title_len;
     int steal_focus;
     int drop_first_after;
+    int self_unmap_after_ms;
 };
 
 static void options_default(struct options *o) {
@@ -207,6 +208,8 @@ static void parse_options(int argc, char **argv, struct options *o) {
     o->steal_focus = has_flag(argc, argv, "--steal-focus");
     if ((v = opt_value(argc, argv, "--drop-first-after")) != NULL)
         o->drop_first_after = (int)strtol(v, NULL, 0);
+    if ((v = opt_value(argc, argv, "--self-unmap-after")) != NULL)
+        o->self_unmap_after_ms = (int)strtol(v, NULL, 0);
     if (has_flag(argc, argv, "--no-focus-log")) o->report_focus = 0;
 }
 
@@ -575,6 +578,12 @@ static int mode_window(int argc, char **argv) {
     XSync(g_dpy, False);
     report("READY");
     maybe_steal_focus(&o, win);
+    if (o.self_unmap_after_ms > 0) {
+        msleep(o.self_unmap_after_ms);
+        XUnmapWindow(g_dpy, win);
+        XSync(g_dpy, False);
+        report("UNMAPPED %lu", (unsigned long)win);
+    }
     int configure_requests = 0;
     event_loop(g_dpy, &o, win, &configure_requests);
     return 0;
@@ -638,6 +647,33 @@ static int mode_multi(int argc, char **argv) {
     for (int i = 0; i < count; i++) XMapWindow(g_dpy, wins[i]);
     XSync(g_dpy, False);
     report("READY");
+    if (has_flag(argc, argv, "--last-configure") && count > 0) {
+        /* Wait until the WM has placed the last tile (first ConfigureNotify)
+         * before asking it to move/resize itself; this exercises a managed
+         * window's ConfigureRequest after it is tracked by the WM. */
+        Window last = wins[count - 1];
+        long deadline = now_ms() + 3000;
+        int saw = 0;
+        while (now_ms() < deadline && !saw) {
+            while (XPending(g_dpy) > 0) {
+                XEvent ev;
+                XNextEvent(g_dpy, &ev);
+                log_event(&ev);
+                if (ev.type == ConfigureNotify && ev.xconfigure.window == last) saw = 1;
+            }
+            if (!saw) msleep(5);
+        }
+        report("CONF_READY %d", saw);
+        XWindowChanges wc;
+        memset(&wc, 0, sizeof wc);
+        wc.x = 3;
+        wc.y = 7;
+        wc.width = 999;
+        wc.height = 777;
+        XConfigureWindow(g_dpy, last, CWX | CWY | CWWidth | CWHeight, &wc);
+        XSync(g_dpy, False);
+        report("CONF_SENT");
+    }
     if (o.drop_first_after > 0 && count > 0) {
         msleep(o.drop_first_after);
         XDestroyWindow(g_dpy, wins[0]);

@@ -51,6 +51,24 @@ overview restore (H9), move/drop/snap (H4-H5), and the non-X11-env M14 items
 (`--print-config`/startup launch metadata/`INSTANTWM_SOCKET`).
 
 
+**Adversarial X11 hardening follow-up (branch `wt/advx2`, 2026-12-25, base `5e6e2b5`):**
+Fixes the pending `docs/ADVERSARIAL-X11.md` §4 items owned by the X11/client
+files: `ManagedWins` 128 -> 1024 + warn-once, `PendingUnmaps` 32 -> 256 +
+two-notify retirement + destroy/withdraw cleanup, Rust `kill.rs` XKillClient
+fallback for known delete-less `WM_PROTOCOLS` (unreadable/missing stays
+no-op), `sane_floating_spawn_rect` + `WindowProps.position_explicit`
+(USPosition/PPosition) spawn policy, and incremental EWMH root/per-client
+property cache (100-window test: 2698 ms settle, one-client change 2 sync
+round trips vs 208 baseline, cache invalidated on destroy/withdraw/map).
+Pre-map `_NET_WM_STATE_ABOVE`/`BELOW` was re-checked against Rust: native X11
+ignores them (no atoms/handling in `startup.rs`/`properties.rs`), so Blood
+keeps safe ignore and records a UX question rather than inventing stacking;
+aspect hints were already resolved on `wt/hints`. Residual:
+`SizeHints.constrain` overflow remains in `core/types.blood`, and O(N²)
+per-map arrange/animation/bar repaint scaling remains outside the EWMH write
+cache. Tests/evidence in `docs/ADVERSARIAL-X11.md` §4-§5
+(`adversarial/x11_tests.blood`, `backend/x11_backend_tests.blood`).
+
 **Config/reload/print-config/keysym wave update (branch `wt/config`, 2026-12-24, base `c001aa4`):**
 H10 (as far as the allowed files permit), H11, the `--print-config` part of
 M14 and M15 are implemented; original evidence rows below remain the audit

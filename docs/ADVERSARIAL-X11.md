@@ -1,10 +1,13 @@
-# Adversarial X11 client robustness wave (branch `wt/advx`)
+# Adversarial X11 client robustness wave (branches `wt/advx` + `wt/advx2`)
 
-Base `98edcdb` (Blood 0.0.22). Worktree `/home/benjamin/stuff/.worktrees/advx`;
-every Blood command used `--db /home/benjamin/stuff/instantWM-blood/.blood`
-and `TMPDIR=/home/benjamin/stuff/.tmp`. Scratch artifacts/logs are under
-`/home/benjamin/stuff/.tmp/advx-*`. The main
-`/home/benjamin/stuff/instantWM-blood` working tree was not modified.
+Initial wave branch `wt/advx` (base `98edcdb`, Blood 0.0.22). Follow-up
+hardening wave branch `wt/advx2` (base `5e6e2b5`, Blood 0.0.22). Worktrees
+`/home/benjamin/stuff/.worktrees/advx` and
+`/home/benjamin/stuff/.worktrees/advx2`; every Blood command used
+`--db /home/benjamin/stuff/instantWM-blood/.blood` and
+`TMPDIR=/home/benjamin/stuff/.tmp`. Scratch artifacts/logs are under
+`/home/benjamin/stuff/.tmp/advx-*` and `/home/benjamin/stuff/.tmp/advx2-*`.
+The main `/home/benjamin/stuff/instantWM-blood` working tree was not modified.
 
 ## 1. Client harness and tests
 
@@ -17,18 +20,27 @@ and `TMPDIR=/home/benjamin/stuff/.tmp`. Scratch artifacts/logs are under
   `--hints-format`, `--state`, `--urgent`, `--never-focus`, `--take-focus`,
   `--no-protocols`, `--no-delete`, `--transient`, `--modal`, `--dialog-type`,
   `--argb`, `--shape`, `--borderless`, `--steal-focus`, `--title-len`,
-  `--self-resize`, etc.), `dialog` (parent + transient/modal child), `multi N`
-  (with `--drop-first-after`), `mapstorm N`, `destroystorm N`, `destroyrace N`,
+  `--self-resize`, `--self-unmap-after`, etc.), `dialog` (parent +
+  transient/modal child), `multi N` (with `--drop-first-after`,
+  `--last-configure`), `mapstorm N`, `destroystorm N`, `destroyrace N`,
   `popupstorm N`, `grab pointer|keyboard|confine`, `propschurn N`,
   `confstorm N`, `selftile`, `closecheck`, `badmessages`.
 - `scripts/adversarial/README.md` — build/run notes for the harness.
-- `instantwm/adversarial/x11_tests.blood` — 11 new regression tests (1 VM,
-  10 native under Xvfb). Native tests compile `adv_x11.c` into a `TempDir` and
-  spawn real clients against `X11Backend`. Every scenario checks
+- `instantwm/adversarial/x11_tests.blood` — 17 regression tests (2 VM,
+  15 native under Xvfb): the original 11 (1 VM + 10 native) plus the
+  `wt/advx2` follow-up `sane_floating_spawn_rect` pure test and 5 native tests
+  (130-window tracking, 34-window hide/destroy pending-unmap storm, close
+  graceful escalation, floating spawn sanity, 100-window incremental EWMH).
+  Native tests compile `adv_x11.c` into a `TempDir` and spawn real clients
+  against `X11Backend`. Every scenario checks
   `Model.invariant_violations(model).is_empty()`, X focus == model selection ==
   `_NET_ACTIVE_WINDOW`, `_NET_CLIENT_LIST` == managed client set, actual X
-  geometry/border == model for every client (fullscreen: monitor rect), then
-  proves responsiveness with a following client or event where applicable.
+  geometry/border == model for every visible client (fullscreen: monitor rect;
+  hidden clients are unmapped and parked offscreen by visibility), then proves
+  responsiveness with a following client or event where applicable. Additional
+  pure unit coverage for the new helpers (`position_explicit_at`,
+  close-policy matrix, `EwmhWriteCache`, expanded `ManagedWins`/`PendingUnmaps`
+  sets) lives in `instantwm/backend/x11_backend_tests.blood`.
 - Live verification additionally ran the real release WM under fresh
   Xvfb 1280x800x24 sessions (window geometry/stacking via `xwininfo`/`xprop`,
   RSS/fd checks in `/proc`).
@@ -47,23 +59,24 @@ encoded in tests; needs a user/product decision).
 | 1x1 / zero-size windows | **PASS** | 1x1 client is managed and tiled into a positive slot; zero-size configures are rejected by the server before redirect (1x1 is the minimum valid window). Included in `absurd hints ...` test. |
 | min/max/aspect/size-increment hints | **PASS (aspect landed on `wt/hints`)** | `WM_NORMAL_HINTS` min/max/increment/base and `PAspect` words 11-14 are parsed; tiled fill ignores hints for slot size, floating snap clamps; inverted/absurd/negative hints bounded. `PAspect` min/max adoption and aspect-constrained interactive resize landed on `wt/hints` (merged onto master with this wave) and `runtime/client_messages.blood` refreshes aspect fields live. The adversarial test covers extreme min/max/inc and an aspect-only client staying bounded. |
 | Huge/absurd geometry hints | **FIXED** | Before: legal `WM_NORMAL_HINTS` min/max/base/inc = `INT32_MAX` (or negative base) trapped `integer_overflow` in `min_slot_size_gated` (`layout/arrange.blood:67`) and killed the WM (`blood trap ...` live). Fix: saturating slot minimum and clamped hint fields before `SizeHints.constrain` in `layout/arrange.blood:60-160`; VM test `adversarial absurd size hints never overflow layout arithmetic` + native `absurd hints...` test. |
-| Negative positions | **PASS tiled / OPEN floating** | Tiled client spawned at `-500,-400` is laid out inside the work area. Explicitly positioned/fixed *floating* client at `-600,-400` stays offscreen: Rust has `sane_floating_spawn_rect` (`src/client/geometry.rs:198-286`, called from `lifecycle.rs:174-182`), Blood `manage_client` lacks the port (`wm/manage.blood:104-150`) — documented pending. |
+| Negative positions | **FIXED (floating spawn)** | Tiled client spawned at `-500,-400` is laid out inside the work area. Explicitly positioned/fixed *floating* client at `-600,-400` is now centered/clamped into the work area (`sane_floating_spawn_rect`, `wm/manage.blood`), automatic floating backends center over parent/work area, explicit USPosition/PPosition partially visible positions clamp, and oversized positions anchor; `WindowProps.position_explicit` parses `WM_NORMAL_HINTS` USPosition/PPosition (Wayland default false). Native `adversarial x11 floating spawn position sanity` (raw-hints negative/offscreen fixed client + auto dialog + partial explicit) and pure `adversarial sane floating spawn...`. |
 | Transient-for dialogs and modal windows | **PASS** | `dialog --modal` test: parent tiled, child floating with `transient_for == Some(parent)` and `is_modal`, focus on modal child; unmapping returns focus to parent. Non-modal transient child floats, focuses, returns focus on unmap. |
 | Clients without `WM_CLASS`/`WM_NAME` | **PASS robustness / UX-QUESTION** | Clients map, manage, paint (bar paint exercised with empty titles), invariant checks pass. Placeholder differs from Rust (`BROKEN = "broken"` vs empty strings); flagged as UX/parity question, not encoded in tests. |
 | Pre-map `_NET_WM_STATE` fullscreen | **FIXED** | Before: pre-map fullscreen client ended at work-area rect `0,33 1280x767` with bar visible (live `xwininfo`), because `animated_visibility_plan` republished underlying `c.geo` after the fullscreen `Configure`. Fix in `runtime/animation.blood:877-913`: visible true-fullscreen entries use the monitor rect unless overview is active; live now `0,0 1280x800` border 0 with bar logically suppressed; native tests. |
 | Pre-map `_NET_WM_STATE` maximized | **PASS** | Real client with `_NET_WM_STATE_MAXIMIZED_{VERT,HORZ}` before map in floating lens enters `Maximized`, fills work rect, atoms advertised, invariants pass. |
-| Pre-map `_NET_WM_STATE` above/below | **PASS safe / UX-QUESTION** | Clients are adopted and tracked normally, property preserved; stacking policy ignores above/below because `read_props` only extracts fullscreen/maximized/modal (`x11_backend.blood:2529-2536`, no `WindowProps` fields for above/below). Needs product parity decision. |
+| Pre-map `_NET_WM_STATE` above/below | **PASS safe / UX-QUESTION** | Clients are adopted and tracked normally, property preserved; stacking policy ignores above/below. Checked Rust: native X11 `properties.rs::update_window_type` handles only modal/fullscreen/maximized and `startup.rs` does not intern ABOVE/BELOW, so Rust native X11 parity is to ignore them (Rust Wayland's XWayland policy has an `is_above` path, Blood's `Client.keep_above` z-layer hook exists but is unpopulated on X11). No invented semantics; needs a product decision if above/below should map to keep_above/keep_below. |
 | Urgency hints | **PASS** | Urgent + never-focus client retains `is_urgent` and `WM_HINTS` urgency bit while never focused; focus clears urgency via existing path. Test also checks no focus steal. |
-| Clients without `WM_DELETE_WINDOW` | **PASS safe / OPEN fallback** | `CloseGraceful` sends no message when `WM_DELETE_WINDOW` is absent; test verifies no message and WM stays consistent. Rust escalates to `XKillClient` (`src/backend/x11/kill.rs:9-79`); Blood `backend/x11_backend.blood:2355-2368` has no fallback — documented pending. |
+| Clients without `WM_DELETE_WINDOW` | **FIXED** | Ported Rust `kill.rs` policy: `CloseGraceful` reads `WM_PROTOCOLS`; with `WM_DELETE_WINDOW` sends the delete message; with a complete known protocol list lacking it escalates to `XcbHost.kill` under a server grab; with missing/unreadable/truncated protocols it stays a safe no-op (never kills blindly). Native `adversarial x11 close graceful escalates only for known delete-less protocols` uses `closecheck --no-protocols` (stays managed), `--take-focus --no-delete` (killed/unmanaged), and normal delete; pure policy-matrix test + updated native owned-window test. |
 | `WM_TAKE_FOCUS` clients | **PASS** | Real client advertises protocol, receives `WM_TAKE_FOCUS` ClientMessage on focus (report log) and holds X focus; close/delete protocol handling checked. |
-| Multiple top levels in one process / same `WM_CLASS` | **PASS** | `multi 4` creates 4 top levels in one process; after client destroys the first, remaining 3 stay managed/focused/tracked, same class, invariants pass. Capacity limit >128 documented below. |
+| Multiple top levels in one process / same `WM_CLASS` | **PASS** | `multi 4` creates 4 top levels in one process; after client destroys the first, remaining 3 stay managed/focused/tracked, same class, invariants pass. |
+| 129+ managed top-level windows | **FIXED** | `ManagedWins` cap raised 128 -> 1024 with one-shot capacity warning; native `adversarial x11 tracks more than 128 managed windows` maps `multi 130 --last-configure`; the 130th client's ConfigureRequest (3,7 999x777) is re-asserted to its tiled slot instead of granted verbatim. |
 | ARGB / shape clients | **PASS** | 32-bit ARGB visual client (when Xvfb offers one; otherwise client reports `SKIP argb`) and XShape half-shaped client are managed/bounded/geometry-matched. |
 | Pointer / keyboard grabs and confined pointer | **PASS** | Real clients grab pointer/keyboard/confined pointer; WM still maps/focuses a new client, pointer keeps arriving to grabbing client, pointer confinement respected, killing grab client releases grab/unmanages its window and focus stays consistent. |
 | Clients resize themselves while tiled / ignore ConfigureNotify / configure storms | **PASS** | `selftile` requests 900x650 on ConfigureNotify (bounded 6 times, stays exact slot, exits cleanly); `confstorm 40` random geometry/border requests never move/shrink/upsize tiled client past slot; invariants/geometry checked while alive. |
-| Map/unmap/withdraw storms and destroy-while-managed races | **PASS** | `mapstorm 20` remains one managed client; `destroystorm 16` ephemerals all removed, survivor managed/selected; `destroyrace 40` map+destroy-before-handle leaves model count unchanged; next client maps/focuses. |
+| Map/unmap/withdraw storms and destroy-while-managed races | **FIXED pending-unmap bookkeeping** | `mapstorm 20` remains one managed client; `destroystorm 16` ephemerals all removed, survivor managed/selected; `destroyrace 40` map+destroy-before-handle leaves model count unchanged; next client maps/focuses. `PendingUnmaps` cap raised 32 -> 256, entries retire after the second suppressed UnmapNotify, and DestroyNotify/withdrawal/map remove stale ids; native `adversarial x11 hide destroy storm beyond 32 pending unmaps` hides 34 windows, destroys them, then verifies a fresh client's self-withdraw is delivered and EWMH props written. |
 | Property churn, malformed properties, stale properties | **PASS safe** | `propschurn 15` mutates bad UTF-8 title/class, state/hints, deletes title/class; `badmessages` sends bogus `_NET_WM_STATE` actions/unknown atoms/`_NET_CURRENT_DESKTOP`/`_NET_WM_DESKTOP`/`_NET_WM_MOVERESIZE`/tray opcodes plus self-transient modal mutation. Client stays tracked, valid UTF-8 strings, geometry/invariants consistent. Deletion keeps stale title (Rust filters empty titles too — parity; UX question). |
 | Malformed event / error / property-notify bursts | **FIXED** | See §3.2/§3.3; host pump skips dropped events and WM-owned mirror echoes; direct host test verifies `ConfigureNotify`, async `XError`, non-owned `MapNotify`, root `_NET_CLIENT_LIST` echo are skipped while sentinel `WM_NAME` PropertyNotify and own `MapNotify` still arrive. |
-| WM responsiveness / leaks | **PASS** | Storm group live RSS 17,464 → 17,692 KiB, fds 8 → 8, still handled ping client after 40-cycle storms; every native test ends with responsiveness/invariant checks. |
+| WM responsiveness / leaks | **FIXED EWMH property amplification** | Storm group live RSS 17,464 → 17,692 KiB, fds 8 → 8, still handled ping client after 40-cycle storms; every native test ends with responsiveness/invariant checks. `sync_ewmh` now caches root property groups and per-client `_NET_CLIENT_INFO`/`_NET_WM_DESKTOP` (invalidated on destroy/withdraw/map), and native `adversarial x11 hundred window EWMH sync stays incremental` maps 100 real windows in 2698 ms, then a one-client desktop/tag change costs 2 round trips instead of the baseline 208 (steady snapshot 0). Cache pure tests in `x11_backend_tests.blood`. |
 
 ## 3. Bugs found and fixed
 
@@ -175,10 +188,102 @@ after fix: `0,0 1280x800 border 0`, bar suppressed; existing fullscreen
 message test still passes and native pre-map fullscreen test asserts full
 monitor geometry + focus invariants.
 
-## 4. OPEN / pending items (files reserved by other agents)
+## 4. Follow-up wave (`wt/advx2`) fixes and remaining items
 
-These need edits in files the wave was told not to touch. Each entry gives
-the exact location and proposed fix; no failing test was left in the suite.
+The follow-up wave owned `backend/x11_backend.blood`,
+`backend/x11_backend_tests.blood`, `backend/x11.blood`, `x11_*.c/h`,
+`backend/x11_tests.blood`, `wm/manage.blood`, `layout/arrange.blood`, tests,
+`test_clients/adv_x11.c`, and docs. `core/types.blood` item 1 was owned
+separately and was not touched. Every fix below has a regression test and a
+temporary behavior-disable failing-before observation (sources restored).
+
+### Fixed in `wt/advx2`
+
+1. **`ManagedWins` cap 128** — **FIXED.**
+   `ManagedWins` is now bounded at `MANAGED_WIN_CAP = 1024` (Copy cell state)
+   with a one-shot `warned` flag routed through new `WARN_SLOT_MANAGED_CAP`
+   (`x11_core.c` warns once). The 129th+ managed window is tracked, so its
+   ConfigureRequest is re-asserted to its tile slot instead of granted
+   verbatim, and destroy/unmap bookkeeping works. Native regression
+   `adversarial x11 tracks more than 128 managed windows` (`multi 130
+   --last-configure`: last client asks for 3,7 999x777 and ends at its tiled
+   geometry). Failing-before: temporary cap 128 failed the native test at
+   `assert !(g.w == 999 && g.h == 777)` (warning emitted, 130th window moved
+   itself). Pure set/overflow test in `x11_backend_tests.blood`.
+
+2. **`PendingUnmaps` cap/stale entries** — **FIXED.**
+   `PendingUnmaps` capacity is now `PENDING_UNMAP_CAP = 256`; each entry
+   records `PENDING_UNMAP_NOTIFICATIONS = 2` and `note_suppressed` retires it
+   after the second swallowed UnmapNotify (window + root copies). DestroyNotify,
+   client withdrawal, `MapWin` and `KillWin` remove the entry; at capacity the
+   oldest entry is evicted so the newest unmap is still covered.
+   Native regression `adversarial x11 hide destroy storm beyond 32 pending
+   unmaps`: 34 managed windows are WM-hidden, their client is killed to deliver
+   DestroyNotify for all, then a fresh client maps and self-unmaps (real
+   non-synthetic UnmapNotify); it must be unmanaged, not swallowed by a
+   stale pending id, and its EWMH properties are written. Failing-before:
+   temporary `PENDING_UNMAP_CAP = 32` failed the pure storm test (`32 != 40`).
+   Temporarily disabling the DestroyNotify pending-unmap cleanup did not
+   reproduce a window-id collision in one native run (the X server assigned a
+   different id to the next connection), so stale-id delivery is verified by
+   the explicit remove/note_suppressed pure tests and the cleanup path in
+   `next_event`; the native storm test exercises the full 34-window path and
+   a post-storm client self-withdraw.
+
+3. **`CloseGraceful` XKillClient fallback** — **FIXED.**
+   Ported Rust `backend/x11/kill.rs`: `CloseGraceful` reads `WM_PROTOCOLS`
+   with `get_property32`; if `WM_DELETE_WINDOW` is listed it sends the delete
+   ClientMessage; if a complete known list (1..=16 atoms) lacks it, it calls
+   `XcbHost.kill` under `grab_server`/`ungrab_server`; missing (count 0),
+   unreadable or truncated lists stay a safe no-op (never kill blindly).
+   Pure `protocols_known`/`should_xkill_client`/`close_graceful_action` matrix
+   tests and native `adversarial x11 close graceful escalates only for known
+   delete-less protocols` (`closecheck --no-protocols` stays managed,
+   `--take-focus --no-delete` is killed/unmanaged, advertised delete receives
+   `WM_DELETE_WINDOW`). The native owned-window test was updated to cover
+   delete, kill fallback and missing protocols. Failing-before: temporary
+   no-op kill arm failed the native test after 3 managed remained instead of 2.
+
+4. **Floating spawn position sanity** — **FIXED.**
+   Ported Rust `sane_floating_spawn_rect` to `wm/manage.blood`:
+   `position_explicit` is parsed from `WM_NORMAL_HINTS` USPosition/PPosition
+   (`position_explicit_at`, default false on Wayland), rule FloatCenter /
+   scratchpad clear it, FloatFullscreen / valid geometry rules preserve it;
+   automatic floating spawns center over the transient parent or work area;
+   explicit positions are kept when usable, clamp partially visible positions
+   fully into the work area, center fully-offscreen axes and anchor oversized
+   axes to the work-area start. On change the rect is recorded through
+   `Client.update_geometry` and `Client.save_floating_geometry` (normal
+   floating, snap None) so `resolve_float_rect` rebases it correctly later;
+   size/hints are preserved. Native regression `adversarial x11 floating
+   spawn position sanity` (raw-hints USPosition fixed client at `-600,-400`
+   centered to 487,312, automatic dialog centered, partial explicit clamped
+   under bar) and pure `adversarial sane floating spawn centers automatic and
+   clamps explicit` (also parent centering, oversized anchor, saved_float
+   resolve). Failing-before: temporary disabled helper failed the native test
+   at `-600 != 487`.
+
+5. **100+ window EWMH property feedback** — **FIXED (property writes).**
+   `sync_ewmh` now calls `x11_write_ewmh_cached`: root desktop metadata,
+   workarea and client-list writes are hash-cached separately; active window
+   is compared; each client's `_NET_CLIENT_INFO` and `_NET_WM_DESKTOP` is
+   written only when its tags/monitor/desktop changed (bounded 256-entry
+   cache; overflow clients rewrite safely). Entries are removed and the full
+   snapshot hash invalidated on DestroyNotify, withdrawal, `MapWin` and
+   `KillWin`, and state changes are detected by field comparison. Public
+   EWMH behavior is unchanged. Native regression `adversarial x11 hundred
+   window EWMH sync stays incremental`: 100 real windows map in 2698 ms
+   (within a generous 20 s budget), unchanged snapshot costs 0 round trips,
+   and changing one client's desktop/tag then restoring costs **2** sync
+   round trips (baseline old writer: **208** = 8 root + 200 client writes).
+   Failing-before: temporary uncached writer failed at `208 > 4`. Pure cache
+   store/change/removal/overflow tests in `x11_backend_tests.blood`.
+   Residual scaling (not this item): per-map full `manage_client` arrange,
+   spawn animation queue and bar repaint are still O(N²) for very large
+   bursts; 100-window settle is ~2.7 s in the native test and no clients are
+   lost/hung.
+
+### Remaining / UX questions
 
 1. **`SizeHints.constrain` overflow — FIXED** (`core/types.blood`).
    `SizeHints.sanitized` clamps every ICCCM hint field to `0..65535`;
@@ -187,107 +292,69 @@ the exact location and proposed fix; no failing test was left in the suite.
    negative increments or `i32::MAX` limits cannot overflow/trap. Regression:
    VM `absurd negative or extreme size hints cannot overflow constrain`
    (`core/types_tests.blood`).
-2. **`ManagedWins` cap 128** — `instantwm/backend/x11_backend.blood:526-551`
-   (check at `:1926-1929`). The 129th+ managed window is silently missing
-   from the set, so its `ConfigureRequest` is treated as unmanaged and
-   granted verbatim (a tiled window can move itself) and unmap/destroy
-   bookkeeping misses it. Proposed: raise/remove cap (bounded model client
-   count or warn-once + fallback), and add a 130-window native test asserting
-   the 129th+ tiled window's ConfigureRequest is re-asserted.
-3. **`PendingUnmaps` cap/stale entries** —
-   `instantwm/backend/x11_backend.blood:479-520` and destroy branch
-   `:1896-1921`: entries are only removed on a later `MapWin`; a hidden then
-   destroyed window leaves a stale id occupying the 32-entry table, and past
-   32 pending unmaps the table silently drops entries (risk of swallowing a
-   future id-reused unmap or failing to suppress our own unmap). Proposed:
-   remove the entry on `DestroyNotify` and explain/decrement on the second
-   suppressed UnmapNotify; add a 33-window hide/destroy storm test.
-4. **`CloseGraceful` missing XKillClient fallback** —
-   `instantwm/backend/x11_backend.blood:2355-2368` sends
-   `WM_DELETE_WINDOW` only when advertised and otherwise does nothing. Rust
-   `src/backend/x11/kill.rs:9-79` reads protocols and, when protocols are
-   known and `WM_DELETE_WINDOW` is not supported, escalates to
-   `XKillClient` under a server grab. Proposed: port that two-step policy
-   (`get_property32` protocols; if known without delete, `XcbHost.kill`
-   under grab; never kill when protocols unreadable). Regression: `adv_x11`
-   `closecheck --no-protocols` and `--take-focus` variants expecting either
-   no destructive fallback for unreadable protocols or client exit for a
-   known protocol list without `WM_DELETE_WINDOW`.
-5. **Floating spawn position sanity** — `instantwm/wm/manage.blood:104-150`
-   leaves explicitly positioned/fixed floating windows at arbitrary
-   coordinates (live `-600,-400` stayed offscreen). Rust
-   `src/client/geometry.rs:198-286` (`sane_floating_spawn_rect`, called from
-   `src/backend/x11/lifecycle.rs:174-182`) centers automatic floating spawns
-   over parent/work area and clamps/centers fully-offscreen explicit spawns.
-   Proposed: port using `Client.resolve_float_rect` / explicit-position
-   detection (`WM_NORMAL_HINTS` USPosition/PPosition); regression with
-   `--raw-hints` fixed client at negative/offscreen coordinates.
-6. **Aspect hints and `ResizeSelectedAspect`** —
-   `instantwm/backend/x11_backend.blood:628-650` only reads flags min/max/
-   inc/base (ignores `PAspect`, words 11-14); `Client.min_aspect`/
-   `max_aspect` in `core/model.blood:335-336` are never populated;
-   `SizeHints` in `core/types.blood:367-424` has no aspect fields/
-   `constrain_with_aspect`. Known backlog parity item; adversarial clients
-   with aspect-only or absurd aspect hints currently stay bounded because the
-   hint is ignored. Needs parser + resize/rotate policy decision.
-7. **Pre-map `_NET_WM_STATE_ABOVE`/`BELOW`** —
-   `instantwm/backend/x11_backend.blood:2529-2536` reads only fullscreen/
-   maximized/modal into `WindowProps`; `keep_above` exists on `Client` and
-   `layout/arrange.blood` z-order projection supports `keep_above`, but
-   `WindowProps` has no above/below fields and `read_props` never sets it.
-   Decide whether above/below should map to `keep_above`/below stacking or
-   remain ignored; add fields + z-order projection + tests if honored.
-8. **Stale title/class after property deletion** —
-   `instantwm/wm/client_messages.blood` (refresh_properties_outcome)
-   `title_changed = !props.title.is_empty() && ...` and class/instance same
-   pattern: deleting `WM_NAME`/`_NET_WM_NAME`/`WM_CLASS` leaves the last
-   title/class. Rust `parse_string_property` also filters empty and
-   `update_window_properties` mirrors the skip (`src/client/rules.rs:145`),
-   so this is parity. UX question: should deletion clear/fallback to class or
-   placeholder?
-9. **Missing `WM_CLASS`/`WM_NAME` placeholder** —
-   Rust returns `BROKEN = "broken"` (`src/backend/x11/constants.rs:52`,
-   `properties.rs:406-416, 638-654`) for missing/invalid title and class;
-   Blood `WindowProps` defaults to `""`. Current tests only assert bounded/
-   managed behavior; decide desired user-visible placeholder.
-10. **Hundreds of top-level windows scaling** — C host mirror-echo filtering
-    removed the unbounded property-feedback stall, but each new window still runs `manage_client`'s full arrange + per-window
-    spawn animations and bar repaint (O(N²) configure traffic) and
-    `x11_write_ewmh` still emits every root/client mirror property per
-    snapshot with synchronous checked property writes
-    (`backend/x11_backend.blood:1031-1097`). Probe: 60 windows settle
-    promptly; 100 windows ≈3–6 s and 140 windows ≈7–12 s before the next ping
-    client is handled (eventually consistent, no lost clients/crash). Proposed:
-    cache last-written per-window/client EWMH values (write only changed
-    clients), coalesce per-monitor layout/animations during a drain burst, and
-    bound the queued report/animation work; add a native 100-window
-    responsiveness budget test once the hot path is split.
-11. **Override-redirect focus when nothing is selected** —
-    `runtime/events.blood` `event_focus_in` only reasserts the selected
-    managed window when one exists; with no managed client a focused
-    override-redirect menu/popup keeps focus. This is intentional for
-    launchers/menus but needs a product decision if all override-redirect
-    clients should be denied focus.
-12. **`SizeHints.is_fixed_size` OR semantics** — verified intentional Rust
-    parity (`src/types/geometry.rs:693-718`: fixed width **or** fixed height
-    with positive minimums floats). Not treated as a bug; noted because a
-    width-only fixed window floats with `is_fixed_size == true`.
+
+2. **Aspect hints and `ResizeSelectedAspect`** — **resolved earlier on
+   `wt/hints`** (already present in base `5e6e2b5`): `size_aspect_at`,
+   `WindowProps`/`Client.min_aspect`/`max_aspect`, `size_hints_valid`, and
+   aspect-constrained resize are implemented; the old §4 entry was stale.
+   Wayland `WmwlProps` still has no aspect fields (xdg has no aspect hint).
+
+3. **Pre-map `_NET_WM_STATE_ABOVE`/`BELOW`** — **UX-QUESTION / not
+   supported in Rust native X11.** Checked Rust: `properties.rs`
+   `update_window_type` reads only modal/fullscreen/maximized, `startup.rs`
+   does not intern ABOVE/BELOW, and `inkill` etc. have no X11 above/below
+   state. Rust Wayland's XWayland policy has an `is_above` path; Blood's
+   `Client.keep_above` exists and `layout/arrange.blood` z-order projection
+   honors it, but no X11 property currently populates it. Blood safely adopts
+   and ignores pre-map above/below like Rust native X11. Product decision
+   needed if ABOVE/BELOW should map to keep_above/keep_below stacking.
+
+4. **Stale title/class after property deletion** — **UX-QUESTION**
+   (`runtime/client_messages.blood` refresh skips empty title/class; Rust
+   `parse_string_property`/`update_window_properties` mirrors the skip).
+   Decide whether deletion should clear/fallback to class/placeholder.
+
+5. **Missing `WM_CLASS`/`WM_NAME` placeholder** — **UX-QUESTION** (Rust
+   returns `BROKEN = "broken"`; Blood defaults to `""`). Current tests verify
+   bounded/managed behavior only.
+
+6. **Override-redirect focus when nothing is selected** — **UX-QUESTION**
+   (`runtime/events.blood` only reasserts focus when a managed window is
+   selected; focused override-redirect menus/popups keep focus). Intentional
+   for launchers/menus; needs product decision if denied.
+
+7. **`SizeHints.is_fixed_size` OR semantics** — verified intentional Rust
+   parity (fixed width **or** fixed height with positive minimums floats);
+   noted, not a bug.
 
 ## 5. Test and build results
 
 Commands from `instantwm/` with
-`BLOOD_CC=clang-19 --db /home/benjamin/stuff/instantWM-blood/.blood`:
+`BLOOD_CC=clang-19 --db /home/benjamin/stuff/instantWM-blood/.blood`
+and `TMPDIR=/home/benjamin/stuff/.tmp`:
 
 - `blood check`: **ok**
-- Focused adversarial suite:
+- Focused adversarial suite (`wt/advx2`):
   `xvfb-run -a -s "-screen 0 1280x800x24" blood test --release --engine native -k "adversarial x11"`
-  → picked=10 executed=10 passed=10 failed=0 skipped=0 refused=0.
-  VM pure test: picked=1 executed=1 passed=1 failed=0.
-- Full VM: picked=1338 executed=900 passed=900 failed=0 skipped=0
-  refused=438 (refusal exit status 2 expected for host-effect tests).
-- Full native under Xvfb: picked=1338 executed=1326 passed=1326 failed=0
-  skipped=0 refused=12 (tape/property VM-only tests; exit status 2 expected).
+  → picked=15 executed=15 passed=15 failed=0 skipped=0 refused=0.
+  VM pure adversarial tests (`adversarial absurd...`, `adversarial sane...`):
+  picked=2 executed=2 passed=2 failed=0. Initial wave focused run was
+  picked=10 executed=10 passed=10 (VM 1/1 passed).
+- Full VM (`blood test --engine vm`): picked=1409 executed=942 passed=942
+  failed=0 skipped=0 refused=467 (refusal exit status 2 expected for
+  host-effect tests).
+- Full native under Xvfb
+  (`xvfb-run -a -s "-screen 0 1280x800x24" blood test --release --engine native`):
+  picked=1409 executed=1397 passed=1397 failed=0 skipped=0 refused=12
+  (VM-only tape/property tests; exit status 2 expected).
 - Release build: `ok: built instantwm.main -> instantwm`.
+- Failing-before logs are under
+  `/home/benjamin/stuff/.tmp/advx2-failbefore-task{1,2,3,4,6}.log`:
+  task 1 native failed `assert !(g.w == 999 && g.h == 777)` (cap 128);
+  task 2 VM failed `32 != 40` (old pending-unmap cap 32); task 3 native
+  failed waiting for 2 managed windows (no XKillClient fallback left 3);
+  task 4 native failed `-600 != 487` (no spawn sanity); task 6 native failed
+  `208 > 4` (old uncached EWMH writer vs 2 round trips after cache).
 
 ## 6. Invariant checks used
 
@@ -296,13 +363,17 @@ Commands from `instantwm/` with
 - `Model.invariant_violations(model).is_empty()` (no duplicate clients, no
   stale stack/z-order/selected/focus-history ids);
 - selected monitor window == real `XGetInputFocus` == `_NET_ACTIVE_WINDOW`;
-- every managed client's server geometry/border == model geometry/border
-  (true-fullscreen clients equal monitor rect, border 0);
-- `_NET_CLIENT_LIST` equals the model client set exactly;
-- no managed client unmapped (except deliberately hidden ones).
+- every visible managed client's server geometry/border == model
+  geometry/border (true-fullscreen clients equal monitor rect, border 0;
+  hidden clients are checked unmapped and parked offscreen by visibility);
+- `_NET_CLIENT_LIST` equals the model client set exactly (buffer 256);
+- no visible managed client unmapped (hidden ones deliberately unmapped).
 
 Plus scenario-specific checks: override/input-only windows absent from model
 and lacking `WM_STATE`/`_NET_WM_DESKTOP`; borderless border 0; extreme hint
-fields parsed/bounded; dialog parent/modal focus handoff; no protocol message
-for clients without `WM_DELETE_WINDOW`; grab/motion/pointer confinement;
-storm counts; next-client responsiveness.
+fields parsed/bounded; dialog parent/modal focus handoff; close graceful
+no-protocols vs known-without-delete vs advertised delete; 130-window
+ConfigureRequest re-assert; 34-window hide/destroy pending-unmap storm and
+post-storm self-withdraw; floating spawn auto/parent/explicit clamp/offscreen
+positions; 100-window EWMH incremental round-trip count and properties;
+grab/motion/pointer confinement; storm counts; next-client responsiveness.

@@ -109,6 +109,74 @@ test "x11 backend size hints parse PAspect aspect ratio words" {
     assert xz > 1.749 && xz < 1.751
 }
 
+test "x11 backend explicit position hints parse USPosition and PPosition" {
+    let none: [u32; 18] = [0u32; 18]
+    assert !position_explicit_at(none, 18u32)
+    let user_pos: [u32; 18] = [0u32; 18]
+    user_pos[0] = HINT_USER_POSITION
+    user_pos[1] = (-400i32).to_u32()
+    user_pos[2] = (-300i32).to_u32()
+    assert position_explicit_at(user_pos, 18u32)
+    let prog_pos: [u32; 18] = [0u32; 18]
+    prog_pos[0] = HINT_PROGRAM_POSITION
+    assert position_explicit_at(prog_pos, 18u32)
+    // Only size flags: automatic position.
+    let size_only: [u32; 18] = [0u32; 18]
+    size_only[0] = HINT_PROGRAM_MIN_SIZE | HINT_PROGRAM_MAX_SIZE
+    assert !position_explicit_at(size_only, 18u32)
+    // Truncated property without x/y words cannot claim an explicit position.
+    assert !position_explicit_at(user_pos, 1u32)
+}
+
+test "x11 backend close graceful policy never kills unreadable protocols" {
+    // Rust kill.rs matrix: destructive fallback only for a known protocol
+    // list without WM_DELETE_WINDOW.
+    assert close_graceful_action(false, false) == CLOSE_ACTION_NONE
+    assert close_graceful_action(true, false) == CLOSE_ACTION_DELETE
+    assert close_graceful_action(true, true) == CLOSE_ACTION_DELETE
+    assert close_graceful_action(false, true) == CLOSE_ACTION_XKILL
+    assert should_xkill_client(false, false) == false
+    assert should_xkill_client(true, false) == false
+    assert should_xkill_client(true, true) == false
+    assert should_xkill_client(false, true) == true
+    // Missing property (count 0) and truncated/unreadable lists are unknown.
+    assert !protocols_known(0u32)
+    assert protocols_known(1u32)
+    assert protocols_known(WM_PROTOCOLS_CAP.to_u32())
+    assert !protocols_known(WM_PROTOCOLS_CAP.to_u32() + 1u32)
+}
+
+test "x11 EWMH write cache tracks per-client changes and removal" {
+    let cache = EwmhWriteCache.empty()
+    let c1 = EwmhClientInfo { win: 10u32, tags: 1u32, monitor_num: 0u32, desktop: 0u32 }
+    assert ewmh_cache_needs_client(cache, c1)
+    let cache = ewmh_cache_store_client(cache, c1)
+    assert !ewmh_cache_needs_client(cache, c1)
+    assert ewmh_cache_client_fields(cache, 10u32) == Option<(u32, u32, u32)>.Some((1u32, 0u32, 0u32))
+    let c1_tags = EwmhClientInfo { tags: 2u32, ..c1 }
+    assert ewmh_cache_needs_client(cache, c1_tags)
+    let cache = ewmh_cache_store_client(cache, c1_tags)
+    assert !ewmh_cache_needs_client(cache, c1_tags)
+    let c1_desk = EwmhClientInfo { desktop: 4u32, ..c1_tags }
+    assert ewmh_cache_needs_client(cache, c1_desk)
+    // Another client is separate; removal drops only the target so an id
+    // reuse is rewritten.
+    let c2 = EwmhClientInfo { win: 11u32, tags: 1u32, monitor_num: 0u32, desktop: 0u32 }
+    let cache = ewmh_cache_store_client(cache, c2)
+    assert !ewmh_cache_needs_client(cache, c2)
+    let cache = ewmh_cache_remove_client(cache, 10u32)
+    assert ewmh_cache_client_fields(cache, 10u32).is_none()
+    assert ewmh_cache_needs_client(cache, c1)
+    assert !ewmh_cache_needs_client(cache, c2)
+    // Bounded cache: clients past capacity stay uncached (always rewritten).
+    let full = EwmhWriteCache.empty()
+    full.count = EWMH_CLIENT_CACHE_CAP
+    let extra = EwmhClientInfo { win: 999u32, tags: 1u32, monitor_num: 0u32, desktop: 0u32 }
+    let stored = ewmh_cache_store_client(full, extra)
+    assert stored.count == EWMH_CLIENT_CACHE_CAP
+    assert ewmh_cache_needs_client(stored, extra)
+}
+
 test "x11 backend WM_HINTS urgency and never-focus" {
     let words: [u32; 9] = [0u32; 9]
     words[0] = 1u32 | 256u32 // InputHint | UrgencyHint
@@ -204,12 +272,31 @@ test "x11 backend pending unmap suppression set" {
     assert !PendingUnmaps.contains(p, 7u32)
     assert PendingUnmaps.contains(p, 9u32)
     assert p.count == 1u64
-    // Capacity is bounded, never a trap.
+    // Two suppressed copies retire the entry (window + root notifications).
+    p = PendingUnmaps.note_suppressed(p, 9u32)
+    assert PendingUnmaps.contains(p, 9u32)
+    p = PendingUnmaps.note_suppressed(p, 9u32)
+    assert !PendingUnmaps.contains(p, 9u32)
+    assert p.count == 0u64
+    // Capacity is bounded above 32, never a trap; overflow evicts the oldest
+    // entry so the newest unmap still gets suppression coverage.
     let big = PendingUnmaps.empty()
-    for i in 0u64..40u64 {
+    for i in 0u64..(PENDING_UNMAP_CAP + 8u64) {
         big = PendingUnmaps.add(big, i.to_u32() + 1u32)
     }
-    assert big.count == 32u64
+    assert big.count == PENDING_UNMAP_CAP
+    assert !PendingUnmaps.contains(big, 1u32)
+    assert PendingUnmaps.contains(big, (PENDING_UNMAP_CAP + 8u64).to_u32())
+    // A 40-window hide/destroy storm fits comfortably (well past old cap 32).
+    let storm = PendingUnmaps.empty()
+    for i in 0u64..40u64 {
+        storm = PendingUnmaps.add(storm, i.to_u32() + 100u32)
+    }
+    assert storm.count == 40u64
+    for i in 0u64..40u64 {
+        storm = PendingUnmaps.remove(storm, i.to_u32() + 100u32)
+    }
+    assert storm.count == 0u64
 }
 
 test "x11 backend client message decoding" {
@@ -445,6 +532,23 @@ test "managed window set tracks map and destroy" {
     assert !ManagedWins.contains(m, 7u32)
     assert ManagedWins.contains(m, 9u32)
     assert m.count == 1u64
+    // The old 128 cap silently dropped the 129th+ window: all 130 must be
+    // tracked so their ConfigureRequests are re-asserted, not granted.
+    let many = ManagedWins.empty()
+    for i in 0u64..130u64 {
+        many = ManagedWins.add(many, i.to_u32() + 1u32)
+    }
+    assert many.count == 130u64
+    assert ManagedWins.contains(many, 129u32)
+    assert ManagedWins.contains(many, 130u32)
+    assert !many.warned
+    // Bounded table: beyond the large cap the one-shot warned flag is set.
+    let full = ManagedWins.empty()
+    full.count = MANAGED_WIN_CAP
+    full = ManagedWins.add(full, 4000u32)
+    assert full.count == MANAGED_WIN_CAP
+    assert full.warned
+    assert !ManagedWins.contains(full, 4000u32)
 }
 
 test "border dedupe: repeated SetBorder is a no-op, colour is applied once" {
@@ -1553,7 +1657,7 @@ test "x11 numlock mask matches the host table" {
     }
 }
 
-test "x11 wm delete is sent only when advertised" {
+test "x11 close graceful handles delete, xkill fallback and unreadable protocols" {
     provide { XcbHost, std.sys.Host } {
         let h = XcbHost.open(b"")
         if h == 0u64 { return } // no DISPLAY: nothing to test
@@ -1565,36 +1669,47 @@ test "x11 wm delete is sent only when advertised" {
             let del = XcbHost.intern_atom(h, b"WM_DELETE_WINDOW")
             let other = XcbHost.intern_atom(h, b"WM_TAKE_FOCUS")
             assert protocols != 0u64 && del != 0u64 && other != 0u64
-            let win = XcbHost.create_overlay_window(0i32, 0i32, 40i32, 30i32, 0u32)
-            assert win != 0u64
-            defer { let _ = XcbHost.kill(win) }
-            let _ = XcbHost.map(win)
             let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
 
-            // No WM_PROTOCOLS property at all: nothing is sent.
-            Backend.apply(.CloseGraceful(win.to_u32()))
+            // No WM_PROTOCOLS property at all (indistinguishable from an
+            // unreadable property through get_property32): never kill, never
+            // send a message.
+            let no_proto = XcbHost.create_overlay_window(0i32, 0i32, 40i32, 30i32, 0u32)
+            assert no_proto != 0u64
+            defer { let _ = XcbHost.kill(no_proto) }
+            let _ = XcbHost.map(no_proto)
+            Backend.apply(.CloseGraceful(no_proto.to_u32()))
             Backend.flush()
-            let _ = XcbHost.get_geometry(win, mut g)
-            let (n0, _) = x11_test_messages(h, win, protocols)
+            assert XcbHost.get_geometry(no_proto, mut g) == 1
+            let (n0, _) = x11_test_messages(h, no_proto, protocols)
             assert n0 == 0u64
 
-            // Another protocol only: still nothing.
+            // Complete protocol list without WM_DELETE_WINDOW: Rust kill.rs
+            // escalates to XKillClient under a grab. The host destroys a
+            // WM-owned window safely instead of killing our own connection.
+            let take_win = XcbHost.create_overlay_window(0i32, 0i32, 40i32, 30i32, 0u32)
+            assert take_win != 0u64
+            let _ = XcbHost.map(take_win)
             let take_focus: [u32; 1] = [other.to_u32()]
-            let _ = XcbHost.change_property32(win, protocols, XA_ATOM, take_focus)
-            Backend.apply(.CloseGraceful(win.to_u32()))
+            assert XcbHost.change_property32(take_win, protocols, XA_ATOM, take_focus) == 1
+            Backend.apply(.CloseGraceful(take_win.to_u32()))
             Backend.flush()
-            let _ = XcbHost.get_geometry(win, mut g)
-            let (n1, _) = x11_test_messages(h, win, protocols)
+            assert XcbHost.get_geometry(take_win, mut g) == 0
+            let (n1, _) = x11_test_messages(h, take_win, protocols)
             assert n1 == 0u64
 
             // WM_DELETE_WINDOW advertised (among others): exactly one message
-            // carrying it as the first protocol word.
+            // carrying it as the first protocol word and the window survives.
+            let del_win = XcbHost.create_overlay_window(0i32, 0i32, 40i32, 30i32, 0u32)
+            assert del_win != 0u64
+            defer { let _ = XcbHost.kill(del_win) }
+            let _ = XcbHost.map(del_win)
             let both: [u32; 2] = [other.to_u32(), del.to_u32()]
-            let _ = XcbHost.change_property32(win, protocols, XA_ATOM, both)
-            Backend.apply(.CloseGraceful(win.to_u32()))
+            assert XcbHost.change_property32(del_win, protocols, XA_ATOM, both) == 1
+            Backend.apply(.CloseGraceful(del_win.to_u32()))
             Backend.flush()
-            let _ = XcbHost.get_geometry(win, mut g)
-            let (n2, first) = x11_test_messages(h, win, protocols)
+            assert XcbHost.get_geometry(del_win, mut g) == 1
+            let (n2, first) = x11_test_messages(h, del_win, protocols)
             assert n2 == 1u64
             assert first == del.to_i64()
             assert XcbHost.error_count(h) == 0u32

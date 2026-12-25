@@ -212,9 +212,11 @@ pub const GRAB_BUTTON_CAP: u64 = 256
 
 /// Warn-once slot indices understood by `XcbHost.warn_once` (see
 /// host_text_util.h and x11_core.c): 0 = border table overflow, 1 = passive
-/// grab table overflow. These are slot ids, not table capacities.
+/// grab table overflow, 2 = managed-window table overflow. These are slot
+/// ids, not table capacities.
 pub const WARN_SLOT_BORDER_CAP: u32 = 0
 pub const WARN_SLOT_GRAB_CAP: u32 = 1
+pub const WARN_SLOT_MANAGED_CAP: u32 = 2
 
 /// One-time overflow policy shared by the fixed-capacity tables: true exactly
 /// for the first append that does not fit.
@@ -526,45 +528,66 @@ pub fn bar_list_remove(bars: BarList, win: u32) -> BarList {
 /// `UnmapWin` caused (the Rust backend does the same by temporarily
 /// suppressing its event masks around `unmap_window`).
 ///
-/// An entry lives until the window is mapped again, covering both duplicate
-/// notifications.
+/// Each entry carries the number of own-unmap notifications still expected
+/// (two: the window and root copies). The entry is removed after the second
+/// suppressed UnmapNotify, when the window is mapped again, or when a
+/// DestroyNotify/withdrawal arrives, so a hidden-then-destroyed window can
+/// never leave a stale id behind that would swallow a future id-reused unmap.
+/// The capacity is generous (256); when full the oldest entry is evicted so
+/// the newest unmap is still covered.
+pub const PENDING_UNMAP_CAP: u64 = 256
+pub const PENDING_UNMAP_NOTIFICATIONS: u8 = 2
+
 @derive(Copy)
 pub struct PendingUnmaps {
-    pub wins: [u32; 32],
+    pub wins: [u32; 256],
+    pub remaining: [u8; 256],
     pub count: u64,
 }
 
 pub fn PendingUnmaps.empty() -> PendingUnmaps {
-    PendingUnmaps { wins: [0u32; 32], count: 0u64 }
+    PendingUnmaps { wins: [0u32; 256], remaining: [0u8; 256], count: 0u64 }
 }
 
 pub fn PendingUnmaps.contains(p: PendingUnmaps, win: u32) -> bool {
     let i: u64 = 0
-    while i < p.count && i < 32u64 {
+    while i < p.count && i < PENDING_UNMAP_CAP {
         if p.wins[i] == win { return true }
         i += 1
     }
     false
 }
 
-/// Copy `p` with `win` recorded (idempotent, no-op at capacity).
+/// Copy `p` with `win` recorded (idempotent). At capacity the oldest entry
+/// is evicted so the newest unmap still gets suppression coverage.
 pub fn PendingUnmaps.add(p: PendingUnmaps, win: u32) -> PendingUnmaps {
     let out = p
     if PendingUnmaps.contains(out, win) { return out }
-    if out.count < 32u64 {
+    if out.count < PENDING_UNMAP_CAP {
         out.wins[out.count] = win
+        out.remaining[out.count] = PENDING_UNMAP_NOTIFICATIONS
         out.count += 1
+    } else if PENDING_UNMAP_CAP > 0u64 {
+        let i: u64 = 0
+        while i + 1u64 < PENDING_UNMAP_CAP {
+            out.wins[i] = out.wins[i + 1u64]
+            out.remaining[i] = out.remaining[i + 1u64]
+            i += 1u64
+        }
+        out.wins[PENDING_UNMAP_CAP - 1u64] = win
+        out.remaining[PENDING_UNMAP_CAP - 1u64] = PENDING_UNMAP_NOTIFICATIONS
     }
     out
 }
 
-/// Copy `p` without `win` (the window is mapped again).
+/// Copy `p` without `win` (mapped again, destroyed or withdrawn).
 pub fn PendingUnmaps.remove(p: PendingUnmaps, win: u32) -> PendingUnmaps {
     let out = PendingUnmaps.empty()
     let i: u64 = 0
-    while i < p.count && i < 32u64 {
+    while i < p.count && i < PENDING_UNMAP_CAP {
         if p.wins[i] != win {
             out.wins[out.count] = p.wins[i]
+            out.remaining[out.count] = p.remaining[i]
             out.count += 1
         }
         i += 1
@@ -572,33 +595,69 @@ pub fn PendingUnmaps.remove(p: PendingUnmaps, win: u32) -> PendingUnmaps {
     out
 }
 
+/// Record one swallowed UnmapNotify for `win`. The entry is dropped after the
+/// second notification (both the window and root copies).
+pub fn PendingUnmaps.note_suppressed(p: PendingUnmaps, win: u32) -> PendingUnmaps {
+    let out = PendingUnmaps.empty()
+    let i: u64 = 0
+    while i < p.count && i < PENDING_UNMAP_CAP {
+        let w = p.wins[i]
+        if w == win {
+            let left = p.remaining[i]
+            if left > 1u8 {
+                out.wins[out.count] = w
+                out.remaining[out.count] = left - 1u8
+                out.count += 1
+            }
+        } else {
+            out.wins[out.count] = w
+            out.remaining[out.count] = p.remaining[i]
+            out.count += 1
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Capacity of the managed-window tracking table. This mirrors the client
+/// capacity of the WM model; 1024 covers far more than a realistic desktop
+/// and is bounded so the state stays `Copy` for the layer's `std.cell.Cell`.
+/// Overflow is warned once by the layer (no silent loss).
+pub const MANAGED_WIN_CAP: u64 = 1024
+
 /// Windows this WM has mapped through `MapWin` and not yet seen destroyed or
 /// withdrawn. A ConfigureRequest from anything else is not ours to answer:
 /// ICCCM 4.1.5 says the WM must honor it exactly like the X server would.
 @derive(Copy)
 pub struct ManagedWins {
-    pub wins: [u32; 128],
+    pub wins: [u32; 1024],
     pub count: u64,
+    pub warned: bool,
 }
 
-pub fn ManagedWins.empty() -> ManagedWins { ManagedWins { wins: [0u32; 128], count: 0u64 } }
+pub fn ManagedWins.empty() -> ManagedWins {
+    ManagedWins { wins: [0u32; 1024], count: 0u64, warned: false }
+}
 
 pub fn ManagedWins.contains(m: ManagedWins, win: u32) -> bool {
     let i: u64 = 0
-    while i < m.count && i < 128u64 {
+    while i < m.count && i < MANAGED_WIN_CAP {
         if m.wins[i] == win { return true }
         i += 1
     }
     false
 }
 
-/// Copy `m` with `win` recorded (idempotent, no-op at capacity).
+/// Copy `m` with `win` recorded (idempotent, no-op at capacity with a
+/// one-shot warned flag).
 pub fn ManagedWins.add(m: ManagedWins, win: u32) -> ManagedWins {
     let out = m
     if ManagedWins.contains(out, win) { return out }
-    if out.count < 128u64 {
+    if out.count < MANAGED_WIN_CAP {
         out.wins[out.count] = win
         out.count += 1
+    } else if overflow_warns(out.warned, out.count, MANAGED_WIN_CAP) {
+        out.warned = true
     }
     out
 }
@@ -606,8 +665,9 @@ pub fn ManagedWins.add(m: ManagedWins, win: u32) -> ManagedWins {
 /// Copy `m` without `win`.
 pub fn ManagedWins.remove(m: ManagedWins, win: u32) -> ManagedWins {
     let out = ManagedWins.empty()
+    out.warned = m.warned
     let i: u64 = 0
-    while i < m.count && i < 128u64 {
+    while i < m.count && i < MANAGED_WIN_CAP {
         if m.wins[i] != win {
             out.wins[out.count] = m.wins[i]
             out.count += 1
@@ -701,6 +761,16 @@ pub fn size_hints_at(words: [u32; 18], total: u32) -> (SizeHints, bool) {
     }
     let size_flags = HINT_PROGRAM_MIN_SIZE | HINT_PROGRAM_MAX_SIZE | HINT_PROGRAM_RESIZE_INC | HINT_PROGRAM_BASE_SIZE | HINT_PROGRAM_ASPECT
     (hints, flags & size_flags != 0u32)
+}
+
+/// Whether `WM_NORMAL_HINTS` explicitly requested a position via
+/// `USPosition` or `PPosition` with x/y words present. Rust checks
+/// `WmSizeHints.position.is_some()` to distinguish client-owned positions
+/// from compositor-owned (automatic) floating spawns.
+pub fn position_explicit_at(words: [u32; 18], total: u32) -> bool {
+    let count = prop_len(total, 18u64)
+    if count < 3u64 { return false }
+    words[0] & (HINT_USER_POSITION | HINT_PROGRAM_POSITION) != 0u32
 }
 
 /// Decode the `PAspect` (min_aspect_x/y, max_aspect_x/y) words of a
@@ -951,6 +1021,147 @@ fn hash_text(h: u64, text: str) -> u64 {
     out
 }
 
+/// Capacity of the per-client EWMH property write cache. Beyond this cap a
+/// client is simply not cached (its properties are rewritten every snapshot),
+/// preserving correctness with bounded memory.
+pub const EWMH_CLIENT_CACHE_CAP: u64 = 256
+
+/// Last-written EWMH property state, kept in a `std.cell.Cell` by the X11
+/// layer. Root properties are split into hashes so a client-only change does
+/// not rewrite desktop/workarea/client-list properties, and per-client
+/// `_NET_CLIENT_INFO`/`_NET_WM_DESKTOP` values are skipped when unchanged.
+/// Entries are invalidated on destroy/withdraw/map because an X id can be
+/// reused or a property deleted between snapshots.
+@derive(Copy)
+pub struct EwmhWriteCache {
+    pub root_valid: bool,
+    pub meta_hash: u64,
+    pub workarea_hash: u64,
+    pub client_list_hash: u64,
+    pub active_window: u32,
+    pub count: u64,
+    pub wins: [u32; 256],
+    pub tags: [u32; 256],
+    pub monitors: [u32; 256],
+    pub desktops: [u32; 256],
+}
+
+pub fn EwmhWriteCache.empty() -> EwmhWriteCache {
+    EwmhWriteCache {
+        root_valid: false,
+        meta_hash: 0u64, workarea_hash: 0u64, client_list_hash: 0u64,
+        active_window: 0u32, count: 0u64,
+        wins: [0u32; 256], tags: [0u32; 256],
+        monitors: [0u32; 256], desktops: [0u32; 256],
+    }
+}
+
+fn ewmh_index(c: EwmhWriteCache, win: u32) -> Option<u64> {
+    let i: u64 = 0
+    while i < c.count && i < EWMH_CLIENT_CACHE_CAP {
+        if c.wins[i] == win { return Option<u64>.Some(i) }
+        i += 1u64
+    }
+    Option<u64>.None
+}
+
+/// Cached `(tags, monitor_num, desktop)` for `win`, or None when not cached.
+pub fn ewmh_cache_client_fields(c: EwmhWriteCache, win: u32) -> Option<(u32, u32, u32)> {
+    match ewmh_index(c, win) {
+        .Some(i) => Option<(u32, u32, u32)>.Some((c.tags[i], c.monitors[i], c.desktops[i])),
+        .None => Option<(u32, u32, u32)>.None,
+    }
+}
+
+/// Whether any EWMH per-client field for `info.win` differs from the cache
+/// (or the client is not cached yet, so both properties need writing).
+pub fn ewmh_cache_needs_client(c: EwmhWriteCache, info: EwmhClientInfo) -> bool {
+    match ewmh_cache_client_fields(c, info.win) {
+        .Some(v) => v.0 != info.tags || v.1 != info.monitor_num || v.2 != info.desktop,
+        .None => true,
+    }
+}
+
+/// Record the last written per-client EWMH fields (no-op at capacity so an
+/// overflow client is rewritten safely on every snapshot).
+pub fn ewmh_cache_store_client(c: EwmhWriteCache, info: EwmhClientInfo) -> EwmhWriteCache {
+    let out = c
+    match ewmh_index(out, info.win) {
+        .Some(i) => {
+            out.tags[i] = info.tags
+            out.monitors[i] = info.monitor_num
+            out.desktops[i] = info.desktop
+        }
+        .None => {
+            if out.count < EWMH_CLIENT_CACHE_CAP {
+                let i = out.count
+                out.wins[i] = info.win
+                out.tags[i] = info.tags
+                out.monitors[i] = info.monitor_num
+                out.desktops[i] = info.desktop
+                out.count += 1u64
+            }
+        }
+    }
+    out
+}
+
+/// Drop `win` from the per-client cache (destroy, withdrawal or remap).
+pub fn ewmh_cache_remove_client(c: EwmhWriteCache, win: u32) -> EwmhWriteCache {
+    let out = EwmhWriteCache {
+        root_valid: c.root_valid,
+        meta_hash: c.meta_hash,
+        workarea_hash: c.workarea_hash,
+        client_list_hash: c.client_list_hash,
+        active_window: c.active_window,
+        count: 0u64,
+        wins: [0u32; 256], tags: [0u32; 256],
+        monitors: [0u32; 256], desktops: [0u32; 256],
+    }
+    let i: u64 = 0
+    while i < c.count && i < EWMH_CLIENT_CACHE_CAP {
+        if c.wins[i] != win {
+            out.wins[out.count] = c.wins[i]
+            out.tags[out.count] = c.tags[i]
+            out.monitors[out.count] = c.monitors[i]
+            out.desktops[out.count] = c.desktops[i]
+            out.count += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Root desktop/name/geometry/viewport metadata hash (everything except
+/// workarea, client list and active window which have their own caches).
+fn ewmh_root_meta_hash(snapshot: EwmhSnapshot) -> u64 {
+    let h = 0x9e3779b97f4a7c15u64
+    h = hash_word(h, snapshot.desktop_count.to_u64())
+    h = hash_word(h, snapshot.current_desktop.to_u64())
+    h = hash_word(h, snapshot.desktop_width.to_u64())
+    h = hash_word(h, snapshot.desktop_height.to_u64())
+    for n in snapshot.desktop_names.view_of() { h = hash_text(h, n.clone()) }
+    h = hash_word(h, snapshot.desktop_names.len())
+    h
+}
+
+fn ewmh_root_workarea_hash(snapshot: EwmhSnapshot) -> u64 {
+    let h = 0xc2b2ae3d27d4eb4fu64
+    for r in snapshot.workareas.view_of() {
+        h = hash_word(h, r.x.to_u32().to_u64())
+        h = hash_word(h, r.y.to_u32().to_u64())
+        h = hash_word(h, r.w.to_u32().to_u64())
+        h = hash_word(h, r.h.to_u32().to_u64())
+    }
+    hash_word(h, snapshot.workareas.len())
+}
+
+fn ewmh_root_client_list_hash(snapshot: EwmhSnapshot) -> u64 {
+    let h = 0x165667b19e3779f9u64
+    for c in snapshot.clients.view_of() { h = hash_word(h, c.win.to_u64()) }
+    hash_word(h, snapshot.clients.len())
+}
+
 /// Content hash of an EWMH snapshot, used to skip redundant property writes
 /// while keeping the build side allocation-free on the steady path.
 pub fn ewmh_snapshot_hash(snapshot: EwmhSnapshot) -> u64 {
@@ -1049,6 +1260,39 @@ pub fn send_take_focus(win: u32, atoms: X11Atoms) needs { XcbHost } {
     }
 }
 
+/// Maximum `WM_PROTOCOLS` words read for close/support checks. A longer
+/// (or unreadable/absent) property is treated as unknown so the destructive
+/// fallback is never authorized by a truncated list.
+pub const WM_PROTOCOLS_CAP: u64 = 16
+
+/// True when a `WM_PROTOCOLS` read returned a complete property (at least
+/// one atom and not truncated). Missing properties report count 0 through
+/// `XcbHost.get_property32` and are indistinguishable from read failures, so
+/// they stay "unknown" and never authorize `XKillClient`.
+pub fn protocols_known(total: u32) -> bool {
+    total > 0u32 && total.to_u64() <= WM_PROTOCOLS_CAP
+}
+
+/// Rust `backend/x11/kill.rs::should_xkill_client`: destructive fallback is
+/// allowed only when a complete protocol list was read and `WM_DELETE_WINDOW`
+/// was absent.
+pub fn should_xkill_client(delete_sent: bool, known: bool) -> bool {
+    !delete_sent && known
+}
+
+pub const CLOSE_ACTION_NONE: u32 = 0u32
+pub const CLOSE_ACTION_DELETE: u32 = 1u32
+pub const CLOSE_ACTION_XKILL: u32 = 2u32
+
+/// Decide how `CloseGraceful` should close a window: send `WM_DELETE_WINDOW`
+/// when advertised, escalate to `XKillClient` only for a complete protocol
+/// list without it, and do nothing when protocols are unknown/unreadable.
+pub fn close_graceful_action(delete_sent: bool, known: bool) -> u32 {
+    if delete_sent { CLOSE_ACTION_DELETE }
+    else if should_xkill_client(delete_sent, known) { CLOSE_ACTION_XKILL }
+    else { CLOSE_ACTION_NONE }
+}
+
 /// One-time EWMH root setup at backend creation (Rust events::setup_root):
 /// `_NET_SUPPORTING_WM_CHECK` window with `_NET_WM_NAME`, `_NET_SUPPORTED`,
 /// and stale client list cleanup.
@@ -1104,72 +1348,129 @@ pub fn x11_ewmh_setup(handle: u64, atoms: X11Atoms) -> bool needs { XcbHost } {
 
 /// Publish the full EWMH root and per-client property surface from a
 /// snapshot (Rust properties.rs publish_desktop_props + update_client_list).
+/// Uncached convenience wrapper; the layer's `sync_ewmh` uses the cached
+/// variant below so unchanged property writes are skipped between snapshots.
 pub fn x11_write_ewmh(handle: u64, snapshot: EwmhSnapshot, atoms: X11Atoms) needs { XcbHost } {
+    let _ = x11_write_ewmh_cached(handle, snapshot, atoms, EwmhWriteCache.empty())
+}
+
+/// Cached variant of `x11_write_ewmh`: each root property group and each
+/// client's `_NET_CLIENT_INFO`/`_NET_WM_DESKTOP` is only written when its
+/// value changed. Returns the updated cache to store for the next snapshot.
+pub fn x11_write_ewmh_cached(
+    handle: u64, snapshot: EwmhSnapshot, atoms: X11Atoms, cache: EwmhWriteCache,
+) -> EwmhWriteCache needs { XcbHost } {
     let root = screen_of(handle).root
-    let count: [u32; 1] = [snapshot.desktop_count]
-    let _ = XcbHost.change_property32(
-        root.to_u64(), atoms.net_number_of_desktops, XA_CARDINAL, count,
-    )
-    let current: [u32; 1] = [snapshot.current_desktop]
-    let _ = XcbHost.change_property32(
-        root.to_u64(), atoms.net_current_desktop, XA_CARDINAL, current,
-    )
-    let names = std.bytes.Bytes.new()
-    for n in snapshot.desktop_names.view_of() {
-        names.push_str(n)
-        names.push_byte(0u8)
-    }
-    let _ = XcbHost.change_property8(
-        root.to_u64(), atoms.net_desktop_names, atoms.utf8_string, names.view_of(),
-    )
-    let viewport: Vec<u32> = []
-    let vi: u32 = 0
-    while vi < snapshot.desktop_count {
-        viewport.push(0u32)
-        viewport.push(0u32)
-        vi += 1u32
-    }
-    let _ = XcbHost.change_property32(
-        root.to_u64(), atoms.net_desktop_viewport, XA_CARDINAL, viewport.view_of(),
-    )
-    let geometry: [u32; 2] = [snapshot.desktop_width, snapshot.desktop_height]
-    let _ = XcbHost.change_property32(
-        root.to_u64(), atoms.net_desktop_geometry, XA_CARDINAL, geometry,
-    )
-    let workarea: Vec<u32> = []
-    for r in snapshot.workareas.view_of() {
-        workarea.push(r.x.to_u32())
-        workarea.push(r.y.to_u32())
-        workarea.push(r.w.to_u32())
-        workarea.push(r.h.to_u32())
-    }
-    let _ = XcbHost.change_property32(
-        root.to_u64(), atoms.net_workarea, XA_CARDINAL, workarea.view_of(),
-    )
-    let client_list: Vec<u32> = []
-    for c in snapshot.clients.view_of() { client_list.push(c.win) }
-    let _ = XcbHost.change_property32(
-        root.to_u64(), atoms.net_client_list, XA_WINDOW, client_list.view_of(),
-    )
-    if snapshot.active_window != 0u32 {
-        let active: [u32; 1] = [snapshot.active_window]
+    let out = cache
+    let meta_hash = ewmh_root_meta_hash(snapshot.clone())
+    let workarea_hash = ewmh_root_workarea_hash(snapshot.clone())
+    let client_list_hash = ewmh_root_client_list_hash(snapshot.clone())
+
+    if !out.root_valid || meta_hash != out.meta_hash {
+        let count: [u32; 1] = [snapshot.desktop_count]
         let _ = XcbHost.change_property32(
-            root.to_u64(), atoms.net_active_window, XA_WINDOW, active,
+            root.to_u64(), atoms.net_number_of_desktops, XA_CARDINAL, count,
         )
-    } else {
-        let _ = XcbHost.delete_property(root.to_u64(), atoms.net_active_window)
+        let current: [u32; 1] = [snapshot.current_desktop]
+        let _ = XcbHost.change_property32(
+            root.to_u64(), atoms.net_current_desktop, XA_CARDINAL, current,
+        )
+        let names = std.bytes.Bytes.new()
+        for n in snapshot.desktop_names.view_of() {
+            names.push_str(n)
+            names.push_byte(0u8)
+        }
+        let _ = XcbHost.change_property8(
+            root.to_u64(), atoms.net_desktop_names, atoms.utf8_string, names.view_of(),
+        )
+        let viewport: Vec<u32> = []
+        let vi: u32 = 0
+        while vi < snapshot.desktop_count {
+            viewport.push(0u32)
+            viewport.push(0u32)
+            vi += 1u32
+        }
+        let _ = XcbHost.change_property32(
+            root.to_u64(), atoms.net_desktop_viewport, XA_CARDINAL, viewport.view_of(),
+        )
+        let geometry: [u32; 2] = [snapshot.desktop_width, snapshot.desktop_height]
+        let _ = XcbHost.change_property32(
+            root.to_u64(), atoms.net_desktop_geometry, XA_CARDINAL, geometry,
+        )
+        out.meta_hash = meta_hash
     }
+    if !out.root_valid || workarea_hash != out.workarea_hash {
+        let workarea: Vec<u32> = []
+        for r in snapshot.workareas.view_of() {
+            workarea.push(r.x.to_u32())
+            workarea.push(r.y.to_u32())
+            workarea.push(r.w.to_u32())
+            workarea.push(r.h.to_u32())
+        }
+        let _ = XcbHost.change_property32(
+            root.to_u64(), atoms.net_workarea, XA_CARDINAL, workarea.view_of(),
+        )
+        out.workarea_hash = workarea_hash
+    }
+    if !out.root_valid || client_list_hash != out.client_list_hash {
+        let client_list: Vec<u32> = []
+        for c in snapshot.clients.view_of() { client_list.push(c.win) }
+        let _ = XcbHost.change_property32(
+            root.to_u64(), atoms.net_client_list, XA_WINDOW, client_list.view_of(),
+        )
+        out.client_list_hash = client_list_hash
+    }
+    if !out.root_valid || snapshot.active_window != out.active_window {
+        if snapshot.active_window != 0u32 {
+            let active: [u32; 1] = [snapshot.active_window]
+            let _ = XcbHost.change_property32(
+                root.to_u64(), atoms.net_active_window, XA_WINDOW, active,
+            )
+        } else {
+            let _ = XcbHost.delete_property(root.to_u64(), atoms.net_active_window)
+        }
+        out.active_window = snapshot.active_window
+    }
+    out.root_valid = true
     for c in snapshot.clients.view_of() {
-        let info: [u32; 2] = [c.tags, c.monitor_num]
-        let _ = XcbHost.change_property32(
-            c.win.to_u64(), atoms.net_client_info, XA_CARDINAL, info,
-        )
-        let desk: [u32; 1] = [c.desktop]
-        let _ = XcbHost.change_property32(
-            c.win.to_u64(), atoms.net_wm_desktop, XA_CARDINAL, desk,
-        )
+        let old_tags: u32 = 0u32
+        let old_mon: u32 = 0u32
+        let old_desk: u32 = 0u32
+        let known = match ewmh_cache_client_fields(out, c.win) {
+            .Some(v) => {
+                old_tags = v.0
+                old_mon = v.1
+                old_desk = v.2
+                true
+            }
+            .None => false,
+        }
+        let need_info = !known || old_tags != c.tags || old_mon != c.monitor_num
+        let need_desk = !known || old_desk != c.desktop
+        if !need_info && !need_desk { continue }
+        let written = true
+        if need_info {
+            let info: [u32; 2] = [c.tags, c.monitor_num]
+            let ok = XcbHost.change_property32(
+                c.win.to_u64(), atoms.net_client_info, XA_CARDINAL, info,
+            )
+            if ok != 1 { written = false }
+        }
+        if need_desk {
+            let desk: [u32; 1] = [c.desktop]
+            let ok = XcbHost.change_property32(
+                c.win.to_u64(), atoms.net_wm_desktop, XA_CARDINAL, desk,
+            )
+            if ok != 1 { written = false }
+        }
+        if written {
+            out = ewmh_cache_store_client(out, c.clone())
+        } else {
+            out = ewmh_cache_remove_client(out, c.win)
+        }
     }
     let _ = XcbHost.flush(handle)
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1929,6 +2230,7 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost, std.sys.Process, std
     let atoms: X11Atoms = X11Atoms.new(handle)
     let ewmh_initialized: bool = x11_ewmh_setup(handle, atoms)
     let ewmh_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let ewmh_cache: std.cell.Cell<EwmhWriteCache> = std.cell.Cell.new(EwmhWriteCache.empty())
     let visibility_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     let bars: std.cell.Cell<BarList> = std.cell.Cell.new(BarList.empty())
     let grabs: std.cell.Cell<GrabState> = std.cell.Cell.new(GrabState.empty())
@@ -1998,17 +2300,29 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost, std.sys.Process, std
         }
         // Swallow the UnmapNotify our own UnmapWin caused (both the window's
         // and the root's copy) so the runtime does not unmanage the client.
-        if ev.kind == EV_UNMAP_NOTIFY && ev.synthetic == 0u8
-            && PendingUnmaps.contains(std.cell.Cell.get(pending_unmaps), ev.win.to_u32()) {
-            return Option<BackendEvent>.None
+        // The entry is dropped after the second notification.
+        if ev.kind == EV_UNMAP_NOTIFY && ev.synthetic == 0u8 {
+            let pending = std.cell.Cell.get(pending_unmaps)
+            if PendingUnmaps.contains(pending, ev.win.to_u32()) {
+                std.cell.Cell.set(pending_unmaps,
+                    PendingUnmaps.note_suppressed(pending, ev.win.to_u32()))
+                return Option<BackendEvent>.None
+            }
         }
         // Management tracking: a destroyed or withdrawn window stops being
         // ours (our own unmaps were already swallowed above).
         if ev.kind == EV_DESTROY_NOTIFY
             || (ev.kind == EV_UNMAP_NOTIFY && ev.synthetic == 0u8) {
             let dying = ev.win.to_u32()
+            // Destroy/withdraw invalidates any own-unmap suppression entry so
+            // a later id-reused unmap can never be swallowed by a stale id.
+            std.cell.Cell.set(pending_unmaps,
+                PendingUnmaps.remove(std.cell.Cell.get(pending_unmaps), dying))
             let was_managed = ManagedWins.contains(std.cell.Cell.get(managed), dying)
             if was_managed {
+                std.cell.Cell.set(ewmh_hash, 0u64)
+                let cache_now = std.cell.Cell.get(ewmh_cache)
+                std.cell.Cell.set(ewmh_cache, ewmh_cache_remove_client(cache_now, dying))
                 let _ = XcbHost.ungrab_buttons(ev.win)
                 if ev.kind == EV_UNMAP_NOTIFY {
                     // ICCCM withdrawal (Rust unmanage): a client-initiated
@@ -2350,7 +2664,18 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost, std.sys.Process, std
                     // would silently kill every bar click.
                     let _ = XcbHost.map(win.to_u64())
                 } else {
-                    std.cell.Cell.set(managed, ManagedWins.add(std.cell.Cell.get(managed), w))
+                    let cur_managed = std.cell.Cell.get(managed)
+                    let was_warned = cur_managed.warned
+                    let next_managed = ManagedWins.add(cur_managed, w)
+                    if !was_warned && next_managed.warned {
+                        XcbHost.warn_once(WARN_SLOT_MANAGED_CAP)
+                    }
+                    std.cell.Cell.set(managed, next_managed)
+                    // A fresh/remapped managed window always rewrites its
+                    // per-client EWMH properties on the next snapshot.
+                    std.cell.Cell.set(ewmh_hash, 0u64)
+                    let cache_now = std.cell.Cell.get(ewmh_cache)
+                    std.cell.Cell.set(ewmh_cache, ewmh_cache_remove_client(cache_now, w))
                     let _ = XcbHost.select_input(win.to_u64(), CLIENT_EVENT_MASK)
                     // XI2 motion on the client window itself is required for
                     // clients like GTK that select XI2 pointer events on their
@@ -2455,6 +2780,11 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost, std.sys.Process, std
                 // XKillClient closing the WM's own connection.
                 let w = win
                 let _ = XcbHost.kill(win.to_u64())
+                std.cell.Cell.set(ewmh_hash, 0u64)
+                let cache_now = std.cell.Cell.get(ewmh_cache)
+                std.cell.Cell.set(ewmh_cache, ewmh_cache_remove_client(cache_now, w))
+                std.cell.Cell.set(pending_unmaps,
+                    PendingUnmaps.remove(std.cell.Cell.get(pending_unmaps), w))
                 std.cell.Cell.set(overlays,
                     OwnedWins.remove(std.cell.Cell.get(overlays), w))
                 std.cell.Cell.set(bars,
@@ -2464,17 +2794,30 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost, std.sys.Process, std
                 if std.cell.Cell.get(focused_win) == w { std.cell.Cell.set(focused_win, 0u32) }
             }
             .CloseGraceful(win) => {
-                // ICCCM 4.1.2.7: ask a client to delete itself only when it
-                // advertises WM_DELETE_WINDOW in WM_PROTOCOLS.
+                // ICCCM 4.1.2.7 + Rust kill.rs: read WM_PROTOCOLS. Send
+                // WM_DELETE_WINDOW when advertised; when a complete protocol
+                // list was read without it, escalate to XKillClient under a
+                // server grab. Missing/unreadable/truncated lists are left
+                // untouched (never kill blindly).
                 let protos: [u32; 16] = [0u32; 16]
                 let n = XcbHost.get_property32(win.to_u64(), atoms.wm_protocols, mut protos)
-                if atom_list_has(protos, n, atoms.wm_delete) {
-                    let data: [i64; 5] = [
-                        atoms.wm_delete.to_i64(), 0i64, 0i64, 0i64, 0i64,
-                    ]
-                    let _ = XcbHost.send_client_message_slice(
-                        win.to_u64(), atoms.wm_protocols, data,
-                    )
+                let known = protocols_known(n)
+                let has_delete = known && atom_list_has(protos, n, atoms.wm_delete)
+                match close_graceful_action(has_delete, known) {
+                    CLOSE_ACTION_DELETE => {
+                        let data: [i64; 5] = [
+                            atoms.wm_delete.to_i64(), 0i64, 0i64, 0i64, 0i64,
+                        ]
+                        let _ = XcbHost.send_client_message_slice(
+                            win.to_u64(), atoms.wm_protocols, data,
+                        )
+                    }
+                    CLOSE_ACTION_XKILL => {
+                        let _ = XcbHost.grab_server()
+                        let _ = XcbHost.kill(win.to_u64())
+                        let _ = XcbHost.ungrab_server()
+                    }
+                    _ => {}
                 }
             }
             .WarpPointer { x, y } => { let _ = XcbHost.warp_pointer(x, y) }
@@ -2542,7 +2885,9 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost, std.sys.Process, std
         let h = ewmh_snapshot_hash(snapshot.clone())
         if h == std.cell.Cell.get(ewmh_hash) { return }
         std.cell.Cell.set(ewmh_hash, h)
-        x11_write_ewmh(handle, snapshot, atoms)
+        let cache = std.cell.Cell.get(ewmh_cache)
+        let updated = x11_write_ewmh_cached(handle, snapshot, atoms, cache)
+        std.cell.Cell.set(ewmh_cache, updated)
     }
 
     fn apply_visibility(entries: Vec<VisibilityEntry>) {
@@ -2609,6 +2954,7 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost, std.sys.Process, std
         let (hints, hints_valid) = size_hints_at(nh, nhn)
         props.size_hints = hints
         props.size_hints_valid = hints_valid
+        props.position_explicit = position_explicit_at(nh, nhn)
         let (min_aspect, max_aspect) = size_aspect_at(nh, nhn)
         props.min_aspect = min_aspect
         props.max_aspect = max_aspect

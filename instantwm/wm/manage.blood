@@ -18,6 +18,10 @@ pub struct WindowProps {
     pub override_redirect: bool,
     pub size_hints: SizeHints,
     pub size_hints_valid: bool,
+    /// `WM_NORMAL_HINTS` explicitly requested a position (`USPosition` or
+    /// `PPosition`). Wayland toplevels cannot provide an absolute position,
+    /// so they leave this false (automatic centering).
+    pub position_explicit: bool,
     /// `WM_NORMAL_HINTS` min/max aspect ratios (Rust `Client.min_aspect` /
     /// `max_aspect`); 0.0 when the client did not advertise `PAspect`.
     pub min_aspect: f32,
@@ -49,7 +53,8 @@ pub fn WindowProps.new(win: u32) -> WindowProps {
         win, class_name: "", instance: "", title: "", pid: 0,
         startup_id: .None, transient_for: .None, wm_state_iconic: false,
         override_redirect: false, size_hints: SizeHints.empty(),
-        size_hints_valid: false, min_aspect: 0.0, max_aspect: 0.0,
+        size_hints_valid: false, position_explicit: false,
+        min_aspect: 0.0, max_aspect: 0.0,
         never_focus: false, urgent: false,
         dialog_type: false, border_width: BORDER_PX,
         geo: Rect { x: 0, y: 0, w: 1, h: 1 }, desktop_hint: .None,
@@ -105,6 +110,91 @@ pub fn launch_target(s: CoreState, props: WindowProps) -> LaunchContext {
     launch_target_with_pending(s, props, Option<LaunchContext>.None)
 }
 
+/// Clamp or center one spawn axis (Rust `client::geometry::normalize_spawn_axis`):
+/// oversized windows anchor to the work-area start, fully offscreen explicit
+/// positions center for discoverability, and partially visible positions clamp
+/// fully inside the work area.
+fn normalize_spawn_axis(
+    pos: i32, total_len: i32, bounds_pos: i32, bounds_len: i32, fully_outside: bool,
+) -> i32 {
+    if total_len >= bounds_len { return bounds_pos }
+    if fully_outside { return bounds_pos + (bounds_len - total_len) / 2 }
+    let max_pos = bounds_pos + bounds_len - total_len
+    if pos < bounds_pos { bounds_pos }
+    else if pos > max_pos { max_pos }
+    else { pos }
+}
+
+/// Compute a saner initial position for a newly managed floating client
+/// (Rust `client::geometry::sane_floating_spawn_rect`). Automatic spawns
+/// center over the transient parent or monitor work area; explicit
+/// `USPosition`/`PPosition` spawns keep usable positions, clamp partially
+/// visible ones into the work area, and center fully offscreen or oversized
+/// positions so stale coordinates cannot hide a dialog. Only the position
+/// changes; the requested size is preserved.
+pub fn sane_floating_spawn_rect(
+    m: Model, win: u32, parent: Option<u32>, position_is_explicit: bool,
+) -> Option<Rect> {
+    let (mi, ci) = match Model.client_location(m.clone(), win) {
+        .Some(v) => v,
+        .None => return Option<Rect>.None,
+    }
+    let monitor = match m.monitors.get_cloned(mi) {
+        .Some(x) => x,
+        .None => return Option<Rect>.None,
+    }
+    let c = match monitor.clients.get_cloned(ci) {
+        .Some(x) => x,
+        .None => return Option<Rect>.None,
+    }
+    if !ClientMode.is_normal_floating(c.mode) { return Option<Rect>.None }
+    let work = Monitor.work_rect(monitor.clone())
+    if work.w <= 0i32 || work.h <= 0i32 { return Option<Rect>.None }
+    let requested = c.geo
+    let rect = requested
+    rect.w = if rect.w < 1i32 { 1i32 } else { rect.w }
+    rect.h = if rect.h < 1i32 { 1i32 } else { rect.h }
+    let border = c.border_width
+    let total_w = rect.w + 2 * border
+    let total_h = rect.h + 2 * border
+    let fully_outside_x = rect.x + total_w <= work.x || rect.x >= work.x + work.w
+    let fully_outside_y = rect.y + total_h <= work.y || rect.y >= work.y + work.h
+    let used_auto = !position_is_explicit
+    if used_auto {
+        let parent_rect: Option<Rect> = .None
+        match parent {
+            .Some(parent_win) => match Model.client_location(m.clone(), parent_win) {
+                .Some((pmi, pci)) => match m.monitors.get_cloned(pmi) {
+                    .Some(pm) => match pm.clients.get_cloned(pci) {
+                        .Some(pc) => { parent_rect = .Some(pc.geo) }
+                        .None => {}
+                    },
+                    .None => {}
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+        match parent_rect {
+            .Some(pr) => {
+                rect.x = pr.x + (pr.w - total_w) / 2
+                rect.y = pr.y + (pr.h - total_h) / 2
+            }
+            .None => {
+                rect.x = work.x + (work.w - total_w) / 2
+                rect.y = work.y + (work.h - total_h) / 2
+            }
+        }
+    }
+    rect.x = normalize_spawn_axis(
+        rect.x, total_w, work.x, work.w, fully_outside_x && !used_auto,
+    )
+    rect.y = normalize_spawn_axis(
+        rect.y, total_h, work.y, work.h, fully_outside_y && !used_auto,
+    )
+    if rect != requested { Option<Rect>.Some(rect) } else { Option<Rect>.None }
+}
+
 /// Adopt a new window into the model.
 pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<Effect> {
     if props.override_redirect { return [] }
@@ -123,6 +213,7 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
     let monitor = match monitor_choice { .Some(m) => m, .None => return [] }
 
     let c = Client.new(props.win)
+    let position_explicit = props.position_explicit
     c.title = props.title.clone()
     c.class_name = props.class_name.clone()
     c.instance = props.instance.clone()
@@ -167,6 +258,7 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
                 let _ = promotion_effects
                 c = CoreState.client(s, props.win) ?? c
                 promoted = true
+                position_explicit = false
             }
         }
         .None => {}
@@ -222,6 +314,9 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
                 }
                 match r.scratchpad {
                     .Some(name) => {
+                        // Rust scratchpad_requested always uses Center spawn
+                        // policy, including a duplicate-name fallback.
+                        position_explicit = false
                         if s.model.scratchpad_find(name.clone()).is_none() {
                             let content = Monitor.visible_content_rect(monitor)
                             let _ = promote_to_scratchpad(mut s.model, props.win, name.clone(), .None, content)
@@ -246,6 +341,18 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
                 )
                 // the rule mutates the local client (not yet in the model)
                 let _ = rule_effects
+                // Mirror Rust InitialRulePosition: FloatCenter centers, a
+                // valid geometry rule preserves the explicit position, other
+                // float rules keep the backend's explicit-position flag.
+                match r.float {
+                    .Some(.FloatCenter) => { position_explicit = false }
+                    .Some(.FloatFullscreen) => { position_explicit = true }
+                    _ => {}
+                }
+                match r.geometry {
+                    .Some(g) => { if RuleGeometry.valid(g) { position_explicit = true } }
+                    .None => {}
+                }
             }
             .None => {}
         }
@@ -314,6 +421,32 @@ pub fn manage_client(mut s: CoreState, props: WindowProps, now_ms: u64) -> Vec<E
     let win = props.win
     let added = s.model.add_client(monitor.id, move c)
     if !added { return [] }
+    // Float spawn sanity (Rust lifecycle -> sane_floating_spawn_rect +
+    // record_client_geometry): adjust the adopted floating rect before arrange
+    // and remember it as saved floating geometry, matching resolve_float_rect.
+    match sane_floating_spawn_rect(s.model.clone(), win, props.transient_for, position_explicit) {
+        .Some(rect) => {
+            match Model.client_location(s.model.clone(), win) {
+                .Some((smi, sci)) => match s.model.monitors.get_cloned(smi) {
+                    .Some(smon) => match smon.clients.get_cloned(sci) {
+                        .Some(sc) => {
+                            Client.update_geometry(mut sc, rect)
+                            if ClientMode.is_normal_floating(sc.mode) && sc.snap == .None {
+                                let work = Monitor.work_rect(smon.clone())
+                                Client.save_floating_geometry(mut sc, rect, work)
+                            }
+                            smon.clients = clients_replace_at(std.mem.take(mut smon.clients), sci, sc)
+                            s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), smi, smon)
+                        }
+                        .None => {}
+                    },
+                    .None => {}
+                },
+                .None => {}
+            }
+        }
+        .None => {}
+    }
     let effects: Vec<Effect> = if props.wm_state_iconic {
         []
     } else {

@@ -80,33 +80,48 @@ clients, run them through instantWM Blood on both backends, and harden the WM
 wherever it mishandles them. The point is to find gaps in real-client
 handling that the normal happy-path apps never exercise.
 
-- **X11 adversarial apps** — **done on `wt/advx` (base `98edcdb`)**:
+- **X11 adversarial apps** — **initial wave `wt/advx` (base `98edcdb`) +
+  follow-up hardening `wt/advx2` (base `5e6e2b5`)**:
   `instantwm/test_clients/adv_x11.c` + `instantwm/adversarial/x11_tests.blood`
-  (1 VM + 10 native Xvfb tests), findings/evidence in
-  [`docs/ADVERSARIAL-X11.md`](ADVERSARIAL-X11.md). Fixed: InputOnly
+  (2 VM + 15 native Xvfb tests; additional pure helper tests in
+  `backend/x11_backend_tests.blood`), findings/evidence in
+  [`docs/ADVERSARIAL-X11.md`](ADVERSARIAL-X11.md). Initial fixes: InputOnly
   MapRequests adopted as tiled/focused clients; dropped-event event-pump
   stalls (`ConfigureNotify`/error/non-owned `MapNotify`/selection bursts,
   measured 3.6 s dialog delay); EWMH mirror property feedback plus
   synchronous property write acks (60-window CPU/unresponsive storm);
   `INT32_MAX`/negative `WM_NORMAL_HINTS` overflow trap in layout; pre-map
   `_NET_WM_STATE_FULLSCREEN` being overwritten back to the work area by the
-  visibility transaction. Pending in reserved files (details + exact
-  locations in the report): `SizeHints.constrain` malformed-negative-hint
-  overflow (`core/types.blood` + `wm/floating.blood` call site),
-  `ManagedWins` 128 cap (`backend/x11_backend.blood`), `PendingUnmaps` 32
-  cap/stale destroy entries, missing Rust `XKillClient` close fallback for
-  clients without `WM_DELETE_WINDOW`, missing `sane_floating_spawn_rect`
-  offscreen floating spawn clamp/center, aspect hints/`PAspect`, pre-map
-  `_NET_WM_STATE_ABOVE`/`BELOW`, >100-window layout/animation scaling, and
-  UX questions (Rust `"broken"` placeholder vs empty title/class; stale
-  title after property deletion; override-redirect focus when nothing is
-  selected). Covered cases: override-redirect/popups/borderless, InputOnly,
-  min/max/aspect/increment hints, 1x1/zero, transient/modal dialogs,
-  missing WM_CLASS/WM_NAME, map/unmap/withdraw and destroy races, pre-map
-  fullscreen/maximized/above/below, urgency, no-WM_DELETE and WM_TAKE_FOCUS
-  clients, multi-toplevel same WM_CLASS, ARGB/shape, pointer/keyboard/
-  confined grabs, self-resize/ignore-ConfigureNotify/configure storms,
-  huge/negative geometry, stale/malformed properties and bad UTF-8 titles.
+  visibility transaction. visibility transaction. `wt/advx2` follow-up fixes: `ManagedWins` cap
+  128 -> 1024 with warn-once (130-window ConfigureRequest re-assert test);
+  `PendingUnmaps` cap 32 -> 256, two-notification retirement and
+  destroy/withdraw/map cleanup (34-window hide/destroy storm + self-withdraw
+  test); Rust `kill.rs` `CloseGraceful` XKillClient fallback under grab for
+  known delete-less protocols (never kills unreadable/missing protocols);
+  `sane_floating_spawn_rect` port with `WindowProps.position_explicit`
+  (USPosition/PPosition parsing, automatic parent/work-area centering,
+  explicit offscreen centering/partial clamp/oversized anchor, saved_float
+  recording); incremental EWMH root/per-client property cache (100-window
+  test: 2698 ms settle, one-client change 2 sync round trips vs baseline
+  208; invalidated on destroy/withdraw/map). Pre-map
+  `_NET_WM_STATE_ABOVE`/`BELOW` was checked against Rust and remains
+  intentionally ignored on native X11 (documented UX question, no invented
+  semantics; `Client.keep_above` hook exists unused); aspect hints/`PAspect`
+  were already landed on `wt/hints`; `SizeHints.constrain` hint sanitizing
+  landed in `core/types.blood` (`SizeHints.sanitized`). Remaining: residual O(N²) per-map
+  layout/spawn animation/bar repaint at very large window counts (EWMH
+  property amplification fixed), and UX questions (Rust `"broken"`
+  placeholder vs empty title/class; stale title after property deletion;
+  override-redirect focus when nothing is selected; whether ABOVE/BELOW
+  should map to keep_above/keep_below stacking). Covered cases:
+  override-redirect/popups/borderless, InputOnly, min/max/aspect/increment
+  hints, 1x1/zero, transient/modal dialogs, missing WM_CLASS/WM_NAME,
+  map/unmap/withdraw and destroy races, pre-map fullscreen/maximized/above/
+  below, urgency, no-WM_DELETE and WM_TAKE_FOCUS clients, multi-toplevel
+  same WM_CLASS/129+ capacity, ARGB/shape, pointer/keyboard/confined grabs,
+  self-resize/ignore-ConfigureNotify/configure storms, huge/negative
+  geometry, floating spawn centering/clamping, stale/malformed properties
+  and bad UTF-8 titles, 100-window EWMH responsiveness.
 - **Wayland adversarial clients** — **done on `wt/wladv` (base `3389444`)**:
   `instantwm/wayland_adversarial_tests.c` +
   `instantwm/backend/adversarial_wayland_tests.blood` (1 VM + 16 native
