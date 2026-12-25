@@ -337,6 +337,7 @@ enum {
      * WM_EVENT_TOUCH_BEGIN focuses the touched window in the runtime. */
     WM_EVENT_TOUCH_BEGIN = 21,
     WM_EVENT_TOUCH_END = 22,
+    WM_EVENT_TABLET_PAD_PRESS = 23,
 };
 
 /* Client-message sub-kinds carried in WmwlEvent.data[0] (mirror wayland.blood). */

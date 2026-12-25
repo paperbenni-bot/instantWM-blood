@@ -270,6 +270,7 @@ typedef struct WmDrm {
     int tablet_tool_count;
     WmDrmDev devs[WMDRM_MAX_DEVICES];
     int dev_count;
+    uint64_t input_generation; /* invalidate queued pad indices on removal */
     struct libinput_device *input_devs[WMDRM_MAX_DEVICES];
     int input_dev_count;
     int cfg_tap, cfg_natural, cfg_profile, cfg_speed, cfg_speed_set, cfg_left;
@@ -2002,6 +2003,7 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
             if (d->input_devs[i] == dev) {
                 d->input_devs[i] = d->input_devs[d->input_dev_count - 1];
                 d->input_dev_count--;
+                d->input_generation++;
                 break;
             }
         }
@@ -2199,8 +2201,19 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
         drm_tablet_pad_sync_mode(d, slot, pe, time);
         host_tablet_pad_enter(h, slot->pad_idx, time);
         int pressed = libinput_event_tablet_pad_get_button_state(pe) == LIBINPUT_BUTTON_STATE_PRESSED;
-        host_tablet_pad_button(h, slot->pad_idx, time,
-                               libinput_event_tablet_pad_get_button_number(pe), pressed);
+        uint32_t button = libinput_event_tablet_pad_get_button_number(pe);
+        host_tablet_pad_button(h, slot->pad_idx, time, button, pressed);
+        if (pressed && d->session_active && !(h->session_lock && h->session_lock->active)) {
+            for (int i = 0; i < d->input_dev_count; i++) {
+                if (d->input_devs[i] != dev) continue;
+                WmwlEvent press = event_new(WM_EVENT_TABLET_PAD_PRESS, 0);
+                press.button = button;
+                press.mode = (uint32_t)i;
+                press.serial = d->input_generation;
+                push_event(h, press);
+                break;
+            }
+        }
         mark_dirty(h);
         return;
     }
@@ -2529,7 +2542,13 @@ int32_t wmwl_drm_poll_event(uint64_t handle, WmwlEvent *ev) {
     wl_event_loop_dispatch(h->loop, 0);
     wl_display_flush_clients(h->display);
     if (d->session_active && (h->dirty != 0)) drm_render(d);
-    return pop_event(h, ev);
+    while (pop_event(h, ev)) {
+        if (ev->kind == WM_EVENT_TABLET_PAD_PRESS &&
+            (ev->serial != d->input_generation || !d->session_active ||
+             (h->session_lock && h->session_lock->active))) continue;
+        return 1;
+    }
+    return 0;
 }
 
 int32_t wmwl_drm_screen(uint64_t handle, WmwlScreen *out) {
