@@ -54,12 +54,14 @@ flow, C host boundaries and "how to change X" recipes.
 
 ## Building
 
-Requires Blood 0.0.22+ (run `blood pkg update` after a toolchain bump) and Clang 16+ (19 recommended):
+Requires Blood 0.0.23+ (run `blood pkg update` after a toolchain bump) and Clang 16+ (19 recommended):
 
 ```sh
 blood check
 blood lint                        # soundness/style/dead-code lints (0.0.21+)
 blood test --engine vm            # fast, no display needed
+BLOOD_JOBS=1 xvfb-run -a -s "-screen 0 1280x800x24" \
+  blood test --release --engine native  # serializes shared-Xvfb tests on 0.0.23
 blood run --release               # start on X11 (uses $DISPLAY)
 blood run --release --backend nested  # inside another Wayland compositor
 ```
@@ -195,7 +197,7 @@ BLOOD_CC=clang-19 blood build instantwm.main --release   # no-op
 
 # Blood tests (from $WORK/blood/instantwm after warming the store)
 blood test --engine vm
-xvfb-run -a -s "-screen 0 1280x800x24" blood test --release --engine native
+BLOOD_JOBS=1 xvfb-run -a -s "-screen 0 1280x800x24" blood test --release --engine native
 
 # Rust (unchanged numbers; commands kept for reference from $WORK/rust)
 cargo build --offline

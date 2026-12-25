@@ -96,13 +96,17 @@ give more detail by subsystem.
 
 ## Verification
 
-Blood 0.0.23 with clang-19 at `f945afe`. Both suites selected 1,561 tests.
+Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,565
+tests.
 
 | Engine | Passed | Failed | Refused |
 | --- | ---: | ---: | ---: |
-| VM | 998 | 0 | 563 |
-| Native release under Xvfb | 1,549 | 0 | 12 |
+| VM | 1,012 | 0 | 553 |
+| Native release under Xvfb | 1,553 | 0 | 12 |
 
-Refusals are engine-specific and produce exit code 2. Blood check and the
-release build passed. Lint still reports warnings. See [AGENTS.md](AGENTS.md)
-for commands and [iteration notes](docs/ITERATION.md) for benchmarks.
+Refusals are engine-specific and produce exit code 2. Blood 0.0.23 executes
+test cohorts in parallel by default; `BLOOD_JOBS=1` serializes native tests
+because the X11 cases share the `xvfb-run` display. Blood check, the release
+build (`instantwm` and `ctl`) and `scripts/check_nested_session.sh` passed.
+Lint still reports advice warnings. See [AGENTS.md](AGENTS.md) for commands
+and [iteration notes](docs/ITERATION.md) for benchmarks.
