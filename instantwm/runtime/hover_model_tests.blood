@@ -453,7 +453,7 @@ pub enum HoverTopAct {
 }
 
 @derive(std.Copy)
-pub struct HoverTopModel {}
+pub struct HoverTopModel { pub covered_tile: bool }
 
 pub const HOVER_TOP_ZONES: u8 = 9u8;
 
@@ -508,7 +508,7 @@ fn hover_top_bad_effect(one: Effect, hovered: u32, before_geometry: Rect) -> boo
     }
 }
 
-fn hover_top_core(focus: u32) -> CoreState {
+fn hover_top_core(focus: u32, covered_tile: bool) -> CoreState {
     let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
     cfg.tags.count = 3u32
     let model = Model.new()
@@ -522,8 +522,15 @@ fn hover_top_core(focus: u32) -> CoreState {
     c.tags = tag_raw(tag_single(1))
     let _ = model.add_client(1u64, move c)
     let c2 = Client.new(HOVER_FIXTURE_OTHER)
-    c2.mode.placement = .Floating
-    c2.geo = Rect { x: 500i32, y: 400i32, w: 100i32, h: 100i32 }
+    // A newer tile is last in persistent order but below the older float
+    // on screen. It covers the content and ring, leaving the upper band free.
+    if covered_tile {
+        c2.mode.placement = .Tiling
+        c2.geo = Rect { x: 80i32, y: 100i32, w: 500i32, h: 300i32 }
+    } else {
+        c2.mode.placement = .Floating
+        c2.geo = Rect { x: 500i32, y: 400i32, w: 100i32, h: 100i32 }
+    }
     c2.tags = tag_raw(tag_single(1))
     let _ = model.add_client(1u64, move c2)
     let core = CoreState.new(move model, move cfg)
@@ -640,19 +647,22 @@ impl verify.Model<HoverTopState, HoverTopAct> for HoverTopModel {
         out.push(HoverTopAct.Focus(HOVER_FIXTURE_OTHER))
     }
 
-    fn step(_m: Self, s: HoverTopState, a: HoverTopAct) -> Option<HoverTopState> {
-        let core = hover_top_core(s.focus)
+    fn step(model: Self, s: HoverTopState, a: HoverTopAct) -> Option<HoverTopState> {
+        let core = hover_top_core(s.focus, model.covered_tile)
         let before_geometry = hover_top_fixture_geometry(core.clone())
         let h = HoverState { offer: s.offer, origin: hover_fixture_origin_option(s.origin) }
         let next = s
         match a {
             .Motion(zone) => {
                 let point = hover_top_point(zone)
-                let hovered = hover_top_hovered(zone)
+                let hovered = client_at_root(core, point)
                 let (walked, effects) = hover_top_walk(mut core, h, point, hovered)
                 let after_geometry = hover_top_fixture_geometry(core.clone())
                 let after_focus = hover_top_focus_code(core.clone())
-                let expected_focus = if zone == 8u8 { s.focus } else { HOVER_FIXTURE_WIN }
+                // Content follows motion. Resize offers take focus only
+                // in the absence of visible tiles. Desktop preserves focus.
+                let preserve = zone == 8u8 || (model.covered_tile && zone >= 2u8)
+                let expected_focus = if preserve { s.focus } else { HOVER_FIXTURE_WIN }
                 next.zone = zone
                 next.offer = walked.offer
                 next.origin = hover_fixture_origin_code(walked.origin)
@@ -667,7 +677,7 @@ impl verify.Model<HoverTopState, HoverTopAct> for HoverTopModel {
                 next.effects_safe = safe
                 next.geometry_valid = after_geometry == before_geometry
                     && after_geometry.w > 0i32 && after_geometry.h > 0i32
-                next.focus_consistent = after_focus == expected_focus
+                next.focus_consistent = hovered == hover_top_hovered(zone) && after_focus == expected_focus
                     && hover_top_focus_effects_ok(
                         effects.clone(), s.focus, after_focus, false,
                     )
@@ -731,7 +741,12 @@ impl verify.Named<HoverTopAct> for HoverTopModel {
 }
 
 test "hover top transition model: effects geometry focus and cursor stay safe" {
-    let sp = verify.spec<HoverTopModel, HoverTopState, HoverTopAct>(HoverTopModel {})
+    check_hover_top_layout(false)
+    check_hover_top_layout(true)
+}
+
+fn check_hover_top_layout(covered_tile: bool) needs { std.test.Asserts } {
+    let sp = verify.spec<HoverTopModel, HoverTopState, HoverTopAct>(HoverTopModel { covered_tile })
     let space = sp.explore(.{ name: "hover_top" })
     assert space.is_exhausted()
     assert space.states_len() >= 10u64
@@ -755,7 +770,7 @@ test "hover top transition model: effects geometry focus and cursor stay safe" {
 
 test "runtime hover across floating top zones keeps geometry cursor and focus safe" {
     provide { FakeBackendLive, std.sys.Host, DbusHost } {
-        let state = hover_top_core(0u32)
+        let state = hover_top_core(0u32, true)
         let rt = Runtime.new(move state, StatusSource.new(), IpcServer.empty())
         let base_geometry = match managed_client_of(rt.state.model, HOVER_FIXTURE_WIN) {
             .Some(c) => c.geo,
@@ -809,5 +824,31 @@ test "runtime hover across floating top zones keeps geometry cursor and focus sa
             .None => assert false,
         }
         Runtime.close(move rt)
+    }
+}
+
+test "one pixel of motion over a focused float cannot focus the covered tile" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        for float_hover in [false, true] {
+            let state = hover_top_core(HOVER_FIXTURE_WIN, true)
+            state.config.window.ffm = .Normal
+            state.config.window.ffm_float = float_hover
+            let rt = Runtime.new(move state, StatusSource.new(), IpcServer.empty())
+            for x in [200i32, 201i32, 200i32] {
+                let effects = handle_event(mut rt, .Motion { x, y: 150 })
+                assert rt.pointer.hover_win == .Some(HOVER_FIXTURE_WIN)
+                assert rt.state.selected_window() == .Some(HOVER_FIXTURE_WIN)
+                for effect in move effects {
+                    match effect {
+                        .FocusWin(win) => assert win != HOVER_FIXTURE_OTHER,
+                        .UnfocusWin(win) => assert win != HOVER_FIXTURE_WIN,
+                        _ => {}
+                    }
+                }
+            }
+            let _ = handle_event(mut rt, .Motion { x: 400, y: 150 })
+            assert rt.state.selected_window() == .Some(HOVER_FIXTURE_OTHER)
+            Runtime.close(move rt)
+        }
     }
 }

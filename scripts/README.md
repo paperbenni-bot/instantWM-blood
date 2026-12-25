@@ -9,6 +9,7 @@ scripts/capture_scenarios.sh [OUTDIR]      # run the WM, capture scenarios
 scripts/analyze_screenshots.py OUTDIR       # check the captures, non-zero on FAIL
 scripts/capture_cursor_shapes.sh            # nested-session nine-cursor check
 scripts/check_nested_session.sh             # release WM + ctl + xterm tag visibility under headless Weston
+scripts/check_floating_focus.sh             # Xvfb focus check with overlapping xterms
 scripts/check_backend_conformance.py        # machine-checked Backend service matrix
 ```
 
