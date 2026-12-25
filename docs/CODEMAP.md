@@ -14,7 +14,7 @@ instantwm/                 Blood WM package (entry: instantwm.main)
   logging.blood            INSTANTWM_LOG leveled stderr logger (Rust logging.rs)
   session.blood            backend session constructors (x11/nested/drm) + shared loop setup
   config_load.blood        config root + include tree loading
-  adversarial/             hostile-client regression suites (x11_tests, wayland_tests)
+  adversarial/             hostile-client regression suites (x11_tests, wayland_tests, subsurface/cursor tests)
   test_clients/             standalone C adversarial client sources (adv_x11.c, ...)
   core/                    value types, model, session state, keyboard
   layout/                  split tree, presets, layout commands, insertion targets, arrange

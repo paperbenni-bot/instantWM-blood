@@ -39,7 +39,9 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
   (`wm/hot_corner.blood`, deliberately immune to slow-motion/jitter thrash),
   WM touch drag capture (`wm/touch.blood` + deferred touch claim handshake),
   wallpaper helper lifecycle manager (`wallpaper.blood`), animations (spawn,
-  tag-slide, layout preview, per-effect durations); spawn
+  tag-slide, layout preview, per-effect durations, border-width interpolation +
+  anchored frames); live input-config apply fingerprint (`runtime/input_apply.blood`);
+  spawn
   environment (`DESKTOP_STARTUP_ID`, hook env, `INSTANTWM_SOCKET`,
   `INSTANTWM`/`INSTANTWM_BACKEND`, display env, `XDG_ACTIVATION_TOKEN` on
   Wayland/DRM, pending-launch tracking); `INSTANTWM_LOG` leveled logger.
@@ -59,9 +61,12 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
     ext-workspace (runtime tag sync), transient seat, xdg-toplevel-icon display
     in bar title cells, xdg-toplevel-drag with WM drag handshake, renderer
     output scale/rotation/transform + buffer transforms + mirror-fit projection
-    (contain/cover), tablet-v2 DRM/libinput translation, image-copy-capture
-    (shm/dmabuf/cursor), gamma-control (GLES2), DRM-lease protocol paths,
-    security-context filtering and sandbox metadata.
+    (contain/cover), xdg-shell v5, layer-shell v4, synchronized/stacked
+    subsurfaces with recursive input hit testing, client cursor surfaces +
+    compositing/export, tablet-v2 DRM/libinput translation, live nested/DRM
+    input config apply, image-copy-capture (shm/dmabuf/cursor), gamma-control
+    (GLES2), DRM-lease protocol paths, security-context filtering and sandbox
+    metadata.
   - **DRM/KMS**: libseat/udev/libinput/GBM/EGL/atomic-flip/VT policy and pure
     session state model; hardware paths remain `TODO(hw)` (no GPU/seat on this
     machine).
@@ -84,12 +89,12 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
   `docs/RUST-PARITY-AUDIT-2.md` for the live checklist. Highlights:
   - DRM/KMS hardware verification (`TODO(hw)`) and hardware-dependent protocol
     paths (KMS gamma, DRM lease output handover, DRM modeset/transform/scale).
-  - Remaining protocol/parity items: client cursor surfaces, xdg-output
-    logical size, screenshot/capture orientation policy, fractional output
-    scale, parent tablet scaled coords, `xdg_toplevel.move`/`resize` serials,
-    tablet hardware verification, native opacity/scale animations, portal
-    visual prompt UX, live input-config apply, residual adversarial OPEN items
-    in `docs/ADVERSARIAL-X11.md`/`docs/ADVERSARIAL-WAYLAND.md`.
+  - Remaining protocol/parity items: dmabuf cursor capture export, cursor
+    capture snapshot scale/orientation policy, fractional output scale host
+    ABI, screenshot/capture orientation policy, parent tablet scaled coords,
+    `xdg_toplevel.move`/`resize` serials, tablet hardware verification,
+    DRM touch `map_to_output` wiring, portal visual prompt UX, residual
+    adversarial OPEN items in `docs/ADVERSARIAL-X11.md`/`docs/ADVERSARIAL-WAYLAND.md`.
   - TECH-DEBT W6 residual items and C-AUDIT deferred mirrors/waves.
   - UX/design questions collected in `docs/QA-FINDINGS*.md` awaiting user
     decisions (never encoded into tests before confirmation).
@@ -99,12 +104,14 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
 ## Verification
 
 - `BLOOD_CC=clang-19 blood check`
-- `BLOOD_CC=clang-19 blood test --engine vm` — **1489 picked, 975 executed,
-  975 passed, 0 failed, 514 refused** (Blood 0.0.22, commit `d717177`).
+- `BLOOD_CC=clang-19 blood test --engine vm` — **1531 picked, 989 executed,
+  989 passed, 0 failed, 542 refused** (Blood 0.0.22, commit `e42e4fa`).
 - `TMPDIR=/home/benjamin/stuff/.tmp xvfb-run -a -s "-screen 0 1280x800x24"
-  BLOOD_CC=clang-19 blood test --release --engine native` — **1489 picked,
-  1477 executed, 1477 passed, 0 failed, 12 refused**.
-- Benchmarks refreshed against `d717177` (see `README.md`/`docs/ITERATION.md`).
+  BLOOD_CC=clang-19 blood test --release --engine native` — **1531 picked,
+  1519 executed, 1519 passed, 0 failed, 12 refused**.
+- Benchmarks were refreshed against `d717177` (`README.md`/`docs/ITERATION.md`;
+  108,133 `.blood` lines then); current tree at `e42e4fa` has 110,192 `.blood`
+  lines and 56,999 hand-written C/host+harness lines (+49,780 generated).
 - `cd instantwm && BLOOD_CC=clang-19 blood build --release` — ok.
 - Counts move as tests are added; refused tests are VM-only tape/fuzz or
   native-only host tests as appropriate.
