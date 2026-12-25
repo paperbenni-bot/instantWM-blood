@@ -202,6 +202,39 @@ out:
 /* Mirror projection: contain letterboxes and cover crops the same source
  * quadrant bar; a yellow element outside the source content must not leak
  * into contain bars. */
+
+/* Verify output raw->logical coordinate conversion under fractional scale.
+ * 200x100 mode at 2.0x scale => 100x50 logical. Raw (50,25) -> logical (25,12).
+ * 320x240 at 1.5x scale => 214x160 logical. Raw (150,120) -> logical (100,80). */
+int32_t wmwl_test_output_raw_to_logical_scaled(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return -1;
+    if (!wmwl_apply_output_config(handle, 1, 200, 100, 60000, 0, 0, 0, 2000)) return 0;
+    double lx = 0.0, ly = 0.0;
+    wmwl_output_raw_to_logical(h, 50.0, 25.0, &lx, &ly);
+    if ((int32_t)lx != 25 || (int32_t)ly != 12) {
+        fprintf(stderr, "instantwm[render-test]: raw->logical 2.0x got (%d,%d) want (25,12)\n", (int32_t)lx, (int32_t)ly);
+        return 0;
+    }
+    if (!wmwl_apply_output_config(handle, 1, 320, 240, 60000, 0, 0, 0, 1500)) return 0;
+    wmwl_output_raw_to_logical(h, 150.0, 120.0, &lx, &ly);
+    if ((int32_t)lx != 100 || (int32_t)ly != 80) {
+        fprintf(stderr, "instantwm[render-test]: raw->logical 1.5x got (%d,%d) want (100,80)\n", (int32_t)lx, (int32_t)ly);
+        return 0;
+    }
+    /* Transformed (90deg) + 2.0x: transformed 240x320, logical 120x160. */
+    if (!wmwl_apply_output_config(handle, 1, 320, 240, 60000, 0, 0, 1, 2000)) return 0;
+    wmwl_output_raw_to_logical(h, 10.0, 10.0, &lx, &ly);
+    WmwlScreen scr; memset(&scr, 0, sizeof scr);
+    if (!wmwl_screen(handle, &scr)) return 0;
+    if (lx < 0.0 || ly < 0.0 || lx > (double)scr.width || ly > (double)scr.height) {
+        fprintf(stderr, "instantwm[render-test]: raw->logical rotated out of bounds (%d,%d) logical %dx%d\n", (int32_t)lx, (int32_t)ly, scr.width, scr.height);
+        return 0;
+    }
+    (void)wmwl_apply_output_config(handle, 1, 320, 240, 60000, 0, 0, 0, 1);
+    return 1;
+}
+
 int32_t wmwl_test_render_mirror_projection(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
