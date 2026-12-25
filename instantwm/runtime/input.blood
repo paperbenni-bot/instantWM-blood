@@ -278,6 +278,128 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
     }
 }
 
+/// Focus a client touched without a WM claim (Rust press-policy step 7:
+/// touches still focus/raise the touched window before native delivery).
+fn touch_focus_client(mut rt: Runtime, p: TouchPending) -> Vec<Effect> {
+    match p.target.clone() {
+        .Client(win) => match rt.state.client(win) {
+            .Some(c) => client_press_focus(mut rt, win, 1u8, c),
+            .None => [],
+        },
+        _ => [],
+    }
+}
+
+/// Dispatch a deferred host touch-down through the WM claim/deliver policy.
+/// Mirrors Rust claim_touch_down_for_wm: one contact may own a WM gesture,
+/// WM chrome (bar cells, border ring, overview cards, sidebar) is consumed or
+/// captured, and normal client content falls through to native wl_touch.
+pub fn handle_touch_press(mut rt: Runtime, p: TouchPending) -> Vec<Effect> needs { Backend } {
+    let point = Point { x: p.x, y: p.y }
+    rt.state.pointer_pos = Option<Point>.Some(point)
+    if p.auto_deliver {
+        return []
+    }
+    if p.other_claimed {
+        Backend.touch_verdict(p.slot, TOUCH_VERDICT_DELIVER)
+        return []
+    }
+    let overview = rt.state.mode == .Overview
+    let sidebar_hit = sidebar_target_at(rt.state.model.clone(), point).is_some()
+    let route = touch_claim_route(p.clone(), overview, sidebar_hit)
+    let fx: Vec<Effect> = []
+    let captured = false
+    if route == .Deliver {
+        for e in touch_focus_client(mut rt, p.clone()).view_of() {
+            fx.push(e.clone())
+        }
+        Backend.touch_verdict(p.slot, TOUCH_VERDICT_DELIVER)
+        return fx
+    }
+    match route {
+        .Deliver => {}
+        .Consumed => {
+            if overview {
+                for e in overview_cancel(mut rt.state).view_of() { fx.push(e.clone()) }
+            }
+        }
+        .Captured => match p.target.clone() {
+            .Client(win) => {
+                if overview && begin_card_gesture(mut rt.state, win, 1u8, point) {
+                    clear_hover_offer(mut rt)
+                    Backend.grab_drag_pointer(CURSOR_LEFT_PTR)
+                    captured = true
+                } else if overview {
+                    for e in overview_cancel(mut rt.state).view_of() { fx.push(e.clone()) }
+                }
+            }
+            .Root => if overview {
+                match overview_card_at_point(rt.state.clone(), point) {
+                    .Some(win) => {
+                        if begin_card_gesture(mut rt.state, win, 1u8, point) {
+                            clear_hover_offer(mut rt)
+                            Backend.grab_drag_pointer(CURSOR_LEFT_PTR)
+                            captured = true
+                        } else {
+                            for e in overview_cancel(mut rt.state).view_of() { fx.push(e.clone()) }
+                        }
+                    }
+                    .None => {
+                        for e in overview_cancel(mut rt.state).view_of() { fx.push(e.clone()) }
+                    }
+                }
+            } else {
+                match sidebar_target_at(rt.state.model.clone(), point) {
+                    .Some(st) => if begin_sidebar_gesture(mut rt, 1u8, st, point) {
+                        captured = true
+                    },
+                    .None => {}
+                }
+            },
+            .Bar(_) => {}
+        }
+        .Inspect => match p.target.clone() {
+            .Bar(win) => {
+                if tray_press_record(mut rt, p.x, p.y, 1u8) {
+                    captured = false
+                } else {
+                    let out = match bar_owner(rt.state.model, win) {
+                        .Some((_, true)) => apply_bottom_bar_press(mut rt, 1u8, p.x, p.y, 0u16),
+                        _ => apply_bar_press(mut rt, win, 1u8, p.x, p.y, 0u16),
+                    }
+                    for e in out.view_of() { fx.push(e.clone()) }
+                    captured = pointer_gesture_active(rt) || rt.state.overview_drag.is_some()
+                }
+            }
+            .Client(win) => {
+                if p.over_border {
+                    match direct_border_press(mut rt, point, 1u8) {
+                        .Some(out) => {
+                            for e in out.view_of() { fx.push(e.clone()) }
+                            captured = pointer_gesture_active(rt)
+                        }
+                        .None => {
+                            for e in touch_focus_client(mut rt, p.clone()).view_of() {
+                                fx.push(e.clone())
+                            }
+                        }
+                    }
+                } else {
+                    let _ = win
+                    for e in touch_focus_client(mut rt, p.clone()).view_of() {
+                        fx.push(e.clone())
+                    }
+                }
+            }
+            _ => {}
+        },
+    }
+    let _ = captured
+    let outcome = if captured { TOUCH_VERDICT_CAPTURED } else { TOUCH_VERDICT_CONSUMED }
+    Backend.touch_verdict(p.slot, outcome)
+    fx
+}
+
 /// Button release: finish an active pointer gesture, else finish an armed tag
 /// click/drag. Releases carry no modifier state in the backend event, so the
 /// press-time mask is used.
@@ -285,6 +407,15 @@ fn handle_button_release(mut rt: Runtime, target: ButtonTarget, button: u8, x: i
     needs { Backend, std.sys.Process, std.sys.Stdio } {
     let _ = target
     rt.state.pointer_pos = Option<Point>.Some(Point { x, y })
+    if button == TOUCH_RELEASE_CANCEL_BUTTON {
+        cancel_pointer_drags(mut rt)
+        rt.dirty_bar = true
+        return []
+    }
+    if button == XDG_DRAG_BUTTON || button == XDG_DRAG_CANCEL_BUTTON {
+        return finish_xdg_toplevel_drag(mut rt, x, y, button == XDG_DRAG_CANCEL_BUTTON)
+    }
+    let button = if button == TOUCH_RELEASE_UP_BUTTON { 1u8 } else { button }
     if rt.state.mode == .Overview || rt.state.overview_drag.is_some() {
         let (handled, out) = finish_card_gesture(mut rt.state, button)
         if handled {

@@ -333,6 +333,9 @@ enum {
     WM_EVENT_TOUCH_END = 22,
 };
 
+/* Client-message sub-kinds carried in WmwlEvent.data[0] (mirror wayland.blood). */
+#define WM_CLIENT_MSG_NET_WM_MOVERESIZE 7u
+
 /* Props flags (WM_PROP_* in wayland.blood). */
 enum {
     WM_PROP_MAPPED = 1u,
@@ -746,8 +749,12 @@ typedef struct WmwlSeatRes {
 
 /* Active touch point tracked across down/motion/up/frame/cancel. The surface
  * id is resolved on each event: surface ids are never reused, and a destroyed
- * surface cancels its points in touch_surface_gone(). */
+ * surface cancels its points in touch_surface_gone(). In WM touch mode a
+ * contact waits (pending) until Blood claims it for a WM gesture or releases
+ * it for normal client delivery; wm_claimed is 1 (consumed) or 2 (captured,
+ * pointer-like motion/release events follow). */
 #define WM_TOUCH_MAX_POINTS 16
+#define WM_TOUCH_PENDING_CAP 64
 typedef struct WmwlTouchPoint {
     int active;
     int32_t id;
@@ -755,7 +762,40 @@ typedef struct WmwlTouchPoint {
     double x, y;             /* host global coordinates */
     int pointer_emulated;    /* client had no wl_touch: pointer fallback */
     uint32_t time;
+    int pending;             /* waiting for Blood touch verdict */
+    int wm_claimed;          /* 1 consumed, 2 captured (drag/gesture) */
+    int delivered;           /* down reached the client (native/emulated) */
+    int cancelled;           /* pending point cancelled before verdict */
+    int ended;               /* pending point lifted before verdict */
+    int motion_seen;
+    double down_x, down_y;
+    uint32_t down_time;
+    uint32_t down_serial;
+    uint32_t up_time;
+    uint32_t win;            /* target window/bar id */
 } WmwlTouchPoint;
+
+/* One pending WM touch decision passed to Blood through touch_pending_take. */
+typedef struct WmwlTouchPending {
+    int32_t slot;
+    int32_t x, y;
+    uint32_t win;
+    uint32_t flags;
+} WmwlTouchPending;
+
+#define WM_TOUCH_PENDING_OVER_BORDER 1u
+#define WM_TOUCH_PENDING_AUTO_DELIVER 2u
+#define WM_TOUCH_PENDING_OTHER_CLAIMED 4u
+#define WM_TOUCH_PENDING_BAR 8u
+#define WM_TOUCH_PENDING_LAYER 16u
+
+/* Pseudo evdev codes used only between the host and Blood for WM-owned
+ * contact/drag transport (never delivered as pointer buttons to clients).
+ * Values stay below BTN_MOUSE so x11_button_of passes them through unchanged. */
+#define WM_TOUCH_RELEASE_UP_CODE 251u
+#define WM_TOUCH_RELEASE_CANCEL_CODE 252u
+#define WM_XDG_DRAG_DROP_CODE 253u
+#define WM_XDG_DRAG_CANCEL_CODE 254u
 
 typedef struct WmwlOutputRes {
     struct wl_resource *resource;
@@ -1023,6 +1063,8 @@ struct WmwlHost {
     WmwlSurface *drag_focus;
     int drag_active;
     uint32_t drag_serial;
+    /* Blood WM handshake for xdg-toplevel-drag managed windows. */
+    int toplevel_drag_wm_enabled;
     char *wm_clip_mime;
     uint8_t *wm_clip_data;
     size_t wm_clip_len;
@@ -1118,7 +1160,10 @@ struct WmwlHost {
     /* Touch capability on our own seat: set from the parent wl_seat (nested),
      * from libinput touch devices (DRM) or by the native test hook. */
     int touch_available;
+    int touch_wm_mode;       /* Blood claims WM-owned contacts via verdicts */
     WmwlTouchPoint touch_points[WM_TOUCH_MAX_POINTS];
+    WmwlTouchPending touch_pending[WM_TOUCH_PENDING_CAP];
+    uint32_t touch_pending_head, touch_pending_tail;
     struct wl_surface *host_surface;
     struct xdg_surface *host_xdg_surface;
     struct xdg_toplevel *host_toplevel;
@@ -1512,6 +1557,9 @@ void host_touch_shape(WmwlHost *h, int32_t id, wl_fixed_t major, wl_fixed_t mino
 void host_touch_orientation(WmwlHost *h, int32_t id, wl_fixed_t orientation);
 void touch_surface_gone(WmwlHost *h, WmwlSurface *s);
 void touch_lock_reset(WmwlHost *h);
+int32_t wmwl_touch_enable(uint64_t handle, int32_t on);
+int32_t wmwl_touch_pending_take(uint64_t handle, uint32_t win, WmwlTouchPending *out);
+int32_t wmwl_touch_verdict(uint64_t handle, int32_t slot, int32_t outcome);
 void text_input_focus_update(WmwlHost *h, WmwlSurface *target);
 void text_input_surface_gone(WmwlHost *h, WmwlSurface *s);
 void text_input_popup_sync_surface(WmwlHost *h, WmwlSurface *s);
@@ -1594,6 +1642,9 @@ void tablet_host_global(WmwlHost *h, struct wl_registry *reg, uint32_t name, uin
 void tablet_host_attach(WmwlHost *h);
 int32_t host_tablet_add(WmwlHost *h, const char *name, uint32_t vid, uint32_t pid,
                         const char *path, uint32_t bustype);
+void host_tablet_remove(WmwlHost *h, int idx);
+void host_tablet_tool_remove(WmwlHost *h, int idx);
+void host_tablet_pad_remove(WmwlHost *h, int idx);
 int32_t host_tablet_tool_add(WmwlHost *h, uint32_t type, uint64_t serial,
                              uint64_t wacom_id, uint32_t caps_mask);
 int32_t host_tablet_pad_add(WmwlHost *h, const char *path, uint32_t buttons,
@@ -1654,6 +1705,35 @@ int32_t wmwl_test_security_context(uint64_t handle);
 int32_t wmwl_test_security_context_meta(uint64_t handle);
 int32_t wmwl_test_activation_launch_meta(uint64_t handle);
 int32_t wmwl_test_toplevel_drag(uint64_t handle);
+int32_t wmwl_test_drm_tablet_tool_type(uint32_t li_type);
+uint32_t wmwl_test_drm_tablet_caps(uint32_t flags);
+int32_t wmwl_test_drm_tablet_unit(int32_t milli);
+int32_t wmwl_test_drm_tablet_axis_coord(int32_t layout_x, int32_t layout_len, int32_t milli);
+int32_t wmwl_test_drm_tablet_ring_angle(int32_t milli);
+int32_t wmwl_test_drm_tablet_strip_position(int32_t milli);
+int32_t wmwl_test_drm_tablet_create_tool(int32_t tablet_idx, uint32_t li_type,
+                                         uint64_t serial, uint64_t tool_id,
+                                         uint32_t caps_flags);
+int32_t wmwl_test_drm_tablet_proximity(int32_t tool_idx, int32_t tablet_idx, int32_t inside,
+                                       int32_t nx_milli, int32_t ny_milli,
+                                       int32_t width, int32_t height, uint32_t time);
+int32_t wmwl_test_drm_tablet_axis(int32_t tool_idx, int32_t nx_milli, int32_t ny_milli,
+                                  int32_t width, int32_t height, uint32_t time,
+                                  uint32_t flags, int32_t pressure_milli,
+                                  int32_t distance_milli, int32_t tilt_x, int32_t tilt_y,
+                                  int32_t rotation_milli, int32_t slider_milli,
+                                  int32_t wheel_milli, int32_t wheel_clicks);
+int32_t wmwl_test_drm_tablet_tip(int32_t tool_idx, int32_t down, uint32_t time);
+int32_t wmwl_test_drm_tablet_button(int32_t tool_idx, uint32_t button, int32_t pressed,
+                                    uint32_t time);
+int32_t wmwl_test_drm_tablet_pad_button(int32_t pad_idx, uint32_t button, int32_t pressed,
+                                        uint32_t time);
+int32_t wmwl_test_drm_tablet_pad_ring(int32_t pad_idx, int32_t pos_milli, uint32_t time);
+int32_t wmwl_test_drm_tablet_pad_strip(int32_t pad_idx, int32_t pos_milli, uint32_t time);
+int32_t wmwl_test_drm_tablet_pad_mode(int32_t pad_idx, int32_t mode, uint32_t time);
+int32_t wmwl_test_touch_wm(uint64_t handle);
+int32_t wmwl_test_toplevel_drag_wm(uint64_t handle);
+int32_t wmwl_test_tablet_drm(uint64_t handle);
 int32_t wmwl_test_input_protocol_globals(uint64_t handle);
 void xkb_teardown(WmwlHost *h);
 int32_t wmwl_pointer_location(uint64_t handle, WmwlPoint *out);
@@ -1747,6 +1827,8 @@ void toplevel_drag_drag_ended(WmwlHost *h, WmwlDataSource *src);
 int toplevel_drag_source_reserved(WmwlDataSource *src);
 void toplevel_drag_reject_selection(WmwlDataSource *src);
 int toplevel_drag_surface_excluded(WmwlHost *h, WmwlSurface *s);
+int32_t wmwl_toplevel_drag_enable(uint64_t handle, int32_t on);
+int32_t wmwl_toplevel_drag_ack(uint64_t handle, int32_t mode);
 void surface_ext_init(WmwlSurface *s);
 void surface_ext_free(WmwlSurface *s);
 /* Mark extension resource contexts inert before the surface is freed. */

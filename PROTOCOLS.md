@@ -24,19 +24,19 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [x] xdg-foreign (v1/v2)
 - [x] xdg-dialog-v1
 - [x] xdg-toplevel-icon-v1 (manager/icon objects, name + shm buffers, double-buffered on commit; stored for the WM via `WlHost.toplevel_icon_*` plus `WM_PROP_ID_ICON` notify; `WaylandBackend.read_props` carries the icon into `WindowProps`/`Client`, `wm` bar title cell paints it scaled to bar height before the title text, scales/resamples through `PaintList.Blit` on both X11 and Wayland backends, and falls back to title text when absent/invalid or cleared)
-- [~] xdg-toplevel-drag-v1 (attach/detach, offset-relative-to-geometry surface following with pointer motion, drag-target exclusion, auto-detach on unmap/destroy/source loss/drag end, protocol errors invalid_source/toplevel_attached/ongoing_drag; native roundtrip tests; remaining: host-side direct surface relocation does not update the WM tiling/layout model, so a tiled dragged window can be reconfigured back on the next layout pass and is not promoted to floating; `xdg_toplevel.move`/`resize` serials remain TODO)
+- [~] xdg-toplevel-drag-v1 (attach/detach, offset-relative-to-geometry surface following with pointer motion, drag-target exclusion, auto-detach on unmap/destroy/source loss/drag end, protocol errors invalid_source/toplevel_attached/ongoing_drag; native roundtrip tests; WM handshake via `WaylandInputPolicy`/`NetWmMoveresize` sentinel: managed floating windows start a FloatDrag (host direct relocation suppressed after ack=1, final drop position saved as floating rect), tiled windows start a `TiledMoveDrag` (host follows pointer with ack=2, drop over a tiled target commits tree insertion/reorder, free drop promotes to floating and persists the rect; ack=0 keeps legacy host direct relocation for unmanaged fallback; cancel on source loss/unmap restores tiled slot or keeps last float position); residual: `xdg_toplevel.move`/`resize` request serial/edge handling remains TODO)
 - [x] xdg-output-unstable-v1
 
 ## Input
 - [x] wl_seat pointer/keyboard (via parent seat)
-- [~] wl_seat touch (parent capability forwarded, wl_touch down/up/motion/frame/cancel + shape/orientation v6+, per-contact surface focus, pointer-button emulation for clients without wl_touch, WM TouchBegin focus; touch drag/WM touch gesture capture pending)
+- [x] wl_seat touch (parent capability forwarded, wl_touch down/up/motion/frame/cancel + shape/orientation v6+, per-contact surface focus, pointer-button emulation for clients without wl_touch, WM TouchBegin focus, deferred WM touch claim/deliver handshake: bar cells, border ring drag/resize, overview card gestures, sidebar/bottom-bar gestures and root/layer/popup/lock routing; one WM gesture owner with multi-touch native fallthrough, pending/captured cancel pseudo-release, surface destroy/session lock cancellation; pure policy + native headless claim/delivery/drag/cancel tests; UX question documented: release-time focus follows existing press-time/bar-click policy rather than inventing a touch release focus change)
 - [x] zwp_pointer_constraints_v1
 - [x] zwp_relative_pointer_v1
 - [x] zwp_pointer_warp_v1
 - [x] zwp_keyboard_shortcuts_inhibit_v1
 - [x] zwp_virtual_keyboard_v1
 - [x] zwlr_virtual_pointer_v1
-- [~] zwp_tablet_v2 + tablet pad (manager/seat/tablet/tool/pad/group/ring/strip/dial objects, descriptors, tool axes/tip/buttons/frame, pad button/ring/strip/dial/mode events; parent manager binding + forwarding and host-injected path; DRM/libinput tablet devices still use pointer fallback)
+- [~] zwp_tablet_v2 + tablet pad (manager/seat/tablet/tool/pad/group/ring/strip/dial objects, descriptors, tool axes/tip/buttons/frame, pad button/ring/strip/dial/mode events; parent manager binding + forwarding with group buttons/modes and pending-proximity flush; DRM/libinput tool/pad translation wired into host senders: descriptor type/caps mapping, layout-confined absolute axes, proximity/motion/tip/buttons/frame, pad enter/button/ring/strip/mode, device add/remove cleanup; pure mapping policy + native host-injected DRM event tests; residual: hardware verification TODO(hw), installed libinput lacks dial getter so pad dial remains host-injected only, parent tablet surface-local coordinates assume unscaled host output, `[[tablet_buttons]]` action dispatch from libinput pad buttons not wired)
 - [x] wp_cursor_shape, wp_pointer_gestures_v1 (swipe/pinch/hold objects on wl_pointer, v1-v3 gating, focused-pointer routing, parent manager binding + forwarding, host-injected path)
 - [x] ext_transient_seat_v1 (empty-capability wl_seat per created seat, ready with global name, global removed on destroy)
 - [ ] touchpad hints (wl_touchpad_hints) — no `wl_touchpad_hints` XML/spec exists in installed wayland-protocols 1.45, upstream wlr-protocols or Hyprland protocols (re-checked 2026; touchpad gestures are covered by `zwp_pointer_gestures_v1`, hardware hints by libinput config); not advertised
@@ -162,6 +162,20 @@ Note: DRM/KMS hardware paths remain TODO(hw) until tested on a machine with a GP
   host-side only, so the WM layout model is not updated (tiled windows can be
   reconfigured back by layout; no floating promotion/persisted move result) and
   `xdg_toplevel.move`/`resize` request serials are still TODO.
+  `xdg_toplevel.move`/`resize` request serials are still TODO. Update
+  (`wt/wltouch`): when `WaylandInputPolicy` enables the WM handshake the host
+  emits a `WM_CLIENT_MSG_NET_WM_MOVERESIZE` event with sentinel direction
+  `0x100` carrying the attach offsets; Blood acknowledges mode 1 (managed
+  float drag, host suppresses direct `sx/sy` relocation and Configures drive
+  the persisted floating rect), mode 2 (tiled move/reorder preview, host still
+  follows the pointer, free drops promote to floating and persist the rect),
+  or mode 0 (legacy direct fallback for unmanaged windows). Drop/cancel
+  pseudo-button releases (253/254) finish the runtime drag; auto-detach on
+  unmap/destroy/source loss emits cancel 254 and the runtime restores a tiled
+  source or persists the last float rect. Native handshake test:
+  `wayland xdg toplevel drag handshake suppresses host relocation after ack`;
+  runtime tests cover float persist, tiled free-drop promotion and tiled
+  target reorder. Residual remains `xdg_toplevel.move`/`resize` serials.
 
 - `wl_drm` / linux-dmabuf feedback v4: `wayland_dmabuf.c` sends v4 default and
   per-surface feedback (`format_table`, `main_device`, tranche target/formats/
@@ -231,9 +245,18 @@ Note: DRM/KMS hardware paths remain TODO(hw) until tested on a machine with a GP
   and clients without any wl_touch object get wl_pointer enter/motion/left
   button emulation. Touch-down queues `WM_EVENT_TOUCH_BEGIN` so the runtime
   focuses the touched window; DRM libinput touch feeds the same entry points
-  (so down/motion/up/cancel/frame all reach clients). Session lock still only
-  cancels sequences, and compositor-owned touch drag/gesture capture is not
-  ported yet.
+  (so down/motion/up/cancel/frame all reach clients). Session lock cancels
+  sequences. `wt/wltouch` ports compositor touch capture: in WM mode the host
+  defers each contact on bar/border/overview/root chrome and pushes a
+  `TouchBegin` event; `WaylandInputPolicy` (new `WlInputHost` extern service)
+  exposes the pending hit and returns deliver/consumed/captured verdicts
+  through `Backend.touch_pending`/`touch_verdict`. Captured contacts emit
+  pseudo pointer motion and release codes 251 (up) / 252 (cancel) so existing
+  drag/gesture state machines run; extra contacts see `other_claimed` and stay
+  native; layer/popup/lock and client interior contacts deliver native touch
+  or pointer-button emulation unchanged. UX question (not invented): release
+  focus stays on the existing press-time/bar-title click policy; whether touch
+  release should focus the drop target is left for product decision.
 - `wp_pointer_gestures_v1` serves swipe/pinch (v1/v2) and hold (v3) gesture
   objects created on a wl_pointer; events are only delivered while that
   pointer has a focused surface. The parent compositor's gesture manager, if
@@ -247,6 +270,15 @@ Note: DRM/KMS hardware paths remain TODO(hw) until tested on a machine with a GP
   strip and dial, and forward button/ring/strip/dial/mode/enter/leave events.
   Parent tablet devices are bound and described lazily on their done event;
   host-injected devices/events are covered by the native roundtrip test.
+  `wt/wltouch` wires DRM libinput tablet tool/pad events through the same host
+  senders (`wayland_drm.c` tool/pad registration, type/capability translation,
+  layout-confined axes, proximity/tip/button/frame and pad enter/button/ring/
+  strip/mode; libinput has no dial getter so dial stays host-injected) and
+  adds pure `backend/tablet_policy.blood` tests plus a native injected
+  tablet-v2 DRM test. Parent forwarding now carries pad group buttons/modes
+  and flushes pending proximity on frame. Hardware verification remains
+  TODO(hw); WM `[[tablet_buttons]]` actions from libinput pad buttons remain
+  unwired.
 - `wlr_gamma_control_manager_v1`/`wlr_gamma_control_v1` live in
   `wayland_gamma.c`. A control receives `gamma_size` (256), validates the fd
   as exactly `3 * 256` little-endian `uint16_t` entries (protocol error

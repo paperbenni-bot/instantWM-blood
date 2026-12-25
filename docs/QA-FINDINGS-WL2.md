@@ -505,3 +505,47 @@ the main working tree. Files: `wayland_render.c`, `wayland_hostwin.c`,
   behavior-disable (skip projection setup + ignore buffer transform, source
   restored) failed the 3 new native tests at scale quadrant mismatch,
   mirror pixels mismatch, and buffer transform 1 mismatch.
+
+
+## Follow-up `wt/wltouch` (base 7d0c834, Blood 0.0.22)
+
+Addressed the remaining Wayland input/gesture protocol gaps from H14/M13
+without touching the renderer or X11 paths:
+
+- **WM touch capture (`wayland_touch.c`, `backend/wayland_input_policy.blood`,
+  `runtime/input.blood`, `wm/touch.blood`):** WM-owned contacts (bar cells,
+  border rings, overview cards, sidebar/root) are deferred until Blood returns
+  a deliver/consumed/captured verdict; clients keep normal `wl_touch` or
+  pointer emulation when unclaimed. Captured contacts drive existing drags via
+  pseudo motion and release codes 251/252; extra contacts stay native and
+  cancel/destroy/session-lock paths are handled. Native hook
+  `wmwl_test_touch_wm` + pure route tests + FakeBackend runtime drag/cancel
+  tests; failing-before behavior disable failed at stage 1.
+- **Tablet-v2 DRM/libinput wiring (`wayland_drm.c`, `wayland_tablet.c`,
+  `backend/tablet_policy.blood`):** libinput tablet tools/pads translate into
+  the existing tablet-v2 senders (descriptors, layout-confined axes,
+  proximity/tip/button/frame, pad enter/button/ring/strip/mode, device
+  removal); parent forwarding now carries group buttons/modes and flushes
+  pending proximity. Native hook `wmwl_test_tablet_drm` + pure policy tests;
+  failing-before type mapping disable produced type 322 vs 320. Hardware
+  verification remains TODO(hw); installed libinput has no dial getter
+  (host-injected only); `[[tablet_buttons]]` actions from libinput remain
+  unwired.
+- **xdg-toplevel-drag WM handshake (`wayland_desktop_ext.c`, `wm/touch.blood`,
+  `wm/floating.blood`, `runtime/client_messages.blood`):** managed drags start
+  a runtime `FloatDrag` (host suppresses direct relocation after ack=1, final
+  drop rect persisted) or `TiledMoveDrag` (ack=2 host follows pointer, tiled
+  target reorder / free-drop floating promotion + persisted rect); source
+  loss/unmap cancels; legacy ack=0 direct path keeps old behavior. Native
+  handshake hook + runtime float/tiled tests; failing-before disable failed
+  at stage 2. Residual `xdg_toplevel.move`/`resize` serial handling TODO.
+
+**UX question (not invented in code):** touch release currently leaves focus
+on the press-time/bar-title click policy; should touch release instead focus
+the drop target after a drag/card confirm or restore focus after a bar-title
+click? Kept aligned with existing pointer behaviour pending product decision.
+
+**Verification:** `blood check` ok; full VM picked=1458 executed=960 passed=960
+refused=498 0 failures; full native release under Xvfb picked=1458 executed=1446
+passed=1446 refused=12 0 failures; release build ok. Failing-before log:
+`/home/benjamin/stuff/.tmp/wltouch-failing-before.log`.

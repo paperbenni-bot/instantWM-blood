@@ -27,6 +27,7 @@
 #include "security-context-v1-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "xdg-toplevel-drag-v1-client-protocol.h"
+#include "tablet-v2-client-protocol.h"
 #include <drm_fourcc.h>
 #include <sys/ioctl.h>
 #include <linux/udmabuf.h>
@@ -2659,4 +2660,605 @@ int32_t wmwl_test_more_protocol_globals(uint64_t handle) {
     if (mt_has_global(&c, "wp_security_context_manager_v1")) mask |= 32;
     mt_close(&c);
     return mask;
+}
+
+
+/* ========================================================================= */
+/* 7. WM touch protocol handshake (wmwl_test_touch_wm)                        */
+/* ========================================================================= */
+
+typedef struct MtTouchState {
+    int downs, ups, motions, frames, cancels;
+    int32_t id;
+    struct wl_surface *surface;
+    wl_fixed_t x, y;
+} MtTouchState;
+
+static void mt_tt_down(void *d, struct wl_touch *t, uint32_t serial, uint32_t time,
+                       struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    (void)t; (void)serial; (void)time;
+    MtTouchState *st = d;
+    st->downs++;
+    st->id = id;
+    st->surface = surface;
+    st->x = x; st->y = y;
+}
+static void mt_tt_up(void *d, struct wl_touch *t, uint32_t serial, uint32_t time, int32_t id) {
+    (void)t; (void)serial; (void)time; (void)id; ((MtTouchState *)d)->ups++;
+}
+static void mt_tt_motion(void *d, struct wl_touch *t, uint32_t time, int32_t id,
+                         wl_fixed_t x, wl_fixed_t y) {
+    (void)t; (void)time; (void)id;
+    MtTouchState *st = d; st->motions++; st->x = x; st->y = y;
+}
+static void mt_tt_frame(void *d, struct wl_touch *t) { (void)t; ((MtTouchState *)d)->frames++; }
+static void mt_tt_cancel(void *d, struct wl_touch *t) { (void)t; ((MtTouchState *)d)->cancels++; }
+static void mt_tt_shape(void *d, struct wl_touch *t, int32_t id, wl_fixed_t a, wl_fixed_t b) {
+    (void)d; (void)t; (void)id; (void)a; (void)b;
+}
+static void mt_tt_orientation(void *d, struct wl_touch *t, int32_t id, wl_fixed_t o) {
+    (void)d; (void)t; (void)id; (void)o;
+}
+static const struct wl_touch_listener mt_tt_listener = {
+    .down = mt_tt_down, .up = mt_tt_up, .motion = mt_tt_motion,
+    .frame = mt_tt_frame, .cancel = mt_tt_cancel,
+    .shape = mt_tt_shape, .orientation = mt_tt_orientation,
+};
+
+static int mt_pop_kind(WmwlHost *h, uint32_t kind, WmwlEvent *out) {
+    WmwlEvent ev;
+    for (int i = 0; i < 4096; i++) {
+        if (!pop_event(h, &ev)) return 0;
+        if (ev.kind == kind) { if (out != NULL) *out = ev; return 1; }
+    }
+    return 0;
+}
+
+int32_t wmwl_test_touch_wm(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    if (!wmwl_test_set_touch_capable(handle, 1)) return -1;
+    int32_t rc = 0;
+    int stage = 0;
+    MtClient c;
+    MtTop top;
+    memset(&c, 0, sizeof c);
+    memset(&top, 0, sizeof top);
+    struct wl_touch *touch = NULL;
+    WmwlTouchPending tp;
+    WmwlEvent ev;
+    uint32_t bar = 0;
+    if (!wmwl_touch_enable(handle, 1)) goto out;
+    if (!mt_open(h, handle, &c)) goto out;
+    if (!mt_top_create(&c, &top, "touch-wm", 50, 40, 120, 100, 0xFF223344u)) goto out;
+    bar = wmwl_create_bar(handle, 0, 0, 320, 30);
+    if (bar == 0u || c.seat == NULL) goto out;
+    touch = wl_seat_get_touch(c.seat);
+    MtTouchState ts;
+    memset(&ts, 0, sizeof ts);
+    wl_touch_add_listener(touch, &mt_tt_listener, &ts);
+    mt_pump(&c, 4);
+    mt_pop_kind(h, WM_EVENT_TOUCH_BEGIN, &ev);
+
+    /* a) Client content touch: verdict deliver -> normal wl_touch delivery. */
+    stage = 1;
+    host_touch_down(h, 7, 1000u, 80.0, 70.0);
+    if (!mt_pop_kind(h, WM_EVENT_TOUCH_BEGIN, &ev) || ev.win != top.win) goto out;
+    if (!wmwl_touch_pending_take(handle, top.win, &tp) || tp.slot != 7
+        || tp.x != 80 || tp.y != 70 || (tp.flags & WM_TOUCH_PENDING_BAR) != 0u) goto out;
+    if (!wmwl_touch_verdict(handle, 7, 0)) goto out;
+    host_touch_motion(h, 7, 1010u, 90.0, 75.0);
+    host_touch_frame(h);
+    host_touch_up(h, 7, 1020u);
+    mt_pump(&c, 6);
+    stage = 2;
+    if (ts.downs != 1 || ts.id != 7 || ts.surface != top.surface
+        || ts.motions < 1 || ts.ups != 1 || ts.frames < 1) goto out;
+    if (!mt_pop_kind(h, WM_EVENT_TOUCH_END, NULL)) goto out;
+
+    /* b) Bar touch claimed as a WM gesture: no client touch events; motion
+     * and release become pseudo pointer transport events (251). */
+    stage = 3;
+    int downs_before = ts.downs;
+    host_touch_down(h, 8, 2000u, 10.0, 10.0);
+    if (!mt_pop_kind(h, WM_EVENT_TOUCH_BEGIN, &ev) || ev.win != bar) goto out;
+    if (!wmwl_touch_pending_take(handle, bar, &tp) || tp.slot != 8
+        || (tp.flags & WM_TOUCH_PENDING_BAR) == 0u) goto out;
+    if (!wmwl_touch_verdict(handle, 8, 2)) goto out;
+    host_touch_motion(h, 8, 2010u, 20.0, 15.0);
+    if (!mt_pop_kind(h, WM_EVENT_MOTION, &ev) || ev.x != 20 || ev.y != 15) goto out;
+    host_touch_up(h, 8, 2020u);
+    if (!mt_pop_kind(h, WM_EVENT_BUTTON_RELEASE, &ev)
+        || ev.code != WM_TOUCH_RELEASE_UP_CODE || ev.win != bar) goto out;
+    mt_pump(&c, 4);
+    stage = 4;
+    if (ts.downs != downs_before || ts.cancels != 0) goto out;
+
+    /* c) Claimed touch cancel emits the cancel pseudo release (252). */
+    stage = 5;
+    host_touch_down(h, 9, 3000u, 12.0, 12.0);
+    if (!mt_pop_kind(h, WM_EVENT_TOUCH_BEGIN, &ev)) goto out;
+    if (!wmwl_touch_pending_take(handle, bar, &tp) || tp.slot != 9) goto out;
+    if (!wmwl_touch_verdict(handle, 9, 2)) goto out;
+    host_touch_cancel(h);
+    if (!mt_pop_kind(h, WM_EVENT_BUTTON_RELEASE, &ev)
+        || ev.code != WM_TOUCH_RELEASE_CANCEL_CODE) goto out;
+
+    /* d) Pending touch cancelled before verdict: claim still cancels via
+     * pseudo release; a pending cancel before a deliver verdict drops it. */
+    stage = 6;
+    host_touch_down(h, 10, 4000u, 15.0, 15.0);
+    if (!mt_pop_kind(h, WM_EVENT_TOUCH_BEGIN, &ev)) goto out;
+    host_touch_cancel(h);
+    if (!wmwl_touch_pending_take(handle, bar, &tp) || tp.slot != 10) goto out;
+    if (!wmwl_touch_verdict(handle, 10, 2)) goto out;
+    if (!mt_pop_kind(h, WM_EVENT_BUTTON_RELEASE, &ev)
+        || ev.code != WM_TOUCH_RELEASE_CANCEL_CODE) goto out;
+    host_touch_down(h, 11, 4010u, 80.0, 70.0);
+    if (!mt_pop_kind(h, WM_EVENT_TOUCH_BEGIN, &ev) || ev.win != top.win) goto out;
+    host_touch_cancel(h);
+    if (!wmwl_touch_pending_take(handle, top.win, &tp) || tp.slot != 11) goto out;
+    downs_before = ts.downs;
+    if (!wmwl_touch_verdict(handle, 11, 0)) goto out;
+    mt_pump(&c, 4);
+    stage = 7;
+    if (ts.downs != downs_before) goto out;
+
+    /* e) Multi-touch: a second contact reports OTHER_CLAIMED while slot 12
+     * owns the WM gesture, so Blood delivers it natively. */
+    stage = 8;
+    host_touch_down(h, 12, 5000u, 10.0, 10.0);
+    if (!mt_pop_kind(h, WM_EVENT_TOUCH_BEGIN, &ev) || ev.win != bar) goto out;
+    if (!wmwl_touch_pending_take(handle, bar, &tp) || tp.slot != 12) goto out;
+    if (!wmwl_touch_verdict(handle, 12, 1)) goto out;
+    host_touch_down(h, 13, 5010u, 80.0, 70.0);
+    if (!mt_pop_kind(h, WM_EVENT_TOUCH_BEGIN, &ev) || ev.win != top.win) goto out;
+    if (!wmwl_touch_pending_take(handle, top.win, &tp) || tp.slot != 13
+        || (tp.flags & WM_TOUCH_PENDING_OTHER_CLAIMED) == 0u) goto out;
+    downs_before = ts.downs;
+    if (!wmwl_touch_verdict(handle, 13, 0)) goto out;
+    mt_pump(&c, 4);
+    if (ts.downs != downs_before + 1) goto out;
+    host_touch_up(h, 13, 5020u);
+    host_touch_up(h, 12, 5030u);
+    mt_pump(&c, 4);
+    stage = 9;
+
+    /* f) Destroying a touched client surface cancels its native points. */
+    host_touch_down(h, 14, 6000u, 80.0, 70.0);
+    if (!mt_pop_kind(h, WM_EVENT_TOUCH_BEGIN, &ev) || ev.win != top.win) goto out;
+    if (!wmwl_touch_pending_take(handle, top.win, &tp) || tp.slot != 14) goto out;
+    if (!wmwl_touch_verdict(handle, 14, 0)) goto out;
+    mt_pump(&c, 4);
+    int cancels_before = ts.cancels;
+    wl_surface_destroy(top.surface);
+    top.surface = NULL; top.xs = NULL; top.tl = NULL;
+    mt_pump(&c, 4);
+    int active = 0;
+    for (int i = 0; i < WM_TOUCH_MAX_POINTS; i++)
+        if (h->touch_points[i].active) active++;
+    stage = 10;
+    if (active != 0 || ts.cancels <= cancels_before) goto out;
+    rc = 1;
+out:
+    if (rc != 1) fprintf(stderr, "instantwm[test]: touch-wm failed at stage %d\n", stage);
+    if (touch != NULL) wl_touch_destroy(touch);
+    if (top.surface != NULL) mt_top_destroy(&top);
+    else if (top.shm_active) mt_shm_destroy(&top.shm);
+    mt_close(&c);
+    (void)wmwl_touch_enable(handle, 0);
+    (void)wmwl_test_set_touch_capable(handle, 0);
+    return rc;
+}
+
+/* ========================================================================= */
+/* 8. xdg-toplevel-drag WM handshake (wmwl_test_toplevel_drag_wm)             */
+/* ========================================================================= */
+
+int32_t wmwl_test_toplevel_drag_wm(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    MtClient a, b;
+    MtTop a1, bt;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    memset(&a1, 0, sizeof a1);
+    memset(&bt, 0, sizeof bt);
+    struct wl_data_source *src = NULL;
+    struct xdg_toplevel_drag_v1 *drag = NULL;
+    struct xdg_toplevel_drag_manager_v1 *mgr = NULL;
+    int32_t rc = 0;
+    int stage = 0;
+    if (!wmwl_toplevel_drag_enable(handle, 1)) return 0;
+    if (!mt_open(h, handle, &a)) return 0;
+    if (!mt_open(h, handle, &b)) { mt_close(&a); return 0; }
+    if (!mt_top_create(&b, &bt, "tdwm-target", 100, 100, 200, 200, 0xFF445566u)) goto out;
+    struct wl_data_device_manager *ddm_b = mt_bind(&b, "wl_data_device_manager",
+                                                   &wl_data_device_manager_interface, 3);
+    if (ddm_b == NULL || b.seat == NULL) goto out;
+    struct wl_data_device *dev_b = wl_data_device_manager_get_data_device(ddm_b, b.seat);
+    MtDndTarget target;
+    memset(&target, 0, sizeof target);
+    wl_data_device_add_listener(dev_b, &mt_td_dd_listener, &target);
+    if (!mt_top_create(&a, &a1, "tdwm-dragged", 40, 60, 120, 90, 0xFF667788u)) goto out;
+    if (!wmwl_raise(handle, a1.win)) goto out;
+    WmwlSurface *sa1 = surface_by_id(h, a1.win);
+    if (sa1 == NULL) goto out;
+    int32_t sx0 = sa1->sx, sy0 = sa1->sy;
+    stage = 1;
+
+    struct wl_data_device_manager *ddm_a = mt_bind(&a, "wl_data_device_manager",
+                                                   &wl_data_device_manager_interface, 3);
+    mgr = mt_bind(&a, "xdg_toplevel_drag_manager_v1",
+                  &xdg_toplevel_drag_manager_v1_interface, 1);
+    if (ddm_a == NULL || mgr == NULL || a.seat == NULL) goto out;
+    struct wl_data_device *dev_a = wl_data_device_manager_get_data_device(ddm_a, a.seat);
+    src = wl_data_device_manager_create_data_source(ddm_a);
+    MtDndSource src_state;
+    memset(&src_state, 0, sizeof src_state);
+    wl_data_source_add_listener(src, &mt_td_src_listener, &src_state);
+    wl_data_source_offer(src, "text/plain");
+    drag = xdg_toplevel_drag_manager_v1_get_xdg_toplevel_drag(mgr, src);
+    xdg_toplevel_drag_v1_attach(drag, a1.tl, 10, 20);
+    wl_data_device_start_drag(dev_a, src, a1.surface, NULL, 1u);
+    mt_pump(&a, 4);
+    /* Host emits the WM drag start handshake event. */
+    stage = 2;
+    WmwlEvent ev;
+    int have_start = 0;
+    while (pop_event(h, &ev)) {
+        if (ev.kind == WM_EVENT_CLIENT_MESSAGE && ev.win == a1.win
+            && ev.data[0] == 7 && ev.data[1] == 0x100) {
+            if (ev.x != 10 || ev.y != 20) goto out;
+            have_start = 1;
+            break;
+        }
+    }
+    if (!have_start) goto out;
+    /* Ack mode 1 (WM float drag): host suppresses direct relocation. */
+    stage = 3;
+    if (!wmwl_toplevel_drag_ack(handle, 1)) goto out;
+    stage = 4;
+    wmwl_test_inject_pointer(handle, 150, 150, 0u, 0);
+    mt_pump(&a, 4);
+    mt_pump(&b, 4);
+    if (sa1->sx != sx0 || sa1->sy != sy0) goto out;
+    stage = 5;
+    /* While WM-owned the attached toplevel is still excluded from targets. */
+    wmwl_test_inject_pointer(handle, 150, 150, BTN_LEFT, 0);
+    mt_pump(&a, 6);
+    int have_drop = 0;
+    while (pop_event(h, &ev)) {
+        if (ev.kind == WM_EVENT_BUTTON_RELEASE && ev.win == a1.win
+            && ev.code == WM_XDG_DRAG_DROP_CODE) {
+            have_drop = 1;
+            break;
+        }
+    }
+    if (!have_drop || src_state.drop_performed == 0) goto out;
+    stage = 6;
+    /* After the drag ends the host no longer follows the pointer. */
+    wmwl_test_inject_pointer(handle, 300, 250, 0u, 0);
+    mt_pump(&a, 4);
+    if (sa1->sx != sx0 || sa1->sy != sy0) goto out;
+    stage = 7;
+    (void)wmwl_toplevel_drag_ack(handle, 0);
+    rc = 1;
+out:
+    if (rc != 1) fprintf(stderr, "instantwm[test]: toplevel-drag-wm failed at stage %d\n", stage);
+    if (drag != NULL) xdg_toplevel_drag_v1_destroy(drag);
+    if (src != NULL) wl_data_source_destroy(src);
+    if (mgr != NULL) xdg_toplevel_drag_manager_v1_destroy(mgr);
+    mt_top_destroy(&a1);
+    mt_top_destroy(&bt);
+    mt_close(&a);
+    mt_close(&b);
+    (void)wmwl_toplevel_drag_enable(handle, 0);
+    return rc;
+}
+
+/* ========================================================================= */
+/* 9. DRM/libinput tablet translation path (wmwl_test_tablet_drm)             */
+/* ========================================================================= */
+
+typedef struct MtTabletState {
+    int tablet_added, tool_added, pad_added;
+    uint32_t tool_type;
+    uint64_t tool_serial, tool_wacom;
+    uint32_t tool_caps;
+    int tool_done;
+    int prox_in, prox_out, down, up, motion, pressure, distance, tilt, rotation, slider, wheel;
+    int tool_button, frame;
+    int32_t pressure_val, distance_val, slider_val, wheel_clicks;
+    wl_fixed_t motion_x, motion_y, tilt_x, tilt_y, rotation_val, wheel_deg;
+    struct wl_surface *tool_surface;
+    int ring_source, ring_angle, ring_frame, strip_source, strip_position, strip_frame;
+    uint32_t ring_source_val, strip_source_val, strip_position_val;
+    wl_fixed_t ring_angle_val;
+    int pad_button, pad_enter, pad_leave, mode_switch, pad_group;
+    uint32_t pad_mode;
+    int pad_buttons;
+} MtTabletState;
+
+static void mtd_tool_type(void *d, struct zwp_tablet_tool_v2 *t, uint32_t type) {
+    (void)t; ((MtTabletState *)d)->tool_type = type;
+}
+static void mtd_tool_serial(void *d, struct zwp_tablet_tool_v2 *t, uint32_t hi, uint32_t lo) {
+    (void)t; ((MtTabletState *)d)->tool_serial = ((uint64_t)hi << 32) | lo;
+}
+static void mtd_tool_wacom(void *d, struct zwp_tablet_tool_v2 *t, uint32_t hi, uint32_t lo) {
+    (void)t; ((MtTabletState *)d)->tool_wacom = ((uint64_t)hi << 32) | lo;
+}
+static void mtd_tool_cap(void *d, struct zwp_tablet_tool_v2 *t, uint32_t cap) {
+    (void)t; MtTabletState *st = d; if (cap < 32u) st->tool_caps |= (1u << cap);
+}
+static void mtd_tool_done(void *d, struct zwp_tablet_tool_v2 *t) {
+    (void)t; ((MtTabletState *)d)->tool_done++;
+}
+static void mtd_tool_removed(void *d, struct zwp_tablet_tool_v2 *t) { (void)t; (void)d; }
+static void mtd_tool_prox_in(void *d, struct zwp_tablet_tool_v2 *t, uint32_t serial,
+                             struct zwp_tablet_v2 *tab, struct wl_surface *s) {
+    (void)t; (void)serial; (void)tab;
+    MtTabletState *st = d; st->prox_in++; st->tool_surface = s;
+}
+static void mtd_tool_prox_out(void *d, struct zwp_tablet_tool_v2 *t) {
+    (void)t; ((MtTabletState *)d)->prox_out++;
+}
+static void mtd_tool_down(void *d, struct zwp_tablet_tool_v2 *t, uint32_t serial) {
+    (void)t; (void)serial; ((MtTabletState *)d)->down++;
+}
+static void mtd_tool_up(void *d, struct zwp_tablet_tool_v2 *t) {
+    (void)t; ((MtTabletState *)d)->up++;
+}
+static void mtd_tool_motion(void *d, struct zwp_tablet_tool_v2 *t, wl_fixed_t x, wl_fixed_t y) {
+    (void)t; MtTabletState *st = d; st->motion++; st->motion_x = x; st->motion_y = y;
+}
+static void mtd_tool_pressure(void *d, struct zwp_tablet_tool_v2 *t, uint32_t v) {
+    (void)t; MtTabletState *st = d; st->pressure++; st->pressure_val = (int32_t)v;
+}
+static void mtd_tool_distance(void *d, struct zwp_tablet_tool_v2 *t, uint32_t v) {
+    (void)t; MtTabletState *st = d; st->distance++; st->distance_val = (int32_t)v;
+}
+static void mtd_tool_tilt(void *d, struct zwp_tablet_tool_v2 *t, wl_fixed_t x, wl_fixed_t y) {
+    (void)t; MtTabletState *st = d; st->tilt++; st->tilt_x = x; st->tilt_y = y;
+}
+static void mtd_tool_rotation(void *d, struct zwp_tablet_tool_v2 *t, wl_fixed_t v) {
+    (void)t; MtTabletState *st = d; st->rotation++; st->rotation_val = v;
+}
+static void mtd_tool_slider(void *d, struct zwp_tablet_tool_v2 *t, int32_t pos) {
+    (void)t; MtTabletState *st = d; st->slider++; st->slider_val = pos;
+}
+static void mtd_tool_wheel(void *d, struct zwp_tablet_tool_v2 *t, wl_fixed_t deg, int32_t c) {
+    (void)t; MtTabletState *st = d; st->wheel++; st->wheel_deg = deg; st->wheel_clicks = c;
+}
+static void mtd_tool_button(void *d, struct zwp_tablet_tool_v2 *t, uint32_t serial,
+                            uint32_t button, uint32_t state) {
+    (void)t; (void)serial; (void)button; (void)state; ((MtTabletState *)d)->tool_button++;
+}
+static void mtd_tool_frame(void *d, struct zwp_tablet_tool_v2 *t, uint32_t time) {
+    (void)t; (void)time; ((MtTabletState *)d)->frame++;
+}
+static const struct zwp_tablet_tool_v2_listener mtd_tool_listener = {
+    .type = mtd_tool_type, .hardware_serial = mtd_tool_serial,
+    .hardware_id_wacom = mtd_tool_wacom, .capability = mtd_tool_cap,
+    .done = mtd_tool_done, .removed = mtd_tool_removed,
+    .proximity_in = mtd_tool_prox_in, .proximity_out = mtd_tool_prox_out,
+    .down = mtd_tool_down, .up = mtd_tool_up, .motion = mtd_tool_motion,
+    .pressure = mtd_tool_pressure, .distance = mtd_tool_distance,
+    .tilt = mtd_tool_tilt, .rotation = mtd_tool_rotation, .slider = mtd_tool_slider,
+    .wheel = mtd_tool_wheel, .button = mtd_tool_button, .frame = mtd_tool_frame,
+};
+
+static void mtd_ring_source(void *d, struct zwp_tablet_pad_ring_v2 *r, uint32_t src) {
+    (void)r; MtTabletState *st = d; st->ring_source++; st->ring_source_val = src;
+}
+static void mtd_ring_angle(void *d, struct zwp_tablet_pad_ring_v2 *r, wl_fixed_t deg) {
+    (void)r; MtTabletState *st = d; st->ring_angle++; st->ring_angle_val = deg;
+}
+static void mtd_ring_stop(void *d, struct zwp_tablet_pad_ring_v2 *r) { (void)r; (void)d; }
+static void mtd_ring_frame(void *d, struct zwp_tablet_pad_ring_v2 *r, uint32_t time) {
+    (void)r; (void)time; ((MtTabletState *)d)->ring_frame++;
+}
+static const struct zwp_tablet_pad_ring_v2_listener mtd_ring_listener = {
+    .source = mtd_ring_source, .angle = mtd_ring_angle,
+    .stop = mtd_ring_stop, .frame = mtd_ring_frame,
+};
+static void mtd_strip_source(void *d, struct zwp_tablet_pad_strip_v2 *s, uint32_t src) {
+    (void)s; MtTabletState *st = d; st->strip_source++; st->strip_source_val = src;
+}
+static void mtd_strip_position(void *d, struct zwp_tablet_pad_strip_v2 *s, uint32_t pos) {
+    (void)s; MtTabletState *st = d; st->strip_position++; st->strip_position_val = pos;
+}
+static void mtd_strip_stop(void *d, struct zwp_tablet_pad_strip_v2 *s) { (void)s; (void)d; }
+static void mtd_strip_frame(void *d, struct zwp_tablet_pad_strip_v2 *s, uint32_t time) {
+    (void)s; (void)time; ((MtTabletState *)d)->strip_frame++;
+}
+static const struct zwp_tablet_pad_strip_v2_listener mtd_strip_listener = {
+    .source = mtd_strip_source, .position = mtd_strip_position,
+    .stop = mtd_strip_stop, .frame = mtd_strip_frame,
+};
+static void mtd_group_buttons(void *d, struct zwp_tablet_pad_group_v2 *g, struct wl_array *b) {
+    (void)g; (void)b; (void)d;
+}
+static void mtd_group_ring(void *d, struct zwp_tablet_pad_group_v2 *g, struct zwp_tablet_pad_ring_v2 *r) {
+    (void)g; if (r != NULL) zwp_tablet_pad_ring_v2_add_listener(r, &mtd_ring_listener, d);
+}
+static void mtd_group_strip(void *d, struct zwp_tablet_pad_group_v2 *g, struct zwp_tablet_pad_strip_v2 *s) {
+    (void)g; if (s != NULL) zwp_tablet_pad_strip_v2_add_listener(s, &mtd_strip_listener, d);
+}
+static void mtd_group_modes(void *d, struct zwp_tablet_pad_group_v2 *g, uint32_t m) {
+    (void)g; (void)m; (void)d;
+}
+static void mtd_group_done(void *d, struct zwp_tablet_pad_group_v2 *g) { (void)g; (void)d; }
+static void mtd_group_mode_switch(void *d, struct zwp_tablet_pad_group_v2 *g, uint32_t time,
+                                  uint32_t serial, uint32_t mode) {
+    (void)g; (void)time; (void)serial;
+    MtTabletState *st = d; st->mode_switch++; st->pad_mode = mode;
+}
+static void mtd_group_dial(void *d, struct zwp_tablet_pad_group_v2 *g, struct zwp_tablet_pad_dial_v2 *di) {
+    (void)g; (void)di; (void)d;
+}
+static const struct zwp_tablet_pad_group_v2_listener mtd_group_listener = {
+    .buttons = mtd_group_buttons, .ring = mtd_group_ring, .strip = mtd_group_strip,
+    .modes = mtd_group_modes, .done = mtd_group_done,
+    .mode_switch = mtd_group_mode_switch, .dial = mtd_group_dial,
+};
+static void mtd_pad_group(void *d, struct zwp_tablet_pad_v2 *p, struct zwp_tablet_pad_group_v2 *g) {
+    (void)p; MtTabletState *st = d; st->pad_group++;
+    if (g != NULL) zwp_tablet_pad_group_v2_add_listener(g, &mtd_group_listener, st);
+}
+static void mtd_pad_path(void *d, struct zwp_tablet_pad_v2 *p, const char *path) {
+    (void)d; (void)p; (void)path;
+}
+static void mtd_pad_buttons(void *d, struct zwp_tablet_pad_v2 *p, uint32_t buttons) {
+    (void)p; ((MtTabletState *)d)->pad_buttons = (int)buttons;
+}
+static void mtd_pad_done(void *d, struct zwp_tablet_pad_v2 *p) { (void)d; (void)p; }
+static void mtd_pad_button(void *d, struct zwp_tablet_pad_v2 *p, uint32_t time,
+                           uint32_t button, uint32_t state) {
+    (void)p; (void)time; (void)button; (void)state; ((MtTabletState *)d)->pad_button++;
+}
+static void mtd_pad_enter(void *d, struct zwp_tablet_pad_v2 *p, uint32_t serial,
+                          struct zwp_tablet_v2 *tab, struct wl_surface *s) {
+    (void)p; (void)serial; (void)tab; (void)s; ((MtTabletState *)d)->pad_enter++;
+}
+static void mtd_pad_leave(void *d, struct zwp_tablet_pad_v2 *p, uint32_t serial,
+                          struct wl_surface *s) {
+    (void)p; (void)serial; (void)s; ((MtTabletState *)d)->pad_leave++;
+}
+static void mtd_pad_removed(void *d, struct zwp_tablet_pad_v2 *p) { (void)d; (void)p; }
+static const struct zwp_tablet_pad_v2_listener mtd_pad_listener = {
+    .group = mtd_pad_group, .path = mtd_pad_path, .buttons = mtd_pad_buttons,
+    .done = mtd_pad_done, .button = mtd_pad_button, .enter = mtd_pad_enter,
+    .leave = mtd_pad_leave, .removed = mtd_pad_removed,
+};
+static void mtd_tablet_name(void *d, struct zwp_tablet_v2 *t, const char *n) { (void)d; (void)t; (void)n; }
+static void mtd_tablet_id(void *d, struct zwp_tablet_v2 *t, uint32_t v, uint32_t p) { (void)d; (void)t; (void)v; (void)p; }
+static void mtd_tablet_path(void *d, struct zwp_tablet_v2 *t, const char *p) { (void)d; (void)t; (void)p; }
+static void mtd_tablet_done(void *d, struct zwp_tablet_v2 *t) { (void)d; (void)t; }
+static void mtd_tablet_removed(void *d, struct zwp_tablet_v2 *t) { (void)d; (void)t; }
+static void mtd_tablet_bustype(void *d, struct zwp_tablet_v2 *t, uint32_t b) { (void)d; (void)t; (void)b; }
+static const struct zwp_tablet_v2_listener mtd_tablet_listener = {
+    .name = mtd_tablet_name, .id = mtd_tablet_id, .path = mtd_tablet_path,
+    .done = mtd_tablet_done, .removed = mtd_tablet_removed, .bustype = mtd_tablet_bustype,
+};
+static void mtd_seat_tablet(void *d, struct zwp_tablet_seat_v2 *s, struct zwp_tablet_v2 *t) {
+    (void)s; MtTabletState *st = d; st->tablet_added++;
+    if (t != NULL) zwp_tablet_v2_add_listener(t, &mtd_tablet_listener, st);
+}
+static void mtd_seat_tool(void *d, struct zwp_tablet_seat_v2 *s, struct zwp_tablet_tool_v2 *t) {
+    (void)s; MtTabletState *st = d; st->tool_added++;
+    if (t != NULL) zwp_tablet_tool_v2_add_listener(t, &mtd_tool_listener, st);
+}
+static void mtd_seat_pad(void *d, struct zwp_tablet_seat_v2 *s, struct zwp_tablet_pad_v2 *p) {
+    (void)s; MtTabletState *st = d; st->pad_added++;
+    if (p != NULL) zwp_tablet_pad_v2_add_listener(p, &mtd_pad_listener, st);
+}
+static const struct zwp_tablet_seat_v2_listener mtd_seat_listener = {
+    .tablet_added = mtd_seat_tablet, .tool_added = mtd_seat_tool, .pad_added = mtd_seat_pad,
+};
+
+int32_t wmwl_test_tablet_drm(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    MtClient c;
+    MtTop top;
+    memset(&c, 0, sizeof c);
+    memset(&top, 0, sizeof top);
+    struct zwp_tablet_manager_v2 *tm = NULL;
+    struct zwp_tablet_seat_v2 *ts = NULL;
+    int32_t rc = 0, stage = 0;
+    if (!mt_open(h, handle, &c)) return -1;
+    if (!mt_top_create(&c, &top, "tablet-drm", 20, 20, 160, 140, 0xFF112233u)) goto out;
+    tm = mt_bind(&c, "zwp_tablet_manager_v2", &zwp_tablet_manager_v2_interface, 2);
+    if (tm == NULL || c.seat == NULL) goto out;
+    ts = zwp_tablet_manager_v2_get_tablet_seat(tm, c.seat);
+    MtTabletState st;
+    memset(&st, 0, sizeof st);
+    zwp_tablet_seat_v2_add_listener(ts, &mtd_seat_listener, &st);
+    mt_pump(&c, 4);
+    int ti = host_tablet_add(h, "DrmPen", 0x056a, 0x9999, "event9", 3);
+    int pi = host_tablet_pad_add(h, "event9", 4, 1, 1, 1);
+    stage = 1;
+    if (ti < 0 || pi < 0) goto out;
+    /* Tool descriptor through the DRM libinput->protocol mapping helpers. */
+    int oi = wmwl_test_drm_tablet_create_tool(ti, 1u, 0xAABBCCDD11223344ull,
+                                              0x802ull, 0x3Fu);
+    stage = 2;
+    if (oi < 0) goto out;
+    mt_pump(&c, 10);
+    if (st.tablet_added != 1 || st.tool_added != 1 || st.pad_added != 1
+        || st.tool_type != 0x140u || st.tool_serial != 0xAABBCCDD11223344ull
+        || st.tool_wacom != 0x802ull
+        || st.tool_caps != ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6))
+        || st.tool_done < 1 || !st.pad_group || st.pad_buttons != 4) {
+        fprintf(stderr, "instantwm[test]: drm tablet descriptors type=%u caps=%u padbtn=%d\n",
+                st.tool_type, st.tool_caps, st.pad_buttons);
+        goto out;
+    }
+    stage = 3;
+    /* Proximity/axis/tip/button through the DRM translation senders. */
+    if (!wmwl_test_drm_tablet_proximity(oi, ti, 1, 500, 500, 160, 140, 1000u)) goto out;
+    if (!wmwl_test_drm_tablet_axis(oi, 600, 500, 160, 140, 1010u, 0x3Fu,
+                                   500, 250, 10, -5, 90000, 1000, 5000, 2)) goto out;
+    mt_pump(&c, 8);
+    stage = 4;
+    if (st.prox_in != 1 || st.tool_surface != top.surface || st.motion < 1
+        || st.pressure_val != wmwl_test_drm_tablet_unit(500)
+        || st.distance_val != wmwl_test_drm_tablet_unit(250)
+        || wl_fixed_to_int(st.tilt_x) != 10 || wl_fixed_to_int(st.tilt_y) != -5
+        || wl_fixed_to_int(st.rotation_val) != 90
+        || st.slider_val != (int32_t)wmwl_test_drm_tablet_unit(1000)
+        || wl_fixed_to_int(st.wheel_deg) != 5 || st.wheel_clicks != 2
+        || st.frame < 2) {
+        fprintf(stderr, "instantwm[test]: drm tablet axis mismatch prox=%d mot=%d p=%d dist=%d\n",
+                st.prox_in, st.motion, st.pressure_val, st.distance_val);
+        goto out;
+    }
+    if (!wmwl_test_drm_tablet_tip(oi, 1, 1020u)) goto out;
+    if (!wmwl_test_drm_tablet_button(oi, 0x14au, 1, 1030u)) goto out;
+    if (!wmwl_test_drm_tablet_button(oi, 0x14au, 0, 1031u)) goto out;
+    if (!wmwl_test_drm_tablet_tip(oi, 0, 1040u)) goto out;
+    if (!wmwl_test_drm_tablet_proximity(oi, ti, 0, 600, 500, 160, 140, 1050u)) goto out;
+    WmwlEvent ev;
+    int have_active = 0;
+    while (pop_event(h, &ev)) {
+        if (ev.kind == WM_EVENT_CLIENT_MESSAGE && ev.win == top.win && ev.data[0] == 2) {
+            have_active = 1;
+            break;
+        }
+    }
+    mt_pump(&c, 8);
+    stage = 5;
+    if (st.down != 1 || st.up != 1 || st.tool_button != 2 || st.prox_out != 1 || !have_active)
+        goto out;
+    /* Pad events and mode switches. */
+    wmwl_focus(handle, top.win);
+    mt_pump(&c, 4);
+    host_tablet_pad_enter(h, pi, 2000u);
+    if (!wmwl_test_drm_tablet_pad_button(pi, 1u, 1, 2001u)) goto out;
+    if (!wmwl_test_drm_tablet_pad_button(pi, 1u, 0, 2002u)) goto out;
+    if (!wmwl_test_drm_tablet_pad_ring(pi, 500, 2003u)) goto out;
+    if (!wmwl_test_drm_tablet_pad_strip(pi, 500, 2004u)) goto out;
+    if (!wmwl_test_drm_tablet_pad_mode(pi, 1, 2005u)) goto out;
+    host_tablet_pad_leave(h, pi, 2006u);
+    mt_pump(&c, 10);
+    stage = 6;
+    if (st.pad_enter != 1 || st.pad_leave != 1 || st.pad_button != 2
+        || st.ring_source != 1 || st.ring_source_val != 1u
+        || wl_fixed_to_int(st.ring_angle_val) != 180 || st.ring_frame != 1
+        || st.strip_source != 1 || st.strip_source_val != 1u
+        || st.strip_position_val != wmwl_test_drm_tablet_unit(500) || st.strip_frame != 1
+        || st.mode_switch != 1 || st.pad_mode != 1u) {
+        fprintf(stderr, "instantwm[test]: drm tablet pad mismatch btn=%d ring=%d/%d strip=%d/%u mode=%d\n",
+                st.pad_button, st.ring_source, wl_fixed_to_int(st.ring_angle_val),
+                st.strip_source, st.strip_position_val, st.mode_switch);
+        goto out;
+    }
+    rc = 1;
+out:
+    if (rc != 1) fprintf(stderr, "instantwm[test]: tablet-drm failed at stage %d\n", stage);
+    mt_top_destroy(&top);
+    mt_close(&c);
+    return rc;
 }

@@ -63,6 +63,7 @@
 #define WMDRM_MAX_CRTCS 8
 #define WMDRM_MAX_MODES 32
 #define WMDRM_MAX_DEVICES 16
+#define WMDRM_MAX_TABLET_TOOLS 16
 #define WMDRM_MAX_FBS 8
 #define WMDRM_MAX_LIDS 8
 #define WMDRM_SESSION_QUEUE 16
@@ -118,6 +119,26 @@ typedef struct WmDrmLid {
     int known;
     int closed;
 } WmDrmLid;
+
+/* One libinput tablet/pad device mapped to host wayland_tablet indices. */
+typedef struct WmDrmTabletDev {
+    struct libinput_device *dev;
+    int tablet_idx;
+    int pad_idx;
+    uint32_t pad_mode;
+    int pad_mode_valid;
+} WmDrmTabletDev;
+
+/* One libinput tool descriptor mapped to a host tool index. `tool` is
+ * cleared on proximity out because libinput may free the pointer then. */
+typedef struct WmDrmToolEntry {
+    struct libinput_tablet_tool *tool;
+    int host_idx;
+    int tablet_idx;
+    uint32_t li_type;
+    uint64_t serial;
+    uint64_t tool_id;
+} WmDrmToolEntry;
 
 typedef struct WmDrmCrtc {
     uint32_t id;
@@ -183,6 +204,10 @@ typedef struct WmDrm {
     int lid;                 /* -1 no switch known, 0 open, 1 closed */
     WmDrmLid lids[WMDRM_MAX_LIDS];
     int lid_count;
+    WmDrmTabletDev tablet_devs[WMDRM_MAX_DEVICES];
+    int tablet_dev_count;
+    WmDrmToolEntry tablet_tools[WMDRM_MAX_TABLET_TOOLS];
+    int tablet_tool_count;
     WmDrmDev devs[WMDRM_MAX_DEVICES];
     int dev_count;
     struct libinput_device *input_devs[WMDRM_MAX_DEVICES];
@@ -1169,6 +1194,281 @@ static int drm_render(WmDrm *d) {
     return rendered;
 }
 
+/* --- tablet tool/pad translation (libinput -> wayland_tablet) ------------ */
+
+static uint32_t drm_tablet_tool_type_code(uint32_t li_type) {
+    switch (li_type) {
+    case LIBINPUT_TABLET_TOOL_TYPE_PEN: return 0x140u;      /* pen */
+    case LIBINPUT_TABLET_TOOL_TYPE_ERASER: return 0x141u;   /* eraser */
+    case LIBINPUT_TABLET_TOOL_TYPE_BRUSH: return 0x142u;    /* brush */
+    case LIBINPUT_TABLET_TOOL_TYPE_PENCIL: return 0x143u;   /* pencil */
+    case LIBINPUT_TABLET_TOOL_TYPE_AIRBRUSH: return 0x144u; /* airbrush */
+    case LIBINPUT_TABLET_TOOL_TYPE_MOUSE: return 0x146u;    /* mouse */
+    case LIBINPUT_TABLET_TOOL_TYPE_LENS: return 0x147u;     /* lens */
+    default: return 0x140u;                                 /* totem/unknown -> pen */
+    }
+}
+
+static uint32_t drm_tablet_caps_mask_flags(uint32_t has_tilt, uint32_t has_pressure,
+                                           uint32_t has_distance, uint32_t has_rotation,
+                                           uint32_t has_slider, uint32_t has_wheel) {
+    uint32_t mask = 0u;
+    if (has_tilt) mask |= 1u << 1u;       /* ZWP_TABLET_TOOL_V2_CAPABILITY_TILT */
+    if (has_pressure) mask |= 1u << 2u;   /* PRESSURE */
+    if (has_distance) mask |= 1u << 3u;   /* DISTANCE */
+    if (has_rotation) mask |= 1u << 4u;   /* ROTATION */
+    if (has_slider) mask |= 1u << 5u;     /* SLIDER */
+    if (has_wheel) mask |= 1u << 6u;      /* WHEEL */
+    return mask;
+}
+
+static double drm_clamp01(double v) {
+    if (!(v == v)) return 0.0;
+    if (v < 0.0) return 0.0;
+    if (v > 1.0) return 1.0;
+    return v;
+}
+
+static uint32_t drm_tablet_unit_u32(double v) {
+    v = drm_clamp01(v);
+    return (uint32_t)(v * 65535.0 + 0.5);
+}
+
+static int32_t drm_tablet_slider_i32(double v) {
+    return (int32_t)drm_tablet_unit_u32(v);
+}
+
+static wl_fixed_t drm_tablet_deg_fixed(double deg) {
+    if (!(deg == deg)) deg = 0.0;
+    if (deg < -360.0) deg = -360.0;
+    if (deg > 360.0) deg = 360.0;
+    return wl_fixed_from_double(deg);
+}
+
+static uint32_t drm_tablet_pad_source_code(int source) {
+    (void)source; /* protocol only defines FINGER (1) */
+    return 1u;
+}
+
+static wl_fixed_t drm_tablet_ring_angle_fixed(double pos) {
+    return wl_fixed_from_double(drm_clamp01(pos) * 360.0);
+}
+
+static uint32_t drm_tablet_strip_position_code(double pos) {
+    return drm_tablet_unit_u32(pos);
+}
+
+/* Map a normalized axis to the global output layout (Rust DRM tablet axis
+ * maps across the layout bounds). The coordinate is confined to the last
+ * logical pixel so hit testing never lands past the output edge. */
+static void drm_tablet_axis_point(int32_t layout_x, int32_t layout_y,
+                                  int32_t layout_w, int32_t layout_h,
+                                  double nx, double ny, double *out_x, double *out_y) {
+    nx = drm_clamp01(nx);
+    ny = drm_clamp01(ny);
+    int32_t w = layout_w > 1 ? layout_w - 1 : 1;
+    int32_t h = layout_h > 1 ? layout_h - 1 : 1;
+    *out_x = (double)layout_x + nx * (double)w;
+    *out_y = (double)layout_y + ny * (double)h;
+}
+
+static WmDrmTabletDev *drm_tablet_dev_slot(WmDrm *d, struct libinput_device *dev, int create) {
+    for (int i = 0; i < d->tablet_dev_count; i++) {
+        if (d->tablet_devs[i].dev == dev) return &d->tablet_devs[i];
+    }
+    if (!create) return NULL;
+    WmDrmTabletDev *slot = NULL;
+    for (int i = 0; i < d->tablet_dev_count; i++) {
+        if (d->tablet_devs[i].dev == NULL) { slot = &d->tablet_devs[i]; break; }
+    }
+    if (slot == NULL) {
+        if (d->tablet_dev_count >= WMDRM_MAX_DEVICES) return NULL;
+        slot = &d->tablet_devs[d->tablet_dev_count++];
+    }
+    memset(slot, 0, sizeof *slot);
+    slot->dev = dev;
+    slot->tablet_idx = -1;
+    slot->pad_idx = -1;
+    return slot;
+}
+
+static uint32_t drm_tablet_bus_type(struct libinput_device *dev) {
+    struct udev_device *ud = libinput_device_get_udev_device(dev);
+    if (ud == NULL) return 0u;
+    const char *bus = udev_device_get_property_value(ud, "ID_BUS");
+    uint32_t out = 0u;
+    if (bus != NULL) {
+        if (strcmp(bus, "usb") == 0) out = 3u;
+        else if (strcmp(bus, "bluetooth") == 0) out = 5u;
+        else if (strcmp(bus, "i2c") == 0) out = 24u;
+        else if (strcmp(bus, "virtual") == 0) out = 6u;
+        else if (strcmp(bus, "serial") == 0) out = 17u;
+    }
+    udev_device_unref(ud);
+    return out;
+}
+
+static void drm_tablet_register_device(WmDrm *d, struct libinput_device *dev) {
+    int tool_cap = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TABLET_TOOL);
+    int pad_cap = libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TABLET_PAD);
+    if (!tool_cap && !pad_cap) return;
+    WmDrmTabletDev *slot = drm_tablet_dev_slot(d, dev, 1);
+    if (slot == NULL) return;
+    const char *sysname = libinput_device_get_sysname(dev);
+    const char *name = libinput_device_get_name(dev);
+    if (slot->tablet_idx < 0 && tool_cap) {
+        slot->tablet_idx = host_tablet_add(&g_host, name,
+            libinput_device_get_id_vendor(dev), libinput_device_get_id_product(dev),
+            sysname != NULL ? sysname : "", drm_tablet_bus_type(dev));
+    }
+    if (slot->pad_idx < 0 && pad_cap) {
+        uint32_t buttons = libinput_device_tablet_pad_get_num_buttons(dev);
+        uint32_t rings = libinput_device_tablet_pad_get_num_rings(dev);
+        uint32_t strips = libinput_device_tablet_pad_get_num_strips(dev);
+        /* libinput in this tree has no dial getter; dial stays host-injected. */
+        slot->pad_idx = host_tablet_pad_add(&g_host, sysname != NULL ? sysname : "",
+                                            buttons, rings > 0u ? 1 : 0,
+                                            strips > 0u ? 1 : 0, 0);
+        slot->pad_mode = 0u;
+        slot->pad_mode_valid = 0;
+    }
+}
+
+static void drm_tablet_unregister_device(WmDrm *d, struct libinput_device *dev) {
+    WmDrmTabletDev *slot = drm_tablet_dev_slot(d, dev, 0);
+    if (slot == NULL) return;
+    if (slot->tablet_idx >= 0) {
+        for (int i = 0; i < d->tablet_tool_count; i++) {
+            WmDrmToolEntry *e = &d->tablet_tools[i];
+            if (e->tablet_idx != slot->tablet_idx) continue;
+            if (e->host_idx >= 0) host_tablet_tool_remove(&g_host, e->host_idx);
+            e->tool = NULL;
+            e->host_idx = -1;
+            e->tablet_idx = -1;
+        }
+        host_tablet_remove(&g_host, slot->tablet_idx);
+    }
+    if (slot->pad_idx >= 0) host_tablet_pad_remove(&g_host, slot->pad_idx);
+    slot->dev = NULL;
+    slot->tablet_idx = -1;
+    slot->pad_idx = -1;
+}
+
+static int drm_tablet_tool_ensure(WmDrm *d, struct libinput_device *dev,
+                                  struct libinput_tablet_tool *tool) {
+    if (dev == NULL || tool == NULL) return -1;
+    for (int i = 0; i < d->tablet_tool_count; i++) {
+        if (d->tablet_tools[i].tool == tool && d->tablet_tools[i].host_idx >= 0)
+            return d->tablet_tools[i].host_idx;
+    }
+    WmDrmTabletDev *slot = drm_tablet_dev_slot(d, dev, 1);
+    if (slot == NULL) return -1;
+    if (slot->tablet_idx < 0) {
+        drm_tablet_register_device(d, dev);
+        slot = drm_tablet_dev_slot(d, dev, 1);
+        if (slot == NULL || slot->tablet_idx < 0) return -1;
+    }
+    uint32_t li_type = (uint32_t)libinput_tablet_tool_get_type(tool);
+    uint64_t serial = libinput_tablet_tool_get_serial(tool);
+    uint64_t tool_id = libinput_tablet_tool_get_tool_id(tool);
+    uint32_t caps = drm_tablet_caps_mask_flags(
+        libinput_tablet_tool_has_tilt(tool) != 0,
+        libinput_tablet_tool_has_pressure(tool) != 0,
+        libinput_tablet_tool_has_distance(tool) != 0,
+        libinput_tablet_tool_has_rotation(tool) != 0,
+        libinput_tablet_tool_has_slider(tool) != 0,
+        libinput_tablet_tool_has_wheel(tool) != 0);
+    for (int i = 0; i < d->tablet_tool_count; i++) {
+        WmDrmToolEntry *e = &d->tablet_tools[i];
+        if (e->host_idx < 0 || e->tablet_idx != slot->tablet_idx) continue;
+        if (e->li_type == li_type && e->serial == serial && e->tool_id == tool_id) {
+            e->tool = tool;
+            return e->host_idx;
+        }
+    }
+    int host_idx = host_tablet_tool_add(&g_host, drm_tablet_tool_type_code(li_type),
+                                        serial, tool_id, caps);
+    if (host_idx < 0) return -1;
+    if (d->tablet_tool_count < WMDRM_MAX_TABLET_TOOLS) {
+        WmDrmToolEntry *e = &d->tablet_tools[d->tablet_tool_count++];
+        e->tool = tool;
+        e->host_idx = host_idx;
+        e->tablet_idx = slot->tablet_idx;
+        e->li_type = li_type;
+        e->serial = serial;
+        e->tool_id = tool_id;
+    }
+    return host_idx;
+}
+
+static void drm_tablet_tool_forget_pointer(int host_idx) {
+    for (int i = 0; i < g_drm.tablet_tool_count; i++) {
+        if (g_drm.tablet_tools[i].host_idx == host_idx) g_drm.tablet_tools[i].tool = NULL;
+    }
+}
+
+static void drm_tablet_send_axes(WmwlHost *h, int tool_idx, uint32_t time,
+                                 uint32_t mask, uint32_t pressure, uint32_t distance,
+                                 wl_fixed_t tilt_x, wl_fixed_t tilt_y,
+                                 wl_fixed_t rotation, int32_t slider,
+                                 wl_fixed_t wheel_deg, int32_t wheel_clicks) {
+    if (mask & 1u) host_tablet_tool_pressure(h, tool_idx, pressure);
+    if (mask & 2u) host_tablet_tool_distance(h, tool_idx, distance);
+    if (mask & 4u) host_tablet_tool_tilt(h, tool_idx, tilt_x, tilt_y);
+    if (mask & 8u) host_tablet_tool_rotation(h, tool_idx, rotation);
+    if (mask & 16u) host_tablet_tool_slider(h, tool_idx, slider);
+    if (mask & 32u) host_tablet_tool_wheel(h, tool_idx, wheel_deg, wheel_clicks);
+    host_tablet_tool_frame(h, tool_idx, time);
+}
+
+static void drm_tablet_tip_event(WmwlHost *h, int tool_idx, int down, uint32_t time) {
+    if (down) host_tablet_tool_down(h, tool_idx, time);
+    else host_tablet_tool_up(h, tool_idx, time);
+    host_tablet_tool_frame(h, tool_idx, time);
+}
+
+static void drm_tablet_button_event(WmwlHost *h, int tool_idx, uint32_t button,
+                                    int pressed, uint32_t time) {
+    host_tablet_tool_button(h, tool_idx, button, pressed);
+    host_tablet_tool_frame(h, tool_idx, time);
+}
+
+static void drm_tablet_pad_ring_event(WmwlHost *h, int pad_idx, int source,
+                                      double pos, uint32_t time) {
+    if (pos < 0.0) {
+        host_tablet_pad_ring_stop(h, pad_idx);
+    } else {
+        host_tablet_pad_ring_source(h, pad_idx, drm_tablet_pad_source_code(source));
+        host_tablet_pad_ring_angle(h, pad_idx, drm_tablet_ring_angle_fixed(pos));
+    }
+    host_tablet_pad_ring_frame(h, pad_idx, time);
+}
+
+static void drm_tablet_pad_strip_event(WmwlHost *h, int pad_idx, int source,
+                                       double pos, uint32_t time) {
+    if (pos < 0.0) {
+        host_tablet_pad_strip_stop(h, pad_idx);
+    } else {
+        host_tablet_pad_strip_source(h, pad_idx, drm_tablet_pad_source_code(source));
+        host_tablet_pad_strip_position(h, pad_idx, drm_tablet_strip_position_code(pos));
+    }
+    host_tablet_pad_strip_frame(h, pad_idx, time);
+}
+
+static void drm_tablet_pad_sync_mode(WmDrm *d, WmDrmTabletDev *slot,
+                                     struct libinput_event_tablet_pad *pe,
+                                     uint32_t time) {
+    if (slot == NULL || slot->pad_idx < 0) return;
+    struct libinput_tablet_pad_mode_group *grp = libinput_event_tablet_pad_get_mode_group(pe);
+    uint32_t mode = grp != NULL ? libinput_tablet_pad_mode_group_get_mode(grp)
+                                : libinput_event_tablet_pad_get_mode(pe);
+    if (!slot->pad_mode_valid || slot->pad_mode != mode) {
+        slot->pad_mode = mode;
+        slot->pad_mode_valid = 1;
+        host_tablet_pad_mode(&g_host, slot->pad_idx, time, mode);
+    }
+}
+
 /* --- libinput dispatch --------------------------------------------------- */
 
 static void drm_pointer_move(WmDrm *d, double x, double y) {
@@ -1218,6 +1518,7 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
             h->touch_available = 1;
             seat_capabilities_update(h);
         }
+        drm_tablet_register_device(d, dev);
         drm_lid_device_added(d, dev);
         drm_apply_config_to_device(d, dev);
         return;
@@ -1229,6 +1530,7 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
                 break;
             }
         }
+        drm_tablet_unregister_device(d, dev);
         drm_lid_device_removed(d, dev);
         return;
     case LIBINPUT_EVENT_SWITCH_TOGGLE: {
@@ -1308,19 +1610,151 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
         host_touch_frame(h);
         mark_dirty(h);
         return;
-    case LIBINPUT_EVENT_TABLET_TOOL_AXIS:
-    case LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY: {
+    case LIBINPUT_EVENT_TABLET_TOOL_AXIS: {
         struct libinput_event_tablet_tool *te = libinput_event_get_tablet_tool_event(ev);
+        struct libinput_tablet_tool *tool = libinput_event_tablet_tool_get_tool(te);
+        int tool_idx = drm_tablet_tool_ensure(d, dev, tool);
+        if (tool_idx < 0) return;
         double x = libinput_event_tablet_tool_get_x_transformed(te, d->width > 0 ? (uint32_t)d->width : 1u);
         double y = libinput_event_tablet_tool_get_y_transformed(te, d->height > 0 ? (uint32_t)d->height : 1u);
-        drm_pointer_move(d, x, y);
+        double max_x = d->width > 0 ? (double)d->width - 1.0 : 0.0;
+        double max_y = d->height > 0 ? (double)d->height - 1.0 : 0.0;
+        if (x < 0.0) x = 0.0;
+        if (y < 0.0) y = 0.0;
+        if (x > max_x) x = max_x;
+        if (y > max_y) y = max_y;
+        h->pointer_x = x;
+        h->pointer_y = y;
+        uint32_t time = libinput_event_tablet_tool_get_time(te);
+        host_tablet_tool_motion(h, tool_idx, time, x, y);
+        uint32_t mask = 0u;
+        if (libinput_event_tablet_tool_pressure_has_changed(te)) mask |= 1u;
+        if (libinput_event_tablet_tool_distance_has_changed(te)) mask |= 2u;
+        if (libinput_event_tablet_tool_tilt_x_has_changed(te)
+            || libinput_event_tablet_tool_tilt_y_has_changed(te)) mask |= 4u;
+        if (libinput_event_tablet_tool_rotation_has_changed(te)) mask |= 8u;
+        if (libinput_event_tablet_tool_slider_has_changed(te)) mask |= 16u;
+        if (libinput_event_tablet_tool_wheel_has_changed(te)) mask |= 32u;
+        drm_tablet_send_axes(h, tool_idx, time, mask,
+            drm_tablet_unit_u32(libinput_event_tablet_tool_get_pressure(te)),
+            drm_tablet_unit_u32(libinput_event_tablet_tool_get_distance(te)),
+            drm_tablet_deg_fixed(libinput_event_tablet_tool_get_tilt_x(te)),
+            drm_tablet_deg_fixed(libinput_event_tablet_tool_get_tilt_y(te)),
+            drm_tablet_deg_fixed(libinput_event_tablet_tool_get_rotation(te)),
+            drm_tablet_slider_i32(libinput_event_tablet_tool_get_slider_position(te)),
+            drm_tablet_deg_fixed(libinput_event_tablet_tool_get_wheel_delta(te)),
+            libinput_event_tablet_tool_get_wheel_delta_discrete(te));
+        mark_dirty(h);
+        return;
+    }
+    case LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY: {
+        struct libinput_event_tablet_tool *te = libinput_event_get_tablet_tool_event(ev);
+        struct libinput_tablet_tool *tool = libinput_event_tablet_tool_get_tool(te);
+        int tool_idx = drm_tablet_tool_ensure(d, dev, tool);
+        if (tool_idx < 0) return;
+        int inside = libinput_event_tablet_tool_get_proximity_state(te)
+            == LIBINPUT_TABLET_TOOL_PROXIMITY_STATE_IN;
+        uint32_t time = libinput_event_tablet_tool_get_time(te);
+        WmDrmTabletDev *slot = drm_tablet_dev_slot(d, dev, 1);
+        int tablet_idx = slot != NULL && slot->tablet_idx >= 0 ? slot->tablet_idx : 0;
+        if (!inside) {
+            host_tablet_tool_proximity_out(h, tool_idx, time);
+            host_tablet_tool_frame(h, tool_idx, time);
+            drm_tablet_tool_forget_pointer(tool_idx);
+            mark_dirty(h);
+            return;
+        }
+        double x = libinput_event_tablet_tool_get_x_transformed(te, d->width > 0 ? (uint32_t)d->width : 1u);
+        double y = libinput_event_tablet_tool_get_y_transformed(te, d->height > 0 ? (uint32_t)d->height : 1u);
+        double max_x = d->width > 0 ? (double)d->width - 1.0 : 0.0;
+        double max_y = d->height > 0 ? (double)d->height - 1.0 : 0.0;
+        if (x < 0.0) x = 0.0;
+        if (y < 0.0) y = 0.0;
+        if (x > max_x) x = max_x;
+        if (y > max_y) y = max_y;
+        h->pointer_x = x;
+        h->pointer_y = y;
+        host_tablet_tool_proximity_in(h, tool_idx, tablet_idx, x, y, time);
+        uint32_t mask = 0u;
+        if (libinput_event_tablet_tool_pressure_has_changed(te)) mask |= 1u;
+        if (libinput_event_tablet_tool_distance_has_changed(te)) mask |= 2u;
+        if (libinput_event_tablet_tool_tilt_x_has_changed(te)
+            || libinput_event_tablet_tool_tilt_y_has_changed(te)) mask |= 4u;
+        if (libinput_event_tablet_tool_rotation_has_changed(te)) mask |= 8u;
+        if (libinput_event_tablet_tool_slider_has_changed(te)) mask |= 16u;
+        if (libinput_event_tablet_tool_wheel_has_changed(te)) mask |= 32u;
+        drm_tablet_send_axes(h, tool_idx, time, mask,
+            drm_tablet_unit_u32(libinput_event_tablet_tool_get_pressure(te)),
+            drm_tablet_unit_u32(libinput_event_tablet_tool_get_distance(te)),
+            drm_tablet_deg_fixed(libinput_event_tablet_tool_get_tilt_x(te)),
+            drm_tablet_deg_fixed(libinput_event_tablet_tool_get_tilt_y(te)),
+            drm_tablet_deg_fixed(libinput_event_tablet_tool_get_rotation(te)),
+            drm_tablet_slider_i32(libinput_event_tablet_tool_get_slider_position(te)),
+            drm_tablet_deg_fixed(libinput_event_tablet_tool_get_wheel_delta(te)),
+            libinput_event_tablet_tool_get_wheel_delta_discrete(te));
         mark_dirty(h);
         return;
     }
     case LIBINPUT_EVENT_TABLET_TOOL_TIP: {
         struct libinput_event_tablet_tool *te = libinput_event_get_tablet_tool_event(ev);
+        struct libinput_tablet_tool *tool = libinput_event_tablet_tool_get_tool(te);
+        int tool_idx = drm_tablet_tool_ensure(d, dev, tool);
+        if (tool_idx < 0) return;
         int down = libinput_event_tablet_tool_get_tip_state(te) == LIBINPUT_TABLET_TOOL_TIP_DOWN;
-        drm_pointer_button(d, BTN_LEFT, down);
+        drm_tablet_tip_event(h, tool_idx, down, libinput_event_tablet_tool_get_time(te));
+        mark_dirty(h);
+        return;
+    }
+    case LIBINPUT_EVENT_TABLET_TOOL_BUTTON: {
+        struct libinput_event_tablet_tool *te = libinput_event_get_tablet_tool_event(ev);
+        struct libinput_tablet_tool *tool = libinput_event_tablet_tool_get_tool(te);
+        int tool_idx = drm_tablet_tool_ensure(d, dev, tool);
+        if (tool_idx < 0) return;
+        int pressed = libinput_event_tablet_tool_get_button_state(te) == LIBINPUT_BUTTON_STATE_PRESSED;
+        drm_tablet_button_event(h, tool_idx, libinput_event_tablet_tool_get_button(te),
+                                pressed, libinput_event_tablet_tool_get_time(te));
+        mark_dirty(h);
+        return;
+    }
+    case LIBINPUT_EVENT_TABLET_PAD_BUTTON: {
+        struct libinput_event_tablet_pad *pe = libinput_event_get_tablet_pad_event(ev);
+        WmDrmTabletDev *slot = drm_tablet_dev_slot(d, dev, 1);
+        if (slot != NULL && slot->pad_idx < 0) drm_tablet_register_device(d, dev);
+        if (slot == NULL || slot->pad_idx < 0) return;
+        uint32_t time = libinput_event_tablet_pad_get_time(pe);
+        drm_tablet_pad_sync_mode(d, slot, pe, time);
+        host_tablet_pad_enter(h, slot->pad_idx, time);
+        int pressed = libinput_event_tablet_pad_get_button_state(pe) == LIBINPUT_BUTTON_STATE_PRESSED;
+        host_tablet_pad_button(h, slot->pad_idx, time,
+                               libinput_event_tablet_pad_get_button_number(pe), pressed);
+        mark_dirty(h);
+        return;
+    }
+    case LIBINPUT_EVENT_TABLET_PAD_RING: {
+        struct libinput_event_tablet_pad *pe = libinput_event_get_tablet_pad_event(ev);
+        WmDrmTabletDev *slot = drm_tablet_dev_slot(d, dev, 1);
+        if (slot != NULL && slot->pad_idx < 0) drm_tablet_register_device(d, dev);
+        if (slot == NULL || slot->pad_idx < 0) return;
+        uint32_t time = libinput_event_tablet_pad_get_time(pe);
+        drm_tablet_pad_sync_mode(d, slot, pe, time);
+        host_tablet_pad_enter(h, slot->pad_idx, time);
+        drm_tablet_pad_ring_event(h, slot->pad_idx,
+            (int)libinput_event_tablet_pad_get_ring_source(pe),
+            libinput_event_tablet_pad_get_ring_position(pe), time);
+        mark_dirty(h);
+        return;
+    }
+    case LIBINPUT_EVENT_TABLET_PAD_STRIP: {
+        struct libinput_event_tablet_pad *pe = libinput_event_get_tablet_pad_event(ev);
+        WmDrmTabletDev *slot = drm_tablet_dev_slot(d, dev, 1);
+        if (slot != NULL && slot->pad_idx < 0) drm_tablet_register_device(d, dev);
+        if (slot == NULL || slot->pad_idx < 0) return;
+        uint32_t time = libinput_event_tablet_pad_get_time(pe);
+        drm_tablet_pad_sync_mode(d, slot, pe, time);
+        host_tablet_pad_enter(h, slot->pad_idx, time);
+        drm_tablet_pad_strip_event(h, slot->pad_idx,
+            (int)libinput_event_tablet_pad_get_strip_source(pe),
+            libinput_event_tablet_pad_get_strip_position(pe), time);
         mark_dirty(h);
         return;
     }
@@ -1839,6 +2273,125 @@ uint32_t wmwl_test_drm_sort_paths(uint8_t *paths, size_t paths_len, uint32_t str
 
 uint32_t wmwl_test_drm_sort_paths_fallback(uint8_t *paths, size_t paths_len, uint32_t stride, uint32_t count) {
     return drm_sort_paths_apply(0, paths, paths_len, stride, count);
+}
+
+/* --- Tablet-v2 DRM translation test hooks ------------------------------- */
+
+int32_t wmwl_test_drm_tablet_tool_type(uint32_t li_type) {
+    return (int32_t)drm_tablet_tool_type_code(li_type);
+}
+
+uint32_t wmwl_test_drm_tablet_caps(uint32_t flags) {
+    return drm_tablet_caps_mask_flags(flags & 1u, (flags >> 1u) & 1u,
+        (flags >> 2u) & 1u, (flags >> 3u) & 1u, (flags >> 4u) & 1u, (flags >> 5u) & 1u);
+}
+
+int32_t wmwl_test_drm_tablet_unit(int32_t milli) {
+    return (int32_t)drm_tablet_unit_u32((double)milli / 1000.0);
+}
+
+int32_t wmwl_test_drm_tablet_axis_coord(int32_t layout_x, int32_t layout_len, int32_t milli) {
+    double x = 0.0, y = 0.0;
+    drm_tablet_axis_point(layout_x, 0, layout_len, 2, (double)milli / 1000.0, 0.0, &x, &y);
+    return (int32_t)(x >= 0.0 ? x + 0.5 : x - 0.5);
+}
+
+int32_t wmwl_test_drm_tablet_ring_angle(int32_t milli) {
+    return (int32_t)drm_tablet_ring_angle_fixed((double)milli / 1000.0);
+}
+
+int32_t wmwl_test_drm_tablet_strip_position(int32_t milli) {
+    return (int32_t)drm_tablet_strip_position_code((double)milli / 1000.0);
+}
+
+int32_t wmwl_test_drm_tablet_create_tool(int32_t tablet_idx, uint32_t li_type,
+                                         uint64_t serial, uint64_t tool_id,
+                                         uint32_t caps_flags) {
+    (void)tablet_idx;
+    uint32_t caps = drm_tablet_caps_mask_flags(caps_flags & 1u, (caps_flags >> 1u) & 1u,
+        (caps_flags >> 2u) & 1u, (caps_flags >> 3u) & 1u, (caps_flags >> 4u) & 1u,
+        (caps_flags >> 5u) & 1u);
+    return host_tablet_tool_add(&g_host, drm_tablet_tool_type_code(li_type),
+                                serial, tool_id, caps);
+}
+
+int32_t wmwl_test_drm_tablet_proximity(int32_t tool_idx, int32_t tablet_idx, int32_t inside,
+                                       int32_t nx_milli, int32_t ny_milli,
+                                       int32_t width, int32_t height, uint32_t time) {
+    WmwlHost *h = &g_host;
+    if (h->display == NULL) return 0;
+    double x = 0.0, y = 0.0;
+    drm_tablet_axis_point(0, 0, width, height, (double)nx_milli / 1000.0,
+                          (double)ny_milli / 1000.0, &x, &y);
+    h->pointer_x = x;
+    h->pointer_y = y;
+    if (inside) host_tablet_tool_proximity_in(h, tool_idx, tablet_idx, x, y, time);
+    else host_tablet_tool_proximity_out(h, tool_idx, time);
+    host_tablet_tool_frame(h, tool_idx, time);
+    return 1;
+}
+
+int32_t wmwl_test_drm_tablet_axis(int32_t tool_idx, int32_t nx_milli, int32_t ny_milli,
+                                  int32_t width, int32_t height, uint32_t time,
+                                  uint32_t flags, int32_t pressure_milli,
+                                  int32_t distance_milli, int32_t tilt_x, int32_t tilt_y,
+                                  int32_t rotation_milli, int32_t slider_milli,
+                                  int32_t wheel_milli, int32_t wheel_clicks) {
+    WmwlHost *h = &g_host;
+    if (h->display == NULL) return 0;
+    double x = 0.0, y = 0.0;
+    drm_tablet_axis_point(0, 0, width, height, (double)nx_milli / 1000.0,
+                          (double)ny_milli / 1000.0, &x, &y);
+    h->pointer_x = x;
+    h->pointer_y = y;
+    host_tablet_tool_motion(h, tool_idx, time, x, y);
+    drm_tablet_send_axes(h, tool_idx, time, flags,
+        drm_tablet_unit_u32((double)pressure_milli / 1000.0),
+        drm_tablet_unit_u32((double)distance_milli / 1000.0),
+        drm_tablet_deg_fixed((double)tilt_x),
+        drm_tablet_deg_fixed((double)tilt_y),
+        drm_tablet_deg_fixed((double)rotation_milli / 1000.0),
+        drm_tablet_slider_i32((double)slider_milli / 1000.0),
+        drm_tablet_deg_fixed((double)wheel_milli / 1000.0), wheel_clicks);
+    return 1;
+}
+
+int32_t wmwl_test_drm_tablet_tip(int32_t tool_idx, int32_t down, uint32_t time) {
+    if (g_host.display == NULL) return 0;
+    drm_tablet_tip_event(&g_host, tool_idx, down, time);
+    return 1;
+}
+
+int32_t wmwl_test_drm_tablet_button(int32_t tool_idx, uint32_t button, int32_t pressed,
+                                    uint32_t time) {
+    if (g_host.display == NULL) return 0;
+    drm_tablet_button_event(&g_host, tool_idx, button, pressed, time);
+    return 1;
+}
+
+int32_t wmwl_test_drm_tablet_pad_button(int32_t pad_idx, uint32_t button, int32_t pressed,
+                                        uint32_t time) {
+    if (g_host.display == NULL) return 0;
+    host_tablet_pad_button(&g_host, pad_idx, time, button, pressed);
+    return 1;
+}
+
+int32_t wmwl_test_drm_tablet_pad_ring(int32_t pad_idx, int32_t pos_milli, uint32_t time) {
+    if (g_host.display == NULL) return 0;
+    drm_tablet_pad_ring_event(&g_host, pad_idx, 2, (double)pos_milli / 1000.0, time);
+    return 1;
+}
+
+int32_t wmwl_test_drm_tablet_pad_strip(int32_t pad_idx, int32_t pos_milli, uint32_t time) {
+    if (g_host.display == NULL) return 0;
+    drm_tablet_pad_strip_event(&g_host, pad_idx, 2, (double)pos_milli / 1000.0, time);
+    return 1;
+}
+
+int32_t wmwl_test_drm_tablet_pad_mode(int32_t pad_idx, int32_t mode, uint32_t time) {
+    if (g_host.display == NULL) return 0;
+    host_tablet_pad_mode(&g_host, pad_idx, time, (uint32_t)mode);
+    return 1;
 }
 
 /* --- wp_drm_lease_v1 hardware bridge (TODO(hw): untested without KMS) ---- */

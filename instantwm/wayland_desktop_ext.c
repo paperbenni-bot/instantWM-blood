@@ -1244,7 +1244,37 @@ typedef struct WmwlToplevelDrag {
     int32_t offset_x, offset_y;
     int started;
     int ended;
+    /* WM handshake: notified start, acknowledged mode (0 host direct,
+     * 1 floating WM drag, 2 tiled WM drag) and terminal event sent. */
+    int wm_notified;
+    int wm_ack;
+    int wm_finished;
 } WmwlToplevelDrag;
+
+#define WM_XDG_DRAG_START_DIRECTION 0x100u
+
+static void toplevel_drag_push_move_event(WmwlHost *h, uint32_t win,
+                                          int32_t x, int32_t y) {
+    if (h == NULL) return;
+    WmwlEvent ev = event_new(WM_EVENT_CLIENT_MESSAGE, win);
+    ev.x = x;
+    ev.y = y;
+    ev.data[0] = WM_CLIENT_MSG_NET_WM_MOVERESIZE;
+    ev.data[1] = (int64_t)WM_XDG_DRAG_START_DIRECTION;
+    ev.data[2] = 1;
+    push_event(h, ev);
+}
+
+static void toplevel_drag_push_release(WmwlHost *h, uint32_t win, uint32_t code) {
+    if (h == NULL) return;
+    WmwlEvent ev = event_new(WM_EVENT_BUTTON_RELEASE, win);
+    ev.x = (int32_t)h->pointer_x;
+    ev.y = (int32_t)h->pointer_y;
+    ev.code = code;
+    ev.mods = x11_mods_of(h->xkb_state);
+    ev.serial = wl_display_next_serial(h->display);
+    push_event(h, ev);
+}
 
 static struct wl_list g_toplevel_drags;
 static int g_toplevel_drags_ready;
@@ -1265,6 +1295,14 @@ static WmwlToplevelDrag *toplevel_drag_for_source(WmwlDataSource *src) {
 }
 
 static void toplevel_drag_clear_toplevel(WmwlToplevelDrag *drag) {
+    /* Losing the attached toplevel (unmap/destroy/source loss) while a WM
+     * drag is active cancels the runtime capture instead of committing it. */
+    if (drag->toplevel != NULL && drag->wm_notified && !drag->wm_finished) {
+        WmwlHost *h = drag->toplevel->host;
+        if (h != NULL)
+            toplevel_drag_push_release(h, drag->toplevel->id, WM_XDG_DRAG_CANCEL_CODE);
+        drag->wm_finished = 1;
+    }
     drag->toplevel = NULL;
     drag->offset_x = 0;
     drag->offset_y = 0;
@@ -1410,13 +1448,19 @@ void toplevel_drag_drag_started(WmwlHost *h, WmwlDataSource *src) {
     if (drag == NULL) return;
     drag->started = 1;
     drag->ended = 0;
+    drag->wm_notified = 0;
+    drag->wm_ack = 0;
+    drag->wm_finished = 0;
     toplevel_drag_sync(h);
 }
 
 void toplevel_drag_drag_ended(WmwlHost *h, WmwlDataSource *src) {
-    (void)h;
     WmwlToplevelDrag *drag = toplevel_drag_for_source(src);
     if (drag == NULL) return;
+    if (h != NULL && drag->toplevel != NULL && drag->wm_notified && !drag->wm_finished) {
+        toplevel_drag_push_release(h, drag->toplevel->id, WM_XDG_DRAG_DROP_CODE);
+        drag->wm_finished = 1;
+    }
     drag->ended = 1;
     toplevel_drag_clear_toplevel(drag);
 }
@@ -1436,6 +1480,18 @@ void toplevel_drag_sync(WmwlHost *h) {
         if (!active || drag->ended || drag->toplevel == NULL) continue;
         WmwlSurface *s = drag->toplevel;
         if (!s->wm_mapped || s->xdg_toplevel == NULL || s->role != WM_ROLE_TOPLEVEL) continue;
+        if (h->toplevel_drag_wm_enabled && !drag->wm_notified) {
+            /* Ask Blood to own the drag before touching geometry. During the
+             * round-trip the surface stays where the WM model placed it. */
+            drag->wm_notified = 1;
+            drag->wm_ack = 0;
+            toplevel_drag_push_move_event(h, s->id, drag->offset_x, drag->offset_y);
+            continue;
+        }
+        if (h->toplevel_drag_wm_enabled && drag->wm_notified && drag->wm_ack == 0)
+            continue;
+        if (drag->wm_ack == 1)
+            continue; /* WM float drag drives geometry through Configure */
         int32_t nx = (int32_t)h->pointer_x - drag->offset_x;
         int32_t ny = (int32_t)h->pointer_y - drag->offset_y;
         if (s->sx != nx || s->sy != ny) {
@@ -1444,6 +1500,27 @@ void toplevel_drag_sync(WmwlHost *h) {
             mark_dirty(h);
         }
     }
+}
+
+int32_t wmwl_toplevel_drag_enable(uint64_t handle, int32_t on) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    h->toplevel_drag_wm_enabled = on != 0;
+    return 1;
+}
+
+int32_t wmwl_toplevel_drag_ack(uint64_t handle, int32_t mode) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || !g_toplevel_drags_ready) return 0;
+    int found = 0;
+    WmwlToplevelDrag *drag;
+    wl_list_for_each(drag, &g_toplevel_drags, link) {
+        if (!drag->wm_notified || drag->wm_finished || drag->toplevel == NULL) continue;
+        drag->wm_ack = mode;
+        found = 1;
+    }
+    if (found && mode == 0) toplevel_drag_sync(h);
+    return found;
 }
 
 int toplevel_drag_surface_excluded(WmwlHost *h, WmwlSurface *s) {

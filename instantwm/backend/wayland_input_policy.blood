@@ -1,0 +1,88 @@
+namespace instantwm
+
+// Wayland input policy layer: bridges the Blood runtime's touch capture and
+// xdg-toplevel-drag WM handshake to the C host (wayland_touch.c /
+// wayland_desktop_ext.c). The host emits normal BackendEvents (TouchBegin and
+// pseudo button releases/motion); this layer owns the direct host calls that
+// need a live Wayland host handle.
+
+/// Wire record mirrored by WmwlTouchPending in wayland_host.h.
+@repr(C) @derive(Copy)
+pub struct WmwlTouchPendingWire {
+    pub slot: i32,
+    pub x: i32,
+    pub y: i32,
+    pub win: u32,
+    pub flags: u32,
+}
+
+pub fn WmwlTouchPendingWire.zero() -> WmwlTouchPendingWire {
+    WmwlTouchPendingWire { slot: 0i32, x: 0i32, y: 0i32, win: 0u32, flags: 0u32 }
+}
+
+/// Host touch/drag handshake entry points. Kept separate from WlHost so the
+/// read-only backend/wayland.blood declaration stays untouched.
+extern service WlInputHost {
+    fn touch_enable(handle: u64, on: i32) -> i32 = "wmwl_touch_enable"
+    fn touch_pending_take(handle: u64, win: u32, mut out: WmwlTouchPendingWire) -> i32 = "wmwl_touch_pending_take"
+    fn touch_verdict(handle: u64, slot: i32, outcome: i32) -> i32 = "wmwl_touch_verdict"
+    fn toplevel_drag_enable(handle: u64, on: i32) -> i32 = "wmwl_toplevel_drag_enable"
+    fn toplevel_drag_ack(handle: u64, mode: i32) -> i32 = "wmwl_toplevel_drag_ack"
+}
+
+pub const WM_TOUCH_PENDING_OVER_BORDER: u32 = 1u32
+pub const WM_TOUCH_PENDING_AUTO_DELIVER: u32 = 2u32
+pub const WM_TOUCH_PENDING_OTHER_CLAIMED: u32 = 4u32
+pub const WM_TOUCH_PENDING_BAR: u32 = 8u32
+
+/// Select the backend-neutral target for a pending host touch.
+pub fn touch_pending_from_wire(w: WmwlTouchPendingWire) -> TouchPending {
+    let target = if w.flags & WM_TOUCH_PENDING_BAR != 0u32 {
+        ButtonTarget.Bar(w.win)
+    } else if w.win == 0u32 {
+        ButtonTarget.Root
+    } else {
+        ButtonTarget.Client(w.win)
+    };
+    TouchPending {
+        slot: w.slot,
+        x: w.x,
+        y: w.y,
+        target,
+        win: w.win,
+        over_border: w.flags & WM_TOUCH_PENDING_OVER_BORDER != 0u32,
+        other_claimed: w.flags & WM_TOUCH_PENDING_OTHER_CLAIMED != 0u32,
+        auto_deliver: w.flags & WM_TOUCH_PENDING_AUTO_DELIVER != 0u32,
+    }
+}
+
+/// Enable deferred WM touch claim and the xdg-toplevel-drag handshake on the
+/// host for this session. Host-only tests that skip the policy layer keep the
+/// legacy immediate delivery / direct-relocation paths.
+fn wayland_input_policy_init(handle: u64) -> u64 needs { WlInputHost } {
+    let touch = WlInputHost.touch_enable(handle, 1i32)
+    let drag = WlInputHost.toplevel_drag_enable(handle, 1i32)
+    if touch == 1i32 && drag == 1i32 { 1u64 } else { 0u64 }
+}
+
+pub layer WaylandInputPolicy(handle: u64): Backend needs { Backend, WlInputHost } {
+    let enabled: u64 = wayland_input_policy_init(handle)
+
+    fn touch_pending(win: u32) -> Option<TouchPending> {
+        let w = WmwlTouchPendingWire.zero()
+        if WlInputHost.touch_pending_take(handle, win, mut w) != 1i32 {
+            return Option<TouchPending>.None
+        }
+        Option<TouchPending>.Some(touch_pending_from_wire(w))
+    }
+
+    fn touch_verdict(slot: i32, outcome: u32) {
+        let _ = WlInputHost.touch_verdict(handle, slot, outcome.to_i32())
+    }
+
+    fn toplevel_drag_ack(mode: u32) {
+        let _ = WlInputHost.toplevel_drag_ack(handle, mode.to_i32())
+    }
+
+    ..
+}

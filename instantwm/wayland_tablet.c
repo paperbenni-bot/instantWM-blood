@@ -74,6 +74,9 @@ typedef struct TabletPadDev {
     char path[256];
     uint32_t buttons;
     int has_ring, has_strip, has_dial;
+    uint32_t modes_count;
+    uint32_t group_buttons[32];
+    uint32_t group_button_count;
     int tablet_idx;
     uint32_t focus_surface_id;
     struct wl_client *focus_client;
@@ -404,13 +407,20 @@ static void pad_send_full(int idx, struct wl_resource *pad_res) {
         zwp_tablet_pad_v2_send_group(pad_res, group);
         struct wl_array buttons;
         wl_array_init(&buttons);
-        for (uint32_t i = 0; i < pad->buttons; i++) {
-            uint32_t *p = wl_array_add(&buttons, sizeof *p);
-            if (p != NULL) *p = i;
+        if (pad->group_button_count > 0u) {
+            for (uint32_t i = 0; i < pad->group_button_count; i++) {
+                uint32_t *p = wl_array_add(&buttons, sizeof *p);
+                if (p != NULL) *p = pad->group_buttons[i];
+            }
+        } else {
+            for (uint32_t i = 0; i < pad->buttons; i++) {
+                uint32_t *p = wl_array_add(&buttons, sizeof *p);
+                if (p != NULL) *p = i;
+            }
         }
         zwp_tablet_pad_group_v2_send_buttons(group, &buttons);
         wl_array_release(&buttons);
-        zwp_tablet_pad_group_v2_send_modes(group, 1);
+        zwp_tablet_pad_group_v2_send_modes(group, pad->modes_count > 0u ? pad->modes_count : 1u);
         if (pad->has_ring) {
             TabletResLink *rlk = tablet_link_new(cl, ver, &zwp_tablet_pad_ring_v2_interface,
                                                  &pad_ring_impl, idx, &pad->ring_res);
@@ -532,6 +542,24 @@ int32_t host_tablet_pad_add(WmwlHost *h, const char *path, uint32_t buttons,
     return idx;
 }
 
+void host_tablet_remove(WmwlHost *h, int idx) {
+    (void)h;
+    if (idx < 0 || idx >= g_tablet.tablet_count) return;
+    tablet_device_broadcast_removed(idx);
+}
+
+void host_tablet_tool_remove(WmwlHost *h, int idx) {
+    (void)h;
+    if (idx < 0 || idx >= g_tablet.tool_count) return;
+    tablet_tool_broadcast_removed(idx);
+}
+
+void host_tablet_pad_remove(WmwlHost *h, int idx) {
+    (void)h;
+    if (idx < 0 || idx >= g_tablet.pad_count) return;
+    tablet_pad_broadcast_removed(idx);
+}
+
 /* --- tool event delivery ------------------------------------------------- */
 
 static WmwlSurface *tablet_tool_target_surface(WmwlHost *h, double x, double y) {
@@ -591,7 +619,11 @@ void host_tablet_tool_proximity_in(WmwlHost *h, int tool_idx, int tablet_idx,
     tool->last_time = time;
     tool->proximity_pending = 0;
     WmwlSurface *target = tablet_tool_target_surface(h, x, y);
-    if (target == NULL) return;
+    if (target == NULL) {
+        /* Keep the tool tracked until motion reaches a client surface. */
+        tool->proximity_pending = 1;
+        return;
+    }
     tablet_tool_send_proximity_in(tool_idx, target);
 }
 
@@ -805,13 +837,32 @@ void host_tablet_pad_dial_frame(WmwlHost *h, int pad_idx, uint32_t time) {
     wl_list_for_each(lk, &g_tablet.pads[pad_idx].dial_res, link)
         zwp_tablet_pad_dial_v2_send_frame(lk->resource, time);
 }
-void host_tablet_pad_enter(WmwlHost *h, int pad_idx, uint32_t time) {
+void host_tablet_pad_leave(WmwlHost *h, int pad_idx, uint32_t time) {
     (void)time;
+    if (h == NULL) h = g_tablet.host;
+    if (h == NULL || pad_idx < 0 || pad_idx >= g_tablet.pad_count) return;
+    TabletPadDev *pad = &g_tablet.pads[pad_idx];
+    WmwlSurface *s = pad->focus_surface_id != 0u
+        ? surface_by_id(h, pad->focus_surface_id) : NULL;
+    if (s != NULL && s->resource != NULL) {
+        uint32_t serial = wl_display_next_serial(h->display);
+        TabletResLink *lk;
+        wl_list_for_each(lk, &pad->res, link) {
+            if (lk->client != pad->focus_client) continue;
+            zwp_tablet_pad_v2_send_leave(lk->resource, serial, s->resource);
+        }
+    }
+    pad->focus_surface_id = 0;
+    pad->focus_client = NULL;
+}
+void host_tablet_pad_enter(WmwlHost *h, int pad_idx, uint32_t time) {
     if (h == NULL || pad_idx < 0 || pad_idx >= g_tablet.pad_count) return;
     WmwlSurface *s = h->focused;
     if (s == NULL || s->resource == NULL) return;
     TabletPadDev *pad = &g_tablet.pads[pad_idx];
     struct wl_client *cl = surface_client(s);
+    if (pad->focus_surface_id == s->id && pad->focus_client == cl) return;
+    if (pad->focus_surface_id != 0u) host_tablet_pad_leave(h, pad_idx, time);
     uint32_t serial = wl_display_next_serial(h->display);
     TabletResLink *lk;
     wl_list_for_each(lk, &pad->res, link) {
@@ -822,21 +873,6 @@ void host_tablet_pad_enter(WmwlHost *h, int pad_idx, uint32_t time) {
     }
     pad->focus_surface_id = s->id;
     pad->focus_client = cl;
-}
-void host_tablet_pad_leave(WmwlHost *h, int pad_idx, uint32_t time) {
-    (void)h; (void)time;
-    if (pad_idx < 0 || pad_idx >= g_tablet.pad_count) return;
-    TabletPadDev *pad = &g_tablet.pads[pad_idx];
-    WmwlSurface *s = surface_by_id(g_tablet.host, pad->focus_surface_id);
-    if (s == NULL || s->resource == NULL) return;
-    uint32_t serial = wl_display_next_serial(g_tablet.host->display);
-    TabletResLink *lk;
-    wl_list_for_each(lk, &pad->res, link) {
-        if (lk->client != pad->focus_client) continue;
-        zwp_tablet_pad_v2_send_leave(lk->resource, serial, s->resource);
-    }
-    pad->focus_surface_id = 0;
-    pad->focus_client = NULL;
 }
 void host_tablet_pad_mode(WmwlHost *h, int pad_idx, uint32_t time, uint32_t mode) {
     if (h == NULL || pad_idx < 0 || pad_idx >= g_tablet.pad_count) return;
@@ -1044,7 +1080,13 @@ static void parent_tool_button(void *data, struct zwp_tablet_tool_v2 *t,
 }
 static void parent_tool_frame(void *data, struct zwp_tablet_tool_v2 *t, uint32_t time) {
     (void)t; int idx = (int)(intptr_t)data;
-    if (idx >= 0 && idx < TABLET_MAX_TOOLS) host_tablet_tool_frame(&g_host, idx, time);
+    if (idx < 0 || idx >= TABLET_MAX_TOOLS) return;
+    TabletToolDev *tool = &g_tablet.tools[idx];
+    if (tool->proximity_pending) {
+        host_tablet_tool_motion(&g_host, idx, time,
+                                g_host.pointer_x, g_host.pointer_y);
+    }
+    host_tablet_tool_frame(&g_host, idx, time);
 }
 static const struct zwp_tablet_tool_v2_listener parent_tool_listener = {
     .type = parent_tool_type,
@@ -1202,10 +1244,19 @@ static void parent_group_dial(void *data, struct zwp_tablet_pad_group_v2 *g,
 }
 static void parent_group_buttons(void *data, struct zwp_tablet_pad_group_v2 *g,
                                  struct wl_array *buttons) {
-    (void)data; (void)g; (void)buttons;
+    (void)g; int idx = (int)(intptr_t)data;
+    if (idx < 0 || idx >= TABLET_MAX_PADS || buttons == NULL) return;
+    TabletPadDev *pad = &g_tablet.pads[idx];
+    pad->group_button_count = 0;
+    uint32_t *b;
+    wl_array_for_each(b, buttons) {
+        if (pad->group_button_count < 32u) pad->group_buttons[pad->group_button_count++] = *b;
+    }
 }
 static void parent_group_modes(void *data, struct zwp_tablet_pad_group_v2 *g, uint32_t modes) {
-    (void)data; (void)g; (void)modes;
+    (void)g; int idx = (int)(intptr_t)data;
+    if (idx < 0 || idx >= TABLET_MAX_PADS) return;
+    g_tablet.pads[idx].modes_count = modes;
 }
 static void parent_group_done(void *data, struct zwp_tablet_pad_group_v2 *g) {
     (void)data; (void)g;

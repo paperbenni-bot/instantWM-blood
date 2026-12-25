@@ -1,0 +1,208 @@
+namespace instantwm
+
+// Touch claim policy and pseudo-button vocabulary shared with the Wayland
+// host. The host defers a contact on WM-owned chrome until the runtime decides
+// whether to deliver it as native wl_touch (or pointer emulation), consume it,
+// or capture it as a WM drag/gesture.
+
+/// Pseudo evdev/button codes for WM-owned touch and xdg-toplevel-drag
+/// transport. Values stay below BTN_MOUSE so the backend button translation
+/// passes them through: 251 touch up (mapped to left button 1 on release),
+/// 252 touch cancel, 253 xdg-toplevel-drag drop, 254 drag cancel.
+pub const TOUCH_RELEASE_UP_BUTTON: u8 = 251u8
+pub const TOUCH_RELEASE_CANCEL_BUTTON: u8 = 252u8
+pub const XDG_DRAG_BUTTON: u8 = 253u8
+pub const XDG_DRAG_CANCEL_BUTTON: u8 = 254u8
+
+/// Pre-action routing of a pending touch-down.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum TouchClaimRoute {
+    /// Native client touch or pointer-button emulation.
+    Deliver,
+    /// WM consumes the contact without a drag capture.
+    Consumed,
+    /// A capture is known to start (overview card / sidebar strip).
+    Captured,
+    /// Target may start a drag; the runtime checks after dispatching the press.
+    Inspect,
+}
+
+/// Classify a pending touch contact before running the runtime press glue.
+/// Only one contact owns the WM gesture; extra contacts and layer/popup/lock
+/// deliveries remain native.
+pub fn touch_claim_route(
+    p: TouchPending, overview: bool, sidebar_hit: bool,
+) -> TouchClaimRoute {
+    if p.auto_deliver || p.other_claimed { return .Deliver }
+    match p.target.clone() {
+        .Bar(_) => .Inspect,
+        .Client(_) => {
+            if overview {
+                .Captured
+            } else if p.over_border {
+                .Inspect
+            } else {
+                .Deliver
+            }
+        }
+        .Root => {
+            if overview {
+                .Consumed
+            } else if sidebar_hit {
+                .Captured
+            } else {
+                .Consumed
+            }
+        }
+    }
+}
+
+/// Pseudo direction carried in a Wayland client-message moveresize event to
+/// start the xdg-toplevel-drag WM handshake (normal EWMH directions are 0..11).
+pub const MOVERESIZE_XDG_TOPLEVEL_DRAG: u32 = 0x100u32;
+
+/// Start a WM move drag for an xdg-toplevel-drag attached window. The host
+/// defers direct relocation until toplevel_drag_ack: mode 1 suppresses host
+/// positioning (float drag drives Configure), mode 2 lets the host follow the
+/// pointer while the tiled-tree preview is planned, mode 0 keeps the legacy
+/// host direct-move fallback for unmanaged/unsupported surfaces.
+pub fn xdg_toplevel_drag_start(
+    mut rt: Runtime, win: u32, offset_x: i32, offset_y: i32,
+) -> Vec<Effect> needs { Backend } {
+    let c = match managed_client_of(rt.state.model, win) {
+        .Some(c) => c,
+        .None => { Backend.toplevel_drag_ack(0u32); return [] }
+    }
+    if pointer_gesture_active(rt) || rt.state.mode == .Overview
+        || ClientMode.is_true_fullscreen(c.mode) {
+        Backend.toplevel_drag_ack(0u32)
+        return []
+    }
+    match c.scratchpad.clone() {
+        .Some(sp) => if sp.direction.is_some() {
+            Backend.toplevel_drag_ack(0u32)
+            return []
+        },
+        .None => {}
+    }
+    let fx: Vec<Effect> = []
+    for e in hover_focus_raise(mut rt, win).view_of() { fx.push(e.clone()) }
+    for e in reset_snap(mut rt.state.model, win).view_of() { fx.push(e.clone()) }
+    let c = match managed_client_of(rt.state.model, win) {
+        .Some(c) => c,
+        .None => { Backend.toplevel_drag_ack(0u32); return fx }
+    }
+    let geo = c.geo
+    let border = drag_border_width(c)
+    let mon_id = match Model.monitor_of_client(rt.state.model, win) {
+        .Some(id) => id,
+        .None => { Backend.toplevel_drag_ack(0u32); return fx }
+    }
+    let tiled_presentation = match drag_view_of(rt.state, mon_id) {
+        .Some(v) => v.1.presentation == .Tiled,
+        .None => false,
+    }
+    if ClientMode.is_normal_tiling(c.mode) && tiled_presentation {
+        match tiled_move_begin(rt.state, win, XDG_DRAG_BUTTON, Point { x: offset_x, y: offset_y }) {
+            .Some(d0) => {
+                let d = d0
+                d.xdg_drag = true
+                d.offset_x = offset_x
+                d.offset_y = offset_y
+                rt.tiled_move = Option<TiledMoveDrag>.Some(move d)
+                clear_hover_offer(mut rt)
+                let _ = pointer_grab_begin(mut rt)
+                set_pointer_cursor(mut rt, CURSOR_GRABBING)
+                Backend.toplevel_drag_ack(2u32)
+                return fx
+            }
+            .None => {}
+        }
+    }
+    if !ClientMode.is_normal_floating(c.mode) {
+        for e in promote_floating_keep_rect(mut rt.state.model, win, geo).view_of() {
+            fx.push(e.clone())
+        }
+    }
+    let start = Point { x: geo.x + offset_x + border, y: geo.y + offset_y + border }
+    match float_drag_begin(rt.state, win, XDG_DRAG_BUTTON, FloatDragKind.Move, start) {
+        .Some(d) => {
+            rt.float_drag = Option<FloatDrag>.Some(d)
+            clear_hover_offer(mut rt)
+            let shape = float_drag_cursor(d)
+            set_pointer_cursor(mut rt, shape)
+            Backend.grab_drag_pointer(shape)
+            Backend.toplevel_drag_ack(1u32)
+        }
+        .None => Backend.toplevel_drag_ack(0u32),
+    }
+    fx
+}
+
+/// Finish or cancel an xdg-toplevel-drag WM handshake. A tiled drag over a
+/// tiled target commits the tree insertion (reorder); dropping anywhere else
+/// promotes to floating at pointer - offset and persists that rect. Cancel
+/// keeps the last free position for floating drags and lets the layout pass
+/// restore a tiled source (matching host auto-detach semantics).
+pub fn finish_xdg_toplevel_drag(
+    mut rt: Runtime, x: i32, y: i32, cancelled: bool,
+) -> Vec<Effect> needs { Backend } {
+    if rt.float_drag is .Some(d0) {
+        let d = match rt.float_drag { .Some(d) => d, .None => return [] }
+        if d.button != XDG_DRAG_BUTTON { return [] }
+        if cancelled {
+            let win = d.win
+            rt.float_drag = Option<FloatDrag>.None
+            Backend.ungrab_drag_pointer()
+            persist_floating_geometry(mut rt.state.model, win)
+            if !pointer_gesture_active(rt) { restore_pointer_cursor(mut rt) }
+            rt.dirty_bar = true
+            return []
+        }
+        match finish_float_drag(mut rt, XDG_DRAG_BUTTON, x, y) {
+            .Some(out) => return out,
+            .None => return [],
+        }
+    }
+    let tiled = match rt.tiled_move.clone() {
+        .Some(d) => d,
+        .None => return [],
+    };
+    if !tiled.xdg_drag || tiled.button != XDG_DRAG_BUTTON { return [] }
+    if cancelled {
+        rt.tiled_move = Option<TiledMoveDrag>.None
+        update_layout_preview_animated(mut rt, Option<Rect>.None, false)
+        pointer_grab_end(mut rt)
+        if !pointer_gesture_active(rt) { restore_pointer_cursor(mut rt) }
+        rt.dirty_layout = true
+        rt.dirty_bar = true
+        return []
+    }
+    if tiled.target.is_some() {
+        match finish_direct_tiled_move(mut rt, XDG_DRAG_BUTTON, x, y) {
+            .Some(out) => return out,
+            .None => return [],
+        }
+    }
+    let win = tiled.win
+    let offset_x = tiled.offset_x
+    let offset_y = tiled.offset_y
+    rt.tiled_move = Option<TiledMoveDrag>.None
+    update_layout_preview_animated(mut rt, Option<Rect>.None, false)
+    pointer_grab_end(mut rt)
+    if !pointer_gesture_active(rt) { restore_pointer_cursor(mut rt) }
+    let (border, size) = match managed_client_of(rt.state.model, win) {
+        .Some(c) => (drag_border_width(c), Size { w: c.geo.w, h: c.geo.h }),
+        .None => return [],
+    };
+    let rect = Rect {
+        x: x - offset_x - border,
+        y: y - offset_y - border,
+        w: if size.w >= 1 { size.w } else { 1 },
+        h: if size.h >= 1 { size.h } else { 1 },
+    }
+    let out = commit_xdg_floating_drop(mut rt.state.model, win, rect)
+    rt.dirty_layout = true
+    rt.dirty_bar = true
+    out
+}

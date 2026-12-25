@@ -1,0 +1,402 @@
+namespace instantwm
+
+// Tests for the WM touch capture handshake, xdg-toplevel-drag WM handshake and
+// DRM/libinput tablet translation policy. Pure policy tests run in the VM;
+// the native hooks drive the headless C host and in-process libwayland
+// clients without a parent compositor.
+
+extern service WlInputTestHost {
+    fn test_touch_wm(handle: u64) -> i32 = "wmwl_test_touch_wm"
+    fn test_toplevel_drag_wm(handle: u64) -> i32 = "wmwl_test_toplevel_drag_wm"
+    fn test_tablet_drm(handle: u64) -> i32 = "wmwl_test_tablet_drm"
+    fn test_drm_tablet_tool_type(li_type: u32) -> i32 = "wmwl_test_drm_tablet_tool_type"
+    fn test_drm_tablet_caps(flags: u32) -> u32 = "wmwl_test_drm_tablet_caps"
+    fn test_drm_tablet_unit(milli: i32) -> i32 = "wmwl_test_drm_tablet_unit"
+    fn test_drm_tablet_axis_coord(layout_x: i32, layout_len: i32, milli: i32) -> i32 = "wmwl_test_drm_tablet_axis_coord"
+    fn test_drm_tablet_ring_angle(milli: i32) -> i32 = "wmwl_test_drm_tablet_ring_angle"
+    fn test_drm_tablet_strip_position(milli: i32) -> i32 = "wmwl_test_drm_tablet_strip_position"
+}
+
+fn touch_test_pending(win: u32, flags: u32) -> TouchPending {
+    let target = if flags & WM_TOUCH_PENDING_BAR != 0u32 {
+        ButtonTarget.Bar(win)
+    } else if win == 0u32 {
+        ButtonTarget.Root
+    } else {
+        ButtonTarget.Client(win)
+    };
+    TouchPending {
+        slot: 1i32, x: 10i32, y: 20i32, target, win,
+        over_border: flags & WM_TOUCH_PENDING_OVER_BORDER != 0u32,
+        other_claimed: flags & WM_TOUCH_PENDING_OTHER_CLAIMED != 0u32,
+        auto_deliver: flags & WM_TOUCH_PENDING_AUTO_DELIVER != 0u32,
+    }
+}
+
+test "touch claim routing keeps client interior native and claims WM chrome" {
+    // Client content without overview is delivered as native touch.
+    let client = touch_test_pending(42u32, 0u32)
+    assert touch_claim_route(client, false, false) == TouchClaimRoute.Deliver
+    // Overview cards are captured; overview root clicks are consumed.
+    assert touch_claim_route(client, true, false) == TouchClaimRoute.Captured
+    let root = touch_test_pending(0u32, 0u32)
+    assert touch_claim_route(root, true, false) == TouchClaimRoute.Consumed
+    assert touch_claim_route(root, false, true) == TouchClaimRoute.Captured
+    assert touch_claim_route(root, false, false) == TouchClaimRoute.Consumed
+    // Border ring, bar cells and bottom-bar/bar surfaces inspect drags.
+    let border = touch_test_pending(42u32, WM_TOUCH_PENDING_OVER_BORDER)
+    assert touch_claim_route(border, false, false) == TouchClaimRoute.Inspect
+    let bar = touch_test_pending(900u32, WM_TOUCH_PENDING_BAR)
+    assert touch_claim_route(bar, false, false) == TouchClaimRoute.Inspect
+    // Layer/popup/lock deliveries and extra contacts stay native.
+    let auto = touch_test_pending(43u32, WM_TOUCH_PENDING_AUTO_DELIVER)
+    assert touch_claim_route(auto, true, true) == TouchClaimRoute.Deliver
+    let extra = touch_test_pending(42u32, WM_TOUCH_PENDING_OTHER_CLAIMED)
+    assert touch_claim_route(extra, false, false) == TouchClaimRoute.Deliver
+    assert TOUCH_RELEASE_UP_BUTTON == 251u8
+    assert TOUCH_RELEASE_CANCEL_BUTTON == 252u8
+    assert XDG_DRAG_BUTTON == 253u8
+    assert XDG_DRAG_CANCEL_BUTTON == 254u8
+}
+
+test "drm tablet tool type and capability mapping matches protocol enums" {
+    assert drm_tablet_tool_type(LIBINPUT_TABLET_TOOL_PEN) == 0x140u32
+    assert drm_tablet_tool_type(LIBINPUT_TABLET_TOOL_ERASER) == 0x141u32
+    assert drm_tablet_tool_type(LIBINPUT_TABLET_TOOL_BRUSH) == 0x142u32
+    assert drm_tablet_tool_type(LIBINPUT_TABLET_TOOL_PENCIL) == 0x143u32
+    assert drm_tablet_tool_type(LIBINPUT_TABLET_TOOL_AIRBRUSH) == 0x144u32
+    assert drm_tablet_tool_type(LIBINPUT_TABLET_TOOL_MOUSE) == 0x146u32
+    assert drm_tablet_tool_type(LIBINPUT_TABLET_TOOL_LENS) == 0x147u32
+    // Unknown/totem tools fall back to pen rather than dropping the event.
+    assert drm_tablet_tool_type(LIBINPUT_TABLET_TOOL_TOTEM) == 0x140u32
+    assert drm_tablet_caps_mask(true, false, false, false, false, false) == (1u32 << 1u32)
+    assert drm_tablet_caps_mask(false, true, true, false, false, false)
+        == ((1u32 << 2u32) | (1u32 << 3u32))
+    assert drm_tablet_caps_mask(false, false, false, true, true, true)
+        == ((1u32 << 4u32) | (1u32 << 5u32) | (1u32 << 6u32))
+}
+
+test "drm tablet normalized axes map to protocol values and layout coords" {
+    assert drm_tablet_unit_value(0) == 0u32
+    assert drm_tablet_unit_value(500) == 32768u32
+    assert drm_tablet_unit_value(1000) == 65535u32
+    assert drm_tablet_unit_value(-50) == 0u32
+    assert drm_tablet_unit_value(1200) == 65535u32
+    assert drm_tablet_axis_coord(10, 100, 500) == 60i32
+    assert drm_tablet_axis_coord(10, 100, 0) == 10i32
+    assert drm_tablet_axis_coord(10, 100, 1000) == 109i32
+    assert drm_tablet_axis_coord(-20, 100, 1000) == 79i32
+    assert drm_tablet_axis_coord(0, 1, 1000) == 1i32
+    let p = drm_tablet_axis_point(Rect { x: 100i32, y: 20i32, w: 160i32, h: 140i32 }, 500, 250)
+    assert p == Point { x: 180i32, y: 55i32 }
+    assert drm_tablet_ring_angle_fixed(500) == 46080i32
+    assert drm_tablet_ring_angle_fixed(1000) == 92160i32
+    assert drm_tablet_ring_angle_fixed(-10) == 0i32
+    assert drm_tablet_strip_position(500) == 32768u32
+    assert drm_tablet_pad_source(1u32) == 1u32
+    assert drm_tablet_pad_source(2u32) == 1u32
+}
+
+test "wayland WM touch handshake claims chrome and keeps client touch delivery" {
+    provide { WlHost, WlInputTestHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlInputTestHost.test_touch_wm(h)
+        if rc < 0i32 { return }
+        assert rc == 1i32
+    }
+}
+
+test "wayland xdg toplevel drag handshake suppresses host relocation after ack" {
+    provide { WlHost, WlInputTestHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlInputTestHost.test_toplevel_drag_wm(h)
+        if rc < 0i32 { return }
+        assert rc == 1i32
+    }
+}
+
+test "wayland DRM tablet translation reaches tablet-v2 clients" {
+    provide { WlHost, WlInputTestHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        let rc = WlInputTestHost.test_tablet_drm(h)
+        if rc < 0i32 { return }
+        assert rc == 1i32
+        // Cross-check the C reference helpers against the pure policy.
+        assert WlInputTestHost.test_drm_tablet_tool_type(LIBINPUT_TABLET_TOOL_PEN) == 0x140i32
+        assert WlInputTestHost.test_drm_tablet_tool_type(LIBINPUT_TABLET_TOOL_LENS) == 0x147i32
+        assert WlInputTestHost.test_drm_tablet_tool_type(8u32) == 0x140i32
+        assert WlInputTestHost.test_drm_tablet_caps(0x3Fu32) == drm_tablet_caps_mask(true, true, true, true, true, true)
+        assert WlInputTestHost.test_drm_tablet_unit(500) == drm_tablet_unit_value(500).to_i32()
+        assert WlInputTestHost.test_drm_tablet_axis_coord(10, 100, 500) == drm_tablet_axis_coord(10, 100, 500)
+        assert WlInputTestHost.test_drm_tablet_ring_angle(500) == drm_tablet_ring_angle_fixed(500)
+        assert WlInputTestHost.test_drm_tablet_strip_position(500) == drm_tablet_strip_position(500).to_i32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime integration (FakeBackend): touch drag capture and xdg drag handshake
+// ---------------------------------------------------------------------------
+
+fn touch_runtime_state(floating: bool) -> CoreState {
+    let s = fixture_state_bar(3u32, Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }, 30i32)
+    let c = Client.new(10u32)
+    c.mode.placement = if floating { Placement.Floating } else { Placement.Tiling }
+    c.geo = Rect { x: 100i32, y: 100i32, w: 200i32, h: 150i32 }
+    c.border_width = 3i32
+    c.old_border_width = 3i32
+    c.tags = tag_raw(tag_single(1))
+    let _ = Model.add_client(mut s.model, 1u64, move c)
+    s
+}
+
+fn touch_runtime_border_pending() -> TouchPending {
+    TouchPending {
+        slot: 1i32, x: 200i32, y: 101i32, target: ButtonTarget.Client(10u32),
+        win: 10u32, over_border: true, other_claimed: false, auto_deliver: false,
+    }
+}
+
+fn touch_runtime_client(rt: Runtime) -> Client {
+    match CoreState.client(rt.state, 10u32) {
+        .Some(c) => c,
+        .None => Client.new(10u32),
+    }
+}
+
+test "wayland touch border drag moves a floating window and persists release" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let rt = Runtime.new(
+            touch_runtime_state(true), StatusSource.new(), IpcServer.empty(),
+        )
+        let _ = handle_touch_press(mut rt, touch_runtime_border_pending())
+        assert rt.float_drag.is_some()
+        let motion_fx = handle_event(mut rt, .Motion { x: 250i32, y: 140i32 })
+        assert !motion_fx.is_empty()
+        let mid = touch_runtime_client(rt)
+        assert mid.geo == Rect { x: 150i32, y: 139i32, w: 200i32, h: 150i32 }
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Root, button: TOUCH_RELEASE_UP_BUTTON,
+            x: 250i32, y: 140i32,
+        })
+        assert rt.float_drag.is_none()
+        let end = touch_runtime_client(rt)
+        assert end.geo == Rect { x: 150i32, y: 139i32, w: 200i32, h: 150i32 }
+        match end.saved_float {
+            .Some(saved) => assert saved.rect == end.geo,
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
+test "wayland touch border drag cancel releases capture without committing" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let rt = Runtime.new(
+            touch_runtime_state(true), StatusSource.new(), IpcServer.empty(),
+        )
+        let _ = handle_touch_press(mut rt, touch_runtime_border_pending())
+        assert rt.float_drag.is_some()
+        let _ = handle_event(mut rt, .Motion { x: 250i32, y: 140i32 })
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Root, button: TOUCH_RELEASE_CANCEL_BUTTON,
+            x: 260i32, y: 150i32,
+        })
+        assert rt.float_drag.is_none()
+        let _ = handle_event(mut rt, .Motion { x: 300i32, y: 200i32 })
+        assert rt.float_drag.is_none()
+        Runtime.close(move rt)
+    }
+}
+
+test "wayland touch client interior delivers key focus without capturing" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let rt = Runtime.new(
+            touch_runtime_state(true), StatusSource.new(), IpcServer.empty(),
+        )
+        let p = TouchPending {
+            slot: 2i32, x: 200i32, y: 180i32, target: ButtonTarget.Client(10u32),
+            win: 10u32, over_border: false, other_claimed: false, auto_deliver: false,
+        }
+        let _ = handle_touch_press(mut rt, p)
+        assert !pointer_gesture_active(rt)
+        assert CoreState.selected_window(rt.state.clone()) == Option<u32>.Some(10u32)
+        Runtime.close(move rt)
+    }
+}
+
+test "wayland touch sidebar gesture claims, updates and cancels" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let rt = Runtime.new(
+            touch_runtime_state(false), StatusSource.new(), IpcServer.empty(),
+        )
+        let p = TouchPending {
+            slot: 3i32, x: 780i32, y: 300i32, target: ButtonTarget.Root,
+            win: 0u32, over_border: false, other_claimed: false, auto_deliver: false,
+        }
+        let _ = handle_touch_press(mut rt, p)
+        assert rt.state.sidebar_drag.is_some()
+        let fx = handle_event(mut rt, .Motion { x: 780i32, y: 250i32 })
+        let found_volume = false
+        for e in fx.view_of() {
+            match e.clone() {
+                .Spawn { argv } => if argv == ["ins", "assist", "volume", "+"] { found_volume = true },
+                _ => {}
+            }
+        }
+        assert found_volume
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Root, button: TOUCH_RELEASE_UP_BUTTON,
+            x: 780i32, y: 250i32,
+        })
+        assert rt.state.sidebar_drag.is_none()
+
+        let p2 = TouchPending {
+            slot: 4i32, x: 780i32, y: 300i32, target: ButtonTarget.Root,
+            win: 0u32, over_border: false, other_claimed: false, auto_deliver: false,
+        }
+        let _ = handle_touch_press(mut rt, p2)
+        assert rt.state.sidebar_drag.is_some()
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Root, button: TOUCH_RELEASE_CANCEL_BUTTON,
+            x: 780i32, y: 200i32,
+        })
+        assert rt.state.sidebar_drag.is_none()
+        Runtime.close(move rt)
+    }
+}
+
+test "wayland xdg toplevel drag moves and persists floating rect on release" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let rt = Runtime.new(
+            touch_runtime_state(true), StatusSource.new(), IpcServer.empty(),
+        )
+        let _ = xdg_toplevel_drag_start(mut rt, 10u32, 20i32, 10i32)
+        assert rt.float_drag.is_some()
+        let _ = handle_event(mut rt, .Motion { x: 400i32, y: 300i32 })
+        let moved = touch_runtime_client(rt)
+        assert moved.geo == Rect { x: 377i32, y: 287i32, w: 200i32, h: 150i32 }
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Client(10u32), button: XDG_DRAG_BUTTON,
+            x: 400i32, y: 300i32,
+        })
+        assert rt.float_drag.is_none()
+        let end = touch_runtime_client(rt)
+        assert end.geo == Rect { x: 377i32, y: 287i32, w: 200i32, h: 150i32 }
+        match end.saved_float {
+            .Some(saved) => assert saved.rect == end.geo,
+            .None => assert false,
+        }
+        Runtime.close(move rt)
+    }
+}
+
+test "wayland xdg toplevel drag tiled free drop promotes to floating and cancel restores" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let rt = Runtime.new(
+            touch_runtime_state(false), StatusSource.new(), IpcServer.empty(),
+        )
+        // Tiled source needs a tiled presentation; default monitor is Tiled.
+        let _ = xdg_toplevel_drag_start(mut rt, 10u32, 5i32, 5i32)
+        assert rt.tiled_move.is_some()
+        assert rt.float_drag.is_none()
+        let _ = handle_event(mut rt, .Motion { x: 20i32, y: 10i32 })
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Client(10u32), button: XDG_DRAG_BUTTON,
+            x: 20i32, y: 10i32,
+        })
+        assert rt.tiled_move.is_none()
+        let end = touch_runtime_client(rt)
+        assert end.mode.placement == Placement.Floating
+        assert end.geo == Rect { x: 12i32, y: 2i32, w: 200i32, h: 150i32 }
+        match end.saved_float {
+            .Some(saved) => assert saved.rect == end.geo,
+            .None => assert false,
+        }
+        // Cancel path on a fresh tiled window: stays tiled and layout is dirty.
+        let rt2 = Runtime.new(
+            touch_runtime_state(false), StatusSource.new(), IpcServer.empty(),
+        )
+        let _ = xdg_toplevel_drag_start(mut rt2, 10u32, 5i32, 5i32)
+        assert rt2.tiled_move.is_some()
+        let _ = handle_event(mut rt2, .ButtonRelease {
+            target: ButtonTarget.Client(10u32), button: XDG_DRAG_CANCEL_BUTTON,
+            x: 20i32, y: 10i32,
+        })
+        assert rt2.tiled_move.is_none()
+        let still = touch_runtime_client(rt2)
+        assert still.mode.placement == Placement.Tiling
+        Runtime.close(move rt)
+        Runtime.close(move rt2)
+    }
+}
+
+fn touch_runtime_tiled_three() -> CoreState {
+    let s = fixture_state_bar(3u32, Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }, 30i32)
+    for w in [10u32, 20u32, 30u32] {
+        let c = Client.new(w)
+        c.tags = tag_raw(tag_single(1))
+        c.border_width = 3i32
+        c.old_border_width = 3i32
+        let _ = Model.add_client(mut s.model, 1u64, move c)
+    }
+    let monitor = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return s }
+    let tags = Monitor.selected_tags(monitor.clone())
+    let pt = Monitor.per_tag_for(mut monitor, tags)
+    pt.tree = pt.tree.apply_preset(.MasterStack, [10u32, 20u32, 30u32], 1u32)
+    let work = Monitor.work_rect(monitor.clone())
+    for (w, r) in pt.tree.assign(work).view_of() {
+        match managed_client_of(s.model, w) {
+            .Some(c) => {
+                let cc = c
+                cc.geo = r
+                let _ = Model.update_client(mut s.model, w, move cc)
+            }
+            .None => {}
+        }
+    }
+    let _ = store_per_tag_tree(mut s.model, monitor.id, tags, move pt)
+    s
+}
+
+test "wayland xdg toplevel drag over tiled target reorders without floating" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let rt = Runtime.new(
+            touch_runtime_tiled_three(), StatusSource.new(), IpcServer.empty(),
+        )
+        let _ = xdg_toplevel_drag_start(mut rt, 10u32, 5i32, 5i32)
+        assert rt.tiled_move.is_some()
+        let slot20 = match drag_view_of(rt.state, 1u64) {
+            .Some(v) => {
+                let work = Monitor.work_rect(v.0.clone())
+                let found = Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 }
+                for (w, r) in v.1.tree.assign(work).view_of() {
+                    if w == 20u32 { found = r }
+                }
+                found
+            }
+            .None => Rect { x: 0i32, y: 0i32, w: 1i32, h: 1i32 },
+        }
+        let center = Rect.center(slot20)
+        let _ = handle_event(mut rt, .Motion { x: center.x, y: center.y })
+        match rt.tiled_move {
+            .Some(d) => assert d.target.is_some(),
+            .None => assert false,
+        }
+        let _ = handle_event(mut rt, .ButtonRelease {
+            target: ButtonTarget.Client(10u32), button: XDG_DRAG_BUTTON,
+            x: center.x, y: center.y,
+        })
+        assert rt.tiled_move.is_none()
+        let c10 = touch_runtime_client(rt)
+        assert c10.mode.placement == Placement.Tiling
+        let c20 = match CoreState.client(rt.state, 20u32) { .Some(c) => c, .None => Client.new(20u32) }
+        assert c20.mode.placement == Placement.Tiling
+        Runtime.close(move rt)
+    }
+}
