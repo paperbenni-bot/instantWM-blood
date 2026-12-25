@@ -35,10 +35,13 @@
  *   instead of reconciling heads in place (runtime/drm/topology.rs);
  * - the lid policy disables/enables whole outputs (drmModeSetCrtc), no
  *   per-head transaction machinery;
- * - libinput touch is mapped across the whole layout (no per-device output
- *   mapping yet), pointer axis/gesture events are dropped (the BackendEvent
- *   vocabulary has no axis event), and tablet tools are treated as absolute
- *   pointers;
+ * - libinput touch maps normalized coordinates through the per-device
+ *   map_to_output selector / LIBINPUT_OUTPUT_NAME / automatic output transform
+ *   rules (matching Rust input/drm.rs + input/touch.rs) into host touch
+ *   delivery; hardware event extraction itself stays TODO(hw), pointer
+ *   absolute devices keep mapping across the whole layout; pointer
+ *   axis/gesture events are dropped (the BackendEvent vocabulary has no axis
+ *   event), and tablet tools are treated as absolute pointers;
  * - the primary-plane scanout optimization is not implemented: every frame is
  *   composited by GL into the primary plane. Plane rotation/zpos/IN_FORMATS
  *   are discovered but only recorded (see drm_pick_primary_plane).
@@ -46,6 +49,7 @@
 
 #include <dirent.h>
 #include <limits.h>
+#include <math.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -96,6 +100,11 @@ typedef struct WmDrmOutput {
     uint32_t internal;
     uint32_t mode_count;
     uint32_t pad;
+    /* Current presentation transform/scale reported to Blood (wl_output
+     * transform 0..7, scale x1000). Appended to the private wire struct;
+     * wayland_drm.blood keeps the matching layout. */
+    uint32_t transform;
+    uint32_t scale_milli;
 } WmDrmOutput;
 
 typedef struct WmDrmInputDevice {
@@ -174,6 +183,8 @@ typedef struct WmDrmOut {
     int crtc_index;
     uint32_t width, height;
     int32_t x, y;
+    int32_t transform;       /* wl_output_transform 0..7 */
+    int32_t scale_milli;     /* presentation scale x1000 (default 1000) */
     struct gbm_surface *gbm;
     EGLSurface egl;
     struct gbm_bo *front;     /* currently scanned out */
@@ -181,6 +192,55 @@ typedef struct WmDrmOut {
     int flip_pending;
     uint32_t mode_blob;
 } WmDrmOut;
+
+/* --- touch output mapping configuration (wayland_drm.blood) ---------------
+ * Blood pushes snapshots through special indices of wmwl_drm_input_config:
+ * selector rules (sysname/name/type/wildcard -> map_to_output) and planned
+ * output rect/transform/scale overrides from apply_monitor_config. Keeping
+ * them in WmDrm lets touch events resolve the live config without touching
+ * libinput device configuration; hardware absence still leaves the actual
+ * event extraction/display transform TODO(hw). */
+#define WMDRM_TOUCH_PAYLOAD_MAX 8192
+#define WMDRM_TOUCH_MAX_RULES 64
+#define WMDRM_TOUCH_RULE_KEY_MAX 80
+#define WMDRM_TOUCH_RULE_TARGET_MAX 80
+#define WMDRM_TOUCH_MAX_OUTPUTS 16
+#define WMDRM_TOUCH_OUTPUT_NAME_MAX 64
+
+/* Command indices in the high half of the wmwl_drm_input_config device index
+ * space (must match DRM_CFG_CMD_* in wayland_drm.blood). */
+#define WMDRM_CFG_CMD_RULES_BEGIN 0x80000000u
+#define WMDRM_CFG_CMD_RULES_CHUNK 0x80000001u
+#define WMDRM_CFG_CMD_RULES_COMMIT 0x80000002u
+#define WMDRM_CFG_CMD_OUTPUTS_BEGIN 0x80000003u
+#define WMDRM_CFG_CMD_OUTPUTS_CHUNK 0x80000004u
+#define WMDRM_CFG_CMD_OUTPUTS_COMMIT 0x80000005u
+
+typedef struct WmDrmTouchRule {
+    char key[WMDRM_TOUCH_RULE_KEY_MAX];
+    char target[WMDRM_TOUCH_RULE_TARGET_MAX];
+} WmDrmTouchRule;
+
+typedef struct WmDrmTouchOutputCfg {
+    char name[WMDRM_TOUCH_OUTPUT_NAME_MAX];
+    int enabled;
+    int32_t x, y;
+    int32_t raw_w, raw_h;
+    int32_t transform;
+    double scale;
+} WmDrmTouchOutputCfg;
+
+typedef struct WmDrmTouchConfig {
+    WmDrmTouchRule rules[WMDRM_TOUCH_MAX_RULES];
+    int rule_count;
+    WmDrmTouchOutputCfg outputs[WMDRM_TOUCH_MAX_OUTPUTS];
+    int output_count;
+    uint8_t stage[WMDRM_TOUCH_PAYLOAD_MAX];
+    size_t stage_len;
+    size_t stage_expected; /* payload length announced by BEGIN */
+    int stage_kind;      /* 0 none, 1 rules snapshot, 2 outputs snapshot */
+    int stage_overflow;
+} WmDrmTouchConfig;
 
 typedef struct WmDrm {
     int open;
@@ -213,6 +273,7 @@ typedef struct WmDrm {
     struct libinput_device *input_devs[WMDRM_MAX_DEVICES];
     int input_dev_count;
     int cfg_tap, cfg_natural, cfg_profile, cfg_speed, cfg_speed_set, cfg_left;
+    WmDrmTouchConfig touch_cfg;
     WmDrmCrtc crtcs[WMDRM_MAX_CRTCS];
     int crtc_count;
     WmDrmConn conns[WMDRM_MAX_OUTPUTS];
@@ -225,6 +286,11 @@ typedef struct WmDrm {
 } WmDrm;
 
 static WmDrm g_drm;
+/* Synthetic DRM state for native touch-mapping tests (no GPU/seat needed).
+ * Test hooks in this file accept this handle through the same entry points
+ * production uses; hardware paths stay TODO(hw). */
+static WmDrm g_test_drm;
+static int g_test_drm_active = 0;
 
 /* --- Blood policy hooks ---------------------------------------------------
  * The host reports raw mode/layout/lid/connector/path data and Blood owns the
@@ -286,6 +352,9 @@ static void drm_install_default_hooks(void) {
 }
 
 static WmDrm *drm_of(uint64_t handle) {
+    if (g_test_drm_active && handle == (uint64_t)(uintptr_t)&g_test_drm) {
+        return &g_test_drm;
+    }
     if (!g_drm.open) return NULL;
     if (handle != (uint64_t)(uintptr_t)&g_drm) return NULL;
     return &g_drm;
@@ -530,6 +599,410 @@ static void drm_apply_config_to_device(WmDrm *d, struct libinput_device *dev) {
     if (d->cfg_left >= 0 && libinput_device_config_left_handed_is_available(dev)) {
         libinput_device_config_left_handed_set(dev, d->cfg_left);
     }
+}
+
+/* --- touch output mapping (Rust input/drm.rs + input/touch.rs) ----------- */
+
+typedef struct WmDrmTouchDevice {
+    const char *id;
+    const char *name;
+    uint32_t caps;
+    const char *output_name;   /* LIBINPUT_OUTPUT_NAME via libinput */
+} WmDrmTouchDevice;
+
+typedef struct WmDrmTouchGeom {
+    const char *name;
+    int32_t x, y;
+    double w, h;               /* transformed logical size */
+    int32_t transform;
+} WmDrmTouchGeom;
+
+static const char *drm_touch_type_key(uint32_t caps) {
+    if (caps & WMDRM_CAP_GESTURE) return "type:touchpad";
+    if (caps & WMDRM_CAP_TOUCH) return "type:touch";
+    if (caps & WMDRM_CAP_POINTER) return "type:pointer";
+    return "type:keyboard";
+}
+
+static const char *drm_touch_find_rule(const WmDrmTouchConfig *cfg,
+                                       const WmDrmTouchDevice *dev) {
+    const char *keys[4] = {
+        dev->id != NULL ? dev->id : "",
+        dev->name != NULL ? dev->name : "",
+        drm_touch_type_key(dev->caps),
+        "*",
+    };
+    for (int k = 0; k < 4; k++) {
+        for (int i = 0; i < cfg->rule_count; i++) {
+            if (strcmp(cfg->rules[i].key, keys[k]) == 0) {
+                return cfg->rules[i].target;
+            }
+        }
+    }
+    return NULL;
+}
+
+static int drm_touch_commit_rules(WmDrmTouchConfig *cfg) {
+    int ok = 0;
+    if (cfg->stage_kind == 1 && !cfg->stage_overflow && cfg->stage_len >= cfg->stage_expected) {
+        const uint8_t *buf = cfg->stage;
+        size_t len = cfg->stage_expected;
+        size_t pos = 0;
+        uint32_t count = 0;
+        if (pos + 4u <= len) {
+            count = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8u)
+                | ((uint32_t)buf[2] << 16u) | ((uint32_t)buf[3] << 24u);
+            pos += 4u;
+            if (count <= WMDRM_TOUCH_MAX_RULES) {
+                WmDrmTouchRule rules[WMDRM_TOUCH_MAX_RULES];
+                memset(rules, 0, sizeof rules);
+                ok = 1;
+                for (uint32_t i = 0; i < count && ok; i++) {
+                    uint32_t key_len = 0u, target_len = 0u;
+                    if (pos + 8u > len) { ok = 0; break; }
+                    key_len = (uint32_t)buf[pos] | ((uint32_t)buf[pos + 1u] << 8u)
+                        | ((uint32_t)buf[pos + 2u] << 16u) | ((uint32_t)buf[pos + 3u] << 24u);
+                    target_len = (uint32_t)buf[pos + 4u] | ((uint32_t)buf[pos + 5u] << 8u)
+                        | ((uint32_t)buf[pos + 6u] << 16u) | ((uint32_t)buf[pos + 7u] << 24u);
+                    pos += 8u;
+                    if (key_len >= WMDRM_TOUCH_RULE_KEY_MAX
+                        || target_len >= WMDRM_TOUCH_RULE_TARGET_MAX
+                        || (size_t)key_len + (size_t)target_len > len - pos) {
+                        ok = 0;
+                        break;
+                    }
+                    if (memchr(buf + pos, 0, key_len) != NULL
+                        || memchr(buf + pos + key_len, 0, target_len) != NULL) {
+                        ok = 0;
+                        break;
+                    }
+                    memcpy(rules[i].key, buf + pos, key_len);
+                    rules[i].key[key_len] = 0;
+                    memcpy(rules[i].target, buf + pos + key_len, target_len);
+                    rules[i].target[target_len] = 0;
+                    pos += (size_t)key_len + (size_t)target_len;
+                }
+                if (ok && pos == len) {
+                    memcpy(cfg->rules, rules, sizeof rules);
+                    cfg->rule_count = (int)count;
+                } else {
+                    ok = 0;
+                }
+            }
+        }
+    }
+    cfg->stage_kind = 0;
+    cfg->stage_len = 0;
+    cfg->stage_expected = 0;
+    cfg->stage_overflow = 0;
+    return ok;
+}
+
+static int drm_touch_commit_outputs(WmDrmTouchConfig *cfg) {
+    int ok = 0;
+    if (cfg->stage_kind == 2 && !cfg->stage_overflow && cfg->stage_len >= cfg->stage_expected) {
+        const uint8_t *buf = cfg->stage;
+        size_t len = cfg->stage_expected;
+        size_t pos = 0;
+        uint32_t count = 0;
+        if (pos + 4u <= len) {
+            count = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8u)
+                | ((uint32_t)buf[2] << 16u) | ((uint32_t)buf[3] << 24u);
+            pos += 4u;
+            if (count <= WMDRM_TOUCH_MAX_OUTPUTS) {
+                WmDrmTouchOutputCfg outputs[WMDRM_TOUCH_MAX_OUTPUTS];
+                memset(outputs, 0, sizeof outputs);
+                ok = 1;
+                for (uint32_t i = 0; i < count && ok; i++) {
+                    uint32_t words[8];
+                    if (pos + 32u > len) { ok = 0; break; }
+                    for (int w = 0; w < 8; w++) {
+                        size_t at = pos + (size_t)w * 4u;
+                        words[w] = (uint32_t)buf[at] | ((uint32_t)buf[at + 1u] << 8u)
+                            | ((uint32_t)buf[at + 2u] << 16u) | ((uint32_t)buf[at + 3u] << 24u);
+                    }
+                    pos += 32u;
+                    uint32_t name_len = words[0];
+                    if (name_len >= WMDRM_TOUCH_OUTPUT_NAME_MAX || (size_t)name_len > len - pos) {
+                        ok = 0;
+                        break;
+                    }
+                    if (memchr(buf + pos, 0, name_len) != NULL) { ok = 0; break; }
+                    memcpy(outputs[i].name, buf + pos, name_len);
+                    outputs[i].name[name_len] = 0;
+                    pos += (size_t)name_len;
+                    outputs[i].enabled = words[1] != 0u;
+                    outputs[i].x = (int32_t)words[2];
+                    outputs[i].y = (int32_t)words[3];
+                    outputs[i].raw_w = (int32_t)words[4];
+                    outputs[i].raw_h = (int32_t)words[5];
+                    int32_t transform = (int32_t)words[6];
+                    outputs[i].transform = (transform >= 0 && transform <= 7) ? transform : 0;
+                    uint32_t scale_milli = words[7];
+                    outputs[i].scale = scale_milli > 0u ? (double)scale_milli / 1000.0 : 1.0;
+                    if (!isfinite(outputs[i].scale) || outputs[i].scale <= 0.0) {
+                        outputs[i].scale = 1.0;
+                    }
+                }
+                if (ok && pos == len) {
+                    memcpy(cfg->outputs, outputs, sizeof outputs);
+                    cfg->output_count = (int)count;
+                } else {
+                    ok = 0;
+                }
+            }
+        }
+    }
+    cfg->stage_kind = 0;
+    cfg->stage_len = 0;
+    cfg->stage_expected = 0;
+    cfg->stage_overflow = 0;
+    return ok;
+}
+
+static void drm_touch_stage_chunk(WmDrmTouchConfig *cfg,
+                                  int32_t a0, int32_t a1, int32_t a2,
+                                  int32_t a3, int32_t a4, int32_t a5) {
+    if (cfg->stage_kind == 0) return;
+    uint32_t words[6] = {
+        (uint32_t)a0, (uint32_t)a1, (uint32_t)a2,
+        (uint32_t)a3, (uint32_t)a4, (uint32_t)a5,
+    };
+    for (int w = 0; w < 6; w++) {
+        for (int b = 0; b < 4; b++) {
+            if (cfg->stage_len < sizeof cfg->stage) {
+                cfg->stage[cfg->stage_len++] = (uint8_t)(words[w] >> (8 * b));
+            } else {
+                cfg->stage_overflow = 1;
+            }
+        }
+    }
+}
+
+static int32_t drm_touch_stage_begin(WmDrmTouchConfig *cfg, int kind, int32_t length) {
+    if (length < 0 || (size_t)length > sizeof cfg->stage) {
+        cfg->stage_kind = 0;
+        cfg->stage_len = 0;
+        cfg->stage_expected = 0;
+        cfg->stage_overflow = 1;
+        return 0;
+    }
+    cfg->stage_len = 0;
+    cfg->stage_expected = (size_t)length;
+    cfg->stage_overflow = 0;
+    cfg->stage_kind = kind;
+    return 1;
+}
+
+/* Internal command namespace on wmwl_drm_input_config (index bit 31 set). */
+static int32_t drm_touch_cfg_command(WmDrmTouchConfig *cfg, uint32_t index,
+                                     int32_t a0, int32_t a1, int32_t a2,
+                                     int32_t a3, int32_t a4, int32_t a5) {
+    switch (index) {
+    case WMDRM_CFG_CMD_RULES_BEGIN:
+        return drm_touch_stage_begin(cfg, 1, a0);
+    case WMDRM_CFG_CMD_RULES_CHUNK:
+        if (cfg->stage_kind != 1) return 0;
+        drm_touch_stage_chunk(cfg, a0, a1, a2, a3, a4, a5);
+        return 1;
+    case WMDRM_CFG_CMD_RULES_COMMIT:
+        return drm_touch_commit_rules(cfg);
+    case WMDRM_CFG_CMD_OUTPUTS_BEGIN:
+        return drm_touch_stage_begin(cfg, 2, a0);
+    case WMDRM_CFG_CMD_OUTPUTS_CHUNK:
+        if (cfg->stage_kind != 2) return 0;
+        drm_touch_stage_chunk(cfg, a0, a1, a2, a3, a4, a5);
+        return 1;
+    case WMDRM_CFG_CMD_OUTPUTS_COMMIT:
+        return drm_touch_commit_outputs(cfg);
+    default:
+        return 0;
+    }
+}
+
+static int drm_touch_collect_geoms(const WmDrm *d, WmDrmTouchGeom *out, int max) {
+    int n = 0;
+    for (int i = 0; i < d->out_count && n < max; i++) {
+        const WmDrmOut *o = &d->outs[i];
+        if (!o->enabled) continue;
+        const char *name = "";
+        if (o->conn_index >= 0 && o->conn_index < d->conn_count) {
+            name = d->conns[o->conn_index].name;
+        }
+        const WmDrmTouchOutputCfg *ov = NULL;
+        for (int k = 0; k < d->touch_cfg.output_count; k++) {
+            if (strcmp(d->touch_cfg.outputs[k].name, name) == 0) {
+                ov = &d->touch_cfg.outputs[k];
+                break;
+            }
+        }
+        if (ov != NULL && !ov->enabled) continue;
+        int32_t mode_w = ov != NULL ? ov->raw_w : (int32_t)o->width;
+        int32_t mode_h = ov != NULL ? ov->raw_h : (int32_t)o->height;
+        if (mode_w <= 0 || mode_h <= 0) continue;
+        int32_t transform = ov != NULL ? ov->transform : o->transform;
+        if (transform < 0 || transform > 7) transform = 0;
+        double scale = 1.0;
+        if (ov != NULL) {
+            scale = ov->scale;
+        } else if (o->scale_milli > 0) {
+            scale = (double)o->scale_milli / 1000.0;
+        }
+        if (!isfinite(scale) || scale <= 0.0) scale = 1.0;
+        int swaps = transform == 1 || transform == 3 || transform == 5 || transform == 7;
+        double transformed_w = swaps ? (double)mode_h : (double)mode_w;
+        double transformed_h = swaps ? (double)mode_w : (double)mode_h;
+        double lw = ceil(transformed_w / scale);
+        double lh = ceil(transformed_h / scale);
+        if (!isfinite(lw) || lw > 2147483647.0) lw = 2147483647.0;
+        if (!isfinite(lh) || lh > 2147483647.0) lh = 2147483647.0;
+        if (lw < 1.0) lw = 1.0;
+        if (lh < 1.0) lh = 1.0;
+        WmDrmTouchGeom *g = &out[n++];
+        g->name = name;
+        g->x = ov != NULL ? ov->x : o->x;
+        g->y = ov != NULL ? ov->y : o->y;
+        g->w = lw;
+        g->h = lh;
+        g->transform = transform;
+    }
+    return n;
+}
+
+static int drm_touch_map_one_output(const WmDrmTouchGeom *g, double nx, double ny,
+                                    double *ox, double *oy) {
+    if (!(g->w > 0.0) || !(g->h > 0.0)) return 0;
+    int swaps = g->transform == 1 || g->transform == 3
+        || g->transform == 5 || g->transform == 7;
+    double untransformed_w = swaps ? g->h : g->w;
+    double untransformed_h = swaps ? g->w : g->h;
+    double px = nx * untransformed_w;
+    double py = ny * untransformed_h;
+    double tx = px, ty = py;
+    switch (g->transform) {
+    case 1: tx = untransformed_h - py; ty = px; break;
+    case 2: tx = untransformed_w - px; ty = untransformed_h - py; break;
+    case 3: tx = py; ty = untransformed_w - px; break;
+    case 4: tx = untransformed_w - px; ty = py; break;
+    case 5: tx = py; ty = px; break;
+    case 6: tx = px; ty = untransformed_h - py; break;
+    case 7: tx = untransformed_h - py; ty = untransformed_w - px; break;
+    default: break;
+    }
+    double left = (double)g->x;
+    double top = (double)g->y;
+    double max_x = left + (g->w > 1.0 ? g->w - 1.0 : 0.0);
+    double max_y = top + (g->h > 1.0 ? g->h - 1.0 : 0.0);
+    double x = left + tx;
+    double y = top + ty;
+    if (x < left) x = left;
+    if (x > max_x) x = max_x;
+    if (y < top) y = top;
+    if (y > max_y) y = max_y;
+    *ox = x;
+    *oy = y;
+    return 1;
+}
+
+static int drm_touch_map_layout_geoms(const WmDrmTouchGeom *geoms, int n,
+                                     double nx, double ny,
+                                     double *ox, double *oy) {
+    if (n <= 0) return 0;
+    double left = (double)geoms[0].x;
+    double top = (double)geoms[0].y;
+    double right = left + geoms[0].w;
+    double bottom = top + geoms[0].h;
+    for (int i = 1; i < n; i++) {
+        double l = (double)geoms[i].x;
+        double t = (double)geoms[i].y;
+        double r = l + geoms[i].w;
+        double b = t + geoms[i].h;
+        if (l < left) left = l;
+        if (t < top) top = t;
+        if (r > right) right = r;
+        if (b > bottom) bottom = b;
+    }
+    if (right <= left) right = left + 1.0;
+    if (bottom <= top) bottom = top + 1.0;
+    double x = left + nx * (right - left);
+    double y = top + ny * (bottom - top);
+    double max_x = right - 1.0;
+    double max_y = bottom - 1.0;
+    if (max_x < left) max_x = left;
+    if (max_y < top) max_y = top;
+    if (x < left) x = left;
+    if (x > max_x) x = max_x;
+    if (y < top) y = top;
+    if (y > max_y) y = max_y;
+    *ox = x;
+    *oy = y;
+    return 1;
+}
+
+/* Resolve device -> output and map normalized [0,1] coordinates into global
+ * compositor space (Rust touch_mapping_for_device + event_location). A
+ * configured output that is absent/disabled falls back to automatic. */
+static int drm_touch_map_point(const WmDrm *d, const WmDrmTouchDevice *dev,
+                               double nx, double ny, double *ox, double *oy) {
+    if (!isfinite(nx) || !isfinite(ny)) return 0;
+    if (nx < 0.0) nx = 0.0;
+    if (nx > 1.0) nx = 1.0;
+    if (ny < 0.0) ny = 0.0;
+    if (ny > 1.0) ny = 1.0;
+    WmDrmTouchGeom geoms[WMDRM_MAX_OUTPUTS];
+    int n = drm_touch_collect_geoms(d, geoms, WMDRM_MAX_OUTPUTS);
+    if (n <= 0) return 0;
+    const char *configured = drm_touch_find_rule(&d->touch_cfg, dev);
+    int kind = 0; /* automatic */
+    const char *target_name = NULL;
+    if (configured != NULL) {
+        if (strcmp(configured, "*") == 0) {
+            kind = 1; /* layout */
+        } else {
+            kind = 2; /* output */
+            target_name = configured;
+        }
+    } else if (dev->output_name != NULL) {
+        kind = 2;
+        target_name = dev->output_name;
+    }
+    if (kind == 1) {
+        return drm_touch_map_layout_geoms(geoms, n, nx, ny, ox, oy);
+    }
+    if (kind == 2 && target_name != NULL) {
+        for (int i = 0; i < n; i++) {
+            if (strcmp(geoms[i].name, target_name) == 0) {
+                return drm_touch_map_one_output(&geoms[i], nx, ny, ox, oy);
+            }
+        }
+        /* Absent/disabled target: automatic fallback (sole output transform or
+         * active layout bounds). */
+    }
+    if (n == 1) {
+        return drm_touch_map_one_output(&geoms[0], nx, ny, ox, oy);
+    }
+    return drm_touch_map_layout_geoms(geoms, n, nx, ny, ox, oy);
+}
+
+static WmDrmTouchDevice drm_touch_device_of(struct libinput_device *dev) {
+    WmDrmTouchDevice out;
+    out.id = libinput_device_get_sysname(dev);
+    out.name = libinput_device_get_name(dev);
+    out.caps = drm_caps_of(dev);
+    out.output_name = libinput_device_get_output_name(dev);
+    return out;
+}
+
+static int drm_touch_deliver(WmDrm *d, const WmDrmTouchDevice *dev, int down,
+                             int32_t slot, uint32_t time, double nx, double ny) {
+    double x = 0.0, y = 0.0;
+    if (!drm_touch_map_point(d, dev, nx, ny, &x, &y)) return 0;
+    if (down) {
+        host_touch_down(&g_host, slot, time, x, y);
+    } else {
+        host_touch_motion(&g_host, slot, time, x, y);
+    }
+    return 1;
 }
 
 /* --- DRM property helpers ------------------------------------------------ */
@@ -988,6 +1461,8 @@ static int drm_setup_outputs(WmDrm *d) {
         o->crtc_index = c->crtc_index;
         o->width = (uint32_t)mode->hdisplay;
         o->height = (uint32_t)mode->vdisplay;
+        o->transform = 0;
+        o->scale_milli = 1000;
         o->egl = EGL_NO_SURFACE;
         o->gbm = gbm_surface_create(d->gbm, o->width, o->height, GBM_FORMAT_XRGB8888,
                                    GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
@@ -1581,16 +2056,15 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
     case LIBINPUT_EVENT_TOUCH_DOWN:
     case LIBINPUT_EVENT_TOUCH_MOTION: {
         struct libinput_event_touch *te = libinput_event_get_touch_event(ev);
-        double x = libinput_event_touch_get_x_transformed(te, d->width > 0 ? (uint32_t)d->width : 1u);
-        double y = libinput_event_touch_get_y_transformed(te, d->height > 0 ? (uint32_t)d->height : 1u);
+        /* Rust normalized_touch_position: x_transformed(1)/y_transformed(1)
+         * give normalized [0,1] coordinates; map through the device target. */
+        double nx = libinput_event_touch_get_x_transformed(te, 1u);
+        double ny = libinput_event_touch_get_y_transformed(te, 1u);
+        WmDrmTouchDevice tdev = drm_touch_device_of(dev);
         int32_t slot = libinput_event_touch_get_slot(te);
         if (slot < 0) slot = 0;
         uint32_t time = libinput_event_touch_get_time(te);
-        if (type == LIBINPUT_EVENT_TOUCH_DOWN) {
-            host_touch_down(h, slot, time, x, y);
-        } else {
-            host_touch_motion(h, slot, time, x, y);
-        }
+        drm_touch_deliver(d, &tdev, type == LIBINPUT_EVENT_TOUCH_DOWN, slot, time, nx, ny);
         mark_dirty(h);
         return;
     }
@@ -2085,6 +2559,8 @@ uint32_t wmwl_drm_outputs(uint64_t handle, WmDrmOutput *out, size_t out_len) {
         out[i].enabled = o->enabled ? 1u : 0u;
         out[i].internal = c->internal ? 1u : 0u;
         out[i].mode_count = (uint32_t)c->mode_count;
+        out[i].transform = (uint32_t)(o->transform >= 0 && o->transform <= 7 ? o->transform : 0);
+        out[i].scale_milli = (uint32_t)(o->scale_milli > 0 ? o->scale_milli : 1000);
     }
     return (uint32_t)d->out_count;
 }
@@ -2148,6 +2624,10 @@ int32_t wmwl_drm_input_config(uint64_t handle, uint32_t index, int32_t tap, int3
                               int32_t left_handed) {
     WmDrm *d = drm_of(handle);
     if (d == NULL) return 0;
+    if ((index & 0x80000000u) != 0u) {
+        return (int32_t)drm_touch_cfg_command(&d->touch_cfg, index, tap, natural,
+                                              profile, speed_x1000, speed_set, left_handed);
+    }
     d->cfg_tap = tap;
     d->cfg_natural = natural;
     d->cfg_profile = profile;
@@ -2391,6 +2871,158 @@ int32_t wmwl_test_drm_tablet_pad_strip(int32_t pad_idx, int32_t pos_milli, uint3
 int32_t wmwl_test_drm_tablet_pad_mode(int32_t pad_idx, int32_t mode, uint32_t time) {
     if (g_host.display == NULL) return 0;
     host_tablet_pad_mode(&g_host, pad_idx, time, (uint32_t)mode);
+    return 1;
+}
+
+/* --- Touch output mapping native test hooks ------------------------------ */
+
+static struct {
+    char id[WMDRM_TOUCH_RULE_KEY_MAX];
+    char name[WMDRM_TOUCH_RULE_KEY_MAX];
+    char output_name[WMDRM_TOUCH_RULE_KEY_MAX];
+    uint32_t caps;
+} g_test_touch_dev;
+
+static void drm_test_copy_str(char *dst, size_t cap, const uint8_t *src, size_t len) {
+    if (dst == NULL || cap == 0u) return;
+    size_t n = len;
+    if (n > cap - 1u) n = cap - 1u;
+    if (src != NULL && n > 0u) memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
+static int32_t drm_test_milli(double value) {
+    if (!isfinite(value)) return 0;
+    double scaled = value * 1000.0;
+    if (scaled >= 2147483647.0) return INT32_MAX;
+    if (scaled <= -2147483648.0) return INT32_MIN;
+    return (int32_t)llround(scaled);
+}
+
+static WmDrmTouchDevice drm_test_touch_device_of(void) {
+    WmDrmTouchDevice dev;
+    dev.id = g_test_touch_dev.id;
+    dev.name = g_test_touch_dev.name;
+    dev.caps = g_test_touch_dev.caps;
+    dev.output_name = g_test_touch_dev.output_name;
+    return dev;
+}
+
+uint64_t wmwl_test_drm_touch_host_open(void) {
+    memset(&g_test_drm, 0, sizeof g_test_drm);
+    g_test_drm.open = 1;
+    g_test_drm.lid = 0;
+    g_test_drm.cfg_tap = -1;
+    g_test_drm.cfg_natural = -1;
+    g_test_drm.cfg_profile = -1;
+    g_test_drm.cfg_left = -1;
+    g_test_drm_active = 1;
+    memset(&g_test_touch_dev, 0, sizeof g_test_touch_dev);
+    g_test_touch_dev.caps = WMDRM_CAP_TOUCH;
+    return (uint64_t)(uintptr_t)&g_test_drm;
+}
+
+void wmwl_test_drm_touch_host_close(void) {
+    g_test_drm_active = 0;
+    memset(&g_test_drm, 0, sizeof g_test_drm);
+    memset(&g_test_touch_dev, 0, sizeof g_test_touch_dev);
+}
+
+int32_t wmwl_test_drm_touch_host_add_output(uint64_t handle,
+    int32_t x, int32_t y, int32_t width, int32_t height,
+    int32_t transform, int32_t scale_milli, int32_t enabled,
+    const uint8_t *name, size_t name_len) {
+    WmDrm *d = drm_of(handle);
+    if (d == NULL || d->out_count >= WMDRM_MAX_OUTPUTS
+        || d->conn_count >= WMDRM_MAX_OUTPUTS) return 0;
+    if (d->crtc_count == 0) {
+        memset(&d->crtcs[0], 0, sizeof d->crtcs[0]);
+        d->crtcs[0].id = 0xC0000001u;
+        d->crtc_count = 1;
+    }
+    WmDrmConn *c = &d->conns[d->conn_count];
+    memset(c, 0, sizeof *c);
+    c->id = 0xD0000001u + (uint32_t)d->conn_count;
+    c->mode_count = 1;
+    c->mode_index = 0;
+    c->modes[0].hdisplay = (uint16_t)(width > 0 ? width : 1);
+    c->modes[0].vdisplay = (uint16_t)(height > 0 ? height : 1);
+    c->modes[0].vrefresh = 60u;
+    c->crtc_index = 0;
+    drm_test_copy_str(c->name, sizeof c->name, name, name_len);
+    WmDrmOut *o = &d->outs[d->out_count];
+    memset(o, 0, sizeof *o);
+    o->in_use = 1;
+    o->enabled = enabled != 0;
+    o->conn_index = d->conn_count;
+    o->crtc_index = 0;
+    o->width = (uint32_t)(width > 0 ? width : 1);
+    o->height = (uint32_t)(height > 0 ? height : 1);
+    o->x = x;
+    o->y = y;
+    o->transform = (transform >= 0 && transform <= 7) ? transform : 0;
+    o->scale_milli = scale_milli > 0 ? scale_milli : 1000;
+    d->out_count++;
+    d->conn_count++;
+    int32_t right = x + (int32_t)o->width;
+    int32_t bottom = y + (int32_t)o->height;
+    if (right > d->width) d->width = right;
+    if (bottom > d->height) d->height = bottom;
+    return 1;
+}
+
+void wmwl_test_drm_touch_set_device(const uint8_t *id, size_t id_len,
+    const uint8_t *name, size_t name_len, uint32_t caps,
+    const uint8_t *output_name, size_t output_len) {
+    drm_test_copy_str(g_test_touch_dev.id, sizeof g_test_touch_dev.id, id, id_len);
+    drm_test_copy_str(g_test_touch_dev.name, sizeof g_test_touch_dev.name, name, name_len);
+    drm_test_copy_str(g_test_touch_dev.output_name, sizeof g_test_touch_dev.output_name,
+                      output_name, output_len);
+    g_test_touch_dev.caps = caps;
+}
+
+int32_t wmwl_test_drm_touch_map(uint64_t handle, int32_t nx_milli, int32_t ny_milli,
+                                int32_t *out, size_t out_len) {
+    WmDrm *d = drm_of(handle);
+    if (d == NULL || out == NULL || out_len < 2u) return 0;
+    WmDrmTouchDevice dev = drm_test_touch_device_of();
+    double x = 0.0, y = 0.0;
+    if (!drm_touch_map_point(d, &dev, (double)nx_milli / 1000.0,
+                             (double)ny_milli / 1000.0, &x, &y)) return 0;
+    out[0] = drm_test_milli(x);
+    out[1] = drm_test_milli(y);
+    return 1;
+}
+
+int32_t wmwl_test_drm_touch_feed(uint64_t handle, int32_t down, int32_t slot,
+                                 int32_t nx_milli, int32_t ny_milli) {
+    WmDrm *d = drm_of(handle);
+    if (d == NULL || g_host.display == NULL) return 0;
+    WmDrmTouchDevice dev = drm_test_touch_device_of();
+    uint32_t time = 1000u + (uint32_t)(slot >= 0 ? slot : 0);
+    return drm_touch_deliver(d, &dev, down != 0, slot, time,
+                             (double)nx_milli / 1000.0,
+                             (double)ny_milli / 1000.0);
+}
+
+int32_t wmwl_test_drm_touch_point(int32_t slot, int32_t *out, size_t out_len) {
+    if (out == NULL || out_len < 2u) return 0;
+    for (int i = 0; i < WM_TOUCH_MAX_POINTS; i++) {
+        const WmwlTouchPoint *pt = &g_host.touch_points[i];
+        if (pt->active && pt->id == slot) {
+            out[0] = drm_test_milli(pt->x);
+            out[1] = drm_test_milli(pt->y);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int32_t wmwl_test_drm_touch_config_counts(uint64_t handle, int32_t *out, size_t out_len) {
+    WmDrm *d = drm_of(handle);
+    if (d == NULL || out == NULL || out_len < 2u) return 0;
+    out[0] = d->touch_cfg.rule_count;
+    out[1] = d->touch_cfg.output_count;
     return 1;
 }
 

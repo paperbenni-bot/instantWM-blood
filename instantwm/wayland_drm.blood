@@ -35,6 +35,10 @@ namespace instantwm
 // drm_device_type_key                input/drm.rs device_type_key
 // drm_resolve_device_patch           input/drm.rs configure_device
 // drm_resolve_touch_output           input/drm.rs resolve_touch_output_keys
+// drm_touch_target_for_device        input/drm.rs touch_mapping_for_device
+// drm_touch_map_target               input/touch.rs event_location
+//                                    map_normalized_to_output/_to_layout
+// drm_plan_touch_rule_calls          touch output mapping live config push
 // drm_libinput_config               input/drm.rs configure_device mapping
 // drm_apply_input_config            input/drm.rs reconfigure_all_devices
 // WaylandDrmBackend                  runtime/drm.rs run + runtime/drm/session.rs
@@ -925,6 +929,11 @@ pub struct WmDrmOutput {
     pub internal: u32,
     pub mode_count: u32,
     pub pad: u32,
+    /// Current output presentation transform/scale as reported by the host
+    /// (wl_output_transform 0..7, scale x1000). Filled by wmwl_drm_outputs
+    /// and consumed by drm_monitor_plan / touch mapping tests.
+    pub transform: u32,
+    pub scale_milli: u32,
 }
 
 pub fn WmDrmOutput.zero() -> WmDrmOutput {
@@ -932,6 +941,7 @@ pub fn WmDrmOutput.zero() -> WmDrmOutput {
         name: [0u8; 32], connector: 0u32, crtc: 0u32, x: 0i32, y: 0i32,
         width: 0i32, height: 0i32, refresh_mhz: 0u32, enabled: 0u32,
         internal: 0u32, mode_count: 0u32, pad: 0u32,
+        transform: 0u32, scale_milli: 0u32,
     }
 }
 
@@ -980,6 +990,443 @@ pub struct WmDrmRelayoutInput {
 
 pub fn WmDrmRelayoutInput.zero() -> WmDrmRelayoutInput {
     WmDrmRelayoutInput { enabled: 0u32, width: 0i32, height: 0i32, pad: 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Touch mapping (Rust input/drm.rs + input/touch.rs)
+// ---------------------------------------------------------------------------
+
+/// Rust `TouchMappingTarget`: automatic follows a sole active output (with
+/// its transform) or the layout bounds for multiple outputs; Layout maps
+/// across the active output bounding box; Output(addresses one output by
+/// name).
+@derive(std.Eq, std.Show)
+pub enum DrmTouchTarget {
+    Automatic,
+    Layout,
+    Output(str),
+}
+
+/// One output as touch mapping sees it. `mode_w`/`mode_h` are the raw
+/// framebuffer mode size; `transform` is the wl_output_transform (0..7);
+/// `scale_milli` is the output scale x1000 (0 means unset, i.e. 1.0).
+@derive(std.Eq, std.Show)
+pub struct DrmTouchOutput {
+    pub name: str,
+    pub x: i32,
+    pub y: i32,
+    pub mode_w: i32,
+    pub mode_h: i32,
+    pub transform: u32,
+    pub scale_milli: u32,
+    pub enabled: bool,
+}
+
+/// Rust `TouchMappingTarget::configured`.
+pub fn drm_touch_target_configured(value: str) -> DrmTouchTarget {
+    if value == "*" { DrmTouchTarget.Layout } else { DrmTouchTarget.Output(value.clone()) }
+}
+
+/// Rust `touch_mapping_for_device`: configured selector first, then libinput's
+/// `LIBINPUT_OUTPUT_NAME` (udev hint), else Automatic.
+pub fn drm_touch_target_for_device(
+    configs: Map<str, InputCfgPatch>, device_id: str, device_name: str,
+    type_key: str, output_name: Option<str>,
+) -> DrmTouchTarget {
+    match drm_resolve_touch_output(configs, device_id, device_name, type_key) {
+        .Some(value) => drm_touch_target_configured(value),
+        .None => match output_name {
+            .Some(name) => DrmTouchTarget.Output(name.clone()),
+            .None => DrmTouchTarget.Automatic,
+        },
+    }
+}
+
+pub fn drm_touch_transform_swaps(transform: u32) -> bool {
+    transform == 1u32 || transform == 3u32 || transform == 5u32 || transform == 7u32
+}
+
+fn drm_touch_transform_clamped(transform: u32) -> u32 {
+    if transform > 7u32 { 0u32 } else { transform }
+}
+
+/// Smithay `Transform::transform_point_in` (all eight wl_output transforms).
+/// Kept local because the input coordinate conversion must match Rust exactly.
+pub fn drm_touch_transform_point(
+    transform: u32, area_w: f64, area_h: f64, x: f64, y: f64,
+) -> (f64, f64) {
+    match drm_touch_transform_clamped(transform) {
+        1u32 => (area_h - y, x),
+        2u32 => (area_w - x, area_h - y),
+        3u32 => (y, area_w - x),
+        4u32 => (area_w - x, y),
+        5u32 => (y, x),
+        6u32 => (x, area_h - y),
+        7u32 => (area_h - y, area_w - x),
+        _ => (x, y),
+    }
+}
+
+fn drm_touch_scale(scale_milli: u32) -> f64 {
+    if scale_milli == 0u32 { 1.0 } else { scale_milli.to_f64() / 1000.0 }
+}
+
+/// Transformed physical size divided by scale, rounded up and clamped to a
+/// positive i32 (Rust `transform_size(...).to_logical(...).to_i32_ceil()`).
+fn drm_touch_dimension(pixels: i32, scale: f64) -> i32 {
+    if pixels <= 0i32 || !(scale > 0.0) || !scale.is_finite() { return 0i32 }
+    let value = pixels.to_f64() / scale
+    if !value.is_finite() || value >= 2147483647.0 { return 2147483647i32 }
+    if value <= 1.0 { return 1i32 }
+    let truncated = value.to_i64()
+    if value > truncated.to_f64() { (truncated + 1i64).to_i32() } else { truncated.to_i32() }
+}
+
+/// Logical desktop rectangle of one output (Rust `Space::output_geometry`).
+pub fn drm_touch_output_rect(o: DrmTouchOutput) -> Rect {
+    let transform = drm_touch_transform_clamped(o.transform)
+    let scale = drm_touch_scale(o.scale_milli)
+    let swaps = drm_touch_transform_swaps(transform)
+    let transformed_w = if swaps { o.mode_h } else { o.mode_w }
+    let transformed_h = if swaps { o.mode_w } else { o.mode_h }
+    Rect {
+        x: o.x,
+        y: o.y,
+        w: drm_touch_dimension(transformed_w, scale),
+        h: drm_touch_dimension(transformed_h, scale),
+    }
+}
+
+fn drm_touch_active_outputs(outputs: Vec<DrmTouchOutput>) -> Vec<DrmTouchOutput> {
+    let active: Vec<DrmTouchOutput> = []
+    for o in outputs.view_of() {
+        if o.enabled && o.mode_w > 0i32 && o.mode_h > 0i32 {
+            active.push(o.clone())
+        }
+    }
+    active
+}
+
+/// Rust `NormalizedTouchPosition::new`: reject non-finite values and clamp to
+/// the inclusive [0, 1] range.
+fn drm_touch_normalize(nx: f64, ny: f64) -> Option<(f64, f64)> {
+    if !nx.is_finite() || !ny.is_finite() { return Option<(f64, f64)>.None }
+    let x = if nx < 0.0 { 0.0 } else if nx > 1.0 { 1.0 } else { nx }
+    let y = if ny < 0.0 { 0.0 } else if ny > 1.0 { 1.0 } else { ny }
+    Option<(f64, f64)>.Some((x, y))
+}
+
+/// Rust `confine_touch_to_bounds`: keep contacts on the inclusive last
+/// logical pixel so rounding cannot put an edge contact outside.
+fn drm_touch_confine(value: f64, start: i64, end: i64) -> f64 {
+    let low = start.to_f64()
+    let high = if end > start + 1i64 { (end - 1i64).to_f64() } else { low }
+    if value < low { low } else if value > high { high } else { value }
+}
+
+/// Rust `map_normalized_to_output`.
+pub fn drm_touch_map_output(
+    o: DrmTouchOutput, nx: f64, ny: f64,
+) -> Option<(f64, f64)> {
+    if !nx.is_finite() || !ny.is_finite() { return Option<(f64, f64)>.None }
+    let rect = drm_touch_output_rect(o.clone())
+    if rect.w <= 0i32 || rect.h <= 0i32 { return Option<(f64, f64)>.None }
+    let transform = drm_touch_transform_clamped(o.transform)
+    let swaps = drm_touch_transform_swaps(transform)
+    let geo_w = rect.w.to_f64()
+    let geo_h = rect.h.to_f64()
+    // `untransformed_size = transform.invert().transform_size(geometry.size)`
+    let untransformed_w = if swaps { geo_h } else { geo_w }
+    let untransformed_h = if swaps { geo_w } else { geo_h }
+    let px = nx * untransformed_w
+    let py = ny * untransformed_h
+    let (tx, ty) = drm_touch_transform_point(
+        transform, untransformed_w, untransformed_h, px, py,
+    )
+    let left = rect.x.to_i64()
+    let top = rect.y.to_i64()
+    let right = left + rect.w.to_i64()
+    let bottom = top + rect.h.to_i64()
+    let x = drm_touch_confine(left.to_f64() + tx, left, right)
+    let y = drm_touch_confine(top.to_f64() + ty, top, bottom)
+    Option<(f64, f64)>.Some((x, y))
+}
+
+/// Rust `map_normalized_to_layout` over the active output bounding box
+/// (includes negative origins; bounds computed in i64 to avoid overflow).
+pub fn drm_touch_map_layout(
+    outputs: Vec<DrmTouchOutput>, nx: f64, ny: f64,
+) -> Option<(f64, f64)> {
+    if !nx.is_finite() || !ny.is_finite() { return Option<(f64, f64)>.None }
+    let active = drm_touch_active_outputs(outputs)
+    if active.is_empty() { return Option<(f64, f64)>.None }
+    let first = drm_touch_output_rect(active[0].clone())
+    if first.w <= 0i32 || first.h <= 0i32 { return Option<(f64, f64)>.None }
+    // Compute the layout extents directly in i64 so output origins near the
+    // i32 limits cannot overflow the bounding box (Rust layout_bounds uses
+    // i32 arithmetic).
+    let left_edge = first.x.to_i64()
+    let top_edge = first.y.to_i64()
+    let right_edge = first.x.to_i64() + first.w.to_i64()
+    let bottom_edge = first.y.to_i64() + first.h.to_i64()
+    for o in active.view_of() {
+        let r = drm_touch_output_rect(o.clone())
+        if r.w <= 0i32 || r.h <= 0i32 { continue }
+        let left = r.x.to_i64()
+        let top = r.y.to_i64()
+        let right = left + r.w.to_i64()
+        let bottom = top + r.h.to_i64()
+        if left < left_edge { left_edge = left }
+        if top < top_edge { top_edge = top }
+        if right > right_edge { right_edge = right }
+        if bottom > bottom_edge { bottom_edge = bottom }
+    }
+    if right_edge <= left_edge { right_edge = left_edge + 1i64 }
+    if bottom_edge <= top_edge { bottom_edge = top_edge + 1i64 }
+    let raw_x = left_edge.to_f64() + nx * (right_edge - left_edge).to_f64()
+    let raw_y = top_edge.to_f64() + ny * (bottom_edge - top_edge).to_f64()
+    let x = drm_touch_confine(raw_x, left_edge, right_edge)
+    let y = drm_touch_confine(raw_y, top_edge, bottom_edge)
+    Option<(f64, f64)>.Some((x, y))
+}
+
+/// Rust `event_location` automatic branch: a sole active output follows its
+/// transform; multiple active outputs map across the layout bounds.
+pub fn drm_touch_map_automatic(
+    outputs: Vec<DrmTouchOutput>, nx: f64, ny: f64,
+) -> Option<(f64, f64)> {
+    let active = drm_touch_active_outputs(outputs)
+    if active.is_empty() { return Option<(f64, f64)>.None }
+    if active.len() == 1u64 {
+        return drm_touch_map_output(active[0].clone(), nx, ny)
+    }
+    drm_touch_map_layout(active, nx, ny)
+}
+
+/// Resolve the target against the active outputs and map [0,1] coordinates
+/// into global compositor space. A configured output that is absent or
+/// disabled falls back to the automatic output/layout mapping.
+pub fn drm_touch_map_target(
+    outputs: Vec<DrmTouchOutput>, target: DrmTouchTarget, nx: f64, ny: f64,
+) -> Option<(f64, f64)> {
+    let coords = match drm_touch_normalize(nx, ny) {
+        .Some(pair) => pair,
+        .None => return Option<(f64, f64)>.None,
+    }
+    let active = drm_touch_active_outputs(outputs)
+    match target {
+        .Automatic => drm_touch_map_automatic(active, coords.0, coords.1),
+        .Layout => drm_touch_map_layout(active, coords.0, coords.1),
+        .Output(name) => {
+            let found: Option<DrmTouchOutput> = Option<DrmTouchOutput>.None
+            for o in active.view_of() {
+                if o.name == name { found = Option<DrmTouchOutput>.Some(o.clone()) }
+            }
+            match found {
+                .Some(o) => match drm_touch_map_output(o, coords.0, coords.1) {
+                    .Some(point) => Option<(f64, f64)>.Some(point),
+                    .None => drm_touch_map_automatic(active.clone(), coords.0, coords.1),
+                },
+                .None => drm_touch_map_automatic(active.clone(), coords.0, coords.1),
+            }
+        }
+    }
+}
+
+/// Full device->output touch mapping used by tests and the C host: resolve
+/// the selector target, then map normalized libinput coordinates.
+pub fn drm_touch_map_for_device(
+    outputs: Vec<DrmTouchOutput>, configs: Map<str, InputCfgPatch>,
+    device_id: str, device_name: str, type_key: str, output_name: Option<str>,
+    nx: f64, ny: f64,
+) -> Option<(f64, f64)> {
+    let target = drm_touch_target_for_device(
+        configs, device_id, device_name, type_key, output_name,
+    )
+    drm_touch_map_target(outputs, target, nx, ny)
+}
+
+// ---------------------------------------------------------------------------
+// Touch mapping config transport (existing WlHost.drm_input_config ABI)
+// ---------------------------------------------------------------------------
+
+/// The public `wmwl_drm_input_config` C signature has six int32 words and the
+/// device index. Real devices use indices 0..15; indices with bit 31 set are
+/// internal commands carrying length-prefixed touch mapping snapshots to the
+/// DRM host without growing the shared header/service ABI. Each chunk call's
+/// six int32 words carry 24 payload bytes (little-endian).
+pub const DRM_CFG_CMD_RULES_BEGIN: u32 = 0x80000000u32
+pub const DRM_CFG_CMD_RULES_CHUNK: u32 = 0x80000001u32
+pub const DRM_CFG_CMD_RULES_COMMIT: u32 = 0x80000002u32
+pub const DRM_CFG_CMD_OUTPUTS_BEGIN: u32 = 0x80000003u32
+pub const DRM_CFG_CMD_OUTPUTS_CHUNK: u32 = 0x80000004u32
+pub const DRM_CFG_CMD_OUTPUTS_COMMIT: u32 = 0x80000005u32
+pub const DRM_TOUCH_RULE_KEY_CAP: u64 = 80u64
+pub const DRM_TOUCH_RULE_TARGET_CAP: u64 = 80u64
+
+/// One call to the existing 8-argument `WlHost.drm_input_config` host seam.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct DrmCfgCall {
+    pub index: u32,
+    pub arg0: i32,
+    pub arg1: i32,
+    pub arg2: i32,
+    pub arg3: i32,
+    pub arg4: i32,
+    pub arg5: i32,
+}
+
+fn drm_cfg_call(index: u32) -> DrmCfgCall {
+    DrmCfgCall { index, arg0: 0i32, arg1: 0i32, arg2: 0i32, arg3: 0i32, arg4: 0i32, arg5: 0i32 }
+}
+
+fn drm_touch_payload_u32(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xFFu32).to_u8())
+    out.push(((value >> 8u32) & 0xFFu32).to_u8())
+    out.push(((value >> 16u32) & 0xFFu32).to_u8())
+    out.push(((value >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn drm_touch_payload_raw(mut out: Vec<u8>, bytes: [u8]) {
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        out.push(bytes[i])
+        i += 1u64
+    }
+}
+
+fn drm_touch_payload_word(payload: Vec<u8>, off: u64) -> u32 {
+    let b0 = if off < payload.len() { payload[off] } else { 0u8 }
+    let b1 = if off + 1u64 < payload.len() { payload[off + 1u64] } else { 0u8 }
+    let b2 = if off + 2u64 < payload.len() { payload[off + 2u64] } else { 0u8 }
+    let b3 = if off + 3u64 < payload.len() { payload[off + 3u64] } else { 0u8 }
+    b0.to_u32() | (b1.to_u32() << 8u32) | (b2.to_u32() << 16u32) | (b3.to_u32() << 24u32)
+}
+
+fn drm_touch_chunk_calls(
+    begin_index: u32, chunk_index: u32, commit_index: u32, payload: Vec<u8>,
+) -> Vec<DrmCfgCall> {
+    let calls: Vec<DrmCfgCall> = []
+    // The begin call's first word carries the exact payload length so the
+    // host ignores zero padding in the final 24-byte chunk.
+    calls.push(DrmCfgCall {
+        index: begin_index, arg0: payload.len().to_i32(), arg1: 0i32, arg2: 0i32,
+        arg3: 0i32, arg4: 0i32, arg5: 0i32,
+    })
+    let off: u64 = 0u64
+    while off < payload.len() {
+        calls.push(DrmCfgCall {
+            index: chunk_index,
+            arg0: drm_touch_payload_word(payload, off).to_i32(),
+            arg1: drm_touch_payload_word(payload, off + 4u64).to_i32(),
+            arg2: drm_touch_payload_word(payload, off + 8u64).to_i32(),
+            arg3: drm_touch_payload_word(payload, off + 12u64).to_i32(),
+            arg4: drm_touch_payload_word(payload, off + 16u64).to_i32(),
+            arg5: drm_touch_payload_word(payload, off + 20u64).to_i32(),
+        })
+        off += 24u64
+    }
+    calls.push(drm_cfg_call(commit_index))
+    calls
+}
+
+/// Serialize `[input.*].map_to_output` rules as count + records of
+/// (key_len, target_len, key bytes, target bytes). Keys are sorted for
+/// deterministic payloads; precedence is resolved by the C host from the
+/// device id/name/type/wildcard keys, not from insertion order.
+pub fn drm_touch_rules_payload(configs: Map<str, InputCfgPatch>) -> Vec<u8> {
+    let keys: Vec<str> = []
+    configs.for_each { (key: str, patch: InputCfgPatch) -> () =>
+        match patch.map_to_output {
+            .Some(_) => keys.push(key.clone()),
+            .None => {}
+        }
+    }
+    keys.sort()
+    let rules: Vec<(str, str)> = []
+    for key in keys.view_of() {
+        match configs.lookup(key.clone()) {
+            .Some(patch) => match patch.map_to_output {
+                .Some(target) => {
+                    if key.len() < DRM_TOUCH_RULE_KEY_CAP
+                        && target.len() < DRM_TOUCH_RULE_TARGET_CAP {
+                        rules.push((key.clone(), target))
+                    }
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    let out: Vec<u8> = []
+    drm_touch_payload_u32(mut out, rules.len().to_u32())
+    for rule in rules.view_of() {
+        let key_bytes = std.bytes.of_str(rule.0.clone())
+        let target_bytes = std.bytes.of_str(rule.1.clone())
+        drm_touch_payload_u32(mut out, key_bytes.len().to_u32())
+        drm_touch_payload_u32(mut out, target_bytes.len().to_u32())
+        drm_touch_payload_raw(mut out, key_bytes)
+        drm_touch_payload_raw(mut out, target_bytes)
+    }
+    out
+}
+
+/// Plan the host calls that push a fresh touch-rule snapshot (empty map =
+/// clear rules). Called after libinput device config on every apply.
+pub fn drm_plan_touch_rule_calls(configs: Map<str, InputCfgPatch>) -> Vec<DrmCfgCall> {
+    let payload = drm_touch_rules_payload(configs)
+    drm_touch_chunk_calls(
+        DRM_CFG_CMD_RULES_BEGIN, DRM_CFG_CMD_RULES_CHUNK, DRM_CFG_CMD_RULES_COMMIT, payload,
+    )
+}
+
+/// Output scale as the host's milli fixed-point (invalid scales fall back to
+/// 1.0, matching output_logical_size).
+pub fn drm_touch_scale_milli(scale: f64) -> u32 {
+    if !scale.is_finite() || scale <= 0.0 { return 1000u32 }
+    let value = scale * 1000.0
+    if value < 1.0 { return 1u32 }
+    if value >= 2147483647.0 { return 2147483647u32 }
+    let truncated = value.to_i64()
+    let rounded = if value - truncated.to_f64() >= 0.5 { truncated + 1i64 } else { truncated }
+    rounded.to_u32()
+}
+
+/// Serialize planned output assignments for touch mapping: each record is
+/// (name_len, enabled, x, y, raw_w, raw_h, transform, scale_milli, name).
+/// `OutputAssignment.rect` is rotation-adjusted framebuffer size; undo the
+/// transform to store the raw mode size so the host computes the same
+/// transformed logical geometry as Rust Space::output_geometry.
+pub fn drm_touch_outputs_payload(assignments: Vec<OutputAssignment>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    drm_touch_payload_u32(mut out, assignments.len().to_u32())
+    for a in assignments.view_of() {
+        let transform = wl_transform_from_name(a.transform.clone()).to_u32()
+        let swaps = drm_touch_transform_swaps(transform)
+        let raw_w = if swaps { a.rect.h } else { a.rect.w }
+        let raw_h = if swaps { a.rect.w } else { a.rect.h }
+        let name_bytes = std.bytes.of_str(a.name.clone())
+        drm_touch_payload_u32(mut out, name_bytes.len().to_u32())
+        drm_touch_payload_u32(mut out, if a.enabled { 1u32 } else { 0u32 })
+        drm_touch_payload_u32(mut out, a.rect.x.to_u32())
+        drm_touch_payload_u32(mut out, a.rect.y.to_u32())
+        drm_touch_payload_u32(mut out, raw_w.to_u32())
+        drm_touch_payload_u32(mut out, raw_h.to_u32())
+        drm_touch_payload_u32(mut out, transform)
+        drm_touch_payload_u32(mut out, drm_touch_scale_milli(a.scale))
+        drm_touch_payload_raw(mut out, name_bytes)
+    }
+    out
+}
+
+/// Plan the host calls that push the planned output rect/transform/scale
+/// snapshot for touch mapping after `apply_monitor_config`.
+pub fn drm_plan_touch_output_calls(assignments: Vec<OutputAssignment>) -> Vec<DrmCfgCall> {
+    let payload = drm_touch_outputs_payload(assignments)
+    drm_touch_chunk_calls(
+        DRM_CFG_CMD_OUTPUTS_BEGIN, DRM_CFG_CMD_OUTPUTS_CHUNK,
+        DRM_CFG_CMD_OUTPUTS_COMMIT, payload,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,6 +1654,10 @@ pub fn drm_outputs_to_backend(raw: [WmDrmOutput], count: u64) -> Vec<BackendOutp
         while i < n {
             if cstr_at(raw[i].name) == p.name {
                 bo.refresh_milli = raw[i].refresh_mhz
+                bo.transform = wl_transform_name(raw[i].transform.to_i32())
+                bo.scale = if raw[i].scale_milli > 0u32 {
+                    raw[i].scale_milli.to_f64() / 1000.0
+                } else { 1.0 }
                 break
             }
             i += 1
@@ -1236,6 +1687,10 @@ pub fn drm_monitor_plan(
                 Rect { x: o.x, y: o.y, w: o.width, h: o.height },
             )
             bo.refresh_milli = o.refresh_mhz
+            bo.transform = wl_transform_name(o.transform.to_i32())
+            bo.scale = if o.scale_milli > 0u32 {
+                o.scale_milli.to_f64() / 1000.0
+            } else { 1.0 }
             outs.push(bo)
             let refresh = if o.refresh_mhz > 0u32 { o.refresh_mhz } else { DEFAULT_REFRESH_MILLIHZ }
             modes.insert(name, [(o.width.to_u32(), o.height.to_u32(), refresh)])
@@ -1315,6 +1770,15 @@ pub fn drm_apply_input_config(handle: u64, configs: Map<str, InputCfgPatch>) nee
         let _ = WlHost.drm_input_config(
             handle, call.index, call.tap, call.natural_scroll, call.accel_profile,
             call.speed_x1000, if call.speed_set { 1i32 } else { 0i32 }, call.left_handed,
+        )
+    }
+    // Push the live map_to_output rule snapshot through the same host seam so
+    // touch events resolve the current config without reconfiguring devices.
+    let touch_calls = drm_plan_touch_rule_calls(configs)
+    for call in touch_calls.view_of() {
+        let _ = WlHost.drm_input_config(
+            handle, call.index, call.arg0, call.arg1, call.arg2, call.arg3,
+            call.arg4, call.arg5,
         )
     }
 }
@@ -1426,7 +1890,16 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
         let raw: [WmDrmOutput; 16] = [WmDrmOutput.zero(); 16]
         let total = WlHost.drm_outputs(handle, mut raw)
         let n = if total.to_u64() > 16u64 { 16u64 } else { total.to_u64() }
-        if n == 0u64 { return drm_backend_outputs(handle) }
+        if n == 0u64 {
+            let clear_calls = drm_plan_touch_output_calls([])
+            for call in clear_calls.view_of() {
+                let _ = WlHost.drm_input_config(
+                    handle, call.index, call.arg0, call.arg1, call.arg2,
+                    call.arg3, call.arg4, call.arg5,
+                )
+            }
+            return drm_backend_outputs(handle)
+        }
         let lid_raw = WlHost.drm_lid_state(handle)
         let closed = lid_raw == 1i32
         let policy = std.cell.Cell.get(lid_policy)
@@ -1473,6 +1946,13 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
             // current host only exposes whole-output enable/disable and
             // automatic relayout; Blood still plans them for when that path
             // exists.
+        }
+        let out_touch_calls = drm_plan_touch_output_calls(assignments.clone())
+        for call in out_touch_calls.view_of() {
+            let _ = WlHost.drm_input_config(
+                handle, call.index, call.arg0, call.arg1, call.arg2, call.arg3,
+                call.arg4, call.arg5,
+            )
         }
         let _ = WlHost.drm_repaint(handle)
         drm_backend_outputs(handle)

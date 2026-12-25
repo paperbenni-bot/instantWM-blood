@@ -9,6 +9,21 @@ extern service DrmPropsTestHost {
     fn close_security_window(handle: u64) = "wmwl_test_security_window_close"
 }
 
+// Synthetic DRM host + injected touch devices/events for touch map_to_output
+// native tests (the hardware libinput path stays TODO(hw)).
+extern service DrmTouchTestHost {
+    fn host_open() -> u64 = "wmwl_test_drm_touch_host_open"
+    fn host_close() = "wmwl_test_drm_touch_host_close"
+    fn add_output(handle: u64, x: i32, y: i32, w: i32, h: i32,
+                  transform: i32, scale_milli: i32, enabled: i32,
+                  name: [u8]) -> i32 = "wmwl_test_drm_touch_host_add_output"
+    fn set_device(id: [u8], name: [u8], caps: u32, output_name: [u8]) = "wmwl_test_drm_touch_set_device"
+    fn touch_map(handle: u64, nx_milli: i32, ny_milli: i32, mut out: [i32]) -> i32 = "wmwl_test_drm_touch_map"
+    fn touch_feed(handle: u64, down: i32, slot: i32, nx_milli: i32, ny_milli: i32) -> i32 = "wmwl_test_drm_touch_feed"
+    fn touch_point(slot: i32, mut out: [i32]) -> i32 = "wmwl_test_drm_touch_point"
+    fn config_counts(handle: u64, mut out: [i32]) -> i32 = "wmwl_test_drm_touch_config_counts"
+}
+
 // Tests for the DRM/KMS backend's pure policy (wayland_drm.blood).
 //
 // Everything here runs on the VM engine: it covers the logic ported from the
@@ -43,6 +58,44 @@ fn drm_test_mode_info(w: u32, h: u32, refresh_mhz: u32, preferred: u32, index: u
     WmDrmModeInfo {
         width: w, height: h, refresh_mhz, preferred, index, pad: 0u32,
     }
+}
+
+fn touch_out(name: str, x: i32, y: i32, w: i32, h: i32,
+             transform: u32, scale_milli: u32, enabled: bool) -> DrmTouchOutput {
+    DrmTouchOutput {
+        name: name.clone(), x, y, mode_w: w, mode_h: h, transform, scale_milli, enabled,
+    }
+}
+
+fn drm_test_round_milli(v: f64) -> i32 {
+    let x = v * 1000.0
+    if x >= 0.0 {
+        let t = x.to_i64()
+        if x - t.to_f64() >= 0.5 { (t + 1i64).to_i32() } else { t.to_i32() }
+    } else {
+        let t = x.to_i64()
+        if t.to_f64() - x >= 0.5 { (t - 1i64).to_i32() } else { t.to_i32() }
+    }
+}
+
+fn drm_test_expect_point(actual: Option<(f64, f64)>, want_x: f64, want_y: f64) {
+    match actual {
+        .Some((x, y)) => {
+            assert (x - want_x).abs() < 0.0001
+            assert (y - want_y).abs() < 0.0001
+        }
+        .None => assert false,
+    }
+}
+
+fn drm_test_cfg_map(entries: Vec<(str, Option<str>)>) -> Map<str, InputCfgPatch> {
+    let out: Map<str, InputCfgPatch> = Map.new()
+    for entry in entries.view_of() {
+        let patch = drm_input_patch_empty()
+        patch.map_to_output = entry.1.clone()
+        out.insert(entry.0.clone(), move patch)
+    }
+    out
 }
 
 test "drm seat name from the environment" {
@@ -405,6 +458,268 @@ test "drm touch mapping precedence is id, name, type, wildcard" {
     // Nothing configured.
     let none: Map<str, InputCfgPatch> = Map.new()
     assert drm_resolve_touch_output(none, "event12", "Touchscreen", "type:touch").is_none()
+}
+
+test "drm touch targets use selector precedence then LIBINPUT_OUTPUT_NAME" {
+    let cfgs = drm_test_cfg_map([
+        ("*", Option<str>.Some("wild")),
+        ("type:touch", Option<str>.Some("eDP-1")),
+        ("Touchscreen", Option<str>.Some("HDMI-A-1")),
+        ("event12", Option<str>.Some("DP-1")),
+    ])
+    // id shadows name/type/wildcard, and configured map_to_output shadows
+    // libinput's LIBINPUT_OUTPUT_NAME.
+    match drm_touch_target_for_device(cfgs.clone(), "event12", "Touchscreen",
+                                      "type:touch", Option<str>.Some("eDP-2")) {
+        .Output(name) => assert name == "DP-1",
+        _ => assert false,
+    }
+    match drm_touch_target_for_device(cfgs.clone(), "event99", "Touchscreen",
+                                      "type:touch", Option<str>.Some("eDP-2")) {
+        .Output(name) => assert name == "HDMI-A-1",
+        _ => assert false,
+    }
+    match drm_touch_target_for_device(cfgs.clone(), "event99", "Other",
+                                      "type:touch", Option<str>.None) {
+        .Output(name) => assert name == "eDP-1",
+        _ => assert false,
+    }
+    match drm_touch_target_for_device(cfgs.clone(), "event99", "Other",
+                                      "type:switch", Option<str>.None) {
+        .Output(name) => assert name == "wild",
+        _ => assert false,
+    }
+    // "*" is the explicit whole-layout selector.
+    let star = drm_test_cfg_map([("*", Option<str>.Some("*"))])
+    match drm_touch_target_for_device(star, "event12", "Touchscreen",
+                                      "type:touch", Option<str>.Some("eDP-1")) {
+        .Layout => {}
+        _ => assert false,
+    }
+    // An unset specific entry falls through to the next selector; with no
+    // configured target, LIBINPUT_OUTPUT_NAME wins over Automatic.
+    let partial = drm_test_cfg_map([
+        ("event12", Option<str>.None),
+        ("type:touch", Option<str>.Some("eDP-1")),
+    ])
+    match drm_touch_target_for_device(partial.clone(), "event12", "Touchscreen",
+                                      "type:touch", Option<str>.Some("HDMI-A-1")) {
+        .Output(name) => assert name == "eDP-1",
+        _ => assert false,
+    }
+    let none = drm_test_cfg_map([("event12", Option<str>.None)])
+    match drm_touch_target_for_device(none.clone(), "event12", "Touchscreen",
+                                      "type:touch", Option<str>.Some("HDMI-A-1")) {
+        .Output(name) => assert name == "HDMI-A-1",
+        _ => assert false,
+    }
+    match drm_touch_target_for_device(none, "event12", "Touchscreen",
+                                      "type:touch", Option<str>.None) {
+        .Automatic => {}
+        _ => assert false,
+    }
+}
+
+test "drm touch mapping applies output transform and scale" {
+    // Rust touch.rs test vectors: rotated output at (100,200), normalized
+    // (0.25, 0.75) -> (370, 680); explicit layout ignores the transform.
+    let rotated = touch_out("panel", 100, 200, 1920, 1080, 1u32, 1000u32, true)
+    let sole_rotated: Vec<DrmTouchOutput> = [rotated.clone()]
+    drm_test_expect_point(drm_touch_map_output(rotated.clone(), 0.25, 0.75), 370.0, 680.0)
+    drm_test_expect_point(drm_touch_map_target(sole_rotated.clone(), .Automatic, 0.25, 0.75), 370.0, 680.0)
+    drm_test_expect_point(drm_touch_map_target(sole_rotated.clone(), .Layout, 0.25, 0.75), 370.0, 1640.0)
+    // Normal transform with negative origin.
+    let normal = touch_out("normal", -50, 20, 1920, 1080, 0u32, 1000u32, true)
+    drm_test_expect_point(drm_touch_map_output(normal, 0.5, 0.25), 910.0, 290.0)
+    // Scale 2 halves the logical size; 90-degree rotation maps through it.
+    let scaled = touch_out("scaled", 10, 20, 1920, 1080, 1u32, 2000u32, true)
+    let rect = drm_touch_output_rect(scaled.clone())
+    assert rect.w == 540i32 && rect.h == 960i32
+    drm_test_expect_point(drm_touch_map_output(scaled, 0.25, 0.75), 145.0, 260.0)
+    // A zero/unset scale means 1.0; unknown transforms behave as normal.
+    let defaults = touch_out("defaults", 0, 0, 800, 600, 99u32, 0u32, true)
+    let drect = drm_touch_output_rect(defaults)
+    assert drect.w == 800i32 && drect.h == 600i32
+}
+
+test "drm touch mapping matches smithay transform table for all eight transforms" {
+    let t: u32 = 0u32
+    while t < 8u32 {
+        let o = touch_out("panel", 40, -20, 1200, 800, t, 1000u32, true)
+        // Rust Transform::transform_point_in at normalized (0.25, 0.75)
+        // for an untransformed area of 1200x800, plus origin (40,-20).
+        let want_x = match t {
+            0u32 => 340.0,
+            1u32 => 240.0,
+            2u32 => 940.0,
+            3u32 => 640.0,
+            4u32 => 940.0,
+            5u32 => 640.0,
+            6u32 => 340.0,
+            _ => 240.0,
+        }
+        let want_y = match t {
+            0u32 => 580.0,
+            1u32 => 280.0,
+            2u32 => 180.0,
+            3u32 => 880.0,
+            4u32 => 580.0,
+            5u32 => 280.0,
+            6u32 => 180.0,
+            _ => 880.0,
+        }
+        drm_test_expect_point(drm_touch_map_output(o.clone(), 0.25, 0.75), want_x, want_y)
+        // Every transform preserves the logical output center.
+        let rect = drm_touch_output_rect(o.clone())
+        let cx = rect.x.to_f64() + rect.w.to_f64() / 2.0
+        let cy = rect.y.to_f64() + rect.h.to_f64() / 2.0
+        drm_test_expect_point(drm_touch_map_output(o, 0.5, 0.5), cx, cy)
+        t += 1u32
+    }
+}
+
+test "drm touch automatic follows sole output or layout and falls back" {
+    let panel = touch_out("eDP-1", 100, 200, 1920, 1080, 1u32, 1000u32, true)
+    let external = touch_out("HDMI-A-1", 1180, 200, 1920, 1080, 0u32, 1000u32, true)
+    // Sole rotated output: automatic follows transform; "*" layout does not.
+    let sole_panel: Vec<DrmTouchOutput> = [panel.clone()]
+    drm_test_expect_point(drm_touch_map_target(sole_panel.clone(), .Automatic, 0.25, 0.75), 370.0, 680.0)
+    drm_test_expect_point(drm_touch_map_target(sole_panel, .Layout, 0.25, 0.75), 370.0, 1640.0)
+    // Multiple outputs: automatic falls back to layout bounds (3000x1920
+    // starting at 100,200; the rotated panel is 1080 wide in logical space).
+    let both: Vec<DrmTouchOutput> = [panel.clone(), external.clone()]
+    drm_test_expect_point(drm_touch_map_target(both.clone(), .Automatic, 0.25, 0.75), 850.0, 1640.0)
+    drm_test_expect_point(drm_touch_map_target(both.clone(), .Layout, 0.25, 0.75), 850.0, 1640.0)
+    drm_test_expect_point(
+        drm_touch_map_target(both.clone(), .Output("eDP-1"), 0.25, 0.75), 370.0, 680.0)
+    // Absent configured target falls back to automatic layout.
+    drm_test_expect_point(
+        drm_touch_map_target(both.clone(), .Output("DP-9"), 0.25, 0.75), 850.0, 1640.0)
+    // Disabled second output: automatic and a disabled configured target both
+    // resolve to the sole active rotated output.
+    let external_off = touch_out("HDMI-A-1", 1180, 200, 1920, 1080, 0u32, 1000u32, false)
+    let panel_only: Vec<DrmTouchOutput> = [panel.clone(), external_off.clone()]
+    drm_test_expect_point(drm_touch_map_target(panel_only.clone(), .Automatic, 0.25, 0.75), 370.0, 680.0)
+    drm_test_expect_point(
+        drm_touch_map_target(panel_only.clone(), .Output("HDMI-A-1"), 0.25, 0.75), 370.0, 680.0)
+    drm_test_expect_point(drm_touch_map_target(panel_only, .Layout, 0.25, 0.75), 370.0, 1640.0)
+    // No active output: no mapping target.
+    let both_off: Vec<DrmTouchOutput> = [
+        touch_out("eDP-1", 100, 200, 1920, 1080, 1u32, 1000u32, false),
+    ]
+    assert drm_touch_map_target(both_off.clone(), .Automatic, 0.25, 0.75).is_none()
+    assert drm_touch_map_target(both_off.clone(), .Layout, 0.25, 0.75).is_none()
+    assert drm_touch_map_target(both_off, .Output("eDP-1"), 0.25, 0.75).is_none()
+}
+
+test "drm touch layout includes negative origins and clamps bounds" {
+    let a = touch_out("A", -1920, 100, 1920, 1080, 0u32, 1000u32, true)
+    let b = touch_out("B", 200, -50, 2560, 1440, 0u32, 1000u32, true)
+    // Bounds (-1920,-50,4680,1440); normalized (0.25,0.75) -> (-750,1030).
+    let layout_pair: Vec<DrmTouchOutput> = [a, b]
+    drm_test_expect_point(drm_touch_map_target(layout_pair, .Layout, 0.25, 0.75), -750.0, 1030.0)
+    // Out-of-range normalized inputs clamp to [0,1] and then to the last
+    // logical pixel (never outside the output).
+    let panel = touch_out("panel", -50, 20, 1920, 1080, 0u32, 1000u32, true)
+    let panel_only: Vec<DrmTouchOutput> = [panel.clone()]
+    drm_test_expect_point(drm_touch_map_output(panel.clone(), -0.25, 1.25), -50.0, 1099.0)
+    drm_test_expect_point(drm_touch_map_output(panel.clone(), 1.0, 0.0), 1869.0, 20.0)
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    assert drm_touch_map_output(panel.clone(), nan, 0.5).is_none()
+    assert drm_touch_map_output(panel.clone(), 0.5, inf).is_none()
+    assert drm_touch_map_target(panel_only, .Automatic, nan, 0.5).is_none()
+    // Every transform keeps edge contacts inside the output rectangle,
+    // including negative origins and after WM rounding to integer pixels.
+    let t: u32 = 0u32
+    while t < 8u32 {
+        let o = touch_out("panel", -1200, -800, 1200, 800, t, 1000u32, true)
+        let rect = drm_touch_output_rect(o.clone())
+        let xs: [f64; 5] = [0.0, 0.0001, 0.5, 0.9999, 1.0]
+        for nx in xs {
+            for ny in xs {
+                match drm_touch_map_output(o.clone(), nx, ny) {
+                    .Some((x, y)) => {
+                        assert x >= rect.x.to_f64()
+                        assert y >= rect.y.to_f64()
+                        assert x <= rect.x.to_f64() + (rect.w - 1i32).to_f64()
+                        assert y <= rect.y.to_f64() + (rect.h - 1i32).to_f64()
+                        let rx = drm_test_round_milli(x) / 1000i32
+                        let ry = drm_test_round_milli(y) / 1000i32
+                        assert rx >= rect.x && rx < rect.x + rect.w
+                        assert ry >= rect.y && ry < rect.y + rect.h
+                    }
+                    .None => assert false,
+                }
+            }
+        }
+        t += 1u32
+    }
+}
+
+test "drm touch config calls chunk rule and output snapshots" {
+    let cfgs = drm_test_cfg_map([
+        ("type:touch", Option<str>.Some("eDP-1")),
+        ("event12", Option<str>.Some("HDMI-A-1")),
+        ("event99", Option<str>.None),
+    ])
+    let payload = drm_touch_rules_payload(cfgs.clone())
+    assert payload.len() > 4u64
+    assert payload[0] == 2u8
+    let calls = drm_plan_touch_rule_calls(cfgs)
+    assert calls[0].index == DRM_CFG_CMD_RULES_BEGIN
+    assert calls[0].arg0 == payload.len().to_i32()
+    assert calls[calls.len() - 1u64].index == DRM_CFG_CMD_RULES_COMMIT
+    assert calls.len() == 2u64 + (payload.len() + 23u64) / 24u64
+    let rebuilt: Vec<u8> = []
+    let i: u64 = 1u64
+    while i + 1u64 < calls.len() {
+        let c = calls[i]
+        let words: [u32; 6] = [
+            c.arg0.to_u32(), c.arg1.to_u32(), c.arg2.to_u32(),
+            c.arg3.to_u32(), c.arg4.to_u32(), c.arg5.to_u32(),
+        ]
+        let w: u64 = 0u64
+        while w < 6u64 && rebuilt.len() < payload.len() {
+            let v = words[w]
+            let b: u64 = 0u64
+            while b < 4u64 && rebuilt.len() < payload.len() {
+                let byte = (v >> (b * 8u64).to_u32()) & 0xFFu32
+                rebuilt.push(byte.to_u8())
+                b += 1u64
+            }
+            w += 1u64
+        }
+        i += 1u64
+    }
+    assert rebuilt.len() == payload.len()
+    let k: u64 = 0u64
+    while k < payload.len() {
+        assert rebuilt[k] == payload[k]
+        k += 1u64
+    }
+    // Output snapshot: rotated assignment carries raw mode size (undoing the
+    // 90-degree swap) and the scale milli value.
+    let assignment = OutputAssignment {
+        name: "HDMI-A-1",
+        rect: Rect { x: 1000, y: 200, w: 720, h: 1280 },
+        enabled: true,
+        mirror_of: Option<str>.None,
+        scale: 1.0,
+        transform: "90",
+        refresh_hz: Option<f64>.None,
+        vrr: Option<bool>.None,
+    }
+    let out_assignments: Vec<OutputAssignment> = [assignment.clone()]
+    let opayload = drm_touch_outputs_payload(out_assignments.clone())
+    let ocalls = drm_plan_touch_output_calls(out_assignments)
+    assert ocalls[0].index == DRM_CFG_CMD_OUTPUTS_BEGIN
+    assert ocalls[ocalls.len() - 1u64].index == DRM_CFG_CMD_OUTPUTS_COMMIT
+    assert opayload.len() > 36u64
+    assert drm_touch_scale_milli(1.0) == 1000u32
+    assert drm_touch_scale_milli(1.25) == 1250u32
+    assert drm_touch_scale_milli(0.0) == 1000u32
+    assert drm_touch_scale_milli(-2.0) == 1000u32
 }
 
 test "drm device settings use the type key then wildcard" {
@@ -1191,6 +1506,235 @@ test "drm backend read_props shares wayland icon and sandbox queries" {
             assert sec_props.sandbox.sandbox_engine == Option<str>.Some("org.example.Snapshot")
             assert sec_props.sandbox.app_id == Option<str>.Some("app.snapshot")
             assert sec_props.sandbox.instance_id == Option<str>.Some("instance-snap")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DRM touch map_to_output wiring (M12 residual)
+// ---------------------------------------------------------------------------
+
+test "drm touch mapping native matches policy for all output transforms" {
+    provide { WlHost, DrmTouchTestHost } {
+        let host = WlHost.open_headless(b"", 640i32, 480i32)
+        if host == 0u64 { return }
+        defer { WlHost.close(host) }
+        let id_bytes = std.bytes.of_str("event12")
+        let dev_name = std.bytes.of_str("Touchscreen")
+        let panel_name = std.bytes.of_str("panel")
+        let scaled_name = std.bytes.of_str("scaled")
+        let t: u32 = 0u32
+        while t < 8u32 {
+            let h = DrmTouchTestHost.host_open()
+            if h == 0u64 { assert false }
+            assert DrmTouchTestHost.add_output(
+                h, 40i32, -20i32, 1200i32, 800i32, t.to_i32(), 1000i32, 1i32, panel_name) == 1i32
+            DrmTouchTestHost.set_device(id_bytes, dev_name, DRM_DEV_CAP_TOUCH, panel_name)
+            let o = touch_out("panel", 40, -20, 1200, 800, t, 1000u32, true)
+            let samples: [i32; 5] = [0i32, 250i32, 500i32, 999i32, 1000i32]
+            for nx_milli in samples {
+                let ny_milli: i32 = 750i32
+                let out: [i32; 2] = [0i32; 2]
+                assert DrmTouchTestHost.touch_map(h, nx_milli, ny_milli, mut out) == 1i32
+                match drm_touch_map_output(
+                    o.clone(), nx_milli.to_f64() / 1000.0, ny_milli.to_f64() / 1000.0,
+                ) {
+                    .Some((ex, ey)) => {
+                        assert out[0] == drm_test_round_milli(ex)
+                        assert out[1] == drm_test_round_milli(ey)
+                    }
+                    .None => assert false,
+                }
+            }
+            // No rule and no LIBINPUT_OUTPUT_NAME: sole-output automatic
+            // follows the same transform.
+            DrmTouchTestHost.set_device(id_bytes, dev_name, DRM_DEV_CAP_TOUCH, std.bytes.of_str(""))
+            let auto_out: [i32; 2] = [0i32; 2]
+            assert DrmTouchTestHost.touch_map(h, 250i32, 750i32, mut auto_out) == 1i32
+            let single: Vec<DrmTouchOutput> = [o.clone()]
+            match drm_touch_map_target(single, .Automatic, 0.25, 0.75) {
+                .Some((ex, ey)) => {
+                    assert auto_out[0] == drm_test_round_milli(ex)
+                    assert auto_out[1] == drm_test_round_milli(ey)
+                }
+                .None => assert false,
+            }
+            DrmTouchTestHost.host_close()
+
+            // Scaled 90-degree output: logical 540x960 at (10,20).
+            let h2 = DrmTouchTestHost.host_open()
+            assert DrmTouchTestHost.add_output(
+                h2, 10i32, 20i32, 1920i32, 1080i32, 1i32, 2000i32, 1i32, scaled_name) == 1i32
+            DrmTouchTestHost.set_device(id_bytes, dev_name, DRM_DEV_CAP_TOUCH, scaled_name)
+            let scaled_out: [i32; 2] = [0i32; 2]
+            assert DrmTouchTestHost.touch_map(h2, 250i32, 750i32, mut scaled_out) == 1i32
+            assert scaled_out[0] == 145000i32
+            assert scaled_out[1] == 260000i32
+            DrmTouchTestHost.host_close()
+            t += 1u32
+        }
+    }
+}
+
+test "drm touch mapping live config updates and host delivery" {
+    provide { WlHost, DrmTouchTestHost } {
+        let host = WlHost.open_headless(b"", 3200i32, 1080i32)
+        if host == 0u64 { return }
+        defer { WlHost.close(host) }
+        let h = DrmTouchTestHost.host_open()
+        if h == 0u64 { return }
+        defer { DrmTouchTestHost.host_close() }
+        let edge_name = std.bytes.of_str("eDP-1")
+        let hdmi_name = std.bytes.of_str("HDMI-A-1")
+        assert DrmTouchTestHost.add_output(
+            h, 0i32, 0i32, 1920i32, 1080i32, 0i32, 1000i32, 1i32, edge_name) == 1i32
+        assert DrmTouchTestHost.add_output(
+            h, 1920i32, 0i32, 1280i32, 720i32, 0i32, 1000i32, 1i32, hdmi_name) == 1i32
+        let id_bytes = std.bytes.of_str("event12")
+        let dev_name = std.bytes.of_str("Touchscreen")
+        DrmTouchTestHost.set_device(id_bytes, dev_name, DRM_DEV_CAP_TOUCH, std.bytes.of_str(""))
+
+        // Configured name -> HDMI-A-1 via drm_apply_input_config.
+        let cfgs: Map<str, InputCfgPatch> = Map.new()
+        let patch = drm_input_patch_empty()
+        patch.map_to_output = Option<str>.Some("HDMI-A-1")
+        cfgs.insert("Touchscreen", move patch)
+        drm_apply_input_config(h, cfgs)
+        let counts: [i32; 2] = [0i32; 2]
+        assert DrmTouchTestHost.config_counts(h, mut counts) == 1i32
+        assert counts[0] == 1i32
+        assert counts[1] == 0i32
+        let out: [i32; 2] = [0i32; 2]
+        assert DrmTouchTestHost.touch_map(h, 500i32, 250i32, mut out) == 1i32
+        assert out[0] == 2560000i32 && out[1] == 180000i32
+
+        // Host touch delivery receives the mapped coordinates and emits
+        // WM_EVENT_TOUCH_BEGIN with the same rounded point.
+        assert DrmTouchTestHost.touch_feed(h, 1i32, 0i32, 500i32, 250i32) == 1i32
+        let pt: [i32; 2] = [0i32; 2]
+        assert DrmTouchTestHost.touch_point(0i32, mut pt) == 1i32
+        assert pt[0] == 2560000i32 && pt[1] == 180000i32
+        let got_begin = false
+        let polls: u64 = 0u64
+        while polls < 8u64 {
+            let ev = WmwlEvent.zero()
+            if WlHost.poll_event(host, mut ev) != 1i32 { break }
+            if ev.kind == WLDRM_EV_TOUCH_BEGIN {
+                assert ev.x == 2560i32
+                assert ev.y == 180i32
+                got_begin = true
+                break
+            }
+            polls += 1u64
+        }
+        assert got_begin
+
+        // Live config change: id mapping shadows the name mapping -> eDP-1.
+        let cfgs2: Map<str, InputCfgPatch> = Map.new()
+        let by_id = drm_input_patch_empty()
+        by_id.map_to_output = Option<str>.Some("eDP-1")
+        cfgs2.insert("event12", by_id)
+        let by_name = drm_input_patch_empty()
+        by_name.map_to_output = Option<str>.Some("HDMI-A-1")
+        cfgs2.insert("Touchscreen", by_name)
+        drm_apply_input_config(h, cfgs2)
+        assert DrmTouchTestHost.touch_map(h, 250i32, 750i32, mut out) == 1i32
+        assert out[0] == 480000i32 && out[1] == 810000i32
+        // Motion delivery on active slot 0 moves the host touch point.
+        assert DrmTouchTestHost.touch_feed(h, 0i32, 0i32, 250i32, 750i32) == 1i32
+        assert DrmTouchTestHost.touch_point(0i32, mut pt) == 1i32
+        assert pt[0] == 480000i32 && pt[1] == 810000i32
+
+        // Removing rules: LIBINPUT_OUTPUT_NAME empty -> automatic layout over
+        // both outputs (bounds 3200x1080 from origin).
+        let empty: Map<str, InputCfgPatch> = Map.new()
+        drm_apply_input_config(h, empty)
+        assert DrmTouchTestHost.config_counts(h, mut counts) == 1i32
+        assert counts[0] == 0i32
+        assert DrmTouchTestHost.touch_map(h, 250i32, 750i32, mut out) == 1i32
+        assert out[0] == 800000i32 && out[1] == 810000i32
+
+        // No rule: LIBINPUT_OUTPUT_NAME selects its output.
+        DrmTouchTestHost.set_device(id_bytes, dev_name, DRM_DEV_CAP_TOUCH, hdmi_name)
+        assert DrmTouchTestHost.touch_map(h, 250i32, 500i32, mut out) == 1i32
+        assert out[0] == 2240000i32 && out[1] == 360000i32
+
+        // Empty LIBINPUT_OUTPUT_NAME -> automatic layout again (x=800,y=540).
+        DrmTouchTestHost.set_device(id_bytes, dev_name, DRM_DEV_CAP_TOUCH, std.bytes.of_str(""))
+        assert DrmTouchTestHost.touch_map(h, 250i32, 500i32, mut out) == 1i32
+        assert out[0] == 800000i32 && out[1] == 540000i32
+
+        // Current config is stored as rules, not per-device state: a freshly
+        // hotplugged touchscreen resolves type:touch (over wildcard and over
+        // its LIBINPUT_OUTPUT_NAME).
+        let typed: Map<str, InputCfgPatch> = Map.new()
+        let type_patch = drm_input_patch_empty()
+        type_patch.map_to_output = Option<str>.Some("eDP-1")
+        typed.insert("type:touch", type_patch)
+        let wild_patch = drm_input_patch_empty()
+        wild_patch.map_to_output = Option<str>.Some("HDMI-A-1")
+        typed.insert("*", wild_patch)
+        drm_apply_input_config(h, typed)
+        DrmTouchTestHost.set_device(
+            std.bytes.of_str("event99"), std.bytes.of_str("FreshTouch"),
+            DRM_DEV_CAP_TOUCH, hdmi_name)
+        assert DrmTouchTestHost.touch_map(h, 500i32, 250i32, mut out) == 1i32
+        assert out[0] == 960000i32 && out[1] == 270000i32
+    }
+}
+
+test "drm touch mapping output config updates transform and disabled fallback" {
+    provide { WlHost, DrmTouchTestHost } {
+        let host = WlHost.open_headless(b"", 3200i32, 1200i32)
+        if host == 0u64 { return }
+        defer { WlHost.close(host) }
+        let h = DrmTouchTestHost.host_open()
+        if h == 0u64 { return }
+        defer { DrmTouchTestHost.host_close() }
+        let edge_name = std.bytes.of_str("eDP-1")
+        let hdmi_name = std.bytes.of_str("HDMI-A-1")
+        assert DrmTouchTestHost.add_output(
+            h, 0i32, 0i32, 1920i32, 1080i32, 0i32, 1000i32, 1i32, edge_name) == 1i32
+        assert DrmTouchTestHost.add_output(
+            h, 1920i32, 0i32, 1280i32, 720i32, 0i32, 1000i32, 1i32, hdmi_name) == 1i32
+        let id_bytes = std.bytes.of_str("event12")
+        let dev_name = std.bytes.of_str("Touchscreen")
+        DrmTouchTestHost.set_device(id_bytes, dev_name, DRM_DEV_CAP_TOUCH, std.bytes.of_str(""))
+        let cfgs: Map<str, InputCfgPatch> = Map.new()
+        let patch = drm_input_patch_empty()
+        patch.map_to_output = Option<str>.Some("HDMI-A-1")
+        cfgs.insert("Touchscreen", move patch)
+        drm_apply_input_config(h, cfgs)
+        let out: [i32; 2] = [0i32; 2]
+        assert DrmTouchTestHost.touch_map(h, 250i32, 750i32, mut out) == 1i32
+        assert out[0] == 2240000i32 && out[1] == 540000i32
+
+        provide { WaylandDrmBackend(h), WaylandBackendPolicy(h) } {
+            // Output config moves HDMI-A-1 to (1000,200), rotates it 90 and
+            // scales 1x -> logical 720x1280 at the planned position.
+            let monitors: Map<str, MonitorCfgPatch> = Map.new()
+            let hdmi = MonitorCfgPatch.new()
+            hdmi.transform = Option<str>.Some("90")
+            hdmi.scale = Option<f64>.Some(1.0)
+            hdmi.position = MonitorPosition.parse("1000,200")
+            monitors.insert("HDMI-A-1", hdmi)
+            let _applied = Backend.apply_monitor_config(monitors)
+            let counts: [i32; 2] = [0i32; 2]
+            assert DrmTouchTestHost.config_counts(h, mut counts) == 1i32
+            assert counts[1] == 2i32
+            let out: [i32; 2] = [0i32; 2]
+            assert DrmTouchTestHost.touch_map(h, 250i32, 750i32, mut out) == 1i32
+            assert out[0] == 1180000i32 && out[1] == 520000i32
+
+            // Disabling the configured target falls back to automatic mapping
+            // over the remaining sole active output (eDP-1, normal, 0,0).
+            let monitors2: Map<str, MonitorCfgPatch> = Map.new()
+            let hdmi_off = MonitorCfgPatch.new()
+            hdmi_off.enable = Option<bool>.Some(false)
+            monitors2.insert("HDMI-A-1", hdmi_off)
+            let _applied2 = Backend.apply_monitor_config(monitors2)
+            assert DrmTouchTestHost.touch_map(h, 250i32, 750i32, mut out) == 1i32
+            assert out[0] == 480000i32 && out[1] == 810000i32
         }
     }
 }
