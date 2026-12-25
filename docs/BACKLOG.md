@@ -20,8 +20,11 @@ old OPEN or PARTIAL label.
 
 - Exercise KMS modesets, transforms, scaling, gamma and lease handover on a
   dedicated seat. Verify touch and tablet delivery on physical devices.
-- Resolve cursor snapshot scale, capture orientation and portal prompt
-  behavior with the user before changing those defaults.
+- Confirm portal prompt behavior with the user: the production default is the
+  visual instantMENU approval/conflict editor when a display and presenter are
+  available, with headless auto-grant only when no presenter can be shown.
+  Cursor snapshot scale and upright capture orientation were confirmed by the
+  user and are implemented.
 - Preserve the confirmed hot-corner behavior. Startup inside a corner is
   silent and reactivation requires leaving the larger hysteresis zone.
 
