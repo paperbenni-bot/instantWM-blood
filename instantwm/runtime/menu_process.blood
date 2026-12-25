@@ -24,6 +24,12 @@ pub struct MenuAnswer {
     pub answer: str,
 }
 
+/// One completed portal prompt menu session (no WM apply context).
+pub struct PortalMenuAnswer {
+    pub generation: u64,
+    pub answer: str,
+}
+
 /// The menu child and its stdin/output state. The active child lives in a
 /// linear Vec (linear values cannot be plain fields); retired children that
 /// received SIGTERM wait here for a bounded non-blocking reap.
@@ -36,6 +42,9 @@ pub struct MenuProcess {
     pub input_closed: bool,
     pub read_buf: std.bytes.Bytes,
     pub pending: Option<MenuApply>,
+    /// This session presents a GlobalShortcuts portal prompt instead of a
+    /// WM chooser (`poll_portal` consumes its answer).
+    pub portal: bool,
 }
 
 /// Whether the external instantMENU backend is available. `auto` (Rust's
@@ -62,11 +71,16 @@ pub fn MenuProcess.new() -> MenuProcess {
         input_closed: false,
         read_buf: std.bytes.Bytes.new(),
         pending: Option<MenuApply>.None,
+        portal: false,
     }
 }
 
 pub fn MenuProcess.is_open(p: MenuProcess) -> bool {
-    p.pending.is_some()
+    p.pending.is_some() || p.portal
+}
+
+pub fn MenuProcess.is_portal(p: MenuProcess) -> bool {
+    p.portal
 }
 
 /// Send a signal to the child's own process group; the child was spawned
@@ -217,10 +231,10 @@ pub fn MenuProcess.feed(mut p: MenuProcess) needs { std.sys.Process } {
     p.input_closed = closed
 }
 
-/// Start a presenter process. Cancels any previous session first (Rust
-/// menu_presenter::start). Returns false and logs when spawn fails.
-pub fn MenuProcess.start(
-    mut p: MenuProcess, argv: Vec<str>, input: str, move apply: MenuApply,
+/// Spawn one presenter child after cancelling any previous session. Sets up
+/// the pipe buffers but leaves ownership mode (`pending`/`portal`) to callers.
+fn spawn_process(
+    mut p: MenuProcess, argv: Vec<str>, input: str,
 ) -> bool needs { std.sys.Process, std.sys.Stdio } {
     MenuProcess.cancel(mut p)
     if argv.is_empty() { return false }
@@ -248,12 +262,34 @@ pub fn MenuProcess.start(
             return false
         }
     }
-    p.pending = Option<MenuApply>.Some(apply)
     p.input = std.bytes.Bytes.from_vec(std.bytes.of_str(input))
     p.input_offset = 0u64
     p.input_closed = false
     p.read_buf.clear()
     p.child.push_linear(move child)
+    true
+}
+
+/// Start a WM chooser process. Cancels any previous session first (Rust
+/// menu_presenter::start). Returns false and logs when spawn fails.
+pub fn MenuProcess.start(
+    mut p: MenuProcess, argv: Vec<str>, input: str, move apply: MenuApply,
+) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    if !spawn_process(mut p, argv, input) { return false }
+    p.pending = Option<MenuApply>.Some(apply)
+    p.portal = false
+    MenuProcess.feed(mut p)
+    true
+}
+
+/// Start a portal prompt process using the same single presenter session
+/// (`poll_portal` consumes its answer).
+pub fn MenuProcess.start_portal(
+    mut p: MenuProcess, argv: Vec<str>, input: str,
+) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    if !spawn_process(mut p, argv, input) { return false }
+    p.pending = Option<MenuApply>.None
+    p.portal = true
     MenuProcess.feed(mut p)
     true
 }
@@ -263,6 +299,7 @@ pub fn MenuProcess.start(
 pub fn MenuProcess.cancel(mut p: MenuProcess) needs { std.sys.Process } {
     p.generation = p.generation.wrapping_add(1u64)
     p.pending = Option<MenuApply>.None
+    p.portal = false
     p.input.clear()
     p.input_offset = 0u64
     p.input_closed = false
@@ -280,13 +317,25 @@ pub fn MenuProcess.cancel(mut p: MenuProcess) needs { std.sys.Process } {
     }
 }
 
+struct CompletedMenu {
+    pub generation: u64,
+    pub apply: Option<MenuApply>,
+    pub answer: str,
+}
+
 /// Consume the completed session and return its trimmed answer with the
 /// captured apply context; the child is terminated/released like Rust's
-/// `MenuHost::complete` + `finish_child`.
-fn complete_session(mut p: MenuProcess, answer: str) -> Option<MenuAnswer> needs { std.sys.Process } {
+/// `MenuHost::complete` + `finish_child`. Portal sessions have no apply
+/// context.
+fn complete_session(mut p: MenuProcess, answer: str) -> Option<CompletedMenu> needs { std.sys.Process } {
+    let is_portal = p.portal
     let apply = match p.pending.take() {
-        .Some(a) => a,
-        .None => return Option<MenuAnswer>.None,
+        .Some(a) => Option<MenuApply>.Some(a),
+        .None => if is_portal {
+            Option<MenuApply>.None
+        } else {
+            return Option<CompletedMenu>.None
+        },
     }
     let generation = p.generation
     while !p.child.is_empty_linear() {
@@ -304,7 +353,8 @@ fn complete_session(mut p: MenuProcess, answer: str) -> Option<MenuAnswer> needs
     p.input_offset = 0u64
     p.input_closed = false
     p.read_buf.clear()
-    Option<MenuAnswer>.Some(MenuAnswer {
+    p.portal = false
+    Option<CompletedMenu>.Some(CompletedMenu {
         generation,
         apply,
         answer: std.text.trim_end(answer),
@@ -339,9 +389,9 @@ fn buffer_str(buffer: std.bytes.Bytes) -> str {
 /// Advance the open menu process: reap retired children, feed stdin, poll
 /// stdout once (bounded), and complete with the answer, dismissal (empty
 /// output/EOF), or read failure (logged/empty like Rust menu_presenter).
-pub fn MenuProcess.poll(mut p: MenuProcess) -> Option<MenuAnswer> needs { std.sys.Process } {
+fn poll_session(mut p: MenuProcess) -> Option<CompletedMenu> needs { std.sys.Process } {
     reap_retired(mut p)
-    if p.pending.is_none() { return Option<MenuAnswer>.None }
+    if p.pending.is_none() && !p.portal { return Option<CompletedMenu>.None }
     MenuProcess.feed(mut p)
     let buffer = p.read_buf.clone()
     let buffer = buffer
@@ -399,7 +449,39 @@ pub fn MenuProcess.poll(mut p: MenuProcess) -> Option<MenuAnswer> needs { std.sy
         return complete_session(mut p, answer.clone())
     }
     p.read_buf = move buffer
-    Option<MenuAnswer>.None
+    Option<CompletedMenu>.None
+}
+
+/// Poll a WM chooser session (None for portal prompt sessions or when no WM
+/// menu is open). Retired children are still reaped through poll_session.
+pub fn MenuProcess.poll(mut p: MenuProcess) -> Option<MenuAnswer> needs { std.sys.Process } {
+    if p.portal { return Option<MenuAnswer>.None }
+    let done = match poll_session(mut p) {
+        .Some(done) => done,
+        .None => return Option<MenuAnswer>.None,
+    }
+    let apply = match done.apply {
+        .Some(apply) => apply,
+        .None => return Option<MenuAnswer>.None,
+    }
+    Option<MenuAnswer>.Some(MenuAnswer {
+        generation: done.generation,
+        apply: apply,
+        answer: done.answer,
+    })
+}
+
+/// Poll a portal prompt session; None while a WM chooser is active.
+pub fn MenuProcess.poll_portal(mut p: MenuProcess) -> Option<PortalMenuAnswer> needs { std.sys.Process } {
+    if !p.portal { return Option<PortalMenuAnswer>.None }
+    let done = match poll_session(mut p) {
+        .Some(done) => done,
+        .None => return Option<PortalMenuAnswer>.None,
+    }
+    Option<PortalMenuAnswer>.Some(PortalMenuAnswer {
+        generation: done.generation,
+        answer: done.answer,
+    })
 }
 
 /// Consume a runtime's menu process. Called from Runtime.close: sends TERM to

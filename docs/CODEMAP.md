@@ -32,6 +32,7 @@ instantwm/                 Blood WM package (entry: instantwm.main)
   portal_backend.blood     impl.portal.desktop.instantwm backend service, sessions/requests/signals
   portal_store.blood       global-shortcuts.toml persistence (Rust-compatible TOML, atomic)
   portal_prompt.blood      pure shortcut approval prompt state machine
+  portal_prompt_runtime.blood  instantMENU approval/edit/conflict prompt presentation
   wayland_drm.blood        DRM/KMS backend + pure DRM policy
   x11_*.c, wayland_*.c     C host shims (split from x11_host.c / wayland_host.c)
   x11_host.h, wayland_host.h  shared private C interfaces + @repr(C) wire structs
@@ -107,7 +108,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `runtime/animation.blood` | `AnimationQueue` geometry + border-width transitions (`SurfaceAnchor`/framed-rect math, per-window placed/displayed border, timing/speed/disable/threshold policy, spawn/tag-slide/decorative-show/preview starts, per-frame `SetBorder`+`Configure`, animated visibility projection) | pure VM + native runtime sequences in `runtime/animation_tests.blood` |
 | `runtime/input_apply.blood` | sorted-key `input_config_fingerprint` and `tick_input_config` (`Runtime.input_config_fp` diff → `Backend.apply_input_config` only on change) | live IPC Input/Config Set/reload input application (M12) |
 | `runtime/mouse_runtime.blood` | hover-offer state machine, resize/title/tag drags, floating drag geometry, tag/bar hit resolution, sloppy focus, overlays | pure policy + runtime helpers |
-| `runtime/menu_process.blood` | external instantmenu process lifecycle (spawn/read/write/reap) | tested natively |
+| `runtime/menu_process.blood` | external instantmenu process lifecycle (spawn/read/write/reap), shared single presenter session for WM choosers, tray menus and portal prompts (`start_portal`/`poll_portal`) | tested natively |
 | `wallpaper.blood` | Wayland/DRM/nested wallpaper helper lifecycle: pure `WallpaperModel` (coalesce latest, replace/exit/timeout) + tick-driven `WallpaperProcess` owning one `swaybg -i <path> -m fill`; IPC spawn interception and runtime shutdown | pure VM + native fake-swaybg tests in `wallpaper_tests.blood` |
 | `ipc/ipc.blood` | wire types (`IpcCommand`, `Response`, snapshots), JSON encode/decode, version check, read-only `handle_query` | JSON shape is a stable external contract |
 | `ipc/ipc_server.blood` | Unix socket bind/adopt/poll, request routing onto model/actions/config/persist, test commands | linear FDs; bounded per tick |
@@ -141,7 +142,8 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `portal.blood` | GlobalShortcuts client state machine, shortcut ids/chords/actions, trigger parse/text/validation, reserved-chord config | |
 | `portal_backend.blood` | `org.freedesktop.impl.portal.desktop.instantwm` service: CreateSession/BindShortcuts/ListShortcuts/ConfigureShortcuts, Session/Request objects, ShortcutsChanged/Activated/Deactivated, key press/release matching, `portal_backend_triggers` for backend grabs/key hooks, config reserved sync | needs `DbusHost`; startup via `DbusRuntime.connect`/`portal_backend_start`; triggers synced by runtime `sync_portal_trigger_grabs` |
 | `portal_store.blood` | Rust-compatible `global-shortcuts.toml` store (XDG state path, 0600 atomic durable write, generation ordering) | pure encode/decode + `std.sys.Fs` save |
-| `portal_prompt.blood` | Pure shortcut approval prompt state machine (edit/allow/cancel/conflicts, headless auto-allow policy) | no host effects; visual instantMENU approval/conflict overlay remains deferred (UX question: Rust interactive prompt vs headless auto-grant; interactive mode/Request.Close tested) |
+| `portal_prompt.blood` | Pure shortcut approval prompt state machine (edit/allow/cancel/conflicts, headless auto-allow policy) | no host effects |
+| `portal_prompt_runtime.blood` | Rust `src/shortcuts/ui.rs` prompt builders (clean, approval/conflict/error markup, editor argv/options) and runtime driver `portal_prompt_tick` over `Runtime.menu_process`; headless fallback when no presenter/display or spawn fails | `Runtime.menu_process` shared single session; serialized with WM/tray menus; wired after `tick_dbus` in `runtime/loop.blood`; production default interactive when DISPLAY/WAYLAND_DISPLAY + instantmenu available (UX question: default prompt vs headless auto-grant) |
 | `systray/icon_theme.blood` | freedesktop icon theme index/search/cache/decode | pure helpers + Fs |
 | `ui/menu_ui.blood` | native tray menu model/key handling | |
 
@@ -230,8 +232,15 @@ Secondary paths:
   shutdown) and pushed to `Backend.sync_portal_triggers`: X11 installs separate
   passive grabs (`portal_grab_plan`/`x11_reinstall_portal_grabs`, refreshed on
   MappingNotify/reload); Wayland/DRM rely on deferred key policy in
-  `event_key_press`. Visual approval/conflict prompt overlay remains deferred
-  (UX question), with pure `portal_prompt.blood` + interactive Request.Close tested.
+  `event_key_press`. Pending BindShortcuts/ConfigureShortcuts prompts are
+  presented through the shared instantMENU `Runtime.menu_process` session by
+  `portal_prompt_runtime.blood`/`portal_prompt_tick` (approval list, per-shortcut
+  `--input-only --initial-text` editor, conflict/error menus; Allow commits,
+  Cancel/Request.Close dismisses); headless/no-display/no-presenter sessions
+  and spawn failures fall back to the deterministic auto-withdraw/auto-grant
+  policy. Production defaults to the visual prompt when DISPLAY/WAYLAND_DISPLAY
+  and instantmenu are available (UX question: confirm prompt default vs
+  headless auto-grant).
 - **Config reload:** IPC/runtime -> `reload_config` (`wm/desktop.blood`) ->
   `apply_config_to_state` -> `apply_reload_side_effects` (runtime) re-grabs
   bindings, repaints bars, reloads theme/layout/status.

@@ -412,9 +412,8 @@ interception are wired and covered by pure + native tests:
   opens an instantMENU approval list (Allow/Cancel + per-shortcut edit rows,
   `--input-only --initial-text` editor, conflict error menu); Blood's default
   stays headless auto-withdraw/auto-grant while `portal_prompt.blood` +
-  `PortalBackend.interactive`/Request.Close remain available and tested. Should
-  the default adopt the Rust interactive prompt (and share or serialize with
-  `runtime.menu_process`), or stay headless? Minor residual: contested/unavailable
+  `PortalBackend.interactive`/Request.Close remain available and tested
+  (superseded by `wt/portalprompt`, see the final section). Minor residual: contested/unavailable
   X11 grab does not yet reject/withdraw the backend grant.
 - Validation on `wt/portalwire`: `blood check` ok; release build ok; full VM
   picked=1400 executed=938 passed=938 refused=462 0 failures (exit 2); full
@@ -947,3 +946,89 @@ native tests:
   toplevel; non-cursor WM-managed attach x/y relocation; synchronized
   viewport/fifo/commit-timing staging accumulated per commit; invalid place
   references ignored for compatibility.
+
+## GlobalShortcuts approval prompt wave (branch `wt/portalprompt`, base `b2b003f`, Blood 0.0.22)
+
+The Rust `src/shortcuts/ui.rs` instantMENU approval/conflict/editor flow is now
+ported and wired into the portal backend runtime path:
+
+- **Pure presentation model (`portal_prompt_runtime.blood`):** `portal_prompt_clean`
+  drops control characters and instantMENU braces and bounds text (Rust `clean`);
+  `portal_prompt_approval_entries` builds the exact Rust approval markup (blue
+  app heading with `mdkeyboard`, explanation/Fade, Permission, Allow/Green check,
+  Cancel, Bindings heading, per-shortcut `editN` rows with keyboard/keyboardoff
+  icons and `Disabled` fallback, empty-request heading); conflict
+  (`Resolve conflicting bindings before allowing` / `Back to shortcuts`) and
+  binding-save error (`Binding could not be saved` / `Try again`) menus match
+  Rust; `portal_prompt_menu_options`/`portal_prompt_menu_argv` reproduce
+  `--border-width 4 --position center --insensitive`, reject-no-match outside
+  the editor, cleaned `--placeholder`, `--width auto`, roomy `--line-height
+  auto` only for ≤10 rows, `--lines` clamped 1..14, and the editor's
+  `--input-only --initial-text <initial>` without `--reject-no-match`.
+- **Runtime driver + single presenter serialization:** `MenuProcess` gained a
+  portal session mode (`start_portal`/`poll_portal`, `is_portal`) reusing the
+  same child lifecycle/feed/answer/reap machinery; `Runtime.portal_prompt`
+  tracks the active request/stage/editor input. `portal_prompt_tick` is wired
+  after `tick_dbus` in `runtime/loop.blood` (short `MENU_POLL_NS` while open).
+  Pending backend requests queue behind any open WM/tray menu and present one
+  at a time; while a portal prompt owns the presenter, `wm_menu_open`/
+  `open_window_properties`/tray external hosting refuse rather than spawning a
+  second child. Answers drive `portal_backend_prompt_step` (`BeginEdit`,
+  `SetInput`, `Allow`, `Cancel`): Allow commits, emits `ShortcutsChanged`
+  (and subsequent key presses emit Activated/Deactivated), and closes/unexports
+  the Request with response 0; Cancel or empty dismissal answers response 1;
+  `portal_backend_prompt_fail` provides the response-2 error path; edit
+  invalid/conflict input shows the error menu and retries the editor with the
+  previous text; approval conflicts show the conflict menu and return to the
+  list. `Request.Close`/Session.Close/frontend loss removes the pending request
+  and the next tick cancels/reaps the menu child.
+- **Default + fallback:** `DbusRuntime.connect` sets `backend.interactive` via
+  `portal_prompt_default_interactive`: visual prompt is the production path when
+  `DISPLAY` or `WAYLAND_DISPLAY` is present and `instantmenu` is on `PATH`,
+  matching Rust. Headless/no-display/no-presenter sessions, explicit
+  `PortalBackend.interactive = false`, and spawn failures/missing binaries
+  (`portal_backend_prompt_auto_allow`) use the deterministic headless
+  auto-withdraw/auto-grant policy so requests never hang. Existing headless
+  tests remain valid (direct `PortalBackend` defaults to `interactive=false`;
+  new headless test sets it explicitly).
+- **Tests (`portal_backend_tests.blood`):** pure markup/argv/line/room/mode
+  tests; native fake-instantmenu tests for exact approval argv/stdin + Allow
+  (`ShortcutsChanged`/Activated), Cancel response 1, edit flow with invalid
+  retry (`--input-only --initial-text` initial and preserved previous text),
+  conflict error menu, `ConfigureShortcuts` holding/cancel/allow,
+  `Request.Close` dismissal + child reap, missing binary fallback, explicit
+  headless no-spawn, WM-menu queueing + concurrent chooser refusal, and error
+  response 2.
+- **Failing-before:** temporary presenter-disable probe (source restored;
+  log `/home/benjamin/stuff/.tmp/portalprompt-failing-before.log`) made the
+  native interactive Allow test time out at response `999 != 0` with no reply,
+  confirming the base path never presented UI (`portal_prompt_tick` early return).
+- **Validation (`wt/portalprompt`):** `blood check` ok; targeted
+  `portal prompt` native release picked=13 executed=13 passed=13 0 failures;
+  targeted `portal prompt` VM picked=13 executed=3 passed=3 refused=10;
+  full VM picked=1542 executed=990 passed=990 refused=552 0 failures (exit 2,
+  log `/home/benjamin/stuff/.tmp/portalprompt-vm-full.log`); full native release
+  under Xvfb picked=1542 executed=1530 passed=1530 refused=12 0 failures
+  (exit 2, log `/home/benjamin/stuff/.tmp/portalprompt-native-full.log`);
+  release build ok (`ok: built instantwm.main -> instantwm`, log
+  `/home/benjamin/stuff/.tmp/portalprompt-build.log`).
+- **UX sanity gate:** nested Wayland rig (`/home/benjamin/stuff/.tmp/nested_rig.sh`
+  with the release binary under Xvfb 1600x900 + weston, running
+  `/home/benjamin/stuff/.tmp/proto5_ux.sh`): `foot` and `weston-terminal` both
+  stayed alive; 1600x900 screenshot captured
+  (`/home/benjamin/stuff/.tmp/rig-1256860/shots/ux.png`, 93,053 bytes); wm.log
+  showed only expected libEGL/MESA/ZINK warnings
+  (`/home/benjamin/stuff/.tmp/portalprompt-ux.log`).
+- **UX questions (explicitly for user confirmation):** (1) the production
+  default is now Rust's blocking instantMENU approval/conflict editor when a
+  display + presenter are available, replacing Blood's previous headless
+  auto-grant; confirm whether this default should stay or headless auto-grant
+  should remain/opt-in; (2) the prompt waits behind an already-open WM/tray
+  chooser and refuses new WM choosers while active rather than preempting them;
+  confirm precedence. **Residuals:** empty/EOF output cancels
+  approval/conflict/error menus and disables a binding in the editor (Rust
+  "empty disables"); a non-zero/Esc editor dismissal is not distinguished from
+  an empty submit because `MenuProcess` completes on EOF without exposing child
+  exit status; there is no 300 s dialog deadline (event loop stays responsive;
+  Request.Close dismisses); unavailable/contested X11 grabs still do not reject
+  the backend grant (pre-existing Rust `reject_trigger` residual).

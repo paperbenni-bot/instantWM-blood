@@ -1,0 +1,511 @@
+namespace instantwm
+
+// GlobalShortcuts approval prompt presentation (Rust src/shortcuts/ui.rs).
+//
+// Owns the pure instantMENU invocation/markup builders and the runtime driver
+// that presents the approval list, per-shortcut binding editor and
+// conflict/error menus through `Runtime.menu_process`. Presentation shares
+// the single WM menu presenter session (WM choosers, tray menus and portal
+// prompts are serialized; pending portal requests queue until the presenter is
+// free). When no external presenter is available, or spawning it fails, the
+// request falls back to the deterministic headless policy
+// (`portal_prompt_auto_allow`) so nothing ever hangs.
+
+pub const PORTAL_PROMPT_MAX_DIALOG_TEXT_CHARS: u64 = 180u64;
+pub const PORTAL_PROMPT_MAX_VISIBLE_LINES: u64 = 14u64;
+pub const PORTAL_PROMPT_ROOMY_LINE_LIMIT: u64 = 10u64;
+pub const PORTAL_PROMPT_APPROVAL_PROMPT: str = "Global shortcuts: select a binding to edit";
+pub const PORTAL_PROMPT_CONFLICT_PROMPT: str = "A shortcut is already in use. Edit it before allowing.";
+
+// ---------------------------------------------------------------------------
+// Pure presentation model (Rust src/shortcuts/ui.rs builders)
+// ---------------------------------------------------------------------------
+
+/// Rust `ui::clean`: drop control characters and instantMENU brace syntax,
+/// then keep at most `limit` characters.
+pub fn portal_prompt_clean(text: str, limit: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let seen: u64 = 0u64
+    for c in text.chars() {
+        if seen >= limit { break }
+        if c == 123u32 || c == 125u32 { continue }
+        if c < 32u32 || c == 127u32 || (c >= 128u32 && c <= 159u32) { continue }
+        let _ = out.push_scalar(c)
+        seen += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn portal_prompt_char_count(text: str) -> u64 {
+    let count: u64 = 0u64
+    for _c in text.chars() { count += 1u64 }
+    count
+}
+
+/// Number of rows in a dialog (Rust `entries.lines().count().clamp(1, 14)`).
+pub fn portal_prompt_dialog_lines(entries: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries.byte(i) == 10u8 { count += 1u64 }
+        i += 1u64
+    }
+    if entries.len() > 0u64 && entries.byte(entries.len() - 1u64) != 10u8 {
+        count += 1u64
+    }
+    if count < 1u64 { count = 1u64 }
+    if count > PORTAL_PROMPT_MAX_VISIBLE_LINES { count = PORTAL_PROMPT_MAX_VISIBLE_LINES }
+    count
+}
+
+/// Rust `ui::approval_entries`: app heading, explanation, Allow/Cancel, then
+/// one editable row per requested shortcut.
+pub fn portal_prompt_approval_entries(app: str, entries: Vec<PortalPromptEntry>) -> str {
+    let choices: Vec<MenuChoice> = [
+        MenuChoice.heading(portal_prompt_clean(app, PORTAL_PROMPT_MAX_DIALOG_TEXT_CHARS))
+            .color(.Blue)
+            .icon("mdkeyboard"),
+        MenuChoice.heading("These shortcuts work while other applications are focused")
+            .color(.Fade),
+        MenuChoice.heading("Permission"),
+        MenuChoice.item("allow", "Allow these global shortcuts")
+            .color(.Green)
+            .icon("mdcheck"),
+        MenuChoice.item("cancel", "Cancel").icon("mdclose"),
+        MenuChoice.heading("Bindings: select to edit").color(.Blue),
+    ]
+    if entries.is_empty() {
+        choices.push(MenuChoice.heading("No shortcuts requested").color(.Fade))
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = entries[i].clone()
+        let trigger = if entry.trigger.is_empty() {
+            "Disabled".clone()
+        } else {
+            entry.trigger.clone()
+        }
+        let trigger_chars = portal_prompt_char_count(trigger.clone())
+        let budget = trigger_chars + 2u64
+        let label_budget = if MAX_MENU_LABEL_CHARS > budget {
+            MAX_MENU_LABEL_CHARS - budget
+        } else {
+            0u64
+        }
+        let description_limit = if label_budget < PORTAL_PROMPT_MAX_DIALOG_TEXT_CHARS {
+            label_budget
+        } else {
+            PORTAL_PROMPT_MAX_DIALOG_TEXT_CHARS
+        }
+        let description = portal_prompt_clean(entry.description.clone(), description_limit)
+        let label = "${description}: ${trigger}"
+        let choice = MenuChoice.item("edit${i}", label)
+        if entry.trigger.is_empty() {
+            choice = choice.color(.Fade).icon("mdkeyboardoff")
+        } else {
+            choice = choice.icon("mdkeyboard")
+        }
+        choices.push(choice)
+        i += 1u64
+    }
+    menu_input(choices)
+}
+
+pub fn portal_prompt_conflict_entries() -> str {
+    let choices: Vec<MenuChoice> = [
+        MenuChoice.heading("Resolve conflicting bindings before allowing")
+            .color(.Yellow)
+            .icon("mdinformation"),
+        MenuChoice.item("ok", "Back to shortcuts").icon("mdarrowleft"),
+    ]
+    menu_input(choices)
+}
+
+pub fn portal_prompt_edit_error_entries() -> str {
+    let choices: Vec<MenuChoice> = [
+        MenuChoice.heading("Binding could not be saved")
+            .color(.Yellow)
+            .icon("mdinformation"),
+        MenuChoice.item("ok", "Try again").icon("mdrefresh"),
+    ]
+    menu_input(choices)
+}
+
+pub fn portal_prompt_editor_prompt(description: str) -> str {
+    let clean = portal_prompt_clean(description, PORTAL_PROMPT_MAX_DIALOG_TEXT_CHARS)
+    "${clean}: type e.g. CTRL+ALT+space; empty disables"
+}
+
+/// Initial editor text: current trigger, else the application's preferred
+/// suggestion, else empty (Rust `Trigger::text().or(preferred)`).
+pub fn portal_prompt_editor_initial(entry: PortalPromptEntry) -> str {
+    if !entry.trigger.is_empty() { entry.trigger.clone() } else { entry.preferred.clone() }
+}
+
+/// Rust `ui::menu_command` options: auto width, placeholder=cleaned prompt,
+/// roomy line height only for short lists, reject-no-match only outside the
+/// binding editor.
+pub fn portal_prompt_menu_options(
+    prompt: str, entries: str, has_input: bool,
+) -> MenuOptions {
+    let lines = portal_prompt_dialog_lines(entries.clone())
+    let options = MenuOptions.default()
+    options.width = Option<str>.Some("auto".clone())
+    options.lines = Option<u32>.Some(lines.to_u32())
+    options.placeholder = Option<str>.Some(
+        portal_prompt_clean(prompt, PORTAL_PROMPT_MAX_DIALOG_TEXT_CHARS),
+    )
+    if lines <= PORTAL_PROMPT_ROOMY_LINE_LIMIT {
+        options.line_height = Option<str>.Some("auto".clone())
+    } else {
+        options.line_height = Option<str>.None
+    }
+    options.reject_no_match = !has_input
+    options
+}
+
+/// Full Rust-compatible instantMENU argv. `program` is the optional runtime
+/// path override (`Runtime.menu_program`); None resolves `instantmenu`.
+pub fn portal_prompt_menu_argv(
+    prompt: str, entries: str, input: Option<str>, program: Option<str>,
+) -> Vec<str> {
+    let has_input = input.is_some()
+    let options = portal_prompt_menu_options(prompt, entries, has_input)
+    let argv: Vec<str> = [INSTANTMENU_BIN.clone()]
+    for arg in MenuOptions.args(options).view_of() { argv.push(arg.clone()) }
+    match input {
+        .Some(text) => {
+            argv.push("--input-only".clone())
+            argv.push("--initial-text".clone())
+            argv.push(text.clone())
+        }
+        .None => {}
+    }
+    match program {
+        .Some(path) => if !path.is_empty() && argv[0] == INSTANTMENU_BIN {
+            argv[0] = path.clone()
+        },
+        .None => {}
+    }
+    argv
+}
+
+/// Whether the production session should use the interactive prompt: an
+/// external presenter must be available and a display connection present
+/// (no DISPLAY/WAYLAND_DISPLAY is treated as headless and keeps the
+/// deterministic auto policy).
+pub fn portal_prompt_choose_interactive(display_present: bool, presenter_available: bool) -> bool {
+    display_present && presenter_available
+}
+
+pub fn portal_prompt_session_has_display() -> bool needs { std.sys.Env } {
+    let display = match std.sys.Env.var("DISPLAY") {
+        .Some(value) => value,
+        .None => "",
+    }
+    if !display.is_empty() { return true }
+    let wayland = match std.sys.Env.var("WAYLAND_DISPLAY") {
+        .Some(value) => value,
+        .None => "",
+    }
+    !wayland.is_empty()
+}
+
+pub fn portal_prompt_default_interactive() -> bool needs { std.sys.Env, std.sys.Fs } {
+    portal_prompt_choose_interactive(
+        portal_prompt_session_has_display(),
+        instantmenu_available(Option<str>.None),
+    )
+}
+
+/// Whether the runtime can present a prompt now. An explicit program path
+/// override (tests/embedding) is always attempted; the default presenter
+/// requires a display connection and `instantmenu` on PATH.
+pub fn portal_prompt_presenter_ready(rt: Runtime) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match rt.menu_program.clone() {
+        .Some(path) => !path.is_empty(),
+        .None => portal_prompt_choose_interactive(
+            portal_prompt_session_has_display(),
+            instantmenu_available(Option<str>.None),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime driver
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Copy)
+pub enum PortalPromptStage { Idle, Approval, Conflict, Editor, EditError }
+
+pub struct PortalPromptUi {
+    pub request: str,
+    pub stage: PortalPromptStage,
+    pub editing: u64,
+    pub input: str,
+    pub menu_generation: u64,
+}
+
+pub fn PortalPromptUi.new() -> PortalPromptUi {
+    PortalPromptUi {
+        request: "",
+        stage: PortalPromptStage.Idle,
+        editing: 0u64,
+        input: "",
+        menu_generation: 0u64,
+    }
+}
+
+fn portal_prompt_reset_ui(mut rt: Runtime) {
+    rt.portal_prompt.request = ""
+    rt.portal_prompt.stage = .Idle
+    rt.portal_prompt.editing = 0u64
+    rt.portal_prompt.input = ""
+    rt.portal_prompt.menu_generation = 0u64
+}
+
+fn portal_prompt_cancel_ui(mut rt: Runtime) needs { std.sys.Process } {
+    if rt.menu_process.is_portal() { rt.menu_process.cancel() }
+    portal_prompt_reset_ui(mut rt)
+}
+
+fn portal_prompt_request_alive(rt: Runtime) -> bool {
+    if rt.portal_prompt.request.is_empty() { return false }
+    for path in portal_backend_pending_prompts(rt.dbus.backend).view_of() {
+        if path.clone() == rt.portal_prompt.request { return true }
+    }
+    false
+}
+
+/// Start the menu process for one prompt stage. Returns false when the
+/// request vanished or the presenter could not be spawned.
+fn portal_prompt_open_stage(
+    mut rt: Runtime, stage: PortalPromptStage,
+) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let view = match portal_backend_prompt_view(
+        rt.dbus.backend, rt.portal_prompt.request.clone(),
+    ) {
+        .Some(view) => view,
+        .None => return false,
+    }
+    let prompt_text = ""
+    let entries = ""
+    let input: Option<str> = Option<str>.None
+    match stage {
+        .Approval => {
+            prompt_text = PORTAL_PROMPT_APPROVAL_PROMPT.clone()
+            entries = portal_prompt_approval_entries(view.app.clone(), view.prompt.entries.clone())
+        }
+        .Conflict => {
+            prompt_text = PORTAL_PROMPT_CONFLICT_PROMPT.clone()
+            entries = portal_prompt_conflict_entries()
+        }
+        .Editor => {
+            let index = rt.portal_prompt.editing
+            if index >= view.prompt.entries.len() { return false }
+            let entry = view.prompt.entries[index].clone()
+            prompt_text = portal_prompt_editor_prompt(entry.description.clone())
+            entries = ""
+            input = Option<str>.Some(rt.portal_prompt.input.clone())
+        }
+        .EditError => {
+            let error = if view.prompt.error.is_empty() {
+                "Binding could not be saved".clone()
+            } else {
+                view.prompt.error.clone()
+            }
+            prompt_text = error
+            entries = portal_prompt_edit_error_entries()
+        }
+        .Idle => return false,
+    }
+    let argv = portal_prompt_menu_argv(
+        prompt_text, entries.clone(), input, rt.menu_program.clone(),
+    )
+    if !rt.menu_process.start_portal(argv, entries) { return false }
+    rt.portal_prompt.stage = stage
+    rt.portal_prompt.menu_generation = rt.menu_process.generation
+    true
+}
+
+/// Resolve the active prompt with the deterministic headless policy, used
+/// when no presenter is available or spawning it fails.
+fn portal_prompt_fallback_active(mut rt: Runtime)
+    needs { DbusHost, std.sys.Fs, std.sys.Process } {
+    let path = rt.portal_prompt.request.clone()
+    if rt.menu_process.is_portal() { rt.menu_process.cancel() }
+    if !path.is_empty() {
+        let _ = portal_backend_prompt_auto_allow(mut rt.dbus.backend, path, rt.now_ms)
+    }
+    portal_prompt_reset_ui(mut rt)
+}
+
+fn portal_prompt_fallback_pending(mut rt: Runtime) needs { DbusHost, std.sys.Fs } {
+    let paths = portal_backend_pending_prompts(rt.dbus.backend)
+    for path in paths.view_of() {
+        let _ = portal_backend_prompt_auto_allow(
+            mut rt.dbus.backend, path.clone(), rt.now_ms,
+        )
+    }
+}
+
+/// Parse `editN` from the approval answer.
+fn portal_prompt_edit_index(answer: str) -> Option<u64> {
+    if !answer.starts_with("edit") { return Option<u64>.None }
+    let suffix = answer[4..].clone()
+    if suffix.is_empty() { return Option<u64>.None }
+    let i: u64 = 0u64
+    while i < suffix.len() {
+        let b = suffix.byte(i)
+        if b < 48u8 || b > 57u8 { return Option<u64>.None }
+        i += 1u64
+    }
+    try { Option<u64>.Some(std.num.parse_u64(suffix)?) } catch { _ => Option<u64>.None }
+}
+
+fn portal_prompt_dispatch(mut rt: Runtime, answer: str)
+    needs { DbusHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let stage = rt.portal_prompt.stage
+    let path = rt.portal_prompt.request.clone()
+    let timestamp = rt.now_ms
+    match stage {
+        .Approval => {
+            if answer.is_empty() || answer == "cancel" {
+                let _ = portal_backend_prompt_step(
+                    mut rt.dbus.backend, path, .Cancel, timestamp,
+                )
+                portal_prompt_reset_ui(mut rt)
+                return
+            }
+            if answer == "allow" {
+                if portal_backend_prompt_step(
+                    mut rt.dbus.backend, path.clone(), .Allow, timestamp,
+                ) {
+                    portal_prompt_reset_ui(mut rt)
+                    return
+                }
+                // Conflicting bindings stay open and show the error menu
+                // (Rust ui::configure then loops back to the list).
+                if !portal_prompt_open_stage(mut rt, .Conflict) {
+                    portal_prompt_fallback_active(mut rt)
+                }
+                return
+            }
+            match portal_prompt_edit_index(answer.clone()) {
+                .Some(index) => {
+                    let view = portal_backend_prompt_view(
+                        rt.dbus.backend, path.clone(),
+                    )
+                    let valid = false
+                    let initial = ""
+                    match view {
+                        .Some(v) => if index < v.prompt.entries.len() {
+                            valid = true
+                            initial = portal_prompt_editor_initial(
+                                v.prompt.entries[index].clone(),
+                            )
+                        },
+                        .None => {}
+                    }
+                    if valid && portal_backend_prompt_step(
+                        mut rt.dbus.backend, path, .BeginEdit(index), timestamp,
+                    ) {
+                        rt.portal_prompt.editing = index
+                        rt.portal_prompt.input = initial
+                        if !portal_prompt_open_stage(mut rt, .Editor) {
+                            portal_prompt_fallback_active(mut rt)
+                        }
+                        return
+                    }
+                }
+                .None => {}
+            }
+            // Unknown answer or stale row: Rust loops to the approval list.
+            if !portal_prompt_open_stage(mut rt, .Approval) {
+                portal_prompt_fallback_active(mut rt)
+            }
+        }
+        .Conflict => {
+            if answer.is_empty() {
+                let _ = portal_backend_prompt_step(
+                    mut rt.dbus.backend, path, .Cancel, timestamp,
+                )
+                portal_prompt_reset_ui(mut rt)
+                return
+            }
+            if !portal_prompt_open_stage(mut rt, .Approval) {
+                portal_prompt_fallback_active(mut rt)
+            }
+        }
+        .Editor => {
+            if portal_backend_prompt_step(
+                mut rt.dbus.backend, path.clone(), .SetInput(answer.clone()), timestamp,
+            ) {
+                rt.portal_prompt.editing = 0u64
+                rt.portal_prompt.input = ""
+                if !portal_prompt_open_stage(mut rt, .Approval) {
+                    portal_prompt_fallback_active(mut rt)
+                }
+            } else {
+                rt.portal_prompt.input = answer.clone()
+                if !portal_prompt_open_stage(mut rt, .EditError) {
+                    portal_prompt_fallback_active(mut rt)
+                }
+            }
+        }
+        .EditError => {
+            if answer.is_empty() {
+                let _ = portal_backend_prompt_step(
+                    mut rt.dbus.backend, path, .Cancel, timestamp,
+                )
+                portal_prompt_reset_ui(mut rt)
+                return
+            }
+            if !portal_prompt_open_stage(mut rt, .Editor) {
+                portal_prompt_fallback_active(mut rt)
+            }
+        }
+        .Idle => {}
+    }
+}
+
+/// Advance the portal prompt presenter by one step. Pending backend prompts
+/// are queued behind any open WM menu and presented one at a time; answers
+/// advance the pure prompt state machine and resolve the held D-Bus call.
+pub fn portal_prompt_tick(mut rt: Runtime)
+    needs { DbusHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !rt.portal_prompt.request.is_empty() && !portal_prompt_request_alive(rt) {
+        // Request.Close, Session.Close or frontend loss resolved the prompt
+        // externally: dismiss the menu without touching the held call.
+        portal_prompt_cancel_ui(mut rt)
+    }
+    if !rt.portal_prompt.request.is_empty() {
+        if rt.menu_process.is_portal() {
+            match rt.menu_process.poll_portal() {
+                .Some(answer) => {
+                    if answer.generation == rt.portal_prompt.menu_generation {
+                        portal_prompt_dispatch(mut rt, answer.answer)
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !rt.portal_prompt.request.is_empty() { return }
+    }
+    // A WM/tray chooser owns the single presenter session; queue the prompt.
+    if rt.menu_process.is_open() { return }
+    let pending = portal_backend_pending_prompts(rt.dbus.backend)
+    if pending.is_empty() { return }
+    if !portal_prompt_presenter_ready(rt) {
+        portal_prompt_fallback_pending(mut rt)
+        return
+    }
+    let path = pending[0].clone()
+    rt.portal_prompt.request = path
+    rt.portal_prompt.stage = .Approval
+    rt.portal_prompt.editing = 0u64
+    rt.portal_prompt.input = ""
+    if !portal_prompt_open_stage(mut rt, .Approval) {
+        portal_prompt_fallback_active(mut rt)
+    }
+}

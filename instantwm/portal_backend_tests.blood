@@ -1670,6 +1670,8 @@ test "config reload and config set sync portal reserved chords" {
             fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
             move dbus, "x11",
         )
+        // Existing headless auto-grant behavior is explicit here: interactive
+        // prompting is off and no external presenter is configured.
 
         // Bind one chord through the embedded service.
         let session1 = "/org/freedesktop/portal/desktop/session/1/cfg1"
@@ -1735,5 +1737,912 @@ test "config reload and config set sync portal reserved chords" {
         assert portal_backend_triggers(rt.dbus.backend).is_empty()
         assert rt.dbus.backend.sessions[1].shortcuts[0].trigger == ""
         Runtime.close(move rt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GlobalShortcuts approval prompt presentation (portal_prompt_runtime)
+// ---------------------------------------------------------------------------
+
+fn portal_prompt_test_write_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path.clone(), text)?
+        true
+    } catch { _ => false }
+}
+
+fn portal_prompt_test_wait_file(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let rounds: u64 = 0u64
+    while rounds < 1000u64 {
+        let exists = try {
+            let _ = std.sys.Fs.read_text(path.clone())?
+            true
+        } catch { _ => false }
+        if exists { return true }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+        rounds += 1u64
+    }
+    false
+}
+
+fn portal_prompt_test_parse_pid(path: str) -> u64 needs { std.sys.Fs } {
+    let text = portal_test_read_text(path.clone()).trim()
+    let parsed = try { Option<u64>.Some(std.num.parse_u64(text.clone())?) } catch {
+        _ => Option<u64>.None,
+    }
+    match parsed {
+        .Some(pid) => pid,
+        .None => 0u64,
+    }
+}
+
+fn portal_prompt_test_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 { return false }
+    let alive = try {
+        std.sys.Process.kill(pid, 0i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    alive
+}
+
+/// Scripted fake instantmenu: logs argv/stdin per invocation, optionally
+/// waits for `<dir>/gate.<n>.release`, then prints line <n> of `answers`.
+fn portal_prompt_test_menu_script(script: str, dir: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } {
+    let body = ""
+    std.text.push(mut body, "dir='${dir}'\n")
+    std.text.push(mut body, "n=0\n")
+    std.text.push(mut body, "if [ -f \"$$dir/count\" ]; then n=$$(cat \"$$dir/count\"); fi\n")
+    std.text.push(mut body, "n=$$((n+1))\n")
+    std.text.push(mut body, "echo \"$$n\" > \"$$dir/count\"\n")
+    std.text.push(mut body, "printf '%s\\n' \"$$@\" > \"$$dir/argv.tmp.$$n\"\n")
+    std.text.push(mut body, "mv \"$$dir/argv.tmp.$$n\" \"$$dir/argv.$$n\"\n")
+    std.text.push(mut body, "cat > \"$$dir/stdin.tmp.$$n\"\n")
+    std.text.push(mut body, "mv \"$$dir/stdin.tmp.$$n\" \"$$dir/stdin.$$n\"\n")
+    std.text.push(mut body,
+        "if [ -f \"$$dir/gate.$$n\" ]; then i=0; while [ ! -f \"$$dir/gate.$$n.release\" ] && [ \"$$i\" -lt 1000 ]; do sleep 0.01; i=$$((i+1)); done; fi\n",
+    )
+    std.text.push(mut body, "line=$$(sed -n \"$$n\"p \"$$dir/answers\")\n")
+    std.text.push(mut body, "if [ -n \"$$line\" ]; then printf '%s\\n' \"$$line\"; fi\n")
+    portal_test_write_script(script.clone(), body)
+}
+
+fn portal_prompt_test_pump(mut rt: Runtime) needs { Backend, DbusHost, std.sys.Host } {
+    tick_menu_process(mut rt)
+    tick_dbus(mut rt)
+    portal_prompt_tick(mut rt)
+}
+
+fn portal_prompt_test_wait_reply(
+    frontend: u64, mut rt: Runtime, pending: u64,
+) -> u64 needs { Backend, DbusHost, std.sys.Host, std.sys.Clock } {
+    let reply: u64 = 0u64
+    let rounds: u64 = 0u64
+    while rounds < 3000u64 && reply == 0u64 {
+        let _ = DbusHost.dispatch(frontend, 0i32)
+        portal_prompt_test_pump(mut rt)
+        reply = DbusHost.pending_pop(pending)
+        if reply == 0u64 { std.sys.Clock.sleep(std.time.millis(2i64)) }
+        rounds += 1u64
+    }
+    DbusHost.pending_unref(pending)
+    reply
+}
+
+fn portal_prompt_test_create(
+    frontend: u64, mut rt: Runtime, session: str, request: str, app: str,
+) -> bool needs { Backend, DbusHost, std.sys.Host, std.sys.Fs, std.sys.Clock } {
+    let reply = portal_test_runtime_call(
+        frontend, mut rt, portal_test_create_call(session, request, app),
+    )
+    if reply == 0u64 { return false }
+    let ok = DbusHost.message_type(reply) == DBUS_MESSAGE_METHOD_RETURN
+    DbusHost.message_unref(reply)
+    ok
+}
+
+fn portal_prompt_test_menu_argv(dir: str, n: u64) -> str needs { std.sys.Fs } {
+    portal_test_read_text("${dir}/argv.${n}")
+}
+
+fn portal_prompt_test_menu_stdin(dir: str, n: u64) -> str needs { std.sys.Fs } {
+    portal_test_read_text("${dir}/stdin.${n}")
+}
+
+fn portal_prompt_test_count(dir: str) -> str needs { std.sys.Fs } {
+    portal_test_read_text("${dir}/count").trim()
+}
+
+// Pure prompt presentation contract (Rust src/shortcuts/ui.rs).
+
+test "portal prompt runtime builders mirror Rust approval editor conflict menus" {
+    let entries: Vec<PortalPromptEntry> = [
+        PortalPromptEntry {
+            id: "one", description: "Talk\n{heading}", preferred: "",
+            trigger: "CTRL+space", conflict: false,
+        },
+        PortalPromptEntry {
+            id: "two", description: "Muted action", preferred: "",
+            trigger: "", conflict: false,
+        },
+    ]
+    let approval = portal_prompt_approval_entries("test.app\n{value=allow}", entries.clone())
+    assert approval == "{heading blue icon=mdkeyboard} test.appvalue=allow\n{heading fade} These shortcuts work while other applications are focused\n{heading} Permission\n{green icon=mdcheck value=allow} Allow these global shortcuts\n{icon=mdclose value=cancel} Cancel\n{heading blue} Bindings: select to edit\n{icon=mdkeyboard value=edit0} Talkheading: CTRL+space\n{fade icon=mdkeyboardoff value=edit1} Muted action: Disabled\n"
+    assert !approval.contains("shortcut=")
+    let empty_entries: Vec<PortalPromptEntry> = []
+    let empty = portal_prompt_approval_entries("test.app", empty_entries)
+    assert empty == "{heading blue icon=mdkeyboard} test.app\n{heading fade} These shortcuts work while other applications are focused\n{heading} Permission\n{green icon=mdcheck value=allow} Allow these global shortcuts\n{icon=mdclose value=cancel} Cancel\n{heading blue} Bindings: select to edit\n{heading fade} No shortcuts requested\n"
+    assert portal_prompt_conflict_entries() == "{heading yellow icon=mdinformation} Resolve conflicting bindings before allowing\n{icon=mdarrowleft value=ok} Back to shortcuts\n"
+    assert portal_prompt_edit_error_entries() == "{heading yellow icon=mdinformation} Binding could not be saved\n{icon=mdrefresh value=ok} Try again\n"
+    assert portal_prompt_clean("hello", 3u64) == "hel"
+    assert portal_prompt_clean("a{b}\n c", 180u64) == "ab c"
+    assert portal_prompt_editor_initial(entries[0].clone()) == "CTRL+space"
+    let preferred_only = PortalPromptEntry {
+        id: "p", description: "Preferred", preferred: "LOGO+t", trigger: "", conflict: false,
+    }
+    assert portal_prompt_editor_initial(preferred_only) == "LOGO+t"
+    assert portal_prompt_editor_prompt("Talk\n{heading}")
+        == "Talkheading: type e.g. CTRL+ALT+space; empty disables"
+
+    let approval_argv = portal_prompt_menu_argv(
+        "Global shortcuts: select a binding to edit", approval.clone(),
+        Option<str>.None, Option<str>.None,
+    )
+    assert std.text.join(approval_argv, "|") == "instantmenu|--border-width|4|--position|center|--insensitive|--reject-no-match|--placeholder|Global shortcuts: select a binding to edit|--width|auto|--line-height|auto|--lines|8"
+    let editor_argv = portal_prompt_menu_argv(
+        portal_prompt_editor_prompt("Talk\n{heading}"), "",
+        Option<str>.Some("CTRL+space".clone()), Option<str>.None,
+    )
+    assert std.text.join(editor_argv, "|") == "instantmenu|--border-width|4|--position|center|--insensitive|--placeholder|Talkheading: type e.g. CTRL+ALT+space; empty disables|--width|auto|--line-height|auto|--lines|1|--input-only|--initial-text|CTRL+space"
+    let conflict_argv = portal_prompt_menu_argv(
+        "A shortcut is already in use. Edit it before allowing.",
+        portal_prompt_conflict_entries(), Option<str>.None, Option<str>.Some("/opt/menu".clone()),
+    )
+    assert std.text.join(conflict_argv, "|") == "/opt/menu|--border-width|4|--position|center|--insensitive|--reject-no-match|--placeholder|A shortcut is already in use. Edit it before allowing.|--width|auto|--line-height|auto|--lines|2"
+
+    let ten = "row\n".repeat(10u64)
+    assert portal_prompt_dialog_lines(ten.clone()) == 10u64
+    let ten_options = portal_prompt_menu_options("p", ten.clone(), false)
+    assert ten_options.line_height == Option<str>.Some("auto".clone())
+    let eleven_options = portal_prompt_menu_options("p", "row\n".repeat(11u64), false)
+    assert eleven_options.line_height.is_none()
+    let twenty_options = portal_prompt_menu_options("p", "row\n".repeat(20u64), false)
+    assert twenty_options.lines == Option<u32>.Some(14u32)
+    assert portal_prompt_choose_interactive(true, true)
+    assert !portal_prompt_choose_interactive(false, true)
+    assert !portal_prompt_choose_interactive(true, false)
+}
+
+test "portal prompt interactive allow binds emits changed activates and closes request" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let observer = DbusHost.open_at(address.clone())
+        if observer == 0u64 { return }
+        defer DbusHost.close(observer)
+        portal_test_observer_add_matches(observer)
+        let owned = name_owned(DbusHost.request_name(
+            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+        ))
+        assert owned
+        let tmp = try { std.test.TempDir.with_prefix("portal-prompt-allow")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let script = try { std.test.TempDir.join(tmp, "instantmenu")? } catch { _ => return }
+        assert portal_prompt_test_write_file("${dir}/answers", "allow\n")
+        assert portal_prompt_test_menu_script(script.clone(), dir.clone())
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let dbus = DbusRuntime.for_connections_with_backend(cfg, 0u64, 0u64, backend_conn)
+        let rt = Runtime.new_with_dbus(
+            fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
+            move dbus, "x11",
+        )
+        rt.dbus.backend.interactive = true
+        rt.menu_program = Option<str>.Some(script.clone())
+        let session = "/org/freedesktop/portal/desktop/session/1/pa"
+        let request = "/org/freedesktop/portal/desktop/request/1/pa"
+        assert portal_prompt_test_create(frontend, mut rt, session.clone(), request.clone(), "test.app")
+        let pending = portal_test_start_async(
+            frontend,
+            portal_test_bind_call(
+                session.clone(), request.clone(),
+                portal_test_shortcut_vec("talk", "Start voice input", "CTRL+ALT+space"),
+            ),
+        )
+        assert pending != 0u64
+        let reply = portal_prompt_test_wait_reply(frontend, mut rt, pending)
+        let (code, granted) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+        assert granted.len() == 1u64
+        assert granted[0].trigger == "CTRL+ALT+space"
+        assert rt.portal_prompt.request.is_empty()
+        assert rt.portal_prompt.stage == .Idle
+        assert !rt.menu_process.is_open()
+        assert !rt.menu_process.is_portal()
+        assert portal_backend_pending_prompts(rt.dbus.backend).is_empty()
+        assert rt.dbus.backend.sessions[0].shortcuts[0].trigger == "CTRL+ALT+space"
+        assert portal_prompt_test_count(dir.clone()) == "1"
+        assert portal_prompt_test_menu_argv(dir.clone(), 1u64)
+            == "--border-width\n4\n--position\ncenter\n--insensitive\n--reject-no-match\n--placeholder\nGlobal shortcuts: select a binding to edit\n--width\nauto\n--line-height\nauto\n--lines\n7\n"
+        assert portal_prompt_test_menu_stdin(dir.clone(), 1u64)
+            == "{heading blue icon=mdkeyboard} test.app\n{heading fade} These shortcuts work while other applications are focused\n{heading} Permission\n{green icon=mdcheck value=allow} Allow these global shortcuts\n{icon=mdclose value=cancel} Cancel\n{heading blue} Bindings: select to edit\n{icon=mdkeyboard value=edit0} Start voice input: CTRL+ALT+space\n"
+
+        let seen = PortalObserved { activated: [], deactivated: [], changed: [] }
+        portal_test_wait_changed_contains(observer, mut seen, session.clone(), "talk".clone())
+        let changed = false
+        for (changed_session, shortcuts) in seen.changed.view_of() {
+            if changed_session == session && shortcuts.len() == 1u64
+                && shortcuts[0].trigger == "CTRL+ALT+space" {
+                changed = true
+            }
+        }
+        assert changed
+        assert portal_backend_press(
+            mut rt.dbus.backend, MOD_CONTROL | MOD_ALT, 32u32, 65u8, 7000u64,
+        )
+        portal_test_wait_signal(observer, mut seen, "activated", 1u64)
+        assert seen.activated.len() == 1u64
+        assert seen.activated[0].1 == "talk"
+        assert portal_backend_release(mut rt.dbus.backend, 65u8, 7001u64)
+        Runtime.close(move rt)
+    }
+}
+
+test "portal prompt interactive cancel answers response one and leaves no grant" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let owned = name_owned(DbusHost.request_name(
+            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+        ))
+        assert owned
+        let tmp = try { std.test.TempDir.with_prefix("portal-prompt-cancel")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let script = try { std.test.TempDir.join(tmp, "instantmenu")? } catch { _ => return }
+        assert portal_prompt_test_write_file("${dir}/answers", "cancel\n")
+        assert portal_prompt_test_menu_script(script.clone(), dir.clone())
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let dbus = DbusRuntime.for_connections_with_backend(cfg, 0u64, 0u64, backend_conn)
+        let rt = Runtime.new_with_dbus(
+            fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
+            move dbus, "x11",
+        )
+        rt.dbus.backend.interactive = true
+        rt.menu_program = Option<str>.Some(script.clone())
+        let session = "/org/freedesktop/portal/desktop/session/1/pc"
+        let request = "/org/freedesktop/portal/desktop/request/1/pc"
+        assert portal_prompt_test_create(frontend, mut rt, session.clone(), request.clone(), "test.app")
+        let pending = portal_test_start_async(
+            frontend,
+            portal_test_bind_call(
+                session.clone(), request.clone(),
+                portal_test_shortcut_vec("talk", "Start voice input", "CTRL+ALT+space"),
+            ),
+        )
+        let reply = portal_prompt_test_wait_reply(frontend, mut rt, pending)
+        let (code, granted) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 1u32
+        assert granted.is_empty()
+        assert portal_prompt_test_count(dir.clone()) == "1"
+        assert portal_backend_pending_prompts(rt.dbus.backend).is_empty()
+        assert rt.dbus.backend.sessions[0].bound
+        assert rt.dbus.backend.sessions[0].shortcuts.is_empty()
+        assert portal_backend_triggers(rt.dbus.backend).is_empty()
+        assert !rt.menu_process.is_open()
+        Runtime.close(move rt)
+    }
+}
+
+test "portal prompt edit flow retries invalid input via input-only editor and allows" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let owned = name_owned(DbusHost.request_name(
+            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+        ))
+        assert owned
+        let tmp = try { std.test.TempDir.with_prefix("portal-prompt-edit")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let script = try { std.test.TempDir.join(tmp, "instantmenu")? } catch { _ => return }
+        assert portal_prompt_test_write_file(
+            "${dir}/answers", "edit0\nnot a trigger\nok\nCTRL+ALT+x\nallow\n",
+        )
+        assert portal_prompt_test_menu_script(script.clone(), dir.clone())
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let dbus = DbusRuntime.for_connections_with_backend(cfg, 0u64, 0u64, backend_conn)
+        let rt = Runtime.new_with_dbus(
+            fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
+            move dbus, "x11",
+        )
+        rt.dbus.backend.interactive = true
+        rt.menu_program = Option<str>.Some(script.clone())
+        let session = "/org/freedesktop/portal/desktop/session/1/pe"
+        let request = "/org/freedesktop/portal/desktop/request/1/pe"
+        assert portal_prompt_test_create(frontend, mut rt, session.clone(), request.clone(), "test.app")
+        let pending = portal_test_start_async(
+            frontend,
+            portal_test_bind_call(
+                session.clone(), request.clone(),
+                portal_test_shortcut_vec("talk", "Start voice input", "LOGO+t"),
+            ),
+        )
+        let reply = portal_prompt_test_wait_reply(frontend, mut rt, pending)
+        let (code, granted) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+        assert granted.len() == 1u64
+        assert granted[0].trigger == "CTRL+ALT+x"
+        assert portal_prompt_test_count(dir.clone()) == "5"
+        assert portal_prompt_test_menu_stdin(dir.clone(), 1u64)
+            .contains("{icon=mdkeyboard value=edit0} Start voice input: LOGO+t\n")
+        // Second invocation: binding editor with the conflicting initial text.
+        assert portal_prompt_test_menu_argv(dir.clone(), 2u64)
+            == "--border-width\n4\n--position\ncenter\n--insensitive\n--placeholder\nStart voice input: type e.g. CTRL+ALT+space; empty disables\n--width\nauto\n--line-height\nauto\n--lines\n1\n--input-only\n--initial-text\nLOGO+t\n"
+        assert portal_prompt_test_menu_stdin(dir.clone(), 2u64).is_empty()
+        // Third invocation: invalid input error menu.
+        assert portal_prompt_test_menu_argv(dir.clone(), 3u64)
+            == "--border-width\n4\n--position\ncenter\n--insensitive\n--reject-no-match\n--placeholder\nUse an XKB key name, e.g. CTRL+ALT+space\n--width\nauto\n--line-height\nauto\n--lines\n2\n"
+        assert portal_prompt_test_menu_stdin(dir.clone(), 3u64)
+            == "{heading yellow icon=mdinformation} Binding could not be saved\n{icon=mdrefresh value=ok} Try again\n"
+        // Fourth invocation retries the editor with the previous input text.
+        assert portal_prompt_test_menu_argv(dir.clone(), 4u64)
+            == "--border-width\n4\n--position\ncenter\n--insensitive\n--placeholder\nStart voice input: type e.g. CTRL+ALT+space; empty disables\n--width\nauto\n--line-height\nauto\n--lines\n1\n--input-only\n--initial-text\nnot a trigger\n"
+        // Fifth invocation returns to the approval list with the edited row.
+        assert portal_prompt_test_menu_stdin(dir.clone(), 5u64)
+            .contains("{icon=mdkeyboard value=edit0} Start voice input: CTRL+ALT+x\n")
+        assert !portal_prompt_test_menu_stdin(dir.clone(), 5u64).contains("LOGO+t")
+        Runtime.close(move rt)
+    }
+}
+
+test "portal prompt handles ConfigureShortcuts holding cancel and allow" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let owned = name_owned(DbusHost.request_name(
+            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+        ))
+        assert owned
+        let tmp = try { std.test.TempDir.with_prefix("portal-prompt-config")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let script = try { std.test.TempDir.join(tmp, "instantmenu")? } catch { _ => return }
+        assert portal_prompt_test_write_file("${dir}/answers", "allow\ncancel\nallow\n")
+        assert portal_prompt_test_menu_script(script.clone(), dir.clone())
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let dbus = DbusRuntime.for_connections_with_backend(cfg, 0u64, 0u64, backend_conn)
+        let rt = Runtime.new_with_dbus(
+            fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
+            move dbus, "x11",
+        )
+        rt.dbus.backend.interactive = true
+        rt.menu_program = Option<str>.Some(script.clone())
+        let session = "/org/freedesktop/portal/desktop/session/1/pconf"
+        let request = "/org/freedesktop/portal/desktop/request/1/pconf"
+        assert portal_prompt_test_create(frontend, mut rt, session.clone(), request.clone(), "test.app")
+        let pending_bind = portal_test_start_async(
+            frontend,
+            portal_test_bind_call(
+                session.clone(), request.clone(),
+                portal_test_shortcut_vec("talk", "Start voice input", "CTRL+ALT+space"),
+            ),
+        )
+        let reply_bind = portal_prompt_test_wait_reply(frontend, mut rt, pending_bind)
+        let (code, granted) = portal_test_decode_response(reply_bind)
+        DbusHost.message_unref(reply_bind)
+        assert code == 0u32
+        assert granted.len() == 1u64
+        assert granted[0].trigger == "CTRL+ALT+space"
+
+        // ConfigureShortcuts prompts; cancelling leaves the old grant intact.
+        let pending_cancel = portal_test_start_async(
+            frontend, portal_test_configure_call(session.clone()),
+        )
+        let reply_cancel = portal_prompt_test_wait_reply(frontend, mut rt, pending_cancel)
+        assert DbusHost.message_type(reply_cancel) == DBUS_MESSAGE_METHOD_RETURN
+        DbusHost.message_unref(reply_cancel)
+        assert rt.dbus.backend.sessions[0].shortcuts[0].trigger == "CTRL+ALT+space"
+        assert portal_backend_pending_prompts(rt.dbus.backend).is_empty()
+        // Allowing the configure prompt keeps the grant and closes its Request.
+        let pending_allow = portal_test_start_async(
+            frontend, portal_test_configure_call(session.clone()),
+        )
+        let reply_allow = portal_prompt_test_wait_reply(frontend, mut rt, pending_allow)
+        assert DbusHost.message_type(reply_allow) == DBUS_MESSAGE_METHOD_RETURN
+        DbusHost.message_unref(reply_allow)
+        assert rt.dbus.backend.sessions[0].shortcuts[0].trigger == "CTRL+ALT+space"
+        assert portal_prompt_test_count(dir.clone()) == "3"
+        assert portal_backend_pending_prompts(rt.dbus.backend).is_empty()
+        assert !rt.menu_process.is_open()
+        Runtime.close(move rt)
+    }
+}
+
+test "portal prompt conflict menu gates allow until the binding is edited" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let owned = name_owned(DbusHost.request_name(
+            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+        ))
+        assert owned
+        let tmp = try { std.test.TempDir.with_prefix("portal-prompt-conflict")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let script = try { std.test.TempDir.join(tmp, "instantmenu")? } catch { _ => return }
+        assert portal_prompt_test_write_file("${dir}/answers", "allow\nok\ncancel\n")
+        assert portal_prompt_test_menu_script(script.clone(), dir.clone())
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let dbus = DbusRuntime.for_connections_with_backend(cfg, 0u64, 0u64, backend_conn)
+        let rt = Runtime.new_with_dbus(
+            fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
+            move dbus, "x11",
+        )
+        rt.dbus.backend.interactive = true
+        rt.menu_program = Option<str>.Some(script.clone())
+        let session = "/org/freedesktop/portal/desktop/session/1/pf"
+        let request = "/org/freedesktop/portal/desktop/request/1/pf"
+        assert portal_prompt_test_create(frontend, mut rt, session.clone(), request.clone(), "test.app")
+        let pending = portal_test_start_async(
+            frontend,
+            portal_test_bind_call(
+                session.clone(), request.clone(),
+                portal_test_shortcut_vec("talk", "Start voice input", "LOGO+t"),
+            ),
+        )
+        let reply = portal_prompt_test_wait_reply(frontend, mut rt, pending)
+        let (code, granted) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 1u32
+        assert granted.is_empty()
+        assert portal_prompt_test_count(dir.clone()) == "3"
+        assert portal_prompt_test_menu_argv(dir.clone(), 2u64)
+            == "--border-width\n4\n--position\ncenter\n--insensitive\n--reject-no-match\n--placeholder\nA shortcut is already in use. Edit it before allowing.\n--width\nauto\n--line-height\nauto\n--lines\n2\n"
+        assert portal_prompt_test_menu_stdin(dir.clone(), 2u64)
+            == "{heading yellow icon=mdinformation} Resolve conflicting bindings before allowing\n{icon=mdarrowleft value=ok} Back to shortcuts\n"
+        assert portal_prompt_test_menu_stdin(dir.clone(), 3u64)
+            .contains("{icon=mdkeyboard value=edit0} Start voice input: LOGO+t\n")
+        assert portal_backend_pending_prompts(rt.dbus.backend).is_empty()
+        assert rt.dbus.backend.sessions[0].shortcuts.is_empty()
+        Runtime.close(move rt)
+    }
+}
+
+test "portal prompt Request.Close dismisses the menu and answers cancelled" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let owned = name_owned(DbusHost.request_name(
+            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+        ))
+        assert owned
+        let tmp = try { std.test.TempDir.with_prefix("portal-prompt-close")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let script = try { std.test.TempDir.join(tmp, "instantmenu")? } catch { _ => return }
+        let body = "echo $$$$ > '${dir}/pid'\ncat > '${dir}/stdin.1'\nsleep 30\n"
+        assert portal_test_write_script(script.clone(), body)
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let dbus = DbusRuntime.for_connections_with_backend(cfg, 0u64, 0u64, backend_conn)
+        let rt = Runtime.new_with_dbus(
+            fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
+            move dbus, "x11",
+        )
+        rt.dbus.backend.interactive = true
+        rt.menu_program = Option<str>.Some(script.clone())
+        let session = "/org/freedesktop/portal/desktop/session/1/pd"
+        let request = "/org/freedesktop/portal/desktop/request/1/pd"
+        assert portal_prompt_test_create(frontend, mut rt, session.clone(), request.clone(), "test.app")
+        let pending_bind = portal_test_start_async(
+            frontend,
+            portal_test_bind_call(
+                session.clone(), request.clone(),
+                portal_test_shortcut_vec("talk", "Start voice input", "CTRL+ALT+space"),
+            ),
+        )
+        assert pending_bind != 0u64
+        let open_rounds: u64 = 0u64
+        while open_rounds < 1000u64
+            && !(rt.menu_process.is_portal() && rt.portal_prompt.request == request) {
+            let _ = DbusHost.dispatch(frontend, 0i32)
+            portal_prompt_test_pump(mut rt)
+            std.sys.Clock.sleep(std.time.millis(2i64))
+            open_rounds += 1u64
+        }
+        assert rt.menu_process.is_portal()
+        assert rt.portal_prompt.request == request
+        assert rt.portal_prompt.stage == .Approval
+        assert portal_backend_pending_prompts(rt.dbus.backend) == [request.clone()]
+        assert portal_prompt_test_wait_file("${dir}/pid")
+        let pid = portal_prompt_test_parse_pid("${dir}/pid")
+        assert pid != 0u64
+        assert portal_prompt_test_pid_alive(pid)
+        let pending_close = portal_test_start_async(
+            frontend,
+            portal_test_simple_call(request.clone(), PORTAL_BACKEND_REQUEST_IFACE, "Close"),
+        )
+        assert pending_close != 0u64
+        let reply_close: u64 = 0u64
+        let reply_bind: u64 = 0u64
+        let rounds: u64 = 0u64
+        while rounds < 1000u64 && (reply_close == 0u64 || reply_bind == 0u64) {
+            let _ = DbusHost.dispatch(frontend, 0i32)
+            portal_prompt_test_pump(mut rt)
+            if reply_close == 0u64 { reply_close = DbusHost.pending_pop(pending_close) }
+            if reply_bind == 0u64 { reply_bind = DbusHost.pending_pop(pending_bind) }
+            if reply_close == 0u64 || reply_bind == 0u64 {
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+            rounds += 1u64
+        }
+        DbusHost.pending_unref(pending_close)
+        DbusHost.pending_unref(pending_bind)
+        assert reply_close != 0u64
+        assert reply_bind != 0u64
+        assert DbusHost.message_type(reply_close) == DBUS_MESSAGE_METHOD_RETURN
+        DbusHost.message_unref(reply_close)
+        let (code, granted) = portal_test_decode_response(reply_bind)
+        DbusHost.message_unref(reply_bind)
+        assert code == 1u32
+        assert granted.is_empty()
+        assert portal_backend_pending_prompts(rt.dbus.backend).is_empty()
+        assert rt.portal_prompt.request.is_empty()
+        assert rt.portal_prompt.stage == .Idle
+        assert !rt.menu_process.is_open()
+        assert !rt.menu_process.is_portal()
+        let reap_rounds: u64 = 0u64
+        while reap_rounds < 1000u64 && portal_prompt_test_pid_alive(pid) {
+            portal_prompt_test_pump(mut rt)
+            std.sys.Clock.sleep(std.time.millis(2i64))
+            reap_rounds += 1u64
+        }
+        assert !portal_prompt_test_pid_alive(pid)
+        Runtime.close(move rt)
+    }
+}
+
+test "portal prompt missing instantmenu falls back to headless policy" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let owned = name_owned(DbusHost.request_name(
+            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+        ))
+        assert owned
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let dbus = DbusRuntime.for_connections_with_backend(cfg, 0u64, 0u64, backend_conn)
+        let rt = Runtime.new_with_dbus(
+            fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
+            move dbus, "x11",
+        )
+        rt.dbus.backend.interactive = true
+        rt.menu_program = Option<str>.Some("/nonexistent/instantwm-instantmenu-missing".clone())
+        let session = "/org/freedesktop/portal/desktop/session/1/pm"
+        let request = "/org/freedesktop/portal/desktop/request/1/pm"
+        assert portal_prompt_test_create(frontend, mut rt, session.clone(), request.clone(), "test.app")
+        let requested: Vec<PortalShortcut> = [
+            PortalShortcut.new("reserved", "Reserved action", "LOGO+t"),
+            PortalShortcut.new("free", "Free action", "CTRL+ALT+space"),
+        ]
+        let pending = portal_test_start_async(
+            frontend,
+            portal_test_bind_call(session.clone(), request.clone(), requested),
+        )
+        let reply = portal_prompt_test_wait_reply(frontend, mut rt, pending)
+        let (code, granted) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+        // D-Bus list() exposes only granted triggers; the withdrawn reserved
+        // entry stays in the session with no trigger.
+        assert granted.len() == 1u64
+        assert granted[0].id == "free"
+        assert granted[0].trigger == "CTRL+ALT+space"
+        assert rt.dbus.backend.sessions[0].shortcuts.len() == 2u64
+        assert rt.dbus.backend.sessions[0].shortcuts[0].trigger == ""
+        assert rt.dbus.backend.sessions[0].shortcuts[1].trigger == "CTRL+ALT+space"
+        assert portal_backend_pending_prompts(rt.dbus.backend).is_empty()
+        assert rt.portal_prompt.request.is_empty()
+        assert !rt.menu_process.is_open()
+        Runtime.close(move rt)
+    }
+}
+
+test "portal prompt headless mode never spawns the presenter" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let owned = name_owned(DbusHost.request_name(
+            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+        ))
+        assert owned
+        let tmp = try { std.test.TempDir.with_prefix("portal-prompt-headless")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let script = try { std.test.TempDir.join(tmp, "instantmenu")? } catch { _ => return }
+        assert portal_prompt_test_write_file("${dir}/answers", "cancel\n")
+        assert portal_prompt_test_menu_script(script.clone(), dir.clone())
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let dbus = DbusRuntime.for_connections_with_backend(cfg, 0u64, 0u64, backend_conn)
+        let rt = Runtime.new_with_dbus(
+            fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
+            move dbus, "x11",
+        )
+        // Explicit headless/no-presenter configuration: interactive is off.
+        rt.dbus.backend.interactive = false
+        rt.menu_program = Option<str>.Some(script.clone())
+        let session = "/org/freedesktop/portal/desktop/session/1/ph"
+        let request = "/org/freedesktop/portal/desktop/request/1/ph"
+        assert portal_prompt_test_create(frontend, mut rt, session.clone(), request.clone(), "test.app")
+        let reply = portal_test_runtime_call(
+            frontend, mut rt,
+            portal_test_bind_call(
+                session.clone(), request.clone(),
+                portal_test_shortcut_vec("talk", "Start voice input", "CTRL+ALT+space"),
+            ),
+        )
+        let (code, granted) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+        assert granted.len() == 1u64
+        assert granted[0].trigger == "CTRL+ALT+space"
+        assert portal_prompt_test_menu_argv(dir.clone(), 1u64).is_empty()
+        assert !rt.menu_process.is_open()
+        Runtime.close(move rt)
+    }
+}
+
+test "portal prompt queues behind an open WM menu and refuses a concurrent chooser" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let owned = name_owned(DbusHost.request_name(
+            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+        ))
+        assert owned
+        let tmp = try { std.test.TempDir.with_prefix("portal-prompt-queue")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let script = try { std.test.TempDir.join(tmp, "instantmenu")? } catch { _ => return }
+        assert portal_prompt_test_write_file("${dir}/answers", "1\nallow\n")
+        assert portal_prompt_test_write_file("${dir}/gate.1", "")
+        assert portal_prompt_test_write_file("${dir}/gate.2", "")
+        assert portal_prompt_test_menu_script(script.clone(), dir.clone())
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let dbus = DbusRuntime.for_connections_with_backend(cfg, 0u64, 0u64, backend_conn)
+        let rt = Runtime.new_with_dbus(
+            fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
+            move dbus, "x11",
+        )
+        rt.dbus.backend.interactive = true
+        rt.menu_program = Option<str>.Some(script.clone())
+        // Start a WM-owned layout menu (invocation 1) that blocks on gate.1.
+        let _ = wm_menu_open(mut rt, .LayoutChooser)
+        assert rt.menu_process.is_open()
+        assert !rt.menu_process.is_portal()
+        let session = "/org/freedesktop/portal/desktop/session/1/pq"
+        let request = "/org/freedesktop/portal/desktop/request/1/pq"
+        assert portal_prompt_test_create(frontend, mut rt, session.clone(), request.clone(), "test.app")
+        let pending = portal_test_start_async(
+            frontend,
+            portal_test_bind_call(
+                session.clone(), request.clone(),
+                portal_test_shortcut_vec("talk", "Start voice input", "CTRL+ALT+space"),
+            ),
+        )
+        let wait_wm: u64 = 0u64
+        while wait_wm < 300u64 {
+            let _ = DbusHost.dispatch(frontend, 0i32)
+            portal_prompt_test_pump(mut rt)
+            std.sys.Clock.sleep(std.time.millis(2i64))
+            wait_wm += 1u64
+        }
+        assert portal_prompt_test_wait_file("${dir}/argv.1")
+        assert portal_prompt_test_menu_argv(dir.clone(), 2u64).is_empty()
+        assert portal_backend_pending_prompts(rt.dbus.backend) == [request.clone()]
+        assert rt.portal_prompt.request.is_empty()
+        assert rt.menu_process.is_portal() == false
+        // Release the WM menu; the queued portal prompt becomes invocation 2.
+        assert portal_prompt_test_write_file("${dir}/gate.1.release", "")
+        let open_rounds: u64 = 0u64
+        while open_rounds < 1000u64
+            && !(rt.menu_process.is_portal() && rt.portal_prompt.request == request) {
+            let _ = DbusHost.dispatch(frontend, 0i32)
+            portal_prompt_test_pump(mut rt)
+            std.sys.Clock.sleep(std.time.millis(2i64))
+            open_rounds += 1u64
+        }
+        assert rt.menu_process.is_portal()
+        assert rt.portal_prompt.request == request
+        assert portal_prompt_test_wait_file("${dir}/argv.2")
+        assert portal_prompt_test_menu_argv(dir.clone(), 2u64)
+            .contains("--placeholder\nGlobal shortcuts: select a binding to edit\n")
+        // While the portal prompt owns the presenter, WM chooser requests are
+        // refused instead of spawning a second instantmenu child.
+        let _ = wm_menu_open(mut rt, .LayoutChooser)
+        assert rt.menu_process.is_portal()
+        assert rt.menu_process.child.len_linear() == 1u64
+        assert portal_prompt_test_count(dir.clone()) == "2"
+        assert portal_prompt_test_write_file("${dir}/gate.2.release", "")
+        let reply = portal_prompt_test_wait_reply(frontend, mut rt, pending)
+        let (code, granted) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+        assert granted.len() == 1u64
+        assert granted[0].trigger == "CTRL+ALT+space"
+        assert portal_prompt_test_count(dir.clone()) == "2"
+        assert portal_backend_pending_prompts(rt.dbus.backend).is_empty()
+        assert !rt.menu_process.is_open()
+        Runtime.close(move rt)
+    }
+}
+
+test "portal prompt failure answers BindShortcuts with error response two" {
+    provide { DbusHost, std.sys.Host } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let owned = name_owned(DbusHost.request_name(
+            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+        ))
+        assert owned
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let backend = PortalBackend.new()
+        let reserved = portal_reserved_config(cfg)
+        assert portal_backend_start(mut backend, backend_conn, reserved)
+        defer portal_backend_shutdown(mut backend)
+        backend.interactive = true
+        let session = "/org/freedesktop/portal/desktop/session/1/pfail"
+        let request = "/org/freedesktop/portal/desktop/request/1/pfail"
+        let reply = portal_test_call(
+            frontend, mut backend,
+            portal_test_create_call(session.clone(), request.clone(), "test.app"),
+        )
+        DbusHost.message_unref(reply)
+        let pending = portal_test_start_async(
+            frontend,
+            portal_test_bind_call(
+                session.clone(), request.clone(),
+                portal_test_shortcut_vec("talk", "Start voice input", "CTRL+ALT+space"),
+            ),
+        )
+        let rounds: u64 = 0u64
+        while rounds < 400u64 && portal_backend_pending_prompts(backend).is_empty() {
+            portal_backend_tick(mut backend, 64u64)
+            std.sys.Clock.sleep(std.time.millis(1i64))
+            rounds += 1u64
+        }
+        assert portal_backend_prompt_fail(mut backend, request.clone())
+        let reply = portal_test_wait_async(frontend, mut backend, pending)
+        let (code, shortcuts) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 2u32
+        assert shortcuts.is_empty()
+        assert portal_backend_pending_prompts(backend).is_empty()
+        assert backend.sessions[0].shortcuts.is_empty()
     }
 }

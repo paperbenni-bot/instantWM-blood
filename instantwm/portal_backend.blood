@@ -899,6 +899,80 @@ pub fn portal_backend_pending_prompts(b: PortalBackend) -> Vec<str> {
     out
 }
 
+@derive(std.Eq, std.Show)
+pub struct PortalBackendPrompt {
+    pub request: str,
+    pub session: str,
+    pub app: str,
+    pub kind: str,
+    pub prompt: PortalPrompt,
+}
+
+/// Snapshot of one pending interactive request for the prompt presenter.
+pub fn portal_backend_prompt_view(
+    b: PortalBackend, request_path: str,
+) -> Option<PortalBackendPrompt> {
+    for request in b.requests.view_of() {
+        if request.path == request_path {
+            return Option<PortalBackendPrompt>.Some(PortalBackendPrompt {
+                request: request.path.clone(),
+                session: request.session.clone(),
+                app: request.app.clone(),
+                kind: request.kind.clone(),
+                prompt: request.prompt.clone(),
+            })
+        }
+    }
+    Option<PortalBackendPrompt>.None
+}
+
+/// Resolve a held interactive prompt with the deterministic headless policy
+/// (auto-withdraw conflicts and grant the rest). Used when no presenter is
+/// available or spawning instantmenu failed, so requests never hang.
+pub fn portal_backend_prompt_auto_allow(
+    mut b: PortalBackend, request_path: str, timestamp: u64,
+) -> bool needs { DbusHost, std.sys.Fs } {
+    let idx = portal_backend_find_request(b, request_path.clone())
+    if idx < 0i64 { return false }
+    let ri = idx.to_u64()
+    let request = b.requests[ri].clone()
+    let prompt = request.prompt.clone()
+    if !portal_prompt_auto_allow(mut prompt) { return false }
+    let granted = portal_prompt_shortcuts(prompt)
+    portal_backend_drop_request(mut b, request_path.clone())
+    let _ = DbusHost.unregister_object(b.conn, request_path)
+    portal_backend_commit(
+        mut b, request.session.clone(), request.app.clone(), granted.clone(), true, timestamp,
+    )
+    if request.kind == "configure" {
+        portal_backend_reply_empty_method(b.conn, request.call_msg)
+    } else {
+        portal_backend_reply_response(b.conn, request.call_msg, 0u32, true, granted)
+    }
+    if request.call_msg != 0u64 { DbusHost.message_unref(request.call_msg) }
+    true
+}
+
+/// Fail a held interactive prompt with the portal error response (2 for
+/// BindShortcuts, empty reply for ConfigureShortcuts), leaving the session
+/// unchanged and closing the Request object.
+pub fn portal_backend_prompt_fail(mut b: PortalBackend, request_path: str) -> bool needs { DbusHost } {
+    let idx = portal_backend_find_request(b, request_path.clone())
+    if idx < 0i64 { return false }
+    let request = b.requests[idx.to_u64()].clone()
+    portal_backend_drop_request(mut b, request_path.clone())
+    let _ = DbusHost.unregister_object(b.conn, request_path)
+    if request.call_msg != 0u64 {
+        if request.kind == "configure" {
+            portal_backend_reply_empty_method(b.conn, request.call_msg)
+        } else {
+            portal_backend_reply_response(b.conn, request.call_msg, 2u32, false, [])
+        }
+        DbusHost.message_unref(request.call_msg)
+    }
+    true
+}
+
 /// Drive one pending prompt. Allow commits the current bindings and answers
 /// the held call; Cancel answers response 1 (ConfigureShortcuts empty);
 /// BeginEdit/SetInput/Back edit the prompt state only.
