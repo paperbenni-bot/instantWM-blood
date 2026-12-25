@@ -188,10 +188,93 @@ static void layer_surface_destroy_req(struct wl_client *client, struct wl_resour
     wl_resource_destroy(res);
 }
 
+/* set_layer is double-buffered (applied on the next wl_surface.commit). The
+ * pending layer lives in a side table keyed by surface so no wayland_host.h
+ * changes are needed; commit calls layer_surface_commit from
+ * wayland_surface.c. */
+typedef struct WmwlLayerPending {
+    struct wl_list link;
+    WmwlSurface *surface;
+    uint32_t layer;
+    int has_pending;
+} WmwlLayerPending;
+
+static struct wl_list g_layer_pending;
+static int g_layer_pending_ready;
+
+static void layer_pending_init(void) {
+    if (!g_layer_pending_ready) {
+        wl_list_init(&g_layer_pending);
+        g_layer_pending_ready = 1;
+    }
+}
+
+static WmwlLayerPending *layer_pending_find(WmwlSurface *s, int create) {
+    if (s == NULL) return NULL;
+    layer_pending_init();
+    WmwlLayerPending *e;
+    wl_list_for_each(e, &g_layer_pending, link) {
+        if (e->surface == s) return e;
+    }
+    if (!create) return NULL;
+    e = calloc(1, sizeof *e);
+    if (e == NULL) return NULL;
+    e->surface = s;
+    wl_list_insert(&g_layer_pending, &e->link);
+    return e;
+}
+
+static void layer_pending_free(WmwlSurface *s) {
+    WmwlLayerPending *e = layer_pending_find(s, 0);
+    if (e == NULL) return;
+    wl_list_remove(&e->link);
+    free(e);
+}
+
+void layer_surface_commit(WmwlSurface *s) {
+    if (s == NULL || s->role != WM_ROLE_LAYER) return;
+    WmwlLayerPending *e = layer_pending_find(s, 0);
+    if (e == NULL || !e->has_pending) return;
+    uint32_t next = e->layer;
+    e->has_pending = 0;
+    if (next >= 4u || next == s->layer) return;
+    WmwlHost *h = s->host;
+    int was_mapped = s->layer_mapped;
+    if (was_mapped) layer_remove(s);
+    s->layer = next;
+    if (was_mapped) {
+        layer_place_update(s);
+        wl_list_insert(&h->layers[next], &s->link_layer);
+        s->layer_mapped = 1;
+    }
+    mark_dirty(h);
+}
+
 static void layer_surface_set_layer(struct wl_client *client, struct wl_resource *res, uint32_t layer) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s != NULL && layer < 4u) s->layer = layer;
+    if (s == NULL || layer >= 4u) return;
+    WmwlLayerPending *e = layer_pending_find(s, 1);
+    if (e == NULL) return;
+    e->layer = layer;
+    e->has_pending = 1;
+}
+
+/* Test-only entry used while the layer-shell global is still advertised at
+ * v1 (wayland_core.c display_setup): libwayland-server rejects the v2
+ * set_layer opcode from a v1 resource, so this invokes the same handler the
+ * v2+ request dispatches to against the newest layer surface. */
+int32_t wmwl_test_layer_set_layer_request(uint64_t handle, uint32_t layer) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    WmwlSurface *found = NULL;
+    WmwlSurface *s;
+    wl_list_for_each(s, &h->surfaces, link) {
+        if (s->role == WM_ROLE_LAYER && s->layer_surface != NULL) found = s;
+    }
+    if (found == NULL) return 0;
+    layer_surface_set_layer(NULL, found->layer_surface, layer);
+    return 1;
 }
 
 static const struct zwlr_layer_surface_v1_interface layer_surface_impl = {
@@ -209,6 +292,7 @@ static const struct zwlr_layer_surface_v1_interface layer_surface_impl = {
 static void layer_surface_resource_destroy(struct wl_resource *res) {
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
+    layer_pending_free(s);
     s->layer_surface = NULL;
     layer_remove(s);
     if (s->role == WM_ROLE_LAYER) s->role = WM_ROLE_NONE;

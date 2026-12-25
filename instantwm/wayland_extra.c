@@ -96,19 +96,32 @@ static void activation_token_resource_destroy(struct wl_resource *res) {
     free(wl_resource_get_user_data(res));
 }
 
+static int activation_token_already_committed(struct wl_resource *res) {
+    WmwlActivationTokenRes *t = wl_resource_get_user_data(res);
+    if (t != NULL && t->committed) {
+        wl_resource_post_error(res, XDG_ACTIVATION_TOKEN_V1_ERROR_ALREADY_USED,
+                               "activation token was already committed");
+        return 1;
+    }
+    return 0;
+}
+
 static void activation_token_set_serial(struct wl_client *client, struct wl_resource *res,
                                         uint32_t serial, struct wl_resource *seat) {
-    (void)client; (void)res; (void)serial; (void)seat;
+    (void)client; (void)serial; (void)seat;
+    (void)activation_token_already_committed(res);
 }
 
 static void activation_token_set_app_id(struct wl_client *client, struct wl_resource *res,
                                         const char *app_id) {
-    (void)client; (void)res; (void)app_id;
+    (void)client; (void)app_id;
+    (void)activation_token_already_committed(res);
 }
 
 static void activation_token_set_surface(struct wl_client *client, struct wl_resource *res,
                                          struct wl_resource *surface) {
     (void)client;
+    if (activation_token_already_committed(res)) return;
     WmwlActivationTokenRes *t = wl_resource_get_user_data(res);
     WmwlSurface *s = surface != NULL ? wl_resource_get_user_data(surface) : NULL;
     if (t != NULL && s != NULL) t->surface_id = s->id;
@@ -117,7 +130,8 @@ static void activation_token_set_surface(struct wl_client *client, struct wl_res
 static void activation_token_commit(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     WmwlActivationTokenRes *t = wl_resource_get_user_data(res);
-    if (t == NULL || t->committed) return;
+    if (t == NULL) return;
+    if (activation_token_already_committed(res)) return;
     WmwlHost *h = t->host;
     uint32_t idx = h->activation_next % WM_ACTIVATION_TOKENS;
     WmwlActivationToken *slot = &h->activation_tokens[idx];

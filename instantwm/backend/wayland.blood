@@ -833,105 +833,160 @@ pub fn xdg_invert_y(value: u32) -> u32 {
     }
 }
 
-/// Popup rectangle for a positioner, before constraint adjustment: the anchor
-/// point on the anchor rectangle shifted by gravity, plus the offset.
-pub fn xdg_positioner_geometry(p: XdgPositioner) -> Rect {
-    let ax = if xdg_has_edge(p.anchor, XDG_ANCHOR_LEFT) { p.anchor_x }
-        else if xdg_has_edge(p.anchor, XDG_ANCHOR_RIGHT) { p.anchor_x + p.anchor_w }
-        else { p.anchor_x + p.anchor_w / 2 }
-    let ay = if xdg_has_edge(p.anchor, XDG_ANCHOR_TOP) { p.anchor_y }
-        else if xdg_has_edge(p.anchor, XDG_ANCHOR_BOTTOM) { p.anchor_y + p.anchor_h }
-        else { p.anchor_y + p.anchor_h / 2 }
-    let geo = Rect { x: p.offset_x + ax, y: p.offset_y + ay, w: p.width, h: p.height }
+@derive(Copy)
+struct XdgGeo64 {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+fn xdg_clamp_i64_to_i32(value: i64) -> i32 {
+    if value > 2147483647i64 { return 2147483647i32 }
+    if value < -2147483648i64 { return -2147483648i32 }
+    value.to_i32()
+}
+
+fn xdg_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+fn xdg_positioner_geometry64(p: XdgPositioner) -> XdgGeo64 {
+    let ax: i64 = if xdg_has_edge(p.anchor, XDG_ANCHOR_LEFT) { p.anchor_x.to_i64() }
+        else if xdg_has_edge(p.anchor, XDG_ANCHOR_RIGHT) { p.anchor_x.to_i64() + p.anchor_w.to_i64() }
+        else { p.anchor_x.to_i64() + p.anchor_w.to_i64() / 2i64 }
+    let ay: i64 = if xdg_has_edge(p.anchor, XDG_ANCHOR_TOP) { p.anchor_y.to_i64() }
+        else if xdg_has_edge(p.anchor, XDG_ANCHOR_BOTTOM) { p.anchor_y.to_i64() + p.anchor_h.to_i64() }
+        else { p.anchor_y.to_i64() + p.anchor_h.to_i64() / 2i64 }
+    let geo = XdgGeo64 {
+        x: p.offset_x.to_i64() + ax,
+        y: p.offset_y.to_i64() + ay,
+        w: p.width.to_i64(),
+        h: p.height.to_i64(),
+    }
     if xdg_has_edge(p.gravity, XDG_ANCHOR_TOP) { geo.y = geo.y - geo.h }
-    else if !xdg_has_edge(p.gravity, XDG_ANCHOR_BOTTOM) { geo.y = geo.y - geo.h / 2 }
+    else if !xdg_has_edge(p.gravity, XDG_ANCHOR_BOTTOM) { geo.y = geo.y - geo.h / 2i64 }
     if xdg_has_edge(p.gravity, XDG_ANCHOR_LEFT) { geo.x = geo.x - geo.w }
-    else if !xdg_has_edge(p.gravity, XDG_ANCHOR_RIGHT) { geo.x = geo.x - geo.w / 2 }
+    else if !xdg_has_edge(p.gravity, XDG_ANCHOR_RIGHT) { geo.x = geo.x - geo.w / 2i64 }
     geo
 }
 
-/// (left, right, top, bottom) overflow of `popup` outside `target`; positive
-/// means the popup sticks out on that side.
-pub fn xdg_popup_offsets(target: Rect, popup: Rect) -> (i32, i32, i32, i32) {
+fn xdg_popup_offsets64(target: XdgGeo64, popup: XdgGeo64) -> (i64, i64, i64, i64) {
     (target.x - popup.x,
      (popup.x + popup.w) - (target.x + target.w),
      target.y - popup.y,
      (popup.y + popup.h) - (target.y + target.h))
 }
 
+/// Popup rectangle for a positioner, before constraint adjustment: the anchor
+/// point on the anchor rectangle shifted by gravity, plus the offset.
+/// Computed in i64 and clamped to int32 for the wire/protocol output.
+pub fn xdg_positioner_geometry(p: XdgPositioner) -> Rect {
+    let g = xdg_positioner_geometry64(p)
+    Rect {
+        x: xdg_clamp_i64_to_i32(g.x),
+        y: xdg_clamp_i64_to_i32(g.y),
+        w: xdg_clamp_i64_to_i32(g.w),
+        h: xdg_clamp_i64_to_i32(g.h),
+    }
+}
+
+/// (left, right, top, bottom) overflow of `popup` outside `target`; positive
+/// means the popup sticks out on that side.
+pub fn xdg_popup_offsets(target: Rect, popup: Rect) -> (i32, i32, i32, i32) {
+    let t = XdgGeo64 { x: target.x.to_i64(), y: target.y.to_i64(),
+                       w: target.w.to_i64(), h: target.h.to_i64() }
+    let p = XdgGeo64 { x: popup.x.to_i64(), y: popup.y.to_i64(),
+                       w: popup.w.to_i64(), h: popup.h.to_i64() }
+    let o = xdg_popup_offsets64(t, p)
+    (xdg_clamp_i64_to_i32(o.0), xdg_clamp_i64_to_i32(o.1),
+     xdg_clamp_i64_to_i32(o.2), xdg_clamp_i64_to_i32(o.3))
+}
+
 /// Positioner geometry constrained to `target` (the usable area in the same
 /// parent-relative coordinate space): flip, then slide, then resize, each
 /// adjustment only when it is requested and the popup is constrained.
+/// Intermediate arithmetic is i64 so extreme int32 positioner values cannot
+/// wrap; outputs are clamped and width/height stay >= 1.
 pub fn xdg_positioner_solve(p: XdgPositioner, target: Rect) -> Rect {
     let cur = p
-    let geo = xdg_positioner_geometry(cur)
-    let offsets = xdg_popup_offsets(target, geo)
+    let target64 = XdgGeo64 { x: target.x.to_i64(), y: target.y.to_i64(),
+                              w: target.w.to_i64(), h: target.h.to_i64() }
+    let geo = xdg_positioner_geometry64(cur)
+    let offsets = xdg_popup_offsets64(target64, geo)
     let off_l = offsets.0
     let off_r = offsets.1
     let off_t = offsets.2
     let off_b = offsets.3
 
     // Flip horizontally, keeping it only when it removes the constraint.
-    if (off_l > 0i32 || off_r > 0i32) && (cur.constraint & XDG_CONSTRAINT_FLIP_X) != 0u32 {
+    if (off_l > 0i64 || off_r > 0i64) && (cur.constraint & XDG_CONSTRAINT_FLIP_X) != 0u32 {
         let flipped = cur
         flipped.anchor = xdg_invert_x(cur.anchor)
         flipped.gravity = xdg_invert_x(cur.gravity)
-        let new_geo = xdg_positioner_geometry(flipped)
-        let (nl, nr, _, _) = xdg_popup_offsets(target, new_geo)
-        if nl <= 0i32 && nr <= 0i32 {
+        let new_geo = xdg_positioner_geometry64(flipped)
+        let (nl, nr, _, _) = xdg_popup_offsets64(target64, new_geo)
+        if nl <= 0i64 && nr <= 0i64 {
             cur = flipped
             geo = new_geo
-            off_l = 0i32
-            off_r = 0i32
+            off_l = 0i64
+            off_r = 0i64
         }
     }
 
     // Flip vertically.
-    if (off_t > 0i32 || off_b > 0i32) && (cur.constraint & XDG_CONSTRAINT_FLIP_Y) != 0u32 {
+    if (off_t > 0i64 || off_b > 0i64) && (cur.constraint & XDG_CONSTRAINT_FLIP_Y) != 0u32 {
         let flipped = cur
         flipped.anchor = xdg_invert_y(cur.anchor)
         flipped.gravity = xdg_invert_y(cur.gravity)
-        let new_geo = xdg_positioner_geometry(flipped)
-        let (_, _, nt, nb) = xdg_popup_offsets(target, new_geo)
-        if nt <= 0i32 && nb <= 0i32 {
+        let new_geo = xdg_positioner_geometry64(flipped)
+        let (_, _, nt, nb) = xdg_popup_offsets64(target64, new_geo)
+        if nt <= 0i64 && nb <= 0i64 {
             cur = flipped
             geo = new_geo
-            off_t = 0i32
-            off_b = 0i32
+            off_t = 0i64
+            off_b = 0i64
         }
     }
 
     // Slide horizontally.
-    if (off_l > 0i32 || off_r > 0i32) && (cur.constraint & XDG_CONSTRAINT_SLIDE_X) != 0u32 {
-        if off_l > 0i32 { geo.x = geo.x + off_l }
-        else if off_r > 0i32 { geo.x = geo.x - std.num.min(off_r, -off_l) }
-        let (nl, nr, _, _) = xdg_popup_offsets(target, geo)
+    if (off_l > 0i64 || off_r > 0i64) && (cur.constraint & XDG_CONSTRAINT_SLIDE_X) != 0u32 {
+        if off_l > 0i64 { geo.x = geo.x + off_l }
+        else if off_r > 0i64 { geo.x = geo.x - xdg_min_i64(off_r, -off_l) }
+        let (nl, nr, _, _) = xdg_popup_offsets64(target64, geo)
         off_l = nl
         off_r = nr
     }
 
     // Slide vertically.
-    if (off_t > 0i32 || off_b > 0i32) && (cur.constraint & XDG_CONSTRAINT_SLIDE_Y) != 0u32 {
-        if off_t > 0i32 { geo.y = geo.y + off_t }
-        else if off_b > 0i32 { geo.y = geo.y - std.num.min(off_b, -off_t) }
-        let (_, _, nt, nb) = xdg_popup_offsets(target, geo)
+    if (off_t > 0i64 || off_b > 0i64) && (cur.constraint & XDG_CONSTRAINT_SLIDE_Y) != 0u32 {
+        if off_t > 0i64 { geo.y = geo.y + off_t }
+        else if off_b > 0i64 { geo.y = geo.y - xdg_min_i64(off_b, -off_t) }
+        let (_, _, nt, nb) = xdg_popup_offsets64(target64, geo)
         off_t = nt
         off_b = nb
     }
 
     // Resize horizontally by clamping the overflowing edges.
     if (cur.constraint & XDG_CONSTRAINT_RESIZE_X) != 0u32 {
-        if off_l > 0i32 && off_l < geo.w { geo.x = geo.x + off_l; geo.w = geo.w - off_l }
-        if off_r > 0i32 && off_r < geo.w { geo.w = geo.w - off_r }
+        if off_l > 0i64 && off_l < geo.w { geo.x = geo.x + off_l; geo.w = geo.w - off_l }
+        if off_r > 0i64 && off_r < geo.w { geo.w = geo.w - off_r }
     }
 
     // Resize vertically.
     if (cur.constraint & XDG_CONSTRAINT_RESIZE_Y) != 0u32 {
-        if off_t > 0i32 && off_t < geo.h { geo.y = geo.y + off_t; geo.h = geo.h - off_t }
-        if off_b > 0i32 && off_b < geo.h { geo.h = geo.h - off_b }
+        if off_t > 0i64 && off_t < geo.h { geo.y = geo.y + off_t; geo.h = geo.h - off_t }
+        if off_b > 0i64 && off_b < geo.h { geo.h = geo.h - off_b }
     }
 
-    geo
+    let out_w = if geo.w < 1i64 { 1i64 } else { geo.w }
+    let out_h = if geo.h < 1i64 { 1i64 } else { geo.h }
+    Rect {
+        x: xdg_clamp_i64_to_i32(geo.x),
+        y: xdg_clamp_i64_to_i32(geo.y),
+        w: xdg_clamp_i64_to_i32(out_w),
+        h: xdg_clamp_i64_to_i32(out_h),
+    }
 }
 
 // ---------------------------------------------------------------------------

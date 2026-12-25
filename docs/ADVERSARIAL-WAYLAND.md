@@ -293,55 +293,87 @@ the adversarial suite.
    is not hit-tested separately. Proposed: recursive surface-tree hit test with
    surface-local coordinate transform and per-subsurface input region when the
    protocol requires input delivery to child surfaces.
-3. **Buffer transform rendering; viewport advanced validation** —
-   `wayland_surface.c` stores `buffer_transform` and sends
-   `preferred_buffer_transform`, but `wayland_render.c` `draw_surface_quad_at`
-   does not apply rotations/transpose (swapped dimensions + UV mapping).
-   Viewporter `out_of_buffer` at commit and fractional source width/height
-   requiring destination size are not validated yet (`wayland_desktop_ext.c`
-   `viewport_set_source`/`surface_ext_commit`). Proposed: add these checks
-   after latching state and rotate/transpose in the renderer.
-4. **Positioner solver overflow arithmetic** — `wayland_xdg.c`
-   `positioner_geometry`/`positioner_solve` and the Blood mirror
-   (`backend/wayland.blood` `xdg_positioner_solve`) still compute in i32;
-   extreme values can wrap (host clamped popup width/height to 1). Proposed:
-   i64 intermediates and clamped outputs in both implementations; extend
-   `wayland positioner solver matches the host` grid with extremes.
-5. **xdg-shell v2 + popup `reposition` / `not_the_topmost_popup`** —
-   `wayland_core.c` advertises `xdg_wm_base` v2 while
-   `wayland_xdg.c` already has `xdg_popup.reposition`/`repositioned` and
-   reactive placement handlers; bumping to v3+ needs care for
-   configure_bounds/wm_capabilities events and version-gated emission. The
-   protocol's `not_the_topmost_popup` error on destroying a non-topmost popup
-   is also not emitted (dismissal is permissive).
-6. **Pointer-constraint activation state/details** — `wayland_input_ext.c`
-   sends `locked`/`confined` immediately on request (not after pointer
-   enter/focus and region containment), `set_region` applies immediately
-   rather than double-buffered on commit, lock region membership is not
-   enforced, and defunct constraints do not emit `unlocked`/`unconfined`.
-   Proposed: small per-constraint state machine keyed on focus/pointer entry
-   and commit latching. Safety (object lifetime, one-constraint-per-surface,
-   region clamping) is fixed.
-7. **xdg-activation double `commit`** — `wayland_extra.c`
-   `activation_token_commit` silently ignores a second commit; verify whether
-   `already_used` should be posted (the protocol description only names the
-   error enum without specifying the trigger). Currently tokens are
-   single-use on `activate` and object destruction preserves the token.
-8. **Shortcuts-inhibit events and menu/overview interaction** —
-   `wayland_input_ext.c`/`wayland_hostwin.c` never send `active`/`inactive`
-   events and ignore the `seat` argument (single main seat); while an
-   inhibited surface is focused, all WM key handling including menu/overview
-   navigation keys is suppressed and keys go to the client. This matches the
-   existing test `wayland inhibited shortcuts forward keys to the focused
-   client` and the documented Rust `ShortcutSuppression` behavior, but whether
-   the compositor should keep a menu/overview escape chord while inhibited is
-   a UX question.
-9. **Layer-shell `invalid_size` leniency / global v1** — clients requesting
-   `set_size(0, h)` without opposite anchors are accepted and given a
-   compositor-chosen size because existing helpers (`tc_layer_map`) and
-   instantmenu-style bootstrap commits rely on it; protocol's strict
-   `INVALID_SIZE` would break them. `zwlr_layer_shell_v1` is still advertised
-   at v1, so `set_layer` (since v2) is unreachable.
+3. **Buffer transform logical geometry; viewport advanced validation — FIXED
+   (`wt/proto4`)** — `wayland_render.c` already renders all 8 buffer transforms
+   (closed on `wt/wlrender`); `wayland_surface.c` `surface_logical_w/h` now
+   applies the 90/270/flipped swap (before buffer-scale division) when no xdg
+   window geometry is set. `wayland_desktop_ext.c` `viewport_validate_commit`
+   posts `out_of_buffer` at commit when the source rect exceeds the non-NULL
+   buffer extent (after transform + scale, including a later smaller-buffer
+   commit), `bad_size` for fractional source width/height without destination,
+   skips NULL buffers and preserves viewport-destroy reset semantics. Tests:
+   `wayland buffer transform swaps fallback logical size`,
+   `wayland viewport commit validates bounds and fractional sources`.
+4. **Positioner solver overflow arithmetic — FIXED (`wt/proto4`)** —
+   `wayland_xdg.c` `positioner_geometry`/`positioner_solve` and
+   `backend/wayland.blood` `xdg_positioner_geometry`/`xdg_positioner_solve`
+   now use i64 intermediates with int32-clamped outputs; solve keeps
+   width/height >= 1 and `popup_place`/`popup_configure_send` clamp
+   coordinates/sizes. The native cross-check grid now includes INT32_MIN/MAX
+   anchor/offset/size/target cases (1296 grid checks) plus live extreme popup
+   configure tests (`wayland positioner solver clamps extreme int32 values in
+   both implementations`, `wayland extreme positioner popup keeps positive
+   configure`).
+5. **xdg-shell v2 + popup `reposition` / `not_the_topmost_popup` — PARTIAL
+   (`wt/proto4`, core edit blocked)** — `not_the_topmost_popup` is now posted
+   on the client's `xdg_wm_base` resource when `xdg_popup.destroy` targets a
+   popup with a child popup (tested natively); `reposition` now validates the
+   positioner and mapped state and emits `repositioned` before
+   `xdg_popup.configure` and `xdg_surface.configure`; reactive configure
+   resend is gated to v3; `configure_bounds` (v4, output logical bounds) and
+   `wm_capabilities` (v5, maximize/fullscreen/minimize; window_menu omitted
+   while `show_window_menu` is a no-op) are emitted before toplevel configure
+   when the resource version permits. **Unowned `wayland_core.c:536` still
+   creates the global at version `2`**, so v3 reposition/repositioned and
+   v4/v5 events are unreachable by clients. Exact patch: change
+   `wl_global_create(h->display, &xdg_wm_base_interface, 2, h, xdg_wm_base_bind)`
+   to `..., 5, ...` in `display_setup`.
+6. **Pointer-constraint activation state/details — FIXED except two noted
+   residuals (`wt/proto4`)** — `wayland_input_ext.c` now keeps a per-constraint
+   linked state machine: `locked`/`confined` are deferred until the surface is
+   the focus target with pointer focus and the pointer is inside the region
+   (a protocol-permitted warp into a non-empty region keeps the activation
+   guarantee), active constraints deactivate on focus/pointer loss or region
+   change with `unlocked`/`unconfined`, oneshot constraints become defunct and
+   replaceable, persistent ones may reactivate, non-NULL `set_region` is
+   double-buffered on `wl_surface.commit` (via `pointer_constraint_commit`
+   called from `wayland_surface.c`), and surface destruction emits
+   `unlocked`/`unconfined` while keeping the resource inert for later destroy.
+   Tests: `wayland pointer constraints defer activation and latch regions on
+   commit`. Residuals: `set_region(NULL)` applies immediately to preserve the
+   existing adversarial regression that sends `set_region(NULL)` without a
+   commit; `set_cursor_position_hint` is stored but not double-buffered or
+   applied on unlock.
+7. **xdg-activation double `commit` — FIXED (`wt/proto4`)** — matches
+   Smithay/Rust: a second `commit` and `set_serial`/`set_app_id`/`set_surface`
+   after commit post `xdg_activation_token_v1.already_used`. Test:
+   `wayland activation token rejects commit and setters after commit`.
+8. **Shortcuts-inhibit events and menu/overview interaction — PARTIAL
+   (`wt/proto4`)** — `wayland_input_ext.c` now sends `active` on inhibitor
+   creation (matching Rust `WaylandState::new_inhibitor`); `inactive` has no
+   trigger because the host has no recovery/user-deactivation path that
+   restores shortcuts while the resource lives (focus loss/unmap/surface
+   destroy do not send `inactive` per protocol). The `seat` argument remains
+   ignored (single logical seat). While an inhibited surface is focused all WM
+   key handling including menu/overview navigation keys is still suppressed
+   and keys go to the client (existing test and Rust `ShortcutSuppression`
+   behavior); keeping a menu/overview escape chord remains a UX question.
+   Test: `wayland shortcuts inhibitor emits active and accepts seat`.
+9. **Layer-shell `invalid_size` leniency / global v1 — PARTIAL (`wt/proto4`,
+   core edit blocked)** — clients requesting `set_size(0, h)` without opposite
+   anchors are still accepted and given a compositor-chosen size because
+   existing helpers (`tc_layer_map`) and instantmenu-style bootstrap commits
+   rely on it; strict `INVALID_SIZE` remains a documented UX/policy choice.
+   `set_layer` is now double-buffered (side table applied by
+   `layer_surface_commit` on `wl_surface.commit`; mapped surfaces move
+   between layer lists and re-place). **Unowned `wayland_core.c:537` still
+   advertises `zwlr_layer_shell_v1` at v1**, and libwayland-server rejects the
+   v2 `set_layer` opcode on a v1 resource; exact patch: change
+   `wl_global_create(h->display, &zwlr_layer_shell_v1_interface, 1, h, layer_shell_bind)`
+   to `..., 4, ...` in `display_setup`. The test
+   `wayland layer shell set_layer is double-buffered on commit` exercises the
+   real opcode once `ls_ver >= 2` and the same handler via
+   `wmwl_test_layer_set_layer_request` at v1.
 10. **Session lock destruction UAF hardening** — `wayland_surface.c` now clears
     `h->lock_focus` when a lock surface dies; no dedicated regression hook was
     added because the repo vendors the server protocol but no session-lock
@@ -443,3 +475,31 @@ ignored entirely (`pointer_set_cursor` no-op):
   traversed; cursor-session snapshot scaling on output scale>1/transform
   follows the wlrender raw-capture residual. See `PARITY.md` wave note for UX
   questions (WM shape vs client cursor precedence, focus-enter cursor reuse).
+
+## 7. Protocol semantic residuals wave (branch `wt/proto4`, base `4eb4e1c`)
+
+Owned-file follow-up to §4 items 3-9. Fixed: buffer-transform fallback logical
+size; commit-time viewport `out_of_buffer`/fractional-source `bad_size` with
+reset semantics; i64/clamped positioner solver (C + Blood, 1296-case extreme
+cross-check); `xdg_popup.destroy` `not_the_topmost_popup`; corrected
+`repositioned`-before-`configure` ordering/validation and version-gated
+v4/v5 toplevel events; double-buffered layer-shell `set_layer`;
+pointer-constraint focus/pointer-enter/region activation, commit-latched
+non-NULL `set_region`, oneshot defunct and `unlocked`/`unconfined` on
+deactivation/surface destroy; xdg-activation `already_used`; shortcuts
+inhibitor `active` event.
+
+Core-blocked (unowned `wayland_core.c`): line 536 still creates `xdg_wm_base`
+at v2 -> change `2` to `5`; line 537 still creates `zwlr_layer_shell_v1` at
+v1 -> change `1` to `4` (libwayland-server currently rejects `set_layer` with
+"invalid method 8 (since 1 < 2)").
+
+Residuals/UX: `set_region(NULL)` immediate clear compatibility; pointer
+`set_cursor_position_hint` not double-buffered/warped; shortcuts `inactive`
+has no trigger and `seat` ignored (single seat); layer `set_size(0,h)` leniency
+kept; menu/overview inhibited-key suppression unchanged (UX question).
+Validation: `blood check` ok; full VM 1498 picked / 975 executed / 975 passed
+/ 523 refused; full native release under Xvfb 1498 picked / 1486 executed /
+1486 passed / 12 refused; release build ok. Failing-before log
+`/home/benjamin/stuff/.tmp/proto4-failing-before.log` (7 new tests fail with
+temporary behavior-disable); detailed matrix in `docs/QA-FINDINGS-WL2.md`.

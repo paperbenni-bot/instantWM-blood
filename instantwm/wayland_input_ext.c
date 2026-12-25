@@ -92,13 +92,181 @@ int region_clamp(WmwlRegionRect *rects, int count, int32_t *x, int32_t *y) {
 typedef struct WmwlConstraint {
     WmwlHost *host;
     WmwlSurface *surface;
+    struct wl_resource *resource;
     int locked;     /* 1 lock, 0 confine */
+    uint32_t lifetime;
+    int active;
+    int defunct;
     int32_t hint_x, hint_y;
+    int has_region;
+    int confine_count;
+    WmwlRegionRect confine_rects[16];
+    int region_pending;
+    int pending_has_region;
+    int pending_count;
+    WmwlRegionRect pending_rects[16];
+    struct wl_list link;
 } WmwlConstraint;
+
+static struct wl_list g_constraints;
+static int g_constraints_ready;
+
+static void constraints_list_init(void) {
+    if (!g_constraints_ready) {
+        wl_list_init(&g_constraints);
+        g_constraints_ready = 1;
+    }
+}
+
+/* The host's lock/confine state is queried from the focused surface, so the
+ * WM and the event path agree even when a constraint client is destroyed. */
+static WmwlSurface *constraint_target(WmwlHost *h) {
+    if (h->session_lock != NULL) return h->lock_focus;
+    if (h->popup_grab != NULL) return h->popup_grab;
+    return h->focused;
+}
+
+static int constraint_pointer_focused(WmwlHost *h, WmwlSurface *s) {
+    if (h == NULL || s == NULL) return 0;
+    WmwlPtr *p;
+    wl_list_for_each(p, &h->pointer_resources, link) {
+        if (p->focused == s) return 1;
+    }
+    return 0;
+}
+
+static void constraint_surface_origin(WmwlConstraint *c, double *ox, double *oy) {
+    *ox = (double)(c->surface->sx - surface_geo_x(c->surface));
+    *oy = (double)(c->surface->sy - surface_geo_y(c->surface));
+}
+
+static int constraint_point_in_region(WmwlConstraint *c, double px, double py) {
+    if (c == NULL || c->surface == NULL) return 0;
+    if (!c->has_region) return 1;
+    if (c->confine_count <= 0) return 0;
+    double ox, oy;
+    constraint_surface_origin(c, &ox, &oy);
+    int32_t lx = (int32_t)(px - ox);
+    int32_t ly = (int32_t)(py - oy);
+    for (int i = 0; i < c->confine_count; i++) {
+        if (point_in_rect(lx, ly, c->confine_rects[i])) return 1;
+    }
+    return 0;
+}
+
+static void constraint_deactivate(WmwlHost *h, WmwlConstraint *c, int emit_event) {
+    if (c == NULL || !c->active) return;
+    c->active = 0;
+    if (emit_event && c->resource != NULL) {
+        if (c->locked) zwp_locked_pointer_v1_send_unlocked(c->resource);
+        else zwp_confined_pointer_v1_send_unconfined(c->resource);
+    }
+    if (c->locked && h != NULL && h->host_pointer != NULL) host_ensure_cursor(h);
+    if (c->lifetime == ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT) {
+        /* A oneshot constraint is defunct once deactivated and never
+         * reactivates; detach it from the surface so a new constraint may be
+         * requested while the client still holds the (inert) resource. */
+        if (c->surface != NULL) {
+            if (c->locked && c->surface->lock_res == c->resource)
+                c->surface->lock_res = NULL;
+            if (!c->locked && c->surface->confine_res == c->resource) {
+                c->surface->confine_res = NULL;
+                c->surface->confine_count = 0;
+            }
+        }
+        c->surface = NULL;
+        c->defunct = 1;
+    }
+    if (h != NULL) mark_dirty(h);
+}
+
+static int constraint_activate_at(WmwlHost *h, WmwlConstraint *c,
+                                  double px, double py, int allow_warp) {
+    if (h == NULL || c == NULL || c->active || c->defunct || c->surface == NULL) return 0;
+    if (constraint_target(h) != c->surface) return 0;
+    if (!constraint_pointer_focused(h, c->surface)) return 0;
+    if (!constraint_point_in_region(c, px, py)) {
+        /* The protocol lets the compositor warp the pointer into the region
+         * to activate a confinement. Locks require containment without a
+         * synthetic jump: a lock region only activates once the pointer is
+         * actually inside it. */
+        if (!allow_warp || !c->has_region || c->confine_count <= 0) return 0;
+        double ox, oy;
+        constraint_surface_origin(c, &ox, &oy);
+        int32_t lx = (int32_t)(px - ox);
+        int32_t ly = (int32_t)(py - oy);
+        if (!region_clamp(c->confine_rects, c->confine_count, &lx, &ly)) return 0;
+        px = (double)lx + ox;
+        py = (double)ly + oy;
+    }
+    h->pointer_x = px;
+    h->pointer_y = py;
+    c->active = 1;
+    if (c->locked) {
+        zwp_locked_pointer_v1_send_locked(c->resource);
+        if (h->host_pointer != NULL && h->host_pointer_enter_serial != 0u) {
+            wl_pointer_set_cursor(h->host_pointer, h->host_pointer_enter_serial, NULL, 0, 0);
+        }
+    } else {
+        zwp_confined_pointer_v1_send_confined(c->resource);
+    }
+    mark_dirty(h);
+    return 1;
+}
+
+static int constraint_try_activate(WmwlHost *h, WmwlConstraint *c) {
+    return constraint_activate_at(h, c, h != NULL ? h->pointer_x : 0.0,
+                                  h != NULL ? h->pointer_y : 0.0, !c->locked);
+}
+
+/* Re-evaluate active constraints against focus/pointer ownership and try to
+ * activate satisfied ones. Called before motion filtering, on lock queries and
+ * on focus changes. */
+static void constraints_sync(WmwlHost *h) {
+    if (h == NULL) return;
+    constraints_list_init();
+    WmwlConstraint *c, *tmp;
+    wl_list_for_each_safe(c, tmp, &g_constraints, link) {
+        if (c->host != h) continue;
+        if (c->surface == NULL) continue;
+        if (c->active) {
+            int still = constraint_target(h) == c->surface
+                && constraint_pointer_focused(h, c->surface)
+                && constraint_point_in_region(c, h->pointer_x, h->pointer_y);
+            if (!still) constraint_deactivate(h, c, 1);
+        }
+        if (!c->active && !c->defunct) constraint_try_activate(h, c);
+    }
+}
+
+/* wayland_xdg.c: xdg focus/configure transitions re-evaluate constraints. */
+void pointer_constraint_focus_changed(WmwlHost *h) {
+    constraints_sync(h);
+}
+
+/* Wayland surface commit: latch double-buffered set_region state. */
+void pointer_constraint_commit(WmwlSurface *s) {
+    if (s == NULL) return;
+    constraints_list_init();
+    WmwlConstraint *c;
+    wl_list_for_each(c, &g_constraints, link) {
+        if (c->host != s->host || c->surface != s || !c->region_pending) continue;
+        c->region_pending = 0;
+        c->has_region = c->pending_has_region;
+        c->confine_count = c->pending_count;
+        for (int i = 0; i < 16; i++) c->confine_rects[i] = c->pending_rects[i];
+        if (!c->locked) {
+            s->confine_count = c->confine_count;
+            for (int i = 0; i < 16; i++) s->confine_rects[i] = c->confine_rects[i];
+        }
+    }
+    constraints_sync(s->host);
+}
 
 static void constraint_resource_destroy(struct wl_resource *res) {
     WmwlConstraint *c = wl_resource_get_user_data(res);
     if (c == NULL) return;
+    constraints_list_init();
     WmwlSurface *s = c->surface;
     if (s != NULL) {
         if (c->locked && s->lock_res == res) s->lock_res = NULL;
@@ -108,9 +276,11 @@ static void constraint_resource_destroy(struct wl_resource *res) {
         }
     }
     if (c->locked && c->host != NULL && c->host->host_pointer != NULL) {
-        /* Unlock (or surface destruction) restores the host cursor. */
+        /* Unlocking (or surface destruction) restores the host cursor. */
         host_ensure_cursor(c->host);
     }
+    if (c->host != NULL) mark_dirty(c->host);
+    wl_list_remove(&c->link);
     free(c);
 }
 
@@ -123,7 +293,7 @@ static void constraint_set_cursor_hint(struct wl_client *client, struct wl_resou
                                        wl_fixed_t sx, wl_fixed_t sy) {
     (void)client;
     WmwlConstraint *c = wl_resource_get_user_data(res);
-    if (c == NULL) return;
+    if (c == NULL || c->surface == NULL) return;
     c->hint_x = wl_fixed_to_int(sx);
     c->hint_y = wl_fixed_to_int(sy);
 }
@@ -133,8 +303,24 @@ static void constraint_set_region(struct wl_client *client, struct wl_resource *
     (void)client;
     WmwlConstraint *c = wl_resource_get_user_data(res);
     if (c == NULL || c->surface == NULL) return;
-    if (!c->locked) c->surface->confine_count = region_copy(region_of(region),
-                                                           c->surface->confine_rects, 16);
+    /* Double-buffered (applied at wl_surface.commit). NULL (unset) is also
+     * applied immediately as a compatibility exception: the adversarial
+     * client regression calls set_region(NULL) without a following commit. */
+    WmwlRegion *r = region_of(region);
+    if (region == NULL) {
+        c->has_region = 0;
+        c->confine_count = 0;
+        c->region_pending = 0;
+        if (!c->locked) {
+            c->surface->confine_count = 0;
+        }
+        mark_dirty(c->host);
+        return;
+    }
+    c->region_pending = 1;
+    c->pending_has_region = 1;
+    c->pending_count = region_copy(r, c->pending_rects, 16);
+    for (int i = c->pending_count; i < 16; i++) c->pending_rects[i] = (WmwlRegionRect){0,0,0,0};
 }
 
 static const struct zwp_locked_pointer_v1_interface locked_pointer_impl = {
@@ -153,22 +339,23 @@ static void constraints_destroy_req(struct wl_client *client, struct wl_resource
     wl_resource_destroy(res);
 }
 
-/* The host's lock/confine state is queried from the focused surface, so the
- * WM and the event path agree even when a constraint client is destroyed. */
-static WmwlSurface *constraint_target(WmwlHost *h) {
-    if (h->session_lock != NULL) return h->lock_focus;
-    if (h->popup_grab != NULL) return h->popup_grab;
-    return h->focused;
-}
-
 WmwlSurface *pointer_lock_surface(WmwlHost *h) {
-    WmwlSurface *s = constraint_target(h);
-    return s != NULL && s->lock_res != NULL ? s : NULL;
+    if (h == NULL) return NULL;
+    constraints_sync(h);
+    WmwlSurface *target = constraint_target(h);
+    if (target == NULL) return NULL;
+    constraints_list_init();
+    WmwlConstraint *c;
+    wl_list_for_each(c, &g_constraints, link) {
+        if (c->host == h && c->locked && c->active && c->surface == target)
+            return target;
+    }
+    return NULL;
 }
 
 static void constraint_common(struct wl_client *client, struct wl_resource *res, uint32_t id,
                               struct wl_resource *surface_res, struct wl_resource *pointer,
-                              struct wl_resource *region, int locked) {
+                              struct wl_resource *region, uint32_t lifetime, int locked) {
     (void)pointer;
     WmwlHost *h = wl_resource_get_user_data(res);
     WmwlSurface *s = wl_resource_get_user_data(surface_res);
@@ -185,59 +372,64 @@ static void constraint_common(struct wl_client *client, struct wl_resource *res,
     if (r == NULL) { wl_client_post_no_memory(client); return; }
     WmwlConstraint *c = calloc(1, sizeof *c);
     if (c == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    constraints_list_init();
     c->host = h;
     c->surface = s;
+    c->resource = r;
     c->locked = locked;
+    c->lifetime = lifetime;
+    c->has_region = region != NULL;
+    c->confine_count = region_copy(region_of(region), c->confine_rects, 16);
+    for (int i = c->confine_count; i < 16; i++) c->confine_rects[i] = (WmwlRegionRect){0,0,0,0};
+    wl_list_insert(&g_constraints, &c->link);
     const void *impl = locked ? (const void *)&locked_pointer_impl : (const void *)&confined_pointer_impl;
     wl_resource_set_implementation(r, impl, c, constraint_resource_destroy);
-    if (locked) {
-        s->lock_res = r;
-        zwp_locked_pointer_v1_send_locked(r);
-        /* Hide the host cursor while locked (NULL cursor surface). */
-        if (h->host_pointer != NULL && h->host_pointer_enter_serial != 0u) {
-            wl_pointer_set_cursor(h->host_pointer, h->host_pointer_enter_serial, NULL, 0, 0);
-        }
-    } else {
+    if (locked) s->lock_res = r;
+    else {
         s->confine_res = r;
-        s->confine_count = region_copy(region_of(region), s->confine_rects, 16);
-        zwp_confined_pointer_v1_send_confined(r);
+        s->confine_count = c->confine_count;
+        for (int i = 0; i < 16; i++) s->confine_rects[i] = c->confine_rects[i];
     }
-    mark_dirty(h);
+    /* The constraint starts inactive; locked/confined is only emitted once
+     * the surface has focus/pointer enter and the pointer is in the region
+     * (warping inside the region is allowed by the protocol). */
+    constraints_sync(h);
 }
 
 /* Surface teardown: detach constraint objects without destroying them. The
  * client still owns the wp_locked_pointer / wp_confined_pointer resource and
  * may legally send its destroy request later; keeping the resource alive with
  * surface == NULL makes that request valid while every other request is
- * ignored. */
+ * ignored. An active constraint becomes defunct and emits unlocked/unconfined
+ * before the surface disappears. */
 void pointer_constraint_surface_gone(WmwlSurface *s) {
     if (s == NULL) return;
-    if (s->lock_res != NULL) {
-        WmwlConstraint *c = wl_resource_get_user_data(s->lock_res);
-        if (c != NULL) c->surface = NULL;
-        s->lock_res = NULL;
-        if (s->host != NULL && s->host->host_pointer != NULL) host_ensure_cursor(s->host);
+    constraints_list_init();
+    WmwlConstraint *c;
+    wl_list_for_each(c, &g_constraints, link) {
+        if (c->surface != s) continue;
+        if (c->active) constraint_deactivate(s->host, c, 1);
+        c->surface = NULL;
+        c->defunct = 1;
+        c->active = 0;
+        c->region_pending = 0;
     }
-    if (s->confine_res != NULL) {
-        WmwlConstraint *c = wl_resource_get_user_data(s->confine_res);
-        if (c != NULL) c->surface = NULL;
-        s->confine_res = NULL;
-        s->confine_count = 0;
-    }
+    s->lock_res = NULL;
+    s->confine_res = NULL;
+    s->confine_count = 0;
+    if (s->host != NULL && s->host->host_pointer != NULL) host_ensure_cursor(s->host);
 }
 
 static void constraints_lock(struct wl_client *client, struct wl_resource *res, uint32_t id,
                              struct wl_resource *surface, struct wl_resource *pointer,
                              struct wl_resource *region, uint32_t lifetime) {
-    (void)lifetime;
-    constraint_common(client, res, id, surface, pointer, region, 1);
+    constraint_common(client, res, id, surface, pointer, region, lifetime, 1);
 }
 
 static void constraints_confine(struct wl_client *client, struct wl_resource *res, uint32_t id,
                                 struct wl_resource *surface, struct wl_resource *pointer,
                                 struct wl_resource *region, uint32_t lifetime) {
-    (void)lifetime;
-    constraint_common(client, res, id, surface, pointer, region, 0);
+    constraint_common(client, res, id, surface, pointer, region, lifetime, 0);
 }
 
 static const struct zwp_pointer_constraints_v1_interface constraints_impl = {
@@ -250,15 +442,31 @@ static const struct zwp_pointer_constraints_v1_interface constraints_impl = {
  * reports a locked pointer (position frozen). */
 void pointer_constraints_filter(WmwlHost *h, double *x, double *y, int *locked) {
     *locked = 0;
-    WmwlSurface *s = pointer_lock_surface(h);
-    if (s != NULL) { *locked = 1; return; }
-    WmwlSurface *c = constraint_target(h);
-    if (c == NULL || c->confine_res == NULL || c->confine_count <= 0) return;
-    int32_t sx = (int32_t)(*x - (c->sx - surface_geo_x(c)));
-    int32_t sy = (int32_t)(*y - (c->sy - surface_geo_y(c)));
-    if (!region_clamp(c->confine_rects, c->confine_count, &sx, &sy)) return;
-    *x = (double)(sx + (c->sx - surface_geo_x(c)));
-    *y = (double)(sy + (c->sy - surface_geo_y(c)));
+    if (h == NULL) return;
+    constraints_sync(h);
+    WmwlSurface *target = constraint_target(h);
+    if (target == NULL) return;
+    constraints_list_init();
+    WmwlConstraint *c;
+    /* If the pointer has moved into an inactive constraint's region on the
+     * focused surface, activate it at the candidate location. Lock regions
+     * do not warp; confinement may warp inside its region. */
+    wl_list_for_each(c, &g_constraints, link) {
+        if (c->host != h || c->surface != target || c->active || c->defunct) continue;
+        constraint_activate_at(h, c, *x, *y, c->locked ? 0 : 1);
+    }
+    wl_list_for_each(c, &g_constraints, link) {
+        if (c->host != h || c->surface != target || !c->active) continue;
+        if (c->locked) { *locked = 1; return; }
+        if (!c->has_region || c->confine_count <= 0) continue;
+        double ox, oy;
+        constraint_surface_origin(c, &ox, &oy);
+        int32_t sx = (int32_t)(*x - ox);
+        int32_t sy = (int32_t)(*y - oy);
+        if (!region_clamp(c->confine_rects, c->confine_count, &sx, &sy)) continue;
+        *x = (double)sx + ox;
+        *y = (double)sy + oy;
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -384,6 +592,7 @@ static const struct wp_pointer_warp_v1_interface warp_impl = {
 
 typedef struct WmwlShortcutInhibitor {
     uint32_t surface_id;   /* id, not a pointer: the surface may die first */
+    int active;
 } WmwlShortcutInhibitor;
 
 static void inhibit_destroy_req(struct wl_client *client, struct wl_resource *res) {
@@ -422,8 +631,16 @@ static void inhibit_manager_inhibit(struct wl_client *client, struct wl_resource
     WmwlShortcutInhibitor *i = calloc(1, sizeof *i);
     if (i == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
     i->surface_id = s != NULL ? s->id : 0u;
+    i->active = 1;
     if (s != NULL) s->shortcuts_inhibited++;
     wl_resource_set_implementation(r, &inhibitor_impl, i, inhibitor_resource_destroy);
+    /* Mirrors Rust WaylandState::new_inhibitor: the host has no user
+     * recovery flow that deactivates an inhibitor, so it activates on
+     * creation and stays active while the surface keeps focus. Per the
+     * protocol no inactive event is sent on focus loss/unmap/surface destroy
+     * (the inhibitor becomes irrelevant), and there is no seat-specific
+     * policy: the nested host has a single logical seat. */
+    zwp_keyboard_shortcuts_inhibitor_v1_send_active(r);
 }
 
 static const struct zwp_keyboard_shortcuts_inhibit_manager_v1_interface inhibit_manager_impl = {

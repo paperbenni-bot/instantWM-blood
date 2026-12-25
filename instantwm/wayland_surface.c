@@ -15,6 +15,10 @@ typedef struct WmwlFrameCallback {
  * of a surface can start left/above the window the WM placed. */
 int32_t surface_geo_x(WmwlSurface *s);
 int32_t surface_geo_y(WmwlSurface *s);
+/* wayland_desktop.c: apply a pending layer_surface.set_layer at commit. */
+void layer_surface_commit(WmwlSurface *s);
+/* wayland_input_ext.c: latch pointer-constraint set_region at commit. */
+void pointer_constraint_commit(WmwlSurface *s);
 
 
 /* ------------------------------------------------------------------------- */
@@ -499,13 +503,23 @@ static int32_t wm_logical_size(int has_geometry, int32_t geo, int32_t buffer_len
     }
     return fallback > 0 ? fallback : 1;
 }
+/* 90/270 and flipped 90/270 buffer transforms swap the buffer's axes. The
+ * transformed buffer size is the surface content size in logical coordinates
+ * (wl_surface.set_buffer_transform order: transform, then scale); the client's
+ * explicit window geometry already lives in that transformed space. Mirrors
+ * surface_content_size in wayland_render.c. */
+static int surface_buffer_transform_swaps(int32_t transform) {
+    return transform == 1 || transform == 3 || transform == 5 || transform == 7;
+}
 int32_t surface_logical_w(WmwlSurface *s) {
-    return wm_logical_size(s->has_geometry, s->geo_w,
-                           s->buffer != NULL ? s->bw : 0, surface_scale(s), s->sw);
+    int swaps = surface_buffer_transform_swaps(s->buffer_transform);
+    int32_t len = s->buffer != NULL ? (swaps ? s->bh : s->bw) : 0;
+    return wm_logical_size(s->has_geometry, s->geo_w, len, surface_scale(s), s->sw);
 }
 int32_t surface_logical_h(WmwlSurface *s) {
-    return wm_logical_size(s->has_geometry, s->geo_h,
-                           s->buffer != NULL ? s->bh : 0, surface_scale(s), s->sh);
+    int swaps = surface_buffer_transform_swaps(s->buffer_transform);
+    int32_t len = s->buffer != NULL ? (swaps ? s->bw : s->bh) : 0;
+    return wm_logical_size(s->has_geometry, s->geo_h, len, surface_scale(s), s->sh);
 }
 
 static void layer_surface_place(WmwlSurface *s) {    WmwlHost *h = s->host;
@@ -560,6 +574,8 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
      * commit is held by a fifo/commit-timing constraint the newly attached
      * buffer waits in pending_buffer and the previous content stays. */
     int ext_hold = surface_ext_commit(s);
+    if (ext_hold < 0) return;
+    pointer_constraint_commit(s);
     if (ext_hold) {
         NESTED_DEBUG("commit held surface=%u fifo=%d timed=%d\n",
                      (unsigned)s->id, s->fifo_barrier != 0, s->commit_timed);
@@ -589,6 +605,9 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
             if (s->buffer != NULL) s->buffer->busy = 1;
         }
     }
+
+    /* Layer-shell set_layer is double-buffered like the other surface state. */
+    layer_surface_commit(s);
 
     if (s->role == WM_ROLE_TOPLEVEL) {
         if (!s->ever_committed) {

@@ -28,6 +28,9 @@
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "xdg-toplevel-drag-v1-client-protocol.h"
 #include "tablet-v2-client-protocol.h"
+#include "viewporter-client-protocol.h"
+#include "pointer-constraints-unstable-v1-client-protocol.h"
+#include "keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
 #include <drm_fourcc.h>
 #include <sys/ioctl.h>
 #include <linux/udmabuf.h>
@@ -3261,4 +3264,914 @@ out:
     mt_top_destroy(&top);
     mt_close(&c);
     return rc;
+}
+
+/* ========================================================================= */
+/* 10. Semantic residual tests: buffer transform logical size, viewport       */
+/*     validation, positioner extremes, xdg popup topmost, layer set_layer,  */
+/*     pointer constraints state machine, shortcuts active, activation twice */
+/* ========================================================================= */
+
+int32_t wmwl_test_layer_set_layer_request(uint64_t handle, uint32_t layer);
+
+static uint32_t mt_seen_version(const MtClient *c, const char *name) {
+    for (int i = 0; i < c->seen_count; i++) {
+        if (strcmp(c->seen_name[i], name) == 0) return c->seen_ver[i];
+    }
+    return 0;
+}
+
+static WmwlSurface *mt_last_surface(WmwlHost *h) {
+    if (h == NULL || wl_list_empty(&h->surfaces)) return NULL;
+    WmwlSurface *s = wl_container_of(h->surfaces.prev, s, link);
+    return s;
+}
+
+int32_t wmwl_test_logical_transform(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    MtClient c;
+    MtTop top;
+    memset(&c, 0, sizeof c);
+    memset(&top, 0, sizeof top);
+    int32_t rc = 0;
+    if (!mt_open(h, handle, &c)) return -1;
+    if (!mt_top_create(&c, &top, "transform", 0, 0, 120, 40, 0xFF334455u)) goto out;
+    WmwlSurface *s = surface_by_id(h, top.win);
+    if (s == NULL) goto out;
+    if (surface_logical_w(s) != 120 || surface_logical_h(s) != 40) goto out;
+    wl_surface_set_buffer_scale(top.surface, 2);
+    wl_surface_commit(top.surface);
+    mt_pump(&c, 4);
+    if (surface_logical_w(s) != 60 || surface_logical_h(s) != 20) goto out;
+    wl_surface_set_buffer_transform(top.surface, 1); /* 90 */
+    wl_surface_commit(top.surface);
+    mt_pump(&c, 4);
+    if (surface_logical_w(s) != 20 || surface_logical_h(s) != 60) goto out;
+    wl_surface_set_buffer_transform(top.surface, 5); /* flipped 90 */
+    wl_surface_commit(top.surface);
+    mt_pump(&c, 2);
+    if (surface_logical_w(s) != 20 || surface_logical_h(s) != 60) goto out;
+    wl_surface_set_buffer_transform(top.surface, 7); /* flipped 270 */
+    wl_surface_commit(top.surface);
+    mt_pump(&c, 2);
+    if (surface_logical_w(s) != 20 || surface_logical_h(s) != 60) goto out;
+    wl_surface_set_buffer_transform(top.surface, 99); /* invalid ignored */
+    wl_surface_commit(top.surface);
+    mt_pump(&c, 2);
+    if (s->buffer_transform != 7 || surface_logical_w(s) != 20 || surface_logical_h(s) != 60) goto out;
+    wl_surface_set_buffer_transform(top.surface, 2); /* 180 no swap */
+    wl_surface_commit(top.surface);
+    mt_pump(&c, 2);
+    if (surface_logical_w(s) != 60 || surface_logical_h(s) != 20) goto out;
+    xdg_surface_set_window_geometry(top.xs, 0, 0, 30, 50);
+    wl_surface_commit(top.surface);
+    mt_pump(&c, 4);
+    if (surface_logical_w(s) != 30 || surface_logical_h(s) != 50) goto out;
+    rc = 1;
+out:
+    if (rc != 1) fprintf(stderr, "instantwm[test]: logical transform failed\n");
+    mt_top_destroy(&top);
+    mt_close(&c);
+    return rc;
+}
+
+int32_t wmwl_test_viewport_advanced(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    int ok = 1;
+    /* a) valid source + destination latches. */
+    {
+        MtClient c;
+        if (!mt_open(h, handle, &c)) return -1;
+        struct wl_surface *surf = wl_compositor_create_surface(c.compositor);
+        struct wp_viewporter *vpm = mt_bind(&c, "wp_viewporter", &wp_viewporter_interface, 1);
+        if (surf == NULL || vpm == NULL) ok = 0;
+        MtShm b;
+        if (ok && !mt_shm_create(&c, &b, 64, 48, WL_SHM_FORMAT_ARGB8888, 0xFF112233u)) ok = 0;
+        struct wp_viewport *vp = ok ? wp_viewporter_get_viewport(vpm, surf) : NULL;
+        if (ok) {
+            wp_viewport_set_source(vp, wl_fixed_from_int(0), wl_fixed_from_int(0),
+                                   wl_fixed_from_int(32), wl_fixed_from_int(24));
+            wp_viewport_set_destination(vp, 48, 32);
+            wl_surface_attach(surf, b.buffer, 0, 0);
+            wl_surface_commit(surf);
+            mt_pump(&c, 6);
+            WmwlSurface *s = mt_last_surface(h);
+            if (s == NULL || !s->vp_src_set || !s->vp_dst_set
+                || s->vp_dst_w != 48 || s->vp_dst_h != 32
+                || wl_display_get_error(c.display) != 0) ok = 0;
+        }
+        if (ok) mt_shm_destroy(&b);
+        if (ok) wp_viewporter_destroy(vpm);
+        if (ok) wl_surface_destroy(surf);
+        mt_close(&c);
+    }
+    /* b) source horizontal overflow -> out_of_buffer. */
+    {
+        MtClient c;
+        if (mt_open(h, handle, &c)) {
+            struct wl_surface *surf = wl_compositor_create_surface(c.compositor);
+            struct wp_viewporter *vpm = mt_bind(&c, "wp_viewporter", &wp_viewporter_interface, 1);
+            MtShm b;
+            if (vpm != NULL && mt_shm_create(&c, &b, 64, 48, WL_SHM_FORMAT_ARGB8888, 0xFF112233u)) {
+                struct wp_viewport *vp = wp_viewporter_get_viewport(vpm, surf);
+                wp_viewport_set_source(vp, wl_fixed_from_int(32), wl_fixed_from_int(0),
+                                       wl_fixed_from_int(40), wl_fixed_from_int(10));
+                wp_viewport_set_destination(vp, 10, 10);
+                wl_surface_attach(surf, b.buffer, 0, 0);
+                wl_surface_commit(surf);
+                if (!mt_td_error_seen(&c, &wp_viewport_interface, WP_VIEWPORT_ERROR_OUT_OF_BUFFER))
+                    ok = 0;
+                mt_shm_destroy(&b);
+            } else ok = 0;
+            mt_close(&c);
+        }
+    }
+    /* c) fractional source height with destination exceeding buffer -> out_of_buffer. */
+    {
+        MtClient c;
+        if (mt_open(h, handle, &c)) {
+            struct wl_surface *surf = wl_compositor_create_surface(c.compositor);
+            struct wp_viewporter *vpm = mt_bind(&c, "wp_viewporter", &wp_viewporter_interface, 1);
+            MtShm b;
+            if (vpm != NULL && mt_shm_create(&c, &b, 64, 48, WL_SHM_FORMAT_ARGB8888, 0xFF112233u)) {
+                struct wp_viewport *vp = wp_viewporter_get_viewport(vpm, surf);
+                wp_viewport_set_source(vp, wl_fixed_from_int(0), wl_fixed_from_int(0),
+                                       wl_fixed_from_int(64), wl_fixed_from_double(48.5));
+                wp_viewport_set_destination(vp, 10, 10);
+                wl_surface_attach(surf, b.buffer, 0, 0);
+                wl_surface_commit(surf);
+                if (!mt_td_error_seen(&c, &wp_viewport_interface, WP_VIEWPORT_ERROR_OUT_OF_BUFFER))
+                    ok = 0;
+                mt_shm_destroy(&b);
+            } else ok = 0;
+            mt_close(&c);
+        }
+    }
+    /* d) fractional source without destination -> bad_size. */
+    {
+        MtClient c;
+        if (mt_open(h, handle, &c)) {
+            struct wl_surface *surf = wl_compositor_create_surface(c.compositor);
+            struct wp_viewporter *vpm = mt_bind(&c, "wp_viewporter", &wp_viewporter_interface, 1);
+            MtShm b;
+            if (vpm != NULL && mt_shm_create(&c, &b, 64, 48, WL_SHM_FORMAT_ARGB8888, 0xFF112233u)) {
+                struct wp_viewport *vp = wp_viewporter_get_viewport(vpm, surf);
+                wp_viewport_set_source(vp, wl_fixed_from_int(0), wl_fixed_from_int(0),
+                                       wl_fixed_from_double(10.5), wl_fixed_from_int(10));
+                wl_surface_attach(surf, b.buffer, 0, 0);
+                wl_surface_commit(surf);
+                if (!mt_td_error_seen(&c, &wp_viewport_interface, WP_VIEWPORT_ERROR_BAD_SIZE))
+                    ok = 0;
+                mt_shm_destroy(&b);
+            } else ok = 0;
+            mt_close(&c);
+        }
+    }
+    /* e) fractional source with destination succeeds and latches exact values. */
+    {
+        MtClient c;
+        if (mt_open(h, handle, &c)) {
+            struct wl_surface *surf = wl_compositor_create_surface(c.compositor);
+            struct wp_viewporter *vpm = mt_bind(&c, "wp_viewporter", &wp_viewporter_interface, 1);
+            MtShm b;
+            if (vpm != NULL && mt_shm_create(&c, &b, 64, 48, WL_SHM_FORMAT_ARGB8888, 0xFF112233u)) {
+                struct wp_viewport *vp = wp_viewporter_get_viewport(vpm, surf);
+                wp_viewport_set_source(vp, wl_fixed_from_int(0), wl_fixed_from_int(0),
+                                       wl_fixed_from_double(10.5), wl_fixed_from_double(10.25));
+                wp_viewport_set_destination(vp, 20, 20);
+                wl_surface_attach(surf, b.buffer, 0, 0);
+                wl_surface_commit(surf);
+                mt_pump(&c, 6);
+                WmwlSurface *s = mt_last_surface(h);
+                if (s == NULL || !s->vp_src_set || s->vp_src_w != 10.5 || s->vp_src_h != 10.25
+                    || s->vp_dst_w != 20 || s->vp_dst_h != 20
+                    || wl_display_get_error(c.display) != 0) ok = 0;
+                mt_shm_destroy(&b);
+            } else ok = 0;
+            mt_close(&c);
+        }
+    }
+    /* f) NULL buffer never raises out_of_buffer. */
+    {
+        MtClient c;
+        if (mt_open(h, handle, &c)) {
+            struct wl_surface *surf = wl_compositor_create_surface(c.compositor);
+            struct wp_viewporter *vpm = mt_bind(&c, "wp_viewporter", &wp_viewporter_interface, 1);
+            MtShm b;
+            if (vpm != NULL && mt_shm_create(&c, &b, 64, 48, WL_SHM_FORMAT_ARGB8888, 0xFF112233u)) {
+                struct wp_viewport *vp = wp_viewporter_get_viewport(vpm, surf);
+                wl_surface_attach(surf, b.buffer, 0, 0);
+                wl_surface_commit(surf);
+                mt_pump(&c, 4);
+                wp_viewport_set_source(vp, wl_fixed_from_int(0), wl_fixed_from_int(0),
+                                       wl_fixed_from_int(100), wl_fixed_from_int(100));
+                wp_viewport_set_destination(vp, 10, 10);
+                wl_surface_attach(surf, NULL, 0, 0);
+                wl_surface_commit(surf);
+                mt_pump(&c, 6);
+                if (wl_display_get_error(c.display) != 0) ok = 0;
+                mt_shm_destroy(&b);
+            } else ok = 0;
+            mt_close(&c);
+        }
+    }
+    /* g) destroying the viewport discards pending invalid source state. */
+    {
+        MtClient c;
+        if (mt_open(h, handle, &c)) {
+            struct wl_surface *surf = wl_compositor_create_surface(c.compositor);
+            struct wp_viewporter *vpm = mt_bind(&c, "wp_viewporter", &wp_viewporter_interface, 1);
+            MtShm b;
+            if (vpm != NULL && mt_shm_create(&c, &b, 64, 48, WL_SHM_FORMAT_ARGB8888, 0xFF112233u)) {
+                struct wp_viewport *vp = wp_viewporter_get_viewport(vpm, surf);
+                wl_surface_attach(surf, b.buffer, 0, 0);
+                wl_surface_commit(surf);
+                mt_pump(&c, 4);
+                WmwlSurface *s = mt_last_surface(h);
+                wp_viewport_set_source(vp, wl_fixed_from_int(0), wl_fixed_from_int(0),
+                                       wl_fixed_from_int(100), wl_fixed_from_int(100));
+                wp_viewport_set_destination(vp, 10, 10);
+                wp_viewport_destroy(vp);
+                wl_surface_commit(surf);
+                mt_pump(&c, 6);
+                if (s == NULL || s->vp_src_set || s->vp_dst_set || s->vp_pending_reset
+                    || wl_display_get_error(c.display) != 0) ok = 0;
+                mt_shm_destroy(&b);
+            } else ok = 0;
+            mt_close(&c);
+        }
+    }
+    /* h) existing source becomes out_of_buffer when a smaller buffer commits. */
+    {
+        MtClient c;
+        if (mt_open(h, handle, &c)) {
+            struct wl_surface *surf = wl_compositor_create_surface(c.compositor);
+            struct wp_viewporter *vpm = mt_bind(&c, "wp_viewporter", &wp_viewporter_interface, 1);
+            MtShm b1, b2;
+            if (vpm != NULL && mt_shm_create(&c, &b1, 64, 48, WL_SHM_FORMAT_ARGB8888, 0xFF112233u)) {
+                struct wp_viewport *vp = wp_viewporter_get_viewport(vpm, surf);
+                wp_viewport_set_source(vp, wl_fixed_from_int(0), wl_fixed_from_int(0),
+                                       wl_fixed_from_int(64), wl_fixed_from_int(48));
+                wp_viewport_set_destination(vp, 32, 24);
+                wl_surface_attach(surf, b1.buffer, 0, 0);
+                wl_surface_commit(surf);
+                mt_pump(&c, 6);
+                if (wl_display_get_error(c.display) != 0) ok = 0;
+                if (ok && mt_shm_create(&c, &b2, 32, 24, WL_SHM_FORMAT_ARGB8888, 0xFF112233u)) {
+                    wl_surface_attach(surf, b2.buffer, 0, 0);
+                    wl_surface_commit(surf);
+                    if (!mt_td_error_seen(&c, &wp_viewport_interface, WP_VIEWPORT_ERROR_OUT_OF_BUFFER))
+                        ok = 0;
+                    mt_shm_destroy(&b2);
+                }
+                mt_shm_destroy(&b1);
+            } else ok = 0;
+            mt_close(&c);
+        }
+    }
+    if (!ok) fprintf(stderr, "instantwm[test]: viewport advanced validation failed\n");
+    return ok ? 1 : 0;
+}
+
+typedef struct MtPop {
+    int configured;
+    int done;
+    int repositioned;
+    uint32_t last_token;
+    int32_t field[4];
+} MtPop;
+
+static void mt_pop_configure(void *d, struct xdg_popup *p, int32_t x, int32_t y,
+                             int32_t w, int32_t h) {
+    (void)p;
+    MtPop *s = d;
+    s->field[0] = x; s->field[1] = y; s->field[2] = w; s->field[3] = h;
+    s->configured = 1;
+}
+static void mt_pop_done(void *d, struct xdg_popup *p) { (void)p; ((MtPop *)d)->done++; }
+static void mt_pop_repositioned(void *d, struct xdg_popup *p, uint32_t token) {
+    (void)p; MtPop *s = d; s->repositioned++; s->last_token = token;
+}
+static const struct xdg_popup_listener mt_pop_listener = {
+    .configure = mt_pop_configure, .popup_done = mt_pop_done,
+    .repositioned = mt_pop_repositioned,
+};
+
+static struct xdg_popup *mt_make_popup(MtClient *c, struct xdg_surface *parent,
+                                       int32_t w, int32_t h,
+                                       int32_t ax, int32_t ay, int32_t aw, int32_t ah,
+                                       uint32_t anchor, uint32_t gravity, uint32_t constraint,
+                                       int32_t ox, int32_t oy, MtPop *st) {
+    memset(st, 0, sizeof *st);
+    struct wl_surface *surf = wl_compositor_create_surface(c->compositor);
+    struct xdg_surface *xs = xdg_wm_base_get_xdg_surface(c->xdg, surf);
+    struct xdg_positioner *pos = xdg_wm_base_create_positioner(c->xdg);
+    xdg_positioner_set_size(pos, w, h);
+    xdg_positioner_set_anchor_rect(pos, ax, ay, aw, ah);
+    xdg_positioner_set_anchor(pos, anchor);
+    xdg_positioner_set_gravity(pos, gravity);
+    xdg_positioner_set_constraint_adjustment(pos, constraint);
+    xdg_positioner_set_offset(pos, ox, oy);
+    struct xdg_popup *pop = xdg_surface_get_popup(xs, parent, pos);
+    xdg_positioner_destroy(pos);
+    if (pop != NULL) xdg_popup_add_listener(pop, &mt_pop_listener, st);
+    wl_surface_commit(surf);
+    return pop;
+}
+
+int32_t wmwl_test_positioner_extremes(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    MtClient c;
+    MtTop top;
+    if (!mt_open(h, handle, &c)) return -1;
+    if (!mt_top_create(&c, &top, "pos-ext", 0, 0, 100, 80, 0xFF223344u)) { mt_close(&c); return 0; }
+    int ok = 1;
+    struct {
+        int32_t w, h, ax, ay, aw, ah, ox, oy;
+        uint32_t anchor, gravity, constraint;
+    } cases[3] = {
+        { INT32_MAX, INT32_MAX, INT32_MAX - 10, INT32_MAX - 10, INT32_MAX, INT32_MAX,
+          INT32_MAX, INT32_MIN, XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT,
+          XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT, 63u },
+        { 100, 80, INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX,
+          INT32_MIN, INT32_MAX, XDG_POSITIONER_ANCHOR_TOP_LEFT,
+          XDG_POSITIONER_GRAVITY_TOP_LEFT, 63u },
+        { 100, 80, 10, 10, 20, 10, -5, 7, XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT,
+          XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT,
+          XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X
+          | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y },
+    };
+    for (int i = 0; i < 3; i++) {
+        MtPop p;
+        struct xdg_popup *pop = mt_make_popup(&c, top.xs, cases[i].w, cases[i].h,
+                                               cases[i].ax, cases[i].ay, cases[i].aw, cases[i].ah,
+                                               cases[i].anchor, cases[i].gravity,
+                                               cases[i].constraint, cases[i].ox, cases[i].oy, &p);
+        mt_pump(&c, 8);
+        if (!c.alive || pop == NULL || !p.configured
+            || p.field[2] <= 0 || p.field[3] <= 0) {
+            fprintf(stderr, "instantwm[test]: extreme positioner case %d failed alive=%d cf=%d %dx%d\n",
+                    i, c.alive, p.configured, p.field[2], p.field[3]);
+            ok = 0;
+        }
+        if (pop != NULL) xdg_popup_destroy(pop);
+        mt_pump(&c, 2);
+        if (wl_display_get_error(c.display) != 0) ok = 0;
+    }
+    mt_top_destroy(&top);
+    mt_close(&c);
+    return ok ? 1 : 0;
+}
+
+int32_t wmwl_test_xdg_popup_errors(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    int ok = 1;
+    /* Destroying a popup that still has a child popup must raise
+     * not_the_topmost_popup (client is disconnected by the protocol error
+     * afterwards). */
+    {
+        MtClient c;
+        if (!mt_open(h, handle, &c)) return -1;
+        MtTop top;
+        if (!mt_top_create(&c, &top, "pop-err2", 0, 0, 100, 80, 0xFF223344u)) { mt_close(&c); return 0; }
+        MtPop p1s, p2s;
+        struct wl_surface *s1 = wl_compositor_create_surface(c.compositor);
+        struct xdg_surface *xs1 = xdg_wm_base_get_xdg_surface(c.xdg, s1);
+        struct xdg_positioner *pos1 = xdg_wm_base_create_positioner(c.xdg);
+        xdg_positioner_set_size(pos1, 60, 40);
+        xdg_positioner_set_anchor_rect(pos1, 5, 5, 20, 10);
+        struct xdg_popup *p1 = xdg_surface_get_popup(xs1, top.xs, pos1);
+        xdg_positioner_destroy(pos1);
+        xdg_popup_add_listener(p1, &mt_pop_listener, &p1s);
+        struct wl_surface *s2 = wl_compositor_create_surface(c.compositor);
+        struct xdg_surface *xs2 = xdg_wm_base_get_xdg_surface(c.xdg, s2);
+        struct xdg_positioner *pos2 = xdg_wm_base_create_positioner(c.xdg);
+        xdg_positioner_set_size(pos2, 40, 30);
+        xdg_positioner_set_anchor_rect(pos2, 0, 0, 10, 10);
+        struct xdg_popup *p2 = xdg_surface_get_popup(xs2, xs1, pos2);
+        xdg_positioner_destroy(pos2);
+        xdg_popup_add_listener(p2, &mt_pop_listener, &p2s);
+        wl_surface_commit(s1);
+        wl_surface_commit(s2);
+        mt_pump(&c, 6);
+        xdg_popup_destroy(p1);
+        if (!mt_td_error_seen(&c, &xdg_wm_base_interface, XDG_WM_BASE_ERROR_NOT_THE_TOPMOST_POPUP)) {
+            fprintf(stderr, "instantwm[test]: non-topmost popup destroy did not error\n");
+            ok = 0;
+        }
+        mt_close(&c);
+    }
+    /* Destroying topmost first then parent is valid. */
+    {
+        MtClient c;
+        if (!mt_open(h, handle, &c)) return -1;
+        MtTop top;
+        if (!mt_top_create(&c, &top, "pop-ok", 0, 0, 100, 80, 0xFF223344u)) { mt_close(&c); return 0; }
+        /* Use mt_make_popup twice? Child parent requires xdg_surface handle;
+         * inline again to keep both handles. */
+        MtPop p1s, p2s;
+        struct wl_surface *s1 = wl_compositor_create_surface(c.compositor);
+        struct xdg_surface *xs1 = xdg_wm_base_get_xdg_surface(c.xdg, s1);
+        struct xdg_positioner *pos1 = xdg_wm_base_create_positioner(c.xdg);
+        xdg_positioner_set_size(pos1, 60, 40);
+        xdg_positioner_set_anchor_rect(pos1, 5, 5, 20, 10);
+        struct xdg_popup *p1 = xdg_surface_get_popup(xs1, top.xs, pos1);
+        xdg_positioner_destroy(pos1);
+        xdg_popup_add_listener(p1, &mt_pop_listener, &p1s);
+        struct wl_surface *s2 = wl_compositor_create_surface(c.compositor);
+        struct xdg_surface *xs2 = xdg_wm_base_get_xdg_surface(c.xdg, s2);
+        struct xdg_positioner *pos2 = xdg_wm_base_create_positioner(c.xdg);
+        xdg_positioner_set_size(pos2, 40, 30);
+        xdg_positioner_set_anchor_rect(pos2, 0, 0, 10, 10);
+        struct xdg_popup *p2 = xdg_surface_get_popup(xs2, xs1, pos2);
+        xdg_positioner_destroy(pos2);
+        xdg_popup_add_listener(p2, &mt_pop_listener, &p2s);
+        wl_surface_commit(s1);
+        wl_surface_commit(s2);
+        mt_pump(&c, 6);
+        xdg_popup_destroy(p2);
+        xdg_popup_destroy(p1);
+        mt_pump(&c, 6);
+        if (!c.alive || wl_display_get_error(c.display) != 0) ok = 0;
+        mt_close(&c);
+    }
+    return ok ? 1 : 0;
+}
+
+enum {
+    MT_LAYER_GET_SURFACE = 0,
+    MT_LAYER_SET_SIZE = 0,
+    MT_LAYER_SET_ANCHOR = 1,
+    MT_LAYER_SET_EXCLUSIVE = 2,
+    MT_LAYER_SET_KEYBOARD = 4,
+    MT_LAYER_ACK = 6,
+    MT_LAYER_SET_LAYER = 8,
+};
+
+typedef struct MtLayerCfg {
+    int configured;
+    uint32_t serial, w, h;
+} MtLayerCfg;
+
+static void mt_layer_configure_cb(void *data, void *proxy, uint32_t serial,
+                                  uint32_t w, uint32_t h) {
+    MtLayerCfg *l = data;
+    l->serial = serial; l->w = w; l->h = h; l->configured = 1;
+    wl_proxy_marshal_flags(proxy, MT_LAYER_ACK, NULL, wl_proxy_get_version(proxy), 0, serial);
+}
+static void mt_layer_closed_cb(void *data, void *proxy) { (void)data; (void)proxy; }
+static const struct {
+    void (*configure)(void *, void *, uint32_t, uint32_t, uint32_t);
+    void (*closed)(void *, void *);
+} mt_layer_listener = { mt_layer_configure_cb, mt_layer_closed_cb };
+
+int32_t wmwl_test_layer_set_layer(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    MtClient c;
+    if (!mt_open(h, handle, &c)) return -1;
+    struct wl_proxy *mgr = mt_bind(&c, "zwlr_layer_shell_v1", &zwlr_layer_shell_v1_interface, 0);
+    if (mgr == NULL || c.compositor == NULL || c.output == NULL) { mt_close(&c); return 0; }
+    struct wl_surface *surf = wl_compositor_create_surface(c.compositor);
+    struct wl_proxy *ls = wl_proxy_marshal_flags(mgr, MT_LAYER_GET_SURFACE,
+                                                 &zwlr_layer_surface_v1_interface,
+                                                 wl_proxy_get_version(mgr), 0, NULL, surf,
+                                                 c.output, 1u, "mt-layer");
+    MtLayerCfg cfg;
+    memset(&cfg, 0, sizeof cfg);
+    wl_proxy_add_listener(ls, (void (**)(void))&mt_layer_listener, &cfg);
+    wl_proxy_marshal_flags(ls, MT_LAYER_SET_ANCHOR, NULL, wl_proxy_get_version(ls), 0, 1u | 4u);
+    wl_proxy_marshal_flags(ls, MT_LAYER_SET_EXCLUSIVE, NULL, wl_proxy_get_version(ls), 0, 0);
+    wl_proxy_marshal_flags(ls, MT_LAYER_SET_SIZE, NULL, wl_proxy_get_version(ls), 0, 64u, 32u);
+    wl_proxy_marshal_flags(ls, MT_LAYER_SET_KEYBOARD, NULL, wl_proxy_get_version(ls), 0, 0u);
+    wl_surface_commit(surf);
+    mt_pump(&c, 6);
+    int ok = cfg.configured && cfg.w == 64 && cfg.h == 32;
+    MtShm b;
+    if (ok && !mt_shm_create(&c, &b, 64, 32, WL_SHM_FORMAT_ARGB8888, 0xFF224466u)) ok = 0;
+    if (ok) {
+        wl_surface_attach(surf, b.buffer, 0, 0);
+        wl_surface_damage(surf, 0, 0, 64, 32);
+        wl_surface_commit(surf);
+        mt_pump(&c, 6);
+    }
+    WmwlSurface *s = NULL;
+    wl_list_for_each(s, &h->surfaces, link) {
+        if (s->role == WM_ROLE_LAYER && s->layer_surface != NULL) break;
+        s = NULL;
+    }
+    if (s == NULL) ok = 0;
+    if (ok) {
+        uint32_t ls_ver = mt_seen_version(&c, "zwlr_layer_shell_v1");
+        if (s->layer != 1u || wl_list_empty(&h->layers[1])) ok = 0;
+        /* set_layer is double-buffered: request without commit does nothing.
+         * The global is still advertised at v1 by wayland_core.c, so use the
+         * same-handler test entry until the v2+ global version bump lands. */
+        if (ls_ver >= 2u)
+            wl_proxy_marshal_flags(ls, MT_LAYER_SET_LAYER, NULL, wl_proxy_get_version(ls), 0, 3u);
+        else if (!wmwl_test_layer_set_layer_request(handle, 3u))
+            ok = 0;
+        mt_pump(&c, 4);
+        if (s->layer != 1u || wl_list_empty(&h->layers[1]) || !wl_list_empty(&h->layers[3])) ok = 0;
+        wl_surface_commit(surf);
+        mt_pump(&c, 6);
+        if (s->layer != 3u || !wl_list_empty(&h->layers[1]) || wl_list_empty(&h->layers[3])) ok = 0;
+        if (ls_ver >= 2u)
+            wl_proxy_marshal_flags(ls, MT_LAYER_SET_LAYER, NULL, wl_proxy_get_version(ls), 0, 0u);
+        else if (!wmwl_test_layer_set_layer_request(handle, 0u))
+            ok = 0;
+        wl_surface_commit(surf);
+        mt_pump(&c, 6);
+        if (s->layer != 0u || wl_list_empty(&h->layers[0])) ok = 0;
+        WmwlLayerInfo info[2];
+        memset(info, 0, sizeof info);
+        if (wmwl_layer_infos(handle, info, 2) != 1u) ok = 0;
+        if (wl_display_get_error(c.display) != 0) ok = 0;
+    }
+    if (!ok) fprintf(stderr, "instantwm[test]: layer set_layer failed\n");
+    if (ok) {
+        wl_proxy_marshal_flags(ls, 7, NULL, wl_proxy_get_version(ls), WL_MARSHAL_FLAG_DESTROY);
+        wl_surface_destroy(surf);
+        mt_shm_destroy(&b);
+    }
+    mt_close(&c);
+    return ok ? 1 : 0;
+}
+
+typedef struct MtPtrCons {
+    int locked, confined, unlocked, unconfined;
+} MtPtrCons;
+
+static void mt_pc_locked(void *d, struct zwp_locked_pointer_v1 *p) {
+    (void)p; ((MtPtrCons *)d)->locked++;
+}
+static void mt_pc_unlocked(void *d, struct zwp_locked_pointer_v1 *p) {
+    (void)p; ((MtPtrCons *)d)->unlocked++;
+}
+static const struct zwp_locked_pointer_v1_listener mt_pc_lock_listener = {
+    .locked = mt_pc_locked, .unlocked = mt_pc_unlocked,
+};
+static void mt_pc_confined(void *d, struct zwp_confined_pointer_v1 *p) {
+    (void)p; ((MtPtrCons *)d)->confined++;
+}
+static void mt_pc_unconfined(void *d, struct zwp_confined_pointer_v1 *p) {
+    (void)p; ((MtPtrCons *)d)->unconfined++;
+}
+static const struct zwp_confined_pointer_v1_listener mt_pc_confine_listener = {
+    .confined = mt_pc_confined, .unconfined = mt_pc_unconfined,
+};
+static void mt_pc_enter(void *d, struct wl_pointer *p, uint32_t serial,
+                        struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
+    (void)d; (void)p; (void)serial; (void)s; (void)x; (void)y;
+}
+static void mt_pc_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
+    (void)d; (void)p; (void)serial; (void)s;
+}
+static void mt_pc_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
+    (void)d; (void)p; (void)t; (void)x; (void)y;
+}
+static void mt_pc_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t,
+                         uint32_t b, uint32_t st) {
+    (void)d; (void)p; (void)serial; (void)t; (void)b; (void)st;
+}
+static void mt_pc_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) {
+    (void)d; (void)p; (void)t; (void)a; (void)v;
+}
+static void mt_pc_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void mt_pc_axis_source(void *d, struct wl_pointer *p, uint32_t s) { (void)d; (void)p; (void)s; }
+static void mt_pc_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) {
+    (void)d; (void)p; (void)t; (void)a;
+}
+static void mt_pc_axis_discrete(void *d, struct wl_pointer *p, uint32_t a, int32_t v) {
+    (void)d; (void)p; (void)a; (void)v;
+}
+static const struct wl_pointer_listener mt_pc_pointer_listener = {
+    .enter = mt_pc_enter, .leave = mt_pc_leave, .motion = mt_pc_motion,
+    .button = mt_pc_button, .axis = mt_pc_axis, .frame = mt_pc_frame,
+    .axis_source = mt_pc_axis_source, .axis_stop = mt_pc_axis_stop,
+    .axis_discrete = mt_pc_axis_discrete,
+};
+
+int32_t wmwl_test_pointer_constraints_state(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    int ok = 1;
+    /* a) Lock created before focus does not emit locked; focus releases it,
+     * pointer freezes; surface destruction emits unlocked and is defunct. */
+    {
+        MtClient c;
+        if (!mt_open(h, handle, &c)) return -1;
+        MtTop top;
+        if (!mt_top_create(&c, &top, "pc-lock", 0, 0, 160, 120, 0xFF223344u)) { mt_close(&c); return 0; }
+        struct wl_pointer *ptr = wl_seat_get_pointer(c.seat);
+        wl_pointer_add_listener(ptr, &mt_pc_pointer_listener, NULL);
+        mt_pump(&c, 4);
+        struct zwp_pointer_constraints_v1 *cons =
+            mt_bind(&c, "zwp_pointer_constraints_v1", &zwp_pointer_constraints_v1_interface, 1);
+        if (cons == NULL) { ok = 0; goto lock_out; }
+        MtPtrCons st;
+        memset(&st, 0, sizeof st);
+        struct zwp_locked_pointer_v1 *lock =
+            zwp_pointer_constraints_v1_lock_pointer(cons, top.surface, ptr, NULL,
+                                                    ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+        zwp_locked_pointer_v1_add_listener(lock, &mt_pc_lock_listener, &st);
+        mt_pump(&c, 4);
+        if (st.locked != 0 || pointer_lock_surface(h) != NULL) ok = 0;
+        WmwlPoint before;
+        memset(&before, 0, sizeof before);
+        if (!wmwl_pointer_location(handle, &before)) ok = 0;
+        wmwl_focus(handle, top.win);
+        mt_pump(&c, 4);
+        WmwlSurface *s = surface_by_id(h, top.win);
+        if (st.locked != 1 || pointer_lock_surface(h) != s) ok = 0;
+        (void)wmwl_test_inject_pointer(handle, 100, 90, 0, 0);
+        mt_pump(&c, 2);
+        WmwlPoint pt;
+        if (!wmwl_pointer_location(handle, &pt) || pt.x != before.x || pt.y != before.y) ok = 0;
+        wl_surface_destroy(top.surface);
+        top.surface = NULL; top.xs = NULL; top.tl = NULL;
+        mt_pump(&c, 6);
+        if (st.unlocked != 1 || pointer_lock_surface(h) != NULL) ok = 0;
+        zwp_locked_pointer_v1_destroy(lock);
+        mt_pump(&c, 4);
+        if (!c.alive || wl_display_get_error(c.display) != 0) ok = 0;
+lock_out:
+        if (cons != NULL) zwp_pointer_constraints_v1_destroy(cons);
+        if (top.shm_active) { mt_shm_destroy(&top.shm); top.shm_active = 0; }
+        mt_close(&c);
+    }
+    /* b) set_region(double-buffered) and defunct unconfined on surface destroy. */
+    {
+        MtClient c;
+        if (!mt_open(h, handle, &c)) return -1;
+        MtTop top;
+        if (!mt_top_create(&c, &top, "pc-conf", 0, 0, 200, 200, 0xFF223344u)) { mt_close(&c); return 0; }
+        struct wl_pointer *ptr = wl_seat_get_pointer(c.seat);
+        wl_pointer_add_listener(ptr, &mt_pc_pointer_listener, NULL);
+        mt_pump(&c, 4);
+        wmwl_focus(handle, top.win);
+        mt_pump(&c, 4);
+        struct zwp_pointer_constraints_v1 *cons =
+            mt_bind(&c, "zwp_pointer_constraints_v1", &zwp_pointer_constraints_v1_interface, 1);
+        struct wl_region *ra = wl_compositor_create_region(c.compositor);
+        wl_region_add(ra, 0, 0, 50, 50);
+        MtPtrCons st;
+        memset(&st, 0, sizeof st);
+        struct zwp_confined_pointer_v1 *conf =
+            zwp_pointer_constraints_v1_confine_pointer(cons, top.surface, ptr, ra,
+                                                       ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+        zwp_confined_pointer_v1_add_listener(conf, &mt_pc_confine_listener, &st);
+        wl_region_destroy(ra);
+        mt_pump(&c, 6);
+        if (st.confined != 1) { ok = 0; }
+        struct wl_region *rb = wl_compositor_create_region(c.compositor);
+        wl_region_add(rb, 0, 0, 50, 100);
+        zwp_confined_pointer_v1_set_region(conf, rb);
+        wl_region_destroy(rb);
+        mt_pump(&c, 4);
+        /* no commit yet: region A clamps y to 49 */
+        (void)wmwl_test_inject_pointer(handle, 80, 30, 0, 0);
+        mt_pump(&c, 2);
+        WmwlPoint pt;
+        if (!wmwl_pointer_location(handle, &pt) || pt.x != 49 || pt.y != 30) ok = 0;
+        wl_surface_commit(top.surface);
+        mt_pump(&c, 4);
+        /* after commit region B allows y=80, x clamps 49 */
+        (void)wmwl_test_inject_pointer(handle, 80, 80, 0, 0);
+        mt_pump(&c, 2);
+        if (!wmwl_pointer_location(handle, &pt) || pt.x != 49 || pt.y != 80) ok = 0;
+        wl_surface_destroy(top.surface);
+        top.surface = NULL; top.xs = NULL; top.tl = NULL;
+        mt_pump(&c, 6);
+        if (st.unconfined != 1) ok = 0;
+        zwp_confined_pointer_v1_destroy(conf);
+        mt_pump(&c, 4);
+        if (!c.alive || wl_display_get_error(c.display) != 0) ok = 0;
+        zwp_pointer_constraints_v1_destroy(cons);
+        if (top.shm_active) { mt_shm_destroy(&top.shm); top.shm_active = 0; }
+        mt_close(&c);
+    }
+    /* c) empty region never activates; non-empty region containing no pointer
+     * warps into the region on activation and then clamps motion. */
+    {
+        MtClient c;
+        if (!mt_open(h, handle, &c)) return -1;
+        MtTop top;
+        if (!mt_top_create(&c, &top, "pc-warp", 0, 0, 200, 200, 0xFF223344u)) { mt_close(&c); return 0; }
+        struct wl_pointer *ptr = wl_seat_get_pointer(c.seat);
+        wl_pointer_add_listener(ptr, &mt_pc_pointer_listener, NULL);
+        mt_pump(&c, 4);
+        wmwl_focus(handle, top.win);
+        (void)wmwl_test_inject_pointer(handle, 20, 20, 0, 0);
+        mt_pump(&c, 4);
+        struct zwp_pointer_constraints_v1 *cons =
+            mt_bind(&c, "zwp_pointer_constraints_v1", &zwp_pointer_constraints_v1_interface, 1);
+        struct wl_region *empty = wl_compositor_create_region(c.compositor);
+        MtPtrCons st;
+        memset(&st, 0, sizeof st);
+        struct zwp_locked_pointer_v1 *lock =
+            zwp_pointer_constraints_v1_lock_pointer(cons, top.surface, ptr, empty,
+                                                    ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+        zwp_locked_pointer_v1_add_listener(lock, &mt_pc_lock_listener, &st);
+        wl_region_destroy(empty);
+        mt_pump(&c, 4);
+        if (st.locked != 0 || pointer_lock_surface(h) != NULL) ok = 0;
+        zwp_locked_pointer_v1_destroy(lock);
+        mt_pump(&c, 4);
+        struct wl_region *r = wl_compositor_create_region(c.compositor);
+        wl_region_add(r, 100, 0, 50, 50);
+        memset(&st, 0, sizeof st);
+        struct zwp_confined_pointer_v1 *conf =
+            zwp_pointer_constraints_v1_confine_pointer(cons, top.surface, ptr, r,
+                                                       ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+        zwp_confined_pointer_v1_add_listener(conf, &mt_pc_confine_listener, &st);
+        wl_region_destroy(r);
+        mt_pump(&c, 6);
+        WmwlPoint pt;
+        if (st.confined != 1) ok = 0;
+        if (!wmwl_pointer_location(handle, &pt) || pt.x != 100 || pt.y != 20) ok = 0;
+        (void)wmwl_test_inject_pointer(handle, 20, 20, 0, 0);
+        mt_pump(&c, 2);
+        if (!wmwl_pointer_location(handle, &pt) || pt.x != 100 || pt.y != 20) ok = 0;
+        zwp_confined_pointer_v1_destroy(conf);
+        mt_pump(&c, 4);
+        if (!c.alive || wl_display_get_error(c.display) != 0) ok = 0;
+        zwp_pointer_constraints_v1_destroy(cons);
+        mt_top_destroy(&top);
+        mt_close(&c);
+    }
+    /* d) lock region containment: a lock with a region does not warp the
+     * pointer in; it activates only once pointer motion enters the region. */
+    {
+        MtClient c;
+        if (!mt_open(h, handle, &c)) return -1;
+        MtTop top;
+        if (!mt_top_create(&c, &top, "pc-lockreg", 0, 0, 200, 200, 0xFF223344u)) { mt_close(&c); return 0; }
+        struct wl_pointer *ptr = wl_seat_get_pointer(c.seat);
+        wl_pointer_add_listener(ptr, &mt_pc_pointer_listener, NULL);
+        mt_pump(&c, 4);
+        wmwl_focus(handle, top.win);
+        (void)wmwl_test_inject_pointer(handle, 20, 20, 0, 0);
+        mt_pump(&c, 4);
+        struct zwp_pointer_constraints_v1 *cons =
+            mt_bind(&c, "zwp_pointer_constraints_v1", &zwp_pointer_constraints_v1_interface, 1);
+        struct wl_region *r = wl_compositor_create_region(c.compositor);
+        wl_region_add(r, 100, 0, 50, 50);
+        MtPtrCons st;
+        memset(&st, 0, sizeof st);
+        struct zwp_locked_pointer_v1 *lock =
+            zwp_pointer_constraints_v1_lock_pointer(cons, top.surface, ptr, r,
+                                                    ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+        zwp_locked_pointer_v1_add_listener(lock, &mt_pc_lock_listener, &st);
+        wl_region_destroy(r);
+        mt_pump(&c, 6);
+        WmwlPoint pt;
+        if (st.locked != 0 || pointer_lock_surface(h) != NULL) ok = 0;
+        if (!wmwl_pointer_location(handle, &pt) || pt.x != 20 || pt.y != 20) ok = 0;
+        (void)wmwl_test_inject_pointer(handle, 120, 10, 0, 0);
+        mt_pump(&c, 4);
+        if (st.locked != 1 || pointer_lock_surface(h) == NULL) ok = 0;
+        if (!wmwl_pointer_location(handle, &pt) || pt.x != 120 || pt.y != 10) ok = 0;
+        zwp_locked_pointer_v1_destroy(lock);
+        mt_pump(&c, 4);
+        if (!c.alive || wl_display_get_error(c.display) != 0) ok = 0;
+        zwp_pointer_constraints_v1_destroy(cons);
+        mt_top_destroy(&top);
+        mt_close(&c);
+    }
+    if (!ok) fprintf(stderr, "instantwm[test]: pointer constraints state failed\n");
+    return ok ? 1 : 0;
+}
+
+typedef struct MtShort {
+    int active, inactive;
+} MtShort;
+
+static void mt_short_active(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *i) {
+    (void)i; ((MtShort *)d)->active++;
+}
+static void mt_short_inactive(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *i) {
+    (void)i; ((MtShort *)d)->inactive++;
+}
+static const struct zwp_keyboard_shortcuts_inhibitor_v1_listener mt_short_listener = {
+    .active = mt_short_active, .inactive = mt_short_inactive,
+};
+
+int32_t wmwl_test_shortcuts_state(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    MtClient c;
+    if (!mt_open(h, handle, &c)) return -1;
+    MtTop top;
+    if (!mt_top_create(&c, &top, "short", 0, 0, 120, 100, 0xFF223344u)) { mt_close(&c); return 0; }
+    struct zwp_keyboard_shortcuts_inhibit_manager_v1 *mgr =
+        mt_bind(&c, "zwp_keyboard_shortcuts_inhibit_manager_v1",
+                &zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1);
+    int ok = mgr != NULL && c.seat != NULL;
+    MtShort st;
+    memset(&st, 0, sizeof st);
+    struct zwp_keyboard_shortcuts_inhibitor_v1 *inh = NULL;
+    if (ok) {
+        inh = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(mgr, top.surface, c.seat);
+        if (inh == NULL) ok = 0;
+        else zwp_keyboard_shortcuts_inhibitor_v1_add_listener(inh, &mt_short_listener, &st);
+    }
+    mt_pump(&c, 6);
+    if (ok && (st.active != 1 || st.inactive != 0)) ok = 0;
+    if (ok) {
+        wmwl_focus(handle, top.win);
+        mt_pump(&c, 4);
+        wmwl_focus(handle, 0);
+        mt_pump(&c, 4);
+        /* focus changes do not emit inactive; inhibitor remains active until
+         * the client destroys it or the compositor deactivates it. */
+        if (st.active != 1 || st.inactive != 0) ok = 0;
+        zwp_keyboard_shortcuts_inhibitor_v1_destroy(inh);
+        mt_pump(&c, 4);
+        if (!c.alive || wl_display_get_error(c.display) != 0) ok = 0;
+    }
+    if (!ok) fprintf(stderr, "instantwm[test]: shortcuts state failed active=%d inactive=%d\n",
+                     st.active, st.inactive);
+    if (mgr != NULL) zwp_keyboard_shortcuts_inhibit_manager_v1_destroy(mgr);
+    mt_top_destroy(&top);
+    mt_close(&c);
+    return ok ? 1 : 0;
+}
+
+typedef struct MtActDone {
+    int done;
+    char token[64];
+} MtActDone;
+
+static void mt_act_done_cb(void *d, void *proxy, const char *token) {
+    (void)proxy;
+    MtActDone *a = d;
+    a->done++;
+    if (token != NULL) snprintf(a->token, sizeof a->token, "%s", token);
+}
+static const struct {
+    void (*done)(void *, void *, const char *);
+} mt_act_done_listener = { mt_act_done_cb };
+
+static struct wl_proxy *mt_act_new_token(MtClient *c, struct wl_proxy *act, MtActDone *done) {
+    memset(done, 0, sizeof *done);
+    struct wl_proxy *tok = wl_proxy_marshal_flags(act, 1, &xdg_activation_token_v1_interface,
+                                                  wl_proxy_get_version(act), 0, NULL);
+    if (tok != NULL)
+        wl_proxy_add_listener(tok, (void (**)(void))&mt_act_done_listener, done);
+    return tok;
+}
+
+static int mt_act_double_commit_case(WmwlHost *h, uint64_t handle, int which, int32_t *rc) {
+    MtClient c;
+    if (!mt_open(h, handle, &c)) return 0;
+    struct wl_proxy *act = mt_bind(&c, "xdg_activation_v1", &xdg_activation_v1_interface, 1);
+    int ok = 0;
+    if (act != NULL) {
+        MtActDone done;
+        struct wl_proxy *tok = mt_act_new_token(&c, act, &done);
+        struct wl_surface *surf = wl_compositor_create_surface(c.compositor);
+        if (tok != NULL && surf != NULL) {
+            wl_proxy_marshal_flags(tok, 3, NULL, wl_proxy_get_version(tok), 0);
+            mt_pump(&c, 4);
+            if (done.done != 1 || done.token[0] == 0) {
+                ok = 0;
+            } else {
+                if (which == 0) {
+                    wl_proxy_marshal_flags(tok, 3, NULL, wl_proxy_get_version(tok), 0);
+                } else if (which == 1) {
+                    wl_proxy_marshal_flags(tok, 1, NULL, wl_proxy_get_version(tok), 0, "app");
+                } else if (which == 2) {
+                    wl_proxy_marshal_flags(tok, 0, NULL, wl_proxy_get_version(tok), 0,
+                                           1u, c.seat);
+                } else {
+                    wl_proxy_marshal_flags(tok, 2, NULL, wl_proxy_get_version(tok), 0, surf);
+                }
+                ok = mt_td_error_seen(&c, &xdg_activation_token_v1_interface,
+                                      XDG_ACTIVATION_TOKEN_V1_ERROR_ALREADY_USED);
+            }
+        }
+        if (surf != NULL) wl_surface_destroy(surf);
+        if (act != NULL) wl_proxy_destroy(act);
+    }
+    mt_close(&c);
+    if (ok) *rc = 1;
+    return ok;
+}
+
+int32_t wmwl_test_activation_double_commit(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    int32_t rc = 0;
+    for (int which = 0; which < 4; which++) {
+        if (!mt_act_double_commit_case(h, handle, which, &rc)) {
+            fprintf(stderr, "instantwm[test]: activation double/after-commit case %d failed\n", which);
+            return 0;
+        }
+    }
+    return rc == 1 ? 1 : 0;
 }

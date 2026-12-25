@@ -172,9 +172,68 @@ static void commit_timer_arm(WmwlSurface *s) {
     wl_event_source_timer_update(s->commit_timer, (int)wait_ms);
 }
 
+/* Commit-time wp_viewport validation. Uses the state that this commit would
+ * apply (pending latches, or a pending destroy reset) and the buffer attached
+ * for this commit (surface_attach_req stores it in s->buffer before commit;
+ * a held fifo/timing commit still validates the attached buffer). Returns 1
+ * when valid, 0 after posting the protocol error. */
+static int viewport_validate_commit(WmwlSurface *s) {
+    if (s == NULL || s->viewport_res == NULL) return 1;
+    int src_set = s->vp_src_set;
+    double sx = s->vp_src_x, sy = s->vp_src_y;
+    double sw = s->vp_src_w, sh = s->vp_src_h;
+    int dst_set = s->vp_dst_set;
+    if (s->vp_pending_reset) {
+        src_set = 0;
+        dst_set = 0;
+    } else {
+        if (s->vp_pending_src) {
+            src_set = s->vp_psrc_valid;
+            if (src_set) {
+                sx = s->vp_psrc_x; sy = s->vp_psrc_y;
+                sw = s->vp_psrc_w; sh = s->vp_psrc_h;
+            }
+        }
+        if (s->vp_pending_dst) dst_set = s->vp_pdst_valid;
+    }
+    if (!src_set) return 1;
+    WmwlViewportRes *v = wl_resource_get_user_data(s->viewport_res);
+    if (v == NULL || v->resource == NULL) return 1;
+    /* Fractional source width/height require an explicit destination size. */
+    if (!dst_set) {
+        int64_t iw = (int64_t)sw;
+        int64_t ih = (int64_t)sh;
+        if ((double)iw != sw || (double)ih != sh) {
+            wl_resource_post_error(v->resource, WP_VIEWPORT_ERROR_BAD_SIZE,
+                                   "fractional source size requires destination size");
+            return 0;
+        }
+    }
+    /* NULL wl_buffer has no content and never raises out_of_buffer. Source
+     * coordinates are in surface-local space after buffer transform + scale. */
+    if (s->buffer == NULL) return 1;
+    int32_t bw = s->bw > 0 ? s->bw : 0;
+    int32_t bh = s->bh > 0 ? s->bh : 0;
+    int32_t swaps = s->buffer_transform == 1 || s->buffer_transform == 3
+                 || s->buffer_transform == 5 || s->buffer_transform == 7;
+    int32_t tw = swaps ? bh : bw;
+    int32_t th = swaps ? bw : bh;
+    int32_t sc = surface_scale(s);
+    int32_t extent_w = tw / sc;
+    int32_t extent_h = th / sc;
+    if (extent_w < 1) extent_w = 1;
+    if (extent_h < 1) extent_h = 1;
+    if (sx + sw > (double)extent_w + 1e-9 || sy + sh > (double)extent_h + 1e-9) {
+        wl_resource_post_error(v->resource, WP_VIEWPORT_ERROR_OUT_OF_BUFFER,
+                               "source rectangle outside buffer");
+        return 0;
+    }
+    return 1;
+}
+
 /* Called at the top of wl_surface.commit (before the buffer switch is
  * decided): latches viewport/alpha/content-type and decides whether this
- * commit's buffer must be held. Returns 1 when held. */
+ * commit's buffer must be held. Returns 1 when held, -1 on protocol error. */
 int surface_ext_commit(WmwlSurface *s) {
     WmwlHost *h = s->host;
 
@@ -188,6 +247,7 @@ int surface_ext_commit(WmwlSurface *s) {
         wl_resource_destroy(fb->resource);
     }
 
+    if (!viewport_validate_commit(s)) return -1;
     if (s->vp_pending_reset) {
         s->vp_pending_reset = 0;
         s->vp_src_set = 0;

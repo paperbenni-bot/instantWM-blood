@@ -9,6 +9,48 @@
 #include "wayland_host.h"
 /* Defined with the popup machinery in the xdg section. */
 static void popup_reactive_update(WmwlHost *h, WmwlSurface *root);
+/* wayland_input_ext.c: focus/configure transitions re-evaluate lock/confine. */
+void pointer_constraint_focus_changed(WmwlHost *h);
+
+/* Track live xdg_wm_base resources by client so errors defined on the
+ * xdg_wm_base interface (e.g. not_the_topmost_popup) can be posted on the
+ * wm_base object even when the offending request arrived on an xdg_popup. */
+typedef struct WmwlWmBaseRes {
+    struct wl_list link;
+    struct wl_resource *resource;
+    struct wl_client *client;
+} WmwlWmBaseRes;
+
+static struct wl_list g_wm_bases;
+static int g_wm_bases_ready;
+
+static void wm_base_list_ensure(void) {
+    if (!g_wm_bases_ready) {
+        wl_list_init(&g_wm_bases);
+        g_wm_bases_ready = 1;
+    }
+}
+
+static struct wl_resource *wm_base_for_client(struct wl_client *client) {
+    if (client == NULL) return NULL;
+    wm_base_list_ensure();
+    WmwlWmBaseRes *b;
+    wl_list_for_each(b, &g_wm_bases, link) {
+        if (b->client == client && b->resource != NULL) return b->resource;
+    }
+    return NULL;
+}
+
+static void xdg_wm_base_resource_destroy(struct wl_resource *res) {
+    wm_base_list_ensure();
+    WmwlWmBaseRes *b, *tmp;
+    wl_list_for_each_safe(b, tmp, &g_wm_bases, link) {
+        if (b->resource != res) continue;
+        wl_list_remove(&b->link);
+        free(b);
+        return;
+    }
+}
 
 void toplevel_configure_send(WmwlSurface *s) {
     WmwlHost *h = s->host;
@@ -21,6 +63,33 @@ void toplevel_configure_send(WmwlSurface *s) {
     if (s->state_fullscreen) { st = wl_array_add(&states, sizeof *st); if (st) *st = XDG_TOPLEVEL_STATE_FULLSCREEN; }
     if (s->state_maximized_v && s->state_maximized_h) { st = wl_array_add(&states, sizeof *st); if (st) *st = XDG_TOPLEVEL_STATE_MAXIMIZED; }
     if (s->state_activated) { st = wl_array_add(&states, sizeof *st); if (st) *st = XDG_TOPLEVEL_STATE_ACTIVATED; }
+    /* v4 configure_bounds and v5 wm_capabilities must precede toplevel
+     * configure. The globals in this host currently advertise v2
+     * (wayland_core.c display_setup), so these are version-gated and become
+     * active when xdg_wm_base is bumped to v5. */
+    uint32_t tl_version = wl_resource_get_version(s->xdg_toplevel);
+    if (tl_version >= 4u) {
+        int32_t bw = 0, bh = 0;
+        wmwl_output_logical_size(h, &bw, &bh);
+        xdg_toplevel_send_configure_bounds(s->xdg_toplevel,
+                                           bw > 0 ? bw : 0, bh > 0 ? bh : 0);
+    }
+    if (tl_version >= 5u) {
+        struct wl_array caps;
+        wl_array_init(&caps);
+        uint32_t *cap;
+        /* Maximize, fullscreen and minimize requests are forwarded to the
+         * WM. Window menu is not advertised while show_window_menu is a
+         * no-op. */
+        cap = wl_array_add(&caps, sizeof *cap);
+        if (cap != NULL) *cap = XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE;
+        cap = wl_array_add(&caps, sizeof *cap);
+        if (cap != NULL) *cap = XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN;
+        cap = wl_array_add(&caps, sizeof *cap);
+        if (cap != NULL) *cap = XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE;
+        xdg_toplevel_send_wm_capabilities(s->xdg_toplevel, &caps);
+        wl_array_release(&caps);
+    }
     xdg_toplevel_send_configure(s->xdg_toplevel, w, ht, &states);
     wl_array_release(&states);
     uint32_t serial = wl_display_next_serial(h->display);
@@ -30,6 +99,7 @@ void toplevel_configure_send(WmwlSurface *s) {
     s->configure_w = w;
     s->configure_h = ht;
     popup_reactive_update(h, s);
+    pointer_constraint_focus_changed(h);
 }
 
 void popup_grab_forget(WmwlHost *h, WmwlSurface *s);
@@ -192,8 +262,31 @@ static void xdg_toplevel_resource_destroy(struct wl_resource *res) {
     }
 }
 
+static int popup_has_child_popup(WmwlHost *h, WmwlSurface *parent) {
+    if (h == NULL || parent == NULL) return 0;
+    WmwlSurface *s;
+    wl_list_for_each(s, &h->surfaces, link) {
+        if (s == parent || s->xdg_popup == NULL) continue;
+        WmwlSurface *cur = s->popup_parent;
+        int guard = 0;
+        while (cur != NULL && guard++ < 4096) {
+            if (cur == parent) return 1;
+            cur = cur->popup_parent;
+        }
+    }
+    return 0;
+}
+
 static void xdg_popup_destroy_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s != NULL && popup_has_child_popup(s->host, s)) {
+        struct wl_resource *wm_base = wm_base_for_client(wl_resource_get_client(res));
+        wl_resource_post_error(wm_base != NULL ? wm_base : res,
+                               XDG_WM_BASE_ERROR_NOT_THE_TOPMOST_POPUP,
+                               "popup is not the topmost popup");
+        return;
+    }
     wl_resource_destroy(res);
 }
 
@@ -206,10 +299,10 @@ void popup_place(WmwlSurface *s) {
     WmwlRect target;
     /* Usable area in the parent surface's coordinate space: popup geometry is
      * parent-relative, so translate the output rect by the parent's origin. */
-    target.x = -p->sx;
-    target.y = -p->sy;
-    target.w = h->width;
-    target.h = h->height;
+    target.x = layer_clamp_coord(-(int64_t)p->sx);
+    target.y = layer_clamp_coord(-(int64_t)p->sy);
+    target.w = h->width > 0 ? h->width : 1;
+    target.h = h->height > 0 ? h->height : 1;
     WmwlRect geo = positioner_solve(s->positioner, target);
     s->popup_x = geo.x;
     s->popup_y = geo.y;
@@ -217,19 +310,27 @@ void popup_place(WmwlSurface *s) {
     s->popup_h = geo.h > 0 ? geo.h : 1;
     s->sw = s->popup_w;
     s->sh = s->popup_h;
-    s->sx = p->sx + geo.x;
-    s->sy = p->sy + geo.y;
+    s->sx = layer_clamp_coord((int64_t)p->sx + (int64_t)geo.x);
+    s->sy = layer_clamp_coord((int64_t)p->sy + (int64_t)geo.y);
 }
 
-void popup_configure_send(WmwlSurface *s) {
+static void popup_configure_send_with_token(WmwlSurface *s, int has_token, uint32_t token) {
     if (s->xdg_popup == NULL || s->xdg_surface == NULL) return;
+    int32_t w = s->sw > 0 ? s->sw : 1;
+    int32_t ht = s->sh > 0 ? s->sh : 1;
+    if (has_token && wl_resource_get_version(s->xdg_popup) >= 3)
+        xdg_popup_send_repositioned(s->xdg_popup, token);
     xdg_popup_send_configure(s->xdg_popup, s->popup_x, s->popup_y,
-                             (uint32_t)s->sw, (uint32_t)s->sh);
+                             (uint32_t)w, (uint32_t)ht);
     uint32_t serial = wl_display_next_serial(s->host->display);
     xdg_surface_send_configure(s->xdg_surface, serial);
     s->configure_serial = serial;
     surface_track_configure(s, serial);
     s->popup_configured = 1;
+}
+
+void popup_configure_send(WmwlSurface *s) {
+    popup_configure_send_with_token(s, 0, 0);
 }
 
 static WmwlSurface *popup_root(WmwlSurface *s) {
@@ -339,6 +440,7 @@ void popup_grab_end(WmwlHost *h, int dismissed) {
     h->popup_grab_seat = NULL;
     keyboard_focus_update(h);
     pointer_focus_update(h, 0);
+    pointer_constraint_focus_changed(h);
 }
 
 void popup_grab_forget(WmwlHost *h, WmwlSurface *s) {
@@ -356,6 +458,7 @@ void popup_grab_forget(WmwlHost *h, WmwlSurface *s) {
     }
     keyboard_focus_update(h);
     pointer_focus_update(h, 0);
+    pointer_constraint_focus_changed(h);
 }
 
 static void popup_dismiss(WmwlSurface *s) {
@@ -395,7 +498,11 @@ static void popup_reactive_update(WmwlHost *h, WmwlSurface *root) {
         if (popup_root(s) != root) continue;
         if (!s->positioner.reactive) continue;
         popup_place(s);
-        if (s->popup_configured) popup_configure_send(s);
+        /* Popup configure may be resent after the initial configure only
+         * with xdg-shell v3 (reposition/reactive); v2 clients get it once. */
+        if (s->popup_configured && s->xdg_popup != NULL
+            && wl_resource_get_version(s->xdg_popup) >= 3)
+            popup_configure_send(s);
     }
 }
 
@@ -425,18 +532,29 @@ static void srv_xdg_popup_grab(struct wl_client *client, struct wl_resource *res
     s->popup_grabbed = 1;
     keyboard_focus_update(h);
     pointer_focus_update(h, 0);
+    pointer_constraint_focus_changed(h);
 }
 
 static void srv_xdg_popup_reposition(struct wl_client *client, struct wl_resource *res,
                                 struct wl_resource *positioner, uint32_t token) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s == NULL) return;
+    if (s == NULL || wl_resource_get_version(res) < 3) return;
     WmwlPositioner *pos = positioner != NULL ? wl_resource_get_user_data(positioner) : NULL;
-    if (pos != NULL) s->positioner = *pos;
+    if (pos == NULL || pos->width <= 0 || pos->height <= 0
+        || pos->anchor_w <= 0 || pos->anchor_h <= 0) {
+        wl_resource_post_error(res, XDG_WM_BASE_ERROR_INVALID_POSITIONER,
+                               "incomplete positioner");
+        return;
+    }
+    if (!s->popup_configured || s->popup_parent == NULL) {
+        wl_resource_post_error(res, XDG_WM_BASE_ERROR_INVALID_SURFACE_STATE,
+                               "popup is not mapped");
+        return;
+    }
+    s->positioner = *pos;
     popup_place(s);
-    popup_configure_send(s);
-    if (wl_resource_get_version(res) >= 3) xdg_popup_send_repositioned(res, token);
+    popup_configure_send_with_token(s, 1, token);
 }
 
 static const struct xdg_popup_interface xdg_popup_impl = {
@@ -633,23 +751,33 @@ static uint32_t positioner_invert_y(uint32_t v) {
     return v;
 }
 
-static WmwlRect positioner_geometry(const WmwlPositioner *p) {
-    WmwlRect geo;
-    geo.x = p->offset_x;
-    geo.y = p->offset_y;
-    geo.w = p->width;
-    geo.h = p->height;
+typedef struct PositionerGeo64 {
+    int64_t x, y, w, h;
+} PositionerGeo64;
 
-    int32_t ax;
-    if (positioner_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_LEFT)) ax = p->anchor_x;
-    else if (positioner_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_RIGHT)) ax = p->anchor_x + p->anchor_w;
-    else ax = p->anchor_x + p->anchor_w / 2;
-    int32_t ay;
-    if (positioner_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_TOP)) ay = p->anchor_y;
-    else if (positioner_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_BOTTOM)) ay = p->anchor_y + p->anchor_h;
-    else ay = p->anchor_y + p->anchor_h / 2;
-    geo.x += ax;
-    geo.y += ay;
+static int32_t positioner_clamp_i32(int64_t value) {
+    if (value > (int64_t)INT32_MAX) return INT32_MAX;
+    if (value < (int64_t)INT32_MIN) return INT32_MIN;
+    return (int32_t)value;
+}
+
+static PositionerGeo64 positioner_geometry64(const WmwlPositioner *p) {
+    PositionerGeo64 geo;
+    geo.w = (int64_t)p->width;
+    geo.h = (int64_t)p->height;
+
+    int64_t ax;
+    if (positioner_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_LEFT)) ax = (int64_t)p->anchor_x;
+    else if (positioner_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_RIGHT))
+        ax = (int64_t)p->anchor_x + (int64_t)p->anchor_w;
+    else ax = (int64_t)p->anchor_x + (int64_t)p->anchor_w / 2;
+    int64_t ay;
+    if (positioner_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_TOP)) ay = (int64_t)p->anchor_y;
+    else if (positioner_has_edge(p->anchor, XDG_POSITIONER_ANCHOR_BOTTOM))
+        ay = (int64_t)p->anchor_y + (int64_t)p->anchor_h;
+    else ay = (int64_t)p->anchor_y + (int64_t)p->anchor_h / 2;
+    geo.x = (int64_t)p->offset_x + ax;
+    geo.y = (int64_t)p->offset_y + ay;
 
     if (positioner_has_edge(p->gravity, XDG_POSITIONER_GRAVITY_TOP)) geo.y -= geo.h;
     else if (!positioner_has_edge(p->gravity, XDG_POSITIONER_GRAVITY_BOTTOM)) geo.y -= geo.h / 2;
@@ -658,24 +786,52 @@ static WmwlRect positioner_geometry(const WmwlPositioner *p) {
     return geo;
 }
 
+static WmwlRect positioner_rect_from64(PositionerGeo64 geo) {
+    WmwlRect out;
+    out.x = positioner_clamp_i32(geo.x);
+    out.y = positioner_clamp_i32(geo.y);
+    out.w = positioner_clamp_i32(geo.w);
+    out.h = positioner_clamp_i32(geo.h);
+    return out;
+}
+
+static WmwlRect positioner_geometry(const WmwlPositioner *p) {
+    return positioner_rect_from64(positioner_geometry64(p));
+}
+
+static void positioner_offsets64(PositionerGeo64 target, PositionerGeo64 popup,
+                                 int64_t *left, int64_t *right,
+                                 int64_t *top, int64_t *bottom) {
+    *left = target.x - popup.x;
+    *right = (popup.x + popup.w) - (target.x + target.w);
+    *top = target.y - popup.y;
+    *bottom = (popup.y + popup.h) - (target.y + target.h);
+}
+
 /* Positioner geometry constrained to `target` (parent-relative usable area):
- * flip, then slide, then resize, per the protocol's declared precedence. */
-static WmwlRect positioner_solve(WmwlPositioner p, WmwlRect target) {
+ * flip, then slide, then resize, per the protocol's declared precedence.
+ * All intermediate arithmetic is int64 so attacker-controlled INT32 extrema
+ * (anchor rect, offset, size, target) cannot wrap; results are clamped to
+ * int32 for the protocol output. */
+static WmwlRect positioner_solve(WmwlPositioner p, WmwlRect target_in) {
     WmwlPositioner cur = p;
-    WmwlRect geo = positioner_geometry(&cur);
-    int32_t off_l = target.x - geo.x;
-    int32_t off_r = (geo.x + geo.w) - (target.x + target.w);
-    int32_t off_t = target.y - geo.y;
-    int32_t off_b = (geo.y + geo.h) - (target.y + target.h);
+    PositionerGeo64 target;
+    target.x = (int64_t)target_in.x;
+    target.y = (int64_t)target_in.y;
+    target.w = (int64_t)target_in.w;
+    target.h = (int64_t)target_in.h;
+    PositionerGeo64 geo = positioner_geometry64(&cur);
+    int64_t off_l, off_r, off_t, off_b;
+    positioner_offsets64(target, geo, &off_l, &off_r, &off_t, &off_b);
 
     if ((off_l > 0 || off_r > 0)
         && (cur.constraint & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X)) {
         WmwlPositioner flipped = cur;
         flipped.anchor = positioner_invert_x(cur.anchor);
         flipped.gravity = positioner_invert_x(cur.gravity);
-        WmwlRect ng = positioner_geometry(&flipped);
-        int32_t nl = target.x - ng.x;
-        int32_t nr = (ng.x + ng.w) - (target.x + target.w);
+        PositionerGeo64 ng = positioner_geometry64(&flipped);
+        int64_t nl, nr, nt, nb;
+        positioner_offsets64(target, ng, &nl, &nr, &nt, &nb);
         if (nl <= 0 && nr <= 0) {
             cur = flipped;
             geo = ng;
@@ -689,9 +845,9 @@ static WmwlRect positioner_solve(WmwlPositioner p, WmwlRect target) {
         WmwlPositioner flipped = cur;
         flipped.anchor = positioner_invert_y(cur.anchor);
         flipped.gravity = positioner_invert_y(cur.gravity);
-        WmwlRect ng = positioner_geometry(&flipped);
-        int32_t nt = target.y - ng.y;
-        int32_t nb = (ng.y + ng.h) - (target.y + target.h);
+        PositionerGeo64 ng = positioner_geometry64(&flipped);
+        int64_t nl, nr, nt, nb;
+        positioner_offsets64(target, ng, &nl, &nr, &nt, &nb);
         if (nt <= 0 && nb <= 0) {
             cur = flipped;
             geo = ng;
@@ -704,16 +860,14 @@ static WmwlRect positioner_solve(WmwlPositioner p, WmwlRect target) {
         && (cur.constraint & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X)) {
         if (off_l > 0) geo.x += off_l;
         else if (off_r > 0) geo.x -= off_r < -off_l ? off_r : -off_l;
-        off_l = target.x - geo.x;
-        off_r = (geo.x + geo.w) - (target.x + target.w);
+        positioner_offsets64(target, geo, &off_l, &off_r, &off_t, &off_b);
     }
 
     if ((off_t > 0 || off_b > 0)
         && (cur.constraint & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y)) {
         if (off_t > 0) geo.y += off_t;
         else if (off_b > 0) geo.y -= off_b < -off_t ? off_b : -off_t;
-        off_t = target.y - geo.y;
-        off_b = (geo.y + geo.h) - (target.y + target.h);
+        positioner_offsets64(target, geo, &off_l, &off_r, &off_t, &off_b);
     }
 
     if (cur.constraint & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X) {
@@ -726,7 +880,10 @@ static WmwlRect positioner_solve(WmwlPositioner p, WmwlRect target) {
         if (off_b > 0 && off_b < geo.h) geo.h -= off_b;
     }
 
-    return geo;
+    WmwlRect out = positioner_rect_from64(geo);
+    if (out.w < 1) out.w = 1;
+    if (out.h < 1) out.h = 1;
+    return out;
 }
 
 static WmwlPositioner *positioner_of(struct wl_resource *res) {
@@ -899,7 +1056,15 @@ void xdg_wm_base_bind(struct wl_client *client, void *data, uint32_t version, ui
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(res, &xdg_wm_base_impl, NULL, NULL);
+    wm_base_list_ensure();
+    WmwlWmBaseRes *b = calloc(1, sizeof *b);
+    if (b != NULL) {
+        b->resource = res;
+        b->client = client;
+        wl_list_insert(&g_wm_bases, &b->link);
+    }
+    wl_resource_set_implementation(res, &xdg_wm_base_impl, NULL,
+                                   xdg_wm_base_resource_destroy);
 }
 
 /* --- input from the parent seat --- */

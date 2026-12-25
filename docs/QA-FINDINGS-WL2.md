@@ -616,3 +616,127 @@ new `backend/wayland_cursor_tests.blood`; docs only otherwise. The main
   focus leave falls back to shape, re-enter re-shows the last stored client
   cursor even without a fresh set_cursor (new set_cursor calls still require
   the new enter serial).
+
+## Protocol semantic residuals wave (branch `wt/proto4`, base `4eb4e1c`)
+
+Worktree `/home/benjamin/stuff/.worktrees/proto4`; all Blood commands used
+`--db /home/benjamin/stuff/instantWM-blood/.blood` and
+`TMPDIR=/home/benjamin/stuff/.tmp`. Edited only owned files:
+`wayland_surface.c`, `wayland_desktop_ext.c`, `wayland_xdg.c`,
+`wayland_desktop.c`, `wayland_extra.c`, `wayland_input_ext.c`,
+`backend/wayland.blood`, `wayland_more_protocol_tests.c`,
+`backend/protocol_more_tests.blood`, `PROTOCOLS.md`,
+`docs/ADVERSARIAL-WAYLAND.md`, `PARITY.md`,
+`docs/RUST-PARITY-AUDIT-2.md`, and this file. `wayland_host.h`,
+`wayland_core.c`, `wayland_input.c`, `wayland_render.c`, `wayland_hostwin.c`
+and all other unowned files were not modified.
+
+### Fixed
+
+- **Buffer-transform fallback logical size:** `wayland_surface.c`
+  `surface_logical_w/h` now swap buffer dimensions for transforms 1/3/5/7
+  before dividing by buffer scale when no xdg window geometry is set (explicit
+  geometry still wins). Native test covers 90/270/flipped 90/270, 180, invalid
+  transform, scale 2 and geometry override.
+- **Viewport advanced validation:** `wayland_desktop_ext.c` validates viewport
+  state at commit: `out_of_buffer` when source exceeds the transformed/scaled
+  non-NULL buffer extent (including a later smaller-buffer commit), `bad_size`
+  for fractional source width/height without destination, NULL buffer skips
+  `out_of_buffer`, viewport-destroy reset discards pending invalid state.
+  Native tests use fresh clients for each protocol error and verify valid
+  fractional-with-destination and reset states.
+- **Positioner overflow:** `wayland_xdg.c` and `backend/wayland.blood` solve
+  and geometry use i64 intermediates with clamped int32 outputs; solve keeps
+  width/height >= 1; `popup_place`/`popup_configure_send` clamp coordinates and
+  sizes. Cross-check grid extended to 1296 INT32_MIN/MAX cases; live extreme
+  popup configures stay positive.
+- **xdg-shell error/reposition/events:** `not_the_topmost_popup` on
+  `xdg_popup.destroy` with a live child popup (posted on the client's
+  `xdg_wm_base`), `reposition` positioner/mapped validation and
+  `repositioned`-before-`configure` ordering, reactive resend gated to v3,
+  version-gated v4 `configure_bounds` (logical output bounds) and v5
+  `wm_capabilities` (maximize/fullscreen/minimize; window_menu omitted while
+  show_window_menu is a no-op).
+- **Layer-shell set_layer:** double-buffered side table applied on
+  `wl_surface.commit` by `layer_surface_commit` (called from
+  `wayland_surface.c`), moving mapped surfaces between layer lists and
+  re-placing.
+- **Pointer constraints state machine:** private per-constraint linked state
+  defers `locked`/`confined` until focus + pointer focus + region containment
+  (confinement may warp into its non-empty region; locks require actual
+  containment without warp), deactivates on focus/pointer/region loss with
+  `unlocked`/`unconfined`, makes oneshot constraints defunct/replaceable,
+  latches non-NULL `set_region` on commit via `pointer_constraint_commit`, and
+  emits `unlocked`/`unconfined` on surface destruction while keeping the
+  resource inert for later destroy.
+- **xdg-activation:** second `commit` and `set_serial`/`set_app_id`/
+  `set_surface` after commit post `already_used` (matching Smithay/Rust).
+- **Shortcuts-inhibit:** emits `active` on inhibitor creation (matching Rust
+  `new_inhibitor`).
+- New native tests (9) in `backend/protocol_more_tests.blood` /
+  `wayland_more_protocol_tests.c`; existing Wayland protocol (135) and
+  adversarial (17) test files still pass.
+
+### Deferred / core-blocked / UX (honest residuals)
+
+- **`xdg_wm_base` version bump (v3 reposition and v4/v5 events unreachable):**
+  blocked on unowned `wayland_core.c:536` (`display_setup`) which creates the
+  global at version `2`. Exact patch:
+  `wl_global_create(h->display, &xdg_wm_base_interface, 5, h, xdg_wm_base_bind)`
+  (change `2` to `5`). Handler code for reposition ordering/validation and
+  configure_bounds/wm_capabilities is version-gated and ready; current v2
+  advertised behavior remains per spec (no second popup configure at v2).
+- **`zwlr_layer_shell_v1` version bump (`set_layer` request rejected by
+  libwayland-server at v1):** blocked on unowned `wayland_core.c:537`
+  (`display_setup`) which creates the global at version `1`. Exact patch:
+  `wl_global_create(h->display, &zwlr_layer_shell_v1_interface, 4, h, layer_shell_bind)`
+  (change `1` to `4`; XML supports v4 and on-demand keyboard interactivity is
+  already handled). Native test exercises the real opcode when advertised
+  version >= 2 and otherwise calls the same handler through
+  `wmwl_test_layer_set_layer_request`. Layer `set_size(0, h)` leniency is
+  preserved intentionally (strict `invalid_size` would break existing
+  `tc_layer_map`/instantmenu-style bootstraps; policy/UX decision documented).
+- **Pointer constraints:** `set_region(NULL)` applies immediately rather than
+  on next commit to keep the existing adversarial regression (which sends
+  `set_region(NULL)` without a commit) green; non-NULL regions are
+  double-buffered. `set_cursor_position_hint` is stored but not double-buffered
+  or applied on unlock. Activation uses protocol-permitted warp for
+  confinement; locks with regions activate only on containment.
+- **Shortcuts-inhibit:** no `inactive` event is emitted because there is no
+  host user-recovery/deactivation path that restores shortcuts while the
+  inhibitor resource lives (focus loss/unmap/surface destruction do not emit
+  `inactive` per protocol); `seat` is ignored (single logical seat). Existing
+  menu/overview inhibited-key suppression policy is unchanged (UX question).
+- **Positioner failing-before note:** the old i32 `anchor_x + anchor_w` /
+  offset / overflow arithmetic could wrap signed values on INT32 extrema; the
+  new cross-check grid asserts clamped i64 parity and positive w/h.
+
+### Failing-before evidence
+
+Temporary behavior-disable (source restored afterwards; log
+`/home/benjamin/stuff/.tmp/proto4-failing-before.log`) disabled 7 fixes and ran
+`backend/protocol_more_tests.blood` release native:
+`picked=22 executed=22 passed=15 failed=7`. Failing cases: activation token
+after-commit case 0, buffer-transform logical size, layer set_layer buffering,
+non-topmost popup destroy error, pointer constraints state, shortcuts active
+event (`active=0`), viewport advanced validation. Positioner extreme tests
+remained green because their code was not disabled in that run; the old i32
+overflow is covered by the new 1296-case INT32_MIN/MAX cross-check grid and
+live extreme popup test.
+
+### Final validation (`wt/proto4`)
+
+- `blood check`: **ok**; `blood lint` only pre-existing
+  `layout/arrange.blood:538` clone warnings.
+- Focused `backend/protocol_more_tests.blood`: 22/22 passed (native release).
+- Existing `backend/wayland_tests.blood`: 135/135 passed;
+  `backend/adversarial_wayland_tests.blood`: 17/17 passed.
+- Full VM (`blood test --engine vm`): picked=1498, executed=975, passed=975,
+  failed=0, skipped=0, refused=523 (exit status 2 expected; log
+  `/home/benjamin/stuff/.tmp/proto4-vm-full.log`).
+- Full native release under Xvfb:
+  picked=1498, executed=1486, passed=1486, failed=0, skipped=0, refused=12
+  (exit status 2 expected; log `/home/benjamin/stuff/.tmp/proto4-native-full.log`).
+- Release build: `ok: built instantwm.main -> instantwm` (first attempt hit a
+  shared-store concurrent ownership race; retry succeeded, log
+  `/home/benjamin/stuff/.tmp/proto4-build.log`).
