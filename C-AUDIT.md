@@ -33,11 +33,18 @@ trace in `wayland_tests.c` also exercises buffer identity, delayed commits and
 the stacking list. Comparing two paths that share the same planner can catch
 wiring errors, but only the independent expectations check the rule itself.
 
+## Scene targeting
+
+The native pointer, drag and border queries share a reverse walk of live
+Wayland lists. The [Blood reference](instantwm/backend/wayland_scene.blood)
+assigns each root a paint pass and an order within it. Native tests compare
+the two on a grid, including overlapping bars and a popup over a window.
+A separate client test in `wayland_subsurface_tests.c` checks child-local
+events. The flat snapshot cannot represent child trees or input regions.
+Keeping list traversal in the host avoids copying a scene on every motion.
+
 ## Remaining candidates
 
-- Scene hit testing. Compare `backend/wayland_scene.blood` with the actual
-  surface traversal in `wayland_core.c`. Avoid copying a full scene across
-  the ABI for each pointer event. Measure the cost before moving traversal.
 - XWayland. Several host policies already call `backend/xwayland.blood`.
   Separate fallback implementations used as test oracles from production
   code when all initialization paths install the Blood callbacks.

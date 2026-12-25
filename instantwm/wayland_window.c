@@ -178,7 +178,7 @@ int32_t wmwl_raise(uint64_t handle, uint32_t win) {
     }
     if (!wl_list_empty(&s->link_popup)) {
         wl_list_remove(&s->link_popup);
-        wl_list_insert(&h->popups, &s->link_popup);
+        wl_list_insert(h->popups.prev, &s->link_popup);
     }
     mark_dirty(h);
     return 1;

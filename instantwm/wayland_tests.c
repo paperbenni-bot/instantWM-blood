@@ -4195,6 +4195,8 @@ int32_t wmwl_test_scene_build(uint64_t handle) {
     if (c->compositor == NULL || c->xdg == NULL || c->layer_shell == NULL || c->shm == NULL) return 0;
     uint32_t bar = wmwl_create_bar(handle, 0, 0, h->width, 10);
     if (bar == 0) return 0;
+    uint32_t upper_bar = wmwl_create_bar(handle, 0, 0, 8, 8);
+    if (!upper_bar || window_at(h, 4, 4) != upper_bar || window_at(h, 8, 4) != bar) return 0;
     /* Background and bottom layers; top and overlay layers sit below the bar
      * after the per-tick arrangement, and a second overlay is mapped later so
      * the tail of that layer list is on top. */
@@ -4232,6 +4234,18 @@ int32_t wmwl_test_scene_build(uint64_t handle) {
     if (!tc_attach_commit(c, psurf, 16, 16)) return 0;
     tc_pump(c, 4);
     if (wl_list_empty(&h->popups)) return 0;
+    /* Put the live popup across B's left border below every upper layer.
+     * Assert the actual receiver independently of the snapshot model. */
+    WmwlSurface *popup = wl_container_of(h->popups.prev, popup, link_popup);
+    WmwlSurface *top = surface_by_id(h, b.win);
+    if (!top) return 0;
+    popup->sx = 40;
+    popup->sy = 30;
+    top->border_w = 2;
+    if (wmwl_border_ring_surface_at(h, 19, 38) != top || surface_at(h, 24, 38) != top) return 0;
+    popup->sx = 16;
+    if (surface_at(h, 24, 38) != popup || drag_target_surface_at(h, 24, 38) != popup
+        || wmwl_border_ring_surface_at(h, 19, 38) != NULL) return 0;
     return 1;
 }
 
