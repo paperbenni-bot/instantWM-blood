@@ -48,14 +48,29 @@ fn weight_sum(children: Vec<WeightedNode>) -> f64 {
     total
 }
 
-/// Normalize weights to sum 1 (non-positive/non-finite weights become tiny).
+fn split_weight(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 { value } else { 0.000001 }
+}
+
+/// Sanitize before summing so the numerator and denominator use the same
+/// weights. Rescale overflowing totals before dividing.
 fn normalized(move children: Vec<WeightedNode>) -> Vec<WeightedNode> {
+    let total = 0.0
+    let largest = 0.0
+    for child in children.view_of() {
+        let weight = split_weight(child.weight)
+        total += weight
+        if weight > largest { largest = weight }
+    }
+    let scale = if total.is_finite() { 1.0 } else { largest }
+    if scale != 1.0 {
+        total = 0.0
+        for child in children.view_of() { total += split_weight(child.weight) / scale }
+    }
     let out: Vec<WeightedNode> = []
-    let total = weight_sum(children.clone())
-    for c in move children {
-        let w = if c.weight > 0.0 && c.weight == c.weight { c.weight } else { 0.000001 }
-        let nw = if total > 0.0 { w / total } else { w }
-        out.push(WeightedNode { node: c.node, weight: nw })
+    for child in move children {
+        let weight = split_weight(child.weight) / scale / total
+        out.push(WeightedNode { node: child.node, weight })
     }
     out
 }
@@ -106,7 +121,7 @@ pub fn Node.contains(n: Node, win: u32) -> bool {
         .Window(w) => w == win,
         .Split { children, .. } => {
             for c in children.view_of() {
-                if Node.contains(c.node.clone(), win) { return true }
+                if Node.contains(c.node, win) { return true }
             }
             false
         }
@@ -155,34 +170,27 @@ fn round_i32(v: f64) -> i32 {
     if v >= 0.0 { (v + 0.5).to_i32() } else { (v - 0.5).to_i32() }
 }
 
-pub fn Node.assign(move n: Node, rect: FRect, move out: Vec<(u32, Rect)>) -> Vec<(u32, Rect)> {
+pub fn Node.assign(n: Node, rect: FRect, move out: Vec<(u32, Rect)>) -> Vec<(u32, Rect)> {
     match n {
         .Window(w) => { out.push((w, FRect.to_rect(rect))); out }
         .Split { axis, children, .. } => {
             let acc = out
-            let cur = rect
-            let n_kids = children.len()
-            let kids = children
-            loop (i: u64 = 0) {
-                if i >= n_kids { break }
-                let last = i + 1 == n_kids
-                let c = kids.remove(0) ?? WeightedNode { node: .Window(0), weight: 1.0 }
-                let cell = match axis {
-                    .Vertical => {
-                        let w = if last { rect.x + rect.w } else { cur.x + rect.w * c.weight }
-                        let cell = FRect { x: cur.x, y: rect.y, w: w - cur.x, h: rect.h }
-                        cur = FRect { x: w, y: rect.y, w: rect.x + rect.w - w, h: rect.h }
-                        cell
-                    }
-                    .Horizontal => {
-                        let h_end = if last { rect.y + rect.h } else { cur.y + rect.h * c.weight }
-                        let cell = FRect { x: rect.x, y: cur.y, w: rect.w, h: h_end - cur.y }
-                        cur = FRect { x: rect.x, y: h_end, w: rect.w, h: rect.y + rect.h - h_end }
-                        cell
-                    }
+            let vertical = axis == Axis.Vertical
+            let start = if vertical { rect.x } else { rect.y }
+            let length = if vertical { rect.w } else { rect.h }
+            let cursor = start
+            let remaining = children.len()
+            for child in children.view_of() {
+                remaining -= 1
+                // The last child consumes any floating-point remainder.
+                let end = if remaining == 0 { start + length } else { cursor + length * child.weight }
+                let cell = if vertical {
+                    FRect { x: cursor, y: rect.y, w: end - cursor, h: rect.h }
+                } else {
+                    FRect { x: rect.x, y: cursor, w: rect.w, h: end - cursor }
                 }
-                acc = Node.assign(c.node, cell, move acc)
-                continue(i + 1)
+                acc = Node.assign(child.node, cell, move acc)
+                cursor = end
             }
             acc
         }
@@ -190,19 +198,45 @@ pub fn Node.assign(move n: Node, rect: FRect, move out: Vec<(u32, Rect)>) -> Vec
 }
 
 pub fn LayoutTree.assign(t: LayoutTree, rect: Rect) -> Vec<(u32, Rect)> {
-    match t.root {
-        .Some(r) => Node.assign(r.clone(), FRect { x: rect.x.to_f64(), y: rect.y.to_f64(), w: rect.w.to_f64(), h: rect.h.to_f64() }, []),
-        .None => [],
+    let slots = match t.root {
+        .Some(root) => Node.assign(root, to_float_rect(rect), []),
+        .None => return [],
     }
+    // A subpixel leaf rounds up to one pixel in FRect.to_rect. If that
+    // increased the total area, reuse the minimum solver to reclaim space
+    // from its siblings. Impossible splits keep the positive-size fallback.
+    let remaining_area = rect.w.to_i64() * rect.h.to_i64()
+    for (_, slot) in slots.view_of() {
+        remaining_area -= slot.w.to_i64() * slot.h.to_i64()
+        if remaining_area < 0 { break }
+    }
+    if remaining_area < 0 {
+        match constrained_bounds(t, rect, Map.new()) {
+            .Some(bounds) => {
+                let fitted: Vec<(u32, Rect)> = []
+                for (win, slot) in slots.view_of() {
+                    fitted.push((win, bounds.lookup(win) ?? slot))
+                }
+                return fitted
+            }
+            .None => {}
+        }
+    }
+    slots
 }
 
 /// Constrained span solve: distribute `total` by weights, clamping each span
 /// to at least its minimum (iteratively). None if the minimums cannot fit.
 pub fn solve_spans(total: f64, weights: Vec<f64>, mins: Vec<f64>) -> Option<Vec<f64>> {
     let n = weights.len()
+    if n != mins.len() || !total.is_finite() || total < 0.0 { return .None }
     if n == 0 { return .Some([]) }
+    for weight in weights.view_of() { if !weight.is_finite() || weight < 0.0 { return .None } }
     let min_sum = 0.0
-    for m in mins.view_of() { min_sum += m }
+    for m in mins.view_of() {
+        if !m.is_finite() || m < 0.0 { return .None }
+        min_sum += m
+    }
     if min_sum > total { return .None }
     let spans: Vec<f64> = []
     for _ in 0..n { spans.push(0.0) }
@@ -212,13 +246,20 @@ pub fn solve_spans(total: f64, weights: Vec<f64>, mins: Vec<f64>) -> Option<Vec<
         if round > n + 2 { break }
         let fixed_sum = 0.0
         let free_weight = 0.0
-        for i in 0..n { if fixed[i] { fixed_sum += spans[i] } else { free_weight += weights[i] } }
+        let free_count = 0u64
+        for i in 0..n {
+            if fixed[i] { fixed_sum += spans[i] } else {
+                free_weight += weights[i]
+                free_count += 1
+            }
+        }
+        if free_count == 0 { break }
         let remaining = total - fixed_sum
         if remaining < 0.0 { return .None }
         let clamped_any = false
         for i in 0..n {
             if fixed[i] { continue }
-            let share = if free_weight > 0.0 { remaining * weights[i] / free_weight } else { remaining / n.to_f64() }
+            let share = if free_weight > 0.0 { remaining * weights[i] / free_weight } else { remaining / free_count.to_f64() }
             if share < mins[i] {
                 spans[i] = mins[i]
                 fixed[i] = true
@@ -445,7 +486,7 @@ fn ceil_sqrt(n: u64) -> u64 {
 pub fn root_leading_ratio(t: LayoutTree, axis: Axis) -> Option<f64> {
     match t.root {
         .Some(.Split { axis: ax, children, .. }) if ax == axis => {
-            let total = weight_sum(children.clone())
+            let total = weight_sum(children)
             if children.is_empty() || total <= 0.0 { return .None }
             let first = 0.0
             for c in children.view_of() { first = c.weight; break }
