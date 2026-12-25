@@ -14,6 +14,10 @@ namespace instantwm
 // - `grabs`: the passive key/button grabs currently installed, so a later
 //   `grab_bindings` can release exactly the previous set before installing the
 //   new one.
+// - `portal_grabs`/`portal_triggers`: passive key grabs for granted
+//   GlobalShortcuts portal trigger chords, installed separately from config
+//   bindings and rebuilt from the stored trigger list when the X keymap or
+//   lock mask changes (MappingNotify / config reload).
 // - `drag`: WM-driven pointer move/resize state (set by `begin_interactive`,
 //   advanced by the Motion events the active grab delivers).
 //
@@ -268,6 +272,55 @@ pub fn GrabState.add_button(g: GrabState, packed: u64) -> GrabState {
 pub fn pack_key(mods: u16, code: u8) -> u64 { mods.to_u64() << 8 | code.to_u64() }
 pub fn unpack_key_mods(packed: u64) -> u16 { (packed >> 8).to_u16() }
 pub fn unpack_key_code(packed: u64) -> u8 { (packed & 0xFFu64).to_u8() }
+
+/// Stored portal trigger chords for re-grabbing after an X keymap change.
+/// Fixed capacity keeps the state `Copy` so it can live in a `std.cell.Cell`
+/// (the same reason `GrabState` is fixed-capacity). Triggers beyond the cap
+/// are dropped from re-grab bookkeeping; the live grab sync still uses the
+/// full list on the call that stored them.
+pub const PORTAL_TRIGGER_CAP: u64 = 1024
+
+@derive(Copy)
+pub struct PortalTriggerList {
+    pub mods: [u16; 1024],
+    pub keysyms: [u32; 1024],
+    pub count: u64,
+}
+
+pub fn PortalTriggerList.empty() -> PortalTriggerList {
+    PortalTriggerList { mods: [0u16; 1024], keysyms: [0u32; 1024], count: 0u64 }
+}
+
+/// Copy `triggers` into the fixed-capacity cell state (duplicates dropped,
+/// first occurrence wins; stops at `PORTAL_TRIGGER_CAP`).
+pub fn PortalTriggerList.from(triggers: Vec<(u16, u32)>) -> PortalTriggerList {
+    let out = PortalTriggerList.empty()
+    for (mods, keysym) in triggers.view_of() {
+        if out.count >= PORTAL_TRIGGER_CAP { break }
+        let seen = false
+        let i: u64 = 0
+        while i < out.count {
+            if out.mods[i] == mods && out.keysyms[i] == keysym { seen = true }
+            i += 1u64
+        }
+        if !seen {
+            out.mods[out.count] = mods
+            out.keysyms[out.count] = keysym
+            out.count += 1u64
+        }
+    }
+    out
+}
+
+pub fn PortalTriggerList.items(t: PortalTriggerList) -> Vec<(u16, u32)> {
+    let out: Vec<(u16, u32)> = []
+    let i: u64 = 0
+    while i < t.count && i < PORTAL_TRIGGER_CAP {
+        out.push((t.mods[i], t.keysyms[i]))
+        i += 1u64
+    }
+    out
+}
 
 pub fn pack_button(win: u64, mods: u16, button: u8) -> u64 {
     (win << 32) | (mods.to_u64() << 8) | button.to_u64()
@@ -1827,6 +1880,39 @@ pub fn root_button_grab_combos(buttons: Vec<MouseBind>) -> Vec<(u16, u8)> {
     out
 }
 
+/// Passive root key grabs for granted portal triggers: resolve each trigger's
+/// normalized keysym against column 0 of the X keyboard mapping (`min_keycode`,
+/// `max_keycode`, `keysyms_per_keycode`, flat `keymap`) on every keycode that
+/// produces it, then expand the lock variants (none/CapsLock/NumLock/both).
+/// Duplicate `(mods, keycode)` pairs are dropped; order is deterministic
+/// (trigger order, keycode order, lock order). A trigger whose keysym is not
+/// in the current mapping yields no grabs.
+pub fn portal_grab_plan(
+    triggers: Vec<(u16, u32)>,
+    min_keycode: u64, max_keycode: u64, keysyms_per_keycode: u64,
+    keymap: Vec<u32>, numlock: u16,
+) -> Vec<(u16, u8)> {
+    let out: Vec<(u16, u8)> = []
+    if keysyms_per_keycode == 0u64 { return out }
+    let locks = grab_lock_masks(numlock)
+    for (mods, keysym) in triggers.view_of() {
+        let want = keysym_for_binding(keysym)
+        let code = min_keycode
+        while code <= max_keycode && code <= 255u64 {
+            let idx = (code - min_keycode) * keysyms_per_keycode
+            if idx < keymap.len() && keysym_for_binding(keymap[idx]) == want {
+                for lock in locks.view_of() {
+                    let chord_mods = mods | lock
+                    let pair = (chord_mods, code.to_u8())
+                    if !out.contains(pair) { out.push(pair) }
+                }
+            }
+            code += 1u64
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // The layer
 // ---------------------------------------------------------------------------
@@ -1846,6 +1932,8 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost, std.sys.Process, std
     let visibility_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     let bars: std.cell.Cell<BarList> = std.cell.Cell.new(BarList.empty())
     let grabs: std.cell.Cell<GrabState> = std.cell.Cell.new(GrabState.empty())
+    let portal_grabs: std.cell.Cell<GrabState> = std.cell.Cell.new(GrabState.empty())
+    let portal_triggers: std.cell.Cell<PortalTriggerList> = std.cell.Cell.new(PortalTriggerList.empty())
     let drag: std.cell.Cell<DragState> = std.cell.Cell.new(DragState.empty())
     let pending_unmaps: std.cell.Cell<PendingUnmaps> = std.cell.Cell.new(PendingUnmaps.empty())
     let managed: std.cell.Cell<ManagedWins> = std.cell.Cell.new(ManagedWins.empty())
@@ -2726,7 +2814,19 @@ pub layer X11Backend(handle: u64): Backend needs { XcbHost, std.sys.Process, std
             x11_grab_client_buttons(w, focused_now == w, nl, binds_now)
             mi += 1u64
         }
+        // Keymap/MappingNotify and reload reinstall config grabs; refresh the
+        // separate portal-trigger grabs from their stored chords so their
+        // keycodes/lock variants follow the new mapping too.
+        let portal_now = PortalTriggerList.items(std.cell.Cell.get(portal_triggers))
+        let old_portal = std.cell.Cell.get(portal_grabs)
+        std.cell.Cell.set(portal_grabs, x11_reinstall_portal_grabs(handle, old_portal, portal_now))
         let _ = XcbHost.flush(handle)
+    }
+
+    fn sync_portal_triggers(triggers: Vec<(u16, u32)>) {
+        std.cell.Cell.set(portal_triggers, PortalTriggerList.from(triggers.clone()))
+        let old_portal = std.cell.Cell.get(portal_grabs)
+        std.cell.Cell.set(portal_grabs, x11_reinstall_portal_grabs(handle, old_portal, triggers))
     }
 
     fn numlock_mask() -> u16 { host_numlock_mask(handle) }
@@ -2805,6 +2905,61 @@ pub layer X11TextMetrics: TextMetrics needs { XcbHost } {
     fn font_metrics(role: u32) -> (i32, i32) {
         (XcbHost.font_height(role), XcbHost.font_ascent(role))
     }
+}
+
+/// Reconcile the separate portal-trigger key grabs: release every grab the
+/// previous `old` state recorded, then resolve `triggers` against the current
+/// X keymap × lock variants and grab each `(mods, keycode)` not already held.
+/// Returns the confirmed `GrabState` (key list only) for the caller's cell.
+/// Honors `GRAB_KEY_CAP` and warns once through `WARN_SLOT_GRAB_CAP`.
+pub fn x11_reinstall_portal_grabs(
+    handle: u64, old: GrabState, triggers: Vec<(u16, u32)>,
+) -> GrabState needs { XcbHost } {
+    let i: u64 = 0
+    while i < old.key_count && i < GRAB_KEY_CAP {
+        let packed = old.keys[i]
+        let _ = XcbHost.ungrab_key(unpack_key_mods(packed), unpack_key_code(packed))
+        i += 1u64
+    }
+    let state = GrabState.empty()
+    if triggers.is_empty() {
+        let _ = XcbHost.flush(handle)
+        return state
+    }
+    let nl = host_numlock_mask(handle)
+    let keymap: [u32; 2048] = [0u32; 2048]
+    let meta = XcbHost.get_keymap(mut keymap)
+    if meta != 0u32 {
+        let min = (meta & 0xFFu32).to_u64()
+        let max = ((meta >> 8) & 0xFFu32).to_u64()
+        let per = ((meta >> 16) & 0xFFu32).to_u64()
+        if per > 0u64 {
+            let flat: Vec<u32> = []
+            let k: u64 = 0
+            while k < 2048u64 {
+                flat.push(keymap[k])
+                k += 1u64
+            }
+            let plan = portal_grab_plan(triggers, min, max, per, flat, nl)
+            let installed = state
+            for pair in plan.view_of() {
+                let mods = pair.0
+                let code = pair.1
+                if XcbHost.grab_key(mods, code) == 1 {
+                    let before = installed
+                    let after = GrabState.add_key(before, pack_key(mods, code))
+                    if !before.warned && after.warned {
+                        XcbHost.warn_once(WARN_SLOT_GRAB_CAP)
+                    }
+                    installed = after
+                }
+            }
+            let _ = XcbHost.flush(handle)
+            return installed
+        }
+    }
+    let _ = XcbHost.flush(handle)
+    state
 }
 
 /// Install the passive button grabs on one managed client window: plain

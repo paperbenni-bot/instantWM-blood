@@ -67,6 +67,21 @@ test "portal prompt edit allow and cancel transitions" {
     assert !portal_prompt_step(mut cancelled, .Allow)
 }
 
+test "portal trigger fingerprint tracks granted chord lists" {
+    let empty: Vec<(u16, u32)> = []
+    assert portal_trigger_fingerprint(empty) == ""
+    let one: Vec<(u16, u32)> = [(MOD_CONTROL | MOD_ALT, 32u32)]
+    let fp = portal_trigger_fingerprint(one.clone())
+    assert fp == "12:32;"
+    assert portal_trigger_fingerprint(one) == fp
+    assert portal_trigger_fingerprint([(MOD_SUPER, 32u32)]) != fp
+    assert portal_trigger_fingerprint([(MOD_CONTROL | MOD_ALT, 120u32)]) != fp
+    let two: Vec<(u16, u32)> = [(MOD_CONTROL | MOD_ALT, 32u32), (MOD_SUPER, 98u32)]
+    let fp2 = portal_trigger_fingerprint(two)
+    assert fp2 != fp
+    assert fp2 == "12:32;64:98;"
+}
+
 // ---------------------------------------------------------------------------
 // Runtime queue wiring
 // ---------------------------------------------------------------------------
@@ -1085,5 +1100,640 @@ test "portal backend remembers grants and interactive Request.Close cancels" {
         portal_test_drain(frontend)
         assert DbusHost.live_messages() == 0u32
         assert DbusHost.live_iters() == 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime wiring: backend grabs, menu interception, Wayland key policy
+// ---------------------------------------------------------------------------
+
+/// Send one portal backend method call through the live Runtime pump
+/// (`tick_dbus` -> dbus_poll -> portal_backend_tick + trigger-grab sync).
+fn portal_test_runtime_call(
+    frontend: u64, mut rt: Runtime, msg: u64,
+) -> u64 needs { Backend, DbusHost, std.sys.Host, std.sys.Fs, std.sys.Clock } {
+    if msg == 0u64 { return 0u64 }
+    let pending = DbusHost.send(frontend, msg)
+    if pending == 0u64 { return 0u64 }
+    let reply: u64 = 0u64
+    let rounds: u64 = 0u64
+    while rounds < 3000u64 && reply == 0u64 {
+        let _ = DbusHost.dispatch(frontend, 0i32)
+        tick_dbus(mut rt)
+        reply = DbusHost.pending_pop(pending)
+        if reply == 0u64 { std.sys.Clock.sleep(std.time.millis(1i64)) }
+        rounds += 1u64
+    }
+    DbusHost.pending_unref(pending)
+    reply
+}
+
+fn portal_test_run_xdotool(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("xdotool")
+    for a in args.view_of() { std.sys.arg(mut cmd, a.clone()) }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let _ = try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => true,
+            .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                std.sys.IoChild.abort(move leaked)
+                false
+            },
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn portal_test_write_script(path: str, body: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } {
+    let ok = try {
+        std.sys.write_text(path.clone(), "#!/bin/sh\n${body}\n")?
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, path.clone())
+        let _ = std.sys.Process.run_status(chmod)?
+        true
+    } catch {
+        _ => false,
+    }
+    ok
+}
+
+fn portal_test_read_text(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+}
+
+fn portal_test_spawn_xev_log(x: i32, y: i32, w: i32, h: i32, path: str) -> u64
+    needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "exec stdbuf -oL xev -geometry ${w}x${h}+${x}+${y} > '${path}' 2>&1")
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let pid: u64 = 0u64
+    let _ = try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(p) => { pid = p.to_u64() },
+            .Err(std.sys.IoDetachError { child: leaked, error: _ }) => {
+                std.sys.IoChild.abort(move leaked)
+            },
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    pid
+}
+
+fn portal_test_kill(pid: u64) needs { std.sys.Process } {
+    if pid == 0u64 { return }
+    let _ = try { std.sys.Process.kill(pid, 15i32)? } catch { std.os.Errno { .. } => () }
+}
+
+fn portal_test_x11_index_of(wins: [u32; 64], n: u32, win: u32) -> i64 {
+    let i: u64 = 0
+    while i < n.to_u64() && i < 64u64 {
+        if wins[i] == win { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn portal_test_new_window_since(before: [u32; 64], before_n: u32) -> u32 needs { XcbHost } {
+    let kids: [u32; 64] = [0u32; 64]
+    let n = XcbHost.query_tree_of(0u64, mut kids)
+    let i: u64 = 0
+    while i < n.to_u64() && i < 64u64 {
+        if portal_test_x11_index_of(before, before_n, kids[i]) < 0i64 { return kids[i] }
+        i += 1u64
+    }
+    0u32
+}
+
+fn portal_test_count_space(text: str) -> u64 {
+    if text.is_empty() { return 0u64 }
+    text.split("keysym 0x20, space").len() - 1u64
+}
+
+/// Drain the X11 backend queue into the runtime and pump D-Bus once; used by
+/// the native portal grab test to advance KeyPress/KeyRelease through
+/// `handle_event` (which matches portal triggers and emits Activated).
+fn portal_test_x11_pump(
+    mut rt: Runtime, root: u32,
+) needs { XcbHost, Backend, DbusHost, std.sys.Host, std.sys.Process, std.sys.Stdio } {
+    let g: WmGeometry = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+    let _ = XcbHost.get_geometry(root.to_u64(), mut g)
+    let empty: u64 = 0u64
+    let guard: u64 = 0u64
+    while guard < 512u64 && empty < 8u64 {
+        match Backend.next_event() {
+            .Some(ev) => {
+                empty = 0u64
+                let fx = handle_event(mut rt, ev)
+                apply_effects(fx)
+            }
+            .None => empty += 1u64,
+        }
+        guard += 1u64
+    }
+    tick_dbus(mut rt)
+}
+
+fn portal_test_press_chord() needs { std.sys.Process, std.sys.Stdio } {
+    portal_test_run_xdotool([
+        "keydown", "Control_L", "keydown", "Alt_L", "keydown", "space",
+        "keyup", "space", "keyup", "Alt_L", "keyup", "Control_L",
+    ])
+}
+
+fn portal_test_wait_space_count(path: str, want: u64, mut rt: Runtime, root: u32) -> bool
+    needs {
+        XcbHost, Backend, DbusHost, std.sys.Host, std.sys.Process, std.sys.Stdio,
+        std.sys.Fs, std.sys.Clock,
+    } {
+    let rounds: u64 = 0u64
+    while rounds < 400u64 {
+        portal_test_x11_pump(mut rt, root)
+        if portal_test_count_space(portal_test_read_text(path.clone())) >= want { return true }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        rounds += 1u64
+    }
+    false
+}
+
+fn portal_test_wait_signals(
+    observer: u64, mut seen: PortalObserved, mut rt: Runtime, root: u32,
+    activated: u64, deactivated: u64,
+) -> bool needs {
+    XcbHost, Backend, DbusHost, std.sys.Host, std.sys.Process, std.sys.Stdio,
+    std.sys.Fs, std.sys.Clock,
+} {
+    let rounds: u64 = 0u64
+    while rounds < 400u64 {
+        portal_test_x11_pump(mut rt, root)
+        portal_test_observe(observer, mut seen)
+        if seen.activated.len() >= activated && seen.deactivated.len() >= deactivated {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+        rounds += 1u64
+    }
+    false
+}
+
+test "x11 portal shortcut grabs suppress client keys emit signals and release" {
+    provide { XcbHost, DbusHost, std.sys.Host } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let observer = DbusHost.open_at(address.clone())
+        if observer == 0u64 { return }
+        defer DbusHost.close(observer)
+        portal_test_observer_add_matches(observer)
+        let owned = name_owned(DbusHost.request_name(
+            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+        ))
+        assert owned
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return }
+        defer XcbHost.close(h)
+        let scr: WmScreen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+        if XcbHost.screen(h, mut scr) != 1 { return }
+        let _ = XcbHost.select_input(scr.root.to_u64(), ROOT_EVENT_MASK)
+        let tmp = try { std.test.TempDir.with_prefix("portal-x11")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let log_path = try { std.test.TempDir.join(tmp, "xev.log")? } catch { _ => return }
+        let before: [u32; 64] = [0u32; 64]
+        let before_n = XcbHost.query_tree_of(0u64, mut before)
+        let xev_pid = portal_test_spawn_xev_log(80i32, 80i32, 240i32, 180i32, log_path.clone())
+        if xev_pid == 0u64 { return }
+        defer portal_test_kill(xev_pid)
+        let xev_win: u32 = 0u32
+        let find_rounds: u64 = 0u64
+        while find_rounds < 400u64 && xev_win == 0u32 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            xev_win = portal_test_new_window_since(before, before_n)
+            find_rounds += 1u64
+        }
+        assert xev_win != 0u32
+        let _ = XcbHost.focus(xev_win.to_u64())
+        let _ = XcbHost.flush(h)
+        std.sys.Clock.sleep(std.time.millis(50i64))
+
+        provide { X11Backend(h) } {
+            let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+            let backend_conn = DbusHost.open_at(address.clone())
+            if backend_conn == 0u64 { return }
+            let dbus = DbusRuntime.for_connections_with_backend(cfg.clone(), 0u64, 0u64, backend_conn)
+            let rt = Runtime.new_with_dbus(
+                fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(), move dbus, "x11",
+            )
+            rt.numlock = Backend.numlock_mask()
+
+            // Baseline: before any portal grant the chord reaches the focused
+            // client (space press + release = two keysym mentions in xev's log).
+            portal_test_press_chord()
+            assert portal_test_wait_space_count(log_path.clone(), 2u64, mut rt, scr.root)
+            std.sys.Clock.sleep(std.time.millis(50i64))
+            portal_test_x11_pump(mut rt, scr.root)
+            let baseline = portal_test_count_space(portal_test_read_text(log_path.clone()))
+            assert baseline == 2u64
+
+            // Bind a granted shortcut through the embedded backend service.
+            let session = "/org/freedesktop/portal/desktop/session/1/pw"
+            let request = "/org/freedesktop/portal/desktop/request/1/pw"
+            let reply = portal_test_runtime_call(
+                frontend, mut rt, portal_test_create_call(session, request, "test.app"),
+            )
+            let (code, _) = portal_test_decode_response(reply)
+            DbusHost.message_unref(reply)
+            assert code == 0u32
+            let reply = portal_test_runtime_call(
+                frontend, mut rt,
+                portal_test_bind_call(
+                    session, request,
+                    portal_test_shortcut_vec("talk", "Start voice input", "CTRL+ALT+space"),
+                ),
+            )
+            let (code, granted) = portal_test_decode_response(reply)
+            DbusHost.message_unref(reply)
+            assert code == 0u32
+            assert granted.len() == 1u64
+            assert granted[0].trigger == "CTRL+ALT+space"
+            tick_dbus(mut rt)
+            assert portal_backend_triggers(rt.dbus.backend)
+                .contains((MOD_CONTROL | MOD_ALT, 32u32))
+
+            // Granted chord: X11 passive grab routes the press to the runtime
+            // (Activated/Deactivated signals), the WM consumes it and the
+            // focused client never sees the space key.
+            rt.now_ms = 1500u64
+            let seen = PortalObserved { activated: [], deactivated: [], changed: [] }
+            portal_test_press_chord()
+            assert portal_test_wait_signals(observer, mut seen, mut rt, scr.root, 1u64, 1u64)
+            assert seen.activated.len() == 1u64
+            assert seen.activated[0].0 == session
+            assert seen.activated[0].1 == "talk"
+            assert seen.activated[0].2 == 1500u64
+            assert seen.deactivated.len() == 1u64
+            assert seen.deactivated[0].1 == "talk"
+            std.sys.Clock.sleep(std.time.millis(30i64))
+            portal_test_x11_pump(mut rt, scr.root)
+            assert portal_test_count_space(portal_test_read_text(log_path.clone())) == baseline
+
+            // Session Close withdraws the grant; the runtime tick sync drops
+            // the passive grab and the chord reaches the client again.
+            let reply = portal_test_runtime_call(
+                frontend, mut rt,
+                portal_test_simple_call(session, PORTAL_BACKEND_SESSION_IFACE, "Close"),
+            )
+            assert DbusHost.message_type(reply) == DBUS_MESSAGE_METHOD_RETURN
+            DbusHost.message_unref(reply)
+            assert rt.dbus.backend.sessions.is_empty()
+            portal_test_press_chord()
+            let want_after_close = baseline + 2u64
+            assert portal_test_wait_space_count(
+                log_path.clone(), want_after_close, mut rt, scr.root,
+            )
+            std.sys.Clock.sleep(std.time.millis(50i64))
+            portal_test_x11_pump(mut rt, scr.root)
+            portal_test_observe(observer, mut seen)
+            assert seen.activated.len() == 1u64
+
+            // A new session re-grabs; a config-reserved chord withdraws it in
+            // the backend and the runtime sync releases the grab again.
+            let session2 = "/org/freedesktop/portal/desktop/session/1/pw2"
+            let request2 = "/org/freedesktop/portal/desktop/request/1/pw2"
+            let reply = portal_test_runtime_call(
+                frontend, mut rt, portal_test_create_call(session2, request2, "test.app"),
+            )
+            DbusHost.message_unref(reply)
+            let reply = portal_test_runtime_call(
+                frontend, mut rt,
+                portal_test_bind_call(
+                    session2, request2,
+                    portal_test_shortcut_vec("talk", "Start voice input", "CTRL+ALT+space"),
+                ),
+            )
+            let (code, granted2) = portal_test_decode_response(reply)
+            DbusHost.message_unref(reply)
+            assert code == 0u32
+            assert granted2.len() == 1u64
+            tick_dbus(mut rt)
+            portal_test_press_chord()
+            assert portal_test_wait_signals(observer, mut seen, mut rt, scr.root, 2u64, 2u64)
+            std.sys.Clock.sleep(std.time.millis(50i64))
+            portal_test_x11_pump(mut rt, scr.root)
+            assert portal_test_count_space(portal_test_read_text(log_path.clone())) == want_after_close
+            // A live config keybinding edit (Config Set path) reserves the
+            // chord: tick_reload_and_theme mirrors the new reserved set into
+            // the backend promptly and the trigger withdraws with its grab.
+            rt.state.config.global_keybinds.push(Keybind {
+                mods: MOD_CONTROL | MOD_ALT, keysym: 32u32,
+                action: named_action("toggle_bar"), origin: .User,
+            })
+            tick_reload_and_theme(mut rt)
+            assert rt.dbus.backend.reserved.contains((MOD_CONTROL | MOD_ALT, 32u32))
+            assert portal_backend_triggers(rt.dbus.backend).is_empty()
+            portal_test_press_chord()
+            let want_after_withdraw = want_after_close + 2u64
+            assert portal_test_wait_space_count(
+                log_path.clone(), want_after_withdraw, mut rt, scr.root,
+            )
+            portal_test_observe(observer, mut seen)
+            assert seen.activated.len() == 2u64
+            let reply = portal_test_runtime_call(
+                frontend, mut rt,
+                portal_test_simple_call(session2, PORTAL_BACKEND_SESSION_IFACE, "Close"),
+            )
+            DbusHost.message_unref(reply)
+            Runtime.close(move rt)
+        }
+    }
+}
+
+fn portal_test_wl_key(
+    h: u64, code: u32, pressed: bool, mut rt: Runtime,
+) needs { WlHost, Backend, DbusHost, std.sys.Host, std.sys.Process, std.sys.Stdio } {
+    let _ = WlHost.inject_key(h, code, if pressed { 1i32 } else { 0i32 })
+    let found = false
+    let guard: u64 = 0u64
+    while guard < 128u64 && !found {
+        match Backend.next_event() {
+            .Some(ev) => {
+                match ev.clone() {
+                    .KeyPress { .. } | .KeyRelease { .. } => {
+                        found = true
+                        let fx = handle_event(mut rt, ev)
+                        apply_effects(fx)
+                    }
+                    _ => {}
+                }
+            }
+            .None => break,
+        }
+        guard += 1u64
+    }
+    assert found
+    tick_dbus(mut rt)
+}
+
+test "wayland key policy consumes portal shortcut triggers" {
+    provide { DbusHost, std.sys.Host } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let observer = DbusHost.open_at(address.clone())
+        if observer == 0u64 { return }
+        defer DbusHost.close(observer)
+        portal_test_observer_add_matches(observer)
+        let owned = name_owned(DbusHost.request_name(
+            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+        ))
+        assert owned
+        provide { WlHost } {
+            let h = WlHost.open_headless(b"", 640i32, 480i32)
+            if h == 0u64 { return }
+            defer WlHost.close(h)
+            let kc = WlHost.test_key_client_open(h)
+            if kc < 0i32 { return }
+            assert kc > 0i32
+            defer WlHost.test_key_client_close(h)
+            wayland_key_policy_enable(h)
+            provide { WaylandBackend(h), WaylandBackendPolicy(h) } {
+                let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+                let backend_conn = DbusHost.open_at(address.clone())
+                if backend_conn == 0u64 { return }
+                let dbus = DbusRuntime.for_connections_with_backend(
+                    cfg.clone(), 0u64, 0u64, backend_conn,
+                )
+                let rt = Runtime.new_with_dbus(
+                    fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
+                    move dbus, "nested",
+                )
+                let _ = handle_event(mut rt, .MapRequest { win: kc.to_u32() })
+                let session = "/org/freedesktop/portal/desktop/session/1/wl"
+                let request = "/org/freedesktop/portal/desktop/request/1/wl"
+                let reply = portal_test_runtime_call(
+                    frontend, mut rt, portal_test_create_call(session, request, "test.app"),
+                )
+                let (code, _) = portal_test_decode_response(reply)
+                DbusHost.message_unref(reply)
+                assert code == 0u32
+                let reply = portal_test_runtime_call(
+                    frontend, mut rt,
+                    portal_test_bind_call(
+                        session, request,
+                        portal_test_shortcut_vec("talk", "Start voice input", "CTRL+ALT+space"),
+                    ),
+                )
+                let (code, granted) = portal_test_decode_response(reply)
+                DbusHost.message_unref(reply)
+                assert code == 0u32
+                assert granted.len() == 1u64
+                assert portal_backend_triggers(rt.dbus.backend)
+                    .contains((MOD_CONTROL | MOD_ALT, 32u32))
+
+                let seen = PortalObserved { activated: [], deactivated: [], changed: [] }
+                // Modifier presses are ordinary keys; space press/release is
+                // the granted portal chord and must be withheld from the client.
+                portal_test_wl_key(h, 29u32, true, mut rt) // KEY_LEFTCTRL
+                portal_test_wl_key(h, 56u32, true, mut rt) // KEY_LEFTALT
+                let client_before = WlHost.test_key_client_count(h)
+                portal_test_wl_key(h, 57u32, true, mut rt) // KEY_SPACE
+                portal_test_wl_key(h, 57u32, false, mut rt)
+                assert WlHost.test_key_client_count(h) == client_before
+                let rounds: u64 = 0u64
+                while rounds < 400u64 && (seen.activated.len() == 0u64 || seen.deactivated.len() == 0u64) {
+                    tick_dbus(mut rt)
+                    portal_test_observe(observer, mut seen)
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                    rounds += 1u64
+                }
+                assert seen.activated.len() == 1u64
+                assert seen.activated[0].0 == session
+                assert seen.activated[0].1 == "talk"
+                assert seen.deactivated.len() == 1u64
+                assert seen.deactivated[0].1 == "talk"
+
+                // Release modifiers, close the session, then the same space
+                // press/release reaches the focused client.
+                portal_test_wl_key(h, 56u32, false, mut rt)
+                portal_test_wl_key(h, 29u32, false, mut rt)
+                let reply = portal_test_runtime_call(
+                    frontend, mut rt,
+                    portal_test_simple_call(session, PORTAL_BACKEND_SESSION_IFACE, "Close"),
+                )
+                DbusHost.message_unref(reply)
+                assert portal_backend_triggers(rt.dbus.backend).is_empty()
+                let before_unbound = WlHost.test_key_client_count(h)
+                portal_test_wl_key(h, 57u32, true, mut rt)
+                portal_test_wl_key(h, 57u32, false, mut rt)
+                assert WlHost.test_key_client_count(h) == before_unbound + 2i32
+                portal_test_observe(observer, mut seen)
+                assert seen.activated.len() == 1u64
+                Runtime.close(move rt)
+            }
+        }
+    }
+}
+
+test "portal shortcut menu and draw actions are intercepted in runtime dispatch" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        let tmp = try { std.test.TempDir.with_prefix("portal-menu")? } catch { _ => return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let script = try { std.test.TempDir.join(tmp, "instantmenu")? } catch { _ => return }
+        assert portal_test_write_script(script.clone(), "cat >/dev/null")
+        let s = fx_state_default(FX_RECT_800)
+        let _ = fixture_add(mut s, 7u32, tag_raw(tag_single(1)))
+        fixture_select(mut s, 7u32)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        rt.menu_program = Option<str>.Some(script.clone())
+        rt.shortcut_table.insert("layout_menu", named_action("layout_menu"))
+        rt.shortcut_table.insert("draw_window", named_action("draw_window"))
+        // Portal activation -> shortcut table -> action dispatcher -> the
+        // internal menu-request spawn must be intercepted into instantMENU,
+        // not leaked as a missing helper exec.
+        rt.dbus.pending_shortcut_actions.push(("layout_menu", 11u64))
+        tick_dbus(mut rt)
+        assert rt.menu_process.is_open()
+        let rounds: u64 = 0u64
+        while rounds < 600u64
+            && (rt.menu_process.is_open() || !rt.menu_process.child.is_empty_linear()) {
+            let _ = menu_process_tick(mut rt)
+            std.sys.Clock.sleep(std.time.millis(2i64))
+            rounds += 1u64
+        }
+        assert !rt.menu_process.is_open()
+        // The draw_window action's internal draw-request spawn is intercepted
+        // into the runtime region-selection gesture instead of exec'ing.
+        rt.dbus.pending_shortcut_actions.push(("draw_window", 12u64))
+        tick_dbus(mut rt)
+        assert rt.pointer.slop.is_some()
+        Runtime.close(move rt)
+    }
+}
+
+test "config reload and config set sync portal reserved chords" {
+    provide { FakeBackendLive, std.sys.Host, DbusHost } {
+        let bus = match portal_test_bus() {
+            .Some(pair) => pair,
+            .None => return,
+        }
+        let address = bus.0
+        let daemon_pid = bus.1
+        defer {
+            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+        }
+        let frontend = DbusHost.open_at(address.clone())
+        if frontend == 0u64 { return }
+        defer DbusHost.close(frontend)
+        let owned = name_owned(DbusHost.request_name(
+            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+        ))
+        assert owned
+        let backend_conn = DbusHost.open_at(address.clone())
+        if backend_conn == 0u64 { return }
+        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+        let dbus = DbusRuntime.for_connections_with_backend(
+            cfg.clone(), 0u64, 0u64, backend_conn,
+        )
+        let rt = Runtime.new_with_dbus(
+            fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
+            move dbus, "x11",
+        )
+
+        // Bind one chord through the embedded service.
+        let session1 = "/org/freedesktop/portal/desktop/session/1/cfg1"
+        let request1 = "/org/freedesktop/portal/desktop/request/1/cfg1"
+        let reply = portal_test_runtime_call(
+            frontend, mut rt, portal_test_create_call(session1, request1, "test.app"),
+        )
+        DbusHost.message_unref(reply)
+        let reply = portal_test_runtime_call(
+            frontend, mut rt,
+            portal_test_bind_call(
+                session1, request1,
+                portal_test_shortcut_vec("talk", "Start voice input", "CTRL+ALT+space"),
+            ),
+        )
+        let (code, granted) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+        assert granted.len() == 1u64
+        assert portal_backend_triggers(rt.dbus.backend)
+            .contains((MOD_CONTROL | MOD_ALT, 32u32))
+
+        // Config Set path: the live binding table gains the chord without a
+        // pending reload flag; tick_reload_and_theme notices and syncs.
+        rt.state.config.global_keybinds.push(Keybind {
+            mods: MOD_CONTROL | MOD_ALT, keysym: 32u32,
+            action: named_action("toggle_bar"), origin: .User,
+        })
+        tick_reload_and_theme(mut rt)
+        assert rt.dbus.backend.reserved.contains((MOD_CONTROL | MOD_ALT, 32u32))
+        assert portal_backend_triggers(rt.dbus.backend).is_empty()
+        assert rt.dbus.backend.sessions[0].shortcuts[0].trigger == ""
+
+        // Reload path: bind another free chord, then mutate the config and
+        // mark the IPC reload flag; dbus_rebind withdraws it promptly too.
+        let session2 = "/org/freedesktop/portal/desktop/session/1/cfg2"
+        let request2 = "/org/freedesktop/portal/desktop/request/1/cfg2"
+        let reply = portal_test_runtime_call(
+            frontend, mut rt, portal_test_create_call(session2, request2, "test.app"),
+        )
+        DbusHost.message_unref(reply)
+        let reply = portal_test_runtime_call(
+            frontend, mut rt,
+            portal_test_bind_call(
+                session2, request2,
+                portal_test_shortcut_vec("mute", "Mute microphone", "CTRL+ALT+x"),
+            ),
+        )
+        let (code, granted2) = portal_test_decode_response(reply)
+        DbusHost.message_unref(reply)
+        assert code == 0u32
+        assert granted2.len() == 1u64
+        assert portal_backend_triggers(rt.dbus.backend)
+            .contains((MOD_CONTROL | MOD_ALT, 120u32))
+        rt.state.config.global_keybinds.push(Keybind {
+            mods: MOD_CONTROL | MOD_ALT, keysym: 120u32,
+            action: named_action("toggle_bar"), origin: .User,
+        })
+        rt.ipc_server.pending_config_changed = true
+        tick_reload_and_theme(mut rt)
+        assert !rt.ipc_server.pending_config_changed
+        assert rt.dbus.backend.reserved.contains((MOD_CONTROL | MOD_ALT, 120u32))
+        assert portal_backend_triggers(rt.dbus.backend).is_empty()
+        assert rt.dbus.backend.sessions[1].shortcuts[0].trigger == ""
+        Runtime.close(move rt)
     }
 }

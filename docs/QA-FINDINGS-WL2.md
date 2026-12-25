@@ -384,4 +384,42 @@ No nested-session UX regression was observed in this wave; the remaining audit r
 - `xdg-activation-v1` host state mints single-use tokens (`wmwl_activation_token_mint*`, 5 s expiry, reuse rejected); nested Wayland/DRM spawns receive a fresh `XDG_ACTIVATION_TOKEN` through `Backend.spawn_env`, with an 8-token startup pool for autostart/exec spawns and portal shortcut actions routed through `apply_effects_rt`.
 - Spawn env now sets `INSTANTWM=1` and `INSTANTWM_BACKEND=x11|wayland-nested|wayland-drm` exactly as Rust `startup/mod.rs`.
 
-Residual/UX: Wayland activation-token startup id only reaches the surface when the child activates the token before props are read; otherwise peer-pid matching is exact (no descendant process-group walk like Rust). Startup pool tokens expire 5 s after session start and are not bound to the spawned `DESKTOP_STARTUP_ID`. `INSTANTWM`/`INSTANTWM_BACKEND` are child-env only (the WM does not mutate its own process env or D-Bus activation env). Portal shortcut actions still bypass menu-spawn interception. Full validation on this branch: VM picked=1299 executed=880 refused=419, 0 failures; native release under Xvfb picked=1299 executed=1287 refused=12, 0 failures; release build ok.
+Residual/UX: Wayland activation-token startup id only reaches the surface when the child activates the token before props are read; otherwise peer-pid matching is exact (no descendant process-group walk like Rust). Startup pool tokens expire 5 s after session start and are not bound to the spawned `DESKTOP_STARTUP_ID`. `INSTANTWM`/`INSTANTWM_BACKEND` are child-env only (the WM does not mutate its own process env or D-Bus activation env). Portal shortcut actions go through `apply_effects_rt`, whose `intercept_menu_spawns` intercepts menu/draw requests (superseded by `wt/portalwire`). Full validation on this branch: VM picked=1299 executed=880 refused=419, 0 failures; native release under Xvfb picked=1299 executed=1287 refused=12, 0 failures; release build ok.
+
+## 7. Portal shortcut wiring wave (branch `wt/portalwire`, base `3389444`, Blood 0.0.22)
+
+X11 portal-trigger passive grabs, runtime trigger/reserved sync, and menu/draw
+interception are wired and covered by pure + native tests:
+- `Backend.sync_portal_triggers` (default no-op) + `X11Backend` separate portal
+  grab/trigger state; `portal_grab_plan` resolves keysyms across current keymap
+  keycodes × lock variants; `x11_reinstall_portal_grabs` ungrabs on change /
+  withdraw / close / shutdown, honors grab cap/warning slot, and `grab_bindings`
+  refreshes from stored triggers on MappingNotify/reload. Runtime
+  `sync_portal_trigger_grabs` fingerprints `portal_backend_triggers` in
+  `tick_dbus`, reload/config-change ticks, startup and loop shutdown;
+  `tick_reload_and_theme` calls `portal_backend_sync` when live reserved
+  chords change (`Config Set`/actions/reload).
+- Native X11 private-bus test (`x11 portal shortcut grabs suppress client keys
+  emit signals and release`) proves a granted chord is grabbed, reaches
+  `event_key_press`, emits Activated/Deactivated, is invisible to a focused xev
+  client, and releases on session Close and reserved withdraw. Native Wayland
+  test (`wayland key policy consumes portal shortcut triggers`) proves key
+  policy withholds the client press/release while signals arrive. Native
+  `portal shortcut menu and draw actions are intercepted in runtime dispatch`
+  and `config reload and config set sync portal reserved chords` cover the
+  runtime paths.
+- UX question (documented, not invented here): Rust's `src/shortcuts/ui.rs`
+  opens an instantMENU approval list (Allow/Cancel + per-shortcut edit rows,
+  `--input-only --initial-text` editor, conflict error menu); Blood's default
+  stays headless auto-withdraw/auto-grant while `portal_prompt.blood` +
+  `PortalBackend.interactive`/Request.Close remain available and tested. Should
+  the default adopt the Rust interactive prompt (and share or serialize with
+  `runtime.menu_process`), or stay headless? Minor residual: contested/unavailable
+  X11 grab does not yet reject/withdraw the backend grant.
+- Validation on `wt/portalwire`: `blood check` ok; release build ok; full VM
+  picked=1400 executed=938 passed=938 refused=462 0 failures (exit 2); full
+  native release under Xvfb picked=1400 executed=1388 passed=1388 refused=12
+  0 failures (exit 2). Failing-before (temporary behavior-disable, source
+  restored): no-op `sync_portal_triggers` failed X11 native test; disabled
+  reserved sync failed config reload/Config Set test; removed menu interception
+  failed portal menu test.

@@ -88,6 +88,9 @@ pub fn run(mut rt: Runtime) needs {
         bus_token += 1u64
     }
     run_initial_setup(mut rt)
+    // Startup has no portal sessions yet; sync anyway so a restored/granted
+    // backend state is reflected in backend grabs from the first tick.
+    sync_portal_trigger_grabs(mut rt)
     loop {
         if rt.state.running == false { break }
         // Animation frames and an open external menu need a short poll
@@ -114,6 +117,11 @@ pub fn run(mut rt: Runtime) needs {
         tick_layout_and_paint(mut rt)
         Backend.flush()
     }
+    // Shutdown: release portal-trigger passive grabs before the backend
+    // connection closes (X11 connection close would also drop them, but a
+    // clean explicit sync keeps tests and embedded runs deterministic).
+    Backend.sync_portal_triggers([])
+    Backend.flush()
     let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
 }
 
@@ -201,6 +209,10 @@ fn tick_dbus(mut rt: Runtime) needs { Backend, std.sys.Host, DbusHost } {
         }
     }
     rt.portal = rt.dbus.portal.clone()
+    // BindShortcuts/ConfigureShortcuts/Close/frontend-loss all mutate the
+    // backend sessions during dbus_poll; reconcile backend portal grabs once
+    // per tick when the granted trigger set changed.
+    sync_portal_trigger_grabs(mut rt)
 }
 
 /// Monitor hooks: topology diff -> configured actions. Each action runs with
@@ -298,6 +310,9 @@ fn tick_reload_and_theme(mut rt: Runtime) needs { Backend, std.sys.Host, DbusHos
         rt.ipc_server.pending_config_changed = false
         dbus_rebind(mut rt.dbus, rt.state.config.clone())
         rt.shortcut_table = shortcut_table_from_config(rt.state.config.clone())
+        // A reload can reserve a portal chord (withdrawing its grant); update
+        // passive portal grabs before the config grabs are reinstalled.
+        sync_portal_trigger_grabs(mut rt)
         // Bar policy, per-tag overrides, key grabs and tag counts follow
         // the new config (Rust reload.rs). `exec` commands were already
         // re-emitted by the reload command itself.
@@ -305,6 +320,17 @@ fn tick_reload_and_theme(mut rt: Runtime) needs { Backend, std.sys.Host, DbusHos
         apply_effects_rt(mut rt, exec)
         rt.dirty_layout = true
         rt.dirty_bar = true
+    }
+    // Live config edits (IPC Config Set/actions/reload) can change the WM
+    // binding table without a disk reload. Mirror Rust Shortcuts::sync: offer
+    // the new reserved chords to the backend promptly and refresh the portal
+    // grabs whenever a grant is withdrawn.
+    if portal_backend_attached(rt.dbus.backend) {
+        let reserved = portal_reserved_config(rt.state.config.clone())
+        if reserved != rt.dbus.backend.reserved {
+            let _ = portal_backend_sync(mut rt.dbus.backend, reserved, rt.now_ms)
+            sync_portal_trigger_grabs(mut rt)
+        }
     }
     if rt.ipc_server.pending_status_restart {
         rt.ipc_server.pending_status_restart = false

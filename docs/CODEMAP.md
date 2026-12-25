@@ -94,8 +94,8 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 
 | File | Owns | Notes |
 |---|---|---|
-| `runtime/backend.blood` | `Backend` and `TextMetrics` effect services, `BackendEvent`, `BackendOutput`, cursor constants, `FakeBackend`/`FakeBackendLive`, `TextMetrics.Approx` | tests `provide { FakeBackendLive }` |
-| `runtime/runtime.blood` | `Runtime` struct, event loop `run`, `handle_event`, `apply_effects`, menu process wiring, tray/dbus change application, animation queue, monitor reconcile, startup/reload side effects | central dispatch; largest file |
+| `runtime/backend.blood` | `Backend` (including `sync_portal_triggers` default no-op) and `TextMetrics` effect services, `BackendEvent`, `BackendOutput`, cursor constants, `FakeBackend`/`FakeBackendLive`, `TextMetrics.Approx` | tests `provide { FakeBackendLive }` |
+| `runtime/runtime.blood` | `Runtime` struct, event loop `run`, `handle_event`, `apply_effects`, menu process wiring, tray/dbus change application, animation queue, monitor reconcile, startup/reload side effects, `portal_trigger_fingerprint`/`sync_portal_trigger_grabs` | central dispatch; largest file |
 | `runtime/mouse_runtime.blood` | hover-offer state machine, resize/title/tag drags, floating drag geometry, tag/bar hit resolution, sloppy focus, overlays | pure policy + runtime helpers |
 | `runtime/menu_process.blood` | external instantmenu process lifecycle (spawn/read/write/reap) | tested natively |
 | `ipc/ipc.blood` | wire types (`IpcCommand`, `Response`, snapshots), JSON encode/decode, version check, read-only `handle_query` | JSON shape is a stable external contract |
@@ -112,7 +112,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | File | Owns | Notes |
 |---|---|---|
 | `backend/x11.blood` | `XcbHost` extern service, `WmEvent`/wire structs, event-kind constants/names | mirrors `x11_host.h` |
-| `backend/x11_backend.blood` | `X11Backend(handle)` layer implementing `Backend`, `X11TextMetrics`, event translation, grabs/drags, XEmbed tray bridge | mutable state in `std.cell.Cell`; `@repr(C)` mirrors |
+| `backend/x11_backend.blood` | `X11Backend(handle)` layer implementing `Backend`, `X11TextMetrics`, event translation, config + portal passive grabs (`portal_grab_plan`/`x11_reinstall_portal_grabs`), drags, XEmbed tray bridge | mutable state in `std.cell.Cell`; `@repr(C)` mirrors |
 | `backend/wayland.blood` | `WlHost` extern service, Wayland wire structs/events, pure protocol policy (xdg positioner, layer reserves, idle, cursor, selection MIME, activation, text input, popup, capture, scale, buffer draw mode) | mirrors `wayland_host.h`; `wl_*` exports are called by backends/DRM |
 | `backend/wayland_backend.blood` | `WaylandBackend`/`WaylandTextMetrics` layers, `apply_wayland_effect`, bar creation | uses `WlHost`; shared border/effect helpers use `wayland_*` |
 | `backend/wayland_scene.blood` | pure hit-test mirror of `wayland_core.c` (`WmwlSceneItem`, layer constants) | native test cross-checks C |
@@ -126,9 +126,9 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `dbus_runtime.blood` | tray/portal/backend connections, polling, SNI fetch/discovery, portal apply/rebind, pending action queue | bounded per tick |
 | `sni.blood` | `StatusNotifierItem` model, icon resolution, layout cells, DBusMenu decode, item calls | C peer via `DbusHost` |
 | `portal.blood` | GlobalShortcuts client state machine, shortcut ids/chords/actions, trigger parse/text/validation, reserved-chord config | |
-| `portal_backend.blood` | `org.freedesktop.impl.portal.desktop.instantwm` service: CreateSession/BindShortcuts/ListShortcuts/ConfigureShortcuts, Session/Request objects, ShortcutsChanged/Activated/Deactivated, key press/release matching, config reserved sync | needs `DbusHost`; startup via `DbusRuntime.connect`/`portal_backend_start` |
+| `portal_backend.blood` | `org.freedesktop.impl.portal.desktop.instantwm` service: CreateSession/BindShortcuts/ListShortcuts/ConfigureShortcuts, Session/Request objects, ShortcutsChanged/Activated/Deactivated, key press/release matching, `portal_backend_triggers` for backend grabs/key hooks, config reserved sync | needs `DbusHost`; startup via `DbusRuntime.connect`/`portal_backend_start`; triggers synced by runtime `sync_portal_trigger_grabs` |
 | `portal_store.blood` | Rust-compatible `global-shortcuts.toml` store (XDG state path, 0600 atomic durable write, generation ordering) | pure encode/decode + `std.sys.Fs` save |
-| `portal_prompt.blood` | Pure shortcut approval prompt state machine (edit/allow/cancel/conflicts, headless auto-allow policy) | no host effects |
+| `portal_prompt.blood` | Pure shortcut approval prompt state machine (edit/allow/cancel/conflicts, headless auto-allow policy) | no host effects; visual instantMENU approval/conflict overlay remains deferred (UX question: Rust interactive prompt vs headless auto-grant; interactive mode/Request.Close tested) |
 | `systray/icon_theme.blood` | freedesktop icon theme index/search/cache/decode | pure helpers + Fs |
 | `ui/menu_ui.blood` | native tray menu model/key handling | |
 
@@ -206,11 +206,19 @@ Secondary paths:
 - **Portal shortcuts:** client session (`portal.blood`/`dbus_runtime.blood`) offers
   WM keybinds to xdg-desktop-portal; decoded activations queue in
   `DbusRuntime.pending_shortcut_actions` and `runtime/loop.blood` runs them via
-  `apply_effects_rt` (launch metadata). The embedded backend
-  (`portal_backend.blood`) serves `org.freedesktop.impl.portal.desktop.instantwm`
-  on its own connection, persists approvals in `portal_store.blood`, and emits
+  `apply_effects_rt` (launch metadata + `intercept_menu_spawns`, so
+  layout/window/property choosers and draw requests open instantMENU/slop).
+  The embedded backend (`portal_backend.blood`) serves
+  `org.freedesktop.impl.portal.desktop.instantwm` on its own connection,
+  persists approvals in `portal_store.blood`, and emits
   Activated/Deactivated when `portal_backend_press`/`release` match a granted
-  trigger (`portal_backend_triggers` feeds native grabs/key hooks).
+  trigger. `portal_backend_triggers` is fingerprinted by runtime
+  `sync_portal_trigger_grabs` (tick, reload/config reserved sync, startup,
+  shutdown) and pushed to `Backend.sync_portal_triggers`: X11 installs separate
+  passive grabs (`portal_grab_plan`/`x11_reinstall_portal_grabs`, refreshed on
+  MappingNotify/reload); Wayland/DRM rely on deferred key policy in
+  `event_key_press`. Visual approval/conflict prompt overlay remains deferred
+  (UX question), with pure `portal_prompt.blood` + interactive Request.Close tested.
 - **Config reload:** IPC/runtime -> `reload_config` (`wm/desktop.blood`) ->
   `apply_config_to_state` -> `apply_reload_side_effects` (runtime) re-grabs
   bindings, repaints bars, reloads theme/layout/status.
