@@ -819,6 +819,7 @@ int32_t wmwl_flush(uint64_t handle) {
     sync_pump(h);
     toplevel_icon_sync(h);
     toplevel_drag_sync(h);
+    cursor_surface_sync(h, 1);
     if (h->dirty) render(h);
     wl_display_flush_clients(h->display);
     if (h->host_display != NULL) wl_display_flush(h->host_display);
@@ -957,6 +958,7 @@ static void host_pump_events(WmwlHost *h) {
         wl_event_loop_dispatch(h->loop, 0);
         toplevel_icon_sync(h);
         toplevel_drag_sync(h);
+        cursor_surface_sync(h, 1);
     }
     if (h->host_display != NULL) wl_display_flush(h->host_display);
     /* No rendering here: event fetching must never wait on a vsync swap.

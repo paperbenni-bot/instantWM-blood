@@ -273,6 +273,10 @@ static WmwlSurface *layer_topmost_exclusive(WmwlHost *h) {
  * per event-loop tick (xwl_process_pending) because a layer maps on buffer
  * commit, which no hook of this module owns. */
 void layer_focus_reconcile(WmwlHost *h) {
+    /* Cursor surface commits have no hook of their own: observe the commit
+     * generation once per tick (also while a session lock is active) so
+     * texture invalidation, redraw and image-capture cursor changes follow. */
+    cursor_surface_sync(h, 1);
     if (h->session_lock != NULL && h->session_lock->active) return;
     /* Layer arrangement (size configures, placement) runs on the same tick:
      * a layer maps or resizes on buffer commit, which has no hook here. */
@@ -458,6 +462,7 @@ void keyboard_focus_update(WmwlHost *h) {
 void pointer_focus_update(WmwlHost *h, int motion) {
     WmwlPtr *p;
     WmwlSurface *target = input_pointer_target(h);
+    int cursor_before = client_cursor_presentation(h);
     wl_list_for_each(p, &h->pointer_resources, link) {
         struct wl_client *cl = wl_resource_get_client(p->resource);
         WmwlSurface *want = NULL;
@@ -475,6 +480,8 @@ void pointer_focus_update(WmwlHost *h, int motion) {
                 p->sy = h->pointer_y - (want->sy - surface_geo_y(want));
                 wl_pointer_send_enter(p->resource, serial, want->resource,
                                      wl_fixed_from_double(p->sx), wl_fixed_from_double(p->sy));
+                p->enter_serial = serial;
+                p->has_enter = 1;
                 if (wl_resource_get_version(p->resource) >= 5) wl_pointer_send_frame(p->resource);
             }
             p->focused = want;
@@ -486,6 +493,8 @@ void pointer_focus_update(WmwlHost *h, int motion) {
             if (wl_resource_get_version(p->resource) >= 5) wl_pointer_send_frame(p->resource);
         }
     }
+    int cursor_after = client_cursor_presentation(h);
+    if (cursor_before != cursor_after) cursor_presentation_changed(h);
 }
 
 void pointer_button_send(WmwlHost *h, uint32_t button, int pressed) {
@@ -645,11 +654,185 @@ static void keyboard_resource_destroy(struct wl_resource *res) {
     free(k);
 }
 
+static int cursor_transform_swaps(int32_t transform) {
+    return transform == 1 || transform == 3 || transform == 5 || transform == 7;
+}
+
+/* The buffer currently committed for a cursor surface. While an attach is
+ * pending (between wl_surface.attach and commit) the previous committed
+ * buffer is held_prev; after commit attach_pending is cleared and `buffer`
+ * is the committed content. */
+WmwlBuffer *cursor_surface_committed_buffer(WmwlSurface *s) {
+    if (s == NULL) return NULL;
+    if (s->attach_pending) return s->held_prev;
+    return s->buffer;
+}
+
+/* Logical size of a cursor surface image: buffer dimensions swapped by
+ * buffer_transform and divided by buffer_scale, or the viewporter
+ * destination size when one is set. */
+void cursor_surface_logical_size(WmwlSurface *s, WmwlBuffer *b,
+                                 int32_t *logical_w, int32_t *logical_h) {
+    int32_t lw = 1, lh = 1;
+    if (s != NULL && b != NULL) {
+        if (s->vp_dst_set) {
+            lw = s->vp_dst_w > 0 ? s->vp_dst_w : 1;
+            lh = s->vp_dst_h > 0 ? s->vp_dst_h : 1;
+        } else {
+            int swaps = cursor_transform_swaps(s->buffer_transform);
+            int32_t tw = swaps ? b->h : b->w;
+            int32_t th = swaps ? b->w : b->h;
+            int32_t sc = surface_scale(s);
+            if (sc < 1) sc = 1;
+            lw = tw / sc;
+            lh = th / sc;
+            if (lw < 1) lw = 1;
+            if (lh < 1) lh = 1;
+        }
+    }
+    if (logical_w != NULL) *logical_w = lw;
+    if (logical_h != NULL) *logical_h = lh;
+}
+
+/* Clamp a surface-local hotspot into the cursor image bounds. Negative
+ * values clamp to the leading edge and large/overflowing values clamp to the
+ * last pixel (the same inclusive convention the xcursor theme reader uses). */
+int32_t cursor_clamp_hotspot(int32_t hotspot, int32_t logical_extent) {
+    if (logical_extent <= 0) return 0;
+    if (hotspot < 0) return 0;
+    if (hotspot >= logical_extent) return logical_extent - 1;
+    return hotspot;
+}
+
+/* Effective cursor presentation: the stored client cursor only applies while
+ * the requesting client currently owns pointer focus (one of its wl_pointer
+ * resources is focused on one of its surfaces); otherwise the compositor's
+ * shape cursor is shown. */
+int client_cursor_presentation(WmwlHost *h) {
+    if (h == NULL || h->client_cursor_mode == 0 || h->client_cursor_client == NULL)
+        return 0;
+    int focused = 0;
+    WmwlPtr *p;
+    wl_list_for_each(p, &h->pointer_resources, link) {
+        if (wl_resource_get_client(p->resource) != h->client_cursor_client) continue;
+        if (p->focused != NULL) { focused = 1; break; }
+    }
+    if (!focused) return 0;
+    if (h->client_cursor_mode == 2) return 2;
+    if (h->client_cursor_surface == NULL) return 0;
+    if (surface_client(h->client_cursor_surface) != h->client_cursor_client) return 0;
+    return 1;
+}
+
+void cursor_presentation_changed(WmwlHost *h) {
+    if (h == NULL) return;
+    mark_dirty(h);
+    host_ensure_cursor(h);
+}
+
+void cursor_surface_sync(WmwlHost *h, int notify_capture) {
+    if (h == NULL || h->client_cursor_mode != 1 || h->client_cursor_surface == NULL)
+        return;
+    WmwlSurface *s = h->client_cursor_surface;
+    if (s->commit_gen == h->client_cursor_commit_gen) return;
+    h->client_cursor_commit_gen = s->commit_gen;
+    WmwlBuffer *b = cursor_surface_committed_buffer(s);
+    if (b != NULL && b->tex_valid) {
+        b->tex_valid = 0;
+        b->tex_commit_gen = s->commit_gen;
+    }
+    mark_dirty(h);
+    if (notify_capture) image_capture_cursor_changed(h);
+}
+
+static void cursor_remove_listener(WmwlHost *h) {
+    if (h->client_cursor_listener_added) {
+        wl_list_remove(&h->client_cursor_destroy_listener.link);
+        h->client_cursor_listener_added = 0;
+    }
+}
+
+static void cursor_surface_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    WmwlHost *h = wl_container_of(listener, h, client_cursor_destroy_listener);
+    h->client_cursor_listener_added = 0;
+    h->client_cursor_surface = NULL;
+    if (h->client_cursor_mode == 1) {
+        h->client_cursor_mode = 0;
+        h->client_cursor_client = NULL;
+        h->client_cursor_hot_x = 0;
+        h->client_cursor_hot_y = 0;
+        h->client_cursor_commit_gen = 0;
+        if (h->open) cursor_presentation_changed(h);
+    }
+}
+
+static void cursor_set_surface_listener(WmwlHost *h, WmwlSurface *s) {
+    cursor_remove_listener(h);
+    h->client_cursor_surface = s;
+    if (s != NULL && s->resource != NULL) {
+        h->client_cursor_destroy_listener.notify = cursor_surface_destroyed;
+        wl_resource_add_destroy_listener(s->resource, &h->client_cursor_destroy_listener);
+        h->client_cursor_listener_added = 1;
+    }
+}
+
+static void cursor_clear_surface(WmwlHost *h) {
+    cursor_remove_listener(h);
+    h->client_cursor_surface = NULL;
+}
+
 static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res,
                                uint32_t serial, struct wl_resource *surface,
                                int32_t hot_x, int32_t hot_y) {
-    (void)client; (void)res; (void)serial; (void)surface; (void)hot_x; (void)hot_y;
-    /* TODO: client cursor surfaces (we draw a built-in host cursor instead). */
+    WmwlPtr *p = wl_resource_get_user_data(res);
+    if (p == NULL || p->host == NULL) return;
+    WmwlHost *h = p->host;
+    /* The serial must match the latest wl_pointer.enter serial sent to this
+     * client; otherwise the request is ignored. */
+    if (!p->has_enter || serial != p->enter_serial) return;
+    int focused = p->focused != NULL;
+    if (surface == NULL) {
+        int current = h->client_cursor_mode != 0 && h->client_cursor_client == client;
+        if (!focused && !current) return;
+        cursor_clear_surface(h);
+        h->client_cursor_mode = 2;
+        h->client_cursor_client = client;
+        h->client_cursor_hot_x = 0;
+        h->client_cursor_hot_y = 0;
+        h->client_cursor_commit_gen = 0;
+        cursor_presentation_changed(h);
+        return;
+    }
+    WmwlSurface *s = wl_resource_get_user_data(surface);
+    if (s == NULL || s->host != h || s->resource == NULL) return;
+    if (surface_client(s) != client) return;
+    if (s->role != WM_ROLE_NONE && s->role != WM_ROLE_CURSOR) {
+        wl_resource_post_error(res, WL_POINTER_ERROR_ROLE,
+                               "surface already has another role");
+        return;
+    }
+    if (s->role == WM_ROLE_NONE && (s->xdg_surface != NULL || s->layer_surface != NULL
+        || s->subsurface_res != NULL || s->input_popup_role || s->xdg_toplevel != NULL
+        || s->xdg_popup != NULL)) {
+        wl_resource_post_error(res, WL_POINTER_ERROR_ROLE,
+                               "surface already has another role");
+        return;
+    }
+    /* This request gives the surface the cursor role even when the focus
+     * gate below leaves the effective image unchanged. */
+    s->role = WM_ROLE_CURSOR;
+    int is_current = h->client_cursor_mode == 1 && h->client_cursor_surface == s;
+    if (!focused && !is_current) return;
+    h->client_cursor_mode = 1;
+    h->client_cursor_client = client;
+    h->client_cursor_hot_x = hot_x;
+    h->client_cursor_hot_y = hot_y;
+    if (h->client_cursor_surface != s) {
+        cursor_set_surface_listener(h, s);
+        h->client_cursor_commit_gen = s->commit_gen;
+    }
+    cursor_presentation_changed(h);
 }
 
 static void pointer_release_req(struct wl_client *client, struct wl_resource *res) {
@@ -665,10 +848,28 @@ static const struct wl_pointer_interface pointer_impl = {
 static void pointer_resource_destroy(struct wl_resource *res) {
     WmwlPtr *p = wl_resource_get_user_data(res);
     if (p == NULL) return;
+    WmwlHost *h = p->host;
+    struct wl_client *cl = wl_resource_get_client(res);
     relative_ptrs_pointer_gone(p);
     gestures_pointer_gone(p);
     wl_list_remove(&p->link);
     free(p);
+    if (h != NULL && h->client_cursor_mode != 0 && h->client_cursor_client == cl) {
+        int still_has_pointer = 0;
+        WmwlPtr *q;
+        wl_list_for_each(q, &h->pointer_resources, link) {
+            if (wl_resource_get_client(q->resource) == cl) { still_has_pointer = 1; break; }
+        }
+        if (!still_has_pointer) {
+            cursor_clear_surface(h);
+            h->client_cursor_mode = 0;
+            h->client_cursor_client = NULL;
+            h->client_cursor_hot_x = 0;
+            h->client_cursor_hot_y = 0;
+            h->client_cursor_commit_gen = 0;
+            if (h->open) cursor_presentation_changed(h);
+        }
+    }
 }
 
 static void touch_release_req(struct wl_client *client, struct wl_resource *res) {
@@ -721,6 +922,7 @@ static void seat_get_pointer(struct wl_client *client, struct wl_resource *res, 
         return;
     }
     p->resource = r;
+    p->host = h;
     wl_list_insert(&h->pointer_resources, &p->link);
     wl_resource_set_implementation(r, &pointer_impl, p, pointer_resource_destroy);
     /* If the pointer is already over one of this client's surfaces, enter. */
@@ -732,6 +934,8 @@ static void seat_get_pointer(struct wl_client *client, struct wl_resource *res, 
         p->sy = h->pointer_y - (under->sy - surface_geo_y(under));
         wl_pointer_send_enter(r, serial, under->resource,
                              wl_fixed_from_double(p->sx), wl_fixed_from_double(p->sy));
+        p->enter_serial = serial;
+        p->has_enter = 1;
         if (wl_resource_get_version(r) >= 5) wl_pointer_send_frame(r);
     }
 }

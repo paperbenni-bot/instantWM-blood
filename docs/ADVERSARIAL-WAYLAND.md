@@ -402,3 +402,44 @@ and `TMPDIR=/home/benjamin/stuff/.tmp`:
   expected; log `/home/benjamin/stuff/.tmp/wladv-native-full.log`).
 - Release build (`cd instantwm && blood build --release`):
   `ok: built instantwm.main -> instantwm`.
+
+## Client cursor hardening addendum (branch `wt/cursor`, base `4eb4e1c`)
+
+`wl_pointer.set_cursor` now hardens the adversarial edges that were previously
+ignored entirely (`pointer_set_cursor` no-op):
+
+- **Serial/focus gate:** requests with a serial other than the latest
+  `wl_pointer.enter` serial, or from a client without current pointer focus
+  (unless updating the current cursor surface), are ignored without state
+  change; `set_cursor(NULL)` only hides when the client is focused/current.
+- **Role conflicts:** passing a surface that already has another role
+  (xdg toplevel/popup, layer, lock, subsurface, input popup or xdg-surface
+  object) posts `wl_pointer.error.role` and leaves the cursor state untouched;
+  a surface that acquired `WM_ROLE_CURSOR` is rejected by
+  `xdg_wm_base.get_xdg_surface`/topmost role, layer-shell, session-lock,
+  subsurface and input-method popup role checks (`...error.role`). Native
+  `wmwl_test_client_cursor_roles` verifies both directions via live protocol
+  errors and checks the host cursor state stays clean.
+- **Bad hotspots/buffers/sizes:** negative and huge (`1000`, `INT32` scale)
+  hotspots clamp to the logical cursor bounds; bufferless/NULL-buffer cursor
+  surfaces hide the cursor and export nothing; buffer_scale 0/huge goes through
+  `surface_scale` clamp; buffer_transform is bounds-checked to 0..7; shm
+  buffers are re-validated per export (`shm_buffer_fits`, stride, format
+  ARGB/XRGB) before pixel reads; single-pixel/solid and dmabuf cursor buffers
+  are bounded to one surface buffer and never dereference missing pool data.
+- **Lifetime races:** surface destroy listener clears the active cursor and
+  texture invalidation path; replacing the cursor removes the old listener;
+  wl_pointer destroy clears state when the client's last pointer disappears;
+  abrupt client disconnect during an active cursor (and on an inactive
+  cursor-role surface) restores the WM/compositor shape cursor; `wmwl_close`
+  destroys clients while cursor updates are guarded (`h->open`) and all cursor
+  listeners are detached. Native tests cover active-surface destroy, bufferless
+  surface, abrupt disconnect and role-error disconnect; failing-before probe
+  (pointer_set_cursor disabled) fails all 5 cursor tests (log
+  `/home/benjamin/stuff/.tmp/cursor_failing_before.log`).
+- **Residual not covered by adversarial inputs:** attach x/y hotspot decrement
+  is discarded in unowned `wayland_surface.c`; dmabuf client cursor capture
+  export returns unsupported/hidden; cursor surface subsurfaces are not
+  traversed; cursor-session snapshot scaling on output scale>1/transform
+  follows the wlrender raw-capture residual. See `PARITY.md` wave note for UX
+  questions (WM shape vs client cursor precedence, focus-enter cursor reuse).

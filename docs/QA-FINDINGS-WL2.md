@@ -549,3 +549,70 @@ click? Kept aligned with existing pointer behaviour pending product decision.
 refused=498 0 failures; full native release under Xvfb picked=1458 executed=1446
 passed=1446 refused=12 0 failures; release build ok. Failing-before log:
 `/home/benjamin/stuff/.tmp/wltouch-failing-before.log`.
+
+## Wayland client cursor wave (branch `wt/cursor`, base `4eb4e1c`, Blood 0.0.22)
+
+Closes the remaining client cursor rendering TODO from the wlrender wave in the
+owned Wayland host files: `wayland_host.h`, `wayland_input.c`,
+`wayland_render.c`, `wayland_hostwin.c`, `wayland_core.c`,
+`wayland_image_capture.c`, new `wayland_cursor_tests.c` + `package.blood` entry,
+new `backend/wayland_cursor_tests.blood`; docs only otherwise. The main
+`/home/benjamin/stuff/instantWM-blood` working tree was not modified.
+
+- **Protocol/lifecycle:** `wl_pointer.set_cursor` validates the latest enter
+  serial (`WmwlPtr.enter_serial/has_enter`), same client, and role
+  (`WM_ROLE_CURSOR`; conflicting roles post `wl_pointer.error.role`, and a
+  cursor surface is rejected by xdg/layer/lock/subsurface/input-popup handlers);
+  focus/current-surface gate; NULL surface hides; hotspot clamped to
+  `[0, w-1]/[0, h-1]`; surface + hotspot stored per main seat with a
+  wl_resource destroy listener; commit-generation sync per tick/render/capture;
+  surface destroy, last-wl_pointer destroy and client disconnect fall back to
+  the WM/compositor shape cursor. File descriptor/geometry residual: attach x/y
+  hotspot decrement is not applied because unowned `wayland_surface.c` discards
+  attach x/y.
+- **Rendering:** committed cursor buffer only (`attach_pending ? held_prev :
+  buffer`), logical size from buffer_scale/buffer_transform/viewporter,
+  rounded origin `(pointer - hotspot)` through the wlrender output
+  scale/transform projection, premultiplied ARGB blend
+  (`GL_ONE, GL_ONE_MINUS_SRC_ALPHA`), opaque XRGB mode, draw above scene/bars and
+  over session lock. Motion marks dirty while client cursor is effective; the
+  parent compositor cursor is hidden with `set_cursor(NULL)` while active/hidden
+  and restored on shape fallback. WM/Blood shape state remains stored and is
+  never overwritten; client cursor applies while its client owns pointer focus.
+- **Capture/export:** `host_cursor_rgba` exports effective client cursor
+  snapshots (shm ARGB/XRGB and single-pixel, logical size, transform/scale/
+  viewporter mapping, premultiplied RGBA, clamped logical hotspot) and returns
+  0 for hidden/bufferless; `image_capture_cursor_changed` follows set_cursor,
+  commit sync, destroy and disconnect. Output `paint_cursors` skips the manual
+  pass while the scene readback already contains the client cursor overlay;
+  toplevel frames still paint the exported snapshot. dmabuf cursor export and
+  physical scaling of cursor-session snapshots on scale>1/rotated outputs remain
+  residual (logical snapshot + raw-oriented capture, same as wlrender).
+- **Tests:** `wayland_cursor_tests.c` + 5 native headless tests cover base
+  quadrants/hotspot/negative+large clamp/premultiplied alpha/XRGB, stale
+  serial, null hide, WM shape coexistence, replace, commit timing (uncommitted
+  attach and bufferless surface), cursor buffer_transform 90, buffer_scale 2,
+  surface destroy + abrupt disconnect fallback, focus leave/re-enter serial,
+  output scale 2 and transform 90 projection pixels, role errors both ways,
+  host_cursor_rgba snapshot, ext-image-copy-capture pointer-cursor session
+  frames/live leave-enter, output paint_cursors single composite, and scaled
+  snapshot. `blood check` ok; release build ok; full VM picked=1494
+  executed=975 passed=975 refused=519 0 failures; full native release under
+  Xvfb picked=1494 executed=1482 passed=1482 refused=12 0 failures.
+  Failing-before: temporary behavior disable making `pointer_set_cursor` a
+  no-op (source restored) failed all 5 new tests (cursor pixels remained
+  background `204060`; export query returned the 16x16 shape cursor hot 0,0;
+  role error not emitted); log `/home/benjamin/stuff/.tmp/cursor_failing_before.log`.
+- **Residual/UX:** (1) wl_surface.attach x/y hotspot decrement on cursor
+  surfaces not applied (unowned `wayland_surface.c` discards x/y); (2) dmabuf
+  cursor surfaces render in scene but export/cursor sessions only support
+  shm/solid; (3) cursor-session capture snapshot/hotspot/position are logical
+  coordinates while captures are raw-oriented (scale>1/transform capture UX
+  remains as wlrender); (4) WM non-default shape does not override a focused
+  client cursor (Blood has no default/None distinction; Rust `icon_override`
+  would show resize/crosshair over client surfaces) — UX question; (5) cursor
+  subsurface trees not composited (single surface; Rust renders tree); (6)
+  same-buffer re-attach before commit hides the cursor for that frame; (7)
+  focus leave falls back to shape, re-enter re-shows the last stored client
+  cursor even without a fresh set_cursor (new set_cursor calls still require
+  the new enter serial).

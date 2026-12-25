@@ -872,10 +872,13 @@ int buffer_draw_mode(WmwlBuffer *b) {
     if (g_wmwl_buffer_mode != NULL) {
         return (int)g_wmwl_buffer_mode((uint32_t)b->kind, b->format, b->solid_argb);
     }
-    /* Not installed yet (a host opened outside the backend): the swap depends
-     * only on the kind, and blending is correct for buffers that carry alpha.
-     * An XRGB buffer needs the registered hook to force alpha to one. */
-    return b->kind == WM_BUF_DMABUF ? WM_DRAW_RGBA : WM_DRAW_SWAP;
+    /* Not installed yet (a host opened outside the backend): mirror the Blood
+     * table for the common shm/solid/dmabuf formats, including the opaque
+     * XRGB alpha override. */
+    if (b->kind == WM_BUF_DMABUF) return WM_DRAW_RGBA;
+    int opaque = b->kind == WM_BUF_SOLID ? ((b->solid_argb >> 24) == 0xFFu)
+                                         : (b->format == WL_SHM_FORMAT_XRGB8888);
+    return opaque ? WM_DRAW_SWAP_OPAQUE : WM_DRAW_SWAP;
 }
 
 /* Logical size of a surface's buffer content after wl_surface.buffer_scale
@@ -1042,6 +1045,76 @@ void draw_surface_tree(WmwlHost *h, WmwlSurface *s) {
     }
 }
 
+/* Cursor surface UV mapping for an explicit committed buffer (the surface's
+ * bw/bh may already hold an uncommitted attach). Mirrors surface_uv_at with
+ * buffer_transform + viewporter source. */
+static void cursor_uv_at(WmwlSurface *s, WmwlBuffer *b, double nx, double ny,
+                         double *u, double *v) {
+    int32_t bw = b != NULL ? b->w : 0;
+    int32_t bh = b != NULL ? b->h : 0;
+    if (bw <= 0 || bh <= 0) {
+        *u = nx;
+        *v = ny;
+        return;
+    }
+    int32_t sc = surface_scale(s);
+    if (sc < 1) sc = 1;
+    int32_t Tb = s->buffer_transform >= 0 && s->buffer_transform <= 7
+        ? s->buffer_transform : 0;
+    int swaps = buffer_transform_swaps(Tb);
+    double tw = (double)(swaps ? bh : bw);
+    double th = (double)(swaps ? bw : bh);
+    double sx_px, sy_px;
+    if (s->vp_src_set) {
+        sx_px = (s->vp_src_x + nx * s->vp_src_w) * (double)sc;
+        sy_px = (s->vp_src_y + ny * s->vp_src_h) * (double)sc;
+    } else {
+        sx_px = nx * tw;
+        sy_px = ny * th;
+    }
+    double bx = 0.0, by = 0.0;
+    wmwl_transform_point(wmwl_transform_invert(Tb), tw, th, sx_px, sy_px, &bx, &by);
+    *u = bx / (double)bw;
+    *v = by / (double)bh;
+}
+
+/* Draw the effective client cursor surface (wl_pointer.set_cursor) over the
+ * scene, with its hotspot at the pointer. Hidden/unfocused client cursors and
+ * NULL-buffer cursor surfaces draw nothing; the parent compositor/theme cursor
+ * handles the fallback in nested mode. wl_shm ARGB cursors are premultiplied
+ * so the cursor pass blends with ONE, ONE_MINUS_SRC_ALPHA. */
+static void draw_client_cursor(WmwlHost *h) {
+    if (h == NULL || client_cursor_presentation(h) != 1) return;
+    WmwlSurface *s = h->client_cursor_surface;
+    if (s == NULL) return;
+    WmwlBuffer *b = cursor_surface_committed_buffer(s);
+    if (b == NULL) return;
+    GLuint tex = buffer_texture(b);
+    if (tex == 0) return;
+    int32_t w = 1, ht = 1;
+    cursor_surface_logical_size(s, b, &w, &ht);
+    int32_t hx = cursor_clamp_hotspot(h->client_cursor_hot_x, w);
+    int32_t hy = cursor_clamp_hotspot(h->client_cursor_hot_y, ht);
+    double scale = h->scale > 0 ? (double)h->scale : 1.0;
+    double px = round((h->pointer_x - (double)hx) * scale) / scale;
+    double py = round((h->pointer_y - (double)hy) * scale) / scale;
+    double utl = 0.0, vtl = 0.0, utr = 1.0, vtr = 0.0;
+    double ubr = 1.0, vbr = 1.0, ubl = 0.0, vbl = 1.0;
+    cursor_uv_at(s, b, 0.0, 0.0, &utl, &vtl);
+    cursor_uv_at(s, b, 1.0, 0.0, &utr, &vtr);
+    cursor_uv_at(s, b, 1.0, 1.0, &ubr, &vbr);
+    cursor_uv_at(s, b, 0.0, 1.0, &ubl, &vbl);
+    float alpha = (float)s->alpha_modifier / 65536.0f;
+    int mode = buffer_draw_mode(b);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    scene_quad_uv_corners(h, px, py, (double)w, (double)ht, tex, mode,
+                          1.0f, 1.0f, 1.0f, alpha,
+                          (float)utl, (float)vtl, (float)utr, (float)vtr,
+                          (float)ubr, (float)vbr, (float)ubl, (float)vbl,
+                          0, 0.0, 0.0, 0.0, 0.0);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+}
+
 /* Upload the active gamma LUT (three 256-entry u16 ramps -> 256x3 RGBA)
  * once per table change and enable gamma in the fragment shader for this
  * frame. Returns 1 when gamma is active. */
@@ -1120,6 +1193,7 @@ static void render_scene_run(WmwlHost *h) {
             if (ls->surface == NULL || ls->surface->buffer == NULL || !ls->configured) continue;
             draw_surface_quad(h, ls->surface, 0, 0);
         }
+        draw_client_cursor(h);
         return;
     }
 
@@ -1153,6 +1227,8 @@ static void render_scene_run(WmwlHost *h) {
         draw_quad(h, (float)b->x, (float)b->y, (float)b->w, (float)b->h, b->tex, 1,
                   1.0f, 1.0f, 1.0f, 1.0f, 0, 0, 0, 0, 0);
     }
+    /* Client cursor overlay sits above every scene band and bar. */
+    draw_client_cursor(h);
 }
 
 static void projection_set_mirror_clip(void) {
@@ -1177,6 +1253,7 @@ static void projection_set_mirror_clip(void) {
 }
 
 static void render_scene(WmwlHost *h) {
+    cursor_surface_sync(h, 0);
     projection_clear();
     if (h->width > 0 && h->height > 0) projection_set_output(h);
     projection_set_mirror_clip();

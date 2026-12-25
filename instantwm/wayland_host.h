@@ -63,8 +63,12 @@
  * - Drag-and-drop icons are not composited and the drop is completed eagerly;
  *   the WM-owned selection covers the clipboard only (primary stays owned by
  *   clients).
- * - Client cursor surfaces are ignored; the host cursor is built in.
- * - wl_surface buffer transforms are ignored (buffer scale is applied).
+ * - Client cursor surfaces: wl_pointer.set_cursor is supported for the main
+ *   seat (ARGB/XRGB shm and solid cursor buffers, buffer scale/transform,
+ *   hotspot clamping, null hide, destroy/disconnect fallback). wl_surface
+ *   attach x/y hotspot decrements and dmabuf cursor capture export are
+ *   residual (see PROTOCOLS.md).
+ * - wl_surface buffer transforms are applied by the renderer (see wlrender).
  * - wl_shm formats are limited to ARGB8888/XRGB8888.
  * - No server-side decorations: the WM draws borders itself.
  * - XWayland (nested host): the XWM is a focused subset. No keyboard-grab
@@ -370,6 +374,7 @@ enum {
     WM_ROLE_LAYER,
     WM_ROLE_SUBSURFACE,
     WM_ROLE_LOCK,
+    WM_ROLE_CURSOR,   /* granted by wl_pointer.set_cursor */
 };
 
 #define WM_EVENT_CAP 1024
@@ -706,9 +711,14 @@ typedef struct WmwlKbd {
 
 typedef struct WmwlPtr {
     struct wl_resource *resource;
+    WmwlHost *host;
     struct wl_list link;
     WmwlSurface *focused;
     double sx, sy;
+    /* Latest wl_pointer.enter serial sent to this pointer resource; set_cursor
+     * requests whose serial does not match it are ignored. */
+    uint32_t enter_serial;
+    int has_enter;
 } WmwlPtr;
 
 /* One frame of pending wl_pointer axis input, batched between axis events and
@@ -1258,6 +1268,21 @@ struct WmwlHost {
     uint32_t cursor_img_shape;
     int32_t cursor_img_size;
     char cursor_img_theme[64];
+    /* wl_pointer.set_cursor (main seat):
+     * mode 0 = no client cursor (compositor shape cursor), 1 = client surface,
+     * 2 = hidden (set_cursor with a NULL surface). The client cursor is only
+     * presented while the owning client's pointer focus is on one of its
+     * surfaces; otherwise the compositor shape cursor shows. */
+    int client_cursor_mode;
+    WmwlSurface *client_cursor_surface;
+    int32_t client_cursor_hot_x, client_cursor_hot_y;
+    struct wl_client *client_cursor_client;
+    struct wl_listener client_cursor_destroy_listener;
+    int client_cursor_listener_added;
+    int client_cursor_commit_gen;
+    /* Parent wl_pointer cursor currently hidden because a client cursor (or
+     * client hide request) is active. */
+    int host_cursor_hidden;
     /* Test counter: a leave that would have marshalled a NULL surface was
      * suppressed (see wmwl_test_leave_once). */
     int32_t leave_null_attempts;
@@ -1564,6 +1589,17 @@ void text_input_focus_update(WmwlHost *h, WmwlSurface *target);
 void text_input_surface_gone(WmwlHost *h, WmwlSurface *s);
 void text_input_popup_sync_surface(WmwlHost *h, WmwlSurface *s);
 void text_input_popups_reposition(WmwlHost *h);
+/* Client cursor state (wayland_input.c): wl_pointer.set_cursor stores the
+ * surface/hotspot per main seat; rendering overlays the committed surface and
+ * host cursor code hides the outer cursor while it is effective. */
+WmwlBuffer *cursor_surface_committed_buffer(WmwlSurface *s);
+void cursor_surface_logical_size(WmwlSurface *s, WmwlBuffer *b,
+                                 int32_t *logical_w, int32_t *logical_h);
+int32_t cursor_clamp_hotspot(int32_t hotspot, int32_t logical_extent);
+/* 0 = compositor shape cursor, 1 = client surface cursor, 2 = hidden. */
+int client_cursor_presentation(WmwlHost *h);
+void cursor_surface_sync(WmwlHost *h, int notify_capture);
+void cursor_presentation_changed(WmwlHost *h);
 /* wlr-gamma-control (wayland_gamma.c) */
 void gamma_register(WmwlHost *h);
 void gamma_teardown(WmwlHost *h);
@@ -1606,10 +1642,13 @@ uint32_t wmwl_security_context_client_meta(uint64_t handle, uint32_t index,
 /* ext-foreign-toplevel handle -> surface id (0 when not a live handle). */
 uint32_t toplevel_ext_surface_for_handle(struct wl_resource *handle_res);
 int32_t host_cursor_bitmap_rgba(WmwlHost *h, uint8_t *out, size_t cap);
-/* Current compositor cursor image as RGBA8 (top-down rows, premultiplied
- * alpha, matching the wl_cursor surface pixels). Uses the configured xcursor
- * theme when readable and the built-in glyph otherwise. Passing out == NULL
- * only queries the dimensions/hotspot; returns 1 when an image is available. */
+/* Current effective cursor image as RGBA8 (top-down rows, premultiplied
+ * alpha, matching the wl_cursor surface pixels). When an effective client
+ * cursor surface exists the committed cursor buffer is exported at surface
+ * logical size (shm/solid); otherwise the configured xcursor theme when
+ * readable and the built-in glyph are used. Explicitly hidden cursors return
+ * 0. Passing out == NULL only queries the dimensions/hotspot; returns 1 when
+ * an image is available. */
 int32_t host_cursor_rgba(WmwlHost *h, uint8_t *out, size_t cap,
                          int32_t *width, int32_t *height,
                          int32_t *hot_x, int32_t *hot_y);
@@ -2188,5 +2227,12 @@ void wmwl_reset_round_trips(void);
 
 /* Logical output size (transformed mode / scale, rounded up). */
 void wmwl_output_logical_size(const WmwlHost *h, int32_t *w, int32_t *ht);
+/* Output transform/projection helpers (wayland_core.c). */
+int32_t wmwl_transform_swaps(int32_t transform);
+int32_t wmwl_transform_invert(int32_t transform);
+void wmwl_transform_point(int32_t transform, double area_w, double area_h,
+                          double x, double y, double *ox, double *oy);
+void wmwl_output_logical_to_raw(const WmwlHost *h, double lx, double ly,
+                                double *rx, double *ry);
 
 #endif /* INSTANTWM_WAYLAND_HOST_H */

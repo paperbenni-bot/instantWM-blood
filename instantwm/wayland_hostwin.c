@@ -551,10 +551,122 @@ static void host_cursor_cache_refresh(WmwlHost *h) {
     snprintf(h->cursor_img_theme, sizeof h->cursor_img_theme, "%s", theme);
 }
 
+/* Whether a client cursor buffer can be exported as an RGBA capture image
+ * (shm ARGB/XRGB and single-pixel buffers; dmabuf cursor export is residual). */
+static int client_cursor_export_supported(WmwlBuffer *b) {
+    if (b == NULL || b->w <= 0 || b->h <= 0) return 0;
+    if (b->kind == WM_BUF_SOLID) return 1;
+    if (b->kind != WM_BUF_SHM) return 0;
+    if (b->pool == NULL || b->pool->data == NULL) return 0;
+    if (b->format != WL_SHM_FORMAT_ARGB8888 && b->format != WL_SHM_FORMAT_XRGB8888)
+        return 0;
+    if (b->stride < b->w * 4) return 0;
+    return shm_buffer_fits(b->pool->size, b->offset, b->stride, b->h);
+}
+
+/* Read one RGBA pixel (premultiplied) from a client cursor buffer. */
+static void client_cursor_buffer_pixel(WmwlBuffer *b, int32_t bx, int32_t by, uint8_t out[4]) {
+    if (b->kind == WM_BUF_SOLID) {
+        uint32_t c = b->solid_argb;
+        uint32_t a = (c >> 24) & 0xFFu;
+        uint32_t r = (c >> 16) & 0xFFu;
+        uint32_t g = (c >> 8) & 0xFFu;
+        uint32_t bl = c & 0xFFu;
+        out[0] = (uint8_t)((r * a + 127u) / 255u);
+        out[1] = (uint8_t)((g * a + 127u) / 255u);
+        out[2] = (uint8_t)((bl * a + 127u) / 255u);
+        out[3] = (uint8_t)a;
+        return;
+    }
+    const uint8_t *base = (const uint8_t *)b->pool->data + b->offset;
+    const uint8_t *p = base + (size_t)by * (size_t)b->stride + (size_t)bx * 4u;
+    out[0] = p[2];
+    out[1] = p[1];
+    out[2] = p[0];
+    out[3] = b->format == WL_SHM_FORMAT_XRGB8888 ? 0xFFu : p[3];
+}
+
+/* Export a committed client cursor buffer as top-down RGBA at its logical
+ * surface size, applying wl_surface.buffer_scale, buffer_transform and
+ * viewporter source (same mapping as the scene renderer). */
+static int client_cursor_export_rgba(WmwlHost *h, WmwlSurface *s, WmwlBuffer *b,
+                                     int32_t lw, int32_t lh, uint8_t *out) {
+    (void)h;
+    int32_t bw = b->w, bh = b->h;
+    if (bw <= 0 || bh <= 0 || lw <= 0 || lh <= 0) return 0;
+    int32_t Tb = s->buffer_transform >= 0 && s->buffer_transform <= 7
+        ? s->buffer_transform : 0;
+    int swaps = wmwl_transform_swaps(Tb);
+    double tw = (double)(swaps ? bh : bw);
+    double th = (double)(swaps ? bw : bh);
+    int32_t sc = surface_scale(s);
+    if (sc < 1) sc = 1;
+    for (int32_t y = 0; y < lh; y++) {
+        for (int32_t x = 0; x < lw; x++) {
+            double nx = ((double)x + 0.5) / (double)lw;
+            double ny = ((double)y + 0.5) / (double)lh;
+            double sx_px, sy_px;
+            if (s->vp_src_set) {
+                sx_px = (s->vp_src_x + nx * s->vp_src_w) * (double)sc;
+                sy_px = (s->vp_src_y + ny * s->vp_src_h) * (double)sc;
+            } else {
+                sx_px = nx * tw;
+                sy_px = ny * th;
+            }
+            double bx = 0.0, by = 0.0;
+            wmwl_transform_point(wmwl_transform_invert(Tb), tw, th,
+                                 sx_px, sy_px, &bx, &by);
+            int32_t ix = (int32_t)bx;
+            int32_t iy = (int32_t)by;
+            if (ix < 0) ix = 0;
+            if (iy < 0) iy = 0;
+            if (ix >= bw) ix = bw - 1;
+            if (iy >= bh) iy = bh - 1;
+            uint8_t px[4];
+            client_cursor_buffer_pixel(b, ix, iy, px);
+            uint8_t *dst = out + ((size_t)y * (size_t)lw + (size_t)x) * 4u;
+            dst[0] = px[0];
+            dst[1] = px[1];
+            dst[2] = px[2];
+            dst[3] = px[3];
+        }
+    }
+    return 1;
+}
+
+/* Export the effective client cursor (when active) as RGBA; returns 1 when
+ * the cursor is a client surface with a usable committed image. */
+static int host_cursor_rgba_client(WmwlHost *h, uint8_t *out, size_t cap,
+                                   int32_t *width, int32_t *height,
+                                   int32_t *hot_x, int32_t *hot_y) {
+    WmwlSurface *s = h->client_cursor_surface;
+    if (s == NULL) return 0;
+    cursor_surface_sync(h, 0);
+    WmwlBuffer *b = cursor_surface_committed_buffer(s);
+    if (!client_cursor_export_supported(b)) return 0;
+    int32_t lw = 1, lh = 1;
+    cursor_surface_logical_size(s, b, &lw, &lh);
+    int32_t hx = cursor_clamp_hotspot(h->client_cursor_hot_x, lw);
+    int32_t hy = cursor_clamp_hotspot(h->client_cursor_hot_y, lh);
+    if (width != NULL) *width = lw;
+    if (height != NULL) *height = lh;
+    if (hot_x != NULL) *hot_x = hx;
+    if (hot_y != NULL) *hot_y = hy;
+    if (out != NULL) {
+        size_t need = (size_t)lw * (size_t)lh * 4u;
+        if (cap < need) return 0;
+        return client_cursor_export_rgba(h, s, b, lw, lh, out);
+    }
+    return 1;
+}
+
 int32_t host_cursor_rgba(WmwlHost *h, uint8_t *out, size_t cap,
                          int32_t *width, int32_t *height,
                          int32_t *hot_x, int32_t *hot_y) {
     if (h == NULL) return 0;
+    int presentation = client_cursor_presentation(h);
+    if (presentation == 2) return 0;
+    if (presentation == 1) return host_cursor_rgba_client(h, out, cap, width, height, hot_x, hot_y);
     host_cursor_cache_refresh(h);
     if (!h->cursor_img_valid || h->cursor_img_rgba == NULL
         || h->cursor_img_w <= 0 || h->cursor_img_h <= 0)
@@ -582,12 +694,31 @@ static void host_cursor_apply(WmwlHost *h, struct wl_buffer *buf, int32_t hot_x,
         wl_pointer_set_cursor(h->host_pointer, h->host_pointer_enter_serial,
                               h->host_cursor_surface, hot_x, hot_y);
     }
+    h->host_cursor_hidden = 0;
+}
+
+/* Hide the parent compositor's cursor while a client cursor surface (drawn by
+ * render_scene) or an explicit client hide request is active. */
+static void host_cursor_hide_parent(WmwlHost *h) {
+    if (h->host_pointer == NULL || h->host_pointer_enter_serial == 0u) return;
+    if (h->host_cursor_hidden) return;
+    wl_pointer_set_cursor(h->host_pointer, h->host_pointer_enter_serial, NULL, 0, 0);
+    h->host_cursor_hidden = 1;
 }
 
 void host_ensure_cursor(WmwlHost *h) {
     if (h == NULL) return;
+    int presentation = client_cursor_presentation(h);
     if (h->host_shm == NULL || h->host_compositor == NULL || h->host_pointer == NULL) {
-        host_cursor_cache_refresh(h);
+        if (presentation == 0) host_cursor_cache_refresh(h);
+        image_capture_cursor_changed(h);
+        return;
+    }
+    if (presentation != 0) {
+        /* Client cursor wins while its client owns pointer focus; hide the
+         * outer system cursor so it is not composited twice and keep the
+         * theme cache lazy for the fallback when focus leaves. */
+        host_cursor_hide_parent(h);
         image_capture_cursor_changed(h);
         return;
     }
@@ -769,6 +900,7 @@ void host_pointer_motion(WmwlHost *h, double x, double y) {
         }
     }
     pointer_focus_update(h, locked ? 0 : 1);
+    if (client_cursor_presentation(h) != 0) mark_dirty(h);
     relative_motion_send(h, x - ox, y - oy);
     if (h->drag_active) drag_motion(h);
 }
@@ -904,6 +1036,7 @@ static void host_ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
     (void)surface;
     WmwlHost *h = data;
     h->host_pointer_enter_serial = serial;
+    h->host_cursor_hidden = 0;
     host_ensure_cursor(h);
     host_pointer_parent_motion(h, wl_fixed_to_double(sx), wl_fixed_to_double(sy));
 }

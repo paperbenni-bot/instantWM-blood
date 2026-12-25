@@ -284,6 +284,11 @@ static int session_accepts_dmabuf(CaptureSession *s, WmwlBuffer *b, int32_t w, i
 
 static void capture_paint_cursor(WmwlHost *h, CaptureSession *s, WmwlSurface *toplevel,
                                  uint8_t *rgba, int32_t w, int32_t ht) {
+    /* Output frames read back the composited scene, which already contains
+     * an effective client cursor overlay (drawn by render_scene). Only
+     * toplevel frames (surface tree without overlay) and the compositor
+     * shape cursor fallback need this manual pass. */
+    if (s->kind == CAP_SRC_OUTPUT && client_cursor_presentation(h) == 1) return;
     int32_t cw = 0, ch = 0, hx = 0, hy = 0;
     if (!host_cursor_rgba(h, NULL, 0, &cw, &ch, &hx, &hy)) return;
     if (cw <= 0 || ch <= 0) return;
