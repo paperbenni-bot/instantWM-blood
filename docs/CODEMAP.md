@@ -130,7 +130,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/wayland_scene.blood` | pure hit-test mirror of `wayland_core.c` (`WmwlSceneItem`, layer constants) | native test cross-checks C |
 | `backend/wayland_input_policy.blood` | `WaylandInputPolicy`/`WlInputHost` service: deferred touch claim verdict + host touch bridge | C peer `wayland_touch.c` |
 | `backend/tablet_policy.blood` | pure libinput tool/pad translation policy for tablet-v2 | C peer `wayland_drm.c`/`wayland_tablet.c` |
-| `backend/wayland_commit.blood` | pure surface attach/commit state machine mirroring `wayland_surface.c` | native test cross-checks snapshots |
+| `backend/wayland_commit.blood` | shared toplevel commit policy and pure buffer model for `wayland_surface.c` | native test cross-checks snapshots |
 | `backend/selection.blood` | X11<->Wayland clipboard ownership and Wayland selection/DnD policy + packed C hook codes | C peers: `wayland_data.c`, `wayland_xwayland.c` |
 | `backend/monitor_policy.blood` | `[monitors]` patch resolution, mode matching, mirror fit ladder, output layout/compaction | pure data decisions |
 | `backend/xwayland.blood` | display parsing/paths, window classification, ICCCM WM_STATE, `_NET_WM_STATE` decode, `XwlHost` service | C peer: `wayland_xwayland.c` |
