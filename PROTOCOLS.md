@@ -408,9 +408,7 @@ validation and lifetime handling without changing advertised interfaces except
   fixed `xdg_popup.reposition` `repositioned`-before-`configure` ordering and
   positioner validation, and implemented version-gated `configure_bounds`
   (v4) / `wm_capabilities` (v5). Reposition/reactive resend (v3) and those
-  v4/v5 events remain unreachable until `xdg_wm_base` is bumped from the
-  hardcoded v2 in `wayland_core.c:536` to v5 (unowned file; exact patch in
-  the wave note below).
+  v4/v5 events are reachable: `wayland_core.c` advertises `xdg_wm_base` v5.
 - `wl_surface.set_input_region` is double-buffered and honored by hit testing;
   empty regions click through to lower surfaces; contradictory regions use
   bounded int64 math.
@@ -471,7 +469,7 @@ No unowned files (`wayland_host.h`, `wayland_core.c`, `wayland_input.c`,
   int64 addition for `popup_x/y + parent sx/sy`). Native cross-check grid
   extended to INT32_MIN/MAX anchor/offset/size/target values (1296 cases) plus
   live extreme popup configure tests.
-- **xdg-shell v2+ (partial, core-blocked):** `not_the_topmost_popup` now
+- **xdg-shell v2+ (v5 advertised):** `not_the_topmost_popup` now
   rejects `xdg_popup.destroy` while any child popup exists (posted on the
   client's `xdg_wm_base` object), tested natively; `xdg_popup.reposition`
   validates the positioner/mapped state and emits `repositioned` before
@@ -479,22 +477,14 @@ No unowned files (`wayland_host.h`, `wayland_core.c`, `wayland_input.c`,
   gated to v3; `configure_bounds` (v4, output logical bounds) and
   `wm_capabilities` (v5, maximize/fullscreen/minimize; window_menu omitted
   while `show_window_menu` is a no-op) are emitted before `xdg_toplevel.configure`
-  when the resource version permits. **Blocked by unowned
-  `wayland_core.c:536`:** the global is created with version `2`, so v3
-  reposition/repositioned and v4/v5 events are not reachable by clients.
-  Exact patch: change
-  `wl_global_create(h->display, &xdg_wm_base_interface, 2, h, xdg_wm_base_bind)`
-  to `..., 5, ...` in `display_setup` (line 536). Handler code/tests are ready
-  for that bump.
-- **Layer-shell (partial, core-blocked):** `set_layer` is now double-buffered
+  when the resource version permits. **Core bump applied:** `wayland_core.c` creates `xdg_wm_base` at version `5`, so
+  v3 reposition/repositioned and v4/v5 events are reachable and tested.
+- **Layer-shell (v4 advertised):** `set_layer` is now double-buffered
   (side table in `wayland_desktop.c`, applied by `layer_surface_commit` from
   `wayland_surface.c` on commit; mapped surfaces move between layer lists and
-  re-place). **Blocked by unowned `wayland_core.c:537`:** the global is
-  created at version `1`, so libwayland-server rejects `set_layer` (since 2)
-  with "invalid method". Exact patch: change
-  `wl_global_create(h->display, &zwlr_layer_shell_v1_interface, 1, h, layer_shell_bind)`
-  to `..., 4, ...` in `display_setup` (line 537; global 4 matches XML and our
-  `on_demand` keyboard support). The native test exercises the same handler
+  re-place). **Core bump applied:** `wayland_core.c` creates
+  `zwlr_layer_shell_v1` at version `4`, so real `set_layer` (since 2) is
+  accepted. The native test exercises the same handler
   via `wmwl_test_layer_set_layer_request` at v1 and via the real opcode once
   `ls_ver >= 2`. `set_size(0, h)` leniency for existing clients/instantmenu is
   deliberately preserved (strict `invalid_size` is a documented UX policy

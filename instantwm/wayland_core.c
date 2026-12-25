@@ -533,8 +533,8 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     h->shm_global = wl_global_create(h->display, &wl_shm_interface, 1, h, shm_bind);
     h->seat_global = wl_global_create(h->display, &wl_seat_interface, 9, h, seat_bind);
     h->output_global = wl_global_create(h->display, &wl_output_interface, 4, h, output_bind);
-    h->xdg_wm_base_global = wl_global_create(h->display, &xdg_wm_base_interface, 2, h, xdg_wm_base_bind);
-    h->layer_shell_global = wl_global_create(h->display, &zwlr_layer_shell_v1_interface, 1, h, layer_shell_bind);
+    h->xdg_wm_base_global = wl_global_create(h->display, &xdg_wm_base_interface, 5, h, xdg_wm_base_bind);
+    h->layer_shell_global = wl_global_create(h->display, &zwlr_layer_shell_v1_interface, 4, h, layer_shell_bind);
     h->data_device_manager_global = wl_global_create(h->display, &wl_data_device_manager_interface, 3, h, data_device_manager_bind);
     h->primary_selection_global = wl_global_create(h->display, &zwp_primary_selection_device_manager_v1_interface, 1, h, primary_manager_bind);
     h->idle_inhibit_global = wl_global_create(h->display, &zwp_idle_inhibit_manager_v1_interface, 1, h, idle_inhibit_bind);

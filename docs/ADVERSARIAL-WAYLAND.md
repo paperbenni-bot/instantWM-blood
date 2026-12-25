@@ -58,7 +58,7 @@ tests; needs product decision).
 | xdg popup nested chain dismissed when parent toplevel dies | **FIXED** | Old `popup_dismiss_tree` cleared the parent popup's link before checking nested children, leaving the child in `h->popups` with a dangling `popup_parent`; recursive subtree dismissal now collects/dismisses children first and sends `popup_done` to both. Base probe: `nested popup subtree not dismissed (1 left)`. |
 | xdg popup invalid parent / incomplete positioner / invalid anchor rect / invalid anchor enum | **PASS** | Protocol errors `INVALID_POPUP_PARENT`, `INVALID_POSITIONER`, `INVALID_INPUT` verified; host stays clean after each rejected connection. |
 | xdg popup on unmapped/unconfigured parent with extreme positioner values | **PASS** | `INT32_MAX` anchor/size/offset, all valid constraint adjustment bits; no trap, configure size remains positive, host alive. (Positioner solver is still 32-bit arithmetic; see OPEN item 4.) |
-| xdg popup `reposition` and reactive popup placement | **OPEN** | Handlers exist (`srv_xdg_popup_reposition`, `popup_reactive_update`) but the host advertises `xdg_wm_base` v2, so v3 `reposition` is not reachable by clients; see OPEN item 5. |
+| xdg popup `reposition` and reactive popup placement | **FIXED/PASS** | Host now advertises `xdg_wm_base` v5 (`wayland_core.c`); v3 `reposition`/`repositioned`, v4 `configure_bounds` and v5 `wm_capabilities` are reachable and tested. |
 | Nested subsurface parent/child/grandchild destroy races | **PASS** | Destroy parent/child in differing orders with nested buffers; render/flush safe; `surface_free` unparents children. Test: subsurface hook. |
 | Subsurface parent cycle | **FIXED** | `wl_subcompositor.get_subsurface` only rejected `s == p`; a two-step cycle made `draw_surface_children` recurse forever. Ancestor walk now raises `WL_SUBCOMPOSITOR_ERROR_BAD_PARENT`. Base probe: cycle error not emitted. |
 | `wl_subsurface` object outliving its `wl_surface` | **FIXED** | Surface destruction now clears the `wl_subsurface` resource user_data; stale `set_position` is inert instead of writing through freed memory into a reused surface allocation. Regression creates a surface immediately after child destruction, sends stale `set_position(777,888)`, and asserts no host surface got those values. |
@@ -314,8 +314,8 @@ the adversarial suite.
    configure tests (`wayland positioner solver clamps extreme int32 values in
    both implementations`, `wayland extreme positioner popup keeps positive
    configure`).
-5. **xdg-shell v2 + popup `reposition` / `not_the_topmost_popup` — PARTIAL
-   (`wt/proto4`, core edit blocked)** — `not_the_topmost_popup` is now posted
+5. **xdg-shell v2 + popup `reposition` / `not_the_topmost_popup` — FIXED
+   (`wt/proto4`, core bump applied)** — `not_the_topmost_popup` is now posted
    on the client's `xdg_wm_base` resource when `xdg_popup.destroy` targets a
    popup with a child popup (tested natively); `reposition` now validates the
    positioner and mapped state and emits `repositioned` before
@@ -323,11 +323,9 @@ the adversarial suite.
    resend is gated to v3; `configure_bounds` (v4, output logical bounds) and
    `wm_capabilities` (v5, maximize/fullscreen/minimize; window_menu omitted
    while `show_window_menu` is a no-op) are emitted before toplevel configure
-   when the resource version permits. **Unowned `wayland_core.c:536` still
-   creates the global at version `2`**, so v3 reposition/repositioned and
-   v4/v5 events are unreachable by clients. Exact patch: change
-   `wl_global_create(h->display, &xdg_wm_base_interface, 2, h, xdg_wm_base_bind)`
-   to `..., 5, ...` in `display_setup`.
+   when the resource version permits. **FIXED core bump:** `wayland_core.c` now creates
+   `xdg_wm_base` at version `5`, making v3 reposition/repositioned and
+   v4/v5 events reachable; existing tests pass on the real opcodes.
 6. **Pointer-constraint activation state/details — FIXED except two noted
    residuals (`wt/proto4`)** — `wayland_input_ext.c` now keeps a per-constraint
    linked state machine: `locked`/`confined` are deferred until the surface is
@@ -359,18 +357,16 @@ the adversarial suite.
    and keys go to the client (existing test and Rust `ShortcutSuppression`
    behavior); keeping a menu/overview escape chord remains a UX question.
    Test: `wayland shortcuts inhibitor emits active and accepts seat`.
-9. **Layer-shell `invalid_size` leniency / global v1 — PARTIAL (`wt/proto4`,
-   core edit blocked)** — clients requesting `set_size(0, h)` without opposite
+9. **Layer-shell `invalid_size` leniency / global v1 — FIXED (`wt/proto4`,
+   core bump applied)** — clients requesting `set_size(0, h)` without opposite
    anchors are still accepted and given a compositor-chosen size because
    existing helpers (`tc_layer_map`) and instantmenu-style bootstrap commits
    rely on it; strict `INVALID_SIZE` remains a documented UX/policy choice.
    `set_layer` is now double-buffered (side table applied by
    `layer_surface_commit` on `wl_surface.commit`; mapped surfaces move
-   between layer lists and re-place). **Unowned `wayland_core.c:537` still
-   advertises `zwlr_layer_shell_v1` at v1**, and libwayland-server rejects the
-   v2 `set_layer` opcode on a v1 resource; exact patch: change
-   `wl_global_create(h->display, &zwlr_layer_shell_v1_interface, 1, h, layer_shell_bind)`
-   to `..., 4, ...` in `display_setup`. The test
+   between layer lists and re-place). **FIXED core bump:** `wayland_core.c` now advertises
+   `zwlr_layer_shell_v1` at version `4`, so real `set_layer` (since v2) is
+   accepted by libwayland-server. The test
    `wayland layer shell set_layer is double-buffered on commit` exercises the
    real opcode once `ls_ver >= 2` and the same handler via
    `wmwl_test_layer_set_layer_request` at v1.
@@ -489,10 +485,9 @@ non-NULL `set_region`, oneshot defunct and `unlocked`/`unconfined` on
 deactivation/surface destroy; xdg-activation `already_used`; shortcuts
 inhibitor `active` event.
 
-Core-blocked (unowned `wayland_core.c`): line 536 still creates `xdg_wm_base`
-at v2 -> change `2` to `5`; line 537 still creates `zwlr_layer_shell_v1` at
-v1 -> change `1` to `4` (libwayland-server currently rejects `set_layer` with
-"invalid method 8 (since 1 < 2)").
+Core bumps applied in `wayland_core.c`: `xdg_wm_base` is created at v5 and
+`zwlr_layer_shell_v1` at v4, so v3 reposition/repositioned, v4/v5 events and
+real `set_layer` (since v2) are reachable and covered by the native tests.
 
 Residuals/UX: `set_region(NULL)` immediate clear compatibility; pointer
 `set_cursor_position_hint` not double-buffered/warped; shortcuts `inactive`
