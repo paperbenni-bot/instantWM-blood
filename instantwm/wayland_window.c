@@ -48,7 +48,10 @@ int32_t wmwl_configure(uint64_t handle, uint32_t win, int32_t x, int32_t y, int3
     int changed = 0;
     if (w > 0 && w != s->sw) { s->sw = w; changed = 1; }
     if (ht > 0 && ht != s->sh) { s->sh = ht; changed = 1; }
-    if (changed && s->xdg_toplevel != NULL && s->wm_mapped) toplevel_configure_send(s);
+    /* Presentation-hidden windows still receive layout configures so their
+     * client buffer matches the tag's geometry when the tag is shown again. */
+    if (changed && s->xdg_toplevel != NULL && (s->wm_mapped || s->wm_presentation_hidden))
+        toplevel_configure_send(s);
     if (s->layer_surface != NULL && s->layer_configured) layer_surface_configure_send(s);
     text_input_popups_reposition(h);
     mark_dirty(h);
@@ -70,6 +73,7 @@ int32_t wmwl_map(uint64_t handle, uint32_t win) {
     if (xw != NULL) return xwl_map_win(h, xw);
     WmwlSurface *s = surface_by_id(h, win);
     if (s == NULL || s->xdg_toplevel == NULL) return 0;
+    s->wm_presentation_hidden = 0;
     if (!s->wm_mapped) {
         s->wm_mapped = 1;
         if (!s->in_stack) {
@@ -111,12 +115,53 @@ int32_t wmwl_unmap(uint64_t handle, uint32_t win) {
     if (s == NULL) return 0;
     stack_remove(s);
     s->wm_mapped = 0;
+    s->wm_presentation_hidden = 0;
     s->drawable = 0;
     s->wm_minimized = 1;
     toplevel_drag_surface_unmapped(s);
     image_capture_toplevel_gone(h, s->id);
     toplevel_ext_state(s);
     focus_clear_if(h, s);
+    mark_dirty(h);
+    return 1;
+}
+
+/* Presentation-only visibility for tag switches (Rust unmap_window_from_space):
+ * hide the surface from the scene and hit tests without a protocol unmap,
+ * WM_STATE Iconic change, minimized foreign-toplevel state, or XUnmapWindow.
+ * Stack order is preserved so z-order sync and tag return stay deterministic. */
+int32_t wmwl_set_presented(uint64_t handle, uint32_t win, int32_t visible) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    int show = visible != 0;
+    XwlWindow *xw = xwl_win_by_id(h, win);
+    if (xw != NULL) {
+        xw->presentation_hidden = !show;
+        WmwlSurface *s = xw->surface;
+        if (s == NULL) { mark_dirty(h); return 1; }
+        if (!show && h->focused == s) focus_clear_if(h, s);
+        s->wm_presentation_hidden = !show;
+        s->wm_mapped = show;
+        if (show && s->buffer != NULL && !s->drawable) {
+            s->drawable = 1;
+            struct wl_resource *out_res = output_res_for_client(h, surface_client(s));
+            if (out_res != NULL) wl_surface_send_enter(s->resource, out_res);
+            push_event(h, event_new(WM_EVENT_EXPOSE, s->id));
+        }
+        mark_dirty(h);
+        return 1;
+    }
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s == NULL || s->role != WM_ROLE_TOPLEVEL) return 0;
+    if (!show && h->focused == s) focus_clear_if(h, s);
+    s->wm_presentation_hidden = !show;
+    s->wm_mapped = show;
+    if (show && s->buffer != NULL && !s->drawable) {
+        s->drawable = 1;
+        struct wl_resource *out_res = output_res_for_client(h, surface_client(s));
+        if (out_res != NULL) wl_surface_send_enter(s->resource, out_res);
+        push_event(h, event_new(WM_EVENT_EXPOSE, s->id));
+    }
     mark_dirty(h);
     return 1;
 }

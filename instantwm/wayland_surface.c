@@ -917,6 +917,7 @@ static void surface_commit_apply_now(WmwlSurface *s) {
              * again through the WM (a fresh MapRequest). */
             s->drawable = 0;
             s->wm_mapped = 0;
+            s->wm_presentation_hidden = 0;
             s->map_requested = 0;
             s->ever_committed = 0;
             stack_remove(s);
@@ -1422,6 +1423,7 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
     s->role = WM_ROLE_NONE;
     s->sw = 1;
     s->sh = 1;
+    s->wm_presentation_hidden = 0;
     s->buffer_scale = 1;
     s->buffer_transform = 0;
     s->sub_sync_mode = 1;

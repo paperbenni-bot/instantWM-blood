@@ -406,7 +406,7 @@ void xwl_surface_serial_committed(WmwlHost *h, WmwlSurface *s) {
         if (w->surface == NULL && w->serial_valid && w->serial == s->xwl_serial) {
             w->surface = s;
             if (s->id == 0) s->id = w->id;
-            if (!w->managed || w->mapped) xwl_surface_show(h, w);
+            if (!w->presentation_hidden && (!w->managed || w->mapped)) xwl_surface_show(h, w);
             else xwl_surface_place(h, w);
             if (w->override_redirect && w->map_requested) xwl_overlay_focus(h, w);
             return;
@@ -424,7 +424,7 @@ static void xwl_window_serial_set(WmwlHost *h, XwlWindow *w, uint64_t serial) {
     if (s == NULL) return;
     w->surface = s;
     if (s->id == 0) s->id = w->id;
-    if (!w->managed || w->mapped) xwl_surface_show(h, w);
+    if (!w->presentation_hidden && (!w->managed || w->mapped)) xwl_surface_show(h, w);
     else xwl_surface_place(h, w);
     if (w->override_redirect && w->map_requested) xwl_overlay_focus(h, w);
 }
@@ -591,6 +591,8 @@ static void xwl_surface_show(WmwlHost *h, XwlWindow *w) {
     NESTED_DEBUG("xwl surface show win=%u surface=%p buffer=%p\n", (unsigned)w->id, (void *)s, s != NULL ? (void *)s->buffer : NULL);
     if (s == NULL) return;
     xwl_surface_place(h, w);
+    s->wm_presentation_hidden = 0;
+    w->presentation_hidden = 0;
     s->wm_mapped = 1;
     if (!s->in_stack) {
         wl_list_insert(&h->stack, &s->link_stack);
@@ -642,6 +644,8 @@ static void xwl_surface_hide(WmwlHost *h, XwlWindow *w) {
     if (s == NULL) return;
     xwl_overlay_unfocus(h, w);
     stack_remove(s);
+    s->wm_presentation_hidden = 0;
+    w->presentation_hidden = 0;
     s->wm_mapped = 0;
     focus_clear_if(h, s);
     mark_dirty(h);
@@ -657,7 +661,7 @@ static void xwl_associate(WmwlHost *h, XwlWindow *w) {
     /* Pointer/hit-test events name the surface by id: for X11 windows that is
      * the WM-visible window id (roleless surfaces have none of their own). */
     if (s->id == 0) s->id = w->id;
-    if (!w->managed || w->mapped) xwl_surface_show(h, w);
+    if (!w->presentation_hidden && (!w->managed || w->mapped)) xwl_surface_show(h, w);
     else xwl_surface_place(h, w);
     if (w->override_redirect && w->map_requested) xwl_overlay_focus(h, w);
 }
@@ -817,7 +821,7 @@ static void xwl_handle_client_message(WmwlHost *h, xcb_client_message_event_t *e
                 if (w->surface == NULL) {
                     w->surface = s;
                     if (s->id == 0) s->id = w->id;
-                    if (!w->managed || w->mapped) xwl_surface_show(h, w);
+                    if (!w->presentation_hidden && (!w->managed || w->mapped)) xwl_surface_show(h, w);
                     else xwl_surface_place(h, w);
                 }
                 break;

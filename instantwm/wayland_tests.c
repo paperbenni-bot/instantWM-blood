@@ -4206,6 +4206,62 @@ int32_t wmwl_test_scene_build(uint64_t handle) {
     return 1;
 }
 
+/* Presentation-only tag visibility: pixels really disappear and return while
+ * protocol map state and minimized state stay untouched. */
+int32_t wmwl_test_presentation_hide(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *c = tc_open(h);
+    if (c == NULL) return 0;
+    int32_t rc = 0;
+    TMapWin mw;
+    memset(&mw, 0, sizeof mw);
+    uint8_t *data = NULL;
+    struct wl_buffer *buf = NULL;
+    const size_t bytes = (size_t)80u * 60u * 4u;
+    if (!tc_map_toplevel(c, 40, 30, 80, 60, &mw)) goto out;
+    buf = tc_shm_buffer(c, 80, 60, &data);
+    if (buf == NULL) goto out;
+    memset(data, 0, bytes);
+    for (size_t i = 0; i < bytes; i += 4u) {
+        data[i + 0] = 0x20u;
+        data[i + 1] = 0x30u;
+        data[i + 2] = 0xE0u;
+        data[i + 3] = 0xFFu;
+    }
+    wl_surface_attach(mw.surf, buf, 0, 0);
+    wl_surface_damage(mw.surf, 0, 0, 80, 60);
+    wl_surface_commit(mw.surf);
+    tc_pump(c, 6);
+
+    uint8_t shown[4], hidden_px[4], restored[4];
+    if (!capture_scene_rgba(h, 60, 50, 1, 1, shown)) { rc = -1; goto out; } /* no GL */
+    if (abs(shown[0] - 23) + abs(shown[1] - 26) + abs(shown[2] - 33) < 60) goto out;
+    WmwlSurface *s = surface_by_id(h, mw.win);
+    if (s == NULL || !s->wm_mapped || s->wm_minimized) goto out;
+    if (!wmwl_set_presented(handle, mw.win, 0)) goto out;
+    if (s->wm_mapped || !s->wm_presentation_hidden || s->wm_minimized) goto out;
+    if (wmwl_test_scene_window_at(handle, 60, 50) == mw.win) goto out;
+    if (!capture_scene_rgba(h, 60, 50, 1, 1, hidden_px)) goto out;
+    if (abs(hidden_px[0] - 23) + abs(hidden_px[1] - 26) + abs(hidden_px[2] - 33) > 12) {
+        fprintf(stderr, "instantwm[test]: presentation hide still draws %02x%02x%02x\n",
+                hidden_px[0], hidden_px[1], hidden_px[2]);
+        goto out;
+    }
+    if (!wmwl_set_presented(handle, mw.win, 1)) goto out;
+    if (!s->wm_mapped || s->wm_presentation_hidden || s->wm_minimized) goto out;
+    if (!capture_scene_rgba(h, 60, 50, 1, 1, restored)) goto out;
+    if (abs(restored[0] - shown[0]) + abs(restored[1] - shown[1]) + abs(restored[2] - shown[2]) > 6) goto out;
+    rc = 1;
+out:
+    if (buf != NULL) wl_buffer_destroy(buf);
+    if (data != NULL) munmap(data, bytes);
+    tc_map_win_destroy(&mw);
+    tc_pump(c, 4);
+    tc_close(c);
+    return rc;
+}
+
 /* Snapshot one live surface in the shape the Blood commit model consumes. */
 static uint32_t commit_token_of(WmwlBuffer *b, WmwlBuffer **tokens) {
     if (b == NULL) return 0u;

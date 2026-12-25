@@ -567,6 +567,30 @@ pub fn wayland_workspaces_apply_names(
     std.cell.Cell.set(names_hash_cell, hash)
 }
 
+/// Hash only the (win, visible) decisions of a visibility plan: layout rect
+/// changes during animations must not re-send presentation state every tick.
+pub fn wayland_visibility_hash(entries: Vec<VisibilityEntry>) -> u64 {
+    let h = 0x84222325cbf29ce4u64
+    for e in entries.view_of() {
+        h = h.wrapping_mul(1099511628211u64) ^ e.win.to_u64()
+        h = h.wrapping_mul(1099511628211u64) ^ (if e.visible { 1u64 } else { 0u64 })
+    }
+    h
+}
+
+/// Project the shared visibility plan onto the compositor's presentation-only
+/// map/unmap state. Returns 0 if any window was not yet known to the host so
+/// the caller can retry on the next tick instead of caching an incomplete pass.
+pub fn wayland_apply_visibility(handle: u64, entries: Vec<VisibilityEntry>) -> i32 needs { WlHost } {
+    let ok = 1i32
+    for e in entries.view_of() {
+        if WlHost.set_presented(handle, e.win, if e.visible { 1i32 } else { 0i32 }) != 1i32 {
+            ok = 0i32
+        }
+    }
+    ok
+}
+
 pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     // Install the C-callable host hooks (C calls back into Blood for them).
     let hooks: u64 = host_hooks_install()
@@ -580,6 +604,7 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
     let workspace_state_hash_cell: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     let workspace_names_hash_cell: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     let workspace_urgent: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    let visibility_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
 
     fn fd() -> i32 {
         if hooks == 0u64 { return -1i32 }
@@ -620,6 +645,14 @@ pub layer WaylandBackend(handle: u64): Backend needs { WlHost } {
 
     fn apply_input_config(patches: Map<str, InputCfgPatch>) {
         let _ = wayland_apply_input_config(handle, patches)
+    }
+
+    fn apply_visibility(entries: Vec<VisibilityEntry>) {
+        let h = wayland_visibility_hash(entries.clone())
+        if h == std.cell.Cell.get(visibility_hash) { return }
+        if wayland_apply_visibility(handle, entries) == 1i32 {
+            std.cell.Cell.set(visibility_hash, h)
+        }
     }
 
     fn sync_modal_atom(win: u32, modal: bool) {

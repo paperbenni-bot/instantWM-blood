@@ -536,6 +536,7 @@ struct WmwlSurface {
     int ever_committed;
     int map_requested;
     int wm_mapped;
+    int wm_presentation_hidden; /* off-tag presentation hide, not a protocol unmap */
     int wm_minimized; /* WM hide retains foreign handles for restore. */
     int drawable;             /* buffer attached while wm-mapped */
     int destroy_emitted;
@@ -963,6 +964,7 @@ typedef struct XwlWindow {
     int override_redirect;
     int managed;              /* delivered to the WM as a client */
     int mapped;               /* the WM mapped it (X MapWindow sent) */
+    int presentation_hidden;  /* off-tag presentation hide; X window stays mapped */
     int map_requested;        /* a map event was already delivered */
     int ignore_unmap;         /* our own XUnmapWindow generated an UnmapNotify */
     uint32_t wm_state;
@@ -2208,6 +2210,7 @@ void wmwl_activation_tokens_prune(WmwlHost *h);
 int32_t wmwl_configure(uint64_t handle, uint32_t win, int32_t x, int32_t y, int32_t w, int32_t ht);
 int32_t wmwl_map(uint64_t handle, uint32_t win);
 int32_t wmwl_unmap(uint64_t handle, uint32_t win);
+int32_t wmwl_set_presented(uint64_t handle, uint32_t win, int32_t visible);
 int32_t wmwl_raise(uint64_t handle, uint32_t win);
 int32_t wmwl_focus(uint64_t handle, uint32_t win);
 int32_t wmwl_kill(uint64_t handle, uint32_t win);
