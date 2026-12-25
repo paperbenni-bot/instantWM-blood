@@ -1,7 +1,7 @@
 # instantWM in Blood — implementation status
 
 Rewrite of instantWM (Rust, `../instantWM`) in Blood. Package: `instantwm/`
-(entry `instantwm.main`). Built with Blood 0.0.22; `BLOOD_CC=clang-19`
+(entry `instantwm.main`). Built with Blood 0.0.23; `BLOOD_CC=clang-19`
 (debug native linking currently needs `--release`; VM tests work in debug).
 Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
 `docs/RUST-PARITY-AUDIT-2.md`, `TECH-DEBT.md`, `C-AUDIT.md`,
@@ -60,16 +60,17 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
     with popup compositing, foreign-toplevel, output management/power,
     ext-workspace (runtime tag sync), transient seat, xdg-toplevel-icon display
     in bar title cells, xdg-toplevel-drag with WM drag handshake, renderer
-    output scale/rotation/transform + buffer transforms + mirror-fit projection
+    output fractional scale/rotation/transform + buffer transforms + mirror-fit projection
     (contain/cover), xdg-shell v5, layer-shell v4, synchronized/stacked
     subsurfaces with recursive input hit testing, client cursor surfaces +
-    compositing/export, tablet-v2 DRM/libinput translation, live nested/DRM
+    compositing/export, tablet-v2 DRM/libinput translation, configured
+    DRM tablet pad actions, live nested/DRM
     input config apply, image-copy-capture (shm/dmabuf/cursor), gamma-control
     (GLES2), DRM-lease protocol paths, security-context filtering and sandbox
     metadata.
   - **DRM/KMS**: libseat/udev/libinput/GBM/EGL/atomic-flip/VT policy and pure
-    session state model; hardware paths remain `TODO(hw)` (no GPU/seat on this
-    machine).
+    session state model. Hardware paths still require testing on a dedicated
+    seat.
 - **UI**: bar model/paint/hit-test/i3bar status parsing/status sources/clock
   fallback, per-monitor tag slots, xdg-toplevel-icon icons, external
   `instantmenu` integration for choosers/tray, native tray menu pointer
@@ -85,35 +86,23 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
 
 ## Remaining / limits
 
-- See `docs/BACKLOG.md`, `PARITY.md`, `PROTOCOLS.md`, and
-  `docs/RUST-PARITY-AUDIT-2.md` for the live checklist. Highlights:
-  - DRM/KMS hardware verification (`TODO(hw)`) and hardware-dependent protocol
-    paths (KMS gamma, DRM lease output handover, DRM modeset/transform/scale).
-  - Remaining protocol/parity items: cursor capture snapshot
-    scale/orientation policy (UX), screenshot/capture orientation policy (UX), parent tablet
-    scaled-coordinate mapping (DRM/nested host), tablet hardware verification
-    (`TODO(hw)`), DRM touch `map_to_output` live config refresh / hardware
-    verification (`TODO(hw)`; mapping/transform semantics wired), portal visual
-    prompt UX, and residual adversarial OPEN items in
-    `docs/ADVERSARIAL-X11.md`/`docs/ADVERSARIAL-WAYLAND.md`.
-  - TECH-DEBT W6 residual items and C-AUDIT deferred mirrors/waves.
-  - UX/design questions collected in `docs/QA-FINDINGS*.md` awaiting user
-    decisions (never encoded into tests before confirmation).
+Use the [current queue](docs/BACKLOG.md) for runtime gaps, hardware
+verification and pending UX decisions. Historical audits include closed
+items. [Protocol coverage](PROTOCOLS.md) and [technical debt](TECH-DEBT.md)
+give more detail by subsystem.
+
 - `instantwmctl` is provided via the `ctl` IPC client in this package; separate
   helper binaries (`instantwm-*`) are replaced by instantmenu/in-process paths.
 
 ## Verification
 
-- `BLOOD_CC=clang-19 blood check`
-- `BLOOD_CC=clang-19 blood test --engine vm` — **1559 picked, 997 executed,
-  997 passed, 0 failed, 562 refused** (Blood 0.0.22, commit `bcf5b2c`).
-- `TMPDIR=/home/benjamin/stuff/.tmp xvfb-run -a -s "-screen 0 1280x800x24"
-  BLOOD_CC=clang-19 blood test --release --engine native` — **1559 picked,
-  1547 executed, 1547 passed, 0 failed, 12 refused** (one earlier rerun
-  reported one uncaptured transient failure; two subsequent full runs passed).
-- Benchmarks were refreshed against `d717177` (`README.md`/`docs/ITERATION.md`;
-  108,133 `.blood` lines then); current tree is larger (new protocol/DRM
-  tests and host wiring merged after that snapshot).
-- `cd instantwm && BLOOD_CC=clang-19 blood build --release` — ok.
-- Counts move as tests are added; refused tests are VM-only tape/fuzz or
-  native-only host tests as appropriate.
+Blood 0.0.23 with clang-19 at `f945afe`. Both suites selected 1,561 tests.
+
+| Engine | Passed | Failed | Refused |
+| --- | ---: | ---: | ---: |
+| VM | 998 | 0 | 563 |
+| Native release under Xvfb | 1,549 | 0 | 12 |
+
+Refusals are engine-specific and produce exit code 2. Blood check and the
+release build passed. Lint still reports warnings. See [AGENTS.md](AGENTS.md)
+for commands and [iteration notes](docs/ITERATION.md) for benchmarks.
