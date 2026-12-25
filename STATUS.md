@@ -96,16 +96,21 @@ give more detail by subsystem.
 
 ## Verification
 
-Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,569
+Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,572
 tests.
 
 | Engine | Passed | Failed | Refused |
 | --- | ---: | ---: | ---: |
-| VM | 1,013 | 0 | 556 |
-| Native release under Xvfb | 1,557 | 0 | 12 |
+| VM | 1,016 | 0 | 556 |
+| Native release under Xvfb | 1,560 | 0 | 12 |
 
-Refusals are engine-specific and produce exit code 2. Blood 0.0.23 executes
-test cohorts in parallel by default; `BLOOD_JOBS=1` serializes native tests
+Every test passed on at least one engine. The refusal lists were disjoint
+and produced exit code 2. The [visibility model](instantwm/runtime/visibility_model_tests.blood)
+exhausted all 128 states on both engines. See [benchmarks](instantwm/bench/README.md)
+for the scope of that proof and timing measurements.
+
+Blood 0.0.23 runs test cohorts in parallel by default.
+`BLOOD_JOBS=1` serializes native tests
 because the X11 cases share the `xvfb-run` display. Blood check, the release
 build (`instantwm` and `ctl`), `scripts/check_backend_conformance.py` and
 `scripts/check_nested_session.sh` (including an XWayland `xterm` tag-switch
