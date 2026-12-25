@@ -158,15 +158,128 @@ static void srv_xdg_toplevel_show_window_menu(struct wl_client *client, struct w
     (void)client; (void)res; (void)seat; (void)serial; (void)x; (void)y; /* TODO */
 }
 
+/* Interactive move/resize requests are handed to the WM runtime through the
+ * existing EWMH moveresize client-message path: x/y carry the host pointer
+ * root coordinates, direction 0 = move and 1..8 = clockwise resize edges,
+ * button 1 = left. The request serial must match the latest pointer button or
+ * key event serial (never 0) and is consumed on success so a duplicate request
+ * cannot start a second drag; stale/zero serials and invalid seats are ignored
+ * per xdg-shell, while an unknown resize_edge raises invalid_resize_edge. */
+static int xdg_toplevel_seat_valid(WmwlHost *h, struct wl_client *client,
+                                   struct wl_resource *seat) {
+    if (h == NULL || client == NULL || seat == NULL) return 0;
+    if (wl_resource_get_client(seat) != client) return 0;
+    const char *cls = wl_resource_get_class(seat);
+    if (cls == NULL || strcmp(cls, wl_seat_interface.name) != 0) return 0;
+    WmwlSeatRes *sr;
+    wl_list_for_each(sr, &h->seat_resources, link) {
+        if (sr != NULL && sr->resource == seat && sr->host == h) return 1;
+    }
+    return 0;
+}
+
+/* The serial must be the latest pointer-button or key serial and must have
+ * been delivered to this client on this toplevel tree (subsurfaces included),
+ * so another client cannot replay a guessed global serial. */
+static int xdg_toplevel_take_serial(WmwlHost *h, struct wl_client *client,
+                                    WmwlSurface *s, uint32_t serial) {
+    if (h == NULL || client == NULL || s == NULL || serial == 0u) return 0;
+    if (h->last_pointer_serial != 0u && serial == h->last_pointer_serial) {
+        WmwlPtr *p;
+        wl_list_for_each(p, &h->pointer_resources, link) {
+            if (p->resource == NULL || p->focused == NULL) continue;
+            if (wl_resource_get_client(p->resource) != client) continue;
+            if (surface_root(p->focused) == s) {
+                h->last_pointer_serial = 0u;
+                return 1;
+            }
+        }
+    }
+    if (h->last_key_serial != 0u && serial == h->last_key_serial) {
+        WmwlKbd *k;
+        wl_list_for_each(k, &h->keyboard_resources, link) {
+            if (k->resource == NULL || k->focused == NULL) continue;
+            if (wl_resource_get_client(k->resource) != client) continue;
+            if (surface_root(k->focused) == s) {
+                h->last_key_serial = 0u;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int xdg_resize_edges_valid(uint32_t edges) {
+    switch (edges) {
+    case XDG_TOPLEVEL_RESIZE_EDGE_NONE:
+    case XDG_TOPLEVEL_RESIZE_EDGE_TOP:
+    case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM:
+    case XDG_TOPLEVEL_RESIZE_EDGE_LEFT:
+    case XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT:
+    case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT:
+    case XDG_TOPLEVEL_RESIZE_EDGE_RIGHT:
+    case XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT:
+    case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* xdg_toplevel resize_edge enum -> EWMH _NET_WM_MOVERESIZE direction. */
+static uint32_t xdg_resize_edge_direction(uint32_t edges) {
+    switch (edges) {
+    case XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT: return 1u;
+    case XDG_TOPLEVEL_RESIZE_EDGE_TOP: return 2u;
+    case XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT: return 3u;
+    case XDG_TOPLEVEL_RESIZE_EDGE_RIGHT: return 4u;
+    case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT: return 5u;
+    case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM: return 6u;
+    case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT: return 7u;
+    case XDG_TOPLEVEL_RESIZE_EDGE_LEFT: return 8u;
+    default: return 0u;
+    }
+}
+
+static void xdg_toplevel_start_interaction(WmwlSurface *s, uint32_t direction) {
+    WmwlHost *h = s->host;
+    WmwlEvent ev = event_new(WM_EVENT_CLIENT_MESSAGE, s->id);
+    ev.x = (int32_t)h->pointer_x;
+    ev.y = (int32_t)h->pointer_y;
+    ev.data[0] = WM_CLIENT_MSG_NET_WM_MOVERESIZE;
+    ev.data[1] = (int64_t)direction;
+    ev.data[2] = 1; /* left button */
+    push_event(h, ev);
+}
+
 static void srv_xdg_toplevel_move(struct wl_client *client, struct wl_resource *res,
                              struct wl_resource *seat, uint32_t serial) {
-    (void)client; (void)res; (void)seat; (void)serial;
-    /* TODO: interactive move (would need a pointer grab + the WM loop). */
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s == NULL || s->host == NULL || s->xdg_toplevel != res
+        || s->role != WM_ROLE_TOPLEVEL) return;
+    WmwlHost *h = s->host;
+    if (!xdg_toplevel_seat_valid(h, client, seat)) return;
+    if (!xdg_toplevel_take_serial(h, client, s, serial)) return;
+    xdg_toplevel_start_interaction(s, 0u);
 }
 
 static void srv_xdg_toplevel_resize(struct wl_client *client, struct wl_resource *res,
                                struct wl_resource *seat, uint32_t serial, uint32_t edges) {
-    (void)client; (void)res; (void)seat; (void)serial; (void)edges; /* TODO */
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s == NULL || s->host == NULL || s->xdg_toplevel != res
+        || s->role != WM_ROLE_TOPLEVEL) return;
+    if (!xdg_resize_edges_valid(edges)) {
+        wl_resource_post_error(res, XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE,
+                               "invalid resize edge");
+        return;
+    }
+    WmwlHost *h = s->host;
+    if (!xdg_toplevel_seat_valid(h, client, seat)) return;
+    uint32_t direction = xdg_resize_edge_direction(edges);
+    /* resize_edge.none is a valid enum value but requests no edge drag. */
+    if (direction == 0u) return;
+    if (!xdg_toplevel_take_serial(h, client, s, serial)) return;
+    xdg_toplevel_start_interaction(s, direction);
 }
 
 static void srv_xdg_toplevel_set_max_size(struct wl_client *client, struct wl_resource *res, int32_t w, int32_t h) {

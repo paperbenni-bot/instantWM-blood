@@ -27,6 +27,7 @@
 #include "security-context-v1-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "xdg-toplevel-drag-v1-client-protocol.h"
+#include "ext-transient-seat-v1-client-protocol.h"
 #include "tablet-v2-client-protocol.h"
 #include "viewporter-client-protocol.h"
 #include "pointer-constraints-unstable-v1-client-protocol.h"
@@ -4174,4 +4175,484 @@ int32_t wmwl_test_activation_double_commit(uint64_t handle) {
         }
     }
     return rc == 1 ? 1 : 0;
+}
+
+/* ========================================================================= */
+/* 10. xdg_toplevel.move / resize interactive requests                       */
+/* ========================================================================= */
+
+typedef struct MtXdgMove {
+    int active;
+    uint64_t handle;
+    WmwlHost *host;
+    MtClient c;
+    MtTop top;
+    int has_top;
+    struct wl_pointer *pointer;
+    struct wl_seat *alt_seat;
+    uint32_t button_serial;
+    uint32_t last_serial;
+    int press_count;
+    int release_count;
+    int enter_count;
+} MtXdgMove;
+
+static void mt_xm_ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
+                            struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y) {
+    (void)ptr; (void)serial; (void)surface; (void)x; (void)y;
+    ((MtXdgMove *)data)->enter_count++;
+}
+static void mt_xm_ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial,
+                            struct wl_surface *surface) {
+    (void)data; (void)ptr; (void)serial; (void)surface;
+}
+static void mt_xm_ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time,
+                             wl_fixed_t x, wl_fixed_t y) {
+    (void)data; (void)ptr; (void)time; (void)x; (void)y;
+}
+static void mt_xm_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial,
+                             uint32_t time, uint32_t button, uint32_t state) {
+    (void)ptr; (void)time; (void)button;
+    MtXdgMove *m = data;
+    m->last_serial = serial;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        m->button_serial = serial;
+        m->press_count++;
+    } else {
+        m->release_count++;
+    }
+}
+static void mt_xm_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time,
+                           uint32_t axis, wl_fixed_t value) {
+    (void)data; (void)ptr; (void)time; (void)axis; (void)value;
+}
+static void mt_xm_ptr_frame(void *data, struct wl_pointer *ptr) {
+    (void)data; (void)ptr;
+}
+static void mt_xm_ptr_axis_source(void *data, struct wl_pointer *ptr, uint32_t source) {
+    (void)data; (void)ptr; (void)source;
+}
+static void mt_xm_ptr_axis_stop(void *data, struct wl_pointer *ptr, uint32_t time,
+                                uint32_t axis) {
+    (void)data; (void)ptr; (void)time; (void)axis;
+}
+static void mt_xm_ptr_axis_discrete(void *data, struct wl_pointer *ptr, uint32_t axis,
+                                    int32_t discrete) {
+    (void)data; (void)ptr; (void)axis; (void)discrete;
+}
+static void mt_xm_ptr_axis_value120(void *data, struct wl_pointer *ptr, uint32_t axis,
+                                    int32_t value120) {
+    (void)data; (void)ptr; (void)axis; (void)value120;
+}
+static void mt_xm_ptr_axis_relative(void *data, struct wl_pointer *ptr, uint32_t axis,
+                                    uint32_t direction) {
+    (void)data; (void)ptr; (void)axis; (void)direction;
+}
+static const struct wl_pointer_listener mt_xm_ptr_listener = {
+    .enter = mt_xm_ptr_enter,
+    .leave = mt_xm_ptr_leave,
+    .motion = mt_xm_ptr_motion,
+    .button = mt_xm_ptr_button,
+    .axis = mt_xm_ptr_axis,
+    .frame = mt_xm_ptr_frame,
+    .axis_source = mt_xm_ptr_axis_source,
+    .axis_stop = mt_xm_ptr_axis_stop,
+    .axis_discrete = mt_xm_ptr_axis_discrete,
+    .axis_value120 = mt_xm_ptr_axis_value120,
+    .axis_relative_direction = mt_xm_ptr_axis_relative,
+};
+
+static void mt_xm_close(MtXdgMove *m, WmwlHost *h) {
+    if (m->pointer != NULL) {
+        wl_pointer_destroy(m->pointer);
+        m->pointer = NULL;
+    }
+    if (m->has_top) {
+        mt_top_destroy(&m->top);
+        m->has_top = 0;
+    }
+    if (m->c.display != NULL) mt_close(&m->c);
+    memset(m, 0, sizeof *m);
+    if (h != NULL && h->loop != NULL && h->display != NULL) {
+        for (int i = 0; i < 4; i++) {
+            wl_event_loop_dispatch(h->loop, 0);
+            wl_display_flush_clients(h->display);
+        }
+    }
+}
+
+static int mt_xm_open(MtXdgMove *m, WmwlHost *h, uint64_t handle) {
+    memset(m, 0, sizeof *m);
+    if (!mt_open(h, handle, &m->c)) return 0;
+    m->active = 1;
+    m->host = h;
+    m->handle = handle;
+    if (m->c.seat != NULL) {
+        m->pointer = wl_seat_get_pointer(m->c.seat);
+        if (m->pointer != NULL)
+            wl_pointer_add_listener(m->pointer, &mt_xm_ptr_listener, m);
+        mt_pump(&m->c, 2);
+    }
+    if (!mt_top_create(&m->c, &m->top, "xdg-move", 100, 100, 200, 150,
+                       0xFF336699u)) {
+        mt_xm_close(m, h);
+        return 0;
+    }
+    m->has_top = 1;
+    WmwlEvent ev;
+    while (pop_event(h, &ev)) {}
+    return 1;
+}
+
+static int mt_xm_press(MtXdgMove *m, int32_t x, int32_t y) {
+    if (m == NULL || m->host == NULL || !m->has_top) return 0;
+    host_pointer_motion(m->host, (double)x, (double)y);
+    host_pointer_button(m->host, BTN_LEFT, 1);
+    mt_pump(&m->c, 4);
+    return m->c.alive ? 1 : 0;
+}
+
+static int mt_xm_release(MtXdgMove *m, int32_t x, int32_t y) {
+    if (m == NULL || m->host == NULL || !m->has_top) return 0;
+    host_pointer_motion(m->host, (double)x, (double)y);
+    host_pointer_button(m->host, BTN_LEFT, 0);
+    mt_pump(&m->c, 4);
+    return m->c.alive ? 1 : 0;
+}
+
+static void mt_xm_pump_server(WmwlHost *h) {
+    for (int i = 0; i < 4; i++) {
+        wl_event_loop_dispatch(h->loop, 0);
+        wl_display_flush_clients(h->display);
+    }
+}
+
+static int mt_xm_send_request(MtXdgMove *m, int32_t is_resize, uint32_t edges,
+                              uint32_t serial, int32_t seat_kind) {
+    if (m == NULL || !m->has_top || m->top.tl == NULL) return 0;
+    struct wl_seat *seat = m->c.seat;
+    if (seat_kind == 1) seat = (struct wl_seat *)m->top.surface;
+    else if (seat_kind == 2) seat = (struct wl_seat *)m->c.compositor;
+    else if (seat_kind == 3) seat = NULL;
+    else if (seat_kind == 4) seat = m->alt_seat;
+    if (is_resize != 0) xdg_toplevel_resize(m->top.tl, seat, serial, edges);
+    else xdg_toplevel_move(m->top.tl, seat, serial);
+    if (m->c.display != NULL) wl_display_flush(m->c.display);
+    return 1;
+}
+
+static int mt_xm_collect_moves(WmwlHost *h, uint32_t win, WmwlEvent *out, int cap) {
+    int n = 0;
+    WmwlEvent ev;
+    while (pop_event(h, &ev)) {
+        if (ev.kind != WM_EVENT_CLIENT_MESSAGE) continue;
+        if (ev.data[0] != WM_CLIENT_MSG_NET_WM_MOVERESIZE) continue;
+        if (ev.win != win) continue;
+        if (n < cap) out[n] = ev;
+        n++;
+    }
+    return n;
+}
+
+static int mt_xm_move_event_ok(const WmwlEvent *ev, uint32_t win, int32_t x,
+                               int32_t y, uint32_t direction) {
+    return ev->kind == WM_EVENT_CLIENT_MESSAGE && ev->win == win
+        && ev->x == x && ev->y == y && ev->data[0] == WM_CLIENT_MSG_NET_WM_MOVERESIZE
+        && ev->data[1] == (int64_t)direction && ev->data[2] == 1;
+}
+
+static void mt_xm_tseat_ready(void *data, struct ext_transient_seat_v1 *seat,
+                              uint32_t global_name) {
+    (void)seat;
+    *(uint32_t *)data = global_name;
+}
+static void mt_xm_tseat_denied(void *data, struct ext_transient_seat_v1 *seat) {
+    (void)data; (void)seat;
+}
+static const struct ext_transient_seat_v1_listener mt_xm_tseat_listener = {
+    .ready = mt_xm_tseat_ready,
+    .denied = mt_xm_tseat_denied,
+};
+
+/* Standalone protocol/serial/seat/edge native probe (no WM runtime). */
+int32_t wmwl_test_xdg_move_protocol(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    int ok = 1;
+    MtXdgMove m;
+    memset(&m, 0, sizeof m);
+    if (!mt_xm_open(&m, h, handle)) return 0;
+    WmwlEvent evs[4];
+    static const struct { uint32_t edges; uint32_t direction; } directions[] = {
+        { 1u, 2u }, { 2u, 6u }, { 4u, 8u }, { 5u, 1u },
+        { 6u, 7u }, { 8u, 4u }, { 9u, 3u }, { 10u, 5u },
+    };
+    /* Every valid resize_edge maps to its EWMH direction; zero/stale serials
+     * and invalid seats are ignored; a repeated valid request is consumed
+     * once so only one drag request reaches the WM. */
+    for (size_t i = 0; ok && i < sizeof directions / sizeof directions[0]; i++) {
+        if (!mt_xm_press(&m, 150, 140)) { ok = 0; break; }
+        WmwlEvent junk;
+        while (pop_event(h, &junk)) {}
+        uint32_t serial = m.button_serial;
+        if (serial == 0u) { ok = 0; break; }
+        mt_xm_send_request(&m, 1, directions[i].edges, 0u, 0);
+        mt_xm_send_request(&m, 1, directions[i].edges, serial + 4097u, 0);
+        mt_xm_pump_server(h);
+        int n = mt_xm_collect_moves(h, m.top.win, evs, 4);
+        if (n != 0) { ok = 0; fprintf(stderr, "instantwm[test]: xdg move accepted bad serial\n"); break; }
+        mt_xm_send_request(&m, 1, directions[i].edges, serial, 0);
+        mt_xm_send_request(&m, 1, directions[i].edges, serial, 0);
+        mt_xm_pump_server(h);
+        n = mt_xm_collect_moves(h, m.top.win, evs, 4);
+        if (n != 1 || !mt_xm_move_event_ok(&evs[0], m.top.win, 150, 140,
+                                           directions[i].direction)) {
+            ok = 0;
+            fprintf(stderr, "instantwm[test]: xdg resize edge %u failed n=%d dir=%u\n",
+                    directions[i].edges, n, n > 0 ? (unsigned)evs[0].data[1] : 0u);
+            break;
+        }
+        if (!mt_xm_release(&m, 150, 140)) { ok = 0; break; }
+        while (pop_event(h, &junk)) {}
+    }
+    /* move direction 0; resize edge none is valid and emits nothing. */
+    if (ok) {
+        if (!mt_xm_press(&m, 150, 140)) ok = 0;
+        WmwlEvent junk;
+        while (pop_event(h, &junk)) {}
+        uint32_t serial = m.button_serial;
+        mt_xm_send_request(&m, 1, 0u, serial, 0);
+        mt_xm_pump_server(h);
+        if (mt_xm_collect_moves(h, m.top.win, evs, 4) != 0) {
+            ok = 0; fprintf(stderr, "instantwm[test]: xdg resize none emitted\n");
+        }
+        mt_xm_send_request(&m, 0, 0u, serial, 0);
+        mt_xm_pump_server(h);
+        int n = mt_xm_collect_moves(h, m.top.win, evs, 4);
+        if (n != 1 || !mt_xm_move_event_ok(&evs[0], m.top.win, 150, 140, 0u)) {
+            ok = 0; fprintf(stderr, "instantwm[test]: xdg move direction failed n=%d\n", n);
+        }
+        if (!mt_xm_release(&m, 150, 140)) ok = 0;
+        while (pop_event(h, &junk)) {}
+    }
+    mt_xm_close(&m, h);
+
+    /* Invalid enum values raise xdg_toplevel.invalid_resize_edge. */
+    static const uint32_t invalid_edges[] = { 3u, 7u, 11u, 12u, 15u, 99u };
+    for (size_t i = 0; ok && i < sizeof invalid_edges / sizeof invalid_edges[0]; i++) {
+        MtXdgMove bad;
+        memset(&bad, 0, sizeof bad);
+        if (!mt_xm_open(&bad, h, handle)) { ok = 0; break; }
+        if (!mt_xm_press(&bad, 150, 140)) { ok = 0; mt_xm_close(&bad, h); break; }
+        WmwlEvent junk;
+        while (pop_event(h, &junk)) {}
+        mt_xm_send_request(&bad, 1, invalid_edges[i], bad.button_serial, 0);
+        if (!mt_td_error_seen(&bad.c, &xdg_toplevel_interface,
+                              XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE)) {
+            ok = 0;
+            fprintf(stderr, "instantwm[test]: invalid resize edge %u accepted\n",
+                    invalid_edges[i]);
+        }
+        mt_xm_close(&bad, h);
+    }
+    /* Wrong-interface seat object: libwayland rejects the type at dispatch or
+     * the host seat check ignores it; either way no moveresize reaches the WM
+     * and the host stays healthy. */
+    if (ok) {
+        MtXdgMove bad;
+        memset(&bad, 0, sizeof bad);
+        if (!mt_xm_open(&bad, h, handle)) ok = 0;
+        else {
+            if (!mt_xm_press(&bad, 150, 140)) ok = 0;
+            WmwlEvent junk;
+            while (pop_event(h, &junk)) {}
+            mt_xm_send_request(&bad, 0, 0u, bad.button_serial, 1);
+            mt_xm_pump_server(h);
+            if (mt_xm_collect_moves(h, bad.top.win, evs, 4) != 0) {
+                ok = 0;
+                fprintf(stderr, "instantwm[test]: bad seat forwarded moveresize\n");
+            }
+            mt_pump(&bad.c, 2);
+            mt_xm_close(&bad, h);
+            if (!h->open) ok = 0;
+        }
+    }
+    /* A transient wl_seat is a same-client wl_seat but cannot be the seat of
+     * a pointer user event; it is ignored without consuming the real serial
+     * or killing the client. */
+    if (ok) {
+        MtXdgMove ts;
+        memset(&ts, 0, sizeof ts);
+        if (!mt_xm_open(&ts, h, handle)) ok = 0;
+        else {
+            struct wl_seat *main_seat = ts.c.seat;
+            struct ext_transient_seat_manager_v1 *mgr =
+                mt_bind(&ts.c, "ext_transient_seat_manager_v1",
+                        &ext_transient_seat_manager_v1_interface, 1);
+            if (mgr == NULL || main_seat == NULL) ok = 0;
+            else {
+                struct ext_transient_seat_v1 *handle_obj =
+                    ext_transient_seat_manager_v1_create(mgr);
+                uint32_t gname = 0u;
+                if (handle_obj == NULL) ok = 0;
+                else
+                    ext_transient_seat_v1_add_listener(
+                        handle_obj, &mt_xm_tseat_listener, &gname);
+                for (int i = 0; ok && i < 8 && gname == 0u; i++) {
+                    mt_pump(&ts.c, 2);
+                    ts.c.seat = main_seat; /* registry binds the new seat global */
+                }
+                /* The registry callback re-binds the temporary wl_seat into
+                 * ts.c.seat; restore the main seat for the normal request. */
+                ts.c.seat = main_seat;
+                struct wl_seat *tseat = NULL;
+                if (gname != 0u)
+                    tseat = wl_registry_bind(ts.c.registry, gname,
+                                             &wl_seat_interface, 5);
+                if (handle_obj == NULL || tseat == NULL
+                    || !mt_xm_press(&ts, 150, 140)) ok = 0;
+                else {
+                    WmwlEvent junk;
+                    while (pop_event(h, &junk)) {}
+                    uint32_t serial = ts.button_serial;
+                    ts.alt_seat = tseat;
+                    mt_xm_send_request(&ts, 0, 0u, serial, 4);
+                    mt_xm_pump_server(h);
+                    if (mt_xm_collect_moves(h, ts.top.win, evs, 4) != 0) {
+                        ok = 0;
+                        fprintf(stderr, "instantwm[test]: transient seat forwarded moveresize\n");
+                    }
+                    mt_pump(&ts.c, 2);
+                    ts.c.seat = main_seat;
+                    if (!ts.c.alive || serial == 0u) ok = 0;
+                    mt_xm_send_request(&ts, 0, 0u, serial, 0);
+                    mt_xm_pump_server(h);
+                    int n2 = mt_xm_collect_moves(h, ts.top.win, evs, 4);
+                    if (n2 != 1
+                        || !mt_xm_move_event_ok(&evs[0], ts.top.win, 150, 140, 0u)) {
+                        ok = 0;
+                        fprintf(stderr, "instantwm[test]: main seat after transient failed n=%d\n", n2);
+                    }
+                    (void)mt_xm_release(&ts, 150, 140);
+                    while (pop_event(h, &junk)) {}
+                }
+                if (tseat != NULL) wl_seat_destroy(tseat);
+                if (handle_obj != NULL) ext_transient_seat_v1_destroy(handle_obj);
+            }
+            mt_xm_close(&ts, h);
+        }
+    }
+    return ok ? 1 : 0;
+}
+
+/* Disconnect immediately after a valid request reaches the socket: the host
+ * must stay healthy and a fresh client session must still map and drag. */
+int32_t wmwl_test_xdg_move_disconnect(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    MtXdgMove m;
+    memset(&m, 0, sizeof m);
+    if (!mt_xm_open(&m, h, handle)) return 0;
+    if (!mt_xm_press(&m, 150, 140)) { mt_xm_close(&m, h); return 0; }
+    WmwlEvent junk;
+    while (pop_event(h, &junk)) {}
+    uint32_t serial = m.button_serial;
+    mt_xm_send_request(&m, 0, 0u, serial, 0);
+    /* Abrupt disconnect without pumping the server loop. */
+    if (m.c.display != NULL) {
+        wl_display_disconnect(m.c.display);
+        m.c.display = NULL;
+    }
+    memset(&m, 0, sizeof m);
+    for (int i = 0; i < 4; i++) {
+        wl_event_loop_dispatch(h->loop, 0);
+        wl_display_flush_clients(h->display);
+    }
+    while (pop_event(h, &junk)) {}
+    int ok = h->open;
+    MtXdgMove fresh;
+    memset(&fresh, 0, sizeof fresh);
+    if (ok && mt_xm_open(&fresh, h, handle)) {
+        if (!mt_xm_press(&fresh, 150, 140)) ok = 0;
+        while (pop_event(h, &junk)) {}
+        uint32_t fresh_serial = fresh.button_serial;
+        mt_xm_send_request(&fresh, 0, 0u, fresh_serial, 0);
+        mt_xm_pump_server(h);
+        WmwlEvent evs[2];
+        int n = mt_xm_collect_moves(h, fresh.top.win, evs, 2);
+        if (n != 1 || !mt_xm_move_event_ok(&evs[0], fresh.top.win, 150, 140, 0u)) ok = 0;
+        (void)mt_xm_release(&fresh, 150, 140);
+        while (pop_event(h, &junk)) {}
+    } else {
+        ok = 0;
+    }
+    mt_xm_close(&fresh, h);
+    return ok ? 1 : 0;
+}
+
+/* Scripted live-client session for Blood runtime integration tests. */
+static MtXdgMove g_xdg_move;
+
+static void mt_xm_global_reset(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (g_xdg_move.host != NULL && g_xdg_move.host == h) {
+        mt_xm_close(&g_xdg_move, h);
+    } else if (g_xdg_move.c.display != NULL || g_xdg_move.host != NULL) {
+        if (g_xdg_move.c.display != NULL) wl_display_disconnect(g_xdg_move.c.display);
+        memset(&g_xdg_move, 0, sizeof g_xdg_move);
+    }
+}
+
+int32_t wmwl_test_xdg_move_open(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    mt_xm_global_reset(handle);
+    if (!mt_xm_open(&g_xdg_move, h, handle)) return 0;
+    return (int32_t)g_xdg_move.top.win;
+}
+
+void wmwl_test_xdg_move_close(uint64_t handle) {
+    mt_xm_global_reset(handle);
+}
+
+int32_t wmwl_test_xdg_move_press(uint64_t handle, int32_t x, int32_t y) {
+    if (g_xdg_move.host == NULL || g_xdg_move.handle != handle) return 0;
+    return mt_xm_press(&g_xdg_move, x, y);
+}
+
+int32_t wmwl_test_xdg_move_release(uint64_t handle, int32_t x, int32_t y) {
+    if (g_xdg_move.host == NULL || g_xdg_move.handle != handle) return 0;
+    return mt_xm_release(&g_xdg_move, x, y);
+}
+
+uint32_t wmwl_test_xdg_move_press_serial(uint64_t handle) {
+    if (g_xdg_move.host == NULL || g_xdg_move.handle != handle) return 0u;
+    return g_xdg_move.button_serial;
+}
+
+uint32_t wmwl_test_xdg_move_last_serial(uint64_t handle) {
+    if (g_xdg_move.host == NULL || g_xdg_move.handle != handle) return 0u;
+    return g_xdg_move.last_serial;
+}
+
+int32_t wmwl_test_xdg_move_request(uint64_t handle, int32_t is_resize, uint32_t edges,
+                                   uint32_t serial, int32_t seat_kind) {
+    if (g_xdg_move.host == NULL || g_xdg_move.handle != handle) return 0;
+    return mt_xm_send_request(&g_xdg_move, is_resize, edges, serial, seat_kind);
+}
+
+int32_t wmwl_test_xdg_move_press_count(uint64_t handle) {
+    if (g_xdg_move.host == NULL || g_xdg_move.handle != handle) return -1;
+    return g_xdg_move.press_count;
+}
+
+int32_t wmwl_test_xdg_move_release_count(uint64_t handle) {
+    if (g_xdg_move.host == NULL || g_xdg_move.handle != handle) return -1;
+    return g_xdg_move.release_count;
+}
+
+int32_t wmwl_test_xdg_move_pump(uint64_t handle) {
+    if (g_xdg_move.host == NULL || g_xdg_move.handle != handle) return 0;
+    mt_pump(&g_xdg_move.c, 4);
+    return g_xdg_move.c.alive ? 1 : 0;
 }
