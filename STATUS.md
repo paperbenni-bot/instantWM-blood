@@ -96,13 +96,13 @@ give more detail by subsystem.
 
 ## Verification
 
-Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,568
+Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,569
 tests.
 
 | Engine | Passed | Failed | Refused |
 | --- | ---: | ---: | ---: |
-| VM | 1,013 | 0 | 555 |
-| Native release under Xvfb | 1,556 | 0 | 12 |
+| VM | 1,013 | 0 | 556 |
+| Native release under Xvfb | 1,557 | 0 | 12 |
 
 Refusals are engine-specific and produce exit code 2. Blood 0.0.23 executes
 test cohorts in parallel by default; `BLOOD_JOBS=1` serializes native tests
