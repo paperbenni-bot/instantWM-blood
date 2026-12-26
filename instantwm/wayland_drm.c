@@ -192,7 +192,7 @@ typedef struct WmDrmOut {
     EGLSurface egl;
     struct gbm_bo *front;     /* currently scanned out */
     struct gbm_bo *pending;   /* locked, flip in flight */
-    int flip_pending;
+    uintptr_t flip_cookie;
     uint32_t mode_blob;
 } WmDrmOut;
 
@@ -266,7 +266,7 @@ typedef struct WmDrm {
     int session_active;
     int (*submit)(WmwlHost *);
     int devices_changed;
-    uint8_t vt_keys[WM_KEY_STATE_CAP];
+    uint8_t held_keys[WM_KEY_STATE_CAP];
     uint32_t seat_event;
     int hotplug_pending;
     int lid;                 /* -1 no switch known, 0 open, 1 closed */
@@ -427,30 +427,41 @@ static void drm_seat_enable(struct libseat *seat, void *data) {
 
 static void drm_send_modifiers(WmwlHost *h);
 
+/* Finish local buffer ownership even when losing DRM master suppresses
+ * the event. A late callback cannot match the retired cookie. */
+static void drm_retire_flip(WmDrmOut *o) {
+    if (!o->flip_cookie) return;
+    if (o->front) gbm_surface_release_buffer(o->gbm, o->front);
+    o->front = o->pending;
+    o->pending = NULL;
+    o->flip_cookie = 0;
+}
+
+/* Balance XKB presses and deferred client verdicts before libinput
+ * suspends. Their physical releases may happen on a different VT. */
+static void drm_release_keys(WmDrm *d, WmwlHost *h) {
+    shortcut_cancel(h);
+    for (uint32_t code = 0; code < WM_KEY_STATE_CAP; ++code) {
+        if (!d->held_keys[code]) continue;
+        d->held_keys[code] = 0;
+        host_key(h, code, 0);
+    }
+    if (h->xkb_state) {
+        xkb_state_update_mask(h->xkb_state, 0, 0, h->mods_locked, 0, 0, h->mods_group);
+        drm_send_modifiers(h);
+    }
+}
+
 static void drm_seat_disable(struct libseat *seat, void *data) {
     WmDrm *d = data;
     drm_lease_finish_all();
     d->session_active = 0;
     drm_lease_refresh();
-    shortcut_cancel(&g_host);
-    memset(d->vt_keys, 0, sizeof d->vt_keys);
+    drm_release_keys(d, &g_host);
     if (d->li != NULL) libinput_suspend(d->li);
-    /* Releases on the other VT will never reach this XKB state. */
-    if (g_host.xkb_state) {
-        xkb_state_update_mask(g_host.xkb_state, 0, 0, g_host.mods_locked,
-                              0, 0, g_host.mods_group);
-        drm_send_modifiers(&g_host);
-    }
-    /* The kernel drops pending page flips with DRM master. Retire them here:
-     * no flip event will ever arrive for them (TODO(hw): verify on hardware). */
     for (int i = 0; i < d->out_count; i++) {
-        WmDrmOut *o = &d->outs[i];
-        if (!o->flip_pending) continue;
-        if (o->front != NULL) gbm_surface_release_buffer(o->gbm, o->front);
-        o->front = o->pending;
-        o->pending = NULL;
-        o->flip_pending = 0;
-        o->dirty = 1;
+        drm_retire_flip(&d->outs[i]);
+        d->outs[i].dirty = 1;
     }
     drm_push_session_event(d, WMDRM_SESSION_EVENT_PAUSE);
     if (libseat_disable_seat(seat) < 0) perror("instantwm: disable seat");
@@ -1146,47 +1157,6 @@ static int drm_best_mode_index(const WmDrmConn *c) {
     return (int)drm_best_mode_apply(1, modes, (size_t)count);
 }
 
-static int drm_discover_planes(WmDrm *d) {
-    drmModePlaneRes *pres = drmModeGetPlaneResources(d->drm_fd);
-    if (pres == NULL) return 0;
-    for (uint32_t i = 0; i < pres->count_planes; i++) {
-        drmModePlane *p = drmModeGetPlane(d->drm_fd, pres->planes[i]);
-        if (p == NULL) continue;
-        uint64_t type = 0;
-        uint32_t type_id = drm_prop_id(d->drm_fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "type", &type);
-        if (type_id != 0 && type == DRM_PLANE_TYPE_PRIMARY) {
-            for (int k = 0; k < d->crtc_count; k++) {
-                WmDrmCrtc *c = &d->crtcs[k];
-                if (c->plane_id != 0) continue;
-                if ((p->possible_crtcs & (1u << c->index)) == 0) continue;
-                c->plane_id = p->plane_id;
-                c->p_fb = drm_prop_id(d->drm_fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID", NULL);
-                c->p_crtc = drm_prop_id(d->drm_fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID", NULL);
-                c->p_src_x = drm_prop_id(d->drm_fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_X", NULL);
-                c->p_src_y = drm_prop_id(d->drm_fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_Y", NULL);
-                c->p_src_w = drm_prop_id(d->drm_fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_W", NULL);
-                c->p_src_h = drm_prop_id(d->drm_fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_H", NULL);
-                c->p_crtc_x = drm_prop_id(d->drm_fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_X", NULL);
-                c->p_crtc_y = drm_prop_id(d->drm_fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y", NULL);
-                c->p_crtc_w = drm_prop_id(d->drm_fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W", NULL);
-                c->p_crtc_h = drm_prop_id(d->drm_fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H", NULL);
-                /* Property discovery for the future direct-scanout path
-                 * (drm_plane_caps in wayland_drm.blood): rotation, zpos and
-                 * IN_FORMATS are only recorded, never used for scanout. */
-                uint32_t rotation = drm_prop_id(d->drm_fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "rotation", NULL);
-                uint32_t zpos = drm_prop_id(d->drm_fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "zpos", NULL);
-                uint32_t in_formats = drm_prop_id(d->drm_fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "IN_FORMATS", NULL);
-                (void)rotation;
-                (void)zpos;
-                (void)in_formats;
-            }
-        }
-        drmModeFreePlane(p);
-    }
-    drmModeFreePlaneResources(pres);
-    return 1;
-}
-
 /* Breadth-first augmenting path from start, mirroring drm_augment in
  * wayland_drm.blood. Iterative and bounded by the head/CRTC tables. */
 static void drm_match_augment(int start,
@@ -1301,6 +1271,49 @@ static uint32_t drm_match_crtcs_apply(int use_hook, uint32_t crtc_count, uint32_
     return head_count;
 }
 
+/* Primary planes also form a one-to-one matching. Prefer live KMS
+ * bindings and let the same Blood matcher handle overlapping masks. */
+static int drm_discover_planes(WmDrm *d) {
+    drmModePlaneRes *pres = drmModeGetPlaneResources(d->drm_fd);
+    if (!pres) return 0;
+    uint32_t ids[WMDRM_MAX_OUTPUTS], masks[WMDRM_MAX_OUTPUTS];
+    int32_t preferred[WMDRM_MAX_OUTPUTS], assigned[WMDRM_MAX_OUTPUTS];
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < pres->count_planes && count < WMDRM_MAX_OUTPUTS; ++i) {
+        drmModePlane *plane = drmModeGetPlane(d->drm_fd, pres->planes[i]);
+        if (!plane) { drmModeFreePlaneResources(pres); return 0; }
+        uint64_t type = 0;
+        uint32_t property = drm_prop_id(d->drm_fd, plane->plane_id, DRM_MODE_OBJECT_PLANE, "type", &type);
+        if (property && type == DRM_PLANE_TYPE_PRIMARY) {
+            ids[count] = plane->plane_id;
+            masks[count] = plane->possible_crtcs;
+            preferred[count] = -1;
+            for (int k = 0; k < d->crtc_count; ++k)
+                if (d->crtcs[k].id == plane->crtc_id) preferred[count] = k;
+            ++count;
+        }
+        drmModeFreePlane(plane);
+    }
+    drmModeFreePlaneResources(pres);
+    drm_match_crtcs_apply(1, d->crtc_count, count, masks, count, preferred, count, assigned, count);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (assigned[i] < 0) continue;
+        WmDrmCrtc *c = &d->crtcs[assigned[i]];
+        c->plane_id = ids[i];
+        c->p_fb = drm_prop_id(d->drm_fd, ids[i], DRM_MODE_OBJECT_PLANE, "FB_ID", NULL);
+        c->p_crtc = drm_prop_id(d->drm_fd, ids[i], DRM_MODE_OBJECT_PLANE, "CRTC_ID", NULL);
+        c->p_src_x = drm_prop_id(d->drm_fd, ids[i], DRM_MODE_OBJECT_PLANE, "SRC_X", NULL);
+        c->p_src_y = drm_prop_id(d->drm_fd, ids[i], DRM_MODE_OBJECT_PLANE, "SRC_Y", NULL);
+        c->p_src_w = drm_prop_id(d->drm_fd, ids[i], DRM_MODE_OBJECT_PLANE, "SRC_W", NULL);
+        c->p_src_h = drm_prop_id(d->drm_fd, ids[i], DRM_MODE_OBJECT_PLANE, "SRC_H", NULL);
+        c->p_crtc_x = drm_prop_id(d->drm_fd, ids[i], DRM_MODE_OBJECT_PLANE, "CRTC_X", NULL);
+        c->p_crtc_y = drm_prop_id(d->drm_fd, ids[i], DRM_MODE_OBJECT_PLANE, "CRTC_Y", NULL);
+        c->p_crtc_w = drm_prop_id(d->drm_fd, ids[i], DRM_MODE_OBJECT_PLANE, "CRTC_W", NULL);
+        c->p_crtc_h = drm_prop_id(d->drm_fd, ids[i], DRM_MODE_OBJECT_PLANE, "CRTC_H", NULL);
+    }
+    return 1;
+}
+
 /* Maximum matching between connectors and CRTCs, keeping previous
  * assignments when they are still valid. Blood owns the decision through
  * g_wmwl_drm_assign_crtcs (drm_assign_crtcs); the C fallback stays here. */
@@ -1311,7 +1324,7 @@ static void drm_match_crtcs(WmDrm *d) {
     for (int i = 0; i < d->conn_count; i++) {
         uint32_t mask = 0u;
         for (int k = 0; k < d->crtc_count; k++) {
-            if ((d->conns[i].possible_crtcs & (1u << d->crtcs[k].index)) != 0u) {
+            if (d->crtcs[k].plane_id && (d->conns[i].possible_crtcs & (1u << d->crtcs[k].index)) != 0u) {
                 mask |= 1u << k;
             }
         }
@@ -1325,18 +1338,20 @@ static void drm_match_crtcs(WmDrm *d) {
     for (int i = 0; i < d->conn_count; i++) d->conns[i].crtc_index = out[i];
 }
 
-static int drm_discover(WmDrm *d) {
+static int drm_previous_controller(const WmDrm *old, const WmDrm *next, uint32_t connector) {
+    for (int i = 0; old && i < old->out_count; ++i) {
+        const WmDrmOut *output = &old->outs[i];
+        if (old->conns[output->conn_index].id != connector) continue;
+        uint32_t id = old->crtcs[output->crtc_index].id;
+        for (int k = 0; k < next->crtc_count; ++k)
+            if (next->crtcs[k].id == id) return k;
+    }
+    return -1;
+}
+
+static int drm_discover(WmDrm *d, const WmDrm *old) {
     drmModeRes *res = drmModeGetResources(d->drm_fd);
     if (res == NULL) return 0;
-
-    /* Preserve CRTC assignments across a reprobe. */
-    int old_crtc[WMDRM_MAX_OUTPUTS];
-    uint32_t old_conn[WMDRM_MAX_OUTPUTS];
-    int old_count = d->conn_count;
-    for (int i = 0; i < old_count && i < WMDRM_MAX_OUTPUTS; i++) {
-        old_crtc[i] = d->conns[i].crtc_index;
-        old_conn[i] = d->conns[i].id;
-    }
 
     d->crtc_count = 0;
     for (int i = 0; i < res->count_crtcs && d->crtc_count < WMDRM_MAX_CRTCS; i++) {
@@ -1351,7 +1366,7 @@ static int drm_discover(WmDrm *d) {
     d->conn_count = 0;
     for (int i = 0; i < res->count_connectors && d->conn_count < WMDRM_MAX_OUTPUTS; i++) {
         drmModeConnector *conn = drmModeGetConnector(d->drm_fd, res->connectors[i]);
-        if (conn == NULL) continue;
+        if (conn == NULL) { drmModeFreeResources(res); return 0; }
         /* Only a connected connector with modes is a usable head (Rust
          * is_usable_connector: Unknown is not evidence of a live sink). */
         if (conn->connection != DRM_MODE_CONNECTED || conn->count_modes == 0) {
@@ -1371,17 +1386,14 @@ static int drm_discover(WmDrm *d) {
         c->crtc_index = -1;
         for (int e = 0; e < conn->count_encoders; e++) {
             drmModeEncoder *enc = drmModeGetEncoder(d->drm_fd, conn->encoders[e]);
-            if (enc == NULL) continue;
+            if (enc == NULL) { drmModeFreeConnector(conn); drmModeFreeResources(res); return 0; }
             c->possible_crtcs |= enc->possible_crtcs;
             drmModeFreeEncoder(enc);
         }
         c->crtc_prop = drm_prop_id(d->drm_fd, c->id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", NULL);
         (void)drm_connector_name_write(1, conn->connector_type, conn->connector_type_id,
                                        c->name, sizeof c->name);
-        /* Keep the previous controller when this connector survived. */
-        for (int k = 0; k < old_count; k++) {
-            if (old_conn[k] == c->id) c->crtc_index = old_crtc[k];
-        }
+        if (!c->non_desktop) c->crtc_index = drm_previous_controller(old, d, c->id);
         d->conn_count++;
         drmModeFreeConnector(conn);
     }
@@ -1394,10 +1406,10 @@ static int drm_discover(WmDrm *d) {
             d->conns[j] = swap;
         }
     }
-    drm_discover_planes(d);
-    drm_match_crtcs(d);
     drmModeFreeResources(res);
-    return d->conn_count > 0;
+    if (!drm_discover_planes(d)) return 0;
+    drm_match_crtcs(d);
+    return 1; /* A successful probe may have no connected outputs. */
 }
 
 /* --- output surfaces ----------------------------------------------------- */
@@ -1471,23 +1483,22 @@ static void drm_release_scanout(WmDrm *d, WmDrmOut *o) {
     if (o->mode_blob != 0) { drmModeDestroyPropertyBlob(d->drm_fd, o->mode_blob); o->mode_blob = 0; }
 }
 
+static void drm_retire_outputs(WmDrm *d, uint32_t keep) {
+    for (int i = 0; i < d->out_count; i++) {
+        WmDrmOut *o = &d->outs[i];
+        if (!o->in_use || (keep & (1u << i))) continue;
+        if (o->crtc_index >= 0 && d->session_active)
+            drmModeSetCrtc(d->drm_fd, d->crtcs[o->crtc_index].id, 0, 0, 0, NULL, 0, NULL);
+        drm_release_scanout(d, o);
+        memset(o, 0, sizeof *o);
+    }
+}
+
 static void drm_teardown_outputs(WmDrm *d) {
     if (d->egl_display != EGL_NO_DISPLAY) {
         eglMakeCurrent(d->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     }
-    for (int i = 0; i < d->out_count; i++) {
-        WmDrmOut *o = &d->outs[i];
-        if (!o->in_use) continue;
-        /* Stop scanning out before releasing its buffers. */
-        if (o->crtc_index >= 0 && d->session_active) {
-            drmModeSetCrtc(d->drm_fd, d->crtcs[o->crtc_index].id, 0, 0, 0, NULL, 0, NULL);
-        }
-        drm_release_scanout(d, o);
-        o->flip_pending = 0;
-        o->enabled = 0;
-        o->dirty = 0;
-        o->in_use = 0;
-    }
+    drm_retire_outputs(d, 0);
     d->out_count = 0;
     for (int i = 0; i < d->fb_count; i++) {
         if (d->fbs[i].fb != 0) drmModeRmFB(d->drm_fd, d->fbs[i].fb);
@@ -1510,11 +1521,45 @@ static int drm_allocate_scanout(WmDrm *d, WmDrmOut *o, drmModeModeInfo *mode) {
     return 1;
 }
 
-static int drm_setup_outputs(WmDrm *d) {
+/* Borrow only an unchanged scanout. Mode ordering and resource indices
+ * are local to a probe, whereas KMS object IDs survive enumeration. */
+static int drm_borrow_scanout(WmDrm *next, int index, const WmDrm *old, uint32_t *keep) {
+    WmDrmConn *conn = &next->conns[index];
+    if (conn->lessee || conn->non_desktop || conn->crtc_index < 0) return 0;
+    const WmDrmCrtc *controller = &next->crtcs[conn->crtc_index];
+    for (int i = 0; i < old->out_count; ++i) {
+        const WmDrmOut *output = &old->outs[i];
+        if (!output->in_use || (*keep & (1u << i))) continue;
+        const WmDrmConn *prior = &old->conns[output->conn_index];
+        const WmDrmCrtc *source = &old->crtcs[output->crtc_index];
+        if (prior->id != conn->id || prior->lessee || prior->non_desktop ||
+            source->id != controller->id || !source->plane_id ||
+            source->plane_id != controller->plane_id) continue;
+        for (int m = 0; m < conn->mode_count; ++m) {
+            if (memcmp(&prior->modes[prior->mode_index], &conn->modes[m], sizeof conn->modes[m])) continue;
+            conn->mode_index = m;
+            WmDrmOut *copy = &next->outs[next->out_count++];
+            *copy = *output;
+            copy->conn_index = index;
+            copy->crtc_index = conn->crtc_index;
+            *keep |= 1u << i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int drm_prepare_outputs(WmDrm *d, const WmDrm *old, uint32_t *keep) {
+    uint32_t borrowed = 0;
     for (int i = 0; i < d->conn_count; i++) {
         WmDrmConn *c = &d->conns[i];
-        if (c->non_desktop || c->crtc_index < 0 || c->mode_index < 0) continue;
+        if (c->lessee || c->non_desktop || c->crtc_index < 0 || c->mode_index < 0) continue;
         if (d->out_count >= WMDRM_MAX_OUTPUTS) break;
+        int slot = d->out_count;
+        if (old && drm_borrow_scanout(d, i, old, keep)) {
+            borrowed |= 1u << slot;
+            continue;
+        }
         drmModeModeInfo *mode = &c->modes[c->mode_index];
         WmDrmOut *o = &d->outs[d->out_count];
         memset(o, 0, sizeof *o);
@@ -1528,11 +1573,18 @@ static int drm_setup_outputs(WmDrm *d) {
         o->transform = 0;
         o->scale_milli = 1000;
         o->egl = EGL_NO_SURFACE;
-        if (!drm_allocate_scanout(d, o, mode)) { o->in_use = 0; continue; }
+        if (!drm_allocate_scanout(d, o, mode)) {
+            o->in_use = 0;
+            if (!old) continue; /* Allow partial startup. */
+            /* Roll back only newly allocated surfaces. Borrowed slots
+             * still belong to the live topology until transfer. */
+            for (int j = 0; j < slot; ++j)
+                if (!(borrowed & (1u << j))) drm_release_scanout(d, &d->outs[j]);
+            return 0;
+        }
         d->out_count++;
     }
-    drm_relayout(d);
-    return d->out_count;
+    return 1;
 }
 
 /* --- framebuffer cache and atomic commits -------------------------------- */
@@ -1589,20 +1641,30 @@ static int drm_commit_output(WmDrm *d, WmDrmOut *o, uint32_t fb, int modeset) {
     ok &= drmModeAtomicAddProperty(req, cr->plane_id, cr->p_crtc_h, o->height) >= 0;
     uint32_t flags = modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET
                              : (DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT);
-    int ret = ok ? drmModeAtomicCommit(d->drm_fd, req, flags, o) : -1;
+    /* Slots move across hotplug. Never give KMS an output address that
+     * could belong to another scanout when the event is dispatched. */
+    static uintptr_t sequence;
+    if (!modeset && ++sequence == 0) ++sequence;
+    uintptr_t cookie = modeset ? 0 : sequence;
+    int ret = ok ? drmModeAtomicCommit(d->drm_fd, req, flags, (void *)cookie) : -1;
+    if (ret == 0) o->flip_cookie = cookie;
     drmModeAtomicFree(req);
     return ret == 0;
+}
+
+static WmDrmOut *drm_find_flip(WmDrm *d, uintptr_t cookie) {
+    if (!cookie) return NULL;
+    for (int i = 0; i < d->out_count; ++i)
+        if (d->outs[i].flip_cookie == cookie) return &d->outs[i];
+    return NULL;
 }
 
 static void drm_page_flip_handler(int fd, unsigned int frame, unsigned int sec,
                                  unsigned int usec, void *data) {
     (void)fd; (void)frame; (void)sec; (void)usec;
-    WmDrmOut *o = data;
-    if (o == NULL || !o->flip_pending) return;
-    if (o->front != NULL) gbm_surface_release_buffer(o->gbm, o->front);
-    o->front = o->pending;
-    o->pending = NULL;
-    o->flip_pending = 0;
+    WmDrmOut *o = drm_find_flip(&g_drm, (uintptr_t)data);
+    if (!o) return;
+    drm_retire_flip(o);
     if (o->dirty) mark_dirty(&g_host);
 }
 
@@ -1623,11 +1685,11 @@ static void drm_restore_outputs(WmDrm *d) {
     for (int i = 0; i < d->out_count; i++) {
         WmDrmOut *o = &d->outs[i];
         if (!o->enabled) continue;
-        o->flip_pending = 0;
-        o->pending = NULL;
+        drm_retire_flip(o);
         if (o->front == NULL) { o->dirty = 1; continue; }
         uint32_t fb = drm_fb_for_bo(d, o, o->front);
         if (fb == 0 || !drm_commit_output(d, o, fb, 1)) {
+            o->needs_modeset = 1;
             fprintf(stderr, "instantwm: failed to restore output %d after VT switch\n", i);
         }
         o->dirty = 1;
@@ -1645,7 +1707,7 @@ static int drm_render(WmwlHost *h) {
         WmDrmOut *o = &d->outs[i];
         if (!o->enabled || o->egl == EGL_NO_SURFACE) continue;
         if (!h->dirty && !o->dirty) continue;
-        if (o->flip_pending) { o->dirty = 1; continue; }
+        if (o->flip_cookie) { o->dirty = 1; continue; }
         if (!eglMakeCurrent(d->egl_display, o->egl, o->egl, d->egl_context)) continue;
         h->egl_surface = o->egl;
         render_output_scene(h, o->width, o->height, o->x, o->y,
@@ -1663,7 +1725,6 @@ static int drm_render(WmwlHost *h) {
                 o->front = bo;
             } else {
                 o->pending = bo;
-                o->flip_pending = 1;
             }
             o->dirty = 0;
             rendered = 1;
@@ -2006,6 +2067,36 @@ static void drm_send_modifiers(WmwlHost *h) {
 
 extern uint32_t wmwl_switch_vt(uint32_t code, uint32_t mods);
 
+static void drm_queue_pad_binding(WmDrm *d, WmwlHost *h, struct libinput_device *dev,
+                                  uint32_t button, int pressed) {
+    if (!pressed || !d->session_active || (h->session_lock && h->session_lock->active)) return;
+    for (int i = 0; i < d->input_dev_count; i++) {
+        if (d->input_devs[i] != dev) continue;
+        WmwlEvent press = event_new(WM_EVENT_TABLET_PAD_PRESS, 0);
+        press.button = button;
+        press.mode = (uint32_t)i;
+        press.serial = d->input_generation;
+        push_event(h, press);
+        return;
+    }
+}
+
+/* Only keys passed to XKB own a release. This also suppresses the
+ * function-key release after a VT request and late releases on resume. */
+static uint32_t drm_keyboard_event(WmDrm *d, WmwlHost *h, uint32_t code, int pressed) {
+    if (!d->session_active || code >= WM_KEY_STATE_CAP || d->held_keys[code] == pressed) return 0;
+    uint32_t vt = pressed && h->xkb_state ? wmwl_switch_vt(code, x11_mods_of(h->xkb_state)) : 0;
+    if (vt) {
+        shortcut_cancel(h);
+        return vt;
+    }
+    d->held_keys[code] = pressed;
+    host_key(h, code, pressed);
+    drm_send_modifiers(h);
+    mark_dirty(h);
+    return 0;
+}
+
 static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
     WmwlHost *h = &g_host;
     enum libinput_event_type type = libinput_event_get_type(ev);
@@ -2047,22 +2138,11 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
         struct libinput_event_keyboard *ke = libinput_event_get_keyboard_event(ev);
         uint32_t code = libinput_event_keyboard_get_key(ke);
         int pressed = libinput_event_keyboard_get_key_state(ke) == LIBINPUT_KEY_STATE_PRESSED;
-        if (!d->session_active || code >= WM_KEY_STATE_CAP) return;
-        if (!pressed && d->vt_keys[code]) {
-            d->vt_keys[code] = 0;
-            return;
-        }
-        uint32_t vt = pressed && h->xkb_state ? wmwl_switch_vt(code, x11_mods_of(h->xkb_state)) : 0;
-        if (vt) {
-            shortcut_cancel(h);
-            d->vt_keys[code] = 1;
-            if (libseat_switch_session(d->seat, (int)vt) < 0)
-                perror("instantwm: switch VT");
-            return;
-        }
-        host_key(h, code, pressed);
-        drm_send_modifiers(h);
-        mark_dirty(h);
+        /* Count the first press and last release across all seat keyboards. */
+        if (libinput_event_keyboard_get_seat_key_count(ke) != (uint32_t)pressed) return;
+        uint32_t vt = drm_keyboard_event(d, h, code, pressed);
+        if (vt && libseat_switch_session(d->seat, (int)vt) < 0)
+            perror("instantwm: switch VT");
         return;
     }
     case LIBINPUT_EVENT_POINTER_MOTION: {
@@ -2270,17 +2350,7 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
         int pressed = libinput_event_tablet_pad_get_button_state(pe) == LIBINPUT_BUTTON_STATE_PRESSED;
         uint32_t button = libinput_event_tablet_pad_get_button_number(pe);
         host_tablet_pad_button(h, slot->pad_idx, time, button, pressed);
-        if (pressed && d->session_active && !(h->session_lock && h->session_lock->active)) {
-            for (int i = 0; i < d->input_dev_count; i++) {
-                if (d->input_devs[i] != dev) continue;
-                WmwlEvent press = event_new(WM_EVENT_TABLET_PAD_PRESS, 0);
-                press.button = button;
-                press.mode = (uint32_t)i;
-                press.serial = d->input_generation;
-                push_event(h, press);
-                break;
-            }
-        }
+        drm_queue_pad_binding(d, h, dev, button, pressed);
         mark_dirty(h);
         return;
     }
@@ -2562,8 +2632,10 @@ uint64_t wmwl_drm_open(const uint8_t *seat_name, size_t seat_len) {
     h->egl_context = d->egl_context;
     h->egl_config = d->egl_config;
 
-    if (!drm_discover(d)) goto fail;
-    if (drm_setup_outputs(d) == 0) goto fail;
+    if (!drm_discover(d, NULL)) goto fail;
+    drm_prepare_outputs(d, NULL, NULL);
+    if (!d->out_count) goto fail;
+    drm_relayout(d);
 
     /* One shared GL context; shaders live in g_host (gl_init). */
     if (!eglMakeCurrent(d->egl_display, d->outs[0].egl, d->outs[0].egl, d->egl_context)) goto fail;
@@ -2703,19 +2775,40 @@ int32_t wmwl_drm_repaint(uint64_t handle) {
 int32_t wmwl_drm_reprobe(uint64_t handle) {
     WmDrm *d = drm_of(handle);
     if (d == NULL) return 0;
-    /* TODO(hw): incremental topology reconciliation. This rebuilds every
-     * output, which is fine for a rare hotplug but not for flicker-free
-     * incremental changes (runtime/drm/topology.rs keeps existing heads). */
     if (!d->session_active) return 0;
+    WmDrm *next = calloc(1, sizeof *next);
+    if (!next) return 0;
+    next->drm_fd = d->drm_fd;
+    next->gbm = d->gbm;
+    next->egl_display = d->egl_display;
+    next->egl_config = d->egl_config;
+    /* Revocation makes leased objects visible again for enumeration. */
     drm_lease_finish_all();
-    drm_teardown_outputs(d);
-    int connected = drm_discover(d);
+    uint32_t keep = 0;
+    if (!drm_discover(next, d) || !drm_prepare_outputs(next, d, &keep)) {
+        free(next);
+        drm_lease_refresh();
+        return 0;
+    }
+    int changed = keep != (1u << d->out_count) - 1 || next->out_count != d->out_count;
+    if (changed) eglMakeCurrent(d->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    drm_retire_outputs(d, keep);
+    /* Transfer ownership once. The framebuffer cache stays keyed by GBM
+     * surface and retirement has already removed obsolete entries. */
+    d->conn_count = next->conn_count;
+    d->crtc_count = next->crtc_count;
+    d->out_count = next->out_count;
+    memcpy(d->conns, next->conns, sizeof d->conns);
+    memcpy(d->crtcs, next->crtcs, sizeof d->crtcs);
+    memcpy(d->outs, next->outs, sizeof d->outs);
+    free(next);
     drm_lease_refresh();
-    if (connected && drm_setup_outputs(d) > 0) {
+    if (changed && d->out_count) {
+        drm_relayout(d);
         EGLSurface surface = d->outs[0].egl;
         if (eglMakeCurrent(d->egl_display, surface, surface, d->egl_context))
             g_host.egl_surface = surface;
-    } else {
+    } else if (!d->out_count) {
         d->width = g_host.width = 0;
         d->height = g_host.height = 0;
     }
@@ -2806,11 +2899,11 @@ int32_t wmwl_drm_set_mode(uint64_t handle, uint32_t index, uint32_t mode_index) 
     if (mode_index >= (uint32_t)connector->mode_count) return 0;
     if (mode_index == (uint32_t)connector->mode_index) return 1;
     if (!d->session_active || !output->enabled) return 0;
-    if (output->flip_pending) {
+    if (output->flip_cookie) {
         struct pollfd fd = { .fd = d->drm_fd, .events = POLLIN };
         if (poll(&fd, 1, 100) <= 0 || !(fd.revents & POLLIN)) return 0;
         drm_fd_dispatch(fd.fd, 0, d);
-        if (output->flip_pending) return 0;
+        if (output->flip_cookie) return 0;
     }
     WmDrmOut next = { .in_use = 1, .enabled = 1, .dirty = 1,
         .conn_index = output->conn_index, .crtc_index = output->crtc_index,
@@ -2895,9 +2988,9 @@ int32_t wmwl_drm_set_output_enabled(uint64_t handle, uint32_t index, int32_t ena
     // Disabling detaches the CRTC even if we still own its front buffer.
     o->needs_modeset = 1;
     o->dirty = 0;
-    if (d->session_active) {
-        drmModeSetCrtc(d->drm_fd, d->crtcs[o->crtc_index].id, 0, 0, 0, NULL, 0, NULL);
-    }
+    if (d->session_active &&
+        drmModeSetCrtc(d->drm_fd, d->crtcs[o->crtc_index].id, 0, 0, 0, NULL, 0, NULL) == 0)
+        drm_retire_flip(o);
     drm_relayout(d);
     drm_mark_all(d);
     return 1;
@@ -3167,6 +3260,113 @@ int32_t wmwl_test_drm_frame(uint64_t handle, int32_t active, int32_t dirty,
     out[1] = h->present_seq - before;
     out[2] = h->dirty;
     return 1;
+}
+
+int32_t wmwl_test_drm_vt_keys(uint64_t handle) {
+    WmDrm *d = drm_of(handle);
+    WmwlHost *h = &g_host;
+    if (d != &g_test_drm || !h->xkb_state) return 0;
+    d->session_active = 1;
+    drm_keyboard_event(d, h, 29, 1); /* left Ctrl */
+    drm_keyboard_event(d, h, 56, 1); /* left Alt */
+    if (drm_keyboard_event(d, h, 61, 1) != 3) return 0; /* F3 */
+    d->session_active = 0;
+    drm_release_keys(d, h);
+    d->session_active = 1;
+    drm_keyboard_event(d, h, 61, 0);
+    drm_keyboard_event(d, h, 29, 0);
+    drm_keyboard_event(d, h, 56, 0);
+    drm_keyboard_event(d, h, 61, 1);
+    drm_keyboard_event(d, h, 61, 0);
+    const uint32_t expected[] = {29, 56, 29, 56, 61, 61};
+    WmwlEvent event;
+    for (int i = 0; i < 6; ++i) {
+        uint32_t kind = (i < 2 || i == 4) ? WM_EVENT_KEY_PRESS : WM_EVENT_KEY_RELEASE;
+        if (!pop_event(h, &event) || event.kind != kind || event.code != expected[i]) return 0;
+        if (i == 4 && event.mods) return 0;
+    }
+    return !pop_event(h, &event) && !h->mods_depressed;
+}
+
+/* Exercise the actual binding queue without dereferencing a libinput device. */
+int32_t wmwl_test_drm_pad_queue(uint64_t handle) {
+    WmDrm *d = drm_of(handle);
+    if (d != &g_test_drm) return 0;
+    WmwlHost *h = &g_host;
+    WmwlEvent event;
+    WmwlSessionLock lock = { .active = 1 };
+    struct libinput_device *device = (void *)&event;
+    d->input_dev_count = 2;
+    d->input_devs[1] = device;
+    d->session_active = 1;
+    drm_queue_pad_binding(d, h, device, 7, 0);
+    drm_queue_pad_binding(d, h, device, 8, 1);
+    int ok = wmwl_drm_poll_event(handle, &event) == 1 &&
+             event.kind == WM_EVENT_TABLET_PAD_PRESS && event.mode == 1 && event.button == 8;
+    drm_queue_pad_binding(d, h, device, 9, 1);
+    ++d->input_generation;
+    ok &= wmwl_drm_poll_event(handle, &event) == 0;
+    drm_queue_pad_binding(d, h, device, 10, 1);
+    d->session_active = 0;
+    ok &= wmwl_drm_poll_event(handle, &event) == 0;
+    d->session_active = 1;
+    drm_queue_pad_binding(d, h, device, 11, 1);
+    h->session_lock = &lock;
+    ok &= wmwl_drm_poll_event(handle, &event) == 0;
+    h->session_lock = NULL;
+    d->input_devs[1] = NULL;
+    d->input_dev_count = 0;
+    return ok;
+}
+
+/* Model two pending flips, with the second head moving into slot zero.
+ * Vary every KMS ownership condition independently and in combination. */
+int32_t wmwl_test_drm_reconcile(uint32_t changes) {
+    WmDrm *old = calloc(1, sizeof *old), *next = calloc(1, sizeof *next);
+    if (!old || !next) { free(old); free(next); return -1; }
+    old->out_count = old->conn_count = old->crtc_count = next->crtc_count = 2;
+    old->outs[0] = (WmDrmOut){ .in_use = 1, .flip_cookie = 41 };
+    old->outs[1] = (WmDrmOut){ .in_use = 1, .conn_index = 1, .crtc_index = 1,
+                               .flip_cookie = 42, .scale_milli = 1500, .transform = 2 };
+    old->conns[1].id = 12;
+    old->conns[1].mode_count = 1;
+    old->conns[1].modes[0].clock = 60000;
+    old->crtcs[1].id = 23;
+    old->crtcs[1].plane_id = 34;
+    next->crtcs[0] = old->crtcs[1];
+    WmDrmConn *conn = &next->conns[0];
+    conn->id = 12;
+    conn->crtc_index = drm_previous_controller(old, next, conn->id);
+    conn->mode_count = 2;
+    conn->modes[1] = old->conns[1].modes[0];
+    if (changes & 1) conn->id++;
+    if (changes & 2) next->crtcs[0].id++;
+    if (changes & 4) next->crtcs[0].plane_id++;
+    if (changes & 8) conn->modes[1].clock++;
+    if (changes & 16) conn->lessee = 1;
+    if (changes & 32) conn->non_desktop = 1;
+    uint32_t keep = 0;
+    int borrowed;
+    if (changes == 0) {
+        next->conn_count = 1;
+        borrowed = drm_prepare_outputs(next, old, &keep) && next->out_count == 1;
+    } else borrowed = drm_borrow_scanout(next, 0, old, &keep);
+    WmDrmOut *output = &next->outs[0];
+    int valid = !drm_find_flip(next, 41) && !drm_find_flip(next, 0);
+    if (borrowed) {
+        valid &= keep == 2 && conn->mode_index == 1 && !output->enabled &&
+                 output->scale_milli == 1500 && output->transform == 2 &&
+                 output->conn_index == 0 && output->crtc_index == 0 &&
+                 drm_find_flip(next, 42) == output &&
+                 !drm_borrow_scanout(next, 0, old, &keep);
+        output->pending = (void *)old;
+        drm_retire_flip(output);
+        drm_retire_flip(output);
+        valid &= !drm_find_flip(next, 42) && output->front == (void *)old && !output->pending;
+    } else valid &= !keep && !next->out_count && !drm_find_flip(next, 42);
+    free(old);
+    free(next);
+    return valid ? borrowed : -1;
 }
 
 uint64_t wmwl_test_drm_touch_host_open(void) {

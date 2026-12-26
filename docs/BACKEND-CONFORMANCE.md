@@ -58,7 +58,8 @@ The checker compares the two Wayland method bodies after stripping comments
 and whitespace. Only event polling, file descriptors, flushing, screen and
 output queries, monitor configuration and input configuration may differ.
 It also checks direct calls for focus reconciliation, frame completion,
-VT switching, tap dragging and X11 RandR subscription. These are structural
+VT switching, seat cleanup, pad dispatch, tap dragging, scanout reuse and
+X11 RandR subscription. These are structural
 checks. A call in a dead branch can still satisfy them.
 
 - [Shared events](../instantwm/backend/event_parity_tests.blood) explores
@@ -70,6 +71,16 @@ checks. A call in a dead branch can still satisfy them.
   eight flush conditions. The native DRM test compares attempted submissions,
   presentations and remaining damage for all 16 combinations of seat,
   damage, submission result and blocked work.
+- [DRM session tests](../instantwm/wayland_drm_tests.blood) check every
+  combination of active and pending state against pause, resume, hotplug,
+  an ignored event and dispatch. A native fixture varies connector, CRTC,
+  plane, mode, lease and desktop status over 64 combinations. It checks
+  flip lookup after slot movement and retirement. It uses synthetic object
+  IDs and exercises no kernel modeset.
+- The same fixture suite runs Ctrl+Alt+F3 through XKB without switching
+  the test machine's VT, checks stale pad events and drives the runtime
+  input tick with a touch slot already down. The real Wayland repeat timer
+  test releases Super first and checks subsequent typing reaches the client.
 - Native clients exercise presentation feedback, FIFO, timed commits and
   releases through both flush paths. The synthetic DRM host replaces KMS
   submission. Its layer-shell test also checks keyboard ownership and

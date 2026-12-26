@@ -5527,6 +5527,23 @@ int32_t wmwl_test_key_burst(uint64_t handle) {
     ok = ok && pop_event(h, &ev) && wmwl_key_result(handle, 0) && !h->shortcut.code;
     host_key(h, 106, 0);
     ok = ok && pop_event(h, &ev) && wmwl_key_result(handle, 0);
+    /* Release Super before the consumed arrow, then type into the client. */
+    host_key(h, 125, 1);
+    ok = ok && pop_event(h, &ev) && wmwl_key_result(handle, 1);
+    host_key(h, 106, 1);
+    ok = ok && pop_event(h, &ev) && wmwl_key_result(handle, 1) && h->shortcut.code == 106;
+    host_key(h, 125, 0);
+    ok = ok && pop_event(h, &ev) && wmwl_key_result(handle, 1);
+    shortcut_repeat(h);
+    ok = ok && !pop_event(h, &ev) && !h->shortcut.code;
+    host_key(h, 106, 0);
+    ok = ok && pop_event(h, &ev) && wmwl_key_result(handle, 0);
+    int before = wmwl_test_key_client_count(handle);
+    for (int down = 1; down >= 0; --down) {
+        host_key(h, 30, down);
+        ok = ok && pop_event(h, &ev) && wmwl_key_result(handle, 0);
+    }
+    ok = ok && wmwl_test_key_client_count(handle) == before + 2;
     wl_event_source_remove(h->shortcut_timer);
     h->shortcut_timer = NULL;
     if (!ok) return 0;

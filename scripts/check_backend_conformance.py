@@ -101,8 +101,11 @@ HOST_CALLS = {
     "wayland_drm.c": {
         "wmwl_drm_poll_event": ["host_pump_events"],
         "wmwl_drm_flush": ["host_flush"],
-        "drm_handle_input": ["wmwl_switch_vt", "libseat_switch_session", "host_key"],
-        "drm_seat_disable": ["libseat_disable_seat"],
+        "drm_handle_input": ["drm_keyboard_event", "libseat_switch_session", "drm_queue_pad_binding"],
+        "drm_keyboard_event": ["wmwl_switch_vt", "host_key"],
+        "drm_seat_disable": ["drm_release_keys", "drm_retire_flip", "libseat_disable_seat"],
+        "wmwl_drm_reprobe": ["drm_prepare_outputs", "drm_retire_outputs"],
+        "drm_prepare_outputs": ["drm_borrow_scanout", "drm_allocate_scanout"],
         "wmwl_drm_input_config": ["libinput_device_config_tap_set_drag_enabled"],
     },
     "wayland_input.c": {"wmwl_key_result": ["wmwl_repeat_arrow", "wl_event_source_timer_update"]},

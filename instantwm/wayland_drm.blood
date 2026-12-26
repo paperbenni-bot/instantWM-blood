@@ -637,94 +637,31 @@ pub const DRM_SESSION_EVENT_PAUSE: u32 = 1u32
 pub const DRM_SESSION_EVENT_RESUME: u32 = 2u32
 pub const DRM_SESSION_EVENT_HOTPLUG: u32 = 3u32
 
-/// What the backend should do after a session event.
-@derive(std.Eq, std.Show, std.Copy)
-pub struct DrmSessionActions {
-    /// Repaint every output (resume only).
-    pub render: bool,
-    /// Re-probe connectors (resume only: a dock may have changed while away).
-    pub reprobe: bool,
-}
-
-/// Per-scanout pending flip bits (bounded: hardware has far fewer than 64).
+/// Batch session notifications. The KMS host owns per-output flip cookies.
+/// Reprobe dirties all realized heads, so resume needs no separate repaint.
 @derive(std.Eq, std.Show, std.Copy)
 pub struct DrmSessionState {
     pub active: bool,
-    pub pending_flips: u64,
-    pub needs_repaint: bool,
     pub needs_reprobe: bool,
-    pub pauses: u64,
-    pub resumes: u64,
 }
 
 pub fn DrmSessionState.new() -> DrmSessionState {
-    DrmSessionState {
-        active: true, pending_flips: 0u64, needs_repaint: false,
-        needs_reprobe: false, pauses: 0u64, resumes: 0u64,
+    DrmSessionState { active: true, needs_reprobe: false }
+}
+
+pub fn DrmSessionState.step(mut session: DrmSessionState, kind: u32) {
+    if kind == DRM_SESSION_EVENT_PAUSE { session.active = false }
+    if kind == DRM_SESSION_EVENT_RESUME { session.active = true }
+    if kind == DRM_SESSION_EVENT_RESUME || kind == DRM_SESSION_EVENT_HOTPLUG {
+        session.needs_reprobe = true
     }
 }
 
-pub fn DrmSessionState.pause(mut s: DrmSessionState) -> DrmSessionActions {
-    s.active = false
-    s.pauses += 1
-    // In-flight flips are kept: only a real vblank retires them, activation
-    // must not fabricate completion (Rust session.rs). No rendering while the
-    // session is inactive.
-    DrmSessionActions { render: false, reprobe: false }
-}
-
-/// Resume: mark everything dirty and re-probe, but keep pending flips intact.
-pub fn DrmSessionState.resume(mut s: DrmSessionState) -> DrmSessionActions {
-    s.active = true
-    s.resumes += 1
-    s.needs_repaint = true
-    s.needs_reprobe = true
-    DrmSessionActions { render: true, reprobe: true }
-}
-
-/// A real page-flip completion retires one scanout's pending bit. Returns
-/// whether that scanout was actually pending (late events are ignored).
-pub fn DrmSessionState.vblank(mut s: DrmSessionState, scanout: u32) -> bool {
-    let bit = drm_crtc_bit(scanout).to_u64()
-    let had = s.pending_flips & bit != 0u64
-    s.pending_flips = s.pending_flips & (drm_invert_mask(bit))
-    had
-}
-
-pub fn DrmSessionState.begin_flip(mut s: DrmSessionState, scanout: u32) {
-    s.pending_flips = s.pending_flips | drm_crtc_bit(scanout).to_u64()
-}
-
-/// `~bit` restricted to the 64 tracked scanouts (pending-flip bitset).
-pub fn drm_invert_mask(bit: u64) -> u64 {
-    U64_MAX ^ bit
-}
-
-/// Whether any output can be rendered now: session active and no flip in
-/// flight (a flip in flight would make the next buffer queue fail).
-pub fn DrmSessionState.has_renderable(s: DrmSessionState) -> bool {
-    s.active && s.pending_flips == 0u64
-}
-
-/// Feed one session event (from the host's VT notifier).
-pub fn DrmSessionState.step(mut s: DrmSessionState, kind: u32) -> DrmSessionActions {
-    if kind == DRM_SESSION_EVENT_HOTPLUG {
-        s.needs_reprobe = true
-        return DrmSessionActions { render: s.active, reprobe: s.active }
-    }
-    if kind == DRM_SESSION_EVENT_PAUSE { return DrmSessionState.pause(mut s) }
-    if kind == DRM_SESSION_EVENT_RESUME { return DrmSessionState.resume(mut s) }
-    DrmSessionActions { render: false, reprobe: false }
-}
-
-/// Consume at most one modeset for a dispatch batch. A reprobe already
-/// marks all realized heads dirty. Keep work pending while another VT owns KMS.
-pub fn DrmSessionState.take_actions(mut s: DrmSessionState) -> DrmSessionActions {
-    if !s.active { return DrmSessionActions { render: false, reprobe: false } }
-    let actions = DrmSessionActions { render: s.needs_repaint && !s.needs_reprobe, reprobe: s.needs_reprobe }
-    s.needs_repaint = false
-    s.needs_reprobe = false
-    actions
+/// Keep work pending while another VT owns KMS.
+pub fn DrmSessionState.take_reprobe(mut session: DrmSessionState) -> bool {
+    if !session.active || !session.needs_reprobe { return false }
+    session.needs_reprobe = false
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1880,13 +1817,12 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
                 let st = std.cell.Cell.get(session)
                 let kind = WlHost.drm_take_session_event(handle)
                 while kind != DRM_SESSION_EVENT_NONE {
-                    let _ = DrmSessionState.step(mut st, kind)
+                    DrmSessionState.step(mut st, kind)
                     kind = WlHost.drm_take_session_event(handle)
                 }
-                let act = DrmSessionState.take_actions(mut st)
+                let reprobe = DrmSessionState.take_reprobe(mut st)
                 std.cell.Cell.set(session, st)
-                if act.reprobe { let _ = WlHost.drm_reprobe(handle) }
-                if act.render { let _ = WlHost.drm_repaint(handle) }
+                if reprobe { let _ = WlHost.drm_reprobe(handle) }
             }
             result = WlHost.drm_poll_event(handle, mut ev)
         }

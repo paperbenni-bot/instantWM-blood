@@ -12,6 +12,9 @@ extern service DrmPropsTestHost {
 // Synthetic DRM host + injected touch devices/events for touch map_to_output
 // native tests (the hardware libinput path stays TODO(hw)).
 extern service DrmTouchTestHost {
+    fn reconcile(changes: u32) -> i32 = "wmwl_test_drm_reconcile"
+    fn vt_keys(handle: u64) -> i32 = "wmwl_test_drm_vt_keys"
+    fn pad_queue(handle: u64) -> i32 = "wmwl_test_drm_pad_queue"
     fn pointer_bounds(handle: u64) -> i32 = "wmwl_test_drm_pointer_bounds"
     fn host_open() -> u64 = "wmwl_test_drm_touch_host_open"
     fn host_close() = "wmwl_test_drm_touch_host_close"
@@ -335,58 +338,36 @@ test "drm primary plane selection filters by crtc, type and format" {
     assert drm_crtc_bit(0u32) == 1u32
 }
 
-test "drm session pause keeps flips and resume repaints without completing them" {
-    let s = DrmSessionState.new()
-    assert s.active && DrmSessionState.has_renderable(s)
-    DrmSessionState.begin_flip(mut s, 0u32)
-    assert !DrmSessionState.has_renderable(s)
-
-    let a = DrmSessionState.step(mut s, DRM_SESSION_EVENT_PAUSE)
-    assert !a.render && !a.reprobe
-    assert !s.active
-    assert s.pending_flips == 1u64
-    assert s.pauses == 1u64
-
-    // A real connector event while paused defers the reprobe to resume.
-    let paused_change = DrmSessionState.step(mut s, DRM_SESSION_EVENT_HOTPLUG)
-    assert !paused_change.render && !paused_change.reprobe && s.needs_reprobe
-    assert !DrmSessionState.has_renderable(s)
-
-    let b = DrmSessionState.step(mut s, DRM_SESSION_EVENT_RESUME)
-    assert b.render && b.reprobe
-    assert s.active
-    assert s.resumes == 1u64
-    let active_change = DrmSessionState.step(mut s, DRM_SESSION_EVENT_HOTPLUG)
-    assert active_change.render && active_change.reprobe
-    assert s.resumes == 1u64
-    // Activation must not fabricate flip completion.
-    assert s.pending_flips == 1u64
-    assert !DrmSessionState.has_renderable(s)
-
-    // A real completion releases the redraw.
-    assert DrmSessionState.vblank(mut s, 0u32)
-    assert s.pending_flips == 0u64
-    assert DrmSessionState.has_renderable(s)
-
-    // Late completions for retired scanouts are ignored.
-    assert !DrmSessionState.vblank(mut s, 3u32)
-    // Unknown events are no-ops.
-    let c = DrmSessionState.step(mut s, 99u32)
-    assert !c.render && !c.reprobe
+test "drm session exhausts pause resume hotplug and unknown events from every state" {
+    // Encode active in bit zero and pending in bit one. Each row gives the
+    // successor states for unknown, pause, resume and hotplug respectively.
+    let transitions: [u32; 16] = [
+        0u32, 0u32, 3u32, 2u32,
+        1u32, 0u32, 3u32, 3u32,
+        2u32, 2u32, 3u32, 2u32,
+        3u32, 2u32, 3u32, 3u32,
+    ]
+    for state in 0u64..4u64 {
+        for event in 0u64..4u64 {
+            let session = DrmSessionState { active: state % 2u64 == 1u64, needs_reprobe: state >= 2u64 }
+            DrmSessionState.step(mut session, event.to_u32())
+            let expected = transitions[state * 4u64 + event]
+            assert session.active == (expected % 2u32 == 1u32)
+            assert session.needs_reprobe == (expected >= 2u32)
+        }
+    }
 }
 
-test "drm session event orderings never render while paused" {
-    // pause / resume / pause in order, one event at a time.
-    let s = DrmSessionState.new()
-    DrmSessionState.begin_flip(mut s, 0u32)
-    let expected_active = true
-    for kind in [DRM_SESSION_EVENT_PAUSE, DRM_SESSION_EVENT_RESUME, DRM_SESSION_EVENT_PAUSE] {
-        let act = DrmSessionState.step(mut s, kind)
-        expected_active = kind == DRM_SESSION_EVENT_RESUME
-        assert s.active == expected_active
-        if !s.active { assert !act.render }
-        // Pending flips survive every session event.
-        assert s.pending_flips == 1u64
+test "drm session dispatch consumes pending work exactly once on the active seat" {
+    for active in [false, true] {
+        for pending in [false, true] {
+            let session = DrmSessionState { active, needs_reprobe: pending }
+            let consumed = DrmSessionState.take_reprobe(mut session)
+            assert consumed == (active && pending)
+            assert session.active == active
+            assert session.needs_reprobe == (pending && !active)
+            assert !DrmSessionState.take_reprobe(mut session)
+        }
     }
 }
 
@@ -1586,6 +1567,39 @@ test "drm touch mapping native matches policy for all output transforms" {
     }
 }
 
+test "drm reprobe keeps pending flips only for unchanged desktop scanouts" {
+    provide { DrmTouchTestHost } {
+        assert DrmTouchTestHost.reconcile(0u32) == 1i32
+        let changes = 1u32
+        while changes < 64u32 {
+            assert DrmTouchTestHost.reconcile(changes) == 0i32
+            changes += 1u32
+        }
+    }
+}
+
+test "drm VT switch balances held modifiers and suppresses late releases" {
+    provide { WlHost, DrmTouchTestHost } {
+        let host = WlHost.open_headless(b"", 800i32, 600i32)
+        assert host != 0u64
+        defer { WlHost.close(host) }
+        let handle = DrmTouchTestHost.host_open()
+        defer { DrmTouchTestHost.host_close() }
+        assert DrmTouchTestHost.vt_keys(handle) == 1i32
+    }
+}
+
+test "drm pad bindings discard releases and stale presses across removal pause and lock" {
+    provide { WlHost, DrmTouchTestHost } {
+        let host = WlHost.open_headless(b"", 800i32, 600i32)
+        assert host != 0u64
+        defer { WlHost.close(host) }
+        let handle = DrmTouchTestHost.host_open()
+        defer { DrmTouchTestHost.host_close() }
+        assert DrmTouchTestHost.pad_queue(handle) == 1i32
+    }
+}
+
 test "drm touch mapping live config updates and host delivery" {
     provide { WlHost, DrmTouchTestHost } {
         let host = WlHost.open_headless(b"", 3200i32, 1080i32)
@@ -1604,12 +1618,15 @@ test "drm touch mapping live config updates and host delivery" {
         let dev_name = std.bytes.of_str("Touchscreen")
         DrmTouchTestHost.set_device(id_bytes, dev_name, DRM_DEV_CAP_TOUCH, std.bytes.of_str(""))
 
-        // Configured name -> HDMI-A-1 via drm_apply_input_config.
+        let state = fixture_state_bar(3u32, FX_RECT_800, 30i32)
+        let runtime = Runtime.new(move state, StatusSource.new(), IpcServer.empty())
+        // Apply each snapshot through the same fingerprint check as reload.
         let cfgs: Map<str, InputCfgPatch> = Map.new()
         let patch = drm_input_patch_empty()
         patch.map_to_output = Option<str>.Some("HDMI-A-1")
         cfgs.insert("Touchscreen", move patch)
-        let _ = drm_apply_input_config(h, cfgs)
+        runtime.state.config.input = move cfgs
+        provide { WaylandDrmBackend(h) } { tick_input_config(mut runtime) }
         let counts: [i32; 2] = [0i32; 2]
         assert DrmTouchTestHost.config_counts(h, mut counts) == 1i32
         assert counts[0] == 1i32
@@ -1647,7 +1664,8 @@ test "drm touch mapping live config updates and host delivery" {
         let by_name = drm_input_patch_empty()
         by_name.map_to_output = Option<str>.Some("HDMI-A-1")
         cfgs2.insert("Touchscreen", by_name)
-        let _ = drm_apply_input_config(h, cfgs2)
+        runtime.state.config.input = move cfgs2
+        provide { WaylandDrmBackend(h) } { tick_input_config(mut runtime) }
         assert DrmTouchTestHost.touch_map(h, 250i32, 750i32, mut out) == 1i32
         assert out[0] == 480000i32 && out[1] == 810000i32
         // Motion delivery on active slot 0 moves the host touch point.
@@ -1658,7 +1676,8 @@ test "drm touch mapping live config updates and host delivery" {
         // Removing rules: LIBINPUT_OUTPUT_NAME empty -> automatic layout over
         // both outputs (bounds 3200x1080 from origin).
         let empty: Map<str, InputCfgPatch> = Map.new()
-        let _ = drm_apply_input_config(h, empty)
+        runtime.state.config.input = move empty
+        provide { WaylandDrmBackend(h) } { tick_input_config(mut runtime) }
         assert DrmTouchTestHost.config_counts(h, mut counts) == 1i32
         assert counts[0] == 0i32
         assert DrmTouchTestHost.touch_map(h, 250i32, 750i32, mut out) == 1i32
@@ -1684,12 +1703,14 @@ test "drm touch mapping live config updates and host delivery" {
         let wild_patch = drm_input_patch_empty()
         wild_patch.map_to_output = Option<str>.Some("HDMI-A-1")
         typed.insert("*", wild_patch)
-        let _ = drm_apply_input_config(h, typed)
+        runtime.state.config.input = move typed
+        provide { WaylandDrmBackend(h) } { tick_input_config(mut runtime) }
         DrmTouchTestHost.set_device(
             std.bytes.of_str("event99"), std.bytes.of_str("FreshTouch"),
             DRM_DEV_CAP_TOUCH, hdmi_name)
         assert DrmTouchTestHost.touch_map(h, 500i32, 250i32, mut out) == 1i32
         assert out[0] == 960000i32 && out[1] == 270000i32
+        provide { std.sys.Host, DbusHost } { Runtime.close(move runtime) }
     }
 }
 
@@ -1860,16 +1881,13 @@ test "drm backend projects visibility and ext-workspace state" {
 
 test "DRM session batches defer hotplug and consume one reprobe on resume" {
     let state = DrmSessionState.new()
-    let _ = DrmSessionState.step(mut state, DRM_SESSION_EVENT_PAUSE)
+    DrmSessionState.step(mut state, DRM_SESSION_EVENT_PAUSE)
     for i in 0u64..32u64 {
-        let _ = DrmSessionState.step(mut state, DRM_SESSION_EVENT_HOTPLUG)
-        let deferred = DrmSessionState.take_actions(mut state)
-        assert !deferred.render && !deferred.reprobe
+        DrmSessionState.step(mut state, DRM_SESSION_EVENT_HOTPLUG)
+        assert !DrmSessionState.take_reprobe(mut state)
     }
-    let _ = DrmSessionState.step(mut state, DRM_SESSION_EVENT_RESUME)
-    let _ = DrmSessionState.step(mut state, DRM_SESSION_EVENT_HOTPLUG)
-    let first = DrmSessionState.take_actions(mut state)
-    assert first.reprobe && !first.render
-    let second = DrmSessionState.take_actions(mut state)
-    assert !second.reprobe && !second.render
+    DrmSessionState.step(mut state, DRM_SESSION_EVENT_RESUME)
+    DrmSessionState.step(mut state, DRM_SESSION_EVENT_HOTPLUG)
+    assert DrmSessionState.take_reprobe(mut state)
+    assert !DrmSessionState.take_reprobe(mut state)
 }
