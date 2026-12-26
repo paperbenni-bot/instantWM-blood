@@ -21,6 +21,16 @@ old OPEN or PARTIAL label.
 - [x] Follow live parent scale and output membership in a single nested
   session. The [Sway check](../scripts/check_nested_scale.sh) covers moves,
   scale changes, output disable/enable and spanning two outputs.
+- [x] Reuse compatible KMS scanouts across reprobe and retire flip cookies
+  on seat loss. Check the [session and ownership cases](BACKEND-CONFORMANCE.md#behavioral-coverage).
+- [x] Exercise held modifiers on VT loss, modifier-first shortcut release,
+  tablet pad queue filtering and live touch rule replacement and removal
+  through the runtime tick on an attached synthetic device.
+- [x] Preserve silent hot-corner startup and hysteresis on reentry. See
+  [gesture tests](../instantwm/runtime/input_gesture_tests.blood).
+- [x] Deny shortcut requests that need approval when instantMENU is
+  unavailable or fails to respond. Send a best-effort desktop notification
+  with `notify-send` and preserve existing grants.
 
 ## Physical seat acceptance
 
@@ -37,30 +47,13 @@ old OPEN or PARTIAL label.
 - Switch to another VT with Ctrl+Alt+F3 and return to the compositor VT.
   Check for stuck modifiers, then reconnect a monitor while switched away.
   Confirm the layout and floating windows recover on return.
-
-## Runtime gaps
-
-- Verify DRM tablet pad actions on hardware. Check device-specific
-  and generic bindings, release handling and unmatched client delivery.
-- Check live DRM touch remapping after reload with an already attached
-  device. `drm_apply_input_config` already sends a fresh rule snapshot.
-  Exercise replacing and removing a mapping without reconnecting.
-- Preserve unaffected scanouts during real KMS topology changes. The
-  session coalesces notifications, but `wmwl_drm_reprobe` still tears down
-  all outputs before discovery. Check flip and lease ownership on hardware
-  before reusing scanouts.
-
-## Hardware and UX
-
-- Exercise KMS modesets, transforms, scaling, gamma and lease handover on a
-  dedicated seat. Verify touch and tablet delivery on physical devices.
-- Confirm portal prompt behavior with the user: the production default is the
-  visual instantMENU approval/conflict editor when a display and presenter are
-  available, with headless auto-grant only when no presenter can be shown.
-  Cursor snapshot scale and upright capture orientation were confirmed by the
-  user and are implemented.
-- Preserve the confirmed hot-corner behavior. Startup inside a corner is
-  silent and reactivation requires leaving the larger hysteresis zone.
+- With two active heads, hotplug one during flips and after changing its
+  mode. Check the other stays lit. Check scaling, transforms, gamma, and
+  lease withdrawal and re-offer. Reprobe still revokes leases before
+  discovery so the kernel exposes the leased resources.
+- Test tablet pad device-specific and generic bindings, releases and
+  unmatched client delivery on hardware. Remap an attached touchscreen
+  during a gesture, then remove the mapping without reconnecting.
 
 See [protocol coverage](../PROTOCOLS.md) for individual interfaces and
 [technical debt](../TECH-DEBT.md) for structural work.

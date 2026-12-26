@@ -8,7 +8,7 @@ namespace instantwm
 // Pure prompt model
 // ---------------------------------------------------------------------------
 
-test "portal prompt headless policy withdraws reserved and duplicate triggers" {
+test "portal prompt requires editing reserved and duplicate triggers before approval" {
     let reserved: Vec<(u16, u32)> = [(MOD_SUPER, keysym_from_name("t") ?? 0u32)]
     let requested = match portal_validate_shortcuts([
         PortalShortcut.new("reserved", "Reserved action", "LOGO+t"),
@@ -23,7 +23,11 @@ test "portal prompt headless policy withdraws reserved and duplicate triggers" {
     // A conflicting prompt cannot be allowed before editing.
     assert !portal_prompt_step(mut prompt.clone(), .Allow)
     let resolved = prompt.clone()
-    assert portal_prompt_auto_allow(mut resolved)
+    for index in [0u64, 2u64] {
+        assert portal_prompt_step(mut resolved, .BeginEdit(index))
+        assert portal_prompt_step(mut resolved, .SetInput(""))
+    }
+    assert portal_prompt_step(mut resolved, .Allow)
     assert resolved.phase == PortalPromptPhase.Allowed
     let granted = portal_prompt_shortcuts(resolved)
     assert granted.len() == 3u64
@@ -375,6 +379,32 @@ fn portal_test_property_call(path: str, iface: str, property: str) -> u64 needs 
 }
 
 /// Send one method call and pump the backend until the reply arrives.
+// Explicitly edit away conflicts and approve fixture grants. Keep the
+// normal D-Bus pump free of implicit approvals (including remembered binds).
+fn portal_test_approve_call(
+    frontend: u64, mut backend: PortalBackend, msg: u64,
+) -> u64 needs { DbusHost, std.sys.Fs, std.sys.Clock } {
+    let pending = portal_test_start_async(frontend, msg)
+    let rounds = 0u64
+    while backend.requests.is_empty() && rounds < 1000u64 {
+        portal_backend_tick(mut backend, 64u64)
+        std.sys.Clock.sleep(std.time.millis(1i64))
+        rounds += 1u64
+    }
+    assert backend.requests.len() == 1u64
+    let path = backend.requests[0].path.clone()
+    let index = 0u64
+    while index < backend.requests[0].prompt.entries.len() {
+        if backend.requests[0].prompt.entries[index].conflict {
+            assert portal_backend_prompt_step(mut backend, path.clone(), .BeginEdit(index), 0u64)
+            assert portal_backend_prompt_step(mut backend, path.clone(), .SetInput(""), 0u64)
+        }
+        index += 1u64
+    }
+    assert portal_backend_prompt_step(mut backend, path, .Allow, 0u64)
+    portal_test_wait_async(frontend, mut backend, pending)
+}
+
 fn portal_test_call(
     frontend: u64, mut backend: PortalBackend, msg: u64,
 ) -> u64 needs { DbusHost, std.sys.Fs, std.sys.Clock } {
@@ -797,7 +827,7 @@ test "portal backend bind list validates triggers persists and emits signals" {
             PortalShortcut.new("talk", "Start voice input", "CTRL+ALT+space"),
             PortalShortcut.new("disabled", "Disabled action", "not a trigger"),
         ]
-        let reply = portal_test_call(
+        let reply = portal_test_approve_call(
             frontend, mut backend,
             portal_test_bind_call(session, request, requested),
         )
@@ -843,7 +873,7 @@ test "portal backend bind list validates triggers persists and emits signals" {
 
         // ConfigureShortcuts succeeds, emits ShortcutsChanged and keeps bindings.
         let before = seen.changed.len()
-        let reply = portal_test_call(
+        let reply = portal_test_approve_call(
             frontend, mut backend, portal_test_configure_call(session),
         )
         assert DbusHost.message_type(reply) == DBUS_MESSAGE_METHOD_RETURN
@@ -953,7 +983,7 @@ test "portal backend remembers grants and interactive Request.Close cancels" {
             portal_test_create_call(session_one, request_one, "test.app"),
         )
         DbusHost.message_unref(reply)
-        let reply = portal_test_call(
+        let reply = portal_test_approve_call(
             frontend, mut backend,
             portal_test_bind_call(
                 session_one, request_one,
@@ -999,7 +1029,6 @@ test "portal backend remembers grants and interactive Request.Close cancels" {
 
         // Interactive mode: BindShortcuts stays pending, Request.Close cancels
         // it with response 1 and leaves the session bound with no shortcuts.
-        backend.interactive = true
         let session_three = "/org/freedesktop/portal/desktop/session/1/three"
         let request_three = "/org/freedesktop/portal/desktop/request/1/three"
         let reply = portal_test_call(
@@ -1119,7 +1148,13 @@ fn portal_test_runtime_call(
     let rounds: u64 = 0u64
     while rounds < 3000u64 && reply == 0u64 {
         let _ = DbusHost.dispatch(frontend, 0i32)
+        // Fixture setup for tests of key delivery and grab synchronization.
+        // Presenter tests use the separate portal_prompt_test_wait_reply pump.
         tick_dbus(mut rt)
+        if !rt.dbus.backend.requests.is_empty() {
+            let path = rt.dbus.backend.requests[0].path.clone()
+            assert portal_backend_prompt_step(mut rt.dbus.backend, path, .Allow, 0u64)
+        }
         reply = DbusHost.pending_pop(pending)
         if reply == 0u64 { std.sys.Clock.sleep(std.time.millis(1i64)) }
         rounds += 1u64
@@ -1670,8 +1705,6 @@ test "config reload and config set sync portal reserved chords" {
             fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
             move dbus, "x11",
         )
-        // Existing headless auto-grant behavior is explicit here: interactive
-        // prompting is off and no external presenter is configured.
 
         // Bind one chord through the embedded service.
         let session1 = "/org/freedesktop/portal/desktop/session/1/cfg1"
@@ -1951,7 +1984,6 @@ test "portal prompt interactive allow binds emits changed activates and closes r
             fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
             move dbus, "x11",
         )
-        rt.dbus.backend.interactive = true
         rt.menu_program = Option<str>.Some(script.clone())
         let session = "/org/freedesktop/portal/desktop/session/1/pa"
         let request = "/org/freedesktop/portal/desktop/request/1/pa"
@@ -2035,7 +2067,6 @@ test "portal prompt interactive cancel answers response one and leaves no grant"
             fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
             move dbus, "x11",
         )
-        rt.dbus.backend.interactive = true
         rt.menu_program = Option<str>.Some(script.clone())
         let session = "/org/freedesktop/portal/desktop/session/1/pc"
         let request = "/org/freedesktop/portal/desktop/request/1/pc"
@@ -2096,7 +2127,6 @@ test "portal prompt edit flow retries invalid input via input-only editor and al
             fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
             move dbus, "x11",
         )
-        rt.dbus.backend.interactive = true
         rt.menu_program = Option<str>.Some(script.clone())
         let session = "/org/freedesktop/portal/desktop/session/1/pe"
         let request = "/org/freedesktop/portal/desktop/request/1/pe"
@@ -2169,7 +2199,6 @@ test "portal prompt handles ConfigureShortcuts holding cancel and allow" {
             fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
             move dbus, "x11",
         )
-        rt.dbus.backend.interactive = true
         rt.menu_program = Option<str>.Some(script.clone())
         let session = "/org/freedesktop/portal/desktop/session/1/pconf"
         let request = "/org/freedesktop/portal/desktop/request/1/pconf"
@@ -2244,7 +2273,6 @@ test "portal prompt conflict menu gates allow until the binding is edited" {
             fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
             move dbus, "x11",
         )
-        rt.dbus.backend.interactive = true
         rt.menu_program = Option<str>.Some(script.clone())
         let session = "/org/freedesktop/portal/desktop/session/1/pf"
         let request = "/org/freedesktop/portal/desktop/request/1/pf"
@@ -2306,7 +2334,6 @@ test "portal prompt Request.Close dismisses the menu and answers cancelled" {
             fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
             move dbus, "x11",
         )
-        rt.dbus.backend.interactive = true
         rt.menu_program = Option<str>.Some(script.clone())
         let session = "/org/freedesktop/portal/desktop/session/1/pd"
         let request = "/org/freedesktop/portal/desktop/request/1/pd"
@@ -2379,117 +2406,72 @@ test "portal prompt Request.Close dismisses the menu and answers cancelled" {
     }
 }
 
-test "portal prompt missing instantmenu falls back to headless policy" {
+fn portal_test_unavailable(program: str) needs { Backend, DbusHost, std.sys.Host } {
+    let bus = match portal_test_bus() {
+        .Some(pair) => pair,
+        .None => return,
+    }
+    let address = bus.0
+    let daemon_pid = bus.1
+    defer {
+        let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
+    }
+    let frontend = DbusHost.open_at(address.clone())
+    if frontend == 0u64 { return }
+    defer DbusHost.close(frontend)
+    let owned = name_owned(DbusHost.request_name(
+        frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+    ))
+    assert owned
+    let backend_conn = DbusHost.open_at(address.clone())
+    if backend_conn == 0u64 { return }
+    let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
+    let dbus = DbusRuntime.for_connections_with_backend(cfg, 0u64, 0u64, backend_conn)
+    let rt = Runtime.new_with_dbus(
+        fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
+        move dbus, "x11",
+    )
+    rt.menu_program = Option<str>.Some(program.clone())
+    let session = "/org/freedesktop/portal/desktop/session/1/pm"
+    let request = "/org/freedesktop/portal/desktop/request/1/pm"
+    assert portal_prompt_test_create(frontend, mut rt, session.clone(), request.clone(), "test.app")
+    let requested: Vec<PortalShortcut> = [
+        PortalShortcut.new("reserved", "Reserved action", "LOGO+t"),
+        PortalShortcut.new("free", "Free action", "CTRL+ALT+space"),
+    ]
+    let pending = portal_test_start_async(
+        frontend,
+        portal_test_bind_call(session.clone(), request.clone(), requested),
+    )
+    let reply = portal_prompt_test_wait_reply(frontend, mut rt, pending)
+    let (code, granted) = portal_test_decode_response(reply)
+    DbusHost.message_unref(reply)
+    assert code == 2u32
+    assert granted.is_empty()
+    assert rt.dbus.backend.sessions[0].shortcuts.is_empty()
+    assert portal_backend_triggers(rt.dbus.backend).is_empty()
+    assert portal_store_shortcuts(rt.dbus.backend.store, "test.app").is_empty()
+    assert portal_backend_pending_prompts(rt.dbus.backend).is_empty()
+    assert rt.portal_prompt.request.is_empty()
+    assert !rt.menu_process.is_open()
+    Runtime.close(move rt)
+}
+
+test "portal prompt missing instantmenu denies without saving grants" {
     provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
-        let bus = match portal_test_bus() {
-            .Some(pair) => pair,
-            .None => return,
-        }
-        let address = bus.0
-        let daemon_pid = bus.1
-        defer {
-            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
-        }
-        let frontend = DbusHost.open_at(address.clone())
-        if frontend == 0u64 { return }
-        defer DbusHost.close(frontend)
-        let owned = name_owned(DbusHost.request_name(
-            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
-        ))
-        assert owned
-        let backend_conn = DbusHost.open_at(address.clone())
-        if backend_conn == 0u64 { return }
-        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
-        let dbus = DbusRuntime.for_connections_with_backend(cfg, 0u64, 0u64, backend_conn)
-        let rt = Runtime.new_with_dbus(
-            fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
-            move dbus, "x11",
-        )
-        rt.dbus.backend.interactive = true
-        rt.menu_program = Option<str>.Some("/nonexistent/instantwm-instantmenu-missing".clone())
-        let session = "/org/freedesktop/portal/desktop/session/1/pm"
-        let request = "/org/freedesktop/portal/desktop/request/1/pm"
-        assert portal_prompt_test_create(frontend, mut rt, session.clone(), request.clone(), "test.app")
-        let requested: Vec<PortalShortcut> = [
-            PortalShortcut.new("reserved", "Reserved action", "LOGO+t"),
-            PortalShortcut.new("free", "Free action", "CTRL+ALT+space"),
-        ]
-        let pending = portal_test_start_async(
-            frontend,
-            portal_test_bind_call(session.clone(), request.clone(), requested),
-        )
-        let reply = portal_prompt_test_wait_reply(frontend, mut rt, pending)
-        let (code, granted) = portal_test_decode_response(reply)
-        DbusHost.message_unref(reply)
-        assert code == 0u32
-        // D-Bus list() exposes only granted triggers; the withdrawn reserved
-        // entry stays in the session with no trigger.
-        assert granted.len() == 1u64
-        assert granted[0].id == "free"
-        assert granted[0].trigger == "CTRL+ALT+space"
-        assert rt.dbus.backend.sessions[0].shortcuts.len() == 2u64
-        assert rt.dbus.backend.sessions[0].shortcuts[0].trigger == ""
-        assert rt.dbus.backend.sessions[0].shortcuts[1].trigger == "CTRL+ALT+space"
-        assert portal_backend_pending_prompts(rt.dbus.backend).is_empty()
-        assert rt.portal_prompt.request.is_empty()
-        assert !rt.menu_process.is_open()
-        Runtime.close(move rt)
+        portal_test_unavailable("/nonexistent/instantwm-instantmenu-missing")
     }
 }
 
-test "portal prompt headless mode never spawns the presenter" {
+test "portal prompt unavailable display denies without launching a menu" {
     provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
-        let bus = match portal_test_bus() {
-            .Some(pair) => pair,
-            .None => return,
-        }
-        let address = bus.0
-        let daemon_pid = bus.1
-        defer {
-            let _ = try { std.sys.Process.kill(daemon_pid, 15i32)? } catch { std.os.Errno { .. } => () }
-        }
-        let frontend = DbusHost.open_at(address.clone())
-        if frontend == 0u64 { return }
-        defer DbusHost.close(frontend)
-        let owned = name_owned(DbusHost.request_name(
-            frontend, PORTAL_SERVICE, DBUS_NAME_FLAG_DO_NOT_QUEUE,
-        ))
-        assert owned
-        let tmp = try { std.test.TempDir.with_prefix("portal-prompt-headless")? } catch { _ => return }
-        defer std.test.TempDir.close_quiet(move tmp)
-        let dir = std.test.TempDir.path(tmp)
-        let script = try { std.test.TempDir.join(tmp, "instantmenu")? } catch { _ => return }
-        assert portal_prompt_test_write_file("${dir}/answers", "cancel\n")
-        assert portal_prompt_test_menu_script(script.clone(), dir.clone())
-        let backend_conn = DbusHost.open_at(address.clone())
-        if backend_conn == 0u64 { return }
-        let cfg = EffectiveConfig.defaults(Option<str>.None, Option<str>.None)
-        let dbus = DbusRuntime.for_connections_with_backend(cfg, 0u64, 0u64, backend_conn)
-        let rt = Runtime.new_with_dbus(
-            fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
-            move dbus, "x11",
-        )
-        // Explicit headless/no-presenter configuration: interactive is off.
-        rt.dbus.backend.interactive = false
-        rt.menu_program = Option<str>.Some(script.clone())
-        let session = "/org/freedesktop/portal/desktop/session/1/ph"
-        let request = "/org/freedesktop/portal/desktop/request/1/ph"
-        assert portal_prompt_test_create(frontend, mut rt, session.clone(), request.clone(), "test.app")
-        let reply = portal_test_runtime_call(
-            frontend, mut rt,
-            portal_test_bind_call(
-                session.clone(), request.clone(),
-                portal_test_shortcut_vec("talk", "Start voice input", "CTRL+ALT+space"),
-            ),
-        )
-        let (code, granted) = portal_test_decode_response(reply)
-        DbusHost.message_unref(reply)
-        assert code == 0u32
-        assert granted.len() == 1u64
-        assert granted[0].trigger == "CTRL+ALT+space"
-        assert portal_prompt_test_menu_argv(dir.clone(), 1u64).is_empty()
-        assert !rt.menu_process.is_open()
-        Runtime.close(move rt)
+        portal_test_unavailable("")
+    }
+}
+
+test "portal prompt presenter exiting without a response denies the request" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        portal_test_unavailable("/bin/false")
     }
 }
 
@@ -2527,7 +2509,6 @@ test "portal prompt queues behind an open WM menu and refuses a concurrent choos
             fx_state_default(FX_RECT_800), StatusSource.new(), IpcServer.empty(),
             move dbus, "x11",
         )
-        rt.dbus.backend.interactive = true
         rt.menu_program = Option<str>.Some(script.clone())
         // Start a WM-owned layout menu (invocation 1) that blocks on gate.1.
         let _ = wm_menu_open(mut rt, .LayoutChooser)
@@ -2615,7 +2596,6 @@ test "portal prompt failure answers BindShortcuts with error response two" {
         let reserved = portal_reserved_config(cfg)
         assert portal_backend_start(mut backend, backend_conn, reserved)
         defer portal_backend_shutdown(mut backend)
-        backend.interactive = true
         let session = "/org/freedesktop/portal/desktop/session/1/pfail"
         let request = "/org/freedesktop/portal/desktop/request/1/pfail"
         let reply = portal_test_call(

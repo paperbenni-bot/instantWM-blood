@@ -142,8 +142,8 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `portal.blood` | GlobalShortcuts client state machine, shortcut ids/chords/actions, trigger parse/text/validation, reserved-chord config | |
 | `portal_backend.blood` | `org.freedesktop.impl.portal.desktop.instantwm` service: CreateSession/BindShortcuts/ListShortcuts/ConfigureShortcuts, Session/Request objects, ShortcutsChanged/Activated/Deactivated, key press/release matching, `portal_backend_triggers` for backend grabs/key hooks, config reserved sync | needs `DbusHost`; startup via `DbusRuntime.connect`/`portal_backend_start`; triggers synced by runtime `sync_portal_trigger_grabs` |
 | `portal_store.blood` | Rust-compatible `global-shortcuts.toml` store (XDG state path, 0600 atomic durable write, generation ordering) | pure encode/decode + `std.sys.Fs` save |
-| `portal_prompt.blood` | Pure shortcut approval prompt state machine (edit/allow/cancel/conflicts, headless auto-allow policy) | no host effects |
-| `portal_prompt_runtime.blood` | Rust `src/shortcuts/ui.rs` prompt builders (clean, approval/conflict/error markup, editor argv/options) and runtime driver `portal_prompt_tick` over `Runtime.menu_process`; headless fallback when no presenter/display or spawn fails | `Runtime.menu_process` shared single session; serialized with WM/tray menus; wired after `tick_dbus` in `runtime/loop.blood`; production default interactive when DISPLAY/WAYLAND_DISPLAY + instantmenu available (UX question: default prompt vs headless auto-grant) |
+| `portal_prompt.blood` | Pure shortcut approval prompt state machine (edit/allow/cancel/conflicts) | no host effects |
+| `portal_prompt_runtime.blood` | Rust `src/shortcuts/ui.rs` prompt builders (clean, approval/conflict/error markup, editor argv/options) and runtime driver `portal_prompt_tick` over `Runtime.menu_process` | Shared menu session after `tick_dbus`. Deny and notify on presentation failure. |
 | `systray/icon_theme.blood` | freedesktop icon theme index/search/cache/decode | pure helpers + Fs |
 | `ui/menu_ui.blood` | native tray menu model/key handling | |
 
@@ -236,11 +236,9 @@ Secondary paths:
   presented through the shared instantMENU `Runtime.menu_process` session by
   `portal_prompt_runtime.blood`/`portal_prompt_tick` (approval list, per-shortcut
   `--input-only --initial-text` editor, conflict/error menus; Allow commits,
-  Cancel/Request.Close dismisses); headless/no-display/no-presenter sessions
-  and spawn failures fall back to the deterministic auto-withdraw/auto-grant
-  policy. Production defaults to the visual prompt when DISPLAY/WAYLAND_DISPLAY
-  and instantmenu are available (UX question: confirm prompt default vs
-  headless auto-grant).
+  Cancel/Request.Close dismisses). If there is no display, the presenter
+  cannot start or it closes without a response, the request fails without
+  changing grants. The runtime launches `notify-send` after replying.
 - **Config reload:** IPC/runtime -> `reload_config` (`wm/desktop.blood`) ->
   `apply_config_to_state` -> `apply_reload_side_effects` (runtime) re-grabs
   bindings, repaints bars, reloads theme/layout/status.

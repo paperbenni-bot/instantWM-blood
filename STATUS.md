@@ -69,8 +69,9 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
     (GLES2), DRM-lease protocol paths, security-context filtering and sandbox
     metadata.
   - **DRM/KMS**: libseat/udev/libinput/GBM/EGL/atomic-flip/VT policy and pure
-    session state model. Hardware paths still require testing on a dedicated
-    seat.
+    session state model. Hotplug retains scanouts with matching KMS IDs
+    and mode, including pending flips. Plane and connector assignment use
+    the Blood matcher. See [physical checks](docs/BACKLOG.md#physical-seat-acceptance).
 - **UI**: bar model/paint/hit-test/i3bar status parsing/status sources/clock
   fallback, per-monitor tag slots, xdg-toplevel-icon icons, external
   `instantmenu` integration for choosers/tray, native tray menu pointer
@@ -96,13 +97,13 @@ give more detail by subsystem.
 
 ## Verification
 
-Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,595
+Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,599
 tests.
 
 | Engine | Passed | Failed | Refused |
 | --- | ---: | ---: | ---: |
-| VM | 1,034 | 0 | 561 |
-| Native release under Xvfb | 1,583 | 0 | 12 |
+| VM | 1,034 | 0 | 565 |
+| Native release under Xvfb | 1,587 | 0 | 12 |
 
 Every test passed on at least one engine. The refusal lists were disjoint
 and produced exit code 2. The [visibility model](instantwm/runtime/visibility_model_tests.blood)

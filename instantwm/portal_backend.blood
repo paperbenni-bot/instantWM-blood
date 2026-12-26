@@ -9,12 +9,8 @@ namespace instantwm
 // worker thread and no blocking nested dispatch). Only the unique owner of
 // org.freedesktop.portal.Desktop may call the service.
 //
-// Prompt handling: when BindShortcuts/ConfigureShortcuts needs approval the
-// pure PortalPrompt state machine is created. The default headless policy
-// auto-withdraws triggers reserved by WM bindings or already in use and
-// grants the rest, so xdg-desktop-portal never hangs. Interactive mode keeps
-// the method call pending and exports a Request object whose Close (or
-// portal_backend_prompt_step Allow/Edit/Cancel) resolves it.
+// Requests needing approval stay pending until the runtime presents the
+// prompt, reports a presentation failure, or the frontend closes it.
 
 @derive(std.Eq, std.Show)
 pub struct PortalBackendSession {
@@ -54,7 +50,6 @@ pub struct PortalActiveKey {
 pub struct PortalBackend {
     pub conn: u64,
     pub active: bool,
-    pub interactive: bool,
     pub reserved: Vec<(u16, u32)>,
     pub sessions: Vec<PortalBackendSession>,
     pub requests: Vec<PortalBackendRequest>,
@@ -68,7 +63,6 @@ pub fn PortalBackend.new() -> PortalBackend {
     PortalBackend {
         conn: 0u64,
         active: false,
-        interactive: false,
         reserved: [],
         sessions: [],
         requests: [],
@@ -701,16 +695,6 @@ fn portal_backend_configure(
         portal_backend_reply_response(b.conn, call_msg, 0u32, true, granted)
         return false
     }
-    if !b.interactive {
-        // Headless approval policy: withdraw conflicting triggers and grant
-        // the remaining valid bindings, so the frontend never hangs.
-        let resolved = prompt.clone()
-        portal_prompt_auto_allow(mut resolved)
-        let granted = portal_prompt_shortcuts(resolved)
-        portal_backend_commit(mut b, session_path, app, granted.clone(), true, 0u64)
-        portal_backend_reply_response(b.conn, call_msg, 0u32, true, granted)
-        return false
-    }
     if DbusHost.register_object(b.conn, handle.clone(), b.conn, DbusHost.method_hook()) != 1 {
         portal_backend_reply_error(
             b.conn, call_msg, "org.freedesktop.DBus.Error.Failed", "Could not export request",
@@ -924,33 +908,6 @@ pub fn portal_backend_prompt_view(
         }
     }
     Option<PortalBackendPrompt>.None
-}
-
-/// Resolve a held interactive prompt with the deterministic headless policy
-/// (auto-withdraw conflicts and grant the rest). Used when no presenter is
-/// available or spawning instantmenu failed, so requests never hang.
-pub fn portal_backend_prompt_auto_allow(
-    mut b: PortalBackend, request_path: str, timestamp: u64,
-) -> bool needs { DbusHost, std.sys.Fs } {
-    let idx = portal_backend_find_request(b, request_path.clone())
-    if idx < 0i64 { return false }
-    let ri = idx.to_u64()
-    let request = b.requests[ri].clone()
-    let prompt = request.prompt.clone()
-    if !portal_prompt_auto_allow(mut prompt) { return false }
-    let granted = portal_prompt_shortcuts(prompt)
-    portal_backend_drop_request(mut b, request_path.clone())
-    let _ = DbusHost.unregister_object(b.conn, request_path)
-    portal_backend_commit(
-        mut b, request.session.clone(), request.app.clone(), granted.clone(), true, timestamp,
-    )
-    if request.kind == "configure" {
-        portal_backend_reply_empty_method(b.conn, request.call_msg)
-    } else {
-        portal_backend_reply_response(b.conn, request.call_msg, 0u32, true, granted)
-    }
-    if request.call_msg != 0u64 { DbusHost.message_unref(request.call_msg) }
-    true
 }
 
 /// Fail a held interactive prompt with the portal error response (2 for

@@ -7,9 +7,8 @@ namespace instantwm
 // conflict/error menus through `Runtime.menu_process`. Presentation shares
 // the single WM menu presenter session (WM choosers, tray menus and portal
 // prompts are serialized; pending portal requests queue until the presenter is
-// free). When no external presenter is available, or spawning it fails, the
-// request falls back to the deterministic headless policy
-// (`portal_prompt_auto_allow`) so nothing ever hangs.
+// free). Missing or failed presenters deny the request without changing
+// shortcuts. Notification delivery is independent of the portal reply.
 
 pub const PORTAL_PROMPT_MAX_DIALOG_TEXT_CHARS: u64 = 180u64;
 pub const PORTAL_PROMPT_MAX_VISIBLE_LINES: u64 = 14u64;
@@ -190,10 +189,6 @@ pub fn portal_prompt_menu_argv(
     argv
 }
 
-/// Whether the production session should use the interactive prompt: an
-/// external presenter must be available and a display connection present
-/// (no DISPLAY/WAYLAND_DISPLAY is treated as headless and keeps the
-/// deterministic auto policy).
 pub fn portal_prompt_choose_interactive(display_present: bool, presenter_available: bool) -> bool {
     display_present && presenter_available
 }
@@ -209,13 +204,6 @@ pub fn portal_prompt_session_has_display() -> bool needs { std.sys.Env } {
         .None => "",
     }
     !wayland.is_empty()
-}
-
-pub fn portal_prompt_default_interactive() -> bool needs { std.sys.Env, std.sys.Fs } {
-    portal_prompt_choose_interactive(
-        portal_prompt_session_has_display(),
-        instantmenu_available(Option<str>.None),
-    )
 }
 
 /// Whether the runtime can present a prompt now. An explicit program path
@@ -328,25 +316,23 @@ fn portal_prompt_open_stage(
     true
 }
 
-/// Resolve the active prompt with the deterministic headless policy, used
-/// when no presenter is available or spawning it fails.
-fn portal_prompt_fallback_active(mut rt: Runtime)
-    needs { DbusHost, std.sys.Fs, std.sys.Process } {
-    let path = rt.portal_prompt.request.clone()
-    if rt.menu_process.is_portal() { rt.menu_process.cancel() }
-    if !path.is_empty() {
-        let _ = portal_backend_prompt_auto_allow(mut rt.dbus.backend, path, rt.now_ms)
-    }
-    portal_prompt_reset_ui(mut rt)
+/// Complete the D-Bus request before attempting a best-effort notification.
+/// Fixed argv keeps application-provided markup and shell text out of it.
+fn portal_prompt_deny(mut backend: PortalBackend, path: str)
+    needs { DbusHost, std.sys.Process, std.sys.Stdio } {
+    if !portal_backend_prompt_fail(mut backend, path) { return }
+    spawn_argv([
+        "notify-send", "--app-name=instantWM", "Global shortcut request denied",
+        "instantWM received no approval from instantMENU. Check that instantmenu is installed and can open on this display.",
+    ])
 }
 
-fn portal_prompt_fallback_pending(mut rt: Runtime) needs { DbusHost, std.sys.Fs } {
-    let paths = portal_backend_pending_prompts(rt.dbus.backend)
-    for path in paths.view_of() {
-        let _ = portal_backend_prompt_auto_allow(
-            mut rt.dbus.backend, path.clone(), rt.now_ms,
-        )
-    }
+fn portal_prompt_deny_active(mut rt: Runtime)
+    needs { DbusHost, std.sys.Process, std.sys.Stdio } {
+    let path = rt.portal_prompt.request.clone()
+    if rt.menu_process.is_portal() { rt.menu_process.cancel() }
+    portal_prompt_deny(mut rt.dbus.backend, path)
+    portal_prompt_reset_ui(mut rt)
 }
 
 /// Parse `editN` from the approval answer.
@@ -387,7 +373,7 @@ fn portal_prompt_dispatch(mut rt: Runtime, answer: str)
                 // Conflicting bindings stay open and show the error menu
                 // (Rust ui::configure then loops back to the list).
                 if !portal_prompt_open_stage(mut rt, .Conflict) {
-                    portal_prompt_fallback_active(mut rt)
+                    portal_prompt_deny_active(mut rt)
                 }
                 return
             }
@@ -413,7 +399,7 @@ fn portal_prompt_dispatch(mut rt: Runtime, answer: str)
                         rt.portal_prompt.editing = index
                         rt.portal_prompt.input = initial
                         if !portal_prompt_open_stage(mut rt, .Editor) {
-                            portal_prompt_fallback_active(mut rt)
+                            portal_prompt_deny_active(mut rt)
                         }
                         return
                     }
@@ -422,7 +408,7 @@ fn portal_prompt_dispatch(mut rt: Runtime, answer: str)
             }
             // Unknown answer or stale row: Rust loops to the approval list.
             if !portal_prompt_open_stage(mut rt, .Approval) {
-                portal_prompt_fallback_active(mut rt)
+                portal_prompt_deny_active(mut rt)
             }
         }
         .Conflict => {
@@ -434,7 +420,7 @@ fn portal_prompt_dispatch(mut rt: Runtime, answer: str)
                 return
             }
             if !portal_prompt_open_stage(mut rt, .Approval) {
-                portal_prompt_fallback_active(mut rt)
+                portal_prompt_deny_active(mut rt)
             }
         }
         .Editor => {
@@ -444,12 +430,12 @@ fn portal_prompt_dispatch(mut rt: Runtime, answer: str)
                 rt.portal_prompt.editing = 0u64
                 rt.portal_prompt.input = ""
                 if !portal_prompt_open_stage(mut rt, .Approval) {
-                    portal_prompt_fallback_active(mut rt)
+                    portal_prompt_deny_active(mut rt)
                 }
             } else {
                 rt.portal_prompt.input = answer.clone()
                 if !portal_prompt_open_stage(mut rt, .EditError) {
-                    portal_prompt_fallback_active(mut rt)
+                    portal_prompt_deny_active(mut rt)
                 }
             }
         }
@@ -462,7 +448,7 @@ fn portal_prompt_dispatch(mut rt: Runtime, answer: str)
                 return
             }
             if !portal_prompt_open_stage(mut rt, .Editor) {
-                portal_prompt_fallback_active(mut rt)
+                portal_prompt_deny_active(mut rt)
             }
         }
         .Idle => {}
@@ -484,7 +470,11 @@ pub fn portal_prompt_tick(mut rt: Runtime)
             match rt.menu_process.poll_portal() {
                 .Some(answer) => {
                     if answer.generation == rt.portal_prompt.menu_generation {
-                        portal_prompt_dispatch(mut rt, answer.answer)
+                        if answer.responded {
+                            portal_prompt_dispatch(mut rt, answer.answer)
+                        } else {
+                            portal_prompt_deny_active(mut rt)
+                        }
                     }
                 }
                 .None => {}
@@ -497,7 +487,9 @@ pub fn portal_prompt_tick(mut rt: Runtime)
     let pending = portal_backend_pending_prompts(rt.dbus.backend)
     if pending.is_empty() { return }
     if !portal_prompt_presenter_ready(rt) {
-        portal_prompt_fallback_pending(mut rt)
+        for path in pending.view_of() {
+            portal_prompt_deny(mut rt.dbus.backend, path.clone())
+        }
         return
     }
     let path = pending[0].clone()
@@ -506,6 +498,6 @@ pub fn portal_prompt_tick(mut rt: Runtime)
     rt.portal_prompt.editing = 0u64
     rt.portal_prompt.input = ""
     if !portal_prompt_open_stage(mut rt, .Approval) {
-        portal_prompt_fallback_active(mut rt)
+        portal_prompt_deny_active(mut rt)
     }
 }
