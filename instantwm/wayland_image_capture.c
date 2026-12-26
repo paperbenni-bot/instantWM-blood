@@ -206,7 +206,7 @@ static void session_send_constraints(CaptureSession *s) {
 
     dmabuf_probe(h);
     int dmabuf_formats = 0;
-    if (h->dmabuf_import_ok && h->dmabuf_format_count > 0) {
+    if (h->dmabuf_main_device && h->dmabuf_import_ok && h->dmabuf_format_count > 0) {
         for (int i = 0; i < h->dmabuf_format_count; i++) {
             uint32_t fmt = h->dmabuf_formats[i];
             if (!capture_fourcc_allowed(fmt, s->cursor_mode)) continue;
@@ -225,7 +225,7 @@ static void session_send_constraints(CaptureSession *s) {
             dmabuf_formats++;
         }
     }
-    if (dmabuf_formats > 0 && h->dmabuf_main_device != 0) {
+    if (dmabuf_formats > 0) {
         struct wl_array dev;
         wl_array_init(&dev);
         dev_t d = h->dmabuf_main_device;
@@ -313,7 +313,7 @@ static int session_accepts_dmabuf(CaptureSession *s, WmwlBuffer *b, int32_t w, i
     if (b->nplanes != 1 || b->plane_fd[0] < 0) return 0;
     if (b->plane_stride[0] < (uint32_t)w * 4u) return 0;
     dmabuf_probe(s->host);
-    if (!s->host->dmabuf_import_ok || !dmabuf_supported(s->host, b->format, b->modifier))
+    if (!s->host->dmabuf_main_device || !s->host->dmabuf_import_ok || !dmabuf_supported(s->host, b->format, b->modifier))
         return 0;
     return 1;
 }

@@ -7,6 +7,7 @@
 
 #define _GNU_SOURCE
 #include "wayland_host.h"
+#include <drm_fourcc.h>
 
 #include <gbm.h>
 #include <xf86drm.h>
@@ -2330,6 +2331,9 @@ static const struct wl_drm_listener twd_listener = {
 };
 
 int32_t wmwl_test_wl_drm(uint64_t handle) {
+    /* Pin the Mesa wire contract independently of our paired headers. */
+    if (strcmp(wl_drm_interface.methods[WL_DRM_CREATE_PRIME_BUFFER].signature,
+               "2nhiiuiiiiii") != 0) return 0;
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
     wmwl_test_dmabuf_seed_formats(handle);
@@ -2374,15 +2378,22 @@ int32_t wmwl_test_wl_drm(uint64_t handle) {
         fd = memfd_create("instantwm-wl-drm-test", MFD_CLOEXEC);
         if (fd < 0 || ftruncate(fd, 64 * 64 * 4) != 0) goto out;
         uint32_t fmt = h->dmabuf_formats[0];
-        uint64_t mod = h->dmabuf_mods[0][0];
-        buf = wl_drm_create_prime_buffer(drm, fd, 64, 64, fmt, 0, 64 * 4,
-                                         0, 0, 0, 0,
-                                         (uint32_t)(mod >> 32), (uint32_t)mod);
+        buf = wl_drm_create_prime_buffer(drm, fd, 64, 64, fmt, 0, 64 * 4, 0, 0, 0, 0);
         close(fd);
         fd = -1;
         if (buf == NULL) goto out;
         tc_pump(c, 6);
         if (wl_display_get_error(c->display) != 0) goto out;
+        int found = 0;
+        WmwlBuffer *imported;
+        wl_list_for_each(imported, &h->buffers, link) {
+            if (imported->resource && wl_resource_get_id(imported->resource) ==
+                wl_proxy_get_id((struct wl_proxy *)buf)) {
+                found = imported->modifier == DRM_FORMAT_MOD_INVALID && imported->format == fmt;
+                break;
+            }
+        }
+        if (!found) goto out;
     }
     rc = 1;
 out:

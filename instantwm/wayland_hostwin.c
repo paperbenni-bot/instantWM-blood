@@ -7,6 +7,7 @@
 
 #define _GNU_SOURCE
 #include "wayland_host.h"
+#include <drm_fourcc.h>
 
 #include "pointer-gestures-unstable-v1-client-protocol.h"
 #include "tablet-v2-client-protocol.h"
@@ -595,6 +596,7 @@ static int client_cursor_export_supported(WmwlHost *h, WmwlBuffer *b) {
         if (h == NULL) return 0;
         if (b->w > WM_MAX_BUFFER_DIM || b->h > WM_MAX_BUFFER_DIM
             || (int64_t)b->w * (int64_t)b->h > WM_MAX_BUFFER_PIXELS) return 0;
+        if (b->modifier == DRM_FORMAT_MOD_INVALID) return dmabuf_format_supported(h, b->format);
         return dmabuf_supported(h, b->format, b->modifier);
     }
     if (b->kind != WM_BUF_SHM) return 0;

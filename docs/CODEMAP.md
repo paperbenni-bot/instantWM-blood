@@ -173,7 +173,7 @@ structs + prototypes), while implementations are split by subsystem:
 | `wayland_render.c` | wl_shm buffers, GLES2 scene renderer, shared frame_presented, capture FBO |
 | `wayland_bar.c` | bar overlay fonts/fallback/text/fill drawing |
 | `wayland_xwayland.c` | XWayland display reservation, XWM, xwayland-shell, clipboard bridge |
-| `wayland_dmabuf.c` | linux-dmabuf import/feedback, linux-drm-syncobj explicit sync |
+| `wayland_dmabuf.c` | EGL device and import probing, linux-dmabuf feedback, wl_drm and syncobj. Both desktop backends call the Blood `wayland_dmabuf_plan` after choosing a renderer. |
 | `wayland_xdg` helpers / `wayland_extra.c` | xdg-decoration, activation, cursor-shape, fractional-scale, text-input-v3, toplevel-icon |
 | `wayland_toplevel_ext.c`, `wayland_toplevel_icon.c`, `wayland_workspace.c`, `wayland_transient_seat.c`, `wayland_output_ext.c`, `wayland_protocols.c` | foreign toplevels, icons, ext-workspace, transient seat, output management/power, embedded generated protocol tables |
 | `wayland_window.c` | flat window ABI shared by Wayland surfaces and X11 windows |

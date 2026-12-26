@@ -1,13 +1,9 @@
 /*
  * wayland_drm_lease.c - wp_drm_lease_device_v1 / connector / request / lease.
  *
- * One lease device global models the host's DRM node. In the nested host
- * (and on hardware without an active DRM session) the connector list is
- * empty; a bound client still gets the device handshake (drm_fd when a DRM
- * node is open, then done). Real connector offers and drmModeCreateLease
- * calls live in wayland_drm.c behind TODO(hw): without a DRM/KMS session a
- * request is denied with wp_drm_lease_v1.finished. Protocol state, validation,
- * release/destroy paths and the denial path are complete and tested.
+ * Only the DRM desktop and the headless protocol fixtures export this
+ * global. The DRM host supplies an independent discovery fd and performs
+ * kernel lease operations. Fixtures exercise offer, validation and denial.
  */
 
 #define _GNU_SOURCE
@@ -25,6 +21,7 @@ typedef struct LeaseDevice {
     struct wl_resource *resource;
     WmwlHost *host;
     uint64_t uid;
+    int sent_fd;
 } LeaseDevice;
 
 typedef struct LeaseConnector {
@@ -256,7 +253,16 @@ static void device_resource_destroy(struct wl_resource *res) {
     free(dev);
 }
 
-static void device_send_hardware_connectors(LeaseDevice *dev) {
+/* Defer the initial handshake during seat loss. Refresh retries on
+ * resume. Headless fixtures have no hardware descriptor or connectors. */
+static int device_send_hardware_connectors(LeaseDevice *dev) {
+    if (!dev->sent_fd && wmwl_drm_lease_has_card()) {
+        int fd = wmwl_drm_lease_discovery_fd();
+        if (fd < 0) return 0;
+        wp_drm_lease_device_v1_send_drm_fd(dev->resource, fd);
+        close(fd);
+        dev->sent_fd = 1;
+    }
     int32_t count = wmwl_drm_lease_connector_count();
     for (int32_t i = 0; i < count; i++) {
         uint32_t id = 0;
@@ -272,6 +278,7 @@ static void device_send_hardware_connectors(LeaseDevice *dev) {
         snprintf(info.desc, sizeof info.desc, "%s", desc);
         device_offer_connector(dev, &info);
     }
+    return 1;
 }
 
 /* A withdrawn connector resource remains client-owned until destroyed.
@@ -286,7 +293,7 @@ void drm_lease_refresh(void) {
     }
     LeaseDevice *device;
     wl_list_for_each(device, &g_lease.devices, link) {
-        device_send_hardware_connectors(device);
+        if (!device_send_hardware_connectors(device)) continue;
         for (int i = 0; i < g_lease.test_count; i++)
             device_offer_connector(device, &g_lease.test_conns[i]);
         device_send_done(device);
@@ -316,15 +323,7 @@ static void device_bind(struct wl_client *client, void *data, uint32_t version, 
     dev->uid = ++g_lease.next_uid;
     wl_list_insert(&g_lease.devices, &dev->link);
     wl_resource_set_implementation(res, &device_impl, dev, device_resource_destroy);
-    /* drm_fd is a non-master node fd used only for device discovery. */
-    if (h->drm_fd >= 0) {
-        int fd = fcntl(h->drm_fd, F_DUPFD_CLOEXEC, 0);
-        if (fd >= 0) {
-            wp_drm_lease_device_v1_send_drm_fd(res, fd);
-            close(fd);
-        }
-    }
-    device_send_hardware_connectors(dev);
+    if (!device_send_hardware_connectors(dev)) return;
     for (int i = 0; i < g_lease.test_count; i++)
         device_offer_connector(dev, &g_lease.test_conns[i]);
     device_send_done(dev);

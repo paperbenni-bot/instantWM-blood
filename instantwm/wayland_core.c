@@ -647,7 +647,7 @@ static void host_disconnect(WmwlHost *h) {
     if (h->host_compositor != NULL) { wl_compositor_destroy(h->host_compositor); h->host_compositor = NULL; }
     if (h->host_display != NULL) { wl_display_disconnect(h->host_display); h->host_display = NULL; }
 }
-static int display_setup_internal(WmwlHost *h, const char *sock_name, int register_dmabuf) {
+static int display_setup(WmwlHost *h, const char *sock_name) {
     h->display = wl_display_create();
     if (h->display == NULL) return 0;
     h->loop = wl_display_get_event_loop(h->display);
@@ -672,7 +672,6 @@ static int display_setup_internal(WmwlHost *h, const char *sock_name, int regist
     workspace_register(h);
     toplevel_icon_register(h);
     transient_seat_register(h);
-    if (register_dmabuf) dmabuf_register(h);
     input_ext_register(h);
     gestures_register(h);
     tablet_register(h);
@@ -683,7 +682,7 @@ static int display_setup_internal(WmwlHost *h, const char *sock_name, int regist
     output_ext_register(h);
     gamma_register(h);
     image_capture_register(h);
-    drm_lease_register(h);
+    if (!h->nested) drm_lease_register(h);
     security_context_register(h);
     if (h->compositor_global == NULL || h->shm_global == NULL || h->seat_global == NULL
         || h->output_global == NULL || h->xdg_wm_base_global == NULL) return 0;
@@ -850,12 +849,14 @@ uint64_t wmwl_open(const uint8_t *name, size_t name_len) {
         return 0;
     }
 
-    if (!display_setup_internal(h, sock_name, 1)) goto fail;
+    if (!display_setup(h, sock_name)) goto fail;
     xkb_init_default(h);
     xwl_init(h);
     h->width = 1280;
     h->height = 720;
     if (!host_connect(h)) goto fail;
+    /* The parent EGL display chooses the GPU, including on hybrid systems. */
+    dmabuf_register_for_card(h, -1, NULL);
     /* Point spawned children at us only after EGL/GL init: Mesa's EGL
      * driver loading opens WAYLAND_DISPLAY on its own, so switching it to
      * our socket earlier would make it connect back to this process and
@@ -886,7 +887,8 @@ static uint64_t open_headless_internal(const uint8_t *name, size_t name_len,
     h->height = height > 0 ? height : 720;
     char namebuf[256];
     const char *sock_name = cstr_arg(name, name_len, namebuf, sizeof namebuf);
-    if (!display_setup_internal(h, sock_name, register_dmabuf)) goto fail;
+    if (!display_setup(h, sock_name)) goto fail;
+    if (register_dmabuf) dmabuf_register(h);
     xkb_init_default(h);
     xwl_init(h);
     h->open = 1;

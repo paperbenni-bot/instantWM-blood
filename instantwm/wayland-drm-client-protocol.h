@@ -236,12 +236,12 @@ wl_drm_create_planar_buffer(struct wl_drm *wl_drm, uint32_t name, int32_t width,
  * Create a wl_buffer from a DRM prime (dma-buf) file descriptor.
  */
 static inline struct wl_buffer *
-wl_drm_create_prime_buffer(struct wl_drm *wl_drm, int32_t name, int32_t width, int32_t height, uint32_t format, int32_t offset0, int32_t stride0, int32_t offset1, int32_t stride1, int32_t offset2, int32_t stride2, uint32_t modifier_hi, uint32_t modifier_lo)
+wl_drm_create_prime_buffer(struct wl_drm *wl_drm, int32_t name, int32_t width, int32_t height, uint32_t format, int32_t offset0, int32_t stride0, int32_t offset1, int32_t stride1, int32_t offset2, int32_t stride2)
 {
 	struct wl_proxy *id;
 
 	id = wl_proxy_marshal_flags((struct wl_proxy *) wl_drm,
-			 WL_DRM_CREATE_PRIME_BUFFER, &wl_buffer_interface, wl_proxy_get_version((struct wl_proxy *) wl_drm), 0, NULL, name, width, height, format, offset0, stride0, offset1, stride1, offset2, stride2, modifier_hi, modifier_lo);
+			 WL_DRM_CREATE_PRIME_BUFFER, &wl_buffer_interface, wl_proxy_get_version((struct wl_proxy *) wl_drm), 0, NULL, name, width, height, format, offset0, stride0, offset1, stride1, offset2, stride2);
 
 	return (struct wl_buffer *) id;
 }

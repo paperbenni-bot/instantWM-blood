@@ -66,6 +66,13 @@ checks. A call in a dead branch can still satisfy them.
   20 common wire kinds, three target classes and two input variants. Both
   production translators must return the same nonempty event, including its
   payload. The model uses representative values and one activation message.
+- [Renderer publication](../instantwm/backend/wayland_tests.blood) checks
+  54 combinations of importable formats, expected and opened render nodes,
+  and timeline support. The C startup check requires renderer selection
+  before publishing GPU globals on both desktop backends. The native
+  `wl_drm` test pins Mesa's PRIME signature independently of the paired
+  headers. [Nested session testing](../scripts/check_nested_session.sh)
+  also maps a real Kitty window when installed.
 - [Commit lifecycle](../instantwm/backend/wayland_lifecycle_tests.blood)
   explores 30 states with replacement, state-only commits, deadlines and
   eight flush conditions. The native DRM test compares attempted submissions,

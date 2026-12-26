@@ -93,6 +93,29 @@ assert before > 100, before
 assert hidden < before * 0.1, (hidden, before)
 assert restored > before * 0.5, (restored, before)
 PY
+        # Exercise GLFW's real Wayland EGL bootstrap. Isolate single-instance
+        # discovery so an existing desktop Kitty cannot satisfy this check.
+        if command -v kitty >/dev/null; then
+            WAYLAND_DISPLAY=$iwm_display XDG_SESSION_TYPE=wayland \
+                timeout 12 kitty --single-instance --instance-group "instantwm-$$" \
+                --config NONE -o linux_display_server=wayland --title instantwm-egl-probe \
+                sh -c 'while [ ! -e "$HOME/kitty.done" ]; do sleep .1; done' \
+                >"$root/kitty.log" 2>&1 &
+            probe=$!
+            seen=0
+            for attempt in {1..80}; do
+                if timeout 3 ctl/ctl --json window list | grep -q 'instantwm-egl-probe'; then
+                    seen=1
+                    break
+                fi
+                kill -0 "$probe" 2>/dev/null || break
+                sleep .1
+            done
+            touch "$root/kitty.done"
+            wait "$probe"
+            test "$seen" == 1
+            echo "Kitty mapped a Wayland EGL window"
+        fi
         # Exercise the actual launcher when instantmenu is installed. A
         # layer may draw but still time out waiting for wl_keyboard.enter.
         # Only send an inert choice, never invoke a shutdown action.

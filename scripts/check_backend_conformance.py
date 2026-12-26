@@ -93,12 +93,15 @@ def parse_stacks() -> dict[str, dict[str, str]]:
 # Necessary call edges at the host boundary. Native tests exercise outcomes.
 HOST_CALLS = {
     "wayland_core.c": {
+        "wmwl_open": ["host_connect", "dmabuf_register_for_card"],
         "wmwl_poll_event": ["host_pump_events"],
         "host_pump_events": ["wl_event_loop_dispatch", "layer_focus_reconcile"],
         "wmwl_flush": ["host_flush"],
         "host_flush": ["sync_pump", "frame_presented", "wl_display_flush_clients"],
     },
     "wayland_drm.c": {
+        "wmwl_drm_open": ["wmwl_open_headless_deferred", "drm_find_and_open_card", "dmabuf_register_for_card"],
+        "drm_find_and_open_card": ["drm_prepare_card", "drm_discard_card"],
         "wmwl_drm_poll_event": ["host_pump_events"],
         "wmwl_drm_flush": ["host_flush"],
         "drm_handle_input": ["drm_keyboard_event", "libseat_switch_session", "drm_queue_pad_binding"],
@@ -107,6 +110,12 @@ HOST_CALLS = {
         "wmwl_drm_reprobe": ["drm_prepare_outputs", "drm_retire_outputs"],
         "drm_prepare_outputs": ["drm_borrow_scanout", "drm_allocate_scanout"],
         "wmwl_drm_input_config": ["libinput_device_config_tap_set_drag_enabled"],
+    },
+    "wayland_dmabuf.c": {
+        "dmabuf_register_for_card": ["dmabuf_probe", "dmabuf_open_renderer", "wmwl_dmabuf_plan", "dmabuf_publish_globals"],
+    },
+    "wayland_drm_lease.c": {
+        "device_send_hardware_connectors": ["wmwl_drm_lease_discovery_fd", "wp_drm_lease_device_v1_send_drm_fd"],
     },
     "wayland_input.c": {"wmwl_key_result": ["wmwl_repeat_arrow", "wl_event_source_timer_update"]},
     "wayland_render.c": {
@@ -123,9 +132,16 @@ def host_errors(filename: str, source: str) -> list[str]:
     for caller, callees in HOST_CALLS[filename].items():
         definition = re.search(r"\b" + caller + r"\s*\([^;{}]*\)\s*\{", source)
         body = block(source, definition.end() - 1) if definition else ""
+        positions = []
         for callee in callees:
-            if not re.search(r"\b" + callee + r"\s*\(", body):
+            call = re.search(r"\b" + callee + r"\s*\(", body)
+            if call:
+                positions.append(call.start())
+            else:
                 errors.append(f"{filename}: {caller} missing {callee}")
+        if caller in {"wmwl_open", "wmwl_drm_open", "dmabuf_register_for_card"}:
+            if positions != sorted(positions):
+                errors.append(f"{filename}: {caller} graphics startup order must be {callees}")
     return errors
 
 

@@ -535,15 +535,13 @@ static const struct wl_interface *drm_types[] = {
 	NULL,
 	NULL,
 	NULL,
-	NULL,
-	NULL,
 };
 
 static const struct wl_message wl_drm_requests[] = {
 	{ "authenticate", "u", drm_types + 0 },
 	{ "create_buffer", "nuiiuu", drm_types + 1 },
 	{ "create_planar_buffer", "nuiiuiiiiii", drm_types + 7 },
-	{ "create_prime_buffer", "2nhiiuiiiiiiuu", drm_types + 18 },
+	{ "create_prime_buffer", "2nhiiuiiiiii", drm_types + 18 },
 };
 
 static const struct wl_message wl_drm_events[] = {

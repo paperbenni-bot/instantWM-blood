@@ -31,9 +31,16 @@ old OPEN or PARTIAL label.
 - [x] Deny shortcut requests that need approval when instantMENU is
   unavailable or fails to respond. Send a best-effort desktop notification
   with `notify-send` and preserve existing grants.
+- [x] Compare drag targets with the reference planner, including every
+  source in a six-leaf master stack. See the [timings](../instantwm/bench/README.md#drag-insertion-targets).
+- [x] Check graphics startup order, render-device consistency, Mesa PRIME
+  requests and nested Kitty EGL initialization.
 
 ## Physical seat acceptance
 
+- On a hybrid laptop with an outputless first GPU, start DRM, launch
+  `kitty --single-instance` and Ghostty and verify both present frames.
+  Check lease discovery uses the selected KMS card.
 - Check explicit sync and presentation timing with a real render node,
   including multi-output flips. The synthetic host exercises the logical
   submission boundary and cannot validate scanout timestamps.

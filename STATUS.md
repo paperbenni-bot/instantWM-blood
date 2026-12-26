@@ -97,13 +97,13 @@ give more detail by subsystem.
 
 ## Verification
 
-Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,599
+Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,603
 tests.
 
 | Engine | Passed | Failed | Refused |
 | --- | ---: | ---: | ---: |
-| VM | 1,034 | 0 | 565 |
-| Native release under Xvfb | 1,587 | 0 | 12 |
+| VM | 1,037 | 0 | 566 |
+| Native release under Xvfb | 1,591 | 0 | 12 |
 
 Every test passed on at least one engine. The refusal lists were disjoint
 and produced exit code 2. The [visibility model](instantwm/runtime/visibility_model_tests.blood)
@@ -135,6 +135,6 @@ Blood 0.0.23 runs test cohorts in parallel by default.
 because the X11 cases share the `xvfb-run` display. Blood check, the release
 build (`instantwm` and `ctl`), `scripts/check_backend_conformance.py` and
 `scripts/check_nested_session.sh` (including an XWayland `xterm` tag-switch
-pixel check) passed.
+pixel check and a real Kitty Wayland EGL launch) passed.
 Lint still reports warnings and advice. See [AGENTS.md](AGENTS.md) for commands
 and [iteration notes](docs/ITERATION.md) for benchmarks.

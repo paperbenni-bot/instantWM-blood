@@ -2466,6 +2466,84 @@ static uint32_t drm_sort_paths_apply(int use_hook, uint8_t *buf, size_t buf_len,
     return count;
 }
 
+static int drm_egl_init(WmDrm *d) {
+    d->egl_display = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, d->gbm, NULL);
+    if (d->egl_display == EGL_NO_DISPLAY) {
+        d->egl_display = eglGetDisplay((EGLNativeDisplayType)d->gbm);
+    }
+    if (d->egl_display == EGL_NO_DISPLAY) return 0;
+    EGLint major = 0, minor = 0;
+    if (!eglInitialize(d->egl_display, &major, &minor)) {
+        fprintf(stderr, "instantwm: DRM eglInitialize failed (err=0x%x)\n", eglGetError());
+        d->egl_display = EGL_NO_DISPLAY;
+        return 0;
+    }
+    if (!eglBindAPI(EGL_OPENGL_ES_API)) return 0;
+    EGLint cfg_attr[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 0,
+        EGL_NONE,
+    };
+    EGLint ncfg = 0;
+    if (!eglChooseConfig(d->egl_display, cfg_attr, NULL, 0, &ncfg) || ncfg <= 0) return 0;
+    EGLConfig *configs = calloc((size_t)ncfg, sizeof *configs);
+    if (!configs) return 0;
+    EGLint capacity = ncfg;
+    if (!eglChooseConfig(d->egl_display, cfg_attr, configs, capacity, &ncfg) || ncfg > capacity) {
+        free(configs);
+        return 0;
+    }
+    for (int i = 0; i < ncfg; i++) {
+        EGLint format = 0;
+        if (eglGetConfigAttrib(d->egl_display, configs[i], EGL_NATIVE_VISUAL_ID, &format)
+            && (uint32_t)format == GBM_FORMAT_XRGB8888) {
+            d->egl_config = configs[i];
+            break;
+        }
+    }
+    free(configs);
+    if (!d->egl_config) return 0;
+    EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+    d->egl_context = eglCreateContext(d->egl_display, d->egl_config, EGL_NO_CONTEXT, ctx_attr);
+    if (d->egl_context == EGL_NO_CONTEXT) return 0;
+    return 1;
+}
+
+/* Opening the seat fd alone says nothing about display capability. Try
+ * the next GPU if this one has no desktop head or no usable EGL surface. */
+static int drm_prepare_card(WmDrm *d) {
+    (void)drmSetMaster(d->drm_fd);
+    if (drmSetClientCap(d->drm_fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) != 0 ||
+        drmSetClientCap(d->drm_fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0 ||
+        !drm_discover(d, NULL)) return 0;
+    int desktop = 0;
+    for (int i = 0; i < d->conn_count; ++i)
+        if (!d->conns[i].non_desktop && d->conns[i].crtc_index >= 0) desktop = 1;
+    if (!desktop) return 0;
+    d->gbm = gbm_create_device(d->drm_fd);
+    if (!d->gbm || !drm_egl_init(d)) return 0;
+    drm_prepare_outputs(d, NULL, NULL);
+    return d->out_count && eglMakeCurrent(d->egl_display, d->outs[0].egl,
+                                          d->outs[0].egl, d->egl_context);
+}
+
+/* No modeset has been submitted. Release only our provisional resources,
+ * without touching the CRTCs or the Wayland host's context. */
+static void drm_discard_card(WmDrm *d) {
+    for (int i = 0; i < d->out_count; ++i) drm_release_scanout(d, &d->outs[i]);
+    d->out_count = d->crtc_count = d->conn_count = 0;
+    if (d->egl_context != EGL_NO_CONTEXT) eglDestroyContext(d->egl_display, d->egl_context);
+    if (d->egl_display != EGL_NO_DISPLAY) eglTerminate(d->egl_display);
+    d->egl_context = EGL_NO_CONTEXT;
+    d->egl_display = EGL_NO_DISPLAY;
+    d->egl_config = NULL;
+    if (d->gbm) gbm_device_destroy(d->gbm);
+    d->gbm = NULL;
+    drm_close_node(d, d->drm_fd);
+    d->drm_fd = -1;
+}
+
 /* Enumerate /dev/dri/card*, sorted by name, and open the first that works
  * through the seat. Rust init/drm.rs tries GPUs in ascending card order. */
 static int drm_find_and_open_card(WmDrm *d) {
@@ -2498,47 +2576,14 @@ static int drm_find_and_open_card(WmDrm *d) {
         int fd = drm_open_node(d, paths[i]);
         if (fd < 0) continue;
         d->drm_fd = fd;
-        snprintf(d->drm_path, sizeof d->drm_path, "%s", paths[i]);
-        return 1;
+        if (drm_prepare_card(d)) {
+            snprintf(d->drm_path, sizeof d->drm_path, "%s", paths[i]);
+            return 1;
+        }
+        fprintf(stderr, "instantwm: skipping %s (no usable atomic EGL output)\n", paths[i]);
+        drm_discard_card(d);
     }
     return 0;
-}
-
-static int drm_egl_init(WmDrm *d) {
-    d->egl_display = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, d->gbm, NULL);
-    if (d->egl_display == EGL_NO_DISPLAY) {
-        d->egl_display = eglGetDisplay((EGLNativeDisplayType)d->gbm);
-    }
-    if (d->egl_display == EGL_NO_DISPLAY) return 0;
-    EGLint major = 0, minor = 0;
-    if (!eglInitialize(d->egl_display, &major, &minor)) {
-        fprintf(stderr, "instantwm: DRM eglInitialize failed (err=0x%x)\n", eglGetError());
-        d->egl_display = EGL_NO_DISPLAY;
-        return 0;
-    }
-    if (!eglBindAPI(EGL_OPENGL_ES_API)) return 0;
-    EGLint cfg_attr[] = {
-        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 0,
-        EGL_NONE,
-    };
-    EGLint ncfg = 0;
-    EGLConfig configs[128];
-    if (!eglChooseConfig(d->egl_display, cfg_attr, configs, 128, &ncfg)) return 0;
-    for (int i = 0; i < ncfg; i++) {
-        EGLint format = 0;
-        if (eglGetConfigAttrib(d->egl_display, configs[i], EGL_NATIVE_VISUAL_ID, &format)
-            && (uint32_t)format == GBM_FORMAT_XRGB8888) {
-            d->egl_config = configs[i];
-            break;
-        }
-    }
-    if (!d->egl_config) return 0;
-    EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
-    d->egl_context = eglCreateContext(d->egl_display, d->egl_config, EGL_NO_CONTEXT, ctx_attr);
-    if (d->egl_context == EGL_NO_CONTEXT) return 0;
-    return 1;
 }
 
 /* --- public entry points ------------------------------------------------- */
@@ -2621,25 +2666,10 @@ uint64_t wmwl_drm_open(const uint8_t *seat_name, size_t seat_len) {
                                          drm_seat_dispatch, d);
     if (d->seat_source == NULL) goto fail;
     if (!drm_find_and_open_card(d)) goto fail;
-    /* The seat owns DRM master on the VT; set the capabilities we need. */
-    (void)drmSetMaster(d->drm_fd);
-    if (drmSetClientCap(d->drm_fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) != 0) goto fail;
-    if (drmSetClientCap(d->drm_fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0) goto fail;
-
-    d->gbm = gbm_create_device(d->drm_fd);
-    if (d->gbm == NULL) goto fail;
-    if (!drm_egl_init(d)) goto fail;
+    drm_relayout(d);
     h->egl_display = d->egl_display;
     h->egl_context = d->egl_context;
     h->egl_config = d->egl_config;
-
-    if (!drm_discover(d, NULL)) goto fail;
-    drm_prepare_outputs(d, NULL, NULL);
-    if (!d->out_count) goto fail;
-    drm_relayout(d);
-
-    /* One shared GL context; shaders live in g_host (gl_init). */
-    if (!eglMakeCurrent(d->egl_display, d->outs[0].egl, d->outs[0].egl, d->egl_context)) goto fail;
     h->egl_surface = d->outs[0].egl;
     if (!gl_init(h)) goto fail;
     dmabuf_register_for_card(h, d->drm_fd, d->drm_path);
@@ -3489,6 +3519,26 @@ int32_t wmwl_test_drm_touch_config_counts(uint64_t handle, int32_t *out, size_t 
 }
 
 /* --- wp_drm_lease_v1 hardware bridge (TODO(hw): untested without KMS) ---- */
+
+int wmwl_drm_lease_has_card(void) {
+    return g_drm.open && g_drm.drm_fd >= 0;
+}
+
+/* wp_drm_lease_device_v1 requires an independent non-master description
+ * of the KMS card. A dup of either our master or sync fd shares handles. */
+int wmwl_drm_lease_discovery_fd(void) {
+    WmDrm *d = &g_drm;
+    if (!d->open || !d->session_active || d->drm_fd < 0 || !drmIsMaster(d->drm_fd)) return -1;
+    int fd = open(d->drm_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat card, opened;
+    if (fstat(d->drm_fd, &card) != 0 || fstat(fd, &opened) != 0 ||
+        card.st_rdev != opened.st_rdev || drmIsMaster(fd)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
 
 int32_t wmwl_drm_lease_connector_count(void) {
     if (!g_drm.open || g_drm.drm_fd < 0) return 0;

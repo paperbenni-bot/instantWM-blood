@@ -1804,7 +1804,7 @@ int32_t wmwl_test_drm_lease(uint64_t handle) {
     if (dev == NULL) goto out;
     wp_drm_lease_device_v1_add_listener(dev, &mt_ld_listener, &ld);
     mt_pump(&c1, 6);
-    if (ld.done_events != 1 || ld.connector_events != 0) {
+    if (ld.drm_fd_events != 0 || ld.done_events != 1 || ld.connector_events != 0) {
         fprintf(stderr, "instantwm[test]: lease empty device done=%d conns=%d\n",
                 ld.done_events, ld.connector_events);
         goto out;

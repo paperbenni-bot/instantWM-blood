@@ -1738,6 +1738,8 @@ void drm_lease_refresh(void);
 void drm_lease_register(WmwlHost *h);
 void drm_lease_teardown(WmwlHost *h);
 void drm_lease_test_offer(WmwlHost *h, uint32_t connector_id);
+int wmwl_drm_lease_has_card(void);
+int wmwl_drm_lease_discovery_fd(void);
 int32_t wmwl_drm_lease_connector_count(void);
 int32_t wmwl_drm_lease_connector_info(int32_t index, uint32_t *id,
                                       char *name, size_t name_cap,
@@ -2050,6 +2052,7 @@ void sync_pump(WmwlHost *h);
 void sync_surface_commit(WmwlSurface *s);
 void sync_surface_presented(WmwlSurface *s);
 void sync_surface_reset(WmwlSurface *s);
+int dmabuf_format_supported(WmwlHost *h, uint32_t format);
 int dmabuf_supported(WmwlHost *h, uint32_t format, uint64_t modifier);
 int dmabuf_can_import(WmwlHost *h, uint32_t format, uint64_t modifier);
 int32_t wmwl_test_dmabuf_import(uint64_t handle);

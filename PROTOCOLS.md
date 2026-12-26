@@ -49,13 +49,20 @@ Status: [x] implemented, [~] partial/stub, [ ] missing.
 - [x] wp_primary_selection
 - [x] ext_data_control_v1
 - [x] zwlr_data_control_v1
-- [x] wl_drm / linux-dmabuf feedback v4 (linux-dmabuf v4 default + per-surface feedback, render/transfer tranche flags=0 for every importable format/modifier, optional higher-preference SCANOUT tranche with 32-bit packed RGB subset when a scanout device is supplied; wl_drm v2 global advertised when the host actually opened a DRM node, device/format/capabilities events, authenticate->authenticated, create_prime_buffer through the shared dmabuf wl_buffer path; flink create_buffer/create_planar_buffer rejected with a protocol error; native protocol tests seed deterministic formats for headless protocol checks; hardware limits: nested/headless has no KMS scanout device so only the render/transfer tranche is emitted in production and wl_drm stays absent when no DRM node is accessible; DRM-backend scanout-device wiring and multi-plane/KMS hardware paths are TODO(hw))
+- [x] Nested Wayland and DRM probe EGL before publishing graphics globals.
+  With no importable formats, clients can use shared memory. With formats,
+  linux-dmabuf advertises v3 or v4 when the opened render node matches
+  the renderer. Only the matching case enables wl_drm v2 and, if supported,
+  syncobj timelines. Default and surface feedback advertise import support.
+  The optional scanout tranche is exercised with synthetic data only.
+  [Mesa wl_drm](https://wayland.app/protocols/wayland-drm) PRIME buffers
+  use implicit layout. Flink requests are rejected.
 
 ## Session / idle / power
 - [x] ext_idle_notifier_v1, zwp_idle_inhibit_manager_v1
 - [x] ext_session_lock (done), zwp_output_power_management
 - [x] wlr-gamma-control-unstable-v1 (manager + per-output exclusive control, gamma_size 256, 3x256 uint16 table validation with invalid_gamma, cached table, GLES2 shader gamma LUT applied by the nested/headless scene renderer and restored on control destroy; hardware KMS gamma TODO(hw))
-- [~] wp_drm_lease_device_v1. Only kernel-designated non-desktop connectors with a dedicated CRTC and primary plane are eligible. The host withdraws offers on lease, restores them on release and ends leases on seat loss or reprobe. Native tests cover offer refresh, denial and validation. A real lease grant needs KMS testing.
+- [~] wp_drm_lease_device_v1. Only kernel-designated non-desktop connectors with a dedicated CRTC and primary plane are eligible. The host withdraws offers on lease, restores them on release and ends leases on seat loss or reprobe. Discovery uses a separately opened non-master KMS descriptor. Native tests cover offer refresh, denial and validation. A real lease grant needs KMS testing.
 - [x] tearing-control-v1
 
 ## Output / presentation

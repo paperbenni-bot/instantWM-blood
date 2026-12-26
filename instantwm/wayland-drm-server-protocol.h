@@ -136,9 +136,7 @@ struct wl_drm_interface {
 				    int32_t offset1,
 				    int32_t stride1,
 				    int32_t offset2,
-				    int32_t stride2,
-				    uint32_t modifier_hi,
-				    uint32_t modifier_lo);
+				    int32_t stride2);
 };
 
 #define WL_DRM_DEVICE 0
