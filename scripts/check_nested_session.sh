@@ -45,6 +45,7 @@ for scale in 1 2; do
         if [[ -S $candidate ]]; then iwm_display=$(basename "$candidate"); break; fi
     done
     test -n "$iwm_display"
+    WAYLAND_DISPLAY=$iwm_display python3 scripts/check_wayland_disconnect.py
     timeout 5 ctl/ctl status >/dev/null
     timeout 5 ctl/ctl --json monitor list | python3 -c '
 import json, sys

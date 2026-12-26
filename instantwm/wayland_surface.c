@@ -1344,6 +1344,8 @@ static void surface_after_state_applied(WmwlSurface *parent) {
     }
 }
 
+/* Flush only after dispatch in host_pump_events. A failed write can destroy
+ * the client while libwayland is still decoding its queued requests. */
 static void surface_commit_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
@@ -1354,7 +1356,6 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
      * applies its state (or set_desync releases it). */
     if (surface_effectively_sync(s)) {
         surface_record_sync_commit(s);
-        wl_display_flush_clients(h->display);
         return;
     }
 
@@ -1378,7 +1379,6 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
     }
     surface_after_state_applied(s);
     surface_sync_origins(h);
-    wl_display_flush_clients(h->display);
 }
 
 static const struct wl_surface_interface surface_impl = {
@@ -1683,7 +1683,6 @@ static void subsurface_set_desync(struct wl_client *client, struct wl_resource *
         surface_after_state_applied(s);
         surface_sync_origins(s->host);
         mark_dirty(s->host);
-        wl_display_flush_clients(s->host->display);
     }
 }
 

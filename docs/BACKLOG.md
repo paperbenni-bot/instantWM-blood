@@ -8,6 +8,9 @@ old OPEN or PARTIAL label.
 
 ## Current verification pass
 
+- [x] Defer client flushing until after Wayland dispatch. The nested gate
+  checks a peer that stops reading with surface commits still queued.
+
 - [x] Check bundled Wayland request and event tables and static global
   versions in the nested session gate. Exhaust DMA-BUF params transitions
   and check reuse after failed creation through a real client.
