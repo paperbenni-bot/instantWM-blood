@@ -9,6 +9,11 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
 
 ## Done
 
+- **Wayland wire checks** — [protocol checker](scripts/check_wayland_protocols.py)
+  compares compiled descriptors to XML and pinned extension signatures.
+  Blood explores all 16 DMA-BUF plane subsets and the consumed state.
+  A private client checks that failed creation still forbids another add.
+
 - **Types / model / layout**: geometry, tag masks, refined tag numbers,
   snap graph, modifiers, colors, size hints, monitor-position parsing; weighted
   split tree with invariants, presets, Auto/Force insertion, constrained spans,

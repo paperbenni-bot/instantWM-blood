@@ -8,6 +8,10 @@ old OPEN or PARTIAL label.
 
 ## Current verification pass
 
+- [x] Check bundled Wayland request and event tables and static global
+  versions in the nested session gate. Exhaust DMA-BUF params transitions
+  and check reuse after failed creation through a real client.
+
 - [x] Check the shared Wayland bar painter and event pump against the
   nested session and the headless DRM layer-shell keyboard test.
 - [x] Check consumed arrow repeat, client-owned keys, VT selection and

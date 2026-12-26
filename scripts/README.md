@@ -179,3 +179,22 @@ Exit status is 1 when any check fails, so it plugs into CI directly.
 - Hidden-tag windows stay mapped on X11 (Rust visibility parking): the capture
   helper excludes them from visible waits/counts and the analyzer reports how
   many were parked off-screen instead of silently dropping them.
+
+### Wayland wire checks
+
+Run `scripts/check_wayland_protocols.py` with a C compiler, Wayland development
+files and the system wayland-protocols XML installed. The nested session gate
+runs it automatically. It links the bundled protocol tables into a temporary
+probe and compares opcode order, names, since versions, nullability, argument
+types and object interfaces through each implemented version. It also checks
+literal global versions. The DMA-BUF version is selected dynamically and
+covered by Blood tests.
+
+The checker prefers system XML over bundled XML. For extensions without
+either, `wayland-wire.json` stores the output of `schema(interface, version)`
+from wlr-protocols in wayland-protocols-wlr 0.3.12, virtual-keyboard in
+wayland-protocols-misc 0.3.12 and Mesa's
+`src/egl/wayland/wayland-drm/wayland-drm.xml`. Pass directories of upstream
+XML as additional arguments to override the references and check a refresh.
+Generate reference changes from upstream XML only. The table check cannot
+establish event timing, resource ownership or client-visible behavior.

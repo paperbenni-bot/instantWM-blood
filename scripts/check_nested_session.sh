@@ -4,6 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 scripts/check_backend_conformance.py
+scripts/check_wayland_protocols.py
 root=$(mktemp -d)
 cc=${BLOOD_CC:-clang-19}
 "$cc" -std=c11 -Wall -Wextra -Iinstantwm scripts/nested_capture.c \
