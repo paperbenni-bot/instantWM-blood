@@ -5234,3 +5234,157 @@ int32_t wmwl_test_egl_client_init(uint64_t handle) {
     if (WIFEXITED(status) && (WEXITSTATUS(status) == 2 || WEXITSTATUS(status) == 3)) return -1;
     return 0;
 }
+
+/* Independent XWayland policy oracles. Keep the historical fallback ABI
+ * for differential tests. Production uses the Blood entry points. */
+static uint8_t xwl_ascii_lower(uint8_t c) {
+    return c >= 65u && c <= 90u ? (uint8_t)(c + 32u) : c;
+}
+
+static int xwl_override_focus_ref(const uint8_t *app_id, size_t len) {
+    static const char *const launchers[] = {
+        "dmenu", "instantmenu", "rofi", "bemenu", "xmessage",
+    };
+    if (app_id == NULL) return 0;
+    for (size_t k = 0u; k < sizeof launchers / sizeof launchers[0]; k++) {
+        size_t need = strlen(launchers[k]);
+        if (len < need) continue;
+        size_t i = 0u;
+        while (i < need && xwl_ascii_lower(app_id[i]) == xwl_ascii_lower((uint8_t)launchers[k][i])) i++;
+        if (i == need) return 1;
+    }
+    return 0;
+}
+
+static uint32_t xwl_net_wm_state_slot_ref(uint32_t atom, uint32_t modal,
+                                           uint32_t max_v, uint32_t max_h,
+                                           uint32_t fullscreen) {
+    if (atom == 0u) return 0u;
+    if (atom == modal) return 1u;
+    if (atom == max_v) return 2u;
+    if (atom == max_h) return 3u;
+    if (atom == fullscreen) return 4u;
+    return 0u;
+}
+
+static uint64_t xwl_net_wm_state_decode_ref(uint32_t action, uint32_t first, uint32_t second,
+                                            uint32_t modal, uint32_t max_v,
+                                            uint32_t max_h, uint32_t fullscreen) {
+    if (action > 2u) return 0u;
+    uint32_t f = xwl_net_wm_state_slot_ref(first, modal, max_v, max_h, fullscreen);
+    uint32_t s = xwl_net_wm_state_slot_ref(second, modal, max_v, max_h, fullscreen);
+    return ((uint64_t)1u << 16u) | ((uint64_t)action << 24u)
+        | ((uint64_t)s << 8u) | (uint64_t)f;
+}
+
+static uint64_t xwl_wm_state_step_ref(uint32_t current, uint32_t ev) {
+    uint32_t state = current;
+    uint32_t notify = 0u;
+    uint32_t unmanage = 0u;
+    switch (ev) {
+    case XWL_WM_STATE_EV_MAP:
+        state = XWL_WM_STATE_NORMAL;
+        notify = current != state;
+        break;
+    case XWL_WM_STATE_EV_HIDE:
+    case XWL_WM_STATE_EV_ICONIFY:
+        state = XWL_WM_STATE_ICONIC;
+        notify = current != state;
+        break;
+    case XWL_WM_STATE_EV_UNMAP:
+        state = XWL_WM_STATE_WITHDRAWN;
+        notify = current != state;
+        unmanage = 1u;
+        break;
+    case XWL_WM_STATE_EV_DESTROY:
+        state = XWL_WM_STATE_WITHDRAWN;
+        notify = 0u;
+        unmanage = 1u;
+        break;
+    default:
+        break;
+    }
+    return (uint64_t)state | ((uint64_t)notify << 32u) | ((uint64_t)unmanage << 33u);
+}
+
+static uint32_t xwl_props_flags_ref(uint32_t mapped, uint32_t configured,
+                                    uint32_t fullscreen, uint32_t max_v,
+                                    uint32_t max_h, uint32_t transient,
+                                    uint32_t activated) {
+    uint32_t flags = 0u;
+    if (mapped != 0u) flags |= WM_PROP_MAPPED;
+    if (configured != 0u) flags |= WM_PROP_CONFIGURED;
+    if (fullscreen != 0u) flags |= WM_PROP_FULLSCREEN;
+    if (max_v != 0u && max_h != 0u) flags |= WM_PROP_MAXIMIZED;
+    if (transient != 0u) flags |= WM_PROP_TRANSIENT;
+    if (activated != 0u) flags |= WM_PROP_ACTIVATED;
+    return flags;
+}
+
+static uint64_t xwl_selection_step_ref(uint32_t owner, uint32_t ev) {
+    if (owner > XWL_SEL_OWNER_WAYLAND) owner = XWL_SEL_OWNER_NONE;
+    uint32_t next = owner;
+    uint32_t action = XWL_SEL_ACT_NOTHING;
+    switch (ev) {
+    case XWL_SEL_EV_X11_CHANGED:
+        if (owner == XWL_SEL_OWNER_X11) {
+            next = XWL_SEL_OWNER_X11;
+            action = XWL_SEL_ACT_IGNORE_ECHO;
+        } else {
+            next = XWL_SEL_OWNER_X11;
+            action = XWL_SEL_ACT_READ_X11;
+        }
+        break;
+    case XWL_SEL_EV_X11_CLEARED:
+        if (owner == XWL_SEL_OWNER_X11) next = XWL_SEL_OWNER_NONE;
+        action = XWL_SEL_ACT_NOTHING;
+        break;
+    case XWL_SEL_EV_WAYLAND_CHANGED:
+        if (owner == XWL_SEL_OWNER_WAYLAND) {
+            next = XWL_SEL_OWNER_WAYLAND;
+            action = XWL_SEL_ACT_IGNORE_ECHO;
+        } else {
+            next = XWL_SEL_OWNER_WAYLAND;
+            action = XWL_SEL_ACT_SERVE_X11;
+        }
+        break;
+    case XWL_SEL_EV_WAYLAND_CLEARED:
+        if (owner == XWL_SEL_OWNER_WAYLAND) {
+            next = XWL_SEL_OWNER_NONE;
+            action = XWL_SEL_ACT_CLEAR_BOTH;
+        } else {
+            next = owner;
+            action = XWL_SEL_ACT_NOTHING;
+        }
+        break;
+    default:
+        break;
+    }
+    return (uint64_t)next | ((uint64_t)action << 8u);
+}
+
+int32_t wmwl_test_xwayland_launcher_focus_fallback(const uint8_t *app_id, size_t len) {
+    return xwl_override_focus_ref(app_id, len);
+}
+
+uint64_t wmwl_test_xwayland_net_wm_state_fallback(uint32_t action, uint32_t first, uint32_t second,
+    uint32_t modal_atom, uint32_t max_vert_atom, uint32_t max_horz_atom,
+    uint32_t fullscreen_atom) {
+    return xwl_net_wm_state_decode_ref(action, first, second,
+        modal_atom, max_vert_atom, max_horz_atom, fullscreen_atom);
+}
+
+uint64_t wmwl_test_xwayland_wm_state_step_fallback(uint32_t current, uint32_t ev) {
+    return xwl_wm_state_step_ref(current, ev);
+}
+
+uint32_t wmwl_test_xwayland_props_flags_fallback(uint32_t mapped, uint32_t configured,
+    uint32_t fullscreen, uint32_t max_v, uint32_t max_h, uint32_t transient,
+    uint32_t activated) {
+    return xwl_props_flags_ref(mapped, configured, fullscreen, max_v,
+                                 max_h, transient, activated);
+}
+
+uint64_t wmwl_test_xwayland_selection_step_fallback(uint32_t owner, uint32_t ev) {
+    return xwl_selection_step_ref(owner, ev);
+}

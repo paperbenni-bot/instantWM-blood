@@ -941,6 +941,12 @@ enum {
 };
 
 /* WM_STATE values (ICCCM 4.1.3.1). */
+#define XWL_WM_STATE_EV_MAP 1u
+#define XWL_WM_STATE_EV_HIDE 2u
+#define XWL_WM_STATE_EV_ICONIFY 3u
+#define XWL_WM_STATE_EV_UNMAP 4u
+#define XWL_WM_STATE_EV_DESTROY 5u
+
 #define XWL_WM_STATE_WITHDRAWN 0u
 #define XWL_WM_STATE_NORMAL 1u
 #define XWL_WM_STATE_ICONIC 3u

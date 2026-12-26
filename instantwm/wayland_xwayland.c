@@ -56,8 +56,8 @@ static void xwl_net_wm_state_update(WmwlHost *h, XwlWindow *w, xcb_atom_t atom, 
 /* --- Blood policy hooks (backend/xwayland.blood) -------------------------
  * The XWM reports raw decisions (an override-focus request, a _NET_WM_STATE
  * atom pair, a WM_STATE event, window props state flags and -displayfd
- * bytes) and Blood owns the policy. Slots start NULL; every call site keeps
- * a correct C fallback for that window, and native tests cross-check both. */
+ * bytes) and Blood owns the policy. Blood defaults are valid before host initialization.
+ * Passing NULL resets an override to the corresponding default. */
 typedef int32_t (*XwlOverrideFocusFn)(const uint8_t *app_id, size_t len);
 typedef uint64_t (*XwlNetWmStateFn)(uint32_t action, uint32_t first, uint32_t second,
     uint32_t modal_atom, uint32_t max_vert_atom, uint32_t max_horz_atom,
@@ -67,24 +67,6 @@ typedef uint32_t (*XwlPropsFlagsFn)(uint32_t mapped, uint32_t configured,
     uint32_t fullscreen, uint32_t maximized_v, uint32_t maximized_h,
     uint32_t transient, uint32_t activated);
 
-static XwlOverrideFocusFn g_wmwl_xwl_override_focus = NULL;
-static XwlNetWmStateFn g_wmwl_xwl_net_wm_state = NULL;
-static XwlWmStateStepFn g_wmwl_xwl_wm_state_step = NULL;
-static XwlPropsFlagsFn g_wmwl_xwl_props_flags = NULL;
-
-void wmwl_set_xwayland_hooks(XwlOverrideFocusFn override_focus,
-                             XwlNetWmStateFn net_wm_state,
-                             XwlWmStateStepFn wm_state_step,
-                             XwlPropsFlagsFn props_flags) {
-    g_wmwl_xwl_override_focus = override_focus;
-    g_wmwl_xwl_net_wm_state = net_wm_state;
-    g_wmwl_xwl_wm_state_step = wm_state_step;
-    g_wmwl_xwl_props_flags = props_flags;
-}
-
-/* Blood @c_fn entries (backend/xwayland.blood). Installed as defaults on open
- * so production runs the Blood policy; the NULL fallbacks remain for
- * hosts/tests that never install. */
 extern int32_t wmwl_xwl_override_focus(const uint8_t *app_id, size_t len);
 extern uint64_t wmwl_xwl_net_wm_state(uint32_t action, uint32_t first, uint32_t second,
     uint32_t modal_atom, uint32_t max_vert_atom, uint32_t max_horz_atom,
@@ -95,72 +77,19 @@ extern uint32_t wmwl_xwl_props_flags(uint32_t mapped, uint32_t configured,
     uint32_t transient, uint32_t activated);
 extern int32_t wmwl_xwl_parse_display(const uint8_t *raw, size_t len);
 
-static void xwl_install_default_hooks(void) {
-    if (g_wmwl_xwl_override_focus == NULL) g_wmwl_xwl_override_focus = wmwl_xwl_override_focus;
-    if (g_wmwl_xwl_net_wm_state == NULL) g_wmwl_xwl_net_wm_state = wmwl_xwl_net_wm_state;
-    if (g_wmwl_xwl_wm_state_step == NULL) g_wmwl_xwl_wm_state_step = wmwl_xwl_wm_state_step;
-    if (g_wmwl_xwl_props_flags == NULL) g_wmwl_xwl_props_flags = wmwl_xwl_props_flags;
-}
+static XwlOverrideFocusFn g_wmwl_xwl_override_focus = wmwl_xwl_override_focus;
+static XwlNetWmStateFn g_wmwl_xwl_net_wm_state = wmwl_xwl_net_wm_state;
+static XwlWmStateStepFn g_wmwl_xwl_wm_state_step = wmwl_xwl_wm_state_step;
+static XwlPropsFlagsFn g_wmwl_xwl_props_flags = wmwl_xwl_props_flags;
 
-static uint8_t xwl_ascii_lower(uint8_t c) {
-    return c >= 65u && c <= 90u ? (uint8_t)(c + 32u) : c;
-}
-
-/* Launcher focus request: C emits the class bytes; Blood decides. */
-static int xwl_override_focus_ref(const uint8_t *app_id, size_t len) {
-    static const char *const launchers[] = {
-        "dmenu", "instantmenu", "rofi", "bemenu", "xmessage",
-    };
-    if (app_id == NULL) return 0;
-    for (size_t k = 0u; k < sizeof launchers / sizeof launchers[0]; k++) {
-        size_t need = strlen(launchers[k]);
-        if (len < need) continue;
-        size_t i = 0u;
-        while (i < need && xwl_ascii_lower(app_id[i]) == xwl_ascii_lower((uint8_t)launchers[k][i])) i++;
-        if (i == need) return 1;
-    }
-    return 0;
-}
-
-static int32_t xwl_override_focus_apply(int use_hook, const uint8_t *app_id, size_t len) {
-    if (use_hook && g_wmwl_xwl_override_focus != NULL) {
-        return g_wmwl_xwl_override_focus(app_id, len) != 0 ? 1 : 0;
-    }
-    return xwl_override_focus_ref(app_id, len) ? 1 : 0;
-}
-
-/* _NET_WM_STATE decode: validate/normalize action + map raw atoms to runtime
- * slots (low byte first slot, next byte second slot, bit 16 valid, bits 24..
- * canonical action). */
-static uint32_t xwl_net_wm_state_slot_ref(uint32_t atom, uint32_t modal,
-                                           uint32_t max_v, uint32_t max_h,
-                                           uint32_t fullscreen) {
-    if (atom == 0u) return 0u;
-    if (atom == modal) return 1u;
-    if (atom == max_v) return 2u;
-    if (atom == max_h) return 3u;
-    if (atom == fullscreen) return 4u;
-    return 0u;
-}
-
-static uint64_t xwl_net_wm_state_decode_ref(uint32_t action, uint32_t first, uint32_t second,
-                                            uint32_t modal, uint32_t max_v,
-                                            uint32_t max_h, uint32_t fullscreen) {
-    if (action > 2u) return 0u;
-    uint32_t f = xwl_net_wm_state_slot_ref(first, modal, max_v, max_h, fullscreen);
-    uint32_t s = xwl_net_wm_state_slot_ref(second, modal, max_v, max_h, fullscreen);
-    return ((uint64_t)1u << 16u) | ((uint64_t)action << 24u)
-        | ((uint64_t)s << 8u) | (uint64_t)f;
-}
-
-static uint64_t xwl_net_wm_state_decode_atoms(int use_hook, uint32_t action,
-                                              uint32_t first, uint32_t second,
-                                              uint32_t modal, uint32_t max_v,
-                                              uint32_t max_h, uint32_t fullscreen) {
-    if (use_hook && g_wmwl_xwl_net_wm_state != NULL) {
-        return g_wmwl_xwl_net_wm_state(action, first, second, modal, max_v, max_h, fullscreen);
-    }
-    return xwl_net_wm_state_decode_ref(action, first, second, modal, max_v, max_h, fullscreen);
+void wmwl_set_xwayland_hooks(XwlOverrideFocusFn override_focus,
+                             XwlNetWmStateFn net_wm_state,
+                             XwlWmStateStepFn wm_state_step,
+                             XwlPropsFlagsFn props_flags) {
+    g_wmwl_xwl_override_focus = override_focus ? override_focus : wmwl_xwl_override_focus;
+    g_wmwl_xwl_net_wm_state = net_wm_state ? net_wm_state : wmwl_xwl_net_wm_state;
+    g_wmwl_xwl_wm_state_step = wm_state_step ? wm_state_step : wmwl_xwl_wm_state_step;
+    g_wmwl_xwl_props_flags = props_flags ? props_flags : wmwl_xwl_props_flags;
 }
 
 static xcb_atom_t g_xwl_modal_atom = XCB_ATOM_NONE;
@@ -168,82 +97,11 @@ static xcb_atom_t g_xwl_modal_atom = XCB_ATOM_NONE;
 static uint64_t xwl_net_wm_state_decode(WmwlHost *h, uint32_t action,
                                          xcb_atom_t first, xcb_atom_t second) {
     Xwl *x = &h->xwl;
-    return xwl_net_wm_state_decode_atoms(1, action, (uint32_t)first, (uint32_t)second,
+    return g_wmwl_xwl_net_wm_state(action, (uint32_t)first, (uint32_t)second,
         (uint32_t)g_xwl_modal_atom,
         x->atoms[XWL_A_NET_WM_STATE_MAXIMIZED_VERT],
         x->atoms[XWL_A_NET_WM_STATE_MAXIMIZED_HORZ],
         x->atoms[XWL_A_NET_WM_STATE_FULLSCREEN]);
-}
-
-/* WM_STATE transition: event -> (state, notify, unmanage) packed. */
-#define XWL_WM_STATE_EV_MAP 1u
-#define XWL_WM_STATE_EV_HIDE 2u
-#define XWL_WM_STATE_EV_ICONIFY 3u
-#define XWL_WM_STATE_EV_UNMAP 4u
-#define XWL_WM_STATE_EV_DESTROY 5u
-
-static uint64_t xwl_wm_state_step_ref(uint32_t current, uint32_t ev) {
-    uint32_t state = current;
-    uint32_t notify = 0u;
-    uint32_t unmanage = 0u;
-    switch (ev) {
-    case XWL_WM_STATE_EV_MAP:
-        state = XWL_WM_STATE_NORMAL;
-        notify = current != state;
-        break;
-    case XWL_WM_STATE_EV_HIDE:
-    case XWL_WM_STATE_EV_ICONIFY:
-        state = XWL_WM_STATE_ICONIC;
-        notify = current != state;
-        break;
-    case XWL_WM_STATE_EV_UNMAP:
-        state = XWL_WM_STATE_WITHDRAWN;
-        notify = current != state;
-        unmanage = 1u;
-        break;
-    case XWL_WM_STATE_EV_DESTROY:
-        state = XWL_WM_STATE_WITHDRAWN;
-        notify = 0u;
-        unmanage = 1u;
-        break;
-    default:
-        break;
-    }
-    return (uint64_t)state | ((uint64_t)notify << 32u) | ((uint64_t)unmanage << 33u);
-}
-
-static uint64_t xwl_wm_state_step_apply(int use_hook, uint32_t current, uint32_t ev) {
-    if (use_hook && g_wmwl_xwl_wm_state_step != NULL) {
-        return g_wmwl_xwl_wm_state_step(current, ev);
-    }
-    return xwl_wm_state_step_ref(current, ev);
-}
-
-/* Window props flags: Blood owns WM_PROP_* assembly from raw window state. */
-static uint32_t xwl_props_flags_ref(uint32_t mapped, uint32_t configured,
-                                    uint32_t fullscreen, uint32_t max_v,
-                                    uint32_t max_h, uint32_t transient,
-                                    uint32_t activated) {
-    uint32_t flags = 0u;
-    if (mapped != 0u) flags |= WM_PROP_MAPPED;
-    if (configured != 0u) flags |= WM_PROP_CONFIGURED;
-    if (fullscreen != 0u) flags |= WM_PROP_FULLSCREEN;
-    if (max_v != 0u && max_h != 0u) flags |= WM_PROP_MAXIMIZED;
-    if (transient != 0u) flags |= WM_PROP_TRANSIENT;
-    if (activated != 0u) flags |= WM_PROP_ACTIVATED;
-    return flags;
-}
-
-static uint32_t xwl_props_flags_apply(int use_hook, uint32_t mapped, uint32_t configured,
-                                      uint32_t fullscreen, uint32_t max_v,
-                                      uint32_t max_h, uint32_t transient,
-                                      uint32_t activated) {
-    if (use_hook && g_wmwl_xwl_props_flags != NULL) {
-        return g_wmwl_xwl_props_flags(mapped, configured, fullscreen, max_v,
-                                      max_h, transient, activated);
-    }
-    return xwl_props_flags_ref(mapped, configured, fullscreen, max_v, max_h,
-                               transient, activated);
 }
 
 XwlWindow *xwl_win_by_id(WmwlHost *h, uint32_t id) {
@@ -431,7 +289,7 @@ static void xwl_window_serial_set(WmwlHost *h, XwlWindow *w, uint64_t serial) {
 
 static void xwl_set_wm_state(WmwlHost *h, XwlWindow *w, uint32_t ev) {
     Xwl *x = &h->xwl;
-    uint64_t step = xwl_wm_state_step_apply(1, w->wm_state, ev);
+    uint64_t step = g_wmwl_xwl_wm_state_step(w->wm_state, ev);
     uint32_t state = (uint32_t)(step & 0xFFFFFFFFu);
     int notify = (int)((step >> 32u) & 1u);
     if (x->conn == NULL || w->wm_state == state) return;
@@ -611,7 +469,7 @@ static void xwl_surface_show(WmwlHost *h, XwlWindow *w) {
  */
 
 static int xwl_is_launcher(const XwlWindow *w) {
-    return xwl_override_focus_apply(1, (const uint8_t *)w->app_id, strlen(w->app_id)) != 0;
+    return g_wmwl_xwl_override_focus((const uint8_t *)w->app_id, strlen(w->app_id)) != 0;
 }
 
 static void xwl_overlay_focus(WmwlHost *h, XwlWindow *w) {
@@ -1047,61 +905,9 @@ static void xwl_handle_focus_in(WmwlHost *h, xcb_focus_in_event_t *e) {
 
 /* --- clipboard bridge (X11 <-> Wayland text) --- */
 
-/* Blood owns the bridge ownership state machine (selection_step in
- * backend/selection.blood). The C fallback below is used while the hook is
- * NULL; native tests cross-check hook and fallback against selection_step. */
-static uint64_t xwl_selection_step_ref(uint32_t owner, uint32_t ev) {
-    if (owner > XWL_SEL_OWNER_WAYLAND) owner = XWL_SEL_OWNER_NONE;
-    uint32_t next = owner;
-    uint32_t action = XWL_SEL_ACT_NOTHING;
-    switch (ev) {
-    case XWL_SEL_EV_X11_CHANGED:
-        if (owner == XWL_SEL_OWNER_X11) {
-            next = XWL_SEL_OWNER_X11;
-            action = XWL_SEL_ACT_IGNORE_ECHO;
-        } else {
-            next = XWL_SEL_OWNER_X11;
-            action = XWL_SEL_ACT_READ_X11;
-        }
-        break;
-    case XWL_SEL_EV_X11_CLEARED:
-        if (owner == XWL_SEL_OWNER_X11) next = XWL_SEL_OWNER_NONE;
-        action = XWL_SEL_ACT_NOTHING;
-        break;
-    case XWL_SEL_EV_WAYLAND_CHANGED:
-        if (owner == XWL_SEL_OWNER_WAYLAND) {
-            next = XWL_SEL_OWNER_WAYLAND;
-            action = XWL_SEL_ACT_IGNORE_ECHO;
-        } else {
-            next = XWL_SEL_OWNER_WAYLAND;
-            action = XWL_SEL_ACT_SERVE_X11;
-        }
-        break;
-    case XWL_SEL_EV_WAYLAND_CLEARED:
-        if (owner == XWL_SEL_OWNER_WAYLAND) {
-            next = XWL_SEL_OWNER_NONE;
-            action = XWL_SEL_ACT_CLEAR_BOTH;
-        } else {
-            next = owner;
-            action = XWL_SEL_ACT_NOTHING;
-        }
-        break;
-    default:
-        break;
-    }
-    return (uint64_t)next | ((uint64_t)action << 8u);
-}
-
-static uint64_t xwl_selection_step_apply(int use_hook, uint32_t owner, uint32_t ev) {
-    if (use_hook && g_wmwl_selection_step != NULL) {
-        return g_wmwl_selection_step(owner, ev);
-    }
-    return xwl_selection_step_ref(owner, ev);
-}
-
 static uint32_t xwl_sel_step(WmwlHost *h, uint32_t ev) {
     Xwl *x = &h->xwl;
-    uint64_t step = xwl_selection_step_apply(1, (uint32_t)x->sel_owner, ev);
+    uint64_t step = g_wmwl_selection_step((uint32_t)x->sel_owner, ev);
     x->sel_owner = (int)(step & 0xFFu);
     return (uint32_t)((step >> 8u) & 0xFFu);
 }
@@ -1115,11 +921,7 @@ void xwl_selection_notify_wayland(WmwlHost *h, int cleared) {
 }
 
 uint64_t wmwl_test_xwayland_selection_step(uint32_t owner, uint32_t ev) {
-    return xwl_selection_step_apply(1, owner, ev);
-}
-
-uint64_t wmwl_test_xwayland_selection_step_fallback(uint32_t owner, uint32_t ev) {
-    return xwl_selection_step_apply(0, owner, ev);
+    return g_wmwl_selection_step(owner, ev);
 }
 
 static void xwl_sel_data_set(WmwlHost *h, const char *mime, const uint8_t *data, size_t len) {
@@ -1915,7 +1717,6 @@ static int xwl_setup_conn(WmwlHost *h) {
 int xwl_init(WmwlHost *h) {
     Xwl *x = &h->xwl;
     if (x->inited) return 1;
-    xwl_install_default_hooks();
     x->inited = 1;
     if (!xwl_reserve_display(h)) return 0;
     for (int i = 0; i < x->listen_count; i++) {
@@ -2088,8 +1889,7 @@ int32_t xwl_read_props_win(WmwlHost *h, XwlWindow *w, WmwlProps *out) {
     out->min_h = w->min_h;
     out->max_w = w->max_w;
     out->max_h = w->max_h;
-    out->flags |= xwl_props_flags_apply(1,
-        w->mapped != 0, w->map_requested != 0, w->state_fullscreen != 0,
+    out->flags |= g_wmwl_xwl_props_flags(w->mapped != 0, w->map_requested != 0, w->state_fullscreen != 0,
         w->state_max_v != 0, w->state_max_h != 0, w->parent_xid != 0,
         w->surface != NULL && w->surface->state_activated);
     out->pid = w->pid;
@@ -2102,46 +1902,24 @@ int32_t xwl_read_props_win(WmwlHost *h, XwlWindow *w, WmwlProps *out) {
 /* --- Pure policy test hooks (native cross-checks in xwayland_tests.blood) --- */
 
 int32_t wmwl_test_xwayland_launcher_focus(const uint8_t *app_id, size_t len) {
-    return xwl_override_focus_apply(1, app_id, len);
-}
-
-int32_t wmwl_test_xwayland_launcher_focus_fallback(const uint8_t *app_id, size_t len) {
-    return xwl_override_focus_apply(0, app_id, len);
+    return g_wmwl_xwl_override_focus(app_id, len);
 }
 
 uint64_t wmwl_test_xwayland_net_wm_state(uint32_t action, uint32_t first, uint32_t second,
     uint32_t modal_atom, uint32_t max_vert_atom, uint32_t max_horz_atom,
     uint32_t fullscreen_atom) {
-    return xwl_net_wm_state_decode_atoms(1, action, first, second,
-        modal_atom, max_vert_atom, max_horz_atom, fullscreen_atom);
-}
-
-uint64_t wmwl_test_xwayland_net_wm_state_fallback(uint32_t action, uint32_t first, uint32_t second,
-    uint32_t modal_atom, uint32_t max_vert_atom, uint32_t max_horz_atom,
-    uint32_t fullscreen_atom) {
-    return xwl_net_wm_state_decode_atoms(0, action, first, second,
+    return g_wmwl_xwl_net_wm_state(action, first, second,
         modal_atom, max_vert_atom, max_horz_atom, fullscreen_atom);
 }
 
 uint64_t wmwl_test_xwayland_wm_state_step(uint32_t current, uint32_t ev) {
-    return xwl_wm_state_step_apply(1, current, ev);
-}
-
-uint64_t wmwl_test_xwayland_wm_state_step_fallback(uint32_t current, uint32_t ev) {
-    return xwl_wm_state_step_apply(0, current, ev);
+    return g_wmwl_xwl_wm_state_step(current, ev);
 }
 
 uint32_t wmwl_test_xwayland_props_flags(uint32_t mapped, uint32_t configured,
     uint32_t fullscreen, uint32_t max_v, uint32_t max_h, uint32_t transient,
     uint32_t activated) {
-    return xwl_props_flags_apply(1, mapped, configured, fullscreen, max_v,
-                                 max_h, transient, activated);
-}
-
-uint32_t wmwl_test_xwayland_props_flags_fallback(uint32_t mapped, uint32_t configured,
-    uint32_t fullscreen, uint32_t max_v, uint32_t max_h, uint32_t transient,
-    uint32_t activated) {
-    return xwl_props_flags_apply(0, mapped, configured, fullscreen, max_v,
+    return g_wmwl_xwl_props_flags(mapped, configured, fullscreen, max_v,
                                  max_h, transient, activated);
 }
 

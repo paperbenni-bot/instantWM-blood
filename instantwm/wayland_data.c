@@ -13,10 +13,11 @@
 
 /* --- Blood selection/DnD hooks (backend/selection.blood) ------------------
  * Owner changes and DnD focus transitions are rare, so the host reports them
- * to Blood when the hooks are installed (host_hooks_install). Slots start
+ * to Blood when the hooks are installed (host_hooks_install). The XWayland bridge always has a Blood default. Other slots start
  * NULL; every call site keeps the matching C fallback for that window and the
  * native tests cross-check both. */
-WmwlSelectionStepFn g_wmwl_selection_step = NULL;
+extern uint64_t wmwl_selection_step(uint32_t owner, uint32_t event);
+WmwlSelectionStepFn g_wmwl_selection_step = wmwl_selection_step;
 WmwlSelectionOwnerFn g_wmwl_selection_owner_step = NULL;
 WmwlSelectionReceivesFn g_wmwl_selection_device_receives = NULL;
 WmwlSelectionMimeFn g_wmwl_selection_mime_match = NULL;
@@ -26,7 +27,7 @@ WmwlDndDropFn g_wmwl_dnd_drop_step = NULL;
 void wmwl_set_selection_hooks(WmwlSelectionStepFn step, WmwlSelectionOwnerFn owner,
                               WmwlSelectionReceivesFn receives, WmwlSelectionMimeFn mime,
                               WmwlDndFocusFn dnd_focus, WmwlDndDropFn dnd_drop) {
-    g_wmwl_selection_step = step;
+    g_wmwl_selection_step = step ? step : wmwl_selection_step;
     g_wmwl_selection_owner_step = owner;
     g_wmwl_selection_device_receives = receives;
     g_wmwl_selection_mime_match = mime;
