@@ -861,6 +861,18 @@ fn ref_insertion_topology(n: Node) -> RefInsertionTopology {
 
 
 
+// Keep full slot materialization here so the reference never calls the
+// source-only projection used by the production planner.
+fn ref_insertion_plan(
+    target: InsertionTarget, move candidate: LayoutTree, source: u32,
+    work: Rect, minimums: Map<u32, Size>,
+) -> Option<InsertionPlan> {
+    let (bounds, _) = soft_constrained_bounds(candidate, work, minimums)
+    let slot = match bounds.lookup(source) { .Some(r) => r, .None => return .None }
+    if !rect_contains_rect(work, slot) { return .None }
+    .Some(InsertionPlan { target, candidate, source_slot: slot })
+}
+
 fn ref_normalized_plans(
     source: u32, work: Rect, minimums: Map<u32, Size>, move candidates: Vec<(InsertionTarget, LayoutTree)>,
 ) -> Vec<InsertionPlan> {
@@ -869,7 +881,7 @@ fn ref_normalized_plans(
     for pair in move candidates {
         let target = pair.0
         let candidate = pair.1
-        match insertion_plan_new(target, candidate.clone(), source, work, minimums.clone()) {
+        match ref_insertion_plan(target, candidate.clone(), source, work, minimums.clone()) {
             .Some(plan) => match candidate.root {
                 .Some(root) => {
                     let topo = ref_insertion_topology(root)
@@ -973,7 +985,7 @@ pub fn ref_insertion_targets(
                                     candidate_index: 0,
                                     position: edge_band_position(rect, side, fraction, 0, 1),
                                 };
-                                match insertion_plan_new(target, candidate, source, work, minimums.clone()) {
+                                match ref_insertion_plan(target, candidate, source, work, minimums.clone()) {
                                     .Some(plan) => {
                                         if !targets.contains(plan.target) { targets.push(plan.target) }
                                     }
@@ -1069,5 +1081,39 @@ test "it optimized targets equal the reference on taller random trees" (seed: u6
     while i < 4 {
         assert it_ref_compare_seed(seed * 4 + i + 100000, 6)
         i += 1
+    }
+}
+
+test "insertion source projection matches full bounds for every hint subset and fallback" {
+    let tree = it_tree(.MasterStack, [1u32, 2, 3, 4], 1)
+    // Fit, retry with unit minimums, and fall back to unconstrained slots.
+    for extent in [100i32, 12i32, 1i32] {
+        let work = Rect { x: -40, y: 7, w: extent, h: extent }
+        for mask in 0u32..16u32 {
+            let hints: Map<u32, Size> = Map.new()
+            for index in 0u32..4u32 {
+                if mask & (1u32 << index) != 0u32 {
+                    hints.insert(index + 1u32, Size { w: 15, h: 18 })
+                }
+            }
+            let (all, fits) = soft_constrained_bounds(tree, work, hints)
+            for source in 1u32..6u32 {
+                let (single, single_fits) = soft_bounds_for(tree, work, hints, .Some(source))
+                assert single_fits == fits
+                assert single.lookup(source) == all.lookup(source)
+                assert single.len() == (if source == 5u32 { 0u64 } else { 1u64 })
+            }
+        }
+    }
+}
+
+test "insertion ranges use original indices across every source removal in a wide split" {
+    let tree = it_tree(.MasterStack, [1u32, 2, 3, 4, 5, 6], 1)
+    let work = Rect { x: -600, y: 20, w: 1200, h: 803 }
+    for source in 1u32..7u32 {
+        let excluded = Option<u32>.Some(source)
+        let expected = ref_insertion_targets(tree, work, excluded, 0.34, Map.new())
+        let actual = insertion_targets(tree, work, excluded, 0.34, Map.new())
+        assert actual == expected
     }
 }

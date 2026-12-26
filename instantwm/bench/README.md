@@ -9,7 +9,7 @@ counter increments only.
 | File | What it measures |
 |---|---|
 | `layout_bench.blood` | `LayoutTree` assign / insert_auto / reconcile / insertion targets + plan for 4/16 windows, resize handles for 64 |
-| `layout_heavy_bench.blood` | the 64-window target enumeration and plan materialization (seconds per call - sampled sparsely) |
+| `layout_heavy_bench.blood` | 64-window target enumeration and materialization of the first two plans |
 | `tags_bench.blood` | view / toggle / shift / distribute on a 20-tag monitor with 20 clients |
 | `focus_bench.blood` | focus resolve (MRU and requested) and commit on 8 clients |
 | `bar_bench.blood` | bar snapshot, paint list and the combined frame with `TextMetrics.Approx` |
@@ -161,3 +161,18 @@ four cloned searches with one borrowed traversal. The reverse search reaches
 this particular leaf early. This measures a favorable hover query, and other
 positions can still require a full traversal. The differential test compares
 all leaves and an absent window against independent side searches.
+
+## Drag insertion targets
+
+Run `blood bench --db ../.blood --samples 5 --warmup-ms 5 --min-ms 10 bench/layout_heavy_bench.blood`.
+On the development VM, the median for enumerating 64-window master-stack
+targets fell from 96.1 to 63.2 ms. Enumerating and planning the first two
+targets fell from 98.3 to 64.0 ms. Treat these as local measurements.
+
+The planner removes the source once and resolves original child ranges on
+cache misses. It checks all constraints but only records the requested slot.
+The [differential tests](../layout/insertion_targets_tests.blood) compare
+ordered targets with the full planner, including a six-leaf case where the
+old cache conflated distinct targets under a common ancestor. They compare
+the projected slot and fit flag against full layout for all 16 subsets of
+four minimum hints, three work areas and five queries including an absent ID.

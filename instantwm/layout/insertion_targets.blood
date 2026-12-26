@@ -43,9 +43,9 @@ pub struct PathEntry {
 
 enum InsertionScope {
     Node(NodeKey),
-    ChildRange { parent: u64, children: Vec<NodeKey> },
+    ChildRange { parent: u64, first: u64, last: u64 },
     AlignedNode { key: NodeKey, seam: f64, before: Vec<u32> },
-    AlignedChildRange { parent: u64, children: Vec<NodeKey>, seam: f64, before: Vec<u32> },
+    AlignedChildRange { parent: u64, first: u64, last: u64, seam: f64, before: Vec<u32> },
 }
 
 struct EdgeCandidate { scope: InsertionScope, scope_depth: u64, cross_span: f64 }
@@ -58,7 +58,7 @@ struct EdgeCandidate { scope: InsertionScope, scope_depth: u64, cross_span: f64 
 /// Fields are packed integers (kept Copy/Hash for the map):
 /// - `kind`: 1 Node, 2 ChildRange, 3 AlignedNode, 4 AlignedChildRange
 /// - `owner`: split/scope key for Node/AlignedNode, parent split id for ranges
-/// - `first_child`: key code of the first child for ranges, else 0
+/// - `first_child`: original child index for ranges, target for node scopes
 /// - `child_count`: number of children for ranges, else 0
 /// - `side_target`: side code, XORed with the target window (shifted 32) for
 ///   AlignedChildRange
@@ -306,41 +306,36 @@ fn required_size(n: Node, minimums: Map<u32, Size>) -> Size {
             .None => Size { w: 1, h: 1 },
         },
         .Split { axis, children, .. } => {
-            let sizes: Vec<Size> = Vec.with_capacity<Size>(children.len())
-            for c in children.view_of() {
-                sizes.push(required_size(c.node, minimums))
+            let total = match axis {
+                .Vertical => Size { w: 0, h: 1 },
+                .Horizontal => Size { w: 1, h: 0 },
             }
-            split_required_size(axis, sizes)
+            for child in children.view_of() {
+                let size = required_size(child.node, minimums)
+                match axis {
+                    .Vertical => {
+                        total.w = sat_add(total.w, size.w)
+                        if size.h > total.h { total.h = size.h }
+                    }
+                    .Horizontal => {
+                        total.h = sat_add(total.h, size.h)
+                        if size.w > total.w { total.w = size.w }
+                    }
+                }
+            }
+            total
         }
     }
 }
 
-fn split_required_size(axis: Axis, sizes: Vec<Size>) -> Size {
-    let total = match axis {
-        .Vertical => Size { w: 0, h: 1 },
-        .Horizontal => Size { w: 1, h: 0 },
-    }
-    for s in sizes.view_of() {
-        match axis {
-            .Vertical => {
-                total.w = sat_add(total.w, s.w)
-                if s.h > total.h { total.h = s.h }
-            }
-            .Horizontal => {
-                total.h = sat_add(total.h, s.h)
-                if s.w > total.w { total.w = s.w }
-            }
-        }
-    }
-    total
-}
-
+/// Always solve every split. A failure anywhere selects the fallback
+/// layout, even when a plan only needs the source window's rectangle.
 fn constrained_node_bounds(
-    n: Node, rect: FRect, minimums: Map<u32, Size>, mut out: Map<u32, FRect>,
+    n: Node, rect: FRect, minimums: Map<u32, Size>, only: Option<u32>, mut out: Map<u32, Rect>,
 ) -> bool {
     match n {
         .Window(w) => {
-            out.insert(w, rect)
+            if only.is_none() || only == .Some(w) { out.insert(w, FRect.to_rect(rect)) }
             true
         }
         .Split { axis, children, .. } => {
@@ -369,7 +364,7 @@ fn constrained_node_bounds(
                                 x: rect.x, y: rect.y + offset, w: rect.w, h: span,
                             },
                         }
-                        if !constrained_node_bounds(c.node, child, minimums, mut out) {
+                        if !constrained_node_bounds(c.node, child, minimums, only, mut out) {
                             return false
                         }
                         offset += span
@@ -384,20 +379,16 @@ fn constrained_node_bounds(
 }
 
 fn constrained_bounds(
-    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>,
+    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
 ) -> Option<Map<u32, Rect>> {
     match t.root {
         .None => .None,
         .Some(root) => {
             let required = required_size(root, minimums)
             if required.w > rect.w || required.h > rect.h { return .None }
-            let out: Map<u32, FRect> = Map.new()
-            if !constrained_node_bounds(root, to_float_rect(rect), minimums, mut out) { return .None }
-            let converted: Map<u32, Rect> = Map.new()
-            out.for_each { (k: u32, r: FRect) -> () =>
-                converted.insert(k, FRect.to_rect(r))
-            }
-            .Some(converted)
+            let out: Map<u32, Rect> = Map.new()
+            if !constrained_node_bounds(root, to_float_rect(rect), minimums, only, mut out) { return .None }
+            .Some(out)
         }
     }
 }
@@ -407,14 +398,20 @@ fn constrained_bounds(
 pub fn soft_constrained_bounds(
     t: LayoutTree, rect: Rect, minimums: Map<u32, Size>,
 ) -> (Map<u32, Rect>, bool) {
-    match constrained_bounds(t, rect, minimums) {
+    soft_bounds_for(t, rect, minimums, .None)
+}
+
+fn soft_bounds_for(
+    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
+) -> (Map<u32, Rect>, bool) {
+    match constrained_bounds(t, rect, minimums, only) {
         .Some(bounds) => (bounds, true),
-        .None => match constrained_bounds(t, rect, Map.new()) {
+        .None => match constrained_bounds(t, rect, Map.new(), only) {
             .Some(bounds) => (bounds, false),
             .None => {
                 let bounds: Map<u32, Rect> = Map.new()
                 for (w, r) in t.assign(rect).view_of() {
-                    bounds.insert(w, r)
+                    if only.is_none() || only == .Some(w) { bounds.insert(w, r) }
                 }
                 (bounds, false)
             }
@@ -569,18 +566,24 @@ fn seam_partition_range(
     if !before.is_empty() && after { .Some(before) } else { .None }
 }
 
-/// Keys of children `first..=last`, in order.
-fn child_keys_range(children: Vec<WeightedNode>, first: u64, last: u64) -> Vec<NodeKey> {
-    let keys: Vec<NodeKey> = Vec.with_capacity<NodeKey>(last - first + 1)
-    let i = first
-    while i <= last {
-        match children.get_view(i) {
-            .Some(c) => keys.push(node_key(c.node)),
-            .None => {}
+/// Resolve a range only on a memo miss. Its indices belong to the
+/// original split, before removing the source can shift or collapse it.
+fn child_keys_range(root: Node, parent: u64, first: u64, last: u64) -> Vec<NodeKey> {
+    match root {
+        .Window(_) => [],
+        .Split { id, children, .. } => {
+            if id == parent {
+                let keys = Vec.with_capacity<NodeKey>(last - first + 1)
+                for i in first..(last + 1) { keys.push(node_key(children[i].node)) }
+                return keys
+            }
+            for child in children.view_of() {
+                let found = child_keys_range(child.node, parent, first, last)
+                if !found.is_empty() { return found }
+            }
+            []
         }
-        i += 1
     }
-    keys
 }
 
 fn edge_scopes(
@@ -703,7 +706,7 @@ fn edge_scopes(
                                                     candidates.push(EdgeCandidate {
                                                         scope: .ChildRange {
                                                             parent: e.id,
-                                                            children: child_keys_range(children, first, last),
+                                                            first, last,
                                                         },
                                                         scope_depth,
                                                         cross_span: cross_axis_size(range_rect, axis),
@@ -720,7 +723,7 @@ fn edge_scopes(
                                                     .Some(before) => candidates.push(EdgeCandidate {
                                                         scope: .AlignedChildRange {
                                                             parent: e.id,
-                                                            children: child_keys_range(children, first, last),
+                                                            first, last,
                                                             seam,
                                                             before,
                                                         },
@@ -760,10 +763,14 @@ fn edge_scopes(
 }
 
 fn without_source(t: LayoutTree, source: u32, target: u32) -> Option<Node> {
+    if source == target || !t.contains(target) { return .None }
+    insertion_base(t, source)
+}
+
+fn insertion_base(t: LayoutTree, source: u32) -> Option<Node> {
     match t.root {
         .None => .None,
         .Some(root) => {
-            if source == target || !Node.contains(root, target) { return .None }
             if Node.contains(root, source) {
                 match Node.remove(root.clone(), source, t.next_split_id) {
                     (.Some(n), _) => .Some(n),
@@ -1062,22 +1069,26 @@ fn insert_across_aligned_range(
 }
 
 fn moved_to_scope(
-    root: Node, next_split_id: u64, source: u32, target: u32, side: Side, move scope: InsertionScope,
+    original: LayoutTree, root: Node, source: u32, target: u32, side: Side, move scope: InsertionScope,
 ) -> Option<LayoutTree> {
-    let base_id = next_split_id
+    let base_id = original.next_split_id
     let (rebuilt, nid) = match scope {
         .Node(key) => {
             let real_key = if node_contains_key(root, key) { key } else { NodeKey.Window(target) }
             insert_at_scope_edge(root, real_key, target, source, side, base_id)
         }
-        .ChildRange { parent, children } => {
+        .ChildRange { parent, first, last } => {
+            let tree = match original.root { .Some(n) => n, .None => return .None }
+            let children = child_keys_range(tree, parent, first, last)
             insert_at_child_range_edge(root, parent, children, source, side, base_id)
         }
         .AlignedNode { key, seam, before } => {
             let insertion = AlignedInsertion { seam, before, source, axis: Side.axis(side) }
             insert_across_aligned_node(root, key, insertion, base_id)
         }
-        .AlignedChildRange { parent, children, seam, before } => {
+        .AlignedChildRange { parent, first, last, seam, before } => {
+            let tree = match original.root { .Some(n) => n, .None => return .None }
+            let children = child_keys_range(tree, parent, first, last)
             let insertion = AlignedInsertion { seam, before, source, axis: Side.axis(side) }
             insert_across_aligned_range(root, parent, children, insertion, base_id)
         }
@@ -1119,7 +1130,7 @@ fn edge_candidate(
     let scopes = edge_scopes(t, target, side, rects)
     let i: u64 = 0
     for scope in move scopes {
-        match moved_to_scope(base, t.next_split_id, source, target, side, move scope) {
+        match moved_to_scope(t, base, source, target, side, move scope) {
             .Some(c) => {
                 if i == index { return .Some(c) }
                 i += 1
@@ -1234,7 +1245,7 @@ pub fn sane_edge_fraction(edge_fraction: f64) -> f64 {
 fn insertion_plan_new(
     target: InsertionTarget, move candidate: LayoutTree, source: u32, work: Rect, minimums: Map<u32, Size>,
 ) -> Option<InsertionPlan> {
-    let (bounds, _) = soft_constrained_bounds(candidate, work, minimums)
+    let (bounds, _) = soft_bounds_for(candidate, work, minimums, .Some(source))
     match bounds.lookup(source) {
         .Some(slot) => {
             if rect_contains_rect(work, slot) {
@@ -1284,32 +1295,27 @@ fn side_code(side: Side) -> u64 {
     match side { .Left => 0, .Right => 1, .Top => 2, .Bottom => 3 }
 }
 
-fn first_child_code(children: Vec<NodeKey>) -> u64 {
-    match children.get_view(0) {
-        .Some(k) => scope_key_code(k.clone()),
-        .None => 0,
-    }
-}
-
 fn scope_memo_key(scope: InsertionScope, side: Side, target: u32) -> ScopeMemoKey {
     let sc = side_code(side)
     match scope {
+        // A shared ancestor can insert beside different children of a
+        // same-axis run, or fall back to the target after a split collapses.
         .Node(key) => ScopeMemoKey {
-            kind: 1, owner: scope_key_code(key), first_child: 0, child_count: 0, side_target: sc,
+            kind: 1, owner: scope_key_code(key), first_child: target.to_u64(), child_count: 0, side_target: sc,
         },
-        .ChildRange { parent, children } => ScopeMemoKey {
-            kind: 2, owner: parent, first_child: first_child_code(children),
-            child_count: children.len(), side_target: sc,
+        .ChildRange { parent, first, last } => ScopeMemoKey {
+            kind: 2, owner: parent, first_child: first,
+            child_count: last - first + 1, side_target: sc,
         },
         .AlignedNode { key, .. } => ScopeMemoKey {
             kind: 3, owner: scope_key_code(key), first_child: target.to_u64(),
             child_count: 0, side_target: sc,
         },
-        .AlignedChildRange { parent, children, .. } => ScopeMemoKey {
+        .AlignedChildRange { parent, first, last, .. } => ScopeMemoKey {
             kind: 4,
             owner: parent,
-            first_child: first_child_code(children),
-            child_count: children.len(),
+            first_child: first,
+            child_count: last - first + 1,
             side_target: sc ^ (target.to_u64() << 32),
         },
     }
@@ -1330,6 +1336,9 @@ fn insertion_candidates(
         .Some(r) => unit_bounds(r),
         .None => Map.new(),
     }
+    // Every target below is a leaf distinct from source. Removing the
+    // source therefore has the same result for every iteration.
+    let without = insertion_base(t, source)
     let leaves = t.leaves()
     let seen: Set<u64> = Set.new()
     let memo: Map<ScopeMemoKey, bool> = Map.new()
@@ -1366,7 +1375,6 @@ fn insertion_candidates(
                     },
                     .None => {}
                 }
-                let without = without_source(t, source, win)
                 match without {
                     .Some(base) => {
                         for side in [Side.Left, Side.Right, Side.Top, Side.Bottom] {
@@ -1378,7 +1386,7 @@ fn insertion_candidates(
                                 match memo.lookup(key) {
                                     .Some(materialized) => { if materialized { count += 1 } }
                                     .None => {
-                                        match moved_to_scope(base, t.next_split_id, source, win, side, move scope) {
+                                        match moved_to_scope(t, base, source, win, side, move scope) {
                                             .Some(candidate) => {
                                                 let topo = match candidate.root {
                                                     .Some(root) => topology_key(root),
