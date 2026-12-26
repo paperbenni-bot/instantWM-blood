@@ -1075,6 +1075,11 @@ typedef struct WmwlFallbackFace {
     uint32_t cp;
 } WmwlFallbackFace;
 
+typedef struct WmwlPendingKey {
+    uint32_t code, target;
+    int pressed;
+} WmwlPendingKey;
+
 struct WmwlHost {
     int open;
     int nested;
@@ -1209,7 +1214,8 @@ struct WmwlHost {
     uint32_t wm_claimed_buttons[8];
     uint32_t wm_claimed_button_count;
 
-    WmwlEvent events[WM_EVENT_CAP];
+    WmwlEvent *events;
+    uint32_t event_capacity;
     uint32_t ev_head, ev_tail;
     uint32_t dropped_events;
 
@@ -1218,11 +1224,10 @@ struct WmwlHost {
      * whether the WM consumed it. Consumed presses are not sent to the
      * focused client; unbound keys (and their release) are forwarded. */
     int key_policy;
-    uint32_t pk_code[WM_EVENT_CAP];
-    uint8_t pk_pressed[WM_EVENT_CAP];
+    WmwlPendingKey *pending_keys;
     uint32_t pk_head, pk_tail;
-    uint8_t key_forwarded[WM_KEY_STATE_CAP];
-    uint8_t key_suppressed[WM_KEY_STATE_CAP];
+    uint8_t key_state[WM_KEY_STATE_CAP];
+    uint32_t key_target[WM_KEY_STATE_CAP];
 
     uint32_t next_win;
     uint32_t next_bar;
@@ -1480,6 +1485,7 @@ uint32_t now_ms(void);
 uint64_t now_ns(void);
 void mark_dirty(WmwlHost *h);
 int nested_debug_enabled(void);
+int reserve_event(WmwlHost *h, int key);
 void push_event(WmwlHost *h, WmwlEvent ev);
 void wmwl_push_event_activation(WmwlHost *h, WmwlEvent ev);
 int pop_event(WmwlHost *h, WmwlEvent *out);
@@ -1896,6 +1902,7 @@ int32_t wmwl_test_inject_pointer(uint64_t handle, int32_t x, int32_t y, uint32_t
 uint32_t wmwl_test_seat_caps(uint64_t handle);
 int32_t wmwl_test_key_client_open(uint64_t handle);
 int32_t wmwl_test_key_client_count(uint64_t handle);
+int32_t wmwl_test_key_burst(uint64_t handle);
 int32_t wmwl_test_key_client_reset(uint64_t handle);
 int32_t wmwl_test_key_client_inhibit(uint64_t handle, int32_t on);
 void wmwl_test_key_client_close(uint64_t handle);

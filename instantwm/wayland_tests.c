@@ -5414,3 +5414,40 @@ uint32_t wmwl_test_xwayland_props_flags_fallback(uint32_t mapped, uint32_t confi
 uint64_t wmwl_test_xwayland_selection_step_fallback(uint32_t owner, uint32_t ev) {
     return xwl_selection_step_ref(owner, ev);
 }
+
+/* Force both rings to wrap at different positions before growing. Keep all
+ * shortcut keys suppressed, then verify delivery through the live client. */
+int32_t wmwl_test_key_burst(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (!h || !g_key_client || !wmwl_set_key_policy(handle, 1)) return 0;
+    WmwlEvent ev;
+    for (uint32_t i = 0; i < 700; i++) {
+        push_event(h, event_new(WM_EVENT_MOTION, i));
+        host_key(h, 30, !(i & 1u));
+        if (!pop_event(h, &ev) || ev.kind != WM_EVENT_MOTION || ev.win != i) return 0;
+        if (!pop_event(h, &ev) || ev.code != 30 || !wmwl_key_result(handle, 1)) return 0;
+    }
+    const uint32_t count = 2 * WM_EVENT_CAP + 20;
+    for (uint32_t i = 0; i < count; i++) host_key(h, 30 + ((i / 2) % 4), !(i & 1u));
+    push_event(h, event_new(WM_EVENT_BUTTON_RELEASE, 11));
+    push_event(h, event_new(WM_EVENT_DESTROY_NOTIFY, 12));
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t kind = (i & 1u) ? WM_EVENT_KEY_RELEASE : WM_EVENT_KEY_PRESS;
+        if (!pop_event(h, &ev) || ev.kind != kind || ev.code != 30 + ((i / 2) % 4)) return 0;
+        if (h->pending_keys[h->pk_tail].code != ev.code || !wmwl_key_result(handle, 1)) return 0;
+    }
+    if (!pop_event(h, &ev) || ev.kind != WM_EVENT_BUTTON_RELEASE || ev.win != 11) return 0;
+    if (!pop_event(h, &ev) || ev.kind != WM_EVENT_DESTROY_NOTIFY || ev.win != 12) return 0;
+    if (pop_event(h, &ev) || wmwl_key_result(handle, 0) || h->dropped_events) return 0;
+    if (wmwl_test_key_client_count(handle) != 0) return 0;
+
+    /* Only the first press decides whether the client needs a release. */
+    const int consumed[] = {0, 1, 0, 1, 0, 0};
+    const int expected[] = {1, 1, 2, 2, 2, 2};
+    for (int i = 0; i < 6; i++) {
+        host_key(h, 46, i % 3 != 2);
+        if (!pop_event(h, &ev) || ev.code != 46 || !wmwl_key_result(handle, consumed[i])) return 0;
+        if (wmwl_test_key_client_count(handle) != expected[i]) return 0;
+    }
+    return 1;
+}

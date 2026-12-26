@@ -963,7 +963,11 @@ void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
             return;
         }
     }
-    int room = ((h->ev_head + 1u) % WM_EVENT_CAP) != h->ev_tail;
+    if (!reserve_event(h, h->key_policy)) {
+        h->dropped_events++;
+        if (!h->key_policy) key_send_to_focus(h, evdev, pressed);
+        return;
+    }
     if (pressed) {
         /* Binding chords use the unshifted (level 0) keysym plus the
          * modifier mask, matching the X11 backend and Rust raw_syms[0]. */
@@ -984,8 +988,8 @@ void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
     /* With the Blood backend policy wrapper active, hold the client key
      * until the WM reports whether it consumed the event (deferral keeps
      * WM keybindings, menus, overview and gesture keys from leaking to the
-     * focused client). Queue overflow falls back to forwarding. */
-    if (room && key_policy_defer(h, evdev, pressed)) return;
+     * focused client). */
+    if (key_policy_defer(h, evdev, pressed)) return;
     key_send_to_focus(h, evdev, pressed);
 }
 
@@ -1007,7 +1011,7 @@ void host_pointer_motion(WmwlHost *h, double x, double y) {
         /* Coalesce: if the newest queued event is also a MOTION, overwrite it.
          * The runtime can always re-read the position via pointer_location(). */
         if (h->ev_head != h->ev_tail) {
-            uint32_t last = (h->ev_head + WM_EVENT_CAP - 1u) % WM_EVENT_CAP;
+            uint32_t last = (h->ev_head + h->event_capacity - 1u) % h->event_capacity;
             if (h->events[last].kind == WM_EVENT_MOTION) {
                 h->events[last] = ev;
             } else {

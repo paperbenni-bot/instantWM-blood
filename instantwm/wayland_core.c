@@ -49,16 +49,45 @@ int nested_debug_enabled(void) {
     }
     return cached;
 }
+/* Burst traffic must not strand a drag or lose a destroy notification.
+ * Reserve both FIFOs before accepting a deferred key. Their read positions
+ * can differ because only some events require a policy verdict. */
+int reserve_event(WmwlHost *h, int key) {
+    uint32_t cap = h->event_capacity;
+    if (cap && (h->ev_head + 1u) % cap != h->ev_tail &&
+        (!key || (h->pk_head + 1u) % cap != h->pk_tail)) return 1;
+    if (cap > UINT32_MAX / 2u) return 0;
+    uint32_t next = cap ? cap * 2u : WM_EVENT_CAP;
+    WmwlEvent *events = calloc(next, sizeof *events);
+    WmwlPendingKey *keys = calloc(next, sizeof *keys);
+    if (!events || !keys) {
+        free(events);
+        free(keys);
+        return 0;
+    }
+    uint32_t n = 0, k = 0;
+    for (uint32_t i = h->ev_tail; i != h->ev_head; i = (i + 1u) % cap)
+        events[n++] = h->events[i];
+    for (uint32_t i = h->pk_tail; i != h->pk_head; i = (i + 1u) % cap)
+        keys[k++] = h->pending_keys[i];
+    free(h->events);
+    free(h->pending_keys);
+    h->events = events;
+    h->pending_keys = keys;
+    h->ev_head = n;
+    h->pk_head = k;
+    h->ev_tail = h->pk_tail = 0;
+    h->event_capacity = next;
+    return 1;
+}
+
 void push_event(WmwlHost *h, WmwlEvent ev) {
-    uint32_t next = (h->ev_head + 1u) % WM_EVENT_CAP;
-    if (next == h->ev_tail) {
-        /* Queue full: drop the newest. The WM re-reads state on demand, so a
-         * lost notification is recoverable; the counter makes it visible. */
+    if (!reserve_event(h, 0)) {
         h->dropped_events++;
         return;
     }
     h->events[h->ev_head] = ev;
-    h->ev_head = next;
+    h->ev_head = (h->ev_head + 1u) % h->event_capacity;
 }
 
 /* --- launch metadata + xdg-activation token minting ---------------------- */
@@ -184,7 +213,7 @@ int32_t wmwl_activation_token_mint(uint64_t handle, const uint8_t *startup_id,
 int pop_event(WmwlHost *h, WmwlEvent *out) {
     if (h->ev_tail == h->ev_head) return 0;
     *out = h->events[h->ev_tail];
-    h->ev_tail = (h->ev_tail + 1u) % WM_EVENT_CAP;
+    h->ev_tail = (h->ev_tail + 1u) % h->event_capacity;
     return 1;
 }
 
@@ -692,8 +721,14 @@ static void display_teardown(WmwlHost *h) {
 /* Public API                                                                 */
 /* ------------------------------------------------------------------------- */
 
-static void host_reset(WmwlHost *h) {
+static void host_clear(WmwlHost *h) {
+    free(h->events);
+    free(h->pending_keys);
     memset(h, 0, sizeof *h);
+}
+
+static void host_reset(WmwlHost *h) {
+    host_clear(h);
     h->egl_display = EGL_NO_DISPLAY;
     h->egl_context = EGL_NO_CONTEXT;
     h->egl_surface = EGL_NO_SURFACE;
@@ -811,7 +846,7 @@ uint64_t wmwl_open(const uint8_t *name, size_t name_len) {
      * deadlock. */
     h->host_display = wl_display_connect(NULL);
     if (h->host_display == NULL) {
-        memset(h, 0, sizeof *h);
+        host_clear(h);
         return 0;
     }
 
@@ -836,7 +871,7 @@ fail:
     display_teardown(h);
     protocols_extra_teardown(h);
     xkb_teardown(h);
-    memset(h, 0, sizeof *h);
+    host_clear(h);
     return 0;
 }
 
@@ -860,7 +895,7 @@ fail:
     display_teardown(h);
     protocols_extra_teardown(h);
     xkb_teardown(h);
-    memset(h, 0, sizeof *h);
+    host_clear(h);
     return 0;
 }
 
@@ -897,7 +932,7 @@ void wmwl_close(uint64_t handle) {
     wm_selection_clear(h);
     child_env_restore();
 
-    memset(h, 0, sizeof *h);
+    host_clear(h);
 }
 
 int32_t wmwl_fd(uint64_t handle) {

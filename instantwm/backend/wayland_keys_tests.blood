@@ -1,0 +1,63 @@
+namespace instantwm
+
+// Reference state tracks what the client saw independently of the packed
+// host action. Explore repeats, changing verdicts, focus loss and releases.
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct KeyHistory {
+    pub held: bool,
+    pub delivered: bool,
+    pub state: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy)
+pub struct KeyLifecycle {}
+
+impl verify.Model<KeyHistory, u32> for KeyLifecycle {
+    fn init(_model: Self, mut out: Vec<KeyHistory>) {
+        out.push(KeyHistory { held: false, delivered: false, state: KEY_IDLE, invalid: false })
+    }
+    fn actions(_model: Self, _history: KeyHistory, mut out: Vec<u32>) {
+        for event in 0u32..8u32 { out.push(event) }
+    }
+    fn step(_model: Self, history: KeyHistory, event: u32) -> Option<KeyHistory> {
+        let pressed = event & 1u32 != 0
+        let consumed = event & 2u32 != 0
+        let same_target = event & 4u32 != 0
+        let plan = wayland_key_transition(history.state, pressed, consumed, same_target)
+        let expected = if pressed {
+            same_target && !consumed && (!history.held || history.delivered)
+        } else { same_target && history.delivered }
+        let delivered = pressed && same_target && (history.delivered || expected)
+        let state = plan & 255u32
+        let invalid = (plan & KEY_DELIVER != 0) != expected
+            || (!pressed && state != KEY_IDLE)
+            || (pressed && state != KEY_DELIVERED && state != KEY_WITHHELD)
+            || (state == KEY_DELIVERED) != delivered
+        .Some(KeyHistory { held: pressed, delivered, state, invalid })
+    }
+    fn check(_model: Self, history: KeyHistory, mut broken: Vec<verify.FailureId>) {
+        if history.invalid {
+            broken.push(verify.FailureId.invariant("keys", verify.FailureKind.Custom("paired-delivery")))
+        }
+    }
+}
+
+test "wayland key policy preserves press ownership across repeats and focus changes" {
+    let spec = verify.spec<KeyLifecycle, KeyHistory, u32>(KeyLifecycle {})
+    let space = spec.explore(.{ name: "wayland_keys" })
+    assert space.is_exhausted() && space.states_len() == 3u64
+}
+
+test "wayland key policy preserves releases and queue order across bursts" {
+    provide { WlHost } {
+        let handle = WlHost.open_headless(b"", 640, 480)
+        if handle == 0 { return }
+        defer { WlHost.close(handle) }
+        let client = WlHost.test_key_client_open(handle)
+        if client < 0 { return }
+        assert client > 0
+        defer { WlHost.test_key_client_close(handle) }
+        assert WlHost.test_key_burst(handle) == 1
+    }
+}
