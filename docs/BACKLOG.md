@@ -6,6 +6,30 @@ Start with [status](../STATUS.md) and the relevant section of the
 revisions. Check the implementation and nearby tests before acting on an
 old OPEN or PARTIAL label.
 
+## Current verification pass
+
+- [x] Check the shared Wayland bar painter and event pump against the
+  nested session and the headless DRM layer-shell keyboard test.
+- [x] Check consumed arrow repeat, client-owned keys, VT selection and
+  device-specific tap rules across hotplug.
+- [x] Exhaust output migration and scratchpad lifecycle models, including
+  pending hides and reused window IDs. Exercise RandR on a running X server.
+- [x] Compare the single-pass resize handles with independent side searches
+  and measure the 64-window benchmark.
+
+## Physical seat acceptance
+
+- Open the start and shutdown menus from the bar. Dismiss each without
+  selecting an action, then open a terminal with Super+Enter. Check text
+  and icons with an enlarged bar.
+- Hold the swap shortcut in both directions. Release the modifier before
+  the arrow, then type in a client. Check that repetition stops immediately.
+- Tap, tap again and drag on the touchpad. Repeat after returning from
+  another VT and check that disabling tap in the config still wins.
+- Switch to another VT with Ctrl+Alt+F3 and return to the compositor VT.
+  Check for stuck modifiers, then reconnect a monitor while switched away.
+  Confirm the layout and floating windows recover on return.
+
 ## Runtime gaps
 
 - Verify DRM tablet pad actions on hardware. Check device-specific

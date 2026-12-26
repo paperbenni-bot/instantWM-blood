@@ -96,13 +96,13 @@ give more detail by subsystem.
 
 ## Verification
 
-Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,585
+Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,592
 tests.
 
 | Engine | Passed | Failed | Refused |
 | --- | ---: | ---: | ---: |
-| VM | 1,027 | 0 | 558 |
-| Native release under Xvfb | 1,573 | 0 | 12 |
+| VM | 1,033 | 0 | 559 |
+| Native release under Xvfb | 1,580 | 0 | 12 |
 
 Every test passed on at least one engine. The refusal lists were disjoint
 and produced exit code 2. The [visibility model](instantwm/runtime/visibility_model_tests.blood)
@@ -114,6 +114,18 @@ pointer zones and explicit focus changes with either a covered tile or a
 separate float. It checks coordinate hit testing, focus effects, cursor and
 geometry. [The Xvfb regression](scripts/check_floating_focus.sh) also checks
 real keyboard focus after one-pixel motion and on entry into the exposed tile.
+
+The [monitor model](instantwm/runtime/monitor_model_tests.blood) checks six
+starting topologies against seven incoming snapshots, including no outputs,
+with the first or last monitor selected. It checks the real reconciliation
+result before projecting it onto the next topology. The
+[RandR test](scripts/check_randr_resize.sh) changes modes twice on Xvfb.
+
+DRM and nested Wayland share the compositor dispatch and bar painter.
+The headless DRM regression checks exclusive layer keyboard focus and
+Super+Enter delivery after the menu disconnects. The Weston check also
+launches instantmenu when installed. [Physical seat checks](docs/BACKLOG.md#physical-seat-acceptance)
+remain necessary for KMS, libseat and libinput.
 
 Blood 0.0.23 runs test cohorts in parallel by default.
 `BLOOD_JOBS=1` serializes native tests

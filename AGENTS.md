@@ -48,15 +48,11 @@ xvfb-run -a -s "-screen 0 1280x800x24" \
 BLOOD_CC=clang-19 blood build --release --db /home/benjamin/stuff/instantWM-blood/.blood
 ```
 
-- **VM suite** (`--engine vm`): fast pure logic + property/verify models;
-  refuses host-effect tests. Current full VM: picked=1585, executed=1027,
-  refused=558, 0 failures (exit status 2 is the refusal status).
-- **Native suite** (`--release --engine native`, under `xvfb-run`): real X11
-  host, Wayland headless/nested host, D-Bus, process tests; current full run:
-  picked=1585, executed=1573, refused=12, 0 failures (exit status 2 expected).
-  Blood 0.0.23 runs test cohorts in parallel by default; `BLOOD_JOBS=1`
-  serializes them because the X11 tests share the `xvfb-run` display (on
-  0.0.22 the default was already serial).
+- The VM runs pure logic and verification models. Native release tests cover
+  X11, Wayland, D-Bus and processes. Set `BLOOD_JOBS=1` because native X11
+  tests share one Xvfb display.
+- Exit 2 can indicate engine refusals. Check for zero failures and compare
+  refusal lists across engines. See [current results](STATUS.md#verification).
 - Run a single test file/target with `blood test ... <file>` or `-k <name>`;
   see `instantwm/bench/README.md` for benchmarks (`blood bench ...`).
 - Release build: `cd instantwm && BLOOD_CC=clang-19 blood build --release --db ...`.

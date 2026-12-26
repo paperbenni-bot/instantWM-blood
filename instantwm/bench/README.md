@@ -8,7 +8,7 @@ counter increments only.
 
 | File | What it measures |
 |---|---|
-| `layout_bench.blood` | `LayoutTree` assign / insert_auto / reconcile / insertion targets + plan for 4/16 windows |
+| `layout_bench.blood` | `LayoutTree` assign / insert_auto / reconcile / insertion targets + plan for 4/16 windows, resize handles for 64 |
 | `layout_heavy_bench.blood` | the 64-window target enumeration and plan materialization (seconds per call - sampled sparsely) |
 | `tags_bench.blood` | view / toggle / shift / distribute on a 20-tag monitor with 20 clients |
 | `focus_bench.blood` | focus resolve (MRU and requested) and commit on 8 clients |
@@ -151,3 +151,13 @@ The [pointer model](../runtime/visibility_model_tests.blood) checks both
 single and overlapping hits in 64 configurations. Each trace switches
 tags and back, then removes one window. It varies creation order, requested
 focus, fullscreen, sticky and hidden state, and which window is removed.
+
+## Resize handles
+
+`bench_resize_handles_64` queries all four handles for window 162 in a
+64-window master-stack layout. With seven samples, 60 ms warmup and 80 ms
+minimum measurement, the median fell from 7,669 ns to 14.4 ns after replacing
+four cloned searches with one borrowed traversal. The reverse search reaches
+this particular leaf early. This measures a favorable hover query, and other
+positions can still require a full traversal. The differential test compares
+all leaves and an absent window against independent side searches.
