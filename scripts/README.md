@@ -8,11 +8,18 @@ regressions are caught with numbers instead of eyeballing PNGs.
 scripts/capture_scenarios.sh [OUTDIR]      # run the WM, capture scenarios
 scripts/analyze_screenshots.py OUTDIR       # check the captures, non-zero on FAIL
 scripts/capture_cursor_shapes.sh            # nested-session nine-cursor check
+scripts/check_nested_scale.sh               # move a running nested WM across headless Sway outputs
 scripts/check_nested_session.sh             # release WM + ctl + xterm tag visibility under headless Weston
 scripts/check_randr_resize.sh               # switch Xvfb modes and verify live monitor geometry
 scripts/check_floating_focus.sh             # Xvfb focus check with overlapping xterms
 scripts/check_backend_conformance.py        # machine-checked Backend service matrix
 ```
+
+`check_nested_scale.sh` needs Sway, swaymsg and the release WM and ctl
+binaries. It starts a private headless parent with two outputs of equal
+logical size. It checks the nested workspace through IPC after each move,
+scale change and output disable/enable. A window spanning both outputs
+uses the larger scale. The script also checks shutdown on parent exit.
 
 `check_nested_session.sh` builds `scripts/nested_capture.c` against the inner
 Wayland compositor's `zwlr_screencopy_manager_v1`, spawns `xterm` via `ctl`, and

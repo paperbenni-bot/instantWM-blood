@@ -640,7 +640,7 @@ static void host_disconnect(WmwlHost *h) {
     if (h->host_touch != NULL) { wl_touch_destroy(h->host_touch); h->host_touch = NULL; }
     if (h->host_keyboard != NULL) { wl_keyboard_destroy(h->host_keyboard); h->host_keyboard = NULL; }
     if (h->host_seat != NULL) { wl_seat_destroy(h->host_seat); h->host_seat = NULL; }
-    if (h->host_output != NULL) { wl_output_destroy(h->host_output); h->host_output = NULL; }
+    host_outputs_disconnect(h);
     if (h->host_registry != NULL) { wl_registry_destroy(h->host_registry); h->host_registry = NULL; }
     if (h->host_shm != NULL) { wl_shm_destroy(h->host_shm); h->host_shm = NULL; }
     if (h->host_xdg_wm_base != NULL) { xdg_wm_base_destroy(h->host_xdg_wm_base); h->host_xdg_wm_base = NULL; }
@@ -751,6 +751,7 @@ static void host_reset(WmwlHost *h) {
     wl_list_init(&h->keyboard_resources);
     wl_list_init(&h->pointer_resources);
     wl_list_init(&h->output_resources);
+    wl_list_init(&h->host_outputs);
     wl_list_init(&h->touch_resources);
     wl_list_init(&h->seat_resources);
     wl_list_init(&h->relative_pointers);

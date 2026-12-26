@@ -1191,7 +1191,7 @@ struct WmwlHost {
      * `scale_milli` is the fractional source of truth (1000 = 1.0). */
     int32_t scale;
     int32_t scale_milli;
-    struct wl_output *host_output;
+    struct wl_list host_outputs; /* parent outputs, owned by wayland_hostwin.c */
 
     /* wlr-screencopy frames */
     struct wl_list copy_frames;
@@ -1533,6 +1533,7 @@ void host_key(WmwlHost *h, uint32_t evdev, int pressed);
 void host_pointer_motion(WmwlHost *h, double x, double y);
 void host_pointer_button(WmwlHost *h, uint32_t button, int pressed);
 int host_connect(WmwlHost *h);
+void host_outputs_disconnect(WmwlHost *h);
 int32_t wmwl_set_cursor(uint64_t handle, uint32_t shape);
 int32_t wmwl_test_cursor_pixels(uint32_t shape, uint32_t *out, size_t out_len);
 

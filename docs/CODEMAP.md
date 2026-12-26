@@ -169,7 +169,7 @@ structs + prototypes), while implementations are split by subsystem:
 | `wayland_data.c` | data device manager, primary selection, drag-and-drop |
 | `wayland_input.c` | seat/keyboard/pointer/touch, key policy deferral, layer focus |
 | `wayland_input_ext.c` | relative pointer, pointer constraints/warp, keyboard-shortcuts inhibit, virtual keyboard/pointer, tablet |
-| `wayland_hostwin.c` | parent compositor connection + host window/cursor/seat/output listeners |
+| `wayland_hostwin.c` | parent connection, host window/cursor/seat listeners, output membership and live nested scale |
 | `wayland_render.c` | wl_shm buffers, GLES2 scene renderer, shared frame_presented, capture FBO |
 | `wayland_bar.c` | bar overlay fonts/fallback/text/fill drawing |
 | `wayland_xwayland.c` | XWayland display reservation, XWM, xwayland-shell, clipboard bridge |

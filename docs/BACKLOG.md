@@ -18,6 +18,9 @@ old OPEN or PARTIAL label.
   and measure the 64-window benchmark.
 - [x] Check common event payloads, active session providers and frame
   completion through both Wayland flush paths. See [coverage](BACKEND-CONFORMANCE.md).
+- [x] Follow live parent scale and output membership in a single nested
+  session. The [Sway check](../scripts/check_nested_scale.sh) covers moves,
+  scale changes, output disable/enable and spanning two outputs.
 
 ## Physical seat acceptance
 
@@ -42,8 +45,10 @@ old OPEN or PARTIAL label.
 - Check live DRM touch remapping after reload with an already attached
   device. `drm_apply_input_config` already sends a fresh rule snapshot.
   Exercise replacing and removing a mapping without reconnecting.
-- Verify nested parent scale changes on a running compositor. The headless
-  projection tests cover fractional output configuration and rotation.
+- Preserve unaffected scanouts during real KMS topology changes. The
+  session coalesces notifications, but `wmwl_drm_reprobe` still tears down
+  all outputs before discovery. Check flip and lease ownership on hardware
+  before reusing scanouts.
 
 ## Hardware and UX
 

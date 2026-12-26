@@ -73,6 +73,29 @@ static void host_pump_once(WmwlHost *h, int timeout_ms) {
 static const struct wl_seat_listener host_seat_listener;
 static const struct wl_output_listener host_output_listener;
 
+typedef struct {
+    struct wl_list link;
+    WmwlHost *host;
+    struct wl_output *proxy;
+    uint32_t name;
+    int32_t scale;
+    int entered;
+} ParentOutput;
+
+static void host_refresh_scale(WmwlHost *h);
+
+static void parent_output_destroy(ParentOutput *output) {
+    wl_list_remove(&output->link);
+    wl_output_destroy(output->proxy);
+    free(output);
+}
+
+void host_outputs_disconnect(WmwlHost *h) {
+    ParentOutput *output, *tmp;
+    wl_list_for_each_safe(output, tmp, &h->host_outputs, link)
+        parent_output_destroy(output);
+}
+
 static void host_registry_global(void *data, struct wl_registry *reg, uint32_t name,
                                  const char *iface, uint32_t version) {
     WmwlHost *h = data;
@@ -97,17 +120,28 @@ static void host_registry_global(void *data, struct wl_registry *reg, uint32_t n
     } else if (strcmp(iface, zwp_tablet_manager_v2_interface.name) == 0) {
         tablet_host_global(h, reg, name, version);
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
-        /* First output only: the nested host has one output. Scale events
-         * arrive on it and are forwarded to our clients. */
-        if (h->host_output == NULL) {
-            h->host_output = wl_registry_bind(reg, name, &wl_output_interface, version < 2 ? version : 2);
-            wl_output_add_listener(h->host_output, &host_output_listener, h);
-        }
+        ParentOutput *output = calloc(1, sizeof *output);
+        if (!output) return;
+        output->host = h;
+        output->name = name;
+        output->scale = 1;
+        output->proxy = wl_registry_bind(reg, name, &wl_output_interface, version < 2 ? version : 2);
+        if (!output->proxy) { free(output); return; }
+        wl_list_insert(h->host_outputs.prev, &output->link);
+        wl_output_add_listener(output->proxy, &host_output_listener, output);
     }
 }
 
 static void host_registry_global_remove(void *data, struct wl_registry *reg, uint32_t name) {
-    (void)data; (void)reg; (void)name;
+    (void)reg;
+    WmwlHost *h = data;
+    ParentOutput *output;
+    wl_list_for_each(output, &h->host_outputs, link) {
+        if (output->name != name) continue;
+        parent_output_destroy(output);
+        host_refresh_scale(h);
+        return;
+    }
 }
 
 static const struct wl_registry_listener host_registry_listener = {
@@ -1339,15 +1373,17 @@ static void host_output_mode(void *data, struct wl_output *o, uint32_t flags,
 
 static void host_output_done(void *data, struct wl_output *o) { (void)data; (void)o; }
 
-/* The parent output's scale seeds our output's scale: clients render at it.
- * The host window surface stays at buffer scale 1 (1 surface pixel = 1 raw
- * output framebuffer pixel) so parent pointer/touch coordinates map through
- * the output transform/scale projection instead of being pre-divided. */
-static void host_output_scale(void *data, struct wl_output *o, int32_t factor) {
-    (void)o;
-    WmwlHost *h = data;
-    if (factor < 1) factor = 1;
-    if (factor > INT32_MAX / 1000) return;
+/* Use the largest scale on outputs intersecting the nested window. Seed
+ * from the first output before mapping. Between leave and enter, retain
+ * the previous scale so crossing a gap does not resize the workspace. */
+static void host_refresh_scale(WmwlHost *h) {
+    ParentOutput *output;
+    int32_t factor = 0;
+    wl_list_for_each(output, &h->host_outputs, link) {
+        if (!h->host_surface) { factor = output->scale; break; }
+        if (output->entered && output->scale > factor) factor = output->scale;
+    }
+    if (!factor) return;
     if (factor * 1000 == h->scale_milli) return;
     h->scale_milli = factor * 1000;
     h->scale = factor;
@@ -1370,6 +1406,41 @@ static void host_output_scale(void *data, struct wl_output *o, int32_t factor) {
     push_event(h, ev);
     mark_dirty(h);
 }
+
+static void host_output_scale(void *data, struct wl_output *proxy, int32_t factor) {
+    (void)proxy;
+    ParentOutput *output = data;
+    if (factor < 1 || factor > WM_MAX_OUTPUT_SCALE) return;
+    output->scale = factor;
+    host_refresh_scale(output->host);
+}
+
+/* Other users of the same display (e.g. EGL) can bind their own output
+ * proxies. Never interpret another listener's user data as ParentOutput. */
+static void host_surface_membership(WmwlHost *h, struct wl_output *proxy, int entered) {
+    ParentOutput *output;
+    wl_list_for_each(output, &h->host_outputs, link) {
+        if (output->proxy != proxy) continue;
+        output->entered = entered;
+        host_refresh_scale(h);
+        return;
+    }
+}
+
+static void host_surface_enter(void *data, struct wl_surface *surface, struct wl_output *proxy) {
+    (void)surface;
+    host_surface_membership(data, proxy, 1);
+}
+
+static void host_surface_leave(void *data, struct wl_surface *surface, struct wl_output *proxy) {
+    (void)surface;
+    host_surface_membership(data, proxy, 0);
+}
+
+static const struct wl_surface_listener host_surface_listener = {
+    .enter = host_surface_enter,
+    .leave = host_surface_leave,
+};
 
 static void host_output_name(void *data, struct wl_output *o, const char *name) { (void)data; (void)o; (void)name; }
 static void host_output_description(void *data, struct wl_output *o, const char *d) { (void)data; (void)o; (void)d; }
@@ -1533,6 +1604,7 @@ int host_connect(WmwlHost *h) {
     xdg_wm_base_add_listener(h->host_xdg_wm_base, &host_xdg_wm_base_listener, h);
     h->host_surface = wl_compositor_create_surface(h->host_compositor);
     if (h->host_surface == NULL) return 0;
+    wl_surface_add_listener(h->host_surface, &host_surface_listener, h);
     h->host_xdg_surface = xdg_wm_base_get_xdg_surface(h->host_xdg_wm_base, h->host_surface);
     if (h->host_xdg_surface == NULL) return 0;
     xdg_surface_add_listener(h->host_xdg_surface, &host_xdg_surface_listener, h);
