@@ -653,7 +653,8 @@ struct WmwlSurface {
     uint32_t sub_cached_alpha_value;
     int sub_cached_content_pending;
     uint32_t sub_cached_content_value;
-    int sub_cached_fifo_set, sub_cached_fifo_wait;
+    int sub_cached_fifo_set;
+    uint64_t sub_cached_deadline;
 
     /* wl_surface.attach x/y or wl_surface.offset: pending for this commit,
      * attach_delta is the committed nonzero buffer delta (cursor hotspot
@@ -734,6 +735,11 @@ struct WmwlSurface {
     struct wl_resource *fifo_res;
     int fifo_set_pending, fifo_wait_pending, fifo_barrier;
     struct wl_resource *commit_timer_res;
+    /* The next request is independent of the already committed timer.
+     * Zero is a valid request (an immediate deadline). */
+    int timestamp_pending;
+    uint64_t pending_deadline;
+    uint32_t commit_waits;
     uint64_t commit_time_ns;
     int commit_timed;
     struct wl_event_source *commit_timer;
@@ -1980,6 +1986,7 @@ void surface_ext_surface_gone(WmwlSurface *s);
 int surface_ext_commit(WmwlSurface *s);
 void surface_ext_presented(WmwlSurface *s);
 void surface_apply_toplevel(WmwlSurface *s, int attached);
+void surface_apply_role(WmwlSurface *s, int attached);
 void presentation_present(WmwlHost *h);
 void xdg_outputs_update(WmwlHost *h);
 void output_heads_broadcast(WmwlHost *h);

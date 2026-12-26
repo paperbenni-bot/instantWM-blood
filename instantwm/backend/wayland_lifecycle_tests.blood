@@ -81,3 +81,105 @@ test "reachable toplevel commits respect withdrawal and remapping" {
     let space = spec.explore(.{ name: "toplevel_lifecycle" })
     assert space.is_exhausted() && space.states_len() == 5u64
 }
+
+// Exhaust the scheduling rules with no buffer and two distinct identities.
+// A queued zero is a withdrawal. The independent flags describe obligations
+// and are compared to the production mask after every edge.
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct HeldCommit {
+    pub shown: u32,
+    pub queued: u32,
+    pub fifo: bool,
+    pub timed: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum CommitAction {
+    Replace(u32, bool, bool, bool),
+    StateOnly,
+    Present,
+    Deadline,
+}
+
+@derive(std.Copy)
+pub struct CommitSchedule {}
+
+impl verify.Model<HeldCommit, CommitAction> for CommitSchedule {
+    fn init(_model: Self, mut out: Vec<HeldCommit>) {
+        out.push(HeldCommit { shown: 0, queued: 0, fifo: false, timed: false, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: HeldCommit, mut out: Vec<CommitAction>) {
+        for buffer in 0u32..3u32 {
+            for barrier in [false, true] {
+                for wait in [false, true] {
+                    for timed in [false, true] {
+                        out.push(CommitAction.Replace(buffer, barrier, wait, timed))
+                    }
+                }
+            }
+        }
+        out.push(.StateOnly)
+        out.push(.Present)
+        out.push(.Deadline)
+    }
+
+    fn step(_model: Self, state: HeldCommit, action: CommitAction) -> Option<HeldCommit> {
+        let mask = bool_to_flag(state.fifo) + 2u32 * bool_to_flag(state.timed)
+        let next = state
+        let actual = match action {
+            .Replace(buffer, barrier, wait, timed) => {
+                next.fifo = barrier && wait
+                next.timed = state.timed || timed
+                next.queued = buffer
+                let plan = commit_wait_plan(mask, WAIT_ATTACH, bool_to_flag(barrier),
+                    bool_to_flag(wait), bool_to_flag(next.timed))
+                let surface = CommitState.new(WM_ROLE_TOPLEVEL)
+                if state.shown != 0 {
+                    surface = commit_commit(commit_attach(surface, state.shown, 80, 60), false)
+                }
+                // A never-committed intermediate attach cannot be displayed.
+                surface = commit_attach(surface, 3, 10, 10)
+                surface = commit_commit(commit_attach(surface, buffer, 80, 60), plan != 0)
+                let held = next.fifo || next.timed
+                let visible = if held { state.shown } else { buffer }
+                next.shown = visible
+                let pending = if held { buffer } else { 0u32 }
+                if surface.buffer != visible || surface.pending_buffer != pending
+                    || surface.attach_pending || surface.held_prev != 0 { next.invalid = true }
+                plan
+            }
+            .StateOnly => commit_wait_plan(mask, WAIT_STATE_ONLY, 0, 0, bool_to_flag(state.timed)),
+            .Present => {
+                next.fifo = false
+                commit_wait_plan(mask, WAIT_PRESENTED, 0, 0, 0)
+            }
+            .Deadline => {
+                next.timed = false
+                commit_wait_plan(mask, WAIT_TIMER, 0, 0, 0)
+            }
+        }
+        if actual != bool_to_flag(next.fifo) + 2u32 * bool_to_flag(next.timed) {
+            next.invalid = true
+        }
+        if !next.fifo && !next.timed {
+            if mask != 0 { next.shown = next.queued }
+            next.queued = 0
+        }
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: HeldCommit, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant("commit", verify.FailureKind.Custom("held-buffer")))
+        }
+    }
+}
+
+test "commit waits retain the displayed buffer until both obligations clear" {
+    let spec = verify.spec<CommitSchedule, HeldCommit, CommitAction>(CommitSchedule {})
+    let space = spec.explore(.{ name: "commit_schedule" })
+    // Three idle states plus three wait combinations for every ordered pair.
+    assert space.is_exhausted() && space.states_len() == 30u64
+}

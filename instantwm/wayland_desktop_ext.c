@@ -99,7 +99,8 @@ static void surface_release_pending(WmwlSurface *s) {
         WmwlBuffer *old = s->buffer;
         s->buffer = NULL;
         if (old != NULL) buffer_drop_surface_ref(old, s);
-        surface_apply_toplevel(s, 1);
+        s->drawable = 0;
+        surface_apply_role(s, 1);
         mark_dirty(s->host);
         return;
     }
@@ -126,6 +127,7 @@ static void surface_release_pending(WmwlSurface *s) {
         s->bw = b->w;
         s->bh = b->h;
     }
+    surface_apply_role(s, 1);
     mark_dirty(s->host);
 }
 
@@ -158,8 +160,16 @@ void surface_ext_free(WmwlSurface *s) {
     }
 }
 
-static int pending_timed(WmwlSurface *s) {
-    return s->commit_timed && s->commit_time_ns > now_ns();
+/* Event values from backend/wayland_commit.blood. The host samples the
+ * clock and executes the transition against live buffer references. */
+enum { WAIT_ATTACH, WAIT_STATE_ONLY, WAIT_PRESENTED, WAIT_TIMER };
+extern uint32_t wmwl_commit_wait_plan(uint32_t previous, uint32_t event,
+    uint32_t barrier, uint32_t requested, uint32_t future);
+
+static void advance_wait(WmwlSurface *s, uint32_t event) {
+    if (!s->commit_waits) return;
+    s->commit_waits = wmwl_commit_wait_plan(s->commit_waits, event, 0, 0, 0);
+    if (!s->commit_waits) surface_release_pending(s);
 }
 
 static int commit_timer_cb(void *data);
@@ -294,43 +304,33 @@ int surface_ext_commit(WmwlSurface *s) {
         s->fifo_set_pending = 0;
     }
 
-    /* A re-attach of the buffer already on the surface (the fast path in
-     * surface_attach_req) leaves held_prev NULL. A first attach also has no
-     * held_prev; treating both alike is safe: there is no older content to
-     * protect, and a held commit then simply keeps the buffer attached. */
-    s->attach_same = s->attach_pending && s->held_prev == NULL
-                     && s->buffer != NULL && s->buffer->attached_to == s;
+    /* Consume the timestamp at commit, even when its deadline is still
+     * distant. A subsequent request belongs to a different commit. */
+    if (s->timestamp_pending) {
+        if (s->pending_deadline > s->commit_time_ns)
+            s->commit_time_ns = s->pending_deadline;
+        s->timestamp_pending = 0;
+    }
+    s->commit_timed = s->commit_time_ns && s->commit_time_ns > now_ns();
+    if (s->commit_timed) commit_timer_arm(s);
+    else s->commit_time_ns = 0;
 
-    int hold = 0;
-    if (s->fifo_wait_pending && s->fifo_barrier) hold = 1;
+    uint32_t previous = s->commit_waits;
+    s->commit_waits = wmwl_commit_wait_plan(previous,
+        s->attach_pending ? WAIT_ATTACH : WAIT_STATE_ONLY,
+        s->fifo_barrier, s->fifo_wait_pending, s->commit_timed);
     s->fifo_wait_pending = 0;
-    int timed = pending_timed(s);
-    if (timed) {
-        hold = 1;
-        commit_timer_arm(s);
-    } else if (s->commit_timed) {
-        /* Timestamp in the past (or now): the constraint is satisfied by
-         * this commit, so a later set_timestamp is allowed again. */
-        s->commit_timed = 0;
-        s->commit_time_ns = 0;
-    }
-    if (hold && s->attach_same) {
-        /* Keep the current buffer across the held commit: the buffer switch
-         * in surface_commit_req restores held_prev (pending_buffer then holds
-         * the buffer that never left the surface). */
+    if (previous && !s->commit_waits && !s->attach_pending)
+        surface_release_pending(s);
+    if (s->commit_waits && s->attach_pending && s->attach_same)
         s->held_prev = s->buffer;
-    }
-    return hold;
+    return s->commit_waits != 0;
 }
 
 /* After a present: a latching deadline passed, so the fifo condition clears. */
 void surface_ext_presented(WmwlSurface *s) {
-    int changed = 0;
-    if (s->fifo_barrier) {
-        s->fifo_barrier = 0;
-        changed = 1;
-    }
-    if (changed && !pending_timed(s)) surface_release_pending(s);
+    s->fifo_barrier = 0;
+    advance_wait(s, WAIT_PRESENTED);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -773,10 +773,7 @@ static int commit_timer_cb(void *data) {
     }
     s->commit_timed = 0;
     s->commit_time_ns = 0;
-    /* The timer only clears the commit-timing constraint. A fifo barrier can
-     * still hold the buffer: surface_ext_presented releases it once the
-     * barrier clears. */
-    if (!s->fifo_barrier) surface_release_pending(s);
+    advance_wait(s, WAIT_TIMER);
     mark_dirty(s->host);
     return 0;
 }
@@ -802,7 +799,7 @@ static void commit_timer_set_timestamp(struct wl_client *client, struct wl_resou
                                "tv_nsec out of range");
         return;
     }
-    if (s->commit_timed) {
+    if (s->timestamp_pending) {
         wl_resource_post_error(res, WP_COMMIT_TIMER_V1_ERROR_TIMESTAMP_EXISTS,
                                "timestamp already exists on the surface");
         return;
@@ -814,8 +811,8 @@ static void commit_timer_set_timestamp(struct wl_client *client, struct wl_resou
     } else {
         ns = sec * 1000000000ull + (uint64_t)tv_nsec;
     }
-    s->commit_time_ns = ns;
-    s->commit_timed = 1;
+    s->pending_deadline = ns;
+    s->timestamp_pending = 1;
 }
 
 static const struct wp_commit_timer_v1_interface commit_timer_impl = {

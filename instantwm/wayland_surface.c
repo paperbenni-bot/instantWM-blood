@@ -243,7 +243,7 @@ static void subsurface_clear_cached(WmwlSurface *s) {
     s->sub_cached_alpha_pending = 0;
     s->sub_cached_content_pending = 0;
     s->sub_cached_fifo_set = 0;
-    s->sub_cached_fifo_wait = 0;
+    s->sub_cached_deadline = 0;
     s->sub_cached_valid = 0;
     surface_release_uncommitted_buffer(s, cb);
 }
@@ -423,6 +423,8 @@ static void surface_destroy_req(struct wl_client *client, struct wl_resource *re
     wl_resource_destroy(res);
 }
 
+static void surface_assign_buffer(WmwlSurface *s, WmwlBuffer *nb);
+
 static void surface_attach_req(struct wl_client *client, struct wl_resource *res,
                                struct wl_resource *buffer, int32_t x, int32_t y) {
     (void)client;
@@ -456,52 +458,7 @@ static void surface_attach_req(struct wl_client *client, struct wl_resource *res
         if (old != NULL && old != nb) buffer_maybe_free_orphan(old);
         return;
     }
-    s->pending_detach = 0;
-    /* The buffer switch is finalized at commit: a fifo or commit-timing
-     * constraint may hold this commit, in which case the previous buffer is
-     * restored (see the surface_ext_commit block in surface_commit_req). */
-    if (s->held_prev != NULL) {
-        WmwlBuffer *old = s->held_prev;
-        s->held_prev = NULL;
-        buffer_drop_surface_ref(old, s);
-    }
-    if (s->pending_buffer != NULL) {
-        WmwlBuffer *old = s->pending_buffer;
-        s->pending_buffer = NULL;
-        buffer_drop_surface_ref(old, s);
-    }
-    if (nb != NULL && s->buffer == nb) {
-        /* Single-buffered clients (GTK4, ghostty) re-attach the buffer that
-         * is already current every frame. Moving it to held_prev would
-         * release it at commit while it is still on screen; the client then
-         * destroys it and the surface keeps a dangling pointer. */
-        s->attach_pending = 1;
-        NESTED_DEBUG("attach reuse surface=%u\n", (unsigned)s->id);
-        mark_dirty(s->host);
-        return;
-    }
-    s->held_prev = s->buffer;
-    s->buffer = NULL;
-    s->drawable = 0;
-    if (buffer != NULL) {
-        WmwlBuffer *b = nb;
-        if (b != NULL) {
-            s->buffer = b;
-            b->busy = 1;
-            b->attached_to = s;
-            b->tex_valid = 0;
-            if (b->kind == WM_BUF_SOLID) {
-                /* The buffer has no intrinsic size; the surface rectangle is
-                 * authoritative and refreshed at draw time. */
-                s->bw = 1;
-                s->bh = 1;
-            } else {
-                s->bw = b->w;
-                s->bh = b->h;
-            }
-        }
-    }
-    s->attach_pending = 1;
+    surface_assign_buffer(s, nb);
     mark_dirty(s->host);
 }
 
@@ -746,23 +703,29 @@ static void layer_surface_place(WmwlSurface *s) {    WmwlHost *h = s->host;
     s->sy = layer_clamp_coord(y);
 }
 
-/* Apply a pending/committed buffer attach to the current surface fields
- * (same transition as the legacy surface_attach_req fast path). */
+/* Root and synchronized child attaches share one staging path. A second
+ * attach before commit replaces only the staged buffer. The original
+ * content must still be available if the commit is delayed. */
 static void surface_assign_buffer(WmwlSurface *s, WmwlBuffer *nb) {
-    if (s->held_prev != NULL) {
-        WmwlBuffer *old = s->held_prev;
-        s->held_prev = NULL;
-        buffer_drop_surface_ref(old, s);
-    }
+    s->pending_detach = 0;
     if (s->pending_buffer != NULL) {
         WmwlBuffer *old = s->pending_buffer;
         s->pending_buffer = NULL;
-        buffer_drop_surface_ref(old, s);
+        if (old != s->buffer && old != nb) buffer_drop_surface_ref(old, s);
     }
-    if (nb != NULL && s->buffer == nb) {
-        s->attach_pending = 1;
-        return;
+    if (s->attach_pending && !s->attach_same) {
+        WmwlBuffer *staged = s->buffer;
+        s->buffer = s->held_prev;
+        s->held_prev = NULL;
+        if (staged && staged != nb) buffer_drop_surface_ref(staged, s);
+        if (s->buffer) {
+            s->bw = s->buffer->kind == WM_BUF_SOLID ? 1 : s->buffer->w;
+            s->bh = s->buffer->kind == WM_BUF_SOLID ? 1 : s->buffer->h;
+        }
     }
+    s->attach_pending = 1;
+    s->attach_same = nb != NULL && s->buffer == nb;
+    if (s->attach_same) return;
     s->held_prev = s->buffer;
     s->buffer = NULL;
     s->drawable = 0;
@@ -779,7 +742,6 @@ static void surface_assign_buffer(WmwlSurface *s, WmwlBuffer *nb) {
             s->bh = nb->h;
         }
     }
-    s->attach_pending = 1;
 }
 
 /* Action ABI from backend/wayland_commit.blood. */
@@ -829,6 +791,77 @@ void surface_apply_toplevel(WmwlSurface *s, int attached) {
         WmwlEvent ev = event_new(WM_EVENT_UNMAP_NOTIFY, s->id);
         ev.mode = 0;
         push_event(h, ev);
+    }
+}
+
+/* A held first buffer can make a popup or layer visible just as an
+ * immediate one can. Reuse the role transition without consuming staged
+ * state for the next commit. */
+void surface_apply_role(WmwlSurface *s, int attached) {
+    WmwlHost *h = s->host;
+    if (s->role == WM_ROLE_TOPLEVEL) {
+        surface_apply_toplevel(s, attached);
+    } else if (s->role == WM_ROLE_POPUP) {
+        if (s->input_popup_role) {
+            /* Input-method popup: compositor-positioned at the focused text
+             * input's cursor rectangle; shown iff the input method is active. */
+            if (s->buffer != NULL) {
+                s->sw = surface_logical_w(s);
+                s->sh = surface_logical_h(s);
+            }
+            text_input_popup_sync_surface(h, s);
+        } else {
+            if (!s->ever_committed) {
+                s->ever_committed = 1;
+                if (s->xdg_popup != NULL && s->xdg_surface != NULL) {
+                    popup_place(s);
+                    popup_configure_send(s);
+                }
+            }
+            if (s->buffer != NULL && !wl_list_empty(&s->link_popup)) {
+                /* already mapped */
+            } else if (s->buffer != NULL && s->configured) {
+                /* Append: a child popup is created after its parent, so it draws
+                 * on top (hit testing walks the list backwards). */
+                wl_list_insert(h->popups.prev, &s->link_popup);
+            }
+        }
+    } else if (s->role == WM_ROLE_LOCK) {
+        /* Lock surfaces are positioned by the compositor and drawn instead of
+         * the normal scene while the session is locked. */
+        if (s->buffer != NULL) {
+            s->sw = surface_logical_w(s);
+            s->sh = surface_logical_h(s);
+        }
+        mark_dirty(h);
+    } else if (s->role == WM_ROLE_LAYER) {
+        if (!s->layer_configured) {
+            /* compute the size to propose (overflow-safe for huge margins) */
+            int32_t w = s->sw;
+            int32_t ht = s->sh;
+            if (w <= 0) {
+                if ((s->anchor & 4u) && (s->anchor & 8u))
+                    w = layer_resolved_size(h->width, s->margin_left, s->margin_right);
+                else w = h->width > 0 ? h->width : 1;
+            }
+            if (ht <= 0) {
+                if ((s->anchor & 1u) && (s->anchor & 2u))
+                    ht = layer_resolved_size(h->height, s->margin_top, s->margin_bottom);
+                else ht = h->height > 0 ? h->height : 1;
+            }
+            if (w < 1) w = 1;
+            if (ht < 1) ht = 1;
+            s->sw = w;
+            s->sh = ht;
+            layer_surface_configure_send(s);
+        }
+        if (s->buffer != NULL && !s->layer_mapped) {
+            s->layer_mapped = 1;
+            layer_surface_place(s);
+            wl_list_insert(&h->layers[s->layer < 4u ? s->layer : 2u], &s->link_layer);
+        } else if (s->buffer == NULL && s->layer_mapped) {
+            layer_remove(s);
+        }
     }
 }
 
@@ -933,73 +966,9 @@ static void surface_commit_apply_now(WmwlSurface *s) {
     /* Layer-shell set_layer is double-buffered like the other surface state. */
     layer_surface_commit(s);
 
-    if (s->role == WM_ROLE_TOPLEVEL) {
-        int attached = s->attach_pending && !ext_hold;
-        if (ext_hold && s->attach_pending && s->pending_buffer == NULL)
-            s->pending_detach = 1;
-        surface_apply_toplevel(s, attached);
-    } else if (s->role == WM_ROLE_POPUP) {
-        if (s->input_popup_role) {
-            /* Input-method popup: compositor-positioned at the focused text
-             * input's cursor rectangle; shown iff the input method is active. */
-            if (s->buffer != NULL) {
-                s->sw = surface_logical_w(s);
-                s->sh = surface_logical_h(s);
-            }
-            text_input_popup_sync_surface(h, s);
-        } else {
-            if (!s->ever_committed) {
-                s->ever_committed = 1;
-                if (s->xdg_popup != NULL && s->xdg_surface != NULL) {
-                    popup_place(s);
-                    popup_configure_send(s);
-                }
-            }
-            if (s->buffer != NULL && !wl_list_empty(&s->link_popup)) {
-                /* already mapped */
-            } else if (s->buffer != NULL && s->configured) {
-                /* Append: a child popup is created after its parent, so it draws
-                 * on top (hit testing walks the list backwards). */
-                wl_list_insert(h->popups.prev, &s->link_popup);
-            }
-        }
-    } else if (s->role == WM_ROLE_LOCK) {
-        /* Lock surfaces are positioned by the compositor and drawn instead of
-         * the normal scene while the session is locked. */
-        if (s->buffer != NULL) {
-            s->sw = surface_logical_w(s);
-            s->sh = surface_logical_h(s);
-        }
-        mark_dirty(h);
-    } else if (s->role == WM_ROLE_LAYER) {
-        if (!s->layer_configured) {
-            /* compute the size to propose (overflow-safe for huge margins) */
-            int32_t w = s->sw;
-            int32_t ht = s->sh;
-            if (w <= 0) {
-                if ((s->anchor & 4u) && (s->anchor & 8u))
-                    w = layer_resolved_size(h->width, s->margin_left, s->margin_right);
-                else w = h->width > 0 ? h->width : 1;
-            }
-            if (ht <= 0) {
-                if ((s->anchor & 1u) && (s->anchor & 2u))
-                    ht = layer_resolved_size(h->height, s->margin_top, s->margin_bottom);
-                else ht = h->height > 0 ? h->height : 1;
-            }
-            if (w < 1) w = 1;
-            if (ht < 1) ht = 1;
-            s->sw = w;
-            s->sh = ht;
-            layer_surface_configure_send(s);
-        }
-        if (s->buffer != NULL && !s->layer_mapped) {
-            s->layer_mapped = 1;
-            layer_surface_place(s);
-            wl_list_insert(&h->layers[s->layer < 4u ? s->layer : 2u], &s->link_layer);
-        } else if (s->buffer == NULL && s->layer_mapped) {
-            layer_remove(s);
-        }
-    }
+    if (ext_hold && s->attach_pending && s->pending_buffer == NULL)
+        s->pending_detach = 1;
+    surface_apply_role(s, s->attach_pending && !ext_hold);
 
     /* xwayland_shell serials are double-buffered: applying one may complete
      * the association with an X11 window. */
@@ -1111,14 +1080,18 @@ static void surface_record_sync_commit(WmwlSurface *s) {
         s->sub_cached_content_value = s->content_type_pending_value;
         s->content_type_pending = 0;
     }
+    if (s->timestamp_pending) {
+        if (s->pending_deadline > s->sub_cached_deadline)
+            s->sub_cached_deadline = s->pending_deadline;
+        s->timestamp_pending = 0;
+    }
     if (s->fifo_set_pending) {
         s->sub_cached_fifo_set = 1;
         s->fifo_set_pending = 0;
     }
-    if (s->fifo_wait_pending) {
-        s->sub_cached_fifo_wait = 1;
-        s->fifo_wait_pending = 0;
-    }
+    /* wp_fifo_v1.wait_barrier is ignored for effectively synchronized
+     * subsurfaces. The parent commit controls their application. */
+    s->fifo_wait_pending = 0;
 }
 
 typedef struct WmwlPendingSave {
@@ -1137,7 +1110,8 @@ typedef struct WmwlPendingSave {
     uint32_t alpha_value;
     int content_pending;
     uint32_t content_value;
-    int fifo_set, fifo_wait;
+    int fifo_set, fifo_wait, timestamp_pending;
+    uint64_t pending_deadline;
 } WmwlPendingSave;
 
 static void surface_save_pending(WmwlSurface *s, WmwlPendingSave *sv) {
@@ -1173,6 +1147,9 @@ static void surface_save_pending(WmwlSurface *s, WmwlPendingSave *sv) {
     sv->alpha_value = s->alpha_pending_value;
     sv->content_pending = s->content_type_pending;
     sv->content_value = s->content_type_pending_value;
+    sv->timestamp_pending = s->timestamp_pending;
+    sv->pending_deadline = s->pending_deadline;
+    s->timestamp_pending = 0;
     sv->fifo_set = s->fifo_set_pending;
     sv->fifo_wait = s->fifo_wait_pending;
     /* Clear pending staging before loading cached state. */
@@ -1222,6 +1199,8 @@ static void surface_restore_pending(WmwlSurface *s, WmwlPendingSave *sv) {
     s->alpha_pending_value = sv->alpha_value;
     s->content_type_pending = sv->content_pending;
     s->content_type_pending_value = sv->content_value;
+    s->timestamp_pending = sv->timestamp_pending;
+    s->pending_deadline = sv->pending_deadline;
     s->fifo_set_pending = sv->fifo_set;
     s->fifo_wait_pending = sv->fifo_wait;
 }
@@ -1306,13 +1285,14 @@ static void surface_apply_sync_cache(WmwlSurface *s) {
         s->content_type_pending = 1;
         s->content_type_pending_value = s->sub_cached_content_value;
     }
+    if (s->sub_cached_deadline) {
+        s->timestamp_pending = 1;
+        s->pending_deadline = s->sub_cached_deadline;
+        s->sub_cached_deadline = 0;
+    }
     if (s->sub_cached_fifo_set) {
         s->sub_cached_fifo_set = 0;
         s->fifo_set_pending = 1;
-    }
-    if (s->sub_cached_fifo_wait) {
-        s->sub_cached_fifo_wait = 0;
-        s->fifo_wait_pending = 1;
     }
 
     surface_commit_apply_now(s);

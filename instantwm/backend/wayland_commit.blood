@@ -29,6 +29,29 @@ pub fn toplevel_commit_host(started: u32, requested: u32, mapped: u32, drawable:
     toplevel_commit_plan(started, requested, mapped, drawable, content, buffered, attached)
 }
 
+// FIFO and timer constraints belong to the held attachment. Setting a
+// barrier alone cannot block a timed buffer. A state-only commit preserves
+// the previous FIFO obligation. A replacement supplies a new wait request.
+pub const WAIT_ATTACH: u32 = 0
+pub const WAIT_STATE_ONLY: u32 = 1
+pub const WAIT_PRESENTED: u32 = 2
+pub const WAIT_TIMER: u32 = 3
+const WAIT_FIFO_BIT: u32 = 1
+const WAIT_TIME_BIT: u32 = 2
+
+@c_fn("wmwl_commit_wait_plan")
+pub fn commit_wait_host(previous: u32, event: u32, barrier: u32, requested: u32, future: u32) -> u32 {
+    commit_wait_plan(previous, event, barrier, requested, future)
+}
+
+pub fn commit_wait_plan(previous: u32, event: u32, barrier: u32, requested: u32, future: u32) -> u32 {
+    if event == WAIT_PRESENTED { return previous & WAIT_TIME_BIT }
+    if event == WAIT_TIMER { return previous & WAIT_FIFO_BIT }
+    let keep = event == WAIT_STATE_ONLY && (previous & WAIT_FIFO_BIT) != 0
+    let waits = if keep || (barrier != 0 && requested != 0) { WAIT_FIFO_BIT } else { 0u32 }
+    if future != 0 { waits | WAIT_TIME_BIT } else { waits }
+}
+
 /// Observable commit state of one surface. Mirrors WmwlCommitSnapshot in
 /// wayland_host.h field for field.
 ///
@@ -95,6 +118,7 @@ pub struct CommitState {
     pub held_prev: u32,
     pub pending_buffer: u32,
     pub attach_pending: bool,
+    pub attach_same: bool,
     pub ever_committed: bool,
     pub committed_content: bool,
     pub map_requested: bool,
@@ -142,7 +166,7 @@ pub struct CommitState {
 pub fn CommitState.new(role: u32) -> CommitState {
     CommitState {
         role, buffer: 0u32, held_prev: 0u32, pending_buffer: 0u32,
-        attach_pending: false, ever_committed: false, committed_content: false, map_requested: false,
+        attach_pending: false, attach_same: false, ever_committed: false, committed_content: false, map_requested: false,
         wm_mapped: false, drawable: false, configured: false,
         popup_configured: false, popup_listed: false, layer_mapped: false,
         layer_configured: false, xwl_serial_valid: false,
@@ -202,9 +226,15 @@ fn commit_logical_len(has_geometry: bool, geometry_len: i32, buffer_len: i32,
 /// held_prev and make the attached one current.
 pub fn commit_attach(s: CommitState, buf: u32, buf_w: i32, buf_h: i32) -> CommitState {
     let cur = s
+    if cur.attach_pending && !cur.attach_same {
+        cur.buffer = cur.held_prev
+        cur.bw = cur.held_w
+        cur.bh = cur.held_h
+    }
     cur.held_prev = 0u32
     cur.pending_buffer = 0u32
-    if buf != 0u32 && cur.buffer == buf {
+    cur.attach_same = buf != 0u32 && cur.buffer == buf
+    if cur.attach_same {
         cur.attach_pending = true
         return cur
     }
@@ -248,8 +278,7 @@ pub fn commit_commit(s: CommitState, ext_hold: bool) -> CommitState {
     }
     // surface_ext_commit: a held commit of the already-current buffer keeps
     // that buffer on screen (held_prev is seeded so the swap below keeps it).
-    let attach_same = cur.attach_pending && cur.held_prev == 0u32 && cur.buffer != 0u32
-    if ext_hold && attach_same {
+    if ext_hold && cur.attach_pending && cur.attach_same {
         cur.held_prev = cur.buffer
         cur.held_w = cur.bw
         cur.held_h = cur.bh

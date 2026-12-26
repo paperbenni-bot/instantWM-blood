@@ -743,12 +743,14 @@ void sync_surface_commit(WmwlSurface *s) {
         s->attach_pending = 0;
         return;
     }
-    if (s->attach_pending && !s->pending_acquire_set && s->buffer != NULL) {
+    WmwlBuffer *committed = s->pending_detach ? NULL :
+        (s->pending_buffer ? s->pending_buffer : s->buffer);
+    if (s->attach_pending && !s->pending_acquire_set && committed != NULL) {
         wl_resource_post_error(s->syncobj_res,
                                WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_ACQUIRE_POINT,
                                "buffer committed without acquire point");
     }
-    if (s->pending_acquire_set && s->buffer == NULL) {
+    if (s->pending_acquire_set && committed == NULL) {
         wl_resource_post_error(s->syncobj_res,
                                WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_BUFFER,
                                "acquire point without buffer");

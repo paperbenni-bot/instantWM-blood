@@ -3605,10 +3605,18 @@ int32_t wmwl_test_fifo(uint64_t handle) {
         bdata[i * 4 + 0] = 0; bdata[i * 4 + 1] = 255; bdata[i * 4 + 2] = 0; bdata[i * 4 + 3] = 255;
         cdata[i * 4 + 0] = 255; cdata[i * 4 + 1] = 255; cdata[i * 4 + 2] = 255; cdata[i * 4 + 3] = 255;
     }
+    /* The first attachment has no old content. FIFO must keep the
+     * surface empty until presentation, then expose the first buffer. */
+    wp_fifo_v1_set_barrier(fifo);
+    wp_fifo_v1_wait_barrier(fifo);
     wl_surface_attach(mw.surf, a, 0, 0);
     wl_surface_damage(mw.surf, 0, 0, 64, 64);
     wl_surface_commit(mw.surf);
     tc_pump(c, 6);
+    WmwlSurface *live = surface_by_id(h, mw.win);
+    if (!live || live->buffer || live->drawable || !live->pending_buffer) goto out;
+    surface_ext_presented(live);
+    if (!live->drawable || !live->buffer || live->pending_buffer) goto out;
     stage = 1;
     if (test_pixel_red(h, 10, 10) < 200) goto out;  /* red shown */
     /* fifo: set the barrier, then a commit that must wait for it */
@@ -3629,13 +3637,21 @@ int32_t wmwl_test_fifo(uint64_t handle) {
     uint64_t sec = when / 1000000000ull;
     wp_commit_timer_v1_set_timestamp(timer, (uint32_t)(sec >> 32), (uint32_t)sec,
                                     (uint32_t)(when % 1000000000ull));
+    /* A barrier without wait_barrier must not hold up the timer. The
+     * intermediate null attach must not discard the displayed green. */
+    wp_fifo_v1_set_barrier(fifo);
+    wl_surface_attach(mw.surf, NULL, 0, 0);
     wl_surface_attach(mw.surf, d, 0, 0);
     wl_surface_damage(mw.surf, 0, 0, 64, 64);
     wl_surface_commit(mw.surf);
     tc_pump(c, 6);
     stage = 4;
     if (test_pixel_red(h, 10, 10) > 60) goto out;   /* blue held: still green */
-    tc_pump_wait(c, 80);
+    /* A new uncommitted timestamp cannot affect the active timer. */
+    wp_commit_timer_v1_set_timestamp(timer, 0, 0, 0);
+    tc_pump(c, 3);
+    for (int i = 0; i < 4 && live->pending_buffer; i++) tc_pump_wait(c, 80);
+    if (!live->timestamp_pending || live->pending_buffer || !live->fifo_barrier) goto out;
     stage = 5;
     if (test_pixel_red(h, 10, 10) < 200) goto out;  /* blue now shown (R=255) */
 
@@ -4231,8 +4247,18 @@ int32_t wmwl_test_scene_build(uint64_t handle) {
     xdg_positioner_destroy(pos);
     wl_surface_commit(psurf);
     tc_pump(c, 12);
+    /* A delayed first popup buffer must join the scene at release. */
+    WmwlSurface *pending_popup = NULL, *candidate;
+    wl_list_for_each(candidate, &h->surfaces, link) {
+        if (candidate->role == WM_ROLE_POPUP) { pending_popup = candidate; break; }
+    }
+    if (!pending_popup) return 0;
+    pending_popup->fifo_barrier = 1;
+    pending_popup->fifo_wait_pending = 1;
     if (!tc_attach_commit(c, psurf, 16, 16)) return 0;
-    tc_pump(c, 4);
+    if (!pending_popup->pending_buffer || pending_popup->buffer ||
+        !wl_list_empty(&h->popups)) return 0;
+    surface_ext_presented(pending_popup);
     if (wl_list_empty(&h->popups)) return 0;
     /* Put the live popup across B's left border below every upper layer.
      * Assert the actual receiver independently of the snapshot model. */

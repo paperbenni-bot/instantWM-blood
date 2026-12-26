@@ -495,11 +495,20 @@ int32_t wmwl_test_subsurface_sync(uint64_t handle) {
     /* Pending position is also parent-state: it stays at (10,10) until the
      * root surface commits, then applies atomically with the cached buffer. */
     wl_subsurface_set_position(sub, 20, 15);
+    /* A synchronized child ignores FIFO waits. A timestamp staged for
+     * the following commit must survive application of this cached one. */
+    child_host->fifo_barrier = 1;
+    child_host->fifo_wait_pending = 1;
     wl_surface_commit(child);
     sub_pump(c, 4);
     if (child_host->sub_x != 0 || child_host->sub_y != 0) goto out;
+    child_host->timestamp_pending = 1;
+    child_host->pending_deadline = UINT64_MAX;
     sub_surface_commit(c, top.surface);
     stage = 3;
+    if (!child_host->timestamp_pending || child_host->commit_waits ||
+        child_host->pending_deadline != UINT64_MAX || child_host->fifo_wait_pending) goto out;
+    child_host->timestamp_pending = 0;
     if (!sub_capture(h, px, 200, 140)
         || !sub_px_is(px, 200, 25, 25, 255, 0, 0, 14)
         || !sub_px_is(px, 200, 15, 15, 0, 0, 255, 14))
