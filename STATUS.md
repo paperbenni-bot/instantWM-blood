@@ -96,13 +96,13 @@ give more detail by subsystem.
 
 ## Verification
 
-Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,592
+Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,595
 tests.
 
 | Engine | Passed | Failed | Refused |
 | --- | ---: | ---: | ---: |
-| VM | 1,033 | 0 | 559 |
-| Native release under Xvfb | 1,580 | 0 | 12 |
+| VM | 1,034 | 0 | 561 |
+| Native release under Xvfb | 1,583 | 0 | 12 |
 
 Every test passed on at least one engine. The refusal lists were disjoint
 and produced exit code 2. The [visibility model](instantwm/runtime/visibility_model_tests.blood)
@@ -121,7 +121,9 @@ with the first or last monitor selected. It checks the real reconciliation
 result before projecting it onto the next topology. The
 [RandR test](scripts/check_randr_resize.sh) changes modes twice on Xvfb.
 
-DRM and nested Wayland share the compositor dispatch and bar painter.
+DRM and nested Wayland share compositor dispatch, event translation,
+frame completion and the bar painter. The [backend checks](docs/BACKEND-CONFORMANCE.md)
+cover 120 event cases and 16 simulated DRM frame conditions.
 The headless DRM regression checks exclusive layer keyboard focus and
 Super+Enter delivery after the menu disconnects. The Weston check also
 launches instantmenu when installed. [Physical seat checks](docs/BACKLOG.md#physical-seat-acceptance)

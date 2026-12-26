@@ -8,11 +8,9 @@ production `Backend` layers, and the table below. `impl` means at least one laye
 in the production stack overrides the method; `noop` means inheriting the
 default body is deliberate and requires a reason.
 
-Production stacks:
-
-- **X11**: `X11Backend`
-- **Nested**: `WaylandBackend` + `WaylandInputPolicy` + `WaylandBackendPolicy`
-- **DRM**: `WaylandDrmBackend` + `WaylandInputPolicy` + `WaylandBackendPolicy`
+An `inert` method satisfies a required signature with an empty body or
+discarded arguments. This status requires a reason. The checker reads the
+actual layers around each `run_session` call in `session.blood`.
 
 | Method | X11 | Nested | DRM |
 | --- | --- | --- | --- |
@@ -20,14 +18,14 @@ Production stacks:
 | apply_input_config | noop: X11 input config is config-only like Rust | impl | impl |
 | apply_monitor_config | impl | impl | impl |
 | apply_visibility | impl | impl | impl |
-| begin_interactive | impl | impl | impl |
+| begin_interactive | impl | inert: WM drives interactive geometry via Configure | inert: WM drives interactive geometry via Configure |
 | create_bar | impl | impl | impl |
 | create_overlay | impl | impl | impl |
 | fd | impl | impl | impl |
 | flush | impl | impl | impl |
-| grab_bindings | impl | impl | impl |
+| grab_bindings | impl | inert: compositor matches incoming keys directly | inert: compositor matches incoming keys directly |
 | grab_drag_pointer | impl | noop: compositor owns all pointer events and set_cursor applies the drag shape | noop: compositor owns all pointer events and set_cursor applies the drag shape |
-| grab_server | impl | impl | impl |
+| grab_server | impl | inert: no X11 server freeze | inert: no X11 server freeze |
 | key_policy | noop: X server delivers keys directly and the runtime consumes bindings | impl | impl |
 | next_event | impl | impl | impl |
 | numlock_mask | impl | impl | impl |
@@ -48,8 +46,38 @@ Production stacks:
 | touch_pending | noop: no deferred touch host on standalone X11 | impl | impl |
 | touch_verdict | noop: no deferred touch host on standalone X11 | impl | impl |
 | ungrab_drag_pointer | impl | noop: compositor owns all pointer events; set_cursor restores the shape | noop: compositor owns all pointer events; set_cursor restores the shape |
-| ungrab_server | impl | impl | impl |
+| ungrab_server | impl | inert: no X11 server freeze to release | inert: no X11 server freeze to release |
 | window_protocol | noop: default X11 protocol is correct for pure X11 windows | impl | impl |
 
 Run `scripts/check_backend_conformance.py` whenever the `Backend` service or a
 production layer changes.
+
+## Behavioral coverage
+
+The checker compares the two Wayland method bodies after stripping comments
+and whitespace. Only event polling, file descriptors, flushing, screen and
+output queries, monitor configuration and input configuration may differ.
+It also checks direct calls for focus reconciliation, frame completion,
+VT switching, tap dragging and X11 RandR subscription. These are structural
+checks. A call in a dead branch can still satisfy them.
+
+- [Shared events](../instantwm/backend/event_parity_tests.blood) explores
+  20 common wire kinds, three target classes and two input variants. Both
+  production translators must return the same nonempty event, including its
+  payload. The model uses representative values and one activation message.
+- [Commit lifecycle](../instantwm/backend/wayland_lifecycle_tests.blood)
+  explores 30 states with replacement, state-only commits, deadlines and
+  eight flush conditions. The native DRM test compares attempted submissions,
+  presentations and remaining damage for all 16 combinations of seat,
+  damage, submission result and blocked work.
+- Native clients exercise presentation feedback, FIFO, timed commits and
+  releases through both flush paths. The synthetic DRM host replaces KMS
+  submission. Its layer-shell test also checks keyboard ownership and
+  Super+Enter after disconnect. Physical device checks live in the
+  [backlog](BACKLOG.md#physical-seat-acceptance).
+
+When adding a capability, specify its observable effect, the backends that
+own it, and one failure case. Use a shared implementation where possible.
+Exercise the production entry points from a native test whenever a model
+depends on C dispatch. New hardware or protocol features outside this
+contract require their own checks.

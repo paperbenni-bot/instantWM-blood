@@ -16,9 +16,14 @@ old OPEN or PARTIAL label.
   pending hides and reused window IDs. Exercise RandR on a running X server.
 - [x] Compare the single-pass resize handles with independent side searches
   and measure the 64-window benchmark.
+- [x] Check common event payloads, active session providers and frame
+  completion through both Wayland flush paths. See [coverage](BACKEND-CONFORMANCE.md).
 
 ## Physical seat acceptance
 
+- Check explicit sync and presentation timing with a real render node,
+  including multi-output flips. The synthetic host exercises the logical
+  submission boundary and cannot validate scanout timestamps.
 - Open the start and shutdown menus from the bar. Dismiss each without
   selecting an action, then open a terminal with Super+Enter. Check text
   and icons with an enlarged bar.
