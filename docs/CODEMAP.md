@@ -161,7 +161,7 @@ structs + prototypes), while implementations are split by subsystem:
 | `x11_draw.c` | Xft fonts, text decode/measure/draw, rect/image drawing, release |
 | `x11_randr.c` | RandR outputs/modes/CRTC apply |
 | `x11_tray.c` | XEmbed manager window/selection, live tray bridge |
-| `wayland_core.c` | display/socket setup, event loop, output bind, scene snapshot, hit test |
+| `wayland_core.c` | display/socket setup, shared host_pump_events and host_flush, output bind, scene snapshot, hit test |
 | `wayland_surface.c` | wl_surface/compositor/region, subcompositor/subsurfaces |
 | `wayland_xdg.c` | xdg-shell wm_base/surface/toplevel/popup/positioner |
 | `wayland_desktop.c` | layer-shell, idle inhibit/notify, session lock, screencopy |
@@ -170,7 +170,7 @@ structs + prototypes), while implementations are split by subsystem:
 | `wayland_input.c` | seat/keyboard/pointer/touch, key policy deferral, layer focus |
 | `wayland_input_ext.c` | relative pointer, pointer constraints/warp, keyboard-shortcuts inhibit, virtual keyboard/pointer, tablet |
 | `wayland_hostwin.c` | parent compositor connection + host window/cursor/seat/output listeners |
-| `wayland_render.c` | wl_shm buffers, GLES2 scene renderer, capture FBO |
+| `wayland_render.c` | wl_shm buffers, GLES2 scene renderer, shared frame_presented, capture FBO |
 | `wayland_bar.c` | bar overlay fonts/fallback/text/fill drawing |
 | `wayland_xwayland.c` | XWayland display reservation, XWM, xwayland-shell, clipboard bridge |
 | `wayland_dmabuf.c` | linux-dmabuf import/feedback, linux-drm-syncobj explicit sync |

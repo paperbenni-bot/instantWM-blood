@@ -660,8 +660,7 @@ static void sync_signal(WmwlHost *h, int handle, uint64_t point) {
 }
 
 int sync_surface_ready(WmwlSurface *s) {
-    if (!s->acquire_set) return 1;
-    return sync_point_ready(s->host, s->acquire_handle, s->acquire_point);
+    return !s->acquire_set || !s->acquire_blocked;
 }
 
 /* Signal a release point: the client's release timeline must advance whenever
@@ -678,6 +677,7 @@ static void sync_apply_pending(WmwlSurface *s) {
         s->acquire_handle = s->pending_acquire_handle;
         s->acquire_point = s->pending_acquire_point;
         s->acquire_set = 1;
+        s->acquire_blocked = 1;
         s->pending_acquire_handle = -1;
         s->pending_acquire_set = 0;
     }
@@ -691,7 +691,7 @@ static void sync_apply_pending(WmwlSurface *s) {
 }
 
 /* The kernel does not allow syncobj fds in epoll (EPERM), so readiness is
- * checked once per event-loop iteration instead (sync_pump from host_pump_events()): the
+ * checked once per event-loop iteration instead (sync_pump from host_flush): the
  * wait is a zero-timeout ioctl, and a ready acquire point marks the frame
  * dirty so the next flush presents it. */
 void sync_pump(WmwlHost *h) {
@@ -704,7 +704,12 @@ void sync_pump(WmwlHost *h) {
             (s->pending_acquire_set || s->pending_release_set)) {
             sync_apply_pending(s);
         }
-        if (s->acquire_set && sync_surface_ready(s)) mark_dirty(h);
+        /* A fence that signals during submission belongs to the next
+         * frame. Drawing, feedback and release must see the same answer. */
+        if (s->acquire_set) {
+            s->acquire_blocked = !sync_point_ready(h, s->acquire_handle, s->acquire_point);
+            if (!s->acquire_blocked) mark_dirty(h);
+        }
     }
 }
 

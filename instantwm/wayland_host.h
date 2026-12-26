@@ -685,6 +685,7 @@ struct WmwlSurface {
     int acquire_handle;       /* imported drm syncobj handle, -1 when unset */
     uint64_t acquire_point;
     int acquire_set;
+    int acquire_blocked; /* readiness sampled once before submission */
     int release_handle;
     uint64_t release_point;
     int release_set;
@@ -2108,7 +2109,7 @@ void buffer_drop_surface_ref(WmwlBuffer *b, WmwlSurface *s);
 /* One present completed: hand every still-attached buffer back to its client
  * exactly once. Shared by the nested/headless present path (render) and the
  * DRM backend's present loop. */
-void buffer_release_presented(WmwlHost *h);
+void frame_presented(WmwlHost *h);
 int shm_buffer_fits(size_t pool_size, int32_t offset, int32_t stride, int32_t height);
 void shm_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 int gl_init(WmwlHost *h);
@@ -2135,7 +2136,8 @@ void draw_surface_tree(WmwlHost *h, WmwlSurface *s);
  * single-pixel/viewport overrides), used by recursive hit testing. */
 void surface_render_size(WmwlSurface *s, int32_t *w, int32_t *h);
 void buffer_maybe_free_orphan(WmwlBuffer *b);
-void render(WmwlHost *h);
+int render(WmwlHost *h);
+int32_t host_flush(WmwlHost *h, int (*submit)(WmwlHost *));
 int32_t wmwl_capture_rgba(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t ht, uint8_t *out, size_t len);
 int32_t wmwl_test_shm_buffer_bounds(int32_t offset, int32_t stride, int32_t height, int32_t pool_size);
 int32_t wmwl_test_buffer_mode(int32_t kind, uint32_t format, uint32_t solid_argb);

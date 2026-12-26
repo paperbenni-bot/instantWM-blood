@@ -98,7 +98,7 @@ pub struct HeldCommit {
 pub enum CommitAction {
     Replace(u32, bool, bool, bool),
     StateOnly,
-    Present,
+    Flush(bool, bool, bool),
     Deadline,
 }
 
@@ -121,7 +121,13 @@ impl verify.Model<HeldCommit, CommitAction> for CommitSchedule {
             }
         }
         out.push(.StateOnly)
-        out.push(.Present)
+        for active in [false, true] {
+            for dirty in [false, true] {
+                for accepted in [false, true] {
+                    out.push(.Flush(active, dirty, accepted))
+                }
+            }
+        }
         out.push(.Deadline)
     }
 
@@ -151,9 +157,11 @@ impl verify.Model<HeldCommit, CommitAction> for CommitSchedule {
                 plan
             }
             .StateOnly => commit_wait_plan(mask, WAIT_STATE_ONLY, 0, 0, bool_to_flag(state.timed)),
-            .Present => {
-                next.fifo = false
-                commit_wait_plan(mask, WAIT_PRESENTED, 0, 0, 0)
+            .Flush(active, dirty, accepted) => {
+                let frame = frame_contract(active, dirty, accepted, false)
+                if active && dirty && accepted { next.fifo = false }
+                if frame.presented { commit_wait_plan(mask, WAIT_PRESENTED, 0, 0, 0) }
+                else { mask }
             }
             .Deadline => {
                 next.timed = false
@@ -182,4 +190,66 @@ test "commit waits retain the displayed buffer until both obligations clear" {
     let space = spec.explore(.{ name: "commit_schedule" })
     // Three idle states plus three wait combinations for every ordered pair.
     assert space.is_exhausted() && space.states_len() == 30u64
+}
+
+// Observable contract for one logical output frame. The native test below
+// checks both entry points. Only the kernel submission result is injected.
+@derive(std.Copy)
+pub struct FrameContract {
+    pub attempted: bool,
+    pub presented: bool,
+    pub retry: bool,
+}
+
+fn frame_contract(active: bool, dirty: bool, accepted: bool, blocked: bool) -> FrameContract {
+    let attempted = active && dirty
+    let presented = attempted && accepted
+    FrameContract { attempted, presented, retry: dirty && (!presented || blocked) }
+}
+
+extern service FrameTestHost {
+    fn probe(handle: u64, active: i32, dirty: i32, accepted: i32, blocked: i32,
+             mut observed: [i32]) -> i32 = "wmwl_test_drm_frame"
+    fn protocol(handle: u64, fifo: i32) -> i32 = "wmwl_test_drm_protocol_frame"
+}
+
+test "DRM flush matches the frame contract for all seat damage submission and retry states" {
+    provide { WlHost, DrmTouchTestHost, FrameTestHost } {
+        let handle = WlHost.open_headless(b"", 320, 240)
+        assert handle != 0
+        defer { WlHost.close(handle) }
+        assert DrmTouchTestHost.host_open() == handle
+        defer { DrmTouchTestHost.host_close() }
+        for state in 0u32..16u32 {
+            let active = state & 1 != 0
+            let dirty = state & 2 != 0
+            let accepted = state & 4 != 0
+            let blocked = state & 8 != 0
+            let expected = frame_contract(active, dirty, accepted, blocked)
+            let observed: [i32; 3] = [-1i32; 3]
+            assert FrameTestHost.probe(handle, bool_to_flag(active).to_i32(),
+                bool_to_flag(dirty).to_i32(), bool_to_flag(accepted).to_i32(),
+                bool_to_flag(blocked).to_i32(), mut observed) == 1
+            assert observed[0] == bool_to_flag(expected.attempted).to_i32()
+            assert observed[1] == bool_to_flag(expected.presented).to_i32()
+            assert observed[2] == bool_to_flag(expected.retry).to_i32()
+        }
+    }
+}
+
+test "DRM flush delivers Wayland feedback FIFO callbacks and buffer releases" {
+    provide { WlHost, DrmTouchTestHost, FrameTestHost } {
+        for fifo in [0i32, 1i32] {
+            let handle = WlHost.open_headless(b"", 320, 240)
+            assert handle != 0
+            defer { WlHost.close(handle) }
+            assert DrmTouchTestHost.host_open() == handle
+            defer { DrmTouchTestHost.host_close() }
+            let observed: [i32; 3] = [0i32; 3]
+            assert FrameTestHost.probe(handle, 1, 0, 1, 0, mut observed) == 1
+            let result = FrameTestHost.protocol(handle, fifo)
+            if result < 0 { return }
+            assert result == 1
+        }
+    }
 }

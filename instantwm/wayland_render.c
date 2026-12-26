@@ -967,7 +967,7 @@ void surface_render_size(WmwlSurface *s, int32_t *ow, int32_t *oh) {
 static void draw_surface_quad_at(WmwlHost *h, WmwlSurface *s, int32_t ox, int32_t oy,
                                  int32_t clip_x, int32_t clip_y, int32_t clip_w, int32_t clip_h,
                                  int has_clip) {
-    if (s->buffer == NULL) return;
+    if (s->buffer == NULL || !sync_surface_ready(s)) return;
     GLuint tex = buffer_texture(s->buffer);
     if (tex == 0) return;
     int32_t w = 1, ht = 1;
@@ -1393,44 +1393,34 @@ static void host_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
 
 static const struct wl_callback_listener host_frame_listener = { host_frame_done };
 
-/* One present completed: hand every still-attached buffer back to its client
- * exactly once (busy is the single release token). Shared by the nested and
- * headless present paths and the DRM backend's present loop so all obey the
- * same wl_buffer.release invariant. */
-void buffer_release_presented(WmwlHost *h) {
-    WmwlBuffer *b, *btmp;
-    wl_list_for_each_safe(b, btmp, &h->buffers, link) {
-        if (b->busy && b->attached_to != NULL && b->attached_to->buffer == b)
-            buffer_send_release(b);
+/* One logical frame across all outputs. Release only buffers from this
+ * frame, before lifting FIFO barriers can install next-frame attachments.
+ * A newly unblocked commit can mark the host dirty again. */
+void frame_presented(WmwlHost *h) {
+    h->dirty = h->sync_blocked;
+    h->sync_blocked = 0;
+    uint32_t time = now_ms();
+    /* Feedback observes the submitted generation, before FIFO advances. */
+    presentation_present(h);
+    WmwlSurface *s;
+    wl_list_for_each(s, &h->surfaces, link) {
+        sync_surface_presented(s);
+        if (s->acquire_set) {
+            mark_dirty(h);
+            continue;
+        }
+        surface_send_frame_done(s, time);
+        WmwlBuffer *buffer = s->buffer;
+        if (buffer && buffer != s->pending_buffer && buffer->attached_to == s && buffer->busy)
+            buffer_send_release(buffer);
+        surface_ext_presented(s);
     }
 }
 
-/* One logical present for one surface: answer frame callbacks, complete
- * explicit-sync acquire points and fifo/commit-timing barriers. */
-static void surface_present(WmwlSurface *s, uint32_t time_ms) {
-    surface_send_frame_done(s, time_ms);
-    if (s->fifo_barrier || s->pending_buffer != NULL || s->commit_timed)
-        NESTED_DEBUG("present surface=%u barrier=%d pending=%d timed=%d\n",
-                     (unsigned)s->id, s->fifo_barrier != 0,
-                     s->pending_buffer != NULL, s->commit_timed != 0);
-    sync_surface_presented(s);
-    surface_ext_presented(s);
-}
-
-void render(WmwlHost *h) {
-    if (h->host_display == NULL) {
-        /* Headless: no pixels, but frame callbacks still complete so hosted
-         * clients do not stall in tests. A logical present also satisfies
-         * explicit-sync points, fifo barriers, presentation feedback and
-         * buffer releases. */
-        WmwlSurface *s;
-        wl_list_for_each(s, &h->surfaces, link) surface_present(s, now_ms());
-        presentation_present(h);
-        buffer_release_presented(h);
-        h->dirty = 0;
-        return;
-    }
-    if (h->egl_surface == EGL_NO_SURFACE || !h->gl_ready) return;
+/* Headless submission is logical. A nested window must actually swap. */
+int render(WmwlHost *h) {
+    if (h->host_display == NULL) return 1;
+    if (h->egl_surface == EGL_NO_SURFACE || !h->gl_ready) return 0;
 
     uint64_t now = now_ns();
     /* At most one frame in flight: the parent's frame callback paces us, so
@@ -1440,12 +1430,12 @@ void render(WmwlHost *h) {
      * pacing. */
     if (!h->tearing_async) {
         if (h->host_frame_pending) {
-            if (now - h->host_frame_requested_ns < WM_HOST_FRAME_TIMEOUT_NS) return;
+            if (now - h->host_frame_requested_ns < WM_HOST_FRAME_TIMEOUT_NS) return 0;
             h->host_frame_pending = 0; /* callback lost: do not stall forever */
         }
         /* Rate limit even without callbacks: a skipped frame stays dirty and
          * the next tick presents the latest state. */
-        if (h->last_present_ns != 0 && now - h->last_present_ns < WM_HOST_FRAME_NS / 2ull) return;
+        if (h->last_present_ns != 0 && now - h->last_present_ns < WM_HOST_FRAME_NS / 2ull) return 0;
     }
 
     /* The callback must be requested before the swap commits the surface. */
@@ -1460,22 +1450,14 @@ void render(WmwlHost *h) {
 
     render_scene(h, CURSOR_PASS_CLIENT);
 
-    eglSwapBuffers(h->egl_display, h->egl_surface);
-    h->last_present_ns = now;
-
-    int blocked = h->sync_blocked;
-    h->sync_blocked = 0;
-    WmwlSurface *s;
-    wl_list_for_each(s, &h->surfaces, link) {
-        /* A presented frame satisfies the explicit-sync points it carried and
-         * clears fifo barriers (a latching deadline passed). */
-        surface_present(s, now_ms());
+    if (!eglSwapBuffers(h->egl_display, h->egl_surface)) {
+        h->host_frame_pending = 0;
+        return 0;
     }
-    presentation_present(h);
-
-    buffer_release_presented(h);
-    h->dirty = blocked ? 1 : 0;
+    h->last_present_ns = now;
+    return 1;
 }
+
 int32_t wmwl_capture_rgba(uint64_t handle, int32_t x, int32_t y, int32_t w, int32_t ht,
                          uint8_t *out, size_t len) {
     WmwlHost *h = host_of(handle);

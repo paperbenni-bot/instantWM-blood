@@ -377,7 +377,7 @@ static void presentation_bind(struct wl_client *client, void *data, uint32_t ver
     wp_presentation_send_clock_id(res, (uint32_t)CLOCK_MONOTONIC);
 }
 
-/* Send presented to every queued feedback of every surface. Called after a
+/* Answer feedback belonging to the submitted commit. Called after a
  * frame was presented (never from the capture path). */
 void presentation_present(WmwlHost *h) {
     struct timespec ts;
@@ -386,8 +386,10 @@ void presentation_present(WmwlHost *h) {
     uint32_t seq = ++h->present_seq;
     WmwlSurface *s;
     wl_list_for_each(s, &h->surfaces, link) {
+        if (!sync_surface_ready(s) || s->commit_waits) continue;
         WmwlPresentFeedback *fb, *tmp;
         wl_list_for_each_safe(fb, tmp, &s->present_feedbacks, link) {
+            if (fb->commit_gen != s->commit_gen) continue;
             wp_presentation_feedback_send_presented(fb->resource,
                 (uint32_t)((uint64_t)ts.tv_sec >> 32), (uint32_t)ts.tv_sec,
                 (uint32_t)ts.tv_nsec, refresh,

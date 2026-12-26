@@ -264,6 +264,7 @@ typedef struct WmDrm {
     struct libinput *li;
     struct wl_event_source *li_source;
     int session_active;
+    int (*submit)(WmwlHost *);
     int devices_changed;
     uint8_t vt_keys[WM_KEY_STATE_CAP];
     uint32_t seat_event;
@@ -1636,9 +1637,9 @@ static void drm_restore_outputs(WmDrm *d) {
 
 /* --- render -------------------------------------------------------------- */
 
-static int drm_render(WmDrm *d) {
-    WmwlHost *h = &g_host;
-    if (!d->session_active || !h->gl_ready) return 0;
+static int drm_render(WmwlHost *h) {
+    WmDrm *d = &g_drm;
+    if (!h->gl_ready) return 0;
     int rendered = 0;
     for (int i = 0; i < d->out_count; i++) {
         WmDrmOut *o = &d->outs[i];
@@ -1669,12 +1670,6 @@ static int drm_render(WmDrm *d) {
         } else {
             gbm_surface_release_buffer(o->gbm, bo);
         }
-    }
-    h->dirty = 0;
-    if (rendered) {
-        WmwlSurface *s;
-        wl_list_for_each(s, &h->surfaces, link) surface_send_frame_done(s, now_ms());
-        buffer_release_presented(h);
     }
     return rendered;
 }
@@ -2530,6 +2525,7 @@ uint64_t wmwl_drm_open(const uint8_t *seat_name, size_t seat_len) {
     WmwlHost *h = &g_host;
     memset(d, 0, sizeof *d);
     d->open = 1;
+    d->submit = drm_render;
     d->drm_fd = -1;
     d->egl_display = EGL_NO_DISPLAY;
     d->egl_context = EGL_NO_CONTEXT;
@@ -2615,19 +2611,21 @@ int32_t wmwl_drm_fd(uint64_t handle) {
 int32_t wmwl_drm_flush(uint64_t handle) {
     WmDrm *d = drm_of(handle);
     if (d == NULL) return 0;
-    if (d->session_active && (g_host.dirty != 0)) drm_render(d);
-    wl_display_flush_clients(g_host.display);
-    return 1;
+    WmwlHost *h = host_of(handle);
+    if (!h) return 0;
+    if (!d->session_active) {
+        wl_display_flush_clients(h->display);
+        return 1;
+    }
+    return host_flush(h, d->submit);
 }
 
 int32_t wmwl_drm_poll_event(uint64_t handle, WmwlEvent *ev) {
     WmDrm *d = drm_of(handle);
     if (d == NULL || ev == NULL) return 0;
     WmwlHost *h = &g_host;
-    /* Bounded pump: one event-loop round (all fd sources), then at most one
-     * frame, then one queued event. Never loops on pending flips. */
+    /* Render once at runtime flush, after the queued input is applied. */
     host_pump_events(h);
-    if (d->session_active && (h->dirty != 0)) drm_render(d);
     if (d->seat_event || d->hotplug_pending) return -2; /* drain before popping input */
     if (d->devices_changed) {
         d->devices_changed = 0;
@@ -3144,9 +3142,39 @@ static WmDrmTouchDevice drm_test_touch_device_of(void) {
     return dev;
 }
 
+/* Replace only KMS submission. Keep the real DRM flush path, protocol
+ * objects and damage accounting so native tests can observe completion. */
+static int test_submit_ok, test_submit_blocked, test_submit_calls;
+static int test_submit_frame(WmwlHost *h) {
+    test_submit_calls++;
+    h->sync_blocked = test_submit_blocked;
+    return test_submit_ok;
+}
+
+int32_t wmwl_test_drm_frame(uint64_t handle, int32_t active, int32_t dirty,
+                            int32_t accepted, int32_t blocked, int32_t *out, size_t count) {
+    WmwlHost *h = host_of(handle);
+    if (!h || !g_test_drm_active || !out || count < 3) return 0;
+    g_test_drm.session_active = active;
+    test_submit_ok = accepted;
+    test_submit_blocked = blocked;
+    test_submit_calls = 0;
+    h->dirty = dirty;
+    h->sync_blocked = 0;
+    uint32_t before = h->present_seq;
+    if (!wmwl_drm_flush(handle)) return 0;
+    out[0] = test_submit_calls;
+    out[1] = h->present_seq - before;
+    out[2] = h->dirty;
+    return 1;
+}
+
 uint64_t wmwl_test_drm_touch_host_open(void) {
     memset(&g_test_drm, 0, sizeof g_test_drm);
     g_test_drm.open = 1;
+    g_test_drm.submit = test_submit_frame;
+    test_submit_ok = 1;
+    test_submit_blocked = 0;
     g_test_drm.lid = 0;
     g_test_drm_active = 1;
     memset(&g_test_touch_dev, 0, sizeof g_test_touch_dev);

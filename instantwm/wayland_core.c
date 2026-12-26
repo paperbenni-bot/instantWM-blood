@@ -940,7 +940,12 @@ int32_t wmwl_fd(uint64_t handle) {
 }
 
 int32_t wmwl_flush(uint64_t handle) {
-    WmwlHost *h = host_of(handle);
+    return host_flush(host_of(handle), render);
+}
+
+/* Both display transports perform the same protocol work. Only submitting
+ * pixels differs. Pacing, an inactive VT or a failed swap leave damage live. */
+int32_t host_flush(WmwlHost *h, int (*submit)(WmwlHost *)) {
     if (h == NULL) return 0;
     wmwl_activation_tokens_prune(h);
     /* Wake the frame for explicit-sync points the client's GPU has finished. */
@@ -948,7 +953,7 @@ int32_t wmwl_flush(uint64_t handle) {
     toplevel_icon_sync(h);
     toplevel_drag_sync(h);
     cursor_surface_sync(h, 1);
-    if (h->dirty) render(h);
+    if (h->dirty && submit(h)) frame_presented(h);
     wl_display_flush_clients(h->display);
     if (h->host_display != NULL) wl_display_flush(h->host_display);
     return 1;

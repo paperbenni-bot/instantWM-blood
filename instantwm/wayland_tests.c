@@ -3131,7 +3131,7 @@ static const struct wp_presentation_listener tp_clock_listener = {
     .clock_id = tp_clock_id,
 };
 
-int32_t wmwl_test_presentation(uint64_t handle) {
+static int32_t test_presentation_with_flush(uint64_t handle, int32_t (*flush)(uint64_t)) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
     TClient *c = tc_open(h);
@@ -3149,11 +3149,28 @@ int32_t wmwl_test_presentation(uint64_t handle) {
     if (buf == NULL) goto out;
     struct wp_presentation_feedback *fb = wp_presentation_feedback(pres, mw.surf);
     wp_presentation_feedback_add_listener(fb, &tp_listener, &p);
+    /* The feedback belongs to the next commit. An unrelated repaint and
+     * the frame that lifts its FIFO barrier must both leave it pending. */
+    tc_pump(c, 4);
+    mark_dirty(h);
+    flush(handle);
+    tc_pump(c, 4);
+    if (p.done || p.discarded) goto out;
+    struct wp_fifo_manager_v1 *fm = tc_bind(c, "wp_fifo_manager_v1", &wp_fifo_manager_v1_interface, 1);
+    if (!fm) goto out;
+    struct wp_fifo_v1 *fifo = wp_fifo_manager_v1_get_fifo(fm, mw.surf);
+    wp_fifo_v1_set_barrier(fifo);
+    wp_fifo_v1_wait_barrier(fifo);
     wl_surface_attach(mw.surf, buf, 0, 0);
     wl_surface_commit(mw.surf);
     tc_pump(c, 6);
-    wmwl_flush(handle);
+    flush(handle);
     tc_pump(c, 6);
+    if (p.done || p.discarded || !h->dirty) goto out;
+    flush(handle);
+    tc_pump(c, 6);
+    wp_fifo_v1_destroy(fifo);
+    wp_fifo_manager_v1_destroy(fm);
     /* The protocol's clock id event uses CLOCK_MONOTONIC's value. */
     if (p.done && !p.discarded && p.refresh > 0 && p.clock == (uint32_t)CLOCK_MONOTONIC) rc = 1;
     wl_buffer_destroy(buf);
@@ -3162,6 +3179,10 @@ out:
     tc_map_win_destroy(&mw);
     tc_close(c);
     return rc;
+}
+
+int32_t wmwl_test_presentation(uint64_t handle) {
+    return test_presentation_with_flush(handle, wmwl_flush);
 }
 
 int32_t wmwl_test_viewport(uint64_t handle) {
@@ -3589,7 +3610,7 @@ static uint8_t test_pixel_blue(WmwlHost *h, int32_t x, int32_t y) {
     return b;
 }
 
-int32_t wmwl_test_fifo(uint64_t handle) {
+static int32_t test_fifo_with_flush(uint64_t handle, int32_t (*flush)(uint64_t)) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
     TClient *c = tc_open(h);
@@ -3638,7 +3659,10 @@ int32_t wmwl_test_fifo(uint64_t handle) {
     tc_pump(c, 6);
     WmwlSurface *live = surface_by_id(h, mw.win);
     if (!live || live->buffer || live->drawable || !live->pending_buffer) goto out;
-    surface_ext_presented(live);
+    flush(handle);
+    /* Advancing the barrier installs the next frame, which still needs
+     * submission and must retain its release token until that happens. */
+    if (!h->dirty || rel_a != 0) goto out;
     if (!live->drawable || !live->buffer || live->pending_buffer) goto out;
     stage = 1;
     if (test_pixel_red(h, 10, 10) < 200) goto out;  /* red shown */
@@ -3651,7 +3675,7 @@ int32_t wmwl_test_fifo(uint64_t handle) {
     tc_pump(c, 6);
     stage = 2;
     if (test_pixel_red(h, 10, 10) < 200) goto out;  /* green still held: red */
-    wmwl_flush(handle);                             /* a present clears the barrier */
+    flush(handle);                             /* a present clears the barrier */
     tc_pump(c, 4);
     stage = 3;
     if (test_pixel_red(h, 10, 10) > 60) goto out;   /* green now shown */
@@ -3683,7 +3707,7 @@ int32_t wmwl_test_fifo(uint64_t handle) {
     wl_surface_damage(mw.surf, 0, 0, 64, 64);
     wl_surface_commit(mw.surf);
     tc_pump(c, 4);
-    wmwl_flush(handle);
+    flush(handle);
     tc_pump(c, 2);
     stage = 6;
     if (rel_a != 2) goto out;   /* released at its first present and now again */
@@ -3692,7 +3716,7 @@ int32_t wmwl_test_fifo(uint64_t handle) {
     wl_surface_damage(mw.surf, 0, 0, 64, 64);
     wl_surface_commit(mw.surf);
     tc_pump(c, 4);
-    wmwl_flush(handle);
+    flush(handle);
     tc_pump(c, 2);
     stage = 7;
     if (rel_b != 2) goto out;
@@ -3707,7 +3731,7 @@ int32_t wmwl_test_fifo(uint64_t handle) {
     wl_surface_damage(mw.surf, 0, 0, 32, 24);
     wl_surface_commit(mw.surf);
     tc_pump(c, 4);
-    wmwl_flush(handle);
+    flush(handle);
     tc_pump(c, 2);
     stage = 8;
     if (rel_g != 1) goto out;
@@ -3721,13 +3745,13 @@ int32_t wmwl_test_fifo(uint64_t handle) {
     wl_surface_commit(mw.surf);
     wl_buffer_destroy(k);   /* resource gone while the surface still references it */
     tc_pump(c, 4);
-    wmwl_flush(handle);     /* must not touch the freed buffer */
+    flush(handle);     /* must not touch the freed buffer */
     tc_pump(c, 2);
     wl_surface_attach(mw.surf, a, 0, 0);
     wl_surface_damage(mw.surf, 0, 0, 64, 64);
     wl_surface_commit(mw.surf);
     tc_pump(c, 4);
-    wmwl_flush(handle);
+    flush(handle);
     tc_pump(c, 2);
     stage = 9;
     if (rel_a != 3) goto out;
@@ -3737,7 +3761,7 @@ int32_t wmwl_test_fifo(uint64_t handle) {
     wl_callback_add_listener(fcb, &tc_lifecycle_frame_listener, &frames);
     /* No commit: the request alone must still be answered at the next present. */
     tc_pump(c, 2);
-    wmwl_flush(handle);
+    flush(handle);
     tc_pump(c, 2);
     stage = 10;
     if (frames != 1) goto out;
@@ -3754,7 +3778,7 @@ int32_t wmwl_test_fifo(uint64_t handle) {
     stage = 11;
     if (rel_e != 0) goto out;       /* held until the timestamp */
     tc_pump_wait(c, 80);
-    wmwl_flush(handle);
+    flush(handle);
     tc_pump(c, 2);
     stage = 12;
     if (rel_e != 1) goto out;       /* timer fired and released it */
@@ -3769,7 +3793,7 @@ int32_t wmwl_test_fifo(uint64_t handle) {
     stage = 13;
     if (rel_f != 0) goto out;       /* held again */
     tc_pump_wait(c, 80);
-    wmwl_flush(handle);
+    flush(handle);
     tc_pump(c, 2);
     stage = 14;
     if (rel_f != 1) goto out;       /* the re-armed timer released it */
@@ -3820,11 +3844,21 @@ out:
     return rc;
 }
 
+int32_t wmwl_test_fifo(uint64_t handle) {
+    return test_fifo_with_flush(handle, wmwl_flush);
+}
+
 /* A client may destroy its wl_buffer while it is still the surface's current
  * content (XWayland does this on focus changes, which blanked the window's
  * pixels while the WM border stayed). The compositor must keep composing the
  * cached pixels until a replacement buffer is attached, and free the orphan
  * afterwards without touching freed memory. */
+extern int32_t wmwl_drm_flush(uint64_t handle);
+int32_t wmwl_test_drm_protocol_frame(uint64_t handle, int32_t fifo) {
+    return fifo ? test_fifo_with_flush(handle, wmwl_drm_flush)
+                : test_presentation_with_flush(handle, wmwl_drm_flush);
+}
+
 int32_t wmwl_test_orphan_buffer(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
