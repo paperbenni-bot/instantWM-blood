@@ -28,10 +28,7 @@
  *
  * TODO(hw): validate physical scanout and libinput delivery on a dedicated seat.
  * Known simplifications:
- * - one GPU: the card node is used for KMS, GBM and EGL (no split render GPU,
- *   unlike init/drm.rs which opens a separate render node);
- * - a reprobe (hotplug/resume) tears the outputs down and rebuilds them
- *   instead of reconciling heads in place (runtime/drm/topology.rs);
+ * - one EGL renderer, with blocking KMS submissions on secondary cards.
  * - the lid policy disables/enables whole outputs (drmModeSetCrtc), no
  *   per-head transaction machinery;
  * - libinput touch maps normalized coordinates through the per-device
@@ -48,6 +45,7 @@
 #include <limits.h>
 #include <math.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <poll.h>
@@ -57,6 +55,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <gbm.h>
+#include <drm_fourcc.h>
 #include <libseat.h>
 #include <libinput.h>
 #include <libudev.h>
@@ -156,7 +155,13 @@ typedef struct WmDrmCrtc {
     uint32_t p_crtc_x, p_crtc_y, p_crtc_w, p_crtc_h;
 } WmDrmCrtc;
 
+typedef struct WmDrmCard {
+    int fd, removed;
+    char path[PATH_MAX];
+} WmDrmCard;
+
 typedef struct WmDrmConn {
+    int fd, legacy, importable, displaylink;
     uint32_t id;
     uint32_t crtc_prop;
     uint32_t possible_crtcs;
@@ -171,12 +176,24 @@ typedef struct WmDrmConn {
 } WmDrmConn;
 
 typedef struct WmDrmFb {
+    int fd;
     struct gbm_surface *owner;
     struct gbm_bo *bo;
     uint32_t fb;
 } WmDrmFb;
 
+typedef struct WmDrmCopy {
+    uint32_t fb, handle, pitch;
+    size_t size;
+    void *pixels;
+} WmDrmCopy;
+
 typedef struct WmDrmOut {
+    int fd;
+    uint32_t route;
+    WmDrmCopy copies[2];
+    int current_copy;
+    uint8_t *readback;
     int in_use;
     int enabled;
     int dirty;
@@ -255,6 +272,9 @@ typedef struct WmDrm {
     struct udev_monitor *monitor;
     struct wl_event_source *monitor_source;
     int drm_fd;
+    int legacy;
+    WmDrmCard cards[WMDRM_MAX_OUTPUTS];
+    int card_count;
     char drm_path[PATH_MAX];
     struct gbm_device *gbm;
     EGLDisplay egl_display;
@@ -276,13 +296,13 @@ typedef struct WmDrm {
     int tablet_dev_count;
     WmDrmToolEntry tablet_tools[WMDRM_MAX_TABLET_TOOLS];
     int tablet_tool_count;
-    WmDrmDev devs[WMDRM_MAX_DEVICES];
+    WmDrmDev devs[WMDRM_MAX_DEVICES + 2 * WMDRM_MAX_OUTPUTS + 1];
     int dev_count;
     uint64_t input_generation; /* invalidate queued pad indices on removal */
     struct libinput_device *input_devs[WMDRM_MAX_DEVICES];
     int input_dev_count;
     WmDrmTouchConfig touch_cfg;
-    WmDrmCrtc crtcs[WMDRM_MAX_CRTCS];
+    WmDrmCrtc crtcs[WMDRM_MAX_CRTCS + WMDRM_MAX_OUTPUTS];
     int crtc_count;
     WmDrmConn conns[WMDRM_MAX_OUTPUTS];
     int conn_count;
@@ -381,7 +401,7 @@ static void drm_push_session_event(WmDrm *d, uint32_t kind) {
     else d->seat_event = kind;
 }
 
-/* Coalesce connector changes from the selected card. The Blood session
+/* Coalesce device and connector changes across the seat. The Blood session
  * state machine defers reprobes while another VT owns the seat. */
 static int drm_hotplug_dispatch(int fd, uint32_t mask, void *data) {
     (void)fd;
@@ -392,8 +412,14 @@ static int drm_hotplug_dispatch(int fd, uint32_t mask, void *data) {
     while ((device = udev_monitor_receive_device(d->monitor)) != NULL) {
         const char *node = udev_device_get_devnode(device);
         const char *hotplug = udev_device_get_property_value(device, "HOTPLUG");
-        if (node && strcmp(node, d->drm_path) == 0 && hotplug && strcmp(hotplug, "1") == 0)
-            changed = 1;
+        const char *action = udev_device_get_action(device);
+        if (hotplug && !strcmp(hotplug, "1")) changed = 1;
+        if (node && action && !strncmp(node, "/dev/dri/card", 13)) {
+            if (!strcmp(action, "add") || !strcmp(action, "remove")) changed = 1;
+            if (!strcmp(action, "remove"))
+                for (int i = 0; i < d->card_count; ++i)
+                    if (!strcmp(node, d->cards[i].path)) d->cards[i].removed = 1;
+        }
         udev_device_unref(device);
     }
     if (changed) drm_push_session_event(d, WMDRM_SESSION_EVENT_HOTPLUG);
@@ -485,7 +511,7 @@ static int drm_seat_dispatch(int fd, uint32_t mask, void *data) {
 /* --- device tracking (seat-owned fds) ------------------------------------ */
 
 static void drm_track_dev(WmDrm *d, int fd, int device_id) {
-    if (d->dev_count >= WMDRM_MAX_DEVICES) return;
+    if ((size_t)d->dev_count >= sizeof d->devs / sizeof d->devs[0]) return;
     d->devs[d->dev_count].fd = fd;
     d->devs[d->dev_count].device_id = device_id;
     d->dev_count++;
@@ -507,6 +533,7 @@ static void drm_untrack_dev(WmDrm *d, int fd) {
 
 /* Open /dev/dri/cardN through the seat (the seat grants DRM master on the VT). */
 static int drm_open_node(WmDrm *d, const char *path) {
+    if ((size_t)d->dev_count >= sizeof d->devs / sizeof d->devs[0]) return -1;
     int fd = -1;
     int id = libseat_open_device(d->seat, path, &fd);
     if (id < 0 || fd < 0) return -1;
@@ -519,8 +546,9 @@ static void drm_close_node(WmDrm *d, int fd) {
     if (i < 0) return;
     int id = d->devs[i].device_id;
     drm_untrack_dev(d, fd);
-    /* libseat closes the fd itself. */
+    /* libseat releases the seat-side device ID. Its caller owns the fd. */
     if (d->seat != NULL) libseat_close_device(d->seat, id);
+    close(fd);
 }
 
 /* --- lid switch helpers -------------------------------------------------- */
@@ -602,6 +630,7 @@ static int drm_li_open(const char *path, int flags, void *data) {
     (void)flags;
     WmDrm *d = data;
     if (d->seat == NULL) return -1;
+    if ((size_t)d->dev_count >= sizeof d->devs / sizeof d->devs[0]) return -1;
     int fd = -1;
     int id = libseat_open_device(d->seat, path, &fd);
     if (id < 0 || fd < 0) return -1;
@@ -1324,7 +1353,7 @@ static void drm_match_crtcs(WmDrm *d) {
     for (int i = 0; i < d->conn_count; i++) {
         uint32_t mask = 0u;
         for (int k = 0; k < d->crtc_count; k++) {
-            if (d->crtcs[k].plane_id && (d->conns[i].possible_crtcs & (1u << d->crtcs[k].index)) != 0u) {
+            if ((d->legacy || d->crtcs[k].plane_id) && (d->conns[i].possible_crtcs & (1u << d->crtcs[k].index)) != 0u) {
                 mask |= 1u << k;
             }
         }
@@ -1338,10 +1367,15 @@ static void drm_match_crtcs(WmDrm *d) {
     for (int i = 0; i < d->conn_count; i++) d->conns[i].crtc_index = out[i];
 }
 
+enum { DRM_LOCAL, DRM_PRIME, DRM_COPY };
+extern uint32_t wmwl_drm_transfer_route(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+extern uint32_t wmwl_drm_same_head(int32_t, int32_t, uint32_t, uint32_t);
+
 static int drm_previous_controller(const WmDrm *old, const WmDrm *next, uint32_t connector) {
     for (int i = 0; old && i < old->out_count; ++i) {
         const WmDrmOut *output = &old->outs[i];
-        if (old->conns[output->conn_index].id != connector) continue;
+        if (!wmwl_drm_same_head(next->drm_fd, output->fd, connector,
+                                 old->conns[output->conn_index].id)) continue;
         uint32_t id = old->crtcs[output->crtc_index].id;
         for (int k = 0; k < next->crtc_count; ++k)
             if (next->crtcs[k].id == id) return k;
@@ -1375,6 +1409,8 @@ static int drm_discover(WmDrm *d, const WmDrm *old) {
         }
         WmDrmConn *c = &d->conns[d->conn_count];
         memset(c, 0, sizeof *c);
+        c->fd = d->drm_fd;
+        c->legacy = d->legacy;
         c->id = conn->connector_id;
         uint64_t non_desktop = 0;
         drm_prop_id(d->drm_fd, c->id, DRM_MODE_OBJECT_CONNECTOR, "non-desktop", &non_desktop);
@@ -1407,7 +1443,7 @@ static int drm_discover(WmDrm *d, const WmDrm *old) {
         }
     }
     drmModeFreeResources(res);
-    if (!drm_discover_planes(d)) return 0;
+    if (!d->legacy && !drm_discover_planes(d)) return 0;
     drm_match_crtcs(d);
     return 1; /* A successful probe may have no connected outputs. */
 }
@@ -1465,11 +1501,61 @@ static void drm_relayout(WmDrm *d) {
     g_host.height = d->height;
 }
 
+/* A copy head owns two local dumb buffers. A blocking commit releases the
+ * previous one before its next write, even on drivers without flip events. */
+static void drm_copy_destroy(int fd, WmDrmCopy *copy) {
+    if (copy->pixels) munmap(copy->pixels, copy->size);
+    if (copy->fb) drmModeRmFB(fd, copy->fb);
+    if (copy->handle) {
+        struct drm_mode_destroy_dumb destroy = { .handle = copy->handle };
+        drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+    }
+    *copy = (WmDrmCopy){0};
+}
+
+static int drm_copy_allocate(WmDrmOut *o, WmDrmCopy *copy) {
+    struct drm_mode_create_dumb create = { .width = o->width, .height = o->height, .bpp = 32 };
+    if (drmIoctl(o->fd, DRM_IOCTL_MODE_CREATE_DUMB, &create)) return 0;
+    copy->handle = create.handle;
+    copy->pitch = create.pitch;
+    copy->size = create.size;
+    struct drm_mode_map_dumb map = { .handle = create.handle };
+    if (create.size > SIZE_MAX || create.pitch < (uint64_t)o->width * 4 ||
+        create.size < (uint64_t)create.pitch * o->height ||
+        drmModeAddFB(o->fd, o->width, o->height, 24, 32, create.pitch, create.handle, &copy->fb) ||
+        drmIoctl(o->fd, DRM_IOCTL_MODE_MAP_DUMB, &map)) goto fail;
+    void *pixels = mmap(NULL, copy->size, PROT_READ | PROT_WRITE, MAP_SHARED, o->fd, map.offset);
+    if (pixels == MAP_FAILED) goto fail;
+    copy->pixels = pixels;
+    return 1;
+fail:
+    drm_copy_destroy(o->fd, copy);
+    return 0;
+}
+
+/* GLES reads RGBA from the bottom. KMS XRGB8888 starts at the top and
+ * the destination pitch can include padding. */
+static void drm_copy_pixels(WmDrmCopy *copy, const uint8_t *rgba, uint32_t width, uint32_t height) {
+    for (uint32_t y = 0; y < height; ++y) {
+        uint8_t *dst = (uint8_t *)copy->pixels + (size_t)y * copy->pitch;
+        const uint8_t *src = rgba + (size_t)(height - 1 - y) * width * 4;
+        for (uint32_t x = 0; x < width; ++x, src += 4, dst += 4) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+    }
+}
+
 static void drm_release_scanout(WmDrm *d, WmDrmOut *o) {
+    for (int i = 0; i < 2; ++i) drm_copy_destroy(o->fd, &o->copies[i]);
+    free(o->readback);
+    o->readback = NULL;
     WmwlHost *h = &g_host;
     for (int i = 0; i < d->fb_count;) {
         if (d->fbs[i].owner != o->gbm) { i++; continue; }
-        drmModeRmFB(d->drm_fd, d->fbs[i].fb);
+        drmModeRmFB(d->fbs[i].fd, d->fbs[i].fb);
         d->fbs[i] = d->fbs[--d->fb_count];
     }
     if (o->pending != NULL) { gbm_surface_release_buffer(o->gbm, o->pending); o->pending = NULL; }
@@ -1480,7 +1566,7 @@ static void drm_release_scanout(WmDrm *d, WmDrmOut *o) {
         o->egl = EGL_NO_SURFACE;
     }
     if (o->gbm != NULL) { gbm_surface_destroy(o->gbm); o->gbm = NULL; }
-    if (o->mode_blob != 0) { drmModeDestroyPropertyBlob(d->drm_fd, o->mode_blob); o->mode_blob = 0; }
+    if (o->mode_blob != 0) { drmModeDestroyPropertyBlob(o->fd, o->mode_blob); o->mode_blob = 0; }
 }
 
 static void drm_retire_outputs(WmDrm *d, uint32_t keep) {
@@ -1488,7 +1574,7 @@ static void drm_retire_outputs(WmDrm *d, uint32_t keep) {
         WmDrmOut *o = &d->outs[i];
         if (!o->in_use || (keep & (1u << i))) continue;
         if (o->crtc_index >= 0 && d->session_active)
-            drmModeSetCrtc(d->drm_fd, d->crtcs[o->crtc_index].id, 0, 0, 0, NULL, 0, NULL);
+            drmModeSetCrtc(o->fd, d->crtcs[o->crtc_index].id, 0, 0, 0, NULL, 0, NULL);
         drm_release_scanout(d, o);
         memset(o, 0, sizeof *o);
     }
@@ -1501,20 +1587,33 @@ static void drm_teardown_outputs(WmDrm *d) {
     drm_retire_outputs(d, 0);
     d->out_count = 0;
     for (int i = 0; i < d->fb_count; i++) {
-        if (d->fbs[i].fb != 0) drmModeRmFB(d->drm_fd, d->fbs[i].fb);
+        if (d->fbs[i].fb != 0) drmModeRmFB(d->fbs[i].fd, d->fbs[i].fb);
     }
     d->fb_count = 0;
+}
+
+static int drm_render_surface(WmDrm *d, WmDrmOut *o, uint32_t usage) {
+    o->gbm = gbm_surface_create(d->gbm, o->width, o->height, GBM_FORMAT_XRGB8888,
+                                GBM_BO_USE_RENDERING | usage);
+    if (!o->gbm) return 0;
+    o->egl = eglCreateWindowSurface(d->egl_display, d->egl_config, (EGLNativeWindowType)o->gbm, NULL);
+    if (o->egl != EGL_NO_SURFACE) return 1;
+    gbm_surface_destroy(o->gbm);
+    o->gbm = NULL;
+    return 0;
 }
 
 static int drm_allocate_scanout(WmDrm *d, WmDrmOut *o, drmModeModeInfo *mode) {
     o->width = mode->hdisplay;
     o->height = mode->vdisplay;
-    o->gbm = gbm_surface_create(d->gbm, o->width, o->height, GBM_FORMAT_XRGB8888,
-                                GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
-    if (!o->gbm) return 0;
-    o->egl = eglCreateWindowSurface(d->egl_display, d->egl_config, (EGLNativeWindowType)o->gbm, NULL);
-    if (o->egl == EGL_NO_SURFACE ||
-        drmModeCreatePropertyBlob(d->drm_fd, mode, sizeof *mode, &o->mode_blob) != 0) {
+    WmDrmConn *conn = &d->conns[o->conn_index];
+    o->fd = conn->fd;
+    int local = o->fd == d->drm_fd;
+    o->route = wmwl_drm_transfer_route(local, 1, conn->importable, conn->displaylink, 0);
+    if (o->route == DRM_PRIME && !drm_render_surface(d, o, GBM_BO_USE_LINEAR))
+        o->route = wmwl_drm_transfer_route(0, 0, conn->importable, conn->displaylink, 0);
+    if (!o->gbm && !drm_render_surface(d, o, local ? GBM_BO_USE_SCANOUT : 0)) return 0;
+    if (!conn->legacy && drmModeCreatePropertyBlob(o->fd, mode, sizeof *mode, &o->mode_blob) != 0) {
         drm_release_scanout(d, o);
         return 0;
     }
@@ -1532,8 +1631,9 @@ static int drm_borrow_scanout(WmDrm *next, int index, const WmDrm *old, uint32_t
         if (!output->in_use || (*keep & (1u << i))) continue;
         const WmDrmConn *prior = &old->conns[output->conn_index];
         const WmDrmCrtc *source = &old->crtcs[output->crtc_index];
-        if (prior->id != conn->id || prior->lessee || prior->non_desktop ||
-            source->id != controller->id || !source->plane_id ||
+        if (!wmwl_drm_same_head(conn->fd, output->fd, conn->id, prior->id) ||
+            prior->legacy != conn->legacy || prior->lessee || prior->non_desktop ||
+            source->id != controller->id || (!conn->legacy && !source->plane_id) ||
             source->plane_id != controller->plane_id) continue;
         for (int m = 0; m < conn->mode_count; ++m) {
             if (memcmp(&prior->modes[prior->mode_index], &conn->modes[m], sizeof conn->modes[m])) continue;
@@ -1599,14 +1699,26 @@ static uint32_t drm_fb_for_bo(WmDrm *d, WmDrmOut *o, struct gbm_bo *bo) {
     uint32_t format = gbm_bo_get_format(bo);
     uint32_t w = gbm_bo_get_width(bo);
     uint32_t h = gbm_bo_get_height(bo);
+    if (o->route == DRM_PRIME) {
+        if (gbm_bo_get_plane_count(bo) != 1 || gbm_bo_get_offset(bo, 0) != 0) return 0;
+        uint64_t modifier = gbm_bo_get_modifier(bo);
+        if (modifier != DRM_FORMAT_MOD_LINEAR && modifier != DRM_FORMAT_MOD_INVALID) return 0;
+        int prime = gbm_bo_get_fd(bo);
+        if (prime < 0) return 0;
+        int result = drmPrimeFDToHandle(o->fd, prime, &handle);
+        close(prime);
+        if (result != 0) return 0;
+    }
     uint32_t handles[4] = { handle, 0, 0, 0 };
     uint32_t strides[4] = { stride, 0, 0, 0 };
     uint32_t offsets[4] = { 0, 0, 0, 0 };
     uint32_t fb = 0;
-    if (drmModeAddFB2(d->drm_fd, w, h, format, handles, strides, offsets, &fb, 0) != 0) {
-        /* Fallback for drivers without AddFB2 support. */
-        if (drmModeAddFB(d->drm_fd, w, h, 24, 32, stride, handle, &fb) != 0) return 0;
-    }
+    if (drmModeAddFB2(o->fd, w, h, format, handles, strides, offsets, &fb, 0) != 0 &&
+        drmModeAddFB(o->fd, w, h, 24, 32, stride, handle, &fb) != 0) fb = 0;
+    /* The framebuffer holds its own reference after AddFB. */
+    if (o->route == DRM_PRIME) drmCloseBufferHandle(o->fd, handle);
+    if (!fb) return 0;
+    d->fbs[d->fb_count].fd = o->fd;
     d->fbs[d->fb_count].owner = o->gbm;
     d->fbs[d->fb_count].bo = bo;
     d->fbs[d->fb_count].fb = fb;
@@ -1621,6 +1733,8 @@ static uint32_t drm_fb_for_bo(WmDrm *d, WmDrmOut *o, struct gbm_bo *bo) {
 static int drm_commit_output(WmDrm *d, WmDrmOut *o, uint32_t fb, int modeset) {
     WmDrmConn *c = &d->conns[o->conn_index];
     WmDrmCrtc *cr = &d->crtcs[o->crtc_index];
+    if (c->legacy)
+        return drmModeSetCrtc(o->fd, cr->id, fb, 0, 0, &c->id, 1, &c->modes[c->mode_index]) == 0;
     if (c->crtc_prop == 0 || cr->mode_prop == 0 || cr->active_prop == 0
         || cr->plane_id == 0 || cr->p_fb == 0) return 0;
     drmModeAtomicReq *req = drmModeAtomicAlloc();
@@ -1646,7 +1760,7 @@ static int drm_commit_output(WmDrm *d, WmDrmOut *o, uint32_t fb, int modeset) {
     static uintptr_t sequence;
     if (!modeset && ++sequence == 0) ++sequence;
     uintptr_t cookie = modeset ? 0 : sequence;
-    int ret = ok ? drmModeAtomicCommit(d->drm_fd, req, flags, (void *)cookie) : -1;
+    int ret = ok ? drmModeAtomicCommit(o->fd, req, flags, (void *)cookie) : -1;
     if (ret == 0) o->flip_cookie = cookie;
     drmModeAtomicFree(req);
     return ret == 0;
@@ -1661,9 +1775,9 @@ static WmDrmOut *drm_find_flip(WmDrm *d, uintptr_t cookie) {
 
 static void drm_page_flip_handler(int fd, unsigned int frame, unsigned int sec,
                                  unsigned int usec, void *data) {
-    (void)fd; (void)frame; (void)sec; (void)usec;
+    (void)frame; (void)sec; (void)usec;
     WmDrmOut *o = drm_find_flip(&g_drm, (uintptr_t)data);
-    if (!o) return;
+    if (!o || o->fd != fd) return;
     drm_retire_flip(o);
     if (o->dirty) mark_dirty(&g_host);
 }
@@ -1686,8 +1800,9 @@ static void drm_restore_outputs(WmDrm *d) {
         WmDrmOut *o = &d->outs[i];
         if (!o->enabled) continue;
         drm_retire_flip(o);
-        if (o->front == NULL) { o->dirty = 1; continue; }
-        uint32_t fb = drm_fb_for_bo(d, o, o->front);
+        uint32_t fb = o->copies[o->current_copy].fb;
+        if (o->front) fb = drm_fb_for_bo(d, o, o->front);
+        else if (!fb) { o->dirty = 1; continue; }
         if (fb == 0 || !drm_commit_output(d, o, fb, 1)) {
             o->needs_modeset = 1;
             fprintf(stderr, "instantwm: failed to restore output %d after VT switch\n", i);
@@ -1698,6 +1813,56 @@ static void drm_restore_outputs(WmDrm *d) {
 }
 
 /* --- render -------------------------------------------------------------- */
+
+static void drm_draw_head(WmwlHost *h, WmDrmOut *o) {
+    render_output_scene(h, o->width, o->height, o->x, o->y,
+                        o->transform, o->scale_milli / 1000.0, o->mirror, CURSOR_PASS_ALL);
+}
+
+static int drm_submit_copy(WmDrm *d, WmDrmOut *o) {
+    if (!o->width || !o->height || (uint64_t)o->width * o->height > WM_MAX_BUFFER_PIXELS) return 0;
+    int index = 1 - o->current_copy;
+    WmDrmCopy *copy = &o->copies[index];
+    if (!copy->pixels && !drm_copy_allocate(o, copy)) return 0;
+    if (!o->readback) o->readback = malloc((size_t)o->width * o->height * 4);
+    if (!o->readback) return 0;
+    glReadPixels(0, 0, o->width, o->height, GL_RGBA, GL_UNSIGNED_BYTE, o->readback);
+    if (glGetError() != GL_NO_ERROR) return 0;
+    drm_copy_pixels(copy, o->readback, o->width, o->height);
+    if (!drm_commit_output(d, o, copy->fb, 1)) return 0;
+    o->current_copy = index;
+    if (o->front) gbm_surface_release_buffer(o->gbm, o->front);
+    o->front = NULL;
+    o->needs_modeset = 0;
+    return 1;
+}
+
+static int drm_submit_head(WmDrm *d, WmwlHost *h, WmDrmOut *o) {
+    drm_draw_head(h, o);
+    if (o->route == DRM_COPY) return drm_submit_copy(d, o);
+    struct gbm_bo *bo = NULL;
+    if (eglSwapBuffers(d->egl_display, o->egl)) bo = gbm_surface_lock_front_buffer(o->gbm);
+    uint32_t fb = bo ? drm_fb_for_bo(d, o, bo) : 0;
+    int blocking = o->route != DRM_LOCAL || !o->front || o->needs_modeset;
+    if (fb && drm_commit_output(d, o, fb, blocking)) {
+        if (blocking) {
+            if (o->front) gbm_surface_release_buffer(o->gbm, o->front);
+            o->needs_modeset = 0;
+            o->front = bo;
+        } else {
+            o->pending = bo;
+        }
+        return 1;
+    }
+    if (bo) gbm_surface_release_buffer(o->gbm, bo);
+    if (o->route != DRM_PRIME) return 0;
+    fprintf(stderr, "instantwm: %s PRIME submission failed, retrying via CPU copy\n",
+            d->conns[o->conn_index].name);
+    o->route = wmwl_drm_transfer_route(0, 1, 1, 0, 1);
+    /* Swap invalidated the back buffer. Redraw before reading pixels. */
+    drm_draw_head(h, o);
+    return drm_submit_copy(d, o);
+}
 
 static int drm_render(WmwlHost *h) {
     WmDrm *d = &g_drm;
@@ -1710,26 +1875,11 @@ static int drm_render(WmwlHost *h) {
         if (o->flip_cookie) { o->dirty = 1; continue; }
         if (!eglMakeCurrent(d->egl_display, o->egl, o->egl, d->egl_context)) continue;
         h->egl_surface = o->egl;
-        render_output_scene(h, o->width, o->height, o->x, o->y,
-                            o->transform, o->scale_milli / 1000.0, o->mirror, CURSOR_PASS_ALL);
-        if (!eglSwapBuffers(d->egl_display, o->egl)) continue;
-        struct gbm_bo *bo = gbm_surface_lock_front_buffer(o->gbm);
-        if (bo == NULL) continue;
-        uint32_t fb = drm_fb_for_bo(d, o, bo);
-        if (fb == 0) { gbm_surface_release_buffer(o->gbm, bo); continue; }
-        int first = o->front == NULL || o->needs_modeset;
-        if (drm_commit_output(d, o, fb, first)) {
-            if (first) {
-                if (o->front) gbm_surface_release_buffer(o->gbm, o->front);
-                o->needs_modeset = 0;
-                o->front = bo;
-            } else {
-                o->pending = bo;
-            }
+        if (drm_submit_head(d, h, o)) {
             o->dirty = 0;
             rendered = 1;
         } else {
-            gbm_surface_release_buffer(o->gbm, bo);
+            o->dirty = 1;
         }
     }
     return rendered;
@@ -2512,7 +2662,7 @@ static int drm_egl_init(WmDrm *d) {
 
 /* Opening the seat fd alone says nothing about display capability. Try
  * the next GPU if this one has no desktop head or no usable EGL surface. */
-static int drm_prepare_card(WmDrm *d) {
+static int drm_prepare_card(WmDrm *d, int allow_headless) {
     (void)drmSetMaster(d->drm_fd);
     if (drmSetClientCap(d->drm_fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) != 0 ||
         drmSetClientCap(d->drm_fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0 ||
@@ -2520,12 +2670,10 @@ static int drm_prepare_card(WmDrm *d) {
     int desktop = 0;
     for (int i = 0; i < d->conn_count; ++i)
         if (!d->conns[i].non_desktop && d->conns[i].crtc_index >= 0) desktop = 1;
-    if (!desktop) return 0;
+    if ((!desktop && !allow_headless) || !drmIsMaster(d->drm_fd)) return 0;
     d->gbm = gbm_create_device(d->drm_fd);
     if (!d->gbm || !drm_egl_init(d)) return 0;
-    drm_prepare_outputs(d, NULL, NULL);
-    return d->out_count && eglMakeCurrent(d->egl_display, d->outs[0].egl,
-                                          d->outs[0].egl, d->egl_context);
+    return 1;
 }
 
 /* No modeset has been submitted. Release only our provisional resources,
@@ -2544,15 +2692,13 @@ static void drm_discard_card(WmDrm *d) {
     d->drm_fd = -1;
 }
 
-/* Enumerate /dev/dri/card*, sorted by name, and open the first that works
- * through the seat. Rust init/drm.rs tries GPUs in ascending card order. */
-static int drm_find_and_open_card(WmDrm *d) {
+static int drm_card_paths(WmDrm *d, char paths[][PATH_MAX]) {
     struct udev_enumerate *en = udev_enumerate_new(d->udev);
-    if (en == NULL) return 0;
-    udev_enumerate_add_match_subsystem(en, "drm");
-    udev_enumerate_scan_devices(en);
-    char paths[WMDRM_MAX_DEVICES][PATH_MAX];
-    memset(paths, 0, sizeof paths);
+    if (en == NULL) return -1;
+    if (udev_enumerate_add_match_subsystem(en, "drm") < 0 || udev_enumerate_scan_devices(en) < 0) {
+        udev_enumerate_unref(en);
+        return -1;
+    }
     int n = 0;
     struct udev_list_entry *entry;
     udev_list_entry_foreach(entry, udev_enumerate_get_list_entry(en)) {
@@ -2562,7 +2708,8 @@ static int drm_find_and_open_card(WmDrm *d) {
         if (dev == NULL) continue;
         const char *sysname = udev_device_get_sysname(dev);
         const char *node = udev_device_get_devnode(dev);
-        if (sysname != NULL && node != NULL
+        const char *seat = udev_device_get_property_value(dev, "ID_SEAT");
+        if (sysname != NULL && node != NULL && !strcmp(seat ? seat : "seat0", d->seat_name)
             && drm_card_name_apply(1, (const uint8_t *)sysname, strlen(sysname)) != 0u) {
             snprintf(paths[n], PATH_MAX, "%s", node);
             n++;
@@ -2572,16 +2719,107 @@ static int drm_find_and_open_card(WmDrm *d) {
     udev_enumerate_unref(en);
     (void)drm_sort_paths_apply(1, (uint8_t *)paths, (size_t)n * sizeof paths[0],
                                (uint32_t)sizeof paths[0], (uint32_t)n);
-    for (int i = 0; i < n; i++) {
-        int fd = drm_open_node(d, paths[i]);
+    return n;
+}
+
+static int drm_displaylink(int fd) {
+    drmVersionPtr version = drmGetVersion(fd);
+    if (!version) return 0;
+    int match = version->name && (!strcmp(version->name, "evdi") || !strcmp(version->name, "udl"));
+    drmFreeVersion(version);
+    return match;
+}
+
+/* Match CRTCs in the card's private index space before appending assigned
+ * heads to the shared layout. Only the renderer offers non-desktop leases. */
+static void drm_append_heads(WmDrm *layout, const WmDrm *card, const char *path,
+                             int importable, int displaylink) {
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    for (int i = 0; i < card->conn_count && layout->conn_count < WMDRM_MAX_OUTPUTS; ++i) {
+        const WmDrmConn *source = &card->conns[i];
+        if (source->crtc_index < 0 || source->non_desktop) continue;
+        WmDrmConn *conn = &layout->conns[layout->conn_count++];
+        *conn = *source;
+        conn->importable = importable;
+        conn->displaylink = displaylink;
+        snprintf(conn->name, sizeof conn->name, "%.10s-%.20s", base, source->name);
+        conn->crtc_index = layout->crtc_count;
+        layout->crtcs[layout->crtc_count++] = card->crtcs[source->crtc_index];
+    }
+}
+
+/* A reprobe borrows live descriptors. New ones are opened via the live
+ * seat and closed on rollback. Removed descriptors stay open until their
+ * buffers have been retired, so fd numbers cannot alias a new device. */
+static void drm_close_unshared(WmDrm *seat, const WmDrm *from, const WmDrm *keep) {
+    for (int i = 0; i < from->card_count; ++i) {
+        int fd = from->cards[i].fd;
+        int shared = 0;
+        for (int j = 0; keep && j < keep->card_count; ++j)
+            if (fd == keep->cards[j].fd) shared = 1;
+        if (!shared) drm_close_node(seat, fd);
+    }
+}
+
+static int drm_secondary_heads(WmDrm *seat, WmDrm *layout, const WmDrm *old,
+                               char paths[][PATH_MAX], int count) {
+    WmDrm *card = calloc(1, sizeof *card);
+    if (!card) return 0;
+    for (int i = 0; i < count && layout->card_count < WMDRM_MAX_OUTPUTS; ++i) {
+        if (!strcmp(paths[i], seat->drm_path)) continue;
+        int fd = -1;
+        for (int j = 0; old && j < old->card_count; ++j)
+            if (!old->cards[j].removed && !strcmp(paths[i], old->cards[j].path))
+                fd = old->cards[j].fd;
+        int borrowed = fd >= 0;
+        if (!borrowed) fd = drm_open_node(seat, paths[i]);
         if (fd < 0) continue;
-        d->drm_fd = fd;
-        if (drm_prepare_card(d)) {
-            snprintf(d->drm_path, sizeof d->drm_path, "%s", paths[i]);
-            return 1;
+        memset(card, 0, sizeof *card);
+        card->drm_fd = fd;
+        (void)drmSetMaster(fd);
+        card->legacy = drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) != 0 ||
+                       drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0;
+        int previous = layout->conn_count;
+        if (drmIsMaster(fd) && drm_discover(card, old)) {
+            uint64_t prime = 0;
+            drmGetCap(fd, DRM_CAP_PRIME, &prime);
+            drm_append_heads(layout, card, paths[i], (prime & DRM_PRIME_CAP_IMPORT) != 0,
+                             drm_displaylink(fd));
         }
-        fprintf(stderr, "instantwm: skipping %s (no usable atomic EGL output)\n", paths[i]);
-        drm_discard_card(d);
+        if (layout->conn_count == previous) {
+            if (!borrowed) drm_close_node(seat, fd);
+            continue;
+        }
+        WmDrmCard *entry = &layout->cards[layout->card_count++];
+        entry->fd = fd;
+        snprintf(entry->path, sizeof entry->path, "%s", paths[i]);
+    }
+    free(card);
+    return 1;
+}
+
+/* Prefer renderers with local heads. A machine docked with its internal
+ * display off may have only secondary heads, so retry without that filter. */
+static int drm_find_and_open_card(WmDrm *d) {
+    char paths[WMDRM_MAX_DEVICES][PATH_MAX] = {0};
+    int n = drm_card_paths(d, paths);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < n; ++i) {
+            int fd = drm_open_node(d, paths[i]);
+            if (fd < 0) continue;
+            d->drm_fd = fd;
+            snprintf(d->drm_path, sizeof d->drm_path, "%s", paths[i]);
+            if (!drm_displaylink(fd) && drm_prepare_card(d, pass) &&
+                drm_secondary_heads(d, d, NULL, paths, n)) {
+                drm_prepare_outputs(d, NULL, NULL);
+                if (d->out_count && eglMakeCurrent(d->egl_display, d->outs[0].egl,
+                                                   d->outs[0].egl, d->egl_context)) return 1;
+            }
+            drm_discard_card(d);
+            drm_close_unshared(d, d, NULL);
+            d->card_count = 0;
+        }
     }
     return 0;
 }
@@ -2603,6 +2841,8 @@ static void drm_teardown(WmDrm *d) {
     if (d->seat_source != NULL) { wl_event_source_remove(d->seat_source); d->seat_source = NULL; }
     drm_lease_finish_all();
     drm_teardown_outputs(d);
+    drm_close_unshared(d, d, NULL);
+    d->card_count = 0;
     if (d->li != NULL) { libinput_unref(d->li); d->li = NULL; }
     if (h->open) {
         /* The per-output surfaces are gone; wmwl_close destroys the shared
@@ -2665,6 +2905,9 @@ uint64_t wmwl_drm_open(const uint8_t *seat_name, size_t seat_len) {
     d->seat_source = wl_event_loop_add_fd(h->loop, d->seat_fd, WL_EVENT_READABLE,
                                          drm_seat_dispatch, d);
     if (d->seat_source == NULL) goto fail;
+    /* Subscribe before enumeration so a dock arriving during EGL setup
+     * is still observed by the first dispatch. */
+    drm_watch_connectors(d);
     if (!drm_find_and_open_card(d)) goto fail;
     drm_relayout(d);
     h->egl_display = d->egl_display;
@@ -2689,7 +2932,6 @@ uint64_t wmwl_drm_open(const uint8_t *seat_name, size_t seat_len) {
     /* assign_seat queues initial devices without an fd readiness edge. */
     drm_li_dispatch(-1, 0, d);
 
-    drm_watch_connectors(d);
     drm_relayout(d);
     drm_mark_all(d);
     child_env_apply(h);
@@ -2817,7 +3059,12 @@ int32_t wmwl_drm_reprobe(uint64_t handle) {
     /* Revocation makes leased objects visible again for enumeration. */
     drm_lease_finish_all();
     uint32_t keep = 0;
-    if (!drm_discover(next, d) || !drm_prepare_outputs(next, d, &keep)) {
+    char paths[WMDRM_MAX_DEVICES][PATH_MAX] = {0};
+    int count = drm_card_paths(d, paths);
+    if (count < 0 || !drm_discover(next, d) ||
+        !drm_secondary_heads(d, next, d, paths, count) ||
+        !drm_prepare_outputs(next, d, &keep)) {
+        drm_close_unshared(d, next, d);
         free(next);
         drm_lease_refresh();
         return 0;
@@ -2825,6 +3072,9 @@ int32_t wmwl_drm_reprobe(uint64_t handle) {
     int changed = keep != (1u << d->out_count) - 1 || next->out_count != d->out_count;
     if (changed) eglMakeCurrent(d->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     drm_retire_outputs(d, keep);
+    drm_close_unshared(d, d, next);
+    d->card_count = next->card_count;
+    memcpy(d->cards, next->cards, sizeof d->cards);
     /* Transfer ownership once. The framebuffer cache stays keyed by GBM
      * surface and retirement has already removed obsolete entries. */
     d->conn_count = next->conn_count;
@@ -2945,16 +3195,14 @@ int32_t wmwl_drm_set_mode(uint64_t handle, uint32_t index, uint32_t mode_index) 
     EGLSurface previous = g_host.egl_surface;
     if (!eglMakeCurrent(d->egl_display, next.egl, next.egl, d->egl_context)) goto fail;
     g_host.egl_surface = next.egl;
-    render_output_scene(&g_host, next.width, next.height, next.x, next.y,
-                        next.transform, next.scale_milli / 1000.0, next.mirror, CURSOR_PASS_ALL);
-    if (!eglSwapBuffers(d->egl_display, next.egl)) goto fail;
-    next.front = gbm_surface_lock_front_buffer(next.gbm);
-    if (!next.front) goto fail;
-    uint32_t fb = drm_fb_for_bo(d, &next, next.front);
-    if (!fb || !drm_commit_output(d, &next, fb, 1)) goto fail;
+    int previous_mode = connector->mode_index;
+    connector->mode_index = (int)mode_index;
+    if (!drm_submit_head(d, &g_host, &next)) {
+        connector->mode_index = previous_mode;
+        goto fail;
+    }
     drm_release_scanout(d, output);
     *output = next;
-    connector->mode_index = (int)mode_index;
     drm_mark_all(d);
     return 1;
 fail:
@@ -3021,7 +3269,7 @@ int32_t wmwl_drm_set_output_enabled(uint64_t handle, uint32_t index, int32_t ena
     o->needs_modeset = 1;
     o->dirty = 0;
     if (d->session_active &&
-        drmModeSetCrtc(d->drm_fd, d->crtcs[o->crtc_index].id, 0, 0, 0, NULL, 0, NULL) == 0)
+        drmModeSetCrtc(o->fd, d->crtcs[o->crtc_index].id, 0, 0, 0, NULL, 0, NULL) == 0)
         drm_retire_flip(o);
     drm_relayout(d);
     drm_mark_all(d);
@@ -3353,6 +3601,41 @@ int32_t wmwl_test_drm_pad_queue(uint64_t handle) {
 
 /* Model two pending flips, with the second head moving into slot zero.
  * Vary every KMS ownership condition independently and in combination. */
+/* Two cards with intentionally identical kernel IDs. A replacement must
+ * never borrow a head from the other card, even with an identical timing. */
+int32_t wmwl_test_drm_secondary(void) {
+    WmDrm *layout = calloc(1, sizeof *layout), *card = calloc(1, sizeof *card);
+    if (!layout || !card) { free(layout); free(card); return 0; }
+    card->conn_count = card->crtc_count = 1;
+    card->crtcs[0] = (WmDrmCrtc){ .id = 17, .plane_id = 19 };
+    card->conns[0] = (WmDrmConn){ .id = 12, .fd = 6, .mode_count = 1,
+                                 .possible_crtcs = 1, .name = "HDMI-A-1" };
+    drm_match_crtcs(card);
+    drm_append_heads(layout, card, "/dev/dri/card1", 1, 0);
+    card->conns[0].fd = 7;
+    drm_append_heads(layout, card, "/dev/dri/card2", 0, 1);
+    int ok = layout->conn_count == 2 && layout->crtc_count == 2 &&
+             layout->conns[0].crtc_index == 0 && layout->conns[1].crtc_index == 1 &&
+             !strcmp(layout->conns[0].name, "card1-HDMI-A-1") &&
+             !strcmp(layout->conns[1].name, "card2-HDMI-A-1");
+    layout->out_count = 2;
+    layout->outs[0] = (WmDrmOut){ .fd = 6, .in_use = 1 };
+    layout->outs[1] = (WmDrmOut){ .fd = 7, .in_use = 1, .conn_index = 1, .crtc_index = 1 };
+    uint32_t keep = 0;
+    ok &= drm_borrow_scanout(card, 0, layout, &keep) && keep == 2 && card->outs[0].fd == 7;
+    card->conns[0].fd = 8;
+    ok &= !drm_borrow_scanout(card, 0, layout, &keep);
+    free(layout);
+    free(card);
+
+    uint8_t pixels[16] = {0};
+    WmDrmCopy copy = { .pitch = 8, .pixels = pixels };
+    const uint8_t source[] = {1,2,3,4, 5,6,7,8};
+    const uint8_t expected[] = {7,6,5,255,0,0,0,0, 3,2,1,255,0,0,0,0};
+    drm_copy_pixels(&copy, source, 1, 2);
+    return ok && !memcmp(pixels, expected, sizeof pixels);
+}
+
 int32_t wmwl_test_drm_reconcile(uint32_t changes) {
     WmDrm *old = calloc(1, sizeof *old), *next = calloc(1, sizeof *next);
     if (!old || !next) { free(old); free(next); return -1; }
@@ -3377,6 +3660,8 @@ int32_t wmwl_test_drm_reconcile(uint32_t changes) {
     if (changes & 8) conn->modes[1].clock++;
     if (changes & 16) conn->lessee = 1;
     if (changes & 32) conn->non_desktop = 1;
+    if (changes & 64) conn->fd++;
+    if (changes & 128) conn->legacy = 1;
     uint32_t keep = 0;
     int borrowed;
     if (changes == 0) {
@@ -3550,7 +3835,7 @@ int32_t wmwl_drm_lease_connector_info(int32_t index, uint32_t *id,
                                       char *desc, size_t desc_cap) {
     if (!g_drm.open || !g_drm.session_active || index < 0 || index >= g_drm.conn_count) return 0;
     WmDrmConn *c = &g_drm.conns[index];
-    if (!c->non_desktop || c->lessee || c->crtc_index < 0 ||
+    if (c->fd != g_drm.drm_fd || !c->non_desktop || c->lessee || c->crtc_index < 0 ||
         !g_drm.crtcs[c->crtc_index].plane_id) return 0;
     if (id != NULL) *id = c->id;
     if (name != NULL && name_cap > 0 && c->name[0] != 0) snprintf(name, name_cap, "%s", c->name);
