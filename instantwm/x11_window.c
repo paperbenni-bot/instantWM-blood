@@ -318,8 +318,18 @@ int32_t wm_get_geometry(uint64_t win, WmGeometry *out) {
 int32_t wm_select_input(uint64_t win, uint32_t mask) {
     if (!host_ready()) return 0;
     uint32_t values[1] = {mask};
-    return check_void(xcb_change_window_attributes_checked(
+    int ok = check_void(xcb_change_window_attributes_checked(
         g_host.conn, (xcb_window_t)win, XCB_CW_EVENT_MASK, values));
+    if (ok && win == g_host.root && g_host.randr_event_base &&
+        (mask & XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT)) {
+        /* RandR subscriptions are independent of core root events. Avoid
+         * property notifications triggered by our own VRR writes. */
+        xcb_randr_select_input(g_host.conn, g_host.root,
+            XCB_RANDR_NOTIFY_MASK_SCREEN_CHANGE | XCB_RANDR_NOTIFY_MASK_CRTC_CHANGE |
+            XCB_RANDR_NOTIFY_MASK_OUTPUT_CHANGE);
+        xcb_flush(g_host.conn);
+    }
+    return ok;
 }
 
 /* Event mask this connection selected on `win`, or 0 when unreadable. */
