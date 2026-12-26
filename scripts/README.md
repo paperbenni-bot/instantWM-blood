@@ -198,3 +198,13 @@ wayland-protocols-misc 0.3.12 and Mesa's
 XML as additional arguments to override the references and check a refresh.
 Generate reference changes from upstream XML only. The table check cannot
 establish event timing, resource ownership or client-visible behavior.
+
+### Multi-GPU DRM
+
+Run `scripts/check_drm_transfer.sh` without opening a seat. The test compiles
+the real transfer and teardown functions with simulated GBM, GLES and KMS
+calls. A memfd provides two mapped dumb buffers. It exercises PRIME import,
+a failed import followed by a failed copy commit, successful retry, buffer
+rotation and teardown. Blood checks route selection and card identity in
+`drm_routes_tests.blood`. Native tests cover matching on cards that reuse
+the same KMS IDs. Physical driver and dock behavior needs a real seat.

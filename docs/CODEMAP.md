@@ -34,6 +34,7 @@ instantwm/                 Blood WM package (entry: instantwm.main)
   portal_prompt.blood      pure shortcut approval prompt state machine
   portal_prompt_runtime.blood  instantMENU approval/edit/conflict prompt presentation
   wayland_drm.blood        DRM/KMS backend + pure DRM policy
+  drm_routes.blood         local, PRIME and CPU copy routing, scanout identity
   x11_*.c, wayland_*.c     C host shims (split from x11_host.c / wayland_host.c)
   x11_host.h, wayland_host.h  shared private C interfaces + @repr(C) wire structs
   dbus_host.c, host_text_util.c  libdbus-1 shim, shared UTF-8/text policy

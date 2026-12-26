@@ -8,6 +8,10 @@ old OPEN or PARTIAL label.
 
 ## Current verification pass
 
+- [x] Add per-card discovery, hotplug and PRIME or CPU transfer to secondary
+  KMS outputs. Exercise reused object IDs, failed commits and frame ownership
+  in the [transfer test](../scripts/check_drm_transfer.sh) and Blood tests.
+
 - [x] Defer client flushing until after Wayland dispatch. The nested gate
   checks a peer that stops reading with surface commits still queued.
 
@@ -44,6 +48,11 @@ old OPEN or PARTIAL label.
   requests and nested Kitty EGL initialization.
 
 ## Physical seat acceptance
+
+- Test EVDI and a secondary GPU with the renderer's own panel active and
+  disabled. Connect and disconnect during animation, across VT switches and
+  after a mode change. Check colors, orientation, client migration, and that
+  other outputs keep updating after a failed transfer.
 
 - On a hybrid laptop with an outputless first GPU, start DRM, launch
   `kitty --single-instance` and Ghostty and verify both present frames.

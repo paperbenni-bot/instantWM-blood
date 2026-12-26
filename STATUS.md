@@ -9,6 +9,16 @@ Detailed parity/evidence lives in `PARITY.md`, `PROTOCOLS.md`,
 
 ## Done
 
+- **Multi-GPU DRM** — one EGL renderer can drive multiple KMS devices on
+  its seat. Secondary outputs use card-prefixed names such as
+  `card1-HDMI-A-1`. Connectors on the renderer keep their original names.
+  EVDI and UDL use CPU readback into double-buffered dumb buffers. Other
+  devices try linear PRIME import first when supported. Secondary commits
+  block, so slow docks can affect frame pacing. The eight-head limit remains.
+  Only the renderer offers leases. Removing the active EGL renderer requires
+  a session restart. [Hardware acceptance](docs/BACKLOG.md#physical-seat-acceptance)
+  is pending.
+
 - **Wayland wire checks** — [protocol checker](scripts/check_wayland_protocols.py)
   compares compiled descriptors to XML and pinned extension signatures.
   Blood explores all 16 DMA-BUF plane subsets and the consumed state.
