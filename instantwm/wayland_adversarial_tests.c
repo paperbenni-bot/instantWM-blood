@@ -2293,6 +2293,12 @@ int32_t wmwl_test_adv_dmabuf(uint64_t handle) {
         adv_pump(c, 6);
         int ok = res.failed >= 1 && res.created == 0 && c->alive
                  && wl_display_get_error(c->display) == 0;
+        if (ok) {
+            zwp_linux_buffer_params_v1_add(p, fd, 1, 0, 64, 0, 0);
+            ok = adv_expect_error(c, &zwp_linux_buffer_params_v1_interface,
+                                  ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
+                                  "dmabuf add after failed create");
+        }
         adv_kill(c);
         close(fd);
         if (!ok) { fprintf(stderr, "instantwm[adv]: dmabuf unsupported format failed=%d\n", res.failed); return 0; }

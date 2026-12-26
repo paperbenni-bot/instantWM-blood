@@ -393,9 +393,15 @@ static void dmabuf_get_feedback_common(struct wl_client *client, struct wl_resou
 /* Buffer params                                                              */
 /* ------------------------------------------------------------------------- */
 
+extern int32_t wmwl_dmabuf_params_step(uint32_t state, uint32_t create, uint32_t index);
+_Static_assert(ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED == 0 &&
+               ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX == 1 &&
+               ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_SET == 2 &&
+               ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE == 3, "Blood params error ABI");
+
 typedef struct WmwlDmabufParams {
     struct wl_resource *resource;
-    int consumed;
+    uint32_t plane_state;
     int nplanes;
     int fds[4];
     uint32_t offsets[4];
@@ -428,19 +434,14 @@ static void params_add(struct wl_client *client, struct wl_resource *res, int32_
                        uint32_t modifier_hi, uint32_t modifier_lo) {
     (void)client;
     WmwlDmabufParams *p = wl_resource_get_user_data(res);
-    if (p == NULL || p->consumed) { close(fd); return; }
-    if (plane_idx >= 4) {
+    if (p == NULL) { close(fd); return; }
+    int32_t next = wmwl_dmabuf_params_step(p->plane_state, 0, plane_idx);
+    if (next < 0) {
         close(fd);
-        wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX,
-                               "plane index %u too large", plane_idx);
+        wl_resource_post_error(res, -next - 1, "cannot add plane %u", plane_idx);
         return;
     }
-    if (plane_idx < (uint32_t)p->nplanes && p->fds[plane_idx] >= 0) {
-        close(fd);
-        wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_SET,
-                               "plane %u already set", plane_idx);
-        return;
-    }
+    p->plane_state = next;
     p->fds[plane_idx] = fd;
     p->offsets[plane_idx] = offset;
     p->strides[plane_idx] = stride;
@@ -455,7 +456,8 @@ static void params_create(WmwlHost *h, struct wl_client *client, struct wl_resou
                           uint32_t buffer_id, int immediate) {
     WmwlDmabufParams *p = wl_resource_get_user_data(res);
     if (p == NULL) return;
-    if (p->consumed) {
+    int32_t next = wmwl_dmabuf_params_step(p->plane_state, 1, 0);
+    if (next == -1) {
         wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
                                "params already used");
         return;
@@ -467,17 +469,9 @@ static void params_create(WmwlHost *h, struct wl_client *client, struct wl_resou
                                "invalid dimensions %dx%d", width, height);
         return;
     }
-    if (p->nplanes == 0) {
-        wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE,
-                               "no planes added");
+    if (next < 0) {
+        wl_resource_post_error(res, -next - 1, "missing DMA-BUF planes");
         return;
-    }
-    for (int i = 0; i < p->nplanes; i++) {
-        if (p->fds[i] < 0) {
-            wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE,
-                                   "plane %d has no fd", i);
-            return;
-        }
     }
     /* The per-plane modifiers from add() are the buffer modifier: they must
      * agree (the v5 rule) and the pair must be advertised. */
@@ -490,7 +484,7 @@ static void params_create(WmwlHost *h, struct wl_client *client, struct wl_resou
         }
     }
     (void)flags;
-    p->consumed = 1;
+    p->plane_state = next;
     dmabuf_probe(h);
     if (!h->dmabuf_import_ok || !dmabuf_supported(h, format, modifier)) {
         if (immediate) {
