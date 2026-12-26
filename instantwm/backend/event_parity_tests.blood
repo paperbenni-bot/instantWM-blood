@@ -1,0 +1,68 @@
+namespace instantwm
+
+// X11 and both Wayland hosts share wire kinds 1..20. Compare the actual
+// translators after encoding equivalent events in each protocol. Values
+// above 20 have backend-specific meanings (e.g. configure vs touch).
+@derive(std.Copy)
+pub struct EventParity {}
+
+fn shared_event_matches(kind: u32, target: u32, alternate: bool) -> bool {
+    let win = if target == 0 { 0u32 } else if target == 1 { 42u32 } else { 77u32 }
+    let pointer = kind == EV_BUTTON_PRESS || kind == EV_BUTTON_RELEASE || kind == EV_MOTION
+    let button = if alternate { 3u8 } else { 1u8 }
+    let modifiers = if alternate { MOD_SUPER | MOD_SHIFT } else { 0u16 }
+    let mode = if alternate && kind != EV_CONFIGURE_REQUEST { 1u8 } else { 0u8 }
+    let atoms = X11Atoms.empty()
+    atoms.net_active_window = 901u64
+    // X11 sends root coordinates in w/h, Wayland uses x/y. The keycode
+    // is an opaque token for release matching on each backend.
+    let x = WmEvent {
+        kind, win: win.to_u64(), x: -27, y: 58,
+        w: if pointer { -27i32 } else { 640i32 },
+        h: if pointer { 58i32 } else { 480i32 },
+        mode, synthetic: mode, button, mods: modifiers, keycode: 38, keysym: 97,
+        atom: if kind == EV_CLIENT_MESSAGE { atoms.net_active_window }
+              else { wmwl_prop_atom(mode.to_u32()).to_u64() },
+        ..WmEvent.zero()
+    }
+    let wl = WmwlEvent.zero()
+    wl.kind = kind
+    wl.win = win
+    wl.x = -27
+    wl.y = 58
+    wl.w = 640
+    wl.h = 480
+    wl.mode = mode.to_u32()
+    wl.mods = modifiers.to_u32()
+    wl.keysym = 97
+    wl.code = if pointer { if alternate { BTN_RIGHT } else { BTN_LEFT } } else { 38u32 }
+    wl.data[0] = WM_CLIENT_MSG_NET_ACTIVE_WINDOW.to_i64()
+    wl.data[1] = win.to_i64()
+    let x11 = translate_wm_event(x, atoms, 0, BarList.push(BarList.empty(), 42))
+    let wayland = wmwl_event_to_backend(wl, WlBarList.push(WlBarList.empty(), 42))
+    x11.is_some() && x11 == wayland
+}
+
+impl verify.Model<u32, u32> for EventParity {
+    fn init(_model: Self, mut out: Vec<u32>) { out.push(0u32) }
+    fn actions(_model: Self, _state: u32, mut out: Vec<u32>) {
+        // Cycle the event kind, target class and input variant independently.
+        out.push(1u32)
+        out.push(20u32)
+        out.push(60u32)
+    }
+    fn step(_model: Self, state: u32, action: u32) -> Option<u32> {
+        .Some((state + action) % 120u32)
+    }
+    fn check(_model: Self, state: u32, mut broken: Vec<verify.FailureId>) {
+        if !shared_event_matches(1u32 + state % 20u32, (state / 20u32) % 3u32, state >= 60u32) {
+            broken.push(verify.FailureId.invariant("backend", verify.FailureKind.Custom("event-parity")))
+        }
+    }
+}
+
+test "all shared host events agree across X11 nested Wayland and DRM" {
+    let spec = verify.spec<EventParity, u32, u32>(EventParity {})
+    let space = spec.explore(.{ name: "shared_events" })
+    assert space.is_exhausted() && space.states_len() == 120u64
+}
