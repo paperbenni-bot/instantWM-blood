@@ -922,7 +922,33 @@ void host_ensure_cursor(WmwlHost *h) {
     host_cursor_cache_refresh(h);
     image_capture_cursor_changed(h);
 }
+void shortcut_cancel(WmwlHost *h) {
+    if (h->shortcut_timer && h->shortcut.code)
+        wl_event_source_timer_update(h->shortcut_timer, 0);
+    h->shortcut.code = 0;
+}
+
+/* Requeue a WM press with its verdict slot. Never depress the XKB key
+ * twice or forward a synthetic press to a new keyboard owner. */
+int shortcut_repeat(void *data) {
+    WmwlHost *h = data;
+    WmwlEvent ev = h->shortcut;
+    if (!ev.code || !h->key_policy || !h->xkb_state || h->repeat_rate <= 0 ||
+        h->session_lock || h->popup_grab || im_keyboard_grab_active(h) ||
+        layer_exclusive_focused(h) || (h->focused && h->focused->shortcuts_inhibited) ||
+        x11_mods_of(h->xkb_state) != ev.mods ||
+        xkb_raw_keysym(h, ev.code + 8) != ev.keysym || !reserve_event(h, 1)) {
+        shortcut_cancel(h);
+        return 0;
+    }
+    ev.serial = wl_display_next_serial(h->display);
+    push_event(h, ev);
+    key_policy_defer(h, ev.code, 1);
+    return 0;
+}
+
 void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
+    shortcut_cancel(h);
     if (h->xkb_state == NULL) return;
     xkb_keycode_t kc = evdev + 8u;
     xkb_state_update_key(h->xkb_state, kc, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
@@ -977,6 +1003,8 @@ void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
         ev.mods = mods;
         ev.code = evdev;
         ev.serial = wl_display_next_serial(h->display);
+        if (h->shortcut_timer && h->key_policy && evdev < WM_KEY_STATE_CAP)
+            h->shortcut = ev;
         NESTED_DEBUG("key press code=%u keysym=0x%x mods=0x%x\n", evdev, ev.keysym, mods);
         push_event(h, ev);
     } else {

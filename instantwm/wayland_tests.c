@@ -210,6 +210,7 @@ out:
 #define TC_MAX_MIMES 8
 
 typedef struct TClient {
+    int pump_drm;
     WmwlHost *host;
     struct wl_display *display;
     struct wl_registry *registry;
@@ -359,15 +360,18 @@ static const struct wl_registry_listener tc_registry_listener = {
     .global_remove = tc_registry_remove,
 };
 
+extern uint64_t wmwl_test_drm_touch_host_open(void);
+extern void wmwl_test_drm_touch_host_close(void);
+extern int32_t wmwl_drm_poll_event(uint64_t handle, WmwlEvent *ev);
+
 static int tc_pump(TClient *tc, int rounds) {
     WmwlHost *h = tc->host;
     for (int i = 0; i < rounds; i++) {
         wl_display_flush(tc->display);
-        wl_event_loop_dispatch(h->loop, 0);
-        /* The per-tick deferred work wmwl_poll_event runs (layer keyboard
-         * ownership), so tests exercise the production path. */
-        xwl_process_pending(h);
-        wl_display_flush_clients(h->display);
+        if (tc->pump_drm) {
+            WmwlEvent ignored;
+            wmwl_drm_poll_event(host_handle(), &ignored);
+        } else host_pump_events(h);
         if (wl_display_dispatch_pending(tc->display) < 0) return 0;
         if (wl_display_prepare_read(tc->display) == 0) {
             struct pollfd p = { wl_display_get_fd(tc->display), POLLIN, 0 };
@@ -1216,9 +1220,13 @@ int32_t wmwl_test_layer_focus(uint64_t handle) {
     TClient *c = tc_open(h);
     if (c == NULL) return 0;
     tc_get_input(c);
+    wmwl_test_drm_touch_host_open();
+    c->pump_drm = 1;
     TLayer auto_layer = { 0, 0, 0, 0 };
     if (!tc_layer_map(c, 1u, -1, 32, 3u, 1u, &auto_layer)) goto out; /* overlay, exclusive */
     tc_pump(c, 8);
+    c->pump_drm = 0;
+    wmwl_test_drm_touch_host_close();
     auto_enter = c->kb_enter_count > 0;
     /* An exclusive layer menu owns the keyboard: the key reaches it and the
      * WM shortcut queue stays quiet (Rust ShortcutSuppression::ExclusiveLayer). */
@@ -1236,6 +1244,17 @@ int32_t wmwl_test_layer_focus(uint64_t handle) {
     c = tc_open(h);
     if (c == NULL) return 0;
     tc_get_input(c);
+    /* The menu has disconnected. Super+Return must reach Blood again. */
+    while (pop_event(h, &ev)) {}
+    host_key(h, 125, 1);
+    host_key(h, 28, 1);
+    int shortcut = 0;
+    while (pop_event(h, &ev))
+        if (ev.kind == WM_EVENT_KEY_PRESS && ev.keysym == XKB_KEY_Return && (ev.mods & 64))
+            shortcut = 1;
+    host_key(h, 28, 0);
+    host_key(h, 125, 0);
+    if (!shortcut) goto out;
     TLayer demand_layer = { 0, 0, 0, 0 };
     if (!tc_layer_map(c, 1u, -1, 32, 3u, 2u, &demand_layer)) goto out; /* overlay, on-demand */
     tc_pump(c, 8);
@@ -1250,6 +1269,10 @@ int32_t wmwl_test_layer_focus(uint64_t handle) {
     if (rc == 0) fprintf(stderr, "instantwm[test]: layer focus auto=%d key=%d demand-idle=%d demand-click=%d\n",
                         auto_enter, got_key, demand_idle, demand_click);
 out:
+    if (c->pump_drm) {
+        c->pump_drm = 0;
+        wmwl_test_drm_touch_host_close();
+    }
     tc_close(c);
     return rc;
 }
@@ -5449,5 +5472,29 @@ int32_t wmwl_test_key_burst(uint64_t handle) {
         if (!pop_event(h, &ev) || ev.code != 46 || !wmwl_key_result(handle, consumed[i])) return 0;
         if (wmwl_test_key_client_count(handle) != expected[i]) return 0;
     }
+    /* Drive the actual DRM repeat timer with no physical input device. */
+    h->shortcut_timer = wl_event_loop_add_timer(h->loop, shortcut_repeat, h);
+    if (!h->shortcut_timer) return 0;
+    h->repeat_delay = 1;
+    host_key(h, 105, 1);
+    int ok = pop_event(h, &ev) && ev.code == 105 && wmwl_key_result(handle, 1);
+    int repeated = 0;
+    for (int i = 0; ok && i < 10; i++) {
+        wl_event_loop_dispatch(h->loop, 10);
+        if (!pop_event(h, &ev)) continue;
+        repeated = ev.kind == WM_EVENT_KEY_PRESS && ev.code == 105 && wmwl_key_result(handle, 1);
+        break;
+    }
+    host_key(h, 105, 0);
+    ok = ok && repeated && pop_event(h, &ev) && ev.kind == WM_EVENT_KEY_RELEASE && wmwl_key_result(handle, 0);
+    shortcut_repeat(h);
+    ok = ok && !pop_event(h, &ev) && wmwl_test_key_client_count(handle) == 2;
+    host_key(h, 106, 1);
+    ok = ok && pop_event(h, &ev) && wmwl_key_result(handle, 0) && !h->shortcut.code;
+    host_key(h, 106, 0);
+    ok = ok && pop_event(h, &ev) && wmwl_key_result(handle, 0);
+    wl_event_source_remove(h->shortcut_timer);
+    h->shortcut_timer = NULL;
+    if (!ok) return 0;
     return 1;
 }

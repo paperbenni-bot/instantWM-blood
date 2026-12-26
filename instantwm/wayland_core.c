@@ -782,30 +782,30 @@ static void host_reset(WmwlHost *h) {
 /* defined below (used by the open paths) */
 void wmwl_close(uint64_t handle);
 
-/* --- child environment -------------------------------------------------
- * Spawned clients (launchers, menus) must land inside this nested
- * compositor, not in the parent session: while the host is open,
- * WAYLAND_DISPLAY points at our socket and DISPLAY is cleared (there is no
- * XWayland yet). wmwl_close restores both, which also keeps the test process
- * usable for later X11/nested tests. Only a real nested or DRM session
- * does this; headless test instances leave the environment alone.
- */
-static char *saved_wl_display;
-static int saved_wl_display_set;
-static char *saved_display;
-static int saved_display_set;
+/* A DRM session can inherit XDG_SESSION_TYPE=tty. Restore the parent
+ * environment when the compositor closes, including absent variables. */
+static struct {
+    const char *name;
+    const char *value;
+    char *saved;
+} child_environment[] = {
+    {"WAYLAND_DISPLAY", NULL, NULL},
+    {"DISPLAY", NULL, NULL},
+    {"XDG_SESSION_TYPE", "wayland", NULL},
+    {"XDG_CURRENT_DESKTOP", "instantwm", NULL},
+    {"XDG_SESSION_DESKTOP", "instantwm", NULL},
+    {"DESKTOP_SESSION", "instantwm", NULL},
+};
 static int child_env_active;
 
 void child_env_apply(WmwlHost *h) {
     if (h->socket[0] == 0 || child_env_active) return;
-    const char *wl = getenv("WAYLAND_DISPLAY");
-    const char *xd = getenv("DISPLAY");
-    free(saved_wl_display);
-    free(saved_display);
-    saved_wl_display = wl != NULL ? strdup(wl) : NULL;
-    saved_wl_display_set = wl != NULL;
-    saved_display = xd != NULL ? strdup(xd) : NULL;
-    saved_display_set = xd != NULL;
+    for (size_t i = 0; i < sizeof child_environment / sizeof child_environment[0]; i++) {
+        const char *name = child_environment[i].name;
+        const char *old = getenv(name);
+        child_environment[i].saved = old ? strdup(old) : NULL;
+        if (child_environment[i].value) setenv(name, child_environment[i].value, 1);
+    }
     setenv("WAYLAND_DISPLAY", h->socket, 1);
     if (h->xwl.available && h->xwl.display_number >= 0) {
         char disp[32];
@@ -820,16 +820,14 @@ void child_env_apply(WmwlHost *h) {
 static void child_env_restore(void) {
     if (!child_env_active) return;
     child_env_active = 0;
-    if (saved_wl_display_set) setenv("WAYLAND_DISPLAY", saved_wl_display != NULL ? saved_wl_display : "", 1);
-    else unsetenv("WAYLAND_DISPLAY");
-    if (saved_display_set) setenv("DISPLAY", saved_display != NULL ? saved_display : "", 1);
-    else unsetenv("DISPLAY");
-    free(saved_wl_display);
-    free(saved_display);
-    saved_wl_display = NULL;
-    saved_display = NULL;
-    saved_wl_display_set = 0;
-    saved_display_set = 0;
+    for (size_t i = 0; i < sizeof child_environment / sizeof child_environment[0]; i++) {
+        const char *name = child_environment[i].name;
+        char *saved = child_environment[i].saved;
+        if (saved) setenv(name, saved, 1);
+        else unsetenv(name);
+        free(saved);
+        child_environment[i].saved = NULL;
+    }
 }
 
 uint64_t wmwl_open(const uint8_t *name, size_t name_len) {
@@ -1094,7 +1092,7 @@ int32_t wmwl_screen(uint64_t handle, WmwlScreen *out) {
     return 1;
 }
 
-static void host_pump_events(WmwlHost *h) {
+void host_pump_events(WmwlHost *h) {
     if (h->display != NULL) {
         /* Expire activation tokens before dispatching activate requests. */
         wmwl_activation_tokens_prune(h);
@@ -1104,7 +1102,9 @@ static void host_pump_events(WmwlHost *h) {
         wl_event_loop_dispatch(h->loop, 0);
         toplevel_icon_sync(h);
         toplevel_drag_sync(h);
-        cursor_surface_sync(h, 1);
+        /* Resolve mapped layers and keyboard ownership before flushing. */
+        layer_focus_reconcile(h);
+        xwl_process_pending(h);
     }
     if (h->host_display != NULL) wl_display_flush(h->host_display);
     /* No rendering here: event fetching must never wait on a vsync swap.
@@ -1127,7 +1127,6 @@ int32_t wmwl_poll_event(uint64_t handle, WmwlEvent *ev) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || ev == NULL) return 0;
     host_pump_events(h);
-    xwl_process_pending(h);
     return pop_event(h, ev);
 }
 int32_t wmwl_output_scale(uint64_t handle) {

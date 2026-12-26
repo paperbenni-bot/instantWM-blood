@@ -33,7 +33,7 @@ for scale in 1 2; do
         >"$root/parent.log" 2>&1 &
     parent=$!
     wait_socket "$root/qa-parent"
-    WAYLAND_DISPLAY=qa-parent instantwm/instantwm --backend nested >"$root/wm.log" 2>&1 &
+    XDG_SESSION_TYPE=tty WAYLAND_DISPLAY=qa-parent instantwm/instantwm --backend nested >"$root/wm.log" 2>&1 &
     wm=$!
     wait_socket "$INSTANTWM_SOCKET"
     # instantWM's inner compositor socket is auto-assigned in XDG_RUNTIME_DIR;
@@ -92,6 +92,27 @@ assert before > 100, before
 assert hidden < before * 0.1, (hidden, before)
 assert restored > before * 0.5, (restored, before)
 PY
+        # Exercise the actual launcher when instantmenu is installed. A
+        # layer may draw but still time out waiting for wl_keyboard.enter.
+        # Only send an inert choice, never invoke a shutdown action.
+        if command -v instantmenu >/dev/null; then
+            cat >"$root/menu-probe" <<'PROBE'
+#!/usr/bin/env bash
+printf '%s %s\n' "$XDG_SESSION_TYPE" "$WAYLAND_DISPLAY" >"$HOME/menu.env"
+printf 'Menu probe\n' | WAYLAND_DEBUG=1 timeout 6 instantmenu \
+    --lines 10 --position top-left --animation-length 0 2>"$HOME/menu.log"
+PROBE
+            chmod +x "$root/menu-probe"
+            timeout 5 ctl/ctl spawn "$root/menu-probe"
+            for attempt in {1..100}; do
+                if grep -Eq 'wl_keyboard.*[.]enter' "$root/menu.log" 2>/dev/null; then break; fi
+                sleep .05
+            done
+            grep -Fx "wayland $iwm_display" "$root/menu.env"
+            grep -q 'get_layer_surface' "$root/menu.log"
+            grep -Eq 'wl_keyboard.*[.]enter' "$root/menu.log"
+            echo "instantmenu acquired layer keyboard focus"
+        fi
     fi
     kill "$parent"
     wait "$parent" || true

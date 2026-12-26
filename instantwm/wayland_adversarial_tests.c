@@ -189,10 +189,7 @@ static int adv_pump(AdvClient *c, int rounds) {
     WmwlHost *h = c->host;
     for (int i = 0; i < rounds; i++) {
         wl_display_flush(c->display);
-        wl_event_loop_dispatch(h->loop, 0);
-        xwl_process_pending(h);
-        toplevel_icon_sync(h);
-        wl_display_flush_clients(h->display);
+        host_pump_events(h);
         if (wl_display_dispatch_pending(c->display) < 0) { c->alive = 0; return 0; }
         if (wl_display_prepare_read(c->display) == 0) {
             struct pollfd p = { wl_display_get_fd(c->display), POLLIN, 0 };
@@ -209,10 +206,7 @@ static int adv_pump(AdvClient *c, int rounds) {
 
 static void adv_pump_host(WmwlHost *h, int rounds) {
     for (int i = 0; i < rounds; i++) {
-        wl_event_loop_dispatch(h->loop, 0);
-        xwl_process_pending(h);
-        toplevel_icon_sync(h);
-        wl_display_flush_clients(h->display);
+        host_pump_events(h);
         usleep(1000);
     }
 }

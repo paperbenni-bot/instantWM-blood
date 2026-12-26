@@ -68,7 +68,6 @@
 #define WMDRM_MAX_TABLET_TOOLS 16
 #define WMDRM_MAX_FBS (WMDRM_MAX_OUTPUTS * 4 + 1)
 #define WMDRM_MAX_LIDS 8
-#define WMDRM_SESSION_QUEUE 16
 
 /* Session event kinds (match DRM_SESSION_EVENT_* in wayland_drm.blood). */
 #define WMDRM_SESSION_EVENT_PAUSE 1u
@@ -265,8 +264,10 @@ typedef struct WmDrm {
     struct libinput *li;
     struct wl_event_source *li_source;
     int session_active;
-    uint32_t session_queue[WMDRM_SESSION_QUEUE];
-    int session_head, session_tail;
+    int devices_changed;
+    uint8_t vt_keys[WM_KEY_STATE_CAP];
+    uint32_t seat_event;
+    int hotplug_pending;
     int lid;                 /* -1 no switch known, 0 open, 1 closed */
     WmDrmLid lids[WMDRM_MAX_LIDS];
     int lid_count;
@@ -279,7 +280,6 @@ typedef struct WmDrm {
     uint64_t input_generation; /* invalidate queued pad indices on removal */
     struct libinput_device *input_devs[WMDRM_MAX_DEVICES];
     int input_dev_count;
-    int cfg_tap, cfg_natural, cfg_profile, cfg_speed, cfg_speed_set, cfg_left;
     WmDrmTouchConfig touch_cfg;
     WmDrmCrtc crtcs[WMDRM_MAX_CRTCS];
     int crtc_count;
@@ -374,10 +374,10 @@ static void drm_mark_all(WmDrm *d) {
 /* --- session event queue ------------------------------------------------- */
 
 static void drm_push_session_event(WmDrm *d, uint32_t kind) {
-    int next = (d->session_tail + 1) % WMDRM_SESSION_QUEUE;
-    if (next == d->session_head) return; /* full: drop, the state machine resyncs */
-    d->session_queue[d->session_tail] = kind;
-    d->session_tail = next;
+    /* Seat callbacks already performed the suspend/resume. Blood only
+     * needs the final ownership and whether connectors changed. */
+    if (kind == WMDRM_SESSION_EVENT_HOTPLUG) d->hotplug_pending = 1;
+    else d->seat_event = kind;
 }
 
 /* Coalesce connector changes from the selected card. The Blood session
@@ -424,13 +424,22 @@ static void drm_seat_enable(struct libseat *seat, void *data) {
     drm_push_session_event(d, WMDRM_SESSION_EVENT_RESUME);
 }
 
+static void drm_send_modifiers(WmwlHost *h);
+
 static void drm_seat_disable(struct libseat *seat, void *data) {
-    (void)seat;
     WmDrm *d = data;
     drm_lease_finish_all();
     d->session_active = 0;
     drm_lease_refresh();
+    shortcut_cancel(&g_host);
+    memset(d->vt_keys, 0, sizeof d->vt_keys);
     if (d->li != NULL) libinput_suspend(d->li);
+    /* Releases on the other VT will never reach this XKB state. */
+    if (g_host.xkb_state) {
+        xkb_state_update_mask(g_host.xkb_state, 0, 0, g_host.mods_locked,
+                              0, 0, g_host.mods_group);
+        drm_send_modifiers(&g_host);
+    }
     /* The kernel drops pending page flips with DRM master. Retire them here:
      * no flip event will ever arrive for them (TODO(hw): verify on hardware). */
     for (int i = 0; i < d->out_count; i++) {
@@ -443,6 +452,7 @@ static void drm_seat_disable(struct libseat *seat, void *data) {
         o->dirty = 1;
     }
     drm_push_session_event(d, WMDRM_SESSION_EVENT_PAUSE);
+    if (libseat_disable_seat(seat) < 0) perror("instantwm: disable seat");
 }
 
 static const struct libseat_seat_listener drm_seat_listener = {
@@ -617,26 +627,6 @@ static uint32_t drm_caps_of(struct libinput_device *dev) {
     return caps;
 }
 
-static void drm_apply_config_to_device(WmDrm *d, struct libinput_device *dev) {
-    if (d->cfg_tap >= 0 && libinput_device_config_tap_get_finger_count(dev) > 0) {
-        libinput_device_config_tap_set_enabled(
-            dev, d->cfg_tap ? LIBINPUT_CONFIG_TAP_ENABLED : LIBINPUT_CONFIG_TAP_DISABLED);
-    }
-    if (d->cfg_natural >= 0 && libinput_device_config_scroll_has_natural_scroll(dev)) {
-        libinput_device_config_scroll_set_natural_scroll_enabled(dev, d->cfg_natural);
-    }
-    if (d->cfg_profile >= 0 && libinput_device_config_accel_is_available(dev)) {
-        libinput_device_config_accel_set_profile(
-            dev, d->cfg_profile == 0 ? LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT
-                                     : LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE);
-    }
-    if (d->cfg_speed_set && libinput_device_config_accel_is_available(dev)) {
-        libinput_device_config_accel_set_speed(dev, (double)d->cfg_speed / 1000.0);
-    }
-    if (d->cfg_left >= 0 && libinput_device_config_left_handed_is_available(dev)) {
-        libinput_device_config_left_handed_set(dev, d->cfg_left);
-    }
-}
 
 /* --- touch output mapping (Rust input/drm.rs + input/touch.rs) ----------- */
 
@@ -2019,6 +2009,8 @@ static void drm_send_modifiers(WmwlHost *h) {
     modifiers_send(h);
 }
 
+extern uint32_t wmwl_switch_vt(uint32_t code, uint32_t mods);
+
 static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
     WmwlHost *h = &g_host;
     enum libinput_event_type type = libinput_event_get_type(ev);
@@ -2032,9 +2024,11 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
         }
         drm_tablet_register_device(d, dev);
         drm_lid_device_added(d, dev);
-        drm_apply_config_to_device(d, dev);
+        d->devices_changed = 1;
         return;
     case LIBINPUT_EVENT_DEVICE_REMOVED:
+        if (libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_KEYBOARD))
+            shortcut_cancel(h);
         for (int i = 0; i < d->input_dev_count; i++) {
             if (d->input_devs[i] == dev) {
                 d->input_devs[i] = d->input_devs[d->input_dev_count - 1];
@@ -2058,6 +2052,19 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
         struct libinput_event_keyboard *ke = libinput_event_get_keyboard_event(ev);
         uint32_t code = libinput_event_keyboard_get_key(ke);
         int pressed = libinput_event_keyboard_get_key_state(ke) == LIBINPUT_KEY_STATE_PRESSED;
+        if (!d->session_active || code >= WM_KEY_STATE_CAP) return;
+        if (!pressed && d->vt_keys[code]) {
+            d->vt_keys[code] = 0;
+            return;
+        }
+        uint32_t vt = pressed && h->xkb_state ? wmwl_switch_vt(code, x11_mods_of(h->xkb_state)) : 0;
+        if (vt) {
+            shortcut_cancel(h);
+            d->vt_keys[code] = 1;
+            if (libseat_switch_session(d->seat, (int)vt) < 0)
+                perror("instantwm: switch VT");
+            return;
+        }
         host_key(h, code, pressed);
         drm_send_modifiers(h);
         mark_dirty(h);
@@ -2477,6 +2484,7 @@ void wmwl_drm_close(uint64_t handle);
  * udev. Safe on a partially initialized session. */
 static void drm_teardown(WmDrm *d) {
     WmwlHost *h = &g_host;
+    if (h->shortcut_timer) { wl_event_source_remove(h->shortcut_timer); h->shortcut_timer = NULL; }
     if (d->monitor_source) { wl_event_source_remove(d->monitor_source); d->monitor_source = NULL; }
     if (d->monitor) d->monitor = udev_monitor_unref(d->monitor);
     if (d->drm_source != NULL) { wl_event_source_remove(d->drm_source); d->drm_source = NULL; }
@@ -2526,11 +2534,6 @@ uint64_t wmwl_drm_open(const uint8_t *seat_name, size_t seat_len) {
     d->egl_display = EGL_NO_DISPLAY;
     d->egl_context = EGL_NO_CONTEXT;
     d->lid = -1;
-    d->cfg_tap = -1;
-    d->cfg_natural = -1;
-    d->cfg_profile = -1;
-    d->cfg_speed_set = 0;
-    d->cfg_left = -1;
     char namebuf[256];
     const char *seat = cstr_arg(seat_name, seat_len, namebuf, sizeof namebuf);
     if (seat == NULL || seat[0] == 0) seat = "seat0";
@@ -2581,6 +2584,10 @@ uint64_t wmwl_drm_open(const uint8_t *seat_name, size_t seat_len) {
     d->li_source = wl_event_loop_add_fd(h->loop, libinput_get_fd(d->li), WL_EVENT_READABLE,
                                        drm_li_dispatch, d);
     if (d->li_source == NULL) goto fail;
+    h->shortcut_timer = wl_event_loop_add_timer(h->loop, shortcut_repeat, h);
+    if (!h->shortcut_timer) goto fail;
+    /* assign_seat queues initial devices without an fd readiness edge. */
+    drm_li_dispatch(-1, 0, d);
 
     drm_watch_connectors(d);
     drm_relayout(d);
@@ -2619,9 +2626,13 @@ int32_t wmwl_drm_poll_event(uint64_t handle, WmwlEvent *ev) {
     WmwlHost *h = &g_host;
     /* Bounded pump: one event-loop round (all fd sources), then at most one
      * frame, then one queued event. Never loops on pending flips. */
-    wl_event_loop_dispatch(h->loop, 0);
-    wl_display_flush_clients(h->display);
+    host_pump_events(h);
     if (d->session_active && (h->dirty != 0)) drm_render(d);
+    if (d->seat_event || d->hotplug_pending) return -2; /* drain before popping input */
+    if (d->devices_changed) {
+        d->devices_changed = 0;
+        return -1; /* reapply Blood device rules before the first input */
+    }
     while (pop_event(h, ev)) {
         if (ev->kind == WM_EVENT_TABLET_PAD_PRESS &&
             (ev->serial != d->input_generation || !d->session_active ||
@@ -2668,10 +2679,14 @@ uint32_t wmwl_drm_outputs(uint64_t handle, WmDrmOutput *out, size_t out_len) {
 uint32_t wmwl_drm_take_session_event(uint64_t handle) {
     WmDrm *d = drm_of(handle);
     if (d == NULL) return 0;
-    if (d->session_head == d->session_tail) return 0;
-    uint32_t kind = d->session_queue[d->session_head];
-    d->session_head = (d->session_head + 1) % WMDRM_SESSION_QUEUE;
-    return kind;
+    if (d->seat_event) {
+        uint32_t kind = d->seat_event;
+        d->seat_event = 0;
+        return kind;
+    }
+    if (!d->hotplug_pending) return 0;
+    d->hotplug_pending = 0;
+    return WMDRM_SESSION_EVENT_HOTPLUG;
 }
 
 uint32_t wmwl_drm_session_state(uint64_t handle) {
@@ -2737,14 +2752,28 @@ int32_t wmwl_drm_input_config(uint64_t handle, uint32_t index, int32_t tap, int3
         return (int32_t)drm_touch_cfg_command(&d->touch_cfg, index, tap, natural,
                                               profile, speed_x1000, speed_set, left_handed);
     }
-    d->cfg_tap = tap;
-    d->cfg_natural = natural;
-    d->cfg_profile = profile;
-    d->cfg_speed = speed_x1000;
-    d->cfg_speed_set = speed_set;
-    d->cfg_left = left_handed;
     if ((uint32_t)d->input_dev_count <= index) return 0;
-    drm_apply_config_to_device(d, d->input_devs[index]);
+    struct libinput_device *dev = d->input_devs[index];
+    if (tap >= 0 && libinput_device_config_tap_get_finger_count(dev) > 0) {
+        libinput_device_config_tap_set_enabled(
+            dev, tap ? LIBINPUT_CONFIG_TAP_ENABLED : LIBINPUT_CONFIG_TAP_DISABLED);
+        libinput_device_config_tap_set_drag_enabled(
+            dev, tap ? LIBINPUT_CONFIG_DRAG_ENABLED : LIBINPUT_CONFIG_DRAG_DISABLED);
+    }
+    if (natural >= 0 && libinput_device_config_scroll_has_natural_scroll(dev)) {
+        libinput_device_config_scroll_set_natural_scroll_enabled(dev, natural);
+    }
+    if (profile >= 0 && libinput_device_config_accel_is_available(dev)) {
+        libinput_device_config_accel_set_profile(
+            dev, profile == 0 ? LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT
+                                     : LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE);
+    }
+    if (speed_set && libinput_device_config_accel_is_available(dev)) {
+        libinput_device_config_accel_set_speed(dev, (double)speed_x1000 / 1000.0);
+    }
+    if (left_handed >= 0 && libinput_device_config_left_handed_is_available(dev)) {
+        libinput_device_config_left_handed_set(dev, left_handed);
+    }
     return 1;
 }
 
@@ -3119,10 +3148,6 @@ uint64_t wmwl_test_drm_touch_host_open(void) {
     memset(&g_test_drm, 0, sizeof g_test_drm);
     g_test_drm.open = 1;
     g_test_drm.lid = 0;
-    g_test_drm.cfg_tap = -1;
-    g_test_drm.cfg_natural = -1;
-    g_test_drm.cfg_profile = -1;
-    g_test_drm.cfg_left = -1;
     g_test_drm_active = 1;
     memset(&g_test_touch_dev, 0, sizeof g_test_touch_dev);
     g_test_touch_dev.caps = WMDRM_CAP_TOUCH;

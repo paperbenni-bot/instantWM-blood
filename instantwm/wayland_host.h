@@ -1078,6 +1078,7 @@ typedef struct WmwlFallbackFace {
 typedef struct WmwlPendingKey {
     uint32_t code, target;
     int pressed;
+    uint64_t serial; /* distinguish re-press before the first verdict */
 } WmwlPendingKey;
 
 struct WmwlHost {
@@ -1281,6 +1282,8 @@ struct WmwlHost {
     struct wl_surface *host_cursor_surface;
     struct wl_buffer *host_cursor_buffer;
     int32_t repeat_rate, repeat_delay;
+    struct wl_event_source *shortcut_timer; /* DRM only */
+    WmwlEvent shortcut;
 
     EGLDisplay egl_display;
     EGLContext egl_context;
@@ -1679,6 +1682,8 @@ void pointer_focus_update(WmwlHost *h, int motion);
 WmwlSurface *wmwl_border_ring_surface_at(WmwlHost *h, int32_t x, int32_t y);
 void pointer_button_send(WmwlHost *h, uint32_t button, int pressed);
 void key_send_to_focus(WmwlHost *h, uint32_t evdev_code, int pressed);
+int shortcut_repeat(void *data);
+void shortcut_cancel(WmwlHost *h);
 int key_policy_defer(WmwlHost *h, uint32_t evdev_code, int pressed);
 void modifiers_send(WmwlHost *h);
 void seat_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
@@ -2172,6 +2177,7 @@ void xwl_surface_gone(WmwlHost *h, WmwlSurface *s);
 void xwayland_shell_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void xwl_surface_serial_committed(WmwlHost *h, WmwlSurface *s);
 void xwl_set_input_focus(WmwlHost *h, xcb_window_t xid);
+void host_pump_events(WmwlHost *h);
 void xwl_process_pending(WmwlHost *h);
 void xwl_selection_notify_wayland(WmwlHost *h, int cleared);
 uint64_t wmwl_test_xwayland_selection_step(uint32_t owner, uint32_t ev);

@@ -1096,11 +1096,8 @@ static void xwl_selection_push_wayland(WmwlHost *h) {
     xcb_flush(x->conn);
 }
 
-/* Deferred work: clipboard sync decides outside protocol dispatch, and layer
- * keyboard ownership is re-derived once per loop tick (a layer maps on buffer
- * commit, which has no hook here). */
+/* Clipboard sync runs after protocol dispatch. */
 void xwl_process_pending(WmwlHost *h) {
-    layer_focus_reconcile(h);
     Xwl *x = &h->xwl;
     if (!x->ready) return;
     if (x->sel_check_x11) {

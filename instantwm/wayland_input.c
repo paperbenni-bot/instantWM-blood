@@ -270,7 +270,7 @@ static WmwlSurface *layer_topmost_exclusive(WmwlHost *h) {
 }
 
 /* Re-derive layer keyboard ownership from the current layer state. Runs once
- * per event-loop tick (xwl_process_pending) because a layer maps on buffer
+ * per event-loop tick (host_pump_events) because a layer maps on buffer
  * commit, which no hook of this module owns. */
 void layer_focus_reconcile(WmwlHost *h) {
     /* Cursor surface commits have no hook of their own: observe the commit
@@ -513,7 +513,9 @@ void key_send_to_focus(WmwlHost *h, uint32_t evdev_code, int pressed) {
 int key_policy_defer(WmwlHost *h, uint32_t evdev_code, int pressed) {
     if (!h->key_policy) return 0;
     WmwlSurface *target = input_keyboard_target(h);
-    h->pending_keys[h->pk_head] = (WmwlPendingKey){evdev_code, target ? target->id : 0, pressed};
+    h->pending_keys[h->pk_head] = (WmwlPendingKey){
+        evdev_code, target ? target->id : 0, pressed, h->shortcut.serial,
+    };
     h->pk_head = (h->pk_head + 1u) % h->event_capacity;
     return 1;
 }
@@ -521,6 +523,8 @@ int key_policy_defer(WmwlHost *h, uint32_t evdev_code, int pressed) {
 /* Blood returns the next state in the low byte and delivery in bit 8. */
 extern uint32_t wmwl_key_transition(uint32_t state, uint32_t pressed,
                                     uint32_t consumed, uint32_t same_target);
+
+extern uint32_t wmwl_repeat_arrow(uint32_t sym, uint32_t consumed);
 
 int32_t wmwl_key_result(uint64_t handle, int32_t consumed) {
     WmwlHost *h = host_of(handle);
@@ -534,6 +538,13 @@ int32_t wmwl_key_result(uint64_t handle, int32_t consumed) {
         (!h->key_state[code] || key.target == h->key_target[code]);
     uint32_t plan = wmwl_key_transition(h->key_state[code], key.pressed != 0,
                                          consumed != 0, same);
+    if (h->shortcut_timer && code && h->shortcut.code == code && key.pressed &&
+        key.serial == h->shortcut.serial) {
+        if (h->repeat_rate > 0 && wmwl_repeat_arrow(h->shortcut.keysym, consumed)) {
+            int delay = h->key_state[code] ? 1000 / h->repeat_rate : h->repeat_delay;
+            wl_event_source_timer_update(h->shortcut_timer, delay > 0 ? delay : 1);
+        } else shortcut_cancel(h);
+    }
     h->key_state[code] = (uint8_t)plan;
     h->key_target[code] = key.pressed ? key.target : 0;
     if (plan & 0x100u) key_send_to_focus(h, code, key.pressed);

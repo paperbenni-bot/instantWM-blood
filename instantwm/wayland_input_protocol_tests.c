@@ -63,9 +63,7 @@ static int ip_pump(IPClient *c, int rounds) {
     WmwlHost *h = c->host;
     for (int i = 0; i < rounds; i++) {
         wl_display_flush(c->display);
-        wl_event_loop_dispatch(h->loop, 0);
-        xwl_process_pending(h);
-        wl_display_flush_clients(h->display);
+        host_pump_events(h);
         if (wl_display_dispatch_pending(c->display) < 0) return 0;
         if (wl_display_prepare_read(c->display) == 0) {
             struct pollfd p = { wl_display_get_fd(c->display), POLLIN, 0 };
@@ -165,9 +163,7 @@ static void ip_close(IPClient *c) {
     wl_display_disconnect(c->display);
     c->display = NULL;
     for (int i = 0; i < 4; i++) {
-        wl_event_loop_dispatch(c->host->loop, 0);
-        xwl_process_pending(c->host);
-        wl_display_flush_clients(c->host->display);
+        host_pump_events(c->host);
     }
 }
 

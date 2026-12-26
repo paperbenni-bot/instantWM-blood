@@ -717,6 +717,16 @@ pub fn DrmSessionState.step(mut s: DrmSessionState, kind: u32) -> DrmSessionActi
     DrmSessionActions { render: false, reprobe: false }
 }
 
+/// Consume at most one modeset for a dispatch batch. A reprobe already
+/// marks all realized heads dirty. Keep work pending while another VT owns KMS.
+pub fn DrmSessionState.take_actions(mut s: DrmSessionState) -> DrmSessionActions {
+    if !s.active { return DrmSessionActions { render: false, reprobe: false } }
+    let actions = DrmSessionActions { render: s.needs_repaint && !s.needs_reprobe, reprobe: s.needs_reprobe }
+    s.needs_repaint = false
+    s.needs_reprobe = false
+    actions
+}
+
 // ---------------------------------------------------------------------------
 // Lid policy
 // ---------------------------------------------------------------------------
@@ -1769,26 +1779,49 @@ pub fn drm_plan_input_configs(
     calls
 }
 
-/// Apply the WM's input configuration to every connected libinput device:
-/// read the live device list, resolve each device's patch in Blood, then push
-/// the flat settings to the host. Port of Rust reconfigure_all_devices.
-pub fn drm_apply_input_config(handle: u64, configs: Map<str, InputCfgPatch>) needs { WlHost } {
+// Keep only the four resolved device classes for hotplug. Device indices
+// change on removal, so always select by the current capability mask.
+@derive(std.Copy)
+pub struct DrmInputRules {
+    pub keyboard: DrmInputCall,
+    pub pointer: DrmInputCall,
+    pub touch: DrmInputCall,
+    pub touchpad: DrmInputCall,
+}
+
+pub fn drm_input_rules(configs: Map<str, InputCfgPatch>) -> DrmInputRules {
+    let calls = drm_plan_input_configs([DRM_DEV_CAP_KEYBOARD, DRM_DEV_CAP_POINTER,
+                                       DRM_DEV_CAP_TOUCH, DRM_DEV_CAP_GESTURE], configs)
+    DrmInputRules { keyboard: calls[0], pointer: calls[1], touch: calls[2], touchpad: calls[3] }
+}
+
+pub fn drm_rule_for_device(rules: DrmInputRules, caps: u32) -> DrmInputCall {
+    match drm_device_type_key(caps) {
+        "type:touchpad" => rules.touchpad,
+        "type:touch" => rules.touch,
+        "type:pointer" => rules.pointer,
+        _ => rules.keyboard,
+    }
+}
+
+fn drm_configure_devices(handle: u64, rules: DrmInputRules) needs { WlHost } {
     let raw: [WmDrmInputDevice; 16] = [WmDrmInputDevice.zero(); 16]
     let total = WlHost.drm_input_devices(handle, mut raw)
     let n = if total.to_u64() > 16u64 { 16u64 } else { total.to_u64() }
-    let caps: Vec<u32> = []
-    let i: u64 = 0
+    let i = 0u64
     while i < n {
-        caps.push(raw[i].caps)
-        i += 1
-    }
-    let calls = drm_plan_input_configs(caps, configs)
-    for call in calls.view_of() {
+        let call = drm_rule_for_device(rules, raw[i].caps)
         let _ = WlHost.drm_input_config(
-            handle, call.index, call.tap, call.natural_scroll, call.accel_profile,
+            handle, i.to_u32(), call.tap, call.natural_scroll, call.accel_profile,
             call.speed_x1000, if call.speed_set { 1i32 } else { 0i32 }, call.left_handed,
         )
+        i += 1
     }
+}
+
+pub fn drm_apply_input_config(handle: u64, configs: Map<str, InputCfgPatch>) -> DrmInputRules needs { WlHost } {
+    let rules = drm_input_rules(configs.clone())
+    drm_configure_devices(handle, rules)
     // Push the live map_to_output rule snapshot through the same host seam so
     // touch events resolve the current config without reconfiguring devices.
     let touch_calls = drm_plan_touch_rule_calls(configs)
@@ -1798,7 +1831,12 @@ pub fn drm_apply_input_config(handle: u64, configs: Map<str, InputCfgPatch>) nee
             call.arg4, call.arg5,
         )
     }
+    rules
 }
+
+// Internal poll statuses. Positive means a queued event, zero means idle.
+const DRM_POLL_DEVICES: i32 = -1
+const DRM_POLL_SESSION: i32 = -2
 
 /// Initial lid cache value: no switch state reported yet.
 const LID_STATE_UNKNOWN: i32 = -2
@@ -1822,6 +1860,7 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
     let borders: std.cell.Cell<WlBorderState> = std.cell.Cell.new(WlBorderState.empty())
     let focused: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
     let session: std.cell.Cell<DrmSessionState> = std.cell.Cell.new(DrmSessionState.new())
+    let input_rules: std.cell.Cell<DrmInputRules> = std.cell.Cell.new(drm_input_rules(Map.new()))
     let lid_policy: std.cell.Cell<LidPolicyState> = std.cell.Cell.new(LidPolicyState.new())
     let lid_last: std.cell.Cell<i32> = std.cell.Cell.new(LID_STATE_UNKNOWN)
     let visibility_hash: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
@@ -1844,21 +1883,28 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
                 return Option<BackendEvent>.Some(.RandrChanged)
             }
         }
-        // Session (VT) events first: a paused session must not render, and a
-        // resume marks every output dirty before the next poll.
-        let st = std.cell.Cell.get(session)
-        let n: u64 = 0
-        while n < 16u64 {
-            let kind = WlHost.drm_take_session_event(handle)
-            if kind == DRM_SESSION_EVENT_NONE { break }
-            let act = DrmSessionState.step(mut st, kind)
-            if act.render { let _ = WlHost.drm_repaint(handle) }
-            if act.reprobe { let _ = WlHost.drm_reprobe(handle) }
-            n += 1
-        }
-        std.cell.Cell.set(session, st)
         let ev: WmwlEvent = WmwlEvent.zero()
-        if WlHost.drm_poll_event(handle, mut ev) != 1i32 {
+        let result = WlHost.drm_poll_event(handle, mut ev)
+        while result == DRM_POLL_DEVICES || result == DRM_POLL_SESSION {
+            if result == DRM_POLL_DEVICES {
+                drm_configure_devices(handle, std.cell.Cell.get(input_rules))
+            } else {
+                // A reprobe queues RandrChanged. Drain before sleeping so
+                // connector changes do not have to wait for another key.
+                let st = std.cell.Cell.get(session)
+                let kind = WlHost.drm_take_session_event(handle)
+                while kind != DRM_SESSION_EVENT_NONE {
+                    let _ = DrmSessionState.step(mut st, kind)
+                    kind = WlHost.drm_take_session_event(handle)
+                }
+                let act = DrmSessionState.take_actions(mut st)
+                std.cell.Cell.set(session, st)
+                if act.reprobe { let _ = WlHost.drm_reprobe(handle) }
+                if act.render { let _ = WlHost.drm_repaint(handle) }
+            }
+            result = WlHost.drm_poll_event(handle, mut ev)
+        }
+        if result != 1i32 {
             return Option<BackendEvent>.None
         }
         if ev.kind == WLEV_MOTION || ev.kind == WLEV_BUTTON_PRESS || ev.kind == WLEV_BUTTON_RELEASE {
@@ -1902,7 +1948,7 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
 
     fn apply_input_config(patches: Map<str, InputCfgPatch>) {
         let _ = wayland_apply_input_config(handle, patches.clone())
-        drm_apply_input_config(handle, patches)
+        std.cell.Cell.set(input_rules, drm_apply_input_config(handle, patches))
     }
 
     fn apply_visibility(entries: Vec<VisibilityEntry>) {
@@ -2062,27 +2108,7 @@ pub layer WaylandDrmBackend(handle: u64): Backend needs { WlHost } {
     }
 
     fn paint_bar(win: u32, list: PaintList) {
-        if WlHost.draw_begin(handle, win, list.width, list.height) != 1i32 { return }
-        for item in list.items.view_of() {
-            match item {
-                .Rect { x, y, w, h, color } => {
-                    let _ = WlHost.draw_rect(handle, x, y, w, h, wl_paint_argb(color))
-                }
-                .Text { x, y, text, color, bg, role, clip_w } => {
-                    let _ = bg
-                    let role_num = match role {
-                        .Text => 0u32,
-                        .Icon => 1u32,
-                    }
-                    let baseline = y + WlHost.font_ascent(handle, role_num)
-                    let _ = WlHost.draw_text(handle, x, baseline, text, wl_paint_argb(color), role_num, clip_w)
-                }
-                .Blit { x, y, w, h, rgba } => {
-                    let _ = WlHost.draw_image(handle, rgba.view_of(), x, y, w, h)
-                }
-            }
-        }
-        let _ = WlHost.draw_present(handle, win)
+        wayland_paint_bar(handle, win, list)
     }
 
     fn grab_bindings(binds: Vec<Keybind>, buttons: Vec<MouseBind>) {
