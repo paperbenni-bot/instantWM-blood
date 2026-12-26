@@ -2512,6 +2512,7 @@ static int drm_egl_init(WmDrm *d) {
     if (d->egl_display == EGL_NO_DISPLAY) return 0;
     EGLint major = 0, minor = 0;
     if (!eglInitialize(d->egl_display, &major, &minor)) {
+        fprintf(stderr, "instantwm: DRM eglInitialize failed (err=0x%x)\n", eglGetError());
         d->egl_display = EGL_NO_DISPLAY;
         return 0;
     }
@@ -2605,7 +2606,7 @@ uint64_t wmwl_drm_open(const uint8_t *seat_name, size_t seat_len) {
     if (seat == NULL || seat[0] == 0) seat = "seat0";
     snprintf(d->seat_name, sizeof d->seat_name, "%s", seat);
 
-    if (wmwl_open_headless(NULL, 0, 1280, 720) == 0) goto fail;
+    if (wmwl_open_headless_deferred(NULL, 0, 1280, 720) == 0) goto fail;
     h->egl_display = EGL_NO_DISPLAY;
     h->egl_context = EGL_NO_CONTEXT;
     h->egl_surface = EGL_NO_SURFACE;
@@ -2641,6 +2642,7 @@ uint64_t wmwl_drm_open(const uint8_t *seat_name, size_t seat_len) {
     if (!eglMakeCurrent(d->egl_display, d->outs[0].egl, d->outs[0].egl, d->egl_context)) goto fail;
     h->egl_surface = d->outs[0].egl;
     if (!gl_init(h)) goto fail;
+    dmabuf_register_for_card(h, d->drm_fd, d->drm_path);
 
     d->drm_source = wl_event_loop_add_fd(h->loop, d->drm_fd, WL_EVENT_READABLE,
                                         drm_fd_dispatch, d);

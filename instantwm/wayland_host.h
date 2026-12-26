@@ -1517,6 +1517,7 @@ int32_t wmwl_apply_output_config(uint64_t handle, int32_t enabled, int32_t width
                                  int32_t scale);
 uint64_t wmwl_open(const uint8_t *name, size_t name_len);
 uint64_t wmwl_open_headless(const uint8_t *name, size_t name_len, int32_t width, int32_t height);
+uint64_t wmwl_open_headless_deferred(const uint8_t *name, size_t name_len, int32_t width, int32_t height);
 void wmwl_close(uint64_t handle);
 int32_t wmwl_fd(uint64_t handle);
 int32_t wmwl_flush(uint64_t handle);
@@ -2058,12 +2059,14 @@ int32_t wmwl_test_dmabuf_encode_device(uint64_t device_bits, uint8_t *out, size_
 int32_t wmwl_test_egl_client_init(uint64_t handle);
 void dmabuf_probe(WmwlHost *h);
 void dmabuf_register(WmwlHost *h);
+void dmabuf_register_for_card(WmwlHost *h, int card_fd, const char *card_path);
 void syncobj_init(WmwlHost *h);
 void syncobj_teardown(WmwlHost *h);
 int32_t wmwl_test_dmabuf(uint64_t handle);
 int32_t wmwl_test_dmabuf_feedback_v4(uint64_t handle);
 int32_t wmwl_test_dmabuf_set_scanout(uint64_t handle, uint64_t device_bits);
 int32_t wmwl_test_dmabuf_seed_formats(uint64_t handle);
+int32_t wmwl_test_dmabuf_select_priority(void);
 int32_t wmwl_test_wl_drm_enable(uint64_t handle);
 int32_t wmwl_test_wl_drm(uint64_t handle);
 int32_t wmwl_test_explicit_sync(uint64_t handle);

@@ -647,7 +647,7 @@ static void host_disconnect(WmwlHost *h) {
     if (h->host_compositor != NULL) { wl_compositor_destroy(h->host_compositor); h->host_compositor = NULL; }
     if (h->host_display != NULL) { wl_display_disconnect(h->host_display); h->host_display = NULL; }
 }
-static int display_setup(WmwlHost *h, const char *sock_name) {
+static int display_setup_internal(WmwlHost *h, const char *sock_name, int register_dmabuf) {
     h->display = wl_display_create();
     if (h->display == NULL) return 0;
     h->loop = wl_display_get_event_loop(h->display);
@@ -672,7 +672,7 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     workspace_register(h);
     toplevel_icon_register(h);
     transient_seat_register(h);
-    dmabuf_register(h);
+    if (register_dmabuf) dmabuf_register(h);
     input_ext_register(h);
     gestures_register(h);
     tablet_register(h);
@@ -732,6 +732,7 @@ static void host_reset(WmwlHost *h) {
     h->egl_display = EGL_NO_DISPLAY;
     h->egl_context = EGL_NO_CONTEXT;
     h->egl_surface = EGL_NO_SURFACE;
+    h->drm_fd = -1;
     h->cursor_shape = 0;
     h->repeat_rate = 25;
     h->repeat_delay = 600;
@@ -849,7 +850,7 @@ uint64_t wmwl_open(const uint8_t *name, size_t name_len) {
         return 0;
     }
 
-    if (!display_setup(h, sock_name)) goto fail;
+    if (!display_setup_internal(h, sock_name, 1)) goto fail;
     xkb_init_default(h);
     xwl_init(h);
     h->width = 1280;
@@ -874,7 +875,8 @@ fail:
     return 0;
 }
 
-uint64_t wmwl_open_headless(const uint8_t *name, size_t name_len, int32_t width, int32_t height) {
+static uint64_t open_headless_internal(const uint8_t *name, size_t name_len,
+                                       int32_t width, int32_t height, int register_dmabuf) {
     if (g_host.open) wmwl_close(host_handle());
     host_reset(&g_host);
     wmwl_output_mirror_reset();
@@ -884,7 +886,7 @@ uint64_t wmwl_open_headless(const uint8_t *name, size_t name_len, int32_t width,
     h->height = height > 0 ? height : 720;
     char namebuf[256];
     const char *sock_name = cstr_arg(name, name_len, namebuf, sizeof namebuf);
-    if (!display_setup(h, sock_name)) goto fail;
+    if (!display_setup_internal(h, sock_name, register_dmabuf)) goto fail;
     xkb_init_default(h);
     xwl_init(h);
     h->open = 1;
@@ -896,6 +898,17 @@ fail:
     xkb_teardown(h);
     host_clear(h);
     return 0;
+}
+
+uint64_t wmwl_open_headless(const uint8_t *name, size_t name_len, int32_t width, int32_t height) {
+    return open_headless_internal(name, name_len, width, height, 1);
+}
+
+/* Bare-metal DRM opens its KMS card after creating the Wayland display; defer
+ * dmabuf/syncobj/wl_drm registration so it binds to that card's render node
+ * instead of probing /dev/dri/renderD128 or /dev/dri/card0 prematurely. */
+uint64_t wmwl_open_headless_deferred(const uint8_t *name, size_t name_len, int32_t width, int32_t height) {
+    return open_headless_internal(name, name_len, width, height, 0);
 }
 
 void wmwl_close(uint64_t handle) {

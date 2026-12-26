@@ -60,6 +60,48 @@ static void *egl_proc(const char *name) {
 static dev_t dmabuf_egl_device(WmwlHost *h);
 static dev_t dmabuf_node_device(WmwlHost *h);
 
+static int dmabuf_format_priority(uint32_t format) {
+    if (format == DRM_FORMAT_ARGB8888 || format == DRM_FORMAT_XRGB8888) return 0;
+    if (format == DRM_FORMAT_ABGR8888 || format == DRM_FORMAT_XBGR8888) return 1;
+    if (fourcc_rgb_bpp(format) == 4) return 2;
+    return 3;
+}
+
+/* Fill `out` with up to `cap` indices into `fmts`, prioritizing core 32-bit
+ * RGB formats so drivers reporting >32 formats cannot evict ARGB8888/XRGB8888. */
+static int dmabuf_select_format_indices(const EGLint *fmts, int count, int *out, int cap) {
+    int written = 0;
+    for (int prio = 0; prio <= 3 && written < cap; prio++) {
+        for (int i = 0; i < count && written < cap; i++) {
+            if (dmabuf_format_priority((uint32_t)fmts[i]) == prio) out[written++] = i;
+        }
+    }
+    return written;
+}
+
+/* Filter out external-only modifiers and keep up to `cap` modifiers, placing
+ * DRM_FORMAT_MOD_LINEAR first when supported so >16-modifier drivers cannot
+ * drop it. */
+static int dmabuf_select_modifiers(const EGLuint64KHR *mods, const EGLBoolean *external,
+                                   int count, uint64_t *out, int cap) {
+    if (cap <= 0) return 0;
+    int kept = 0;
+    for (int m = 0; m < count; m++) {
+        if (external != NULL && external[m]) continue;
+        if ((uint64_t)mods[m] == DRM_FORMAT_MOD_LINEAR) {
+            out[kept++] = DRM_FORMAT_MOD_LINEAR;
+            break;
+        }
+    }
+    for (int m = 0; m < count && kept < cap; m++) {
+        if (external != NULL && external[m]) continue;
+        uint64_t mod = (uint64_t)mods[m];
+        if (mod == DRM_FORMAT_MOD_LINEAR) continue;
+        out[kept++] = mod;
+    }
+    return kept;
+}
+
 void dmabuf_probe(WmwlHost *h) {
     if (h->dmabuf_probed) return;
     /* Headless hosts have no EGL display until GL is needed; create it so the
@@ -70,7 +112,10 @@ void dmabuf_probe(WmwlHost *h) {
     h->dmabuf_format_count = 0;
     if (h->egl_display == EGL_NO_DISPLAY) return;
     const char *ext = eglQueryString(h->egl_display, EGL_EXTENSIONS);
-    if (ext == NULL || strstr(ext, "EGL_EXT_image_dma_buf_import") == NULL) return;
+    if (ext == NULL || strstr(ext, "EGL_EXT_image_dma_buf_import") == NULL) {
+        fprintf(stderr, "instantwm: EGL_EXT_image_dma_buf_import unavailable; clients will use wl_shm\n");
+        return;
+    }
     h->dmabuf_import_ok = 1;
     h->dmabuf_modifiers_ok = strstr(ext, "EGL_EXT_image_dma_buf_import_modifiers") != NULL;
 
@@ -81,35 +126,42 @@ void dmabuf_probe(WmwlHost *h) {
             (PFNEGLQUERYDMABUFMODIFIERSEXTPROC)egl_proc("eglQueryDmaBufModifiersEXT");
         if (query_formats == NULL || query_mods == NULL) { h->dmabuf_modifiers_ok = 0; return; }
         EGLint n = 0;
-        if (!query_formats(h->egl_display, 0, NULL, &n) || n <= 0) return;
+        if (!query_formats(h->egl_display, 0, NULL, &n) || n <= 0) {
+            fprintf(stderr, "instantwm: eglQueryDmaBufFormatsEXT returned no formats\n");
+            return;
+        }
         EGLint *fmts = calloc((size_t)n, sizeof *fmts);
-        if (fmts == NULL) return;
-        if (!query_formats(h->egl_display, n, fmts, &n)) { free(fmts); return; }
-        for (EGLint i = 0; i < n && h->dmabuf_format_count < 32; i++) {
+        int *order = calloc((size_t)n, sizeof *order);
+        if (fmts == NULL || order == NULL) { free(fmts); free(order); return; }
+        if (!query_formats(h->egl_display, n, fmts, &n)) { free(fmts); free(order); return; }
+        int selected = dmabuf_select_format_indices(fmts, (int)n, order, (int)n);
+        for (int s = 0; s < selected && h->dmabuf_format_count < 32; s++) {
+            EGLint fmt = fmts[order[s]];
             EGLint mcount = 0;
-            if (!query_mods(h->egl_display, (EGLint)fmts[i], 0, NULL, NULL, &mcount)) continue;
+            if (!query_mods(h->egl_display, fmt, 0, NULL, NULL, &mcount)) continue;
             if (mcount <= 0) continue;
             EGLuint64KHR *mods = calloc((size_t)mcount, sizeof *mods);
             EGLBoolean *external = calloc((size_t)mcount, sizeof *external);
             if (mods == NULL || external == NULL) { free(mods); free(external); continue; }
-            if (!query_mods(h->egl_display, (EGLint)fmts[i], mcount, mods, external, &mcount)) {
+            if (!query_mods(h->egl_display, fmt, mcount, mods, external, &mcount)) {
                 free(mods); free(external); continue;
             }
             int idx = h->dmabuf_format_count;
-            h->dmabuf_formats[idx] = (uint32_t)fmts[i];
-            int kept = 0;
-            for (EGLint m = 0; m < mcount && kept < 16; m++) {
-                if (external[m]) continue;
-                h->dmabuf_mods[idx][kept++] = (uint64_t)mods[m];
-            }
+            int kept = dmabuf_select_modifiers(mods, external, (int)mcount,
+                                               h->dmabuf_mods[idx], 16);
             free(mods);
             free(external);
             if (kept > 0) {
+                h->dmabuf_formats[idx] = (uint32_t)fmt;
                 h->dmabuf_mod_counts[idx] = kept;
                 h->dmabuf_format_count++;
             }
         }
+        free(order);
         free(fmts);
+        if (h->dmabuf_format_count == 0) {
+            fprintf(stderr, "instantwm: dmabuf probe kept 0 importable formats (driver reported %d)\n", (int)n);
+        }
     } else {
         /* Legacy import: only single-plane formats with an implicit
          * modifier. ARGB8888/XRGB8888 are the ones every driver accepts. */
@@ -1065,7 +1117,9 @@ void wl_drm_bind(struct wl_client *client, void *data, uint32_t version, uint32_
         last_format = h->dmabuf_formats[i];
         have_last = 1;
     }
-    if (version >= 2) wl_drm_send_capabilities(res, 1u /* prime */);
+    if (version >= 2 && h->dmabuf_import_ok && h->dmabuf_format_count > 0) {
+        wl_drm_send_capabilities(res, 1u /* prime */);
+    }
 }
 
 void wl_drm_register_with_device(WmwlHost *h, const char *device) {
@@ -1080,6 +1134,33 @@ void wl_drm_register_with_device(WmwlHost *h, const char *device) {
     }
 }
 
+static int dmabuf_open_validated_drm_node(const char *path, char *out_path, size_t out_cap) {
+    if (path == NULL || path[0] == 0) return -1;
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return -1;
+    drmVersionPtr ver = drmGetVersion(fd);
+    if (ver == NULL) {
+        close(fd);
+        return -1;
+    }
+    drmFreeVersion(ver);
+    if (out_path != NULL && out_cap > 0) snprintf(out_path, out_cap, "%s", path);
+    return fd;
+}
+
+static void dmabuf_publish_globals(WmwlHost *h) {
+    uint32_t version = h->dmabuf_main_device != 0 ? 4u : 3u;
+    h->dmabuf_global = wl_global_create(h->display, &zwp_linux_dmabuf_v1_interface, version, h, dmabuf_bind);
+    h->syncobj_global = wl_global_create(h->display, &wp_linux_drm_syncobj_manager_v1_interface, 1, h, syncobj_bind);
+    /* Legacy EGL acceleration path: advertise wl_drm only when the host has a
+     * render node open. Advertising a primary /dev/dri/card* node makes clients
+     * fail auth/open without DRM master. */
+    if (h->drm_fd >= 0 && h->drm_node_path[0] != 0
+        && drmGetNodeTypeFromFd(h->drm_fd) == DRM_NODE_RENDER) {
+        wl_drm_register_with_device(h, h->drm_node_path);
+    }
+}
+
 /* Create both globals and open the render node used for timeline waits. */
 void dmabuf_register(WmwlHost *h) {
     syncobj_init(h);
@@ -1089,15 +1170,51 @@ void dmabuf_register(WmwlHost *h) {
      * feedback, no main_device) like the Rust original: a v4 feedback with
      * main_device 0 breaks client EGL initialization. */
     if (h->dmabuf_main_device == 0) h->dmabuf_main_device = dmabuf_node_device(h);
-    uint32_t version = h->dmabuf_main_device != 0 ? 4u : 3u;
-    h->dmabuf_global = wl_global_create(h->display, &zwp_linux_dmabuf_v1_interface, version, h, dmabuf_bind);
-    h->syncobj_global = wl_global_create(h->display, &wp_linux_drm_syncobj_manager_v1_interface, 1, h, syncobj_bind);
-    /* Legacy EGL acceleration path: advertise wl_drm only when the host has a
-     * usable DRM node open (clients can open the same device). The headless
-     * test hook enables it explicitly to exercise the protocol offline. */
-    if (h->drm_fd >= 0 && h->drm_node_path[0] != 0) {
-        wl_drm_register_with_device(h, h->drm_node_path);
+    dmabuf_publish_globals(h);
+}
+
+/* Bare-metal DRM registration: bind syncobj/dmabuf/wl_drm to the render node
+ * matching the KMS card actually opened through libseat (never probe card0
+ * beforehand, which can steal DRM master or pick the wrong GPU on multi-GPU
+ * laptops). */
+void dmabuf_register_for_card(WmwlHost *h, int card_fd, const char *card_path) {
+    syncobj_teardown(h);
+    h->drm_node_path[0] = 0;
+    h->dmabuf_scanout_device = 0;
+    h->dmabuf_main_device = 0;
+    if (card_fd >= 0) {
+        struct stat st;
+        if (fstat(card_fd, &st) == 0 && S_ISCHR(st.st_mode)) {
+            h->dmabuf_scanout_device = st.st_rdev;
+        }
+        const char *env = getenv("INSTANTWM_DRM_NODE");
+        if (env != NULL && env[0] != 0) {
+            h->drm_fd = dmabuf_open_validated_drm_node(env, h->drm_node_path, sizeof h->drm_node_path);
+        }
+        if (h->drm_fd < 0) {
+            char *render_path = drmGetRenderDeviceNameFromFd(card_fd);
+            if (render_path != NULL) {
+                h->drm_fd = dmabuf_open_validated_drm_node(render_path, h->drm_node_path,
+                                                           sizeof h->drm_node_path);
+                if (h->drm_fd < 0) {
+                    fprintf(stderr, "instantwm: failed to open render node %s for %s\n",
+                            render_path, card_path != NULL ? card_path : "DRM card");
+                }
+                free(render_path);
+            }
+        }
+        if (h->drm_fd >= 0) {
+            struct stat rst;
+            if (fstat(h->drm_fd, &rst) == 0 && S_ISCHR(rst.st_mode)) {
+                h->dmabuf_main_device = rst.st_rdev;
+            }
+        } else {
+            h->dmabuf_main_device = h->dmabuf_scanout_device;
+            fprintf(stderr, "instantwm: no render node open for %s; omitting wl_drm\n",
+                    card_path != NULL ? card_path : "DRM card");
+        }
     }
+    dmabuf_publish_globals(h);
 }
 
 /* Open the render node once for syncobj waits/signals. -1 when none exists
@@ -1109,24 +1226,9 @@ void syncobj_init(WmwlHost *h) {
     h->drm_node_path[0] = 0;
     const char *path = getenv("INSTANTWM_DRM_NODE");
     if (path == NULL || path[0] == 0) path = "/dev/dri/renderD128";
-    int fd = open(path, O_RDWR | O_CLOEXEC);
-    if (fd >= 0) {
-        drmVersionPtr ver = drmGetVersion(fd);
-        if (ver != NULL) {
-            drmFreeVersion(ver);
-            snprintf(h->drm_node_path, sizeof h->drm_node_path, "%s", path);
-        } else { close(fd); fd = -1; }
-    }
+    int fd = dmabuf_open_validated_drm_node(path, h->drm_node_path, sizeof h->drm_node_path);
     if (fd < 0) {
-        path = "/dev/dri/card0";
-        fd = open(path, O_RDWR | O_CLOEXEC);
-        if (fd >= 0) {
-            drmVersionPtr ver = drmGetVersion(fd);
-            if (ver != NULL) {
-                drmFreeVersion(ver);
-                snprintf(h->drm_node_path, sizeof h->drm_node_path, "%s", path);
-            } else { close(fd); fd = -1; }
-        }
+        fd = dmabuf_open_validated_drm_node("/dev/dri/card0", h->drm_node_path, sizeof h->drm_node_path);
     }
     h->drm_fd = fd;
 }
@@ -1249,6 +1351,35 @@ int32_t wmwl_test_dmabuf_seed_formats(uint64_t handle) {
         }
     }
     return h->dmabuf_format_count > 0 ? 1 : 0;
+}
+
+int32_t wmwl_test_dmabuf_select_priority(void) {
+    EGLint fmts[40];
+    for (int i = 0; i < 38; i++) fmts[i] = DRM_FORMAT_NV12;
+    fmts[38] = DRM_FORMAT_XRGB8888;
+    fmts[39] = DRM_FORMAT_ARGB8888;
+    int order[40];
+    int n = dmabuf_select_format_indices(fmts, 40, order, 32);
+    if (n != 32) return 0;
+    if (fmts[order[0]] != DRM_FORMAT_XRGB8888) return 0;
+    if (fmts[order[1]] != DRM_FORMAT_ARGB8888) return 0;
+
+    EGLuint64KHR mods[24];
+    EGLBoolean ext[24];
+    for (int i = 0; i < 24; i++) {
+        mods[i] = (EGLuint64KHR)(0x100u + (unsigned)i);
+        ext[i] = i == 0 ? EGL_TRUE : EGL_FALSE;
+    }
+    mods[23] = DRM_FORMAT_MOD_LINEAR;
+    ext[23] = EGL_FALSE;
+    uint64_t picked[16];
+    int kept = dmabuf_select_modifiers(mods, ext, 24, picked, 16);
+    if (kept != 16) return 0;
+    if (picked[0] != DRM_FORMAT_MOD_LINEAR) return 0;
+    for (int i = 0; i < kept; i++) {
+        if (picked[i] == 0x100u) return 0; /* external-only modifier must be skipped */
+    }
+    return 1;
 }
 
 int32_t wmwl_test_wl_drm_enable(uint64_t handle) {
