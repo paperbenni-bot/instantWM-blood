@@ -1,0 +1,103 @@
+namespace instantwm
+
+// Check every ordered pair of backend snapshots with either end selected.
+// Reconstruct the starting topology with one live float per head, then
+// validate the actual model before reducing it to the next topology.
+@derive(std.Copy)
+pub struct OutputTopology {}
+
+fn topology_outputs(code: u32) -> Vec<BackendOutput> {
+    let a = BackendOutput.new("DP-1", FX_RECT_800)
+    let b = BackendOutput.new("HDMI-1", Rect { x: 800, y: 0, w: 1024, h: 768 })
+    let c = BackendOutput.new("DP-2", Rect { x: -640, y: 0, w: 640, h: 480 })
+    match code {
+        0 => [],
+        1 => [a],
+        2 => [b],
+        3 => [a, b],
+        4 => [b, a],
+        5 => [c, a, b],
+        _ => {
+            b.rect = Rect { x: 0, y: 0, w: 480, h: 640 }
+            b.scale = 2.0
+            [b, c]
+        }
+    }
+}
+
+fn topology_transition_valid(before: u32, after: u32, last: bool) -> bool {
+    let state = fixture_state(2, FX_RECT_800)
+    let old = topology_outputs(before)
+    let _ = reconcile_monitor_state(mut state, old)
+    let ids: Map<str, u64> = Map.new()
+    let count = old.len()
+    let selected = if last { count - 1 } else { 0u64 }
+    for i in 0u64..count {
+        let monitor = state.model.monitors[i]
+        ids.insert(monitor.name.clone(), monitor.id)
+        let client = Client.new(10u32 + i.to_u32())
+        client.tags = 1
+        client.mode = ClientMode.floating()
+        client.geo = Rect { x: monitor.rect.x + 450, y: 120, w: 140, h: 90 }
+        let id = monitor.id
+        if !state.model.add_client(id, move client) { return false }
+    }
+    let chosen = state.model.monitors[selected].id
+    state.model.selected_mon = chosen
+    let focused = 10u32 + selected.to_u32()
+    let _ = focus_resolve_commit(mut state, chosen, .Some(focused))
+    let snapshot = topology_outputs(after)
+    let expected = if snapshot.is_empty() { old } else { snapshot.clone() }
+    let _ = reconcile_monitor_state(mut state, snapshot)
+    if state.model.monitors.len() != expected.len() || !state.model.invariant_violations().is_empty() {
+        return false
+    }
+    if state.selected_window() != .Some(focused) { return false }
+    let clients: Map<u32, bool> = Map.new()
+    for monitor in state.model.monitors.view_of() {
+        if monitor.num < 0 || monitor.num.to_u32().to_u64() >= expected.len() { return false }
+        let output = expected[monitor.num.to_u32().to_u64()]
+        if monitor.name != output.name || monitor.rect != output.rect || monitor.scale != output.scale {
+            return false
+        }
+        match ids.lookup(monitor.name) {
+            .Some(id) => if monitor.id != id { return false },
+            .None => {}
+        }
+        for client in monitor.clients.view_of() {
+            if clients.contains(client.win) || client.tags != 1
+                || !monitor.stack.contains(client.win) || !monitor.z_order.contains(client.win)
+                || !Rect.contains_point(monitor.rect, Point { x: client.geo.x, y: client.geo.y }) {
+                return false
+            }
+            clients.insert(client.win, true)
+        }
+    }
+    for i in 0u64..count {
+        if !clients.contains(10u32 + i.to_u32()) { return false }
+    }
+    true
+}
+
+impl verify.Model<u32, u32> for OutputTopology {
+    fn init(_model: Self, mut out: Vec<u32>) { out.push(1u32) }
+    fn actions(_model: Self, _state: u32, mut out: Vec<u32>) {
+        for code in 0u32..7u32 { out.push(code) }
+    }
+    fn step(_model: Self, state: u32, action: u32) -> Option<u32> {
+        if !topology_transition_valid(state, action, false)
+            || !topology_transition_valid(state, action, true) { return .Some(0u32) }
+        .Some(if action == 0 { state } else { action })
+    }
+    fn check(_model: Self, state: u32, mut broken: Vec<verify.FailureId>) {
+        if state == 0 {
+            broken.push(verify.FailureId.invariant("hotplug", verify.FailureKind.Custom("migration")))
+        }
+    }
+}
+
+test "hotplug preserves output identities clients floating geometry and focus" {
+    let spec = verify.spec<OutputTopology, u32, u32>(OutputTopology {})
+    let space = spec.explore(.{ name: "output_topology" })
+    assert space.is_exhausted() && space.states_len() == 6u64
+}

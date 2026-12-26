@@ -109,37 +109,65 @@ pub fn reconcile_outputs(mut rt: Runtime) -> Vec<Effect> needs { Backend } {
 /// UI metrics, destroy removed monitor bars and reconfigure bars whose
 /// monitor rect changed.
 pub fn reconcile_monitors(mut rt: Runtime, outs: Vec<BackendOutput>) -> Vec<Effect> {
+    reconcile_monitor_state(mut rt.state, outs)
+}
+
+// Keep user-placed floating windows reachable when the work area moves or
+// disappears. Snapped windows and scratchpads have their own placement rules.
+fn rebase_output_float(mut client: Client, source: Rect, target: Rect, mut effects: Vec<Effect>) {
+    if source == target || !ClientMode.is_normal_floating(client.mode)
+        || client.snap != .None || Client.is_scratchpad(client) { return }
+    let old = client.geo
+    Client.save_floating_geometry(mut client, old, source)
+    let rect = Client.resolve_float_rect(client, target)
+    if rect != old {
+        Client.update_geometry(mut client, rect)
+        effects.push(.Configure { win: client.win, rect })
+    }
+}
+
+/// Pure transition shared by XRandR, nested Wayland and DRM snapshots.
+pub fn reconcile_monitor_state(mut state: CoreState, outs: Vec<BackendOutput>) -> Vec<Effect> {
     // Rust sync_monitors_from_outputs keeps the current model when the
     // backend reports no active output (e.g. one disabled head).
     if outs.is_empty() { return [] }
-    resync_monitor_ui_metrics(mut rt.state)
-    let existing_names: Vec<str> = []
-    for mon in rt.state.model.monitors.view_of() { existing_names.push(mon.name.clone()) }
-    let seen: Vec<str> = []
-    for o in outs.view_of() { seen.push(o.name.clone()) }
-    let previous_focus = CoreState.selected_window(rt.state.clone())
+    let indices: Map<str, u64> = Map.new()
+    let pos: u64 = 0
+    for output in outs.view_of() {
+        indices.insert(output.name.clone(), pos)
+        pos += 1
+    }
+    let previous_focus = CoreState.selected_window(state)
+    let fx: Vec<Effect> = []
 
     // remove monitors whose output vanished
     let kept: Vec<Monitor> = []
-    let removed_clients: Vec<Client> = []
+    let removed_clients: Vec<(Client, Rect)> = []
     let removed_bars: Vec<u32> = []
     let removed_bars_configure: Vec<(u32, Rect)> = []
     let removed_selected = false
-    for mon in rt.state.model.monitors.clone().view_of() {
-        if seen.contains(mon.name.clone()) {
-            let mon2 = mon.clone()
+    let previous = std.mem.take(mut state.model.monitors)
+    for mon in move previous {
+        let index = indices.lookup(mon.name)
+        if index.is_some() {
+            let slot = index ?? 0u64
+            let old_work = Monitor.work_rect(mon)
             let old_rect = mon.rect
             let old_bar_rect = mon.bar_rect
             let old_bottom_rect = mon.bottom_bar_rect
-            // update rect from output
-            for o in outs.view_of() {
-                if o.name == mon.name {
-                    mon2.rect = o.rect
-                    mon2.available = o.rect
-                    mon2.scale = o.scale
+            let mon2 = monitor_apply_ui_metrics(mut mon, state.config)
+            mon2.num = slot.to_u32().to_i32()
+            mon2.rect = outs[slot].rect
+            mon2.available = mon2.rect
+            mon2.scale = outs[slot].scale
+            let work = Monitor.work_rect(mon2)
+            if old_work != work {
+                let clients = std.mem.take(mut mon2.clients)
+                for client in move clients {
+                    rebase_output_float(mut client, old_work, work, mut fx)
+                    mon2.clients.push(move client)
                 }
             }
-            mon2 = monitor_apply_ui_metrics(mut mon2, rt.state.config.clone())
             let top = bar_top_rect(mon2)
             let bottom = bar_bottom_rect(mon2)
             if mon2.rect != old_rect || top != old_bar_rect {
@@ -160,41 +188,55 @@ pub fn reconcile_monitors(mut rt: Runtime, outs: Vec<BackendOutput>) -> Vec<Effe
             if mon.bar_win != 0u32 { removed_bars.push(mon.bar_win) }
             if mon.bottom_bar_win != 0u32 { removed_bars.push(mon.bottom_bar_win) }
             if mon.bottom_indicator_win != 0u32 { removed_bars.push(mon.bottom_indicator_win) }
-            for c in mon.clients.view_of() { removed_clients.push(c.clone()) }
+            let old_work = Monitor.work_rect(mon)
+            for client in move mon.clients { removed_clients.push((move client, old_work)) }
         }
     }
-    rt.state.model.monitors = move kept
+    state.model.monitors = move kept
     // add newly-connected monitors with configured metrics, scale and bar
     // visibility policy
-    let next_id = rt.state.model.next_mon_id
-    let pos: i32 = 0
+    let next_id = state.model.next_mon_id
+    let number: i32 = 0
     for o in outs.view_of() {
         let found = false
-        for mon in rt.state.model.monitors.view_of() { if mon.name == o.name { found = true } }
+        for mon in state.model.monitors.view_of() { if mon.name == o.name { found = true } }
         if !found {
-            let tags = tag_template(rt.state.config.tags.clone())
-            let mon = Monitor.new(next_id, pos, o.name.clone(), o.rect, tags)
+            let tags = tag_template(state.config.tags.clone())
+            let mon = Monitor.new(next_id, number, o.name.clone(), o.rect, tags)
             mon.scale = o.scale
-            let mon = monitor_apply_ui_config(mut mon, rt.state.config.clone())
-            rt.state.model.monitors.push(mon)
+            let mon = monitor_apply_ui_config(mut mon, state.config.clone())
+            state.model.monitors.push(mon)
             next_id += 1
         }
-        pos += 1
+        number += 1
     }
-    rt.state.model.next_mon_id = next_id
-    if rt.state.model.monitors.is_empty() { return [] }
+    state.model.next_mon_id = next_id
+    if state.model.monitors.is_empty() { return [] }
     let selected_changed = false
-    if Model.monitor_index(rt.state.model, rt.state.model.selected_mon).is_none() {
-        let first = rt.state.model.monitors[0].clone()
-        rt.state.model.selected_mon = first.id
+    if Model.monitor_index(state.model, state.model.selected_mon).is_none() {
+        state.model.selected_mon = state.model.monitors[0].id
         selected_changed = true
     }
     // rehome orphaned clients to the selected monitor, preserving tags
-    let target = rt.state.model.selected_mon
-    for c in removed_clients.view_of() {
-        let _ = rt.state.model.add_client(target, c.clone())
+    if !removed_clients.is_empty() {
+        let index = Model.monitor_index(state.model, state.model.selected_mon) ?? 0u64
+        let work = Monitor.work_rect(state.model.monitors[index])
+        // All clients already belonged to this model. Append them once and
+        // prepend their stack entries in the same order as repeated add_client.
+        let incoming: Vec<u32> = []
+        for pair in move removed_clients {
+            let client = pair.0
+            rebase_output_float(mut client, pair.1, work, mut fx)
+            incoming.push(client.win)
+            state.model.monitors[index].z_order.push(client.win)
+            state.model.monitors[index].clients.push(move client)
+        }
+        let stack: Vec<u32> = []
+        let i = incoming.len()
+        while i > 0 { i -= 1; stack.push(incoming[i]) }
+        for win in state.model.monitors[index].stack.view_of() { stack.push(win) }
+        state.model.monitors[index].stack = move stack
     }
-    let fx: Vec<Effect> = []
     for pair in removed_bars_configure.view_of() {
         fx.push(.Configure { win: pair.0, rect: pair.1 })
     }
@@ -206,14 +248,13 @@ pub fn reconcile_monitors(mut rt: Runtime, outs: Vec<BackendOutput>) -> Vec<Effe
     if selected_changed || removed_selected {
         // Output topology changes can invalidate the selected client or move
         // it between monitors; refresh through resolution, never clear.
-        let sel_mon = rt.state.model.selected_mon
+        let sel_mon = state.model.selected_mon
         for e in focus_resolve_commit_previous(
-            mut rt.state, sel_mon, previous_focus, Option<u32>.None,
+            mut state, sel_mon, previous_focus, previous_focus,
         ).view_of() {
             fx.push(e.clone())
         }
     }
-    if existing_names.is_empty() { existing_names.push("") }
     // rerun bar reconciliation and layout
     fx.push(.SetActiveMode { name: "reconfigured" })
     fx
