@@ -96,13 +96,13 @@ give more detail by subsystem.
 
 ## Verification
 
-Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,584
+Blood 0.0.23 with clang-19 and `BLOOD_JOBS=1`. Both suites selected 1,585
 tests.
 
 | Engine | Passed | Failed | Refused |
 | --- | ---: | ---: | ---: |
-| VM | 1,026 | 0 | 558 |
-| Native release under Xvfb | 1,572 | 0 | 12 |
+| VM | 1,027 | 0 | 558 |
+| Native release under Xvfb | 1,573 | 0 | 12 |
 
 Every test passed on at least one engine. The refusal lists were disjoint
 and produced exit code 2. The [visibility model](instantwm/runtime/visibility_model_tests.blood)

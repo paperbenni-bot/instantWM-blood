@@ -43,15 +43,29 @@ A separate client test in `wayland_subsurface_tests.c` checks child-local
 events. The flat snapshot cannot represent child trees or input regions.
 Keeping list traversal in the host avoids copying a scene on every motion.
 
-## Remaining candidates
+## Delayed commits
 
-- XWayland. Several host policies already call `backend/xwayland.blood`.
-  Separate fallback implementations used as test oracles from production
-  code when all initialization paths install the Blood callbacks.
-- Timed and synchronized surface commits. Model pending, held and superseded
-  attachments before moving further scheduling decisions. Keep actual
-  reference ownership, listener teardown and fence readiness in the host.
+Blood's `commit_wait_plan` tracks the FIFO and timer obligations separately.
+The host supplies the requested barrier, clock comparison and completion
+events. A presentation clears a FIFO wait. A timer callback clears a time
+wait. Only the last outstanding condition releases the held attachment.
+The native code owns timer handles, synchronized child caches and buffer
+references. It keeps a timestamp for the next commit separate from the
+active deadline.
 
-For each extraction, drive the production function with a finite state model
-or an independent reference. Include malformed inputs, cancellation and
-resource reuse. Keep native integration tests for effects and object lifetime.
+The [schedule model](instantwm/backend/wayland_lifecycle_tests.blood)
+explores 30 states with two buffer identities, null attachments and both
+completion orders. It checks which buffer remains visible during a hold.
+Native tests cover first content, superseded attachments, uncommitted
+timestamps, synchronized children, popups and teardown. The model does
+not simulate kernel fence readiness, reference counts or wall-clock time.
+
+## XWayland policy
+
+The XWM uses Blood defaults for launcher focus, EWMH state decoding,
+WM_STATE transitions, property flags and clipboard ownership. Null hook
+overrides restore those defaults. The old C rules live in `wayland_tests.c`
+as independent references behind the existing `*_fallback` test functions.
+The [differential tests](instantwm/backend/xwayland_tests.blood) exercise
+both implementations. The host still owns XCB connections, atoms, resource
+lifetimes and event delivery.

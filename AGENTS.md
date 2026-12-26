@@ -49,11 +49,11 @@ BLOOD_CC=clang-19 blood build --release --db /home/benjamin/stuff/instantWM-bloo
 ```
 
 - **VM suite** (`--engine vm`): fast pure logic + property/verify models;
-  refuses host-effect tests. Current full VM: picked=1584, executed=1026,
+  refuses host-effect tests. Current full VM: picked=1585, executed=1027,
   refused=558, 0 failures (exit status 2 is the refusal status).
 - **Native suite** (`--release --engine native`, under `xvfb-run`): real X11
   host, Wayland headless/nested host, D-Bus, process tests; current full run:
-  picked=1584, executed=1572, refused=12, 0 failures (exit status 2 expected).
+  picked=1585, executed=1573, refused=12, 0 failures (exit status 2 expected).
   Blood 0.0.23 runs test cohorts in parallel by default; `BLOOD_JOBS=1`
   serializes them because the X11 tests share the `xvfb-run` display (on
   0.0.22 the default was already serial).
