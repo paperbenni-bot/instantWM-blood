@@ -52,11 +52,13 @@ static void xdg_wm_base_resource_destroy(struct wl_resource *res) {
     }
 }
 
+extern int32_t wmwl_configure_dimension(uint32_t assigned, int32_t dimension);
+
 void toplevel_configure_send(WmwlSurface *s) {
     WmwlHost *h = s->host;
     if (s->xdg_toplevel == NULL || s->xdg_surface == NULL) return;
-    int32_t w = s->sw > 0 ? s->sw : 1;
-    int32_t ht = s->sh > 0 ? s->sh : 1;
+    int32_t w = wmwl_configure_dimension(s->layout_assigned, s->sw);
+    int32_t ht = wmwl_configure_dimension(s->layout_assigned, s->sh);
     struct wl_array states;
     wl_array_init(&states);
     uint32_t *st;
@@ -369,6 +371,7 @@ static void xdg_toplevel_resource_destroy(struct wl_resource *res) {
         s->wm_mapped = 0;
         s->drawable = 0;
         s->map_requested = 0;
+        s->layout_assigned = 0;
         s->ever_committed = 0;
         s->role = WM_ROLE_NONE;
         focus_clear_if(s->host, s);
@@ -801,6 +804,7 @@ static void xdg_surface_resource_destroy(struct wl_resource *res) {
         s->wm_mapped = 0;
         s->drawable = 0;
         s->map_requested = 0;
+        s->layout_assigned = 0;
         s->ever_committed = 0;
         s->role = WM_ROLE_NONE;
         focus_clear_if(s->host, s);

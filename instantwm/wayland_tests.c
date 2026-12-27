@@ -56,7 +56,7 @@ typedef struct SelftestState {
     struct wl_shm *shm;
     struct xdg_wm_base *xdg;
     uint32_t configure_serial;
-    int configured;
+    int configured, width, height, unexpected_size;
 } SelftestState;
 
 static void st_registry_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t version) {
@@ -78,7 +78,9 @@ static void st_xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_
 }
 static const struct xdg_surface_listener st_xdg_surface_listener = { .configure = st_xdg_surface_configure };
 static void st_xdg_toplevel_configure(void *data, struct xdg_toplevel *tl, int32_t w, int32_t h, struct wl_array *states) {
-    (void)data; (void)tl; (void)w; (void)h; (void)states;
+    (void)tl; (void)states;
+    SelftestState *state = data;
+    if (w != state->width || h != state->height) state->unexpected_size = 1;
 }
 static void st_xdg_toplevel_close(void *data, struct xdg_toplevel *tl) { (void)data; (void)tl; }
 static const struct xdg_toplevel_listener st_xdg_toplevel_listener = {
@@ -146,10 +148,15 @@ int32_t wmwl_selftest(uint64_t handle) {
     uint32_t win = found.win;
     if (win == 0) { rc = -5; goto out_win; }
 
-    /* WM side: place and map, then the client must receive a configure. */
+    /* Map and activate before arrangement, as in the live WM. Every
+     * configure must leave the size unspecified until layout arrives. */
+    if (!wmwl_map(handle, win) || !wmwl_focus(handle, win)) { rc = -6; goto out_win; }
+    if (!st_pump(h, c, 8) || !st.configured || st.unexpected_size) { rc = -7; goto out_win; }
+    st.width = 200;
+    st.height = 100;
+    st.configured = 0;
     if (!wmwl_configure(handle, win, 10, 20, 200, 100)) { rc = -6; goto out_win; }
-    if (!wmwl_map(handle, win)) { rc = -6; goto out_win; }
-    if (!st_pump(h, c, 8) || !st.configured) { rc = -7; goto out_win; }
+    if (!st_pump(h, c, 8) || !st.configured || st.unexpected_size) { rc = -7; goto out_win; }
 
     /* Attach a shm buffer and commit: the server must queue Expose. */
     int32_t w = 200, ht = 100;
@@ -527,7 +534,8 @@ static void tc_dd_drop(void *data, struct wl_data_device *dd) { (void)data; (voi
 static void tc_dd_selection(void *data, struct wl_data_device *dd, struct wl_data_offer *offer) {
     (void)dd;
     TClient *tc = data;
-    if (offer != NULL) tc->selection_count++;
+    (void)offer;
+    tc->selection_count++;
 }
 static const struct wl_data_device_listener tc_dd_listener = {
     .data_offer = tc_dd_data_offer,
@@ -537,66 +545,6 @@ static const struct wl_data_device_listener tc_dd_listener = {
     .drop = tc_dd_drop,
     .selection = tc_dd_selection,
 };
-
-int32_t wmwl_test_clipboard(uint64_t handle) {
-    WmwlHost *h = host_of(handle);
-    if (h == NULL || h->socket[0] == 0) return -1;
-    TClient *a = tc_open(h);
-    TClient *b = tc_open(h);
-    int32_t rc = 0;
-    if (a == NULL || b == NULL) goto out;
-    if (a->ddm == NULL || b->ddm == NULL || a->seat == NULL || b->seat == NULL) goto out;
-
-    a->data_device = wl_data_device_manager_get_data_device(a->ddm, a->seat);
-    wl_data_device_add_listener(a->data_device, &tc_dd_listener, a);
-    b->data_device = wl_data_device_manager_get_data_device(b->ddm, b->seat);
-    wl_data_device_add_listener(b->data_device, &tc_dd_listener, b);
-    tc_pump(a, 4);
-
-    TSource ts;
-    snprintf(ts.text, sizeof ts.text, "hello nested clipboard");
-    struct wl_data_source *src = wl_data_device_manager_create_data_source(a->ddm);
-    wl_data_source_add_listener(src, &tc_source_listener, &ts);
-    wl_data_source_offer(src, "text/plain;charset=utf-8");
-    wl_data_source_offer(src, "UTF8_STRING");
-    wl_data_device_set_selection(a->data_device, src, 1u);
-    tc_pump(a, 8);
-    tc_pump(b, 8);
-
-    int mime_ok = 0;
-    for (int i = 0; i < b->offer_mime_count; i++) {
-        if (strcmp(b->offer_mimes[i], "text/plain;charset=utf-8") == 0) mime_ok = 1;
-    }
-    if (b->offer != NULL && mime_ok && b->selection_count > 0) {
-        int fds[2];
-        if (pipe(fds) == 0) {
-            wl_data_offer_receive(b->offer, "text/plain;charset=utf-8", fds[1]);
-            close(fds[1]);
-            fcntl(fds[0], F_SETFL, O_NONBLOCK);
-            char buf[256];
-            size_t got = 0;
-            uint64_t deadline = (uint64_t)now_ms() + 2000u;
-            while (got < sizeof buf && (uint64_t)now_ms() < deadline) {
-                tc_pump(a, 2);
-                tc_pump(b, 1);
-                ssize_t n = read(fds[0], buf + got, sizeof buf - got);
-                if (n > 0) got += (size_t)n;
-                else if (n == 0) break;
-                else if (errno != EAGAIN) break;
-            }
-            close(fds[0]);
-            buf[got < sizeof buf ? got : sizeof buf - 1] = 0;
-            if (strcmp(buf, ts.text) == 0) rc = 1;
-        }
-    }
-    wl_data_source_destroy(src);
-    if (rc == 0) fprintf(stderr, "instantwm[test]: clipboard rc=%d offer=%p mimes=%d sel=%d\n",
-                        (int)rc, (void *)b->offer, b->offer_mime_count, b->selection_count);
-out:
-    tc_close(a);
-    tc_close(b);
-    return rc;
-}
 
 /* --- popup placement and grab --------------------------------------------- */
 
@@ -920,6 +868,89 @@ static void tc_map_win_destroy(TMapWin *mw) {
     if (mw->tl != NULL) { xdg_toplevel_destroy(mw->tl); mw->tl = NULL; }
     if (mw->xs != NULL) { xdg_surface_destroy(mw->xs); mw->xs = NULL; }
     if (mw->surf != NULL) { wl_surface_destroy(mw->surf); mw->surf = NULL; }
+}
+
+/* A client binding during Qt startup must see no selection, even null.
+ * Replay once on entry, suppress repeated updates and replay on re-entry. */
+static int tc_focus_selection_recipient(TClient *client, TMapWin *recipient) {
+    if (client->selection_count || client->offer ||
+        !tc_map_toplevel(client, 0, 0, 80, 60, recipient)) return 0;
+    if (!wmwl_focus(host_handle(), recipient->win)) return 0;
+    keyboard_focus_update(client->host);
+    tc_pump(client, 8);
+    if (client->selection_count != 1 || !client->offer) return 0;
+    wl_data_offer_destroy(client->offer);
+    client->offer = NULL;
+    if (!wmwl_focus(host_handle(), 0)) return 0;
+    tc_pump(client, 4);
+    if (client->selection_count != 1) return 0;
+    if (!wmwl_focus(host_handle(), recipient->win)) return 0;
+    tc_pump(client, 4);
+    return client->selection_count == 2 && client->offer != NULL;
+}
+
+int32_t wmwl_test_clipboard(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    TClient *a = tc_open(h);
+    TClient *b = tc_open(h);
+    int32_t rc = 0;
+    TMapWin recipient = {0};
+    if (a == NULL || b == NULL) goto out;
+    if (a->ddm == NULL || b->ddm == NULL || a->seat == NULL || b->seat == NULL) goto out;
+
+    a->data_device = wl_data_device_manager_get_data_device(a->ddm, a->seat);
+    wl_data_device_add_listener(a->data_device, &tc_dd_listener, a);
+    b->data_device = wl_data_device_manager_get_data_device(b->ddm, b->seat);
+    wl_data_device_add_listener(b->data_device, &tc_dd_listener, b);
+    tc_pump(a, 4);
+    tc_pump(b, 4);
+
+    TSource ts;
+    snprintf(ts.text, sizeof ts.text, "hello nested clipboard");
+    struct wl_data_source *src = wl_data_device_manager_create_data_source(a->ddm);
+    wl_data_source_add_listener(src, &tc_source_listener, &ts);
+    wl_data_source_offer(src, "text/plain;charset=utf-8");
+    wl_data_source_offer(src, "UTF8_STRING");
+    wl_data_device_set_selection(a->data_device, src, 1u);
+    tc_pump(a, 8);
+    tc_pump(b, 8);
+
+    if (!tc_focus_selection_recipient(b, &recipient)) goto out;
+    int mime_ok = 0;
+    for (int i = 0; i < b->offer_mime_count; i++) {
+        if (strcmp(b->offer_mimes[i], "text/plain;charset=utf-8") == 0) mime_ok = 1;
+    }
+    if (b->offer != NULL && mime_ok && b->selection_count > 0) {
+        int fds[2];
+        if (pipe(fds) == 0) {
+            wl_data_offer_receive(b->offer, "text/plain;charset=utf-8", fds[1]);
+            close(fds[1]);
+            fcntl(fds[0], F_SETFL, O_NONBLOCK);
+            char buf[256];
+            size_t got = 0;
+            uint64_t deadline = (uint64_t)now_ms() + 2000u;
+            while (got < sizeof buf && (uint64_t)now_ms() < deadline) {
+                tc_pump(a, 2);
+                tc_pump(b, 1);
+                ssize_t n = read(fds[0], buf + got, sizeof buf - got);
+                if (n > 0) got += (size_t)n;
+                else if (n == 0) break;
+                else if (errno != EAGAIN) break;
+            }
+            close(fds[0]);
+            buf[got < sizeof buf ? got : sizeof buf - 1] = 0;
+            if (strcmp(buf, ts.text) == 0) rc = 1;
+        }
+    }
+    wl_data_source_destroy(src);
+    if (rc == 0) fprintf(stderr, "instantwm[test]: clipboard rc=%d offer=%p mimes=%d sel=%d\n",
+                        (int)rc, (void *)b->offer, b->offer_mime_count, b->selection_count);
+out:
+    tc_map_win_destroy(&recipient);
+    tc_close(a);
+    tc_close(b);
+    return rc;
 }
 
 /* Regression: a wl_shm buffer whose pixels live at a nonzero pool offset must
@@ -3428,6 +3459,7 @@ int32_t wmwl_test_data_control(uint64_t handle) {
     struct ext_data_control_manager_v1 *mgr = NULL;
     struct ext_data_control_device_v1 *dev = NULL;
     struct ext_data_control_source_v1 *src = NULL;
+    TMapWin recipient = {0};
     if (a->seat == NULL || b->ddm == NULL) goto out;
     mgr = tc_bind(a, "ext_data_control_manager_v1", &ext_data_control_manager_v1_interface, 1);
     if (mgr == NULL) goto out;
@@ -3441,6 +3473,7 @@ int32_t wmwl_test_data_control(uint64_t handle) {
     ext_data_control_device_v1_set_selection(dev, src);
     tc_pump(a, 8);
     tc_pump(b, 8);
+    if (!tc_focus_selection_recipient(b, &recipient)) goto out;
     int mime_ok = 0;
     for (int i = 0; i < b->offer_mime_count; i++) {
         if (strcmp(b->offer_mimes[i], "text/plain;charset=utf-8") == 0) mime_ok = 1;
@@ -3468,6 +3501,7 @@ int32_t wmwl_test_data_control(uint64_t handle) {
         }
     }
 out:
+    tc_map_win_destroy(&recipient);
     if (src != NULL) ext_data_control_source_v1_destroy(src);
     if (dev != NULL) ext_data_control_device_v1_destroy(dev);
     if (mgr != NULL) ext_data_control_manager_v1_destroy(mgr);

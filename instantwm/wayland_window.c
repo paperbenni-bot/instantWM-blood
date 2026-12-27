@@ -46,6 +46,10 @@ int32_t wmwl_configure(uint64_t handle, uint32_t win, int32_t x, int32_t y, int3
     /* The compositor positions the window itself; the client only needs a
      * configure when its *size* changed (or for state changes elsewhere). */
     int changed = 0;
+    if (w > 0 && ht > 0 && !s->layout_assigned) {
+        s->layout_assigned = 1;
+        changed = 1;
+    }
     if (w > 0 && w != s->sw) { s->sw = w; changed = 1; }
     if (ht > 0 && ht != s->sh) { s->sh = ht; changed = 1; }
     /* Presentation-hidden windows still receive layout configures so their

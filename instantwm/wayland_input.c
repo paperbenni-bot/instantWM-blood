@@ -376,6 +376,7 @@ void surface_focus_leave(WmwlHost *h, WmwlSurface *s) {
 void keyboard_focus_update(WmwlHost *h) {
     WmwlKbd *k;
     WmwlSurface *target = input_keyboard_target(h);
+    selection_focus_update(h);
     if (h->session_lock != NULL && h->session_lock->active) touch_lock_reset(h);
     wl_list_for_each(k, &h->keyboard_resources, link) {
         struct wl_client *cl = wl_resource_get_client(k->resource);

@@ -785,6 +785,7 @@ void surface_apply_toplevel(WmwlSurface *s, int attached) {
         s->wm_mapped = 0;
         s->wm_presentation_hidden = 0;
         s->map_requested = 0;
+        s->layout_assigned = 0;
         s->ever_committed = 0;
         stack_remove(s);
         focus_clear_if(h, s);

@@ -525,6 +525,7 @@ struct WmwlSurface {
     WmwlRegionRect *input_pending_rects;
 
     int32_t sx, sy, sw, sh;    /* WM geometry (logical pixels) */
+    int layout_assigned; /* WM has supplied a toplevel size this mapping */
     int32_t configure_w, configure_h;
     uint32_t configure_serial;
     /* Recently sent xdg-surface configure serials (bounded ring). ack_configure
@@ -1944,6 +1945,7 @@ int32_t wmwl_idle_inhibited(uint64_t handle);
 /* --- wayland_data.c: data device manager: clipboard, primary selection and drag-and-drop --- */
 void data_source_cancelled(WmwlDataSource *src);
 void wm_selection_clear(WmwlHost *h);
+void selection_focus_update(WmwlHost *h);
 void selection_broadcast(WmwlHost *h, int primary, struct wl_client *except);
 void drag_motion(WmwlHost *h);
 void drag_drop(WmwlHost *h);

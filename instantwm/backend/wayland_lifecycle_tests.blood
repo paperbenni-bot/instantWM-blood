@@ -253,3 +253,74 @@ test "DRM flush delivers Wayland feedback FIFO callbacks and buffer releases" {
         }
     }
 }
+
+// Client-visible startup. Binding the clipboard, acquiring focus and
+// receiving a layout can occur in any order. Keep the spec independent of
+// the host's internal placeholder geometry and its per-device focus cache.
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct StartupState {
+    pub bound: bool,
+    pub focused: bool,
+    pub assigned: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum StartupEvent { Bind, Enter, Leave, Selection, Layout, Withdraw }
+
+@derive(std.Copy)
+pub struct ClientStartup {}
+
+impl verify.Model<StartupState, StartupEvent> for ClientStartup {
+    fn init(_model: Self, mut out: Vec<StartupState>) {
+        out.push(StartupState { bound: false, focused: false, assigned: false, invalid: false })
+    }
+
+    fn actions(_model: Self, state: StartupState, mut out: Vec<StartupEvent>) {
+        if !state.bound { out.push(.Bind) }
+        out.push(.Enter)
+        out.push(.Leave)
+        out.push(.Selection)
+        out.push(.Layout)
+        out.push(.Withdraw)
+    }
+
+    fn step(_model: Self, state: StartupState, event: StartupEvent) -> Option<StartupState> {
+        let next = state
+        if event == .Bind { next.bound = true }
+        if event == .Enter { next.focused = true }
+        if event == .Leave || event == .Withdraw { next.focused = false }
+        if event == .Layout { next.assigned = true }
+        if event == .Withdraw { next.assigned = false }
+        let refresh = event != .Bind && event != .Selection
+        let expected = next.focused && (!state.bound || !state.focused || event == .Selection)
+        if next.bound {
+            for kind in 0u32..4u32 {
+                let sent = selection_delivery(kind, if next.focused { 1 } else { 0 },
+                    if state.focused { 1 } else { 0 }, if refresh { 1 } else { 0 }) != 0
+                let required = if kind < 2 { expected } else { !refresh }
+                if sent != required { next.invalid = true }
+            }
+        }
+        let assigned: u32 = if next.assigned { 1 } else { 0 }
+        // Withdrawal can leave old geometry in storage. Neither it nor
+        // the initial 1px placeholder may appear on the wire.
+        let stored: i32 = if next.assigned || state.assigned { 600 } else { 1 }
+        let expected_size: i32 = if next.assigned { 600 } else { 0 }
+        if configure_dimension(assigned, stored) != expected_size { next.invalid = true }
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: StartupState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant("startup", verify.FailureKind.Custom("client-events")))
+        }
+    }
+}
+
+test "client startup respects focus and assigned geometry in every order" {
+    let spec = verify.spec<ClientStartup, StartupState, StartupEvent>(ClientStartup {})
+    let space = spec.explore(.{ name: "wayland_client_startup" })
+    assert space.is_exhausted() && space.states_len() == 8u64
+    assert configure_dimension(1, 1) == 1
+}

@@ -58,6 +58,7 @@ typedef struct WmwlDataDevice {
     struct wl_resource *resource;
     struct wl_list link;
     struct wl_resource *drag_offer;
+    int focused;
     int kind;   /* WM_DATA_* */
 } WmwlDataDevice;
 
@@ -247,9 +248,6 @@ static const struct wl_interface *offer_interface_of(int kind) {
 static void data_offer_events(WmwlHost *h, WmwlDataOffer *off, WmwlDataSource *src, int wm_owned) {
     if (src != NULL) {
         for (int i = 0; i < src->mime_count; i++) offer_send_mime(off, src->mimes[i]);
-        if (off->kind == WM_DATA_WL && wl_resource_get_version(off->resource) >= 3) {
-            wl_data_offer_send_source_actions(off->resource, src->actions);
-        }
     } else if (wm_owned && h->wm_clip_mime != NULL) {
         offer_send_mime(off, h->wm_clip_mime);
     }
@@ -260,7 +258,8 @@ static void data_offer_impl_install(WmwlDataOffer *off);
 /* --- Selection ownership and broadcast model (backend/selection.blood) --- */
 
 static uint32_t selection_device_receives_ref(uint32_t primary, uint32_t kind) {
-    return (primary != 0u && kind == WM_DATA_WL) ? 0u : 1u;
+    return kind == WM_DATA_EXT_CONTROL || kind == WM_DATA_WLR_CONTROL ||
+           kind == (primary ? WM_DATA_PRIMARY : WM_DATA_WL);
 }
 
 static uint32_t selection_device_receives_apply(int use_hook, uint32_t primary, uint32_t kind) {
@@ -350,7 +349,19 @@ static uint32_t selection_owner_flags(WmwlHost *h, int primary, uint32_t ev) {
     return (uint32_t)((step >> 8u) & 0xFFu);
 }
 
-static void clipboard_send_to(WmwlHost *h, WmwlDataDevice *dev) {
+extern uint32_t wmwl_selection_delivery(uint32_t kind, uint32_t focused,
+                                         uint32_t previous, uint32_t refresh);
+
+static int selection_due(WmwlHost *h, WmwlDataDevice *dev, int refresh) {
+    WmwlSurface *target = input_keyboard_target(h);
+    int focused = target && surface_client(target) == wl_resource_get_client(dev->resource);
+    int deliver = wmwl_selection_delivery(dev->kind, focused, dev->focused, refresh);
+    dev->focused = focused;
+    return deliver;
+}
+
+static void clipboard_send_to(WmwlHost *h, WmwlDataDevice *dev, int refresh) {
+    if (!selection_due(h, dev, refresh)) return;
     if (!selection_device_receives_apply(1, 0u, (uint32_t)dev->kind)) return;
     if (h->selection_source == NULL && !h->wm_clip_owned) {
         device_send_selection(dev, NULL);
@@ -373,10 +384,14 @@ static void clipboard_send_to(WmwlHost *h, WmwlDataDevice *dev) {
     device_send_selection(dev, offer_res);
 }
 
-static void primary_send_to(WmwlHost *h, WmwlDataDevice *dev) {
+static void primary_send_to(WmwlHost *h, WmwlDataDevice *dev, int refresh) {
+    if (!selection_due(h, dev, refresh)) return;
+    if (dev->kind == WM_DATA_WLR_CONTROL && wl_resource_get_version(dev->resource) <
+        ZWLR_DATA_CONTROL_DEVICE_V1_PRIMARY_SELECTION_SINCE_VERSION) return;
     if (!selection_device_receives_apply(1, 1u, (uint32_t)dev->kind)) return;
     if (h->primary_source == NULL) {
-        device_send_selection(dev, NULL);
+        if (dev->kind == WM_DATA_PRIMARY) device_send_selection(dev, NULL);
+        else device_send_primary(dev, NULL);
         return;
     }
     struct wl_client *cl = wl_resource_get_client(dev->resource);
@@ -391,9 +406,7 @@ static void primary_send_to(WmwlHost *h, WmwlDataDevice *dev) {
     off->kind = dev->kind;
     wl_list_insert(&h->offers, &off->link);
     data_offer_impl_install(off);
-    if (dev->kind == WM_DATA_PRIMARY) {
-        zwp_primary_selection_device_v1_send_data_offer(dev->resource, offer_res);
-    }
+    device_send_data_offer(dev, offer_res);
     for (int i = 0; i < h->primary_source->mime_count; i++) offer_send_mime(off, h->primary_source->mimes[i]);
     if (dev->kind == WM_DATA_PRIMARY) {
         zwp_primary_selection_device_v1_send_selection(dev->resource, offer_res);
@@ -402,22 +415,38 @@ static void primary_send_to(WmwlHost *h, WmwlDataDevice *dev) {
     }
 }
 
+void selection_focus_update(WmwlHost *h) {
+    /* An old ordinary offer must not become readable again on re-entry.
+     * Drag offers and clipboard managers have independent lifetimes. */
+    WmwlSurface *target = input_keyboard_target(h);
+    WmwlDataOffer *offer;
+    wl_list_for_each(offer, &h->offers, link) {
+        if (offer->dnd || (offer->kind != WM_DATA_WL && offer->kind != WM_DATA_PRIMARY)) continue;
+        if (target && surface_client(target) == wl_resource_get_client(offer->resource)) continue;
+        offer->source = NULL;
+        offer->wm_owned = 0;
+    }
+    WmwlDataDevice *dev;
+    wl_list_for_each(dev, &h->data_devices, link) clipboard_send_to(h, dev, 1);
+    wl_list_for_each(dev, &h->primary_devices, link) primary_send_to(h, dev, 1);
+}
+
 void selection_broadcast(WmwlHost *h, int primary, struct wl_client *except) {
     if (primary) {
         WmwlDataDevice *dev;
         wl_list_for_each(dev, &h->primary_devices, link) {
             if (except != NULL && wl_resource_get_client(dev->resource) == except) continue;
-            primary_send_to(h, dev);
+            primary_send_to(h, dev, 0);
         }
         wl_list_for_each(dev, &h->data_devices, link) {
             if (except != NULL && wl_resource_get_client(dev->resource) == except) continue;
-            primary_send_to(h, dev);
+            primary_send_to(h, dev, 0);
         }
     } else {
         WmwlDataDevice *dev;
         wl_list_for_each(dev, &h->data_devices, link) {
             if (except != NULL && wl_resource_get_client(dev->resource) == except) continue;
-            clipboard_send_to(h, dev);
+            clipboard_send_to(h, dev, 0);
         }
     }
 }
@@ -835,7 +864,7 @@ static void data_device_manager_get_data_device(struct wl_client *client, struct
     dev->resource = r;
     wl_list_insert(&g_host.data_devices, &dev->link);
     wl_resource_set_implementation(r, &data_device_impl, dev, data_device_resource_destroy);
-    clipboard_send_to(&g_host, dev);
+    clipboard_send_to(&g_host, dev, 0);
 }
 
 static const struct wl_data_device_manager_interface data_device_manager_impl = {
@@ -926,7 +955,7 @@ static void primary_manager_get_device(struct wl_client *client, struct wl_resou
     dev->kind = WM_DATA_PRIMARY;
     wl_list_insert(&g_host.primary_devices, &dev->link);
     wl_resource_set_implementation(r, &primary_device_impl, dev, data_device_resource_destroy);
-    primary_send_to(&g_host, dev);
+    primary_send_to(&g_host, dev, 0);
 }
 
 static void primary_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
@@ -1213,8 +1242,8 @@ static void ext_dc_manager_get_device(struct wl_client *client, struct wl_resour
     dev->kind = WM_DATA_EXT_CONTROL;
     wl_list_insert(&g_host.data_devices, &dev->link);
     wl_resource_set_implementation(r, &ext_dc_device_impl, dev, data_device_resource_destroy);
-    clipboard_send_to(&g_host, dev);
-    primary_send_to(&g_host, dev);
+    clipboard_send_to(&g_host, dev, 0);
+    primary_send_to(&g_host, dev, 0);
     (void)res;
 }
 
@@ -1230,8 +1259,8 @@ static void wlr_dc_manager_get_device(struct wl_client *client, struct wl_resour
     dev->kind = WM_DATA_WLR_CONTROL;
     wl_list_insert(&g_host.data_devices, &dev->link);
     wl_resource_set_implementation(r, &wlr_dc_device_impl, dev, data_device_resource_destroy);
-    clipboard_send_to(&g_host, dev);
-    primary_send_to(&g_host, dev);
+    clipboard_send_to(&g_host, dev, 0);
+    primary_send_to(&g_host, dev, 0);
 }
 
 static const struct ext_data_control_manager_v1_interface ext_dc_manager_impl = {
