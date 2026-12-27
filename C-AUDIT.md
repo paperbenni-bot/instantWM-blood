@@ -12,71 +12,84 @@ comments and embedded tests. There are 34,649 lines in 38 host C files,
 tests, clients and scripts. See the [earlier audit](docs/C-AUDIT-HISTORY.md)
 for historical context.
 
-## Handoff at 18165f9
+## Handoff at 27993a7
 
-All five phases are in progress. The last inventory counted 33,711 lines in
-37 host implementations, 3,028 host header lines, 52,181 generated protocol
-lines and 22,283 lines in tests, clients and scripts. There are 28 verification
+All five phases are in progress. The latest inventory counted 36,029 lines in
+37 host implementations, 3,027 host header lines, 52,181 generated protocol
+lines and 22,898 lines in tests, clients and scripts. There are 42 verification
 models and zero explicit `std.Unsafe` references. Start with
 `git status --short` and `python3 scripts/audit_native.py`. Use the
 [code map](docs/CODEMAP.md) to find the Blood and C sides of each feature. Keep
 migrations in small tested commits and include regression tests for any
 behavior changes.
 
+Note: several recent migrations added native protocol regression clients
+inside production host `.c` files (for example `wayland_desktop.c`,
+`wayland_workspace.c`, `wayland_toplevel_icon.c`) to avoid package conflicts.
+Moving those test-only clients into `*_tests.c` sources is a pending audit
+cleanup; they inflate the host-implementation count and belong in the tracked
+tests/tools category.
+
 ### Completed in this handoff
 
-- Gamma control ownership moved into `backend/gamma.blood`: a shared
-  `gamma_transition` decides grant/reject/publish/invalid/restore while the C
-  host keeps only live output/resource checks, the ramp bytes and table memory.
-  `GammaControlModel` explores two client resources, rejected destruction,
-  invalid output requests, invalid reads, stale destroys and reacquisition.
-  The native test now runs strictly (no silent skip), rejects ignored
-  `set_gamma`, destroys rejected controls while the owner ramp is active, checks
-  generation increments once on restore, covers invalid active reads and
-  reacquisition. See `instantwm/backend/gamma_tests.blood`.
-- Security context metadata and commit policy moved into
-  `backend/security_context.blood` as a bitmask state machine shared with
-  `SecurityContextModel`. C keeps the string bytes, listener fds and client
-  list. Native error cases now cover duplicate metadata, set/commit after
-  commit, oversized metadata, invalid listen fd and empty-metadata commit.
-- DRM lease request validation and grant/deny/revoke/destroy actions moved into
-  `backend/drm_lease.blood` with `LeaseRequestModel` and `LeaseLifecycleModel`.
-  C embeds layout-checked request/resource state mirrors; kernel lease creation
-  remains a host call. Native tests cover wrong device, duplicate connector,
-  empty lease, withdrawn-connector denial and device release.
-- Output-management configuration validation and application moved into
-  `backend/output_config.blood` with `OutputConfigModel`. Validation runs over
-  every head before any state changes, fixing the old partial-apply bug where a
-  later invalid head failed after an earlier head had already mutated the
-  output. Test requests validate without mutating. Native tests cover atomic
-  failure and dry-run test behavior.
+- Gamma ownership, security-context metadata/commit, DRM lease request and
+  lifecycle, and atomic output-configuration validation moved into Blood with
+  finite models (`GammaControlModel`, `SecurityContextModel`,
+  `LeaseRequestModel`, `LeaseLifecycleModel`, `OutputConfigModel`). Output
+  configuration now validates every head before applying any; failed tests
+  leave output state unchanged.
+- Foreign-toplevel handle lifecycle (`ForeignHandleModel`), pointer-gesture
+  delivery (`GestureModel`), xdg-activation token resources
+  (`ActivationTokenModel`), and keyboard focus target precedence
+  (`InputTargetModel`) moved into Blood.
+- Toplevel-icon object/buffer/pending-applied lifecycle (`ToplevelIconModel`,
+  520 states), pointer-constraint lifecycle and region clamping
+  (`ConstraintLifecycleModel`), ext-workspace queue/commit/sync policy
+  (`WorkspaceProtocolModel`, 7,930 states), and image-capture
+  session/frame/cursor policy (`ImageCaptureModel`, 561 states) moved into
+  Blood. The workspace extraction fixed out-of-range sync replacement and
+  desktop-mask shift bugs.
+- Layer-shell pending/validation, session-lock ownership/surfaces/focus,
+  idle inhibit/notify transitions and screencopy validation moved into
+  `backend/desktop_layers.blood` with `LayerShellModel`, `LockPolicyModel`,
+  `IdleNotifierModel` and `ScreencopyFrameModel`.
+- wl_region clamping/subtraction (`backend/region.blood`), viewport/commit
+  timestamp validation (`ViewportValidationModel`) and Wayland window props
+  flags (`WindowPropsModel`) moved into Blood.
 
 ### Suggested next change
 
-Extract the image-capture session/frame lifecycle. [The C host](instantwm/wayland_image_capture.c)
-is still 823 lines with session source binding, frame attach/capture/ready and
-failed-reason transitions, cursor-session ownership and teardown in C. Follow
-the [gamma model](instantwm/backend/gamma_tests.blood) and
-[test inventory](docs/TESTING.md):
+Continue with the large remaining owners, keeping new native regression
+clients in `*_tests.c` sources:
 
-1. Separate live resource identity/source checks from frame acceptance,
-   attach-buffer validation, capture start and ready/failed completion.
-2. Share a Blood transition function between dispatch and a finite model.
-   Exercise session create/stop, frame reuse, invalid buffer constraints,
-   cursor session enter/leave/motion, source destruction and reacquisition.
-3. Extend `wmwl_test_image_capture` / cursor tests in
-   [native tests](instantwm/wayland_more_protocol_tests.c) and verify the
-   native path actually executed (check `rc == 1`, not an early skip).
+1. Move existing in-file test clients from production host `.c` files into
+   `*_tests.c` files (add them to `package.blood` `c_sources` in small
+   batches) so the host inventory reflects production code only. Preserve the
+   strict `rc == 1` native assertions and keep package/test boundaries clean.
+2. Extract XWayland XWM policy from `wayland_xwayland.c`: the XWM
+   managed-window lifecycle, `_NET_WM_STATE` / property decoding, launcher
+   focus and clipboard bridge already have Blood references in
+   `backend/xwayland.blood`. Use `XwlHost`/new callback hooks, share one
+   transition function with a finite model, and add native XWayland regressions.
+3. Then continue with `wayland_dmabuf.c` / `wayland_render.c` frame and buffer
+   ownership, `wayland_touch.c`, `wayland_input.c` seat/focus delivery,
+   `wayland_window.c` map/unmap/presentation transitions, and eventually
+   `dbus_host.c` / X11 / DRM plumbing via generated or unsafe-documented Blood
+   FFI.
 
 ### Last validation and environment
 
-Blood 0.0.24 with clang-19 passed `blood check`,
-`BLOOD_CC=clang-19 blood build instantwm.main --release -o /tmp/iw-native`,
-and the serial workspace `blood test` run:
-`picked=1654 executed=1652 passed=1654 failed=0 skipped=0 refused=0 cached=2`.
-Focused VM/native runs also passed for gamma, security context, DRM lease and
-output-management changes. `scripts/check_test_boundaries.py` passed with
-1,654 tests and 28 verification models.
+Blood 0.0.24 with clang-19 passed `blood check` and the serial workspace
+`blood test` at commit `97e63f6` (`picked=1654 executed=1652 passed=1654
+failed=0 skipped=0 refused=0 cached=2`). After the subsequent migrations,
+`blood check` and focused VM/native suites passed, including:
+gamma/rejected-owner restoration, security-context error cases, DRM lease
+withdrawn submit, output-config atomic failure, toplevel-icon model/native,
+workspace model/native, image-capture model/native, desktop layer/lock/idle/
+screencopy model/native, viewport native, pointer-constraint native, and the
+113-test native focus selection. `scripts/check_test_boundaries.py` reports
+1,691 tests and 42 verification models. Re-run the full workspace suite after
+merging pending branches.
 
 Prefer the [sandboxed runners](docs/TESTING.md). On this machine Bubblewrap
 0.9.0 failed with `loopback: Failed RTM_NEWADDR: Operation not permitted`.
@@ -164,6 +177,13 @@ leaves every foreign call and callback ABI in the trusted boundary.
   test configurations leave host state unchanged. The native test checks an
   earlier valid head is not applied when a later head is invalid. Host window
   resync/broadcast side effects remain C.
+- Foreign-toplevel handles, pointer gestures, xdg-activation token resources,
+  keyboard focus precedence and Wayland props flags use shared Blood
+  transitions and finite models; native tests exercise real protocol clients.
+- Toplevel icons, pointer constraints, ext-workspace, image capture,
+  layer-shell/session-lock/idle/screencopy, region subtraction, viewport and
+  commit timestamps have Blood transitions/models. Ext-workspace fixed
+  out-of-range sync replacement and out-of-range desktop shift bugs.
 - Tablet translation runs in Blood. Native client tests check negative slider
   values and ring direction. The device itself has not been exercised here.
 
