@@ -43,19 +43,46 @@ pub fn MotionCoalescer.finish(mut c: MotionCoalescer) -> Vec<BackendEvent> {
     }
 }
 
+/// Minimum spacing for raw-motion samples that have no accompanying core
+/// motion (X11 clients that grab the pointer in game relative-mouse mode).
+/// Core motion still updates the WM at full rate; raw-only hover/corner
+/// feedback is capped at 60 Hz instead of a synchronous pointer round trip
+/// for every device report.
+const RAW_MOTION_MIN_MS: u64 = 16u64
+/// Ignore raw motion while core motion was seen within this window: both
+/// describe the same physical move and the core event already carries
+/// authoritative root coordinates.
+const CORE_MOTION_SUPPRESS_MS: u64 = 50u64
+
 /// Handle one backend event and apply its effects (with animation
 /// interception) immediately. The run loop drains events through this.
 fn dispatch_event_now(mut rt: Runtime, ev: BackendEvent) needs { Backend, DbusHost, std.sys.Host } {
     let now = std.sys.Clock.now()
     rt.now_ms = now / 1000000u64
-    let fx = handle_event(mut rt, ev)
+    match ev {
+        .Motion { .. } => { rt.last_core_motion_ms = rt.now_ms }
+        .RawMotion => {
+            if rt.last_core_motion_ms != 0u64
+                && rt.now_ms >= rt.last_core_motion_ms
+                && rt.now_ms - rt.last_core_motion_ms <= CORE_MOTION_SUPPRESS_MS {
+                return
+            }
+            if rt.last_raw_motion_ms != 0u64
+                && rt.now_ms >= rt.last_raw_motion_ms
+                && rt.now_ms - rt.last_raw_motion_ms < RAW_MOTION_MIN_MS {
+                return
+            }
+            rt.last_raw_motion_ms = rt.now_ms
+        }
+        _ => {}
+    }
+    let fx = handle_event_deferred(mut rt, ev)
+    if rt.dirty_layout || !fx.is_empty() { rt.protocols_dirty = true }
     let animated = enqueue_animations(mut rt, fx, now)
     apply_effects_rt(mut rt, animated)
-    // Apply the visibility transaction after the event's Configure/SetBorder
-    // effects so parked windows stay offscreen on the final pass; animated
-    // windows keep their currently displayed frame instead of snapping to the
-    // final layout rectangle.
-    apply_animated_visibility(rt)
+    // The visibility/EWMH refresh runs once per loop tick in tick_layout_and_paint,
+    // after the drained batch's Configure/SetBorder effects, so a burst of input
+    // events pays for it once instead of once per event.
     process_preview_animation(mut rt, now)
 }
 
@@ -105,21 +132,7 @@ pub fn run(mut rt: Runtime) needs {
         let events: Vec<std.sys.PollEvent> = []
         let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(timeout))? } catch { std.sys.IoError { .. } => 0u64 }
         drain_backend_events(mut rt)
-        tick_menu_process(mut rt)
-        tick_dbus(mut rt)
-        tick_portal_prompt(mut rt)
-        tick_monitor_hooks(mut rt)
-        tick_animations_and_scratchpad(mut rt)
-        tick_status_source(mut rt)
-        tick_ipc(mut rt)
-        tick_reload_and_theme(mut rt)
-        tick_monitor_config(mut rt)
-        tick_input_config(mut rt)
-        tick_cursor_config(mut rt)
-        tick_fonts_config(mut rt)
-        tick_tray(mut rt)
-        tick_layout_and_paint(mut rt)
-        tick_wallpaper(mut rt)
+        tick_housekeeping(mut rt)
         Backend.flush()
     }
     // Stop and reap the owned wallpaper helper before the backend closes,
@@ -265,8 +278,9 @@ fn tick_animations_and_scratchpad(mut rt: Runtime) needs { Backend, std.sys.Host
     if !frames.is_empty() {
         apply_effects_rt(mut rt, frames)
         // Keep hidden windows parked and visible animated windows on their
-        // displayed frame (never snap to the target mid-flight).
-        apply_animated_visibility(rt)
+        // displayed frame (never snap to the target mid-flight); the tick-level
+        // protocol sync below applies the animated visibility plan once.
+        rt.protocols_dirty = true
         rt.dirty_bar = true
     }
     process_preview_animation(mut rt, now)
@@ -294,7 +308,7 @@ fn tick_status_source(mut rt: Runtime) needs { std.sys.Host } {
 /// IPC: accept/read/answer, then apply what routing produced.
 fn tick_ipc(mut rt: Runtime) needs { Backend, std.sys.Host } {
     let slide_monitor = rt.state.model.selected_mon
-    let slide_old_tags = monitor_selected_tags_of(rt.state.clone(), slide_monitor)
+    let slide_old_tags = monitor_selected_tags_of(rt.state, slide_monitor)
     let responses = ipc_poll(mut rt.ipc_server, mut rt.state, std.sys.Clock.now())
     if !responses.is_empty() {
         // IPC RunAction scroll_left/right and adjacent tag views use the same
@@ -350,7 +364,7 @@ fn tick_reload_and_theme(mut rt: Runtime) needs { Backend, std.sys.Host, DbusHos
     // the new reserved chords to the backend promptly and refresh the portal
     // grabs whenever a grant is withdrawn.
     if portal_backend_attached(rt.dbus.backend) {
-        let reserved = portal_reserved_config(rt.state.config.clone())
+        let reserved = portal_reserved_config(rt.state.config)
         if reserved != rt.dbus.backend.reserved {
             let _ = portal_backend_sync(mut rt.dbus.backend, reserved, rt.now_ms)
             sync_portal_trigger_grabs(mut rt)
@@ -374,7 +388,7 @@ fn tick_reload_and_theme(mut rt: Runtime) needs { Backend, std.sys.Host, DbusHos
 /// Monitor configuration changed (Monitor Set over IPC, reload or a direct
 /// config edit): apply the output policy and sync the model.
 fn tick_monitor_config(mut rt: Runtime) needs { Backend, std.sys.Host } {
-    let monitor_fp = monitor_config_fingerprint(rt.state.config.monitors.clone())
+    let monitor_fp = monitor_config_hash(rt.state.config.monitors)
     if monitor_fp != rt.monitor_config_fp {
         rt.monitor_config_fp = monitor_fp
         let fx = reconcile_outputs(mut rt)
@@ -407,15 +421,44 @@ fn tick_layout_and_paint(mut rt: Runtime) needs { Backend, TextMetrics, std.sys.
         apply_effects_rt(mut rt, animated)
         rt.dirty_layout = false
         rt.dirty_bar = true
+        rt.protocols_dirty = true
     }
     // IPC/config/D-Bus/menu mutations bypass handle_event; refresh the
-    // backend EWMH/visibility projection once per tick (backend-hashed),
-    // preserving displayed frames during in-flight animations.
-    sync_backend_protocols_animated(rt)
+    // backend EWMH/visibility projection once per tick when something changed
+    // (backend-hashed), preserving displayed frames during in-flight animations.
+    if rt.protocols_dirty {
+        sync_backend_protocols_animated(rt)
+        Backend.sync_workspaces(workspace_snapshot(rt.state))
+        rt.protocols_dirty = false
+    }
     if rt.dirty_bar {
         paint_runtime_bars(mut rt)
         rt.dirty_bar = false
     }
+}
+
+/// Per-loop housekeeping after the backend event drain: timers, IPC,
+/// D-Bus, config/theme reconciliation, animations and the deferred
+/// layout/protocol/bar paint. Exposed so the profiling workload measures the
+/// same per-tick idle cost as the real run loop.
+pub fn tick_housekeeping(mut rt: Runtime) needs {
+    Backend, TextMetrics, TrayHost, DbusHost, std.sys.Host,
+} {
+    tick_menu_process(mut rt)
+    tick_dbus(mut rt)
+    tick_portal_prompt(mut rt)
+    tick_monitor_hooks(mut rt)
+    tick_animations_and_scratchpad(mut rt)
+    tick_status_source(mut rt)
+    tick_ipc(mut rt)
+    tick_reload_and_theme(mut rt)
+    tick_monitor_config(mut rt)
+    tick_input_config(mut rt)
+    tick_cursor_config(mut rt)
+    tick_fonts_config(mut rt)
+    tick_tray(mut rt)
+    tick_layout_and_paint(mut rt)
+    tick_wallpaper(mut rt)
 }
 
 /// Startup work of the Rust original (runtime.rs run_startup_commands):
@@ -441,13 +484,14 @@ fn run_startup(mut rt: Runtime) needs { std.sys.Process, std.sys.Env, std.sys.St
 /// resolve matching hooks into actions (with the env pairs the runtime cannot
 /// currently export).
 fn monitor_hook_tick(mut rt: Runtime) -> Vec<HookRun> {
+    if rt.state.config.hooks.is_empty() { return [] }
     let snaps = snapshot_monitors(rt.state.model)
     if snaps.is_empty() { return [] }
     let events = HookTracker.tick(mut rt.hook_tracker, snaps.clone())
     if events.is_empty() { return [] }
     let monitors: Vec<str> = []
     for m in snaps.view_of() { if !m.name.is_empty() { monitors.push(m.name.clone()) } }
-    hook_dispatch(rt.state.config.clone(), events, monitors)
+    hook_dispatch(rt.state.config, events, monitors)
 }
 
 /// Push systray show/spacing changes to the backend host and observe the
@@ -463,7 +507,7 @@ fn tray_host_sync(mut rt: Runtime) needs { TrayHost } {
     }
     // Follow the selected/pinned tray monitor's bar window so the XEmbed
     // manager window sits at that bar's right edge.
-    let tray_mon_id = systray_monitor_id(rt.state.clone())
+    let tray_mon_id = systray_monitor_id(rt.state)
     let tray_bar: u32 = 0u32
     for mon in rt.state.model.monitors.view_of() {
         if mon.id == tray_mon_id { tray_bar = mon.bar_win }

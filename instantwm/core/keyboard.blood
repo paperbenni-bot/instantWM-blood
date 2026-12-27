@@ -23,7 +23,7 @@ pub fn binding_scopes(cfg: EffectiveConfig, selected_client: Option<u32>, mode: 
             ([BindingScope.Mode, BindingScope.Global, BindingScope.Desktop], transient)
         }
         _ => {
-            let desktop = desktop_bindings_enabled(selected_client, mode.clone())
+            let desktop = desktop_bindings_enabled(selected_client, mode)
             if desktop {
                 ([BindingScope.Global, BindingScope.Desktop], false)
             } else {
@@ -60,21 +60,63 @@ fn scope_table(cfg: EffectiveConfig, scope: BindingScope, mode: ActiveMode) -> V
 
 pub struct KeyResolution { pub action: KeyAction, pub transient: bool }
 
+fn find_keybind_action(binds: Vec<Keybind>, want: u32, binding_mask: u16, numlock_mask: u16) -> Option<KeyAction> {
+    for k in binds.view_of() {
+        if keysym_for_binding(k.keysym) == want && mod_clean(k.mods, numlock_mask) == binding_mask {
+            return Option<KeyAction>.Some(k.action.clone())
+        }
+    }
+    Option<KeyAction>.None
+}
+
 pub fn resolve_key_action(
     cfg: EffectiveConfig, selected_client: Option<u32>, mode: ActiveMode,
     keysym: u32, binding_mask: u16, numlock_mask: u16,
 ) -> Option<KeyResolution> {
-    let (scopes, transient) = binding_scopes(cfg.clone(), selected_client, mode.clone())
     let want = keysym_for_binding(keysym)
-    for scope in scopes.view_of() {
-        let table = scope_table(cfg.clone(), scope, mode.clone())
-        for k in table.view_of() {
-            if keysym_for_binding(k.keysym) == want && mod_clean(k.mods, numlock_mask) == binding_mask {
-                return .Some(KeyResolution { action: k.action.clone(), transient })
+    match mode {
+        .PlacementSession => match find_keybind_action(
+            placement_default_keybinds(), want, binding_mask, numlock_mask,
+        ) {
+            .Some(action) => Option<KeyResolution>.Some(KeyResolution { action, transient: false }),
+            .None => Option<KeyResolution>.None,
+        },
+        .Named(name) => {
+            let transient = match cfg.modes.get_view(name) {
+                .Some(m) => m.transient,
+                .None => false,
+            }
+            let mode_action = match cfg.modes.get_view(name) {
+                .Some(m) => find_keybind_action(m.keybinds, want, binding_mask, numlock_mask),
+                .None => Option<KeyAction>.None,
+            }
+            match mode_action {
+                .Some(action) => return Option<KeyResolution>.Some(KeyResolution { action, transient }),
+                .None => {}
+            }
+            match find_keybind_action(cfg.global_keybinds, want, binding_mask, numlock_mask) {
+                .Some(action) => return Option<KeyResolution>.Some(KeyResolution { action, transient }),
+                .None => {}
+            }
+            match find_keybind_action(cfg.desktop_keybinds, want, binding_mask, numlock_mask) {
+                .Some(action) => Option<KeyResolution>.Some(KeyResolution { action, transient }),
+                .None => Option<KeyResolution>.None,
             }
         }
+        _ => {
+            match find_keybind_action(cfg.global_keybinds, want, binding_mask, numlock_mask) {
+                .Some(action) => return Option<KeyResolution>.Some(KeyResolution { action, transient: false }),
+                .None => {}
+            }
+            if desktop_bindings_enabled(selected_client, mode) {
+                match find_keybind_action(cfg.desktop_keybinds, want, binding_mask, numlock_mask) {
+                    .Some(action) => return Option<KeyResolution>.Some(KeyResolution { action, transient: false }),
+                    .None => {}
+                }
+            }
+            Option<KeyResolution>.None
+        }
     }
-    .None
 }
 
 /// Reset to default mode (also leaves overview restoring the previous view).
@@ -99,14 +141,23 @@ pub fn handle_keysym(mut s: CoreState, keysym: u32, mod_mask: u16, numlock_mask:
     let cleaned = mod_clean(mod_mask, numlock_mask)
     let placement_active = s.mode == .PlacementSession
     let binding_mask = if placement_active { cleaned & (65535u16 ^ MOD_SUPER) } else { cleaned }
+    let selected_window = CoreState.selected_window(s)
+    let resolved = resolve_key_action(s.config, selected_window, s.mode, keysym, binding_mask, numlock_mask)
+    handle_keysym_resolved(mut s, keysym, mod_mask, numlock_mask, resolved)
+}
 
+/// Dispatch a key press using an already-resolved binding (event_key_press
+/// resolves once for its tag-slide/draw/float-move checks and reuses it).
+pub fn handle_keysym_resolved(
+    mut s: CoreState, keysym: u32, mod_mask: u16, numlock_mask: u16,
+    resolved: Option<KeyResolution>,
+) -> (bool, Vec<Effect>) {
+    let cleaned = mod_clean(mod_mask, numlock_mask)
+    let placement_active = s.mode == .PlacementSession
     // Super + Escape always resets to default mode
     if s.mode != .Default && keysym == XK_ESCAPE && cleaned == mod_clean(MODKEY, numlock_mask) {
         return (true, reset_mode(mut s))
     }
-
-    let selected_window = CoreState.selected_window(s)
-    let resolved = resolve_key_action(s.config.clone(), selected_window, s.mode.clone(), keysym, binding_mask, numlock_mask)
     match resolved {
         .Some(r) => {
             let effects = execute_action(mut s, r.action.clone())
@@ -136,10 +187,10 @@ pub fn is_modifier_keysym(keysym: u32) -> bool {
 
 /// Passive bindings the backend must currently grab.
 pub fn passive_bindings(cfg: EffectiveConfig, selected_client: Option<u32>, mode: ActiveMode) -> Vec<Keybind> {
-    let (scopes, _) = binding_scopes(cfg.clone(), selected_client, mode.clone())
+    let (scopes, _) = binding_scopes(cfg, selected_client, mode)
     let out: Vec<Keybind> = []
     for scope in scopes.view_of() {
-        for k in scope_table(cfg.clone(), scope, mode.clone()).view_of() {
+        for k in scope_table(cfg, scope, mode).view_of() {
             out.push(k.clone())
         }
     }

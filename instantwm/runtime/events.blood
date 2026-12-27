@@ -7,7 +7,22 @@ namespace instantwm
 
 /// Handle one backend event. Returns the effects produced by its handler.
 /// Post-event layout/overview/EWMH reconciliation lives in finish_event.
+/// Direct callers get the protocol snapshots refreshed immediately;
+/// `handle_event_deferred` is the loop variant that batches them per tick.
 pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
+    needs { Backend, DbusHost, std.sys.Process, std.sys.Stdio } {
+    handle_event_impl(mut rt, ev, true)
+}
+
+/// Loop variant of `handle_event`: state changes mark `protocols_dirty` so the
+/// per-tick sync publishes EWMH/workspaces/visibility once for the whole
+/// drained input batch instead of rebuilding snapshots for every event.
+pub fn handle_event_deferred(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
+    needs { Backend, DbusHost, std.sys.Process, std.sys.Stdio } {
+    handle_event_impl(mut rt, ev, false)
+}
+
+fn handle_event_impl(mut rt: Runtime, ev: BackendEvent, sync_protocols: bool) -> Vec<Effect>
     needs { Backend, DbusHost, std.sys.Process, std.sys.Stdio } {
     let overview_drag_before = rt.state.overview_drag.is_some()
     let pointer_noise = match ev {
@@ -55,7 +70,7 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
         .TouchBegin { win } => event_touch_begin(mut rt, win),
         .RawMotion => event_raw_motion(mut rt),
     }
-    let out = finish_event(mut rt, move fx, pointer_noise, overview_drag_before)
+    let out = finish_event(mut rt, move fx, pointer_noise, overview_drag_before, sync_protocols)
     sync_keyboard_placement_preview(mut rt)
     out
 }
@@ -64,6 +79,7 @@ pub fn handle_event(mut rt: Runtime, ev: BackendEvent) -> Vec<Effect>
 /// cancellation, deferred layout pass, dirty-bar flag and EWMH snapshot.
 fn finish_event(
     mut rt: Runtime, move fx: Vec<Effect>, pointer_noise: bool, overview_drag_before: bool,
+    sync_protocols: bool,
 ) -> Vec<Effect> needs { Backend } {
     // Entering overview suspends every non-card pointer gesture; leaving a
     // captured card drag (keyboard exit, event cancellation, empty click)
@@ -87,9 +103,13 @@ fn finish_event(
     // (dispatch_event_now / run loop) so a queued Configure/SetBorder cannot
     // overwrite the offscreen parking position. Pointer-only events with no
     // effects cannot change tags/focus/clients and skip the snapshot build.
-    if !pointer_noise || layout_changed || !fx.is_empty() {
-        Backend.sync_workspaces(workspace_snapshot(rt.state))
-        Backend.sync_ewmh(ewmh_snapshot(rt.state, Backend.screen_rect()))
+    if layout_changed || !fx.is_empty() {
+        if sync_protocols {
+            Backend.sync_workspaces(workspace_snapshot(rt.state))
+            Backend.sync_ewmh(ewmh_snapshot(rt.state, Backend.screen_rect()))
+        } else {
+            rt.protocols_dirty = true
+        }
     }
     fx
 }
@@ -100,29 +120,40 @@ fn event_key_press(
     let fx: Vec<Effect> = []
     let cleaned = mod_clean(mods, rt.numlock)
     let slide_monitor = rt.state.model.selected_mon
-    let slide_old_tags = monitor_selected_tags_of(rt.state.clone(), slide_monitor)
-    let action_before = key_press_action(rt.state.clone(), keysym, mods, rt.numlock)
-    let slide_requested = match action_before.clone() {
-        .Some(action) => action_scrolls_tags(rt.state.clone(), action),
-        .None => false,
+    let slide_old_tags = monitor_selected_tags_of(rt.state, slide_monitor)
+    let binding_mask = if rt.state.mode == .PlacementSession {
+        cleaned & (65535u16 ^ MOD_SUPER)
+    } else {
+        cleaned
     }
-    let float_move_win = match action_before.clone() {
-        .Some(action) => if action_is_key_move(action) {
-            match CoreState.selected_window(rt.state.clone()) {
-                .Some(win) => match CoreState.client(rt.state.clone(), win) {
-                    .Some(client) => if ClientMode.is_normal_floating(client.mode) {
-                        Option<u32>.Some(win)
-                    } else {
-                        Option<u32>.None
+    let resolved = resolve_key_action(
+        rt.state.config, CoreState.selected_window(rt.state), rt.state.mode,
+        keysym, binding_mask, rt.numlock,
+    )
+    let action_before = match resolved.clone() {
+        .Some(r) => Option<KeyAction>.Some(r.action),
+        .None => Option<KeyAction>.None,
+    }
+    let slide_requested = false
+    let float_move_win: Option<u32> = Option<u32>.None
+    let draw_binding = false
+    match action_before {
+        .Some(action) => {
+            if action == named_action("draw_window") { draw_binding = true }
+            if action_scrolls_tags(rt.state, action) { slide_requested = true }
+            if action_is_key_move(action) {
+                match CoreState.selected_window(rt.state) {
+                    .Some(win) => match managed_client_view(rt.state.model, win) {
+                        .Some(client) => if ClientMode.is_normal_floating(client.mode) {
+                            float_move_win = Option<u32>.Some(win)
+                        },
+                        .None => {}
                     },
-                    .None => Option<u32>.None,
-                },
-                .None => Option<u32>.None,
+                    .None => {}
+                }
             }
-        } else {
-            Option<u32>.None
-        },
-        .None => Option<u32>.None,
+        }
+        .None => {}
     }
     let gesture_active = rt.tiled_move.is_some() || rt.tiled_resize.is_some()
         || rt.pointer.slop.is_some() || rt.pointer.title_drag.is_some() || rt.tag_drag.is_some()
@@ -166,7 +197,7 @@ fn event_key_press(
         } else if rt.tray_menu.is_some() {
             // The open native tray menu owns the keyboard until it closes.
             tray_menu_key(mut rt, keysym)
-        } else if !gesture_active && try_start_draw(mut rt, keysym, mods) {
+        } else if !gesture_active && try_start_draw_action(mut rt, draw_binding) {
             // draw_window took the pointer; the action itself is a no-op.
         } else if rt.state.mode == .Default
             && portal_backend_press(
@@ -177,13 +208,15 @@ fn event_key_press(
             // WM keybinding table stays quiet because portal chords exclude
             // reserved WM bindings.
         } else {
-            let (matched, out) = handle_keysym(mut rt.state, keysym, mods, rt.numlock)
+            let (matched, out) = handle_keysym_resolved(
+                mut rt.state, keysym, mods, rt.numlock, resolved,
+            )
             consumed = matched
             if slide_requested {
                 arm_tag_slide_from_view(mut rt, slide_monitor, slide_old_tags)
             }
             match float_move_win {
-                .Some(win) => if effects_have_configure(out.clone(), win) {
+                .Some(win) => if effects_have_configure(out, win) {
                     AnimationQueue.set_duration_override(
                         mut rt.animations, win, FLOAT_MOVE_ANIMATION_MS,
                     )
@@ -218,11 +251,14 @@ fn event_button_press(
 ) -> Vec<Effect> needs { Backend, std.sys.Process, std.sys.Stdio } {
     let fx: Vec<Effect> = []
     rt.state.pointer_pos = Option<Point>.Some(Point { x, y })
+    let client_target = match target { .Client(_) => true, _ => false }
     let slide_monitor = rt.state.model.selected_mon
-    let slide_old_tags = monitor_selected_tags_of(rt.state.clone(), slide_monitor)
-    let slide_requested = bar_press_scrolls_tags(
-        rt.state.clone(), button, x, y, mods, rt.numlock,
-    )
+    let slide_old_tags = monitor_selected_tags_of(rt.state, slide_monitor)
+    let slide_requested = if client_target {
+        false
+    } else {
+        bar_press_scrolls_tags(rt.state, button, x, y, mods, rt.numlock)
+    }
     let out = handle_button_press(mut rt, target, button, x, y, mods)
     if slide_requested {
         arm_tag_slide_from_view(mut rt, slide_monitor, slide_old_tags)
@@ -231,7 +267,10 @@ fn event_button_press(
     // table; intercept its helper spawn like the key path.
     for e in intercept_menu_spawns(mut rt, out).view_of() { fx.push(e.clone()) }
     if !fx.is_empty() { rt.dirty_layout = true }
-    rt.dirty_bar = true
+    // Client clicks only need a bar repaint when they changed focus/drag
+    // state (finish_event already flags effects); bar/root presses always
+    // touch the bar's pressed/hover presentation.
+    if !client_target { rt.dirty_bar = true }
     fx
 }
 
@@ -239,8 +278,10 @@ fn event_button_release(
     mut rt: Runtime, target: ButtonTarget, button: u8, x: i32, y: i32,
 ) -> Vec<Effect> needs { Backend, std.sys.Process, std.sys.Stdio } {
     rt.state.pointer_pos = Option<Point>.Some(Point { x, y })
+    let client_target = match target { .Client(_) => true, _ => false }
+    let had_gesture = pointer_gesture_active(rt)
     let out = handle_button_release(mut rt, target, button, x, y)
-    rt.dirty_bar = true
+    if !client_target || had_gesture || !out.is_empty() { rt.dirty_bar = true }
     out
 }
 
@@ -360,14 +401,14 @@ fn event_property(mut rt: Runtime, win: u32, atom: u32) -> Vec<Effect> needs { B
     // (Rust PropertyNotify -> update_window_properties / WM_HINTS /
     // WM_TRANSIENT_FOR handlers).
     let props = Backend.read_props(win)
-    let previous_selection = CoreState.selected_window(rt.state.clone())
+    let previous_selection = CoreState.selected_window(rt.state)
     let out = refresh_properties_outcome(mut rt.state, props)
     if out.layout_changed { rt.dirty_layout = true }
     if out.bar_changed { rt.dirty_bar = true }
     let fx = out.effects
     // A property-driven rule may retag/move the selected client; re-resolve
     // focus like Rust update_window_properties -> refresh_focus_after_selection.
-    if CoreState.selected_window(rt.state.clone()) != previous_selection {
+    if CoreState.selected_window(rt.state) != previous_selection {
         let selected_mon = rt.state.model.selected_mon
         for e in focus_resolve_commit_previous(
             mut rt.state, selected_mon, previous_selection, Option<u32>.None,
@@ -402,8 +443,8 @@ fn event_focus_in(mut rt: Runtime, win: u32, mode: u8) -> Vec<Effect> {
 }
 
 fn event_mapping_notify(mut rt: Runtime) -> Vec<Effect> needs { Backend } {
-    let binds = passive_bindings(rt.state.config.clone(), rt.state.selected_window(), rt.state.mode.clone())
-    Backend.grab_bindings(binds, mouse_binds_for_config(rt.state.config.clone()))
+    let binds = passive_bindings(rt.state.config, rt.state.selected_window(), rt.state.mode)
+    Backend.grab_bindings(binds, mouse_binds_for_config(rt.state.config))
     []
 }
 

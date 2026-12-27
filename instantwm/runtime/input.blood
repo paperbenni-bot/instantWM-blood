@@ -99,7 +99,7 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
                             // sidebar volume swipe before hover/bindings.
                             if cleaned == 0u16 && button == 1u8 {
                                 let p = Point { x, y }
-                                match sidebar_target_at(rt.state.model.clone(), p) {
+                                match sidebar_target_at(rt.state.model, p) {
                                     .Some(st) => {
                                         let sel_fx = select_monitor_at_point(mut rt, p)
                                         let _ = begin_sidebar_gesture(mut rt, button, st, p)
@@ -116,7 +116,7 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
                                     .None => {}
                                 }
                             }
-                            let key = chord_action(rt.state.config.clone(), .Root, cleaned, button)
+                            let key = chord_action(rt.state.config, .Root, cleaned, button)
                             match key {
                                 .Some(a) => execute_action(mut rt.state, a),
                                 .None => {
@@ -127,7 +127,7 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
                                     }
                                     match target_mon {
                                         .Some(id) => {
-                                            let previous = CoreState.selected_window(rt.state.clone())
+                                            let previous = CoreState.selected_window(rt.state)
                                             rt.state.model.selected_mon = id
                                             focus_resolve_commit_previous(
                                                 mut rt.state, id, previous, Option<u32>.None,
@@ -146,14 +146,24 @@ fn handle_button_press(mut rt: Runtime, target: ButtonTarget, button: u8, x: i32
 }
 
 /// Focus and optionally raise the pressed client (Rust press policy step 7:
-/// focus/raise runs before configured button bindings dispatch).
-fn client_press_focus(mut rt: Runtime, win: u32, button: u8, c: Client) -> Vec<Effect> {
+/// focus/raise runs before configured button bindings dispatch). Clicking the
+/// already-focused client (the normal case while a game owns the pointer) is
+/// a no-op unless it still has urgency to clear or needs a floating raise.
+fn client_press_focus(mut rt: Runtime, win: u32, button: u8, mode: ClientMode) -> Vec<Effect> {
+    let raise = button == 1u8
+        && rt.state.config.window.raise_floating_on_click
+        && mode.placement == .Floating
+    if !raise && CoreState.selected_window(rt.state) == Option<u32>.Some(win) {
+        let urgent = match managed_client_view(rt.state.model, win) {
+            .Some(c) => c.is_urgent,
+            .None => false,
+        }
+        if !urgent { return [] }
+    }
     let sel_mon = rt.state.model.selected_mon
     let fx = focus_resolve_commit(mut rt.state, sel_mon, Option<u32>.Some(win))
     let out = fx
-    if button == 1u8 && rt.state.config.window.raise_floating_on_click && c.mode.placement == .Floating {
-        out.push(.RaiseWin(win))
-    }
+    if raise { out.push(.RaiseWin(win)) }
     out
 }
 
@@ -165,7 +175,7 @@ fn client_press_focus(mut rt: Runtime, win: u32, button: u8, c: Client) -> Vec<E
 fn client_begin_threshold_drag(
     mut rt: Runtime, win: u32, button: u8, p: Point, c: Client,
 ) -> Vec<Effect> needs { Backend } {
-    let fx = client_press_focus(mut rt, win, button, c.clone())
+    let fx = client_press_focus(mut rt, win, button, c.mode)
     if pointer_gesture_active(rt) { return fx }
     if button == 3u8 && ClientMode.is_true_fullscreen(c.mode) { return fx }
     match title_drag_begin(rt.state, win, button, .Client, p, true) {
@@ -199,7 +209,7 @@ fn client_begin_resize_drag(
     if !aspect {
         return client_begin_threshold_drag(mut rt, win, button, p, c)
     }
-    if pointer_gesture_active(rt) { return client_press_focus(mut rt, win, button, c) }
+    if pointer_gesture_active(rt) { return client_press_focus(mut rt, win, button, c.mode) }
     let tiled_edges = tiled_resize_edges_at(rt.state, win, p)
     let use_tiled_for_aspect = !hover_accepts_floating_resize(rt.state, c.clone())
     if ResizeEdges.any(tiled_edges) && use_tiled_for_aspect {
@@ -209,7 +219,7 @@ fn client_begin_resize_drag(
                 rt.tiled_resize = Option<TiledTreeResize>.Some(d)
                 let _ = pointer_grab_begin(mut rt)
                 set_pointer_cursor(mut rt, edge_cursor(tiled_edges))
-                return client_press_focus(mut rt, win, button, c)
+                return client_press_focus(mut rt, win, button, c.mode)
             }
             .None => {}
         }
@@ -227,14 +237,17 @@ fn client_begin_resize_drag(
             .None => {}
         }
     }
-    client_press_focus(mut rt, win, button, c)
+    client_press_focus(mut rt, win, button, c.mode)
 }
 
 /// Press on a client: plain hover/border interactions first, then the
 /// configured ClientWin mouse binding (Super+Shift+LMB toggle, Super+drag
 /// move/resize, custom chords), or plain focus+raise when no binding matches.
 fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: u16) -> Vec<Effect> needs { Backend } {
-    let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
+    let mode = match managed_client_view(rt.state.model, win) {
+        .Some(c) => c.mode,
+        .None => return [],
+    }
     let p = Point { x, y }
     // A plain press commits the passive hover offer first (Rust press policy
     // step 6): it starts the offered move/resize/tree resize/close, or
@@ -251,30 +264,33 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
             .None => {}
         }
     }
-    let action = chord_action(rt.state.config.clone(), .ClientWin, cleaned, button);
+    let action = chord_action(rt.state.config, .ClientWin, cleaned, button);
     match action {
         .Some(a) => match a.clone() {
             .Named(call) if call.name == BTN_CLIENT_MOVE_DRAG => {
+                let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
                 client_begin_move_drag(mut rt, win, button, p, c)
             }
             .Named(call) if call.name == BTN_RESIZE_MOUSE_FROM_CURSOR => {
+                let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
                 client_begin_resize_drag(mut rt, win, button, p, c, false)
             }
             .Named(call) if call.name == BTN_RESIZE_SELECTED_ASPECT => {
+                let c = match rt.state.client(win) { .Some(c) => c, .None => return [] }
                 client_begin_resize_drag(mut rt, win, button, p, c, true)
             }
             .Named(call) if call.name == "draw_window" => {
-                let fx = client_press_focus(mut rt, win, button, c)
+                let fx = client_press_focus(mut rt, win, button, mode)
                 let _ = slop_start(mut rt, win, button, p)
                 fx
             }
             _ => {
-                let fx = client_press_focus(mut rt, win, button, c)
+                let fx = client_press_focus(mut rt, win, button, mode)
                 for e in execute_action(mut rt.state, a).view_of() { fx.push(e.clone()) }
                 fx
             }
         },
-        .None => client_press_focus(mut rt, win, button, c),
+        .None => client_press_focus(mut rt, win, button, mode),
     }
 }
 
@@ -282,10 +298,13 @@ fn client_press(mut rt: Runtime, win: u32, button: u8, x: i32, y: i32, cleaned: 
 /// touches still focus/raise the touched window before native delivery).
 fn touch_focus_client(mut rt: Runtime, p: TouchPending) -> Vec<Effect> {
     match p.target.clone() {
-        .Client(win) => match rt.state.client(win) {
-            .Some(c) => client_press_focus(mut rt, win, 1u8, c),
-            .None => [],
-        },
+        .Client(win) => {
+            let mode = match managed_client_view(rt.state.model, win) {
+                .Some(c) => c.mode,
+                .None => return [],
+            }
+            client_press_focus(mut rt, win, 1u8, mode)
+        }
         _ => [],
     }
 }
@@ -484,16 +503,9 @@ fn chord_action(cfg: EffectiveConfig, target: ButtonBindTarget, mods: u16, butto
 
 /// The `draw_window` key binding starts the WM's own region gesture instead of
 /// the no-op action. Returns whether it did.
-fn try_start_draw(mut rt: Runtime, keysym: u32, mods: u16) -> bool needs { Backend } {
+fn try_start_draw_action(mut rt: Runtime, draw_binding: bool) -> bool needs { Backend } {
+    if !draw_binding { return false }
     let win = match rt.state.selected_window() { .Some(w) => w, .None => return false }
-    let cleaned = mod_clean(mods, rt.numlock)
-    let resolved = match resolve_key_action(
-        rt.state.config.clone(), Option<u32>.Some(win), rt.state.mode.clone(), keysym, cleaned, rt.numlock,
-    ) {
-        .Some(r) => r,
-        .None => return false,
-    }
-    if resolved.action != named_action("draw_window") { return false }
     let p = match Backend.pointer_location() { .Some(p) => p, .None => Point { x: 0, y: 0 } }
     slop_start(mut rt, win, 0u8, p)
 }

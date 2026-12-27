@@ -144,6 +144,9 @@ pub struct AnimationQueue {
     /// the origin a border transition starts from even after the model's
     /// target width has already flipped.
     pub placed_border: Map<u32, i32>,
+    /// Windows whose last displayed frame is a true-fullscreen monitor fill;
+    /// leaving fullscreen snaps instead of stepping through resize frames.
+    pub fullscreen_frames: Vec<u32>,
 }
 
 pub fn AnimationQueue.new() -> AnimationQueue {
@@ -156,6 +159,7 @@ pub fn AnimationQueue.new() -> AnimationQueue {
         preview_pending: Option<PreviewRequest>.None,
         duration_overrides: Map.new(),
         placed_border: Map.new(),
+        fullscreen_frames: [],
     }
 }
 
@@ -461,8 +465,9 @@ pub fn tag_slide_delta(old_tags: u32, new_tags: u32) -> Option<i32> {
 /// shorter than the distance threshold, or for a non-positive speed. Speed
 /// scales the base duration (2x speed = half the time). `base_ms` is the
 /// default 167 ms except for role-selected durations (emphasized edge
-/// scratchpads/fullscreen 233 ms, floating key moves 117 ms, decorative show
-/// 333 ms).
+/// scratchpads and fake fullscreen 233 ms, floating key moves 117 ms,
+/// decorative show 333 ms). True fullscreen transitions bypass animation in
+/// handle_configure_animation.
 pub fn animation_duration_ns_base(cfg: AnimationsCfg, from: Rect, to: Rect, base_ms: u64) -> u64 {
     if !cfg.enabled { return 0u64 }
     if rect_max_delta(from, to) <= ANIMATION_DISTANCE_THRESHOLD { return 0u64 }
@@ -522,6 +527,22 @@ pub fn AnimationQueue.forget(mut q: AnimationQueue, win: u32) {
     let _ = q.duration_overrides.remove(win)
     let _ = q.placed_border.remove(win)
     let _ = q.displayed.remove(win)
+    AnimationQueue.clear_fullscreen_frame(mut q, win)
+}
+
+pub fn AnimationQueue.mark_fullscreen_frame(mut q: AnimationQueue, win: u32) {
+    if !q.fullscreen_frames.contains(win) { q.fullscreen_frames.push(win) }
+}
+
+pub fn AnimationQueue.clear_fullscreen_frame(mut q: AnimationQueue, win: u32) {
+    if !q.fullscreen_frames.contains(win) { return }
+    let kept: Vec<u32> = []
+    for w in q.fullscreen_frames.view_of() { if w != win { kept.push(w) } }
+    q.fullscreen_frames = move kept
+}
+
+pub fn AnimationQueue.is_fullscreen_frame(q: AnimationQueue, win: u32) -> bool {
+    q.fullscreen_frames.contains(win)
 }
 
 /// Cancel an in-flight transition without forgetting the window's last
@@ -820,7 +841,7 @@ pub fn action_scrolls_tags(state: CoreState, action: KeyAction) -> bool {
         },
         .Sequence(parts) => {
             for part in parts.view_of() {
-                if action_scrolls_tags(state.clone(), part.clone()) { return true }
+                if action_scrolls_tags(state, part.clone()) { return true }
             }
             false
         }
@@ -840,9 +861,9 @@ pub fn key_press_action(
         cleaned
     }
     match resolve_key_action(
-        state.config.clone(),
-        CoreState.selected_window(state.clone()),
-        state.mode.clone(),
+        state.config,
+        CoreState.selected_window(state),
+        state.mode,
         keysym,
         binding_mask,
         numlock_mask,
@@ -856,7 +877,7 @@ pub fn key_press_action(
 pub fn key_press_scrolls_tags(
     state: CoreState, keysym: u32, mods: u16, numlock_mask: u16,
 ) -> bool {
-    match key_press_action(state.clone(), keysym, mods, numlock_mask) {
+    match key_press_action(state, keysym, mods, numlock_mask) {
         .Some(action) => action_scrolls_tags(state, action),
         .None => false,
     }
@@ -875,7 +896,7 @@ pub fn monitor_selected_tags_of(state: CoreState, monitor_id: u64) -> u32 {
 
 /// Arm a tag-slide transition if the view moved to an adjacent single tag.
 pub fn arm_tag_slide_from_view(mut rt: Runtime, monitor_id: u64, old_tags: u32) {
-    let new_tags = monitor_selected_tags_of(rt.state.clone(), monitor_id)
+    let new_tags = monitor_selected_tags_of(rt.state, monitor_id)
     let _ = AnimationQueue.arm_tag_slide(mut rt.animations, monitor_id, old_tags, new_tags)
 }
 
@@ -884,8 +905,8 @@ pub fn bar_press_scrolls_tags(
     state: CoreState, button: u8, x: i32, y: i32, mods: u16, numlock_mask: u16,
 ) -> bool {
     let cleaned = mod_clean(mods, numlock_mask)
-    match bar_position_at_root(state.clone(), x, y) {
-        .Some(hit) => match bar_press_for_config(state.config.clone(), hit.2, button, cleaned) {
+    match bar_position_at_root(state, x, y) {
+        .Some(hit) => match bar_press_for_config(state.config, hit.2, button, cleaned) {
             .Key(action) => action_scrolls_tags(state, action),
             _ => false,
         },
@@ -930,8 +951,18 @@ fn animation_client_visible(rt: Runtime, win: u32) -> bool {
 }
 
 fn animation_client_fullscreen(rt: Runtime, win: u32) -> bool {
-    match CoreState.client(rt.state, win) {
+    match managed_client_view(rt.state.model, win) {
         .Some(c) => ClientMode.is_fullscreen(c.mode),
+        .None => false,
+    }
+}
+
+/// True fullscreen transitions are applied immediately: a game switching to
+/// or from fullscreen must not be stepped through a 233 ms sequence of
+/// Configure frames (input-to-present latency and frame pacing).
+fn animation_client_true_fullscreen(rt: Runtime, win: u32) -> bool {
+    match managed_client_view(rt.state.model, win) {
+        .Some(c) => ClientMode.is_true_fullscreen(c.mode),
         .None => false,
     }
 }
@@ -964,6 +995,18 @@ fn handle_configure_animation(
 ) -> bool {
     let target_border = max_i32(border_width, 0)
     if pointer_gesture_active(rt) {
+        AnimationQueue.cancel(mut rt.animations, win)
+        AnimationQueue.remember(mut rt.animations, win, rect)
+        return false
+    }
+    if animation_client_true_fullscreen(rt, win) {
+        AnimationQueue.cancel(mut rt.animations, win)
+        AnimationQueue.remember(mut rt.animations, win, rect)
+        AnimationQueue.mark_fullscreen_frame(mut rt.animations, win)
+        return false
+    }
+    if AnimationQueue.is_fullscreen_frame(rt.animations, win) {
+        AnimationQueue.clear_fullscreen_frame(mut rt.animations, win)
         AnimationQueue.cancel(mut rt.animations, win)
         AnimationQueue.remember(mut rt.animations, win, rect)
         return false
@@ -1005,6 +1048,7 @@ fn handle_configure_animation(
     if animation_client_scratchpad_edge(rt, win) {
         base_ms = EMPHASIZED_ANIMATION_MS
     } else if animation_client_fullscreen(rt, win) {
+        // Fake/armed fullscreen presentations; true fullscreen snapped above.
         base_ms = EMPHASIZED_ANIMATION_MS
     }
     AnimationQueue.start_border(
@@ -1054,9 +1098,23 @@ fn enqueue_tag_slide(mut rt: Runtime, now_ns: u64) {
 /// The latest SetBorder in the batch is the target border for animated frames;
 /// a border that accompanies an animated Configure is withheld and replaced by
 /// the queue's per-frame interpolated SetBorder.
-pub fn enqueue_animations(mut rt: Runtime, fx: Vec<Effect>, now_ns: u64) -> Vec<Effect> {
+pub fn enqueue_animations(mut rt: Runtime, move fx: Vec<Effect>, now_ns: u64) -> Vec<Effect> {
     // The view change has already been arranged by the caller's layout pass.
     enqueue_tag_slide(mut rt, now_ns)
+    // Most input events produce only focus/visibility effects. When no effect
+    // needs Configure/SetBorder/MapWin processing and no spawned window awaits
+    // its first Configure, pass the batch through without copying it.
+    let interesting = !rt.animations.spawn_pending.is_empty()
+    for e in fx.view_of() {
+        match e {
+            .SetBorder { .. } | .Configure { .. } | .MapWin { .. } => interesting = true,
+            _ => {}
+        }
+    }
+    if !interesting {
+        rt.animations.duration_overrides = Map.new()
+        return fx
+    }
     let border_targets: Map<u32, i32> = Map.new()
     let configure_wins: Vec<u32> = []
     for e in fx.view_of() {
@@ -1203,5 +1261,5 @@ pub fn apply_animated_visibility(rt: Runtime) needs { Backend } {
 /// displayed frame of animated windows so tick-time sync cannot snap a slide.
 pub fn sync_backend_protocols_animated(rt: Runtime) needs { Backend } {
     Backend.apply_visibility(animated_visibility_plan(rt))
-    Backend.sync_ewmh(ewmh_snapshot(rt.state.clone(), Backend.screen_rect()))
+    Backend.sync_ewmh(ewmh_snapshot(rt.state, Backend.screen_rect()))
 }
