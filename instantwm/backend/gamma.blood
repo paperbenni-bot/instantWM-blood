@@ -1,17 +1,112 @@
 namespace instantwm
 
-// wl_resource references are borrowed during dispatch. A rejected control
-// never becomes the owner, even if the original control subsequently dies.
+// wlr-gamma-control ownership and table validation. wl_resource references
+// are borrowed during dispatch. The C host keeps the table memory and checks
+// that a requested output is live; this module owns the single-control slot
+// and decides grant, reject, publish, invalid and restore transitions.
+
+pub const GAMMA_RAMP_SIZE: u32 = 256u32
+pub const GAMMA_TABLE_SIZE: u64 = 1536u64
+
+pub const GAMMA_PHASE_FREE: u32 = 0u32
+pub const GAMMA_PHASE_OWNED: u32 = 1u32
+pub const GAMMA_PHASE_ACTIVE: u32 = 2u32
+
+pub const GAMMA_ACT_NONE: u32 = 0u32
+pub const GAMMA_ACT_REJECT: u32 = 1u32
+pub const GAMMA_ACT_GRANT: u32 = 2u32
+pub const GAMMA_ACT_SEND_SIZE: u32 = 4u32
+pub const GAMMA_ACT_PUBLISH: u32 = 8u32
+pub const GAMMA_ACT_INVALID: u32 = 16u32
+pub const GAMMA_ACT_RESTORE: u32 = 32u32
+
+// Mirrors GammaControlCState in wayland_gamma.c. The owner token is an opaque
+// resource identity; 0 means the control slot is free.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct GammaControlState {
+    pub owner: u64,
+    pub phase: u32,
+    pub pad: u32,
+}
+
+pub fn GammaControlState.empty() -> GammaControlState {
+    GammaControlState { owner: 0u64, phase: GAMMA_PHASE_FREE, pad: 0u32 }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum GammaEvent {
+    Request(u64, bool),
+    Publish(u64),
+    InvalidRead(u64),
+    Destroy(u64),
+}
+
+pub fn gamma_owns(state: GammaControlState, token: u64) -> bool {
+    token != 0u64 && state.phase != GAMMA_PHASE_FREE && state.owner == token
+}
+
+// The shared transition used by dispatch and the finite model. Actions are a
+// bit mask for the host side: a request is either granted with gamma_size or
+// rejected with failed; an invalid read posts invalid_gamma and ends the
+// owner's control; releasing an active owner restores the identity ramp once.
+pub fn gamma_transition(state: GammaControlState, event: GammaEvent) -> (GammaControlState, u32) {
+    match event {
+        .Request(token, output_valid) => {
+            if output_valid && token != 0u64 && state.phase == GAMMA_PHASE_FREE {
+                let next = GammaControlState {
+                    owner: token, phase: GAMMA_PHASE_OWNED, pad: 0u32,
+                }
+                (next, GAMMA_ACT_GRANT | GAMMA_ACT_SEND_SIZE)
+            } else {
+                (state, GAMMA_ACT_REJECT)
+            }
+        },
+        .Publish(token) => {
+            if gamma_owns(state, token) {
+                let next = GammaControlState {
+                    owner: token, phase: GAMMA_PHASE_ACTIVE, pad: 0u32,
+                }
+                (next, GAMMA_ACT_PUBLISH)
+            } else {
+                (state, GAMMA_ACT_NONE)
+            }
+        },
+        .InvalidRead(token) => {
+            if gamma_owns(state, token) {
+                let restore = if state.phase == GAMMA_PHASE_ACTIVE {
+                    GAMMA_ACT_RESTORE
+                } else {
+                    GAMMA_ACT_NONE
+                }
+                (GammaControlState.empty(), GAMMA_ACT_INVALID | restore)
+            } else {
+                (state, GAMMA_ACT_NONE)
+            }
+        },
+        .Destroy(token) => {
+            if gamma_owns(state, token) {
+                let restore = if state.phase == GAMMA_PHASE_ACTIVE {
+                    GAMMA_ACT_RESTORE
+                } else {
+                    GAMMA_ACT_NONE
+                }
+                (GammaControlState.empty(), restore)
+            } else {
+                (state, GAMMA_ACT_NONE)
+            }
+        },
+    }
+}
+
 extern service GammaNative {
     fn create(client: WireClient, manager: WireResource, id: u32) -> Option<WireResource> = "wmwl_gamma_create"
-    fn available(client: WireClient, output: WireResource) -> i32 = "wmwl_gamma_available"
-    fn claim(r: WireResource) = "wmwl_gamma_claim"
-    fn owner(r: WireResource) -> i32 = "wmwl_gamma_owner"
+    fn output_valid(client: WireClient, output: WireResource) -> i32 = "wmwl_gamma_output_valid"
     fn size(fd: i32) -> i64 = "wmwl_gamma_size"
     fn read(fd: i32, mut data: [u8], offset: i64) -> i64 fails { std.os.Errno } = "pread"
     fn close(fd: i32) -> i32 = "close"
     fn invalid(r: WireResource) = "wmwl_gamma_invalid"
     fn publish(data: [u8]) = "wmwl_gamma_publish"
+    fn restore() = "wmwl_gamma_restore"
 }
 
 @c_fn("wmwl_gamma_identity")
@@ -19,8 +114,19 @@ pub fn gamma_identity_host(mut table: [u16]) {
     let i = 0u64
     while i < table.len() {
         table[i] = ((i % 256u64) * 257u64).to_u16()
-        i += 1
+        i += 1u64
     }
+}
+
+fn gamma_state_store(mut state: GammaControlState, next: GammaControlState) {
+    state.owner = next.owner
+    state.phase = next.phase
+    state.pad = next.pad
+}
+
+@c_fn("wmwl_gamma_reset")
+pub fn gamma_reset_host(mut state: GammaControlState) {
+    gamma_state_store(mut state, GammaControlState.empty())
 }
 
 fn gamma_read(fd: i32, mut table: [u8]) -> bool needs { GammaNative } {
@@ -40,33 +146,62 @@ fn gamma_read(fd: i32, mut table: [u8]) -> bool needs { GammaNative } {
 }
 
 @c_fn("wmwl_gamma_set")
-pub fn gamma_set_host(_client: WireClient, r: WireResource, fd: i32) {
+pub fn gamma_set_host(
+    _client: WireClient, r: WireResource, fd: i32, mut state: GammaControlState,
+) {
     provide { GammaNative } {
         defer { if fd >= 0 { let _ = GammaNative.close(fd) } }
-        if GammaNative.owner(r) == 0 { return }
+        let token = wire_resource_identity(r)
+        if !gamma_owns(state, token) { return }
         // Never expose a partial ramp to the renderer.
         let table: [u8; 1536] = [0u8; 1536]
         if fd < 0 || !gamma_read(fd, mut table) {
+            let (next, actions) = gamma_transition(state, GammaEvent.InvalidRead(token))
+            gamma_state_store(mut state, next)
+            if (actions & GAMMA_ACT_RESTORE) != 0u32 { GammaNative.restore() }
             GammaNative.invalid(r)
             return
         }
-        GammaNative.publish(table)
+        let (next, actions) = gamma_transition(state, GammaEvent.Publish(token))
+        gamma_state_store(mut state, next)
+        if (actions & GAMMA_ACT_PUBLISH) != 0u32 { GammaNative.publish(table) }
     }
 }
 
 @c_fn("wmwl_gamma_get")
-pub fn gamma_get_host(client: WireClient, manager: WireResource, id: u32, output: WireResource) {
+pub fn gamma_get_host(
+    client: WireClient, manager: WireResource, id: u32, output: WireResource,
+    mut state: GammaControlState,
+) {
     provide { GammaNative, WireNative, WaylandEvents } {
         match GammaNative.create(client, manager, id) {
             .None => WireNative.no_memory(client),
             .Some(r) => {
-                if GammaNative.available(client, output) == 0 {
+                let valid = GammaNative.output_valid(client, output) != 0i32
+                let token = wire_resource_identity(r)
+                let (next, actions) = gamma_transition(
+                    state, GammaEvent.Request(token, valid),
+                )
+                gamma_state_store(mut state, next)
+                if (actions & GAMMA_ACT_REJECT) != 0u32 {
                     zwlr_gamma_control_v1_failed(r)
                     return
                 }
-                GammaNative.claim(r)
-                zwlr_gamma_control_v1_gamma_size(r, 256u32)
+                if (actions & GAMMA_ACT_GRANT) != 0u32 &&
+                    (actions & GAMMA_ACT_SEND_SIZE) != 0u32 {
+                    zwlr_gamma_control_v1_gamma_size(r, GAMMA_RAMP_SIZE)
+                }
             },
         }
+    }
+}
+
+@c_fn("wmwl_gamma_destroy")
+pub fn gamma_destroy_host(r: WireResource, mut state: GammaControlState) {
+    provide { GammaNative } {
+        let token = wire_resource_identity(r)
+        let (next, actions) = gamma_transition(state, GammaEvent.Destroy(token))
+        gamma_state_store(mut state, next)
+        if (actions & GAMMA_ACT_RESTORE) != 0u32 { GammaNative.restore() }
     }
 }

@@ -1800,6 +1800,7 @@ int32_t host_cursor_rgba(WmwlHost *h, uint8_t *out, size_t cap,
 const uint16_t *gamma_table_current(WmwlHost *h);
 uint32_t gamma_generation(WmwlHost *h);
 int32_t wmwl_gamma_active(uint64_t handle);
+int32_t wmwl_gamma_generation(uint64_t handle);
 int32_t wmwl_gamma_table(uint64_t handle, uint16_t *out, size_t out_len);
 int im_keyboard_grab_active(WmwlHost *h);
 void im_keyboard_grab_key(WmwlHost *h, uint32_t evdev, int pressed, uint32_t time);

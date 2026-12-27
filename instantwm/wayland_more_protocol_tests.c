@@ -1522,20 +1522,44 @@ static const struct zwlr_gamma_control_v1_listener mt_gamma_listener = {
     .gamma_size = mt_gamma_size, .failed = mt_gamma_failed,
 };
 
+static int mt_gamma_is_identity(const uint16_t *tab) {
+    for (uint32_t i = 0; i < 3u * 256u; i++) {
+        if (tab[i] != (uint16_t)((i % 256u) * 257u)) return 0;
+    }
+    return 1;
+}
+
+static int mt_gamma_custom_fd(const char *name, uint16_t base) {
+    size_t tsize = 3u * 256u * 2u;
+    int fd = memfd_create(name, MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    if (ftruncate(fd, (off_t)tsize) != 0) { close(fd); return -1; }
+    uint16_t *tab = mmap(NULL, tsize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (tab == MAP_FAILED) { close(fd); return -1; }
+    for (uint32_t ch = 0; ch < 3u; ch++) {
+        for (uint32_t i = 0; i < 256u; i++)
+            tab[ch * 256u + i] = (uint16_t)(ch * base + i * 100u);
+    }
+    munmap(tab, tsize);
+    return fd;
+}
+
 int32_t wmwl_test_gamma(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
-    MtClient c1, c2, c3, c4;
+    MtClient c1, c2, c3, c4, c5;
     memset(&c1, 0, sizeof c1); memset(&c2, 0, sizeof c2);
     memset(&c3, 0, sizeof c3); memset(&c4, 0, sizeof c4);
-    struct zwlr_gamma_control_manager_v1 *m1 = NULL, *m2 = NULL, *m3 = NULL, *m4 = NULL;
-    struct zwlr_gamma_control_v1 *g1 = NULL, *g2 = NULL, *g3 = NULL, *g4 = NULL;
-    MtGamma s1, s2, s3, s4;
+    memset(&c5, 0, sizeof c5);
+    struct zwlr_gamma_control_manager_v1 *m1 = NULL, *m2 = NULL, *m3 = NULL, *m4 = NULL, *m5 = NULL;
+    struct zwlr_gamma_control_v1 *g1 = NULL, *g2 = NULL, *g3 = NULL, *g4 = NULL, *g5 = NULL;
+    MtGamma s1, s2, s3, s4, s5;
     memset(&s1, 0, sizeof s1); memset(&s2, 0, sizeof s2);
     memset(&s3, 0, sizeof s3); memset(&s4, 0, sizeof s4);
+    memset(&s5, 0, sizeof s5);
     int32_t rc = 0;
     int stage = 0;
-    if (!mt_open(h, handle, &c1)) return -1;
+    if (!mt_open(h, handle, &c1)) goto out;
     m1 = mt_bind(&c1, "zwlr_gamma_control_manager_v1",
                  &zwlr_gamma_control_manager_v1_interface, 1);
     if (m1 == NULL || c1.output == NULL) goto out;
@@ -1559,20 +1583,15 @@ int32_t wmwl_test_gamma(uint64_t handle) {
 
     /* Valid table: cached in the host and queried back exactly. */
     size_t tsize = 3u * 256u * 2u;
-    int fd = memfd_create("instantwm-gamma", MFD_CLOEXEC);
+    int32_t gen_idle = wmwl_gamma_generation(handle);
+    if (gen_idle < 0) goto out;
+    int fd = mt_gamma_custom_fd("instantwm-gamma", 20000u);
     if (fd < 0) goto out;
-    if (ftruncate(fd, (off_t)tsize) != 0) { close(fd); goto out; }
-    uint16_t *tab = mmap(NULL, tsize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (tab == MAP_FAILED) { close(fd); goto out; }
-    for (uint32_t ch = 0; ch < 3u; ch++) {
-        for (uint32_t i = 0; i < 256u; i++)
-            tab[ch * 256u + i] = (uint16_t)(ch * 20000u + i * 100u);
-    }
-    munmap(tab, tsize);
     zwlr_gamma_control_v1_set_gamma(g1, fd);
     mt_pump(&c1, 4);
     close(fd);
     if (wmwl_gamma_active(handle) != 1) { fprintf(stderr, "gamma active %d\n", wmwl_gamma_active(handle)); goto out; }
+    if (wmwl_gamma_generation(handle) != gen_idle + 1) goto out;
     uint16_t q[768];
     if (wmwl_gamma_table(handle, q, 768) != 768) goto out;
     for (uint32_t ch = 0; ch < 3u; ch++) {
@@ -1580,12 +1599,35 @@ int32_t wmwl_test_gamma(uint64_t handle) {
             if (q[ch * 256u + i] != (uint16_t)(ch * 20000u + i * 100u)) { fprintf(stderr, "table mismatch ch=%u i=%u got=%u\n", ch, i, q[ch*256u+i]); goto out; }
         }
     }
+    int32_t gen_active = wmwl_gamma_generation(handle);
+    if (gen_active != gen_idle + 1) goto out;
     stage = 4;
+
+    /* A rejected control ignores set_gamma, and destroying it must leave the
+     * owner's ramp intact. */
+    {
+        int reject_fd = memfd_create("instantwm-gamma-reject", MFD_CLOEXEC);
+        if (reject_fd < 0) goto out;
+        if (ftruncate(reject_fd, 16) != 0) { close(reject_fd); goto out; }
+        zwlr_gamma_control_v1_set_gamma(g2, reject_fd);
+        mt_pump(&c2, 4);
+        close(reject_fd);
+        if (!c2.alive || s2.failed != 1 || s2.size_events != 0) goto out;
+        zwlr_gamma_control_v1_destroy(g2);
+        g2 = NULL;
+        mt_pump(&c2, 4);
+        if (wmwl_gamma_active(handle) != 1 || wmwl_gamma_generation(handle) != gen_active) {
+            fprintf(stderr, "gamma rejected destroy disturbed owner\n");
+            goto out;
+        }
+        if (wmwl_gamma_table(handle, q, 768) != 768 || q[255] != 25500u) goto out;
+    }
 
     /* A client binding the output/manager after gamma is active still sees
      * the exclusive control: its request gets failed, and the table stays. */
     {
         if (!mt_open(h, handle, &c4)) { fprintf(stderr, "gamma late open failed\n"); goto out; }
+        stage = 41;
         m4 = mt_bind(&c4, "zwlr_gamma_control_manager_v1",
                      &zwlr_gamma_control_manager_v1_interface, 1);
         if (m4 == NULL || c4.output == NULL) { fprintf(stderr, "gamma late bind m4=%p out=%p\n", (void*)m4, (void*)c4.output); goto out; }
@@ -1613,6 +1655,11 @@ int32_t wmwl_test_gamma(uint64_t handle) {
         zwlr_gamma_control_manager_v1_destroy(m4);
         m4 = NULL;
         mt_close(&c4);
+        if (wmwl_gamma_active(handle) != 1 || wmwl_gamma_generation(handle) != gen_active) {
+            fprintf(stderr, "gamma late rejected destroy disturbed owner\n");
+            goto out;
+        }
+        if (wmwl_gamma_table(handle, q, 768) != 768 || q[255] != 25500u) goto out;
     }
 
     /* GL gamma post-process: red content must become green with a constant
@@ -1651,14 +1698,25 @@ int32_t wmwl_test_gamma(uint64_t handle) {
         }
     }
 
-    /* Destroying the control restores the identity table. */
+    /* Destroying the active control restores the identity table once. */
+    int32_t gen_before_destroy = wmwl_gamma_generation(handle);
     zwlr_gamma_control_v1_destroy(g1);
     g1 = NULL;
     mt_pump(&c1, 4);
     if (wmwl_gamma_active(handle) != 0) { fprintf(stderr, "gamma not restored after destroy\n"); goto out; }
+    if (wmwl_gamma_generation(handle) != gen_before_destroy + 1) {
+        fprintf(stderr, "gamma restore generation %d -> %d\n",
+                gen_before_destroy, wmwl_gamma_generation(handle));
+        goto out;
+    }
+    if (wmwl_gamma_table(handle, q, 768) != 768 || !mt_gamma_is_identity(q)) {
+        fprintf(stderr, "gamma destroy did not restore identity ramp\n");
+        goto out;
+    }
     stage = 5;
 
-    /* Invalid table size posts invalid_gamma and drops that client. */
+    /* Invalid table size posts invalid_gamma and drops that client. It also
+     * restores the identity ramp when that client was the active owner. */
     stage = 51;
     if (!mt_open(h, handle, &c3)) goto out;
     stage = 52;
@@ -1672,6 +1730,14 @@ int32_t wmwl_test_gamma(uint64_t handle) {
     mt_pump(&c3, 4);
     if (s3.size_events != 1) { fprintf(stderr, "c3 size=%d failed=%d alive=%d\n", s3.size_events, s3.failed, c3.alive); goto out; }
     stage = 55;
+    int goodfd = mt_gamma_custom_fd("instantwm-gamma-g3", 20000u);
+    if (goodfd < 0) goto out;
+    zwlr_gamma_control_v1_set_gamma(g3, goodfd);
+    mt_pump(&c3, 4);
+    close(goodfd);
+    if (wmwl_gamma_active(handle) != 1) goto out;
+    int32_t gen_g3 = wmwl_gamma_generation(handle);
+    stage = 56;
     int badfd = memfd_create("instantwm-gamma-bad", MFD_CLOEXEC);
     if (badfd < 0) goto out;
     if (ftruncate(badfd, 16) != 0) { close(badfd); goto out; }
@@ -1683,9 +1749,33 @@ int32_t wmwl_test_gamma(uint64_t handle) {
         goto out;
     }
     g3 = NULL;
-    /* Server still alive and control slot free for a follow-up client. */
+    m3 = NULL;
+    /* Server still alive and the invalid owner restored identity once. */
     if (wmwl_gamma_active(handle) != 0) goto out;
+    if (wmwl_gamma_generation(handle) != gen_g3 + 1) {
+        fprintf(stderr, "gamma invalid restore generation %d -> %d\n",
+                gen_g3, wmwl_gamma_generation(handle));
+        goto out;
+    }
+    if (wmwl_gamma_table(handle, q, 768) != 768 || !mt_gamma_is_identity(q)) goto out;
     stage = 6;
+
+    /* Slot reacquisition after the invalid-client disconnect. */
+    if (!mt_open(h, handle, &c5)) goto out;
+    stage = 61;
+    m5 = mt_bind(&c5, "zwlr_gamma_control_manager_v1",
+                 &zwlr_gamma_control_manager_v1_interface, 1);
+    if (m5 == NULL || c5.output == NULL) goto out;
+    g5 = zwlr_gamma_control_manager_v1_get_gamma_control(m5, c5.output);
+    zwlr_gamma_control_v1_add_listener(g5, &mt_gamma_listener, &s5);
+    mt_pump(&c5, 6);
+    if (s5.size_events != 1 || s5.size != 256u || s5.failed != 0) goto out;
+    zwlr_gamma_control_v1_destroy(g5);
+    g5 = NULL;
+    zwlr_gamma_control_manager_v1_destroy(m5);
+    m5 = NULL;
+    mt_close(&c5);
+    stage = 7;
     rc = 1;
 out:
     if (rc == 0) fprintf(stderr, "gamma failed at stage %d\n", stage);
@@ -1693,10 +1783,13 @@ out:
     if (g2 != NULL) zwlr_gamma_control_v1_destroy(g2);
     if (g3 != NULL) zwlr_gamma_control_v1_destroy(g3);
     if (g4 != NULL) zwlr_gamma_control_v1_destroy(g4);
+    if (g5 != NULL) zwlr_gamma_control_v1_destroy(g5);
     if (m1 != NULL) zwlr_gamma_control_manager_v1_destroy(m1);
     if (m2 != NULL) zwlr_gamma_control_manager_v1_destroy(m2);
     if (m3 != NULL) zwlr_gamma_control_manager_v1_destroy(m3);
     if (m4 != NULL) zwlr_gamma_control_manager_v1_destroy(m4);
+    if (m5 != NULL) zwlr_gamma_control_manager_v1_destroy(m5);
+    mt_close(&c5);
     mt_close(&c4);
     mt_close(&c3);
     mt_close(&c2);

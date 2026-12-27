@@ -1,0 +1,194 @@
+namespace instantwm
+
+// Independent observations for the single gamma control slot. Two client
+// resource tokens are enough to explore competing requests, rejected control
+// destruction, invalid reads, owner loss and reacquisition.
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct GammaModelState {
+    pub live: u32,
+    pub owner: u32,
+    pub active: bool,
+    pub mismatched: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum GammaModelAction {
+    Request(u32, bool),
+    Publish(u32),
+    InvalidRead(u32),
+    Destroy(u32),
+}
+
+@derive(std.Copy)
+pub struct GammaControlModel {}
+
+fn gamma_model_phase(owner: u32, active: bool) -> GammaControlState {
+    let phase = if owner == 0u32 {
+        GAMMA_PHASE_FREE
+    } else if active {
+        GAMMA_PHASE_ACTIVE
+    } else {
+        GAMMA_PHASE_OWNED
+    }
+    GammaControlState { owner: owner.to_u64(), phase: phase, pad: 0u32 }
+}
+
+impl verify.Model<GammaModelState, GammaModelAction> for GammaControlModel {
+    fn init(_model: Self, mut out: Vec<GammaModelState>) {
+        out.push(GammaModelState {
+            live: 0u32, owner: 0u32, active: false, mismatched: false,
+        })
+    }
+
+    fn actions(_model: Self, state: GammaModelState, mut out: Vec<GammaModelAction>) {
+        for token in [1u32, 2u32] {
+            let bit = 1u32 << (token - 1u32)
+            if (state.live & bit) == 0u32 {
+                out.push(GammaModelAction.Request(token, true))
+                out.push(GammaModelAction.Request(token, false))
+            } else {
+                out.push(GammaModelAction.Publish(token))
+                out.push(GammaModelAction.InvalidRead(token))
+                out.push(GammaModelAction.Destroy(token))
+            }
+        }
+    }
+
+    fn step(
+        _model: Self, state: GammaModelState, action: GammaModelAction,
+    ) -> Option<GammaModelState> {
+        let live = state.live
+        let owner = state.owner
+        let active = state.active
+        let expected_owner = owner
+        let expected_active = active
+        let expected_action: u32 = GAMMA_ACT_NONE
+        let event = match action {
+            .Request(token, output_valid) => {
+                live = live | (1u32 << (token - 1u32))
+                if output_valid && owner == 0u32 {
+                    expected_owner = token
+                    expected_active = false
+                    expected_action = GAMMA_ACT_GRANT | GAMMA_ACT_SEND_SIZE
+                } else {
+                    expected_action = GAMMA_ACT_REJECT
+                }
+                GammaEvent.Request(token.to_u64(), output_valid)
+            },
+            .Publish(token) => {
+                if owner != 0u32 && owner == token {
+                    expected_active = true
+                    expected_action = GAMMA_ACT_PUBLISH
+                }
+                GammaEvent.Publish(token.to_u64())
+            },
+            .InvalidRead(token) => {
+                if owner != 0u32 && owner == token {
+                    expected_owner = 0u32
+                    expected_active = false
+                    if active {
+                        expected_action = GAMMA_ACT_INVALID | GAMMA_ACT_RESTORE
+                    } else {
+                        expected_action = GAMMA_ACT_INVALID
+                    }
+                }
+                GammaEvent.InvalidRead(token.to_u64())
+            },
+            .Destroy(token) => {
+                live = live & (3u32 ^ (1u32 << (token - 1u32)))
+                if owner != 0u32 && owner == token {
+                    expected_owner = 0u32
+                    expected_active = false
+                    if active { expected_action = GAMMA_ACT_RESTORE }
+                }
+                GammaEvent.Destroy(token.to_u64())
+            },
+        }
+        let before = gamma_model_phase(owner, active)
+        let (actual_state, actual_action) = gamma_transition(before, event)
+        let expected_phase = if expected_owner == 0u32 {
+            GAMMA_PHASE_FREE
+        } else if expected_active {
+            GAMMA_PHASE_ACTIVE
+        } else {
+            GAMMA_PHASE_OWNED
+        }
+        let mismatch = actual_action != expected_action
+            || actual_state.owner != expected_owner.to_u64()
+            || actual_state.phase != expected_phase
+            || actual_state.pad != 0u32
+        .Some(GammaModelState {
+            live: live,
+            owner: expected_owner,
+            active: expected_active,
+            mismatched: state.mismatched || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: GammaModelState, mut broken: Vec<verify.FailureId>) {
+        let owner_live = if state.owner == 0u32 {
+            true
+        } else {
+            (state.live & (1u32 << (state.owner - 1u32))) != 0u32
+        }
+        let active_requires_owner = !state.active || state.owner != 0u32
+        if state.mismatched || !owner_live || !active_requires_owner || state.live > 3u32 {
+            broken.push(verify.FailureId.invariant(
+                "gamma", verify.FailureKind.Custom("control-ownership"),
+            ))
+        }
+    }
+}
+
+test "gamma control ownership binds one live output and restores identity once" {
+    let spec = verify.spec<GammaControlModel, GammaModelState, GammaModelAction>(
+        GammaControlModel {},
+    )
+    let space = spec.explore(.{ name: "gamma_control_ownership" })
+    assert space.is_exhausted() && space.states_len() == 12u64
+
+    // Two clients: A acquires, B is rejected, and B's destruction must not
+    // disturb A's active ramp.
+    let s0 = GammaControlState.empty()
+    let (s1, a1) = gamma_transition(s0, GammaEvent.Request(1u64, true))
+    assert s1.owner == 1u64 && s1.phase == GAMMA_PHASE_OWNED
+    assert a1 == (GAMMA_ACT_GRANT | GAMMA_ACT_SEND_SIZE)
+    let (s2, a2) = gamma_transition(s1, GammaEvent.Request(2u64, true))
+    assert s2 == s1 && a2 == GAMMA_ACT_REJECT
+    let (s3, a3) = gamma_transition(s2, GammaEvent.Publish(1u64))
+    assert s3.owner == 1u64 && s3.phase == GAMMA_PHASE_ACTIVE && a3 == GAMMA_ACT_PUBLISH
+    let (s4, a4) = gamma_transition(s3, GammaEvent.Publish(2u64))
+    assert s4 == s3 && a4 == GAMMA_ACT_NONE
+    let (s5, a5) = gamma_transition(s4, GammaEvent.InvalidRead(2u64))
+    assert s5 == s4 && a5 == GAMMA_ACT_NONE
+    let (s6, a6) = gamma_transition(s5, GammaEvent.Destroy(2u64))
+    assert s6 == s5 && a6 == GAMMA_ACT_NONE
+
+    // Releasing the active owner restores once; stale destruction and a
+    // second release cannot restore again.
+    let (s7, a7) = gamma_transition(s6, GammaEvent.Destroy(1u64))
+    assert s7 == s0 && a7 == GAMMA_ACT_RESTORE
+    let (s8, a8) = gamma_transition(s7, GammaEvent.Destroy(1u64))
+    assert s8 == s0 && a8 == GAMMA_ACT_NONE
+
+    // Reacquisition by the previously rejected client works after release.
+    let (s9, a9) = gamma_transition(s8, GammaEvent.Request(2u64, true))
+    assert s9.owner == 2u64 && s9.phase == GAMMA_PHASE_OWNED
+    assert a9 == (GAMMA_ACT_GRANT | GAMMA_ACT_SEND_SIZE)
+    let (s10, a10) = gamma_transition(s9, GammaEvent.Publish(2u64))
+    assert s10.phase == GAMMA_PHASE_ACTIVE && a10 == GAMMA_ACT_PUBLISH
+    let (s11, a11) = gamma_transition(s10, GammaEvent.Destroy(2u64))
+    assert s11 == s0 && a11 == GAMMA_ACT_RESTORE
+
+    // Invalid output requests are rejected without taking the free slot.
+    let (s12, a12) = gamma_transition(s11, GammaEvent.Request(1u64, false))
+    assert s12 == s0 && a12 == GAMMA_ACT_REJECT
+
+    // An invalid read from an active owner clears the slot and restores once.
+    let (s13, _) = gamma_transition(s12, GammaEvent.Request(1u64, true))
+    let (s14, _) = gamma_transition(s13, GammaEvent.Publish(1u64))
+    let (s15, a15) = gamma_transition(s14, GammaEvent.InvalidRead(1u64))
+    assert s15 == s0 && a15 == (GAMMA_ACT_INVALID | GAMMA_ACT_RESTORE)
+    let (s16, a16) = gamma_transition(s15, GammaEvent.Destroy(1u64))
+    assert s16 == s0 && a16 == GAMMA_ACT_NONE
+}
