@@ -1,0 +1,145 @@
+namespace instantwm
+
+// zwp_pointer_constraints_v1 lifecycle and region clamping. The host keeps
+// live surface/resource/pointer pointers and region arrays; Blood decides
+// activation/deactivation/detach transitions and nearest-point clamping.
+
+pub const CONSTRAINT_INACTIVE: u32 = 0u32
+pub const CONSTRAINT_ACTIVE: u32 = 1u32
+pub const CONSTRAINT_DEFUNCT: u32 = 2u32
+
+pub const CONSTRAINT_LIFETIME_ONESHOT: u32 = 1u32
+
+pub const CONSTRAINT_EV_ACTIVATE: u32 = 1u32
+pub const CONSTRAINT_EV_DEACTIVATE: u32 = 2u32
+pub const CONSTRAINT_EV_SURFACE_GONE: u32 = 3u32
+
+pub const CONSTRAINT_ACT_NONE: u32 = 0u32
+pub const CONSTRAINT_ACT_SEND_EVENT: u32 = 1u32
+pub const CONSTRAINT_ACT_DETACH: u32 = 2u32
+
+pub fn constraint_transition(phase: u32, lifetime: u32, event: u32) -> (u32, u32) {
+    match event {
+        CONSTRAINT_EV_ACTIVATE => {
+            if phase == CONSTRAINT_INACTIVE {
+                (CONSTRAINT_ACTIVE, CONSTRAINT_ACT_SEND_EVENT)
+            } else {
+                (phase, CONSTRAINT_ACT_NONE)
+            }
+        },
+        CONSTRAINT_EV_DEACTIVATE => {
+            if phase != CONSTRAINT_ACTIVE {
+                return (phase, CONSTRAINT_ACT_NONE)
+            }
+            if lifetime == CONSTRAINT_LIFETIME_ONESHOT {
+                (CONSTRAINT_DEFUNCT, CONSTRAINT_ACT_SEND_EVENT | CONSTRAINT_ACT_DETACH)
+            } else {
+                (CONSTRAINT_INACTIVE, CONSTRAINT_ACT_SEND_EVENT)
+            }
+        },
+        CONSTRAINT_EV_SURFACE_GONE => {
+            if phase == CONSTRAINT_DEFUNCT {
+                return (phase, CONSTRAINT_ACT_NONE)
+            }
+            let events = if phase == CONSTRAINT_ACTIVE {
+                CONSTRAINT_ACT_SEND_EVENT
+            } else {
+                CONSTRAINT_ACT_NONE
+            }
+            (CONSTRAINT_DEFUNCT, events | CONSTRAINT_ACT_DETACH)
+        },
+        _ => (phase, CONSTRAINT_ACT_NONE),
+    }
+}
+
+@c_fn("wmwl_constraint_step")
+pub fn constraint_step_host(phase: u32, lifetime: u32, event: u32) -> u64 {
+    let (next, actions) = constraint_transition(phase, lifetime, event)
+    next.to_u64() | (actions.to_u64() << 32u64)
+}
+
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct ConstraintRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct ConstraintPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+fn constraint_point_in_rect(point: ConstraintPoint, rect: ConstraintRect) -> bool {
+    let px = point.x.to_i64()
+    let py = point.y.to_i64()
+    let x0 = rect.x.to_i64()
+    let y0 = rect.y.to_i64()
+    px >= x0 && px < x0 + rect.w.to_i64() && py >= y0 && py < y0 + rect.h.to_i64()
+}
+
+// Returns the clamped point and whether a non-empty region constrained it.
+// Squared distance is computed in f64 to avoid int64 overflow on extreme
+// rectangle coordinates while preserving exact ordering for normal values.
+pub fn constraint_region_clamp(
+    rects: [ConstraintRect], point: ConstraintPoint,
+) -> (ConstraintPoint, bool) {
+    if rects.len() == 0u64 { return (point, false) }
+    let i = 0u64
+    while i < rects.len() {
+        if constraint_point_in_rect(point, rects[i]) { return (point, true) }
+        i += 1u64
+    }
+    let best: u64 = 0u64
+    let best_d: f64 = 1.0e300f64
+    i = 0u64
+    while i < rects.len() {
+        let r = rects[i]
+        let r0x = r.x.to_i64()
+        let r0y = r.y.to_i64()
+        let r1x = r0x + r.w.to_i64() - 1i64
+        let r1y = r0y + r.h.to_i64() - 1i64
+        let cx = point.x.to_i64()
+        let cy = point.y.to_i64()
+        if cx < r0x { cx = r0x }
+        if cx > r1x { cx = r1x }
+        if cy < r0y { cy = r0y }
+        if cy > r1y { cy = r1y }
+        let dx = (cx - point.x.to_i64()).to_f64()
+        let dy = (cy - point.y.to_i64()).to_f64()
+        let d = dx * dx + dy * dy
+        if d < best_d {
+            best_d = d
+            best = i
+        }
+        i += 1u64
+    }
+    let r = rects[best]
+    let r0x = r.x.to_i64()
+    let r0y = r.y.to_i64()
+    let r1x = r0x + r.w.to_i64() - 1i64
+    let r1y = r0y + r.h.to_i64() - 1i64
+    let nx = point.x.to_i64()
+    let ny = point.y.to_i64()
+    if nx < r0x { nx = r0x }
+    if nx > r1x { nx = r1x }
+    if ny < r0y { ny = r0y }
+    if ny > r1y { ny = r1y }
+    if nx > 2147483647i64 { nx = 2147483647i64 }
+    if nx < -2147483648i64 { nx = -2147483648i64 }
+    if ny > 2147483647i64 { ny = 2147483647i64 }
+    if ny < -2147483648i64 { ny = -2147483648i64 }
+    (ConstraintPoint { x: nx.to_i32(), y: ny.to_i32() }, true)
+}
+
+@c_fn("wmwl_constraint_region_clamp")
+pub fn constraint_region_clamp_host(
+    rects: [ConstraintRect], mut point: ConstraintPoint,
+) -> i32 {
+    let (next, clamped) = constraint_region_clamp(rects, point)
+    point.x = next.x
+    point.y = next.y
+    if clamped { 1i32 } else { 0i32 }
+}

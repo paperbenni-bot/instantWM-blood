@@ -21,6 +21,27 @@
 #include "virtual-keyboard-unstable-v1-server-protocol.h"
 #include "wlr-virtual-pointer-unstable-v1-server-protocol.h"
 
+/* Constraint lifecycle/actions and region clamping live in
+ * backend/pointer_constraints.blood. */
+#define CONSTRAINT_INACTIVE 0u
+#define CONSTRAINT_ACTIVE 1u
+#define CONSTRAINT_DEFUNCT 2u
+#define CONSTRAINT_LIFETIME_ONESHOT 1u
+#define CONSTRAINT_EV_ACTIVATE 1u
+#define CONSTRAINT_EV_DEACTIVATE 2u
+#define CONSTRAINT_EV_SURFACE_GONE 3u
+#define CONSTRAINT_ACT_SEND_EVENT 1u
+#define CONSTRAINT_ACT_DETACH 2u
+
+typedef struct ConstraintPoint {
+    int32_t x, y;
+} ConstraintPoint;
+
+_Static_assert(sizeof(ConstraintPoint) == 8, "ConstraintPoint layout");
+extern uint64_t wmwl_constraint_step(uint32_t phase, uint32_t lifetime, uint32_t event);
+extern int32_t wmwl_constraint_region_clamp(const WmwlRegionRect *rects, size_t count,
+                                            ConstraintPoint *point);
+
 /* ------------------------------------------------------------------------- */
 /* Region helpers (wl_region rectangle lists live in wayland_surface.c)      */
 /* ------------------------------------------------------------------------- */
@@ -39,49 +60,20 @@ static int region_copy(WmwlRegion *r, WmwlRegionRect *out, int cap) {
 }
 
 static int point_in_rect(int32_t x, int32_t y, WmwlRegionRect r) {
-    return (int64_t)x >= (int64_t)r.x && (int64_t)x < (int64_t)r.x + (int64_t)r.w
-        && (int64_t)y >= (int64_t)r.y && (int64_t)y < (int64_t)r.y + (int64_t)r.h;
+    int64_t px = x, py = y, rx = r.x, ry = r.y;
+    return px >= rx && px < rx + r.w && py >= ry && py < ry + r.h;
 }
 
 /* Clamp a surface-local point into the union of a rectangle list. Returns 0
  * when the list is empty (unconstrained). */
 int region_clamp(WmwlRegionRect *rects, int count, int32_t *x, int32_t *y) {
     if (rects == NULL || count <= 0) return 0;
-    for (int i = 0; i < count; i++) {
-        int64_t rx = rects[i].x, ry = rects[i].y;
-        if ((int64_t)*x >= rx && (int64_t)*x < rx + rects[i].w
-            && (int64_t)*y >= ry && (int64_t)*y < ry + rects[i].h) return 1;
-    }
-    /* Outside: snap to the nearest rectangle edge, keeping the other axis.
-     * Compute in int64: adversarial region rectangles can have extreme
-     * coordinates whose x+w overflows int32. */
-    int best = 0;
-    int64_t best_d = INT64_MAX;
-    for (int i = 0; i < count; i++) {
-        int64_t r0x = rects[i].x, r0y = rects[i].y;
-        int64_t r1x = r0x + rects[i].w - 1, r1y = r0y + rects[i].h - 1;
-        int64_t cx = *x, cy = *y;
-        if (cx < r0x) cx = r0x;
-        if (cx > r1x) cx = r1x;
-        if (cy < r0y) cy = r0y;
-        if (cy > r1y) cy = r1y;
-        int64_t dx = cx - (int64_t)*x, dy = cy - (int64_t)*y;
-        int64_t d = dx * dx + dy * dy;
-        if (d < best_d) { best_d = d; best = i; }
-    }
-    int64_t r0x = rects[best].x, r0y = rects[best].y;
-    int64_t r1x = r0x + rects[best].w - 1, r1y = r0y + rects[best].h - 1;
-    int64_t nx = *x, ny = *y;
-    if (nx < r0x) nx = r0x;
-    if (nx > r1x) nx = r1x;
-    if (ny < r0y) ny = r0y;
-    if (ny > r1y) ny = r1y;
-    if (nx > INT32_MAX) nx = INT32_MAX;
-    if (nx < INT32_MIN) nx = INT32_MIN;
-    if (ny > INT32_MAX) ny = INT32_MAX;
-    if (ny < INT32_MIN) ny = INT32_MIN;
-    *x = (int32_t)nx;
-    *y = (int32_t)ny;
+    ConstraintPoint point = { *x, *y };
+    int clamped = wmwl_constraint_region_clamp(
+        (const WmwlRegionRect *)rects, (size_t)count, &point);
+    if (clamped == 0) return 0;
+    *x = point.x;
+    *y = point.y;
     return 1;
 }
 
@@ -95,8 +87,7 @@ typedef struct WmwlConstraint {
     struct wl_resource *resource;
     int locked;     /* 1 lock, 0 confine */
     uint32_t lifetime;
-    int active;
-    int defunct;
+    uint32_t phase;
     int32_t hint_x, hint_y;
     int has_region;
     int confine_count;
@@ -154,18 +145,12 @@ static int constraint_point_in_region(WmwlConstraint *c, double px, double py) {
     return 0;
 }
 
-static void constraint_deactivate(WmwlHost *h, WmwlConstraint *c, int emit_event) {
-    if (c == NULL || !c->active) return;
-    c->active = 0;
-    if (emit_event && c->resource != NULL) {
+static void constraint_apply_actions(WmwlHost *h, WmwlConstraint *c, uint32_t actions) {
+    if ((actions & CONSTRAINT_ACT_SEND_EVENT) != 0u && c->resource != NULL) {
         if (c->locked) zwp_locked_pointer_v1_send_unlocked(c->resource);
         else zwp_confined_pointer_v1_send_unconfined(c->resource);
     }
-    if (c->locked && h != NULL && h->host_pointer != NULL) host_ensure_cursor(h);
-    if (c->lifetime == ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT) {
-        /* A oneshot constraint is defunct once deactivated and never
-         * reactivates; detach it from the surface so a new constraint may be
-         * requested while the client still holds the (inert) resource. */
+    if ((actions & CONSTRAINT_ACT_DETACH) != 0u) {
         if (c->surface != NULL) {
             if (c->locked && c->surface->lock_res == c->resource)
                 c->surface->lock_res = NULL;
@@ -175,14 +160,25 @@ static void constraint_deactivate(WmwlHost *h, WmwlConstraint *c, int emit_event
             }
         }
         c->surface = NULL;
-        c->defunct = 1;
     }
     if (h != NULL) mark_dirty(h);
 }
 
+static void constraint_deactivate(WmwlHost *h, WmwlConstraint *c, int emit_event) {
+    if (c == NULL) return;
+    uint64_t step = wmwl_constraint_step(c->phase, c->lifetime, CONSTRAINT_EV_DEACTIVATE);
+    uint32_t actions = (uint32_t)(step >> 32u);
+    if (actions == 0u) return;
+    c->phase = (uint32_t)step;
+    if (emit_event) constraint_apply_actions(h, c, actions);
+    else constraint_apply_actions(h, c, actions & ~CONSTRAINT_ACT_SEND_EVENT);
+    if (c->locked && h != NULL && h->host_pointer != NULL) host_ensure_cursor(h);
+}
+
 static int constraint_activate_at(WmwlHost *h, WmwlConstraint *c,
                                   double px, double py, int allow_warp) {
-    if (h == NULL || c == NULL || c->active || c->defunct || c->surface == NULL) return 0;
+    if (h == NULL || c == NULL || c->phase != CONSTRAINT_INACTIVE ||
+        c->surface == NULL) return 0;
     if (constraint_target(h) != c->surface) return 0;
     if (!constraint_pointer_focused(h, c->surface)) return 0;
     if (!constraint_point_in_region(c, px, py)) {
@@ -199,9 +195,12 @@ static int constraint_activate_at(WmwlHost *h, WmwlConstraint *c,
         px = (double)lx + ox;
         py = (double)ly + oy;
     }
+    uint64_t step = wmwl_constraint_step(c->phase, c->lifetime, CONSTRAINT_EV_ACTIVATE);
+    c->phase = (uint32_t)step;
+    uint32_t actions = (uint32_t)(step >> 32u);
+    if ((actions & CONSTRAINT_ACT_SEND_EVENT) == 0u) return 0;
     h->pointer_x = px;
     h->pointer_y = py;
-    c->active = 1;
     if (c->locked) {
         zwp_locked_pointer_v1_send_locked(c->resource);
         if (h->host_pointer != NULL && h->host_pointer_enter_serial != 0u) {
@@ -229,13 +228,13 @@ static void constraints_sync(WmwlHost *h) {
     wl_list_for_each_safe(c, tmp, &g_constraints, link) {
         if (c->host != h) continue;
         if (c->surface == NULL) continue;
-        if (c->active) {
+        if (c->phase == CONSTRAINT_ACTIVE) {
             int still = constraint_target(h) == c->surface
                 && constraint_pointer_focused(h, c->surface)
                 && constraint_point_in_region(c, h->pointer_x, h->pointer_y);
             if (!still) constraint_deactivate(h, c, 1);
         }
-        if (!c->active && !c->defunct) constraint_try_activate(h, c);
+        if (c->phase == CONSTRAINT_INACTIVE) constraint_try_activate(h, c);
     }
 }
 
@@ -337,7 +336,8 @@ WmwlSurface *pointer_lock_surface(WmwlHost *h) {
     constraints_list_init();
     WmwlConstraint *c;
     wl_list_for_each(c, &g_constraints, link) {
-        if (c->host == h && c->locked && c->active && c->surface == target)
+        if (c->host == h && c->locked && c->phase == CONSTRAINT_ACTIVE &&
+            c->surface == target)
             return target;
     }
     return NULL;
@@ -398,10 +398,10 @@ void pointer_constraint_surface_gone(WmwlSurface *s) {
     WmwlConstraint *c;
     wl_list_for_each(c, &g_constraints, link) {
         if (c->surface != s) continue;
-        if (c->active) constraint_deactivate(s->host, c, 1);
+        uint64_t step = wmwl_constraint_step(c->phase, c->lifetime, CONSTRAINT_EV_SURFACE_GONE);
+        c->phase = (uint32_t)step;
+        constraint_apply_actions(s->host, c, (uint32_t)(step >> 32u));
         c->surface = NULL;
-        c->defunct = 1;
-        c->active = 0;
         c->region_pending = 0;
     }
     s->lock_res = NULL;
@@ -442,11 +442,11 @@ void pointer_constraints_filter(WmwlHost *h, double *x, double *y, int *locked) 
      * focused surface, activate it at the candidate location. Lock regions
      * do not warp; confinement may warp inside its region. */
     wl_list_for_each(c, &g_constraints, link) {
-        if (c->host != h || c->surface != target || c->active || c->defunct) continue;
+        if (c->host != h || c->surface != target || c->phase != CONSTRAINT_INACTIVE) continue;
         constraint_activate_at(h, c, *x, *y, c->locked ? 0 : 1);
     }
     wl_list_for_each(c, &g_constraints, link) {
-        if (c->host != h || c->surface != target || !c->active) continue;
+        if (c->host != h || c->surface != target || c->phase != CONSTRAINT_ACTIVE) continue;
         if (c->locked) { *locked = 1; return; }
         if (!c->has_region || c->confine_count <= 0) continue;
         double ox, oy;

@@ -1,0 +1,148 @@
+namespace instantwm
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ConstraintModelState {
+    pub phase: u32,
+    pub oneshot: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ConstraintModelAction {
+    Activate,
+    Deactivate,
+    SurfaceGone,
+    SetOneshot,
+    SetPersistent,
+}
+
+@derive(std.Copy)
+pub struct ConstraintLifecycleModel {}
+
+impl verify.Model<ConstraintModelState, ConstraintModelAction> for ConstraintLifecycleModel {
+    fn init(_model: Self, mut out: Vec<ConstraintModelState>) {
+        out.push(ConstraintModelState {
+            phase: CONSTRAINT_INACTIVE, oneshot: false, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, _state: ConstraintModelState, mut out: Vec<ConstraintModelAction>) {
+        out.push(ConstraintModelAction.Activate)
+        out.push(ConstraintModelAction.Deactivate)
+        out.push(ConstraintModelAction.SurfaceGone)
+        out.push(ConstraintModelAction.SetOneshot)
+        out.push(ConstraintModelAction.SetPersistent)
+    }
+
+    fn step(
+        _model: Self, state: ConstraintModelState, action: ConstraintModelAction,
+    ) -> Option<ConstraintModelState> {
+        let lifetime: u32 = if state.oneshot {
+            CONSTRAINT_LIFETIME_ONESHOT
+        } else {
+            2u32
+        }
+        let event: u32 = match action {
+            .Activate => CONSTRAINT_EV_ACTIVATE,
+            .Deactivate => CONSTRAINT_EV_DEACTIVATE,
+            .SurfaceGone => CONSTRAINT_EV_SURFACE_GONE,
+            .SetOneshot | .SetPersistent => 99u32,
+        }
+        let (actual_phase, actual_action) = constraint_transition(state.phase, lifetime, event)
+        let phase = state.phase
+        let oneshot = state.oneshot
+        let expected_action: u32 = CONSTRAINT_ACT_NONE
+        match action {
+            .SetOneshot => { oneshot = true },
+            .SetPersistent => { oneshot = false },
+            .Activate => {
+                if phase == CONSTRAINT_INACTIVE {
+                    phase = CONSTRAINT_ACTIVE
+                    expected_action = CONSTRAINT_ACT_SEND_EVENT
+                }
+            },
+            .Deactivate => {
+                if phase == CONSTRAINT_ACTIVE {
+                    if oneshot {
+                        phase = CONSTRAINT_DEFUNCT
+                        expected_action = CONSTRAINT_ACT_SEND_EVENT | CONSTRAINT_ACT_DETACH
+                    } else {
+                        phase = CONSTRAINT_INACTIVE
+                        expected_action = CONSTRAINT_ACT_SEND_EVENT
+                    }
+                }
+            },
+            .SurfaceGone => {
+                if phase != CONSTRAINT_DEFUNCT {
+                    if phase == CONSTRAINT_ACTIVE {
+                        expected_action = CONSTRAINT_ACT_SEND_EVENT | CONSTRAINT_ACT_DETACH
+                    } else {
+                        expected_action = CONSTRAINT_ACT_DETACH
+                    }
+                    phase = CONSTRAINT_DEFUNCT
+                }
+            },
+        }
+        let mismatch = actual_phase != phase || actual_action != expected_action
+        .Some(ConstraintModelState {
+            phase: phase,
+            oneshot: oneshot,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: ConstraintModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.phase > CONSTRAINT_DEFUNCT {
+            broken.push(verify.FailureId.invariant(
+                "pointer_constraint", verify.FailureKind.Custom("lifecycle"),
+            ))
+        }
+    }
+}
+
+test "pointer constraint lifecycle detaches oneshot and persistent constraints once" {
+    let spec = verify.spec<ConstraintLifecycleModel, ConstraintModelState, ConstraintModelAction>(
+        ConstraintLifecycleModel {},
+    )
+    let space = spec.explore(.{ name: "pointer_constraint_lifecycle" })
+    assert space.is_exhausted() && space.states_len() == 6u64
+
+    let (p1, a1) = constraint_transition(
+        CONSTRAINT_INACTIVE, CONSTRAINT_LIFETIME_ONESHOT, CONSTRAINT_EV_ACTIVATE,
+    )
+    assert p1 == CONSTRAINT_ACTIVE && a1 == CONSTRAINT_ACT_SEND_EVENT
+    let (p2, a2) = constraint_transition(
+        p1, CONSTRAINT_LIFETIME_ONESHOT, CONSTRAINT_EV_DEACTIVATE,
+    )
+    assert p2 == CONSTRAINT_DEFUNCT && a2 == (CONSTRAINT_ACT_SEND_EVENT | CONSTRAINT_ACT_DETACH)
+    let (p3, a3) = constraint_transition(
+        p2, CONSTRAINT_LIFETIME_ONESHOT, CONSTRAINT_EV_SURFACE_GONE,
+    )
+    assert p3 == p2 && a3 == CONSTRAINT_ACT_NONE
+    let (p4, a4) = constraint_transition(
+        CONSTRAINT_INACTIVE, 2u32, CONSTRAINT_EV_ACTIVATE,
+    )
+    assert p4 == CONSTRAINT_ACTIVE && a4 == CONSTRAINT_ACT_SEND_EVENT
+    let (p5, a5) = constraint_transition(p4, 2u32, CONSTRAINT_EV_DEACTIVATE)
+    assert p5 == CONSTRAINT_INACTIVE && a5 == CONSTRAINT_ACT_SEND_EVENT
+    let (p6, a6) = constraint_transition(p4, 2u32, CONSTRAINT_EV_SURFACE_GONE)
+    assert p6 == CONSTRAINT_DEFUNCT && a6 == (CONSTRAINT_ACT_SEND_EVENT | CONSTRAINT_ACT_DETACH)
+    let (p7, a7) = constraint_transition(p6, 2u32, CONSTRAINT_EV_ACTIVATE)
+    assert p7 == p6 && a7 == CONSTRAINT_ACT_NONE
+
+    let rects: [ConstraintRect; 2] = [
+        ConstraintRect { x: 0i32, y: 0i32, w: 10i32, h: 10i32 },
+        ConstraintRect { x: 20i32, y: 0i32, w: 10i32, h: 10i32 },
+    ]
+    let inside = constraint_region_clamp(rects, ConstraintPoint { x: 5i32, y: 5i32 })
+    assert inside.1 && inside.0 == (ConstraintPoint { x: 5i32, y: 5i32 })
+    let outside = constraint_region_clamp(rects, ConstraintPoint { x: 15i32, y: 5i32 })
+    assert outside.1 && outside.0.x == 20i32 && outside.0.y == 5i32
+    let empty: [ConstraintRect; 0] = []
+    let raw = constraint_region_clamp(empty, ConstraintPoint { x: 3i32, y: 4i32 })
+    assert !raw.1 && raw.0.x == 3i32 && raw.0.y == 4i32
+    let extreme = constraint_region_clamp(
+        rects, ConstraintPoint { x: 2147483647i32, y: 2147483647i32 },
+    )
+    assert extreme.1 && extreme.0.x == 29i32 && extreme.0.y == 9i32
+}
