@@ -2,7 +2,7 @@
  * wayland_protocols_extra.h - private interface for the extra Wayland
  * protocols implemented outside the original host split:
  *   ext-workspace-v1        (backend/workspace_host.blood)
- *   xdg-toplevel-icon-v1    (wayland_toplevel_icon.c)
+ *   xdg-toplevel-icon-v1    (backend/toplevel_icon_host.blood)
  *   ext-transient-seat-v1   (backend/transient_seat.blood)
  *
  * The host struct is intentionally left untouched: each module keeps its

@@ -5272,6 +5272,50 @@ void wmwl_field_set_WmwlBuffer_link(WmwlBuffer *p, uint64_t v) {
 uint64_t wmwl_field_addr_WmwlBuffer_link(WmwlBuffer *p) {
     return (uint64_t)(uintptr_t)&p->link;
 }
+uint64_t wmwl_field_get_WmwlShmPool_refs(const WmwlShmPool *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->refs, sizeof p->refs < 8u ? sizeof p->refs : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlShmPool_refs(WmwlShmPool *p, uint64_t v) {
+    memcpy(&p->refs, &v, sizeof p->refs < 8u ? sizeof p->refs : 8u);
+}
+uint64_t wmwl_field_addr_WmwlShmPool_refs(WmwlShmPool *p) {
+    return (uint64_t)(uintptr_t)&p->refs;
+}
+uint64_t wmwl_field_get_WmwlShmPool_data(const WmwlShmPool *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->data, sizeof p->data < 8u ? sizeof p->data : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlShmPool_data(WmwlShmPool *p, uint64_t v) {
+    memcpy(&p->data, &v, sizeof p->data < 8u ? sizeof p->data : 8u);
+}
+uint64_t wmwl_field_addr_WmwlShmPool_data(WmwlShmPool *p) {
+    return (uint64_t)(uintptr_t)&p->data;
+}
+uint64_t wmwl_field_get_WmwlShmPool_size(const WmwlShmPool *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->size, sizeof p->size < 8u ? sizeof p->size : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlShmPool_size(WmwlShmPool *p, uint64_t v) {
+    memcpy(&p->size, &v, sizeof p->size < 8u ? sizeof p->size : 8u);
+}
+uint64_t wmwl_field_addr_WmwlShmPool_size(WmwlShmPool *p) {
+    return (uint64_t)(uintptr_t)&p->size;
+}
+uint64_t wmwl_field_get_WmwlShmPool_fd(const WmwlShmPool *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->fd, sizeof p->fd < 8u ? sizeof p->fd : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlShmPool_fd(WmwlShmPool *p, uint64_t v) {
+    memcpy(&p->fd, &v, sizeof p->fd < 8u ? sizeof p->fd : 8u);
+}
+uint64_t wmwl_field_addr_WmwlShmPool_fd(WmwlShmPool *p) {
+    return (uint64_t)(uintptr_t)&p->fd;
+}
 uint64_t wmwl_field_get_WmwlPtr_resource(const WmwlPtr *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->resource, sizeof p->resource < 8u ? sizeof p->resource : 8u);
