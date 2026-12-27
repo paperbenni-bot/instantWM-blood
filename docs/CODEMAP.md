@@ -67,7 +67,9 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 |---|---|---|
 | `layout/layout.blood` | weighted split tree (`Node`/`LayoutTree`), presets, insert/reconcile, resize/swap/promote, `FRect` float math | `Axis.Vertical` = vertical split line, children left->right |
 | `layout/layout_manager.blood` | `LayoutCommand` (Tile/Grid/Floating/Maximized/BottomStack), lens vs slot semantics, master count, key move/resize | presentation lives in arrange |
-| `layout/insertion_targets.blood` | enumerate unique drop targets/plans for drag-to-tile placement, nearest/directional hit testing, apply plan | pure; memo key de-dupes topologies; see module header |
+| `layout/insertion_targets.blood` | public insertion planner API: `insertion_targets`, `plan_insertion`, `apply_insertion`, nearest/directional hit testing, `layout_fingerprint` | pure; memo key de-dupes topologies; see module header |
+| `layout/insertion_tree.blood` | insertion target types and pure tree geometry: node keys, bounds/constraints, path/leaf/child-range helpers | pure |
+| `layout/insertion_edges.blood` | edge-scope enumeration and tree rewrites: scope/child-range/aligned inserts, candidate builders, swaps | pure |
 | `layout/arrange.blood` | border widths, gaps, slot hints, fullscreen/z-order projection, bar/title/focus-cycle order | mutates layout trees via reconcile |
 
 ### Window-manager logic
@@ -378,8 +380,10 @@ Secondary paths:
 
 1. Tree ops/presets/reconcile: `layout/layout.blood`.
 2. Layout command semantics: `layout/layout_manager.blood`.
-3. Drop targets/plans/hit testing: `layout/insertion_targets.blood` (keep the
-   memo/topology de-duplication invariants; see its header).
+3. Drop targets/plans/hit testing: `layout/insertion_targets.blood` (planner
+   and scoring), `layout/insertion_tree.blood` (types/tree geometry),
+   `layout/insertion_edges.blood` (scope enumeration and rewrites); keep the
+   memo/topology de-duplication invariants.
 4. Borders/gaps/z-order/fullscreen placement: `layout/arrange.blood`.
 5. Run `layout/layout_tests.blood`, `layout/insertion_targets_tests.blood`,
    `layout/verify_tests.blood`, `layout/verify_border_tests.blood`, and

@@ -1,0 +1,573 @@
+namespace instantwm
+
+// Insertion-target types and pure tree geometry: node keys, bounds and
+// constraint helpers, path/leaf/child-range queries and edge geometry.
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct InsertionTarget {
+    pub target: u32,
+    pub side: Option<Side>,
+    pub candidate_index: u64,
+    pub position: Point,
+}
+
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+pub enum NodeKey { Window(u32), Split(u64) }
+
+/// One split on the path from the root to a target, leaf-first
+/// (`path[0]` is the target's immediate parent, the last entry is the root).
+/// Only the identity of the split is kept: cloning the whole subtree per
+/// path level dominated enumeration on large trees.
+@derive(Copy)
+pub struct PathEntry {
+    pub id: u64,
+    pub axis: Axis,
+    pub branch_index: u64,
+    pub child_count: u64,
+}
+
+enum InsertionScope {
+    Node(NodeKey),
+    ChildRange { parent: u64, first: u64, last: u64 },
+    AlignedNode { key: NodeKey, seam: f64, before: Vec<u32> },
+    AlignedChildRange { parent: u64, first: u64, last: u64, seam: f64, before: Vec<u32> },
+}
+
+struct EdgeCandidate { scope: InsertionScope, scope_depth: u64, cross_span: f64 }
+
+/// Memo key for one materialization attempt: all inputs that determine the
+/// resulting candidate tree. Two scopes with the same key materialize to the
+/// same tree, so the second one can be counted without being rebuilt (its plan
+/// is either already in the global topology set or invalid for both).
+///
+/// Fields are packed integers (kept Copy/Hash for the map):
+/// - `kind`: 1 Node, 2 ChildRange, 3 AlignedNode, 4 AlignedChildRange
+/// - `owner`: split/scope key for Node/AlignedNode, parent split id for ranges
+/// - `first_child`: original child index for ranges, target for node scopes
+/// - `child_count`: number of children for ranges, else 0
+/// - `side_target`: side code, XORed with the target window (shifted 32) for
+///   AlignedChildRange
+@derive(std.Eq, std.Hash, std.Show, std.Copy)
+struct ScopeMemoKey {
+    kind: u64,
+    owner: u64,
+    first_child: u64,
+    child_count: u64,
+    side_target: u64,
+}
+
+/// A materialized insertion outcome: the target that produced it, the
+/// resulting tree, and where the source ends up in the constrained layout.
+pub struct InsertionPlan {
+    pub target: InsertionTarget,
+    pub candidate: LayoutTree,
+    pub source_slot: Rect,
+}
+
+/// Canonical tree structure with split identities and weights erased
+/// (Rust InsertionTopology), hashed to a cheap de-duplication key. Axis is
+/// encoded 0 = Vertical, 1 = Horizontal, and every node/child boundary is
+/// mixed in, so equal topologies hash equal.
+@overflow(wrap)
+fn mix64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+fn topology_hash(n: Node, seed: u64) -> u64 {
+    let h = seed
+    match n {
+        .Window(w) => {
+            h = mix64(h ^ 0x9e3779b97f4a7c15)
+            h = mix64(h ^ w.to_u64())
+        }
+        .Split { axis, children, .. } => {
+            h = mix64(h ^ 0x517cc1b727220a95)
+            h = mix64(h ^ match axis { .Vertical => 1u64, .Horizontal => 2u64 })
+            h = mix64(h ^ children.len())
+            for c in children.view_of() { h = topology_hash(c.node, h) }
+        }
+    }
+    h
+}
+
+fn topology_key(n: Node) -> u64 { topology_hash(n, 0xcbf29ce484222325) }
+
+fn to_float_rect(r: Rect) -> FRect {
+    FRect { x: r.x.to_f64(), y: r.y.to_f64(), w: r.w.to_f64(), h: r.h.to_f64() }
+}
+
+fn float_rect_right(r: FRect) -> f64 { r.x + r.w }
+
+fn float_rect_bottom(r: FRect) -> f64 { r.y + r.h }
+
+fn float_rect_axis_start(r: FRect, axis: Axis) -> f64 {
+    match axis { .Vertical => r.x, .Horizontal => r.y }
+}
+
+fn float_rect_axis_size(r: FRect, axis: Axis) -> f64 {
+    match axis { .Vertical => r.w, .Horizontal => r.h }
+}
+
+fn cross_axis_size(r: FRect, axis: Axis) -> f64 {
+    match axis { .Vertical => r.h, .Horizontal => r.w }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    let out = v
+    if out < lo { out = lo }
+    if out > hi { out = hi }
+    out
+}
+
+fn i64_abs(v: i64) -> i64 { if v < 0 { -v } else { v } }
+
+fn rect_contains_rect(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && Rect.right(inner) <= Rect.right(outer)
+        && Rect.bottom(inner) <= Rect.bottom(outer)
+}
+
+fn rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let x1 = if a.x > b.x { a.x } else { b.x }
+    let y1 = if a.y > b.y { a.y } else { b.y }
+    let x2 = if Rect.right(a) < Rect.right(b) { Rect.right(a) } else { Rect.right(b) }
+    let y2 = if Rect.bottom(a) < Rect.bottom(b) { Rect.bottom(a) } else { Rect.bottom(b) }
+    if x2 <= x1 || y2 <= y1 { return .None }
+    .Some(Rect { x: x1, y: y1, w: x2 - x1, h: y2 - y1 })
+}
+
+fn node_key(n: Node) -> NodeKey {
+    match n {
+        .Window(w) => .Window(w),
+        .Split { id, .. } => .Split(id),
+    }
+}
+
+fn split_on_axis(n: Node, axis: Axis) -> bool {
+    match n {
+        .Split { axis: sa, .. } => sa == axis,
+        .Window(_) => false,
+    }
+}
+
+fn node_contains_key(n: Node, key: NodeKey) -> bool {
+    if node_key(n) == key { return true }
+    match n {
+        .Window(_) => false,
+        .Split { children, .. } => {
+            for c in children.view_of() {
+                if node_contains_key(c.node, key) { return true }
+            }
+            false
+        }
+    }
+}
+
+fn clone_node_by_key(n: Node, key: NodeKey) -> Option<Node> {
+    if node_key(n) == key { return .Some(n.clone()) }
+    match n {
+        .Window(_) => .None,
+        .Split { children, .. } => {
+            for c in children.view_of() {
+                match clone_node_by_key(c.node, key) {
+                    .Some(found) => return .Some(found),
+                    .None => {}
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Replace the unique node with `key` by `replacement` (Rust replace_key).
+/// Copies only the path to the key; untouched siblings move through.
+fn replace_key(move n: Node, key: NodeKey, move replacement: Node) -> Node {
+    let (out, _) = replace_key_opt(move n, key, .Some(replacement))
+    out
+}
+
+/// Like `replace_key`, but carries the replacement as an Option so it is
+/// cloned/moved at most once (None once the key has been substituted).
+fn replace_key_opt(move n: Node, key: NodeKey, move replacement: Option<Node>) -> (Node, Option<Node>) {
+    let rest = replacement
+    match std.mem.take(mut rest) {
+        .None => (n, .None),
+        .Some(rep) => {
+            if node_key(n) == key { return (rep, .None) }
+            match n {
+                .Window(w) => (.Window(w), .Some(rep)),
+                .Split { id, axis, children } => {
+                    let out: Vec<WeightedNode> = Vec.with_capacity<WeightedNode>(children.len())
+                    let pending: Option<Node> = .Some(rep)
+                    for c in move children {
+                        match std.mem.take(mut pending) {
+                            .Some(r) => {
+                                let (sub, left) = replace_key_opt(c.node, key, .Some(r))
+                                pending = left
+                                out.push(WeightedNode { node: sub, weight: c.weight })
+                            }
+                            .None => out.push(c),
+                        }
+                    }
+                    let rebuilt = make_split(id, axis, move out) ?? .Window(0)
+                    (rebuilt, pending)
+                }
+            }
+        }
+    }
+}
+
+fn swap_windows(move n: Node, first: u32, second: u32) -> Node {
+    match n {
+        .Window(w) => {
+            if w == first { .Window(second) }
+            else if w == second { .Window(first) }
+            else { .Window(w) }
+        }
+        .Split { id, axis, children } => {
+            let out: Vec<WeightedNode> = []
+            for c in move children {
+                out.push(WeightedNode { node: swap_windows(c.node, first, second), weight: c.weight })
+            }
+            make_split(id, axis, move out) ?? .Window(0)
+        }
+    }
+}
+
+/// Every node's rectangle within a unit square (Rust LayoutTree::unit_bounds).
+fn unit_bounds(n: Node) -> Map<NodeKey, FRect> {
+    let out: Map<NodeKey, FRect> = Map.new()
+    layout_visit(n, FRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, mut out)
+    out
+}
+
+fn layout_visit(n: Node, rect: FRect, mut out: Map<NodeKey, FRect>) {
+    out.insert(node_key(n), rect)
+    match n {
+        .Window(_) => {}
+        .Split { axis, children, .. } => {
+            let offset = 0.0
+            let count = children.len()
+            let index: u64 = 0
+            for c in children.view_of() {
+                let extent = if index + 1 == count { 1.0 - offset } else { c.weight }
+                let child = match axis {
+                    .Vertical => FRect {
+                        x: rect.x + rect.w * offset, y: rect.y,
+                        w: rect.w * extent, h: rect.h,
+                    },
+                    .Horizontal => FRect {
+                        x: rect.x, y: rect.y + rect.h * offset,
+                        w: rect.w, h: rect.h * extent,
+                    },
+                }
+                layout_visit(c.node, child, mut out)
+                offset += extent
+                index += 1
+            }
+        }
+    }
+}
+
+fn sat_add(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    if s > 2147483647 { s = 2147483647 }
+    if s < -2147483648 { s = -2147483648 }
+    s.to_i32()
+}
+
+fn required_size(n: Node, minimums: Map<u32, Size>) -> Size {
+    match n {
+        .Window(w) => match minimums.lookup(w) {
+            .Some(s) => s,
+            .None => Size { w: 1, h: 1 },
+        },
+        .Split { axis, children, .. } => {
+            let total = match axis {
+                .Vertical => Size { w: 0, h: 1 },
+                .Horizontal => Size { w: 1, h: 0 },
+            }
+            for child in children.view_of() {
+                let size = required_size(child.node, minimums)
+                match axis {
+                    .Vertical => {
+                        total.w = sat_add(total.w, size.w)
+                        if size.h > total.h { total.h = size.h }
+                    }
+                    .Horizontal => {
+                        total.h = sat_add(total.h, size.h)
+                        if size.w > total.w { total.w = size.w }
+                    }
+                }
+            }
+            total
+        }
+    }
+}
+
+/// Always solve every split. A failure anywhere selects the fallback
+/// layout, even when a plan only needs the source window's rectangle.
+fn constrained_node_bounds(
+    n: Node, rect: FRect, minimums: Map<u32, Size>, only: Option<u32>, mut out: Map<u32, Rect>,
+) -> bool {
+    match n {
+        .Window(w) => {
+            if only.is_none() || only == .Some(w) { out.insert(w, FRect.to_rect(rect)) }
+            true
+        }
+        .Split { axis, children, .. } => {
+            let available = float_rect_axis_size(rect, axis)
+            let weights: Vec<f64> = Vec.with_capacity<f64>(children.len())
+            let required: Vec<f64> = Vec.with_capacity<f64>(children.len())
+            for c in children.view_of() {
+                weights.push(c.weight)
+                let size = required_size(c.node, minimums)
+                required.push(match axis {
+                    .Vertical => size.w.to_f64(),
+                    .Horizontal => size.h.to_f64(),
+                })
+            }
+            match solve_spans(available, weights, required) {
+                .Some(spans) => {
+                    let offset = 0.0
+                    let index: u64 = 0
+                    for c in children.view_of() {
+                        let span = spans[index]
+                        let child = match axis {
+                            .Vertical => FRect {
+                                x: rect.x + offset, y: rect.y, w: span, h: rect.h,
+                            },
+                            .Horizontal => FRect {
+                                x: rect.x, y: rect.y + offset, w: rect.w, h: span,
+                            },
+                        }
+                        if !constrained_node_bounds(c.node, child, minimums, only, mut out) {
+                            return false
+                        }
+                        offset += span
+                        index += 1
+                    }
+                    true
+                }
+                .None => false,
+            }
+        }
+    }
+}
+
+fn constrained_bounds(
+    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
+) -> Option<Map<u32, Rect>> {
+    match t.root {
+        .None => .None,
+        .Some(root) => {
+            let required = required_size(root, minimums)
+            if required.w > rect.w || required.h > rect.h { return .None }
+            let out: Map<u32, Rect> = Map.new()
+            if !constrained_node_bounds(root, to_float_rect(rect), minimums, only, mut out) { return .None }
+            .Some(out)
+        }
+    }
+}
+
+/// Minimums are honored when the whole tree fits them; otherwise fall back to
+/// unconstrained slots (Rust soft_constrained_bounds).
+pub fn soft_constrained_bounds(
+    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>,
+) -> (Map<u32, Rect>, bool) {
+    soft_bounds_for(t, rect, minimums, .None)
+}
+
+fn soft_bounds_for(
+    t: LayoutTree, rect: Rect, minimums: Map<u32, Size>, only: Option<u32>,
+) -> (Map<u32, Rect>, bool) {
+    match constrained_bounds(t, rect, minimums, only) {
+        .Some(bounds) => (bounds, true),
+        .None => match constrained_bounds(t, rect, Map.new(), only) {
+            .Some(bounds) => (bounds, false),
+            .None => {
+                let bounds: Map<u32, Rect> = Map.new()
+                for (w, r) in t.assign(rect).view_of() {
+                    if only.is_none() || only == .Some(w) { bounds.insert(w, r) }
+                }
+                (bounds, false)
+            }
+        },
+    }
+}
+
+/// Splits from the root to `target`, leaf-first: entry 0 is the immediate
+/// parent, the last entry is the root (Rust path_to, reversed). One traversal,
+/// no subtree clones: each entry keeps only the split's identity.
+fn path_to_rev(n: Node, target: u32) -> Option<Vec<PathEntry>> {
+    match n {
+        .Window(w) => if w == target { .Some([]) } else { .None },
+        .Split { id, axis, children } => {
+            let index: u64 = 0
+            for c in children.view_of() {
+                match path_to_rev(c.node, target) {
+                    .Some(inner) => {
+                        inner.push(PathEntry {
+                            id,
+                            axis,
+                            branch_index: index,
+                            child_count: children.len(),
+                        })
+                        return .Some(inner)
+                    }
+                    .None => {}
+                }
+                index += 1
+            }
+            .None
+        }
+    }
+}
+
+/// Children of the split with `id` (no subtree clone).
+fn split_children_by_id(n: Node, id: u64) -> Option<Vec<WeightedNode>> {
+    match n {
+        .Window(_) => .None,
+        .Split { id: sid, children, .. } => {
+            if sid == id { return .Some(children.clone()) }
+            for c in children.view_of() {
+                match split_children_by_id(c.node, id) {
+                    .Some(found) => return .Some(found),
+                    .None => {}
+                }
+            }
+            .None
+        }
+    }
+}
+
+fn parent_split_of_key(root: Node, key: NodeKey) -> Option<(u64, Axis)> {
+    match root {
+        .Window(_) => .None,
+        .Split { id, axis, children } => {
+            for c in children.view_of() {
+                if node_key(c.node) == key { return .Some((id, axis)) }
+            }
+            for c in children.view_of() {
+                match parent_split_of_key(c.node, key) {
+                    .Some(p) => return .Some(p),
+                    .None => {}
+                }
+            }
+            .None
+        }
+    }
+}
+
+fn bounding_rect(rects: Vec<FRect>) -> Option<FRect> {
+    if rects.is_empty() { return .None }
+    let first = rects[0]
+    let left = first.x
+    let top = first.y
+    let right = float_rect_right(first)
+    let bottom = float_rect_bottom(first)
+    let rest = rects.slice(1, rects.len())
+    for r in rest.view_of() {
+        left = min_f64(left, r.x)
+        top = min_f64(top, r.y)
+        right = max_f64(right, float_rect_right(r))
+        bottom = max_f64(bottom, float_rect_bottom(r))
+    }
+    .Some(FRect { x: left, y: top, w: right - left, h: bottom - top })
+}
+
+/// Borrow-friendly leaf collection (same order as Node.leaves).
+fn collect_leaves(n: Node, move out: Vec<u32>) -> Vec<u32> {
+    match n {
+        .Window(w) => { out.push(w); out }
+        .Split { children, .. } => {
+            let acc = out
+            for c in children.view_of() { acc = collect_leaves(c.node, move acc) }
+            acc
+        }
+    }
+}
+
+/// Per child of one split: its leaves' extents along `axis` (window, start,
+/// end), plus whether every leaf had a rectangle. Computed once per split so
+/// range scans never re-walk or clone subtrees.
+fn child_leaf_spans(
+    children: Vec<WeightedNode>, axis: Axis, rects: Map<NodeKey, FRect>,
+) -> (Vec<Vec<(u32, f64, f64)>>, Vec<bool>) {
+    let spans: Vec<Vec<(u32, f64, f64)>> = Vec.with_capacity<Vec<(u32, f64, f64)>>(children.len())
+    let valid: Vec<bool> = Vec.with_capacity<bool>(children.len())
+    for c in children.view_of() {
+        let leaves = collect_leaves(c.node, [])
+        let one: Vec<(u32, f64, f64)> = Vec.with_capacity<(u32, f64, f64)>(leaves.len())
+        let ok = true
+        for w in leaves.view_of() {
+            match rects.lookup(.Window(w)) {
+                .Some(r) => {
+                    let start = float_rect_axis_start(r, axis)
+                    one.push((w, start, start + float_rect_axis_size(r, axis)))
+                }
+                .None => ok = false,
+            }
+        }
+        spans.push(move one)
+        valid.push(ok)
+    }
+    (spans, valid)
+}
+
+/// Windows strictly before `seam` and whether any window starts after it, for
+/// children `first..=last` of one split. None when a window straddles the seam
+/// (Rust seam_partition).
+fn seam_partition_range(
+    spans: Vec<Vec<(u32, f64, f64)>>, valid: Vec<bool>,
+    first: u64, last: u64, seam: f64, tolerance: f64,
+) -> Option<Vec<u32>> {
+    let before: Vec<u32> = []
+    let after = false
+    let i = first
+    while i <= last {
+        if !valid[i] { return .None }
+        for s in spans[i].view_of() {
+            let start = s.1
+            let end = s.2
+            if end <= seam + tolerance {
+                before.push(s.0)
+            } else if start >= seam - tolerance {
+                after = true
+            } else {
+                return .None
+            }
+        }
+        i += 1
+    }
+    if !before.is_empty() && after { .Some(before) } else { .None }
+}
+
+/// Resolve a range only on a memo miss. Its indices belong to the
+/// original split, before removing the source can shift or collapse it.
+fn child_keys_range(root: Node, parent: u64, first: u64, last: u64) -> Vec<NodeKey> {
+    match root {
+        .Window(_) => [],
+        .Split { id, children, .. } => {
+            if id == parent {
+                let keys = Vec.with_capacity<NodeKey>(last - first + 1)
+                for i in first..(last + 1) { keys.push(node_key(children[i].node)) }
+                return keys
+            }
+            for child in children.view_of() {
+                let found = child_keys_range(child.node, parent, first, last)
+                if !found.is_empty() { return found }
+            }
+            []
+        }
+    }
+}
+
