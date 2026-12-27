@@ -7,6 +7,18 @@
 
 #define _GNU_SOURCE
 #include "wayland_host.h"
+
+/* Region clamp/subtract policy is shared with backend/region.blood. */
+typedef struct RegionBloodRect {
+    int32_t x, y, w, h;
+} RegionBloodRect;
+
+_Static_assert(sizeof(RegionBloodRect) == sizeof(WmwlRegionRect), "RegionRect layout");
+extern int32_t wmwl_region_bounds(int32_t x, int32_t y, int32_t w, int32_t h,
+                                  RegionBloodRect *out);
+extern uint32_t wmwl_region_subtract(const RegionBloodRect *rect, int32_t x, int32_t y,
+                                     int32_t w, int32_t h, RegionBloodRect *out,
+                                     size_t out_len);
 typedef struct WmwlFrameCallback {
     struct wl_list link;
     struct wl_resource *resource;
@@ -1476,18 +1488,9 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
 }
 
 static void region_append(WmwlRegion *r, int32_t x, int32_t y, int32_t w, int32_t h) {
-    if (w <= 0 || h <= 0) return;
-    /* Clamp to a bounded coordinate domain so x+w / y+h arithmetic cannot
-     * overflow anywhere (adversarial regions may pass INT32_MIN/MAX). */
-    const int64_t limit = 1073741824LL;
-    int64_t x0 = x, y0 = y;
-    int64_t x1 = x0 + (int64_t)w, y1 = y0 + (int64_t)h;
-    if (x1 <= -limit || y1 <= -limit || x0 >= limit || y0 >= limit) return;
-    if (x0 < -limit) x0 = -limit;
-    if (y0 < -limit) y0 = -limit;
-    if (x1 > limit) x1 = limit;
-    if (y1 > limit) y1 = limit;
-    if (x1 <= x0 || y1 <= y0) return;
+    RegionBloodRect out;
+    memset(&out, 0, sizeof out);
+    if (wmwl_region_bounds(x, y, w, h, &out) == 0) return;
     if (r->count == r->cap) {
         int nc = r->cap > 0 ? r->cap * 2 : 4;
         WmwlRegionRect *nr = realloc(r->rects, (size_t)nc * sizeof *nr);
@@ -1495,10 +1498,10 @@ static void region_append(WmwlRegion *r, int32_t x, int32_t y, int32_t w, int32_
         r->rects = nr;
         r->cap = nc;
     }
-    r->rects[r->count].x = (int32_t)x0;
-    r->rects[r->count].y = (int32_t)y0;
-    r->rects[r->count].w = (int32_t)(x1 - x0);
-    r->rects[r->count].h = (int32_t)(y1 - y0);
+    r->rects[r->count].x = out.x;
+    r->rects[r->count].y = out.y;
+    r->rects[r->count].w = out.w;
+    r->rects[r->count].h = out.h;
     r->count++;
 }
 
@@ -1515,33 +1518,17 @@ static void region_subtract(struct wl_client *client, struct wl_resource *res, i
     (void)client;
     WmwlRegion *r = wl_resource_get_user_data(res);
     if (r == NULL || w <= 0 || h <= 0) return;
-    /* Reject pathological subtract regions whose corners overflow int32;
-     * they cannot be represented in the stored rect list anyway. */
-    int64_t sx = x, sy = y;
-    int64_t sx1 = sx + (int64_t)w, sy1 = sy + (int64_t)h;
-    if (sx1 > 1073741824LL) sx1 = 1073741824LL;
-    if (sy1 > 1073741824LL) sy1 = 1073741824LL;
-    if (sx < -1073741824LL) sx = -1073741824LL;
-    if (sy < -1073741824LL) sy = -1073741824LL;
-    if (sx1 <= sx || sy1 <= sy) return;
     WmwlRegion out;
     memset(&out, 0, sizeof out);
     for (int i = 0; i < r->count; i++) {
         WmwlRegionRect a = r->rects[i];
-        int64_t ax0 = a.x, ay0 = a.y;
-        int64_t ax1 = ax0 + (int64_t)a.w, ay1 = ay0 + (int64_t)a.h;
-        int ix = ax0 < sx1 && sx < ax1;
-        int iy = ay0 < sy1 && sy < ay1;
-        if (!ix || !iy) {
-            region_append(&out, a.x, a.y, a.w, a.h);
-            continue;
+        RegionBloodRect pieces[4];
+        memset(pieces, 0, sizeof pieces);
+        RegionBloodRect source = { a.x, a.y, a.w, a.h };
+        uint32_t n = wmwl_region_subtract(&source, x, y, w, h, pieces, 4u);
+        for (uint32_t j = 0; j < n; j++) {
+            region_append(&out, pieces[j].x, pieces[j].y, pieces[j].w, pieces[j].h);
         }
-        if (sy > ay0) region_append(&out, a.x, a.y, a.w, (int32_t)(sy - ay0));
-        if (sy1 < ay1) region_append(&out, a.x, (int32_t)sy1, a.w, (int32_t)(ay1 - sy1));
-        int64_t y0 = ay0 > sy ? ay0 : sy;
-        int64_t y1 = ay1 < sy1 ? ay1 : sy1;
-        if (sx > ax0) region_append(&out, a.x, (int32_t)y0, (int32_t)(sx - ax0), (int32_t)(y1 - y0));
-        if (sx1 < ax1) region_append(&out, (int32_t)sx1, (int32_t)y0, (int32_t)(ax1 - sx1), (int32_t)(y1 - y0));
     }
     free(r->rects);
     *r = out;
