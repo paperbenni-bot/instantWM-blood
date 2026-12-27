@@ -16,10 +16,10 @@ HOST = ROOT / "instantwm"
 C_TARGET = HOST / "wmwl_fields_generated.c"
 B_TARGET = HOST / "backend/wayland_host_fields_generated.blood"
 STRUCTS = [
-    "WmwlHost", "WmwlSurface", "WmwlBuffer", "WmwlShmPool", "WmwlPtr", "WmwlBar",
+    "WmwlHost", "WmwlSurface", "WmwlBuffer", "WmwlShmPool", "WmwlPtr", "WmwlKbd", "WmwlBar",
     "WmwlOutputRes", "WmwlParentOutput", "WmwlLockSurface", "WmwlSessionLock",
     "WmwlTouch", "WmwlSeatRes", "WmwlPositioner", "WmwlEvent",
-    "WmwlDataSource", "WmwlKbd", "WmwlPendingKey",
+    "WmwlDataSource", "WmwlPendingKey",
 ]
 CLANG_ARGS = [
     "clang-19", "-std=c11", "-Iinstantwm", "-I/usr/include/freetype2",

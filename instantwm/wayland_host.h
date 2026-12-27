@@ -91,7 +91,7 @@
  *   wayland_core.c           host state, display/socket setup, event loop, lifecycle, output bind
  *   wayland_hostwin.c        parent (outer compositor) window side: registry, seat, pointer/keyboard, EGL host surface, cursor
  *   wayland_surface.c        wl_surface/compositor/region state plus subcompositor/subsurfaces
- *   wayland_xdg.c            xdg-shell server side: wm_base, surface, toplevel, popup, positioner
+ *   backend/xdg_host.blood   xdg-shell server host: wm_base, surface, toplevel, popup, positioner
  *   wayland_input.c          xkb keymap/state, seat, focus routing, keyboard/pointer/touch event senders
  *   wayland_desktop.c        layer-shell, idle inhibit/notify, session lock, screencopy
  *   wayland_data.c           data device manager: clipboard, primary selection and drag-and-drop
@@ -1821,6 +1821,7 @@ typedef uint32_t (*WmwlModsMaskFn)(uint32_t shift, uint32_t caps, uint32_t ctrl,
 typedef uint32_t (*WmwlLockFocusFn)(uint32_t locked, uint32_t lock_surface, uint32_t requested);
 typedef uint32_t (*WmwlPopupMemberFn)(uint32_t grab_idx, uint32_t target_idx,
                                       const WmwlPopupNode *nodes, size_t nodes_len);
+/* Installed by wmwl_set_popup_hooks; the hook pointer lives in BLOOD_SLOT_XDG. */
 typedef uint32_t (*WmwlConfigureTrackFn)(uint32_t *pending, size_t capacity,
                                          uint32_t count, uint32_t serial);
 typedef int32_t (*WmwlConfigureConsumeFn)(uint32_t *pending, size_t capacity,
@@ -1841,7 +1842,6 @@ extern WmwlCursorKindFn g_wmwl_cursor_kind_builtin;
 extern WmwlCursorNameFn g_wmwl_cursor_name;
 extern WmwlModsMaskFn g_wmwl_mods_mask;
 extern WmwlLockFocusFn g_wmwl_lock_focus;
-extern WmwlPopupMemberFn g_wmwl_popup_member;
 extern WmwlConfigureTrackFn g_wmwl_configure_track;
 extern WmwlConfigureConsumeFn g_wmwl_configure_consume;
 extern WmwlSelectionStepFn g_wmwl_selection_step;
@@ -1915,7 +1915,9 @@ void compositor_bind(struct wl_client *client, void *data, uint32_t version, uin
 void subcompositor_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 int32_t wmwl_test_geometry_select(int32_t has_geometry, int32_t geo, int32_t buffer_len, int32_t scale, int32_t fallback);
 
-/* --- wayland_xdg.c: xdg-shell server side: wm_base, surface, toplevel, popup, positioner --- */
+/* --- backend/xdg_host.blood: xdg-shell server side: wm_base, surface, toplevel, popup, positioner --- */
+void xdg_host_register(WmwlHost *h);
+void xdg_host_teardown(WmwlHost *h);
 void toplevel_configure_send(WmwlSurface *s);
 void popup_place(WmwlSurface *s);
 void popup_configure_send(WmwlSurface *s);

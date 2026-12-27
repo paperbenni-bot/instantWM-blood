@@ -5404,6 +5404,39 @@ void wmwl_field_set_WmwlPtr_has_enter(WmwlPtr *p, uint64_t v) {
 uint64_t wmwl_field_addr_WmwlPtr_has_enter(WmwlPtr *p) {
     return (uint64_t)(uintptr_t)&p->has_enter;
 }
+uint64_t wmwl_field_get_WmwlKbd_resource(const WmwlKbd *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->resource, sizeof p->resource < 8u ? sizeof p->resource : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlKbd_resource(WmwlKbd *p, uint64_t v) {
+    memcpy(&p->resource, &v, sizeof p->resource < 8u ? sizeof p->resource : 8u);
+}
+uint64_t wmwl_field_addr_WmwlKbd_resource(WmwlKbd *p) {
+    return (uint64_t)(uintptr_t)&p->resource;
+}
+uint64_t wmwl_field_get_WmwlKbd_link(const WmwlKbd *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->link, sizeof p->link < 8u ? sizeof p->link : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlKbd_link(WmwlKbd *p, uint64_t v) {
+    memcpy(&p->link, &v, sizeof p->link < 8u ? sizeof p->link : 8u);
+}
+uint64_t wmwl_field_addr_WmwlKbd_link(WmwlKbd *p) {
+    return (uint64_t)(uintptr_t)&p->link;
+}
+uint64_t wmwl_field_get_WmwlKbd_focused(const WmwlKbd *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->focused, sizeof p->focused < 8u ? sizeof p->focused : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlKbd_focused(WmwlKbd *p, uint64_t v) {
+    memcpy(&p->focused, &v, sizeof p->focused < 8u ? sizeof p->focused : 8u);
+}
+uint64_t wmwl_field_addr_WmwlKbd_focused(WmwlKbd *p) {
+    return (uint64_t)(uintptr_t)&p->focused;
+}
 uint64_t wmwl_field_get_WmwlBar_id(const WmwlBar *p) {
     uint64_t v = 0u;
     memcpy(&v, &p->id, sizeof p->id < 8u ? sizeof p->id : 8u);
@@ -6206,39 +6239,6 @@ void wmwl_field_set_WmwlDataSource_drag_reserved(WmwlDataSource *p, uint64_t v) 
 }
 uint64_t wmwl_field_addr_WmwlDataSource_drag_reserved(WmwlDataSource *p) {
     return (uint64_t)(uintptr_t)&p->drag_reserved;
-}
-uint64_t wmwl_field_get_WmwlKbd_resource(const WmwlKbd *p) {
-    uint64_t v = 0u;
-    memcpy(&v, &p->resource, sizeof p->resource < 8u ? sizeof p->resource : 8u);
-    return v;
-}
-void wmwl_field_set_WmwlKbd_resource(WmwlKbd *p, uint64_t v) {
-    memcpy(&p->resource, &v, sizeof p->resource < 8u ? sizeof p->resource : 8u);
-}
-uint64_t wmwl_field_addr_WmwlKbd_resource(WmwlKbd *p) {
-    return (uint64_t)(uintptr_t)&p->resource;
-}
-uint64_t wmwl_field_get_WmwlKbd_link(const WmwlKbd *p) {
-    uint64_t v = 0u;
-    memcpy(&v, &p->link, sizeof p->link < 8u ? sizeof p->link : 8u);
-    return v;
-}
-void wmwl_field_set_WmwlKbd_link(WmwlKbd *p, uint64_t v) {
-    memcpy(&p->link, &v, sizeof p->link < 8u ? sizeof p->link : 8u);
-}
-uint64_t wmwl_field_addr_WmwlKbd_link(WmwlKbd *p) {
-    return (uint64_t)(uintptr_t)&p->link;
-}
-uint64_t wmwl_field_get_WmwlKbd_focused(const WmwlKbd *p) {
-    uint64_t v = 0u;
-    memcpy(&v, &p->focused, sizeof p->focused < 8u ? sizeof p->focused : 8u);
-    return v;
-}
-void wmwl_field_set_WmwlKbd_focused(WmwlKbd *p, uint64_t v) {
-    memcpy(&p->focused, &v, sizeof p->focused < 8u ? sizeof p->focused : 8u);
-}
-uint64_t wmwl_field_addr_WmwlKbd_focused(WmwlKbd *p) {
-    return (uint64_t)(uintptr_t)&p->focused;
 }
 uint64_t wmwl_field_get_WmwlPendingKey_code(const WmwlPendingKey *p) {
     uint64_t v = 0u;
