@@ -600,11 +600,20 @@ static void focus_surface_set(WmwlHost *h, WmwlSurface *s) {
 
 /* --- XWM event handling --- */
 
+/* X11 ConfigureWindow protocol bounds: x/y INT16, width/height nonzero CARD16. */
+static int32_t xwl_clamp_i16(int32_t v) {
+    return v < -32768 ? -32768 : (v > 32767 ? 32767 : v);
+}
+static int32_t xwl_clamp_u16_nonzero(int32_t v) {
+    return v < 1 ? 1 : (v > 65535 ? 65535 : v);
+}
+
 static void xwl_configure_x_window(WmwlHost *h, XwlWindow *w) {
     Xwl *x = &h->xwl;
     if (x->conn == NULL) return;
-    uint32_t values[4] = { (uint32_t)w->x, (uint32_t)w->y,
-                          (uint32_t)(w->w > 0 ? w->w : 1), (uint32_t)(w->h > 0 ? w->h : 1) };
+    uint32_t values[4] = { (uint32_t)xwl_clamp_i16(w->x), (uint32_t)xwl_clamp_i16(w->y),
+                          (uint32_t)xwl_clamp_u16_nonzero(w->w),
+                          (uint32_t)xwl_clamp_u16_nonzero(w->h) };
     xcb_configure_window(x->conn, w->xid,
                          XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y
                          | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, values);
@@ -881,11 +890,14 @@ static void xwl_handle_configure_request(WmwlHost *h, xcb_configure_request_even
                                     | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT
                                     | XCB_CONFIG_WINDOW_BORDER_WIDTH | XCB_CONFIG_WINDOW_SIBLING
                                     | XCB_CONFIG_WINDOW_STACK_MODE);
-    if (e->value_mask & XCB_CONFIG_WINDOW_X) values[i++] = (uint32_t)e->x;
-    if (e->value_mask & XCB_CONFIG_WINDOW_Y) values[i++] = (uint32_t)e->y;
-    if (e->value_mask & XCB_CONFIG_WINDOW_WIDTH) values[i++] = e->width;
-    if (e->value_mask & XCB_CONFIG_WINDOW_HEIGHT) values[i++] = e->height;
-    if (e->value_mask & XCB_CONFIG_WINDOW_BORDER_WIDTH) values[i++] = e->border_width;
+    if (e->value_mask & XCB_CONFIG_WINDOW_X) values[i++] = (uint32_t)xwl_clamp_i16(e->x);
+    if (e->value_mask & XCB_CONFIG_WINDOW_Y) values[i++] = (uint32_t)xwl_clamp_i16(e->y);
+    if (e->value_mask & XCB_CONFIG_WINDOW_WIDTH) values[i++] = (uint32_t)xwl_clamp_u16_nonzero(e->width);
+    if (e->value_mask & XCB_CONFIG_WINDOW_HEIGHT) values[i++] = (uint32_t)xwl_clamp_u16_nonzero(e->height);
+    if (e->value_mask & XCB_CONFIG_WINDOW_BORDER_WIDTH) {
+        int32_t bw = e->border_width > 65535 ? 65535 : e->border_width;
+        values[i++] = (uint32_t)bw;
+    }
     if (e->value_mask & XCB_CONFIG_WINDOW_SIBLING) values[i++] = e->sibling;
     if (e->value_mask & XCB_CONFIG_WINDOW_STACK_MODE) values[i++] = e->stack_mode;
     if (mask != 0) xcb_configure_window(x->conn, e->window, mask, values);

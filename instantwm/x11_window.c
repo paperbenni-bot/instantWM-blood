@@ -14,6 +14,18 @@
 int32_t wm_configure(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h,
                      int32_t border) {
     if (!host_ready()) return 0;
+    /* Protocol bounds: x/y are INT16, width/height nonzero CARD16, border
+     * CARD16. Never send a BadValue request even if the model is corrupt. */
+    if (x < -32768) x = -32768;
+    if (x > 32767) x = 32767;
+    if (y < -32768) y = -32768;
+    if (y > 32767) y = 32767;
+    if (w < 1) w = 1;
+    if (w > 65535) w = 65535;
+    if (h < 1) h = 1;
+    if (h > 65535) h = 65535;
+    if (border < 0) border = 0;
+    if (border > 65535) border = 65535;
     uint32_t values[5] = {(uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h,
                           (uint32_t)border};
     uint16_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH |
@@ -533,18 +545,28 @@ int32_t wm_apply_visibility(const WmVisEntry *entries, size_t len) {
         xcb_window_t xwin = (xcb_window_t)e->win;
         uint16_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
                         XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
-        if (e->visible) {
-            uint32_t values[4] = {(uint32_t)e->x, (uint32_t)e->y,
-                                  (uint32_t)e->w, (uint32_t)e->h};
-            xcb_configure_window(g_host.conn, xwin, mask, values);
-        } else {
+        int32_t x = e->x;
+        int32_t y = e->y;
+        int32_t w = e->w;
+        int32_t h = e->h;
+        if (w < 1) w = 1;
+        if (w > 65535) w = 65535;
+        if (h < 1) h = 1;
+        if (h > 65535) h = 65535;
+        if (!e->visible) {
             int32_t border = e->border > 0 ? e->border : 0;
-            int32_t total_width = e->w + 2 * border;
-            int32_t parked_x = -2 * total_width;
-            uint32_t values[4] = {(uint32_t)parked_x, (uint32_t)e->y,
-                                  (uint32_t)e->w, (uint32_t)e->h};
-            xcb_configure_window(g_host.conn, xwin, mask, values);
+            int64_t total_width = (int64_t)w + 2 * (int64_t)border;
+            int64_t parked = -2 * total_width;
+            if (parked < -32768) parked = -32768;
+            if (parked > 32767) parked = 32767;
+            x = (int32_t)parked;
         }
+        if (x < -32768) x = -32768;
+        if (x > 32767) x = 32767;
+        if (y < -32768) y = -32768;
+        if (y > 32767) y = 32767;
+        uint32_t values[4] = {(uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h};
+        xcb_configure_window(g_host.conn, xwin, mask, values);
     }
     xcb_ungrab_server(g_host.conn);
     xcb_flush(g_host.conn);
