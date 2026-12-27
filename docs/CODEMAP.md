@@ -157,7 +157,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/desktop_ext.blood` | Viewport commit validation and commit-timing timestamp policy | C peer: `wayland_desktop_ext.c`; resources/buffers/timers stay C |
 | `backend/desktop_layers.blood` | Layer-shell pending/layer validation, session-lock ownership/surfaces/focus, idle inhibit/notify transitions, screencopy clamp/format/copy policy | C peer: `wayland_desktop.c`; live resources/lists/timers/GL stay C |
 | `backend/input_target.blood` | Effective keyboard focus target precedence | C peer: `wayland_input.c`; surface pointer lookup stays C |
-| `backend/window_policy.blood` | Wayland window props flag assembly | C peer: `wayland_window.c`; live surface/stack operations stay C |
+| `backend/window_policy.blood` | Wayland window props flags and map/unmap/presentation visibility transitions | C peer: `wayland_window.c`; live surface/stack operations stay C |
 | `backend/text_input.blood` | Text-input pending/latched state, input-method handshake and popup placement | C peer: `wayland_text_input.c`; resources, string bytes, keymap fds and pixels stay C |
 | `backend/data_device.blood` | Data-device/primary-selection/drag-and-drop policy: owner/broadcast delivery, clipboard read/write, offer lifecycle, drag focus/drop, data-control binding and source cleanup | C peer: `wayland_data.c`; live resources, lists, fds and wire sends stay C |
 | `backend/fractional_scale.blood` | Pre-120ths fractional scale quantization | C peer: `wayland_extra.c`; output scale storage stays C |

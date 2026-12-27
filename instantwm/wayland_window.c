@@ -8,11 +8,32 @@
 #define _GNU_SOURCE
 #include "wayland_host.h"
 
-/* Props flag assembly is shared with backend/window_policy.blood. */
+/* Props flag assembly and presentation/map decisions are shared with
+ * backend/window_policy.blood. */
+#define WINDOW_STATE_MAPPED 1u
+#define WINDOW_STATE_HIDDEN 2u
+#define WINDOW_STATE_MINIMIZED 4u
+#define WINDOW_STATE_DRAWABLE 8u
+#define WINDOW_STATE_IN_STACK 16u
+#define WINDOW_STATE_BUFFER 32u
+#define WINDOW_ACT_STACK_ADD 1u
+#define WINDOW_ACT_STACK_REMOVE 2u
+#define WINDOW_ACT_EXPOSE 4u
+#define WINDOW_ACT_CONFIGURE 8u
+#define WINDOW_ACT_EXT_MAP 16u
+#define WINDOW_ACT_EXT_STATE 32u
+#define WINDOW_ACT_DRAG_UNMAP 64u
+#define WINDOW_ACT_CAPTURE_GONE 128u
+#define WINDOW_ACT_FOCUS_CLEAR 256u
+#define WINDOW_ACT_REJECT 512u
+
 extern uint32_t wmwl_window_props_flags(uint32_t drawable, uint32_t configured,
                                         uint32_t fullscreen, uint32_t max_vert,
                                         uint32_t max_horz, uint32_t transient,
                                         uint32_t activated, uint32_t dialog);
+extern uint64_t wmwl_window_map_step(uint32_t state);
+extern uint64_t wmwl_window_unmap_step(uint32_t state);
+extern uint64_t wmwl_window_present_step(uint32_t state, uint32_t show);
 
 /* --- window management --- */
 
@@ -23,6 +44,45 @@ static WmwlBar *window_bar(WmwlHost *h, uint32_t id) {
             return &h->bars[i];
     }
     return NULL;
+}
+
+
+static uint32_t window_state_bits(const WmwlSurface *s) {
+    uint32_t bits = 0u;
+    if (s->wm_mapped) bits |= WINDOW_STATE_MAPPED;
+    if (s->wm_presentation_hidden) bits |= WINDOW_STATE_HIDDEN;
+    if (s->wm_minimized) bits |= WINDOW_STATE_MINIMIZED;
+    if (s->drawable) bits |= WINDOW_STATE_DRAWABLE;
+    if (s->in_stack) bits |= WINDOW_STATE_IN_STACK;
+    if (s->buffer != NULL) bits |= WINDOW_STATE_BUFFER;
+    return bits;
+}
+
+static void window_store_state(WmwlSurface *s, uint32_t state) {
+    s->wm_mapped = (state & WINDOW_STATE_MAPPED) != 0u;
+    s->wm_presentation_hidden = (state & WINDOW_STATE_HIDDEN) != 0u;
+    s->wm_minimized = (state & WINDOW_STATE_MINIMIZED) != 0u;
+    s->drawable = (state & WINDOW_STATE_DRAWABLE) != 0u;
+}
+
+static void window_apply_actions(WmwlHost *h, WmwlSurface *s, uint32_t actions) {
+    if ((actions & WINDOW_ACT_STACK_REMOVE) != 0u) stack_remove(s);
+    if ((actions & WINDOW_ACT_STACK_ADD) != 0u && !s->in_stack) {
+        wl_list_insert(&h->stack, &s->link_stack);
+        s->in_stack = 1;
+    }
+    if ((actions & WINDOW_ACT_CONFIGURE) != 0u && s->xdg_toplevel != NULL)
+        toplevel_configure_send(s);
+    if ((actions & WINDOW_ACT_EXT_MAP) != 0u) toplevel_ext_map(s);
+    if ((actions & WINDOW_ACT_EXT_STATE) != 0u) toplevel_ext_state(s);
+    if ((actions & WINDOW_ACT_DRAG_UNMAP) != 0u) toplevel_drag_surface_unmapped(s);
+    if ((actions & WINDOW_ACT_CAPTURE_GONE) != 0u) image_capture_toplevel_gone(h, s->id);
+    if ((actions & WINDOW_ACT_FOCUS_CLEAR) != 0u) focus_clear_if(h, s);
+    if ((actions & WINDOW_ACT_EXPOSE) != 0u) {
+        struct wl_resource *out_res = output_res_for_client(h, surface_client(s));
+        if (out_res != NULL) wl_surface_send_enter(s->resource, out_res);
+        push_event(h, event_new(WM_EVENT_EXPOSE, s->id));
+    }
 }
 
 int32_t wmwl_configure(uint64_t handle, uint32_t win, int32_t x, int32_t y, int32_t w, int32_t ht) {
@@ -83,27 +143,11 @@ int32_t wmwl_map(uint64_t handle, uint32_t win) {
     if (xw != NULL) return xwl_map_win(h, xw);
     WmwlSurface *s = surface_by_id(h, win);
     if (s == NULL || s->xdg_toplevel == NULL) return 0;
-    s->wm_presentation_hidden = 0;
-    if (!s->wm_mapped) {
-        s->wm_mapped = 1;
-        if (!s->in_stack) {
-            wl_list_insert(&h->stack, &s->link_stack);
-            s->in_stack = 1;
-        }
-        /* A client that attached its buffer before the WM mapped it becomes
-         * drawable now: report the expose the commit path would have. */
-        if (s->buffer != NULL && !s->drawable) {
-            s->drawable = 1;
-            struct wl_resource *out_res = output_res_for_client(h, surface_client(s));
-            if (out_res != NULL) wl_surface_send_enter(s->resource, out_res);
-            push_event(h, event_new(WM_EVENT_EXPOSE, s->id));
-        }
-    }
-    toplevel_configure_send(s);
-    int restored = s->wm_minimized;
-    s->wm_minimized = 0;
-    toplevel_ext_map(s);
-    if (restored) toplevel_ext_state(s);
+    uint64_t step = wmwl_window_map_step(window_state_bits(s));
+    uint32_t next = (uint32_t)step;
+    uint32_t actions = (uint32_t)(step >> 32u);
+    window_store_state(s, next);
+    window_apply_actions(h, s, actions);
     mark_dirty(h);
     return 1;
 }
@@ -123,15 +167,11 @@ int32_t wmwl_unmap(uint64_t handle, uint32_t win) {
     if (xw != NULL) return xwl_unmap_win(h, xw);
     WmwlSurface *s = surface_by_id(h, win);
     if (s == NULL) return 0;
-    stack_remove(s);
-    s->wm_mapped = 0;
-    s->wm_presentation_hidden = 0;
-    s->drawable = 0;
-    s->wm_minimized = 1;
-    toplevel_drag_surface_unmapped(s);
-    image_capture_toplevel_gone(h, s->id);
-    toplevel_ext_state(s);
-    focus_clear_if(h, s);
+    uint64_t step = wmwl_window_unmap_step(window_state_bits(s));
+    uint32_t next = (uint32_t)step;
+    uint32_t actions = (uint32_t)(step >> 32u);
+    window_apply_actions(h, s, actions);
+    window_store_state(s, next);
     mark_dirty(h);
     return 1;
 }
@@ -151,26 +191,31 @@ int32_t wmwl_set_presented(uint64_t handle, uint32_t win, int32_t visible) {
         s = xw->surface;
         if (s == NULL) return 1; /* X11 map can precede surface association. */
         if (show && xw->managed && !xw->mapped) return 0;
-    } else {
-        s = surface_by_id(h, win);
-        if (s == NULL || s->role != WM_ROLE_TOPLEVEL) return 0;
-        /* Minimize is undone by wmwl_map, never by a tag switch. */
-        if (s->wm_minimized) return !show;
+        /* XWayland keeps its original presentation path. */
+        if (show && !s->in_stack) {
+            wl_list_insert(&h->stack, &s->link_stack);
+            s->in_stack = 1;
+        }
+        if (!show && h->focused == s) focus_clear_if(h, s);
+        s->wm_presentation_hidden = !show;
+        s->wm_mapped = show;
+        if (show && s->buffer != NULL && !s->drawable) {
+            s->drawable = 1;
+            struct wl_resource *out_res = output_res_for_client(h, surface_client(s));
+            if (out_res != NULL) wl_surface_send_enter(s->resource, out_res);
+            push_event(h, event_new(WM_EVENT_EXPOSE, s->id));
+        }
+        mark_dirty(h);
+        return 1;
     }
-    /* A surface associated on an inactive tag has never been stacked. */
-    if (show && !s->in_stack) {
-        wl_list_insert(&h->stack, &s->link_stack);
-        s->in_stack = 1;
-    }
-    if (!show && h->focused == s) focus_clear_if(h, s);
-    s->wm_presentation_hidden = !show;
-    s->wm_mapped = show;
-    if (show && s->buffer != NULL && !s->drawable) {
-        s->drawable = 1;
-        struct wl_resource *out_res = output_res_for_client(h, surface_client(s));
-        if (out_res != NULL) wl_surface_send_enter(s->resource, out_res);
-        push_event(h, event_new(WM_EVENT_EXPOSE, s->id));
-    }
+    s = surface_by_id(h, win);
+    if (s == NULL || s->role != WM_ROLE_TOPLEVEL) return 0;
+    uint64_t step = wmwl_window_present_step(window_state_bits(s), show ? 1u : 0u);
+    uint32_t next = (uint32_t)step;
+    uint32_t actions = (uint32_t)(step >> 32u);
+    if ((actions & WINDOW_ACT_REJECT) != 0u) return 0;
+    window_store_state(s, next);
+    window_apply_actions(h, s, actions);
     mark_dirty(h);
     return 1;
 }

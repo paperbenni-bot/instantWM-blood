@@ -79,3 +79,144 @@ test "window props flags map all independent surface predicates" {
         == WM_PROP_MAPPED
     assert window_props_flags(false, false, false, false, false, false, false, false) == 0u32
 }
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct WindowVisibilityModelState {
+    pub bits: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum WindowVisibilityAction {
+    Map,
+    Unmap,
+    Present(bool),
+    SetBuffer(bool),
+}
+
+@derive(std.Copy)
+pub struct WindowVisibilityModel {}
+
+impl verify.Model<WindowVisibilityModelState, WindowVisibilityAction> for WindowVisibilityModel {
+    fn init(_model: Self, mut out: Vec<WindowVisibilityModelState>) {
+        out.push(WindowVisibilityModelState { bits: 0u32, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: WindowVisibilityModelState, mut out: Vec<WindowVisibilityAction>) {
+        out.push(WindowVisibilityAction.Map)
+        out.push(WindowVisibilityAction.Unmap)
+        out.push(WindowVisibilityAction.Present(true))
+        out.push(WindowVisibilityAction.Present(false))
+        out.push(WindowVisibilityAction.SetBuffer(true))
+        out.push(WindowVisibilityAction.SetBuffer(false))
+    }
+
+    fn step(
+        _model: Self, state: WindowVisibilityModelState, action: WindowVisibilityAction,
+    ) -> Option<WindowVisibilityModelState> {
+        let bits = state.bits
+        let (actual_next, actual_acts) = match action {
+            .Map => window_map_step(bits),
+            .Unmap => window_unmap_step(bits),
+            .Present(show) => window_present_step(bits, show),
+            .SetBuffer(has) => (if has { bits | WINDOW_STATE_BUFFER } else { bits & ~WINDOW_STATE_BUFFER }, WINDOW_ACT_NONE),
+        }
+        let mapped = (bits & WINDOW_STATE_MAPPED) != 0u32
+        let minimized = (bits & WINDOW_STATE_MINIMIZED) != 0u32
+        let in_stack = (bits & WINDOW_STATE_IN_STACK) != 0u32
+        let buffer = (bits & WINDOW_STATE_BUFFER) != 0u32
+        let drawable = (bits & WINDOW_STATE_DRAWABLE) != 0u32
+        let (expected_next, expected_acts) = match action {
+            .Map => {
+                let n = (bits & ~(WINDOW_STATE_HIDDEN | WINDOW_STATE_MINIMIZED)) |
+                    WINDOW_STATE_MAPPED |
+                    (if !mapped && !in_stack { WINDOW_STATE_IN_STACK } else { 0u32 }) |
+                    (if !mapped && buffer && !drawable { WINDOW_STATE_DRAWABLE } else { 0u32 })
+                let a = WINDOW_ACT_CONFIGURE | WINDOW_ACT_EXT_MAP |
+                    (if minimized { WINDOW_ACT_EXT_STATE } else { 0u32 }) |
+                    (if !mapped && !in_stack { WINDOW_ACT_STACK_ADD } else { 0u32 }) |
+                    (if !mapped && buffer && !drawable { WINDOW_ACT_EXPOSE } else { 0u32 })
+                (n, a)
+            },
+            .Unmap => (
+                (bits & ~(WINDOW_STATE_MAPPED | WINDOW_STATE_HIDDEN |
+                    WINDOW_STATE_DRAWABLE | WINDOW_STATE_IN_STACK)) | WINDOW_STATE_MINIMIZED,
+                WINDOW_ACT_STACK_REMOVE | WINDOW_ACT_EXT_STATE |
+                    WINDOW_ACT_DRAG_UNMAP | WINDOW_ACT_CAPTURE_GONE |
+                    WINDOW_ACT_FOCUS_CLEAR,
+            ),
+            .Present(show) => {
+                if minimized {
+                    if show { (bits, WINDOW_ACT_REJECT) }
+                    else { (bits, WINDOW_ACT_NONE) }
+                } else {
+                    let base = if show {
+                        (bits & ~(WINDOW_STATE_MAPPED | WINDOW_STATE_HIDDEN)) | WINDOW_STATE_MAPPED
+                    } else {
+                        (bits & ~(WINDOW_STATE_MAPPED | WINDOW_STATE_HIDDEN)) | WINDOW_STATE_HIDDEN
+                    }
+                    let ns = show && !in_stack
+                    let ne = show && buffer && !drawable
+                    (base |
+                        (if ns { WINDOW_STATE_IN_STACK } else { 0u32 }) |
+                        (if ne { WINDOW_STATE_DRAWABLE } else { 0u32 }),
+                     (if ns { WINDOW_ACT_STACK_ADD } else { 0u32 }) |
+                        (if ne { WINDOW_ACT_EXPOSE } else { 0u32 }) |
+                        (if !show { WINDOW_ACT_FOCUS_CLEAR } else { 0u32 }))
+                }
+            },
+            .SetBuffer(has) => (
+                if has { bits | WINDOW_STATE_BUFFER } else { bits & ~WINDOW_STATE_BUFFER },
+                WINDOW_ACT_NONE,
+            ),
+        }
+        let structural = ((actual_next & WINDOW_STATE_MAPPED) != 0u32 &&
+            (actual_next & WINDOW_STATE_HIDDEN) != 0u32) ||
+            ((actual_next & WINDOW_STATE_MINIMIZED) != 0u32 &&
+             (actual_next & (WINDOW_STATE_MAPPED | WINDOW_STATE_HIDDEN)) != 0u32)
+        let mismatch = actual_next != expected_next || actual_acts != expected_acts || structural
+        .Some(WindowVisibilityModelState {
+            bits: expected_next,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: WindowVisibilityModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.bits > 63u32 {
+            broken.push(verify.FailureId.invariant(
+                "window_visibility", verify.FailureKind.Custom("map-present-minimize"),
+            ))
+        }
+    }
+}
+
+test "window map unmap presentation and minimize state machine" {
+    let spec = verify.spec<WindowVisibilityModel, WindowVisibilityModelState, WindowVisibilityAction>(
+        WindowVisibilityModel {},
+    )
+    let space = spec.explore(.{ name: "window_visibility" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    let (n1, a1) = window_map_step(WINDOW_STATE_BUFFER)
+    assert (n1 & WINDOW_STATE_MAPPED) != 0u32
+    assert (n1 & WINDOW_STATE_IN_STACK) != 0u32
+    assert (n1 & WINDOW_STATE_DRAWABLE) != 0u32
+    assert (a1 & WINDOW_ACT_EXPOSE) != 0u32 && (a1 & WINDOW_ACT_STACK_ADD) != 0u32
+    let (n2, a2) = window_present_step(n1, false)
+    assert (n2 & WINDOW_STATE_HIDDEN) != 0u32 && (n2 & WINDOW_STATE_MAPPED) == 0u32
+    assert (a2 & WINDOW_ACT_FOCUS_CLEAR) != 0u32
+    let (n3, a3) = window_unmap_step(n2)
+    assert (n3 & WINDOW_STATE_MINIMIZED) != 0u32
+    assert (n3 & (WINDOW_STATE_MAPPED | WINDOW_STATE_HIDDEN | WINDOW_STATE_IN_STACK)) == 0u32
+    assert (a3 & (WINDOW_ACT_STACK_REMOVE | WINDOW_ACT_EXT_STATE |
+        WINDOW_ACT_DRAG_UNMAP | WINDOW_ACT_CAPTURE_GONE | WINDOW_ACT_FOCUS_CLEAR)) ==
+        (WINDOW_ACT_STACK_REMOVE | WINDOW_ACT_EXT_STATE |
+         WINDOW_ACT_DRAG_UNMAP | WINDOW_ACT_CAPTURE_GONE | WINDOW_ACT_FOCUS_CLEAR)
+    let (n4, a4) = window_present_step(n3, true)
+    assert n4 == n3 && a4 == WINDOW_ACT_REJECT
+    let (n5, a5) = window_present_step(n3, false)
+    assert n5 == n3 && a5 == WINDOW_ACT_NONE
+    let (n6, a6) = window_map_step(n3 | WINDOW_STATE_BUFFER)
+    assert (n6 & WINDOW_STATE_MINIMIZED) == 0u32 && (n6 & WINDOW_STATE_MAPPED) != 0u32
+    assert (a6 & WINDOW_ACT_EXT_STATE) != 0u32 && (a6 & WINDOW_ACT_EXPOSE) != 0u32
+}
