@@ -16,6 +16,11 @@
 #include "pointer-gestures-unstable-v1-server-protocol.h"
 #include "pointer-gestures-unstable-v1-client-protocol.h"
 
+/* Delivery policy is shared with backend/gestures.blood. */
+extern int32_t wmwl_gesture_deliver(uint32_t object_kind, uint32_t event_kind,
+                                    uint32_t version, uint32_t pointer_alive,
+                                    uint32_t focus_alive, uint32_t same_client);
+
 enum {
     GEST_SWIPE = 0,
     GEST_PINCH,
@@ -41,6 +46,22 @@ typedef struct GestureState {
 } GestureState;
 
 static GestureState g_gest;
+
+static int gesture_obj_deliver(WmwlGestureObj *obj, int event_kind) {
+    if (obj == NULL || obj->resource == NULL) return 0;
+    WmwlPtr *ptr = obj->ptr;
+    uint32_t pointer_alive = ptr != NULL ? 1u : 0u;
+    WmwlSurface *focused = ptr != NULL ? ptr->focused : NULL;
+    uint32_t focus_alive = focused != NULL && focused->resource != NULL ? 1u : 0u;
+    uint32_t same_client = 0u;
+    if (focus_alive != 0u &&
+        wl_resource_get_client(obj->resource) == surface_client(focused)) {
+        same_client = 1u;
+    }
+    return wmwl_gesture_deliver((uint32_t)obj->kind, (uint32_t)event_kind,
+                                wl_resource_get_version(obj->resource),
+                                pointer_alive, focus_alive, same_client) != 0;
+}
 
 /* --- gesture objects ------------------------------------------------------ */
 
@@ -126,12 +147,10 @@ static void gestures_bind(struct wl_client *client, void *data, uint32_t version
 
 /* --- forwarding to inner clients ----------------------------------------- */
 
-static void gesture_send_swipe_begin(WmwlHost *h, const WmwlGestureObj *obj, uint32_t time,
+static void gesture_send_swipe_begin(WmwlHost *h, WmwlGestureObj *obj, uint32_t time,
                                      uint32_t fingers) {
-    struct wl_resource *focused = (obj->ptr != NULL && obj->ptr->focused != NULL)
-        ? obj->ptr->focused->resource : NULL;
-    if (obj->ptr == NULL || obj->ptr->focused == NULL || focused == NULL) return;
-    if (wl_resource_get_client(obj->resource) != surface_client(obj->ptr->focused)) return;
+    if (!gesture_obj_deliver(obj, GEST_SWIPE)) return;
+    struct wl_resource *focused = obj->ptr->focused->resource;
     uint32_t serial = wl_display_next_serial(h->display);
     zwp_pointer_gesture_swipe_v1_send_begin(obj->resource, serial, time, focused, fingers);
 }
@@ -140,7 +159,7 @@ void host_gesture_swipe_begin(WmwlHost *h, uint32_t time, uint32_t fingers) {
     if (h == NULL) return;
     WmwlGestureObj *obj;
     wl_list_for_each(obj, &g_gest.objs, link) {
-        if (obj->kind != GEST_SWIPE || obj->ptr == NULL || obj->ptr->focused == NULL) continue;
+        if (!gesture_obj_deliver(obj, GEST_SWIPE)) continue;
         gesture_send_swipe_begin(h, obj, time, fingers);
     }
 }
@@ -149,8 +168,7 @@ void host_gesture_swipe_update(WmwlHost *h, uint32_t time, wl_fixed_t dx, wl_fix
     if (h == NULL) return;
     WmwlGestureObj *obj;
     wl_list_for_each(obj, &g_gest.objs, link) {
-        if (obj->kind != GEST_SWIPE || obj->ptr == NULL || obj->ptr->focused == NULL) continue;
-        if (wl_resource_get_client(obj->resource) != surface_client(obj->ptr->focused)) continue;
+        if (!gesture_obj_deliver(obj, GEST_SWIPE)) continue;
         zwp_pointer_gesture_swipe_v1_send_update(obj->resource, time, dx, dy);
     }
 }
@@ -159,8 +177,7 @@ void host_gesture_swipe_end(WmwlHost *h, uint32_t time, int cancelled) {
     if (h == NULL) return;
     WmwlGestureObj *obj;
     wl_list_for_each(obj, &g_gest.objs, link) {
-        if (obj->kind != GEST_SWIPE || obj->ptr == NULL || obj->ptr->focused == NULL) continue;
-        if (wl_resource_get_client(obj->resource) != surface_client(obj->ptr->focused)) continue;
+        if (!gesture_obj_deliver(obj, GEST_SWIPE)) continue;
         uint32_t serial = wl_display_next_serial(h->display);
         zwp_pointer_gesture_swipe_v1_send_end(obj->resource, serial, time, cancelled != 0 ? 1 : 0);
     }
@@ -170,8 +187,7 @@ void host_gesture_pinch_begin(WmwlHost *h, uint32_t time, uint32_t fingers) {
     if (h == NULL) return;
     WmwlGestureObj *obj;
     wl_list_for_each(obj, &g_gest.objs, link) {
-        if (obj->kind != GEST_PINCH || obj->ptr == NULL || obj->ptr->focused == NULL) continue;
-        if (wl_resource_get_client(obj->resource) != surface_client(obj->ptr->focused)) continue;
+        if (!gesture_obj_deliver(obj, GEST_PINCH)) continue;
         uint32_t serial = wl_display_next_serial(h->display);
         zwp_pointer_gesture_pinch_v1_send_begin(obj->resource, serial, time,
                                                obj->ptr->focused->resource, fingers);
@@ -183,8 +199,7 @@ void host_gesture_pinch_update(WmwlHost *h, uint32_t time, wl_fixed_t dx, wl_fix
     if (h == NULL) return;
     WmwlGestureObj *obj;
     wl_list_for_each(obj, &g_gest.objs, link) {
-        if (obj->kind != GEST_PINCH || obj->ptr == NULL || obj->ptr->focused == NULL) continue;
-        if (wl_resource_get_client(obj->resource) != surface_client(obj->ptr->focused)) continue;
+        if (!gesture_obj_deliver(obj, GEST_PINCH)) continue;
         zwp_pointer_gesture_pinch_v1_send_update(obj->resource, time, dx, dy, scale, rotation);
     }
 }
@@ -193,8 +208,7 @@ void host_gesture_pinch_end(WmwlHost *h, uint32_t time, int cancelled) {
     if (h == NULL) return;
     WmwlGestureObj *obj;
     wl_list_for_each(obj, &g_gest.objs, link) {
-        if (obj->kind != GEST_PINCH || obj->ptr == NULL || obj->ptr->focused == NULL) continue;
-        if (wl_resource_get_client(obj->resource) != surface_client(obj->ptr->focused)) continue;
+        if (!gesture_obj_deliver(obj, GEST_PINCH)) continue;
         uint32_t serial = wl_display_next_serial(h->display);
         zwp_pointer_gesture_pinch_v1_send_end(obj->resource, serial, time, cancelled != 0 ? 1 : 0);
     }
@@ -204,9 +218,7 @@ void host_gesture_hold_begin(WmwlHost *h, uint32_t time, uint32_t fingers) {
     if (h == NULL) return;
     WmwlGestureObj *obj;
     wl_list_for_each(obj, &g_gest.objs, link) {
-        if (obj->kind != GEST_HOLD || obj->ptr == NULL || obj->ptr->focused == NULL) continue;
-        if (wl_resource_get_version(obj->resource) < 3) continue;
-        if (wl_resource_get_client(obj->resource) != surface_client(obj->ptr->focused)) continue;
+        if (!gesture_obj_deliver(obj, GEST_HOLD)) continue;
         uint32_t serial = wl_display_next_serial(h->display);
         zwp_pointer_gesture_hold_v1_send_begin(obj->resource, serial, time,
                                               obj->ptr->focused->resource, fingers);
@@ -217,9 +229,7 @@ void host_gesture_hold_end(WmwlHost *h, uint32_t time, int cancelled) {
     if (h == NULL) return;
     WmwlGestureObj *obj;
     wl_list_for_each(obj, &g_gest.objs, link) {
-        if (obj->kind != GEST_HOLD || obj->ptr == NULL || obj->ptr->focused == NULL) continue;
-        if (wl_resource_get_version(obj->resource) < 3) continue;
-        if (wl_resource_get_client(obj->resource) != surface_client(obj->ptr->focused)) continue;
+        if (!gesture_obj_deliver(obj, GEST_HOLD)) continue;
         uint32_t serial = wl_display_next_serial(h->display);
         zwp_pointer_gesture_hold_v1_send_end(obj->resource, serial, time, cancelled != 0 ? 1 : 0);
     }

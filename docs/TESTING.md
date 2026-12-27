@@ -123,6 +123,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `LeaseLifecycleModel` | Grant, deny, seat-loss revoke and destroy actions | Granted flag and nonzero lessee id; no kernel call timing |
 | `OutputConfigModel` | Valid, invalid, disable and test head configurations | Six head patterns, one output state; host resource sync stays in C |
 | `ForeignHandleModel` | Announce, props, state, unmap, manager teardown and destroy | Two manager slots per surface; live wl_resource lifetime stays in C |
+| `GestureModel` | Pointer gesture kind, version, focus and client ownership | One gesture object; parent/libinput forwarding stays in C |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |
