@@ -11,6 +11,25 @@
 #include <dbus/dbus.h>
 #include <time.h>
 
+/* Blood-owned X11 host policy hooks (backend/x11_host_policy.blood). */
+typedef struct X11LidCacheC {
+    int32_t cached;
+    uint64_t checked_ms;
+} X11LidCacheC;
+_Static_assert(sizeof(X11LidCacheC) == 16u, "X11LidCacheC layout");
+extern WmOutput wm_x11_build_output(const uint8_t *name, size_t name_len,
+    int32_t connected, int32_t has_crtc, int32_t x, int32_t y, int32_t w,
+    int32_t h, uint32_t rotation, uint32_t refresh_milli, int32_t primary);
+extern WmRandrOutput wm_x11_build_randr_output(const uint8_t *name,
+    size_t name_len, uint32_t output, int32_t connected, uint32_t crtc,
+    int32_t has_crtc, int32_t x, int32_t y, uint32_t w, uint32_t h,
+    uint32_t mode, uint32_t rotation, uint32_t rotations,
+    uint32_t refresh_milli);
+extern int64_t wm_x11_free_crtc(const uint8_t *used, size_t used_len,
+                                const uint32_t *crtcs, size_t crtcs_len);
+extern int32_t wm_x11_lid_cache_prepare(X11LidCacheC *cache, uint64_t now);
+extern void wm_x11_lid_cache_store(X11LidCacheC *cache, int32_t value);
+
 /* ------------------------------------------------------------------------- */
 /* RandR outputs                                                              */
 /* ------------------------------------------------------------------------- */
@@ -100,28 +119,27 @@ uint32_t wm_outputs(uint64_t handle, WmOutput *out, size_t out_len) {
     uint32_t limit = total < (uint32_t)out_len ? total : (uint32_t)out_len;
     for (uint32_t i = 0; i < limit; i++) {
         if (infos[i] == NULL) continue;
-        WmOutput *o = &out[filled];
-        memset(o, 0, sizeof *o);
-        uint32_t name_len = infos[i]->name_len;
-        if (name_len > 31) name_len = 31;
-        const uint8_t *name = xcb_randr_get_output_info_name(infos[i]);
-        for (uint32_t j = 0; j < name_len; j++) o->name[j] = name[j];
-        o->connected = infos[i]->connection == XCB_RANDR_CONNECTION_CONNECTED ? 1 : 0;
-        if (crtc_replies[i] != NULL) {
-            o->x = crtc_replies[i]->x;
-            o->y = crtc_replies[i]->y;
-            o->w = (int32_t)crtc_replies[i]->width;
-            o->h = (int32_t)crtc_replies[i]->height;
-            o->active = o->connected ? 1 : 0;
-            o->rotation = crtc_replies[i]->rotation;
+        int has_crtc = crtc_replies[i] != NULL;
+        int32_t ox = 0, oy = 0, ow = 0, oh = 0;
+        uint32_t rotation = 0, refresh = 0;
+        if (has_crtc) {
+            ox = crtc_replies[i]->x;
+            oy = crtc_replies[i]->y;
+            ow = (int32_t)crtc_replies[i]->width;
+            oh = (int32_t)crtc_replies[i]->height;
+            rotation = crtc_replies[i]->rotation;
             for (int mi = 0; mi < mode_count; mi++) {
                 if (modes[mi].id == crtc_replies[i]->mode) {
-                    o->refresh_milli = mode_refresh_milli(&modes[mi]);
+                    refresh = mode_refresh_milli(&modes[mi]);
                     break;
                 }
             }
         }
-        if (primary != NULL && primary->output == outputs[i]) o->primary = 1;
+        int connected = infos[i]->connection == XCB_RANDR_CONNECTION_CONNECTED;
+        int primary_match = primary != NULL && primary->output == outputs[i];
+        out[filled] = wm_x11_build_output(
+            xcb_randr_get_output_info_name(infos[i]), infos[i]->name_len,
+            connected, has_crtc, ox, oy, ow, oh, rotation, refresh, primary_match);
         filled++;
     }
 
@@ -214,42 +232,38 @@ uint32_t wm_randr_outputs(uint64_t handle, WmRandrOutput *out, size_t out_len) {
     uint32_t limit = total < (uint32_t)out_len ? total : (uint32_t)out_len;
     for (uint32_t i = 0; i < limit; i++) {
         if (infos[i] == NULL) continue;
-        WmRandrOutput *o = &out[filled];
-        memset(o, 0, sizeof *o);
-        uint32_t name_len = infos[i]->name_len;
-        if (name_len > 31) name_len = 31;
-        const uint8_t *name = xcb_randr_get_output_info_name(infos[i]);
-        for (uint32_t j = 0; j < name_len; j++) o->name[j] = name[j];
-        o->output = outputs[i];
-        o->connected = infos[i]->connection == XCB_RANDR_CONNECTION_CONNECTED ? 1 : 0;
-        o->crtc = infos[i]->crtc;
-        o->mode = XCB_NONE;
-        o->rotation = XCB_RANDR_ROTATION_ROTATE_0;
-        if (crtc_replies[i] != NULL) {
-            o->x = crtc_replies[i]->x;
-            o->y = crtc_replies[i]->y;
-            o->w = crtc_replies[i]->width;
-            o->h = crtc_replies[i]->height;
-            o->mode = crtc_replies[i]->mode;
-            o->rotation = crtc_replies[i]->rotation;
-            o->rotations = crtc_replies[i]->rotations;
+        int has_crtc = crtc_replies[i] != NULL;
+        uint32_t crtc_id = infos[i]->crtc;
+        int32_t ox = 0, oy = 0;
+        uint32_t ow = 0, oh = 0, mode = 0, rotation = 0, rotations = 0, refresh = 0;
+        if (has_crtc) {
+            ox = crtc_replies[i]->x;
+            oy = crtc_replies[i]->y;
+            ow = crtc_replies[i]->width;
+            oh = crtc_replies[i]->height;
+            mode = crtc_replies[i]->mode;
+            rotation = crtc_replies[i]->rotation;
+            rotations = crtc_replies[i]->rotations;
             for (int mi = 0; mi < mode_count; mi++) {
                 if (modes[mi].id == crtc_replies[i]->mode) {
-                    o->refresh_milli = mode_refresh_milli(&modes[mi]);
+                    refresh = mode_refresh_milli(&modes[mi]);
                     break;
                 }
             }
-            o->active = o->connected ? 1 : 0;
         } else if (infos[i]->crtc == XCB_NONE) {
             /* Head without a CRTC: offer a free one so it can be enabled. */
-            for (int c = 0; c < crtc_count; c++) {
-                if (!crtc_used[c]) {
-                    crtc_used[c] = 1;
-                    o->crtc = crtcs[c];
-                    break;
-                }
+            int64_t idx = wm_x11_free_crtc(crtc_used, (size_t)crtc_count,
+                                           crtcs, (size_t)crtc_count);
+            if (idx >= 0 && idx < (int64_t)crtc_count) {
+                crtc_used[idx] = 1;
+                crtc_id = crtcs[idx];
             }
         }
+        int connected = infos[i]->connection == XCB_RANDR_CONNECTION_CONNECTED;
+        out[filled] = wm_x11_build_randr_output(
+            xcb_randr_get_output_info_name(infos[i]), infos[i]->name_len,
+            outputs[i], connected, crtc_id, has_crtc,
+            ox, oy, ow, oh, mode, rotation, rotations, refresh);
         filled++;
     }
 
@@ -374,13 +388,11 @@ static uint64_t lid_monotonic_ms(void) {
  * poll loop can cheaply notice a lid transition without spawning a thread.
  * Returns -1 when no system bus/UPower property is reachable. */
 int32_t wm_lid_state(void) {
-    static int cached = -1;
-    static uint64_t checked_ms = 0;
+    static X11LidCacheC lid_cache = { -1, 0 };
     uint64_t now = lid_monotonic_ms();
-    if (checked_ms != 0 && now >= checked_ms && now - checked_ms < 500u) {
-        return cached;
+    if (wm_x11_lid_cache_prepare(&lid_cache, now) != 0) {
+        return lid_cache.cached;
     }
-    checked_ms = now;
     int state = -1;
     DBusError err;
     dbus_error_init(&err);
@@ -418,6 +430,6 @@ int32_t wm_lid_state(void) {
         dbus_connection_unref(conn);
     }
     dbus_error_free(&err);
-    cached = state;
+    wm_x11_lid_cache_store(&lid_cache, state);
     return state;
 }

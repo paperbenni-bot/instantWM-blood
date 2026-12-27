@@ -8,6 +8,23 @@
 #include "x11_host.h"
 #include "host_text_util.h"
 
+/* Blood-owned X11 host policy hooks (backend/x11_host_policy.blood). */
+typedef struct X11RenderColor {
+    uint16_t red, green, blue, alpha;
+} X11RenderColor;
+extern X11RenderColor wm_x11_render_color(uint32_t argb);
+extern int32_t wm_x11_text_clip_allows(int32_t pen_delta, int32_t advance,
+                                       int32_t clip_w);
+extern int32_t wm_x11_image_fits(uint64_t rgba_len, int32_t x, int32_t y,
+                                 int32_t w, int32_t h, int32_t surface_w,
+                                 int32_t surface_h);
+extern int32_t wm_x11_font_capacity_ok(int32_t count);
+extern int32_t wm_x11_font_loaded_match(uint32_t role_mask,
+                                        uint32_t coverage_mask, int32_t count);
+extern int32_t wm_x11_font_base_index(uint32_t role_mask, int32_t count);
+extern int32_t wm_x11_font_anchor_index(uint32_t role_mask,
+                                        uint32_t pattern_mask, int32_t count);
+
 /* Text decoding (UTF-8 policy, icon roles and the nomatch FIFO) is shared
  * with the Wayland rasterizer: see host_text_util.h. */
 
@@ -17,7 +34,7 @@
 
 static int font_append(XftFont *xfont, FcPattern *pattern, int owns_pattern,
                        uint32_t role) {
-    if (xfont == NULL || g_host.font_count >= WM_MAX_FONTS) return -1;
+    if (xfont == NULL || !wm_x11_font_capacity_ok(g_host.font_count)) return -1;
     int idx = g_host.font_count++;
     WmFont *f = &g_host.fonts[idx];
     f->xfont = xfont;
@@ -75,38 +92,29 @@ int32_t wm_fonts_load(const uint8_t *text_family, size_t text_family_len,
 static int font_for_cp(uint32_t cp) {
     if (g_host.font_count == 0) return -1;
     uint32_t role = host_role_for_cp(cp);
-    for (int i = 0; i < g_host.font_count; i++) {
-        if (g_host.fonts[i].role == role &&
-            XftCharExists(g_host.dpy, g_host.fonts[i].xfont, cp)) {
-            return i;
-        }
-    }
-    int base = -1;
-    for (int i = 0; i < g_host.font_count; i++) {
+    uint32_t role_mask = 0u;
+    uint32_t coverage_mask = 0u;
+    for (int i = 0; i < g_host.font_count && i < WM_MAX_FONTS; i++) {
         if (g_host.fonts[i].role == role) {
-            base = i;
-            break;
-        }
-    }
-    if (base < 0) base = 0;
-    if (host_nomatch_contains(g_host.nomatches, g_host.nomatch_count, cp)) return base;
-
-    /* Fontconfig fallback, mirroring the Rust DrawContext::font_for_char. */
-    int anchor = -1;
-    for (int i = 0; i < g_host.font_count; i++) {
-        if (g_host.fonts[i].role == role && g_host.fonts[i].pattern != NULL) {
-            anchor = i;
-            break;
-        }
-    }
-    if (anchor < 0) {
-        for (int i = 0; i < g_host.font_count; i++) {
-            if (g_host.fonts[i].pattern != NULL) {
-                anchor = i;
+            role_mask |= (1u << i);
+            if (coverage_mask == 0u && XftCharExists(g_host.dpy, g_host.fonts[i].xfont, cp)) {
+                coverage_mask |= (1u << i);
                 break;
             }
         }
     }
+    int match = wm_x11_font_loaded_match(role_mask, coverage_mask, g_host.font_count);
+    if (match >= 0) return match;
+    int base = wm_x11_font_base_index(role_mask, g_host.font_count);
+    if (base < 0) return -1;
+    if (host_nomatch_contains(g_host.nomatches, g_host.nomatch_count, cp)) return base;
+
+    /* Fontconfig fallback, mirroring the Rust DrawContext::font_for_char. */
+    uint32_t pattern_mask = 0u;
+    for (int i = 0; i < g_host.font_count && i < WM_MAX_FONTS; i++) {
+        if (g_host.fonts[i].pattern != NULL) pattern_mask |= (1u << i);
+    }
+    int anchor = wm_x11_font_anchor_index(role_mask, pattern_mask, g_host.font_count);
     if (anchor >= 0) {
         FcCharSet *charset = FcCharSetCreate();
         if (charset != NULL) {
@@ -144,19 +152,23 @@ static int font_for_cp(uint32_t cp) {
     return base;
 }
 
+static int font_role_base(uint32_t role) {
+    uint32_t role_mask = 0u;
+    for (int i = 0; i < g_host.font_count && i < WM_MAX_FONTS; i++) {
+        if (g_host.fonts[i].role == role) role_mask |= (1u << i);
+    }
+    return wm_x11_font_base_index(role_mask, g_host.font_count);
+}
+
 /* Line height of the first face for `role` (0 when not loaded). */
 int32_t wm_font_height(uint32_t role) {
-    for (int i = 0; i < g_host.font_count; i++) {
-        if (g_host.fonts[i].role == role) return g_host.fonts[i].height;
-    }
-    return g_host.font_count > 0 ? g_host.fonts[0].height : 0;
+    int idx = font_role_base(role);
+    return idx >= 0 ? g_host.fonts[idx].height : 0;
 }
 
 int32_t wm_font_ascent(uint32_t role) {
-    for (int i = 0; i < g_host.font_count; i++) {
-        if (g_host.fonts[i].role == role) return g_host.fonts[i].ascent;
-    }
-    return g_host.font_count > 0 ? g_host.fonts[0].ascent : 0;
+    int idx = font_role_base(role);
+    return idx >= 0 ? g_host.fonts[idx].ascent : 0;
 }
 
 /* Advance width of a scalar in `font`. */
@@ -240,15 +252,12 @@ int32_t wm_draw_begin(uint64_t win, int32_t w, int32_t h) {
 }
 
 static XRenderColor render_color(uint32_t argb) {
-    uint32_t a = (argb >> 24) & 0xFF;
-    uint32_t r = ((argb >> 16) & 0xFF) * a / 255;
-    uint32_t g = ((argb >> 8) & 0xFF) * a / 255;
-    uint32_t b = (argb & 0xFF) * a / 255;
+    X11RenderColor p = wm_x11_render_color(argb);
     XRenderColor c;
-    c.red = (unsigned short)(r * 0x101);
-    c.green = (unsigned short)(g * 0x101);
-    c.blue = (unsigned short)(b * 0x101);
-    c.alpha = (unsigned short)(a * 0x101);
+    c.red = p.red;
+    c.green = p.green;
+    c.blue = p.blue;
+    c.alpha = p.alpha;
     return c;
 }
 
@@ -285,7 +294,7 @@ int32_t wm_draw_text(int32_t x, int32_t baseline, const uint8_t *text, size_t te
         if (fi < 0) break;
         WmFont *font = &g_host.fonts[fi];
         uint32_t adv = glyph_advance(font->xfont, text + at, n);
-        if (clip_w > 0 && pen - x + (int32_t)adv > clip_w) break;
+        if (!wm_x11_text_clip_allows(pen - x, (int32_t)adv, clip_w)) break;
         XftDrawStringUtf8(g_host.xft_draw, &color, font->xfont, pen, baseline, text + at, n);
         pen += (int32_t)adv;
         at += n;
@@ -320,9 +329,8 @@ static unsigned channel_shift(unsigned long mask) {
 int32_t wm_draw_image(const uint8_t *rgba, size_t rgba_len, int32_t x, int32_t y,
                       int32_t w, int32_t h) {
     if (g_host.dpy == NULL || g_host.drawable == 0 || rgba == NULL) return 0;
-    if (w <= 0 || h <= 0) return 0;
-    if (rgba_len < (size_t)w * (size_t)h * 4u) return 0;
-    if (x < 0 || y < 0 || x + w > g_host.draw_w || y + h > g_host.draw_h) return 0;
+    if (!wm_x11_image_fits((uint64_t)rgba_len, x, y, w, h,
+                           g_host.draw_w, g_host.draw_h)) return 0;
     XImage *img = XGetImage(g_host.dpy, g_host.drawable, x, y, (unsigned)w, (unsigned)h,
                             AllPlanes, ZPixmap);
     if (img == NULL) return 0;

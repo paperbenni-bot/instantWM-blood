@@ -125,6 +125,63 @@ typedef struct TrayCState {
 
 _Static_assert(sizeof(TrayCState) == 560, "TrayCState layout");
 
+/* Blood-owned tray bridge policy/state hooks (backend/x11_host_policy.blood
+ * and systray.blood). The struct layouts mirror X11TrayBarC/X11TrayBridgeC
+ * there field for field. */
+typedef struct X11TrayBarC {
+    uint32_t win;
+    int32_t x, y, w, h;
+    uint8_t mapped;
+    uint8_t pad[3];
+} X11TrayBarC;
+
+typedef struct X11TrayBridgeC {
+    int32_t enabled;
+    int32_t spacing;
+    uint32_t bar_count;
+    uint32_t active_bar;
+    uint32_t target_bar;
+    X11TrayBarC bars[16];
+} X11TrayBridgeC;
+
+_Static_assert(sizeof(X11TrayBarC) == 24, "X11TrayBarC layout");
+_Static_assert(sizeof(X11TrayBridgeC) == 404, "X11TrayBridgeC layout");
+
+extern void wm_x11_tray_bridge_reset(X11TrayBridgeC *st);
+extern int32_t wm_x11_tray_bridge_configure(X11TrayBridgeC *st, int32_t show,
+                                            int32_t spacing);
+extern int32_t wm_x11_tray_bridge_track_bar(X11TrayBridgeC *st, uint32_t win,
+                                            int32_t x, int32_t y, int32_t w,
+                                            int32_t h);
+extern int32_t wm_x11_tray_bridge_set_target(X11TrayBridgeC *st, uint32_t win);
+extern int32_t wm_x11_tray_bridge_configure_bar(X11TrayBridgeC *st, uint32_t win,
+                                                int32_t x, int32_t y, int32_t w,
+                                                int32_t h);
+extern int32_t wm_x11_tray_bridge_set_mapped(X11TrayBridgeC *st, uint32_t win,
+                                             int32_t mapped);
+extern int32_t wm_x11_tray_bridge_find_bar(const X11TrayBridgeC *st,
+                                           uint32_t win);
+extern int32_t wm_x11_tray_bar_create_matches(int32_t parent_is_root,
+                                              uint32_t value_mask,
+                                              uint32_t event_mask,
+                                              int32_t width, int32_t height);
+extern uint32_t wm_x11_tray_event_kind(uint32_t xcb_type);
+extern int32_t wm_tray_c_has_icon(const TrayCState *st, uint32_t win);
+
+/* Event kinds mirror TRAY_C_EV_* in backend/systray.blood; the raw XCB
+ * event-type -> kind table lives in x11_tray_event_kind (Blood). */
+enum {
+    TRAY_KIND_CLIENT_MESSAGE = 1,
+    TRAY_KIND_PROPERTY = 2,
+    TRAY_KIND_CONFIGURE_REQUEST = 3,
+    TRAY_KIND_DESTROY = 4,
+    TRAY_KIND_UNMAP = 5,
+    TRAY_KIND_MAP_REQUEST = 6,
+    TRAY_KIND_BUTTON_PRESS = 7,
+    TRAY_KIND_BUTTON_RELEASE = 8,
+    TRAY_KIND_RESIZE_REQUEST = 9,
+};
+
 extern int32_t wm_tray_c_start(TrayCState *st, uint32_t root, int32_t bar_h,
                                int32_t padding, uint32_t bg);
 extern int32_t wm_tray_c_bar(TrayCState *st, uint32_t win, int32_t x, int32_t y,
@@ -135,21 +192,10 @@ extern int32_t wm_tray_c_event(TrayCState *st, uint32_t kind, uint32_t win,
                                int64_t d1, int64_t d2, int64_t d3, int64_t d4);
 extern int32_t wm_tray_c_width(TrayCState *st);
 
-typedef struct TrayBarC {
-    uint32_t win;
-    int32_t x, y, w, h;
-    uint8_t mapped;
-} TrayBarC;
-
 static TrayCState g_tray_state;
 static xcb_connection_t *g_tray_conn;
 static int g_tray_ensuring;
-static int g_tray_enabled = 1;
-static int32_t g_tray_spacing = 0;
-static TrayBarC g_tray_bars[16];
-static int g_tray_bar_count;
-static uint32_t g_tray_active_bar;
-static uint32_t g_tray_target_bar;
+static X11TrayBridgeC g_tray_bridge = { .enabled = 1 };
 
 static void tray_load_real(void **slot, const char *name) {
     if (*slot == NULL) *slot = dlsym(RTLD_NEXT, name);
@@ -157,80 +203,42 @@ static void tray_load_real(void **slot, const char *name) {
 
 static void tray_reset_state(xcb_connection_t *c) {
     memset(&g_tray_state, 0, sizeof g_tray_state);
-    memset(g_tray_bars, 0, sizeof g_tray_bars);
-    g_tray_bar_count = 0;
-    g_tray_active_bar = 0;
-    g_tray_target_bar = 0;
+    wm_x11_tray_bridge_reset(&g_tray_bridge);
     g_tray_conn = c;
 }
 
-static int tray_bar_index(uint32_t win) {
-    for (int i = 0; i < g_tray_bar_count; i++) {
-        if (g_tray_bars[i].win == win) return i;
-    }
-    return -1;
-}
-
 static void tray_sync_active_bar(uint32_t win) {
-    if (!g_tray_enabled) return;
-    if (g_tray_state.tray_win == 0u || g_tray_active_bar != win) return;
-    int idx = tray_bar_index(win);
-    if (idx < 0) return;
-    TrayBarC *b = &g_tray_bars[idx];
+    if (g_tray_bridge.enabled == 0) return;
+    if (g_tray_state.tray_win == 0u || g_tray_bridge.active_bar != win) return;
+    int32_t idx = wm_x11_tray_bridge_find_bar(&g_tray_bridge, win);
+    if (idx < 0 || idx >= 16) return;
+    const X11TrayBarC *b = &g_tray_bridge.bars[idx];
     (void)wm_tray_c_bar(&g_tray_state, win, b->x, b->y, b->w, b->h,
                         b->mapped ? 1 : 0);
 }
 
 static void tray_ensure_started(void) {
-    if (!host_ready() || g_tray_ensuring || !g_tray_enabled) return;
+    if (!host_ready() || g_tray_ensuring || g_tray_bridge.enabled == 0) return;
     if (g_tray_state.tray_win != 0u) return;
     if (g_tray_conn != g_host.conn) tray_reset_state(g_host.conn);
     g_tray_ensuring = 1;
-    (void)wm_tray_c_start(&g_tray_state, g_host.root, 24, g_tray_spacing, 0x1E1E2Eu);
+    (void)wm_tray_c_start(&g_tray_state, g_host.root, 24, g_tray_bridge.spacing,
+                          0x1E1E2Eu);
     g_tray_ensuring = 0;
-    if (g_tray_state.tray_win != 0u && g_tray_active_bar != 0u) {
-        tray_sync_active_bar(g_tray_active_bar);
+    if (g_tray_state.tray_win != 0u && g_tray_bridge.active_bar != 0u) {
+        tray_sync_active_bar(g_tray_bridge.active_bar);
     }
 }
 
 static void tray_track_bar(uint32_t win, int32_t x, int32_t y, int32_t w, int32_t h) {
     if (!host_ready()) return;
     if (g_tray_conn != g_host.conn) tray_reset_state(g_host.conn);
-    int idx = tray_bar_index(win);
-    if (idx < 0) {
-        if (g_tray_bar_count >= 16) return;
-        idx = g_tray_bar_count++;
-        memset(&g_tray_bars[idx], 0, sizeof g_tray_bars[idx]);
-        g_tray_bars[idx].win = win;
-    }
-    TrayBarC *b = &g_tray_bars[idx];
-    b->x = x;
-    b->y = y;
-    b->w = w;
-    b->h = h;
-    if (g_tray_target_bar == win) {
-        g_tray_active_bar = win;
-    } else if (g_tray_active_bar == 0u || g_tray_target_bar == 0u) {
-        if (g_tray_active_bar == 0u) {
-            g_tray_active_bar = win;
-        } else if (g_tray_active_bar != win) {
-            int ai = tray_bar_index(g_tray_active_bar);
-            if (ai < 0 || y < g_tray_bars[ai].y) {
-                g_tray_active_bar = win;
-            }
-        }
-    }
-    tray_sync_active_bar(g_tray_active_bar);
+    if (wm_x11_tray_bridge_track_bar(&g_tray_bridge, win, x, y, w, h) == 0) return;
+    tray_sync_active_bar(g_tray_bridge.active_bar);
 }
 
 static int tray_is_icon(uint32_t win) {
-    if (win == 0u) return 0;
-    uint32_t n = g_tray_state.count;
-    if (n > 32u) n = 32u;
-    for (uint32_t i = 0; i < n; i++) {
-        if (g_tray_state.icons[i].win == win) return 1;
-    }
-    return 0;
+    return wm_tray_c_has_icon(&g_tray_state, win) != 0;
 }
 
 static void tray_forward_button(xcb_connection_t *c, xcb_generic_event_t *raw,
@@ -259,13 +267,14 @@ static void tray_forward_button(xcb_connection_t *c, xcb_generic_event_t *raw,
 /* Return 1 when the raw event was consumed by the tray. */
 static int tray_inspect_event(xcb_connection_t *c, xcb_generic_event_t *raw) {
     if (!host_ready() || c != g_host.conn || raw == NULL) return 0;
-    if (!g_tray_enabled) return 0;
+    if (g_tray_bridge.enabled == 0) return 0;
     uint8_t type = raw->response_type & 0x7Fu;
-    switch (type) {
-        case XCB_CLIENT_MESSAGE: {
+    uint32_t kind = wm_x11_tray_event_kind((uint32_t)type);
+    switch (kind) {
+        case TRAY_KIND_CLIENT_MESSAGE: {
             xcb_client_message_event_t *e = (xcb_client_message_event_t *)raw;
             int32_t r = wm_tray_c_event(
-                &g_tray_state, 1u, (uint32_t)e->window, (uint64_t)e->type,
+                &g_tray_state, kind, (uint32_t)e->window, (uint64_t)e->type,
                 0, 0, 0, 0, 0, 0,
                 (int64_t)(uint32_t)e->data.data32[0],
                 (int64_t)(uint32_t)e->data.data32[1],
@@ -274,62 +283,61 @@ static int tray_inspect_event(xcb_connection_t *c, xcb_generic_event_t *raw) {
                 (int64_t)(uint32_t)e->data.data32[4]);
             return r != 0;
         }
-        case XCB_PROPERTY_NOTIFY: {
+        case TRAY_KIND_PROPERTY: {
             xcb_property_notify_event_t *e = (xcb_property_notify_event_t *)raw;
             if (!tray_is_icon(e->window)) return 0;
             int32_t r = wm_tray_c_event(
-                &g_tray_state, 2u, (uint32_t)e->window, (uint64_t)e->atom,
+                &g_tray_state, kind, (uint32_t)e->window, (uint64_t)e->atom,
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             return r != 0;
         }
-        case XCB_CONFIGURE_REQUEST: {
+        case TRAY_KIND_CONFIGURE_REQUEST: {
             xcb_configure_request_event_t *e = (xcb_configure_request_event_t *)raw;
             if (!tray_is_icon(e->window)) return 0;
             int32_t r = wm_tray_c_event(
-                &g_tray_state, 3u, (uint32_t)e->window, 0u,
+                &g_tray_state, kind, (uint32_t)e->window, 0u,
                 (int32_t)e->x, (int32_t)e->y, (int32_t)e->width,
                 (int32_t)e->height, 0, 0, 0, 0, 0, 0, 0);
             return r != 0;
         }
-        case XCB_RESIZE_REQUEST: {
+        case TRAY_KIND_RESIZE_REQUEST: {
             xcb_resize_request_event_t *e = (xcb_resize_request_event_t *)raw;
             if (!tray_is_icon(e->window)) return 0;
             int32_t r = wm_tray_c_event(
-                &g_tray_state, 9u, (uint32_t)e->window, 0u,
+                &g_tray_state, kind, (uint32_t)e->window, 0u,
                 0, 0, (int32_t)e->width, (int32_t)e->height,
                 0, 0, 0, 0, 0, 0, 0);
             return r != 0;
         }
-        case XCB_DESTROY_NOTIFY: {
+        case TRAY_KIND_DESTROY: {
             xcb_destroy_notify_event_t *e = (xcb_destroy_notify_event_t *)raw;
             if (!tray_is_icon(e->window)) return 0;
             int32_t r = wm_tray_c_event(
-                &g_tray_state, 4u, (uint32_t)e->window, 0u,
+                &g_tray_state, kind, (uint32_t)e->window, 0u,
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             return r != 0;
         }
-        case XCB_UNMAP_NOTIFY: {
+        case TRAY_KIND_UNMAP: {
             xcb_unmap_notify_event_t *e = (xcb_unmap_notify_event_t *)raw;
             if (!tray_is_icon(e->window)) return 0;
             int32_t r = wm_tray_c_event(
-                &g_tray_state, 5u, (uint32_t)e->window, 0u,
+                &g_tray_state, kind, (uint32_t)e->window, 0u,
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             return r != 0;
         }
-        case XCB_MAP_REQUEST: {
+        case TRAY_KIND_MAP_REQUEST: {
             xcb_map_request_event_t *e = (xcb_map_request_event_t *)raw;
             if (!tray_is_icon(e->window)) return 0;
             int32_t r = wm_tray_c_event(
-                &g_tray_state, 6u, (uint32_t)e->window, 0u,
+                &g_tray_state, kind, (uint32_t)e->window, 0u,
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             return r != 0;
         }
-        case XCB_BUTTON_PRESS:
-        case XCB_BUTTON_RELEASE: {
+        case TRAY_KIND_BUTTON_PRESS:
+        case TRAY_KIND_BUTTON_RELEASE: {
             xcb_button_press_event_t *e = (xcb_button_press_event_t *)raw;
             if (g_tray_state.tray_win == 0u) return 0;
             if ((uint64_t)e->event != g_tray_state.tray_win) return 0;
-            uint32_t kind = type == XCB_BUTTON_PRESS ? 7u : 8u;
             int32_t r = wm_tray_c_event(
                 &g_tray_state, kind, (uint32_t)e->event, 0u,
                 (int32_t)e->event_x, (int32_t)e->event_y, 0, 0,
@@ -350,11 +358,10 @@ static int tray_inspect_event(xcb_connection_t *c, xcb_generic_event_t *raw) {
  * root subscription starts the host so systray.show=false never creates the
  * manager, and again when a runtime config change touches these keys. */
 int32_t wm_tray_configure(int32_t show, int32_t spacing) {
-    g_tray_enabled = show != 0 ? 1 : 0;
-    g_tray_spacing = spacing;
-    if (!host_ready()) { return g_tray_enabled; }
+    int32_t enabled = wm_x11_tray_bridge_configure(&g_tray_bridge, show, spacing);
+    if (!host_ready()) { return enabled; }
     if (g_tray_conn != g_host.conn) tray_reset_state(g_host.conn);
-    if (!g_tray_enabled) {
+    if (!enabled) {
         if (g_tray_state.tray_win != 0u) {
             xcb_unmap_window(g_host.conn, (xcb_window_t)g_tray_state.tray_win);
             (void)xcb_flush(g_host.conn);
@@ -365,8 +372,8 @@ int32_t wm_tray_configure(int32_t show, int32_t spacing) {
     if (g_tray_state.tray_win == 0u) {
         tray_ensure_started();
     } else {
-        g_tray_state.padding = spacing;
-        if (g_tray_active_bar != 0u) tray_sync_active_bar(g_tray_active_bar);
+        g_tray_state.padding = g_tray_bridge.spacing;
+        if (g_tray_bridge.active_bar != 0u) tray_sync_active_bar(g_tray_bridge.active_bar);
     }
     return 1;
 }
@@ -376,10 +383,7 @@ int32_t wm_tray_configure(int32_t show, int32_t spacing) {
 int32_t wm_tray_set_bar(uint32_t win) {
     if (!host_ready()) return 0;
     if (g_tray_conn != g_host.conn) tray_reset_state(g_host.conn);
-    g_tray_target_bar = win;
-    if (win == 0u) return 0;
-    if (tray_bar_index(win) < 0) return 0;
-    g_tray_active_bar = win;
+    if (wm_x11_tray_bridge_set_target(&g_tray_bridge, win) == 0) return 0;
     if (g_tray_state.tray_win != 0u) tray_sync_active_bar(win);
     return 1;
 }
@@ -387,7 +391,7 @@ int32_t wm_tray_set_bar(uint32_t win) {
 /* Width the bar must reserve for embedded XEmbed icons (0 when hidden or
  * empty). The layout math stays in backend/systray.blood via wm_tray_c_width. */
 int32_t wm_tray_width(void) {
-    if (!host_ready() || !g_tray_enabled) return 0;
+    if (!host_ready() || g_tray_bridge.enabled == 0) return 0;
     if (g_tray_conn != g_host.conn || g_tray_state.tray_win == 0u) return 0;
     return wm_tray_c_width(&g_tray_state);
 }
@@ -439,17 +443,16 @@ xcb_void_cookie_t xcb_create_window_checked(
     xcb_void_cookie_t ck = real(c, depth, wid, parent, x, y, width, height,
                                 border_width, _class, visual, value_mask,
                                 value_list);
-    if (host_ready() && c == g_host.conn && parent == g_host.root &&
+    if (host_ready() && c == g_host.conn && value_list != NULL &&
         value_mask == (XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT |
-                       XCB_CW_EVENT_MASK) &&
-        value_list != NULL) {
+                       XCB_CW_EVENT_MASK)) {
+        /* Safe to read the three-value list only under the matching mask;
+         * the policy predicate itself lives in Blood. */
         const uint32_t *v = (const uint32_t *)value_list;
         uint32_t event_mask = v[2];
-        if (event_mask == (XCB_EVENT_MASK_BUTTON_PRESS |
-                           XCB_EVENT_MASK_BUTTON_RELEASE |
-                           XCB_EVENT_MASK_EXPOSURE |
-                           XCB_EVENT_MASK_LEAVE_WINDOW) &&
-            width >= 32u && height >= 4u && width > height * 2u) {
+        if (wm_x11_tray_bar_create_matches(
+                parent == g_host.root ? 1 : 0, value_mask, event_mask,
+                (int32_t)width, (int32_t)height) != 0) {
             tray_track_bar((uint32_t)wid, (int32_t)x, (int32_t)y,
                            (int32_t)width, (int32_t)height);
         }
@@ -469,19 +472,23 @@ xcb_void_cookie_t xcb_configure_window_checked(
     }
     xcb_void_cookie_t ck = real(c, window, value_mask, value_list);
     if (host_ready() && c == g_host.conn && value_list != NULL) {
-        int idx = tray_bar_index((uint32_t)window);
-        if (idx >= 0) {
-            TrayBarC *b = &g_tray_bars[idx];
+        int32_t idx = wm_x11_tray_bridge_find_bar(&g_tray_bridge, (uint32_t)window);
+        if (idx >= 0 && idx < 16) {
+            const X11TrayBarC *b = &g_tray_bridge.bars[idx];
+            int32_t x = b->x, y = b->y, w = b->w, h = b->h;
             const uint32_t *v = (const uint32_t *)value_list;
             for (int bit = 0; bit < 7; bit++) {
                 if ((value_mask & (1u << bit)) == 0u) continue;
                 uint32_t val = *v++;
-                if (bit == 0) b->x = (int32_t)val;
-                else if (bit == 1) b->y = (int32_t)val;
-                else if (bit == 2) b->w = (int32_t)val;
-                else if (bit == 3) b->h = (int32_t)val;
+                if (bit == 0) x = (int32_t)val;
+                else if (bit == 1) y = (int32_t)val;
+                else if (bit == 2) w = (int32_t)val;
+                else if (bit == 3) h = (int32_t)val;
             }
-            tray_sync_active_bar((uint32_t)window);
+            if (wm_x11_tray_bridge_configure_bar(
+                    &g_tray_bridge, (uint32_t)window, x, y, w, h) != 0) {
+                tray_sync_active_bar((uint32_t)window);
+            }
         }
     }
     return ck;
@@ -496,14 +503,12 @@ xcb_void_cookie_t xcb_map_window_checked(xcb_connection_t *c,
         return ck;
     }
     if (host_ready() && c == g_host.conn &&
-        tray_bar_index((uint32_t)window) >= 0) {
+        wm_x11_tray_bridge_find_bar(&g_tray_bridge, (uint32_t)window) >= 0) {
         tray_ensure_started();
     }
     xcb_void_cookie_t ck = real(c, window);
     if (host_ready() && c == g_host.conn) {
-        int idx = tray_bar_index((uint32_t)window);
-        if (idx >= 0) {
-            g_tray_bars[idx].mapped = 1u;
+        if (wm_x11_tray_bridge_set_mapped(&g_tray_bridge, (uint32_t)window, 1) != 0) {
             tray_sync_active_bar((uint32_t)window);
         }
     }
@@ -520,9 +525,7 @@ xcb_void_cookie_t xcb_unmap_window_checked(xcb_connection_t *c,
     }
     xcb_void_cookie_t ck = real(c, window);
     if (host_ready() && c == g_host.conn) {
-        int idx = tray_bar_index((uint32_t)window);
-        if (idx >= 0) {
-            g_tray_bars[idx].mapped = 0u;
+        if (wm_x11_tray_bridge_set_mapped(&g_tray_bridge, (uint32_t)window, 0) != 0) {
             tray_sync_active_bar((uint32_t)window);
         }
     }

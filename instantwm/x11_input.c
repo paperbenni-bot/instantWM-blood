@@ -8,6 +8,14 @@
 #include "x11_host.h"
 #include <xcb/xcb_cursor.h>
 
+/* Blood-owned X11 host policy hooks (backend/x11_host_policy.blood). */
+extern int64_t wm_x11_keysym_offset(uint8_t code, uint8_t column,
+                                    uint8_t min_keycode, uint8_t max_keycode,
+                                    uint8_t per_code);
+extern int32_t wm_x11_cursor_name(uint32_t shape, uint8_t *out, size_t out_len);
+extern int32_t wm_x11_grab_lock_masks(uint16_t numlock_mask, uint16_t *out,
+                                      size_t out_len);
+
 /* ------------------------------------------------------------------------- */
 /* Keyboard                                                                   */
 /* ------------------------------------------------------------------------- */
@@ -57,12 +65,11 @@ static int fetch_modmap(void) {
 }
 
 static uint32_t keysym_of(uint8_t code, uint8_t column) {
-    if (g_host.keysyms == NULL || code < g_host.min_keycode || code > g_host.max_keycode) {
-        return 0;
-    }
-    if (column >= g_host.keysyms_per_code) return 0;
-    uint32_t off = (uint32_t)(code - g_host.min_keycode) * g_host.keysyms_per_code + column;
-    return g_host.keysyms[off];
+    if (g_host.keysyms == NULL) return 0;
+    int64_t off = wm_x11_keysym_offset(code, column, g_host.min_keycode,
+                                       g_host.max_keycode, g_host.keysyms_per_code);
+    if (off < 0) return 0;
+    return g_host.keysyms[(size_t)off];
 }
 
 /* Copy the server keyboard mapping and return packed metadata:
@@ -151,10 +158,11 @@ int32_t wm_ungrab_button(uint64_t win, uint8_t button, uint16_t mods) {
  * `base_mask` is the chord modifier set, `numlock_mask` the server's Num Lock
  * bit. Stops and returns 0 on the first failed grab. */
 int32_t wm_grab_buttons(uint64_t win, uint16_t base_mask, uint16_t numlock_mask) {
-    uint16_t locks[4] = {0, numlock_mask, 1 /* CapsLock */,
-                        (uint16_t)(numlock_mask | 1)};
+    uint16_t locks[4] = {0, 0, 0, 0};
+    int32_t lock_count = wm_x11_grab_lock_masks(numlock_mask, locks, 4u);
+    if (lock_count <= 0) return 0;
     for (uint8_t button = 1; button <= 3; button++) {
-        for (int i = 0; i < 4; i++) {
+        for (int32_t i = 0; i < lock_count; i++) {
             if (!wm_grab_button(win, button, (uint16_t)(base_mask | locks[i]), 0)) return 0;
         }
     }
@@ -180,25 +188,6 @@ static xcb_cursor_t g_cursor_ids[WM_MAX_CURSORS];
 static int g_cursor_count = 0;
 static uint32_t g_last_root_cursor = 0;
 static uint32_t g_last_grab_cursor = 0;
-
-static const char *cursor_name_for_shape(uint32_t shape) {
-    switch (shape) {
-        case 34u: return "crosshair";
-        case 52u: return "fleur";
-        case 60u: return "hand2";
-        case 116u: return "sb_v_double_arrow";
-        case 108u: return "sb_h_double_arrow";
-        case 138u: return "top_side";
-        case 16u: return "bottom_side";
-        case 96u: return "right_side";
-        case 70u: return "left_side";
-        case 134u: return "top_left_corner";
-        case 136u: return "top_right_corner";
-        case 14u: return "bottom_right_corner";
-        case 12u: return "bottom_left_corner";
-        default: return "left_ptr";
-    }
-}
 
 void wm_cursors_release(void) {
     if (g_cursor_ctx != NULL) {
@@ -232,7 +221,13 @@ xcb_cursor_t wm_cursor_for_shape(uint32_t shape) {
     }
     xcb_cursor_t cursor = XCB_NONE;
     if (g_cursor_ctx != NULL) {
-        cursor = xcb_cursor_load_cursor(g_cursor_ctx, cursor_name_for_shape(shape));
+        char namebuf[32];
+        int32_t name_len = wm_x11_cursor_name(shape, (uint8_t *)namebuf,
+                                              sizeof namebuf - 1u);
+        if (name_len > 0 && (size_t)name_len < sizeof namebuf) {
+            namebuf[name_len] = 0;
+            cursor = xcb_cursor_load_cursor(g_cursor_ctx, namebuf);
+        }
     }
     if (cursor == XCB_NONE) {
         /* Same-connection core-font fallback (kept for servers/themes where

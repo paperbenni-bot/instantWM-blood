@@ -7,6 +7,13 @@
 
 #include "x11_host.h"
 
+/* Blood-owned X11 host policy hooks (backend/x11_host_policy.blood). */
+extern WmGeometry wm_x11_clamp_configure(int32_t x, int32_t y, int32_t w,
+                                         int32_t h, int32_t border);
+extern uint64_t wm_x11_suppress_masks(uint32_t root_mask, uint32_t client_mask);
+extern int32_t wm_x11_window_is_ours(uint32_t win, uint32_t resource_base,
+                                     uint32_t resource_mask);
+
 /* ------------------------------------------------------------------------- */
 /* Window management requests                                                 */
 /* ------------------------------------------------------------------------- */
@@ -15,19 +22,10 @@ int32_t wm_configure(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h,
                      int32_t border) {
     if (!host_ready()) return 0;
     /* Protocol bounds: x/y are INT16, width/height nonzero CARD16, border
-     * CARD16. Never send a BadValue request even if the model is corrupt. */
-    if (x < -32768) x = -32768;
-    if (x > 32767) x = 32767;
-    if (y < -32768) y = -32768;
-    if (y > 32767) y = 32767;
-    if (w < 1) w = 1;
-    if (w > 65535) w = 65535;
-    if (h < 1) h = 1;
-    if (h > 65535) h = 65535;
-    if (border < 0) border = 0;
-    if (border > 65535) border = 65535;
-    uint32_t values[5] = {(uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h,
-                          (uint32_t)border};
+     * CARD16. The clamp lives in Blood so every configure caller shares it. */
+    WmGeometry safe = wm_x11_clamp_configure(x, y, w, h, border);
+    uint32_t values[5] = {(uint32_t)safe.x, (uint32_t)safe.y, (uint32_t)safe.w,
+                          (uint32_t)safe.h, (uint32_t)safe.border};
     uint16_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH |
                     XCB_CONFIG_WINDOW_HEIGHT | XCB_CONFIG_WINDOW_BORDER_WIDTH;
     return check_void(xcb_configure_window_checked(g_host.conn, (xcb_window_t)win, mask, values));
@@ -128,7 +126,8 @@ uint64_t wm_get_focus(uint64_t handle) {
 static int window_is_ours(uint32_t win) {
     const xcb_setup_t *setup = xcb_get_setup(g_host.conn);
     if (setup == NULL) return 0;
-    return (win & ~setup->resource_id_mask) == setup->resource_id_base;
+    return wm_x11_window_is_ours(win, setup->resource_id_base,
+                                 setup->resource_id_mask) != 0;
 }
 
 /* Terminate every client owning `win` (XKillClient), or destroy `win` when it
@@ -501,11 +500,10 @@ static void set_window_event_mask_unchecked(xcb_window_t win, uint32_t mask) {
 int32_t wm_map_client(uint64_t win, uint32_t root_mask, uint32_t client_mask) {
     if (!host_ready()) return 0;
     xcb_window_t xwin = (xcb_window_t)win;
+    uint64_t suppressed = wm_x11_suppress_masks(root_mask, client_mask);
     xcb_grab_server(g_host.conn);
-    set_window_event_mask_unchecked(
-        g_host.root, root_mask & ~(uint32_t)XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY);
-    set_window_event_mask_unchecked(
-        xwin, client_mask & ~(uint32_t)XCB_EVENT_MASK_STRUCTURE_NOTIFY);
+    set_window_event_mask_unchecked(g_host.root, (uint32_t)(suppressed >> 32));
+    set_window_event_mask_unchecked(xwin, (uint32_t)suppressed);
     xcb_map_window(g_host.conn, xwin);
     set_window_event_mask_unchecked(g_host.root, root_mask);
     set_window_event_mask_unchecked(xwin, client_mask);
@@ -519,11 +517,10 @@ int32_t wm_map_client(uint64_t win, uint32_t root_mask, uint32_t client_mask) {
 int32_t wm_unmap_client(uint64_t win, uint32_t root_mask, uint32_t client_mask) {
     if (!host_ready()) return 0;
     xcb_window_t xwin = (xcb_window_t)win;
+    uint64_t suppressed = wm_x11_suppress_masks(root_mask, client_mask);
     xcb_grab_server(g_host.conn);
-    set_window_event_mask_unchecked(
-        g_host.root, root_mask & ~(uint32_t)XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY);
-    set_window_event_mask_unchecked(
-        xwin, client_mask & ~(uint32_t)XCB_EVENT_MASK_STRUCTURE_NOTIFY);
+    set_window_event_mask_unchecked(g_host.root, (uint32_t)(suppressed >> 32));
+    set_window_event_mask_unchecked(xwin, (uint32_t)suppressed);
     xcb_unmap_window(g_host.conn, xwin);
     set_window_event_mask_unchecked(g_host.root, root_mask);
     set_window_event_mask_unchecked(xwin, client_mask);
@@ -545,27 +542,10 @@ int32_t wm_apply_visibility(const WmVisEntry *entries, size_t len) {
         xcb_window_t xwin = (xcb_window_t)e->win;
         uint16_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
                         XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
-        int32_t x = e->x;
-        int32_t y = e->y;
-        int32_t w = e->w;
-        int32_t h = e->h;
-        if (w < 1) w = 1;
-        if (w > 65535) w = 65535;
-        if (h < 1) h = 1;
-        if (h > 65535) h = 65535;
-        if (!e->visible) {
-            int32_t border = e->border > 0 ? e->border : 0;
-            int64_t total_width = (int64_t)w + 2 * (int64_t)border;
-            int64_t parked = -2 * total_width;
-            if (parked < -32768) parked = -32768;
-            if (parked > 32767) parked = 32767;
-            x = (int32_t)parked;
-        }
-        if (x < -32768) x = -32768;
-        if (x > 32767) x = 32767;
-        if (y < -32768) y = -32768;
-        if (y > 32767) y = 32767;
-        uint32_t values[4] = {(uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h};
+        /* Entries arrive already clamped/parked by x11_visibility_wire in
+         * Blood; the host only submits the ConfigureWindow request. */
+        uint32_t values[4] = {(uint32_t)e->x, (uint32_t)e->y,
+                              (uint32_t)e->w, (uint32_t)e->h};
         xcb_configure_window(g_host.conn, xwin, mask, values);
     }
     xcb_ungrab_server(g_host.conn);

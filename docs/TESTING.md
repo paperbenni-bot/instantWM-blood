@@ -173,6 +173,14 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `CompatVersionModel` | Resource bind version clamps for requested 0..3 and max 1..2 | Clamp arithmetic only; libwayland global/interface validation and wire behavior stay C |
 | `FractionalPlanModel` | Preferred-scale source/value and fractional-scale duplicate-object check across four patterns | Fixed scale/hook patterns and surface-existing bits; hook callback overrides, resource lifetime and sends stay C |
 | `CompatActivationRingModel` | Ring slot index, wrap and counter reservation across fixed next/counter patterns at capacity 2 | Four patterns; real 64-slot token storage, strings, expiry/virtual-time pruning, wire sends and focus stay C |
+| `X11HostEventModel` | Property mirror categories, cleanup names and resource ownership patterns | Atom intern/cache strings and XCB event pump stay C |
+| `X11WindowPolicyModel` | Bounded ConfigureWindow clamps, visibility park/clamp patterns, mask suppression | XCB requests/replies stay C |
+| `X11InputPolicyModel` | Keysym offset bounds, lock-mask dedupe, cursor-name table | Keymap storage, grabs and cursor loading stay C |
+| `X11DrawPolicyModel` | Finite ARGB premultiply, RGBA bounds and font mask index selections | Glyph metrics, Xft/Fontconfig and pixel blending stay C |
+| `X11TextClipModel` | Four-glyph clip sequence with advances 0/3/5/7 and clip width 10 | Real font metrics/draw calls stay C |
+| `X11OutputRecordModel` | Output/RandR field patterns, name truncation and free-CRTC selection | Live RandR replies stay C |
+| `X11LidCacheModel` | Symbolic ticks 0/100/499/500/501/700/1000 ms with observed -1/0/1 | UPower D-Bus and real clock stay C |
+| `X11TrayBridgeModel` | Two bars, y buckets, target 0/1/2/3, mapped/enable/spacing transitions | XCB tray requests, embedded icon model and event pump stay C |
 | `EventQueueModel` | Push other/motion/deferred key, coalesce motion, pop event/key; reserve growth 2→4, ring wrap, order and drop outcome | Capacities 2/4 and two event kinds; production 1024/2048 growth, u32 overflow drop and pending-key coupling covered by direct/native tests; allocation failure stays C |
 | `ActivationRingModel` | Tick, mint with/without launch, client commit and prune; slot wrap/overwrite, expiry, token formatting and valid mask | Two slots, clock 0..2, symbolic 1 ms TTL, counter/next bounded ≤3; production 64 slots, 5000 ms TTL and 48/128-byte buffers covered by direct/native tests |
 | `ActivationConsumeModel` | Activate by token with/without surface event, push ordinary/active events, expire and prune; single-use consume and launch-id selection | Two fixed live tokens, one-byte launch markers, no live wl_surface; surface fallback, token strings, wire sends and protocol errors stay C/native |

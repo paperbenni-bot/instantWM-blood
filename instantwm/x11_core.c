@@ -10,6 +10,16 @@
 #include "x11_host.h"
 #include "host_text_util.h"
 
+/* Blood-owned X11 host policy hooks (backend/x11_host_policy.blood). */
+extern int32_t wm_x11_property_notify_ignored(int32_t root_window,
+                                              const uint8_t *name, size_t name_len);
+extern int32_t wm_x11_close_clears_property(const uint8_t *name, size_t name_len);
+extern int32_t wm_x11_window_is_ours(uint32_t win, uint32_t resource_base,
+                                     uint32_t resource_mask);
+extern int64_t wm_x11_keysym_offset(uint8_t code, uint8_t column,
+                                    uint8_t min_keycode, uint8_t max_keycode,
+                                    uint8_t per_code);
+
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -154,8 +164,8 @@ void wm_close(uint64_t handle) {
         /* Rust lifecycle::cleanup clears the WM identity properties so a
          * later WM does not inherit this connection's check window. */
         for (int i = 0; i < g_host.atom_count; i++) {
-            if (strcmp(g_host.atoms[i].name, "_NET_SUPPORTED") == 0 ||
-                strcmp(g_host.atoms[i].name, "_NET_SUPPORTING_WM_CHECK") == 0) {
+            const char *name = g_host.atoms[i].name;
+            if (wm_x11_close_clears_property((const uint8_t *)name, strlen(name)) != 0) {
                 xcb_delete_property(g_host.conn, g_host.root, g_host.atoms[i].atom);
             }
         }
@@ -237,18 +247,17 @@ static void event_zero(WmEvent *ev) { memset(ev, 0, sizeof *ev); }
 static int window_is_ours_event(uint32_t win) {
     const xcb_setup_t *setup = xcb_get_setup(g_host.conn);
     if (setup == NULL) return 0;
-    return (win & ~setup->resource_id_mask) == setup->resource_id_base;
+    return wm_x11_window_is_ours(win, setup->resource_id_base,
+                                 setup->resource_id_mask) != 0;
 }
 
-/* True when `atom` has the cached name `name` (cache filled by X11Atoms.new
- * at backend creation; unknown/uncached atoms never match). */
-static int atom_name_is(uint32_t atom, const char *name) {
+/* Cached property name for an interned atom (filled by X11Atoms.new at
+ * backend creation; unknown/uncached atoms never match). */
+static const char *atom_cached_name(uint32_t atom) {
     for (int i = 0; i < g_host.atom_count; i++) {
-        if (g_host.atoms[i].atom == atom) {
-            return strcmp(g_host.atoms[i].name, name) == 0;
-        }
+        if (g_host.atoms[i].atom == atom) return g_host.atoms[i].name;
     }
-    return 0;
+    return NULL;
 }
 
 /* PropertyNotify feedback filter. The WM publishes EWMH/ICCCM mirror
@@ -264,19 +273,10 @@ static int atom_name_is(uint32_t atom, const char *name) {
  * their echo notifications here. Client-owned properties (title, class,
  * hints, protocols, _NET_WM_STATE, ...) are still delivered. */
 static int property_notify_ignored(uint32_t win, uint32_t atom) {
-    if (win == g_host.root) {
-        return atom_name_is(atom, "_NET_CLIENT_LIST")
-            || atom_name_is(atom, "_NET_ACTIVE_WINDOW")
-            || atom_name_is(atom, "_NET_NUMBER_OF_DESKTOPS")
-            || atom_name_is(atom, "_NET_CURRENT_DESKTOP")
-            || atom_name_is(atom, "_NET_DESKTOP_NAMES")
-            || atom_name_is(atom, "_NET_DESKTOP_VIEWPORT")
-            || atom_name_is(atom, "_NET_DESKTOP_GEOMETRY")
-            || atom_name_is(atom, "_NET_WORKAREA");
-    }
-    return atom_name_is(atom, "_NET_WM_DESKTOP")
-        || atom_name_is(atom, "_NET_CLIENT_INFO")
-        || atom_name_is(atom, "WM_STATE");
+    const char *name = atom_cached_name(atom);
+    if (name == NULL) return 0;
+    return wm_x11_property_notify_ignored(
+        win == g_host.root ? 1 : 0, (const uint8_t *)name, strlen(name)) != 0;
 }
 
 /* Read one xcb event. Unknown events, and event kinds the Blood backend has
@@ -352,11 +352,11 @@ int32_t wm_poll_event(uint64_t handle, WmEvent *ev) {
                 ev->data[0] = e->time;
                 ev->x = e->root_x;
                 ev->y = e->root_y;
-                if (g_host.keysyms != NULL && e->detail >= g_host.min_keycode &&
-                    e->detail <= g_host.max_keycode) {
-                    uint32_t off = (uint32_t)(e->detail - g_host.min_keycode) *
-                                   g_host.keysyms_per_code;
-                    ev->keysym = g_host.keysyms[off];
+                if (g_host.keysyms != NULL) {
+                    int64_t off = wm_x11_keysym_offset(
+                        e->detail, (uint8_t)0, g_host.min_keycode, g_host.max_keycode,
+                        g_host.keysyms_per_code);
+                    if (off >= 0) ev->keysym = g_host.keysyms[(size_t)off];
                 }
                 break;
             }
