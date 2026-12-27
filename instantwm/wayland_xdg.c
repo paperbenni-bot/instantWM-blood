@@ -62,14 +62,31 @@ void toplevel_configure_send(WmwlSurface *s) {
     struct wl_array states;
     wl_array_init(&states);
     uint32_t *st;
-    if (s->state_fullscreen) { st = wl_array_add(&states, sizeof *st); if (st) *st = XDG_TOPLEVEL_STATE_FULLSCREEN; }
-    if (s->state_maximized_v && s->state_maximized_h) { st = wl_array_add(&states, sizeof *st); if (st) *st = XDG_TOPLEVEL_STATE_MAXIMIZED; }
+    uint32_t tl_version = wl_resource_get_version(s->xdg_toplevel);
+    /* Compositor-owned maximized/fullscreen states must only be advertised
+     * with a usable configure size (Rust pending_size_is_usable); sending
+     * them with bounds 0x0 makes Chromium abort in set_window_geometry. */
+    int has_size = w > 0 && ht > 0;
+    if (s->state_fullscreen && has_size) { st = wl_array_add(&states, sizeof *st); if (st) *st = XDG_TOPLEVEL_STATE_FULLSCREEN; }
+    if (s->state_maximized_v && s->state_maximized_h && has_size) { st = wl_array_add(&states, sizeof *st); if (st) *st = XDG_TOPLEVEL_STATE_MAXIMIZED; }
     if (s->state_activated) { st = wl_array_add(&states, sizeof *st); if (st) *st = XDG_TOPLEVEL_STATE_ACTIVATED; }
+    /* Tiled edges suppress client-side shadows for tiled windows. They carry
+     * no size requirement in xdg-shell, so state-only configures may include
+     * them (since v2). */
+    if (s->state_tiled && tl_version >= 2u) {
+        static const uint32_t tiled_states[4] = {
+            XDG_TOPLEVEL_STATE_TILED_LEFT, XDG_TOPLEVEL_STATE_TILED_RIGHT,
+            XDG_TOPLEVEL_STATE_TILED_TOP, XDG_TOPLEVEL_STATE_TILED_BOTTOM,
+        };
+        for (size_t i = 0; i < 4u; i++) {
+            st = wl_array_add(&states, sizeof *st);
+            if (st) *st = tiled_states[i];
+        }
+    }
     /* v4 configure_bounds and v5 wm_capabilities must precede toplevel
      * configure. The globals in this host currently advertise v2
      * (wayland_core.c display_setup), so these are version-gated and become
      * active when xdg_wm_base is bumped to v5. */
-    uint32_t tl_version = wl_resource_get_version(s->xdg_toplevel);
     if (tl_version >= 4u) {
         int32_t bw = 0, bh = 0;
         wmwl_output_logical_size(h, &bw, &bh);

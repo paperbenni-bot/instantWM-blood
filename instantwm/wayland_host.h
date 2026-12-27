@@ -295,6 +295,7 @@ typedef struct WmwlProps {
     uint8_t title[256];
     uint8_t app_id[128];
     uint8_t startup_id[256];   /* XWayland _NET_STARTUP_ID / launch token context */
+    uint32_t desktop_hint;     /* XWayland _NET_WM_DESKTOP value when present */
 } WmwlProps;
 
 /* Output wire record mirrored by WmwlOutput in wayland.blood. */
@@ -353,6 +354,7 @@ enum {
     WM_PROP_TRANSIENT = 16u,
     WM_PROP_ACTIVATED = 32u,
     WM_PROP_DIALOG = 64u,
+    WM_PROP_HAS_DESKTOP = 128u,
 };
 
 /* Property ids carried in WmwlEvent.mode for WM_EVENT_PROPERTY_NOTIFY. */
@@ -577,6 +579,7 @@ struct WmwlSurface {
     uint8_t startup_id[128];
     uint32_t parent_id;
     int state_fullscreen, state_maximized_v, state_maximized_h, state_activated;
+    int state_tiled;
     int32_t min_w, min_h, max_w, max_h;
 
     /* stacking */
@@ -988,6 +991,8 @@ typedef struct XwlWindow {
     uint32_t wm_state;
     uint32_t parent_xid;
     int state_fullscreen, state_max_v, state_max_h;
+    int has_desktop_hint;
+    uint32_t desktop_hint;
     int32_t min_w, min_h, max_w, max_h;
     uint32_t pid;
     uint64_t serial;          /* WL_SURFACE_SERIAL client message */
@@ -1357,6 +1362,11 @@ struct WmwlHost {
     int cursor_theme_tried;
     char cursor_theme_name[64];
     int32_t cursor_theme_size;
+    /* Original process environment cursor settings captured on first apply, so
+     * config edits do not get stuck behind values we wrote ourselves. */
+    int cursor_env_captured;
+    char cursor_env_theme[64];
+    int32_t cursor_env_size;
     int cursor_buffer_owned;    /* buffer came from the theme: never destroy */
     /* Current cursor image exported for image-copy capture (theme pixels when
      * the xcursor file is readable, built-in fallback otherwise). RGBA8 rows
@@ -1539,6 +1549,7 @@ void host_pointer_button(WmwlHost *h, uint32_t button, int pressed);
 int host_connect(WmwlHost *h);
 void host_outputs_disconnect(WmwlHost *h);
 int32_t wmwl_set_cursor(uint64_t handle, uint32_t shape);
+int32_t wmwl_set_cursor_config(uint64_t handle, const uint8_t *theme, int32_t size);
 int32_t wmwl_test_cursor_pixels(uint32_t shape, uint32_t *out, size_t out_len);
 
 /* Blood-callable hooks: the C host calls back into Blood for these decisions.
@@ -2266,6 +2277,7 @@ int32_t wmwl_kill(uint64_t handle, uint32_t win);
 int32_t wmwl_close_win(uint64_t handle, uint32_t win);
 int32_t wmwl_set_fullscreen(uint64_t handle, uint32_t win, int32_t on);
 int32_t wmwl_set_maximized(uint64_t handle, uint32_t win, int32_t vert, int32_t horz);
+int32_t wmwl_set_tiled(uint64_t handle, uint32_t win, int32_t on);
 int32_t wmwl_set_border(uint64_t handle, uint32_t win, int32_t width, uint32_t argb);
 int32_t wmwl_read_props(uint64_t handle, uint32_t win, WmwlProps *out);
 

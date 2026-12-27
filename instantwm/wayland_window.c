@@ -276,10 +276,26 @@ int32_t wmwl_set_maximized(uint64_t handle, uint32_t win, int32_t vert, int32_t 
     if (xw != NULL) return xwl_set_maximized_win(h, xw, vert, horz);
     WmwlSurface *s = surface_by_id(h, win);
     if (s == NULL) return 0;
-    s->state_maximized_v = vert != 0;
-    s->state_maximized_h = horz != 0;
+    int v = vert != 0, hz = horz != 0;
+    if (s->state_maximized_v == v && s->state_maximized_h == hz) return 1;
+    s->state_maximized_v = v;
+    s->state_maximized_h = hz;
     if (s->xdg_toplevel != NULL && s->wm_mapped) toplevel_configure_send(s);
     toplevel_ext_state(s);
+    return 1;
+}
+
+int32_t wmwl_set_tiled(uint64_t handle, uint32_t win, int32_t on) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    /* Tiled edges are xdg-shell state; XWayland has no counterpart. */
+    if (xwl_win_by_id(h, win) != NULL) return 0;
+    WmwlSurface *s = surface_by_id(h, win);
+    if (s == NULL) return 0;
+    int v = on != 0;
+    if (s->state_tiled == v) return 1;
+    s->state_tiled = v;
+    if (s->xdg_toplevel != NULL && s->wm_mapped) toplevel_configure_send(s);
     return 1;
 }
 

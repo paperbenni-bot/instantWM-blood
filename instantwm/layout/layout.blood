@@ -16,6 +16,9 @@ pub enum Side { Left, Right, Top, Bottom }
 pub fn Side.axis(s: Side) -> Axis {
     match s { .Left => .Vertical, .Right => .Vertical, .Top => .Horizontal, .Bottom => .Horizontal }
 }
+pub fn Axis.other(a: Axis) -> Axis {
+    match a { .Vertical => .Horizontal, .Horizontal => .Vertical }
+}
 pub fn Side.is_leading(s: Side) -> bool { s == .Left || s == .Top }
 pub fn direction_of(s: Side) -> Direction {
     match s { .Left => .Left, .Right => .Right, .Top => .Up, .Bottom => .Down }
@@ -343,7 +346,11 @@ pub fn Node.swap_windows(move n: Node, a: u32, b: u32) -> Node {
 
 pub fn LayoutTree.swap_windows(move t: LayoutTree, a: u32, b: u32) -> LayoutTree {
     match t.root {
-        .Some(r) => LayoutTree { root: .Some(Node.swap_windows(r.clone(), a, b)), ..t },
+        .Some(r) => LayoutTree {
+            root: .Some(Node.swap_windows(r.clone(), a, b)),
+            next_split_id: t.next_split_id,
+            untouched_force: [],
+        },
         .None => t,
     }
 }
@@ -356,27 +363,14 @@ pub fn LayoutTree.replace_leaf(move t: LayoutTree, old: u32, new_win: u32) -> La
 }
 
 /// Split the leaf holding `target` 50/50 on `axis`, newcomer leading.
+/// Uses `replace_key`/`make_split` so a same-axis parent run flattens, as in
+/// the Rust original.
 pub fn Node.split_leaf(move n: Node, target: u32, win: u32, axis: Axis, id: u64) -> Node {
-    match n {
-        .Window(w) => {
-            if w == target {
-                .Split {
-                    id, axis,
-                    children: [
-                        WeightedNode { node: .Window(win), weight: 0.5 },
-                        WeightedNode { node: .Window(w), weight: 0.5 },
-                    ],
-                }
-            } else { .Window(w) }
-        }
-        .Split { id: sid, axis: ax, children } => {
-            let out: Vec<WeightedNode> = []
-            for c in move children {
-                out.push(WeightedNode { node: Node.split_leaf(c.node, target, win, axis, id), weight: c.weight })
-            }
-            .Split { id: sid, axis: ax, children: out }
-        }
-    }
+    let split = make_split(id, axis, [
+        WeightedNode { node: .Window(win), weight: 1.0 },
+        WeightedNode { node: .Window(target), weight: 1.0 },
+    ]) ?? .Window(win)
+    replace_key(move n, .Window(target), move split)
 }
 
 // ---------------------------------------------------------------------------
@@ -559,105 +553,367 @@ fn natural_log(v: f64) -> f64 {
     2.0 * sum + k.to_f64() * 0.6931471805599453
 }
 
-/// Minimum span (>= 1.0) a window needs along `axis`, from its size hints.
-fn min_span_for(hints: Map<u32, Size>, win: u32, axis: Axis) -> f64 {
-    match hints.lookup(win) {
-        .Some(s) => {
-            let v = match axis { .Vertical => s.w, .Horizontal => s.h }
-            if v < 1 { 1.0 } else { v.to_f64() }
+// ---------------------------------------------------------------------------
+// New-window insertion policies (Rust NewWindowInsertion: Auto, AutoResize,
+// Force). AutoResize is the default: a local split that leaves the newcomer
+// or its target cramped (too narrow/tall, or under a quarter of the work area)
+// is replaced by a root split giving the newcomer AUTO_RESIZE_NEW_ROOT_WEIGHT
+// on the work area's healthier axis.
+// ---------------------------------------------------------------------------
+
+const INSERTION_EPSILON: f64 = 0.000000001
+const IDEAL_TILED_ASPECT_RATIO: f64 = 1.3333333333333333
+const MIN_HEALTHY_ASPECT_RATIO: f64 = 0.5
+const MAX_HEALTHY_ASPECT_RATIO: f64 = 2.5
+const MIN_HEALTHY_WORK_FRACTION: i64 = 4
+const AUTO_RESIZE_NEW_ROOT_WEIGHT: f64 = 0.4
+
+fn insertion_abs(v: f64) -> f64 { if v < 0.0 { 0.0 - v } else { v } }
+
+fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+@derive(Copy)
+struct AutoInsertion {
+    score: f64,
+    target: u32,
+    axis: Axis,
+    newcomer_slot: Rect,
+    target_slot: Rect,
+    fits_constraints: bool,
+}
+
+pub fn AutoInsertion.is_healthy(c: AutoInsertion, work_rect: Rect) -> bool {
+    let aspect = max_i32(c.newcomer_slot.w, 1).to_f64() / max_i32(c.newcomer_slot.h, 1).to_f64()
+    let target_aspect = max_i32(c.target_slot.w, 1).to_f64() / max_i32(c.target_slot.h, 1).to_f64()
+    c.fits_constraints
+        && c.newcomer_slot.w.to_i64() * MIN_HEALTHY_WORK_FRACTION >= work_rect.w.to_i64()
+        && c.newcomer_slot.h.to_i64() * MIN_HEALTHY_WORK_FRACTION >= work_rect.h.to_i64()
+        && aspect >= MIN_HEALTHY_ASPECT_RATIO && aspect <= MAX_HEALTHY_ASPECT_RATIO
+        && target_aspect >= MIN_HEALTHY_ASPECT_RATIO && target_aspect <= MAX_HEALTHY_ASPECT_RATIO
+}
+
+fn preferred_axis(rect: Rect, leading_fraction: f64) -> Axis {
+    let vw = max_i32(rect.w, 1).to_f64() * leading_fraction
+    let vh = max_i32(rect.h, 1).to_f64()
+    let hw = max_i32(rect.w, 1).to_f64()
+    let hh = max_i32(rect.h, 1).to_f64() * leading_fraction
+    let vertical_quality = insertion_abs(natural_log((vw / vh) / IDEAL_TILED_ASPECT_RATIO))
+    let horizontal_quality = insertion_abs(natural_log((hw / hh) / IDEAL_TILED_ASPECT_RATIO))
+    if vertical_quality <= horizontal_quality { .Vertical } else { .Horizontal }
+}
+
+fn insertion_score(
+    newcomer_slot: Rect, target_slot: Rect, fits_constraints: bool, work_area: f64,
+) -> f64 {
+    let aspect = max_i32(newcomer_slot.w, 1).to_f64() / max_i32(newcomer_slot.h, 1).to_f64()
+    let target_aspect = max_i32(target_slot.w, 1).to_f64() / max_i32(target_slot.h, 1).to_f64()
+    let aspect_penalty = insertion_abs(natural_log(aspect / IDEAL_TILED_ASPECT_RATIO))
+    let target_aspect_penalty = insertion_abs(natural_log(target_aspect / IDEAL_TILED_ASPECT_RATIO))
+    let area_fraction = (max_i32(newcomer_slot.w, 1).to_f64() * max_i32(newcomer_slot.h, 1).to_f64())
+        / if work_area > 0.0 { work_area } else { 1.0 }
+    let clamped = if area_fraction < INSERTION_EPSILON { INSERTION_EPSILON }
+        else if area_fraction > 1.0 { 1.0 } else { area_fraction }
+    let area_penalty = -natural_log(clamped) * 0.25
+    let constraint_penalty = if fits_constraints { 0.0 } else { 1000.0 }
+    constraint_penalty + aspect_penalty + target_aspect_penalty + area_penalty
+}
+
+fn split_frect(rect: FRect, axis: Axis) -> (FRect, FRect) {
+    match axis {
+        .Vertical => {
+            let half = rect.w * 0.5
+            (
+                FRect { x: rect.x, y: rect.y, w: half, h: rect.h },
+                FRect { x: rect.x + half, y: rect.y, w: half, h: rect.h },
+            )
         }
-        .None => 1.0,
+        .Horizontal => {
+            let half = rect.h * 0.5
+            (
+                FRect { x: rect.x, y: rect.y, w: rect.w, h: half },
+                FRect { x: rect.x, y: rect.y + half, w: rect.w, h: half },
+            )
+        }
     }
 }
 
-/// True if every leaf's slot is at least its hint minimum in both axes.
-pub fn slots_fit(slots: Vec<(u32, Rect)>, hints: Map<u32, Size>) -> bool {
-    for (w, r) in slots.view_of() {
-        match hints.lookup(w) {
-            .Some(s) => {
-                if r.w < s.w || r.h < s.h { return false }
-            }
-            .None => {}
-        }
-    }
-    true
+fn slot_meets_minimum(rect: FRect, minimum: Size) -> bool {
+    rect.w + INSERTION_EPSILON >= minimum.w.to_f64()
+        && rect.h + INSERTION_EPSILON >= minimum.h.to_f64()
 }
 
-/// Auto insertion scoring, ported from insertion.rs: split each leaf 50/50
-/// on each axis (newcomer leading), score by constraint fit, deviation of
-/// both resulting aspects from 4:3, and an area term.
-pub fn LayoutTree.insert_auto(move t: LayoutTree, win: u32, work: Rect, hints: Map<u32, Size>) -> LayoutTree {
-    if t.root.is_none() {
-        return LayoutTree { root: .Some(.Window(win)), next_split_id: t.next_split_id + 1, untouched_force: t.untouched_force.clone() }
+fn assign_map(t: LayoutTree, work: Rect) -> Map<u32, Rect> {
+    let out: Map<u32, Rect> = Map.new()
+    let slots = t.assign(work)
+    for (w, r) in slots.view_of() { out.insert(w, r) }
+    out
+}
+
+fn automatic_insertion(
+    root: Node, win: u32, work: Rect, hints: Map<u32, Size>,
+) -> Option<AutoInsertion> {
+    let leaves = Node.leaves(root.clone(), [])
+    if leaves.is_empty() { return .None }
+    let work_area = max_i32(work.w, 1).to_f64() * max_i32(work.h, 1).to_f64()
+    let base = LayoutTree { root: .Some(root.clone()), next_split_id: 1, untouched_force: [] }
+    let (base_slots, base_fits) = soft_constrained_bounds(base, work, hints.clone())
+    let newcomer_min = match hints.lookup(win) {
+        .Some(s) => s,
+        .None => Size { w: 1, h: 1 },
     }
-    let leaves = t.leaves()
-    let work_area = (work.w.to_f64() * work.h.to_f64())
-    let best: Option<Node> = .None
+    let best: Option<AutoInsertion> = .None
     let best_score = 0.0
     let have_best = false
     for target in leaves.view_of() {
+        let target_rect = match base_slots.lookup(target) { .Some(r) => r, .None => continue }
+        let target_min = match hints.lookup(target) {
+            .Some(s) => s,
+            .None => Size { w: 1, h: 1 },
+        }
         for axis in [Axis.Vertical, Axis.Horizontal] {
-            let cand_root = match t.root.clone() {
-                .Some(r) => Node.split_leaf(r, target, win, axis, t.next_split_id),
-                .None => Node.Window(win),
+            let target_frect = FRect {
+                x: target_rect.x.to_f64(), y: target_rect.y.to_f64(),
+                w: target_rect.w.to_f64(), h: target_rect.h.to_f64(),
             }
-            let trial = LayoutTree { root: .Some(cand_root.clone()), next_split_id: t.next_split_id + 1, untouched_force: [] }
-            let slots = trial.assign(work)
-            let new_rect = work
-            let tgt_rect = work
-            for (w, r) in slots.view_of() {
-                if w == win { new_rect = r }
-                if w == target { tgt_rect = r }
+            let (newcomer_frect, split_target_frect) = split_frect(target_frect, axis)
+            let newcomer_slot = FRect.to_rect(newcomer_frect)
+            let target_slot = FRect.to_rect(split_target_frect)
+            let constraints_unchanged = base_fits
+                && slot_meets_minimum(newcomer_frect, newcomer_min)
+                && slot_meets_minimum(split_target_frect, target_min)
+            let (slot_win, slot_target, fits) = if !base_fits {
+                (newcomer_slot, target_slot, false)
+            } else if constraints_unchanged {
+                (newcomer_slot, target_slot, true)
+            } else {
+                let cand_root = Node.split_leaf(root.clone(), target, win, axis, 1)
+                let cand = LayoutTree { root: .Some(cand_root), next_split_id: 2, untouched_force: [] }
+                let (cand_slots, cand_fits) = soft_constrained_bounds(cand.clone(), work, hints.clone())
+                let use_slots = if cand_fits { cand_slots } else { assign_map(cand, work) }
+                let nw = match use_slots.lookup(win) { .Some(r) => r, .None => newcomer_slot }
+                let tw = match use_slots.lookup(target) { .Some(r) => r, .None => target_slot }
+                (nw, tw, cand_fits)
             }
-            let score = 0.0
-            if !slots_fit(slots, hints.clone()) { score += 1000.0f64 }
-            score += natural_log_abs(aspect(new_rect.w.to_f64(), new_rect.h.to_f64()) / (4.0 / 3.0))
-            score += natural_log_abs(aspect(tgt_rect.w.to_f64(), tgt_rect.h.to_f64()) / (4.0 / 3.0))
-            let frac = (new_rect.w.to_f64() * new_rect.h.to_f64()) / if work_area > 0.0 { work_area } else { 1.0 }
-            let clamped = if frac < 0.000001 { 0.000001 } else if frac > 1.0 { 1.0 } else { frac }
-            // Rust: -ln(clamp(area_frac, eps, 1)) * 0.25 (a >= 0 penalty)
-            score += -natural_log(clamped) * 0.25
+            let score = insertion_score(slot_win, slot_target, fits, work_area)
             if !have_best || score < best_score {
-                best = .Some(cand_root)
+                best = .Some(AutoInsertion {
+                    score, target, axis,
+                    newcomer_slot: slot_win, target_slot: slot_target,
+                    fits_constraints: fits,
+                })
                 best_score = score
                 have_best = true
             }
         }
     }
-    match best {
-        .Some(b) => LayoutTree { root: .Some(b), next_split_id: t.next_split_id + 1, untouched_force: [] },
-        .None => t,
-    }
+    best
 }
 
-/// Force insertion: newcomer takes the leading half of a new vertical root
-/// split over the whole existing tree. Records untouched-force provenance.
-pub fn LayoutTree.insert_force(move t: LayoutTree, win: u32) -> LayoutTree {
-    match t.root.clone() {
-        .None => LayoutTree { root: .Some(.Window(win)), next_split_id: t.next_split_id + 1, untouched_force: [win] },
-        .Some(old) => {
-            let node = make_split(t.next_split_id, .Vertical, [
-                WeightedNode { node: .Window(win), weight: 0.5 },
-                WeightedNode { node: old, weight: 0.5 },
-            ]) ?? .Window(win)
-            let untouched = t.untouched_force.clone()
-            untouched.push(win)
-            LayoutTree { root: .Some(node), next_split_id: t.next_split_id + 1, untouched_force: untouched }
+fn root_split(
+    root: Node, window: u32, axis: Axis, newcomer_weight: f64, id: u64,
+) -> Node {
+    make_split(id, axis, [
+        WeightedNode { node: .Window(window), weight: newcomer_weight },
+        WeightedNode { node: root.clone(), weight: 1.0 - newcomer_weight },
+    ]) ?? .Window(window)
+}
+
+fn insert_new_absent(
+    mut t: LayoutTree, win: u32, policy: InsertionPolicy, work: Rect, hints: Map<u32, Size>,
+) -> LayoutTree {
+    let root = match t.root.clone() {
+        .Some(r) => r,
+        .None => return LayoutTree { root: .Some(.Window(win)), next_split_id: t.next_split_id, untouched_force: [] },
+    }
+    if policy == .Force {
+        return insert_force_with_context(mut t, win, work, hints)
+    }
+    let candidate = match automatic_insertion(root.clone(), win, work, hints.clone()) {
+        .Some(c) => c,
+        .None => return LayoutTree { root: .Some(root), next_split_id: t.next_split_id, untouched_force: [] },
+    }
+    let id = t.next_split_id
+    let chosen = if policy == .AutoResize && !AutoInsertion.is_healthy(candidate, work) {
+        let assisted_axis = preferred_axis(work, AUTO_RESIZE_NEW_ROOT_WEIGHT)
+        let assisted = root_split(root.clone(), win, assisted_axis, AUTO_RESIZE_NEW_ROOT_WEIGHT, id)
+        let assisted_tree = LayoutTree { root: .Some(assisted.clone()), next_split_id: id + 1, untouched_force: [] }
+        let (_, assisted_fits) = soft_constrained_bounds(assisted_tree, work, hints.clone())
+        if assisted_fits || !candidate.fits_constraints {
+            assisted
+        } else {
+            Node.split_leaf(root, candidate.target, win, candidate.axis, id)
+        }
+    } else {
+        Node.split_leaf(root, candidate.target, win, candidate.axis, id)
+    }
+    LayoutTree { root: .Some(chosen), next_split_id: t.next_split_id + 1, untouched_force: [] }
+}
+
+/// Auto insertion with the default policy (AutoResize), like a new-window
+/// reconcile. Split each leaf 50/50 on each axis (newcomer leading), score by
+/// constraint fit, deviation of both resulting aspects from 4:3, and an area
+/// term.
+pub fn LayoutTree.insert_auto(move t: LayoutTree, win: u32, work: Rect, hints: Map<u32, Size>) -> LayoutTree {
+    insert_new_absent(mut t, win, .AutoResize, work, hints)
+}
+
+fn balanced_group_sizes(item_count: u64, group_count: u64) -> Vec<u64> {
+    let small = item_count / group_count
+    let large_groups = item_count % group_count
+    let out: Vec<u64> = []
+    for index in 0..group_count {
+        let extra = if index >= group_count - large_groups { 1u64 } else { 0u64 }
+        out.push(small + extra)
+    }
+    out
+}
+
+fn build_grouped_nodes(
+    items: Vec<Node>, outer_axis: Axis, group_sizes: Vec<u64>, first_split_id: u64,
+) -> (Node, u64) {
+    let nid = first_split_id
+    let groups: Vec<WeightedNode> = []
+    let offset: u64 = 0
+    for group_size in group_sizes.view_of() {
+        let members: Vec<Node> = []
+        let k: u64 = 0
+        while k < group_size {
+            members.push(items[offset + k].clone())
+            k += 1
+        }
+        offset += group_size
+        let node = if members.len() == 1 {
+            members[0].clone()
+        } else {
+            let kids: Vec<WeightedNode> = []
+            for m in members.view_of() {
+                kids.push(WeightedNode { node: m.clone(), weight: 1.0 })
+            }
+            let split_id = nid
+            nid += 1
+            make_split(split_id, Axis.other(outer_axis), move kids) ?? .Window(0)
+        }
+        groups.push(WeightedNode { node, weight: 1.0 })
+    }
+    let root = if groups.len() == 1 {
+        groups[0].node.clone()
+    } else {
+        let split_id = nid
+        nid += 1
+        make_split(split_id, outer_axis, move groups) ?? .Window(0)
+    }
+    (root, nid)
+}
+
+fn best_force_packing(
+    items: Vec<Node>, work_rect: Rect, minimums: Map<u32, Size>, first_split_id: u64,
+) -> (Node, u64) {
+    let work_aspect = max_i32(work_rect.w, 1).to_f64() / max_i32(work_rect.h, 1).to_f64()
+    let best_score = 0.0
+    let best_node = Node.Window(0)
+    let best_next = first_split_id
+    let have_best = false
+    for outer_axis in [Axis.Vertical, Axis.Horizontal] {
+        let group_count = 1u64
+        while group_count <= items.len() {
+            let group_sizes = balanced_group_sizes(items.len(), group_count)
+            let penalties: Vec<f64> = []
+            for group_size in group_sizes.view_of() {
+                let aspect = match outer_axis {
+                    .Vertical => work_aspect * group_size.to_f64() / group_count.to_f64(),
+                    .Horizontal => work_aspect * group_count.to_f64() / group_size.to_f64(),
+                }
+                let penalty = insertion_abs(natural_log(aspect / IDEAL_TILED_ASPECT_RATIO))
+                let k: u64 = 0
+                while k < group_size { penalties.push(penalty); k += 1 }
+            }
+            let worst = 0.0
+            let sum = 0.0
+            for p in penalties.view_of() {
+                if p > worst { worst = p }
+                sum += p
+            }
+            let average = if penalties.is_empty() { 0.0 } else { sum / penalties.len().to_f64() }
+            let (candidate, next_split_id) =
+                build_grouped_nodes(items.clone(), outer_axis, group_sizes, first_split_id)
+            let trial = LayoutTree { root: .Some(candidate.clone()), next_split_id, untouched_force: [] }
+            let (_, fits) = soft_constrained_bounds(trial, work_rect, minimums.clone())
+            let score = worst * 2.0 + average + if fits { 0.0 } else { 1000.0 }
+            if !have_best || score + INSERTION_EPSILON < best_score {
+                best_score = score
+                best_node = candidate
+                best_next = next_split_id
+                have_best = true
+            }
+            group_count += 1
         }
     }
+    (best_node, best_next)
 }
 
-/// Reconcile a tree with the desired member set: remove leaves not wanted,
-/// insert missing leaves with the Auto policy. Existing topology survives.
-pub fn LayoutTree.reconcile(move t: LayoutTree, wanted: Vec<u32>, work: Rect, hints: Map<u32, Size>) -> LayoutTree {
+fn insert_force_with_context(
+    mut t: LayoutTree, win: u32, work: Rect, hints: Map<u32, Size>,
+) -> LayoutTree {
+    let root = match t.root.clone() {
+        .Some(r) => r,
+        .None => return LayoutTree { root: .Some(.Window(win)), next_split_id: t.next_split_id, untouched_force: [] },
+    }
+    let old_untouched = t.untouched_force.clone()
+    if old_untouched.is_empty() {
+        let node = root_split(root, win, .Vertical, 0.5, t.next_split_id)
+        return LayoutTree { root: .Some(node), next_split_id: t.next_split_id + 1, untouched_force: [win] }
+    }
+    let base: Option<Node> = .Some(root)
+    let generated: Vec<u32> = []
+    for candidate in old_untouched.view_of() {
+        match base.clone() {
+            .Some(current) => {
+                if Node.contains(current.clone(), candidate) {
+                    generated.push(candidate)
+                    let (removed, _) = Node.remove(current, candidate, 0)
+                    base = removed
+                }
+            }
+            .None => {}
+        }
+    }
+    let items: Vec<Node> = []
+    items.push(.Window(win))
+    for g in generated.view_of() { items.push(.Window(g)) }
+    match base.clone() { .Some(b) => items.push(b), .None => {} }
+    let (node, nid) = best_force_packing(items, work, hints, t.next_split_id)
+    let untouched: Vec<u32> = [win]
+    for w in old_untouched.view_of() { untouched.push(w) }
+    LayoutTree { root: .Some(node), next_split_id: nid, untouched_force: untouched }
+}
+
+/// Force insertion with a default work area (callers without layout context).
+pub fn LayoutTree.insert_force(move t: LayoutTree, win: u32) -> LayoutTree {
+    let work = Rect { x: 0, y: 0, w: 1600, h: 900 }
+    insert_force_with_context(mut t, win, work, Map.new())
+}
+
+/// Reconcile a tree with the desired member set under an explicit new-window
+/// insertion policy. Existing topology survives; only genuinely absent leaves
+/// are inserted. (Rust `reconcile_for_layout`.)
+pub fn LayoutTree.reconcile_for_layout(
+    move t: LayoutTree, wanted: Vec<u32>, policy: InsertionPolicy, work: Rect, hints: Map<u32, Size>,
+) -> LayoutTree {
     let tree = t
     for w in tree.leaves().view_of() {
         if !wanted.contains(w) { tree = tree.remove(w) }
     }
     for w in wanted.view_of() {
-        if !tree.contains(w) { tree = tree.insert_auto(w, work, hints.clone()) }
+        if !tree.contains(w) {
+            tree = insert_new_absent(mut tree, w, policy, work, hints.clone())
+        }
     }
     tree
+}
+
+/// Reconcile with the default AutoResize policy.
+pub fn LayoutTree.reconcile(move t: LayoutTree, wanted: Vec<u32>, work: Rect, hints: Map<u32, Size>) -> LayoutTree {
+    LayoutTree.reconcile_for_layout(move t, wanted, .AutoResize, work, hints)
 }
 
 // ---------------------------------------------------------------------------
@@ -728,7 +984,11 @@ pub fn Node.resize_in(move n: Node, source: u32, side: Side, delta: f64, min_wei
 
 pub fn LayoutTree.resize(move t: LayoutTree, source: u32, side: Side, delta: f64, min_weight: f64) -> LayoutTree {
     match t.root.clone() {
-        .Some(r) => LayoutTree { root: .Some(Node.resize_in(r, source, side, delta, min_weight)), ..t },
+        .Some(r) => LayoutTree {
+            root: .Some(Node.resize_in(r, source, side, delta, min_weight)),
+            next_split_id: t.next_split_id,
+            untouched_force: [],
+        },
         .None => t,
     }
 }
@@ -811,7 +1071,11 @@ pub fn Node.resize_edge_in(move n: Node, source: u32, side: Side, delta: f64, mi
 /// Apply one edge motion to a tree.
 pub fn LayoutTree.resize_edge(move t: LayoutTree, win: u32, side: Side, delta: f64, min_weight: f64) -> LayoutTree {
     match t.root.clone() {
-        .Some(r) => LayoutTree { root: .Some(Node.resize_edge_in(r, win, side, delta, min_weight)), ..t },
+        .Some(r) => LayoutTree {
+            root: .Some(Node.resize_edge_in(r, win, side, delta, min_weight)),
+            next_split_id: t.next_split_id,
+            untouched_force: [],
+        },
         .None => t,
     }
 }
@@ -871,7 +1135,10 @@ pub fn LayoutTree.promote(move t: LayoutTree, win: u32) -> LayoutTree {
     let first = leaves[0]
     if first != win {
         let removed = t.remove(win)
-        removed.insert_force(win)
+        let cleared = LayoutTree {
+            root: removed.root, next_split_id: removed.next_split_id, untouched_force: [],
+        }
+        cleared.insert_force(win)
     } else {
         let second = leaves[1]
         t.swap_windows(first, second)

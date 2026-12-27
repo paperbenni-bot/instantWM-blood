@@ -378,6 +378,16 @@ static void xwl_refresh_props(WmwlHost *h, XwlWindow *w) {
     xwl_get_text_prop(h, w->xid, x->atoms[XWL_A_NET_STARTUP_ID],
                       w->startup_id, sizeof w->startup_id);
 
+    /* _NET_WM_DESKTOP presence matters: absent keeps normal placement, an
+     * explicit 0 selects desktop 0 (Rust has_explicit_net_wm_desktop). */
+    w->has_desktop_hint = 0;
+    w->desktop_hint = 0;
+    uint32_t desktop = 0;
+    if (xwl_get_cardinal(h, w->xid, x->atoms[XWL_A_NET_WM_DESKTOP], &desktop)) {
+        w->has_desktop_hint = 1;
+        w->desktop_hint = desktop;
+    }
+
     w->min_w = w->min_h = w->max_w = w->max_h = 0;
     xcb_get_property_cookie_t hc = xcb_get_property(x->conn, 0, w->xid,
                                                    x->atoms[XWL_A_WM_NORMAL_HINTS],
@@ -1901,6 +1911,10 @@ int32_t xwl_read_props_win(WmwlHost *h, XwlWindow *w, WmwlProps *out) {
     out->flags |= g_wmwl_xwl_props_flags(w->mapped != 0, w->map_requested != 0, w->state_fullscreen != 0,
         w->state_max_v != 0, w->state_max_h != 0, w->parent_xid != 0,
         w->surface != NULL && w->surface->state_activated);
+    if (w->has_desktop_hint) {
+        out->flags |= WM_PROP_HAS_DESKTOP;
+        out->desktop_hint = w->desktop_hint;
+    }
     out->pid = w->pid;
     snprintf((char *)out->title, sizeof out->title, "%s", w->title);
     snprintf((char *)out->app_id, sizeof out->app_id, "%s", w->app_id);

@@ -891,12 +891,16 @@ void host_ensure_cursor(WmwlHost *h) {
      * cursor looked like a crosshair and the arrow did not match the desktop. */
     if (!h->cursor_theme_tried) {
         h->cursor_theme_tried = 1;
-        const char *name = getenv("XCURSOR_THEME");
+        const char *name = h->cursor_theme_name[0] != 0 ? h->cursor_theme_name : getenv("XCURSOR_THEME");
         if (name == NULL || name[0] == 0) name = "Adwaita";
         snprintf(h->cursor_theme_name, sizeof h->cursor_theme_name, "%s", name);
         int32_t size = 24;
-        const char *sz = getenv("XCURSOR_SIZE");
-        if (sz != NULL && atoi(sz) > 0) size = atoi(sz);
+        if (h->cursor_theme_size > 0) {
+            size = h->cursor_theme_size;
+        } else {
+            const char *sz = getenv("XCURSOR_SIZE");
+            if (sz != NULL && atoi(sz) > 0) size = atoi(sz);
+        }
         if (size < 1) size = 1;
         h->cursor_theme_size = size;
         h->cursor_theme = wl_cursor_theme_load(h->cursor_theme_name, (int)size, h->host_shm);
@@ -958,6 +962,53 @@ void host_ensure_cursor(WmwlHost *h) {
     host_cursor_cache_refresh(h);
     image_capture_cursor_changed(h);
 }
+/* Apply the validated `[cursor]` config live (Rust cursor_config reload). An
+ * explicit process environment wins like CursorTheme::from_environment;
+ * otherwise the config theme/size is used and exported for spawned clients. */
+int32_t wmwl_set_cursor_config(uint64_t handle, const uint8_t *theme, int32_t size) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    if (!h->cursor_env_captured) {
+        h->cursor_env_captured = 1;
+        const char *et = getenv("XCURSOR_THEME");
+        if (et != NULL && et[0] != 0) snprintf(h->cursor_env_theme, sizeof h->cursor_env_theme, "%s", et);
+        const char *es = getenv("XCURSOR_SIZE");
+        h->cursor_env_size = (es != NULL && atoi(es) > 0) ? atoi(es) : 0;
+    }
+    char want_theme[64];
+    if (h->cursor_env_theme[0] != 0) {
+        snprintf(want_theme, sizeof want_theme, "%s", h->cursor_env_theme);
+    } else if (theme != NULL && theme[0] != 0) {
+        snprintf(want_theme, sizeof want_theme, "%s", (const char *)theme);
+    } else {
+        snprintf(want_theme, sizeof want_theme, "Adwaita");
+    }
+    int32_t want_size = h->cursor_env_size > 0 ? h->cursor_env_size : (size > 0 ? size : 24);
+    if (want_size < 1) want_size = 1;
+    if (want_size > 255) want_size = 255;
+    snprintf(h->cursor_theme_name, sizeof h->cursor_theme_name, "%s", want_theme);
+    h->cursor_theme_size = want_size;
+    setenv("XCURSOR_THEME", h->cursor_theme_name, 1);
+    char size_buf[16];
+    snprintf(size_buf, sizeof size_buf, "%d", (int)want_size);
+    setenv("XCURSOR_SIZE", size_buf, 1);
+    h->cursor_img_valid = 0;
+    h->cursor_texture_valid = 0;
+    h->cursor_img_theme[0] = 0;
+    if (h->host_shm != NULL) {
+        struct wl_cursor_theme *old = h->cursor_theme;
+        h->cursor_theme = wl_cursor_theme_load(h->cursor_theme_name, (int)want_size, h->host_shm);
+        h->cursor_theme_tried = 1;
+        if (h->host_compositor != NULL && h->host_pointer != NULL) host_ensure_cursor(h);
+        if (old != NULL) wl_cursor_theme_destroy(old);
+        host_cursor_cache_refresh(h);
+    } else {
+        h->cursor_theme_tried = 0;
+    }
+    image_capture_cursor_changed(h);
+    return 1;
+}
+
 void shortcut_cancel(WmwlHost *h) {
     if (h->shortcut_timer && h->shortcut.code)
         wl_event_source_timer_update(h->shortcut_timer, 0);
