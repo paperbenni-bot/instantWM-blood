@@ -7,8 +7,8 @@ unsafe Blood separately so moving pointer operations across the ABI cannot
 masquerade as a verification gain.
 
 The starting inventory counts physical lines in tracked files, including
-comments and embedded tests. There are 35,208 lines in 39 host C files,
-4,877 in other headers, 49,778 in generated protocol files and 21,828 in
+comments and embedded tests. There are 34,649 lines in 38 host C files,
+3,033 in other headers, 52,181 in generated protocol files and 21,828 in
 tests, clients and scripts. See the [earlier audit](docs/C-AUDIT-HISTORY.md)
 for historical context.
 
@@ -38,6 +38,31 @@ For bugs, add a reproducer and record the intentional behavior change. Keep
 the executable transition function shared with the model. Record finite
 bounds and unmodeled behavior explicitly. Passing a model does not prove
 that a callback supplies valid pointers or that a driver releases a buffer.
+
+## Migration evidence
+
+Run `python3 scripts/audit_native.py` from the checkout to repeat the count.
+It includes the embedded generated pair wayland_protocols.c and .h with
+the scanner output. A zero count of explicit std.Unsafe references still
+leaves every foreign call and callback ABI in the trusted boundary.
+
+- Transient seats use the owner resource's destructor to release the global.
+  Bound seats retain no back pointer. The native lifecycle and adversarial
+  tests cover removal while a client still owns the inert seat.
+- Both rasterizers use backend/raster_text.blood. Invalid UTF-8 consumes
+  one byte. The bounded miss cache rejects invalid counts before indexing.
+- IPC stale socket checks now use Linux statx and a nonblocking connect in
+  ipc/ipc_socket.blood. The two identity checks narrow the race with a
+  replacement. They cannot make a pathname unlink atomic with the check.
+- Selection and drag callbacks default to Blood even during startup.
+  A recipient may destroy a drag offer before drop. The native test sends
+  that request before moving again. C still holds source and focus pointers.
+- RandR apply uses current root geometry, grows the framebuffer before
+  configuring CRTCs and delays shrinking until afterwards. Xvfb exercises
+  native apply. Real monitor changes still require hardware acceptance.
+- Gamma input reads into a temporary Blood array. Only complete ramps
+  reach the renderer. The native test exercises competing owners,
+  restoration and an invalid file size.
 
 ## Starting examples and limitations
 
