@@ -843,14 +843,17 @@ typedef struct WmwlSeatRes {
 } WmwlSeatRes;
 
 /* Active touch point tracked across down/motion/up/frame/cancel. The surface
- * id is resolved on each event: surface ids are never reused, and a destroyed
- * surface cancels its points in touch_surface_gone(). In WM touch mode a
- * contact waits (pending) until Blood claims it for a WM gesture or releases
- * it for normal client delivery; wm_claimed is 1 (consumed) or 2 (captured,
- * pointer-like motion/release events follow). */
+ * id is captured at down and resolved on each event (focus lock for the
+ * contact lifetime); surface ids are never reused, and a destroyed surface
+ * cancels its points in touch_surface_gone(). In WM touch mode a contact waits
+ * (pending) until Blood claims it for a WM gesture or releases it for normal
+ * client delivery; wm_claimed is 1 (consumed) or 2 (captured, pointer-like
+ * motion/release events follow). State layout is mirrored by
+ * backend/touch_delivery.blood; keep both sides in sync.
+ */
 #define WM_TOUCH_MAX_POINTS 16
 #define WM_TOUCH_PENDING_CAP 64
-typedef struct WmwlTouchPoint {
+typedef struct TouchPointState {
     int active;
     int32_t id;
     uint32_t surface_id;
@@ -868,15 +871,27 @@ typedef struct WmwlTouchPoint {
     uint32_t down_serial;
     uint32_t up_time;
     uint32_t win;            /* target window/bar id */
-} WmwlTouchPoint;
+} TouchPointState;
+typedef TouchPointState WmwlTouchPoint;
 
 /* One pending WM touch decision passed to Blood through touch_pending_take. */
-typedef struct WmwlTouchPending {
+typedef struct TouchPendingEntry {
     int32_t slot;
     int32_t x, y;
     uint32_t win;
     uint32_t flags;
-} WmwlTouchPending;
+} TouchPendingEntry;
+typedef TouchPendingEntry WmwlTouchPending;
+
+/* Mirrors TouchDeliveryState in backend/touch_delivery.blood. */
+typedef struct TouchDeliveryState {
+    uint32_t wm_mode;
+    uint32_t pending_head;
+    uint32_t pending_tail;
+    uint32_t pad;
+    TouchPointState points[WM_TOUCH_MAX_POINTS];
+    TouchPendingEntry pending[WM_TOUCH_PENDING_CAP];
+} TouchDeliveryState;
 
 #define WM_TOUCH_PENDING_OVER_BORDER 1u
 #define WM_TOUCH_PENDING_AUTO_DELIVER 2u
@@ -1271,10 +1286,7 @@ struct WmwlHost {
     /* Touch capability on our own seat: set from the parent wl_seat (nested),
      * from libinput touch devices (DRM) or by the native test hook. */
     int touch_available;
-    int touch_wm_mode;       /* Blood claims WM-owned contacts via verdicts */
-    WmwlTouchPoint touch_points[WM_TOUCH_MAX_POINTS];
-    WmwlTouchPending touch_pending[WM_TOUCH_PENDING_CAP];
-    uint32_t touch_pending_head, touch_pending_tail;
+    TouchDeliveryState touch; /* Blood-owned touch delivery policy state */
     struct wl_surface *host_surface;
     struct xdg_surface *host_xdg_surface;
     struct xdg_toplevel *host_toplevel;

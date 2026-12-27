@@ -1,0 +1,1381 @@
+namespace instantwm
+
+// Verification models and direct tests for backend/touch_delivery.blood.
+//
+// Finite bounds:
+// - TouchContactModel: two point slots, three contact ids, two surface ids,
+//   native/emulation selection, live/stale motion and up, cancel and
+//   surface-gone. Coordinates, wire sends, pointer resources and client
+//   identity stay in C.
+// - TouchPendingModel: WM mode fixed on, one point slot, two contact ids
+//   (surface/window id equals contact id), two-slot pending ring (one usable
+//   entry), down (client/auto), motion, up, verdict deliver/consume/capture,
+//   pending take/mismatch/other-claimed, cancel, surface gone and lock reset.
+//   Coordinates are symbolic (generated from the contact id); pseudo event
+//   emission, wire sends, wl_lists and live resources stay in C. Multi-slot
+//   allocation and full 16/64 capacities are covered by TouchContactModel,
+//   the direct tests and the native regression clients.
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TouchContactModelPoint {
+    pub active: bool,
+    pub id: u32,
+    pub surface: u32,
+    pub emulated: bool,
+    pub delivered: bool,
+}
+
+pub fn TouchContactModelPoint.empty() -> TouchContactModelPoint {
+    TouchContactModelPoint {
+        active: false, id: 0u32, surface: 0u32,
+        emulated: false, delivered: false,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TouchContactModelState {
+    pub points: [TouchContactModelPoint; 2],
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TouchContactModelAction {
+    Down(u32, u32, bool),
+    Motion(u32, bool),
+    Up(u32),
+    Cancel,
+    SurfaceGone(u32),
+}
+
+@derive(std.Copy)
+pub struct TouchContactModel {}
+
+fn touch_contact_model_init() -> TouchContactModelState {
+    TouchContactModelState {
+        points: [TouchContactModelPoint.empty(); 2],
+        invalid: false,
+    }
+}
+
+fn touch_contact_model_prod(state: TouchContactModelState) -> TouchDeliveryState {
+    let prod = TouchDeliveryState.empty()
+    let i: u32 = 0u32
+    while i < 2u32 {
+        let mp = state.points[i.to_u64()]
+        let pt = TouchPointState.empty()
+        if mp.active {
+            pt.active = 1i32
+            pt.id = mp.id.to_i32()
+            pt.surface_id = mp.surface
+            pt.pointer_emulated = if mp.emulated { 1i32 } else { 0i32 }
+            pt.delivered = if mp.delivered { 1i32 } else { 0i32 }
+            pt.win = mp.surface
+            pt.x = (mp.id * 10u32).to_f64()
+            pt.y = (mp.id * 20u32).to_f64()
+        }
+        prod.points[i.to_u64()] = pt
+        i += 1u32
+    }
+    prod
+}
+
+fn touch_contact_model_from_prod(prod: TouchDeliveryState) -> TouchContactModelState {
+    let state = touch_contact_model_init()
+    let i: u32 = 0u32
+    while i < 2u32 {
+        let pt = prod.points[i.to_u64()]
+        if pt.active != 0i32 {
+            state.points[i.to_u64()] = TouchContactModelPoint {
+                active: true,
+                id: pt.id.to_u32(),
+                surface: pt.surface_id,
+                emulated: pt.pointer_emulated != 0i32,
+                delivered: pt.delivered != 0i32,
+            }
+        }
+        i += 1u32
+    }
+    state
+}
+
+fn contact_model_find(state: TouchContactModelState, id: u32) -> i32 {
+    let i: u32 = 0u32
+    while i < 2u32 {
+        if state.points[i.to_u64()].active && state.points[i.to_u64()].id == id {
+            return i.to_i32()
+        }
+        i += 1u32
+    }
+    -1i32
+}
+
+fn contact_model_decision_ok(
+    out: TouchDecision, want_action: u32, want_mode: u32,
+    want_slot: i32, want_result: u32, want_code: u32,
+) -> bool {
+    out.action == want_action && out.mode == want_mode &&
+        out.slot == want_slot && out.result == want_result &&
+        out.code == want_code
+}
+
+fn touch_contact_model_expected(
+    mut state: TouchContactModelState, action: TouchContactModelAction,
+) -> (TouchContactModelState, u32, u32, i32, u32, u32, u32) {
+    // returns (state, action, mode, slot, result, code, batch_signature)
+    let out_action = TOUCH_ACT_NONE
+    let out_mode = TOUCH_MODE_NONE
+    let out_slot = -1i32
+    let out_result = 0u32
+    let out_code = 0u32
+    let batch_sig = 0u32
+    match action {
+        .Down(id, surface, has_native) => {
+            let slot = contact_model_find(state, id)
+            if slot < 0i32 {
+                let i: u32 = 0u32
+                while i < 2u32 {
+                    if !state.points[i.to_u64()].active {
+                        slot = i.to_i32()
+                        break
+                    }
+                    i += 1u32
+                }
+            }
+            if slot >= 0i32 {
+                let emu = !has_native
+                state.points[slot.to_u32().to_u64()] = TouchContactModelPoint {
+                    active: true, id: id, surface: surface,
+                    emulated: emu, delivered: true,
+                }
+                out_action = TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_DELIVER_DOWN
+                out_mode = if emu { TOUCH_MODE_EMULATE } else { TOUCH_MODE_NATIVE }
+                out_slot = slot
+                out_result = 1u32
+            }
+        },
+        .Motion(id, live) => {
+            let slot = contact_model_find(state, id)
+            if slot >= 0i32 {
+                out_slot = slot
+                out_result = 1u32
+                let p = state.points[slot.to_u32().to_u64()]
+                if live {
+                    out_action = TOUCH_ACT_SEND_MOTION | TOUCH_ACT_MARK_DIRTY
+                    out_mode = if p.emulated { TOUCH_MODE_EMULATE } else { TOUCH_MODE_NATIVE }
+                }
+            }
+        },
+        .Up(id) => {
+            let slot = contact_model_find(state, id)
+            if slot >= 0i32 {
+                out_slot = slot
+                out_result = 1u32
+                let p = state.points[slot.to_u32().to_u64()]
+                out_action = TOUCH_ACT_SEND_UP | TOUCH_ACT_MARK_DIRTY
+                out_mode = if p.emulated { TOUCH_MODE_EMULATE } else { TOUCH_MODE_NATIVE }
+                state.points[slot.to_u32().to_u64()] = TouchContactModelPoint.empty()
+            }
+        },
+        .Cancel => {
+            let i: u32 = 0u32
+            while i < 2u32 {
+                let p = state.points[i.to_u64()]
+                if p.active {
+                    state.points[i.to_u64()] = TouchContactModelPoint.empty()
+                }
+                i += 1u32
+            }
+        },
+        .SurfaceGone(surface) => {
+            let i: u32 = 0u32
+            while i < 2u32 {
+                let p = state.points[i.to_u64()]
+                if p.active && p.surface == surface {
+                    state.points[i.to_u64()] = TouchContactModelPoint.empty()
+                }
+                i += 1u32
+            }
+        },
+    }
+    (state, out_action, out_mode, out_slot, out_result, out_code, batch_sig)
+}
+
+impl verify.Model<TouchContactModelState, TouchContactModelAction> for TouchContactModel {
+    fn init(_model: Self, mut out: Vec<TouchContactModelState>) {
+        out.push(touch_contact_model_init())
+    }
+
+    fn actions(
+        _model: Self, _state: TouchContactModelState,
+        mut out: Vec<TouchContactModelAction>,
+    ) {
+        for id in 1u32..4u32 {
+            for surface in 1u32..3u32 {
+                for native in [false, true] {
+                    out.push(TouchContactModelAction.Down(id, surface, native))
+                }
+            }
+            out.push(TouchContactModelAction.Motion(id, true))
+            out.push(TouchContactModelAction.Motion(id, false))
+            out.push(TouchContactModelAction.Up(id))
+        }
+        out.push(TouchContactModelAction.Cancel)
+        out.push(TouchContactModelAction.SurfaceGone(1u32))
+        out.push(TouchContactModelAction.SurfaceGone(2u32))
+    }
+
+    fn step(
+        _model: Self, state: TouchContactModelState,
+        action: TouchContactModelAction,
+    ) -> Option<TouchContactModelState> {
+        let prod = touch_contact_model_prod(state)
+        let expected_state = state
+        let want_state = state
+        let want_action = TOUCH_ACT_NONE
+        let want_mode = TOUCH_MODE_NONE
+        let want_slot = -1i32
+        let want_result = 0u32
+        let want_code = 0u32
+        let out = TouchDecision.none()
+        let batch = TouchBatchDecision.none()
+        let batch_mismatch = false
+        match action {
+            .Down(id, surface, native) => {
+                let input = TouchDownInput {
+                    id: id.to_i32(), time: 100u32, x: 10.0, y: 20.0,
+                    ix: 10i32, iy: 20i32, serial: 7u32, surface_id: surface,
+                    win: surface, target_live: true, has_native: native,
+                    over_border: false, bar_hit: false, layer_target: false,
+                    auto_client: false,
+                }
+                touch_down_transition(
+                    mut prod, input, 2u32, 3u32, mut out,
+                )
+                let exp = touch_contact_model_expected(mut expected_state, action)
+                want_state = exp.0
+                want_action = exp.1
+                want_mode = exp.2
+                want_slot = exp.3
+                want_result = exp.4
+                want_code = exp.5
+            },
+            .Motion(id, live) => {
+                touch_motion_transition(
+                    mut prod, id.to_i32(), 101u32, 30.0, 40.0,
+                    live, 2u32, mut out,
+                )
+                let exp = touch_contact_model_expected(mut expected_state, action)
+                want_state = exp.0
+                want_action = exp.1
+                want_mode = exp.2
+                want_slot = exp.3
+                want_result = exp.4
+                want_code = exp.5
+            },
+            .Up(id) => {
+                touch_up_transition(
+                    mut prod, id.to_i32(), 102u32, true, 2u32, mut out,
+                )
+                let exp = touch_contact_model_expected(mut expected_state, action)
+                want_state = exp.0
+                want_action = exp.1
+                want_mode = exp.2
+                want_slot = exp.3
+                want_result = exp.4
+                want_code = exp.5
+            },
+            .Cancel => {
+                touch_cancel_transition(mut prod, 2u32, mut batch)
+                let exp = touch_contact_model_expected(mut expected_state, action)
+                want_state = exp.0
+                let count_expected = 0u32
+                let i: u32 = 0u32
+                while i < 2u32 {
+                    let p = state.points[i.to_u64()]
+                    if p.active {
+                        count_expected = count_expected + 1u32
+                    }
+                    i += 1u32
+                }
+                batch_mismatch = batch.cancel_all != 1u32 ||
+                    batch.count != count_expected || batch.touched != 0u32
+                if !batch_mismatch {
+                    let a: u32 = 0u32
+                    while a < batch.count {
+                        let act = batch.actions[a.to_u64()]
+                        let p = state.points[act.slot.to_u32().to_u64()]
+                        let want_bits = TOUCH_SLOT_ACTION_CANCEL_CLIENT
+                        if p.emulated {
+                            want_bits = want_bits | TOUCH_SLOT_ACTION_EMULATE_UP
+                        }
+                        if act.action != want_bits || act.surface_id != p.surface ||
+                            act.code != 0u32 || act.win != p.surface ||
+                            !p.active {
+                            batch_mismatch = true
+                        }
+                        a += 1u32
+                    }
+                }
+            },
+            .SurfaceGone(surface) => {
+                touch_surface_gone_transition(mut prod, surface, 2u32, mut batch)
+                let exp = touch_contact_model_expected(mut expected_state, action)
+                want_state = exp.0
+                let count_expected = 0u32
+                let touched_expected = 0u32
+                let i: u32 = 0u32
+                while i < 2u32 {
+                    let p = state.points[i.to_u64()]
+                    if p.active && p.surface == surface {
+                        count_expected = count_expected + 1u32
+                        touched_expected = 1u32
+                    }
+                    i += 1u32
+                }
+                batch_mismatch = batch.cancel_all != 0u32 ||
+                    batch.touched != touched_expected ||
+                    batch.count != count_expected
+                if !batch_mismatch {
+                    let a: u32 = 0u32
+                    while a < batch.count {
+                        let act = batch.actions[a.to_u64()]
+                        let p = state.points[act.slot.to_u32().to_u64()]
+                        let want_bits = TOUCH_SLOT_ACTION_CANCEL_CLIENT
+                        if p.emulated {
+                            want_bits = want_bits | TOUCH_SLOT_ACTION_EMULATE_UP
+                        }
+                        if act.action != want_bits || act.surface_id != p.surface ||
+                            act.code != 0u32 || act.win != p.surface ||
+                            !p.active || p.surface != surface {
+                            batch_mismatch = true
+                        }
+                        a += 1u32
+                    }
+                }
+            },
+        }
+        let actual_state = touch_contact_model_from_prod(prod)
+        let mismatch = actual_state != want_state ||
+            !contact_model_decision_ok(
+                out, want_action, want_mode, want_slot, want_result, want_code,
+            ) || batch_mismatch
+        .Some(TouchContactModelState {
+            points: want_state.points,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: TouchContactModelState, mut broken: Vec<verify.FailureId>) {
+        let ids_ok = true
+        let i: u32 = 0u32
+        while i < 2u32 {
+            let p = state.points[i.to_u64()]
+            if p.active && (p.id == 0u32 || p.id > 3u32 || p.surface == 0u32 ||
+                p.surface > 2u32) {
+                ids_ok = false
+            }
+            i += 1u32
+        }
+        if state.invalid || !ids_ok {
+            broken.push(verify.FailureId.invariant(
+                "touch_contact", verify.FailureKind.Custom("focus-and-delivery"),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WM pending queue / verdict model
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TouchPendingModelPoint {
+    pub id: u32,          // 0 inactive, 1 native, 2 emulated
+    pub surface: u32,     // focus surface id (0 after pending surface-gone)
+    pub pending: bool,
+    pub claimed: u32,     // 0 none, 1 consumed, 2 captured
+    pub cancelled: bool,
+    pub ended: bool,
+    pub moved: bool,      // motion recorded while pending
+}
+
+pub fn TouchPendingModelPoint.empty() -> TouchPendingModelPoint {
+    TouchPendingModelPoint {
+        id: 0u32, surface: 0u32, pending: false, claimed: 0u32,
+        cancelled: false, ended: false, moved: false,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TouchPendingModelEntry {
+    pub slot: u32,        // touch id; also the target window id in this model
+    pub flags: u32,
+}
+
+pub fn TouchPendingModelEntry.empty() -> TouchPendingModelEntry {
+    TouchPendingModelEntry { slot: 0u32, flags: 0u32 }
+}
+
+pub const TOUCH_PENDING_MODEL_POINTS: u32 = 1u32
+pub const TOUCH_PENDING_MODEL_RING: u32 = 2u32
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct TouchPendingModelState {
+    pub head: u32,
+    pub tail: u32,
+    pub points: [TouchPendingModelPoint; 1],
+    pub ring: [TouchPendingModelEntry; 2],
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum TouchPendingModelAction {
+    DownClient(u32),
+    DownAuto(u32),
+    Motion(u32),
+    Up(u32),
+    Verdict(u32, i32),
+    Take(u32),
+    Cancel,
+    SurfaceGone(u32),
+    LockReset,
+}
+
+@derive(std.Copy)
+pub struct TouchPendingModel {}
+
+fn touch_pending_model_init() -> TouchPendingModelState {
+    TouchPendingModelState {
+        head: 0u32, tail: 0u32,
+        points: [TouchPendingModelPoint.empty(); 1],
+        ring: [TouchPendingModelEntry.empty(); 2],
+        invalid: false,
+    }
+}
+
+fn touch_pending_model_native(id: u32) -> bool { id == 1u32 }
+
+fn touch_pending_model_flags(auto_client: bool) -> u32 {
+    if auto_client { WM_TOUCH_PENDING_AUTO_DELIVER } else { 0u32 }
+}
+
+fn touch_pending_model_prod(state: TouchPendingModelState) -> TouchDeliveryState {
+    let prod = TouchDeliveryState.empty()
+    prod.wm_mode = 1u32
+    prod.pending_head = state.head
+    prod.pending_tail = state.tail
+    let i: u32 = 0u32
+    while i < TOUCH_PENDING_MODEL_POINTS {
+        let mp = state.points[i.to_u64()]
+        let pt = TouchPointState.empty()
+        if mp.id != 0u32 {
+            pt.active = 1i32
+            pt.id = mp.id.to_i32()
+            pt.surface_id = mp.surface
+            pt.pointer_emulated = if !touch_pending_model_native(mp.id) { 1i32 } else { 0i32 }
+            pt.pending = if mp.pending { 1i32 } else { 0i32 }
+            pt.wm_claimed = mp.claimed.to_i32()
+            pt.delivered = if !mp.pending && mp.claimed == 0u32 { 1i32 } else { 0i32 }
+            pt.cancelled = if mp.cancelled { 1i32 } else { 0i32 }
+            pt.ended = if mp.ended { 1i32 } else { 0i32 }
+            pt.motion_seen = if mp.moved { 1i32 } else { 0i32 }
+            pt.win = mp.id
+            pt.x = (mp.id * 10u32).to_f64()
+            pt.y = (mp.id * 20u32).to_f64()
+            pt.down_x = (mp.id * 10u32).to_f64()
+            pt.down_y = (mp.id * 20u32).to_f64()
+            pt.time = 100u32 + mp.id
+            pt.down_time = 100u32 + mp.id
+            pt.down_serial = 50u32 + mp.id
+            pt.up_time = 200u32 + mp.id
+        }
+        prod.points[i.to_u64()] = pt
+        i += 1u32
+    }
+    let r: u32 = 0u32
+    while r < TOUCH_PENDING_MODEL_RING {
+        let e = state.ring[r.to_u64()]
+        prod.pending[r.to_u64()] = TouchPendingEntry {
+            slot: e.slot.to_i32(),
+            x: (e.slot * 10u32).to_i32(),
+            y: (e.slot * 20u32).to_i32(),
+            win: e.slot,
+            flags: e.flags,
+        }
+        r += 1u32
+    }
+    prod
+}
+
+fn touch_pending_model_from_prod(prod: TouchDeliveryState) -> TouchPendingModelState {
+    let state = touch_pending_model_init()
+    state.head = prod.pending_head
+    state.tail = prod.pending_tail
+    let i: u32 = 0u32
+    while i < TOUCH_PENDING_MODEL_POINTS {
+        let pt = prod.points[i.to_u64()]
+        if pt.active != 0i32 {
+            let pending = pt.pending != 0i32
+            state.points[i.to_u64()] = TouchPendingModelPoint {
+                id: pt.id.to_u32(),
+                surface: pt.surface_id,
+                pending: pending,
+                claimed: pt.wm_claimed.to_u32(),
+                cancelled: pt.cancelled != 0i32,
+                ended: pt.ended != 0i32,
+                moved: pending && pt.motion_seen != 0i32,
+            }
+        }
+        i += 1u32
+    }
+    let r: u32 = 0u32
+    while r < TOUCH_PENDING_MODEL_RING {
+        let e = prod.pending[r.to_u64()]
+        state.ring[r.to_u64()] = TouchPendingModelEntry {
+            slot: e.slot.to_u32(), flags: e.flags,
+        }
+        r += 1u32
+    }
+    state
+}
+
+fn pending_model_find(state: TouchPendingModelState, id: u32) -> i32 {
+    let i: u32 = 0u32
+    while i < TOUCH_PENDING_MODEL_POINTS {
+        if state.points[i.to_u64()].id == id { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+fn pending_model_push(
+    mut state: TouchPendingModelState, id: u32, auto_client: bool,
+) -> bool {
+    let next = (state.head + 1u32) % TOUCH_PENDING_MODEL_RING
+    if next == state.tail { return false }
+    state.ring[state.head.to_u64()] = TouchPendingModelEntry {
+        slot: id, flags: touch_pending_model_flags(auto_client),
+    }
+    state.head = next
+    true
+}
+
+fn pending_model_action_ok(
+    out: TouchDecision, want_action: u32, want_mode: u32,
+    want_slot: i32, want_result: u32, want_code: u32,
+) -> bool {
+    out.action == want_action && out.mode == want_mode &&
+        out.slot == want_slot && out.result == want_result &&
+        out.code == want_code
+}
+
+fn pending_model_batch_clear(mut out: TouchBatchDecision) {
+    out.count = 0u32
+    out.touched = 0u32
+    out.cancel_all = 0u32
+    out.pad = 0u32
+    let i: u32 = 0u32
+    while i < TOUCH_MAX_POINTS {
+        out.actions[i.to_u64()] = TouchSlotAction.none()
+        i += 1u32
+    }
+}
+
+fn pending_model_batch_add(
+    mut out: TouchBatchDecision, slot: i32, action: u32, code: u32,
+    surface_id: u32, win: u32,
+) {
+    if out.count < TOUCH_MAX_POINTS {
+        out.actions[out.count.to_u64()] = TouchSlotAction {
+            slot: slot, action: action, code: code,
+            surface_id: surface_id, win: win,
+        }
+        out.count = out.count + 1u32
+    }
+}
+
+fn pending_model_expected(
+    mut state: TouchPendingModelState, action: TouchPendingModelAction,
+) -> (TouchPendingModelState, TouchDecision, TouchPendingDecision, TouchBatchDecision) {
+    let out = TouchDecision.none()
+    let take = TouchPendingDecision.none()
+    let batch = TouchBatchDecision.none()
+    pending_model_batch_clear(mut batch)
+    match action {
+        .DownClient(id) | .DownAuto(id) => {
+            let auto_client = match action {
+                .DownAuto(_) => true,
+                _ => false,
+            }
+            let slot = pending_model_find(state, id)
+            if slot < 0i32 {
+                let i: u32 = 0u32
+                while i < TOUCH_PENDING_MODEL_POINTS {
+                    if state.points[i.to_u64()].id == 0u32 {
+                        slot = i.to_i32()
+                        break
+                    }
+                    i += 1u32
+                }
+            }
+            if slot < 0i32 { return (state, out, take, batch) }
+            out.slot = slot
+            out.result = 1u32
+            let mode = if touch_pending_model_native(id) {
+                TOUCH_MODE_NATIVE
+            } else {
+                TOUCH_MODE_EMULATE
+            }
+            let pt = TouchPendingModelPoint {
+                id: id, surface: id, pending: false, claimed: 0u32,
+                cancelled: false, ended: false, moved: false,
+            }
+            state.points[slot.to_u32().to_u64()] = pt
+            let pushed = pending_model_push(mut state, id, auto_client)
+            if auto_client {
+                let bits = TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_DELIVER_DOWN |
+                    (if pushed { 0u32 } else { TOUCH_ACT_RING_FULL })
+                out.action = bits
+                out.mode = mode
+            } else if pushed {
+                pt.pending = true
+                out.action = TOUCH_ACT_MARK_DIRTY
+                state.points[slot.to_u32().to_u64()] = pt
+            } else {
+                // Ring-full fix: drop the contact instead of leaving pending.
+                out.action = TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_RING_FULL
+                state.points[slot.to_u32().to_u64()] = TouchPendingModelPoint.empty()
+            }
+        },
+        .Motion(id) => {
+            let slot = pending_model_find(state, id)
+            if slot < 0i32 { return (state, out, take, batch) }
+            out.slot = slot
+            out.result = 1u32
+            let idx = slot.to_u32().to_u64()
+            let pt = state.points[idx]
+            if pt.pending {
+                pt.moved = true
+                state.points[idx] = pt
+            } else if pt.claimed != 0u32 {
+                if pt.claimed == 2u32 {
+                    out.action = TOUCH_ACT_PSEUDO_MOTION | TOUCH_ACT_MARK_DIRTY
+                }
+            } else {
+                out.action = TOUCH_ACT_SEND_MOTION | TOUCH_ACT_MARK_DIRTY
+                out.mode = if touch_pending_model_native(pt.id) {
+                    TOUCH_MODE_NATIVE
+                } else {
+                    TOUCH_MODE_EMULATE
+                }
+            }
+        },
+        .Up(id) => {
+            let slot = pending_model_find(state, id)
+            if slot < 0i32 { return (state, out, take, batch) }
+            out.slot = slot
+            out.result = 1u32
+            let idx = slot.to_u32().to_u64()
+            let pt = state.points[idx]
+            if pt.pending {
+                pt.ended = true
+                state.points[idx] = pt
+            } else if pt.claimed != 0u32 {
+                if pt.claimed == 2u32 {
+                    out.action = TOUCH_ACT_PSEUDO_RELEASE | TOUCH_ACT_MARK_DIRTY
+                    out.code = TOUCH_RELEASE_UP_CODE
+                } else {
+                    out.action = TOUCH_ACT_MARK_DIRTY
+                }
+                state.points[idx] = TouchPendingModelPoint.empty()
+            } else {
+                out.action = TOUCH_ACT_SEND_UP | TOUCH_ACT_MARK_DIRTY
+                out.mode = if touch_pending_model_native(pt.id) {
+                    TOUCH_MODE_NATIVE
+                } else {
+                    TOUCH_MODE_EMULATE
+                }
+                state.points[idx] = TouchPendingModelPoint.empty()
+            }
+        },
+        .Verdict(id, outcome) => {
+            let slot = pending_model_find(state, id)
+            if slot < 0i32 { return (state, out, take, batch) }
+            let idx = slot.to_u32().to_u64()
+            let pt = state.points[idx]
+            if !pt.pending { return (state, out, take, batch) }
+            pt.pending = false
+            out.slot = slot
+            out.result = 1u32
+            if outcome <= 0i32 {
+                if pt.cancelled || pt.surface == 0u32 {
+                    out.action = TOUCH_ACT_MARK_DIRTY
+                    state.points[idx] = TouchPendingModelPoint.empty()
+                } else {
+                    let native = touch_pending_model_native(id)
+                    out.mode = if native { TOUCH_MODE_NATIVE } else { TOUCH_MODE_EMULATE }
+                    let bits = TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_DELIVER_DOWN |
+                        (if pt.moved { TOUCH_ACT_SEND_MOTION } else { 0u32 }) |
+                        (if pt.ended { TOUCH_ACT_SEND_UP } else { 0u32 })
+                    out.action = bits
+                    if pt.ended {
+                        state.points[idx] = TouchPendingModelPoint.empty()
+                    } else {
+                        state.points[idx] = TouchPendingModelPoint {
+                            id: pt.id, surface: pt.surface, pending: false,
+                            claimed: 0u32, cancelled: false, ended: false,
+                            moved: false,
+                        }
+                    }
+                }
+            } else {
+                pt.claimed = if outcome >= 2i32 { 2u32 } else { 1u32 }
+                if pt.cancelled {
+                    if pt.claimed == 2u32 {
+                        out.action = TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_PSEUDO_RELEASE
+                        out.code = TOUCH_RELEASE_CANCEL_CODE
+                    } else {
+                        out.action = TOUCH_ACT_MARK_DIRTY
+                    }
+                    state.points[idx] = TouchPendingModelPoint.empty()
+                } else if pt.ended {
+                    if pt.claimed == 2u32 {
+                        out.action = TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_PSEUDO_RELEASE
+                        out.code = TOUCH_RELEASE_UP_CODE
+                    } else {
+                        out.action = TOUCH_ACT_MARK_DIRTY
+                    }
+                    state.points[idx] = TouchPendingModelPoint.empty()
+                } else {
+                    out.action = TOUCH_ACT_MARK_DIRTY
+                    state.points[idx] = TouchPendingModelPoint {
+                        id: pt.id, surface: pt.surface, pending: false,
+                        claimed: pt.claimed, cancelled: false, ended: false,
+                        moved: false,
+                    }
+                }
+            }
+        },
+        .Take(win) => {
+            if state.head == state.tail { return (state, out, take, batch) }
+            let e = state.ring[state.tail.to_u64()]
+            if e.slot != win { return (state, out, take, batch) }
+            state.tail = (state.tail + 1u32) % TOUCH_PENDING_MODEL_RING
+            let flags = e.flags
+            let i: u32 = 0u32
+            while i < TOUCH_PENDING_MODEL_POINTS {
+                let p = state.points[i.to_u64()]
+                if p.id != 0u32 && p.id != e.slot && p.claimed != 0u32 {
+                    flags = flags | WM_TOUCH_PENDING_OTHER_CLAIMED
+                    break
+                }
+                i += 1u32
+            }
+            take.ok = 1u32
+            take.slot = e.slot.to_i32()
+            take.x = (e.slot * 10u32).to_i32()
+            take.y = (e.slot * 20u32).to_i32()
+            take.win = e.slot
+            take.flags = flags
+        },
+        .Cancel => {
+            let i: u32 = 0u32
+            while i < TOUCH_PENDING_MODEL_POINTS {
+                let idx = i.to_u64()
+                let p = state.points[idx]
+                if p.id != 0u32 {
+                    if p.pending {
+                        p.cancelled = true
+                        state.points[idx] = p
+                    } else if p.claimed != 0u32 {
+                        if p.claimed == 2u32 {
+                            pending_model_batch_add(
+                                mut batch, i.to_i32(),
+                                TOUCH_SLOT_ACTION_PSEUDO_RELEASE,
+                                TOUCH_RELEASE_CANCEL_CODE, p.surface, p.id,
+                            )
+                        }
+                        state.points[idx] = TouchPendingModelPoint.empty()
+                    } else {
+                        let bits = TOUCH_SLOT_ACTION_CANCEL_CLIENT
+                        if !touch_pending_model_native(p.id) {
+                            bits = bits | TOUCH_SLOT_ACTION_EMULATE_UP
+                        }
+                        pending_model_batch_add(
+                            mut batch, i.to_i32(), bits, 0u32, p.surface, p.id,
+                        )
+                        state.points[idx] = TouchPendingModelPoint.empty()
+                    }
+                }
+                i += 1u32
+            }
+        },
+        .SurfaceGone(surface) => {
+            let i: u32 = 0u32
+            while i < TOUCH_PENDING_MODEL_POINTS {
+                let idx = i.to_u64()
+                let p = state.points[idx]
+                if p.id != 0u32 && p.surface == surface {
+                    if p.pending {
+                        p.surface = 0u32
+                        p.cancelled = true
+                        state.points[idx] = p
+                    } else if p.claimed != 0u32 {
+                        if p.claimed == 2u32 {
+                            pending_model_batch_add(
+                                mut batch, i.to_i32(),
+                                TOUCH_SLOT_ACTION_PSEUDO_RELEASE,
+                                TOUCH_RELEASE_CANCEL_CODE, p.surface, p.id,
+                            )
+                        }
+                        state.points[idx] = TouchPendingModelPoint.empty()
+                    } else {
+                        batch.touched = 1u32
+                        let bits = TOUCH_SLOT_ACTION_CANCEL_CLIENT
+                        if !touch_pending_model_native(p.id) {
+                            bits = bits | TOUCH_SLOT_ACTION_EMULATE_UP
+                        }
+                        pending_model_batch_add(
+                            mut batch, i.to_i32(), bits, 0u32, p.surface, p.id,
+                        )
+                        state.points[idx] = TouchPendingModelPoint.empty()
+                    }
+                }
+                i += 1u32
+            }
+        },
+        .LockReset => {
+            let i: u32 = 0u32
+            while i < TOUCH_PENDING_MODEL_POINTS {
+                let idx = i.to_u64()
+                let p = state.points[idx]
+                if p.id != 0u32 {
+                    if p.pending {
+                        p.cancelled = true
+                        state.points[idx] = p
+                    } else if p.claimed != 0u32 {
+                        if p.claimed == 2u32 {
+                            pending_model_batch_add(
+                                mut batch, i.to_i32(),
+                                TOUCH_SLOT_ACTION_PSEUDO_RELEASE,
+                                TOUCH_RELEASE_CANCEL_CODE, p.surface, p.id,
+                            )
+                        }
+                        state.points[idx] = TouchPendingModelPoint.empty()
+                    } else {
+                        if !touch_pending_model_native(p.id) {
+                            pending_model_batch_add(
+                                mut batch, i.to_i32(),
+                                TOUCH_SLOT_ACTION_EMULATE_UP,
+                                0u32, p.surface, p.id,
+                            )
+                        }
+                        state.points[idx] = TouchPendingModelPoint.empty()
+                    }
+                }
+                i += 1u32
+            }
+        },
+    }
+    (state, out, take, batch)
+}
+
+fn pending_model_batch_eq(a: TouchBatchDecision, b: TouchBatchDecision) -> bool {
+    if a.count != b.count || a.touched != b.touched ||
+        a.cancel_all != b.cancel_all {
+        return false
+    }
+    let i: u32 = 0u32
+    while i < a.count {
+        let x = a.actions[i.to_u64()]
+        let y = b.actions[i.to_u64()]
+        if x.slot != y.slot || x.action != y.action || x.code != y.code ||
+            x.surface_id != y.surface_id || x.win != y.win {
+            return false
+        }
+        i += 1u32
+    }
+    true
+}
+
+impl verify.Model<TouchPendingModelState, TouchPendingModelAction> for TouchPendingModel {
+    fn init(_model: Self, mut out: Vec<TouchPendingModelState>) {
+        out.push(touch_pending_model_init())
+    }
+
+    fn actions(
+        _model: Self, _state: TouchPendingModelState,
+        mut out: Vec<TouchPendingModelAction>,
+    ) {
+        for id in 1u32..3u32 {
+            out.push(TouchPendingModelAction.DownClient(id))
+            out.push(TouchPendingModelAction.DownAuto(id))
+            out.push(TouchPendingModelAction.Motion(id))
+            out.push(TouchPendingModelAction.Up(id))
+            out.push(TouchPendingModelAction.Verdict(id, 0i32))
+            out.push(TouchPendingModelAction.Verdict(id, 1i32))
+            out.push(TouchPendingModelAction.Verdict(id, 2i32))
+        }
+        for win in 1u32..4u32 {
+            out.push(TouchPendingModelAction.Take(win))
+        }
+        out.push(TouchPendingModelAction.Cancel)
+        out.push(TouchPendingModelAction.SurfaceGone(1u32))
+        out.push(TouchPendingModelAction.SurfaceGone(2u32))
+        out.push(TouchPendingModelAction.LockReset)
+    }
+
+    fn step(
+        _model: Self, state: TouchPendingModelState,
+        action: TouchPendingModelAction,
+    ) -> Option<TouchPendingModelState> {
+        let prod = touch_pending_model_prod(state)
+        let expected_state = state
+        let out = TouchDecision.none()
+        let take = TouchPendingDecision.none()
+        let batch = TouchBatchDecision.none()
+        pending_model_batch_clear(mut batch)
+        let mode_decision = false
+        let take_decision = false
+        let batch_decision = false
+        match action {
+            .DownClient(id) => {
+                let input = TouchDownInput {
+                    id: id.to_i32(), time: 100u32 + id,
+                    x: (id * 10u32).to_f64(), y: (id * 20u32).to_f64(),
+                    ix: (id * 10u32).to_i32(), iy: (id * 20u32).to_i32(),
+                    serial: 50u32 + id, surface_id: id, win: id,
+                    target_live: true, has_native: touch_pending_model_native(id),
+                    over_border: false, bar_hit: false, layer_target: false,
+                    auto_client: false,
+                }
+                touch_down_transition(mut prod, input, TOUCH_PENDING_MODEL_POINTS, TOUCH_PENDING_MODEL_RING, mut out)
+                mode_decision = true
+            },
+            .DownAuto(id) => {
+                let input = TouchDownInput {
+                    id: id.to_i32(), time: 100u32 + id,
+                    x: (id * 10u32).to_f64(), y: (id * 20u32).to_f64(),
+                    ix: (id * 10u32).to_i32(), iy: (id * 20u32).to_i32(),
+                    serial: 50u32 + id, surface_id: id, win: id,
+                    target_live: true, has_native: touch_pending_model_native(id),
+                    over_border: false, bar_hit: false, layer_target: false,
+                    auto_client: true,
+                }
+                touch_down_transition(mut prod, input, TOUCH_PENDING_MODEL_POINTS, TOUCH_PENDING_MODEL_RING, mut out)
+                mode_decision = true
+            },
+            .Motion(id) => {
+                touch_motion_transition(
+                    mut prod, id.to_i32(), 300u32 + id,
+                    (id * 10u32).to_f64(), (id * 20u32).to_f64(),
+                    true, TOUCH_PENDING_MODEL_POINTS, mut out,
+                )
+                mode_decision = true
+            },
+            .Up(id) => {
+                touch_up_transition(
+                    mut prod, id.to_i32(), 200u32 + id, true, TOUCH_PENDING_MODEL_POINTS, mut out,
+                )
+                mode_decision = true
+            },
+            .Verdict(id, outcome) => {
+                let has_native = touch_pending_model_native(id)
+                let _ = touch_verdict_transition(
+                    mut prod, id.to_i32(), outcome, true, has_native, TOUCH_PENDING_MODEL_POINTS, mut out,
+                )
+                mode_decision = true
+            },
+            .Take(win) => {
+                let _ = touch_pending_take_transition(
+                    mut prod, win, TOUCH_PENDING_MODEL_POINTS, TOUCH_PENDING_MODEL_RING, mut take,
+                )
+                take_decision = true
+            },
+            .Cancel => {
+                touch_cancel_transition(mut prod, TOUCH_PENDING_MODEL_POINTS, mut batch)
+                batch_decision = true
+            },
+            .SurfaceGone(surface) => {
+                touch_surface_gone_transition(mut prod, surface, TOUCH_PENDING_MODEL_POINTS, mut batch)
+                batch_decision = true
+            },
+            .LockReset => {
+                touch_lock_reset_transition(mut prod, TOUCH_PENDING_MODEL_POINTS, mut batch)
+                batch_decision = true
+            },
+        }
+        let exp = pending_model_expected(mut expected_state, action)
+        let want_state = exp.0
+        let actual_state = touch_pending_model_from_prod(prod)
+        let mismatch = actual_state != want_state
+        if mode_decision {
+            let want = exp.1
+            mismatch = mismatch || !pending_model_action_ok(
+                out, want.action, want.mode, want.slot, want.result, want.code,
+            )
+        }
+        if take_decision {
+            let want = exp.2
+            mismatch = mismatch || take.ok != want.ok || take.slot != want.slot ||
+                take.x != want.x || take.y != want.y ||
+                take.win != want.win || take.flags != want.flags
+        }
+        if batch_decision {
+            let want = exp.3
+            mismatch = mismatch || !pending_model_batch_eq(batch, want)
+        }
+        .Some(TouchPendingModelState {
+            head: want_state.head,
+            tail: want_state.tail,
+            points: want_state.points,
+            ring: want_state.ring,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: TouchPendingModelState, mut broken: Vec<verify.FailureId>) {
+        let bounds_ok = state.head < TOUCH_PENDING_MODEL_RING && state.tail < TOUCH_PENDING_MODEL_RING
+        let points_ok = true
+        let i: u32 = 0u32
+        while i < TOUCH_PENDING_MODEL_POINTS {
+            let p = state.points[i.to_u64()]
+            if p.id == 0u32 {
+                if p.surface != 0u32 || p.pending || p.claimed != 0u32 ||
+                    p.cancelled || p.ended || p.moved {
+                    points_ok = false
+                }
+            } else {
+                if p.id > 2u32 || p.claimed > 2u32 {
+                    points_ok = false
+                }
+                if p.pending && p.claimed != 0u32 {
+                    points_ok = false
+                }
+                if (p.cancelled || p.ended || p.moved) && !p.pending {
+                    points_ok = false
+                }
+            }
+            i += 1u32
+        }
+        if state.invalid || !bounds_ok || !points_ok {
+            broken.push(verify.FailureId.invariant(
+                "touch_pending", verify.FailureKind.Custom("pending-verdict"),
+            ))
+        }
+    }
+}
+
+test "touch contact management reuses slots and locks focus" {
+    let spec = verify.spec<TouchContactModel, TouchContactModelState, TouchContactModelAction>(
+        TouchContactModel {},
+    )
+    let space = spec.explore(.{ name: "touch_contact_management" })
+    assert space.is_exhausted() && space.states_len() == 121u64
+
+    let state = TouchDeliveryState.empty()
+    let out = TouchDecision.none()
+    let input = TouchDownInput {
+        id: 5i32, time: 1000u32, x: 10.0, y: 20.0, ix: 10i32, iy: 20i32,
+        serial: 7u32, surface_id: 11u32, win: 11u32, target_live: true,
+        has_native: true, over_border: false, bar_hit: false,
+        layer_target: false, auto_client: false,
+    }
+    touch_down_transition(mut state, input, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut out)
+    assert out.slot == 0i32 && state.points[0].active == 1i32
+    assert state.points[0].surface_id == 11u32
+    assert state.points[0].delivered == 1i32 && state.points[0].pointer_emulated == 0i32
+    assert out.action == (TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_DELIVER_DOWN)
+    assert out.mode == TOUCH_MODE_NATIVE
+
+    let input2 = input
+    input2.id = 6i32
+    input2.surface_id = 22u32
+    input2.win = 22u32
+    input2.has_native = false
+    touch_down_transition(mut state, input2, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut out)
+    assert out.slot == 1i32 && out.mode == TOUCH_MODE_EMULATE
+    assert state.points[1].pointer_emulated == 1i32
+
+    // Motion/up keep the down-time focus surface; stale ids are ignored.
+    touch_motion_transition(
+        mut state, 5i32, 1010u32, 50.0, 60.0, true, TOUCH_MAX_POINTS, mut out,
+    )
+    assert out.action == (TOUCH_ACT_SEND_MOTION | TOUCH_ACT_MARK_DIRTY)
+    assert out.mode == TOUCH_MODE_NATIVE && out.slot == 0i32
+    assert state.points[0].surface_id == 11u32 && state.points[0].x == 50.0
+    touch_motion_transition(
+        mut state, 6i32, 1011u32, 70.0, 80.0, true, TOUCH_MAX_POINTS, mut out,
+    )
+    assert out.mode == TOUCH_MODE_EMULATE && out.slot == 1i32
+    touch_motion_transition(
+        mut state, 99i32, 1012u32, 1.0, 2.0, true, TOUCH_MAX_POINTS, mut out,
+    )
+    assert out.action == TOUCH_ACT_NONE && out.slot == -1i32
+    touch_motion_transition(
+        mut state, 5i32, 1013u32, 1.0, 2.0, false, TOUCH_MAX_POINTS, mut out,
+    )
+    assert out.action == TOUCH_ACT_NONE && out.slot == 0i32
+
+    touch_up_transition(mut state, 5i32, 1020u32, true, TOUCH_MAX_POINTS, mut out)
+    assert out.action == (TOUCH_ACT_SEND_UP | TOUCH_ACT_MARK_DIRTY)
+    assert out.mode == TOUCH_MODE_NATIVE && state.points[0].active == 0i32
+    assert touch_point_frame_eligible(state.points[0]) == false
+    assert touch_point_frame_eligible(state.points[1]) == true
+
+    // Reuse frees the first slot and resets an active id in place.
+    input.id = 7i32
+    input.surface_id = 33u32
+    touch_down_transition(mut state, input, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut out)
+    assert out.slot == 0i32 && state.points[0].id == 7i32
+    input.surface_id = 44u32
+    touch_down_transition(mut state, input, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut out)
+    assert out.slot == 0i32 && state.points[0].surface_id == 44u32
+    assert state.points[0].active == 1i32
+
+    // With two modeled slots a third contact is rejected, not overwritten.
+    let small = TouchDeliveryState.empty()
+    touch_down_transition(mut small, input2, 2u32, 3u32, mut out)
+    assert out.slot == 0i32
+    input2.id = 8i32
+    touch_down_transition(mut small, input2, 2u32, 3u32, mut out)
+    assert out.slot == 1i32
+    input2.id = 9i32
+    touch_down_transition(mut small, input2, 2u32, 3u32, mut out)
+    assert out.slot == -1i32 && out.action == TOUCH_ACT_NONE
+    assert small.points[0].id == 6i32 && small.points[1].id == 8i32
+
+    // Shape/orientation version gate is v6+.
+    assert !touch_shape_version_ok(5u32)
+    assert touch_shape_version_ok(6u32)
+    assert touch_shape_version_ok(9u32)
+}
+
+test "WM pending touch queue verdicts and pseudo release codes" {
+    let spec = verify.spec<TouchPendingModel, TouchPendingModelState, TouchPendingModelAction>(
+        TouchPendingModel {},
+    )
+    let space = spec.explore(.{ name: "touch_pending_queue" })
+    assert space.is_exhausted() && space.states_len() == 721u64
+
+    let state = TouchDeliveryState.empty()
+    touch_enable_transition(mut state, true)
+    assert state.wm_mode == 1u32
+    let out = TouchDecision.none()
+    let take = TouchPendingDecision.none()
+    let batch = TouchBatchDecision.none()
+    let input = TouchDownInput {
+        id: 3i32, time: 1000u32, x: 12.6, y: 20.2, ix: 12i32, iy: 20i32,
+        serial: 9u32, surface_id: 42u32, win: 42u32, target_live: true,
+        has_native: false, over_border: false, bar_hit: false,
+        layer_target: false, auto_client: false,
+    }
+    touch_down_transition(mut state, input, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut out)
+    assert out.slot == 0i32 && out.action == TOUCH_ACT_MARK_DIRTY
+    assert state.points[0].pending == 1i32 && state.points[0].delivered == 0i32
+    assert state.pending_head == 1u32 && state.pending_tail == 0u32
+    assert state.pending[0].slot == 3i32 && state.pending[0].x == 12i32 &&
+        state.pending[0].y == 20i32 && state.pending[0].win == 42u32
+
+    // Head-of-line mismatch does not pop; matching takes FIFO and advances tail.
+    assert touch_pending_take_transition(mut state, 7u32, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut take) == 0u32
+    assert state.pending_tail == 0u32
+    assert touch_pending_take_transition(mut state, 42u32, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut take) == 1u32
+    assert take.ok == 1u32 && take.slot == 3i32 && take.x == 12i32 &&
+        take.y == 20i32 && take.win == 42u32 && take.flags == 0u32
+    assert state.pending_tail == 1u32
+
+    // Motion + up before verdict retain the latest motion time/coords and
+    // deliver down, motion and up in order when verdict says deliver.
+    touch_motion_transition(
+        mut state, 3i32, 1010u32, 30.0, 40.0, true, TOUCH_MAX_POINTS, mut out,
+    )
+    assert out.action == TOUCH_ACT_NONE && state.points[0].motion_seen == 1i32
+    assert state.points[0].x == 30.0 && state.points[0].time == 1010u32
+    touch_up_transition(mut state, 3i32, 1020u32, true, TOUCH_MAX_POINTS, mut out)
+    assert out.action == TOUCH_ACT_NONE && state.points[0].ended == 1i32 &&
+        state.points[0].up_time == 1020u32 && state.points[0].time == 1010u32
+    assert touch_verdict_transition(
+        mut state, 3i32, 0i32, true, false, TOUCH_MAX_POINTS, mut out,
+    ) == 1u32
+    assert out.action == (TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_DELIVER_DOWN |
+        TOUCH_ACT_SEND_MOTION | TOUCH_ACT_SEND_UP)
+    assert out.mode == TOUCH_MODE_EMULATE && state.points[0].active == 0i32
+    assert state.points[0].x == 30.0 && state.points[0].y == 40.0 &&
+        state.points[0].time == 1010u32 && state.points[0].up_time == 1020u32
+
+    // Consumed before up: no pseudo release. Captured after up: code 251.
+    let input1 = input
+    input1.id = 4i32
+    input1.surface_id = 43u32
+    input1.win = 43u32
+    input1.has_native = true
+    touch_down_transition(mut state, input1, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut out)
+    touch_up_transition(mut state, 4i32, 2020u32, true, TOUCH_MAX_POINTS, mut out)
+    assert touch_verdict_transition(
+        mut state, 4i32, 1i32, true, true, TOUCH_MAX_POINTS, mut out,
+    ) == 1u32
+    assert out.action == TOUCH_ACT_MARK_DIRTY && out.code == 0u32
+    assert state.points[0].active == 0i32
+
+    touch_down_transition(mut state, input1, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut out)
+    touch_up_transition(mut state, 4i32, 2030u32, true, TOUCH_MAX_POINTS, mut out)
+    assert touch_verdict_transition(
+        mut state, 4i32, 2i32, true, true, TOUCH_MAX_POINTS, mut out,
+    ) == 1u32
+    assert out.action == (TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_PSEUDO_RELEASE)
+    assert out.code == TOUCH_RELEASE_UP_CODE && out.code == 251u32
+    assert state.points[0].active == 0i32
+
+    // Capture without up: motion is pseudo; up emits 251; cancel emits 252.
+    touch_down_transition(mut state, input1, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut out)
+    assert touch_verdict_transition(
+        mut state, 4i32, 2i32, true, true, TOUCH_MAX_POINTS, mut out,
+    ) == 1u32
+    assert state.points[0].active == 1i32 && state.points[0].wm_claimed == 2i32
+    touch_motion_transition(
+        mut state, 4i32, 3040u32, 44.0, 55.0, true, TOUCH_MAX_POINTS, mut out,
+    )
+    assert out.action == (TOUCH_ACT_PSEUDO_MOTION | TOUCH_ACT_MARK_DIRTY)
+    touch_up_transition(mut state, 4i32, 3050u32, true, TOUCH_MAX_POINTS, mut out)
+    assert out.action == (TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_PSEUDO_RELEASE)
+    assert out.code == TOUCH_RELEASE_UP_CODE && state.points[0].active == 0i32
+
+    touch_down_transition(mut state, input1, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut out)
+    let _ = touch_verdict_transition(
+        mut state, 4i32, 2i32, true, true, TOUCH_MAX_POINTS, mut out,
+    )
+    assert touch_cancel_transition_has_cancel_code(mut state, 4i32)
+
+    // Pending cancel + capture emits the cancel code; pending surface-gone
+    // then deliver clears without client events.
+    touch_down_transition(mut state, input1, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut out)
+    touch_cancel_transition(mut state, TOUCH_MAX_POINTS, mut batch)
+    assert state.points[0].pending == 1i32 && state.points[0].cancelled == 1i32
+    assert touch_verdict_transition(
+        mut state, 4i32, 2i32, true, true, TOUCH_MAX_POINTS, mut out,
+    ) == 1u32
+    assert out.action == (TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_PSEUDO_RELEASE)
+    assert out.code == TOUCH_RELEASE_CANCEL_CODE && out.code == 252u32
+    assert state.points[0].active == 0i32
+
+    touch_down_transition(mut state, input1, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut out)
+    touch_surface_gone_transition(mut state, 43u32, TOUCH_MAX_POINTS, mut batch)
+    assert state.points[0].surface_id == 0u32 && state.points[0].cancelled == 1i32 &&
+        state.points[0].active == 1i32
+    assert touch_verdict_transition(
+        mut state, 4i32, 0i32, true, true, TOUCH_MAX_POINTS, mut out,
+    ) == 1u32
+    assert out.action == TOUCH_ACT_MARK_DIRTY && state.points[0].active == 0i32
+
+    // Lock reset: pending becomes cancelled; captured emits 252; emulated
+    // delivered points request a pointer up; consumed points just drop.
+    touch_down_transition(mut state, input1, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut out)
+    touch_up_transition(mut state, 4i32, 4020u32, true, TOUCH_MAX_POINTS, mut out)
+    touch_lock_reset_transition(mut state, TOUCH_MAX_POINTS, mut batch)
+    assert state.points[0].pending == 1i32 && state.points[0].cancelled == 1i32
+    assert touch_verdict_transition(
+        mut state, 4i32, 2i32, true, true, TOUCH_MAX_POINTS, mut out,
+    ) == 1u32
+    assert out.action == (TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_PSEUDO_RELEASE)
+    assert out.code == TOUCH_RELEASE_CANCEL_CODE
+
+    let emu_input = input1
+    emu_input.has_native = false
+    let nonwm = TouchDeliveryState.empty()
+    touch_down_transition(mut nonwm, emu_input, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut out)
+    assert nonwm.points[0].pointer_emulated == 1i32
+    touch_lock_reset_transition(mut nonwm, TOUCH_MAX_POINTS, mut batch)
+    assert nonwm.points[0].active == 0i32 && batch.count == 1u32
+    assert batch.actions[0].action == TOUCH_SLOT_ACTION_EMULATE_UP
+
+    // Surface-gone on an emulated delivered point cancels client + pointer up.
+    touch_down_transition(mut nonwm, emu_input, TOUCH_MAX_POINTS, TOUCH_PENDING_CAP, mut out)
+    touch_surface_gone_transition(mut nonwm, 43u32, TOUCH_MAX_POINTS, mut batch)
+    assert nonwm.points[0].active == 0i32 && batch.touched == 1u32
+    assert batch.count == 1u32 && batch.actions[0].action ==
+        (TOUCH_SLOT_ACTION_CANCEL_CLIENT | TOUCH_SLOT_ACTION_EMULATE_UP)
+    assert nonwm.points[0].pointer_emulated == 0i32
+
+    // Ring backpressure: with three-slot ring (two usable), a third contact
+    // is dropped instead of stuck pending; FIFO take recovers; other claimed
+    // contacts set OTHER_CLAIMED on another contact's pending entry.
+    let ring = TouchDeliveryState.empty()
+    touch_enable_transition(mut ring, true)
+    let rinput = input1
+    rinput.id = 1i32
+    rinput.surface_id = 50u32
+    rinput.win = 50u32
+    touch_down_transition(mut ring, rinput, 2u32, 3u32, mut out)
+    touch_up_transition(mut ring, 1i32, 100u32, true, 2u32, mut out)
+    assert touch_verdict_transition(
+        mut ring, 1i32, 1i32, true, true, 2u32, mut out,
+    ) == 1u32
+    rinput.id = 2i32
+    rinput.surface_id = 51u32
+    rinput.win = 51u32
+    touch_down_transition(mut ring, rinput, 2u32, 3u32, mut out)
+    rinput.id = 3i32
+    rinput.surface_id = 52u32
+    rinput.win = 52u32
+    touch_down_transition(mut ring, rinput, 2u32, 3u32, mut out)
+    assert out.action == (TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_RING_FULL)
+    let active = ring.points[0].active + ring.points[1].active
+    assert active == 1i32 && ring.points[0].id == 2i32
+    assert touch_pending_take_transition(mut ring, 50u32, 2u32, 3u32, mut take) == 1u32
+    assert take.slot == 1i32
+    // Claim contact 2 captured, then queue contact 3 after making room.
+    assert touch_verdict_transition(
+        mut ring, 2i32, 2i32, true, true, 2u32, mut out,
+    ) == 1u32
+    assert touch_pending_take_transition(mut ring, 51u32, 2u32, 3u32, mut take) == 1u32
+    assert take.slot == 2i32
+    rinput.id = 3i32
+    rinput.surface_id = 52u32
+    rinput.win = 52u32
+    touch_down_transition(mut ring, rinput, 2u32, 3u32, mut out)
+    assert ring.points[1].active == 1i32 && ring.points[1].id == 3i32 &&
+        ring.points[0].id == 2i32 && ring.points[0].wm_claimed == 2i32
+    assert touch_pending_take_transition(mut ring, 52u32, 2u32, 3u32, mut take) == 1u32
+    assert take.slot == 3i32
+    assert (take.flags & WM_TOUCH_PENDING_OTHER_CLAIMED) != 0u32
+    // Auto-delivered contact pushes a skip entry but delivers immediately;
+    // disabling WM mode resets the pending ring indices.
+    let auto_state = TouchDeliveryState.empty()
+    touch_enable_transition(mut auto_state, true)
+    let auto_input = input1
+    auto_input.id = 1i32
+    auto_input.surface_id = 60u32
+    auto_input.win = 60u32
+    auto_input.auto_client = true
+    auto_input.layer_target = true
+    touch_down_transition(mut auto_state, auto_input, 2u32, 3u32, mut out)
+    assert out.action == (TOUCH_ACT_MARK_DIRTY | TOUCH_ACT_DELIVER_DOWN)
+    assert auto_state.points[0].delivered == 1i32 &&
+        auto_state.points[0].pending == 0i32
+    assert auto_state.pending_head == 1u32 &&
+        auto_state.pending[0].flags ==
+            (WM_TOUCH_PENDING_LAYER | WM_TOUCH_PENDING_AUTO_DELIVER)
+    touch_enable_transition(mut auto_state, false)
+    assert auto_state.wm_mode == 0u32 &&
+        auto_state.pending_head == 0u32 && auto_state.pending_tail == 0u32
+}
+
+fn touch_cancel_transition_has_cancel_code(
+    mut state: TouchDeliveryState, id: i32,
+) -> bool {
+    let batch = TouchBatchDecision.none()
+    touch_cancel_transition(mut state, TOUCH_MAX_POINTS, mut batch)
+    let found = false
+    let i: u32 = 0u32
+    while i < batch.count {
+        let act = batch.actions[i.to_u64()]
+        if act.action == TOUCH_SLOT_ACTION_PSEUDO_RELEASE &&
+            act.code == TOUCH_RELEASE_CANCEL_CODE &&
+            state.points[act.slot.to_u32().to_u64()].id == id {
+            found = true
+        }
+        i += 1u32
+    }
+    found
+}

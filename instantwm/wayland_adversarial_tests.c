@@ -3064,13 +3064,13 @@ int32_t wmwl_test_adv_seats_touch(uint64_t handle) {
         for (int i = 1; i < 24; i++) host_touch_down(h, 100 + i, 1000 + i, 80.0, 70.0);
         int active = 0;
         for (int i = 0; i < WM_TOUCH_MAX_POINTS; i++)
-            if (h->touch_points[i].active) active++;
+            if (h->touch.points[i].active) active++;
         ok = ok && active == WM_TOUCH_MAX_POINTS;
         host_touch_cancel(h);
         adv_pump(c, 4);
         active = 0;
         for (int i = 0; i < WM_TOUCH_MAX_POINTS; i++)
-            if (h->touch_points[i].active) active++;
+            if (h->touch.points[i].active) active++;
         ok = ok && active == 0 && c->touch_cancels >= 1;
 
         /* Multiple points, then destroy the surface while the touches live. */
@@ -3087,7 +3087,7 @@ int32_t wmwl_test_adv_seats_touch(uint64_t handle) {
         adv_pump(c, 4);
         active = 0;
         for (int i = 0; i < WM_TOUCH_MAX_POINTS; i++)
-            if (h->touch_points[i].active) active++;
+            if (h->touch.points[i].active) active++;
         ok = ok && active == 0 && c->touch_cancels > cancels_before;
         host_touch_motion(h, 201, 2020, 90.0, 90.0);
         host_touch_up(h, 201, 2030);
@@ -3505,7 +3505,7 @@ int32_t wmwl_test_adv_disconnect(uint64_t handle) {
         adv_close(c);
         int active = 0;
         for (int i = 0; i < WM_TOUCH_MAX_POINTS; i++)
-            if (h->touch_points[i].active) active++;
+            if (h->touch.points[i].active) active++;
         ok = ok && active == 0;
         host_touch_motion(h, 7, 1010, 90.0, 70.0);
         host_touch_up(h, 7, 1020);

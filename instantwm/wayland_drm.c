@@ -3863,7 +3863,7 @@ int32_t wmwl_test_drm_touch_feed(uint64_t handle, int32_t down, int32_t slot,
 int32_t wmwl_test_drm_touch_point(int32_t slot, int32_t *out, size_t out_len) {
     if (out == NULL || out_len < 2u) return 0;
     for (int i = 0; i < WM_TOUCH_MAX_POINTS; i++) {
-        const WmwlTouchPoint *pt = &g_host.touch_points[i];
+        const WmwlTouchPoint *pt = &g_host.touch.points[i];
         if (pt->active && pt->id == slot) {
             out[0] = drm_test_milli(pt->x);
             out[1] = drm_test_milli(pt->y);

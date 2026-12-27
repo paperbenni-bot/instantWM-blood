@@ -3156,7 +3156,7 @@ int32_t wmwl_test_touch_wm(uint64_t handle) {
     mt_pump(&c, 4);
     int active = 0;
     for (int i = 0; i < WM_TOUCH_MAX_POINTS; i++)
-        if (h->touch_points[i].active) active++;
+        if (h->touch.points[i].active) active++;
     stage = 10;
     if (active != 0 || ts.cancels <= cancels_before) goto out;
     rc = 1;
