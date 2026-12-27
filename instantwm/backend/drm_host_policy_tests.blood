@@ -1,0 +1,387 @@
+namespace instantwm
+
+// Finite verification models and direct regression tests for DRM host
+// policy extracted from wayland_drm.c.
+
+// ---------------------------------------------------------------------------
+// Touch configuration snapshot command machine
+// ---------------------------------------------------------------------------
+
+// The model projects the 8192-byte staging buffer/capacity to one 24-byte
+// chunk (48-byte cap) and uses fixed small payload patterns. The parser and
+// stage transitions are the production drm_input.blood functions.
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct DrmTouchConfigModelState {
+    pub stage_kind: u32,
+    pub stage_len: u32,
+    pub expected: u32,
+    pub overflow: bool,
+    pub pattern: u32,
+    pub rule_count: u32,
+    pub output_count: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum DrmTouchConfigAction {
+    BeginRules(i32),
+    BeginOutputs(i32),
+    ChunkRules(u32),
+    ChunkOutputs(u32),
+    CommitRules,
+    CommitOutputs,
+}
+
+@derive(std.Copy)
+pub struct DrmTouchConfigModel {}
+
+const TOUCH_MODEL_CAP: u64 = 24u64
+// Pattern lengths and validity for the fixed model payloads.
+// 1: one rule "a" -> "b" (14 bytes), 2: empty rules (4 bytes),
+// 3: truncated rule (8 bytes), 4: embedded NUL in key (14 bytes),
+// 5: empty outputs (4 bytes), 6: truncated output record (8 bytes).
+fn drm_touch_model_pattern_len(pattern: u32) -> u32 {
+    match pattern {
+        1u32 | 4u32 => 14u32,
+        2u32 | 5u32 => 4u32,
+        3u32 | 6u32 => 8u32,
+        _ => 0u32,
+    }
+}
+
+fn drm_touch_model_put_u32(mut buf: [u8; 24], off: u64, value: u32) {
+    buf[off] = (value & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((value >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((value >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((value >> 24u32) & 0xFFu32).to_u8()
+}
+
+fn drm_touch_model_bytes(pattern: u32) -> [u8; 24] {
+    let buf: [u8; 24] = [0u8; 24]
+    if pattern == 1u32 || pattern == 3u32 || pattern == 4u32 {
+        drm_touch_model_put_u32(mut buf, 0u64, 1u32)
+        drm_touch_model_put_u32(mut buf, 4u64, 1u32)
+        drm_touch_model_put_u32(mut buf, 8u64, 1u32)
+        if pattern == 1u32 {
+            buf[12] = 97u8 // 'a'
+            buf[13] = 98u8 // 'b'
+        } else if pattern == 4u32 {
+            buf[12] = 0u8
+            buf[13] = 98u8
+        }
+    } else if pattern == 2u32 {
+        drm_touch_model_put_u32(mut buf, 0u64, 0u32)
+    } else if pattern == 5u32 {
+        drm_touch_model_put_u32(mut buf, 0u64, 0u32)
+    } else if pattern == 6u32 {
+        drm_touch_model_put_u32(mut buf, 0u64, 1u32)
+    }
+    buf
+}
+
+fn drm_touch_model_rules_valid(pattern: u32, expected: u32) -> bool {
+    if expected != drm_touch_model_pattern_len(pattern) { return false }
+    pattern == 1u32 || pattern == 2u32
+}
+
+fn drm_touch_model_outputs_valid(pattern: u32, expected: u32) -> bool {
+    if expected != drm_touch_model_pattern_len(pattern) { return false }
+    pattern == 5u32
+}
+
+impl verify.Model<DrmTouchConfigModelState, DrmTouchConfigAction> for DrmTouchConfigModel {
+    fn init(_model: Self, mut out: Vec<DrmTouchConfigModelState>) {
+        out.push(DrmTouchConfigModelState {
+            stage_kind: 0u32, stage_len: 0u32, expected: 0u32, overflow: false,
+            pattern: 0u32, rule_count: 0u32, output_count: 0u32, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, _state: DrmTouchConfigModelState, mut out: Vec<DrmTouchConfigAction>) {
+        for len in [-1i32, 0i32, 4i32, 14i32, 25i32] {
+            out.push(DrmTouchConfigAction.BeginRules(len))
+            out.push(DrmTouchConfigAction.BeginOutputs(len))
+        }
+        for pattern in [1u32, 2u32, 3u32, 4u32] {
+            out.push(DrmTouchConfigAction.ChunkRules(pattern))
+        }
+        for pattern in [5u32, 6u32] {
+            out.push(DrmTouchConfigAction.ChunkOutputs(pattern))
+        }
+        out.push(DrmTouchConfigAction.CommitRules)
+        out.push(DrmTouchConfigAction.CommitOutputs)
+    }
+
+    fn step(
+        _model: Self, state: DrmTouchConfigModelState, action: DrmTouchConfigAction,
+    ) -> Option<DrmTouchConfigModelState> {
+        let next = state
+        next.invalid = false
+        match action {
+            .BeginRules(length) => {
+                let (kind, len, expected, overflow, ok) =
+                    drm_touch_stage_begin_state(1u32, length, TOUCH_MODEL_CAP)
+                let want_ok = length >= 0i32 && length.to_u64() <= TOUCH_MODEL_CAP
+                let mismatch = ok != want_ok
+                    || (if want_ok {
+                        kind != 1u32 || len != 0u32 || expected != length.to_u32() || overflow != 0u32
+                    } else {
+                        kind != 0u32 || len != 0u32 || expected != 0u32 || overflow != 1u32
+                    })
+                next.invalid = mismatch
+                next.stage_kind = kind
+                next.stage_len = len
+                next.expected = expected
+                next.overflow = overflow != 0u32
+                next.pattern = 0u32
+            },
+            .BeginOutputs(length) => {
+                let (kind, len, expected, overflow, ok) =
+                    drm_touch_stage_begin_state(2u32, length, TOUCH_MODEL_CAP)
+                let want_ok = length >= 0i32 && length.to_u64() <= TOUCH_MODEL_CAP
+                let mismatch = ok != want_ok
+                    || (if want_ok {
+                        kind != 2u32 || len != 0u32 || expected != length.to_u32() || overflow != 0u32
+                    } else {
+                        kind != 0u32 || len != 0u32 || expected != 0u32 || overflow != 1u32
+                    })
+                next.invalid = mismatch
+                next.stage_kind = kind
+                next.stage_len = len
+                next.expected = expected
+                next.overflow = overflow != 0u32
+                next.pattern = 0u32
+            },
+            .ChunkRules(pattern) => {
+                if next.stage_kind == 1u32 {
+                    let (len, overflow) = drm_touch_stage_append_state(
+                        next.stage_len, if next.overflow { 1u32 } else { 0u32 },
+                        24u32, TOUCH_MODEL_CAP)
+                    let want_len = TOUCH_MODEL_CAP.to_u32()
+                    let want_overflow = next.stage_len < 24u32 && 24u32 >= 24u32
+                    // One chunk fills the projected cap; a second sets overflow.
+                    if overflow != (if next.stage_len >= 24u32 { 1u32 } else { 0u32 })
+                        || len != want_len {
+                        next.invalid = true
+                    }
+                    next.stage_len = len
+                    next.overflow = overflow != 0u32
+                    next.pattern = pattern
+                }
+            },
+            .ChunkOutputs(pattern) => {
+                if next.stage_kind == 2u32 {
+                    let (len, overflow) = drm_touch_stage_append_state(
+                        next.stage_len, if next.overflow { 1u32 } else { 0u32 },
+                        24u32, TOUCH_MODEL_CAP)
+                    if overflow != (if next.stage_len >= 24u32 { 1u32 } else { 0u32 })
+                        || len != TOUCH_MODEL_CAP.to_u32() {
+                        next.invalid = true
+                    }
+                    next.stage_len = len
+                    next.overflow = overflow != 0u32
+                    next.pattern = pattern
+                }
+            },
+            .CommitRules => {
+                let ready = drm_touch_stage_ready(
+                    next.stage_kind, 1u32, if next.overflow { 1u32 } else { 0u32 },
+                    next.stage_len, next.expected)
+                let valid = ready && drm_touch_model_rules_valid(next.pattern, next.expected)
+                if ready {
+                    let bytes = drm_touch_model_bytes(next.pattern)
+                    let parsed: [WmDrmTouchRule; 1] = [WmDrmTouchRule.empty()]
+                    let n = drm_touch_parse_rules(bytes, next.expected.to_u64(), mut parsed)
+                    let want_n = if drm_touch_model_rules_valid(next.pattern, next.expected) {
+                        if next.pattern == 1u32 { 1i32 } else { 0i32 }
+                    } else { -1i32 }
+                    if n != want_n { next.invalid = true }
+                    if valid { next.rule_count = n.to_u32() }
+                }
+                if valid {
+                    if next.pattern == 1u32 { next.rule_count = 1u32 } else { next.rule_count = 0u32 }
+                }
+                next.stage_kind = 0u32
+                next.stage_len = 0u32
+                next.expected = 0u32
+                next.overflow = false
+                next.pattern = 0u32
+            },
+            .CommitOutputs => {
+                let ready = drm_touch_stage_ready(
+                    next.stage_kind, 2u32, if next.overflow { 1u32 } else { 0u32 },
+                    next.stage_len, next.expected)
+                let valid = ready && drm_touch_model_outputs_valid(next.pattern, next.expected)
+                if ready {
+                    let bytes = drm_touch_model_bytes(next.pattern)
+                    let parsed: [WmDrmTouchOutputCfg; 1] = [WmDrmTouchOutputCfg.empty()]
+                    let n = drm_touch_parse_outputs(bytes, next.expected.to_u64(), mut parsed)
+                    let want_n = if drm_touch_model_outputs_valid(next.pattern, next.expected) {
+                        0i32
+                    } else { -1i32 }
+                    if n != want_n { next.invalid = true }
+                }
+                if valid { next.output_count = 0u32 }
+                next.stage_kind = 0u32
+                next.stage_len = 0u32
+                next.expected = 0u32
+                next.overflow = false
+                next.pattern = 0u32
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: DrmTouchConfigModelState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "drm_touch_config", verify.FailureKind.Custom("snapshot-state"),
+            ))
+        }
+    }
+}
+
+test "drm touch config state machine rejects bad snapshots and resets staging" {
+    let spec = verify.spec<DrmTouchConfigModel, DrmTouchConfigModelState, DrmTouchConfigAction>(
+        DrmTouchConfigModel {},
+    )
+    let space = spec.explore(.{ name: "drm_touch_config" })
+    assert space.is_exhausted() && space.states_len() > 1u64
+}
+
+fn drm_test_copy_bytes_into(mut dst: [u8], src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() && i + 1u64 < dst.len() {
+        dst[i] = src[i]
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct parser and mapping regressions
+// ---------------------------------------------------------------------------
+
+fn touch_test_put_u32(mut buf: [u8; 128], off: u64, value: u32) {
+    buf[off] = (value & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((value >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((value >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((value >> 24u32) & 0xFFu32).to_u8()
+}
+
+test "drm touch rules parser accepts exact payload and rejects malformed bytes" {
+    let buf: [u8; 128] = [0u8; 128]
+    touch_test_put_u32(mut buf, 0u64, 1u32)
+    touch_test_put_u32(mut buf, 4u64, 1u32)
+    touch_test_put_u32(mut buf, 8u64, 1u32)
+    buf[12] = 97u8 // 'a'
+    buf[13] = 98u8 // 'b'
+    let out: [WmDrmTouchRule; 4] = [WmDrmTouchRule.empty(); 4]
+    assert drm_touch_parse_rules(buf, 14u64, mut out) == 1i32
+    assert cstr_at(out[0].key) == "a" && cstr_at(out[0].target) == "b"
+    // Trailing bytes are rejected and leave the destination untouched.
+    assert drm_touch_parse_rules(buf, 15u64, mut out) == -1i32
+    assert cstr_at(out[0].key) == "a"
+    // Truncated payload, embedded NUL and oversized count are all invalid.
+    assert drm_touch_parse_rules(buf, 8u64, mut out) == -1i32
+    let nul_buf = buf
+    nul_buf[12] = 0u8
+    assert drm_touch_parse_rules(nul_buf, 14u64, mut out) == -1i32
+    let huge: [u8; 128] = [0u8; 128]
+    touch_test_put_u32(mut huge, 0u64, 65u32)
+    assert drm_touch_parse_rules(huge, 4u64, mut out) == -1i32
+    // Empty snapshot is valid and yields zero rules.
+    let empty: [u8; 128] = [0u8; 128]
+    assert drm_touch_parse_rules(empty, 4u64, mut out) == 0i32
+}
+
+test "drm touch outputs parser normalizes transform and scale and rejects bad names" {
+    let buf: [u8; 128] = [0u8; 128]
+    touch_test_put_u32(mut buf, 0u64, 1u32)
+    touch_test_put_u32(mut buf, 4u64, 2u32)    // name_len
+    touch_test_put_u32(mut buf, 8u64, 1u32)    // enabled
+    touch_test_put_u32(mut buf, 12u64, 100u32) // x = 100
+    touch_test_put_u32(mut buf, 16u64, 200u32) // y = 200
+    touch_test_put_u32(mut buf, 20u64, 1920u32)
+    touch_test_put_u32(mut buf, 24u64, 1080u32)
+    touch_test_put_u32(mut buf, 28u64, 99u32)  // invalid transform -> 0
+    touch_test_put_u32(mut buf, 32u64, 0u32)   // zero scale -> 1000
+    buf[36] = 68u8 // 'D'
+    buf[37] = 80u8 // 'P'
+    let out: [WmDrmTouchOutputCfg; 2] = [WmDrmTouchOutputCfg.empty(); 2]
+    assert drm_touch_parse_outputs(buf, 38u64, mut out) == 1i32
+    assert cstr_at(out[0].name) == "DP"
+    assert out[0].enabled == 1u32 && out[0].x == 100i32 && out[0].y == 200i32
+    assert out[0].raw_w == 1920i32 && out[0].raw_h == 1080i32
+    assert out[0].transform == 0i32 && out[0].scale_milli == 1000u32
+    // Trailing bytes, NUL in name and oversized name are rejected.
+    assert drm_touch_parse_outputs(buf, 39u64, mut out) == -1i32
+    let nul_name = buf
+    nul_name[36] = 0u8
+    assert drm_touch_parse_outputs(nul_name, 38u64, mut out) == -1i32
+    let over_name: [u8; 128] = [0u8; 128]
+    touch_test_put_u32(mut over_name, 0u64, 1u32)
+    touch_test_put_u32(mut over_name, 4u64, 64u32)
+    assert drm_touch_parse_outputs(over_name, 36u64, mut out) == -1i32
+}
+
+test "drm touch stage begin append and ready decisions" {
+    let (kind, len, expected, overflow, ok) =
+        drm_touch_stage_begin_state(1u32, 14i32, DRM_TOUCH_CFG_PAYLOAD_CAP)
+    assert ok && kind == 1u32 && len == 0u32 && expected == 14u32 && overflow == 0u32
+    let (kind2, len2, expected2, overflow2, ok2) =
+        drm_touch_stage_begin_state(2u32, -1i32, DRM_TOUCH_CFG_PAYLOAD_CAP)
+    assert !ok2 && kind2 == 0u32 && len2 == 0u32 && expected2 == 0u32 && overflow2 == 1u32
+    let (l1, o1) = drm_touch_stage_append_state(0u32, 0u32, 24u32, DRM_TOUCH_CFG_PAYLOAD_CAP)
+    assert l1 == 24u32 && o1 == 0u32
+    let (l2, o2) = drm_touch_stage_append_state(8184u32, 0u32, 24u32, DRM_TOUCH_CFG_PAYLOAD_CAP)
+    assert l2 == 8192u32 && o2 == 1u32
+    assert drm_touch_stage_ready(1u32, 1u32, 0u32, 14u32, 14u32)
+    assert !drm_touch_stage_ready(1u32, 2u32, 0u32, 14u32, 14u32)
+    assert !drm_touch_stage_ready(1u32, 1u32, 1u32, 14u32, 14u32)
+    assert !drm_touch_stage_ready(1u32, 1u32, 0u32, 13u32, 14u32)
+}
+
+test "drm touch mapper prefers id name type wildcard then libinput output" {
+    let rule_id = WmDrmTouchRule.empty()
+    let id_bytes = std.bytes.of_str("event12")
+    let target_id = std.bytes.of_str("DP-1")
+    drm_test_copy_bytes_into(mut rule_id.key, id_bytes)
+    drm_test_copy_bytes_into(mut rule_id.target, target_id)
+    let rule_name = WmDrmTouchRule.empty()
+    drm_test_copy_bytes_into(mut rule_name.key, std.bytes.of_str("Touch"))
+    drm_test_copy_bytes_into(mut rule_name.target, std.bytes.of_str("HDMI-A-1"))
+    let rules: [WmDrmTouchRule; 2] = [rule_id, rule_name]
+    let live: [WmDrmTouchLiveOutput; 2] = [
+        WmDrmTouchLiveOutput {
+            name: [0u8; 64], enabled: 1u32, mirrored: 0u32, x: 0i32, y: 0i32,
+            width: 1920i32, height: 1080i32, transform: 0i32, scale_milli: 1000u32,
+        },
+        WmDrmTouchLiveOutput {
+            name: [0u8; 64], enabled: 1u32, mirrored: 0u32, x: 1920i32, y: 0i32,
+            width: 1280i32, height: 720i32, transform: 0i32, scale_milli: 1000u32,
+        },
+    ]
+    drm_test_copy_bytes_into(mut live[0].name, std.bytes.of_str("DP-1"))
+    drm_test_copy_bytes_into(mut live[1].name, std.bytes.of_str("HDMI-A-1"))
+    let overrides: [WmDrmTouchOutputCfg; 0] = []
+    let out = WmDrmPointF { x: 0.0, y: 0.0 }
+    let id_slice = std.bytes.of_str("event12")
+    let name_slice = std.bytes.of_str("Touch")
+    let none = std.bytes.of_str("")
+    assert drm_touch_map_host(
+        live, overrides, rules, id_slice, name_slice, none, 0u32, DRM_DEV_CAP_TOUCH,
+        0.5, 0.5, mut out) == 1i32
+    assert out.x == 960.0 && out.y == 540.0
+    // Unknown device falls through to the name rule targeting HDMI-A-1.
+    assert drm_touch_map_host(
+        live, overrides, rules, std.bytes.of_str("event99"), name_slice, none, 0u32,
+        DRM_DEV_CAP_TOUCH, 0.5, 0.5, mut out) == 1i32
+    assert out.x == 2560.0 && out.y == 360.0
+    // No rule: libinput output name wins over automatic.
+    let empty_rules: [WmDrmTouchRule; 0] = []
+    assert drm_touch_map_host(
+        live, overrides, empty_rules, id_slice, name_slice,
+        std.bytes.of_str("HDMI-A-1"), 1u32, DRM_DEV_CAP_TOUCH,
+        0.5, 0.5, mut out) == 1i32
+    assert out.x == 2560.0 && out.y == 360.0
+}
