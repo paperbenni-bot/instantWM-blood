@@ -879,14 +879,27 @@ static int tc_focus_selection_recipient(TClient *client, TMapWin *recipient) {
     keyboard_focus_update(client->host);
     tc_pump(client, 8);
     if (client->selection_count != 1 || !client->offer) return 0;
-    wl_data_offer_destroy(client->offer);
+    struct wl_data_offer *stale = client->offer;
     client->offer = NULL;
     if (!wmwl_focus(host_handle(), 0)) return 0;
     tc_pump(client, 4);
     if (client->selection_count != 1) return 0;
     if (!wmwl_focus(host_handle(), recipient->win)) return 0;
     tc_pump(client, 4);
-    return client->selection_count == 2 && client->offer != NULL;
+    if (client->selection_count != 2 || !client->offer || client->offer == stale) return 0;
+
+    /* Re-entry must not revive the old offer. EOF proves that the host
+     * closed the fd instead of forwarding it to the (unpolled) source. */
+    int fds[2];
+    if (pipe2(fds, O_NONBLOCK | O_CLOEXEC) != 0) return 0;
+    wl_data_offer_receive(stale, "text/plain;charset=utf-8", fds[1]);
+    close(fds[1]);
+    wl_data_offer_destroy(stale);
+    tc_pump(client, 4);
+    char byte;
+    ssize_t received = read(fds[0], &byte, 1);
+    close(fds[0]);
+    return received == 0;
 }
 
 int32_t wmwl_test_clipboard(uint64_t handle) {
@@ -2236,7 +2249,17 @@ static const struct zwp_linux_dmabuf_feedback_v1_listener tf_listener = {
 int32_t wmwl_test_dmabuf_feedback_v4(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || h->socket[0] == 0) return -1;
-    wmwl_test_dmabuf_seed_formats(handle);
+    if (!wmwl_test_dmabuf_seed_formats(handle)) return 0;
+    /* A GPU-free headless server advertises v3. This fixture owns the
+     * display and has no clients yet. Give the synthetic format table a
+     * synthetic device so we can exercise the real v4 feedback encoder. */
+    if (!h->dmabuf_main_device) {
+        if (h->dmabuf_global) wl_global_destroy(h->dmabuf_global);
+        h->dmabuf_main_device = (dev_t)0x12345670u;
+        h->dmabuf_global = wl_global_create(h->display, &zwp_linux_dmabuf_v1_interface,
+                                            4, h, dmabuf_bind);
+        if (!h->dmabuf_global) return 0;
+    }
     TClient *c = tc_open(h);
     if (c == NULL) return 0;
     int32_t rc = 0;
@@ -2249,7 +2272,7 @@ int32_t wmwl_test_dmabuf_feedback_v4(uint64_t handle) {
     if (dm == NULL || wl_proxy_get_version((struct wl_proxy *)dm) < 4) goto out;
     int host_entries = 0;
     for (int i = 0; i < h->dmabuf_format_count; i++) host_entries += h->dmabuf_mod_counts[i];
-    if (host_entries <= 0 || h->dmabuf_main_device == 0) goto out; /* nothing to check: skip */
+    if (host_entries <= 0 || h->dmabuf_main_device == 0) goto out;
 
     /* Default and per-surface feedback carry the same render/transfer
      * tranche in the nested/headless host (one import device, no scanout). */

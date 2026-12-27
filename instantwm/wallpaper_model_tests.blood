@@ -1,0 +1,105 @@
+namespace instantwm
+
+// Project the real wallpaper controller onto its process obligations.
+// The old child survives failed launches. Only the current owner can be
+// replaced or stopped, and a stopped worker cannot be restarted by a tick.
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum WallpaperRequest { Empty, First, Latest }
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct WallpaperState {
+    pub pending: WallpaperRequest,
+    pub running: bool,
+    pub stopped: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum WallpaperAction { QueueFirst, QueueLatest, Launch, Fail, Exit, UnrelatedExit, Stop }
+
+@derive(std.Copy)
+pub struct WallpaperLifecycle {}
+
+fn wallpaper_expected_path(request: WallpaperRequest) -> Option<str> {
+    match request { .Empty => .None, .First => .Some("first"), .Latest => .Some("latest") }
+}
+
+impl verify.Model<WallpaperState, WallpaperAction> for WallpaperLifecycle {
+    fn init(_model: Self, mut out: Vec<WallpaperState>) {
+        out.push(WallpaperState { pending: .Empty, running: false, stopped: false, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: WallpaperState, mut out: Vec<WallpaperAction>) {
+        out.push(.QueueFirst)
+        out.push(.QueueLatest)
+        out.push(.Launch)
+        out.push(.Fail)
+        out.push(.Exit)
+        out.push(.UnrelatedExit)
+        out.push(.Stop)
+    }
+
+    fn step(_model: Self, state: WallpaperState, action: WallpaperAction) -> Option<WallpaperState> {
+        let worker = WallpaperModel.new()
+        let owner = if state.running { Option<u64>.Some(10u64) } else { Option<u64>.None }
+        worker.running = owner
+        if state.running { worker.running_path = "old" }
+        worker.pending = wallpaper_expected_path(state.pending)
+        worker.stopped = state.stopped
+        let next = state
+        let expected_owner = owner
+        match action {
+            .QueueFirst | .QueueLatest => {
+                let request = if action == .QueueFirst { WallpaperRequest.First } else { WallpaperRequest.Latest }
+                if worker.set(wallpaper_expected_path(request) ?? "") == state.stopped { next.invalid = true }
+                if !state.stopped { next.pending = request }
+            }
+            .Launch | .Fail => {
+                let launch = worker.next_launch()
+                if state.pending == .Empty {
+                    if launch != WallpaperLaunch.Idle { next.invalid = true }
+                } else {
+                    let path = wallpaper_expected_path(state.pending) ?? ""
+                    let expected = WallpaperLaunch.Launch { path: path.clone(), replace: owner }
+                    if launch != expected { next.invalid = true }
+                    next.pending = .Empty
+                    if action == .Launch {
+                        worker.launch_succeeded(path, 20u64)
+                        expected_owner = .Some(20u64)
+                    } else {
+                        worker.launch_failed()
+                    }
+                }
+            }
+            .Exit | .UnrelatedExit => {
+                let pid: u64 = if action == .Exit { 10u64 } else { 99u64 }
+                let warning = worker.child_exited(pid, .Code { code: 1u8 })
+                let owned = action == .Exit && state.running
+                if warning.is_some() != owned { next.invalid = true }
+                if owned { expected_owner = .None }
+            }
+            .Stop => {
+                if worker.begin_shutdown(0u64, 10u64) != owner { next.invalid = true }
+                next.stopped = true
+                next.pending = .Empty
+                expected_owner = .None
+            }
+        }
+        next.running = expected_owner.is_some()
+        if worker.running != expected_owner || worker.stopped != next.stopped
+            || worker.pending != wallpaper_expected_path(next.pending) { next.invalid = true }
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: WallpaperState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || (state.stopped && (state.running || state.pending != .Empty)) {
+            broken.push(verify.FailureId.invariant("wallpaper", verify.FailureKind.Custom("child-ownership")))
+        }
+    }
+}
+
+test "wallpaper lifecycle model checks launch outputs and shutdown ownership" {
+    let spec = verify.spec<WallpaperLifecycle, WallpaperState, WallpaperAction>(WallpaperLifecycle {})
+    let space = spec.explore(.{ name: "wallpaper_lifecycle" })
+    assert space.is_exhausted() && space.states_len() == 7u64
+}

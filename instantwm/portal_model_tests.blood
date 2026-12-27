@@ -1,0 +1,106 @@
+namespace instantwm
+
+// Compare the real shortcut editor with a one-entry approval contract.
+// A rejected edit must preserve the proposed binding and an ended request
+// must reject every later action, including a delayed Allow.
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ApprovalBinding { Reserved, Free, Disabled }
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ApprovalPhase { Ready, Editing, Granted, Denied, Invalid }
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ApprovalState {
+    pub binding: ApprovalBinding,
+    pub phase: ApprovalPhase,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ApprovalAction { Edit, Reserve, Assign, Clear, Back, Allow, Cancel }
+
+@derive(std.Copy)
+pub struct ApprovalModel {}
+
+fn approval_trigger(binding: ApprovalBinding) -> str {
+    match binding { .Reserved => "LOGO+t", .Free => "CTRL+space", .Disabled => "" }
+}
+
+impl verify.Model<ApprovalState, ApprovalAction> for ApprovalModel {
+    fn init(_model: Self, mut out: Vec<ApprovalState>) {
+        out.push(ApprovalState { binding: .Reserved, phase: .Ready })
+    }
+
+    fn actions(_model: Self, _state: ApprovalState, mut out: Vec<ApprovalAction>) {
+        out.push(.Edit)
+        out.push(.Reserve)
+        out.push(.Assign)
+        out.push(.Clear)
+        out.push(.Back)
+        out.push(.Allow)
+        out.push(.Cancel)
+    }
+
+    fn step(_model: Self, state: ApprovalState, action: ApprovalAction) -> Option<ApprovalState> {
+        let shortcut = PortalShortcut.new("talk", "Talk", "LOGO+t")
+        shortcut.trigger = approval_trigger(state.binding)
+        let prompt = portal_prompt_new("test.app", [shortcut], [(MOD_SUPER, keysym_from_name("t") ?? 0u32)], [])
+        if state.phase == .Editing { prompt.editing = 0i64 }
+        if state.phase == .Granted { prompt.phase = .Allowed }
+        if state.phase == .Denied { prompt.phase = .Cancelled }
+        let input: PortalPromptAction = match action {
+            .Edit => .BeginEdit(0u64),
+            .Reserve => .SetInput("LOGO+t"),
+            .Assign => .SetInput("CTRL+space"),
+            .Clear => .SetInput(""),
+            .Back => .Back,
+            .Allow => .Allow,
+            .Cancel => .Cancel,
+        }
+        let accepted = portal_prompt_step(mut prompt, input)
+        let next = state
+        let permitted = state.phase == .Ready || state.phase == .Editing
+        if permitted {
+            match action {
+                .Edit => next.phase = .Editing,
+                .Reserve => permitted = false,
+                .Clear | .Assign => {
+                    permitted = state.phase == .Editing
+                    if permitted {
+                        next.phase = .Ready
+                        next.binding = if action == .Clear { ApprovalBinding.Disabled } else { ApprovalBinding.Free }
+                    }
+                }
+                .Back => next.phase = .Ready,
+                .Allow => {
+                    permitted = state.binding != .Reserved
+                    if permitted { next.phase = .Granted }
+                }
+                .Cancel => next.phase = .Denied,
+            }
+        }
+        let phase = match next.phase {
+            .Granted => PortalPromptPhase.Allowed,
+            .Denied => PortalPromptPhase.Cancelled,
+            _ => PortalPromptPhase.Open,
+        }
+        if accepted != permitted || prompt.phase != phase
+            || prompt.editing != (if next.phase == .Editing { 0i64 } else { -1i64 })
+            || prompt.entries[0].trigger != approval_trigger(next.binding)
+            || prompt.entries[0].conflict != (next.binding == .Reserved) {
+            next.phase = .Invalid
+        }
+        .Some(next)
+    }
+
+    fn check(_model: Self, state: ApprovalState, mut broken: Vec<verify.FailureId>) {
+        if state.phase == .Invalid || (state.phase == .Granted && state.binding == .Reserved) {
+            broken.push(verify.FailureId.invariant("approval", verify.FailureKind.Custom("shortcut-grant")))
+        }
+    }
+}
+
+test "portal approval model checks edits conflicts and terminal replies" {
+    let spec = verify.spec<ApprovalModel, ApprovalState, ApprovalAction>(ApprovalModel {})
+    let space = spec.explore(.{ name: "portal_approval" })
+    assert space.is_exhausted() && space.states_len() == 11u64
+}
