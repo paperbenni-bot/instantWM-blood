@@ -95,8 +95,8 @@ pub struct DbusRuntime {
     /// Whether the portal name has an owner (checked once at start).
     pub portal_available: bool,
     pub portal_token: u64,
-    /// Request kind waiting for its Response signal ("create" / "bind" / "").
-    pub portal_pending: str,
+    /// Pending portal request kind (dbus_policy.blood constants).
+    pub portal_pending: u32,
     /// Handle token of that request.
     pub portal_pending_token: str,
     /// Activations decoded since the last poll.
@@ -125,7 +125,7 @@ pub fn DbusRuntime.empty() -> DbusRuntime {
         requested: [],
         portal_available: false,
         portal_token: 0u64,
-        portal_pending: "",
+        portal_pending: DBUS_PORTAL_PENDING_NONE,
         portal_pending_token: "",
         pending_activations: [],
         pending_shortcut_actions: [],
@@ -954,12 +954,18 @@ fn portal_execute(mut d: DbusRuntime, intents: Vec<PortalIntent>) needs { DbusHo
     for intent in intents.view_of() {
         match intent.clone() {
             .CreateSession(token) => {
-                d.portal_pending = "create"
+                let (next_kind, _) = dbus_portal_request_transition(
+                    d.portal_pending, DbusPortalRequestEvent.Begin(DBUS_PORTAL_PENDING_CREATE),
+                )
+                d.portal_pending = next_kind
                 d.portal_pending_token = token.clone()
                 match portal_create_session(d.portal_conn, token.clone()) {
                     .Some(reply) => DbusHost.message_unref(reply),
                     .None => {
-                        d.portal_pending = ""
+                        let (cleared, _) = dbus_portal_request_transition(
+                            d.portal_pending, DbusPortalRequestEvent.Failed,
+                        )
+                        d.portal_pending = cleared
                         let _ = portal_apply(mut d, .CreateFailed(token))
                     }
                 }
@@ -967,12 +973,18 @@ fn portal_execute(mut d: DbusRuntime, intents: Vec<PortalIntent>) needs { DbusHo
             .BindShortcuts(session) => {
                 let token = "instantwm-bind${d.portal_token}"
                 d.portal_token += 1u64
-                d.portal_pending = "bind"
+                let (next_kind, _) = dbus_portal_request_transition(
+                    d.portal_pending, DbusPortalRequestEvent.Begin(DBUS_PORTAL_PENDING_BIND),
+                )
+                d.portal_pending = next_kind
                 d.portal_pending_token = token.clone()
                 match portal_bind_shortcuts(d.portal_conn, session, d.requested.clone(), token) {
                     .Some(reply) => DbusHost.message_unref(reply),
                     .None => {
-                        d.portal_pending = ""
+                        let (cleared, _) = dbus_portal_request_transition(
+                            d.portal_pending, DbusPortalRequestEvent.Failed,
+                        )
+                        d.portal_pending = cleared
                         let handle = match d.portal.clone() { .Bound(h, _) => h, _ => "" }
                         let _ = portal_apply(mut d, .BindFailed(handle))
                     }
@@ -1092,11 +1104,11 @@ fn portal_response_results(dict_it: u64) -> (str, Vec<PortalShortcut>) needs { D
 
 /// A Request.Response: complete the pending create/bind step.
 fn dbus_portal_response(mut d: DbusRuntime, msg: u64) needs { DbusHost } {
-    if d.portal_pending.is_empty() { return }
+    if d.portal_pending == DBUS_PORTAL_PENDING_NONE { return }
     // A late Response for an older request is ignored (portal.blood's
     // Creating(token) contract): the request path ends with the handle token.
     let path = message_text_field(msg, DBUS_FIELD_PATH)
-    if !d.portal_pending_token.is_empty() && !path.ends_with(d.portal_pending_token.clone()) {
+    if !dbus_portal_token_matches(d.portal_pending_token.clone(), path) {
         return
     }
     let it = DbusHost.iter_new(msg)
@@ -1115,19 +1127,23 @@ fn dbus_portal_response(mut d: DbusRuntime, msg: u64) needs { DbusHost } {
     }
     DbusHost.iter_free(it)
 
-    let kind = d.portal_pending.clone()
+    let kind = d.portal_pending
     let token = d.portal_pending_token.clone()
-    let event: Option<PortalEvent> = if kind == "create" {
-        if code != 0u32 {
+    let (next_kind, result) = dbus_portal_request_transition(
+        kind, DbusPortalRequestEvent.Response(true, code, !session.is_empty()),
+    )
+    d.portal_pending = next_kind
+    let event: Option<PortalEvent> = if kind == DBUS_PORTAL_PENDING_CREATE {
+        if result == DBUS_PORTAL_EVENT_CREATE_FAILED {
             Option<PortalEvent>.Some(.CreateFailed(token))
-        } else if !session.is_empty() {
+        } else if result == DBUS_PORTAL_EVENT_SESSION_CREATED {
             Option<PortalEvent>.Some(.SessionCreated(token, session))
         } else {
             Option<PortalEvent>.None
         }
-    } else if kind == "bind" {
+    } else if kind == DBUS_PORTAL_PENDING_BIND {
         let handle = match d.portal.clone() { .Bound(h, _) => h, _ => "" }
-        if code != 0u32 {
+        if result == DBUS_PORTAL_EVENT_BIND_FAILED {
             Option<PortalEvent>.Some(.BindFailed(handle))
         } else {
             Option<PortalEvent>.Some(.ShortcutsBound(handle, shortcuts))
@@ -1135,7 +1151,6 @@ fn dbus_portal_response(mut d: DbusRuntime, msg: u64) needs { DbusHost } {
     } else {
         Option<PortalEvent>.None
     }
-    d.portal_pending = ""
     d.portal_pending_token = ""
     match event {
         .Some(ev) => {

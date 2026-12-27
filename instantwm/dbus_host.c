@@ -41,11 +41,34 @@
 
 #include <dbus/dbus.h>
 
+/* Host-side policy is shared with backend/dbus_policy.blood. Keep the action
+ * codes and queue/drain bounds in sync with its pub constants. */
+#define WMDBUS_QUEUE_CAP 64u
+#define WMDBUS_DISPATCH_MAX 1024u
+#define WMDBUS_GATE_IGNORE 0u
+#define WMDBUS_GATE_PING 1u
+#define WMDBUS_GATE_CALLBACK 2u
+#define WMDBUS_QUEUE_ITEM_CALL 0u
+#define WMDBUS_QUEUE_ITEM_SIGNAL 1u
+#define WMDBUS_QUEUE_ACT_PUSH 1u
+#define WMDBUS_QUEUE_ACT_DROP 2u
+#define WMDBUS_QUEUE_ACT_ERROR 3u
+
+extern uint32_t wmdbus_message_gate(uint32_t kind, uint32_t ping);
+extern uint64_t wmdbus_queue_step(uint32_t len, uint32_t cap, uint32_t item_kind);
+extern uint64_t wmdbus_queue_pop(uint32_t len);
+extern uint64_t wmdbus_dispatch_step(uint32_t dispatched, uint32_t cap);
+extern uint64_t wmdbus_copy_len(uint64_t source_len, uint64_t out_cap);
+extern uint32_t wmdbus_basic_kind(uint32_t kind);
+extern uint32_t wmdbus_basic_match(uint32_t actual, uint32_t requested);
+extern uint32_t wmdbus_object_path_valid(const char *path, size_t path_len);
+extern uint32_t wmdbus_address_valid(uint64_t address_len);
+extern int32_t wmdbus_reply_result(uint32_t has_error, int32_t reply);
+extern int32_t wmdbus_bool_result(uint32_t has_error);
+
 /* ------------------------------------------------------------------------- */
 /* Bookkeeping                                                                */
 /* ------------------------------------------------------------------------- */
-
-#define WMDBUS_QUEUE_CAP 64u
 
 typedef struct Iter {
     DBusMessageIter it;
@@ -92,6 +115,17 @@ static char *dup_n(const char *data, size_t len) {
 
 static BusConn *bus_of(uint64_t handle) { return (BusConn *)handle; }
 
+/* Bounded NUL-terminated copy policy (backend/dbus_policy.blood). Returns
+ * the full source length so callers can detect truncation. */
+static uint32_t copy_text(char *out, size_t out_len, const char *value, size_t n) {
+    if (out != NULL && out_len > 0u) {
+        size_t copy = (size_t)wmdbus_copy_len((uint64_t)n, (uint64_t)out_len);
+        if (copy > 0u && value != NULL) { memcpy(out, value, copy); }
+        out[copy] = '\0';
+    }
+    return (uint32_t)n;
+}
+
 static void ensure_threads(void) {
     if (!g_threads_ready) {
         dbus_threads_init_default();
@@ -123,10 +157,12 @@ static void bus_remove(BusConn *bc) {
 /* Message queue                                                              */
 /* ------------------------------------------------------------------------- */
 
-static int queue_push(BusConn *bc, DBusMessage *msg) {
-    if (bc->qlen >= WMDBUS_QUEUE_CAP) { return 0; }
-    if (bc->qlen == bc->qcap) {
+/* Store an admitted message. `next_len` comes from wmdbus_queue_step. */
+static int queue_push(BusConn *bc, DBusMessage *msg, size_t next_len) {
+    if (next_len != bc->qlen + 1u) { return 0; }
+    if (next_len > bc->qcap) {
         size_t cap = bc->qcap ? bc->qcap * 2u : 8u;
+        while (cap < next_len) { cap *= 2u; }
         DBusMessage **grown = realloc(bc->queue, cap * sizeof *grown);
         if (!grown) { return 0; }
         bc->queue = grown;
@@ -134,7 +170,8 @@ static int queue_push(BusConn *bc, DBusMessage *msg) {
     }
     dbus_message_ref(msg);
     own_message();
-    bc->queue[bc->qlen++] = msg;
+    bc->queue[bc->qlen] = msg;
+    bc->qlen = next_len;
     return 1;
 }
 
@@ -144,10 +181,17 @@ static int queue_push(BusConn *bc, DBusMessage *msg) {
 
 static DBusHandlerResult obj_message(DBusConnection *conn, DBusMessage *msg, void *data) {
     ObjEntry *e = data;
-    if (dbus_message_get_type(msg) != DBUS_MESSAGE_TYPE_METHOD_CALL) {
+    uint32_t kind = (uint32_t)dbus_message_get_type(msg);
+    uint32_t ping = 0u;
+    if (kind == DBUS_MESSAGE_TYPE_METHOD_CALL
+        && dbus_message_is_method_call(msg, "org.freedesktop.DBus.Peer", "Ping")) {
+        ping = 1u;
+    }
+    uint32_t gate = wmdbus_message_gate(kind, ping);
+    if (gate == WMDBUS_GATE_IGNORE) {
         return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
     }
-    if (dbus_message_is_method_call(msg, "org.freedesktop.DBus.Peer", "Ping")) {
+    if (gate == WMDBUS_GATE_PING) {
         DBusMessage *reply = dbus_message_new_method_return(msg);
         if (reply) {
             dbus_connection_send(conn, reply, NULL);
@@ -159,9 +203,15 @@ static DBusHandlerResult obj_message(DBusConnection *conn, DBusMessage *msg, voi
         int handled = e->cb(e->ctx, (uint64_t)(uintptr_t)msg);
         if (handled) { return DBUS_HANDLER_RESULT_HANDLED; }
     }
-    if (queue_push(e->bc, msg)) { return DBUS_HANDLER_RESULT_HANDLED; }
-    /* Queue full: answer with an error instead of dropping the call, so the
-     * caller does not hang waiting for a reply that will never come. */
+    uint64_t step = wmdbus_queue_step(
+        (uint32_t)e->bc->qlen, WMDBUS_QUEUE_CAP, WMDBUS_QUEUE_ITEM_CALL);
+    uint32_t next_len = (uint32_t)step;
+    uint32_t action = (uint32_t)(step >> 32u);
+    if (action == WMDBUS_QUEUE_ACT_PUSH && queue_push(e->bc, msg, next_len)) {
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    /* Overflow (or allocation failure): answer with an error instead of
+     * dropping the call, so the caller does not hang waiting for a reply. */
     DBusMessage *reply = dbus_message_new_error(
         msg, DBUS_ERROR_LIMITS_EXCEEDED, "instantwm D-Bus call queue is full");
     if (reply) {
@@ -182,7 +232,13 @@ static DBusHandlerResult conn_filter(DBusConnection *conn, DBusMessage *msg, voi
     (void)conn;
     BusConn *bc = data;
     if (dbus_message_get_type(msg) == DBUS_MESSAGE_TYPE_SIGNAL) {
-        (void)queue_push(bc, msg);
+        uint64_t step = wmdbus_queue_step(
+            (uint32_t)bc->qlen, WMDBUS_QUEUE_CAP, WMDBUS_QUEUE_ITEM_SIGNAL);
+        uint32_t next_len = (uint32_t)step;
+        uint32_t action = (uint32_t)(step >> 32u);
+        if (action == WMDBUS_QUEUE_ACT_PUSH) {
+            (void)queue_push(bc, msg, next_len);
+        }
     }
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
 }
@@ -208,7 +264,7 @@ uint64_t wmdbus_open(void) {
 }
 
 uint64_t wmdbus_open_at(const char *address, size_t address_len) {
-    if (!address || address_len == 0u) { return 0u; }
+    if (!address || wmdbus_address_valid((uint64_t)address_len) == 0u) { return 0u; }
     ensure_threads();
     char *addr = dup_n(address, address_len);
     if (!addr) { return 0u; }
@@ -281,12 +337,13 @@ int32_t wmdbus_dispatch(uint64_t handle, int32_t timeout_ms) {
     BusConn *bc = bus_of(handle);
     if (!bc) { return 0; }
     if (!dbus_connection_read_write(bc->conn, timeout_ms)) { return 0; }
-    int32_t n = 0;
+    uint32_t n = 0u;
     while (dbus_connection_dispatch(bc->conn) == DBUS_DISPATCH_DATA_REMAINS) {
-        n++;
-        if (n >= 1024) { break; }
+        uint64_t step = wmdbus_dispatch_step(n, WMDBUS_DISPATCH_MAX);
+        n = (uint32_t)step;
+        if ((uint32_t)(step >> 32u) == 0u) { break; }
     }
-    return n;
+    return (int32_t)n;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -301,11 +358,9 @@ int32_t wmdbus_request_name(uint64_t handle, const char *name, size_t name_len, 
     dbus_error_init(&err);
     int reply = dbus_bus_request_name(bc->conn, n, flags, &err);
     free(n);
-    if (dbus_error_is_set(&err)) {
-        dbus_error_free(&err);
-        return -1;
-    }
-    return (int32_t)reply;
+    int has_error = dbus_error_is_set(&err) ? 1 : 0;
+    if (has_error) { dbus_error_free(&err); }
+    return wmdbus_reply_result((uint32_t)has_error, (int32_t)reply);
 }
 
 int32_t wmdbus_release_name(uint64_t handle, const char *name, size_t name_len) {
@@ -316,11 +371,9 @@ int32_t wmdbus_release_name(uint64_t handle, const char *name, size_t name_len) 
     dbus_error_init(&err);
     int reply = dbus_bus_release_name(bc->conn, n, &err);
     free(n);
-    if (dbus_error_is_set(&err)) {
-        dbus_error_free(&err);
-        return -1;
-    }
-    return (int32_t)reply;
+    int has_error = dbus_error_is_set(&err) ? 1 : 0;
+    if (has_error) { dbus_error_free(&err); }
+    return wmdbus_reply_result((uint32_t)has_error, (int32_t)reply);
 }
 
 uint32_t wmdbus_unique_name(uint64_t handle, char *out, size_t out_len) {
@@ -329,12 +382,7 @@ uint32_t wmdbus_unique_name(uint64_t handle, char *out, size_t out_len) {
     const char *name = dbus_bus_get_unique_name(bc->conn);
     if (!name) { return 0u; }
     size_t n = strlen(name);
-    if (out && out_len) {
-        size_t copy = n < out_len - 1u ? n : out_len - 1u;
-        memcpy(out, name, copy);
-        out[copy] = '\0';
-    }
-    return (uint32_t)n;
+    return copy_text(out, out_len, name, n);
 }
 
 int32_t wmdbus_add_match(uint64_t handle, const char *rule, size_t rule_len) {
@@ -345,11 +393,9 @@ int32_t wmdbus_add_match(uint64_t handle, const char *rule, size_t rule_len) {
     dbus_error_init(&err);
     dbus_bus_add_match(bc->conn, r, &err);
     free(r);
-    if (dbus_error_is_set(&err)) {
-        dbus_error_free(&err);
-        return 0;
-    }
-    return 1;
+    int has_error = dbus_error_is_set(&err) ? 1 : 0;
+    if (has_error) { dbus_error_free(&err); }
+    return wmdbus_bool_result((uint32_t)has_error);
 }
 
 int32_t wmdbus_remove_match(uint64_t handle, const char *rule, size_t rule_len) {
@@ -360,11 +406,9 @@ int32_t wmdbus_remove_match(uint64_t handle, const char *rule, size_t rule_len) 
     dbus_error_init(&err);
     dbus_bus_remove_match(bc->conn, r, &err);
     free(r);
-    if (dbus_error_is_set(&err)) {
-        dbus_error_free(&err);
-        return 0;
-    }
-    return 1;
+    int has_error = dbus_error_is_set(&err) ? 1 : 0;
+    if (has_error) { dbus_error_free(&err); }
+    return wmdbus_bool_result((uint32_t)has_error);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -375,8 +419,9 @@ int32_t wmdbus_register_object(
     uint64_t handle, const char *path, size_t path_len, uint64_t ctx,
     int (*cb)(uint64_t, uint64_t)) {
     BusConn *bc = bus_of(handle);
+    if (!bc || !path || wmdbus_object_path_valid(path, path_len) == 0u) { return 0; }
     char *p = dup_n(path, path_len);
-    if (!bc || !p) { free(p); return 0; }
+    if (!p) { return 0; }
     ObjEntry *e = calloc(1u, sizeof *e);
     if (!e) { free(p); return 0; }
     e->bc = bc;
@@ -395,8 +440,9 @@ int32_t wmdbus_register_object(
 
 int32_t wmdbus_unregister_object(uint64_t handle, const char *path, size_t path_len) {
     BusConn *bc = bus_of(handle);
+    if (!bc || !path || wmdbus_object_path_valid(path, path_len) == 0u) { return 0; }
     char *p = dup_n(path, path_len);
-    if (!bc || !p) { free(p); return 0; }
+    if (!p) { return 0; }
     ObjEntry **slot = &bc->objects;
     while (*slot && strcmp((*slot)->path, p) != 0) { slot = &(*slot)->next; }
     ObjEntry *e = *slot;
@@ -412,10 +458,13 @@ int32_t wmdbus_unregister_object(uint64_t handle, const char *path, size_t path_
 /* Pop one queued call/signal. Ownership moves to Blood (unref it later). */
 uint64_t wmdbus_next_call(uint64_t handle) {
     BusConn *bc = bus_of(handle);
-    if (!bc || bc->qlen == 0u) { return 0u; }
+    if (!bc) { return 0u; }
+    uint64_t step = wmdbus_queue_pop((uint32_t)bc->qlen);
+    uint32_t next_len = (uint32_t)step;
+    if ((uint32_t)(step >> 32u) == 0u) { return 0u; }
     DBusMessage *msg = bc->queue[0];
     for (size_t i = 1u; i < bc->qlen; i++) { bc->queue[i - 1u] = bc->queue[i]; }
-    bc->qlen--;
+    bc->qlen = next_len;
     return (uint64_t)(uintptr_t)msg;
 }
 
@@ -511,13 +560,7 @@ uint32_t wmdbus_message_field(uint64_t msg, uint32_t field, char *out, size_t ou
         if (out && out_len) { out[0] = '\0'; }
         return 0u;
     }
-    size_t n = strlen(value);
-    if (out && out_len) {
-        size_t copy = n < out_len - 1u ? n : out_len - 1u;
-        memcpy(out, value, copy);
-        out[copy] = '\0';
-    }
-    return (uint32_t)n;
+    return copy_text(out, out_len, value, strlen(value));
 }
 
 uint32_t wmdbus_message_error_text(uint64_t msg, char *out, size_t out_len) {
@@ -525,17 +568,12 @@ uint32_t wmdbus_message_error_text(uint64_t msg, char *out, size_t out_len) {
     DBusMessage *m = (DBusMessage *)(uintptr_t)msg;
     DBusMessageIter it;
     if (!dbus_message_iter_init(m, &it)) { return 0u; }
-    if (dbus_message_iter_get_arg_type(&it) != DBUS_TYPE_STRING) { return 0u; }
+    int type = dbus_message_iter_get_arg_type(&it);
+    if (wmdbus_basic_match((uint32_t)type, DBUS_TYPE_STRING) == 0u) { return 0u; }
     const char *text = NULL;
     dbus_message_iter_get_basic(&it, &text);
     if (!text) { return 0u; }
-    size_t n = strlen(text);
-    if (out && out_len) {
-        size_t copy = n < out_len - 1u ? n : out_len - 1u;
-        memcpy(out, text, copy);
-        out[copy] = '\0';
-    }
-    return (uint32_t)n;
+    return copy_text(out, out_len, text, strlen(text));
 }
 
 /* Send with a pending reply handle. Consumes `msg`. Returns a DBusPendingCall
@@ -652,8 +690,8 @@ uint32_t wmdbus_iter_get_basic(
     uint64_t it, uint32_t kind, char *out, size_t out_len, int64_t *num_out) {
     Iter *w = (Iter *)(uintptr_t)it;
     if (!w) { return 0u; }
-    int type = dbus_message_iter_get_arg_type(&w->it);
-    if ((uint32_t)type != kind) { return 0u; }
+    uint32_t type = (uint32_t)dbus_message_iter_get_arg_type(&w->it);
+    if (wmdbus_basic_match(type, kind) == 0u) { return 0u; }
     switch (type) {
         case DBUS_TYPE_STRING:
         case DBUS_TYPE_OBJECT_PATH:
@@ -661,13 +699,7 @@ uint32_t wmdbus_iter_get_basic(
             const char *s = NULL;
             dbus_message_iter_get_basic(&w->it, &s);
             if (!s) { return 0u; }
-            size_t n = strlen(s);
-            if (out && out_len) {
-                size_t copy = n < out_len - 1u ? n : out_len - 1u;
-                memcpy(out, s, copy);
-                out[copy] = '\0';
-            }
-            return (uint32_t)n;
+            return copy_text(out, out_len, s, strlen(s));
         }
         case DBUS_TYPE_BYTE: {
             unsigned char v = 0;
@@ -752,6 +784,7 @@ int32_t wmdbus_append_basic(
     uint64_t it, uint32_t kind, const char *data, size_t data_len, int64_t num) {
     Iter *w = (Iter *)(uintptr_t)it;
     if (!w) { return 0; }
+    if (wmdbus_basic_kind(kind) == 0u) { return 0; }
     switch (kind) {
         case DBUS_TYPE_STRING:
         case DBUS_TYPE_OBJECT_PATH:
