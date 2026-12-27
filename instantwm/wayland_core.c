@@ -841,7 +841,7 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     toplevel_icon_register(h);
     wmwl_transient_seat_register(h->display);
     input_ext_register(h);
-    gestures_register(h);
+    gestures_register(h, h->display);
     tablet_register(h);
     text_input_register(h);
     desktop_ext_register(h);

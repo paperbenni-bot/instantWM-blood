@@ -27,3 +27,1113 @@ pub fn gesture_deliver_host(
     if gesture_deliver(object_kind, event_kind, version, pointer_alive != 0u32,
                        focus_alive != 0u32, same_client != 0u32) { 1i32 } else { 0i32 }
 }
+
+// ---------------------------------------------------------------------------
+// wp_pointer_gestures_v1 server host + parent compositor forwarding
+// ---------------------------------------------------------------------------
+//
+// The C host module is gone; this file owns the protocol state through direct
+// libwayland-server/libwayland-client FFI. Blood has no mutable globals, so a
+// single C-heap GestureState is kept in BLOOD_SLOT_GESTURES. It owns the
+// intrusive GestureObj list, the inner implementation tables/listeners and the
+// parent-side proxies/listeners; teardown frees them all and clears the slot.
+//
+// Pointer lifetimes:
+// - host (WmwlHost*) and display (wl_display*) are borrowed from the C host
+//   and live until the display is torn down.
+// - obj.resource is a borrowed wl_resource*; the resource destroy callback
+//   unlinks/frees the wrapper.
+// - obj.ptr is a borrowed WmwlPtr* (borrowed from wl_pointer user data) and is
+//   cleared by gestures_pointer_gone when the pointer resource dies.
+// - parent_mgr/parent_swipe/parent_pinch/parent_hold are owned libwayland
+//   client proxies destroyed in gestures_host_disconnect.
+// - implementation/listener tables are C allocations owned by GestureState.
+
+// wl_argument is an 8-byte union on the 64-bit libwayland ABI. Structs made
+// only of WlArgumentWord fields are contiguous arrays of wl_argument words;
+// passing a flat @repr(C) struct by value to an extern service crosses as a
+// pointer to that struct, matching wl_resource_post_event_array's
+// union wl_argument * argument. Never use these as variable-length arrays.
+@repr(C) @derive(std.Copy)
+pub struct GestureBeginArgs {
+    pub serial: WlArgumentWord,
+    pub time: WlArgumentWord,
+    pub surface: WlArgumentWord,
+    pub fingers: WlArgumentWord,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct GestureSwipeUpdateArgs {
+    pub time: WlArgumentWord,
+    pub dx: WlArgumentWord,
+    pub dy: WlArgumentWord,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct GesturePinchUpdateArgs {
+    pub time: WlArgumentWord,
+    pub dx: WlArgumentWord,
+    pub dy: WlArgumentWord,
+    pub scale: WlArgumentWord,
+    pub rotation: WlArgumentWord,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct GestureEndArgs {
+    pub serial: WlArgumentWord,
+    pub time: WlArgumentWord,
+    pub cancelled: WlArgumentWord,
+}
+
+// Prefix mirror of the C WmwlPtr struct in wayland_host.h:
+//   wl_resource *resource;  // offset 0
+//   WmwlHost *host;         // offset 8
+//   struct wl_list link;    // prev at 16, next at 24
+//   WmwlSurface *focused;   // offset 32
+// Assumes the 64-bit ABI and wl_list's { prev, next } field order; checked by
+// _Static_assert(offsetof(WmwlPtr, focused) == 32) in wayland_host.h.
+@repr(C) @derive(std.Copy)
+pub struct WmwlPtrPrefix {
+    pub resource: u64,
+    pub host: u64,
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub focused: u64,
+}
+
+// WmwlSurface begins with wl_resource *resource at offset 0; checked by
+// _Static_assert(offsetof(WmwlSurface, resource) == 0) in wayland_host.h.
+@repr(C) @derive(std.Copy)
+pub struct WmwlSurfacePrefix {
+    pub resource: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct GestureState {
+    pub host: u64,
+    pub display: u64,
+    pub objs: u64,
+    pub parent_mgr: u64,
+    pub parent_swipe: u64,
+    pub parent_pinch: u64,
+    pub parent_hold: u64,
+    pub manager_impl: u64,
+    pub object_impl: u64,
+    pub swipe_listener: u64,
+    pub pinch_listener: u64,
+    pub hold_listener: u64,
+    pub parent_version: u32,
+    pub ready: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct GestureObj {
+    pub resource: u64,
+    pub ptr: u64,
+    pub next: u64,
+    pub prev: u64,
+    pub kind: u32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct GestureManagerImpl {
+    pub get_swipe_gesture: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+    pub get_pinch_gesture: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+    pub release: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_hold_gesture: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct GestureObjectImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct GestureSwipeListener {
+    pub begin: std.ffi.CFn<fn(u64, u64, u32, u32, u64, u32)>,
+    pub update: std.ffi.CFn<fn(u64, u64, u32, i32, i32)>,
+    pub end: std.ffi.CFn<fn(u64, u64, u32, u32, i32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct GesturePinchListener {
+    pub begin: std.ffi.CFn<fn(u64, u64, u32, u32, u64, u32)>,
+    pub update: std.ffi.CFn<fn(u64, u64, u32, i32, i32, i32, i32)>,
+    pub end: std.ffi.CFn<fn(u64, u64, u32, u32, i32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct GestureHoldListener {
+    pub begin: std.ffi.CFn<fn(u64, u64, u32, u32, u64, u32)>,
+    pub end: std.ffi.CFn<fn(u64, u64, u32, u32, i32)>,
+}
+
+// One flat @repr(C) word block reused for wl_registry.bind (4 args),
+// get_*_gesture (2 args: new_id + pointer), and zero-argument release/destroy
+// requests. The marshal_array_flags helper writes the new proxy into the
+// signature's new_id slot, so the argument block must stay mutable.
+@repr(C) @derive(std.Copy)
+pub struct WlProxyArgs4 {
+    pub w0: WlArgumentWord,
+    pub w1: WlArgumentWord,
+    pub w2: WlArgumentWord,
+    pub w3: WlArgumentWord,
+}
+
+extern service WlClientDirect {
+    fn proxy_marshal_array_flags(
+        proxy: u64, opcode: u32, interface: u64, version: u32, flags: u32,
+        mut args: WlProxyArgs4,
+    ) -> u64 = "wl_proxy_marshal_array_flags"
+    fn proxy_add_listener(proxy: u64, listener: u64, data: u64) -> i32 = "wl_proxy_add_listener"
+    fn proxy_get_version(proxy: u64) -> u32 = "wl_proxy_get_version"
+    fn proxy_destroy(proxy: u64) = "wl_proxy_destroy"
+}
+
+extern service GestureEvents {
+    fn post_begin(resource: WireResource, opcode: u32,
+                  args: GestureBeginArgs) = "wl_resource_post_event_array"
+    fn post_swipe_update(resource: WireResource, opcode: u32,
+                         args: GestureSwipeUpdateArgs) = "wl_resource_post_event_array"
+    fn post_pinch_update(resource: WireResource, opcode: u32,
+                         args: GesturePinchUpdateArgs) = "wl_resource_post_event_array"
+    fn post_end(resource: WireResource, opcode: u32,
+                args: GestureEndArgs) = "wl_resource_post_event_array"
+}
+
+extern service GestureSymbols {
+    @c_symbol("zwp_pointer_gestures_v1_interface")
+    fn manager_interface() -> std.ffi.Ptr<u8>
+    @c_symbol("zwp_pointer_gesture_swipe_v1_interface")
+    fn swipe_interface() -> std.ffi.Ptr<u8>
+    @c_symbol("zwp_pointer_gesture_pinch_v1_interface")
+    fn pinch_interface() -> std.ffi.Ptr<u8>
+    @c_symbol("zwp_pointer_gesture_hold_v1_interface")
+    fn hold_interface() -> std.ffi.Ptr<u8>
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_gesture_get_swipe")
+    fn get_swipe() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_gesture_get_pinch")
+    fn get_pinch() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_gesture_get_hold")
+    fn get_hold() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_gesture_obj_destroyed")
+    fn obj_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_gesture_bind")
+    fn bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_gesture_parent_swipe_begin")
+    fn parent_swipe_begin() -> std.ffi.CFn<fn(u64, u64, u32, u32, u64, u32)>
+    @c_symbol("wmwl_gesture_parent_swipe_update")
+    fn parent_swipe_update() -> std.ffi.CFn<fn(u64, u64, u32, i32, i32)>
+    @c_symbol("wmwl_gesture_parent_swipe_end")
+    fn parent_swipe_end() -> std.ffi.CFn<fn(u64, u64, u32, u32, i32)>
+    @c_symbol("wmwl_gesture_parent_pinch_begin")
+    fn parent_pinch_begin() -> std.ffi.CFn<fn(u64, u64, u32, u32, u64, u32)>
+    @c_symbol("wmwl_gesture_parent_pinch_update")
+    fn parent_pinch_update() -> std.ffi.CFn<fn(u64, u64, u32, i32, i32, i32, i32)>
+    @c_symbol("wmwl_gesture_parent_pinch_end")
+    fn parent_pinch_end() -> std.ffi.CFn<fn(u64, u64, u32, u32, i32)>
+    @c_symbol("wmwl_gesture_parent_hold_begin")
+    fn parent_hold_begin() -> std.ffi.CFn<fn(u64, u64, u32, u32, u64, u32)>
+    @c_symbol("wmwl_gesture_parent_hold_end")
+    fn parent_hold_end() -> std.ffi.CFn<fn(u64, u64, u32, u32, i32)>
+}
+
+const GESTURE_EVENT_BEGIN: u32 = 0u32
+const GESTURE_EVENT_UPDATE: u32 = 1u32
+const GESTURE_EVENT_END: u32 = 2u32
+const GESTURE_HOLD_EVENT_BEGIN: u32 = 0u32
+const GESTURE_HOLD_EVENT_END: u32 = 1u32
+
+const GESTURE_GET_SWIPE: u32 = 0u32
+const GESTURE_GET_PINCH: u32 = 1u32
+const GESTURE_RELEASE: u32 = 2u32
+const GESTURE_GET_HOLD: u32 = 3u32
+const GESTURE_OBJECT_DESTROY: u32 = 0u32
+const GESTURE_REGISTRY_BIND: u32 = 0u32
+const GESTURE_MARSHAL_DESTROY: u32 = 1u32
+
+fn gesture_word(value: u64) -> WlArgumentWord {
+    WlArgumentWord { word: value }
+}
+
+fn gesture_args_zero() -> WlProxyArgs4 {
+    WlProxyArgs4 {
+        w0: WlArgumentWord { word: 0u64 },
+        w1: WlArgumentWord { word: 0u64 },
+        w2: WlArgumentWord { word: 0u64 },
+        w3: WlArgumentWord { word: 0u64 },
+    }
+}
+
+fn gesture_slot_ptr() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_GESTURES)
+}
+
+fn gesture_state_at(raw: u64) -> GestureState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<GestureState>(raw).read()
+}
+
+fn gesture_state_store(raw: u64, state: GestureState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<GestureState>(raw).write(state)
+}
+
+fn gesture_obj_load(raw: u64) -> GestureObj needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<GestureObj>(raw).read()
+}
+
+fn gesture_obj_store(raw: u64, obj: GestureObj) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<GestureObj>(raw).write(obj)
+}
+
+fn gesture_focused_resource(obj: GestureObj) -> u64 needs { std.Unsafe } {
+    if obj.ptr == 0u64 { return 0u64 }
+    let ptr_prefix = std.ffi.MutPtr.from_raw<WmwlPtrPrefix>(obj.ptr).read()
+    if ptr_prefix.focused == 0u64 { return 0u64 }
+    let surf_prefix = std.ffi.MutPtr.from_raw<WmwlSurfacePrefix>(ptr_prefix.focused).read()
+    surf_prefix.resource
+}
+
+fn gesture_obj_deliver(
+    obj: GestureObj, event_kind: u32,
+) -> bool needs { WlServerDirect, std.Unsafe } {
+    if obj.resource == 0u64 { return false }
+    let pointer_alive = obj.ptr != 0u64
+    let focused: u64 = 0u64
+    if pointer_alive {
+        let ptr_prefix = std.ffi.MutPtr.from_raw<WmwlPtrPrefix>(obj.ptr).read()
+        focused = ptr_prefix.focused
+    }
+    let focused_resource: u64 = 0u64
+    if focused != 0u64 {
+        let surf_prefix = std.ffi.MutPtr.from_raw<WmwlSurfacePrefix>(focused).read()
+        focused_resource = surf_prefix.resource
+    }
+    let focus_alive = focused_resource != 0u64
+    let same_client = false
+    if focus_alive {
+        let obj_client = WlServerDirect.resource_get_client(wire_resource_of(obj.resource))
+        let surface_client =
+            WlServerDirect.resource_get_client(wire_resource_of(focused_resource))
+        if obj_client == surface_client { same_client = true }
+    }
+    let version = WlServerDirect.resource_get_version(
+        wire_resource_of(obj.resource),
+    ).to_u32()
+    gesture_deliver(obj.kind, event_kind, version, pointer_alive, focus_alive, same_client)
+}
+
+fn gesture_obj_create(
+    client: WireClient, mgr: WireResource, id: u32, pointer_raw: u64, kind: u32,
+) needs { WlServerDirect, WlHeap, BloodGlobals, GestureSymbols, std.Unsafe } {
+    let iface: std.ffi.Ptr<u8> = if kind == GESTURE_KIND_SWIPE {
+        GestureSymbols.swipe_interface()
+    } else if kind == GESTURE_KIND_PINCH {
+        GestureSymbols.pinch_interface()
+    } else {
+        GestureSymbols.hold_interface()
+    }
+    let maxver = if kind == GESTURE_KIND_HOLD { 3u32 } else { 2u32 }
+    let ver = WlServerDirect.resource_get_version(mgr).to_u32()
+    if ver > maxver { ver = maxver }
+    let res_raw = WlServerDirect.resource_create(
+        client, iface.raw(), ver.to_i32(), id,
+    )
+    if res_raw == 0u64 {
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let res = wire_resource_of(res_raw)
+    let obj_ptr = match wl_alloc_zeroed<GestureObj>(std.mem.size_of<GestureObj>()) {
+        .None => {
+            WlServerDirect.resource_destroy(res)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        },
+        .Some(p) => p,
+    }
+    let ptr_raw = if pointer_raw != 0u64 {
+        WlServerDirect.resource_get_user_data(wire_resource_of(pointer_raw))
+    } else {
+        0u64
+    }
+    let state_raw = gesture_slot_ptr()
+    if state_raw == 0u64 {
+        wl_free_raw(obj_ptr.raw())
+        WlServerDirect.resource_destroy(res)
+        WlServerDirect.client_post_no_memory(client)
+        return
+    }
+    let state = gesture_state_at(state_raw)
+    let old_head = state.objs
+    obj_ptr.write(GestureObj {
+        resource: res_raw,
+        ptr: ptr_raw,
+        next: old_head,
+        prev: 0u64,
+        kind: kind,
+        pad: 0u32,
+    })
+    if old_head != 0u64 {
+        let old = gesture_obj_load(old_head)
+        old.prev = obj_ptr.raw()
+        gesture_obj_store(old_head, old)
+    }
+    state.objs = obj_ptr.raw()
+    gesture_state_store(state_raw, state)
+    WlServerDirect.resource_set_implementation(
+        res, state.object_impl, obj_ptr.raw(), GestureSymbols.obj_destroyed().raw(),
+    )
+}
+
+@c_fn("wmwl_gesture_get_swipe")
+pub fn gesture_get_swipe(
+    client: WireClient, mgr: WireResource, id: u32, pointer_raw: u64,
+) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, GestureSymbols, std.Unsafe } {
+        gesture_obj_create(client, mgr, id, pointer_raw, GESTURE_KIND_SWIPE)
+    }
+}
+
+@c_fn("wmwl_gesture_get_pinch")
+pub fn gesture_get_pinch(
+    client: WireClient, mgr: WireResource, id: u32, pointer_raw: u64,
+) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, GestureSymbols, std.Unsafe } {
+        gesture_obj_create(client, mgr, id, pointer_raw, GESTURE_KIND_PINCH)
+    }
+}
+
+@c_fn("wmwl_gesture_get_hold")
+pub fn gesture_get_hold(
+    client: WireClient, mgr: WireResource, id: u32, pointer_raw: u64,
+) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, GestureSymbols, std.Unsafe } {
+        gesture_obj_create(client, mgr, id, pointer_raw, GESTURE_KIND_HOLD)
+    }
+}
+
+@c_fn("wmwl_gesture_obj_destroyed")
+pub fn gesture_obj_destroyed(resource: WireResource) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, std.Unsafe } {
+        let obj_raw = WlServerDirect.resource_get_user_data(resource)
+        if obj_raw == 0u64 { return }
+        let obj = gesture_obj_load(obj_raw)
+        let state_raw = gesture_slot_ptr()
+        if state_raw != 0u64 {
+            let state = gesture_state_at(state_raw)
+            if obj.prev != 0u64 {
+                let prev = gesture_obj_load(obj.prev)
+                prev.next = obj.next
+                gesture_obj_store(obj.prev, prev)
+            } else {
+                state.objs = obj.next
+            }
+            if obj.next != 0u64 {
+                let next = gesture_obj_load(obj.next)
+                next.prev = obj.prev
+                gesture_obj_store(obj.next, next)
+            }
+            gesture_state_store(state_raw, state)
+        }
+        wl_free_raw(obj_raw)
+    }
+}
+
+@c_fn("wmwl_gesture_bind")
+pub fn gesture_bind(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, BloodGlobals, GestureSymbols, std.Unsafe } {
+        let bind_version = if version > 3u32 { 3u32 } else { version }
+        let res_raw = WlServerDirect.resource_create(
+            client, GestureSymbols.manager_interface().raw(),
+            bind_version.to_i32(), id,
+        )
+        if res_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state_raw = gesture_slot_ptr()
+        if state_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(res_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = gesture_state_at(state_raw)
+        let host_data = if data != 0u64 { data } else { state.host }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(res_raw), state.manager_impl, host_data, 0u64,
+        )
+    }
+}
+
+// --- forwarding to inner clients -------------------------------------------
+
+fn gesture_send_swipe_begin(
+    display: u64, obj: GestureObj, time: u32, fingers: u32,
+) needs { WlServerDirect, GestureEvents, std.Unsafe } {
+    if !gesture_obj_deliver(obj, GESTURE_KIND_SWIPE) { return }
+    let focused = gesture_focused_resource(obj)
+    let serial = WlServerDirect.display_next_serial(display)
+    let args = GestureBeginArgs {
+        serial: gesture_word(serial.to_u64()),
+        time: gesture_word(time.to_u64()),
+        surface: gesture_word(focused),
+        fingers: gesture_word(fingers.to_u64()),
+    }
+    GestureEvents.post_begin(
+        wire_resource_of(obj.resource), GESTURE_EVENT_BEGIN, args,
+    )
+}
+
+fn gesture_swipe_begin_impl(
+    h: u64, time: u32, fingers: u32,
+) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    if h == 0u64 { return }
+    let state_raw = gesture_slot_ptr()
+    if state_raw == 0u64 { return }
+    let state = gesture_state_at(state_raw)
+    let obj_raw = state.objs
+    while obj_raw != 0u64 {
+        let obj = gesture_obj_load(obj_raw)
+        if gesture_obj_deliver(obj, GESTURE_KIND_SWIPE) {
+            gesture_send_swipe_begin(state.display, obj, time, fingers)
+        }
+        obj_raw = obj.next
+    }
+}
+
+@c_fn("host_gesture_swipe_begin")
+pub fn host_gesture_swipe_begin(h: u64, time: u32, fingers: u32) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        gesture_swipe_begin_impl(h, time, fingers)
+    }
+}
+
+fn gesture_swipe_update_impl(
+    h: u64, time: u32, dx: i32, dy: i32,
+) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    if h == 0u64 { return }
+    let state_raw = gesture_slot_ptr()
+    if state_raw == 0u64 { return }
+    let state = gesture_state_at(state_raw)
+    let obj_raw = state.objs
+    while obj_raw != 0u64 {
+        let obj = gesture_obj_load(obj_raw)
+        if gesture_obj_deliver(obj, GESTURE_KIND_SWIPE) {
+            let args = GestureSwipeUpdateArgs {
+                time: gesture_word(time.to_u64()),
+                dx: gesture_word(dx.to_u64()),
+                dy: gesture_word(dy.to_u64()),
+            }
+            GestureEvents.post_swipe_update(
+                wire_resource_of(obj.resource), GESTURE_EVENT_UPDATE, args,
+            )
+        }
+        obj_raw = obj.next
+    }
+}
+
+@c_fn("host_gesture_swipe_update")
+pub fn host_gesture_swipe_update(h: u64, time: u32, dx: i32, dy: i32) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        gesture_swipe_update_impl(h, time, dx, dy)
+    }
+}
+
+fn gesture_swipe_end_impl(
+    h: u64, time: u32, cancelled: i32,
+) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    if h == 0u64 { return }
+    let state_raw = gesture_slot_ptr()
+    if state_raw == 0u64 { return }
+    let state = gesture_state_at(state_raw)
+    let cancelled_word = if cancelled != 0i32 { 1u64 } else { 0u64 }
+    let obj_raw = state.objs
+    while obj_raw != 0u64 {
+        let obj = gesture_obj_load(obj_raw)
+        if gesture_obj_deliver(obj, GESTURE_KIND_SWIPE) {
+            let serial = WlServerDirect.display_next_serial(state.display)
+            let args = GestureEndArgs {
+                serial: gesture_word(serial.to_u64()),
+                time: gesture_word(time.to_u64()),
+                cancelled: gesture_word(cancelled_word),
+            }
+            GestureEvents.post_end(
+                wire_resource_of(obj.resource), GESTURE_EVENT_END, args,
+            )
+        }
+        obj_raw = obj.next
+    }
+}
+
+@c_fn("host_gesture_swipe_end")
+pub fn host_gesture_swipe_end(h: u64, time: u32, cancelled: i32) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        gesture_swipe_end_impl(h, time, cancelled)
+    }
+}
+
+fn gesture_pinch_begin_impl(
+    h: u64, time: u32, fingers: u32,
+) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    if h == 0u64 { return }
+    let state_raw = gesture_slot_ptr()
+    if state_raw == 0u64 { return }
+    let state = gesture_state_at(state_raw)
+    let obj_raw = state.objs
+    while obj_raw != 0u64 {
+        let obj = gesture_obj_load(obj_raw)
+        if gesture_obj_deliver(obj, GESTURE_KIND_PINCH) {
+            let focused = gesture_focused_resource(obj)
+            let serial = WlServerDirect.display_next_serial(state.display)
+            let args = GestureBeginArgs {
+                serial: gesture_word(serial.to_u64()),
+                time: gesture_word(time.to_u64()),
+                surface: gesture_word(focused),
+                fingers: gesture_word(fingers.to_u64()),
+            }
+            GestureEvents.post_begin(
+                wire_resource_of(obj.resource), GESTURE_EVENT_BEGIN, args,
+            )
+        }
+        obj_raw = obj.next
+    }
+}
+
+@c_fn("host_gesture_pinch_begin")
+pub fn host_gesture_pinch_begin(h: u64, time: u32, fingers: u32) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        gesture_pinch_begin_impl(h, time, fingers)
+    }
+}
+
+fn gesture_pinch_update_impl(
+    h: u64, time: u32, dx: i32, dy: i32, scale: i32, rotation: i32,
+) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    if h == 0u64 { return }
+    let state_raw = gesture_slot_ptr()
+    if state_raw == 0u64 { return }
+    let state = gesture_state_at(state_raw)
+    let obj_raw = state.objs
+    while obj_raw != 0u64 {
+        let obj = gesture_obj_load(obj_raw)
+        if gesture_obj_deliver(obj, GESTURE_KIND_PINCH) {
+            let args = GesturePinchUpdateArgs {
+                time: gesture_word(time.to_u64()),
+                dx: gesture_word(dx.to_u64()),
+                dy: gesture_word(dy.to_u64()),
+                scale: gesture_word(scale.to_u64()),
+                rotation: gesture_word(rotation.to_u64()),
+            }
+            GestureEvents.post_pinch_update(
+                wire_resource_of(obj.resource), GESTURE_EVENT_UPDATE, args,
+            )
+        }
+        obj_raw = obj.next
+    }
+}
+
+@c_fn("host_gesture_pinch_update")
+pub fn host_gesture_pinch_update(
+    h: u64, time: u32, dx: i32, dy: i32, scale: i32, rotation: i32,
+) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        gesture_pinch_update_impl(h, time, dx, dy, scale, rotation)
+    }
+}
+
+fn gesture_pinch_end_impl(
+    h: u64, time: u32, cancelled: i32,
+) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    if h == 0u64 { return }
+    let state_raw = gesture_slot_ptr()
+    if state_raw == 0u64 { return }
+    let state = gesture_state_at(state_raw)
+    let cancelled_word = if cancelled != 0i32 { 1u64 } else { 0u64 }
+    let obj_raw = state.objs
+    while obj_raw != 0u64 {
+        let obj = gesture_obj_load(obj_raw)
+        if gesture_obj_deliver(obj, GESTURE_KIND_PINCH) {
+            let serial = WlServerDirect.display_next_serial(state.display)
+            let args = GestureEndArgs {
+                serial: gesture_word(serial.to_u64()),
+                time: gesture_word(time.to_u64()),
+                cancelled: gesture_word(cancelled_word),
+            }
+            GestureEvents.post_end(
+                wire_resource_of(obj.resource), GESTURE_EVENT_END, args,
+            )
+        }
+        obj_raw = obj.next
+    }
+}
+
+@c_fn("host_gesture_pinch_end")
+pub fn host_gesture_pinch_end(h: u64, time: u32, cancelled: i32) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        gesture_pinch_end_impl(h, time, cancelled)
+    }
+}
+
+fn gesture_hold_begin_impl(
+    h: u64, time: u32, fingers: u32,
+) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    if h == 0u64 { return }
+    let state_raw = gesture_slot_ptr()
+    if state_raw == 0u64 { return }
+    let state = gesture_state_at(state_raw)
+    let obj_raw = state.objs
+    while obj_raw != 0u64 {
+        let obj = gesture_obj_load(obj_raw)
+        if gesture_obj_deliver(obj, GESTURE_KIND_HOLD) {
+            let focused = gesture_focused_resource(obj)
+            let serial = WlServerDirect.display_next_serial(state.display)
+            let args = GestureBeginArgs {
+                serial: gesture_word(serial.to_u64()),
+                time: gesture_word(time.to_u64()),
+                surface: gesture_word(focused),
+                fingers: gesture_word(fingers.to_u64()),
+            }
+            GestureEvents.post_begin(
+                wire_resource_of(obj.resource), GESTURE_HOLD_EVENT_BEGIN, args,
+            )
+        }
+        obj_raw = obj.next
+    }
+}
+
+@c_fn("host_gesture_hold_begin")
+pub fn host_gesture_hold_begin(h: u64, time: u32, fingers: u32) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        gesture_hold_begin_impl(h, time, fingers)
+    }
+}
+
+fn gesture_hold_end_impl(
+    h: u64, time: u32, cancelled: i32,
+) needs { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+    if h == 0u64 { return }
+    let state_raw = gesture_slot_ptr()
+    if state_raw == 0u64 { return }
+    let state = gesture_state_at(state_raw)
+    let cancelled_word = if cancelled != 0i32 { 1u64 } else { 0u64 }
+    let obj_raw = state.objs
+    while obj_raw != 0u64 {
+        let obj = gesture_obj_load(obj_raw)
+        if gesture_obj_deliver(obj, GESTURE_KIND_HOLD) {
+            let serial = WlServerDirect.display_next_serial(state.display)
+            let args = GestureEndArgs {
+                serial: gesture_word(serial.to_u64()),
+                time: gesture_word(time.to_u64()),
+                cancelled: gesture_word(cancelled_word),
+            }
+            GestureEvents.post_end(
+                wire_resource_of(obj.resource), GESTURE_HOLD_EVENT_END, args,
+            )
+        }
+        obj_raw = obj.next
+    }
+}
+
+@c_fn("host_gesture_hold_end")
+pub fn host_gesture_hold_end(h: u64, time: u32, cancelled: i32) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        gesture_hold_end_impl(h, time, cancelled)
+    }
+}
+
+@c_fn("gestures_pointer_gone")
+pub fn gestures_pointer_gone_host(p: u64) {
+    provide { BloodGlobals, std.Unsafe } {
+        let state_raw = gesture_slot_ptr()
+        if state_raw == 0u64 { return }
+        let state = gesture_state_at(state_raw)
+        let obj_raw = state.objs
+        while obj_raw != 0u64 {
+            let obj = gesture_obj_load(obj_raw)
+            let next = obj.next
+            if obj.ptr == p {
+                obj.ptr = 0u64
+                gesture_obj_store(obj_raw, obj)
+            }
+            obj_raw = next
+        }
+    }
+}
+
+// --- parent compositor binding ---------------------------------------------
+
+fn gesture_client_marshal_no_args(proxy: u64, opcode: u32, flags: u32)
+    needs { WlClientDirect } {
+    let args = gesture_args_zero()
+    let version = WlClientDirect.proxy_get_version(proxy)
+    let _ = WlClientDirect.proxy_marshal_array_flags(
+        proxy, opcode, 0u64, version, flags, mut args,
+    )
+}
+
+fn gesture_host_attach_impl(h: u64, host_pointer: u64)
+    needs { WlClientDirect, GestureSymbols, BloodGlobals, std.Unsafe } {
+    if h == 0u64 || host_pointer == 0u64 { return }
+    let state_raw = gesture_slot_ptr()
+    if state_raw == 0u64 { return }
+    let state = gesture_state_at(state_raw)
+    if state.parent_mgr == 0u64 { return }
+    if state.parent_swipe == 0u64 {
+        let args = WlProxyArgs4 {
+            w0: gesture_word(0u64),
+            w1: gesture_word(host_pointer),
+            w2: gesture_word(0u64),
+            w3: gesture_word(0u64),
+        }
+        let version = WlClientDirect.proxy_get_version(state.parent_mgr)
+        let proxy = WlClientDirect.proxy_marshal_array_flags(
+            state.parent_mgr, GESTURE_GET_SWIPE,
+            GestureSymbols.swipe_interface().raw(), version, 0u32, mut args,
+        )
+        if proxy != 0u64 {
+            state.parent_swipe = proxy
+            let _ = WlClientDirect.proxy_add_listener(
+                proxy, state.swipe_listener, h,
+            )
+        }
+    }
+    if state.parent_pinch == 0u64 {
+        let args = WlProxyArgs4 {
+            w0: gesture_word(0u64),
+            w1: gesture_word(host_pointer),
+            w2: gesture_word(0u64),
+            w3: gesture_word(0u64),
+        }
+        let version = WlClientDirect.proxy_get_version(state.parent_mgr)
+        let proxy = WlClientDirect.proxy_marshal_array_flags(
+            state.parent_mgr, GESTURE_GET_PINCH,
+            GestureSymbols.pinch_interface().raw(), version, 0u32, mut args,
+        )
+        if proxy != 0u64 {
+            state.parent_pinch = proxy
+            let _ = WlClientDirect.proxy_add_listener(
+                proxy, state.pinch_listener, h,
+            )
+        }
+    }
+    if state.parent_version >= 3u32 && state.parent_hold == 0u64 {
+        let args = WlProxyArgs4 {
+            w0: gesture_word(0u64),
+            w1: gesture_word(host_pointer),
+            w2: gesture_word(0u64),
+            w3: gesture_word(0u64),
+        }
+        let version = WlClientDirect.proxy_get_version(state.parent_mgr)
+        let proxy = WlClientDirect.proxy_marshal_array_flags(
+            state.parent_mgr, GESTURE_GET_HOLD,
+            GestureSymbols.hold_interface().raw(), version, 0u32, mut args,
+        )
+        if proxy != 0u64 {
+            state.parent_hold = proxy
+            let _ = WlClientDirect.proxy_add_listener(
+                proxy, state.hold_listener, h,
+            )
+        }
+    }
+    gesture_state_store(state_raw, state)
+}
+
+@c_fn("gestures_host_attach")
+pub fn gestures_host_attach_host(h: u64, host_pointer: u64) {
+    provide { WlClientDirect, GestureSymbols, BloodGlobals, std.Unsafe } {
+        gesture_host_attach_impl(h, host_pointer)
+    }
+}
+
+@c_fn("gestures_host_global")
+pub fn gestures_host_global_host(
+    h: u64, reg: u64, name: u32, version: u32, host_pointer: u64,
+) {
+    provide { WlClientDirect, GestureSymbols, BloodGlobals, std.Unsafe } {
+        if h == 0u64 || reg == 0u64 { return }
+        let state_raw = gesture_slot_ptr()
+        if state_raw == 0u64 { return }
+        let state = gesture_state_at(state_raw)
+        if state.parent_mgr != 0u64 { return }
+        let ver = if version > 3u32 { 3u32 } else { version }
+        if ver < 1u32 { ver = 1u32 }
+        state.parent_version = ver
+        let args = WlProxyArgs4 {
+            w0: gesture_word(name.to_u64()),
+            w1: gesture_word(std.ffi.CStr.as_ptr(c"zwp_pointer_gestures_v1")),
+            w2: gesture_word(ver.to_u64()),
+            w3: gesture_word(0u64),
+        }
+        let bound = WlClientDirect.proxy_marshal_array_flags(
+            reg, GESTURE_REGISTRY_BIND,
+            GestureSymbols.manager_interface().raw(), ver, 0u32, mut args,
+        )
+        state.parent_mgr = bound
+        gesture_state_store(state_raw, state)
+        gesture_host_attach_impl(h, host_pointer)
+    }
+}
+
+@c_fn("gestures_host_disconnect")
+pub fn gestures_host_disconnect_host(_h: u64) {
+    provide { WlClientDirect, BloodGlobals, std.Unsafe } {
+        let state_raw = gesture_slot_ptr()
+        if state_raw == 0u64 { return }
+        let state = gesture_state_at(state_raw)
+        if state.parent_hold != 0u64 {
+            gesture_client_marshal_no_args(
+                state.parent_hold, GESTURE_OBJECT_DESTROY,
+                GESTURE_MARSHAL_DESTROY,
+            )
+            state.parent_hold = 0u64
+        }
+        if state.parent_pinch != 0u64 {
+            gesture_client_marshal_no_args(
+                state.parent_pinch, GESTURE_OBJECT_DESTROY,
+                GESTURE_MARSHAL_DESTROY,
+            )
+            state.parent_pinch = 0u64
+        }
+        if state.parent_swipe != 0u64 {
+            gesture_client_marshal_no_args(
+                state.parent_swipe, GESTURE_OBJECT_DESTROY,
+                GESTURE_MARSHAL_DESTROY,
+            )
+            state.parent_swipe = 0u64
+        }
+        if state.parent_mgr != 0u64 {
+            if state.parent_version >= 2u32 {
+                gesture_client_marshal_no_args(
+                    state.parent_mgr, GESTURE_RELEASE,
+                    GESTURE_MARSHAL_DESTROY,
+                )
+            } else {
+                WlClientDirect.proxy_destroy(state.parent_mgr)
+            }
+            state.parent_mgr = 0u64
+        }
+        state.parent_version = 0u32
+        gesture_state_store(state_raw, state)
+    }
+}
+
+fn gesture_parent_host(data: u64) -> u64 needs { BloodGlobals, std.Unsafe } {
+    if data != 0u64 { return data }
+    let state_raw = gesture_slot_ptr()
+    if state_raw == 0u64 { return 0u64 }
+    gesture_state_at(state_raw).host
+}
+
+@c_fn("wmwl_gesture_parent_swipe_begin")
+pub fn gesture_parent_swipe_begin_host(
+    data: u64, _proxy: u64, _serial: u32, time: u32, _surface: u64, fingers: u32,
+) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        let host = gesture_parent_host(data)
+        gesture_swipe_begin_impl(host, time, fingers)
+    }
+}
+
+@c_fn("wmwl_gesture_parent_swipe_update")
+pub fn gesture_parent_swipe_update_host(
+    data: u64, _proxy: u64, time: u32, dx: i32, dy: i32,
+) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        let host = gesture_parent_host(data)
+        gesture_swipe_update_impl(host, time, dx, dy)
+    }
+}
+
+@c_fn("wmwl_gesture_parent_swipe_end")
+pub fn gesture_parent_swipe_end_host(
+    data: u64, _proxy: u64, _serial: u32, time: u32, cancelled: i32,
+) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        let host = gesture_parent_host(data)
+        gesture_swipe_end_impl(host, time, cancelled)
+    }
+}
+
+@c_fn("wmwl_gesture_parent_pinch_begin")
+pub fn gesture_parent_pinch_begin_host(
+    data: u64, _proxy: u64, _serial: u32, time: u32, _surface: u64, fingers: u32,
+) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        let host = gesture_parent_host(data)
+        gesture_pinch_begin_impl(host, time, fingers)
+    }
+}
+
+@c_fn("wmwl_gesture_parent_pinch_update")
+pub fn gesture_parent_pinch_update_host(
+    data: u64, _proxy: u64, time: u32, dx: i32, dy: i32, scale: i32, rotation: i32,
+) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        let host = gesture_parent_host(data)
+        gesture_pinch_update_impl(host, time, dx, dy, scale, rotation)
+    }
+}
+
+@c_fn("wmwl_gesture_parent_pinch_end")
+pub fn gesture_parent_pinch_end_host(
+    data: u64, _proxy: u64, _serial: u32, time: u32, cancelled: i32,
+) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        let host = gesture_parent_host(data)
+        gesture_pinch_end_impl(host, time, cancelled)
+    }
+}
+
+@c_fn("wmwl_gesture_parent_hold_begin")
+pub fn gesture_parent_hold_begin_host(
+    data: u64, _proxy: u64, _serial: u32, time: u32, _surface: u64, fingers: u32,
+) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        let host = gesture_parent_host(data)
+        gesture_hold_begin_impl(host, time, fingers)
+    }
+}
+
+@c_fn("wmwl_gesture_parent_hold_end")
+pub fn gesture_parent_hold_end_host(
+    data: u64, _proxy: u64, _serial: u32, time: u32, cancelled: i32,
+) {
+    provide { WlServerDirect, GestureEvents, BloodGlobals, std.Unsafe } {
+        let host = gesture_parent_host(data)
+        gesture_hold_end_impl(host, time, cancelled)
+    }
+}
+
+// --- register / teardown ---------------------------------------------------
+
+@c_fn("gestures_register")
+pub fn gestures_register_host(host: u64, display: u64) {
+    provide { WlServerDirect, WlHeap, BloodGlobals, GestureSymbols, std.Unsafe } {
+        let state_ptr = match wl_alloc_zeroed<GestureState>(std.mem.size_of<GestureState>()) {
+            .None => return,
+            .Some(p) => p,
+        }
+        let manager_impl_ptr = match wl_alloc_zeroed<GestureManagerImpl>(
+            std.mem.size_of<GestureManagerImpl>(),
+        ) {
+            .None => { wl_free_raw(state_ptr.raw()); return },
+            .Some(p) => p,
+        }
+        let object_impl_ptr = match wl_alloc_zeroed<GestureObjectImpl>(
+            std.mem.size_of<GestureObjectImpl>(),
+        ) {
+            .None => {
+                wl_free_raw(manager_impl_ptr.raw())
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        let swipe_listener_ptr = match wl_alloc_zeroed<GestureSwipeListener>(
+            std.mem.size_of<GestureSwipeListener>(),
+        ) {
+            .None => {
+                wl_free_raw(object_impl_ptr.raw())
+                wl_free_raw(manager_impl_ptr.raw())
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        let pinch_listener_ptr = match wl_alloc_zeroed<GesturePinchListener>(
+            std.mem.size_of<GesturePinchListener>(),
+        ) {
+            .None => {
+                wl_free_raw(swipe_listener_ptr.raw())
+                wl_free_raw(object_impl_ptr.raw())
+                wl_free_raw(manager_impl_ptr.raw())
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        let hold_listener_ptr = match wl_alloc_zeroed<GestureHoldListener>(
+            std.mem.size_of<GestureHoldListener>(),
+        ) {
+            .None => {
+                wl_free_raw(pinch_listener_ptr.raw())
+                wl_free_raw(swipe_listener_ptr.raw())
+                wl_free_raw(object_impl_ptr.raw())
+                wl_free_raw(manager_impl_ptr.raw())
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        manager_impl_ptr.write(GestureManagerImpl {
+            get_swipe_gesture: GestureSymbols.get_swipe(),
+            get_pinch_gesture: GestureSymbols.get_pinch(),
+            release: GestureSymbols.release(),
+            get_hold_gesture: GestureSymbols.get_hold(),
+        })
+        object_impl_ptr.write(GestureObjectImpl {
+            destroy: GestureSymbols.release(),
+        })
+        swipe_listener_ptr.write(GestureSwipeListener {
+            begin: GestureSymbols.parent_swipe_begin(),
+            update: GestureSymbols.parent_swipe_update(),
+            end: GestureSymbols.parent_swipe_end(),
+        })
+        pinch_listener_ptr.write(GesturePinchListener {
+            begin: GestureSymbols.parent_pinch_begin(),
+            update: GestureSymbols.parent_pinch_update(),
+            end: GestureSymbols.parent_pinch_end(),
+        })
+        hold_listener_ptr.write(GestureHoldListener {
+            begin: GestureSymbols.parent_hold_begin(),
+            end: GestureSymbols.parent_hold_end(),
+        })
+        state_ptr.write(GestureState {
+            host: host,
+            display: display,
+            objs: 0u64,
+            parent_mgr: 0u64,
+            parent_swipe: 0u64,
+            parent_pinch: 0u64,
+            parent_hold: 0u64,
+            manager_impl: manager_impl_ptr.raw(),
+            object_impl: object_impl_ptr.raw(),
+            swipe_listener: swipe_listener_ptr.raw(),
+            pinch_listener: pinch_listener_ptr.raw(),
+            hold_listener: hold_listener_ptr.raw(),
+            parent_version: 0u32,
+            ready: 1u32,
+        })
+        blood_slot_write(BLOOD_SLOT_GESTURES, state_ptr.raw())
+        let _ = WlServerDirect.global_create(
+            display, GestureSymbols.manager_interface().raw(), 3i32,
+            host, GestureSymbols.bind().raw(),
+        )
+    }
+}
+
+@c_fn("gestures_teardown")
+pub fn gestures_teardown_host(_h: u64) {
+    provide { WlHeap, BloodGlobals, std.Unsafe } {
+        let state_raw = gesture_slot_ptr()
+        if state_raw == 0u64 { return }
+        let state = gesture_state_at(state_raw)
+        let obj_raw = state.objs
+        while obj_raw != 0u64 {
+            let obj = gesture_obj_load(obj_raw)
+            let next = obj.next
+            wl_free_raw(obj_raw)
+            obj_raw = next
+        }
+        if state.manager_impl != 0u64 { wl_free_raw(state.manager_impl) }
+        if state.object_impl != 0u64 { wl_free_raw(state.object_impl) }
+        if state.swipe_listener != 0u64 { wl_free_raw(state.swipe_listener) }
+        if state.pinch_listener != 0u64 { wl_free_raw(state.pinch_listener) }
+        if state.hold_listener != 0u64 { wl_free_raw(state.hold_listener) }
+        wl_free_raw(state_raw)
+        blood_slot_write(BLOOD_SLOT_GESTURES, 0u64)
+    }
+}

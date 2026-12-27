@@ -916,6 +916,10 @@ typedef struct WmwlPtr {
     int has_enter;
 } WmwlPtr;
 
+/* Blood backend/gestures.blood reads these prefixes directly; keep in sync. */
+_Static_assert(offsetof(WmwlSurface, resource) == 0u, "gesture surface prefix");
+_Static_assert(offsetof(WmwlPtr, focused) == 32u, "gesture pointer prefix");
+
 /* One frame of pending wl_pointer axis input, batched between axis events and
  * wl_pointer.frame. Axes are indexed by wl_pointer_axis (0 vertical, 1
  * horizontal). Used for both the parent compositor's pointer and the wlr
@@ -2041,10 +2045,11 @@ int32_t wmwl_gamma_table(uint64_t handle, uint16_t *out, size_t out_len);
 int im_keyboard_grab_active(WmwlHost *h);
 void im_keyboard_grab_key(WmwlHost *h, uint32_t evdev, int pressed, uint32_t time);
 void im_keyboard_grab_modifiers(WmwlHost *h);
-void gestures_register(WmwlHost *h);
+void gestures_register(WmwlHost *h, struct wl_display *display);
 void gestures_teardown(WmwlHost *h);
-void gestures_host_global(WmwlHost *h, struct wl_registry *reg, uint32_t name, uint32_t version);
-void gestures_host_attach(WmwlHost *h);
+void gestures_host_global(WmwlHost *h, struct wl_registry *reg, uint32_t name,
+                          uint32_t version, struct wl_pointer *host_pointer);
+void gestures_host_attach(WmwlHost *h, struct wl_pointer *host_pointer);
 void gestures_host_disconnect(WmwlHost *h);
 void gestures_pointer_gone(WmwlPtr *p);
 void host_gesture_swipe_begin(WmwlHost *h, uint32_t time, uint32_t fingers);

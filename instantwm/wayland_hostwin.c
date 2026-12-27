@@ -253,7 +253,7 @@ static void host_registry_global(void *data, struct wl_registry *reg, uint32_t n
          * nested session with no pointer and no keyboard at all. */
         wl_seat_add_listener(h->host_seat, &host_seat_listener, h);
     } else if (strcmp(iface, zwp_pointer_gestures_v1_interface.name) == 0) {
-        gestures_host_global(h, reg, name, version);
+        gestures_host_global(h, reg, name, version, h->host_pointer);
     } else if (strcmp(iface, zwp_tablet_manager_v2_interface.name) == 0) {
         tablet_host_global(h, reg, name, version);
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
@@ -1741,7 +1741,7 @@ static void host_seat_capabilities(void *data, struct wl_seat *seat, uint32_t ca
         wl_touch_add_listener(h->host_touch, &host_touch_listener, h);
     }
     if ((plan & HOSTWIN_SEAT_ACT_UPDATE_SEAT) != 0u) seat_capabilities_update(h);
-    if ((plan & HOSTWIN_SEAT_ACT_ATTACH_GESTURES) != 0u) gestures_host_attach(h);
+    if ((plan & HOSTWIN_SEAT_ACT_ATTACH_GESTURES) != 0u) gestures_host_attach(h, h->host_pointer);
     if ((plan & HOSTWIN_SEAT_ACT_ATTACH_TABLET) != 0u) tablet_host_attach(h);
 }
 
