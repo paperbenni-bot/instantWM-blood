@@ -1,0 +1,720 @@
+namespace instantwm
+
+// Desktop-extension protocol state shared by wayland_desktop_ext.c and finite
+// models. The C host keeps live wl_resource/wl_client pointers, wl_lists,
+// handle strings, event-loop timers, buffers and GL surfaces; Blood owns the
+// protocol transitions and action masks the host executes.
+
+// ---------------------------------------------------------------------------
+// xdg-toplevel-drag
+
+pub const DRAG_EV_ATTACH: u32 = 1u32
+pub const DRAG_EV_STARTED: u32 = 2u32
+pub const DRAG_EV_ENDED: u32 = 3u32
+pub const DRAG_EV_SURFACE_UNMAPPED: u32 = 4u32
+pub const DRAG_EV_SOURCE_GONE: u32 = 5u32
+pub const DRAG_EV_DESTROY: u32 = 6u32
+pub const DRAG_EV_SYNC: u32 = 7u32
+pub const DRAG_EV_ACK: u32 = 8u32
+pub const DRAG_EV_RESOURCE_DESTROY: u32 = 9u32
+
+pub const DRAG_ACT_NONE: u32 = 0u32
+pub const DRAG_ACT_ERR_ATTACHED: u32 = 1u32
+pub const DRAG_ACT_ERR_ONGOING: u32 = 2u32
+pub const DRAG_ACT_ATTACHED: u32 = 4u32
+pub const DRAG_ACT_CLEARED: u32 = 8u32
+pub const DRAG_ACT_CANCEL: u32 = 16u32
+pub const DRAG_ACT_DROP: u32 = 32u32
+pub const DRAG_ACT_NOTIFY: u32 = 64u32
+pub const DRAG_ACT_MOVE: u32 = 128u32
+pub const DRAG_ACT_ACK_FOUND: u32 = 256u32
+pub const DRAG_ACT_DESTROY: u32 = 512u32
+pub const DRAG_ACT_UNRESERVE: u32 = 1024u32
+
+// Mirrors ToplevelDragState in wayland_desktop_ext.c. The source pointer,
+// attached surface pointer, resources and list links stay in C.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ToplevelDragState {
+    pub started: u32,
+    pub ended: u32,
+    pub wm_notified: u32,
+    pub wm_acked: u32,
+    pub wm_ack: u32,
+    pub wm_finished: u32,
+    pub attached: u32,
+    pub source_live: u32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub pad: u32,
+    pub pad2: u32,
+}
+
+pub fn ToplevelDragState.empty() -> ToplevelDragState {
+    ToplevelDragState {
+        started: 0u32, ended: 0u32, wm_notified: 0u32, wm_acked: 0u32,
+        wm_ack: 0u32, wm_finished: 0u32, attached: 0u32, source_live: 0u32,
+        offset_x: 0i32, offset_y: 0i32, pad: 0u32, pad2: 0u32,
+    }
+}
+
+pub fn toplevel_drag_created() -> ToplevelDragState {
+    let state = ToplevelDragState.empty()
+    state.source_live = 1u32
+    state
+}
+
+fn toplevel_drag_clear(state: ToplevelDragState) -> (ToplevelDragState, u32) {
+    let next = state
+    let actions = 0u32
+    if state.attached != 0u32 {
+        if state.wm_notified != 0u32 && state.wm_finished == 0u32 {
+            next.wm_finished = 1u32
+            actions = DRAG_ACT_CLEARED | DRAG_ACT_CANCEL
+        } else {
+            actions = DRAG_ACT_CLEARED
+        }
+    }
+    next.attached = 0u32
+    next.offset_x = 0i32
+    next.offset_y = 0i32
+    (next, actions)
+}
+
+// `arg_a` is the event-dependent boolean/value:
+//   attach: target_valid; destroy: host_active_matches; sync: active;
+//   ack: requested mode. Sync uses arg_b=wm_enabled and arg_c=toplevel_ready;
+//   attach uses arg_b/arg_c as x/y offsets.
+pub fn toplevel_drag_transition(
+    state: ToplevelDragState, event: u32, arg_a: i32, arg_b: i32, arg_c: i32,
+) -> (ToplevelDragState, u32) {
+    match event {
+        DRAG_EV_ATTACH => {
+            if state.attached != 0u32 { return (state, DRAG_ACT_ERR_ATTACHED) }
+            if arg_a == 0 { return (state, DRAG_ACT_NONE) }
+            let next = state
+            next.attached = 1u32
+            next.offset_x = arg_b
+            next.offset_y = arg_c
+            (next, DRAG_ACT_ATTACHED)
+        },
+        DRAG_EV_STARTED => {
+            if state.source_live == 0u32 { return (state, DRAG_ACT_NONE) }
+            let next = state
+            next.started = 1u32
+            next.ended = 0u32
+            next.wm_notified = 0u32
+            next.wm_acked = 0u32
+            next.wm_ack = 0u32
+            next.wm_finished = 0u32
+            (next, DRAG_ACT_NONE)
+        },
+        DRAG_EV_ENDED => {
+            if state.source_live == 0u32 { return (state, DRAG_ACT_NONE) }
+            let next = state
+            let actions = 0u32
+            if state.attached != 0u32 && state.wm_notified != 0u32 &&
+                state.wm_finished == 0u32 {
+                actions = DRAG_ACT_DROP
+                next.wm_finished = 1u32
+            }
+            next.ended = 1u32
+            let (cleared, clear_actions) = toplevel_drag_clear(next)
+            (cleared, actions | clear_actions)
+        },
+        DRAG_EV_SURFACE_UNMAPPED => {
+            if state.attached == 0u32 { return (state, DRAG_ACT_NONE) }
+            toplevel_drag_clear(state)
+        },
+        DRAG_EV_SOURCE_GONE => {
+            if state.source_live == 0u32 { return (state, DRAG_ACT_NONE) }
+            let next = state
+            next.source_live = 0u32
+            next.ended = 1u32
+            toplevel_drag_clear(next)
+        },
+        DRAG_EV_DESTROY => {
+            if state.source_live != 0u32 && state.ended == 0u32 {
+                let active = state.started != 0u32 && arg_a != 0
+                if state.started == 0u32 || active {
+                    return (state, DRAG_ACT_ERR_ONGOING)
+                }
+                let next = state
+                next.ended = 1u32
+                let (cleared, clear_actions) = toplevel_drag_clear(next)
+                return (cleared, clear_actions | DRAG_ACT_DESTROY)
+            }
+            (state, DRAG_ACT_DESTROY)
+        },
+        DRAG_EV_SYNC => {
+            if state.source_live == 0u32 { return (state, DRAG_ACT_NONE) }
+            let next = state
+            let active = arg_a != 0
+            if active && next.started == 0u32 { next.started = 1u32 }
+            if next.started != 0u32 && !active && next.ended == 0u32 {
+                next.ended = 1u32
+                let (cleared, clear_actions) = toplevel_drag_clear(next)
+                return (cleared, clear_actions)
+            }
+            if !active || next.ended != 0u32 || next.attached == 0u32 {
+                return (next, DRAG_ACT_NONE)
+            }
+            if arg_c == 0 { return (next, DRAG_ACT_NONE) }
+            if arg_b != 0 && next.wm_notified == 0u32 {
+                next.wm_notified = 1u32
+                next.wm_acked = 0u32
+                next.wm_ack = 0u32
+                return (next, DRAG_ACT_NOTIFY)
+            }
+            if arg_b != 0 && next.wm_notified != 0u32 && next.wm_acked == 0u32 {
+                return (next, DRAG_ACT_NONE)
+            }
+            if next.wm_acked != 0u32 && next.wm_ack == 1u32 {
+                return (next, DRAG_ACT_NONE)
+            }
+            (next, DRAG_ACT_MOVE)
+        },
+        DRAG_EV_ACK => {
+            if state.source_live == 0u32 || state.wm_notified == 0u32 ||
+                state.wm_finished != 0u32 || state.attached == 0u32 {
+                return (state, DRAG_ACT_NONE)
+            }
+            let next = state
+            next.wm_acked = 1u32
+            next.wm_ack = if arg_a < 0i32 { 0xFFFFFFFFu32 } else { arg_a.to_u32() }
+            (next, DRAG_ACT_ACK_FOUND)
+        },
+        DRAG_EV_RESOURCE_DESTROY => {
+            let actions = if state.source_live != 0u32 {
+                DRAG_ACT_UNRESERVE
+            } else {
+                DRAG_ACT_NONE
+            }
+            (state, actions)
+        },
+        _ => (state, DRAG_ACT_NONE),
+    }
+}
+
+@c_fn("wmwl_toplevel_drag_init")
+pub fn toplevel_drag_init_host(mut state: ToplevelDragState) {
+    let next = toplevel_drag_created()
+    state.started = next.started
+    state.ended = next.ended
+    state.wm_notified = next.wm_notified
+    state.wm_acked = next.wm_acked
+    state.wm_ack = next.wm_ack
+    state.wm_finished = next.wm_finished
+    state.attached = next.attached
+    state.source_live = next.source_live
+    state.offset_x = next.offset_x
+    state.offset_y = next.offset_y
+    state.pad = next.pad
+    state.pad2 = next.pad2
+}
+
+@c_fn("wmwl_toplevel_drag_step")
+pub fn toplevel_drag_step_host(
+    mut state: ToplevelDragState, event: u32, arg_a: i32, arg_b: i32, arg_c: i32,
+) -> u32 {
+    let (next, actions) = toplevel_drag_transition(state, event, arg_a, arg_b, arg_c)
+    state.started = next.started
+    state.ended = next.ended
+    state.wm_notified = next.wm_notified
+    state.wm_acked = next.wm_acked
+    state.wm_ack = next.wm_ack
+    state.wm_finished = next.wm_finished
+    state.attached = next.attached
+    state.source_live = next.source_live
+    state.offset_x = next.offset_x
+    state.offset_y = next.offset_y
+    state.pad = next.pad
+    state.pad2 = next.pad2
+    actions
+}
+
+pub fn toplevel_drag_source_valid(
+    source_present: bool, resource_live: bool, primary: bool, kind_wl: bool,
+    reserved: bool, is_selection: bool, is_primary: bool, active_match: bool,
+) -> bool {
+    source_present && resource_live && !primary && kind_wl && !reserved
+        && !is_selection && !is_primary && !active_match
+}
+
+@c_fn("wmwl_toplevel_drag_source_valid")
+pub fn toplevel_drag_source_valid_host(
+    source_present: u32, resource_live: u32, primary: u32, kind_wl: u32,
+    reserved: u32, is_selection: u32, is_primary: u32, active_match: u32,
+) -> u32 {
+    let ok = toplevel_drag_source_valid(
+        source_present != 0u32, resource_live != 0u32, primary != 0u32,
+        kind_wl != 0u32, reserved != 0u32, is_selection != 0u32,
+        is_primary != 0u32, active_match != 0u32,
+    )
+    if ok { 1u32 } else { 0u32 }
+}
+
+pub fn toplevel_drag_target_position(
+    offset_x: i32, offset_y: i32, pointer_x: i32, pointer_y: i32,
+) -> (i32, i32) {
+    let nx = pointer_x.to_i64() - offset_x.to_i64()
+    let ny = pointer_y.to_i64() - offset_y.to_i64()
+    if nx > 2147483647i64 { nx = 2147483647i64 }
+    if nx < -2147483648i64 { nx = -2147483648i64 }
+    if ny > 2147483647i64 { ny = 2147483647i64 }
+    if ny < -2147483648i64 { ny = -2147483648i64 }
+    (nx.to_i32(), ny.to_i32())
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ToplevelDragPosition {
+    pub x: i32,
+    pub y: i32,
+}
+
+@c_fn("wmwl_toplevel_drag_target_position")
+pub fn toplevel_drag_target_position_host(
+    offset_x: i32, offset_y: i32, pointer_x: i32, pointer_y: i32,
+    mut out: ToplevelDragPosition,
+) {
+    let (x, y) = toplevel_drag_target_position(offset_x, offset_y, pointer_x, pointer_y)
+    out.x = x
+    out.y = y
+}
+
+pub fn toplevel_drag_excluded(state: ToplevelDragState, active: bool) -> bool {
+    state.attached != 0u32 && state.source_live != 0u32 && state.ended == 0u32 && active
+}
+
+@c_fn("wmwl_toplevel_drag_excluded")
+pub fn toplevel_drag_excluded_host(mut state: ToplevelDragState, active: u32) -> u32 {
+    if toplevel_drag_excluded(state, active != 0u32) { 1u32 } else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// xdg-foreign v1/v2 handles
+
+pub const FOREIGN_EXPORT_LIVE: u32 = 0u32
+pub const FOREIGN_EXPORT_REVOKED: u32 = 1u32
+
+pub const FOREIGN_EXPORT_EV_DESTROY: u32 = 1u32
+pub const FOREIGN_EXPORT_EV_SURFACE_GONE: u32 = 2u32
+
+pub const FOREIGN_EXPORT_ACT_NONE: u32 = 0u32
+pub const FOREIGN_EXPORT_ACT_REVOKE: u32 = 1u32
+pub const FOREIGN_EXPORT_ACT_NOTIFY_IMPORTS: u32 = 2u32
+
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ForeignExportState {
+    pub phase: u32,
+    pub surface_id: u32,
+}
+
+pub fn foreign_export_created(surface_id: u32) -> ForeignExportState {
+    ForeignExportState { phase: FOREIGN_EXPORT_LIVE, surface_id: surface_id }
+}
+
+pub fn foreign_export_transition(
+    state: ForeignExportState, event: u32,
+) -> (ForeignExportState, u32) {
+    if state.phase != FOREIGN_EXPORT_LIVE {
+        return (state, FOREIGN_EXPORT_ACT_NONE)
+    }
+    if event == FOREIGN_EXPORT_EV_DESTROY || event == FOREIGN_EXPORT_EV_SURFACE_GONE {
+        let next = state
+        next.phase = FOREIGN_EXPORT_REVOKED
+        return (next, FOREIGN_EXPORT_ACT_REVOKE | FOREIGN_EXPORT_ACT_NOTIFY_IMPORTS)
+    }
+    (state, FOREIGN_EXPORT_ACT_NONE)
+}
+
+@c_fn("wmwl_foreign_export_init")
+pub fn foreign_export_init_host(mut state: ForeignExportState, surface_id: u32) {
+    let next = foreign_export_created(surface_id)
+    state.phase = next.phase
+    state.surface_id = next.surface_id
+}
+
+@c_fn("wmwl_foreign_export_step")
+pub fn foreign_export_step_host(mut state: ForeignExportState, event: u32) -> u32 {
+    let (next, actions) = foreign_export_transition(state, event)
+    state.phase = next.phase
+    state.surface_id = next.surface_id
+    actions
+}
+
+pub const FOREIGN_IMPORT_INERT: u32 = 0u32
+pub const FOREIGN_IMPORT_ACTIVE: u32 = 1u32
+pub const FOREIGN_IMPORT_DESTROYED: u32 = 2u32
+
+pub const FOREIGN_IMPORT_EV_CLIENT_DESTROY: u32 = 1u32
+pub const FOREIGN_IMPORT_EV_SOURCE_INVALIDATED: u32 = 2u32
+pub const FOREIGN_IMPORT_EV_SET_PARENT: u32 = 3u32
+
+pub const FOREIGN_IMPORT_ACT_NONE: u32 = 0u32
+pub const FOREIGN_IMPORT_ACT_ERROR_INVALID_SURFACE: u32 = 1u32
+pub const FOREIGN_IMPORT_ACT_SEND_DESTROYED: u32 = 2u32
+pub const FOREIGN_IMPORT_ACT_SET_PARENT: u32 = 4u32
+
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ForeignImportState {
+    pub phase: u32,
+    pub version: u32,
+    pub parent_id: u32,
+    pub pad: u32,
+}
+
+pub fn foreign_import_created(version: u32, parent_id: u32) -> (ForeignImportState, u32) {
+    let state = ForeignImportState {
+        phase: FOREIGN_IMPORT_INERT, version: version, parent_id: 0u32, pad: 0u32,
+    }
+    if parent_id != 0u32 {
+        state.phase = FOREIGN_IMPORT_ACTIVE
+        state.parent_id = parent_id
+        return (state, FOREIGN_IMPORT_ACT_NONE)
+    }
+    if version >= 2u32 {
+        return (state, FOREIGN_IMPORT_ACT_ERROR_INVALID_SURFACE)
+    }
+    (state, FOREIGN_IMPORT_ACT_NONE)
+}
+
+pub fn foreign_import_transition(
+    state: ForeignImportState, event: u32, dest_valid: bool,
+) -> (ForeignImportState, u32) {
+    match event {
+        FOREIGN_IMPORT_EV_CLIENT_DESTROY => {
+            let next = state
+            let actions = if state.phase == FOREIGN_IMPORT_ACTIVE {
+                FOREIGN_IMPORT_ACT_SEND_DESTROYED
+            } else {
+                FOREIGN_IMPORT_ACT_NONE
+            }
+            next.phase = FOREIGN_IMPORT_INERT
+            next.parent_id = 0u32
+            (next, actions)
+        },
+        FOREIGN_IMPORT_EV_SOURCE_INVALIDATED => {
+            if state.phase != FOREIGN_IMPORT_ACTIVE {
+                return (state, FOREIGN_IMPORT_ACT_NONE)
+            }
+            let next = state
+            next.phase = FOREIGN_IMPORT_DESTROYED
+            next.parent_id = 0u32
+            (next, FOREIGN_IMPORT_ACT_SEND_DESTROYED)
+        },
+        FOREIGN_IMPORT_EV_SET_PARENT => {
+            if state.phase != FOREIGN_IMPORT_ACTIVE || state.parent_id == 0u32 ||
+                !dest_valid {
+                return (state, FOREIGN_IMPORT_ACT_NONE)
+            }
+            (state, FOREIGN_IMPORT_ACT_SET_PARENT)
+        },
+        _ => (state, FOREIGN_IMPORT_ACT_NONE),
+    }
+}
+
+@c_fn("wmwl_foreign_import_create")
+pub fn foreign_import_create_host(
+    mut state: ForeignImportState, version: u32, parent_id: u32,
+) -> u32 {
+    let (next, actions) = foreign_import_created(version, parent_id)
+    state.phase = next.phase
+    state.version = next.version
+    state.parent_id = next.parent_id
+    state.pad = next.pad
+    actions
+}
+
+@c_fn("wmwl_foreign_import_step")
+pub fn foreign_import_step_host(
+    mut state: ForeignImportState, event: u32, dest_valid: u32,
+) -> u32 {
+    let (next, actions) = foreign_import_transition(state, event, dest_valid != 0u32)
+    state.phase = next.phase
+    state.version = next.version
+    state.parent_id = next.parent_id
+    state.pad = next.pad
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Surface extension commit state: alpha/content-type/fifo/commit-timing
+
+pub const EXT_REQ_ALPHA: u32 = 1u32
+pub const EXT_REQ_CONTENT: u32 = 2u32
+pub const EXT_REQ_FIFO_SET: u32 = 3u32
+pub const EXT_REQ_FIFO_WAIT: u32 = 4u32
+
+pub const EXT_ACT_NONE: u32 = 0u32
+pub const EXT_ACT_MARK_DIRTY: u32 = 1u32
+pub const EXT_ACT_ARM_TIMER: u32 = 2u32
+pub const EXT_ACT_RELEASE_PENDING: u32 = 4u32
+pub const EXT_ACT_KEEP_HELD: u32 = 8u32
+
+pub const EXT_TS_ACCEPT: u32 = 1u32
+pub const EXT_TS_INVALID: u32 = 2u32
+pub const EXT_TS_EXISTS: u32 = 4u32
+
+// Mirrors SurfaceExtState in wayland_desktop_ext.c. Buffer references,
+// viewport fields, wl_resources and the commit timer handle stay in C.
+@repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct SurfaceExtState {
+    pub pending_deadline: u64,
+    pub commit_time_ns: u64,
+    pub alpha_modifier: u32,
+    pub alpha_pending_value: u32,
+    pub alpha_pending: u32,
+    pub content_type: u32,
+    pub content_type_pending_value: u32,
+    pub content_type_pending: u32,
+    pub fifo_set_pending: u32,
+    pub fifo_wait_pending: u32,
+    pub fifo_barrier: u32,
+    pub timestamp_pending: u32,
+    pub commit_waits: u32,
+    pub commit_timed: u32,
+}
+
+pub fn SurfaceExtState.initial() -> SurfaceExtState {
+    SurfaceExtState {
+        pending_deadline: 0u64, commit_time_ns: 0u64,
+        alpha_modifier: 0x10000u32, alpha_pending_value: 0x10000u32,
+        alpha_pending: 0u32, content_type: 0u32,
+        content_type_pending_value: 0u32, content_type_pending: 0u32,
+        fifo_set_pending: 0u32, fifo_wait_pending: 0u32, fifo_barrier: 0u32,
+        timestamp_pending: 0u32, commit_waits: 0u32, commit_timed: 0u32,
+    }
+}
+
+pub fn surface_ext_request_transition(
+    state: SurfaceExtState, event: u32, value: u32,
+) -> SurfaceExtState {
+    let next = state
+    match event {
+        EXT_REQ_ALPHA => {
+            let factor = if value > 0x10000u32 { 0x10000u32 } else { value }
+            next.alpha_pending = 1u32
+            next.alpha_pending_value = factor
+        },
+        EXT_REQ_CONTENT => {
+            next.content_type_pending = 1u32
+            next.content_type_pending_value = value
+        },
+        EXT_REQ_FIFO_SET => next.fifo_set_pending = 1u32,
+        EXT_REQ_FIFO_WAIT => next.fifo_wait_pending = 1u32,
+        _ => {},
+    }
+    next
+}
+
+pub fn surface_ext_timestamp_transition(
+    state: SurfaceExtState, sec_hi: u32, sec_lo: u32, tv_nsec: u32,
+) -> (SurfaceExtState, u32) {
+    let err = commit_timestamp_error(state.timestamp_pending != 0u32, tv_nsec)
+    if err == COMMIT_TS_INVALID { return (state, EXT_TS_INVALID) }
+    if err == COMMIT_TS_EXISTS { return (state, EXT_TS_EXISTS) }
+    let next = state
+    next.pending_deadline = commit_timestamp_ns(sec_hi, sec_lo, tv_nsec)
+    next.timestamp_pending = 1u32
+    (next, EXT_TS_ACCEPT)
+}
+
+pub fn surface_ext_commit_transition(
+    state: SurfaceExtState, attach_pending: bool, attach_same: bool, now_ns: u64,
+) -> (SurfaceExtState, u32) {
+    let next = state
+    let actions = 0u32
+    if next.alpha_pending != 0u32 {
+        next.alpha_modifier = next.alpha_pending_value
+        next.alpha_pending = 0u32
+        actions = actions | EXT_ACT_MARK_DIRTY
+    }
+    if next.content_type_pending != 0u32 {
+        next.content_type = next.content_type_pending_value
+        next.content_type_pending = 0u32
+    }
+    if next.fifo_set_pending != 0u32 {
+        next.fifo_barrier = 1u32
+        next.fifo_set_pending = 0u32
+    }
+    if next.timestamp_pending != 0u32 {
+        if next.pending_deadline > next.commit_time_ns {
+            next.commit_time_ns = next.pending_deadline
+        }
+        next.timestamp_pending = 0u32
+    }
+    if next.commit_time_ns != 0u64 && next.commit_time_ns > now_ns {
+        next.commit_timed = 1u32
+    } else {
+        next.commit_timed = 0u32
+        next.commit_time_ns = 0u64
+    }
+    if next.commit_timed != 0u32 { actions = actions | EXT_ACT_ARM_TIMER }
+    let previous = next.commit_waits
+    next.commit_waits = commit_wait_plan(
+        previous,
+        if attach_pending { WAIT_ATTACH } else { WAIT_STATE_ONLY },
+        next.fifo_barrier, next.fifo_wait_pending, next.commit_timed,
+    )
+    next.fifo_wait_pending = 0u32
+    if previous != 0u32 && next.commit_waits == 0u32 && !attach_pending {
+        actions = actions | EXT_ACT_RELEASE_PENDING
+    }
+    if next.commit_waits != 0u32 && attach_pending && attach_same {
+        actions = actions | EXT_ACT_KEEP_HELD
+    }
+    (next, actions)
+}
+
+pub fn surface_ext_presented_transition(state: SurfaceExtState) -> (SurfaceExtState, u32) {
+    let next = state
+    next.fifo_barrier = 0u32
+    let actions = 0u32
+    if next.commit_waits != 0u32 {
+        let previous = next.commit_waits
+        next.commit_waits = commit_wait_plan(previous, WAIT_PRESENTED, 0u32, 0u32, 0u32)
+        if next.commit_waits == 0u32 { actions = actions | EXT_ACT_RELEASE_PENDING }
+    }
+    (next, actions)
+}
+
+pub fn surface_ext_timer_transition(
+    state: SurfaceExtState, now_ns: u64,
+) -> (SurfaceExtState, u32) {
+    if state.commit_timed != 0u32 && state.commit_time_ns > now_ns {
+        return (state, EXT_ACT_ARM_TIMER)
+    }
+    let next = state
+    next.commit_timed = 0u32
+    next.commit_time_ns = 0u64
+    let actions = EXT_ACT_MARK_DIRTY
+    if next.commit_waits != 0u32 {
+        let previous = next.commit_waits
+        next.commit_waits = commit_wait_plan(previous, WAIT_TIMER, 0u32, 0u32, 0u32)
+        if next.commit_waits == 0u32 { actions = actions | EXT_ACT_RELEASE_PENDING }
+    }
+    (next, actions)
+}
+
+fn surface_ext_state_store(mut state: SurfaceExtState, next: SurfaceExtState) {
+    state.pending_deadline = next.pending_deadline
+    state.commit_time_ns = next.commit_time_ns
+    state.alpha_modifier = next.alpha_modifier
+    state.alpha_pending_value = next.alpha_pending_value
+    state.alpha_pending = next.alpha_pending
+    state.content_type = next.content_type
+    state.content_type_pending_value = next.content_type_pending_value
+    state.content_type_pending = next.content_type_pending
+    state.fifo_set_pending = next.fifo_set_pending
+    state.fifo_wait_pending = next.fifo_wait_pending
+    state.fifo_barrier = next.fifo_barrier
+    state.timestamp_pending = next.timestamp_pending
+    state.commit_waits = next.commit_waits
+    state.commit_timed = next.commit_timed
+}
+
+@c_fn("wmwl_surface_ext_request_step")
+pub fn surface_ext_request_step_host(
+    mut state: SurfaceExtState, event: u32, value: u32,
+) {
+    let next = surface_ext_request_transition(state, event, value)
+    surface_ext_state_store(mut state, next)
+}
+
+@c_fn("wmwl_surface_ext_timestamp_step")
+pub fn surface_ext_timestamp_step_host(
+    mut state: SurfaceExtState, sec_hi: u32, sec_lo: u32, tv_nsec: u32,
+) -> u32 {
+    let (next, actions) = surface_ext_timestamp_transition(state, sec_hi, sec_lo, tv_nsec)
+    surface_ext_state_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_surface_ext_commit_step")
+pub fn surface_ext_commit_step_host(
+    mut state: SurfaceExtState, attach_pending: u32, attach_same: u32, now_ns: u64,
+) -> u32 {
+    let (next, actions) = surface_ext_commit_transition(
+        state, attach_pending != 0u32, attach_same != 0u32, now_ns,
+    )
+    surface_ext_state_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_surface_ext_presented_step")
+pub fn surface_ext_presented_step_host(mut state: SurfaceExtState) -> u32 {
+    let (next, actions) = surface_ext_presented_transition(state)
+    surface_ext_state_store(mut state, next)
+    actions
+}
+
+@c_fn("wmwl_surface_ext_timer_step")
+pub fn surface_ext_timer_step_host(mut state: SurfaceExtState, now_ns: u64) -> u32 {
+    let (next, actions) = surface_ext_timer_transition(state, now_ns)
+    surface_ext_state_store(mut state, next)
+    actions
+}
+
+// wp_tearing_control_v1: only the ASYNC enum value disables pacing; unknown
+// hint values are stored by the host but keep synchronous pacing.
+pub const TEARING_HINT_SYNC: u32 = 0u32
+pub const TEARING_HINT_ASYNC: u32 = 1u32
+
+pub fn tearing_hint_async(hint: u32) -> bool {
+    hint == TEARING_HINT_ASYNC
+}
+
+@c_fn("wmwl_tearing_hint_async")
+pub fn tearing_hint_async_host(hint: u32) -> u32 {
+    if tearing_hint_async(hint) { 1u32 } else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// presentation-time feedback generations
+
+pub fn presentation_gen_next(gen: i32) -> i32 {
+    let next = gen.to_i64() + 1i64
+    if next > 2147483647i64 { return -2147483648i32 }
+    if next < -2147483648i64 { return 2147483647i32 }
+    next.to_i32()
+}
+
+pub fn presentation_feedback_gen(commit_gen: i32) -> i32 {
+    presentation_gen_next(commit_gen)
+}
+
+pub fn presentation_feedback_discard(entry_gen: i32, new_commit_gen: i32) -> bool {
+    entry_gen < new_commit_gen
+}
+
+pub fn presentation_feedback_present(
+    entry_gen: i32, commit_gen: i32, ready: bool, waits: bool,
+) -> bool {
+    ready && !waits && entry_gen == commit_gen
+}
+
+@c_fn("wmwl_presentation_gen_next")
+pub fn presentation_gen_next_host(gen: i32) -> i32 {
+    presentation_gen_next(gen)
+}
+
+@c_fn("wmwl_presentation_feedback_gen")
+pub fn presentation_feedback_gen_host(commit_gen: i32) -> i32 {
+    presentation_feedback_gen(commit_gen)
+}
+
+@c_fn("wmwl_presentation_feedback_discard")
+pub fn presentation_feedback_discard_host(entry_gen: i32, new_commit_gen: i32) -> u32 {
+    if presentation_feedback_discard(entry_gen, new_commit_gen) { 1u32 } else { 0u32 }
+}
+
+@c_fn("wmwl_presentation_feedback_present")
+pub fn presentation_feedback_present_host(
+    entry_gen: i32, commit_gen: i32, ready: u32, waits: u32,
+) -> u32 {
+    if presentation_feedback_present(entry_gen, commit_gen, ready != 0u32, waits != 0u32) {
+        1u32
+    } else {
+        0u32
+    }
+}

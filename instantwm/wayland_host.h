@@ -1327,6 +1327,8 @@ struct WmwlHost {
     struct wl_list xdg_outputs;
     /* xdg-foreign handles exported by clients: handle string -> surface id */
     struct wl_list foreign_exports;
+    /* xdg-foreign imported objects, linked to their live export handle. */
+    struct wl_list foreign_imports;
     uint32_t present_seq;
     /* foreign-toplevel managers and their per-toplevel handles */
     struct wl_list foreign_managers;

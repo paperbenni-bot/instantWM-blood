@@ -31,14 +31,142 @@
 /* Viewport/timestamp validation policy is shared with backend/desktop_ext.blood. */
 #define VIEWPORT_BAD_SIZE 1u
 #define VIEWPORT_OUT_OF_BUFFER 2u
-#define COMMIT_TS_INVALID 1u
-#define COMMIT_TS_EXISTS 2u
 
 extern uint32_t wmwl_viewport_commit_check(uint32_t src_set, uint32_t dst_set,
     double sx, double sy, double sw, double sh, uint32_t buffer_present,
     int32_t bw, int32_t bh, uint32_t swaps, int32_t scale);
-extern uint32_t wmwl_commit_timestamp_error(uint32_t pending, uint32_t tv_nsec);
-extern uint64_t wmwl_commit_timestamp_ns(uint32_t sec_hi, uint32_t sec_lo, uint32_t tv_nsec);
+
+/* Toplevel-drag, xdg-foreign, surface-extension, tearing and presentation
+ * transitions live in backend/desktop_ext_lifecycle.blood. The host keeps
+ * live wl_resources/lists/strings, buffers, timers and GL state. */
+#define DRAG_EV_ATTACH 1u
+#define DRAG_EV_STARTED 2u
+#define DRAG_EV_ENDED 3u
+#define DRAG_EV_SURFACE_UNMAPPED 4u
+#define DRAG_EV_SOURCE_GONE 5u
+#define DRAG_EV_DESTROY 6u
+#define DRAG_EV_SYNC 7u
+#define DRAG_EV_ACK 8u
+#define DRAG_EV_RESOURCE_DESTROY 9u
+#define DRAG_ACT_NONE 0u
+#define DRAG_ACT_ERR_ATTACHED 1u
+#define DRAG_ACT_ERR_ONGOING 2u
+#define DRAG_ACT_ATTACHED 4u
+#define DRAG_ACT_CLEARED 8u
+#define DRAG_ACT_CANCEL 16u
+#define DRAG_ACT_DROP 32u
+#define DRAG_ACT_NOTIFY 64u
+#define DRAG_ACT_MOVE 128u
+#define DRAG_ACT_ACK_FOUND 256u
+#define DRAG_ACT_DESTROY 512u
+#define DRAG_ACT_UNRESERVE 1024u
+
+typedef struct ToplevelDragState {
+    uint32_t started, ended, wm_notified, wm_acked, wm_ack, wm_finished;
+    uint32_t attached, source_live;
+    int32_t offset_x, offset_y;
+    uint32_t pad, pad2;
+} ToplevelDragState;
+_Static_assert(sizeof(ToplevelDragState) == 48, "ToplevelDragState layout");
+
+typedef struct ToplevelDragPosition {
+    int32_t x, y;
+} ToplevelDragPosition;
+_Static_assert(sizeof(ToplevelDragPosition) == 8, "ToplevelDragPosition layout");
+
+#define FOREIGN_EXPORT_EV_DESTROY 1u
+#define FOREIGN_EXPORT_EV_SURFACE_GONE 2u
+#define FOREIGN_EXPORT_ACT_NONE 0u
+#define FOREIGN_EXPORT_ACT_REVOKE 1u
+#define FOREIGN_EXPORT_ACT_NOTIFY_IMPORTS 2u
+#define FOREIGN_EXPORT_LIVE 0u
+#define FOREIGN_EXPORT_REVOKED 1u
+
+typedef struct ForeignExportState {
+    uint32_t phase, surface_id;
+} ForeignExportState;
+_Static_assert(sizeof(ForeignExportState) == 8, "ForeignExportState layout");
+
+#define FOREIGN_IMPORT_INERT 0u
+#define FOREIGN_IMPORT_ACTIVE 1u
+#define FOREIGN_IMPORT_DESTROYED 2u
+#define FOREIGN_IMPORT_EV_CLIENT_DESTROY 1u
+#define FOREIGN_IMPORT_EV_SOURCE_INVALIDATED 2u
+#define FOREIGN_IMPORT_EV_SET_PARENT 3u
+#define FOREIGN_IMPORT_ACT_NONE 0u
+#define FOREIGN_IMPORT_ACT_ERROR_INVALID_SURFACE 1u
+#define FOREIGN_IMPORT_ACT_SEND_DESTROYED 2u
+#define FOREIGN_IMPORT_ACT_SET_PARENT 4u
+
+typedef struct ForeignImportState {
+    uint32_t phase, version, parent_id, pad;
+} ForeignImportState;
+_Static_assert(sizeof(ForeignImportState) == 16, "ForeignImportState layout");
+
+#define EXT_REQ_ALPHA 1u
+#define EXT_REQ_CONTENT 2u
+#define EXT_REQ_FIFO_SET 3u
+#define EXT_REQ_FIFO_WAIT 4u
+#define EXT_ACT_NONE 0u
+#define EXT_ACT_MARK_DIRTY 1u
+#define EXT_ACT_ARM_TIMER 2u
+#define EXT_ACT_RELEASE_PENDING 4u
+#define EXT_ACT_KEEP_HELD 8u
+#define EXT_TS_ACCEPT 1u
+#define EXT_TS_INVALID 2u
+#define EXT_TS_EXISTS 4u
+
+typedef struct SurfaceExtState {
+    uint64_t pending_deadline;
+    uint64_t commit_time_ns;
+    uint32_t alpha_modifier;
+    uint32_t alpha_pending_value;
+    uint32_t alpha_pending;
+    uint32_t content_type;
+    uint32_t content_type_pending_value;
+    uint32_t content_type_pending;
+    uint32_t fifo_set_pending;
+    uint32_t fifo_wait_pending;
+    uint32_t fifo_barrier;
+    uint32_t timestamp_pending;
+    uint32_t commit_waits;
+    uint32_t commit_timed;
+} SurfaceExtState;
+_Static_assert(sizeof(SurfaceExtState) == 64, "SurfaceExtState layout");
+
+extern void wmwl_toplevel_drag_init(ToplevelDragState *state);
+extern uint32_t wmwl_toplevel_drag_step(ToplevelDragState *state, uint32_t event,
+    int32_t arg_a, int32_t arg_b, int32_t arg_c);
+extern uint32_t wmwl_toplevel_drag_source_valid(uint32_t source_present,
+    uint32_t resource_live, uint32_t primary, uint32_t kind_wl, uint32_t reserved,
+    uint32_t is_selection, uint32_t is_primary, uint32_t active_match);
+extern void wmwl_toplevel_drag_target_position(int32_t offset_x, int32_t offset_y,
+    int32_t pointer_x, int32_t pointer_y, ToplevelDragPosition *out);
+extern uint32_t wmwl_toplevel_drag_excluded(ToplevelDragState *state, uint32_t active);
+
+extern void wmwl_foreign_export_init(ForeignExportState *state, uint32_t surface_id);
+extern uint32_t wmwl_foreign_export_step(ForeignExportState *state, uint32_t event);
+extern uint32_t wmwl_foreign_import_create(ForeignImportState *state, uint32_t version,
+    uint32_t parent_id);
+extern uint32_t wmwl_foreign_import_step(ForeignImportState *state, uint32_t event,
+    uint32_t dest_valid);
+
+extern void wmwl_surface_ext_request_step(SurfaceExtState *state, uint32_t event,
+    uint32_t value);
+extern uint32_t wmwl_surface_ext_timestamp_step(SurfaceExtState *state, uint32_t sec_hi,
+    uint32_t sec_lo, uint32_t tv_nsec);
+extern uint32_t wmwl_surface_ext_commit_step(SurfaceExtState *state,
+    uint32_t attach_pending, uint32_t attach_same, uint64_t now_ns);
+extern uint32_t wmwl_surface_ext_presented_step(SurfaceExtState *state);
+extern uint32_t wmwl_surface_ext_timer_step(SurfaceExtState *state, uint64_t now_ns);
+extern uint32_t wmwl_tearing_hint_async(uint32_t hint);
+extern int32_t wmwl_presentation_gen_next(int32_t gen);
+extern int32_t wmwl_presentation_feedback_gen(int32_t commit_gen);
+extern uint32_t wmwl_presentation_feedback_discard(int32_t entry_gen, int32_t new_gen);
+extern uint32_t wmwl_presentation_feedback_present(int32_t entry_gen, int32_t commit_gen,
+    uint32_t ready, uint32_t waits);
+
+static void foreign_surface_gone(WmwlSurface *s);
 
 /* ------------------------------------------------------------------------- */
 /* Shared double-buffered surface state                                        */
@@ -75,6 +203,7 @@ typedef struct WmwlCommitTimerRes {
 
 void surface_ext_surface_gone(WmwlSurface *s) {
     if (s == NULL) return;
+    foreign_surface_gone(s);
     if (s->viewport_res != NULL) {
         WmwlViewportRes *v = wl_resource_get_user_data(s->viewport_res);
         if (v != NULL) v->surface = NULL;
@@ -95,6 +224,40 @@ void surface_ext_surface_gone(WmwlSurface *s) {
         if (t != NULL) t->surface = NULL;
         s->commit_timer_res = NULL;
     }
+}
+
+static void surface_ext_state_load(WmwlSurface *s, SurfaceExtState *state) {
+    state->pending_deadline = s->pending_deadline;
+    state->commit_time_ns = s->commit_time_ns;
+    state->alpha_modifier = s->alpha_modifier;
+    state->alpha_pending_value = s->alpha_pending_value;
+    state->alpha_pending = s->alpha_pending != 0 ? 1u : 0u;
+    state->content_type = s->content_type;
+    state->content_type_pending_value = s->content_type_pending_value;
+    state->content_type_pending = s->content_type_pending != 0 ? 1u : 0u;
+    state->fifo_set_pending = s->fifo_set_pending != 0 ? 1u : 0u;
+    state->fifo_wait_pending = s->fifo_wait_pending != 0 ? 1u : 0u;
+    state->fifo_barrier = s->fifo_barrier != 0 ? 1u : 0u;
+    state->timestamp_pending = s->timestamp_pending != 0 ? 1u : 0u;
+    state->commit_waits = s->commit_waits;
+    state->commit_timed = s->commit_timed != 0 ? 1u : 0u;
+}
+
+static void surface_ext_state_store(WmwlSurface *s, const SurfaceExtState *state) {
+    s->pending_deadline = state->pending_deadline;
+    s->commit_time_ns = state->commit_time_ns;
+    s->alpha_modifier = state->alpha_modifier;
+    s->alpha_pending_value = state->alpha_pending_value;
+    s->alpha_pending = state->alpha_pending != 0u ? 1 : 0;
+    s->content_type = state->content_type;
+    s->content_type_pending_value = state->content_type_pending_value;
+    s->content_type_pending = state->content_type_pending != 0u ? 1 : 0;
+    s->fifo_set_pending = state->fifo_set_pending != 0u ? 1 : 0;
+    s->fifo_wait_pending = state->fifo_wait_pending != 0u ? 1 : 0;
+    s->fifo_barrier = state->fifo_barrier != 0u ? 1 : 0;
+    s->timestamp_pending = state->timestamp_pending != 0u ? 1 : 0;
+    s->commit_waits = state->commit_waits;
+    s->commit_timed = state->commit_timed != 0u ? 1 : 0;
 }
 
 void surface_ext_init(WmwlSurface *s) {
@@ -172,18 +335,9 @@ void surface_ext_free(WmwlSurface *s) {
     }
 }
 
-/* Event values from backend/wayland_commit.blood. The host samples the
- * clock and executes the transition against live buffer references. */
-enum { WAIT_ATTACH, WAIT_STATE_ONLY, WAIT_PRESENTED, WAIT_TIMER };
-extern uint32_t wmwl_commit_wait_plan(uint32_t previous, uint32_t event,
-    uint32_t barrier, uint32_t requested, uint32_t future);
-
-static void advance_wait(WmwlSurface *s, uint32_t event) {
-    if (!s->commit_waits) return;
-    s->commit_waits = wmwl_commit_wait_plan(s->commit_waits, event, 0, 0, 0);
-    if (!s->commit_waits) surface_release_pending(s);
-}
-
+/* FIFO and commit-timing state transitions live in
+ * backend/desktop_ext_lifecycle.blood; the host samples the clock and
+ * executes the returned actions against live buffer/timer references. */
 static int commit_timer_cb(void *data);
 
 /* Arm the one-shot commit-timing timer for the surface's deadline. The wait
@@ -271,10 +425,11 @@ int surface_ext_commit(WmwlSurface *s) {
 
     /* presentation: a new commit discards feedback for older commits (the
      * one attached to this commit stays queued for the next present) */
-    s->commit_gen++;
+    int32_t new_gen = wmwl_presentation_gen_next(s->commit_gen);
+    s->commit_gen = new_gen;
     WmwlPresentFeedback *fb, *ftmp;
     wl_list_for_each_safe(fb, ftmp, &s->present_feedbacks, link) {
-        if (fb->commit_gen >= s->commit_gen) continue;
+        if (wmwl_presentation_feedback_discard(fb->commit_gen, new_gen) == 0u) continue;
         wp_presentation_feedback_send_discarded(fb->resource);
         wl_resource_destroy(fb->resource);
     }
@@ -303,47 +458,26 @@ int surface_ext_commit(WmwlSurface *s) {
         s->vp_pending_dst = 0;
         mark_dirty(h);
     }
-    if (s->alpha_pending) {
-        s->alpha_modifier = s->alpha_pending_value;
-        s->alpha_pending = 0;
-        mark_dirty(h);
-    }
-    if (s->content_type_pending) {
-        s->content_type = s->content_type_pending_value;
-        s->content_type_pending = 0;
-    }
-    if (s->fifo_set_pending) {
-        s->fifo_barrier = 1;
-        s->fifo_set_pending = 0;
-    }
 
-    /* Consume the timestamp at commit, even when its deadline is still
-     * distant. A subsequent request belongs to a different commit. */
-    if (s->timestamp_pending) {
-        if (s->pending_deadline > s->commit_time_ns)
-            s->commit_time_ns = s->pending_deadline;
-        s->timestamp_pending = 0;
-    }
-    s->commit_timed = s->commit_time_ns && s->commit_time_ns > now_ns();
-    if (s->commit_timed) commit_timer_arm(s);
-    else s->commit_time_ns = 0;
-
-    uint32_t previous = s->commit_waits;
-    s->commit_waits = wmwl_commit_wait_plan(previous,
-        s->attach_pending ? WAIT_ATTACH : WAIT_STATE_ONLY,
-        s->fifo_barrier, s->fifo_wait_pending, s->commit_timed);
-    s->fifo_wait_pending = 0;
-    if (previous && !s->commit_waits && !s->attach_pending)
-        surface_release_pending(s);
-    if (s->commit_waits && s->attach_pending && s->attach_same)
-        s->held_prev = s->buffer;
+    SurfaceExtState ext;
+    surface_ext_state_load(s, &ext);
+    uint32_t actions = wmwl_surface_ext_commit_step(&ext,
+        s->attach_pending ? 1u : 0u, s->attach_same ? 1u : 0u, now_ns());
+    surface_ext_state_store(s, &ext);
+    if ((actions & EXT_ACT_MARK_DIRTY) != 0u) mark_dirty(h);
+    if ((actions & EXT_ACT_ARM_TIMER) != 0u) commit_timer_arm(s);
+    if ((actions & EXT_ACT_RELEASE_PENDING) != 0u) surface_release_pending(s);
+    if ((actions & EXT_ACT_KEEP_HELD) != 0u) s->held_prev = s->buffer;
     return s->commit_waits != 0;
 }
 
 /* After a present: a latching deadline passed, so the fifo condition clears. */
 void surface_ext_presented(WmwlSurface *s) {
-    s->fifo_barrier = 0;
-    advance_wait(s, WAIT_PRESENTED);
+    SurfaceExtState ext;
+    surface_ext_state_load(s, &ext);
+    uint32_t actions = wmwl_surface_ext_presented_step(&ext);
+    surface_ext_state_store(s, &ext);
+    if ((actions & EXT_ACT_RELEASE_PENDING) != 0u) surface_release_pending(s);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -366,7 +500,7 @@ static void presentation_feedback(struct wl_client *client, struct wl_resource *
     WmwlPresentFeedback *fb = calloc(1, sizeof *fb);
     if (fb == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
     fb->resource = r;
-    fb->commit_gen = s->commit_gen + 1;
+    fb->commit_gen = wmwl_presentation_feedback_gen(s->commit_gen);
     wl_list_insert(&s->present_feedbacks, &fb->link);
     wl_resource_set_implementation(r, NULL, fb, present_feedback_resource_destroy);
     (void)res;
@@ -394,10 +528,12 @@ void presentation_present(WmwlHost *h) {
     uint32_t seq = ++h->present_seq;
     WmwlSurface *s;
     wl_list_for_each(s, &h->surfaces, link) {
-        if (!sync_surface_ready(s) || s->commit_waits) continue;
+        uint32_t ready = sync_surface_ready(s) ? 1u : 0u;
+        uint32_t waits = s->commit_waits != 0 ? 1u : 0u;
         WmwlPresentFeedback *fb, *tmp;
         wl_list_for_each_safe(fb, tmp, &s->present_feedbacks, link) {
-            if (fb->commit_gen != s->commit_gen) continue;
+            if (wmwl_presentation_feedback_present(
+                    fb->commit_gen, s->commit_gen, ready, waits) == 0u) continue;
             wp_presentation_feedback_send_presented(fb->resource,
                 (uint32_t)((uint64_t)ts.tv_sec >> 32), (uint32_t)ts.tv_sec,
                 (uint32_t)ts.tv_nsec, refresh,
@@ -561,9 +697,10 @@ static void alpha_surface_set_multiplier(struct wl_client *client, struct wl_res
                                "surface was destroyed");
         return;
     }
-    if (factor > 0x10000u) factor = 0x10000u;
-    a->surface->alpha_pending = 1;
-    a->surface->alpha_pending_value = factor;
+    SurfaceExtState ext;
+    surface_ext_state_load(a->surface, &ext);
+    wmwl_surface_ext_request_step(&ext, EXT_REQ_ALPHA, factor);
+    surface_ext_state_store(a->surface, &ext);
 }
 
 static const struct wp_alpha_modifier_surface_v1_interface alpha_surface_impl = {
@@ -616,8 +753,10 @@ static void content_type_set(struct wl_client *client, struct wl_resource *res, 
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
-    s->content_type_pending = 1;
-    s->content_type_pending_value = type;
+    SurfaceExtState ext;
+    surface_ext_state_load(s, &ext);
+    wmwl_surface_ext_request_step(&ext, EXT_REQ_CONTENT, type);
+    surface_ext_state_store(s, &ext);
 }
 
 static const struct wp_content_type_v1_interface content_type_impl = {
@@ -665,7 +804,10 @@ static void fifo_set_barrier(struct wl_client *client, struct wl_resource *res) 
                                "surface was destroyed");
         return;
     }
-    f->surface->fifo_set_pending = 1;
+    SurfaceExtState ext;
+    surface_ext_state_load(f->surface, &ext);
+    wmwl_surface_ext_request_step(&ext, EXT_REQ_FIFO_SET, 0u);
+    surface_ext_state_store(f->surface, &ext);
 }
 
 static void fifo_wait_barrier(struct wl_client *client, struct wl_resource *res) {
@@ -677,7 +819,10 @@ static void fifo_wait_barrier(struct wl_client *client, struct wl_resource *res)
                                "surface was destroyed");
         return;
     }
-    f->surface->fifo_wait_pending = 1;
+    SurfaceExtState ext;
+    surface_ext_state_load(f->surface, &ext);
+    wmwl_surface_ext_request_step(&ext, EXT_REQ_FIFO_WAIT, 0u);
+    surface_ext_state_store(f->surface, &ext);
 }
 
 static const struct wp_fifo_v1_interface fifo_impl = {
@@ -730,16 +875,17 @@ static void fifo_bind(struct wl_client *client, void *data, uint32_t version, ui
 static int commit_timer_cb(void *data) {
     WmwlSurface *s = data;
     if (s == NULL || s->host == NULL) return 0;
-    uint64_t now = now_ns();
-    if (s->commit_timed && s->commit_time_ns > now) {
+    SurfaceExtState ext;
+    surface_ext_state_load(s, &ext);
+    uint32_t actions = wmwl_surface_ext_timer_step(&ext, now_ns());
+    surface_ext_state_store(s, &ext);
+    if ((actions & EXT_ACT_ARM_TIMER) != 0u) {
         /* Clamped long timer: re-arm for the remaining wait. */
         commit_timer_arm(s);
         return 0;
     }
-    s->commit_timed = 0;
-    s->commit_time_ns = 0;
-    advance_wait(s, WAIT_TIMER);
-    mark_dirty(s->host);
+    if ((actions & EXT_ACT_RELEASE_PENDING) != 0u) surface_release_pending(s);
+    if ((actions & EXT_ACT_MARK_DIRTY) != 0u) mark_dirty(s->host);
     return 0;
 }
 
@@ -754,20 +900,21 @@ static void commit_timer_set_timestamp(struct wl_client *client, struct wl_resou
         return;
     }
     WmwlSurface *s = t->surface;
-    uint32_t ts_err = wmwl_commit_timestamp_error(
-        s->timestamp_pending ? 1u : 0u, tv_nsec);
-    if (ts_err == COMMIT_TS_INVALID) {
+    SurfaceExtState ext;
+    surface_ext_state_load(s, &ext);
+    uint32_t ts_action = wmwl_surface_ext_timestamp_step(
+        &ext, tv_sec_hi, tv_sec_lo, tv_nsec);
+    surface_ext_state_store(s, &ext);
+    if ((ts_action & EXT_TS_INVALID) != 0u) {
         wl_resource_post_error(res, WP_COMMIT_TIMER_V1_ERROR_INVALID_TIMESTAMP,
                                "tv_nsec out of range");
         return;
     }
-    if (ts_err == COMMIT_TS_EXISTS) {
+    if ((ts_action & EXT_TS_EXISTS) != 0u) {
         wl_resource_post_error(res, WP_COMMIT_TIMER_V1_ERROR_TIMESTAMP_EXISTS,
                                "timestamp already exists on the surface");
         return;
     }
-    s->pending_deadline = wmwl_commit_timestamp_ns(tv_sec_hi, tv_sec_lo, tv_nsec);
-    s->timestamp_pending = 1;
 }
 
 static const struct wp_commit_timer_v1_interface commit_timer_impl = {
@@ -825,7 +972,7 @@ static void tearing_set_hint(struct wl_client *client, struct wl_resource *res, 
     s->tearing_hint = hint;
     /* The hint is honored coarsely: an async request disables presentation
      * pacing for the scene until the next hint arrives. */
-    g_host.tearing_async = hint == WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC;
+    g_host.tearing_async = wmwl_tearing_hint_async(hint) != 0u ? 1 : 0;
 }
 
 static const struct wp_tearing_control_v1_interface tearing_impl = {
@@ -1006,30 +1153,83 @@ static void dialog_bind(struct wl_client *client, void *data, uint32_t version, 
 /* xdg-foreign v1/v2                                                          */
 /* ------------------------------------------------------------------------- */
 
-typedef struct WmwlForeignExport {
+typedef struct WmwlForeignExport WmwlForeignExport;
+typedef struct WmwlForeignImport WmwlForeignImport;
+
+struct WmwlForeignExport {
     struct wl_list link;
     char handle[64];
-    uint32_t surface_id;
-} WmwlForeignExport;
+    ForeignExportState state;
+    WmwlSurface *surface;
+    struct wl_resource *resource;
+};
+
+struct WmwlForeignImport {
+    struct wl_list link;
+    struct wl_resource *resource;
+    WmwlForeignExport *export;
+    ForeignImportState state;
+};
 
 static uint32_t foreign_handle_counter;
 
-static const char *foreign_export(WmwlHost *h, uint32_t surface_id) {
+static void foreign_import_send_destroyed(struct wl_resource *res, uint32_t version) {
+    if (version >= 2u) zxdg_imported_v2_send_destroyed(res);
+    else zxdg_imported_v1_send_destroyed(res);
+}
+
+static void foreign_revoke_export(WmwlHost *h, WmwlForeignExport *e, uint32_t event) {
+    if (e == NULL) return;
+    uint32_t actions = wmwl_foreign_export_step(&e->state, event);
+    if ((actions & FOREIGN_EXPORT_ACT_NOTIFY_IMPORTS) != 0u) {
+        WmwlForeignImport *imp, *tmp;
+        wl_list_for_each_safe(imp, tmp, &h->foreign_imports, link) {
+            if (imp->export != e) continue;
+            imp->export = NULL;
+            uint32_t iact = wmwl_foreign_import_step(
+                &imp->state, FOREIGN_IMPORT_EV_SOURCE_INVALIDATED, 0u);
+            if ((iact & FOREIGN_IMPORT_ACT_SEND_DESTROYED) != 0u) {
+                foreign_import_send_destroyed(imp->resource, imp->state.version);
+            }
+        }
+    }
+    if ((actions & FOREIGN_EXPORT_ACT_REVOKE) != 0u) {
+        if (e->resource != NULL) wl_resource_set_user_data(e->resource, NULL);
+        wl_list_remove(&e->link);
+        free(e);
+    }
+}
+
+static void foreign_surface_gone(WmwlSurface *s) {
+    if (s == NULL || s->host == NULL) return;
+    WmwlForeignExport *e, *tmp;
+    wl_list_for_each_safe(e, tmp, &s->host->foreign_exports, link) {
+        if (e->surface == s) {
+            foreign_revoke_export(s->host, e, FOREIGN_EXPORT_EV_SURFACE_GONE);
+        }
+    }
+}
+
+static WmwlForeignExport *foreign_lookup(WmwlHost *h, const char *handle) {
+    if (handle == NULL) return NULL;
+    WmwlForeignExport *e;
+    wl_list_for_each(e, &h->foreign_exports, link) {
+        if (e->state.phase != FOREIGN_EXPORT_LIVE) continue;
+        if (strcmp(e->handle, handle) == 0) return e;
+    }
+    return NULL;
+}
+
+static WmwlForeignExport *foreign_export_add(WmwlHost *h, struct wl_resource *r,
+                                             WmwlSurface *s) {
     WmwlForeignExport *e = calloc(1, sizeof *e);
     if (e == NULL) return NULL;
     snprintf(e->handle, sizeof e->handle, "instantwm-%u", ++foreign_handle_counter);
-    e->surface_id = surface_id;
+    e->resource = r;
+    e->surface = s;
+    wmwl_foreign_export_init(&e->state, s != NULL ? s->id : 0u);
     wl_list_insert(&h->foreign_exports, &e->link);
-    return e->handle;
-}
-
-static uint32_t foreign_lookup(WmwlHost *h, const char *handle) {
-    if (handle == NULL) return 0;
-    WmwlForeignExport *e;
-    wl_list_for_each(e, &h->foreign_exports, link) {
-        if (strcmp(e->handle, handle) == 0) return e->surface_id;
-    }
-    return 0;
+    return e;
 }
 
 /* --- v1 --- */
@@ -1038,15 +1238,25 @@ static const struct zxdg_exported_v1_interface exported_v1_impl = {
     .destroy = wmwl_resource_release,
 };
 
+static void exported_v1_resource_destroy(struct wl_resource *res) {
+    WmwlForeignExport *e = wl_resource_get_user_data(res);
+    if (e == NULL) return;
+    foreign_revoke_export(&g_host, e, FOREIGN_EXPORT_EV_DESTROY);
+}
+
 static void foreign_exporter_v1_export(struct wl_client *client, struct wl_resource *res,
                                        uint32_t id, struct wl_resource *surface) {
     (void)res;
     WmwlSurface *s = wl_resource_get_user_data(surface);
     struct wl_resource *r = wl_resource_create(client, &zxdg_exported_v1_interface, 1, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
-    wl_resource_set_implementation(r, &exported_v1_impl, NULL, NULL);
-    const char *handle = foreign_export(&g_host, s != NULL ? s->id : 0u);
-    if (handle != NULL) zxdg_exported_v1_send_handle(r, handle);
+    WmwlForeignExport *e = foreign_export_add(&g_host, r, s);
+    if (e == NULL) {
+        wl_resource_set_implementation(r, &exported_v1_impl, NULL, NULL);
+        return;
+    }
+    wl_resource_set_implementation(r, &exported_v1_impl, e, exported_v1_resource_destroy);
+    zxdg_exported_v1_send_handle(r, e->handle);
 }
 
 static const struct zxdg_exporter_v1_interface exporter_v1_impl = {
@@ -1054,17 +1264,25 @@ static const struct zxdg_exporter_v1_interface exporter_v1_impl = {
     .export = foreign_exporter_v1_export,
 };
 
-static void foreign_imported_v1_set_parent(struct wl_client *client, struct wl_resource *res,
-                                           struct wl_resource *surface) {
-    (void)client;
+static void foreign_import_set_parent_common(struct wl_resource *res,
+                                             struct wl_resource *surface) {
+    WmwlForeignImport *imp = wl_resource_get_user_data(res);
+    if (imp == NULL) return;
     WmwlSurface *s = wl_resource_get_user_data(surface);
-    uint32_t *parent = wl_resource_get_user_data(res);
-    if (s == NULL || parent == NULL || *parent == 0u) return;
-    s->parent_id = *parent;
+    uint32_t actions = wmwl_foreign_import_step(
+        &imp->state, FOREIGN_IMPORT_EV_SET_PARENT, s != NULL ? 1u : 0u);
+    if ((actions & FOREIGN_IMPORT_ACT_SET_PARENT) == 0u || s == NULL) return;
+    s->parent_id = imp->state.parent_id;
     WmwlEvent ev = event_new(WM_EVENT_PROPERTY_NOTIFY, s->id);
     ev.mode = WM_PROP_ID_PARENT;
     push_event(s->host, ev);
     mark_dirty(s->host);
+}
+
+static void foreign_imported_v1_set_parent(struct wl_client *client, struct wl_resource *res,
+                                           struct wl_resource *surface) {
+    (void)client;
+    foreign_import_set_parent_common(res, surface);
 }
 
 static const struct zxdg_imported_v1_interface imported_v1_impl = {
@@ -1072,10 +1290,30 @@ static const struct zxdg_imported_v1_interface imported_v1_impl = {
     .set_parent_of = foreign_imported_v1_set_parent,
 };
 
-static void imported_v1_resource_destroy(struct wl_resource *res) {
-    uint32_t *p = wl_resource_get_user_data(res);
-    if (p != NULL) zxdg_imported_v1_send_destroyed(res);
-    free(p);
+static void imported_resource_destroy(struct wl_resource *res) {
+    WmwlForeignImport *imp = wl_resource_get_user_data(res);
+    if (imp == NULL) return;
+    uint32_t actions = wmwl_foreign_import_step(
+        &imp->state, FOREIGN_IMPORT_EV_CLIENT_DESTROY, 0u);
+    if ((actions & FOREIGN_IMPORT_ACT_SEND_DESTROYED) != 0u) {
+        foreign_import_send_destroyed(res, imp->state.version);
+    }
+    wl_list_remove(&imp->link);
+    free(imp);
+}
+
+static WmwlForeignImport *foreign_import_add(WmwlHost *h, struct wl_resource *r,
+                                             uint32_t version, const char *handle,
+                                             uint32_t *actions) {
+    WmwlForeignExport *e = foreign_lookup(h, handle);
+    WmwlForeignImport *imp = calloc(1, sizeof *imp);
+    if (imp == NULL) return NULL;
+    imp->resource = r;
+    imp->export = e;
+    uint32_t parent = e != NULL ? e->state.surface_id : 0u;
+    *actions = wmwl_foreign_import_create(&imp->state, version, parent);
+    wl_list_insert(&h->foreign_imports, &imp->link);
+    return imp;
 }
 
 static void foreign_importer_v1_import(struct wl_client *client, struct wl_resource *res,
@@ -1083,17 +1321,12 @@ static void foreign_importer_v1_import(struct wl_client *client, struct wl_resou
     (void)res;
     struct wl_resource *r = wl_resource_create(client, &zxdg_imported_v1_interface, 1, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
-    uint32_t parent = foreign_lookup(&g_host, handle);
-    if (parent == 0u) {
-        /* Unknown handle: v1 has no error code, so the imported object stays
-         * inert (set_parent_of ignores it). */
-        wl_resource_set_implementation(r, &imported_v1_impl, NULL, NULL);
-        return;
-    }
-    uint32_t *slot = malloc(sizeof *slot);
-    if (slot == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
-    *slot = parent;
-    wl_resource_set_implementation(r, &imported_v1_impl, slot, imported_v1_resource_destroy);
+    uint32_t actions = FOREIGN_IMPORT_ACT_NONE;
+    WmwlForeignImport *imp = foreign_import_add(&g_host, r, 1u, handle, &actions);
+    if (imp == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    /* Unknown handle: v1 has no error code, so the imported object stays
+     * inert (set_parent_of ignores it). */
+    wl_resource_set_implementation(r, &imported_v1_impl, imp, imported_resource_destroy);
 }
 
 static const struct zxdg_importer_v1_interface importer_v1_impl = {
@@ -1107,15 +1340,25 @@ static const struct zxdg_exported_v2_interface exported_v2_impl = {
     .destroy = wmwl_resource_release,
 };
 
+static void exported_v2_resource_destroy(struct wl_resource *res) {
+    WmwlForeignExport *e = wl_resource_get_user_data(res);
+    if (e == NULL) return;
+    foreign_revoke_export(&g_host, e, FOREIGN_EXPORT_EV_DESTROY);
+}
+
 static void foreign_exporter_v2_export(struct wl_client *client, struct wl_resource *res,
                                        uint32_t id, struct wl_resource *surface) {
     (void)res;
     WmwlSurface *s = wl_resource_get_user_data(surface);
     struct wl_resource *r = wl_resource_create(client, &zxdg_exported_v2_interface, 1, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
-    wl_resource_set_implementation(r, &exported_v2_impl, NULL, NULL);
-    const char *handle = foreign_export(&g_host, s != NULL ? s->id : 0u);
-    if (handle != NULL) zxdg_exported_v2_send_handle(r, handle);
+    WmwlForeignExport *e = foreign_export_add(&g_host, r, s);
+    if (e == NULL) {
+        wl_resource_set_implementation(r, &exported_v2_impl, NULL, NULL);
+        return;
+    }
+    wl_resource_set_implementation(r, &exported_v2_impl, e, exported_v2_resource_destroy);
+    zxdg_exported_v2_send_handle(r, e->handle);
 }
 
 static const struct zxdg_exporter_v2_interface exporter_v2_impl = {
@@ -1126,14 +1369,7 @@ static const struct zxdg_exporter_v2_interface exporter_v2_impl = {
 static void foreign_imported_v2_set_parent(struct wl_client *client, struct wl_resource *res,
                                            struct wl_resource *surface) {
     (void)client;
-    WmwlSurface *s = wl_resource_get_user_data(surface);
-    uint32_t *parent = wl_resource_get_user_data(res);
-    if (s == NULL || parent == NULL || *parent == 0u) return;
-    s->parent_id = *parent;
-    WmwlEvent ev = event_new(WM_EVENT_PROPERTY_NOTIFY, s->id);
-    ev.mode = WM_PROP_ID_PARENT;
-    push_event(s->host, ev);
-    mark_dirty(s->host);
+    foreign_import_set_parent_common(res, surface);
 }
 
 static const struct zxdg_imported_v2_interface imported_v2_impl = {
@@ -1141,26 +1377,17 @@ static const struct zxdg_imported_v2_interface imported_v2_impl = {
     .set_parent_of = foreign_imported_v2_set_parent,
 };
 
-static void imported_v2_resource_destroy(struct wl_resource *res) {
-    uint32_t *p = wl_resource_get_user_data(res);
-    if (p != NULL) zxdg_imported_v2_send_destroyed(res);
-    free(p);
-}
-
 static void foreign_importer_v2_import(struct wl_client *client, struct wl_resource *res,
                                        uint32_t id, const char *handle) {
     struct wl_resource *r = wl_resource_create(client, &zxdg_imported_v2_interface, 1, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
-    uint32_t parent = foreign_lookup(&g_host, handle);
-    if (parent == 0u) {
+    uint32_t actions = FOREIGN_IMPORT_ACT_NONE;
+    WmwlForeignImport *imp = foreign_import_add(&g_host, r, 2u, handle, &actions);
+    if (imp == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    if ((actions & FOREIGN_IMPORT_ACT_ERROR_INVALID_SURFACE) != 0u) {
         wl_resource_post_error(res, ZXDG_IMPORTED_V2_ERROR_INVALID_SURFACE, "unknown handle");
-        wl_resource_set_implementation(r, &imported_v2_impl, NULL, NULL);
-        return;
     }
-    uint32_t *slot = malloc(sizeof *slot);
-    if (slot == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
-    *slot = parent;
-    wl_resource_set_implementation(r, &imported_v2_impl, slot, imported_v2_resource_destroy);
+    wl_resource_set_implementation(r, &imported_v2_impl, imp, imported_resource_destroy);
 }
 
 static const struct zxdg_importer_v2_interface importer_v2_impl = {
@@ -1189,14 +1416,9 @@ typedef struct WmwlToplevelDrag {
     struct wl_resource *manager_res;
     WmwlDataSource *source;
     WmwlSurface *toplevel;
-    int32_t offset_x, offset_y;
-    int started;
-    int ended;
-    /* WM handshake: notified start, acknowledged mode (0 host direct,
-     * 1 floating WM drag, 2 tiled WM drag) and terminal event sent. */
-    int wm_notified;
-    int wm_ack;
-    int wm_finished;
+    /* Protocol state and WM handshake fields live in Blood; wm_acked separates
+     * the requested host-direct mode 0 from an unacknowledged notification. */
+    ToplevelDragState state;
 } WmwlToplevelDrag;
 
 #define WM_XDG_DRAG_START_DIRECTION 0x100u
@@ -1242,24 +1464,31 @@ static WmwlToplevelDrag *toplevel_drag_for_source(WmwlDataSource *src) {
     return NULL;
 }
 
-static void toplevel_drag_clear_toplevel(WmwlToplevelDrag *drag) {
+static void toplevel_drag_apply_actions(WmwlToplevelDrag *drag, WmwlHost *h,
+                                        uint32_t actions) {
+    WmwlHost *host = h != NULL ? h
+        : (drag->toplevel != NULL ? drag->toplevel->host : NULL);
     /* Losing the attached toplevel (unmap/destroy/source loss) while a WM
      * drag is active cancels the runtime capture instead of committing it. */
-    if (drag->toplevel != NULL && drag->wm_notified && !drag->wm_finished) {
-        WmwlHost *h = drag->toplevel->host;
-        if (h != NULL)
-            toplevel_drag_push_release(h, drag->toplevel->id, WM_XDG_DRAG_CANCEL_CODE);
-        drag->wm_finished = 1;
+    if ((actions & DRAG_ACT_CANCEL) != 0u && drag->toplevel != NULL && host != NULL) {
+        toplevel_drag_push_release(host, drag->toplevel->id, WM_XDG_DRAG_CANCEL_CODE);
     }
-    drag->toplevel = NULL;
-    drag->offset_x = 0;
-    drag->offset_y = 0;
+    if ((actions & DRAG_ACT_DROP) != 0u && drag->toplevel != NULL && host != NULL) {
+        toplevel_drag_push_release(host, drag->toplevel->id, WM_XDG_DRAG_DROP_CODE);
+    }
+    if ((actions & DRAG_ACT_CLEARED) != 0u) {
+        drag->toplevel = NULL;
+    }
 }
 
 static void toplevel_drag_resource_destroy(struct wl_resource *res) {
     WmwlToplevelDrag *drag = wl_resource_get_user_data(res);
     if (drag == NULL) return;
-    if (drag->source != NULL) drag->source->drag_reserved = 0;
+    uint32_t actions = wmwl_toplevel_drag_step(
+        &drag->state, DRAG_EV_RESOURCE_DESTROY, 0, 0, 0);
+    if ((actions & DRAG_ACT_UNRESERVE) != 0u && drag->source != NULL) {
+        drag->source->drag_reserved = 0;
+    }
     wl_list_remove(&drag->link);
     free(drag);
 }
@@ -1268,17 +1497,16 @@ static void toplevel_drag_destroy_req(struct wl_client *client, struct wl_resour
     (void)client;
     WmwlToplevelDrag *drag = wl_resource_get_user_data(res);
     if (drag == NULL) { wl_resource_destroy(res); return; }
-    if (drag->source != NULL && !drag->ended) {
-        WmwlHost *h = &g_host;
-        int active = drag->started && h->drag_active && h->drag_source == drag->source;
-        if (!drag->started || active) {
-            wl_resource_post_error(res, XDG_TOPLEVEL_DRAG_V1_ERROR_ONGOING_DRAG,
-                                   "drag has not ended");
-            return;
-        }
-        drag->ended = 1;
-        toplevel_drag_clear_toplevel(drag);
+    WmwlHost *h = &g_host;
+    int active_match = h->drag_active && h->drag_source == drag->source ? 1 : 0;
+    uint32_t actions = wmwl_toplevel_drag_step(
+        &drag->state, DRAG_EV_DESTROY, active_match, 0, 0);
+    if ((actions & DRAG_ACT_ERR_ONGOING) != 0u) {
+        wl_resource_post_error(res, XDG_TOPLEVEL_DRAG_V1_ERROR_ONGOING_DRAG,
+                               "drag has not ended");
+        return;
     }
+    toplevel_drag_apply_actions(drag, h, actions);
     wl_resource_destroy(res);
 }
 
@@ -1287,17 +1515,20 @@ static void toplevel_drag_attach(struct wl_client *client, struct wl_resource *r
     (void)client;
     WmwlToplevelDrag *drag = wl_resource_get_user_data(res);
     if (drag == NULL) return;
-    if (drag->toplevel != NULL) {
+    WmwlSurface *s = wl_resource_get_user_data(toplevel);
+    int target_valid = s != NULL && s->xdg_toplevel == toplevel &&
+        s->role == WM_ROLE_TOPLEVEL ? 1 : 0;
+    uint32_t actions = wmwl_toplevel_drag_step(
+        &drag->state, DRAG_EV_ATTACH, target_valid, x_offset, y_offset);
+    if ((actions & DRAG_ACT_ERR_ATTACHED) != 0u) {
         wl_resource_post_error(res, XDG_TOPLEVEL_DRAG_V1_ERROR_TOPLEVEL_ATTACHED,
                                "valid toplevel already attached");
         return;
     }
-    WmwlSurface *s = wl_resource_get_user_data(toplevel);
-    if (s == NULL || s->xdg_toplevel != toplevel || s->role != WM_ROLE_TOPLEVEL) return;
-    drag->toplevel = s;
-    drag->offset_x = x_offset;
-    drag->offset_y = y_offset;
-    toplevel_drag_sync(&g_host);
+    if ((actions & DRAG_ACT_ATTACHED) != 0u) {
+        drag->toplevel = s;
+        toplevel_drag_sync(&g_host);
+    }
 }
 
 static const struct xdg_toplevel_drag_v1_interface toplevel_drag_impl = {
@@ -1318,9 +1549,16 @@ static void toplevel_drag_manager_get(struct wl_client *client, struct wl_resour
     WmwlHost *h = &g_host;
     toplevel_drags_ensure();
     WmwlDataSource *src = data_source != NULL ? wl_resource_get_user_data(data_source) : NULL;
-    if (src == NULL || src->resource == NULL || src->primary || src->kind != WM_DATA_WL
-        || src->drag_reserved || h->selection_source == src || h->primary_source == src
-        || (h->drag_active && h->drag_source == src)) {
+    uint32_t valid = wmwl_toplevel_drag_source_valid(
+        src != NULL ? 1u : 0u,
+        src != NULL && src->resource != NULL ? 1u : 0u,
+        src != NULL && src->primary ? 1u : 0u,
+        src != NULL && src->kind == WM_DATA_WL ? 1u : 0u,
+        src != NULL && src->drag_reserved ? 1u : 0u,
+        src != NULL && h->selection_source == src ? 1u : 0u,
+        src != NULL && h->primary_source == src ? 1u : 0u,
+        src != NULL && h->drag_active && h->drag_source == src ? 1u : 0u);
+    if (valid == 0u) {
         wl_resource_post_error(res, XDG_TOPLEVEL_DRAG_MANAGER_V1_ERROR_INVALID_SOURCE,
                                "data_source cannot be used for a toplevel drag");
         return;
@@ -1333,6 +1571,7 @@ static void toplevel_drag_manager_get(struct wl_client *client, struct wl_resour
     drag->resource = r;
     drag->manager_res = res;
     drag->source = src;
+    wmwl_toplevel_drag_init(&drag->state);
     src->drag_reserved = 1;
     wl_list_insert(g_toplevel_drags.prev, &drag->link);
     wl_resource_set_implementation(r, &toplevel_drag_impl, drag, toplevel_drag_resource_destroy);
@@ -1371,7 +1610,10 @@ void toplevel_drag_surface_unmapped(WmwlSurface *s) {
     if (s == NULL || !g_toplevel_drags_ready) return;
     WmwlToplevelDrag *drag;
     wl_list_for_each(drag, &g_toplevel_drags, link) {
-        if (drag->toplevel == s) toplevel_drag_clear_toplevel(drag);
+        if (drag->toplevel != s) continue;
+        uint32_t actions = wmwl_toplevel_drag_step(
+            &drag->state, DRAG_EV_SURFACE_UNMAPPED, 0, 0, 0);
+        toplevel_drag_apply_actions(drag, s->host, actions);
     }
 }
 
@@ -1380,32 +1622,26 @@ void toplevel_drag_source_gone(WmwlDataSource *src) {
     WmwlToplevelDrag *drag;
     wl_list_for_each(drag, &g_toplevel_drags, link) {
         if (drag->source != src) continue;
+        uint32_t actions = wmwl_toplevel_drag_step(
+            &drag->state, DRAG_EV_SOURCE_GONE, 0, 0, 0);
+        toplevel_drag_apply_actions(drag, NULL, actions);
         drag->source = NULL;
-        drag->ended = 1;
-        toplevel_drag_clear_toplevel(drag);
     }
 }
 
 void toplevel_drag_drag_started(WmwlHost *h, WmwlDataSource *src) {
     WmwlToplevelDrag *drag = toplevel_drag_for_source(src);
     if (drag == NULL) return;
-    drag->started = 1;
-    drag->ended = 0;
-    drag->wm_notified = 0;
-    drag->wm_ack = 0;
-    drag->wm_finished = 0;
+    (void)wmwl_toplevel_drag_step(&drag->state, DRAG_EV_STARTED, 0, 0, 0);
     toplevel_drag_sync(h);
 }
 
 void toplevel_drag_drag_ended(WmwlHost *h, WmwlDataSource *src) {
     WmwlToplevelDrag *drag = toplevel_drag_for_source(src);
     if (drag == NULL) return;
-    if (h != NULL && drag->toplevel != NULL && drag->wm_notified && !drag->wm_finished) {
-        toplevel_drag_push_release(h, drag->toplevel->id, WM_XDG_DRAG_DROP_CODE);
-        drag->wm_finished = 1;
-    }
-    drag->ended = 1;
-    toplevel_drag_clear_toplevel(drag);
+    uint32_t actions = wmwl_toplevel_drag_step(
+        &drag->state, DRAG_EV_ENDED, 0, 0, 0);
+    toplevel_drag_apply_actions(drag, h, actions);
 }
 
 void toplevel_drag_sync(WmwlHost *h) {
@@ -1414,33 +1650,30 @@ void toplevel_drag_sync(WmwlHost *h) {
     wl_list_for_each(drag, &g_toplevel_drags, link) {
         if (drag->source == NULL) continue;
         int active = h->drag_active && h->drag_source == drag->source;
-        if (active && !drag->started) drag->started = 1;
-        if (drag->started && !active && !drag->ended) {
-            drag->ended = 1;
-            toplevel_drag_clear_toplevel(drag);
-            continue;
-        }
-        if (!active || drag->ended || drag->toplevel == NULL) continue;
         WmwlSurface *s = drag->toplevel;
-        if (!s->wm_mapped || s->xdg_toplevel == NULL || s->role != WM_ROLE_TOPLEVEL) continue;
-        if (h->toplevel_drag_wm_enabled && !drag->wm_notified) {
+        int ready = s != NULL && s->wm_mapped && s->xdg_toplevel != NULL &&
+            s->role == WM_ROLE_TOPLEVEL ? 1 : 0;
+        uint32_t actions = wmwl_toplevel_drag_step(
+            &drag->state, DRAG_EV_SYNC, active ? 1 : 0,
+            h->toplevel_drag_wm_enabled ? 1 : 0, ready);
+        toplevel_drag_apply_actions(drag, h, actions);
+        if ((actions & DRAG_ACT_NOTIFY) != 0u && s != NULL) {
             /* Ask Blood to own the drag before touching geometry. During the
              * round-trip the surface stays where the WM model placed it. */
-            drag->wm_notified = 1;
-            drag->wm_ack = 0;
-            toplevel_drag_push_move_event(h, s->id, drag->offset_x, drag->offset_y);
+            toplevel_drag_push_move_event(h, s->id,
+                drag->state.offset_x, drag->state.offset_y);
             continue;
         }
-        if (h->toplevel_drag_wm_enabled && drag->wm_notified && drag->wm_ack == 0)
-            continue;
-        if (drag->wm_ack == 1)
-            continue; /* WM float drag drives geometry through Configure */
-        int32_t nx = (int32_t)h->pointer_x - drag->offset_x;
-        int32_t ny = (int32_t)h->pointer_y - drag->offset_y;
-        if (s->sx != nx || s->sy != ny) {
-            s->sx = nx;
-            s->sy = ny;
-            mark_dirty(h);
+        if ((actions & DRAG_ACT_MOVE) != 0u && s != NULL) {
+            ToplevelDragPosition pos;
+            wmwl_toplevel_drag_target_position(drag->state.offset_x,
+                drag->state.offset_y, (int32_t)h->pointer_x,
+                (int32_t)h->pointer_y, &pos);
+            if (s->sx != pos.x || s->sy != pos.y) {
+                s->sx = pos.x;
+                s->sy = pos.y;
+                mark_dirty(h);
+            }
         }
     }
 }
@@ -1458,9 +1691,9 @@ int32_t wmwl_toplevel_drag_ack(uint64_t handle, int32_t mode) {
     int found = 0;
     WmwlToplevelDrag *drag;
     wl_list_for_each(drag, &g_toplevel_drags, link) {
-        if (!drag->wm_notified || drag->wm_finished || drag->toplevel == NULL) continue;
-        drag->wm_ack = mode;
-        found = 1;
+        uint32_t actions = wmwl_toplevel_drag_step(
+            &drag->state, DRAG_EV_ACK, mode, 0, 0);
+        if ((actions & DRAG_ACT_ACK_FOUND) != 0u) found = 1;
     }
     if (found && mode == 0) toplevel_drag_sync(h);
     return found;
@@ -1471,8 +1704,9 @@ int toplevel_drag_surface_excluded(WmwlHost *h, WmwlSurface *s) {
     while (s->role == WM_ROLE_SUBSURFACE && s->parent != NULL) s = s->parent;
     WmwlToplevelDrag *drag;
     wl_list_for_each(drag, &g_toplevel_drags, link) {
-        if (drag->toplevel != s || drag->source == NULL || drag->ended) continue;
-        if (h->drag_active && h->drag_source == drag->source) return 1;
+        if (drag->toplevel != s) continue;
+        uint32_t active = h->drag_active && h->drag_source == drag->source ? 1u : 0u;
+        if (wmwl_toplevel_drag_excluded(&drag->state, active) != 0u) return 1;
     }
     return 0;
 }

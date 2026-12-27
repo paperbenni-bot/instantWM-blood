@@ -760,6 +760,7 @@ static void host_reset(WmwlHost *h) {
     wl_list_init(&h->copy_frames);
     wl_list_init(&h->xdg_outputs);
     wl_list_init(&h->foreign_exports);
+    wl_list_init(&h->foreign_imports);
     wl_list_init(&h->foreign_managers);
     wl_list_init(&h->foreign_handles);
     wl_list_init(&h->output_heads);
