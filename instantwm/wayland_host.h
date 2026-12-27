@@ -1557,6 +1557,10 @@ typedef uint32_t (*WmwlModsMaskFn)(uint32_t shift, uint32_t caps, uint32_t ctrl,
 typedef uint32_t (*WmwlLockFocusFn)(uint32_t locked, uint32_t lock_surface, uint32_t requested);
 typedef uint32_t (*WmwlPopupMemberFn)(uint32_t grab_idx, uint32_t target_idx,
                                       const WmwlPopupNode *nodes, size_t nodes_len);
+typedef uint32_t (*WmwlConfigureTrackFn)(uint32_t *pending, size_t capacity,
+                                         uint32_t count, uint32_t serial);
+typedef int32_t (*WmwlConfigureConsumeFn)(uint32_t *pending, size_t capacity,
+                                          uint32_t count, uint32_t serial);
 typedef uint64_t (*WmwlSelectionStepFn)(uint32_t owner, uint32_t ev);
 typedef uint64_t (*WmwlSelectionOwnerFn)(uint32_t owner, uint32_t ev, uint32_t primary);
 typedef uint32_t (*WmwlSelectionReceivesFn)(uint32_t primary, uint32_t kind);
@@ -1574,6 +1578,8 @@ extern WmwlCursorNameFn g_wmwl_cursor_name;
 extern WmwlModsMaskFn g_wmwl_mods_mask;
 extern WmwlLockFocusFn g_wmwl_lock_focus;
 extern WmwlPopupMemberFn g_wmwl_popup_member;
+extern WmwlConfigureTrackFn g_wmwl_configure_track;
+extern WmwlConfigureConsumeFn g_wmwl_configure_consume;
 extern WmwlSelectionStepFn g_wmwl_selection_step;
 extern WmwlSelectionOwnerFn g_wmwl_selection_owner_step;
 extern WmwlSelectionReceivesFn g_wmwl_selection_device_receives;
@@ -1587,6 +1593,7 @@ void wmwl_set_cursor_hooks(WmwlCursorShapeFn shape, WmwlCursorKindFn kind,
 void wmwl_set_mod_hooks(WmwlModsMaskFn mods);
 void wmwl_set_lock_hooks(WmwlLockFocusFn lock);
 void wmwl_set_popup_hooks(WmwlPopupMemberFn popup);
+void wmwl_set_configure_hooks(WmwlConfigureTrackFn track, WmwlConfigureConsumeFn consume);
 void wmwl_set_selection_hooks(WmwlSelectionStepFn step, WmwlSelectionOwnerFn owner,
                               WmwlSelectionReceivesFn receives, WmwlSelectionMimeFn mime,
                               WmwlDndFocusFn dnd_focus, WmwlDndDropFn dnd_drop);

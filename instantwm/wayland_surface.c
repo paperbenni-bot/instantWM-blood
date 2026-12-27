@@ -606,25 +606,56 @@ void layer_surface_configure_send(WmwlSurface *s) {
     s->layer_configured = 1;
 }
 
+WmwlConfigureTrackFn g_wmwl_configure_track = NULL;
+WmwlConfigureConsumeFn g_wmwl_configure_consume = NULL;
+
+void wmwl_set_configure_hooks(WmwlConfigureTrackFn track, WmwlConfigureConsumeFn consume) {
+    g_wmwl_configure_track = track;
+    g_wmwl_configure_consume = consume;
+}
+
+static int configure_serials_reserve(WmwlSurface *s) {
+    if (s->configure_serial_count < s->configure_serial_capacity) return 1;
+    int cap = s->configure_serial_capacity > 0 ? s->configure_serial_capacity * 2 : 16;
+    uint32_t *next = realloc(s->configure_serials, (size_t)cap * sizeof *next);
+    if (next == NULL) return 0;
+    s->configure_serials = next;
+    s->configure_serial_capacity = cap;
+    return 1;
+}
+
 /* Remember the configure serials we actually sent until the client acks them.
- * A client may acknowledge pending configures in order or out of order, but
- * never a serial we did not send, and never the same serial twice. All sent
- * serials stay valid: discarding old unacked ones would turn a slow client's
- * valid ack into a protocol error and disconnect the whole client. */
+ * C owns the growable storage; Blood owns the tracking rules through the
+ * installed hook. The C fallback below keeps the same rules before hooks are
+ * installed. All sent serials stay valid: discarding old unacked ones would
+ * turn a slow client's valid ack into a protocol error and disconnect it. */
 void surface_track_configure(WmwlSurface *s, uint32_t serial) {
     if (s == NULL || serial == 0u) return;
-    if (s->configure_serial_count >= s->configure_serial_capacity) {
-        int cap = s->configure_serial_capacity > 0 ? s->configure_serial_capacity * 2 : 16;
-        uint32_t *next = realloc(s->configure_serials, (size_t)cap * sizeof *next);
-        if (next == NULL) return;
-        s->configure_serials = next;
-        s->configure_serial_capacity = cap;
+    if (!configure_serials_reserve(s)) return;
+    if (g_wmwl_configure_track != NULL) {
+        uint32_t n = g_wmwl_configure_track(s->configure_serials,
+                                            (size_t)s->configure_serial_capacity,
+                                            (uint32_t)s->configure_serial_count, serial);
+        if (n <= (uint32_t)s->configure_serial_capacity) {
+            s->configure_serial_count = (int)n;
+            return;
+        }
     }
     s->configure_serials[s->configure_serial_count++] = serial;
 }
 
 int surface_consume_configure_serial(WmwlSurface *s, uint32_t serial) {
     if (s == NULL || serial == 0u) return 0;
+    if (g_wmwl_configure_consume != NULL) {
+        int32_t n = g_wmwl_configure_consume(s->configure_serials,
+                                             (size_t)s->configure_serial_capacity,
+                                             (uint32_t)s->configure_serial_count, serial);
+        if (n == -1) return 0;
+        if (n >= 0 && n < s->configure_serial_count) {
+            s->configure_serial_count = (int)n;
+            return 1;
+        }
+    }
     for (int i = 0; i < s->configure_serial_count; i++) {
         if (s->configure_serials[i] != serial) continue;
         for (int j = i + 1; j < s->configure_serial_count; j++)
