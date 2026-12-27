@@ -139,6 +139,9 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `TextInputModel` | Pending/latched text input state, enable/disable/commit serials, focus/surface loss, input-method activate/deactivate/state/commit handshake, stale serials and grab ownership | Two surfaces, commit and done counters bounded at 2, two grab tokens; live pointers, string buffers, keymap fds and pixels stay in C |
 | `TextInputPeerModel` | Competing text inputs, focus switching/destruction, active handoff and unavailable input-method slot | Two text inputs, two surfaces, done bound 2; client/resource pointers and real event ordering stay in C |
 | `TextInputPopupModel` | Popup role conflict, role cleanup on destroy/surface loss, visibility/placement and rectangle decisions | One popup surface and seven context patterns; actual surface geometry writes and pixels stay in C |
+| `DataSelectionModel` | Clipboard/primary owner set, clear, replacement, source destruction, WM write/read and source read routing | Two source tokens, host-live assumed; live pointers, drag offers and wire sends stay C |
+| `DataOfferModel` | Drag offer accept, action negotiation, leave/drop end, source loss, finish and destroy-cancel checks | One offer, versions 2/3, finite action patterns; client lifetime and wire error timing stay C |
+| `DataDeliveryModel` | Device bind plans, focus/refresh/excluded clipboard and primary delivery, WLR v1/v2 primary gate and stale destroyed device | One device slot, kinds 0..3, versions 1/2; live device lists and fd/wire sends stay C |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |

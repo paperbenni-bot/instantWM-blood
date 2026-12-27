@@ -159,6 +159,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/input_target.blood` | Effective keyboard focus target precedence | C peer: `wayland_input.c`; surface pointer lookup stays C |
 | `backend/window_policy.blood` | Wayland window props flag assembly | C peer: `wayland_window.c`; live surface/stack operations stay C |
 | `backend/text_input.blood` | Text-input pending/latched state, input-method handshake and popup placement | C peer: `wayland_text_input.c`; resources, string bytes, keymap fds and pixels stay C |
+| `backend/data_device.blood` | Data-device/primary-selection/drag-and-drop policy: owner/broadcast delivery, clipboard read/write, offer lifecycle, drag focus/drop, data-control binding and source cleanup | C peer: `wayland_data.c`; live resources, lists, fds and wire sends stay C |
 | `backend/raster_text.blood` | Shared UTF-8 decode, icon role and bounded font miss cache | Called by both rasterizers |
 | `backend/selection.blood` | X11<->Wayland clipboard ownership and Wayland selection/DnD policy + packed C hook codes | C peers: `wayland_data.c`, `wayland_xwayland.c` |
 | `backend/monitor_policy.blood` | `[monitors]` patch resolution, mode matching, mirror fit ladder, output layout/compaction | pure data decisions |
