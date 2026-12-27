@@ -142,6 +142,12 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `DataSelectionModel` | Clipboard/primary owner set, clear, replacement, source destruction, WM write/read and source read routing | Two source tokens, host-live assumed; live pointers, drag offers and wire sends stay C |
 | `DataOfferModel` | Drag offer accept, action negotiation, leave/drop end, source loss, finish and destroy-cancel checks | One offer, versions 2/3, finite action patterns; client lifetime and wire error timing stay C |
 | `DataDeliveryModel` | Device bind plans, focus/refresh/excluded clipboard and primary delivery, WLR v1/v2 primary gate and stale destroyed device | One device slot, kinds 0..3, versions 1/2; live device lists and fd/wire sends stay C |
+| `XdgSurfaceModel` | Role creation/conflicts, geometry pending/commit/invalid-size/reset, ack and configure-sent actions | One role slot and geometry patterns; parent roles and positioner validity are fixed patterns; live resources and wire errors stay C |
+| `XdgConfigureSerialModel` | Track, out-of-order consume, duplicate/stale/zero acks and configured flag | Two pending slots, serials 0..3; growable storage and wire events stay C |
+| `XdgToplevelRequestModel` | Parent/title/app-id/min/max/configure-record and configure-request actions | Fixed numeric patterns; string copies and events stay C |
+| `XdgToplevelConfigureModel` | Ordered fullscreen/maximized/activated/tiled states, usable-size gating, bounds/caps version gating | Five flags, layout bit, three sizes and versions 1/2/4/5; output bounds values stay C |
+| `XdgPositionerModel` | Size/anchor-rect/anchor/gravity/constraint validation and completeness | Default/valid vs invalid patterns; offset/reactive/parent fields direct-tested only |
+| `XdgPopupModel` | Configure/reposition checks, destroy/tree membership, grab serial/top/nested/restore/end transitions | Two nested popup tokens and fixed tables; live surface pointers, wire events and focus updates stay C |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |
