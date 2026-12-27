@@ -1,0 +1,295 @@
+namespace instantwm
+
+// DRM seat name, mode selection, plane selection, VT session state machine
+// and lid policy (pure).
+
+// ---------------------------------------------------------------------------
+// Seat name
+// ---------------------------------------------------------------------------
+
+/// Seat name for the session: $SEAT when set and non-empty, else "seat0"
+/// (Rust LibSeatSession::new uses the ambient seat).
+pub fn drm_seat_name(env: Option<str>) -> str {
+    match env {
+        .Some(name) => {
+            let trimmed = name.trim()
+            if trimmed.is_empty() { "seat0" } else { trimmed.clone() }
+        }
+        .None => "seat0",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modes
+// ---------------------------------------------------------------------------
+
+/// One advertised connector mode. `index` addresses the C mode table;
+/// `refresh_mhz` is milli-hertz (drmModeModeInfo.vrefresh * 1000).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct DrmMode {
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: u32,
+    pub preferred: bool,
+    pub index: u32,
+}
+
+pub fn DrmMode.area(m: DrmMode) -> i64 { m.width.to_i64() * m.height.to_i64() }
+
+pub fn DrmMode.refresh_hz(m: DrmMode) -> f64 { m.refresh_mhz.to_f64() / 1000.0 }
+
+/// Refresh equality within 0.1 Hz, the tolerance the Rust monitor policy
+/// uses (refresh_millihertz differs by rounding between EDID and config).
+pub fn drm_refresh_matches(a: u32, b: u32) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d < 100u32
+}
+
+/// Best mode of a connector: preferred flag first, then area, then refresh.
+/// Port of Rust best_connector_mode (a max_by over that tuple).
+pub fn drm_best_mode(modes: Vec<DrmMode>) -> Option<DrmMode> {
+    let best: Option<DrmMode> = .None
+    for m in modes.view_of() {
+        match best {
+            .Some(b) => {
+                let better = (m.preferred && !b.preferred)
+                    || (m.preferred == b.preferred && DrmMode.area(m) > DrmMode.area(b))
+                    || (m.preferred == b.preferred
+                        && DrmMode.area(m) == DrmMode.area(b)
+                        && m.refresh_mhz > b.refresh_mhz)
+                if better { best = .Some(m) }
+            }
+            .None => best = .Some(m),
+        }
+    }
+    best
+}
+
+/// Mode ladder for bringing a connector up:
+/// 1. the mode already in use when the connector still advertises it (no
+///    modeset needed, keeps the desktop stable across hotplug);
+/// 2. the largest mode matching the configured refresh within 0.1 Hz;
+/// 3. the preferred (EDID) mode;
+/// 4. the largest, fastest mode (drm_best_mode).
+/// `current`/`want_refresh_mhz` are empty when unknown.
+pub fn drm_pick_mode(
+    modes: Vec<DrmMode>, current: Option<DrmMode>, want_refresh_mhz: Option<u32>,
+) -> Option<DrmMode> {
+    match current {
+        .Some(c) => {
+            for m in modes.view_of() {
+                if m.width == c.width && m.height == c.height
+                    && drm_refresh_matches(m.refresh_mhz, c.refresh_mhz) {
+                    return .Some(m)
+                }
+            }
+        }
+        .None => {}
+    }
+    match want_refresh_mhz {
+        .Some(hz) => {
+            let best: Option<DrmMode> = .None
+            for m in modes.view_of() {
+                if !drm_refresh_matches(m.refresh_mhz, hz) { continue }
+                match best {
+                    .Some(b) => {
+                        if DrmMode.area(m) > DrmMode.area(b)
+                            || (DrmMode.area(m) == DrmMode.area(b)
+                                && m.refresh_mhz > b.refresh_mhz) {
+                            best = .Some(m)
+                        }
+                    }
+                    .None => best = .Some(m),
+                }
+            }
+            match best {
+                .Some(m) => return .Some(m),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let preferred: Vec<DrmMode> = []
+    for m in modes.view_of() {
+        if m.preferred { preferred.push(m) }
+    }
+    match drm_best_mode(preferred) {
+        .Some(m) => .Some(m),
+        .None => drm_best_mode(modes),
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Planes
+// ---------------------------------------------------------------------------
+
+/// Plane property support discovered through drmModeObjectGetProperties.
+/// `crtc_mask` is the DRM possible-CRTCs bitmask; formats are DRM fourcc codes.
+@derive(std.Eq, std.Show)
+pub struct DrmPlaneInfo {
+    pub id: u32,
+    pub primary: bool,
+    pub crtc_mask: u32,
+    pub formats: Vec<u32>,
+    pub rotation: bool,
+    pub zpos: bool,
+    pub in_formats: bool,
+}
+
+pub const DRM_PLANE_CAP_ROTATION: u64 = 1u64
+pub const DRM_PLANE_CAP_ZPOS: u64 = 2u64
+pub const DRM_PLANE_CAP_IN_FORMATS: u64 = 4u64
+
+/// DRM_FORMAT_XRGB8888 / ARGB8888 as little-endian fourcc values.
+pub const DRM_FORMAT_XRGB8888: u32 = 0x34325258u32
+pub const DRM_FORMAT_ARGB8888: u32 = 0x34325241u32
+
+pub fn drm_format_supported(formats: Vec<u32>, fourcc: u32) -> bool {
+    formats.contains(fourcc)
+}
+
+/// Capability bits recorded for a plane (rotation, zpos, IN_FORMATS).
+pub fn drm_plane_caps(plane: DrmPlaneInfo) -> u64 {
+    let caps = 0u64
+    if plane.rotation { caps = caps | DRM_PLANE_CAP_ROTATION }
+    if plane.zpos { caps = caps | DRM_PLANE_CAP_ZPOS }
+    if plane.in_formats { caps = caps | DRM_PLANE_CAP_IN_FORMATS }
+    caps
+}
+
+/// Primary plane for a CRTC: type PRIMARY, CRTC-compatible, and able to scan
+/// out XRGB8888 (the GBM surface format). Lowest id wins for determinism.
+///
+/// The primary-plane scanout optimization (putting a single fullscreen client
+/// buffer straight on the plane) is deliberately NOT implemented: every frame
+/// is composited by GL into the primary plane. Rotation/zpos/IN_FORMATS are
+/// only recorded through drm_plane_caps so the direct path can be added later
+/// without rediscovering properties.
+pub fn drm_pick_primary_plane(planes: Vec<DrmPlaneInfo>, crtc_index: u32) -> Option<DrmPlaneInfo> {
+    let bit = drm_crtc_bit(crtc_index)
+    let best: Option<DrmPlaneInfo> = .None
+    for p in planes.view_of() {
+        if !p.primary { continue }
+        if p.crtc_mask & bit == 0u32 { continue }
+        if !drm_format_supported(p.formats.clone(), DRM_FORMAT_XRGB8888) { continue }
+        match best.clone() {
+            .Some(b) => { if p.id < b.id { best = .Some(p.clone()) } }
+            .None => best = .Some(p.clone()),
+        }
+    }
+    best
+}
+
+/// `1 << n` without the shift overflow trap for n >= 32.
+pub fn drm_crtc_bit(n: u32) -> u32 {
+    if n >= 32u32 { 0u32 } else { 1u32 << n }
+}
+
+// ---------------------------------------------------------------------------
+// VT session state machine
+// ---------------------------------------------------------------------------
+
+pub const DRM_SESSION_EVENT_NONE: u32 = 0u32
+pub const DRM_SESSION_EVENT_PAUSE: u32 = 1u32
+pub const DRM_SESSION_EVENT_RESUME: u32 = 2u32
+pub const DRM_SESSION_EVENT_HOTPLUG: u32 = 3u32
+
+/// Batch session notifications. The KMS host owns per-output flip cookies.
+/// Reprobe dirties all realized heads, so resume needs no separate repaint.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct DrmSessionState {
+    pub active: bool,
+    pub needs_reprobe: bool,
+}
+
+pub fn DrmSessionState.new() -> DrmSessionState {
+    DrmSessionState { active: true, needs_reprobe: false }
+}
+
+pub fn DrmSessionState.step(mut session: DrmSessionState, kind: u32) {
+    if kind == DRM_SESSION_EVENT_PAUSE { session.active = false }
+    if kind == DRM_SESSION_EVENT_RESUME { session.active = true }
+    if kind == DRM_SESSION_EVENT_RESUME || kind == DRM_SESSION_EVENT_HOTPLUG {
+        session.needs_reprobe = true
+    }
+}
+
+/// Keep work pending while another VT owns KMS.
+pub fn DrmSessionState.take_reprobe(mut session: DrmSessionState) -> bool {
+    if !session.active || !session.needs_reprobe { return false }
+    session.needs_reprobe = false
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Lid policy
+// ---------------------------------------------------------------------------
+
+/// One output as the lid policy sees it.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct LidOutputEntry {
+    pub index: u32,
+    pub internal: bool,
+    pub enabled: bool,
+}
+
+/// Lid policy state. `saved_mask` remembers which outputs the policy disabled
+/// so opening the lid restores exactly that configuration.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct LidPolicyState {
+    pub closed: bool,
+    pub saved_mask: u32,
+}
+
+/// Outputs to disable/enable for this evaluation (bitmasks over indices).
+@derive(std.Eq, std.Show, std.Copy)
+pub struct LidPolicyAction {
+    pub disable_mask: u32,
+    pub enable_mask: u32,
+}
+
+pub fn LidPolicyState.new() -> LidPolicyState {
+    LidPolicyState { closed: false, saved_mask: 0u32 }
+}
+
+/// Record a lid transition. Returns whether the state changed (the caller
+/// only re-evaluates and repaints on a transition).
+pub fn LidPolicyState.set_closed(mut s: LidPolicyState, closed: bool) -> bool {
+    if s.closed == closed { return false }
+    s.closed = closed
+    true
+}
+
+/// Closed lid: disable every enabled internal output, remembering which ones
+/// so the open lid can restore them. External outputs are untouched (matching
+/// Rust LidOutputPolicy: closing always suppresses the panel). Open lid:
+/// re-enable exactly the saved set and forget it.
+pub fn LidPolicyState.evaluate(mut s: LidPolicyState, outputs: Vec<LidOutputEntry>) -> LidPolicyAction {
+    let disable = 0u32
+    let enable = 0u32
+    if s.closed {
+        for o in outputs.view_of() {
+            if !o.internal || !o.enabled { continue }
+            let bit = drm_crtc_bit(o.index)
+            if s.saved_mask & bit == 0u32 {
+                s.saved_mask = s.saved_mask | bit
+                disable = disable | bit
+            }
+        }
+    } else {
+        enable = s.saved_mask
+        s.saved_mask = 0u32
+    }
+    LidPolicyAction { disable_mask: disable, enable_mask: enable }
+}
+
+/// Aggregate one lid state across devices from bitmasks: -1 when no switch is
+/// known, otherwise 1 if any known switch is closed, else 0. Mirrors the loop
+/// in drm_lid_aggregate (wayland_drm.c).
+pub fn drm_lid_aggregate(known_mask: u32, closed_mask: u32) -> i32 {
+    if known_mask == 0u32 { -1i32 }
+    else if (closed_mask & known_mask) != 0u32 { 1i32 }
+    else { 0i32 }
+}
+

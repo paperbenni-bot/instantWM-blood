@@ -1,0 +1,614 @@
+namespace instantwm
+
+// X11 RandR configuration, host math mirrors and lid suppression state.
+
+// ---------------------------------------------------------------------------
+// RandR configuration helpers (pure mapping + host reads)
+// ---------------------------------------------------------------------------
+
+/// XCB_NONE for RandR ids (output/crtc/mode).
+pub const RANDR_NONE: u32 = 0xFFFFFFFFu32
+
+/// Every RandR output with its CRTC/mode ids (connected or not).
+pub fn x11_randr_outputs(handle: u64) -> Vec<WmRandrOutput> needs { XcbHost } {
+    let raw: [WmRandrOutput; 16] = [WmRandrOutput.zero(); 16]
+    let total = XcbHost.randr_outputs(handle, mut raw)
+    let out: Vec<WmRandrOutput> = []
+    let n = prop_len(total, 16u64)
+    let i: u64 = 0
+    while i < n {
+        out.push(raw[i])
+        i += 1
+    }
+    out
+}
+
+/// Advertised modes of one output.
+pub fn x11_output_modes(handle: u64, output: u32) -> Vec<WmModeInfo> needs { XcbHost } {
+    let raw: [WmModeInfo; 64] = [WmModeInfo.zero(); 64]
+    let total = XcbHost.output_modes(handle, output, mut raw)
+    let out: Vec<WmModeInfo> = []
+    let n = prop_len(total, 64u64)
+    let i: u64 = 0
+    while i < n {
+        out.push(raw[i])
+        i += 1
+    }
+    out
+}
+
+/// Active (else connected) outputs, falling back to the root screen, exactly
+/// like the Rust backend.
+pub fn x11_backend_outputs(handle: u64) -> Vec<BackendOutput> needs { XcbHost } {
+    let raw: [WmOutput; 16] = [WmOutput.zero(); 16]
+    let total = XcbHost.outputs(handle, mut raw)
+    let out: Vec<BackendOutput> = []
+    let n = prop_len(total, 16u64)
+    let i: u64 = 0
+    while i < n {
+        let o = raw[i].to_output()
+        if o.active && o.rect.w > 0i32 && o.rect.h > 0i32 {
+            let bo = BackendOutput.new(o.name.clone(), o.rect)
+            bo.transform = o.transform.clone()
+            bo.refresh_milli = o.refresh
+            bo.scale = o.scale
+            out.push(bo)
+        }
+        i += 1
+    }
+    if !out.is_empty() { return out }
+    // No active CRTC (or no RandR): fall back to connected outputs, then
+    // to the root screen, exactly like the Rust backend.
+    i = 0
+    while i < n {
+        let o = raw[i].to_output()
+        if o.connected && o.rect.w > 0i32 && o.rect.h > 0i32 {
+            let bo = BackendOutput.new(o.name.clone(), o.rect)
+            bo.transform = o.transform.clone()
+            bo.refresh_milli = o.refresh
+            bo.scale = o.scale
+            out.push(bo)
+        }
+        i += 1
+    }
+    if !out.is_empty() { return out }
+    out.push(BackendOutput.new("", screen_rect_of(handle)))
+    out
+}
+
+/// The `(w, h, refresh)` triples plan_outputs matches requested resolutions
+/// against.
+pub fn randr_modes_for_plan(modes: Vec<WmModeInfo>) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = []
+    for m in modes.view_of() { out.push((m.w, m.h, m.refresh_milli)) }
+    out
+}
+
+/// RandR rotation bit for a monitor transform name (RR_Rotate_0 = 1).
+pub fn transform_rotation(transform: str) -> u32 {
+    match transform {
+        "90" => 2u32,
+        "180" => 4u32,
+        "270" => 8u32,
+        "flipped" => 16u32,
+        "flipped-90" => 18u32,
+        "flipped-180" => 20u32,
+        "flipped-270" => 24u32,
+        _ => 1u32,
+    }
+}
+
+/// Whether a RandR mode refresh (millihertz) matches a requested Hz within
+/// the same 0.1 Hz tolerance as `match_output_mode`.
+fn randr_refresh_matches(refresh_milli: u32, refresh_hz: Option<f64>) -> bool {
+    match refresh_hz {
+        .Some(hz) => (refresh_milli.to_f64() / 1000.0 - hz).abs() < 0.1,
+        .None => true,
+    }
+}
+
+/// Pick the mode for a planned size and optional refresh: the current mode
+/// when it already has the size and refresh, else the fastest exact-size mode
+/// matching the refresh, else none.
+pub fn pick_output_mode_at(
+    modes: Vec<WmModeInfo>, w: u32, h: u32, refresh_hz: Option<f64>, current: u32,
+) -> Option<u32> {
+    for m in modes.view_of() {
+        if m.id == current && m.w == w && m.h == h && randr_refresh_matches(m.refresh_milli, refresh_hz) {
+            return .Some(current)
+        }
+    }
+    let best: Option<WmModeInfo> = .None
+    for m in modes.view_of() {
+        if m.w != w || m.h != h { continue }
+        if !randr_refresh_matches(m.refresh_milli, refresh_hz) { continue }
+        match best {
+            .Some(b) => if m.refresh_milli > b.refresh_milli { best = .Some(m) },
+            .None => best = .Some(m),
+        }
+    }
+    match best {
+        .Some(m) => .Some(m.id),
+        .None => .None,
+    }
+}
+
+/// Pick the mode for a planned size with no refresh constraint.
+pub fn pick_output_mode(modes: Vec<WmModeInfo>, w: u32, h: u32, current: u32) -> Option<u32> {
+    pick_output_mode_at(modes, w, h, Option<f64>.None, current)
+}
+
+fn rotated_request_size(w: i32, h: i32, transform: str) -> (u32, u32) {
+    if transform_swaps_dims(transform) {
+        (h.to_u32(), w.to_u32())
+    } else {
+        (w.to_u32(), h.to_u32())
+    }
+}
+
+fn unrotated_request_size(w: i32, h: i32, transform: str) -> (u32, u32) {
+    if transform_swaps_dims(transform) {
+        (h.to_u32(), w.to_u32())
+    } else {
+        (w.to_u32(), h.to_u32())
+    }
+}
+
+fn assignment_by_name(assignments: Vec<OutputAssignment>, name: str) -> Option<OutputAssignment> {
+    for a in assignments.view_of() {
+        if a.name == name { return .Some(a.clone()) }
+    }
+    Option<OutputAssignment>.None
+}
+
+fn mode_id_for(info: Vec<WmModeInfo>, want: (u32, u32, u32)) -> Option<u32> {
+    for m in info.view_of() {
+        if m.w == want.0 && m.h == want.1 && randr_refresh_matches(m.refresh_milli, Option<f64>.Some(want.2.to_f64() / 1000.0)) {
+            return .Some(m.id)
+        }
+    }
+    Option<u32>.None
+}
+
+/// One VRR output-property request.
+@derive(std.Eq, std.Show, Copy)
+pub struct WmRandrVrr {
+    pub output: u32,
+    pub enabled: bool,
+}
+
+/// Pure VRR request planning: every assignment with an explicit `vrr` patch
+/// becomes a `_VARIABLE_REFRESH` property write (disabled heads always ask
+/// for off).
+pub fn monitor_vrr_requests(
+    assignments: Vec<OutputAssignment>, outputs: Vec<WmRandrOutput>,
+) -> Vec<WmRandrVrr> {
+    let out: Vec<WmRandrVrr> = []
+    for a in assignments.view_of() {
+        let want = match a.vrr {
+            .Some(v) => v,
+            .None => continue,
+        };
+        let o = match randr_output_by_name(outputs.clone(), a.name.clone()) {
+            .Some(o) => o,
+            .None => continue,
+        };
+        out.push(WmRandrVrr { output: o.output, enabled: want && a.enabled })
+    }
+    out
+}
+
+fn randr_output_by_name(outputs: Vec<WmRandrOutput>, name: str) -> Option<WmRandrOutput> {
+    for o in outputs.view_of() {
+        if o.name() == name { return .Some(o) }
+    }
+    .None
+}
+
+fn randr_output_by_id(outputs: Vec<WmRandrOutput>, id: u32) -> Option<WmRandrOutput> {
+    for o in outputs.view_of() {
+        if o.output == id { return .Some(o) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Host math mirrors (pure)
+// ---------------------------------------------------------------------------
+
+/// Modifier bit Num Lock occupies (0 when the server maps no Num Lock key).
+///
+/// `modmap` is the raw modifier map (`8 x per` keycode rows, as returned by
+/// `XcbHost.get_modifier_mapping`), `modmap_len` how many entries are valid,
+/// `per` keycodes per modifier, and `keysym_of` the column-0 keysym of every
+/// keycode. Mirrors the host scan: the first Num Lock keycode wins.
+pub fn numlock_mask_from(
+    modmap: [u8; 64], modmap_len: u32, per: u32, keysym_of: [u32; 256],
+) -> u16 {
+    if per == 0u32 { return 0u16 }
+    let mask: u16 = 0
+    let i: u64 = 0
+    let n = if modmap_len.to_u64() > 64u64 { 64u64 } else { modmap_len.to_u64() }
+    while i < n {
+        let kc = modmap[i]
+        if kc != 0u8 && keysym_of[kc.to_u64()] == XK_NUM_LOCK {
+            let mod = i / per.to_u64()
+            if mod < 8u64 { mask = (1u64 << mod).to_u16() }
+            break
+        }
+        i += 1
+    }
+    mask
+}
+
+/// Refresh rate in millihertz from RandR mode timing (mirror of the host):
+/// `dot_clock * 1000 / (htotal * vtotal)`, interlace doubles the field rate and
+/// double scan halves the line count. 0 when the timing is unusable.
+pub fn mode_refresh_milli(dot_clock: u32, htotal: u32, vtotal: u32, flags: u32) -> u32 {
+    let num0 = dot_clock.to_u64() * 1000u64
+    let div0 = htotal.to_u64() * vtotal.to_u64()
+    if num0 == 0u64 || div0 == 0u64 { return 0u32 }
+    let num = if flags & RANDR_MODE_INTERLACE != 0u32 { num0 * 2u64 } else { num0 }
+    let div = if flags & RANDR_MODE_DOUBLE_SCAN != 0u32 { div0 * 2u64 } else { div0 }
+    let value = num / div
+    if value > U32_MASK { 0u32 } else { value.to_u32() }
+}
+
+/// RandR mode flag bits the refresh formula reads.
+pub const RANDR_MODE_INTERLACE: u32 = 16u32
+pub const RANDR_MODE_DOUBLE_SCAN: u32 = 32u32
+
+/// Framebuffer extent covered by the enabled requests: the furthest right and
+/// bottom edges, 0 when nothing is enabled. The host grows the screen to it
+/// before enabling CRTCs and shrinks to it after disabling.
+pub fn crtc_extent(reqs: Vec<WmRandrCrtc>) -> (i32, i32) {
+    let max_x: i32 = 0
+    let max_y: i32 = 0
+    for r in reqs.view_of() {
+        if r.mode == 0u32 { continue }
+        let right = r.x + r.w.to_i32()
+        let bottom = r.y + r.h.to_i32()
+        if right > max_x { max_x = right }
+        if bottom > max_y { max_y = bottom }
+    }
+    (max_x, max_y)
+}
+
+/// First CRTC no output uses (`RANDR_NONE` when all are taken): the offer the
+/// host makes for a connected head that currently has no CRTC. `used[i]` marks
+/// `crtcs[i]`; a CRTC without a flag is treated as taken.
+pub fn free_crtc_offer(used: Vec<bool>, crtcs: Vec<u32>) -> u32 {
+    let i: u64 = 0
+    while i < crtcs.len() && i < used.len() {
+        if !used[i] { return crtcs[i] }
+        i += 1
+    }
+    RANDR_NONE
+}
+
+/// Whether every request already matches the server state. Applying an
+/// unchanged configuration still makes RandR emit notify events, which feed
+/// the change handler again, so the caller skips the apply entirely.
+pub fn requests_are_current(reqs: Vec<WmRandrCrtc>, outputs: Vec<WmRandrOutput>) -> bool {
+    if reqs.is_empty() { return true }
+    for r in reqs.view_of() {
+        let cur = match randr_output_by_id(outputs.clone(), r.output) {
+            .Some(o) => o,
+            .None => return false,
+        }
+        let same = if r.mode == 0u32 {
+            cur.mode == RANDR_NONE
+        } else {
+            cur.crtc == r.crtc && cur.mode == r.mode && cur.x == r.x && cur.y == r.y
+                && cur.rotation == r.rotation
+        }
+        if !same { return false }
+    }
+    true
+}
+
+/// Map planned assignments onto `SetCrtcConfig` requests: one CRTC per
+/// enabled output with the matching mode at the planned position, or a
+/// disable request (mode 0) for a disabled head. Outputs without a usable
+/// CRTC and duplicate CRTC claims are dropped.
+///
+/// Mirrors are true clones: the mirror CRTC gets the source's final
+/// rectangle, a mode from the Rust mirror fit ladder (exact clone, centered
+/// 1:1 crop, or disabled) and the source/rotated orientation. Non-mirror
+/// heads pick a mode matching their planned framebuffer size (unrotated back
+/// for 90/270 transforms), requested refresh and current mode preference.
+pub fn monitor_apply_requests(
+    assignments: Vec<OutputAssignment>,
+    outputs: Vec<WmRandrOutput>,
+    modes: Map<str, Vec<WmModeInfo>>,
+) -> Vec<WmRandrCrtc> {
+    let reqs: Vec<WmRandrCrtc> = []
+    let used: Vec<u32> = []
+    for a in assignments.view_of() {
+        let o = match randr_output_by_name(outputs.clone(), a.name.clone()) {
+            .Some(o) => o,
+            .None => continue,
+        }
+        if o.crtc == RANDR_NONE { continue }
+        if used.contains(o.crtc) { continue }
+        used.push(o.crtc)
+        let info = modes.lookup(a.name.clone()) ?? []
+        let mirror_source = match a.mirror_of.clone() {
+            .Some(name) => assignment_by_name(assignments.clone(), name),
+            .None => Option<OutputAssignment>.None,
+        };
+        if a.enabled && endpoint_is_presenting(mirror_source.clone()) {
+            let s = mirror_source.clone() ?? a.clone()
+            let fit = plan_mirror_fit_oriented(
+                s.rect, randr_modes_for_plan(info.clone()), s.transform.clone(),
+            )
+            if !fit.enabled {
+                reqs.push(WmRandrCrtc {
+                    crtc: o.crtc, output: o.output, mode: 0u32,
+                    x: 0i32, y: 0i32, w: 0u32, h: 0u32, rotation: 1u32,
+                })
+                continue
+            }
+            let mode = match fit.mode {
+                .Some(m) => match mode_id_for(info.clone(), m) {
+                    .Some(id) => id,
+                    .None => o.mode,
+                },
+                .None => o.mode,
+            }
+            reqs.push(WmRandrCrtc {
+                crtc: o.crtc,
+                output: o.output,
+                mode,
+                x: fit.rect.x,
+                y: fit.rect.y,
+                w: fit.rect.w.to_u32(),
+                h: fit.rect.h.to_u32(),
+                rotation: transform_rotation(fit.rotation),
+            })
+            continue
+        }
+        if a.enabled {
+            let (want_w, want_h) = unrotated_request_size(a.rect.w, a.rect.h, a.transform.clone())
+            let mode = match pick_output_mode_at(
+                info.clone(), want_w, want_h, a.refresh_hz, o.mode,
+            ) {
+                .Some(m) => m,
+                // No advertised mode matches: keep the current mode rather
+                // than disabling the head.
+                .None => o.mode,
+            };
+            let rotation = transform_rotation(a.transform.clone());
+            let (extent_w, extent_h) = match randr_mode_by_id(info, mode) {
+                .Some(m) => rotated_request_size(m.w.to_i32(), m.h.to_i32(), a.transform.clone()),
+                .None => (a.rect.w.to_u32(), a.rect.h.to_u32()),
+            };
+            reqs.push(WmRandrCrtc {
+                crtc: o.crtc,
+                output: o.output,
+                mode,
+                x: a.rect.x,
+                y: a.rect.y,
+                w: extent_w,
+                h: extent_h,
+                rotation,
+            })
+        } else {
+            reqs.push(WmRandrCrtc {
+                crtc: o.crtc,
+                output: o.output,
+                mode: 0u32,
+                x: 0i32,
+                y: 0i32,
+                w: 0u32,
+                h: 0u32,
+                rotation: 1u32,
+            })
+        }
+    }
+    reqs
+}
+
+fn endpoint_is_presenting(source: Option<OutputAssignment>) -> bool {
+    match source {
+        .Some(s) => s.enabled,
+        .None => false,
+    }
+}
+
+fn randr_mode_by_id(info: Vec<WmModeInfo>, id: u32) -> Option<WmModeInfo> {
+    for m in info.view_of() {
+        if m.id == id { return .Some(m) }
+    }
+    Option<WmModeInfo>.None
+}
+
+// ---------------------------------------------------------------------------
+// X11 lid suppression state (Rust backend/x11/randr/lid.rs)
+// ---------------------------------------------------------------------------
+
+const X11_LID_SAVED_CAP: u64 = 8u64
+
+@derive(Copy)
+pub struct X11LidSavedEntry {
+    pub name: [u8; 32],
+    pub output: u32,
+    pub crtc: u32,
+    pub mode: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub rotation: u32,
+}
+
+pub fn X11LidSavedEntry.zero() -> X11LidSavedEntry {
+    X11LidSavedEntry {
+        name: [0u8; 32], output: 0u32, crtc: 0u32, mode: 0u32,
+        x: 0i32, y: 0i32, w: 0u32, h: 0u32, rotation: 1u32,
+    }
+}
+
+@derive(Copy)
+pub struct X11LidSaved {
+    pub count: u64,
+    pub entries: [X11LidSavedEntry; 8],
+}
+
+pub fn X11LidSaved.empty() -> X11LidSaved {
+    X11LidSaved {
+        count: 0u64,
+        entries: [
+            X11LidSavedEntry.zero(), X11LidSavedEntry.zero(),
+            X11LidSavedEntry.zero(), X11LidSavedEntry.zero(),
+            X11LidSavedEntry.zero(), X11LidSavedEntry.zero(),
+            X11LidSavedEntry.zero(), X11LidSavedEntry.zero(),
+        ],
+    }
+}
+
+fn x11_lid_saved_find(saved: X11LidSaved, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < saved.count && i < X11_LID_SAVED_CAP {
+        if output_name(saved.entries[i].name) == name { return .Some(i) }
+        i += 1
+    }
+    Option<u64>.None
+}
+
+fn x11_lid_saved_upsert(saved: X11LidSaved, entry: X11LidSavedEntry) -> X11LidSaved {
+    let out = saved
+    let name = output_name(entry.name)
+    match x11_lid_saved_find(out, name) {
+        .Some(i) => out.entries[i] = entry,
+        .None => if out.count < X11_LID_SAVED_CAP {
+            out.entries[out.count] = entry
+            out.count += 1
+        },
+    }
+    out
+}
+
+fn x11_lid_saved_add(saved: X11LidSaved, entry: X11LidSavedEntry) -> X11LidSaved {
+    let out = saved
+    let name = output_name(entry.name)
+    if x11_lid_saved_find(out, name).is_none() && out.count < X11_LID_SAVED_CAP {
+        out.entries[out.count] = entry
+        out.count += 1
+    }
+    out
+}
+
+fn x11_lid_saved_remove(saved: X11LidSaved, name: str) -> X11LidSaved {
+    let out = X11LidSaved.empty()
+    let i: u64 = 0
+    while i < saved.count && i < X11_LID_SAVED_CAP {
+        if output_name(saved.entries[i].name) != name {
+            out.entries[out.count] = saved.entries[i]
+            out.count += 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn X11LidSaved.add(saved: X11LidSaved, entry: X11LidSavedEntry) -> X11LidSaved {
+    x11_lid_saved_add(saved, entry)
+}
+
+pub fn X11LidSaved.upsert(saved: X11LidSaved, entry: X11LidSavedEntry) -> X11LidSaved {
+    x11_lid_saved_upsert(saved, entry)
+}
+
+fn x11_patch_disabled(patches: Map<str, MonitorCfgPatch>, name: str) -> bool {
+    match effective_monitor_patch(patches, name) {
+        .Some(p) => match p.enable {
+            .Some(v) => !v,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Num Lock modifier bit resolved in Blood from the host's modifier map and
+/// keymap (the host's `wm_numlock_mask` is no longer consulted here).
+fn host_numlock_mask(handle: u64) -> u16 needs { XcbHost } {
+    let modmap: [u8; 64] = [0u8; 64]
+    let per = XcbHost.get_modifier_mapping(mut modmap)
+    if per == 0u32 { return 0u16 }
+    let len = if per > 8u32 { 64u32 } else { per * 8u32 }
+    let syms: [u32; 256] = [0u32; 256]
+    let code: u64 = 0
+    while code < 256u64 {
+        syms[code] = XcbHost.keysym_from_code(handle, code.to_u8(), 0u8)
+        code += 1
+    }
+    numlock_mask_from(modmap, len, per, syms)
+}
+
+/// Lock-modifier variants installed on every passive grab: none, CapsLock,
+/// NumLock and both. Duplicate masks are dropped (servers without a NumLock
+/// key report mask 0, which would otherwise grab every chord twice).
+pub fn grab_lock_masks(numlock: u16) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for lock in [0u16, MOD_CAPS, numlock, MOD_CAPS | numlock] {
+        if !out.contains(lock) { out.push(lock) }
+    }
+    out
+}
+
+/// Passive root grabs derived from ClientWin/Root mouse bindings. XGrabButton
+/// on the root covers presses over descendant windows too, so both targets
+/// share one grab slot; duplicates are dropped. Bar/BottomBar bindings are
+/// excluded because their windows deliver ButtonPress directly.
+pub fn root_button_grab_combos(buttons: Vec<MouseBind>) -> Vec<(u16, u8)> {
+    let out: Vec<(u16, u8)> = []
+    for bind in buttons.view_of() {
+        if bind.target != .ClientWin && bind.target != .Root { continue }
+        let mods = mod_clean(bind.mods, 0u16)
+        // Plain (unmodified) presses arrive through the root window's normal
+        // ButtonPress selection. A passive grab here would intercept clicks
+        // over children and freeze/discard plain content clicks.
+        if mods == 0u16 { continue }
+        let dup = false
+        for pair in out.view_of() {
+            if pair.0 == mods && pair.1 == bind.button { dup = true }
+        }
+        if !dup { out.push((mods, bind.button)) }
+    }
+    out
+}
+
+/// Passive root key grabs for granted portal triggers: resolve each trigger's
+/// normalized keysym against column 0 of the X keyboard mapping (`min_keycode`,
+/// `max_keycode`, `keysyms_per_keycode`, flat `keymap`) on every keycode that
+/// produces it, then expand the lock variants (none/CapsLock/NumLock/both).
+/// Duplicate `(mods, keycode)` pairs are dropped; order is deterministic
+/// (trigger order, keycode order, lock order). A trigger whose keysym is not
+/// in the current mapping yields no grabs.
+pub fn portal_grab_plan(
+    triggers: Vec<(u16, u32)>,
+    min_keycode: u64, max_keycode: u64, keysyms_per_keycode: u64,
+    keymap: Vec<u32>, numlock: u16,
+) -> Vec<(u16, u8)> {
+    let out: Vec<(u16, u8)> = []
+    if keysyms_per_keycode == 0u64 { return out }
+    let locks = grab_lock_masks(numlock)
+    for (mods, keysym) in triggers.view_of() {
+        let want = keysym_for_binding(keysym)
+        let code = min_keycode
+        while code <= max_keycode && code <= 255u64 {
+            let idx = (code - min_keycode) * keysyms_per_keycode
+            if idx < keymap.len() && keysym_for_binding(keymap[idx]) == want {
+                for lock in locks.view_of() {
+                    let chord_mods = mods | lock
+                    let pair = (chord_mods, code.to_u8())
+                    if !out.contains(pair) { out.push(pair) }
+                }
+            }
+            code += 1u64
+        }
+    }
+    out
+}
+

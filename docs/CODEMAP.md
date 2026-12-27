@@ -33,7 +33,7 @@ instantwm/                 Blood WM package (entry: instantwm.main)
   portal_store.blood       global-shortcuts.toml persistence (Rust-compatible TOML, atomic)
   portal_prompt.blood      pure shortcut approval prompt state machine
   portal_prompt_runtime.blood  instantMENU approval/edit/conflict prompt presentation
-  wayland_drm.blood        DRM/KMS backend + pure DRM policy
+  wayland_drm.blood        DRM/KMS backend layer; drm_*.blood pure DRM policy/host helpers
   drm_routes.blood         local, PRIME and CPU copy routing, scanout identity
   x11_*.c, wayland_*.c     C host shims (split from x11_host.c / wayland_host.c)
   x11_host.h, wayland_host.h  shared private C interfaces + @repr(C) wire structs
@@ -128,7 +128,12 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | File | Owns | Notes |
 |---|---|---|
 | `backend/x11.blood` | `XcbHost` extern service, `WmEvent`/wire structs, event-kind constants/names | mirrors `x11_host.h` |
-| `backend/x11_backend.blood` | `X11Backend(handle)` layer implementing `Backend`, `X11TextMetrics`, event translation, config + portal passive grabs (`portal_grab_plan`/`x11_reinstall_portal_grabs`), drags, XEmbed tray bridge | mutable state in `std.cell.Cell`; `@repr(C)` mirrors |
+| `backend/x11_backend.blood` | `X11Backend(handle)` layer implementing `Backend`, `X11TextMetrics`, config + portal passive grabs (`portal_grab_plan`/`x11_reinstall_portal_grabs`), drags, XEmbed tray bridge | mutable state in `std.cell.Cell`; `@repr(C)` mirrors |
+| `backend/x11_constants.blood` | X11 event-mask/atom constants and the `X11Atoms` table | |
+| `backend/x11_state.blood` | small X11 state records: grabs, portal triggers, drag state, client bind table, owned/managed/pending-unmap windows | pure |
+| `backend/x11_decode.blood` | property decoding, event translation and paint/cursor conversion | pure |
+| `backend/x11_ewmh.blood` | EWMH/visibility helpers and host query helpers | |
+| `backend/x11_randr.blood` | RandR configuration helpers, host math mirrors and lid suppression state | pure in VM |
 | `backend/wayland.blood` | `WlHost` extern service, Wayland wire structs/events, pure protocol policy (xdg positioner, layer reserves, idle, cursor, selection MIME, activation, text input, popup, capture, scale, buffer draw mode) | mirrors `wayland_host.h`; `wl_*` exports are called by backends/DRM |
 | `backend/wayland_backend.blood` | `WaylandBackend`/`WaylandTextMetrics` layers, `apply_wayland_effect`, `wayland_scroll_factor_x10000`/`wayland_apply_input_config`, bar creation | uses `WlHost`; shared border/effect helpers use `wayland_*`; live `[input.*]` scroll factor |
 | `backend/wayland_scene.blood` | pure hit-test mirror of `wayland_core.c` (`WmwlSceneItem`, layer constants) | native test cross-checks C |
@@ -139,7 +144,11 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/monitor_policy.blood` | `[monitors]` patch resolution, mode matching, mirror fit ladder, output layout/compaction | pure data decisions |
 | `backend/xwayland.blood` | display parsing/paths, window classification, ICCCM WM_STATE, `_NET_WM_STATE` decode, `XwlHost` service | C peer: `wayland_xwayland.c` |
 | `backend/systray.blood` | XEmbed tray model/layout, atoms, C bridge (`@c_fn` callbacks + `XEmbedTrayCState`) | C peer: `x11_tray.c` |
-| `wayland_drm.blood` | pure DRM policy + `DrmHost`/`WaylandDrmBackend`; `drm_plan_input_configs`/`drm_apply_input_config` live libinput device apply | C peer: `wayland_drm.c`; hardware TODO(hw) |
+| `wayland_drm.blood` | `DrmHost`/`WaylandDrmBackend` layer | C peer: `wayland_drm.c`; hardware TODO(hw) |
+| `backend/drm_layout.blood` | connector -> CRTC assignment, output layout/pointer hit regions, connector type/name tables | pure |
+| `backend/drm_policy.blood` | DRM seat name, mode/plane selection, VT session state machine, lid policy | pure |
+| `backend/drm_input.blood` | libinput device configuration mapping and touch mapping/config transport payloads | pure |
+| `backend/drm_host.blood` | DRM host wire records, C policy hooks and host-facing helpers | mirrors `wayland_drm.c` |
 | `dbus.blood` | flat Blood wrapper over `dbus_host.c` (`DbusHost` extern service, message/iterator helpers) | handles are opaque u64 |
 | `dbus_runtime.blood` | tray/portal/backend connections, polling, SNI fetch/discovery, portal apply/rebind, pending action queue | bounded per tick |
 | `sni.blood` | `StatusNotifierItem` model, icon resolution, layout cells, DBusMenu decode, item calls | C peer via `DbusHost` |

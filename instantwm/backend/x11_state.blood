@@ -1,0 +1,483 @@
+namespace instantwm
+
+// X11 backend small state records: grabs, portal triggers, drag state,
+// client bind tables, owned windows and pending-unmap/managed tracking.
+
+// ---------------------------------------------------------------------------
+// Small state records
+// ---------------------------------------------------------------------------
+
+/// Capacity of the passive-grab tables. Past the cap the grab still reaches
+/// the server, but it is dropped from this bookkeeping, so a later
+/// `grab_bindings` cannot release it again; the layer warns once when that
+/// first happens.
+pub const GRAB_KEY_CAP: u64 = 1024
+pub const GRAB_BUTTON_CAP: u64 = 256
+
+/// Warn-once slot indices understood by `XcbHost.warn_once` (see
+/// host_text_util.h and x11_core.c): 0 = border table overflow, 1 = passive
+/// grab table overflow, 2 = managed-window table overflow. These are slot
+/// ids, not table capacities.
+pub const WARN_SLOT_BORDER_CAP: u32 = 0
+pub const WARN_SLOT_GRAB_CAP: u32 = 1
+pub const WARN_SLOT_MANAGED_CAP: u32 = 2
+
+/// One-time overflow policy shared by the fixed-capacity tables: true exactly
+/// for the first append that does not fit.
+pub fn overflow_warns(warned: bool, count: u64, cap: u64) -> bool {
+    !warned && count >= cap
+}
+
+/// Passive grabs installed by the last `grab_bindings`.
+///
+/// Keys are packed `mods << 8 | keycode`; buttons `window << 32 | mods << 8 |
+/// button`. Fixed capacity keeps the state `Copy` so it can live in a
+/// `std.cell.Cell`.
+@derive(Copy)
+pub struct GrabState {
+    pub keys: [u64; 1024],
+    pub key_count: u64,
+    pub buttons: [u64; 256],
+    pub button_count: u64,
+    /// A grab was dropped at capacity; the layer already warned (once).
+    pub warned: bool,
+}
+
+pub fn GrabState.empty() -> GrabState {
+    GrabState {
+        keys: [0u64; 1024], key_count: 0u64,
+        buttons: [0u64; 256], button_count: 0u64,
+        warned: false,
+    }
+}
+
+/// Copy `g` with one key grab recorded (no-op at `GRAB_KEY_CAP`).
+pub fn GrabState.add_key(g: GrabState, packed: u64) -> GrabState {
+    let out = g
+    if out.key_count < GRAB_KEY_CAP {
+        out.keys[out.key_count] = packed
+        out.key_count += 1
+    } else if overflow_warns(out.warned, out.key_count, GRAB_KEY_CAP) {
+        out.warned = true
+    }
+    out
+}
+
+/// Copy `g` with one button grab recorded (no-op at `GRAB_BUTTON_CAP`).
+pub fn GrabState.add_button(g: GrabState, packed: u64) -> GrabState {
+    let out = g
+    if out.button_count < GRAB_BUTTON_CAP {
+        out.buttons[out.button_count] = packed
+        out.button_count += 1
+    } else if overflow_warns(out.warned, out.button_count, GRAB_BUTTON_CAP) {
+        out.warned = true
+    }
+    out
+}
+
+pub fn pack_key(mods: u16, code: u8) -> u64 { mods.to_u64() << 8 | code.to_u64() }
+pub fn unpack_key_mods(packed: u64) -> u16 { (packed >> 8).to_u16() }
+pub fn unpack_key_code(packed: u64) -> u8 { (packed & 0xFFu64).to_u8() }
+
+/// Stored portal trigger chords for re-grabbing after an X keymap change.
+/// Fixed capacity keeps the state `Copy` so it can live in a `std.cell.Cell`
+/// (the same reason `GrabState` is fixed-capacity). Triggers beyond the cap
+/// are dropped from re-grab bookkeeping; the live grab sync still uses the
+/// full list on the call that stored them.
+pub const PORTAL_TRIGGER_CAP: u64 = 1024
+
+@derive(Copy)
+pub struct PortalTriggerList {
+    pub mods: [u16; 1024],
+    pub keysyms: [u32; 1024],
+    pub count: u64,
+}
+
+pub fn PortalTriggerList.empty() -> PortalTriggerList {
+    PortalTriggerList { mods: [0u16; 1024], keysyms: [0u32; 1024], count: 0u64 }
+}
+
+/// Copy `triggers` into the fixed-capacity cell state (duplicates dropped,
+/// first occurrence wins; stops at `PORTAL_TRIGGER_CAP`).
+pub fn PortalTriggerList.from(triggers: Vec<(u16, u32)>) -> PortalTriggerList {
+    let out = PortalTriggerList.empty()
+    for (mods, keysym) in triggers.view_of() {
+        if out.count >= PORTAL_TRIGGER_CAP { break }
+        let seen = false
+        let i: u64 = 0
+        while i < out.count {
+            if out.mods[i] == mods && out.keysyms[i] == keysym { seen = true }
+            i += 1u64
+        }
+        if !seen {
+            out.mods[out.count] = mods
+            out.keysyms[out.count] = keysym
+            out.count += 1u64
+        }
+    }
+    out
+}
+
+pub fn PortalTriggerList.items(t: PortalTriggerList) -> Vec<(u16, u32)> {
+    let out: Vec<(u16, u32)> = []
+    let i: u64 = 0
+    while i < t.count && i < PORTAL_TRIGGER_CAP {
+        out.push((t.mods[i], t.keysyms[i]))
+        i += 1u64
+    }
+    out
+}
+
+pub fn pack_button(win: u64, mods: u16, button: u8) -> u64 {
+    (win << 32) | (mods.to_u64() << 8) | button.to_u64()
+}
+pub fn unpack_button_win(packed: u64) -> u64 { packed >> 32 }
+pub fn unpack_button_mods(packed: u64) -> u16 { ((packed >> 8) & 0xFFFFu64).to_u16() }
+pub fn unpack_button_button(packed: u64) -> u8 { (packed & 0xFFu64).to_u8() }
+
+/// Edges of a floating window grabbed for a cursor-driven resize.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct DragEdges {
+    pub left: bool,
+    pub right: bool,
+    pub top: bool,
+    pub bottom: bool,
+}
+
+pub fn DragEdges.none() -> DragEdges {
+    DragEdges { left: false, right: false, top: false, bottom: false }
+}
+
+/// Which edges a press at root pointer `(px, py)` grabs on `geometry`, matching
+/// Rust `ResizeDirection::from_hit` (thirds, corners in the outer thirds).
+pub fn drag_edges_at(geometry: WmGeometry, px: i32, py: i32) -> DragEdges {
+    let hit_x = px - geometry.x
+    let hit_y = py - geometry.y
+    let w = geometry.w
+    let h = geometry.h
+    let out = DragEdges.none()
+    if hit_y > h / 2i32 {
+        if hit_x < w / 3i32 {
+            out.left = true
+            if hit_y >= 2i32 * h / 3i32 { out.bottom = true }
+        } else if hit_x > 2i32 * w / 3i32 {
+            out.right = true
+            if hit_y >= 2i32 * h / 3i32 { out.bottom = true }
+        } else {
+            out.bottom = true
+        }
+    } else if hit_x < w / 3i32 {
+        out.left = true
+        if hit_y <= h / 3i32 { out.top = true }
+    } else if hit_x > 2i32 * w / 3i32 {
+        out.right = true
+        if hit_y <= h / 3i32 { out.top = true }
+    } else {
+        out.top = true
+    }
+    out
+}
+
+/// WM-driven pointer drag. `last_*` are root coordinates of the previous
+/// motion event so each Motion advances the window by the pointer delta.
+/// `movable` is false for a grab-transport overlay (the runtime owns the
+/// gesture and drives the real client itself); the active grab is still
+/// tracked so its release thaws the pointer. `edges` anchors a resize.
+@derive(Copy)
+pub struct DragState {
+    pub active: bool,
+    pub resize: bool,
+    pub movable: bool,
+    pub win: u32,
+    pub last_x: i32,
+    pub last_y: i32,
+    pub edges: DragEdges,
+}
+
+pub fn DragState.empty() -> DragState {
+    DragState {
+        active: false, resize: false, movable: false, win: 0u32,
+        last_x: 0i32, last_y: 0i32, edges: DragEdges.none(),
+    }
+}
+
+/// A passive-grab button press waiting for its XAllowEvents thaw. Plain
+/// clicks on an unfocused client are replayed after focus is applied; bound
+/// chords and captured gestures discard the press while an active grab takes
+/// over.
+@derive(Copy)
+pub struct PendingPress {
+    pub active: bool,
+    pub replay: bool,
+}
+
+pub fn PendingPress.empty() -> PendingPress {
+    PendingPress { active: false, replay: false }
+}
+
+/// Client-window button chords from the last `grab_bindings` call. The
+/// backend installs these plus plain Button1/3 click-to-focus grabs on every
+/// managed client window (the managed list lives in this layer, not in the
+/// Backend interface used by the runtime).
+pub const CLIENT_BIND_CAP: u64 = 64
+
+@derive(Copy)
+pub struct ClientBindTable {
+    pub mods: [u16; 64],
+    pub buttons: [u8; 64],
+    pub count: u64,
+}
+
+pub fn ClientBindTable.empty() -> ClientBindTable {
+    ClientBindTable { mods: [0u16; 64], buttons: [0u8; 64], count: 0u64 }
+}
+
+pub fn ClientBindTable.add(t: ClientBindTable, mods: u16, button: u8) -> ClientBindTable {
+    let out = t
+    if out.count >= CLIENT_BIND_CAP { return out }
+    let i: u64 = 0
+    while i < out.count {
+        if out.mods[i] == mods && out.buttons[i] == button { return out }
+        i += 1
+    }
+    out.mods[out.count] = mods
+    out.buttons[out.count] = button
+    out.count += 1
+    out
+}
+
+/// True when `mods` carries no modifiers besides CapsLock/NumLock.
+pub fn mods_are_plain(mods: u16, numlock: u16) -> bool {
+    (mods & (MOD_CAPS | numlock)) == mods
+}
+
+/// Whether a press at root `(px, py)` on a managed client belongs to the
+/// client's content (replay after focus/raise) rather than its visible border
+/// ring (WM-owned handle: consume the press). `g` is the X server geometry
+/// (outer origin, content width/height, server border width). Non-plain
+/// modifier chords are always consumed by the WM's bindings/gestures.
+pub fn x11_press_replays_to_client(g: WmGeometry, px: i32, py: i32, plain: bool) -> bool {
+    if !plain { return false }
+    let b = if g.border > 0 { g.border } else { 0 }
+    px >= g.x + b && px < g.x + b + g.w
+        && py >= g.y + b && py < g.y + b + g.h
+}
+
+/// WM-owned helper windows (bars are tracked separately in `BarList`):
+/// insertion previews, slop surface, grab transport, in-process menus. They
+/// are mapped/configured through the effects but must not receive the client
+/// event mask or client button grabs.
+pub const OWNED_WIN_CAP: u64 = 64
+
+@derive(Copy)
+pub struct OwnedWins {
+    pub wins: [u32; 64],
+    pub count: u64,
+}
+
+pub fn OwnedWins.empty() -> OwnedWins {
+    OwnedWins { wins: [0u32; 64], count: 0u64 }
+}
+
+pub fn OwnedWins.contains(o: OwnedWins, win: u32) -> bool {
+    let i: u64 = 0
+    while i < o.count && i < OWNED_WIN_CAP {
+        if o.wins[i] == win { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn OwnedWins.add(o: OwnedWins, win: u32) -> OwnedWins {
+    let out = o
+    if OwnedWins.contains(out, win) { return out }
+    if out.count < OWNED_WIN_CAP {
+        out.wins[out.count] = win
+        out.count += 1
+    }
+    out
+}
+
+pub fn OwnedWins.remove(o: OwnedWins, win: u32) -> OwnedWins {
+    let out = OwnedWins.empty()
+    let i: u64 = 0
+    while i < o.count && i < OWNED_WIN_CAP {
+        if o.wins[i] != win {
+            out.wins[out.count] = o.wins[i]
+            out.count += 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Copy `bars` without `win` (a destroyed bar window).
+pub fn bar_list_remove(bars: BarList, win: u32) -> BarList {
+    let out = BarList.empty()
+    let i: u64 = 0
+    while i < bars.count && i < BAR_LIST_CAP {
+        if bars.wins[i] != win {
+            out.wins[out.count] = bars.wins[i]
+            out.count += 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Windows this WM unmapped itself. X delivers an UnmapNotify both to the
+/// window (StructureNotify) and to the root (SubstructureNotify) for every
+/// unmap, including ours; `runtime.blood` unmanages a client on any
+/// non-synthetic Unmap, so the backend must swallow the notifications its own
+/// `UnmapWin` caused (the Rust backend does the same by temporarily
+/// suppressing its event masks around `unmap_window`).
+///
+/// Each entry carries the number of own-unmap notifications still expected
+/// (two: the window and root copies). The entry is removed after the second
+/// suppressed UnmapNotify, when the window is mapped again, or when a
+/// DestroyNotify/withdrawal arrives, so a hidden-then-destroyed window can
+/// never leave a stale id behind that would swallow a future id-reused unmap.
+/// The capacity is generous (256); when full the oldest entry is evicted so
+/// the newest unmap is still covered.
+pub const PENDING_UNMAP_CAP: u64 = 256
+pub const PENDING_UNMAP_NOTIFICATIONS: u8 = 2
+
+@derive(Copy)
+pub struct PendingUnmaps {
+    pub wins: [u32; 256],
+    pub remaining: [u8; 256],
+    pub count: u64,
+}
+
+pub fn PendingUnmaps.empty() -> PendingUnmaps {
+    PendingUnmaps { wins: [0u32; 256], remaining: [0u8; 256], count: 0u64 }
+}
+
+pub fn PendingUnmaps.contains(p: PendingUnmaps, win: u32) -> bool {
+    let i: u64 = 0
+    while i < p.count && i < PENDING_UNMAP_CAP {
+        if p.wins[i] == win { return true }
+        i += 1
+    }
+    false
+}
+
+/// Copy `p` with `win` recorded (idempotent). At capacity the oldest entry
+/// is evicted so the newest unmap still gets suppression coverage.
+pub fn PendingUnmaps.add(p: PendingUnmaps, win: u32) -> PendingUnmaps {
+    let out = p
+    if PendingUnmaps.contains(out, win) { return out }
+    if out.count < PENDING_UNMAP_CAP {
+        out.wins[out.count] = win
+        out.remaining[out.count] = PENDING_UNMAP_NOTIFICATIONS
+        out.count += 1
+    } else if PENDING_UNMAP_CAP > 0u64 {
+        let i: u64 = 0
+        while i + 1u64 < PENDING_UNMAP_CAP {
+            out.wins[i] = out.wins[i + 1u64]
+            out.remaining[i] = out.remaining[i + 1u64]
+            i += 1u64
+        }
+        out.wins[PENDING_UNMAP_CAP - 1u64] = win
+        out.remaining[PENDING_UNMAP_CAP - 1u64] = PENDING_UNMAP_NOTIFICATIONS
+    }
+    out
+}
+
+/// Copy `p` without `win` (mapped again, destroyed or withdrawn).
+pub fn PendingUnmaps.remove(p: PendingUnmaps, win: u32) -> PendingUnmaps {
+    let out = PendingUnmaps.empty()
+    let i: u64 = 0
+    while i < p.count && i < PENDING_UNMAP_CAP {
+        if p.wins[i] != win {
+            out.wins[out.count] = p.wins[i]
+            out.remaining[out.count] = p.remaining[i]
+            out.count += 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Record one swallowed UnmapNotify for `win`. The entry is dropped after the
+/// second notification (both the window and root copies).
+pub fn PendingUnmaps.note_suppressed(p: PendingUnmaps, win: u32) -> PendingUnmaps {
+    let out = PendingUnmaps.empty()
+    let i: u64 = 0
+    while i < p.count && i < PENDING_UNMAP_CAP {
+        let w = p.wins[i]
+        if w == win {
+            let left = p.remaining[i]
+            if left > 1u8 {
+                out.wins[out.count] = w
+                out.remaining[out.count] = left - 1u8
+                out.count += 1
+            }
+        } else {
+            out.wins[out.count] = w
+            out.remaining[out.count] = p.remaining[i]
+            out.count += 1
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Capacity of the managed-window tracking table. This mirrors the client
+/// capacity of the WM model; 1024 covers far more than a realistic desktop
+/// and is bounded so the state stays `Copy` for the layer's `std.cell.Cell`.
+/// Overflow is warned once by the layer (no silent loss).
+pub const MANAGED_WIN_CAP: u64 = 1024
+
+/// Windows this WM has mapped through `MapWin` and not yet seen destroyed or
+/// withdrawn. A ConfigureRequest from anything else is not ours to answer:
+/// ICCCM 4.1.5 says the WM must honor it exactly like the X server would.
+@derive(Copy)
+pub struct ManagedWins {
+    pub wins: [u32; 1024],
+    pub count: u64,
+    pub warned: bool,
+}
+
+pub fn ManagedWins.empty() -> ManagedWins {
+    ManagedWins { wins: [0u32; 1024], count: 0u64, warned: false }
+}
+
+pub fn ManagedWins.contains(m: ManagedWins, win: u32) -> bool {
+    let i: u64 = 0
+    while i < m.count && i < MANAGED_WIN_CAP {
+        if m.wins[i] == win { return true }
+        i += 1
+    }
+    false
+}
+
+/// Copy `m` with `win` recorded (idempotent, no-op at capacity with a
+/// one-shot warned flag).
+pub fn ManagedWins.add(m: ManagedWins, win: u32) -> ManagedWins {
+    let out = m
+    if ManagedWins.contains(out, win) { return out }
+    if out.count < MANAGED_WIN_CAP {
+        out.wins[out.count] = win
+        out.count += 1
+    } else if overflow_warns(out.warned, out.count, MANAGED_WIN_CAP) {
+        out.warned = true
+    }
+    out
+}
+
+/// Copy `m` without `win`.
+pub fn ManagedWins.remove(m: ManagedWins, win: u32) -> ManagedWins {
+    let out = ManagedWins.empty()
+    out.warned = m.warned
+    let i: u64 = 0
+    while i < m.count && i < MANAGED_WIN_CAP {
+        if m.wins[i] != win {
+            out.wins[out.count] = m.wins[i]
+            out.count += 1
+        }
+        i += 1
+    }
+    out
+}
+

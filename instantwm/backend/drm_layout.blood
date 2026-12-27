@@ -1,0 +1,398 @@
+namespace instantwm
+
+// DRM connector -> CRTC assignment, output layout/pointer hit regions and
+// connector type/name tables (pure).
+
+// ---------------------------------------------------------------------------
+// Connector -> CRTC assignment (bipartite maximum matching)
+// ---------------------------------------------------------------------------
+
+/// Assign heads to CRTCs, preserving valid existing assignments unless moving
+/// one is necessary to admit another head. Port of Rust
+/// backend/output/allocation.rs assign_output_resources: augmenting-path
+/// matching, input order breaks ties, callers pass resources in stable
+/// backend order. A preferred resource not listed in the head's candidates is
+/// ignored (it is no longer valid). A short `preferred` list is treated as
+/// empty rather than panicking (the Rust version asserts equal lengths).
+pub fn drm_assign_crtcs(candidates: Vec<Vec<u32>>, preferred: Vec<Option<u32>>) -> Vec<Option<u32>> {
+    let n = candidates.len()
+    let assigned: Vec<Option<u32>> = []
+    let i: u64 = 0
+    while i < n {
+        assigned.push(Option<u32>.None)
+        i += 1
+    }
+    if preferred.len() != n { return assigned }
+    // Pass 1: keep every still-valid preferred assignment, in input order.
+    let p: u64 = 0
+    while p < n {
+        match preferred[p] {
+            .Some(res) => {
+                if candidates[p].contains(res) && !assigned.contains(Option<u32>.Some(res)) {
+                    assigned[p] = Option<u32>.Some(res)
+                }
+            }
+            .None => {}
+        }
+        p += 1
+    }
+    // Pass 2: find an augmenting path for every still-unassigned head.
+    let head: u64 = 0
+    while head < n {
+        if assigned[head].is_none() {
+            drm_assign_augmenting_path(head, candidates, mut assigned)
+        }
+        head += 1
+    }
+    assigned
+}
+
+/// Breadth-first augmenting path from `start` (iterative: the VM has no
+/// recursion guarantee and hardware graphs are tiny anyway).
+fn drm_assign_augmenting_path(start: u64, candidates: Vec<Vec<u32>>, mut assigned: Vec<Option<u32>>) {
+    let n = candidates.len()
+    let parent: Map<u64, u64> = Map.new()
+    let via: Map<u64, u32> = Map.new()
+    let visited_res: Map<u32, bool> = Map.new()
+    let queue: Vec<u64> = []
+    queue.push(start)
+    let found_head: Option<u64> = .None
+    let found_res: u32 = 0u32
+    let qi: u64 = 0
+    while qi < queue.len() && found_head.is_none() {
+        let h = queue[qi]
+        qi += 1
+        for r in candidates[h].view_of() {
+            match visited_res.lookup(r) {
+                .Some(_) => {}
+                .None => {
+                    visited_res.insert(r, true)
+                    let owner: Option<u64> = .None
+                    let j: u64 = 0
+                    while j < n {
+                        match assigned[j] {
+                            .Some(a) => { if a == r { owner = .Some(j) } }
+                            .None => {}
+                        }
+                        j += 1
+                    }
+                    match owner {
+                        .None => {
+                            found_head = .Some(h)
+                            found_res = r
+                        }
+                        .Some(o) => {
+                            if o != start && parent.lookup(o).is_none() {
+                                parent.insert(o, h)
+                                via.insert(o, r)
+                                queue.push(o)
+                            }
+                        }
+                    }
+                }
+            }
+            if found_head.is_some() { break }
+        }
+    }
+    match found_head {
+        .Some(hf) => {
+            let cur = hf
+            let res = found_res
+            loop {
+                assigned[cur] = Option<u32>.Some(res)
+                match parent.lookup(cur) {
+                    .Some(p) => {
+                        let next_res = match via.lookup(cur) {
+                            .Some(v) => v,
+                            .None => 0u32,
+                        }
+                        cur = p
+                        res = next_res
+                    }
+                    .None => break,
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output layout and pointer hit regions
+// ---------------------------------------------------------------------------
+
+/// Saturating i32 add kept as a DRM-local compatibility alias for the shared
+/// `sat_add_i32` in core/geom.blood (TECH-DEBT D9).
+pub fn drm_sat_add_i32(a: i32, b: i32) -> i32 { sat_add_i32(a, b) }
+
+/// Bounds of the output rectangles, origin included (a layout above/left of
+/// the origin keeps its negative coordinates for absolute input mapping).
+/// Empty input returns the fallback size at (0, 0). Port of Rust
+/// output_layout_bounds.
+pub fn drm_output_layout_bounds(rects: Vec<Rect>, fallback: Size) -> Rect {
+    let min_x: Option<i32> = .None
+    let min_y: Option<i32> = .None
+    let max_x: Option<i32> = .None
+    let max_y: Option<i32> = .None
+    for r in rects.view_of() {
+        let right = sat_add_i32(r.x, r.w)
+        let bottom = sat_add_i32(r.y, r.h)
+        min_x = .Some(match min_x { .Some(v) => if v < r.x { v } else { r.x }, .None => r.x })
+        min_y = .Some(match min_y { .Some(v) => if v < r.y { v } else { r.y }, .None => r.y })
+        max_x = .Some(match max_x { .Some(v) => if v > right { v } else { right }, .None => right })
+        max_y = .Some(match max_y { .Some(v) => if v > bottom { v } else { bottom }, .None => bottom })
+    }
+    match (min_x, min_y, max_x, max_y) {
+        (.Some(x0), .Some(y0), .Some(x1), .Some(y1)) => Rect {
+            x: x0, y: y0,
+            w: if x1 - x0 > 0 { x1 - x0 } else { 1 },
+            h: if y1 - y0 > 0 { y1 - y0 } else { 1 },
+        },
+        _ => Rect {
+            x: 0, y: 0,
+            w: if fallback.w > 0 { fallback.w } else { 1 },
+            h: if fallback.h > 0 { fallback.h } else { 1 },
+        },
+    }
+}
+
+pub fn drm_output_layout_size(rects: Vec<Rect>, fallback: Size) -> Size {
+    let r = drm_output_layout_bounds(rects, fallback)
+    Size { w: r.w, h: r.h }
+}
+
+/// One output's logical hit region.
+@derive(std.Eq, std.Show, std.Copy)
+pub struct DrmHitRegion {
+    pub scanout: u32,
+    pub rect: Rect,
+}
+
+/// Every output whose region contains the pointer, in layout order. Outputs
+/// may overlap (output-management clients can position them so), so callers
+/// must dirty all matches, not just the first.
+pub fn drm_outputs_at_pointer(regions: Vec<DrmHitRegion>, p: Point) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for r in regions.view_of() {
+        if Rect.contains_point(r.rect, p) { out.push(r.scanout) }
+    }
+    out
+}
+
+/// One output in the automatic layout.
+pub struct DrmPlacement {
+    pub name: str,
+    pub rect: Rect,
+    pub automatic: bool,
+}
+
+/// Gap-free left-to-right placement of automatic outputs around anchored
+/// ones, sorted by (x, name). Port of plan_automatic_output_positions as used
+/// by compact_drm_automatic_layout: anchored outputs push the cursor right,
+/// automatic ones take the cursor. Returns placements in sorted order.
+pub fn drm_compact_layout(placements: Vec<DrmPlacement>) -> Vec<DrmPlacement> {
+    let indices: Vec<u64> = []
+    let xs: Vec<i32> = []
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < placements.len() {
+        indices.push(i)
+        xs.push(placements[i].rect.x)
+        names.push(placements[i].name.clone())
+        i += 1
+    }
+    let order = compact_order(move indices, xs, names)
+    let out: Vec<DrmPlacement> = []
+    let cursor: i32 = 0
+    for idx in order.view_of() {
+        let p = placements[idx].clone()
+        let x = if p.automatic {
+            let at = cursor
+            cursor = cursor + p.rect.w
+            at
+        } else {
+            let right = p.rect.x + p.rect.w
+            if right > cursor { cursor = right }
+            p.rect.x
+        }
+        out.push(DrmPlacement { name: p.name.clone(), rect: Rect { x, y: p.rect.y, w: p.rect.w, h: p.rect.h }, automatic: p.automatic })
+    }
+    out
+}
+
+/// Connector -> CRTC candidate lists from one possible-CRTC bitmask per head.
+/// Bit k of a mask selects CRTC index k (the C host reports a mask over its
+/// CRTC array; out-of-range bits are ignored).
+pub fn drm_candidates_from_masks(crtc_count: u32, masks: [u32]) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let i: u64 = 0u64
+    while i < masks.len() {
+        let row: Vec<u32> = []
+        let k: u32 = 0u32
+        while k < crtc_count && k < 32u32 {
+            if (masks[i] & drm_crtc_bit(k)) != 0u32 { row.push(k) }
+            k += 1u32
+        }
+        out.push(row)
+        i += 1u64
+    }
+    out
+}
+
+/// Preferred assignments as the signed array the C host carries (-1 = none).
+pub fn drm_preferred_from_ints(preferred: [i32]) -> Vec<Option<u32>> {
+    let out: Vec<Option<u32>> = []
+    let i: u64 = 0u64
+    while i < preferred.len() {
+        let v = preferred[i]
+        if v < 0i32 {
+            out.push(Option<u32>.None)
+        } else {
+            out.push(Option<u32>.Some(v.to_u32()))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Write an assignment list (-1 unassigned) into the C host's output array.
+pub fn drm_assignment_to_ints(assigned: Vec<Option<u32>>, mut out: [i32]) -> u32 {
+    let n = if assigned.len() < out.len() { assigned.len() } else { out.len() }
+    let i: u64 = 0u64
+    while i < n {
+        match assigned[i] {
+            .Some(v) => { out[i] = v.to_i32() }
+            .None => { out[i] = -1i32 }
+        }
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Connector type/name tables and card discovery (pure)
+// ---------------------------------------------------------------------------
+
+/// DRM_MODE_CONNECTOR_* values from linux/drm_mode.h.
+pub const DRM_CONNECTOR_UNKNOWN: u32 = 0u32
+pub const DRM_CONNECTOR_VGA: u32 = 1u32
+pub const DRM_CONNECTOR_DVII: u32 = 2u32
+pub const DRM_CONNECTOR_DVID: u32 = 3u32
+pub const DRM_CONNECTOR_DVIA: u32 = 4u32
+pub const DRM_CONNECTOR_COMPOSITE: u32 = 5u32
+pub const DRM_CONNECTOR_SVIDEO: u32 = 6u32
+pub const DRM_CONNECTOR_LVDS: u32 = 7u32
+pub const DRM_CONNECTOR_COMPONENT: u32 = 8u32
+pub const DRM_CONNECTOR_9PINDIN: u32 = 9u32
+pub const DRM_CONNECTOR_DISPLAYPORT: u32 = 10u32
+pub const DRM_CONNECTOR_HDMIA: u32 = 11u32
+pub const DRM_CONNECTOR_HDMIB: u32 = 12u32
+pub const DRM_CONNECTOR_TV: u32 = 13u32
+pub const DRM_CONNECTOR_EDP: u32 = 14u32
+pub const DRM_CONNECTOR_VIRTUAL: u32 = 15u32
+pub const DRM_CONNECTOR_DSI: u32 = 16u32
+pub const DRM_CONNECTOR_DPI: u32 = 17u32
+pub const DRM_CONNECTOR_WRITEBACK: u32 = 18u32
+pub const DRM_CONNECTOR_SPI: u32 = 19u32
+pub const DRM_CONNECTOR_USB: u32 = 20u32
+
+/// Connector type token used in the output name ("HDMI-A", "eDP", ...).
+/// Port of the switch table in drm_connector_type_name (wayland_drm.c).
+pub fn drm_connector_type_name(connector_type: u32) -> str {
+    match connector_type {
+        DRM_CONNECTOR_VGA => "VGA",
+        DRM_CONNECTOR_DVII => "DVI-I",
+        DRM_CONNECTOR_DVID => "DVI-D",
+        DRM_CONNECTOR_DVIA => "DVI-A",
+        DRM_CONNECTOR_COMPOSITE => "Composite",
+        DRM_CONNECTOR_LVDS => "LVDS",
+        DRM_CONNECTOR_COMPONENT => "Component",
+        DRM_CONNECTOR_DISPLAYPORT => "DP",
+        DRM_CONNECTOR_HDMIA => "HDMI-A",
+        DRM_CONNECTOR_HDMIB => "HDMI-B",
+        DRM_CONNECTOR_EDP => "eDP",
+        DRM_CONNECTOR_DSI => "DSI",
+        DRM_CONNECTOR_DPI => "DPI",
+        _ => "Unknown",
+    }
+}
+
+/// Full connector name: type token + connector_type_id, e.g. "eDP-1".
+pub fn drm_connector_name(connector_type: u32, id: u32) -> str {
+    "${drm_connector_type_name(connector_type)}-${id}"
+}
+
+/// Internal panel connectors (the lid policy suppresses these).
+pub fn drm_connector_internal(connector_type: u32) -> bool {
+    connector_type == DRM_CONNECTOR_EDP || connector_type == DRM_CONNECTOR_LVDS
+        || connector_type == DRM_CONNECTOR_DSI
+}
+
+/// udev DRM sysname "cardN" with at least one decimal digit after "card".
+pub fn drm_card_name_bytes(sysname: [u8]) -> bool {
+    if sysname.len() <= 4u64 { return false }
+    if sysname[0] != 99u8 || sysname[1] != 97u8 || sysname[2] != 114u8 || sysname[3] != 100u8 {
+        return false
+    }
+    let i: u64 = 4u64
+    while i < sysname.len() {
+        if sysname[i] < 48u8 || sysname[i] > 57u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn drm_card_name(sysname: str) -> bool {
+    drm_card_name_bytes(std.bytes.of_str(sysname))
+}
+
+/// Unsigned-byte lexicographic compare of two NUL-terminated fixed-stride
+/// C string fields in `buf` (C `strcmp` order).
+fn drm_cstr_less_than(buf: [u8], a_off: u64, b_off: u64, cap: u64) -> bool {
+    let i: u64 = 0u64
+    while i < cap {
+        let ca = buf[a_off + i]
+        let cb = buf[b_off + i]
+        if ca != cb { return ca < cb }
+        if ca == 0u8 { return false }
+        i += 1u64
+    }
+    false
+}
+
+/// Swap two fixed-stride NUL-terminated fields (used by the path insertion
+/// sort).
+fn drm_swap_cstr_fields(mut buf: [u8], a_off: u64, b_off: u64, cap: u64) {
+    let i: u64 = 0u64
+    while i < cap {
+        let tmp = buf[a_off + i]
+        buf[a_off + i] = buf[b_off + i]
+        buf[b_off + i] = tmp
+        i += 1u64
+    }
+}
+
+/// Insertion sort of NUL-terminated paths stored in fixed-stride fields by
+/// unsigned byte order (C strcmp order). Mirrors the card path sort in
+/// drm_find_and_open_card (wayland_drm.c); returns the record count sorted
+/// (0 when the buffer is too small or the stride is zero).
+pub fn drm_sort_paths(mut buf: [u8], stride: u32, count: u32) -> u32 {
+    let s = stride.to_u64()
+    if s == 0u64 { return 0u32 }
+    let n = count.to_u64()
+    if n * s > buf.len() { return 0u32 }
+    let a: u64 = 1u64
+    while a < n {
+        let j = a
+        while j > 0u64 {
+            let prev = (j - 1u64) * s
+            let cur = j * s
+            if !drm_cstr_less_than(buf, cur, prev, s) { break }
+            drm_swap_cstr_fields(mut buf, prev, cur, s)
+            j = j - 1u64
+        }
+        a += 1u64
+    }
+    count
+}
+

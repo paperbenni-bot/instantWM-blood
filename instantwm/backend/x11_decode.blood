@@ -1,0 +1,339 @@
+namespace instantwm
+
+// X11 property decoding, event translation and paint/cursor conversion
+// (pure helpers, unit-testable without an X server).
+
+// ---------------------------------------------------------------------------
+// Property decoding (pure: unit-testable without an X server)
+// ---------------------------------------------------------------------------
+
+/// Clamp a reported property element count to the capacity of the buffer the
+/// C shim filled.
+fn prop_len(total: u32, cap: u64) -> u64 {
+    let n = total.to_u64()
+    if n > cap { cap } else { n }
+}
+
+/// A UTF-8 property value: bytes up to the reported length and the first NUL.
+pub fn text_at(raw: [u8], total: u32) -> str {
+    let n = prop_len(total, raw.len())
+    let end: u64 = 0
+    while end < n && raw[end] != 0u8 { end += 1 }
+    if end == 0u64 { return "" }
+    std.text.from_utf8_lossy(raw[0..end])
+}
+
+/// `WM_CLASS`: NUL-separated `instance` then `class` (ICCCM 4.1.2.5).
+/// Returns `(instance, class)`; missing parts are empty strings.
+pub fn wm_class_at(raw: [u8], total: u32) -> (str, str) {
+    let n = prop_len(total, raw.len())
+    let instance = ""
+    let class = ""
+    let part: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        let at_end = i == n
+        if at_end || raw[i] == 0u8 {
+            if i > start {
+                let piece = std.text.from_utf8_lossy(raw[start..i])
+                if part == 0u64 { instance = piece } else if part == 1u64 { class = piece }
+                part += 1
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    (instance, class)
+}
+
+/// `WM_NORMAL_HINTS` flags (ICCCM 4.1.2.3). `USER_*` are user-specified
+/// (USPosition/USSize) and `PROGRAM_*` are program-specified (PPosition/PSize
+/// and the program-only min/max/inc/aspect/base/gravity hints).
+pub const HINT_USER_POSITION: u32 = 1u32
+pub const HINT_USER_SIZE: u32 = 2u32
+pub const HINT_PROGRAM_POSITION: u32 = 4u32
+pub const HINT_PROGRAM_SIZE: u32 = 8u32
+pub const HINT_PROGRAM_MIN_SIZE: u32 = 16u32
+pub const HINT_PROGRAM_MAX_SIZE: u32 = 32u32
+pub const HINT_PROGRAM_RESIZE_INC: u32 = 64u32
+pub const HINT_PROGRAM_ASPECT: u32 = 128u32
+pub const HINT_PROGRAM_BASE_SIZE: u32 = 256u32
+pub const HINT_PROGRAM_WIN_GRAVITY: u32 = 512u32
+
+/// The 18-word `WM_NORMAL_HINTS` array: flags, x, y, width, height, min_w,
+/// min_h, max_w, max_h, inc_w, inc_h, min_aspect_x/y, max_aspect_x/y, base_w,
+/// base_h, gravity. Fields are only taken when their flag is set.
+pub fn size_hints_at(words: [u32; 18], total: u32) -> (SizeHints, bool) {
+    let hints = SizeHints.empty()
+    let count = prop_len(total, 18u64)
+    if count == 0u64 { return (hints, false) }
+    let flags = words[0]
+    if count > 6u64 && flags & HINT_PROGRAM_MIN_SIZE != 0u32 {
+        hints.min_width = words[5].to_i32()
+        hints.min_height = words[6].to_i32()
+    }
+    if count > 8u64 && flags & HINT_PROGRAM_MAX_SIZE != 0u32 {
+        hints.max_width = words[7].to_i32()
+        hints.max_height = words[8].to_i32()
+    }
+    if count > 10u64 && flags & HINT_PROGRAM_RESIZE_INC != 0u32 {
+        hints.width_inc = words[9].to_i32()
+        hints.height_inc = words[10].to_i32()
+    }
+    if count > 16u64 && flags & HINT_PROGRAM_BASE_SIZE != 0u32 {
+        hints.base_width = words[15].to_i32()
+        hints.base_height = words[16].to_i32()
+    }
+    let size_flags = HINT_PROGRAM_MIN_SIZE | HINT_PROGRAM_MAX_SIZE | HINT_PROGRAM_RESIZE_INC | HINT_PROGRAM_BASE_SIZE | HINT_PROGRAM_ASPECT
+    (hints, flags & size_flags != 0u32)
+}
+
+/// Whether `WM_NORMAL_HINTS` explicitly requested a position via
+/// `USPosition` or `PPosition` with x/y words present. Rust checks
+/// `WmSizeHints.position.is_some()` to distinguish client-owned positions
+/// from compositor-owned (automatic) floating spawns.
+pub fn position_explicit_at(words: [u32; 18], total: u32) -> bool {
+    let count = prop_len(total, 18u64)
+    if count < 3u64 { return false }
+    words[0] & (HINT_USER_POSITION | HINT_PROGRAM_POSITION) != 0u32
+}
+
+/// Decode the `PAspect` (min_aspect_x/y, max_aspect_x/y) words of a
+/// `WM_NORMAL_HINTS` property as ratios. A zero denominator (or absent
+/// PAspect flag/words) leaves that bound at 0.0, matching Rust's
+/// `apply_size_hints_to_client`.
+pub fn size_aspect_at(words: [u32; 18], total: u32) -> (f32, f32) {
+    let min_aspect: f32 = 0.0
+    let max_aspect: f32 = 0.0
+    let count = prop_len(total, 18u64)
+    if count > 14u64 && words[0] & HINT_PROGRAM_ASPECT != 0u32 {
+        let min_x = words[11].to_i32()
+        let min_y = words[12].to_i32()
+        let max_x = words[13].to_i32()
+        let max_y = words[14].to_i32()
+        if min_y != 0 {
+            min_aspect = min_x.to_f32() / min_y.to_f32()
+        }
+        if max_y != 0 {
+            max_aspect = max_x.to_f32() / max_y.to_f32()
+        }
+    }
+    (min_aspect, max_aspect)
+}
+
+/// `WM_HINTS` UrgencyHint flag bit (ICCCM 4.1.2.4).
+pub const WM_HINTS_URGENCY: u32 = 1u32 << 8
+
+/// `WM_HINTS` (ICCCM 4.1.2.4): flags, input, initial_state, icon_pixmap,
+/// icon_window, icon_x, icon_y, icon_mask, window_group.
+/// Returns `(never_focus, urgent)`:
+/// - never_focus when InputHint is set and input is 0,
+/// - urgent when the UrgencyHint bit (1 << 8) is set.
+pub fn wm_hints_at(words: [u32; 9], total: u32) -> (bool, bool) {
+    let count = prop_len(total, 9u64)
+    if count == 0u64 { return (false, false) }
+    let flags = words[0]
+    let input = if count > 1u64 { words[1] } else { 1u32 }
+    let never_focus = flags & 1u32 != 0u32 && input == 0u32
+    let urgent = flags & WM_HINTS_URGENCY != 0u32
+    (never_focus, urgent)
+}
+
+/// `_NET_WM_DESKTOP`: the first word as a signed value. `0xFFFFFFFF`
+/// ("all desktops") is preserved as `ALL_DESKTOPS_SENTINEL` for the sticky path.
+pub fn desktop_at(words: [u32; 8], total: u32) -> Option<i64> {
+    if prop_len(total, 8u64) == 0u64 { return Option<i64>.None }
+    Option<i64>.Some(words[0].to_i64())
+}
+
+/// Whether an ATOM-list property contains `atom` (0 never matches).
+pub fn atom_list_has(words: [u32; 16], total: u32, atom: u64) -> bool {
+    if atom == 0u64 { return false }
+    let n = prop_len(total, 16u64)
+    let i: u64 = 0
+    while i < n {
+        if words[i].to_u64() == atom { return true }
+        i += 1
+    }
+    false
+}
+
+/// `_MOTIF_WM_HINTS` decoration field: returns `0` when the hints explicitly
+/// ask for no border/title decorations, else `fallback`.
+pub fn motif_border_at(words: [u32; 5], total: u32, fallback: i32) -> i32 {
+    if prop_len(total, 5u64) < 3u64 { return fallback }
+    let flags = words[0]
+    let decorations = words[2]
+    if flags & 2u32 == 0u32 { return fallback }
+    // MWM_DECOR_ALL(1) | MWM_DECOR_BORDER(2) | MWM_DECOR_TITLE(8)
+    if decorations & (1u32 | 2u32 | 8u32) == 0u32 { 0i32 } else { fallback }
+}
+
+/// Semantic slot `runtime.blood` expects for `_NET_WM_STATE` atoms:
+/// 1 modal, 2 maximized vertical, 3 maximized horizontal, 4 fullscreen,
+/// 0 anything else (ignored by the runtime).
+pub fn net_wm_state_slot(atom: u32, atoms: X11Atoms) -> u32 {
+    if atom == 0u32 { return 0u32 }
+    let a = atom.to_u64()
+    if a == atoms.net_wm_state_modal { 1u32 }
+    else if a == atoms.net_wm_state_max_vert { 2u32 }
+    else if a == atoms.net_wm_state_max_horz { 3u32 }
+    else if a == atoms.net_wm_state_fullscreen { 4u32 }
+    else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Event translation (pure)
+// ---------------------------------------------------------------------------
+
+/// Where a pointer event happened. Bar windows are tracked by the layer; any
+/// other non-root window is a client; the root window is the desktop.
+pub fn button_target_of(win: u64, root: u32, bars: BarList) -> ButtonTarget {
+    let w = win.to_u32()
+    if BarList.contains(bars, w) { return ButtonTarget.Bar(w) }
+    if w != root { return ButtonTarget.Client(w) }
+    ButtonTarget.Root
+}
+
+/// Decode an EWMH client message. Atom ids are resolved against the interned
+/// table; unknown message types return `None`.
+pub fn client_message_of(ev: WmEvent, atoms: X11Atoms) -> Option<ClientMsgKind> {
+    if atoms.wm_change_state != 0u64 && ev.atom == atoms.wm_change_state {
+        if ev.data[0] == WM_STATE_ICONIC.to_i64() { return .Some(.SetMinimized { minimized: true }) }
+        return .None
+    }
+    if ev.atom == atoms.net_wm_state {
+        let action = ev.data[0].to_u32()
+        let first = net_wm_state_slot(ev.data[1].to_u32(), atoms)
+        let second = net_wm_state_slot(ev.data[2].to_u32(), atoms)
+        return Option<ClientMsgKind>.Some(.NetWmState { action, first, second })
+    }
+    if ev.atom == atoms.net_active_window {
+        // EWMH _NET_ACTIVE_WINDOW: the message window field names the client
+        // to activate; data.l[0] is the source indication (2 for tools such
+        // as wmctrl/xdotool), not a window id.
+        return Option<ClientMsgKind>.Some(.NetActiveWindow { win: ev.win.to_u32() })
+    }
+    if ev.atom == atoms.net_wm_desktop {
+        return Option<ClientMsgKind>.Some(.NetWmDesktop { win: ev.win.to_u32(), desktop: ev.data[0] })
+    }
+    if ev.atom == atoms.net_current_desktop {
+        return Option<ClientMsgKind>.Some(.NetCurrentDesktop { desktop: ev.data[0].to_u32() })
+    }
+    if ev.atom == atoms.net_system_tray_opcode {
+        // XEMBED: data[1] = opcode, data[2] = the icon window for REQUEST_DOCK.
+        return Option<ClientMsgKind>.Some(.TrayRequest { win: ev.data[2].to_u32() })
+    }
+    if ev.atom == atoms.net_wm_moveresize {
+        // EWMH _NET_WM_MOVERESIZE: x_root, y_root, direction, button, source.
+        return Option<ClientMsgKind>.Some(.NetWmMoveresize {
+            win: ev.win.to_u32(),
+            x_root: ev.data[0].to_i32(),
+            y_root: ev.data[1].to_i32(),
+            direction: ev.data[2].to_u32(),
+            button: ev.data[3].to_u32(),
+        })
+    }
+    Option<ClientMsgKind>.None
+}
+
+/// Translate one flat X event into the backend-neutral vocabulary.
+///
+/// Pointer coordinates are root coordinates (`WmEvent.w/h`): the runtime hit
+/// tests monitors and clients against them. Events the Backend effect service
+/// has no representation for (configure/map/reparent/create notify, selection
+/// traffic, server errors) are dropped here.
+pub fn translate_wm_event(
+    ev: WmEvent, atoms: X11Atoms, root: u32, bars: BarList,
+) -> Option<BackendEvent> {
+    match ev.kind {
+        EV_KEY_PRESS => Option<BackendEvent>.Some(
+            .KeyPress { keysym: ev.keysym, mods: ev.mods, code: ev.keycode },
+        ),
+        EV_KEY_RELEASE => Option<BackendEvent>.Some(.KeyRelease { code: ev.keycode }),
+        EV_BUTTON_PRESS => Option<BackendEvent>.Some(.ButtonPress {
+            target: button_target_of(ev.win, root, bars),
+            button: ev.button,
+            x: ev.w,
+            y: ev.h,
+            mods: ev.mods,
+        }),
+        EV_BUTTON_RELEASE => Option<BackendEvent>.Some(.ButtonRelease {
+            target: button_target_of(ev.win, root, bars),
+            button: ev.button,
+            x: ev.w,
+            y: ev.h,
+        }),
+        EV_MOTION => Option<BackendEvent>.Some(.Motion { x: ev.w, y: ev.h }),
+        EV_ENTER => Option<BackendEvent>.Some(.Enter { win: ev.win.to_u32() }),
+        EV_LEAVE => Option<BackendEvent>.Some(.Leave { win: ev.win.to_u32() }),
+        EV_MAP_REQUEST => Option<BackendEvent>.Some(.MapRequest { win: ev.win.to_u32() }),
+        EV_CONFIGURE_REQUEST => Option<BackendEvent>.Some(.ConfigureRequest {
+            win: ev.win.to_u32(),
+            x: ev.x,
+            y: ev.y,
+            w: ev.w,
+            h: ev.h,
+            border: ev.border,
+        }),
+        EV_DESTROY_NOTIFY => Option<BackendEvent>.Some(.Destroy { win: ev.win.to_u32() }),
+        EV_UNMAP_NOTIFY => Option<BackendEvent>.Some(.Unmap {
+            win: ev.win.to_u32(),
+            synthetic: ev.synthetic != 0u8,
+        }),
+        EV_PROPERTY_NOTIFY => Option<BackendEvent>.Some(.Property {
+            win: ev.win.to_u32(),
+            atom: ev.atom.to_u32(),
+        }),
+        EV_CLIENT_MESSAGE => {
+            match client_message_of(ev, atoms) {
+                .Some(kind) => Option<BackendEvent>.Some(.ClientMessage { win: ev.win.to_u32(), kind }),
+                .None => Option<BackendEvent>.None,
+            }
+        }
+        EV_RANDR_SCREEN_CHANGE | EV_RANDR_NOTIFY => Option<BackendEvent>.Some(.RandrChanged),
+        EV_FOCUS_IN => Option<BackendEvent>.Some(.FocusIn { win: ev.win.to_u32(), mode: ev.mode }),
+        EV_FOCUS_OUT => Option<BackendEvent>.Some(.FocusOut { win: ev.win.to_u32(), mode: ev.mode }),
+        EV_MAPPING_NOTIFY => Option<BackendEvent>.Some(.MappingNotify),
+        EV_EXPOSE => Option<BackendEvent>.Some(.Expose { win: ev.win.to_u32() }),
+        EV_XI_RAW_MOTION => Option<BackendEvent>.Some(.RawMotion),
+        _ => Option<BackendEvent>.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paint / cursor conversion (pure)
+// ---------------------------------------------------------------------------
+
+/// Solid X pixel for a paint color: `0xRRGGBB` (the X server has no alpha in
+/// a background pixel; the drawing path keeps alpha separately).
+pub fn color_pixel(c: PaintColor) -> u32 {
+    c.r.to_u32() << 16 | c.g.to_u32() << 8 | c.b.to_u32()
+}
+
+/// Map the backend-neutral cursor vocabulary to X cursor font shapes.
+/// XC_hand2 is the pointing (link) hand. Rust's X11 backend projects its
+/// active move cursor (`AltCursor::Move`) to XC_fleur, while Wayland maps the
+/// same semantic shape to the closed-hand `grabbing` icon; Blood mirrors that
+/// per-backend projection, so CURSOR_GRABBING is XC_fleur here.
+/// The eight directional resize shapes use the distinct side/corner glyphs
+/// from X11/cursorfont.h so each side and corner has its own cursor.
+pub fn cursor_x11_shape(shape: u32) -> u32 {
+    if shape == CURSOR_CROSSHAIR { 34u32 } // XC_crosshair
+    else if shape == CURSOR_FLEUR { 52u32 } // XC_fleur
+    else if shape == CURSOR_HAND1 { 60u32 } // XC_hand2 (pointing hand)
+    else if shape == CURSOR_GRABBING { 52u32 } // XC_fleur (Rust AltCursor::Move on X11)
+    else if shape == CURSOR_SB_V { 116u32 } // XC_sb_v_double_arrow
+    else if shape == CURSOR_SB_H { 108u32 } // XC_sb_h_double_arrow
+    else if shape == CURSOR_RESIZE_N { 138u32 } // XC_top_side
+    else if shape == CURSOR_RESIZE_S { 16u32 } // XC_bottom_side
+    else if shape == CURSOR_RESIZE_E { 96u32 } // XC_right_side
+    else if shape == CURSOR_RESIZE_W { 70u32 } // XC_left_side
+    else if shape == CURSOR_RESIZE_NW { 134u32 } // XC_top_left_corner
+    else if shape == CURSOR_RESIZE_NE { 136u32 } // XC_top_right_corner
+    else if shape == CURSOR_RESIZE_SE { 14u32 } // XC_bottom_right_corner
+    else if shape == CURSOR_RESIZE_SW { 12u32 } // XC_bottom_left_corner
+    else { 68u32 } // XC_left_ptr
+}
+
