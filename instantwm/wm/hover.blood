@@ -320,13 +320,32 @@ pub fn monitor_under_point(m: Model, p: Point) -> Option<Monitor> {
     Option<Monitor>.None
 }
 
+/// Like [[monitor_under_point]] without cloning the monitor (and its client list).
+pub fn monitor_id_under_point(m: Model, p: Point) -> Option<u64> {
+    for mon in m.monitors.view_of() {
+        if Rect.contains_point(mon.rect, p) { return Option<u64>.Some(mon.id) }
+    }
+    Option<u64>.None
+}
+
+/// Borrow the monitor whose rectangle contains `p`.
+pub fn monitor_under_point_view(m: Model, p: Point) -> Option<view Monitor> from { m } {
+    for mon in m.monitors.view_of() {
+        if Rect.contains_point(mon.rect, p) { return Option<view Monitor>.Some(mon) }
+    }
+    Option<view Monitor>.None
+}
+
 /// Whether a monitor currently presents its tags as a tiled layout
 /// (Rust `PresentationMode::is_tiling`: Tiled and Maximized; only the
 /// Floating lens is free-positioned).
 pub fn monitor_is_tiling_layout(s: CoreState, mon_id: u64) -> bool {
-    match drag_view_of(s, mon_id) {
-        .Some(v) => v.1.presentation != .Floating,
-        .None => false,
+    let mi = match Model.monitor_index(s.model, mon_id) { .Some(i) => i, .None => return false }
+    let mon = match s.model.monitors.get_view(mi) { .Some(m) => m, .None => return false }
+    let sel = Monitor.selected_tags(mon)
+    match mon.per_tag.get_view(sel) {
+        .Some(pt) => pt.presentation != .Floating,
+        .None => true,
     }
 }
 
@@ -335,8 +354,8 @@ pub fn monitor_is_tiling_layout(s: CoreState, mon_id: u64) -> bool {
 /// non-tiled presentation (Rust accepts_floating_resize).
 pub fn hover_accepts_floating_resize(s: CoreState, c: Client) -> bool {
     let mon_id = match Model.monitor_of_client(s.model, c.win) { .Some(id) => id, .None => return false }
-    let mon = match monitor_by_id(s.model, mon_id) { .Some(m) => m, .None => return false }
-    if !Client.is_visible(c.clone(), Monitor.visible_tags(mon)) { return false }
+    let mon = match monitor_by_id_view(s.model, mon_id) { .Some(m) => m, .None => return false }
+    if !Client.is_visible(c, Monitor.visible_tags(mon)) { return false }
     ClientMode.is_normal_floating(c.mode) || !monitor_is_tiling_layout(s, mon_id)
 }
 
@@ -364,12 +383,12 @@ pub fn hover_point_occluded_above(m: Model, win: u32, p: Point) -> bool {
         above.push(w)
     }
     for w in above.view_of() {
-        match managed_client_of(m, w) {
+        match managed_client_view(m, w) {
             .Some(c) => {
                 match Model.monitor_of_client(m, c.win) {
-                    .Some(mon_id) => match monitor_by_id(m, mon_id) {
+                    .Some(mon_id) => match monitor_by_id_view(m, mon_id) {
                         .Some(mon) => {
-                            if Client.is_visible(c.clone(), Monitor.visible_tags(mon))
+                            if Client.is_visible(c, Monitor.visible_tags(mon))
                                 && Rect.contains_point(client_total_rect(c), p) {
                                 return true
                             }
@@ -399,19 +418,19 @@ pub struct HoverResizeHit { pub win: u32, pub edges: ResizeEdges, pub geo: Rect 
 /// Validate a tracked window's border band against the pointer output,
 /// visibility, presentation and stacking (Rust resize_target_at).
 pub fn resize_target_at(s: CoreState, win: u32, root: Point) -> Option<HoverResizeHit> {
-    let pointer_mon = match monitor_under_point(s.model, root) {
+    let pointer_mon = match monitor_under_point_view(s.model, root) {
         .Some(m) => m,
         .None => return Option<HoverResizeHit>.None,
     };
-    let c = match managed_client_of(s.model, win) {
+    let c = match managed_client_view(s.model, win) {
         .Some(c) => c,
         .None => return Option<HoverResizeHit>.None,
     };
     if hover_bar_contains_y(pointer_mon, root.y) {
         return Option<HoverResizeHit>.None
     }
-    if !hover_accepts_floating_resize(s, c.clone()) { return Option<HoverResizeHit>.None }
-    if !client_resize_border_hit(c.clone(), root, RESIZE_BORDER_ZONE) {
+    if !hover_accepts_floating_resize(s, c) { return Option<HoverResizeHit>.None }
+    if !client_resize_border_hit(c, root, RESIZE_BORDER_ZONE) {
         return Option<HoverResizeHit>.None
     }
     if hover_point_occluded_above(s.model, win, root) { return Option<HoverResizeHit>.None }
@@ -424,10 +443,10 @@ pub fn resize_target_at(s: CoreState, win: u32, root: Point) -> Option<HoverResi
 
 /// Count tiling-tree members visible on one monitor.
 fn hover_tiled_count(mon: Monitor) -> u32 {
-    let sel = Monitor.visible_tags(mon.clone())
+    let sel = Monitor.visible_tags(mon)
     let n: u32 = 0
     for c in mon.clients.view_of() {
-        if Client.is_tiling_tree_member(c.clone(), sel) { n += 1 }
+        if Client.is_tiling_tree_member(c, sel) { n += 1 }
     }
     n
 }
@@ -437,25 +456,26 @@ fn hover_tiled_count(mon: Monitor) -> u32 {
 /// semantics, and any pixel over a visible client (borders included) is not a
 /// gap.
 pub fn pointer_tree_gap_resize_target(s: CoreState, p: Point) -> Option<(u32, ResizeEdges)> {
-    let mon = match monitor_under_point(s.model, p) {
+    let mon = match monitor_under_point_view(s.model, p) {
         .Some(m) => m,
         .None => return Option<(u32, ResizeEdges)>.None,
     };
-    let (mon, pt) = match drag_view_of(s, mon.id) {
+    let sel = Monitor.selected_tags(mon)
+    let pt = match mon.per_tag.get_view(sel) {
         .Some(v) => v,
         .None => return Option<(u32, ResizeEdges)>.None,
     };
     if pt.presentation != .Tiled { return Option<(u32, ResizeEdges)>.None }
     for owner in s.model.monitors.view_of() {
-        let sel = Monitor.visible_tags(owner.clone())
+        let sel = Monitor.visible_tags(owner)
         for c in owner.clients.view_of() {
-            if Client.is_visible(c.clone(), sel)
-                && Rect.contains_point(client_total_rect(c.clone()), p) {
+            if Client.is_visible(c, sel)
+                && Rect.contains_point(client_total_rect(c), p) {
                 return Option<(u32, ResizeEdges)>.None
             }
         }
     }
-    let work = Monitor.work_rect(mon.clone())
+    let work = Monitor.work_rect(mon)
     let inner = s.config.layout.inner_gap
     if pt.tree.leaves().len() <= 1 || inner <= 0 || !Rect.contains_point(work, p) {
         return Option<(u32, ResizeEdges)>.None
@@ -467,7 +487,7 @@ pub fn pointer_tree_gap_resize_target(s: CoreState, p: Point) -> Option<(u32, Re
         // borders and unused pixels at the work-area edge.
         let gapped = apply_gaps(slot, work, inner, 0, gaps_on)
         if Rect.contains_point(gapped, p) { return Option<(u32, ResizeEdges)>.None }
-        let c = match managed_client_of(s.model, win) {
+        let c = match managed_client_view(s.model, win) {
             .Some(c) => c,
             .None => return Option<(u32, ResizeEdges)>.None,
         };
@@ -496,11 +516,11 @@ pub enum BorderRingTarget {
 /// tiling tree actually has a seam (`tree_can_resize_side`). Occluded or
 /// bar-covered pixels are not targets.
 pub fn tiled_border_resize_edges_at(s: CoreState, win: u32, root: Point) -> ResizeEdges {
-    let pointer_mon = match monitor_under_point(s.model, root) {
+    let pointer_mon = match monitor_under_point_view(s.model, root) {
         .Some(m) => m,
         .None => return ResizeEdges.none(),
     };
-    let c = match managed_client_of(s.model, win) {
+    let c = match managed_client_view(s.model, win) {
         .Some(c) => c,
         .None => return ResizeEdges.none(),
     };
@@ -509,13 +529,13 @@ pub fn tiled_border_resize_edges_at(s: CoreState, win: u32, root: Point) -> Resi
         .Some(id) => id,
         .None => return ResizeEdges.none(),
     };
-    let mon = match monitor_by_id(s.model, mon_id) {
+    let mon = match monitor_by_id_view(s.model, mon_id) {
         .Some(m) => m,
         .None => return ResizeEdges.none(),
     };
-    if !Client.is_visible(c.clone(), Monitor.visible_tags(mon)) { return ResizeEdges.none() }
+    if !Client.is_visible(c, Monitor.visible_tags(mon)) { return ResizeEdges.none() }
     if !ClientMode.is_normal_tiling(c.mode) { return ResizeEdges.none() }
-    if !client_border_ring_contains(c.clone(), root) { return ResizeEdges.none() }
+    if !client_border_ring_contains(c, root) { return ResizeEdges.none() }
     if hover_point_occluded_above(s.model, win, root) { return ResizeEdges.none() }
     tiled_resize_edges_at(s, win, root)
 }
@@ -526,7 +546,7 @@ pub fn tiled_border_resize_edges_at(s: CoreState, win: u32, root: Point) -> Resi
 /// window hides every lower ring, while the topmost window's own ring is
 /// offered directly (no interior visit needed).
 pub fn visible_border_ring_target(s: CoreState, root: Point) -> Option<BorderRingTarget> {
-    let pointer_mon = match monitor_under_point(s.model, root) {
+    let pointer_mon = match monitor_under_point_view(s.model, root) {
         .Some(m) => m,
         .None => return Option<BorderRingTarget>.None,
     };
@@ -538,7 +558,7 @@ pub fn visible_border_ring_target(s: CoreState, root: Point) -> Option<BorderRin
     while i > 0 {
         i -= 1
         let win = z.get(i) ?? 0u32
-        let c = match managed_client_of(s.model, win) {
+        let c = match managed_client_view(s.model, win) {
             .Some(c) => c,
             .None => continue,
         };
@@ -546,15 +566,15 @@ pub fn visible_border_ring_target(s: CoreState, root: Point) -> Option<BorderRin
             .Some(id) => id,
             .None => continue,
         };
-        let mon = match monitor_by_id(s.model, mon_id) {
+        let mon = match monitor_by_id_view(s.model, mon_id) {
             .Some(m) => m,
             .None => continue,
         };
-        if !Client.is_visible(c.clone(), Monitor.visible_tags(mon)) { continue }
-        if !Rect.contains_point(client_total_rect(c.clone()), root) { continue }
+        if !Client.is_visible(c, Monitor.visible_tags(mon)) { continue }
+        if !Rect.contains_point(client_total_rect(c), root) { continue }
         // Topmost visible surface at the point: only its own ring can be hit.
-        if client_border_ring_contains(c.clone(), root) {
-            if hover_accepts_floating_resize(s, c.clone()) {
+        if client_border_ring_contains(c, root) {
+            if hover_accepts_floating_resize(s, c) {
                 let edges = resize_edges_from_hit(
                     Size { w: c.geo.w, h: c.geo.h },
                     Point { x: root.x - c.geo.x, y: root.y - c.geo.y },
@@ -585,8 +605,8 @@ fn hover_origin_candidate(
     match hovered {
         .Some(win) => {
             if !physical && origin != Option<u32>.Some(win) { return Option<u32>.None }
-            let c = match managed_client_of(s.model, win) { .Some(c) => c, .None => return Option<u32>.None };
-            if !hover_accepts_floating_resize(s, c.clone()) { return Option<u32>.None }
+            let c = match managed_client_view(s.model, win) { .Some(c) => c, .None => return Option<u32>.None };
+            if !hover_accepts_floating_resize(s, c) { return Option<u32>.None }
             // Only content pixels remember the interior; border-ring and band
             // pixels are resize handles, never an interior origin.
             if !Rect.contains_point(client_content_rect(c), root) { return Option<u32>.None }
@@ -612,11 +632,11 @@ fn hover_root_border_target(s: CoreState, root: Point) -> Option<HoverResizeHit>
             .Some(hit) => return Option<HoverResizeHit>.Some(hit),
             .None => {}
         }
-        match managed_client_of(s.model, win) {
+        match managed_client_view(s.model, win) {
             .Some(c) => match Model.monitor_of_client(s.model, c.win) {
-                .Some(mon_id) => match monitor_by_id(s.model, mon_id) {
+                .Some(mon_id) => match monitor_by_id_view(s.model, mon_id) {
                     .Some(mon) => {
-                        if Client.is_visible(c.clone(), Monitor.visible_tags(mon))
+                        if Client.is_visible(c, Monitor.visible_tags(mon))
                             && Rect.contains_point(client_total_rect(c), root) {
                             return Option<HoverResizeHit>.None
                         }
@@ -798,15 +818,15 @@ pub fn direct_border_press_plan(s: CoreState, root: Point, button: u8) -> HoverP
 /// Whether any visible client on the selected monitor is tiled (Rust
 /// has_visible_tiled_client).
 pub fn has_visible_tiled_client(s: CoreState) -> bool {
-    let mon = match CoreState.selected_monitor(s) { .Some(m) => m, .None => return false }
-    let pt = match mon.per_tag.lookup(Monitor.selected_tags(mon.clone())) {
-        .Some(p) => p,
-        .None => PerTagState.new(),
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return false }
+    let mon = match s.model.monitors.get_view(mi) { .Some(m) => m, .None => return false }
+    let sel = Monitor.visible_tags(mon)
+    match mon.per_tag.get_view(Monitor.selected_tags(mon)) {
+        .Some(pt) => if pt.presentation == .Floating { return false },
+        .None => {}
     }
-    if pt.presentation == .Floating { return false }
-    let sel = Monitor.visible_tags(mon.clone())
     for c in mon.clients.view_of() {
-        if Client.is_visible(c.clone(), sel) && !ClientMode.is_normal_floating(c.mode) { return true }
+        if Client.is_visible(c, sel) && !ClientMode.is_normal_floating(c.mode) { return true }
     }
     false
 }
@@ -820,7 +840,7 @@ pub fn hover_offer_focus_target(s: CoreState, offer: HoverOffer) -> Option<u32> 
     let win = match HoverOffer.target(offer) { .Some((w, _)) => w, .None => return Option<u32>.None }
     if !ffm_allows(s.config.window.ffm, .PointerMotion) { return Option<u32>.None }
     if CoreState.selected_window(s) == Option<u32>.Some(win) { return Option<u32>.None }
-    match CoreState.client(s.clone(), win) {
+    match managed_client_view(s.model, win) {
         .Some(c) => if c.never_focus { return Option<u32>.None },
         .None => return Option<u32>.None,
     }
@@ -954,10 +974,10 @@ pub fn hover_focus_raise(mut rt: Runtime, win: u32) -> Vec<Effect> {
 pub fn floating_edges_at(s: CoreState, p: Point) -> ResizeEdges {
     let threshold = s.config.window.snap_threshold
     for mon in s.model.monitors.view_of() {
-        let sel = Monitor.visible_tags(mon.clone())
+        let sel = Monitor.visible_tags(mon)
         for c in mon.clients.view_of() {
             if c.mode.placement != .Floating { continue }
-            if !Client.is_visible(c.clone(), sel) { continue }
+            if !Client.is_visible(c, sel) { continue }
             let edges = edge_hit(c.geo, p, threshold)
             if ResizeEdges.any(edges) { return edges }
         }

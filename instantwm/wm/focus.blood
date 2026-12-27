@@ -126,8 +126,8 @@ fn resolve_on_monitor(monitor: Monitor, requested: Option<u32>) -> Option<u32> {
 /// Focus never mutates persistent z-order.
 pub fn focus_commit(mut m: Model, mon_id: u64, target: Option<u32>) -> (Option<u32>, Vec<Effect>) {
     let mi = match Model.monitor_index(m, mon_id) { .Some(i) => i, .None => return (.None, []) }
-    let monitor = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return (.None, []) }
-    let prev = monitor.selected
+    let prev = match m.monitors.get_view(mi) { .Some(mon) => mon.selected, .None => return (.None, []) }
+    let overview_active = match m.monitors.get_view(mi) { .Some(mon) => mon.overview.is_some(), .None => false }
     let effects: Vec<Effect> = []
     match prev {
         .Some(p) => {
@@ -135,36 +135,36 @@ pub fn focus_commit(mut m: Model, mon_id: u64, target: Option<u32>) -> (Option<u
         }
         .None => {}
     }
-    monitor.selected = target
-    let overview_active = monitor.overview.is_some()
-    // Keep the overview's private card emphasis aligned with real focus
-    // changes (Rust overview::follow_focus), without touching focus history.
-    if overview_active { overview_apply_follow_focus(mut monitor, target) }
-    match target {
-        .Some(w) => {
-            // Rust update_focus_state records per-tag and global MRU only when
-            // no overview is active; overview selection is committed on exit.
-            if !overview_active {
-                let selected_tags = Monitor.selected_tags(monitor)
-                monitor.record_focus(selected_tags, w)
-            }
-            // clear urgency on the target
-            match Monitor.client_index(monitor, w) {
-                .Some(ci) => {
-                    let c = monitor.clients.get_cloned(ci) ?? Client.new(w)
-                    if c.is_urgent {
-                        c.is_urgent = false
-                        effects.push(.SetUrgency { win: w, urgent: false })
-                        monitor.clients = clients_replace_at(std.mem.take(mut monitor.clients), ci, c)
-                    }
+    {
+        let mons = std.Vec.slice_mut(mut m.monitors, mi, mi + 1u64)
+        mons[0].selected = target
+        // Keep the overview's private card emphasis aligned with real focus
+        // changes (Rust overview::follow_focus), without touching focus history.
+        if overview_active { overview_apply_follow_focus(mut mons[0], target) }
+        match target {
+            .Some(w) => {
+                // Rust update_focus_state records per-tag and global MRU only when
+                // no overview is active; overview selection is committed on exit.
+                if !overview_active {
+                    let selected_tags = Monitor.selected_tags(mons[0])
+                    Monitor.record_focus(mut mons[0], selected_tags, w)
                 }
-                .None => {}
+                // clear urgency on the target in place
+                match Monitor.client_index(mons[0], w) {
+                    .Some(ci) => {
+                        let clients = std.Vec.slice_mut(mut mons[0].clients, ci, ci + 1u64)
+                        if clients[0].is_urgent {
+                            clients[0].is_urgent = false
+                            effects.push(.SetUrgency { win: w, urgent: false })
+                        }
+                    }
+                    .None => {}
+                }
+                effects.push(.FocusWin(w))
             }
-            effects.push(.FocusWin(w))
+            .None => {}
         }
-        .None => {}
     }
-    m.monitors = monitors_replace_at(std.mem.take(mut m.monitors), mi, monitor)
     match target {
         .Some(w) => { if !overview_active { m.record_global_focus(w) } }
         .None => {}
@@ -606,17 +606,17 @@ pub fn should_hover_focus(
     if !ffm_allows(s.config.window.ffm, trigger) { return false }
     if CoreState.selected_window(s) == Option<u32>.Some(win) { return false }
     let (mi, ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => return false }
-    let monitor = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return false }
-    let c = match monitor.clients.get_cloned(ci) { .Some(c) => c, .None => return false }
+    let monitor = match s.model.monitors.get_view(mi) { .Some(m) => m, .None => return false }
+    let c = match monitor.clients.get_view(ci) { .Some(c) => c, .None => return false }
     if c.never_focus { return false }
-    let selected_tags = Monitor.visible_tags(monitor.clone())
-    if !Client.is_visible(c.clone(), selected_tags) { return false }
+    let selected_tags = Monitor.visible_tags(monitor)
+    if !Client.is_visible(c, selected_tags) { return false }
     // Rust HoveredClient.is_floating is placement == Floating.
     let is_floating = c.mode.placement == .Floating
     if is_floating && !s.config.window.ffm_float && !entering_root {
         // Rust `!monitor.is_tiling_layout()`: PresentationMode::is_tiling
         // counts both Tiled and Maximized; only the Floating lens is free.
-        let pt = match monitor.per_tag.lookup(Monitor.selected_tags(monitor.clone())) {
+        let pt = match monitor.per_tag.lookup(Monitor.selected_tags(monitor)) {
             .Some(p) => p,
             .None => PerTagState.new(),
         };
@@ -657,9 +657,9 @@ pub fn apply_hover_focus_state(
         .None => {
             match pointer_pos {
                 .Some(p) => {
-                    match monitor_under_point(s.model.clone(), p) {
-                        .Some(monitor) => {
-                            let (_, monitor_focus_effects) = select_monitor_focus(mut s, monitor.id)
+                    match monitor_id_under_point(s.model, p) {
+                        .Some(monitor_id) => {
+                            let (_, monitor_focus_effects) = select_monitor_focus(mut s, monitor_id)
                             for e in monitor_focus_effects.view_of() { effects.push(e.clone()) }
                         }
                         .None => {}
@@ -671,13 +671,12 @@ pub fn apply_hover_focus_state(
         }
     };
     let (mi, _ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => return effects }
-    let monitor = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return effects }
-    let hovered_mon_id = monitor.id
+    let hovered_mon_id = match s.model.monitors.get_view(mi) { .Some(m) => m.id, .None => return effects }
     if s.model.selected_mon != hovered_mon_id {
         let (_, monitor_focus_effects) = select_monitor_focus(mut s, hovered_mon_id)
         for e in monitor_focus_effects.view_of() { effects.push(e.clone()) }
     }
-    if should_hover_focus(s.clone(), win, trigger, entering_root) {
+    if should_hover_focus(s, win, trigger, entering_root) {
         let selected_mon = s.model.selected_mon
         for e in focus_resolve_commit(mut s, selected_mon, Option<u32>.Some(win)).view_of() {
             effects.push(e.clone())
