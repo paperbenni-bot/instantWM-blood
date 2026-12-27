@@ -265,9 +265,16 @@ Secondary paths:
 - **Linear handles:** `Runtime`, `StatusSource`, `IpcServer`, `IpcPending`,
   D-Bus handles and `std.os.Fd` are linear; close/consume them on every path
   (`Runtime.close`, `StatusSource.close`, `IpcServer.close`).
-- **Stable identifiers:** see root `AGENTS.md`. Wire/ABI names (`wm_*`,
-  `wmwl_*`, `wmdbus_*`, IPC JSON keys, TOML keys, action strings, X11 atoms,
-  Wayland protocol interfaces, `@repr(C)` layouts) are not refactor targets.
+- **Compatibility.** Preserve IPC JSON fields and commands, TOML keys,
+  CLI flags and actions, serialized enum strings, X11 atoms and Wayland
+  interfaces during refactors. Regenerate protocol bindings from their
+  definitions. Keep C symbols and Blood `@c_symbol` declarations in sync,
+  including `wm_*`, `wmwl_*`, `wmdbus_*`, `host_*` and `wm_test_*`.
+  Match `@repr(C)` fields and order to the corresponding host headers.
+- **Module boundaries.** Keep shared policy in Blood and native handles
+  and protocol state in the C hosts. A short module header can explain
+  ownership and dependencies. Name unfamiliar flags and bitmasks or
+  explain them where they are used.
 - **Naming:** full words in new code; `*_fixture_*` test helpers; shared
   fixtures in `test_fixtures_tests.blood` are `fixture_*`/`FIXTURE_*` (only
   `FX_RECT_800`/`fx_state_default` remain legacy names while reserved
@@ -281,20 +288,8 @@ Secondary paths:
 - **Test discovery:** any `*_tests.blood` file joins the test batch. Shared
   fixtures live in `instantwm/test_fixtures_tests.blood` (suffix puts it in the
   tests batch only; production builds skip it). It has no `test` blocks itself.
-- **Engines:**
-  - `--engine vm`: pure tests + `pkg/verify` model/property tests. Host-effect
-    tests are refused (expected). Current full run: picked=1498, executed=979,
-    refused=519, 0 failures.
-  - `--release --engine native` under Xvfb: real X11/Wayland/D-Bus/process
-    tests; current full run: picked=1498, executed=1486, refused=12, 0 failures
-    (exit status 2 is normal due to refusals).
-- **Verify models:** `wm/mode_model_tests.blood` (ClientMode),
-  `wm/verify_model_tests.blood` (tags), `runtime/hover_model_tests.blood`,
-  `runtime/drag_model_tests.blood`, `runtime/tag_drag_model_tests.blood`,
-  `runtime/scratchpad_runtime_tests.blood`, `layout/verify_tests.blood`,
-  `layout/verify_border_tests.blood`, `ui/verify_paint_tests.blood`. They project
-  a real `CoreState` fixture, run real functions, and let `pkg/verify` explore
-  transitions/invariants.
+- **Test selection and models.** [Testing](TESTING.md) covers the isolated
+  runner, engine tags, and the scope and limits of each verification model.
 - **Native host tests:** `backend/x11_backend_tests.blood`,
   `backend/wayland_tests.blood`, `backend/xwayland_tests.blood`,
   `backend/protocol_tests.blood`, `wayland_drm_tests.blood`, `sni_tests.blood`,
@@ -306,15 +301,6 @@ Secondary paths:
   etc; full harness `scripts/bench-runtime.sh` updates `docs/RUNTIME-PERF.md`.
 - **Screenshot/QA harness:** `scripts/README.md` (`capture_scenarios.sh`,
   `analyze_screenshots.py`, `capture_cursor_shapes.sh`).
-
-Commands (from `instantwm/`, shared store passed explicitly):
-
-```sh
-BLOOD_CC=clang-19 blood check --db /home/benjamin/stuff/instantWM-blood/.blood
-BLOOD_DB=/home/benjamin/stuff/instantWM-blood/.blood ../scripts/test.sh vm
-BLOOD_DB=/home/benjamin/stuff/instantWM-blood/.blood ../scripts/test.sh native
-BLOOD_CC=clang-19 blood build --release --db /home/benjamin/stuff/instantWM-blood/.blood
-```
 
 ## 6. How to change X
 
@@ -409,9 +395,9 @@ BLOOD_CC=clang-19 blood build --release --db /home/benjamin/stuff/instantWM-bloo
   comment. Use `test_fixtures_tests.blood` for shared fixtures; new fixture
   helpers should use descriptive names (e.g. `runtime_fixture_state`,
   `mouse_fixture_state`) and be `pub` only when shared across files.
-- Pure logic tests run on VM; any `XcbHost`/`WlHost`/`DbusHost`/`Process` test
-  needs the native engine (and Xvfb for X11). Guard host tests with `provide`
-  and early-return when the display is unreachable, as existing tests do.
+- Use a focused regression test for behavior changes. For tests that need
+  real host services, use `@tag("integration")` and provide them at the test
+  boundary. Check the [test guide](TESTING.md) for native-only unit tests.
 - Property/model tests use `pkg/verify` (`impl verify.Model<State, Act>`); see
   `runtime/hover_model_tests.blood` for the fixture/projection pattern.
 

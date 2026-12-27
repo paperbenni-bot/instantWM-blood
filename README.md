@@ -59,21 +59,21 @@ Requires Blood 0.0.23+ (run `blood pkg update` after a toolchain bump) and Clang
 ```sh
 blood check
 blood lint                        # soundness/style/dead-code lints (0.0.21+)
-just test                         # VM without integration tests
-just test-native                  # full native suite in a private session
 blood run --release               # start on X11 (uses $DISPLAY)
 blood run --release --backend nested  # inside another Wayland compositor
 ```
 
-The [test runner](docs/TESTING.md) requires Bubblewrap and Linux user
-namespaces. Native runs use a private D-Bus session and Xvfb. Use
-`just test-integration` for live providers only, or
-`scripts/test.sh native -k 'clipboard roundtrip'` for a focused run.
+## Contributing
 
-Contributors and agents: start with [`AGENTS.md`](AGENTS.md) and
-[`docs/CODEMAP.md`](docs/CODEMAP.md). Worktrees share the main build store via
-`BLOOD_CC=clang-19 blood <verb> --db <main-repo>/.blood` (see
-[`scripts/README.md`](scripts/README.md)).
+For a local edit, start with `blood check` and the tests for the changed
+file. From the repository root, `scripts/test.sh vm portal_prompt.blood`
+checks shortcut prompt logic. Use `scripts/test.sh native -k 'clipboard roundtrip'`
+for a real Wayland client on a private display. The wrapper runs Blood
+inside Bubblewrap and keeps desktop effects out of the active session.
+
+See [Testing](docs/TESTING.md) for engine selection and broader checks,
+[Code map](docs/CODEMAP.md) for compatibility and implementation notes,
+and [Worktrees](scripts/README.md#parallel-agent-worktrees) for shared builds.
 
 ## Installing
 

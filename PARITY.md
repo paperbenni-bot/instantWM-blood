@@ -35,5 +35,5 @@ implementation to inspect when checking a regression.
 - The standalone client lives in `ctl/`. Use the
   [manual](instantwm/instantwm.1) for bindings and IPC examples.
 
-For test commands see [the contributor guide](AGENTS.md). Passing the
+For test commands see [Testing](docs/TESTING.md). Passing the
 headless suite does not establish hardware parity.

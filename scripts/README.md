@@ -51,20 +51,22 @@ scripts/agent_worktree.sh rm NAME --force   # remove; then prune/branch -D
 scripts/agent_worktree.sh list
 ```
 
-Worktrees live in `../.worktrees/NAME` and stay ~11 MB because Blood's build
-store is shared explicitly with `--db ../instantWM-blood/.blood` (Blood
-refuses a symlinked `.blood`). Inside a worktree run
-`BLOOD_CC=clang-19 blood <verb> --db /home/benjamin/stuff/instantWM-blood/.blood`.
-Remove every worktree right after merging its branch; the `rm` subcommand
-prunes and deletes the merged branch too.
+The helper creates linked checkouts under `../.worktrees/NAME` by default.
+A checkout can use its own store. To reuse the main checkout’s cache,
+pass its absolute path explicitly. Blood rejects symlinked stores.
 
-The shared store records which checkout it last synced in
-`.blood/k2-cache/checkout-root.main`. When several worktrees use the same
-`--db`, point that marker at your worktree before running Blood:
-`printf '%s' "$PWD" > <main-repo>/.blood/k2-cache/checkout-root.main`.
-Concurrent runs race on this marker (a test/build can transiently pick up the
-other checkout or be superseded); rerun when the store is quiet if you see a
-workspace warning naming another worktree.
+```sh
+# From the linked checkout root
+export BLOOD_DB="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.blood"
+printf '%s' "$PWD" > "$BLOOD_DB/k2-cache/checkout-root.main"
+blood check --db "$BLOOD_DB"
+scripts/test.sh vm portal_prompt.blood
+```
+
+The runner sets the shared checkout marker before invoking Blood. Avoid
+simultaneous runs against one store because a different checkout can
+supersede a run. Use `BLOOD_CC` to choose an installed compiler and
+`TMPDIR` for extra scratch space when building outside the sandbox.
 
 `OUTDIR` defaults to `/tmp/instantwm-scenarios`.
 

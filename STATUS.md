@@ -151,5 +151,5 @@ because the X11 cases share the `xvfb-run` display. Blood check, the release
 build (`instantwm` and `ctl`), `scripts/check_backend_conformance.py` and
 `scripts/check_nested_session.sh` (including an XWayland `xterm` tag-switch
 pixel check and a real Kitty Wayland EGL launch) passed.
-Lint still reports warnings and advice. See [AGENTS.md](AGENTS.md) for commands
+Lint still reports warnings and advice. See [Testing](docs/TESTING.md) for commands
 and [iteration notes](docs/ITERATION.md) for benchmarks.

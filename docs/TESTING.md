@@ -1,6 +1,28 @@
 # Test isolation and model coverage
 
-Run these commands from the checkout root. The test runner requires Linux
+## Choosing checks
+
+Run commands from the checkout root. After a code change, start with
+`blood check` and a focused test. For a documentation edit, check the
+affected links and examples. A full desktop session adds little there.
+
+| Change | Suggested check |
+| --- | --- |
+| Pure Blood logic | `scripts/test.sh vm portal_prompt.blood` with your source filename |
+| Host or protocol behavior | `scripts/test.sh native -k 'clipboard roundtrip'` with your test name |
+| Shared backend method | `scripts/check_backend_conformance.py` and the [backend matrix](BACKEND-CONFORMANCE.md) for default methods |
+| Nested startup, scaling or rendering | Build the release binaries with `just build` and run `scripts/check_nested_session.sh` |
+| Broad changes or release validation | `just test` and `just test-native` for combined coverage |
+
+The runner starts in `instantwm/`, so paths are relative to that package.
+Blood selects sibling tests and direct callers for a source file. Add
+`--all-reaching` for indirect callers, or pass a test file explicitly.
+Use `--list` to check the selection and watch for zero tests picked.
+For C edits, target the Blood tests that exercise the host.
+
+## Runner setup
+
+The test runner requires Linux
 user namespaces and Bubblewrap. Native runs also require Xvfb, xauth, xrandr and
 dbus-run-session. Install xev, xmessage, xterm and xdotool for the full
 X11 suite. The runner also accepts these clients from the caller’s PATH.
@@ -29,8 +51,7 @@ Run `scripts/check_test_isolation.sh` to probe both environments with
 a stand-in compiler. Run `python3 scripts/test_boundaries_test.py` to check
 the source guard against valid and invalid test fixtures.
 
-The two main selections overlap. Run both for complete coverage. Use
-`--list` to see the selection before compiling. On Blood 0.0.24 the VM
+The two main selections overlap. Run both for complete coverage. On Blood 0.0.24 the VM
 refused 88 tests with host effects even with in-memory providers. Three
 large model explorations hit its allocation limit. The tag-view model
 timed out, then stopped without a verdict with a longer timeout. These
