@@ -125,6 +125,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `ForeignHandleModel` | Announce, props, state, unmap, manager teardown and destroy | Two manager slots per surface; live wl_resource lifetime stays in C |
 | `GestureModel` | Pointer gesture kind, version, focus and client ownership | One gesture object; parent/libinput forwarding stays in C |
 | `ActivationTokenModel` | Setters, commit, repeated commit and late setters | One token resource; ring slots and focus delivery stay in C |
+| `ToplevelIconModel` | Icon immutability, buffer validation, slot replacement, commit sync and clear | One icon object/surface, capacity 2; live buffer pointers and pixels stay C |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |

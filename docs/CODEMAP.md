@@ -149,6 +149,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/toplevel_ext.blood` | Foreign-toplevel handle lifecycle and wlr state masks | C peer: `wayland_toplevel_ext.c`; resource lists stay C |
 | `backend/gestures.blood` | Pointer-gesture delivery target and version checks | C peer: `wayland_gestures.c`; parent forwarding stays C |
 | `backend/activation.blood` | xdg-activation token resource single-commit state | C peer: `wayland_extra.c`; token ring and focus stay C |
+| `backend/toplevel_icon.blood` | xdg-toplevel-icon object, buffer and pending/applied lifecycle | C peer: `wayland_toplevel_icon.c`; resource pointers and pixels stay C |
 | `backend/raster_text.blood` | Shared UTF-8 decode, icon role and bounded font miss cache | Called by both rasterizers |
 | `backend/selection.blood` | X11<->Wayland clipboard ownership and Wayland selection/DnD policy + packed C hook codes | C peers: `wayland_data.c`, `wayland_xwayland.c` |
 | `backend/monitor_policy.blood` | `[monitors]` patch resolution, mode matching, mirror fit ladder, output layout/compaction | pure data decisions |
