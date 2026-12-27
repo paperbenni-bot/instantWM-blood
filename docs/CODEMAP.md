@@ -206,7 +206,7 @@ The C hosts are flat, handle-based shims; Blood never sees Xlib/xcb/Wayland/libd
 structs. Shared private interfaces live in `x11_host.h` / `wayland_host.h` (wire
 structs + prototypes), while implementations are split by subsystem:
 
-| C files | Role |
+| Remaining C hosts | Role |
 |---|---|
 | `x11_core.c` | connection lifecycle, error counter, atom cache, event pump |
 | `x11_window.c` | configure/map/focus/raise/kill, properties, messages, bar/overlay windows |
@@ -216,24 +216,30 @@ structs + prototypes), while implementations are split by subsystem:
 | `x11_tray.c` | XEmbed manager window/selection, live tray bridge |
 | `wayland_core.c` | display/socket setup, shared host_pump_events and host_flush, output bind, scene snapshot, hit test |
 | `wayland_surface.c` | wl_surface/compositor/region, subcompositor/subsurfaces |
-| `wayland_xdg.c` | xdg-shell wm_base/surface/toplevel/popup/positioner |
-| `wayland_desktop.c` | layer-shell, idle inhibit/notify, session lock, screencopy |
-| `wayland_desktop_ext.c` | presentation, viewporter, single-pixel, alpha, content-type, fifo, commit-timing, tearing, xdg-output/dialog/foreign/toplevel-drag |
-| `wayland_data.c` | data device manager, primary selection, drag-and-drop |
-| `wayland_input.c` | seat/keyboard/pointer/touch, key policy deferral, layer focus |
-| `wayland_input_ext.c` | relative pointer, pointer constraints/warp, keyboard-shortcuts inhibit, virtual keyboard/pointer, tablet |
 | `wayland_hostwin.c` | parent connection, host window/cursor/seat listeners, output membership and live nested scale |
 | `wayland_render.c` | wl_shm buffers, GLES2 scene renderer, shared frame_presented, capture FBO |
 | `wayland_bar.c` | bar overlay fonts/fallback/text/fill drawing |
 | `wayland_xwayland.c` | XWayland display reservation, XWM, xwayland-shell, clipboard bridge |
-| `dmabuf_host.blood` | EGL device and import probing, linux-dmabuf feedback, wl_drm and syncobj. Both desktop backends call the Blood `wayland_dmabuf_plan` after choosing a renderer. |
-| `wayland_xdg` helpers / `extra_host.blood` / `text_input_host.blood` / `toplevel_icon_host.blood` | xdg-decoration, activation, cursor-shape, fractional-scale, text-input-v3, toplevel-icon |
-| `wayland_toplevel_ext.c`, `wayland_toplevel_icon.c`, `wayland_workspace.c`, `wayland_transient_seat.c`, `wayland_output_ext.c`, `wayland_protocols.c` | foreign toplevels, icons, ext-workspace, transient seat, output management/power, embedded generated protocol tables |
-| `wayland_window.c` | flat window ABI shared by Wayland surfaces and X11 windows |
 | `wayland_drm.c` | DRM/KMS/GBM/EGL/libinput/seat session |
-| `dbus_host.c` | libdbus-1 connection/message/iterator ownership (`wmdbus_*`) |
-| `host_text_util.c` | raster ABI adapters, string arguments and warning slots |
+| Blood FFI hosts | Role |
+|---|---|
+| `backend/xdg_host.blood` | xdg-shell wm_base/surface/toplevel/popup/positioner |
+| `backend/input_host.blood` | seat/keyboard/pointer/xkb/focus/cursor routing, deferred key policy, layer focus |
+| `backend/input_ext_host.blood` | relative pointer, pointer constraints/warp, keyboard-shortcuts inhibit, virtual keyboard/pointer, axis hooks |
+| `backend/touch_host.blood` | wl_touch delivery, pointer emulation, WM pending/claim/verdict state |
+| `backend/tablet_host.blood` | tablet-v2 manager/seat/tool/pad/group/ring/strip/dial host and parent proxy forwarding |
+| `backend/data_host.blood` | data device manager, primary selection, drag-and-drop, data-control |
+| `backend/desktop_host.blood` | layer-shell, idle inhibit/notify, session lock, screencopy |
+| `backend/desktop_ext_host.blood` | presentation, viewporter, single-pixel, alpha, content-type, fifo, commit-timing, tearing, xdg-output/dialog/foreign/toplevel-drag |
+| `backend/image_capture_host.blood` | ext-image-copy-capture/source sessions, frames, cursors |
+| `backend/output_host.blood`, `backend/output_registry.blood`, `backend/gamma_host.blood` | wlr-output-management/power, output registry, gamma ramps |
+| `backend/workspace_host.blood`, `backend/drm_lease_host.blood`, `backend/toplevel_ext_host.blood`, `backend/toplevel_icon_host.blood` | ext-workspace, DRM leases, foreign toplevels, toplevel icons |
+| `backend/extra_host.blood`, `backend/text_input_host.blood`, `backend/window_host.blood` | xdg-decoration/activation/cursor-shape/fractional-scale, text-input-v3/input-method, flat window ABI |
+| `backend/dmabuf_host.blood` | EGL device/import probing, linux-dmabuf feedback, wl_drm, linux-drm-syncobj |
+| `backend/dbus_host.blood`, `backend/transient_seat.blood`, `backend/security_context.blood`, `backend/gestures.blood` | libdbus connection/message/iterator, transient seats, security-context, pointer gestures |
+| `wayland_protocols.c/.h` | embedded generated protocol tables (treat as read-only) |
 | `*-protocol.c/.h`, `xdg-shell.xml`, etc. | generated/vendored protocol bindings (treat as read-only) |
+| `wmwl_fields_generated.c`, `wmwl_state_generated.c`, `backend/wayland_host_fields_generated.blood` | generated ABI accessors and process state slots; regenerate with scripts |
 
 `@c_fn("wmwl_...")` / `@c_symbol("...")` names and `wm_*`/`wmwl_*`/`wmdbus_*`
 functions are the C ABI; keep Blood declarations and C definitions in sync.
