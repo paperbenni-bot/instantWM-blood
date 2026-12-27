@@ -99,7 +99,7 @@
  *   wayland_render.c         wl_shm buffers, GLES2 scene renderer (shaders, textures, capture FBO)
  *   wayland_bar.c            compositor-drawn bar overlay: fonts/fallback faces, text and fill, draw entry points
  *   wayland_xwayland.c       XWayland display reservation, XWM over xcb, xwayland-shell, X11 clipboard bridge
- *   wayland_window.c         flat per-window ABI shared by Wayland surfaces and X11 windows
+ *   backend/window_host.blood flat per-window ABI shared by Wayland surfaces, bars and X11 windows
  *   wayland_tests.c          selftest and per-feature protocol tests (in-process clients)
  *   wayland_drm.c            DRM/KMS bare-metal session host (wayland_drm.blood)
  *   wayland_protocols.c      embedded generated protocol bindings (private code + server headers)
@@ -1215,7 +1215,8 @@ typedef struct XwlSizeHints {
     int32_t max_h;
 } XwlSizeHints;
 
-/* One X11 window tracked by the XWM. */
+/* One X11 window tracked by the XWM. backend/window_host.blood mirrors this
+ * layout as XwlWindowMirror and reads/writes the policy and launch fields. */
 typedef struct XwlWindow {
     uint32_t id;              /* WM-visible id (shared counter with surfaces) */
     xcb_window_t xid;
@@ -1229,6 +1230,16 @@ typedef struct XwlWindow {
     char app_id[128];
     char startup_id[128];
 } XwlWindow;
+
+_Static_assert(sizeof(XwlWindow) == 632, "XwlWindow mirror layout");
+_Static_assert(offsetof(XwlWindow, surface) == 8, "XwlWindow surface offset");
+_Static_assert(offsetof(XwlWindow, policy) == 32, "XwlWindow policy offset");
+_Static_assert(offsetof(XwlWindow, policy.presentation_hidden) == 56,
+               "XwlWindow policy presentation_hidden offset");
+_Static_assert(offsetof(XwlWindow, pid) == 116, "XwlWindow pid offset");
+_Static_assert(offsetof(XwlWindow, startup_id) == 504,
+               "XwlWindow startup_id offset");
+_Static_assert(sizeof(WmwlBar) == 64, "WmwlBar array element stride");
 
 /* XWayland host state, owned by WmwlHost. */
 typedef struct Xwl {
@@ -1285,6 +1296,8 @@ typedef struct Xwl {
     XwlWindow wins[XWL_MAX_WINDOWS];
     int win_count;
 } Xwl;
+
+_Static_assert(offsetof(Xwl, ready) == 116, "Xwl prefix ready offset");
 
 /* One committed xdg-activation token (bounded ring). Externally minted
  * tokens (XDG_ACTIVATION_TOKEN for spawned children) also carry the launch
@@ -2567,7 +2580,8 @@ int32_t wmwl_activation_token_mint_ttl(uint64_t handle, const uint8_t *startup_i
                                        uint8_t *out, size_t out_cap);
 void wmwl_activation_tokens_prune(WmwlHost *h);
 
-/* --- wayland_window.c: flat per-window ABI shared by Wayland surfaces and X11 windows --- */
+/* --- flat per-window ABI shared by Wayland surfaces, bars and X11 windows
+ *     (implemented in Blood by backend/window_host.blood) --- */
 int32_t wmwl_configure(uint64_t handle, uint32_t win, int32_t x, int32_t y, int32_t w, int32_t ht);
 int32_t wmwl_map(uint64_t handle, uint32_t win);
 int32_t wmwl_unmap(uint64_t handle, uint32_t win);

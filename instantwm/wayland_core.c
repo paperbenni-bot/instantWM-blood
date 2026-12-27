@@ -292,30 +292,6 @@ void wmwl_push_event_activation(WmwlHost *h, WmwlEvent ev) {
     push_event(h, ev);
 }
 
-int32_t wmwl_window_launch_meta(uint64_t handle, uint32_t win, WmwlLaunchMeta *out) {
-    WmwlHost *h = host_of(handle);
-    if (h == NULL || out == NULL) return 0;
-    memset(out, 0, sizeof *out);
-    XwlWindow *xw = xwl_win_by_id(h, win);
-    if (xw != NULL) {
-        out->pid = xw->pid;
-        snprintf((char *)out->startup_id, sizeof out->startup_id, "%s", xw->startup_id);
-        return 1;
-    }
-    WmwlSurface *s = surface_by_id(h, win);
-    if (s == NULL) return 0;
-    struct wl_client *client = surface_client(s);
-    if (client != NULL) {
-        pid_t pid = 0;
-        uid_t uid = 0;
-        gid_t gid = 0;
-        wl_client_get_credentials(client, &pid, &uid, &gid);
-        if (pid > 0) out->pid = (uint32_t)pid;
-    }
-    snprintf((char *)out->startup_id, sizeof out->startup_id, "%s", (const char *)s->startup_id);
-    return 1;
-}
-
 int32_t wmwl_activation_token_mint_ttl(uint64_t handle, const uint8_t *startup_id,
                                        size_t startup_id_len, int32_t ttl_ms,
                                        uint8_t *out, size_t out_cap) {
