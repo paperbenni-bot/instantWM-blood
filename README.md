@@ -77,6 +77,31 @@ Contributors and agents: start with [`AGENTS.md`](AGENTS.md) and
 `BLOOD_CC=clang-19 blood <verb> --db <main-repo>/.blood` (see
 [`scripts/README.md`](scripts/README.md)).
 
+## Installing
+
+`just install` (or `./scripts/install.sh`) builds release binaries for both
+`instantwm/` and `ctl/`, then installs them with `install -m 755`:
+
+```sh
+just install              # release build (default)
+just install-debug        # debug build
+```
+
+It installs:
+
+- `instantwm`, `instantwmctl`, `startinstantos`, `instantwm-debug` into
+  `${PREFIX:-/usr/local}/bin`
+- X11 and Wayland session entries under `/usr/share/xsessions` and
+  `/usr/share/wayland-sessions`
+- portal routing (`instantwm-portals.conf`, `instantwm.portal`) and
+  `instantwm-session.target`
+
+`sudo` (or `doas`) is used per install command; `PREFIX` and `DESTDIR` are
+supported for packaging. Because `install` replaces the file rather than
+truncating it in place, `just install` works while instantWM is running: the
+old binary stays mapped until the current session exits, and the new one is
+used on the next start.
+
 ## What Blood buys over the Rust original
 
 - **Effects instead of trait-object contexts**: the backend is a `Backend`

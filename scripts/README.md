@@ -5,6 +5,7 @@ how the screenshots in the README are produced and how border/layout
 regressions are caught with numbers instead of eyeballing PNGs.
 
 ```
+scripts/install.sh [release|debug]          # build + install binaries, sessions, portal config
 scripts/capture_scenarios.sh [OUTDIR]      # run the WM, capture scenarios
 scripts/analyze_screenshots.py OUTDIR       # check the captures, non-zero on FAIL
 scripts/capture_cursor_shapes.sh            # nested-session nine-cursor check
@@ -14,6 +15,11 @@ scripts/check_randr_resize.sh               # switch Xvfb modes and verify live 
 scripts/check_floating_focus.sh             # Xvfb focus check with overlapping xterms
 scripts/check_backend_conformance.py        # machine-checked Backend service matrix
 ```
+
+`install.sh` (also `just install` / `just install-debug`) builds the release
+or debug binaries and installs `instantwm`, `instantwmctl`, the X11/Wayland
+session files, portal routing and `instantwm-session.target`. It uses
+`install` so replacing a running instantWM does not fail with `ETXTBSY`.
 
 `check_nested_scale.sh` needs Sway, swaymsg and the release WM and ctl
 binaries. It starts a private headless parent with two outputs of equal
