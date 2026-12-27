@@ -19,6 +19,7 @@ STRUCTS = [
     "WmwlHost", "WmwlSurface", "WmwlBuffer", "WmwlShmPool", "WmwlPtr", "WmwlKbd", "WmwlBar",
     "WmwlOutputRes", "WmwlParentOutput", "WmwlLockSurface", "WmwlSessionLock",
     "WmwlTouch", "WmwlSeatRes", "WmwlPositioner", "WmwlEvent",
+    "WmwlActivationToken", "WmwlSceneItem", "WmwlOutput", "WmwlScreen",
     "WmwlDataSource", "WmwlPendingKey", "WmwlFallbackFace",
     "WmwlRegionRect", "WmwlRegion", "WmwlSyncState",
     "WmwlProps", "WmwlEwmhClient", "Xwl", "XwlWindow", "XwlWindowPolicy",

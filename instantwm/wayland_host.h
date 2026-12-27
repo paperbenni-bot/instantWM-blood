@@ -23,8 +23,8 @@
  *
  * Ownership / lifetime
  * --------------------
- * Single instance, single threaded: `g_host` is defined by the remaining C
- * core bridge (wayland_core.c) and the u64 handle returned by wmwl_open is a
+ * Single instance, single threaded: backend/core_host.blood owns the C-heap
+ * WmwlHost in BLOOD_SLOT_CORE and the u64 handle returned by wmwl_open is a
  * pointer to it (non-zero on success). Protocol hosts keep their own C-heap
  * state in `BLOOD_SLOT_*` slots and access the shared host records through
  * generated field accessors (backend/wayland_host_fields_generated.blood).
@@ -89,7 +89,7 @@
  *   that also have wp_viewporter (not advertised).
  * Module map
  * ----------
- *   wayland_core.c                remaining C core bridge: host state, display/socket setup, event loop, output bind
+ *   backend/core_host.blood       core host: state, display/socket setup, event loop, output bind
  *   backend/hostwin_host.blood    parent window side: registry, seat listeners, EGL host surface, cursor
  *   backend/surface_host.blood    wl_surface/compositor/region plus subcompositor/subsurfaces
  *   backend/xdg_host.blood        xdg-shell wm_base, surface, toplevel, popup, positioner
@@ -1747,14 +1747,11 @@ struct WmwlDataSource {
 /* Shared globals                                                            */
 /* ------------------------------------------------------------------------- */
 
-/* The single process-global host instance (defined in wayland_core.c). */
-extern WmwlHost g_host;
-
 /* ------------------------------------------------------------------------- */
 /* Cross-module prototypes                                                   */
 /* ------------------------------------------------------------------------- */
 
-/* --- wayland_core.c: remaining C core: host state, display/socket setup, event loop, lifecycle, output bind --- */
+/* --- backend/core_host.blood: host state, display/socket setup, event loop, lifecycle, output bind --- */
 uint64_t host_handle(void);
 void child_env_apply(WmwlHost *h);
 WmwlHost *host_of(uint64_t handle);
@@ -1852,16 +1849,7 @@ extern WmwlCursorShapeFn g_wmwl_cursor_shape;
 extern WmwlCursorKindFn g_wmwl_cursor_kind;
 extern WmwlCursorKindFn g_wmwl_cursor_kind_builtin;
 extern WmwlCursorNameFn g_wmwl_cursor_name;
-extern WmwlModsMaskFn g_wmwl_mods_mask;
 extern WmwlLockFocusFn g_wmwl_lock_focus;
-extern WmwlConfigureTrackFn g_wmwl_configure_track;
-extern WmwlConfigureConsumeFn g_wmwl_configure_consume;
-extern WmwlSelectionStepFn g_wmwl_selection_step;
-extern WmwlSelectionOwnerFn g_wmwl_selection_owner_step;
-extern WmwlSelectionReceivesFn g_wmwl_selection_device_receives;
-extern WmwlSelectionMimeFn g_wmwl_selection_mime_match;
-extern WmwlDndFocusFn g_wmwl_dnd_focus_step;
-extern WmwlDndDropFn g_wmwl_dnd_drop_step;
 void wmwl_set_hooks(WmwlBufferModeFn buffer_mode, WmwlIdleDecideFn idle,
                     WmwlFractionalScaleFn fractional);
 void wmwl_set_cursor_hooks(WmwlCursorShapeFn shape, WmwlCursorKindFn kind,
@@ -2615,7 +2603,7 @@ int32_t wmwl_test_xwayland_send_root_message(uint64_t handle, uint32_t window,
 int32_t wmwl_test_xwayland_displayfd_chunks(const uint8_t *first, size_t n1,
                                             const uint8_t *second, size_t n2);
 
-/* --- wayland_core.c (remaining C core) + backend/extra_host.blood: launch metadata and activation token minting --- */
+/* --- backend/core_host.blood + backend/extra_host.blood: launch metadata and activation token minting --- */
 typedef struct WmwlLaunchMeta {
     uint32_t pid;
     uint8_t startup_id[256];
@@ -2719,14 +2707,6 @@ typedef uint32_t (*WmwlDrmConnectorInternalFn)(uint32_t type);
 typedef uint32_t (*WmwlDrmCardNameFn)(const uint8_t *name, size_t len);
 typedef uint32_t (*WmwlDrmSortPathsFn)(uint8_t *paths, size_t paths_len,
                                        uint32_t stride, uint32_t count);
-extern WmwlDrmAssignCrtcsFn g_wmwl_drm_assign_crtcs;
-extern WmwlDrmBestModeFn g_wmwl_drm_best_mode;
-extern WmwlDrmRelayoutFn g_wmwl_drm_relayout;
-extern WmwlDrmLidAggregateFn g_wmwl_drm_lid_aggregate;
-extern WmwlDrmConnectorNameFn g_wmwl_drm_connector_name;
-extern WmwlDrmConnectorInternalFn g_wmwl_drm_connector_internal;
-extern WmwlDrmCardNameFn g_wmwl_drm_card_name;
-extern WmwlDrmSortPathsFn g_wmwl_drm_sort_paths;
 void wmwl_set_drm_hooks(WmwlDrmAssignCrtcsFn assign_crtcs,
                         WmwlDrmBestModeFn best_mode,
                         WmwlDrmRelayoutFn relayout,
@@ -2776,9 +2756,8 @@ void wmwl_reset_round_trips(void);
  * call still reaches the real libwayland function. */
 #define wl_display_roundtrip(...) (wmwl_rt_tick(), wl_display_roundtrip(__VA_ARGS__))
 
-/* Route every other translation unit's event pushes through the activation
- * watcher (wayland_core.c defines WM_WAYLAND_HOST_IMPL before including this
- * header so its real definition and internal call stay unchanged). */
+/* Route C translation units' event pushes through the activation watcher
+ * (the core host's own push_event export stays direct). */
 #ifndef WM_WAYLAND_HOST_IMPL
 #define push_event(h, ev) wmwl_push_event_activation((h), (ev))
 #endif
@@ -2788,7 +2767,7 @@ void wmwl_reset_round_trips(void);
 void wmwl_output_logical_size(const WmwlHost *h, int32_t *w, int32_t *ht);
 /* Raw output framebuffer pixel coordinates -> root logical scene point. */
 void wmwl_output_raw_to_logical(const WmwlHost *h, double rx, double ry, double *lx, double *ly);
-/* Output transform/projection helpers (wayland_core.c). */
+/* Output transform/projection helpers (backend/core_host.blood). */
 int32_t wmwl_transform_swaps(int32_t transform);
 void wmwl_render_capture_size(int32_t mode_w, int32_t mode_h, int32_t transform,
                               WmwlRenderSize *out);

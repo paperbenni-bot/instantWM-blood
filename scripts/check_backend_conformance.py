@@ -94,12 +94,12 @@ def parse_stacks() -> dict[str, dict[str, str]]:
 
 # Necessary call edges at the host boundary. Native tests exercise outcomes.
 HOST_CALLS = {
-    "wayland_core.c": {
-        "wmwl_open": ["host_connect", "dmabuf_register_for_card"],
-        "wmwl_poll_event": ["host_pump_events"],
-        "host_pump_events": ["wl_event_loop_dispatch", "layer_focus_reconcile"],
-        "wmwl_flush": ["host_flush"],
-        "host_flush": ["sync_pump", "frame_presented", "wl_display_flush_clients"],
+    "backend/core_host.blood": {
+        "core_open_nested_impl": ["host_connect", "dmabuf_register_for_card"],
+        "core_wmwl_poll_event_impl": ["core_host_pump_events_impl"],
+        "core_host_pump_events_impl": ["event_loop_dispatch", "layer_focus_reconcile"],
+        "core_wmwl_flush": ["core_host_flush_impl"],
+        "core_host_flush_impl": ["sync_pump", "frame_presented", "display_flush_clients"],
     },
     "backend/drm_host_impl.blood": {
         "drm_open_impl": ["wmwl_open_headless_deferred", "drm_find_and_open_card", "dmabuf_register_for_card"],
