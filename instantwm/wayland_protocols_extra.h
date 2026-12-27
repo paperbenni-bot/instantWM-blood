@@ -1,9 +1,9 @@
 /*
  * wayland_protocols_extra.h - private interface for the extra Wayland
  * protocols implemented outside the original host split:
- *   ext-workspace-v1        (wayland_workspace.c)
+ *   ext-workspace-v1        (backend/workspace_host.blood)
  *   xdg-toplevel-icon-v1    (wayland_toplevel_icon.c)
- *   ext-transient-seat-v1   (wayland_transient_seat.c)
+ *   ext-transient-seat-v1   (backend/transient_seat.blood)
  *
  * The host struct is intentionally left untouched: each module keeps its
  * own side state keyed from the single process-global host handle.
@@ -26,8 +26,8 @@
 /* Default workspace count: matches instantWM's default tag count. */
 #define WM_WORKSPACES_DEFAULT 20u
 
-/* --- ext-workspace-v1 --- */
-void workspace_register(WmwlHost *h);
+/* --- ext-workspace-v1 (Blood host) --- */
+void workspace_register(WmwlHost *h, struct wl_display *display);
 void workspace_teardown(WmwlHost *h);
 void workspace_output_bound(WmwlHost *h, struct wl_client *client,
                             struct wl_resource *output_res);

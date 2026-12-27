@@ -837,7 +837,7 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     h->activation_global = wl_global_create(h->display, &xdg_activation_v1_interface, 1, h, activation_bind);
     h->cursor_shape_global = wl_global_create(h->display, &wp_cursor_shape_manager_v1_interface, 1, h, cursor_shape_bind);
     h->fractional_scale_global = wl_global_create(h->display, &wp_fractional_scale_manager_v1_interface, 1, h, fractional_scale_bind);
-    workspace_register(h);
+    workspace_register(h, h->display);
     toplevel_icon_register(h);
     wmwl_transient_seat_register(h->display);
     input_ext_register(h);
