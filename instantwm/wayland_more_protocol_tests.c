@@ -3240,7 +3240,7 @@ int32_t wmwl_test_tablet_drm(uint64_t handle) {
     /* Proximity/axis/tip/button through the DRM translation senders. */
     if (!wmwl_test_drm_tablet_proximity(oi, ti, 1, 500, 500, 160, 140, 1000u)) goto out;
     if (!wmwl_test_drm_tablet_axis(oi, 600, 500, 160, 140, 1010u, 0x3Fu,
-                                   500, 250, 10, -5, 90000, 1000, 5000, 2)) goto out;
+                                   500, 250, 10, -5, 90000, -500, 5000, 2)) goto out;
     mt_pump(&c, 8);
     stage = 4;
     if (st.prox_in != 1 || st.tool_surface != top.surface || st.motion < 1
@@ -3248,7 +3248,7 @@ int32_t wmwl_test_tablet_drm(uint64_t handle) {
         || st.distance_val != wmwl_test_drm_tablet_unit(250)
         || wl_fixed_to_int(st.tilt_x) != 10 || wl_fixed_to_int(st.tilt_y) != -5
         || wl_fixed_to_int(st.rotation_val) != 90
-        || st.slider_val != (int32_t)wmwl_test_drm_tablet_unit(1000)
+        || st.slider_val != -32768
         || wl_fixed_to_int(st.wheel_deg) != 5 || st.wheel_clicks != 2
         || st.frame < 2) {
         fprintf(stderr, "instantwm[test]: drm tablet axis mismatch prox=%d mot=%d p=%d dist=%d\n",
@@ -3278,7 +3278,7 @@ int32_t wmwl_test_tablet_drm(uint64_t handle) {
     host_tablet_pad_enter(h, pi, 2000u);
     if (!wmwl_test_drm_tablet_pad_button(pi, 1u, 1, 2001u)) goto out;
     if (!wmwl_test_drm_tablet_pad_button(pi, 1u, 0, 2002u)) goto out;
-    if (!wmwl_test_drm_tablet_pad_ring(pi, 500, 2003u)) goto out;
+    if (!wmwl_test_drm_tablet_pad_ring(pi, 90000, 2003u)) goto out;
     if (!wmwl_test_drm_tablet_pad_strip(pi, 500, 2004u)) goto out;
     if (!wmwl_test_drm_tablet_pad_mode(pi, 1, 2005u)) goto out;
     host_tablet_pad_leave(h, pi, 2006u);
@@ -3286,7 +3286,7 @@ int32_t wmwl_test_tablet_drm(uint64_t handle) {
     stage = 6;
     if (st.pad_enter != 1 || st.pad_leave != 1 || st.pad_button != 2
         || st.ring_source != 1 || st.ring_source_val != 1u
-        || wl_fixed_to_int(st.ring_angle_val) != 180 || st.ring_frame != 1
+        || wl_fixed_to_int(st.ring_angle_val) != 270 || st.ring_frame != 1
         || st.strip_source != 1 || st.strip_source_val != 1u
         || st.strip_position_val != wmwl_test_drm_tablet_unit(500) || st.strip_frame != 1
         || st.mode_switch != 1 || st.pad_mode != 1u) {

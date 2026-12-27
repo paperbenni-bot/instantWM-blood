@@ -1999,80 +1999,28 @@ static int drm_render(WmwlHost *h) {
 
 /* --- tablet tool/pad translation (libinput -> wayland_tablet) ------------ */
 
-static uint32_t drm_tablet_tool_type_code(uint32_t li_type) {
-    switch (li_type) {
-    case LIBINPUT_TABLET_TOOL_TYPE_PEN: return 0x140u;      /* pen */
-    case LIBINPUT_TABLET_TOOL_TYPE_ERASER: return 0x141u;   /* eraser */
-    case LIBINPUT_TABLET_TOOL_TYPE_BRUSH: return 0x142u;    /* brush */
-    case LIBINPUT_TABLET_TOOL_TYPE_PENCIL: return 0x143u;   /* pencil */
-    case LIBINPUT_TABLET_TOOL_TYPE_AIRBRUSH: return 0x144u; /* airbrush */
-    case LIBINPUT_TABLET_TOOL_TYPE_MOUSE: return 0x146u;    /* mouse */
-    case LIBINPUT_TABLET_TOOL_TYPE_LENS: return 0x147u;     /* lens */
-    default: return 0x140u;                                 /* totem/unknown -> pen */
-    }
-}
-
-static uint32_t drm_tablet_caps_mask_flags(uint32_t has_tilt, uint32_t has_pressure,
-                                           uint32_t has_distance, uint32_t has_rotation,
-                                           uint32_t has_slider, uint32_t has_wheel) {
-    uint32_t mask = 0u;
-    if (has_tilt) mask |= 1u << 1u;       /* ZWP_TABLET_TOOL_V2_CAPABILITY_TILT */
-    if (has_pressure) mask |= 1u << 2u;   /* PRESSURE */
-    if (has_distance) mask |= 1u << 3u;   /* DISTANCE */
-    if (has_rotation) mask |= 1u << 4u;   /* ROTATION */
-    if (has_slider) mask |= 1u << 5u;     /* SLIDER */
-    if (has_wheel) mask |= 1u << 6u;      /* WHEEL */
-    return mask;
-}
-
-static double drm_clamp01(double v) {
-    if (!(v == v)) return 0.0;
-    if (v < 0.0) return 0.0;
-    if (v > 1.0) return 1.0;
-    return v;
-}
-
-static uint32_t drm_tablet_unit_u32(double v) {
-    v = drm_clamp01(v);
-    return (uint32_t)(v * 65535.0 + 0.5);
-}
-
-static int32_t drm_tablet_slider_i32(double v) {
-    return (int32_t)drm_tablet_unit_u32(v);
-}
+extern uint32_t wmwl_tablet_type(uint32_t);
+extern uint32_t wmwl_tablet_caps(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+extern uint32_t wmwl_tablet_unit(double);
+extern int32_t wmwl_tablet_slider(double);
+extern uint32_t wmwl_tablet_source(uint32_t);
+extern double wmwl_tablet_degrees(double);
+extern double wmwl_tablet_ring_degrees(double);
+extern double wmwl_tablet_axis(int32_t, int32_t, double);
 
 static wl_fixed_t drm_tablet_deg_fixed(double deg) {
-    if (!(deg == deg)) deg = 0.0;
-    if (deg < -360.0) deg = -360.0;
-    if (deg > 360.0) deg = 360.0;
-    return wl_fixed_from_double(deg);
+    return wl_fixed_from_double(wmwl_tablet_degrees(deg));
 }
 
-static uint32_t drm_tablet_pad_source_code(int source) {
-    (void)source; /* protocol only defines FINGER (1) */
-    return 1u;
+static wl_fixed_t drm_tablet_ring_angle_fixed(double deg) {
+    return wl_fixed_from_double(wmwl_tablet_ring_degrees(deg));
 }
 
-static wl_fixed_t drm_tablet_ring_angle_fixed(double pos) {
-    return wl_fixed_from_double(drm_clamp01(pos) * 360.0);
-}
-
-static uint32_t drm_tablet_strip_position_code(double pos) {
-    return drm_tablet_unit_u32(pos);
-}
-
-/* Map a normalized axis to the global output layout (Rust DRM tablet axis
- * maps across the layout bounds). The coordinate is confined to the last
- * logical pixel so hit testing never lands past the output edge. */
 static void drm_tablet_axis_point(int32_t layout_x, int32_t layout_y,
                                   int32_t layout_w, int32_t layout_h,
                                   double nx, double ny, double *out_x, double *out_y) {
-    nx = drm_clamp01(nx);
-    ny = drm_clamp01(ny);
-    int32_t w = layout_w > 1 ? layout_w - 1 : 1;
-    int32_t h = layout_h > 1 ? layout_h - 1 : 1;
-    *out_x = (double)layout_x + nx * (double)w;
-    *out_y = (double)layout_y + ny * (double)h;
+    *out_x = wmwl_tablet_axis(layout_x, layout_w, nx);
+    *out_y = wmwl_tablet_axis(layout_y, layout_h, ny);
 }
 
 static WmDrmTabletDev *drm_tablet_dev_slot(WmDrm *d, struct libinput_device *dev, int create) {
@@ -2174,7 +2122,7 @@ static int drm_tablet_tool_ensure(WmDrm *d, struct libinput_device *dev,
     uint32_t li_type = (uint32_t)libinput_tablet_tool_get_type(tool);
     uint64_t serial = libinput_tablet_tool_get_serial(tool);
     uint64_t tool_id = libinput_tablet_tool_get_tool_id(tool);
-    uint32_t caps = drm_tablet_caps_mask_flags(
+    uint32_t caps = wmwl_tablet_caps(
         libinput_tablet_tool_has_tilt(tool) != 0,
         libinput_tablet_tool_has_pressure(tool) != 0,
         libinput_tablet_tool_has_distance(tool) != 0,
@@ -2189,7 +2137,7 @@ static int drm_tablet_tool_ensure(WmDrm *d, struct libinput_device *dev,
             return e->host_idx;
         }
     }
-    int host_idx = host_tablet_tool_add(&g_host, drm_tablet_tool_type_code(li_type),
+    int host_idx = host_tablet_tool_add(&g_host, wmwl_tablet_type(li_type),
                                         serial, tool_id, caps);
     if (host_idx < 0) return -1;
     if (d->tablet_tool_count < WMDRM_MAX_TABLET_TOOLS) {
@@ -2241,7 +2189,7 @@ static void drm_tablet_pad_ring_event(WmwlHost *h, int pad_idx, int source,
     if (pos < 0.0) {
         host_tablet_pad_ring_stop(h, pad_idx);
     } else {
-        host_tablet_pad_ring_source(h, pad_idx, drm_tablet_pad_source_code(source));
+        host_tablet_pad_ring_source(h, pad_idx, wmwl_tablet_source(source));
         host_tablet_pad_ring_angle(h, pad_idx, drm_tablet_ring_angle_fixed(pos));
     }
     host_tablet_pad_ring_frame(h, pad_idx, time);
@@ -2252,8 +2200,8 @@ static void drm_tablet_pad_strip_event(WmwlHost *h, int pad_idx, int source,
     if (pos < 0.0) {
         host_tablet_pad_strip_stop(h, pad_idx);
     } else {
-        host_tablet_pad_strip_source(h, pad_idx, drm_tablet_pad_source_code(source));
-        host_tablet_pad_strip_position(h, pad_idx, drm_tablet_strip_position_code(pos));
+        host_tablet_pad_strip_source(h, pad_idx, wmwl_tablet_source(source));
+        host_tablet_pad_strip_position(h, pad_idx, wmwl_tablet_unit(pos));
     }
     host_tablet_pad_strip_frame(h, pad_idx, time);
 }
@@ -2525,12 +2473,12 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
         if (libinput_event_tablet_tool_slider_has_changed(te)) mask |= 16u;
         if (libinput_event_tablet_tool_wheel_has_changed(te)) mask |= 32u;
         drm_tablet_send_axes(h, tool_idx, time, mask,
-            drm_tablet_unit_u32(libinput_event_tablet_tool_get_pressure(te)),
-            drm_tablet_unit_u32(libinput_event_tablet_tool_get_distance(te)),
+            wmwl_tablet_unit(libinput_event_tablet_tool_get_pressure(te)),
+            wmwl_tablet_unit(libinput_event_tablet_tool_get_distance(te)),
             drm_tablet_deg_fixed(libinput_event_tablet_tool_get_tilt_x(te)),
             drm_tablet_deg_fixed(libinput_event_tablet_tool_get_tilt_y(te)),
             drm_tablet_deg_fixed(libinput_event_tablet_tool_get_rotation(te)),
-            drm_tablet_slider_i32(libinput_event_tablet_tool_get_slider_position(te)),
+            wmwl_tablet_slider(libinput_event_tablet_tool_get_slider_position(te)),
             drm_tablet_deg_fixed(libinput_event_tablet_tool_get_wheel_delta(te)),
             libinput_event_tablet_tool_get_wheel_delta_discrete(te));
         mark_dirty(h);
@@ -2569,12 +2517,12 @@ static void drm_handle_input(WmDrm *d, struct libinput_event *ev) {
         if (libinput_event_tablet_tool_slider_has_changed(te)) mask |= 16u;
         if (libinput_event_tablet_tool_wheel_has_changed(te)) mask |= 32u;
         drm_tablet_send_axes(h, tool_idx, time, mask,
-            drm_tablet_unit_u32(libinput_event_tablet_tool_get_pressure(te)),
-            drm_tablet_unit_u32(libinput_event_tablet_tool_get_distance(te)),
+            wmwl_tablet_unit(libinput_event_tablet_tool_get_pressure(te)),
+            wmwl_tablet_unit(libinput_event_tablet_tool_get_distance(te)),
             drm_tablet_deg_fixed(libinput_event_tablet_tool_get_tilt_x(te)),
             drm_tablet_deg_fixed(libinput_event_tablet_tool_get_tilt_y(te)),
             drm_tablet_deg_fixed(libinput_event_tablet_tool_get_rotation(te)),
-            drm_tablet_slider_i32(libinput_event_tablet_tool_get_slider_position(te)),
+            wmwl_tablet_slider(libinput_event_tablet_tool_get_slider_position(te)),
             drm_tablet_deg_fixed(libinput_event_tablet_tool_get_wheel_delta(te)),
             libinput_event_tablet_tool_get_wheel_delta_discrete(te));
         mark_dirty(h);
@@ -3495,16 +3443,16 @@ uint32_t wmwl_test_drm_sort_paths_fallback(uint8_t *paths, size_t paths_len, uin
 /* --- Tablet-v2 DRM translation test hooks ------------------------------- */
 
 int32_t wmwl_test_drm_tablet_tool_type(uint32_t li_type) {
-    return (int32_t)drm_tablet_tool_type_code(li_type);
+    return (int32_t)wmwl_tablet_type(li_type);
 }
 
 uint32_t wmwl_test_drm_tablet_caps(uint32_t flags) {
-    return drm_tablet_caps_mask_flags(flags & 1u, (flags >> 1u) & 1u,
+    return wmwl_tablet_caps(flags & 1u, (flags >> 1u) & 1u,
         (flags >> 2u) & 1u, (flags >> 3u) & 1u, (flags >> 4u) & 1u, (flags >> 5u) & 1u);
 }
 
 int32_t wmwl_test_drm_tablet_unit(int32_t milli) {
-    return (int32_t)drm_tablet_unit_u32((double)milli / 1000.0);
+    return (int32_t)wmwl_tablet_unit((double)milli / 1000.0);
 }
 
 int32_t wmwl_test_drm_tablet_axis_coord(int32_t layout_x, int32_t layout_len, int32_t milli) {
@@ -3518,17 +3466,17 @@ int32_t wmwl_test_drm_tablet_ring_angle(int32_t milli) {
 }
 
 int32_t wmwl_test_drm_tablet_strip_position(int32_t milli) {
-    return (int32_t)drm_tablet_strip_position_code((double)milli / 1000.0);
+    return (int32_t)wmwl_tablet_unit((double)milli / 1000.0);
 }
 
 int32_t wmwl_test_drm_tablet_create_tool(int32_t tablet_idx, uint32_t li_type,
                                          uint64_t serial, uint64_t tool_id,
                                          uint32_t caps_flags) {
     (void)tablet_idx;
-    uint32_t caps = drm_tablet_caps_mask_flags(caps_flags & 1u, (caps_flags >> 1u) & 1u,
+    uint32_t caps = wmwl_tablet_caps(caps_flags & 1u, (caps_flags >> 1u) & 1u,
         (caps_flags >> 2u) & 1u, (caps_flags >> 3u) & 1u, (caps_flags >> 4u) & 1u,
         (caps_flags >> 5u) & 1u);
-    return host_tablet_tool_add(&g_host, drm_tablet_tool_type_code(li_type),
+    return host_tablet_tool_add(&g_host, wmwl_tablet_type(li_type),
                                 serial, tool_id, caps);
 }
 
@@ -3563,12 +3511,12 @@ int32_t wmwl_test_drm_tablet_axis(int32_t tool_idx, int32_t nx_milli, int32_t ny
     h->pointer_y = y;
     host_tablet_tool_motion(h, tool_idx, time, x, y);
     drm_tablet_send_axes(h, tool_idx, time, flags,
-        drm_tablet_unit_u32((double)pressure_milli / 1000.0),
-        drm_tablet_unit_u32((double)distance_milli / 1000.0),
+        wmwl_tablet_unit((double)pressure_milli / 1000.0),
+        wmwl_tablet_unit((double)distance_milli / 1000.0),
         drm_tablet_deg_fixed((double)tilt_x),
         drm_tablet_deg_fixed((double)tilt_y),
         drm_tablet_deg_fixed((double)rotation_milli / 1000.0),
-        drm_tablet_slider_i32((double)slider_milli / 1000.0),
+        wmwl_tablet_slider((double)slider_milli / 1000.0),
         drm_tablet_deg_fixed((double)wheel_milli / 1000.0), wheel_clicks);
     return 1;
 }
