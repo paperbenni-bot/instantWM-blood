@@ -35,6 +35,50 @@ extern uint64_t wmwl_window_map_step(uint32_t state);
 extern uint64_t wmwl_window_unmap_step(uint32_t state);
 extern uint64_t wmwl_window_present_step(uint32_t state, uint32_t show);
 
+/* Bar window geometry/mapping/removal transitions are shared with
+ * backend/bar_policy.blood. Live pixels/texture frees stay in C actions. */
+#define BAR_WIN_OP_CONFIGURE 1u
+#define BAR_WIN_OP_MAP 2u
+#define BAR_WIN_OP_UNMAP 3u
+#define BAR_WIN_OP_REMOVE 4u
+#define BAR_WIN_ACT_MARK_DIRTY 1u
+#define BAR_WIN_ACT_FREE_PIXELS 2u
+#define BAR_WIN_ACT_CLEAR_TEX 4u
+
+typedef struct BarOverlayWindowState {
+    int32_t x, y, w, h;
+    int32_t want_w, want_h;
+    uint32_t mapped, dead;
+} BarOverlayWindowState;
+_Static_assert(sizeof(BarOverlayWindowState) == 32, "BarOverlayWindowState layout");
+
+extern uint32_t wmwl_bar_window_step(BarOverlayWindowState *state, uint32_t op,
+                                     int32_t x, int32_t y, int32_t w, int32_t h);
+
+static BarOverlayWindowState bar_window_state_load(const WmwlBar *b) {
+    BarOverlayWindowState st;
+    st.x = b->x;
+    st.y = b->y;
+    st.w = b->w;
+    st.h = b->h;
+    st.want_w = b->want_w;
+    st.want_h = b->want_h;
+    st.mapped = b->mapped ? 1u : 0u;
+    st.dead = b->dead ? 1u : 0u;
+    return st;
+}
+
+static void bar_window_state_store(WmwlBar *b, const BarOverlayWindowState *st) {
+    b->x = st->x;
+    b->y = st->y;
+    b->w = st->w;
+    b->h = st->h;
+    b->want_w = st->want_w;
+    b->want_h = st->want_h;
+    b->mapped = st->mapped != 0u ? 1 : 0;
+    b->dead = st->dead != 0u ? 1 : 0;
+}
+
 /* --- window management --- */
 
 /* Bars live in their own id space but share the window API surface. */
@@ -90,13 +134,10 @@ int32_t wmwl_configure(uint64_t handle, uint32_t win, int32_t x, int32_t y, int3
     if (h == NULL) return 0;
     WmwlBar *b = window_bar(h, win);
     if (b != NULL) {
-        b->x = x;
-        b->y = y;
-        if (w > 0) b->want_w = w;
-        if (ht > 0) b->want_h = ht;
-        b->w = b->mapped ? b->want_w : 0;
-        b->h = b->mapped ? b->want_h : 0;
-        mark_dirty(h);
+        BarOverlayWindowState st = bar_window_state_load(b);
+        uint32_t actions = wmwl_bar_window_step(&st, BAR_WIN_OP_CONFIGURE, x, y, w, ht);
+        bar_window_state_store(b, &st);
+        if ((actions & BAR_WIN_ACT_MARK_DIRTY) != 0u) mark_dirty(h);
         return 1;
     }
     XwlWindow *xw = xwl_win_by_id(h, win);
@@ -133,10 +174,10 @@ int32_t wmwl_map(uint64_t handle, uint32_t win) {
     if (h == NULL) return 0;
     WmwlBar *b = window_bar(h, win);
     if (b != NULL) {
-        b->mapped = 1;
-        b->w = b->want_w;
-        b->h = b->want_h;
-        mark_dirty(h);
+        BarOverlayWindowState st = bar_window_state_load(b);
+        uint32_t actions = wmwl_bar_window_step(&st, BAR_WIN_OP_MAP, 0, 0, 0, 0);
+        bar_window_state_store(b, &st);
+        if ((actions & BAR_WIN_ACT_MARK_DIRTY) != 0u) mark_dirty(h);
         return 1;
     }
     XwlWindow *xw = xwl_win_by_id(h, win);
@@ -157,10 +198,10 @@ int32_t wmwl_unmap(uint64_t handle, uint32_t win) {
     if (h == NULL) return 0;
     WmwlBar *b = window_bar(h, win);
     if (b != NULL) {
-        b->mapped = 0;
-        b->w = 0;
-        b->h = 0;
-        mark_dirty(h);
+        BarOverlayWindowState st = bar_window_state_load(b);
+        uint32_t actions = wmwl_bar_window_step(&st, BAR_WIN_OP_UNMAP, 0, 0, 0, 0);
+        bar_window_state_store(b, &st);
+        if ((actions & BAR_WIN_ACT_MARK_DIRTY) != 0u) mark_dirty(h);
         return 1;
     }
     XwlWindow *xw = xwl_win_by_id(h, win);
@@ -276,14 +317,15 @@ int32_t wmwl_kill(uint64_t handle, uint32_t win) {
     if (b != NULL) {
         /* Destroying a WM-owned overlay/menu bar must hide it (and let the
          * slot be reused), not leak a ghost surface or kill a client. */
-        b->dead = 1;
-        b->mapped = 0;
-        b->w = 0;
-        b->h = 0;
-        free(b->pixels);
-        b->pixels = NULL;
-        b->tex_valid = 0;
-        mark_dirty(h);
+        BarOverlayWindowState st = bar_window_state_load(b);
+        uint32_t actions = wmwl_bar_window_step(&st, BAR_WIN_OP_REMOVE, 0, 0, 0, 0);
+        bar_window_state_store(b, &st);
+        if ((actions & BAR_WIN_ACT_FREE_PIXELS) != 0u) {
+            free(b->pixels);
+            b->pixels = NULL;
+        }
+        if ((actions & BAR_WIN_ACT_CLEAR_TEX) != 0u) b->tex_valid = 0;
+        if ((actions & BAR_WIN_ACT_MARK_DIRTY) != 0u) mark_dirty(h);
         return 1;
     }
     XwlWindow *xw = xwl_win_by_id(h, win);

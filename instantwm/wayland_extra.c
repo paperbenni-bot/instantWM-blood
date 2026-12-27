@@ -8,8 +8,31 @@
 #define _GNU_SOURCE
 #include "wayland_host.h"
 
-/* Fractional scale quantization is shared with backend/fractional_scale.blood. */
-extern uint32_t wmwl_fractional_scale_milli(int32_t scale_milli);
+/* Compatibility protocol policy is shared with backend/ext_compat.blood and
+ * activation ring helpers with backend/activation.blood. */
+#define COMPAT_ACT_FRACTIONAL_ERROR_EXISTS 1u
+#define FRACTIONAL_SRC_NONE 0u
+#define FRACTIONAL_SRC_MILLI 1u
+#define FRACTIONAL_SRC_HOOK 2u
+
+typedef struct ActivationRingPlan {
+    uint32_t index;
+    uint32_t next;
+    uint64_t counter;
+} ActivationRingPlan;
+_Static_assert(sizeof(ActivationRingPlan) == 16, "ActivationRingPlan layout");
+
+extern uint32_t wmwl_compat_version(uint32_t requested, uint32_t max_version);
+extern uint32_t wmwl_decoration_mode(uint32_t requested);
+extern uint64_t wmwl_cursor_shape_defaults(uint32_t shape);
+extern uint32_t wmwl_cursor_shape_device_version(uint32_t manager_version);
+extern uint32_t wmwl_fractional_scale_get_check(uint32_t has_surface, uint32_t has_existing);
+extern uint64_t wmwl_fractional_scale_preferred(int32_t scale_milli, int32_t scale_int,
+                                                 uint32_t hook_available);
+extern uint32_t wmwl_activation_ring_reserve(uint32_t next, uint64_t counter,
+                                             uint32_t cap, ActivationRingPlan *out);
+extern uint32_t wmwl_activation_target_surface_id(uint32_t surface_present,
+                                                  uint32_t token_surface_id);
 
 /* --- xdg-decoration-unstable-v1 --- */
 
@@ -17,20 +40,20 @@ typedef struct WmwlDecoration {
     WmwlSurface *surface;
 } WmwlDecoration;
 
-static void decoration_send_configure(struct wl_resource *res) {
-    zxdg_toplevel_decoration_v1_send_configure(res, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+static void decoration_send_configure(struct wl_resource *res, uint32_t requested) {
+    uint32_t mode = wmwl_decoration_mode(requested);
+    zxdg_toplevel_decoration_v1_send_configure(res, mode);
 }
 
 static void decoration_set_mode(struct wl_client *client, struct wl_resource *res, uint32_t mode) {
     (void)client;
-    (void)mode;
-    /* No server-side decorations: always negotiate client-side. */
-    decoration_send_configure(res);
+    /* No server-side decorations: Blood always negotiates client-side. */
+    decoration_send_configure(res, mode);
 }
 
 static void decoration_unset_mode(struct wl_client *client, struct wl_resource *res) {
     (void)client;
-    decoration_send_configure(res);
+    decoration_send_configure(res, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
 }
 
 static const struct zxdg_toplevel_decoration_v1_interface decoration_impl = {
@@ -50,14 +73,15 @@ static void decoration_manager_get_toplevel(struct wl_client *client, struct wl_
                                            uint32_t id, struct wl_resource *toplevel) {
     (void)res;
     WmwlSurface *s = wl_resource_get_user_data(toplevel);
-    struct wl_resource *r = wl_resource_create(client, &zxdg_toplevel_decoration_v1_interface, 1, id);
+    uint32_t rv = wmwl_compat_version(wl_resource_get_version(res), 1u);
+    struct wl_resource *r = wl_resource_create(client, &zxdg_toplevel_decoration_v1_interface, rv, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
     WmwlDecoration *d = calloc(1, sizeof *d);
     if (d == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
     d->surface = s;
     if (s != NULL) s->decoration_res = r;
     wl_resource_set_implementation(r, &decoration_impl, d, decoration_resource_destroy);
-    decoration_send_configure(r);
+    decoration_send_configure(r, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
 }
 
 static const struct zxdg_decoration_manager_v1_interface decoration_manager_impl = {
@@ -67,7 +91,10 @@ static const struct zxdg_decoration_manager_v1_interface decoration_manager_impl
 
 void decoration_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     (void)data;
-    struct wl_resource *res = wl_resource_create(client, &zxdg_decoration_manager_v1_interface, version, id);
+    uint32_t bind_version = wmwl_compat_version(version,
+        (uint32_t)zxdg_decoration_manager_v1_interface.version);
+    struct wl_resource *res = wl_resource_create(client, &zxdg_decoration_manager_v1_interface,
+                                               (int)bind_version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(res, &decoration_manager_impl, NULL, NULL);
 }
@@ -192,7 +219,9 @@ static const struct xdg_activation_token_v1_interface activation_token_impl = {
 
 static void activation_get_token(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     (void)res;
-    struct wl_resource *r = wl_resource_create(client, &xdg_activation_token_v1_interface, 1, id);
+    uint32_t rv = wmwl_compat_version(wl_resource_get_version(res), 1u);
+    struct wl_resource *r = wl_resource_create(client, &xdg_activation_token_v1_interface,
+                                              (int)rv, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
     WmwlActivationTokenRes *t = calloc(1, sizeof *t);
     if (t == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
@@ -219,10 +248,11 @@ static void activation_activate(struct wl_client *client, struct wl_resource *re
     WmwlSurface *s = NULL;
     if (surface != NULL) {
         s = wl_resource_get_user_data(surface);
-    } else if (t->surface_id != 0u) {
+    } else {
         /* Fall back to the requesting surface recorded on the token only
          * while it is still alive. */
-        s = surface_by_id(h, t->surface_id);
+        uint32_t fallback = wmwl_activation_target_surface_id(0u, t->surface_id);
+        if (fallback != 0u) s = surface_by_id(h, fallback);
     }
     (void)wmwl_core_activation_consume(h->activation_tokens, WM_ACTIVATION_TOKENS, idx);
     if (s == NULL) return;
@@ -241,7 +271,10 @@ static const struct xdg_activation_v1_interface activation_impl = {
 
 void activation_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     (void)data;
-    struct wl_resource *res = wl_resource_create(client, &xdg_activation_v1_interface, version, id);
+    uint32_t bind_version = wmwl_compat_version(version,
+        (uint32_t)xdg_activation_v1_interface.version);
+    struct wl_resource *res = wl_resource_create(client, &xdg_activation_v1_interface,
+                                               (int)bind_version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(res, &activation_impl, NULL, NULL);
 }
@@ -253,9 +286,13 @@ static void cursor_shape_device_set_shape(struct wl_client *client, struct wl_re
     (void)client; (void)serial;
     WmwlHost *h = wl_resource_get_user_data(res);
     if (h == NULL) return;
-    /* The shape tables are Blood's (cursor_shape_to_host/cursor_kind). */
-    uint32_t fallback = g_wmwl_cursor_shape != NULL ? g_wmwl_cursor_shape(shape) : 0u;
-    uint32_t kind = g_wmwl_cursor_kind != NULL ? g_wmwl_cursor_kind(shape) : 0u;
+    /* Blood owns the default shape/kind tables; installed compatibility hooks
+     * keep their override role. */
+    uint64_t defaults = wmwl_cursor_shape_defaults(shape);
+    uint32_t fallback = g_wmwl_cursor_shape != NULL
+        ? g_wmwl_cursor_shape(shape) : (uint32_t)defaults;
+    uint32_t kind = g_wmwl_cursor_kind != NULL
+        ? g_wmwl_cursor_kind(shape) : (uint32_t)(defaults >> 32u);
     cursor_apply_app_shape(h, fallback, kind);
 }
 
@@ -267,8 +304,9 @@ static const struct wp_cursor_shape_device_v1_interface cursor_shape_device_impl
 static void cursor_shape_get_device(struct wl_client *client, struct wl_resource *res,
                                     uint32_t id, struct wl_resource *pointer) {
     (void)pointer;
+    uint32_t rv = wmwl_cursor_shape_device_version(wl_resource_get_version(res));
     struct wl_resource *r = wl_resource_create(client, &wp_cursor_shape_device_v1_interface,
-                                              wl_resource_get_version(res), id);
+                                              (int)rv, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(r, &cursor_shape_device_impl, &g_host, NULL);
 }
@@ -281,7 +319,10 @@ static const struct wp_cursor_shape_manager_v1_interface cursor_shape_manager_im
 
 void cursor_shape_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     (void)data;
-    struct wl_resource *res = wl_resource_create(client, &wp_cursor_shape_manager_v1_interface, version, id);
+    uint32_t bind_version = wmwl_compat_version(version,
+        (uint32_t)wp_cursor_shape_manager_v1_interface.version);
+    struct wl_resource *res = wl_resource_create(client, &wp_cursor_shape_manager_v1_interface,
+                                               (int)bind_version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(res, &cursor_shape_manager_impl, NULL, NULL);
 }
@@ -297,18 +338,20 @@ static void fractional_scale_resource_destroy(struct wl_resource *res) {
     if (s != NULL && s->fractional_scale_res == res) s->fractional_scale_res = NULL;
 }
 
-/* The protocol's preferred_scale unit is 120 per whole scale factor. The
- * conversion lives in Blood (fractional_scale_value in wayland.blood); the
- * host only reports its raw output scale through the installed hook. With no
- * hook (a host opened outside the backend) no preferred_scale is sent. */
+/* The protocol's preferred_scale unit is 120 per whole scale factor. Blood
+ * selects the source: canonical milli-scale first (so 1.25x reports 150),
+ * then an installed compatibility hook, else 0 (no preferred_scale sent). */
 static uint32_t fractional_scale_value(WmwlHost *h) {
-    /* Prefer the canonical fractional scale (milli) so 1.25x is reported as
-     * 150 (120ths) rather than the integer wl_output scale. */
-    if (h != NULL && h->scale_milli > 0) {
-        return wmwl_fractional_scale_milli(h->scale_milli);
+    int32_t scale_milli = h != NULL ? h->scale_milli : 0;
+    int32_t scale_int = h != NULL ? h->scale : 0;
+    uint32_t hook_available = g_wmwl_fractional_scale != NULL ? 1u : 0u;
+    uint64_t plan = wmwl_fractional_scale_preferred(scale_milli, scale_int, hook_available);
+    uint32_t value = (uint32_t)plan;
+    uint32_t source = (uint32_t)(plan >> 32u);
+    if (source == FRACTIONAL_SRC_HOOK && g_wmwl_fractional_scale != NULL) {
+        value = (uint32_t)g_wmwl_fractional_scale(scale_int);
     }
-    if (g_wmwl_fractional_scale == NULL) return 0u;
-    return (uint32_t)g_wmwl_fractional_scale(h->scale);
+    return value;
 }
 
 void fractional_scale_update_all(WmwlHost *h) {
@@ -325,12 +368,17 @@ void fractional_scale_update_all(WmwlHost *h) {
 static void fractional_scale_get(struct wl_client *client, struct wl_resource *res,
                                  uint32_t id, struct wl_resource *surface) {
     WmwlSurface *s = wl_resource_get_user_data(surface);
-    if (s != NULL && s->fractional_scale_res != NULL) {
+    uint32_t check = wmwl_fractional_scale_get_check(
+        s != NULL ? 1u : 0u,
+        (s != NULL && s->fractional_scale_res != NULL) ? 1u : 0u);
+    if (check == COMPAT_ACT_FRACTIONAL_ERROR_EXISTS) {
         wl_resource_post_error(res, WP_FRACTIONAL_SCALE_MANAGER_V1_ERROR_FRACTIONAL_SCALE_EXISTS,
                                "surface already has a fractional scale object");
         return;
     }
-    struct wl_resource *r = wl_resource_create(client, &wp_fractional_scale_v1_interface, 1, id);
+    uint32_t rv = wmwl_compat_version(wl_resource_get_version(res), 1u);
+    struct wl_resource *r = wl_resource_create(client, &wp_fractional_scale_v1_interface,
+                                              (int)rv, id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
     if (s != NULL) {
         s->fractional_scale_res = r;
@@ -347,7 +395,10 @@ static const struct wp_fractional_scale_manager_v1_interface fractional_scale_ma
 
 void fractional_scale_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     (void)data;
-    struct wl_resource *res = wl_resource_create(client, &wp_fractional_scale_manager_v1_interface, version, id);
+    uint32_t bind_version = wmwl_compat_version(version,
+        (uint32_t)wp_fractional_scale_manager_v1_interface.version);
+    struct wl_resource *res = wl_resource_create(client, &wp_fractional_scale_manager_v1_interface,
+                                               (int)bind_version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(res, &fractional_scale_manager_impl, NULL, NULL);
 }

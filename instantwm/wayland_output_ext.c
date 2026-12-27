@@ -43,9 +43,43 @@ typedef struct OutputConfigHead {
 _Static_assert(sizeof(OutputConfigState) == 36, "OutputConfigState layout");
 _Static_assert(sizeof(OutputConfigHead) == 48, "OutputConfigHead layout");
 
-extern int32_t wmwl_output_config_apply(OutputConfigState *state,
-                                        const OutputConfigHead *heads,
-                                        size_t count, uint32_t commit);
+/* Output management/apply/power policy is shared with
+ * backend/output_config.blood. The C side keeps wl_resources/wl_lists and
+ * executes the returned action bits against live host state. */
+#define OUTPUT_ACT_SUCCEEDED 1u
+#define OUTPUT_ACT_FAILED 2u
+#define OUTPUT_ACT_STORE 4u
+#define OUTPUT_ACT_SYNC_HOST 8u
+#define OUTPUT_ACT_SEND_STATE 16u
+#define OUTPUT_ACT_XDG_UPDATE 32u
+#define OUTPUT_ACT_BROADCAST 64u
+#define OUTPUT_ACT_MARK_DIRTY 128u
+#define OUTPUT_ACT_CHANGED 256u
+#define OUTPUT_MODE_OK 0u
+#define OUTPUT_POWER_ACT_MODE 1u
+#define OUTPUT_POWER_ACT_DIRTY 2u
+#define OUTPUT_POWER_ACT_INVALID 4u
+
+extern uint32_t wmwl_output_config_custom_mode_check(int32_t width, int32_t height);
+extern void wmwl_output_config_head_set_mode(OutputConfigHead *head,
+                                             int32_t current_width, int32_t current_height);
+extern uint32_t wmwl_output_config_head_set_custom_mode(OutputConfigHead *head,
+                                                         int32_t width, int32_t height,
+                                                         int32_t refresh);
+extern void wmwl_output_config_head_set_position(OutputConfigHead *head, int32_t x, int32_t y);
+extern void wmwl_output_config_head_set_transform(OutputConfigHead *head, int32_t transform);
+extern void wmwl_output_config_head_set_scale(OutputConfigHead *head, int32_t scale_fixed);
+extern uint32_t wmwl_output_config_reconcile(OutputConfigState *state,
+                                              const OutputConfigHead *heads,
+                                              size_t count, uint32_t apply);
+extern uint32_t wmwl_output_apply_config_plan(OutputConfigState *state, int32_t enabled,
+                                               int32_t width, int32_t height,
+                                               int32_t refresh_milli, int32_t x, int32_t y,
+                                               int32_t transform, int32_t scale);
+extern uint64_t wmwl_output_power_set(uint32_t off, uint32_t mode);
+extern uint32_t wmwl_output_power_mode_for(uint32_t off);
+extern int32_t wmwl_output_config_scale_milli(int32_t scale_milli, int32_t scale_int);
+extern int32_t wmwl_output_config_refresh(int32_t refresh_milli);
 
 /* ------------------------------------------------------------------------- */
 /* Output management                                                          */
@@ -84,8 +118,8 @@ typedef struct WmwlConfig {
 static void head_send_mode(WmwlHost *h, WmwlOutputHead *head) {
     if (head->mode_resource == NULL) return;
     zwlr_output_mode_v1_send_size(head->mode_resource, h->width, h->height);
-    zwlr_output_mode_v1_send_refresh(head->mode_resource,
-                                      h->output_refresh > 0 ? (int32_t)h->output_refresh : 60000);
+    zwlr_output_mode_v1_send_refresh(
+        head->mode_resource, wmwl_output_config_refresh((int32_t)h->output_refresh));
     zwlr_output_mode_v1_send_preferred(head->mode_resource);
 }
 
@@ -105,7 +139,7 @@ static void head_send_all(WmwlHost *h, WmwlOutputHead *head) {
     zwlr_output_head_v1_send_position(res, h->output_x, h->output_y);
     zwlr_output_head_v1_send_transform(res, h->output_transform);
     {
-        int32_t sm = (h->scale_milli > 0 ? h->scale_milli : (h->scale > 0 ? h->scale * 1000 : 1000));
+        int32_t sm = wmwl_output_config_scale_milli(h->scale_milli, h->scale);
         zwlr_output_head_v1_send_scale(res, wl_fixed_from_double((double)sm / 1000.0));
     }
     zwlr_output_head_v1_send_make(res, "instantWM");
@@ -140,15 +174,47 @@ static void config_head_resource_destroy(struct wl_resource *res) {
     free(ch);
 }
 
+static OutputConfigHead config_head_state(const WmwlConfigHead *ch) {
+    OutputConfigHead head;
+    memset(&head, 0, sizeof head);
+    head.enabled = ch->enabled ? 1u : 0u;
+    head.mode_set = ch->mode_set ? 1u : 0u;
+    head.width = ch->w;
+    head.height = ch->h;
+    head.refresh = ch->refresh;
+    head.have_scale = ch->have_scale ? 1u : 0u;
+    head.scale_fixed = (int32_t)ch->scale;
+    head.have_position = ch->have_position ? 1u : 0u;
+    head.x = ch->x;
+    head.y = ch->y;
+    head.have_transform = ch->have_transform ? 1u : 0u;
+    head.transform = ch->transform;
+    return head;
+}
+
+static void config_head_store(WmwlConfigHead *ch, const OutputConfigHead *head) {
+    ch->enabled = head->enabled != 0u ? 1 : 0;
+    ch->mode_set = head->mode_set != 0u ? 1 : 0;
+    ch->w = head->width;
+    ch->h = head->height;
+    ch->refresh = head->refresh;
+    ch->have_scale = head->have_scale != 0u ? 1 : 0;
+    ch->scale = (wl_fixed_t)head->scale_fixed;
+    ch->have_position = head->have_position != 0u ? 1 : 0;
+    ch->x = head->x;
+    ch->y = head->y;
+    ch->have_transform = head->have_transform != 0u ? 1 : 0;
+    ch->transform = head->transform;
+}
+
 static void config_head_set_mode(struct wl_client *client, struct wl_resource *res,
                                  struct wl_resource *mode) {
     (void)client; (void)mode;
     WmwlConfigHead *ch = wl_resource_get_user_data(res);
     if (ch == NULL) return;
-    ch->mode_set = 1;
-    ch->w = g_host.width;
-    ch->h = g_host.height;
-    ch->refresh = 60000;
+    OutputConfigHead head = config_head_state(ch);
+    wmwl_output_config_head_set_mode(&head, g_host.width, g_host.height);
+    config_head_store(ch, &head);
 }
 
 static void config_head_set_custom_mode(struct wl_client *client, struct wl_resource *res,
@@ -156,20 +222,15 @@ static void config_head_set_custom_mode(struct wl_client *client, struct wl_reso
     (void)client;
     WmwlConfigHead *ch = wl_resource_get_user_data(res);
     if (ch == NULL) return;
-    if (width <= 0 || height <= 0) {
+    OutputConfigHead head = config_head_state(ch);
+    uint32_t verdict = wmwl_output_config_head_set_custom_mode(&head, width, height, refresh);
+    if (verdict != OUTPUT_MODE_OK) {
+        const char *message = verdict == 1u ? "invalid custom mode" : "custom mode too large";
         wl_resource_post_error(res, ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_CUSTOM_MODE,
-                               "invalid custom mode");
+                               "%s", message);
         return;
     }
-    if (width > WM_MAX_OUTPUT_DIM || height > WM_MAX_OUTPUT_DIM) {
-        wl_resource_post_error(res, ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_CUSTOM_MODE,
-                               "custom mode too large");
-        return;
-    }
-    ch->mode_set = 1;
-    ch->w = width;
-    ch->h = height;
-    ch->refresh = refresh;
+    config_head_store(ch, &head);
 }
 
 static void config_head_set_position(struct wl_client *client, struct wl_resource *res,
@@ -177,9 +238,9 @@ static void config_head_set_position(struct wl_client *client, struct wl_resourc
     (void)client;
     WmwlConfigHead *ch = wl_resource_get_user_data(res);
     if (ch == NULL) return;
-    ch->x = x;
-    ch->y = y;
-    ch->have_position = 1;
+    OutputConfigHead head = config_head_state(ch);
+    wmwl_output_config_head_set_position(&head, x, y);
+    config_head_store(ch, &head);
 }
 
 static void config_head_set_transform(struct wl_client *client, struct wl_resource *res,
@@ -187,16 +248,18 @@ static void config_head_set_transform(struct wl_client *client, struct wl_resour
     (void)client;
     WmwlConfigHead *ch = wl_resource_get_user_data(res);
     if (ch == NULL) return;
-    ch->transform = transform;
-    ch->have_transform = 1;
+    OutputConfigHead head = config_head_state(ch);
+    wmwl_output_config_head_set_transform(&head, transform);
+    config_head_store(ch, &head);
 }
 
 static void config_head_set_scale(struct wl_client *client, struct wl_resource *res, wl_fixed_t scale) {
     (void)client;
     WmwlConfigHead *ch = wl_resource_get_user_data(res);
     if (ch == NULL) return;
-    ch->scale = scale;
-    ch->have_scale = 1;
+    OutputConfigHead head = config_head_state(ch);
+    wmwl_output_config_head_set_scale(&head, (int32_t)scale);
+    config_head_store(ch, &head);
 }
 
 static const struct zwlr_output_configuration_head_v1_interface config_head_impl = {
@@ -234,24 +297,6 @@ static void config_state_to_host(WmwlHost *h, OutputConfigState st) {
     h->output_y = st.y;
 }
 
-static OutputConfigHead config_head_fill(const WmwlConfigHead *ch) {
-    OutputConfigHead head;
-    memset(&head, 0, sizeof head);
-    head.enabled = ch->enabled ? 1u : 0u;
-    head.mode_set = ch->mode_set ? 1u : 0u;
-    head.width = ch->w;
-    head.height = ch->h;
-    head.refresh = ch->refresh;
-    head.have_scale = ch->have_scale ? 1u : 0u;
-    head.scale_fixed = (int32_t)ch->scale;
-    head.have_position = ch->have_position ? 1u : 0u;
-    head.x = ch->x;
-    head.y = ch->y;
-    head.have_transform = ch->have_transform ? 1u : 0u;
-    head.transform = ch->transform;
-    return head;
-}
-
 static void config_apply(WmwlConfig *cfg, WmwlHost *h, int only_test) {
     size_t count = 0;
     WmwlConfigHead *ch;
@@ -265,22 +310,22 @@ static void config_apply(WmwlConfig *cfg, WmwlHost *h, int only_test) {
         }
         size_t i = 0;
         wl_list_for_each(ch, &cfg->heads, link) {
-            heads[i++] = config_head_fill(ch);
+            heads[i++] = config_head_state(ch);
         }
     }
     OutputConfigState state = config_state_from_host(h);
-    int ok = wmwl_output_config_apply(&state, heads, count, only_test ? 0u : 1u);
+    uint32_t actions = wmwl_output_config_reconcile(&state, heads, count, only_test ? 0u : 1u);
     free(heads);
-    if (ok && !only_test) {
-        config_state_to_host(h, state);
-        host_window_sync_output(h);
-        output_send_state(h);
-        xdg_outputs_update(h);
-        output_heads_broadcast(h);
-        mark_dirty(h);
-    }
-    if (ok) zwlr_output_configuration_v1_send_succeeded(cfg->resource);
-    else zwlr_output_configuration_v1_send_failed(cfg->resource);
+    if ((actions & OUTPUT_ACT_STORE) != 0u) config_state_to_host(h, state);
+    if ((actions & OUTPUT_ACT_SYNC_HOST) != 0u) host_window_sync_output(h);
+    if ((actions & OUTPUT_ACT_SEND_STATE) != 0u) output_send_state(h);
+    if ((actions & OUTPUT_ACT_XDG_UPDATE) != 0u) xdg_outputs_update(h);
+    if ((actions & OUTPUT_ACT_BROADCAST) != 0u) output_heads_broadcast(h);
+    if ((actions & OUTPUT_ACT_MARK_DIRTY) != 0u) mark_dirty(h);
+    if ((actions & OUTPUT_ACT_SUCCEEDED) != 0u)
+        zwlr_output_configuration_v1_send_succeeded(cfg->resource);
+    else
+        zwlr_output_configuration_v1_send_failed(cfg->resource);
 }
 
 /* --- configuration --- */
@@ -416,9 +461,18 @@ static void output_manager_bind(struct wl_client *client, void *data, uint32_t v
 static void power_set_mode(struct wl_client *client, struct wl_resource *res, uint32_t mode) {
     (void)client;
     WmwlHost *h = &g_host;
-    h->output_power_off = mode == ZWLR_OUTPUT_POWER_V1_MODE_OFF;
-    zwlr_output_power_v1_send_mode(res, mode);
-    mark_dirty(h);
+    uint64_t step = wmwl_output_power_set(h->output_power_off ? 1u : 0u, mode);
+    uint32_t next_off = (uint32_t)step;
+    uint32_t actions = (uint32_t)(step >> 32u);
+    if ((actions & OUTPUT_POWER_ACT_INVALID) != 0u) {
+        wl_resource_post_error(res, ZWLR_OUTPUT_POWER_V1_ERROR_INVALID_MODE,
+                               "invalid power mode");
+        return;
+    }
+    h->output_power_off = next_off != 0u ? 1 : 0;
+    if ((actions & OUTPUT_POWER_ACT_MODE) != 0u)
+        zwlr_output_power_v1_send_mode(res, mode);
+    if ((actions & OUTPUT_POWER_ACT_DIRTY) != 0u) mark_dirty(h);
 }
 
 static const struct zwlr_output_power_v1_interface power_impl = {
@@ -433,8 +487,8 @@ static void power_manager_get(struct wl_client *client, struct wl_resource *res,
                                               wl_resource_get_version(res), id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(r, &power_impl, NULL, NULL);
-    zwlr_output_power_v1_send_mode(r, g_host.output_power_off
-        ? ZWLR_OUTPUT_POWER_V1_MODE_OFF : ZWLR_OUTPUT_POWER_V1_MODE_ON);
+    zwlr_output_power_v1_send_mode(
+        r, wmwl_output_power_mode_for(g_host.output_power_off ? 1u : 0u));
 }
 
 static const struct zwlr_output_power_manager_v1_interface power_manager_impl = {
@@ -466,44 +520,16 @@ int32_t wmwl_apply_output_config(uint64_t handle, int32_t enabled, int32_t width
                                  int32_t scale) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 0;
-    /* `scale` is an integer whole-unit scale (1..16, legacy API callers) or
-     * a milli-scale (100..1024000, e.g. 1500 = 1.5x). */
-    int32_t scale_milli = scale;
-    if (scale_milli > 0 && scale_milli <= 16) scale_milli *= 1000;
-    if (enabled != 0) {
-        if (width <= 0) width = h->width;
-        if (height <= 0) height = h->height;
-        if (width <= 0 || height <= 0
-            || width > WM_MAX_OUTPUT_DIM || height > WM_MAX_OUTPUT_DIM) return 0;
-        if (refresh_milli <= 0) refresh_milli = (int32_t)(h->output_refresh > 0 ? h->output_refresh : 60000u);
-        if (scale_milli < 100 || scale_milli > WM_MAX_OUTPUT_SCALE * 1000) return 0;
-        if (transform < 0 || transform > 7) transform = 0;
-    }
-    int32_t scale_int = (scale_milli > 0 ? (int32_t)((scale_milli + 999) / 1000) : 1);
-    if (scale_int < 1) scale_int = 1;
-    int changed = h->output_enabled != (enabled != 0);
-    if (enabled != 0) {
-        changed = changed || h->width != width || h->height != height
-            || (int32_t)h->output_refresh != refresh_milli
-            || h->output_x != x || h->output_y != y
-            || h->output_transform != transform || h->scale_milli != scale_milli;
-    }
-    if (!changed) return 1;
-    h->output_enabled = enabled != 0;
-    if (enabled != 0) {
-        h->width = width;
-        h->height = height;
-        h->output_refresh = (uint32_t)refresh_milli;
-        h->output_x = x;
-        h->output_y = y;
-        h->output_transform = transform;
-        h->scale_milli = scale_milli;
-        h->scale = scale_int;
-    }
-    host_window_sync_output(h);
-    output_send_state(h);
-    xdg_outputs_update(h);
-    output_heads_broadcast(h);
-    mark_dirty(h);
+    OutputConfigState state = config_state_from_host(h);
+    uint32_t actions = wmwl_output_apply_config_plan(
+        &state, enabled, width, height, refresh_milli, x, y, transform, scale);
+    if ((actions & OUTPUT_ACT_FAILED) != 0u) return 0;
+    if ((actions & OUTPUT_ACT_CHANGED) == 0u) return 1;
+    if ((actions & OUTPUT_ACT_STORE) != 0u) config_state_to_host(h, state);
+    if ((actions & OUTPUT_ACT_SYNC_HOST) != 0u) host_window_sync_output(h);
+    if ((actions & OUTPUT_ACT_SEND_STATE) != 0u) output_send_state(h);
+    if ((actions & OUTPUT_ACT_XDG_UPDATE) != 0u) xdg_outputs_update(h);
+    if ((actions & OUTPUT_ACT_BROADCAST) != 0u) output_heads_broadcast(h);
+    if ((actions & OUTPUT_ACT_MARK_DIRTY) != 0u) mark_dirty(h);
     return 1;
 }

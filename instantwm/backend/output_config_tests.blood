@@ -223,3 +223,554 @@ test "output configuration validates every head before committing" {
     assert scaled_state.0.transform == 7i32
     assert scaled_state.0.x == 10i32 && scaled_state.0.y == 20i32
 }
+
+// ---------------------------------------------------------------------------
+// wlr-output-management request state, reconcile/broadcast gating, host apply
+// normalization/rounding and output power policy.
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct OutputManagementState {
+    pub enabled: bool,
+    pub width: i32,
+    pub height: i32,
+    pub refresh: i32,
+    pub scale_milli: i32,
+    pub scale_int: i32,
+    pub transform: i32,
+    pub x: i32,
+    pub y: i32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum OutputManagementAction {
+    Manage(u32, u32, bool, bool),
+}
+
+@derive(std.Copy)
+pub struct OutputManagementModel {}
+
+fn output_management_fields_equal(a: OutputManagementState, b: OutputManagementState) -> bool {
+    a.enabled == b.enabled && a.width == b.width && a.height == b.height &&
+        a.refresh == b.refresh && a.scale_milli == b.scale_milli &&
+        a.scale_int == b.scale_int && a.transform == b.transform &&
+        a.x == b.x && a.y == b.y
+}
+
+fn output_management_apply_pattern(mut state: OutputManagementState, pattern: u32) {
+    if pattern == 0u32 {
+        state.enabled = false
+    } else if pattern == 1u32 {
+        state.enabled = true
+        state.width = 320i32
+        state.height = 240i32
+        state.refresh = 50000i32
+    } else if pattern == 2u32 {
+        state.enabled = true
+        state.scale_milli = 1500i32
+        state.scale_int = 2i32
+    } else if pattern == 5u32 {
+        state.enabled = true
+        state.x = 10i32
+        state.y = 20i32
+        state.transform = 7i32
+    }
+}
+
+fn output_management_expected(
+    state: OutputManagementState, first: u32, second: u32, two: bool, apply: bool,
+) -> (OutputManagementState, u32) {
+    let valid = output_model_pattern_valid(first) &&
+        (!two || output_model_pattern_valid(second))
+    if !valid { return (state, OUTPUT_ACT_FAILED) }
+    if !apply { return (state, OUTPUT_ACT_SUCCEEDED) }
+    let next = state
+    output_management_apply_pattern(mut next, first)
+    if two { output_management_apply_pattern(mut next, second) }
+    if output_management_fields_equal(state, next) {
+        return (state, OUTPUT_ACT_SUCCEEDED)
+    }
+    (
+        next,
+        OUTPUT_ACT_SUCCEEDED | OUTPUT_ACT_CHANGED | OUTPUT_ACT_STORE |
+            OUTPUT_ACT_SYNC_HOST | OUTPUT_ACT_SEND_STATE | OUTPUT_ACT_XDG_UPDATE |
+            OUTPUT_ACT_BROADCAST | OUTPUT_ACT_MARK_DIRTY,
+    )
+}
+
+impl verify.Model<OutputManagementState, OutputManagementAction> for OutputManagementModel {
+    fn init(_model: Self, mut out: Vec<OutputManagementState>) {
+        out.push(OutputManagementState {
+            enabled: true, width: 800i32, height: 600i32, refresh: 60000i32,
+            scale_milli: 1000i32, scale_int: 1i32, transform: 0i32,
+            x: 0i32, y: 0i32, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, _state: OutputManagementState, mut out: Vec<OutputManagementAction>) {
+        for first in 0u32..6u32 {
+            for second in 0u32..6u32 {
+                for two in [false, true] {
+                    for apply in [false, true] {
+                        out.push(OutputManagementAction.Manage(first, second, two, apply))
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(
+        _model: Self, state: OutputManagementState, action: OutputManagementAction,
+    ) -> Option<OutputManagementState> {
+        let OutputManagementAction.Manage(first, second, two, apply) = action
+        let head_a = output_model_head(first)
+        let head_b = output_model_head(second)
+        let prod = OutputConfigState {
+            enabled: if state.enabled { 1u32 } else { 0u32 },
+            width: state.width, height: state.height, refresh: state.refresh,
+            scale_milli: state.scale_milli, scale_int: state.scale_int,
+            transform: state.transform, x: state.x, y: state.y,
+        }
+        let (actual_state, actual_actions) = if two {
+            let heads: [OutputConfigHead; 2] = [head_a, head_b]
+            output_config_reconcile(prod, heads, apply)
+        } else {
+            let heads: [OutputConfigHead; 1] = [head_a]
+            output_config_reconcile(prod, heads, apply)
+        }
+        let (expected, expected_actions) =
+            output_management_expected(state, first, second, two, apply)
+        let actual_enabled = actual_state.enabled != 0u32
+        let actual = OutputManagementState {
+            enabled: actual_enabled, width: actual_state.width,
+            height: actual_state.height, refresh: actual_state.refresh,
+            scale_milli: actual_state.scale_milli, scale_int: actual_state.scale_int,
+            transform: actual_state.transform, x: actual_state.x, y: actual_state.y,
+            invalid: false,
+        }
+        let mismatch = actual_actions != expected_actions ||
+            !output_management_fields_equal(actual, expected)
+        .Some(OutputManagementState {
+            enabled: expected.enabled, width: expected.width, height: expected.height,
+            refresh: expected.refresh, scale_milli: expected.scale_milli,
+            scale_int: expected.scale_int, transform: expected.transform,
+            x: expected.x, y: expected.y,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: OutputManagementState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "output_management", verify.FailureKind.Custom("reconcile-broadcast-gating"),
+            ))
+        }
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct OutputApplyState {
+    pub enabled: bool,
+    pub width: i32,
+    pub height: i32,
+    pub refresh: i32,
+    pub scale_milli: i32,
+    pub scale_int: i32,
+    pub transform: i32,
+    pub x: i32,
+    pub y: i32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum OutputApplyAction {
+    Apply(u32),
+}
+
+@derive(std.Copy)
+pub struct OutputApplyModel {}
+
+fn output_apply_args(pattern: u32) -> (i32, i32, i32, i32, i32, i32, i32, i32) {
+    if pattern == 0u32 {
+        (0i32, 320i32, 240i32, 60000i32, 0i32, 0i32, 0i32, 1i32)
+    } else if pattern == 1u32 {
+        (1i32, -1i32, -1i32, 0i32, 0i32, 0i32, 0i32, 1i32)
+    } else if pattern == 2u32 {
+        (1i32, 0i32, 0i32, 0i32, 10i32, 20i32, 3i32, 2i32)
+    } else if pattern == 3u32 {
+        (1i32, 640i32, 480i32, 75000i32, 0i32, 0i32, 9i32, 1500i32)
+    } else if pattern == 4u32 {
+        (0i32, 20000i32, 20000i32, 1i32, 99i32, 99i32, 5i32, 99999i32)
+    } else if pattern == 5u32 {
+        (1i32, 20000i32, 240i32, 60000i32, 0i32, 0i32, 0i32, 1000i32)
+    } else if pattern == 6u32 {
+        (1i32, 320i32, 240i32, 60000i32, 0i32, 0i32, 0i32, 17i32)
+    } else if pattern == 7u32 {
+        (1i32, 320i32, 240i32, 60000i32, 0i32, 0i32, 0i32, 2000000i32)
+    } else if pattern == 8u32 {
+        (1i32, 16384i32, 16384i32, -1i32, 0i32, 0i32, -1i32, 16i32)
+    } else {
+        (1i32, 320i32, 240i32, 60000i32, 0i32, 0i32, 0i32, 1001i32)
+    }
+}
+
+fn output_apply_expected(
+    state: OutputApplyState, pattern: u32,
+) -> (OutputApplyState, u32) {
+    let (enabled, width, height, refresh_milli, x, y, transform, scale) =
+        output_apply_args(pattern)
+    let next = state
+    let emit_host = OUTPUT_ACT_SYNC_HOST | OUTPUT_ACT_SEND_STATE |
+        OUTPUT_ACT_XDG_UPDATE | OUTPUT_ACT_BROADCAST | OUTPUT_ACT_MARK_DIRTY
+    if enabled == 0i32 {
+        if !state.enabled { return (state, OUTPUT_ACT_SUCCEEDED) }
+        next.enabled = false
+        return (
+            next,
+            OUTPUT_ACT_SUCCEEDED | OUTPUT_ACT_CHANGED | OUTPUT_ACT_STORE | emit_host,
+        )
+    }
+    let scale_milli = if scale > 0i32 && scale <= 16i32 { scale * 1000i32 } else { scale }
+    let w = if width <= 0i32 { state.width } else { width }
+    let ht = if height <= 0i32 { state.height } else { height }
+    if w <= 0i32 || ht <= 0i32 || w > 16384i32 || ht > 16384i32 ||
+        scale_milli < 100i32 || scale_milli > 1024000i32 {
+        return (state, OUTPUT_ACT_FAILED)
+    }
+    let rf = if refresh_milli <= 0i32 {
+        if state.refresh > 0i32 { state.refresh } else { 60000i32 }
+    } else {
+        refresh_milli
+    }
+    let tr = if transform < 0i32 || transform > 7i32 { 0i32 } else { transform }
+    let si = (scale_milli + 999i32) / 1000i32
+    let changed = !state.enabled || state.width != w || state.height != ht ||
+        state.refresh != rf || state.x != x || state.y != y ||
+        state.transform != tr || state.scale_milli != scale_milli
+    if !changed { return (state, OUTPUT_ACT_SUCCEEDED) }
+    next.enabled = true
+    next.width = w
+    next.height = ht
+    next.refresh = rf
+    next.scale_milli = scale_milli
+    next.scale_int = if si < 1i32 { 1i32 } else { si }
+    next.transform = tr
+    next.x = x
+    next.y = y
+    (
+        next,
+        OUTPUT_ACT_SUCCEEDED | OUTPUT_ACT_CHANGED | OUTPUT_ACT_STORE | emit_host,
+    )
+}
+
+fn output_apply_fields_equal(a: OutputApplyState, b: OutputApplyState) -> bool {
+    a.enabled == b.enabled && a.width == b.width && a.height == b.height &&
+        a.refresh == b.refresh && a.scale_milli == b.scale_milli &&
+        a.scale_int == b.scale_int && a.transform == b.transform &&
+        a.x == b.x && a.y == b.y
+}
+
+impl verify.Model<OutputApplyState, OutputApplyAction> for OutputApplyModel {
+    fn init(_model: Self, mut out: Vec<OutputApplyState>) {
+        out.push(OutputApplyState {
+            enabled: true, width: 320i32, height: 240i32, refresh: 60000i32,
+            scale_milli: 1000i32, scale_int: 1i32, transform: 0i32,
+            x: 0i32, y: 0i32, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, _state: OutputApplyState, mut out: Vec<OutputApplyAction>) {
+        for pattern in 0u32..10u32 {
+            out.push(OutputApplyAction.Apply(pattern))
+        }
+    }
+
+    fn step(
+        _model: Self, state: OutputApplyState, action: OutputApplyAction,
+    ) -> Option<OutputApplyState> {
+        let OutputApplyAction.Apply(pattern) = action
+        let (enabled, width, height, refresh_milli, x, y, transform, scale) =
+            output_apply_args(pattern)
+        let prod = OutputConfigState {
+            enabled: if state.enabled { 1u32 } else { 0u32 },
+            width: state.width, height: state.height, refresh: state.refresh,
+            scale_milli: state.scale_milli, scale_int: state.scale_int,
+            transform: state.transform, x: state.x, y: state.y,
+        }
+        let (actual_state, actual_actions) = output_apply_config(
+            prod, enabled, width, height, refresh_milli, x, y, transform, scale,
+        )
+        let (expected, expected_actions) = output_apply_expected(state, pattern)
+        let actual_enabled = actual_state.enabled != 0u32
+        let actual = OutputApplyState {
+            enabled: actual_enabled, width: actual_state.width,
+            height: actual_state.height, refresh: actual_state.refresh,
+            scale_milli: actual_state.scale_milli, scale_int: actual_state.scale_int,
+            transform: actual_state.transform, x: actual_state.x, y: actual_state.y,
+            invalid: false,
+        }
+        let mismatch = actual_actions != expected_actions ||
+            !output_apply_fields_equal(actual, expected)
+        .Some(OutputApplyState {
+            enabled: expected.enabled, width: expected.width, height: expected.height,
+            refresh: expected.refresh, scale_milli: expected.scale_milli,
+            scale_int: expected.scale_int, transform: expected.transform,
+            x: expected.x, y: expected.y,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: OutputApplyState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "output_apply", verify.FailureKind.Custom("normalize-round-clamp"),
+            ))
+        }
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct OutputPowerState {
+    pub off: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum OutputPowerAction {
+    Set(u32),
+}
+
+@derive(std.Copy)
+pub struct OutputPowerModel {}
+
+impl verify.Model<OutputPowerState, OutputPowerAction> for OutputPowerModel {
+    fn init(_model: Self, mut out: Vec<OutputPowerState>) {
+        out.push(OutputPowerState { off: false, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: OutputPowerState, mut out: Vec<OutputPowerAction>) {
+        out.push(OutputPowerAction.Set(0u32))
+        out.push(OutputPowerAction.Set(1u32))
+        out.push(OutputPowerAction.Set(2u32))
+    }
+
+    fn step(
+        _model: Self, state: OutputPowerState, action: OutputPowerAction,
+    ) -> Option<OutputPowerState> {
+        let OutputPowerAction.Set(mode) = action
+        let (actual_off, actual_actions) = output_power_transition(state.off, mode)
+        let expected_off = if mode == 0u32 { true } else if mode == 1u32 { false } else { state.off }
+        let expected_actions = if mode == 0u32 || mode == 1u32 {
+            OUTPUT_POWER_ACT_MODE | OUTPUT_POWER_ACT_DIRTY
+        } else {
+            OUTPUT_POWER_ACT_INVALID
+        }
+        let mode_ok = output_power_mode_for(actual_off) ==
+            (if actual_off { 0u32 } else { 1u32 })
+        let mismatch = actual_off != expected_off ||
+            actual_actions != expected_actions || !mode_ok
+        .Some(OutputPowerState {
+            off: expected_off,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: OutputPowerState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid {
+            broken.push(verify.FailureId.invariant(
+                "output_power", verify.FailureKind.Custom("mode-policy"),
+            ))
+        }
+    }
+}
+
+test "output management reconcile gates broadcasts on changed state" {
+    let spec = verify.spec<OutputManagementModel, OutputManagementState, OutputManagementAction>(
+        OutputManagementModel {},
+    )
+    let space = spec.explore(.{ name: "output_management_reconcile" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    let state = OutputConfigState {
+        enabled: 1u32, width: 800i32, height: 600i32, refresh: 60000i32,
+        scale_milli: 1000i32, scale_int: 1i32, transform: 0i32, x: 0i32, y: 0i32,
+    }
+    let noop = OutputConfigHead.empty()
+    noop.have_position = 1u32
+    noop.x = 0i32
+    noop.y = 0i32
+    let heads: [OutputConfigHead; 1] = [noop]
+    let (after_noop, actions) = output_config_reconcile(state, heads, true)
+    assert after_noop == state
+    assert actions == OUTPUT_ACT_SUCCEEDED
+    assert (actions & OUTPUT_ACT_BROADCAST) == 0u32
+
+    let change = OutputConfigHead.empty()
+    change.have_position = 1u32
+    change.x = 40i32
+    change.y = 20i32
+    let changed_heads: [OutputConfigHead; 1] = [change]
+    let (after_change, change_actions) = output_config_reconcile(state, changed_heads, true)
+    assert after_change.x == 40i32 && after_change.y == 20i32
+    assert (change_actions & OUTPUT_ACT_SUCCEEDED) != 0u32
+    assert (change_actions & OUTPUT_ACT_STORE) != 0u32
+    assert (change_actions & OUTPUT_ACT_BROADCAST) != 0u32
+    let (after_test, test_actions) = output_config_reconcile(state, changed_heads, false)
+    assert after_test == state && test_actions == OUTPUT_ACT_SUCCEEDED
+}
+
+test "output head request validation and state transitions" {
+    assert output_config_custom_mode_check(0i32, 10i32) == OUTPUT_MODE_INVALID
+    assert output_config_custom_mode_check(10i32, -1i32) == OUTPUT_MODE_INVALID
+    assert output_config_custom_mode_check(16385i32, 10i32) == OUTPUT_MODE_TOO_LARGE
+    assert output_config_custom_mode_check(10i32, 16385i32) == OUTPUT_MODE_TOO_LARGE
+    assert output_config_custom_mode_check(16384i32, 16384i32) == OUTPUT_MODE_OK
+    let head = OutputConfigHead.empty()
+    let mode = output_config_head_set_mode(head, 640i32, 480i32)
+    assert mode.mode_set == 1u32 && mode.width == 640i32 && mode.height == 480i32
+    assert mode.refresh == 60000i32
+    let custom = output_config_head_set_custom_mode(mode, 320i32, 200i32, 75000i32)
+    assert custom.mode_set == 1u32 && custom.width == 320i32 && custom.height == 200i32
+    let positioned = output_config_head_set_position(custom, 10i32, 20i32)
+    assert positioned.have_position == 1u32 && positioned.x == 10i32 && positioned.y == 20i32
+    let transformed = output_config_head_set_transform(positioned, 9i32)
+    assert transformed.have_transform == 1u32 && transformed.transform == 9i32
+    let scaled = output_config_head_set_scale(transformed, 384i32)
+    assert scaled.have_scale == 1u32 && scaled.scale_fixed == 384i32
+}
+
+test "output host apply normalizes scale rounds up and clamps transforms" {
+    let spec = verify.spec<OutputApplyModel, OutputApplyState, OutputApplyAction>(
+        OutputApplyModel {},
+    )
+    let space = spec.explore(.{ name: "output_apply_normalize" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    let s0 = OutputConfigState {
+        enabled: 1u32, width: 320i32, height: 240i32, refresh: 60000i32,
+        scale_milli: 1000i32, scale_int: 1i32, transform: 0i32, x: 0i32, y: 0i32,
+    }
+    let (unchanged, same_actions) = output_apply_config(
+        s0, 1i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 1i32,
+    )
+    assert unchanged == s0 && same_actions == OUTPUT_ACT_SUCCEEDED
+    let (scaled, scaled_actions) = output_apply_config(
+        s0, 1i32, 320i32, 240i32, 60000i32, 0i32, 0i32, 9i32, 1500i32,
+    )
+    assert (scaled_actions & OUTPUT_ACT_SUCCEEDED) != 0u32
+    assert (scaled_actions & OUTPUT_ACT_CHANGED) != 0u32
+    assert scaled.scale_milli == 1500i32 && scaled.scale_int == 2i32
+    assert scaled.transform == 0i32
+    let (legacy, _) = output_apply_config(
+        scaled, 1i32, 320i32, 240i32, 60000i32, 0i32, 0i32, 3i32, 2i32,
+    )
+    assert legacy.scale_milli == 2000i32 && legacy.scale_int == 2i32
+    assert legacy.transform == 3i32
+    let (rounded, _) = output_apply_config(
+        legacy, 1i32, 320i32, 240i32, 60000i32, 0i32, 0i32, 0i32, 1001i32,
+    )
+    assert rounded.scale_milli == 1001i32 && rounded.scale_int == 2i32
+    let (invalid, invalid_actions) = output_apply_config(
+        rounded, 1i32, 320i32, 240i32, 60000i32, 0i32, 0i32, 0i32, 17i32,
+    )
+    assert invalid == rounded && invalid_actions == OUTPUT_ACT_FAILED
+    let (disabled, disabled_actions) = output_apply_config(
+        rounded, 0i32, 9999i32, 9999i32, 123i32, 7i32, 8i32, 5i32, 999999i32,
+    )
+    assert disabled.enabled == 0u32
+    assert disabled.width == rounded.width && disabled.height == rounded.height
+    assert disabled.scale_milli == rounded.scale_milli
+    assert (disabled_actions & OUTPUT_ACT_STORE) != 0u32
+}
+
+test "output power mode policy accepts off/on and rejects invalid modes" {
+    let spec = verify.spec<OutputPowerModel, OutputPowerState, OutputPowerAction>(
+        OutputPowerModel {},
+    )
+    let space = spec.explore(.{ name: "output_power_mode" })
+    assert space.is_exhausted() && space.states_len() > 0u64
+
+    let (off, on_actions) = output_power_transition(false, 0u32)
+    assert off && on_actions == (OUTPUT_POWER_ACT_MODE | OUTPUT_POWER_ACT_DIRTY)
+    let (still_off, invalid_actions) = output_power_transition(off, 7u32)
+    assert still_off && invalid_actions == OUTPUT_POWER_ACT_INVALID
+    let (on, on_actions2) = output_power_transition(still_off, 1u32)
+    assert !on && on_actions2 == (OUTPUT_POWER_ACT_MODE | OUTPUT_POWER_ACT_DIRTY)
+    assert output_power_mode_for(on) == 1u32
+    assert output_power_mode_for(!on) == 0u32
+    assert output_config_effective_scale_milli(1500i32, 2i32) == 1500i32
+    assert output_config_effective_scale_milli(0i32, 2i32) == 2000i32
+    assert output_config_effective_scale_milli(0i32, 0i32) == 1000i32
+    assert output_config_effective_refresh(75000i32) == 75000i32
+    assert output_config_effective_refresh(0i32) == 60000i32
+}
+
+extern service OutputMiscNativeHost {
+    fn output_policy(handle: u64) -> i32 = "wmwl_misc_test_output_policy"
+}
+
+@tag("integration")
+test "wayland output management no-op gating and power invalid mode run natively" {
+    provide { WlHost, OutputMiscNativeHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        assert OutputMiscNativeHost.output_policy(h) == 1i32
+    }
+}
+
+@tag("integration")
+test "wayland host output apply normalizes and rejects invalid requests" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 320i32, 240i32)
+        assert h != 0u64
+        defer { WlHost.close(h) }
+        assert WlHost.apply_output_config(h, 1i32, 300i32, 200i32, 60000i32,
+                                          5i32, 6i32, 9i32, 1500i32) == 1i32
+        let raw: [WmwlOutput; 16] = [WmwlOutput.zero(); 16]
+        assert WlHost.outputs(h, mut raw) == 1u32
+        assert raw[0].w == 300i32 && raw[0].h == 200i32
+        assert raw[0].transform == 0i32
+        assert raw[0].scale_milli == 1500u32
+        assert raw[0].x == 5i32 && raw[0].y == 6i32
+        assert WlHost.output_scale(h) == 2i32
+
+        // Whole-unit legacy scale is multiplied to milli-units; zero mode
+        // dimensions keep the current size and zero refresh keeps 60000.
+        assert WlHost.apply_output_config(h, 1i32, 0i32, 0i32, 0i32,
+                                          0i32, 0i32, 3i32, 16i32) == 1i32
+        let raw2: [WmwlOutput; 16] = [WmwlOutput.zero(); 16]
+        assert WlHost.outputs(h, mut raw2) == 1u32
+        assert raw2[0].w == 300i32 && raw2[0].h == 200i32
+        assert raw2[0].refresh_milli == 60000u32
+        assert raw2[0].scale_milli == 16000u32
+        assert raw2[0].transform == 3i32
+        assert WlHost.output_scale(h) == 16i32
+
+        // Invalid scale/size are rejected without changing live state.
+        assert WlHost.apply_output_config(h, 1i32, 300i32, 200i32, 60000i32,
+                                          0i32, 0i32, 0i32, 17i32) == 0i32
+        assert WlHost.apply_output_config(h, 1i32, 20000i32, 200i32, 60000i32,
+                                          0i32, 0i32, 0i32, 1000i32) == 0i32
+        let raw3: [WmwlOutput; 16] = [WmwlOutput.zero(); 16]
+        assert WlHost.outputs(h, mut raw3) == 1u32
+        assert raw3[0].w == 300i32 && raw3[0].h == 200i32
+        assert raw3[0].scale_milli == 16000u32
+
+        // Disable keeps geometry/scale fields; re-enable with zero size uses
+        // the preserved state.
+        assert WlHost.apply_output_config(h, 0i32, 100i32, 100i32, 1i32,
+                                          99i32, 99i32, 7i32, 1000i32) == 1i32
+        let raw_off: [WmwlOutput; 16] = [WmwlOutput.zero(); 16]
+        assert WlHost.outputs(h, mut raw_off) == 1u32
+        assert raw_off[0].active == 0u8
+        assert raw_off[0].w == 300i32 && raw_off[0].h == 200i32
+        assert WlHost.apply_output_config(h, 1i32, 0i32, 0i32, 0i32,
+                                          0i32, 0i32, 0i32, 1i32) == 1i32
+        let raw_on: [WmwlOutput; 16] = [WmwlOutput.zero(); 16]
+        assert WlHost.outputs(h, mut raw_on) == 1u32
+        assert raw_on[0].active == 1u8
+        assert raw_on[0].w == 300i32 && raw_on[0].h == 200i32
+    }
+}
