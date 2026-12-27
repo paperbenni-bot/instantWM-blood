@@ -148,6 +148,11 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `XdgToplevelConfigureModel` | Ordered fullscreen/maximized/activated/tiled states, usable-size gating, bounds/caps version gating | Five flags, layout bit, three sizes and versions 1/2/4/5; output bounds values stay C |
 | `XdgPositionerModel` | Size/anchor-rect/anchor/gravity/constraint validation and completeness | Default/valid vs invalid patterns; offset/reactive/parent fields direct-tested only |
 | `XdgPopupModel` | Configure/reposition checks, destroy/tree membership, grab serial/top/nested/restore/end transitions | Two nested popup tokens and fixed tables; live surface pointers, wire events and focus updates stay C |
+| `ToplevelDragModel` | Attach, start/end, source/surface loss, sync, ack, destroy/resource destroy across one source/drag | One drag/source, offsets 10/20, modes 0..2; live pointers, lists, WM event stack and real geometry stay C |
+| `XdgForeignModel` | Export/import v1/v2, set parent, export/surface revocation, client destroy | One export/import slot; handle strings/counter, multiple imports, resource lifetimes and destination parent clearing stay C |
+| `SurfaceExtCommitModel` | Alpha/content latch, fifo set/wait/barrier, timestamp accept/exists, commit waits, presented, timer before/after | One surface, deadlines 50/200 ns, two wait bits; buffers/refcounts/clocks/timer sources stay C |
+| `TearingHintModel` | Sync/async/invalid hints and resource destroy | One scene-wide last hint; per-surface hints and pacing integration stay C |
+| `PresentationFeedbackModel` | Feedback add, commit discard, present readiness/waits, surface free | Two slots, generation bounded 0..3; wl_list/resources/wire events stay C |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |
