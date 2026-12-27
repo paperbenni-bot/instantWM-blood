@@ -1,0 +1,149 @@
+namespace instantwm
+
+// wlr-output-management configuration policy. The host builds one head
+// record per requested configuration head and supplies the current output
+// state. Validation runs over every head before any field changes; a failed
+// apply or a test request leaves the state unchanged.
+
+pub const OUTPUT_CONFIG_MAX_DIM: i32 = 16384i32
+pub const OUTPUT_CONFIG_MAX_SCALE: i32 = 1024i32
+
+// Mirrors OutputConfigState in wayland_output_ext.c.
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct OutputConfigState {
+    pub enabled: u32,
+    pub width: i32,
+    pub height: i32,
+    pub refresh: i32,
+    pub scale_milli: i32,
+    pub scale_int: i32,
+    pub transform: i32,
+    pub x: i32,
+    pub y: i32,
+}
+
+pub fn OutputConfigState.empty() -> OutputConfigState {
+    OutputConfigState {
+        enabled: 1u32, width: 0i32, height: 0i32, refresh: 0i32,
+        scale_milli: 1000i32, scale_int: 1i32, transform: 0i32,
+        x: 0i32, y: 0i32,
+    }
+}
+
+// Mirrors OutputConfigHead in wayland_output_ext.c. scale_fixed is the raw
+// wl_fixed_t value (1/256 units) so validation needs no floating point.
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct OutputConfigHead {
+    pub enabled: u32,
+    pub mode_set: u32,
+    pub width: i32,
+    pub height: i32,
+    pub refresh: i32,
+    pub have_scale: u32,
+    pub scale_fixed: i32,
+    pub have_position: u32,
+    pub x: i32,
+    pub y: i32,
+    pub have_transform: u32,
+    pub transform: i32,
+}
+
+pub fn OutputConfigHead.empty() -> OutputConfigHead {
+    OutputConfigHead {
+        enabled: 1u32, mode_set: 0u32, width: 0i32, height: 0i32,
+        refresh: 0i32, have_scale: 0u32, scale_fixed: 0i32,
+        have_position: 0u32, x: 0i32, y: 0i32,
+        have_transform: 0u32, transform: 0i32,
+    }
+}
+
+pub fn output_config_head_valid(head: OutputConfigHead) -> bool {
+    if head.enabled == 0u32 { return true }
+    if head.mode_set != 0u32 {
+        if head.width <= 0i32 || head.height <= 0i32 ||
+            head.width > OUTPUT_CONFIG_MAX_DIM || head.height > OUTPUT_CONFIG_MAX_DIM {
+            return false
+        }
+    }
+    if head.have_scale != 0u32 {
+        // 0.1 * 256 = 25.6; fixed-point values start at 26.
+        if head.scale_fixed < 26i32 ||
+            head.scale_fixed > OUTPUT_CONFIG_MAX_SCALE * 256i32 {
+            return false
+        }
+    }
+    true
+}
+
+fn output_config_state_store(mut state: OutputConfigState, next: OutputConfigState) {
+    state.enabled = next.enabled
+    state.width = next.width
+    state.height = next.height
+    state.refresh = next.refresh
+    state.scale_milli = next.scale_milli
+    state.scale_int = next.scale_int
+    state.transform = next.transform
+    state.x = next.x
+    state.y = next.y
+}
+
+fn output_head_apply(state: OutputConfigState, head: OutputConfigHead) -> OutputConfigState {
+    if head.enabled == 0u32 {
+        let next = state
+        next.enabled = 0u32
+        return next
+    }
+    let next = state
+    next.enabled = 1u32
+    if head.mode_set != 0u32 {
+        next.width = head.width
+        next.height = head.height
+        if head.refresh > 0i32 { next.refresh = head.refresh }
+    }
+    if head.have_scale != 0u32 {
+        let sm = ((head.scale_fixed.to_i64() * 1000i64 + 128i64) / 256i64).to_i32()
+        if sm < 100i32 { sm = 100i32 }
+        next.scale_milli = sm
+        let si = (sm + 999i32) / 1000i32
+        next.scale_int = if si < 1i32 { 1i32 } else { si }
+    }
+    if head.have_transform != 0u32 {
+        let t = head.transform
+        if t < 0i32 { t = 0i32 }
+        if t > 7i32 { t = 7i32 }
+        next.transform = t
+    }
+    if head.have_position != 0u32 {
+        next.x = head.x
+        next.y = head.y
+    }
+    next
+}
+
+pub fn output_config_apply(
+    state: OutputConfigState, heads: [OutputConfigHead], commit: bool,
+) -> (OutputConfigState, bool) {
+    let i = 0u64
+    while i < heads.len() {
+        if !output_config_head_valid(heads[i]) { return (state, false) }
+        i += 1u64
+    }
+    if !commit { return (state, true) }
+    let next = state
+    i = 0u64
+    while i < heads.len() {
+        let updated = output_head_apply(next, heads[i])
+        output_config_state_store(mut next, updated)
+        i += 1u64
+    }
+    (next, true)
+}
+
+@c_fn("wmwl_output_config_apply")
+pub fn output_config_apply_host(
+    mut state: OutputConfigState, heads: [OutputConfigHead], commit: u32,
+) -> i32 {
+    let (next, ok) = output_config_apply(state, heads, commit != 0u32)
+    output_config_state_store(mut state, next)
+    if ok { 1i32 } else { 0i32 }
+}

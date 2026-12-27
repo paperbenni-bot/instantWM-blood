@@ -4211,6 +4211,8 @@ int32_t wmwl_test_output_management(uint64_t handle) {
     memset(&t, 0, sizeof t);
     struct zwlr_output_manager_v1 *mgr = NULL;
     struct zwlr_output_configuration_v1 *cfg = NULL;
+    struct zwlr_output_configuration_v1 *cfg2 = NULL;
+    struct zwlr_output_configuration_v1 *cfg3 = NULL;
     stage = 1;
     if (c->output == NULL) goto out;
     mgr = tc_bind(c, "zwlr_output_manager_v1", &zwlr_output_manager_v1_interface, 4);
@@ -4235,9 +4237,48 @@ int32_t wmwl_test_output_management(uint64_t handle) {
     if (!wmwl_screen(handle, &scr)) goto out;
     stage = 7;
     if (scr.width != 200 || scr.height != 150) goto out;
+
+    /* A later invalid head must fail the whole configuration without
+     * applying the earlier valid head. */
+    stage = 8;
+    t.succeeded = 0;
+    t.failed = 0;
+    cfg2 = zwlr_output_manager_v1_create_configuration(mgr, t.serial);
+    zwlr_output_configuration_v1_add_listener(cfg2, &tom_config_listener, &t);
+    struct zwlr_output_configuration_head_v1 *ch2a =
+        zwlr_output_configuration_v1_enable_head(cfg2, t.head);
+    zwlr_output_configuration_head_v1_set_custom_mode(ch2a, 400, 300, 60000);
+    struct zwlr_output_configuration_head_v1 *ch2b =
+        zwlr_output_configuration_v1_enable_head(cfg2, t.head);
+    zwlr_output_configuration_head_v1_set_scale(ch2b, wl_fixed_from_int(0));
+    zwlr_output_configuration_v1_apply(cfg2);
+    tc_pump(c, 8);
+    if (!t.failed || t.succeeded) goto out;
+    if (h->width != 200 || h->height != 150) {
+        fprintf(stderr, "instantwm[test]: failed output config changed size to %dx%d\n",
+                h->width, h->height);
+        goto out;
+    }
+
+    /* A test request validates without changing the output. */
+    stage = 9;
+    t.succeeded = 0;
+    t.failed = 0;
+    cfg3 = zwlr_output_manager_v1_create_configuration(mgr, t.serial);
+    zwlr_output_configuration_v1_add_listener(cfg3, &tom_config_listener, &t);
+    struct zwlr_output_configuration_head_v1 *ch3 =
+        zwlr_output_configuration_v1_enable_head(cfg3, t.head);
+    zwlr_output_configuration_head_v1_set_custom_mode(ch3, 500, 400, 60000);
+    zwlr_output_configuration_v1_test(cfg3);
+    tc_pump(c, 8);
+    if (!t.succeeded || t.failed) goto out;
+    if (h->width != 200 || h->height != 150) goto out;
+    stage = 10;
     rc = 1;
 out:
     if (rc != 1) fprintf(stderr, "instantwm[test]: output management failed at stage %d (mode %dx%d, screen %dx%d, succ %d failed %d, disp err %d)\n", stage, t.mode_w, t.mode_h, h->width, h->height, t.succeeded, t.failed, wl_display_get_error(c->display));
+    if (cfg3 != NULL) zwlr_output_configuration_v1_destroy(cfg3);
+    if (cfg2 != NULL) zwlr_output_configuration_v1_destroy(cfg2);
     if (cfg != NULL) zwlr_output_configuration_v1_destroy(cfg);
     if (mgr != NULL) zwlr_output_manager_v1_destroy(mgr);
     tc_close(c);

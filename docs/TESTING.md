@@ -121,6 +121,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `SecurityContextModel` | Metadata setters, duplicate errors, commit and late setters | One context with fixed fields; listener fds and accepted clients stay in C |
 | `LeaseRequestModel` | Device checks, duplicate ids, capacity and withdrawn connector submit | Two connector slots, fixed device ids; kernel lease creation stays in C |
 | `LeaseLifecycleModel` | Grant, deny, seat-loss revoke and destroy actions | Granted flag and nonzero lessee id; no kernel call timing |
+| `OutputConfigModel` | Valid, invalid, disable and test head configurations | Six head patterns, one output state; host resource sync stays in C |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |

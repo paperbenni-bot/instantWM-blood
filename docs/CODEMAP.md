@@ -145,6 +145,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/wayland_wire.blood`, `backend/wayland_events.blood` | Borrowed resource handles, shared release callback and generated event senders | Regenerate with `python3 scripts/generate_wayland_events.py` |
 | `backend/gamma.blood`, `backend/transient_seat.blood`, `backend/security_context.blood` | Gamma ramp ownership, transient seat resource ownership and security-context metadata/commit state | Native dispatch tables and host storage in the matching C hosts |
 | `backend/drm_lease.blood` | DRM lease request validation and grant/finish/revoke transitions | C peer: `wayland_drm_lease.c`; kernel leases stay host calls |
+| `backend/output_config.blood` | wlr-output-management head validation and atomic configuration apply | C peer: `wayland_output_ext.c`; host output updates stay C |
 | `backend/raster_text.blood` | Shared UTF-8 decode, icon role and bounded font miss cache | Called by both rasterizers |
 | `backend/selection.blood` | X11<->Wayland clipboard ownership and Wayland selection/DnD policy + packed C hook codes | C peers: `wayland_data.c`, `wayland_xwayland.c` |
 | `backend/monitor_policy.blood` | `[monitors]` patch resolution, mode matching, mirror fit ladder, output layout/compaction | pure data decisions |
