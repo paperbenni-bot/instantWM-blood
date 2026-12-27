@@ -413,7 +413,8 @@ int32_t wm_draw_image(const uint8_t *rgba, size_t rgba_len, int32_t x, int32_t y
 uint32_t wm_outputs(uint64_t handle, WmOutput *out, size_t out_len);
 uint32_t wm_randr_outputs(uint64_t handle, WmRandrOutput *out, size_t out_len);
 uint32_t wm_output_modes(uint64_t handle, uint32_t output, WmModeInfo *out, size_t out_len);
-int32_t wm_randr_apply(uint64_t handle, const WmRandrCrtc *reqs, size_t len);
+int32_t wm_randr_resize(uint16_t width, uint16_t height);
+int32_t wm_randr_configure(const WmRandrCrtc *r);
 /* Write the RandR `_VARIABLE_REFRESH` output property (VRR on/off). */
 int32_t wm_randr_set_vrr(uint64_t handle, uint32_t output, int32_t enabled);
 /* UPower LidIsClosed: 1 closed, 0 open, -1 unavailable (cached ~500 ms). */

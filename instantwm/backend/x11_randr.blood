@@ -241,16 +241,17 @@ pub fn numlock_mask_from(
     mask
 }
 
-/// Refresh rate in millihertz from RandR mode timing (mirror of the host):
+/// Refresh rate in millihertz from RandR mode timing:
 /// `dot_clock * 1000 / (htotal * vtotal)`, interlace doubles the field rate and
 /// double scan halves the line count. 0 when the timing is unusable.
+@c_fn("wm_mode_refresh")
 pub fn mode_refresh_milli(dot_clock: u32, htotal: u32, vtotal: u32, flags: u32) -> u32 {
     let num0 = dot_clock.to_u64() * 1000u64
     let div0 = htotal.to_u64() * vtotal.to_u64()
     if num0 == 0u64 || div0 == 0u64 { return 0u32 }
     let num = if flags & RANDR_MODE_INTERLACE != 0u32 { num0 * 2u64 } else { num0 }
-    let div = if flags & RANDR_MODE_DOUBLE_SCAN != 0u32 { div0 * 2u64 } else { div0 }
-    let value = num / div
+    let rate = num / div0
+    let value = if flags & RANDR_MODE_DOUBLE_SCAN != 0u32 { rate / 2u64 } else { rate }
     if value > U32_MASK { 0u32 } else { value.to_u32() }
 }
 
@@ -262,16 +263,60 @@ pub const RANDR_MODE_DOUBLE_SCAN: u32 = 32u32
 /// bottom edges, 0 when nothing is enabled. The host grows the screen to it
 /// before enabling CRTCs and shrinks to it after disabling.
 pub fn crtc_extent(reqs: Vec<WmRandrCrtc>) -> (i32, i32) {
-    let max_x: i32 = 0
-    let max_y: i32 = 0
-    for r in reqs.view_of() {
-        if r.mode == 0u32 { continue }
-        let right = r.x + r.w.to_i32()
-        let bottom = r.y + r.h.to_i32()
-        if right > max_x { max_x = right }
-        if bottom > max_y { max_y = bottom }
+    randr_extent(reqs.view_of())
+}
+
+fn randr_extent(reqs: [WmRandrCrtc]) -> (i32, i32) {
+    let w = 0i64
+    let h = 0i64
+    for r in reqs {
+        if r.mode == 0 || r.crtc == 0 { continue }
+        let right = r.x.to_i64() + r.w.to_i64()
+        let bottom = r.y.to_i64() + r.h.to_i64()
+        if right > w { w = right }
+        if bottom > h { h = bottom }
     }
-    (max_x, max_y)
+    if w > 65535 || h > 65535 { return (-1i32, -1i32) }
+    (w.to_i32(), h.to_i32())
+}
+
+// Grow each axis independently. Shrinking either axis before relocating
+// its old CRTC can cause the server to reject a landscape/portrait swap.
+fn randr_grow_size(w: i32, h: i32, target_w: i32, target_h: i32) -> (i32, i32) {
+    (if w > target_w { w } else { target_w }, if h > target_h { h } else { target_h })
+}
+
+fn randr_apply(handle: u64, reqs: [WmRandrCrtc]) -> i32 needs { XcbHost } {
+    if reqs.len() == 0 { return 0 }
+    let (w, h) = randr_extent(reqs)
+    if w < 0 || h < 0 { return 0 }
+    for r in reqs {
+        if r.crtc == 0 || r.mode == 0 { continue }
+        if r.x < -32768 || r.x > 32767 || r.y < -32768 || r.y > 32767 ||
+            r.rotation > 65535 { return 0 }
+    }
+    let screen = WmScreen { root: 0u32, width: 0i32, height: 0i32 }
+    if XcbHost.screen(handle, mut screen) != 1 { return 0 }
+    // XCB setup dimensions are a snapshot taken at connection time.
+    let cur = WmGeometry { x: 0i32, y: 0i32, w: 0i32, h: 0i32, border: 0i32 }
+    if XcbHost.get_geometry(screen.root.to_u64(), mut cur) != 1 { return 0 }
+    let (gw, gh) = randr_grow_size(cur.w, cur.h, w, h)
+    if (gw > cur.w || gh > cur.h) && XcbHost.randr_resize(gw.to_u16(), gh.to_u16()) == 0 {
+        return 0
+    }
+    let applied = 0i32
+    for r in reqs {
+        if r.crtc == 0 { continue }
+        let request = if r.mode == 0 {
+            WmRandrCrtc { crtc: r.crtc, ..WmRandrCrtc.zero() }
+        } else { r }
+        if request.rotation == 0 { request.rotation = 1u32 }
+        applied += XcbHost.randr_configure(request)
+    }
+    if w > 0 && h > 0 && (w < gw || h < gh) {
+        let _ = XcbHost.randr_resize(w.to_u16(), h.to_u16())
+    }
+    applied
 }
 
 /// First CRTC no output uses (`RANDR_NONE` when all are taken): the offer the

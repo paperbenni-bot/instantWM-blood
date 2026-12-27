@@ -17,27 +17,20 @@
 
 static uint32_t mode_refresh_milli(const xcb_randr_mode_info_t *mode) {
     if (mode == NULL) return 0;
-    uint64_t numerator = (uint64_t)mode->dot_clock * 1000u;
-    uint64_t divisor = (uint64_t)mode->htotal * (uint64_t)mode->vtotal;
-    if (numerator == 0 || divisor == 0) return 0;
-    if (mode->mode_flags & XCB_RANDR_MODE_FLAG_INTERLACE) numerator *= 2u;
-    if (mode->mode_flags & XCB_RANDR_MODE_FLAG_DOUBLE_SCAN) divisor *= 2u;
-    uint64_t value = numerator / divisor;
-    return value > 0xFFFFFFFFu ? 0 : (uint32_t)value;
+    extern uint32_t wm_mode_refresh(uint32_t, uint32_t, uint32_t, uint32_t);
+    return wm_mode_refresh(mode->dot_clock, mode->htotal, mode->vtotal, mode->mode_flags);
 }
 
-/* Test hook: the refresh formula on a synthetic mode timing, so the Blood
- * mirror (mode_refresh_milli in backend/x11_backend.blood) can be
- * cross-checked over a grid without a live RandR mode table. */
+/* Independent timing oracle for the native grid test. */
 uint32_t wm_test_mode_refresh_milli(uint32_t dot_clock, uint16_t htotal,
                                    uint16_t vtotal, uint32_t flags) {
-    xcb_randr_mode_info_t mode;
-    memset(&mode, 0, sizeof mode);
-    mode.dot_clock = dot_clock;
-    mode.htotal = htotal;
-    mode.vtotal = vtotal;
-    mode.mode_flags = flags;
-    return mode_refresh_milli(&mode);
+    uint64_t numerator = (uint64_t)dot_clock * 1000u;
+    uint64_t divisor = (uint64_t)htotal * (uint64_t)vtotal;
+    if (numerator == 0 || divisor == 0) return 0;
+    if (flags & XCB_RANDR_MODE_FLAG_INTERLACE) numerator *= 2u;
+    if (flags & XCB_RANDR_MODE_FLAG_DOUBLE_SCAN) divisor *= 2u;
+    uint64_t value = numerator / divisor;
+    return value > 0xFFFFFFFFu ? 0 : (uint32_t)value;
 }
 
 /* Active/connected RandR outputs. Returns the total output count; fills at
@@ -335,53 +328,19 @@ static int randr_set_crtc(
     return ok;
 }
 
-/* Configure CRTCs: one SetCrtcConfig per request (mode 0 disables), growing the
- * framebuffer before enabling and shrinking it after disabling. Returns the
- * number of requests the server accepted. */
-int32_t wm_randr_apply(uint64_t handle, const WmRandrCrtc *reqs, size_t len) {
-    (void)handle;
-    if (!host_ready() || reqs == NULL || len == 0) return 0;
-    int32_t max_x = 0;
-    int32_t max_y = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (reqs[i].mode == XCB_NONE) continue;
-        int32_t right = reqs[i].x + (int32_t)reqs[i].w;
-        int32_t bottom = reqs[i].y + (int32_t)reqs[i].h;
-        if (right > max_x) max_x = right;
-        if (bottom > max_y) max_y = bottom;
-    }
-    /* The root window tracks the RandR framebuffer size. */
-    uint16_t cur_w = (uint16_t)g_host.screen->width_in_pixels;
-    uint16_t cur_h = (uint16_t)g_host.screen->height_in_pixels;
-    int32_t applied = 0;
-    if (max_x > 0 && max_y > 0 && ((uint32_t)max_x > cur_w || (uint32_t)max_y > cur_h)) {
-        xcb_generic_error_t *err = xcb_request_check(
-            g_host.conn,
-            xcb_randr_set_screen_size_checked(
-                g_host.conn, g_host.root, (uint16_t)max_x, (uint16_t)max_y, 0, 0));
-        if (err != NULL) free(err);
-    }
-    for (size_t i = 0; i < len; i++) {
-        xcb_randr_crtc_t crtc = reqs[i].crtc;
-        if (crtc == XCB_NONE) continue;
-        uint16_t rotation = (uint16_t)(reqs[i].rotation != 0 ? reqs[i].rotation
-                                                            : XCB_RANDR_ROTATION_ROTATE_0);
-        if (reqs[i].mode == XCB_NONE) {
-            if (randr_set_crtc(crtc, 0, 0, XCB_NONE, XCB_RANDR_ROTATION_ROTATE_0, 0, 0)) applied++;
-        } else {
-            if (randr_set_crtc(crtc, (int16_t)reqs[i].x, (int16_t)reqs[i].y, reqs[i].mode,
-                               rotation, reqs[i].output, 1)) applied++;
-        }
-    }
-    /* Shrink the framebuffer to the enabled extent (never below 1x1). */
-    if (max_x > 0 && max_y > 0 && ((uint32_t)max_x < cur_w || (uint32_t)max_y < cur_h)) {
-        xcb_generic_error_t *err = xcb_request_check(
-            g_host.conn,
-            xcb_randr_set_screen_size_checked(
-                g_host.conn, g_host.root, (uint16_t)max_x, (uint16_t)max_y, 0, 0));
-        if (err != NULL) free(err);
-    }
-    return applied;
+int32_t wm_randr_resize(uint16_t width, uint16_t height) {
+    if (!host_ready()) return 0;
+    xcb_generic_error_t *err = xcb_request_check(g_host.conn,
+        xcb_randr_set_screen_size_checked(g_host.conn, g_host.root, width, height, 0, 0));
+    if (!err) return 1;
+    free(err);
+    return 0;
+}
+
+int32_t wm_randr_configure(const WmRandrCrtc *r) {
+    if (!host_ready() || !r) return 0;
+    return randr_set_crtc(r->crtc, (int16_t)r->x, (int16_t)r->y, r->mode,
+                          (uint16_t)r->rotation, r->output, r->mode != XCB_NONE);
 }
 
 /* Write the RandR output property `_VARIABLE_REFRESH` (VRR on/off). The
