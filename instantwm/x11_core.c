@@ -174,6 +174,7 @@ void wm_close(uint64_t handle) {
     release_fonts();
     release_draw();
     wm_cursors_release();
+    wm_x11_window_teardown();
     if (g_host.dpy != NULL) XCloseDisplay(g_host.dpy);
     free(g_host.keysyms);
     if (g_host.conn != NULL) xcb_disconnect(g_host.conn);

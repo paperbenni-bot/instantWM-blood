@@ -1,0 +1,1790 @@
+namespace instantwm
+
+// X11 window/configure/map/focus/properties/messages/bar-window host, ported
+// from x11_window.c to Blood with direct xcb/libc/C-host FFI.
+//
+// Behaviour and ABI:
+// - Every handwritten C export from x11_window.c is preserved with its exact
+//   symbol and C ABI: wm_configure/map/unmap/set_border_color/get_border_color/
+//   raise/focus/get_focus/kill, client+manager messages, send_configure,
+//   set_active_window, property change/get/delete (8/32-bit), window
+//   attributes/query tree/geometry/input selection/event mask/test button,
+//   bar/overlay/client/wm-check window creation, cursor/save-set/selection
+//   owner, map/unmap-client and visibility transactions, plus teardown.
+// - Shared decisions stay in Blood: configure clamping uses x11_sane_configure
+//   (also exported as wm_x11_clamp_configure), mask suppression uses
+//   x11_suppress_masks, and WM-owned resource detection uses x11_window_is_ours
+//   (also exported as wm_x11_window_is_ours).
+// - Replies are freed through libc free. Awaited reply helpers tick
+//   wm_rt_tick() once each, and checked void requests go through the existing
+//   C check_void() export, preserving the C host's round-trip accounting.
+// - xcb request/event functions are direct extern symbols. Because x11_tray.c
+//   interposes the checked libxcb entry points in this link unit, bar/overlay
+//   window creation and root input selection continue to feed the tray bridge.
+//
+// State and unsafe boundaries:
+// - Blood has no mutable globals. BLOOD_SLOT_X11_WINDOW holds one C-allocated
+//   X11WState pointer (calloc) with the 512-entry border-color cache and its
+//   count, matching the old x11_window.c statics. wm_x11_window_teardown frees
+//   it and clears the slot; wm_close calls teardown when the connection closes.
+// - WmHostMirror mirrors the 40-byte prefix of legacy x11_host.h WmHost needed
+//   for conn/root/randr_event_base; it is borrowed per call via the
+//   x11_g_host symbol and never retained.
+// - The xcb_setup_t / event / cookie / reply mirrors below match the installed
+//   libxcb headers field for field. Only live reply pointers returned by libxcb
+//   are read; every reply is freed before returning. Outgoing event structs
+//   are local and stay live across the synchronous xcb_send_event_checked call.
+// - All raw pointer reads/writes, C-string accesses and struct casts are
+//   confined to documented std.Unsafe helpers. layout tests live in
+//   backend/x11_window_host_tests.blood.
+
+// ---------------------------------------------------------------------------
+// Constants (mirror xcb.h / xproto.h / randr.h)
+// ---------------------------------------------------------------------------
+
+const X11W_CONFIG_WINDOW_X: u16 = 1u16
+const X11W_CONFIG_WINDOW_Y: u16 = 2u16
+const X11W_CONFIG_WINDOW_WIDTH: u16 = 4u16
+const X11W_CONFIG_WINDOW_HEIGHT: u16 = 8u16
+const X11W_CONFIG_WINDOW_BORDER_WIDTH: u16 = 16u16
+const X11W_CONFIG_WINDOW_STACK_MODE: u16 = 64u16
+
+const X11W_CW_BACK_PIXEL: u32 = 0x2u32
+const X11W_CW_BORDER_PIXEL: u32 = 0x8u32
+const X11W_CW_OVERRIDE_REDIRECT: u32 = 0x200u32
+const X11W_CW_EVENT_MASK: u32 = 0x800u32
+const X11W_CW_CURSOR: u32 = 0x4000u32
+
+const X11W_EVENT_MASK_NO_EVENT: u32 = 0u32
+const X11W_EVENT_MASK_BUTTON_PRESS: u32 = 0x4u32
+const X11W_EVENT_MASK_BUTTON_RELEASE: u32 = 0x8u32
+const X11W_EVENT_MASK_LEAVE_WINDOW: u32 = 0x20u32
+const X11W_EVENT_MASK_EXPOSURE: u32 = 0x8000u32
+const X11W_EVENT_MASK_STRUCTURE_NOTIFY: u32 = 0x20000u32
+const X11W_EVENT_MASK_SUBSTRUCTURE_NOTIFY: u32 = 0x80000u32
+const X11W_EVENT_MASK_SUBSTRUCTURE_REDIRECT: u32 = 0x100000u32
+
+const X11W_RANDR_NOTIFY_MASK_SCREEN_CHANGE: u16 = 1u16
+const X11W_RANDR_NOTIFY_MASK_CRTC_CHANGE: u16 = 2u16
+const X11W_RANDR_NOTIFY_MASK_OUTPUT_CHANGE: u16 = 4u16
+
+const X11W_BUTTON_PRESS: u8 = 4u8
+const X11W_BUTTON_RELEASE: u8 = 5u8
+const X11W_CONFIGURE_NOTIFY: u8 = 22u8
+const X11W_CLIENT_MESSAGE: u8 = 33u8
+
+const X11W_INPUT_FOCUS_POINTER_ROOT: u8 = 1u8
+const X11W_CURRENT_TIME: u32 = 0u32
+const X11W_COPY_FROM_PARENT: u32 = 0u32
+const X11W_WINDOW_CLASS_INPUT_OUTPUT: u16 = 1u16
+const X11W_MAP_STATE_VIEWABLE: u8 = 2u8
+const X11W_STACK_MODE_ABOVE: u32 = 0u32
+const X11W_SET_MODE_INSERT: u8 = 0u8
+const X11W_SET_MODE_DELETE: u8 = 1u8
+
+const X11W_PROP_MODE_REPLACE: u8 = 0u8
+const X11W_ATOM_ANY: u32 = 0u32
+const X11W_ATOM_WINDOW: u32 = 33u32
+const X11W_PROP_FORMAT_8: u8 = 8u8
+const X11W_PROP_FORMAT_32: u8 = 32u8
+
+const X11W_BAR_EVENT_MASK: u32 = 0x0000802Cu32
+const X11W_OVERLAY_EVENT_MASK: u32 = 0x00008000u32
+const X11W_CREATE_VALUE_MASK: u32 = X11W_CW_BACK_PIXEL
+    | X11W_CW_OVERRIDE_REDIRECT
+    | X11W_CW_EVENT_MASK
+const X11W_BORDER_TABLE_CAP: u32 = 512u32
+
+// ---------------------------------------------------------------------------
+// ABI mirrors (layout tested in backend/x11_window_host_tests.blood)
+// ---------------------------------------------------------------------------
+
+// WmHost prefix from legacy x11_host.h (40 bytes; next field dpy is at 40).
+@repr(C) @derive(std.Copy)
+pub struct WmHostMirror {
+    pub open: i32,
+    pub pad0: u32,
+    pub conn: u64,
+    pub screen_num: i32,
+    pub pad1: u32,
+    pub screen: u64,
+    pub root: u32,
+    pub randr_event_base: u8,
+    pub xinput_event_base: u8,
+    pub xinput_opcode: u8,
+    pub pad2: u8,
+}
+
+// Every libxcb cookie used here is a single-sequence 4-byte struct.
+@repr(C) @derive(std.Copy)
+pub struct XcbCookie {
+    pub sequence: u32,
+}
+
+// xcb_setup_t (40 bytes on the installed 64-bit ABI).
+@repr(C) @derive(std.Copy)
+pub struct XcbSetupMirror {
+    pub status: u8,
+    pub pad0: u8,
+    pub protocol_major_version: u16,
+    pub protocol_minor_version: u16,
+    pub length: u16,
+    pub release_number: u32,
+    pub resource_id_base: u32,
+    pub resource_id_mask: u32,
+    pub motion_buffer_size: u32,
+    pub vendor_len: u16,
+    pub maximum_request_length: u16,
+    pub roots_len: u8,
+    pub pixmap_formats_len: u8,
+    pub image_byte_order: u8,
+    pub bitmap_format_bit_order: u8,
+    pub bitmap_format_scanline_unit: u8,
+    pub bitmap_format_scanline_pad: u8,
+    pub min_keycode: u8,
+    pub max_keycode: u8,
+    pub pad1: [u8; 4],
+}
+
+// xcb_button_press_event_t / release (32 bytes; signed fields kept as raw
+// 16-bit words and encoded/decoded explicitly in helpers).
+@repr(C) @derive(std.Copy)
+pub struct XcbButtonPressEventMirror {
+    pub response_type: u8,
+    pub detail: u8,
+    pub sequence: u16,
+    pub time: u32,
+    pub root: u32,
+    pub event: u32,
+    pub child: u32,
+    pub root_x: u16,
+    pub root_y: u16,
+    pub event_x: u16,
+    pub event_y: u16,
+    pub state: u16,
+    pub same_screen: u8,
+    pub pad0: u8,
+}
+
+// xcb_configure_notify_event_t (28 bytes).
+@repr(C) @derive(std.Copy)
+pub struct XcbConfigureNotifyEventMirror {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub event: u32,
+    pub window: u32,
+    pub above_sibling: u32,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub border_width: u16,
+    pub override_redirect: u8,
+    pub pad1: u8,
+}
+
+// xcb_client_message_event_t (32 bytes; data union viewed as its 5 u32 words).
+@repr(C) @derive(std.Copy)
+pub struct XcbClientMessageEventMirror {
+    pub response_type: u8,
+    pub format: u8,
+    pub sequence: u16,
+    pub window: u32,
+    pub type_: u32,
+    pub data32: [u32; 5],
+}
+
+// xcb_get_window_attributes_reply_t (44 bytes).
+@repr(C) @derive(std.Copy)
+pub struct XcbGetWindowAttributesReplyMirror {
+    pub response_type: u8,
+    pub backing_store: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub visual: u32,
+    pub class_: u16,
+    pub bit_gravity: u8,
+    pub win_gravity: u8,
+    pub backing_planes: u32,
+    pub backing_pixel: u32,
+    pub save_under: u8,
+    pub map_is_installed: u8,
+    pub map_state: u8,
+    pub override_redirect: u8,
+    pub colormap: u32,
+    pub all_event_masks: u32,
+    pub your_event_mask: u32,
+    pub do_not_propagate_mask: u16,
+    pub pad0: [u8; 2],
+}
+
+// xcb_get_geometry_reply_t (24 bytes).
+@repr(C) @derive(std.Copy)
+pub struct XcbGetGeometryReplyMirror {
+    pub response_type: u8,
+    pub depth: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub root: u32,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub border_width: u16,
+    pub pad0: [u8; 2],
+}
+
+// xcb_query_tree_reply_t (32 bytes).
+@repr(C) @derive(std.Copy)
+pub struct XcbQueryTreeReplyMirror {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub root: u32,
+    pub parent: u32,
+    pub children_len: u16,
+    pub pad1: [u8; 14],
+}
+
+// xcb_get_property_reply_t (32 bytes).
+@repr(C) @derive(std.Copy)
+pub struct XcbGetPropertyReplyMirror {
+    pub response_type: u8,
+    pub format: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub type_: u32,
+    pub bytes_after: u32,
+    pub value_len: u32,
+    pub pad0: [u8; 12],
+}
+
+// xcb_get_input_focus_reply_t (12 bytes).
+@repr(C) @derive(std.Copy)
+pub struct XcbGetInputFocusReplyMirror {
+    pub response_type: u8,
+    pub revert_to: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub focus: u32,
+}
+
+// Border-color cache entry / state (matches the old x11_window.c statics).
+@repr(C) @derive(std.Copy)
+pub struct X11WBorderEntry {
+    pub win: u32,
+    pub pixel: u32,
+    pub used: i32,
+}
+
+@repr(C)
+pub struct X11WState {
+    pub colors: [X11WBorderEntry; 512],
+    pub count: u32,
+}
+
+// ---------------------------------------------------------------------------
+// FFI services
+// ---------------------------------------------------------------------------
+
+extern service X11WindowXcb {
+    fn generate_id(conn: u64) -> u32 = "xcb_generate_id"
+
+    fn configure_window_checked(
+        conn: u64, window: u32, value_mask: u16,
+        @ptr values: [u32],
+    ) -> XcbCookie = "xcb_configure_window_checked"
+    fn configure_window(
+        conn: u64, window: u32, value_mask: u16,
+        @ptr values: [u32],
+    ) -> XcbCookie = "xcb_configure_window"
+
+    fn map_window_checked(conn: u64, window: u32) -> XcbCookie
+        = "xcb_map_window_checked"
+    fn map_window(conn: u64, window: u32) -> XcbCookie = "xcb_map_window"
+    fn unmap_window_checked(conn: u64, window: u32) -> XcbCookie
+        = "xcb_unmap_window_checked"
+    fn unmap_window(conn: u64, window: u32) -> XcbCookie = "xcb_unmap_window"
+
+    fn change_window_attributes_checked(
+        conn: u64, window: u32, value_mask: u32,
+        @ptr values: [u32],
+    ) -> XcbCookie = "xcb_change_window_attributes_checked"
+    fn change_window_attributes(
+        conn: u64, window: u32, value_mask: u32,
+        @ptr values: [u32],
+    ) -> XcbCookie = "xcb_change_window_attributes"
+
+    fn create_window_checked(
+        conn: u64, depth: u8, wid: u32, parent: u32,
+        x: u16, y: u16, width: u16, height: u16, border_width: u16,
+        class_: u16, visual: u32, value_mask: u32,
+        @ptr values: [u32],
+    ) -> XcbCookie = "xcb_create_window_checked"
+
+    fn set_input_focus_checked(
+        conn: u64, revert_to: u8, focus: u32, time: u32,
+    ) -> XcbCookie = "xcb_set_input_focus_checked"
+    fn get_input_focus(conn: u64) -> XcbCookie = "xcb_get_input_focus"
+    fn get_input_focus_reply(
+        conn: u64, move cookie: XcbCookie, error: u64,
+    ) -> Option<std.ffi.MutPtr<XcbGetInputFocusReplyMirror>>
+        = "xcb_get_input_focus_reply"
+
+    fn destroy_window_checked(conn: u64, window: u32) -> XcbCookie
+        = "xcb_destroy_window_checked"
+    fn kill_client_checked(conn: u64, resource: u32) -> XcbCookie
+        = "xcb_kill_client_checked"
+
+    fn send_event_client_message(
+        conn: u64, propagate: u8, destination: u32, event_mask: u32,
+        mut event: XcbClientMessageEventMirror,
+    ) -> XcbCookie = "xcb_send_event_checked"
+    fn send_event_configure_notify(
+        conn: u64, propagate: u8, destination: u32, event_mask: u32,
+        mut event: XcbConfigureNotifyEventMirror,
+    ) -> XcbCookie = "xcb_send_event_checked"
+    fn send_event_button_press(
+        conn: u64, propagate: u8, destination: u32, event_mask: u32,
+        mut event: XcbButtonPressEventMirror,
+    ) -> XcbCookie = "xcb_send_event_checked"
+
+    fn change_property_checked_raw(
+        conn: u64, mode: u8, window: u32, property: u32, type_: u32,
+        format: u8, data_len: u32, data: u64,
+    ) -> XcbCookie = "xcb_change_property_checked"
+    fn change_property_checked_array(
+        conn: u64, mode: u8, window: u32, property: u32, type_: u32,
+        format: u8, data_len: u32, @ptr data: [u32],
+    ) -> XcbCookie = "xcb_change_property_checked"
+    fn delete_property_checked(conn: u64, window: u32, property: u32)
+        -> XcbCookie = "xcb_delete_property_checked"
+
+    fn get_property(
+        conn: u64, delete_: u8, window: u32, property: u32, type_: u32,
+        long_offset: u32, long_length: u32,
+    ) -> XcbCookie = "xcb_get_property"
+    fn get_property_reply(
+        conn: u64, move cookie: XcbCookie, error: u64,
+    ) -> Option<std.ffi.MutPtr<XcbGetPropertyReplyMirror>>
+        = "xcb_get_property_reply"
+    fn get_property_value_length(
+        reply: std.ffi.MutPtr<XcbGetPropertyReplyMirror>,
+    ) -> i32 = "xcb_get_property_value_length"
+    fn get_property_value(
+        reply: std.ffi.MutPtr<XcbGetPropertyReplyMirror>,
+    ) -> u64 = "xcb_get_property_value"
+
+    fn get_window_attributes(conn: u64, window: u32) -> XcbCookie
+        = "xcb_get_window_attributes"
+    fn get_window_attributes_reply(
+        conn: u64, move cookie: XcbCookie, error: u64,
+    ) -> Option<std.ffi.MutPtr<XcbGetWindowAttributesReplyMirror>>
+        = "xcb_get_window_attributes_reply"
+
+    fn query_tree(conn: u64, window: u32) -> XcbCookie = "xcb_query_tree"
+    fn query_tree_reply(
+        conn: u64, move cookie: XcbCookie, error: u64,
+    ) -> Option<std.ffi.MutPtr<XcbQueryTreeReplyMirror>>
+        = "xcb_query_tree_reply"
+    fn query_tree_children_length(
+        reply: std.ffi.MutPtr<XcbQueryTreeReplyMirror>,
+    ) -> i32 = "xcb_query_tree_children_length"
+    fn query_tree_children(
+        reply: std.ffi.MutPtr<XcbQueryTreeReplyMirror>,
+    ) -> u64 = "xcb_query_tree_children"
+
+    fn get_geometry(conn: u64, drawable: u32) -> XcbCookie
+        = "xcb_get_geometry"
+    fn get_geometry_reply(
+        conn: u64, move cookie: XcbCookie, error: u64,
+    ) -> Option<std.ffi.MutPtr<XcbGetGeometryReplyMirror>>
+        = "xcb_get_geometry_reply"
+
+    fn select_randr_input(conn: u64, window: u32, enable: u16) -> XcbCookie
+        = "xcb_randr_select_input"
+    fn flush(conn: u64) -> i32 = "xcb_flush"
+    fn get_setup(conn: u64) -> Option<std.ffi.MutPtr<XcbSetupMirror>>
+        = "xcb_get_setup"
+
+    fn change_save_set_checked(conn: u64, mode: u8, window: u32) -> XcbCookie
+        = "xcb_change_save_set_checked"
+    fn set_selection_owner_checked(
+        conn: u64, owner: u32, selection: u32, time: u32,
+    ) -> XcbCookie = "xcb_set_selection_owner_checked"
+    fn grab_server(conn: u64) -> XcbCookie = "xcb_grab_server"
+    fn ungrab_server(conn: u64) -> XcbCookie = "xcb_ungrab_server"
+}
+
+extern service X11WindowCHost {
+    fn host_ready() -> i32 = "host_ready"
+    fn check_void(move cookie: XcbCookie) -> i32 = "check_void"
+    fn atom_intern_cached(name: std.ffi.CStr) -> u32 = "atom_intern_cached"
+    fn cursor_for_shape(shape: u32) -> u32 = "wm_cursor_for_shape"
+    fn cursor_note_root(cursor: u32) = "wm_cursor_note_root"
+    fn rt_tick() = "wm_rt_tick"
+}
+
+extern service X11WindowLibc {
+    fn calloc(count: u64, size: u64) -> Option<std.ffi.MutPtr<u8>> = "calloc"
+    fn free(ptr: u64) = "free"
+}
+
+extern service X11WindowGlobal {
+    @c_symbol("x11_g_host")
+    fn host() -> std.ffi.Ptr<WmHostMirror>
+}
+
+// ---------------------------------------------------------------------------
+// Conversion and raw-memory helpers (std.Unsafe boundaries)
+// ---------------------------------------------------------------------------
+
+pub fn x11w_u64_low_u32(value: u64) -> u32 {
+    (value & 0xFFFFFFFFu64).to_u32()
+}
+
+pub fn x11w_i32_bits(value: i32) -> u32 {
+    value.to_u32()
+}
+
+pub fn x11w_u16_bits(value: u32) -> u16 {
+    (value & 0xFFFFu32).to_u16()
+}
+
+pub fn x11w_i16_bits(value: i32) -> u16 {
+    (value.to_u32() & 0xFFFFu32).to_u16()
+}
+
+pub fn x11w_sign_i16(value: u16) -> i32 {
+    if value >= 0x8000u16 {
+        value.to_i32() - 65536i32
+    } else {
+        value.to_i32()
+    }
+}
+
+pub fn x11w_i64_low_u32(value: i64) -> u32 {
+    (value.to_u64() & 0xFFFFFFFFu64).to_u32()
+}
+
+fn x11w_win(win: u64) -> u32 {
+    x11w_u64_low_u32(win)
+}
+
+fn x11w_host_ready() -> bool needs { X11WindowCHost } {
+    X11WindowCHost.host_ready() != 0i32
+}
+
+fn x11w_host() -> Option<WmHostMirror> needs { X11WindowGlobal, std.Unsafe } {
+    let raw = X11WindowGlobal.host().raw()
+    if raw == 0u64 { return Option<WmHostMirror>.None }
+    Option<WmHostMirror>.Some(
+        std.ffi.Ptr.from_raw<WmHostMirror>(raw).read(),
+    )
+}
+
+fn x11w_setup(conn: u64) -> Option<XcbSetupMirror>
+    needs { X11WindowXcb, std.Unsafe } {
+    match X11WindowXcb.get_setup(conn) {
+        .None => Option<XcbSetupMirror>.None,
+        .Some(ptr) => Option<XcbSetupMirror>.Some(ptr.read()),
+    }
+}
+
+fn x11w_opt_ptr_raw<T>(ptr: Option<std.ffi.Ptr<T>>) -> u64 {
+    match ptr {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+// Border-color cache lives behind BLOOD_SLOT_X11_WINDOW (calloc/free).
+fn x11w_state_existing() -> Option<std.ffi.MutPtr<X11WState>>
+    needs { BloodGlobals, std.Unsafe } {
+    let raw = blood_slot_read(BLOOD_SLOT_X11_WINDOW)
+    if raw == 0u64 { return Option<std.ffi.MutPtr<X11WState>>.None }
+    Option<std.ffi.MutPtr<X11WState>>.Some(
+        std.ffi.MutPtr.from_raw<X11WState>(raw),
+    )
+}
+
+fn x11w_state_alloc() -> Option<std.ffi.MutPtr<X11WState>>
+    needs { BloodGlobals, X11WindowLibc, std.Unsafe } {
+    match x11w_state_existing() {
+        .Some(ptr) => Option<std.ffi.MutPtr<X11WState>>.Some(ptr),
+        .None => {
+            let allocated = match X11WindowLibc.calloc(
+                1u64, std.mem.size_of<X11WState>(),
+            ) {
+                .None => return Option<std.ffi.MutPtr<X11WState>>.None,
+                .Some(base) => base,
+            };
+            let ptr = std.ffi.MutPtr.from_raw<X11WState>(allocated.raw())
+            blood_slot_write(BLOOD_SLOT_X11_WINDOW, ptr.raw())
+            Option<std.ffi.MutPtr<X11WState>>.Some(ptr)
+        },
+    }
+}
+
+const X11W_BORDER_ENTRY_BYTES: u64 = 12u64
+const X11W_BORDER_COUNT_OFFSET: u64 = 6144u64
+
+fn x11w_border_entries(raw: u64) -> std.ffi.MutPtr<X11WBorderEntry>
+    needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<X11WBorderEntry>(raw)
+}
+
+fn x11w_border_count_ptr(raw: u64) -> std.ffi.MutPtr<u32>
+    needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(raw + X11W_BORDER_COUNT_OFFSET)
+}
+
+fn x11w_border_remember(win: u32, pixel: u32)
+    needs { BloodGlobals, X11WindowLibc, std.Unsafe } {
+    let ptr = match x11w_state_alloc() {
+        .Some(p) => p,
+        .None => return,
+    }
+    let raw = ptr.raw()
+    let entries = x11w_border_entries(raw)
+    let count_ptr = x11w_border_count_ptr(raw)
+    let count = count_ptr.read()
+    let i: u32 = 0u32
+    while i < count && i < X11W_BORDER_TABLE_CAP {
+        let idx = i.to_u64()
+        let entry = entries.read_at(idx)
+        if entry.used != 0i32 && entry.win == win {
+            entries.write_at(idx, X11WBorderEntry {
+                win: entry.win, pixel: pixel, used: entry.used,
+            })
+            return
+        }
+        i += 1u32
+    }
+    if count < X11W_BORDER_TABLE_CAP {
+        entries.write_at(count.to_u64(), X11WBorderEntry {
+            win: win, pixel: pixel, used: 1i32,
+        })
+        count_ptr.write(count + 1u32)
+    }
+}
+
+fn x11w_border_lookup(win: u32) -> Option<u32>
+    needs { BloodGlobals, std.Unsafe } {
+    let ptr = match x11w_state_existing() {
+        .Some(p) => p,
+        .None => return Option<u32>.None,
+    }
+    let raw = ptr.raw()
+    let entries = x11w_border_entries(raw)
+    let count = x11w_border_count_ptr(raw).read()
+    let i: u32 = 0u32
+    while i < count && i < X11W_BORDER_TABLE_CAP {
+        let entry = entries.read_at(i.to_u64())
+        if entry.used != 0i32 && entry.win == win {
+            return Option<u32>.Some(entry.pixel)
+        }
+        i += 1u32
+    }
+    Option<u32>.None
+}
+
+fn x11w_set_event_mask_unchecked(conn: u64, win: u32, mask: u32)
+    needs { X11WindowXcb } {
+    let values: [u32; 1] = [mask]
+    let _ = X11WindowXcb.change_window_attributes(
+        conn, win, X11W_CW_EVENT_MASK, values,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Window management requests
+// ---------------------------------------------------------------------------
+
+fn x11w_configure(
+    win: u64, x: i32, y: i32, w: i32, h: i32, border: i32,
+) -> i32 needs { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let (sx, sy, sw, sh, sb) = x11_sane_configure(x, y, w, h, border)
+    let safe = WmGeometry { x: sx, y: sy, w: sw, h: sh, border: sb }
+    let values: [u32; 5] = [
+        x11w_i32_bits(safe.x), x11w_i32_bits(safe.y),
+        x11w_i32_bits(safe.w), x11w_i32_bits(safe.h),
+        x11w_i32_bits(safe.border),
+    ]
+    let mask: u16 = X11W_CONFIG_WINDOW_X | X11W_CONFIG_WINDOW_Y
+        | X11W_CONFIG_WINDOW_WIDTH | X11W_CONFIG_WINDOW_HEIGHT
+        | X11W_CONFIG_WINDOW_BORDER_WIDTH
+    let cookie = X11WindowXcb.configure_window_checked(
+        host.conn, x11w_win(win), mask, values,
+    )
+    X11WindowCHost.check_void(move cookie)
+}
+
+fn x11w_map_win(win: u64) -> i32
+    needs { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let cookie = X11WindowXcb.map_window_checked(host.conn, x11w_win(win))
+    X11WindowCHost.check_void(move cookie)
+}
+
+fn x11w_unmap_win(win: u64) -> i32
+    needs { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let cookie = X11WindowXcb.unmap_window_checked(host.conn, x11w_win(win))
+    X11WindowCHost.check_void(move cookie)
+}
+
+fn x11w_set_border_color(win: u64, pixel: u32) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc,
+    BloodGlobals, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let values: [u32; 1] = [pixel]
+    let cookie = X11WindowXcb.change_window_attributes_checked(
+        host.conn, x11w_win(win), X11W_CW_BORDER_PIXEL, values,
+    )
+    let rc = X11WindowCHost.check_void(move cookie)
+    if rc != 0i32 { x11w_border_remember(x11w_win(win), pixel) }
+    rc
+}
+
+fn x11w_get_border_color(win: u64) -> u64
+    needs { X11WindowCHost, BloodGlobals, std.Unsafe } {
+    if !x11w_host_ready() { return 0xFFFFFFFFFFFFFFFFu64 }
+    match x11w_border_lookup(x11w_win(win)) {
+        .Some(pixel) => pixel.to_u64(),
+        .None => 0xFFFFFFFFFFFFFFFFu64,
+    }
+}
+
+fn x11w_raise(win: u64) -> i32
+    needs { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let values: [u32; 1] = [X11W_STACK_MODE_ABOVE]
+    let cookie = X11WindowXcb.configure_window_checked(
+        host.conn, x11w_win(win), X11W_CONFIG_WINDOW_STACK_MODE, values,
+    )
+    X11WindowCHost.check_void(move cookie)
+}
+
+fn x11w_focus(win: u64) -> i32
+    needs { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let focus_win = if win == 0u64 { host.root } else { x11w_win(win) }
+    let cookie = X11WindowXcb.set_input_focus_checked(
+        host.conn, X11W_INPUT_FOCUS_POINTER_ROOT, focus_win,
+        X11W_CURRENT_TIME,
+    )
+    X11WindowCHost.check_void(move cookie)
+}
+
+fn x11w_get_focus() -> u64 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0u64 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0u64,
+    }
+    X11WindowCHost.rt_tick()
+    let cookie = X11WindowXcb.get_input_focus(host.conn)
+    let reply = match X11WindowXcb.get_input_focus_reply(
+        host.conn, move cookie, 0u64,
+    ) {
+        .None => return 0u64,
+        .Some(p) => p,
+    }
+    let focus = reply.read().focus
+    X11WindowLibc.free(reply.raw())
+    if focus == 0u32 || focus == X11W_INPUT_FOCUS_POINTER_ROOT.to_u32() {
+        return 0u64
+    }
+    focus.to_u64()
+}
+
+fn x11w_window_is_ours(win: u32) -> bool
+    needs { X11WindowXcb, X11WindowGlobal, std.Unsafe } {
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return false,
+    }
+    let setup = match x11w_setup(host.conn) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    x11_window_is_ours(win, setup.resource_id_base, setup.resource_id_mask)
+}
+
+fn x11w_kill(win: u64) -> i32
+    needs { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let xwin = x11w_win(win)
+    let cookie = if x11w_window_is_ours(xwin) {
+        X11WindowXcb.destroy_window_checked(host.conn, xwin)
+    } else {
+        X11WindowXcb.kill_client_checked(host.conn, xwin)
+    }
+    X11WindowCHost.check_void(move cookie)
+}
+
+fn x11w_send_client_message_impl(
+    win: u64, type_atom: u64, data: Option<std.ffi.Ptr<i64>>,
+) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let data_ptr = match data {
+        .None => return 0i32,
+        .Some(p) => p,
+    }
+    let words: [u32; 5] = [
+        x11w_i64_low_u32(data_ptr.read_at(0u64)),
+        x11w_i64_low_u32(data_ptr.read_at(1u64)),
+        x11w_i64_low_u32(data_ptr.read_at(2u64)),
+        x11w_i64_low_u32(data_ptr.read_at(3u64)),
+        x11w_i64_low_u32(data_ptr.read_at(4u64)),
+    ]
+    let ev = XcbClientMessageEventMirror {
+        response_type: X11W_CLIENT_MESSAGE,
+        format: 32u8,
+        sequence: 0u16,
+        window: x11w_win(win),
+        type_: x11w_u64_low_u32(type_atom),
+        data32: words,
+    }
+    let mask = if x11w_win(win) == host.root {
+        X11W_EVENT_MASK_SUBSTRUCTURE_REDIRECT
+            | X11W_EVENT_MASK_SUBSTRUCTURE_NOTIFY
+    } else {
+        X11W_EVENT_MASK_NO_EVENT
+    }
+    let cookie = X11WindowXcb.send_event_client_message(
+        host.conn, 0u8, x11w_win(win), mask, mut ev,
+    )
+    X11WindowCHost.check_void(move cookie)
+}
+
+fn x11w_send_configure(
+    win: u64, x: i32, y: i32, w: i32, h: i32, border: i32,
+) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let ev = XcbConfigureNotifyEventMirror {
+        response_type: X11W_CONFIGURE_NOTIFY,
+        pad0: 0u8,
+        sequence: 0u16,
+        event: x11w_win(win),
+        window: x11w_win(win),
+        above_sibling: 0u32,
+        x: x11w_i16_bits(x),
+        y: x11w_i16_bits(y),
+        width: x11w_u16_bits(w.to_u32()),
+        height: x11w_u16_bits(h.to_u32()),
+        border_width: x11w_u16_bits(border.to_u32()),
+        override_redirect: 0u8,
+        pad1: 0u8,
+    }
+    let cookie = X11WindowXcb.send_event_configure_notify(
+        host.conn, 0u8, x11w_win(win),
+        X11W_EVENT_MASK_STRUCTURE_NOTIFY, mut ev,
+    )
+    X11WindowCHost.check_void(move cookie)
+}
+
+fn x11w_send_manager_message_impl(
+    win: u64, manager_atom: u64, data: Option<std.ffi.Ptr<i64>>,
+) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let data_ptr = match data {
+        .None => return 0i32,
+        .Some(p) => p,
+    }
+    let words: [u32; 5] = [
+        x11w_i64_low_u32(data_ptr.read_at(0u64)),
+        x11w_i64_low_u32(data_ptr.read_at(1u64)),
+        x11w_i64_low_u32(data_ptr.read_at(2u64)),
+        x11w_i64_low_u32(data_ptr.read_at(3u64)),
+        x11w_i64_low_u32(data_ptr.read_at(4u64)),
+    ]
+    let ev = XcbClientMessageEventMirror {
+        response_type: X11W_CLIENT_MESSAGE,
+        format: 32u8,
+        sequence: 0u16,
+        window: x11w_win(win),
+        type_: x11w_u64_low_u32(manager_atom),
+        data32: words,
+    }
+    let cookie = X11WindowXcb.send_event_client_message(
+        host.conn, 0u8, host.root,
+        X11W_EVENT_MASK_STRUCTURE_NOTIFY, mut ev,
+    )
+    X11WindowCHost.check_void(move cookie)
+}
+
+fn x11w_set_active_window(win: u64) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let atom = X11WindowCHost.atom_intern_cached(c"_NET_ACTIVE_WINDOW")
+    if atom == 0u32 { return 0i32 }
+    if win == 0u64 {
+        let cookie = X11WindowXcb.delete_property_checked(
+            host.conn, host.root, atom,
+        )
+        return X11WindowCHost.check_void(move cookie)
+    }
+    let value: [u32; 1] = [x11w_win(win)]
+    let cookie = X11WindowXcb.change_property_checked_array(
+        host.conn, X11W_PROP_MODE_REPLACE, host.root, atom,
+        X11W_ATOM_WINDOW, X11W_PROP_FORMAT_32, 1u32, value,
+    )
+    X11WindowCHost.check_void(move cookie)
+}
+
+// ---------------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------------
+
+fn x11w_change_property32_impl(
+    win: u64, prop: u64, type_atom: u64,
+    values: Option<std.ffi.Ptr<u32>>, values_len: u64,
+) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let cookie = X11WindowXcb.change_property_checked_raw(
+        host.conn, X11W_PROP_MODE_REPLACE, x11w_win(win),
+        x11w_u64_low_u32(prop), x11w_u64_low_u32(type_atom),
+        X11W_PROP_FORMAT_32, x11w_u64_low_u32(values_len),
+        x11w_opt_ptr_raw(values),
+    )
+    X11WindowCHost.check_void(move cookie)
+}
+
+fn x11w_change_property8_impl(
+    win: u64, prop: u64, type_atom: u64,
+    data: Option<std.ffi.Ptr<u8>>, data_len: u64,
+) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let cookie = X11WindowXcb.change_property_checked_raw(
+        host.conn, X11W_PROP_MODE_REPLACE, x11w_win(win),
+        x11w_u64_low_u32(prop), x11w_u64_low_u32(type_atom),
+        X11W_PROP_FORMAT_8, x11w_u64_low_u32(data_len),
+        x11w_opt_ptr_raw(data),
+    )
+    X11WindowCHost.check_void(move cookie)
+}
+
+fn x11w_get_property32_impl(
+    win: u64, prop: u64, out: Option<std.ffi.MutPtr<u32>>, out_len: u64,
+) -> u32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0u32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0u32,
+    }
+    let effective_len = match out {
+        .None => 0u64,
+        .Some(_) => out_len,
+    }
+    let limit = x11w_u64_low_u32(effective_len)
+    X11WindowCHost.rt_tick()
+    let cookie = X11WindowXcb.get_property(
+        host.conn, 0u8, x11w_win(win), x11w_u64_low_u32(prop),
+        X11W_ATOM_ANY, 0u32, limit,
+    )
+    let reply = match X11WindowXcb.get_property_reply(
+        host.conn, move cookie, 0u64,
+    ) {
+        .None => return 0u32,
+        .Some(p) => p,
+    }
+    let meta = reply.read()
+    let total: u32 = 0u32
+    if meta.format == X11W_PROP_FORMAT_32 {
+        let n = X11WindowXcb.get_property_value_length(reply).to_u32() / 4u32
+        total = n
+        let copy = if n < limit { n } else { limit }
+        if copy > 0u32 {
+            let raw = X11WindowXcb.get_property_value(reply)
+            match out {
+                .Some(dst) => {
+                    if raw != 0u64 {
+                        let vals = std.ffi.MutPtr.from_raw<u32>(raw)
+                        let i: u32 = 0u32
+                        while i < copy {
+                            dst.write_at(i.to_u64(), vals.read_at(i.to_u64()))
+                            i += 1u32
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    X11WindowLibc.free(reply.raw())
+    total
+}
+
+fn x11w_get_property8_impl(
+    win: u64, prop: u64, out: Option<std.ffi.MutPtr<u8>>, out_len: u64,
+) -> u32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0u32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0u32,
+    }
+    let effective_len = match out {
+        .None => 0u64,
+        .Some(_) => out_len,
+    }
+    let limit = x11w_u64_low_u32(effective_len)
+    let long_length = x11w_u64_low_u32((effective_len + 3u64) / 4u64)
+    X11WindowCHost.rt_tick()
+    let cookie = X11WindowXcb.get_property(
+        host.conn, 0u8, x11w_win(win), x11w_u64_low_u32(prop),
+        X11W_ATOM_ANY, 0u32, long_length,
+    )
+    let reply = match X11WindowXcb.get_property_reply(
+        host.conn, move cookie, 0u64,
+    ) {
+        .None => return 0u32,
+        .Some(p) => p,
+    }
+    let meta = reply.read()
+    let total: u32 = 0u32
+    if meta.format == X11W_PROP_FORMAT_8 {
+        let n = X11WindowXcb.get_property_value_length(reply).to_u32()
+        total = n
+        let copy = if n < limit { n } else { limit }
+        if copy > 0u32 {
+            let raw = X11WindowXcb.get_property_value(reply)
+            match out {
+                .Some(dst) => {
+                    if raw != 0u64 {
+                        let vals = std.ffi.MutPtr.from_raw<u8>(raw)
+                        let i: u32 = 0u32
+                        while i < copy {
+                            dst.write_at(i.to_u64(), vals.read_at(i.to_u64()))
+                            i += 1u32
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    X11WindowLibc.free(reply.raw())
+    total
+}
+
+fn x11w_delete_property(win: u64, prop: u64) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let cookie = X11WindowXcb.delete_property_checked(
+        host.conn, x11w_win(win), x11w_u64_low_u32(prop),
+    )
+    X11WindowCHost.check_void(move cookie)
+}
+
+// ---------------------------------------------------------------------------
+// Window queries and input selection
+// ---------------------------------------------------------------------------
+
+fn x11w_get_window_attributes_impl(
+    win: u64, out: Option<std.ffi.MutPtr<WmWinAttrs>>,
+) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let dst = match out {
+        .None => return 0i32,
+        .Some(p) => p,
+    }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    X11WindowCHost.rt_tick()
+    let cookie = X11WindowXcb.get_window_attributes(host.conn, x11w_win(win))
+    let reply = match X11WindowXcb.get_window_attributes_reply(
+        host.conn, move cookie, 0u64,
+    ) {
+        .None => return 0i32,
+        .Some(p) => p,
+    }
+    let r = reply.read()
+    dst.write(WmWinAttrs {
+        class: r.class_.to_i32(),
+        override_redirect: if r.override_redirect != 0u8 { 1u8 } else { 0u8 },
+        mapped: if r.map_state == X11W_MAP_STATE_VIEWABLE { 1u8 } else { 0u8 },
+        pad: [0u8; 2],
+    })
+    X11WindowLibc.free(reply.raw())
+    1i32
+}
+
+fn x11w_query_tree_impl(
+    out: Option<std.ffi.MutPtr<u32>>, out_len: u64,
+) -> u32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0u32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0u32,
+    }
+    X11WindowCHost.rt_tick()
+    let cookie = X11WindowXcb.query_tree(host.conn, host.root)
+    let reply = match X11WindowXcb.query_tree_reply(
+        host.conn, move cookie, 0u64,
+    ) {
+        .None => return 0u32,
+        .Some(p) => p,
+    }
+    let n = X11WindowXcb.query_tree_children_length(reply).to_u32()
+    let kids_raw = X11WindowXcb.query_tree_children(reply)
+    let limit = x11w_u64_low_u32(out_len)
+    let copy = if n < limit { n } else { limit }
+    match out {
+        .Some(dst) => {
+            if kids_raw != 0u64 {
+                let kids = std.ffi.MutPtr.from_raw<u32>(kids_raw)
+                let i: u32 = 0u32
+                while i < copy {
+                    dst.write_at(i.to_u64(), kids.read_at(i.to_u64()))
+                    i += 1u32
+                }
+            }
+        },
+        .None => {},
+    }
+    X11WindowLibc.free(reply.raw())
+    n
+}
+
+fn x11w_get_geometry_impl(
+    win: u64, out: Option<std.ffi.MutPtr<WmGeometry>>,
+) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let dst = match out {
+        .None => return 0i32,
+        .Some(p) => p,
+    }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    X11WindowCHost.rt_tick()
+    let cookie = X11WindowXcb.get_geometry(host.conn, x11w_win(win))
+    let reply = match X11WindowXcb.get_geometry_reply(
+        host.conn, move cookie, 0u64,
+    ) {
+        .None => return 0i32,
+        .Some(p) => p,
+    }
+    let r = reply.read()
+    dst.write(WmGeometry {
+        x: x11w_sign_i16(r.x),
+        y: x11w_sign_i16(r.y),
+        w: r.width.to_i32(),
+        h: r.height.to_i32(),
+        border: r.border_width.to_i32(),
+    })
+    X11WindowLibc.free(reply.raw())
+    1i32
+}
+
+fn x11w_select_input(win: u64, mask: u32) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let values: [u32; 1] = [mask]
+    let cookie = X11WindowXcb.change_window_attributes_checked(
+        host.conn, x11w_win(win), X11W_CW_EVENT_MASK, values,
+    )
+    let ok = X11WindowCHost.check_void(move cookie)
+    if ok != 0i32 && win == host.root.to_u64()
+        && host.randr_event_base != 0u8
+        && (mask & X11W_EVENT_MASK_SUBSTRUCTURE_REDIRECT) != 0u32 {
+        let _ = X11WindowXcb.select_randr_input(
+            host.conn, host.root,
+            X11W_RANDR_NOTIFY_MASK_SCREEN_CHANGE
+                | X11W_RANDR_NOTIFY_MASK_CRTC_CHANGE
+                | X11W_RANDR_NOTIFY_MASK_OUTPUT_CHANGE,
+        )
+        let _ = X11WindowXcb.flush(host.conn)
+    }
+    ok
+}
+
+fn x11w_get_event_mask(win: u64) -> u32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0u32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0u32,
+    }
+    X11WindowCHost.rt_tick()
+    let cookie = X11WindowXcb.get_window_attributes(host.conn, x11w_win(win))
+    let reply = match X11WindowXcb.get_window_attributes_reply(
+        host.conn, move cookie, 0u64,
+    ) {
+        .None => return 0u32,
+        .Some(p) => p,
+    }
+    let mask = reply.read().your_event_mask
+    X11WindowLibc.free(reply.raw())
+    mask
+}
+
+fn x11w_test_send_button(
+    win: u64, kind: u32, x: i32, y: i32, button: u8, state: u16,
+) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let response_type = if kind == 2u32 { X11W_BUTTON_RELEASE } else { X11W_BUTTON_PRESS }
+    let mask = if kind == 2u32 {
+        X11W_EVENT_MASK_BUTTON_RELEASE
+    } else {
+        X11W_EVENT_MASK_BUTTON_PRESS
+    }
+    let ev = XcbButtonPressEventMirror {
+        response_type: response_type,
+        detail: button,
+        sequence: 0u16,
+        time: X11W_CURRENT_TIME,
+        root: host.root,
+        event: x11w_win(win),
+        child: 0u32,
+        root_x: x11w_i16_bits(x),
+        root_y: x11w_i16_bits(y),
+        event_x: x11w_i16_bits(x),
+        event_y: x11w_i16_bits(y),
+        state: state,
+        same_screen: 1u8,
+        pad0: 0u8,
+    }
+    let cookie = X11WindowXcb.send_event_button_press(
+        host.conn, 0u8, x11w_win(win), mask, mut ev,
+    )
+    X11WindowCHost.check_void(move cookie)
+}
+
+// ---------------------------------------------------------------------------
+// Windows, cursors, selections
+// ---------------------------------------------------------------------------
+
+fn x11w_create_window_checked(
+    wid: u32, parent: u32, x: u16, y: u16, w: u16, h: u16,
+    value_mask: u32, values: [u32; 3],
+) -> bool needs { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return false,
+    }
+    let cookie = X11WindowXcb.create_window_checked(
+        host.conn, 0u8, wid, parent, x, y, w, h, 0u16,
+        X11W_WINDOW_CLASS_INPUT_OUTPUT, X11W_COPY_FROM_PARENT,
+        value_mask, values,
+    )
+    X11WindowCHost.check_void(move cookie) != 0i32
+}
+
+fn x11w_create_bar_window(
+    x: i32, y: i32, w: i32, h: i32, background: u32,
+) -> u64 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0u64 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0u64,
+    }
+    let win = X11WindowXcb.generate_id(host.conn)
+    let values: [u32; 3] = [background, 1u32, X11W_BAR_EVENT_MASK]
+    if !x11w_create_window_checked(
+        win, host.root, x11w_i16_bits(x), x11w_i16_bits(y),
+        x11w_u16_bits(w.to_u32()), x11w_u16_bits(h.to_u32()),
+        X11W_CREATE_VALUE_MASK, values,
+    ) {
+        return 0u64
+    }
+    win.to_u64()
+}
+
+fn x11w_create_overlay_window(
+    x: i32, y: i32, w: i32, h: i32, background: u32,
+) -> u64 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0u64 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0u64,
+    }
+    let win = X11WindowXcb.generate_id(host.conn)
+    let width = if w > 0i32 { w } else { 1i32 }
+    let height = if h > 0i32 { h } else { 1i32 }
+    let values: [u32; 3] = [background, 1u32, X11W_OVERLAY_EVENT_MASK]
+    if !x11w_create_window_checked(
+        win, host.root, x11w_i16_bits(x), x11w_i16_bits(y),
+        x11w_u16_bits(width.to_u32()), x11w_u16_bits(height.to_u32()),
+        X11W_CREATE_VALUE_MASK, values,
+    ) {
+        return 0u64
+    }
+    win.to_u64()
+}
+
+fn x11w_create_plain_window(
+    w: i32, h: i32,
+) -> u64 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0u64 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0u64,
+    }
+    let win = X11WindowXcb.generate_id(host.conn)
+    let width = if w > 0i32 { w } else { 1i32 }
+    let height = if h > 0i32 { h } else { 1i32 }
+    let values: [u32; 1] = [0u32]
+    let cookie = X11WindowXcb.create_window_checked(
+        host.conn, 0u8, win, host.root, 0u16, 0u16,
+        x11w_u16_bits(width.to_u32()), x11w_u16_bits(height.to_u32()),
+        0u16, X11W_WINDOW_CLASS_INPUT_OUTPUT, X11W_COPY_FROM_PARENT,
+        0u32, values,
+    )
+    if X11WindowCHost.check_void(move cookie) == 0i32 { return 0u64 }
+    win.to_u64()
+}
+
+fn x11w_create_wm_check_window() -> u64 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0u64 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0u64,
+    }
+    let win = X11WindowXcb.generate_id(host.conn)
+    let values: [u32; 1] = [0u32]
+    let cookie = X11WindowXcb.create_window_checked(
+        host.conn, 0u8, win, host.root, 0u16, 0u16, 1u16, 1u16,
+        0u16, X11W_WINDOW_CLASS_INPUT_OUTPUT, X11W_COPY_FROM_PARENT,
+        0u32, values,
+    )
+    if X11WindowCHost.check_void(move cookie) == 0i32 { return 0u64 }
+    win.to_u64()
+}
+
+fn x11w_set_cursor(shape: u32) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let cursor = X11WindowCHost.cursor_for_shape(shape)
+    if cursor == 0u32 { return 0i32 }
+    let values: [u32; 1] = [cursor]
+    let cookie = X11WindowXcb.change_window_attributes_checked(
+        host.conn, host.root, X11W_CW_CURSOR, values,
+    )
+    let rc = X11WindowCHost.check_void(move cookie)
+    X11WindowCHost.cursor_note_root(cursor)
+    let _ = X11WindowXcb.flush(host.conn)
+    rc
+}
+
+fn x11w_change_save_set(win: u64, insert: u32) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let mode = if insert != 0u32 {
+        X11W_SET_MODE_INSERT
+    } else {
+        X11W_SET_MODE_DELETE
+    }
+    let cookie = X11WindowXcb.change_save_set_checked(
+        host.conn, mode, x11w_win(win),
+    )
+    X11WindowCHost.check_void(move cookie)
+}
+
+fn x11w_set_selection_owner(win: u64, atom: u64) -> i32 needs {
+    X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe,
+} {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let cookie = X11WindowXcb.set_selection_owner_checked(
+        host.conn, x11w_win(win), x11w_u64_low_u32(atom), X11W_CURRENT_TIME,
+    )
+    X11WindowCHost.check_void(move cookie)
+}
+
+// ---------------------------------------------------------------------------
+// Map/unmap suppression and visibility transaction
+// ---------------------------------------------------------------------------
+
+fn x11w_map_client(
+    win: u64, root_mask: u32, client_mask: u32, unmap: bool,
+) -> i32 needs { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let xwin = x11w_win(win)
+    let suppressed = x11_suppress_masks(root_mask, client_mask)
+    let _ = X11WindowXcb.grab_server(host.conn)
+    x11w_set_event_mask_unchecked(
+        host.conn, host.root, x11w_u64_low_u32(suppressed >> 32u64),
+    )
+    x11w_set_event_mask_unchecked(host.conn, xwin, x11w_u64_low_u32(suppressed))
+    if unmap {
+        let _ = X11WindowXcb.unmap_window(host.conn, xwin)
+    } else {
+        let _ = X11WindowXcb.map_window(host.conn, xwin)
+    }
+    x11w_set_event_mask_unchecked(host.conn, host.root, root_mask)
+    x11w_set_event_mask_unchecked(host.conn, xwin, client_mask)
+    let _ = X11WindowXcb.ungrab_server(host.conn)
+    let _ = X11WindowXcb.flush(host.conn)
+    1i32
+}
+
+fn x11w_apply_visibility(entries: [WmVisEntry]) -> i32
+    needs { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+    if !x11w_host_ready() { return 0i32 }
+    let host = match x11w_host() {
+        .Some(host_copy) => host_copy,
+        .None => return 0i32,
+    }
+    let _ = X11WindowXcb.grab_server(host.conn)
+    let mask: u16 = X11W_CONFIG_WINDOW_X | X11W_CONFIG_WINDOW_Y
+        | X11W_CONFIG_WINDOW_WIDTH | X11W_CONFIG_WINDOW_HEIGHT
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let values: [u32; 4] = [
+            x11w_i32_bits(e.x), x11w_i32_bits(e.y),
+            x11w_i32_bits(e.w), x11w_i32_bits(e.h),
+        ]
+        let _ = X11WindowXcb.configure_window(host.conn, e.win, mask, values)
+        i += 1u64
+    }
+    let _ = X11WindowXcb.ungrab_server(host.conn)
+    let _ = X11WindowXcb.flush(host.conn)
+    1i32
+}
+
+// ---------------------------------------------------------------------------
+// Teardown
+// ---------------------------------------------------------------------------
+
+fn x11w_teardown() needs { BloodGlobals, X11WindowLibc, std.Unsafe } {
+    let raw = blood_slot_read(BLOOD_SLOT_X11_WINDOW)
+    if raw != 0u64 {
+        X11WindowLibc.free(raw)
+        blood_slot_write(BLOOD_SLOT_X11_WINDOW, 0u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// C ABI exports (exact x11_window.c symbols)
+// ---------------------------------------------------------------------------
+
+@c_fn("wm_configure")
+pub fn x11_window_configure_host(
+    win: u64, x: i32, y: i32, w: i32, h: i32, border: i32,
+) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_configure(win, x, y, w, h, border)
+    }
+}
+
+@c_fn("wm_map")
+pub fn x11_window_map_host(win: u64) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_map_win(win)
+    }
+}
+
+@c_fn("wm_unmap")
+pub fn x11_window_unmap_host(win: u64) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_unmap_win(win)
+    }
+}
+
+@c_fn("wm_set_border_color")
+pub fn x11_window_set_border_color_host(win: u64, pixel: u32) -> i32 {
+    provide {
+        X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc,
+        BloodGlobals, std.Unsafe,
+    } {
+        x11w_set_border_color(win, pixel)
+    }
+}
+
+@c_fn("wm_get_border_color")
+pub fn x11_window_get_border_color_host(win: u64) -> u64 {
+    provide { X11WindowCHost, BloodGlobals, std.Unsafe } {
+        x11w_get_border_color(win)
+    }
+}
+
+@c_fn("wm_raise")
+pub fn x11_window_raise_host(win: u64) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_raise(win)
+    }
+}
+
+@c_fn("wm_focus")
+pub fn x11_window_focus_host(win: u64) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_focus(win)
+    }
+}
+
+@c_fn("wm_get_focus")
+pub fn x11_window_get_focus_host(_handle: u64) -> u64 {
+    provide {
+        X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc,
+        std.Unsafe,
+    } {
+        x11w_get_focus()
+    }
+}
+
+@c_fn("wm_kill")
+pub fn x11_window_kill_host(win: u64) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_kill(win)
+    }
+}
+
+@c_fn("wm_send_client_message")
+pub fn x11_window_send_client_message_host(
+    win: u64, type_atom: u64, data: Option<std.ffi.Ptr<i64>>,
+) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_send_client_message_impl(win, type_atom, data)
+    }
+}
+
+@c_fn("wm_send_configure")
+pub fn x11_window_send_configure_host(
+    win: u64, x: i32, y: i32, w: i32, h: i32, border: i32,
+) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_send_configure(win, x, y, w, h, border)
+    }
+}
+
+@c_fn("wm_send_manager_message")
+pub fn x11_window_send_manager_message_host(
+    win: u64, manager_atom: u64, data: Option<std.ffi.Ptr<i64>>,
+) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_send_manager_message_impl(win, manager_atom, data)
+    }
+}
+
+@c_fn("wm_set_active_window")
+pub fn x11_window_set_active_window_host(win: u64) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_set_active_window(win)
+    }
+}
+
+@c_fn("wm_change_property32")
+pub fn x11_window_change_property32_host(
+    win: u64, prop: u64, type_atom: u64,
+    values: Option<std.ffi.Ptr<u32>>, values_len: u64,
+) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_change_property32_impl(win, prop, type_atom, values, values_len)
+    }
+}
+
+@c_fn("wm_change_property8")
+pub fn x11_window_change_property8_host(
+    win: u64, prop: u64, type_atom: u64,
+    data: Option<std.ffi.Ptr<u8>>, data_len: u64,
+) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_change_property8_impl(win, prop, type_atom, data, data_len)
+    }
+}
+
+@c_fn("wm_get_property32")
+pub fn x11_window_get_property32_host(
+    win: u64, prop: u64, out: Option<std.ffi.MutPtr<u32>>, out_len: u64,
+) -> u32 {
+    provide {
+        X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc,
+        std.Unsafe,
+    } {
+        x11w_get_property32_impl(win, prop, out, out_len)
+    }
+}
+
+@c_fn("wm_get_property8")
+pub fn x11_window_get_property8_host(
+    win: u64, prop: u64, out: Option<std.ffi.MutPtr<u8>>, out_len: u64,
+) -> u32 {
+    provide {
+        X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc,
+        std.Unsafe,
+    } {
+        x11w_get_property8_impl(win, prop, out, out_len)
+    }
+}
+
+@c_fn("wm_delete_property")
+pub fn x11_window_delete_property_host(win: u64, prop: u64) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_delete_property(win, prop)
+    }
+}
+
+@c_fn("wm_get_window_attributes")
+pub fn x11_window_get_window_attributes_host(
+    win: u64, out: Option<std.ffi.MutPtr<WmWinAttrs>>,
+) -> i32 {
+    provide {
+        X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc,
+        std.Unsafe,
+    } {
+        x11w_get_window_attributes_impl(win, out)
+    }
+}
+
+@c_fn("wm_query_tree")
+pub fn x11_window_query_tree_host(
+    _handle: u64, out: Option<std.ffi.MutPtr<u32>>, out_len: u64,
+) -> u32 {
+    provide {
+        X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc,
+        std.Unsafe,
+    } {
+        x11w_query_tree_impl(out, out_len)
+    }
+}
+
+@c_fn("wm_get_geometry")
+pub fn x11_window_get_geometry_host(
+    win: u64, out: Option<std.ffi.MutPtr<WmGeometry>>,
+) -> i32 {
+    provide {
+        X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc,
+        std.Unsafe,
+    } {
+        x11w_get_geometry_impl(win, out)
+    }
+}
+
+@c_fn("wm_select_input")
+pub fn x11_window_select_input_host(win: u64, mask: u32) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_select_input(win, mask)
+    }
+}
+
+@c_fn("wm_get_event_mask")
+pub fn x11_window_get_event_mask_host(win: u64) -> u32 {
+    provide {
+        X11WindowXcb, X11WindowCHost, X11WindowGlobal, X11WindowLibc,
+        std.Unsafe,
+    } {
+        x11w_get_event_mask(win)
+    }
+}
+
+@c_fn("wm_test_send_button")
+pub fn x11_window_test_send_button_host(
+    win: u64, kind: u32, x: i32, y: i32, button: u8, state: u16,
+) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_test_send_button(win, kind, x, y, button, state)
+    }
+}
+
+@c_fn("wm_create_bar_window")
+pub fn x11_window_create_bar_window_host(
+    x: i32, y: i32, w: i32, h: i32, background: u32,
+) -> u64 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_create_bar_window(x, y, w, h, background)
+    }
+}
+
+@c_fn("wm_create_overlay_window")
+pub fn x11_window_create_overlay_window_host(
+    x: i32, y: i32, w: i32, h: i32, background: u32,
+) -> u64 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_create_overlay_window(x, y, w, h, background)
+    }
+}
+
+@c_fn("wm_test_create_client_window")
+pub fn x11_window_test_create_client_window_host(w: i32, h: i32) -> u64 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_create_plain_window(w, h)
+    }
+}
+
+@c_fn("wm_set_cursor")
+pub fn x11_window_set_cursor_host(shape: u32) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_set_cursor(shape)
+    }
+}
+
+@c_fn("wm_change_save_set")
+pub fn x11_window_change_save_set_host(win: u64, insert: u32) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_change_save_set(win, insert)
+    }
+}
+
+@c_fn("wm_set_selection_owner")
+pub fn x11_window_set_selection_owner_host(win: u64, atom: u64) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_set_selection_owner(win, atom)
+    }
+}
+
+@c_fn("wm_create_wm_check_window")
+pub fn x11_window_create_wm_check_window_host() -> u64 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_create_wm_check_window()
+    }
+}
+
+@c_fn("wm_map_client")
+pub fn x11_window_map_client_host(
+    win: u64, root_mask: u32, client_mask: u32,
+) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_map_client(win, root_mask, client_mask, false)
+    }
+}
+
+@c_fn("wm_unmap_client")
+pub fn x11_window_unmap_client_host(
+    win: u64, root_mask: u32, client_mask: u32,
+) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_map_client(win, root_mask, client_mask, true)
+    }
+}
+
+@c_fn("wm_apply_visibility")
+pub fn x11_window_apply_visibility_host(entries: [WmVisEntry]) -> i32 {
+    provide { X11WindowXcb, X11WindowCHost, X11WindowGlobal, std.Unsafe } {
+        x11w_apply_visibility(entries)
+    }
+}
+
+@c_fn("wm_x11_window_teardown")
+pub fn x11_window_teardown_host() {
+    provide { BloodGlobals, X11WindowLibc, std.Unsafe } {
+        x11w_teardown()
+    }
+}

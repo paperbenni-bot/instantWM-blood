@@ -33,7 +33,7 @@
  * (prototyped below) and per-file includes.
  *
  *   x11_core.c    host state, connection lifecycle, error handling, atom cache, event pump
- *   x11_window.c  window management requests, properties, focus, message sends, cursors, selections
+ *   backend/x11_window_host.blood  window management requests, properties, focus, message sends, cursors, selections
  *   x11_input.c   keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2
  *   x11_draw.c    Xft fonts, text measurement, drawing surface, rect/text/image drawing, graphics release
  *   x11_randr.c   RandR outputs/modes and CRTC configuration
@@ -311,7 +311,7 @@ int32_t wm_screen(uint64_t handle, WmScreen *out);
 uint64_t wm_intern_atom(uint64_t handle, const uint8_t *name, size_t name_len);
 int32_t wm_poll_event(uint64_t handle, WmEvent *ev);
 
-/* --- x11_window.c: window management requests, properties, focus, message sends, cursors, selections --- */
+/* --- backend/x11_window_host.blood: window management requests, properties, focus, message sends, cursors, selections --- */
 int32_t wm_configure(uint64_t win, int32_t x, int32_t y, int32_t w, int32_t h, int32_t border);
 int32_t wm_map(uint64_t win);
 int32_t wm_unmap(uint64_t win);
@@ -354,7 +354,11 @@ uint64_t wm_test_create_client_window(int32_t w, int32_t h);
 int32_t wm_change_save_set(uint64_t win, uint32_t insert);
 int32_t wm_set_selection_owner(uint64_t win, uint64_t atom);
 
-/* --- EWMH / visibility transaction helpers (x11_window.c) --- */
+/* Release Blood-owned window-host state (border-color cache in
+ * backend/x11_window_host.blood). Called from wm_close. */
+void wm_x11_window_teardown(void);
+
+/* --- EWMH / visibility transaction helpers (backend/x11_window_host.blood) --- */
 /* Create the 1x1 _NET_SUPPORTING_WM_CHECK window (unmapped). */
 uint64_t wm_create_wm_check_window(void);
 /* Map/unmap a managed client without generating MapNotify/UnmapNotify for
