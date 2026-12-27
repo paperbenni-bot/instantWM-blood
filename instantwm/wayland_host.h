@@ -1813,6 +1813,8 @@ int host_apply_toplevel_configure(WmwlHost *h, int32_t w, int32_t ht);
 int host_request_close(WmwlHost *h);
 void host_key(WmwlHost *h, uint32_t evdev, int pressed);
 void host_pointer_motion(WmwlHost *h, double x, double y);
+void host_pointer_motion_full(WmwlHost *h, double x, double y, double dx, double dy,
+                              double dx_unaccel, double dy_unaccel, uint32_t time);
 void host_pointer_button(WmwlHost *h, uint32_t button, int pressed);
 int host_connect(WmwlHost *h);
 void host_outputs_disconnect(WmwlHost *h);
@@ -2402,6 +2404,8 @@ WmwlSurface *pointer_lock_surface(WmwlHost *h);
  * objects stay alive (inert) so their later destroy requests remain valid. */
 void pointer_constraint_surface_gone(WmwlSurface *s);
 void relative_motion_send(WmwlHost *h, double dx, double dy);
+void relative_motion_send_full(WmwlHost *h, double dx, double dy, double dx_unaccel,
+                               double dy_unaccel, uint32_t time);
 void relative_ptrs_pointer_gone(WmwlPtr *p);
 int region_clamp(WmwlRegionRect *rects, int count, int32_t *x, int32_t *y);
 WmwlRegion *region_of(struct wl_resource *res);

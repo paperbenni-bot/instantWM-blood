@@ -2979,6 +2979,8 @@ typedef struct TInput {
     struct zwlr_virtual_pointer_v1 *vptr;
     int rel_count;
     double rel_dx, rel_dy;
+    double rel_dx_unaccel, rel_dy_unaccel;
+    uint64_t rel_time;
     int locked_ev, confined_ev;
 } TInput;
 
@@ -2986,11 +2988,14 @@ static void tin_rel_motion(void *data, struct zwp_relative_pointer_v1 *r,
                            uint32_t utime_hi, uint32_t utime_lo,
                            wl_fixed_t dx, wl_fixed_t dy,
                            wl_fixed_t dx_unaccel, wl_fixed_t dy_unaccel) {
-    (void)r; (void)utime_hi; (void)utime_lo; (void)dx_unaccel; (void)dy_unaccel;
+    (void)r;
     TInput *t = data;
     t->rel_count++;
     t->rel_dx = wl_fixed_to_double(dx);
     t->rel_dy = wl_fixed_to_double(dy);
+    t->rel_dx_unaccel = wl_fixed_to_double(dx_unaccel);
+    t->rel_dy_unaccel = wl_fixed_to_double(dy_unaccel);
+    t->rel_time = ((uint64_t)utime_hi << 32) | (uint64_t)utime_lo;
 }
 
 static const struct zwp_relative_pointer_v1_listener tin_rel_listener = {
@@ -3094,6 +3099,16 @@ int32_t wmwl_test_input_protocols(uint64_t handle) {
     if (!wmwl_pointer_location(handle, &pt)) goto out;
     if (pt.x != 99 || pt.y != 99) goto out;
     if (t.rel_count <= rel_before) goto out;
+    t.rel_count = 0;
+    t.rel_dx = t.rel_dy = t.rel_dx_unaccel = t.rel_dy_unaccel = 0.0;
+    t.rel_time = 0;
+    host_pointer_motion_full(h, 99.0, 99.0, 12.0, -3.0, 7.5, -1.5, 4242u);
+    tc_pump(c, 4);
+    if (t.rel_count < 1 || t.rel_dx < 11.9 || t.rel_dx > 12.1 ||
+        t.rel_dy > -2.9 || t.rel_dy < -3.1 ||
+        t.rel_dx_unaccel < 7.4 || t.rel_dx_unaccel > 7.6 ||
+        t.rel_dy_unaccel > -1.4 || t.rel_dy_unaccel < -1.6 ||
+        t.rel_time != 4242u) goto out;
     stage = 6;
     if (t.locked_ev != 1 || t.confined_ev != 1) goto out;
     zwp_locked_pointer_v1_destroy(t.lock);
