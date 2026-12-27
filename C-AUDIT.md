@@ -12,6 +12,59 @@ comments and embedded tests. There are 34,649 lines in 38 host C files,
 tests, clients and scripts. See the [earlier audit](docs/C-AUDIT-HISTORY.md)
 for historical context.
 
+## Handoff at 2d4c473
+
+All five phases are in progress. The last inventory counted 33,592 lines in
+37 host implementations. Start with `git status --short` and
+`python3 scripts/audit_native.py`. Use the [code map](docs/CODEMAP.md)
+to find the Blood and C sides of each feature. Keep migrations in small
+tested commits and include regression tests for any behavior changes.
+
+### Suggested next change
+
+Finish gamma control ownership. [Blood](instantwm/backend/gamma.blood)
+already handles creation requests and table reads. The [C host](instantwm/wayland_gamma.c)
+still decides exclusivity, tracks the owner and resets the table on destruction.
+It currently has one global control slot. Preserve that scope during extraction.
+
+1. Trace `wmwl_gamma_available`, `wmwl_gamma_claim`, `wmwl_gamma_publish` and
+   `gamma_control_resource_destroy`. Separate live resource identity checks
+   from the decision to grant, reject, publish or restore the identity ramp.
+2. Share a Blood transition function between dispatch and a finite model.
+   Exercise two clients, rejected requests, invalid reads, owner disconnect
+   and reacquisition. A rejected client's destruction must leave the owner's
+   ramp intact. Releasing an active owner must restore identity exactly once.
+   Follow the [offer model](instantwm/backend/drag_offer_tests.blood) and
+   register new models in [the test inventory](docs/TESTING.md).
+3. Exercise the real protocol with
+   `scripts/test.sh native -k 'wlr-gamma-control'`. Inspect
+   `wmwl_test_gamma` in [the native tests](instantwm/wayland_more_protocol_tests.c)
+   for early returns when the host cannot start. Check that the native path
+   actually ran before claiming coverage.
+
+### Last validation and environment
+
+Blood 0.0.24 with clang-19 passed `blood check` and
+`BLOOD_CC=clang-19 blood build instantwm.main --release -o /tmp/iw-native`.
+The serial workspace run passed 1,648 tests including two cached results.
+Concurrent runs intermittently failed XWayland root-property and xterm
+fullscreen tests. Both passed separately. The cause remains unconfirmed.
+
+Prefer the [sandboxed runners](docs/TESTING.md). On this machine Bubblewrap
+0.9.0 failed with `loopback: Failed RTM_NEWADDR: Operation not permitted`.
+The successful workspace run used the following commands in a subshell.
+This isolates the runtime directory only. Use a disposable environment for
+desktop integration tests. Physical DRM, monitor and tablet acceptance remains
+open. See [the hardware backlog](docs/BACKLOG.md).
+
+```sh
+(
+  export XDG_RUNTIME_DIR="$(mktemp -d)" BLOOD_CC=clang-19 BLOOD_JOBS=1
+  unset WAYLAND_DISPLAY DISPLAY
+  blood check && blood test
+)
+```
+
 ## Migration phases
 
 1. **Native bindings.** Establish typed native handles, nullable arguments,
@@ -90,8 +143,6 @@ surface and child lifetimes, renderer and buffer ownership, desktop extensions
 and input. A complete migration also needs event bindings for arrays, strings,
 objects and descriptors, plus a replacement for the C request tables.
 Independent native clients remain useful for checking the wire behavior.
-
-## Starting examples and limitations
 
 ## Worked example
 
