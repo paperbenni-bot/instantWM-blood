@@ -54,6 +54,149 @@ void wmwl_output_raw_to_logical(const WmwlHost *h, double rx, double ry,
                                 double *lx, double *ly);
 
 /* ------------------------------------------------------------------------- */
+/* Blood hostwin policy (backend/hostwin_policy.blood)                        */
+/* ------------------------------------------------------------------------- */
+/* Keep these enums/constants in sync with hostwin_policy.blood. The C side
+ * keeps live wl_* objects, lists, XKB/EGL state and all wire sends; Blood
+ * owns the routing/scale/style/eligibility decisions. */
+
+typedef struct HostWinSizePlanC {
+    int32_t width;
+    int32_t height;
+    uint32_t changed;
+} HostWinSizePlanC;
+
+typedef struct HostCursorStylePlanC {
+    uint32_t theme_kind;
+    int32_t size;
+} HostCursorStylePlanC;
+
+_Static_assert(sizeof(HostWinSizePlanC) == 12u, "HostWinSizePlan layout");
+_Static_assert(sizeof(HostCursorStylePlanC) == 8u, "HostCursorStylePlan layout");
+_Static_assert(WM_MAX_OUTPUT_SCALE == 1024, "hostwin max scale constant");
+
+extern uint32_t wmwl_hostwin_scale_valid(int32_t factor);
+extern uint64_t wmwl_hostwin_scale_admit(uint32_t has_surface, uint32_t seen,
+                                         uint32_t entered, int32_t scale,
+                                         int32_t factor);
+extern uint64_t wmwl_hostwin_scale_commit(int32_t current_milli, int32_t factor);
+extern void wmwl_hostwin_size_plan(int32_t current_w, int32_t current_h,
+                                   int32_t want_w, int32_t want_h,
+                                   HostWinSizePlanC *out);
+extern uint32_t wmwl_hostwin_close_step(uint32_t closed);
+extern uint32_t wmwl_hostwin_window_protocol(uint32_t host_present,
+                                             uint32_t win_nonzero,
+                                             uint32_t xwl_match,
+                                             uint32_t surface_match,
+                                             uint32_t surface_toplevel);
+extern uint32_t wmwl_hostwin_seat_plan(uint32_t caps, uint32_t has_keyboard,
+                                       uint32_t has_pointer, uint32_t has_touch);
+extern uint32_t wmwl_hostwin_key_pre_route(uint32_t flags);
+extern uint32_t wmwl_hostwin_key_post_route(uint32_t key_policy, uint32_t reserve_ok);
+extern uint32_t wmwl_hostwin_shortcut_repeat_ready(uint32_t flags);
+extern uint32_t wmwl_hostwin_shortcut_repeat_action(uint32_t ready, uint32_t reserve_ok);
+extern uint32_t wmwl_hostwin_pointer_motion_route(uint32_t flags);
+extern uint32_t wmwl_hostwin_pointer_button_route(uint32_t flags);
+extern void wmwl_hostwin_cursor_config_style(uint32_t primary_theme, int32_t primary_size,
+                                             uint32_t fallback_theme, int32_t fallback_size,
+                                             HostCursorStylePlanC *out);
+extern void wmwl_hostwin_cursor_effective_style(uint32_t primary_theme, int32_t primary_size,
+                                                uint32_t fallback_theme, int32_t fallback_size,
+                                                HostCursorStylePlanC *out);
+extern uint32_t wmwl_hostwin_cursor_cache_matches(uint32_t valid, uint32_t img_kind,
+                                                  uint32_t kind, uint32_t img_shape,
+                                                  uint32_t shape, int32_t img_size,
+                                                  int32_t size, uint32_t theme_same);
+extern uint32_t wmwl_hostwin_cursor_export_supported(uint32_t kind, int32_t width,
+                                                     int32_t height, uint32_t has_pool,
+                                                     uint32_t has_pool_data, uint32_t format,
+                                                     int32_t stride, int64_t pool_size,
+                                                     int32_t offset, uint32_t has_host,
+                                                     uint32_t modifier_invalid,
+                                                     uint32_t format_supported,
+                                                     uint32_t dmabuf_supported);
+
+#define HOSTWIN_KEY_IN_HAS_XKB 1u
+#define HOSTWIN_KEY_IN_PRESSED 2u
+#define HOSTWIN_KEY_IN_ESCAPE 4u
+#define HOSTWIN_KEY_IN_IM_GRAB 8u
+#define HOSTWIN_KEY_IN_SESSION_LOCK 16u
+#define HOSTWIN_KEY_IN_POPUP_GRAB 32u
+#define HOSTWIN_KEY_IN_SHORTCUTS_INHIBITED 64u
+#define HOSTWIN_KEY_IN_LAYER_EXCLUSIVE 128u
+#define HOSTWIN_KEY_PRE_IM_GRAB 1u
+#define HOSTWIN_KEY_PRE_SEND_FOCUS 2u
+#define HOSTWIN_KEY_PRE_POPUP_DISMISS 4u
+#define HOSTWIN_KEY_PRE_DROP 8u
+#define HOSTWIN_KEY_PRE_RESERVE 16u
+#define HOSTWIN_KEY_POST_DROP 1u
+#define HOSTWIN_KEY_POST_PUBLISH 2u
+#define HOSTWIN_KEY_POST_DEFER 4u
+#define HOSTWIN_KEY_POST_FORWARD 8u
+
+#define HOSTWIN_REPEAT_IN_CODE 1u
+#define HOSTWIN_REPEAT_IN_KEY_POLICY 2u
+#define HOSTWIN_REPEAT_IN_HAS_XKB 4u
+#define HOSTWIN_REPEAT_IN_REPEAT_RATE 8u
+#define HOSTWIN_REPEAT_IN_SESSION_LOCK 16u
+#define HOSTWIN_REPEAT_IN_POPUP_GRAB 32u
+#define HOSTWIN_REPEAT_IN_IM_GRAB 64u
+#define HOSTWIN_REPEAT_IN_LAYER_EXCLUSIVE 128u
+#define HOSTWIN_REPEAT_IN_SHORTCUTS_INHIBITED 256u
+#define HOSTWIN_REPEAT_IN_MODS_MATCH 512u
+#define HOSTWIN_REPEAT_IN_KEYSYM_MATCH 1024u
+#define HOSTWIN_REPEAT_ACT_CANCEL 1u
+#define HOSTWIN_REPEAT_ACT_REQUEUE 2u
+#define HOSTWIN_REPEAT_ACT_DEFER 4u
+
+#define HOSTWIN_MOTION_IN_LOCKED 1u
+#define HOSTWIN_MOTION_IN_SESSION_LOCK 2u
+#define HOSTWIN_MOTION_IN_QUEUE_EMPTY 4u
+#define HOSTWIN_MOTION_IN_LAST_MOTION 8u
+#define HOSTWIN_MOTION_IN_CURSOR_PRESENTED 16u
+#define HOSTWIN_MOTION_IN_DRAG_ACTIVE 32u
+#define HOSTWIN_MOTION_IN_HOVER_NONZERO 64u
+#define HOSTWIN_MOTION_IN_WIN_NONZERO 128u
+#define HOSTWIN_MOTION_IN_WIN_CHANGED 256u
+#define HOSTWIN_MOTION_ACT_UPDATE_POINTER 1u
+#define HOSTWIN_MOTION_ACT_IMAGE 2u
+#define HOSTWIN_MOTION_ACT_IDLE 4u
+#define HOSTWIN_MOTION_ACT_PUSH_MOTION 8u
+#define HOSTWIN_MOTION_ACT_COALESCE_MOTION 16u
+#define HOSTWIN_MOTION_ACT_LEAVE 32u
+#define HOSTWIN_MOTION_ACT_ENTER 64u
+#define HOSTWIN_MOTION_ACT_UPDATE_HOVER 128u
+#define HOSTWIN_MOTION_ACT_FOCUS_MOVE 256u
+#define HOSTWIN_MOTION_ACT_MARK_DIRTY 512u
+#define HOSTWIN_MOTION_ACT_RELATIVE 1024u
+#define HOSTWIN_MOTION_ACT_DRAG 2048u
+
+#define HOSTWIN_BUTTON_IN_PRESSED 1u
+#define HOSTWIN_BUTTON_IN_DRAG_ACTIVE 2u
+#define HOSTWIN_BUTTON_IN_POPUP_GRAB 4u
+#define HOSTWIN_BUTTON_IN_WITHIN_GRAB 8u
+#define HOSTWIN_BUTTON_IN_SESSION_LOCK 16u
+#define HOSTWIN_BUTTON_ACT_IDLE 1u
+#define HOSTWIN_BUTTON_ACT_DRAG_DROP 2u
+#define HOSTWIN_BUTTON_ACT_POPUP_DISMISS 4u
+#define HOSTWIN_BUTTON_ACT_POINTER_SEND 8u
+#define HOSTWIN_BUTTON_ACT_WM_EVENT 16u
+
+#define HOSTWIN_SEAT_CAP_POINTER 1u
+#define HOSTWIN_SEAT_CAP_KEYBOARD 2u
+#define HOSTWIN_SEAT_CAP_TOUCH 4u
+#define HOSTWIN_SEAT_ACT_TOUCH 1u
+#define HOSTWIN_SEAT_ACT_CREATE_KEYBOARD 2u
+#define HOSTWIN_SEAT_ACT_CREATE_POINTER 4u
+#define HOSTWIN_SEAT_ACT_CREATE_TOUCH 8u
+#define HOSTWIN_SEAT_ACT_UPDATE_SEAT 16u
+#define HOSTWIN_SEAT_ACT_ATTACH_GESTURES 32u
+#define HOSTWIN_SEAT_ACT_ATTACH_TABLET 64u
+
+#define HOSTWIN_CURSOR_THEME_PRIMARY 1u
+#define HOSTWIN_CURSOR_THEME_FALLBACK 2u
+
+/* ------------------------------------------------------------------------- */
 /* Parent (host window) side                                                  */
 /* ------------------------------------------------------------------------- */
 
@@ -78,25 +221,14 @@ static void host_pump_once(WmwlHost *h, int timeout_ms) {
 static const struct wl_seat_listener host_seat_listener;
 static const struct wl_output_listener host_output_listener;
 
-typedef struct {
-    struct wl_list link;
-    WmwlHost *host;
-    struct wl_output *proxy;
-    uint32_t name;
-    int32_t scale;
-    int entered;
-} ParentOutput;
-
-static void host_refresh_scale(WmwlHost *h);
-
-static void parent_output_destroy(ParentOutput *output) {
+static void parent_output_destroy(WmwlParentOutput *output) {
     wl_list_remove(&output->link);
     wl_output_destroy(output->proxy);
     free(output);
 }
 
 void host_outputs_disconnect(WmwlHost *h) {
-    ParentOutput *output, *tmp;
+    WmwlParentOutput *output, *tmp;
     wl_list_for_each_safe(output, tmp, &h->host_outputs, link)
         parent_output_destroy(output);
 }
@@ -125,7 +257,7 @@ static void host_registry_global(void *data, struct wl_registry *reg, uint32_t n
     } else if (strcmp(iface, zwp_tablet_manager_v2_interface.name) == 0) {
         tablet_host_global(h, reg, name, version);
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
-        ParentOutput *output = calloc(1, sizeof *output);
+        WmwlParentOutput *output = calloc(1, sizeof *output);
         if (!output) return;
         output->host = h;
         output->name = name;
@@ -140,7 +272,7 @@ static void host_registry_global(void *data, struct wl_registry *reg, uint32_t n
 static void host_registry_global_remove(void *data, struct wl_registry *reg, uint32_t name) {
     (void)reg;
     WmwlHost *h = data;
-    ParentOutput *output;
+    WmwlParentOutput *output;
     wl_list_for_each(output, &h->host_outputs, link) {
         if (output->name != name) continue;
         parent_output_destroy(output);
@@ -532,15 +664,25 @@ static void cursor_cache_store(WmwlHost *h, int32_t w, int32_t ht, int32_t hx, i
 }
 
 static void cursor_effective_style(WmwlHost *h, char *theme, size_t cap, int32_t *size) {
-    const char *name = h->cursor_theme_name[0] != 0 ? h->cursor_theme_name : getenv("XCURSOR_THEME");
-    if (name == NULL || name[0] == 0) name = "Adwaita";
-    snprintf(theme, cap, "%s", name);
-    int32_t sz = h->cursor_theme_size;
-    if (sz <= 0) {
-        const char *env = getenv("XCURSOR_SIZE");
-        sz = (env != NULL && atoi(env) > 0) ? atoi(env) : 24;
+    const char *env_name = getenv("XCURSOR_THEME");
+    int32_t env_size = 0;
+    const char *env_sz = getenv("XCURSOR_SIZE");
+    if (env_sz != NULL) {
+        int parsed = atoi(env_sz);
+        if (parsed > 0) env_size = parsed;
     }
-    *size = sz;
+    HostCursorStylePlanC style;
+    wmwl_hostwin_cursor_effective_style(
+        h->cursor_theme_name[0] != 0 ? 1u : 0u, h->cursor_theme_size,
+        (env_name != NULL && env_name[0] != 0) ? 1u : 0u, env_size, &style);
+    if (style.theme_kind == HOSTWIN_CURSOR_THEME_PRIMARY && h->cursor_theme_name[0] != 0)
+        snprintf(theme, cap, "%s", h->cursor_theme_name);
+    else if (style.theme_kind == HOSTWIN_CURSOR_THEME_FALLBACK &&
+             env_name != NULL && env_name[0] != 0)
+        snprintf(theme, cap, "%s", env_name);
+    else
+        snprintf(theme, cap, "%s", "Adwaita");
+    *size = style.size;
 }
 
 static void host_cursor_cache_refresh(WmwlHost *h) {
@@ -548,9 +690,10 @@ static void host_cursor_cache_refresh(WmwlHost *h) {
     char theme[64];
     int32_t size = 24;
     cursor_effective_style(h, theme, sizeof theme, &size);
-    if (h->cursor_img_valid && h->cursor_img_kind == h->cursor_kind
-        && h->cursor_img_shape == h->cursor_shape && h->cursor_img_size == size
-        && strcmp(h->cursor_img_theme, theme) == 0)
+    if (wmwl_hostwin_cursor_cache_matches(
+            h->cursor_img_valid != 0 ? 1u : 0u, h->cursor_img_kind, h->cursor_kind,
+            h->cursor_img_shape, h->cursor_shape, h->cursor_img_size, size,
+            strcmp(h->cursor_img_theme, theme) == 0 ? 1u : 0u) != 0u)
         return;
     uint8_t *rgba = NULL;
     int32_t w = 0, ht = 0, hx = 0, hy = 0;
@@ -594,21 +737,25 @@ static void host_cursor_cache_refresh(WmwlHost *h) {
 /* Whether a client cursor buffer can be exported as an RGBA capture image
  * (shm ARGB/XRGB, single-pixel and importable dmabuf buffers). */
 static int client_cursor_export_supported(WmwlHost *h, WmwlBuffer *b) {
-    if (b == NULL || b->w <= 0 || b->h <= 0) return 0;
-    if (b->kind == WM_BUF_SOLID) return 1;
+    if (b == NULL) return 0;
+    uint32_t format_ok = 0u;
+    uint32_t modifier_ok = 0u;
+    uint32_t modifier_invalid = 0u;
     if (b->kind == WM_BUF_DMABUF) {
-        if (h == NULL) return 0;
-        if (b->w > WM_MAX_BUFFER_DIM || b->h > WM_MAX_BUFFER_DIM
-            || (int64_t)b->w * (int64_t)b->h > WM_MAX_BUFFER_PIXELS) return 0;
-        if (b->modifier == DRM_FORMAT_MOD_INVALID) return dmabuf_format_supported(h, b->format);
-        return dmabuf_supported(h, b->format, b->modifier);
+        modifier_invalid = b->modifier == DRM_FORMAT_MOD_INVALID ? 1u : 0u;
+        if (h != NULL) {
+            format_ok = dmabuf_format_supported(h, b->format) ? 1u : 0u;
+            modifier_ok = dmabuf_supported(h, b->format, b->modifier) ? 1u : 0u;
+        }
     }
-    if (b->kind != WM_BUF_SHM) return 0;
-    if (b->pool == NULL || b->pool->data == NULL) return 0;
-    if (b->format != WL_SHM_FORMAT_ARGB8888 && b->format != WL_SHM_FORMAT_XRGB8888)
-        return 0;
-    if (b->stride < b->w * 4) return 0;
-    return shm_buffer_fits(b->pool->size, b->offset, b->stride, b->h);
+    return (int)wmwl_hostwin_cursor_export_supported(
+        (uint32_t)b->kind, b->w, b->h,
+        b->pool != NULL ? 1u : 0u,
+        (b->pool != NULL && b->pool->data != NULL) ? 1u : 0u,
+        b->format, b->stride,
+        b->pool != NULL ? (int64_t)b->pool->size : 0,
+        b->offset, h != NULL ? 1u : 0u,
+        modifier_invalid, format_ok, modifier_ok);
 }
 
 /* Read one RGBA pixel (premultiplied) from a client cursor buffer. */
@@ -979,17 +1126,20 @@ int32_t wmwl_set_cursor_config(uint64_t handle, const uint8_t *theme, int32_t si
         const char *es = getenv("XCURSOR_SIZE");
         h->cursor_env_size = (es != NULL && atoi(es) > 0) ? atoi(es) : 0;
     }
+    uint32_t env_theme_present = h->cursor_env_theme[0] != 0 ? 1u : 0u;
+    uint32_t cfg_theme_present = (theme != NULL && theme[0] != 0) ? 1u : 0u;
+    HostCursorStylePlanC style;
+    wmwl_hostwin_cursor_config_style(
+        env_theme_present, h->cursor_env_size, cfg_theme_present, size, &style);
     char want_theme[64];
-    if (h->cursor_env_theme[0] != 0) {
+    if (style.theme_kind == HOSTWIN_CURSOR_THEME_PRIMARY && env_theme_present != 0u) {
         snprintf(want_theme, sizeof want_theme, "%s", h->cursor_env_theme);
-    } else if (theme != NULL && theme[0] != 0) {
+    } else if (style.theme_kind == HOSTWIN_CURSOR_THEME_FALLBACK && cfg_theme_present != 0u) {
         snprintf(want_theme, sizeof want_theme, "%s", (const char *)theme);
     } else {
         snprintf(want_theme, sizeof want_theme, "Adwaita");
     }
-    int32_t want_size = h->cursor_env_size > 0 ? h->cursor_env_size : (size > 0 ? size : 24);
-    if (want_size < 1) want_size = 1;
-    if (want_size > 255) want_size = 255;
+    int32_t want_size = style.size;
     snprintf(h->cursor_theme_name, sizeof h->cursor_theme_name, "%s", want_theme);
     h->cursor_theme_size = want_size;
     setenv("XCURSOR_THEME", h->cursor_theme_name, 1);
@@ -1024,133 +1174,168 @@ void shortcut_cancel(WmwlHost *h) {
 int shortcut_repeat(void *data) {
     WmwlHost *h = data;
     WmwlEvent ev = h->shortcut;
-    if (!ev.code || !h->key_policy || !h->xkb_state || h->repeat_rate <= 0 ||
-        h->session_lock || h->popup_grab || im_keyboard_grab_active(h) ||
-        layer_exclusive_focused(h) || (h->focused && h->focused->shortcuts_inhibited) ||
-        x11_mods_of(h->xkb_state) != ev.mods ||
-        xkb_raw_keysym(h, ev.code + 8) != ev.keysym || !reserve_event(h, 1)) {
-        shortcut_cancel(h);
+    uint32_t flags = 0u;
+    if (ev.code != 0u) flags |= HOSTWIN_REPEAT_IN_CODE;
+    if (h->key_policy) flags |= HOSTWIN_REPEAT_IN_KEY_POLICY;
+    if (h->xkb_state != NULL) flags |= HOSTWIN_REPEAT_IN_HAS_XKB;
+    if (h->repeat_rate > 0) flags |= HOSTWIN_REPEAT_IN_REPEAT_RATE;
+    if (h->session_lock != NULL) flags |= HOSTWIN_REPEAT_IN_SESSION_LOCK;
+    if (h->popup_grab != NULL) flags |= HOSTWIN_REPEAT_IN_POPUP_GRAB;
+    if (im_keyboard_grab_active(h)) flags |= HOSTWIN_REPEAT_IN_IM_GRAB;
+    if (layer_exclusive_focused(h)) flags |= HOSTWIN_REPEAT_IN_LAYER_EXCLUSIVE;
+    if (h->focused != NULL && h->focused->shortcuts_inhibited > 0)
+        flags |= HOSTWIN_REPEAT_IN_SHORTCUTS_INHIBITED;
+    if (x11_mods_of(h->xkb_state) == ev.mods) flags |= HOSTWIN_REPEAT_IN_MODS_MATCH;
+    if (xkb_raw_keysym(h, ev.code + 8u) == ev.keysym)
+        flags |= HOSTWIN_REPEAT_IN_KEYSYM_MATCH;
+    uint32_t ready = wmwl_hostwin_shortcut_repeat_ready(flags);
+    int reserve_ok = 0;
+    if (ready != 0u) reserve_ok = reserve_event(h, 1);
+    uint32_t action = wmwl_hostwin_shortcut_repeat_action(
+        ready, reserve_ok ? 1u : 0u);
+    if ((action & HOSTWIN_REPEAT_ACT_REQUEUE) != 0u) {
+        ev.serial = wl_display_next_serial(h->display);
+        push_event(h, ev);
+        if ((action & HOSTWIN_REPEAT_ACT_DEFER) != 0u)
+            key_policy_defer(h, ev.code, 1);
         return 0;
     }
-    ev.serial = wl_display_next_serial(h->display);
-    push_event(h, ev);
-    key_policy_defer(h, ev.code, 1);
+    if ((action & HOSTWIN_REPEAT_ACT_CANCEL) != 0u) shortcut_cancel(h);
     return 0;
 }
 
 void host_key(WmwlHost *h, uint32_t evdev, int pressed) {
     shortcut_cancel(h);
-    if (h->xkb_state == NULL) return;
+    if (h->xkb_state == NULL) {
+        (void)wmwl_hostwin_key_pre_route(0u);
+        return;
+    }
     xkb_keycode_t kc = evdev + 8u;
     xkb_state_update_key(h->xkb_state, kc, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
     uint32_t mods = x11_mods_of(h->xkb_state);
     idle_activity(h);
-    if (im_keyboard_grab_active(h)) {
+    uint32_t flags = HOSTWIN_KEY_IN_HAS_XKB | (pressed ? HOSTWIN_KEY_IN_PRESSED : 0u);
+    if (h->popup_grab != NULL && pressed) {
+        xkb_keysym_t sym = xkb_state_key_get_one_sym(h->xkb_state, kc);
+        if (sym == 0xFF1Bu) flags |= HOSTWIN_KEY_IN_ESCAPE; /* Escape dismisses a popup grab */
+    }
+    if (im_keyboard_grab_active(h)) flags |= HOSTWIN_KEY_IN_IM_GRAB;
+    if (h->session_lock != NULL) flags |= HOSTWIN_KEY_IN_SESSION_LOCK;
+    if (h->popup_grab != NULL) flags |= HOSTWIN_KEY_IN_POPUP_GRAB;
+    if (h->focused != NULL && h->focused->shortcuts_inhibited > 0)
+        flags |= HOSTWIN_KEY_IN_SHORTCUTS_INHIBITED;
+    if (layer_exclusive_focused(h)) flags |= HOSTWIN_KEY_IN_LAYER_EXCLUSIVE;
+    uint32_t route = wmwl_hostwin_key_pre_route(flags);
+    if ((route & HOSTWIN_KEY_PRE_IM_GRAB) != 0u) {
         im_keyboard_grab_key(h, evdev, pressed, now_ms());
         return;
     }
-    /* While locked, the lock client owns the keyboard: forward only. */
-    if (h->session_lock != NULL) {
+    if ((route & HOSTWIN_KEY_PRE_SEND_FOCUS) != 0u) {
         key_send_to_focus(h, evdev, pressed);
         return;
     }
-    if (h->popup_grab != NULL && pressed) {
-        xkb_keysym_t sym = xkb_state_key_get_one_sym(h->xkb_state, kc);
-        if (sym == 0xFF1Bu) { /* Escape dismisses a popup grab */
-            popup_grab_end(h, 1);
-            return;
-        }
-    }
-    /* A popup grab owns the keyboard (Rust ShortcutSuppression::KeyboardGrab):
-     * keys go to the grab client and WM bindings stay quiet. */
-    if (h->popup_grab != NULL) {
-        key_send_to_focus(h, evdev, pressed);
+    if ((route & HOSTWIN_KEY_PRE_POPUP_DISMISS) != 0u) {
+        popup_grab_end(h, 1);
         return;
     }
-    /* keyboard-shortcuts-inhibit: an inhibited focused surface gets every key,
-     * the WM sees none of them (its bindings are suppressed). An exclusive
-     * layer-shell menu owns the keyboard the same way (Rust ShortcutSuppression
-     * ::ExclusiveLayer): the menu gets the key, WM bindings stay quiet. */
-    {
-        WmwlSurface *target = h->popup_grab != NULL ? h->popup_grab : h->focused;
-        if (h->popup_grab == NULL
-            && ((target != NULL && target->shortcuts_inhibited > 0)
-                || layer_exclusive_focused(h))) {
-            key_send_to_focus(h, evdev, pressed);
-            return;
-        }
-    }
-    if (!reserve_event(h, h->key_policy)) {
+    if ((route & HOSTWIN_KEY_PRE_RESERVE) == 0u) return;
+    int reserved = reserve_event(h, h->key_policy);
+    uint32_t post = wmwl_hostwin_key_post_route(
+        h->key_policy ? 1u : 0u, reserved ? 1u : 0u);
+    if ((post & HOSTWIN_KEY_POST_DROP) != 0u) {
         h->dropped_events++;
-        if (!h->key_policy) key_send_to_focus(h, evdev, pressed);
+        if ((post & HOSTWIN_KEY_POST_FORWARD) != 0u)
+            key_send_to_focus(h, evdev, pressed);
         return;
     }
-    if (pressed) {
-        /* Binding chords use the unshifted (level 0) keysym plus the
-         * modifier mask, matching the X11 backend and Rust raw_syms[0]. */
-        xkb_keysym_t sym = xkb_raw_keysym(h, kc);
-        WmwlEvent ev = event_new(WM_EVENT_KEY_PRESS, 0);
-        ev.keysym = (uint32_t)sym;
-        ev.mods = mods;
-        ev.code = evdev;
-        ev.serial = wl_display_next_serial(h->display);
-        if (h->shortcut_timer && h->key_policy && evdev < WM_KEY_STATE_CAP)
-            h->shortcut = ev;
-        NESTED_DEBUG("key press code=%u keysym=0x%x mods=0x%x\n", evdev, ev.keysym, mods);
-        push_event(h, ev);
-    } else {
-        WmwlEvent ev = event_new(WM_EVENT_KEY_RELEASE, 0);
-        ev.mods = mods;
-        ev.code = evdev;
-        push_event(h, ev);
+    if ((post & HOSTWIN_KEY_POST_PUBLISH) != 0u) {
+        if (pressed) {
+            /* Binding chords use the unshifted (level 0) keysym plus the
+             * modifier mask, matching the X11 backend and Rust raw_syms[0]. */
+            xkb_keysym_t sym = xkb_raw_keysym(h, kc);
+            WmwlEvent ev = event_new(WM_EVENT_KEY_PRESS, 0);
+            ev.keysym = (uint32_t)sym;
+            ev.mods = mods;
+            ev.code = evdev;
+            ev.serial = wl_display_next_serial(h->display);
+            if (h->shortcut_timer && h->key_policy && evdev < WM_KEY_STATE_CAP)
+                h->shortcut = ev;
+            NESTED_DEBUG("key press code=%u keysym=0x%x mods=0x%x\n", evdev, ev.keysym, mods);
+            push_event(h, ev);
+        } else {
+            WmwlEvent ev = event_new(WM_EVENT_KEY_RELEASE, 0);
+            ev.mods = mods;
+            ev.code = evdev;
+            push_event(h, ev);
+        }
     }
     /* With the Blood backend policy wrapper active, hold the client key
      * until the WM reports whether it consumed the event (deferral keeps
      * WM keybindings, menus, overview and gesture keys from leaking to the
      * focused client). */
-    if (key_policy_defer(h, evdev, pressed)) return;
-    key_send_to_focus(h, evdev, pressed);
+    if ((post & HOSTWIN_KEY_POST_DEFER) != 0u) {
+        if (key_policy_defer(h, evdev, pressed)) return;
+    }
+    if ((post & HOSTWIN_KEY_POST_FORWARD) != 0u)
+        key_send_to_focus(h, evdev, pressed);
 }
 
 void host_pointer_motion(WmwlHost *h, double x, double y) {
     double ox = h->pointer_x, oy = h->pointer_y;
     int locked = 0;
     pointer_constraints_filter(h, &x, &y, &locked);
-    if (!locked) {
+    uint32_t flags = 0u;
+    if (locked) flags |= HOSTWIN_MOTION_IN_LOCKED;
+    if (h->session_lock != NULL) flags |= HOSTWIN_MOTION_IN_SESSION_LOCK;
+    if (h->ev_head == h->ev_tail) {
+        flags |= HOSTWIN_MOTION_IN_QUEUE_EMPTY;
+    } else {
+        uint32_t last = (h->ev_head + h->event_capacity - 1u) % h->event_capacity;
+        if (h->events[last].kind == WM_EVENT_MOTION)
+            flags |= HOSTWIN_MOTION_IN_LAST_MOTION;
+    }
+    if (client_cursor_presentation(h) != 0)
+        flags |= HOSTWIN_MOTION_IN_CURSOR_PRESENTED;
+    if (h->drag_active) flags |= HOSTWIN_MOTION_IN_DRAG_ACTIVE;
+    uint32_t win = 0u;
+    if (!locked && h->session_lock == NULL) {
+        WmwlSurface *ring = wmwl_border_ring_surface_at(h, (int32_t)x, (int32_t)y);
+        win = ring != NULL ? ring->id : window_at(h, (int32_t)x, (int32_t)y);
+        if (win != h->hover_win) flags |= HOSTWIN_MOTION_IN_WIN_CHANGED;
+    }
+    if (h->hover_win != 0u) flags |= HOSTWIN_MOTION_IN_HOVER_NONZERO;
+    if (win != 0u) flags |= HOSTWIN_MOTION_IN_WIN_NONZERO;
+    uint32_t route = wmwl_hostwin_pointer_motion_route(flags);
+    if ((route & HOSTWIN_MOTION_ACT_UPDATE_POINTER) != 0u) {
         h->pointer_x = x;
         h->pointer_y = y;
     }
-    image_capture_pointer_motion(h);
-    idle_activity(h);
+    if ((route & HOSTWIN_MOTION_ACT_IMAGE) != 0u) image_capture_pointer_motion(h);
+    if ((route & HOSTWIN_MOTION_ACT_IDLE) != 0u) idle_activity(h);
     NESTED_DEBUG("motion %.1f,%.1f%s\n", x, y, locked ? " (locked)" : "");
-    if (!locked && h->session_lock == NULL) {
+    if ((route & (HOSTWIN_MOTION_ACT_PUSH_MOTION |
+                  HOSTWIN_MOTION_ACT_COALESCE_MOTION)) != 0u) {
         WmwlEvent ev = event_new(WM_EVENT_MOTION, 0);
         ev.x = (int32_t)x;
         ev.y = (int32_t)y;
         /* Coalesce: if the newest queued event is also a MOTION, overwrite it.
          * The runtime can always re-read the position via pointer_location(). */
-        if (h->ev_head != h->ev_tail) {
+        if ((route & HOSTWIN_MOTION_ACT_COALESCE_MOTION) != 0u) {
             uint32_t last = wmwl_core_event_last_index(h->ev_head, h->event_capacity);
-            if (wmwl_core_event_coalesces(h->events[last].kind, ev.kind) != 0u) {
-                h->events[last] = ev;
-            } else {
-                push_event(h, ev);
-            }
+            h->events[last] = ev;
         } else {
             push_event(h, ev);
         }
-        WmwlSurface *ring = wmwl_border_ring_surface_at(h, (int32_t)x, (int32_t)y);
-        uint32_t win = ring != NULL ? ring->id : window_at(h, (int32_t)x, (int32_t)y);
-        if (win != h->hover_win) {
-            if (h->hover_win != 0) push_event(h, event_new(WM_EVENT_LEAVE, h->hover_win));
-            if (win != 0) push_event(h, event_new(WM_EVENT_ENTER, win));
-            h->hover_win = win;
-        }
     }
-    pointer_focus_update(h, locked ? 0 : 1);
-    if (client_cursor_presentation(h) != 0) mark_dirty(h);
+    if ((route & HOSTWIN_MOTION_ACT_LEAVE) != 0u)
+        push_event(h, event_new(WM_EVENT_LEAVE, h->hover_win));
+    if ((route & HOSTWIN_MOTION_ACT_ENTER) != 0u && win != 0u)
+        push_event(h, event_new(WM_EVENT_ENTER, win));
+    if ((route & HOSTWIN_MOTION_ACT_UPDATE_HOVER) != 0u) h->hover_win = win;
+    pointer_focus_update(h, (route & HOSTWIN_MOTION_ACT_FOCUS_MOVE) != 0u ? 1 : 0);
+    if ((route & HOSTWIN_MOTION_ACT_MARK_DIRTY) != 0u) mark_dirty(h);
     relative_motion_send(h, x - ox, y - oy);
-    if (h->drag_active) drag_motion(h);
+    if ((route & HOSTWIN_MOTION_ACT_DRAG) != 0u) drag_motion(h);
 }
 
 /* Linux evdev button codes reach the WM raw in WmwlEvent.code; Blood maps
@@ -1159,25 +1344,29 @@ void host_pointer_motion(WmwlHost *h, double x, double y) {
  * evdev codes (BTN_LEFT = 0x110). */
 
 void host_pointer_button(WmwlHost *h, uint32_t button, int pressed) {
-    idle_activity(h);
-    if (h->drag_active && !pressed) { drag_drop(h); return; }
+    uint32_t flags = pressed ? HOSTWIN_BUTTON_IN_PRESSED : 0u;
+    if (h->drag_active) flags |= HOSTWIN_BUTTON_IN_DRAG_ACTIVE;
+    if (h->popup_grab != NULL) {
+        flags |= HOSTWIN_BUTTON_IN_POPUP_GRAB;
+        if (pressed) {
+            WmwlSurface *under = surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
+            if (popup_within_grab(h, under)) flags |= HOSTWIN_BUTTON_IN_WITHIN_GRAB;
+        }
+    }
+    if (h->session_lock != NULL) flags |= HOSTWIN_BUTTON_IN_SESSION_LOCK;
+    uint32_t route = wmwl_hostwin_pointer_button_route(flags);
+    if ((route & HOSTWIN_BUTTON_ACT_IDLE) != 0u) idle_activity(h);
+    if ((route & HOSTWIN_BUTTON_ACT_DRAG_DROP) != 0u) { drag_drop(h); return; }
     /* An active popup grab owns the pointer: a press outside its tree
      * dismisses it (and is swallowed, like a menu click), anything else is
      * delivered to the grab's client. */
-    if (h->popup_grab != NULL) {
-        if (pressed) {
-            WmwlSurface *under = surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
-            if (!popup_within_grab(h, under)) {
-                popup_grab_end(h, 1);
-                return;
-            }
-        }
-        pointer_button_send(h, button, pressed);
+    if ((route & HOSTWIN_BUTTON_ACT_POPUP_DISMISS) != 0u) {
+        popup_grab_end(h, 1);
         return;
     }
-    WmwlSurface *ring = wmwl_border_ring_surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
-    uint32_t win = ring != NULL ? ring->id : window_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
-    if (h->session_lock == NULL) {
+    if ((route & HOSTWIN_BUTTON_ACT_WM_EVENT) != 0u) {
+        WmwlSurface *ring = wmwl_border_ring_surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
+        uint32_t win = ring != NULL ? ring->id : window_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
         WmwlEvent ev = event_new(pressed ? WM_EVENT_BUTTON_PRESS : WM_EVENT_BUTTON_RELEASE, win);
         ev.x = (int32_t)h->pointer_x;
         ev.y = (int32_t)h->pointer_y;
@@ -1188,7 +1377,8 @@ void host_pointer_button(WmwlHost *h, uint32_t button, int pressed) {
                      pressed ? "press" : "release", ev.x, ev.y, win);
         push_event(h, ev);
     }
-    pointer_button_send(h, button, pressed);
+    if ((route & HOSTWIN_BUTTON_ACT_POINTER_SEND) != 0u)
+        pointer_button_send(h, button, pressed);
 }
 
 /* --- parent keyboard/pointer listeners --- */
@@ -1433,16 +1623,22 @@ static void host_output_done(void *data, struct wl_output *o) { (void)data; (voi
 /* Use the largest scale on outputs intersecting the nested window. Seed
  * from the first output before mapping. Between leave and enter, retain
  * the previous scale so crossing a gap does not resize the workspace. */
-static void host_refresh_scale(WmwlHost *h) {
-    ParentOutput *output;
+void host_refresh_scale(WmwlHost *h) {
+    WmwlParentOutput *output;
     int32_t factor = 0;
+    int seen = 0;
     wl_list_for_each(output, &h->host_outputs, link) {
-        if (!h->host_surface) { factor = output->scale; break; }
-        if (output->entered && output->scale > factor) factor = output->scale;
+        uint64_t step = wmwl_hostwin_scale_admit(
+            h->host_surface != NULL ? 1u : 0u, seen ? 1u : 0u,
+            output->entered != 0 ? 1u : 0u, output->scale, factor);
+        factor = (int32_t)(uint32_t)step;
+        seen = (int)((step >> 32u) & 1u);
     }
-    if (!factor) return;
-    if (factor * 1000 == h->scale_milli) return;
-    h->scale_milli = factor * 1000;
+    if (factor <= 0) return;
+    uint64_t committed = wmwl_hostwin_scale_commit(h->scale_milli, factor);
+    int32_t next_milli = (int32_t)(uint32_t)committed;
+    if ((committed >> 32u) == 0u) return;
+    h->scale_milli = next_milli;
     h->scale = factor;
     /* fractional-scale clients see the scale in 120ths. */
     fractional_scale_update_all(h);
@@ -1464,24 +1660,33 @@ static void host_refresh_scale(WmwlHost *h) {
     mark_dirty(h);
 }
 
-static void host_output_scale(void *data, struct wl_output *proxy, int32_t factor) {
-    (void)proxy;
-    ParentOutput *output = data;
-    if (factor < 1 || factor > WM_MAX_OUTPUT_SCALE) return;
+void host_parent_output_scale(WmwlParentOutput *output, int32_t factor) {
+    if (output == NULL || output->host == NULL) return;
+    if (wmwl_hostwin_scale_valid(factor) == 0u) return;
     output->scale = factor;
     host_refresh_scale(output->host);
 }
 
+static void host_output_scale(void *data, struct wl_output *proxy, int32_t factor) {
+    (void)proxy;
+    host_parent_output_scale(data, factor);
+}
+
 /* Other users of the same display (e.g. EGL) can bind their own output
- * proxies. Never interpret another listener's user data as ParentOutput. */
-static void host_surface_membership(WmwlHost *h, struct wl_output *proxy, int entered) {
-    ParentOutput *output;
+ * proxies. Never interpret another listener's user data as WmwlParentOutput. */
+void host_parent_output_membership(WmwlHost *h, struct wl_output *proxy, int entered) {
+    if (h == NULL) return;
+    WmwlParentOutput *output;
     wl_list_for_each(output, &h->host_outputs, link) {
         if (output->proxy != proxy) continue;
         output->entered = entered;
         host_refresh_scale(h);
         return;
     }
+}
+
+static void host_surface_membership(WmwlHost *h, struct wl_output *proxy, int entered) {
+    host_parent_output_membership(h, proxy, entered);
 }
 
 static void host_surface_enter(void *data, struct wl_surface *surface, struct wl_output *proxy) {
@@ -1514,26 +1719,30 @@ static const struct wl_output_listener host_output_listener = {
 static void host_seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
     WmwlHost *h = data;
     h->host_seat_caps = caps;
-    int touch = (caps & WL_SEAT_CAPABILITY_TOUCH) != 0;
+    uint32_t plan = wmwl_hostwin_seat_plan(
+        caps, h->host_keyboard != NULL ? 1u : 0u,
+        h->host_pointer != NULL ? 1u : 0u,
+        h->host_touch != NULL ? 1u : 0u);
+    int touch = (plan & HOSTWIN_SEAT_ACT_TOUCH) != 0;
     h->touch_available = touch;
     NESTED_DEBUG("seat capabilities 0x%x (keyboard=%d pointer=%d touch=%d)\n", caps,
                  (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0,
                  (caps & WL_SEAT_CAPABILITY_POINTER) != 0, touch);
-    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && h->host_keyboard == NULL) {
+    if ((plan & HOSTWIN_SEAT_ACT_CREATE_KEYBOARD) != 0u) {
         h->host_keyboard = wl_seat_get_keyboard(seat);
         wl_keyboard_add_listener(h->host_keyboard, &host_keyboard_listener, h);
     }
-    if ((caps & WL_SEAT_CAPABILITY_POINTER) && h->host_pointer == NULL) {
+    if ((plan & HOSTWIN_SEAT_ACT_CREATE_POINTER) != 0u) {
         h->host_pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(h->host_pointer, &host_pointer_listener, h);
     }
-    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && h->host_touch == NULL) {
+    if ((plan & HOSTWIN_SEAT_ACT_CREATE_TOUCH) != 0u) {
         h->host_touch = wl_seat_get_touch(seat);
         wl_touch_add_listener(h->host_touch, &host_touch_listener, h);
     }
-    seat_capabilities_update(h);
-    if (h->host_pointer != NULL) gestures_host_attach(h);
-    tablet_host_attach(h);
+    if ((plan & HOSTWIN_SEAT_ACT_UPDATE_SEAT) != 0u) seat_capabilities_update(h);
+    if ((plan & HOSTWIN_SEAT_ACT_ATTACH_GESTURES) != 0u) gestures_host_attach(h);
+    if ((plan & HOSTWIN_SEAT_ACT_ATTACH_TABLET) != 0u) tablet_host_attach(h);
 }
 
 static void host_seat_name(void *data, struct wl_seat *seat, const char *name) {
@@ -1566,33 +1775,42 @@ static const struct xdg_surface_listener host_xdg_surface_listener = {
     .configure = host_xdg_surface_configure,
 };
 
-static void host_xdg_toplevel_configure(void *data, struct xdg_toplevel *tl, int32_t w, int32_t ht,
-                                       struct wl_array *states) {
-    (void)tl; (void)states;
-    WmwlHost *h = data;
-    int32_t nw = w > 0 ? w : (h->width > 0 ? h->width : 1280);
-    int32_t nh = ht > 0 ? ht : (h->height > 0 ? h->height : 720);
-    if (nw < 64) nw = 64;
-    if (nh < 64) nh = 64;
-    if (nw == h->width && nh == h->height && h->width > 0) return;
-    h->width = nw;
-    h->height = nh;
-    if (h->host_egl_window != NULL) wl_egl_window_resize(h->host_egl_window, nw, nh, 0, 0);
+int host_apply_toplevel_configure(WmwlHost *h, int32_t w, int32_t ht) {
+    if (h == NULL) return 0;
+    HostWinSizePlanC plan;
+    wmwl_hostwin_size_plan(h->width, h->height, w, ht, &plan);
+    if (plan.changed == 0u) return 0;
+    h->width = plan.width;
+    h->height = plan.height;
+    if (h->host_egl_window != NULL)
+        wl_egl_window_resize(h->host_egl_window, h->width, h->height, 0, 0);
     output_send_mode(h);
     xdg_outputs_update(h);
     WmwlEvent ev = event_new(WM_EVENT_RANDR_NOTIFY, 0);
-    ev.w = nw;
-    ev.h = nh;
+    ev.w = h->width;
+    ev.h = h->height;
     push_event(h, ev);
     mark_dirty(h);
+    return 1;
+}
+
+static void host_xdg_toplevel_configure(void *data, struct xdg_toplevel *tl, int32_t w, int32_t ht,
+                                       struct wl_array *states) {
+    (void)tl; (void)states;
+    (void)host_apply_toplevel_configure(data, w, ht);
+}
+
+int host_request_close(WmwlHost *h) {
+    if (h == NULL) return 0;
+    if (wmwl_hostwin_close_step(h->host_closed != 0 ? 1u : 0u) == 0u) return 0;
+    h->host_closed = 1;
+    push_event(h, event_new(WM_EVENT_HOST_CLOSED, 0));
+    return 1;
 }
 
 static void host_xdg_toplevel_close(void *data, struct xdg_toplevel *tl) {
     (void)tl;
-    WmwlHost *h = data;
-    if (h->host_closed) return;
-    h->host_closed = 1;
-    push_event(h, event_new(WM_EVENT_HOST_CLOSED, 0));
+    (void)host_request_close(data);
 }
 
 static void host_xdg_toplevel_configure_bounds(void *data, struct xdg_toplevel *tl, int32_t w, int32_t h) {
@@ -1617,7 +1835,7 @@ static int host_fd_cb(int fd, uint32_t mask, void *data) {
     WmwlHost *h = data;
     if (h->host_display == NULL || h->host_closed) return 0;
     if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
-        host_xdg_toplevel_close(h, NULL);
+        (void)host_request_close(h);
         return 0;
     }
     if (mask & WL_EVENT_READABLE) {
@@ -1749,11 +1967,16 @@ int32_t wmwl_set_cursor(uint64_t handle, uint32_t shape) {
  * 3 XWayland. Bars/unknown ids report 0. */
 int32_t wmwl_window_protocol(uint64_t handle, uint32_t win) {
     WmwlHost *h = host_of(handle);
-    if (h == NULL || win == 0) return 0;
-    if (xwl_win_by_id(h, win) != NULL) return 3;
-    WmwlSurface *s = surface_by_id(h, win);
-    if (s != NULL && s->role == WM_ROLE_TOPLEVEL) return 2;
-    return 0;
+    int xwl_match = 0;
+    WmwlSurface *s = NULL;
+    if (h != NULL && win != 0u) {
+        xwl_match = xwl_win_by_id(h, win) != NULL ? 1 : 0;
+        s = surface_by_id(h, win);
+    }
+    return (int32_t)wmwl_hostwin_window_protocol(
+        h != NULL ? 1u : 0u, win != 0u ? 1u : 0u,
+        xwl_match != 0 ? 1u : 0u, s != NULL ? 1u : 0u,
+        (s != NULL && s->role == WM_ROLE_TOPLEVEL) ? 1u : 0u);
 }
 
 /* --- Blood-callable hooks -------------------------------------------------

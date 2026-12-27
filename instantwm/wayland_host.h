@@ -457,6 +457,18 @@ typedef struct WmwlBuffer WmwlBuffer;
 typedef struct WmwlDataSource WmwlDataSource;
 typedef struct WmwlSessionLock WmwlSessionLock;
 
+/* One parent-compositor output tracked by wayland_hostwin.c. Exposed for the
+ * production membership/scale helpers so native tests can drive them without
+ * a live parent display. */
+typedef struct WmwlParentOutput {
+    struct wl_list link;
+    WmwlHost *host;
+    struct wl_output *proxy;
+    uint32_t name;
+    int32_t scale;
+    int entered;
+} WmwlParentOutput;
+
 typedef struct WmwlShmPool {
     int refs;      /* 1 for the resource + 1 per live buffer */
     void *data;
@@ -1711,6 +1723,11 @@ int32_t wmwl_test_child_env(uint64_t handle);
 
 /* --- wayland_hostwin.c: parent (outer compositor) window side: registry, seat, pointer/keyboard, EGL host surface, cursor --- */
 void host_ensure_cursor(WmwlHost *h);
+void host_refresh_scale(WmwlHost *h);
+void host_parent_output_scale(WmwlParentOutput *output, int32_t factor);
+void host_parent_output_membership(WmwlHost *h, struct wl_output *proxy, int entered);
+int host_apply_toplevel_configure(WmwlHost *h, int32_t w, int32_t ht);
+int host_request_close(WmwlHost *h);
 void host_key(WmwlHost *h, uint32_t evdev, int pressed);
 void host_pointer_motion(WmwlHost *h, double x, double y);
 void host_pointer_button(WmwlHost *h, uint32_t button, int pressed);

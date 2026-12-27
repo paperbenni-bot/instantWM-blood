@@ -203,6 +203,15 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `PointerWarpModel` | Focus/serial/lock gates × coordinate/size patterns (96 states) | Serial history and host pointer storage stay C |
 | `KeyRoutingModel` | Same-target patterns and shortcut-repeat cases (768 states) | Pending key ring, timers, xkb state stay C |
 | `ShortcutInhibitModel` | Surface liveness, inhibitor count, destroy/surface-gone (4 states) | Inhibitor resources and timing stay C |
+| `HostScaleModel` | Parent output membership and scale selection/commit, output scale validation | Two parent outputs, host-surface bit, one scale slot; live proxies/wire sends stay C |
+| `HostWindowModel` | Host configure sizing/clamping/defaults and close | Nine want-size patterns, 64px clamp/default 1280x720/close-once; EGL resize/wire/event queue stay C |
+| `HostWindowProtocolModel` | Window protocol classification lookup precedence | 32 states (5 availability/precedence bits); live XWM/window tables and pointer lookup stay C |
+| `HostSeatModel` | Parent seat capability/device-creation/attach plan | 64 states (3 capability + 3 existing-device bits); `wl_seat` proxies/touch routing stay C |
+| `HostKeyModel` | Host key pre/post event routing gates | 1024 states (8 pre + 2 post bits); XKB/escape lookup, queue/wire sends stay C |
+| `ShortcutRepeatModel` | Shortcut repeat preconditions and action | 4096 states (12 boolean bits); timers/event queue/pending verdict slots stay C |
+| `HostPointerMotionModel` | Pointer motion routing/coalescing/hover actions | 512 states (9 input bits); live focus, hit testing and event queue stay C |
+| `HostPointerButtonModel` | Pointer-button routing | 32 states (5 input bits); surface hit test, grab tree and pointer sends stay C |
+| `HostCursorModel` | Cursor config/effective style precedence, cache-match and client cursor export eligibility | 21 style + 32 cache + 24 export patterns; xcursor I/O, pixels, EGL/dmabuf probes and cursor surfaces stay C |
 | `EventQueueModel` | Push other/motion/deferred key, coalesce motion, pop event/key; reserve growth 2→4, ring wrap, order and drop outcome | Capacities 2/4 and two event kinds; production 1024/2048 growth, u32 overflow drop and pending-key coupling covered by direct/native tests; allocation failure stays C |
 | `ActivationRingModel` | Tick, mint with/without launch, client commit and prune; slot wrap/overwrite, expiry, token formatting and valid mask | Two slots, clock 0..2, symbolic 1 ms TTL, counter/next bounded ≤3; production 64 slots, 5000 ms TTL and 48/128-byte buffers covered by direct/native tests |
 | `ActivationConsumeModel` | Activate by token with/without surface event, push ordinary/active events, expire and prune; single-use consume and launch-id selection | Two fixed live tokens, one-byte launch markers, no live wl_surface; surface fallback, token strings, wire sends and protocol errors stay C/native |
