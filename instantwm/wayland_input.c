@@ -15,6 +15,15 @@ extern uint32_t wmwl_input_keyboard_target(uint32_t locked, uint32_t lock_id,
                                            uint32_t layer_id, uint32_t xwl_id,
                                            uint32_t focused_id);
 
+extern uint64_t wmwl_surface_role_cursor(uint32_t role, uint32_t associated);
+#define SURFACE_ROLE_OK 0u
+#define SURFACE_CURSOR_HAS_XDG_SURFACE 1u
+#define SURFACE_CURSOR_HAS_LAYER_SURFACE 2u
+#define SURFACE_CURSOR_HAS_SUBSURFACE 4u
+#define SURFACE_CURSOR_HAS_INPUT_POPUP 8u
+#define SURFACE_CURSOR_HAS_XDG_TOPLEVEL 16u
+#define SURFACE_CURSOR_HAS_XDG_POPUP 32u
+
 /* ------------------------------------------------------------------------- */
 /* xkb: keymap, state, modifier translation                                    */
 /* ------------------------------------------------------------------------- */
@@ -798,21 +807,23 @@ static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res
     WmwlSurface *s = wl_resource_get_user_data(surface);
     if (s == NULL || s->host != h || s->resource == NULL) return;
     if (surface_client(s) != client) return;
-    if (s->role != WM_ROLE_NONE && s->role != WM_ROLE_CURSOR) {
-        wl_resource_post_error(res, WL_POINTER_ERROR_ROLE,
-                               "surface already has another role");
-        return;
-    }
-    if (s->role == WM_ROLE_NONE && (s->xdg_surface != NULL || s->layer_surface != NULL
-        || s->subsurface_res != NULL || s->input_popup_role || s->xdg_toplevel != NULL
-        || s->xdg_popup != NULL)) {
+    uint32_t associated = 0u;
+    if (s->xdg_surface != NULL) associated |= SURFACE_CURSOR_HAS_XDG_SURFACE;
+    if (s->layer_surface != NULL) associated |= SURFACE_CURSOR_HAS_LAYER_SURFACE;
+    if (s->subsurface_res != NULL) associated |= SURFACE_CURSOR_HAS_SUBSURFACE;
+    if (s->input_popup_role) associated |= SURFACE_CURSOR_HAS_INPUT_POPUP;
+    if (s->xdg_toplevel != NULL) associated |= SURFACE_CURSOR_HAS_XDG_TOPLEVEL;
+    if (s->xdg_popup != NULL) associated |= SURFACE_CURSOR_HAS_XDG_POPUP;
+    uint64_t role_result = wmwl_surface_role_cursor((uint32_t)s->role, associated);
+    uint32_t role_action = (uint32_t)(role_result >> 32u);
+    if (role_action != SURFACE_ROLE_OK) {
         wl_resource_post_error(res, WL_POINTER_ERROR_ROLE,
                                "surface already has another role");
         return;
     }
     /* This request gives the surface the cursor role even when the focus
      * gate below leaves the effective image unchanged. */
-    s->role = WM_ROLE_CURSOR;
+    s->role = (int)(role_result & 0xFFFFFFFFu);
     int is_current = h->client_cursor_mode == 1 && h->client_cursor_surface == s;
     if (!focused && !is_current) return;
     h->client_cursor_mode = 1;

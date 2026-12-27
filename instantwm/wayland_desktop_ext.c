@@ -167,6 +167,14 @@ extern uint32_t wmwl_presentation_feedback_present(int32_t entry_gen, int32_t co
     uint32_t ready, uint32_t waits);
 
 static void foreign_surface_gone(WmwlSurface *s);
+extern uint32_t wmwl_commit_timestamp_error(uint32_t pending, uint32_t tv_nsec);
+extern uint64_t wmwl_commit_timestamp_ns(uint32_t sec_hi, uint32_t sec_lo, uint32_t tv_nsec);
+extern uint32_t wmwl_surface_release_pending_plan(uint32_t pending_detach,
+    uint32_t has_pending, uint32_t pending_same, uint32_t has_buffer);
+#define SURFACE_RELEASE_ACT_DETACH 1u
+#define SURFACE_RELEASE_ACT_SAME 2u
+#define SURFACE_RELEASE_ACT_APPLY 4u
+#define SURFACE_RELEASE_ACT_DROP_OLD 8u
 
 /* ------------------------------------------------------------------------- */
 /* Shared double-buffered surface state                                        */
@@ -269,7 +277,13 @@ void surface_ext_init(WmwlSurface *s) {
 
 /* Apply a held buffer (constraint cleared). */
 static void surface_release_pending(WmwlSurface *s) {
-    if (s->pending_detach) {
+    WmwlBuffer *pending = s->pending_buffer;
+    uint32_t plan = wmwl_surface_release_pending_plan(
+        s->pending_detach ? 1u : 0u,
+        pending != NULL ? 1u : 0u,
+        pending != NULL && pending == s->buffer ? 1u : 0u,
+        s->buffer != NULL ? 1u : 0u);
+    if ((plan & SURFACE_RELEASE_ACT_DETACH) != 0u) {
         s->pending_detach = 0;
         WmwlBuffer *old = s->buffer;
         s->buffer = NULL;
@@ -279,17 +293,19 @@ static void surface_release_pending(WmwlSurface *s) {
         mark_dirty(s->host);
         return;
     }
-    if (s->pending_buffer == NULL) return;
-    WmwlBuffer *b = s->pending_buffer;
-    s->pending_buffer = NULL;
-    if (b == s->buffer) {
+    if (pending == NULL) return;
+    if ((plan & SURFACE_RELEASE_ACT_SAME) != 0u) {
         /* The held commit was a re-attach of the buffer already on screen
          * (attach_same): there is nothing to swap and the buffer keeps its
          * release token for the next present. */
+        s->pending_buffer = NULL;
         mark_dirty(s->host);
         return;
     }
-    if (s->buffer != NULL) {
+    if ((plan & SURFACE_RELEASE_ACT_APPLY) == 0u) return;
+    WmwlBuffer *b = s->pending_buffer;
+    s->pending_buffer = NULL;
+    if ((plan & SURFACE_RELEASE_ACT_DROP_OLD) != 0u && s->buffer != NULL) {
         WmwlBuffer *old = s->buffer;
         s->buffer = NULL;
         buffer_drop_surface_ref(old, s);

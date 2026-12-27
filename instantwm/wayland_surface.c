@@ -31,6 +31,290 @@ typedef struct XdgGeometryState {
 
 _Static_assert(sizeof(XdgGeometryState) == 40, "XdgGeometryState layout");
 extern uint32_t wmwl_xdg_geometry_commit(XdgGeometryState *state);
+/* Surface lifecycle policy is shared with backend/surface_lifecycle.blood.
+ * These layouts mirror the @repr(C) Blood structs field for field. */
+#define SURFACE_ROLE_OK 0u
+#define SURFACE_ROLE_ERR_ALREADY_CONSTRUCTED 1u
+#define SURFACE_ROLE_ERR_INVALID_POSITIONER 2u
+#define SURFACE_ROLE_ERR_INVALID_POPUP_PARENT 3u
+#define SURFACE_ROLE_ERR_BAD_SURFACE 4u
+#define SURFACE_ROLE_ERR_BAD_PARENT 5u
+#define SURFACE_ROLE_ERR_ROLE 6u
+
+#define SURFACE_PEND_ACT_GEOMETRY_INVALID 1u
+#define SURFACE_PEND_ACT_GEOMETRY_LATCHED 2u
+#define SURFACE_PEND_ACT_INPUT_LATCHED 4u
+#define SURFACE_PEND_ACT_OFFSET_CONSUMED 8u
+
+#define SURFACE_APPLY_ACT_POPUP_INIT 1u
+#define SURFACE_APPLY_ACT_POPUP_INSERT 2u
+#define SURFACE_APPLY_ACT_INPUT_SYNC 4u
+#define SURFACE_APPLY_ACT_LAYER_CONFIGURE 8u
+#define SURFACE_APPLY_ACT_LAYER_MAP 16u
+#define SURFACE_APPLY_ACT_LAYER_UNMAP 32u
+#define SURFACE_APPLY_ACT_LOCK_RESIZE 64u
+#define SURFACE_APPLY_ACT_LOCK_DIRTY 128u
+
+#define SURFACE_HOLD_ACT_SWAP 1u
+#define SURFACE_HOLD_ACT_PENDING_DETACH 2u
+#define SURFACE_HOLD_ACT_DROP_HELD 4u
+#define SURFACE_HOLD_ACT_ARM_RELEASE 8u
+
+#define SURFACE_REF_INVALID 0u
+#define SURFACE_REF_PARENT 1u
+#define SURFACE_REF_SIBLING 2u
+
+#define SURFACE_CACHE_ACT_ATTACH 1u
+#define SURFACE_CACHE_ACT_INPUT 2u
+
+#define SURFACE_COMMIT_ACT_CACHE 1u
+#define SURFACE_COMMIT_ACT_APPLY_STAGED 2u
+#define SURFACE_COMMIT_ACT_APPLY_CACHE 4u
+#define SURFACE_COMMIT_ACT_APPLY_NOW 8u
+#define SURFACE_COMMIT_ACT_APPLY_POSITION 16u
+#define SURFACE_COMMIT_ACT_AFTER_APPLIED 32u
+#define SURFACE_COMMIT_ACT_SYNC_ORIGINS 64u
+
+#define SURFACE_TEARDOWN_ACT_CLEAR_CACHE 1u
+#define SURFACE_TEARDOWN_ACT_CLEAR_STAGED 2u
+#define SURFACE_TEARDOWN_ACT_DETACH_BUFFERS 4u
+#define SURFACE_TEARDOWN_ACT_SEND_FRAMES 8u
+#define SURFACE_TEARDOWN_ACT_UNPARENT_CHILDREN 16u
+#define SURFACE_TEARDOWN_ACT_UNLINK_PARENT 32u
+#define SURFACE_TEARDOWN_ACT_CLEAR_LOCK_REF 64u
+
+#define SURFACE_UNPARENT_ACT_UNLINK 1u
+#define SURFACE_UNPARENT_ACT_CLEAR_CACHE 2u
+#define SURFACE_UNPARENT_ACT_CLEAR_STAGED 4u
+
+#define SURFACE_RELEASE_ACT_DETACH 1u
+#define SURFACE_RELEASE_ACT_SAME 2u
+#define SURFACE_RELEASE_ACT_APPLY 4u
+#define SURFACE_RELEASE_ACT_DROP_OLD 8u
+
+typedef struct SurfacePendingState {
+    uint32_t role;
+    uint32_t has_geometry;
+    int32_t geo_x, geo_y, geo_w, geo_h;
+    uint32_t geo_pending_valid;
+    int32_t geo_pending_x, geo_pending_y, geo_pending_w, geo_pending_h;
+    uint32_t input_region_set;
+    uint32_t input_pending;
+    uint32_t input_pending_set;
+    uint32_t input_count;
+    uint32_t input_pending_count;
+    int32_t buffer_transform;
+    uint32_t buffer_transform_pending_valid;
+    int32_t buffer_transform_pending;
+    int32_t buffer_scale;
+    uint32_t buffer_scale_pending_valid;
+    int32_t buffer_scale_pending;
+    uint32_t attach_offset_pending;
+    int32_t attach_offset_x, attach_offset_y;
+} SurfacePendingState;
+
+typedef struct SubsurfaceCacheState {
+    SurfacePendingState pending;
+    uint32_t sub_pending_attach_valid;
+    uint32_t sub_cached_valid;
+    uint32_t sub_cached_buffer_set;
+    uint32_t sub_cached_geometry_valid;
+    int32_t sub_cached_geo_x, sub_cached_geo_y, sub_cached_geo_w, sub_cached_geo_h;
+    uint32_t sub_cached_input_valid;
+    uint32_t sub_cached_input_set;
+    uint32_t sub_cached_input_count;
+    uint32_t sub_cached_transform_valid;
+    int32_t sub_cached_transform;
+    uint32_t sub_cached_scale_valid;
+    int32_t sub_cached_scale;
+    uint32_t sub_cached_offset_valid;
+    int32_t sub_cached_offset_x, sub_cached_offset_y;
+    uint32_t fifo_wait_pending;
+    uint32_t sub_position_pending;
+    int32_t sub_x, sub_y;
+    int32_t sub_pending_x, sub_pending_y;
+} SubsurfaceCacheState;
+
+typedef struct SurfacePoint {
+    int32_t x, y;
+} SurfacePoint;
+
+typedef struct SubsurfacePlacePlan {
+    uint32_t valid;
+    int32_t pos;
+    uint32_t below_parent;
+} SubsurfacePlacePlan;
+
+_Static_assert(sizeof(SurfacePendingState) == 100, "SurfacePendingState layout");
+_Static_assert(sizeof(SubsurfaceCacheState) == 196, "SubsurfaceCacheState layout");
+_Static_assert(sizeof(SurfacePoint) == 8, "SurfacePoint layout");
+_Static_assert(sizeof(SubsurfacePlacePlan) == 12, "SubsurfacePlacePlan layout");
+
+extern uint64_t wmwl_surface_role_xdg(uint32_t role, uint32_t has_xdg_surface);
+extern uint64_t wmwl_surface_role_toplevel(uint32_t role);
+extern uint64_t wmwl_surface_role_popup(uint32_t role, uint32_t positioner_ok, uint32_t parent_role);
+extern uint64_t wmwl_surface_role_subsurface(uint32_t role, uint32_t has_subsurface_res, uint32_t parent_cycle);
+extern uint64_t wmwl_surface_role_input_popup(uint32_t role, uint32_t input_popup_role, uint32_t same_client);
+extern uint64_t wmwl_surface_role_cursor(uint32_t role, uint32_t associated);
+
+extern uint32_t wmwl_surface_pending_geometry(SurfacePendingState *state, int32_t x, int32_t y, int32_t w, int32_t h);
+extern uint32_t wmwl_surface_pending_input(SurfacePendingState *state, uint32_t has_region, uint32_t count);
+extern uint32_t wmwl_surface_pending_transform(SurfacePendingState *state, int32_t transform);
+extern uint32_t wmwl_surface_pending_scale(SurfacePendingState *state, int32_t scale);
+extern uint32_t wmwl_surface_pending_offset(SurfacePendingState *state, int32_t x, int32_t y);
+extern uint32_t wmwl_surface_pending_commit(SurfacePendingState *state);
+
+extern int32_t wmwl_surface_logical_size(uint32_t has_geometry, int32_t geo, int32_t buffer_len, int32_t scale, int32_t fallback);
+extern uint32_t wmwl_surface_transform_swaps(int32_t transform);
+extern int32_t wmwl_surface_scale_factor(int32_t scale);
+
+extern int32_t wmwl_layer_clamp_coord(int64_t value);
+extern int32_t wmwl_layer_resolved_size(int32_t total, int32_t margin_a, int32_t margin_b);
+extern void wmwl_surface_layer_place(int32_t output_w, int32_t output_h, int32_t w, int32_t h,
+                                     uint32_t anchor, int32_t margin_top, int32_t margin_right,
+                                     int32_t margin_bottom, int32_t margin_left, SurfacePoint *out);
+extern void wmwl_surface_layer_resolve(int32_t output_w, int32_t output_h, int32_t want_w,
+                                       int32_t want_h, uint32_t anchor, int32_t margin_top,
+                                       int32_t margin_right, int32_t margin_bottom,
+                                       int32_t margin_left, SurfacePoint *out);
+
+extern uint64_t wmwl_surface_popup_apply_plan(uint32_t ever_committed, uint32_t has_xdg_popup,
+                                              uint32_t has_xdg_surface, uint32_t buffer_present,
+                                              uint32_t configured, uint32_t listed,
+                                              uint32_t input_popup);
+extern uint32_t wmwl_surface_layer_apply_plan(uint32_t layer_configured, uint32_t buffer_present,
+                                              uint32_t layer_mapped);
+extern uint32_t wmwl_surface_lock_apply_plan(uint32_t buffer_present);
+
+extern void wmwl_subsurface_place_plan(uint32_t ref_kind, int32_t ref_idx, uint32_t ref_below,
+                                       int32_t pending_below, uint32_t above,
+                                       SubsurfacePlacePlan *out);
+extern uint32_t wmwl_subsurface_effective_sync(uint32_t role, uint32_t self_sync,
+                                               uint32_t parent_effective_sync);
+extern uint32_t wmwl_subsurface_child_flush(uint32_t parent_effective_sync, uint32_t child_sync);
+extern int32_t wmwl_subsurface_below_clamp(int32_t pending_below, int32_t count);
+extern uint32_t wmwl_subsurface_position_commit(uint32_t pending, int32_t pending_x,
+                                                int32_t pending_y, int32_t cur_x, int32_t cur_y,
+                                                SurfacePoint *out);
+extern uint32_t wmwl_subsurface_commit_plan(uint32_t role, uint32_t effective_sync,
+                                            uint32_t pending_attach_valid, uint32_t cached_valid);
+extern uint32_t wmwl_subsurface_cache_record(SubsurfaceCacheState *state);
+extern uint32_t wmwl_subsurface_cache_load(SubsurfaceCacheState *state);
+extern uint32_t wmwl_surface_commit_hold_plan(uint32_t attach_pending, uint32_t attach_same,
+                                              uint32_t ext_hold, uint32_t has_buffer,
+                                              uint32_t has_held);
+extern uint32_t wmwl_surface_release_pending_plan(uint32_t pending_detach, uint32_t has_pending,
+                                                  uint32_t pending_same, uint32_t has_buffer);
+extern uint32_t wmwl_surface_teardown_plan(uint32_t has_cached, uint32_t has_staged,
+                                           uint32_t has_buffers, uint32_t has_frame_callbacks,
+                                           uint32_t has_children, uint32_t has_parent,
+                                           uint32_t has_lock_ref);
+extern uint32_t wmwl_surface_destroy_emit(uint32_t map_requested, uint32_t destroy_emitted);
+extern uint32_t wmwl_subsurface_unparent_plan(uint32_t parented, uint32_t has_cached,
+                                              uint32_t has_staged);
+
+int surface_stage_geometry(WmwlSurface *s, int32_t x, int32_t y, int32_t w, int32_t h);
+void surface_layer_resolve_size(WmwlSurface *s);
+void layer_surface_place(WmwlSurface *s);
+
+static SurfacePendingState surface_pending_read(const WmwlSurface *s) {
+    SurfacePendingState st;
+    memset(&st, 0, sizeof st);
+    st.role = (uint32_t)s->role;
+    st.has_geometry = s->has_geometry ? 1u : 0u;
+    st.geo_x = s->geo_x; st.geo_y = s->geo_y; st.geo_w = s->geo_w; st.geo_h = s->geo_h;
+    st.geo_pending_valid = s->geo_pending_valid ? 1u : 0u;
+    st.geo_pending_x = s->geo_pending_x; st.geo_pending_y = s->geo_pending_y;
+    st.geo_pending_w = s->geo_pending_w; st.geo_pending_h = s->geo_pending_h;
+    st.input_region_set = s->input_region_set ? 1u : 0u;
+    st.input_pending = s->input_pending ? 1u : 0u;
+    st.input_pending_set = s->input_pending_set ? 1u : 0u;
+    st.input_count = s->input_count > 0 ? (uint32_t)s->input_count : 0u;
+    st.input_pending_count = s->input_pending_count > 0 ? (uint32_t)s->input_pending_count : 0u;
+    st.buffer_transform = s->buffer_transform;
+    st.buffer_transform_pending_valid = s->buffer_transform_pending_valid ? 1u : 0u;
+    st.buffer_transform_pending = s->buffer_transform_pending;
+    st.buffer_scale = s->buffer_scale;
+    st.buffer_scale_pending_valid = s->buffer_scale_pending_valid ? 1u : 0u;
+    st.buffer_scale_pending = s->buffer_scale_pending;
+    st.attach_offset_pending = s->attach_offset_pending ? 1u : 0u;
+    st.attach_offset_x = s->attach_offset_x;
+    st.attach_offset_y = s->attach_offset_y;
+    return st;
+}
+
+static void surface_pending_write(WmwlSurface *s, const SurfacePendingState *st) {
+    s->has_geometry = st->has_geometry != 0u ? 1 : 0;
+    s->geo_x = st->geo_x; s->geo_y = st->geo_y; s->geo_w = st->geo_w; s->geo_h = st->geo_h;
+    s->geo_pending_valid = st->geo_pending_valid != 0u ? 1 : 0;
+    s->geo_pending_x = st->geo_pending_x; s->geo_pending_y = st->geo_pending_y;
+    s->geo_pending_w = st->geo_pending_w; s->geo_pending_h = st->geo_pending_h;
+    s->input_region_set = st->input_region_set != 0u ? 1 : 0;
+    s->input_pending = st->input_pending != 0u ? 1 : 0;
+    s->input_pending_set = st->input_pending_set != 0u ? 1 : 0;
+    s->input_count = (int)st->input_count;
+    s->input_pending_count = (int)st->input_pending_count;
+    s->buffer_transform = st->buffer_transform;
+    s->buffer_transform_pending_valid = st->buffer_transform_pending_valid != 0u ? 1 : 0;
+    s->buffer_transform_pending = st->buffer_transform_pending;
+    s->buffer_scale = st->buffer_scale;
+    s->buffer_scale_pending_valid = st->buffer_scale_pending_valid != 0u ? 1 : 0;
+    s->buffer_scale_pending = st->buffer_scale_pending;
+    s->attach_offset_pending = st->attach_offset_pending != 0u ? 1 : 0;
+    s->attach_offset_x = st->attach_offset_x;
+    s->attach_offset_y = st->attach_offset_y;
+}
+
+static SubsurfaceCacheState subsurface_cache_read(const WmwlSurface *s) {
+    SubsurfaceCacheState st;
+    memset(&st, 0, sizeof st);
+    st.pending = surface_pending_read(s);
+    st.sub_pending_attach_valid = s->sub_pending_attach_valid ? 1u : 0u;
+    st.sub_cached_valid = s->sub_cached_valid ? 1u : 0u;
+    st.sub_cached_buffer_set = s->sub_cached_buffer_set ? 1u : 0u;
+    st.sub_cached_geometry_valid = s->sub_cached_geometry_valid ? 1u : 0u;
+    st.sub_cached_geo_x = s->sub_cached_geo_x; st.sub_cached_geo_y = s->sub_cached_geo_y;
+    st.sub_cached_geo_w = s->sub_cached_geo_w; st.sub_cached_geo_h = s->sub_cached_geo_h;
+    st.sub_cached_input_valid = s->sub_cached_input_valid ? 1u : 0u;
+    st.sub_cached_input_set = s->sub_cached_input_set ? 1u : 0u;
+    st.sub_cached_input_count = s->sub_cached_input_count > 0 ? (uint32_t)s->sub_cached_input_count : 0u;
+    st.sub_cached_transform_valid = s->sub_cached_transform_valid ? 1u : 0u;
+    st.sub_cached_transform = s->sub_cached_transform;
+    st.sub_cached_scale_valid = s->sub_cached_scale_valid ? 1u : 0u;
+    st.sub_cached_scale = s->sub_cached_scale;
+    st.sub_cached_offset_valid = s->sub_cached_offset_valid ? 1u : 0u;
+    st.sub_cached_offset_x = s->sub_cached_offset_x;
+    st.sub_cached_offset_y = s->sub_cached_offset_y;
+    st.fifo_wait_pending = s->fifo_wait_pending ? 1u : 0u;
+    st.sub_position_pending = s->sub_position_pending ? 1u : 0u;
+    st.sub_x = s->sub_x; st.sub_y = s->sub_y;
+    st.sub_pending_x = s->sub_pending_x; st.sub_pending_y = s->sub_pending_y;
+    return st;
+}
+
+static void subsurface_cache_write(WmwlSurface *s, const SubsurfaceCacheState *st) {
+    surface_pending_write(s, &st->pending);
+    s->sub_pending_attach_valid = st->sub_pending_attach_valid != 0u ? 1 : 0;
+    s->sub_cached_valid = st->sub_cached_valid != 0u ? 1 : 0;
+    s->sub_cached_buffer_set = st->sub_cached_buffer_set != 0u ? 1 : 0;
+    s->sub_cached_geometry_valid = st->sub_cached_geometry_valid != 0u ? 1 : 0;
+    s->sub_cached_geo_x = st->sub_cached_geo_x; s->sub_cached_geo_y = st->sub_cached_geo_y;
+    s->sub_cached_geo_w = st->sub_cached_geo_w; s->sub_cached_geo_h = st->sub_cached_geo_h;
+    s->sub_cached_input_valid = st->sub_cached_input_valid != 0u ? 1 : 0;
+    s->sub_cached_input_set = st->sub_cached_input_set != 0u ? 1 : 0;
+    s->sub_cached_input_count = (int)st->sub_cached_input_count;
+    s->sub_cached_transform_valid = st->sub_cached_transform_valid != 0u ? 1 : 0;
+    s->sub_cached_transform = st->sub_cached_transform;
+    s->sub_cached_scale_valid = st->sub_cached_scale_valid != 0u ? 1 : 0;
+    s->sub_cached_scale = st->sub_cached_scale;
+    s->sub_cached_offset_valid = st->sub_cached_offset_valid != 0u ? 1 : 0;
+    s->sub_cached_offset_x = st->sub_cached_offset_x;
+    s->sub_cached_offset_y = st->sub_cached_offset_y;
+    s->fifo_wait_pending = st->fifo_wait_pending != 0u ? 1 : 0;
+    s->sub_position_pending = st->sub_position_pending != 0u ? 1 : 0;
+    s->sub_x = st->sub_x; s->sub_y = st->sub_y;
+    s->sub_pending_x = st->sub_pending_x; s->sub_pending_y = st->sub_pending_y;
+}
 typedef struct WmwlFrameCallback {
     struct wl_list link;
     struct wl_resource *resource;
@@ -101,8 +385,10 @@ void focus_clear_if(WmwlHost *h, WmwlSurface *s) {
 }
 
 void surface_emit_destroy(WmwlSurface *s) {
-    if (s->map_requested && !s->destroy_emitted) {
-        s->destroy_emitted = 1;
+    uint32_t plan = wmwl_surface_destroy_emit(
+        s->map_requested ? 1u : 0u, s->destroy_emitted ? 1u : 0u);
+    s->destroy_emitted = (plan & 1u) != 0u ? 1 : 0;
+    if ((plan & 2u) != 0u) {
         push_event(s->host, event_new(WM_EVENT_DESTROY_NOTIFY, s->id));
     }
 }
@@ -179,11 +465,13 @@ static WmwlRegionRect *input_region_copy(WmwlRegion *r, int *out_count) {
  * synchronized when its own mode is synchronized, or when its parent is a
  * synchronized subsurface (the main surface is always desynchronized). */
 int surface_effectively_sync(WmwlSurface *s) {
+    uint32_t effective = 0u;
     while (s != NULL && s->role == WM_ROLE_SUBSURFACE) {
-        if (s->sub_sync_mode) return 1;
+        effective = wmwl_subsurface_effective_sync(
+            (uint32_t)s->role, s->sub_sync_mode ? 1u : 0u, effective);
         s = s->parent;
     }
-    return 0;
+    return effective != 0u ? 1 : 0;
 }
 
 /* Global buffer origin of a surface (see wayland_host.h). Subsurfaces have no
@@ -310,19 +598,72 @@ static void subsurface_unlink_from_parent(WmwlSurface *s) {
     s->parent = NULL;
 }
 
+static int surface_has_cached_state(const WmwlSurface *s) {
+    return s->sub_cached_valid || s->sub_cached_buffer_set || s->sub_cached_buffer != NULL
+        || s->sub_cached_input_rects != NULL || s->sub_cached_input_valid
+        || s->sub_cached_input_set || s->sub_cached_input_count
+        || s->sub_cached_geometry_valid || s->sub_cached_transform_valid
+        || s->sub_cached_scale_valid || s->sub_cached_offset_valid
+        || s->sub_cached_vp_reset || s->sub_cached_vp_src || s->sub_cached_vp_dst
+        || s->sub_cached_vp_psrc_valid || s->sub_cached_vp_pdst_valid
+        || s->sub_cached_alpha_pending || s->sub_cached_content_pending
+        || s->sub_cached_fifo_set || s->sub_cached_deadline != 0u;
+}
+
+static int surface_has_staged_attach(const WmwlSurface *s) {
+    return s->sub_pending_attach_valid || s->sub_pending_attach_buffer != NULL;
+}
+
+static int surface_has_buffers(const WmwlSurface *s) {
+    return s->buffer != NULL || s->held_prev != NULL || s->pending_buffer != NULL
+        || s->drawable;
+}
+
+static int surface_has_children(WmwlHost *h, WmwlSurface *parent) {
+    if (h == NULL || parent == NULL) return 0;
+    WmwlSurface *it;
+    wl_list_for_each(it, &h->surfaces, link) {
+        if (it != parent && it->parent == parent) return 1;
+    }
+    return 0;
+}
+
+static int surface_has_lock_ref(WmwlHost *h, WmwlSurface *s) {
+    if (h == NULL || s == NULL || h->session_lock == NULL) return 0;
+    WmwlLockSurface *ls;
+    wl_list_for_each(ls, &h->session_lock->surfaces, link) {
+        if (ls->surface == s) return 1;
+    }
+    return 0;
+}
+
 static void subsurface_unparent_children(WmwlHost *h, WmwlSurface *parent) {
     if (h == NULL || parent == NULL) return;
     WmwlSurface *it;
     wl_list_for_each(it, &h->surfaces, link) {
         if (it == parent || it->parent != parent) continue;
-        subsurface_unlink_from_parent(it);
-        subsurface_clear_cached(it);
-        subsurface_clear_staged_attach(it);
+        uint32_t plan = wmwl_subsurface_unparent_plan(
+            1u, surface_has_cached_state(it) ? 1u : 0u,
+            surface_has_staged_attach(it) ? 1u : 0u);
+        if ((plan & SURFACE_UNPARENT_ACT_UNLINK) != 0u)
+            subsurface_unlink_from_parent(it);
+        if ((plan & SURFACE_UNPARENT_ACT_CLEAR_CACHE) != 0u)
+            subsurface_clear_cached(it);
+        if ((plan & SURFACE_UNPARENT_ACT_CLEAR_STAGED) != 0u)
+            subsurface_clear_staged_attach(it);
     }
 }
 
 static void surface_free(WmwlSurface *s) {
     WmwlHost *h = s->host;
+    uint32_t teardown_plan = wmwl_surface_teardown_plan(
+        surface_has_cached_state(s) ? 1u : 0u,
+        surface_has_staged_attach(s) ? 1u : 0u,
+        surface_has_buffers(s) ? 1u : 0u,
+        !wl_list_empty(&s->frame_callbacks) ? 1u : 0u,
+        surface_has_children(h, s) ? 1u : 0u,
+        s->parent != NULL ? 1u : 0u,
+        surface_has_lock_ref(h, s) ? 1u : 0u);
     NESTED_DEBUG("surface destroy id=%u role=%d\n", (unsigned)s->id, s->role);
     xwl_surface_gone(h, s);
     sync_surface_reset(s);
@@ -358,15 +699,22 @@ static void surface_free(WmwlSurface *s) {
         mark_dirty(h);
         image_capture_cursor_changed(h);
     }
-    subsurface_clear_cached(s);
-    subsurface_clear_staged_attach(s);
-    surface_detach_buffer(s);
-    surface_send_frame_done(s, now_ms());
-    subsurface_unparent_children(h, s);
-    subsurface_unlink_from_parent(s);
+    if ((teardown_plan & SURFACE_TEARDOWN_ACT_CLEAR_CACHE) != 0u)
+        subsurface_clear_cached(s);
+    if ((teardown_plan & SURFACE_TEARDOWN_ACT_CLEAR_STAGED) != 0u)
+        subsurface_clear_staged_attach(s);
+    if ((teardown_plan & SURFACE_TEARDOWN_ACT_DETACH_BUFFERS) != 0u)
+        surface_detach_buffer(s);
+    if ((teardown_plan & SURFACE_TEARDOWN_ACT_SEND_FRAMES) != 0u)
+        surface_send_frame_done(s, now_ms());
+    if ((teardown_plan & SURFACE_TEARDOWN_ACT_UNPARENT_CHILDREN) != 0u)
+        subsurface_unparent_children(h, s);
+    if ((teardown_plan & SURFACE_TEARDOWN_ACT_UNLINK_PARENT) != 0u)
+        subsurface_unlink_from_parent(s);
     /* Lock surfaces outlive their wl_surface; forget the back pointer so
      * their destructor cannot touch freed memory. */
-    if (h->session_lock != NULL) {
+    if ((teardown_plan & SURFACE_TEARDOWN_ACT_CLEAR_LOCK_REF) != 0u &&
+        h->session_lock != NULL) {
         WmwlLockSurface *ls;
         wl_list_for_each(ls, &h->session_lock->surfaces, link) {
             if (ls->surface == s) ls->surface = NULL;
@@ -463,9 +811,9 @@ static void surface_attach_req(struct wl_client *client, struct wl_resource *res
             return;
         }
     } else if (x != 0 || y != 0) {
-        s->attach_offset_pending = 1;
-        s->attach_offset_x = x;
-        s->attach_offset_y = y;
+        SurfacePendingState st = surface_pending_read(s);
+        (void)wmwl_surface_pending_offset(&st, x, y);
+        surface_pending_write(s, &st);
     }
     if (s->role == WM_ROLE_SUBSURFACE) {
         /* Subsurface attaches are cached per commit: synchronized surfaces
@@ -522,15 +870,20 @@ static void surface_set_input_region(struct wl_client *client, struct wl_resourc
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
     input_region_free(&s->input_pending_rects, &s->input_pending_count);
-    s->input_pending = 1;
-    if (region == NULL) {
-        /* NULL restores the default (infinite) input region. */
-        s->input_pending_set = 0;
-        return;
+    int has_region = region != NULL;
+    WmwlRegionRect *copy = NULL;
+    int copy_count = 0;
+    if (has_region) {
+        WmwlRegion *r = region_of(region);
+        copy = input_region_copy(r, &copy_count);
     }
-    s->input_pending_set = 1;
-    WmwlRegion *r = region_of(region);
-    s->input_pending_rects = input_region_copy(r, &s->input_pending_count);
+    SurfacePendingState st = surface_pending_read(s);
+    (void)wmwl_surface_pending_input(
+        &st, has_region ? 1u : 0u,
+        copy_count > 0 ? (uint32_t)copy_count : 0u);
+    surface_pending_write(s, &st);
+    s->input_pending_rects = copy;
+    s->input_pending_count = copy_count;
 }
 
 static void surface_set_buffer_transform(struct wl_client *client, struct wl_resource *res, int32_t transform) {
@@ -541,28 +894,18 @@ static void surface_set_buffer_transform(struct wl_client *client, struct wl_res
      * committed value so preferred_buffer_transform and future rotation
      * work agree; out-of-range enum values are ignored. Subsurfaces stage it
      * as double-buffered commit state (cached while synchronized). */
-    if (transform >= 0 && transform <= 7) {
-        if (s->role == WM_ROLE_SUBSURFACE) {
-            s->buffer_transform_pending_valid = 1;
-            s->buffer_transform_pending = transform;
-        } else {
-            s->buffer_transform = transform;
-        }
-    }
+    SurfacePendingState st = surface_pending_read(s);
+    (void)wmwl_surface_pending_transform(&st, transform);
+    surface_pending_write(s, &st);
 }
 
 static void surface_set_buffer_scale(struct wl_client *client, struct wl_resource *res, int32_t scale) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
-    if (scale < 1) scale = 1;
-    if (scale > 65536) scale = 65536;
-    if (s->role == WM_ROLE_SUBSURFACE) {
-        s->buffer_scale_pending_valid = 1;
-        s->buffer_scale_pending = scale;
-    } else {
-        s->buffer_scale = scale;
-    }
+    SurfacePendingState st = surface_pending_read(s);
+    (void)wmwl_surface_pending_scale(&st, scale);
+    surface_pending_write(s, &st);
 }
 
 /* Committed input region test in surface-local coordinates. */
@@ -606,9 +949,18 @@ static void surface_offset(struct wl_client *client, struct wl_resource *res, in
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
-    s->attach_offset_pending = 1;
-    s->attach_offset_x = x;
-    s->attach_offset_y = y;
+    SurfacePendingState st = surface_pending_read(s);
+    (void)wmwl_surface_pending_offset(&st, x, y);
+    surface_pending_write(s, &st);
+}
+
+/* Geometry staging shared with wayland_xdg.c; returns 0 for invalid sizes. */
+int surface_stage_geometry(WmwlSurface *s, int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (s == NULL) return 0;
+    SurfacePendingState st = surface_pending_read(s);
+    uint32_t plan = wmwl_surface_pending_geometry(&st, x, y, w, h);
+    surface_pending_write(s, &st);
+    return (plan & SURFACE_PEND_ACT_GEOMETRY_INVALID) == 0u ? 1 : 0;
 }
 
 void layer_surface_configure_send(WmwlSurface *s) {
@@ -685,20 +1037,15 @@ int surface_consume_configure_serial(WmwlSurface *s, uint32_t serial) {
 }
 
 int32_t layer_clamp_coord(int64_t value) {
-    if (value > (int64_t)INT32_MAX) return INT32_MAX;
-    if (value < (int64_t)INT32_MIN) return INT32_MIN;
-    return (int32_t)value;
+    return wmwl_layer_clamp_coord(value);
 }
 
 int32_t layer_resolved_size(int32_t total, int32_t margin_a, int32_t margin_b) {
-    int64_t v = (int64_t)total - (int64_t)margin_a - (int64_t)margin_b;
-    if (v > (int64_t)INT32_MAX) return INT32_MAX;
-    if (v < 1) return 1;
-    return (int32_t)v;
+    return wmwl_layer_resolved_size(total, margin_a, margin_b);
 }
 
 /* Buffer pixels -> logical surface coordinates (wl_surface.buffer_scale). */
-int32_t surface_scale(WmwlSurface *s) { return s->buffer_scale > 0 ? s->buffer_scale : 1; }
+int32_t surface_scale(WmwlSurface *s) { return wmwl_surface_scale_factor(s->buffer_scale); }
 /* Window geometry origin in surface coordinates: where the buffer's (0,0)
  * sits relative to the window's top-left. Without geometry it is the buffer
  * origin itself. */
@@ -710,15 +1057,8 @@ int32_t surface_geo_y(WmwlSurface *s) { return s->has_geometry ? s->geo_y : 0; }
  * wayland.blood over a grid. */
 static int32_t wm_logical_size(int has_geometry, int32_t geo, int32_t buffer_len,
                                int32_t scale, int32_t fallback) {
-    if (has_geometry && geo > 0) return geo;
-    int32_t sc = scale > 0 ? scale : 1;
-    if (buffer_len > 0) {
-        int32_t logical = buffer_len / sc;
-        /* A buffer scale larger than the buffer must not collapse the
-         * surface to zero size (the WM would track a 0x0 client). */
-        return logical > 0 ? logical : 1;
-    }
-    return fallback > 0 ? fallback : 1;
+    return wmwl_surface_logical_size(
+        has_geometry != 0 ? 1u : 0u, geo, buffer_len, scale, fallback);
 }
 /* 90/270 and flipped 90/270 buffer transforms swap the buffer's axes. The
  * transformed buffer size is the surface content size in logical coordinates
@@ -726,7 +1066,7 @@ static int32_t wm_logical_size(int has_geometry, int32_t geo, int32_t buffer_len
  * explicit window geometry already lives in that transformed space. Mirrors
  * surface_content_size in wayland_render.c. */
 static int surface_buffer_transform_swaps(int32_t transform) {
-    return transform == 1 || transform == 3 || transform == 5 || transform == 7;
+    return wmwl_surface_transform_swaps(transform) != 0u;
 }
 int32_t surface_logical_w(WmwlSurface *s) {
     int swaps = surface_buffer_transform_swaps(s->buffer_transform);
@@ -739,22 +1079,29 @@ int32_t surface_logical_h(WmwlSurface *s) {
     return wm_logical_size(s->has_geometry, s->geo_h, len, surface_scale(s), s->sh);
 }
 
-static void layer_surface_place(WmwlSurface *s) {    WmwlHost *h = s->host;
-    int32_t w = s->sw > 0 ? s->sw : (h->width > 0 ? h->width : 1);
-    int32_t ht = s->sh > 0 ? s->sh : (h->height > 0 ? h->height : 1);
-    int64_t x;
-    /* anchor bits: top=1, bottom=2, left=4, right=8 (wlr protocol) */
-    if ((s->anchor & 4u) && (s->anchor & 8u)) x = s->margin_left;
-    else if (s->anchor & 8u) x = (int64_t)h->width - w - s->margin_right;
-    else if (s->anchor & 4u) x = s->margin_left;
-    else x = ((int64_t)h->width - w) / 2;
-    int64_t y;
-    if ((s->anchor & 1u) && (s->anchor & 2u)) y = s->margin_top;
-    else if (s->anchor & 2u) y = (int64_t)h->height - ht - s->margin_bottom;
-    else if (s->anchor & 1u) y = s->margin_top;
-    else y = ((int64_t)h->height - ht) / 2;
-    s->sx = layer_clamp_coord(x);
-    s->sy = layer_clamp_coord(y);
+void layer_surface_place(WmwlSurface *s) {
+    WmwlHost *h = s->host;
+    SurfacePoint p;
+    p.x = s->sx;
+    p.y = s->sy;
+    wmwl_surface_layer_place(
+        h->width, h->height, s->sw, s->sh, s->anchor,
+        s->margin_top, s->margin_right, s->margin_bottom, s->margin_left, &p);
+    s->sx = p.x;
+    s->sy = p.y;
+}
+
+/* Resolve a layer surface's configured logical size through Blood. */
+void surface_layer_resolve_size(WmwlSurface *s) {
+    WmwlHost *h = s->host;
+    SurfacePoint sz;
+    sz.x = s->sw;
+    sz.y = s->sh;
+    wmwl_surface_layer_resolve(
+        h->width, h->height, s->sw, s->sh, s->anchor,
+        s->margin_top, s->margin_right, s->margin_bottom, s->margin_left, &sz);
+    s->sw = sz.x;
+    s->sh = sz.y;
 }
 
 /* Root and synchronized child attaches share one staging path. A second
@@ -860,22 +1207,36 @@ void surface_apply_role(WmwlSurface *s, int attached) {
         if (s->input_popup_role) {
             /* Input-method popup: compositor-positioned at the focused text
              * input's cursor rectangle; shown iff the input method is active. */
-            if (s->buffer != NULL) {
-                s->sw = surface_logical_w(s);
-                s->sh = surface_logical_h(s);
-            }
-            text_input_popup_sync_surface(h, s);
-        } else {
-            if (!s->ever_committed) {
-                s->ever_committed = 1;
-                if (s->xdg_popup != NULL && s->xdg_surface != NULL) {
-                    popup_place(s);
-                    popup_configure_send(s);
+            uint64_t plan = wmwl_surface_popup_apply_plan(
+                s->ever_committed ? 1u : 0u,
+                s->xdg_popup != NULL ? 1u : 0u,
+                s->xdg_surface != NULL ? 1u : 0u,
+                s->buffer != NULL ? 1u : 0u,
+                s->configured ? 1u : 0u,
+                !wl_list_empty(&s->link_popup) ? 1u : 0u, 1u);
+            uint32_t actions = (uint32_t)(plan & 0xFFFFFFFFu);
+            if ((actions & SURFACE_APPLY_ACT_INPUT_SYNC) != 0u) {
+                if (s->buffer != NULL) {
+                    s->sw = surface_logical_w(s);
+                    s->sh = surface_logical_h(s);
                 }
+                text_input_popup_sync_surface(h, s);
             }
-            if (s->buffer != NULL && !wl_list_empty(&s->link_popup)) {
-                /* already mapped */
-            } else if (s->buffer != NULL && s->configured) {
+        } else {
+            uint64_t plan = wmwl_surface_popup_apply_plan(
+                s->ever_committed ? 1u : 0u,
+                s->xdg_popup != NULL ? 1u : 0u,
+                s->xdg_surface != NULL ? 1u : 0u,
+                s->buffer != NULL ? 1u : 0u,
+                s->configured ? 1u : 0u,
+                !wl_list_empty(&s->link_popup) ? 1u : 0u, 0u);
+            uint32_t actions = (uint32_t)(plan & 0xFFFFFFFFu);
+            s->ever_committed = ((plan >> 32u) & 1ull) != 0ull ? 1 : 0;
+            if ((actions & SURFACE_APPLY_ACT_POPUP_INIT) != 0u) {
+                popup_place(s);
+                popup_configure_send(s);
+            }
+            if ((actions & SURFACE_APPLY_ACT_POPUP_INSERT) != 0u) {
                 /* Append: a child popup is created after its parent, so it draws
                  * on top (hit testing walks the list backwards). */
                 wl_list_insert(h->popups.prev, &s->link_popup);
@@ -884,37 +1245,29 @@ void surface_apply_role(WmwlSurface *s, int attached) {
     } else if (s->role == WM_ROLE_LOCK) {
         /* Lock surfaces are positioned by the compositor and drawn instead of
          * the normal scene while the session is locked. */
-        if (s->buffer != NULL) {
+        uint32_t actions = wmwl_surface_lock_apply_plan(
+            s->buffer != NULL ? 1u : 0u);
+        if ((actions & SURFACE_APPLY_ACT_LOCK_RESIZE) != 0u &&
+            s->buffer != NULL) {
             s->sw = surface_logical_w(s);
             s->sh = surface_logical_h(s);
         }
-        mark_dirty(h);
+        if ((actions & SURFACE_APPLY_ACT_LOCK_DIRTY) != 0u) mark_dirty(h);
     } else if (s->role == WM_ROLE_LAYER) {
-        if (!s->layer_configured) {
+        uint32_t actions = wmwl_surface_layer_apply_plan(
+            s->layer_configured ? 1u : 0u,
+            s->buffer != NULL ? 1u : 0u,
+            s->layer_mapped ? 1u : 0u);
+        if ((actions & SURFACE_APPLY_ACT_LAYER_CONFIGURE) != 0u) {
             /* compute the size to propose (overflow-safe for huge margins) */
-            int32_t w = s->sw;
-            int32_t ht = s->sh;
-            if (w <= 0) {
-                if ((s->anchor & 4u) && (s->anchor & 8u))
-                    w = layer_resolved_size(h->width, s->margin_left, s->margin_right);
-                else w = h->width > 0 ? h->width : 1;
-            }
-            if (ht <= 0) {
-                if ((s->anchor & 1u) && (s->anchor & 2u))
-                    ht = layer_resolved_size(h->height, s->margin_top, s->margin_bottom);
-                else ht = h->height > 0 ? h->height : 1;
-            }
-            if (w < 1) w = 1;
-            if (ht < 1) ht = 1;
-            s->sw = w;
-            s->sh = ht;
+            surface_layer_resolve_size(s);
             layer_surface_configure_send(s);
         }
-        if (s->buffer != NULL && !s->layer_mapped) {
+        if ((actions & SURFACE_APPLY_ACT_LAYER_MAP) != 0u) {
             s->layer_mapped = 1;
             layer_surface_place(s);
             wl_list_insert(&h->layers[s->layer < 4u ? s->layer : 2u], &s->link_layer);
-        } else if (s->buffer == NULL && s->layer_mapped) {
+        } else if ((actions & SURFACE_APPLY_ACT_LAYER_UNMAP) != 0u) {
             layer_remove(s);
         }
     }
@@ -928,56 +1281,21 @@ static void surface_commit_apply_now(WmwlSurface *s) {
     int offset_valid = s->attach_offset_pending;
     int32_t offset_x = s->attach_offset_x;
     int32_t offset_y = s->attach_offset_y;
-    s->attach_offset_pending = 0;
 
-    /* Subsurface buffer transform/scale are double-buffered like the other
-     * surface state; non-subsurfaces keep the legacy immediate request path. */
-    if (s->role == WM_ROLE_SUBSURFACE) {
-        if (s->buffer_transform_pending_valid) {
-            s->buffer_transform = s->buffer_transform_pending;
-            s->buffer_transform_pending_valid = 0;
-        }
-        if (s->buffer_scale_pending_valid) {
-            s->buffer_scale = s->buffer_scale_pending;
-            s->buffer_scale_pending_valid = 0;
-        }
-    }
-
-    /* The window geometry is double-buffered: set_window_geometry staged it,
-     * commit makes it current (latched through backend/xdg_shell.blood). */
-    {
-        XdgGeometryState g;
-        g.has_geometry = s->has_geometry ? 1u : 0u;
-        g.geo_x = s->geo_x;
-        g.geo_y = s->geo_y;
-        g.geo_w = s->geo_w;
-        g.geo_h = s->geo_h;
-        g.pending_valid = s->geo_pending_valid ? 1u : 0u;
-        g.pending_x = s->geo_pending_x;
-        g.pending_y = s->geo_pending_y;
-        g.pending_w = s->geo_pending_w;
-        g.pending_h = s->geo_pending_h;
-        uint32_t act = wmwl_xdg_geometry_commit(&g);
-        s->has_geometry = g.has_geometry != 0u ? 1 : 0;
-        s->geo_x = g.geo_x;
-        s->geo_y = g.geo_y;
-        s->geo_w = g.geo_w;
-        s->geo_h = g.geo_h;
-        s->geo_pending_valid = g.pending_valid != 0u ? 1 : 0;
-        s->geo_pending_x = g.pending_x;
-        s->geo_pending_y = g.pending_y;
-        s->geo_pending_w = g.pending_w;
-        s->geo_pending_h = g.pending_h;
-        if (act != 0u) mark_dirty(h);
-    }
-
-    /* Double-buffered input region (set_input_region). */
-    if (s->input_pending) {
-        s->input_pending = 0;
+    /* Latch geometry, input region, bind-side transform/scale and the attach
+     * offset through the shared pending transition. Pointer-bearing input
+     * list storage stays here. */
+    SurfacePendingState pending = surface_pending_read(s);
+    uint32_t pending_actions = wmwl_surface_pending_commit(&pending);
+    surface_pending_write(s, &pending);
+    if ((pending_actions & SURFACE_PEND_ACT_GEOMETRY_LATCHED) != 0u)
+        mark_dirty(h);
+    if ((pending_actions & SURFACE_PEND_ACT_INPUT_LATCHED) != 0u) {
+        WmwlRegionRect *new_rects = s->input_pending_rects;
+        int new_count = (int)pending.input_count;
         input_region_free(&s->input_rects, &s->input_count);
-        s->input_rects = s->input_pending_rects;
-        s->input_count = s->input_pending_count;
-        s->input_region_set = s->input_pending_set;
+        s->input_rects = new_rects;
+        s->input_count = new_count;
         s->input_pending_rects = NULL;
         s->input_pending_count = 0;
     }
@@ -1008,36 +1326,43 @@ static void surface_commit_apply_now(WmwlSurface *s) {
         mark_dirty(h);
         image_capture_cursor_changed(h);
     }
-    if (s->attach_pending) {
-        if (ext_hold) {
-            WmwlBuffer *nb = s->buffer;
-            s->buffer = s->held_prev;
-            s->held_prev = NULL;
-            s->pending_buffer = nb;
-            if (nb != NULL) { nb->busy = 1; nb->attached_to = s; }
-            s->bw = s->buffer != NULL ? s->buffer->w : 1;
-            s->bh = s->buffer != NULL ? s->buffer->h : 1;
-        } else {
-            if (s->held_prev != NULL) {
-                WmwlBuffer *old = s->held_prev;
-                s->held_prev = NULL;
-                buffer_drop_surface_ref(old, s);
-            }
-            /* Arm the release token for this committed use. The last present
-             * already cleared it (the buffer stays attached as cached
-             * content), and a present can also happen between attach and
-             * commit: without this the client would never get another
-             * wl_buffer.release and single-buffered clients (ghostty/GTK4)
-             * stop drawing after one frame. If a release is still owed, busy
-             * stays set: exactly one outstanding release per buffer. */
-            if (s->buffer != NULL) s->buffer->busy = 1;
-        }
+    uint32_t hold_actions = wmwl_surface_commit_hold_plan(
+        s->attach_pending ? 1u : 0u,
+        s->attach_same ? 1u : 0u,
+        ext_hold ? 1u : 0u,
+        s->buffer != NULL ? 1u : 0u,
+        s->held_prev != NULL ? 1u : 0u);
+    if ((hold_actions & SURFACE_HOLD_ACT_DROP_HELD) != 0u &&
+        s->held_prev != NULL) {
+        WmwlBuffer *old = s->held_prev;
+        s->held_prev = NULL;
+        buffer_drop_surface_ref(old, s);
+    }
+    if ((hold_actions & SURFACE_HOLD_ACT_SWAP) != 0u) {
+        WmwlBuffer *nb = s->buffer;
+        s->buffer = s->held_prev;
+        s->held_prev = NULL;
+        s->pending_buffer = nb;
+        if (nb != NULL) { nb->busy = 1; nb->attached_to = s; }
+        s->bw = s->buffer != NULL ? s->buffer->w : 1;
+        s->bh = s->buffer != NULL ? s->buffer->h : 1;
+    }
+    if ((hold_actions & SURFACE_HOLD_ACT_ARM_RELEASE) != 0u &&
+        s->buffer != NULL) {
+        /* Arm the release token for this committed use. The last present
+         * already cleared it (the buffer stays attached as cached content),
+         * and a present can also happen between attach and commit: without
+         * this the client would never get another wl_buffer.release and
+         * single-buffered clients (ghostty/GTK4) stop drawing after one
+         * frame. If a release is still owed, busy stays set: exactly one
+         * outstanding release per buffer. */
+        s->buffer->busy = 1;
     }
 
     /* Layer-shell set_layer is double-buffered like the other surface state. */
     layer_surface_commit(s);
 
-    if (ext_hold && s->attach_pending && s->pending_buffer == NULL)
+    if ((hold_actions & SURFACE_HOLD_ACT_PENDING_DETACH) != 0u)
         s->pending_detach = 1;
     surface_apply_role(s, s->attach_pending && !ext_hold);
 
@@ -1059,63 +1384,27 @@ static void surface_commit_apply_now(WmwlSurface *s) {
 /* Stage one wl_surface.commit of an effectively synchronized subsurface into
  * its cache; nothing visible changes until the parent state is applied. */
 static void surface_record_sync_commit(WmwlSurface *s) {
-    s->sub_cached_valid = 1;
-
-    if (s->sub_pending_attach_valid) {
-        WmwlBuffer *nb = s->sub_pending_attach_buffer;
+    WmwlBuffer *pending_attach = s->sub_pending_attach_buffer;
+    WmwlRegionRect *pending_rects = s->input_pending_rects;
+    SubsurfaceCacheState cache = subsurface_cache_read(s);
+    uint32_t cache_actions = wmwl_subsurface_cache_record(&cache);
+    subsurface_cache_write(s, &cache);
+    if ((cache_actions & SURFACE_CACHE_ACT_ATTACH) != 0u) {
+        WmwlBuffer *nb = pending_attach;
         WmwlBuffer *old = s->sub_cached_buffer;
         s->sub_pending_attach_buffer = NULL;
-        s->sub_pending_attach_valid = 0;
         s->sub_cached_buffer = NULL;
-        s->sub_cached_buffer_set = 0;
         if (old != NULL && old != nb) surface_release_uncommitted_buffer(s, old);
         if (nb != NULL) {
             nb->busy = 1;
             nb->attached_to = s;
         }
         s->sub_cached_buffer = nb;
-        s->sub_cached_buffer_set = 1;
     }
-    if (s->attach_offset_pending) {
-        if (!s->sub_cached_offset_valid) {
-            s->sub_cached_offset_valid = 1;
-            s->sub_cached_offset_x = 0;
-            s->sub_cached_offset_y = 0;
-        }
-        s->sub_cached_offset_x = layer_clamp_coord((int64_t)s->sub_cached_offset_x
-                                                   + (int64_t)s->attach_offset_x);
-        s->sub_cached_offset_y = layer_clamp_coord((int64_t)s->sub_cached_offset_y
-                                                   + (int64_t)s->attach_offset_y);
-        s->attach_offset_pending = 0;
-    }
-    if (s->geo_pending_valid) {
-        s->geo_pending_valid = 0;
-        s->sub_cached_geometry_valid = 1;
-        s->sub_cached_geo_x = s->geo_pending_x;
-        s->sub_cached_geo_y = s->geo_pending_y;
-        s->sub_cached_geo_w = s->geo_pending_w;
-        s->sub_cached_geo_h = s->geo_pending_h;
-    }
-    if (s->input_pending) {
-        s->input_pending = 0;
+    if ((cache_actions & SURFACE_CACHE_ACT_INPUT) != 0u) {
         if (s->sub_cached_input_rects != NULL) free(s->sub_cached_input_rects);
-        s->sub_cached_input_valid = 1;
-        s->sub_cached_input_set = s->input_pending_set;
-        s->sub_cached_input_count = s->input_pending_count;
-        s->sub_cached_input_rects = s->input_pending_rects;
+        s->sub_cached_input_rects = pending_rects;
         s->input_pending_rects = NULL;
-        s->input_pending_count = 0;
-        s->input_pending_set = 0;
-    }
-    if (s->buffer_transform_pending_valid) {
-        s->sub_cached_transform_valid = 1;
-        s->sub_cached_transform = s->buffer_transform_pending;
-        s->buffer_transform_pending_valid = 0;
-    }
-    if (s->buffer_scale_pending_valid) {
-        s->sub_cached_scale_valid = 1;
-        s->sub_cached_scale = s->buffer_scale_pending;
-        s->buffer_scale_pending_valid = 0;
     }
     if (s->vp_pending_reset) {
         s->sub_cached_vp_reset = 1;
@@ -1286,45 +1575,17 @@ static void surface_apply_sync_cache(WmwlSurface *s) {
     surface_save_pending(s, &sv);
 
     WmwlBuffer *cb = s->sub_cached_buffer;
-    int cb_set = s->sub_cached_buffer_set;
-    s->sub_cached_buffer = NULL;
-    s->sub_cached_buffer_set = 0;
-    s->sub_cached_valid = 0;
-    if (cb_set) surface_assign_buffer(s, cb);
-
-    if (s->sub_cached_geometry_valid) {
-        s->sub_cached_geometry_valid = 0;
-        s->geo_pending_valid = 1;
-        s->geo_pending_x = s->sub_cached_geo_x;
-        s->geo_pending_y = s->sub_cached_geo_y;
-        s->geo_pending_w = s->sub_cached_geo_w;
-        s->geo_pending_h = s->sub_cached_geo_h;
+    WmwlRegionRect *cached_rects = s->sub_cached_input_rects;
+    SubsurfaceCacheState cache = subsurface_cache_read(s);
+    uint32_t cache_actions = wmwl_subsurface_cache_load(&cache);
+    subsurface_cache_write(s, &cache);
+    if ((cache_actions & SURFACE_CACHE_ACT_ATTACH) != 0u) {
+        s->sub_cached_buffer = NULL;
+        surface_assign_buffer(s, cb);
     }
-    if (s->sub_cached_input_valid) {
-        s->sub_cached_input_valid = 0;
-        s->input_pending = 1;
-        s->input_pending_set = s->sub_cached_input_set;
-        s->input_pending_count = s->sub_cached_input_count;
-        s->input_pending_rects = s->sub_cached_input_rects;
+    if ((cache_actions & SURFACE_CACHE_ACT_INPUT) != 0u) {
+        s->input_pending_rects = cached_rects;
         s->sub_cached_input_rects = NULL;
-        s->sub_cached_input_count = 0;
-        s->sub_cached_input_set = 0;
-    }
-    if (s->sub_cached_transform_valid) {
-        s->sub_cached_transform_valid = 0;
-        s->buffer_transform_pending_valid = 1;
-        s->buffer_transform_pending = s->sub_cached_transform;
-    }
-    if (s->sub_cached_scale_valid) {
-        s->sub_cached_scale_valid = 0;
-        s->buffer_scale_pending_valid = 1;
-        s->buffer_scale_pending = s->sub_cached_scale;
-    }
-    if (s->sub_cached_offset_valid) {
-        s->sub_cached_offset_valid = 0;
-        s->attach_offset_pending = 1;
-        s->attach_offset_x = s->sub_cached_offset_x;
-        s->attach_offset_y = s->sub_cached_offset_y;
     }
     if (s->sub_cached_vp_reset) {
         s->sub_cached_vp_reset = 0;
@@ -1370,9 +1631,14 @@ static void surface_apply_sync_cache(WmwlSurface *s) {
 
     /* Apply this child's pending position when its state applies on its own
      * (e.g. set_desync); parent commits apply all child positions below. */
-    if (s->sub_position_pending) {
-        s->sub_x = s->sub_pending_x;
-        s->sub_y = s->sub_pending_y;
+    SurfacePoint pos;
+    pos.x = s->sub_x;
+    pos.y = s->sub_y;
+    if (wmwl_subsurface_position_commit(
+            s->sub_position_pending ? 1u : 0u,
+            s->sub_pending_x, s->sub_pending_y, s->sub_x, s->sub_y, &pos) != 0u) {
+        s->sub_x = pos.x;
+        s->sub_y = pos.y;
         s->sub_position_pending = 0;
     }
     surface_restore_pending(s, &sv);
@@ -1394,21 +1660,26 @@ static void surface_after_state_applied(WmwlSurface *parent) {
     wl_list_for_each(child, &parent->sub_pending_children, link_sub_pending) {
         wl_list_insert(parent->subsurfaces.prev, &child->link_sub);
         child->sub_committed_listed = 1;
-        if (child->sub_position_pending) {
-            child->sub_x = child->sub_pending_x;
-            child->sub_y = child->sub_pending_y;
+        SurfacePoint pos;
+        pos.x = child->sub_x;
+        pos.y = child->sub_y;
+        if (wmwl_subsurface_position_commit(
+                child->sub_position_pending ? 1u : 0u,
+                child->sub_pending_x, child->sub_pending_y,
+                child->sub_x, child->sub_y, &pos) != 0u) {
+            child->sub_x = pos.x;
+            child->sub_y = pos.y;
             child->sub_position_pending = 0;
         }
         count++;
     }
-    int below = parent->sub_pending_below;
-    if (below < 0) below = 0;
-    if (below > count) below = count;
+    int below = wmwl_subsurface_below_clamp(parent->sub_pending_below, count);
     parent->sub_parent_below = below;
 
     int parent_sync = surface_effectively_sync(parent);
     wl_list_for_each(child, &parent->sub_pending_children, link_sub_pending) {
-        int flush = parent_sync || child->sub_sync_mode;
+        int flush = wmwl_subsurface_child_flush(
+            parent_sync ? 1u : 0u, child->sub_sync_mode ? 1u : 0u) != 0u;
         if (!flush) continue;
         if (child->sub_cached_valid) surface_apply_sync_cache(child);
         surface_after_state_applied(child);
@@ -1422,10 +1693,15 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
     WmwlHost *h = s->host;
+    uint32_t actions = wmwl_subsurface_commit_plan(
+        (uint32_t)s->role,
+        surface_effectively_sync(s) ? 1u : 0u,
+        s->sub_pending_attach_valid ? 1u : 0u,
+        s->sub_cached_valid ? 1u : 0u);
 
     /* Synchronized subsurface: cache the committed state until the parent
      * applies its state (or set_desync releases it). */
-    if (surface_effectively_sync(s)) {
+    if ((actions & SURFACE_COMMIT_ACT_CACHE) != 0u) {
         surface_record_sync_commit(s);
         return;
     }
@@ -1433,23 +1709,35 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
     /* Desynchronized subsurface: a staged attach becomes the pending buffer
      * for this commit; any cached state from synchronized mode is applied as a
      * whole first (Wayland set_desync/cached-state rule). */
-    if (s->role == WM_ROLE_SUBSURFACE && s->sub_pending_attach_valid) {
+    if ((actions & SURFACE_COMMIT_ACT_APPLY_STAGED) != 0u) {
         WmwlBuffer *nb = s->sub_pending_attach_buffer;
         s->sub_pending_attach_buffer = NULL;
         s->sub_pending_attach_valid = 0;
         surface_assign_buffer(s, nb);
     }
-    if (s->sub_cached_valid) surface_apply_sync_cache(s);
+    if ((actions & SURFACE_COMMIT_ACT_APPLY_CACHE) != 0u)
+        surface_apply_sync_cache(s);
 
-    surface_commit_apply_now(s);
+    if ((actions & SURFACE_COMMIT_ACT_APPLY_NOW) != 0u)
+        surface_commit_apply_now(s);
 
-    if (s->role == WM_ROLE_SUBSURFACE && s->sub_position_pending) {
-        s->sub_x = s->sub_pending_x;
-        s->sub_y = s->sub_pending_y;
-        s->sub_position_pending = 0;
+    if ((actions & SURFACE_COMMIT_ACT_APPLY_POSITION) != 0u &&
+        s->role == WM_ROLE_SUBSURFACE && s->sub_position_pending) {
+        SurfacePoint pos;
+        pos.x = s->sub_x;
+        pos.y = s->sub_y;
+        if (wmwl_subsurface_position_commit(
+                1u, s->sub_pending_x, s->sub_pending_y,
+                s->sub_x, s->sub_y, &pos) != 0u) {
+            s->sub_x = pos.x;
+            s->sub_y = pos.y;
+            s->sub_position_pending = 0;
+        }
     }
-    surface_after_state_applied(s);
-    surface_sync_origins(h);
+    if ((actions & SURFACE_COMMIT_ACT_AFTER_APPLIED) != 0u)
+        surface_after_state_applied(s);
+    if ((actions & SURFACE_COMMIT_ACT_SYNC_ORIGINS) != 0u)
+        surface_sync_origins(h);
 }
 
 static const struct wl_surface_interface surface_impl = {
@@ -1671,20 +1959,24 @@ static void subsurface_place_common(struct wl_resource *res, struct wl_resource 
     }
     /* Requests compose in order on the pending stack; the committed stack is
      * rebuilt from it when the parent state is applied. */
+    uint32_t ref_kind = ref == p ? SURFACE_REF_PARENT : SURFACE_REF_SIBLING;
     sub_pending_remove(s);
-    int pos = 0;
-    int below_parent = 0;
-    if (ref == p) {
-        pos = p->sub_pending_below;
-        below_parent = above ? 0 : 1;
-    } else {
-        int ref_idx = sub_pending_index_of(p, ref);
+    int32_t ref_idx = -1;
+    uint32_t ref_below = 0u;
+    if (ref_kind == SURFACE_REF_SIBLING) {
+        ref_idx = sub_pending_index_of(p, ref);
         if (ref_idx < 0) return;
-        int ref_below = ref_idx < p->sub_pending_below;
-        pos = above ? ref_idx + 1 : ref_idx;
-        below_parent = ref_below;
+        ref_below = ref_idx < p->sub_pending_below ? 1u : 0u;
     }
-    sub_pending_insert_at(p, s, pos, below_parent);
+    SubsurfacePlacePlan plan;
+    plan.valid = 0u;
+    plan.pos = -1;
+    plan.below_parent = 0u;
+    wmwl_subsurface_place_plan(
+        ref_kind, ref_idx, ref_below, p->sub_pending_below,
+        above ? 1u : 0u, &plan);
+    if (plan.valid == 0u) return;
+    sub_pending_insert_at(p, s, plan.pos, plan.below_parent != 0u ? 1 : 0);
 }
 
 static void subsurface_place_above(struct wl_client *client, struct wl_resource *res,
@@ -1746,27 +2038,34 @@ static void subcompositor_get_subsurface(struct wl_client *client, struct wl_res
     WmwlSurface *s = wl_resource_get_user_data(surface_res);
     WmwlSurface *p = wl_resource_get_user_data(parent_res);
     if (s == NULL || p == NULL) return;
-    if (s->role != WM_ROLE_NONE || s->subsurface_res != NULL) {
-        wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "surface already has a role");
-        return;
-    }
     /* The parent must not be the child or one of its descendants; otherwise
      * the subsurface parent links form a cycle and tree walks (render,
      * destroy) recurse forever. */
+    int parent_cycle = 0;
     for (WmwlSurface *cur = p; cur != NULL; cur = cur->parent) {
-        if (cur == s) {
-            wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_PARENT,
-                                   "parent is the surface or one of its descendants");
-            return;
-        }
+        if (cur == s) { parent_cycle = 1; break; }
     }
+    uint64_t role_result = wmwl_surface_role_subsurface(
+        (uint32_t)s->role, s->subsurface_res != NULL ? 1u : 0u,
+        parent_cycle ? 1u : 0u);
+    uint32_t role_action = (uint32_t)(role_result >> 32u);
+    if (role_action == SURFACE_ROLE_ERR_BAD_SURFACE) {
+        wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "surface already has a role");
+        return;
+    }
+    if (role_action == SURFACE_ROLE_ERR_BAD_PARENT) {
+        wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_PARENT,
+                               "parent is the surface or one of its descendants");
+        return;
+    }
+    if (role_action != SURFACE_ROLE_OK) return;
     struct wl_resource *r = wl_resource_create(client, &wl_subsurface_interface,
                                               wl_resource_get_version(res), id);
     if (r == NULL) {
         wl_client_post_no_memory(client);
         return;
     }
-    s->role = WM_ROLE_SUBSURFACE;
+    s->role = (int)(role_result & 0xFFFFFFFFu);
     if (s->id == 0u) s->id = p->host->next_win++;
     s->parent = p;
     s->subsurface_res = r;
@@ -1796,10 +2095,3 @@ void subcompositor_bind(struct wl_client *client, void *data, uint32_t version, 
     }
     wl_resource_set_implementation(res, &subcompositor_impl, NULL, NULL);
 }
-
-/* Pure mirror of the window geometry selection (wm_logical_size above). */
-int32_t wmwl_test_geometry_select(int32_t has_geometry, int32_t geo, int32_t buffer_len,
-                                  int32_t scale, int32_t fallback) {
-    return wm_logical_size(has_geometry != 0, geo, buffer_len, scale, fallback);
-}
-

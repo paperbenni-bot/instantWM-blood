@@ -147,21 +147,7 @@ static void layer_surface_set_anchor(struct wl_client *client, struct wl_resourc
  */
 static void layer_place_update(WmwlSurface *s) {
     WmwlHost *h = s->host;
-    int32_t w = s->sw > 0 ? s->sw : (h->width > 0 ? h->width : 1);
-    int32_t ht = s->sh > 0 ? s->sh : (h->height > 0 ? h->height : 1);
-    int64_t x;
-    /* anchor bits: top=1, bottom=2, left=4, right=8 (wlr protocol) */
-    if ((s->anchor & 4u) && (s->anchor & 8u)) x = s->margin_left;
-    else if (s->anchor & 8u) x = (int64_t)h->width - w - s->margin_right;
-    else if (s->anchor & 4u) x = s->margin_left;
-    else x = ((int64_t)h->width - w) / 2;
-    int64_t y;
-    if ((s->anchor & 1u) && (s->anchor & 2u)) y = s->margin_top;
-    else if (s->anchor & 2u) y = (int64_t)h->height - ht - s->margin_bottom;
-    else if (s->anchor & 1u) y = s->margin_top;
-    else y = ((int64_t)h->height - ht) / 2;
-    int32_t cx = layer_clamp_coord(x);
-    int32_t cy = layer_clamp_coord(y);
+    layer_surface_place(s);
     /* The compositor's bar is drawn above every layer (wayland_render.c draws
      * the bar overlay last), so a top-anchored surface placed at the top edge
      * would be hidden behind it. Until the scene order can change, keep
@@ -175,10 +161,8 @@ static void layer_place_update(WmwlSurface *s) {
             if (b->w <= 0 || b->h <= 0 || b->y > 0) continue;
             if (b->y + b->h > bar_bottom) bar_bottom = b->y + b->h;
         }
-        if (cy < bar_bottom) cy = bar_bottom;
+        if (s->sy < bar_bottom) s->sy = bar_bottom;
     }
-    s->sx = cx;
-    s->sy = cy;
 }
 
 /* A client may redraw into the buffer it has already attached and commit it
@@ -210,18 +194,7 @@ void layer_arrange(WmwlHost *h) {
         if (s->layer_configured && (s->sw != s->configure_w || s->sh != s->configure_h)) {
             /* A zero dimension means "the compositor decides", resolved the
              * same way the first commit resolves it (wayland_surface.c). */
-            if (s->sw <= 0) {
-                if ((s->anchor & 4u) && (s->anchor & 8u))
-                    s->sw = layer_resolved_size(h->width, s->margin_left, s->margin_right);
-                else s->sw = h->width > 0 ? h->width : 1;
-            }
-            if (s->sh <= 0) {
-                if ((s->anchor & 1u) && (s->anchor & 2u))
-                    s->sh = layer_resolved_size(h->height, s->margin_top, s->margin_bottom);
-                else s->sh = h->height > 0 ? h->height : 1;
-            }
-            if (s->sw < 1) s->sw = 1;
-            if (s->sh < 1) s->sh = 1;
+            surface_layer_resolve_size(s);
             if (s->sw != s->configure_w || s->sh != s->configure_h)
                 layer_surface_configure_send(s);
         }

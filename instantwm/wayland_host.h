@@ -1640,6 +1640,11 @@ void popup_remove(WmwlSurface *s);
 void focus_clear_if(WmwlHost *h, WmwlSurface *s);
 void surface_emit_destroy(WmwlSurface *s);
 void layer_surface_configure_send(WmwlSurface *s);
+/* Double-buffered geometry staging and layer placement helpers shared with
+ * the xdg/layer dispatch sites. */
+int surface_stage_geometry(WmwlSurface *s, int32_t x, int32_t y, int32_t w, int32_t h);
+void surface_layer_resolve_size(WmwlSurface *s);
+void layer_surface_place(WmwlSurface *s);
 /* Track an xdg configure serial; ack_configure consumes it once. */
 void surface_track_configure(WmwlSurface *s, uint32_t serial);
 int surface_consume_configure_serial(WmwlSurface *s, uint32_t serial);
