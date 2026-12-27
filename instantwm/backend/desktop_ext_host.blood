@@ -1,0 +1,4251 @@
+namespace instantwm
+
+// Desktop surface/output extension protocol hosts, owned entirely by Blood
+// through direct libwayland-server/libc FFI:
+//   wp_presentation, wp_viewporter, wp_single_pixel_buffer_manager_v1,
+//   wp_alpha_modifier_v1, wp_content_type_manager_v1, wp_fifo_manager_v1,
+//   wp_commit_timing_manager_v1, wp_tearing_control_manager_v1,
+//   zxdg_output_manager_v1, xdg_wm_dialog_v1, zxdg_exporter/importer_v1/v2,
+//   xdg_toplevel_drag_manager_v1.
+//
+// Policy transitions live in backend/desktop_ext.blood,
+// backend/desktop_ext_lifecycle.blood and backend/surface_lifecycle.blood.
+// This module owns live wl_resources, intrusive wl_lists, extension context
+// records, event-loop timers and the generated field ABI accessors for the
+// legacy C WmwlHost/WmwlSurface/WmwlBuffer/WmwlDataSource structs.
+//
+// State and lifetime rules:
+// - BLOOD_SLOT_DESKTOP_EXT holds one C-heap DesktopExtHostState pointer
+//   (WlHeap.calloc, zeroed). It owns every static dispatch table, the
+//   process-local foreign handle counter and the toplevel-drag list head.
+//   desktop_ext_teardown frees leftover records, all tables and the state and
+//   clears the slot after wl_display_destroy has destroyed client resources.
+// - Per-surface extension context records (viewport, alpha surface, fifo,
+//   commit timer) are C-heap allocations whose first two words are
+//   { resource, surface }. They can outlive the surface; surface destroy calls
+//   surface_ext_surface_gone to clear the surface pointer and later requests
+//   post the no_surface/surface_destroyed protocol errors.
+// - Presentation feedback, xdg-output, foreign export/import and toplevel-drag
+//   records have the intrusive wl_list link as their first two words so the
+//   record address is its link address. Lists whose heads live in WmwlHost or
+//   WmwlSurface are addressed through the generated hostfield_addr_* shims and
+//   appended/prepended with the same order as the former C host.
+// - Every pointer cast, raw read/write and manual layout assumption is confined
+//   to a documented std.Unsafe helper below.
+
+// ---------------------------------------------------------------------------
+// Protocol constants (generated server headers)
+
+const DE_PRESENTATION_EV_CLOCK_ID: u32 = 0u32
+const DE_PRESENTATION_FEEDBACK_EV_PRESENTED: u32 = 1u32
+const DE_PRESENTATION_FEEDBACK_EV_DISCARDED: u32 = 2u32
+const DE_PRESENTATION_REFRESH_NS: u32 = 16666667u32
+
+const DE_VIEWPORTER_ERR_VIEWPORT_EXISTS: u32 = 0u32
+const DE_VIEWPORT_ERR_BAD_VALUE: u32 = 0u32
+const DE_VIEWPORT_ERR_BAD_SIZE: u32 = 1u32
+const DE_VIEWPORT_ERR_OUT_OF_BUFFER: u32 = 2u32
+const DE_VIEWPORT_ERR_NO_SURFACE: u32 = 3u32
+
+const DE_ALPHA_MGR_ERR_ALREADY_CONSTRUCTED: u32 = 0u32
+const DE_ALPHA_SURFACE_ERR_NO_SURFACE: u32 = 0u32
+
+const DE_FIFO_MGR_ERR_ALREADY_EXISTS: u32 = 0u32
+const DE_FIFO_ERR_SURFACE_DESTROYED: u32 = 0u32
+
+const DE_COMMIT_TIMING_MGR_ERR_COMMIT_TIMER_EXISTS: u32 = 0u32
+const DE_COMMIT_TIMER_ERR_INVALID_TIMESTAMP: u32 = 0u32
+const DE_COMMIT_TIMER_ERR_TIMESTAMP_EXISTS: u32 = 1u32
+const DE_COMMIT_TIMER_ERR_SURFACE_DESTROYED: u32 = 2u32
+
+const DE_TEARING_MGR_ERR_TEARING_CONTROL_EXISTS: u32 = 0u32
+
+const DE_XDG_OUTPUT_EV_LOGICAL_POSITION: u32 = 0u32
+const DE_XDG_OUTPUT_EV_LOGICAL_SIZE: u32 = 1u32
+const DE_XDG_OUTPUT_EV_DONE: u32 = 2u32
+const DE_XDG_OUTPUT_EV_NAME: u32 = 3u32
+const DE_XDG_OUTPUT_EV_DESCRIPTION: u32 = 4u32
+const DE_WL_OUTPUT_EV_DONE: u32 = 2u32
+
+const DE_DIALOG_MGR_ERR_ALREADY_USED: u32 = 0u32
+
+const DE_FOREIGN_V2_ERR_INVALID_SURFACE: u32 = 0u32
+const DE_EXPORTED_EV_HANDLE: u32 = 0u32
+const DE_IMPORTED_EV_DESTROYED: u32 = 0u32
+
+const DE_DRAG_MGR_ERR_INVALID_SOURCE: u32 = 0u32
+const DE_DRAG_ERR_TOPLEVEL_ATTACHED: u32 = 0u32
+const DE_DRAG_ERR_ONGOING_DRAG: u32 = 1u32
+
+const DE_TEMPLATE_PREFIX: [u8; 11] = [105u8, 110u8, 115u8, 116u8, 97u8, 110u8,
+    116u8, 119u8, 109u8, 45u8, 0u8]
+
+const DE_WM_XDG_DRAG_START_DIRECTION: i64 = 0x100i64
+const DE_WM_XDG_DRAG_DROP_CODE: u32 = 253u32
+const DE_WM_XDG_DRAG_CANCEL_CODE: u32 = 254u32
+
+// ---------------------------------------------------------------------------
+// C-allocated records and static dispatch table layouts
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtI32Box {
+    pub value: i32,
+}
+
+// First two words of every intrusive list record are `struct wl_list`.
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtWlListHead {
+    pub prev: u64,
+    pub next: u64,
+}
+
+// Shared { resource, surface } context for viewport, alpha-surface, fifo and
+// commit-timer extension objects.
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtSurfaceContext {
+    pub resource: u64,
+    pub surface: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtPresentFeedback {
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub resource: u64,
+    pub commit_gen: i32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtXdgOutput {
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub resource: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtForeignExport {
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub handle_ptr: u64,
+    pub state: ForeignExportState,
+    pub surface: u64,
+    pub resource: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtForeignImport {
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub resource: u64,
+    pub export_ptr: u64,
+    pub state: ForeignImportState,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtToplevelDrag {
+    pub link_prev: u64,
+    pub link_next: u64,
+    pub resource: u64,
+    pub manager_res: u64,
+    pub source: u64,
+    pub toplevel: u64,
+    pub state: ToplevelDragState,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtHostState {
+    pub host: u64,
+    pub display: u64,
+    pub foreign_handle_counter: u32,
+    pub drags_ready: u32,
+    pub drag_list: u64,
+    pub presentation_impl: u64,
+    pub viewporter_impl: u64,
+    pub viewport_impl: u64,
+    pub single_pixel_impl: u64,
+    pub alpha_impl: u64,
+    pub alpha_surface_impl: u64,
+    pub content_type_manager_impl: u64,
+    pub content_type_impl: u64,
+    pub fifo_manager_impl: u64,
+    pub fifo_impl: u64,
+    pub commit_timing_manager_impl: u64,
+    pub commit_timer_impl: u64,
+    pub tearing_manager_impl: u64,
+    pub tearing_impl: u64,
+    pub xdg_output_manager_impl: u64,
+    pub xdg_output_impl: u64,
+    pub dialog_manager_impl: u64,
+    pub dialog_impl: u64,
+    pub exporter_v1_impl: u64,
+    pub importer_v1_impl: u64,
+    pub exported_v1_impl: u64,
+    pub imported_v1_impl: u64,
+    pub exporter_v2_impl: u64,
+    pub importer_v2_impl: u64,
+    pub exported_v2_impl: u64,
+    pub imported_v2_impl: u64,
+    pub toplevel_drag_manager_impl: u64,
+    pub toplevel_drag_impl: u64,
+    pub ready: u32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtPresentationImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub feedback: std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtViewporterImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_viewport: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtViewportImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_source: std.ffi.CFn<fn(WireClient, WireResource, i32, i32, i32, i32)>,
+    pub set_destination: std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtSinglePixelImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub create_u32_rgba_buffer: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32, u32, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtAlphaImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_surface: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtAlphaSurfaceImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_multiplier: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtContentTypeManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_surface_content_type: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtContentTypeImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_content_type: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtFifoManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_fifo: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtFifoImpl {
+    pub set_barrier: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub wait_barrier: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtCommitTimingManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_timer: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtCommitTimerImpl {
+    pub set_timestamp: std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtTearingManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_tearing_control: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtTearingImpl {
+    pub set_presentation_hint: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtXdgOutputManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_xdg_output: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtXdgOutputImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtDialogManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_xdg_dialog: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtDialogImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_modal: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub unset_modal: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtExporterV1Impl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub export_surface: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtImporterV1Impl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub import_surface: std.ffi.CFn<fn(WireClient, WireResource, u32, Option<std.ffi.CStr>)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtExportedV1Impl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtImportedV1Impl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_parent_of: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtExporterV2Impl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub export_toplevel: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtImporterV2Impl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub import_toplevel: std.ffi.CFn<fn(WireClient, WireResource, u32, Option<std.ffi.CStr>)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtExportedV2Impl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtImportedV2Impl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_parent_of: std.ffi.CFn<fn(WireClient, WireResource, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtToplevelDragManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_xdg_toplevel_drag: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct DesktopExtToplevelDragImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub attach: std.ffi.CFn<fn(WireClient, WireResource, u64, i32, i32)>,
+}
+
+// ---------------------------------------------------------------------------
+// Direct libwayland-server / C host services
+
+extern service DesktopExtSymbols {
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_desktop_ext_present_feedback_destroy")
+    fn present_feedback_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_ext_presentation_feedback")
+    fn presentation_feedback() -> std.ffi.CFn<fn(WireClient, WireResource, u64, u32)>
+    @c_symbol("wmwl_desktop_ext_presentation_bind")
+    fn presentation_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_commit_timer_cb")
+    fn commit_timer_cb() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("wmwl_desktop_ext_viewport_set_source")
+    fn viewport_set_source() -> std.ffi.CFn<fn(WireClient, WireResource, i32, i32, i32, i32)>
+    @c_symbol("wmwl_desktop_ext_viewport_set_destination")
+    fn viewport_set_destination() -> std.ffi.CFn<fn(WireClient, WireResource, i32, i32)>
+    @c_symbol("wmwl_desktop_ext_viewport_resource_destroy")
+    fn viewport_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_ext_viewporter_get_viewport")
+    fn viewporter_get_viewport() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_desktop_ext_viewporter_bind")
+    fn viewporter_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_single_pixel_create")
+    fn single_pixel_create() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_single_pixel_bind")
+    fn single_pixel_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_alpha_set_multiplier")
+    fn alpha_set_multiplier() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_desktop_ext_alpha_resource_destroy")
+    fn alpha_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_ext_alpha_get_surface")
+    fn alpha_get_surface() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_desktop_ext_alpha_bind")
+    fn alpha_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_content_type_set")
+    fn content_type_set() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_desktop_ext_content_type_resource_destroy")
+    fn content_type_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_ext_content_type_manager_get")
+    fn content_type_manager_get() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_desktop_ext_content_type_bind")
+    fn content_type_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_fifo_set_barrier")
+    fn fifo_set_barrier() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_desktop_ext_fifo_wait_barrier")
+    fn fifo_wait_barrier() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_desktop_ext_fifo_resource_destroy")
+    fn fifo_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_ext_fifo_manager_get")
+    fn fifo_manager_get() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_desktop_ext_fifo_bind")
+    fn fifo_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_commit_timer_set_timestamp")
+    fn commit_timer_set_timestamp() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_commit_timer_resource_destroy")
+    fn commit_timer_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_ext_commit_timing_manager_get")
+    fn commit_timing_manager_get() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_desktop_ext_commit_timing_bind")
+    fn commit_timing_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_tearing_set_hint")
+    fn tearing_set_hint() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_desktop_ext_tearing_resource_destroy")
+    fn tearing_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_ext_tearing_manager_get")
+    fn tearing_manager_get() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_desktop_ext_tearing_bind")
+    fn tearing_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_xdg_output_resource_destroy")
+    fn xdg_output_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_ext_xdg_output_manager_get")
+    fn xdg_output_manager_get() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_desktop_ext_xdg_output_bind")
+    fn xdg_output_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_dialog_set_modal")
+    fn dialog_set_modal() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_desktop_ext_dialog_unset_modal")
+    fn dialog_unset_modal() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_desktop_ext_dialog_resource_destroy")
+    fn dialog_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_ext_dialog_manager_get")
+    fn dialog_manager_get() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_desktop_ext_dialog_bind")
+    fn dialog_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_exported_v1_resource_destroy")
+    fn exported_v1_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_ext_exported_v2_resource_destroy")
+    fn exported_v2_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_ext_exporter_v1_export")
+    fn exporter_v1_export() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_desktop_ext_importer_v1_import")
+    fn importer_v1_import() -> std.ffi.CFn<fn(WireClient, WireResource, u32, Option<std.ffi.CStr>)>
+    @c_symbol("wmwl_desktop_ext_imported_v1_set_parent")
+    fn imported_v1_set_parent() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_desktop_ext_imported_resource_destroy")
+    fn imported_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_ext_exporter_v2_export")
+    fn exporter_v2_export() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_desktop_ext_importer_v2_import")
+    fn importer_v2_import() -> std.ffi.CFn<fn(WireClient, WireResource, u32, Option<std.ffi.CStr>)>
+    @c_symbol("wmwl_desktop_ext_imported_v2_set_parent")
+    fn imported_v2_set_parent() -> std.ffi.CFn<fn(WireClient, WireResource, u64)>
+    @c_symbol("wmwl_desktop_ext_exporter_v1_bind")
+    fn exporter_v1_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_importer_v1_bind")
+    fn importer_v1_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_exporter_v2_bind")
+    fn exporter_v2_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_importer_v2_bind")
+    fn importer_v2_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_desktop_ext_toplevel_drag_resource_destroy")
+    fn toplevel_drag_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_ext_toplevel_drag_destroy_req")
+    fn toplevel_drag_destroy_req() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_desktop_ext_toplevel_drag_attach")
+    fn toplevel_drag_attach() -> std.ffi.CFn<fn(WireClient, WireResource, u64, i32, i32)>
+    @c_symbol("wmwl_desktop_ext_toplevel_drag_manager_destroyed")
+    fn toplevel_drag_manager_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_desktop_ext_toplevel_drag_manager_get")
+    fn toplevel_drag_manager_get() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_desktop_ext_toplevel_drag_bind")
+    fn toplevel_drag_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("buffer_resource_destroy")
+    fn buffer_resource_destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("buffer_impl")
+    fn buffer_impl() -> std.ffi.Ptr<u8>
+}
+
+extern service DesktopExtCHost {
+    fn host_of(handle: u64) -> u64 = "host_of"
+    fn mark_dirty(host: u64) = "mark_dirty"
+    fn now_ns() -> u64 = "now_ns"
+    fn surface_scale(surface: u64) -> i32 = "surface_scale"
+    fn sync_surface_ready(surface: u64) -> i32 = "sync_surface_ready"
+    fn buffer_drop_surface_ref(buffer: u64, surface: u64) = "buffer_drop_surface_ref"
+    fn surface_apply_role(surface: u64, attached: i32) = "surface_apply_role"
+    fn output_logical_size(host: u64, mut width: DesktopExtI32Box,
+                           mut height: DesktopExtI32Box) = "wmwl_output_logical_size"
+    fn push_event_activation(host: u64, move ev: WmwlEvent) = "wmwl_push_event_activation"
+    fn x11_mods_of(state: u64) -> u16 = "x11_mods_of"
+}
+
+// ---------------------------------------------------------------------------
+// Allocation, state slot and raw list helpers
+
+fn desktop_ext_state_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_DESKTOP_EXT)
+}
+
+fn desktop_ext_state_load(raw: u64) -> DesktopExtHostState needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DesktopExtHostState>(raw).read()
+}
+
+fn desktop_ext_state_store(raw: u64, state: DesktopExtHostState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DesktopExtHostState>(raw).write(state)
+}
+
+fn desktop_ext_root_host() -> u64 needs { BloodGlobals, std.Unsafe } {
+    let raw = desktop_ext_state_raw()
+    if raw == 0u64 { return 0u64; }
+    desktop_ext_state_load(raw).host
+}
+
+fn desktop_ext_alloc(size: u64) -> u64 needs { WlHeap, std.Unsafe } {
+    match wl_alloc_zeroed<u8>(size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn desktop_ext_free(ptr: u64) needs { WlHeap } {
+    wl_free_raw(ptr)
+}
+
+fn desktop_ext_list_read(link_raw: u64, index: u64) -> u64 needs { std.Unsafe } {
+    if link_raw == 0u64 { return 0u64; }
+    std.ffi.MutPtr.from_raw<u64>(link_raw).read_at(index)
+}
+
+fn desktop_ext_list_write(link_raw: u64, index: u64, value: u64) needs { std.Unsafe } {
+    if link_raw == 0u64 { return; }
+    std.ffi.MutPtr.from_raw<u64>(link_raw).write_at(index, value)
+}
+
+fn desktop_ext_list_init(head_raw: u64) needs { std.Unsafe } {
+    if head_raw == 0u64 { return; }
+    desktop_ext_list_write(head_raw, 0u64, head_raw)
+    desktop_ext_list_write(head_raw, 1u64, head_raw)
+}
+
+// Equivalent to wl_list_insert(list, elm): insert elm directly after list.
+fn desktop_ext_list_insert(list_raw: u64, elm_raw: u64) needs { std.Unsafe } {
+    if list_raw == 0u64 || elm_raw == 0u64 { return; }
+    let next = desktop_ext_list_read(list_raw, 1u64)
+    desktop_ext_list_write(elm_raw, 0u64, list_raw)
+    desktop_ext_list_write(elm_raw, 1u64, next)
+    if next != 0u64 { desktop_ext_list_write(next, 0u64, elm_raw) }
+    desktop_ext_list_write(list_raw, 1u64, elm_raw)
+}
+
+// Equivalent to wl_list_insert(head->prev, elm): append at the tail.
+fn desktop_ext_list_append(head_raw: u64, elm_raw: u64) needs { std.Unsafe } {
+    if head_raw == 0u64 || elm_raw == 0u64 { return; }
+    let tail = desktop_ext_list_read(head_raw, 0u64)
+    if tail == 0u64 { desktop_ext_list_insert(head_raw, elm_raw); return; }
+    desktop_ext_list_insert(tail, elm_raw)
+}
+
+fn desktop_ext_list_remove(elm_raw: u64) needs { std.Unsafe } {
+    if elm_raw == 0u64 { return; }
+    let prev = desktop_ext_list_read(elm_raw, 0u64)
+    let next = desktop_ext_list_read(elm_raw, 1u64)
+    if prev != 0u64 { desktop_ext_list_write(prev, 1u64, next) }
+    if next != 0u64 { desktop_ext_list_write(next, 0u64, prev) }
+    desktop_ext_list_write(elm_raw, 0u64, 0u64)
+    desktop_ext_list_write(elm_raw, 1u64, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Record accessors, field conversions and wire helpers
+
+fn desktop_ext_ctx_load(raw: u64) -> DesktopExtSurfaceContext needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DesktopExtSurfaceContext>(raw).read()
+}
+
+fn desktop_ext_ctx_store(raw: u64, ctx: DesktopExtSurfaceContext) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DesktopExtSurfaceContext>(raw).write(ctx)
+}
+
+fn desktop_ext_feedback_load(raw: u64) -> DesktopExtPresentFeedback needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DesktopExtPresentFeedback>(raw).read()
+}
+
+fn desktop_ext_feedback_store(raw: u64, rec: DesktopExtPresentFeedback) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DesktopExtPresentFeedback>(raw).write(rec)
+}
+
+fn desktop_ext_xdg_output_load(raw: u64) -> DesktopExtXdgOutput needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DesktopExtXdgOutput>(raw).read()
+}
+
+fn desktop_ext_xdg_output_store(raw: u64, rec: DesktopExtXdgOutput) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DesktopExtXdgOutput>(raw).write(rec)
+}
+
+fn desktop_ext_export_load(raw: u64) -> DesktopExtForeignExport needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DesktopExtForeignExport>(raw).read()
+}
+
+fn desktop_ext_export_store(raw: u64, rec: DesktopExtForeignExport) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DesktopExtForeignExport>(raw).write(rec)
+}
+
+fn desktop_ext_import_load(raw: u64) -> DesktopExtForeignImport needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DesktopExtForeignImport>(raw).read()
+}
+
+fn desktop_ext_import_store(raw: u64, rec: DesktopExtForeignImport) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DesktopExtForeignImport>(raw).write(rec)
+}
+
+fn desktop_ext_drag_load(raw: u64) -> DesktopExtToplevelDrag needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DesktopExtToplevelDrag>(raw).read()
+}
+
+fn desktop_ext_drag_store(raw: u64, rec: DesktopExtToplevelDrag) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DesktopExtToplevelDrag>(raw).write(rec)
+}
+
+fn desktop_ext_i32_bits(value: i32) -> u64 {
+    if value >= 0i32 {
+        value.to_u64()
+    } else {
+        (0x100000000i64 + value.to_i64()).to_u64()
+    }
+}
+
+fn desktop_ext_flag(value: u64) -> u32 {
+    if value.to_u32() != 0u32 { 1u32 } else { 0u32 }
+}
+
+fn desktop_ext_double_bits(value: u64) -> f64 {
+    std.f64.from_bits(value)
+}
+
+fn desktop_ext_f64_bits(value: f64) -> u64 {
+    std.f64.to_bits(value)
+}
+
+fn desktop_ext_surface_from_link(link_raw: u64) -> u64 needs { HostFieldAccessors } {
+    if link_raw == 0u64 { return 0u64; }
+    link_raw - hostfield_addr_WmwlSurface_link(0u64)
+}
+
+fn desktop_ext_output_from_link(link_raw: u64) -> u64 needs { HostFieldAccessors } {
+    if link_raw == 0u64 { return 0u64; }
+    link_raw - hostfield_addr_WmwlOutputRes_link(0u64)
+}
+
+fn desktop_ext_post_empty(res_raw: u64, opcode: u32) needs { WlServerDirect } {
+    if res_raw == 0u64 { return; }
+    wl_event_word(wire_resource_of(res_raw), opcode, 0u64)
+}
+
+fn desktop_ext_post_uint(res_raw: u64, opcode: u32, value: u32) needs { WlServerDirect } {
+    if res_raw == 0u64 { return; }
+    wl_event_uint(wire_resource_of(res_raw), opcode, value)
+}
+
+fn desktop_ext_post_int(res_raw: u64, opcode: u32, value: i32) needs { WlServerDirect } {
+    if res_raw == 0u64 { return; }
+    wl_event_int(wire_resource_of(res_raw), opcode, value)
+}
+
+fn desktop_ext_post_pair(
+    res_raw: u64, opcode: u32, first: i32, second: i32,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return; }
+    wl_event_pair_int(wire_resource_of(res_raw), opcode, first, second)
+}
+
+fn desktop_ext_post_static_string(
+    res_raw: u64, opcode: u32, text: std.ffi.CStr,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return; }
+    wl_event_string(wire_resource_of(res_raw), opcode, std.ffi.CStr.as_ptr(text))
+}
+
+fn desktop_ext_send_destroyed_import(
+    res_raw: u64, version: u32,
+) needs { WlServerDirect } {
+    let _ = version
+    if res_raw == 0u64 { return; }
+    desktop_ext_post_empty(res_raw, DE_IMPORTED_EV_DESTROYED)
+}
+
+fn desktop_ext_post_error_res(
+    res: WireResource, code: u32, message: std.ffi.CStr,
+) needs { WlServerDirect } {
+    WlServerDirect.resource_post_error(res, code, message)
+}
+
+fn desktop_ext_post_error_raw(
+    res_raw: u64, code: u32, message: std.ffi.CStr,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 { return; }
+    WlServerDirect.resource_post_error(wire_resource_of(res_raw), code, message)
+}
+
+fn desktop_ext_surface_user_data(
+    surface_raw: u64,
+) -> u64 needs { WlServerDirect } {
+    if surface_raw == 0u64 { return 0u64; }
+    WlServerDirect.resource_get_user_data(wire_resource_of(surface_raw))
+}
+
+fn desktop_ext_mark_dirty(host: u64) needs { DesktopExtCHost } {
+    if host != 0u64 { DesktopExtCHost.mark_dirty(host) }
+}
+
+fn desktop_ext_surface_ext_load_state(
+    s: u64,
+) -> SurfaceExtState needs { HostFieldAccessors } {
+    SurfaceExtState {
+        pending_deadline: hostfield_get_WmwlSurface_pending_deadline(s),
+        commit_time_ns: hostfield_get_WmwlSurface_commit_time_ns(s),
+        alpha_modifier: hostfield_get_WmwlSurface_alpha_modifier(s).to_u32(),
+        alpha_pending_value: hostfield_get_WmwlSurface_alpha_pending_value(s).to_u32(),
+        alpha_pending: desktop_ext_flag(hostfield_get_WmwlSurface_alpha_pending(s)),
+        content_type: hostfield_get_WmwlSurface_content_type(s).to_u32(),
+        content_type_pending_value:
+            hostfield_get_WmwlSurface_content_type_pending_value(s).to_u32(),
+        content_type_pending:
+            desktop_ext_flag(hostfield_get_WmwlSurface_content_type_pending(s)),
+        fifo_set_pending: desktop_ext_flag(hostfield_get_WmwlSurface_fifo_set_pending(s)),
+        fifo_wait_pending: desktop_ext_flag(hostfield_get_WmwlSurface_fifo_wait_pending(s)),
+        fifo_barrier: desktop_ext_flag(hostfield_get_WmwlSurface_fifo_barrier(s)),
+        timestamp_pending: desktop_ext_flag(hostfield_get_WmwlSurface_timestamp_pending(s)),
+        commit_waits: hostfield_get_WmwlSurface_commit_waits(s).to_u32(),
+        commit_timed: desktop_ext_flag(hostfield_get_WmwlSurface_commit_timed(s)),
+    }
+}
+
+fn desktop_ext_surface_ext_store_state(
+    s: u64, st: SurfaceExtState,
+) needs { HostFieldAccessors } {
+    hostfield_set_WmwlSurface_pending_deadline(s, st.pending_deadline)
+    hostfield_set_WmwlSurface_commit_time_ns(s, st.commit_time_ns)
+    hostfield_set_WmwlSurface_alpha_modifier(s, st.alpha_modifier.to_u64())
+    hostfield_set_WmwlSurface_alpha_pending_value(s, st.alpha_pending_value.to_u64())
+    hostfield_set_WmwlSurface_alpha_pending(
+        s, if st.alpha_pending != 0u32 { 1u64 } else { 0u64 },
+    )
+    hostfield_set_WmwlSurface_content_type(s, st.content_type.to_u64())
+    hostfield_set_WmwlSurface_content_type_pending_value(
+        s, st.content_type_pending_value.to_u64(),
+    )
+    hostfield_set_WmwlSurface_content_type_pending(
+        s, if st.content_type_pending != 0u32 { 1u64 } else { 0u64 },
+    )
+    hostfield_set_WmwlSurface_fifo_set_pending(
+        s, if st.fifo_set_pending != 0u32 { 1u64 } else { 0u64 },
+    )
+    hostfield_set_WmwlSurface_fifo_wait_pending(
+        s, if st.fifo_wait_pending != 0u32 { 1u64 } else { 0u64 },
+    )
+    hostfield_set_WmwlSurface_fifo_barrier(
+        s, if st.fifo_barrier != 0u32 { 1u64 } else { 0u64 },
+    )
+    hostfield_set_WmwlSurface_timestamp_pending(
+        s, if st.timestamp_pending != 0u32 { 1u64 } else { 0u64 },
+    )
+    hostfield_set_WmwlSurface_commit_waits(s, st.commit_waits.to_u64())
+    hostfield_set_WmwlSurface_commit_timed(
+        s, if st.commit_timed != 0u32 { 1u64 } else { 0u64 },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Surface extension behavior (presentation feedback, viewporter, alpha,
+// content-type, fifo, commit-timing, tearing)
+
+fn desktop_ext_surface_release_pending(
+    s: u64,
+) needs {
+    WlServerDirect, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+} {
+    let pending = hostfield_get_WmwlSurface_pending_buffer(s)
+    let buffer = hostfield_get_WmwlSurface_buffer(s)
+    let plan = surface_release_pending_plan(
+        hostfield_get_WmwlSurface_pending_detach(s).to_u32() != 0u32,
+        pending != 0u64,
+        pending != 0u64 && pending == buffer,
+        buffer != 0u64,
+    )
+    let host = hostfield_get_WmwlSurface_host(s)
+    if (plan & SURFACE_RELEASE_ACT_DETACH) != 0u32 {
+        hostfield_set_WmwlSurface_pending_detach(s, 0u64)
+        let old = hostfield_get_WmwlSurface_buffer(s)
+        hostfield_set_WmwlSurface_buffer(s, 0u64)
+        if old != 0u64 {
+            DesktopExtCHost.buffer_drop_surface_ref(old, s)
+        }
+        hostfield_set_WmwlSurface_drawable(s, 0u64)
+        DesktopExtCHost.surface_apply_role(s, 1i32)
+        desktop_ext_mark_dirty(host)
+        return
+    }
+    if pending == 0u64 { return; }
+    if (plan & SURFACE_RELEASE_ACT_SAME) != 0u32 {
+        hostfield_set_WmwlSurface_pending_buffer(s, 0u64)
+        desktop_ext_mark_dirty(host)
+        return
+    }
+    if (plan & SURFACE_RELEASE_ACT_APPLY) == 0u32 { return; }
+    let b = hostfield_get_WmwlSurface_pending_buffer(s)
+    hostfield_set_WmwlSurface_pending_buffer(s, 0u64)
+    if (plan & SURFACE_RELEASE_ACT_DROP_OLD) != 0u32 &&
+        hostfield_get_WmwlSurface_buffer(s) != 0u64 {
+        let old = hostfield_get_WmwlSurface_buffer(s)
+        hostfield_set_WmwlSurface_buffer(s, 0u64)
+        DesktopExtCHost.buffer_drop_surface_ref(old, s)
+    }
+    hostfield_set_WmwlSurface_buffer(s, b)
+    let kind = hostfield_get_WmwlBuffer_kind(b).to_u32()
+    if kind == WM_BUF_SOLID {
+        hostfield_set_WmwlSurface_bw(s, 1u64)
+        hostfield_set_WmwlSurface_bh(s, 1u64)
+    } else {
+        hostfield_set_WmwlSurface_bw(
+            s, desktop_ext_i32_bits(hostfield_get_WmwlBuffer_w(b).to_u32().to_i32()),
+        )
+        hostfield_set_WmwlSurface_bh(
+            s, desktop_ext_i32_bits(hostfield_get_WmwlBuffer_h(b).to_u32().to_i32()),
+        )
+    }
+    DesktopExtCHost.surface_apply_role(s, 1i32)
+    desktop_ext_mark_dirty(host)
+}
+
+fn desktop_ext_commit_timer_arm(
+    s: u64,
+) needs {
+    WlServerDirect, HostFieldAccessors, DesktopExtSymbols, DesktopExtCHost, std.Unsafe,
+} {
+    let h = hostfield_get_WmwlSurface_host(s)
+    if h == 0u64 { return; }
+    let event_loop = hostfield_get_WmwlHost_loop(h)
+    if event_loop == 0u64 { return; }
+    let timer = hostfield_get_WmwlSurface_commit_timer(s)
+    if timer == 0u64 {
+        timer = WlServerDirect.event_loop_add_timer(
+            event_loop, DesktopExtSymbols.commit_timer_cb().raw(), s,
+        )
+        hostfield_set_WmwlSurface_commit_timer(s, timer)
+    }
+    if timer == 0u64 { return; }
+    let now = DesktopExtCHost.now_ns()
+    let commit_time = hostfield_get_WmwlSurface_commit_time_ns(s)
+    let wait = if commit_time > now { commit_time - now } else { 0u64 }
+    let wait_ms = wait / 1000000u64 + 1u64
+    let clamped = if wait_ms > 2147483647u64 { 2147483647u64 } else { wait_ms }
+    let _ = WlServerDirect.event_source_timer_update(timer, clamped.to_i32())
+}
+
+fn desktop_ext_viewport_validate_commit(
+    s: u64,
+) -> bool needs {
+    WlServerDirect, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+} {
+    let viewport_res = hostfield_get_WmwlSurface_viewport_res(s)
+    if viewport_res == 0u64 { return true; }
+    let src_set = hostfield_get_WmwlSurface_vp_src_set(s).to_u32() != 0u32
+    let sx = desktop_ext_double_bits(hostfield_get_WmwlSurface_vp_src_x(s))
+    let sy = desktop_ext_double_bits(hostfield_get_WmwlSurface_vp_src_y(s))
+    let sw = desktop_ext_double_bits(hostfield_get_WmwlSurface_vp_src_w(s))
+    let sh = desktop_ext_double_bits(hostfield_get_WmwlSurface_vp_src_h(s))
+    let dst_set = hostfield_get_WmwlSurface_vp_dst_set(s).to_u32() != 0u32
+    if hostfield_get_WmwlSurface_vp_pending_reset(s).to_u32() != 0u32 {
+        src_set = false
+        dst_set = false
+    } else {
+        if hostfield_get_WmwlSurface_vp_pending_src(s).to_u32() != 0u32 {
+            src_set = hostfield_get_WmwlSurface_vp_psrc_valid(s).to_u32() != 0u32
+            if src_set {
+                sx = desktop_ext_double_bits(hostfield_get_WmwlSurface_vp_psrc_x(s))
+                sy = desktop_ext_double_bits(hostfield_get_WmwlSurface_vp_psrc_y(s))
+                sw = desktop_ext_double_bits(hostfield_get_WmwlSurface_vp_psrc_w(s))
+                sh = desktop_ext_double_bits(hostfield_get_WmwlSurface_vp_psrc_h(s))
+            }
+        }
+        if hostfield_get_WmwlSurface_vp_pending_dst(s).to_u32() != 0u32 {
+            dst_set = hostfield_get_WmwlSurface_vp_pdst_valid(s).to_u32() != 0u32
+        }
+    }
+    if !src_set { return true; }
+    let v_raw = WlServerDirect.resource_get_user_data(wire_resource_of(viewport_res))
+    if v_raw == 0u64 { return true; }
+    let ctx = desktop_ext_ctx_load(v_raw)
+    if ctx.resource == 0u64 { return true; }
+    let target = wire_resource_of(ctx.resource)
+    let buffer = hostfield_get_WmwlSurface_buffer(s)
+    if buffer == 0u64 {
+        let err = viewport_commit_check(
+            true, dst_set, sx, sy, sw, sh, false, 0i32, 0i32, false, 1i32,
+        )
+        if err == VIEWPORT_BAD_SIZE {
+            WlServerDirect.resource_post_error(
+                target, DE_VIEWPORT_ERR_BAD_SIZE,
+                c"fractional source size requires destination size",
+            )
+            return false
+        }
+        return true
+    }
+    let bw_raw = hostfield_get_WmwlSurface_bw(s).to_u32().to_i32()
+    let bh_raw = hostfield_get_WmwlSurface_bh(s).to_u32().to_i32()
+    let bw = if bw_raw > 0i32 { bw_raw } else { 0i32 }
+    let bh = if bh_raw > 0i32 { bh_raw } else { 0i32 }
+    let transform = hostfield_get_WmwlSurface_buffer_transform(s).to_u32().to_i32()
+    let swaps = transform == 1i32 || transform == 3i32 ||
+        transform == 5i32 || transform == 7i32
+    let scale = DesktopExtCHost.surface_scale(s)
+    let err = viewport_commit_check(
+        true, dst_set, sx, sy, sw, sh, true, bw, bh, swaps, scale,
+    )
+    if err == VIEWPORT_BAD_SIZE {
+        WlServerDirect.resource_post_error(
+            target, DE_VIEWPORT_ERR_BAD_SIZE,
+            c"fractional source size requires destination size",
+        )
+        return false
+    }
+    if err == VIEWPORT_OUT_OF_BUFFER {
+        WlServerDirect.resource_post_error(
+            target, DE_VIEWPORT_ERR_OUT_OF_BUFFER,
+            c"source rectangle outside buffer",
+        )
+        return false
+    }
+    true
+}
+
+@c_fn("surface_ext_init")
+pub fn surface_ext_init_host(s: u64) {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if s == 0u64 { return; }
+        desktop_ext_list_init(hostfield_addr_WmwlSurface_present_feedbacks(s))
+        hostfield_set_WmwlSurface_alpha_modifier(s, 0x10000u64)
+        hostfield_set_WmwlSurface_alpha_pending_value(s, 0x10000u64)
+        hostfield_set_WmwlSurface_commit_time_ns(s, 0u64)
+    }
+}
+
+@c_fn("surface_ext_free")
+pub fn surface_ext_free_host(s: u64) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+    } {
+        if s == 0u64 { return; }
+        let timer = hostfield_get_WmwlSurface_commit_timer(s)
+        if timer != 0u64 {
+            let _ = WlServerDirect.event_source_remove(timer)
+            hostfield_set_WmwlSurface_commit_timer(s, 0u64)
+        }
+        let pending = hostfield_get_WmwlSurface_pending_buffer(s)
+        if pending != 0u64 {
+            hostfield_set_WmwlSurface_pending_buffer(s, 0u64)
+            DesktopExtCHost.buffer_drop_surface_ref(pending, s)
+        }
+        let held = hostfield_get_WmwlSurface_held_prev(s)
+        if held != 0u64 {
+            hostfield_set_WmwlSurface_held_prev(s, 0u64)
+            DesktopExtCHost.buffer_drop_surface_ref(held, s)
+        }
+        let dialog = hostfield_get_WmwlSurface_dialog_res(s)
+        if dialog != 0u64 {
+            hostfield_set_WmwlSurface_dialog_res(s, 0u64)
+            WlServerDirect.resource_set_user_data(wire_resource_of(dialog), 0u64)
+        }
+        let head = hostfield_addr_WmwlSurface_present_feedbacks(s)
+        let fb_raw = desktop_ext_list_read(head, 1u64)
+        while fb_raw != 0u64 && fb_raw != head {
+            let fb = desktop_ext_feedback_load(fb_raw)
+            let next = fb.link_next
+            desktop_ext_post_empty(fb.resource, DE_PRESENTATION_FEEDBACK_EV_DISCARDED)
+            WlServerDirect.resource_destroy(wire_resource_of(fb.resource))
+            fb_raw = next
+        }
+    }
+}
+
+@c_fn("surface_ext_surface_gone")
+pub fn surface_ext_surface_gone_host(s: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+    } {
+        if s == 0u64 { return; }
+        desktop_ext_foreign_surface_gone(s)
+        let viewport_res = hostfield_get_WmwlSurface_viewport_res(s)
+        if viewport_res != 0u64 {
+            let v_raw = WlServerDirect.resource_get_user_data(
+                wire_resource_of(viewport_res),
+            )
+            if v_raw != 0u64 {
+                let ctx = desktop_ext_ctx_load(v_raw)
+                let next = DesktopExtSurfaceContext {
+                    resource: ctx.resource, surface: 0u64,
+                }
+                desktop_ext_ctx_store(v_raw, next)
+            }
+            hostfield_set_WmwlSurface_viewport_res(s, 0u64)
+        }
+        let alpha_res = hostfield_get_WmwlSurface_alpha_res(s)
+        if alpha_res != 0u64 {
+            let a_raw = WlServerDirect.resource_get_user_data(
+                wire_resource_of(alpha_res),
+            )
+            if a_raw != 0u64 {
+                let ctx = desktop_ext_ctx_load(a_raw)
+                let next = DesktopExtSurfaceContext {
+                    resource: ctx.resource, surface: 0u64,
+                }
+                desktop_ext_ctx_store(a_raw, next)
+            }
+            hostfield_set_WmwlSurface_alpha_res(s, 0u64)
+        }
+        let fifo_res = hostfield_get_WmwlSurface_fifo_res(s)
+        if fifo_res != 0u64 {
+            let f_raw = WlServerDirect.resource_get_user_data(
+                wire_resource_of(fifo_res),
+            )
+            if f_raw != 0u64 {
+                let ctx = desktop_ext_ctx_load(f_raw)
+                let next = DesktopExtSurfaceContext {
+                    resource: ctx.resource, surface: 0u64,
+                }
+                desktop_ext_ctx_store(f_raw, next)
+            }
+            hostfield_set_WmwlSurface_fifo_res(s, 0u64)
+        }
+        let commit_timer_res = hostfield_get_WmwlSurface_commit_timer_res(s)
+        if commit_timer_res != 0u64 {
+            let t_raw = WlServerDirect.resource_get_user_data(
+                wire_resource_of(commit_timer_res),
+            )
+            if t_raw != 0u64 {
+                let ctx = desktop_ext_ctx_load(t_raw)
+                let next = DesktopExtSurfaceContext {
+                    resource: ctx.resource, surface: 0u64,
+                }
+                desktop_ext_ctx_store(t_raw, next)
+            }
+            hostfield_set_WmwlSurface_commit_timer_res(s, 0u64)
+        }
+    }
+}
+
+@c_fn("surface_ext_commit")
+pub fn surface_ext_commit_host(s: u64) -> i32 {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, DesktopExtCHost, std.Unsafe,
+    } {
+        if s == 0u64 { return 0i32; }
+        let h = hostfield_get_WmwlSurface_host(s)
+        let new_gen = presentation_gen_next(
+            hostfield_get_WmwlSurface_commit_gen(s).to_u32().to_i32(),
+        )
+        hostfield_set_WmwlSurface_commit_gen(s, (new_gen.to_u32()).to_u64())
+        let head = hostfield_addr_WmwlSurface_present_feedbacks(s)
+        let fb_raw = desktop_ext_list_read(head, 1u64)
+        while fb_raw != 0u64 && fb_raw != head {
+            let fb = desktop_ext_feedback_load(fb_raw)
+            let next = fb.link_next
+            if presentation_feedback_discard(fb.commit_gen, new_gen) {
+                desktop_ext_post_empty(
+                    fb.resource, DE_PRESENTATION_FEEDBACK_EV_DISCARDED,
+                )
+                WlServerDirect.resource_destroy(wire_resource_of(fb.resource))
+            }
+            fb_raw = next
+        }
+        if !desktop_ext_viewport_validate_commit(s) { return -1i32; }
+        if hostfield_get_WmwlSurface_vp_pending_reset(s).to_u32() != 0u32 {
+            hostfield_set_WmwlSurface_vp_pending_reset(s, 0u64)
+            hostfield_set_WmwlSurface_vp_src_set(s, 0u64)
+            hostfield_set_WmwlSurface_vp_dst_set(s, 0u64)
+            hostfield_set_WmwlSurface_vp_pending_src(s, 0u64)
+            hostfield_set_WmwlSurface_vp_pending_dst(s, 0u64)
+            desktop_ext_mark_dirty(h)
+        }
+        if hostfield_get_WmwlSurface_vp_pending_src(s).to_u32() != 0u32 {
+            hostfield_set_WmwlSurface_vp_src_set(
+                s, if hostfield_get_WmwlSurface_vp_psrc_valid(s).to_u32() != 0u32 {
+                    1u64
+                } else {
+                    0u64
+                },
+            )
+            hostfield_set_WmwlSurface_vp_src_x(
+                s, hostfield_get_WmwlSurface_vp_psrc_x(s),
+            )
+            hostfield_set_WmwlSurface_vp_src_y(
+                s, hostfield_get_WmwlSurface_vp_psrc_y(s),
+            )
+            hostfield_set_WmwlSurface_vp_src_w(
+                s, hostfield_get_WmwlSurface_vp_psrc_w(s),
+            )
+            hostfield_set_WmwlSurface_vp_src_h(
+                s, hostfield_get_WmwlSurface_vp_psrc_h(s),
+            )
+            hostfield_set_WmwlSurface_vp_pending_src(s, 0u64)
+        }
+        if hostfield_get_WmwlSurface_vp_pending_dst(s).to_u32() != 0u32 {
+            hostfield_set_WmwlSurface_vp_dst_set(
+                s, if hostfield_get_WmwlSurface_vp_pdst_valid(s).to_u32() != 0u32 {
+                    1u64
+                } else {
+                    0u64
+                },
+            )
+            hostfield_set_WmwlSurface_vp_dst_w(
+                s, hostfield_get_WmwlSurface_vp_pdst_w(s),
+            )
+            hostfield_set_WmwlSurface_vp_dst_h(
+                s, hostfield_get_WmwlSurface_vp_pdst_h(s),
+            )
+            hostfield_set_WmwlSurface_vp_pending_dst(s, 0u64)
+            desktop_ext_mark_dirty(h)
+        }
+        let ext = desktop_ext_surface_ext_load_state(s)
+        let (next_ext, actions) = surface_ext_commit_transition(
+            ext,
+            hostfield_get_WmwlSurface_attach_pending(s).to_u32() != 0u32,
+            hostfield_get_WmwlSurface_attach_same(s).to_u32() != 0u32,
+            DesktopExtCHost.now_ns(),
+        )
+        desktop_ext_surface_ext_store_state(s, next_ext)
+        if (actions & EXT_ACT_MARK_DIRTY) != 0u32 { desktop_ext_mark_dirty(h) }
+        if (actions & EXT_ACT_ARM_TIMER) != 0u32 {
+            desktop_ext_commit_timer_arm(s)
+        }
+        if (actions & EXT_ACT_RELEASE_PENDING) != 0u32 {
+            desktop_ext_surface_release_pending(s)
+        }
+        if (actions & EXT_ACT_KEEP_HELD) != 0u32 {
+            hostfield_set_WmwlSurface_held_prev(
+                s, hostfield_get_WmwlSurface_buffer(s),
+            )
+        }
+        if hostfield_get_WmwlSurface_commit_waits(s).to_u32() != 0u32 {
+            1i32
+        } else {
+            0i32
+        }
+    }
+}
+
+@c_fn("surface_ext_presented")
+pub fn surface_ext_presented_host(s: u64) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+    } {
+        if s == 0u64 { return; }
+        let ext = desktop_ext_surface_ext_load_state(s)
+        let (next_ext, actions) = surface_ext_presented_transition(ext)
+        desktop_ext_surface_ext_store_state(s, next_ext)
+        if (actions & EXT_ACT_RELEASE_PENDING) != 0u32 {
+            desktop_ext_surface_release_pending(s)
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_ext_commit_timer_cb")
+pub fn desktop_ext_commit_timer_cb(data: u64) -> i32 {
+    provide {
+        WlServerDirect, HostFieldAccessors, DesktopExtSymbols, DesktopExtCHost,
+        std.Unsafe,
+    } {
+        let s = data
+        if s == 0u64 { return 0i32; }
+        let host = hostfield_get_WmwlSurface_host(s)
+        if host == 0u64 { return 0i32; }
+        let ext = desktop_ext_surface_ext_load_state(s)
+        let (next_ext, actions) = surface_ext_timer_transition(
+            ext, DesktopExtCHost.now_ns(),
+        )
+        desktop_ext_surface_ext_store_state(s, next_ext)
+        if (actions & EXT_ACT_ARM_TIMER) != 0u32 {
+            desktop_ext_commit_timer_arm(s)
+            return 0i32
+        }
+        if (actions & EXT_ACT_RELEASE_PENDING) != 0u32 {
+            desktop_ext_surface_release_pending(s)
+        }
+        if (actions & EXT_ACT_MARK_DIRTY) != 0u32 {
+            desktop_ext_mark_dirty(host)
+        }
+        0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_presentation
+
+@c_fn("wmwl_desktop_ext_present_feedback_destroy")
+pub fn desktop_ext_present_feedback_destroy(res: WireResource) {
+    provide { WlServerDirect, WlHeap, std.Unsafe } {
+        let fb_raw = WlServerDirect.resource_get_user_data(res)
+        if fb_raw == 0u64 { return; }
+        desktop_ext_list_remove(fb_raw)
+        desktop_ext_free(fb_raw)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_presentation_feedback")
+pub fn desktop_ext_presentation_feedback(
+    client: WireClient, res: WireResource, surface_raw: u64, callback_id: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, DesktopExtSymbols, std.Unsafe,
+    } {
+        let _ = res
+        let s = desktop_ext_surface_user_data(surface_raw)
+        if s == 0u64 { return; }
+        let iface = WlServerDirect.wp_presentation_feedback_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, callback_id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let fb_raw = desktop_ext_alloc(std.mem.size_of<DesktopExtPresentFeedback>())
+        if fb_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let commit_gen = presentation_feedback_gen(
+            hostfield_get_WmwlSurface_commit_gen(s).to_u32().to_i32(),
+        )
+        desktop_ext_feedback_store(fb_raw, DesktopExtPresentFeedback {
+            link_prev: 0u64,
+            link_next: 0u64,
+            resource: r_raw,
+            commit_gen: commit_gen,
+            pad: 0u32,
+        })
+        let head = hostfield_addr_WmwlSurface_present_feedbacks(s)
+        desktop_ext_list_insert(head, fb_raw)
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw), 0u64, fb_raw,
+            DesktopExtSymbols.present_feedback_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_presentation_bind")
+pub fn desktop_ext_presentation_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, DesktopExtSymbols, std.Unsafe,
+    } {
+        let _ = data
+        let iface = WlServerDirect.wp_presentation_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state_raw = desktop_ext_state_raw()
+        if state_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state = desktop_ext_state_load(state_raw)
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw), state.presentation_impl, 0u64, 0u64,
+        )
+        desktop_ext_post_uint(r_raw, DE_PRESENTATION_EV_CLOCK_ID, 1u32)
+    }
+}
+
+@c_fn("presentation_present")
+pub fn presentation_present_host(h: u64) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+    } {
+        if h == 0u64 { return; }
+        let ts_ns = DesktopExtCHost.now_ns()
+        let sec = ts_ns / 1000000000u64
+        let nsec = ts_ns % 1000000000u64
+        let cur_seq = hostfield_get_WmwlHost_present_seq(h).to_u32()
+        let seq = if cur_seq == 0xFFFFFFFFu32 { 0u32 } else { cur_seq + 1u32 }
+        hostfield_set_WmwlHost_present_seq(h, seq.to_u64())
+        let seq_hi = (seq.to_u64() >> 32u64).to_u32()
+        let head = hostfield_addr_WmwlHost_surfaces(h)
+        let s_link = desktop_ext_list_read(head, 1u64)
+        while s_link != 0u64 && s_link != head {
+            let s_next = desktop_ext_list_read(s_link, 1u64)
+            let s = desktop_ext_surface_from_link(s_link)
+            if s != 0u64 {
+                let ready = DesktopExtCHost.sync_surface_ready(s) != 0i32
+                let waits =
+                    hostfield_get_WmwlSurface_commit_waits(s).to_u32() != 0u32
+                let commit_gen = hostfield_get_WmwlSurface_commit_gen(s).to_u32().to_i32()
+                let fb_head = hostfield_addr_WmwlSurface_present_feedbacks(s)
+                let fb_raw = desktop_ext_list_read(fb_head, 1u64)
+                while fb_raw != 0u64 && fb_raw != fb_head {
+                    let fb = desktop_ext_feedback_load(fb_raw)
+                    let fb_next = fb.link_next
+                    if presentation_feedback_present(
+                        fb.commit_gen, commit_gen, ready, waits,
+                    ) {
+                        let args = WlArgumentWords7 {
+                            w0: WlArgumentWord { word: (sec >> 32u64).to_u32().to_u64() },
+                            w1: WlArgumentWord { word: sec.to_u32().to_u64() },
+                            w2: WlArgumentWord { word: nsec.to_u32().to_u64() },
+                            w3: WlArgumentWord { word: DE_PRESENTATION_REFRESH_NS.to_u64() },
+                            w4: WlArgumentWord { word: seq_hi.to_u64() },
+                            w5: WlArgumentWord { word: seq.to_u64() },
+                            w6: WlArgumentWord { word: 0u64 },
+                        }
+                        wl_event_words7(
+                            wire_resource_of(fb.resource),
+                            DE_PRESENTATION_FEEDBACK_EV_PRESENTED, args,
+                        )
+                        WlServerDirect.resource_destroy(wire_resource_of(fb.resource))
+                    }
+                    fb_raw = fb_next
+                }
+            }
+            s_link = s_next
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_viewporter
+
+@c_fn("wmwl_desktop_ext_viewport_set_source")
+pub fn desktop_ext_viewport_set_source(
+    _client: WireClient, res: WireResource,
+    x: i32, y: i32, w: i32, h: i32,
+) {
+    provide { WlServerDirect, HostFieldAccessors, std.Unsafe } {
+        let v_raw = WlServerDirect.resource_get_user_data(res)
+        if v_raw == 0u64 { return; }
+        let ctx = desktop_ext_ctx_load(v_raw)
+        if ctx.surface == 0u64 {
+            desktop_ext_post_error_res(
+                res, DE_VIEWPORT_ERR_NO_SURFACE, c"surface was destroyed",
+            )
+            return
+        }
+        let s = ctx.surface
+        if x == -256i32 && y == -256i32 && w == -256i32 && h == -256i32 {
+            hostfield_set_WmwlSurface_vp_pending_src(s, 1u64)
+            hostfield_set_WmwlSurface_vp_psrc_valid(s, 0u64)
+            return
+        }
+        if x < 0i32 || y < 0i32 {
+            desktop_ext_post_error_res(
+                res, DE_VIEWPORT_ERR_BAD_VALUE, c"negative source origin",
+            )
+            return
+        }
+        if w <= 0i32 || h <= 0i32 {
+            desktop_ext_post_error_res(
+                res, DE_VIEWPORT_ERR_BAD_SIZE, c"negative source size",
+            )
+            return
+        }
+        hostfield_set_WmwlSurface_vp_pending_src(s, 1u64)
+        hostfield_set_WmwlSurface_vp_psrc_valid(s, 1u64)
+        let div = 256.0f64
+        hostfield_set_WmwlSurface_vp_psrc_x(
+            s, desktop_ext_f64_bits(x.to_f64() / div),
+        )
+        hostfield_set_WmwlSurface_vp_psrc_y(
+            s, desktop_ext_f64_bits(y.to_f64() / div),
+        )
+        hostfield_set_WmwlSurface_vp_psrc_w(
+            s, desktop_ext_f64_bits(w.to_f64() / div),
+        )
+        hostfield_set_WmwlSurface_vp_psrc_h(
+            s, desktop_ext_f64_bits(h.to_f64() / div),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_viewport_set_destination")
+pub fn desktop_ext_viewport_set_destination(
+    _client: WireClient, res: WireResource, width: i32, height: i32,
+) {
+    provide { WlServerDirect, HostFieldAccessors, std.Unsafe } {
+        let v_raw = WlServerDirect.resource_get_user_data(res)
+        if v_raw == 0u64 { return; }
+        let ctx = desktop_ext_ctx_load(v_raw)
+        if ctx.surface == 0u64 {
+            desktop_ext_post_error_res(
+                res, DE_VIEWPORT_ERR_NO_SURFACE, c"surface was destroyed",
+            )
+            return
+        }
+        let s = ctx.surface
+        hostfield_set_WmwlSurface_vp_pending_dst(s, 1u64)
+        if width == -1i32 && height == -1i32 {
+            hostfield_set_WmwlSurface_vp_pdst_valid(s, 0u64)
+            return
+        }
+        if width <= 0i32 || height <= 0i32 {
+            desktop_ext_post_error_res(
+                res, DE_VIEWPORT_ERR_BAD_SIZE, c"invalid destination size",
+            )
+            return
+        }
+        hostfield_set_WmwlSurface_vp_pdst_valid(s, 1u64)
+        hostfield_set_WmwlSurface_vp_pdst_w(s, desktop_ext_i32_bits(width))
+        hostfield_set_WmwlSurface_vp_pdst_h(s, desktop_ext_i32_bits(height))
+    }
+}
+
+@c_fn("wmwl_desktop_ext_viewport_resource_destroy")
+pub fn desktop_ext_viewport_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+    } {
+        let v_raw = WlServerDirect.resource_get_user_data(res)
+        if v_raw == 0u64 { return; }
+        let ctx = desktop_ext_ctx_load(v_raw)
+        if ctx.surface != 0u64 {
+            let s = ctx.surface
+            let res_id = wire_resource_identity(res)
+            if hostfield_get_WmwlSurface_viewport_res(s) == res_id {
+                hostfield_set_WmwlSurface_viewport_res(s, 0u64)
+                hostfield_set_WmwlSurface_vp_pending_reset(s, 1u64)
+                desktop_ext_mark_dirty(hostfield_get_WmwlSurface_host(s))
+            }
+        }
+        desktop_ext_free(v_raw)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_viewporter_get_viewport")
+pub fn desktop_ext_viewporter_get_viewport(
+    client: WireClient, res: WireResource, id: u32, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        let s = desktop_ext_surface_user_data(surface_raw)
+        if s != 0u64 && hostfield_get_WmwlSurface_viewport_res(s) != 0u64 {
+            desktop_ext_post_error_res(
+                res, DE_VIEWPORTER_ERR_VIEWPORT_EXISTS,
+                c"surface already has a viewport",
+            )
+            return
+        }
+        let iface = WlServerDirect.wp_viewport_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let v_raw = desktop_ext_alloc(std.mem.size_of<DesktopExtSurfaceContext>())
+        if v_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        desktop_ext_ctx_store(v_raw, DesktopExtSurfaceContext {
+            resource: r_raw, surface: s,
+        })
+        if s != 0u64 {
+            hostfield_set_WmwlSurface_viewport_res(s, r_raw)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw), desktop_ext_state_table_checked("viewport_impl"),
+            v_raw, DesktopExtSymbols.viewport_resource_destroy().raw(),
+        )
+    }
+}
+
+fn desktop_ext_state_table_checked(kind: str) -> u64
+    needs { BloodGlobals, std.Unsafe } {
+    let raw = desktop_ext_state_raw()
+    if raw == 0u64 { return 0u64; }
+    let state = desktop_ext_state_load(raw)
+    if kind == "viewport_impl" { return state.viewport_impl }
+    if kind == "presentation_impl" { return state.presentation_impl }
+    if kind == "viewporter_impl" { return state.viewporter_impl }
+    if kind == "single_pixel_impl" { return state.single_pixel_impl }
+    if kind == "alpha_impl" { return state.alpha_impl }
+    if kind == "alpha_surface_impl" { return state.alpha_surface_impl }
+    if kind == "content_type_manager_impl" { return state.content_type_manager_impl }
+    if kind == "content_type_impl" { return state.content_type_impl }
+    if kind == "fifo_manager_impl" { return state.fifo_manager_impl }
+    if kind == "fifo_impl" { return state.fifo_impl }
+    if kind == "commit_timing_manager_impl" { return state.commit_timing_manager_impl }
+    if kind == "commit_timer_impl" { return state.commit_timer_impl }
+    if kind == "tearing_manager_impl" { return state.tearing_manager_impl }
+    if kind == "tearing_impl" { return state.tearing_impl }
+    if kind == "xdg_output_manager_impl" { return state.xdg_output_manager_impl }
+    if kind == "xdg_output_impl" { return state.xdg_output_impl }
+    if kind == "dialog_manager_impl" { return state.dialog_manager_impl }
+    if kind == "dialog_impl" { return state.dialog_impl }
+    if kind == "exporter_v1_impl" { return state.exporter_v1_impl }
+    if kind == "importer_v1_impl" { return state.importer_v1_impl }
+    if kind == "exported_v1_impl" { return state.exported_v1_impl }
+    if kind == "imported_v1_impl" { return state.imported_v1_impl }
+    if kind == "exporter_v2_impl" { return state.exporter_v2_impl }
+    if kind == "importer_v2_impl" { return state.importer_v2_impl }
+    if kind == "exported_v2_impl" { return state.exported_v2_impl }
+    if kind == "imported_v2_impl" { return state.imported_v2_impl }
+    if kind == "toplevel_drag_manager_impl" { return state.toplevel_drag_manager_impl }
+    if kind == "toplevel_drag_impl" { return state.toplevel_drag_impl }
+    0u64
+}
+
+@c_fn("wmwl_desktop_ext_viewporter_bind")
+pub fn desktop_ext_viewporter_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let _ = data
+        let iface = WlServerDirect.wp_viewporter_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("viewporter_impl"), 0u64, 0u64,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_single_pixel_buffer_manager_v1
+
+fn desktop_ext_wmwl_buffer_size() -> u64 needs { HostFieldAccessors } {
+    // WmwlBuffer ends with `struct wl_list link` (2 * u64), alignment 8.
+    hostfield_addr_WmwlBuffer_link(0u64) + 16u64
+}
+
+@c_fn("wmwl_desktop_ext_single_pixel_create")
+pub fn desktop_ext_single_pixel_create(
+    client: WireClient, _res: WireResource, id: u32,
+    r: u32, g: u32, b: u32, a: u32,
+) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, DesktopExtSymbols,
+        BloodGlobals, std.Unsafe,
+    } {
+        let iface = WlServerDirect.wl_buffer_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let host = desktop_ext_root_host()
+        let buf_raw = desktop_ext_alloc(desktop_ext_wmwl_buffer_size())
+        if buf_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        hostfield_set_WmwlBuffer_resource(buf_raw, r_raw)
+        hostfield_set_WmwlBuffer_kind(buf_raw, WM_BUF_SOLID.to_u64())
+        hostfield_set_WmwlBuffer_w(buf_raw, 1u64)
+        hostfield_set_WmwlBuffer_h(buf_raw, 1u64)
+        let solid = ((a & 0xFFu32) << 24u32) |
+            ((r & 0xFFu32) << 16u32) |
+            ((g & 0xFFu32) << 8u32) |
+            (b & 0xFFu32)
+        hostfield_set_WmwlBuffer_solid_argb(buf_raw, solid.to_u64())
+        if host != 0u64 {
+            let list_head = hostfield_addr_WmwlHost_buffers(host)
+            let link_addr = hostfield_addr_WmwlBuffer_link(buf_raw)
+            desktop_ext_list_insert(list_head, link_addr)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            DesktopExtSymbols.buffer_impl().raw(),
+            buf_raw,
+            DesktopExtSymbols.buffer_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_single_pixel_bind")
+pub fn desktop_ext_single_pixel_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let _ = data
+        let iface = WlServerDirect.wp_single_pixel_buffer_manager_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("single_pixel_impl"), 0u64, 0u64,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_alpha_modifier_v1
+
+@c_fn("wmwl_desktop_ext_alpha_set_multiplier")
+pub fn desktop_ext_alpha_set_multiplier(
+    _client: WireClient, res: WireResource, factor: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, std.Unsafe,
+    } {
+        let a_raw = WlServerDirect.resource_get_user_data(res)
+        if a_raw == 0u64 { return; }
+        let ctx = desktop_ext_ctx_load(a_raw)
+        if ctx.surface == 0u64 {
+            desktop_ext_post_error_res(
+                res, DE_ALPHA_SURFACE_ERR_NO_SURFACE, c"surface was destroyed",
+            )
+            return
+        }
+        let ext = desktop_ext_surface_ext_load_state(ctx.surface)
+        let next = surface_ext_request_transition(ext, EXT_REQ_ALPHA, factor)
+        desktop_ext_surface_ext_store_state(ctx.surface, next)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_alpha_resource_destroy")
+pub fn desktop_ext_alpha_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, std.Unsafe,
+    } {
+        let a_raw = WlServerDirect.resource_get_user_data(res)
+        if a_raw == 0u64 { return; }
+        let ctx = desktop_ext_ctx_load(a_raw)
+        if ctx.surface != 0u64 {
+            let s = ctx.surface
+            let res_id = wire_resource_identity(res)
+            if hostfield_get_WmwlSurface_alpha_res(s) == res_id {
+                hostfield_set_WmwlSurface_alpha_res(s, 0u64)
+            }
+        }
+        desktop_ext_free(a_raw)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_alpha_get_surface")
+pub fn desktop_ext_alpha_get_surface(
+    client: WireClient, res: WireResource, id: u32, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        let s = desktop_ext_surface_user_data(surface_raw)
+        if s != 0u64 && hostfield_get_WmwlSurface_alpha_res(s) != 0u64 {
+            desktop_ext_post_error_res(
+                res, DE_ALPHA_MGR_ERR_ALREADY_CONSTRUCTED,
+                c"surface already has an alpha modifier",
+            )
+            return
+        }
+        let iface = WlServerDirect.wp_alpha_modifier_surface_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let a_raw = desktop_ext_alloc(std.mem.size_of<DesktopExtSurfaceContext>())
+        if a_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        desktop_ext_ctx_store(a_raw, DesktopExtSurfaceContext {
+            resource: r_raw, surface: s,
+        })
+        if s != 0u64 {
+            hostfield_set_WmwlSurface_alpha_res(s, r_raw)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("alpha_surface_impl"), a_raw,
+            DesktopExtSymbols.alpha_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_alpha_bind")
+pub fn desktop_ext_alpha_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let _ = data
+        let iface = WlServerDirect.wp_alpha_modifier_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("alpha_impl"), 0u64, 0u64,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_content_type_manager_v1
+
+@c_fn("wmwl_desktop_ext_content_type_set")
+pub fn desktop_ext_content_type_set(
+    _client: WireClient, res: WireResource, content_type: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return; }
+        let ext = desktop_ext_surface_ext_load_state(s)
+        let next = surface_ext_request_transition(
+            ext, EXT_REQ_CONTENT, content_type,
+        )
+        desktop_ext_surface_ext_store_state(s, next)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_content_type_resource_destroy")
+pub fn desktop_ext_content_type_resource_destroy(res: WireResource) {
+    provide { WlServerDirect, HostFieldAccessors, std.Unsafe } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return; }
+        let res_id = wire_resource_identity(res)
+        if hostfield_get_WmwlSurface_content_type_res(s) == res_id {
+            hostfield_set_WmwlSurface_content_type_res(s, 0u64)
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_ext_content_type_manager_get")
+pub fn desktop_ext_content_type_manager_get(
+    client: WireClient, res: WireResource, id: u32, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        let _ = res
+        let s = desktop_ext_surface_user_data(surface_raw)
+        let iface = WlServerDirect.wp_content_type_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        if s != 0u64 {
+            hostfield_set_WmwlSurface_content_type_res(s, r_raw)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("content_type_impl"), s,
+            DesktopExtSymbols.content_type_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_content_type_bind")
+pub fn desktop_ext_content_type_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let _ = data
+        let iface = WlServerDirect.wp_content_type_manager_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("content_type_manager_impl"), 0u64, 0u64,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_fifo_manager_v1
+
+fn desktop_ext_fifo_request(
+    res: WireResource, request: u32,
+) needs { WlServerDirect, HostFieldAccessors, std.Unsafe } {
+    let f_raw = WlServerDirect.resource_get_user_data(res)
+    if f_raw == 0u64 { return; }
+    let ctx = desktop_ext_ctx_load(f_raw)
+    if ctx.surface == 0u64 {
+        desktop_ext_post_error_res(
+            res, DE_FIFO_ERR_SURFACE_DESTROYED, c"surface was destroyed",
+        )
+        return
+    }
+    let ext = desktop_ext_surface_ext_load_state(ctx.surface)
+    let next = surface_ext_request_transition(ext, request, 0u32)
+    desktop_ext_surface_ext_store_state(ctx.surface, next)
+}
+
+@c_fn("wmwl_desktop_ext_fifo_set_barrier")
+pub fn desktop_ext_fifo_set_barrier(_client: WireClient, res: WireResource) {
+    provide {
+        WlServerDirect, HostFieldAccessors, std.Unsafe,
+    } {
+        desktop_ext_fifo_request(res, EXT_REQ_FIFO_SET)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_fifo_wait_barrier")
+pub fn desktop_ext_fifo_wait_barrier(_client: WireClient, res: WireResource) {
+    provide {
+        WlServerDirect, HostFieldAccessors, std.Unsafe,
+    } {
+        desktop_ext_fifo_request(res, EXT_REQ_FIFO_WAIT)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_fifo_resource_destroy")
+pub fn desktop_ext_fifo_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, std.Unsafe,
+    } {
+        let f_raw = WlServerDirect.resource_get_user_data(res)
+        if f_raw == 0u64 { return; }
+        let ctx = desktop_ext_ctx_load(f_raw)
+        if ctx.surface != 0u64 {
+            let s = ctx.surface
+            let res_id = wire_resource_identity(res)
+            if hostfield_get_WmwlSurface_fifo_res(s) == res_id {
+                hostfield_set_WmwlSurface_fifo_res(s, 0u64)
+            }
+        }
+        desktop_ext_free(f_raw)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_fifo_manager_get")
+pub fn desktop_ext_fifo_manager_get(
+    client: WireClient, res: WireResource, id: u32, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        let s = desktop_ext_surface_user_data(surface_raw)
+        if s != 0u64 && hostfield_get_WmwlSurface_fifo_res(s) != 0u64 {
+            desktop_ext_post_error_res(
+                res, DE_FIFO_MGR_ERR_ALREADY_EXISTS,
+                c"surface already has a fifo object",
+            )
+            return
+        }
+        let iface = WlServerDirect.wp_fifo_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let f_raw = desktop_ext_alloc(std.mem.size_of<DesktopExtSurfaceContext>())
+        if f_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        desktop_ext_ctx_store(f_raw, DesktopExtSurfaceContext {
+            resource: r_raw, surface: s,
+        })
+        if s != 0u64 {
+            hostfield_set_WmwlSurface_fifo_res(s, r_raw)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("fifo_impl"), f_raw,
+            DesktopExtSymbols.fifo_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_fifo_bind")
+pub fn desktop_ext_fifo_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let _ = data
+        let iface = WlServerDirect.wp_fifo_manager_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("fifo_manager_impl"), 0u64, 0u64,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_commit_timing_manager_v1
+
+@c_fn("wmwl_desktop_ext_commit_timer_set_timestamp")
+pub fn desktop_ext_commit_timer_set_timestamp(
+    _client: WireClient, res: WireResource,
+    tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32,
+) {
+    provide {
+        WlServerDirect, HostFieldAccessors, std.Unsafe,
+    } {
+        let t_raw = WlServerDirect.resource_get_user_data(res)
+        if t_raw == 0u64 { return; }
+        let ctx = desktop_ext_ctx_load(t_raw)
+        if ctx.surface == 0u64 {
+            desktop_ext_post_error_res(
+                res, DE_COMMIT_TIMER_ERR_SURFACE_DESTROYED,
+                c"surface was destroyed",
+            )
+            return
+        }
+        let s = ctx.surface
+        let ext = desktop_ext_surface_ext_load_state(s)
+        let (next, ts_action) = surface_ext_timestamp_transition(
+            ext, tv_sec_hi, tv_sec_lo, tv_nsec,
+        )
+        desktop_ext_surface_ext_store_state(s, next)
+        if (ts_action & EXT_TS_INVALID) != 0u32 {
+            desktop_ext_post_error_res(
+                res, DE_COMMIT_TIMER_ERR_INVALID_TIMESTAMP,
+                c"tv_nsec out of range",
+            )
+            return
+        }
+        if (ts_action & EXT_TS_EXISTS) != 0u32 {
+            desktop_ext_post_error_res(
+                res, DE_COMMIT_TIMER_ERR_TIMESTAMP_EXISTS,
+                c"timestamp already exists on the surface",
+            )
+            return
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_ext_commit_timer_resource_destroy")
+pub fn desktop_ext_commit_timer_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, std.Unsafe,
+    } {
+        let t_raw = WlServerDirect.resource_get_user_data(res)
+        if t_raw == 0u64 { return; }
+        let ctx = desktop_ext_ctx_load(t_raw)
+        if ctx.surface != 0u64 {
+            let s = ctx.surface
+            let res_id = wire_resource_identity(res)
+            if hostfield_get_WmwlSurface_commit_timer_res(s) == res_id {
+                hostfield_set_WmwlSurface_commit_timer_res(s, 0u64)
+            }
+        }
+        desktop_ext_free(t_raw)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_commit_timing_manager_get")
+pub fn desktop_ext_commit_timing_manager_get(
+    client: WireClient, res: WireResource, id: u32, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        let s = desktop_ext_surface_user_data(surface_raw)
+        if s != 0u64 &&
+            hostfield_get_WmwlSurface_commit_timer_res(s) != 0u64 {
+            desktop_ext_post_error_res(
+                res, DE_COMMIT_TIMING_MGR_ERR_COMMIT_TIMER_EXISTS,
+                c"surface already has a commit timer",
+            )
+            return
+        }
+        let iface = WlServerDirect.wp_commit_timer_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let t_raw = desktop_ext_alloc(std.mem.size_of<DesktopExtSurfaceContext>())
+        if t_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        desktop_ext_ctx_store(t_raw, DesktopExtSurfaceContext {
+            resource: r_raw, surface: s,
+        })
+        if s != 0u64 {
+            hostfield_set_WmwlSurface_commit_timer_res(s, r_raw)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("commit_timer_impl"), t_raw,
+            DesktopExtSymbols.commit_timer_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_commit_timing_bind")
+pub fn desktop_ext_commit_timing_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let _ = data
+        let iface = WlServerDirect.wp_commit_timing_manager_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("commit_timing_manager_impl"),
+            0u64, 0u64,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wp_tearing_control_manager_v1
+
+@c_fn("wmwl_desktop_ext_tearing_set_hint")
+pub fn desktop_ext_tearing_set_hint(
+    _client: WireClient, res: WireResource, hint: u32,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return; }
+        hostfield_set_WmwlSurface_tearing_hint(s, hint.to_u64())
+        let host = desktop_ext_root_host()
+        if host != 0u64 {
+            let async = tearing_hint_async(hint)
+            hostfield_set_WmwlHost_tearing_async(
+                host, if async { 1u64 } else { 0u64 },
+            )
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_ext_tearing_resource_destroy")
+pub fn desktop_ext_tearing_resource_destroy(res: WireResource) {
+    provide { WlServerDirect, HostFieldAccessors, std.Unsafe } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return; }
+        let res_id = wire_resource_identity(res)
+        if hostfield_get_WmwlSurface_tearing_res(s) == res_id {
+            hostfield_set_WmwlSurface_tearing_res(s, 0u64)
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_ext_tearing_manager_get")
+pub fn desktop_ext_tearing_manager_get(
+    client: WireClient, res: WireResource, id: u32, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        let s = desktop_ext_surface_user_data(surface_raw)
+        if s != 0u64 && hostfield_get_WmwlSurface_tearing_res(s) != 0u64 {
+            desktop_ext_post_error_res(
+                res, DE_TEARING_MGR_ERR_TEARING_CONTROL_EXISTS,
+                c"surface already has a tearing object",
+            )
+            return
+        }
+        let iface = WlServerDirect.wp_tearing_control_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        if s != 0u64 {
+            hostfield_set_WmwlSurface_tearing_res(s, r_raw)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("tearing_impl"), s,
+            DesktopExtSymbols.tearing_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_tearing_bind")
+pub fn desktop_ext_tearing_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let _ = data
+        let iface = WlServerDirect.wp_tearing_control_manager_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("tearing_manager_impl"), 0u64, 0u64,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// zxdg_output_manager_v1
+
+@c_fn("wmwl_desktop_ext_xdg_output_resource_destroy")
+pub fn desktop_ext_xdg_output_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, std.Unsafe,
+    } {
+        let o_raw = WlServerDirect.resource_get_user_data(res)
+        if o_raw == 0u64 { return; }
+        desktop_ext_list_remove(o_raw)
+        desktop_ext_free(o_raw)
+    }
+}
+
+fn desktop_ext_xdg_output_send_impl(
+    h: u64, res_raw: u64,
+) needs {
+    WlServerDirect, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+} {
+    if h == 0u64 || res_raw == 0u64 { return; }
+    let res = wire_resource_of(res_raw)
+    let version = WlServerDirect.resource_get_version(res).to_u32()
+    let host_w = hostfield_get_WmwlHost_width(h).to_u32().to_i32()
+    let host_h = hostfield_get_WmwlHost_height(h).to_u32().to_i32()
+    let width_box = DesktopExtI32Box { value: host_w }
+    let height_box = DesktopExtI32Box { value: host_h }
+    DesktopExtCHost.output_logical_size(h, mut width_box, mut height_box)
+    let logical_w = width_box.value
+    let logical_h = height_box.value
+    desktop_ext_post_pair(
+        res_raw, DE_XDG_OUTPUT_EV_LOGICAL_POSITION, 0i32, 0i32,
+    )
+    desktop_ext_post_pair(
+        res_raw, DE_XDG_OUTPUT_EV_LOGICAL_SIZE, logical_w, logical_h,
+    )
+    if version >= 2u32 {
+        desktop_ext_post_static_string(
+            res_raw, DE_XDG_OUTPUT_EV_NAME, c"WL-1",
+        )
+        desktop_ext_post_static_string(
+            res_raw, DE_XDG_OUTPUT_EV_DESCRIPTION,
+            c"instantWM nested output",
+        )
+    }
+    if version < 3u32 {
+        desktop_ext_post_empty(res_raw, DE_XDG_OUTPUT_EV_DONE)
+    } else {
+        let client = WlServerDirect.resource_get_client(res)
+        let head = hostfield_addr_WmwlHost_output_resources(h)
+        let link = desktop_ext_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let next = desktop_ext_list_read(link, 1u64)
+            let o_raw = desktop_ext_output_from_link(link)
+            if o_raw != 0u64 {
+                let out_res = hostfield_get_WmwlOutputRes_resource(o_raw)
+                if out_res != 0u64 &&
+                    WlServerDirect.resource_get_client(
+                        wire_resource_of(out_res),
+                    ) == client {
+                    let out_version = WlServerDirect.resource_get_version(
+                        wire_resource_of(out_res),
+                    )
+                    if out_version >= 2i32 {
+                        desktop_ext_post_empty(out_res, DE_WL_OUTPUT_EV_DONE)
+                    }
+                }
+            }
+            link = next
+        }
+    }
+}
+
+@c_fn("xdg_output_send")
+pub fn desktop_ext_xdg_output_send_host(h: u64, res_raw: u64) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+    } {
+        desktop_ext_xdg_output_send_impl(h, res_raw)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_xdg_output_manager_get")
+pub fn desktop_ext_xdg_output_manager_get(
+    client: WireClient, res: WireResource, id: u32, output_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, DesktopExtCHost, std.Unsafe,
+    } {
+        let _ = output_raw
+        let state_raw = desktop_ext_state_raw()
+        if state_raw == 0u64 { return; }
+        let state = desktop_ext_state_load(state_raw)
+        let version = WlServerDirect.resource_get_version(res)
+        let iface = WlServerDirect.zxdg_output_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, version, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let o_raw = desktop_ext_alloc(std.mem.size_of<DesktopExtXdgOutput>())
+        if o_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        desktop_ext_xdg_output_store(o_raw, DesktopExtXdgOutput {
+            link_prev: 0u64,
+            link_next: 0u64,
+            resource: r_raw,
+        })
+        if state.host != 0u64 {
+            let head = hostfield_addr_WmwlHost_xdg_outputs(state.host)
+            desktop_ext_list_insert(head, o_raw)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            state.xdg_output_impl, o_raw,
+            DesktopExtSymbols.xdg_output_resource_destroy().raw(),
+        )
+        desktop_ext_xdg_output_send_impl(state.host, r_raw)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_xdg_output_bind")
+pub fn desktop_ext_xdg_output_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let _ = data
+        let iface = WlServerDirect.zxdg_output_manager_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("xdg_output_manager_impl"), 0u64, 0u64,
+        )
+    }
+}
+
+@c_fn("xdg_outputs_update")
+pub fn desktop_ext_xdg_outputs_update_host(h: u64) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+    } {
+        if h == 0u64 { return; }
+        let head = hostfield_addr_WmwlHost_xdg_outputs(h)
+        let link = desktop_ext_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let o = desktop_ext_xdg_output_load(link)
+            let next = o.link_next
+            desktop_ext_xdg_output_send_impl(h, o.resource)
+            link = next
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// xdg_wm_dialog_v1
+
+fn desktop_ext_dialog_push_parent_event(s: u64) needs {
+    HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+} {
+    if s == 0u64 { return; }
+    let host = hostfield_get_WmwlSurface_host(s)
+    if host == 0u64 { return; }
+    let id = hostfield_get_WmwlSurface_id(s).to_u32()
+    let ev = WmwlEvent {
+        kind: WLEV_PROPERTY_NOTIFY,
+        win: id,
+        x: 0i32,
+        y: 0i32,
+        w: 0i32,
+        h: 0i32,
+        keysym: 0u32,
+        code: 0u32,
+        button: 0u32,
+        mods: 0u32,
+        mode: WM_PROP_ID_PARENT,
+        serial: 0u64,
+        data: [0i64, 0i64, 0i64, 0i64],
+    }
+    DesktopExtCHost.push_event_activation(host, move ev)
+}
+
+@c_fn("wmwl_desktop_ext_dialog_set_modal")
+pub fn desktop_ext_dialog_set_modal(_client: WireClient, res: WireResource) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return; }
+        hostfield_set_WmwlSurface_dialog_hint(s, 1u64)
+        desktop_ext_dialog_push_parent_event(s)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_dialog_unset_modal")
+pub fn desktop_ext_dialog_unset_modal(_client: WireClient, res: WireResource) {
+    provide {
+        WlServerDirect, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return; }
+        hostfield_set_WmwlSurface_dialog_hint(s, 0u64)
+        desktop_ext_dialog_push_parent_event(s)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_dialog_resource_destroy")
+pub fn desktop_ext_dialog_resource_destroy(res: WireResource) {
+    provide { WlServerDirect, HostFieldAccessors, std.Unsafe } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return; }
+        let res_id = wire_resource_identity(res)
+        if hostfield_get_WmwlSurface_dialog_res(s) == res_id {
+            hostfield_set_WmwlSurface_dialog_res(s, 0u64)
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_ext_dialog_manager_get")
+pub fn desktop_ext_dialog_manager_get(
+    client: WireClient, res: WireResource, id: u32, toplevel_raw: u64,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        let s = desktop_ext_surface_user_data(toplevel_raw)
+        if s != 0u64 && hostfield_get_WmwlSurface_dialog_res(s) != 0u64 {
+            desktop_ext_post_error_res(
+                res, DE_DIALOG_MGR_ERR_ALREADY_USED,
+                c"toplevel already has a dialog object",
+            )
+            return
+        }
+        let version = WlServerDirect.resource_get_version(res)
+        let iface = WlServerDirect.xdg_dialog_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, version, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        if s != 0u64 {
+            hostfield_set_WmwlSurface_dialog_res(s, r_raw)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("dialog_impl"), s,
+            DesktopExtSymbols.dialog_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_dialog_bind")
+pub fn desktop_ext_dialog_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let _ = data
+        let iface = WlServerDirect.xdg_wm_dialog_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("dialog_manager_impl"), 0u64, 0u64,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// xdg-foreign v1/v2
+
+@c_fn("wmwl_desktop_ext_exported_v1_resource_destroy")
+pub fn desktop_ext_exported_v1_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+    } {
+        let e_raw = WlServerDirect.resource_get_user_data(res)
+        if e_raw == 0u64 { return; }
+        let h = desktop_ext_root_host()
+        desktop_ext_foreign_revoke_export(h, e_raw, FOREIGN_EXPORT_EV_DESTROY)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_exported_v2_resource_destroy")
+pub fn desktop_ext_exported_v2_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+    } {
+        let e_raw = WlServerDirect.resource_get_user_data(res)
+        if e_raw == 0u64 { return; }
+        let h = desktop_ext_root_host()
+        desktop_ext_foreign_revoke_export(h, e_raw, FOREIGN_EXPORT_EV_DESTROY)
+    }
+}
+
+fn desktop_ext_foreign_revoke_export(
+    h: u64, e_raw: u64, event: u32,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    if h == 0u64 || e_raw == 0u64 { return; }
+    let e = desktop_ext_export_load(e_raw)
+    let (next_state, actions) = foreign_export_transition(e.state, event)
+    let next_e = DesktopExtForeignExport {
+        link_prev: e.link_prev,
+        link_next: e.link_next,
+        handle_ptr: e.handle_ptr,
+        state: next_state,
+        surface: e.surface,
+        resource: e.resource,
+    }
+    desktop_ext_export_store(e_raw, next_e)
+    if (actions & FOREIGN_EXPORT_ACT_NOTIFY_IMPORTS) != 0u32 {
+        let head = hostfield_addr_WmwlHost_foreign_imports(h)
+        let link = desktop_ext_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let imp = desktop_ext_import_load(link)
+            let next_link = imp.link_next
+            if imp.export_ptr == e_raw {
+                let (next_imp_state, iact) = foreign_import_transition(
+                    imp.state, FOREIGN_IMPORT_EV_SOURCE_INVALIDATED, false,
+                )
+                let next_imp = DesktopExtForeignImport {
+                    link_prev: imp.link_prev,
+                    link_next: imp.link_next,
+                    resource: imp.resource,
+                    export_ptr: 0u64,
+                    state: next_imp_state,
+                }
+                desktop_ext_import_store(link, next_imp)
+                if (iact & FOREIGN_IMPORT_ACT_SEND_DESTROYED) != 0u32 {
+                    desktop_ext_send_destroyed_import(
+                        imp.resource, next_imp_state.version,
+                    )
+                }
+            }
+            link = next_link
+        }
+    }
+    if (actions & FOREIGN_EXPORT_ACT_REVOKE) != 0u32 {
+        if e.resource != 0u64 {
+            WlServerDirect.resource_set_user_data(
+                wire_resource_of(e.resource), 0u64,
+            )
+        }
+        desktop_ext_list_remove(e_raw)
+        if e.handle_ptr != 0u64 { desktop_ext_free(e.handle_ptr) }
+        desktop_ext_free(e_raw)
+    }
+}
+
+fn desktop_ext_foreign_surface_gone(s: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    if s == 0u64 { return; }
+    let h = hostfield_get_WmwlSurface_host(s)
+    if h == 0u64 { return; }
+    let head = hostfield_addr_WmwlHost_foreign_exports(h)
+    let link = desktop_ext_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let e = desktop_ext_export_load(link)
+        let next = e.link_next
+        if e.surface == s {
+            desktop_ext_foreign_revoke_export(
+                h, link, FOREIGN_EXPORT_EV_SURFACE_GONE,
+            )
+        }
+        link = next
+    }
+}
+
+fn desktop_ext_cstr_eq(handle_ptr: u64, value: std.ffi.CStr) -> bool needs { std.Unsafe } {
+    if handle_ptr == 0u64 { return false; }
+    let hp = std.ffi.Ptr.from_raw<u8>(handle_ptr)
+    let vp = std.ffi.Ptr.from_raw<u8>(std.ffi.CStr.as_ptr(value))
+    let i: u64 = 0u64
+    while true {
+        let a = hp.read_at(i)
+        let b = vp.read_at(i)
+        if a != b { return false; }
+        if a == 0u8 { return true; }
+        i += 1u64
+    }
+    false
+}
+
+fn desktop_ext_foreign_lookup(
+    h: u64, handle: Option<std.ffi.CStr>,
+) -> u64 needs { HostFieldAccessors, std.Unsafe } {
+    if h == 0u64 { return 0u64; }
+    let text = match handle {
+        .None => return 0u64,
+        .Some(v) => v,
+    }
+    let head = hostfield_addr_WmwlHost_foreign_exports(h)
+    let link = desktop_ext_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let e = desktop_ext_export_load(link)
+        let next = e.link_next
+        if e.state.phase == FOREIGN_EXPORT_LIVE &&
+            desktop_ext_cstr_eq(e.handle_ptr, text) {
+            return link
+        }
+        link = next
+    }
+    0u64
+}
+
+fn desktop_ext_write_u32(
+    buf: std.ffi.MutPtr<u8>, value: u32, start: u64,
+) -> u64 needs { std.Unsafe } {
+    let digits: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    if value == 0u32 {
+        buf.write_at(start, 48u8)
+        return start + 1u64
+    }
+    let left = value
+    let n: u64 = 0u64
+    while left > 0u32 {
+        digits[n] = 48u8 + (left % 10u32).to_u8()
+        n += 1u64
+        left = left / 10u32
+    }
+    let pos = start
+    let idx = n
+    while idx > 0u64 {
+        idx -= 1u64
+        buf.write_at(pos, digits[idx])
+        pos += 1u64
+    }
+    pos
+}
+
+fn desktop_ext_foreign_format_handle(handle_ptr: u64, counter: u32) needs { std.Unsafe } {
+    if handle_ptr == 0u64 { return; }
+    let buf = std.ffi.MutPtr.from_raw<u8>(handle_ptr)
+    let i: u64 = 0u64
+    while i < 10u64 {
+        buf.write_at(i, DE_TEMPLATE_PREFIX[i])
+        i += 1u64
+    }
+    let end = desktop_ext_write_u32(buf, counter, 10u64)
+    buf.write_at(end, 0u8)
+}
+
+fn desktop_ext_foreign_export_add(
+    h: u64, r_raw: u64, s_raw: u64,
+) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    if h == 0u64 { return 0u64; }
+    let e_raw = desktop_ext_alloc(std.mem.size_of<DesktopExtForeignExport>())
+    if e_raw == 0u64 { return 0u64; }
+    let handle_ptr = desktop_ext_alloc(64u64)
+    if handle_ptr == 0u64 {
+        desktop_ext_free(e_raw)
+        return 0u64
+    }
+    let state_raw = desktop_ext_state_raw()
+    if state_raw == 0u64 {
+        desktop_ext_free(handle_ptr)
+        desktop_ext_free(e_raw)
+        return 0u64
+    }
+    let state = desktop_ext_state_load(state_raw)
+    let cur = state.foreign_handle_counter
+    let counter = if cur == 0xFFFFFFFFu32 { 0u32 } else { cur + 1u32 }
+    let next_state = DesktopExtHostState {
+        host: state.host,
+        display: state.display,
+        foreign_handle_counter: counter,
+        drags_ready: state.drags_ready,
+        drag_list: state.drag_list,
+        presentation_impl: state.presentation_impl,
+        viewporter_impl: state.viewporter_impl,
+        viewport_impl: state.viewport_impl,
+        single_pixel_impl: state.single_pixel_impl,
+        alpha_impl: state.alpha_impl,
+        alpha_surface_impl: state.alpha_surface_impl,
+        content_type_manager_impl: state.content_type_manager_impl,
+        content_type_impl: state.content_type_impl,
+        fifo_manager_impl: state.fifo_manager_impl,
+        fifo_impl: state.fifo_impl,
+        commit_timing_manager_impl: state.commit_timing_manager_impl,
+        commit_timer_impl: state.commit_timer_impl,
+        tearing_manager_impl: state.tearing_manager_impl,
+        tearing_impl: state.tearing_impl,
+        xdg_output_manager_impl: state.xdg_output_manager_impl,
+        xdg_output_impl: state.xdg_output_impl,
+        dialog_manager_impl: state.dialog_manager_impl,
+        dialog_impl: state.dialog_impl,
+        exporter_v1_impl: state.exporter_v1_impl,
+        importer_v1_impl: state.importer_v1_impl,
+        exported_v1_impl: state.exported_v1_impl,
+        imported_v1_impl: state.imported_v1_impl,
+        exporter_v2_impl: state.exporter_v2_impl,
+        importer_v2_impl: state.importer_v2_impl,
+        exported_v2_impl: state.exported_v2_impl,
+        imported_v2_impl: state.imported_v2_impl,
+        toplevel_drag_manager_impl: state.toplevel_drag_manager_impl,
+        toplevel_drag_impl: state.toplevel_drag_impl,
+        ready: state.ready,
+        pad: state.pad,
+    }
+    desktop_ext_state_store(state_raw, next_state)
+    desktop_ext_foreign_format_handle(handle_ptr, counter)
+    let sid = if s_raw != 0u64 {
+        hostfield_get_WmwlSurface_id(s_raw).to_u32()
+    } else {
+        0u32
+    }
+    desktop_ext_export_store(e_raw, DesktopExtForeignExport {
+        link_prev: 0u64,
+        link_next: 0u64,
+        handle_ptr: handle_ptr,
+        state: foreign_export_created(sid),
+        surface: s_raw,
+        resource: r_raw,
+    })
+    let head = hostfield_addr_WmwlHost_foreign_exports(h)
+    desktop_ext_list_insert(head, e_raw)
+    e_raw
+}
+
+@c_fn("wmwl_desktop_ext_exporter_v1_export")
+pub fn desktop_ext_exporter_v1_export(
+    client: WireClient, _res: WireResource, id: u32, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        let s = desktop_ext_surface_user_data(surface_raw)
+        let iface = WlServerDirect.zxdg_exported_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let h = desktop_ext_root_host()
+        let e_raw = desktop_ext_foreign_export_add(h, r_raw, s)
+        let table = desktop_ext_state_table_checked("exported_v1_impl")
+        if e_raw == 0u64 {
+            WlServerDirect.resource_set_implementation(
+                wire_resource_of(r_raw), table, 0u64, 0u64,
+            )
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw), table, e_raw,
+            DesktopExtSymbols.exported_v1_resource_destroy().raw(),
+        )
+        let e = desktop_ext_export_load(e_raw)
+        desktop_ext_post_string(
+            r_raw, DE_EXPORTED_EV_HANDLE, e.handle_ptr,
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_exporter_v2_export")
+pub fn desktop_ext_exporter_v2_export(
+    client: WireClient, _res: WireResource, id: u32, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        let s = desktop_ext_surface_user_data(surface_raw)
+        let iface = WlServerDirect.zxdg_exported_v2_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let h = desktop_ext_root_host()
+        let e_raw = desktop_ext_foreign_export_add(h, r_raw, s)
+        let table = desktop_ext_state_table_checked("exported_v2_impl")
+        if e_raw == 0u64 {
+            WlServerDirect.resource_set_implementation(
+                wire_resource_of(r_raw), table, 0u64, 0u64,
+            )
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw), table, e_raw,
+            DesktopExtSymbols.exported_v2_resource_destroy().raw(),
+        )
+        let e = desktop_ext_export_load(e_raw)
+        desktop_ext_post_string(
+            r_raw, DE_EXPORTED_EV_HANDLE, e.handle_ptr,
+        )
+    }
+}
+
+fn desktop_ext_post_string(
+    res_raw: u64, opcode: u32, pointer: u64,
+) needs { WlServerDirect } {
+    if res_raw == 0u64 || pointer == 0u64 { return; }
+    wl_event_string(wire_resource_of(res_raw), opcode, pointer)
+}
+
+fn desktop_ext_foreign_import_set_parent_common(
+    res: WireResource, surface_raw: u64,
+) needs {
+    WlServerDirect, BloodGlobals, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+} {
+    let imp_raw = WlServerDirect.resource_get_user_data(res)
+    if imp_raw == 0u64 { return; }
+    let s = desktop_ext_surface_user_data(surface_raw)
+    let imp = desktop_ext_import_load(imp_raw)
+    let (next_state, actions) = foreign_import_transition(
+        imp.state, FOREIGN_IMPORT_EV_SET_PARENT, s != 0u64,
+    )
+    let next_imp = DesktopExtForeignImport {
+        link_prev: imp.link_prev,
+        link_next: imp.link_next,
+        resource: imp.resource,
+        export_ptr: imp.export_ptr,
+        state: next_state,
+    }
+    desktop_ext_import_store(imp_raw, next_imp)
+    if (actions & FOREIGN_IMPORT_ACT_SET_PARENT) == 0u32 || s == 0u64 {
+        return
+    }
+    hostfield_set_WmwlSurface_parent_id(s, next_state.parent_id.to_u64())
+    desktop_ext_dialog_push_parent_event(s)
+    desktop_ext_mark_dirty(hostfield_get_WmwlSurface_host(s))
+}
+
+@c_fn("wmwl_desktop_ext_imported_v1_set_parent")
+pub fn desktop_ext_imported_v1_set_parent(
+    _client: WireClient, res: WireResource, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors, DesktopExtCHost,
+        std.Unsafe,
+    } {
+        desktop_ext_foreign_import_set_parent_common(res, surface_raw)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_imported_v2_set_parent")
+pub fn desktop_ext_imported_v2_set_parent(
+    _client: WireClient, res: WireResource, surface_raw: u64,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors, DesktopExtCHost,
+        std.Unsafe,
+    } {
+        desktop_ext_foreign_import_set_parent_common(res, surface_raw)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_imported_resource_destroy")
+pub fn desktop_ext_imported_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, HostFieldAccessors, std.Unsafe,
+    } {
+        let imp_raw = WlServerDirect.resource_get_user_data(res)
+        if imp_raw == 0u64 { return; }
+        let imp = desktop_ext_import_load(imp_raw)
+        let (next_state, actions) = foreign_import_transition(
+            imp.state, FOREIGN_IMPORT_EV_CLIENT_DESTROY, false,
+        )
+        let next_imp = DesktopExtForeignImport {
+            link_prev: imp.link_prev,
+            link_next: imp.link_next,
+            resource: imp.resource,
+            export_ptr: imp.export_ptr,
+            state: next_state,
+        }
+        desktop_ext_import_store(imp_raw, next_imp)
+        if (actions & FOREIGN_IMPORT_ACT_SEND_DESTROYED) != 0u32 {
+            desktop_ext_post_empty(
+                wire_resource_identity(res), DE_IMPORTED_EV_DESTROYED,
+            )
+        }
+        desktop_ext_list_remove(imp_raw)
+        desktop_ext_free(imp_raw)
+    }
+}
+
+fn desktop_ext_foreign_import_add(
+    h: u64, r_raw: u64, version: u32, handle: Option<std.ffi.CStr>,
+) -> (u64, u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    if h == 0u64 { return (0u64, 0u32); }
+    let e_raw = desktop_ext_foreign_lookup(h, handle)
+    let imp_raw = desktop_ext_alloc(std.mem.size_of<DesktopExtForeignImport>())
+    if imp_raw == 0u64 { return (0u64, 0u32); }
+    let parent: u32 = if e_raw != 0u64 {
+        let e = desktop_ext_export_load(e_raw)
+        e.state.surface_id
+    } else {
+        0u32
+    }
+    let (state, actions) = foreign_import_created(version, parent)
+    desktop_ext_import_store(imp_raw, DesktopExtForeignImport {
+        link_prev: 0u64,
+        link_next: 0u64,
+        resource: r_raw,
+        export_ptr: e_raw,
+        state: state,
+    })
+    let head = hostfield_addr_WmwlHost_foreign_imports(h)
+    desktop_ext_list_insert(head, imp_raw)
+    (imp_raw, actions)
+}
+
+@c_fn("wmwl_desktop_ext_importer_v1_import")
+pub fn desktop_ext_importer_v1_import(
+    client: WireClient, _res: WireResource, id: u32,
+    handle: Option<std.ffi.CStr>,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        let iface = WlServerDirect.zxdg_imported_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let h = desktop_ext_root_host()
+        let (imp_raw, _actions) = desktop_ext_foreign_import_add(
+            h, r_raw, 1u32, handle,
+        )
+        if imp_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("imported_v1_impl"), imp_raw,
+            DesktopExtSymbols.imported_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_importer_v2_import")
+pub fn desktop_ext_importer_v2_import(
+    client: WireClient, res: WireResource, id: u32,
+    handle: Option<std.ffi.CStr>,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        let iface = WlServerDirect.zxdg_imported_v2_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let h = desktop_ext_root_host()
+        let (imp_raw, actions) = desktop_ext_foreign_import_add(
+            h, r_raw, 2u32, handle,
+        )
+        if imp_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        if (actions & FOREIGN_IMPORT_ACT_ERROR_INVALID_SURFACE) != 0u32 {
+            desktop_ext_post_error_res(
+                res, DE_FOREIGN_V2_ERR_INVALID_SURFACE, c"unknown handle",
+            )
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("imported_v2_impl"), imp_raw,
+            DesktopExtSymbols.imported_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_exporter_v1_bind")
+pub fn desktop_ext_exporter_v1_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let iface = WlServerDirect.zxdg_exporter_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("exporter_v1_impl"), data, 0u64,
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_importer_v1_bind")
+pub fn desktop_ext_importer_v1_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let iface = WlServerDirect.zxdg_importer_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("importer_v1_impl"), data, 0u64,
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_exporter_v2_bind")
+pub fn desktop_ext_exporter_v2_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let iface = WlServerDirect.zxdg_exporter_v2_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("exporter_v2_impl"), data, 0u64,
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_importer_v2_bind")
+pub fn desktop_ext_importer_v2_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let iface = WlServerDirect.zxdg_importer_v2_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("importer_v2_impl"), data, 0u64,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// xdg-toplevel-drag-v1 and host integration
+
+fn desktop_ext_toplevel_drags_ensure() needs { WlHeap, BloodGlobals, std.Unsafe } {
+    let state_raw = desktop_ext_state_raw()
+    if state_raw == 0u64 { return; }
+    let state = desktop_ext_state_load(state_raw)
+    if state.drags_ready != 0u32 && state.drag_list != 0u64 { return; }
+    let head = desktop_ext_alloc(std.mem.size_of<DesktopExtWlListHead>())
+    if head == 0u64 { return; }
+    desktop_ext_list_init(head)
+    state.drag_list = head
+    state.drags_ready = 1u32
+    desktop_ext_state_store(state_raw, state)
+}
+
+fn desktop_ext_toplevel_drag_list_head() -> u64 needs { BloodGlobals, std.Unsafe } {
+    let state_raw = desktop_ext_state_raw()
+    if state_raw == 0u64 { return 0u64; }
+    let state = desktop_ext_state_load(state_raw)
+    if state.drags_ready == 0u32 { return 0u64; }
+    state.drag_list
+}
+
+fn desktop_ext_toplevel_drag_push_move_event(
+    h: u64, win: u32, x: i32, y: i32,
+) needs { HostFieldAccessors, DesktopExtCHost, std.Unsafe } {
+    if h == 0u64 { return; }
+    let ev = WmwlEvent {
+        kind: WLEV_CLIENT_MESSAGE,
+        win: win,
+        x: x,
+        y: y,
+        w: 0i32,
+        h: 0i32,
+        keysym: 0u32,
+        code: 0u32,
+        button: 0u32,
+        mods: 0u32,
+        mode: 0u32,
+        serial: 0u64,
+        data: [
+            WM_CLIENT_MSG_NET_WM_MOVERESIZE.to_i64(),
+            DE_WM_XDG_DRAG_START_DIRECTION,
+            1i64,
+            0i64,
+        ],
+    }
+    DesktopExtCHost.push_event_activation(h, move ev)
+}
+
+fn desktop_ext_toplevel_drag_push_release(
+    h: u64, win: u32, code: u32,
+) needs {
+    WlServerDirect, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+} {
+    if h == 0u64 { return; }
+    let px = desktop_ext_double_bits(hostfield_get_WmwlHost_pointer_x(h)).to_i32()
+    let py = desktop_ext_double_bits(hostfield_get_WmwlHost_pointer_y(h)).to_i32()
+    let mods = DesktopExtCHost.x11_mods_of(
+        hostfield_get_WmwlHost_xkb_state(h),
+    ).to_u32()
+    let serial = WlServerDirect.display_next_serial(
+        hostfield_get_WmwlHost_display(h),
+    ).to_u64()
+    let ev = WmwlEvent {
+        kind: WLEV_BUTTON_RELEASE,
+        win: win,
+        x: px,
+        y: py,
+        w: 0i32,
+        h: 0i32,
+        keysym: 0u32,
+        code: code,
+        button: 0u32,
+        mods: mods,
+        mode: 0u32,
+        serial: serial,
+        data: [0i64, 0i64, 0i64, 0i64],
+    }
+    DesktopExtCHost.push_event_activation(h, move ev)
+}
+
+fn desktop_ext_toplevel_drag_apply_actions(
+    drag_raw: u64, h: u64, actions: u32,
+) needs {
+    WlServerDirect, HostFieldAccessors, DesktopExtCHost, std.Unsafe,
+} {
+    if drag_raw == 0u64 { return; }
+    let drag = desktop_ext_drag_load(drag_raw)
+    let host = if h != 0u64 {
+        h
+    } else if drag.toplevel != 0u64 {
+        hostfield_get_WmwlSurface_host(drag.toplevel)
+    } else {
+        0u64
+    }
+    if (actions & DRAG_ACT_CANCEL) != 0u32 &&
+        drag.toplevel != 0u64 && host != 0u64 {
+        let win = hostfield_get_WmwlSurface_id(drag.toplevel).to_u32()
+        desktop_ext_toplevel_drag_push_release(
+            host, win, DE_WM_XDG_DRAG_CANCEL_CODE,
+        )
+    }
+    if (actions & DRAG_ACT_DROP) != 0u32 &&
+        drag.toplevel != 0u64 && host != 0u64 {
+        let win = hostfield_get_WmwlSurface_id(drag.toplevel).to_u32()
+        desktop_ext_toplevel_drag_push_release(
+            host, win, DE_WM_XDG_DRAG_DROP_CODE,
+        )
+    }
+    if (actions & DRAG_ACT_CLEARED) != 0u32 {
+        let next = DesktopExtToplevelDrag {
+            link_prev: drag.link_prev,
+            link_next: drag.link_next,
+            resource: drag.resource,
+            manager_res: drag.manager_res,
+            source: drag.source,
+            toplevel: 0u64,
+            state: drag.state,
+        }
+        desktop_ext_drag_store(drag_raw, next)
+    }
+}
+
+fn desktop_ext_toplevel_drag_for_source(src: u64) -> u64 needs {
+    BloodGlobals, std.Unsafe,
+} {
+    if src == 0u64 { return 0u64; }
+    let head = desktop_ext_toplevel_drag_list_head()
+    if head == 0u64 { return 0u64; }
+    let link = desktop_ext_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let drag = desktop_ext_drag_load(link)
+        if drag.source == src { return link; }
+        link = desktop_ext_list_read(link, 1u64)
+    }
+    0u64
+}
+
+@c_fn("wmwl_desktop_ext_toplevel_drag_resource_destroy")
+pub fn desktop_ext_toplevel_drag_resource_destroy(res: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+    } {
+        let drag_raw = WlServerDirect.resource_get_user_data(res)
+        if drag_raw == 0u64 { return; }
+        let drag = desktop_ext_drag_load(drag_raw)
+        let (_next_state, actions) = toplevel_drag_transition(
+            drag.state, DRAG_EV_RESOURCE_DESTROY, 0i32, 0i32, 0i32,
+        )
+        if (actions & DRAG_ACT_UNRESERVE) != 0u32 && drag.source != 0u64 {
+            hostfield_set_WmwlDataSource_drag_reserved(drag.source, 0u64)
+        }
+        desktop_ext_list_remove(drag_raw)
+        desktop_ext_free(drag_raw)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_toplevel_drag_destroy_req")
+pub fn desktop_ext_toplevel_drag_destroy_req(
+    _client: WireClient, res: WireResource,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtCHost, std.Unsafe,
+    } {
+        let drag_raw = WlServerDirect.resource_get_user_data(res)
+        if drag_raw == 0u64 {
+            WlServerDirect.resource_destroy(res)
+            return
+        }
+        let drag = desktop_ext_drag_load(drag_raw)
+        let h = desktop_ext_root_host()
+        let active_match: i32 = if h != 0u64 &&
+            hostfield_get_WmwlHost_drag_active(h).to_u32() != 0u32 &&
+            hostfield_get_WmwlHost_drag_source(h) == drag.source {
+            1i32
+        } else {
+            0i32
+        }
+        let (next_state, actions) = toplevel_drag_transition(
+            drag.state, DRAG_EV_DESTROY, active_match, 0i32, 0i32,
+        )
+        let next_drag = DesktopExtToplevelDrag {
+            link_prev: drag.link_prev,
+            link_next: drag.link_next,
+            resource: drag.resource,
+            manager_res: drag.manager_res,
+            source: drag.source,
+            toplevel: drag.toplevel,
+            state: next_state,
+        }
+        desktop_ext_drag_store(drag_raw, next_drag)
+        if (actions & DRAG_ACT_ERR_ONGOING) != 0u32 {
+            desktop_ext_post_error_res(
+                res, DE_DRAG_ERR_ONGOING_DRAG, c"drag has not ended",
+            )
+            return
+        }
+        desktop_ext_toplevel_drag_apply_actions(drag_raw, h, actions)
+        WlServerDirect.resource_destroy(res)
+    }
+}
+
+@c_fn("wmwl_desktop_ext_toplevel_drag_attach")
+pub fn desktop_ext_toplevel_drag_attach(
+    _client: WireClient, res: WireResource, toplevel_raw: u64,
+    x_offset: i32, y_offset: i32,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors,
+        DesktopExtCHost, std.Unsafe,
+    } {
+        let drag_raw = WlServerDirect.resource_get_user_data(res)
+        if drag_raw == 0u64 { return; }
+        let s = desktop_ext_surface_user_data(toplevel_raw)
+        let target_valid: i32 = if s != 0u64 &&
+            hostfield_get_WmwlSurface_xdg_toplevel(s) == toplevel_raw &&
+            hostfield_get_WmwlSurface_role(s).to_u32() == WM_ROLE_TOPLEVEL {
+            1i32
+        } else {
+            0i32
+        }
+        let drag = desktop_ext_drag_load(drag_raw)
+        let (next_state, actions) = toplevel_drag_transition(
+            drag.state, DRAG_EV_ATTACH, target_valid, x_offset, y_offset,
+        )
+        let mut_toplevel = drag.toplevel
+        let next_drag = DesktopExtToplevelDrag {
+            link_prev: drag.link_prev,
+            link_next: drag.link_next,
+            resource: drag.resource,
+            manager_res: drag.manager_res,
+            source: drag.source,
+            toplevel: mut_toplevel,
+            state: next_state,
+        }
+        desktop_ext_drag_store(drag_raw, next_drag)
+        if (actions & DRAG_ACT_ERR_ATTACHED) != 0u32 {
+            desktop_ext_post_error_res(
+                res, DE_DRAG_ERR_TOPLEVEL_ATTACHED,
+                c"valid toplevel already attached",
+            )
+            return
+        }
+        if (actions & DRAG_ACT_ATTACHED) != 0u32 {
+            let attached = DesktopExtToplevelDrag {
+                link_prev: drag.link_prev,
+                link_next: drag.link_next,
+                resource: drag.resource,
+                manager_res: drag.manager_res,
+                source: drag.source,
+                toplevel: s,
+                state: next_state,
+            }
+            desktop_ext_drag_store(drag_raw, attached)
+            toplevel_drag_sync_host(desktop_ext_root_host())
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_ext_toplevel_drag_manager_destroyed")
+pub fn desktop_ext_toplevel_drag_manager_destroyed(res: WireResource) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors, std.Unsafe,
+    } {
+        let res_id = wire_resource_identity(res)
+        let head = desktop_ext_toplevel_drag_list_head()
+        if head == 0u64 { return; }
+        let link = desktop_ext_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let drag = desktop_ext_drag_load(link)
+            let next = drag.link_next
+            if drag.manager_res == res_id {
+                let updated = DesktopExtToplevelDrag {
+                    link_prev: drag.link_prev,
+                    link_next: drag.link_next,
+                    resource: drag.resource,
+                    manager_res: 0u64,
+                    source: drag.source,
+                    toplevel: drag.toplevel,
+                    state: drag.state,
+                }
+                desktop_ext_drag_store(link, updated)
+            }
+            link = next
+        }
+    }
+}
+
+@c_fn("wmwl_desktop_ext_toplevel_drag_manager_get")
+pub fn desktop_ext_toplevel_drag_manager_get(
+    client: WireClient, res: WireResource, id: u32, data_source_raw: u64,
+) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, DesktopExtCHost, std.Unsafe,
+    } {
+        let h = desktop_ext_root_host()
+        desktop_ext_toplevel_drags_ensure()
+        let state_raw = desktop_ext_state_raw()
+        if state_raw == 0u64 || h == 0u64 { return; }
+        let state = desktop_ext_state_load(state_raw)
+        let src = if data_source_raw != 0u64 {
+            WlServerDirect.resource_get_user_data(
+                wire_resource_of(data_source_raw),
+            )
+        } else {
+            0u64
+        }
+        let src_present = src != 0u64
+        let src_resource_present = src_present &&
+            hostfield_get_WmwlDataSource_resource(src) != 0u64
+        let src_primary = src_present &&
+            hostfield_get_WmwlDataSource_primary(src).to_u32() != 0u32
+        let src_kind_wl = src_present &&
+            hostfield_get_WmwlDataSource_kind(src).to_u32() == WM_DATA_WL
+        let src_reserved = src_present &&
+            hostfield_get_WmwlDataSource_drag_reserved(src).to_u32() != 0u32
+        let is_selection = src_present &&
+            hostfield_get_WmwlHost_selection_source(h) == src
+        let is_primary = src_present &&
+            hostfield_get_WmwlHost_primary_source(h) == src
+        let active_match = src_present &&
+            hostfield_get_WmwlHost_drag_active(h).to_u32() != 0u32 &&
+            hostfield_get_WmwlHost_drag_source(h) == src
+        let valid = toplevel_drag_source_valid(
+            src_present, src_resource_present, src_primary, src_kind_wl,
+            src_reserved, is_selection, is_primary, active_match,
+        )
+        if !valid {
+            desktop_ext_post_error_res(
+                res, DE_DRAG_MGR_ERR_INVALID_SOURCE,
+                c"data_source cannot be used for a toplevel drag",
+            )
+            return
+        }
+        let version = WlServerDirect.resource_get_version(res)
+        let iface = WlServerDirect.xdg_toplevel_drag_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, version, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let drag_raw = desktop_ext_alloc(std.mem.size_of<DesktopExtToplevelDrag>())
+        if drag_raw == 0u64 {
+            WlServerDirect.resource_destroy(wire_resource_of(r_raw))
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        desktop_ext_drag_store(drag_raw, DesktopExtToplevelDrag {
+            link_prev: 0u64,
+            link_next: 0u64,
+            resource: r_raw,
+            manager_res: wire_resource_identity(res),
+            source: src,
+            toplevel: 0u64,
+            state: toplevel_drag_created(),
+        })
+        hostfield_set_WmwlDataSource_drag_reserved(src, 1u64)
+        if state.drag_list != 0u64 {
+            desktop_ext_list_append(state.drag_list, drag_raw)
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            state.toplevel_drag_impl, drag_raw,
+            DesktopExtSymbols.toplevel_drag_resource_destroy().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_desktop_ext_toplevel_drag_bind")
+pub fn desktop_ext_toplevel_drag_bind(
+    client: WireClient, data: u64, version: u32, id: u32,
+) {
+    provide {
+        WlServerDirect, BloodGlobals, DesktopExtSymbols, std.Unsafe,
+    } {
+        let _ = data
+        let iface = WlServerDirect.xdg_toplevel_drag_manager_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw),
+            desktop_ext_state_table_checked("toplevel_drag_manager_impl"),
+            0u64,
+            DesktopExtSymbols.toplevel_drag_manager_destroyed().raw(),
+        )
+    }
+}
+
+@c_fn("toplevel_drag_source_reserved")
+pub fn toplevel_drag_source_reserved_host(src: u64) -> i32 {
+    provide { HostFieldAccessors, std.Unsafe } {
+        if src == 0u64 { return 0i32; }
+        if hostfield_get_WmwlDataSource_drag_reserved(src).to_u32() != 0u32 {
+            1i32
+        } else {
+            0i32
+        }
+    }
+}
+
+@c_fn("toplevel_drag_reject_selection")
+pub fn toplevel_drag_reject_selection_host(src: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, std.Unsafe,
+    } {
+        let drag_raw = desktop_ext_toplevel_drag_for_source(src)
+        if drag_raw == 0u64 { return; }
+        let drag = desktop_ext_drag_load(drag_raw)
+        let target = if drag.manager_res != 0u64 {
+            drag.manager_res
+        } else {
+            drag.resource
+        }
+        if target != 0u64 {
+            desktop_ext_post_error_raw(
+                target, DE_DRAG_MGR_ERR_INVALID_SOURCE,
+                c"data_source is reserved for a toplevel drag",
+            )
+        }
+    }
+}
+
+@c_fn("toplevel_drag_surface_unmapped")
+pub fn toplevel_drag_surface_unmapped_host(s: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors, DesktopExtCHost,
+        std.Unsafe,
+    } {
+        if s == 0u64 { return; }
+        let head = desktop_ext_toplevel_drag_list_head()
+        if head == 0u64 { return; }
+        let link = desktop_ext_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let drag = desktop_ext_drag_load(link)
+            let next = drag.link_next
+            if drag.toplevel == s {
+                let (next_state, actions) = toplevel_drag_transition(
+                    drag.state, DRAG_EV_SURFACE_UNMAPPED, 0i32, 0i32, 0i32,
+                )
+                let updated = DesktopExtToplevelDrag {
+                    link_prev: drag.link_prev,
+                    link_next: drag.link_next,
+                    resource: drag.resource,
+                    manager_res: drag.manager_res,
+                    source: drag.source,
+                    toplevel: drag.toplevel,
+                    state: next_state,
+                }
+                desktop_ext_drag_store(link, updated)
+                desktop_ext_toplevel_drag_apply_actions(
+                    link, hostfield_get_WmwlSurface_host(s), actions,
+                )
+            }
+            link = next
+        }
+    }
+}
+
+@c_fn("toplevel_drag_source_gone")
+pub fn toplevel_drag_source_gone_host(src: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors, DesktopExtCHost,
+        std.Unsafe,
+    } {
+        if src == 0u64 { return; }
+        let head = desktop_ext_toplevel_drag_list_head()
+        if head == 0u64 { return; }
+        let link = desktop_ext_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let drag = desktop_ext_drag_load(link)
+            let next = drag.link_next
+            if drag.source == src {
+                let (next_state, actions) = toplevel_drag_transition(
+                    drag.state, DRAG_EV_SOURCE_GONE, 0i32, 0i32, 0i32,
+                )
+                let updated = DesktopExtToplevelDrag {
+                    link_prev: drag.link_prev,
+                    link_next: drag.link_next,
+                    resource: drag.resource,
+                    manager_res: drag.manager_res,
+                    source: drag.source,
+                    toplevel: drag.toplevel,
+                    state: next_state,
+                }
+                desktop_ext_drag_store(link, updated)
+                desktop_ext_toplevel_drag_apply_actions(link, 0u64, actions)
+                let after = desktop_ext_drag_load(link)
+                let cleared = DesktopExtToplevelDrag {
+                    link_prev: after.link_prev,
+                    link_next: after.link_next,
+                    resource: after.resource,
+                    manager_res: after.manager_res,
+                    source: 0u64,
+                    toplevel: after.toplevel,
+                    state: after.state,
+                }
+                desktop_ext_drag_store(link, cleared)
+            }
+            link = next
+        }
+    }
+}
+
+@c_fn("toplevel_drag_drag_started")
+pub fn toplevel_drag_drag_started_host(h: u64, src: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors,
+        DesktopExtCHost, std.Unsafe,
+    } {
+        let drag_raw = desktop_ext_toplevel_drag_for_source(src)
+        if drag_raw == 0u64 { return; }
+        let drag = desktop_ext_drag_load(drag_raw)
+        let (next_state, _actions) = toplevel_drag_transition(
+            drag.state, DRAG_EV_STARTED, 0i32, 0i32, 0i32,
+        )
+        let updated = DesktopExtToplevelDrag {
+            link_prev: drag.link_prev,
+            link_next: drag.link_next,
+            resource: drag.resource,
+            manager_res: drag.manager_res,
+            source: drag.source,
+            toplevel: drag.toplevel,
+            state: next_state,
+        }
+        desktop_ext_drag_store(drag_raw, updated)
+        toplevel_drag_sync_host(h)
+    }
+}
+
+@c_fn("toplevel_drag_drag_ended")
+pub fn toplevel_drag_drag_ended_host(h: u64, src: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors, DesktopExtCHost,
+        std.Unsafe,
+    } {
+        let drag_raw = desktop_ext_toplevel_drag_for_source(src)
+        if drag_raw == 0u64 { return; }
+        let drag = desktop_ext_drag_load(drag_raw)
+        let (next_state, actions) = toplevel_drag_transition(
+            drag.state, DRAG_EV_ENDED, 0i32, 0i32, 0i32,
+        )
+        let updated = DesktopExtToplevelDrag {
+            link_prev: drag.link_prev,
+            link_next: drag.link_next,
+            resource: drag.resource,
+            manager_res: drag.manager_res,
+            source: drag.source,
+            toplevel: drag.toplevel,
+            state: next_state,
+        }
+        desktop_ext_drag_store(drag_raw, updated)
+        desktop_ext_toplevel_drag_apply_actions(drag_raw, h, actions)
+    }
+}
+
+fn toplevel_drag_sync_impl(h: u64) needs {
+    WlServerDirect, BloodGlobals, HostFieldAccessors, DesktopExtCHost,
+    std.Unsafe,
+} {
+    if h == 0u64 { return; }
+    let head = desktop_ext_toplevel_drag_list_head()
+    if head == 0u64 { return; }
+    let link = desktop_ext_list_read(head, 1u64)
+    while link != 0u64 && link != head {
+        let drag = desktop_ext_drag_load(link)
+        let next = drag.link_next
+        if drag.source != 0u64 {
+            let active = hostfield_get_WmwlHost_drag_active(h).to_u32() != 0u32 &&
+                hostfield_get_WmwlHost_drag_source(h) == drag.source
+            let s = drag.toplevel
+            let ready = s != 0u64 &&
+                hostfield_get_WmwlSurface_wm_mapped(s).to_u32() != 0u32 &&
+                hostfield_get_WmwlSurface_xdg_toplevel(s) != 0u64 &&
+                hostfield_get_WmwlSurface_role(s).to_u32() == WM_ROLE_TOPLEVEL
+            let (next_state, actions) = toplevel_drag_transition(
+                drag.state, DRAG_EV_SYNC,
+                if active { 1i32 } else { 0i32 },
+                if hostfield_get_WmwlHost_toplevel_drag_wm_enabled(h).to_u32() != 0u32 {
+                    1i32
+                } else {
+                    0i32
+                },
+                if ready { 1i32 } else { 0i32 },
+            )
+            let updated = DesktopExtToplevelDrag {
+                link_prev: drag.link_prev,
+                link_next: drag.link_next,
+                resource: drag.resource,
+                manager_res: drag.manager_res,
+                source: drag.source,
+                toplevel: drag.toplevel,
+                state: next_state,
+            }
+            desktop_ext_drag_store(link, updated)
+            desktop_ext_toplevel_drag_apply_actions(link, h, actions)
+            if (actions & DRAG_ACT_NOTIFY) != 0u32 && s != 0u64 {
+                let win = hostfield_get_WmwlSurface_id(s).to_u32()
+                desktop_ext_toplevel_drag_push_move_event(
+                    h, win, next_state.offset_x, next_state.offset_y,
+                )
+            } else if (actions & DRAG_ACT_MOVE) != 0u32 && s != 0u64 {
+                let px = desktop_ext_double_bits(
+                    hostfield_get_WmwlHost_pointer_x(h),
+                ).to_i32()
+                let py = desktop_ext_double_bits(
+                    hostfield_get_WmwlHost_pointer_y(h),
+                ).to_i32()
+                let (nx, ny) = toplevel_drag_target_position(
+                    next_state.offset_x, next_state.offset_y, px, py,
+                )
+                let sx = hostfield_get_WmwlSurface_sx(s).to_u32().to_i32()
+                let sy = hostfield_get_WmwlSurface_sy(s).to_u32().to_i32()
+                if sx != nx || sy != ny {
+                    hostfield_set_WmwlSurface_sx(s, desktop_ext_i32_bits(nx))
+                    hostfield_set_WmwlSurface_sy(s, desktop_ext_i32_bits(ny))
+                    desktop_ext_mark_dirty(h)
+                }
+            }
+        }
+        link = next
+    }
+}
+
+@c_fn("toplevel_drag_sync")
+pub fn toplevel_drag_sync_host(h: u64) {
+    provide {
+        WlServerDirect, BloodGlobals, HostFieldAccessors, DesktopExtCHost,
+        std.Unsafe,
+    } {
+        toplevel_drag_sync_impl(h)
+    }
+}
+
+@c_fn("wmwl_toplevel_drag_enable")
+pub fn toplevel_drag_enable_host(handle: u64, on: i32) -> i32 {
+    provide { DesktopExtCHost, HostFieldAccessors, std.Unsafe } {
+        let h = DesktopExtCHost.host_of(handle)
+        if h == 0u64 { return 0i32; }
+        hostfield_set_WmwlHost_toplevel_drag_wm_enabled(
+            h, if on != 0i32 { 1u64 } else { 0u64 },
+        )
+        1i32
+    }
+}
+
+@c_fn("wmwl_toplevel_drag_ack")
+pub fn toplevel_drag_ack_host(handle: u64, mode: i32) -> i32 {
+    provide {
+        WlServerDirect, DesktopExtCHost, BloodGlobals, HostFieldAccessors,
+        std.Unsafe,
+    } {
+        let h = DesktopExtCHost.host_of(handle)
+        if h == 0u64 { return 0i32; }
+        let head = desktop_ext_toplevel_drag_list_head()
+        if head == 0u64 { return 0i32; }
+        let found: i32 = 0i32
+        let link = desktop_ext_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let drag = desktop_ext_drag_load(link)
+            let next = drag.link_next
+            let (next_state, actions) = toplevel_drag_transition(
+                drag.state, DRAG_EV_ACK, mode, 0i32, 0i32,
+            )
+            let updated = DesktopExtToplevelDrag {
+                link_prev: drag.link_prev,
+                link_next: drag.link_next,
+                resource: drag.resource,
+                manager_res: drag.manager_res,
+                source: drag.source,
+                toplevel: drag.toplevel,
+                state: next_state,
+            }
+            desktop_ext_drag_store(link, updated)
+            if (actions & DRAG_ACT_ACK_FOUND) != 0u32 { found = 1i32 }
+            link = next
+        }
+        if found != 0i32 && mode == 0i32 {
+            toplevel_drag_sync_impl(h)
+        }
+        found
+    }
+}
+
+@c_fn("toplevel_drag_surface_excluded")
+pub fn toplevel_drag_surface_excluded_host(h: u64, s: u64) -> i32 {
+    provide {
+        BloodGlobals, HostFieldAccessors, std.Unsafe,
+    } {
+        if h == 0u64 || s == 0u64 { return 0i32; }
+        let head = desktop_ext_toplevel_drag_list_head()
+        if head == 0u64 { return 0i32; }
+        let target = s
+        let walking = true
+        while walking &&
+            hostfield_get_WmwlSurface_role(target).to_u32() == WM_ROLE_SUBSURFACE &&
+            hostfield_get_WmwlSurface_parent(target) != 0u64 {
+            target = hostfield_get_WmwlSurface_parent(target)
+        }
+        let link = desktop_ext_list_read(head, 1u64)
+        while link != 0u64 && link != head {
+            let drag = desktop_ext_drag_load(link)
+            let next = drag.link_next
+            if drag.toplevel == target {
+                let active = hostfield_get_WmwlHost_drag_active(h).to_u32() != 0u32 &&
+                    hostfield_get_WmwlHost_drag_source(h) == drag.source
+                if toplevel_drag_excluded(drag.state, active) {
+                    return 1i32
+                }
+            }
+            link = next
+        }
+        0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global registration, teardown and ABI exports
+
+fn desktop_ext_state_with_host(host: u64, display: u64) -> DesktopExtHostState {
+    DesktopExtHostState {
+        host: host,
+        display: display,
+        foreign_handle_counter: 0u32,
+        drags_ready: 0u32,
+        drag_list: 0u64,
+        presentation_impl: 0u64,
+        viewporter_impl: 0u64,
+        viewport_impl: 0u64,
+        single_pixel_impl: 0u64,
+        alpha_impl: 0u64,
+        alpha_surface_impl: 0u64,
+        content_type_manager_impl: 0u64,
+        content_type_impl: 0u64,
+        fifo_manager_impl: 0u64,
+        fifo_impl: 0u64,
+        commit_timing_manager_impl: 0u64,
+        commit_timer_impl: 0u64,
+        tearing_manager_impl: 0u64,
+        tearing_impl: 0u64,
+        xdg_output_manager_impl: 0u64,
+        xdg_output_impl: 0u64,
+        dialog_manager_impl: 0u64,
+        dialog_impl: 0u64,
+        exporter_v1_impl: 0u64,
+        importer_v1_impl: 0u64,
+        exported_v1_impl: 0u64,
+        imported_v1_impl: 0u64,
+        exporter_v2_impl: 0u64,
+        importer_v2_impl: 0u64,
+        exported_v2_impl: 0u64,
+        imported_v2_impl: 0u64,
+        toplevel_drag_manager_impl: 0u64,
+        toplevel_drag_impl: 0u64,
+        ready: 0u32,
+        pad: 0u32,
+    }
+}
+
+fn desktop_ext_teardown_impl() needs {
+    WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+} {
+    let state_raw = desktop_ext_state_raw()
+    if state_raw == 0u64 { return; }
+    let state = desktop_ext_state_load(state_raw)
+    let host = state.host
+    if host != 0u64 {
+        let xdg_head = hostfield_addr_WmwlHost_xdg_outputs(host)
+        let link = desktop_ext_list_read(xdg_head, 1u64)
+        while link != 0u64 && link != xdg_head {
+            let next = desktop_ext_list_read(link, 1u64)
+            desktop_ext_list_remove(link)
+            desktop_ext_free(link)
+            link = next
+        }
+        let exports_head = hostfield_addr_WmwlHost_foreign_exports(host)
+        link = desktop_ext_list_read(exports_head, 1u64)
+        while link != 0u64 && link != exports_head {
+            let next = desktop_ext_list_read(link, 1u64)
+            let e = desktop_ext_export_load(link)
+            desktop_ext_list_remove(link)
+            if e.handle_ptr != 0u64 { desktop_ext_free(e.handle_ptr) }
+            desktop_ext_free(link)
+            link = next
+        }
+        let imports_head = hostfield_addr_WmwlHost_foreign_imports(host)
+        link = desktop_ext_list_read(imports_head, 1u64)
+        while link != 0u64 && link != imports_head {
+            let next = desktop_ext_list_read(link, 1u64)
+            desktop_ext_list_remove(link)
+            desktop_ext_free(link)
+            link = next
+        }
+        let surf_head = hostfield_addr_WmwlHost_surfaces(host)
+        let s_link = desktop_ext_list_read(surf_head, 1u64)
+        while s_link != 0u64 && s_link != surf_head {
+            let s_next = desktop_ext_list_read(s_link, 1u64)
+            let s = desktop_ext_surface_from_link(s_link)
+            if s != 0u64 {
+                let head = hostfield_addr_WmwlSurface_present_feedbacks(s)
+                let fb_link = desktop_ext_list_read(head, 1u64)
+                while fb_link != 0u64 && fb_link != head {
+                    let fb_next = desktop_ext_list_read(fb_link, 1u64)
+                    desktop_ext_list_remove(fb_link)
+                    desktop_ext_free(fb_link)
+                    fb_link = fb_next
+                }
+            }
+            s_link = s_next
+        }
+    }
+    if state.drag_list != 0u64 {
+        let drag_head = state.drag_list
+        let link = desktop_ext_list_read(drag_head, 1u64)
+        while link != 0u64 && link != drag_head {
+            let next = desktop_ext_list_read(link, 1u64)
+            desktop_ext_list_remove(link)
+            desktop_ext_free(link)
+            link = next
+        }
+        desktop_ext_free(drag_head)
+    }
+    if state.presentation_impl != 0u64 { desktop_ext_free(state.presentation_impl) }
+    if state.viewporter_impl != 0u64 { desktop_ext_free(state.viewporter_impl) }
+    if state.viewport_impl != 0u64 { desktop_ext_free(state.viewport_impl) }
+    if state.single_pixel_impl != 0u64 { desktop_ext_free(state.single_pixel_impl) }
+    if state.alpha_impl != 0u64 { desktop_ext_free(state.alpha_impl) }
+    if state.alpha_surface_impl != 0u64 { desktop_ext_free(state.alpha_surface_impl) }
+    if state.content_type_manager_impl != 0u64 {
+        desktop_ext_free(state.content_type_manager_impl)
+    }
+    if state.content_type_impl != 0u64 { desktop_ext_free(state.content_type_impl) }
+    if state.fifo_manager_impl != 0u64 { desktop_ext_free(state.fifo_manager_impl) }
+    if state.fifo_impl != 0u64 { desktop_ext_free(state.fifo_impl) }
+    if state.commit_timing_manager_impl != 0u64 {
+        desktop_ext_free(state.commit_timing_manager_impl)
+    }
+    if state.commit_timer_impl != 0u64 { desktop_ext_free(state.commit_timer_impl) }
+    if state.tearing_manager_impl != 0u64 { desktop_ext_free(state.tearing_manager_impl) }
+    if state.tearing_impl != 0u64 { desktop_ext_free(state.tearing_impl) }
+    if state.xdg_output_manager_impl != 0u64 {
+        desktop_ext_free(state.xdg_output_manager_impl)
+    }
+    if state.xdg_output_impl != 0u64 { desktop_ext_free(state.xdg_output_impl) }
+    if state.dialog_manager_impl != 0u64 { desktop_ext_free(state.dialog_manager_impl) }
+    if state.dialog_impl != 0u64 { desktop_ext_free(state.dialog_impl) }
+    if state.exporter_v1_impl != 0u64 { desktop_ext_free(state.exporter_v1_impl) }
+    if state.importer_v1_impl != 0u64 { desktop_ext_free(state.importer_v1_impl) }
+    if state.exported_v1_impl != 0u64 { desktop_ext_free(state.exported_v1_impl) }
+    if state.imported_v1_impl != 0u64 { desktop_ext_free(state.imported_v1_impl) }
+    if state.exporter_v2_impl != 0u64 { desktop_ext_free(state.exporter_v2_impl) }
+    if state.importer_v2_impl != 0u64 { desktop_ext_free(state.importer_v2_impl) }
+    if state.exported_v2_impl != 0u64 { desktop_ext_free(state.exported_v2_impl) }
+    if state.imported_v2_impl != 0u64 { desktop_ext_free(state.imported_v2_impl) }
+    if state.toplevel_drag_manager_impl != 0u64 {
+        desktop_ext_free(state.toplevel_drag_manager_impl)
+    }
+    if state.toplevel_drag_impl != 0u64 {
+        desktop_ext_free(state.toplevel_drag_impl)
+    }
+    desktop_ext_free(state_raw)
+    blood_slot_write(BLOOD_SLOT_DESKTOP_EXT, 0u64)
+}
+
+@c_fn("desktop_ext_teardown")
+pub fn desktop_ext_teardown_host(_host: u64) {
+    provide {
+        WlHeap, BloodGlobals, HostFieldAccessors, std.Unsafe,
+    } {
+        desktop_ext_teardown_impl()
+    }
+}
+
+fn desktop_ext_alloc_and_store_table(
+    state_raw: u64, kind: u32, size: u64,
+) -> u64 needs { WlHeap, BloodGlobals, std.Unsafe } {
+    let ptr = desktop_ext_alloc(size)
+    if ptr == 0u64 { return 0u64; }
+    let state = desktop_ext_state_load(state_raw)
+    if kind == 0u32 { state.presentation_impl = ptr }
+    else if kind == 1u32 { state.viewporter_impl = ptr }
+    else if kind == 2u32 { state.viewport_impl = ptr }
+    else if kind == 3u32 { state.single_pixel_impl = ptr }
+    else if kind == 4u32 { state.alpha_impl = ptr }
+    else if kind == 5u32 { state.alpha_surface_impl = ptr }
+    else if kind == 6u32 { state.content_type_manager_impl = ptr }
+    else if kind == 7u32 { state.content_type_impl = ptr }
+    else if kind == 8u32 { state.fifo_manager_impl = ptr }
+    else if kind == 9u32 { state.fifo_impl = ptr }
+    else if kind == 10u32 { state.commit_timing_manager_impl = ptr }
+    else if kind == 11u32 { state.commit_timer_impl = ptr }
+    else if kind == 12u32 { state.tearing_manager_impl = ptr }
+    else if kind == 13u32 { state.tearing_impl = ptr }
+    else if kind == 14u32 { state.xdg_output_manager_impl = ptr }
+    else if kind == 15u32 { state.xdg_output_impl = ptr }
+    else if kind == 16u32 { state.dialog_manager_impl = ptr }
+    else if kind == 17u32 { state.dialog_impl = ptr }
+    else if kind == 18u32 { state.exporter_v1_impl = ptr }
+    else if kind == 19u32 { state.importer_v1_impl = ptr }
+    else if kind == 20u32 { state.exported_v1_impl = ptr }
+    else if kind == 21u32 { state.imported_v1_impl = ptr }
+    else if kind == 22u32 { state.exporter_v2_impl = ptr }
+    else if kind == 23u32 { state.importer_v2_impl = ptr }
+    else if kind == 24u32 { state.exported_v2_impl = ptr }
+    else if kind == 25u32 { state.imported_v2_impl = ptr }
+    else if kind == 26u32 { state.toplevel_drag_manager_impl = ptr }
+    else if kind == 27u32 { state.toplevel_drag_impl = ptr }
+    desktop_ext_state_store(state_raw, state)
+    ptr
+}
+
+fn desktop_ext_fill_tables(state_raw: u64) needs {
+    WlServerDirect, DesktopExtSymbols, std.Unsafe,
+} {
+    let state = desktop_ext_state_load(state_raw)
+    desktop_ext_table_write<DesktopExtPresentationImpl>(state.presentation_impl,
+        DesktopExtPresentationImpl {
+            destroy: DesktopExtSymbols.release(),
+            feedback: DesktopExtSymbols.presentation_feedback(),
+        })
+    desktop_ext_table_write<DesktopExtViewporterImpl>(state.viewporter_impl,
+        DesktopExtViewporterImpl {
+            destroy: DesktopExtSymbols.release(),
+            get_viewport: DesktopExtSymbols.viewporter_get_viewport(),
+        })
+    desktop_ext_table_write<DesktopExtViewportImpl>(state.viewport_impl,
+        DesktopExtViewportImpl {
+            destroy: DesktopExtSymbols.release(),
+            set_source: DesktopExtSymbols.viewport_set_source(),
+            set_destination: DesktopExtSymbols.viewport_set_destination(),
+        })
+    desktop_ext_table_write<DesktopExtSinglePixelImpl>(state.single_pixel_impl,
+        DesktopExtSinglePixelImpl {
+            destroy: DesktopExtSymbols.release(),
+            create_u32_rgba_buffer: DesktopExtSymbols.single_pixel_create(),
+        })
+    desktop_ext_table_write<DesktopExtAlphaImpl>(state.alpha_impl,
+        DesktopExtAlphaImpl {
+            destroy: DesktopExtSymbols.release(),
+            get_surface: DesktopExtSymbols.alpha_get_surface(),
+        })
+    desktop_ext_table_write<DesktopExtAlphaSurfaceImpl>(state.alpha_surface_impl,
+        DesktopExtAlphaSurfaceImpl {
+            destroy: DesktopExtSymbols.release(),
+            set_multiplier: DesktopExtSymbols.alpha_set_multiplier(),
+        })
+    desktop_ext_table_write<DesktopExtContentTypeManagerImpl>(
+        state.content_type_manager_impl,
+        DesktopExtContentTypeManagerImpl {
+            destroy: DesktopExtSymbols.release(),
+            get_surface_content_type: DesktopExtSymbols.content_type_manager_get(),
+        })
+    desktop_ext_table_write<DesktopExtContentTypeImpl>(state.content_type_impl,
+        DesktopExtContentTypeImpl {
+            destroy: DesktopExtSymbols.release(),
+            set_content_type: DesktopExtSymbols.content_type_set(),
+        })
+    desktop_ext_table_write<DesktopExtFifoManagerImpl>(state.fifo_manager_impl,
+        DesktopExtFifoManagerImpl {
+            destroy: DesktopExtSymbols.release(),
+            get_fifo: DesktopExtSymbols.fifo_manager_get(),
+        })
+    desktop_ext_table_write<DesktopExtFifoImpl>(state.fifo_impl,
+        DesktopExtFifoImpl {
+            set_barrier: DesktopExtSymbols.fifo_set_barrier(),
+            wait_barrier: DesktopExtSymbols.fifo_wait_barrier(),
+            destroy: DesktopExtSymbols.release(),
+        })
+    desktop_ext_table_write<DesktopExtCommitTimingManagerImpl>(
+        state.commit_timing_manager_impl,
+        DesktopExtCommitTimingManagerImpl {
+            destroy: DesktopExtSymbols.release(),
+            get_timer: DesktopExtSymbols.commit_timing_manager_get(),
+        })
+    desktop_ext_table_write<DesktopExtCommitTimerImpl>(state.commit_timer_impl,
+        DesktopExtCommitTimerImpl {
+            set_timestamp: DesktopExtSymbols.commit_timer_set_timestamp(),
+            destroy: DesktopExtSymbols.release(),
+        })
+    desktop_ext_table_write<DesktopExtTearingManagerImpl>(
+        state.tearing_manager_impl,
+        DesktopExtTearingManagerImpl {
+            destroy: DesktopExtSymbols.release(),
+            get_tearing_control: DesktopExtSymbols.tearing_manager_get(),
+        })
+    desktop_ext_table_write<DesktopExtTearingImpl>(state.tearing_impl,
+        DesktopExtTearingImpl {
+            set_presentation_hint: DesktopExtSymbols.tearing_set_hint(),
+            destroy: DesktopExtSymbols.release(),
+        })
+    desktop_ext_table_write<DesktopExtXdgOutputManagerImpl>(
+        state.xdg_output_manager_impl,
+        DesktopExtXdgOutputManagerImpl {
+            destroy: DesktopExtSymbols.release(),
+            get_xdg_output: DesktopExtSymbols.xdg_output_manager_get(),
+        })
+    desktop_ext_table_write<DesktopExtXdgOutputImpl>(state.xdg_output_impl,
+        DesktopExtXdgOutputImpl {
+            destroy: DesktopExtSymbols.release(),
+        })
+    desktop_ext_table_write<DesktopExtDialogManagerImpl>(
+        state.dialog_manager_impl,
+        DesktopExtDialogManagerImpl {
+            destroy: DesktopExtSymbols.release(),
+            get_xdg_dialog: DesktopExtSymbols.dialog_manager_get(),
+        })
+    desktop_ext_table_write<DesktopExtDialogImpl>(state.dialog_impl,
+        DesktopExtDialogImpl {
+            destroy: DesktopExtSymbols.release(),
+            set_modal: DesktopExtSymbols.dialog_set_modal(),
+            unset_modal: DesktopExtSymbols.dialog_unset_modal(),
+        })
+    desktop_ext_table_write<DesktopExtExporterV1Impl>(state.exporter_v1_impl,
+        DesktopExtExporterV1Impl {
+            destroy: DesktopExtSymbols.release(),
+            export_surface: DesktopExtSymbols.exporter_v1_export(),
+        })
+    desktop_ext_table_write<DesktopExtImporterV1Impl>(state.importer_v1_impl,
+        DesktopExtImporterV1Impl {
+            destroy: DesktopExtSymbols.release(),
+            import_surface: DesktopExtSymbols.importer_v1_import(),
+        })
+    desktop_ext_table_write<DesktopExtExportedV1Impl>(state.exported_v1_impl,
+        DesktopExtExportedV1Impl {
+            destroy: DesktopExtSymbols.release(),
+        })
+    desktop_ext_table_write<DesktopExtImportedV1Impl>(state.imported_v1_impl,
+        DesktopExtImportedV1Impl {
+            destroy: DesktopExtSymbols.release(),
+            set_parent_of: DesktopExtSymbols.imported_v1_set_parent(),
+        })
+    desktop_ext_table_write<DesktopExtExporterV2Impl>(state.exporter_v2_impl,
+        DesktopExtExporterV2Impl {
+            destroy: DesktopExtSymbols.release(),
+            export_toplevel: DesktopExtSymbols.exporter_v2_export(),
+        })
+    desktop_ext_table_write<DesktopExtImporterV2Impl>(state.importer_v2_impl,
+        DesktopExtImporterV2Impl {
+            destroy: DesktopExtSymbols.release(),
+            import_toplevel: DesktopExtSymbols.importer_v2_import(),
+        })
+    desktop_ext_table_write<DesktopExtExportedV2Impl>(state.exported_v2_impl,
+        DesktopExtExportedV2Impl {
+            destroy: DesktopExtSymbols.release(),
+        })
+    desktop_ext_table_write<DesktopExtImportedV2Impl>(state.imported_v2_impl,
+        DesktopExtImportedV2Impl {
+            destroy: DesktopExtSymbols.release(),
+            set_parent_of: DesktopExtSymbols.imported_v2_set_parent(),
+        })
+    desktop_ext_table_write<DesktopExtToplevelDragManagerImpl>(
+        state.toplevel_drag_manager_impl,
+        DesktopExtToplevelDragManagerImpl {
+            destroy: DesktopExtSymbols.release(),
+            get_xdg_toplevel_drag: DesktopExtSymbols.toplevel_drag_manager_get(),
+        })
+    desktop_ext_table_write<DesktopExtToplevelDragImpl>(
+        state.toplevel_drag_impl,
+        DesktopExtToplevelDragImpl {
+            destroy: DesktopExtSymbols.toplevel_drag_destroy_req(),
+            attach: DesktopExtSymbols.toplevel_drag_attach(),
+        })
+}
+
+fn desktop_ext_table_write<T: std.Copy>(ptr: u64, move value: T) needs { std.Unsafe } {
+    if ptr == 0u64 { return; }
+    std.ffi.MutPtr.from_raw<T>(ptr).write(value)
+}
+
+@c_fn("desktop_ext_register")
+pub fn desktop_ext_register_host(host: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors,
+        DesktopExtSymbols, std.Unsafe,
+    } {
+        if host == 0u64 { return; }
+        let display = hostfield_get_WmwlHost_display(host)
+        if display == 0u64 { return; }
+        if desktop_ext_state_raw() != 0u64 { desktop_ext_teardown_impl() }
+        let state_raw = desktop_ext_alloc(std.mem.size_of<DesktopExtHostState>())
+        if state_raw == 0u64 { return; }
+        desktop_ext_state_store(
+            state_raw, desktop_ext_state_with_host(host, display),
+        )
+        blood_slot_write(BLOOD_SLOT_DESKTOP_EXT, state_raw)
+        let ok = desktop_ext_alloc_and_store_table(
+            state_raw, 0u32, std.mem.size_of<DesktopExtPresentationImpl>(),
+        ) != 0u64
+        if ok {
+            let all_ok = true
+            let kind: u32 = 1u32
+            let sizes: [u64; 27] = [
+                std.mem.size_of<DesktopExtViewporterImpl>(),
+                std.mem.size_of<DesktopExtViewportImpl>(),
+                std.mem.size_of<DesktopExtSinglePixelImpl>(),
+                std.mem.size_of<DesktopExtAlphaImpl>(),
+                std.mem.size_of<DesktopExtAlphaSurfaceImpl>(),
+                std.mem.size_of<DesktopExtContentTypeManagerImpl>(),
+                std.mem.size_of<DesktopExtContentTypeImpl>(),
+                std.mem.size_of<DesktopExtFifoManagerImpl>(),
+                std.mem.size_of<DesktopExtFifoImpl>(),
+                std.mem.size_of<DesktopExtCommitTimingManagerImpl>(),
+                std.mem.size_of<DesktopExtCommitTimerImpl>(),
+                std.mem.size_of<DesktopExtTearingManagerImpl>(),
+                std.mem.size_of<DesktopExtTearingImpl>(),
+                std.mem.size_of<DesktopExtXdgOutputManagerImpl>(),
+                std.mem.size_of<DesktopExtXdgOutputImpl>(),
+                std.mem.size_of<DesktopExtDialogManagerImpl>(),
+                std.mem.size_of<DesktopExtDialogImpl>(),
+                std.mem.size_of<DesktopExtExporterV1Impl>(),
+                std.mem.size_of<DesktopExtImporterV1Impl>(),
+                std.mem.size_of<DesktopExtExportedV1Impl>(),
+                std.mem.size_of<DesktopExtImportedV1Impl>(),
+                std.mem.size_of<DesktopExtExporterV2Impl>(),
+                std.mem.size_of<DesktopExtImporterV2Impl>(),
+                std.mem.size_of<DesktopExtExportedV2Impl>(),
+                std.mem.size_of<DesktopExtImportedV2Impl>(),
+                std.mem.size_of<DesktopExtToplevelDragManagerImpl>(),
+                std.mem.size_of<DesktopExtToplevelDragImpl>(),
+            ]
+            let i: u64 = 0u64
+            while i < 27u64 && all_ok {
+                let ptr = desktop_ext_alloc_and_store_table(
+                    state_raw, kind, sizes[i],
+                )
+                if ptr == 0u64 { all_ok = false }
+                kind += 1u32
+                i += 1u64
+            }
+            if !all_ok {
+                desktop_ext_teardown_impl()
+                return
+            }
+            desktop_ext_fill_tables(state_raw)
+            desktop_ext_toplevel_drags_ensure()
+            let state = desktop_ext_state_load(state_raw)
+            state.ready = 1u32
+            desktop_ext_state_store(state_raw, state)
+            desktop_ext_toplevel_drag_bind_global(host, display)
+        } else {
+            desktop_ext_teardown_impl()
+        }
+    }
+}
+
+fn desktop_ext_toplevel_drag_bind_global(
+    host: u64, display: u64,
+) needs {
+    WlServerDirect, DesktopExtSymbols, std.Unsafe,
+} {
+    let _ = host
+    let data = host
+    let _ = desktop_ext_global_create(
+        display, WlServerDirect.wp_presentation_interface().raw(), 1i32,
+        data, DesktopExtSymbols.presentation_bind().raw(),
+    )
+    let _ = desktop_ext_global_create(
+        display, WlServerDirect.wp_viewporter_interface().raw(), 1i32,
+        data, DesktopExtSymbols.viewporter_bind().raw(),
+    )
+    let _ = desktop_ext_global_create(
+        display,
+        WlServerDirect.wp_single_pixel_buffer_manager_v1_interface().raw(),
+        1i32, data, DesktopExtSymbols.single_pixel_bind().raw(),
+    )
+    let _ = desktop_ext_global_create(
+        display, WlServerDirect.wp_alpha_modifier_v1_interface().raw(), 1i32,
+        data, DesktopExtSymbols.alpha_bind().raw(),
+    )
+    let _ = desktop_ext_global_create(
+        display, WlServerDirect.wp_content_type_manager_v1_interface().raw(),
+        1i32, data, DesktopExtSymbols.content_type_bind().raw(),
+    )
+    let _ = desktop_ext_global_create(
+        display, WlServerDirect.wp_fifo_manager_v1_interface().raw(), 1i32,
+        data, DesktopExtSymbols.fifo_bind().raw(),
+    )
+    let _ = desktop_ext_global_create(
+        display, WlServerDirect.wp_commit_timing_manager_v1_interface().raw(),
+        1i32, data, DesktopExtSymbols.commit_timing_bind().raw(),
+    )
+    let _ = desktop_ext_global_create(
+        display,
+        WlServerDirect.wp_tearing_control_manager_v1_interface().raw(),
+        1i32, data, DesktopExtSymbols.tearing_bind().raw(),
+    )
+    let _ = desktop_ext_global_create(
+        display, WlServerDirect.zxdg_output_manager_v1_interface().raw(),
+        3i32, data, DesktopExtSymbols.xdg_output_bind().raw(),
+    )
+    let _ = desktop_ext_global_create(
+        display, WlServerDirect.xdg_wm_dialog_v1_interface().raw(), 1i32,
+        data, DesktopExtSymbols.dialog_bind().raw(),
+    )
+    let _ = desktop_ext_global_create(
+        display, WlServerDirect.zxdg_exporter_v1_interface().raw(), 1i32,
+        data, DesktopExtSymbols.exporter_v1_bind().raw(),
+    )
+    let _ = desktop_ext_global_create(
+        display, WlServerDirect.zxdg_importer_v1_interface().raw(), 1i32,
+        data, DesktopExtSymbols.importer_v1_bind().raw(),
+    )
+    let _ = desktop_ext_global_create(
+        display, WlServerDirect.zxdg_exporter_v2_interface().raw(), 1i32,
+        data, DesktopExtSymbols.exporter_v2_bind().raw(),
+    )
+    let _ = desktop_ext_global_create(
+        display, WlServerDirect.zxdg_importer_v2_interface().raw(), 1i32,
+        data, DesktopExtSymbols.importer_v2_bind().raw(),
+    )
+    let _ = desktop_ext_global_create(
+        display,
+        WlServerDirect.xdg_toplevel_drag_manager_v1_interface().raw(),
+        1i32, data, DesktopExtSymbols.toplevel_drag_bind().raw(),
+    )
+}
+
+fn desktop_ext_global_create(
+    display: u64, iface: u64, version: i32, data: u64, bind_fn: u64,
+) -> u64 needs { WlServerDirect } {
+    WlServerDirect.global_create(display, iface, version, data, bind_fn)
+}

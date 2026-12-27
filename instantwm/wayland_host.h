@@ -2323,6 +2323,7 @@ int32_t wmwl_test_cursor_theme(uint64_t handle);
  * content-type, fifo, commit-timing, tearing, xdg-output, xdg-dialog,
  * xdg-foreign, xdg-toplevel-drag --- */
 void desktop_ext_register(WmwlHost *h);
+void desktop_ext_teardown(WmwlHost *h);
 /* xdg-toplevel-drag-v1 integration (wayland_desktop_ext.c). */
 void toplevel_drag_sync(WmwlHost *h);
 void toplevel_drag_surface_unmapped(WmwlSurface *s);
