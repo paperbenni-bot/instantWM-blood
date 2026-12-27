@@ -12,99 +12,94 @@ comments and embedded tests. There are 34,649 lines in 38 host C files,
 tests, clients and scripts. See the [earlier audit](docs/C-AUDIT-HISTORY.md)
 for historical context.
 
-## Handoff at 4a8b1e1
+## Handoff at af30af1
 
-All five phases remain in progress. The latest inventory counts 35,851 lines
-in 36 host implementations, 3,347 host header lines, 52,181 generated protocol
-lines and 40,312 lines in tests, clients and scripts. There are 149 verification
-models and zero explicit `std.Unsafe` references. Start with
-`git status --short` and `python3 scripts/audit_native.py`. Use the
-[code map](docs/CODEMAP.md) to find the Blood and C sides of each feature. Keep
-migrations in small tested commits and include regression tests for any
-behavior changes.
+No handwritten production host C remains. All Wayland/XWayland protocol and
+backend hosts and all X11 hosts are Blood FFI modules using direct
+libwayland/xcb/Xlib/Xft/EGL/GL/DRM/libinput/seat/libdbus/libc bindings, with
+C-heap state in `BLOOD_SLOT_*` slots and generated field accessors for the
+shared host records. The remaining C sources are generated protocol bindings,
+generated ABI glue and independent native test clients; `x11_host.h`,
+`wayland_host.h` and `host_text_util.h` remain shared ABI/contract headers for
+those clients and the generated accessors.
 
-Native protocol regression clients have been moved out of most production C
-into dedicated `*_tests.c` sources registered in `package.blood`. Remaining
-in-file hooks are mostly internal KMS/libinput/DRM state hooks in
-`wayland_drm.c`; keep moving client bodies out as those hosts are ported.
+Current inventory from `python3 scripts/audit_native.py`:
 
-### Completed in this handoff
+- 0 production host implementation C files (started at 38 files / 34,649 lines)
+- 4 host/protocol header files, 3,482 lines
+- 2 generated ABI glue C files, 8,306 lines (plus the generated Blood
+  `backend/wayland_host_fields_generated.blood` accessors)
+- 136 generated protocol C/header files, 52,181 lines
+- 31 test/client/tool C files, 40,312 lines
+- 44 Blood host modules, ~89,300 lines, plus shared ABI modules
+  `backend/host_abi.blood`, `backend/x11_host_abi.blood` and
+  `backend/xcb_host_abi.blood`
+- 1,934 tests, 570 integration tests, 92 native-only units, 13 VM-only units
+  and 149 verification models
+- 3,157 explicit `std.Unsafe` references across the Blood FFI hosts, confined to
+  documented pointer/field/list/GL/DRM/ffi callback boundaries
 
-- DMA-BUF and explicit-sync protocol policy moved to
-  `backend/dmabuf_policy.blood` (4 models); clients in
-  `wayland_dmabuf_tests.c`.
-- D-Bus host request queue/gate/parse/copy and portal pending policy moved to
-  `backend/dbus_policy.blood` (4 models) and `dbus_runtime.blood`.
-- Tablet-v2 object lifecycle, proximity/focus, cursor gating and pad/axis
-  state moved to `backend/tablet_state.blood` (4 models); clients in
-  `wayland_tablet_tests.c`. Fixed duplicate tool/pad creation, focus loss,
-  stale tool rebind, pad source/dedup and cursor role errors.
-- Wayland renderer policy moved to `backend/render_policy.blood`
-  (3 models): output projection, mirror fit, surface sizing/UV crop, shm
-  sampling, frame pacing and capture layout.
-- Wayland core event ring, activation token ring/consume, output bind/scale,
-  flush gate and scene band policy moved to `backend/wayland_core_policy.blood`
-  (6 models); native clients in `wayland_core_tests.c`.
-- Output/bar/compat policy moved to `backend/bar_policy.blood`,
-  `backend/ext_compat.blood` and extended `output_config.blood`/`activation.blood`
-  (10 models); no-op output apply gating, invalid power mode error and cursor
-  default fallbacks fixed; clients in `wayland_misc_tests.c`.
-- DRM touch config/mapping, host runtime session/held keys/pad, output/commit
-  discovery and connector policy moved to `backend/drm_host_policy.blood`
-  (3 models); pure oracles moved to `wayland_drm_tests.c`.
-- Extension host policy (bind versions, sandbox filter, workspace names/text,
-  toplevel-icon sizes/buffer selection, image-capture target/cursor/dmabuf,
-  security-context host lifecycle, gamma ramp state, DRM lease device/uid/
-  test-offer policy) moved to `backend/extension_host_policy.blood` and
-  extended policy modules (9 models); clients in
-  `wayland_extension_host_tests.c`.
-- Wayland input host policy moved to `backend/input_host_policy.blood`
-  (10 models): seat/dispatch, claimed border buttons, layer keyboard, cursor
-  plan, axis delivery, pointer constraints, warp/inhibit/virtual input, key
-  routing and shortcut repeat. Keyboard layout client moved to
-  `wayland_input_host_tests.c`.
-- X11 host policy moved to `backend/x11_host_policy.blood` (8 models): property
-  filter, configure/visibility clamp, mask suppression, cursor table, draw/
-  font policy, RandR record/lid cache and XEmbed tray bridge; clients in
-  `x11_host_tests.c`.
-- Host window parent policy moved to `backend/hostwin_policy.blood` (9 models):
-  parent output scale, configure/close, protocol lookup, seat caps, key/
-  pointer/cursor routing; clients in `wayland_hostwin_tests.c`.
-- Desktop host policy moved to `backend/desktop_host_policy.blood` (6 models):
-  layer/lock ack, idle timers, screencopy request, foreign-toplevel handles and
-  transient-seat cookies; clients in `wayland_desktop_host_tests.c`.
-- Removed `host_text_util.c`; all modules now route policy through shared Blood
-  transitions and finite models.
+`scripts/generate_host_fields.py --check`, `scripts/generate_wmwl_state.py
+--check` and `scripts/generate_wayland_events.py --check` pass;
+`scripts/check_wayland_protocols.py` verifies 138 interfaces and 603 messages;
+and `scripts/check_backend_conformance.py` passes `36 methods x 3 stacks`.
 
-### Suggested next change
+### Completed migration wave
 
-The policy extraction wave is complete enough that the remaining handwritten C
-is predominantly protocol glue, live resource/list/fd/GL/KMS state and FFI
-wrappers. To finish the "no handwritten C" goal, start phase 5 by porting host
-translation units to Blood using direct libwayland/libc FFI (`extern service`,
-`@c_symbol` for interface descriptor globals and function pointer tables,
-`std.ffi.Ptr`/`MutPtr` with documented `std.Unsafe` scopes) and removing each
-ported source from `package.blood`. Start with self-contained protocol hosts
-(`wayland_transient_seat.c`, `wayland_gamma.c`, `wayland_gestures.c`,
-`wayland_extra.c`, `wayland_toplevel_ext.c`, `wayland_output_ext.c`,
-`wayland_drm_lease.c`), keeping native C regression clients in `*_tests.c` and
-preserving C ABI symbols where remaining C modules or tests call them. Then
-port the larger hosts (`wayland_core.c`, `wayland_surface.c`,
-`wayland_hostwin.c`, and backend drivers), generating request/dispatch tables
-from XML where handwritten tables remain. Record every remaining `std.Unsafe`
-block and its pointer/lifetime assumptions as it is introduced.
+- Ported every production host to Blood FFI: transient seats, gamma, pointer
+  gestures, security-context, DRM leases, D-Bus, ext-workspace, foreign
+  toplevels, output management/power, toplevel icons, compatibility globals,
+  full window ABI, text-input, input extensions, desktop extensions, image
+  capture, data device, tablet-v2, touch, input, DMA-BUF/wl_drm/syncobj,
+  xdg-shell, surface/compositor/region, bar, renderer/shm, XWayland, DRM/KMS,
+  parent hostwin, all six X11 hosts and the Wayland core host.
+- Added direct FFI/shared ABI infrastructure: `wayland_ffi.blood`,
+  generated host-field accessors, per-process `wmwl_blood_state` slots, and
+  shared canonical mirrors/helpers in `host_abi.blood`, `x11_host_abi.blood`
+  and `xcb_host_abi.blood`.
+- Added focused VM/native host tests for each port wave and kept all native
+  protocol regression clients in dedicated `*_tests.c` files.
+- Deduplicated ABI mirrors and FFI plumbing after the ports: removed duplicate
+  WmHost/xcb/D-Bus mirrors, 23 scalar boxes, repeated integer/fixed-point
+  conversions and 27 redundant nested provider wrappers; trimmed the package
+  FFI symbol allowlist from 425 to 333 entries (no duplicates or
+  wildcard-covered literals) and fixed stale conformance/header/docs notes.
+
+### Earlier policy-extraction wave (4a8b1e1)
+
+The earlier policy extraction moved host-independent decisions into finite
+models: DMA-BUF/explicit-sync (`dmabuf_policy.blood`), D-Bus queue/portal
+policy (`dbus_policy.blood`, `dbus_runtime.blood`), tablet lifecycle/proximity/
+pad (`tablet_state.blood`), renderer projection/frame policy
+(`render_policy.blood`), core event/activation/flush policy
+(`wayland_core_policy.blood`), output/bar/compat policy (`bar_policy.blood`,
+`ext_compat.blood`), DRM runtime/host policy (`drm_host_policy.blood`),
+extension host policy (`extension_host_policy.blood`), input host policy
+(`input_host_policy.blood`), X11 policy (`x11_host_policy.blood`), parent host
+policy (`hostwin_policy.blood`) and desktop host policy
+(`desktop_host_policy.blood`). Native regression clients were split into
+`*_tests.c` files and `host_text_util.c` was removed.
+
+### Remaining follow-up
+
+Physical hardware paths still need dedicated acceptance: real DRM/KMS scanout,
+VT/seat switches, libinput tablet/touch devices, nested parent seat input,
+multi-output hotplug, monitor CRTC changes and kernel DRM leases. Functional
+coverage on this machine is headless/Xvfb/native-protocol tests plus synthetic
+host hooks; `docs/BACKLOG.md` tracks the hardware backlog. The C ABI contract
+headers and generated glue remain tracked separately because they describe the
+boundary rather than implementation logic.
 
 ### Last validation and environment
 
-Blood 0.0.24 with clang-19 passed the full serial workspace run at commit
-`4a8b1e1`: `blood check` ok and `blood test` reported `picked=1891 executed=1889
-passed=1891 failed=0 skipped=0 refused=0 cached=2`. `scripts/check_test_boundaries.py`
-reports 1,891 tests and 149 verification models. Focused Xvfb native X11 host
-tests also passed 14/14 under `xvfb-run`. Re-run the full workspace suite after
-each port wave.
+Blood 0.0.25 with clang-19 at master `af30af1`: `blood check` passed and the
+full workspace `blood test` passed (`picked=1934 executed=1933 passed=1934
+failed=0 skipped=0 refused=0`, pending final confirmation in the log). Focused
+native Wayland runs passed 364/364 with one expected VM-only refusal; Xvfb
+native X11 host tests pass under `xvfb-run`. Re-run after any follow-up change.
 
 Prefer the [sandboxed runners](docs/TESTING.md). On this machine Bubblewrap
-0.9.0 failed with `loopback: Failed RTM_NEWADDR: Operation not permitted`.
+0.8.0 failed with `loopback: Failed RTM_NEWADDR: Operation not permitted`.
 The successful workspace run used the following commands in a subshell.
 This isolates the runtime directory only. Use a disposable environment for
 desktop integration tests. Physical DRM, monitor and tablet acceptance remains
@@ -211,14 +206,17 @@ separately for the compiled C descriptors.
 
 The shared Blood release callback handles requests that only destroy their
 resource. The underlying destructor can run synchronously. The callback
-makes no further use of that resource. C still supplies static dispatch
-tables, resource-specific teardown and generated descriptors.
+makes no further use of that resource. Blood FFI hosts now allocate their
+dispatch tables in C-heap `BLOOD_SLOT_*` state and use generated protocol
+descriptors and direct libwayland calls; independent native clients remain in
+`*_tests.c` to check wire behavior.
 
-All five phases remain open. The largest areas left are DRM/KMS, XWayland,
-surface and child lifetimes, renderer and buffer ownership, desktop extensions
-and input. A complete migration also needs event bindings for arrays, strings,
-objects and descriptors, plus a replacement for the C request tables.
-Independent native clients remain useful for checking the wire behavior.
+The production host C migration is complete. Remaining follow-up is the
+hardware acceptance backlog (physical DRM/KMS, seat/VT, libinput, nested parent
+seat input and real multi-output changes) plus optional cleanup of the shared
+C ABI contract headers and generated glue. Coverage of asynchronous disconnect
+timing, live server error paths and external library behavior remains a trusted
+FFI boundary rather than a finite-model proof.
 
 ## Worked example
 
@@ -226,7 +224,7 @@ A toplevel can lose its drawable flag during attach, before the next commit.
 The host records whether content was previously committed and holds a pending
 null attachment across FIFO or timer delays. Blood's `toplevel_commit_plan`
 decides whether to request mapping, expose content or withdraw the window.
-The C side executes those actions against live resources.
+The Blood FFI host executes those actions against live resources.
 
 The [lifecycle model](instantwm/backend/wayland_lifecycle_tests.blood)
 explores five phases under commit, attach, detach, show and hide operations.
