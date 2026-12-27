@@ -123,7 +123,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `LeaseLifecycleModel` | Grant, deny, seat-loss revoke and destroy actions | Granted flag and nonzero lessee id; no kernel call timing |
 | `OutputConfigModel` | Valid, invalid, disable and test head configurations | Six head patterns, one output state; host resource sync stays in C |
 | `ForeignHandleModel` | Announce, props, state, unmap, manager teardown and destroy | Two manager slots per surface; live wl_resource lifetime stays in C |
-| `GestureModel` | Pointer gesture kind, version, focus and client ownership | One gesture object; parent/libinput forwarding stays in C |
+| `GestureModel` | Pointer gesture kind, version, focus and client ownership | One gesture object; parent/libinput forwarding is Blood host code in `gestures.blood`; live protocol resources/proxies/serials/wire args stay outside model |
 | `ActivationTokenModel` | Setters, commit, repeated commit and late setters | One token resource; ring slots and focus delivery stay in C |
 | `ToplevelIconModel` | Icon immutability, buffer validation, slot replacement, commit sync and clear | One icon object/surface, capacity 2; live buffer pointers and pixels stay C |
 | `ConstraintLifecycleModel` | Activate, deactivate, surface loss and oneshot/persistent lifetimes | One constraint with region clamping tested directly; live pointer/surface stay C |
