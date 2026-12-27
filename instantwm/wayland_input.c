@@ -8,6 +8,12 @@
 #define _GNU_SOURCE
 #include "wayland_host.h"
 
+/* Focus precedence is shared with backend/input_target.blood. */
+extern uint32_t wmwl_input_keyboard_target(uint32_t locked, uint32_t lock_id,
+                                           uint32_t popup_active, uint32_t popup_id,
+                                           uint32_t layer_id, uint32_t xwl_id,
+                                           uint32_t focused_id);
+
 /* ------------------------------------------------------------------------- */
 /* xkb: keymap, state, modifier translation                                    */
 /* ------------------------------------------------------------------------- */
@@ -199,17 +205,30 @@ void send_keymap_to(WmwlHost *h, struct wl_resource *kbd) {
  * popup while a popup grab is active, an interactive layer-shell menu while
  * one owns the keyboard, else the WM's focused window. */
 WmwlSurface *input_keyboard_target(WmwlHost *h) {
-    if (h->session_lock != NULL) return h->lock_focus;
-    if (h->popup_grab != NULL) return h->popup_grab;
+    uint32_t layer_id = 0u;
     if (h->layer_kbd_id != 0) {
         WmwlSurface *ls = surface_by_id(h, h->layer_kbd_id);
-        if (ls != NULL && ls->layer_mapped) return ls;
+        if (ls != NULL && ls->layer_mapped) layer_id = ls->id;
     }
+    uint32_t xwl_id = 0u;
     if (h->xwl_kbd_id != 0) {
         WmwlSurface *xs = surface_by_id(h, h->xwl_kbd_id);
-        if (xs != NULL) return xs;
+        if (xs != NULL) xwl_id = xs->id;
     }
-    return h->focused;
+    uint32_t lock_id = h->lock_focus != NULL ? h->lock_focus->id : 0u;
+    uint32_t popup_id = h->popup_grab != NULL ? h->popup_grab->id : 0u;
+    uint32_t focused_id = h->focused != NULL ? h->focused->id : 0u;
+    uint32_t chosen = wmwl_input_keyboard_target(
+        h->session_lock != NULL ? 1u : 0u, lock_id,
+        h->popup_grab != NULL ? 1u : 0u, popup_id,
+        layer_id, xwl_id, focused_id);
+    if (chosen == 0u) return NULL;
+    if (chosen == lock_id && h->lock_focus != NULL) return h->lock_focus;
+    if (chosen == popup_id && h->popup_grab != NULL) return h->popup_grab;
+    if (chosen == layer_id && layer_id != 0u) return surface_by_id(h, chosen);
+    if (chosen == xwl_id && xwl_id != 0u) return surface_by_id(h, chosen);
+    if (chosen == focused_id && h->focused != NULL) return h->focused;
+    return surface_by_id(h, chosen);
 }
 
 /* ------------------------------------------------------------------------- */
