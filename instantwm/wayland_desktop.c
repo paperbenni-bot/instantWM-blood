@@ -22,11 +22,13 @@ void idle_surface_gone(struct wl_resource *surface);
 #define LAYER_EV_COMMIT 2u
 #define LAYER_EV_CLEAR 3u
 #define LAYER_ACT_APPLY 1u
+#define LAYER_HOST_ERR_INVALID_ANCHOR 1u
+#define LAYER_HOST_ERR_INVALID_KEYBOARD 2u
+#define LAYER_HOST_ACT_CONFIGURE 1u
+#define LAYER_HOST_ACT_PLACE 2u
 
-typedef struct LayerPendingState {
-    uint32_t current, pending, has_pending, pad;
-} LayerPendingState;
 _Static_assert(sizeof(LayerPendingState) == 16, "LayerPendingState layout");
+_Static_assert(sizeof(LayerHostState) == 76, "LayerHostState layout");
 
 #define LOCK_ACT_NONE 0u
 #define LOCK_ACT_GRANT 1u
@@ -43,6 +45,8 @@ _Static_assert(sizeof(LayerPendingState) == 16, "LayerPendingState layout");
 #define LOCK_EV_GET_SURFACE 3u
 #define LOCK_EV_SURFACE_DESTROY 4u
 #define LOCK_EV_FOCUS 6u
+#define LOCK_SURFACE_ACT_CONFIGURED 1u
+#define LOCK_SURFACE_ACT_ERR_INVALID_SERIAL 2u
 
 typedef struct LockState {
     uint32_t active, has_surface, usable_surface, pad;
@@ -50,6 +54,8 @@ typedef struct LockState {
     uint32_t surface_id, focus;
 } LockState;
 _Static_assert(sizeof(LockState) == 32, "LockState layout");
+
+_Static_assert(sizeof(LockSurfaceState) == 16, "LockSurfaceState layout");
 
 #define IDLE_EVENT_CREATE 1u
 #define IDLE_EVENT_ACTIVITY 2u
@@ -71,10 +77,8 @@ _Static_assert(sizeof(IdleState) == 16, "IdleState layout");
 #define SCREENCOPY_ACT_FAILED 2u
 #define SCREENCOPY_ACT_COPY 3u
 
-typedef struct ScreencopyFrameState {
-    uint32_t used, pad;
-} ScreencopyFrameState;
 _Static_assert(sizeof(ScreencopyFrameState) == 8, "ScreencopyFrameState layout");
+_Static_assert(sizeof(ScreencopyRequestPlan) == 36, "ScreencopyRequestPlan layout");
 
 extern uint32_t wmwl_layer_surface_create_check(uint32_t role, uint32_t has_subsurface,
                                                 uint32_t layer, uint32_t ever_committed,
@@ -88,18 +92,53 @@ extern uint64_t wmwl_idle_step(IdleState *state, uint32_t event, uint32_t inhibi
                                uint64_t now_ms, uint64_t last_activity_ms,
                                uint64_t timeout_ms);
 extern uint64_t wmwl_idle_inhibit_step(uint32_t active_inhibitors, uint32_t was_inhibited);
-extern int32_t wmwl_screencopy_clamp_region(int32_t capture_w, int32_t capture_h,
-                                            int32_t x, int32_t y, int32_t w, int32_t h,
-                                            WmwlRect *out);
-extern int32_t wmwl_screencopy_region_plan(int32_t capture_w, int32_t capture_h,
-                                           double scale, int32_t x, int32_t y,
-                                           int32_t w, int32_t h, WmwlRect *out);
-extern int32_t wmwl_screencopy_buffer_ok(int32_t frame_w, int32_t frame_h,
-                                         int32_t buffer_w, int32_t buffer_h,
-                                         int32_t stride, uint32_t format,
-                                         int32_t offset, int64_t pool_size,
-                                         uint32_t pool_has_data);
-extern uint32_t wmwl_screencopy_copy_step(ScreencopyFrameState *state, uint32_t buffer_ok);
+/* Desktop host policy mirrors in backend/desktop_host_policy.blood; the
+ * prototypes above the desktop section in wayland_host.h cover the new
+ * hooks. */
+
+/* Layer policy field mirror helpers shared with layer_surface_configure_send
+ * in wayland_surface.c. */
+void layer_host_state_read(const WmwlSurface *s, LayerHostState *out) {
+    out->sw = s->sw;
+    out->sh = s->sh;
+    out->configure_w = s->configure_w;
+    out->configure_h = s->configure_h;
+    out->anchor = s->anchor;
+    out->kb_interactivity = s->kb_interactivity;
+    out->layer = s->layer;
+    out->layer_configured = s->layer_configured ? 1u : 0u;
+    out->configured = s->configured ? 1u : 0u;
+    out->layer_mapped = s->layer_mapped ? 1u : 0u;
+    out->exclusive = s->exclusive;
+    out->margin_top = s->margin_top;
+    out->margin_right = s->margin_right;
+    out->margin_bottom = s->margin_bottom;
+    out->margin_left = s->margin_left;
+    out->sx = s->sx;
+    out->sy = s->sy;
+    out->pad = 0u;
+    out->pad2 = 0u;
+}
+
+void layer_host_state_write(WmwlSurface *s, const LayerHostState *state) {
+    s->sw = state->sw;
+    s->sh = state->sh;
+    s->configure_w = state->configure_w;
+    s->configure_h = state->configure_h;
+    s->anchor = state->anchor;
+    s->kb_interactivity = state->kb_interactivity;
+    s->layer = state->layer;
+    s->layer_configured = state->layer_configured != 0u ? 1 : 0;
+    s->configured = state->configured != 0u ? 1 : 0;
+    s->layer_mapped = state->layer_mapped != 0u ? 1 : 0;
+    s->exclusive = state->exclusive;
+    s->margin_top = state->margin_top;
+    s->margin_right = state->margin_right;
+    s->margin_bottom = state->margin_bottom;
+    s->margin_left = state->margin_left;
+    s->sx = state->sx;
+    s->sy = state->sy;
+}
 
 /* ------------------------------------------------------------------------- */
 /* Layer shell (server side)                                                  */
@@ -109,24 +148,25 @@ static void layer_surface_set_size(struct wl_client *client, struct wl_resource 
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
-    /* Store sane int32 sizes; huge uint32 values must not become negative
-     * and accidentally mean "compositor decides". */
-    if (w > 2147483647u) w = 2147483647u;
-    if (h > 2147483647u) h = 2147483647u;
-    s->sw = (int32_t)w;
-    s->sh = (int32_t)h;
+    LayerHostState state;
+    layer_host_state_read(s, &state);
+    wmwl_layer_host_set_size(&state, w, h);
+    layer_host_state_write(s, &state);
 }
 
 static void layer_surface_set_anchor(struct wl_client *client, struct wl_resource *res, uint32_t anchor) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
-    if ((anchor & ~15u) != 0u) {
+    LayerHostState state;
+    layer_host_state_read(s, &state);
+    uint32_t error = wmwl_layer_host_set_anchor(&state, anchor);
+    if (error == LAYER_HOST_ERR_INVALID_ANCHOR) {
         wl_resource_post_error(res, ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_ANCHOR,
                                "unknown anchor bits 0x%x", anchor);
         return;
     }
-    s->anchor = anchor;
+    layer_host_state_write(s, &state);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -147,22 +187,20 @@ static void layer_surface_set_anchor(struct wl_client *client, struct wl_resourc
  */
 static void layer_place_update(WmwlSurface *s) {
     WmwlHost *h = s->host;
-    layer_surface_place(s);
     /* The compositor's bar is drawn above every layer (wayland_render.c draws
-     * the bar overlay last), so a top-anchored surface placed at the top edge
-     * would be hidden behind it. Until the scene order can change, keep
-     * upper-layer surfaces below a top bar: the menu drops down from the bar
-     * instead of disappearing under it. Full-height surfaces (anchored to both
-     * top and bottom, e.g. the click shield) are not moved. */
-    if (s->layer >= 2u && (s->anchor & 1u) && !(s->anchor & 2u)) {
-        int32_t bar_bottom = 0;
-        for (int i = 0; i < h->bar_count; i++) {
-            WmwlBar *b = &h->bars[i];
-            if (b->w <= 0 || b->h <= 0 || b->y > 0) continue;
-            if (b->y + b->h > bar_bottom) bar_bottom = b->y + b->h;
-        }
-        if (s->sy < bar_bottom) s->sy = bar_bottom;
+     * the bar overlay last), so top-anchored upper-layer surfaces are kept
+     * below a top bar. The policy lives in desktop_host_policy.blood; only
+     * the live bar scan stays here. */
+    int32_t bar_bottom = 0;
+    for (int i = 0; i < h->bar_count; i++) {
+        WmwlBar *b = &h->bars[i];
+        bar_bottom = wmwl_layer_bar_bottom_candidate(
+            b->w, b->h, b->y, bar_bottom);
     }
+    LayerHostState state;
+    layer_host_state_read(s, &state);
+    wmwl_layer_host_place(&state, h->width, h->height, bar_bottom);
+    layer_host_state_write(s, &state);
 }
 
 /* A client may redraw into the buffer it has already attached and commit it
@@ -191,21 +229,25 @@ void layer_arrange(WmwlHost *h) {
     WmwlSurface *s;
     wl_list_for_each(s, &h->surfaces, link) {
         if (s->role != WM_ROLE_LAYER || s->layer_surface == NULL) continue;
-        if (s->layer_configured && (s->sw != s->configure_w || s->sh != s->configure_h)) {
-            /* A zero dimension means "the compositor decides", resolved the
-             * same way the first commit resolves it (wayland_surface.c). */
-            surface_layer_resolve_size(s);
-            if (s->sw != s->configure_w || s->sh != s->configure_h)
-                layer_surface_configure_send(s);
-        }
-        if (s->layer_mapped) layer_place_update(s);
+        LayerHostState state;
+        layer_host_state_read(s, &state);
+        uint32_t actions = wmwl_layer_host_arrange(&state, h->width, h->height);
+        layer_host_state_write(s, &state);
+        if ((actions & LAYER_HOST_ACT_CONFIGURE) != 0u)
+            layer_surface_configure_send(s);
+        if ((actions & LAYER_HOST_ACT_PLACE) != 0u)
+            layer_place_update(s);
     }
 }
 
 static void layer_surface_set_exclusive_zone(struct wl_client *client, struct wl_resource *res, int32_t zone) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s != NULL) s->exclusive = zone; /* TODO: reserve the zone for tiled windows */
+    if (s == NULL) return;
+    LayerHostState state;
+    layer_host_state_read(s, &state);
+    wmwl_layer_host_set_exclusive(&state, zone); /* TODO: reserve the zone for tiled windows */
+    layer_host_state_write(s, &state);
 }
 
 static void layer_surface_set_margin(struct wl_client *client, struct wl_resource *res,
@@ -213,22 +255,25 @@ static void layer_surface_set_margin(struct wl_client *client, struct wl_resourc
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
-    s->margin_top = top;
-    s->margin_right = right;
-    s->margin_bottom = bottom;
-    s->margin_left = left;
+    LayerHostState state;
+    layer_host_state_read(s, &state);
+    wmwl_layer_host_set_margin(&state, top, right, bottom, left);
+    layer_host_state_write(s, &state);
 }
 
 static void layer_surface_set_keyboard_interactivity(struct wl_client *client, struct wl_resource *res, uint32_t ki) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
-    if (ki > 2u) {
+    LayerHostState state;
+    layer_host_state_read(s, &state);
+    uint32_t error = wmwl_layer_host_set_keyboard(&state, ki);
+    if (error == LAYER_HOST_ERR_INVALID_KEYBOARD) {
         wl_resource_post_error(res, ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_KEYBOARD_INTERACTIVITY,
                                "invalid keyboard interactivity %u", ki);
         return;
     }
-    s->kb_interactivity = ki;
+    layer_host_state_write(s, &state);
 }
 
 static void layer_surface_get_popup(struct wl_client *client, struct wl_resource *res, struct wl_resource *popup) {
@@ -236,7 +281,7 @@ static void layer_surface_get_popup(struct wl_client *client, struct wl_resource
     WmwlSurface *layer = wl_resource_get_user_data(res);
     WmwlSurface *ps = popup != NULL ? wl_resource_get_user_data(popup) : NULL;
     if (layer == NULL || ps == NULL) return;
-    if (ps->role != WM_ROLE_POPUP) return;
+    if (wmwl_layer_popup_role_ok((uint32_t)ps->role) == 0u) return;
     ps->popup_parent = layer;
     popup_place(ps);
 }
@@ -244,7 +289,11 @@ static void layer_surface_get_popup(struct wl_client *client, struct wl_resource
 static void layer_surface_ack_configure(struct wl_client *client, struct wl_resource *res, uint32_t serial) {
     (void)client; (void)serial;
     WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s != NULL) s->configured = 1;
+    if (s == NULL) return;
+    LayerHostState state;
+    layer_host_state_read(s, &state);
+    wmwl_layer_host_ack(&state);
+    layer_host_state_write(s, &state);
 }
 
 /* set_layer is double-buffered (applied on the next wl_surface.commit). The
@@ -298,7 +347,7 @@ void layer_surface_commit(WmwlSurface *s) {
     WmwlLayerPending *e = layer_pending_find(s, 0);
     if (e == NULL) return;
     LayerPendingState state = e->state;
-    if (state.current != (uint32_t)s->layer) state.current = (uint32_t)s->layer;
+    wmwl_layer_pending_sync(&state, s->layer);
     uint32_t action = wmwl_layer_pending_step(&state, LAYER_EV_COMMIT, 0u);
     e->state = state;
     if ((action & LAYER_ACT_APPLY) == 0u) return;
@@ -306,7 +355,10 @@ void layer_surface_commit(WmwlSurface *s) {
     WmwlHost *h = s->host;
     int was_mapped = s->layer_mapped;
     if (was_mapped) layer_remove(s);
-    s->layer = (int)next;
+    LayerHostState host_state;
+    layer_host_state_read(s, &host_state);
+    wmwl_layer_host_set_layer(&host_state, next);
+    layer_host_state_write(s, &host_state);
     if (was_mapped) {
         layer_place_update(s);
         wl_list_insert(&h->layers[next], &s->link_layer);
@@ -315,37 +367,29 @@ void layer_surface_commit(WmwlSurface *s) {
     mark_dirty(h);
 }
 
-static void layer_surface_set_layer(struct wl_client *client, struct wl_resource *res, uint32_t layer) {
-    (void)client;
-    WmwlSurface *s = wl_resource_get_user_data(res);
-    if (s == NULL) return;
+/* Shared request handler for zwlr_layer_surface_v1.set_layer. The v1 request
+ * dispatch and the native test entry use the same path; invalid layers are
+ * ignored without touching pending state. */
+int32_t layer_surface_request_layer(WmwlSurface *s, uint32_t layer) {
+    if (s == NULL || s->role != WM_ROLE_LAYER) return 0;
     LayerPendingState state = (LayerPendingState){ .current = (uint32_t)s->layer };
     WmwlLayerPending *e = layer_pending_find(s, 0);
     if (e != NULL) state = e->state;
     (void)wmwl_layer_pending_step(&state, LAYER_EV_SET, layer);
     if (e == NULL) {
-        if (state.has_pending == 0u) return;
+        if (state.has_pending == 0u) return 1;
         e = layer_pending_find(s, 1);
-        if (e == NULL) return;
+        if (e == NULL) return 1;
     }
     e->state = state;
+    return 1;
 }
 
-/* Test-only entry used while the layer-shell global is still advertised at
- * v1 (wayland_core.c display_setup): libwayland-server rejects the v2
- * set_layer opcode from a v1 resource, so this invokes the same handler the
- * v2+ request dispatches to against the newest layer surface. */
-int32_t wmwl_test_layer_set_layer_request(uint64_t handle, uint32_t layer) {
-    WmwlHost *h = host_of(handle);
-    if (h == NULL) return 0;
-    WmwlSurface *found = NULL;
-    WmwlSurface *s;
-    wl_list_for_each(s, &h->surfaces, link) {
-        if (s->role == WM_ROLE_LAYER && s->layer_surface != NULL) found = s;
-    }
-    if (found == NULL) return 0;
-    layer_surface_set_layer(NULL, found->layer_surface, layer);
-    return 1;
+static void layer_surface_set_layer(struct wl_client *client, struct wl_resource *res, uint32_t layer) {
+    (void)client;
+    WmwlSurface *s = wl_resource_get_user_data(res);
+    if (s == NULL) return;
+    (void)layer_surface_request_layer(s, layer);
 }
 
 static const struct zwlr_layer_surface_v1_interface layer_surface_impl = {
@@ -462,12 +506,10 @@ static void idle_apply(struct WmwlHost *h, WmwlIdleNotification *n,
     if ((actions & IDLE_ACT_SEND_RESUMED) != 0u && n->resource != NULL)
         ext_idle_notification_v1_send_resumed(n->resource);
     if (n->timer == NULL) return;
-    if ((actions & IDLE_ACT_DISARM_TIMER) != 0u) {
-        wl_event_source_timer_update(n->timer, 0);
-    } else if ((actions & IDLE_ACT_ARM_TIMER) != 0u && !h->idle_inhibited &&
-               g_wmwl_idle_decide != NULL) {
-        wl_event_source_timer_update(n->timer, (int)(remaining > 0u ? remaining : 1u));
-    }
+    int32_t delay = wmwl_idle_timer_delay(
+        actions, h->idle_inhibited ? 1u : 0u,
+        g_wmwl_idle_decide != NULL ? 1u : 0u, remaining);
+    if (delay >= 0) wl_event_source_timer_update(n->timer, (int)delay);
 }
 
 static uint32_t idle_event(WmwlHost *h, WmwlIdleNotification *n, uint32_t event) {
@@ -482,7 +524,9 @@ static uint32_t idle_event(WmwlHost *h, WmwlIdleNotification *n, uint32_t event)
 static int idle_timer_cb(void *data) {
     WmwlIdleNotification *n = data;
     WmwlHost *h = &g_host;
-    if (n->resource == NULL || h->idle_inhibited || g_wmwl_idle_decide == NULL)
+    if (wmwl_idle_timeout_allowed(
+            n->resource != NULL ? 1u : 0u, h->idle_inhibited ? 1u : 0u,
+            g_wmwl_idle_decide != NULL ? 1u : 0u) == 0u)
         return 0;
     (void)idle_event(h, n, IDLE_EVENT_TIMEOUT);
     return 0;
@@ -501,7 +545,7 @@ static void idle_sync(WmwlHost *h) {
     uint32_t count = 0;
     WmwlIdleInhibitor *in;
     wl_list_for_each(in, &h->idle_inhibitors, link) {
-        if (in->surface != NULL) count++;
+        count += wmwl_idle_inhibitor_active(in->surface != NULL ? 1u : 0u);
     }
     uint64_t step = wmwl_idle_inhibit_step(count, h->idle_inhibited ? 1u : 0u);
     int inhibited = (int)(step & 1u);
@@ -628,21 +672,10 @@ void wmwl_set_lock_hooks(WmwlLockFocusFn lock) {
     g_wmwl_lock_focus = lock;
 }
 
-static uint32_t lock_focus_ref(uint32_t locked, uint32_t lock_surface, uint32_t requested) {
-    return locked != 0u ? lock_surface : requested;
-}
-
-static uint32_t lock_focus_decide(uint32_t locked, uint32_t lock_surface, uint32_t requested) {
-    if (g_wmwl_lock_focus != NULL) return g_wmwl_lock_focus(locked, lock_surface, requested);
-    return lock_focus_ref(locked, lock_surface, requested);
-}
-
-uint32_t wmwl_test_lock_focus(uint32_t locked, uint32_t lock_surface, uint32_t requested) {
-    return lock_focus_decide(locked, lock_surface, requested);
-}
-
-uint32_t wmwl_test_lock_focus_fallback(uint32_t locked, uint32_t lock_surface, uint32_t requested) {
-    return lock_focus_ref(locked, lock_surface, requested);
+static int lock_surface_is_usable(const WmwlLockSurface *ls) {
+    uint32_t has_surface = ls->surface != NULL ? 1u : 0u;
+    uint32_t has_resource = ls->surface != NULL && ls->surface->resource != NULL ? 1u : 0u;
+    return wmwl_lock_surface_usable(has_surface, has_resource) != 0u;
 }
 
 static LockState lock_state_snapshot(WmwlHost *h) {
@@ -653,7 +686,7 @@ static LockState lock_state_snapshot(WmwlHost *h) {
         WmwlLockSurface *ls;
         wl_list_for_each(ls, &h->session_lock->surfaces, link) {
             state.has_surface = 1u;
-            if (ls->surface != NULL && ls->surface->resource != NULL) {
+            if (lock_surface_is_usable(ls)) {
                 state.usable_surface = 1u;
                 state.surface_id = ls->surface->id;
                 break;
@@ -668,7 +701,7 @@ static void lock_update_focus(WmwlHost *h) {
     if (h->session_lock != NULL && h->session_lock->active) {
         WmwlLockSurface *ls;
         wl_list_for_each(ls, &h->session_lock->surfaces, link) {
-            if (ls->surface != NULL && ls->surface->resource != NULL) {
+            if (lock_surface_is_usable(ls)) {
                 candidate = ls->surface;
                 break;
             }
@@ -733,11 +766,16 @@ static void lock_surface_ack_configure(struct wl_client *client, struct wl_resou
     (void)client;
     WmwlLockSurface *ls = wl_resource_get_user_data(res);
     if (ls == NULL) return;
-    if (serial != ls->serial) {
+    LockSurfaceState state = (LockSurfaceState){
+        .serial = ls->serial,
+        .configured = ls->configured ? 1u : 0u,
+    };
+    uint32_t action = wmwl_lock_surface_ack(&state, serial);
+    ls->configured = state.configured != 0u ? 1 : 0;
+    if (action == LOCK_SURFACE_ACT_ERR_INVALID_SERIAL) {
         wl_resource_post_error(res, EXT_SESSION_LOCK_SURFACE_V1_ERROR_INVALID_SERIAL, "invalid configure serial");
         return;
     }
-    ls->configured = 1;
 }
 
 static const struct ext_session_lock_surface_v1_interface lock_surface_impl = {
@@ -802,7 +840,12 @@ static void session_lock_get_surface(struct wl_client *client, struct wl_resourc
     ls->surface = s;
     wl_list_insert(&lock->surfaces, &ls->link);
     wl_resource_set_implementation(r, &lock_surface_impl, ls, lock_surface_resource_destroy);
-    ls->serial = wl_display_next_serial(h->display);
+    LockSurfaceState surface_state = (LockSurfaceState){
+        .serial = wl_display_next_serial(h->display),
+    };
+    wmwl_lock_surface_configure(&surface_state, surface_state.serial);
+    ls->serial = surface_state.serial;
+    ls->configured = surface_state.configured != 0u ? 1 : 0;
     ext_session_lock_surface_v1_send_configure(r, ls->serial, (uint32_t)h->width, (uint32_t)h->height);
     lock_update_focus(h);
 }
@@ -891,14 +934,17 @@ static void screencopy_copy_common(struct wl_resource *res, struct wl_resource *
     WmwlHost *h = &g_host;
     if (f == NULL) return;
     WmwlBuffer *b = buffer_res != NULL ? wl_resource_get_user_data(buffer_res) : NULL;
-    int pool_ok = b != NULL && b->pool != NULL && b->pool->data != NULL;
-    uint32_t buffer_ok = 0u;
-    if (pool_ok) {
-        buffer_ok = (uint32_t)wmwl_screencopy_buffer_ok(
-            f->w, f->h, b->w, b->h, b->stride, b->format,
-            b->offset, (int64_t)b->pool->size, 1u);
-    }
-    uint32_t action = wmwl_screencopy_copy_step(&f->state, buffer_ok);
+    uint32_t has_buffer = b != NULL ? 1u : 0u;
+    uint32_t has_pool = b != NULL && b->pool != NULL ? 1u : 0u;
+    uint32_t has_data = has_pool != 0u && b->pool->data != NULL ? 1u : 0u;
+    uint32_t action = wmwl_screencopy_copy_plan(
+        &f->state, has_buffer, has_pool, has_data,
+        f->w, f->h,
+        b != NULL ? b->w : 0, b != NULL ? b->h : 0,
+        b != NULL ? b->stride : 0,
+        b != NULL ? b->format : 0u,
+        b != NULL ? b->offset : 0,
+        has_pool != 0u ? (int64_t)b->pool->size : 0LL);
     if (action == SCREENCOPY_ACT_ALREADY_USED) {
         wl_resource_post_error(res, ZWLR_SCREENCOPY_FRAME_V1_ERROR_ALREADY_USED, "frame already used");
         return;
@@ -960,11 +1006,15 @@ static void screencopy_frame_resource_destroy(struct wl_resource *res) {
 }
 
 static void screencopy_start(struct wl_client *client, struct wl_resource *manager,
-                             uint32_t id, int32_t overlay_cursor, int32_t x, int32_t y, int32_t w, int32_t h) {
+                             uint32_t id, int32_t overlay_cursor, int output_region,
+                             int32_t x, int32_t y, int32_t w, int32_t h) {
     WmwlHost *host = &g_host;
-    WmwlRect rect = { 0, 0, 0, 0 };
-    if (!wmwl_screencopy_clamp_region(
-            capture_width(host), capture_height(host), x, y, w, h, &rect)) {
+    ScreencopyRequestPlan plan;
+    if (!wmwl_screencopy_request_plan(
+            capture_width(host), capture_height(host), output_scale_of(host),
+            output_region != 0 ? 1u : 0u, x, y, w, h,
+            wl_resource_get_version(manager), overlay_cursor != 0 ? 1u : 0u,
+            &plan)) {
         wl_resource_post_error(manager, WL_DISPLAY_ERROR_INVALID_OBJECT, "empty capture region");
         return;
     }
@@ -974,18 +1024,18 @@ static void screencopy_start(struct wl_client *client, struct wl_resource *manag
     WmwlCopyFrame *f = calloc(1, sizeof *f);
     if (f == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
     f->resource = r;
-    f->overlay_cursor = overlay_cursor;
-    f->x = rect.x;
-    f->y = rect.y;
-    f->w = rect.w;
-    f->h = rect.h;
+    f->overlay_cursor = plan.overlay_cursor != 0u ? 1 : 0;
+    f->x = plan.x;
+    f->y = plan.y;
+    f->w = plan.w;
+    f->h = plan.h;
     wl_list_insert(&host->copy_frames, &f->link);
     wl_resource_set_implementation(r, &screencopy_frame_impl, f, screencopy_frame_resource_destroy);
-    zwlr_screencopy_frame_v1_send_buffer(r, WL_SHM_FORMAT_ARGB8888, (uint32_t)rect.w,
-                                        (uint32_t)rect.h, (uint32_t)(rect.w * 4));
+    zwlr_screencopy_frame_v1_send_buffer(r, plan.format, (uint32_t)plan.w,
+                                        (uint32_t)plan.h, plan.stride);
     /* Contents are top-down, so no Y_INVERT flag. */
-    zwlr_screencopy_frame_v1_send_flags(r, 0);
-    if (wl_resource_get_version(manager) >= 3) {
+    zwlr_screencopy_frame_v1_send_flags(r, plan.flags);
+    if (plan.buffer_done != 0u) {
         zwlr_screencopy_frame_v1_send_buffer_done(r);
     }
 }
@@ -993,7 +1043,8 @@ static void screencopy_start(struct wl_client *client, struct wl_resource *manag
 static void screencopy_capture_output(struct wl_client *client, struct wl_resource *res,
                                       uint32_t id, int32_t overlay_cursor, struct wl_resource *output) {
     (void)output;
-    screencopy_start(client, res, id, overlay_cursor, 0, 0, capture_width(&g_host), capture_height(&g_host));
+    screencopy_start(client, res, id, overlay_cursor, 0, 0, 0,
+                     capture_width(&g_host), capture_height(&g_host));
 }
 
 static void screencopy_capture_output_region(struct wl_client *client, struct wl_resource *res,
@@ -1003,14 +1054,7 @@ static void screencopy_capture_output_region(struct wl_client *client, struct wl
     /* Region requests use output-local logical units. Round outward. A zero
      * width or height captures from (x, y) to the output edge (0,0,0,0 is
      * the whole output), matching wlr-screencopy. */
-    WmwlRect rect = { 0, 0, 0, 0 };
-    if (!wmwl_screencopy_region_plan(
-            capture_width(&g_host), capture_height(&g_host),
-            output_scale_of(&g_host), x, y, w, h, &rect)) {
-        wl_resource_post_error(res, WL_DISPLAY_ERROR_INVALID_OBJECT, "empty capture region");
-        return;
-    }
-    screencopy_start(client, res, id, overlay_cursor, rect.x, rect.y, rect.w, rect.h);
+    screencopy_start(client, res, id, overlay_cursor, 1, x, y, w, h);
 }
 
 static const struct zwlr_screencopy_manager_v1_interface screencopy_manager_impl = {

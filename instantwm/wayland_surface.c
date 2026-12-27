@@ -967,14 +967,15 @@ int surface_stage_geometry(WmwlSurface *s, int32_t x, int32_t y, int32_t w, int3
 void layer_surface_configure_send(WmwlSurface *s) {
     WmwlHost *h = s->host;
     if (s->layer_surface == NULL) return;
-    int32_t w = s->sw;
-    int32_t ht = s->sh;
+    LayerHostState state;
+    layer_host_state_read(s, &state);
+    int32_t w = state.sw;
+    int32_t ht = state.sh;
     zwlr_layer_surface_v1_send_configure(s->layer_surface,
                                         wl_display_next_serial(h->display),
                                         (uint32_t)w, (uint32_t)ht);
-    s->configure_w = w;
-    s->configure_h = ht;
-    s->layer_configured = 1;
+    wmwl_layer_host_configure_sent(&state);
+    layer_host_state_write(s, &state);
 }
 
 WmwlConfigureTrackFn g_wmwl_configure_track = NULL;

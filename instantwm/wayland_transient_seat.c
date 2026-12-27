@@ -7,17 +7,44 @@
 extern void wmwl_transient_destroy(struct wl_resource *);
 extern void wmwl_transient_request(struct wl_client *, struct wl_resource *, uint32_t);
 
+/* Mirrors transient_seat.blood request/capability constants. */
+#define TRANSIENT_SEAT_REQUEST_POINTER 1u
+#define TRANSIENT_SEAT_REQUEST_KEYBOARD 2u
+#define TRANSIENT_SEAT_REQUEST_TOUCH 3u
+#define TRANSIENT_SEAT_INERT_ACT_MISSING_CAPABILITY 2u
+
 static uint32_t counter;
 
-static void missing(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+static void missing_request(struct wl_resource *res, uint32_t request) {
+    if (wmwl_transient_seat_inert_step(request) ==
+            TRANSIENT_SEAT_INERT_ACT_MISSING_CAPABILITY) {
+        wl_resource_post_error(res, WL_SEAT_ERROR_MISSING_CAPABILITY,
+                               "transient seat has no input capabilities");
+    }
+}
+
+static void missing_pointer(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     (void)client;
     (void)id;
-    wl_resource_post_error(res, WL_SEAT_ERROR_MISSING_CAPABILITY,
-                           "transient seat has no input capabilities");
+    missing_request(res, TRANSIENT_SEAT_REQUEST_POINTER);
+}
+
+static void missing_keyboard(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    (void)client;
+    (void)id;
+    missing_request(res, TRANSIENT_SEAT_REQUEST_KEYBOARD);
+}
+
+static void missing_touch(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    (void)client;
+    (void)id;
+    missing_request(res, TRANSIENT_SEAT_REQUEST_TOUCH);
 }
 
 static const struct wl_seat_interface inert = {
-    .get_pointer = missing, .get_keyboard = missing, .get_touch = missing,
+    .get_pointer = missing_pointer,
+    .get_keyboard = missing_keyboard,
+    .get_touch = missing_touch,
     .release = wmwl_resource_release,
 };
 
@@ -25,8 +52,10 @@ static void bind_seat(struct wl_client *client, void *data, uint32_t version, ui
     struct wl_resource *r = wl_resource_create(client, &wl_seat_interface, version, id);
     if (!r) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(r, &inert, NULL, NULL);
-    wl_seat_send_capabilities(r, 0);
-    if (version >= 2) {
+    uint64_t plan = wmwl_transient_seat_bind(version);
+    uint32_t capabilities = (uint32_t)(plan & 0xFFFFFFFFu);
+    wl_seat_send_capabilities(r, capabilities);
+    if (((plan >> 32u) & 1u) != 0u) {
         char name[64];
         snprintf(name, sizeof name, "transient-seat-%u", (unsigned)(uintptr_t)data);
         wl_seat_send_name(r, name);
@@ -34,13 +63,16 @@ static void bind_seat(struct wl_client *client, void *data, uint32_t version, ui
 }
 
 struct wl_resource *wmwl_transient_create(struct wl_client *client, uint32_t id) {
-    return wl_resource_create(client, &ext_transient_seat_v1_interface, 1, id);
+    return wl_resource_create(client, &ext_transient_seat_v1_interface,
+                              wmwl_transient_seat_handle_version(), id);
 }
 
 struct wl_global *wmwl_transient_publish(struct wl_client *client) {
     /* Opaque integer cookie, never dereferenced or borrowed from a resource. */
-    return wl_global_create(wl_client_get_display(client), &wl_seat_interface, 5,
-                            (void *)(uintptr_t)++counter, bind_seat);
+    counter = wmwl_transient_seat_publish_cookie(counter);
+    return wl_global_create(wl_client_get_display(client), &wl_seat_interface,
+                            wmwl_transient_seat_global_version(),
+                            (void *)(uintptr_t)counter, bind_seat);
 }
 
 void wmwl_transient_install(struct wl_resource *r, struct wl_global *g) {
@@ -61,6 +93,7 @@ static void bind_manager(struct wl_client *client, void *data, uint32_t version,
 }
 
 void transient_seat_register(WmwlHost *h) {
-    counter = 0;
-    wl_global_create(h->display, &ext_transient_seat_manager_v1_interface, 1, NULL, bind_manager);
+    counter = wmwl_transient_seat_counter_init();
+    wl_global_create(h->display, &ext_transient_seat_manager_v1_interface,
+                     wmwl_transient_seat_manager_version(), NULL, bind_manager);
 }

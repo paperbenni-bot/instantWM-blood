@@ -270,6 +270,39 @@ typedef struct WmwlLayerInfo {
     int32_t margin_top, margin_bottom, margin_left, margin_right;
 } WmwlLayerInfo;
 
+/* Layer-surface policy fields exchanged with backend/desktop_host_policy.blood.
+ * Pointer fields, lists, buffers and role objects stay on WmwlSurface. */
+typedef struct LayerHostState {
+    int32_t sw, sh;
+    int32_t configure_w, configure_h;
+    uint32_t anchor;
+    uint32_t kb_interactivity;
+    uint32_t layer;
+    uint32_t layer_configured;
+    uint32_t configured;
+    uint32_t layer_mapped;
+    int32_t exclusive;
+    int32_t margin_top, margin_right, margin_bottom, margin_left;
+    int32_t sx, sy;
+    uint32_t pad, pad2;
+} LayerHostState;
+
+/* Layer pending/configure/session-lock/screencopy policy records mirrored by
+ * backend/desktop_layers.blood and backend/desktop_host_policy.blood. */
+typedef struct LayerPendingState {
+    uint32_t current, pending, has_pending, pad;
+} LayerPendingState;
+typedef struct LockSurfaceState {
+    uint32_t serial, configured, pad, pad2;
+} LockSurfaceState;
+typedef struct ScreencopyFrameState {
+    uint32_t used, pad;
+} ScreencopyFrameState;
+typedef struct ScreencopyRequestPlan {
+    int32_t x, y, w, h;
+    uint32_t stride, format, flags, overlay_cursor, buffer_done;
+} ScreencopyRequestPlan;
+
 /* One entry in the scene snapshot used by the Blood hit-test model. Kinds:
  * 0 bar, 1 layer, 2 toplevel, 3 popup. The mapped bits mirror the host's
  * visibility predicate (bit 0 wm_mapped, bit 1 layer_mapped, bit 2 has
@@ -1820,6 +1853,14 @@ void layer_surface_configure_send(WmwlSurface *s);
 int surface_stage_geometry(WmwlSurface *s, int32_t x, int32_t y, int32_t w, int32_t h);
 void surface_layer_resolve_size(WmwlSurface *s);
 void layer_surface_place(WmwlSurface *s);
+/* Mirror layer policy fields between a live surface and Blood's
+ * LayerHostState record. */
+void layer_host_state_read(const WmwlSurface *s, LayerHostState *out);
+void layer_host_state_write(WmwlSurface *s, const LayerHostState *state);
+/* Run the set_layer request handler against a layer surface; returns 1 when a
+ * layer surface was handled. The v1 request dispatch and the native test
+ * entry share this path. */
+int32_t layer_surface_request_layer(WmwlSurface *s, uint32_t layer);
 /* Track an xdg configure serial; ack_configure consumes it once. */
 void surface_track_configure(WmwlSurface *s, uint32_t serial);
 int surface_consume_configure_serial(WmwlSurface *s, uint32_t serial);
@@ -2136,6 +2177,61 @@ int32_t wmwl_key_result(uint64_t handle, int32_t consumed);
 int32_t wmwl_window_protocol(uint64_t handle, uint32_t win);
 
 /* --- wayland_desktop.c: layer-shell, idle inhibit/notify, session lock, screencopy --- */
+/* Remaining desktop host policy transitions live in
+ * backend/desktop_host_policy.blood. */
+extern void wmwl_layer_host_set_size(LayerHostState *state, uint32_t w, uint32_t h);
+extern uint32_t wmwl_layer_host_set_anchor(LayerHostState *state, uint32_t anchor);
+extern uint32_t wmwl_layer_host_set_keyboard(LayerHostState *state, uint32_t ki);
+extern void wmwl_layer_host_set_margin(LayerHostState *state, int32_t top, int32_t right,
+                                       int32_t bottom, int32_t left);
+extern void wmwl_layer_host_set_exclusive(LayerHostState *state, int32_t zone);
+extern void wmwl_layer_host_ack(LayerHostState *state);
+extern void wmwl_layer_host_configure_sent(LayerHostState *state);
+extern void wmwl_layer_host_set_layer(LayerHostState *state, uint32_t layer);
+extern uint32_t wmwl_layer_host_arrange(LayerHostState *state, int32_t output_w,
+                                        int32_t output_h);
+extern void wmwl_layer_host_place(LayerHostState *state, int32_t output_w,
+                                  int32_t output_h, int32_t bar_bottom);
+extern int32_t wmwl_layer_bar_bottom_candidate(int32_t bar_w, int32_t bar_h,
+                                               int32_t bar_y, int32_t current_bottom);
+extern uint32_t wmwl_layer_popup_role_ok(uint32_t role);
+extern void wmwl_layer_pending_sync(LayerPendingState *state, uint32_t layer);
+extern void wmwl_lock_surface_configure(LockSurfaceState *state, uint32_t serial);
+extern uint32_t wmwl_lock_surface_ack(LockSurfaceState *state, uint32_t serial);
+extern uint32_t wmwl_lock_surface_usable(uint32_t surface_present, uint32_t resource_present);
+extern uint32_t wmwl_idle_inhibitor_active(uint32_t surface_bound);
+extern int32_t wmwl_idle_timer_delay(uint32_t actions, uint32_t inhibited,
+                                     uint32_t hook_ready, uint64_t remaining_ms);
+extern uint32_t wmwl_idle_timeout_allowed(uint32_t resource_live, uint32_t inhibited,
+                                          uint32_t hook_ready);
+extern int32_t wmwl_screencopy_request_plan(int32_t capture_w, int32_t capture_h,
+                                            double scale, uint32_t output_region,
+                                            int32_t x, int32_t y, int32_t w, int32_t h,
+                                            uint32_t manager_version,
+                                            uint32_t overlay_cursor,
+                                            ScreencopyRequestPlan *out);
+extern uint32_t wmwl_screencopy_copy_plan(ScreencopyFrameState *state, uint32_t has_buffer,
+                                          uint32_t has_pool, uint32_t has_data,
+                                          int32_t frame_w, int32_t frame_h,
+                                          int32_t buffer_w, int32_t buffer_h,
+                                          int32_t stride, uint32_t format,
+                                          int32_t offset, int64_t pool_size);
+extern uint32_t wmwl_foreign_props_plan(uint32_t wlr, uint32_t initial);
+extern uint32_t wmwl_foreign_announce_allowed(uint32_t existing);
+extern uint32_t wmwl_foreign_map_announces(uint32_t role);
+extern uint32_t wmwl_foreign_bind_announces(uint32_t in_stack, uint32_t minimized,
+                                            uint32_t role);
+extern uint32_t wmwl_foreign_announce_output(uint32_t wlr, uint32_t actions);
+extern uint64_t wmwl_foreign_handle_step_kind(uint32_t phase, uint32_t wlr,
+                                              uint32_t event);
+extern uint32_t wmwl_foreign_identifier_next(uint32_t counter);
+extern uint64_t wmwl_transient_seat_bind(uint32_t version);
+extern uint32_t wmwl_transient_seat_inert_step(uint32_t request);
+extern uint32_t wmwl_transient_seat_publish_cookie(uint32_t counter);
+extern uint32_t wmwl_transient_seat_global_version(void);
+extern uint32_t wmwl_transient_seat_handle_version(void);
+extern uint32_t wmwl_transient_seat_manager_version(void);
+extern uint32_t wmwl_transient_seat_counter_init(void);
 void layer_shell_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 /* Send wl_surface.preferred_buffer_scale/transform (v6+) to every surface. */
 void surface_preferred_update_all(WmwlHost *h);

@@ -30,7 +30,12 @@
 #define FOREIGN_ACT_DESTROY 16u
 #define FOREIGN_ACT_OUTPUT 32u
 
-extern uint64_t wmwl_foreign_handle_step(uint32_t phase, uint32_t event);
+#define FOREIGN_PLAN_ACT_TITLE 1u
+#define FOREIGN_PLAN_ACT_APP_ID 2u
+#define FOREIGN_PLAN_ACT_STATE 4u
+#define FOREIGN_PLAN_ACT_IDENTIFIER 8u
+#define FOREIGN_PLAN_ACT_DONE 16u
+
 extern uint32_t wmwl_foreign_state_bits(uint32_t minimized, uint32_t activated,
                                         uint32_t maximized_v, uint32_t maximized_h,
                                         uint32_t fullscreen);
@@ -54,7 +59,8 @@ typedef struct WmwlForeignHandle {
 static uint32_t foreign_identifier_counter;
 
 static uint32_t foreign_step(WmwlForeignHandle *hd, uint32_t event) {
-    uint64_t step = wmwl_foreign_handle_step(hd->phase, event);
+    uint64_t step = wmwl_foreign_handle_step_kind(
+        hd->phase, hd->wlr ? 1u : 0u, event);
     hd->phase = (uint32_t)step;
     return (uint32_t)(step >> 32u);
 }
@@ -187,14 +193,21 @@ static const struct zwlr_foreign_toplevel_manager_v1_interface wlr_manager_impl 
 /* ------------------------------------------------------------------------- */
 
 static void handle_send_props(WmwlForeignHandle *hd, WmwlSurface *s, int initial) {
-    if (hd->wlr) {
-        if (initial) {
+    uint32_t plan = wmwl_foreign_props_plan(
+        hd->wlr ? 1u : 0u, initial != 0 ? 1u : 0u);
+    if ((plan & FOREIGN_PLAN_ACT_TITLE) != 0u) {
+        if (hd->wlr)
             zwlr_foreign_toplevel_handle_v1_send_title(hd->resource, s->title != NULL ? s->title : "");
+        else
+            ext_foreign_toplevel_handle_v1_send_title(hd->resource, s->title != NULL ? s->title : "");
+    }
+    if ((plan & FOREIGN_PLAN_ACT_APP_ID) != 0u) {
+        if (hd->wlr)
             zwlr_foreign_toplevel_handle_v1_send_app_id(hd->resource, s->app_id != NULL ? s->app_id : "");
-        } else {
-            zwlr_foreign_toplevel_handle_v1_send_title(hd->resource, s->title != NULL ? s->title : "");
-            zwlr_foreign_toplevel_handle_v1_send_app_id(hd->resource, s->app_id != NULL ? s->app_id : "");
-        }
+        else
+            ext_foreign_toplevel_handle_v1_send_app_id(hd->resource, s->app_id != NULL ? s->app_id : "");
+    }
+    if ((plan & FOREIGN_PLAN_ACT_STATE) != 0u) {
         struct wl_array states;
         wl_array_init(&states);
         uint32_t bits = wmwl_foreign_state_bits(
@@ -219,21 +232,23 @@ static void handle_send_props(WmwlForeignHandle *hd, WmwlSurface *s, int initial
         }
         zwlr_foreign_toplevel_handle_v1_send_state(hd->resource, &states);
         wl_array_release(&states);
-        zwlr_foreign_toplevel_handle_v1_send_done(hd->resource);
-    } else {
-        ext_foreign_toplevel_handle_v1_send_title(hd->resource, s->title != NULL ? s->title : "");
-        ext_foreign_toplevel_handle_v1_send_app_id(hd->resource, s->app_id != NULL ? s->app_id : "");
-        if (initial) {
-            char ident[32];
-            snprintf(ident, sizeof ident, "instantwm-%u", hd->identifier);
-            ext_foreign_toplevel_handle_v1_send_identifier(hd->resource, ident);
-        }
-        ext_foreign_toplevel_handle_v1_send_done(hd->resource);
+    }
+    if ((plan & FOREIGN_PLAN_ACT_IDENTIFIER) != 0u) {
+        char ident[32];
+        snprintf(ident, sizeof ident, "instantwm-%u", hd->identifier);
+        ext_foreign_toplevel_handle_v1_send_identifier(hd->resource, ident);
+    }
+    if ((plan & FOREIGN_PLAN_ACT_DONE) != 0u) {
+        if (hd->wlr)
+            zwlr_foreign_toplevel_handle_v1_send_done(hd->resource);
+        else
+            ext_foreign_toplevel_handle_v1_send_done(hd->resource);
     }
 }
 
 static void handle_create(WmwlForeignManager *m, WmwlSurface *s) {
-    if (handle_for(m->resource, s->id) != NULL) return;
+    if (wmwl_foreign_announce_allowed(
+            handle_for(m->resource, s->id) != NULL ? 1u : 0u) == 0u) return;
     struct wl_client *cl = wl_resource_get_client(m->resource);
     struct wl_resource *r = wl_resource_create(cl,
         m->wlr ? &zwlr_foreign_toplevel_handle_v1_interface : &ext_foreign_toplevel_handle_v1_interface,
@@ -244,7 +259,9 @@ static void handle_create(WmwlForeignManager *m, WmwlSurface *s) {
     hd->resource = r;
     hd->manager_res = m->resource;
     hd->surface_id = s->id;
-    hd->identifier = ++foreign_identifier_counter;
+    foreign_identifier_counter = wmwl_foreign_identifier_next(
+        foreign_identifier_counter);
+    hd->identifier = foreign_identifier_counter;
     hd->wlr = m->wlr;
     hd->phase = FOREIGN_PHASE_ABSENT;
     wl_list_insert(&g_host.foreign_handles, &hd->link);
@@ -262,7 +279,8 @@ static void handle_create(WmwlForeignManager *m, WmwlSurface *s) {
         ext_foreign_toplevel_list_v1_send_toplevel(m->resource, r);
     }
     if ((actions & FOREIGN_ACT_PROPS) != 0u) handle_send_props(hd, s, 1);
-    if ((actions & FOREIGN_ACT_OUTPUT) != 0u && m->wlr) {
+    if (wmwl_foreign_announce_output(
+            m->wlr ? 1u : 0u, actions) != 0u) {
         struct wl_resource *out = output_res_for_client(&g_host, cl);
         if (out != NULL) zwlr_foreign_toplevel_handle_v1_send_output_enter(r, out);
     }
@@ -271,7 +289,8 @@ static void handle_create(WmwlForeignManager *m, WmwlSurface *s) {
 
 /* A toplevel became visible (first map). */
 void toplevel_ext_map(WmwlSurface *s) {
-    if (s == NULL || s->role != WM_ROLE_TOPLEVEL) return;
+    if (s == NULL || wmwl_foreign_map_announces((uint32_t)s->role) == 0u)
+        return;
     WmwlForeignManager *m;
     wl_list_for_each(m, &g_host.foreign_managers, link) handle_create(m, s);
 }
@@ -319,7 +338,7 @@ void toplevel_ext_state(WmwlSurface *s) {
     if (s == NULL) return;
     WmwlForeignHandle *hd;
     wl_list_for_each(hd, &g_host.foreign_handles, link) {
-        if (hd->surface_id != s->id || !hd->wlr) continue;
+        if (hd->surface_id != s->id) continue;
         uint32_t actions = foreign_step(hd, FOREIGN_EV_STATE);
         if ((actions & FOREIGN_ACT_STATE) != 0u) handle_send_props(hd, s, 0);
     }
@@ -354,9 +373,14 @@ static void ext_list_bind(struct wl_client *client, void *data, uint32_t version
     wl_list_insert(&h->foreign_managers, &m->link);
     wl_resource_set_implementation(res, &ext_list_impl, m, foreign_manager_resource_destroy);
     WmwlSurface *s;
-    wl_list_for_each(s, &h->stack, link_stack) handle_create(m, s);
+    wl_list_for_each(s, &h->stack, link_stack)
+        if (wmwl_foreign_bind_announces(1u, s->wm_minimized ? 1u : 0u,
+                                        (uint32_t)s->role) != 0u)
+            handle_create(m, s);
     wl_list_for_each(s, &h->surfaces, link)
-        if (s->wm_minimized && s->role == WM_ROLE_TOPLEVEL) handle_create(m, s);
+        if (wmwl_foreign_bind_announces(0u, s->wm_minimized ? 1u : 0u,
+                                        (uint32_t)s->role) != 0u)
+            handle_create(m, s);
 }
 
 static void wlr_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
@@ -370,9 +394,14 @@ static void wlr_manager_bind(struct wl_client *client, void *data, uint32_t vers
     wl_list_insert(&h->foreign_managers, &m->link);
     wl_resource_set_implementation(res, &wlr_manager_impl, m, foreign_manager_resource_destroy);
     WmwlSurface *s;
-    wl_list_for_each(s, &h->stack, link_stack) handle_create(m, s);
+    wl_list_for_each(s, &h->stack, link_stack)
+        if (wmwl_foreign_bind_announces(1u, s->wm_minimized ? 1u : 0u,
+                                        (uint32_t)s->role) != 0u)
+            handle_create(m, s);
     wl_list_for_each(s, &h->surfaces, link)
-        if (s->wm_minimized && s->role == WM_ROLE_TOPLEVEL) handle_create(m, s);
+        if (wmwl_foreign_bind_announces(0u, s->wm_minimized ? 1u : 0u,
+                                        (uint32_t)s->role) != 0u)
+            handle_create(m, s);
 }
 
 void toplevel_ext_register(WmwlHost *h) {
