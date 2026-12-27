@@ -1031,12 +1031,12 @@ static void draw_client_cursor(WmwlHost *h) {
  * once per table change and enable gamma in the fragment shader for this
  * frame. Returns 1 when gamma is active. */
 static int gamma_prepare(WmwlHost *h) {
-    const uint16_t *tab = gamma_table_current(h);
+    const uint16_t *tab = gamma_table_current((uint64_t)(uintptr_t)h);
     if (tab == NULL) {
         h->gamma_draw_enabled = 0;
         return 0;
     }
-    uint32_t gen = gamma_generation(h);
+    uint32_t gen = gamma_generation((uint64_t)(uintptr_t)h);
     if (!h->gamma_lut_ready || h->gamma_lut_gen != gen) {
         if (h->gamma_lut_tex == 0) glGenTextures(1, &h->gamma_lut_tex);
         glBindTexture(GL_TEXTURE_2D, h->gamma_lut_tex);

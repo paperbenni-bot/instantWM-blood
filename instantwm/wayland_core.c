@@ -729,6 +729,7 @@ static const struct wl_output_interface output_impl = {
 static void output_resource_destroy(struct wl_resource *res) {
     WmwlOutputRes *o = wl_resource_get_user_data(res);
     if (o == NULL) return;
+    wmwl_output_registry_unregister((uint64_t)(uintptr_t)res);
     wl_list_remove(&o->link);
     free(o);
 }
@@ -749,6 +750,7 @@ static void output_bind(struct wl_client *client, void *data, uint32_t version, 
     o->resource = res;
     wl_list_insert(&h->output_resources, &o->link);
     wl_resource_set_implementation(res, &output_impl, o, output_resource_destroy);
+    wmwl_output_registry_register((uint64_t)(uintptr_t)res);
     uint32_t flags = wmwl_core_output_bind_flags(version);
     wl_output_send_geometry(res, h->output_x, h->output_y, 300, 200,
                            WL_OUTPUT_SUBPIXEL_UNKNOWN,
@@ -846,7 +848,7 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     data_control_register(h);
     toplevel_ext_register(h);
     output_ext_register(h);
-    gamma_register(h);
+    wmwl_gamma_register((uint64_t)(uintptr_t)h, (uint64_t)(uintptr_t)h->display);
     image_capture_register(h);
     if (!h->nested) drm_lease_register(h);
     security_context_register(h);
@@ -873,7 +875,7 @@ static void display_teardown(WmwlHost *h) {
     security_context_teardown(h);
     image_capture_teardown(h);
     drm_lease_teardown(h);
-    gamma_teardown(h);
+    wmwl_gamma_teardown((uint64_t)(uintptr_t)h);
     wl_display_destroy(h->display);
     h->display = NULL;
     h->loop = NULL;

@@ -1974,9 +1974,11 @@ int client_cursor_presentation(WmwlHost *h);
 void cursor_apply_app_shape(WmwlHost *h, uint32_t shape, uint32_t kind);
 void cursor_surface_sync(WmwlHost *h, int notify_capture);
 void cursor_presentation_changed(WmwlHost *h);
-/* wlr-gamma-control (wayland_gamma.c) */
-void gamma_register(WmwlHost *h);
-void gamma_teardown(WmwlHost *h);
+/* wlr-gamma-control + live output registry (Blood FFI hosts) */
+void wmwl_gamma_register(uint64_t host, uint64_t display);
+void wmwl_gamma_teardown(uint64_t host);
+void wmwl_output_registry_register(uint64_t resource);
+void wmwl_output_registry_unregister(uint64_t resource);
 /* ext-image-copy-capture-v1 + ext-image-capture-source-v1 (wayland_image_capture.c) */
 void image_capture_register(WmwlHost *h);
 void image_capture_teardown(WmwlHost *h);
@@ -2031,8 +2033,8 @@ int32_t host_cursor_bitmap_rgba(WmwlHost *h, uint8_t *out, size_t cap);
 int32_t host_cursor_rgba(WmwlHost *h, uint8_t *out, size_t cap,
                          int32_t *width, int32_t *height,
                          int32_t *hot_x, int32_t *hot_y);
-const uint16_t *gamma_table_current(WmwlHost *h);
-uint32_t gamma_generation(WmwlHost *h);
+const uint16_t *gamma_table_current(uint64_t host);
+uint32_t gamma_generation(uint64_t host);
 int32_t wmwl_gamma_active(uint64_t handle);
 int32_t wmwl_gamma_generation(uint64_t handle);
 int32_t wmwl_gamma_table(uint64_t handle, uint16_t *out, size_t out_len);

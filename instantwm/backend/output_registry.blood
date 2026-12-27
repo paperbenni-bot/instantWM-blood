@@ -1,0 +1,135 @@
+namespace instantwm
+
+// Live wl_output resource registry for Blood-owned Wayland hosts.
+//
+// The C host keeps output resources in a wl_list; protocol hosts that need to
+// validate a client-supplied wl_output resource cannot traverse that list
+// without C policy. wayland_core.c registers each live wl_output resource here
+// from output_bind and removes it from output_resource_destroy. The registry
+// is a fixed-capacity pure Blood array held behind BLOOD_SLOT_OUTPUT_REGISTRY
+// in C-allocated memory (freed when the last output is unregistered).
+
+pub const OUTPUT_REGISTRY_CAP: u32 = 256u32
+
+// sizeof(OutputRegistryState) == 8 + 256 * 8 == 2056 bytes. The entry array
+// is fixed at OUTPUT_REGISTRY_CAP; a full registry rejects extra outputs
+// (validation fails closed) without touching the heap.
+@repr(C) @derive(std.Copy, std.Eq)
+pub struct OutputRegistryState {
+    pub count: u32,
+    pub pad: u32,
+    pub resources: [u64; 256],
+}
+
+pub fn OutputRegistryState.empty() -> OutputRegistryState {
+    OutputRegistryState {
+        count: 0u32,
+        pad: 0u32,
+        resources: [0u64; 256],
+    }
+}
+
+pub fn output_registry_find(state: OutputRegistryState, resource: u64) -> i32 {
+    if resource == 0u64 { return -1i32 }
+    let limit = if state.count > OUTPUT_REGISTRY_CAP {
+        OUTPUT_REGISTRY_CAP
+    } else {
+        state.count
+    }
+    let i: u32 = 0u32
+    while i < limit {
+        if state.resources[i.to_u64()] == resource { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+pub fn output_registry_contains(state: OutputRegistryState, resource: u64) -> bool {
+    output_registry_find(state, resource) >= 0i32
+}
+
+pub fn output_registry_add(
+    state: OutputRegistryState, resource: u64,
+) -> (OutputRegistryState, bool) {
+    if resource == 0u64 { return (state, false) }
+    if output_registry_contains(state, resource) { return (state, true) }
+    if state.count >= OUTPUT_REGISTRY_CAP { return (state, false) }
+    let next = state
+    next.resources[state.count.to_u64()] = resource
+    next.count = state.count + 1u32
+    (next, true)
+}
+
+pub fn output_registry_remove(
+    state: OutputRegistryState, resource: u64,
+) -> (OutputRegistryState, bool) {
+    let slot = output_registry_find(state, resource)
+    if slot < 0i32 { return (state, false) }
+    let next = state
+    let idx = slot.to_u32()
+    let last = state.count - 1u32
+    if idx < last {
+        next.resources[idx.to_u64()] = state.resources[last.to_u64()]
+    }
+    next.resources[last.to_u64()] = 0u64
+    next.count = last
+    (next, true)
+}
+
+fn output_registry_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_OUTPUT_REGISTRY)
+}
+
+pub fn output_registry_contains_live(resource: u64) -> bool needs { BloodGlobals, std.Unsafe } {
+    let raw = output_registry_raw()
+    if raw == 0u64 || resource == 0u64 { return false }
+    let state = std.ffi.MutPtr.from_raw<OutputRegistryState>(raw).read()
+    output_registry_contains(state, resource)
+}
+
+pub fn output_registry_reset() needs { BloodGlobals, WlHeap, std.Unsafe } {
+    let raw = output_registry_raw()
+    if raw == 0u64 { return }
+    wl_free_raw(raw)
+    blood_slot_write(BLOOD_SLOT_OUTPUT_REGISTRY, 0u64)
+}
+
+@c_fn("wmwl_output_registry_register")
+pub fn output_registry_register_host(resource: u64) {
+    provide { BloodGlobals, WlHeap, std.Unsafe } {
+        if resource == 0u64 { return }
+        let raw = output_registry_raw()
+        if raw == 0u64 {
+            match wl_alloc_zeroed<OutputRegistryState>(std.mem.size_of<OutputRegistryState>()) {
+                .None => return,
+                .Some(p) => {
+                    p.write(OutputRegistryState.empty())
+                    raw = p.raw()
+                    blood_slot_write(BLOOD_SLOT_OUTPUT_REGISTRY, raw)
+                },
+            }
+        }
+        let ptr = std.ffi.MutPtr.from_raw<OutputRegistryState>(raw)
+        let state = ptr.read()
+        let (next, _) = output_registry_add(state, resource)
+        ptr.write(next)
+    }
+}
+
+@c_fn("wmwl_output_registry_unregister")
+pub fn output_registry_unregister_host(resource: u64) {
+    provide { BloodGlobals, WlHeap, std.Unsafe } {
+        let raw = output_registry_raw()
+        if raw == 0u64 || resource == 0u64 { return }
+        let ptr = std.ffi.MutPtr.from_raw<OutputRegistryState>(raw)
+        let state = ptr.read()
+        let (next, found) = output_registry_remove(state, resource)
+        if !found { return }
+        if next.count == 0u32 {
+            wl_free_raw(raw)
+            blood_slot_write(BLOOD_SLOT_OUTPUT_REGISTRY, 0u64)
+        } else {
+            ptr.write(next)
+        }
+    }
+}

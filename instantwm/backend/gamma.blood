@@ -1,11 +1,14 @@
 namespace instantwm
 
 // wlr-gamma-control ownership and table validation. wl_resource references
-// are borrowed during dispatch. The C host keeps the table memory and checks
-// that a requested output is live; this module owns the single-control slot
-// and decides grant, reject, publish, invalid and restore transitions.
+// are borrowed during dispatch. backend/gamma_host.blood owns the C-allocated
+// table memory and live output validation; this module owns the shared
+// single-control slot, ramp generation and decides grant, reject, publish,
+// invalid-read and identity-restore transitions. The finite model and policy
+// tests live in gamma_tests.blood.
 
 pub const GAMMA_RAMP_SIZE: u32 = 256u32
+pub const GAMMA_TABLE_COUNT: u64 = 768u64
 pub const GAMMA_TABLE_SIZE: u64 = 1536u64
 
 pub const GAMMA_PHASE_FREE: u32 = 0u32
@@ -20,8 +23,9 @@ pub const GAMMA_ACT_PUBLISH: u32 = 8u32
 pub const GAMMA_ACT_INVALID: u32 = 16u32
 pub const GAMMA_ACT_RESTORE: u32 = 32u32
 
-// Mirrors GammaControlCState in wayland_gamma.c. The owner token is an opaque
-// resource identity; 0 means the control slot is free.
+// Mirrors the control field of GammaHostState in gamma_host.blood. The owner
+// token is an opaque resource identity; 0 means the control slot is free.
+// Layout: 16 bytes (owner u64 at 0, phase u32 at 8, pad u32 at 12).
 @repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
 pub struct GammaControlState {
     pub owner: u64,
@@ -33,10 +37,11 @@ pub fn GammaControlState.empty() -> GammaControlState {
     GammaControlState { owner: 0u64, phase: GAMMA_PHASE_FREE, pad: 0u32 }
 }
 
-// Host ramp publication/restoration policy. The C host owns the 3x256 table
-// memory and GL upload; this transition owns generation bumps and decides
-// when to copy a complete ramp, refill the identity ramp and mark the host
-// dirty. An invalid publish length leaves the ramp and generation untouched.
+// Host ramp publication/restoration policy. gamma_host.blood owns the 3x256
+// table memory and GL upload; this transition owns generation bumps and
+// decides when to copy a complete ramp, refill the identity ramp and mark the
+// host dirty. An invalid publish length leaves the ramp and generation
+// untouched.
 pub const GAMMA_RAMP_EV_INIT: u32 = 1u32
 pub const GAMMA_RAMP_EV_PUBLISH: u32 = 2u32
 pub const GAMMA_RAMP_EV_RESTORE: u32 = 3u32
@@ -46,6 +51,7 @@ pub const GAMMA_RAMP_ACT_FILL_IDENTITY: u32 = 1u32
 pub const GAMMA_RAMP_ACT_COPY_TABLE: u32 = 2u32
 pub const GAMMA_RAMP_ACT_MARK_DIRTY: u32 = 4u32
 
+// Layout: 8 bytes (generation u32 at 0, pad u32 at 4).
 @repr(C) @derive(std.Copy, std.Eq, std.Hash, std.Show)
 pub struct GammaRampState {
     pub generation: u32,
@@ -54,6 +60,12 @@ pub struct GammaRampState {
 
 pub fn GammaRampState.empty() -> GammaRampState {
     GammaRampState { generation: 0u32, pad: 0u32 }
+}
+
+// One u16 entry of the identity ramp: each of the three 256-entry channels is
+// (i * 257), matching the original 16-bit full-scale identity table.
+pub fn gamma_identity_value(index: u64) -> u16 {
+    ((index % GAMMA_RAMP_SIZE.to_u64()) * 257u64).to_u16()
 }
 
 pub fn gamma_ramp_transition(
@@ -145,22 +157,14 @@ pub fn gamma_transition(state: GammaControlState, event: GammaEvent) -> (GammaCo
     }
 }
 
-extern service GammaNative {
-    fn create(client: WireClient, manager: WireResource, id: u32) -> Option<WireResource> = "wmwl_gamma_create"
-    fn output_valid(client: WireClient, output: WireResource) -> i32 = "wmwl_gamma_output_valid"
-    fn size(fd: i32) -> i64 = "wmwl_gamma_size"
-    fn read(fd: i32, mut data: [u8], offset: i64) -> i64 fails { std.os.Errno } = "pread"
-    fn close(fd: i32) -> i32 = "close"
-    fn invalid(r: WireResource) = "wmwl_gamma_invalid"
-    fn publish(data: [u8]) = "wmwl_gamma_publish"
-    fn restore() = "wmwl_gamma_restore"
-}
-
+// C-callable pure policy entry points kept for compatibility with the old
+// C host shims and policy tests. The live protocol callbacks in
+// gamma_host.blood call gamma_transition/gamma_ramp_transition directly.
 @c_fn("wmwl_gamma_identity")
 pub fn gamma_identity_host(mut table: [u16]) {
     let i = 0u64
     while i < table.len() {
-        table[i] = ((i % 256u64) * 257u64).to_u16()
+        table[i] = gamma_identity_value(i)
         i += 1u64
     }
 }
@@ -206,81 +210,4 @@ pub fn gamma_ramp_restore_host(mut state: GammaRampState) -> u32 {
     )
     gamma_ramp_store(mut state, next)
     actions
-}
-
-fn gamma_read(fd: i32, mut table: [u8]) -> bool needs { GammaNative } {
-    if GammaNative.size(fd) != table.len().to_i64() { return false }
-    let at = 0u64
-    while at < table.len() {
-        let n = try { GammaNative.read(fd, mut table[at..], at.to_i64())? } catch {
-            std.os.Errno { code } => {
-                if code == 4 { continue } // EINTR
-                return false
-            },
-        }
-        if n <= 0 || n.to_u64() > table.len() - at { return false }
-        at += n.to_u64()
-    }
-    true
-}
-
-@c_fn("wmwl_gamma_set")
-pub fn gamma_set_host(
-    _client: WireClient, r: WireResource, fd: i32, mut state: GammaControlState,
-) {
-    provide { GammaNative } {
-        defer { if fd >= 0 { let _ = GammaNative.close(fd) } }
-        let token = wire_resource_identity(r)
-        if !gamma_owns(state, token) { return }
-        // Never expose a partial ramp to the renderer.
-        let table: [u8; 1536] = [0u8; 1536]
-        if fd < 0 || !gamma_read(fd, mut table) {
-            let (next, actions) = gamma_transition(state, GammaEvent.InvalidRead(token))
-            gamma_state_store(mut state, next)
-            if (actions & GAMMA_ACT_RESTORE) != 0u32 { GammaNative.restore() }
-            GammaNative.invalid(r)
-            return
-        }
-        let (next, actions) = gamma_transition(state, GammaEvent.Publish(token))
-        gamma_state_store(mut state, next)
-        if (actions & GAMMA_ACT_PUBLISH) != 0u32 { GammaNative.publish(table) }
-    }
-}
-
-@c_fn("wmwl_gamma_get")
-pub fn gamma_get_host(
-    client: WireClient, manager: WireResource, id: u32, output: WireResource,
-    mut state: GammaControlState,
-) {
-    provide { GammaNative, WireNative, WaylandEvents } {
-        match GammaNative.create(client, manager, id) {
-            .None => WireNative.no_memory(client),
-            .Some(r) => {
-                let valid = GammaNative.output_valid(client, output) != 0i32
-                let token = wire_resource_identity(r)
-                let (next, actions) = gamma_transition(
-                    state, GammaEvent.Request(token, valid),
-                )
-                gamma_state_store(mut state, next)
-                if (actions & GAMMA_ACT_REJECT) != 0u32 {
-                    zwlr_gamma_control_v1_failed(r)
-                    return
-                }
-                if (actions & GAMMA_ACT_GRANT) != 0u32 &&
-                    (actions & GAMMA_ACT_SEND_SIZE) != 0u32 {
-                    zwlr_gamma_control_v1_gamma_size(r, GAMMA_RAMP_SIZE)
-                }
-            },
-        }
-    }
-}
-
-@c_fn("wmwl_gamma_destroy")
-pub fn gamma_destroy_host(r: WireResource, mut state: GammaControlState) {
-    provide { GammaNative } {
-        let token = wire_resource_identity(r)
-        let (next, actions) = gamma_transition(state, GammaEvent.Destroy(token))
-        gamma_state_store(mut state, next)
-        if (actions & GAMMA_ACT_RESTORE) != 0u32 { GammaNative.restore() }
-    }
 }
