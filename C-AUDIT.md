@@ -12,85 +12,96 @@ comments and embedded tests. There are 34,649 lines in 38 host C files,
 tests, clients and scripts. See the [earlier audit](docs/C-AUDIT-HISTORY.md)
 for historical context.
 
-## Handoff at 76c6942
+## Handoff at 4a8b1e1
 
-All five phases remain in progress. The latest inventory counts 35,118 lines
-in 36 host implementations, 3,167 host header lines, 52,181 generated protocol
-lines and 31,418 lines in tests, clients and scripts. There are 73 verification
+All five phases remain in progress. The latest inventory counts 35,851 lines
+in 36 host implementations, 3,347 host header lines, 52,181 generated protocol
+lines and 40,312 lines in tests, clients and scripts. There are 149 verification
 models and zero explicit `std.Unsafe` references. Start with
 `git status --short` and `python3 scripts/audit_native.py`. Use the
 [code map](docs/CODEMAP.md) to find the Blood and C sides of each feature. Keep
 migrations in small tested commits and include regression tests for any
 behavior changes.
 
-Native test clients have been moved out of production C into dedicated
-`*_tests.c` sources (`wayland_policy_tests.c`, `wayland_data_tests.c`,
-`wayland_xdg_tests.c`, `wayland_text_input_tests.c`,
-`wayland_desktop_ext_tests.c`, `wayland_touch_tests.c`,
-`wayland_surface_tests.c`, `wayland_xwayland_tests.c`,
-`wayland_extra_tests.c`). Some older test hooks remain inside production C
-for internal state access (notably `wayland_drm.c`, `wayland_input.c`,
-`wayland_xdg.c`, `wayland_desktop.c`, `wayland_bar.c`); continue moving client
-bodies and hooks to test sources as their modules are migrated.
+Native protocol regression clients have been moved out of most production C
+into dedicated `*_tests.c` sources registered in `package.blood`. Remaining
+in-file hooks are mostly internal KMS/libinput/DRM state hooks in
+`wayland_drm.c`; keep moving client bodies out as those hosts are ported.
 
 ### Completed in this handoff
 
-- Data-device/selection/DnD policy moved to `backend/data_device.blood`
-  (`DataSelectionModel`, `DataOfferModel`, `DataDeliveryModel`); native
-  clients live in `wayland_data_tests.c`.
-- xdg-shell role/geometry/configure/positioner/popup policy moved to
-  `backend/xdg_shell.blood` with six finite models; native clients live in
-  `wayland_xdg_tests.c`.
-- Desktop extension protocols (xdg-toplevel-drag, xdg-foreign,
-  alpha/content/fifo/commit-timing, tearing, presentation feedback) moved to
-  `backend/desktop_ext_lifecycle.blood` with five models; native clients live
-  in `wayland_desktop_ext_tests.c`. Fixed stale xdg-foreign revocation,
-  toplevel-drag WM ack mode 0, and presentation generation wrap.
-- Touch delivery state/policy moved to `backend/touch_delivery.blood`
-  (`TouchContactModel`, `TouchPendingModel`); fixed deferred motion timestamp
-  preservation and pending-ring overflow slot leak. Native clients live in
-  `wayland_touch_tests.c`.
-- Surface lifecycle policy (roles, pending geometry/input/transform/scale,
-  subsurface cache/order/flush, layer placement, popup/layer apply plans,
-  teardown, ext-hold/release) moved to `backend/surface_lifecycle.blood` with
-  eight models; native clients live in `wayland_surface_tests.c`.
-- Window visibility map/unmap/presentation/minimize state machine moved to
-  `backend/window_policy.blood` (`WindowVisibilityModel`) and `wayland_window.c`
-  routes through it. Fixed unmap ordering so minimized foreign-toplevel state
-  is emitted after storing state.
-- XWayland XWM policy moved to `backend/xwayland_xwm.blood`
-  (`XwlAssociationModel`, `XwlLifecycleModel`, `XwlClipboardModel`); existing
-  native XWayland clients moved to `wayland_xwayland_tests.c`. Fixed malformed
-  `WM_CLASS` bounds handling.
-- Removed `host_text_util.c` by inlining shared helpers into
-  `host_text_util.h`; cursor-shape test hooks moved to
-  `wayland_extra_tests.c`.
+- DMA-BUF and explicit-sync protocol policy moved to
+  `backend/dmabuf_policy.blood` (4 models); clients in
+  `wayland_dmabuf_tests.c`.
+- D-Bus host request queue/gate/parse/copy and portal pending policy moved to
+  `backend/dbus_policy.blood` (4 models) and `dbus_runtime.blood`.
+- Tablet-v2 object lifecycle, proximity/focus, cursor gating and pad/axis
+  state moved to `backend/tablet_state.blood` (4 models); clients in
+  `wayland_tablet_tests.c`. Fixed duplicate tool/pad creation, focus loss,
+  stale tool rebind, pad source/dedup and cursor role errors.
+- Wayland renderer policy moved to `backend/render_policy.blood`
+  (3 models): output projection, mirror fit, surface sizing/UV crop, shm
+  sampling, frame pacing and capture layout.
+- Wayland core event ring, activation token ring/consume, output bind/scale,
+  flush gate and scene band policy moved to `backend/wayland_core_policy.blood`
+  (6 models); native clients in `wayland_core_tests.c`.
+- Output/bar/compat policy moved to `backend/bar_policy.blood`,
+  `backend/ext_compat.blood` and extended `output_config.blood`/`activation.blood`
+  (10 models); no-op output apply gating, invalid power mode error and cursor
+  default fallbacks fixed; clients in `wayland_misc_tests.c`.
+- DRM touch config/mapping, host runtime session/held keys/pad, output/commit
+  discovery and connector policy moved to `backend/drm_host_policy.blood`
+  (3 models); pure oracles moved to `wayland_drm_tests.c`.
+- Extension host policy (bind versions, sandbox filter, workspace names/text,
+  toplevel-icon sizes/buffer selection, image-capture target/cursor/dmabuf,
+  security-context host lifecycle, gamma ramp state, DRM lease device/uid/
+  test-offer policy) moved to `backend/extension_host_policy.blood` and
+  extended policy modules (9 models); clients in
+  `wayland_extension_host_tests.c`.
+- Wayland input host policy moved to `backend/input_host_policy.blood`
+  (10 models): seat/dispatch, claimed border buttons, layer keyboard, cursor
+  plan, axis delivery, pointer constraints, warp/inhibit/virtual input, key
+  routing and shortcut repeat. Keyboard layout client moved to
+  `wayland_input_host_tests.c`.
+- X11 host policy moved to `backend/x11_host_policy.blood` (8 models): property
+  filter, configure/visibility clamp, mask suppression, cursor table, draw/
+  font policy, RandR record/lid cache and XEmbed tray bridge; clients in
+  `x11_host_tests.c`.
+- Host window parent policy moved to `backend/hostwin_policy.blood` (9 models):
+  parent output scale, configure/close, protocol lookup, seat caps, key/
+  pointer/cursor routing; clients in `wayland_hostwin_tests.c`.
+- Desktop host policy moved to `backend/desktop_host_policy.blood` (6 models):
+  layer/lock ack, idle timers, screencopy request, foreign-toplevel handles and
+  transient-seat cookies; clients in `wayland_desktop_host_tests.c`.
+- Removed `host_text_util.c`; all modules now route policy through shared Blood
+  transitions and finite models.
 
 ### Suggested next change
 
-Continue with the remaining large owners, keeping new native regression
-clients in `*_tests.c` sources:
-
-1. Finish migrating remaining host policy in `wayland_core.c`,
-   `wayland_dmabuf.c`, `wayland_tablet.c`, `wayland_render.c`,
-   `wayland_hostwin.c`, `wayland_input.c`/`wayland_input_ext.c`,
-   `wayland_bar.c`/`wayland_output_ext.c`, `wayland_desktop.c`,
-   `wayland_drm.c`, `dbus_host.c`, and the X11 host modules (`x11_*.c`).
-2. Move remaining test clients/hooks from production C into dedicated
-   `*_tests.c` sources, preserving strict `rc == 1` assertions and package/test
-   boundaries.
-3. Plan the final phase-5 removal of handwritten C dispatch tables and FFI
-   glue: generated event bindings for arrays/strings/objects/descriptors and
-   Blood-owned request tables, then retire C sources and link entries.
+The policy extraction wave is complete enough that the remaining handwritten C
+is predominantly protocol glue, live resource/list/fd/GL/KMS state and FFI
+wrappers. To finish the "no handwritten C" goal, start phase 5 by porting host
+translation units to Blood using direct libwayland/libc FFI (`extern service`,
+`@c_symbol` for interface descriptor globals and function pointer tables,
+`std.ffi.Ptr`/`MutPtr` with documented `std.Unsafe` scopes) and removing each
+ported source from `package.blood`. Start with self-contained protocol hosts
+(`wayland_transient_seat.c`, `wayland_gamma.c`, `wayland_gestures.c`,
+`wayland_extra.c`, `wayland_toplevel_ext.c`, `wayland_output_ext.c`,
+`wayland_drm_lease.c`), keeping native C regression clients in `*_tests.c` and
+preserving C ABI symbols where remaining C modules or tests call them. Then
+port the larger hosts (`wayland_core.c`, `wayland_surface.c`,
+`wayland_hostwin.c`, and backend drivers), generating request/dispatch tables
+from XML where handwritten tables remain. Record every remaining `std.Unsafe`
+block and its pointer/lifetime assumptions as it is introduced.
 
 ### Last validation and environment
 
-Blood 0.0.24 with clang-19 passed `blood check` and focused VM/native suites
-after each merged branch in this handoff, including touch, surface, xwayland
-XWM, xdg-shell, data-device, desktop extension, window visibility and related
-Wayland/adversarial suites. `scripts/check_test_boundaries.py` reports 1,752
-tests and 73 verification models. Re-run the full workspace suite after
-merging pending branches.
+Blood 0.0.24 with clang-19 passed the full serial workspace run at commit
+`4a8b1e1`: `blood check` ok and `blood test` reported `picked=1891 executed=1889
+passed=1891 failed=0 skipped=0 refused=0 cached=2`. `scripts/check_test_boundaries.py`
+reports 1,891 tests and 149 verification models. Focused Xvfb native X11 host
+tests also passed 14/14 under `xvfb-run`. Re-run the full workspace suite after
+each port wave.
 
 Prefer the [sandboxed runners](docs/TESTING.md). On this machine Bubblewrap
 0.9.0 failed with `loopback: Failed RTM_NEWADDR: Operation not permitted`.
