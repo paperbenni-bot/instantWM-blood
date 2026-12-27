@@ -74,7 +74,10 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 
 | File | Owns | Notes |
 |---|---|---|
-| `wm/actions.blood` | named action catalog (`action_catalog`) + dispatcher `execute_named`/`execute_action` | action names are stable CLI/IPC identifiers |
+| `wm/actions.blood` | named action validation, overview policy + dispatcher `execute_named`/`execute_action` | action names are stable CLI/IPC identifiers |
+| `wm/action_catalog.blood` | `action_catalog` (`ActionDoc` list), `parse_named_action*` and `format_action_list` | drives `--list-actions`, config parse, IPC RunAction |
+| `wm/action_handlers.blood` | named-action helpers: focus/resize/move, tags/views, modes, bar, scratchpad, spawn, monitor transfer | shared by the dispatcher tables |
+| `wm/placement_actions.blood` | keyboard tree placement session helpers (begin/select/preview/apply/cancel, swap/resize/cycle/center) | pure `CoreState` state machine |
 | `wm/focus.blood` | focus resolve/commit, modal redirect, directional focus, `FocusFollowsMouseMode` (focus-follows-mouse) | `EdgePolicy`: Overflow/Wrap/None |
 | `wm/tags.blood` | view ops, client tag assignment, shift/swap/sticky/distribute/rename | pure `Model` helpers |
 | `wm/rules.blood` | rule matching/defaults/apply, monitor selectors, scratchpad identity, launch/pending tmp rules | rules apply at manage time |

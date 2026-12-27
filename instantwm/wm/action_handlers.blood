@@ -1,0 +1,793 @@
+namespace instantwm
+
+// Named-action helpers shared by wm/actions.blood: focus and keyboard
+// resize/move, tag/view manipulation, mode/keyboard-layout switches, bar
+// toggles, scratchpad toggles, spawn helpers and monitor transfer plans.
+
+fn focus_action(mut s: CoreState, dir: Direction) -> Vec<Effect> {
+    if s.mode == .Overview { return overview_focus_direction(mut s, dir) }
+    let mon_id = s.model.selected_mon
+    let tag_count = s.config.tags.count
+    let h_edge = s.config.focus.horizontal_edge
+    let v_edge = s.config.focus.vertical_edge
+    let (effects, outcome) = focus_direction_state(
+        mut s, mon_id, dir, h_edge, v_edge,
+    )
+    match outcome {
+        .ScrollTag(d) => {
+            let delta: i64 = if d == .Left || d == .Up { -1 } else { 1 }
+            scroll_view_state(mut s, mon_id, delta, tag_count)
+        }
+        _ => effects,
+    }
+}
+
+/// Keyboard move through the action table: floating windows move through the
+/// shared FloatDrag geometry step and return its Configure/WarpPointer effects
+/// (Rust key_move uses the 117 ms floating transition for these); tiled moves
+/// edit the tree and let the layout pass project it, carrying horizontal moves
+/// across the tag boundary.
+fn key_move_effects(mut s: CoreState, win: u32, dir: Direction) -> Vec<Effect> {
+    match CoreState.client(s.clone(), win) {
+        .Some(c) => if ClientMode.is_normal_floating(c.mode) {
+            let raw = match dir {
+                .Up => float_move_step(mut s.model, win, 0i32, -FLOAT_STEP_PX),
+                .Down => float_move_step(mut s.model, win, 0i32, FLOAT_STEP_PX),
+                .Left => float_move_step(mut s.model, win, -FLOAT_STEP_PX, 0i32),
+                .Right => float_move_step(mut s.model, win, FLOAT_STEP_PX, 0i32),
+            };
+            // Rust key_move ends with warp_cursor_to_client: keep the
+            // pointer put when it is already inside the moved window or on
+            // the bar, and never warp when the pointer position is unknown.
+            let warp_ok = warp_target_for_client_state(s.clone(), win, s.pointer_pos).is_some();
+            let out: Vec<Effect> = []
+            for e in raw.view_of() {
+                match e.clone() {
+                    .WarpPointer { .. } => if warp_ok { out.push(e.clone()) },
+                    _ => out.push(e.clone()),
+                }
+            }
+            out
+        } else {
+            match key_move(mut s.model, win, dir) {
+                .Some(_) => match dir {
+                    .Left => move_client_dir(mut s, false),
+                    .Right => move_client_dir(mut s, true),
+                    _ => [],
+                },
+                .None => [],
+            }
+        },
+        .None => [],
+    }
+}
+
+/// Keyboard floating resize helper: Rust key_resize reads the free geometry
+/// after reset_snap, warps only when the pointer lies outside the client and
+/// off the bar (warp_cursor_to_client), then applies the hinted resize. Tiled
+/// clients keep the existing tree-resize path.
+fn key_resize_effects(
+    mut s: CoreState, win: u32, side: Side, step: f64, minw: f64,
+) -> Vec<Effect> {
+    let floating = match CoreState.client(s.clone(), win) {
+        .Some(c) => ClientMode.is_normal_floating(c.mode),
+        .None => false,
+    };
+    if !floating { return key_resize(mut s.model, win, side, step, minw) }
+    let fx: Vec<Effect> = []
+    for e in reset_snap(mut s.model, win).view_of() { fx.push(e.clone()) }
+    match warp_target_for_client_state(s.clone(), win, s.pointer_pos) {
+        .Some(p) => fx.push(.WarpPointer { x: p.x, y: p.y }),
+        .None => {}
+    }
+    let resized = match side {
+        .Left => float_resize_step(mut s.model, win, -FLOAT_STEP_PX, 0),
+        .Right => float_resize_step(mut s.model, win, FLOAT_STEP_PX, 0),
+        .Top => float_resize_step(mut s.model, win, 0, -FLOAT_STEP_PX),
+        .Bottom => float_resize_step(mut s.model, win, 0, FLOAT_STEP_PX),
+    };
+    for e in resized.view_of() { fx.push(e.clone()) }
+    fx
+}
+
+/// Select the monitor adjacent in spatial wrap order.
+pub fn select_monitor(mut s: CoreState, dir: MonitorDirection) -> Vec<Effect> {
+    let n = s.model.monitors.len()
+    if n < 2 { return [] }
+    let cur = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return [] }
+    let next = match dir {
+        .Next => (cur + 1) % n,
+        .Previous => if cur == 0 { n - 1 } else { cur - 1 },
+    }
+    let monitor = match s.model.monitors.get_cloned(next) { .Some(x) => x, .None => return [] }
+    let mon_id = monitor.id
+    let warp_target = warp_target_for_monitor_state(s.model.clone(), mon_id, s.pointer_pos)
+    // focus::select_monitor semantics: switch + re-resolve focus from the
+    // destination monitor's history (never leave selection cleared).
+    let (changed, effects) = select_monitor_focus(mut s, mon_id)
+    if changed {
+        match warp_target {
+            .Some(p) => effects.push(.WarpPointer { x: p.x, y: p.y }),
+            .None => {}
+        }
+    }
+    effects
+}
+
+fn spawn_cmd(move argv: Vec<str>) -> Vec<Effect> {
+    if argv.is_empty() { [] } else { [.Spawn { argv }] }
+}
+
+// ---------------------------------------------------------------------------
+// Launcher selection
+// ---------------------------------------------------------------------------
+//
+// Launchers are a fallback chain, not one hardcoded menu binary: the first
+// candidate that exists on PATH wins. Presence can only be tested at run time
+// (`command -v`), so the chain is executed by a small `sh` snippet while the
+// ordering itself stays a pure function that tests can check.
+
+/// Single-quote one word for the generated snippets. Candidates are WM-owned
+/// literals (no user input is interpolated); `launcher_candidates_are_plain`
+/// pins that they contain no quote.
+pub fn shell_quote(word: str) -> str { "'${word}'" }
+
+/// `sh` snippet that execs the first candidate present on PATH, or writes
+/// `missing` to stderr and exits 127. Empty candidate entries are skipped.
+pub fn first_available_script(candidates: Vec<Vec<str>>, missing: str) -> str {
+    let out = ""
+    for argv in candidates.view_of() {
+        if argv.is_empty() { continue }
+        out.push("command -v ${shell_quote(argv[0].clone())} >/dev/null 2>&1 && exec")
+        for word in argv.view_of() { out.push(" ${shell_quote(word.clone())}") }
+        out.push("; ")
+    }
+    out.push("echo ${shell_quote(missing)} >&2; exit 127; ")
+    out
+}
+
+/// Terminal commands in preference order. With an X display X11-capable
+/// terminals come first; without one (nested session, no XWayland) only
+/// Wayland-native terminals can work, so the X11-only ones are left out and
+/// the caller explains that instead.
+pub fn terminal_candidates(has_x11: bool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = [["instantterminal"]]
+    if has_x11 {
+        out.push(["ins", "terminal"])
+        out.push(["xterm"])
+        out.push(["foot"])
+        out.push(["kitty"])
+        out.push(["weston-terminal"])
+    } else {
+        out.push(["foot"])
+        out.push(["kitty"])
+        out.push(["weston-terminal"])
+    }
+    out
+}
+
+/// Start-menu commands in preference order: the instantOS menu, the instantOS
+/// launcher, then native menus (X11 ones only when an X display exists).
+pub fn startmenu_candidates(has_x11: bool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = [["instantstartmenu"], ["ins", "launch"]]
+    if has_x11 {
+        out.push(["rofi", "-show", "drun"])
+        out.push(["dmenu_run"])
+    }
+    out.push(["fuzzel"])
+    out.push(["wofi", "--show", "drun"])
+    out.push(["bemenu-run"])
+    out
+}
+
+/// Terminal launch snippet: `$TERMINAL` wins, then the chain for this
+/// environment (chosen at run time from `$DISPLAY`).
+pub fn terminal_script() -> str {
+    // `$TERMINAL` may carry arguments ("kitty -1"), so only the program word
+    // is checked; a configured terminal that is not installed falls through.
+    let out = "if [ -n \"$$TERMINAL\" ] && command -v \"$${TERMINAL%% *}\" >/dev/null 2>&1; then exec $$TERMINAL; fi; if [ -n \"$$DISPLAY\" ]; then "
+    out.push(first_available_script(
+        terminal_candidates(true),
+        "instantwm: no terminal found (tried instantterminal, ins terminal, xterm, foot, kitty, weston-terminal); install one or set TERMINAL",
+    ))
+    out.push(" else ")
+    out.push(first_available_script(
+        terminal_candidates(false),
+        "instantwm: no Wayland-native terminal found (tried instantterminal, foot, kitty, weston-terminal); xterm needs an X display - install one or set TERMINAL",
+    ))
+    out.push(" fi")
+    out
+}
+
+/// Start-menu launch snippet, same environment split as `terminal_script`.
+pub fn startmenu_script() -> str {
+    let out = "if [ -n \"$$DISPLAY\" ]; then "
+    out.push(first_available_script(
+        startmenu_candidates(true),
+        "instantwm: no launcher found (tried instantstartmenu, ins launch, rofi, dmenu_run, fuzzel, wofi, bemenu-run); install one",
+    ))
+    out.push(" else ")
+    out.push(first_available_script(
+        startmenu_candidates(false),
+        "instantwm: no Wayland-native launcher found (tried instantstartmenu, ins launch, fuzzel, wofi, bemenu-run); X11 menus need an X display",
+    ))
+    out.push(" fi")
+    out
+}
+
+fn terminal_spawn() -> Vec<Effect> {
+    // Rust spawns a terminal natively (instantos_terminal picks $TERMINAL,
+    // the instantos alias, then a Wayland/X11 candidate list). The Blood
+    // port has no terminal config field, so $TERMINAL plus the chain in
+    // terminal_candidates covers the same ground.
+    [.ShellSpawn { command: terminal_script() }]
+}
+
+/// Apply a validated mode switch, mirroring Rust `set_current_mode`:
+/// leaving overview restores the previous view, leaving a placement session
+/// cancels it, and named modes replace any previous mode.
+fn set_mode_apply(mut s: CoreState, name: str) -> Vec<Effect> {
+    match name {
+        "" | "default" => reset_mode(mut s),
+        "overview" => {
+            let effects: Vec<Effect> = []
+            if s.mode == .PlacementSession {
+                for e in placement_cancel(mut s).view_of() { effects.push(e.clone()) }
+            }
+            for e in CoreState.enter_overview(mut s).view_of() { effects.push(e.clone()) }
+            effects
+        }
+        _ => {
+            let effects: Vec<Effect> = []
+            if s.mode == .Overview {
+                for e in CoreState.exit_overview(mut s, .RestorePrevious).view_of() {
+                    effects.push(e.clone())
+                }
+            }
+            if s.mode == .PlacementSession {
+                for e in placement_cancel(mut s).view_of() { effects.push(e.clone()) }
+            }
+            s.mode = .Named(name.clone())
+            effects.push(.SetActiveMode { name: name.clone() })
+            effects
+        }
+    }
+}
+
+fn set_mode_checked(mut s: CoreState, name: str) -> Result<Vec<Effect>, str> {
+    validate_mode_name(s.clone(), name.clone())?
+    Result.Ok(set_mode_apply(mut s, name))
+}
+
+fn mode_toggle_checked(mut s: CoreState, name: str) -> Result<Vec<Effect>, str> {
+    validate_mode_name(s.clone(), name.clone())?
+    if ActiveMode.name(s.mode.clone()) == name {
+        Result.Ok(set_mode_apply(mut s, "default"))
+    } else {
+        Result.Ok(set_mode_apply(mut s, name))
+    }
+}
+
+fn toggle_tag_client(mut s: CoreState, tag_idx0: u32, follow: bool) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    let mask = tag_from_index(tag_idx0)
+    let tag_count = s.config.tags.count
+    let effects = toggle_client_tags_state(mut s, win, mask, tag_count)
+    if follow {
+        let sel_mon = s.model.selected_mon
+        for e in view_tags_state(mut s, sel_mon, mask, tag_count).view_of() {
+            effects.push(e.clone())
+        }
+    }
+    effects
+}
+
+fn set_client_tag(mut s: CoreState, tag_idx0: u32, follow: bool) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    let mask = tag_from_index(tag_idx0)
+    let tag_count = s.config.tags.count
+    let effects = set_client_tags_state(mut s, win, mask, tag_count)
+    if follow {
+        let sel_mon = s.model.selected_mon
+        for e in view_tags_state(mut s, sel_mon, mask, tag_count).view_of() {
+            effects.push(e.clone())
+        }
+        // Rust follow_tag ends by focusing the followed window when visible.
+        for e in focus_resolve_commit(mut s, sel_mon, Option<u32>.Some(win)).view_of() {
+            effects.push(e.clone())
+        }
+    }
+    effects
+}
+
+fn move_client_dir(mut s: CoreState, right: bool) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    let effects = shift_client_tag_state(mut s, win, right)
+    let wanted = match CoreState.client(s, win) { .Some(c) => c.tags, .None => 0 }
+    if wanted != 0 {
+        let sel_mon = s.model.selected_mon
+        let tag_count = s.config.tags.count
+        for e in view_tags_state(mut s, sel_mon, wanted, tag_count).view_of() {
+            effects.push(e.clone())
+        }
+        // Rust move_client_follow_view keeps focus on the moved window when
+        // it is visible on the destination tag.
+        if Model.monitor_of_client(s.model.clone(), win) == Option<u64>.Some(sel_mon) {
+            match CoreState.client(s.clone(), win) {
+                .Some(c) => match CoreState.selected_monitor(s.clone()) {
+                    .Some(m) => {
+                        if Client.is_visible(c, Monitor.visible_tags(m)) {
+                            for e in focus_resolve_commit(mut s, sel_mon, Option<u32>.Some(win)).view_of() {
+                                effects.push(e.clone())
+                            }
+                        }
+                    }
+                    .None => {}
+                },
+                .None => {}
+            }
+        }
+    }
+    effects
+}
+
+fn last_view(mut s: CoreState) -> Vec<Effect> {
+    let monitor = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
+    let prev = monitor.prev_tag
+    match prev {
+        .Some(p) => {
+            let current_single = tag_number_of_single(Monitor.selected_tags(monitor))
+            if current_single == p {
+                // same tag: focus last client
+                return focus_last_client(mut s)
+            }
+            let sel_mon = s.model.selected_mon
+            let tag_count = s.config.tags.count
+            view_tags_state(mut s, sel_mon, tag_single(p), tag_count)
+        }
+        .None => [],
+    }
+}
+
+/// Rust focus_last_client: restore the last focused window (showing a
+/// scratchpad by name), selecting its monitor/tag and swapping last_client
+/// with the window that held focus before the jump.
+fn focus_last_client(mut s: CoreState) -> Vec<Effect> {
+    let win = match s.last_client { .Some(w) => w, .None => return [] }
+    let c = match CoreState.client(s.clone(), win) { .Some(c) => c, .None => return [] }
+    if Client.is_scratchpad(c.clone()) {
+        return scratchpad_show_focused(mut s, win)
+    }
+    let tags = c.tags
+    let last_mon = match Model.monitor_of_client(s.model.clone(), win) { .Some(id) => id, .None => return [] }
+    let effects: Vec<Effect> = []
+    if s.model.selected_mon != last_mon {
+        let (_, selection_effects) = select_monitor_focus(mut s, last_mon)
+        for e in selection_effects.view_of() { effects.push(e.clone()) }
+    }
+    // The window selected on the destination monitor becomes the new
+    // "last" so invoking focus_last again swaps back (Rust focus.rs).
+    match CoreState.selected_window(s) {
+        .Some(cur) => { s.last_client = Option<u32>.Some(cur) }
+        .None => {}
+    }
+    let tag_count = s.config.tags.count
+    for e in view_tags_state(mut s, last_mon, tags, tag_count).view_of() {
+        effects.push(e.clone())
+    }
+    for e in focus_resolve_commit(mut s, last_mon, Option<u32>.Some(win)).view_of() {
+        effects.push(e.clone())
+    }
+    effects
+}
+
+fn view_selected_window_tags(mut s: CoreState) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    let c = match CoreState.client(s, win) { .Some(c) => c, .None => return [] }
+    let mask = if Client.is_scratchpad(c) {
+        let monitor = CoreState.selected_monitor(s) ?? return []
+        Monitor.selected_tags(monitor)
+    } else {
+        tag_raw(tag_without_scratchpad(c.tags))
+    }
+    let effects: Vec<Effect> = []
+    let sel_mon = s.model.selected_mon
+    let tag_count = s.config.tags.count
+    if mask != 0 {
+        for e in view_tags_state(mut s, sel_mon, mask, tag_count).view_of() {
+            effects.push(e.clone())
+        }
+    }
+    for e in focus_resolve_commit(mut s, sel_mon, Option<u32>.Some(win)).view_of() {
+        effects.push(e.clone())
+    }
+    effects
+}
+
+fn send_selected_to_previous_view(mut s: CoreState) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    let monitor = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
+    let target = match monitor.prev_tag {
+        .Some(p) => tag_single(p),
+        .None => return [],
+    }
+    let tag_count = s.config.tags.count
+    let sel_mon = s.model.selected_mon
+    let effects = set_client_tags_state(mut s, win, target, tag_count)
+    for e in view_tags_state(mut s, sel_mon, target, tag_count).view_of() {
+        effects.push(e.clone())
+    }
+    effects
+}
+
+fn close_selected(mut s: CoreState) -> Vec<Effect> {
+    match CoreState.selected_window(s) {
+        .Some(win) => {
+            if Model.client_is_closable(s.model, win) { [.CloseGraceful(win)] } else { [] }
+        }
+        .None => [],
+    }
+}
+
+fn shutdown_or_kill(mut s: CoreState) -> Vec<Effect> {
+    match CoreState.selected_window(s) {
+        .Some(win) => {
+            if Model.client_is_closable(s.model, win) { [.CloseGraceful(win)] } else { [] }
+        }
+        .None => {
+            let monitor = match CoreState.selected_monitor(s) { .Some(x) => x, .None => return [] }
+            if monitor.clients.is_empty() { spawn_cmd(["instantshutdown"]) } else { [] }
+        }
+    }
+}
+
+fn toggle_bar(mut s: CoreState) -> Vec<Effect> {
+    let mi = match Model.monitor_index(s.model, s.model.selected_mon) { .Some(i) => i, .None => return [] }
+    let monitor = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let selected_tags = Monitor.selected_tags(monitor)
+    let pt = Monitor.per_tag_for(mut monitor, selected_tags)
+    let cur = match pt.show_bar { .Some(b) => b, .None => monitor.bar_default_show }
+    pt.show_bar = .Some(!cur)
+    monitor.per_tag.insert(selected_tags, pt)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, monitor)
+    []
+}
+
+fn toggle_bottom_bar(mut s: CoreState, action: ToggleActionArg) -> Vec<Effect> {
+    // Rust reads the selected monitor's current state, applies the toggle
+    // action, then sets the global monitor flag. `bar.show_bottom` is the
+    // configured default and is deliberately left untouched.
+    let current = match CoreState.selected_monitor(s.clone()) {
+        .Some(monitor) => monitor.show_bottom_bar,
+        .None => s.config.bar.show_bottom,
+    }
+    let show = ToggleActionArg.apply(action, current)
+    let mons = s.model.monitors.clone()
+    let mi: u64 = 0
+    for monitor in mons.view_of() {
+        let updated_monitor = monitor.clone()
+        updated_monitor.show_bottom_bar = show
+        s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, updated_monitor)
+        mi += 1
+    }
+    []
+}
+
+/// Toggle one existing scratchpad using the CoreState-aware hide path: an
+/// edge pad slides out and conceals only when the animation finishes, and a
+/// toggle during that slide-out reverses it instead of restarting a hide.
+fn toggle_scratchpad_state(mut s: CoreState, win: u32, content: Rect) -> Vec<Effect> {
+    if CoreState.has_pending_scratchpad_hide(s.clone(), win) {
+        return show_scratchpad_reversing(mut s, win, content)
+    }
+    let visible = match CoreState.client(s, win) {
+        .Some(c) => Client.is_scratchpad_visible(c),
+        .None => false,
+    }
+    if visible {
+        hide_scratchpad_pending(mut s, win)
+    } else {
+        let _ = content
+        scratchpad_show_focused(mut s, win)
+    }
+}
+
+fn scratchpad_toggle(mut s: CoreState) -> Vec<Effect> {
+    let content = CoreState.visible_content_rect(s)
+    match s.model.scratchpad_find(DEFAULT_SCRATCHPAD_NAME.clone()) {
+        .Some(win) => toggle_scratchpad_state(mut s, win, content),
+        .None => {
+            // create from focused window, initially shown
+            let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+            let effects = promote_to_scratchpad(mut s.model, win, DEFAULT_SCRATCHPAD_NAME.clone(), .None, content)
+            effects
+        }
+    }
+}
+
+fn edge_scratchpad_toggle(mut s: CoreState) -> Vec<Effect> {
+    let content = CoreState.visible_content_rect(s)
+    match s.model.scratchpad_find(DEFAULT_EDGE_SCRATCHPAD_NAME.clone()) {
+        .Some(win) => toggle_scratchpad_state(mut s, win, content),
+        .None => {
+            let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+            promote_to_scratchpad(mut s.model, win, DEFAULT_EDGE_SCRATCHPAD_NAME.clone(), .Some(.Top), content)
+        }
+    }
+}
+
+/// edge_scratchpad_create quirk: if one exists, restore it to ordinary;
+/// else create the default edge scratchpad from the focused window.
+fn edge_scratchpad_create(mut s: CoreState) -> Vec<Effect> {
+    let content = CoreState.visible_content_rect(s)
+    match s.model.scratchpad_find(DEFAULT_EDGE_SCRATCHPAD_NAME.clone()) {
+        .Some(win) => restore_scratchpad_to_tags_state(
+            mut s, win, .None, Monitor.selected_tags(CoreState.selected_monitor(s) ?? Monitor.new(0, 0, "", Rect { x: 0, y: 0, w: 1, h: 1 }, [])),
+            s.config.tags.count,
+        ),
+        .None => {
+            let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+            promote_to_scratchpad(mut s.model, win, DEFAULT_EDGE_SCRATCHPAD_NAME.clone(), .Some(.Top), content)
+        }
+    }
+}
+
+fn scratchpad_restore(mut s: CoreState) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    let c = match CoreState.client(s, win) { .Some(c) => c, .None => return [] }
+    if !Client.is_scratchpad(c) { return [] }
+    let fallback = match CoreState.selected_monitor(s) {
+        .Some(monitor) => Monitor.selected_tags(monitor),
+        .None => tag_raw(tag_single(1)),
+    }
+    restore_scratchpad_to_tags_state(mut s, win, .None, fallback, s.config.tags.count)
+}
+
+fn edge_scratchpad_direction(mut s: CoreState, dir: EdgeDirection) -> Vec<Effect> {
+    let win = match s.model.scratchpad_find(DEFAULT_EDGE_SCRATCHPAD_NAME.clone()) { .Some(w) => w, .None => return [] }
+    let (mi, ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => return [] }
+    let monitor = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let c = match monitor.clients.get_cloned(ci) { .Some(x) => x, .None => return [] }
+    match c.scratchpad.clone() {
+        .Some(sp0) => {
+            let sp = sp0
+            sp.direction = .Some(dir)
+            c.scratchpad = .Some(sp)
+            c.is_locked = true
+            c.border_width = 0
+            let content = Monitor.visible_content_rect(monitor.clone())
+            let r = edge_shown_rect(content, dir, 0)
+            Client.update_geometry(mut c, r)
+            monitor.clients = clients_replace_at(std.mem.take(mut monitor.clients), ci, c)
+            s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, monitor)
+            [.Configure { win, rect: r }]
+        }
+        .None => [],
+    }
+}
+
+fn layout_menu(mut s: CoreState) -> Vec<Effect> {
+    let _ = s
+    // Presenter request consumed by the runtime into the external instantMENU
+    // session (same path as the action's key/bar dispatch).
+    menu_request_effects("layout_menu")
+}
+
+fn set_border_selected(mut s: CoreState, width: i32) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) { .Some(w) => w, .None => return [] }
+    let (mi, ci) = match Model.client_location(s.model, win) { .Some(v) => v, .None => return [] }
+    let monitor = match s.model.monitors.get_cloned(mi) { .Some(x) => x, .None => return [] }
+    let c = match monitor.clients.get_cloned(ci) { .Some(x) => x, .None => return [] }
+    c.border_width = width
+    c.old_border_width = width
+    monitor.clients = clients_replace_at(std.mem.take(mut monitor.clients), ci, c)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, monitor)
+    [.SetBorder { win, width }]
+}
+
+fn keyboard_layout_state(s: CoreState) -> LayoutState {
+    let st = LayoutState.new(s.config.keyboard.clone())
+    st.active = if s.kbd_active < st.layouts.len() { s.kbd_active } else { 0 }
+    st
+}
+
+fn apply_layout_effects(mut s: CoreState, st: LayoutState) -> Vec<Effect> {
+    s.kbd_active = st.active
+    [.SetKeyboardLayout { plan: layout_plan(st) }]
+}
+
+fn next_keyboard_layout(mut s: CoreState) -> Vec<Effect> {
+    let st = keyboard_layout_state(s.clone())
+    if st.layouts.len() < 2 { return [] }
+    apply_layout_effects(mut s, st.cycle_next())
+}
+
+fn prev_keyboard_layout(mut s: CoreState) -> Vec<Effect> {
+    let st = keyboard_layout_state(s.clone())
+    if st.layouts.len() < 2 { return [] }
+    apply_layout_effects(mut s, st.cycle_prev())
+}
+
+fn set_keyboard_layout_by_name(mut s: CoreState, arg: str) -> Vec<Effect> {
+    let st = keyboard_layout_state(s.clone())
+    if st.set_by_name(arg) { apply_layout_effects(mut s, st) } else { [] }
+}
+
+fn warp_focus(mut s: CoreState) -> Vec<Effect> {
+    let win = match CoreState.selected_window(s) {
+        .Some(w) => w,
+        .None => return [],
+    };
+    // Rust warp_to_focus -> warp_cursor_to_client: skip when the pointer is
+    // already inside the client's total rect or on the bar; unknown pointer
+    // does not warp.
+    match warp_target_for_client_state(s.clone(), win, s.pointer_pos) {
+        .Some(p) => [.WarpPointer { x: p.x, y: p.y }],
+        .None => [],
+    }
+}
+
+/// How a client crosses to the target monitor (Rust
+/// `tags/send_mon_impl.rs::SendToMonitorStrategy`): floating windows keep
+/// their relative position on the new output; every other client is derived
+/// and re-placed by the tiling layout.
+@derive(std.Eq, std.Show, std.Copy)
+pub enum SendToMonitorStrategy {
+    FloatingProportional,
+    DirectTransfer,
+}
+
+@derive(std.Eq, std.Show, std.Copy)
+pub struct SendToMonitorPlan {
+    pub win: u32,
+    pub target_id: u64,
+    pub strategy: SendToMonitorStrategy,
+}
+
+/// Pure planner for monitor transfer: the selected monitor's selected window
+/// chooses FloatingProportional when floating, DirectTransfer otherwise, and
+/// the destination comes from `Model.id_in_direction` (spatial order, wrap).
+pub fn plan_send_to_monitor(m: Model, dir: MonitorDirection) -> Option<SendToMonitorPlan> {
+    if m.monitors.len() <= 1 { return Option<SendToMonitorPlan>.None }
+    let selected_id = m.selected_mon
+    let mi = match Model.monitor_index(m, selected_id) { .Some(i) => i, .None => return Option<SendToMonitorPlan>.None }
+    let monitor = match m.monitors.get_cloned(mi) { .Some(x) => x, .None => return Option<SendToMonitorPlan>.None }
+    let win = match monitor.selected { .Some(w) => w, .None => return Option<SendToMonitorPlan>.None }
+    let ci = match Monitor.client_index(monitor.clone(), win) { .Some(i) => i, .None => return Option<SendToMonitorPlan>.None }
+    let client = match monitor.clients.get_cloned(ci) { .Some(c) => c, .None => return Option<SendToMonitorPlan>.None }
+    let strategy = if client.mode.placement == .Floating {
+        SendToMonitorStrategy.FloatingProportional
+    } else {
+        SendToMonitorStrategy.DirectTransfer
+    }
+    let target_id = match Model.id_in_direction(m, selected_id, dir) {
+        .Some(id) => id,
+        .None => return Option<SendToMonitorPlan>.None,
+    }
+    Option<SendToMonitorPlan>.Some(SendToMonitorPlan { win, target_id, strategy })
+}
+
+/// Move the client within its monitor's persistent z-order to the top.
+fn raise_client_z_order(mut s: CoreState, win: u32) {
+    let (mi, _) = match Model.client_location(s.model.clone(), win) { .Some(v) => v, .None => return }
+    let monitor = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return }
+    monitor.raise_client(win)
+    s.model.monitors = monitors_replace_at(std.mem.take(mut s.model.monitors), mi, monitor)
+}
+
+fn send_to_monitor(mut s: CoreState, dir: MonitorDirection, follow: bool) -> Vec<Effect> {
+    let plan = match plan_send_to_monitor(s.model.clone(), dir) {
+        .Some(p) => p,
+        .None => return [],
+    }
+    let win = plan.win
+    let target = plan.target_id
+    let selected_mon_before = s.model.selected_mon
+    let previous_focus = CoreState.selected_window(s)
+    let effects: Vec<Effect> = []
+
+    // FloatingProportional snapshots the source fraction and target geometry
+    // before ownership moves (Rust transfer_floating_to_monitor).
+    let xfact: f64 = 0.0
+    let yfact: f64 = 0.0
+    let tgt_monitor_x: i32 = 0
+    let tgt_monitor_y: i32 = 0
+    let tgt_work_w: i32 = 0
+    let tgt_work_h: i32 = 0
+    let proportional = plan.strategy == SendToMonitorStrategy.FloatingProportional
+    if proportional {
+        let (mi, ci) = match Model.client_location(s.model.clone(), win) { .Some(v) => v, .None => return [] }
+        let src_mon = match s.model.monitors.get_cloned(mi) { .Some(m) => m, .None => return [] }
+        let src_client = match src_mon.clients.get_cloned(ci) { .Some(c) => c, .None => return [] }
+        let src_work = Monitor.work_rect(src_mon.clone())
+        let src_x = src_client.geo.x
+        let src_y = src_client.geo.y
+        xfact = if src_work.w > 0i32 {
+            (src_x - src_mon.rect.x).to_f64() / src_work.w.to_f64()
+        } else { 0.0 }
+        yfact = if src_work.h > 0i32 {
+            (src_y - src_mon.rect.y).to_f64() / src_work.h.to_f64()
+        } else { 0.0 }
+        let ti = match Model.monitor_index(s.model.clone(), target) { .Some(i) => i, .None => return [] }
+        let tgt = match s.model.monitors.get_cloned(ti) { .Some(m) => m, .None => return [] }
+        let tgt_work = Monitor.work_rect(tgt.clone())
+        tgt_monitor_x = tgt.rect.x
+        tgt_monitor_y = tgt.rect.y
+        tgt_work_w = tgt_work.w
+        tgt_work_h = tgt_work.h
+    }
+
+    let outcome = match Model.move_client_to_monitor(mut s.model, win, target) {
+        .Some(o) => o,
+        .None => return [],
+    }
+    if proportional {
+        // Apply the proportional position on the new monitor and record it as
+        // the saved floating geometry (Rust record_client_geometry).
+        match Model.client_location(s.model.clone(), win) {
+            .Some((mi, ci)) => match s.model.monitors.get_cloned(mi) {
+                .Some(monitor) => match monitor.clients.get_cloned(ci) {
+                    .Some(c) => {
+                        let rect = Rect {
+                            x: tgt_monitor_x + (tgt_work_w.to_f64() * xfact).to_i32(),
+                            y: tgt_monitor_y + (tgt_work_h.to_f64() * yfact).to_i32(),
+                            ..c.geo
+                        }
+                        Client.update_geometry(mut c, rect)
+                        let work = Monitor.work_rect(monitor.clone())
+                        if ClientMode.is_normal_floating(c.mode) && c.snap == .None {
+                            Client.save_floating_geometry(mut c, rect, work)
+                        }
+                        let _ = Model.update_client_at(
+                            mut s.model, mi, ci, move c,
+                        )
+                    }
+                    .None => {}
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+
+    // Rust transfer_client(TransferFocus::Preserve): when the selected
+    // window leaves the selected monitor, resolve a replacement there.
+    if selected_mon_before == outcome.source_monitor && outcome.was_selected {
+        let source_mon = s.model.selected_mon
+        for e in focus_resolve_commit_previous(
+            mut s, source_mon, previous_focus, Option<u32>.None,
+        ).view_of() {
+            effects.push(e.clone())
+        }
+    }
+    if proportional {
+        // Raise so the moved floating window is immediately visible on the
+        // new monitor and stays on top of its layer (Rust raise_client runs
+        // after the transfer's focus preserve).
+        raise_client_z_order(mut s, win)
+        for e in z_order_sync_effects(s.model.clone()).view_of() {
+            effects.push(e.clone())
+        }
+    }
+    if follow {
+        let previous_after_send = CoreState.selected_window(s)
+        s.model.selected_mon = target
+        for e in focus_resolve_commit_previous(
+            mut s, target, previous_after_send, Option<u32>.Some(win),
+        ).view_of() {
+            effects.push(e.clone())
+        }
+        // follow_mon raises the moved client and calls warp_cursor_to_client
+        // (Rust move_to_monitor_and_follow): keep the pointer when it is
+        // already inside the moved window or on the bar.
+        raise_client_z_order(mut s, win)
+        for e in z_order_sync_effects(s.model.clone()).view_of() {
+            effects.push(e.clone())
+        }
+        match warp_target_for_client_state(s.clone(), win, s.pointer_pos) {
+            .Some(p) => effects.push(.WarpPointer { x: p.x, y: p.y }),
+            .None => {}
+        }
+    }
+    effects
+}
