@@ -2394,6 +2394,7 @@ static const struct wl_data_source_listener mt_td_src_listener = {
 };
 
 typedef struct MtDndTarget {
+    struct wl_data_offer *offer;
     struct wl_surface *entered;
     int enters;
     int leaves;
@@ -2424,6 +2425,7 @@ static void mt_td_dd_enter(void *data, struct wl_data_device *dd, uint32_t seria
     (void)dd; (void)serial; (void)x; (void)y; (void)offer;
     MtDndTarget *t = data;
     t->entered = surface;
+    t->offer = offer;
     t->enters++;
 }
 static void mt_td_dd_leave(void *data, struct wl_data_device *dd) {
@@ -2634,6 +2636,12 @@ int32_t wmwl_test_toplevel_drag(uint64_t handle) {
     WmwlSurface *sa1 = surface_by_id(h, a1.win);
     if (sa1 == NULL || sa1->sx != 140 || sa1->sy != 130) goto out;
     if (target.enters == 0 || target.entered != bt.surface) goto out;
+    /* The target may destroy its offer before the next motion or drop. */
+    if (!target.offer) goto out;
+    wl_data_offer_destroy(target.offer);
+    target.offer = NULL;
+    mt_pump(&b, 4);
+    if (wl_display_get_error(b.display) != 0) goto out;
 
     /* Unmapping the attached toplevel auto-detaches it, so attaching the
      * second toplevel succeeds and it follows the pointer with its offset. */

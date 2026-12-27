@@ -1169,10 +1169,8 @@ struct WmwlHost {
     WmwlDataSource *selection_source;
     WmwlDataSource *primary_source;
     WmwlDataSource *drag_source;
-    WmwlSurface *drag_origin;
     WmwlSurface *drag_focus;
     int drag_active;
-    uint32_t drag_serial;
     /* Blood WM handshake for xdg-toplevel-drag managed windows. */
     int toplevel_drag_wm_enabled;
     char *wm_clip_mime;
@@ -1968,6 +1966,7 @@ void wm_selection_clear(WmwlHost *h);
 void selection_focus_update(WmwlHost *h);
 void selection_broadcast(WmwlHost *h, int primary, struct wl_client *except);
 void drag_motion(WmwlHost *h);
+void drag_offer_end(WmwlHost *h, int dropped);
 void drag_drop(WmwlHost *h);
 uint64_t wmwl_test_selection_owner_step(uint32_t owner, uint32_t ev, uint32_t primary);
 uint64_t wmwl_test_selection_owner_step_fallback(uint32_t owner, uint32_t ev, uint32_t primary);

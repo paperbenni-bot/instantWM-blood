@@ -315,8 +315,7 @@ static void surface_free(WmwlSurface *s) {
     if (h->open && h->display != NULL) popup_dismiss_tree(h, s);
     focus_clear_if(h, s);
     if (h->lock_focus == s) h->lock_focus = NULL;
-    if (h->drag_focus == s) h->drag_focus = NULL;
-    if (h->drag_origin == s) h->drag_origin = NULL;
+    if (h->drag_focus == s) { drag_offer_end(h, 0); h->drag_focus = NULL; }
     input_region_free(&s->input_rects, &s->input_count);
     input_region_free(&s->input_pending_rects, &s->input_pending_count);
     s->input_pending = 0;

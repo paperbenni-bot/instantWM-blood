@@ -636,6 +636,7 @@ static void session_lock_enter(WmwlHost *h) {
             if (h->drag_source->primary) zwp_primary_selection_source_v1_send_cancelled(h->drag_source->resource);
             else wl_data_source_send_cancelled(h->drag_source->resource);
         }
+        drag_offer_end(h, 0);
         h->drag_active = 0;
         h->drag_source = NULL;
         h->drag_focus = NULL;

@@ -47,7 +47,7 @@ void wmwl_set_selection_hooks(WmwlSelectionStepFn step, WmwlSelectionOwnerFn own
  * the owner (fd passing through the source's send event) or writes the WM's
  * stored bytes directly.
  *
- * Drag-and-drop is basic: the source, origin surface and a per-motion target
+ * Drag-and-drop is basic: the source and a per-motion target
  * are tracked, enter/motion/drop/leave are delivered, and the source receives
  * dnd_drop_performed/dnd_finished (or cancelled). The drag icon surface is
  * accepted but not composited yet.
@@ -57,7 +57,6 @@ void wmwl_set_selection_hooks(WmwlSelectionStepFn step, WmwlSelectionOwnerFn own
 typedef struct WmwlDataDevice {
     struct wl_resource *resource;
     struct wl_list link;
-    struct wl_resource *drag_offer;
     int focused;
     int kind;   /* WM_DATA_* */
 } WmwlDataDevice;
@@ -69,6 +68,7 @@ typedef struct WmwlDataOffer {
     int wm_owned;
     int primary;
     int dnd;
+    int in_flight;
     int kind;                 /* WM_DATA_*: which offer interface this is */
 } WmwlDataOffer;
 
@@ -497,19 +497,15 @@ static void data_source_resource_destroy(struct wl_resource *res) {
             if ((flags & WLSEL_ACT_BROADCAST) != 0u)
                 selection_broadcast(&g_host, 1, NULL);
         }
-        if (g_host.drag_source == src) {
-            g_host.drag_source = NULL;
-            g_host.drag_active = 0;
-            g_host.drag_focus = NULL;
-        }
     } else {
         if (g_host.selection_source == src) g_host.selection_source = NULL;
         if (g_host.primary_source == src) g_host.primary_source = NULL;
-        if (g_host.drag_source == src) {
-            g_host.drag_source = NULL;
-            g_host.drag_active = 0;
-            g_host.drag_focus = NULL;
-        }
+    }
+    if (g_host.drag_source == src) {
+        drag_offer_end(&g_host, 0);
+        g_host.drag_source = NULL;
+        g_host.drag_active = 0;
+        g_host.drag_focus = NULL;
     }
     toplevel_drag_source_gone(src);
     if (src->kind == WM_DATA_WL) g_host.xwl.sel_push_wayland = 1;
@@ -526,13 +522,12 @@ static void data_device_start_drag(struct wl_client *client, struct wl_resource 
     (void)client; (void)res; (void)icon;
     WmwlHost *h = &g_host;
     if (h->drag_active) return;
-    WmwlSurface *origin_s = origin != NULL ? wl_resource_get_user_data(origin) : NULL;
+    (void)origin;
     WmwlDataSource *src = source != NULL ? wl_resource_get_user_data(source) : NULL;
     h->drag_active = 1;
     h->drag_source = src;
-    h->drag_origin = origin_s;
     h->drag_focus = NULL;
-    h->drag_serial = serial;
+    (void)serial;
     toplevel_drag_drag_started(h, src);
     NESTED_DEBUG("drag start serial=%u source=%p\n", serial, (void *)src);
 }
@@ -596,21 +591,33 @@ static WmwlDataDevice *device_for_client(WmwlHost *h, struct wl_client *cl) {
     if (cl == NULL) return NULL;
     WmwlDataDevice *dev;
     wl_list_for_each(dev, &h->data_devices, link) {
-        if (wl_resource_get_client(dev->resource) == cl) return dev;
+        if (dev->kind == WM_DATA_WL && wl_resource_get_client(dev->resource) == cl) return dev;
     }
     return NULL;
 }
 
-static void drag_offer_create(WmwlHost *h, WmwlDataDevice *dev) {
+/* The recipient owns the offer resource. A leave revokes access, while
+ * a successful drop allows the recipient to receive data asynchronously. */
+void drag_offer_end(WmwlHost *h, int dropped) {
+    WmwlDataOffer *off;
+    wl_list_for_each(off, &h->offers, link) {
+        if (!off->in_flight) continue;
+        off->in_flight = 0;
+        if (!dropped) off->source = NULL;
+    }
+}
+
+static struct wl_resource *drag_offer_create(WmwlHost *h, WmwlDataDevice *dev) {
     struct wl_client *cl = wl_resource_get_client(dev->resource);
     struct wl_resource *offer_res = wl_resource_create(cl, &wl_data_offer_interface,
                                                       wl_resource_get_version(dev->resource), 0);
-    if (offer_res == NULL) { wl_client_post_no_memory(cl); return; }
+    if (offer_res == NULL) { wl_client_post_no_memory(cl); return NULL; }
     WmwlDataOffer *off = calloc(1, sizeof *off);
-    if (off == NULL) { wl_resource_destroy(offer_res); wl_client_post_no_memory(cl); return; }
+    if (off == NULL) { wl_resource_destroy(offer_res); wl_client_post_no_memory(cl); return NULL; }
     off->resource = offer_res;
     off->source = h->drag_source;
     off->dnd = 1;
+    off->in_flight = 1;
     wl_list_insert(&h->offers, &off->link);
     wl_resource_set_implementation(offer_res, &data_offer_impl, off, data_offer_resource_destroy);
     wl_data_device_send_data_offer(dev->resource, offer_res);
@@ -620,7 +627,7 @@ static void drag_offer_create(WmwlHost *h, WmwlDataDevice *dev) {
             wl_data_offer_send_source_actions(offer_res, h->drag_source->actions);
         }
     }
-    dev->drag_offer = offer_res;
+    return offer_res;
 }
 
 /* --- DnD focus/drop model hooks (backend/selection.blood) --- */
@@ -691,7 +698,7 @@ void drag_motion(WmwlHost *h) {
     uint32_t next_id = (uint32_t)(step & 0xFFFFFFFFu);
     if ((acts & DND_ACT_MOTION) != 0u && under != NULL) {
         WmwlDataDevice *dev = device_for_client(h, surface_client(under));
-        if (dev != NULL && dev->drag_offer != NULL) {
+        if (dev != NULL) {
             wl_data_device_send_motion(dev->resource, now_ms(),
                                        wl_fixed_from_double(h->pointer_x - under->sx),
                                        wl_fixed_from_double(h->pointer_y - under->sy));
@@ -699,10 +706,10 @@ void drag_motion(WmwlHost *h) {
         return;
     }
     if ((acts & DND_ACT_LEAVE) != 0u && h->drag_focus != NULL) {
+        drag_offer_end(h, 0);
         WmwlDataDevice *old = device_for_client(h, surface_client(h->drag_focus));
         if (old != NULL) {
             wl_data_device_send_leave(old->resource);
-            if (old->drag_offer != NULL) { wl_resource_destroy(old->drag_offer); old->drag_offer = NULL; }
         }
     }
     h->drag_focus = next_id != 0u ? surface_by_id(h, next_id) : NULL;
@@ -710,12 +717,13 @@ void drag_motion(WmwlHost *h) {
     WmwlSurface *target = h->drag_focus;
     WmwlDataDevice *dev = device_for_client(h, surface_client(target));
     if (dev == NULL) return;
-    drag_offer_create(h, dev);
+    struct wl_resource *offer = drag_offer_create(h, dev);
+    if (!offer) return;
     uint32_t serial = wl_display_next_serial(h->display);
     wl_data_device_send_enter(dev->resource, serial, target->resource,
                               wl_fixed_from_double(h->pointer_x - target->sx),
                               wl_fixed_from_double(h->pointer_y - target->sy),
-                              dev->drag_offer);
+                              offer);
     if (h->drag_source != NULL && h->drag_source->mime_count > 0 && h->drag_source->resource != NULL) {
         wl_data_source_send_target(h->drag_source->resource, h->drag_source->mimes[0]);
     }
@@ -745,8 +753,8 @@ void drag_drop(WmwlHost *h) {
     }
     if ((acts & DND_DROP_LEAVE) != 0u && dev != NULL) {
         wl_data_device_send_leave(dev->resource);
-        if (dev->drag_offer != NULL) { wl_resource_destroy(dev->drag_offer); dev->drag_offer = NULL; }
     }
+    drag_offer_end(h, (acts & DND_DROP_SEND_DROP) != 0u);
     toplevel_drag_drag_ended(h, src);
     h->drag_active = 0;
     h->drag_source = NULL;
