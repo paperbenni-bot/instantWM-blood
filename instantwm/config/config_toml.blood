@@ -575,8 +575,11 @@ fn apply_hooks(entries: Vec<toml.Entry>, mut cfg: EffectiveConfig, mut errors: V
                         } else {
                             match table_get(fields.clone(), "action") {
                                 .Some(av) => match decode_action(av.clone()) {
-                                    .Some(a) => hooks.push(Hook { event, monitor: get_str(fields, "monitor"), action: a }),
-                                    .None => errors.push("invalid hook action"),
+                                    .Ok(a) => match a {
+                                        .None => errors.push("hooks[${idx}]: 'none' is not an executable action"),
+                                        other => hooks.push(Hook { event, monitor: get_str(fields, "monitor"), action: other }),
+                                    },
+                                    .Err(msg) => errors.push("hooks[${idx}]: ${msg}"),
                                 },
                                 .None => errors.push("hook missing action"),
                             }
@@ -622,26 +625,29 @@ fn apply_tablet_buttons(entries: Vec<toml.Entry>, mut cfg: EffectiveConfig, mut 
                             }
                             .None => true,
                         }
-                        let action: Option<KeyAction> = match table_get(fields, "action") {
+                        let action: Result<KeyAction, str> = match table_get(fields, "action") {
                             .Some(av) => decode_action(av),
-                            .None => Option<KeyAction>.None,
+                            .None => Result.Err("missing action".clone()),
                         }
                         match action {
-                            .Some(a) => match button {
-                                .Some(b) => {
-                                    let dup = false
-                                    for t in cfg.tablet_buttons.view_of() {
-                                        if t.button == b && t.device == device { dup = true }
+                            .Ok(a) => match a {
+                                .None => errors.push("tablet_buttons[${idx}]: 'none' is not an executable action"),
+                                other => match button {
+                                    .Some(b) => {
+                                        let dup = false
+                                        for t in cfg.tablet_buttons.view_of() {
+                                            if t.button == b && t.device == device { dup = true }
+                                        }
+                                        if dup {
+                                            errors.push("tablet_buttons[${idx}]: duplicate binding for this button and device")
+                                        } else if device_ok {
+                                            cfg.tablet_buttons.push(TabletButtonCfg { button: b, device, action: other })
+                                        }
                                     }
-                                    if dup {
-                                        errors.push("tablet_buttons[${idx}]: duplicate binding for this button and device")
-                                    } else if device_ok {
-                                        cfg.tablet_buttons.push(TabletButtonCfg { button: b, device, action: a })
-                                    }
-                                }
-                                .None => {}
+                                    .None => {}
+                                },
                             },
-                            .None => errors.push("tablet_buttons[${idx}]: missing or invalid action"),
+                            .Err(msg) => errors.push("tablet_buttons[${idx}]: ${msg}"),
                         }
                     }
                     .None => errors.push("tablet_buttons[${idx}] must be a table"),
@@ -1093,62 +1099,150 @@ pub fn parse_config_with_includes(
 // Keybind decoding
 // ---------------------------------------------------------------------------
 
-pub fn decode_action(v: toml.Value) -> Option<KeyAction> {
+/// One structured-action table value: string, integer or boolean becomes one
+/// argument. Matches Rust `compile_structured_action` value coercion.
+fn action_arg_text(name: str, v: toml.Value) -> Result<str, str> {
     match v {
-        .Str { v } => parse_action_spec(v.clone()),
+        .Str { v } => Result.Ok(v.clone()),
+        .Int { v } => Result.Ok("${v}"),
+        .Bool { v } => Result.Ok("${v}"),
+        _ => Result.Err("action '${name}' expects a string, integer, boolean, or array of those values"),
+    }
+}
+
+/// Arguments from one structured-action value: an array maps each item with
+/// `action_arg_text`; a scalar is one argument.
+fn action_table_args(name: str, v: toml.Value) -> Result<Vec<str>, str> {
+    match v {
         .Array { items } => {
-            if items.is_empty() { return .None }
-            let first = value_str(items[0].clone()) ?? ""
+            let args: Vec<str> = []
+            for item in items.view_of() {
+                match action_arg_text(name.clone(), item.clone()) {
+                    .Ok(s) => args.push(s),
+                    .Err(msg) => return Result.Err(msg),
+                }
+            }
+            Result.Ok(args)
+        }
+        other => match action_arg_text(name, other) {
+            .Ok(s) => Result.Ok([s]),
+            .Err(msg) => Result.Err(msg),
+        },
+    }
+}
+
+/// Parse a string action spec and validate its named action and arguments.
+/// `"none"` stays `KeyAction.None` so keybind/button tables can unbind.
+fn decode_action_spec_text(spec: str) -> Result<KeyAction, str> {
+    match parse_action_spec(spec.clone()) {
+        .Some(.Named(call)) => match parse_named_action_checked(call.name.clone(), call.args.clone()) {
+            .Ok(checked) => Result.Ok(.Named(checked)),
+            .Err(msg) => Result.Err(msg),
+        },
+        .Some(a) => Result.Ok(a),
+        .None => Result.Err("invalid action '${spec}'"),
+    }
+}
+
+/// Decode one step of a `sequence`; `none` is not executable.
+fn decode_action_step(v: toml.Value) -> Result<KeyAction, str> {
+    match decode_action(v) {
+        .Ok(a) => match a {
+            .None => Result.Err("'none' is not an executable action"),
+            other => Result.Ok(other),
+        },
+        .Err(msg) => Result.Err(msg),
+    }
+}
+
+/// Decode a TOML action value. Mirrors Rust `ActionSpec` / `compile_action`:
+/// a string spec, an array of name and arguments, or a one-key table whose
+/// value is a string, integer, boolean, or an array of those (`{ spawn = ["kitty"] }`).
+/// A `sequence` accepts an array of nested actions. Named actions and their
+/// arguments are validated; invalid values return an error.
+pub fn decode_action(v: toml.Value) -> Result<KeyAction, str> {
+    match v {
+        .Str { v } => decode_action_spec_text(v),
+        .Array { items } => {
+            if items.is_empty() { return Result.Err("action must not be empty") }
+            let first = match value_str(items[0].clone()) {
+                .Some(s) => s,
+                .None => return Result.Err("action name must be a string"),
+            }
+            if first.is_empty() { return Result.Err("action must not be empty") }
             let rest: Vec<str> = []
             let i: u64 = 1
             while i < items.len() {
-                match value_str(items[i].clone()) {
-                    .Some(s) => rest.push(s),
+                let s = match value_str(items[i].clone()) {
+                    .Some(x) => x,
                     .None => match value_int(items[i].clone()) {
-                        .Some(n) => rest.push("${n}"),
-                        .None => {}
+                        .Some(n) => "${n}",
+                        .None => match value_bool(items[i].clone()) {
+                            .Some(b) => "${b}",
+                            .None => return Result.Err("action '${first}' expects a string, integer, boolean, or array of those values"),
+                        },
                     },
                 }
+                rest.push(s)
                 i += 1
             }
             match first {
                 "sequence" => {
                     let parts: Vec<KeyAction> = []
                     for r in rest.view_of() {
-                        match parse_action_spec(r.clone()) {
-                            .Some(a) => parts.push(a),
-                            .None => return .None,
+                        match decode_action_spec_text(r.clone()) {
+                            .Ok(a) => match a {
+                                .None => return Result.Err("'none' is not an executable action"),
+                                other => parts.push(other),
+                            },
+                            .Err(msg) => return Result.Err(msg),
                         }
                     }
-                    if parts.is_empty() { .None } else { .Some(.Sequence(parts)) }
+                    if parts.is_empty() { Result.Err("'sequence' must contain at least one action") }
+                    else { Result.Ok(.Sequence(parts)) }
                 }
                 _ => {
                     if rest.is_empty() {
-                        parse_action_spec(first)
+                        decode_action_spec_text(first)
                     } else {
-                        .Some(.Named(NamedCall { name: first, args: rest }))
+                        match parse_named_action_checked(first.clone(), rest) {
+                            .Ok(call) => Result.Ok(.Named(call)),
+                            .Err(msg) => Result.Err(msg),
+                        }
                     }
                 }
             }
         }
         .Table { entries } => {
             // single-key table: { set_layout = "grid" }
-            if entries.len() != 1 { return .None }
+            if entries.len() != 1 { return Result.Err("an action table must contain exactly one action") }
             let e = entries[0].clone()
-            let arg: Vec<str> = match value_str(e.value.clone()) {
-                .Some(s) => [s],
-                .None => match value_int(e.value) {
-                    .Some(n) => ["${n}"],
-                    .None => [],
-                },
-            }
-            if arg.is_empty() {
-                parse_action_spec(e.key.clone())
+            if e.key == "sequence" {
+                match e.value.clone() {
+                    .Array { items } => {
+                        if items.is_empty() { return Result.Err("'sequence' must contain at least one action") }
+                        let parts: Vec<KeyAction> = []
+                        for it in items.view_of() {
+                            match decode_action_step(it.clone()) {
+                                .Ok(a) => parts.push(a),
+                                .Err(msg) => return Result.Err("invalid action in sequence: ${msg}"),
+                            }
+                        }
+                        Result.Ok(.Sequence(parts))
+                    }
+                    _ => Result.Err("'sequence' must be an array of actions"),
+                }
             } else {
-                .Some(.Named(NamedCall { name: e.key.clone(), args: arg }))
+                match action_table_args(e.key.clone(), e.value.clone()) {
+                    .Ok(args) => match parse_named_action_checked(e.key.clone(), args) {
+                        .Ok(call) => Result.Ok(.Named(call)),
+                        .Err(msg) => Result.Err(msg),
+                    },
+                    .Err(msg) => Result.Err(msg),
+                }
             }
         }
-        _ => .None,
+        _ => Result.Err("action must be a string, an array of strings, or a table"),
     }
 }
 
@@ -1180,19 +1274,19 @@ pub fn decode_keybind_array(items: Vec<toml.Value>, mut errors: Vec<str>) -> Vec
                         0
                     }
                 }
-                let action: Option<KeyAction> = match table_get(fields.clone(), "action") {
+                let action: Result<KeyAction, str> = match table_get(fields.clone(), "action") {
                     .Some(av) => decode_action(av),
-                    .None => Option<KeyAction>.None,
+                    .None => Result.Err("missing action".clone()),
                 }
                 match action {
-                    .Some(a) => {
+                    .Ok(a) => {
                         if !bad_mod && key_ok && keysym != 0 {
                             out.push(Keybind { mods, keysym, action: a, origin: .User })
                         }
                     }
-                    .None => {
+                    .Err(msg) => {
                         if key_ok {
-                            errors.push("keybinds[${idx}]: missing or invalid action")
+                            errors.push("keybinds[${idx}] (key '${key}'): ${msg}")
                         }
                     }
                 }
@@ -1260,17 +1354,17 @@ pub fn decode_button_array(items: Vec<toml.Value>, mut errors: Vec<str>) -> Vec<
                         }
                     },
                 }
-                let action: Option<KeyAction> = match table_get(fields, "action") {
+                let action: Result<KeyAction, str> = match table_get(fields, "action") {
                     .Some(av) => decode_action(av),
-                    .None => Option<KeyAction>.None,
+                    .None => Result.Err("missing action".clone()),
                 }
                 match (target, button, action) {
-                    (.Some(t), .Some(b), .Some(a)) => {
+                    (.Some(t), .Some(b), .Ok(a)) => {
                         if !bad_mod {
                             out.push(ButtonBinding { target: t, mods, button: b, action: a, origin: .User })
                         }
                     }
-                    (_, _, .None) => errors.push("buttons[${idx}]: missing or invalid action"),
+                    (_, _, .Err(msg)) => errors.push("buttons[${idx}]: ${msg}"),
                     _ => {}
                 }
             }
