@@ -2386,7 +2386,7 @@ void host_axis_set_relative(WmwlHost *h, uint32_t axis, uint32_t direction);
 void host_axis_frame(WmwlHost *h);
 int32_t wmwl_set_scroll_factor(uint64_t handle, int32_t factor_x10000);
 
-/* --- wayland_dmabuf.c: linux-dmabuf import/feedback and explicit sync --- */
+/* --- backend/dmabuf_host.blood: linux-dmabuf/wl_drm import and explicit sync --- */
 void dmabuf_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void wl_drm_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void wl_drm_register_with_device(WmwlHost *h, const char *device);
@@ -2409,6 +2409,7 @@ int32_t wmwl_test_egl_client_init(uint64_t handle);
 void dmabuf_probe(WmwlHost *h);
 void dmabuf_register(WmwlHost *h);
 void dmabuf_register_for_card(WmwlHost *h, int card_fd, const char *card_path);
+void dmabuf_teardown(WmwlHost *h);
 void syncobj_init(WmwlHost *h);
 void syncobj_teardown(WmwlHost *h);
 int32_t wmwl_test_dmabuf(uint64_t handle);

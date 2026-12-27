@@ -861,6 +861,7 @@ static void display_teardown(WmwlHost *h) {
     gestures_teardown(h);
     tablet_teardown(h);
     text_input_teardown(h);
+    dmabuf_teardown(h);
 }
 
 /* ------------------------------------------------------------------------- */
