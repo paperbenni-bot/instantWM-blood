@@ -18,10 +18,8 @@
 #define GAMMA_RAMP_SIZE 256u
 #define GAMMA_TABLE_COUNT (3u * GAMMA_RAMP_SIZE)
 
-typedef struct GammaControl {
-    struct wl_resource *resource;
-    int valid;
-} GammaControl;
+extern void wmwl_gamma_set(struct wl_client *, struct wl_resource *, int32_t);
+extern void wmwl_gamma_identity(uint16_t *, size_t);
 
 typedef struct GammaState {
     WmwlHost *host;
@@ -35,10 +33,7 @@ typedef struct GammaState {
 static GammaState g_gamma;
 
 static void gamma_identity(GammaState *g) {
-    for (uint32_t c = 0; c < 3u; c++) {
-        for (uint32_t i = 0; i < GAMMA_RAMP_SIZE; i++)
-            g->table[c][i] = (uint16_t)(i * 257u);
-    }
+    wmwl_gamma_identity(&g->table[0][0], GAMMA_TABLE_COUNT);
     g->active = 0;
     g->generation++;
 }
@@ -59,57 +54,38 @@ static void gamma_control_destroy_req(struct wl_client *client, struct wl_resour
 }
 
 static void gamma_control_resource_destroy(struct wl_resource *res) {
-    GammaControl *gc = wl_resource_get_user_data(res);
-    WmwlHost *h = g_gamma.host;
-    if (gc == NULL) return;
-    if (g_gamma.control_res == res) {
-        g_gamma.control_res = NULL;
-        if (g_gamma.active) {
-            gamma_identity(&g_gamma);
-            if (h != NULL) mark_dirty(h);
-        }
+    if (g_gamma.control_res != res) return;
+    g_gamma.control_res = NULL;
+    if (g_gamma.active) {
+        gamma_identity(&g_gamma);
+        if (g_gamma.host) mark_dirty(g_gamma.host);
     }
-    free(gc);
 }
 
-static void gamma_control_set_gamma(struct wl_client *client, struct wl_resource *res, int32_t fd) {
-    (void)client;
-    GammaControl *gc = wl_resource_get_user_data(res);
-    WmwlHost *h = g_gamma.host;
-    if (gc == NULL || !gc->valid || g_gamma.control_res != res || h == NULL) {
-        if (fd >= 0) close(fd);
-        return;
-    }
-    size_t want = (size_t)GAMMA_TABLE_COUNT * sizeof(uint16_t);
+int32_t wmwl_gamma_owner(struct wl_resource *res) {
+    return g_gamma.host && g_gamma.control_res == res;
+}
+
+int64_t wmwl_gamma_size(int32_t fd) {
     struct stat st;
-    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < 0
-        || (size_t)st.st_size != want) {
-        if (fd >= 0) close(fd);
-        wl_resource_post_error(res, ZWLR_GAMMA_CONTROL_V1_ERROR_INVALID_GAMMA,
-                               "gamma table must be three ramps of gamma_size uint16");
-        return;
-    }
-    uint16_t table[3][GAMMA_RAMP_SIZE];
-    size_t got = 0;
-    while (got < want) {
-        ssize_t n = pread(fd, (uint8_t *)table + got, want - got, (off_t)got);
-        if (n <= 0) break;
-        got += (size_t)n;
-    }
-    close(fd);
-    if (got != want) {
-        wl_resource_post_error(res, ZWLR_GAMMA_CONTROL_V1_ERROR_INVALID_GAMMA,
-                               "could not read gamma table");
-        return;
-    }
-    memcpy(g_gamma.table, table, sizeof table);
+    return fstat(fd, &st) == 0 ? st.st_size : -1;
+}
+
+void wmwl_gamma_invalid(struct wl_resource *res) {
+    wl_resource_post_error(res, ZWLR_GAMMA_CONTROL_V1_ERROR_INVALID_GAMMA,
+                           "expected three complete gamma ramps");
+}
+
+void wmwl_gamma_publish(const uint8_t *table, size_t len) {
+    if (len != sizeof g_gamma.table) return;
+    memcpy(g_gamma.table, table, len);
     g_gamma.active = 1;
     g_gamma.generation++;
-    mark_dirty(h);
+    mark_dirty(g_gamma.host);
 }
 
 static const struct zwlr_gamma_control_v1_interface gamma_control_impl = {
-    .set_gamma = gamma_control_set_gamma,
+    .set_gamma = wmwl_gamma_set,
     .destroy = gamma_control_destroy_req,
 };
 
@@ -130,21 +106,11 @@ static void gamma_manager_get(struct wl_client *client, struct wl_resource *res,
     struct wl_resource *r = wl_resource_create(client, &zwlr_gamma_control_v1_interface,
                                               wl_resource_get_version(res), id);
     if (r == NULL) { wl_client_post_no_memory(client); return; }
-    GammaControl *gc = calloc(1, sizeof *gc);
-    if (gc == NULL) { wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
-    gc->resource = r;
-    wl_resource_set_implementation(r, &gamma_control_impl, gc, gamma_control_resource_destroy);
-    if (!gamma_output_valid(g_gamma.host, client, output)) {
-        gc->valid = 0;
+    wl_resource_set_implementation(r, &gamma_control_impl, NULL, gamma_control_resource_destroy);
+    if (g_gamma.control_res || !gamma_output_valid(g_gamma.host, client, output)) {
         zwlr_gamma_control_v1_send_failed(r);
         return;
     }
-    if (g_gamma.control_res != NULL) {
-        gc->valid = 0;
-        zwlr_gamma_control_v1_send_failed(r);
-        return;
-    }
-    gc->valid = 1;
     g_gamma.control_res = r;
     zwlr_gamma_control_v1_send_gamma_size(r, GAMMA_RAMP_SIZE);
 }

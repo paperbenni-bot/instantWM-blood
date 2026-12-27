@@ -1,0 +1,55 @@
+namespace instantwm
+
+// wl_resource references are borrowed during dispatch. A rejected control
+// never becomes the owner, even if the original control subsequently dies.
+@repr(transparent)
+struct GammaResource { priv raw: u64 }
+
+extern service GammaNative {
+    fn owner(r: GammaResource) -> i32 = "wmwl_gamma_owner"
+    fn size(fd: i32) -> i64 = "wmwl_gamma_size"
+    fn read(fd: i32, mut data: [u8], offset: i64) -> i64 fails { std.os.Errno } = "pread"
+    fn close(fd: i32) -> i32 = "close"
+    fn invalid(r: GammaResource) = "wmwl_gamma_invalid"
+    fn publish(data: [u8]) = "wmwl_gamma_publish"
+}
+
+@c_fn("wmwl_gamma_identity")
+pub fn gamma_identity_host(mut table: [u16]) {
+    let i = 0u64
+    while i < table.len() {
+        table[i] = ((i % 256u64) * 257u64).to_u16()
+        i += 1
+    }
+}
+
+fn gamma_read(fd: i32, mut table: [u8]) -> bool needs { GammaNative } {
+    if GammaNative.size(fd) != table.len().to_i64() { return false }
+    let at = 0u64
+    while at < table.len() {
+        let n = try { GammaNative.read(fd, mut table[at..], at.to_i64())? } catch {
+            std.os.Errno { code } => {
+                if code == 4 { continue } // EINTR
+                return false
+            },
+        }
+        if n <= 0 || n.to_u64() > table.len() - at { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+@c_fn("wmwl_gamma_set")
+pub fn gamma_set_host(_client: u64, r: GammaResource, fd: i32) {
+    provide { GammaNative } {
+        defer { if fd >= 0 { let _ = GammaNative.close(fd) } }
+        if GammaNative.owner(r) == 0 { return }
+        // Never expose a partial ramp to the renderer.
+        let table: [u8; 1536] = [0u8; 1536]
+        if fd < 0 || !gamma_read(fd, mut table) {
+            GammaNative.invalid(r)
+            return
+        }
+        GammaNative.publish(table)
+    }
+}
