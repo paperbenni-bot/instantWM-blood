@@ -4491,13 +4491,14 @@ int32_t wmwl_test_presentation_hide(uint64_t handle) {
      * hidden. Returning to the tag must link it exactly once. */
     if (h->xwl.win_count >= XWL_MAX_WINDOWS) goto out;
     XwlWindow *late = &h->xwl.wins[h->xwl.win_count++];
-    *late = (XwlWindow){ .id = mw.win, .managed = 1, .mapped = 1 };
-    int ok = wmwl_set_presented(handle, mw.win, 0) && late->presentation_hidden;
+    *late = (XwlWindow){ .id = mw.win, .policy = { .managed = 1, .mapped = 1 } };
+    int ok = wmwl_set_presented(handle, mw.win, 0) && late->policy.presentation_hidden;
     stack_remove(s);
     s->wm_mapped = 0;
     late->surface = s;
+    late->policy.associated = 1u;
     ok = ok && wmwl_set_presented(handle, mw.win, 1) && s->in_stack &&
-         wmwl_set_presented(handle, mw.win, 1) && !late->presentation_hidden;
+         wmwl_set_presented(handle, mw.win, 1) && !late->policy.presentation_hidden;
     h->xwl.win_count--;
     *late = (XwlWindow){0};
     if (!ok || wmwl_test_scene_window_at(handle, 60, 50) != mw.win) goto out;
@@ -4539,8 +4540,8 @@ static void commit_fill_snapshot(WmwlSurface *s, WmwlBuffer **tokens, WmwlCommit
     out->popup_listed = !wl_list_empty(&s->link_popup) ? 1u : 0u;
     out->layer_mapped = s->layer_mapped ? 1u : 0u;
     out->layer_configured = s->layer_configured ? 1u : 0u;
-    out->xwl_serial_valid = s->xwl_serial_valid ? 1u : 0u;
-    out->xwl_serial_pending_valid = s->xwl_serial_pending_valid ? 1u : 0u;
+    out->xwl_serial_valid = s->xwl_assoc.valid ? 1u : 0u;
+    out->xwl_serial_pending_valid = s->xwl_assoc.pending_valid ? 1u : 0u;
     out->has_geometry = s->has_geometry ? 1u : 0u;
     out->geo_x = s->geo_x;
     out->geo_y = s->geo_y;

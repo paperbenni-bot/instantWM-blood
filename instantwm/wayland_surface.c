@@ -315,6 +315,7 @@ static void subsurface_cache_write(WmwlSurface *s, const SubsurfaceCacheState *s
     s->sub_x = st->sub_x; s->sub_y = st->sub_y;
     s->sub_pending_x = st->sub_pending_x; s->sub_pending_y = st->sub_pending_y;
 }
+extern uint32_t wmwl_xwl_surface_commit_serial(XwlSurfaceAssocState *state);
 typedef struct WmwlFrameCallback {
     struct wl_list link;
     struct wl_resource *resource;
@@ -1368,10 +1369,7 @@ static void surface_commit_apply_now(WmwlSurface *s) {
 
     /* xwayland_shell serials are double-buffered: applying one may complete
      * the association with an X11 window. */
-    if (s->xwl_serial_pending_valid) {
-        s->xwl_serial = s->xwl_serial_pending;
-        s->xwl_serial_valid = 1;
-        s->xwl_serial_pending_valid = 0;
+    if ((wmwl_xwl_surface_commit_serial(&s->xwl_assoc) & XWL_SURF_SERIAL_ACT_COMMIT) != 0u) {
         xwl_surface_serial_committed(h, s);
     }
 

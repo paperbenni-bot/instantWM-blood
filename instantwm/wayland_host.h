@@ -500,6 +500,14 @@ struct WmwlSessionLock {
     int active;
 };
 
+/* Keep in sync with XwlSurfaceAssocState in backend/xwayland_xwm.blood. */
+typedef struct XwlSurfaceAssocState {
+    uint64_t serial;
+    uint64_t pending;
+    uint32_t valid;
+    uint32_t pending_valid;
+} XwlSurfaceAssocState;
+
 struct WmwlSurface {
     struct wl_resource *resource;
     WmwlHost *host;
@@ -676,10 +684,7 @@ struct WmwlSurface {
 
     /* xwayland_shell_v1 association: the serial is double-buffered (applied
      * on commit) and matched against WL_SURFACE_SERIAL on an X11 window. */
-    uint64_t xwl_serial;
-    uint64_t xwl_serial_pending;
-    int xwl_serial_valid;
-    int xwl_serial_pending_valid;
+    XwlSurfaceAssocState xwl_assoc;
     struct wl_resource *xwl_surface_res;
 
     /* protocol role objects owned by this surface */
@@ -991,27 +996,126 @@ typedef struct WmwlEwmhClient {
     uint32_t desktop;
 } WmwlEwmhClient;
 
+/* Action masks and policy records shared with backend/xwayland_xwm.blood. */
+#define XWL_WIN_ACT_NONE 0u
+#define XWL_WIN_ACT_SELECT_EVENTS (1u << 0)
+#define XWL_WIN_ACT_REFRESH_GEOMETRY (1u << 1)
+#define XWL_WIN_ACT_REFRESH_PROPS (1u << 2)
+#define XWL_WIN_ACT_ASSOCIATE (1u << 3)
+#define XWL_WIN_ACT_CONFIGURE_X (1u << 4)
+#define XWL_WIN_ACT_WM_STATE_WRITE (1u << 5)
+#define XWL_WIN_ACT_MAP_X (1u << 6)
+#define XWL_WIN_ACT_UNMAP_X (1u << 7)
+#define XWL_WIN_ACT_SURFACE_SHOW (1u << 8)
+#define XWL_WIN_ACT_SURFACE_PLACE (1u << 9)
+#define XWL_WIN_ACT_SURFACE_HIDE (1u << 10)
+#define XWL_WIN_ACT_OVERLAY_FOCUS (1u << 11)
+#define XWL_WIN_ACT_FOCUS (1u << 12)
+#define XWL_WIN_ACT_PUSH_EXPOSE (1u << 13)
+#define XWL_WIN_ACT_PUSH_MAP_REQUEST (1u << 14)
+#define XWL_WIN_ACT_PUSH_UNMAP_NOTIFY (1u << 15)
+#define XWL_WIN_ACT_PUSH_DESTROY_NOTIFY (1u << 16)
+#define XWL_WIN_ACT_PUSH_CONFIGURE_REQUEST (1u << 17)
+#define XWL_WIN_ACT_REMOVE (1u << 18)
+#define XWL_WIN_ACT_FLUSH (1u << 19)
+#define XWL_WIN_ACT_GRANT_CONFIGURE (1u << 20)
+#define XWL_WIN_ACT_CLEAR_SURFACE_ID (1u << 21)
+
+#define XWL_ASSOC_ACT_NONE 0u
+#define XWL_ASSOC_ACT_BIND (1u << 0)
+#define XWL_ASSOC_ACT_SET_SURFACE_ID (1u << 1)
+#define XWL_ASSOC_ACT_SHOW (1u << 2)
+#define XWL_ASSOC_ACT_PLACE (1u << 3)
+#define XWL_ASSOC_ACT_OVERLAY_FOCUS (1u << 4)
+
+#define XWL_SURF_SERIAL_ACT_NONE 0u
+#define XWL_SURF_SERIAL_ACT_COMMIT (1u << 0)
+#define XWL_SERIAL_ACT_NONE 0u
+#define XWL_SERIAL_ACT_LOOKUP_SURFACE (1u << 0)
+
+#define XWL_OVERLAY_ACT_NONE 0u
+#define XWL_OVERLAY_ACT_SET_KBD (1u << 0)
+#define XWL_OVERLAY_ACT_X_FOCUS (1u << 1)
+#define XWL_OVERLAY_ACT_KBD_UPDATE (1u << 2)
+#define XWL_OVERLAY_ACT_CLEAR_KBD (1u << 3)
+#define XWL_OVERLAY_ACT_X_FOCUS_NONE (1u << 4)
+#define XWL_OVERLAY_ACT_RESTORE_X_FOCUS (1u << 5)
+
+#define XWL_FOCUS_ACT_NONE 0u
+#define XWL_FOCUS_ACT_CLEAR_OVERLAY (1u << 0)
+#define XWL_FOCUS_ACT_FOCUS_SURFACE (1u << 1)
+#define XWL_FOCUS_ACT_SET_X_FOCUS (1u << 2)
+#define XWL_FOCUS_ACT_TAKE_FOCUS (1u << 3)
+#define XWL_FOCUS_ACT_ACTIVE_PROP (1u << 4)
+#define XWL_FOCUS_IN_ACT_NONE 0u
+#define XWL_FOCUS_IN_ACT_PUSH (1u << 0)
+
+#define XWL_PROP_ACT_NONE 0u
+#define XWL_PROP_ACT_ASSOCIATE 1u
+#define XWL_PROP_ACT_READ_WM_STATE 2u
+#define XWL_PROP_ACT_REFRESH 3u
+
+#define XWL_CLIP_ACT_NONE 0u
+#define XWL_CLIP_ACT_READ_X11 (1u << 0)
+#define XWL_CLIP_ACT_CLEAR_X11_OWNER (1u << 1)
+#define XWL_CLIP_ACT_SET_X11_OWNER_SELF (1u << 2)
+#define XWL_CLIP_ACT_CHECK_X11 (1u << 3)
+#define XWL_CLIP_ACT_PUSH_WAYLAND (1u << 4)
+
+/* Keep in sync with XwlWindowPolicy in backend/xwayland_xwm.blood. */
+typedef struct XwlWindowPolicy {
+    uint64_t serial;          /* WL_SURFACE_SERIAL client message */
+    uint32_t managed;         /* delivered to the WM as a client */
+    uint32_t mapped;          /* the WM mapped it (X MapWindow sent) */
+    uint32_t map_requested;   /* a map event was already delivered */
+    uint32_t override_redirect;
+    uint32_t presentation_hidden; /* off-tag presentation hide; X window stays mapped */
+    uint32_t ignore_unmap;    /* our own XUnmapWindow generated an UnmapNotify */
+    uint32_t wm_state;
+    uint32_t associated;      /* surface pointer is non-NULL */
+    uint32_t serial_valid;
+    uint32_t state_fullscreen;
+    uint32_t state_max_v;
+    uint32_t state_max_h;
+    uint32_t has_desktop_hint;
+    uint32_t desktop_hint;
+} XwlWindowPolicy;
+
+/* Keep in sync with XwlClipboardState in backend/xwayland_xwm.blood. */
+typedef struct XwlClipboardState {
+    uint32_t owner;           /* XWL_SEL_OWNER_*: Blood selection_step state */
+    uint32_t sel_owned;
+    uint32_t check_x11;
+    uint32_t push_wayland;
+    uint32_t last_owner;
+    uint32_t pad;
+} XwlClipboardState;
+
+/* Keep in sync with XwlDisplayFdState in backend/xwayland_xwm.blood. */
+typedef struct XwlDisplayFdState {
+    uint8_t buf[32];
+    uint32_t len;
+    uint32_t pad;
+} XwlDisplayFdState;
+
+/* Keep in sync with XwlSizeHints in backend/xwayland_xwm.blood. */
+typedef struct XwlSizeHints {
+    int32_t min_w;
+    int32_t min_h;
+    int32_t max_w;
+    int32_t max_h;
+} XwlSizeHints;
+
 /* One X11 window tracked by the XWM. */
 typedef struct XwlWindow {
     uint32_t id;              /* WM-visible id (shared counter with surfaces) */
     xcb_window_t xid;
     WmwlSurface *surface;     /* associated Xwayland wl_surface, may be NULL */
     int32_t x, y, w, h;
-    int override_redirect;
-    int managed;              /* delivered to the WM as a client */
-    int mapped;               /* the WM mapped it (X MapWindow sent) */
-    int presentation_hidden;  /* off-tag presentation hide; X window stays mapped */
-    int map_requested;        /* a map event was already delivered */
-    int ignore_unmap;         /* our own XUnmapWindow generated an UnmapNotify */
-    uint32_t wm_state;
+    XwlWindowPolicy policy;
     uint32_t parent_xid;
-    int state_fullscreen, state_max_v, state_max_h;
-    int has_desktop_hint;
-    uint32_t desktop_hint;
     int32_t min_w, min_h, max_w, max_h;
     uint32_t pid;
-    uint64_t serial;          /* WL_SURFACE_SERIAL client message */
-    int serial_valid;
     char title[256];
     char app_id[128];
     char startup_id[128];
@@ -1035,8 +1139,7 @@ typedef struct Xwl {
     /* -displayfd line accumulator: Xwayland writes the number and the
      * trailing newline in two separate writes, so a single read can split
      * the line. See xwl_displayfd_cb(). */
-    char displayfd_buf[32];
-    size_t displayfd_len;
+    XwlDisplayFdState displayfd_line;
     struct wl_event_source *displayfd_src;
     struct wl_event_source *wm_src;
     struct wl_event_source *xcb_src;
@@ -1061,17 +1164,12 @@ typedef struct Xwl {
     WmwlEwmhClient ewmh_clients[XWL_EWMH_CLIENTS_MAX];
     xcb_window_t sel_window;  /* proxy clipboard owner/requestor */
     xcb_atom_t sel_prop;
-    /* Clipboard bridge: the X11 owner changed (check it), or the Wayland
-     * selection changed (push it into X11) at the next safe point. */
-    int sel_check_x11;
-    int sel_push_wayland;
+    /* Clipboard bridge policy state; bytes stay C. */
+    XwlClipboardState clip;
     int sel_syncing;
-    int sel_owner;            /* XWL_SEL_OWNER_*: Blood selection_step state */
-    xcb_window_t sel_last_owner;
     char *sel_mime;
     uint8_t *sel_data;
     size_t sel_len;
-    int sel_owned;
     int32_t focused_xid;
     int ignore_focus;
     int failures;

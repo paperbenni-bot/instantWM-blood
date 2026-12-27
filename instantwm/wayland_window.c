@@ -187,10 +187,10 @@ int32_t wmwl_set_presented(uint64_t handle, uint32_t win, int32_t visible) {
     XwlWindow *xw = xwl_win_by_id(h, win);
     WmwlSurface *s;
     if (xw != NULL) {
-        xw->presentation_hidden = !show;
+        xw->policy.presentation_hidden = show ? 0u : 1u;
         s = xw->surface;
         if (s == NULL) return 1; /* X11 map can precede surface association. */
-        if (show && xw->managed && !xw->mapped) return 0;
+        if (show && xw->policy.managed && !xw->policy.mapped) return 0;
         /* XWayland keeps its original presentation path. */
         if (show && !s->in_stack) {
             wl_list_insert(&h->stack, &s->link_stack);

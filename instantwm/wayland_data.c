@@ -508,7 +508,7 @@ static void data_source_resource_destroy(struct wl_resource *res) {
     if ((flags & DATA_SRC_ACT_TOPLEVEL_DRAG_GONE) != 0u)
         toplevel_drag_source_gone(src);
     if ((flags & DATA_SRC_ACT_PUSH_XWL) != 0u)
-        g_host.xwl.sel_push_wayland = 1;
+        g_host.xwl.clip.push_wayland = 1;
     for (int i = 0; i < src->mime_count; i++) free(src->mimes[i]);
     free(src->mimes);
     free(src);
@@ -544,7 +544,7 @@ static void selection_client_set(WmwlHost *h, struct wl_resource *source,
     if ((flags & WLSEL_ACT_CANCEL_OLD) != 0u && old != NULL && old != src) {
         data_source_cancelled(old);
     }
-    if ((flags & WLSEL_ACT_PUSH_XWL) != 0u) h->xwl.sel_push_wayland = 1;
+    if ((flags & WLSEL_ACT_PUSH_XWL) != 0u) h->xwl.clip.push_wayland = 1;
     h->selection_source = src;
     if ((flags & WLSEL_ACT_BROADCAST) != 0u) {
         struct wl_client *except =
@@ -1163,7 +1163,7 @@ int32_t wmwl_selection_write(uint64_t handle, int32_t primary, const uint8_t *mi
         h->selection_source = NULL;
         data_source_cancelled(old);
     }
-    if ((flags & WLSEL_ACT_PUSH_XWL) != 0u) h->xwl.sel_push_wayland = 1;
+    if ((flags & WLSEL_ACT_PUSH_XWL) != 0u) h->xwl.clip.push_wayland = 1;
     if ((flags & WLSEL_ACT_BROADCAST) != 0u) selection_broadcast(h, 0, NULL);
     xwl_selection_notify_wayland(h, 0);
     return 1;
