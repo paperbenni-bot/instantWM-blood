@@ -169,7 +169,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/dbus_policy.blood` | D-Bus host message gate/queue admission, bounded copy/drain/type/path/reply policy and client portal pending request/response classification; complete libdbus FFI host in `dbus_host.blood` | `dbus_runtime.blood` keeps portal pending state; models in `dbus_policy_tests.blood` |
 | `backend/tablet_state.blood` | tablet-v2 object lifecycle and seat binding, descriptors/capabilities, proximity/focus, cursor gating, pad source/axis state and version gates; complete tablet-v2 Blood FFI host in `tablet_host.blood` | Live resources/lists/coordinates and parent proxy forwarding managed in Blood FFI host; native clients in `wayland_tablet_tests.c` |
 | `backend/render_policy.blood` | Output transform/scale and mirror projection math, surface content size/UV crop, shm sampling/draw-mode policy, frame pacing/present bookkeeping, capture layout and alpha/visibility ordering | C peers: `wayland_render.c`, `wayland_core.c`; models in `render_policy_tests.blood`, native hooks in `wayland_render_tests.c` |
-| `backend/bar_policy.blood` | Bar slot reuse/removal, draw sizing/mapping transitions, fill/image/glyph clipping and alpha plans, face selection order, bounded fallback cache and font metrics | C peer: `wayland_bar.c`; buffers/textures/GL/FT/Fontconfig/per-pixel loops in C host; models in `bar_policy_tests.blood`, native clients in `wayland_misc_tests.c` |
+| `backend/bar_policy.blood` | Bar slot reuse/removal, draw sizing/mapping transitions, fill/image/glyph clipping and alpha plans, face selection order, bounded fallback cache and font metrics | Complete bar overlay host in `bar_host.blood` with direct FreeType/Fontconfig FFI; models in `bar_policy_tests.blood`, native clients in `wayland_misc_tests.c` |
 | `backend/ext_compat.blood` | Compatibility protocol version clamp, decoration/cursor-shape/fractional-scale policy; complete Blood FFI protocol host in `extra_host.blood` | Live resources/globals/wire sends managed in Blood FFI host; models in `ext_compat_tests.blood`, native clients in `wayland_misc_tests.c`/`wayland_extra_tests.c` |
 | `backend/x11_host_policy.blood` | X11 host policy/state hooks (`@c_fn`) for property filtering, configure/visibility clamping, mask suppression, input selection, draw/font fallback, RandR output/lid cache and XEmbed tray bridge | C peers: `x11_core.c`, `x11_window.c`, `x11_input.c`, `x11_draw.c`, `x11_randr.c`, `x11_tray.c`; tests in `x11_host_policy_tests.blood`, native clients in `x11_host_tests.c` |
 | `backend/drm_host_policy.blood` | DRM host runtime (session/hotplug events, held keys/VT switch, pad gating, input generation), output enable/modeset/render/submit/commit-plan/reprobe, projection bounds, connector selection/order, seat/driver/displaylink and tablet-bus mapping | C peer: `wayland_drm.c`; live seat/libinput/KMS/GBM/EGL stays C; models/tests in `backend/drm_host_policy_tests.blood` |
@@ -217,12 +217,12 @@ structs + prototypes), while implementations are split by subsystem:
 | `wayland_core.c` | display/socket setup, shared host_pump_events and host_flush, output bind, scene snapshot, hit test |
 | `wayland_hostwin.c` | parent connection, host window/cursor/seat listeners, output membership and live nested scale |
 | `wayland_render.c` | wl_shm buffers, GLES2 scene renderer, shared frame_presented, capture FBO |
-| `wayland_bar.c` | bar overlay fonts/fallback/text/fill drawing |
 | `wayland_xwayland.c` | XWayland display reservation, XWM, xwayland-shell, clipboard bridge |
 | `wayland_drm.c` | DRM/KMS/GBM/EGL/libinput/seat session |
 | Blood FFI hosts | Role |
 |---|---|
 | `backend/surface_host.blood` | wl_surface/compositor/region, subcompositor/subsurfaces, frame callbacks, double-buffered state |
+| `backend/bar_host.blood` | bar overlay fonts/fallback cache/text/fill/image drawing |
 | `backend/xdg_host.blood` | xdg-shell wm_base/surface/toplevel/popup/positioner |
 | `backend/input_host.blood` | seat/keyboard/pointer/xkb/focus/cursor routing, deferred key policy, layer focus |
 | `backend/input_ext_host.blood` | relative pointer, pointer constraints/warp, keyboard-shortcuts inhibit, virtual keyboard/pointer, axis hooks |
