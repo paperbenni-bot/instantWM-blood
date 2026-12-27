@@ -90,7 +90,7 @@ int32_t wm_send_manager_message_slice(uint64_t win, uint64_t manager_atom,
 /* Live tray bridge                                                           */
 /* ------------------------------------------------------------------------- */
 /*
- * The X11 event loop lives in x11_core.c and the Blood runtime cannot take
+ * The X11 event loop lives in backend/x11_core_host.blood and the Blood runtime cannot take
  * an XcbHost effect (the shared runtime also serves Wayland). The tray
  * protocol itself stays in backend/systray.blood; this section is the thin C
  * plumbing: it starts the manager when the root WM subscription is installed

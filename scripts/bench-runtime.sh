@@ -67,7 +67,7 @@ STATUS=0
 OVERLAY=(
   "instantwm/bench"
   "instantwm/x11_host.h"
-  "instantwm/x11_core.c"
+  "instantwm/backend/x11_core_host.blood"
   "instantwm/backend/x11.blood"
   "instantwm/wayland_host.h"
   "instantwm/wayland_core.c"

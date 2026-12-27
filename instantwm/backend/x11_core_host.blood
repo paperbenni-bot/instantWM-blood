@@ -1,0 +1,1763 @@
+namespace instantwm
+
+// X11 core host: connection lifecycle, error handler, atom cache, event pump
+// and X11 session environment, ported from x11_core.c to Blood with direct
+// libxcb/Xlib/libc FFI.
+//
+// State and lifetime rules:
+// - BLOOD_SLOT_X11_CORE holds one C-allocated X11CoreState pointer. The state
+//   owns a separately C-heap-allocated WmHost mirror (zeroed with calloc) and
+//   the process-wide counters (Xlib error count, one-shot warning mask and
+//   round-trip counter). The WmHost allocation is handed to the remaining C
+//   X11 modules (x11_window/input/draw/randr/tray.c) through wm_x11_host_ptr;
+//   its layout is asserted in x11_host.h and these mirrors are layout-tested
+//   in backend/x11_tests.blood.
+// - wm_open allocates/clears state, opens the xcb connection, selects the
+//   screen, probes RandR/XInput extension bases and opens the optional Xlib
+//   drawing connection (FcInit/XftInit and the error handler). wm_close clears
+//   tracked WM properties, releases C-side fonts/draw/cursors, closes both
+//   connections, frees keysyms and frees both allocations, clearing the slot.
+// - Atom names are copied into the fixed 128-entry WmHost.atoms table with C
+//   string truncation (63 bytes). Event records are read through @repr(C)
+//   mirrors of the libxcb/Xlib wire structs; WmEvent output is written as a
+//   whole flat record and zeroed before each polled raw event, matching the
+//   old C event_zero behavior.
+// - Every raw pointer cast, C string access, struct read/write, array access
+//   and libc call boundary is confined to the documented std.Unsafe helpers
+//   or extern service calls below. Callbacks (Xlib error handler) only read
+//   the slot state and update the error counter.
+
+// ---------------------------------------------------------------------------
+// Wire/layout mirrors and layout constants
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(std.Copy)
+pub struct X11CoreI32Box {
+    pub value: i32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11CoreState {
+    pub host_ptr: u64,
+    pub x_errors: i32,
+    pub pad: u32,
+    pub warned_slots: u64,
+    pub round_trips: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11HostOpenMirror {
+    pub open: i32,
+    pub conn: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11AtomEntry {
+    pub name: [u8; 64],
+    pub atom: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11FontEntry {
+    pub xfont: u64,
+    pub pattern: u64,
+    pub owns_pattern: i32,
+    pub role: u32,
+    pub ascent: i32,
+    pub descent: i32,
+    pub height: i32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11CursorEntry {
+    pub shape: u32,
+    pub cursor: u64,
+}
+
+// Mirrors WmHost from x11_host.h (10728 bytes, 8-byte alignment). C modules
+// still access this allocation through x11_host.h's g_host macro.
+@repr(C) @derive(std.Copy)
+pub struct X11WmHost {
+    pub open: i32,
+    pub conn: u64,
+    pub screen_num: i32,
+    pub screen: u64,
+    pub root: u32,
+    pub randr_event_base: u8,
+    pub xinput_event_base: u8,
+    pub xinput_opcode: u8,
+    pub dpy: u64,
+    pub xscreen: i32,
+    pub visual: u64,
+    pub colormap: u64,
+    pub depth: i32,
+    pub atoms: [X11AtomEntry; 128],
+    pub atom_count: i32,
+    pub min_keycode: u8,
+    pub max_keycode: u8,
+    pub keysyms_per_code: u8,
+    pub keysyms: u64,
+    pub modmap: [u8; 64],
+    pub modmap_len: u32,
+    pub modmap_per: u32,
+    pub numlock_mask: u16,
+    pub fonts: [X11FontEntry; 32],
+    pub font_count: i32,
+    pub nomatches: [u32; 64],
+    pub nomatch_count: i32,
+    pub drawable: u64,
+    pub gc: u64,
+    pub xft_draw: u64,
+    pub draw_w: i32,
+    pub draw_h: i32,
+    pub draw_target: u64,
+    pub cursors: [X11CursorEntry; 16],
+    pub cursor_count: i32,
+}
+
+// xcb/Xlib structs read by the host. Field order and C types mirror the
+// installed headers; sizes are asserted by backend/x11_tests.blood.
+@repr(C) @derive(std.Copy)
+pub struct XcbScreen {
+    pub root: u32,
+    pub default_colormap: u32,
+    pub white_pixel: u32,
+    pub black_pixel: u32,
+    pub current_input_masks: u32,
+    pub width_in_pixels: u16,
+    pub height_in_pixels: u16,
+    pub width_in_millimeters: u16,
+    pub height_in_millimeters: u16,
+    pub min_installed_maps: u16,
+    pub max_installed_maps: u16,
+    pub root_visual: u32,
+    pub backing_stores: u8,
+    pub save_unders: u8,
+    pub root_depth: u8,
+    pub allowed_depths_len: u8,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbScreenIterator {
+    pub data: u64,
+    pub rem: i32,
+    pub index: i32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbSetup {
+    pub status: u8,
+    pub pad0: u8,
+    pub protocol_major_version: u16,
+    pub protocol_minor_version: u16,
+    pub length: u16,
+    pub release_number: u32,
+    pub resource_id_base: u32,
+    pub resource_id_mask: u32,
+    pub motion_buffer_size: u32,
+    pub vendor_len: u16,
+    pub maximum_request_length: u16,
+    pub roots_len: u8,
+    pub pixmap_formats_len: u8,
+    pub image_byte_order: u8,
+    pub bitmap_format_bit_order: u8,
+    pub bitmap_format_scanline_unit: u8,
+    pub bitmap_format_scanline_pad: u8,
+    pub min_keycode: u8,
+    pub max_keycode: u8,
+    pub pad1: [u8; 4],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbQueryExtensionReply {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub present: u8,
+    pub major_opcode: u8,
+    pub first_event: u8,
+    pub first_error: u8,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbInternAtomReply {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub atom: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbGetWindowAttributesReply {
+    pub response_type: u8,
+    pub backing_store: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub visual: u32,
+    pub class_: u16,
+    pub bit_gravity: u8,
+    pub win_gravity: u8,
+    pub backing_planes: u32,
+    pub backing_pixel: u32,
+    pub save_under: u8,
+    pub map_is_installed: u8,
+    pub map_state: u8,
+    pub override_redirect: u8,
+    pub colormap: u32,
+    pub all_event_masks: u32,
+    pub your_event_mask: u32,
+    pub do_not_propagate_mask: u16,
+    pub pad0: [u8; 2],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbKeyPressEvent {
+    pub response_type: u8,
+    pub detail: u8,
+    pub sequence: u16,
+    pub time: u32,
+    pub root: u32,
+    pub event: u32,
+    pub child: u32,
+    pub root_x: i16,
+    pub root_y: i16,
+    pub event_x: i16,
+    pub event_y: i16,
+    pub state: u16,
+    pub same_screen: u8,
+    pub pad0: u8,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbButtonPressEvent {
+    pub response_type: u8,
+    pub detail: u8,
+    pub sequence: u16,
+    pub time: u32,
+    pub root: u32,
+    pub event: u32,
+    pub child: u32,
+    pub root_x: i16,
+    pub root_y: i16,
+    pub event_x: i16,
+    pub event_y: i16,
+    pub state: u16,
+    pub same_screen: u8,
+    pub pad0: u8,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbMotionNotifyEvent {
+    pub response_type: u8,
+    pub detail: u8,
+    pub sequence: u16,
+    pub time: u32,
+    pub root: u32,
+    pub event: u32,
+    pub child: u32,
+    pub root_x: i16,
+    pub root_y: i16,
+    pub event_x: i16,
+    pub event_y: i16,
+    pub state: u16,
+    pub same_screen: u8,
+    pub pad0: u8,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbEnterNotifyEvent {
+    pub response_type: u8,
+    pub detail: u8,
+    pub sequence: u16,
+    pub time: u32,
+    pub root: u32,
+    pub event: u32,
+    pub child: u32,
+    pub root_x: i16,
+    pub root_y: i16,
+    pub event_x: i16,
+    pub event_y: i16,
+    pub state: u16,
+    pub mode: u8,
+    pub same_screen_focus: u8,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbFocusInEvent {
+    pub response_type: u8,
+    pub detail: u8,
+    pub sequence: u16,
+    pub event: u32,
+    pub mode: u8,
+    pub pad0: [u8; 3],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbExposeEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub window: u32,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub count: u16,
+    pub pad1: [u8; 2],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbMapRequestEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub parent: u32,
+    pub window: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbConfigureRequestEvent {
+    pub response_type: u8,
+    pub stack_mode: u8,
+    pub sequence: u16,
+    pub parent: u32,
+    pub window: u32,
+    pub sibling: u32,
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub border_width: u16,
+    pub value_mask: u16,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbDestroyNotifyEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub event: u32,
+    pub window: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbUnmapNotifyEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub event: u32,
+    pub window: u32,
+    pub from_configure: u8,
+    pub pad1: [u8; 3],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbPropertyNotifyEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub window: u32,
+    pub atom: u32,
+    pub time: u32,
+    pub state: u8,
+    pub pad1: [u8; 3],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbClientMessageEvent {
+    pub response_type: u8,
+    pub format: u8,
+    pub sequence: u16,
+    pub window: u32,
+    pub type_: u32,
+    pub data: [u32; 5],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbMappingNotifyEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub request: u8,
+    pub first_keycode: u8,
+    pub count: u8,
+    pub pad1: u8,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbMapNotifyEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub event: u32,
+    pub window: u32,
+    pub override_redirect: u8,
+    pub pad1: [u8; 3],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbGeGenericEvent {
+    pub response_type: u8,
+    pub extension: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub event_type: u16,
+    pub pad0: [u8; 22],
+    pub full_sequence: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbRandrScreenChangeNotifyEvent {
+    pub response_type: u8,
+    pub rotation: u8,
+    pub sequence: u16,
+    pub timestamp: u32,
+    pub config_timestamp: u32,
+    pub root: u32,
+    pub request_window: u32,
+    pub size_id: u16,
+    pub subpixel_order: u16,
+    pub width: u16,
+    pub height: u16,
+    pub mwidth: u16,
+    pub mheight: u16,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbRandrNotifyEvent {
+    pub response_type: u8,
+    pub sub_code: u8,
+    pub sequence: u16,
+    pub data: [u8; 28],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbRandrCrtcChange {
+    pub timestamp: u32,
+    pub window: u32,
+    pub crtc: u32,
+    pub mode: u32,
+    pub rotation: u16,
+    pub pad0: [u8; 2],
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbRandrOutputChange {
+    pub timestamp: u32,
+    pub config_timestamp: u32,
+    pub window: u32,
+    pub output: u32,
+    pub crtc: u32,
+    pub mode: u32,
+    pub rotation: u16,
+    pub connection: u8,
+    pub subpixel_order: u8,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XcbRandrOutputProperty {
+    pub window: u32,
+    pub output: u32,
+    pub atom: u32,
+    pub timestamp: u32,
+    pub status: u8,
+    pub pad0: [u8; 11],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct X11ErrorEvent {
+    pub type_: i32,
+    pub display: u64,
+    pub resourceid: u64,
+    pub serial: u64,
+    pub error_code: u8,
+    pub request_code: u8,
+    pub minor_code: u8,
+}
+
+// ---------------------------------------------------------------------------
+// FFI services
+// ---------------------------------------------------------------------------
+
+extern service X11CoreXcb {
+    fn connect(display: u64, mut screen: X11CoreI32Box) -> u64 = "xcb_connect"
+    fn disconnect(conn: u64) = "xcb_disconnect"
+    fn connection_has_error(conn: u64) -> i32 = "xcb_connection_has_error"
+    fn get_setup(conn: u64) -> u64 = "xcb_get_setup"
+    fn setup_roots_iterator(setup: u64) -> XcbScreenIterator = "xcb_setup_roots_iterator"
+    fn screen_next(mut iter: XcbScreenIterator) = "xcb_screen_next"
+    fn get_extension_data(conn: u64, ext: u64) -> u64 = "xcb_get_extension_data"
+    fn get_file_descriptor(conn: u64) -> i32 = "xcb_get_file_descriptor"
+    fn flush(conn: u64) -> i32 = "xcb_flush"
+    fn intern_atom(conn: u64, only_if_exists: u8, name_len: u16,
+                   @ptr name: [u8]) -> u32 = "xcb_intern_atom"
+    fn intern_atom_reply(conn: u64, cookie: u32, err: u64) -> u64 = "xcb_intern_atom_reply"
+    fn request_check(conn: u64, cookie: u32) -> u64 = "xcb_request_check"
+    fn poll_for_event(conn: u64) -> u64 = "xcb_poll_for_event"
+    fn get_window_attributes(conn: u64, window: u32) -> u32 = "xcb_get_window_attributes"
+    fn get_window_attributes_reply(conn: u64, cookie: u32, err: u64) -> u64 = "xcb_get_window_attributes_reply"
+    fn map_window(conn: u64, window: u32) -> u32 = "xcb_map_window"
+    fn delete_property(conn: u64, window: u32, property: u32) -> u32 = "xcb_delete_property"
+}
+
+extern service X11CoreXlib {
+    fn open_display(name: u64) -> u64 = "XOpenDisplay"
+    fn close_display(dpy: u64) -> i32 = "XCloseDisplay"
+    fn set_error_handler(handler: u64) -> u64 = "XSetErrorHandler"
+    fn default_screen(dpy: u64) -> i32 = "XDefaultScreen"
+    fn default_visual(dpy: u64, screen: i32) -> u64 = "XDefaultVisual"
+    fn default_colormap(dpy: u64, screen: i32) -> u64 = "XDefaultColormap"
+    fn default_depth(dpy: u64, screen: i32) -> i32 = "XDefaultDepth"
+    fn flush(dpy: u64) -> i32 = "XFlush"
+    fn fc_init() -> i32 = "FcInit"
+    fn xft_init(config: u64) -> i32 = "XftInit"
+}
+
+extern service X11CoreLibc {
+    fn calloc(count: u64, size: u64) -> Option<std.ffi.MutPtr<u8>> = "calloc"
+    fn free(ptr: u64) = "free"
+    fn getenv_raw(name: u64) -> u64 = "getenv"
+    fn setenv(@ptr name: [u8], @ptr value: [u8], overwrite: i32) -> i32 = "setenv"
+    fn unsetenv(@ptr name: [u8]) -> i32 = "unsetenv"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn connect(fd: i32, @ptr addr: [u8], addrlen: u32) -> i32 = "connect"
+    fn close(fd: i32) -> i32 = "close"
+    fn open_raw(path: u64, flags: i32) -> i32 = "open"
+    fn fork() -> i32 = "fork"
+    fn dup2(oldfd: i32, newfd: i32) -> i32 = "dup2"
+    fn execvp(file: u64, @ptr argv: [u64]) -> i32 = "execvp"
+    fn waitpid(pid: i32, mut status: X11CoreI32Box, options: i32) -> i32 = "waitpid"
+    fn exit_now(code: i32) = "_exit"
+    fn errno_location() -> u64 = "__errno_location"
+    fn write_fd(fd: i32, @ptr buf: [u8], count: u64) -> i64 = "write"
+}
+
+extern service X11CoreSymbols {
+    @c_symbol("xcb_randr_id")
+    fn randr_id() -> std.ffi.Ptr<u8>
+    @c_symbol("xcb_input_id")
+    fn input_id() -> std.ffi.Ptr<u8>
+    @c_symbol("wm_x11_error_handler")
+    fn error_handler() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    fn release_fonts() = "release_fonts"
+    fn release_draw() = "release_draw"
+    fn window_teardown() = "wm_x11_window_teardown"
+    fn cursors_release() = "wm_cursors_release"
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+const X11_EVENT_ERROR: u8 = 0u8
+const X11_EVENT_KEY_PRESS: u8 = 2u8
+const X11_EVENT_KEY_RELEASE: u8 = 3u8
+const X11_EVENT_BUTTON_PRESS: u8 = 4u8
+const X11_EVENT_BUTTON_RELEASE: u8 = 5u8
+const X11_EVENT_MOTION_NOTIFY: u8 = 6u8
+const X11_EVENT_ENTER_NOTIFY: u8 = 7u8
+const X11_EVENT_LEAVE_NOTIFY: u8 = 8u8
+const X11_EVENT_FOCUS_IN: u8 = 9u8
+const X11_EVENT_FOCUS_OUT: u8 = 10u8
+const X11_EVENT_EXPOSE: u8 = 12u8
+const X11_EVENT_MAP_NOTIFY: u8 = 19u8
+const X11_EVENT_MAP_REQUEST: u8 = 20u8
+const X11_EVENT_CONFIGURE_REQUEST: u8 = 23u8
+const X11_EVENT_DESTROY_NOTIFY: u8 = 17u8
+const X11_EVENT_UNMAP_NOTIFY: u8 = 18u8
+const X11_EVENT_PROPERTY_NOTIFY: u8 = 28u8
+const X11_EVENT_CLIENT_MESSAGE: u8 = 33u8
+const X11_EVENT_MAPPING_NOTIFY: u8 = 34u8
+const X11_EVENT_GE_GENERIC: u8 = 35u8
+const X11_EVENT_CONFIGURE_NOTIFY: u8 = 22u8
+const X11_EVENT_REPARENT_NOTIFY: u8 = 21u8
+const X11_EVENT_CREATE_NOTIFY: u8 = 16u8
+const X11_EVENT_SELECTION_CLEAR: u8 = 29u8
+const X11_EVENT_SELECTION_REQUEST: u8 = 30u8
+
+const X11_RANDR_SCREEN_CHANGE_NOTIFY: u32 = 0u32
+const X11_RANDR_NOTIFY: u32 = 1u32
+const X11_RANDR_NOTIFY_CRTC_CHANGE: u8 = 0u8
+const X11_RANDR_NOTIFY_OUTPUT_CHANGE: u8 = 1u8
+const X11_RANDR_NOTIFY_OUTPUT_PROPERTY: u8 = 2u8
+const X11_XINPUT_RAW_MOTION: u16 = 17u16
+const X11_XINPUT_MOTION: u16 = 6u16
+const X11_WINDOW_CLASS_INPUT_ONLY: u16 = 2u16
+
+const X11_MAX_ATOMS: i32 = 128i32
+const X11_EINTR: i32 = 4i32
+const X11_O_RDWR: i32 = 2i32
+const X11_AF_UNIX: i32 = 1i32
+const X11_SOCK_STREAM: i32 = 1i32
+const X11_FILENO_STDIN: i32 = 0i32
+const X11_FILENO_STDOUT: i32 = 1i32
+const X11_FILENO_STDERR: i32 = 2i32
+const X11_SOCKADDR_UN_SIZE: u32 = 110u32
+const X11_SUN_PATH_MAX: u64 = 108u64
+
+// ---------------------------------------------------------------------------
+// Raw memory/string helpers (documented std.Unsafe confinement)
+// ---------------------------------------------------------------------------
+
+fn x11_read_at<T: std.Copy>(ptr: u64) -> T needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<T>(ptr).read()
+}
+
+fn x11_write_at<T: std.Copy>(ptr: u64, move value: T) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<T>(ptr).write(value)
+}
+
+fn x11_read_byte(ptr: u64, at: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(ptr).read_at(at)
+}
+
+fn x11_write_byte(ptr: u64, at: u64, value: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(ptr).write_at(at, value)
+}
+
+fn x11_state_read(raw: u64) -> X11CoreState needs { std.Unsafe } {
+    x11_read_at<X11CoreState>(raw)
+}
+
+fn x11_state_write(raw: u64, move st: X11CoreState) needs { std.Unsafe } {
+    x11_write_at<X11CoreState>(raw, st)
+}
+
+fn x11_host_read(host: u64) -> X11WmHost needs { std.Unsafe } {
+    x11_read_at<X11WmHost>(host)
+}
+
+fn x11_host_write(host: u64, move h: X11WmHost) needs { std.Unsafe } {
+    x11_write_at<X11WmHost>(host, h)
+}
+
+fn x11_alloc_zeroed_raw(size: u64) -> u64 needs { X11CoreLibc } {
+    match X11CoreLibc.calloc(1u64, size) {
+        .None => 0u64,
+        .Some(base) => base.raw(),
+    }
+}
+
+fn x11_free_raw(ptr: u64) needs { X11CoreLibc } {
+    if ptr != 0u64 { X11CoreLibc.free(ptr) }
+}
+
+fn x11_slot_read() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_X11_CORE)
+}
+
+fn x11_slot_write(value: u64) needs { BloodGlobals, std.Unsafe } {
+    blood_slot_write(BLOOD_SLOT_X11_CORE, value)
+}
+
+fn x11_state_discard() needs { X11CoreLibc, BloodGlobals, std.Unsafe } {
+    let raw = x11_slot_read()
+    if raw == 0u64 { return }
+    let st = x11_state_read(raw)
+    if st.host_ptr != 0u64 { x11_free_raw(st.host_ptr) }
+    x11_free_raw(raw)
+    x11_slot_write(0u64)
+}
+
+// Allocate only the small counter/state record (host_ptr = 0 until a WmHost
+// is needed). Keeps round-trip/warning counters usable before wm_open.
+fn x11_counters_ensure() -> u64 needs { X11CoreLibc, BloodGlobals, std.Unsafe } {
+    let raw = x11_slot_read()
+    if raw != 0u64 { return raw }
+    let st_raw = x11_alloc_zeroed_raw(std.mem.size_of<X11CoreState>())
+    if st_raw == 0u64 { return 0u64 }
+    let st = X11CoreState {
+        host_ptr: 0u64,
+        x_errors: 0i32,
+        pad: 0u32,
+        warned_slots: 0u64,
+        round_trips: 0u64,
+    }
+    x11_state_write(st_raw, st)
+    x11_slot_write(st_raw)
+    st_raw
+}
+
+// Return the slot state, allocating the zeroed WmHost on first use.
+fn x11_state_ensure() -> u64 needs { X11CoreLibc, BloodGlobals, std.Unsafe } {
+    let raw = x11_counters_ensure()
+    if raw == 0u64 { return 0u64 }
+    let st = x11_state_read(raw)
+    if st.host_ptr != 0u64 { return raw }
+    let host = x11_alloc_zeroed_raw(std.mem.size_of<X11WmHost>())
+    if host == 0u64 { return 0u64 }
+    st.host_ptr = host
+    x11_state_write(raw, st)
+    raw
+}
+
+fn x11_cstr_vec(ptr: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    if ptr == 0u64 { return out }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let i: u64 = 0u64
+    while true {
+        let b = src.read_at(i)
+        if b == 0u8 { break }
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+fn x11_cstr_len(ptr: u64) -> u64 needs { std.Unsafe } {
+    if ptr == 0u64 { return 0u64 }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let i: u64 = 0u64
+    while true {
+        if src.read_at(i) == 0u8 { break }
+        i += 1u64
+    }
+    i
+}
+
+fn x11_cstr_byte(ptr: u64, at: u64) -> u8 needs { std.Unsafe } {
+    if ptr == 0u64 { return 0u8 }
+    x11_read_byte(ptr, at)
+}
+
+fn x11_fixed_cstr_len(bytes: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 0u8 { break }
+        i += 1u64
+    }
+    i
+}
+
+fn x11_fixed_eq_slice(fixed: [u8], bytes: [u8]) -> bool {
+    if bytes.len() > fixed.len() { return false }
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if fixed[i] != bytes[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn x11_write_fd_bytes(fd: i32, bytes: [u8]) needs { X11CoreLibc } {
+    let _ = X11CoreLibc.write_fd(fd, bytes, bytes.len())
+}
+
+// Decimal/hex writers for the Xlib error log; avoid heap allocation in the
+// X error callback.
+fn x11_write_dec_fd(fd: i32, value: u64) needs { X11CoreLibc } {
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let left = value
+    if left == 0u64 {
+        digits[0] = 48u8
+        n = 1u64
+    } else {
+        while left > 0u64 {
+            digits[n] = 48u8 + (left % 10u64).to_u8()
+            n += 1u64
+            left = left / 10u64
+        }
+    }
+    let out: [u8; 20] = [0u8; 20]
+    let pos: u64 = 0u64
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        out[pos] = digits[i]
+        pos += 1u64
+    }
+    let _ = X11CoreLibc.write_fd(fd, out, pos)
+}
+
+fn x11_write_hex_fd(fd: i32, value: u64) needs { X11CoreLibc } {
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let digits: [u8; 16] = [0u8; 16]
+    let n: u64 = 0u64
+    let left = value
+    if left == 0u64 {
+        digits[0] = 48u8
+        n = 1u64
+    } else {
+        while left > 0u64 {
+            digits[n] = hex[(left & 0xFu64).to_u32()] 
+            n += 1u64
+            left = left >> 4u64
+        }
+    }
+    let out: [u8; 18] = [0u8; 18]
+    out[0] = 48u8
+    out[1] = 120u8
+    let pos: u64 = 2u64
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        out[pos] = digits[i]
+        pos += 1u64
+    }
+    let _ = X11CoreLibc.write_fd(fd, out, pos)
+}
+
+fn x11_log_error(event: X11ErrorEvent) needs { X11CoreLibc } {
+    x11_write_fd_bytes(X11_FILENO_STDERR, b"x11_host: X error ")
+    x11_write_dec_fd(X11_FILENO_STDERR, event.error_code.to_u64())
+    x11_write_fd_bytes(X11_FILENO_STDERR, b" (request ")
+    x11_write_dec_fd(X11_FILENO_STDERR, event.request_code.to_u64())
+    x11_write_fd_bytes(X11_FILENO_STDERR, b".")
+    x11_write_dec_fd(X11_FILENO_STDERR, event.minor_code.to_u64())
+    x11_write_fd_bytes(X11_FILENO_STDERR, b", resource 0x")
+    x11_write_hex_fd(X11_FILENO_STDERR, event.resourceid)
+    x11_write_fd_bytes(X11_FILENO_STDERR, b")\n")
+}
+
+// ---------------------------------------------------------------------------
+// Round-trip accounting and Xlib error handler
+// ---------------------------------------------------------------------------
+
+fn x11_rt_tick_impl() needs { X11CoreLibc, BloodGlobals, std.Unsafe } {
+    let raw = x11_counters_ensure()
+    if raw == 0u64 { return }
+    let st = x11_state_read(raw)
+    st.round_trips += 1u64
+    x11_state_write(raw, st)
+}
+
+fn x11_error_handler_impl(event: u64) -> i32
+    needs { X11CoreLibc, BloodGlobals, std.Unsafe } {
+    let raw = x11_slot_read()
+    if raw != 0u64 {
+        let st = x11_state_read(raw)
+        st.x_errors += 1i32
+        x11_state_write(raw, st)
+    }
+    if event != 0u64 {
+        let e = x11_read_at<X11ErrorEvent>(event)
+        x11_log_error(e)
+    }
+    0i32
+}
+
+@c_fn("wm_x11_error_handler")
+pub fn x11_error_handler_host(_dpy: u64, event: u64) -> i32 {
+    provide { X11CoreLibc, BloodGlobals, std.Unsafe } {
+        x11_error_handler_impl(event)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host state / connection lifecycle
+// ---------------------------------------------------------------------------
+
+fn x11_host_ready_impl() -> i32 needs { BloodGlobals, std.Unsafe } {
+    let raw = x11_slot_read()
+    if raw == 0u64 { return 0i32 }
+    let st = x11_state_read(raw)
+    if st.host_ptr == 0u64 { return 0i32 }
+    let head = x11_read_at<X11HostOpenMirror>(st.host_ptr)
+    if head.open != 0i32 && head.conn != 0u64 { 1i32 } else { 0i32 }
+}
+
+@c_fn("host_ready")
+pub fn x11_host_ready_host() -> i32 {
+    provide { BloodGlobals, std.Unsafe } { x11_host_ready_impl() }
+}
+
+@c_fn("wm_x11_host_ptr")
+pub fn x11_host_ptr_host() -> u64 {
+    provide { X11CoreLibc, BloodGlobals, std.Unsafe } {
+        let raw = x11_state_ensure()
+        if raw == 0u64 { return 0u64 }
+        let st = x11_state_read(raw)
+        st.host_ptr
+    }
+}
+
+fn x11_warn_once_impl(slot: u32, msg: [u8]) needs {
+    X11CoreLibc, BloodGlobals, std.Unsafe,
+} {
+    if slot >= 64u32 { return }
+    let raw = x11_counters_ensure()
+    if raw == 0u64 { return }
+    let st = x11_state_read(raw)
+    let bit = 1u64 << slot.to_u64()
+    if (st.warned_slots & bit) != 0u64 { return }
+    st.warned_slots = st.warned_slots | bit
+    x11_state_write(raw, st)
+    x11_write_fd_bytes(X11_FILENO_STDERR, msg)
+    x11_write_fd_bytes(X11_FILENO_STDERR, b"\n")
+}
+
+@c_fn("wm_warn_once")
+pub fn x11_warn_once_host(slot: u32) {
+    provide { X11CoreLibc, BloodGlobals, std.Unsafe } {
+        if slot == 0u32 {
+            x11_warn_once_impl(slot, b"instantwm: x11 border table at capacity (512 windows); further windows get no tracked border state")
+        } else if slot == 1u32 {
+            x11_warn_once_impl(slot, b"instantwm: x11 grab table at capacity; further grabs are not tracked for release")
+        } else if slot == 2u32 {
+            x11_warn_once_impl(slot, b"instantwm: x11 managed window table at capacity (1024 windows); further windows are not tracked for configure/unmap bookkeeping")
+        }
+    }
+}
+
+fn x11_intern_atom_bytes(name: [u8]) -> u32 needs {
+    X11CoreXcb, X11CoreLibc, BloodGlobals, std.Unsafe,
+} {
+    if name.len() == 0u64 { return 0u32 }
+    let raw = x11_slot_read()
+    if raw == 0u64 { return 0u32 }
+    let st = x11_state_read(raw)
+    if st.host_ptr == 0u64 { return 0u32 }
+    let host = st.host_ptr
+    let h = x11_host_read(host)
+    if h.conn == 0u64 { return 0u32 }
+    let count = h.atom_count
+    if count > 0i32 {
+        let limit = if count > X11_MAX_ATOMS { X11_MAX_ATOMS } else { count }
+        let i: i32 = 0i32
+        while i < limit {
+            let entry = h.atoms[i.to_u64()]
+            let clen = x11_fixed_cstr_len(entry.name)
+            if clen == name.len() && x11_fixed_eq_slice(entry.name, name) {
+                return entry.atom
+            }
+            i += 1i32
+        }
+    }
+    let cookie = X11CoreXcb.intern_atom(
+        h.conn, 0u8, (name.len() & 0xFFFFu64).to_u16(), name,
+    )
+    x11_rt_tick_impl()
+    let reply_ptr = X11CoreXcb.intern_atom_reply(h.conn, cookie, 0u64)
+    if reply_ptr == 0u64 { return 0u32 }
+    let reply = x11_read_at<XcbInternAtomReply>(reply_ptr)
+    let atom = reply.atom
+    x11_free_raw(reply_ptr)
+    if atom != 0u32 && h.atom_count >= 0i32 && h.atom_count < X11_MAX_ATOMS {
+        let entry = X11AtomEntry { name: [0u8; 64], atom: atom }
+        let n = if name.len() > 63u64 { 63u64 } else { name.len() }
+        let j: u64 = 0u64
+        while j < n {
+            entry.name[j] = name[j]
+            j += 1u64
+        }
+        h.atoms[h.atom_count.to_u64()] = entry
+        h.atom_count += 1i32
+        x11_host_write(host, h)
+    }
+    atom
+}
+
+@c_fn("atom_intern_cached")
+pub fn x11_atom_intern_cached_host(name_ptr: u64) -> u32 {
+    provide { X11CoreXcb, X11CoreLibc, BloodGlobals, std.Unsafe } {
+        if name_ptr == 0u64 { return 0u32 }
+        let bytes = x11_cstr_vec(name_ptr)
+        if bytes.len() == 0u64 { return 0u32 }
+        x11_intern_atom_bytes(bytes.view_of())
+    }
+}
+
+@c_fn("check_void")
+pub fn x11_check_void_host(cookie: u32) -> i32 {
+    provide { X11CoreXcb, X11CoreLibc, BloodGlobals, std.Unsafe } {
+        let raw = x11_slot_read()
+        if raw == 0u64 { return 0i32 }
+        let st = x11_state_read(raw)
+        if st.host_ptr == 0u64 { return 0i32 }
+        let h = x11_host_read(st.host_ptr)
+        if h.conn == 0u64 { return 0i32 }
+        x11_rt_tick_impl()
+        let err = X11CoreXcb.request_check(h.conn, cookie)
+        if err != 0u64 {
+            x11_free_raw(err)
+            return 0i32
+        }
+        1i32
+    }
+}
+
+fn x11_close_impl() needs {
+    X11CoreXcb, X11CoreXlib, X11CoreLibc, X11CoreSymbols, BloodGlobals, std.Unsafe,
+} {
+    let raw = x11_slot_read()
+    if raw == 0u64 { return }
+    let st = x11_state_read(raw)
+    if st.host_ptr == 0u64 {
+        x11_state_discard()
+        return
+    }
+    let host = st.host_ptr
+    let h = x11_host_read(host)
+    if h.conn != 0u64 && h.open != 0i32 {
+        let count = h.atom_count
+        let limit = if count > X11_MAX_ATOMS { X11_MAX_ATOMS } else { count }
+        let i: i32 = 0i32
+        while i < limit {
+            let entry = h.atoms[i.to_u64()]
+            let n = x11_fixed_cstr_len(entry.name)
+            if x11_close_clears_property(entry.name[0..n]) {
+                let _ = X11CoreXcb.delete_property(h.conn, h.root, entry.atom)
+            }
+            i += 1i32
+        }
+        let _ = X11CoreXcb.flush(h.conn)
+    }
+    X11CoreSymbols.release_fonts()
+    X11CoreSymbols.release_draw()
+    X11CoreSymbols.cursors_release()
+    X11CoreSymbols.window_teardown()
+    if h.dpy != 0u64 { let _ = X11CoreXlib.close_display(h.dpy) }
+    if h.keysyms != 0u64 { x11_free_raw(h.keysyms) }
+    if h.conn != 0u64 { X11CoreXcb.disconnect(h.conn) }
+    x11_state_discard()
+}
+
+fn x11_open_impl(display_ptr: u64, display_len: u64) -> u64 needs {
+    X11CoreXcb, X11CoreXlib, X11CoreLibc, X11CoreSymbols, BloodGlobals, std.Unsafe,
+} {
+    let existing = x11_slot_read()
+    if existing != 0u64 {
+        let st = x11_state_read(existing)
+        if st.host_ptr != 0u64 {
+            let head = x11_read_at<X11HostOpenMirror>(st.host_ptr)
+            if head.open != 0i32 {
+                x11_close_impl()
+            } else {
+                // Old wm_open memset the closed host but kept process-global
+                // counters; drop only the old allocation and keep the state.
+                x11_free_raw(st.host_ptr)
+                st.host_ptr = 0u64
+                x11_state_write(existing, st)
+            }
+        }
+    }
+    let state_raw = x11_state_ensure()
+    if state_raw == 0u64 { return 0u64 }
+    let st = x11_state_read(state_raw)
+    let host = st.host_ptr
+
+    let has_name = display_ptr != 0u64 && display_len > 0u64
+    let name_raw = if has_name {
+        x11_alloc_zeroed_raw(256u64)
+    } else {
+        0u64
+    }
+    if has_name && name_raw == 0u64 {
+        x11_state_discard()
+        return 0u64
+    }
+    let name_ptr = if name_raw != 0u64 {
+        let n = if display_len < 255u64 { display_len } else { 255u64 }
+        let i: u64 = 0u64
+        while i < n {
+            x11_write_byte(name_raw, i, x11_read_byte(display_ptr, i))
+            i += 1u64
+        }
+        x11_write_byte(name_raw, n, 0u8)
+        name_raw
+    } else {
+        0u64
+    }
+
+    let screen_box = X11CoreI32Box { value: 0i32 }
+    let conn = X11CoreXcb.connect(name_ptr, mut screen_box)
+    if conn == 0u64 || X11CoreXcb.connection_has_error(conn) != 0i32 {
+        if conn != 0u64 { X11CoreXcb.disconnect(conn) }
+        if name_raw != 0u64 { x11_free_raw(name_raw) }
+        x11_state_discard()
+        return 0u64
+    }
+
+    let h = x11_host_read(host)
+    h.conn = conn
+    h.screen_num = screen_box.value
+    let setup_ptr = X11CoreXcb.get_setup(conn)
+    if setup_ptr == 0u64 {
+        X11CoreXcb.disconnect(conn)
+        if name_raw != 0u64 { x11_free_raw(name_raw) }
+        x11_state_discard()
+        return 0u64
+    }
+    let screen_iter = X11CoreXcb.setup_roots_iterator(setup_ptr)
+    // Advance to the requested screen (xcb_screen_next updates the iterator
+    // through the mut struct pointer).
+    let s_i: i32 = 0i32
+    while s_i < h.screen_num && screen_iter.rem > 0i32 {
+        X11CoreXcb.screen_next(mut screen_iter)
+        s_i += 1i32
+    }
+    if screen_iter.data == 0u64 {
+        X11CoreXcb.disconnect(conn)
+        if name_raw != 0u64 { x11_free_raw(name_raw) }
+        x11_state_discard()
+        return 0u64
+    }
+    h.screen = screen_iter.data
+    let screen = x11_read_at<XcbScreen>(screen_iter.data)
+    h.root = screen.root
+
+    let randr_ext = X11CoreXcb.get_extension_data(conn, X11CoreSymbols.randr_id().raw())
+    if randr_ext != 0u64 {
+        let ext = x11_read_at<XcbQueryExtensionReply>(randr_ext)
+        if ext.present != 0u8 { h.randr_event_base = ext.first_event }
+    }
+    let input_ext = X11CoreXcb.get_extension_data(conn, X11CoreSymbols.input_id().raw())
+    if input_ext != 0u64 {
+        let ext = x11_read_at<XcbQueryExtensionReply>(input_ext)
+        if ext.present != 0u8 {
+            h.xinput_event_base = ext.first_event
+            h.xinput_opcode = ext.major_opcode
+        }
+    }
+
+    let dpy = X11CoreXlib.open_display(name_ptr)
+    if dpy != 0u64 {
+        let xscreen = X11CoreXlib.default_screen(dpy)
+        h.dpy = dpy
+        h.xscreen = xscreen
+        h.visual = X11CoreXlib.default_visual(dpy, xscreen)
+        h.colormap = X11CoreXlib.default_colormap(dpy, xscreen)
+        h.depth = X11CoreXlib.default_depth(dpy, xscreen)
+        let st_now = x11_state_read(state_raw)
+        st_now.x_errors = 0i32
+        x11_state_write(state_raw, st_now)
+        let _ = X11CoreXlib.set_error_handler(X11CoreSymbols.error_handler().raw())
+        let _ = X11CoreXlib.fc_init()
+        let _ = X11CoreXlib.xft_init(0u64)
+    }
+    h.open = 1i32
+    x11_host_write(host, h)
+    if name_raw != 0u64 { x11_free_raw(name_raw) }
+    host
+}
+
+@c_fn("wm_open")
+pub fn x11_open_host(display_ptr: u64, display_len: u64) -> u64 {
+    provide {
+        X11CoreXcb, X11CoreXlib, X11CoreLibc, X11CoreSymbols, BloodGlobals, std.Unsafe,
+    } {
+        x11_open_impl(display_ptr, display_len)
+    }
+}
+
+@c_fn("wm_close")
+pub fn x11_close_host(_handle: u64) {
+    provide {
+        X11CoreXcb, X11CoreXlib, X11CoreLibc, X11CoreSymbols, BloodGlobals, std.Unsafe,
+    } {
+        x11_close_impl()
+    }
+}
+
+@c_fn("wm_fd")
+pub fn x11_fd_host(_handle: u64) -> i32 {
+    provide { X11CoreXcb, BloodGlobals, std.Unsafe } {
+        if x11_host_ready_impl() == 0i32 { return -1i32 }
+        let raw = x11_slot_read()
+        let st = x11_state_read(raw)
+        let h = x11_host_read(st.host_ptr)
+        X11CoreXcb.get_file_descriptor(h.conn)
+    }
+}
+
+@c_fn("wm_error_count")
+pub fn x11_error_count_host(_handle: u64) -> u32 {
+    provide { BloodGlobals, std.Unsafe } {
+        let raw = x11_slot_read()
+        if raw == 0u64 { return 0u32 }
+        let st = x11_state_read(raw)
+        st.x_errors.to_u32()
+    }
+}
+
+@c_fn("wm_rt_tick")
+pub fn x11_rt_tick_host() {
+    provide { X11CoreLibc, BloodGlobals, std.Unsafe } { x11_rt_tick_impl() }
+}
+
+@c_fn("wm_round_trips")
+pub fn x11_round_trips_host() -> u64 {
+    provide { BloodGlobals, std.Unsafe } {
+        let raw = x11_slot_read()
+        if raw == 0u64 { return 0u64 }
+        let st = x11_state_read(raw)
+        st.round_trips
+    }
+}
+
+@c_fn("wm_reset_round_trips")
+pub fn x11_reset_round_trips_host() {
+    provide { BloodGlobals, std.Unsafe } {
+        let raw = x11_slot_read()
+        if raw == 0u64 { return }
+        let st = x11_state_read(raw)
+        st.round_trips = 0u64
+        x11_state_write(raw, st)
+    }
+}
+
+@c_fn("wm_flush")
+pub fn x11_flush_host(_handle: u64) -> i32 {
+    provide { X11CoreXcb, X11CoreXlib, BloodGlobals, std.Unsafe } {
+        if x11_host_ready_impl() == 0i32 { return 0i32 }
+        let raw = x11_slot_read()
+        let st = x11_state_read(raw)
+        let h = x11_host_read(st.host_ptr)
+        let _ = X11CoreXcb.flush(h.conn)
+        if h.dpy != 0u64 { let _ = X11CoreXlib.flush(h.dpy) }
+        1i32
+    }
+}
+
+@c_fn("wm_screen")
+pub fn x11_screen_host(_handle: u64, out_ptr: u64) -> i32 {
+    provide { X11CoreXcb, BloodGlobals, std.Unsafe } {
+        if out_ptr == 0u64 || x11_host_ready_impl() == 0i32 { return 0i32 }
+        let raw = x11_slot_read()
+        let st = x11_state_read(raw)
+        let h = x11_host_read(st.host_ptr)
+        if h.screen == 0u64 { return 0i32 }
+        let screen = x11_read_at<XcbScreen>(h.screen)
+        let out = WmScreen {
+            root: h.root,
+            width: screen.width_in_pixels.to_i32(),
+            height: screen.height_in_pixels.to_i32(),
+        }
+        x11_write_at<WmScreen>(out_ptr, out)
+        1i32
+    }
+}
+
+@c_fn("wm_intern_atom")
+pub fn x11_intern_atom_host(_handle: u64, name_ptr: u64, name_len: u64) -> u64 {
+    provide { X11CoreXcb, X11CoreLibc, BloodGlobals, std.Unsafe } {
+        if x11_host_ready_impl() == 0i32 { return 0u64 }
+        if name_ptr == 0u64 || name_len == 0u64 || name_len >= 64u64 { return 0u64 }
+        let buf: [u8; 64] = [0u8; 64]
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < name_len {
+            let b = x11_read_byte(name_ptr, i)
+            if b == 0u8 { break }
+            buf[i] = b
+            n = i + 1u64
+            i += 1u64
+        }
+        if n == 0u64 { return 0u64 }
+        x11_intern_atom_bytes(buf[0..n]).to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event pump
+// ---------------------------------------------------------------------------
+
+fn x11_event_property_ignored(h: X11WmHost, win: u32, atom: u32) -> bool {
+    let count = h.atom_count
+    if count <= 0i32 { return false }
+    let limit = if count > X11_MAX_ATOMS { X11_MAX_ATOMS } else { count }
+    let i: i32 = 0i32
+    while i < limit {
+        let entry = h.atoms[i.to_u64()]
+        if entry.atom == atom {
+            let n = x11_fixed_cstr_len(entry.name)
+            return x11_property_notify_ignored(
+                win == h.root, entry.name[0..n],
+            )
+        }
+        i += 1i32
+    }
+    false
+}
+
+fn x11_window_is_ours_event(h: X11WmHost, win: u32) -> bool needs { X11CoreXcb, std.Unsafe } {
+    if h.conn == 0u64 { return false }
+    let setup_ptr = X11CoreXcb.get_setup(h.conn)
+    if setup_ptr == 0u64 { return false }
+    let setup = x11_read_at<XcbSetup>(setup_ptr)
+    x11_window_is_ours(win, setup.resource_id_base, setup.resource_id_mask)
+}
+
+fn x11_poll_event_impl(ev_ptr: u64) -> i32 needs {
+    X11CoreXcb, X11CoreLibc, BloodGlobals, std.Unsafe,
+} {
+    if ev_ptr == 0u64 || x11_host_ready_impl() == 0i32 { return 0i32 }
+    let raw_state = x11_slot_read()
+    if raw_state == 0u64 { return 0i32 }
+    let st = x11_state_read(raw_state)
+    if st.host_ptr == 0u64 { return 0i32 }
+    let host_ptr = st.host_ptr
+    while true {
+        let h0 = x11_host_read(host_ptr)
+        if h0.conn == 0u64 { return 0i32 }
+        let raw = X11CoreXcb.poll_for_event(h0.conn)
+        if raw == 0u64 { return 0i32 }
+        let resp = x11_read_byte(raw, 0u64)
+        let ty = resp & 0x7Fu8
+        let synthetic = (resp & 0x80u8) != 0u8
+        x11_write_at<WmEvent>(ev_ptr, WmEvent.zero())
+        let h = x11_host_read(host_ptr)
+        let ev = WmEvent.zero()
+        let known = true
+        match ty {
+            X11_EVENT_ERROR => { known = false }
+            X11_EVENT_BUTTON_PRESS => {
+                let c = x11_read_at<XcbButtonPressEvent>(raw)
+                ev.kind = EV_BUTTON_PRESS
+                ev.win = c.event.to_u64()
+                ev.x = c.event_x.to_i32()
+                ev.y = c.event_y.to_i32()
+                ev.w = c.root_x.to_i32()
+                ev.h = c.root_y.to_i32()
+                ev.button = c.detail
+                ev.mods = c.state
+                ev.synthetic = if synthetic { 1u8 } else { 0u8 }
+                ev.data[0] = c.time.to_i64()
+            }
+            X11_EVENT_BUTTON_RELEASE => {
+                let c = x11_read_at<XcbButtonPressEvent>(raw)
+                ev.kind = EV_BUTTON_RELEASE
+                ev.win = c.event.to_u64()
+                ev.x = c.event_x.to_i32()
+                ev.y = c.event_y.to_i32()
+                ev.w = c.root_x.to_i32()
+                ev.h = c.root_y.to_i32()
+                ev.button = c.detail
+                ev.mods = c.state
+                ev.synthetic = if synthetic { 1u8 } else { 0u8 }
+                ev.data[0] = c.time.to_i64()
+            }
+            X11_EVENT_MOTION_NOTIFY => {
+                let c = x11_read_at<XcbMotionNotifyEvent>(raw)
+                ev.kind = EV_MOTION
+                ev.win = c.event.to_u64()
+                ev.x = c.event_x.to_i32()
+                ev.y = c.event_y.to_i32()
+                ev.w = c.root_x.to_i32()
+                ev.h = c.root_y.to_i32()
+                ev.mods = c.state
+                ev.data[0] = c.time.to_i64()
+            }
+            X11_EVENT_KEY_PRESS | X11_EVENT_KEY_RELEASE => {
+                let c = x11_read_at<XcbKeyPressEvent>(raw)
+                ev.kind = if ty == X11_EVENT_KEY_PRESS { EV_KEY_PRESS } else { EV_KEY_RELEASE }
+                ev.win = c.event.to_u64()
+                ev.keycode = c.detail
+                ev.mods = c.state
+                ev.data[0] = c.time.to_i64()
+                ev.x = c.root_x.to_i32()
+                ev.y = c.root_y.to_i32()
+                if h.keysyms != 0u64 {
+                    let off = x11_keysym_offset(
+                        c.detail, 0u8, h.min_keycode, h.max_keycode,
+                        h.keysyms_per_code,
+                    )
+                    if off >= 0i64 {
+                        let sym = std.ffi.Ptr.from_raw<u32>(h.keysyms)
+                            .read_at(off.to_u64())
+                        ev.keysym = sym
+                    }
+                }
+            }
+            X11_EVENT_MAP_REQUEST => {
+                let c = x11_read_at<XcbMapRequestEvent>(raw)
+                let cookie = X11CoreXcb.get_window_attributes(h.conn, c.window)
+                x11_rt_tick_impl()
+                let attrs_ptr = X11CoreXcb.get_window_attributes_reply(
+                    h.conn, cookie, 0u64,
+                )
+                if attrs_ptr == 0u64 {
+                    known = false
+                } else {
+                    let attrs = x11_read_at<XcbGetWindowAttributesReply>(attrs_ptr)
+                    x11_free_raw(attrs_ptr)
+                    if attrs.class_ == X11_WINDOW_CLASS_INPUT_ONLY {
+                        let _ = X11CoreXcb.map_window(h.conn, c.window)
+                        let _ = X11CoreXcb.flush(h.conn)
+                        known = false
+                    } else {
+                        ev.kind = EV_MAP_REQUEST
+                        ev.win = c.window.to_u64()
+                        ev.data[0] = c.parent.to_i64()
+                    }
+                }
+            }
+            X11_EVENT_CONFIGURE_REQUEST => {
+                let c = x11_read_at<XcbConfigureRequestEvent>(raw)
+                ev.kind = EV_CONFIGURE_REQUEST
+                ev.win = c.window.to_u64()
+                ev.x = c.x.to_i32()
+                ev.y = c.y.to_i32()
+                ev.w = c.width.to_i32()
+                ev.h = c.height.to_i32()
+                ev.border = c.border_width.to_i32()
+                ev.mode = (c.value_mask & 0xFFu16).to_u8()
+                ev.data[0] = c.value_mask.to_i64()
+                ev.data[1] = c.parent.to_i64()
+                ev.data[2] = c.sibling.to_i64()
+                ev.data[3] = c.stack_mode.to_i64()
+            }
+            X11_EVENT_DESTROY_NOTIFY => {
+                let c = x11_read_at<XcbDestroyNotifyEvent>(raw)
+                ev.kind = EV_DESTROY_NOTIFY
+                ev.win = c.window.to_u64()
+                ev.atom = c.event.to_u64()
+            }
+            X11_EVENT_UNMAP_NOTIFY => {
+                let c = x11_read_at<XcbUnmapNotifyEvent>(raw)
+                ev.kind = EV_UNMAP_NOTIFY
+                ev.win = c.window.to_u64()
+                ev.synthetic = if synthetic { 1u8 } else { 0u8 }
+                ev.data[0] = c.event.to_i64()
+                ev.data[1] = c.from_configure.to_i64()
+            }
+            X11_EVENT_PROPERTY_NOTIFY => {
+                let c = x11_read_at<XcbPropertyNotifyEvent>(raw)
+                if x11_event_property_ignored(h, c.window, c.atom) {
+                    known = false
+                } else {
+                    ev.kind = EV_PROPERTY_NOTIFY
+                    ev.win = c.window.to_u64()
+                    ev.atom = c.atom.to_u64()
+                    ev.mode = c.state
+                    ev.data[0] = c.time.to_i64()
+                }
+            }
+            X11_EVENT_CLIENT_MESSAGE => {
+                let c = x11_read_at<XcbClientMessageEvent>(raw)
+                ev.kind = EV_CLIENT_MESSAGE
+                ev.win = c.window.to_u64()
+                ev.atom = c.type_.to_u64()
+                let i: u64 = 0u64
+                while i < 5u64 {
+                    ev.data[i] = c.data[i].to_i64()
+                    i += 1u64
+                }
+            }
+            X11_EVENT_FOCUS_IN | X11_EVENT_FOCUS_OUT => {
+                let c = x11_read_at<XcbFocusInEvent>(raw)
+                ev.kind = if ty == X11_EVENT_FOCUS_IN { EV_FOCUS_IN } else { EV_FOCUS_OUT }
+                ev.win = c.event.to_u64()
+                ev.mode = c.mode
+                ev.data[0] = c.detail.to_i64()
+            }
+            X11_EVENT_ENTER_NOTIFY | X11_EVENT_LEAVE_NOTIFY => {
+                let c = x11_read_at<XcbEnterNotifyEvent>(raw)
+                ev.kind = if ty == X11_EVENT_ENTER_NOTIFY { EV_ENTER } else { EV_LEAVE }
+                ev.win = c.event.to_u64()
+                ev.x = c.event_x.to_i32()
+                ev.y = c.event_y.to_i32()
+                ev.w = c.root_x.to_i32()
+                ev.h = c.root_y.to_i32()
+                ev.mode = c.mode
+                ev.data[0] = c.detail.to_i64()
+                ev.data[1] = c.time.to_i64()
+            }
+            X11_EVENT_EXPOSE => {
+                let c = x11_read_at<XcbExposeEvent>(raw)
+                ev.kind = EV_EXPOSE
+                ev.win = c.window.to_u64()
+                ev.x = c.x.to_i32()
+                ev.y = c.y.to_i32()
+                ev.w = c.width.to_i32()
+                ev.h = c.height.to_i32()
+                ev.data[0] = c.count.to_i64()
+            }
+            X11_EVENT_MAPPING_NOTIFY => {
+                let c = x11_read_at<XcbMappingNotifyEvent>(raw)
+                ev.kind = EV_MAPPING_NOTIFY
+                ev.mode = c.request
+                ev.data[0] = c.first_keycode.to_i64()
+                ev.data[1] = c.count.to_i64()
+            }
+            X11_EVENT_CONFIGURE_NOTIFY | X11_EVENT_REPARENT_NOTIFY |
+            X11_EVENT_CREATE_NOTIFY | X11_EVENT_SELECTION_CLEAR |
+            X11_EVENT_SELECTION_REQUEST => { known = false }
+            X11_EVENT_MAP_NOTIFY => {
+                let c = x11_read_at<XcbMapNotifyEvent>(raw)
+                if !x11_window_is_ours_event(h, c.window) {
+                    known = false
+                } else {
+                    ev.kind = EV_MAP_NOTIFY
+                    ev.win = c.window.to_u64()
+                    ev.data[0] = c.event.to_i64()
+                    ev.data[1] = c.override_redirect.to_i64()
+                }
+            }
+            _ => { known = false }
+        }
+        if !known {
+            if ty == X11_EVENT_GE_GENERIC {
+                let ge = x11_read_at<XcbGeGenericEvent>(raw)
+                if h.xinput_opcode != 0u8 && ge.extension == h.xinput_opcode &&
+                    (ge.event_type == X11_XINPUT_RAW_MOTION ||
+                     ge.event_type == X11_XINPUT_MOTION) {
+                    ev.kind = EV_XI_RAW_MOTION
+                    known = true
+                }
+            }
+            if !known && h.randr_event_base != 0u8 &&
+                ty.to_u32() == h.randr_event_base.to_u32() + X11_RANDR_SCREEN_CHANGE_NOTIFY {
+                let c = x11_read_at<XcbRandrScreenChangeNotifyEvent>(raw)
+                ev.kind = EV_RANDR_SCREEN_CHANGE
+                ev.win = c.root.to_u64()
+                ev.w = c.width.to_i32()
+                ev.h = c.height.to_i32()
+                ev.data[0] = c.timestamp.to_i64()
+                known = true
+            } else if h.randr_event_base != 0u8 &&
+                ty.to_u32() == h.randr_event_base.to_u32() + X11_RANDR_NOTIFY {
+                let c = x11_read_at<XcbRandrNotifyEvent>(raw)
+                ev.kind = EV_RANDR_NOTIFY
+                ev.mode = c.sub_code
+                if c.sub_code == X11_RANDR_NOTIFY_CRTC_CHANGE {
+                    let cc = x11_read_at<XcbRandrCrtcChange>(raw + 4u64)
+                    ev.win = cc.window.to_u64()
+                    ev.atom = cc.crtc.to_u64()
+                    ev.x = cc.x.to_i32()
+                    ev.y = cc.y.to_i32()
+                    ev.w = cc.width.to_i32()
+                    ev.h = cc.height.to_i32()
+                    ev.data[0] = cc.timestamp.to_i64()
+                } else if c.sub_code == X11_RANDR_NOTIFY_OUTPUT_CHANGE {
+                    let oc = x11_read_at<XcbRandrOutputChange>(raw + 4u64)
+                    ev.win = oc.window.to_u64()
+                    ev.atom = oc.output.to_u64()
+                    ev.data[0] = oc.timestamp.to_i64()
+                    ev.data[1] = oc.crtc.to_i64()
+                    ev.data[2] = oc.mode.to_i64()
+                } else if c.sub_code == X11_RANDR_NOTIFY_OUTPUT_PROPERTY {
+                    let op = x11_read_at<XcbRandrOutputProperty>(raw + 4u64)
+                    ev.win = op.window.to_u64()
+                    ev.atom = op.atom.to_u64()
+                    ev.data[0] = op.timestamp.to_i64()
+                }
+                known = true
+            }
+        }
+        x11_free_raw(raw)
+        if known {
+            x11_write_at<WmEvent>(ev_ptr, ev)
+            return 1i32
+        }
+    }
+    0i32
+}
+
+@c_fn("wm_poll_event")
+pub fn x11_poll_event_host(_handle: u64, ev_ptr: u64) -> i32 {
+    provide { X11CoreXcb, X11CoreLibc, BloodGlobals, std.Unsafe } {
+        x11_poll_event_impl(ev_ptr)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// X11 session environment
+// ---------------------------------------------------------------------------
+
+fn x11_wayland_session_alive_impl() -> i32 needs {
+    X11CoreLibc, std.Unsafe,
+} {
+    let display = X11CoreLibc.getenv_raw(std.ffi.CStr.as_ptr(c"WAYLAND_DISPLAY"))
+    if display == 0u64 || x11_cstr_byte(display, 0u64) == 0u8 { return 0i32 }
+    let path: [u8; 512] = [0u8; 512]
+    let plen: u64 = 0u64
+    if x11_cstr_byte(display, 0u64) == 47u8 {
+        let dlen = x11_cstr_len(display)
+        if dlen >= 512u64 { return 0i32 }
+        let i: u64 = 0u64
+        while i < dlen {
+            path[i] = x11_cstr_byte(display, i)
+            i += 1u64
+        }
+        path[dlen] = 0u8
+        plen = dlen
+    } else {
+        let runtime = X11CoreLibc.getenv_raw(std.ffi.CStr.as_ptr(c"XDG_RUNTIME_DIR"))
+        if runtime == 0u64 || x11_cstr_byte(runtime, 0u64) == 0u8 { return 0i32 }
+        let rlen = x11_cstr_len(runtime)
+        let dlen = x11_cstr_len(display)
+        if rlen + 1u64 + dlen >= 512u64 { return 0i32 }
+        let i: u64 = 0u64
+        while i < rlen {
+            path[i] = x11_cstr_byte(runtime, i)
+            i += 1u64
+        }
+        path[rlen] = 47u8
+        let j: u64 = 0u64
+        while j < dlen {
+            path[rlen + 1u64 + j] = x11_cstr_byte(display, j)
+            j += 1u64
+        }
+        let end = rlen + 1u64 + dlen
+        path[end] = 0u8
+        plen = end
+    }
+    let fd = X11CoreLibc.socket(X11_AF_UNIX, X11_SOCK_STREAM, 0i32)
+    if fd < 0i32 { return 0i32 }
+    if plen >= X11_SUN_PATH_MAX {
+        let _ = X11CoreLibc.close(fd)
+        return 0i32
+    }
+    let addr: [u8; 110] = [0u8; 110]
+    addr[0] = 1u8
+    addr[1] = 0u8
+    let i: u64 = 0u64
+    while i < plen {
+        addr[2u64 + i] = path[i]
+        i += 1u64
+    }
+    addr[2u64 + plen] = 0u8
+    let ok = X11CoreLibc.connect(fd, addr, X11_SOCKADDR_UN_SIZE) == 0i32
+    let _ = X11CoreLibc.close(fd)
+    if ok { 1i32 } else { 0i32 }
+}
+
+@c_fn("wm_wayland_session_alive")
+pub fn x11_wayland_session_alive_host() -> i32 {
+    provide { X11CoreLibc, std.Unsafe } { x11_wayland_session_alive_impl() }
+}
+
+@c_fn("wm_env_set")
+pub fn x11_env_set_host(name_ptr: u64, name_len: u64,
+                        value_ptr: u64, value_len: u64) -> i32 {
+    provide { X11CoreLibc, std.Unsafe } {
+        if name_ptr == 0u64 || name_len == 0u64 ||
+            value_ptr == 0u64 || value_len == 0u64 { return 0i32 }
+        let namebuf: [u8; 128] = [0u8; 128]
+        let valuebuf: [u8; 1024] = [0u8; 1024]
+        let nlen = if name_len < 127u64 { name_len } else { 127u64 }
+        let i: u64 = 0u64
+        while i < nlen {
+            namebuf[i] = x11_read_byte(name_ptr, i)
+            i += 1u64
+        }
+        namebuf[nlen] = 0u8
+        let vlen = if value_len < 1023u64 { value_len } else { 1023u64 }
+        let j: u64 = 0u64
+        while j < vlen {
+            valuebuf[j] = x11_read_byte(value_ptr, j)
+            j += 1u64
+        }
+        valuebuf[vlen] = 0u8
+        if X11CoreLibc.setenv(namebuf, valuebuf, 1i32) == 0i32 { 1i32 } else { 0i32 }
+    }
+}
+
+@c_fn("wm_env_unset")
+pub fn x11_env_unset_host(name_ptr: u64, name_len: u64) -> i32 {
+    provide { X11CoreLibc, std.Unsafe } {
+        if name_ptr == 0u64 || name_len == 0u64 { return 0i32 }
+        let namebuf: [u8; 128] = [0u8; 128]
+        let nlen = if name_len < 127u64 { name_len } else { 127u64 }
+        let i: u64 = 0u64
+        while i < nlen {
+            namebuf[i] = x11_read_byte(name_ptr, i)
+            i += 1u64
+        }
+        namebuf[nlen] = 0u8
+        if X11CoreLibc.unsetenv(namebuf) == 0i32 { 1i32 } else { 0i32 }
+    }
+}
+
+fn x11_run_quiet_argv(argv: [u64]) -> bool needs { X11CoreLibc, std.Unsafe } {
+    let pid = X11CoreLibc.fork()
+    if pid < 0i32 { return false }
+    if pid == 0i32 {
+        let devnull = X11CoreLibc.open_raw(
+            std.ffi.CStr.as_ptr(c"/dev/null"), X11_O_RDWR,
+        )
+        if devnull >= 0i32 {
+            let _ = X11CoreLibc.dup2(devnull, X11_FILENO_STDIN)
+            let _ = X11CoreLibc.dup2(devnull, X11_FILENO_STDOUT)
+            let _ = X11CoreLibc.dup2(devnull, X11_FILENO_STDERR)
+            if devnull > 2i32 { let _ = X11CoreLibc.close(devnull) }
+        }
+        let _ = X11CoreLibc.execvp(argv[0], argv)
+        X11CoreLibc.exit_now(127i32)
+        return false
+    }
+    let status = X11CoreI32Box { value: 0i32 }
+    let rc = X11CoreLibc.waitpid(pid, mut status, 0i32)
+    let waiting = rc < 0i32
+    while waiting {
+        let err_ptr = X11CoreLibc.errno_location()
+        let err = if err_ptr != 0u64 { x11_read_at<i32>(err_ptr) } else { 0i32 }
+        if err != X11_EINTR { return false }
+        rc = X11CoreLibc.waitpid(pid, mut status, 0i32)
+        waiting = rc < 0i32
+    }
+    (status.value & 0x7F) == 0i32 && ((status.value >> 8) & 0xFF) == 0i32
+}
+
+@c_fn("wm_session_env_notify")
+pub fn x11_session_env_notify_host() -> i32 {
+    provide { X11CoreLibc, std.Unsafe } {
+        let unset_argv: [u64; 7] = [
+            std.ffi.CStr.as_ptr(c"systemctl"),
+            std.ffi.CStr.as_ptr(c"--user"),
+            std.ffi.CStr.as_ptr(c"unset-environment"),
+            std.ffi.CStr.as_ptr(c"WAYLAND_DISPLAY"),
+            std.ffi.CStr.as_ptr(c"WAYLAND_SOCKET"),
+            0u64, 0u64,
+        ]
+        let _ = x11_run_quiet_argv(unset_argv)
+
+        let names: [u64; 6] = [
+            std.ffi.CStr.as_ptr(c"DISPLAY"),
+            std.ffi.CStr.as_ptr(c"XAUTHORITY"),
+            std.ffi.CStr.as_ptr(c"XDG_SESSION_TYPE"),
+            std.ffi.CStr.as_ptr(c"XDG_CURRENT_DESKTOP"),
+            std.ffi.CStr.as_ptr(c"XDG_SESSION_DESKTOP"),
+            std.ffi.CStr.as_ptr(c"DESKTOP_SESSION"),
+        ]
+        let present: [u64; 6] = [0u64; 6]
+        let count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < 6u64 {
+            let value = X11CoreLibc.getenv_raw(names[i])
+            if value != 0u64 && x11_cstr_byte(value, 0u64) != 0u8 {
+                present[count] = names[i]
+                count += 1u64
+            }
+            i += 1u64
+        }
+        if count == 0u64 { return 1i32 }
+
+        let argv: [u64; 10] = [0u64; 10]
+        argv[0] = std.ffi.CStr.as_ptr(c"dbus-update-activation-environment")
+        argv[1] = std.ffi.CStr.as_ptr(c"--systemd")
+        let at: u64 = 2u64
+        let j: u64 = 0u64
+        while j < count {
+            argv[at] = present[j]
+            at += 1u64
+            j += 1u64
+        }
+        argv[at] = 0u64
+        if x11_run_quiet_argv(argv) { return 1i32 }
+
+        let argv_plain: [u64; 10] = [0u64; 10]
+        argv_plain[0] = std.ffi.CStr.as_ptr(c"dbus-update-activation-environment")
+        let at2: u64 = 1u64
+        let k: u64 = 0u64
+        while k < count {
+            argv_plain[at2] = present[k]
+            at2 += 1u64
+            k += 1u64
+        }
+        argv_plain[at2] = 0u64
+        if x11_run_quiet_argv(argv_plain) { 1i32 } else { 0i32 }
+    }
+}

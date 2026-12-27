@@ -32,7 +32,7 @@
  * textually identical except for `static` removal on cross-module functions
  * (prototyped below) and per-file includes.
  *
- *   x11_core.c    host state, connection lifecycle, error handling, atom cache, event pump
+ *   backend/x11_core_host.blood    host state, connection lifecycle, error handling, atom cache, event pump
  *   backend/x11_window_host.blood  window management requests, properties, focus, message sends, cursors, selections
  *   x11_input.c   keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2
  *   x11_draw.c    Xft fonts, text measurement, drawing surface, rect/text/image drawing, graphics release
@@ -280,19 +280,36 @@ typedef struct WmHost {
     int cursor_count;
 } WmHost;
 
-/* The single process-global host instance (defined in x11_core.c). The
- * X11 and Wayland hosts share one link namespace, so the X11 spelling is
- * emitted as x11_g_host (wayland_core.c already defines g_host). */
-extern WmHost g_host __asm__("x11_g_host");
+/* The single host instance is owned by Blood (backend/x11_core_host.blood)
+ * and stored in BLOOD_SLOT_X11_CORE. Modules still access its fields through
+ * `g_host`; the accessor returns the current C-heap WmHost allocation and
+ * must not be cached across wm_open/wm_close. */
+WmHost *wm_x11_host_ptr(void);
+#define g_host (*wm_x11_host_ptr())
+
+/* Layout contract with the @repr(C) mirrors in backend/x11_core_host.blood. */
+_Static_assert(sizeof(WmHost) == 10728, "WmHost layout");
+_Static_assert(offsetof(WmHost, conn) == 8, "WmHost.conn offset");
+_Static_assert(offsetof(WmHost, screen) == 24, "WmHost.screen offset");
+_Static_assert(offsetof(WmHost, root) == 32, "WmHost.root offset");
+_Static_assert(offsetof(WmHost, dpy) == 40, "WmHost.dpy offset");
+_Static_assert(offsetof(WmHost, visual) == 56, "WmHost.visual offset");
+_Static_assert(offsetof(WmHost, colormap) == 64, "WmHost.colormap offset");
+_Static_assert(offsetof(WmHost, atoms) == 76, "WmHost.atoms offset");
+_Static_assert(offsetof(WmHost, atom_count) == 8780, "WmHost.atom_count offset");
+_Static_assert(offsetof(WmHost, keysyms) == 8792, "WmHost.keysyms offset");
+_Static_assert(offsetof(WmHost, fonts) == 8880, "WmHost.fonts offset");
+_Static_assert(offsetof(WmHost, cursors) == 10464, "WmHost.cursors offset");
+_Static_assert(offsetof(WmHost, cursor_count) == 10720, "WmHost.cursor_count offset");
 
 /* ------------------------------------------------------------------------- */
 /* Cross-module prototypes                                                    */
 /* ------------------------------------------------------------------------- */
 
-/* --- x11_core.c: host state, connection lifecycle, error handling, atom cache, event pump --- */
+/* --- backend/x11_core_host.blood: host state, lifecycle, errors, atoms, event pump --- */
 int host_ready(void);
 /* cstr_arg is an inline helper in host_text_util.h (shared with Wayland). */
-/* One-shot stderr warning for a backend table overflow (see x11_core.c). */
+/* One-shot stderr warning for a backend table overflow (see backend/x11_core_host.blood). */
 void wm_warn_once(uint32_t slot);
 uint32_t atom_intern_cached(const char *name);
 int check_void(xcb_void_cookie_t cookie);
@@ -370,7 +387,7 @@ int32_t wm_unmap_client(uint64_t win, uint32_t root_mask, uint32_t client_mask);
  * offscreen entries) under one server grab. */
 int32_t wm_apply_visibility(const WmVisEntry *entries, size_t len);
 
-/* --- X11 session environment (x11_core.c; Rust backend/x11/session.rs) --- */
+/* --- X11 session environment (backend/x11_core_host.blood; Rust backend/x11/session.rs) --- */
 int32_t wm_wayland_session_alive(void);
 int32_t wm_env_set(const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len);
 int32_t wm_env_unset(const uint8_t *name, size_t name_len);
