@@ -1,0 +1,826 @@
+namespace instantwm
+
+// Regression tests for ext-workspace request/commit/sync policy. The model
+// below explores bounded multi-request batches against the same
+// workspace_transition function; the direct tests pin full-capacity and
+// out-of-range edge cases.
+
+fn workspace_test_step(
+    mut state: WorkspaceProtocolState, event: WorkspaceEvent,
+    action_limit: u32, item_limit: u32,
+) -> WorkspaceProtocolEffects {
+    let out = WorkspaceProtocolEffects.empty()
+    workspace_transition(mut state, event, action_limit, item_limit, mut out)
+    out
+}
+
+fn workspace_test_request(
+    mut state: WorkspaceProtocolState, kind: u32, seq: u32, has_name: bool,
+    action_limit: u32, item_limit: u32,
+) -> WorkspaceProtocolEffects {
+    workspace_test_step(
+        mut state, WorkspaceEvent.Request(kind, seq, has_name),
+        action_limit, item_limit,
+    )
+}
+
+test "workspace protocol batches activate deactivate and queue capacity" {
+    let state = workspace_state_init(3u32, WORKSPACE_MAX)
+    assert state.count == 3u32
+    assert state.active_mask == 1u32
+    assert state.next_seq == 4u32 && state.next_desktop == 3u32
+    assert workspace_test_step(mut state, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX).refresh == 1u32
+
+    // Activating queues a desktop-switch effect; deactivating the sole active
+    // workspace is ignored, while deactivating one of several active clears it.
+    let out = workspace_test_request(mut state, WORKSPACE_REQ_ACTIVATE, 2u32, false, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.ok == 1u32 && out.slot == 0u32 && state.action_count == 1u32
+    let out = workspace_test_request(mut state, WORKSPACE_REQ_DEACTIVATE, 2u32, false, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.ok == 1u32 && out.slot == 1u32
+    let out = workspace_test_step(mut state, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.ok == 1u32 && out.refresh == 1u32 && out.done == 1u32
+    assert out.count == 1u32
+    assert out.items[0u64].kind == WORKSPACE_EFFECT_ACTIVATE
+    assert out.items[0u64].desktop == 1u32
+    assert state.active_mask == (1u32 << 1u32)
+    assert state.action_count == 0u32
+
+    let out = workspace_test_step(
+        mut state, WorkspaceEvent.Sync(3u32, 3u32, 4u32),
+        WORKSPACE_MAX, WORKSPACE_MAX,
+    )
+    assert out.ok == 1u32 && state.active_mask == 3u32 && state.urgent_mask == 4u32
+    let out = workspace_test_request(mut state, WORKSPACE_REQ_DEACTIVATE, 2u32, false, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.ok == 1u32
+    let out = workspace_test_step(mut state, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.count == 0u32
+    assert state.active_mask == 1u32
+
+    // Queue capacity: the 33rd request is dropped and cannot take effect.
+    state = workspace_state_init(3u32, WORKSPACE_MAX)
+    let i: u32 = 0u32
+    while i < WORKSPACE_MAX {
+        let out = workspace_test_request(mut state, WORKSPACE_REQ_ACTIVATE, 2u32, false, WORKSPACE_MAX, WORKSPACE_MAX)
+        assert out.ok == 1u32 && out.slot == i
+        i += 1u32
+    }
+    let out = workspace_test_request(mut state, WORKSPACE_REQ_ACTIVATE, 3u32, false, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.ok == 0u32 && state.action_count == WORKSPACE_MAX
+    let out = workspace_test_step(mut state, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.count == WORKSPACE_MAX
+    assert state.active_mask == (1u32 << 1u32)
+
+    // A smaller queue bound leaves the state unchanged on overflow.
+    state = workspace_state_init(3u32, WORKSPACE_MAX)
+    assert workspace_test_request(mut state, WORKSPACE_REQ_ACTIVATE, 1u32, false, 2u32, WORKSPACE_MAX).ok == 1u32
+    assert workspace_test_request(mut state, WORKSPACE_REQ_ACTIVATE, 2u32, false, 2u32, WORKSPACE_MAX).ok == 1u32
+    let out = workspace_test_request(mut state, WORKSPACE_REQ_ACTIVATE, 3u32, false, 2u32, WORKSPACE_MAX)
+    assert out.ok == 0u32 && state.action_count == 2u32
+}
+
+test "workspace protocol remove rules fallback and stale targets" {
+    let state = workspace_state_init(3u32, WORKSPACE_MAX)
+    state.urgent_mask = 1u32
+    let out = workspace_test_request(mut state, WORKSPACE_REQ_REMOVE, 1u32, false, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.ok == 1u32
+    let out = workspace_test_step(mut state, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.count == 2u32
+    assert out.items[0u64].kind == WORKSPACE_EFFECT_REMOVE && out.items[0u64].seq == 1u32
+    assert out.items[1u64].kind == WORKSPACE_EFFECT_ACTIVATE && out.items[1u64].desktop == 1u32
+    assert state.count == 2u32
+    assert state.items[0u64].seq == 2u32 && state.items[0u64].desktop == 1u32
+    assert state.active_mask == (1u32 << 1u32)
+    assert state.urgent_mask == 0u32
+
+    // Removing the active workspace falls back to the first remaining item.
+    state.urgent_mask = (1u32 << 1u32) | (1u32 << 2u32)
+    let out = workspace_test_request(mut state, WORKSPACE_REQ_REMOVE, 2u32, false, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.ok == 1u32
+    let out = workspace_test_step(mut state, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.count == 2u32
+    assert out.items[0u64].kind == WORKSPACE_EFFECT_REMOVE && out.items[0u64].seq == 2u32
+    assert out.items[1u64].kind == WORKSPACE_EFFECT_ACTIVATE && out.items[1u64].desktop == 2u32
+    assert state.count == 1u32 && state.items[0u64].seq == 3u32
+    assert state.active_mask == (1u32 << 2u32)
+    assert (state.urgent_mask & (1u32 << 1u32)) == 0u32
+
+    // Removing the last workspace is rejected at commit; the item and active
+    // mask stay in place and no remove/activate effect is emitted.
+    let out = workspace_test_request(mut state, WORKSPACE_REQ_REMOVE, 3u32, false, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.ok == 1u32
+    let out = workspace_test_step(mut state, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert state.count == 1u32 && state.items[0u64].seq == 3u32
+    assert state.active_mask == (1u32 << 2u32)
+    assert out.count == 0u32
+
+    // Unknown queues are rejected; queued targets removed before commit become
+    // stale and are ignored in order.
+    let out = workspace_test_request(mut state, WORKSPACE_REQ_ACTIVATE, 99u32, false, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.ok == 0u32 && state.action_count == 0u32
+    let out = workspace_test_request(mut state, WORKSPACE_REQ_ACTIVATE, 3u32, false, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.ok == 1u32
+    let out = workspace_test_step(
+        mut state, WorkspaceEvent.Sync(1u32, 1u32, 0u32),
+        WORKSPACE_MAX, WORKSPACE_MAX,
+    )
+    assert out.ok == 1u32 && state.count == 1u32
+    assert state.items[0u64].seq == 4u32
+    let out = workspace_test_step(mut state, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.count == 0u32 && out.refresh == 1u32 && out.done == 1u32
+    assert state.active_mask == 1u32
+
+    // Within one batch, queueing activate before remove orders the effects as
+    // requested and leaves the fallback activation last.
+    state = workspace_state_init(2u32, WORKSPACE_MAX)
+    assert workspace_test_request(mut state, WORKSPACE_REQ_ACTIVATE, 2u32, false, WORKSPACE_MAX, WORKSPACE_MAX).ok == 1u32
+    assert workspace_test_request(mut state, WORKSPACE_REQ_REMOVE, 2u32, false, WORKSPACE_MAX, WORKSPACE_MAX).ok == 1u32
+    let out = workspace_test_step(mut state, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.count == 3u32
+    assert out.items[0u64].kind == WORKSPACE_EFFECT_ACTIVATE && out.items[0u64].desktop == 1u32
+    assert out.items[1u64].kind == WORKSPACE_EFFECT_REMOVE && out.items[1u64].seq == 2u32
+    assert out.items[2u64].kind == WORKSPACE_EFFECT_ACTIVATE && out.items[2u64].desktop == 0u32
+    assert state.count == 1u32 && state.active_mask == 1u32
+
+    // Reverse queue order: activate is stale after remove and is ignored.
+    state = workspace_state_init(2u32, WORKSPACE_MAX)
+    assert workspace_test_request(mut state, WORKSPACE_REQ_REMOVE, 2u32, false, WORKSPACE_MAX, WORKSPACE_MAX).ok == 1u32
+    assert workspace_test_request(mut state, WORKSPACE_REQ_ACTIVATE, 2u32, false, WORKSPACE_MAX, WORKSPACE_MAX).ok == 1u32
+    let out = workspace_test_step(mut state, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.count == 1u32 && out.items[0u64].kind == WORKSPACE_EFFECT_REMOVE
+    assert state.active_mask == 1u32 && state.count == 1u32
+}
+
+test "workspace protocol create and remove batches follow index name and sequence rules" {
+    let state = workspace_state_init(2u32, WORKSPACE_MAX)
+    assert workspace_test_request(mut state, WORKSPACE_REQ_CREATE, 0u32, false, WORKSPACE_MAX, WORKSPACE_MAX).ok == 1u32
+    assert workspace_test_request(mut state, WORKSPACE_REQ_CREATE, 0u32, true, WORKSPACE_MAX, WORKSPACE_MAX).ok == 1u32
+    assert workspace_test_request(mut state, WORKSPACE_REQ_REMOVE, 1u32, false, WORKSPACE_MAX, WORKSPACE_MAX).ok == 1u32
+    let out = workspace_test_step(mut state, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.count == 4u32
+    assert out.items[0u64].kind == WORKSPACE_EFFECT_CREATE
+    assert out.items[0u64].seq == 3u32 && out.items[0u64].desktop == 2u32
+    assert out.items[0u64].dynamic == 1u32 && out.items[0u64].index == 2u32
+    assert out.items[0u64].name_kind == WORKSPACE_NAME_NUMBER
+    assert out.items[0u64].name_number == 3u32
+    assert out.items[0u64].name_slot == 0xFFFFFFFFu32
+    assert out.items[1u64].kind == WORKSPACE_EFFECT_CREATE
+    assert out.items[1u64].seq == 4u32 && out.items[1u64].desktop == 3u32
+    assert out.items[1u64].name_kind == WORKSPACE_NAME_CUSTOM
+    assert out.items[1u64].name_number == 0u32 && out.items[1u64].name_slot == 1u32
+    assert out.items[2u64].kind == WORKSPACE_EFFECT_REMOVE && out.items[2u64].seq == 1u32
+    assert out.items[3u64].kind == WORKSPACE_EFFECT_ACTIVATE && out.items[3u64].desktop == 1u32
+    assert state.count == 3u32
+    assert state.items[0u64].seq == 2u32 && state.items[1u64].seq == 3u32
+    assert state.items[2u64].seq == 4u32 && state.items[2u64].name_kind == WORKSPACE_NAME_CUSTOM
+    assert state.next_seq == 5u32 && state.next_desktop == 4u32
+    assert state.active_mask == (1u32 << 1u32)
+
+    // Item capacity drops create entirely without consuming a sequence.
+    let full = workspace_state_init(2u32, 2u32)
+    assert workspace_test_request(mut full, WORKSPACE_REQ_CREATE, 0u32, false, WORKSPACE_MAX, 2u32).ok == 1u32
+    let out = workspace_test_step(mut full, WorkspaceEvent.Commit, WORKSPACE_MAX, 2u32)
+    assert out.count == 0u32 && full.count == 2u32 && full.next_seq == 3u32
+    assert out.refresh == 1u32 && out.done == 1u32
+
+    // A dynamic item past the 32-bit tag range still has an index/name/seq and
+    // can be removed without touching active/urgent masks out of range.
+    let wide = workspace_state_init(1u32, WORKSPACE_MAX)
+    wide.next_desktop = 32u32
+    assert workspace_test_request(mut wide, WORKSPACE_REQ_CREATE, 0u32, false, WORKSPACE_MAX, WORKSPACE_MAX).ok == 1u32
+    let out = workspace_test_step(mut wide, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.count == 1u32 && out.items[0u64].desktop == 32u32
+    assert out.items[0u64].state_bits == 0u32
+    assert wide.count == 2u32 && wide.items[1u64].desktop == 32u32
+    assert workspace_test_request(mut wide, WORKSPACE_REQ_REMOVE, 2u32, false, WORKSPACE_MAX, WORKSPACE_MAX).ok == 1u32
+    let out = workspace_test_step(mut wide, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.count == 1u32 && out.items[0u64].kind == WORKSPACE_EFFECT_REMOVE
+    assert wide.count == 1u32 && wide.active_mask == 1u32 && wide.urgent_mask == 0u32
+}
+
+test "workspace protocol sync clamps masks preserves names and replaces out-of-range items" {
+    let state = workspace_state_init(3u32, WORKSPACE_MAX)
+    let out = workspace_test_step(mut state, WorkspaceEvent.SetName(1u32), WORKSPACE_MAX, WORKSPACE_MAX)
+    assert out.ok == 1u32 && out.seq == 2u32 && out.done == 1u32
+    assert state.items[1u64].name_kind == WORKSPACE_NAME_CUSTOM
+    let bad = workspace_test_step(mut state, WorkspaceEvent.SetName(9u32), WORKSPACE_MAX, WORKSPACE_MAX)
+    assert bad.ok == 0u32 && bad.done == 0u32 && bad.seq == 0u32
+
+    let out = workspace_test_step(
+        mut state, WorkspaceEvent.Sync(2u32, 1u32 << 1u32,
+            (1u32 << 1u32) | (1u32 << 2u32)),
+        WORKSPACE_MAX, WORKSPACE_MAX,
+    )
+    assert out.ok == 1u32 && out.refresh == 1u32 && out.done == 1u32
+    assert out.count == 1u32 && out.items[0u64].kind == WORKSPACE_EFFECT_REMOVE
+    assert out.items[0u64].seq == 3u32
+    assert state.count == 2u32 && state.active_mask == (1u32 << 1u32)
+    assert state.urgent_mask == (1u32 << 1u32)
+    assert state.items[1u64].name_kind == WORKSPACE_NAME_CUSTOM
+
+    // Invalid sync bounds are refused with no state change, effects or done.
+    let before = state
+    let out = workspace_test_step(
+        mut state, WorkspaceEvent.Sync(0u32, 1u32, 0u32),
+        WORKSPACE_MAX, WORKSPACE_MAX,
+    )
+    assert out.ok == 0u32 && out.done == 0u32 && out.refresh == 0u32 && out.count == 0u32
+    assert state == before
+    let out = workspace_test_step(
+        mut state, WorkspaceEvent.Sync(22u32, 1u32, 0u32),
+        WORKSPACE_MAX, WORKSPACE_MAX,
+    )
+    assert out.ok == 0u32 && state == before
+
+    // Growing the tag range creates base workspaces with default names and
+    // clamps/falls back the active mask.
+    let grow = workspace_state_init(1u32, WORKSPACE_MAX)
+    let out = workspace_test_step(
+        mut grow, WorkspaceEvent.Sync(3u32, 0u32, 0xFFFFFFFFu32),
+        WORKSPACE_MAX, WORKSPACE_MAX,
+    )
+    assert out.ok == 1u32 && out.count == 2u32
+    assert out.items[0u64].kind == WORKSPACE_EFFECT_CREATE
+    assert out.items[0u64].seq == 2u32 && out.items[0u64].desktop == 1u32
+    assert out.items[0u64].index == 1u32 && out.items[0u64].name_number == 2u32
+    assert out.items[1u64].seq == 3u32 && out.items[1u64].desktop == 2u32
+    assert out.items[1u64].index == 2u32 && out.items[1u64].name_number == 3u32
+    assert grow.count == 3u32 && grow.active_mask == 1u32 && grow.urgent_mask == 7u32
+    assert grow.items[1u64].name_kind == WORKSPACE_NAME_NUMBER
+    assert grow.items[2u64].name_kind == WORKSPACE_NAME_NUMBER
+
+    // Removing the only remaining out-of-range workspace during sync replaces
+    // it with the missing base tag instead of growing past the requested count.
+    let single = workspace_state_init(2u32, WORKSPACE_MAX)
+    assert workspace_test_request(mut single, WORKSPACE_REQ_REMOVE, 1u32, false, WORKSPACE_MAX, WORKSPACE_MAX).ok == 1u32
+    assert workspace_test_step(mut single, WorkspaceEvent.Commit, WORKSPACE_MAX, WORKSPACE_MAX).count == 2u32
+    assert single.count == 1u32 && single.items[0u64].desktop == 1u32
+    let out = workspace_test_step(
+        mut single, WorkspaceEvent.Sync(1u32, 1u32, 0u32),
+        WORKSPACE_MAX, WORKSPACE_MAX,
+    )
+    assert out.ok == 1u32 && out.count == 2u32
+    assert out.items[0u64].kind == WORKSPACE_EFFECT_REMOVE && out.items[0u64].seq == 2u32
+    assert out.items[1u64].kind == WORKSPACE_EFFECT_CREATE && out.items[1u64].seq == 3u32
+    assert out.items[1u64].desktop == 0u32 && out.items[1u64].name_number == 1u32
+    assert single.count == 1u32
+    assert single.items[0u64].seq == 3u32 && single.items[0u64].desktop == 0u32
+    assert single.active_mask == 1u32
+}
+
+// ---------------------------------------------------------------------------
+// Finite verification model
+// ---------------------------------------------------------------------------
+
+const WS_MODEL_ACTION_LIMIT: u32 = 2u32
+const WS_MODEL_ITEM_LIMIT: u32 = 2u32
+const WS_MODEL_SEQ_BUDGET: u32 = 3u32
+const WS_MODEL_EFFECT_LIMIT: u32 = 8u32
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct WorkspaceModelItem {
+    pub seq: u32,
+    pub desktop: u32,
+    pub dynamic: u32,
+    pub name_kind: u32,
+    pub name_number: u32,
+}
+
+pub fn WorkspaceModelItem.zero() -> WorkspaceModelItem {
+    WorkspaceModelItem {
+        seq: 0u32, desktop: 0u32, dynamic: 0u32,
+        name_kind: WORKSPACE_NAME_NUMBER, name_number: 0u32,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct WorkspaceModelPending {
+    pub kind: u32,
+    pub seq: u32,
+    pub has_name: u32,
+}
+
+pub fn WorkspaceModelPending.zero() -> WorkspaceModelPending {
+    WorkspaceModelPending { kind: 0u32, seq: 0u32, has_name: 0u32 }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct WorkspaceModelEffect {
+    pub kind: u32,
+    pub seq: u32,
+    pub desktop: u32,
+    pub dynamic: u32,
+    pub name_kind: u32,
+    pub name_number: u32,
+    pub index: u32,
+    pub state_bits: u32,
+    pub name_slot: u32,
+}
+
+pub fn WorkspaceModelEffect.zero() -> WorkspaceModelEffect {
+    WorkspaceModelEffect {
+        kind: 0u32, seq: 0u32, desktop: 0u32, dynamic: 0u32,
+        name_kind: WORKSPACE_NAME_NUMBER, name_number: 0u32, index: 0u32,
+        state_bits: 0u32, name_slot: 0xFFFFFFFFu32,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct WorkspaceModelOutcome {
+    pub ok: u32,
+    pub slot: u32,
+    pub seq: u32,
+    pub refresh: u32,
+    pub done: u32,
+    pub count: u32,
+    pub items: [WorkspaceModelEffect; 8],
+}
+
+pub fn WorkspaceModelOutcome.empty() -> WorkspaceModelOutcome {
+    WorkspaceModelOutcome {
+        ok: 0u32, slot: 0xFFFFFFFFu32, seq: 0u32,
+        refresh: 0u32, done: 0u32, count: 0u32,
+        items: [WorkspaceModelEffect.zero(); 8],
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct WorkspaceModelState {
+    pub count: u32,
+    pub next_seq: u32,
+    pub next_desktop: u32,
+    pub active_mask: u32,
+    pub urgent_mask: u32,
+    pub pending_count: u32,
+    pub items: [WorkspaceModelItem; 2],
+    pub pending: [WorkspaceModelPending; 2],
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum WorkspaceModelAction {
+    Request(u32, u32, bool),
+    Commit,
+    Sync(u32, u32, u32),
+    SetName(u32),
+}
+
+@derive(std.Copy)
+pub struct WorkspaceProtocolModel {}
+
+fn workspace_model_initial() -> WorkspaceModelState {
+    let s = WorkspaceModelState {
+        count: 1u32, next_seq: 2u32, next_desktop: 1u32,
+        active_mask: 1u32, urgent_mask: 0u32, pending_count: 0u32,
+        items: [WorkspaceModelItem.zero(); 2],
+        pending: [WorkspaceModelPending.zero(); 2],
+        invalid: false,
+    }
+    s.items[0u64] = WorkspaceModelItem {
+        seq: 1u32, desktop: 0u32, dynamic: 0u32,
+        name_kind: WORKSPACE_NAME_NUMBER, name_number: 1u32,
+    }
+    s
+}
+
+fn workspace_model_to_prod(s: WorkspaceModelState) -> WorkspaceProtocolState {
+    let p = WorkspaceProtocolState.empty()
+    p.next_seq = s.next_seq
+    p.next_desktop = s.next_desktop
+    p.active_mask = s.active_mask
+    p.urgent_mask = s.urgent_mask
+    p.count = s.count
+    p.action_count = s.pending_count
+    let i: u32 = 0u32
+    while i < WS_MODEL_ITEM_LIMIT {
+        let it = s.items[i.to_u64()]
+        p.items[i.to_u64()] = WorkspaceProtocolItem {
+            seq: it.seq, desktop: it.desktop, dynamic: it.dynamic,
+            name_kind: it.name_kind, name_number: it.name_number, pad: 0u32,
+        }
+        i += 1u32
+    }
+    i = 0u32
+    while i < WS_MODEL_ACTION_LIMIT {
+        let a = s.pending[i.to_u64()]
+        p.actions[i.to_u64()] = WorkspaceProtocolAction {
+            kind: a.kind, seq: a.seq, has_name: a.has_name, pad: 0u32,
+        }
+        i += 1u32
+    }
+    p
+}
+
+fn workspace_model_bits(active_mask: u32, urgent_mask: u32, desktop: u32) -> u32 {
+    let bits: u32 = 0u32
+    if desktop < 32u32 {
+        let bit = 1u32 << desktop
+        if (active_mask & bit) != 0u32 { bits = bits | 1u32 }
+        if (urgent_mask & bit) != 0u32 { bits = bits | 2u32 }
+    }
+    bits
+}
+
+fn workspace_model_emit(mut out: WorkspaceModelOutcome, effect: WorkspaceModelEffect) {
+    if out.count < WS_MODEL_EFFECT_LIMIT {
+        out.items[out.count.to_u64()] = effect
+        out.count = out.count + 1u32
+    }
+}
+
+fn workspace_model_find(s: WorkspaceModelState, seq: u32) -> i32 {
+    let i: u32 = 0u32
+    while i < s.count {
+        if s.items[i.to_u64()].seq == seq { return i.to_i32() }
+        i += 1u32
+    }
+    -1i32
+}
+
+fn workspace_model_remove_item(
+    mut s: WorkspaceModelState, idx: i32, mut out: WorkspaceModelOutcome,
+) {
+    if idx < 0i32 || idx.to_u32() >= s.count || s.count <= 1u32 { return }
+    let at = idx.to_u32()
+    let it = s.items[at.to_u64()]
+    let was_active = it.desktop < 32u32 &&
+        (s.active_mask & (1u32 << it.desktop)) != 0u32
+    workspace_model_emit(mut out, WorkspaceModelEffect {
+        kind: WORKSPACE_EFFECT_REMOVE, seq: it.seq, desktop: it.desktop,
+        dynamic: it.dynamic, name_kind: it.name_kind,
+        name_number: it.name_number, index: at, state_bits: 0u32,
+        name_slot: 0xFFFFFFFFu32,
+    })
+    let i: u32 = at
+    while i + 1u32 < s.count {
+        s.items[i.to_u64()] = s.items[(i + 1u32).to_u64()]
+        i += 1u32
+    }
+    s.count = s.count - 1u32
+    if it.desktop < 32u32 {
+        let bit = 1u32 << it.desktop
+        s.active_mask = s.active_mask & (0xFFFFFFFFu32 - bit)
+        s.urgent_mask = s.urgent_mask & (0xFFFFFFFFu32 - bit)
+    }
+    if was_active && s.count > 0u32 {
+        let nd = s.items[0u64].desktop
+        if nd < 32u32 {
+            s.active_mask = 1u32 << nd
+            workspace_model_emit(mut out, WorkspaceModelEffect {
+                kind: WORKSPACE_EFFECT_ACTIVATE, seq: 0u32, desktop: nd,
+                dynamic: 0u32, name_kind: WORKSPACE_NAME_NUMBER,
+                name_number: 0u32, index: 0u32, state_bits: 0u32,
+                name_slot: 0xFFFFFFFFu32,
+            })
+        }
+    }
+}
+
+fn workspace_model_expected(
+    mut s: WorkspaceModelState, action: WorkspaceModelAction,
+) -> (WorkspaceModelState, WorkspaceModelOutcome) {
+    let out = WorkspaceModelOutcome.empty()
+    match action {
+        .Request(kind, seq, has_name) => {
+            let valid = kind == WORKSPACE_REQ_CREATE
+                || ((kind == WORKSPACE_REQ_ACTIVATE ||
+                     kind == WORKSPACE_REQ_DEACTIVATE ||
+                     kind == WORKSPACE_REQ_REMOVE) &&
+                    workspace_model_find(s, seq) >= 0i32)
+            if valid && s.pending_count < WS_MODEL_ACTION_LIMIT {
+                let slot = s.pending_count
+                s.pending[slot.to_u64()] = WorkspaceModelPending {
+                    kind: kind,
+                    seq: if kind == WORKSPACE_REQ_CREATE { 0u32 } else { seq },
+                    has_name: if kind == WORKSPACE_REQ_CREATE && has_name { 1u32 } else { 0u32 },
+                }
+                s.pending_count = slot + 1u32
+                out.ok = 1u32
+                out.slot = slot
+            }
+        },
+        .Commit => {
+            let total = s.pending_count
+            let i: u32 = 0u32
+            while i < total {
+                let a = s.pending[i.to_u64()]
+                if a.kind == WORKSPACE_REQ_ACTIVATE {
+                    let idx = workspace_model_find(s, a.seq)
+                    if idx >= 0i32 {
+                        let d = s.items[idx.to_u32().to_u64()].desktop
+                        if d < 32u32 {
+                            s.active_mask = 1u32 << d
+                            workspace_model_emit(mut out, WorkspaceModelEffect {
+                                kind: WORKSPACE_EFFECT_ACTIVATE, seq: a.seq,
+                                desktop: d, dynamic: 0u32,
+                                name_kind: WORKSPACE_NAME_NUMBER,
+                                name_number: 0u32, index: 0u32,
+                                state_bits: 0u32, name_slot: 0xFFFFFFFFu32,
+                            })
+                        }
+                    }
+                } else if a.kind == WORKSPACE_REQ_DEACTIVATE {
+                    let idx = workspace_model_find(s, a.seq)
+                    if idx >= 0i32 {
+                        let d = s.items[idx.to_u32().to_u64()].desktop
+                        if d < 32u32 {
+                            let bit = 1u32 << d
+                            if (s.active_mask & bit) != 0u32 &&
+                                (s.active_mask & (0xFFFFFFFFu32 - bit)) != 0u32 {
+                                s.active_mask = s.active_mask & (0xFFFFFFFFu32 - bit)
+                            }
+                        }
+                    }
+                } else if a.kind == WORKSPACE_REQ_CREATE {
+                    if s.count < WS_MODEL_ITEM_LIMIT {
+                        let idx = s.count
+                        let custom = a.has_name != 0u32
+                        let it = WorkspaceModelItem {
+                            seq: s.next_seq,
+                            desktop: s.next_desktop,
+                            dynamic: 1u32,
+                            name_kind: if custom { WORKSPACE_NAME_CUSTOM } else { WORKSPACE_NAME_NUMBER },
+                            name_number: if custom { 0u32 } else { idx + 1u32 },
+                        }
+                        s.items[idx.to_u64()] = it
+                        s.next_seq = s.next_seq + 1u32
+                        if s.next_desktop < 32u32 { s.next_desktop = s.next_desktop + 1u32 }
+                        s.count = idx + 1u32
+                        workspace_model_emit(mut out, WorkspaceModelEffect {
+                            kind: WORKSPACE_EFFECT_CREATE, seq: it.seq,
+                            desktop: it.desktop, dynamic: 1u32,
+                            name_kind: it.name_kind, name_number: it.name_number,
+                            index: idx,
+                            state_bits: workspace_model_bits(
+                                s.active_mask, s.urgent_mask, it.desktop),
+                            name_slot: if custom { i } else { 0xFFFFFFFFu32 },
+                        })
+                    }
+                } else if a.kind == WORKSPACE_REQ_REMOVE {
+                    let idx = workspace_model_find(s, a.seq)
+                    if idx >= 0i32 { workspace_model_remove_item(mut s, idx, mut out) }
+                }
+                i += 1u32
+            }
+            s.pending_count = 0u32
+            out.ok = 1u32
+            out.refresh = 1u32
+            out.done = 1u32
+        },
+        .Sync(count, active_arg, urgent_arg) => {
+            if count > 0u32 && count <= WORKSPACE_SYNC_MAX_COUNT {
+                let range = (1u32 << count) - 1u32
+                let active = active_arg & range
+                let urgent = urgent_arg & range
+                let i: i32 = s.count.to_i32() - 1i32
+                while i >= 0i32 {
+                    let at = i.to_u32()
+                    if s.items[at.to_u64()].desktop >= count {
+                        let it = s.items[at.to_u64()]
+                        workspace_model_emit(mut out, WorkspaceModelEffect {
+                            kind: WORKSPACE_EFFECT_REMOVE, seq: it.seq,
+                            desktop: it.desktop, dynamic: it.dynamic,
+                            name_kind: it.name_kind, name_number: it.name_number,
+                            index: at, state_bits: 0u32,
+                            name_slot: 0xFFFFFFFFu32,
+                        })
+                        let j: u32 = at
+                        while j + 1u32 < s.count {
+                            s.items[j.to_u64()] = s.items[(j + 1u32).to_u64()]
+                            j += 1u32
+                        }
+                        s.count = s.count - 1u32
+                    }
+                    i -= 1i32
+                }
+                let d: u32 = 0u32
+                while d < count {
+                    let found = false
+                    let k: u32 = 0u32
+                    while k < s.count {
+                        if s.items[k.to_u64()].desktop == d { found = true; break }
+                        k += 1u32
+                    }
+                    if !found {
+                        if s.count >= WS_MODEL_ITEM_LIMIT { break }
+                        let idx = s.count
+                        let it = WorkspaceModelItem {
+                            seq: s.next_seq, desktop: d, dynamic: 0u32,
+                            name_kind: WORKSPACE_NAME_NUMBER,
+                            name_number: d + 1u32,
+                        }
+                        s.items[idx.to_u64()] = it
+                        s.next_seq = s.next_seq + 1u32
+                        s.count = idx + 1u32
+                        workspace_model_emit(mut out, WorkspaceModelEffect {
+                            kind: WORKSPACE_EFFECT_CREATE, seq: it.seq,
+                            desktop: d, dynamic: 0u32,
+                            name_kind: WORKSPACE_NAME_NUMBER,
+                            name_number: d + 1u32, index: idx,
+                            state_bits: workspace_model_bits(
+                                s.active_mask, s.urgent_mask, d),
+                            name_slot: 0xFFFFFFFFu32,
+                        })
+                    }
+                    d += 1u32
+                }
+                // Restore the masks computed before item insertion (the
+                // create-effect bits above use the previous masks).
+                let active_final = active
+                if active_final == 0u32 { s.active_mask = 1u32 } else { s.active_mask = active_final }
+                s.urgent_mask = urgent
+                let sort_i: u32 = 1u32
+                while sort_i < s.count {
+                    let key = s.items[sort_i.to_u64()]
+                    let j: i32 = sort_i.to_i32() - 1i32
+                    while j >= 0i32 &&
+                        s.items[j.to_u32().to_u64()].desktop > key.desktop {
+                        let ju = j.to_u32()
+                        s.items[(ju + 1u32).to_u64()] = s.items[ju.to_u64()]
+                        j -= 1i32
+                    }
+                    s.items[(j + 1i32).to_u32().to_u64()] = key
+                    sort_i += 1u32
+                }
+                out.ok = 1u32
+                out.refresh = 1u32
+                out.done = 1u32
+            }
+        },
+        .SetName(index) => {
+            if index < s.count {
+                s.items[index.to_u64()].name_kind = WORKSPACE_NAME_CUSTOM
+                s.items[index.to_u64()].name_number = 0u32
+                out.ok = 1u32
+                out.seq = s.items[index.to_u64()].seq
+                out.done = 1u32
+            }
+        },
+    }
+    let zi = s.count
+    while zi < WS_MODEL_ITEM_LIMIT {
+        s.items[zi.to_u64()] = WorkspaceModelItem.zero()
+        zi += 1u32
+    }
+    let zp = s.pending_count
+    while zp < WS_MODEL_ACTION_LIMIT {
+        s.pending[zp.to_u64()] = WorkspaceModelPending.zero()
+        zp += 1u32
+    }
+    (s, out)
+}
+
+fn workspace_model_states_match(s: WorkspaceModelState, p: WorkspaceProtocolState) -> bool {
+    if p.next_seq != s.next_seq || p.next_desktop != s.next_desktop ||
+        p.active_mask != s.active_mask || p.urgent_mask != s.urgent_mask ||
+        p.count != s.count || p.action_count != s.pending_count {
+        return false
+    }
+    let i: u32 = 0u32
+    while i < s.count && i < WS_MODEL_ITEM_LIMIT {
+        let a = s.items[i.to_u64()]
+        let b = p.items[i.to_u64()]
+        if a.seq != b.seq || a.desktop != b.desktop || a.dynamic != b.dynamic ||
+            a.name_kind != b.name_kind || a.name_number != b.name_number {
+            return false
+        }
+        i += 1u32
+    }
+    i = 0u32
+    while i < s.pending_count && i < WS_MODEL_ACTION_LIMIT {
+        let a = s.pending[i.to_u64()]
+        let b = p.actions[i.to_u64()]
+        if a.kind != b.kind || a.seq != b.seq || a.has_name != b.has_name {
+            return false
+        }
+        i += 1u32
+    }
+    true
+}
+
+fn workspace_model_outcome_matches(
+    expected: WorkspaceModelOutcome, actual: WorkspaceProtocolEffects,
+) -> bool {
+    if actual.ok != expected.ok || actual.slot != expected.slot ||
+        actual.seq != expected.seq || actual.refresh != expected.refresh ||
+        actual.done != expected.done || actual.count != expected.count {
+        return false
+    }
+    let i: u32 = 0u32
+    while i < expected.count && i < WS_MODEL_EFFECT_LIMIT {
+        let a = expected.items[i.to_u64()]
+        let b = actual.items[i.to_u64()]
+        if a.kind != b.kind || a.seq != b.seq || a.desktop != b.desktop ||
+            a.dynamic != b.dynamic || a.name_kind != b.name_kind ||
+            a.name_number != b.name_number || a.index != b.index ||
+            a.state_bits != b.state_bits || a.name_slot != b.name_slot {
+            return false
+        }
+        i += 1u32
+    }
+    true
+}
+
+impl verify.Model<WorkspaceModelState, WorkspaceModelAction> for WorkspaceProtocolModel {
+    fn init(_model: Self, mut out: Vec<WorkspaceModelState>) {
+        out.push(workspace_model_initial())
+    }
+
+    fn actions(_model: Self, s: WorkspaceModelState, mut out: Vec<WorkspaceModelAction>) {
+        if s.pending_count == 0u32 {
+            let i: u32 = 0u32
+            while i < s.count {
+                let seq = s.items[i.to_u64()].seq
+                out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_ACTIVATE, seq, false))
+                out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_DEACTIVATE, seq, false))
+                out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_REMOVE, seq, false))
+                i += 1u32
+            }
+            out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_ACTIVATE, 99u32, false))
+            if s.next_seq <= WS_MODEL_SEQ_BUDGET {
+                out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_CREATE, 0u32, false))
+                out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_CREATE, 0u32, true))
+            }
+        } else if s.pending_count < WS_MODEL_ACTION_LIMIT {
+            // Representative second requests cover ordering pairs and the
+            // create/remove and activate/remove batches without enumerating
+            // every duplicate combination in the bounded state space.
+            if s.count > 0u32 {
+                let seq = s.items[0u64].seq
+                out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_ACTIVATE, seq, false))
+                out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_DEACTIVATE, seq, false))
+                out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_REMOVE, seq, false))
+            }
+            if s.count > 1u32 {
+                let seq = s.items[(s.count - 1u32).to_u64()].seq
+                out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_ACTIVATE, seq, false))
+                out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_DEACTIVATE, seq, false))
+                out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_REMOVE, seq, false))
+            }
+            out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_ACTIVATE, 99u32, false))
+            if s.next_seq <= WS_MODEL_SEQ_BUDGET {
+                out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_CREATE, 0u32, false))
+                out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_CREATE, 0u32, true))
+            }
+        } else {
+            let overflow = if s.count > 0u32 { s.items[0u64].seq } else { 99u32 }
+            out.push(WorkspaceModelAction.Request(WORKSPACE_REQ_ACTIVATE, overflow, false))
+        }
+        out.push(WorkspaceModelAction.Commit)
+        if s.next_seq <= WS_MODEL_SEQ_BUDGET {
+            out.push(WorkspaceModelAction.Sync(1u32, 0u32, 0u32))
+            out.push(WorkspaceModelAction.Sync(2u32, 3u32, 6u32))
+        }
+        if s.count > 0u32 { out.push(WorkspaceModelAction.SetName(0u32)) }
+    }
+
+    fn step(
+        _model: Self, state: WorkspaceModelState, action: WorkspaceModelAction,
+    ) -> Option<WorkspaceModelState> {
+        let prod = workspace_model_to_prod(state)
+        let out = WorkspaceProtocolEffects.empty()
+        let event = match action {
+            .Request(kind, seq, has_name) => WorkspaceEvent.Request(kind, seq, has_name),
+            .Commit => WorkspaceEvent.Commit,
+            .Sync(count, active, urgent) => WorkspaceEvent.Sync(count, active, urgent),
+            .SetName(index) => WorkspaceEvent.SetName(index),
+        }
+        workspace_transition(
+            mut prod, event, WS_MODEL_ACTION_LIMIT, WS_MODEL_ITEM_LIMIT, mut out,
+        )
+        let start = state
+        let (expected_state, expected_out) = workspace_model_expected(mut start, action)
+        let mismatch = !workspace_model_states_match(expected_state, prod) ||
+            !workspace_model_outcome_matches(expected_out, out)
+        .Some(WorkspaceModelState {
+            count: expected_state.count,
+            next_seq: expected_state.next_seq,
+            next_desktop: expected_state.next_desktop,
+            active_mask: expected_state.active_mask,
+            urgent_mask: expected_state.urgent_mask,
+            pending_count: expected_state.pending_count,
+            items: expected_state.items,
+            pending: expected_state.pending,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: WorkspaceModelState, mut broken: Vec<verify.FailureId>) {
+        let serial_ok = state.count <= WS_MODEL_ITEM_LIMIT &&
+            state.pending_count <= WS_MODEL_ACTION_LIMIT &&
+            state.next_seq <= WS_MODEL_SEQ_BUDGET + 3u32
+        let active_ok = state.count == 0u32 || state.active_mask != 0u32
+        if state.invalid || !serial_ok || !active_ok {
+            broken.push(verify.FailureId.invariant(
+                "workspace_protocol", verify.FailureKind.Custom("request-commit-state"),
+            ))
+        }
+    }
+}
+
+test "workspace protocol request commit sync model matches independent expectations" {
+    let spec = verify.spec<WorkspaceProtocolModel, WorkspaceModelState, WorkspaceModelAction>(
+        WorkspaceProtocolModel {},
+    )
+    let space = spec.explore(.{ name: "workspace_protocol" })
+    assert space.is_exhausted() && space.states_len() == 7930u64
+}
