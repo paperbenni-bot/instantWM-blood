@@ -37,7 +37,7 @@ instantwm/                 Blood WM package (entry: instantwm.main)
   drm_routes.blood         local, PRIME and CPU copy routing, scanout identity
   x11_*.c, wayland_*.c     C host shims (split from x11_host.c / wayland_host.c)
   x11_host.h, wayland_host.h  shared private C interfaces + @repr(C) wire structs
-  dbus_host.c, host_text_util.c  libdbus-1 shim, shared UTF-8/text policy
+  dbus_host.c, host_text_util.c  libdbus-1 shim, shared text ABI adapters
   *_tests.blood            tests beside the code; test_fixtures_tests.blood is the shared fixture library
   bench/                   microbenchmarks + round-trip tests (see bench/README.md)
   fuzz/                    property/fuzz-style stress tests (VM)
@@ -135,13 +135,16 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/x11_state.blood` | small X11 state records: grabs, portal triggers, drag state, client bind table, owned/managed/pending-unmap windows | pure |
 | `backend/x11_decode.blood` | property decoding, event translation and paint/cursor conversion | pure |
 | `backend/x11_ewmh.blood` | EWMH/visibility helpers and host query helpers | |
-| `backend/x11_randr.blood` | RandR configuration helpers, host math mirrors and lid suppression state | pure in VM |
+| `backend/x11_randr.blood` | RandR apply ordering, geometry, refresh and lid suppression | pure planning and native XCB calls |
 | `backend/wayland.blood` | `WlHost` extern service, Wayland wire structs/events, pure protocol policy (xdg positioner, layer reserves, idle, cursor, selection MIME, activation, text input, popup, capture, scale, buffer draw mode) | mirrors `wayland_host.h`; `wl_*` exports are called by backends/DRM |
 | `backend/wayland_backend.blood` | `WaylandBackend`/`WaylandTextMetrics` layers, `apply_wayland_effect`, `wayland_scroll_factor_x10000`/`wayland_apply_input_config`, bar creation | uses `WlHost`; shared border/effect helpers use `wayland_*`; live `[input.*]` scroll factor |
 | `backend/wayland_scene.blood` | pure hit-test mirror of `wayland_core.c` (`WmwlSceneItem`, layer constants) | native test cross-checks C |
 | `backend/wayland_input_policy.blood` | `WaylandInputPolicy`/`WlInputHost` service: deferred touch claim verdict + host touch bridge | C peer `wayland_touch.c` |
-| `backend/tablet_policy.blood` | pure libinput tool/pad translation policy for tablet-v2 | C peer `wayland_drm.c`/`wayland_tablet.c` |
+| `backend/tablet_policy.blood` | live libinput tool/pad translation and integer reference helpers for tablet-v2 | C peer `wayland_drm.c`/`wayland_tablet.c` |
 | `backend/wayland_commit.blood` | toplevel lifecycle, FIFO and timer wait decisions, pure buffer model | `wayland_lifecycle_tests.blood` and native snapshots |
+| `backend/wayland_wire.blood`, `backend/wayland_events.blood` | Borrowed resource handles, shared release callback and generated event senders | Regenerate with `python3 scripts/generate_wayland_events.py` |
+| `backend/gamma.blood`, `backend/transient_seat.blood` | Gamma ramp reads and transient seat resource ownership | Native dispatch tables in the matching C hosts |
+| `backend/raster_text.blood` | Shared UTF-8 decode, icon role and bounded font miss cache | Called by both rasterizers |
 | `backend/selection.blood` | X11<->Wayland clipboard ownership and Wayland selection/DnD policy + packed C hook codes | C peers: `wayland_data.c`, `wayland_xwayland.c` |
 | `backend/monitor_policy.blood` | `[monitors]` patch resolution, mode matching, mirror fit ladder, output layout/compaction | pure data decisions |
 | `backend/xwayland.blood` | display parsing/paths, window classification, ICCCM WM_STATE, `_NET_WM_STATE` decode, `XwlHost` service | C peer: `wayland_xwayland.c` |
@@ -174,7 +177,7 @@ structs + prototypes), while implementations are split by subsystem:
 | `x11_window.c` | configure/map/focus/raise/kill, properties, messages, bar/overlay windows |
 | `x11_input.c` | keymap/modmap, grabs, XInput2, cursor shapes |
 | `x11_draw.c` | Xft fonts, text decode/measure/draw, rect/image drawing, release |
-| `x11_randr.c` | RandR outputs/modes/CRTC apply |
+| `x11_randr.c` | RandR output and mode queries, individual screen resize and CRTC requests |
 | `x11_tray.c` | XEmbed manager window/selection, live tray bridge |
 | `wayland_core.c` | display/socket setup, shared host_pump_events and host_flush, output bind, scene snapshot, hit test |
 | `wayland_surface.c` | wl_surface/compositor/region, subcompositor/subsurfaces |
@@ -194,7 +197,7 @@ structs + prototypes), while implementations are split by subsystem:
 | `wayland_window.c` | flat window ABI shared by Wayland surfaces and X11 windows |
 | `wayland_drm.c` | DRM/KMS/GBM/EGL/libinput/seat session |
 | `dbus_host.c` | libdbus-1 connection/message/iterator ownership (`wmdbus_*`) |
-| `host_text_util.c` | shared UTF-8 decode, icon role table, nomatch FIFO |
+| `host_text_util.c` | raster ABI adapters, string arguments and warning slots |
 | `*-protocol.c/.h`, `xdg-shell.xml`, etc. | generated/vendored protocol bindings (treat as read-only) |
 
 `@c_fn("wmwl_...")` / `@c_symbol("...")` names and `wm_*`/`wmwl_*`/`wmdbus_*`

@@ -55,14 +55,41 @@ leaves every foreign call and callback ABI in the trusted boundary.
   ipc/ipc_socket.blood. The two identity checks narrow the race with a
   replacement. They cannot make a pathname unlink atomic with the check.
 - Selection and drag callbacks default to Blood even during startup.
-  A recipient may destroy a drag offer before drop. The native test sends
-  that request before moving again. C still holds source and focus pointers.
+  The [offer model](instantwm/backend/drag_offer_tests.blood) explores
+  three phases under leave, drop, source destruction and finish. Separate
+  tests cover 256 combinations of source mask, target mask and preference.
+  Native clients release an offer early or bind late and finish after the
+  drop. C still holds source and focus pointers. The model excludes object
+  identity, client disconnect order and concurrent offers.
 - RandR apply uses current root geometry, grows the framebuffer before
   configuring CRTCs and delays shrinking until afterwards. Xvfb exercises
   native apply. Real monitor changes still require hardware acceptance.
 - Gamma input reads into a temporary Blood array. Only complete ramps
   reach the renderer. The native test exercises competing owners,
   restoration and an invalid file size.
+- Tablet translation runs in Blood. Native client tests check negative slider
+  values and ring direction. The device itself has not been exercised here.
+
+## Generated events and remaining work
+
+Run `python3 scripts/generate_wayland_events.py --check` to compare committed
+Blood bindings against the installed transient-seat XML and the bundled
+gamma XML. The generator handles v1 events with zero arguments or one uint.
+WireUint provides native-order storage aligned for one wl_argument. It cannot
+represent an argument array. The synchronous call must finish before the
+argument storage expires. Run `python3 scripts/check_wayland_protocols.py`
+separately for the compiled C descriptors.
+
+The shared Blood release callback handles requests that only destroy their
+resource. The underlying destructor can run synchronously. The callback
+makes no further use of that resource. C still supplies static dispatch
+tables, resource-specific teardown and generated descriptors.
+
+All five phases remain open. The largest areas left are DRM/KMS, XWayland,
+surface and child lifetimes, renderer and buffer ownership, desktop extensions
+and input. A complete migration also needs event bindings for arrays, strings,
+objects and descriptors, plus a replacement for the C request tables.
+Independent native clients remain useful for checking the wire behavior.
 
 ## Starting examples and limitations
 
