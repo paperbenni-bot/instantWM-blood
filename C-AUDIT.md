@@ -1,22 +1,45 @@
-# Where Blood and C meet
+# Moving instantWM to Blood
 
-The [December 23 audit](docs/C-AUDIT-HISTORY.md) describes an older checkout.
-Several of its proposed extractions have landed. The [code map](docs/CODEMAP.md)
-lists the current modules.
+The long-term goal is zero handwritten production C. Blood should own policy,
+protocol state, resource lifetimes, dispatch and backend execution. External
+libraries remain dependencies. Track generated code, native test clients and
+unsafe Blood separately so moving pointer operations across the ABI cannot
+masquerade as a verification gain.
 
-## What belongs where
+The starting inventory counts physical lines in tracked files, including
+comments and embedded tests. There are 35,208 lines in 39 host C files,
+4,877 in other headers, 49,778 in generated protocol files and 21,828 in
+tests, clients and scripts. See the [earlier audit](docs/C-AUDIT-HISTORY.md)
+for historical context.
 
-| Responsibility | Owner | Example |
-| --- | --- | --- |
-| Choosing what the WM should do | Blood | Tag visibility, focus, layout, animation and output selection |
-| Deciding a protocol transition from values | Blood, with a small C-callable entry point when needed | Toplevel map, expose and withdrawal decisions in `backend/wayland_commit.blood` |
-| Observing and executing protocol operations | C | Dispatching Wayland callbacks, posting events and releasing buffers in `wayland_surface.c` |
-| Native resources and generated bindings | C | XCB connections, Wayland listeners, GBM buffers, EGL contexts, kernel descriptors |
+## Migration phases
 
-There are about 34,000 lines in the 37 host implementation files under
-`instantwm/` after excluding protocol bindings and dedicated tests. This
-includes comments and some embedded test helpers. A line count cannot tell
-how much policy is still in a host.
+1. **Native bindings.** Establish typed native handles, nullable arguments,
+   callbacks and destruction through a working protocol. Check ABI layout
+   against installed headers. Inventory retained pointers and reentrancy.
+2. **Utilities.** Migrate text handling, IPC and small protocols. Preserve
+   malformed input behavior, errno distinctions and nonblocking operation.
+3. **State and ownership.** Move clipboard, drag, input, surfaces and buffers
+   into typed Blood state. Exercise destruction in every reachable phase,
+   including stale references, cancellation and repeated completion.
+4. **Backends.** Replace X11 and Wayland dispatch, rendering, DMA-BUF and
+   DRM incrementally. Compare observable events, allocations and frame times.
+   Run nested and physical seat tests before retiring native paths.
+5. **Remove glue.** Generate protocol bindings from XML, remove obsolete
+   sources and link entries, and document each remaining unsafe operation
+   with its lifetime and aliasing assumptions. Keep independent native clients
+   where they exercise interoperability.
+
+## Evidence required for each migration
+
+Run blood check and blood test, then native release tests exercising the
+changed boundary. Compare against independent expectations or captured traces.
+For bugs, add a reproducer and record the intentional behavior change. Keep
+the executable transition function shared with the model. Record finite
+bounds and unmodeled behavior explicitly. Passing a model does not prove
+that a callback supplies valid pointers or that a driver releases a buffer.
+
+## Starting examples and limitations
 
 ## Worked example
 
