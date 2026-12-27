@@ -114,7 +114,7 @@ run_bench() { # run_bench OUTNAME ARGS...
 # ----------------------------------------------------------- event loop ----
 run_events() {
   say "== event-loop throughput (FakeBackend, native tests)"
-  ( cd "$PKG" && blood test --release --engine native --show-output -k events bench/events_bench_tests.blood ) \
+  ( cd "$PKG" && ../scripts/test.sh native --show-output -k events bench/events_bench_tests.blood ) \
     > "$LOG/events.out" 2>&1
   if [ $? -ne 0 ]; then
     say "   FAILED, see $LOG/events.out"
@@ -173,34 +173,13 @@ run_x11_roundtrips() {
     return
   fi
   run_roundtrip_block x11_roundtrips \
-    xvfb-run -a -s "-screen 0 1280x800x24" \
-    bash -c "cd '$PKG' && blood test --release --engine native --show-output -k roundtrip bench/x11_roundtrip_tests.blood"
+    "$SNAP/scripts/test.sh" native --show-output -k roundtrip bench/x11_roundtrip_tests.blood
 }
 
 run_wayland_roundtrips() {
   if [ ! -f "$PKG/bench/wayland_roundtrip_tests.blood" ]; then return; fi
-  local runtime_dir=${XDG_RUNTIME_DIR:-$WORK/xdg-runtime}
-  mkdir -p "$runtime_dir"
-  chmod 700 "$runtime_dir"
-  local weston_pid=""
-  if command -v weston > /dev/null; then
-    # A throwaway headless parent compositor so the nested Wayland path (and
-    # its parent-side round trips) is measured for real.
-    ( XDG_RUNTIME_DIR=$runtime_dir weston --backend=headless-backend.so \
-        --socket=bench-weston --idle-time=0 --width=1280 --height=800 \
-        > "$LOG/weston.out" 2>&1 & echo $! > "$LOG/weston.pid" )
-    sleep 2
-    weston_pid=$(cat "$LOG/weston.pid" 2>/dev/null || true)
-  fi
-  local wayland_display=""
-  [ -n "$weston_pid" ] && wayland_display="bench-weston"
   run_roundtrip_block wayland_roundtrips \
-    env XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="${wayland_display:-${WAYLAND_DISPLAY:-}}" \
-    bash -c "cd '$PKG' && blood test --release --engine native --show-output -k roundtrip bench/wayland_roundtrip_tests.blood"
-  if [ -n "$weston_pid" ]; then
-    kill "$weston_pid" 2> /dev/null
-    wait "$weston_pid" 2> /dev/null
-  fi
+    "$SNAP/scripts/test.sh" nested --show-output -k roundtrip bench/wayland_roundtrip_tests.blood
 }
 
 # ---------------------------------------------------------------- report ----

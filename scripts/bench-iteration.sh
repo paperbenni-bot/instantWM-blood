@@ -156,20 +156,19 @@ bench build-manifest edit_manifest blood build instantwm.main --release
 # ---------------------------------------------------------------- vm --------
 if [ "$VM_TESTS" = 1 ]; then
   say "== blood test --engine vm (settle, then no-op / leaf edit)"
-  blood test --engine vm > "$LOG/vm-settle.out" 2>&1
-  bench vm-noop none blood test --engine vm
-  bench vm-leaf edit_blood_leaf blood test --engine vm
+  ../scripts/test.sh vm > "$LOG/vm-settle.out" 2>&1
+  bench vm-noop none ../scripts/test.sh vm
+  bench vm-leaf edit_blood_leaf ../scripts/test.sh vm
 fi
 
 # ---------------------------------------------------------------- native ----
 if [ "$NATIVE_TESTS" = 1 ] && command -v xvfb-run > /dev/null; then
   say "== blood test --release --engine native (under Xvfb)"
-  XVRUN=(xvfb-run -a -s "-screen 0 1280x800x24")
-  "${XVRUN[@]}" blood test --release --engine native > "$LOG/native-settle.out" 2>&1
-  bench native-noop none "${XVRUN[@]}" blood test --release --engine native
-  bench native-leaf edit_blood_leaf "${XVRUN[@]}" blood test --release --engine native
+  ../scripts/test.sh native > "$LOG/native-settle.out" 2>&1
+  bench native-noop none ../scripts/test.sh native
+  bench native-leaf edit_blood_leaf ../scripts/test.sh native
   if [ -f backend/x11_backend.blood ]; then
-    bench native-single none "${XVRUN[@]}" blood test --release --engine native backend/x11_backend.blood
+    bench native-single none ../scripts/test.sh native backend/x11_backend.blood
   fi
 else
   say "== native tests skipped"

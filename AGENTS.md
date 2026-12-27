@@ -39,12 +39,11 @@ and the C host shims sit next to the Blood files in `instantwm/*.c|*.h`.
 Run from `instantwm/` unless noted (see `scripts/README.md` for the worktree flow):
 
 ```sh
-scripts/check_backend_conformance.py
+../scripts/check_backend_conformance.py
 BLOOD_CC=clang-19 blood check --db /home/benjamin/stuff/instantWM-blood/.blood
 BLOOD_CC=clang-19 blood lint  --db /home/benjamin/stuff/instantWM-blood/.blood
-BLOOD_CC=clang-19 BLOOD_JOBS=1 blood test --engine vm --db /home/benjamin/stuff/instantWM-blood/.blood
-xvfb-run -a -s "-screen 0 1280x800x24" \
-  env BLOOD_CC=clang-19 BLOOD_JOBS=1 blood test --release --engine native --db /home/benjamin/stuff/instantWM-blood/.blood
+BLOOD_DB=/home/benjamin/stuff/instantWM-blood/.blood ../scripts/test.sh vm
+BLOOD_DB=/home/benjamin/stuff/instantWM-blood/.blood ../scripts/test.sh native
 BLOOD_CC=clang-19 blood build --release --db /home/benjamin/stuff/instantWM-blood/.blood
 ```
 
@@ -53,7 +52,8 @@ BLOOD_CC=clang-19 blood build --release --db /home/benjamin/stuff/instantWM-bloo
   tests share one Xvfb display.
 - Exit 2 can indicate engine refusals. Check for zero failures and compare
   refusal lists across engines. See [current results](STATUS.md#verification).
-- Run a single test file/target with `blood test ... <file>` or `-k <name>`;
+- Use the [isolated runner](docs/TESTING.md) for a single target with
+  `../scripts/test.sh native <file>` or `-k <name>`;
   see `instantwm/bench/README.md` for benchmarks (`blood bench ...`).
 - Release build: `cd instantwm && BLOOD_CC=clang-19 blood build --release --db ...`.
 

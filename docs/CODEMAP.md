@@ -311,9 +311,8 @@ Commands (from `instantwm/`, shared store passed explicitly):
 
 ```sh
 BLOOD_CC=clang-19 blood check --db /home/benjamin/stuff/instantWM-blood/.blood
-BLOOD_CC=clang-19 blood test --engine vm --db /home/benjamin/stuff/instantWM-blood/.blood
-xvfb-run -a -s "-screen 0 1280x800x24" \
-  BLOOD_CC=clang-19 blood test --release --engine native --db /home/benjamin/stuff/instantWM-blood/.blood
+BLOOD_DB=/home/benjamin/stuff/instantWM-blood/.blood ../scripts/test.sh vm
+BLOOD_DB=/home/benjamin/stuff/instantWM-blood/.blood ../scripts/test.sh native
 BLOOD_CC=clang-19 blood build --release --db /home/benjamin/stuff/instantWM-blood/.blood
 ```
 

@@ -59,18 +59,16 @@ Requires Blood 0.0.23+ (run `blood pkg update` after a toolchain bump) and Clang
 ```sh
 blood check
 blood lint                        # soundness/style/dead-code lints (0.0.21+)
-blood test --engine vm            # fast, no display needed
-BLOOD_JOBS=1 xvfb-run -a -s "-screen 0 1280x800x24" \
-  blood test --release --engine native  # serializes shared-Xvfb tests on 0.0.23
+just test                         # VM without integration tests
+just test-native                  # full native suite in a private session
 blood run --release               # start on X11 (uses $DISPLAY)
 blood run --release --backend nested  # inside another Wayland compositor
 ```
 
-Native tests (X11/Wayland hosts) run under Xvfb:
-
-```sh
-xvfb-run -a -s "-screen 0 1280x800x24" blood test --release --engine native
-```
+The [test runner](docs/TESTING.md) requires Bubblewrap and Linux user
+namespaces. Native runs use a private D-Bus session and Xvfb. Use
+`just test-integration` for live providers only, or
+`scripts/test.sh native -k 'clipboard roundtrip'` for a focused run.
 
 Contributors and agents: start with [`AGENTS.md`](AGENTS.md) and
 [`docs/CODEMAP.md`](docs/CODEMAP.md). Worktrees share the main build store via
@@ -221,8 +219,8 @@ BLOOD_CC=clang-19 blood build instantwm.main --release   # no-op
 # ... and the same without --release for the dev profile
 
 # Blood tests (from $WORK/blood/instantwm after warming the store)
-blood test --engine vm
-BLOOD_JOBS=1 xvfb-run -a -s "-screen 0 1280x800x24" blood test --release --engine native
+../scripts/test.sh vm
+../scripts/test.sh native
 
 # Rust (unchanged numbers; commands kept for reference from $WORK/rust)
 cargo build --offline

@@ -2,6 +2,9 @@
 set -euo pipefail
 # Move a single nested WM between live, differently scaled Sway outputs.
 cd "$(dirname "$0")/.."
+if [[ ${1:-} != --private-session ]]; then
+    exec scripts/with_test_bus.sh bash scripts/check_nested_scale.sh --private-session
+fi
 root=$(mktemp -d)
 export HOME=$root XDG_RUNTIME_DIR=$root XDG_CONFIG_HOME=$root/config INSTANTWM_AUTOSTART=0
 export INSTANTWM_SOCKET=$root/wm.sock INSTANTWM_SOCKET_BIND=$root/wm.sock
@@ -24,7 +27,7 @@ focus output HEADLESS-1
 CONF
 WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=2 WLR_RENDERER=pixman sway -c "$root/sway.conf" >"$root/sway.log" 2>&1 &
 parent=$!
-for i in {1..100}; do
+for _ in {1..100}; do
     for socket in "$root"/sway-ipc.*.sock; do
         if [[ -S $socket ]]; then export SWAYSOCK=$socket; break 2; fi
     done
@@ -41,10 +44,10 @@ wm=$!
 
 expect_size() {
     local expected="$1 $2" size=""
-    for attempt in {1..100}; do
+    for _ in {1..100}; do
         kill -0 "$wm"
         if [[ -S $INSTANTWM_SOCKET ]]; then
-            size=$(timeout 3 ctl/ctl --json monitor list | python3 -c '
+            size=$(timeout 3 ctl/ctl --json monitor list | python3 -I -c '
 import json, sys
 output, = json.load(sys.stdin)["MonitorList"]["0"]
 print(output["width"], output["height"])')

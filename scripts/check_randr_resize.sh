@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ ${1:-} != --inside-xvfb ]]; then
-    exec xvfb-run -a -s '-screen 0 1280x800x24 -noreset' bash scripts/check_randr_resize.sh --inside-xvfb
+    exec scripts/with_test_bus.sh scripts/with_test_x11.sh bash scripts/check_randr_resize.sh --inside-xvfb
 fi
 root=$(mktemp -d)
 export HOME=$root XDG_RUNTIME_DIR=$root XDG_CONFIG_HOME=$root/config INSTANTWM_AUTOSTART=0
@@ -19,12 +19,13 @@ cleanup() {
 trap cleanup EXIT
 instantwm/instantwm --backend x11 >"$root/wm.log" 2>&1 &
 wm=$!
-for i in {1..100}; do [[ -S $INSTANTWM_SOCKET ]] && break; sleep .05; done
+for _ in {1..100}; do [[ -S $INSTANTWM_SOCKET ]] && break; sleep .05; done
+test -S "$INSTANTWM_SOCKET"
 ctl() { timeout 5 ctl/ctl "$@"; }
 wait_for_size() {
     local actual
-    for attempt in {1..50}; do
-        actual=$(ctl --json monitor list | python3 -c '
+    for _ in {1..50}; do
+        actual=$(ctl --json monitor list | python3 -I -c '
 import json, sys
 monitor, = json.load(sys.stdin)["MonitorList"]["0"]
 print(monitor["width"], monitor["height"])')

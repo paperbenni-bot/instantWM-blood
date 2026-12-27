@@ -1,0 +1,107 @@
+# Test isolation and model coverage
+
+Run these commands from the checkout root. The test runner requires Linux
+user namespaces and Bubblewrap. Native runs also require Xvfb, xauth, xrandr and
+dbus-run-session. Install xev, xmessage, xterm and xdotool for the full
+X11 suite. The runner also accepts these clients from the caller’s PATH.
+Fetch the locked Blood packages before the first offline run. Set
+`BLOOD_DB` to the shared store for a linked worktree.
+
+| Command | Scope |
+| --- | --- |
+| `just test` | VM-compatible tests, including tape fuzzing |
+| `just test-native` | Native release suite, including integration and the large models |
+| `scripts/test.sh native --tag native` | Native-only unit tests without desktop integrations |
+| `just test-integration` | Only tests with live providers |
+| `scripts/test.sh native -k 'clipboard roundtrip'` | One native test selected by name |
+| `scripts/test.sh vm -k 'approval model'` | One model without a desktop |
+
+Both modes run with private PID, network, IPC and mount namespaces, a fresh
+environment, a temporary home and runtime directory, a minimal /dev and a
+read-only checkout. The Blood store and compiler cache remain writable and
+shared. Use a disposable store and cache for untrusted code. The runner
+fails if the sandbox cannot start. It never uses the active Wayland session.
+Native tests run serially because they share one private Xvfb display
+and one private D-Bus session with desktop service activation disabled. A test can still affect other tests in that run.
+Raw `blood test` bypasses the wrapper.
+
+Run `scripts/check_test_isolation.sh` to probe both environments with
+a stand-in compiler. Run `python3 scripts/test_boundaries_test.py` to check
+the source guard against valid and invalid test fixtures.
+
+The two main selections overlap. Run both for complete coverage. Use
+`--list` to see the selection before compiling. On Blood 0.0.24 the VM
+refused 88 tests with host effects even with in-memory providers. Three
+large model explorations hit its allocation limit. The tag-view model
+timed out, then stopped without a verdict with a longer timeout. These
+92 tests carry the native tag. All four models still run exhaustively
+on the native engine. The VM tag selects the 12 tape tests unsupported
+by native execution. Recheck these choices on toolchain upgrades.
+
+Blood can refuse tests unsupported by the selected engine. Inspect the
+failed and refused counts separately. Check that the two engines together
+cover every selected test. Native tests that return early for missing
+optional programs or hardware count as passes. Use the separate nested
+Weston harness for real client startup and display scale changes.
+
+## Capability audit
+
+| Boundary | Default or substitute | Integration coverage |
+| --- | --- | --- |
+| Shortcut denial | PortalNotifications.Silent | Scripted menu and private D-Bus requests, no desktop delivery |
+| Session discovery | Runtime.new uses DbusRuntime.empty. SessionBus.Desktop is selected at session startup | Explicit DbusHost.open_at connections to test daemons |
+| Application actions | Inspect Effect values or use apply_test_effects, whose ApplicationLaunch.Reject fails on a launch | Runtime tests explicitly exercise child environments, tokens and PID tracking |
+| Files and environment | MemFs and Env.Fixed for IPC routing and persistence | TempDir for executable fixtures, process I/O and icon lookup |
+| Display and input | FakeBackendLive and TextMetrics.Approx | Xvfb, headless Wayland, XWayland and synthetic DRM hooks |
+| Time and subprocesses | Fixed clocks, Process.Test and pure controller transitions | Real clocks, pipes and disposable menu, status and wallpaper helpers |
+| IPC sockets | Route decoded commands directly | Local socket pairs in the sandbox |
+
+The live runtime path apply_effects_rt intentionally starts processes.
+Backend-only tests use dispatch_backend_effects through apply_test_effects.
+Keep tests that require std.sys.Host or an extern service tagged
+`@tag("integration")`. This is a conservative classification, including
+tests that need a host only for cleanup. The source check scans direct
+providers, desktop entry points and model declarations. It cannot infer
+indirect effects inside C, helpers or subprocesses. Process isolation covers
+those paths. The RandR, floating-focus, nested-scale
+and nested-session checks start a disposable bus and home. They exercise
+the built WM and external clients. Screenshot and hardware scripts have
+their own setup and are outside the Blood test runner.
+
+## Verification inventory
+
+Each row names the finite projection and an observation or limitation.
+The runner checks that each model has an exploration test and a reachability
+assertion. The installed verify package requires a proved verdict for
+Spec.explore. Counts alone cannot establish that the projection is complete.
+
+| Model | Transitions and observations | Boundary or remaining gap |
+| --- | --- | --- |
+| `TagViewModel` | Change views, move clients, toggle sticky and scratch visibility | Finite monitor and client fixture |
+| `FocusModel` | Focus, visibility and ordering after view changes | Backend focus delivery needs native tests |
+| `ModeModel` | Placement, fullscreen and maximize restore targets | One client |
+| `ScratchpadModel` | Promote, hide, finish slide and restore | Six canonical phases |
+| `OutputTopology` | Hotplug, output identity, client geometry and focus | Synthetic monitor snapshots |
+| `FrameVisibilityModel` | Animation, overview and fullscreen frame selection | Logical frame, no pixel sampling |
+| `PointerStackModel` | Pointer targeting across overlapping frames | Finite stacking combinations |
+| `HoverModel` | Enter, leave, capture, cursor and border offers | Discrete pointer zones |
+| `HoverTopModel` | Top-edge offers over covered and uncovered clients | Fixed geometry |
+| `MotionModel` | Animation progression, interruption and completion | Sampled positions and times |
+| `TagDragModel` | Press, leave, transfer, release and cancel | Two modeled tag cells |
+| `DragModel` | Floating move, resize, release and cursor | Bounded pointer grid |
+| `EventParity` | Translate shared host events into backend events | Excludes backend-specific events |
+| `DockModel` | Attach, remove, replace, reprobe and import failure | Device labels, no physical scanout |
+| `ParamsModel` | Add DMA-BUF planes and validate creation errors | Plane membership, no actual imports |
+| `KeyLifecycle` | Press, repeat, consume, focus loss and release | One key history |
+| `SurfaceLifecycle` | Attach, map, hide, withdraw and remap | Host action bits checked against phases |
+| `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
+| `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
+| `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |
+| `WallpaperLifecycle` | Queue, coalesce, start, fail, exit and stop | One owner. Native helper tests check signals and reaping |
+
+Unmodeled interactions include concurrent multi-seat clipboard ownership,
+arbitrary protocol interleavings, persistence across crashes, and kernel
+driver behavior. Layout and parser fuzzing, example tests, C parity checks
+and nested sessions complement the models. When fixing a client regression,
+record the event order, add an independent expected observation and exercise
+the corresponding host path with a real protocol client.

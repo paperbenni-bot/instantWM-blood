@@ -3,6 +3,9 @@
 # an XWayland xterm tag-switch pixel check through instantWM's screencopy.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ ${1:-} != --private-session ]]; then
+    exec scripts/with_test_bus.sh bash scripts/check_nested_session.sh --private-session
+fi
 scripts/check_backend_conformance.py
 scripts/check_wayland_protocols.py
 root=$(mktemp -d)
@@ -15,6 +18,7 @@ unset DISPLAY WAYLAND_DISPLAY
 mkdir -p "$XDG_CONFIG_HOME"
 cleanup() {
     local status=$?
+    if [[ -n ${probe:-} ]]; then kill "$probe" 2>/dev/null || true; fi
     if [[ -n ${wm:-} ]]; then kill "$wm" 2>/dev/null || true; fi
     if [[ -n ${parent:-} ]]; then kill "$parent" 2>/dev/null || true; fi
     if (( status )); then cat "$root"/*.log >&2; fi
@@ -22,12 +26,20 @@ cleanup() {
 }
 trap cleanup EXIT
 wait_socket() {
-    for index in {1..100}; do
+    for _ in {1..100}; do
         if [[ -S $1 ]]; then return 0; fi
         sleep .05
     done
     echo "Missing socket $1" >&2
     return 1
+}
+has_window() {
+    timeout 3 ctl/ctl --json window list | python3 -I -c '
+import json, sys
+windows = json.load(sys.stdin)["WindowList"]["0"]
+raise SystemExit(not any(w["title"] == sys.argv[1] and w["protocol"] == sys.argv[2]
+                         and not w["state"]["hidden"] for w in windows))
+' "$1" "$2"
 }
 for scale in 1 2; do
     weston --backend=headless --renderer=pixman --shell=kiosk-shell.so \
@@ -45,9 +57,9 @@ for scale in 1 2; do
         if [[ -S $candidate ]]; then iwm_display=$(basename "$candidate"); break; fi
     done
     test -n "$iwm_display"
-    WAYLAND_DISPLAY=$iwm_display python3 scripts/check_wayland_disconnect.py
+    WAYLAND_DISPLAY=$iwm_display timeout 10 python3 -I scripts/check_wayland_disconnect.py
     timeout 5 ctl/ctl status >/dev/null
-    timeout 5 ctl/ctl --json monitor list | python3 -c '
+    timeout 5 ctl/ctl --json monitor list | python3 -I -c '
 import json, sys
 scale = int(sys.argv[1])
 monitor, = json.load(sys.stdin)["MonitorList"]["0"]
@@ -56,10 +68,10 @@ assert size == (1200 // scale, 800 // scale), size
 print(f"Weston scale {scale} reported {size}")
 ' "$scale"
     if [[ $scale == 1 ]]; then
-        timeout 10 ctl/ctl spawn xterm &
+        timeout 10 ctl/ctl spawn xterm
         seen=0
         for _ in {1..80}; do
-            if timeout 3 ctl/ctl --json window list | grep -q '"title": "xterm"'; then
+            if has_window xterm xwayland; then
                 seen=1
                 break
             fi
@@ -67,14 +79,14 @@ print(f"Weston scale {scale} reported {size}")
         done
         test "$seen" == 1
         sleep 1
-        WAYLAND_DISPLAY=$iwm_display "$root/capture" "$root/before.ppm"
+        WAYLAND_DISPLAY=$iwm_display timeout 5 "$root/capture" "$root/before.ppm"
         timeout 5 ctl/ctl tag view 2
         sleep 1
-        WAYLAND_DISPLAY=$iwm_display "$root/capture" "$root/hidden.ppm"
+        WAYLAND_DISPLAY=$iwm_display timeout 5 "$root/capture" "$root/hidden.ppm"
         timeout 5 ctl/ctl tag view 1
         sleep 1
-        WAYLAND_DISPLAY=$iwm_display "$root/capture" "$root/restored.ppm"
-        python3 - "$root" <<'PY'
+        WAYLAND_DISPLAY=$iwm_display timeout 5 "$root/capture" "$root/restored.ppm"
+        python3 -I - "$root" <<'PY'
 import os, sys
 from PIL import Image
 root = sys.argv[1]
@@ -101,12 +113,12 @@ PY
             WAYLAND_DISPLAY=$iwm_display XDG_SESSION_TYPE=wayland \
                 timeout 12 kitty --single-instance --instance-group "instantwm-$$" \
                 --config NONE -o linux_display_server=wayland --title instantwm-egl-probe \
-                sh -c 'while [ ! -e "$HOME/kitty.done" ]; do sleep .1; done' \
+                sh -c 'touch "$HOME/kitty.ready"; while [ ! -e "$HOME/kitty.done" ]; do sleep .1; done' \
                 >"$root/kitty.log" 2>&1 &
             probe=$!
             seen=0
-            for attempt in {1..80}; do
-                if timeout 3 ctl/ctl --json window list | grep -q 'instantwm-egl-probe'; then
+            for _ in {1..80}; do
+                if [[ -f $root/kitty.ready ]] && has_window instantwm-egl-probe wayland; then
                     seen=1
                     break
                 fi
@@ -115,8 +127,11 @@ PY
             done
             touch "$root/kitty.done"
             wait "$probe"
+            probe=
             test "$seen" == 1
-            echo "Kitty mapped a Wayland EGL window"
+            echo "Kitty mapped a Wayland EGL window and started its child"
+        else
+            echo "SKIP: Kitty is unavailable" >&2
         fi
         # Exercise the actual launcher when instantmenu is installed. A
         # layer may draw but still time out waiting for wl_keyboard.enter.
@@ -130,7 +145,7 @@ printf 'Menu probe\n' | WAYLAND_DEBUG=1 timeout 6 instantmenu \
 PROBE
             chmod +x "$root/menu-probe"
             timeout 5 ctl/ctl spawn "$root/menu-probe"
-            for attempt in {1..100}; do
+            for _ in {1..100}; do
                 if grep -Eq 'wl_keyboard.*[.]enter' "$root/menu.log" 2>/dev/null; then break; fi
                 sleep .05
             done
@@ -138,6 +153,8 @@ PROBE
             grep -q 'get_layer_surface' "$root/menu.log"
             grep -Eq 'wl_keyboard.*[.]enter' "$root/menu.log"
             echo "instantmenu acquired layer keyboard focus"
+        else
+            echo "SKIP: instantmenu is unavailable" >&2
         fi
     fi
     kill "$parent"

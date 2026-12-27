@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ ${1:-} != --inside-xvfb ]]; then
-    exec xvfb-run -a -s '-screen 0 1280x800x24' bash scripts/check_floating_focus.sh --inside-xvfb
+    exec scripts/with_test_bus.sh scripts/with_test_x11.sh bash scripts/check_floating_focus.sh --inside-xvfb
 fi
 root=$(mktemp -d)
 export HOME=$root XDG_RUNTIME_DIR=$root XDG_CONFIG_HOME=$root/config INSTANTWM_AUTOSTART=0
@@ -20,11 +20,16 @@ cleanup() {
 trap cleanup EXIT
 instantwm/instantwm --backend x11 >"$root/wm.log" 2>&1 &
 wm=$!
-for i in {1..100}; do [[ -S $INSTANTWM_SOCKET ]] && break; sleep .05; done
+for _ in {1..100}; do [[ -S $INSTANTWM_SOCKET ]] && break; sleep .05; done
+test -S "$INSTANTWM_SOCKET"
 ctl() { timeout 5 ctl/ctl "$@"; }
 wait_for_client() {
-    for i in {1..80}; do
-        if ctl --json window list | grep -q "\"title\": \"$1\""; then return; fi
+    for _ in {1..80}; do
+        if ctl --json window list | python3 -I -c '
+import json, sys
+windows = json.load(sys.stdin)["WindowList"]["0"]
+raise SystemExit(not any(w["title"] == sys.argv[1] and w["protocol"] == "x11" for w in windows))
+' "$1"; then return; fi
         sleep .05
     done
     return 1
@@ -38,7 +43,7 @@ xterm -title Tile >"$root/tile.log" 2>&1 &
 tile=$!
 wait_for_client Tile
 sleep .5
-ctl --json window list | python3 -c '
+ctl --json window list | python3 -I -c '
 import json, sys
 windows = {w["title"]: w for w in json.load(sys.stdin)["WindowList"]["0"]}
 for name, placement in (("Float", "floating"), ("Tile", "tiling")):

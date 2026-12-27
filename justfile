@@ -11,6 +11,8 @@ build:
     cd ctl && blood build --release
 
 check:
+    scripts/check_test_boundaries.py
+    python3 scripts/test_boundaries_test.py
     cd instantwm && blood check
     cd ctl && blood check
 
@@ -19,7 +21,10 @@ lint:
     cd ctl && blood lint
 
 test:
-    cd instantwm && blood test --engine vm
+    scripts/test.sh vm
 
 test-native:
-    cd instantwm && BLOOD_JOBS=1 xvfb-run -a -s "-screen 0 1280x800x24" blood test --release --engine native
+    scripts/test.sh native
+
+test-integration:
+    scripts/test.sh integration

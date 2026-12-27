@@ -13,6 +13,8 @@ scripts/check_nested_scale.sh               # move a running nested WM across he
 scripts/check_nested_session.sh             # release WM + ctl + xterm tag visibility under headless Weston
 scripts/check_randr_resize.sh               # switch Xvfb modes and verify live monitor geometry
 scripts/check_floating_focus.sh             # Xvfb focus check with overlapping xterms
+scripts/test.sh vm|native|integration       # isolated Blood suites, accepts -k and test paths
+scripts/check_test_boundaries.py           # integration tags and model coverage
 scripts/check_backend_conformance.py        # machine-checked Backend service matrix
 ```
 
