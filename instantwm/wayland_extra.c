@@ -15,13 +15,6 @@
 #define FRACTIONAL_SRC_MILLI 1u
 #define FRACTIONAL_SRC_HOOK 2u
 
-typedef struct ActivationRingPlan {
-    uint32_t index;
-    uint32_t next;
-    uint64_t counter;
-} ActivationRingPlan;
-_Static_assert(sizeof(ActivationRingPlan) == 16, "ActivationRingPlan layout");
-
 extern uint32_t wmwl_compat_version(uint32_t requested, uint32_t max_version);
 extern uint32_t wmwl_decoration_mode(uint32_t requested);
 extern uint64_t wmwl_cursor_shape_defaults(uint32_t shape);
@@ -29,8 +22,6 @@ extern uint32_t wmwl_cursor_shape_device_version(uint32_t manager_version);
 extern uint32_t wmwl_fractional_scale_get_check(uint32_t has_surface, uint32_t has_existing);
 extern uint64_t wmwl_fractional_scale_preferred(int32_t scale_milli, int32_t scale_int,
                                                  uint32_t hook_available);
-extern uint32_t wmwl_activation_ring_reserve(uint32_t next, uint64_t counter,
-                                             uint32_t cap, ActivationRingPlan *out);
 extern uint32_t wmwl_activation_target_surface_id(uint32_t surface_present,
                                                   uint32_t token_surface_id);
 
