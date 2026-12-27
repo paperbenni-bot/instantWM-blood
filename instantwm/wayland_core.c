@@ -13,6 +13,29 @@
 #include <math.h>
 /* wayland_render.c: clear per-host mirror projection when a host opens. */
 void wmwl_output_mirror_reset(void);
+/* Blood render policy (backend/render_policy.blood). */
+extern int32_t wmwl_render_transform_swaps(int32_t transform);
+extern int32_t wmwl_render_transform_invert(int32_t transform);
+extern void wmwl_render_transform_point(int32_t transform, double area_w, double area_h,
+                                        double x, double y, WmwlRenderPoint *out);
+extern double wmwl_render_output_scale(uint32_t scale_milli, int32_t scale);
+extern int32_t wmwl_render_output_scale_int(uint32_t scale_milli, int32_t scale);
+extern uint32_t wmwl_render_output_scale_milli(uint32_t scale_milli, int32_t scale);
+extern void wmwl_render_output_transformed_size(int32_t mode_w, int32_t mode_h,
+                                                int32_t transform, WmwlRenderSize *out);
+extern void wmwl_render_output_logical_size(int32_t mode_w, int32_t mode_h,
+                                            int32_t transform, uint32_t scale_milli,
+                                            int32_t scale, WmwlRenderSize *out);
+extern void wmwl_render_output_logical_to_raw(int32_t mode_w, int32_t mode_h,
+                                              int32_t origin_x, int32_t origin_y,
+                                              int32_t transform, uint32_t scale_milli,
+                                              int32_t scale, double lx, double ly,
+                                              WmwlRenderPoint *out);
+extern void wmwl_render_output_raw_to_logical(int32_t mode_w, int32_t mode_h,
+                                              int32_t origin_x, int32_t origin_y,
+                                              int32_t transform, uint32_t scale_milli,
+                                              int32_t scale, double rx, double ry,
+                                              WmwlRenderPoint *out);
 WmwlHost g_host;
 
 /* ------------------------------------------------------------------------- */
@@ -986,86 +1009,59 @@ int32_t wmwl_socket_name(uint64_t handle, uint8_t *out, size_t cap) {
 /* host pointer/touch mapping and nested output reporting).                    */
 /* ------------------------------------------------------------------------- */
 
-/* wl_output_transform 0..7 swaps axes for 90/270 and their flipped variants. */
+/* wl_output_transform 0..7 swaps axes for 90/270 and their flipped variants.
+ * The policy table lives in Blood (backend/render_policy.blood). */
 int32_t wmwl_transform_swaps(int32_t transform) {
-    return transform == 1 || transform == 3 || transform == 5 || transform == 7;
+    return wmwl_render_transform_swaps(transform);
 }
 
 int32_t wmwl_transform_invert(int32_t transform) {
-    switch (transform) {
-    case 1: return 3;
-    case 3: return 1;
-    /* Flipped variants are reflections (order 2): each is its own inverse. */
-    case 2: case 4: case 5: case 6: case 7: return transform;
-    default: return 0;
-    }
+    return wmwl_render_transform_invert(transform);
 }
 
 /* Transform over continuous coordinates: point (x, y) inside an area
- * (area_w, area_h) maps to the transformed area. 0..7 follow the Wayland /
- * Smithay transform group (flips are reflections, so Flipped90/270 are their
- * own inverses here; matches Smithay transform_rect_in semantics). */
+ * (area_w, area_h) maps to the transformed area. */
 void wmwl_transform_point(int32_t transform, double area_w, double area_h,
                           double x, double y, double *ox, double *oy) {
-    double rx = x, ry = y;
-    switch (transform) {
-    case 1: rx = area_h - y; ry = x; break;
-    case 2: rx = area_w - x; ry = area_h - y; break;
-    case 3: rx = y; ry = area_w - x; break;
-    case 4: rx = area_w - x; ry = y; break;
-    case 5: rx = area_h - y; ry = area_w - x; break;
-    case 6: rx = x; ry = area_h - y; break;
-    case 7: rx = y; ry = x; break;
-    default: break;
-    }
-    if (ox != NULL) *ox = rx;
-    if (oy != NULL) *oy = ry;
+    WmwlRenderPoint p = { 0.0, 0.0 };
+    wmwl_render_transform_point(transform, area_w, area_h, x, y, &p);
+    if (ox != NULL) *ox = p.x;
+    if (oy != NULL) *oy = p.y;
 }
 
 double output_scale_of(const WmwlHost *h) {
     if (h == NULL) return 1.0;
-    if (h->scale_milli > 0) return (double)h->scale_milli / 1000.0;
-    if (h->scale > 0) return (double)h->scale;
-    return 1.0;
+    return wmwl_render_output_scale(h->scale_milli, h->scale);
 }
 
 static int32_t output_scale_wl_int(const WmwlHost *h) {
-    double sc = output_scale_of(h);
-    int32_t i = (int32_t)ceil(sc);
-    return i > 0 ? i : 1;
+    if (h == NULL) return 1;
+    return wmwl_render_output_scale_int(h->scale_milli, h->scale);
 }
 
 static uint32_t output_scale_milli_u32(const WmwlHost *h) {
     if (h == NULL) return 1000u;
-    if (h->scale_milli > 0) return (uint32_t)h->scale_milli;
-    if (h->scale > 0) return (uint32_t)h->scale * 1000u;
-    return 1000u;
+    return wmwl_render_output_scale_milli(h->scale_milli, h->scale);
 }
 
 /* Physical transformed mode size (upright display orientation). */
 void wmwl_output_transformed_size(const WmwlHost *h, int32_t *w, int32_t *ht) {
     if (h == NULL) { if (w) *w = 1; if (ht) *ht = 1; return; }
-    if (wmwl_transform_swaps(h->output_transform)) {
-        if (w) *w = h->height > 0 ? h->height : 1;
-        if (ht) *ht = h->width > 0 ? h->width : 1;
-    } else {
-        if (w) *w = h->width > 0 ? h->width : 1;
-        if (ht) *ht = h->height > 0 ? h->height : 1;
-    }
+    WmwlRenderSize sz = { 1, 1 };
+    wmwl_render_output_transformed_size(h->width, h->height, h->output_transform, &sz);
+    if (w) *w = sz.w;
+    if (ht) *ht = sz.h;
 }
 
 /* Logical output size = transformed mode size / scale rounded up (Rust
  * OutputHeadConfiguration::logical_size / Space::output_geometry). */
 void wmwl_output_logical_size(const WmwlHost *h, int32_t *w, int32_t *ht) {
-    int32_t tw = 1, th = 1;
-    wmwl_output_transformed_size(h, &tw, &th);
-    double s = h != NULL ? output_scale_of(h) : 1.0;
-    int32_t lw = (int32_t)ceil((double)tw / s);
-    int32_t lh = (int32_t)ceil((double)th / s);
-    if (lw < 1) lw = 1;
-    if (lh < 1) lh = 1;
-    if (w) *w = lw;
-    if (ht) *ht = lh;
+    if (h == NULL) { if (w) *w = 1; if (ht) *ht = 1; return; }
+    WmwlRenderSize sz = { 1, 1 };
+    wmwl_render_output_logical_size(h->width, h->height, h->output_transform,
+                                    h->scale_milli, h->scale, &sz);
+    if (w) *w = sz.w;
+    if (ht) *ht = sz.h;
 }
 
 /* Root logical scene point (global WM layout coordinates) -> raw output
@@ -1074,29 +1070,24 @@ void wmwl_output_logical_size(const WmwlHost *h, int32_t *w, int32_t *ht) {
 void wmwl_output_logical_to_raw(const WmwlHost *h, double lx, double ly,
                                 double *rx, double *ry) {
     if (h == NULL) { if (rx) *rx = lx; if (ry) *ry = ly; return; }
-    double s = output_scale_of(h);
-    double ux = (lx - (double)h->output_x) * s;
-    double uy = (ly - (double)h->output_y) * s;
-    int32_t aw = 1, ah = 1;
-    wmwl_output_transformed_size(h, &aw, &ah);
-    int32_t t = h->output_transform >= 0 && h->output_transform <= 7 ? h->output_transform : 0;
-    double ox = 0.0, oy = 0.0;
-    wmwl_transform_point(wmwl_transform_invert(t), (double)aw, (double)ah, ux, uy, &ox, &oy);
-    if (rx) *rx = ox;
-    if (ry) *ry = oy;
+    WmwlRenderPoint p = { lx, ly };
+    wmwl_render_output_logical_to_raw(h->width, h->height, h->output_x, h->output_y,
+                                      h->output_transform, h->scale_milli, h->scale,
+                                      lx, ly, &p);
+    if (rx) *rx = p.x;
+    if (ry) *ry = p.y;
 }
 
 /* Raw output framebuffer pixel coordinates -> root logical scene point. */
 void wmwl_output_raw_to_logical(const WmwlHost *h, double rx, double ry,
                                 double *lx, double *ly) {
     if (h == NULL) { if (lx) *lx = rx; if (ly) *ly = ry; return; }
-    double s = output_scale_of(h);
-    int32_t t = h->output_transform >= 0 && h->output_transform <= 7 ? h->output_transform : 0;
-    double ux = rx, uy = ry;
-    wmwl_transform_point(t, h->width > 0 ? (double)h->width : 1.0,
-                         h->height > 0 ? (double)h->height : 1.0, rx, ry, &ux, &uy);
-    if (lx) *lx = ux / s + (double)h->output_x;
-    if (ly) *ly = uy / s + (double)h->output_y;
+    WmwlRenderPoint p = { rx, ry };
+    wmwl_render_output_raw_to_logical(h->width, h->height, h->output_x, h->output_y,
+                                      h->output_transform, h->scale_milli, h->scale,
+                                      rx, ry, &p);
+    if (lx) *lx = p.x;
+    if (ly) *ly = p.y;
 }
 
 int32_t wmwl_screen(uint64_t handle, WmwlScreen *out) {

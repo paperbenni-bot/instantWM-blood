@@ -7,22 +7,54 @@
 
 #define _GNU_SOURCE
 #include "wayland_host.h"
-#include <drm_fourcc.h>
-#include <math.h>
 
-/* Render geometry helpers (wayland_core.c). */
-void wmwl_transform_point(int32_t transform, double area_w, double area_h,
-                          double x, double y, double *ox, double *oy);
-int32_t wmwl_transform_invert(int32_t transform);
-int32_t wmwl_transform_swaps(int32_t transform);
+/* Blood render policy (backend/render_policy.blood). */
+extern int32_t wmwl_render_mirror_valid(uint32_t enabled, int32_t content_w, int32_t content_h);
+extern void wmwl_render_projection_build(int32_t width, int32_t height, int32_t x, int32_t y,
+                                         int32_t transform, double scale,
+                                         uint32_t mirror_enabled, int32_t content_w,
+                                         int32_t content_h, int32_t fit,
+                                         RenderProjection *out);
+extern void wmwl_render_projection_inverse(const RenderProjection *p, double rx, double ry,
+                                           WmwlRenderPoint *out);
+extern void wmwl_render_projection_map_rect(const RenderProjection *p, double x, double y,
+                                            double w, double ht, RenderRawRect *out);
+extern int32_t wmwl_render_projection_clip(const RenderProjection *p, uint32_t has_scissor,
+                                           double sx, double sy, double sw, double sh,
+                                           WmwlRect *out);
+extern void wmwl_render_surface_uv_at(double nx, double ny, int32_t bw, int32_t bh,
+                                      int32_t transform, int32_t scale, uint32_t vp_src_set,
+                                      double vp_src_x, double vp_src_y, double vp_src_w,
+                                      double vp_src_h, WmwlRenderPoint *out);
+extern void wmwl_render_surface_size(int32_t bw, int32_t bh, int32_t transform,
+                                     int32_t scale, uint32_t solid, int32_t sw,
+                                     int32_t sh, uint32_t vp_dst_set, int32_t vp_dst_w,
+                                     int32_t vp_dst_h, WmwlRenderSize *out);
+extern void wmwl_render_content_size(int32_t bw, int32_t bh, int32_t transform,
+                                     int32_t scale, WmwlRenderSize *out);
+extern void wmwl_render_cursor_origin(double pointer_x, double pointer_y, int32_t hot_x,
+                                      int32_t hot_y, double scale, WmwlRenderPoint *out);
+extern double wmwl_render_alpha_modifier(uint32_t alpha);
+extern int32_t wmwl_render_tree_below(int32_t pending_below, int32_t count);
+extern int32_t wmwl_render_surface_draw_visible(uint32_t wm_mapped, uint32_t layer_mapped,
+                                                uint32_t role);
+extern uint32_t wmwl_render_shm_sample_plan(int32_t w, int32_t h, int32_t offset,
+                                            int32_t stride, int64_t pool_size,
+                                            uint32_t pool_has_data, uint32_t tex_valid);
+extern uint32_t wmwl_render_buffer_mode(uint32_t kind, uint32_t format, uint32_t solid_argb);
+extern uint32_t wmwl_render_frame_gate(uint32_t tearing_async, uint32_t host_frame_pending,
+                                       uint64_t requested_age_ns, uint64_t last_present_ns,
+                                       uint64_t present_age_ns);
+extern uint32_t wmwl_render_present_begin(uint32_t sync_blocked);
+extern uint32_t wmwl_render_present_surface_plan(uint32_t acquire_set, uint32_t has_buffer,
+                                                 uint32_t buffer_is_pending, uint32_t attached,
+                                                 uint32_t busy);
+extern int32_t wmwl_render_capture_clip(int32_t capture_w, int32_t capture_h, int32_t x,
+                                        int32_t y, int32_t w, int32_t h, WmwlRect *out);
+extern uint64_t wmwl_render_capture_row_offset(int32_t gl_row, int32_t height, int32_t stride,
+                                               uint32_t y_invert);
 
-/* One parent refresh period at 60 Hz. Presentation is paced at half of it:
- * a frame that arrives sooner is left dirty and shown on the next tick. */
-#define WM_HOST_FRAME_NS 16666666ull
-/* A frame callback that has not arrived by then is treated as lost, so a
- * misbehaving parent can never freeze the nested output. */
-#define WM_HOST_FRAME_TIMEOUT_NS 100000000ull
-
+/* Frame pacing and timeout constants live in backend/render_policy.blood. */
 
 /* ------------------------------------------------------------------------- */
 /* shm buffers                                                                */
@@ -149,16 +181,16 @@ static void shm_pool_resource_destroy(struct wl_resource *res) {
     pool_unref(pool);
 }
 
+extern int32_t wmwl_render_shm_buffer_fits(int64_t pool_size, int32_t offset,
+                                           int32_t stride, int32_t height);
+
 /* Whether [offset, offset + stride*height) stays inside the pool mapping.
  * Shared by create_buffer and the render/copy paths (a pool can be resized
- * after its buffers were created), and mirrored by a pure Blood helper that
- * the native test compares against the C hook. */
+ * after its buffers were created); the rule lives in
+ * backend/render_policy.blood (shm_buffer_fits in wayland.blood). */
 int shm_buffer_fits(size_t pool_size, int32_t offset, int32_t stride, int32_t height) {
-    if (offset < 0 || stride <= 0 || height <= 0) return 0;
-    size_t off = (size_t)offset;
-    size_t len = (size_t)stride * (size_t)height;
-    if (len / (size_t)stride != (size_t)height) return 0; /* overflow */
-    return off <= pool_size && len <= pool_size - off;
+    if (pool_size > (size_t)9223372036854775807LL) return 0;
+    return wmwl_render_shm_buffer_fits((int64_t)pool_size, offset, stride, height) != 0;
 }
 
 static void shm_pool_create_buffer(struct wl_client *client, struct wl_resource *res,
@@ -453,9 +485,10 @@ int gl_ensure(WmwlHost *h) {
 /* Output / mirror projection                                                 */
 /* ------------------------------------------------------------------------- */
 
-/* One active projection while drawing the scene. Inactive means raw
- * framebuffer coordinates (foreign-toplevel capture, dmabuf blit and the DRM
- * scene loop rely on that unchanged). For the nested/headless output the
+/* One active projection while drawing the scene (struct + math live in
+ * backend/render_policy.blood; C keeps only the active state). Inactive means
+ * raw framebuffer coordinates (foreign-toplevel capture, dmabuf blit and the
+ * DRM scene loop rely on that unchanged). For the nested/headless output the
  * logical WM scene is mapped into the raw output framebuffer
  * (h->width x h->height) through the output transform and integer scale:
  *   logical (lx, ly)
@@ -463,25 +496,6 @@ int gl_ensure(WmwlHost *h) {
  *     -> vT(wl_output_transform.invert, transformed mode area) -> raw px.
  * Mirror projections map a source logical content rectangle through
  * MirrorProjection::fit's uniform scale and centered offset instead. */
-typedef struct RenderProjection {
-    int active;
-    int mirror;
-    int32_t mode_w, mode_h;      /* target framebuffer dimensions (raw px) */
-    int32_t origin_x, origin_y;  /* output logical position */
-    int32_t transform;           /* wl_output_transform 0..7 */
-    double scale;                /* output scale (>= 1) */
-    /* mirror projection (Rust MirrorProjection) */
-    double mirror_scale;
-    double mirror_off_x, mirror_off_y;
-    double mirror_src_x, mirror_src_y;
-    double mirror_src_w, mirror_src_h;
-    /* Raw-pixel clip applied to every scene draw (output: whole target;
-     * mirror: mapped source content clamped to the target, cropping overhang
-     * and keeping contain bars clear). */
-    int base_clip;
-    int32_t base_clip_x, base_clip_y, base_clip_w, base_clip_h;
-} RenderProjection;
-
 static RenderProjection g_proj;
 
 /* Nested has one head. DRM stores this state per scanout. */
@@ -496,8 +510,7 @@ int32_t wmwl_set_output_mirror(uint64_t handle, int32_t enabled,
                                int32_t fit) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 0;
-    if (!enabled || content_w <= 0 || content_h <= 0
-        || content_w > WM_MAX_OUTPUT_DIM || content_h > WM_MAX_OUTPUT_DIM) {
+    if (!wmwl_render_mirror_valid(enabled ? 1u : 0u, content_w, content_h)) {
         g_output_mirror.enabled = 0;
         mark_dirty(h);
         return 1;
@@ -512,140 +525,31 @@ int32_t wmwl_set_output_mirror(uint64_t handle, int32_t enabled,
 
 static void projection_clear(void) { memset(&g_proj, 0, sizeof g_proj); }
 
-static void projection_set_output(int width, int height, int x, int y, int transform, double scale, WmwlMirror mirror) {
-    projection_clear();
-    g_proj.active = 1;
-    g_proj.mode_w = width;
-    g_proj.mode_h = height;
-    g_proj.origin_x = x;
-    g_proj.origin_y = y;
-    g_proj.transform = transform >= 0 && transform <= 7 ? transform : 0;
-    g_proj.scale = scale;
-    g_proj.base_clip = 1;
-    g_proj.base_clip_x = 0;
-    g_proj.base_clip_y = 0;
-    g_proj.base_clip_w = g_proj.mode_w;
-    g_proj.base_clip_h = g_proj.mode_h;
-    if (mirror.enabled) {
-        /* Target is the mirror head's transformed physical mode area; the
-         * output transform is applied to the fitted content afterwards. */
-        int swaps = wmwl_transform_swaps(g_proj.transform);
-        double tw = (double)(swaps ? g_proj.mode_h : g_proj.mode_w);
-        double th = (double)(swaps ? g_proj.mode_w : g_proj.mode_h);
-        double cw = (double)mirror.content_w;
-        double ch = (double)mirror.content_h;
-        double rw = tw / cw, rh = th / ch;
-        double fit_scale = mirror.fit == 1
-            ? (rw > rh ? rw : rh) : (rw < rh ? rw : rh);
-        int32_t scaled_w = (int32_t)round(cw * fit_scale);
-        int32_t scaled_h = (int32_t)round(ch * fit_scale);
-        g_proj.mirror = 1;
-        g_proj.mirror_scale = fit_scale;
-        g_proj.mirror_off_x = (double)(((int32_t)tw - scaled_w) / 2);
-        g_proj.mirror_off_y = (double)(((int32_t)th - scaled_h) / 2);
-        g_proj.mirror_src_x = x;
-        g_proj.mirror_src_y = y;
-        g_proj.mirror_src_w = cw;
-        g_proj.mirror_src_h = ch;
-    }
-}
-
-/* Forward logical scene point -> raw framebuffer pixel. */
-static void projection_forward(double lx, double ly, double *rx, double *ry) {
-    int swaps = wmwl_transform_swaps(g_proj.transform);
-    double aw = (double)(swaps ? g_proj.mode_h : g_proj.mode_w);
-    double ah = (double)(swaps ? g_proj.mode_w : g_proj.mode_h);
-    double ux, uy;
-    if (g_proj.mirror) {
-        ux = (lx - g_proj.mirror_src_x) * g_proj.mirror_scale + g_proj.mirror_off_x;
-        uy = (ly - g_proj.mirror_src_y) * g_proj.mirror_scale + g_proj.mirror_off_y;
-    } else {
-        ux = (lx - (double)g_proj.origin_x) * g_proj.scale;
-        uy = (ly - (double)g_proj.origin_y) * g_proj.scale;
-    }
-    double ox = ux, oy = uy;
-    wmwl_transform_point(wmwl_transform_invert(g_proj.transform), aw, ah, ux, uy, &ox, &oy);
-    if (rx) *rx = ox;
-    if (ry) *ry = oy;
-}
-
 /* Inverse raw framebuffer pixel -> logical scene point. */
 static void projection_inverse(double rx, double ry, double *lx, double *ly) {
-    double ux = rx, uy = ry;
-    wmwl_transform_point(g_proj.transform, (double)g_proj.mode_w, (double)g_proj.mode_h,
-                         rx, ry, &ux, &uy);
-    if (g_proj.mirror) {
-        if (lx) *lx = (ux - g_proj.mirror_off_x) / g_proj.mirror_scale + g_proj.mirror_src_x;
-        if (ly) *ly = (uy - g_proj.mirror_off_y) / g_proj.mirror_scale + g_proj.mirror_src_y;
-        return;
-    }
-    if (lx) *lx = ux / g_proj.scale + (double)g_proj.origin_x;
-    if (ly) *ly = uy / g_proj.scale + (double)g_proj.origin_y;
+    WmwlRenderPoint p = { 0.0, 0.0 };
+    wmwl_render_projection_inverse(&g_proj, rx, ry, &p);
+    if (lx) *lx = p.x;
+    if (ly) *ly = p.y;
 }
 
-typedef struct RawRect { double x0, y0, x1, y1; } RawRect;
-
-static RawRect projection_map_rect(double x, double y, double w, double ht) {
-    double xs[4] = { x, x + w, x, x + w };
-    double ys[4] = { y, y, y + ht, y + ht };
-    double minx = 0.0, miny = 0.0, maxx = 0.0, maxy = 0.0;
-    for (int i = 0; i < 4; i++) {
-        double rx = 0.0, ry = 0.0;
-        projection_forward(xs[i], ys[i], &rx, &ry);
-        if (i == 0 || rx < minx) minx = rx;
-        if (i == 0 || ry < miny) miny = ry;
-        if (i == 0 || rx > maxx) maxx = rx;
-        if (i == 0 || ry > maxy) maxy = ry;
-    }
-    RawRect r = { minx, miny, maxx, maxy };
+static RenderRawRect projection_map_rect(double x, double y, double w, double ht) {
+    RenderRawRect r = { 0.0, 0.0, 0.0, 0.0 };
+    wmwl_render_projection_map_rect(&g_proj, x, y, w, ht, &r);
     return r;
-}
-
-static int32_t raw_floor(double v) {
-    double d = floor(v + 1e-6);
-    if (d < 0.0) return 0;
-    if (d > 1.0e9) return 1000000000;
-    return (int32_t)d;
-}
-
-static int32_t raw_ceil(double v) {
-    double d = ceil(v - 1e-6);
-    if (d < 0.0) return 0;
-    if (d > 1.0e9) return 1000000000;
-    return (int32_t)d;
 }
 
 /* Map a logical clip rectangle to integer raw scissor coordinates and
  * intersect it with the projection's base clip / target bounds. */
 static int projection_clip_rect(int has_scissor, double sx, double sy, double sw, double sh,
                                 int32_t *cx, int32_t *cy, int32_t *cw, int32_t *ch) {
-    int32_t x0 = 0, y0 = 0, x1 = g_proj.mode_w, y1 = g_proj.mode_h;
-    if (g_proj.base_clip) {
-        x0 = g_proj.base_clip_x;
-        y0 = g_proj.base_clip_y;
-        x1 = g_proj.base_clip_x + g_proj.base_clip_w;
-        y1 = g_proj.base_clip_y + g_proj.base_clip_h;
-        if (x0 < 0) x0 = 0;
-        if (y0 < 0) y0 = 0;
-        if (x1 > g_proj.mode_w) x1 = g_proj.mode_w;
-        if (y1 > g_proj.mode_h) y1 = g_proj.mode_h;
-    }
-    if (has_scissor) {
-        RawRect r = projection_map_rect(sx, sy, sw, sh);
-        int32_t rx0 = raw_floor(r.x0);
-        int32_t ry0 = raw_floor(r.y0);
-        int32_t rx1 = raw_ceil(r.x1);
-        int32_t ry1 = raw_ceil(r.y1);
-        if (rx0 > x0) x0 = rx0;
-        if (ry0 > y0) y0 = ry0;
-        if (rx1 < x1) x1 = rx1;
-        if (ry1 < y1) y1 = ry1;
-    }
-    if (x1 <= x0 || y1 <= y0) return 0;
-    *cx = x0;
-    *cy = y0;
-    *cw = x1 - x0;
-    *ch = y1 - y0;
+    WmwlRect r = { 0, 0, 0, 0 };
+    if (!wmwl_render_projection_clip(&g_proj, has_scissor ? 1u : 0u, sx, sy, sw, sh, &r))
+        return 0;
+    *cx = r.x;
+    *cy = r.y;
+    *cw = r.w;
+    *ch = r.h;
     return 1;
 }
 
@@ -716,7 +620,7 @@ static void scene_quad_uv_corners(WmwlHost *h,
         return;
     }
     if (w == 0.0 || ht == 0.0) return;
-    RawRect rr = projection_map_rect(x, y, w, ht);
+    RenderRawRect rr = projection_map_rect(x, y, w, ht);
     if (rr.x1 <= rr.x0 || rr.y1 <= rr.y0) return;
     int32_t cx = 0, cy = 0, cw = 0, ch = 0;
     if (!projection_clip_rect(scissor, sx, sy, sw, sh, &cx, &cy, &cw, &ch)) return;
@@ -818,12 +722,14 @@ static GLuint buffer_texture(WmwlBuffer *b) {
         return b->tex;
     }
     if (b->pool == NULL || b->pool->data == NULL) return 0;
-    if (b->tex_valid) return b->tex;
-    if (b->w <= 0 || b->h <= 0 || b->w > WM_MAX_BUFFER_DIM || b->h > WM_MAX_BUFFER_DIM
-        || (int64_t)b->w * (int64_t)b->h > WM_MAX_BUFFER_PIXELS) return 0;
     /* The pool can be resized (even shrunk) after the buffer was created:
-     * re-check the range before reading through the offset. */
-    if (!shm_buffer_fits(b->pool->size, b->offset, b->stride, b->h)) return 0;
+     * Blood chooses cached/direct/packed/invalid before reading through the
+     * offset. */
+    uint32_t plan = wmwl_render_shm_sample_plan(
+        b->w, b->h, b->offset, b->stride, (int64_t)b->pool->size, 1u,
+        b->tex_valid ? 1u : 0u);
+    if (plan == RENDER_SAMPLE_INVALID) return 0;
+    if (plan == RENDER_SAMPLE_CACHED) return b->tex;
     if (b->tex == 0) glGenTextures(1, &b->tex);
     glBindTexture(GL_TEXTURE_2D, b->tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -834,7 +740,7 @@ static GLuint buffer_texture(WmwlBuffer *b) {
     /* The client's pixels start at the buffer's pool offset, not the pool
      * base (foot keeps its content buffer at 128 MiB into a 512 MiB pool). */
     const uint8_t *base = (const uint8_t *)b->pool->data + b->offset;
-    if ((size_t)b->stride == (size_t)b->w * 4u) {
+    if (plan == RENDER_SAMPLE_DIRECT) {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, b->w, b->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, base);
     } else {
         uint8_t *packed = malloc((size_t)b->w * (size_t)b->h * 4u);
@@ -863,40 +769,17 @@ int buffer_draw_mode(WmwlBuffer *b) {
     if (g_wmwl_buffer_mode != NULL) {
         return (int)g_wmwl_buffer_mode((uint32_t)b->kind, b->format, b->solid_argb);
     }
-    /* Not installed yet (a host opened outside the backend): mirror the Blood
-     * table for the common shm/solid/dmabuf formats, including the opaque
-     * XRGB alpha override. */
-    if (b->kind == WM_BUF_DMABUF) {
-        int opaque = b->format == DRM_FORMAT_XRGB8888 || b->format == DRM_FORMAT_XBGR8888
-            || b->format == DRM_FORMAT_RGBX8888 || b->format == DRM_FORMAT_BGRX8888;
-        return opaque ? WM_DRAW_RGBA_OPAQUE : WM_DRAW_RGBA;
-    }
-    int opaque = b->kind == WM_BUF_SOLID ? ((b->solid_argb >> 24) == 0xFFu)
-                                         : (b->format == WL_SHM_FORMAT_XRGB8888);
-    return opaque ? WM_DRAW_SWAP_OPAQUE : WM_DRAW_SWAP;
-}
-
-/* Logical size of a surface's buffer content after wl_surface.buffer_scale
- * and wl_surface.buffer_transform: 90/270 and flipped 90/270 swap the buffer
- * dimensions before dividing by scale. */
-static int buffer_transform_swaps(int32_t transform) {
-    return transform == 1 || transform == 3 || transform == 5 || transform == 7;
+    /* Not installed yet (a host opened outside the backend): ask the same
+     * Blood table through render_policy. */
+    return (int)wmwl_render_buffer_mode((uint32_t)b->kind, b->format, b->solid_argb);
 }
 
 static void surface_content_size(WmwlSurface *s, int32_t *ow, int32_t *oh) {
-    int32_t bw = s->bw > 0 ? s->bw : 0;
-    int32_t bh = s->bh > 0 ? s->bh : 0;
-    int swaps = buffer_transform_swaps(s->buffer_transform);
-    int32_t tw = swaps ? bh : bw;
-    int32_t th = swaps ? bw : bh;
-    int32_t sc = surface_scale(s);
-    if (sc < 1) sc = 1;
-    int32_t w = tw / sc;
-    int32_t ht = th / sc;
-    if (w < 1) w = 1;
-    if (ht < 1) ht = 1;
-    *ow = w;
-    *oh = ht;
+    WmwlRenderSize sz = { 1, 1 };
+    wmwl_render_content_size(s->bw > 0 ? s->bw : 0, s->bh > 0 ? s->bh : 0,
+                             s->buffer_transform, surface_scale(s), &sz);
+    *ow = sz.w;
+    *oh = sz.h;
 }
 
 /* Map a normalized surface-content corner (nx, ny) to buffer texture UV,
@@ -904,32 +787,12 @@ static void surface_content_size(WmwlSurface *s, int32_t *ow, int32_t *oh) {
 static void surface_uv_at(WmwlSurface *s, double nx, double ny, double *u, double *v) {
     int32_t bw = s->bw > 0 ? s->bw : (s->buffer != NULL ? s->buffer->w : 1);
     int32_t bh = s->bh > 0 ? s->bh : (s->buffer != NULL ? s->buffer->h : 1);
-    int32_t sc = surface_scale(s);
-    if (sc < 1) sc = 1;
-    int32_t Tb = s->buffer_transform >= 0 && s->buffer_transform <= 7
-        ? s->buffer_transform : 0;
-    int swaps = buffer_transform_swaps(Tb);
-    double tw = (double)(swaps ? bh : bw);
-    double th = (double)(swaps ? bw : bh);
-    if (bw <= 0 || bh <= 0 || tw <= 0.0 || th <= 0.0) {
-        *u = nx;
-        *v = ny;
-        return;
-    }
-    double sx_px, sy_px;
-    if (s->vp_src_set) {
-        sx_px = (s->vp_src_x + nx * s->vp_src_w) * (double)sc;
-        sy_px = (s->vp_src_y + ny * s->vp_src_h) * (double)sc;
-    } else {
-        sx_px = nx * tw;
-        sy_px = ny * th;
-    }
-    /* Buffer transform maps buffer pixels -> surface content pixels; invert
-     * to sample the buffer from a surface point. */
-    double bx = 0.0, by = 0.0;
-    wmwl_transform_point(wmwl_transform_invert(Tb), tw, th, sx_px, sy_px, &bx, &by);
-    *u = bx / (double)bw;
-    *v = by / (double)bh;
+    WmwlRenderPoint p = { nx, ny };
+    wmwl_render_surface_uv_at(nx, ny, bw, bh, s->buffer_transform, surface_scale(s),
+                              s->vp_src_set ? 1u : 0u, s->vp_src_x, s->vp_src_y,
+                              s->vp_src_w, s->vp_src_h, &p);
+    *u = p.x;
+    *v = p.y;
 }
 
 /// Draw one surface buffer with its local origin at `(ox, oy)` in output
@@ -938,20 +801,13 @@ static void surface_uv_at(WmwlSurface *s, double nx, double ny, double *u, doubl
  * single-pixel override, viewporter destination). Mirrors the quad size in
  * draw_surface_quad_at; hit testing uses the same extent. */
 void surface_render_size(WmwlSurface *s, int32_t *ow, int32_t *oh) {
-    int32_t w = 1, ht = 1;
-    surface_content_size(s, &w, &ht);
-    if (s->buffer != NULL && s->buffer->kind == WM_BUF_SOLID && s->sw > 0) {
-        w = s->sw;
-        ht = s->sh > 0 ? s->sh : s->sw;
-    }
-    if (s->vp_dst_set) {
-        w = s->vp_dst_w > 0 ? s->vp_dst_w : 1;
-        ht = s->vp_dst_h > 0 ? s->vp_dst_h : 1;
-    }
-    if (w < 1) w = 1;
-    if (ht < 1) ht = 1;
-    if (ow != NULL) *ow = w;
-    if (oh != NULL) *oh = ht;
+    WmwlRenderSize sz = { 1, 1 };
+    uint32_t solid = (s->buffer != NULL && s->buffer->kind == WM_BUF_SOLID) ? 1u : 0u;
+    wmwl_render_surface_size(s->bw, s->bh, s->buffer_transform, surface_scale(s),
+                             solid, s->sw, s->sh, s->vp_dst_set ? 1u : 0u,
+                             s->vp_dst_w, s->vp_dst_h, &sz);
+    if (ow != NULL) *ow = sz.w;
+    if (oh != NULL) *oh = sz.h;
 }
 
 static void draw_surface_quad_at(WmwlHost *h, WmwlSurface *s, int32_t ox, int32_t oy,
@@ -963,7 +819,7 @@ static void draw_surface_quad_at(WmwlHost *h, WmwlSurface *s, int32_t ox, int32_
     int32_t w = 1, ht = 1;
     surface_render_size(s, &w, &ht);
     int mode = buffer_draw_mode(s->buffer);
-    float alpha = (float)s->alpha_modifier / 65536.0f;
+    float alpha = (float)wmwl_render_alpha_modifier(s->alpha_modifier);
     double utl = 0.0, vtl = 0.0, utr = 1.0, vtr = 0.0;
     double ubr = 1.0, vbr = 1.0, ubl = 0.0, vbl = 1.0;
     surface_uv_at(s, 0.0, 0.0, &utl, &vtl);
@@ -1008,9 +864,7 @@ static void draw_surface_stack_at(WmwlHost *h, WmwlSurface *s,
     int count = 0;
     WmwlSurface *child;
     wl_list_for_each(child, &s->subsurfaces, link_sub) count++;
-    int below = s->sub_parent_below;
-    if (below < 0) below = 0;
-    if (below > count) below = count;
+    int below = wmwl_render_tree_below(s->sub_parent_below, count);
     int idx = 0;
     wl_list_for_each(child, &s->subsurfaces, link_sub) {
         if (idx >= below) break;
@@ -1034,7 +888,9 @@ void draw_surface_tree(WmwlHost *h, WmwlSurface *s) {
         h->sync_blocked = 1;
         return;
     }
-    if (s->wm_mapped || s->layer_mapped || s->role == WM_ROLE_POPUP) {
+    if (wmwl_render_surface_draw_visible(s->wm_mapped ? 1u : 0u,
+                                         s->layer_mapped ? 1u : 0u,
+                                         (uint32_t)s->role) != 0) {
         int32_t content_w = 1, content_h = 1;
         surface_content_size(s, &content_w, &content_h);
         if (s->border_w > 0 && s->wm_mapped) {
@@ -1064,9 +920,7 @@ void draw_surface_tree(WmwlHost *h, WmwlSurface *s) {
         int count = 0;
         WmwlSurface *child;
         wl_list_for_each(child, &s->subsurfaces, link_sub) count++;
-        int below = s->sub_parent_below;
-        if (below < 0) below = 0;
-        if (below > count) below = count;
+        int below = wmwl_render_tree_below(s->sub_parent_below, count);
         int idx = 0;
         wl_list_for_each(child, &s->subsurfaces, link_sub) {
             if (idx >= below) break;
@@ -1091,30 +945,12 @@ static void cursor_uv_at(WmwlSurface *s, WmwlBuffer *b, double nx, double ny,
                          double *u, double *v) {
     int32_t bw = b != NULL ? b->w : 0;
     int32_t bh = b != NULL ? b->h : 0;
-    if (bw <= 0 || bh <= 0) {
-        *u = nx;
-        *v = ny;
-        return;
-    }
-    int32_t sc = surface_scale(s);
-    if (sc < 1) sc = 1;
-    int32_t Tb = s->buffer_transform >= 0 && s->buffer_transform <= 7
-        ? s->buffer_transform : 0;
-    int swaps = buffer_transform_swaps(Tb);
-    double tw = (double)(swaps ? bh : bw);
-    double th = (double)(swaps ? bw : bh);
-    double sx_px, sy_px;
-    if (s->vp_src_set) {
-        sx_px = (s->vp_src_x + nx * s->vp_src_w) * (double)sc;
-        sy_px = (s->vp_src_y + ny * s->vp_src_h) * (double)sc;
-    } else {
-        sx_px = nx * tw;
-        sy_px = ny * th;
-    }
-    double bx = 0.0, by = 0.0;
-    wmwl_transform_point(wmwl_transform_invert(Tb), tw, th, sx_px, sy_px, &bx, &by);
-    *u = bx / (double)bw;
-    *v = by / (double)bh;
+    WmwlRenderPoint p = { nx, ny };
+    wmwl_render_surface_uv_at(nx, ny, bw, bh, s->buffer_transform, surface_scale(s),
+                              s->vp_src_set ? 1u : 0u, s->vp_src_x, s->vp_src_y,
+                              s->vp_src_w, s->vp_src_h, &p);
+    *u = p.x;
+    *v = p.y;
 }
 
 /* Draw one cursor-surface node's own content (the committed buffer, not a
@@ -1132,7 +968,7 @@ static void draw_cursor_quad_at(WmwlHost *h, WmwlSurface *s, double ox, double o
     cursor_uv_at(s, b, 1.0, 0.0, &utr, &vtr);
     cursor_uv_at(s, b, 1.0, 1.0, &ubr, &vbr);
     cursor_uv_at(s, b, 0.0, 1.0, &ubl, &vbl);
-    float alpha = (float)s->alpha_modifier / 65536.0f;
+    float alpha = (float)wmwl_render_alpha_modifier(s->alpha_modifier);
     int mode = buffer_draw_mode(b);
     scene_quad_uv_corners(h, ox, oy, (double)w, (double)ht, tex, mode,
                           1.0f, 1.0f, 1.0f, alpha,
@@ -1150,9 +986,7 @@ static void draw_cursor_surface_tree(WmwlHost *h, WmwlSurface *s,
     int count = 0;
     WmwlSurface *child;
     wl_list_for_each(child, &s->subsurfaces, link_sub) count++;
-    int below = s->sub_parent_below;
-    if (below < 0) below = 0;
-    if (below > count) below = count;
+    int below = wmwl_render_tree_below(s->sub_parent_below, count);
     int idx = 0;
     wl_list_for_each(child, &s->subsurfaces, link_sub) {
         if (idx >= below) break;
@@ -1185,11 +1019,11 @@ static void draw_client_cursor(WmwlHost *h) {
     int32_t hx = cursor_clamp_hotspot(h->client_cursor_hot_x, w);
     int32_t hy = cursor_clamp_hotspot(h->client_cursor_hot_y, ht);
     double scale = g_proj.active ? g_proj.scale : output_scale_of(h);
-    double px = round((h->pointer_x - (double)hx) * scale) / scale;
-    double py = round((h->pointer_y - (double)hy) * scale) / scale;
+    WmwlRenderPoint origin = { 0.0, 0.0 };
+    wmwl_render_cursor_origin(h->pointer_x, h->pointer_y, hx, hy, scale, &origin);
     surface_sync_origins(h);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    draw_cursor_surface_tree(h, s, px, py);
+    draw_cursor_surface_tree(h, s, origin.x, origin.y);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 }
 
@@ -1336,35 +1170,15 @@ static void render_scene_run(WmwlHost *h, CursorPass cursors) {
     draw_scene_cursor(h, cursors);
 }
 
-static void projection_set_mirror_clip(void) {
-    if (!g_proj.active || !g_proj.mirror) return;
-    /* Crop source elements outside the content rect and keep contain bars
-     * free of overhang: raw clip = mapped content rect clamped to target. */
-    RawRect cr = projection_map_rect(g_proj.mirror_src_x, g_proj.mirror_src_y,
-                                     g_proj.mirror_src_w, g_proj.mirror_src_h);
-    int32_t x0 = raw_floor(cr.x0), y0 = raw_floor(cr.y0);
-    int32_t x1 = raw_ceil(cr.x1), y1 = raw_ceil(cr.y1);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > g_proj.mode_w) x1 = g_proj.mode_w;
-    if (y1 > g_proj.mode_h) y1 = g_proj.mode_h;
-    if (x1 < x0) x1 = x0;
-    if (y1 < y0) y1 = y0;
-    g_proj.base_clip = 1;
-    g_proj.base_clip_x = x0;
-    g_proj.base_clip_y = y0;
-    g_proj.base_clip_w = x1 - x0;
-    g_proj.base_clip_h = y1 - y0;
-}
-
 /* Both GBM scanout and nested presentation must obey the same lock,
  * power, gamma, stacking and cursor policy. Keep global seat geometry intact. */
 void render_output_scene(WmwlHost *h, int width, int height, int x, int y,
                          int transform, double scale, WmwlMirror mirror, CursorPass cursors) {
     cursor_surface_sync(h, 0);
     projection_clear();
-    if (width > 0 && height > 0) projection_set_output(width, height, x, y, transform, scale, mirror);
-    projection_set_mirror_clip();
+    wmwl_render_projection_build(width, height, x, y, transform, scale,
+                                 mirror.enabled ? 1u : 0u, mirror.content_w,
+                                 mirror.content_h, mirror.fit, &g_proj);
     render_scene_run(h, cursors);
     projection_clear();
 }
@@ -1387,23 +1201,28 @@ static const struct wl_callback_listener host_frame_listener = { host_frame_done
  * frame, before lifting FIFO barriers can install next-frame attachments.
  * A newly unblocked commit can mark the host dirty again. */
 void frame_presented(WmwlHost *h) {
-    h->dirty = h->sync_blocked;
-    h->sync_blocked = 0;
+    uint32_t begin = wmwl_render_present_begin(h->sync_blocked ? 1u : 0u);
+    h->dirty = (begin & 1u) != 0u ? 1 : 0;
+    h->sync_blocked = (begin & 2u) != 0u ? 1 : 0;
     uint32_t time = now_ms();
     /* Feedback observes the submitted generation, before FIFO advances. */
     presentation_present(h);
     WmwlSurface *s;
     wl_list_for_each(s, &h->surfaces, link) {
         sync_surface_presented(s);
-        if (s->sync.acquire_set != 0u) {
+        WmwlBuffer *buffer = s->buffer;
+        uint32_t plan = wmwl_render_present_surface_plan(
+            s->sync.acquire_set != 0u ? 1u : 0u, buffer != NULL ? 1u : 0u,
+            (buffer != NULL && buffer == s->pending_buffer) ? 1u : 0u,
+            (buffer != NULL && buffer->attached_to == s) ? 1u : 0u,
+            (buffer != NULL && buffer->busy) ? 1u : 0u);
+        if ((plan & RENDER_PRESENT_ACT_RETRY_DIRTY) != 0u) {
             mark_dirty(h);
             continue;
         }
-        surface_send_frame_done(s, time);
-        WmwlBuffer *buffer = s->buffer;
-        if (buffer && buffer != s->pending_buffer && buffer->attached_to == s && buffer->busy)
-            buffer_send_release(buffer);
-        surface_ext_presented(s);
+        if ((plan & RENDER_PRESENT_ACT_SEND_DONE) != 0u) surface_send_frame_done(s, time);
+        if ((plan & RENDER_PRESENT_ACT_RELEASE_BUFFER) != 0u) buffer_send_release(buffer);
+        if ((plan & RENDER_PRESENT_ACT_EXT_PRESENTED) != 0u) surface_ext_presented(s);
     }
 }
 
@@ -1417,16 +1236,14 @@ int render(WmwlHost *h) {
      * a burst of events coalesces into one present instead of a vsync wait
      * per event. The swap itself is non-blocking (swap interval 0). A client
      * that asked for tearing (wp_tearing_control_v1 async hint) bypasses the
-     * pacing. */
-    if (!h->tearing_async) {
-        if (h->host_frame_pending) {
-            if (now - h->host_frame_requested_ns < WM_HOST_FRAME_TIMEOUT_NS) return 0;
-            h->host_frame_pending = 0; /* callback lost: do not stall forever */
-        }
-        /* Rate limit even without callbacks: a skipped frame stays dirty and
-         * the next tick presents the latest state. */
-        if (h->last_present_ns != 0 && now - h->last_present_ns < WM_HOST_FRAME_NS / 2ull) return 0;
-    }
+     * pacing. A pending callback that timed out is cleared before the rate
+     * check. */
+    uint32_t gate = wmwl_render_frame_gate(
+        h->tearing_async ? 1u : 0u, h->host_frame_pending ? 1u : 0u,
+        now - h->host_frame_requested_ns, h->last_present_ns,
+        now - h->last_present_ns);
+    if ((gate & RENDER_FRAME_ACT_CLEAR_PENDING) != 0u) h->host_frame_pending = 0;
+    if ((gate & RENDER_FRAME_ACT_PRESENT) == 0u) return 0;
 
     /* The callback must be requested before the swap commits the surface. */
     if (h->host_surface != NULL) {
@@ -1526,9 +1343,9 @@ int capture_surface_rgba(WmwlHost *h, WmwlSurface *s, int32_t w, int32_t ht, uin
     }
     glReadPixels(0, 0, w, ht, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
     for (int32_t row = 0; row < ht; row++) {
-        int32_t src = ht - 1 - row;
+        uint64_t off = wmwl_render_capture_row_offset(row, ht, w * 4, 0u);
         memcpy(out + (size_t)row * (size_t)w * 4u,
-               tmp + (size_t)src * (size_t)w * 4u, (size_t)w * 4u);
+               tmp + (size_t)off, (size_t)w * 4u);
     }
     free(tmp);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1548,11 +1365,12 @@ static int capture_frame(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t h
     int width = upright ? capture_width(h) : h->width;
     int height = upright ? capture_height(h) : h->height;
     if (width <= 0 || height <= 0) return 0;
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    if (w <= 0 || w > width - x) w = width - x;
-    if (ht <= 0 || ht > height - y) ht = height - y;
-    if (w <= 0 || ht <= 0) return 0;
+    WmwlRect clip = { 0, 0, 0, 0 };
+    if (!wmwl_render_capture_clip(width, height, x, y, w, ht, &clip)) return 0;
+    x = clip.x;
+    y = clip.y;
+    w = clip.w;
+    ht = clip.h;
     if (!h->gl_ready && !gl_init_headless(h)) return 0;
 
     GLuint tex = 0, fbo = 0;
@@ -1586,9 +1404,9 @@ static int capture_frame(WmwlHost *h, int32_t x, int32_t y, int32_t w, int32_t h
     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
     /* GL rows are bottom-up; hand the caller a top-down image. */
     for (int32_t row = 0; row < ht; row++) {
-        int32_t src = height - 1 - (y + row);
+        uint64_t off = wmwl_render_capture_row_offset(y + row, height, width * 4, 0u);
         memcpy(out + (size_t)row * (size_t)w * 4u,
-               tmp + (size_t)src * (size_t)width * 4u + (size_t)x * 4u,
+               tmp + (size_t)off + (size_t)x * 4u,
                (size_t)w * 4u);
     }
     free(tmp);
@@ -1746,9 +1564,9 @@ int capture_cursor_tree_rgba(WmwlHost *h, WmwlSurface *root,
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
         glReadPixels(0, 0, cw, ch, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
         for (int32_t row = 0; row < ch; row++) {
-            int32_t src = ch - 1 - row;
+            uint64_t off = wmwl_render_capture_row_offset(row, ch, cw * 4, 0u);
             memcpy(out + (size_t)row * (size_t)cw * 4u,
-                   tmp + (size_t)src * (size_t)cw * 4u, (size_t)cw * 4u);
+                   tmp + (size_t)off, (size_t)cw * 4u);
         }
         h->gamma_draw_enabled = save_gamma;
         h->width = save_w;

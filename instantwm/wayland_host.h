@@ -199,6 +199,54 @@ typedef struct WmwlRect {
     int32_t x, y, w, h;
 } WmwlRect;
 
+/* Render policy outputs shared with backend/render_policy.blood. */
+typedef struct WmwlRenderPoint {
+    double x, y;
+} WmwlRenderPoint;
+
+typedef struct WmwlRenderSize {
+    int32_t w, h;
+} WmwlRenderSize;
+
+/* Projection state mirrored by RenderProjection in backend/render_policy.blood;
+ * only wayland_render.c updates it, through the Blood policy transitions. */
+typedef struct RenderProjection {
+    int active;
+    int mirror;
+    int32_t mode_w, mode_h;
+    int32_t origin_x, origin_y;
+    int32_t transform;
+    double scale;
+    double mirror_scale;
+    double mirror_off_x, mirror_off_y;
+    double mirror_src_x, mirror_src_y;
+    double mirror_src_w, mirror_src_h;
+    int base_clip;
+    int32_t base_clip_x, base_clip_y, base_clip_w, base_clip_h;
+} RenderProjection;
+
+typedef struct RenderRawRect {
+    double x0, y0, x1, y1;
+} RenderRawRect;
+
+/* backend/render_policy.blood action/result codes. */
+enum {
+    RENDER_SAMPLE_INVALID = 0,
+    RENDER_SAMPLE_CACHED,
+    RENDER_SAMPLE_DIRECT,
+    RENDER_SAMPLE_PACKED,
+};
+enum {
+    RENDER_FRAME_ACT_PRESENT = 1,
+    RENDER_FRAME_ACT_CLEAR_PENDING = 2,
+};
+enum {
+    RENDER_PRESENT_ACT_RETRY_DIRTY = 1,
+    RENDER_PRESENT_ACT_SEND_DONE = 2,
+    RENDER_PRESENT_ACT_RELEASE_BUFFER = 4,
+    RENDER_PRESENT_ACT_EXT_PRESENTED = 8,
+};
+
 /* Test/diagnostic border query (WM-drawn border width + ARGB pixel). */
 typedef struct WmwlBorderInfo {
     int32_t width;
@@ -2552,12 +2600,18 @@ void wmwl_output_logical_size(const WmwlHost *h, int32_t *w, int32_t *ht);
 void wmwl_output_raw_to_logical(const WmwlHost *h, double rx, double ry, double *lx, double *ly);
 /* Output transform/projection helpers (wayland_core.c). */
 int32_t wmwl_transform_swaps(int32_t transform);
+void wmwl_render_capture_size(int32_t mode_w, int32_t mode_h, int32_t transform,
+                              WmwlRenderSize *out);
 /* Capture frames follow the visible desktop axes at full pixel density. */
 static inline int32_t capture_width(const WmwlHost *h) {
-    return wmwl_transform_swaps(h->output_transform) ? h->height : h->width;
+    WmwlRenderSize sz = { h->width, h->height };
+    wmwl_render_capture_size(h->width, h->height, h->output_transform, &sz);
+    return sz.w;
 }
 static inline int32_t capture_height(const WmwlHost *h) {
-    return wmwl_transform_swaps(h->output_transform) ? h->width : h->height;
+    WmwlRenderSize sz = { h->width, h->height };
+    wmwl_render_capture_size(h->width, h->height, h->output_transform, &sz);
+    return sz.h;
 }
 int32_t wmwl_transform_invert(int32_t transform);
 void wmwl_transform_point(int32_t transform, double area_w, double area_h,

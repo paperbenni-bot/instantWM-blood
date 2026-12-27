@@ -16,6 +16,46 @@ void wmwl_output_logical_size(const WmwlHost *h, int32_t *w, int32_t *ht);
 int32_t wmwl_set_output_mirror(uint64_t handle, int32_t enabled,
                                int32_t content_w, int32_t content_h, int32_t fit);
 
+/* Blood render policy ABI entries exercised by the strict native regression
+ * hooks below (backend/render_policy.blood). */
+extern void wmwl_render_projection_build(int32_t width, int32_t height, int32_t x, int32_t y,
+                                         int32_t transform, double scale,
+                                         uint32_t mirror_enabled, int32_t content_w,
+                                         int32_t content_h, int32_t fit,
+                                         RenderProjection *out);
+extern void wmwl_render_projection_forward(const RenderProjection *p, double lx, double ly,
+                                           WmwlRenderPoint *out);
+extern void wmwl_render_projection_inverse(const RenderProjection *p, double rx, double ry,
+                                           WmwlRenderPoint *out);
+extern void wmwl_render_projection_map_rect(const RenderProjection *p, double x, double y,
+                                            double w, double ht, RenderRawRect *out);
+extern int32_t wmwl_render_projection_clip(const RenderProjection *p, uint32_t has_scissor,
+                                           double sx, double sy, double sw, double sh,
+                                           WmwlRect *out);
+extern uint32_t wmwl_render_frame_gate(uint32_t tearing_async, uint32_t host_frame_pending,
+                                       uint64_t requested_age_ns, uint64_t last_present_ns,
+                                       uint64_t present_age_ns);
+extern uint32_t wmwl_render_present_begin(uint32_t sync_blocked);
+extern uint32_t wmwl_render_present_surface_plan(uint32_t acquire_set, uint32_t has_buffer,
+                                                 uint32_t buffer_is_pending, uint32_t attached,
+                                                 uint32_t busy);
+extern void wmwl_render_surface_uv_at(double nx, double ny, int32_t bw, int32_t bh,
+                                      int32_t transform, int32_t scale, uint32_t vp_src_set,
+                                      double vp_src_x, double vp_src_y, double vp_src_w,
+                                      double vp_src_h, WmwlRenderPoint *out);
+extern uint32_t wmwl_render_shm_sample_plan(int32_t w, int32_t h, int32_t offset,
+                                            int32_t stride, int64_t pool_size,
+                                            uint32_t pool_has_data, uint32_t tex_valid);
+extern uint32_t wmwl_render_buffer_mode(uint32_t kind, uint32_t format, uint32_t solid_argb);
+extern int32_t wmwl_render_shm_buffer_fits(int64_t pool_size, int32_t offset,
+                                           int32_t stride, int32_t height);
+extern double wmwl_render_alpha_modifier(uint32_t alpha);
+extern int32_t wmwl_render_tree_below(int32_t pending_below, int32_t count);
+extern int32_t wmwl_render_surface_draw_visible(uint32_t wm_mapped, uint32_t layer_mapped,
+                                                uint32_t role);
+extern void wmwl_render_cursor_origin(double pointer_x, double pointer_y, int32_t hot_x,
+                                      int32_t hot_y, double scale, WmwlRenderPoint *out);
+
 static const uint8_t k_quad_rgb[4][3] = {
     { 0xFF, 0x00, 0x00 }, /* 0 TL red */
     { 0x00, 0xFF, 0x00 }, /* 1 TR green */
@@ -448,4 +488,203 @@ int32_t wmwl_test_render_buffer_transform(uint64_t handle) {
     rc = 1;
 out:
     return rc;
+}
+
+/* Strict native regression for the C->Blood render policy boundary: output
+ * transforms, logical/physical mapping, projection/mirror layout and frame
+ * bookkeeping action decoders. No GL context is required; returns 1 on
+ * success and 0 on any mismatch. */
+int32_t wmwl_test_render_policy_math(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+
+    static const int swaps[8] = { 0, 1, 0, 1, 0, 1, 0, 1 };
+    static const int invert[8] = { 0, 3, 2, 1, 4, 5, 6, 7 };
+    static const double point_x[8] = { 10, 220, 310, 20, 310, 220, 10, 20 };
+    static const double point_y[8] = { 20, 10, 220, 310, 20, 310, 220, 10 };
+    for (int32_t t = 0; t < 8; t++) {
+        if (wmwl_transform_swaps(t) != swaps[t]) return 0;
+        if (wmwl_transform_invert(t) != invert[t]) return 0;
+        double ox = 0, oy = 0;
+        wmwl_transform_point(t, 320.0, 240.0, 10.0, 20.0, &ox, &oy);
+        if (fabs(ox - point_x[t]) > 1e-9 || fabs(oy - point_y[t]) > 1e-9) return 0;
+    }
+
+    static const struct { int32_t w, h, t, scale, lw, lh; } out_cases[] = {
+        { 320, 240, 0, 1, 320, 240 },
+        { 320, 240, 1, 1, 240, 320 },
+        { 300, 200, 0, 1500, 200, 134 },
+        { 320, 240, 1, 2000, 120, 160 },
+    };
+    for (size_t i = 0; i < sizeof(out_cases) / sizeof(out_cases[0]); i++) {
+        if (!wmwl_apply_output_config(handle, 1, out_cases[i].w, out_cases[i].h,
+                                      60000, 0, 0, out_cases[i].t, out_cases[i].scale))
+            return 0;
+        WmwlScreen scr;
+        memset(&scr, 0, sizeof scr);
+        if (!wmwl_screen(handle, &scr)) return 0;
+        if (scr.width != out_cases[i].lw || scr.height != out_cases[i].lh) return 0;
+        int32_t lw = 0, lh = 0;
+        wmwl_output_logical_size(h, &lw, &lh);
+        if (lw != out_cases[i].lw || lh != out_cases[i].lh) return 0;
+        if (capture_width(h) != (swaps[out_cases[i].t] ? out_cases[i].h : out_cases[i].w))
+            return 0;
+        if (capture_height(h) != (swaps[out_cases[i].t] ? out_cases[i].w : out_cases[i].h))
+            return 0;
+    }
+
+    static const double raw_log_x[8] = { 10, 230, 310, 10, 310, 230, 10, 10 };
+    static const double raw_log_y[8] = { 10, 10, 230, 310, 10, 310, 230, 10 };
+    for (int32_t t = 0; t < 8; t++) {
+        if (!wmwl_apply_output_config(handle, 1, 320, 240, 60000, 0, 0, t, 1)) return 0;
+        double lx = 0, ly = 0;
+        wmwl_output_raw_to_logical(h, 10.0, 10.0, &lx, &ly);
+        if (fabs(lx - raw_log_x[t]) > 1e-9 || fabs(ly - raw_log_y[t]) > 1e-9) return 0;
+        double rx = 0, ry = 0;
+        wmwl_output_logical_to_raw(h, raw_log_x[t], raw_log_y[t], &rx, &ry);
+        if (fabs(rx - 10.0) > 1e-9 || fabs(ry - 10.0) > 1e-9) return 0;
+    }
+    if (!wmwl_apply_output_config(handle, 1, 200, 100, 60000, 0, 0, 0, 2000)) return 0;
+    double lx = 0, ly = 0, rx = 0, ry = 0;
+    wmwl_output_raw_to_logical(h, 50.0, 25.0, &lx, &ly);
+    if (fabs(lx - 25.0) > 1e-9 || fabs(ly - 12.5) > 1e-9) return 0;
+    wmwl_output_logical_to_raw(h, 25.0, 12.5, &rx, &ry);
+    if (fabs(rx - 50.0) > 1e-9 || fabs(ry - 25.0) > 1e-9) return 0;
+    if (!wmwl_apply_output_config(handle, 1, 320, 240, 60000, 0, 0, 0, 1)) return 0;
+
+    /* RenderProjection layout and projection helpers across the C ABI. */
+    RenderProjection p;
+    memset(&p, 0, sizeof p);
+    wmwl_render_projection_build(200, 100, 0, 0, 0, 1.0, 1, 100, 100, 0, &p);
+    if (p.active != 1 || p.mirror != 1 || p.mode_w != 200 || p.mode_h != 100
+        || p.origin_x != 0 || p.origin_y != 0 || p.transform != 0 || p.scale != 1.0
+        || p.mirror_scale != 1.0 || p.mirror_off_x != 50.0 || p.mirror_off_y != 0.0
+        || p.mirror_src_x != 0.0 || p.mirror_src_y != 0.0
+        || p.mirror_src_w != 100.0 || p.mirror_src_h != 100.0
+        || p.base_clip != 1 || p.base_clip_x != 50 || p.base_clip_y != 0
+        || p.base_clip_w != 100 || p.base_clip_h != 100) return 0;
+    WmwlRenderPoint pt = { 0.0, 0.0 };
+    wmwl_render_projection_forward(&p, 50.0, 50.0, &pt);
+    if (pt.x != 100.0 || pt.y != 50.0) return 0;
+    wmwl_render_projection_inverse(&p, 100.0, 50.0, &pt);
+    if (fabs(pt.x - 50.0) > 1e-9 || fabs(pt.y - 50.0) > 1e-9) return 0;
+    RenderRawRect rr;
+    memset(&rr, 0, sizeof rr);
+    wmwl_render_projection_map_rect(&p, 0.0, 0.0, 100.0, 100.0, &rr);
+    if (rr.x0 != 50.0 || rr.y0 != 0.0 || rr.x1 != 150.0 || rr.y1 != 100.0) return 0;
+    WmwlRect clip;
+    memset(&clip, 0, sizeof clip);
+    if (!wmwl_render_projection_clip(&p, 0, 0.0, 0.0, 0.0, 0.0, &clip)) return 0;
+    if (clip.x != 50 || clip.y != 0 || clip.w != 100 || clip.h != 100) return 0;
+    memset(&clip, 0, sizeof clip);
+    if (!wmwl_render_projection_clip(&p, 1, 20.0, 10.0, 40.0, 20.0, &clip)) return 0;
+    if (clip.x != 70 || clip.y != 10 || clip.w != 40 || clip.h != 20) return 0;
+    memset(&p, 0, sizeof p);
+    wmwl_render_projection_build(200, 100, 0, 0, 0, 1.0, 1, 100, 100, 1, &p);
+    if (p.mirror_scale != 2.0 || p.mirror_off_y != -50.0
+        || p.base_clip_x != 0 || p.base_clip_y != 0
+        || p.base_clip_w != 200 || p.base_clip_h != 100) return 0;
+    memset(&p, 0, sizeof p);
+    wmwl_render_projection_build(0, 100, 0, 0, 0, 1.0, 0, 0, 0, 0, &p);
+    if (p.active != 0 || p.base_clip != 0) return 0;
+
+    /* Frame gate/present action decoders. */
+    if (wmwl_render_frame_gate(0, 0, 0, 0, 0) != 1u) return 0;
+    if (wmwl_render_frame_gate(0, 1, 50000000u, 1000, 10000000u) != 0u) return 0;
+    if (wmwl_render_frame_gate(0, 1, 200000000u, 1000, 4000000u) != 2u) return 0;
+    if (wmwl_render_frame_gate(0, 1, 200000000u, 1000, 10000000u) != 3u) return 0;
+    if (wmwl_render_frame_gate(1, 1, 50000000u, 1000, 1000u) != 1u) return 0;
+    if (wmwl_render_present_begin(0) != 0u) return 0;
+    if (wmwl_render_present_begin(1) != 1u) return 0;
+    if (wmwl_render_present_surface_plan(1, 1, 0, 1, 1) != 1u) return 0;
+    if (wmwl_render_present_surface_plan(0, 1, 0, 1, 1) != 14u) return 0;
+    if (wmwl_render_present_surface_plan(0, 1, 1, 1, 1) != 10u) return 0;
+    return 1;
+}
+
+/* Strict native regression for C render wrappers: surface sizes, UV mapping,
+ * buffer sampling policy and ordering/clip helpers through the Blood ABI. */
+int32_t wmwl_test_render_policy_surface(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL) return 0;
+    (void)h;
+
+    WmwlSurface s;
+    WmwlBuffer b;
+    memset(&s, 0, sizeof s);
+    memset(&b, 0, sizeof b);
+    b.kind = WM_BUF_SHM;
+    b.w = 100;
+    b.h = 50;
+    s.buffer = &b;
+    s.bw = 100;
+    s.bh = 50;
+    s.buffer_scale = 1;
+    s.buffer_transform = 0;
+    int32_t w = 0, ht = 0;
+    surface_render_size(&s, &w, &ht);
+    if (w != 100 || ht != 50) return 0;
+    s.buffer_transform = 1;
+    surface_render_size(&s, &w, &ht);
+    if (w != 50 || ht != 100) return 0;
+    s.buffer_scale = 2;
+    surface_render_size(&s, &w, &ht);
+    if (w != 25 || ht != 50) return 0;
+    s.buffer_scale = 1;
+    s.buffer_transform = 0;
+    b.kind = WM_BUF_SOLID;
+    s.sw = 300;
+    s.sh = 0;
+    surface_render_size(&s, &w, &ht);
+    if (w != 300 || ht != 300) return 0;
+    b.kind = WM_BUF_SHM;
+    s.vp_dst_set = 1;
+    s.vp_dst_w = 10;
+    s.vp_dst_h = 0;
+    surface_render_size(&s, &w, &ht);
+    if (w != 10 || ht != 1) return 0;
+    s.vp_dst_set = 0;
+
+    /* Cursor logical size uses the same Blood surface size policy. */
+    s.buffer_transform = 1;
+    s.buffer_scale = 2;
+    cursor_surface_logical_size(&s, &b, &w, &ht);
+    if (w != 25 || ht != 50) return 0;
+    s.buffer_transform = 0;
+    s.buffer_scale = 1;
+
+    /* UV corner mapping across the C ABI (90-degree buffer transform). */
+    static const double expect_u[4] = { 0.0, 0.0, 1.0, 1.0 };
+    static const double expect_v[4] = { 1.0, 0.0, 0.0, 1.0 };
+    static const double nx[4] = { 0.0, 1.0, 1.0, 0.0 };
+    static const double ny[4] = { 0.0, 0.0, 1.0, 1.0 };
+    for (int i = 0; i < 4; i++) {
+        WmwlRenderPoint uv = { 0.0, 0.0 };
+        wmwl_render_surface_uv_at(nx[i], ny[i], 100, 50, 1, 1, 0,
+                                  0.0, 0.0, 0.0, 0.0, &uv);
+        if (fabs(uv.x - expect_u[i]) > 1e-9 || fabs(uv.y - expect_v[i]) > 1e-9)
+            return 0;
+    }
+
+    /* shm bounds check entry and sample plan. */
+    if (shm_buffer_fits(1024u, 0, 16, 4) != 1) return 0;
+    if (shm_buffer_fits(1024u, 961, 16, 4) != 0) return 0;
+    if (wmwl_render_shm_buffer_fits(1024, 0, 16, 4) != 1) return 0;
+    if (wmwl_render_shm_sample_plan(100, 50, 0, 400, 20000, 1, 0) != 2u) return 0;
+    if (wmwl_render_shm_sample_plan(100, 50, 0, 512, 25600, 1, 0) != 3u) return 0;
+    if (wmwl_render_shm_sample_plan(100, 50, 0, 512, 25600, 1, 1) != 1u) return 0;
+    if (wmwl_render_shm_sample_plan(100, 50, 0, 400, 20000, 0, 1) != 0u) return 0;
+    if (wmwl_render_buffer_mode(WM_BUF_SHM, 1u, 0u) != WM_DRAW_SWAP_OPAQUE) return 0;
+    if (wmwl_render_buffer_mode(WM_BUF_DMABUF, 0x34325241u, 0u) != WM_DRAW_RGBA) return 0;
+
+    /* Blend alpha, tree split, draw visibility and cursor origin. */
+    if (wmwl_render_alpha_modifier(32768u) != 0.5) return 0;
+    if (wmwl_render_tree_below(-2, 2) != 0) return 0;
+    if (wmwl_render_tree_below(5, 2) != 2) return 0;
+    if (!wmwl_render_surface_draw_visible(0, 0, WM_ROLE_POPUP)) return 0;
+    if (wmwl_render_surface_draw_visible(0, 0, WM_ROLE_LAYER)) return 0;
+    WmwlRenderPoint org = { 0.0, 0.0 };
+    wmwl_render_cursor_origin(10.25, 20.25, 0, 0, 2.0, &org);
+    if (org.x != 10.5 || org.y != 20.5) return 0;
+    return 1;
 }

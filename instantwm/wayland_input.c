@@ -16,6 +16,10 @@ extern uint32_t wmwl_input_keyboard_target(uint32_t locked, uint32_t lock_id,
                                            uint32_t focused_id);
 
 extern uint64_t wmwl_surface_role_cursor(uint32_t role, uint32_t associated);
+extern void wmwl_render_surface_size(int32_t bw, int32_t bh, int32_t transform,
+                                     int32_t scale, uint32_t solid, int32_t sw,
+                                     int32_t sh, uint32_t vp_dst_set, int32_t vp_dst_w,
+                                     int32_t vp_dst_h, WmwlRenderSize *out);
 #define SURFACE_ROLE_OK 0u
 #define SURFACE_CURSOR_HAS_XDG_SURFACE 1u
 #define SURFACE_CURSOR_HAS_LAYER_SURFACE 2u
@@ -620,10 +624,6 @@ static void keyboard_resource_destroy(struct wl_resource *res) {
     free(k);
 }
 
-static int cursor_transform_swaps(int32_t transform) {
-    return transform == 1 || transform == 3 || transform == 5 || transform == 7;
-}
-
 /* The buffer currently committed for a cursor surface. While an attach is
  * pending (between wl_surface.attach and commit) the previous committed
  * buffer is held_prev; after commit attach_pending is cleared and `buffer`
@@ -639,25 +639,14 @@ WmwlBuffer *cursor_surface_committed_buffer(WmwlSurface *s) {
  * destination size when one is set. */
 void cursor_surface_logical_size(WmwlSurface *s, WmwlBuffer *b,
                                  int32_t *logical_w, int32_t *logical_h) {
-    int32_t lw = 1, lh = 1;
+    WmwlRenderSize sz = { 1, 1 };
     if (s != NULL && b != NULL) {
-        if (s->vp_dst_set) {
-            lw = s->vp_dst_w > 0 ? s->vp_dst_w : 1;
-            lh = s->vp_dst_h > 0 ? s->vp_dst_h : 1;
-        } else {
-            int swaps = cursor_transform_swaps(s->buffer_transform);
-            int32_t tw = swaps ? b->h : b->w;
-            int32_t th = swaps ? b->w : b->h;
-            int32_t sc = surface_scale(s);
-            if (sc < 1) sc = 1;
-            lw = tw / sc;
-            lh = th / sc;
-            if (lw < 1) lw = 1;
-            if (lh < 1) lh = 1;
-        }
+        wmwl_render_surface_size(b->w, b->h, s->buffer_transform, surface_scale(s),
+                                 0u, 0, 0, s->vp_dst_set ? 1u : 0u,
+                                 s->vp_dst_w, s->vp_dst_h, &sz);
     }
-    if (logical_w != NULL) *logical_w = lw;
-    if (logical_h != NULL) *logical_h = lh;
+    if (logical_w != NULL) *logical_w = sz.w;
+    if (logical_h != NULL) *logical_h = sz.h;
 }
 
 /* Clamp a surface-local hotspot into the cursor image bounds. Negative
