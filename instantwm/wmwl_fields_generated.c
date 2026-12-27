@@ -6622,3 +6622,1295 @@ uint64_t wmwl_field_addr_WmwlSyncState_acquire_source(WmwlSyncState *p) {
 uint64_t wmwl_field_size_WmwlSyncState(void) {
     return (uint64_t)sizeof(WmwlSyncState);
 }
+uint64_t wmwl_field_get_WmwlProps_win(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->win, sizeof p->win < 8u ? sizeof p->win : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_win(WmwlProps *p, uint64_t v) {
+    memcpy(&p->win, &v, sizeof p->win < 8u ? sizeof p->win : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_win(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->win;
+}
+uint64_t wmwl_field_get_WmwlProps_parent(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->parent, sizeof p->parent < 8u ? sizeof p->parent : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_parent(WmwlProps *p, uint64_t v) {
+    memcpy(&p->parent, &v, sizeof p->parent < 8u ? sizeof p->parent : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_parent(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->parent;
+}
+uint64_t wmwl_field_get_WmwlProps_x(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->x, sizeof p->x < 8u ? sizeof p->x : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_x(WmwlProps *p, uint64_t v) {
+    memcpy(&p->x, &v, sizeof p->x < 8u ? sizeof p->x : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_x(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->x;
+}
+uint64_t wmwl_field_get_WmwlProps_y(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->y, sizeof p->y < 8u ? sizeof p->y : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_y(WmwlProps *p, uint64_t v) {
+    memcpy(&p->y, &v, sizeof p->y < 8u ? sizeof p->y : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_y(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->y;
+}
+uint64_t wmwl_field_get_WmwlProps_w(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->w, sizeof p->w < 8u ? sizeof p->w : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_w(WmwlProps *p, uint64_t v) {
+    memcpy(&p->w, &v, sizeof p->w < 8u ? sizeof p->w : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_w(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->w;
+}
+uint64_t wmwl_field_get_WmwlProps_h(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->h, sizeof p->h < 8u ? sizeof p->h : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_h(WmwlProps *p, uint64_t v) {
+    memcpy(&p->h, &v, sizeof p->h < 8u ? sizeof p->h : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_h(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->h;
+}
+uint64_t wmwl_field_get_WmwlProps_min_w(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->min_w, sizeof p->min_w < 8u ? sizeof p->min_w : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_min_w(WmwlProps *p, uint64_t v) {
+    memcpy(&p->min_w, &v, sizeof p->min_w < 8u ? sizeof p->min_w : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_min_w(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->min_w;
+}
+uint64_t wmwl_field_get_WmwlProps_min_h(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->min_h, sizeof p->min_h < 8u ? sizeof p->min_h : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_min_h(WmwlProps *p, uint64_t v) {
+    memcpy(&p->min_h, &v, sizeof p->min_h < 8u ? sizeof p->min_h : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_min_h(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->min_h;
+}
+uint64_t wmwl_field_get_WmwlProps_max_w(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->max_w, sizeof p->max_w < 8u ? sizeof p->max_w : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_max_w(WmwlProps *p, uint64_t v) {
+    memcpy(&p->max_w, &v, sizeof p->max_w < 8u ? sizeof p->max_w : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_max_w(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->max_w;
+}
+uint64_t wmwl_field_get_WmwlProps_max_h(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->max_h, sizeof p->max_h < 8u ? sizeof p->max_h : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_max_h(WmwlProps *p, uint64_t v) {
+    memcpy(&p->max_h, &v, sizeof p->max_h < 8u ? sizeof p->max_h : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_max_h(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->max_h;
+}
+uint64_t wmwl_field_get_WmwlProps_flags(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->flags, sizeof p->flags < 8u ? sizeof p->flags : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_flags(WmwlProps *p, uint64_t v) {
+    memcpy(&p->flags, &v, sizeof p->flags < 8u ? sizeof p->flags : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_flags(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->flags;
+}
+uint64_t wmwl_field_get_WmwlProps_pid(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pid, sizeof p->pid < 8u ? sizeof p->pid : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_pid(WmwlProps *p, uint64_t v) {
+    memcpy(&p->pid, &v, sizeof p->pid < 8u ? sizeof p->pid : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_pid(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->pid;
+}
+uint64_t wmwl_field_get_WmwlProps_title(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->title, sizeof p->title < 8u ? sizeof p->title : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_title(WmwlProps *p, uint64_t v) {
+    memcpy(&p->title, &v, sizeof p->title < 8u ? sizeof p->title : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_title(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->title;
+}
+uint64_t wmwl_field_get_WmwlProps_app_id(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->app_id, sizeof p->app_id < 8u ? sizeof p->app_id : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_app_id(WmwlProps *p, uint64_t v) {
+    memcpy(&p->app_id, &v, sizeof p->app_id < 8u ? sizeof p->app_id : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_app_id(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->app_id;
+}
+uint64_t wmwl_field_get_WmwlProps_startup_id(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->startup_id, sizeof p->startup_id < 8u ? sizeof p->startup_id : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_startup_id(WmwlProps *p, uint64_t v) {
+    memcpy(&p->startup_id, &v, sizeof p->startup_id < 8u ? sizeof p->startup_id : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_startup_id(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->startup_id;
+}
+uint64_t wmwl_field_get_WmwlProps_desktop_hint(const WmwlProps *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->desktop_hint, sizeof p->desktop_hint < 8u ? sizeof p->desktop_hint : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlProps_desktop_hint(WmwlProps *p, uint64_t v) {
+    memcpy(&p->desktop_hint, &v, sizeof p->desktop_hint < 8u ? sizeof p->desktop_hint : 8u);
+}
+uint64_t wmwl_field_addr_WmwlProps_desktop_hint(WmwlProps *p) {
+    return (uint64_t)(uintptr_t)&p->desktop_hint;
+}
+uint64_t wmwl_field_size_WmwlProps(void) {
+    return (uint64_t)sizeof(WmwlProps);
+}
+uint64_t wmwl_field_get_WmwlEwmhClient_win(const WmwlEwmhClient *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->win, sizeof p->win < 8u ? sizeof p->win : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlEwmhClient_win(WmwlEwmhClient *p, uint64_t v) {
+    memcpy(&p->win, &v, sizeof p->win < 8u ? sizeof p->win : 8u);
+}
+uint64_t wmwl_field_addr_WmwlEwmhClient_win(WmwlEwmhClient *p) {
+    return (uint64_t)(uintptr_t)&p->win;
+}
+uint64_t wmwl_field_get_WmwlEwmhClient_tags(const WmwlEwmhClient *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->tags, sizeof p->tags < 8u ? sizeof p->tags : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlEwmhClient_tags(WmwlEwmhClient *p, uint64_t v) {
+    memcpy(&p->tags, &v, sizeof p->tags < 8u ? sizeof p->tags : 8u);
+}
+uint64_t wmwl_field_addr_WmwlEwmhClient_tags(WmwlEwmhClient *p) {
+    return (uint64_t)(uintptr_t)&p->tags;
+}
+uint64_t wmwl_field_get_WmwlEwmhClient_monitor_num(const WmwlEwmhClient *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->monitor_num, sizeof p->monitor_num < 8u ? sizeof p->monitor_num : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlEwmhClient_monitor_num(WmwlEwmhClient *p, uint64_t v) {
+    memcpy(&p->monitor_num, &v, sizeof p->monitor_num < 8u ? sizeof p->monitor_num : 8u);
+}
+uint64_t wmwl_field_addr_WmwlEwmhClient_monitor_num(WmwlEwmhClient *p) {
+    return (uint64_t)(uintptr_t)&p->monitor_num;
+}
+uint64_t wmwl_field_get_WmwlEwmhClient_desktop(const WmwlEwmhClient *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->desktop, sizeof p->desktop < 8u ? sizeof p->desktop : 8u);
+    return v;
+}
+void wmwl_field_set_WmwlEwmhClient_desktop(WmwlEwmhClient *p, uint64_t v) {
+    memcpy(&p->desktop, &v, sizeof p->desktop < 8u ? sizeof p->desktop : 8u);
+}
+uint64_t wmwl_field_addr_WmwlEwmhClient_desktop(WmwlEwmhClient *p) {
+    return (uint64_t)(uintptr_t)&p->desktop;
+}
+uint64_t wmwl_field_size_WmwlEwmhClient(void) {
+    return (uint64_t)sizeof(WmwlEwmhClient);
+}
+uint64_t wmwl_field_get_Xwl_inited(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->inited, sizeof p->inited < 8u ? sizeof p->inited : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_inited(Xwl *p, uint64_t v) {
+    memcpy(&p->inited, &v, sizeof p->inited < 8u ? sizeof p->inited : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_inited(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->inited;
+}
+uint64_t wmwl_field_get_Xwl_available(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->available, sizeof p->available < 8u ? sizeof p->available : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_available(Xwl *p, uint64_t v) {
+    memcpy(&p->available, &v, sizeof p->available < 8u ? sizeof p->available : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_available(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->available;
+}
+uint64_t wmwl_field_get_Xwl_display_number(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->display_number, sizeof p->display_number < 8u ? sizeof p->display_number : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_display_number(Xwl *p, uint64_t v) {
+    memcpy(&p->display_number, &v, sizeof p->display_number < 8u ? sizeof p->display_number : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_display_number(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->display_number;
+}
+uint64_t wmwl_field_get_Xwl_lock_path(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->lock_path, sizeof p->lock_path < 8u ? sizeof p->lock_path : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_lock_path(Xwl *p, uint64_t v) {
+    memcpy(&p->lock_path, &v, sizeof p->lock_path < 8u ? sizeof p->lock_path : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_lock_path(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->lock_path;
+}
+uint64_t wmwl_field_get_Xwl_lock_fd(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->lock_fd, sizeof p->lock_fd < 8u ? sizeof p->lock_fd : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_lock_fd(Xwl *p, uint64_t v) {
+    memcpy(&p->lock_fd, &v, sizeof p->lock_fd < 8u ? sizeof p->lock_fd : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_lock_fd(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->lock_fd;
+}
+uint64_t wmwl_field_get_Xwl_listen_fd(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->listen_fd, sizeof p->listen_fd < 8u ? sizeof p->listen_fd : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_listen_fd(Xwl *p, uint64_t v) {
+    memcpy(&p->listen_fd, &v, sizeof p->listen_fd < 8u ? sizeof p->listen_fd : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_listen_fd(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->listen_fd;
+}
+uint64_t wmwl_field_get_Xwl_listen_count(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->listen_count, sizeof p->listen_count < 8u ? sizeof p->listen_count : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_listen_count(Xwl *p, uint64_t v) {
+    memcpy(&p->listen_count, &v, sizeof p->listen_count < 8u ? sizeof p->listen_count : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_listen_count(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->listen_count;
+}
+uint64_t wmwl_field_get_Xwl_listen_src(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->listen_src, sizeof p->listen_src < 8u ? sizeof p->listen_src : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_listen_src(Xwl *p, uint64_t v) {
+    memcpy(&p->listen_src, &v, sizeof p->listen_src < 8u ? sizeof p->listen_src : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_listen_src(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->listen_src;
+}
+uint64_t wmwl_field_get_Xwl_started(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->started, sizeof p->started < 8u ? sizeof p->started : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_started(Xwl *p, uint64_t v) {
+    memcpy(&p->started, &v, sizeof p->started < 8u ? sizeof p->started : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_started(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->started;
+}
+uint64_t wmwl_field_get_Xwl_ready(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ready, sizeof p->ready < 8u ? sizeof p->ready : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_ready(Xwl *p, uint64_t v) {
+    memcpy(&p->ready, &v, sizeof p->ready < 8u ? sizeof p->ready : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_ready(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->ready;
+}
+uint64_t wmwl_field_get_Xwl_pid(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pid, sizeof p->pid < 8u ? sizeof p->pid : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_pid(Xwl *p, uint64_t v) {
+    memcpy(&p->pid, &v, sizeof p->pid < 8u ? sizeof p->pid : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_pid(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->pid;
+}
+uint64_t wmwl_field_get_Xwl_wm_fd(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->wm_fd, sizeof p->wm_fd < 8u ? sizeof p->wm_fd : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_wm_fd(Xwl *p, uint64_t v) {
+    memcpy(&p->wm_fd, &v, sizeof p->wm_fd < 8u ? sizeof p->wm_fd : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_wm_fd(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->wm_fd;
+}
+uint64_t wmwl_field_get_Xwl_displayfd(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->displayfd, sizeof p->displayfd < 8u ? sizeof p->displayfd : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_displayfd(Xwl *p, uint64_t v) {
+    memcpy(&p->displayfd, &v, sizeof p->displayfd < 8u ? sizeof p->displayfd : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_displayfd(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->displayfd;
+}
+uint64_t wmwl_field_get_Xwl_displayfd_line(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->displayfd_line, sizeof p->displayfd_line < 8u ? sizeof p->displayfd_line : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_displayfd_line(Xwl *p, uint64_t v) {
+    memcpy(&p->displayfd_line, &v, sizeof p->displayfd_line < 8u ? sizeof p->displayfd_line : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_displayfd_line(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->displayfd_line;
+}
+uint64_t wmwl_field_get_Xwl_displayfd_src(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->displayfd_src, sizeof p->displayfd_src < 8u ? sizeof p->displayfd_src : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_displayfd_src(Xwl *p, uint64_t v) {
+    memcpy(&p->displayfd_src, &v, sizeof p->displayfd_src < 8u ? sizeof p->displayfd_src : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_displayfd_src(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->displayfd_src;
+}
+uint64_t wmwl_field_get_Xwl_wm_src(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->wm_src, sizeof p->wm_src < 8u ? sizeof p->wm_src : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_wm_src(Xwl *p, uint64_t v) {
+    memcpy(&p->wm_src, &v, sizeof p->wm_src < 8u ? sizeof p->wm_src : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_wm_src(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->wm_src;
+}
+uint64_t wmwl_field_get_Xwl_xcb_src(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->xcb_src, sizeof p->xcb_src < 8u ? sizeof p->xcb_src : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_xcb_src(Xwl *p, uint64_t v) {
+    memcpy(&p->xcb_src, &v, sizeof p->xcb_src < 8u ? sizeof p->xcb_src : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_xcb_src(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->xcb_src;
+}
+uint64_t wmwl_field_get_Xwl_sel_timer(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->sel_timer, sizeof p->sel_timer < 8u ? sizeof p->sel_timer : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_sel_timer(Xwl *p, uint64_t v) {
+    memcpy(&p->sel_timer, &v, sizeof p->sel_timer < 8u ? sizeof p->sel_timer : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_sel_timer(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->sel_timer;
+}
+uint64_t wmwl_field_get_Xwl_conn(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->conn, sizeof p->conn < 8u ? sizeof p->conn : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_conn(Xwl *p, uint64_t v) {
+    memcpy(&p->conn, &v, sizeof p->conn < 8u ? sizeof p->conn : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_conn(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->conn;
+}
+uint64_t wmwl_field_get_Xwl_root(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->root, sizeof p->root < 8u ? sizeof p->root : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_root(Xwl *p, uint64_t v) {
+    memcpy(&p->root, &v, sizeof p->root < 8u ? sizeof p->root : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_root(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->root;
+}
+uint64_t wmwl_field_get_Xwl_atoms(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->atoms, sizeof p->atoms < 8u ? sizeof p->atoms : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_atoms(Xwl *p, uint64_t v) {
+    memcpy(&p->atoms, &v, sizeof p->atoms < 8u ? sizeof p->atoms : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_atoms(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->atoms;
+}
+uint64_t wmwl_field_get_Xwl_wm_check_window(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->wm_check_window, sizeof p->wm_check_window < 8u ? sizeof p->wm_check_window : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_wm_check_window(Xwl *p, uint64_t v) {
+    memcpy(&p->wm_check_window, &v, sizeof p->wm_check_window < 8u ? sizeof p->wm_check_window : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_wm_check_window(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->wm_check_window;
+}
+uint64_t wmwl_field_get_Xwl_ewmh_valid(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ewmh_valid, sizeof p->ewmh_valid < 8u ? sizeof p->ewmh_valid : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_ewmh_valid(Xwl *p, uint64_t v) {
+    memcpy(&p->ewmh_valid, &v, sizeof p->ewmh_valid < 8u ? sizeof p->ewmh_valid : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_ewmh_valid(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->ewmh_valid;
+}
+uint64_t wmwl_field_get_Xwl_ewmh_desktop_count(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ewmh_desktop_count, sizeof p->ewmh_desktop_count < 8u ? sizeof p->ewmh_desktop_count : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_ewmh_desktop_count(Xwl *p, uint64_t v) {
+    memcpy(&p->ewmh_desktop_count, &v, sizeof p->ewmh_desktop_count < 8u ? sizeof p->ewmh_desktop_count : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_ewmh_desktop_count(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->ewmh_desktop_count;
+}
+uint64_t wmwl_field_get_Xwl_ewmh_current_desktop(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ewmh_current_desktop, sizeof p->ewmh_current_desktop < 8u ? sizeof p->ewmh_current_desktop : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_ewmh_current_desktop(Xwl *p, uint64_t v) {
+    memcpy(&p->ewmh_current_desktop, &v, sizeof p->ewmh_current_desktop < 8u ? sizeof p->ewmh_current_desktop : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_ewmh_current_desktop(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->ewmh_current_desktop;
+}
+uint64_t wmwl_field_get_Xwl_ewmh_desktop_w(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ewmh_desktop_w, sizeof p->ewmh_desktop_w < 8u ? sizeof p->ewmh_desktop_w : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_ewmh_desktop_w(Xwl *p, uint64_t v) {
+    memcpy(&p->ewmh_desktop_w, &v, sizeof p->ewmh_desktop_w < 8u ? sizeof p->ewmh_desktop_w : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_ewmh_desktop_w(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->ewmh_desktop_w;
+}
+uint64_t wmwl_field_get_Xwl_ewmh_desktop_h(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ewmh_desktop_h, sizeof p->ewmh_desktop_h < 8u ? sizeof p->ewmh_desktop_h : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_ewmh_desktop_h(Xwl *p, uint64_t v) {
+    memcpy(&p->ewmh_desktop_h, &v, sizeof p->ewmh_desktop_h < 8u ? sizeof p->ewmh_desktop_h : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_ewmh_desktop_h(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->ewmh_desktop_h;
+}
+uint64_t wmwl_field_get_Xwl_ewmh_active_window(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ewmh_active_window, sizeof p->ewmh_active_window < 8u ? sizeof p->ewmh_active_window : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_ewmh_active_window(Xwl *p, uint64_t v) {
+    memcpy(&p->ewmh_active_window, &v, sizeof p->ewmh_active_window < 8u ? sizeof p->ewmh_active_window : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_ewmh_active_window(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->ewmh_active_window;
+}
+uint64_t wmwl_field_get_Xwl_ewmh_names_len(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ewmh_names_len, sizeof p->ewmh_names_len < 8u ? sizeof p->ewmh_names_len : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_ewmh_names_len(Xwl *p, uint64_t v) {
+    memcpy(&p->ewmh_names_len, &v, sizeof p->ewmh_names_len < 8u ? sizeof p->ewmh_names_len : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_ewmh_names_len(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->ewmh_names_len;
+}
+uint64_t wmwl_field_get_Xwl_ewmh_names(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ewmh_names, sizeof p->ewmh_names < 8u ? sizeof p->ewmh_names : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_ewmh_names(Xwl *p, uint64_t v) {
+    memcpy(&p->ewmh_names, &v, sizeof p->ewmh_names < 8u ? sizeof p->ewmh_names : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_ewmh_names(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->ewmh_names;
+}
+uint64_t wmwl_field_get_Xwl_ewmh_workarea_count(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ewmh_workarea_count, sizeof p->ewmh_workarea_count < 8u ? sizeof p->ewmh_workarea_count : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_ewmh_workarea_count(Xwl *p, uint64_t v) {
+    memcpy(&p->ewmh_workarea_count, &v, sizeof p->ewmh_workarea_count < 8u ? sizeof p->ewmh_workarea_count : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_ewmh_workarea_count(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->ewmh_workarea_count;
+}
+uint64_t wmwl_field_get_Xwl_ewmh_workareas(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ewmh_workareas, sizeof p->ewmh_workareas < 8u ? sizeof p->ewmh_workareas : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_ewmh_workareas(Xwl *p, uint64_t v) {
+    memcpy(&p->ewmh_workareas, &v, sizeof p->ewmh_workareas < 8u ? sizeof p->ewmh_workareas : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_ewmh_workareas(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->ewmh_workareas;
+}
+uint64_t wmwl_field_get_Xwl_ewmh_client_count(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ewmh_client_count, sizeof p->ewmh_client_count < 8u ? sizeof p->ewmh_client_count : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_ewmh_client_count(Xwl *p, uint64_t v) {
+    memcpy(&p->ewmh_client_count, &v, sizeof p->ewmh_client_count < 8u ? sizeof p->ewmh_client_count : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_ewmh_client_count(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->ewmh_client_count;
+}
+uint64_t wmwl_field_get_Xwl_ewmh_clients(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ewmh_clients, sizeof p->ewmh_clients < 8u ? sizeof p->ewmh_clients : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_ewmh_clients(Xwl *p, uint64_t v) {
+    memcpy(&p->ewmh_clients, &v, sizeof p->ewmh_clients < 8u ? sizeof p->ewmh_clients : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_ewmh_clients(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->ewmh_clients;
+}
+uint64_t wmwl_field_get_Xwl_sel_window(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->sel_window, sizeof p->sel_window < 8u ? sizeof p->sel_window : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_sel_window(Xwl *p, uint64_t v) {
+    memcpy(&p->sel_window, &v, sizeof p->sel_window < 8u ? sizeof p->sel_window : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_sel_window(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->sel_window;
+}
+uint64_t wmwl_field_get_Xwl_sel_prop(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->sel_prop, sizeof p->sel_prop < 8u ? sizeof p->sel_prop : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_sel_prop(Xwl *p, uint64_t v) {
+    memcpy(&p->sel_prop, &v, sizeof p->sel_prop < 8u ? sizeof p->sel_prop : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_sel_prop(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->sel_prop;
+}
+uint64_t wmwl_field_get_Xwl_clip(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->clip, sizeof p->clip < 8u ? sizeof p->clip : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_clip(Xwl *p, uint64_t v) {
+    memcpy(&p->clip, &v, sizeof p->clip < 8u ? sizeof p->clip : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_clip(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->clip;
+}
+uint64_t wmwl_field_get_Xwl_sel_syncing(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->sel_syncing, sizeof p->sel_syncing < 8u ? sizeof p->sel_syncing : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_sel_syncing(Xwl *p, uint64_t v) {
+    memcpy(&p->sel_syncing, &v, sizeof p->sel_syncing < 8u ? sizeof p->sel_syncing : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_sel_syncing(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->sel_syncing;
+}
+uint64_t wmwl_field_get_Xwl_sel_mime(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->sel_mime, sizeof p->sel_mime < 8u ? sizeof p->sel_mime : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_sel_mime(Xwl *p, uint64_t v) {
+    memcpy(&p->sel_mime, &v, sizeof p->sel_mime < 8u ? sizeof p->sel_mime : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_sel_mime(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->sel_mime;
+}
+uint64_t wmwl_field_get_Xwl_sel_data(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->sel_data, sizeof p->sel_data < 8u ? sizeof p->sel_data : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_sel_data(Xwl *p, uint64_t v) {
+    memcpy(&p->sel_data, &v, sizeof p->sel_data < 8u ? sizeof p->sel_data : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_sel_data(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->sel_data;
+}
+uint64_t wmwl_field_get_Xwl_sel_len(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->sel_len, sizeof p->sel_len < 8u ? sizeof p->sel_len : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_sel_len(Xwl *p, uint64_t v) {
+    memcpy(&p->sel_len, &v, sizeof p->sel_len < 8u ? sizeof p->sel_len : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_sel_len(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->sel_len;
+}
+uint64_t wmwl_field_get_Xwl_focused_xid(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->focused_xid, sizeof p->focused_xid < 8u ? sizeof p->focused_xid : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_focused_xid(Xwl *p, uint64_t v) {
+    memcpy(&p->focused_xid, &v, sizeof p->focused_xid < 8u ? sizeof p->focused_xid : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_focused_xid(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->focused_xid;
+}
+uint64_t wmwl_field_get_Xwl_ignore_focus(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ignore_focus, sizeof p->ignore_focus < 8u ? sizeof p->ignore_focus : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_ignore_focus(Xwl *p, uint64_t v) {
+    memcpy(&p->ignore_focus, &v, sizeof p->ignore_focus < 8u ? sizeof p->ignore_focus : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_ignore_focus(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->ignore_focus;
+}
+uint64_t wmwl_field_get_Xwl_failures(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->failures, sizeof p->failures < 8u ? sizeof p->failures : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_failures(Xwl *p, uint64_t v) {
+    memcpy(&p->failures, &v, sizeof p->failures < 8u ? sizeof p->failures : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_failures(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->failures;
+}
+uint64_t wmwl_field_get_Xwl_wins(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->wins, sizeof p->wins < 8u ? sizeof p->wins : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_wins(Xwl *p, uint64_t v) {
+    memcpy(&p->wins, &v, sizeof p->wins < 8u ? sizeof p->wins : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_wins(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->wins;
+}
+uint64_t wmwl_field_get_Xwl_win_count(const Xwl *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->win_count, sizeof p->win_count < 8u ? sizeof p->win_count : 8u);
+    return v;
+}
+void wmwl_field_set_Xwl_win_count(Xwl *p, uint64_t v) {
+    memcpy(&p->win_count, &v, sizeof p->win_count < 8u ? sizeof p->win_count : 8u);
+}
+uint64_t wmwl_field_addr_Xwl_win_count(Xwl *p) {
+    return (uint64_t)(uintptr_t)&p->win_count;
+}
+uint64_t wmwl_field_size_Xwl(void) {
+    return (uint64_t)sizeof(Xwl);
+}
+uint64_t wmwl_field_get_XwlWindow_id(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->id, sizeof p->id < 8u ? sizeof p->id : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_id(XwlWindow *p, uint64_t v) {
+    memcpy(&p->id, &v, sizeof p->id < 8u ? sizeof p->id : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_id(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->id;
+}
+uint64_t wmwl_field_get_XwlWindow_xid(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->xid, sizeof p->xid < 8u ? sizeof p->xid : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_xid(XwlWindow *p, uint64_t v) {
+    memcpy(&p->xid, &v, sizeof p->xid < 8u ? sizeof p->xid : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_xid(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->xid;
+}
+uint64_t wmwl_field_get_XwlWindow_surface(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->surface, sizeof p->surface < 8u ? sizeof p->surface : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_surface(XwlWindow *p, uint64_t v) {
+    memcpy(&p->surface, &v, sizeof p->surface < 8u ? sizeof p->surface : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_surface(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->surface;
+}
+uint64_t wmwl_field_get_XwlWindow_x(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->x, sizeof p->x < 8u ? sizeof p->x : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_x(XwlWindow *p, uint64_t v) {
+    memcpy(&p->x, &v, sizeof p->x < 8u ? sizeof p->x : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_x(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->x;
+}
+uint64_t wmwl_field_get_XwlWindow_y(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->y, sizeof p->y < 8u ? sizeof p->y : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_y(XwlWindow *p, uint64_t v) {
+    memcpy(&p->y, &v, sizeof p->y < 8u ? sizeof p->y : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_y(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->y;
+}
+uint64_t wmwl_field_get_XwlWindow_w(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->w, sizeof p->w < 8u ? sizeof p->w : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_w(XwlWindow *p, uint64_t v) {
+    memcpy(&p->w, &v, sizeof p->w < 8u ? sizeof p->w : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_w(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->w;
+}
+uint64_t wmwl_field_get_XwlWindow_h(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->h, sizeof p->h < 8u ? sizeof p->h : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_h(XwlWindow *p, uint64_t v) {
+    memcpy(&p->h, &v, sizeof p->h < 8u ? sizeof p->h : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_h(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->h;
+}
+uint64_t wmwl_field_get_XwlWindow_policy(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->policy, sizeof p->policy < 8u ? sizeof p->policy : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_policy(XwlWindow *p, uint64_t v) {
+    memcpy(&p->policy, &v, sizeof p->policy < 8u ? sizeof p->policy : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_policy(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->policy;
+}
+uint64_t wmwl_field_get_XwlWindow_parent_xid(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->parent_xid, sizeof p->parent_xid < 8u ? sizeof p->parent_xid : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_parent_xid(XwlWindow *p, uint64_t v) {
+    memcpy(&p->parent_xid, &v, sizeof p->parent_xid < 8u ? sizeof p->parent_xid : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_parent_xid(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->parent_xid;
+}
+uint64_t wmwl_field_get_XwlWindow_min_w(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->min_w, sizeof p->min_w < 8u ? sizeof p->min_w : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_min_w(XwlWindow *p, uint64_t v) {
+    memcpy(&p->min_w, &v, sizeof p->min_w < 8u ? sizeof p->min_w : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_min_w(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->min_w;
+}
+uint64_t wmwl_field_get_XwlWindow_min_h(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->min_h, sizeof p->min_h < 8u ? sizeof p->min_h : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_min_h(XwlWindow *p, uint64_t v) {
+    memcpy(&p->min_h, &v, sizeof p->min_h < 8u ? sizeof p->min_h : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_min_h(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->min_h;
+}
+uint64_t wmwl_field_get_XwlWindow_max_w(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->max_w, sizeof p->max_w < 8u ? sizeof p->max_w : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_max_w(XwlWindow *p, uint64_t v) {
+    memcpy(&p->max_w, &v, sizeof p->max_w < 8u ? sizeof p->max_w : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_max_w(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->max_w;
+}
+uint64_t wmwl_field_get_XwlWindow_max_h(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->max_h, sizeof p->max_h < 8u ? sizeof p->max_h : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_max_h(XwlWindow *p, uint64_t v) {
+    memcpy(&p->max_h, &v, sizeof p->max_h < 8u ? sizeof p->max_h : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_max_h(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->max_h;
+}
+uint64_t wmwl_field_get_XwlWindow_pid(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pid, sizeof p->pid < 8u ? sizeof p->pid : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_pid(XwlWindow *p, uint64_t v) {
+    memcpy(&p->pid, &v, sizeof p->pid < 8u ? sizeof p->pid : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_pid(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->pid;
+}
+uint64_t wmwl_field_get_XwlWindow_title(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->title, sizeof p->title < 8u ? sizeof p->title : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_title(XwlWindow *p, uint64_t v) {
+    memcpy(&p->title, &v, sizeof p->title < 8u ? sizeof p->title : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_title(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->title;
+}
+uint64_t wmwl_field_get_XwlWindow_app_id(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->app_id, sizeof p->app_id < 8u ? sizeof p->app_id : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_app_id(XwlWindow *p, uint64_t v) {
+    memcpy(&p->app_id, &v, sizeof p->app_id < 8u ? sizeof p->app_id : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_app_id(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->app_id;
+}
+uint64_t wmwl_field_get_XwlWindow_startup_id(const XwlWindow *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->startup_id, sizeof p->startup_id < 8u ? sizeof p->startup_id : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindow_startup_id(XwlWindow *p, uint64_t v) {
+    memcpy(&p->startup_id, &v, sizeof p->startup_id < 8u ? sizeof p->startup_id : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindow_startup_id(XwlWindow *p) {
+    return (uint64_t)(uintptr_t)&p->startup_id;
+}
+uint64_t wmwl_field_size_XwlWindow(void) {
+    return (uint64_t)sizeof(XwlWindow);
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_serial(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->serial, sizeof p->serial < 8u ? sizeof p->serial : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_serial(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->serial, &v, sizeof p->serial < 8u ? sizeof p->serial : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_serial(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->serial;
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_managed(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->managed, sizeof p->managed < 8u ? sizeof p->managed : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_managed(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->managed, &v, sizeof p->managed < 8u ? sizeof p->managed : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_managed(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->managed;
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_mapped(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->mapped, sizeof p->mapped < 8u ? sizeof p->mapped : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_mapped(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->mapped, &v, sizeof p->mapped < 8u ? sizeof p->mapped : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_mapped(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->mapped;
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_map_requested(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->map_requested, sizeof p->map_requested < 8u ? sizeof p->map_requested : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_map_requested(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->map_requested, &v, sizeof p->map_requested < 8u ? sizeof p->map_requested : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_map_requested(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->map_requested;
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_override_redirect(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->override_redirect, sizeof p->override_redirect < 8u ? sizeof p->override_redirect : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_override_redirect(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->override_redirect, &v, sizeof p->override_redirect < 8u ? sizeof p->override_redirect : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_override_redirect(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->override_redirect;
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_presentation_hidden(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->presentation_hidden, sizeof p->presentation_hidden < 8u ? sizeof p->presentation_hidden : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_presentation_hidden(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->presentation_hidden, &v, sizeof p->presentation_hidden < 8u ? sizeof p->presentation_hidden : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_presentation_hidden(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->presentation_hidden;
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_ignore_unmap(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->ignore_unmap, sizeof p->ignore_unmap < 8u ? sizeof p->ignore_unmap : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_ignore_unmap(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->ignore_unmap, &v, sizeof p->ignore_unmap < 8u ? sizeof p->ignore_unmap : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_ignore_unmap(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->ignore_unmap;
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_wm_state(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->wm_state, sizeof p->wm_state < 8u ? sizeof p->wm_state : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_wm_state(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->wm_state, &v, sizeof p->wm_state < 8u ? sizeof p->wm_state : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_wm_state(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->wm_state;
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_associated(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->associated, sizeof p->associated < 8u ? sizeof p->associated : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_associated(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->associated, &v, sizeof p->associated < 8u ? sizeof p->associated : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_associated(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->associated;
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_serial_valid(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->serial_valid, sizeof p->serial_valid < 8u ? sizeof p->serial_valid : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_serial_valid(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->serial_valid, &v, sizeof p->serial_valid < 8u ? sizeof p->serial_valid : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_serial_valid(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->serial_valid;
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_state_fullscreen(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->state_fullscreen, sizeof p->state_fullscreen < 8u ? sizeof p->state_fullscreen : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_state_fullscreen(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->state_fullscreen, &v, sizeof p->state_fullscreen < 8u ? sizeof p->state_fullscreen : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_state_fullscreen(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->state_fullscreen;
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_state_max_v(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->state_max_v, sizeof p->state_max_v < 8u ? sizeof p->state_max_v : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_state_max_v(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->state_max_v, &v, sizeof p->state_max_v < 8u ? sizeof p->state_max_v : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_state_max_v(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->state_max_v;
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_state_max_h(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->state_max_h, sizeof p->state_max_h < 8u ? sizeof p->state_max_h : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_state_max_h(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->state_max_h, &v, sizeof p->state_max_h < 8u ? sizeof p->state_max_h : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_state_max_h(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->state_max_h;
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_has_desktop_hint(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->has_desktop_hint, sizeof p->has_desktop_hint < 8u ? sizeof p->has_desktop_hint : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_has_desktop_hint(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->has_desktop_hint, &v, sizeof p->has_desktop_hint < 8u ? sizeof p->has_desktop_hint : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_has_desktop_hint(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->has_desktop_hint;
+}
+uint64_t wmwl_field_get_XwlWindowPolicy_desktop_hint(const XwlWindowPolicy *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->desktop_hint, sizeof p->desktop_hint < 8u ? sizeof p->desktop_hint : 8u);
+    return v;
+}
+void wmwl_field_set_XwlWindowPolicy_desktop_hint(XwlWindowPolicy *p, uint64_t v) {
+    memcpy(&p->desktop_hint, &v, sizeof p->desktop_hint < 8u ? sizeof p->desktop_hint : 8u);
+}
+uint64_t wmwl_field_addr_XwlWindowPolicy_desktop_hint(XwlWindowPolicy *p) {
+    return (uint64_t)(uintptr_t)&p->desktop_hint;
+}
+uint64_t wmwl_field_size_XwlWindowPolicy(void) {
+    return (uint64_t)sizeof(XwlWindowPolicy);
+}
+uint64_t wmwl_field_get_XwlClipboardState_owner(const XwlClipboardState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->owner, sizeof p->owner < 8u ? sizeof p->owner : 8u);
+    return v;
+}
+void wmwl_field_set_XwlClipboardState_owner(XwlClipboardState *p, uint64_t v) {
+    memcpy(&p->owner, &v, sizeof p->owner < 8u ? sizeof p->owner : 8u);
+}
+uint64_t wmwl_field_addr_XwlClipboardState_owner(XwlClipboardState *p) {
+    return (uint64_t)(uintptr_t)&p->owner;
+}
+uint64_t wmwl_field_get_XwlClipboardState_sel_owned(const XwlClipboardState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->sel_owned, sizeof p->sel_owned < 8u ? sizeof p->sel_owned : 8u);
+    return v;
+}
+void wmwl_field_set_XwlClipboardState_sel_owned(XwlClipboardState *p, uint64_t v) {
+    memcpy(&p->sel_owned, &v, sizeof p->sel_owned < 8u ? sizeof p->sel_owned : 8u);
+}
+uint64_t wmwl_field_addr_XwlClipboardState_sel_owned(XwlClipboardState *p) {
+    return (uint64_t)(uintptr_t)&p->sel_owned;
+}
+uint64_t wmwl_field_get_XwlClipboardState_check_x11(const XwlClipboardState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->check_x11, sizeof p->check_x11 < 8u ? sizeof p->check_x11 : 8u);
+    return v;
+}
+void wmwl_field_set_XwlClipboardState_check_x11(XwlClipboardState *p, uint64_t v) {
+    memcpy(&p->check_x11, &v, sizeof p->check_x11 < 8u ? sizeof p->check_x11 : 8u);
+}
+uint64_t wmwl_field_addr_XwlClipboardState_check_x11(XwlClipboardState *p) {
+    return (uint64_t)(uintptr_t)&p->check_x11;
+}
+uint64_t wmwl_field_get_XwlClipboardState_push_wayland(const XwlClipboardState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->push_wayland, sizeof p->push_wayland < 8u ? sizeof p->push_wayland : 8u);
+    return v;
+}
+void wmwl_field_set_XwlClipboardState_push_wayland(XwlClipboardState *p, uint64_t v) {
+    memcpy(&p->push_wayland, &v, sizeof p->push_wayland < 8u ? sizeof p->push_wayland : 8u);
+}
+uint64_t wmwl_field_addr_XwlClipboardState_push_wayland(XwlClipboardState *p) {
+    return (uint64_t)(uintptr_t)&p->push_wayland;
+}
+uint64_t wmwl_field_get_XwlClipboardState_last_owner(const XwlClipboardState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->last_owner, sizeof p->last_owner < 8u ? sizeof p->last_owner : 8u);
+    return v;
+}
+void wmwl_field_set_XwlClipboardState_last_owner(XwlClipboardState *p, uint64_t v) {
+    memcpy(&p->last_owner, &v, sizeof p->last_owner < 8u ? sizeof p->last_owner : 8u);
+}
+uint64_t wmwl_field_addr_XwlClipboardState_last_owner(XwlClipboardState *p) {
+    return (uint64_t)(uintptr_t)&p->last_owner;
+}
+uint64_t wmwl_field_get_XwlClipboardState_pad(const XwlClipboardState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pad, sizeof p->pad < 8u ? sizeof p->pad : 8u);
+    return v;
+}
+void wmwl_field_set_XwlClipboardState_pad(XwlClipboardState *p, uint64_t v) {
+    memcpy(&p->pad, &v, sizeof p->pad < 8u ? sizeof p->pad : 8u);
+}
+uint64_t wmwl_field_addr_XwlClipboardState_pad(XwlClipboardState *p) {
+    return (uint64_t)(uintptr_t)&p->pad;
+}
+uint64_t wmwl_field_size_XwlClipboardState(void) {
+    return (uint64_t)sizeof(XwlClipboardState);
+}
+uint64_t wmwl_field_get_XwlDisplayFdState_buf(const XwlDisplayFdState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->buf, sizeof p->buf < 8u ? sizeof p->buf : 8u);
+    return v;
+}
+void wmwl_field_set_XwlDisplayFdState_buf(XwlDisplayFdState *p, uint64_t v) {
+    memcpy(&p->buf, &v, sizeof p->buf < 8u ? sizeof p->buf : 8u);
+}
+uint64_t wmwl_field_addr_XwlDisplayFdState_buf(XwlDisplayFdState *p) {
+    return (uint64_t)(uintptr_t)&p->buf;
+}
+uint64_t wmwl_field_get_XwlDisplayFdState_len(const XwlDisplayFdState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->len, sizeof p->len < 8u ? sizeof p->len : 8u);
+    return v;
+}
+void wmwl_field_set_XwlDisplayFdState_len(XwlDisplayFdState *p, uint64_t v) {
+    memcpy(&p->len, &v, sizeof p->len < 8u ? sizeof p->len : 8u);
+}
+uint64_t wmwl_field_addr_XwlDisplayFdState_len(XwlDisplayFdState *p) {
+    return (uint64_t)(uintptr_t)&p->len;
+}
+uint64_t wmwl_field_get_XwlDisplayFdState_pad(const XwlDisplayFdState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pad, sizeof p->pad < 8u ? sizeof p->pad : 8u);
+    return v;
+}
+void wmwl_field_set_XwlDisplayFdState_pad(XwlDisplayFdState *p, uint64_t v) {
+    memcpy(&p->pad, &v, sizeof p->pad < 8u ? sizeof p->pad : 8u);
+}
+uint64_t wmwl_field_addr_XwlDisplayFdState_pad(XwlDisplayFdState *p) {
+    return (uint64_t)(uintptr_t)&p->pad;
+}
+uint64_t wmwl_field_size_XwlDisplayFdState(void) {
+    return (uint64_t)sizeof(XwlDisplayFdState);
+}
+uint64_t wmwl_field_get_XwlSizeHints_min_w(const XwlSizeHints *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->min_w, sizeof p->min_w < 8u ? sizeof p->min_w : 8u);
+    return v;
+}
+void wmwl_field_set_XwlSizeHints_min_w(XwlSizeHints *p, uint64_t v) {
+    memcpy(&p->min_w, &v, sizeof p->min_w < 8u ? sizeof p->min_w : 8u);
+}
+uint64_t wmwl_field_addr_XwlSizeHints_min_w(XwlSizeHints *p) {
+    return (uint64_t)(uintptr_t)&p->min_w;
+}
+uint64_t wmwl_field_get_XwlSizeHints_min_h(const XwlSizeHints *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->min_h, sizeof p->min_h < 8u ? sizeof p->min_h : 8u);
+    return v;
+}
+void wmwl_field_set_XwlSizeHints_min_h(XwlSizeHints *p, uint64_t v) {
+    memcpy(&p->min_h, &v, sizeof p->min_h < 8u ? sizeof p->min_h : 8u);
+}
+uint64_t wmwl_field_addr_XwlSizeHints_min_h(XwlSizeHints *p) {
+    return (uint64_t)(uintptr_t)&p->min_h;
+}
+uint64_t wmwl_field_get_XwlSizeHints_max_w(const XwlSizeHints *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->max_w, sizeof p->max_w < 8u ? sizeof p->max_w : 8u);
+    return v;
+}
+void wmwl_field_set_XwlSizeHints_max_w(XwlSizeHints *p, uint64_t v) {
+    memcpy(&p->max_w, &v, sizeof p->max_w < 8u ? sizeof p->max_w : 8u);
+}
+uint64_t wmwl_field_addr_XwlSizeHints_max_w(XwlSizeHints *p) {
+    return (uint64_t)(uintptr_t)&p->max_w;
+}
+uint64_t wmwl_field_get_XwlSizeHints_max_h(const XwlSizeHints *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->max_h, sizeof p->max_h < 8u ? sizeof p->max_h : 8u);
+    return v;
+}
+void wmwl_field_set_XwlSizeHints_max_h(XwlSizeHints *p, uint64_t v) {
+    memcpy(&p->max_h, &v, sizeof p->max_h < 8u ? sizeof p->max_h : 8u);
+}
+uint64_t wmwl_field_addr_XwlSizeHints_max_h(XwlSizeHints *p) {
+    return (uint64_t)(uintptr_t)&p->max_h;
+}
+uint64_t wmwl_field_size_XwlSizeHints(void) {
+    return (uint64_t)sizeof(XwlSizeHints);
+}
+uint64_t wmwl_field_get_XwlSurfaceAssocState_serial(const XwlSurfaceAssocState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->serial, sizeof p->serial < 8u ? sizeof p->serial : 8u);
+    return v;
+}
+void wmwl_field_set_XwlSurfaceAssocState_serial(XwlSurfaceAssocState *p, uint64_t v) {
+    memcpy(&p->serial, &v, sizeof p->serial < 8u ? sizeof p->serial : 8u);
+}
+uint64_t wmwl_field_addr_XwlSurfaceAssocState_serial(XwlSurfaceAssocState *p) {
+    return (uint64_t)(uintptr_t)&p->serial;
+}
+uint64_t wmwl_field_get_XwlSurfaceAssocState_pending(const XwlSurfaceAssocState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pending, sizeof p->pending < 8u ? sizeof p->pending : 8u);
+    return v;
+}
+void wmwl_field_set_XwlSurfaceAssocState_pending(XwlSurfaceAssocState *p, uint64_t v) {
+    memcpy(&p->pending, &v, sizeof p->pending < 8u ? sizeof p->pending : 8u);
+}
+uint64_t wmwl_field_addr_XwlSurfaceAssocState_pending(XwlSurfaceAssocState *p) {
+    return (uint64_t)(uintptr_t)&p->pending;
+}
+uint64_t wmwl_field_get_XwlSurfaceAssocState_valid(const XwlSurfaceAssocState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->valid, sizeof p->valid < 8u ? sizeof p->valid : 8u);
+    return v;
+}
+void wmwl_field_set_XwlSurfaceAssocState_valid(XwlSurfaceAssocState *p, uint64_t v) {
+    memcpy(&p->valid, &v, sizeof p->valid < 8u ? sizeof p->valid : 8u);
+}
+uint64_t wmwl_field_addr_XwlSurfaceAssocState_valid(XwlSurfaceAssocState *p) {
+    return (uint64_t)(uintptr_t)&p->valid;
+}
+uint64_t wmwl_field_get_XwlSurfaceAssocState_pending_valid(const XwlSurfaceAssocState *p) {
+    uint64_t v = 0u;
+    memcpy(&v, &p->pending_valid, sizeof p->pending_valid < 8u ? sizeof p->pending_valid : 8u);
+    return v;
+}
+void wmwl_field_set_XwlSurfaceAssocState_pending_valid(XwlSurfaceAssocState *p, uint64_t v) {
+    memcpy(&p->pending_valid, &v, sizeof p->pending_valid < 8u ? sizeof p->pending_valid : 8u);
+}
+uint64_t wmwl_field_addr_XwlSurfaceAssocState_pending_valid(XwlSurfaceAssocState *p) {
+    return (uint64_t)(uintptr_t)&p->pending_valid;
+}
+uint64_t wmwl_field_size_XwlSurfaceAssocState(void) {
+    return (uint64_t)sizeof(XwlSurfaceAssocState);
+}

@@ -21,6 +21,9 @@ STRUCTS = [
     "WmwlTouch", "WmwlSeatRes", "WmwlPositioner", "WmwlEvent",
     "WmwlDataSource", "WmwlPendingKey", "WmwlFallbackFace",
     "WmwlRegionRect", "WmwlRegion", "WmwlSyncState",
+    "WmwlProps", "WmwlEwmhClient", "Xwl", "XwlWindow", "XwlWindowPolicy",
+    "XwlClipboardState", "XwlDisplayFdState", "XwlSizeHints",
+    "XwlSurfaceAssocState",
 ]
 CLANG_ARGS = [
     "clang-19", "-std=c11", "-Iinstantwm", "-I/usr/include/freetype2",

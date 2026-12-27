@@ -1,0 +1,4755 @@
+namespace instantwm
+
+// XWayland host: display reservation, Xwayland process launch, XWM over xcb,
+// xwayland-shell-v1 and the text clipboard bridge, owned by Blood through
+// direct libwayland/libc/xcb FFI and the generated host-field accessors.
+// This module replaces the handwritten instantwm/wayland_xwayland.c and keeps
+// the same C ABI entry points (xwl_*, wmwl_x11_*, wmwl_xwl_*, xwayland_shell_bind).
+//
+// State and ownership:
+// - BLOOD_SLOT_XWAYLAND holds one C-allocated XwlHostState pointer (WlHeap
+//   calloc, zeroed). It carries the two static libwayland dispatch tables
+//   (C-allocated XwaylandShellImpl/XwaylandSurfaceImpl) and the four policy
+//   hook overrides installed by wmwl_set_xwayland_hooks. wmwl_set_xwayland_hooks
+//   may run before any host opens; xwl_shutdown frees any leftover tables and
+//   state and clears the slot.
+// - The legacy Xwl block embedded in WmwlHost remains the single live record:
+//   tests, wayland_core.c and wayland_tests.c read h->xwl directly. Every
+//   scalar/pointer field of Xwl, XwlWindow, XwlWindowPolicy, XwlClipboardState,
+//   XwlDisplayFdState, XwlSizeHints and XwlSurfaceAssocState is read/written
+//   through the generated HostFieldAccessors in
+//   backend/wayland_host_fields_generated.blood (getters return up to eight
+//   raw little-endian bytes; narrow/signed conversions are explicit below).
+//   Fixed arrays (Xwl.atoms/listen_fd/listen_src/displayfd/lock_path/ewmh_*)
+//   and the 512 XwlWindow records (632-byte stride, pinned by wayland_host.h
+//   static assertions) are addressed through hostfield_addr_* plus the
+//   documented std.Unsafe raw helpers. WmwlHost list heads and WmwlSurface
+//   fields use the same generated accessors and hostfield_addr offsets.
+// - Selection strings/buffers in Xwl.sel_mime/sel_data are C-heap copies
+//   (WlHeap calloc) freed on replace/clear/stop/shutdown. The EWMH snapshot
+//   lives inline in Xwl; xcb reply/event allocations returned by libxcb are
+//   freed with WlHeap.free.
+// - xwl_refresh_props reads into bounded stack arrays (256 bytes) and copies
+//   into the inline XwlWindow title/app_id/startup_id arrays; XWlEvent records
+//   come from event_new and are pushed through wmwl_push_event_activation
+//   (the C push_event macro in wayland_host.h expands to it for this TU).
+// - xcb event/reply/argument structures are mirrored @repr(C) below with
+//   sizes and field offsets checked by backend/xwayland_host_tests.blood
+//   against the installed libxcb headers. The mirrors are read/written only
+//   for the synchronous duration of one handler/call.
+// - libwayland resource/client/event-source pointers are borrowed opaque
+//   addresses. wl_resource user_data on xwayland_surface_v1 stores the
+//   borrowed WmwlSurface pointer (or NULL); the association serial state lives
+//   in WmwlSurface.xwl_assoc through generated accessors.
+// - All raw pointer casts, byte copies, xcb epoch reads/writes, list walks and
+//   indirect callback invocations stay inside documented std.Unsafe helpers
+//   or provide blocks in this file.
+
+// ---------------------------------------------------------------------------
+// Constants (xcb ABI values from /usr/include/xcb/xproto.h and xcb.h)
+// ---------------------------------------------------------------------------
+
+const XWH_MAX_WINDOWS: u32 = 512u32
+const XWH_WINDOW_STRIDE: u64 = 632u64
+const XWH_WL_LIST_SIZE: u64 = 16u64
+const XWH_XCB_NONE: u32 = 0u32
+const XWH_XCB_CURRENT_TIME: u32 = 0u32
+const XWH_PROP_MODE_REPLACE: u8 = 0u8
+const XWH_ATOM_NONE: u32 = 0u32
+const XWH_ATOM_ATOM: u32 = 4u32
+const XWH_ATOM_CARDINAL: u32 = 6u32
+const XWH_ATOM_STRING: u32 = 31u32
+const XWH_ATOM_WINDOW: u32 = 33u32
+const XWH_ATOM_WM_SIZE_HINTS: u32 = 41u32
+const XWH_GET_PROPERTY_TYPE_ANY: u32 = 0u32
+const XWH_CW_OVERRIDE_REDIRECT: u32 = 512u32
+const XWH_CW_EVENT_MASK: u32 = 2048u32
+const XWH_CONFIG_WINDOW_X: u32 = 1u32
+const XWH_CONFIG_WINDOW_Y: u32 = 2u32
+const XWH_CONFIG_WINDOW_WIDTH: u32 = 4u32
+const XWH_CONFIG_WINDOW_HEIGHT: u32 = 8u32
+const XWH_CONFIG_WINDOW_BORDER_WIDTH: u32 = 16u32
+const XWH_CONFIG_WINDOW_SIBLING: u32 = 32u32
+const XWH_CONFIG_WINDOW_STACK_MODE: u32 = 64u32
+const XWH_CONFIG_WINDOW_ALL: u32 = 127u32
+const XWH_STACK_MODE_ABOVE: u32 = 0u32
+const XWH_EVENT_MASK_NO_EVENT: u32 = 0u32
+const XWH_EVENT_MASK_KEY_PRESS: u32 = 1u32
+const XWH_EVENT_MASK_KEY_RELEASE: u32 = 2u32
+const XWH_EVENT_MASK_STRUCTURE_NOTIFY: u32 = 131072u32
+const XWH_EVENT_MASK_SUBSTRUCTURE_NOTIFY: u32 = 524288u32
+const XWH_EVENT_MASK_SUBSTRUCTURE_REDIRECT: u32 = 1048576u32
+const XWH_EVENT_MASK_FOCUS_CHANGE: u32 = 2097152u32
+const XWH_EVENT_MASK_PROPERTY_CHANGE: u32 = 4194304u32
+const XWH_INPUT_FOCUS_POINTER_ROOT: u8 = 1u8
+const XWH_INPUT_FOCUS_PARENT: u8 = 2u8
+const XWH_WINDOW_CLASS_INPUT_OUTPUT: u16 = 1u16
+const XWH_WINDOW_CLASS_INPUT_ONLY: u16 = 2u16
+const XWH_COPY_FROM_PARENT: u32 = 0u32
+const XWH_COMPOSITE_REDIRECT_MANUAL: u8 = 1u8
+
+const XWH_XCB_CREATE_NOTIFY: u8 = 16u8
+const XWH_XCB_DESTROY_NOTIFY: u8 = 17u8
+const XWH_XCB_UNMAP_NOTIFY: u8 = 18u8
+const XWH_XCB_MAP_NOTIFY: u8 = 19u8
+const XWH_XCB_MAP_REQUEST: u8 = 20u8
+const XWH_XCB_CONFIGURE_REQUEST: u8 = 23u8
+const XWH_XCB_PROPERTY_NOTIFY: u8 = 28u8
+const XWH_XCB_FOCUS_IN: u8 = 9u8
+const XWH_XCB_SELECTION_REQUEST: u8 = 30u8
+const XWH_XCB_SELECTION_NOTIFY: u8 = 31u8
+const XWH_XCB_CLIENT_MESSAGE: u8 = 33u8
+
+const XWH_WL_EVENT_READABLE: u32 = 1u32
+
+// POSIX/Linux constants used by the launcher and clipboard pump.
+const XWH_AF_UNIX: i32 = 1i32
+const XWH_SOCK_STREAM: i32 = 1i32
+const XWH_SOCK_CLOEXEC: i32 = 524288i32
+const XWH_O_RDONLY: i32 = 0i32
+const XWH_O_RDWR: i32 = 2i32
+const XWH_O_CREAT: i32 = 64i32
+const XWH_O_EXCL: i32 = 128i32
+const XWH_O_NONBLOCK: i32 = 2048i32
+const XWH_O_CLOEXEC: i32 = 524288i32
+const XWH_F_GETFL: i32 = 3i32
+const XWH_F_SETFL: i32 = 4i32
+const XWH_F_SETFD: i32 = 2i32
+const XWH_EEXIST: i32 = 17i32
+const XWH_EPERM: i32 = 1i32
+const XWH_EINTR: i32 = 4i32
+const XWH_EAGAIN: i32 = 11i32
+const XWH_SIGTERM: i32 = 15i32
+const XWH_SIGKILL: i32 = 9i32
+const XWH_WNOHANG: i32 = 1i32
+const XWH_MODE_0777: u32 = 1023u32 // 01777 for /tmp/.X11-unix
+const XWH_MODE_0644: i32 = 420i32
+
+const XWH_EWMH_DESKTOPS_MAX: u32 = 256u32
+const XWH_EWMH_NAMES_MAX: u64 = 8192u64
+const XWH_EWMH_CLIENTS_MAX: u32 = 512u32
+const XWH_EWMH_CLIENT_STRIDE: u64 = 16u64
+
+// xcb atom order (mirror wayland_host.h XWL_A_* enum).
+const XWL_A_WM_PROTOCOLS: u64 = 0u64
+const XWL_A_WM_DELETE_WINDOW: u64 = 1u64
+const XWL_A_WM_STATE: u64 = 2u64
+const XWL_A_WM_CHANGE_STATE: u64 = 3u64
+const XWL_A_WM_TAKE_FOCUS: u64 = 4u64
+const XWL_A_WM_NAME: u64 = 5u64
+const XWL_A_NET_WM_NAME: u64 = 6u64
+const XWL_A_UTF8_STRING: u64 = 7u64
+const XWL_A_WM_CLASS: u64 = 8u64
+const XWL_A_WM_TRANSIENT_FOR: u64 = 9u64
+const XWL_A_WM_NORMAL_HINTS: u64 = 10u64
+const XWL_A_WM_HINTS: u64 = 11u64
+const XWL_A_NET_WM_WINDOW_TYPE: u64 = 12u64
+const XWL_A_NET_WM_STATE: u64 = 13u64
+const XWL_A_NET_WM_STATE_FULLSCREEN: u64 = 14u64
+const XWL_A_NET_WM_STATE_MAXIMIZED_VERT: u64 = 15u64
+const XWL_A_NET_WM_STATE_MAXIMIZED_HORZ: u64 = 16u64
+const XWL_A_NET_WM_STATE_HIDDEN: u64 = 17u64
+const XWL_A_NET_ACTIVE_WINDOW: u64 = 18u64
+const XWL_A_NET_CLOSE_WINDOW: u64 = 19u64
+const XWL_A_WL_SURFACE_ID: u64 = 20u64
+const XWL_A_NET_WM_PID: u64 = 21u64
+const XWL_A_NET_WM_DESKTOP: u64 = 22u64
+const XWL_A_CLIPBOARD: u64 = 23u64
+const XWL_A_TARGETS: u64 = 24u64
+const XWL_A_TIMESTAMP: u64 = 25u64
+const XWL_A_TEXT: u64 = 26u64
+const XWL_A_INCR: u64 = 27u64
+const XWL_A_INSTANTWM_SELECTION: u64 = 28u64
+const XWL_A_WM_S0: u64 = 29u64
+const XWL_A_WL_SURFACE_SERIAL: u64 = 30u64
+const XWL_A_NET_SUPPORTED: u64 = 31u64
+const XWL_A_NET_SUPPORTING_WM_CHECK: u64 = 32u64
+const XWL_A_NET_NUMBER_OF_DESKTOPS: u64 = 33u64
+const XWL_A_NET_CURRENT_DESKTOP: u64 = 34u64
+const XWL_A_NET_DESKTOP_NAMES: u64 = 35u64
+const XWL_A_NET_DESKTOP_VIEWPORT: u64 = 36u64
+const XWL_A_NET_DESKTOP_GEOMETRY: u64 = 37u64
+const XWL_A_NET_WORKAREA: u64 = 38u64
+const XWL_A_NET_CLIENT_LIST: u64 = 39u64
+const XWL_A_NET_CLIENT_INFO: u64 = 40u64
+const XWL_A_NET_WM_STATE_MODAL: u64 = 41u64
+const XWL_A_NET_SYSTEM_TRAY_S0: u64 = 42u64
+const XWL_A_NET_SYSTEM_TRAY_OPCODE: u64 = 43u64
+const XWL_A_NET_SYSTEM_TRAY_ORIENTATION: u64 = 44u64
+const XWL_A_NET_WM_WINDOW_TYPE_DIALOG: u64 = 45u64
+const XWL_A_NET_STARTUP_ID: u64 = 46u64
+const XWL_A_NET_WM_MOVERESIZE: u64 = 47u64
+const XWL_A_COUNT: u64 = 48u64
+
+// Wayland event kinds (mirror wayland.blood WLEV_* and WmwlEvent).
+const XWH_EV_MAP_REQUEST: u32 = 6u32
+const XWH_EV_CONFIGURE_REQUEST: u32 = 7u32
+const XWH_EV_DESTROY_NOTIFY: u32 = 8u32
+const XWH_EV_UNMAP_NOTIFY: u32 = 9u32
+const XWH_EV_PROPERTY_NOTIFY: u32 = 10u32
+const XWH_EV_CLIENT_MESSAGE: u32 = 11u32
+const XWH_EV_FOCUS_IN: u32 = 12u32
+const XWH_EV_EXPOSE: u32 = 16u32
+const XWH_CONFIGURE_MINIMIZE: u32 = 3u32
+const XWH_CLIENT_MSG_NET_WM_STATE: u32 = 1u32
+const XWH_CLIENT_MSG_NET_ACTIVE_WINDOW: u32 = 2u32
+const XWH_CLIENT_MSG_CLOSE: u32 = 3u32
+const XWH_CLIENT_MSG_NET_CURRENT_DESKTOP: u32 = 5u32
+const XWH_CLIENT_MSG_NET_WM_DESKTOP: u32 = 6u32
+const XWH_CLIENT_MSG_NET_WM_MOVERESIZE: u32 = 7u32
+const XWH_PROP_ID_TITLE: u32 = 1u32
+const XWH_PROP_ID_APP_ID: u32 = 2u32
+const XWH_PROP_ID_PARENT: u32 = 3u32
+const XWH_PROP_ID_SIZE: u32 = 4u32
+const XWH_WM_STATE_ICONIC: u32 = 3u32
+
+// ---------------------------------------------------------------------------
+// Blood-owned C-allocated state and libwayland dispatch tables
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(std.Copy)
+pub struct XwlHostState {
+    pub shell_impl: u64,
+    pub surface_impl: u64,
+    pub hook_override_focus: u64,
+    pub hook_net_wm_state: u64,
+    pub hook_wm_state_step: u64,
+    pub hook_props_flags: u64,
+    pub modal_atom: u32,
+    pub pad: u32,
+}
+
+pub fn XwlHostState.empty() -> XwlHostState {
+    XwlHostState {
+        shell_impl: 0u64,
+        surface_impl: 0u64,
+        hook_override_focus: 0u64,
+        hook_net_wm_state: 0u64,
+        hook_wm_state_step: 0u64,
+        hook_props_flags: 0u64,
+        modal_atom: 0u32,
+        pad: 0u32,
+    }
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwaylandShellImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub get_xwayland_surface: std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwaylandSurfaceImpl {
+    pub set_serial: std.ffi.CFn<fn(WireClient, WireResource, u32, u32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+// ---------------------------------------------------------------------------
+// Documented xcb/libc layout mirrors (sizes pinned by layout tests)
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(std.Copy)
+pub struct XwhScreen {
+    pub root: u32,
+    pub default_colormap: u32,
+    pub white_pixel: u32,
+    pub black_pixel: u32,
+    pub current_input_masks: u32,
+    pub width_in_pixels: u16,
+    pub height_in_pixels: u16,
+    pub width_in_millimeters: u16,
+    pub height_in_millimeters: u16,
+    pub min_installed_maps: u16,
+    pub max_installed_maps: u16,
+    pub root_visual: u32,
+    pub backing_stores: u8,
+    pub save_unders: u8,
+    pub root_depth: u8,
+    pub allowed_depths_len: u8,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhScreenIterator {
+    pub data: u64,
+    pub rem: i32,
+    pub index: i32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhQueryExtensionReply {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub present: u8,
+    pub major_opcode: u8,
+    pub first_event: u8,
+    pub first_error: u8,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhGetPropertyReply {
+    pub response_type: u8,
+    pub format: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub kind: u32,
+    pub bytes_after: u32,
+    pub value_len: u32,
+    pub pad0: [u8; 12],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhInternAtomReply {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub atom: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhGetGeometryReply {
+    pub response_type: u8,
+    pub depth: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub root: u32,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub border_width: u16,
+    pub pad0: [u8; 2],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhGetWindowAttributesReply {
+    pub response_type: u8,
+    pub backing_store: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub visual: u32,
+    pub class_: u16,
+    pub bit_gravity: u8,
+    pub win_gravity: u8,
+    pub backing_planes: u32,
+    pub backing_pixel: u32,
+    pub save_under: u8,
+    pub map_is_installed: u8,
+    pub map_state: u8,
+    pub override_redirect: u8,
+    pub colormap: u32,
+    pub all_event_masks: u32,
+    pub your_event_mask: u32,
+    pub do_not_propagate_mask: u16,
+    pub pad0: [u8; 2],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhQueryTreeReply {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub root: u32,
+    pub parent: u32,
+    pub children_len: u16,
+    pub pad1: [u8; 14],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhGetSelectionOwnerReply {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub owner: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhClientMessageEvent {
+    pub response_type: u8,
+    pub format: u8,
+    pub sequence: u16,
+    pub window: u32,
+    pub kind: u32,
+    pub data32: [u32; 5],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhSelectionRequestEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub time: u32,
+    pub owner: u32,
+    pub requestor: u32,
+    pub selection: u32,
+    pub target: u32,
+    pub property: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhSelectionNotifyEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub time: u32,
+    pub requestor: u32,
+    pub selection: u32,
+    pub target: u32,
+    pub property: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhCreateNotifyEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub parent: u32,
+    pub window: u32,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub border_width: u16,
+    pub override_redirect: u8,
+    pub pad1: u8,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhMapRequestEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub parent: u32,
+    pub window: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhMapNotifyEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub event: u32,
+    pub window: u32,
+    pub override_redirect: u8,
+    pub pad1: [u8; 3],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhUnmapNotifyEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub event: u32,
+    pub window: u32,
+    pub from_configure: u8,
+    pub pad1: [u8; 3],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhDestroyNotifyEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub event: u32,
+    pub window: u32,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhConfigureRequestEvent {
+    pub response_type: u8,
+    pub stack_mode: u8,
+    pub sequence: u16,
+    pub parent: u32,
+    pub window: u32,
+    pub sibling: u32,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub border_width: u16,
+    pub value_mask: u16,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhPropertyNotifyEvent {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub window: u32,
+    pub atom: u32,
+    pub time: u32,
+    pub state: u8,
+    pub pad1: [u8; 3],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhFocusInEvent {
+    pub response_type: u8,
+    pub detail: u8,
+    pub sequence: u16,
+    pub event: u32,
+    pub mode: u8,
+    pub pad0: [u8; 3],
+}
+
+@repr(C) @derive(std.Copy)
+pub struct XwhUnixAddress {
+    pub family: u16,
+    pub path: [u8; 108],
+}
+
+pub fn XwhUnixAddress.empty() -> XwhUnixAddress {
+    XwhUnixAddress {
+        family: 0u16,
+        path: [0u8; 108],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// External services
+// ---------------------------------------------------------------------------
+
+extern service XwlCHost {
+    fn host_of(handle: u64) -> u64 = "host_of"
+    fn host_handle() -> u64 = "host_handle"
+    fn event_new(kind: u32, win: u32) -> WmwlEvent = "event_new"
+    fn push_event_activation(host: u64, move ev: WmwlEvent) = "wmwl_push_event_activation"
+    fn mark_dirty(host: u64) = "mark_dirty"
+    fn stack_remove(surface: u64) = "stack_remove"
+    fn focus_clear_if(host: u64, surface: u64) = "focus_clear_if"
+    fn keyboard_focus_update(host: u64) = "keyboard_focus_update"
+    fn toplevel_configure_send(surface: u64) = "toplevel_configure_send"
+    fn selection_write(
+        handle: u64, primary: i32, mime_ptr: u64, mime_len: u64,
+        data_ptr: u64, data_len: u64,
+    ) -> i32 = "wmwl_selection_write"
+    fn selection_transfer(
+        h: u64, src: u64, mime: u64, out_ptr: u64, cap: u64,
+    ) -> i32 = "selection_transfer"
+}
+
+extern service XwlSymbols {
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_xwl_host_shell_get_surface")
+    fn shell_get_surface() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u64)>
+    @c_symbol("wmwl_xwl_host_surface_set_serial")
+    fn surface_set_serial() -> std.ffi.CFn<fn(WireClient, WireResource, u32, u32)>
+    @c_symbol("wmwl_xwl_host_surface_destroyed")
+    fn surface_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_xwl_host_xcb_cb")
+    fn xcb_cb() -> std.ffi.CFn<fn(i32, u32, u64) -> i32>
+    @c_symbol("wmwl_xwl_host_displayfd_cb")
+    fn displayfd_cb() -> std.ffi.CFn<fn(i32, u32, u64) -> i32>
+    @c_symbol("wmwl_xwl_host_listen_cb")
+    fn listen_cb() -> std.ffi.CFn<fn(i32, u32, u64) -> i32>
+    @c_symbol("wmwl_xwl_host_sel_timer_cb")
+    fn sel_timer_cb() -> std.ffi.CFn<fn(u64) -> i32>
+}
+
+extern service XwlPolicyRaw {
+    fn override_focus(app_id: u64, len: u64) -> i32 = "wmwl_xwl_override_focus"
+}
+
+extern service XwlIndirect {
+    @indirect
+    fn call_override_focus(fp: u64, app_id: u64, len: u64) -> i32
+}
+
+extern service XwlLibc {
+    fn open(@ptr path: [u8], flags: i32, mode: i32) -> i32 fails { std.os.Errno } = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn read(fd: i32, mut data: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write_raw(fd: i32, buf: u64, count: u64) -> i64 fails { std.os.Errno } = "write"
+    fn pipe2(fds: u64, flags: i32) -> i32 = "pipe2"
+    fn socketpair(domain: i32, kind: i32, protocol: i32, fds: u64) -> i32 = "socketpair"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn bind(fd: i32, address: XwhUnixAddress, len: u32) -> i32 = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn unlink(@ptr path: [u8]) -> i32 = "unlink"
+    fn unlink_raw(path: u64) -> i32 = "unlink"
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 = "mkdir"
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 = "fcntl"
+    fn getpid() -> i32 = "getpid"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn waitpid(pid: i32, status: u64, options: i32) -> i32 = "waitpid"
+    fn fork() -> i32 = "fork"
+    fn execvp(file: u64, argv: u64) -> i32 = "execvp"
+    fn exit_process(code: i32) = "_exit"
+    fn setenv(name: u64, value: u64, overwrite: i32) -> i32 = "setenv"
+    fn usleep(usec: u32) -> i32 = "usleep"
+    fn memcpy_raw(dst: u64, src: u64, count: u64) = "memcpy"
+    fn memset_raw(dst: u64, value: i32, count: u64) = "memset"
+}
+
+extern service XcbDirect {
+    fn connect_to_fd(fd: i32, auth: u64) -> u64 = "xcb_connect_to_fd"
+    fn disconnect(c: u64) = "xcb_disconnect"
+    fn connection_has_error(c: u64) -> i32 = "xcb_connection_has_error"
+    fn get_file_descriptor(c: u64) -> i32 = "xcb_get_file_descriptor"
+    fn flush(c: u64) -> i32 = "xcb_flush"
+    fn poll_for_event(c: u64) -> u64 = "xcb_poll_for_event"
+    fn generate_id(c: u64) -> u32 = "xcb_generate_id"
+    fn get_setup(c: u64) -> u64 = "xcb_get_setup"
+    fn setup_roots_iterator(setup: u64) -> XwhScreenIterator = "xcb_setup_roots_iterator"
+    fn get_extension_data(c: u64, ext: u64) -> u64 = "xcb_get_extension_data"
+    fn create_window(
+        c: u64, depth: u8, wid: u32, parent: u32, x: i32, y: i32,
+        width: u16, height: u16, border_width: u16, class_: u16,
+        visual: u32, value_mask: u32, @ptr values: [u32],
+    ) -> u32 = "xcb_create_window"
+    fn change_window_attributes(
+        c: u64, window: u32, value_mask: u32, @ptr values: [u32],
+    ) -> u32 = "xcb_change_window_attributes"
+    fn get_window_attributes(c: u64, window: u32) -> u32 = "xcb_get_window_attributes"
+    fn get_window_attributes_reply(c: u64, cookie: u32, error: u64) -> u64 =
+        "xcb_get_window_attributes_reply"
+    fn change_property_u8(
+        c: u64, mode: u8, window: u32, property: u32, kind: u32,
+        format: u8, data_len: u32, @ptr data: [u8],
+    ) -> u32 = "xcb_change_property"
+    fn change_property_u32(
+        c: u64, mode: u8, window: u32, property: u32, kind: u32,
+        format: u8, data_len: u32, @ptr data: [u32],
+    ) -> u32 = "xcb_change_property"
+    fn change_property_raw8(
+        c: u64, mode: u8, window: u32, property: u32, kind: u32,
+        format: u8, data_len: u32, data: u64,
+    ) -> u32 = "xcb_change_property"
+    fn change_property_raw32(
+        c: u64, mode: u8, window: u32, property: u32, kind: u32,
+        format: u8, data_len: u32, data: u64,
+    ) -> u32 = "xcb_change_property"
+    fn delete_property(c: u64, window: u32, property: u32) -> u32 = "xcb_delete_property"
+    fn get_property(
+        c: u64, delete: u8, window: u32, property: u32, kind: u32,
+        offset: u32, length: u32,
+    ) -> u32 = "xcb_get_property"
+    fn get_property_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_get_property_reply"
+    fn get_property_value(reply: u64) -> u64 = "xcb_get_property_value"
+    fn get_property_value_length(reply: u64) -> i32 = "xcb_get_property_value_length"
+    fn intern_atom(c: u64, only_if_exists: u8, name_len: u16, name: u64) -> u32 =
+        "xcb_intern_atom"
+    fn intern_atom_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_intern_atom_reply"
+    fn get_geometry(c: u64, drawable: u32) -> u32 = "xcb_get_geometry"
+    fn get_geometry_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_get_geometry_reply"
+    fn configure_window(
+        c: u64, window: u32, value_mask: u32, @ptr values: [u32],
+    ) -> u32 = "xcb_configure_window"
+    fn map_window(c: u64, window: u32) -> u32 = "xcb_map_window"
+    fn unmap_window(c: u64, window: u32) -> u32 = "xcb_unmap_window"
+    fn kill_client(c: u64, resource: u32) -> u32 = "xcb_kill_client"
+    fn set_input_focus(c: u64, revert_to: u8, focus: u32, time: u32) -> u32 =
+        "xcb_set_input_focus"
+    fn set_selection_owner(c: u64, owner: u32, selection: u32, time: u32) -> u32 =
+        "xcb_set_selection_owner"
+    fn get_selection_owner(c: u64, selection: u32) -> u32 = "xcb_get_selection_owner"
+    fn get_selection_owner_reply(c: u64, cookie: u32, error: u64) -> u64 =
+        "xcb_get_selection_owner_reply"
+    fn convert_selection(
+        c: u64, requestor: u32, selection: u32, target: u32,
+        property: u32, time: u32,
+    ) -> u32 = "xcb_convert_selection"
+    fn send_event_client_message(
+        c: u64, propagate: u8, dest: u32, mask: u32,
+        mut ev: XwhClientMessageEvent,
+    ) -> u32 = "xcb_send_event"
+    fn send_event_selection_notify(
+        c: u64, propagate: u8, dest: u32, mask: u32,
+        mut ev: XwhSelectionNotifyEvent,
+    ) -> u32 = "xcb_send_event"
+    fn query_tree(c: u64, window: u32) -> u32 = "xcb_query_tree"
+    fn query_tree_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_query_tree_reply"
+    fn composite_redirect_subwindows(c: u64, window: u32, update: u8) -> u32 =
+        "xcb_composite_redirect_subwindows"
+    @c_symbol("xcb_composite_id")
+    fn composite_id() -> std.ffi.Ptr<u8>
+}
+
+fn xwh_call_indirect_override(fp: u64, app_ptr: u64, len: u64) -> i32 needs {
+    std.Unsafe, XwlIndirect,
+} {
+    XwlIndirect.call_override_focus(fp, app_ptr, len)
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, pointer, raw memory and C-string helpers (documented std.Unsafe)
+// ---------------------------------------------------------------------------
+
+fn xwh_read_u8(addr: u64) -> u8 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    std.ffi.Ptr.from_raw<u8>(addr).read()
+}
+
+fn xwh_read_u16(addr: u64) -> u16 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    std.ffi.MutPtr.from_raw<u16>(addr).read()
+}
+
+fn xwh_read_u32(addr: u64) -> u32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    std.ffi.MutPtr.from_raw<u32>(addr).read()
+}
+
+fn xwh_read_i32(addr: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    std.ffi.MutPtr.from_raw<i32>(addr).read()
+}
+
+fn xwh_read_u64(addr: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if addr == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<u64>(addr).read()
+}
+
+fn xwh_write_u8(addr: u64, value: u8) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    std.ffi.MutPtr.from_raw<u8>(addr).write(value)
+}
+
+fn xwh_write_u16(addr: u64, value: u16) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    std.ffi.MutPtr.from_raw<u16>(addr).write(value)
+}
+
+fn xwh_write_u32(addr: u64, value: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    std.ffi.MutPtr.from_raw<u32>(addr).write(value)
+}
+
+fn xwh_write_i32(addr: u64, value: i32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    std.ffi.MutPtr.from_raw<i32>(addr).write(value)
+}
+
+fn xwh_write_u64(addr: u64, value: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    std.ffi.MutPtr.from_raw<u64>(addr).write(value)
+}
+
+fn xwh_copy_bytes(dst: u64, src: u64, count: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if count > 0u64 && dst != 0u64 && src != 0u64 {
+        XwlLibc.memcpy_raw(dst, src, count)
+    }
+}
+
+fn xwh_zero_bytes(dst: u64, count: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if count > 0u64 && dst != 0u64 {
+        XwlLibc.memset_raw(dst, 0i32, count)
+    }
+}
+
+fn xwh_i32_bits(value: i32) -> u64 {
+    if value >= 0i32 {
+        value.to_u64()
+    } else {
+        (0x100000000i64 + value.to_i64()).to_u64()
+    }
+}
+
+fn xwh_u64_to_i32(value: u64) -> i32 {
+    value.to_u32().to_i32()
+}
+
+fn xwh_sign_extend_i16(raw: u16) -> i32 {
+    if (raw & 0x8000u16) != 0u16 {
+        raw.to_i32() - 65536i32
+    } else {
+        raw.to_i32()
+    }
+}
+
+fn xwh_alloc_bytes(size: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    match wl_alloc_zeroed<u8>(size) {
+        .None => 0u64,
+        .Some(p) => p.raw(),
+    }
+}
+
+fn xwh_free(ptr: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if ptr != 0u64 { WlHeap.free(ptr) }
+}
+
+fn xwh_cstr_len(ptr: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if ptr == 0u64 { return 0u64 }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let n: u64 = 0u64
+    while src.read_at(n) != 0u8 { n += 1u64 }
+    n
+}
+
+fn xwh_cstr_dup(ptr: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let n = xwh_cstr_len(ptr)
+    match wl_alloc_zeroed<u8>(n + 1u64) {
+        .None => 0u64,
+        .Some(buf) => {
+            if ptr != 0u64 && n > 0u64 {
+                let src = std.ffi.Ptr.from_raw<u8>(ptr)
+                let i: u64 = 0u64
+                while i < n {
+                    buf.write_at(i, src.read_at(i))
+                    i += 1u64
+                }
+            }
+            buf.raw()
+        },
+    }
+}
+
+fn xwh_cstr_eq(ptr: u64, text: str) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if ptr == 0u64 { return false }
+    let needle = std.bytes.of_str(text)
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let i: u64 = 0u64
+    while i < needle.len() {
+        if src.read_at(i) != needle[i] { return false }
+        i += 1u64
+    }
+    src.read_at(needle.len()) == 0u8
+}
+
+fn xwh_cstr_contains(ptr: u64, needle: str) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if ptr == 0u64 { return false }
+    let pat = std.bytes.of_str(needle)
+    if pat.len() == 0u64 { return true }
+    let src = std.ffi.Ptr.from_raw<u8>(ptr)
+    let n = xwh_cstr_len(ptr)
+    if n < pat.len() { return false }
+    let i: u64 = 0u64
+    while i + pat.len() <= n {
+        let j: u64 = 0u64
+        let ok = true
+        while j < pat.len() {
+            if src.read_at(i + j) != pat[j] { ok = false; break }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn xwh_format_u64(dst: u64, value: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if value == 0u64 {
+        xwh_write_u8(dst, 48u8)
+        return 1u64
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let v = value
+    while v > 0u64 {
+        digits[n] = 48u8 + (v % 10u64).to_u8()
+        n += 1u64
+        v = v / 10u64
+    }
+    let i: u64 = 0u64
+    while i < n {
+        xwh_write_u8(dst + i, digits[n - 1u64 - i])
+        i += 1u64
+    }
+    n
+}
+
+// "%10ld\n" exactly (space padded to width 10, then newline).
+fn xwh_format_pid_line(dst: u64, pid: i64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let neg = pid < 0i64
+    let mag = if neg { (0i64 - pid).to_u64() } else { pid.to_u64() }
+    let tmp = xwh_alloc_bytes(32u64)
+    if tmp == 0u64 { return 0u64 }
+    let mut_len = 0u64
+    if neg {
+        xwh_write_u8(tmp, 45u8)
+        mut_len = 1u64 + xwh_format_u64(tmp + 1u64, mag)
+    } else {
+        mut_len = xwh_format_u64(tmp, mag)
+    }
+    if mut_len < 10u64 {
+        let pad: u64 = 10u64 - mut_len
+        let i: u64 = 0u64
+        while i < pad {
+            xwh_write_u8(dst + i, 32u8)
+            i += 1u64
+        }
+        xwh_copy_bytes(dst + pad, tmp, mut_len)
+        xwh_write_u8(dst + 10u64, 10u8)
+    } else {
+        xwh_copy_bytes(dst, tmp, mut_len)
+        xwh_write_u8(dst + mut_len, 10u8)
+    }
+    let total = if mut_len < 10u64 { 11u64 } else { mut_len + 1u64 }
+    xwh_free(tmp)
+    total
+}
+
+fn xwh_copy_str_to_buf(text: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    if out.len() == 0u64 || bytes.len() + 1u64 > out.len() { return 0u32 }
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    out[bytes.len()] = 0u8
+    if bytes.len() == 0u64 { 0u32 } else { bytes.len().to_u32() }
+}
+
+fn xwh_list_first(head: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if head == 0u64 { return 0u64 }
+    xwh_read_u64(head + 8u64)
+}
+
+fn xwh_list_next(link: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if link == 0u64 { return 0u64 }
+    xwh_read_u64(link + 8u64)
+}
+
+// ---------------------------------------------------------------------------
+// State slot and dispatch table lifetime
+// ---------------------------------------------------------------------------
+
+fn xwh_state_raw() -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    blood_slot_read(BLOOD_SLOT_XWAYLAND)
+}
+
+fn xwh_state_at(raw: u64) -> XwlHostState needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    std.ffi.MutPtr.from_raw<XwlHostState>(raw).read()
+}
+
+fn xwh_state_put(raw: u64, state: XwlHostState) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    std.ffi.MutPtr.from_raw<XwlHostState>(raw).write(state)
+}
+
+fn xwh_state_ensure() -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let raw = xwh_state_raw()
+    if raw != 0u64 { return raw }
+    let ptr = match wl_alloc_zeroed<XwlHostState>(std.mem.size_of<XwlHostState>()) {
+        .None => return 0u64,
+        .Some(p) => p,
+    }
+    ptr.write(XwlHostState.empty())
+    blood_slot_write(BLOOD_SLOT_XWAYLAND, ptr.raw())
+    ptr.raw()
+}
+
+fn xwh_tables_ensure() -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let raw = xwh_state_ensure()
+    if raw == 0u64 { return 0u64 }
+    let st = xwh_state_at(raw)
+    if st.shell_impl != 0u64 && st.surface_impl != 0u64 { return raw }
+    let shell_impl = if st.shell_impl != 0u64 {
+        st.shell_impl
+    } else {
+        xwh_alloc_bytes(std.mem.size_of<XwaylandShellImpl>())
+    }
+    let surface_impl = if st.surface_impl != 0u64 {
+        st.surface_impl
+    } else {
+        xwh_alloc_bytes(std.mem.size_of<XwaylandSurfaceImpl>())
+    }
+    if shell_impl == 0u64 || surface_impl == 0u64 {
+        xwh_free(shell_impl)
+        xwh_free(surface_impl)
+        let cleared = XwlHostState {
+            shell_impl: 0u64,
+            surface_impl: 0u64,
+            hook_override_focus: st.hook_override_focus,
+            hook_net_wm_state: st.hook_net_wm_state,
+            hook_wm_state_step: st.hook_wm_state_step,
+            hook_props_flags: st.hook_props_flags,
+            modal_atom: st.modal_atom,
+            pad: st.pad,
+        }
+        xwh_state_put(raw, cleared)
+        return 0u64
+    }
+    let release = XwlSymbols.release()
+    std.ffi.MutPtr.from_raw<XwaylandShellImpl>(shell_impl).write(XwaylandShellImpl {
+        destroy: release,
+        get_xwayland_surface: XwlSymbols.shell_get_surface(),
+    })
+    std.ffi.MutPtr.from_raw<XwaylandSurfaceImpl>(surface_impl).write(XwaylandSurfaceImpl {
+        set_serial: XwlSymbols.surface_set_serial(),
+        destroy: release,
+    })
+    let next = XwlHostState {
+        shell_impl: shell_impl,
+        surface_impl: surface_impl,
+        hook_override_focus: st.hook_override_focus,
+        hook_net_wm_state: st.hook_net_wm_state,
+        hook_wm_state_step: st.hook_wm_state_step,
+        hook_props_flags: st.hook_props_flags,
+        modal_atom: st.modal_atom,
+        pad: st.pad,
+    }
+    xwh_state_put(raw, next)
+    raw
+}
+
+fn xwh_state_free() needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let raw = xwh_state_raw()
+    if raw == 0u64 { return }
+    let st = xwh_state_at(raw)
+    if st.shell_impl != 0u64 { xwh_free(st.shell_impl) }
+    if st.surface_impl != 0u64 { xwh_free(st.surface_impl) }
+    xwh_free(raw)
+    blood_slot_write(BLOOD_SLOT_XWAYLAND, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Legacy host field accessors: Xwl block and window records
+// ---------------------------------------------------------------------------
+
+fn xwh_xwl_of(h: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if h == 0u64 { return 0u64 }
+    hostfield_addr_WmwlHost_xwl(h)
+}
+
+fn xwh_atom(xwl: u64, index: u64) -> u32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let base = hostfield_addr_Xwl_atoms(xwl)
+    xwh_read_u32(base + index * 4u64)
+}
+
+fn xwh_atom_set(xwl: u64, index: u64, value: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let base = hostfield_addr_Xwl_atoms(xwl)
+    xwh_write_u32(base + index * 4u64, value)
+}
+
+fn xwh_wins_base(xwl: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_addr_Xwl_wins(xwl)
+}
+
+fn xwh_win_at(xwl: u64, index: u32) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    xwh_wins_base(xwl) + index.to_u64() * XWH_WINDOW_STRIDE
+}
+
+fn xwh_win_count(xwl: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_get_Xwl_win_count(xwl).to_u32().to_i32()
+}
+
+fn xwh_win_count_set(xwl: u64, count: i32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_set_Xwl_win_count(xwl, count.to_u32().to_u64())
+}
+
+fn xwh_listen_fd_addr(xwl: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_addr_Xwl_listen_fd(xwl)
+}
+
+fn xwh_listen_src_addr(xwl: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_addr_Xwl_listen_src(xwl)
+}
+
+fn xwh_displayfd_addr(xwl: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_addr_Xwl_displayfd(xwl)
+}
+
+fn xwh_listen_count(xwl: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_get_Xwl_listen_count(xwl).to_u32().to_i32()
+}
+
+fn xwh_listen_count_set(xwl: u64, count: i32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_set_Xwl_listen_count(xwl, count.to_u32().to_u64())
+}
+
+fn xwh_listen_fd_get(xwl: u64, i: i32) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    xwh_read_i32(xwh_listen_fd_addr(xwl) + i.to_u64() * 4u64)
+}
+
+fn xwh_listen_fd_set(xwl: u64, i: i32, fd: i32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    xwh_write_i32(xwh_listen_fd_addr(xwl) + i.to_u64() * 4u64, fd)
+}
+
+fn xwh_listen_src_get(xwl: u64, i: i32) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    xwh_read_u64(xwh_listen_src_addr(xwl) + i.to_u64() * 8u64)
+}
+
+fn xwh_listen_src_set(xwl: u64, i: i32, src: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    xwh_write_u64(xwh_listen_src_addr(xwl) + i.to_u64() * 8u64, src)
+}
+
+fn xwh_displayfd_get(xwl: u64, i: i32) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    xwh_read_i32(xwh_displayfd_addr(xwl) + i.to_u64() * 4u64)
+}
+
+fn xwh_displayfd_set(xwl: u64, i: i32, fd: i32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    xwh_write_i32(xwh_displayfd_addr(xwl) + i.to_u64() * 4u64, fd)
+}
+
+fn xwh_policy_load(w: u64) -> XwlWindowPolicy needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let p = hostfield_addr_XwlWindow_policy(w)
+    XwlWindowPolicy {
+        serial: hostfield_get_XwlWindowPolicy_serial(p),
+        managed: hostfield_get_XwlWindowPolicy_managed(p).to_u32(),
+        mapped: hostfield_get_XwlWindowPolicy_mapped(p).to_u32(),
+        map_requested: hostfield_get_XwlWindowPolicy_map_requested(p).to_u32(),
+        override_redirect: hostfield_get_XwlWindowPolicy_override_redirect(p).to_u32(),
+        presentation_hidden: hostfield_get_XwlWindowPolicy_presentation_hidden(p).to_u32(),
+        ignore_unmap: hostfield_get_XwlWindowPolicy_ignore_unmap(p).to_u32(),
+        wm_state: hostfield_get_XwlWindowPolicy_wm_state(p).to_u32(),
+        associated: hostfield_get_XwlWindowPolicy_associated(p).to_u32(),
+        serial_valid: hostfield_get_XwlWindowPolicy_serial_valid(p).to_u32(),
+        state_fullscreen: hostfield_get_XwlWindowPolicy_state_fullscreen(p).to_u32(),
+        state_max_v: hostfield_get_XwlWindowPolicy_state_max_v(p).to_u32(),
+        state_max_h: hostfield_get_XwlWindowPolicy_state_max_h(p).to_u32(),
+        has_desktop_hint: hostfield_get_XwlWindowPolicy_has_desktop_hint(p).to_u32(),
+        desktop_hint: hostfield_get_XwlWindowPolicy_desktop_hint(p).to_u32(),
+    }
+}
+
+fn xwh_policy_store(w: u64, v: XwlWindowPolicy) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let p = hostfield_addr_XwlWindow_policy(w)
+    hostfield_set_XwlWindowPolicy_serial(p, v.serial)
+    hostfield_set_XwlWindowPolicy_managed(p, v.managed.to_u64())
+    hostfield_set_XwlWindowPolicy_mapped(p, v.mapped.to_u64())
+    hostfield_set_XwlWindowPolicy_map_requested(p, v.map_requested.to_u64())
+    hostfield_set_XwlWindowPolicy_override_redirect(p, v.override_redirect.to_u64())
+    hostfield_set_XwlWindowPolicy_presentation_hidden(p, v.presentation_hidden.to_u64())
+    hostfield_set_XwlWindowPolicy_ignore_unmap(p, v.ignore_unmap.to_u64())
+    hostfield_set_XwlWindowPolicy_wm_state(p, v.wm_state.to_u64())
+    hostfield_set_XwlWindowPolicy_associated(p, v.associated.to_u64())
+    hostfield_set_XwlWindowPolicy_serial_valid(p, v.serial_valid.to_u64())
+    hostfield_set_XwlWindowPolicy_state_fullscreen(p, v.state_fullscreen.to_u64())
+    hostfield_set_XwlWindowPolicy_state_max_v(p, v.state_max_v.to_u64())
+    hostfield_set_XwlWindowPolicy_state_max_h(p, v.state_max_h.to_u64())
+    hostfield_set_XwlWindowPolicy_has_desktop_hint(p, v.has_desktop_hint.to_u64())
+    hostfield_set_XwlWindowPolicy_desktop_hint(p, v.desktop_hint.to_u64())
+}
+
+fn xwh_clip_load(xwl: u64) -> XwlClipboardState needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let p = hostfield_addr_Xwl_clip(xwl)
+    XwlClipboardState {
+        owner: hostfield_get_XwlClipboardState_owner(p).to_u32(),
+        sel_owned: hostfield_get_XwlClipboardState_sel_owned(p).to_u32(),
+        check_x11: hostfield_get_XwlClipboardState_check_x11(p).to_u32(),
+        push_wayland: hostfield_get_XwlClipboardState_push_wayland(p).to_u32(),
+        last_owner: hostfield_get_XwlClipboardState_last_owner(p).to_u32(),
+        pad: hostfield_get_XwlClipboardState_pad(p).to_u32(),
+    }
+}
+
+fn xwh_clip_store(xwl: u64, v: XwlClipboardState) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let p = hostfield_addr_Xwl_clip(xwl)
+    hostfield_set_XwlClipboardState_owner(p, v.owner.to_u64())
+    hostfield_set_XwlClipboardState_sel_owned(p, v.sel_owned.to_u64())
+    hostfield_set_XwlClipboardState_check_x11(p, v.check_x11.to_u64())
+    hostfield_set_XwlClipboardState_push_wayland(p, v.push_wayland.to_u64())
+    hostfield_set_XwlClipboardState_last_owner(p, v.last_owner.to_u64())
+    hostfield_set_XwlClipboardState_pad(p, v.pad.to_u64())
+}
+
+fn xwh_displayfd_load(xwl: u64) -> XwlDisplayFdState needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let p = hostfield_addr_Xwl_displayfd_line(xwl)
+    let b = hostfield_addr_XwlDisplayFdState_buf(p)
+    let st = XwlDisplayFdState.empty()
+    let i: u64 = 0u64
+    while i < 32u64 {
+        st.buf[i] = xwh_read_u8(b + i)
+        i += 1u64
+    }
+    st.len = hostfield_get_XwlDisplayFdState_len(p).to_u32()
+    st.pad = hostfield_get_XwlDisplayFdState_pad(p).to_u32()
+    st
+}
+
+fn xwh_displayfd_store(xwl: u64, st: XwlDisplayFdState) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let p = hostfield_addr_Xwl_displayfd_line(xwl)
+    let b = hostfield_addr_XwlDisplayFdState_buf(p)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        xwh_write_u8(b + i, st.buf[i])
+        i += 1u64
+    }
+    hostfield_set_XwlDisplayFdState_len(p, st.len.to_u64())
+    hostfield_set_XwlDisplayFdState_pad(p, st.pad.to_u64())
+}
+
+fn xwh_assoc_load(s: u64) -> XwlSurfaceAssocState needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let p = hostfield_addr_WmwlSurface_xwl_assoc(s)
+    XwlSurfaceAssocState {
+        serial: hostfield_get_XwlSurfaceAssocState_serial(p),
+        pending: hostfield_get_XwlSurfaceAssocState_pending(p),
+        valid: hostfield_get_XwlSurfaceAssocState_valid(p).to_u32(),
+        pending_valid: hostfield_get_XwlSurfaceAssocState_pending_valid(p).to_u32(),
+    }
+}
+
+fn xwh_assoc_store(s: u64, v: XwlSurfaceAssocState) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let p = hostfield_addr_WmwlSurface_xwl_assoc(s)
+    hostfield_set_XwlSurfaceAssocState_serial(p, v.serial)
+    hostfield_set_XwlSurfaceAssocState_pending(p, v.pending)
+    hostfield_set_XwlSurfaceAssocState_valid(p, v.valid.to_u64())
+    hostfield_set_XwlSurfaceAssocState_pending_valid(p, v.pending_valid.to_u64())
+}
+
+// --- event/reply mirror loads -------------------------------------------------
+
+fn xwh_load_u64_any<T: std.Copy>(addr: u64) -> T needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    std.ffi.MutPtr.from_raw<T>(addr).read()
+}
+
+fn xwh_win_surface(w: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_get_XwlWindow_surface(w)
+}
+
+fn xwh_win_id(w: u64) -> u32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_get_XwlWindow_id(w).to_u32()
+}
+
+fn xwh_win_xid(w: u64) -> u32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_get_XwlWindow_xid(w).to_u32()
+}
+
+fn xwh_win_policy_ptr(w: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_addr_XwlWindow_policy(w)
+}
+
+fn xwh_surface_id(s: u64) -> u32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_get_WmwlSurface_id(s).to_u32()
+}
+
+fn xwh_surface_link_offset() -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_addr_WmwlSurface_link(0u64)
+}
+
+fn xwh_host_stack(h: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_addr_WmwlHost_stack(h)
+}
+
+fn xwh_host_surfaces(h: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_addr_WmwlHost_surfaces(h)
+}
+
+fn xwh_host_xwl_kbd_id(h: u64) -> u32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_get_WmwlHost_xwl_kbd_id(h).to_u32()
+}
+
+fn xwh_host_xwl_kbd_id_set(h: u64, id: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_set_WmwlHost_xwl_kbd_id(h, id.to_u64())
+}
+
+fn xwh_host_session_locked(h: u64) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let lock = hostfield_get_WmwlHost_session_lock(h)
+    if lock == 0u64 { return false }
+    hostfield_get_WmwlSessionLock_active(lock).to_u32() != 0u32
+}
+
+fn xwh_host_focused(h: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_get_WmwlHost_focused(h)
+}
+
+fn xwh_host_focused_set(h: u64, s: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_set_WmwlHost_focused(h, s)
+}
+
+fn xwh_surface_set_id(s: u64, id: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    hostfield_set_WmwlSurface_id(s, id.to_u64())
+}
+
+fn xwh_surface_place_fields(h: u64, w: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let s = xwh_win_surface(w)
+    if s == 0u64 { return }
+    let border_raw = xwh_u64_to_i32(hostfield_get_WmwlSurface_border_w(s))
+    let border = if border_raw > 0i32 { border_raw } else { 0i32 }
+    let wx = xwh_u64_to_i32(hostfield_get_XwlWindow_x(w))
+    let wy = xwh_u64_to_i32(hostfield_get_XwlWindow_y(w))
+    let ww = xwh_u64_to_i32(hostfield_get_XwlWindow_w(w))
+    let wh = xwh_u64_to_i32(hostfield_get_XwlWindow_h(w))
+    hostfield_set_WmwlSurface_sx(s, xwh_i32_bits(wx + border))
+    hostfield_set_WmwlSurface_sy(s, xwh_i32_bits(wy + border))
+    if ww > 0i32 { hostfield_set_WmwlSurface_sw(s, xwh_i32_bits(ww)) }
+    if wh > 0i32 { hostfield_set_WmwlSurface_sh(s, xwh_i32_bits(wh)) }
+    XwlCHost.mark_dirty(h)
+}
+
+// ---------------------------------------------------------------------------
+// Small xcb request helpers
+// ---------------------------------------------------------------------------
+
+fn xwh_change_property_u32_one(
+    conn: u64, window: u32, property: u32, kind: u32, value: u32,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let arr: [u32; 1] = [value]
+    let _ = XcbDirect.change_property_u32(
+        conn, XWH_PROP_MODE_REPLACE, window, property, kind, 32u8, 1u32, arr,
+    )
+}
+
+fn xwh_change_property_u32_many(
+    conn: u64, window: u32, property: u32, kind: u32, count: u32, data: u64,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let _ = XcbDirect.change_property_raw32(
+        conn, XWH_PROP_MODE_REPLACE, window, property, kind, 32u8, count, data,
+    )
+}
+
+fn xwh_change_property_u8_many(
+    conn: u64, window: u32, property: u32, kind: u32, count: u32, data: u64,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let _ = XcbDirect.change_property_raw8(
+        conn, XWH_PROP_MODE_REPLACE, window, property, kind, 8u8, count, data,
+    )
+}
+
+fn xwh_change_window_mask(conn: u64, window: u32, mask: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let values: [u32; 1] = [mask]
+    let _ = XcbDirect.change_window_attributes(
+        conn, window, XWH_CW_EVENT_MASK, values,
+    )
+}
+
+fn xwh_configure_x_window(h: u64, w: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return }
+    let wx = xwh_u64_to_i32(hostfield_get_XwlWindow_x(w))
+    let wy = xwh_u64_to_i32(hostfield_get_XwlWindow_y(w))
+    let ww = xwh_u64_to_i32(hostfield_get_XwlWindow_w(w))
+    let wh = xwh_u64_to_i32(hostfield_get_XwlWindow_h(w))
+    let values: [u32; 4] = [
+        xwl_clamp_i16(wx).to_u32(),
+        xwl_clamp_i16(wy).to_u32(),
+        xwl_clamp_u16_nonzero(ww).to_u32(),
+        xwl_clamp_u16_nonzero(wh).to_u32(),
+    ]
+    let mask = XWH_CONFIG_WINDOW_X | XWH_CONFIG_WINDOW_Y
+        | XWH_CONFIG_WINDOW_WIDTH | XWH_CONFIG_WINDOW_HEIGHT
+    let _ = XcbDirect.configure_window(conn, xwh_win_xid(w), mask, values)
+    let _ = XcbDirect.flush(conn)
+}
+
+fn xwh_select_window_events(h: u64, xid: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return }
+    let mask = XWH_EVENT_MASK_PROPERTY_CHANGE | XWH_EVENT_MASK_FOCUS_CHANGE
+        | XWH_EVENT_MASK_STRUCTURE_NOTIFY
+    xwh_change_window_mask(conn, xid, mask)
+}
+
+fn xwh_get_cardinal(h: u64, xid: u32, prop: u32) -> Option<u32> needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return Option<u32>.None }
+    let cookie = XcbDirect.get_property(
+        conn, 0u8, xid, prop, XWH_GET_PROPERTY_TYPE_ANY, 0u32, 1u32,
+    )
+    let reply = XcbDirect.get_property_reply(conn, cookie, 0u64)
+    if reply == 0u64 { return Option<u32>.None }
+    let header: XwhGetPropertyReply = xwh_load_u64_any<XwhGetPropertyReply>(reply)
+    let out = Option<u32>.None
+    if header.format == 32u8 && XcbDirect.get_property_value_length(reply) >= 4i32 {
+        let value = XcbDirect.get_property_value(reply)
+        out = Option<u32>.Some(xwh_read_u32(value))
+    }
+    xwh_free(reply)
+    out
+}
+
+fn xwh_get_window_prop(h: u64, xid: u32, prop: u32) -> Option<u32> needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return Option<u32>.None }
+    let cookie = XcbDirect.get_property(
+        conn, 0u8, xid, prop, XWH_ATOM_WINDOW, 0u32, 1u32,
+    )
+    let reply = XcbDirect.get_property_reply(conn, cookie, 0u64)
+    if reply == 0u64 { return Option<u32>.None }
+    let header: XwhGetPropertyReply = xwh_load_u64_any<XwhGetPropertyReply>(reply)
+    let out = Option<u32>.None
+    if header.format == 32u8 && XcbDirect.get_property_value_length(reply) >= 4i32 {
+        let value = XcbDirect.get_property_value(reply)
+        out = Option<u32>.Some(xwh_read_u32(value))
+    }
+    xwh_free(reply)
+    out
+}
+
+fn xwh_get_text_prop(h: u64, xid: u32, prop: u32, mut out: [u8]) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if out.len() == 0u64 { return 0i32 }
+    out[0] = 0u8
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return 0i32 }
+    let cookie = XcbDirect.get_property(
+        conn, 0u8, xid, prop, XWH_GET_PROPERTY_TYPE_ANY, 0u32, 256u32,
+    )
+    let reply = XcbDirect.get_property_reply(conn, cookie, 0u64)
+    if reply == 0u64 { return 0i32 }
+    let len = XcbDirect.get_property_value_length(reply)
+    let copied: i32 = 0i32
+    if len > 0i32 {
+        let cap = out.len()
+        let ulen = len.to_u64()
+        let n = if ulen < cap - 1u64 { ulen } else { cap - 1u64 }
+        let src = XcbDirect.get_property_value(reply)
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = xwh_read_u8(src + i)
+            i += 1u64
+        }
+        out[n] = 0u8
+        copied = n.to_i32()
+    }
+    xwh_free(reply)
+    copied
+}
+
+// ---------------------------------------------------------------------------
+// Window lookup / allocation / surface association
+// ---------------------------------------------------------------------------
+
+fn xwh_win_by_id_raw(h: u64, id: u32) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if h == 0u64 || id == 0u32 { return 0u64 }
+    let xwl = xwh_xwl_of(h)
+    let count = xwh_win_count(xwl)
+    let i: i32 = 0i32
+    while i < count {
+        let w = xwh_win_at(xwl, i.to_u32())
+        if xwh_win_id(w) == id { return w }
+        i += 1i32
+    }
+    0u64
+}
+
+fn xwh_win_by_xid(h: u64, xid: u32) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if h == 0u64 || xid == 0u32 { return 0u64 }
+    let xwl = xwh_xwl_of(h)
+    let count = xwh_win_count(xwl)
+    let i: i32 = 0i32
+    while i < count {
+        let w = xwh_win_at(xwl, i.to_u32())
+        if xwh_win_xid(w) == xid { return w }
+        i += 1i32
+    }
+    0u64
+}
+
+fn xwh_win_alloc(h: u64, xid: u32) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let count = xwh_win_count(xwl)
+    if count >= XWH_MAX_WINDOWS.to_i32() { return 0u64 }
+    let w = xwh_win_at(xwl, count.to_u32())
+    xwh_zero_bytes(w, XWH_WINDOW_STRIDE)
+    xwh_policy_store(w, XwlWindowPolicy.empty())
+    hostfield_set_XwlWindow_xid(w, xid.to_u64())
+    let next = hostfield_get_WmwlHost_next_win(h).to_u32()
+    hostfield_set_XwlWindow_id(w, next.to_u64())
+    let after = if next == 0xFFFFFFFFu32 { 0u32 } else { next + 1u32 }
+    hostfield_set_WmwlHost_next_win(h, after.to_u64())
+    xwh_win_count_set(xwl, count + 1i32)
+    w
+}
+
+fn xwh_win_remove(h: u64, w: u64, clear_surface_id: bool) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if clear_surface_id {
+        let s = xwh_win_surface(w)
+        if s != 0u64 && xwh_surface_id(s) == xwh_win_id(w) {
+            xwh_surface_set_id(s, 0u32)
+        }
+    }
+    let xwl = xwh_xwl_of(h)
+    let base = xwh_wins_base(xwl)
+    let count = xwh_win_count(xwl)
+    if w < base || w >= base + count.to_u64() * XWH_WINDOW_STRIDE { return }
+    let diff = w - base
+    let stride = XWH_WINDOW_STRIDE
+    let idx = (diff / stride).to_i32()
+    if idx < 0i32 || idx >= count { return }
+    let last = xwh_win_at(xwl, (count - 1i32).to_u32())
+    if idx != count - 1i32 {
+        xwh_copy_bytes(xwh_win_at(xwl, idx.to_u32()), last, XWH_WINDOW_STRIDE)
+    }
+    xwh_win_count_set(xwl, count - 1i32)
+}
+
+fn xwh_surface_for_xid(h: u64, xid: u32) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return 0u64 }
+    let cookie = XcbDirect.get_property(
+        conn, 0u8, xid, xwh_atom(xwl, XWL_A_WL_SURFACE_ID),
+        XWH_ATOM_CARDINAL, 0u32, 1u32,
+    )
+    let reply = XcbDirect.get_property_reply(conn, cookie, 0u64)
+    if reply == 0u64 { return 0u64 }
+    let header: XwhGetPropertyReply = xwh_load_u64_any<XwhGetPropertyReply>(reply)
+    let found: u64 = 0u64
+    if header.format == 32u8 && XcbDirect.get_property_value_length(reply) >= 4i32 {
+        let sid = xwh_read_u32(XcbDirect.get_property_value(reply))
+        if sid != 0u32 {
+            let head = xwh_host_surfaces(h)
+            let off = xwh_surface_link_offset()
+            let cur = xwh_list_first(head)
+            while cur != head && cur != 0u64 {
+                let s = cur - off
+                let resource = hostfield_get_WmwlSurface_resource(s)
+                if resource != 0u64 &&
+                    WlServerDirect.resource_get_id(wire_resource_of(resource)) == sid {
+                    found = s
+                    break
+                }
+                cur = xwh_list_next(cur)
+            }
+        }
+    }
+    xwh_free(reply)
+    found
+}
+
+fn xwh_surface_for_serial(h: u64, serial: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if serial == 0u64 { return 0u64 }
+    let head = xwh_host_surfaces(h)
+    let off = xwh_surface_link_offset()
+    let cur = xwh_list_first(head)
+    while cur != head && cur != 0u64 {
+        let s = cur - off
+        if xwl_serial_match(xwh_assoc_load(s), serial, 1u32) { return s }
+        cur = xwh_list_next(cur)
+    }
+    0u64
+}
+
+fn xwh_is_launcher(h: u64, w: u64) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let app_ptr = hostfield_addr_XwlWindow_app_id(w)
+    let len = xwh_cstr_len(app_ptr)
+    let raw = xwh_state_raw()
+    if raw != 0u64 {
+        let st = xwh_state_at(raw)
+        if st.hook_override_focus != 0u64 {
+            return xwh_call_indirect_override(
+                st.hook_override_focus, app_ptr, len,
+            ) != 0i32
+        }
+    }
+    let _ = h
+    XwlPolicyRaw.override_focus(app_ptr, len) != 0i32
+}
+
+fn xwh_surface_show(h: u64, w: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let s = xwh_win_surface(w)
+    if s == 0u64 { return }
+    xwh_surface_place_fields(h, w)
+    hostfield_set_WmwlSurface_wm_presentation_hidden(s, 0u64)
+    let p = xwh_policy_load(w)
+    let next = p
+    next.presentation_hidden = 0u32
+    xwh_policy_store(w, next)
+    hostfield_set_WmwlSurface_wm_mapped(s, 1u64)
+    if hostfield_get_WmwlSurface_in_stack(s).to_u32() == 0u32 {
+        WlServerDirect.list_insert(
+            xwh_host_stack(h), hostfield_addr_WmwlSurface_link_stack(s),
+        )
+        hostfield_set_WmwlSurface_in_stack(s, 1u64)
+    }
+    XwlCHost.mark_dirty(h)
+}
+
+fn xwh_overlay_focus(h: u64, w: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let s = xwh_win_surface(w)
+    let locked = xwh_host_session_locked(h)
+    let acts = xwl_overlay_focus_transition(
+        xwh_policy_load(w), s != 0u64, xwh_is_launcher(h, w), locked,
+    )
+    if (acts & XWL_OVERLAY_ACT_SET_KBD) == 0u32 || s == 0u64 { return }
+    xwh_host_xwl_kbd_id_set(h, xwh_surface_id(s))
+    if (acts & XWL_OVERLAY_ACT_X_FOCUS) != 0u32 {
+        xwh_set_input_focus(h, xwh_win_xid(w))
+    }
+    if (acts & XWL_OVERLAY_ACT_KBD_UPDATE) != 0u32 {
+        XwlCHost.keyboard_focus_update(h)
+    }
+}
+
+fn xwh_overlay_unfocus(h: u64, w: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let s = xwh_win_surface(w)
+    let kbd_matches = s != 0u64 && xwh_host_xwl_kbd_id(h) == xwh_surface_id(s)
+    let acts = xwl_overlay_unfocus_transition(s != 0u64, kbd_matches)
+    if acts == XWL_OVERLAY_ACT_NONE { return }
+    if (acts & XWL_OVERLAY_ACT_CLEAR_KBD) != 0u32 {
+        xwh_host_xwl_kbd_id_set(h, 0u32)
+    }
+    if (acts & XWL_OVERLAY_ACT_KBD_UPDATE) != 0u32 {
+        XwlCHost.keyboard_focus_update(h)
+    }
+    if (acts & XWL_OVERLAY_ACT_X_FOCUS_NONE) != 0u32 {
+        xwh_set_input_focus(h, XWH_XCB_NONE)
+    }
+    if (acts & XWL_OVERLAY_ACT_RESTORE_X_FOCUS) != 0u32 {
+        let focused = xwh_host_focused(h)
+        if focused != 0u64 {
+            let xwl = xwh_xwl_of(h)
+            let count = xwh_win_count(xwl)
+            let i: i32 = 0i32
+            while i < count {
+                let cw = xwh_win_at(xwl, i.to_u32())
+                if xwh_win_surface(cw) == focused {
+                    xwh_set_input_focus(h, xwh_win_xid(cw))
+                    break
+                }
+                i += 1i32
+            }
+        }
+    }
+}
+
+fn xwh_surface_hide(h: u64, w: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let s = xwh_win_surface(w)
+    if s == 0u64 { return }
+    xwh_overlay_unfocus(h, w)
+    XwlCHost.stack_remove(s)
+    hostfield_set_WmwlSurface_wm_presentation_hidden(s, 0u64)
+    let p = xwh_policy_load(w)
+    let next = p
+    next.presentation_hidden = 0u32
+    xwh_policy_store(w, next)
+    hostfield_set_WmwlSurface_wm_mapped(s, 0u64)
+    XwlCHost.focus_clear_if(h, s)
+    XwlCHost.mark_dirty(h)
+}
+
+fn xwh_apply_surface_association(h: u64, w: u64, s: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if s == 0u64 { return }
+    let (next, acts) = xwl_associate_transition(
+        xwh_policy_load(w), true, xwh_surface_id(s) == 0u32,
+    )
+    xwh_policy_store(w, next)
+    if (acts & XWL_ASSOC_ACT_BIND) != 0u32 {
+        hostfield_set_XwlWindow_surface(w, s)
+    }
+    if (acts & XWL_ASSOC_ACT_SET_SURFACE_ID) != 0u32 && xwh_surface_id(s) == 0u32 {
+        xwh_surface_set_id(s, xwh_win_id(w))
+    }
+    if (acts & XWL_ASSOC_ACT_SHOW) != 0u32 {
+        xwh_surface_show(h, w)
+    } else if (acts & XWL_ASSOC_ACT_PLACE) != 0u32 {
+        xwh_surface_place_fields(h, w)
+    }
+    if (acts & XWL_ASSOC_ACT_OVERLAY_FOCUS) != 0u32 {
+        xwh_overlay_focus(h, w)
+    }
+}
+
+fn xwh_associate(h: u64, w: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if xwh_win_surface(w) != 0u64 || xwh_policy_load(w).associated != 0u32 { return }
+    let s = xwh_surface_for_xid(h, xwh_win_xid(w))
+    let p = xwh_policy_load(w)
+    if s == 0u64 && p.serial_valid != 0u32 {
+        s = xwh_surface_for_serial(h, p.serial)
+    }
+    if s == 0u64 { return }
+    xwh_apply_surface_association(h, w, s)
+}
+
+fn xwh_window_serial_set(h: u64, w: u64, serial: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let (next, acts) = xwl_window_serial_transition(xwh_policy_load(w), serial)
+    xwh_policy_store(w, next)
+    if (acts & XWL_SERIAL_ACT_LOOKUP_SURFACE) == 0u32 { return }
+    let s = xwh_surface_for_serial(h, next.serial)
+    if s == 0u64 { return }
+    xwh_apply_surface_association(h, w, s)
+}
+
+// ---------------------------------------------------------------------------
+// Focus helpers
+// ---------------------------------------------------------------------------
+
+fn xwh_set_active_prop(h: u64, xid: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return }
+    let root = hostfield_get_Xwl_root(xwl).to_u32()
+    let tmp = xwh_alloc_bytes(4u64)
+    if tmp == 0u64 { return }
+    xwh_write_u32(tmp, xid)
+    xwh_change_property_u32_many(
+        conn, root, xwh_atom(xwl, XWL_A_NET_ACTIVE_WINDOW), XWH_ATOM_WINDOW,
+        1u32, tmp,
+    )
+    xwh_free(tmp)
+}
+
+fn xwh_send_take_focus(h: u64, xid: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 || xid == XWH_XCB_NONE { return }
+    let protocols = xwh_atom(xwl, XWL_A_WM_PROTOCOLS)
+    let take = xwh_atom(xwl, XWL_A_WM_TAKE_FOCUS)
+    if protocols == XWH_ATOM_NONE || take == XWH_ATOM_NONE { return }
+    let cookie = XcbDirect.get_property(
+        conn, 0u8, xid, protocols, XWH_ATOM_ATOM, 0u32, 32u32,
+    )
+    let reply = XcbDirect.get_property_reply(conn, cookie, 0u64)
+    if reply == 0u64 { return }
+    let header: XwhGetPropertyReply = xwh_load_u64_any<XwhGetPropertyReply>(reply)
+    let advertised = false
+    if header.format == 32u8 {
+        let n = XcbDirect.get_property_value_length(reply) / 4i32
+        let list = XcbDirect.get_property_value(reply)
+        let i: i32 = 0i32
+        while i < n {
+            if xwh_read_u32(list + i.to_u64() * 4u64) == take {
+                advertised = true
+                break
+            }
+            i += 1i32
+        }
+    }
+    xwh_free(reply)
+    if !advertised { return }
+    let ev = XwhClientMessageEvent {
+        response_type: XWH_XCB_CLIENT_MESSAGE,
+        format: 32u8,
+        sequence: 0u16,
+        window: xid,
+        kind: protocols,
+        data32: [0u32, 0u32, 0u32, 0u32, 0u32],
+    }
+    ev.data32[0] = take
+    ev.data32[1] = XWH_XCB_CURRENT_TIME
+    let _ = XcbDirect.send_event_client_message(
+        conn, 0u8, xid, XWH_EVENT_MASK_NO_EVENT, mut ev,
+    )
+    let _ = XcbDirect.flush(conn)
+}
+
+fn xwh_set_input_focus(h: u64, xid: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return }
+    let cur = xwh_u64_to_i32(hostfield_get_Xwl_focused_xid(xwl))
+    if cur == xid.to_i32() { return }
+    if xid != XWH_XCB_NONE {
+        let _ = XcbDirect.set_input_focus(
+            conn, XWH_INPUT_FOCUS_PARENT, xid, XWH_XCB_CURRENT_TIME,
+        )
+    } else {
+        let _ = XcbDirect.set_input_focus(
+            conn, XWH_INPUT_FOCUS_POINTER_ROOT, XWH_XCB_NONE, XWH_XCB_CURRENT_TIME,
+        )
+    }
+    hostfield_set_Xwl_focused_xid(xwl, xwh_i32_bits(xid.to_i32()))
+    let _ = XcbDirect.flush(conn)
+}
+
+fn xwh_focus_surface_set(h: u64, s: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if xwh_host_focused(h) == s { return }
+    let old = xwh_host_focused(h)
+    if old != 0u64 {
+        hostfield_set_WmwlSurface_state_activated(old, 0u64)
+        if hostfield_get_WmwlSurface_xdg_toplevel(old) != 0u64 {
+            XwlCHost.toplevel_configure_send(old)
+        }
+    }
+    xwh_host_focused_set(h, s)
+    if s != 0u64 {
+        hostfield_set_WmwlSurface_state_activated(s, 1u64)
+        if hostfield_get_WmwlSurface_xdg_toplevel(s) != 0u64 {
+            XwlCHost.toplevel_configure_send(s)
+        }
+    }
+    XwlCHost.keyboard_focus_update(h)
+}
+
+// ---------------------------------------------------------------------------
+// Window action mask execution and X properties
+// ---------------------------------------------------------------------------
+
+fn xwh_net_wm_state_update(h: u64, w: u64, atom: u32, on: bool) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return }
+    let xid = xwh_win_xid(w)
+    let prop = xwh_atom(xwl, XWL_A_NET_WM_STATE)
+    let cookie = XcbDirect.get_property(
+        conn, 0u8, xid, prop, XWH_ATOM_ATOM, 0u32, 16u32,
+    )
+    let reply = XcbDirect.get_property_reply(conn, cookie, 0u64)
+    let existing: [u32; 16] = [0u32; 16]
+    let have: u64 = 0u64
+    if reply != 0u64 {
+        let len = XcbDirect.get_property_value_length(reply)
+        let n = if len > 0i32 { (len / 4i32).to_u64() } else { 0u64 }
+        let lim = if n > 16u64 { 16u64 } else { n }
+        let src = XcbDirect.get_property_value(reply)
+        let i: u64 = 0u64
+        while i < lim {
+            existing[i] = xwh_read_u32(src + i * 4u64)
+            i += 1u64
+        }
+        have = lim
+        xwh_free(reply)
+    }
+    let out: [u32; 16] = [0u32; 16]
+    let n = xwl_net_wm_state_list_update(
+        existing[0..have], atom, on, mut out,
+    )
+    let _ = XcbDirect.change_property_u32(
+        conn, XWH_PROP_MODE_REPLACE, xid, prop, XWH_ATOM_ATOM,
+        32u8, n, out,
+    )
+    let _ = XcbDirect.flush(conn)
+}
+
+fn xwh_push_event(h: u64, move ev: WmwlEvent) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if h != 0u64 { XwlCHost.push_event_activation(h, move ev) }
+}
+
+fn xwh_refresh_geometry(h: u64, w: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return }
+    let cookie = XcbDirect.get_geometry(conn, xwh_win_xid(w))
+    let reply = XcbDirect.get_geometry_reply(conn, cookie, 0u64)
+    if reply != 0u64 {
+        let geo: XwhGetGeometryReply = xwh_load_u64_any<XwhGetGeometryReply>(reply)
+        hostfield_set_XwlWindow_x(w, xwh_i32_bits(xwh_sign_extend_i16(geo.x)))
+        hostfield_set_XwlWindow_y(w, xwh_i32_bits(xwh_sign_extend_i16(geo.y)))
+        hostfield_set_XwlWindow_w(w, geo.width.to_u32().to_u64())
+        hostfield_set_XwlWindow_h(w, geo.height.to_u32().to_u64())
+        xwh_free(reply)
+    }
+}
+
+fn xwh_refresh_props(h: u64, w: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return }
+    let xid = xwh_win_xid(w)
+    let title_net: [u8; 256] = [0u8; 256]
+    let title_wm: [u8; 256] = [0u8; 256]
+    let net_len = xwh_get_text_prop(
+        h, xid, xwh_atom(xwl, XWL_A_NET_WM_NAME), mut title_net,
+    )
+    let wm_len: i32 = 0i32
+    if net_len == 0i32 {
+        wm_len = xwh_get_text_prop(
+            h, xid, xwh_atom(xwl, XWL_A_WM_NAME), mut title_wm,
+        )
+    }
+    let title_out: [u8; 256] = [0u8; 256]
+    let net_u = if net_len > 0i32 { net_len.to_u64() } else { 0u64 }
+    let wm_u = if wm_len > 0i32 { wm_len.to_u64() } else { 0u64 }
+    let _ = xwl_title_pick(
+        title_net[0..net_u], title_wm[0..wm_u], mut title_out[0..256u64],
+    )
+    let title_dst = hostfield_addr_XwlWindow_title(w)
+    let ti: u64 = 0u64
+    while ti < 256u64 {
+        xwh_write_u8(title_dst + ti, title_out[ti])
+        ti += 1u64
+    }
+
+    let app_id_dst = hostfield_addr_XwlWindow_app_id(w)
+    xwh_write_u8(app_id_dst, 0u8)
+    let klass: [u8; 256] = [0u8; 256]
+    let klass_len = xwh_get_text_prop(
+        h, xid, xwh_atom(xwl, XWL_A_WM_CLASS), mut klass,
+    )
+    if klass_len > 0i32 {
+        let class_out: [u8; 128] = [0u8; 128]
+        let _ = xwl_wm_class_pick(
+            klass[0..klass_len.to_u64()], mut class_out[0..128u64],
+        )
+        let ci: u64 = 0u64
+        while ci < 128u64 {
+            xwh_write_u8(app_id_dst + ci, class_out[ci])
+            ci += 1u64
+        }
+    }
+
+    hostfield_set_XwlWindow_parent_xid(w, 0u64)
+    match xwh_get_window_prop(h, xid, xwh_atom(xwl, XWL_A_WM_TRANSIENT_FOR)) {
+        .Some(px) => hostfield_set_XwlWindow_parent_xid(w, px.to_u64()),
+        .None => {},
+    }
+    hostfield_set_XwlWindow_pid(w, 0u64)
+    match xwh_get_cardinal(h, xid, xwh_atom(xwl, XWL_A_NET_WM_PID)) {
+        .Some(pid) => hostfield_set_XwlWindow_pid(w, pid.to_u64()),
+        .None => {},
+    }
+    let startup_buf: [u8; 128] = [0u8; 128]
+    let _ = xwh_get_text_prop(
+        h, xid, xwh_atom(xwl, XWL_A_NET_STARTUP_ID),
+        mut startup_buf[0..128u64],
+    )
+    let startup_dst = hostfield_addr_XwlWindow_startup_id(w)
+    let si: u64 = 0u64
+    while si < 128u64 {
+        xwh_write_u8(startup_dst + si, startup_buf[si])
+        si += 1u64
+    }
+
+    let policy = xwh_policy_load(w)
+    match xwh_get_cardinal(h, xid, xwh_atom(xwl, XWL_A_NET_WM_DESKTOP)) {
+        .Some(desktop) => {
+            policy.has_desktop_hint = 1u32
+            policy.desktop_hint = desktop
+        },
+        .None => {
+            policy.has_desktop_hint = 0u32
+            policy.desktop_hint = 0u32
+        },
+    }
+
+    hostfield_set_XwlWindow_min_w(w, 0u64)
+    hostfield_set_XwlWindow_min_h(w, 0u64)
+    hostfield_set_XwlWindow_max_w(w, 0u64)
+    hostfield_set_XwlWindow_max_h(w, 0u64)
+    let hc = XcbDirect.get_property(
+        conn, 0u8, xid, xwh_atom(xwl, XWL_A_WM_NORMAL_HINTS),
+        XWH_ATOM_WM_SIZE_HINTS, 0u32, 18u32,
+    )
+    let hr = XcbDirect.get_property_reply(conn, hc, 0u64)
+    if hr != 0u64 {
+        let header: XwhGetPropertyReply = xwh_load_u64_any<XwhGetPropertyReply>(hr)
+        if header.format == 32u8 &&
+            XcbDirect.get_property_value_length(hr) >= 36i32 {
+            let vptr = XcbDirect.get_property_value(hr)
+            let v0 = xwh_read_u32(vptr)
+            let v5 = xwh_read_u32(vptr + 20u64)
+            let v6 = xwh_read_u32(vptr + 24u64)
+            let v7 = xwh_read_u32(vptr + 28u64)
+            let v8 = xwh_read_u32(vptr + 32u64)
+            let hints = xwl_normal_hints(v0, v5, v6, v7, v8)
+            hostfield_set_XwlWindow_min_w(w, xwh_i32_bits(hints.min_w))
+            hostfield_set_XwlWindow_min_h(w, xwh_i32_bits(hints.min_h))
+            hostfield_set_XwlWindow_max_w(w, xwh_i32_bits(hints.max_w))
+            hostfield_set_XwlWindow_max_h(w, xwh_i32_bits(hints.max_h))
+        }
+        xwh_free(hr)
+    }
+
+    let sc = XcbDirect.get_property(
+        conn, 0u8, xid, xwh_atom(xwl, XWL_A_NET_WM_STATE),
+        XWH_ATOM_ATOM, 0u32, 16u32,
+    )
+    let sr = XcbDirect.get_property_reply(conn, sc, 0u64)
+    let atoms_arr: [u32; 16] = [0u32; 16]
+    let used: u64 = 0u64
+    if sr != 0u64 {
+        let len = XcbDirect.get_property_value_length(sr)
+        let n = if len > 0i32 { (len / 4i32).to_u64() } else { 0u64 }
+        let lim = if n > 16u64 { 16u64 } else { n }
+        let src = XcbDirect.get_property_value(sr)
+        let i: u64 = 0u64
+        while i < lim {
+            atoms_arr[i] = xwh_read_u32(src + i * 4u64)
+            i += 1u64
+        }
+        used = lim
+        xwh_free(sr)
+    }
+    let mask = xwl_net_wm_state_props_decode(
+        atoms_arr[0..used],
+        xwh_atom(xwl, XWL_A_NET_WM_STATE_FULLSCREEN),
+        xwh_atom(xwl, XWL_A_NET_WM_STATE_MAXIMIZED_VERT),
+        xwh_atom(xwl, XWL_A_NET_WM_STATE_MAXIMIZED_HORZ),
+    )
+    policy.state_fullscreen = if (mask & 1u32) != 0u32 { 1u32 } else { 0u32 }
+    policy.state_max_v = if (mask & 2u32) != 0u32 { 1u32 } else { 0u32 }
+    policy.state_max_h = if (mask & 4u32) != 0u32 { 1u32 } else { 0u32 }
+    xwh_policy_store(w, policy)
+}
+
+fn xwh_write_wm_state(h: u64, w: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return }
+    let policy = xwh_policy_load(w)
+    let data: [u32; 2] = [policy.wm_state, 0u32]
+    let atom = xwh_atom(xwl, XWL_A_WM_STATE)
+    let _ = XcbDirect.change_property_u32(
+        conn, XWH_PROP_MODE_REPLACE, xwh_win_xid(w), atom, atom,
+        32u8, 2u32, data,
+    )
+    let hidden = xwh_atom(xwl, XWL_A_NET_WM_STATE_HIDDEN)
+    xwh_net_wm_state_update(
+        h, w, hidden, policy.wm_state == XWH_WM_STATE_ICONIC,
+    )
+    let _ = XcbDirect.flush(conn)
+}
+
+fn xwh_focus_win_impl(h: u64, w: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let s = xwh_win_surface(w)
+    let locked = xwh_host_session_locked(h)
+    let kbd = xwh_host_xwl_kbd_id(h)
+    let acts = xwl_focus_win_transition(
+        s != 0u64, kbd != 0u32,
+        s != 0u64 && xwh_surface_id(s) == kbd, locked,
+    )
+    if locked || acts == XWL_FOCUS_ACT_NONE { return 0i32 }
+    if (acts & XWL_FOCUS_ACT_CLEAR_OVERLAY) != 0u32 {
+        xwh_host_xwl_kbd_id_set(h, 0u32)
+    }
+    if (acts & XWL_FOCUS_ACT_FOCUS_SURFACE) != 0u32 {
+        xwh_focus_surface_set(h, s)
+    }
+    if (acts & XWL_FOCUS_ACT_SET_X_FOCUS) != 0u32 {
+        xwh_set_input_focus(h, xwh_win_xid(w))
+    }
+    if (acts & XWL_FOCUS_ACT_TAKE_FOCUS) != 0u32 {
+        xwh_send_take_focus(h, xwh_win_xid(w))
+    }
+    if (acts & XWL_FOCUS_ACT_ACTIVE_PROP) != 0u32 {
+        xwh_set_active_prop(h, xwh_win_xid(w))
+    }
+    1i32
+}
+
+fn xwh_apply_window_actions(h: u64, w: u64, actions: u32) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if actions == XWL_WIN_ACT_NONE { return }
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if (actions & XWL_WIN_ACT_SELECT_EVENTS) != 0u32 {
+        xwh_select_window_events(h, xwh_win_xid(w))
+    }
+    if (actions & XWL_WIN_ACT_REFRESH_GEOMETRY) != 0u32 {
+        xwh_refresh_geometry(h, w)
+    }
+    if (actions & XWL_WIN_ACT_REFRESH_PROPS) != 0u32 {
+        xwh_refresh_props(h, w)
+    }
+    if (actions & XWL_WIN_ACT_ASSOCIATE) != 0u32 {
+        xwh_associate(h, w)
+    }
+    if (actions & XWL_WIN_ACT_CONFIGURE_X) != 0u32 {
+        xwh_configure_x_window(h, w)
+    }
+    if (actions & XWL_WIN_ACT_UNMAP_X) != 0u32 && conn != 0u64 {
+        let _ = XcbDirect.unmap_window(conn, xwh_win_xid(w))
+    }
+    if (actions & XWL_WIN_ACT_WM_STATE_WRITE) != 0u32 {
+        xwh_write_wm_state(h, w)
+    }
+    if (actions & XWL_WIN_ACT_MAP_X) != 0u32 && conn != 0u64 {
+        let _ = XcbDirect.map_window(conn, xwh_win_xid(w))
+    }
+    if (actions & XWL_WIN_ACT_SURFACE_HIDE) != 0u32 {
+        xwh_surface_hide(h, w)
+    }
+    if (actions & XWL_WIN_ACT_SURFACE_SHOW) != 0u32 {
+        xwh_surface_show(h, w)
+    } else if (actions & XWL_WIN_ACT_SURFACE_PLACE) != 0u32 {
+        xwh_surface_place_fields(h, w)
+    }
+    if (actions & XWL_WIN_ACT_OVERLAY_FOCUS) != 0u32 {
+        xwh_overlay_focus(h, w)
+    }
+    if (actions & XWL_WIN_ACT_FOCUS) != 0u32 {
+        let _ = xwh_focus_win_impl(h, w)
+    }
+    if (actions & XWL_WIN_ACT_PUSH_MAP_REQUEST) != 0u32 {
+        let ev = XwlCHost.event_new(XWH_EV_MAP_REQUEST, xwh_win_id(w))
+        ev.x = xwh_u64_to_i32(hostfield_get_XwlWindow_x(w))
+        ev.y = xwh_u64_to_i32(hostfield_get_XwlWindow_y(w))
+        ev.w = xwh_u64_to_i32(hostfield_get_XwlWindow_w(w))
+        ev.h = xwh_u64_to_i32(hostfield_get_XwlWindow_h(w))
+        xwh_push_event(h, move ev)
+    }
+    if (actions & XWL_WIN_ACT_PUSH_EXPOSE) != 0u32 {
+        let ev = XwlCHost.event_new(XWH_EV_EXPOSE, xwh_win_id(w))
+        xwh_push_event(h, move ev)
+    }
+    if (actions & XWL_WIN_ACT_PUSH_UNMAP_NOTIFY) != 0u32 {
+        let ev = XwlCHost.event_new(XWH_EV_UNMAP_NOTIFY, xwh_win_id(w))
+        ev.mode = 0u32
+        xwh_push_event(h, move ev)
+    }
+    if (actions & XWL_WIN_ACT_PUSH_DESTROY_NOTIFY) != 0u32 {
+        let ev = XwlCHost.event_new(XWH_EV_DESTROY_NOTIFY, xwh_win_id(w))
+        xwh_push_event(h, move ev)
+    }
+    if (actions & XWL_WIN_ACT_FLUSH) != 0u32 && conn != 0u64 {
+        let _ = XcbDirect.flush(conn)
+    }
+    if (actions & XWL_WIN_ACT_REMOVE) != 0u32 {
+        let clear_id = (actions & XWL_WIN_ACT_CLEAR_SURFACE_ID) != 0u32
+        xwh_win_remove(h, w, clear_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XWM event handlers
+// ---------------------------------------------------------------------------
+
+fn xwh_handle_client_message(h: u64, ev_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let e: XwhClientMessageEvent = xwh_load_u64_any<XwhClientMessageEvent>(ev_raw)
+    let xwl = xwh_xwl_of(h)
+    let w = xwh_win_by_xid(h, e.window)
+    let root = hostfield_get_Xwl_root(xwl).to_u32()
+    if e.kind == xwh_atom(xwl, XWL_A_NET_CURRENT_DESKTOP) {
+        let ev = XwlCHost.event_new(XWH_EV_CLIENT_MESSAGE, 0u32)
+        ev.data[0] = XWH_CLIENT_MSG_NET_CURRENT_DESKTOP.to_i64()
+        ev.data[1] = e.data32[0].to_i64()
+        xwh_push_event(h, move ev)
+        return
+    }
+    if e.kind == xwh_atom(xwl, XWL_A_NET_ACTIVE_WINDOW) &&
+        w == 0u64 && e.window == root {
+        let target = xwh_win_by_xid(h, e.data32[0])
+        if target != 0u64 {
+            let ev = XwlCHost.event_new(
+                XWH_EV_CLIENT_MESSAGE, xwh_win_id(target),
+            )
+            ev.data[0] = XWH_CLIENT_MSG_NET_ACTIVE_WINDOW.to_i64()
+            ev.data[1] = xwh_win_id(target).to_i64()
+            xwh_push_event(h, move ev)
+        }
+        return
+    }
+    if w == 0u64 { return }
+    let ev = XwlCHost.event_new(XWH_EV_CLIENT_MESSAGE, xwh_win_id(w))
+    if e.kind == xwh_atom(xwl, XWL_A_WM_CHANGE_STATE) {
+        if e.data32[0] == XWH_WM_STATE_ICONIC {
+            ev.kind = XWH_EV_CONFIGURE_REQUEST
+            ev.mode = XWH_CONFIGURE_MINIMIZE
+            ev.data[0] = 1i64
+            xwh_push_event(h, move ev)
+        }
+        return
+    }
+    if e.kind == xwh_atom(xwl, XWL_A_NET_WM_STATE) {
+        let modal: u32 = 0u32
+        let raw = xwh_state_raw()
+        if raw != 0u64 {
+            modal = xwh_state_at(raw).modal_atom
+        }
+        let decoded = xwl_net_wm_state_request_plan(
+            e.data32[0], e.data32[1], e.data32[2], modal,
+            xwh_atom(xwl, XWL_A_NET_WM_STATE_MAXIMIZED_VERT),
+            xwh_atom(xwl, XWL_A_NET_WM_STATE_MAXIMIZED_HORZ),
+            xwh_atom(xwl, XWL_A_NET_WM_STATE_FULLSCREEN),
+        )
+        if decoded != 0u64 {
+            let action = ((decoded >> 24u64) & 0xFFu64).to_u32()
+            let f = (decoded & 0xFFu64).to_u32()
+            let s = ((decoded >> 8u64) & 0xFFu64).to_u32()
+            ev.data[0] = XWH_CLIENT_MSG_NET_WM_STATE.to_i64()
+            ev.data[1] = action.to_i64()
+            ev.data[2] = f.to_i64()
+            ev.data[3] = s.to_i64()
+            xwh_push_event(h, move ev)
+        }
+        return
+    }
+    if e.kind == xwh_atom(xwl, XWL_A_WL_SURFACE_SERIAL) {
+        let serial = (e.data32[1].to_u64() << 32u64) | e.data32[0].to_u64()
+        xwh_window_serial_set(h, w, serial)
+        return
+    }
+    if e.kind == xwh_atom(xwl, XWL_A_WL_SURFACE_ID) {
+        let sid = e.data32[0]
+        let head = xwh_host_surfaces(h)
+        let off = xwh_surface_link_offset()
+        let cur = xwh_list_first(head)
+        while cur != head && cur != 0u64 {
+            let s = cur - off
+            let resource = hostfield_get_WmwlSurface_resource(s)
+            if resource != 0u64 &&
+                WlServerDirect.resource_get_id(wire_resource_of(resource)) == sid {
+                if xwh_win_surface(w) == 0u64 {
+                    xwh_apply_surface_association(h, w, s)
+                }
+                break
+            }
+            cur = xwh_list_next(cur)
+        }
+        return
+    }
+    if e.kind == xwh_atom(xwl, XWL_A_NET_ACTIVE_WINDOW) {
+        ev.data[0] = XWH_CLIENT_MSG_NET_ACTIVE_WINDOW.to_i64()
+        ev.data[1] = xwh_win_id(w).to_i64()
+        xwh_push_event(h, move ev)
+        return
+    }
+    if e.kind == xwh_atom(xwl, XWL_A_NET_WM_DESKTOP) {
+        ev.data[0] = XWH_CLIENT_MSG_NET_WM_DESKTOP.to_i64()
+        ev.data[1] = e.data32[0].to_i64()
+        xwh_push_event(h, move ev)
+        return
+    }
+    if e.kind == xwh_atom(xwl, XWL_A_NET_WM_MOVERESIZE) {
+        ev.data[0] = XWH_CLIENT_MSG_NET_WM_MOVERESIZE.to_i64()
+        ev.x = e.data32[0].to_i32()
+        ev.y = e.data32[1].to_i32()
+        ev.data[1] = e.data32[2].to_i64()
+        ev.data[2] = e.data32[3].to_i64()
+        xwh_push_event(h, move ev)
+        return
+    }
+    if e.kind == xwh_atom(xwl, XWL_A_NET_CLOSE_WINDOW) {
+        ev.data[0] = XWH_CLIENT_MSG_CLOSE.to_i64()
+        xwh_push_event(h, move ev)
+    }
+}
+
+fn xwh_handle_property(h: u64, ev_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let e: XwhPropertyNotifyEvent = xwh_load_u64_any<XwhPropertyNotifyEvent>(ev_raw)
+    let xwl = xwh_xwl_of(h)
+    let w = xwh_win_by_xid(h, e.window)
+    if w == 0u64 { return }
+    let policy = xwh_policy_load(w)
+    let plan = xwl_property_plan(
+        e.atom,
+        xwh_atom(xwl, XWL_A_WL_SURFACE_ID),
+        xwh_atom(xwl, XWL_A_WM_STATE),
+        xwh_atom(xwl, XWL_A_WM_NAME),
+        xwh_atom(xwl, XWL_A_NET_WM_NAME),
+        xwh_atom(xwl, XWL_A_WM_CLASS),
+        xwh_atom(xwl, XWL_A_WM_TRANSIENT_FOR),
+        xwh_atom(xwl, XWL_A_WM_NORMAL_HINTS),
+        xwh_atom(xwl, XWL_A_NET_WM_STATE),
+        policy.managed != 0u32,
+        policy.map_requested != 0u32,
+    )
+    let action = (plan & 0xFFu64).to_u32()
+    if action == XWL_PROP_ACT_ASSOCIATE {
+        xwh_associate(h, w)
+        return
+    }
+    if action == XWL_PROP_ACT_READ_WM_STATE {
+        match xwh_get_cardinal(h, xwh_win_xid(w), xwh_atom(xwl, XWL_A_WM_STATE)) {
+            .Some(st) => {
+                let p = xwh_policy_load(w)
+                p.wm_state = st
+                xwh_policy_store(w, p)
+            },
+            .None => {},
+        }
+        return
+    }
+    xwh_refresh_props(h, w)
+    let mode = ((plan >> 8u64) & 0xFFu64).to_u32()
+    let emit = (plan >> 16u64) & 1u64
+    if action == XWL_PROP_ACT_REFRESH && mode != 0u32 && emit != 0u64 {
+        let ev = XwlCHost.event_new(XWH_EV_PROPERTY_NOTIFY, xwh_win_id(w))
+        ev.mode = mode
+        xwh_push_event(h, move ev)
+    }
+}
+
+fn xwh_handle_create_notify(h: u64, ev_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let e: XwhCreateNotifyEvent = xwh_load_u64_any<XwhCreateNotifyEvent>(ev_raw)
+    if xwh_win_by_xid(h, e.window) != 0u64 { return }
+    let w = xwh_win_alloc(h, e.window)
+    if w == 0u64 { return }
+    let (next, actions) = xwl_create_transition(e.override_redirect != 0u8)
+    xwh_policy_store(w, next)
+    xwh_apply_window_actions(h, w, actions)
+}
+
+fn xwh_handle_map_request(h: u64, ev_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let e: XwhMapRequestEvent = xwh_load_u64_any<XwhMapRequestEvent>(ev_raw)
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    let ac = XcbDirect.get_window_attributes(conn, e.window)
+    let ar = XcbDirect.get_window_attributes_reply(conn, ac, 0u64)
+    let override = ar != 0u64 &&
+        xwh_load_u64_any<XwhGetWindowAttributesReply>(ar).override_redirect != 0u8
+    if ar != 0u64 { xwh_free(ar) }
+    let w = xwh_win_by_xid(h, e.window)
+    if w == 0u64 { w = xwh_win_alloc(h, e.window) }
+    if w == 0u64 {
+        let _ = XcbDirect.map_window(conn, e.window)
+        return
+    }
+    let (next, actions) = xwl_map_request_transition(xwh_policy_load(w), override)
+    xwh_policy_store(w, next)
+    xwh_apply_window_actions(h, w, actions)
+}
+
+fn xwh_handle_map_notify(h: u64, ev_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let e: XwhMapNotifyEvent = xwh_load_u64_any<XwhMapNotifyEvent>(ev_raw)
+    let w = xwh_win_by_xid(h, e.window)
+    if w == 0u64 {
+        w = xwh_win_alloc(h, e.window)
+        if w == 0u64 { return }
+        let (created, cacts) = xwl_create_transition(e.override_redirect != 0u8)
+        xwh_policy_store(w, created)
+        xwh_apply_window_actions(h, w, cacts)
+    }
+    let (next, actions) = xwl_map_notify_transition(xwh_policy_load(w))
+    xwh_policy_store(w, next)
+    xwh_apply_window_actions(h, w, actions)
+}
+
+fn xwh_handle_unmap_notify(h: u64, ev_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let e: XwhUnmapNotifyEvent = xwh_load_u64_any<XwhUnmapNotifyEvent>(ev_raw)
+    let w = xwh_win_by_xid(h, e.window)
+    if w == 0u64 { return }
+    let (next, actions) = xwl_unmap_notify_transition(xwh_policy_load(w))
+    xwh_policy_store(w, next)
+    xwh_apply_window_actions(h, w, actions)
+}
+
+fn xwh_handle_destroy_notify(h: u64, ev_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let e: XwhDestroyNotifyEvent = xwh_load_u64_any<XwhDestroyNotifyEvent>(ev_raw)
+    let w = xwh_win_by_xid(h, e.window)
+    if w == 0u64 { return }
+    let (next, actions) = xwl_destroy_notify_transition(xwh_policy_load(w))
+    xwh_policy_store(w, next)
+    xwh_apply_window_actions(h, w, actions)
+}
+
+fn xwh_handle_configure_request(h: u64, ev_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let e: XwhConfigureRequestEvent = xwh_load_u64_any<XwhConfigureRequestEvent>(ev_raw)
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    let w = xwh_win_by_xid(h, e.window)
+    let action = if w != 0u64 {
+        let (_next, act) = xwl_configure_request_transition(xwh_policy_load(w))
+        act
+    } else {
+        xwl_configure_request_decision(false)
+    }
+    if (action & XWL_WIN_ACT_PUSH_CONFIGURE_REQUEST) != 0u32 && w != 0u64 {
+        let ev = XwlCHost.event_new(
+            XWH_EV_CONFIGURE_REQUEST, xwh_win_id(w),
+        )
+        ev.x = xwh_sign_extend_i16(e.x)
+        ev.y = xwh_sign_extend_i16(e.y)
+        ev.w = e.width.to_i32()
+        ev.h = e.height.to_i32()
+        xwh_push_event(h, move ev)
+        return
+    }
+    let values: [u32; 7] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let i: u64 = 0u64
+    let mask = (e.value_mask.to_u32()) & XWH_CONFIG_WINDOW_ALL
+    if (mask & XWH_CONFIG_WINDOW_X) != 0u32 {
+        values[i] = xwl_clamp_i16(xwh_sign_extend_i16(e.x)).to_u32()
+        i += 1u64
+    }
+    if (mask & XWH_CONFIG_WINDOW_Y) != 0u32 {
+        values[i] = xwl_clamp_i16(xwh_sign_extend_i16(e.y)).to_u32()
+        i += 1u64
+    }
+    if (mask & XWH_CONFIG_WINDOW_WIDTH) != 0u32 {
+        values[i] = xwl_clamp_u16_nonzero(e.width.to_i32()).to_u32()
+        i += 1u64
+    }
+    if (mask & XWH_CONFIG_WINDOW_HEIGHT) != 0u32 {
+        values[i] = xwl_clamp_u16_nonzero(e.height.to_i32()).to_u32()
+        i += 1u64
+    }
+    if (mask & XWH_CONFIG_WINDOW_BORDER_WIDTH) != 0u32 {
+        values[i] = xwl_clamp_border(e.border_width.to_i32()).to_u32()
+        i += 1u64
+    }
+    if (mask & XWH_CONFIG_WINDOW_SIBLING) != 0u32 {
+        values[i] = e.sibling
+        i += 1u64
+    }
+    if (mask & XWH_CONFIG_WINDOW_STACK_MODE) != 0u32 {
+        values[i] = e.stack_mode.to_u32()
+        i += 1u64
+    }
+    if mask != 0u32 && conn != 0u64 {
+        let _ = XcbDirect.configure_window(conn, e.window, mask, values)
+    }
+    if w != 0u64 {
+        xwh_refresh_geometry(h, w)
+        xwh_surface_place_fields(h, w)
+    }
+    if conn != 0u64 { let _ = XcbDirect.flush(conn) }
+}
+
+fn xwh_handle_focus_in(h: u64, ev_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let e: XwhFocusInEvent = xwh_load_u64_any<XwhFocusInEvent>(ev_raw)
+    let xwl = xwh_xwl_of(h)
+    let w = xwh_win_by_xid(h, e.event)
+    let cur = xwh_u64_to_i32(hostfield_get_Xwl_focused_xid(xwl))
+    let managed = w != 0u64 && xwh_policy_load(w).managed != 0u32
+    let action = xwl_focus_in_transition(
+        e.event.to_i32() == cur, w != 0u64, managed,
+    )
+    if (action & XWL_FOCUS_IN_ACT_PUSH) == 0u32 || w == 0u64 { return }
+    let ev = XwlCHost.event_new(XWH_EV_FOCUS_IN, xwh_win_id(w))
+    ev.mode = e.mode.to_u32()
+    xwh_push_event(h, move ev)
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard bridge (X11 <-> Wayland text)
+// ---------------------------------------------------------------------------
+
+fn xwh_sel_data_set(h: u64, mime_ptr: u64, data_ptr: u64, len: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let old_mime = hostfield_get_Xwl_sel_mime(xwl)
+    if old_mime != 0u64 { xwh_free(old_mime) }
+    let old_data = hostfield_get_Xwl_sel_data(xwl)
+    if old_data != 0u64 { xwh_free(old_data) }
+    let new_mime = if mime_ptr != 0u64 { xwh_cstr_dup(mime_ptr) } else { 0u64 }
+    hostfield_set_Xwl_sel_mime(xwl, new_mime)
+    hostfield_set_Xwl_sel_data(xwl, 0u64)
+    hostfield_set_Xwl_sel_len(xwl, 0u64)
+    if data_ptr != 0u64 && len > 0u64 {
+        let alloc = xwh_alloc_bytes(len)
+        if alloc != 0u64 {
+            xwh_copy_bytes(alloc, data_ptr, len)
+            hostfield_set_Xwl_sel_data(xwl, alloc)
+            hostfield_set_Xwl_sel_len(xwl, len)
+        }
+    }
+}
+
+fn xwh_sel_data_clear(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    xwh_sel_data_set(h, 0u64, 0u64, 0u64)
+    let xwl = xwh_xwl_of(h)
+    let clip = xwh_clip_load(xwl)
+    xwh_clip_store(xwl, xwl_clipboard_data_clear_transition(clip))
+}
+
+fn xwh_install_wayland_clip(h: u64, data_ptr: u64, len: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if len == 0u64 { return }
+    let xwl = xwh_xwl_of(h)
+    hostfield_set_Xwl_sel_syncing(xwl, 1u64)
+    let mime_ptr = std.ffi.CStr.as_ptr(c"text/plain;charset=utf-8")
+    let _ = XwlCHost.selection_write(
+        XwlCHost.host_handle(), 0i32, mime_ptr, 24u64, data_ptr, len,
+    )
+    hostfield_set_Xwl_sel_syncing(xwl, 0u64)
+}
+
+fn xwh_handle_selection_request(h: u64, ev_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let e: XwhSelectionRequestEvent = xwh_load_u64_any<XwhSelectionRequestEvent>(ev_raw)
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return }
+    let property = if e.property != XWH_XCB_NONE { e.property } else { e.target }
+    let served = false
+    let clip = xwh_clip_load(xwl)
+    if e.selection == xwh_atom(xwl, XWL_A_CLIPBOARD) && clip.sel_owned != 0u32 {
+        if e.target == xwh_atom(xwl, XWL_A_TARGETS) {
+            let targets: [u32; 5] = [0u32, 0u32, 0u32, 0u32, 0u32]
+            let n: u64 = 0u64
+            targets[n] = xwh_atom(xwl, XWL_A_TIMESTAMP)
+            n += 1u64
+            targets[n] = xwh_atom(xwl, XWL_A_TARGETS)
+            n += 1u64
+            targets[n] = xwh_atom(xwl, XWL_A_UTF8_STRING)
+            n += 1u64
+            targets[n] = xwh_atom(xwl, XWL_A_TEXT)
+            n += 1u64
+            let sel_mime = hostfield_get_Xwl_sel_mime(xwl)
+            if sel_mime != 0u64 {
+                let mime_len = xwh_cstr_len(sel_mime)
+                let c = XcbDirect.intern_atom(
+                    conn, 0u8, mime_len.to_u16(), sel_mime,
+                )
+                let r = XcbDirect.intern_atom_reply(conn, c, 0u64)
+                if r != 0u64 {
+                    let rep: XwhInternAtomReply = xwh_load_u64_any<XwhInternAtomReply>(r)
+                    targets[n] = rep.atom
+                    n += 1u64
+                    xwh_free(r)
+                }
+            }
+            let _ = XcbDirect.change_property_u32(
+                conn, XWH_PROP_MODE_REPLACE, e.requestor, property,
+                XWH_ATOM_ATOM, 32u8, n.to_u32(), targets,
+            )
+            served = true
+        } else {
+            let sel_data = hostfield_get_Xwl_sel_data(xwl)
+            let target = e.target
+            if sel_data != 0u64 &&
+                (target == xwh_atom(xwl, XWL_A_UTF8_STRING) ||
+                 target == xwh_atom(xwl, XWL_A_TEXT) ||
+                 target == XWH_ATOM_STRING) {
+                let kind = if target == XWH_ATOM_STRING {
+                    XWH_ATOM_STRING
+                } else {
+                    xwh_atom(xwl, XWL_A_UTF8_STRING)
+                }
+                let sel_len = hostfield_get_Xwl_sel_len(xwl)
+                xwh_change_property_u8_many(
+                    conn, e.requestor, property, kind, sel_len.to_u32(), sel_data,
+                )
+                served = true
+            }
+        }
+    }
+    let ne = XwhSelectionNotifyEvent {
+        response_type: XWH_XCB_SELECTION_NOTIFY,
+        pad0: 0u8,
+        sequence: 0u16,
+        time: e.time,
+        requestor: e.requestor,
+        selection: e.selection,
+        target: e.target,
+        property: if served { property } else { XWH_XCB_NONE },
+    }
+    let _ = XcbDirect.send_event_selection_notify(
+        conn, 0u8, e.requestor, 0u32, mut ne,
+    )
+    let _ = XcbDirect.flush(conn)
+}
+
+fn xwh_handle_selection_notify(h: u64, ev_raw: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let e: XwhSelectionNotifyEvent = xwh_load_u64_any<XwhSelectionNotifyEvent>(ev_raw)
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return }
+    let sel_window = hostfield_get_Xwl_sel_window(xwl).to_u32()
+    if e.requestor != sel_window { return }
+    if e.property == XWH_XCB_NONE {
+        if e.target == xwh_atom(xwl, XWL_A_UTF8_STRING) {
+            let _ = XcbDirect.convert_selection(
+                conn, sel_window, xwh_atom(xwl, XWL_A_CLIPBOARD),
+                xwh_atom(xwl, XWL_A_TEXT), hostfield_get_Xwl_sel_prop(xwl).to_u32(),
+                XWH_XCB_CURRENT_TIME,
+            )
+            let _ = XcbDirect.flush(conn)
+        }
+        return
+    }
+    let c = XcbDirect.get_property(
+        conn, 1u8, sel_window, hostfield_get_Xwl_sel_prop(xwl).to_u32(),
+        XWH_GET_PROPERTY_TYPE_ANY, 0u32, 0x1FFFFFu32,
+    )
+    let r = XcbDirect.get_property_reply(conn, c, 0u64)
+    if r == 0u64 { return }
+    let len = XcbDirect.get_property_value_length(r)
+    if len > 0i32 {
+        xwh_install_wayland_clip(
+            h, XcbDirect.get_property_value(r), len.to_u64(),
+        )
+    }
+    xwh_free(r)
+    let _ = XcbDirect.flush(conn)
+}
+
+fn xwh_selection_check_x11(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return }
+    let c = XcbDirect.get_selection_owner(
+        conn, xwh_atom(xwl, XWL_A_CLIPBOARD),
+    )
+    let r = XcbDirect.get_selection_owner_reply(conn, c, 0u64)
+    if r == 0u64 { return }
+    let rep: XwhGetSelectionOwnerReply = xwh_load_u64_any<XwhGetSelectionOwnerReply>(r)
+    let owner = rep.owner
+    xwh_free(r)
+    let clip = xwh_clip_load(xwl)
+    let sel_window = hostfield_get_Xwl_sel_window(xwl).to_u32()
+    let (next, action) = xwl_clipboard_check_x11_transition(
+        clip, owner, sel_window,
+    )
+    xwh_clip_store(xwl, next)
+    if (action & XWL_CLIP_ACT_READ_X11) != 0u32 {
+        let _ = XcbDirect.convert_selection(
+            conn, sel_window, xwh_atom(xwl, XWL_A_CLIPBOARD),
+            xwh_atom(xwl, XWL_A_UTF8_STRING),
+            hostfield_get_Xwl_sel_prop(xwl).to_u32(), XWH_XCB_CURRENT_TIME,
+        )
+        let _ = XcbDirect.flush(conn)
+    }
+}
+
+fn xwh_selection_push_wayland(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return }
+    let data: u64 = 0u64
+    let len: u64 = 0u64
+    let mime: u64 = 0u64
+    let src = hostfield_get_WmwlHost_selection_source(h)
+    if src != 0u64 && hostfield_get_WmwlDataSource_alive(src) != 0u64 {
+        let mime_count = xwh_u64_to_i32(
+            hostfield_get_WmwlDataSource_mime_count(src),
+        )
+        let mimes_ptr = hostfield_get_WmwlDataSource_mimes(src)
+        let i: i32 = 0i32
+        while i < mime_count && mime == 0u64 {
+            let m = xwh_read_u64(mimes_ptr + i.to_u64() * 8u64)
+            if xwh_cstr_contains(m, "text/plain") ||
+                xwh_cstr_eq(m, "UTF8_STRING") || xwh_cstr_eq(m, "TEXT") {
+                mime = m
+            }
+            i += 1i32
+        }
+        if mime != 0u64 {
+            let buf = xwh_alloc_bytes(65536u64)
+            if buf != 0u64 {
+                let n = XwlCHost.selection_transfer(h, src, mime, buf, 65536u64)
+                if n > 0i32 {
+                    let alloc = xwh_alloc_bytes(n.to_u64())
+                    if alloc != 0u64 {
+                        xwh_copy_bytes(alloc, buf, n.to_u64())
+                        data = alloc
+                        len = n.to_u64()
+                    }
+                }
+                xwh_free(buf)
+            }
+        }
+    } else if hostfield_get_WmwlHost_wm_clip_owned(h) != 0u64 {
+        let wm_data = hostfield_get_WmwlHost_wm_clip_data(h)
+        let wm_mime = hostfield_get_WmwlHost_wm_clip_mime(h)
+        if wm_data != 0u64 && wm_mime != 0u64 {
+            mime = wm_mime
+            let wm_len = hostfield_get_WmwlHost_wm_clip_len(h)
+            let alloc = xwh_alloc_bytes(wm_len)
+            if alloc != 0u64 {
+                if wm_len > 0u64 {
+                    xwh_copy_bytes(alloc, wm_data, wm_len)
+                }
+                data = alloc
+                len = wm_len
+            }
+        }
+    }
+    let has_data = data != 0u64 && len > 0u64
+    let clip = xwh_clip_load(xwl)
+    let sel_window = hostfield_get_Xwl_sel_window(xwl).to_u32()
+    let (next, acts) = xwl_clipboard_push_transition(clip, has_data, sel_window)
+    xwh_clip_store(xwl, next)
+    if (acts & XWL_CLIP_ACT_CLEAR_X11_OWNER) != 0u32 {
+        let _ = XcbDirect.set_selection_owner(
+            conn, XWH_XCB_NONE, xwh_atom(xwl, XWL_A_CLIPBOARD),
+            XWH_XCB_CURRENT_TIME,
+        )
+        xwh_sel_data_clear(h)
+        let _ = XcbDirect.flush(conn)
+        xwh_free(data)
+        return
+    }
+    if (acts & XWL_CLIP_ACT_SET_X11_OWNER_SELF) != 0u32 {
+        xwh_sel_data_set(h, mime, data, len)
+        xwh_free(data)
+        let _ = XcbDirect.set_selection_owner(
+            conn, sel_window, xwh_atom(xwl, XWL_A_CLIPBOARD),
+            XWH_XCB_CURRENT_TIME,
+        )
+        let _ = XcbDirect.flush(conn)
+        return
+    }
+    xwh_free(data)
+}
+
+fn xwh_process_pending_impl(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let clip = xwh_clip_load(xwl)
+    let ready = hostfield_get_Xwl_ready(xwl).to_u32() != 0u32
+    let (next, acts) = xwl_clipboard_pending_transition(clip, ready)
+    xwh_clip_store(xwl, next)
+    if (acts & XWL_CLIP_ACT_CHECK_X11) != 0u32 {
+        xwh_selection_check_x11(h)
+    }
+    if (acts & XWL_CLIP_ACT_PUSH_WAYLAND) != 0u32 {
+        xwh_selection_push_wayland(h)
+    }
+}
+
+fn xwh_sel_timer_cb_impl(h: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let clip = xwh_clip_load(xwl)
+    xwh_clip_store(xwl, xwl_clipboard_schedule_check_transition(clip))
+    let timer = hostfield_get_Xwl_sel_timer(xwl)
+    let _ = WlServerDirect.event_source_timer_update(timer, 250i32)
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// xcb connection pump
+// ---------------------------------------------------------------------------
+
+fn xwh_handle_event(h: u64, ge: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let kind = xwh_read_u8(ge) & 0x7Fu8
+    if kind == XWH_XCB_CREATE_NOTIFY {
+        xwh_handle_create_notify(h, ge)
+    } else if kind == XWH_XCB_MAP_REQUEST {
+        xwh_handle_map_request(h, ge)
+    } else if kind == XWH_XCB_MAP_NOTIFY {
+        xwh_handle_map_notify(h, ge)
+    } else if kind == XWH_XCB_UNMAP_NOTIFY {
+        xwh_handle_unmap_notify(h, ge)
+    } else if kind == XWH_XCB_DESTROY_NOTIFY {
+        xwh_handle_destroy_notify(h, ge)
+    } else if kind == XWH_XCB_CONFIGURE_REQUEST {
+        xwh_handle_configure_request(h, ge)
+    } else if kind == XWH_XCB_PROPERTY_NOTIFY {
+        xwh_handle_property(h, ge)
+    } else if kind == XWH_XCB_CLIENT_MESSAGE {
+        xwh_handle_client_message(h, ge)
+    } else if kind == XWH_XCB_FOCUS_IN {
+        xwh_handle_focus_in(h, ge)
+    } else if kind == XWH_XCB_SELECTION_REQUEST {
+        xwh_handle_selection_request(h, ge)
+    } else if kind == XWH_XCB_SELECTION_NOTIFY {
+        xwh_handle_selection_notify(h, ge)
+    }
+}
+
+fn xwh_xcb_dispatch(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return }
+    loop {
+        let ge = XcbDirect.poll_for_event(conn)
+        if ge == 0u64 { break }
+        xwh_handle_event(h, ge)
+        xwh_free(ge)
+    }
+    if XcbDirect.connection_has_error(conn) != 0i32 {
+        xwh_stop_impl(h, true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Display reservation, Xwayland process lifecycle
+// ---------------------------------------------------------------------------
+
+fn xwh_close_ret(fd: i32) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if fd >= 0i32 { let _ = XwlLibc.close(fd) }
+    -1i32
+}
+
+fn xwh_cstr_from_bytes_bytes(buf: [u8; 64]) -> u64 {
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if buf[i] == 0u8 { return i }
+        i += 1u64
+    }
+    64u64
+}
+
+fn xwh_parse_long(buf: [u8; 64]) -> i64 {
+    let i: u64 = 0u64
+    while i < 64u64 &&
+        (buf[i] == 32u8 || buf[i] == 9u8 || buf[i] == 10u8 ||
+         buf[i] == 11u8 || buf[i] == 12u8 || buf[i] == 13u8) {
+        i += 1u64
+    }
+    let neg = false
+    if i < 64u64 && (buf[i] == 45u8 || buf[i] == 43u8) {
+        if buf[i] == 45u8 { neg = true }
+        i += 1u64
+    }
+    let value: i64 = 0i64
+    let seen = false
+    while i < 64u64 {
+        let c = buf[i]
+        if c < 48u8 || c > 57u8 { break }
+        seen = true
+        let d = (c - 48u8).to_i64()
+        if value > (9223372036854775807i64 - d) / 10i64 { break }
+        value = value * 10i64 + d
+        i += 1u64
+    }
+    if !seen { return 0i64 }
+    if neg { 0i64 - value } else { value }
+}
+
+fn xwh_release_display(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let count = xwh_listen_count(xwl)
+    let i: i32 = 0i32
+    while i < count {
+        let fd = xwh_listen_fd_get(xwl, i)
+        if fd >= 0i32 { let _ = XwlLibc.close(fd) }
+        xwh_listen_fd_set(xwl, i, -1i32)
+        i += 1i32
+    }
+    xwh_listen_count_set(xwl, 0i32)
+    let disp_num = xwh_u64_to_i32(hostfield_get_Xwl_display_number(xwl))
+    if disp_num >= 0i32 {
+        let sock: [u8; 64] = [0u8; 64]
+        if xwh_copy_str_to_buf(display_socket_path(disp_num.to_u32()), mut sock) != 0u32 {
+            let _ = XwlLibc.unlink(sock)
+        }
+    }
+    let lock_fd = xwh_u64_to_i32(hostfield_get_Xwl_lock_fd(xwl))
+    if lock_fd >= 0i32 { let _ = XwlLibc.close(lock_fd) }
+    hostfield_set_Xwl_lock_fd(xwl, xwh_i32_bits(-1i32))
+    let lock_path = hostfield_addr_Xwl_lock_path(xwl)
+    if xwh_read_u8(lock_path) != 0u8 {
+        let _ = XwlLibc.unlink_raw(lock_path)
+    }
+    xwh_write_u8(lock_path, 0u8)
+    hostfield_set_Xwl_display_number(xwl, xwh_i32_bits(-1i32))
+    hostfield_set_Xwl_available(xwl, 0u64)
+}
+
+fn xwh_handle_stale_lock(lock: [u8; 64]) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let rfd = try {
+        XwlLibc.open(lock, XWH_O_RDONLY | XWH_O_CLOEXEC, 0i32)?
+    } catch {
+        std.os.Errno { .. } => -1i32,
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    if rfd >= 0i32 {
+        let _ = try {
+            XwlLibc.read(rfd, mut buf[0..63u64])?
+        } catch {
+            std.os.Errno { .. } => -1i64,
+        }
+        let _ = XwlLibc.close(rfd)
+    }
+    let pid = xwh_parse_long(buf)
+    let alive = false
+    if pid > 0i64 {
+        let kill_ok = try {
+            let _ = XwlLibc.kill(pid.to_i32(), 0i32)?
+            true
+        } catch {
+            std.os.Errno { code } => code == XWH_EPERM,
+        }
+        alive = kill_ok
+    }
+    xwl_stale_lock_keep(pid, alive)
+}
+
+fn xwh_reserve_display(h: u64) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let _ = XwlLibc.mkdir(c"/tmp/.X11-unix", XWH_MODE_0777)
+    let limit = XWL_DISPLAY_RESERVE_LIMIT
+    let n: u32 = 0u32
+    while n < limit {
+        let lock: [u8; 64] = [0u8; 64]
+        if xwh_copy_str_to_buf(display_lock_path(n), mut lock) == 0u32 {
+            n += 1u32
+            continue
+        }
+        let flags = XWH_O_RDWR | XWH_O_CREAT | XWH_O_EXCL | XWH_O_CLOEXEC
+        let raw = try {
+            XwlLibc.open(lock, flags, XWH_MODE_0644)?
+        } catch {
+            std.os.Errno { code } => 0i32 - code,
+        }
+        let fd = raw
+        if raw < 0i32 {
+            let err = 0i32 - raw
+            if err != XWH_EEXIST {
+                n += 1u32
+                continue
+            }
+            if xwh_handle_stale_lock(lock) {
+                n += 1u32
+                continue
+            }
+            let _ = XwlLibc.unlink(lock)
+            let retry = try {
+                XwlLibc.open(lock, flags, XWH_MODE_0644)?
+            } catch {
+                std.os.Errno { .. } => -1i32,
+            }
+            if retry < 0i32 {
+                n += 1u32
+                continue
+            }
+            fd = retry
+        }
+        let pidbuf = xwh_alloc_bytes(32u64)
+        if pidbuf == 0u64 {
+            let _ = XwlLibc.close(fd)
+            let _ = XwlLibc.unlink(lock)
+            n += 1u32
+            continue
+        }
+        let pn = xwh_format_pid_line(pidbuf, XwlLibc.getpid().to_i64())
+        let wrote = try {
+            XwlLibc.write_raw(fd, pidbuf, pn)?
+        } catch {
+            std.os.Errno { .. } => -1i64,
+        }
+        xwh_free(pidbuf)
+        if wrote != pn.to_i64() {
+            let _ = XwlLibc.close(fd)
+            let _ = XwlLibc.unlink(lock)
+            n += 1u32
+            continue
+        }
+        let sock: [u8; 64] = [0u8; 64]
+        if xwh_copy_str_to_buf(display_socket_path(n), mut sock) == 0u32 {
+            let _ = XwlLibc.close(fd)
+            let _ = XwlLibc.unlink(lock)
+            n += 1u32
+            continue
+        }
+        let lfd = XwlLibc.socket(
+            XWH_AF_UNIX, XWH_SOCK_STREAM | XWH_SOCK_CLOEXEC, 0i32,
+        )
+        if lfd < 0i32 {
+            let _ = XwlLibc.close(fd)
+            let _ = XwlLibc.unlink(lock)
+            n += 1u32
+            continue
+        }
+        let slen = xwh_cstr_from_bytes_bytes(sock)
+        let addr = XwhUnixAddress.empty()
+        addr.family = 1u16
+        let si: u64 = 0u64
+        while si < slen && si < 108u64 {
+            addr.path[si] = sock[si]
+            si += 1u64
+        }
+        let _ = XwlLibc.unlink(sock)
+        let bound = XwlLibc.bind(lfd, addr, 110u32)
+        if bound != 0i32 || XwlLibc.listen(lfd, 16i32) != 0i32 {
+            let _ = XwlLibc.close(lfd)
+            let _ = XwlLibc.unlink(sock)
+            let _ = XwlLibc.close(fd)
+            let _ = XwlLibc.unlink(lock)
+            n += 1u32
+            continue
+        }
+        xwh_listen_fd_set(xwl, 0, lfd)
+        xwh_listen_count_set(xwl, 1i32)
+        let afd = XwlLibc.socket(
+            XWH_AF_UNIX, XWH_SOCK_STREAM | XWH_SOCK_CLOEXEC, 0i32,
+        )
+        if afd >= 0i32 {
+            let aaddr = XwhUnixAddress.empty()
+            aaddr.family = 1u16
+            aaddr.path[0] = 0u8
+            let ai: u64 = 0u64
+            while ai < slen && ai + 1u64 < 108u64 {
+                aaddr.path[ai + 1u64] = sock[ai]
+                ai += 1u64
+            }
+            let alen = (3u64 + slen).to_u32()
+            if XwlLibc.bind(afd, aaddr, alen) == 0i32 &&
+                XwlLibc.listen(afd, 16i32) == 0i32 {
+                let lc = xwh_listen_count(xwl)
+                if lc < 2i32 {
+                    xwh_listen_fd_set(xwl, lc, afd)
+                    xwh_listen_count_set(xwl, lc + 1i32)
+                } else {
+                    let _ = XwlLibc.close(afd)
+                }
+            } else {
+                let _ = XwlLibc.close(afd)
+            }
+        }
+        hostfield_set_Xwl_lock_fd(xwl, xwh_i32_bits(fd))
+        hostfield_set_Xwl_display_number(xwl, xwh_i32_bits(n.to_i32()))
+        let lock_dst = hostfield_addr_Xwl_lock_path(xwl)
+        let llen = xwh_cstr_from_bytes_bytes(lock)
+        let li: u64 = 0u64
+        while li < llen && li < 63u64 {
+            xwh_write_u8(lock_dst + li, lock[li])
+            li += 1u64
+        }
+        xwh_write_u8(lock_dst + llen, 0u8)
+        hostfield_set_Xwl_available(xwl, 1u64)
+        return true
+    }
+    false
+}
+
+fn xwh_stop_impl(h: u64, failed: bool) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let xcb_src = hostfield_get_Xwl_xcb_src(xwl)
+    if xcb_src != 0u64 {
+        let _ = WlServerDirect.event_source_remove(xcb_src)
+        hostfield_set_Xwl_xcb_src(xwl, 0u64)
+    }
+    let displayfd_src = hostfield_get_Xwl_displayfd_src(xwl)
+    if displayfd_src != 0u64 {
+        let _ = WlServerDirect.event_source_remove(displayfd_src)
+        hostfield_set_Xwl_displayfd_src(xwl, 0u64)
+    }
+    let wm_src = hostfield_get_Xwl_wm_src(xwl)
+    if wm_src != 0u64 {
+        let _ = WlServerDirect.event_source_remove(wm_src)
+        hostfield_set_Xwl_wm_src(xwl, 0u64)
+    }
+    let sel_timer = hostfield_get_Xwl_sel_timer(xwl)
+    if sel_timer != 0u64 {
+        let _ = WlServerDirect.event_source_remove(sel_timer)
+        hostfield_set_Xwl_sel_timer(xwl, 0u64)
+    }
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn != 0u64 {
+        XcbDirect.disconnect(conn)
+        hostfield_set_Xwl_conn(xwl, 0u64)
+    }
+    let wm_fd = xwh_u64_to_i32(hostfield_get_Xwl_wm_fd(xwl))
+    if wm_fd >= 0i32 { let _ = XwlLibc.close(wm_fd) }
+    hostfield_set_Xwl_wm_fd(xwl, xwh_i32_bits(-1i32))
+    let df0 = xwh_displayfd_get(xwl, 0)
+    if df0 >= 0i32 { let _ = XwlLibc.close(df0) }
+    xwh_displayfd_set(xwl, 0, -1i32)
+    let df1 = xwh_displayfd_get(xwl, 1)
+    if df1 >= 0i32 { let _ = XwlLibc.close(df1) }
+    xwh_displayfd_set(xwl, 1, -1i32)
+    let started = hostfield_get_Xwl_started(xwl).to_u32() != 0u32
+    if started {
+        let pid = xwh_u64_to_i32(hostfield_get_Xwl_pid(xwl))
+        if pid > 0i32 {
+            let _ = try { XwlLibc.kill(pid, XWH_SIGTERM)? } catch {
+                std.os.Errno { .. } => 0i32,
+            }
+            let i: i32 = 0i32
+            while i < 100i32 {
+                let r = XwlLibc.waitpid(pid, 0u64, XWH_WNOHANG)
+                if r == pid || r < 0i32 { break }
+                let _ = XwlLibc.usleep(10000u32)
+                i += 1i32
+            }
+            if XwlLibc.waitpid(pid, 0u64, XWH_WNOHANG) == 0i32 {
+                let _ = try { XwlLibc.kill(pid, XWH_SIGKILL)? } catch {
+                    std.os.Errno { .. } => 0i32,
+                }
+                let _ = XwlLibc.waitpid(pid, 0u64, 0i32)
+            }
+        }
+        hostfield_set_Xwl_pid(xwl, xwh_i32_bits(-1i32))
+    }
+    hostfield_set_Xwl_started(xwl, 0u64)
+    hostfield_set_Xwl_ready(xwl, 0u64)
+    xwh_displayfd_store(xwl, XwlDisplayFdState.empty())
+    if failed {
+        let cur = xwh_u64_to_i32(hostfield_get_Xwl_failures(xwl))
+        hostfield_set_Xwl_failures(xwl, xwh_i32_bits(cur + 1i32))
+    }
+    hostfield_set_Xwl_focused_xid(xwl, 0u64)
+    hostfield_set_Xwl_wm_check_window(xwl, 0u64)
+    xwh_sel_data_clear(h)
+    let i: i32 = 0i32
+    while i < xwh_win_count(xwl) {
+        let w = xwh_win_at(xwl, i.to_u32())
+        let (next, acts) = xwl_stop_window_transition(xwh_policy_load(w))
+        xwh_policy_store(w, next)
+        xwh_apply_window_actions(h, w, acts)
+        i += 1i32
+    }
+    xwh_win_count_set(xwl, 0i32)
+    let lc = xwh_listen_count(xwl)
+    let j: i32 = 0i32
+    while j < lc {
+        let src = xwh_listen_src_get(xwl, j)
+        if src != 0u64 {
+            let _ = WlServerDirect.event_source_fd_update(
+                src, XWH_WL_EVENT_READABLE,
+            )
+        }
+        j += 1i32
+    }
+}
+
+fn xwh_displayfd_complete(h: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let st = xwh_displayfd_load(xwl)
+    let len = if st.len > 0u32 { st.len.to_u64() } else { 0u64 }
+    let num = match parse_display_number(st.buf[0..len]) {
+        .Some(n) => if n > 0x7FFFFFFFu32 { -1i32 } else { n.to_i32() },
+        .None => -1i32,
+    }
+    let disp_num = xwh_u64_to_i32(hostfield_get_Xwl_display_number(xwl))
+    if num < 0i32 || num != disp_num {
+        xwh_stop_impl(h, true)
+        return 0i32
+    }
+    let displayfd_src = hostfield_get_Xwl_displayfd_src(xwl)
+    if displayfd_src != 0u64 {
+        let _ = WlServerDirect.event_source_remove(displayfd_src)
+        hostfield_set_Xwl_displayfd_src(xwl, 0u64)
+    }
+    let df0 = xwh_displayfd_get(xwl, 0)
+    if df0 >= 0i32 { let _ = XwlLibc.close(df0) }
+    xwh_displayfd_set(xwl, 0, -1i32)
+    let df1 = xwh_displayfd_get(xwl, 1)
+    if df1 >= 0i32 { let _ = XwlLibc.close(df1) }
+    xwh_displayfd_set(xwl, 1, -1i32)
+    xwh_displayfd_store(xwl, XwlDisplayFdState.empty())
+    let wm_src = hostfield_get_Xwl_wm_src(xwl)
+    if wm_src != 0u64 {
+        let _ = WlServerDirect.event_source_remove(wm_src)
+        hostfield_set_Xwl_wm_src(xwl, 0u64)
+    }
+    let wm_fd = xwh_u64_to_i32(hostfield_get_Xwl_wm_fd(xwl))
+    let conn = XcbDirect.connect_to_fd(wm_fd, 0u64)
+    hostfield_set_Xwl_wm_fd(xwl, xwh_i32_bits(-1i32))
+    hostfield_set_Xwl_conn(xwl, conn)
+    if conn == 0u64 || XcbDirect.connection_has_error(conn) != 0i32 {
+        xwh_stop_impl(h, true)
+        return 0i32
+    }
+    if !xwh_setup_conn_impl(h) {
+        xwh_stop_impl(h, true)
+        return 0i32
+    }
+    let evloop = hostfield_get_WmwlHost_loop(h)
+    let xcb_fd = XcbDirect.get_file_descriptor(conn)
+    let xcb_src = WlServerDirect.event_loop_add_fd(
+        evloop, xcb_fd, XWH_WL_EVENT_READABLE, XwlSymbols.xcb_cb().raw(), h,
+    )
+    hostfield_set_Xwl_xcb_src(xwl, xcb_src)
+    hostfield_set_Xwl_ready(xwl, 1u64)
+    hostfield_set_Xwl_failures(xwl, 0u64)
+    let clip = xwh_clip_load(xwl)
+    let sel_window = hostfield_get_Xwl_sel_window(xwl).to_u32()
+    xwh_clip_store(xwl, xwl_clipboard_ready_transition(clip, sel_window))
+    if hostfield_get_Xwl_sel_timer(xwl) == 0u64 {
+        let timer = WlServerDirect.event_loop_add_timer(
+            evloop, XwlSymbols.sel_timer_cb().raw(), h,
+        )
+        hostfield_set_Xwl_sel_timer(xwl, timer)
+        let _ = WlServerDirect.event_source_timer_update(timer, 250i32)
+    }
+    0i32
+}
+
+fn xwh_displayfd_cb_impl(fd: i32, _mask: u32, data: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if data == 0u64 { return 0i32 }
+    let h = data
+    let xwl = xwh_xwl_of(h)
+    let chunk: [u8; 32] = [0u8; 32]
+    let n = try {
+        XwlLibc.read(fd, mut chunk[0..32u64])?
+    } catch {
+        std.os.Errno { code } => 0i64 - code.to_i64(),
+    }
+    if n < 0i64 {
+        let code = (0i64 - n).to_i32()
+        if code == XWH_EINTR || code == XWH_EAGAIN { return 0i32 }
+        xwh_stop_impl(h, true)
+        return 0i32
+    }
+    if n == 0i64 {
+        let st = xwh_displayfd_load(xwl)
+        if st.len == 0u32 {
+            xwh_stop_impl(h, true)
+            return 0i32
+        }
+        return xwh_displayfd_complete(h)
+    }
+    let st = xwh_displayfd_load(xwl)
+    let (next, status) = xwl_displayfd_accumulate_transition(
+        st, chunk[0..n.to_u64()],
+    )
+    xwh_displayfd_store(xwl, next)
+    if status < 0i32 {
+        xwh_stop_impl(h, true)
+        return 0i32
+    }
+    if status == 0i32 { return 0i32 }
+    xwh_displayfd_complete(h)
+}
+
+fn xwh_start_cleanup(
+    h: u64, wl0: i32, wl1: i32, wm0: i32, wm1: i32, d0: i32, d1: i32,
+    arena: u64,
+) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if wl0 >= 0i32 { let _ = XwlLibc.close(wl0) }
+    if wl1 >= 0i32 { let _ = XwlLibc.close(wl1) }
+    if wm0 >= 0i32 { let _ = XwlLibc.close(wm0) }
+    if wm1 >= 0i32 { let _ = XwlLibc.close(wm1) }
+    if d0 >= 0i32 { let _ = XwlLibc.close(d0) }
+    if d1 >= 0i32 { let _ = XwlLibc.close(d1) }
+    if arena != 0u64 { xwh_free(arena) }
+    let xwl = xwh_xwl_of(h)
+    let lc = xwh_listen_count(xwl)
+    let i: i32 = 0i32
+    while i < lc {
+        let src = xwh_listen_src_get(xwl, i)
+        if src != 0u64 {
+            let _ = WlServerDirect.event_source_fd_update(
+                src, XWH_WL_EVENT_READABLE,
+            )
+        }
+        i += 1i32
+    }
+}
+
+fn xwh_format_u64_nul(buf: u64, value: u64) -> u64 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let n = xwh_format_u64(buf, value)
+    xwh_write_u8(buf + n, 0u8)
+    n
+}
+
+fn xwh_start_impl(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let available = hostfield_get_Xwl_available(xwl).to_u32() != 0u32
+    let started = hostfield_get_Xwl_started(xwl).to_u32() != 0u32
+    if !available || started { return }
+    xwh_displayfd_store(xwl, XwlDisplayFdState.empty())
+    let wlbuf = xwh_alloc_bytes(8u64)
+    if wlbuf == 0u64 { return }
+    if XwlLibc.socketpair(
+        XWH_AF_UNIX, XWH_SOCK_STREAM | XWH_SOCK_CLOEXEC, 0i32, wlbuf,
+    ) != 0i32 {
+        xwh_free(wlbuf)
+        return
+    }
+    let wl0 = xwh_read_i32(wlbuf)
+    let wl1 = xwh_read_i32(wlbuf + 4u64)
+    xwh_free(wlbuf)
+    let wmbuf = xwh_alloc_bytes(8u64)
+    if wmbuf == 0u64 {
+        xwh_start_cleanup(h, wl0, wl1, -1i32, -1i32, -1i32, -1i32, 0u64)
+        return
+    }
+    if XwlLibc.socketpair(
+        XWH_AF_UNIX, XWH_SOCK_STREAM | XWH_SOCK_CLOEXEC, 0i32, wmbuf,
+    ) != 0i32 {
+        xwh_free(wmbuf)
+        xwh_start_cleanup(h, wl0, wl1, -1i32, -1i32, -1i32, -1i32, 0u64)
+        return
+    }
+    let wm0 = xwh_read_i32(wmbuf)
+    let wm1 = xwh_read_i32(wmbuf + 4u64)
+    xwh_free(wmbuf)
+    let dfbuf = xwh_alloc_bytes(8u64)
+    if dfbuf == 0u64 {
+        xwh_start_cleanup(h, wl0, wl1, wm0, wm1, -1i32, -1i32, 0u64)
+        return
+    }
+    if XwlLibc.pipe2(dfbuf, XWH_O_CLOEXEC) != 0i32 {
+        xwh_free(dfbuf)
+        xwh_start_cleanup(h, wl0, wl1, wm0, wm1, -1i32, -1i32, 0u64)
+        return
+    }
+    let d0 = xwh_read_i32(dfbuf)
+    let d1 = xwh_read_i32(dfbuf + 4u64)
+    xwh_free(dfbuf)
+    let flags = XwlLibc.fcntl(d0, XWH_F_GETFL, 0i32)
+    if flags >= 0i32 {
+        let _ = XwlLibc.fcntl(d0, XWH_F_SETFL, flags | XWH_O_NONBLOCK)
+    }
+    let display = hostfield_get_WmwlHost_display(h)
+    let client = WlServerDirect.client_create(display, wl0)
+    if client == 0u64 {
+        xwh_start_cleanup(
+            h, wl0, wl1, wm0, wm1, d0, d1, 0u64,
+        )
+        return
+    }
+    wl0 = -1i32
+    let lc = xwh_listen_count(xwl)
+    let li: i32 = 0i32
+    while li < lc {
+        let src = xwh_listen_src_get(xwl, li)
+        if src != 0u64 {
+            let _ = WlServerDirect.event_source_fd_update(src, 0u32)
+        }
+        li += 1i32
+    }
+    // 512-byte C heap arena: nbuf 0, wmbuf 32, dfbuf 64, wlsock 96,
+    // lfargs 128 (2*32), argv 192 (24*8).
+    let arena = xwh_alloc_bytes(512u64)
+    if arena == 0u64 {
+        xwh_start_cleanup(h, wl0, wl1, wm0, wm1, d0, d1, 0u64)
+        return
+    }
+    let nbuf = arena
+    let wmbufp = arena + 32u64
+    let dfbufp = arena + 64u64
+    let wlsockp = arena + 96u64
+    let lfargs = arena + 128u64
+    let argv = arena + 192u64
+    let disp_num = xwh_u64_to_i32(hostfield_get_Xwl_display_number(xwl))
+    let env_tmp: [u8; 32] = [0u8; 32]
+    if disp_num < 0i32 ||
+        xwh_copy_str_to_buf(display_env(disp_num.to_u32()), mut env_tmp) == 0u32 {
+        xwh_write_u8(nbuf, 0u8)
+    } else {
+        let ei: u64 = 0u64
+        while ei < 31u64 && env_tmp[ei] != 0u8 {
+            xwh_write_u8(nbuf + ei, env_tmp[ei])
+            ei += 1u64
+        }
+        xwh_write_u8(nbuf + ei, 0u8)
+    }
+    let _ = xwh_format_u64_nul(wmbufp, wm0.to_u32().to_u64())
+    let _ = xwh_format_u64_nul(dfbufp, d1.to_u32().to_u64())
+    let _ = xwh_format_u64_nul(wlsockp, wl1.to_u32().to_u64())
+    let slot: u64 = 0u64
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"Xwayland"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, nbuf)
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-wm"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, wmbufp)
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-displayfd"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, dfbufp)
+    slot += 1u64
+    let lfi: i32 = 0i32
+    while lfi < lc && slot + 2u64 < 20u64 && lfi < 2i32 {
+        let lfd = xwh_listen_fd_get(xwl, lfi)
+        let lfbuf = lfargs + lfi.to_u64() * 32u64
+        let _ = xwh_format_u64_nul(lfbuf, lfd.to_u32().to_u64())
+        xwh_write_u64(
+            argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-listenfd"),
+        )
+        slot += 1u64
+        xwh_write_u64(argv + slot * 8u64, lfbuf)
+        slot += 1u64
+        lfi += 1i32
+    }
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-rootless"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-shm"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-ac"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-nolock"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"-terminate"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, std.ffi.CStr.as_ptr(c"10"))
+    slot += 1u64
+    xwh_write_u64(argv + slot * 8u64, 0u64)
+    let pid = XwlLibc.fork()
+    if pid < 0i32 {
+        xwh_start_cleanup(h, wl0, wl1, wm0, wm1, d0, d1, arena)
+        return
+    }
+    if pid == 0i32 {
+        let _ = XwlLibc.fcntl(wl1, XWH_F_SETFD, 0i32)
+        let _ = XwlLibc.fcntl(wm0, XWH_F_SETFD, 0i32)
+        let _ = XwlLibc.fcntl(d1, XWH_F_SETFD, 0i32)
+        let _ = XwlLibc.setenv(
+            std.ffi.CStr.as_ptr(c"WAYLAND_SOCKET"), wlsockp, 1i32,
+        )
+        let ci: i32 = 0i32
+        while ci < lc {
+            let lfd = xwh_listen_fd_get(xwl, ci)
+            let _ = XwlLibc.fcntl(lfd, XWH_F_SETFD, 0i32)
+            ci += 1i32
+        }
+        let _ = XwlLibc.execvp(
+            std.ffi.CStr.as_ptr(c"Xwayland"), argv,
+        )
+        XwlLibc.exit_process(127i32)
+        return
+    }
+    let _ = XwlLibc.close(wl1)
+    let _ = XwlLibc.close(wm0)
+    let _ = XwlLibc.close(d1)
+    wl1 = -1i32
+    wm0 = -1i32
+    d1 = -1i32
+    xwh_free(arena)
+    hostfield_set_Xwl_pid(xwl, xwh_i32_bits(pid))
+    hostfield_set_Xwl_started(xwl, 1u64)
+    hostfield_set_Xwl_wm_fd(xwl, xwh_i32_bits(wm1))
+    xwh_displayfd_set(xwl, 0, d0)
+    xwh_displayfd_set(xwl, 1, -1i32)
+    let evloop = hostfield_get_WmwlHost_loop(h)
+    let src = WlServerDirect.event_loop_add_fd(
+        evloop, d0, XWH_WL_EVENT_READABLE, XwlSymbols.displayfd_cb().raw(), h,
+    )
+    hostfield_set_Xwl_displayfd_src(xwl, src)
+    if src == 0u64 {
+        xwh_stop_impl(h, true)
+        return
+    }
+}
+
+fn xwh_listen_cb_impl(_fd: i32, _mask: u32, data: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if data == 0u64 { return 0i32 }
+    let h = data
+    let xwl = xwh_xwl_of(h)
+    if hostfield_get_Xwl_started(xwl).to_u32() == 0u32 {
+        xwh_start_impl(h)
+    }
+    0i32
+}
+
+fn xwh_xcb_cb_impl(_fd: i32, _mask: u32, data: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if data != 0u64 { xwh_xcb_dispatch(data) }
+    0i32
+}
+
+fn xwh_init_impl(h: u64) -> i32 needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if h == 0u64 { return 0i32 }
+    let xwl = xwh_xwl_of(h)
+    if hostfield_get_Xwl_inited(xwl).to_u32() != 0u32 { return 1i32 }
+    hostfield_set_Xwl_inited(xwl, 1u64)
+    let _ = xwh_state_ensure()
+    xwh_clip_store(xwl, XwlClipboardState.empty())
+    if !xwh_reserve_display(h) { return 0i32 }
+    let lc = xwh_listen_count(xwl)
+    let evloop = hostfield_get_WmwlHost_loop(h)
+    let i: i32 = 0i32
+    while i < lc {
+        let fd = xwh_listen_fd_get(xwl, i)
+        let src = WlServerDirect.event_loop_add_fd(
+            evloop, fd, XWH_WL_EVENT_READABLE, XwlSymbols.listen_cb().raw(), h,
+        )
+        xwh_listen_src_set(xwl, i, src)
+        i += 1i32
+    }
+    1i32
+}
+
+fn xwh_shutdown_impl(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    if h == 0u64 {
+        xwh_state_free()
+        return
+    }
+    let xwl = xwh_xwl_of(h)
+    if hostfield_get_Xwl_inited(xwl).to_u32() == 0u32 {
+        xwh_state_free()
+        return
+    }
+    if hostfield_get_Xwl_started(xwl).to_u32() != 0u32 {
+        xwh_stop_impl(h, false)
+    }
+    let lc = xwh_listen_count(xwl)
+    let i: i32 = 0i32
+    while i < lc {
+        let src = xwh_listen_src_get(xwl, i)
+        if src != 0u64 {
+            let _ = WlServerDirect.event_source_remove(src)
+            xwh_listen_src_set(xwl, i, 0u64)
+        }
+        i += 1i32
+    }
+    xwh_release_display(h)
+    xwh_sel_data_clear(h)
+    hostfield_set_Xwl_inited(xwl, 0u64)
+    xwh_state_free()
+}
+
+// ---------------------------------------------------------------------------
+// XWM connection setup and EWMH root/client properties
+// ---------------------------------------------------------------------------
+
+fn xwh_atom_name_cstr(index: u64) -> std.ffi.CStr {
+    match index {
+        0u64 => c"WM_PROTOCOLS",
+        1u64 => c"WM_DELETE_WINDOW",
+        2u64 => c"WM_STATE",
+        3u64 => c"WM_CHANGE_STATE",
+        4u64 => c"WM_TAKE_FOCUS",
+        5u64 => c"WM_NAME",
+        6u64 => c"_NET_WM_NAME",
+        7u64 => c"UTF8_STRING",
+        8u64 => c"WM_CLASS",
+        9u64 => c"WM_TRANSIENT_FOR",
+        10u64 => c"WM_NORMAL_HINTS",
+        11u64 => c"WM_HINTS",
+        12u64 => c"_NET_WM_WINDOW_TYPE",
+        13u64 => c"_NET_WM_STATE",
+        14u64 => c"_NET_WM_STATE_FULLSCREEN",
+        15u64 => c"_NET_WM_STATE_MAXIMIZED_VERT",
+        16u64 => c"_NET_WM_STATE_MAXIMIZED_HORZ",
+        17u64 => c"_NET_WM_STATE_HIDDEN",
+        18u64 => c"_NET_ACTIVE_WINDOW",
+        19u64 => c"_NET_CLOSE_WINDOW",
+        20u64 => c"_WL_SURFACE_ID",
+        21u64 => c"_NET_WM_PID",
+        22u64 => c"_NET_WM_DESKTOP",
+        23u64 => c"CLIPBOARD",
+        24u64 => c"TARGETS",
+        25u64 => c"TIMESTAMP",
+        26u64 => c"TEXT",
+        27u64 => c"INCR",
+        28u64 => c"_INSTANTWM_SELECTION",
+        29u64 => c"WM_S0",
+        30u64 => c"WL_SURFACE_SERIAL",
+        31u64 => c"_NET_SUPPORTED",
+        32u64 => c"_NET_SUPPORTING_WM_CHECK",
+        33u64 => c"_NET_NUMBER_OF_DESKTOPS",
+        34u64 => c"_NET_CURRENT_DESKTOP",
+        35u64 => c"_NET_DESKTOP_NAMES",
+        36u64 => c"_NET_DESKTOP_VIEWPORT",
+        37u64 => c"_NET_DESKTOP_GEOMETRY",
+        38u64 => c"_NET_WORKAREA",
+        39u64 => c"_NET_CLIENT_LIST",
+        40u64 => c"_NET_CLIENT_INFO",
+        41u64 => c"_NET_WM_STATE_MODAL",
+        42u64 => c"_NET_SYSTEM_TRAY_S0",
+        43u64 => c"_NET_SYSTEM_TRAY_OPCODE",
+        44u64 => c"_NET_SYSTEM_TRAY_ORIENTATION",
+        45u64 => c"_NET_WM_WINDOW_TYPE_DIALOG",
+        46u64 => c"_NET_STARTUP_ID",
+        47u64 => c"_NET_WM_MOVERESIZE",
+        _ => c"",
+    }
+}
+
+fn xwh_ewmh_write(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    let root = hostfield_get_Xwl_root(xwl).to_u32()
+    if conn == 0u64 || root == 0u32 ||
+        hostfield_get_Xwl_ewmh_valid(xwl).to_u32() == 0u32 {
+        return
+    }
+    let count = hostfield_get_Xwl_ewmh_desktop_count(xwl).to_u32()
+    xwh_change_property_u32_one(
+        conn, root, xwh_atom(xwl, XWL_A_NET_NUMBER_OF_DESKTOPS),
+        XWH_ATOM_CARDINAL, count,
+    )
+    let current = hostfield_get_Xwl_ewmh_current_desktop(xwl).to_u32()
+    xwh_change_property_u32_one(
+        conn, root, xwh_atom(xwl, XWL_A_NET_CURRENT_DESKTOP),
+        XWH_ATOM_CARDINAL, current,
+    )
+    let names_len = hostfield_get_Xwl_ewmh_names_len(xwl)
+    xwh_change_property_u8_many(
+        conn, root, xwh_atom(xwl, XWL_A_NET_DESKTOP_NAMES),
+        xwh_atom(xwl, XWL_A_UTF8_STRING), names_len.to_u32(),
+        hostfield_addr_Xwl_ewmh_names(xwl),
+    )
+    let viewport: [u32; 512] = [0u32; 512]
+    let viewport_desktops = if count > XWH_EWMH_DESKTOPS_MAX {
+        XWH_EWMH_DESKTOPS_MAX
+    } else {
+        count
+    }
+    let _ = XcbDirect.change_property_u32(
+        conn, XWH_PROP_MODE_REPLACE, root,
+        xwh_atom(xwl, XWL_A_NET_DESKTOP_VIEWPORT), XWH_ATOM_CARDINAL,
+        32u8, viewport_desktops * 2u32, viewport,
+    )
+    let geometry: [u32; 2] = [
+        hostfield_get_Xwl_ewmh_desktop_w(xwl).to_u32(),
+        hostfield_get_Xwl_ewmh_desktop_h(xwl).to_u32(),
+    ]
+    let _ = XcbDirect.change_property_u32(
+        conn, XWH_PROP_MODE_REPLACE, root,
+        xwh_atom(xwl, XWL_A_NET_DESKTOP_GEOMETRY), XWH_ATOM_CARDINAL,
+        32u8, 2u32, geometry,
+    )
+    let wa_count = hostfield_get_Xwl_ewmh_workarea_count(xwl)
+    xwh_change_property_u32_many(
+        conn, root, xwh_atom(xwl, XWL_A_NET_WORKAREA), XWH_ATOM_CARDINAL,
+        wa_count.to_u32(), hostfield_addr_Xwl_ewmh_workareas(xwl),
+    )
+    let client_list: [u32; 512] = [0u32; 512]
+    let client_n: u32 = 0u32
+    let clients_base = hostfield_addr_Xwl_ewmh_clients(xwl)
+    let clients_count = hostfield_get_Xwl_ewmh_client_count(xwl)
+    let i: u64 = 0u64
+    while i < clients_count {
+        let rec = clients_base + i * XWH_EWMH_CLIENT_STRIDE
+        let win = hostfield_get_WmwlEwmhClient_win(rec).to_u32()
+        let w = xwh_win_by_id_raw(h, win)
+        if w != 0u64 && xwh_policy_load(w).managed != 0u32 {
+            if client_n < 512u32 {
+                client_list[client_n] = xwh_win_xid(w)
+                client_n += 1u32
+            }
+            let tags = hostfield_get_WmwlEwmhClient_tags(rec).to_u32()
+            let monitor = hostfield_get_WmwlEwmhClient_monitor_num(rec).to_u32()
+            let info: [u32; 2] = [tags, monitor]
+            let _ = XcbDirect.change_property_u32(
+                conn, XWH_PROP_MODE_REPLACE, xwh_win_xid(w),
+                xwh_atom(xwl, XWL_A_NET_CLIENT_INFO), XWH_ATOM_CARDINAL,
+                32u8, 2u32, info,
+            )
+            let desktop = hostfield_get_WmwlEwmhClient_desktop(rec).to_u32()
+            xwh_change_property_u32_one(
+                conn, xwh_win_xid(w), xwh_atom(xwl, XWL_A_NET_WM_DESKTOP),
+                XWH_ATOM_CARDINAL, desktop,
+            )
+        }
+        i += 1u64
+    }
+    let _ = XcbDirect.change_property_u32(
+        conn, XWH_PROP_MODE_REPLACE, root,
+        xwh_atom(xwl, XWL_A_NET_CLIENT_LIST), XWH_ATOM_WINDOW,
+        32u8, client_n, client_list,
+    )
+    let active_win = hostfield_get_Xwl_ewmh_active_window(xwl).to_u32()
+    let active = xwh_win_by_id_raw(h, active_win)
+    if active != 0u64 && xwh_policy_load(active).managed != 0u32 {
+        xwh_change_property_u32_one(
+            conn, root, xwh_atom(xwl, XWL_A_NET_ACTIVE_WINDOW),
+            XWH_ATOM_WINDOW, xwh_win_xid(active),
+        )
+    } else {
+        let _ = XcbDirect.delete_property(
+            conn, root, xwh_atom(xwl, XWL_A_NET_ACTIVE_WINDOW),
+        )
+    }
+}
+
+fn xwh_ewmh_setup_root(h: u64) needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    let root = hostfield_get_Xwl_root(xwl).to_u32()
+    if conn == 0u64 || root == 0u32 { return }
+    let check = XcbDirect.generate_id(conn)
+    hostfield_set_Xwl_wm_check_window(xwl, check.to_u64())
+    let dummy: [u32; 1] = [0u32]
+    let _ = XcbDirect.create_window(
+        conn, 0u8, check, root, 0i32, 0i32, 1u16, 1u16, 0u16,
+        XWH_WINDOW_CLASS_INPUT_OUTPUT, XWH_COPY_FROM_PARENT, 0u32, dummy,
+    )
+    xwh_change_property_u32_one(
+        conn, check, xwh_atom(xwl, XWL_A_NET_SUPPORTING_WM_CHECK),
+        XWH_ATOM_WINDOW, check,
+    )
+    let wm_name: [u8; 9] = [
+        105u8, 110u8, 115u8, 116u8, 97u8, 110u8, 116u8, 119u8, 109u8,
+    ]
+    let _ = XcbDirect.change_property_u8(
+        conn, XWH_PROP_MODE_REPLACE, check,
+        xwh_atom(xwl, XWL_A_NET_WM_NAME), xwh_atom(xwl, XWL_A_UTF8_STRING),
+        8u8, 9u32, wm_name,
+    )
+    xwh_change_property_u32_one(
+        conn, root, xwh_atom(xwl, XWL_A_NET_SUPPORTING_WM_CHECK),
+        XWH_ATOM_WINDOW, check,
+    )
+    let supported: [u32; 24] = [
+        xwh_atom(xwl, XWL_A_NET_ACTIVE_WINDOW),
+        xwh_atom(xwl, XWL_A_NET_SUPPORTED),
+        xwh_atom(xwl, XWL_A_NET_SYSTEM_TRAY_S0),
+        xwh_atom(xwl, XWL_A_NET_SYSTEM_TRAY_OPCODE),
+        xwh_atom(xwl, XWL_A_NET_SYSTEM_TRAY_ORIENTATION),
+        xwh_atom(xwl, XWL_A_NET_WM_NAME),
+        xwh_atom(xwl, XWL_A_NET_WM_STATE),
+        xwh_atom(xwl, XWL_A_NET_SUPPORTING_WM_CHECK),
+        xwh_atom(xwl, XWL_A_NET_WM_STATE_FULLSCREEN),
+        xwh_atom(xwl, XWL_A_NET_WM_STATE_MODAL),
+        xwh_atom(xwl, XWL_A_NET_WM_STATE_MAXIMIZED_VERT),
+        xwh_atom(xwl, XWL_A_NET_WM_STATE_MAXIMIZED_HORZ),
+        xwh_atom(xwl, XWL_A_NET_WM_WINDOW_TYPE),
+        xwh_atom(xwl, XWL_A_NET_WM_WINDOW_TYPE_DIALOG),
+        xwh_atom(xwl, XWL_A_NET_CLIENT_LIST),
+        xwh_atom(xwl, XWL_A_NET_CLIENT_INFO),
+        xwh_atom(xwl, XWL_A_NET_NUMBER_OF_DESKTOPS),
+        xwh_atom(xwl, XWL_A_NET_CURRENT_DESKTOP),
+        xwh_atom(xwl, XWL_A_NET_DESKTOP_NAMES),
+        xwh_atom(xwl, XWL_A_NET_DESKTOP_VIEWPORT),
+        xwh_atom(xwl, XWL_A_NET_DESKTOP_GEOMETRY),
+        xwh_atom(xwl, XWL_A_NET_WORKAREA),
+        xwh_atom(xwl, XWL_A_NET_WM_DESKTOP),
+        xwh_atom(xwl, XWL_A_NET_WM_MOVERESIZE),
+    ]
+    let _ = XcbDirect.change_property_u32(
+        conn, XWH_PROP_MODE_REPLACE, root,
+        xwh_atom(xwl, XWL_A_NET_SUPPORTED), XWH_ATOM_ATOM,
+        32u8, 24u32, supported,
+    )
+    let _ = XcbDirect.delete_property(
+        conn, root, xwh_atom(xwl, XWL_A_NET_CLIENT_LIST),
+    )
+    let _ = XcbDirect.delete_property(
+        conn, root, xwh_atom(xwl, XWL_A_NET_CLIENT_INFO),
+    )
+    let _ = XcbDirect.delete_property(
+        conn, root, xwh_atom(xwl, XWL_A_NET_ACTIVE_WINDOW),
+    )
+    xwh_ewmh_write(h)
+}
+
+fn xwh_setup_conn_impl(h: u64) -> bool needs {
+    WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+} {
+    let xwl = xwh_xwl_of(h)
+    let conn = hostfield_get_Xwl_conn(xwl)
+    if conn == 0u64 { return false }
+    let setup = XcbDirect.get_setup(conn)
+    let it = XcbDirect.setup_roots_iterator(setup)
+    if it.data == 0u64 { return false }
+    let screen: XwhScreen = xwh_load_u64_any<XwhScreen>(it.data)
+    hostfield_set_Xwl_root(xwl, screen.root.to_u64())
+    let raw = xwh_state_ensure()
+    if raw != 0u64 {
+        let st = xwh_state_at(raw)
+        let next = XwlHostState {
+            shell_impl: st.shell_impl,
+            surface_impl: st.surface_impl,
+            hook_override_focus: st.hook_override_focus,
+            hook_net_wm_state: st.hook_net_wm_state,
+            hook_wm_state_step: st.hook_wm_state_step,
+            hook_props_flags: st.hook_props_flags,
+            modal_atom: 0u32,
+            pad: st.pad,
+        }
+        xwh_state_put(raw, next)
+    }
+    let i: u64 = 0u64
+    while i < XWL_A_COUNT {
+        let name = xwh_atom_name_cstr(i)
+        let name_ptr = std.ffi.CStr.as_ptr(name)
+        let name_len = std.ffi.CStr.len(name)
+        let cookie = XcbDirect.intern_atom(
+            conn, 0u8, name_len.to_u16(), name_ptr,
+        )
+        let reply = XcbDirect.intern_atom_reply(conn, cookie, 0u64)
+        if reply == 0u64 { return false }
+        let rep: XwhInternAtomReply = xwh_load_u64_any<XwhInternAtomReply>(reply)
+        xwh_atom_set(xwl, i, rep.atom)
+        xwh_free(reply)
+        i += 1u64
+    }
+    let modal = xwh_atom(xwl, XWL_A_NET_WM_STATE_MODAL)
+    let raw2 = xwh_state_raw()
+    if raw2 != 0u64 {
+        let st = xwh_state_at(raw2)
+        let next = XwlHostState {
+            shell_impl: st.shell_impl,
+            surface_impl: st.surface_impl,
+            hook_override_focus: st.hook_override_focus,
+            hook_net_wm_state: st.hook_net_wm_state,
+            hook_wm_state_step: st.hook_wm_state_step,
+            hook_props_flags: st.hook_props_flags,
+            modal_atom: modal,
+            pad: st.pad,
+        }
+        xwh_state_put(raw2, next)
+    }
+    let root = hostfield_get_Xwl_root(xwl).to_u32()
+    let mask = XWH_EVENT_MASK_SUBSTRUCTURE_REDIRECT
+        | XWH_EVENT_MASK_SUBSTRUCTURE_NOTIFY
+        | XWH_EVENT_MASK_PROPERTY_CHANGE
+        | XWH_EVENT_MASK_FOCUS_CHANGE
+    xwh_change_window_mask(conn, root, mask)
+    let ac = XcbDirect.get_window_attributes(conn, root)
+    let ar = XcbDirect.get_window_attributes_reply(conn, ac, 0u64)
+    let ok = false
+    if ar != 0u64 {
+        let attrs: XwhGetWindowAttributesReply =
+            xwh_load_u64_any<XwhGetWindowAttributesReply>(ar)
+        ok = (attrs.your_event_mask & XWH_EVENT_MASK_SUBSTRUCTURE_REDIRECT) != 0u32
+        xwh_free(ar)
+    }
+    if !ok { return false }
+    let sel_window = XcbDirect.generate_id(conn)
+    hostfield_set_Xwl_sel_window(xwl, sel_window.to_u64())
+    let ov: [u32; 1] = [1u32]
+    let _ = XcbDirect.create_window(
+        conn, 0u8, sel_window, root, -10i32, -10i32, 1u16, 1u16, 0u16,
+        XWH_WINDOW_CLASS_INPUT_ONLY, XWH_COPY_FROM_PARENT,
+        XWH_CW_OVERRIDE_REDIRECT, ov,
+    )
+    hostfield_set_Xwl_sel_prop(
+        xwl, xwh_atom(xwl, XWL_A_INSTANTWM_SELECTION).to_u64(),
+    )
+    xwh_ewmh_setup_root(h)
+    let _ = XcbDirect.set_selection_owner(
+        conn, sel_window, xwh_atom(xwl, XWL_A_WM_S0), XWH_XCB_CURRENT_TIME,
+    )
+    let ext = XcbDirect.get_extension_data(
+        conn, XcbDirect.composite_id().raw(),
+    )
+    if ext != 0u64 {
+        let er: XwhQueryExtensionReply =
+            xwh_load_u64_any<XwhQueryExtensionReply>(ext)
+        if er.present != 0u8 {
+            let _ = XcbDirect.composite_redirect_subwindows(
+                conn, root, XWH_COMPOSITE_REDIRECT_MANUAL,
+            )
+        }
+    }
+    let _ = XcbDirect.flush(conn)
+    let tc = XcbDirect.query_tree(conn, root)
+    let tr = XcbDirect.query_tree_reply(conn, tc, 0u64)
+    if tr != 0u64 { xwh_free(tr) }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// xwayland-shell-v1 host callbacks and v1 bind
+// ---------------------------------------------------------------------------
+
+@c_fn("wmwl_xwl_host_surface_destroyed")
+pub fn xwh_host_surface_destroyed(res: WireResource) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        let res_raw = wire_resource_identity(res)
+        if hostfield_get_WmwlSurface_xwl_surface_res(s) == res_raw {
+            hostfield_set_WmwlSurface_xwl_surface_res(s, 0u64)
+        }
+    }
+}
+}
+
+@c_fn("wmwl_xwl_host_surface_set_serial")
+pub fn xwh_host_surface_set_serial(
+    _client: WireClient, res: WireResource, serial_lo: u32, serial_hi: u32,
+) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        let s = WlServerDirect.resource_get_user_data(res)
+        if s == 0u64 { return }
+        let next = xwl_surface_set_serial_transition(
+            xwh_assoc_load(s), serial_lo, serial_hi,
+        )
+        xwh_assoc_store(s, next)
+    }
+}
+}
+
+@c_fn("wmwl_xwl_host_shell_get_surface")
+pub fn xwh_host_shell_get_surface(
+    client: WireClient, _res: WireResource, id: u32, surface_raw: u64,
+) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        let s = if surface_raw != 0u64 {
+            WlServerDirect.resource_get_user_data(wire_resource_of(surface_raw))
+        } else {
+            0u64
+        }
+        let iface = WlServerDirect.xwayland_surface_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(client, iface, 1i32, id)
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        if s != 0u64 {
+            hostfield_set_WmwlSurface_xwl_surface_res(s, r_raw)
+        }
+        let raw = xwh_tables_ensure()
+        if raw == 0u64 { return }
+        let st = xwh_state_at(raw)
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw), st.surface_impl, s,
+            XwlSymbols.surface_destroyed().raw(),
+        )
+    }
+}
+}
+
+@c_fn("xwayland_shell_bind")
+pub fn xwayland_shell_bind_host(
+    client: WireClient, _data: u64, version: u32, id: u32,
+) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        let raw = xwh_tables_ensure()
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let st = xwh_state_at(raw)
+        let iface = WlServerDirect.xwayland_shell_v1_interface().raw()
+        let r_raw = WlServerDirect.resource_create(
+            client, iface, version.to_i32(), id,
+        )
+        if r_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        WlServerDirect.resource_set_implementation(
+            wire_resource_of(r_raw), st.shell_impl, 0u64, 0u64,
+        )
+    }
+}
+}
+
+// ---------------------------------------------------------------------------
+// xcb / event loop / launcher callbacks
+// ---------------------------------------------------------------------------
+
+@c_fn("wmwl_xwl_host_xcb_cb")
+pub fn xwh_host_xcb_cb(fd: i32, mask: u32, data: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        xwh_xcb_cb_impl(fd, mask, data)
+    }
+}
+}
+
+@c_fn("wmwl_xwl_host_displayfd_cb")
+pub fn xwh_host_displayfd_cb(fd: i32, mask: u32, data: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        xwh_displayfd_cb_impl(fd, mask, data)
+    }
+}
+}
+
+@c_fn("wmwl_xwl_host_listen_cb")
+pub fn xwh_host_listen_cb(fd: i32, mask: u32, data: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } { xwh_listen_cb_impl(fd, mask, data) }
+}
+}
+
+@c_fn("wmwl_xwl_host_sel_timer_cb")
+pub fn xwh_host_sel_timer_cb(data: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if data == 0u64 { return 0i32 }
+        xwh_sel_timer_cb_impl(data)
+    }
+}
+}
+
+// ---------------------------------------------------------------------------
+// Public C ABI entry points (legacy wayland_host.h prototypes)
+// ---------------------------------------------------------------------------
+
+@c_fn("xwl_win_by_id")
+pub fn xwl_win_by_id_host(h: u64, id: u32) -> u64 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } { xwh_win_by_id_raw(h, id) }
+}
+}
+
+@c_fn("xwl_surface_gone")
+pub fn xwl_surface_gone_host(h: u64, s: u64) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h == 0u64 { return }
+        let kbd = xwh_host_xwl_kbd_id(h)
+        let matches = s != 0u64 && kbd == xwh_surface_id(s)
+        let acts = if matches {
+            XWL_OVERLAY_ACT_CLEAR_KBD | XWL_OVERLAY_ACT_KBD_UPDATE
+        } else {
+            XWL_OVERLAY_ACT_NONE
+        }
+        if (acts & XWL_OVERLAY_ACT_CLEAR_KBD) != 0u32 {
+            xwh_host_xwl_kbd_id_set(h, 0u32)
+            if (acts & XWL_OVERLAY_ACT_KBD_UPDATE) != 0u32 {
+                XwlCHost.keyboard_focus_update(h)
+            }
+        }
+        let xwl = xwh_xwl_of(h)
+        let count = xwh_win_count(xwl)
+        let i: i32 = 0i32
+        while i < count {
+            let w = xwh_win_at(xwl, i.to_u32())
+            if xwh_win_surface(w) == s {
+                hostfield_set_XwlWindow_surface(w, 0u64)
+                let next = xwl_surface_detach_transition(xwh_policy_load(w))
+                xwh_policy_store(w, next)
+            }
+            i += 1i32
+        }
+    }
+}
+}
+
+@c_fn("xwl_surface_serial_committed")
+pub fn xwl_surface_serial_committed_host(h: u64, s: u64) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h == 0u64 || s == 0u64 { return }
+        let assoc = xwh_assoc_load(s)
+        if !xwl_surface_has_serial(assoc) { return }
+        let xwl = xwh_xwl_of(h)
+        let count = xwh_win_count(xwl)
+        let i: i32 = 0i32
+        while i < count {
+            let w = xwh_win_at(xwl, i.to_u32())
+            if xwh_win_surface(w) == 0u64 {
+                let p = xwh_policy_load(w)
+                if xwl_serial_match(assoc, p.serial, p.serial_valid) {
+                    xwh_apply_surface_association(h, w, s)
+                    return
+                }
+            }
+            i += 1i32
+        }
+    }
+}
+}
+
+@c_fn("xwl_set_input_focus")
+pub fn xwl_set_input_focus_host(h: u64, xid: u32) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h != 0u64 { xwh_set_input_focus(h, xid) }
+    }
+}
+}
+
+@c_fn("xwl_process_pending")
+pub fn xwl_process_pending_host(h: u64) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h != 0u64 { xwh_process_pending_impl(h) }
+    }
+}
+}
+
+@c_fn("xwl_selection_notify_wayland")
+pub fn xwl_selection_notify_wayland_host(h: u64, cleared: i32) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h == 0u64 { return }
+        let xwl = xwh_xwl_of(h)
+        let clip = xwh_clip_load(xwl)
+        let (next, _acts) = xwl_clipboard_notify_wayland_transition(
+            clip, cleared != 0i32,
+        )
+        xwh_clip_store(xwl, next)
+    }
+}
+}
+
+@c_fn("xwl_configure_win")
+pub fn xwl_configure_win_host(
+    h: u64, w: u64, x: i32, y: i32, width: i32, height: i32,
+) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h == 0u64 || w == 0u64 { return 0i32 }
+        hostfield_set_XwlWindow_x(w, xwh_i32_bits(x))
+        hostfield_set_XwlWindow_y(w, xwh_i32_bits(y))
+        if width > 0i32 { hostfield_set_XwlWindow_w(w, xwh_i32_bits(width)) }
+        if height > 0i32 { hostfield_set_XwlWindow_h(w, xwh_i32_bits(height)) }
+        xwh_surface_place_fields(h, w)
+        xwh_configure_x_window(h, w)
+        1i32
+    }
+}
+}
+
+@c_fn("xwl_map_win")
+pub fn xwl_map_win_host(h: u64, w: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h == 0u64 || w == 0u64 { return 0i32 }
+        let xwl = xwh_xwl_of(h)
+        if hostfield_get_Xwl_conn(xwl) == 0u64 { return 0i32 }
+        let (next, actions) = xwl_map_transition(xwh_policy_load(w))
+        xwh_policy_store(w, next)
+        xwh_apply_window_actions(h, w, actions)
+        1i32
+    }
+}
+}
+
+@c_fn("xwl_unmap_win")
+pub fn xwl_unmap_win_host(h: u64, w: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h == 0u64 || w == 0u64 { return 0i32 }
+        let xwl = xwh_xwl_of(h)
+        if hostfield_get_Xwl_conn(xwl) == 0u64 { return 0i32 }
+        let (next, actions) = xwl_unmap_transition(xwh_policy_load(w))
+        xwh_policy_store(w, next)
+        xwh_apply_window_actions(h, w, actions)
+        1i32
+    }
+}
+}
+
+@c_fn("xwl_raise_win")
+pub fn xwl_raise_win_host(h: u64, w: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h == 0u64 || w == 0u64 { return 0i32 }
+        let s = xwh_win_surface(w)
+        if s != 0u64 && hostfield_get_WmwlSurface_in_stack(s).to_u32() != 0u32 {
+            let link = hostfield_addr_WmwlSurface_link_stack(s)
+            WlServerDirect.list_remove(link)
+            WlServerDirect.list_insert(xwh_host_stack(h), link)
+        }
+        let xwl = xwh_xwl_of(h)
+        let conn = hostfield_get_Xwl_conn(xwl)
+        if conn != 0u64 {
+            let above: [u32; 1] = [XWH_STACK_MODE_ABOVE]
+            let _ = XcbDirect.configure_window(
+                conn, xwh_win_xid(w), XWH_CONFIG_WINDOW_STACK_MODE, above,
+            )
+            let _ = XcbDirect.flush(conn)
+        }
+        XwlCHost.mark_dirty(h)
+        1i32
+    }
+}
+}
+
+@c_fn("xwl_focus_win")
+pub fn xwl_focus_win_host(h: u64, w: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h == 0u64 || w == 0u64 { return 0i32 }
+        xwh_focus_win_impl(h, w)
+    }
+}
+}
+
+@c_fn("xwl_kill_win")
+pub fn xwl_kill_win_host(h: u64, w: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h == 0u64 || w == 0u64 { return 0i32 }
+        let xwl = xwh_xwl_of(h)
+        let conn = hostfield_get_Xwl_conn(xwl)
+        if conn == 0u64 { return 0i32 }
+        let _ = XcbDirect.kill_client(conn, xwh_win_xid(w))
+        let _ = XcbDirect.flush(conn)
+        1i32
+    }
+}
+}
+
+@c_fn("xwl_close_win")
+pub fn xwl_close_win_host(h: u64, w: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h == 0u64 || w == 0u64 { return 0i32 }
+        let xwl = xwh_xwl_of(h)
+        let conn = hostfield_get_Xwl_conn(xwl)
+        if conn == 0u64 { return 0i32 }
+        let ev = XwhClientMessageEvent {
+            response_type: XWH_XCB_CLIENT_MESSAGE,
+            format: 32u8,
+            sequence: 0u16,
+            window: xwh_win_xid(w),
+            kind: xwh_atom(xwl, XWL_A_WM_PROTOCOLS),
+            data32: [0u32, 0u32, 0u32, 0u32, 0u32],
+        }
+        ev.data32[0] = xwh_atom(xwl, XWL_A_WM_DELETE_WINDOW)
+        ev.data32[1] = XWH_XCB_CURRENT_TIME
+        let _ = XcbDirect.send_event_client_message(
+            conn, 0u8, xwh_win_xid(w), XWH_EVENT_MASK_NO_EVENT, mut ev,
+        )
+        let _ = XcbDirect.flush(conn)
+        1i32
+    }
+}
+}
+
+@c_fn("xwl_set_fullscreen_win")
+pub fn xwl_set_fullscreen_win_host(h: u64, w: u64, on: i32) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h == 0u64 || w == 0u64 { return 0i32 }
+        let xwl = xwh_xwl_of(h)
+        let p = xwh_policy_load(w)
+        p.state_fullscreen = if on != 0i32 { 1u32 } else { 0u32 }
+        xwh_policy_store(w, p)
+        xwh_net_wm_state_update(
+            h, w, xwh_atom(xwl, XWL_A_NET_WM_STATE_FULLSCREEN), on != 0i32,
+        )
+        1i32
+    }
+}
+}
+
+@c_fn("xwl_set_maximized_win")
+pub fn xwl_set_maximized_win_host(
+    h: u64, w: u64, vert: i32, horz: i32,
+) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h == 0u64 || w == 0u64 { return 0i32 }
+        let xwl = xwh_xwl_of(h)
+        let p = xwh_policy_load(w)
+        p.state_max_v = if vert != 0i32 { 1u32 } else { 0u32 }
+        p.state_max_h = if horz != 0i32 { 1u32 } else { 0u32 }
+        xwh_policy_store(w, p)
+        xwh_net_wm_state_update(
+            h, w, xwh_atom(xwl, XWL_A_NET_WM_STATE_MAXIMIZED_VERT),
+            vert != 0i32,
+        )
+        xwh_net_wm_state_update(
+            h, w, xwh_atom(xwl, XWL_A_NET_WM_STATE_MAXIMIZED_HORZ),
+            horz != 0i32,
+        )
+        1i32
+    }
+}
+}
+
+@c_fn("xwl_set_border_win")
+pub fn xwl_set_border_win_host(
+    h: u64, w: u64, width: i32, argb: u32,
+) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h == 0u64 || w == 0u64 { return 0i32 }
+        let s = xwh_win_surface(w)
+        if s == 0u64 { return 0i32 }
+        hostfield_set_WmwlSurface_border_w(s, xwh_i32_bits(width))
+        hostfield_set_WmwlSurface_border_argb(s, argb.to_u64())
+        xwh_surface_place_fields(h, w)
+        1i32
+    }
+}
+}
+
+@c_fn("xwl_read_props_win")
+pub fn xwl_read_props_win_host(h: u64, w: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        if h == 0u64 || w == 0u64 || out == 0u64 { return 0i32 }
+        let props = WmwlProps.zero()
+        props.win = xwh_win_id(w)
+        let parent_xid = hostfield_get_XwlWindow_parent_xid(w).to_u32()
+        let parent = if parent_xid != 0u32 {
+            xwh_win_by_xid(h, parent_xid)
+        } else {
+            0u64
+        }
+        props.parent = xwl_parent_id(
+            parent_xid, parent != 0u64,
+            if parent != 0u64 { xwh_win_id(parent) } else { 0u32 },
+        )
+        props.x = xwh_u64_to_i32(hostfield_get_XwlWindow_x(w))
+        props.y = xwh_u64_to_i32(hostfield_get_XwlWindow_y(w))
+        props.w = xwh_u64_to_i32(hostfield_get_XwlWindow_w(w))
+        props.h = xwh_u64_to_i32(hostfield_get_XwlWindow_h(w))
+        props.min_w = xwh_u64_to_i32(hostfield_get_XwlWindow_min_w(w))
+        props.min_h = xwh_u64_to_i32(hostfield_get_XwlWindow_min_h(w))
+        props.max_w = xwh_u64_to_i32(hostfield_get_XwlWindow_max_w(w))
+        props.max_h = xwh_u64_to_i32(hostfield_get_XwlWindow_max_h(w))
+        let p = xwh_policy_load(w)
+        let s = xwh_win_surface(w)
+        let activated = s != 0u64 &&
+            hostfield_get_WmwlSurface_state_activated(s).to_u32() != 0u32
+        props.flags |= xwl_assemble_props_flags(
+            p.mapped != 0u32, p.map_requested != 0u32,
+            p.state_fullscreen != 0u32, p.state_max_v != 0u32,
+            p.state_max_h != 0u32, parent_xid != 0u32,
+            activated, p.has_desktop_hint != 0u32,
+        )
+        if p.has_desktop_hint != 0u32 {
+            props.desktop_hint = p.desktop_hint
+        }
+        props.pid = hostfield_get_XwlWindow_pid(w).to_u32()
+        let title_src = hostfield_addr_XwlWindow_title(w)
+        let app_src = hostfield_addr_XwlWindow_app_id(w)
+        let startup_src = hostfield_addr_XwlWindow_startup_id(w)
+        let i: u64 = 0u64
+        while i < 255u64 {
+            let b = xwh_read_u8(title_src + i)
+            if b == 0u8 { break }
+            props.title[i] = b
+            i += 1u64
+        }
+        i = 0u64
+        while i < 127u64 {
+            let b = xwh_read_u8(app_src + i)
+            if b == 0u8 { break }
+            props.app_id[i] = b
+            i += 1u64
+        }
+        i = 0u64
+        while i < 255u64 {
+            let b = xwh_read_u8(startup_src + i)
+            if b == 0u8 { break }
+            props.startup_id[i] = b
+            i += 1u64
+        }
+        std.ffi.MutPtr.from_raw<WmwlProps>(out).write(props)
+        1i32
+    }
+}
+}
+
+@c_fn("wmwl_x11_display")
+pub fn wmwl_x11_display_host(handle: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        let h = XwlCHost.host_of(handle)
+        if h == 0u64 { return -1i32 }
+        let xwl = xwh_xwl_of(h)
+        if hostfield_get_Xwl_available(xwl).to_u32() == 0u32 { return -1i32 }
+        xwh_u64_to_i32(hostfield_get_Xwl_display_number(xwl))
+    }
+}
+}
+
+@c_fn("wmwl_x11_ready")
+pub fn wmwl_x11_ready_host(handle: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        let h = XwlCHost.host_of(handle)
+        if h == 0u64 { return 0i32 }
+        let xwl = xwh_xwl_of(h)
+        if hostfield_get_Xwl_ready(xwl).to_u32() != 0u32 { 1i32 } else { 0i32 }
+    }
+}
+}
+
+@c_fn("wmwl_x11_start")
+pub fn wmwl_x11_start_host(handle: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        let h = XwlCHost.host_of(handle)
+        if h == 0u64 { return 0i32 }
+        let xwl = xwh_xwl_of(h)
+        if hostfield_get_Xwl_available(xwl).to_u32() == 0u32 { return 0i32 }
+        xwh_start_impl(h)
+        1i32
+    }
+}
+}
+
+@c_fn("wmwl_x11_stop")
+pub fn wmwl_x11_stop_host(handle: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        let h = XwlCHost.host_of(handle)
+        if h == 0u64 { return 0i32 }
+        xwh_stop_impl(h, false)
+        1i32
+    }
+}
+}
+
+@c_fn("wmwl_xwl_sync_ewmh")
+pub fn wmwl_xwl_sync_ewmh_host(
+    handle: u64, desktop_count: u32, current_desktop: u32,
+    names: u64, names_len_in: u64,
+    desktop_w: u32, desktop_h: u32,
+    workareas: u64, workareas_len_in: u64,
+    clients: u64, clients_len_in: u64,
+    active_window: u32,
+) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        let h = XwlCHost.host_of(handle)
+        if h == 0u64 { return 0i32 }
+        let xwl = xwh_xwl_of(h)
+        if hostfield_get_Xwl_available(xwl).to_u32() == 0u32 { return 0i32 }
+        hostfield_set_Xwl_ewmh_desktop_count(xwl, desktop_count.to_u64())
+        hostfield_set_Xwl_ewmh_current_desktop(xwl, current_desktop.to_u64())
+        hostfield_set_Xwl_ewmh_desktop_w(xwl, desktop_w.to_u64())
+        hostfield_set_Xwl_ewmh_desktop_h(xwl, desktop_h.to_u64())
+        hostfield_set_Xwl_ewmh_active_window(xwl, active_window.to_u64())
+        let names_len = if names_len_in > XWH_EWMH_NAMES_MAX {
+            XWH_EWMH_NAMES_MAX
+        } else {
+            names_len_in
+        }
+        if names != 0u64 && names_len > 0u64 {
+            xwh_copy_bytes(
+                hostfield_addr_Xwl_ewmh_names(xwl), names, names_len,
+            )
+        }
+        hostfield_set_Xwl_ewmh_names_len(xwl, names_len)
+        let wa_cap = XWH_EWMH_DESKTOPS_MAX.to_u64() * 4u64
+        let wa_len = if workareas_len_in > wa_cap {
+            wa_cap
+        } else {
+            workareas_len_in
+        }
+        if workareas != 0u64 && wa_len > 0u64 {
+            xwh_copy_bytes(
+                hostfield_addr_Xwl_ewmh_workareas(xwl), workareas,
+                wa_len * 4u64,
+            )
+        }
+        hostfield_set_Xwl_ewmh_workarea_count(xwl, wa_len)
+        let cl_len = if clients_len_in > XWH_EWMH_CLIENTS_MAX.to_u64() {
+            XWH_EWMH_CLIENTS_MAX.to_u64()
+        } else {
+            clients_len_in
+        }
+        if clients != 0u64 && cl_len > 0u64 {
+            xwh_copy_bytes(
+                hostfield_addr_Xwl_ewmh_clients(xwl), clients,
+                cl_len * XWH_EWMH_CLIENT_STRIDE,
+            )
+        }
+        hostfield_set_Xwl_ewmh_client_count(xwl, cl_len)
+        hostfield_set_Xwl_ewmh_valid(xwl, 1u64)
+        let conn = hostfield_get_Xwl_conn(xwl)
+        let root = hostfield_get_Xwl_root(xwl).to_u32()
+        if conn != 0u64 && root != 0u32 {
+            xwh_ewmh_write(h)
+            let _ = XcbDirect.flush(conn)
+        }
+        1i32
+    }
+}
+}
+
+@c_fn("wmwl_xwl_set_modal_atom")
+pub fn wmwl_xwl_set_modal_atom_host(handle: u64, win: u32, modal: i32) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        let h = XwlCHost.host_of(handle)
+        if h == 0u64 { return 0i32 }
+        let xwl = xwh_xwl_of(h)
+        if hostfield_get_Xwl_conn(xwl) == 0u64 { return 0i32 }
+        let w = xwh_win_by_id_raw(h, win)
+        if w == 0u64 { return 0i32 }
+        let atom = xwh_atom(xwl, XWL_A_NET_WM_STATE_MODAL)
+        if atom == XWH_ATOM_NONE { return 0i32 }
+        xwh_net_wm_state_update(h, w, atom, modal != 0i32)
+        1i32
+    }
+}
+}
+
+@c_fn("wmwl_set_xwayland_hooks")
+pub fn wmwl_set_xwayland_hooks_host(
+    override_focus: u64, net_wm_state: u64, wm_state_step: u64,
+    props_flags: u64,
+) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        let raw = xwh_state_ensure()
+        if raw == 0u64 { return }
+        let st = xwh_state_at(raw)
+        let next = XwlHostState {
+            shell_impl: st.shell_impl,
+            surface_impl: st.surface_impl,
+            hook_override_focus: override_focus,
+            hook_net_wm_state: net_wm_state,
+            hook_wm_state_step: wm_state_step,
+            hook_props_flags: props_flags,
+            modal_atom: st.modal_atom,
+            pad: st.pad,
+        }
+        xwh_state_put(raw, next)
+    }
+}
+}
+
+@c_fn("xwl_init")
+pub fn xwl_init_host(h: u64) -> i32 {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        xwh_init_impl(h)
+    }
+}
+}
+
+@c_fn("xwl_shutdown")
+pub fn xwl_shutdown_host(h: u64) {
+    provide { std.Unsafe } {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, HostFieldAccessors, XwlCHost, XwlSymbols, XwlPolicyRaw, XwlIndirect, XwlLibc, XcbDirect, std.Unsafe,
+    } {
+        xwh_shutdown_impl(h)
+    }
+}
+}
+
