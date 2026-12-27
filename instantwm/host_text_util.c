@@ -17,74 +17,27 @@ size_t host_utf8_next(const uint8_t *s, size_t len, size_t at, uint32_t *cp) {
         if (cp != NULL) *cp = 0xFFFD;
         return 1;
     }
-    uint8_t b = s[at];
-    if (b < 0x80) {
-        *cp = b;
-        return 1;
-    }
-    size_t need = 0;
-    uint32_t v = 0;
-    uint32_t min = 0;
-    if ((b & 0xE0) == 0xC0) {
-        need = 1;
-        v = b & 0x1F;
-        min = 0x80;
-    } else if ((b & 0xF0) == 0xE0) {
-        need = 2;
-        v = b & 0x0F;
-        min = 0x800;
-    } else if ((b & 0xF8) == 0xF0) {
-        need = 3;
-        v = b & 0x07;
-        min = 0x10000;
-    } else {
-        *cp = 0xFFFD;
-        return 1;
-    }
-    if (at + need >= len) {
-        *cp = 0xFFFD;
-        return 1;
-    }
-    for (size_t i = 1; i <= need; i++) {
-        uint8_t c = s[at + i];
-        if ((c & 0xC0) != 0x80) {
-            *cp = 0xFFFD;
-            return 1;
-        }
-        v = (v << 6) | (c & 0x3F);
-    }
-    /* Overlong forms, UTF-16 surrogates and out-of-range values are invalid. */
-    if (v < min || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF)) {
-        *cp = 0xFFFD;
-        return 1;
-    }
-    *cp = v;
-    return need + 1;
+    extern uint64_t wm_raster_scalar(const uint8_t *, size_t);
+    uint64_t decoded = wm_raster_scalar(s + at, len - at);
+    *cp = (uint32_t)decoded;
+    return decoded >> 32;
 }
 
 uint32_t host_role_for_cp(uint32_t cp) {
-    if ((cp >= 0xE000 && cp <= 0xF8FF) || (cp >= 0xF0000 && cp <= 0xFFFFD) ||
-        (cp >= 0x100000 && cp <= 0x10FFFD) || (cp >= 0x23FB && cp <= 0x23FE) || cp == 0x2B58) {
-        return 1;
-    }
-    return 0;
+    extern uint32_t wm_raster_role(uint32_t);
+    return wm_raster_role(cp);
 }
 
 int host_nomatch_contains(const uint32_t *cps, int count, uint32_t cp) {
     if (cps == NULL || count <= 0) return 0;
-    for (int i = 0; i < count; i++) {
-        if (cps[i] == cp) return 1;
-    }
-    return 0;
+    extern int32_t wm_raster_contains(const uint32_t *, size_t, uint32_t);
+    return wm_raster_contains(cps, (size_t)count, cp);
 }
 
 void host_nomatch_add(uint32_t *cps, int *count, int cap, uint32_t cp) {
     if (cps == NULL || count == NULL || cap <= 0) return;
-    if (*count >= cap) {
-        memmove(cps, cps + 1, sizeof(uint32_t) * (size_t)(cap - 1));
-        *count = cap - 1;
-    }
-    cps[(*count)++] = cp;
+    extern int32_t wm_raster_add(uint32_t *, size_t, int32_t, uint32_t);
+    *count = wm_raster_add(cps, (size_t)cap, *count, cp);
 }
 
 const char *cstr_arg(const uint8_t *data, size_t len, char *buf, size_t cap) {
