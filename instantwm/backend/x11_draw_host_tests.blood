@@ -1,0 +1,123 @@
+namespace instantwm
+
+// ABI/layout assertions for the Blood-owned X11 drawing host mirrors of
+// x11_host.h records and the Xft/Fc/XRender/Xlib records it accesses through
+// std.Unsafe. The C side pins the same bounds with _Static_assert in
+// x11_host.h, so a mismatch fails on both sides of the ABI.
+test "x11 draw host layouts match the C ABI mirrors" {
+    assert std.mem.size_of<X11RenderColor>() == 8u64
+    assert std.mem.size_of<WmFontMirror>() == 40u64
+    assert std.mem.size_of<WmHostAtomMirror>() == 68u64
+    assert std.mem.size_of<WmHostCursorMirror>() == 16u64
+    assert std.mem.size_of<X11DrawWmHostMirror>() == 10728u64
+    assert std.mem.size_of<XftFontMirror>() == 32u64
+    assert std.mem.size_of<XGlyphInfoMirror>() == 12u64
+    assert std.mem.size_of<XftColorMirror>() == 16u64
+    assert std.mem.size_of<XImageMirror>() == 136u64
+    assert std.mem.size_of<X11XftResultBox>() == 4u64
+    assert std.mem.size_of<X11DrawState>() == 1584u64
+}
+
+extern service X11DrawTestHook {
+    fn draw_policy(handle: u64) -> i32 = "wm_x11_test_draw_policy"
+    fn release_fonts() = "release_fonts"
+    fn release_draw() = "release_draw"
+}
+
+// Native lifecycle check: fonts/surface allocate the C-heap state slot,
+// font-only teardown frees it when no draw surface remains, and the full
+// release_draw/wm_close path leaves the slot clear for the next connection.
+@tag("integration")
+test "x11 draw host slot tracks resources and clears on teardown" {
+    provide { XcbHost, X11DrawTestHook, BloodGlobals, std.Unsafe } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return } // no DISPLAY: run under Xvfb to exercise
+        assert blood_slot_read(BLOOD_SLOT_X11_DRAW) == 0u64
+        // Font-only state is allocated by loading faces and freed by
+        // release_fonts when no draw surface exists.
+        assert XcbHost.fonts_load(
+            b"DejaVu Sans Mono", 140i32, b"DejaVu Sans", 160i32,
+        ) > 0i32
+        assert blood_slot_read(BLOOD_SLOT_X11_DRAW) != 0u64
+        X11DrawTestHook.release_fonts()
+        assert blood_slot_read(BLOOD_SLOT_X11_DRAW) == 0u64
+
+        assert XcbHost.fonts_load(
+            b"DejaVu Sans Mono", 140i32, b"DejaVu Sans", 160i32,
+        ) > 0i32
+        let win = XcbHost.create_overlay_window(0i32, 0i32, 64i32, 32i32, 0u32)
+        assert win != 0u64
+        assert XcbHost.draw_begin(win, 64i32, 32i32) == 1
+        assert blood_slot_read(BLOOD_SLOT_X11_DRAW) != 0u64
+        // Releasing fonts while the surface is still live keeps the state.
+        assert XcbHost.fonts_load(b"", 0i32, b"", 0i32) == 0i32
+        assert blood_slot_read(BLOOD_SLOT_X11_DRAW) != 0u64
+        // Releasing the surface with no fonts left frees and clears the slot.
+        X11DrawTestHook.release_draw()
+        assert blood_slot_read(BLOOD_SLOT_X11_DRAW) == 0u64
+        assert XcbHost.kill(win) == 1
+        XcbHost.close(h)
+        assert blood_slot_read(BLOOD_SLOT_X11_DRAW) == 0u64
+    }
+}
+
+// Native fallback/metrics/draw lifecycle check: missing icon coverage uses the
+// fontconfig fallback/nomatch cache, invalid UTF-8 measures per byte, an
+// unknown family substitutes through fontconfig, empty families release all
+// faces, and resizing/failed begin leave the scratch surface usable.
+@tag("integration")
+test "x11 draw host fallback metrics and surface lifecycle" {
+    provide { XcbHost } {
+        let h = XcbHost.open(b"")
+        if h == 0u64 { return } // no DISPLAY: run under Xvfb to exercise
+        defer { XcbHost.close(h) }
+        assert XcbHost.fonts_load(
+            b"DejaVu Sans Mono", 140i32, b"DejaVu Sans", 160i32,
+        ) > 0i32
+        assert XcbHost.text_width(b"", 0u32) == 0i32
+        let wA = XcbHost.text_width(b"A", 0u32)
+        assert wA > 0i32
+        let icon: [u8; 3] = [0xEEu8, 0x80u8, 0x80u8] // U+E000 (icon role)
+        let wi = XcbHost.text_width(icon, 0u32)
+        assert wi > 0i32
+        assert XcbHost.text_width(icon, 0u32) == wi
+        let emoji: [u8; 4] = [0xF0u8, 0x9Fu8, 0x98u8, 0x80u8] // U+1F600
+        assert XcbHost.text_width(emoji, 0u32) > 0i32
+        let bad: [u8; 3] = [0x41u8, 0xFFu8, 0x42u8]
+        assert XcbHost.text_width(bad, 0u32) > wA
+
+        // Unknown family substitutes through fontconfig; empty release zeroes.
+        assert XcbHost.fonts_load(b"NoSuchFamilyInstantWM", 130i32, b"", 0i32) >= 0i32
+        assert XcbHost.fonts_load(b"", 0i32, b"", 0i32) == 0i32
+        assert XcbHost.font_height(0u32) == 0i32
+        assert XcbHost.font_ascent(0u32) == 0i32
+        assert XcbHost.text_width(b"A", 0u32) == 0i32
+
+        assert XcbHost.fonts_load(
+            b"DejaVu Sans Mono", 140i32, b"DejaVu Sans", 160i32,
+        ) > 0i32
+        let win = XcbHost.create_overlay_window(0i32, 0i32, 64i32, 32i32, 0u32)
+        assert win != 0u64
+        defer { let _ = XcbHost.kill(win) }
+        assert XcbHost.draw_begin(win, 64i32, 32i32) == 1
+        assert XcbHost.draw_rect(0i32, 0i32, 64i32, 32i32, 0xFF000000u32) == 1
+        assert XcbHost.draw_text(
+            2i32, 20i32, icon, 0xFFFFFFFFu32, 0u32, 0i32,
+        ) == wi
+        assert XcbHost.draw_text(
+            2i32, 20i32, icon, 0xFFFFFFFFu32, 0u32, 1i32,
+        ) == 0i32
+        // Resize the scratch surface and draw again.
+        assert XcbHost.draw_begin(win, 32i32, 16i32) == 1
+        assert XcbHost.draw_rect(0i32, 0i32, 32i32, 16i32, 0xFF223344u32) == 1
+        assert XcbHost.draw_present(win) == 1
+        // A failed begin leaves the previous surface intact.
+        assert XcbHost.draw_begin(win, 0i32, 16i32) == 0i32
+        assert XcbHost.draw_rect(0i32, 0i32, 32i32, 16i32, 0xFF445566u32) == 1
+        assert XcbHost.draw_text(
+            1i32, 12i32, b"ok", 0xFFFFFFFFu32, 0u32, 0i32,
+        ) > 0i32
+        assert XcbHost.draw_present(win) == 1
+        assert XcbHost.error_count(h) == 0u32
+    }
+}

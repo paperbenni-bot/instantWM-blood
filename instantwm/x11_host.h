@@ -35,7 +35,9 @@
  *   backend/x11_core_host.blood    host state, connection lifecycle, error handling, atom cache, event pump
  *   backend/x11_window_host.blood  window management requests, properties, focus, message sends, cursors, selections
  *   x11_input.c   keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2
- *   x11_draw.c    Xft fonts, text measurement, drawing surface, rect/text/image drawing, graphics release
+ *   backend/x11_input_host.blood keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2
+ *   backend/x11_draw_host.blood  Xft fonts, text measurement, drawing surface, rect/text/image drawing, release
+ *   backend/x11_randr_host.blood RandR outputs/modes and CRTC configuration
  *   x11_tray.c    XEmbed tray window/selection helpers and message slice forms
  *   (RandR outputs/modes/CRTC configuration is the Blood host backend/x11_randr_host.blood,
  *    exporting the same wm_* C ABI symbols declared below.)
@@ -288,7 +290,7 @@ typedef struct WmHost {
 WmHost *wm_x11_host_ptr(void);
 #define g_host (*wm_x11_host_ptr())
 
-/* Layout contract with the @repr(C) mirrors in backend/x11_core_host.blood. */
+/* Layout contract with the @repr(C) mirrors in the Blood X11 hosts. */
 _Static_assert(sizeof(WmHost) == 10728, "WmHost layout");
 _Static_assert(offsetof(WmHost, conn) == 8, "WmHost.conn offset");
 _Static_assert(offsetof(WmHost, screen) == 24, "WmHost.screen offset");
@@ -296,10 +298,16 @@ _Static_assert(offsetof(WmHost, root) == 32, "WmHost.root offset");
 _Static_assert(offsetof(WmHost, dpy) == 40, "WmHost.dpy offset");
 _Static_assert(offsetof(WmHost, visual) == 56, "WmHost.visual offset");
 _Static_assert(offsetof(WmHost, colormap) == 64, "WmHost.colormap offset");
-_Static_assert(offsetof(WmHost, atoms) == 76, "WmHost.atoms offset");
-_Static_assert(offsetof(WmHost, atom_count) == 8780, "WmHost.atom_count offset");
-_Static_assert(offsetof(WmHost, keysyms) == 8792, "WmHost.keysyms offset");
-_Static_assert(offsetof(WmHost, fonts) == 8880, "WmHost.fonts offset");
+_Static_assert(sizeof(WmFont) == 40, "WmFont layout");
+_Static_assert(offsetof(WmFont, xfont) == 0, "WmFont.xfont offset");
+_Static_assert(offsetof(WmFont, pattern) == 8, "WmFont.pattern offset");
+_Static_assert(offsetof(WmFont, owns_pattern) == 16, "WmFont.owns_pattern offset");
+_Static_assert(offsetof(WmFont, role) == 20, "WmFont.role offset");
+_Static_assert(offsetof(WmFont, ascent) == 24, "WmFont.ascent offset");
+_Static_assert(offsetof(WmFont, descent) == 28, "WmFont.descent offset");
+_Static_assert(offsetof(WmFont, height) == 32, "WmFont.height offset");
+_Static_assert(offsetof(WmHost, xscreen) == 48, "WmHost.xscreen offset");
+_Static_assert(offsetof(WmHost, depth) == 72, "WmHost.depth offset");
 _Static_assert(offsetof(WmHost, cursors) == 10464, "WmHost.cursors offset");
 _Static_assert(offsetof(WmHost, cursor_count) == 10720, "WmHost.cursor_count offset");
 _Static_assert(offsetof(WmHost, open) == 0, "WmHost.open offset");
@@ -328,6 +336,27 @@ _Static_assert(sizeof(xcb_input_xi_query_version_reply_t) == 32, "xcb xi query v
 _Static_assert(offsetof(xcb_input_xi_query_version_reply_t, major_version) == 8, "xcb xi version major offset");
 _Static_assert(offsetof(xcb_input_xi_query_version_reply_t, minor_version) == 10, "xcb xi version minor offset");
 _Static_assert(sizeof(xcb_input_event_mask_t) == 4, "xcb_input_event_mask_t layout");
+_Static_assert(offsetof(WmHost, font_count) == 10160, "WmHost.font_count offset");
+_Static_assert(offsetof(WmHost, nomatches) == 10164, "WmHost.nomatches offset");
+_Static_assert(offsetof(WmHost, nomatch_count) == 10420, "WmHost.nomatch_count offset");
+_Static_assert(offsetof(WmHost, drawable) == 10424, "WmHost.drawable offset");
+_Static_assert(offsetof(WmHost, gc) == 10432, "WmHost.gc offset");
+_Static_assert(offsetof(WmHost, xft_draw) == 10440, "WmHost.xft_draw offset");
+_Static_assert(offsetof(WmHost, draw_w) == 10448, "WmHost.draw_w offset");
+_Static_assert(offsetof(WmHost, draw_h) == 10452, "WmHost.draw_h offset");
+_Static_assert(offsetof(WmHost, draw_target) == 10456, "WmHost.draw_target offset");
+_Static_assert(sizeof(XftFont) == 32, "XftFont layout");
+_Static_assert(offsetof(XftFont, ascent) == 0, "XftFont.ascent offset");
+_Static_assert(offsetof(XftFont, descent) == 4, "XftFont.descent offset");
+_Static_assert(offsetof(XftFont, height) == 8, "XftFont.height offset");
+_Static_assert(sizeof(XftColor) == 16, "XftColor layout");
+_Static_assert(sizeof(XGlyphInfo) == 12, "XGlyphInfo layout");
+_Static_assert(offsetof(XGlyphInfo, xOff) == 8, "XGlyphInfo.xOff offset");
+_Static_assert(sizeof(XRenderColor) == 8, "XRenderColor layout");
+_Static_assert(sizeof(XImage) == 136, "XImage layout");
+_Static_assert(offsetof(XImage, red_mask) == 56, "XImage.red_mask offset");
+_Static_assert(offsetof(XImage, green_mask) == 64, "XImage.green_mask offset");
+_Static_assert(offsetof(XImage, blue_mask) == 72, "XImage.blue_mask offset");
 
 /* ------------------------------------------------------------------------- */
 /* Cross-module prototypes                                                    */
@@ -445,7 +474,7 @@ int32_t wm_xi_select_window_motion(uint64_t win);
 /* Release Blood-owned input state and free the keysym array (wm_close). */
 void wm_x11_input_teardown(void);
 
-/* --- x11_draw.c: Xft fonts, text measurement, drawing surface, rect/text/image drawing, graphics release --- */
+/* --- backend/x11_draw_host.blood: Xft fonts, text measurement, drawing surface, rect/text/image drawing, release --- */
 void release_draw(void);
 void release_fonts(void);
 int32_t wm_fonts_load(const uint8_t *text_family, size_t text_family_len, int32_t text_size_x10, const uint8_t *icon_family, size_t icon_family_len, int32_t icon_size_x10);
