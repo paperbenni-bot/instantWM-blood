@@ -42,6 +42,100 @@ extern uint64_t wmwl_constraint_step(uint32_t phase, uint32_t lifetime, uint32_t
 extern int32_t wmwl_constraint_region_clamp(const WmwlRegionRect *rects, size_t count,
                                             ConstraintPoint *point);
 
+/* Shared input-host policy exports (backend/input_host_policy.blood). */
+#define INPUT_CONSTRAINT_TARGET_LOCK 0u
+#define INPUT_CONSTRAINT_TARGET_POPUP 1u
+#define INPUT_CONSTRAINT_TARGET_FOCUS 2u
+#define INPUT_CONSTRAINT_GATE_DENY 0u
+#define INPUT_CONSTRAINT_GATE_DIRECT 1u
+#define INPUT_CONSTRAINT_GATE_WARP 2u
+#define INPUT_CONSTRAINT_REGION_ACT_NONE 0u
+#define INPUT_CONSTRAINT_REGION_ACT_CLEAR 1u
+#define INPUT_CONSTRAINT_REGION_ACT_PENDING 2u
+#define INPUT_CONSTRAINT_REGION_ACT_LATCHED 3u
+#define INPUT_INHIBIT_ALLOW 1u
+#define INPUT_INHIBIT_ERROR 2u
+
+extern uint32_t wmwl_constraint_target_route(uint32_t locked, uint32_t popup_active);
+extern uint32_t wmwl_constraint_region_contains(uint32_t has_region, int32_t confine_count,
+                                                uint32_t in_any_rect);
+extern uint32_t wmwl_constraint_activation_gate(uint32_t phase, uint32_t has_surface,
+                                                uint32_t target_matches, uint32_t pointer_focused,
+                                                uint32_t has_region, int32_t confine_count,
+                                                uint32_t point_in_region, uint32_t allow_warp);
+extern uint32_t wmwl_constraint_still_active(uint32_t target_matches, uint32_t pointer_focused,
+                                             uint32_t has_region, int32_t confine_count,
+                                             uint32_t in_any_rect);
+extern uint32_t wmwl_constraint_filter_allow_warp(uint32_t locked);
+
+typedef struct ConstraintRegionState {
+    int32_t has_region, confine_count, region_pending;
+    int32_t pending_has_region, pending_count;
+} ConstraintRegionState;
+_Static_assert(sizeof(ConstraintRegionState) == 20, "ConstraintRegionState layout");
+extern uint32_t wmwl_constraint_region_set(ConstraintRegionState *state,
+                                           uint32_t region_present, int32_t copied_count);
+extern uint32_t wmwl_constraint_region_commit(ConstraintRegionState *state);
+extern void wmwl_constraint_region_surface_gone(ConstraintRegionState *state);
+
+extern uint32_t wmwl_relative_pointer_eligible(uint32_t ptr_alive, uint32_t focused_live);
+typedef struct PointerWarpPlan {
+    uint32_t allowed;
+    int32_t x, y;
+} PointerWarpPlan;
+_Static_assert(sizeof(PointerWarpPlan) == 12, "PointerWarpPlan layout");
+extern void wmwl_pointer_warp_plan(uint32_t focused, uint32_t serial_matches,
+                                   uint32_t locked, int32_t sx, int32_t sy,
+                                   int32_t origin_x, int32_t origin_y,
+                                   int32_t width, int32_t height, PointerWarpPlan *out);
+
+extern uint32_t wmwl_inhibitor_request_allowed(uint32_t surface_live, int32_t current_count);
+extern uint32_t wmwl_inhibitor_destroy_release(uint32_t surface_live, int32_t current_count);
+extern uint32_t wmwl_input_key_pressed(uint32_t state);
+extern uint32_t wmwl_input_button_pressed(uint32_t state);
+extern uint32_t wmwl_virtual_keyboard_keymap_valid(uint32_t format, uint32_t size);
+typedef struct VirtualPointerPoint {
+    uint32_t allowed;
+    double x, y;
+} VirtualPointerPoint;
+_Static_assert(sizeof(VirtualPointerPoint) == 24, "VirtualPointerPoint layout");
+extern void wmwl_virtual_pointer_absolute(uint32_t x, uint32_t y, uint32_t x_extent,
+                                          uint32_t y_extent, int32_t width, int32_t height,
+                                          VirtualPointerPoint *out);
+
+extern void wmwl_axis_batch_clear(WmwlAxisBatch *b);
+extern void wmwl_axis_batch_add(WmwlAxisBatch *b, uint32_t axis, double amount);
+extern void wmwl_axis_batch_set_source(WmwlAxisBatch *b, uint32_t source);
+extern void wmwl_axis_batch_set_stop(WmwlAxisBatch *b, uint32_t axis, uint32_t time);
+extern void wmwl_axis_batch_set_discrete(WmwlAxisBatch *b, uint32_t axis, int32_t discrete);
+extern void wmwl_axis_batch_set_value120(WmwlAxisBatch *b, uint32_t axis, int32_t value120);
+extern void wmwl_axis_batch_set_relative(WmwlAxisBatch *b, uint32_t axis, uint32_t direction);
+extern void wmwl_axis_vptr_set_axis(WmwlAxisBatch *b, uint32_t axis, double amount);
+extern void wmwl_axis_vptr_set_discrete(WmwlAxisBatch *b, uint32_t axis, double amount,
+                                        int32_t discrete);
+extern double wmwl_scroll_factor_from_x10000(int32_t factor_x10000);
+typedef struct AxisDeliveryPlan {
+    double wheel_delta;
+    double amount[2];
+    uint32_t active, any_axis, any_stop, send_source, source, send_frame;
+    uint32_t emit_axis[2];
+    int32_t v120[2];
+    int32_t discrete[2];
+    uint32_t send_v120[2];
+    uint32_t send_discrete[2];
+    uint32_t send_stop[2];
+    uint32_t send_relative[2];
+    uint32_t relative[2];
+    uint32_t send_axis[2];
+} AxisDeliveryPlan;
+_Static_assert(sizeof(AxisDeliveryPlan) == 120, "AxisDeliveryPlan layout");
+extern void wmwl_axis_delivery_plan(const WmwlAxisBatch *b, uint32_t version,
+                                    double factor, AxisDeliveryPlan *out);
+extern uint32_t wmwl_axis_wheel_button(double delta, uint32_t locked, uint32_t popup_active,
+                                       uint32_t drag_active, uint32_t surface_hit);
+
+_Static_assert(sizeof(WmwlAxisBatch) == 112, "WmwlAxisBatch layout");
+
 /* ------------------------------------------------------------------------- */
 /* Region helpers (wl_region rectangle lists live in wayland_surface.c)      */
 /* ------------------------------------------------------------------------- */
@@ -112,8 +206,11 @@ static void constraints_list_init(void) {
 /* The host's lock/confine state is queried from the focused surface, so the
  * WM and the event path agree even when a constraint client is destroyed. */
 static WmwlSurface *constraint_target(WmwlHost *h) {
-    if (h->session_lock != NULL) return h->lock_focus;
-    if (h->popup_grab != NULL) return h->popup_grab;
+    uint32_t route = wmwl_constraint_target_route(
+        h->session_lock != NULL ? 1u : 0u,
+        h->popup_grab != NULL ? 1u : 0u);
+    if (route == INPUT_CONSTRAINT_TARGET_LOCK) return h->lock_focus;
+    if (route == INPUT_CONSTRAINT_TARGET_POPUP) return h->popup_grab;
     return h->focused;
 }
 
@@ -131,10 +228,8 @@ static void constraint_surface_origin(WmwlConstraint *c, double *ox, double *oy)
     *oy = (double)(c->surface->sy - surface_geo_y(c->surface));
 }
 
-static int constraint_point_in_region(WmwlConstraint *c, double px, double py) {
-    if (c == NULL || c->surface == NULL) return 0;
-    if (!c->has_region) return 1;
-    if (c->confine_count <= 0) return 0;
+static int constraint_point_in_any_rect(WmwlConstraint *c, double px, double py) {
+    if (c == NULL || c->surface == NULL || c->confine_count <= 0) return 0;
     double ox, oy;
     constraint_surface_origin(c, &ox, &oy);
     int32_t lx = (int32_t)(px - ox);
@@ -143,6 +238,14 @@ static int constraint_point_in_region(WmwlConstraint *c, double px, double py) {
         if (point_in_rect(lx, ly, c->confine_rects[i])) return 1;
     }
     return 0;
+}
+
+static int constraint_point_in_region(WmwlConstraint *c, double px, double py) {
+    if (c == NULL || c->surface == NULL) return 0;
+    int in_any = constraint_point_in_any_rect(c, px, py);
+    return wmwl_constraint_region_contains(
+        c->has_region != 0 ? 1u : 0u, c->confine_count,
+        in_any != 0 ? 1u : 0u) != 0u;
 }
 
 static void constraint_apply_actions(WmwlHost *h, WmwlConstraint *c, uint32_t actions) {
@@ -177,16 +280,21 @@ static void constraint_deactivate(WmwlHost *h, WmwlConstraint *c, int emit_event
 
 static int constraint_activate_at(WmwlHost *h, WmwlConstraint *c,
                                   double px, double py, int allow_warp) {
-    if (h == NULL || c == NULL || c->phase != CONSTRAINT_INACTIVE ||
-        c->surface == NULL) return 0;
-    if (constraint_target(h) != c->surface) return 0;
-    if (!constraint_pointer_focused(h, c->surface)) return 0;
-    if (!constraint_point_in_region(c, px, py)) {
+    if (h == NULL || c == NULL) return 0;
+    int point_in_region = constraint_point_in_region(c, px, py);
+    uint32_t gate = wmwl_constraint_activation_gate(
+        c->phase, c->surface != NULL ? 1u : 0u,
+        c->surface != NULL && constraint_target(h) == c->surface ? 1u : 0u,
+        c->surface != NULL && constraint_pointer_focused(h, c->surface) ? 1u : 0u,
+        c->has_region != 0 ? 1u : 0u, c->confine_count,
+        point_in_region != 0 ? 1u : 0u, allow_warp != 0 ? 1u : 0u);
+    if (gate == INPUT_CONSTRAINT_GATE_DENY) return 0;
+    if (gate == INPUT_CONSTRAINT_GATE_WARP) {
         /* The protocol lets the compositor warp the pointer into the region
          * to activate a confinement. Locks require containment without a
          * synthetic jump: a lock region only activates once the pointer is
          * actually inside it. */
-        if (!allow_warp || !c->has_region || c->confine_count <= 0) return 0;
+        if (!c->has_region || c->confine_count <= 0) return 0;
         double ox, oy;
         constraint_surface_origin(c, &ox, &oy);
         int32_t lx = (int32_t)(px - ox);
@@ -229,9 +337,12 @@ static void constraints_sync(WmwlHost *h) {
         if (c->host != h) continue;
         if (c->surface == NULL) continue;
         if (c->phase == CONSTRAINT_ACTIVE) {
-            int still = constraint_target(h) == c->surface
-                && constraint_pointer_focused(h, c->surface)
-                && constraint_point_in_region(c, h->pointer_x, h->pointer_y);
+            int in_any = constraint_point_in_any_rect(c, h->pointer_x, h->pointer_y);
+            int still = wmwl_constraint_still_active(
+                constraint_target(h) == c->surface ? 1u : 0u,
+                constraint_pointer_focused(h, c->surface) ? 1u : 0u,
+                c->has_region != 0 ? 1u : 0u, c->confine_count,
+                in_any != 0 ? 1u : 0u) != 0u;
             if (!still) constraint_deactivate(h, c, 1);
         }
         if (c->phase == CONSTRAINT_INACTIVE) constraint_try_activate(h, c);
@@ -243,6 +354,22 @@ void pointer_constraint_focus_changed(WmwlHost *h) {
     constraints_sync(h);
 }
 
+static void constraint_region_load(const WmwlConstraint *c, ConstraintRegionState *out) {
+    out->has_region = (int32_t)c->has_region;
+    out->confine_count = (int32_t)c->confine_count;
+    out->region_pending = (int32_t)c->region_pending;
+    out->pending_has_region = (int32_t)c->pending_has_region;
+    out->pending_count = (int32_t)c->pending_count;
+}
+
+static void constraint_region_store(WmwlConstraint *c, const ConstraintRegionState *in) {
+    c->has_region = in->has_region;
+    c->confine_count = in->confine_count;
+    c->region_pending = in->region_pending;
+    c->pending_has_region = in->pending_has_region;
+    c->pending_count = in->pending_count;
+}
+
 /* Wayland surface commit: latch double-buffered set_region state. */
 void pointer_constraint_commit(WmwlSurface *s) {
     if (s == NULL) return;
@@ -250,9 +377,11 @@ void pointer_constraint_commit(WmwlSurface *s) {
     WmwlConstraint *c;
     wl_list_for_each(c, &g_constraints, link) {
         if (c->host != s->host || c->surface != s || !c->region_pending) continue;
-        c->region_pending = 0;
-        c->has_region = c->pending_has_region;
-        c->confine_count = c->pending_count;
+        ConstraintRegionState state;
+        constraint_region_load(c, &state);
+        uint32_t action = wmwl_constraint_region_commit(&state);
+        constraint_region_store(c, &state);
+        if (action != INPUT_CONSTRAINT_REGION_ACT_LATCHED) continue;
         for (int i = 0; i < 16; i++) c->confine_rects[i] = c->pending_rects[i];
         if (!c->locked) {
             s->confine_count = c->confine_count;
@@ -301,20 +430,22 @@ static void constraint_set_region(struct wl_client *client, struct wl_resource *
      * applied immediately as a compatibility exception: the adversarial
      * client regression calls set_region(NULL) without a following commit. */
     WmwlRegion *r = region_of(region);
-    if (region == NULL) {
-        c->has_region = 0;
-        c->confine_count = 0;
-        c->region_pending = 0;
+    ConstraintRegionState state;
+    constraint_region_load(c, &state);
+    int copied = 0;
+    if (region != NULL) {
+        copied = region_copy(r, c->pending_rects, 16);
+        for (int i = copied; i < 16; i++) c->pending_rects[i] = (WmwlRegionRect){0,0,0,0};
+    }
+    uint32_t action = wmwl_constraint_region_set(
+        &state, region != NULL ? 1u : 0u, copied);
+    constraint_region_store(c, &state);
+    if (action == INPUT_CONSTRAINT_REGION_ACT_CLEAR) {
         if (!c->locked) {
             c->surface->confine_count = 0;
         }
         mark_dirty(c->host);
-        return;
     }
-    c->region_pending = 1;
-    c->pending_has_region = 1;
-    c->pending_count = region_copy(r, c->pending_rects, 16);
-    for (int i = c->pending_count; i < 16; i++) c->pending_rects[i] = (WmwlRegionRect){0,0,0,0};
 }
 
 static const struct zwp_locked_pointer_v1_interface locked_pointer_impl = {
@@ -401,8 +532,11 @@ void pointer_constraint_surface_gone(WmwlSurface *s) {
         uint64_t step = wmwl_constraint_step(c->phase, c->lifetime, CONSTRAINT_EV_SURFACE_GONE);
         c->phase = (uint32_t)step;
         constraint_apply_actions(s->host, c, (uint32_t)(step >> 32u));
+        ConstraintRegionState state;
+        constraint_region_load(c, &state);
+        wmwl_constraint_region_surface_gone(&state);
+        constraint_region_store(c, &state);
         c->surface = NULL;
-        c->region_pending = 0;
     }
     s->lock_res = NULL;
     s->confine_res = NULL;
@@ -443,7 +577,9 @@ void pointer_constraints_filter(WmwlHost *h, double *x, double *y, int *locked) 
      * do not warp; confinement may warp inside its region. */
     wl_list_for_each(c, &g_constraints, link) {
         if (c->host != h || c->surface != target || c->phase != CONSTRAINT_INACTIVE) continue;
-        constraint_activate_at(h, c, *x, *y, c->locked ? 0 : 1);
+        int allow_warp = wmwl_constraint_filter_allow_warp(
+            c->locked != 0 ? 1u : 0u) != 0u ? 1 : 0;
+        constraint_activate_at(h, c, *x, *y, allow_warp);
     }
     wl_list_for_each(c, &g_constraints, link) {
         if (c->host != h || c->surface != target || c->phase != CONSTRAINT_ACTIVE) continue;
@@ -505,7 +641,10 @@ static const struct zwp_relative_pointer_manager_v1_interface relative_manager_i
 void relative_motion_send(WmwlHost *h, double dx, double dy) {
     WmwlRelativePointer *rp;
     wl_list_for_each(rp, &h->relative_pointers, link) {
-        if (rp->ptr == NULL || rp->ptr->focused == NULL) continue;
+        int focused_live = rp->ptr != NULL && rp->ptr->focused != NULL;
+        if (wmwl_relative_pointer_eligible(
+                rp->ptr != NULL ? 1u : 0u, focused_live ? 1u : 0u) == 0u)
+            continue;
         uint32_t t = now_ms();
         wl_fixed_t fdx = wl_fixed_from_double(dx);
         wl_fixed_t fdy = wl_fixed_from_double(dy);
@@ -535,22 +674,24 @@ static void warp_pointer_req(struct wl_client *client, struct wl_resource *res,
     WmwlPtr *p = wl_resource_get_user_data(pointer);
     if (h == NULL || s == NULL || p == NULL) return;
     /* Only the surface that has pointer focus accepts a warp, and only for the
-     * most recent pointer event (the serial check). */
+     * most recent pointer event (the serial check). Keep these early returns
+     * so a rejected request cannot trigger constraint synchronization. */
     if (p->focused != s) return;
     if (serial != h->last_pointer_serial && serial != h->last_key_serial) return;
-    if (pointer_lock_surface(h) != NULL) return;
+    int locked = pointer_lock_surface(h) != NULL;
     int32_t sx = wl_fixed_to_int(x), sy = wl_fixed_to_int(y);
-    double gx = (double)(sx + (s->sx - surface_geo_x(s)));
-    double gy = (double)(sy + (s->sy - surface_geo_y(s)));
-    if (gx < 0) gx = 0;
-    if (gy < 0) gy = 0;
-    if (gx > h->width - 1) gx = h->width - 1;
-    if (gy > h->height - 1) gy = h->height - 1;
-    h->pointer_x = gx;
-    h->pointer_y = gy;
+    PointerWarpPlan plan;
+    memset(&plan, 0, sizeof plan);
+    wmwl_pointer_warp_plan(
+        1u, 1u, locked ? 1u : 0u, sx, sy,
+        s->sx - surface_geo_x(s), s->sy - surface_geo_y(s),
+        h->width, h->height, &plan);
+    if (plan.allowed == 0u) return;
+    h->pointer_x = (double)plan.x;
+    h->pointer_y = (double)plan.y;
     WmwlEvent ev = event_new(WM_EVENT_MOTION, 0);
-    ev.x = (int32_t)gx;
-    ev.y = (int32_t)gy;
+    ev.x = plan.x;
+    ev.y = plan.y;
     push_event(h, ev);
     pointer_focus_update(h, 1);
     mark_dirty(h);
@@ -578,7 +719,9 @@ static void inhibitor_resource_destroy(struct wl_resource *res) {
     WmwlShortcutInhibitor *i = wl_resource_get_user_data(res);
     if (i == NULL) return;
     WmwlSurface *s = surface_by_id(&g_host, i->surface_id);
-    if (s != NULL && s->shortcuts_inhibited > 0) s->shortcuts_inhibited--;
+    if (s != NULL &&
+        wmwl_inhibitor_destroy_release(1u, s->shortcuts_inhibited) != 0u)
+        s->shortcuts_inhibited--;
     free(i);
 }
 
@@ -586,7 +729,8 @@ static void inhibit_manager_inhibit(struct wl_client *client, struct wl_resource
                                     uint32_t id, struct wl_resource *surface, struct wl_resource *seat) {
     (void)seat;
     WmwlSurface *s = wl_resource_get_user_data(surface);
-    if (s != NULL && s->shortcuts_inhibited > 0) {
+    if (wmwl_inhibitor_request_allowed(
+            s != NULL ? 1u : 0u, s != NULL ? s->shortcuts_inhibited : 0) == INPUT_INHIBIT_ERROR) {
         wl_resource_post_error(res, ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_ERROR_ALREADY_INHIBITED,
                                "shortcuts already inhibited for this surface");
         return;
@@ -621,7 +765,7 @@ static void vkbd_keymap(struct wl_client *client, struct wl_resource *res,
                         uint32_t format, int32_t fd, uint32_t size) {
     (void)client; (void)res;
     WmwlHost *h = &g_host;
-    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size == 0) { close(fd); return; }
+    if (wmwl_virtual_keyboard_keymap_valid(format, size) == 0u) { close(fd); return; }
     char *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (map == MAP_FAILED) return;
@@ -639,7 +783,7 @@ static void vkbd_keymap(struct wl_client *client, struct wl_resource *res,
 static void vkbd_key(struct wl_client *client, struct wl_resource *res,
                      uint32_t time, uint32_t key, uint32_t state) {
     (void)client; (void)res; (void)time;
-    host_key(&g_host, key, state == WL_KEYBOARD_KEY_STATE_PRESSED);
+    host_key(&g_host, key, wmwl_input_key_pressed(state) != 0u);
 }
 
 static void vkbd_modifiers(struct wl_client *client, struct wl_resource *res,
@@ -690,16 +834,17 @@ static void vptr_motion_absolute(struct wl_client *client, struct wl_resource *r
                                 uint32_t x_extent, uint32_t y_extent) {
     (void)client; (void)res; (void)time;
     WmwlHost *h = &g_host;
-    if (x_extent == 0 || y_extent == 0) return;
-    double px = (double)x / (double)x_extent * (double)(h->width > 0 ? h->width : 1);
-    double py = (double)y / (double)y_extent * (double)(h->height > 0 ? h->height : 1);
-    host_pointer_motion(h, px, py);
+    VirtualPointerPoint point;
+    memset(&point, 0, sizeof point);
+    wmwl_virtual_pointer_absolute(x, y, x_extent, y_extent, h->width, h->height, &point);
+    if (point.allowed == 0u) return;
+    host_pointer_motion(h, point.x, point.y);
 }
 
 static void vptr_button(struct wl_client *client, struct wl_resource *res,
                         uint32_t time, uint32_t button, uint32_t state) {
     (void)client; (void)res; (void)time;
-    host_pointer_button(&g_host, button, state == WL_POINTER_BUTTON_STATE_PRESSED);
+    host_pointer_button(&g_host, button, wmwl_input_button_pressed(state) != 0u);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -717,61 +862,37 @@ static void vptr_button(struct wl_client *client, struct wl_resource *res,
  */
 
 static void axis_batch_reset(WmwlAxisBatch *b) {
-    memset(b, 0, sizeof *b);
-}
-
-static int axis_valid(uint32_t axis) {
-    return axis == WL_POINTER_AXIS_VERTICAL_SCROLL
-        || axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL;
-}
-
-static int32_t axis_clamp_i32(double v) {
-    if (v > 2147483647.0) return 2147483647;
-    if (v < -2147483648.0) return (-2147483647 - 1);
-    return (int32_t)v;
+    wmwl_axis_batch_clear(b);
 }
 
 void host_axis_add(WmwlHost *h, uint32_t axis, wl_fixed_t value) {
-    if (h == NULL || !axis_valid(axis)) return;
-    WmwlAxisBatch *b = &h->host_axis;
-    b->has_axis[axis] = 1;
-    b->amount[axis] += wl_fixed_to_double(value);
-    b->active = 1;
+    if (h == NULL) return;
+    wmwl_axis_batch_add(&h->host_axis, axis, wl_fixed_to_double(value));
 }
 
 void host_axis_set_source(WmwlHost *h, uint32_t source) {
     if (h == NULL) return;
-    h->host_axis.has_source = 1;
-    h->host_axis.source = source;
+    wmwl_axis_batch_set_source(&h->host_axis, source);
 }
 
 void host_axis_set_stop(WmwlHost *h, uint32_t axis, uint32_t time) {
-    if (h == NULL || !axis_valid(axis)) return;
-    WmwlAxisBatch *b = &h->host_axis;
-    b->has_stop[axis] = 1;
-    b->stop_time[axis] = time;
-    b->active = 1;
+    if (h == NULL) return;
+    wmwl_axis_batch_set_stop(&h->host_axis, axis, time);
 }
 
 void host_axis_set_discrete(WmwlHost *h, uint32_t axis, int32_t discrete) {
-    if (h == NULL || !axis_valid(axis)) return;
-    WmwlAxisBatch *b = &h->host_axis;
-    b->has_discrete[axis] = 1;
-    b->discrete[axis] += discrete;
+    if (h == NULL) return;
+    wmwl_axis_batch_set_discrete(&h->host_axis, axis, discrete);
 }
 
 void host_axis_set_value120(WmwlHost *h, uint32_t axis, int32_t value120) {
-    if (h == NULL || !axis_valid(axis)) return;
-    WmwlAxisBatch *b = &h->host_axis;
-    b->has_v120[axis] = 1;
-    b->v120[axis] += value120;
+    if (h == NULL) return;
+    wmwl_axis_batch_set_value120(&h->host_axis, axis, value120);
 }
 
 void host_axis_set_relative(WmwlHost *h, uint32_t axis, uint32_t direction) {
-    if (h == NULL || !axis_valid(axis)) return;
-    WmwlAxisBatch *b = &h->host_axis;
-    b->has_relative[axis] = 1;
-    b->relative[axis] = direction;
+    if (h == NULL) return;
+    wmwl_axis_batch_set_relative(&h->host_axis, axis, direction);
 }
 
 /* An axis frame whose vertical delta is over the bar or empty desktop has no
@@ -779,13 +900,19 @@ void host_axis_set_relative(WmwlHost *h, uint32_t axis, uint32_t direction) {
  * ScrollDown), which the runtime maps to bar/root bindings; synthesize the
  * same press/release pair so nested mode keeps that behaviour. */
 static void axis_wheel_to_wm(WmwlHost *h, double delta) {
-    if (delta == 0.0) return;
-    if (h->session_lock != NULL || h->popup_grab != NULL || h->drag_active) return;
+    if (h == NULL || delta == 0.0) return;
+    uint32_t locked = h->session_lock != NULL ? 1u : 0u;
+    uint32_t popup = h->popup_grab != NULL ? 1u : 0u;
+    uint32_t drag = h->drag_active != 0 ? 1u : 0u;
     int32_t px = (int32_t)h->pointer_x, py = (int32_t)h->pointer_y;
-    if (surface_at(h, px, py) != NULL) return; /* client owns the point */
+    uint32_t surface_hit = 0u;
+    if (locked == 0u && popup == 0u && drag == 0u &&
+        surface_at(h, px, py) != NULL)
+        surface_hit = 1u;
+    uint32_t button = wmwl_axis_wheel_button(
+        delta, locked, popup, drag, surface_hit);
+    if (button == 0u) return;
     uint32_t win = window_at(h, px, py);
-    /* Negative vertical delta scrolls up (X11 button 4), positive down (5). */
-    uint32_t button = delta < 0.0 ? 4u : 5u;
     uint32_t mods = x11_mods_of(h->xkb_state);
     uint32_t serial = wl_display_next_serial(h->display);
     WmwlEvent press = event_new(WM_EVENT_BUTTON_PRESS, win);
@@ -810,45 +937,17 @@ static void pointer_axis_batch_deliver(WmwlHost *h, WmwlAxisBatch *b) {
     if (!b->active) { axis_batch_reset(b); return; }
     idle_activity(h);
     double factor = h->scroll_factor;
-    if (factor < 0.0) factor = 0.0;
-
-    int emit_axis[2] = { 0, 0 };
-    double amount[2] = { 0.0, 0.0 };
-    int32_t v120[2] = { 0, 0 };
-    int32_t discrete[2] = { 0, 0 };
-    int any_axis = 0;
-    for (uint32_t a = 0; a < 2; a++) {
-        if (!b->has_axis[a]) continue;
-        double v = b->amount[a] * factor;
-        if (v > -1e-9 && v < 1e-9) continue; /* scaled to zero: no axis event */
-        amount[a] = v;
-        emit_axis[a] = 1;
-        any_axis = 1;
-        if (b->has_v120[a]) {
-            v120[a] = axis_clamp_i32((double)b->v120[a] * factor);
-            discrete[a] = v120[a] / 120;
-        } else if (b->has_discrete[a]) {
-            discrete[a] = axis_clamp_i32((double)b->discrete[a] * factor);
-            v120[a] = axis_clamp_i32((double)discrete[a] * 120.0);
-        }
-    }
-    int any_stop = b->has_stop[0] || b->has_stop[1];
-    if (!any_axis && !any_stop) {
+    AxisDeliveryPlan base;
+    memset(&base, 0, sizeof base);
+    wmwl_axis_delivery_plan(b, 9u, factor, &base);
+    if (base.active == 0u) {
         axis_batch_reset(b);
         return;
     }
 
     /* Wheel over bar/root: synthesize the X11 wheel button pair for the WM.
      * Rust's own bar-scroll path uses v120 before amount; do the same. */
-    double wheel_delta = 0.0;
-    if (b->has_v120[WL_POINTER_AXIS_VERTICAL_SCROLL]) {
-        wheel_delta = (double)b->v120[WL_POINTER_AXIS_VERTICAL_SCROLL];
-    } else if (b->has_discrete[WL_POINTER_AXIS_VERTICAL_SCROLL]) {
-        wheel_delta = (double)b->discrete[WL_POINTER_AXIS_VERTICAL_SCROLL];
-    } else if (b->has_axis[WL_POINTER_AXIS_VERTICAL_SCROLL]) {
-        wheel_delta = b->amount[WL_POINTER_AXIS_VERTICAL_SCROLL];
-    }
-    if (wheel_delta != 0.0) axis_wheel_to_wm(h, wheel_delta);
+    if (base.wheel_delta != 0.0) axis_wheel_to_wm(h, base.wheel_delta);
 
     uint32_t time = now_ms();
     WmwlPtr *p;
@@ -856,54 +955,38 @@ static void pointer_axis_batch_deliver(WmwlHost *h, WmwlAxisBatch *b) {
         if (p->focused == NULL) continue;
         struct wl_resource *res = p->resource;
         uint32_t ver = wl_resource_get_version(res);
-        int sent = 0;
+        AxisDeliveryPlan plan;
+        memset(&plan, 0, sizeof plan);
+        wmwl_axis_delivery_plan(b, ver, factor, &plan);
 
         /* wl_pointer.axis_source (v5+). WheelTilt only exists since v6. */
-        if (ver >= 5 && b->has_source && (any_axis || any_stop)) {
-            uint32_t src = b->source;
-            if (ver < 6 && src == WL_POINTER_AXIS_SOURCE_WHEEL_TILT)
-                src = WL_POINTER_AXIS_SOURCE_WHEEL;
-            wl_pointer_send_axis_source(res, src);
-            sent = 1;
-        }
+        if (plan.send_source != 0u)
+            wl_pointer_send_axis_source(res, plan.source);
 
         /* High-resolution (v8+) or legacy discrete (v5..7) step data. */
-        if (ver >= 8) {
-            for (uint32_t a = 0; a < 2; a++) {
-                if (!emit_axis[a] || v120[a] == 0) continue;
-                wl_pointer_send_axis_value120(res, a, v120[a]);
-                sent = 1;
-            }
-        } else if (ver >= 5) {
-            for (uint32_t a = 0; a < 2; a++) {
-                if (!emit_axis[a] || discrete[a] == 0) continue;
-                wl_pointer_send_axis_discrete(res, a, discrete[a]);
-                sent = 1;
-            }
+        for (uint32_t a = 0; a < 2; a++) {
+            if (plan.send_v120[a] != 0u)
+                wl_pointer_send_axis_value120(res, a, plan.v120[a]);
+            if (plan.send_discrete[a] != 0u)
+                wl_pointer_send_axis_discrete(res, a, plan.discrete[a]);
         }
 
         /* axis_stop (v5+) for finger endings / parent stops. */
-        if (ver >= 5) {
-            for (uint32_t a = 0; a < 2; a++) {
-                if (!b->has_stop[a]) continue;
+        for (uint32_t a = 0; a < 2; a++) {
+            if (plan.send_stop[a] != 0u)
                 wl_pointer_send_axis_stop(res, time, a);
-                sent = 1;
-            }
         }
 
         /* Coupled relative_direction (v9+) followed by the axis event. */
         for (uint32_t a = 0; a < 2; a++) {
-            if (!emit_axis[a]) continue;
-            if (ver >= 9) {
-                uint32_t dir = b->has_relative[a]
-                    ? b->relative[a] : WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL;
-                wl_pointer_send_axis_relative_direction(res, a, dir);
-            }
-            wl_pointer_send_axis(res, time, a, wl_fixed_from_double(amount[a]));
-            sent = 1;
+            if (plan.send_axis[a] == 0u) continue;
+            if (plan.send_relative[a] != 0u)
+                wl_pointer_send_axis_relative_direction(res, a, plan.relative[a]);
+            wl_pointer_send_axis(res, time, a,
+                                 wl_fixed_from_double(plan.amount[a]));
         }
 
-        if (ver >= 5 && sent) wl_pointer_send_frame(res);
+        if (plan.send_frame != 0u) wl_pointer_send_frame(res);
     }
     axis_batch_reset(b);
 }
@@ -916,48 +999,27 @@ void host_axis_frame(WmwlHost *h) {
 int32_t wmwl_set_scroll_factor(uint64_t handle, int32_t factor_x10000) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 0;
-    double f = (double)factor_x10000 / 10000.0;
-    if (f < 0.0) f = 0.0;
-    if (f > 1000.0) f = 1000.0;
-    h->scroll_factor = f;
+    h->scroll_factor = wmwl_scroll_factor_from_x10000(factor_x10000);
     return 1;
 }
 
 /* Pad helpers for the virtual-pointer path: it has its own frame batch so a
  * parent frame and a virtual-pointer frame cannot merge. */
 static void vptr_axis_batch_axis(WmwlHost *h, uint32_t axis, wl_fixed_t value) {
-    if (!axis_valid(axis)) return;
-    WmwlAxisBatch *b = &h->vptr_axis;
-    b->has_axis[axis] = 1;
-    b->amount[axis] = wl_fixed_to_double(value);
-    b->active = 1;
+    wmwl_axis_vptr_set_axis(&h->vptr_axis, axis, wl_fixed_to_double(value));
 }
 
 static void vptr_axis_batch_source(WmwlHost *h, uint32_t source) {
-    WmwlAxisBatch *b = &h->vptr_axis;
-    b->has_source = 1;
-    b->source = source;
+    wmwl_axis_batch_set_source(&h->vptr_axis, source);
 }
 
 static void vptr_axis_batch_stop(WmwlHost *h, uint32_t axis, uint32_t time) {
-    if (!axis_valid(axis)) return;
-    WmwlAxisBatch *b = &h->vptr_axis;
-    b->has_stop[axis] = 1;
-    b->stop_time[axis] = time;
-    b->active = 1;
+    wmwl_axis_batch_set_stop(&h->vptr_axis, axis, time);
 }
 
 static void vptr_axis_batch_discrete(WmwlHost *h, uint32_t axis, wl_fixed_t value, int32_t discrete) {
-    if (!axis_valid(axis)) return;
-    WmwlAxisBatch *b = &h->vptr_axis;
-    b->has_axis[axis] = 1;
-    b->amount[axis] = wl_fixed_to_double(value);
-    b->has_discrete[axis] = 1;
-    b->discrete[axis] = discrete;
-    /* Mirror Smithay's virtual pointer: a discrete step also carries v120. */
-    b->has_v120[axis] = 1;
-    b->v120[axis] = axis_clamp_i32((double)discrete * 120.0);
-    b->active = 1;
+    wmwl_axis_vptr_set_discrete(
+        &h->vptr_axis, axis, wl_fixed_to_double(value), discrete);
 }
 
 static void vptr_axis_batch_frame(WmwlHost *h) {

@@ -28,6 +28,74 @@ extern void wmwl_render_surface_size(int32_t bw, int32_t bh, int32_t transform,
 #define SURFACE_CURSOR_HAS_XDG_TOPLEVEL 16u
 #define SURFACE_CURSOR_HAS_XDG_POPUP 32u
 
+/* Shared input-host policy exports (backend/input_host_policy.blood). */
+extern uint32_t wmwl_seat_capabilities(uint32_t touch_available);
+extern uint32_t wmwl_seat_bind_sends_name(uint32_t version);
+extern uint32_t wmwl_input_pointer_route(uint32_t locked, uint32_t popup_active,
+                                         uint32_t over_border);
+extern uint32_t wmwl_seat_repeat_info_supported(uint32_t version);
+extern uint32_t wmwl_pointer_frame_supported(uint32_t version);
+extern uint32_t wmwl_border_button_claim_press(uint32_t locked, uint32_t popup_active,
+                                               uint32_t drag_active, uint32_t over_border);
+extern uint64_t wmwl_claimed_button_add(uint32_t *buttons, size_t buttons_len,
+                                        uint32_t count, uint32_t button);
+extern uint64_t wmwl_claimed_button_take(uint32_t *buttons, size_t buttons_len,
+                                         uint32_t count, uint32_t button);
+extern uint32_t wmwl_layer_focus_reconcile(uint32_t cur_live, uint32_t cur_exclusive,
+                                           uint32_t cur_layer, uint32_t cur_id,
+                                           uint32_t auto_present, uint32_t auto_layer,
+                                           uint32_t auto_id);
+extern uint32_t wmwl_layer_user_request_allowed(uint32_t locked, uint32_t surface_live,
+                                                uint32_t layer, uint32_t interactivity,
+                                                uint32_t auto_present, uint32_t auto_layer);
+extern uint32_t wmwl_layer_exclusive_owns(uint32_t cur_live, uint32_t interactivity);
+extern uint64_t wmwl_cursor_logical_size(uint32_t valid_input, uint32_t vp_dst_set,
+                                         int32_t vp_dst_w, int32_t vp_dst_h,
+                                         int32_t transform, int32_t buf_w, int32_t buf_h,
+                                         int32_t scale);
+extern int32_t wmwl_cursor_clamp_hotspot(int32_t hotspot, int32_t logical_extent);
+extern uint32_t wmwl_cursor_serial_ok(uint32_t has_enter, uint32_t serial_matches);
+extern uint32_t wmwl_client_cursor_presentation(uint32_t wm_cursor_active, uint32_t mode,
+                                                uint32_t client_present, uint32_t client_focused,
+                                                uint32_t surface_live, uint32_t surface_same_client);
+typedef struct CursorSetPlan {
+    uint32_t action, next_mode, clear_surface, set_listener;
+    uint32_t reset_hot, set_hot, reset_commit_gen, notify;
+} CursorSetPlan;
+_Static_assert(sizeof(CursorSetPlan) == 32, "CursorSetPlan layout");
+extern void wmwl_cursor_set_plan(uint32_t focused, uint32_t request_hide,
+                                 uint32_t current_mode, uint32_t current_client_present,
+                                 uint32_t current_client_same, uint32_t current_surface_present,
+                                 uint32_t current_surface_same, CursorSetPlan *out);
+extern uint32_t wmwl_cursor_surface_destroy_resets(uint32_t mode);
+extern uint32_t wmwl_cursor_pointer_destroy_resets(uint32_t mode, uint32_t client_matches,
+                                                   uint32_t still_has_pointer);
+extern uint32_t wmwl_cursor_app_shape_visible(uint32_t wm_cursor_active);
+extern uint32_t wmwl_key_code_trackable(uint32_t code);
+extern uint32_t wmwl_key_same_target(uint32_t target_live, uint32_t target_id,
+                                     uint32_t pending_target, uint32_t state,
+                                     uint32_t stored_target);
+extern uint64_t wmwl_shortcut_repeat_plan(uint32_t has_timer, uint32_t code,
+                                          uint32_t shortcut_code, uint32_t pressed,
+                                          uint32_t serial_matches, int32_t repeat_rate,
+                                          uint32_t keysym, uint32_t consumed,
+                                          uint32_t prior_state, int32_t repeat_delay);
+extern uint32_t wmwl_xkb_mod2_active(uint32_t mod2_active, uint32_t numlock_active);
+
+#define INPUT_CURSOR_MODE_NONE 0u
+#define INPUT_CURSOR_MODE_SURFACE 1u
+#define INPUT_CURSOR_MODE_HIDDEN 2u
+#define INPUT_CURSOR_ACT_IGNORE 0u
+#define INPUT_CURSOR_ACT_HIDE 1u
+#define INPUT_CURSOR_ACT_SURFACE 2u
+#define INPUT_SHORTCUT_REPEAT_NONE 0u
+#define INPUT_SHORTCUT_REPEAT_CANCEL 1u
+#define INPUT_SHORTCUT_REPEAT_ARM 2u
+#define INPUT_POINTER_ROUTE_LOCK 0u
+#define INPUT_POINTER_ROUTE_POPUP 1u
+#define INPUT_POINTER_ROUTE_NONE 2u
+#define INPUT_POINTER_ROUTE_SURFACE 3u
+
 /* ------------------------------------------------------------------------- */
 /* xkb: keymap, state, modifier translation                                    */
 /* ------------------------------------------------------------------------- */
@@ -73,9 +141,10 @@ uint16_t x11_mods_of(struct xkb_state *st) {
     uint32_t ctrl = xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0 ? 1u : 0u;
     uint32_t mod1 = xkb_state_mod_name_is_active(st, "Mod1", XKB_STATE_MODS_EFFECTIVE) > 0 ? 1u : 0u;
     /* NumLock usually lives on Mod2; the wayland backend reports numlock_mask
-     * 0, so strip it here instead (documented). */
-    uint32_t mod2 = (xkb_state_mod_name_is_active(st, "Mod2", XKB_STATE_MODS_EFFECTIVE) > 0
-                     && xkb_state_mod_name_is_active(st, XKB_MOD_NAME_NUM, XKB_STATE_MODS_EFFECTIVE) <= 0) ? 1u : 0u;
+     * 0, so strip it here instead (documented, shared in input_host_policy). */
+    uint32_t mod2_raw = xkb_state_mod_name_is_active(st, "Mod2", XKB_STATE_MODS_EFFECTIVE) > 0 ? 1u : 0u;
+    uint32_t numlock = xkb_state_mod_name_is_active(st, XKB_MOD_NAME_NUM, XKB_STATE_MODS_EFFECTIVE) > 0 ? 1u : 0u;
+    uint32_t mod2 = wmwl_xkb_mod2_active(mod2_raw, numlock);
     uint32_t mod3 = xkb_state_mod_name_is_active(st, "Mod3", XKB_STATE_MODS_EFFECTIVE) > 0 ? 1u : 0u;
     uint32_t mod4 = xkb_state_mod_name_is_active(st, "Mod4", XKB_STATE_MODS_EFFECTIVE) > 0 ? 1u : 0u;
     uint32_t mod5 = xkb_state_mod_name_is_active(st, "Mod5", XKB_STATE_MODS_EFFECTIVE) > 0 ? 1u : 0u;
@@ -316,15 +385,15 @@ void layer_focus_reconcile(WmwlHost *h) {
      * a layer maps or resizes on buffer commit, which has no hook here. */
     layer_arrange(h);
     WmwlSurface *cur = layer_kbd_surface(h, h->layer_kbd_id);
-    if (cur == NULL) h->layer_kbd_id = 0;
     WmwlSurface *auto_s = layer_topmost_exclusive(h);
-    if (auto_s != NULL) {
-        /* Keep an exclusive surface that is at least as high; an on-demand
-         * focus always yields to a newly mapped exclusive one. */
-        int keep = cur != NULL && cur->kb_interactivity == WM_LAYER_KB_EXCLUSIVE
-                && cur->layer >= auto_s->layer;
-        if (!keep) h->layer_kbd_id = auto_s->id;
-    }
+    h->layer_kbd_id = wmwl_layer_focus_reconcile(
+        cur != NULL ? 1u : 0u,
+        cur != NULL && cur->kb_interactivity == WM_LAYER_KB_EXCLUSIVE ? 1u : 0u,
+        cur != NULL ? cur->layer : 0u,
+        cur != NULL ? cur->id : 0u,
+        auto_s != NULL ? 1u : 0u,
+        auto_s != NULL ? auto_s->layer : 0u,
+        auto_s != NULL ? auto_s->id : 0u);
     keyboard_focus_update(h);
     /* A surface that appeared under a stationary cursor must still get
      * wl_pointer.enter: menus map from a click, no motion follows. */
@@ -333,11 +402,14 @@ void layer_focus_reconcile(WmwlHost *h) {
 
 /* A pointer press over an interactive layer surface focuses it (on-demand). */
 void layer_focus_user_request(WmwlHost *h, WmwlSurface *s) {
-    if (h->session_lock != NULL) return;
-    if (s == NULL || layer_kbd_surface(h, s->id) == NULL) return;
-    if (layer_focus_policy(s->layer, s->kb_interactivity, 1, 1) != WM_LAYER_FOCUS_USER) return;
+    if (s == NULL) return;
+    int surface_live = layer_kbd_surface(h, s->id) != NULL;
     WmwlSurface *auto_s = layer_topmost_exclusive(h);
-    if (auto_s != NULL && auto_s->layer > s->layer) return;
+    if (wmwl_layer_user_request_allowed(
+            h->session_lock != NULL ? 1u : 0u,
+            surface_live ? 1u : 0u, s->layer, s->kb_interactivity,
+            auto_s != NULL ? 1u : 0u, auto_s != NULL ? auto_s->layer : 0u) == 0u)
+        return;
     h->layer_kbd_id = s->id;
     keyboard_focus_update(h);
 }
@@ -346,38 +418,41 @@ void layer_focus_user_request(WmwlHost *h, WmwlSurface *s) {
  * shortcuts are withheld then, like the Rust original's ShortcutSuppression). */
 int layer_exclusive_focused(WmwlHost *h) {
     WmwlSurface *s = layer_kbd_surface(h, h->layer_kbd_id);
-    return s != NULL && s->kb_interactivity == WM_LAYER_KB_EXCLUSIVE;
+    return wmwl_layer_exclusive_owns(
+        s != NULL ? 1u : 0u, s != NULL ? s->kb_interactivity : 0u) != 0u;
 }
 
 
 static int claimed_button_add(WmwlHost *h, uint32_t button) {
-    for (uint32_t i = 0; i < h->wm_claimed_button_count; i++) {
-        if (h->wm_claimed_buttons[i] == button) return 0;
-    }
-    if (h->wm_claimed_button_count >= 8u) return 0;
-    h->wm_claimed_buttons[h->wm_claimed_button_count++] = button;
-    return 1;
+    uint64_t result = wmwl_claimed_button_add(
+        h->wm_claimed_buttons, 8u, h->wm_claimed_button_count, button);
+    h->wm_claimed_button_count = (uint32_t)result;
+    return (int)(result >> 32u);
 }
 
 static int claimed_button_take(WmwlHost *h, uint32_t button) {
-    for (uint32_t i = 0; i < h->wm_claimed_button_count; i++) {
-        if (h->wm_claimed_buttons[i] == button) {
-            h->wm_claimed_buttons[i] = h->wm_claimed_buttons[h->wm_claimed_button_count - 1u];
-            h->wm_claimed_button_count--;
-            return 1;
-        }
-    }
-    return 0;
+    uint64_t result = wmwl_claimed_button_take(
+        h->wm_claimed_buttons, 8u, h->wm_claimed_button_count, button);
+    h->wm_claimed_button_count = (uint32_t)result;
+    return (int)(result >> 32u);
 }
 
 /* Effective pointer focus, same redirection plus hit testing normally. */
 static WmwlSurface *input_pointer_target(WmwlHost *h) {
-    if (h->session_lock != NULL) return h->lock_focus;
-    if (h->popup_grab != NULL) return h->popup_grab;
-    /* A topmost visible border ring is a WM handle: do not focus the client
-     * surface underneath it. */
-    if (wmwl_border_ring_surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y) != NULL)
-        return NULL;
+    int over_border = 0;
+    if (h->session_lock == NULL && h->popup_grab == NULL) {
+        /* A topmost visible border ring is a WM handle: do not focus the client
+         * surface underneath it. */
+        over_border = wmwl_border_ring_surface_at(
+            h, (int32_t)h->pointer_x, (int32_t)h->pointer_y) != NULL;
+    }
+    uint32_t route = wmwl_input_pointer_route(
+        h->session_lock != NULL ? 1u : 0u,
+        h->popup_grab != NULL ? 1u : 0u,
+        over_border != 0 ? 1u : 0u);
+    if (route == INPUT_POINTER_ROUTE_LOCK) return h->lock_focus;
+    if (route == INPUT_POINTER_ROUTE_POPUP) return h->popup_grab;
+    if (route == INPUT_POINTER_ROUTE_NONE) return NULL;
     return surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
 }
 
@@ -462,7 +537,9 @@ void pointer_focus_update(WmwlHost *h, int motion) {
                                      wl_fixed_from_double(p->sx), wl_fixed_from_double(p->sy));
                 p->enter_serial = serial;
                 p->has_enter = 1;
-                if (wl_resource_get_version(p->resource) >= 5) wl_pointer_send_frame(p->resource);
+                if (wmwl_pointer_frame_supported(
+                        (uint32_t)wl_resource_get_version(p->resource)) != 0u)
+                    wl_pointer_send_frame(p->resource);
             }
             p->focused = want;
         } else if (want != NULL && motion) {
@@ -472,7 +549,9 @@ void pointer_focus_update(WmwlHost *h, int motion) {
             p->sx = h->pointer_x - (double)ox;
             p->sy = h->pointer_y - (double)oy;
             wl_pointer_send_motion(p->resource, time, wl_fixed_from_double(p->sx), wl_fixed_from_double(p->sy));
-            if (wl_resource_get_version(p->resource) >= 5) wl_pointer_send_frame(p->resource);
+            if (wmwl_pointer_frame_supported(
+                    (uint32_t)wl_resource_get_version(p->resource)) != 0u)
+                wl_pointer_send_frame(p->resource);
         }
     }
     int cursor_after = client_cursor_presentation(h);
@@ -506,8 +585,16 @@ void pointer_button_send(WmwlHost *h, uint32_t button, int pressed) {
      * matching release) instead of delivering it to the inner client surface.
      * This also covers DRM input, which calls this sender directly. */
     if (pressed) {
-        if (h->session_lock == NULL && h->popup_grab == NULL && !h->drag_active
-            && wmwl_border_ring_surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y) != NULL) {
+        uint32_t locked = h->session_lock != NULL ? 1u : 0u;
+        uint32_t popup = h->popup_grab != NULL ? 1u : 0u;
+        uint32_t drag = h->drag_active != 0 ? 1u : 0u;
+        uint32_t over_border = 0u;
+        if (locked == 0u && popup == 0u && drag == 0u &&
+            wmwl_border_ring_surface_at(
+                h, (int32_t)h->pointer_x, (int32_t)h->pointer_y) != NULL)
+            over_border = 1u;
+        if (wmwl_border_button_claim_press(
+                locked, popup, drag, over_border) != 0u) {
             (void)claimed_button_add(h, button);
             return;
         }
@@ -521,7 +608,9 @@ void pointer_button_send(WmwlHost *h, uint32_t button, int pressed) {
         if (p->focused == NULL) continue;
         wl_pointer_send_button(p->resource, serial, time, button,
                                pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
-        if (wl_resource_get_version(p->resource) >= 5) wl_pointer_send_frame(p->resource);
+        if (wmwl_pointer_frame_supported(
+                (uint32_t)wl_resource_get_version(p->resource)) != 0u)
+            wl_pointer_send_frame(p->resource);
     }
 }
 
@@ -559,26 +648,32 @@ int key_policy_defer(WmwlHost *h, uint32_t evdev_code, int pressed) {
 extern uint32_t wmwl_key_transition(uint32_t state, uint32_t pressed,
                                     uint32_t consumed, uint32_t same_target);
 
-extern uint32_t wmwl_repeat_arrow(uint32_t sym, uint32_t consumed);
 
 int32_t wmwl_key_result(uint64_t handle, int32_t consumed) {
     WmwlHost *h = host_of(handle);
     if (!h || h->pk_head == h->pk_tail) return 0;
     WmwlPendingKey key = h->pending_keys[h->pk_tail];
     h->pk_tail = (h->pk_tail + 1u) % h->event_capacity;
-    if (key.code >= WM_KEY_STATE_CAP) return 1;
+    if (!wmwl_key_code_trackable(key.code)) return 1;
     uint32_t code = key.code;
     WmwlSurface *target = input_keyboard_target(h);
-    int same = target && target->id == key.target &&
-        (!h->key_state[code] || key.target == h->key_target[code]);
+    int same = wmwl_key_same_target(
+        target != NULL ? 1u : 0u, target != NULL ? target->id : 0u,
+        key.target, h->key_state[code], h->key_target[code]) != 0u;
     uint32_t plan = wmwl_key_transition(h->key_state[code], key.pressed != 0,
                                          consumed != 0, same);
-    if (h->shortcut_timer && code && h->shortcut.code == code && key.pressed &&
-        key.serial == h->shortcut.serial) {
-        if (h->repeat_rate > 0 && wmwl_repeat_arrow(h->shortcut.keysym, consumed)) {
-            int delay = h->key_state[code] ? 1000 / h->repeat_rate : h->repeat_delay;
-            wl_event_source_timer_update(h->shortcut_timer, delay > 0 ? delay : 1);
-        } else shortcut_cancel(h);
+    uint64_t repeat_plan = wmwl_shortcut_repeat_plan(
+        h->shortcut_timer != NULL ? 1u : 0u,
+        code, h->shortcut.code, key.pressed != 0 ? 1u : 0u,
+        key.serial == h->shortcut.serial ? 1u : 0u,
+        h->repeat_rate, h->shortcut.keysym, consumed != 0 ? 1u : 0u,
+        h->key_state[code], h->repeat_delay);
+    uint32_t repeat_action = (uint32_t)(repeat_plan >> 32u);
+    int32_t repeat_delay = (int32_t)(uint32_t)(repeat_plan & 0xFFFFFFFFu);
+    if (repeat_action == INPUT_SHORTCUT_REPEAT_ARM) {
+        wl_event_source_timer_update(h->shortcut_timer, repeat_delay);
+    } else if (repeat_action == INPUT_SHORTCUT_REPEAT_CANCEL) {
+        shortcut_cancel(h);
     }
     h->key_state[code] = (uint8_t)plan;
     h->key_target[code] = key.pressed ? key.target : 0;
@@ -636,27 +731,29 @@ WmwlBuffer *cursor_surface_committed_buffer(WmwlSurface *s) {
 
 /* Logical size of a cursor surface image: buffer dimensions swapped by
  * buffer_transform and divided by buffer_scale, or the viewporter
- * destination size when one is set. */
+ * destination size when one is set (shared in input_host_policy). */
 void cursor_surface_logical_size(WmwlSurface *s, WmwlBuffer *b,
                                  int32_t *logical_w, int32_t *logical_h) {
-    WmwlRenderSize sz = { 1, 1 };
-    if (s != NULL && b != NULL) {
-        wmwl_render_surface_size(b->w, b->h, s->buffer_transform, surface_scale(s),
-                                 0u, 0, 0, s->vp_dst_set ? 1u : 0u,
-                                 s->vp_dst_w, s->vp_dst_h, &sz);
-    }
-    if (logical_w != NULL) *logical_w = sz.w;
-    if (logical_h != NULL) *logical_h = sz.h;
+    uint64_t packed = wmwl_cursor_logical_size(
+        s != NULL && b != NULL ? 1u : 0u,
+        s != NULL && s->vp_dst_set ? 1u : 0u,
+        s != NULL ? s->vp_dst_w : 0,
+        s != NULL ? s->vp_dst_h : 0,
+        s != NULL ? s->buffer_transform : 0,
+        b != NULL ? b->w : 0,
+        b != NULL ? b->h : 0,
+        s != NULL ? surface_scale(s) : 1);
+    int32_t lw = (int32_t)(uint32_t)(packed & 0xFFFFFFFFu);
+    int32_t lh = (int32_t)(uint32_t)(packed >> 32u);
+    if (logical_w != NULL) *logical_w = lw;
+    if (logical_h != NULL) *logical_h = lh;
 }
 
 /* Clamp a surface-local hotspot into the cursor image bounds. Negative
  * values clamp to the leading edge and large/overflowing values clamp to the
  * last pixel (the same inclusive convention the xcursor theme reader uses). */
 int32_t cursor_clamp_hotspot(int32_t hotspot, int32_t logical_extent) {
-    if (logical_extent <= 0) return 0;
-    if (hotspot < 0) return 0;
-    if (hotspot >= logical_extent) return logical_extent - 1;
-    return hotspot;
+    return wmwl_cursor_clamp_hotspot(hotspot, logical_extent);
 }
 
 /* Effective cursor presentation: the stored client cursor only applies while
@@ -664,19 +761,25 @@ int32_t cursor_clamp_hotspot(int32_t hotspot, int32_t logical_extent) {
  * resources is focused on one of its surfaces); otherwise the compositor's
  * shape cursor is shown. */
 int client_cursor_presentation(WmwlHost *h) {
-    if (h == NULL || h->wm_cursor_active || h->client_cursor_mode == 0 || h->client_cursor_client == NULL)
-        return 0;
+    if (h == NULL) return 0;
     int focused = 0;
-    WmwlPtr *p;
-    wl_list_for_each(p, &h->pointer_resources, link) {
-        if (wl_resource_get_client(p->resource) != h->client_cursor_client) continue;
-        if (p->focused != NULL) { focused = 1; break; }
+    if (h->client_cursor_client != NULL && h->client_cursor_mode != 0 && !h->wm_cursor_active) {
+        WmwlPtr *p;
+        wl_list_for_each(p, &h->pointer_resources, link) {
+            if (wl_resource_get_client(p->resource) != h->client_cursor_client) continue;
+            if (p->focused != NULL) { focused = 1; break; }
+        }
     }
-    if (!focused) return 0;
-    if (h->client_cursor_mode == 2) return 2;
-    if (h->client_cursor_surface == NULL) return 0;
-    if (surface_client(h->client_cursor_surface) != h->client_cursor_client) return 0;
-    return 1;
+    int surface_live = h->client_cursor_surface != NULL;
+    int surface_same = surface_live && h->client_cursor_client != NULL &&
+        surface_client(h->client_cursor_surface) == h->client_cursor_client;
+    return (int)wmwl_client_cursor_presentation(
+        h->wm_cursor_active != 0 ? 1u : 0u,
+        (uint32_t)h->client_cursor_mode,
+        h->client_cursor_client != NULL ? 1u : 0u,
+        focused != 0 ? 1u : 0u,
+        surface_live != 0 ? 1u : 0u,
+        surface_same != 0 ? 1u : 0u);
 }
 
 void cursor_presentation_changed(WmwlHost *h) {
@@ -733,7 +836,7 @@ static void cursor_surface_destroyed(struct wl_listener *listener, void *data) {
     WmwlHost *h = wl_container_of(listener, h, client_cursor_destroy_listener);
     h->client_cursor_listener_added = 0;
     h->client_cursor_surface = NULL;
-    if (h->client_cursor_mode == 1) {
+    if (wmwl_cursor_surface_destroy_resets((uint32_t)h->client_cursor_mode) != 0u) {
         h->client_cursor_mode = 0;
         h->client_cursor_client = NULL;
         h->client_cursor_hot_x = 0;
@@ -761,15 +864,37 @@ static void cursor_clear_surface(WmwlHost *h) {
 /* Retain the latest shape request even while a WM gesture owns presentation. */
 void cursor_apply_app_shape(WmwlHost *h, uint32_t shape, uint32_t kind) {
     cursor_clear_surface(h);
-    h->client_cursor_mode = 0;
+    h->client_cursor_mode = INPUT_CURSOR_MODE_NONE;
     h->client_cursor_client = NULL;
     h->app_cursor_shape = shape;
     h->app_cursor_kind = kind;
-    if (!h->wm_cursor_active) {
+    if (wmwl_cursor_app_shape_visible(h->wm_cursor_active != 0 ? 1u : 0u) != 0u) {
         h->cursor_shape = shape;
         h->cursor_kind = kind;
         cursor_presentation_changed(h);
     }
+}
+
+static void cursor_set_apply_plan(WmwlHost *h, struct wl_client *client,
+                                  WmwlSurface *s, int32_t hot_x, int32_t hot_y,
+                                  const CursorSetPlan *plan) {
+    if (plan->action == INPUT_CURSOR_ACT_IGNORE) return;
+    if (plan->clear_surface != 0u) cursor_clear_surface(h);
+    h->client_cursor_mode = (int)plan->next_mode;
+    h->client_cursor_client = client;
+    if (plan->reset_hot != 0u) {
+        h->client_cursor_hot_x = 0;
+        h->client_cursor_hot_y = 0;
+    }
+    if (plan->set_hot != 0u) {
+        h->client_cursor_hot_x = hot_x;
+        h->client_cursor_hot_y = hot_y;
+    }
+    if (plan->set_listener != 0u && s != NULL) cursor_set_surface_listener(h, s);
+    if (plan->reset_commit_gen != 0u) {
+        h->client_cursor_commit_gen = s != NULL ? (int)cursor_tree_signature(s) : 0;
+    }
+    if (plan->notify != 0u) cursor_presentation_changed(h);
 }
 
 static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res,
@@ -780,18 +905,21 @@ static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res
     WmwlHost *h = p->host;
     /* The serial must match the latest wl_pointer.enter serial sent to this
      * client; otherwise the request is ignored. */
-    if (!p->has_enter || serial != p->enter_serial) return;
+    if (wmwl_cursor_serial_ok(p->has_enter != 0 ? 1u : 0u,
+                              serial == p->enter_serial ? 1u : 0u) == 0u)
+        return;
     int focused = p->focused != NULL;
     if (surface == NULL) {
-        int current = h->client_cursor_mode != 0 && h->client_cursor_client == client;
-        if (!focused && !current) return;
-        cursor_clear_surface(h);
-        h->client_cursor_mode = 2;
-        h->client_cursor_client = client;
-        h->client_cursor_hot_x = 0;
-        h->client_cursor_hot_y = 0;
-        h->client_cursor_commit_gen = 0;
-        cursor_presentation_changed(h);
+        CursorSetPlan plan;
+        memset(&plan, 0, sizeof plan);
+        wmwl_cursor_set_plan(
+            focused ? 1u : 0u, 1u,
+            (uint32_t)h->client_cursor_mode,
+            h->client_cursor_client != NULL ? 1u : 0u,
+            h->client_cursor_client == client ? 1u : 0u,
+            h->client_cursor_surface != NULL ? 1u : 0u,
+            0u, &plan);
+        cursor_set_apply_plan(h, client, NULL, 0, 0, &plan);
         return;
     }
     WmwlSurface *s = wl_resource_get_user_data(surface);
@@ -814,17 +942,17 @@ static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res
     /* This request gives the surface the cursor role even when the focus
      * gate below leaves the effective image unchanged. */
     s->role = (int)(role_result & 0xFFFFFFFFu);
-    int is_current = h->client_cursor_mode == 1 && h->client_cursor_surface == s;
-    if (!focused && !is_current) return;
-    h->client_cursor_mode = 1;
-    h->client_cursor_client = client;
-    h->client_cursor_hot_x = hot_x;
-    h->client_cursor_hot_y = hot_y;
-    if (h->client_cursor_surface != s) {
-        cursor_set_surface_listener(h, s);
-        h->client_cursor_commit_gen = (int)cursor_tree_signature(s);
-    }
-    cursor_presentation_changed(h);
+    CursorSetPlan plan;
+    memset(&plan, 0, sizeof plan);
+    wmwl_cursor_set_plan(
+        focused ? 1u : 0u, 0u,
+        (uint32_t)h->client_cursor_mode,
+        h->client_cursor_client != NULL ? 1u : 0u,
+        h->client_cursor_client == client ? 1u : 0u,
+        h->client_cursor_surface != NULL ? 1u : 0u,
+        h->client_cursor_surface == s ? 1u : 0u,
+        &plan);
+    cursor_set_apply_plan(h, client, s, hot_x, hot_y, &plan);
 }
 
 static const struct wl_pointer_interface pointer_impl = {
@@ -841,13 +969,18 @@ static void pointer_resource_destroy(struct wl_resource *res) {
     gestures_pointer_gone(p);
     wl_list_remove(&p->link);
     free(p);
-    if (h != NULL && h->client_cursor_mode != 0 && h->client_cursor_client == cl) {
+    if (h != NULL) {
+        int same_client = h->client_cursor_client == cl;
         int still_has_pointer = 0;
-        WmwlPtr *q;
-        wl_list_for_each(q, &h->pointer_resources, link) {
-            if (wl_resource_get_client(q->resource) == cl) { still_has_pointer = 1; break; }
+        if (same_client && h->client_cursor_mode != 0) {
+            WmwlPtr *q;
+            wl_list_for_each(q, &h->pointer_resources, link) {
+                if (wl_resource_get_client(q->resource) == cl) { still_has_pointer = 1; break; }
+            }
         }
-        if (!still_has_pointer) {
+        if (wmwl_cursor_pointer_destroy_resets(
+                (uint32_t)h->client_cursor_mode, same_client ? 1u : 0u,
+                still_has_pointer != 0 ? 1u : 0u) != 0u) {
             cursor_clear_surface(h);
             h->client_cursor_mode = 0;
             h->client_cursor_client = NULL;
@@ -860,8 +993,8 @@ static void pointer_resource_destroy(struct wl_resource *res) {
 }
 
 static void seat_caps_send(WmwlHost *h, struct wl_resource *res) {
-    uint32_t caps = WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD;
-    if (h != NULL && h->touch_available) caps |= WL_SEAT_CAPABILITY_TOUCH;
+    uint32_t caps = wmwl_seat_capabilities(
+        h != NULL && h->touch_available ? 1u : 0u);
     wl_seat_send_capabilities(res, caps);
 }
 
@@ -920,7 +1053,9 @@ static void seat_get_pointer(struct wl_client *client, struct wl_resource *res, 
                              wl_fixed_from_double(p->sx), wl_fixed_from_double(p->sy));
         p->enter_serial = serial;
         p->has_enter = 1;
-        if (wl_resource_get_version(r) >= 5) wl_pointer_send_frame(r);
+        if (wmwl_pointer_frame_supported(
+                (uint32_t)wl_resource_get_version(r)) != 0u)
+            wl_pointer_send_frame(r);
     }
 }
 
@@ -942,7 +1077,9 @@ static void seat_get_keyboard(struct wl_client *client, struct wl_resource *res,
     wl_list_insert(&h->keyboard_resources, &k->link);
     wl_resource_set_implementation(r, &keyboard_impl, k, keyboard_resource_destroy);
     send_keymap_to(h, r);
-    if (wl_resource_get_version(r) >= 4) wl_keyboard_send_repeat_info(r, h->repeat_rate, h->repeat_delay);
+    if (wmwl_seat_repeat_info_supported(
+            (uint32_t)wl_resource_get_version(r)) != 0u)
+        wl_keyboard_send_repeat_info(r, h->repeat_rate, h->repeat_delay);
     WmwlSurface *target = input_keyboard_target(h);
     if (target != NULL && surface_client(target) == client) {
         struct wl_array keys;
@@ -1000,7 +1137,7 @@ void seat_bind(struct wl_client *client, void *data, uint32_t version, uint32_t 
     wl_list_insert(&h->seat_resources, &sr->link);
     wl_resource_set_implementation(res, &seat_impl, sr, seat_resource_destroy);
     seat_caps_send(h, res);
-    if (version >= 2) wl_seat_send_name(res, "seat0");
+    if (wmwl_seat_bind_sends_name(version) != 0u) wl_seat_send_name(res, "seat0");
 }
 void xkb_teardown(WmwlHost *h) {
     if (h->xkb_state != NULL) xkb_state_unref(h->xkb_state);
@@ -1063,276 +1200,4 @@ int32_t wmwl_test_keyboard_raw_keysym(uint64_t handle, uint32_t evdev) {
     WmwlHost *h = host_of(handle);
     if (h == NULL) return 0;
     return (int32_t)xkb_raw_keysym(h, (xkb_keycode_t)(evdev + 8u));
-}
-
-typedef struct KbTestClient {
-    WmwlHost *host;
-    uint64_t handle;
-    struct wl_display *display;
-    struct wl_registry *registry;
-    struct wl_compositor *compositor;
-    struct wl_shm *shm;
-    struct wl_seat *seat;
-    struct wl_keyboard *keyboard;
-    struct xdg_wm_base *xdg;
-    struct wl_surface *surface;
-    struct xdg_surface *xdg_surface;
-    struct xdg_toplevel *toplevel;
-    uint32_t win;
-    int enter_count;
-    int keymap_count;
-    char *keymap;
-} KbTestClient;
-
-static int kbt_pump(KbTestClient *c, int rounds) {
-    WmwlHost *h = c->host;
-    for (int i = 0; i < rounds; i++) {
-        wl_display_flush(c->display);
-        wl_event_loop_dispatch(h->loop, 0);
-        wl_display_flush_clients(h->display);
-        if (wl_display_dispatch_pending(c->display) < 0) return 0;
-        if (wl_display_prepare_read(c->display) == 0) {
-            struct pollfd p = { wl_display_get_fd(c->display), POLLIN, 0 };
-            if (poll(&p, 1, 0) > 0) {
-                wl_display_read_events(c->display);
-                if (wl_display_dispatch_pending(c->display) < 0) return 0;
-            } else {
-                wl_display_cancel_read(c->display);
-            }
-        }
-    }
-    return 1;
-}
-
-static void kbt_registry_global(void *data, struct wl_registry *reg, uint32_t name,
-                                const char *iface, uint32_t version) {
-    KbTestClient *c = data;
-    if (strcmp(iface, wl_compositor_interface.name) == 0) {
-        c->compositor = wl_registry_bind(reg, name, &wl_compositor_interface,
-                                         version < 4u ? version : 4u);
-    } else if (strcmp(iface, wl_shm_interface.name) == 0) {
-        c->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1u);
-    } else if (strcmp(iface, wl_seat_interface.name) == 0) {
-        uint32_t v = version < 7u ? version : 7u;
-        c->seat = wl_registry_bind(reg, name, &wl_seat_interface, v);
-    } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
-        c->xdg = wl_registry_bind(reg, name, &xdg_wm_base_interface,
-                                  version < 2u ? version : 2u);
-    }
-}
-
-static void kbt_registry_remove(void *data, struct wl_registry *reg, uint32_t name) {
-    (void)data; (void)reg; (void)name;
-}
-
-static const struct wl_registry_listener kbt_registry_listener = {
-    .global = kbt_registry_global,
-    .global_remove = kbt_registry_remove,
-};
-
-static void kbt_xs_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
-    (void)data;
-    xdg_surface_ack_configure(xs, serial);
-}
-
-static const struct xdg_surface_listener kbt_xs_listener = { .configure = kbt_xs_configure };
-
-static void kbt_tl_configure(void *data, struct xdg_toplevel *tl, int32_t w, int32_t h,
-                             struct wl_array *states) {
-    (void)data; (void)tl; (void)w; (void)h; (void)states;
-}
-static void kbt_tl_close(void *data, struct xdg_toplevel *tl) { (void)data; (void)tl; }
-static void kbt_tl_bounds(void *data, struct xdg_toplevel *tl, int32_t w, int32_t h) {
-    (void)data; (void)tl; (void)w; (void)h;
-}
-static void kbt_tl_caps(void *data, struct xdg_toplevel *tl, struct wl_array *caps) {
-    (void)data; (void)tl; (void)caps;
-}
-
-static const struct xdg_toplevel_listener kbt_tl_listener = {
-    .configure = kbt_tl_configure,
-    .close = kbt_tl_close,
-    .configure_bounds = kbt_tl_bounds,
-    .wm_capabilities = kbt_tl_caps,
-};
-
-static void kbt_kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format,
-                          int32_t fd, uint32_t size) {
-    (void)kb;
-    KbTestClient *c = data;
-    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size == 0u) {
-        close(fd);
-        return;
-    }
-    char *buf = malloc((size_t)size + 1u);
-    if (buf == NULL) { close(fd); return; }
-    size_t got = 0;
-    while (got < (size_t)size) {
-        ssize_t n = read(fd, buf + got, (size_t)size - got);
-        if (n <= 0) break;
-        got += (size_t)n;
-    }
-    close(fd);
-    buf[got] = 0;
-    free(c->keymap);
-    c->keymap = buf;
-    c->keymap_count++;
-}
-
-static void kbt_kb_enter(void *data, struct wl_keyboard *kb, uint32_t serial,
-                         struct wl_surface *surface, struct wl_array *keys) {
-    (void)kb; (void)serial; (void)surface; (void)keys;
-    ((KbTestClient *)data)->enter_count++;
-}
-static void kbt_kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial,
-                         struct wl_surface *surface) {
-    (void)data; (void)kb; (void)serial; (void)surface;
-}
-static void kbt_kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time,
-                       uint32_t key, uint32_t state) {
-    (void)data; (void)kb; (void)serial; (void)time; (void)key; (void)state;
-}
-static void kbt_kb_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
-                             uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-    (void)data; (void)kb; (void)serial; (void)a; (void)b; (void)c; (void)d;
-}
-static void kbt_kb_repeat(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay) {
-    (void)data; (void)kb; (void)rate; (void)delay;
-}
-
-static const struct wl_keyboard_listener kbt_kb_listener = {
-    .keymap = kbt_kb_keymap,
-    .enter = kbt_kb_enter,
-    .leave = kbt_kb_leave,
-    .key = kbt_kb_key,
-    .modifiers = kbt_kb_modifiers,
-    .repeat_info = kbt_kb_repeat,
-};
-
-static int kbt_keymap_resolves(const char *keymap, xkb_keycode_t kc, xkb_keysym_t want) {
-    if (keymap == NULL) return 0;
-    struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    if (ctx == NULL) return 0;
-    struct xkb_keymap *km = xkb_keymap_new_from_string(
-        ctx, keymap, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    int ok = 0;
-    if (km != NULL) {
-        struct xkb_state *st = xkb_state_new(km);
-        if (st != NULL) {
-            ok = xkb_state_key_get_one_sym(st, kc) == want;
-            xkb_state_unref(st);
-        }
-        xkb_keymap_unref(km);
-    }
-    xkb_context_unref(ctx);
-    return ok;
-}
-
-static int kbt_map(KbTestClient *c) {
-    if (c->compositor == NULL || c->xdg == NULL) return 0;
-    c->surface = wl_compositor_create_surface(c->compositor);
-    if (c->surface == NULL) return 0;
-    c->xdg_surface = xdg_wm_base_get_xdg_surface(c->xdg, c->surface);
-    xdg_surface_add_listener(c->xdg_surface, &kbt_xs_listener, c);
-    c->toplevel = xdg_surface_get_toplevel(c->xdg_surface);
-    xdg_toplevel_add_listener(c->toplevel, &kbt_tl_listener, c);
-    wl_surface_commit(c->surface);
-    kbt_pump(c, 6);
-    WmwlEvent ev;
-    for (int i = 0; i < 4096; i++) {
-        if (!pop_event(c->host, &ev)) break;
-        if (ev.kind == WM_EVENT_MAP_REQUEST) { c->win = ev.win; break; }
-    }
-    if (c->win == 0u) return 0;
-    if (!wmwl_configure(c->handle, c->win, 0, 0, 200, 200)) return 0;
-    if (!wmwl_map(c->handle, c->win)) return 0;
-    kbt_pump(c, 6);
-    if (!wmwl_focus(c->handle, c->win)) return 0;
-    kbt_pump(c, 6);
-    if (c->seat == NULL) return 0;
-    c->keyboard = wl_seat_get_keyboard(c->seat);
-    if (c->keyboard == NULL) return 0;
-    wl_keyboard_add_listener(c->keyboard, &kbt_kb_listener, c);
-    kbt_pump(c, 6);
-    return kbt_pump(c, 2);
-}
-
-static void kbt_close(KbTestClient *c) {
-    if (c->toplevel != NULL) { xdg_toplevel_destroy(c->toplevel); c->toplevel = NULL; }
-    if (c->xdg_surface != NULL) { xdg_surface_destroy(c->xdg_surface); c->xdg_surface = NULL; }
-    if (c->surface != NULL) { wl_surface_destroy(c->surface); c->surface = NULL; }
-    if (c->keyboard != NULL) { wl_keyboard_release(c->keyboard); c->keyboard = NULL; }
-    if (c->seat != NULL) { wl_seat_release(c->seat); c->seat = NULL; }
-    if (c->xdg != NULL) { xdg_wm_base_destroy(c->xdg); c->xdg = NULL; }
-    if (c->shm != NULL) { wl_shm_destroy(c->shm); c->shm = NULL; }
-    if (c->compositor != NULL) { wl_compositor_destroy(c->compositor); c->compositor = NULL; }
-    if (c->registry != NULL) { wl_registry_destroy(c->registry); c->registry = NULL; }
-    if (c->display != NULL) {
-        wl_display_flush(c->display);
-        wl_event_loop_dispatch(c->host->loop, 0);
-        wl_display_flush_clients(c->host->display);
-        wl_display_disconnect(c->display);
-        c->display = NULL;
-        for (int i = 0; i < 4; i++) {
-            wl_event_loop_dispatch(c->host->loop, 0);
-            wl_display_flush_clients(c->host->display);
-        }
-    }
-    free(c->keymap);
-    c->keymap = NULL;
-}
-
-static int kbt_apply(uint64_t handle, const char *layout, const char *variant,
-                     const char *options, const char *model) {
-    return wmwl_set_keyboard_layout(
-        handle,
-        (const uint8_t *)"evdev", 5u,
-        (const uint8_t *)layout, layout != NULL ? strlen(layout) : 0u,
-        (const uint8_t *)(variant != NULL ? variant : ""), variant != NULL ? strlen(variant) : 0u,
-        (const uint8_t *)(options != NULL ? options : ""), options != NULL ? strlen(options) : 0u,
-        (const uint8_t *)(model != NULL ? model : ""), model != NULL ? strlen(model) : 0u);
-}
-
-int32_t wmwl_test_keyboard_layout(uint64_t handle) {
-    WmwlHost *h = host_of(handle);
-    if (h == NULL || h->socket[0] == 0) return -1;
-    if (kbt_apply(handle, "us", "", "", "") != 1) return 0;
-    KbTestClient c;
-    memset(&c, 0, sizeof c);
-    c.host = h;
-    c.handle = handle;
-    c.display = wl_display_connect(h->socket);
-    if (c.display == NULL) return 0;
-    c.registry = wl_display_get_registry(c.display);
-    wl_registry_add_listener(c.registry, &kbt_registry_listener, &c);
-    if (!kbt_pump(&c, 6)) goto fail;
-    if (!kbt_map(&c)) goto fail;
-    if (c.keymap_count < 1 || c.keymap == NULL || c.enter_count < 1) goto fail;
-    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_y) goto fail;
-    if (!kbt_keymap_resolves(c.keymap, 29u, XKB_KEY_y)) goto fail;
-
-    int before = c.keymap_count;
-    if (kbt_apply(handle, "de", "", "", "") != 1) goto fail;
-    if (!kbt_pump(&c, 6)) goto fail;
-    if (c.keymap_count <= before) goto fail;
-    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_z) goto fail;
-    if (!kbt_keymap_resolves(c.keymap, 29u, XKB_KEY_z)) goto fail;
-
-    before = c.keymap_count;
-    if (kbt_apply(handle, "de", "", "caps:swapescape", "") != 1) goto fail;
-    if (!kbt_pump(&c, 6)) goto fail;
-    if (c.keymap_count <= before) goto fail;
-    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 58u) != XKB_KEY_Escape) goto fail;
-    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 1u) != XKB_KEY_Caps_Lock) goto fail;
-    if (!kbt_keymap_resolves(c.keymap, 66u, XKB_KEY_Escape)) goto fail;
-
-    /* Invalid layout leaves the previous keymap active and rejects. */
-    if (kbt_apply(handle, "definitely_no_such_layout_xyz", "", "", "") != 0) goto fail;
-    if ((xkb_keysym_t)wmwl_test_keyboard_raw_keysym(handle, 21u) != XKB_KEY_z) goto fail;
-
-    kbt_close(&c);
-    return 1;
-fail:
-    kbt_close(&c);
-    return 0;
 }
