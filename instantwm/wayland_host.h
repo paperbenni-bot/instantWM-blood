@@ -2387,6 +2387,7 @@ int32_t wmwl_test_drm_lid_aggregate(uint32_t known_mask, uint32_t closed_mask);
 int32_t wmwl_test_drm_lid_aggregate_fallback(uint32_t known_mask, uint32_t closed_mask);
 int32_t wmwl_test_drm_connector_name(uint32_t type, uint32_t id, uint8_t *out, size_t cap);
 int32_t wmwl_test_drm_connector_name_fallback(uint32_t type, uint32_t id, uint8_t *out, size_t cap);
+int32_t wmwl_test_drm_extra_plane_resets(void);
 uint32_t wmwl_test_drm_connector_internal(uint32_t type);
 uint32_t wmwl_test_drm_connector_internal_fallback(uint32_t type);
 uint32_t wmwl_test_drm_card_name(const uint8_t *name, size_t len);

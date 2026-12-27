@@ -67,6 +67,7 @@
 #define WMDRM_MAX_TABLET_TOOLS 16
 #define WMDRM_MAX_FBS (WMDRM_MAX_OUTPUTS * 4 + 1)
 #define WMDRM_MAX_LIDS 8
+#define WMDRM_MAX_EXTRA_PLANES 32
 
 /* Session event kinds (match DRM_SESSION_EVENT_* in wayland_drm.blood). */
 #define WMDRM_SESSION_EVENT_PAUSE 1u
@@ -146,6 +147,12 @@ typedef struct WmDrmToolEntry {
     uint64_t tool_id;
 } WmDrmToolEntry;
 
+typedef struct WmDrmPlaneReset {
+    uint32_t id;
+    uint32_t fb_prop;
+    uint32_t crtc_prop;
+} WmDrmPlaneReset;
+
 typedef struct WmDrmCrtc {
     uint32_t id;
     uint32_t index;          /* position in drmModeRes.crtcs: possible_crtcs bit */
@@ -153,6 +160,12 @@ typedef struct WmDrmCrtc {
     uint32_t mode_prop, active_prop;
     uint32_t p_fb, p_crtc, p_src_x, p_src_y, p_src_w, p_src_h;
     uint32_t p_crtc_x, p_crtc_y, p_crtc_w, p_crtc_h;
+    /* Non-primary (cursor/overlay) planes usable by this CRTC. The compositor
+     * composites everything into the primary plane, so any plane left active
+     * by a previous DRM master (for example GDM's hardware cursor) must be
+     * reset to CRTC_ID=0/FB_ID=0. */
+    uint32_t extra_plane_count;
+    WmDrmPlaneReset extra_planes[WMDRM_MAX_EXTRA_PLANES];
 } WmDrmCrtc;
 
 typedef struct WmDrmCard {
@@ -1308,18 +1321,39 @@ static int drm_discover_planes(WmDrm *d) {
     uint32_t ids[WMDRM_MAX_OUTPUTS], masks[WMDRM_MAX_OUTPUTS];
     int32_t preferred[WMDRM_MAX_OUTPUTS], assigned[WMDRM_MAX_OUTPUTS];
     uint32_t count = 0;
-    for (uint32_t i = 0; i < pres->count_planes && count < WMDRM_MAX_OUTPUTS; ++i) {
+    for (uint32_t i = 0; i < pres->count_planes; ++i) {
         drmModePlane *plane = drmModeGetPlane(d->drm_fd, pres->planes[i]);
         if (!plane) { drmModeFreePlaneResources(pres); return 0; }
         uint64_t type = 0;
         uint32_t property = drm_prop_id(d->drm_fd, plane->plane_id, DRM_MODE_OBJECT_PLANE, "type", &type);
         if (property && type == DRM_PLANE_TYPE_PRIMARY) {
-            ids[count] = plane->plane_id;
-            masks[count] = plane->possible_crtcs;
-            preferred[count] = -1;
-            for (int k = 0; k < d->crtc_count; ++k)
-                if (d->crtcs[k].id == plane->crtc_id) preferred[count] = k;
-            ++count;
+            if (count < WMDRM_MAX_OUTPUTS) {
+                ids[count] = plane->plane_id;
+                masks[count] = plane->possible_crtcs;
+                preferred[count] = -1;
+                for (int k = 0; k < d->crtc_count; ++k)
+                    if (d->crtcs[k].id == plane->crtc_id) preferred[count] = k;
+                ++count;
+            }
+        } else if (property) {
+            uint32_t p_crtc = drm_prop_id(d->drm_fd, plane->plane_id,
+                                          DRM_MODE_OBJECT_PLANE, "CRTC_ID", NULL);
+            uint32_t p_fb = drm_prop_id(d->drm_fd, plane->plane_id,
+                                        DRM_MODE_OBJECT_PLANE, "FB_ID", NULL);
+            if (p_crtc != 0 && p_fb != 0) {
+                for (int k = 0; k < d->crtc_count; ++k) {
+                    WmDrmCrtc *c = &d->crtcs[k];
+                    if (c->index >= 32u ||
+                        (plane->possible_crtcs & (1u << c->index)) == 0u) continue;
+                    if (c->extra_plane_count < WMDRM_MAX_EXTRA_PLANES) {
+                        c->extra_planes[c->extra_plane_count++] = (WmDrmPlaneReset) {
+                            .id = plane->plane_id,
+                            .fb_prop = p_fb,
+                            .crtc_prop = p_crtc,
+                        };
+                    }
+                }
+            }
         }
         drmModeFreePlane(plane);
     }
@@ -1446,6 +1480,67 @@ static int drm_discover(WmDrm *d, const WmDrm *old) {
     if (!d->legacy && !drm_discover_planes(d)) return 0;
     drm_match_crtcs(d);
     return 1; /* A successful probe may have no connected outputs. */
+}
+
+/* Take ownership of a newly acquired DRM card by resetting all connectors,
+ * CRTCs and planes to a known-off state before userspace policy runs. A
+ * previous master (the display manager or another VT's compositor) can leave
+ * connectors bound, CRTCs active and cursor/overlay planes enabled; those
+ * planes stay above our primary plane forever and cause a second cursor. */
+static int drm_reset_state(WmDrm *d) {
+    if (d->legacy) {
+        drmModeRes *res = drmModeGetResources(d->drm_fd);
+        if (res == NULL) return 0;
+        int ok = 1;
+        for (int i = 0; i < res->count_crtcs; i++) {
+            (void)drmModeSetCursor(d->drm_fd, res->crtcs[i], 0, 0, 0);
+            if (drmModeSetCrtc(d->drm_fd, res->crtcs[i], 0, 0, 0, NULL, 0, NULL) != 0)
+                ok = 0;
+        }
+        drmModeFreeResources(res);
+        return ok;
+    }
+    drmModeRes *res = drmModeGetResources(d->drm_fd);
+    if (res == NULL) return 0;
+    drmModePlaneRes *pres = drmModeGetPlaneResources(d->drm_fd);
+    if (pres == NULL) { drmModeFreeResources(res); return 0; }
+    drmModeAtomicReq *req = drmModeAtomicAlloc();
+    if (req == NULL) {
+        drmModeFreePlaneResources(pres);
+        drmModeFreeResources(res);
+        return 0;
+    }
+    int ok = 1;
+    for (int i = 0; i < res->count_connectors; i++) {
+        uint32_t crtc_prop = drm_prop_id(d->drm_fd, res->connectors[i],
+                                         DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", NULL);
+        if (crtc_prop != 0)
+            ok &= drmModeAtomicAddProperty(req, res->connectors[i], crtc_prop, 0) >= 0;
+    }
+    for (uint32_t i = 0; i < pres->count_planes; i++) {
+        uint32_t plane = pres->planes[i];
+        uint32_t crtc_prop = drm_prop_id(d->drm_fd, plane, DRM_MODE_OBJECT_PLANE, "CRTC_ID", NULL);
+        uint32_t fb_prop = drm_prop_id(d->drm_fd, plane, DRM_MODE_OBJECT_PLANE, "FB_ID", NULL);
+        if (crtc_prop != 0)
+            ok &= drmModeAtomicAddProperty(req, plane, crtc_prop, 0) >= 0;
+        if (fb_prop != 0)
+            ok &= drmModeAtomicAddProperty(req, plane, fb_prop, 0) >= 0;
+    }
+    for (int i = 0; i < res->count_crtcs; i++) {
+        uint32_t mode_prop = drm_prop_id(d->drm_fd, res->crtcs[i],
+                                         DRM_MODE_OBJECT_CRTC, "MODE_ID", NULL);
+        uint32_t active_prop = drm_prop_id(d->drm_fd, res->crtcs[i],
+                                           DRM_MODE_OBJECT_CRTC, "ACTIVE", NULL);
+        if (active_prop != 0)
+            ok &= drmModeAtomicAddProperty(req, res->crtcs[i], active_prop, 0) >= 0;
+        if (mode_prop != 0)
+            ok &= drmModeAtomicAddProperty(req, res->crtcs[i], mode_prop, 0) >= 0;
+    }
+    int ret = ok ? drmModeAtomicCommit(d->drm_fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL) : -1;
+    drmModeAtomicFree(req);
+    drmModeFreePlaneResources(pres);
+    drmModeFreeResources(res);
+    return ret == 0;
 }
 
 /* --- output surfaces ----------------------------------------------------- */
@@ -1726,6 +1821,20 @@ static uint32_t drm_fb_for_bo(WmDrm *d, WmDrmOut *o, struct gbm_bo *bo) {
     return fb;
 }
 
+/* Disable every cursor/overlay plane the compositor does not use. A plane
+ * left enabled by the previous DRM master (GDM's hardware cursor, or a
+ * compositor visited across a VT switch) is composited by KMS above the
+ * primary plane and never disappears on its own. */
+static int drm_add_extra_plane_resets(drmModeAtomicReq *req, const WmDrmCrtc *cr) {
+    int ok = 1;
+    for (uint32_t i = 0; i < cr->extra_plane_count; ++i) {
+        const WmDrmPlaneReset *p = &cr->extra_planes[i];
+        ok &= drmModeAtomicAddProperty(req, p->id, p->crtc_prop, 0) >= 0;
+        ok &= drmModeAtomicAddProperty(req, p->id, p->fb_prop, 0) >= 0;
+    }
+    return ok;
+}
+
 /* One atomic commit for an output: connector CRTC_ID, CRTC MODE_ID/ACTIVE and
  * the primary plane FB + source/destination rectangles. `modeset` is a
  * blocking commit that may change the mode; otherwise it is a non-blocking
@@ -1733,8 +1842,10 @@ static uint32_t drm_fb_for_bo(WmDrm *d, WmDrmOut *o, struct gbm_bo *bo) {
 static int drm_commit_output(WmDrm *d, WmDrmOut *o, uint32_t fb, int modeset) {
     WmDrmConn *c = &d->conns[o->conn_index];
     WmDrmCrtc *cr = &d->crtcs[o->crtc_index];
-    if (c->legacy)
+    if (c->legacy) {
+        if (modeset) (void)drmModeSetCursor(o->fd, cr->id, 0, 0, 0);
         return drmModeSetCrtc(o->fd, cr->id, fb, 0, 0, &c->id, 1, &c->modes[c->mode_index]) == 0;
+    }
     if (c->crtc_prop == 0 || cr->mode_prop == 0 || cr->active_prop == 0
         || cr->plane_id == 0 || cr->p_fb == 0) return 0;
     drmModeAtomicReq *req = drmModeAtomicAlloc();
@@ -1753,6 +1864,7 @@ static int drm_commit_output(WmDrm *d, WmDrmOut *o, uint32_t fb, int modeset) {
     ok &= drmModeAtomicAddProperty(req, cr->plane_id, cr->p_crtc_y, 0) >= 0;
     ok &= drmModeAtomicAddProperty(req, cr->plane_id, cr->p_crtc_w, o->width) >= 0;
     ok &= drmModeAtomicAddProperty(req, cr->plane_id, cr->p_crtc_h, o->height) >= 0;
+    if (modeset) ok &= drm_add_extra_plane_resets(req, cr);
     uint32_t flags = modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET
                              : (DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT);
     /* Slots move across hotplug. Never give KMS an output address that
@@ -2671,6 +2783,8 @@ static int drm_prepare_card(WmDrm *d, int allow_headless) {
     for (int i = 0; i < d->conn_count; ++i)
         if (!d->conns[i].non_desktop && d->conns[i].crtc_index >= 0) desktop = 1;
     if ((!desktop && !allow_headless) || !drmIsMaster(d->drm_fd)) return 0;
+    if (!drm_reset_state(d))
+        fprintf(stderr, "instantwm: failed to reset DRM state on %s\n", d->drm_path);
     d->gbm = gbm_create_device(d->drm_fd);
     if (!d->gbm || !drm_egl_init(d)) return 0;
     return 1;
@@ -2782,6 +2896,8 @@ static int drm_secondary_heads(WmDrm *seat, WmDrm *layout, const WmDrm *old,
                        drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0;
         int previous = layout->conn_count;
         if (drmIsMaster(fd) && drm_discover(card, old)) {
+            if (!borrowed && !drm_reset_state(card))
+                fprintf(stderr, "instantwm: failed to reset DRM state on %s\n", paths[i]);
             uint64_t prime = 0;
             drmGetCap(fd, DRM_CAP_PRIME, &prime);
             drm_append_heads(layout, card, paths[i], (prime & DRM_PRIME_CAP_IMPORT) != 0,
@@ -3352,6 +3468,20 @@ uint32_t wmwl_test_drm_card_name(const uint8_t *name, size_t len) {
 
 uint32_t wmwl_test_drm_card_name_fallback(const uint8_t *name, size_t len) {
     return drm_card_name_apply(0, name, len);
+}
+
+int32_t wmwl_test_drm_extra_plane_resets(void) {
+    WmDrmCrtc cr;
+    memset(&cr, 0, sizeof cr);
+    drmModeAtomicReq *req = drmModeAtomicAlloc();
+    if (!req) return 0;
+    int ok = drm_add_extra_plane_resets(req, &cr) && drmModeAtomicGetCursor(req) == 0;
+    cr.extra_plane_count = 2;
+    cr.extra_planes[0] = (WmDrmPlaneReset){ .id = 11, .fb_prop = 21, .crtc_prop = 22 };
+    cr.extra_planes[1] = (WmDrmPlaneReset){ .id = 12, .fb_prop = 23, .crtc_prop = 24 };
+    ok = ok && drm_add_extra_plane_resets(req, &cr) && drmModeAtomicGetCursor(req) == 4;
+    drmModeAtomicFree(req);
+    return ok ? 1 : 0;
 }
 
 uint32_t wmwl_test_drm_sort_paths(uint8_t *paths, size_t paths_len, uint32_t stride, uint32_t count) {
