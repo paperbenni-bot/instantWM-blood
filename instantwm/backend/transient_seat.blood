@@ -1,17 +1,78 @@
 namespace instantwm
 
-// Borrowed for a request. Only the transient resource owns its global.
-// Bound wl_seat resources retain neither the global nor its creator.
-@repr(transparent)
-struct SeatGlobal { priv raw: u64 }
+// ext-transient-seat-v1 protocol host, owned entirely by Blood through direct
+// libwayland-server FFI. Live resources and globals are borrowed handles;
+// static dispatch tables and per-host state are C-allocated by Blood through
+// WlHeap and freed through the display destroy listener / resource destructors.
 
-extern service SeatNative {
-    fn create(client: WireClient, id: u32) -> Option<WireResource> = "wmwl_transient_create"
-    fn publish(client: WireClient) -> Option<SeatGlobal> = "wmwl_transient_publish"
-    fn install(r: WireResource, g: Option<SeatGlobal>) = "wmwl_transient_install"
-    fn name(g: SeatGlobal, client: WireClient) -> u32 = "wl_global_get_name"
-    fn owned(r: WireResource) -> Option<SeatGlobal> = "wl_resource_get_user_data"
-    fn unpublish(g: SeatGlobal) = "wl_global_destroy"
+@repr(C) @derive(std.Copy)
+pub struct TransientSeatState {
+    pub counter: u32,
+    pub pad: u32,
+    pub seat_table: u64,
+    pub manager_table: u64,
+    pub handle_table: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct TransientSeatBinding {
+    pub cookie: u32,
+    pub pad: u32,
+    pub seat_table: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct TransientSeatHandle {
+    pub global: u64,
+    pub binding: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct TransientSeatListener {
+    pub next: u64,
+    pub prev: u64,
+    pub notify: std.ffi.CFn<fn(u64, u64)>,
+    pub state: u64,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct WlSeatImpl {
+    pub get_pointer: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub get_keyboard: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub get_touch: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub release: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ExtTransientManagerImpl {
+    pub create: std.ffi.CFn<fn(WireClient, WireResource, u32)>,
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct ExtTransientHandleImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+extern service TransientSeatSymbols {
+    @c_symbol("wmwl_transient_request")
+    fn request() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_transient_destroy")
+    fn destroy() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_transient_missing_pointer")
+    fn missing_pointer() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_transient_missing_keyboard")
+    fn missing_keyboard() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_transient_missing_touch")
+    fn missing_touch() -> std.ffi.CFn<fn(WireClient, WireResource, u32)>
+    @c_symbol("wmwl_transient_bind_seat")
+    fn bind_seat() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_transient_bind_manager")
+    fn bind_manager() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_transient_display_destroyed")
+    fn display_destroyed() -> std.ffi.CFn<fn(u64, u64)>
 }
 
 // Protocol versions and capability policy for the inert transient seat.
@@ -92,29 +153,277 @@ pub fn transient_seat_counter_init_host() -> u32 {
     0u32
 }
 
-@c_fn("wmwl_transient_request")
-pub fn transient_request(client: WireClient, _manager: WireResource, id: u32) {
-    provide { SeatNative, WireNative, WaylandEvents } {
-        match SeatNative.create(client, id) {
-            .None => WireNative.no_memory(client),
-            .Some(r) => {
-                let global = SeatNative.publish(client)
-                SeatNative.install(r, global)
-                match global {
-                    .None => ext_transient_seat_v1_denied(r),
-                    .Some(g) => ext_transient_seat_v1_ready(r, SeatNative.name(g, client)),
-                }
-            },
+fn transient_missing_request(res: WireResource, request: u32) needs { WlServerDirect } {
+    if transient_seat_inert_step(request) ==
+        TRANSIENT_SEAT_INERT_ACT_MISSING_CAPABILITY {
+        WlServerDirect.resource_post_error(
+            res, TRANSIENT_SEAT_ERROR_MISSING_CAPABILITY,
+            c"transient seat has no input capabilities",
+        )
+    }
+}
+
+@c_fn("wmwl_transient_missing_pointer")
+pub fn transient_missing_pointer(_client: WireClient, res: WireResource, _id: u32) {
+    provide { WlServerDirect } { transient_missing_request(res, TRANSIENT_SEAT_REQUEST_POINTER) }
+}
+
+@c_fn("wmwl_transient_missing_keyboard")
+pub fn transient_missing_keyboard(_client: WireClient, res: WireResource, _id: u32) {
+    provide { WlServerDirect } { transient_missing_request(res, TRANSIENT_SEAT_REQUEST_KEYBOARD) }
+}
+
+@c_fn("wmwl_transient_missing_touch")
+pub fn transient_missing_touch(_client: WireClient, res: WireResource, _id: u32) {
+    provide { WlServerDirect } { transient_missing_request(res, TRANSIENT_SEAT_REQUEST_TOUCH) }
+}
+
+fn transient_write_decimal(dst: std.ffi.MutPtr<u8>, value: u32, start: u64) -> u64 needs { std.Unsafe } {
+    let digits: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let v = value
+    let n: u64 = 0u64
+    if v == 0u32 {
+        dst.write_at(start, 48u8)
+        return start + 1u64
+    }
+    let left = v
+    while left > 0u32 {
+        digits[n] = 48u8 + (left % 10u32).to_u8()
+        n += 1u64
+        left = left / 10u32
+    }
+    let pos = start
+    let idx = n
+    while idx > 0u64 {
+        idx -= 1u64
+        dst.write_at(pos, digits[idx])
+        pos += 1u64
+    }
+    pos
+}
+
+@c_fn("wmwl_transient_bind_seat")
+pub fn transient_bind_seat(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, WlHeap, std.Unsafe } {
+        if data == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
         }
+        let binding = std.ffi.MutPtr.from_raw<TransientSeatBinding>(data).read()
+        let iface = WlServerDirect.wl_seat_interface().raw()
+        let raw = WlServerDirect.resource_create(client, iface, version.to_i32(), id)
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        WlServerDirect.resource_set_implementation(r, binding.seat_table, 0u64, 0u64)
+        let (caps, send_name) = transient_seat_bind_plan(version)
+        WlServerDirect.resource_post_event(r, 0u32, WlArgumentWord { word: caps.to_u64() })
+        if send_name {
+            match wl_alloc_zeroed<u8>(32u64) {
+                .None => {},
+                .Some(buf) => {
+                    let prefix = b"transient-seat-"
+                    let i: u64 = 0u64
+                    while i < prefix.len() {
+                        buf.write_at(i, prefix[i])
+                        i += 1u64
+                    }
+                    let end = transient_write_decimal(buf, binding.cookie, prefix.len())
+                    buf.write_at(end, 0u8)
+                    let name_arg = WlArgumentWord { word: buf.raw() }
+                    WlServerDirect.resource_post_event(r, 1u32, name_arg)
+                    wl_free_raw(buf.raw())
+                },
+            }
+        }
+    }
+}
+
+@c_fn("wmwl_transient_bind_manager")
+pub fn transient_bind_manager(client: WireClient, data: u64, version: u32, id: u32) {
+    provide { WlServerDirect, std.Unsafe } {
+        let iface = WlServerDirect.ext_transient_seat_manager_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(client, iface, version.to_i32(), id)
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        let state = std.ffi.MutPtr.from_raw<TransientSeatState>(data).read()
+        WlServerDirect.resource_set_implementation(r, state.manager_table, data, 0u64)
+    }
+}
+
+@c_fn("wmwl_transient_display_destroyed")
+pub fn transient_display_destroyed(listener: u64, _data: u64) {
+    provide { WlServerDirect, WlHeap, std.Unsafe } {
+        if listener == 0u64 { return }
+        let box_ptr = std.ffi.MutPtr.from_raw<TransientSeatListener>(listener)
+        let fields = box_ptr.read()
+        if fields.state != 0u64 {
+            let state = std.ffi.MutPtr.from_raw<TransientSeatState>(fields.state).read()
+            if state.seat_table != 0u64 { wl_free_raw(state.seat_table) }
+            if state.manager_table != 0u64 { wl_free_raw(state.manager_table) }
+            if state.handle_table != 0u64 { wl_free_raw(state.handle_table) }
+            wl_free_raw(fields.state)
+        }
+        wl_free_raw(listener)
+    }
+}
+
+@c_fn("wmwl_transient_request")
+pub fn transient_request(client: WireClient, manager: WireResource, id: u32) {
+    provide { WlServerDirect, WlHeap, TransientSeatSymbols, std.Unsafe } {
+        let state_raw = WlServerDirect.resource_get_user_data(manager)
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let iface = WlServerDirect.ext_transient_seat_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(
+            client, iface, TRANSIENT_SEAT_HANDLE_VERSION.to_i32(), id,
+        )
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        let state_ptr = std.ffi.MutPtr.from_raw<TransientSeatState>(state_raw)
+        let state = state_ptr.read()
+        let cookie = transient_seat_publish_cookie(state.counter)
+        state_ptr.write(TransientSeatState {
+            counter: cookie,
+            pad: state.pad,
+            seat_table: state.seat_table,
+            manager_table: state.manager_table,
+            handle_table: state.handle_table,
+        })
+        let binding_ptr = match wl_alloc_zeroed<TransientSeatBinding>(std.mem.size_of<TransientSeatBinding>()) {
+            .None => {
+                WlServerDirect.resource_set_implementation(
+                    r, state.handle_table, 0u64,
+                    TransientSeatSymbols.destroy().raw(),
+                )
+                WlServerDirect.resource_post_event(r, 1u32, WlArgumentWord { word: 0u64 })
+                return
+            },
+            .Some(p) => p,
+        }
+        binding_ptr.write(TransientSeatBinding {
+            cookie: cookie,
+            pad: 0u32,
+            seat_table: state.seat_table,
+        })
+        let display = WlServerDirect.client_get_display(client)
+        let seat_iface = WlServerDirect.wl_seat_interface().raw()
+        let global = WlServerDirect.global_create(
+            display, seat_iface, TRANSIENT_SEAT_SEAT_VERSION.to_i32(),
+            binding_ptr.raw(), TransientSeatSymbols.bind_seat().raw(),
+        )
+        if global == 0u64 {
+            wl_free_raw(binding_ptr.raw())
+            WlServerDirect.resource_set_implementation(
+                r, state.handle_table, 0u64,
+                TransientSeatSymbols.destroy().raw(),
+            )
+            WlServerDirect.resource_post_event(r, 1u32, WlArgumentWord { word: 0u64 })
+            return
+        }
+        let handle_ptr = match wl_alloc_zeroed<TransientSeatHandle>(std.mem.size_of<TransientSeatHandle>()) {
+            .None => {
+                WlServerDirect.global_destroy(global)
+                wl_free_raw(binding_ptr.raw())
+                WlServerDirect.resource_set_implementation(
+                    r, state.handle_table, 0u64,
+                    TransientSeatSymbols.destroy().raw(),
+                )
+                WlServerDirect.resource_post_event(r, 1u32, WlArgumentWord { word: 0u64 })
+                return
+            },
+            .Some(p) => p,
+        }
+        handle_ptr.write(TransientSeatHandle {
+            global: global,
+            binding: binding_ptr.raw(),
+        })
+        WlServerDirect.resource_set_implementation(
+            r, state.handle_table, handle_ptr.raw(),
+            TransientSeatSymbols.destroy().raw(),
+        )
+        let global_name = WlServerDirect.global_get_name(global, client)
+        WlServerDirect.resource_post_event(r, 0u32, WlArgumentWord { word: global_name.to_u64() })
     }
 }
 
 @c_fn("wmwl_transient_destroy")
 pub fn transient_destroy(r: WireResource) {
-    provide { SeatNative } {
-        match SeatNative.owned(r) {
-            .None => {},
-            .Some(g) => SeatNative.unpublish(g),
+    provide { WlServerDirect, WlHeap, std.Unsafe } {
+        let handle_raw = WlServerDirect.resource_get_user_data(r)
+        if handle_raw == 0u64 { return }
+        let handle_ptr = std.ffi.MutPtr.from_raw<TransientSeatHandle>(handle_raw)
+        let handle = handle_ptr.read()
+        if handle.global != 0u64 { WlServerDirect.global_destroy(handle.global) }
+        if handle.binding != 0u64 { wl_free_raw(handle.binding) }
+        wl_free_raw(handle_raw)
+    }
+}
+
+@c_fn("wmwl_transient_seat_register")
+pub fn wmwl_transient_seat_register(display: u64) {
+    provide { WlServerDirect, WlHeap, TransientSeatSymbols, std.Unsafe } {
+        let state_ptr = match wl_alloc_zeroed<TransientSeatState>(std.mem.size_of<TransientSeatState>()) {
+            .None => return,
+            .Some(p) => p,
         }
+        let seat_ptr = match wl_alloc_zeroed<WlSeatImpl>(std.mem.size_of<WlSeatImpl>()) {
+            .None => return,
+            .Some(p) => p,
+        }
+        let manager_ptr = match wl_alloc_zeroed<ExtTransientManagerImpl>(std.mem.size_of<ExtTransientManagerImpl>()) {
+            .None => return,
+            .Some(p) => p,
+        }
+        let handle_ptr = match wl_alloc_zeroed<ExtTransientHandleImpl>(std.mem.size_of<ExtTransientHandleImpl>()) {
+            .None => return,
+            .Some(p) => p,
+        }
+        seat_ptr.write(WlSeatImpl {
+            get_pointer: TransientSeatSymbols.missing_pointer(),
+            get_keyboard: TransientSeatSymbols.missing_keyboard(),
+            get_touch: TransientSeatSymbols.missing_touch(),
+            release: TransientSeatSymbols.release(),
+        })
+        manager_ptr.write(ExtTransientManagerImpl {
+            create: TransientSeatSymbols.request(),
+            destroy: TransientSeatSymbols.release(),
+        })
+        handle_ptr.write(ExtTransientHandleImpl {
+            destroy: TransientSeatSymbols.release(),
+        })
+        state_ptr.write(TransientSeatState {
+            counter: transient_seat_counter_init_host(),
+            pad: 0u32,
+            seat_table: seat_ptr.raw(),
+            manager_table: manager_ptr.raw(),
+            handle_table: handle_ptr.raw(),
+        })
+        let listener_ptr = match wl_alloc_zeroed<TransientSeatListener>(std.mem.size_of<TransientSeatListener>()) {
+            .None => return,
+            .Some(p) => p,
+        }
+        listener_ptr.write(TransientSeatListener {
+            next: 0u64,
+            prev: 0u64,
+            notify: TransientSeatSymbols.display_destroyed(),
+            state: state_ptr.raw(),
+        })
+        WlServerDirect.display_add_destroy_listener(display, listener_ptr.raw())
+        let iface = WlServerDirect.ext_transient_seat_manager_v1_interface().raw()
+        let _ = WlServerDirect.global_create(
+            display, iface, TRANSIENT_SEAT_MANAGER_VERSION.to_i32(),
+            state_ptr.raw(), TransientSeatSymbols.bind_manager().raw(),
+        )
     }
 }

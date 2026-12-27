@@ -837,7 +837,7 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     h->fractional_scale_global = wl_global_create(h->display, &wp_fractional_scale_manager_v1_interface, 1, h, fractional_scale_bind);
     workspace_register(h);
     toplevel_icon_register(h);
-    transient_seat_register(h);
+    wmwl_transient_seat_register(h->display);
     input_ext_register(h);
     gestures_register(h);
     tablet_register(h);
