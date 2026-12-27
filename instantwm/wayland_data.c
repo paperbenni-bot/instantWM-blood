@@ -11,28 +11,29 @@
 #include "ext-data-control-v1-server-protocol.h"
 #include "wlr-data-control-unstable-v1-server-protocol.h"
 
-/* --- Blood selection/DnD hooks (backend/selection.blood) ------------------
- * Owner changes and DnD focus transitions are rare, so the host reports them
- * to Blood when the hooks are installed (host_hooks_install). The XWayland bridge always has a Blood default. Other slots start
- * NULL; every call site keeps the matching C fallback for that window and the
- * native tests cross-check both. */
+/* Blood owns policy from the first request, including before hook setup. */
+extern uint64_t wmwl_selection_owner_step(uint32_t, uint32_t, uint32_t);
+extern uint32_t wmwl_selection_device_receives(uint32_t, uint32_t);
+extern int32_t wmwl_selection_mime_match(const uint8_t *, size_t, const uint8_t *, size_t);
+extern uint64_t wmwl_dnd_focus_step(uint32_t, uint32_t);
+extern uint32_t wmwl_dnd_drop_step(uint32_t, uint32_t);
 extern uint64_t wmwl_selection_step(uint32_t owner, uint32_t event);
 WmwlSelectionStepFn g_wmwl_selection_step = wmwl_selection_step;
-WmwlSelectionOwnerFn g_wmwl_selection_owner_step = NULL;
-WmwlSelectionReceivesFn g_wmwl_selection_device_receives = NULL;
-WmwlSelectionMimeFn g_wmwl_selection_mime_match = NULL;
-WmwlDndFocusFn g_wmwl_dnd_focus_step = NULL;
-WmwlDndDropFn g_wmwl_dnd_drop_step = NULL;
+WmwlSelectionOwnerFn g_wmwl_selection_owner_step = wmwl_selection_owner_step;
+WmwlSelectionReceivesFn g_wmwl_selection_device_receives = wmwl_selection_device_receives;
+WmwlSelectionMimeFn g_wmwl_selection_mime_match = wmwl_selection_mime_match;
+WmwlDndFocusFn g_wmwl_dnd_focus_step = wmwl_dnd_focus_step;
+WmwlDndDropFn g_wmwl_dnd_drop_step = wmwl_dnd_drop_step;
 
 void wmwl_set_selection_hooks(WmwlSelectionStepFn step, WmwlSelectionOwnerFn owner,
                               WmwlSelectionReceivesFn receives, WmwlSelectionMimeFn mime,
                               WmwlDndFocusFn dnd_focus, WmwlDndDropFn dnd_drop) {
     g_wmwl_selection_step = step ? step : wmwl_selection_step;
-    g_wmwl_selection_owner_step = owner;
-    g_wmwl_selection_device_receives = receives;
-    g_wmwl_selection_mime_match = mime;
-    g_wmwl_dnd_focus_step = dnd_focus;
-    g_wmwl_dnd_drop_step = dnd_drop;
+    g_wmwl_selection_owner_step = owner ? owner : wmwl_selection_owner_step;
+    g_wmwl_selection_device_receives = receives ? receives : wmwl_selection_device_receives;
+    g_wmwl_selection_mime_match = mime ? mime : wmwl_selection_mime_match;
+    g_wmwl_dnd_focus_step = dnd_focus ? dnd_focus : wmwl_dnd_focus_step;
+    g_wmwl_dnd_drop_step = dnd_drop ? dnd_drop : wmwl_dnd_drop_step;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -90,53 +91,19 @@ static void mime_add(WmwlDataSource *src, const char *mime) {
     src->mimes[src->mime_count++] = dup;
 }
 
-/* MIME matching: compare the media type before any ';' parameters, matching
- * mime_matches in wayland.blood (C fallback plus installed Blood hook). */
-static int mime_matches_ref(const uint8_t *offered, size_t offered_len,
-                            const uint8_t *requested, size_t requested_len) {
-    if (offered == NULL || requested == NULL) return 0;
-    size_t ol = 0;
-    while (ol < offered_len && offered[ol] != ';') ol++;
-    size_t rl = 0;
-    while (rl < requested_len && requested[rl] != ';') rl++;
-    if (ol != rl) return 0;
-    for (size_t i = 0; i < ol; i++) {
-        if (offered[i] != requested[i]) return 0;
-    }
-    return 1;
-}
-
-static int mime_match_apply(int use_hook, const char *offered, const char *requested) {
-    if (offered == NULL || requested == NULL) return 0;
-    size_t ol = strlen(offered);
-    size_t rl = strlen(requested);
-    if (use_hook && g_wmwl_selection_mime_match != NULL) {
-        return g_wmwl_selection_mime_match((const uint8_t *)offered, ol,
-                                           (const uint8_t *)requested, rl) != 0 ? 1 : 0;
-    }
-    return mime_matches_ref((const uint8_t *)offered, ol,
-                            (const uint8_t *)requested, rl);
-}
-
 static int mime_offered(WmwlDataSource *src, const char *mime) {
     if (src == NULL || mime == NULL) return 0;
     for (int i = 0; i < src->mime_count; i++) {
-        if (mime_match_apply(1, src->mimes[i], mime)) return 1;
+        const char *offered = src->mimes[i];
+        if (g_wmwl_selection_mime_match((const uint8_t *)offered, strlen(offered),
+                                        (const uint8_t *)mime, strlen(mime))) return 1;
     }
     return 0;
 }
 
 int32_t wmwl_test_selection_mime_match(const uint8_t *offered, size_t offered_len,
                                        const uint8_t *requested, size_t requested_len) {
-    if (g_wmwl_selection_mime_match != NULL) {
-        return g_wmwl_selection_mime_match(offered, offered_len, requested, requested_len) != 0 ? 1 : 0;
-    }
-    return mime_matches_ref(offered, offered_len, requested, requested_len);
-}
-
-int32_t wmwl_test_selection_mime_match_fallback(const uint8_t *offered, size_t offered_len,
-                                                const uint8_t *requested, size_t requested_len) {
-    return mime_matches_ref(offered, offered_len, requested, requested_len);
+    return g_wmwl_selection_mime_match(offered, offered_len, requested, requested_len);
 }
 
 /* Deliver a source event on whatever protocol the source was created from. */
@@ -257,83 +224,12 @@ static void data_offer_impl_install(WmwlDataOffer *off);
 
 /* --- Selection ownership and broadcast model (backend/selection.blood) --- */
 
-static uint32_t selection_device_receives_ref(uint32_t primary, uint32_t kind) {
-    return kind == WM_DATA_EXT_CONTROL || kind == WM_DATA_WLR_CONTROL ||
-           kind == (primary ? WM_DATA_PRIMARY : WM_DATA_WL);
-}
-
-static uint32_t selection_device_receives_apply(int use_hook, uint32_t primary, uint32_t kind) {
-    if (use_hook && g_wmwl_selection_device_receives != NULL) {
-        return g_wmwl_selection_device_receives(primary, kind) != 0u ? 1u : 0u;
-    }
-    return selection_device_receives_ref(primary, kind);
-}
-
 uint32_t wmwl_test_selection_device_receives(uint32_t primary, uint32_t kind) {
-    return selection_device_receives_apply(1, primary, kind);
-}
-
-uint32_t wmwl_test_selection_device_receives_fallback(uint32_t primary, uint32_t kind) {
-    return selection_device_receives_ref(primary, kind);
-}
-
-static uint64_t selection_owner_step_ref(uint32_t owner, uint32_t ev, uint32_t primary) {
-    uint32_t cur = owner <= WLSEL_OWNER_WM ? owner : WLSEL_OWNER_NONE;
-    uint32_t next = cur;
-    uint32_t flags = WLSEL_ACT_NONE;
-    switch (ev) {
-    case WLSEL_EV_CLIENT_SET:
-        next = WLSEL_OWNER_CLIENT;
-        flags = WLSEL_ACT_BROADCAST;
-        if (primary == 0u) flags |= WLSEL_ACT_CLEAR_WM | WLSEL_ACT_PUSH_XWL;
-        if (cur == WLSEL_OWNER_CLIENT) flags |= WLSEL_ACT_CANCEL_OLD;
-        break;
-    case WLSEL_EV_CLIENT_SET_SAME:
-        next = WLSEL_OWNER_CLIENT;
-        flags = WLSEL_ACT_BROADCAST;
-        if (primary == 0u) flags |= WLSEL_ACT_CLEAR_WM | WLSEL_ACT_PUSH_XWL;
-        break;
-    case WLSEL_EV_CLIENT_CLEAR:
-        next = WLSEL_OWNER_NONE;
-        flags = WLSEL_ACT_BROADCAST;
-        if (primary == 0u) flags |= WLSEL_ACT_CLEAR_WM | WLSEL_ACT_PUSH_XWL;
-        if (cur == WLSEL_OWNER_CLIENT) flags |= WLSEL_ACT_CANCEL_OLD;
-        break;
-    case WLSEL_EV_WM_SET:
-        if (primary != 0u) {
-            next = cur;
-            flags = WLSEL_ACT_NONE;
-        } else {
-            next = WLSEL_OWNER_WM;
-            flags = WLSEL_ACT_BROADCAST | WLSEL_ACT_CLEAR_WM | WLSEL_ACT_PUSH_XWL;
-            if (cur == WLSEL_OWNER_CLIENT) flags |= WLSEL_ACT_CANCEL_OLD;
-        }
-        break;
-    case WLSEL_EV_SOURCE_GONE:
-        if (cur == WLSEL_OWNER_CLIENT) {
-            next = WLSEL_OWNER_NONE;
-            flags = WLSEL_ACT_BROADCAST;
-        }
-        break;
-    default:
-        break;
-    }
-    return (uint64_t)next | ((uint64_t)flags << 8u);
-}
-
-static uint64_t selection_owner_step_decide(int use_hook, uint32_t owner, uint32_t ev, uint32_t primary) {
-    if (use_hook && g_wmwl_selection_owner_step != NULL) {
-        return g_wmwl_selection_owner_step(owner, ev, primary);
-    }
-    return selection_owner_step_ref(owner, ev, primary);
+    return g_wmwl_selection_device_receives(primary, kind);
 }
 
 uint64_t wmwl_test_selection_owner_step(uint32_t owner, uint32_t ev, uint32_t primary) {
-    return selection_owner_step_decide(1, owner, ev, primary);
-}
-
-uint64_t wmwl_test_selection_owner_step_fallback(uint32_t owner, uint32_t ev, uint32_t primary) {
-    return selection_owner_step_ref(owner, ev, primary);
+    return g_wmwl_selection_owner_step(owner, ev, primary);
 }
 
 static uint32_t selection_owner_code_of(WmwlHost *h, int primary) {
@@ -345,7 +241,7 @@ static uint32_t selection_owner_code_of(WmwlHost *h, int primary) {
 
 static uint32_t selection_owner_flags(WmwlHost *h, int primary, uint32_t ev) {
     uint32_t owner = selection_owner_code_of(h, primary);
-    uint64_t step = selection_owner_step_decide(1, owner, ev, primary ? 1u : 0u);
+    uint64_t step = g_wmwl_selection_owner_step(owner, ev, primary ? 1u : 0u);
     return (uint32_t)((step >> 8u) & 0xFFu);
 }
 
@@ -362,7 +258,7 @@ static int selection_due(WmwlHost *h, WmwlDataDevice *dev, int refresh) {
 
 static void clipboard_send_to(WmwlHost *h, WmwlDataDevice *dev, int refresh) {
     if (!selection_due(h, dev, refresh)) return;
-    if (!selection_device_receives_apply(1, 0u, (uint32_t)dev->kind)) return;
+    if (!g_wmwl_selection_device_receives(0u, (uint32_t)dev->kind)) return;
     if (h->selection_source == NULL && !h->wm_clip_owned) {
         device_send_selection(dev, NULL);
         return;
@@ -388,7 +284,7 @@ static void primary_send_to(WmwlHost *h, WmwlDataDevice *dev, int refresh) {
     if (!selection_due(h, dev, refresh)) return;
     if (dev->kind == WM_DATA_WLR_CONTROL && wl_resource_get_version(dev->resource) <
         ZWLR_DATA_CONTROL_DEVICE_V1_PRIMARY_SELECTION_SINCE_VERSION) return;
-    if (!selection_device_receives_apply(1, 1u, (uint32_t)dev->kind)) return;
+    if (!g_wmwl_selection_device_receives(1u, (uint32_t)dev->kind)) return;
     if (h->primary_source == NULL) {
         if (dev->kind == WM_DATA_PRIMARY) device_send_selection(dev, NULL);
         else device_send_primary(dev, NULL);
@@ -632,60 +528,12 @@ static struct wl_resource *drag_offer_create(WmwlHost *h, WmwlDataDevice *dev) {
 
 /* --- DnD focus/drop model hooks (backend/selection.blood) --- */
 
-static uint64_t dnd_focus_step_ref(uint32_t current, uint32_t target) {
-    uint32_t next = target;
-    uint32_t acts = DND_ACT_NONE;
-    if (current == target) {
-        next = current;
-        acts = current != 0u ? DND_ACT_MOTION : DND_ACT_NONE;
-    } else {
-        if (current != 0u) acts |= DND_ACT_LEAVE;
-        if (target != 0u) acts |= DND_ACT_ENTER;
-    }
-    return (uint64_t)next | ((uint64_t)acts << 32u);
-}
-
-static uint64_t dnd_focus_decide(int use_hook, uint32_t current, uint32_t target) {
-    if (use_hook && g_wmwl_dnd_focus_step != NULL) {
-        return g_wmwl_dnd_focus_step(current, target);
-    }
-    return dnd_focus_step_ref(current, target);
-}
-
 uint64_t wmwl_test_dnd_focus_step(uint32_t current, uint32_t target) {
-    return dnd_focus_decide(1, current, target);
-}
-
-uint64_t wmwl_test_dnd_focus_step_fallback(uint32_t current, uint32_t target) {
-    return dnd_focus_step_ref(current, target);
-}
-
-static uint32_t dnd_drop_actions_ref(uint32_t has_target, uint32_t has_source) {
-    uint32_t flags = 0u;
-    if (has_target != 0u) flags |= DND_DROP_SEND_DROP | DND_DROP_LEAVE;
-    if (has_source != 0u) {
-        if (has_target != 0u) {
-            flags |= DND_DROP_PERFORMED | DND_DROP_FINISHED;
-        } else {
-            flags |= DND_DROP_CANCELLED;
-        }
-    }
-    return flags;
-}
-
-static uint32_t dnd_drop_decide(int use_hook, uint32_t has_target, uint32_t has_source) {
-    if (use_hook && g_wmwl_dnd_drop_step != NULL) {
-        return g_wmwl_dnd_drop_step(has_target, has_source);
-    }
-    return dnd_drop_actions_ref(has_target, has_source);
+    return g_wmwl_dnd_focus_step(current, target);
 }
 
 uint32_t wmwl_test_dnd_drop_step(uint32_t has_target, uint32_t has_source) {
-    return dnd_drop_decide(1, has_target, has_source);
-}
-
-uint32_t wmwl_test_dnd_drop_step_fallback(uint32_t has_target, uint32_t has_source) {
-    return dnd_drop_actions_ref(has_target, has_source);
+    return g_wmwl_dnd_drop_step(has_target, has_source);
 }
 
 void drag_motion(WmwlHost *h) {
@@ -693,7 +541,7 @@ void drag_motion(WmwlHost *h) {
     WmwlSurface *under = drag_target_surface_at(h, (int32_t)h->pointer_x, (int32_t)h->pointer_y);
     uint32_t cur_id = h->drag_focus != NULL ? h->drag_focus->id : 0u;
     uint32_t target_id = under != NULL ? under->id : 0u;
-    uint64_t step = dnd_focus_decide(1, cur_id, target_id);
+    uint64_t step = g_wmwl_dnd_focus_step(cur_id, target_id);
     uint32_t acts = (uint32_t)(step >> 32u);
     uint32_t next_id = (uint32_t)(step & 0xFFFFFFFFu);
     if ((acts & DND_ACT_MOTION) != 0u && under != NULL) {
@@ -734,7 +582,7 @@ void drag_drop(WmwlHost *h) {
         ? device_for_client(h, surface_client(h->drag_focus)) : NULL;
     WmwlDataSource *src = h->drag_source != NULL && h->drag_source->resource != NULL
         ? h->drag_source : NULL;
-    uint32_t acts = dnd_drop_decide(1, dev != NULL ? 1u : 0u, src != NULL ? 1u : 0u);
+    uint32_t acts = g_wmwl_dnd_drop_step(dev != NULL ? 1u : 0u, src != NULL ? 1u : 0u);
     if ((acts & DND_DROP_SEND_DROP) != 0u && dev != NULL) {
         wl_data_device_send_drop(dev->resource);
     }

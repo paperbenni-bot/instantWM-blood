@@ -5617,3 +5617,114 @@ int32_t wmwl_test_key_burst(uint64_t handle) {
     if (!ok) return 0;
     return 1;
 }
+
+/* Independent selection and drag policy oracles. */
+static uint64_t selection_owner_step_ref(uint32_t owner, uint32_t ev, uint32_t primary) {
+    uint32_t cur = owner <= WLSEL_OWNER_WM ? owner : WLSEL_OWNER_NONE;
+    uint32_t next = cur;
+    uint32_t flags = WLSEL_ACT_NONE;
+    switch (ev) {
+    case WLSEL_EV_CLIENT_SET:
+        next = WLSEL_OWNER_CLIENT;
+        flags = WLSEL_ACT_BROADCAST;
+        if (primary == 0u) flags |= WLSEL_ACT_CLEAR_WM | WLSEL_ACT_PUSH_XWL;
+        if (cur == WLSEL_OWNER_CLIENT) flags |= WLSEL_ACT_CANCEL_OLD;
+        break;
+    case WLSEL_EV_CLIENT_SET_SAME:
+        next = WLSEL_OWNER_CLIENT;
+        flags = WLSEL_ACT_BROADCAST;
+        if (primary == 0u) flags |= WLSEL_ACT_CLEAR_WM | WLSEL_ACT_PUSH_XWL;
+        break;
+    case WLSEL_EV_CLIENT_CLEAR:
+        next = WLSEL_OWNER_NONE;
+        flags = WLSEL_ACT_BROADCAST;
+        if (primary == 0u) flags |= WLSEL_ACT_CLEAR_WM | WLSEL_ACT_PUSH_XWL;
+        if (cur == WLSEL_OWNER_CLIENT) flags |= WLSEL_ACT_CANCEL_OLD;
+        break;
+    case WLSEL_EV_WM_SET:
+        if (primary != 0u) {
+            next = cur;
+            flags = WLSEL_ACT_NONE;
+        } else {
+            next = WLSEL_OWNER_WM;
+            flags = WLSEL_ACT_BROADCAST | WLSEL_ACT_CLEAR_WM | WLSEL_ACT_PUSH_XWL;
+            if (cur == WLSEL_OWNER_CLIENT) flags |= WLSEL_ACT_CANCEL_OLD;
+        }
+        break;
+    case WLSEL_EV_SOURCE_GONE:
+        if (cur == WLSEL_OWNER_CLIENT) {
+            next = WLSEL_OWNER_NONE;
+            flags = WLSEL_ACT_BROADCAST;
+        }
+        break;
+    default:
+        break;
+    }
+    return (uint64_t)next | ((uint64_t)flags << 8u);
+}
+
+uint64_t wmwl_test_selection_owner_step_fallback(uint32_t owner, uint32_t ev, uint32_t primary) {
+    return selection_owner_step_ref(owner, ev, primary);
+}
+
+static uint32_t selection_device_receives_ref(uint32_t primary, uint32_t kind) {
+    return kind == WM_DATA_EXT_CONTROL || kind == WM_DATA_WLR_CONTROL ||
+           kind == (primary ? WM_DATA_PRIMARY : WM_DATA_WL);
+}
+
+uint32_t wmwl_test_selection_device_receives_fallback(uint32_t primary, uint32_t kind) {
+    return selection_device_receives_ref(primary, kind);
+}
+
+static int mime_matches_ref(const uint8_t *offered, size_t offered_len,
+                            const uint8_t *requested, size_t requested_len) {
+    if (offered == NULL || requested == NULL) return 0;
+    size_t ol = 0;
+    while (ol < offered_len && offered[ol] != ';') ol++;
+    size_t rl = 0;
+    while (rl < requested_len && requested[rl] != ';') rl++;
+    if (ol != rl) return 0;
+    for (size_t i = 0; i < ol; i++) {
+        if (offered[i] != requested[i]) return 0;
+    }
+    return 1;
+}
+
+int32_t wmwl_test_selection_mime_match_fallback(const uint8_t *offered, size_t offered_len,
+                                                const uint8_t *requested, size_t requested_len) {
+    return mime_matches_ref(offered, offered_len, requested, requested_len);
+}
+
+static uint64_t dnd_focus_step_ref(uint32_t current, uint32_t target) {
+    uint32_t next = target;
+    uint32_t acts = DND_ACT_NONE;
+    if (current == target) {
+        next = current;
+        acts = current != 0u ? DND_ACT_MOTION : DND_ACT_NONE;
+    } else {
+        if (current != 0u) acts |= DND_ACT_LEAVE;
+        if (target != 0u) acts |= DND_ACT_ENTER;
+    }
+    return (uint64_t)next | ((uint64_t)acts << 32u);
+}
+
+uint64_t wmwl_test_dnd_focus_step_fallback(uint32_t current, uint32_t target) {
+    return dnd_focus_step_ref(current, target);
+}
+
+static uint32_t dnd_drop_actions_ref(uint32_t has_target, uint32_t has_source) {
+    uint32_t flags = 0u;
+    if (has_target != 0u) flags |= DND_DROP_SEND_DROP | DND_DROP_LEAVE;
+    if (has_source != 0u) {
+        if (has_target != 0u) {
+            flags |= DND_DROP_PERFORMED | DND_DROP_FINISHED;
+        } else {
+            flags |= DND_DROP_CANCELLED;
+        }
+    }
+    return flags;
+}
+
+uint32_t wmwl_test_dnd_drop_step_fallback(uint32_t has_target, uint32_t has_source) {
+    return dnd_drop_actions_ref(has_target, has_source);
+}
