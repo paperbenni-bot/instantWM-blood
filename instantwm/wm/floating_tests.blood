@@ -596,3 +596,128 @@ test "manage client adopts window props aspect hints" {
     assert c.min_aspect == 4i32.to_f32() / 3i32.to_f32()
     assert c.max_aspect == 16i32.to_f32() / 9i32.to_f32()
 }
+
+fn floating_hint_fixture_client(win: u32, placement: Placement, geo: Rect) -> Client {
+    let c = Client.new(win)
+    c.tags = tag_single(1)
+    c.mode.placement = placement
+    c.geo = geo
+    c.old_geo = geo
+    c.border_width = 3i32
+    c.old_border_width = 3i32
+    c
+}
+
+test "fixed-size floating hint changes reconfigure and recenter the window" {
+    let s = floating_fixture_state()
+    let geo = Rect { x: 50i32, y: 100i32, w: 600i32, h: 400i32 }
+    let c = floating_hint_fixture_client(120u32, .Floating, geo)
+    c.size_hints_valid = true
+    c.size_hints = SizeHints {
+        base_width: 0i32, base_height: 0i32, width_inc: 0i32, height_inc: 0i32,
+        max_width: 700i32, max_height: 480i32, min_width: 600i32, min_height: 400i32,
+    }
+    assert s.model.add_client(1u64, move c)
+    // The new fixed hint grows the surface by 100x80 px: keep the centre,
+    // update saved float geometry, and emit one Configure.
+    let c2 = fixture_client(s, 120u32)
+    c2.size_hints = SizeHints {
+        base_width: 0i32, base_height: 0i32, width_inc: 0i32, height_inc: 0i32,
+        max_width: 700i32, max_height: 480i32, min_width: 700i32, min_height: 480i32,
+    }
+    c2.is_fixed_size = true
+    assert Model.update_client(mut s.model, 120u32, move c2)
+    let fx = floating_apply_hint_size(mut s.model, 120u32)
+    let after = fixture_client(s, 120u32)
+    assert after.geo == Rect { x: 0i32, y: 60i32, w: 700i32, h: 480i32 }
+    match after.saved_float {
+        .Some(sf) => assert sf.rect == after.geo,
+        .None => assert false,
+    }
+    assert fx.len() == 1u64
+    match fx[0].clone() {
+        .Configure { win, rect } => {
+            assert win == 120u32
+            assert rect == after.geo
+        }
+        _ => assert false,
+    }
+    // Unchanged hints are a no-op.
+    assert floating_apply_hint_size(mut s.model, 120u32).is_empty()
+    // Reducing max size shrinks back to the new fixed bounds.
+    let c3 = fixture_client(s, 120u32)
+    c3.size_hints = SizeHints {
+        base_width: 0i32, base_height: 0i32, width_inc: 0i32, height_inc: 0i32,
+        max_width: 600i32, max_height: 400i32, min_width: 600i32, min_height: 400i32,
+    }
+    assert Model.update_client(mut s.model, 120u32, move c3)
+    let fx_shrink = floating_apply_hint_size(mut s.model, 120u32)
+    let shrunk = fixture_client(s, 120u32)
+    assert shrunk.geo == Rect { x: 50i32, y: 100i32, w: 600i32, h: 400i32 }
+    assert fx_shrink.len() == 1u64
+}
+
+test "floating hint resize ignores tiled snapped and transiently invalid hints" {
+    let s = floating_fixture_state()
+    let geo = Rect { x: 50i32, y: 30i32, w: 300i32, h: 200i32 }
+    let tiled = floating_hint_fixture_client(121u32, .Tiling, geo)
+    tiled.size_hints_valid = true
+    tiled.size_hints = SizeHints {
+        base_width: 0i32, base_height: 0i32, width_inc: 0i32, height_inc: 0i32,
+        max_width: 500i32, max_height: 400i32, min_width: 300i32, min_height: 200i32,
+    }
+    assert s.model.add_client(1u64, move tiled)
+    assert floating_apply_hint_size(mut s.model, 121u32).is_empty()
+    let snapped = floating_hint_fixture_client(122u32, .Floating, geo)
+    snapped.snap = .Left
+    snapped.size_hints_valid = true
+    snapped.size_hints = SizeHints {
+        base_width: 0i32, base_height: 0i32, width_inc: 0i32, height_inc: 0i32,
+        max_width: 500i32, max_height: 400i32, min_width: 400i32, min_height: 250i32,
+    }
+    assert s.model.add_client(1u64, move snapped)
+    assert floating_apply_hint_size(mut s.model, 122u32).is_empty()
+    let invalid = floating_hint_fixture_client(123u32, .Floating, geo)
+    invalid.size_hints_valid = true
+    invalid.size_hints = SizeHints {
+        base_width: 0i32, base_height: 0i32, width_inc: 0i32, height_inc: 0i32,
+        max_width: 700i32, max_height: 480i32, min_width: 706i32, min_height: 513i32,
+    }
+    assert s.model.add_client(1u64, move invalid)
+    // Between set_min_size(706,513) and set_max_size(706,513) the snapshot is
+    // transiently invalid; do not resize to the old max.
+    assert floating_apply_hint_size(mut s.model, 123u32).is_empty()
+}
+
+test "property refresh applies changed fixed-size floating hints" {
+    let s = floating_fixture_state()
+    let geo = Rect { x: 50i32, y: 100i32, w: 700i32, h: 480i32 }
+    let c = floating_hint_fixture_client(124u32, .Floating, geo)
+    c.size_hints_valid = true
+    c.size_hints = SizeHints {
+        base_width: 0i32, base_height: 0i32, width_inc: 0i32, height_inc: 0i32,
+        max_width: 700i32, max_height: 480i32, min_width: 700i32, min_height: 480i32,
+    }
+    c.is_fixed_size = true
+    assert s.model.add_client(1u64, move c)
+    let props = WindowProps.new(124u32)
+    props.size_hints_valid = true
+    props.size_hints = SizeHints {
+        base_width: 0i32, base_height: 0i32, width_inc: 0i32, height_inc: 0i32,
+        max_width: 710i32, max_height: 490i32, min_width: 710i32, min_height: 490i32,
+    }
+    let out = refresh_properties_outcome(mut s, props)
+    let after = fixture_client(s, 124u32)
+    assert after.geo == Rect { x: 45i32, y: 95i32, w: 710i32, h: 490i32 }
+    assert after.is_fixed_size
+    let configured = false
+    for e in out.effects.view_of() {
+        match e.clone() {
+            .Configure { win, rect } => if win == 124u32 && rect == after.geo {
+                configured = true
+            },
+            _ => {}
+        }
+    }
+    assert configured
+}

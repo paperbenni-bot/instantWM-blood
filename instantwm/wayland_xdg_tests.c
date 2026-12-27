@@ -132,13 +132,23 @@ static void xt_drain_events(WmwlHost *h) {
     while (pop_event(h, &ev)) {}
 }
 
-static int xt_wait_map_request(WmwlHost *h, uint32_t *win) {
+static int xt_wait_map_request_full(WmwlHost *h, uint32_t *win,
+                                    int32_t *w, int32_t *h_out) {
     WmwlEvent ev;
     for (int i = 0; i < 2048; i++) {
         if (!pop_event(h, &ev)) return 0;
-        if (ev.kind == WM_EVENT_MAP_REQUEST) { *win = ev.win; return 1; }
+        if (ev.kind == WM_EVENT_MAP_REQUEST) {
+            *win = ev.win;
+            if (w != NULL) *w = ev.w;
+            if (h_out != NULL) *h_out = ev.h;
+            return 1;
+        }
     }
     return 0;
+}
+
+static int xt_wait_map_request(WmwlHost *h, uint32_t *win) {
+    return xt_wait_map_request_full(h, win, NULL, NULL);
 }
 
 typedef struct XdgTestBuf {
@@ -190,6 +200,7 @@ typedef struct XdgTestTop {
     struct xdg_surface *xs;
     struct xdg_toplevel *tl;
     uint32_t win;
+    int32_t map_w, map_h;
     int auto_ack;
     int configure_count;
     uint32_t serials[16];
@@ -259,7 +270,9 @@ static const struct xdg_toplevel_listener xt_top_tl_listener = {
     .wm_capabilities = xt_top_tl_caps,
 };
 
-static int xt_top_create(XdgTestClient *c, XdgTestTop *t, const char *title) {
+static int xt_top_create_sized(XdgTestClient *c, XdgTestTop *t, const char *title,
+                               int32_t min_w, int32_t min_h,
+                               int32_t max_w, int32_t max_h) {
     memset(t, 0, sizeof *t);
     t->c = c;
     t->auto_ack = 1;
@@ -273,9 +286,15 @@ static int xt_top_create(XdgTestClient *c, XdgTestTop *t, const char *title) {
     if (t->tl == NULL) return 0;
     xdg_toplevel_add_listener(t->tl, &xt_top_tl_listener, t);
     if (title != NULL) xdg_toplevel_set_title(t->tl, title);
+    if (min_w > 0 || min_h > 0) xdg_toplevel_set_min_size(t->tl, min_w, min_h);
+    if (max_w > 0 || max_h > 0) xdg_toplevel_set_max_size(t->tl, max_w, max_h);
     wl_surface_commit(t->surface);
     xt_pump(c, 6);
-    return xt_wait_map_request(c->host, &t->win);
+    return xt_wait_map_request_full(c->host, &t->win, &t->map_w, &t->map_h);
+}
+
+static int xt_top_create(XdgTestClient *c, XdgTestTop *t, const char *title) {
+    return xt_top_create_sized(c, t, title, 0, 0, 0, 0);
 }
 
 static int xt_top_map(XdgTestClient *c, XdgTestTop *t, int32_t x, int32_t y,
@@ -820,6 +839,26 @@ int32_t wmwl_test_xdg_shell_toplevel(uint64_t handle) {
         }
         (void)wmwl_set_fullscreen(handle, zt.win, 0);
         xt_close(&z);
+    }
+    /* Fixed-size first commit (Qt-style min==max before any buffer): the
+     * map request must advertise the requested size, never the 1x1
+     * placeholder. */
+    if (ok) {
+        XdgTestClient fixed;
+        if (!xt_open(h, handle, &fixed)) return 0;
+        xt_drain_events(h);
+        XdgTestTop ft;
+        if (!xt_top_create_sized(&fixed, &ft, "fixed-hints", 700, 480, 700, 480)) {
+            xt_close(&fixed);
+            return 0;
+        }
+        if (ft.map_w != 700 || ft.map_h != 480) {
+            fprintf(stderr, "instantwm[xdg-test]: fixed-size map request %dx%d\n",
+                    (int)ft.map_w, (int)ft.map_h);
+            ok = 0;
+        }
+        xt_top_destroy(&ft);
+        xt_close(&fixed);
     }
     return ok ? 1 : 0;
 }
