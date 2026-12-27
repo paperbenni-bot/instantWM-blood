@@ -184,11 +184,6 @@ static void layer_surface_ack_configure(struct wl_client *client, struct wl_reso
     if (s != NULL) s->configured = 1;
 }
 
-static void layer_surface_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 /* set_layer is double-buffered (applied on the next wl_surface.commit). The
  * pending layer lives in a side table keyed by surface so no wayland_host.h
  * changes are needed; commit calls layer_surface_commit from
@@ -286,7 +281,7 @@ static const struct zwlr_layer_surface_v1_interface layer_surface_impl = {
     .set_keyboard_interactivity = layer_surface_set_keyboard_interactivity,
     .get_popup = layer_surface_get_popup,
     .ack_configure = layer_surface_ack_configure,
-    .destroy = layer_surface_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_layer = layer_surface_set_layer,
 };
 
@@ -333,14 +328,9 @@ static void layer_shell_get_layer_surface(struct wl_client *client, struct wl_re
     wl_resource_set_implementation(r, &layer_surface_impl, s, layer_surface_resource_destroy);
 }
 
-static void layer_shell_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zwlr_layer_shell_v1_interface layer_shell_impl = {
     .get_layer_surface = layer_shell_get_layer_surface,
-    .destroy = layer_shell_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 void layer_shell_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
@@ -465,12 +455,8 @@ void idle_surface_gone(struct wl_resource *surface) {
     if (changed) idle_sync(h);
 }
 
-static void idle_inhibitor_destroy_req(struct wl_client *client, struct wl_resource *res) {    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zwp_idle_inhibitor_v1_interface idle_inhibitor_impl = {
-    .destroy = idle_inhibitor_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void idle_inhibitor_resource_destroy(struct wl_resource *res) {
@@ -495,14 +481,9 @@ static void idle_inhibit_create(struct wl_client *client, struct wl_resource *re
     idle_sync(&g_host);
 }
 
-static void idle_inhibit_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zwp_idle_inhibit_manager_v1_interface idle_inhibit_impl = {
     .create_inhibitor = idle_inhibit_create,
-    .destroy = idle_inhibit_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 void idle_inhibit_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
@@ -512,13 +493,8 @@ void idle_inhibit_bind(struct wl_client *client, void *data, uint32_t version, u
     wl_resource_set_implementation(res, &idle_inhibit_impl, NULL, NULL);
 }
 
-static void idle_notification_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct ext_idle_notification_v1_interface idle_notification_impl = {
-    .destroy = idle_notification_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void idle_notification_resource_destroy(struct wl_resource *res) {
@@ -545,15 +521,10 @@ static void idle_notifier_get_notification(struct wl_client *client, struct wl_r
     idle_timer_arm(n);
 }
 
-static void idle_notifier_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 /* v2 adds get_input_idle_notification; the global is bound at v1, so only the
  * v1 request set is implemented (the interface struct still needs the field). */
 static const struct ext_idle_notifier_v1_interface idle_notifier_impl = {
-    .destroy = idle_notifier_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_idle_notification = idle_notifier_get_notification,
 };
 
@@ -670,14 +641,9 @@ static void lock_surface_ack_configure(struct wl_client *client, struct wl_resou
     ls->configured = 1;
 }
 
-static void lock_surface_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct ext_session_lock_surface_v1_interface lock_surface_impl = {
     .ack_configure = lock_surface_ack_configure,
-    .destroy = lock_surface_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void lock_surface_resource_destroy(struct wl_resource *res) {
@@ -737,13 +703,8 @@ static void session_lock_unlock_and_destroy(struct wl_client *client, struct wl_
     wl_resource_destroy(res);
 }
 
-static void session_lock_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct ext_session_lock_v1_interface session_lock_impl = {
-    .destroy = session_lock_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_lock_surface = session_lock_get_surface,
     .unlock_and_destroy = session_lock_unlock_and_destroy,
 };
@@ -776,13 +737,8 @@ static void session_lock_manager_lock(struct wl_client *client, struct wl_resour
     session_lock_enter(h);
 }
 
-static void session_lock_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct ext_session_lock_manager_v1_interface session_lock_manager_impl = {
-    .destroy = session_lock_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .lock = session_lock_manager_lock,
 };
 
@@ -812,11 +768,6 @@ typedef struct WmwlCopyFrame {
     int with_damage;
     int overlay_cursor;
 } WmwlCopyFrame;
-
-static void screencopy_frame_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static const struct zwlr_screencopy_frame_v1_interface screencopy_frame_impl;
 
@@ -878,7 +829,7 @@ static void screencopy_copy_with_damage(struct wl_client *client, struct wl_reso
 
 static const struct zwlr_screencopy_frame_v1_interface screencopy_frame_impl = {
     .copy = screencopy_copy,
-    .destroy = screencopy_frame_destroy_req,
+    .destroy = wmwl_resource_release,
     .copy_with_damage = screencopy_copy_with_damage,
 };
 
@@ -950,15 +901,10 @@ static void screencopy_capture_output_region(struct wl_client *client, struct wl
     screencopy_start(client, res, id, overlay_cursor, left, top, right - left, bottom - top);
 }
 
-static void screencopy_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zwlr_screencopy_manager_v1_interface screencopy_manager_impl = {
     .capture_output = screencopy_capture_output,
     .capture_output_region = screencopy_capture_output_region,
-    .destroy = screencopy_manager_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 void screencopy_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {

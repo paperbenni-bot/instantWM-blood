@@ -271,13 +271,8 @@ int dmabuf_supported(WmwlHost *h, uint32_t format, uint64_t modifier) {
 /* Feedback                                                                   */
 /* ------------------------------------------------------------------------- */
 
-static void feedback_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zwp_linux_dmabuf_feedback_v1_interface feedback_impl = {
-    .destroy = feedback_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void dmabuf_feedback_send_device(struct wl_resource *res, dev_t dev, int target) {
@@ -424,11 +419,6 @@ static void params_resource_destroy(struct wl_resource *res) {
     free(p);
 }
 
-static void params_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void params_add(struct wl_client *client, struct wl_resource *res, int32_t fd,
                        uint32_t plane_idx, uint32_t offset, uint32_t stride,
                        uint32_t modifier_hi, uint32_t modifier_lo) {
@@ -540,7 +530,7 @@ static void params_create_immediate(struct wl_client *client, struct wl_resource
 }
 
 static const struct zwp_linux_buffer_params_v1_interface params_impl = {
-    .destroy = params_destroy_req,
+    .destroy = wmwl_resource_release,
     .add = params_add,
     .create = params_create_req,
     .create_immed = params_create_immediate,
@@ -549,11 +539,6 @@ static const struct zwp_linux_buffer_params_v1_interface params_impl = {
 /* ------------------------------------------------------------------------- */
 /* linux-dmabuf manager                                                       */
 /* ------------------------------------------------------------------------- */
-
-static void dmabuf_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void dmabuf_create_params(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     struct wl_resource *r = wl_resource_create(client, &zwp_linux_buffer_params_v1_interface,
@@ -577,7 +562,7 @@ static void dmabuf_get_surface_feedback(struct wl_client *client, struct wl_reso
 }
 
 static const struct zwp_linux_dmabuf_v1_interface dmabuf_impl = {
-    .destroy = dmabuf_destroy_req,
+    .destroy = wmwl_resource_release,
     .create_params = dmabuf_create_params,
     .get_default_feedback = dmabuf_get_default_feedback,
     .get_surface_feedback = dmabuf_get_surface_feedback,
@@ -869,11 +854,6 @@ void sync_surface_presented(WmwlSurface *s) {
 
 /* --- syncobj resources --- */
 
-static void timeline_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void timeline_resource_destroy(struct wl_resource *res) {
     WmwlSyncTimeline *t = wl_resource_get_user_data(res);
     if (t == NULL) return;
@@ -882,7 +862,7 @@ static void timeline_resource_destroy(struct wl_resource *res) {
 }
 
 static const struct wp_linux_drm_syncobj_timeline_v1_interface timeline_impl = {
-    .destroy = timeline_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void syncobj_import_timeline(struct wl_client *client, struct wl_resource *res,
@@ -894,11 +874,6 @@ static void syncobj_import_timeline(struct wl_client *client, struct wl_resource
     if (t == NULL) { close(fd); wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
     t->fd = fd;
     wl_resource_set_implementation(r, &timeline_impl, t, timeline_resource_destroy);
-}
-
-static void syncobj_surface_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void syncobj_surface_resource_destroy(struct wl_resource *res) {
@@ -951,7 +926,7 @@ static void syncobj_set_release(struct wl_client *client, struct wl_resource *re
 }
 
 static const struct wp_linux_drm_syncobj_surface_v1_interface syncobj_surface_impl = {
-    .destroy = syncobj_surface_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_acquire_point = syncobj_set_acquire,
     .set_release_point = syncobj_set_release,
 };
@@ -971,13 +946,8 @@ static void syncobj_get_surface(struct wl_client *client, struct wl_resource *re
     wl_resource_set_implementation(r, &syncobj_surface_impl, s, syncobj_surface_resource_destroy);
 }
 
-static void syncobj_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct wp_linux_drm_syncobj_manager_v1_interface syncobj_manager_impl = {
-    .destroy = syncobj_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_surface = syncobj_get_surface,
     .import_timeline = syncobj_import_timeline,
 };
@@ -1003,11 +973,6 @@ void syncobj_bind(struct wl_client *client, void *data, uint32_t version, uint32
  * hook): on a headless/software host without an accessible DRM device, the
  * linux-dmabuf v4 feedback / v3 format list remains the advertised path.
  */
-static void wl_drm_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void wl_drm_authenticate(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     (void)client; (void)id;
     wl_drm_send_authenticated(res);

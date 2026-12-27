@@ -234,11 +234,6 @@ static void workspace_queue(int kind, uint32_t seq, const char *name) {
     if (name != NULL) snprintf(a->name, sizeof a->name, "%s", name);
 }
 
-static void workspace_handle_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void workspace_handle_activate(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     WorkspaceHandle *hd = wl_resource_get_user_data(res);
@@ -267,7 +262,7 @@ static void workspace_handle_remove_req(struct wl_client *client, struct wl_reso
 }
 
 static const struct ext_workspace_handle_v1_interface workspace_handle_impl = {
-    .destroy = workspace_handle_destroy_req,
+    .destroy = wmwl_resource_release,
     .activate = workspace_handle_activate,
     .deactivate = workspace_handle_deactivate,
     .assign = workspace_handle_assign,
@@ -280,14 +275,9 @@ static void workspace_group_create(struct wl_client *client, struct wl_resource 
     workspace_queue(WORKSPACE_ACT_CREATE, 0, workspace != NULL ? workspace : "");
 }
 
-static void workspace_group_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct ext_workspace_group_handle_v1_interface workspace_group_impl = {
     .create_workspace = workspace_group_create,
-    .destroy = workspace_group_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 /* --- commit processing --- */

@@ -256,11 +256,6 @@ static void ti_resource_destroy(struct wl_resource *res) {
     free(ti);
 }
 
-static void ti_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void ti_enable_req(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     TiRes *ti = wl_resource_get_user_data(res);
@@ -375,7 +370,7 @@ static void ti_commit_req(struct wl_client *client, struct wl_resource *res) {
 }
 
 static const struct zwp_text_input_v3_interface text_input_impl = {
-    .destroy = ti_destroy_req,
+    .destroy = wmwl_resource_release,
     .enable = ti_enable_req,
     .disable = ti_disable_req,
     .set_surrounding_text = ti_set_surrounding_req,
@@ -384,11 +379,6 @@ static const struct zwp_text_input_v3_interface text_input_impl = {
     .set_cursor_rectangle = ti_set_cursor_rectangle_req,
     .commit = ti_commit_req,
 };
-
-static void text_input_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void text_input_manager_get(struct wl_client *client, struct wl_resource *res,
                                    uint32_t id, struct wl_resource *seat) {
@@ -407,7 +397,7 @@ static void text_input_manager_get(struct wl_client *client, struct wl_resource 
 }
 
 static const struct zwp_text_input_manager_v3_interface text_input_manager_impl = {
-    .destroy = text_input_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_text_input = text_input_manager_get,
 };
 
@@ -420,11 +410,6 @@ static void text_input_bind(struct wl_client *client, void *data, uint32_t versi
 }
 
 /* --- input method: popup + keyboard grab --------------------------------- */
-
-static void popup_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void popup_resource_destroy(struct wl_resource *res) {
     TiPopup *p = wl_resource_get_user_data(res);
@@ -443,7 +428,7 @@ static void popup_resource_destroy(struct wl_resource *res) {
 }
 
 static const struct zwp_input_popup_surface_v2_interface popup_impl = {
-    .destroy = popup_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void grab_resource_destroy(struct wl_resource *res) {
@@ -455,13 +440,8 @@ static void grab_resource_destroy(struct wl_resource *res) {
     }
 }
 
-static void grab_release_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zwp_input_method_keyboard_grab_v2_interface grab_impl = {
-    .release = grab_release_req,
+    .release = wmwl_resource_release,
 };
 
 static void grab_send_keymap(WmwlHost *h, struct wl_resource *grab) {
@@ -585,11 +565,6 @@ static void im_resource_destroy(struct wl_resource *res) {
     free(im);
 }
 
-static void im_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void im_commit_string_req(struct wl_client *client, struct wl_resource *res,
                                  const char *text) {
     (void)client;
@@ -684,7 +659,7 @@ static const struct zwp_input_method_v2_interface input_method_impl = {
     .commit = im_commit_req,
     .get_input_popup_surface = im_get_popup_req,
     .grab_keyboard = im_grab_keyboard_req,
-    .destroy = im_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void input_method_manager_get(struct wl_client *client, struct wl_resource *res,
@@ -710,14 +685,9 @@ static void input_method_manager_get(struct wl_client *client, struct wl_resourc
         im_send_state(g_text.active_ti, 1);
 }
 
-static void input_method_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zwp_input_method_manager_v2_interface input_method_manager_impl = {
     .get_input_method = input_method_manager_get,
-    .destroy = input_method_manager_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void input_method_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {

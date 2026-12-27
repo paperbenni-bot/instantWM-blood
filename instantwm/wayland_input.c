@@ -579,13 +579,8 @@ void modifiers_send(WmwlHost *h) {
 /* Seat: keyboard, pointer, touch                                             */
 /* ------------------------------------------------------------------------- */
 
-static void keyboard_release_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct wl_keyboard_interface keyboard_impl = {
-    .release = keyboard_release_req,
+    .release = wmwl_resource_release,
 };
 
 static void keyboard_resource_destroy(struct wl_resource *res) {
@@ -811,14 +806,9 @@ static void pointer_set_cursor(struct wl_client *client, struct wl_resource *res
     cursor_presentation_changed(h);
 }
 
-static void pointer_release_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct wl_pointer_interface pointer_impl = {
     .set_cursor = pointer_set_cursor,
-    .release = pointer_release_req,
+    .release = wmwl_resource_release,
 };
 
 static void pointer_resource_destroy(struct wl_resource *res) {
@@ -848,11 +838,6 @@ static void pointer_resource_destroy(struct wl_resource *res) {
     }
 }
 
-static void touch_release_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void seat_caps_send(WmwlHost *h, struct wl_resource *res) {
     uint32_t caps = WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD;
     if (h != NULL && h->touch_available) caps |= WL_SEAT_CAPABILITY_TOUCH;
@@ -868,7 +853,7 @@ void seat_capabilities_update(WmwlHost *h) {
 }
 
 static const struct wl_touch_interface touch_impl = {
-    .release = touch_release_req,
+    .release = wmwl_resource_release,
 };
 
 static void touch_resource_destroy(struct wl_resource *res) {
@@ -969,16 +954,11 @@ static void seat_resource_destroy(struct wl_resource *res) {
     free(sr);
 }
 
-static void seat_release_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct wl_seat_interface seat_impl = {
     .get_pointer = seat_get_pointer,
     .get_keyboard = seat_get_keyboard,
     .get_touch = seat_get_touch,
-    .release = seat_release_req,
+    .release = wmwl_resource_release,
 };
 
 void seat_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {

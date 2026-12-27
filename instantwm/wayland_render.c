@@ -139,19 +139,9 @@ void buffer_resource_destroy(struct wl_resource *res) {
     buffer_maybe_free(b);
 }
 
-static void buffer_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 const struct wl_buffer_interface buffer_impl = {
-    .destroy = buffer_destroy_req,
+    .destroy = wmwl_resource_release,
 };
-
-static void shm_pool_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 /* Runs on both the destroy request and client disconnect. */
 static void shm_pool_resource_destroy(struct wl_resource *res) {
@@ -232,7 +222,7 @@ static void shm_pool_resize(struct wl_client *client, struct wl_resource *res, i
 
 static const struct wl_shm_pool_interface shm_pool_impl = {
     .create_buffer = shm_pool_create_buffer,
-    .destroy = shm_pool_destroy_req,
+    .destroy = wmwl_resource_release,
     .resize = shm_pool_resize,
 };
 

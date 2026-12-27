@@ -50,35 +50,20 @@ static void handle_resource_destroy(struct wl_resource *res) {
 
 /* --- ext-foreign-toplevel-list-v1 --- */
 
-static void ext_handle_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct ext_foreign_toplevel_handle_v1_interface ext_handle_impl = {
-    .destroy = ext_handle_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void ext_list_stop(struct wl_client *client, struct wl_resource *res) {
     (void)client; (void)res;
 }
 
-static void ext_list_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct ext_foreign_toplevel_list_v1_interface ext_list_impl = {
     .stop = ext_list_stop,
-    .destroy = ext_list_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 /* --- zwlr-foreign-toplevel-management-v1 --- */
-
-static void wlr_handle_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void wlr_handle_activate(struct wl_client *client, struct wl_resource *res,
                                 struct wl_resource *seat) {
@@ -156,7 +141,7 @@ static const struct zwlr_foreign_toplevel_handle_v1_interface wlr_handle_impl = 
     .activate = wlr_handle_activate,
     .close = wlr_handle_close,
     .set_rectangle = wlr_handle_set_rectangle,
-    .destroy = wlr_handle_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_fullscreen = wlr_handle_set_fullscreen,
     .unset_fullscreen = wlr_handle_unset_fullscreen,
 };

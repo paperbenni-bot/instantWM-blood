@@ -44,19 +44,14 @@ static GestureState g_gest;
 
 /* --- gesture objects ------------------------------------------------------ */
 
-static void gesture_obj_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zwp_pointer_gesture_swipe_v1_interface swipe_impl = {
-    .destroy = gesture_obj_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 static const struct zwp_pointer_gesture_pinch_v1_interface pinch_impl = {
-    .destroy = gesture_obj_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 static const struct zwp_pointer_gesture_hold_v1_interface hold_impl = {
-    .destroy = gesture_obj_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void gesture_obj_resource_destroy(struct wl_resource *res) {
@@ -110,15 +105,10 @@ static void gestures_get_hold(struct wl_client *client, struct wl_resource *res,
     gesture_obj_create(client, res, id, pointer, GEST_HOLD);
 }
 
-static void gestures_mgr_release(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zwp_pointer_gestures_v1_interface gestures_mgr_impl = {
     .get_swipe_gesture = gestures_get_swipe,
     .get_pinch_gesture = gestures_get_pinch,
-    .release = gestures_mgr_release,
+    .release = wmwl_resource_release,
     .get_hold_gesture = gestures_get_hold,
 };
 

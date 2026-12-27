@@ -131,11 +131,6 @@ static WmwlRect positioner_solve(WmwlPositioner p, WmwlRect target);
 /* xdg-shell (server side)                                                    */
 /* ------------------------------------------------------------------------- */
 
-static void xdg_toplevel_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void srv_xdg_toplevel_set_parent(struct wl_client *client, struct wl_resource *res,
                                    struct wl_resource *parent) {
     (void)client;
@@ -361,7 +356,7 @@ static void srv_xdg_toplevel_set_minimized(struct wl_client *client, struct wl_r
 }
 
 static const struct xdg_toplevel_interface xdg_toplevel_impl = {
-    .destroy = xdg_toplevel_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_parent = srv_xdg_toplevel_set_parent,
     .set_title = srv_xdg_toplevel_set_title,
     .set_app_id = srv_xdg_toplevel_set_app_id,
@@ -710,11 +705,6 @@ static void xdg_popup_resource_destroy(struct wl_resource *res) {
     }
 }
 
-static void xdg_surface_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void srv_xdg_surface_get_toplevel(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s == NULL) return;
@@ -800,7 +790,7 @@ static void srv_xdg_surface_ack_configure(struct wl_client *client, struct wl_re
 }
 
 static const struct xdg_surface_interface xdg_surface_impl = {
-    .destroy = xdg_surface_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_toplevel = srv_xdg_surface_get_toplevel,
     .get_popup = srv_xdg_surface_get_popup,
     .set_window_geometry = srv_xdg_surface_set_window_geometry,
@@ -1108,12 +1098,8 @@ static void srv_xdg_positioner_set_parent_configure(struct wl_client *client, st
     WmwlPositioner *pos = positioner_of(res);
     if (pos != NULL) pos->parent_configure = serial;
 }
-static void xdg_positioner_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 static const struct xdg_positioner_interface xdg_positioner_impl = {
-    .destroy = xdg_positioner_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_size = srv_xdg_positioner_set_size,
     .set_anchor_rect = srv_xdg_positioner_set_anchor_rect,
     .set_anchor = srv_xdg_positioner_set_anchor,
@@ -1127,11 +1113,6 @@ static const struct xdg_positioner_interface xdg_positioner_impl = {
 
 static void xdg_positioner_resource_destroy(struct wl_resource *res) {
     free(wl_resource_get_user_data(res));
-}
-
-static void xdg_wm_base_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void srv_xdg_wm_base_create_positioner(struct wl_client *client, struct wl_resource *res, uint32_t id) {
@@ -1184,7 +1165,7 @@ static void srv_xdg_wm_base_pong(struct wl_client *client, struct wl_resource *r
 }
 
 static const struct xdg_wm_base_interface xdg_wm_base_impl = {
-    .destroy = xdg_wm_base_destroy_req,
+    .destroy = wmwl_resource_release,
     .create_positioner = srv_xdg_wm_base_create_positioner,
     .get_xdg_surface = srv_xdg_wm_base_get_xdg_surface,
     .pong = srv_xdg_wm_base_pong,

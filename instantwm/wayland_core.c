@@ -552,13 +552,8 @@ void output_send_state(WmwlHost *h) {
 /* Output                                                                     */
 /* ------------------------------------------------------------------------- */
 
-static void output_release_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct wl_output_interface output_impl = {
-    .release = output_release_req,
+    .release = wmwl_resource_release,
 };
 
 static void output_resource_destroy(struct wl_resource *res) {

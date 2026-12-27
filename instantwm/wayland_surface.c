@@ -418,11 +418,6 @@ static void surface_resource_destroy(struct wl_resource *res) {
  * The live path below stays C; the native test drives it through the protocol
  * and compares each state snapshot against the model. */
 
-static void surface_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void surface_assign_buffer(WmwlSurface *s, WmwlBuffer *nb);
 
 static void surface_attach_req(struct wl_client *client, struct wl_resource *res,
@@ -1418,7 +1413,7 @@ static void surface_commit_req(struct wl_client *client, struct wl_resource *res
 }
 
 static const struct wl_surface_interface surface_impl = {
-    .destroy = surface_destroy_req,
+    .destroy = wmwl_resource_release,
     .attach = surface_attach_req,
     .damage = surface_damage_req,
     .frame = surface_frame_req,
@@ -1478,11 +1473,6 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
         wl_surface_send_preferred_buffer_transform(r,
             (h->output_transform >= 0 && h->output_transform <= 7) ? h->output_transform : 0);
     }
-}
-
-static void region_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void region_append(WmwlRegion *r, int32_t x, int32_t y, int32_t w, int32_t h) {
@@ -1565,7 +1555,7 @@ static void region_resource_destroy(struct wl_resource *res) {
 }
 
 static const struct wl_region_interface region_impl = {
-    .destroy = region_destroy_req,
+    .destroy = wmwl_resource_release,
     .add = region_add,
     .subtract = region_subtract,
 };
@@ -1604,11 +1594,6 @@ void compositor_bind(struct wl_client *client, void *data, uint32_t version, uin
 /* ------------------------------------------------------------------------- */
 /* Subcompositor                                                              */
 /* ------------------------------------------------------------------------- */
-
-static void subsurface_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static int sub_pending_index_of(WmwlSurface *parent, WmwlSurface *child) {
     int idx = 0;
@@ -1723,7 +1708,7 @@ static void subsurface_set_desync(struct wl_client *client, struct wl_resource *
 }
 
 static const struct wl_subsurface_interface subsurface_impl = {
-    .destroy = subsurface_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_position = subsurface_set_position,
     .place_above = subsurface_place_above,
     .place_below = subsurface_place_below,
@@ -1782,13 +1767,8 @@ static void subcompositor_get_subsurface(struct wl_client *client, struct wl_res
     wl_resource_set_implementation(r, &subsurface_impl, s, subsurface_resource_destroy);
 }
 
-static void subcompositor_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct wl_subcompositor_interface subcompositor_impl = {
-    .destroy = subcompositor_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_subsurface = subcompositor_get_subsurface,
 };
 

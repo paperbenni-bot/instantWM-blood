@@ -249,11 +249,6 @@ static void frame_buffer_destroyed(struct wl_listener *listener, void *data) {
     f->listener_added = 0;
 }
 
-static void frame_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void frame_resource_destroy(struct wl_resource *res) {
     CaptureFrame *f = wl_resource_get_user_data(res);
     if (f == NULL) return;
@@ -466,18 +461,13 @@ static void frame_capture(struct wl_client *client, struct wl_resource *res) {
 }
 
 static const struct ext_image_copy_capture_frame_v1_interface frame_impl = {
-    .destroy = frame_destroy_req,
+    .destroy = wmwl_resource_release,
     .attach_buffer = frame_attach_buffer,
     .damage_buffer = frame_damage_buffer,
     .capture = frame_capture,
 };
 
 /* --- session --------------------------------------------------------------- */
-
-static void session_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void session_resource_destroy(struct wl_resource *res) {
     CaptureSession *s = wl_resource_get_user_data(res);
@@ -510,7 +500,7 @@ static void session_create_frame(struct wl_client *client, struct wl_resource *r
 
 static const struct ext_image_copy_capture_session_v1_interface session_impl = {
     .create_frame = session_create_frame,
-    .destroy = session_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static CaptureSession *session_create(WmwlHost *h, struct wl_client *client, struct wl_resource *mgr_res,
@@ -537,23 +527,13 @@ static CaptureSession *session_create(WmwlHost *h, struct wl_client *client, str
 
 /* --- source objects -------------------------------------------------------- */
 
-static void source_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void source_resource_destroy(struct wl_resource *res) {
     free(wl_resource_get_user_data(res));
 }
 
 static const struct ext_image_capture_source_v1_interface source_impl = {
-    .destroy = source_destroy_req,
+    .destroy = wmwl_resource_release,
 };
-
-static void source_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void output_source_create(struct wl_client *client, struct wl_resource *res,
                                 uint32_t id, struct wl_resource *output) {
@@ -569,7 +549,7 @@ static void output_source_create(struct wl_client *client, struct wl_resource *r
 
 static const struct ext_output_image_capture_source_manager_v1_interface output_source_manager_impl = {
     .create_source = output_source_create,
-    .destroy = source_manager_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void foreign_source_create(struct wl_client *client, struct wl_resource *res,
@@ -587,7 +567,7 @@ static void foreign_source_create(struct wl_client *client, struct wl_resource *
 
 static const struct ext_foreign_toplevel_image_capture_source_manager_v1_interface foreign_source_manager_impl = {
     .create_source = foreign_source_create,
-    .destroy = source_manager_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 /* --- pointer cursor session ------------------------------------------------ */
@@ -672,11 +652,6 @@ static void cursor_session_sync_all(WmwlHost *h) {
     wl_list_for_each(cs, &g_capture.cursor_sessions, link) cursor_session_sync(cs);
 }
 
-static void cursor_session_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void cursor_session_resource_destroy(struct wl_resource *res) {
     CaptureCursorSession *cs = wl_resource_get_user_data(res);
     if (cs == NULL) return;
@@ -702,16 +677,11 @@ static void cursor_session_get_capture_session(struct wl_client *client, struct 
 }
 
 static const struct ext_image_copy_capture_cursor_session_v1_interface cursor_session_impl = {
-    .destroy = cursor_session_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_capture_session = cursor_session_get_capture_session,
 };
 
 /* --- manager --------------------------------------------------------------- */
-
-static void manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void manager_create_session(struct wl_client *client, struct wl_resource *res,
                                    uint32_t id, struct wl_resource *source_res, uint32_t options) {
@@ -750,7 +720,7 @@ static void manager_create_pointer_cursor_session(struct wl_client *client, stru
 static const struct ext_image_copy_capture_manager_v1_interface manager_impl = {
     .create_session = manager_create_session,
     .create_pointer_cursor_session = manager_create_pointer_cursor_session,
-    .destroy = manager_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {

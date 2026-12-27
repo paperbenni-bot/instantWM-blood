@@ -72,11 +72,6 @@ static const struct wp_drm_lease_v1_interface lease_impl;
 
 /* --- connector ------------------------------------------------------------- */
 
-static void lease_connector_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void lease_connector_resource_destroy(struct wl_resource *res) {
     LeaseConnector *c = wl_resource_get_user_data(res);
     if (c) wl_list_remove(&c->link);
@@ -84,7 +79,7 @@ static void lease_connector_resource_destroy(struct wl_resource *res) {
 }
 
 static const struct wp_drm_lease_connector_v1_interface connector_impl = {
-    .destroy = lease_connector_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void device_offer_connector(LeaseDevice *dev, const LeaseConnectorInfo *info) {
@@ -114,11 +109,6 @@ static void device_send_done(LeaseDevice *dev) {
 
 /* --- lease ----------------------------------------------------------------- */
 
-static void lease_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void lease_resource_destroy(struct wl_resource *res) {
     Lease *l = wl_resource_get_user_data(res);
     if (l == NULL) return;
@@ -131,18 +121,13 @@ static void lease_resource_destroy(struct wl_resource *res) {
 }
 
 static const struct wp_drm_lease_v1_interface lease_impl = {
-    .destroy = lease_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void lease_deny(Lease *l) {
     if (l == NULL || l->resource == NULL || l->finished) return;
     l->finished = 1;
     wp_drm_lease_v1_send_finished(l->resource);
-}
-
-static void request_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void request_resource_destroy(struct wl_resource *res) {

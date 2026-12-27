@@ -203,13 +203,8 @@ static void xwayland_surface_set_serial(struct wl_client *client, struct wl_reso
     NESTED_DEBUG("xws set_serial %llx on surface id=%u\n", (unsigned long long)s->xwl_serial_pending, (unsigned)s->id);
 }
 
-static void xwayland_surface_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct xwayland_surface_v1_interface xwayland_surface_impl = {
-    .destroy = xwayland_surface_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_serial = xwayland_surface_set_serial,
 };
 
@@ -228,13 +223,8 @@ static void xwayland_shell_get_surface(struct wl_client *client, struct wl_resou
     wl_resource_set_implementation(r, &xwayland_surface_impl, s, xwayland_surface_resource_destroy);
 }
 
-static void xwayland_shell_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct xwayland_shell_v1_interface xwayland_shell_impl = {
-    .destroy = xwayland_shell_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_xwayland_surface = xwayland_shell_get_surface,
 };
 

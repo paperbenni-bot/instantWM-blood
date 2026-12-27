@@ -222,11 +222,6 @@ static void sec_context_resource_destroy(struct wl_resource *res) {
     free(ctx);
 }
 
-static void sec_context_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void sec_set_meta_string(WmwlHost *h, struct wl_resource *res, SecContext *ctx,
                                 int *has, char *dst, size_t cap, const char *value) {
     (void)h;
@@ -317,7 +312,7 @@ static void sec_commit(struct wl_client *client, struct wl_resource *res) {
 }
 
 static const struct wp_security_context_v1_interface context_impl = {
-    .destroy = sec_context_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_sandbox_engine = sec_set_sandbox_engine,
     .set_app_id = sec_set_app_id,
     .set_instance_id = sec_set_instance_id,
@@ -325,11 +320,6 @@ static const struct wp_security_context_v1_interface context_impl = {
 };
 
 /* --- manager --------------------------------------------------------------- */
-
-static void sec_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void sec_manager_create_listener(struct wl_client *client, struct wl_resource *res,
                                         uint32_t id, int32_t listen_fd, int32_t close_fd) {
@@ -380,7 +370,7 @@ static void sec_manager_create_listener(struct wl_client *client, struct wl_reso
 }
 
 static const struct wp_security_context_manager_v1_interface manager_impl = {
-    .destroy = sec_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .create_listener = sec_manager_create_listener,
 };
 

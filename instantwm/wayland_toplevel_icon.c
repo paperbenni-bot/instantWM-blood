@@ -147,11 +147,6 @@ static void icon_obj_free(IconObj *obj) {
 
 /* --- xdg_toplevel_icon_v1 --- */
 
-static void icon_obj_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void icon_obj_resource_destroy(struct wl_resource *res) {
     IconObj *obj = wl_resource_get_user_data(res);
     if (obj != NULL) obj->resource = NULL;
@@ -235,7 +230,7 @@ static void icon_obj_add_buffer(struct wl_client *client, struct wl_resource *re
 }
 
 static const struct xdg_toplevel_icon_v1_interface icon_obj_impl = {
-    .destroy = icon_obj_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_name = icon_obj_set_name,
     .add_buffer = icon_obj_add_buffer,
 };
@@ -277,11 +272,6 @@ static SurfaceIcon *icon_entry_for(WmwlSurface *s) {
 
 /* --- manager --- */
 
-static void icon_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void icon_manager_create_icon(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     struct wl_resource *r = wl_resource_create(client, &xdg_toplevel_icon_v1_interface,
                                                wl_resource_get_version(res), id);
@@ -319,7 +309,7 @@ static void icon_manager_set_icon(struct wl_client *client, struct wl_resource *
 }
 
 static const struct xdg_toplevel_icon_manager_v1_interface icon_manager_impl = {
-    .destroy = icon_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .create_icon = icon_manager_create_icon,
     .set_icon = icon_manager_set_icon,
 };

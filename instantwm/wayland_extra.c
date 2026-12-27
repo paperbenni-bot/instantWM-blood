@@ -18,11 +18,6 @@ static void decoration_send_configure(struct wl_resource *res) {
     zxdg_toplevel_decoration_v1_send_configure(res, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
 }
 
-static void decoration_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void decoration_set_mode(struct wl_client *client, struct wl_resource *res, uint32_t mode) {
     (void)client;
     (void)mode;
@@ -36,7 +31,7 @@ static void decoration_unset_mode(struct wl_client *client, struct wl_resource *
 }
 
 static const struct zxdg_toplevel_decoration_v1_interface decoration_impl = {
-    .destroy = decoration_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_mode = decoration_set_mode,
     .unset_mode = decoration_unset_mode,
 };
@@ -46,11 +41,6 @@ static void decoration_resource_destroy(struct wl_resource *res) {
     if (d == NULL) return;
     if (d->surface != NULL && d->surface->decoration_res == res) d->surface->decoration_res = NULL;
     free(d);
-}
-
-static void decoration_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void decoration_manager_get_toplevel(struct wl_client *client, struct wl_resource *res,
@@ -68,7 +58,7 @@ static void decoration_manager_get_toplevel(struct wl_client *client, struct wl_
 }
 
 static const struct zxdg_decoration_manager_v1_interface decoration_manager_impl = {
-    .destroy = decoration_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_toplevel_decoration = decoration_manager_get_toplevel,
 };
 
@@ -86,11 +76,6 @@ typedef struct WmwlActivationTokenRes {
     uint32_t surface_id;
     int committed;
 } WmwlActivationTokenRes;
-
-static void activation_token_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void activation_token_resource_destroy(struct wl_resource *res) {
     free(wl_resource_get_user_data(res));
@@ -152,17 +137,12 @@ static void activation_token_commit(struct wl_client *client, struct wl_resource
 }
 
 static const struct xdg_activation_token_v1_interface activation_token_impl = {
-    .destroy = activation_token_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_serial = activation_token_set_serial,
     .set_app_id = activation_token_set_app_id,
     .set_surface = activation_token_set_surface,
     .commit = activation_token_commit,
 };
-
-static void activation_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void activation_get_token(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     (void)res;
@@ -208,7 +188,7 @@ static void activation_activate(struct wl_client *client, struct wl_resource *re
 }
 
 static const struct xdg_activation_v1_interface activation_impl = {
-    .destroy = activation_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_activation_token = activation_get_token,
     .activate = activation_activate,
 };
@@ -222,11 +202,6 @@ void activation_bind(struct wl_client *client, void *data, uint32_t version, uin
 
 /* --- cursor-shape-v1 --- */
 
-static void cursor_shape_device_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void cursor_shape_device_set_shape(struct wl_client *client, struct wl_resource *res,
                                           uint32_t serial, uint32_t shape) {
     (void)client; (void)serial;
@@ -239,14 +214,9 @@ static void cursor_shape_device_set_shape(struct wl_client *client, struct wl_re
 }
 
 static const struct wp_cursor_shape_device_v1_interface cursor_shape_device_impl = {
-    .destroy = cursor_shape_device_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_shape = cursor_shape_device_set_shape,
 };
-
-static void cursor_shape_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void cursor_shape_get_device(struct wl_client *client, struct wl_resource *res,
                                     uint32_t id, struct wl_resource *pointer) {
@@ -258,7 +228,7 @@ static void cursor_shape_get_device(struct wl_client *client, struct wl_resource
 }
 
 static const struct wp_cursor_shape_manager_v1_interface cursor_shape_manager_impl = {
-    .destroy = cursor_shape_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_pointer = cursor_shape_get_device,
     .get_tablet_tool_v2 = cursor_shape_get_device,
 };
@@ -272,13 +242,8 @@ void cursor_shape_bind(struct wl_client *client, void *data, uint32_t version, u
 
 /* --- fractional-scale-v1 --- */
 
-static void fractional_scale_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct wp_fractional_scale_v1_interface fractional_scale_impl = {
-    .destroy = fractional_scale_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void fractional_scale_resource_destroy(struct wl_resource *res) {
@@ -311,11 +276,6 @@ void fractional_scale_update_all(WmwlHost *h) {
     }
 }
 
-static void fractional_scale_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void fractional_scale_get(struct wl_client *client, struct wl_resource *res,
                                  uint32_t id, struct wl_resource *surface) {
     WmwlSurface *s = wl_resource_get_user_data(surface);
@@ -335,7 +295,7 @@ static void fractional_scale_get(struct wl_client *client, struct wl_resource *r
 }
 
 static const struct wp_fractional_scale_manager_v1_interface fractional_scale_manager_impl = {
-    .destroy = fractional_scale_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_fractional_scale = fractional_scale_get,
 };
 
@@ -352,11 +312,6 @@ typedef struct WmwlToplevelIcon {
     char name[128];
 } WmwlToplevelIcon;
 
-static void toplevel_icon_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void toplevel_icon_set_name(struct wl_client *client, struct wl_resource *res, const char *name) {
     (void)client;
     WmwlToplevelIcon *ic = wl_resource_get_user_data(res);
@@ -369,7 +324,7 @@ static void toplevel_icon_add_buffer(struct wl_client *client, struct wl_resourc
 }
 
 static const struct xdg_toplevel_icon_v1_interface toplevel_icon_impl = {
-    .destroy = toplevel_icon_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_name = toplevel_icon_set_name,
     .add_buffer = toplevel_icon_add_buffer,
 };
@@ -377,11 +332,6 @@ static const struct xdg_toplevel_icon_v1_interface toplevel_icon_impl = {
 static void toplevel_icon_resource_destroy(struct wl_resource *res) {
     WmwlToplevelIcon *ic = wl_resource_get_user_data(res);
     free(ic);
-}
-
-static void toplevel_icon_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void toplevel_icon_manager_create_icon(struct wl_client *client, struct wl_resource *res, uint32_t id) {
@@ -400,7 +350,7 @@ static void toplevel_icon_manager_set_icon(struct wl_client *client, struct wl_r
 }
 
 static const struct xdg_toplevel_icon_manager_v1_interface toplevel_icon_manager_impl = {
-    .destroy = toplevel_icon_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .create_icon = toplevel_icon_manager_create_icon,
     .set_icon = toplevel_icon_manager_set_icon,
 };

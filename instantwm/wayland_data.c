@@ -353,10 +353,6 @@ static void data_source_offer(struct wl_client *client, struct wl_resource *res,
     (void)client;
     mime_add(wl_resource_get_user_data(res), mime);
 }
-static void data_source_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 static void data_source_set_actions(struct wl_client *client, struct wl_resource *res, uint32_t actions) {
     (void)client;
     WmwlDataSource *src = wl_resource_get_user_data(res);
@@ -364,7 +360,7 @@ static void data_source_set_actions(struct wl_client *client, struct wl_resource
 }
 static const struct wl_data_source_interface data_source_impl = {
     .offer = data_source_offer,
-    .destroy = data_source_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_actions = data_source_set_actions,
 };
 
@@ -474,11 +470,6 @@ static void data_device_set_selection(struct wl_client *client, struct wl_resour
         }
     }
     selection_client_set(&g_host, source, client);
-}
-
-static void data_device_release_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 /* --- drag-and-drop delivery --- */
@@ -611,7 +602,7 @@ void drag_drop(WmwlHost *h) {
 static const struct wl_data_device_interface data_device_impl = {
     .start_drag = data_device_start_drag,
     .set_selection = data_device_set_selection,
-    .release = data_device_release_req,
+    .release = wmwl_resource_release,
 };
 
 static void data_device_resource_destroy(struct wl_resource *res) {
@@ -658,10 +649,6 @@ static void data_offer_receive(struct wl_client *client, struct wl_resource *res
     close(fd);
 }
 
-static void data_offer_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 static void data_offer_finish(struct wl_client *client, struct wl_resource *res) {
     (void)client; (void)res;
 }
@@ -677,7 +664,7 @@ static void data_offer_set_actions(struct wl_client *client, struct wl_resource 
 static const struct wl_data_offer_interface data_offer_impl = {
     .accept = data_offer_accept,
     .receive = data_offer_receive,
-    .destroy = data_offer_destroy_req,
+    .destroy = wmwl_resource_release,
     .finish = data_offer_finish,
     .set_actions = data_offer_set_actions,
 };
@@ -744,13 +731,9 @@ static void primary_source_offer(struct wl_client *client, struct wl_resource *r
     (void)client;
     mime_add(wl_resource_get_user_data(res), mime);
 }
-static void primary_source_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 static const struct zwp_primary_selection_source_v1_interface primary_source_impl = {
     .offer = primary_source_offer,
-    .destroy = primary_source_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void primary_device_set_selection(struct wl_client *client, struct wl_resource *res,
@@ -759,13 +742,9 @@ static void primary_device_set_selection(struct wl_client *client, struct wl_res
     selection_client_set_primary(&g_host, source, client);
 }
 
-static void primary_device_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 static const struct zwp_primary_selection_device_v1_interface primary_device_impl = {
     .set_selection = primary_device_set_selection,
-    .destroy = primary_device_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void primary_offer_receive(struct wl_client *client, struct wl_resource *res, const char *mime, int32_t fd) {
@@ -777,13 +756,9 @@ static void primary_offer_receive(struct wl_client *client, struct wl_resource *
     }
     close(fd);
 }
-static void primary_offer_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 static const struct zwp_primary_selection_offer_v1_interface primary_offer_impl = {
     .receive = primary_offer_receive,
-    .destroy = primary_offer_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void primary_manager_create_source(struct wl_client *client, struct wl_resource *res, uint32_t id) {
@@ -814,15 +789,10 @@ static void primary_manager_get_device(struct wl_client *client, struct wl_resou
     primary_send_to(&g_host, dev, 0);
 }
 
-static void primary_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zwp_primary_selection_device_manager_v1_interface primary_manager_impl = {
     .create_source = primary_manager_create_source,
     .get_device = primary_manager_get_device,
-    .destroy = primary_manager_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 void primary_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
@@ -974,19 +944,14 @@ static void dc_offer_receive(struct wl_client *client, struct wl_resource *res,
     data_offer_receive(client, res, mime, fd);
 }
 
-static void dc_offer_destroy(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct ext_data_control_offer_v1_interface ext_dc_offer_impl = {
     .receive = dc_offer_receive,
-    .destroy = dc_offer_destroy,
+    .destroy = wmwl_resource_release,
 };
 
 static const struct zwlr_data_control_offer_v1_interface wlr_dc_offer_impl = {
     .receive = dc_offer_receive,
-    .destroy = dc_offer_destroy,
+    .destroy = wmwl_resource_release,
 };
 
 /* Install the request vtable matching the offer's protocol. */
@@ -1012,19 +977,14 @@ static void dc_source_offer(struct wl_client *client, struct wl_resource *res, c
     mime_add(wl_resource_get_user_data(res), mime);
 }
 
-static void dc_source_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct ext_data_control_source_v1_interface ext_dc_source_impl = {
     .offer = dc_source_offer,
-    .destroy = dc_source_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static const struct zwlr_data_control_source_v1_interface wlr_dc_source_impl = {
     .offer = dc_source_offer,
-    .destroy = dc_source_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void dc_device_set_selection(struct wl_client *client, struct wl_resource *res,
@@ -1039,27 +999,17 @@ static void dc_device_set_primary(struct wl_client *client, struct wl_resource *
     selection_client_set_primary(&g_host, source, NULL);
 }
 
-static void dc_device_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct ext_data_control_device_v1_interface ext_dc_device_impl = {
     .set_selection = dc_device_set_selection,
     .set_primary_selection = dc_device_set_primary,
-    .destroy = dc_device_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static const struct zwlr_data_control_device_v1_interface wlr_dc_device_impl = {
     .set_selection = dc_device_set_selection,
     .set_primary_selection = dc_device_set_primary,
-    .destroy = dc_device_destroy_req,
+    .destroy = wmwl_resource_release,
 };
-
-static void dc_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void ext_dc_manager_create_source(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     struct wl_resource *r = wl_resource_create(client, &ext_data_control_source_v1_interface, 1, id);
@@ -1122,13 +1072,13 @@ static void wlr_dc_manager_get_device(struct wl_client *client, struct wl_resour
 static const struct ext_data_control_manager_v1_interface ext_dc_manager_impl = {
     .create_data_source = ext_dc_manager_create_source,
     .get_data_device = ext_dc_manager_get_device,
-    .destroy = dc_manager_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static const struct zwlr_data_control_manager_v1_interface wlr_dc_manager_impl = {
     .create_data_source = wlr_dc_manager_create_source,
     .get_data_device = wlr_dc_manager_get_device,
-    .destroy = dc_manager_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void ext_dc_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {

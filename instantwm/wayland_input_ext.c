@@ -284,11 +284,6 @@ static void constraint_resource_destroy(struct wl_resource *res) {
     free(c);
 }
 
-static void constraint_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void constraint_set_cursor_hint(struct wl_client *client, struct wl_resource *res,
                                        wl_fixed_t sx, wl_fixed_t sy) {
     (void)client;
@@ -324,20 +319,15 @@ static void constraint_set_region(struct wl_client *client, struct wl_resource *
 }
 
 static const struct zwp_locked_pointer_v1_interface locked_pointer_impl = {
-    .destroy = constraint_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_cursor_position_hint = constraint_set_cursor_hint,
     .set_region = constraint_set_region,
 };
 
 static const struct zwp_confined_pointer_v1_interface confined_pointer_impl = {
-    .destroy = constraint_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_region = constraint_set_region,
 };
-
-static void constraints_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 WmwlSurface *pointer_lock_surface(WmwlHost *h) {
     if (h == NULL) return NULL;
@@ -433,7 +423,7 @@ static void constraints_confine(struct wl_client *client, struct wl_resource *re
 }
 
 static const struct zwp_pointer_constraints_v1_interface constraints_impl = {
-    .destroy = constraints_destroy_req,
+    .destroy = wmwl_resource_release,
     .lock_pointer = constraints_lock,
     .confine_pointer = constraints_confine,
 };
@@ -480,13 +470,8 @@ typedef struct WmwlRelativePointer {
     struct wl_list link;
 } WmwlRelativePointer;
 
-static void rel_pointer_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zwp_relative_pointer_v1_interface relative_pointer_impl = {
-    .destroy = rel_pointer_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void rel_pointer_resource_destroy(struct wl_resource *res) {
@@ -494,11 +479,6 @@ static void rel_pointer_resource_destroy(struct wl_resource *res) {
     if (rp == NULL) return;
     wl_list_remove(&rp->link);
     free(rp);
-}
-
-static void relative_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void relative_manager_get(struct wl_client *client, struct wl_resource *res,
@@ -515,7 +495,7 @@ static void relative_manager_get(struct wl_client *client, struct wl_resource *r
 }
 
 static const struct zwp_relative_pointer_manager_v1_interface relative_manager_impl = {
-    .destroy = relative_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_relative_pointer = relative_manager_get,
 };
 
@@ -545,11 +525,6 @@ void relative_ptrs_pointer_gone(WmwlPtr *p) {
 /* ------------------------------------------------------------------------- */
 /* Pointer warp                                                               */
 /* ------------------------------------------------------------------------- */
-
-static void warp_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void warp_pointer_req(struct wl_client *client, struct wl_resource *res,
                              struct wl_resource *surface, struct wl_resource *pointer,
@@ -582,7 +557,7 @@ static void warp_pointer_req(struct wl_client *client, struct wl_resource *res,
 }
 
 static const struct wp_pointer_warp_v1_interface warp_impl = {
-    .destroy = warp_destroy_req,
+    .destroy = wmwl_resource_release,
     .warp_pointer = warp_pointer_req,
 };
 
@@ -595,13 +570,8 @@ typedef struct WmwlShortcutInhibitor {
     int active;
 } WmwlShortcutInhibitor;
 
-static void inhibit_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zwp_keyboard_shortcuts_inhibitor_v1_interface inhibitor_impl = {
-    .destroy = inhibit_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void inhibitor_resource_destroy(struct wl_resource *res) {
@@ -610,11 +580,6 @@ static void inhibitor_resource_destroy(struct wl_resource *res) {
     WmwlSurface *s = surface_by_id(&g_host, i->surface_id);
     if (s != NULL && s->shortcuts_inhibited > 0) s->shortcuts_inhibited--;
     free(i);
-}
-
-static void inhibit_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void inhibit_manager_inhibit(struct wl_client *client, struct wl_resource *res,
@@ -644,18 +609,13 @@ static void inhibit_manager_inhibit(struct wl_client *client, struct wl_resource
 }
 
 static const struct zwp_keyboard_shortcuts_inhibit_manager_v1_interface inhibit_manager_impl = {
-    .destroy = inhibit_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .inhibit_shortcuts = inhibit_manager_inhibit,
 };
 
 /* ------------------------------------------------------------------------- */
 /* Virtual keyboard                                                           */
 /* ------------------------------------------------------------------------- */
-
-static void vkbd_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void vkbd_keymap(struct wl_client *client, struct wl_resource *res,
                         uint32_t format, int32_t fd, uint32_t size) {
@@ -698,7 +658,7 @@ static const struct zwp_virtual_keyboard_v1_interface virtual_keyboard_impl = {
     .keymap = vkbd_keymap,
     .key = vkbd_key,
     .modifiers = vkbd_modifiers,
-    .destroy = vkbd_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void vkbd_manager_create(struct wl_client *client, struct wl_resource *res,
@@ -716,11 +676,6 @@ static const struct zwp_virtual_keyboard_manager_v1_interface virtual_keyboard_m
 /* ------------------------------------------------------------------------- */
 /* wlr virtual pointer                                                        */
 /* ------------------------------------------------------------------------- */
-
-static void vptr_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void vptr_motion(struct wl_client *client, struct wl_resource *res,
                         uint32_t time, wl_fixed_t dx, wl_fixed_t dy) {
@@ -1045,7 +1000,7 @@ static const struct zwlr_virtual_pointer_v1_interface virtual_pointer_impl = {
     .axis_source = vptr_axis_source,
     .axis_stop = vptr_axis_stop,
     .axis_discrete = vptr_axis_discrete,
-    .destroy = vptr_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void vptr_manager_create(struct wl_client *client, struct wl_resource *res,
@@ -1064,15 +1019,10 @@ static void vptr_manager_create_with_output(struct wl_client *client, struct wl_
     vptr_manager_create(client, res, seat, id);
 }
 
-static void vptr_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zwlr_virtual_pointer_manager_v1_interface virtual_pointer_manager_impl = {
     .create_virtual_pointer = vptr_manager_create,
     .create_virtual_pointer_with_output = vptr_manager_create_with_output,
-    .destroy = vptr_manager_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 /* ------------------------------------------------------------------------- */

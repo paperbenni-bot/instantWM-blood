@@ -236,11 +236,6 @@ static void config_apply(WmwlConfig *cfg, WmwlHost *h, int only_test) {
 
 /* --- configuration --- */
 
-static void config_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void config_resource_destroy(struct wl_resource *res) {
     WmwlConfig *cfg = wl_resource_get_user_data(res);
     if (cfg == NULL) return;
@@ -304,7 +299,7 @@ static const struct zwlr_output_configuration_v1_interface config_impl = {
     .disable_head = config_disable_head,
     .apply = config_apply_req,
     .test = config_test_req,
-    .destroy = config_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 /* --- manager --- */
@@ -369,11 +364,6 @@ static void output_manager_bind(struct wl_client *client, void *data, uint32_t v
 /* Output power                                                               */
 /* ------------------------------------------------------------------------- */
 
-static void power_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void power_set_mode(struct wl_client *client, struct wl_resource *res, uint32_t mode) {
     (void)client;
     WmwlHost *h = &g_host;
@@ -384,13 +374,8 @@ static void power_set_mode(struct wl_client *client, struct wl_resource *res, ui
 
 static const struct zwlr_output_power_v1_interface power_impl = {
     .set_mode = power_set_mode,
-    .destroy = power_destroy_req,
+    .destroy = wmwl_resource_release,
 };
-
-static void power_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void power_manager_get(struct wl_client *client, struct wl_resource *res,
                               uint32_t id, struct wl_resource *output) {
@@ -405,7 +390,7 @@ static void power_manager_get(struct wl_client *client, struct wl_resource *res,
 
 static const struct zwlr_output_power_manager_v1_interface power_manager_impl = {
     .get_output_power = power_manager_get,
-    .destroy = power_manager_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void power_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {

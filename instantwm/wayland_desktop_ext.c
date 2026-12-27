@@ -344,11 +344,6 @@ static void present_feedback_resource_destroy(struct wl_resource *res) {
     free(fb);
 }
 
-static void presentation_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void presentation_feedback(struct wl_client *client, struct wl_resource *res,
                                   struct wl_resource *surface, uint32_t callback) {
     WmwlSurface *s = wl_resource_get_user_data(surface);
@@ -365,7 +360,7 @@ static void presentation_feedback(struct wl_client *client, struct wl_resource *
 }
 
 static const struct wp_presentation_interface presentation_impl = {
-    .destroy = presentation_destroy_req,
+    .destroy = wmwl_resource_release,
     .feedback = presentation_feedback,
 };
 
@@ -402,11 +397,6 @@ void presentation_present(WmwlHost *h) {
 /* ------------------------------------------------------------------------- */
 /* viewporter                                                                 */
 /* ------------------------------------------------------------------------- */
-
-static void viewport_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void viewport_set_source(struct wl_client *client, struct wl_resource *res,
                                 wl_fixed_t x, wl_fixed_t y, wl_fixed_t w, wl_fixed_t h) {
@@ -465,7 +455,7 @@ static void viewport_set_destination(struct wl_client *client, struct wl_resourc
 }
 
 static const struct wp_viewport_interface viewport_impl = {
-    .destroy = viewport_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_source = viewport_set_source,
     .set_destination = viewport_set_destination,
 };
@@ -480,11 +470,6 @@ static void viewport_resource_destroy(struct wl_resource *res) {
         mark_dirty(v->surface->host);
     }
     free(v);
-}
-
-static void viewporter_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void viewporter_get_viewport(struct wl_client *client, struct wl_resource *res,
@@ -506,7 +491,7 @@ static void viewporter_get_viewport(struct wl_client *client, struct wl_resource
 }
 
 static const struct wp_viewporter_interface viewporter_impl = {
-    .destroy = viewporter_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_viewport = viewporter_get_viewport,
 };
 
@@ -520,11 +505,6 @@ static void viewporter_bind(struct wl_client *client, void *data, uint32_t versi
 /* ------------------------------------------------------------------------- */
 /* single-pixel-buffer                                                        */
 /* ------------------------------------------------------------------------- */
-
-static void single_pixel_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void single_pixel_create(struct wl_client *client, struct wl_resource *res, uint32_t id,
                                 uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
@@ -543,7 +523,7 @@ static void single_pixel_create(struct wl_client *client, struct wl_resource *re
 }
 
 static const struct wp_single_pixel_buffer_manager_v1_interface single_pixel_impl = {
-    .destroy = single_pixel_destroy_req,
+    .destroy = wmwl_resource_release,
     .create_u32_rgba_buffer = single_pixel_create,
 };
 
@@ -557,11 +537,6 @@ static void single_pixel_bind(struct wl_client *client, void *data, uint32_t ver
 /* ------------------------------------------------------------------------- */
 /* alpha-modifier                                                             */
 /* ------------------------------------------------------------------------- */
-
-static void alpha_surface_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void alpha_surface_set_multiplier(struct wl_client *client, struct wl_resource *res,
                                          uint32_t factor) {
@@ -579,7 +554,7 @@ static void alpha_surface_set_multiplier(struct wl_client *client, struct wl_res
 }
 
 static const struct wp_alpha_modifier_surface_v1_interface alpha_surface_impl = {
-    .destroy = alpha_surface_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_multiplier = alpha_surface_set_multiplier,
 };
 
@@ -588,11 +563,6 @@ static void alpha_resource_destroy(struct wl_resource *res) {
     if (a == NULL) return;
     if (a->surface != NULL && a->surface->alpha_res == res) a->surface->alpha_res = NULL;
     free(a);
-}
-
-static void alpha_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void alpha_get_surface(struct wl_client *client, struct wl_resource *res,
@@ -614,7 +584,7 @@ static void alpha_get_surface(struct wl_client *client, struct wl_resource *res,
 }
 
 static const struct wp_alpha_modifier_v1_interface alpha_impl = {
-    .destroy = alpha_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_surface = alpha_get_surface,
 };
 
@@ -629,11 +599,6 @@ static void alpha_bind(struct wl_client *client, void *data, uint32_t version, u
 /* content-type                                                               */
 /* ------------------------------------------------------------------------- */
 
-static void content_type_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void content_type_set(struct wl_client *client, struct wl_resource *res, uint32_t type) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
@@ -643,18 +608,13 @@ static void content_type_set(struct wl_client *client, struct wl_resource *res, 
 }
 
 static const struct wp_content_type_v1_interface content_type_impl = {
-    .destroy = content_type_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_content_type = content_type_set,
 };
 
 static void content_type_resource_destroy(struct wl_resource *res) {
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s != NULL && s->content_type_res == res) s->content_type_res = NULL;
-}
-
-static void content_type_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void content_type_manager_get(struct wl_client *client, struct wl_resource *res,
@@ -668,7 +628,7 @@ static void content_type_manager_get(struct wl_client *client, struct wl_resourc
 }
 
 static const struct wp_content_type_manager_v1_interface content_type_manager_impl = {
-    .destroy = content_type_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_surface_content_type = content_type_manager_get,
 };
 
@@ -682,11 +642,6 @@ static void content_type_bind(struct wl_client *client, void *data, uint32_t ver
 /* ------------------------------------------------------------------------- */
 /* fifo                                                                       */
 /* ------------------------------------------------------------------------- */
-
-static void fifo_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void fifo_set_barrier(struct wl_client *client, struct wl_resource *res) {
     (void)client;
@@ -715,7 +670,7 @@ static void fifo_wait_barrier(struct wl_client *client, struct wl_resource *res)
 static const struct wp_fifo_v1_interface fifo_impl = {
     .set_barrier = fifo_set_barrier,
     .wait_barrier = fifo_wait_barrier,
-    .destroy = fifo_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void fifo_resource_destroy(struct wl_resource *res) {
@@ -723,11 +678,6 @@ static void fifo_resource_destroy(struct wl_resource *res) {
     if (f == NULL) return;
     if (f->surface != NULL && f->surface->fifo_res == res) f->surface->fifo_res = NULL;
     free(f);
-}
-
-static void fifo_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void fifo_manager_get(struct wl_client *client, struct wl_resource *res,
@@ -749,7 +699,7 @@ static void fifo_manager_get(struct wl_client *client, struct wl_resource *res,
 }
 
 static const struct wp_fifo_manager_v1_interface fifo_manager_impl = {
-    .destroy = fifo_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_fifo = fifo_manager_get,
 };
 
@@ -778,11 +728,6 @@ static int commit_timer_cb(void *data) {
     advance_wait(s, WAIT_TIMER);
     mark_dirty(s->host);
     return 0;
-}
-
-static void commit_timer_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void commit_timer_set_timestamp(struct wl_client *client, struct wl_resource *res,
@@ -819,7 +764,7 @@ static void commit_timer_set_timestamp(struct wl_client *client, struct wl_resou
 
 static const struct wp_commit_timer_v1_interface commit_timer_impl = {
     .set_timestamp = commit_timer_set_timestamp,
-    .destroy = commit_timer_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void commit_timer_resource_destroy(struct wl_resource *res) {
@@ -828,11 +773,6 @@ static void commit_timer_resource_destroy(struct wl_resource *res) {
     if (t->surface != NULL && t->surface->commit_timer_res == res)
         t->surface->commit_timer_res = NULL;
     free(t);
-}
-
-static void commit_timing_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void commit_timing_manager_get(struct wl_client *client, struct wl_resource *res,
@@ -855,7 +795,7 @@ static void commit_timing_manager_get(struct wl_client *client, struct wl_resour
 }
 
 static const struct wp_commit_timing_manager_v1_interface commit_timing_manager_impl = {
-    .destroy = commit_timing_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_timer = commit_timing_manager_get,
 };
 
@@ -870,11 +810,6 @@ static void commit_timing_bind(struct wl_client *client, void *data, uint32_t ve
 /* tearing-control                                                            */
 /* ------------------------------------------------------------------------- */
 
-static void tearing_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void tearing_set_hint(struct wl_client *client, struct wl_resource *res, uint32_t hint) {
     (void)client;
     WmwlSurface *s = wl_resource_get_user_data(res);
@@ -887,17 +822,12 @@ static void tearing_set_hint(struct wl_client *client, struct wl_resource *res, 
 
 static const struct wp_tearing_control_v1_interface tearing_impl = {
     .set_presentation_hint = tearing_set_hint,
-    .destroy = tearing_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void tearing_resource_destroy(struct wl_resource *res) {
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s != NULL && s->tearing_res == res) s->tearing_res = NULL;
-}
-
-static void tearing_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void tearing_manager_get(struct wl_client *client, struct wl_resource *res,
@@ -915,7 +845,7 @@ static void tearing_manager_get(struct wl_client *client, struct wl_resource *re
 }
 
 static const struct wp_tearing_control_manager_v1_interface tearing_manager_impl = {
-    .destroy = tearing_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_tearing_control = tearing_manager_get,
 };
 
@@ -935,13 +865,8 @@ typedef struct WmwlXdgOutput {
     struct wl_resource *resource;
 } WmwlXdgOutput;
 
-static void xdg_output_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zxdg_output_v1_interface xdg_output_impl = {
-    .destroy = xdg_output_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void xdg_output_resource_destroy(struct wl_resource *res) {
@@ -975,11 +900,6 @@ void xdg_output_send(WmwlHost *h, struct wl_resource *res) {
     }
 }
 
-static void xdg_output_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void xdg_output_manager_get(struct wl_client *client, struct wl_resource *res,
                                    uint32_t id, struct wl_resource *output) {
     (void)output;
@@ -995,7 +915,7 @@ static void xdg_output_manager_get(struct wl_client *client, struct wl_resource 
 }
 
 static const struct zxdg_output_manager_v1_interface xdg_output_manager_impl = {
-    .destroy = xdg_output_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_xdg_output = xdg_output_manager_get,
 };
 
@@ -1015,11 +935,6 @@ void xdg_outputs_update(WmwlHost *h) {
 /* ------------------------------------------------------------------------- */
 /* xdg-dialog                                                                 */
 /* ------------------------------------------------------------------------- */
-
-static void dialog_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void dialog_set_modal(struct wl_client *client, struct wl_resource *res) {
     (void)client;
@@ -1042,7 +957,7 @@ static void dialog_unset_modal(struct wl_client *client, struct wl_resource *res
 }
 
 static const struct xdg_dialog_v1_interface dialog_impl = {
-    .destroy = dialog_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_modal = dialog_set_modal,
     .unset_modal = dialog_unset_modal,
 };
@@ -1050,11 +965,6 @@ static const struct xdg_dialog_v1_interface dialog_impl = {
 static void dialog_resource_destroy(struct wl_resource *res) {
     WmwlSurface *s = wl_resource_get_user_data(res);
     if (s != NULL && s->dialog_res == res) s->dialog_res = NULL;
-}
-
-static void dialog_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void dialog_manager_get(struct wl_client *client, struct wl_resource *res,
@@ -1073,7 +983,7 @@ static void dialog_manager_get(struct wl_client *client, struct wl_resource *res
 }
 
 static const struct xdg_wm_dialog_v1_interface dialog_manager_impl = {
-    .destroy = dialog_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_xdg_dialog = dialog_manager_get,
 };
 
@@ -1116,19 +1026,9 @@ static uint32_t foreign_lookup(WmwlHost *h, const char *handle) {
 
 /* --- v1 --- */
 
-static void foreign_exported_v1_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zxdg_exported_v1_interface exported_v1_impl = {
-    .destroy = foreign_exported_v1_destroy_req,
+    .destroy = wmwl_resource_release,
 };
-
-static void foreign_exporter_v1_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void foreign_exporter_v1_export(struct wl_client *client, struct wl_resource *res,
                                        uint32_t id, struct wl_resource *surface) {
@@ -1142,14 +1042,9 @@ static void foreign_exporter_v1_export(struct wl_client *client, struct wl_resou
 }
 
 static const struct zxdg_exporter_v1_interface exporter_v1_impl = {
-    .destroy = foreign_exporter_v1_destroy_req,
+    .destroy = wmwl_resource_release,
     .export = foreign_exporter_v1_export,
 };
-
-static void foreign_imported_v1_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void foreign_imported_v1_set_parent(struct wl_client *client, struct wl_resource *res,
                                            struct wl_resource *surface) {
@@ -1165,7 +1060,7 @@ static void foreign_imported_v1_set_parent(struct wl_client *client, struct wl_r
 }
 
 static const struct zxdg_imported_v1_interface imported_v1_impl = {
-    .destroy = foreign_imported_v1_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_parent_of = foreign_imported_v1_set_parent,
 };
 
@@ -1173,11 +1068,6 @@ static void imported_v1_resource_destroy(struct wl_resource *res) {
     uint32_t *p = wl_resource_get_user_data(res);
     if (p != NULL) zxdg_imported_v1_send_destroyed(res);
     free(p);
-}
-
-static void foreign_importer_v1_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void foreign_importer_v1_import(struct wl_client *client, struct wl_resource *res,
@@ -1199,25 +1089,15 @@ static void foreign_importer_v1_import(struct wl_client *client, struct wl_resou
 }
 
 static const struct zxdg_importer_v1_interface importer_v1_impl = {
-    .destroy = foreign_importer_v1_destroy_req,
+    .destroy = wmwl_resource_release,
     .import = foreign_importer_v1_import,
 };
 
 /* --- v2 (tokens are scoped per exporter; the handle string is the token) --- */
 
-static void foreign_exported_v2_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zxdg_exported_v2_interface exported_v2_impl = {
-    .destroy = foreign_exported_v2_destroy_req,
+    .destroy = wmwl_resource_release,
 };
-
-static void foreign_exporter_v2_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void foreign_exporter_v2_export(struct wl_client *client, struct wl_resource *res,
                                        uint32_t id, struct wl_resource *surface) {
@@ -1231,14 +1111,9 @@ static void foreign_exporter_v2_export(struct wl_client *client, struct wl_resou
 }
 
 static const struct zxdg_exporter_v2_interface exporter_v2_impl = {
-    .destroy = foreign_exporter_v2_destroy_req,
+    .destroy = wmwl_resource_release,
     .export_toplevel = foreign_exporter_v2_export,
 };
-
-static void foreign_imported_v2_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
 
 static void foreign_imported_v2_set_parent(struct wl_client *client, struct wl_resource *res,
                                            struct wl_resource *surface) {
@@ -1254,7 +1129,7 @@ static void foreign_imported_v2_set_parent(struct wl_client *client, struct wl_r
 }
 
 static const struct zxdg_imported_v2_interface imported_v2_impl = {
-    .destroy = foreign_imported_v2_destroy_req,
+    .destroy = wmwl_resource_release,
     .set_parent_of = foreign_imported_v2_set_parent,
 };
 
@@ -1262,11 +1137,6 @@ static void imported_v2_resource_destroy(struct wl_resource *res) {
     uint32_t *p = wl_resource_get_user_data(res);
     if (p != NULL) zxdg_imported_v2_send_destroyed(res);
     free(p);
-}
-
-static void foreign_importer_v2_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
 }
 
 static void foreign_importer_v2_import(struct wl_client *client, struct wl_resource *res,
@@ -1286,7 +1156,7 @@ static void foreign_importer_v2_import(struct wl_client *client, struct wl_resou
 }
 
 static const struct zxdg_importer_v2_interface importer_v2_impl = {
-    .destroy = foreign_importer_v2_destroy_req,
+    .destroy = wmwl_resource_release,
     .import_toplevel = foreign_importer_v2_import,
 };
 
@@ -1435,11 +1305,6 @@ static void toplevel_drag_manager_resource_destroy(struct wl_resource *res) {
     }
 }
 
-static void toplevel_drag_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void toplevel_drag_manager_get(struct wl_client *client, struct wl_resource *res,
                                       uint32_t id, struct wl_resource *data_source) {
     WmwlHost *h = &g_host;
@@ -1466,7 +1331,7 @@ static void toplevel_drag_manager_get(struct wl_client *client, struct wl_resour
 }
 
 static const struct xdg_toplevel_drag_manager_v1_interface toplevel_drag_manager_impl = {
-    .destroy = toplevel_drag_manager_destroy_req,
+    .destroy = wmwl_resource_release,
     .get_xdg_toplevel_drag = toplevel_drag_manager_get,
 };
 

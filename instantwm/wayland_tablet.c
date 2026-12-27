@@ -124,11 +124,6 @@ static void tablet_link_destroy(struct wl_resource *res) {
     free(lk);
 }
 
-static void tablet_res_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void pad_feedback_req(struct wl_client *client, struct wl_resource *res,
                              uint32_t button, const char *description, uint32_t serial) {
     (void)client; (void)res; (void)button; (void)description; (void)serial;
@@ -157,30 +152,30 @@ static void tool_set_cursor_req(struct wl_client *client, struct wl_resource *re
 }
 
 static const struct zwp_tablet_v2_interface tablet_impl = {
-    .destroy = tablet_res_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 static const struct zwp_tablet_tool_v2_interface tool_impl = {
     .set_cursor = tool_set_cursor_req,
-    .destroy = tablet_res_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 static const struct zwp_tablet_pad_v2_interface pad_impl = {
     .set_feedback = pad_feedback_req,
-    .destroy = tablet_res_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 static const struct zwp_tablet_pad_group_v2_interface pad_group_impl = {
-    .destroy = tablet_res_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 static const struct zwp_tablet_pad_ring_v2_interface pad_ring_impl = {
     .set_feedback = ring_feedback_req,
-    .destroy = tablet_res_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 static const struct zwp_tablet_pad_strip_v2_interface pad_strip_impl = {
     .set_feedback = strip_feedback_req,
-    .destroy = tablet_res_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 static const struct zwp_tablet_pad_dial_v2_interface pad_dial_impl = {
     .set_feedback = dial_feedback_req,
-    .destroy = tablet_res_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static TabletResLink *tablet_link_new(struct wl_client *cl, uint32_t ver,
@@ -884,11 +879,6 @@ void host_tablet_pad_mode(WmwlHost *h, int pad_idx, uint32_t time, uint32_t mode
 
 /* --- seat/manager resources ---------------------------------------------- */
 
-static void tablet_seat_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static void tablet_seat_resource_destroy(struct wl_resource *res) {
     TabletSeatRes *ts = wl_resource_get_user_data(res);
     if (ts == NULL) return;
@@ -897,7 +887,7 @@ static void tablet_seat_resource_destroy(struct wl_resource *res) {
 }
 
 static const struct zwp_tablet_seat_v2_interface tablet_seat_impl = {
-    .destroy = tablet_seat_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void tablet_manager_get_seat(struct wl_client *client, struct wl_resource *res,
@@ -927,14 +917,9 @@ static void tablet_manager_get_seat(struct wl_client *client, struct wl_resource
     }
 }
 
-static void tablet_manager_destroy_req(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    wl_resource_destroy(res);
-}
-
 static const struct zwp_tablet_manager_v2_interface tablet_manager_impl = {
     .get_tablet_seat = tablet_manager_get_seat,
-    .destroy = tablet_manager_destroy_req,
+    .destroy = wmwl_resource_release,
 };
 
 static void tablet_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
