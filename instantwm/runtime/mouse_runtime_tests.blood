@@ -1611,12 +1611,16 @@ test "the compiled draw chord resolves to draw_window" {
 /// A monitor with a visible 30 px bar and two tiled clients, its painted
 /// widths cached for hit testing.
 fn mouse_fixture_title_bar_state() -> CoreState needs { TextMetrics } {
+    mouse_fixture_title_clients([1u32, 2u32])
+}
+
+fn mouse_fixture_title_clients(windows: Vec<u32>) -> CoreState needs { TextMetrics } {
     let s = mouse_fixture_state()
     let monitor = match s.model.monitors.get_cloned(0u64) { .Some(m) => m, .None => return s }
     monitor.bar_height = 30i32
     monitor.bar_win = 10u32
     let _ = Model.update_monitor_at(mut s.model, 0u64, move monitor)
-    for w in [1u32, 2u32] {
+    for w in windows.view_of() {
         let c = Client.new(w)
         c.tags = tag_raw(tag_single(1))
         let _ = Model.add_client(mut s.model, s.model.selected_mon, move c)
@@ -1946,6 +1950,59 @@ test "a title click on a focused window hides it" {
             .None => assert false,
         }
         Runtime.close(move rt)
+    }
+}
+
+// Exercise both sides of the single-tile threshold through real event
+// dispatch. Calling layout_all after each click would mask a missed request.
+@tag("integration")
+test "title restore reconciles tiled borders and animated geometry" {
+    provide { FakeBackendLive, TextMetrics.Approx, std.sys.Host, DbusHost } {
+        for single in [true, false] {
+            let s = mouse_fixture_title_clients(if single { [1u32] } else { [1u32, 2u32] })
+            s.model.monitors[0].selected = Option<u32>.Some(1u32)
+            for i in 0..s.model.monitors[0].clients.len() {
+                s.model.monitors[0].clients[i].old_border_width = 3i32
+            }
+            let _ = layout_all(mut s)
+            let work = Monitor.work_rect(s.model.monitors[0])
+            let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+            for hiding in [true, false] {
+                let cell = mouse_fixture_title_cell_x(rt.state, 1u32)
+                assert cell >= 0
+                // The selected title reserves its left edge for the close button.
+                let x = cell + BAR_CLOSE_BUTTON_HIT_WIDTH
+                let _ = handle_event(mut rt, .ButtonPress {
+                    target: ButtonTarget.Bar(10u32), button: 1u8, x, y: 5, mods: 0u16,
+                })
+                match rt.pointer.title_drag {
+                    .Some(d) => assert d.was_focused || d.was_hidden,
+                    .None => assert false,
+                }
+                let effects = handle_event(mut rt, .ButtonRelease {
+                    target: ButtonTarget.Bar(10u32), button: 1u8, x, y: 5,
+                })
+                let _ = enqueue_animations(mut rt, effects, 0u64)
+                let _ = AnimationQueue.tick(mut rt.animations, 2000000000u64)
+                match CoreState.client(rt.state, 1u32) {
+                    .Some(c) => {
+                        assert c.is_hidden == hiding
+                        if !hiding {
+                            let expected = if single { 0i32 } else { 3i32 }
+                            assert c.border_width == expected
+                            assert AnimationQueue.presented_border(rt.animations, 1u32, -1i32) == expected
+                            if single { assert c.geo == work }
+                        }
+                    }
+                    .None => assert false,
+                }
+                if !single {
+                    let other = CoreState.client(rt.state, 2u32) ?? Client.new(2u32)
+                    assert other.border_width == (if hiding { 0i32 } else { 3i32 })
+                }
+            }
+            Runtime.close(move rt)
+        }
     }
 }
 

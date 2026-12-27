@@ -101,6 +101,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `TagViewModel` | Change views, move clients, toggle sticky and scratch visibility | Finite monitor and client fixture |
 | `FocusModel` | Focus, visibility and ordering after view changes | Backend focus delivery needs native tests |
 | `ModeModel` | Placement, fullscreen and maximize restore targets | One client |
+| `TitleBorderModel` | Hide and restore either tile, checking borders and work area after requested layout passes | Two normal tiles on one tag, settled geometry only |
 | `ScratchpadModel` | Promote, hide, finish slide and restore | Six canonical phases |
 | `OutputTopology` | Hotplug, output identity, client geometry and focus | Synthetic monitor snapshots |
 | `FrameVisibilityModel` | Animation, overview and fullscreen frame selection | Logical frame, no pixel sampling |
