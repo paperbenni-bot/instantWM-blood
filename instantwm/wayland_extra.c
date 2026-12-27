@@ -84,6 +84,41 @@ void decoration_manager_bind(struct wl_client *client, void *data, uint32_t vers
 
 extern uint64_t wmwl_activation_token_step(uint32_t state, uint32_t event);
 
+/* Activation ring slot/head policy is shared with
+ * backend/wayland_core_policy.blood. */
+typedef struct CoreActivationHeadC {
+    uint32_t next;
+    uint32_t pad;
+    uint64_t counter;
+    uint64_t valid_mask;
+} CoreActivationHeadC;
+
+_Static_assert(sizeof(CoreActivationHeadC) == 24, "CoreActivationHeadC layout");
+_Static_assert(sizeof(WmwlActivationToken) == 200, "WmwlActivationToken layout");
+extern int32_t wmwl_core_activation_client_commit(WmwlActivationToken *slots, size_t slots_len,
+                                                  CoreActivationHeadC *head,
+                                                  uint64_t now_ms, uint64_t ttl_ms,
+                                                  uint32_t surface_id);
+extern int32_t wmwl_core_activation_lookup(const WmwlActivationToken *slots, size_t slots_len,
+                                           const uint8_t *token, size_t token_len);
+extern uint32_t wmwl_core_activation_consume(WmwlActivationToken *slots, size_t slots_len,
+                                             int32_t index);
+
+static CoreActivationHeadC activation_head_load(const WmwlHost *h) {
+    CoreActivationHeadC head;
+    head.next = h->activation_next;
+    head.pad = 0u;
+    head.counter = h->activation_counter;
+    head.valid_mask = h->activation_valid_mask;
+    return head;
+}
+
+static void activation_head_store(WmwlHost *h, const CoreActivationHeadC *head) {
+    h->activation_next = head->next;
+    h->activation_counter = head->counter;
+    h->activation_valid_mask = head->valid_mask;
+}
+
 typedef struct WmwlActivationTokenRes {
     WmwlHost *host;
     uint32_t surface_id;
@@ -135,21 +170,16 @@ static void activation_token_commit(struct wl_client *client, struct wl_resource
     if (t == NULL) return;
     if (!activation_token_allowed(res, ACTIVATION_TOKEN_EVENT_COMMIT)) return;
     WmwlHost *h = t->host;
-    uint32_t idx = h->activation_next % WM_ACTIVATION_TOKENS;
-    WmwlActivationToken *slot = &h->activation_tokens[idx];
-    h->activation_counter += 1u;
-    h->activation_next += 1u;
+    CoreActivationHeadC head = activation_head_load(h);
     /* A client-created token may reuse a ring slot that held an externally
      * minted launch token: clear its launch startup id / expiry first so the
      * new token cannot inherit stale launch metadata or lifetime. */
-    memset(slot, 0, sizeof *slot);
-    snprintf(slot->token, sizeof slot->token, "instantwm-%llu",
-             (unsigned long long)h->activation_counter);
-    slot->surface_id = t->surface_id;
-    slot->valid = 1;
-    slot->expires_ms = now_ns() / 1000000ull + WM_ACTIVATION_TOKEN_TTL_MS;
-    h->activation_valid_mask |= (uint64_t)1u << (unsigned)idx;
-    xdg_activation_token_v1_send_done(res, slot->token);
+    int32_t idx = wmwl_core_activation_client_commit(
+        h->activation_tokens, WM_ACTIVATION_TOKENS, &head,
+        now_ns() / 1000000ull, (uint64_t)WM_ACTIVATION_TOKEN_TTL_MS, t->surface_id);
+    activation_head_store(h, &head);
+    if (idx < 0) return;
+    xdg_activation_token_v1_send_done(res, h->activation_tokens[idx].token);
 }
 
 static const struct xdg_activation_token_v1_interface activation_token_impl = {
@@ -171,22 +201,21 @@ static void activation_get_token(struct wl_client *client, struct wl_resource *r
     wl_resource_set_implementation(r, &activation_token_impl, t, activation_token_resource_destroy);
 }
 
-/* Resolve a token string to its ring slot (NULL when unknown/used). */
-static WmwlActivationToken *activation_lookup(WmwlHost *h, const char *token) {
-    if (token == NULL) return NULL;
-    for (int i = 0; i < WM_ACTIVATION_TOKENS; i++) {
-        if (h->activation_tokens[i].valid && strcmp(h->activation_tokens[i].token, token) == 0)
-            return &h->activation_tokens[i];
-    }
-    return NULL;
+/* Resolve a token string to its ring slot index (-1 when unknown/used). */
+static int32_t activation_lookup_index(WmwlHost *h, const char *token) {
+    if (token == NULL) return -1;
+    return wmwl_core_activation_lookup(
+        h->activation_tokens, WM_ACTIVATION_TOKENS,
+        (const uint8_t *)token, strlen(token));
 }
 
 static void activation_activate(struct wl_client *client, struct wl_resource *res,
                                 const char *token, struct wl_resource *surface) {
     (void)client; (void)res;
     WmwlHost *h = &g_host;
-    WmwlActivationToken *t = activation_lookup(h, token);
-    if (t == NULL) return;
+    int32_t idx = activation_lookup_index(h, token);
+    if (idx < 0) return;
+    WmwlActivationToken *t = &h->activation_tokens[idx];
     WmwlSurface *s = NULL;
     if (surface != NULL) {
         s = wl_resource_get_user_data(surface);
@@ -195,7 +224,7 @@ static void activation_activate(struct wl_client *client, struct wl_resource *re
          * while it is still alive. */
         s = surface_by_id(h, t->surface_id);
     }
-    t->valid = 0;
+    (void)wmwl_core_activation_consume(h->activation_tokens, WM_ACTIVATION_TOKENS, idx);
     if (s == NULL) return;
     uint32_t win = s->id;
     WmwlEvent ev = event_new(WM_EVENT_CLIENT_MESSAGE, win);

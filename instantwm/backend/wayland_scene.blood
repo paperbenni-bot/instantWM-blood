@@ -20,6 +20,17 @@ pub const SCENE_LAYER_BOTTOM: u32 = 1
 pub const SCENE_LAYER_TOP: u32 = 2
 pub const SCENE_LAYER_OVERLAY: u32 = 3
 
+/// Scene band scan tokens returned by scene_band_step. The host walks its
+/// live wl_lists in these bands/directions instead of hard-coding the order.
+pub const SCENE_BAND_NONE: u32 = 0u32
+pub const SCENE_BAND_LAYER: u32 = 1u32
+pub const SCENE_BAND_POPUP: u32 = 2u32
+pub const SCENE_BAND_STACK: u32 = 3u32
+pub const SCENE_BAND_REVERSE: u32 = 0x100u32
+pub const SCENE_BAND_LAYER_SHIFT: u32 = 8u32
+pub const SCENE_BAND_KIND_MASK: u32 = 0xFFu32
+pub const SCENE_BAND_LAYER_MASK: u32 = 0xFFu32
+
 /// One raw scene entry from the host snapshot. Mirrors WmwlSceneItem in
 /// wayland_host.h field for field. `sx`/`sy`/`sw`/`sh` are the surface's
 /// logical rect; `bw`/`bh` are the attached buffer dimensions used as a
@@ -52,23 +63,46 @@ fn scene_bar_contains(it: WmwlSceneItem, x: i32, y: i32) -> bool {
     x >= it.sx && x.to_i64() < it.sx.to_i64() + it.sw.to_i64() && y >= it.sy && y.to_i64() < it.sy.to_i64() + it.sh.to_i64()
 }
 
+/// Visibility predicate over raw fields: mapped/layer/popup/lock with a
+/// buffer, then the logical rectangle (or buffer size when the WM size is
+/// unset). Shared with surface_visible_at in wayland_core.c.
+pub fn scene_surface_visible_fields(
+    role: u32, mapped: u32, sx: i32, sy: i32, sw: i32, sh: i32,
+    bw: i32, bh: i32, x: i32, y: i32,
+) -> bool {
+    let wm_mapped = (mapped & WM_SCENE_MAPPED_WM) != 0u32
+    let layer_mapped = (mapped & WM_SCENE_MAPPED_LAYER) != 0u32
+    let popup_like = role == WM_ROLE_POPUP || role == WM_ROLE_LOCK
+    if !wm_mapped && !layer_mapped && !popup_like { return false }
+    if (mapped & WM_SCENE_HAS_BUFFER) == 0u32 { return false }
+    let w = if sw > 0i32 { sw } else { bw }
+    let ht = if sh > 0i32 { sh } else { bh }
+    x >= sx && x.to_i64() < sx.to_i64() + w.to_i64() &&
+        y >= sy && y.to_i64() < sy.to_i64() + ht.to_i64()
+}
+
 /// Visibility predicate: mapped/layer/popup/lock with a buffer, then the
 /// logical rectangle (or buffer size when the WM size is unset). Mirrors
 /// surface_visible_at in wayland_core.c.
 pub fn scene_surface_visible(it: WmwlSceneItem, x: i32, y: i32) -> bool {
-    let wm_mapped = (it.mapped & WM_SCENE_MAPPED_WM) != 0u32
-    let layer_mapped = (it.mapped & WM_SCENE_MAPPED_LAYER) != 0u32
-    let popup_like = it.role == WM_ROLE_POPUP || it.role == WM_ROLE_LOCK
-    if !wm_mapped && !layer_mapped && !popup_like { return false }
-    if (it.mapped & WM_SCENE_HAS_BUFFER) == 0u32 { return false }
-    let w = if it.sw > 0i32 { it.sw } else { it.bw }
-    let ht = if it.sh > 0i32 { it.sh } else { it.bh }
-    x >= it.sx && x.to_i64() < it.sx.to_i64() + w.to_i64() && y >= it.sy && y.to_i64() < it.sy.to_i64() + ht.to_i64()
+    scene_surface_visible_fields(
+        it.role, it.mapped, it.sx, it.sy, it.sw, it.sh, it.bw, it.bh, x, y,
+    )
 }
 
-/// Last painted bar in host order containing the point, or 0.
-pub fn scene_bar_hit(items: [WmwlSceneItem], count: u64, x: i32, y: i32) -> u32 {
-    let best_id: u32 = 0u32
+/// Root eligibility before a recursive surface-tree hit test: a popup or
+/// lock surface is visible by role, and any visible root needs a buffer.
+pub fn scene_root_ready(role: u32, mapped: u32) -> bool {
+    let wm_mapped = (mapped & WM_SCENE_MAPPED_WM) != 0u32
+    let layer_mapped = (mapped & WM_SCENE_MAPPED_LAYER) != 0u32
+    let popup_like = role == WM_ROLE_POPUP || role == WM_ROLE_LOCK
+    if !wm_mapped && !layer_mapped && !popup_like { return false }
+    (mapped & WM_SCENE_HAS_BUFFER) != 0u32
+}
+
+/// Index of the last painted bar in host order containing the point, or -1.
+pub fn scene_bar_pick(items: [WmwlSceneItem], count: u64, x: i32, y: i32) -> i64 {
+    let best_index: i64 = -1i64
     let best_ord: u32 = 0u32
     let have: bool = false
     let i: u64 = 0u64
@@ -77,13 +111,21 @@ pub fn scene_bar_hit(items: [WmwlSceneItem], count: u64, x: i32, y: i32) -> u32 
         if scene_bar_contains(it, x, y) {
             if !have || it.order > best_ord {
                 have = true
-                best_id = it.id
+                best_index = i.to_i64()
                 best_ord = it.order
             }
         }
         i += 1u64
     }
-    best_id
+    best_index
+}
+
+/// Last painted bar in host order containing the point, or 0.
+pub fn scene_bar_hit(items: [WmwlSceneItem], count: u64, x: i32, y: i32) -> u32 {
+    let idx = scene_bar_pick(items, count, x, y)
+    if idx < 0i64 { return 0u32 }
+    if idx.to_u64() >= items.len() { return 0u32 }
+    items[idx.to_u64()].id
 }
 
 // Rank by forward paint order, independently of the native reverse walk.
@@ -99,6 +141,27 @@ fn scene_paint_pass(it: WmwlSceneItem) -> u32 {
         SCENE_LAYER_OVERLAY => 6,
         _ => 0,
     }
+}
+
+// Ordered band scan matching render_scene: overlay/top layers (reverse),
+// popups (reverse), toplevel stack (head topmost first), then bottom/background
+// layers (reverse). Bars are tested before the bands via scene_bar_pick.
+pub fn scene_band_step(step: u32) -> u32 {
+    if step == 0u32 {
+        return SCENE_BAND_LAYER | (SCENE_LAYER_OVERLAY << SCENE_BAND_LAYER_SHIFT) | SCENE_BAND_REVERSE
+    }
+    if step == 1u32 {
+        return SCENE_BAND_LAYER | (SCENE_LAYER_TOP << SCENE_BAND_LAYER_SHIFT) | SCENE_BAND_REVERSE
+    }
+    if step == 2u32 { return SCENE_BAND_POPUP | SCENE_BAND_REVERSE }
+    if step == 3u32 { return SCENE_BAND_STACK }
+    if step == 4u32 {
+        return SCENE_BAND_LAYER | (SCENE_LAYER_BOTTOM << SCENE_BAND_LAYER_SHIFT) | SCENE_BAND_REVERSE
+    }
+    if step == 5u32 {
+        return SCENE_BAND_LAYER | (SCENE_LAYER_BACKGROUND << SCENE_BAND_LAYER_SHIFT) | SCENE_BAND_REVERSE
+    }
+    SCENE_BAND_NONE
 }
 
 pub fn scene_surface_hit(items: [WmwlSceneItem], count: u64, x: i32, y: i32) -> u32 {
@@ -127,4 +190,36 @@ pub fn scene_window_hit(items: [WmwlSceneItem], count: u64, x: i32, y: i32) -> u
     let bar = scene_bar_hit(items, count, x, y)
     if bar != 0u32 { return bar }
     scene_surface_hit(items, count, x, y)
+}
+
+// C entry points shared with wayland_core.c production dispatch.
+
+/// bar_at_point in wayland_core.c: index in the host bar array, or -1.
+@c_fn("wmwl_scene_bar_pick")
+pub fn scene_bar_pick_host(items: [WmwlSceneItem], x: i32, y: i32) -> i32 {
+    let idx = scene_bar_pick(items, items.len(), x, y)
+    if idx < 0i64 { -1i32 } else { idx.to_i32() }
+}
+
+/// surface_visible_at in wayland_core.c: raw mapped/geometry visibility.
+@c_fn("wmwl_scene_surface_visible")
+pub fn scene_surface_visible_host(
+    role: u32, mapped: u32, sx: i32, sy: i32, sw: i32, sh: i32,
+    bw: i32, bh: i32, x: i32, y: i32,
+) -> u32 {
+    if scene_surface_visible_fields(
+        role, mapped, sx, sy, sw, sh, bw, bh, x, y,
+    ) { 1u32 } else { 0u32 }
+}
+
+/// surface_tree_root_ready in wayland_core.c.
+@c_fn("wmwl_scene_root_ready")
+pub fn scene_root_ready_host(role: u32, mapped: u32) -> u32 {
+    if scene_root_ready(role, mapped) { 1u32 } else { 0u32 }
+}
+
+/// Ordered band token for the live hit-test walk in wayland_core.c.
+@c_fn("wmwl_scene_band_step")
+pub fn scene_band_step_host(step: u32) -> u32 {
+    scene_band_step(step)
 }

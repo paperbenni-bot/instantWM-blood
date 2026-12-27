@@ -38,6 +38,120 @@ extern void wmwl_render_output_raw_to_logical(int32_t mode_w, int32_t mode_h,
                                               WmwlRenderPoint *out);
 WmwlHost g_host;
 
+/* Shared policy lives in backend/wayland_core_policy.blood and
+ * backend/wayland_scene.blood; the C host keeps the live objects. */
+typedef struct CoreEventQueueCState {
+    uint32_t capacity;
+    uint32_t ev_head;
+    uint32_t ev_tail;
+    uint32_t pk_head;
+    uint32_t pk_tail;
+} CoreEventQueueCState;
+
+typedef struct CoreActivationHeadC {
+    uint32_t next;
+    uint32_t pad;
+    uint64_t counter;
+    uint64_t valid_mask;
+} CoreActivationHeadC;
+
+_Static_assert(sizeof(CoreEventQueueCState) == 20, "CoreEventQueueCState layout");
+_Static_assert(sizeof(CoreActivationHeadC) == 24, "CoreActivationHeadC layout");
+_Static_assert(sizeof(WmwlActivationToken) == 200, "WmwlActivationToken layout");
+_Static_assert(offsetof(WmwlActivationToken, surface_id) == 48, "activation slot surface_id");
+_Static_assert(offsetof(WmwlActivationToken, valid) == 52, "activation slot valid");
+_Static_assert(offsetof(WmwlActivationToken, expires_ms) == 56, "activation slot expires_ms");
+_Static_assert(offsetof(WmwlActivationToken, startup_id) == 64, "activation slot startup_id");
+_Static_assert(offsetof(WmwlActivationToken, has_launch) == 192, "activation slot has_launch");
+
+#define CORE_EVENT_RESERVE_READY 0u
+#define CORE_EVENT_RESERVE_GROW 1u
+#define CORE_EVENT_RESERVE_DROP 2u
+
+extern uint32_t wmwl_core_event_reserve(CoreEventQueueCState *state, uint32_t key);
+extern uint32_t wmwl_core_event_advance(uint32_t pos, uint32_t cap);
+extern uint32_t wmwl_core_event_last_index(uint32_t head, uint32_t cap);
+extern uint32_t wmwl_core_event_coalesces(uint32_t last_kind, uint32_t new_kind);
+
+extern void wmwl_core_activation_prune(WmwlActivationToken *slots, size_t slots_len,
+                                       CoreActivationHeadC *head,
+                                       uint64_t now_ms, uint64_t ttl_ms);
+extern int32_t wmwl_core_activation_mint(WmwlActivationToken *slots, size_t slots_len,
+                                         CoreActivationHeadC *head,
+                                         uint64_t now_ms, int64_t ttl_ms,
+                                         const uint8_t *startup_id, size_t startup_id_len,
+                                         uint8_t *out, size_t out_len);
+extern uint64_t wmwl_core_activation_live_mask(const WmwlActivationToken *slots, size_t slots_len);
+extern uint64_t wmwl_core_activation_consumed_bits(uint64_t live_mask, uint64_t seen_mask);
+extern int32_t wmwl_core_activation_launch_slot(const WmwlActivationToken *slots,
+                                                size_t slots_len, uint64_t consumed);
+extern uint32_t wmwl_core_activation_event_applies(uint64_t consumed,
+                                                   uint32_t is_client_message,
+                                                   int64_t data0);
+
+extern double wmwl_core_output_scale_value(int32_t scale_milli, int32_t scale);
+extern int32_t wmwl_core_output_scale_int(int32_t scale_milli, int32_t scale);
+extern uint32_t wmwl_core_output_scale_milli(int32_t scale_milli, int32_t scale);
+extern uint32_t wmwl_core_output_refresh_wire(uint32_t refresh);
+extern uint32_t wmwl_core_output_bind_flags(uint32_t version);
+extern uint32_t wmwl_core_output_preferred_transform(int32_t transform);
+extern uint32_t wmwl_core_output_preferred_version_ok(uint32_t version);
+extern uint32_t wmwl_core_transform_swaps(int32_t transform);
+extern int32_t wmwl_core_transform_invert(int32_t transform);
+extern void wmwl_core_transform_point(int32_t transform, double area_w, double area_h,
+                                      double x, double y, double *out, size_t out_len);
+extern uint64_t wmwl_core_output_transformed_size(int32_t width, int32_t height,
+                                                  int32_t transform);
+extern uint64_t wmwl_core_output_logical_size(int32_t width, int32_t height,
+                                              int32_t transform, int32_t scale_milli,
+                                              int32_t scale);
+extern void wmwl_core_output_logical_to_raw(int32_t width, int32_t height,
+                                            int32_t output_x, int32_t output_y,
+                                            int32_t transform, int32_t scale_milli,
+                                            int32_t scale, double lx, double ly,
+                                            double *out, size_t out_len);
+extern void wmwl_core_output_raw_to_logical(int32_t width, int32_t height,
+                                            int32_t output_x, int32_t output_y,
+                                            int32_t transform, int32_t scale_milli,
+                                            int32_t scale, double rx, double ry,
+                                            double *out, size_t out_len);
+
+extern int32_t wmwl_scene_bar_pick(const WmwlSceneItem *items, size_t items_len,
+                                   int32_t x, int32_t y);
+extern uint32_t wmwl_scene_surface_visible(uint32_t role, uint32_t mapped,
+                                           int32_t sx, int32_t sy, int32_t sw, int32_t sh,
+                                           int32_t bw, int32_t bh, int32_t x, int32_t y);
+extern uint32_t wmwl_scene_root_ready(uint32_t role, uint32_t mapped);
+extern uint32_t wmwl_scene_band_step(uint32_t step);
+
+extern uint32_t wmwl_core_flush_plan(uint32_t dirty, uint32_t has_host_display);
+extern uint32_t wmwl_core_flush_after_submit(uint32_t dirty, uint32_t submitted_ok);
+extern uint32_t wmwl_core_pump_plan(uint32_t has_display, uint32_t has_host_display);
+
+#define CORE_FLUSH_ACT_PRUNE 1u
+#define CORE_FLUSH_ACT_SYNC 2u
+#define CORE_FLUSH_ACT_SUBMIT 4u
+#define CORE_FLUSH_ACT_FLUSH_CLIENTS 8u
+#define CORE_FLUSH_ACT_FLUSH_HOST 16u
+#define CORE_FLUSH_ACT_PRESENT 32u
+
+#define CORE_PUMP_ACT_DISPLAY 1u
+#define CORE_PUMP_ACT_FLUSH_HOST 2u
+#define CORE_PUMP_ACT_FLUSH_CLIENTS 4u
+
+#define SCENE_BAND_NONE 0u
+#define SCENE_BAND_LAYER 1u
+#define SCENE_BAND_POPUP 2u
+#define SCENE_BAND_STACK 3u
+#define SCENE_BAND_REVERSE 0x100u
+#define SCENE_BAND_KIND_MASK 0xFFu
+#define SCENE_BAND_LAYER_SHIFT 8u
+#define SCENE_BAND_LAYER_MASK 0xFFu
+
+#define CORE_OUTPUT_BIND_SCALE 1u
+#define CORE_OUTPUT_BIND_DONE 2u
+#define CORE_OUTPUT_BIND_NAME 4u
+
 /* ------------------------------------------------------------------------- */
 /* Small helpers                                                              */
 /* ------------------------------------------------------------------------- */
@@ -76,11 +190,17 @@ int nested_debug_enabled(void) {
  * Reserve both FIFOs before accepting a deferred key. Their read positions
  * can differ because only some events require a policy verdict. */
 int reserve_event(WmwlHost *h, int key) {
+    CoreEventQueueCState state;
+    state.capacity = h->event_capacity;
+    state.ev_head = h->ev_head;
+    state.ev_tail = h->ev_tail;
+    state.pk_head = h->pk_head;
+    state.pk_tail = h->pk_tail;
+    uint32_t action = wmwl_core_event_reserve(&state, key ? 1u : 0u);
+    if (action == CORE_EVENT_RESERVE_READY) return 1;
+    if (action == CORE_EVENT_RESERVE_DROP) return 0;
     uint32_t cap = h->event_capacity;
-    if (cap && (h->ev_head + 1u) % cap != h->ev_tail &&
-        (!key || (h->pk_head + 1u) % cap != h->pk_tail)) return 1;
-    if (cap > UINT32_MAX / 2u) return 0;
-    uint32_t next = cap ? cap * 2u : WM_EVENT_CAP;
+    uint32_t next = state.capacity;
     WmwlEvent *events = calloc(next, sizeof *events);
     WmwlPendingKey *keys = calloc(next, sizeof *keys);
     if (!events || !keys) {
@@ -97,9 +217,10 @@ int reserve_event(WmwlHost *h, int key) {
     free(h->pending_keys);
     h->events = events;
     h->pending_keys = keys;
-    h->ev_head = n;
-    h->pk_head = k;
-    h->ev_tail = h->pk_tail = 0;
+    h->ev_head = state.ev_head;
+    h->pk_head = state.pk_head;
+    h->ev_tail = state.ev_tail;
+    h->pk_tail = state.pk_tail;
     h->event_capacity = next;
     return 1;
 }
@@ -110,37 +231,38 @@ void push_event(WmwlHost *h, WmwlEvent ev) {
         return;
     }
     h->events[h->ev_head] = ev;
-    h->ev_head = (h->ev_head + 1u) % h->event_capacity;
+    h->ev_head = wmwl_core_event_advance(h->ev_head, h->event_capacity);
 }
 
 /* --- launch metadata + xdg-activation token minting ---------------------- */
 
 static uint64_t activation_valid_bits(WmwlHost *h) {
-    uint64_t bits = 0;
-    for (int i = 0; i < WM_ACTIVATION_TOKENS; i++) {
-        if (h->activation_tokens[i].valid) bits |= (uint64_t)1u << (unsigned)i;
-    }
-    return bits;
+    return wmwl_core_activation_live_mask(h->activation_tokens, WM_ACTIVATION_TOKENS);
 }
 
 static uint64_t mono_ms(void) { return now_ns() / 1000000ull; }
 
+static CoreActivationHeadC activation_head_load(const WmwlHost *h) {
+    CoreActivationHeadC head;
+    head.next = h->activation_next;
+    head.pad = 0u;
+    head.counter = h->activation_counter;
+    head.valid_mask = h->activation_valid_mask;
+    return head;
+}
+
+static void activation_head_store(WmwlHost *h, const CoreActivationHeadC *head) {
+    h->activation_next = head->next;
+    h->activation_counter = head->counter;
+    h->activation_valid_mask = head->valid_mask;
+}
+
 void wmwl_activation_tokens_prune(WmwlHost *h) {
     if (h == NULL) return;
-    uint64_t now = mono_ms();
-    for (int i = 0; i < WM_ACTIVATION_TOKENS; i++) {
-        WmwlActivationToken *t = &h->activation_tokens[i];
-        if (!t->valid) continue;
-        if (t->expires_ms == 0ULL) {
-            t->expires_ms = (uint64_t)now + WM_ACTIVATION_TOKEN_TTL_MS;
-            continue;
-        }
-        if ((uint64_t)now >= t->expires_ms) {
-            t->valid = 0;
-            t->token[0] = 0;
-            h->activation_valid_mask &= ~((uint64_t)1u << (unsigned)i);
-        }
-    }
+    CoreActivationHeadC head = activation_head_load(h);
+    wmwl_core_activation_prune(h->activation_tokens, WM_ACTIVATION_TOKENS,
+                               &head, mono_ms(), (uint64_t)WM_ACTIVATION_TOKEN_TTL_MS);
+    activation_head_store(h, &head);
 }
 
 /* Every push_event outside wayland_core.c funnels through here. When an
@@ -150,17 +272,17 @@ void wmwl_activation_tokens_prune(WmwlHost *h) {
 void wmwl_push_event_activation(WmwlHost *h, WmwlEvent ev) {
     if (h == NULL) { push_event(h, ev); return; }
     uint64_t cur = activation_valid_bits(h);
-    uint64_t consumed = h->activation_valid_mask & ~cur;
-    if (consumed != 0ULL && ev.kind == WM_EVENT_CLIENT_MESSAGE && ev.data[0] == 2) {
+    uint64_t consumed = wmwl_core_activation_consumed_bits(cur, h->activation_valid_mask);
+    if (wmwl_core_activation_event_applies(
+            consumed, ev.kind == WM_EVENT_CLIENT_MESSAGE ? 1u : 0u, ev.data[0]) != 0u) {
         WmwlSurface *s = surface_by_id(h, ev.win);
         if (s != NULL) {
-            for (int i = 0; i < WM_ACTIVATION_TOKENS; i++) {
-                if ((consumed & ((uint64_t)1u << (unsigned)i)) == 0ULL) continue;
-                WmwlActivationToken *t = &h->activation_tokens[i];
-                if (t->has_launch && t->startup_id[0] != 0) {
-                    snprintf((char *)s->startup_id, sizeof s->startup_id, "%s",
-                             (const char *)t->startup_id);
-                }
+            int32_t idx = wmwl_core_activation_launch_slot(
+                h->activation_tokens, WM_ACTIVATION_TOKENS, consumed);
+            if (idx >= 0) {
+                WmwlActivationToken *t = &h->activation_tokens[idx];
+                snprintf((char *)s->startup_id, sizeof s->startup_id, "%s",
+                         (const char *)t->startup_id);
             }
         }
     }
@@ -199,31 +321,15 @@ int32_t wmwl_activation_token_mint_ttl(uint64_t handle, const uint8_t *startup_i
                                        uint8_t *out, size_t out_cap) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || out == NULL || out_cap == 0u) return 0;
-    wmwl_activation_tokens_prune(h);
-    h->activation_counter += 1u;
-    uint32_t idx = h->activation_next % WM_ACTIVATION_TOKENS;
-    h->activation_next += 1u;
-    WmwlActivationToken *slot = &h->activation_tokens[idx];
-    memset(slot, 0, sizeof *slot);
-    snprintf(slot->token, sizeof slot->token, "instantwm-%llu",
-             (unsigned long long)h->activation_counter);
-    slot->surface_id = 0;
-    slot->valid = 1;
-    uint32_t ttl = ttl_ms >= 0 ? (uint32_t)ttl_ms : WM_ACTIVATION_TOKEN_TTL_MS;
-    slot->expires_ms = mono_ms() + (uint64_t)ttl;
-    if (startup_id != NULL && startup_id_len > 0u) {
-        size_t n = startup_id_len < sizeof slot->startup_id - 1u
-            ? startup_id_len : sizeof slot->startup_id - 1u;
-        memcpy(slot->startup_id, startup_id, n);
-        slot->startup_id[n] = 0;
-        slot->has_launch = 1;
-    }
-    h->activation_valid_mask |= (uint64_t)1u << (unsigned)idx;
-    size_t len = strlen(slot->token);
-    if (len >= out_cap) len = out_cap - 1u;
-    memcpy(out, slot->token, len);
-    out[len] = 0;
-    return (int32_t)len;
+    CoreActivationHeadC head = activation_head_load(h);
+    static const uint8_t empty_startup = 0u;
+    const uint8_t *sid = startup_id != NULL ? startup_id : &empty_startup;
+    size_t sid_len = startup_id != NULL ? startup_id_len : 0u;
+    int32_t n = wmwl_core_activation_mint(
+        h->activation_tokens, WM_ACTIVATION_TOKENS, &head, mono_ms(),
+        (int64_t)ttl_ms, sid, sid_len, out, out_cap);
+    activation_head_store(h, &head);
+    return n;
 }
 
 int32_t wmwl_activation_token_mint(uint64_t handle, const uint8_t *startup_id,
@@ -236,7 +342,7 @@ int32_t wmwl_activation_token_mint(uint64_t handle, const uint8_t *startup_id,
 int pop_event(WmwlHost *h, WmwlEvent *out) {
     if (h->ev_tail == h->ev_head) return 0;
     *out = h->events[h->ev_tail];
-    h->ev_tail = (h->ev_tail + 1u) % h->event_capacity;
+    h->ev_tail = wmwl_core_event_advance(h->ev_tail, h->event_capacity);
     return 1;
 }
 
@@ -275,27 +381,42 @@ struct wl_client *surface_client(WmwlSurface *s) {
     return s->resource ? wl_resource_get_client(s->resource) : NULL;
 }
 
+static uint32_t scene_mapped_bits(const WmwlSurface *s) {
+    return (s->wm_mapped ? WM_SCENE_MAPPED_WM : 0u)
+         | (s->layer_mapped ? WM_SCENE_MAPPED_LAYER : 0u)
+         | (s->buffer != NULL ? WM_SCENE_HAS_BUFFER : 0u);
+}
+
 static WmwlBar *bar_at_point(WmwlHost *h, int32_t x, int32_t y) {
-    for (int i = h->bar_count - 1; i >= 0; i--) {
+    int count = h->bar_count;
+    if (count <= 0) return NULL;
+    if (count > WM_MAX_BARS) count = WM_MAX_BARS;
+    WmwlSceneItem items[WM_MAX_BARS];
+    for (int i = 0; i < count; i++) {
         WmwlBar *b = &h->bars[i];
-        if (x >= b->x && x < (int64_t)b->x + b->w && y >= b->y && y < (int64_t)b->y + b->h) return b;
+        WmwlSceneItem *it = &items[i];
+        memset(it, 0, sizeof *it);
+        it->id = b->id;
+        it->kind = WM_SCENE_BAR;
+        it->order = (uint32_t)i;
+        it->sx = b->x;
+        it->sy = b->y;
+        it->sw = b->w;
+        it->sh = b->h;
     }
-    return NULL;
+    int32_t idx = wmwl_scene_bar_pick(items, (size_t)count, x, y);
+    return idx >= 0 ? &h->bars[idx] : NULL;
 }
 
 static int surface_visible_at(WmwlSurface *s, int32_t x, int32_t y) {
-    if (!s->wm_mapped && !s->layer_mapped && s->role != WM_ROLE_POPUP && s->role != WM_ROLE_LOCK) return 0;
-    if (!s->buffer) return 0;
-    int32_t w = s->sw > 0 ? s->sw : s->bw;
-    int32_t ht = s->sh > 0 ? s->sh : s->bh;
-    return x >= s->sx && x < (int64_t)s->sx + w && y >= s->sy && y < (int64_t)s->sy + ht;
+    return wmwl_scene_surface_visible(
+        (uint32_t)s->role, scene_mapped_bits(s),
+        s->sx, s->sy, s->sw, s->sh, s->bw, s->bh, x, y) != 0u;
 }
 
 static int surface_tree_root_ready(WmwlSurface *s) {
-    if (s == NULL || s->buffer == NULL) return 0;
-    if (!s->wm_mapped && !s->layer_mapped && s->role != WM_ROLE_POPUP && s->role != WM_ROLE_LOCK)
-        return 0;
-    return 1;
+    if (s == NULL) return 0;
+    return wmwl_scene_root_ready((uint32_t)s->role, scene_mapped_bits(s)) != 0u;
 }
 
 /* Recursive subsurface tree hit test. `(ox, oy)` is this surface's buffer
@@ -384,33 +505,58 @@ static WmwlSurface *surface_at_filtered(WmwlHost *h, int32_t x, int32_t y,
                                          enum SceneQuery query) {
     if (bar_at_point(h, x, y) != NULL) return NULL;
     WmwlSurface *s, *hit;
-    for (int l = 3; l >= 2; l--) {
-        wl_list_for_each_reverse(s, &h->layers[l], link_layer) {
-            hit = scene_content_at(h, s, x, y, query);
-            if (hit != NULL) return query == BORDER_HIT ? NULL : hit;
-        }
-    }
-    wl_list_for_each_reverse(s, &h->popups, link_popup) {
-        hit = scene_content_at(h, s, x, y, query);
-        if (hit != NULL) return query == BORDER_HIT ? NULL : hit;
-    }
-    wl_list_for_each(s, &h->stack, link_stack) {
-        hit = scene_content_at(h, s, x, y, query);
-        if (hit != NULL) return query == BORDER_HIT ? NULL : hit;
-        if (query == BORDER_HIT && s->wm_mapped && s->buffer && s->border_w > 0) {
-            int64_t border = s->border_w;
-            int64_t dx = (int64_t)x - s->sx, dy = (int64_t)y - s->sy;
-            int32_t width = s->sw > 0 ? s->sw : s->bw;
-            int32_t height = s->sh > 0 ? s->sh : s->bh;
-            if (dx >= -border && dx < width + border &&
-                dy >= -border && dy < height + border) return s;
-        }
-    }
-    if (query == BORDER_HIT) return NULL;
-    for (int l = 1; l >= 0; l--) {
-        wl_list_for_each_reverse(s, &h->layers[l], link_layer) {
-            hit = scene_content_at(h, s, x, y, query);
-            if (hit != NULL) return hit;
+    uint32_t step = 0u;
+    for (;;) {
+        uint32_t band = wmwl_scene_band_step(step++);
+        if (band == SCENE_BAND_NONE) break;
+        uint32_t kind = band & SCENE_BAND_KIND_MASK;
+        uint32_t layer = (band >> SCENE_BAND_LAYER_SHIFT) & SCENE_BAND_LAYER_MASK;
+        int reverse = (band & SCENE_BAND_REVERSE) != 0u;
+        if (kind == SCENE_BAND_LAYER) {
+            if (layer >= 4u) continue;
+            if (reverse) {
+                wl_list_for_each_reverse(s, &h->layers[layer], link_layer) {
+                    hit = scene_content_at(h, s, x, y, query);
+                    if (hit != NULL) return query == BORDER_HIT ? NULL : hit;
+                }
+            } else {
+                wl_list_for_each(s, &h->layers[layer], link_layer) {
+                    hit = scene_content_at(h, s, x, y, query);
+                    if (hit != NULL) return query == BORDER_HIT ? NULL : hit;
+                }
+            }
+        } else if (kind == SCENE_BAND_POPUP) {
+            if (reverse) {
+                wl_list_for_each_reverse(s, &h->popups, link_popup) {
+                    hit = scene_content_at(h, s, x, y, query);
+                    if (hit != NULL) return query == BORDER_HIT ? NULL : hit;
+                }
+            } else {
+                wl_list_for_each(s, &h->popups, link_popup) {
+                    hit = scene_content_at(h, s, x, y, query);
+                    if (hit != NULL) return query == BORDER_HIT ? NULL : hit;
+                }
+            }
+        } else if (kind == SCENE_BAND_STACK) {
+            if (reverse) {
+                wl_list_for_each_reverse(s, &h->stack, link_stack) {
+                    hit = scene_content_at(h, s, x, y, query);
+                    if (hit != NULL) return query == BORDER_HIT ? NULL : hit;
+                }
+            } else {
+                wl_list_for_each(s, &h->stack, link_stack) {
+                    hit = scene_content_at(h, s, x, y, query);
+                    if (hit != NULL) return query == BORDER_HIT ? NULL : hit;
+                    if (query == BORDER_HIT && s->wm_mapped && s->buffer && s->border_w > 0) {
+                        int64_t border = s->border_w;
+                        int64_t dx = (int64_t)x - s->sx, dy = (int64_t)y - s->sy;
+                        int32_t width = s->sw > 0 ? s->sw : s->bw;
+                        int32_t height = s->sh > 0 ? s->sh : s->bh;
+                        if (dx >= -border && dx < width + border &&
+                            dy >= -border && dy < height + border) return s;
+                    }
+                }
+            }
         }
     }
     return NULL;
@@ -526,7 +672,8 @@ void output_send_mode(WmwlHost *h) {
         wl_output_send_mode(o->resource,
                             WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
                             h->width, h->height, (int32_t)h->output_refresh);
-        if (wl_resource_get_version(o->resource) >= 2) wl_output_send_done(o->resource);
+        uint32_t flags = wmwl_core_output_bind_flags((uint32_t)wl_resource_get_version(o->resource));
+        if ((flags & CORE_OUTPUT_BIND_DONE) != 0u) wl_output_send_done(o->resource);
     }
     image_capture_output_changed(h);
 }
@@ -537,12 +684,12 @@ static uint32_t output_scale_milli_u32(const WmwlHost *h);
 void surface_preferred_update_all(WmwlHost *h) {
     if (h == NULL) return;
     int32_t scale = output_scale_wl_int(h);
-    uint32_t transform = (h->output_transform >= 0 && h->output_transform <= 7)
-        ? (uint32_t)h->output_transform : 0u;
+    uint32_t transform = wmwl_core_output_preferred_transform(h->output_transform);
     WmwlSurface *s;
     wl_list_for_each(s, &h->surfaces, link) {
         if (s->resource == NULL) continue;
-        if (wl_resource_get_version(s->resource) < 6) continue;
+        if (wmwl_core_output_preferred_version_ok(
+                (uint32_t)wl_resource_get_version(s->resource)) == 0u) continue;
         wl_surface_send_preferred_buffer_scale(s->resource, scale);
         wl_surface_send_preferred_buffer_transform(s->resource, transform);
     }
@@ -551,19 +698,19 @@ void output_send_state(WmwlHost *h) {
     WmwlOutputRes *o;
     int32_t scale = output_scale_wl_int(h);
     wl_list_for_each(o, &h->output_resources, link) {
-        int32_t version = wl_resource_get_version(o->resource);
+        uint32_t flags = wmwl_core_output_bind_flags((uint32_t)wl_resource_get_version(o->resource));
         wl_output_send_geometry(o->resource, h->output_x, h->output_y, 300, 200,
                                 WL_OUTPUT_SUBPIXEL_UNKNOWN, "instantWM", "nested",
                                 h->output_transform);
         wl_output_send_mode(o->resource,
                             WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
                             h->width, h->height, (int32_t)h->output_refresh);
-        if (version >= 2) wl_output_send_scale(o->resource, scale);
-        if (version >= 4) {
+        if ((flags & CORE_OUTPUT_BIND_SCALE) != 0u) wl_output_send_scale(o->resource, scale);
+        if ((flags & CORE_OUTPUT_BIND_NAME) != 0u) {
             wl_output_send_name(o->resource, "WL-1");
             wl_output_send_description(o->resource, "instantWM nested output");
         }
-        if (version >= 2) wl_output_send_done(o->resource);
+        if ((flags & CORE_OUTPUT_BIND_DONE) != 0u) wl_output_send_done(o->resource);
     }
     fractional_scale_update_all(h);
     surface_preferred_update_all(h);
@@ -602,17 +749,18 @@ static void output_bind(struct wl_client *client, void *data, uint32_t version, 
     o->resource = res;
     wl_list_insert(&h->output_resources, &o->link);
     wl_resource_set_implementation(res, &output_impl, o, output_resource_destroy);
+    uint32_t flags = wmwl_core_output_bind_flags(version);
     wl_output_send_geometry(res, h->output_x, h->output_y, 300, 200,
                            WL_OUTPUT_SUBPIXEL_UNKNOWN,
                            "instantWM", "nested", h->output_transform);
     wl_output_send_mode(res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
                         h->width, h->height, (int32_t)h->output_refresh);
-    if (version >= 2) wl_output_send_scale(res, output_scale_wl_int(h));
-    if (version >= 4) {
+    if ((flags & CORE_OUTPUT_BIND_SCALE) != 0u) wl_output_send_scale(res, output_scale_wl_int(h));
+    if ((flags & CORE_OUTPUT_BIND_NAME) != 0u) {
         wl_output_send_name(res, "WL-1");
         wl_output_send_description(res, "instantWM nested output");
     }
-    if (version >= 2) wl_output_send_done(res);
+    if ((flags & CORE_OUTPUT_BIND_DONE) != 0u) wl_output_send_done(res);
     workspace_output_bound(h, client, res);
 }
 static void host_disconnect(WmwlHost *h) {
@@ -982,15 +1130,27 @@ int32_t wmwl_flush(uint64_t handle) {
  * pixels differs. Pacing, an inactive VT or a failed swap leave damage live. */
 int32_t host_flush(WmwlHost *h, int (*submit)(WmwlHost *)) {
     if (h == NULL) return 0;
-    wmwl_activation_tokens_prune(h);
+    int was_dirty = h->dirty != 0;
+    uint32_t plan = wmwl_core_flush_plan(
+        was_dirty ? 1u : 0u, h->host_display != NULL ? 1u : 0u);
+    if ((plan & CORE_FLUSH_ACT_PRUNE) != 0u) wmwl_activation_tokens_prune(h);
     /* Wake the frame for explicit-sync points the client's GPU has finished. */
-    sync_pump(h);
-    toplevel_icon_sync(h);
-    toplevel_drag_sync(h);
-    cursor_surface_sync(h, 1);
-    if (h->dirty && submit(h)) frame_presented(h);
-    wl_display_flush_clients(h->display);
-    if (h->host_display != NULL) wl_display_flush(h->host_display);
+    if ((plan & CORE_FLUSH_ACT_SYNC) != 0u) {
+        sync_pump(h);
+        toplevel_icon_sync(h);
+        toplevel_drag_sync(h);
+        cursor_surface_sync(h, 1);
+    }
+    int submitted = 0;
+    if ((plan & CORE_FLUSH_ACT_SUBMIT) != 0u) submitted = submit(h);
+    if ((wmwl_core_flush_after_submit(
+            was_dirty ? 1u : 0u, submitted != 0 ? 1u : 0u)
+            & CORE_FLUSH_ACT_PRESENT) != 0u) {
+        frame_presented(h);
+    }
+    if ((plan & CORE_FLUSH_ACT_FLUSH_CLIENTS) != 0u) wl_display_flush_clients(h->display);
+    if ((plan & CORE_FLUSH_ACT_FLUSH_HOST) != 0u && h->host_display != NULL)
+        wl_display_flush(h->host_display);
     return 1;
 }
 
@@ -1101,7 +1261,9 @@ int32_t wmwl_screen(uint64_t handle, WmwlScreen *out) {
 }
 
 void host_pump_events(WmwlHost *h) {
-    if (h->display != NULL) {
+    uint32_t plan = wmwl_core_pump_plan(
+        h->display != NULL ? 1u : 0u, h->host_display != NULL ? 1u : 0u);
+    if ((plan & CORE_PUMP_ACT_DISPLAY) != 0u) {
         /* Expire activation tokens before dispatching activate requests. */
         wmwl_activation_tokens_prune(h);
         /* One dispatch of the server display per event-loop tick (counted
@@ -1114,10 +1276,12 @@ void host_pump_events(WmwlHost *h) {
         layer_focus_reconcile(h);
         xwl_process_pending(h);
     }
-    if (h->host_display != NULL) wl_display_flush(h->host_display);
+    if ((plan & CORE_PUMP_ACT_FLUSH_HOST) != 0u && h->host_display != NULL)
+        wl_display_flush(h->host_display);
     /* No rendering here: event fetching must never wait on a vsync swap.
      * Marking dirty is enough; wmwl_flush() presents once per loop tick. */
-    if (h->display != NULL) wl_display_flush_clients(h->display);
+    if ((plan & CORE_PUMP_ACT_FLUSH_CLIENTS) != 0u && h->display != NULL)
+        wl_display_flush_clients(h->display);
 }
 
 /* Round-trip accounting for benchmarks: one tick per server-display dispatch
@@ -1155,7 +1319,7 @@ uint32_t wmwl_outputs(uint64_t handle, WmwlOutput *out, size_t out_len) {
     out[0].connected = 1;
     out[0].active = h->output_enabled ? 1 : 0;
     out[0].primary = 1;
-    out[0].refresh_milli = h->output_refresh > 0 ? h->output_refresh : 60000u;
+    out[0].refresh_milli = wmwl_core_output_refresh_wire(h->output_refresh);
     out[0].transform = h->output_transform;
     out[0].scale_milli = output_scale_milli_u32(h);
     return 1;

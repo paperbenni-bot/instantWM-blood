@@ -12,6 +12,10 @@
 #include "pointer-gestures-unstable-v1-client-protocol.h"
 #include "tablet-v2-client-protocol.h"
 
+/* Event-ring motion coalescing policy (backend/wayland_core_policy.blood). */
+extern uint32_t wmwl_core_event_last_index(uint32_t head, uint32_t cap);
+extern uint32_t wmwl_core_event_coalesces(uint32_t last_kind, uint32_t new_kind);
+
 /* ------------------------------------------------------------------------- */
 /* Extra protocol globals                                                     */
 /* ------------------------------------------------------------------------- */
@@ -1126,8 +1130,8 @@ void host_pointer_motion(WmwlHost *h, double x, double y) {
         /* Coalesce: if the newest queued event is also a MOTION, overwrite it.
          * The runtime can always re-read the position via pointer_location(). */
         if (h->ev_head != h->ev_tail) {
-            uint32_t last = (h->ev_head + h->event_capacity - 1u) % h->event_capacity;
-            if (h->events[last].kind == WM_EVENT_MOTION) {
+            uint32_t last = wmwl_core_event_last_index(h->ev_head, h->event_capacity);
+            if (wmwl_core_event_coalesces(h->events[last].kind, ev.kind) != 0u) {
                 h->events[last] = ev;
             } else {
                 push_event(h, ev);
