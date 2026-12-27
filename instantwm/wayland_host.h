@@ -956,6 +956,13 @@ typedef struct WmwlSeatRes {
     struct wl_list link;
 } WmwlSeatRes;
 
+/* ABI mirrors used by the Blood input host (generated field accessors and
+ * explicit allocation sizes for the C-visible resource records). */
+_Static_assert(sizeof(WmwlKbd) == 32u, "WmwlKbd layout");
+_Static_assert(sizeof(WmwlPtr) == 64u, "WmwlPtr layout");
+_Static_assert(sizeof(WmwlTouch) == 24u, "WmwlTouch layout");
+_Static_assert(sizeof(WmwlSeatRes) == 32u, "WmwlSeatRes layout");
+
 /* Active touch point tracked across down/motion/up/frame/cancel. The surface
  * id is captured at down and resolved on each event (focus lock for the
  * contact lifetime); surface ids are never reused, and a destroyed surface
@@ -1334,6 +1341,7 @@ typedef struct WmwlPendingKey {
     int pressed;
     uint64_t serial; /* distinguish re-press before the first verdict */
 } WmwlPendingKey;
+_Static_assert(sizeof(WmwlPendingKey) == 24u, "WmwlPendingKey layout");
 
 struct WmwlHost {
     int open;
@@ -2192,6 +2200,8 @@ int32_t wmwl_test_toplevel_drag_wm(uint64_t handle);
 int32_t wmwl_test_tablet_drm(uint64_t handle);
 int32_t wmwl_test_input_protocol_globals(uint64_t handle);
 void xkb_teardown(WmwlHost *h);
+void input_host_register(WmwlHost *h);
+void input_host_teardown(WmwlHost *h);
 int32_t wmwl_pointer_location(uint64_t handle, WmwlPoint *out);
 uint32_t wmwl_numlock_mask(uint64_t handle);
 uint32_t wmwl_test_mods_mask(uint32_t flags);

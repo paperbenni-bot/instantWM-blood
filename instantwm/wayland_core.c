@@ -813,6 +813,7 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     workspace_register(h, h->display);
     toplevel_icon_register(h);
     wmwl_transient_seat_register(h->display);
+    input_host_register(h);
     input_ext_register(h);
     gestures_register(h, h->display);
     tablet_register(h);
@@ -863,6 +864,7 @@ static void display_teardown(WmwlHost *h) {
     tablet_teardown(h);
     text_input_teardown(h);
     dmabuf_teardown(h);
+    input_host_teardown(h);
     touch_host_teardown(h);
 }
 
