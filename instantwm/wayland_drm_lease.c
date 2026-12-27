@@ -16,6 +16,42 @@
 #define LEASE_NAME_MAX 64
 #define LEASE_DESC_MAX 128
 
+/* Request error codes and lease action bits shared with backend/drm_lease.blood. */
+#define LEASE_WRONG_DEVICE 1u
+#define LEASE_DUPLICATE_CONNECTOR 2u
+#define LEASE_NO_MEMORY 3u
+#define LEASE_SUBMIT_EMPTY 1u
+#define LEASE_SUBMIT_CREATE 2u
+#define LEASE_ACT_SEND_FD 1u
+#define LEASE_ACT_FINISH 2u
+#define LEASE_ACT_REVOKE 4u
+
+typedef struct LeaseRequestState {
+    uint32_t connector_ids[LEASE_MAX_CONNECTORS];
+    uint32_t connector_count;
+    uint32_t withdrawn;
+    uint32_t pad;
+} LeaseRequestState;
+
+typedef struct LeaseResourceState {
+    uint32_t lessee_id;
+    uint32_t flags;
+} LeaseResourceState;
+
+_Static_assert(sizeof(LeaseRequestState) == 140, "LeaseRequestState layout");
+_Static_assert(sizeof(LeaseResourceState) == 8, "LeaseResourceState layout");
+
+extern uint32_t wmwl_lease_request_connector(LeaseRequestState *state,
+                                             uint64_t request_device,
+                                             uint64_t connector_device,
+                                             uint32_t connector_id,
+                                             uint32_t connector_withdrawn);
+extern uint32_t wmwl_lease_request_submit(const LeaseRequestState *state);
+extern uint32_t wmwl_lease_grant(LeaseResourceState *state, uint32_t lessee_id);
+extern uint32_t wmwl_lease_deny(LeaseResourceState *state);
+extern uint32_t wmwl_lease_revoke(LeaseResourceState *state);
+extern uint32_t wmwl_lease_destroy_action(const LeaseResourceState *state);
+
 typedef struct LeaseDevice {
     struct wl_list link;
     struct wl_resource *resource;
@@ -36,18 +72,14 @@ typedef struct LeaseRequest {
     struct wl_resource *resource;
     WmwlHost *host;
     uint64_t device_uid;
-    uint32_t connector_ids[LEASE_MAX_CONNECTORS];
-    uint32_t connector_count;
-    int withdrawn;
+    LeaseRequestState state;
 } LeaseRequest;
 
 typedef struct Lease {
     struct wl_list link;
     struct wl_resource *resource;
     WmwlHost *host;
-    int granted;
-    int finished;
-    uint32_t lessee_id;
+    LeaseResourceState state;
 } Lease;
 
 typedef struct LeaseConnectorInfo {
@@ -109,12 +141,21 @@ static void device_send_done(LeaseDevice *dev) {
 
 /* --- lease ----------------------------------------------------------------- */
 
+static void lease_apply_actions(Lease *l, uint32_t actions) {
+    if ((actions & LEASE_ACT_REVOKE) != 0u) {
+        wmwl_drm_lease_revoke(l->state.lessee_id);
+    }
+    if ((actions & LEASE_ACT_FINISH) != 0u && l->resource != NULL) {
+        wp_drm_lease_v1_send_finished(l->resource);
+    }
+}
+
 static void lease_resource_destroy(struct wl_resource *res) {
     Lease *l = wl_resource_get_user_data(res);
     if (l == NULL) return;
     wl_list_remove(&l->link);
-    if (l->granted && l->lessee_id != 0u) {
-        wmwl_drm_lease_revoke(l->lessee_id);
+    if ((wmwl_lease_destroy_action(&l->state) & LEASE_ACT_REVOKE) != 0u) {
+        wmwl_drm_lease_revoke(l->state.lessee_id);
         drm_lease_refresh();
     }
     free(l);
@@ -125,9 +166,9 @@ static const struct wp_drm_lease_v1_interface lease_impl = {
 };
 
 static void lease_deny(Lease *l) {
-    if (l == NULL || l->resource == NULL || l->finished) return;
-    l->finished = 1;
-    wp_drm_lease_v1_send_finished(l->resource);
+    if (l == NULL || l->resource == NULL) return;
+    uint32_t actions = wmwl_lease_deny(&l->state);
+    lease_apply_actions(l, actions);
 }
 
 static void request_resource_destroy(struct wl_resource *res) {
@@ -137,28 +178,25 @@ static void request_resource_destroy(struct wl_resource *res) {
 
 static void request_request_connector(struct wl_client *client, struct wl_resource *res,
                                       struct wl_resource *connector_res) {
-    (void)client;
     LeaseRequest *r = wl_resource_get_user_data(res);
     LeaseConnector *c = connector_res != NULL ? wl_resource_get_user_data(connector_res) : NULL;
     if (r == NULL || c == NULL) return;
-    if (c->device_uid != r->device_uid) {
+    uint32_t result = wmwl_lease_request_connector(
+        &r->state, r->device_uid, c->device_uid, c->connector_id,
+        c->withdrawn ? 1u : 0u);
+    if (result == LEASE_WRONG_DEVICE) {
         wl_resource_post_error(res, WP_DRM_LEASE_REQUEST_V1_ERROR_WRONG_DEVICE,
                                "connector belongs to a different lease device");
         return;
     }
-    for (uint32_t i = 0; i < r->connector_count; i++) {
-        if (r->connector_ids[i] == c->connector_id) {
-            wl_resource_post_error(res, WP_DRM_LEASE_REQUEST_V1_ERROR_DUPLICATE_CONNECTOR,
-                                   "connector requested twice");
-            return;
-        }
-    }
-    if (r->connector_count >= LEASE_MAX_CONNECTORS) {
-        wl_client_post_no_memory(client);
+    if (result == LEASE_DUPLICATE_CONNECTOR) {
+        wl_resource_post_error(res, WP_DRM_LEASE_REQUEST_V1_ERROR_DUPLICATE_CONNECTOR,
+                               "connector requested twice");
         return;
     }
-    if (c->withdrawn) r->withdrawn = 1;
-    r->connector_ids[r->connector_count++] = c->connector_id;
+    if (result == LEASE_NO_MEMORY) {
+        wl_client_post_no_memory(client);
+    }
 }
 
 static void request_submit(struct wl_client *client, struct wl_resource *res, uint32_t id) {
@@ -167,7 +205,8 @@ static void request_submit(struct wl_client *client, struct wl_resource *res, ui
         wl_resource_destroy(res);
         return;
     }
-    if (req->connector_count == 0u) {
+    uint32_t plan = wmwl_lease_request_submit(&req->state);
+    if (plan == LEASE_SUBMIT_EMPTY) {
         wl_resource_post_error(res, WP_DRM_LEASE_REQUEST_V1_ERROR_EMPTY_LEASE,
                                "lease request without connectors");
         return;
@@ -182,14 +221,17 @@ static void request_submit(struct wl_client *client, struct wl_resource *res, ui
     l->host = req->host;
     wl_resource_set_implementation(lr, &lease_impl, l, lease_resource_destroy);
     uint32_t lessee_id = 0;
-    int fd = req->withdrawn ? -1 : wmwl_drm_lease_create(req->connector_ids, req->connector_count, &lessee_id);
+    int fd = plan == LEASE_SUBMIT_CREATE
+        ? wmwl_drm_lease_create(req->state.connector_ids, req->state.connector_count, &lessee_id)
+        : -1;
     /* Submit is a destructor request: the request object goes away now. */
     wl_resource_destroy(res);
     if (fd >= 0) {
-        l->granted = 1;
-        l->lessee_id = lessee_id;
-        drm_lease_refresh();
-        wp_drm_lease_v1_send_lease_fd(lr, fd);
+        uint32_t actions = wmwl_lease_grant(&l->state, lessee_id);
+        if ((actions & LEASE_ACT_SEND_FD) != 0u) {
+            drm_lease_refresh();
+            wp_drm_lease_v1_send_lease_fd(lr, fd);
+        }
         close(fd);
     } else {
         lease_deny(l);
@@ -289,10 +331,8 @@ void drm_lease_finish_all(void) {
     if (!g_lease.ready) return;
     Lease *lease;
     wl_list_for_each(lease, &g_lease.leases, link) {
-        if (!lease->granted) continue;
-        wmwl_drm_lease_revoke(lease->lessee_id);
-        lease->granted = 0;
-        lease_deny(lease);
+        uint32_t actions = wmwl_lease_revoke(&lease->state);
+        lease_apply_actions(lease, actions);
     }
 }
 

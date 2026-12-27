@@ -1934,6 +1934,28 @@ int32_t wmwl_test_drm_lease(uint64_t handle) {
     if (ld.conns[0].withdrawn != 1 || ld.con_count != 2 || ld.conns[1].id != 77u ||
         ld.conns[1].done_events != 1 || ld.done_events != 3) goto out;
 
+    /* Submitting a request that selected a withdrawn connector is denied
+     * with finished rather than a lease fd, and leaves the client alive. */
+    {
+        struct wp_drm_lease_request_v1 *wreq =
+            wp_drm_lease_device_v1_create_lease_request(dev);
+        if (wreq == NULL) goto out;
+        wp_drm_lease_request_v1_request_connector(wreq, ld.connectors[0]);
+        struct wp_drm_lease_v1 *wlease = wp_drm_lease_request_v1_submit(wreq);
+        if (wlease == NULL) goto out;
+        MtLeaseResult wlr;
+        memset(&wlr, 0, sizeof wlr);
+        wp_drm_lease_v1_add_listener(wlease, &mt_lease_listener, &wlr);
+        mt_pump(&c1, 6);
+        int wok = c1.alive && wlr.finished == 1 && wlr.got_fd == 0;
+        wp_drm_lease_v1_destroy(wlease);
+        if (!wok) {
+            fprintf(stderr, "instantwm[test]: withdrawn lease finished=%d fd=%d alive=%d\n",
+                    wlr.finished, wlr.got_fd, c1.alive);
+            goto out;
+        }
+    }
+
     /* Empty lease request is the protocol's empty_lease error. */
     if (!mt_open(h, handle, &c2)) goto out;
     struct wp_drm_lease_device_v1 *dev2 =

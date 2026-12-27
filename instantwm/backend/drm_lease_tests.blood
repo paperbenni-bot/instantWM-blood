@@ -1,0 +1,296 @@
+namespace instantwm
+
+// Independent request set over two connector slots. Add actions cover both
+// devices, duplicate ids, two-slot capacity and withdrawn connectors; submit
+// observes the empty, withdrawn and create cases without mutating the set.
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct LeaseRequestModelState {
+    pub first: u32,
+    pub second: u32,
+    pub count: u32,
+    pub withdrawn: bool,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum LeaseRequestAction {
+    Add(u64, u32, bool),
+    Submit,
+}
+
+@derive(std.Copy)
+pub struct LeaseRequestModel {}
+
+fn lease_request_state(state: LeaseRequestModelState) -> LeaseRequestCState {
+    let req = LeaseRequestCState.empty()
+    req.connector_count = state.count
+    req.withdrawn = if state.withdrawn { 1u32 } else { 0u32 }
+    if state.count > 0u32 { req.connector_ids[0] = state.first }
+    if state.count > 1u32 { req.connector_ids[1] = state.second }
+    req
+}
+
+impl verify.Model<LeaseRequestModelState, LeaseRequestAction> for LeaseRequestModel {
+    fn init(_model: Self, mut out: Vec<LeaseRequestModelState>) {
+        out.push(LeaseRequestModelState {
+            first: 0u32, second: 0u32, count: 0u32, withdrawn: false, invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, _state: LeaseRequestModelState, mut out: Vec<LeaseRequestAction>) {
+        for device in [1u64, 2u64] {
+            for id in [1u32, 2u32, 3u32] {
+                for withdrawn in [false, true] {
+                    out.push(LeaseRequestAction.Add(device, id, withdrawn))
+                }
+            }
+        }
+        out.push(LeaseRequestAction.Submit)
+    }
+
+    fn step(
+        _model: Self, state: LeaseRequestModelState, action: LeaseRequestAction,
+    ) -> Option<LeaseRequestModelState> {
+        let req = lease_request_state(state)
+        let first = state.first
+        let second = state.second
+        let count = state.count
+        let withdrawn = state.withdrawn
+        let expected_action: u32 = LEASE_OK
+        let (actual_next, actual_action) = match action {
+            .Add(device, id, conn_withdrawn) => {
+                if device != 1u64 {
+                    expected_action = LEASE_WRONG_DEVICE
+                } else if (count > 0u32 && first == id) || (count > 1u32 && second == id) {
+                    expected_action = LEASE_DUPLICATE_CONNECTOR
+                } else if count >= 2u32 {
+                    expected_action = LEASE_NO_MEMORY
+                } else {
+                    if count == 0u32 {
+                        first = id
+                    } else {
+                        second = id
+                    }
+                    count += 1u32
+                    if conn_withdrawn { withdrawn = true }
+                    expected_action = LEASE_OK
+                }
+                lease_request_add(req, 2u32, 1u64, device, id, conn_withdrawn)
+            },
+            .Submit => {
+                if count == 0u32 {
+                    expected_action = LEASE_SUBMIT_EMPTY
+                } else if withdrawn {
+                    expected_action = LEASE_SUBMIT_DENY
+                } else {
+                    expected_action = LEASE_SUBMIT_CREATE
+                }
+                let plan = lease_request_submit(req)
+                (req, plan)
+            },
+        }
+        let expected_id0 = if count > 0u32 { first } else { 0u32 }
+        let expected_id1 = if count > 1u32 { second } else { 0u32 }
+        let actual_id0 = if actual_next.connector_count > 0u32 {
+            actual_next.connector_ids[0]
+        } else {
+            0u32
+        }
+        let actual_id1 = if actual_next.connector_count > 1u32 {
+            actual_next.connector_ids[1]
+        } else {
+            0u32
+        }
+        let mismatch = actual_action != expected_action
+            || actual_next.connector_count != count
+            || (actual_next.withdrawn != 0u32) != withdrawn
+            || actual_id0 != expected_id0
+            || actual_id1 != expected_id1
+        .Some(LeaseRequestModelState {
+            first: expected_id0,
+            second: expected_id1,
+            count: count,
+            withdrawn: withdrawn,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: LeaseRequestModelState, mut broken: Vec<verify.FailureId>) {
+        let unique = state.count < 2u32 || state.first != state.second
+        let withdrawn_consistent = !state.withdrawn || state.count > 0u32
+        if state.invalid || state.count > 2u32 || !unique || !withdrawn_consistent {
+            broken.push(verify.FailureId.invariant(
+                "lease_request", verify.FailureKind.Custom("connector-set"),
+            ))
+        }
+    }
+}
+
+@derive(std.Copy)
+pub struct LeaseLifecycleModel {}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct LeaseLifecycleState {
+    pub phase: u32,
+    pub lessee: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum LeaseLifecycleAction {
+    Grant(u32),
+    Deny,
+    Revoke,
+    Destroy,
+}
+
+fn lease_prod_state(state: LeaseLifecycleState) -> LeaseCState {
+    let flags: u32 = if state.phase == 1u32 {
+        LEASE_FLAG_GRANTED
+    } else if state.phase == 2u32 {
+        LEASE_FLAG_FINISHED
+    } else {
+        0u32
+    }
+    LeaseCState { lessee_id: state.lessee, flags: flags }
+}
+
+impl verify.Model<LeaseLifecycleState, LeaseLifecycleAction> for LeaseLifecycleModel {
+    fn init(_model: Self, mut out: Vec<LeaseLifecycleState>) {
+        out.push(LeaseLifecycleState { phase: 0u32, lessee: 0u32, invalid: false })
+    }
+
+    fn actions(_model: Self, _state: LeaseLifecycleState, mut out: Vec<LeaseLifecycleAction>) {
+        out.push(LeaseLifecycleAction.Grant(0u32))
+        out.push(LeaseLifecycleAction.Grant(7u32))
+        out.push(LeaseLifecycleAction.Deny)
+        out.push(LeaseLifecycleAction.Revoke)
+        out.push(LeaseLifecycleAction.Destroy)
+    }
+
+    fn step(
+        _model: Self, state: LeaseLifecycleState, action: LeaseLifecycleAction,
+    ) -> Option<LeaseLifecycleState> {
+        let prod = lease_prod_state(state)
+        let phase = state.phase
+        let lessee = state.lessee
+        let expected_action: u32 = LEASE_ACT_NONE
+        let (actual_next, actual_action) = match action {
+            .Grant(id) => {
+                if phase == 0u32 {
+                    phase = 1u32
+                    lessee = id
+                    expected_action = LEASE_ACT_SEND_FD
+                }
+                lease_grant_step(prod, id)
+            },
+            .Deny => {
+                if phase == 2u32 {
+                    expected_action = LEASE_ACT_NONE
+                } else if phase == 1u32 {
+                    phase = 2u32
+                    expected_action = LEASE_ACT_FINISH | LEASE_ACT_REVOKE
+                } else {
+                    phase = 2u32
+                    expected_action = LEASE_ACT_FINISH
+                }
+                lease_deny_step(prod)
+            },
+            .Revoke => {
+                if phase == 1u32 {
+                    phase = 2u32
+                    expected_action = LEASE_ACT_REVOKE | LEASE_ACT_FINISH
+                }
+                lease_revoke_step(prod)
+            },
+            .Destroy => {
+                if phase == 1u32 && lessee != 0u32 { expected_action = LEASE_ACT_REVOKE }
+                let act = lease_destroy_action(prod)
+                (prod, act)
+            },
+        }
+        let expected_flags: u32 = if phase == 1u32 {
+            LEASE_FLAG_GRANTED
+        } else if phase == 2u32 {
+            LEASE_FLAG_FINISHED
+        } else {
+            0u32
+        }
+        let actual_phase = if actual_next.flags == LEASE_FLAG_GRANTED {
+            1u32
+        } else if actual_next.flags == LEASE_FLAG_FINISHED {
+            2u32
+        } else if actual_next.flags == 0u32 {
+            0u32
+        } else {
+            3u32
+        }
+        let mismatch = actual_action != expected_action
+            || actual_next.flags != expected_flags
+            || actual_next.lessee_id != (if actual_phase == 0u32 { state.lessee } else { lessee })
+            || (action != LeaseLifecycleAction.Destroy && actual_phase != phase)
+        .Some(LeaseLifecycleState {
+            phase: phase,
+            lessee: lessee,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(_model: Self, state: LeaseLifecycleState, mut broken: Vec<verify.FailureId>) {
+        if state.invalid || state.phase > 2u32 || (state.phase == 0u32 && state.lessee != 0u32) {
+            broken.push(verify.FailureId.invariant(
+                "lease_lifecycle", verify.FailureKind.Custom("grant-finish-once"),
+            ))
+        }
+    }
+}
+
+test "drm lease request set validates devices duplicates capacity and withdrawal" {
+    let spec = verify.spec<LeaseRequestModel, LeaseRequestModelState, LeaseRequestAction>(
+        LeaseRequestModel {},
+    )
+    let space = spec.explore(.{ name: "lease_request" })
+    assert space.is_exhausted() && space.states_len() == 19u64
+
+    let s0 = LeaseRequestCState.empty()
+    let (s1, a1) = lease_request_add(s0, 2u32, 1u64, 2u64, 7u32, false)
+    assert s1.connector_count == 0u32 && a1 == LEASE_WRONG_DEVICE
+    let (s2, a2) = lease_request_add(s0, 2u32, 1u64, 1u64, 7u32, true)
+    assert s2.connector_count == 1u32 && s2.withdrawn == 1u32 && a2 == LEASE_OK
+    let (s3, a3) = lease_request_add(s2, 2u32, 1u64, 1u64, 7u32, false)
+    assert s3.connector_count == 1u32 && a3 == LEASE_DUPLICATE_CONNECTOR
+    let (s4, a4) = lease_request_add(s2, 2u32, 1u64, 1u64, 8u32, false)
+    assert s4.connector_count == 2u32 && a4 == LEASE_OK
+    let (s5, a5) = lease_request_add(s4, 2u32, 1u64, 1u64, 9u32, false)
+    assert s5.connector_count == 2u32 && a5 == LEASE_NO_MEMORY
+    assert lease_request_submit(s0) == LEASE_SUBMIT_EMPTY
+    assert lease_request_submit(s2) == LEASE_SUBMIT_DENY
+    let (s6, _) = lease_request_add(s0, 2u32, 1u64, 1u64, 7u32, false)
+    assert lease_request_submit(s6) == LEASE_SUBMIT_CREATE
+}
+
+test "drm lease lifecycle grants once and revokes or finishes once" {
+    let spec = verify.spec<LeaseLifecycleModel, LeaseLifecycleState, LeaseLifecycleAction>(
+        LeaseLifecycleModel {},
+    )
+    let space = spec.explore(.{ name: "lease_lifecycle" })
+    assert space.is_exhausted() && space.states_len() == 5u64
+
+    let s0 = LeaseCState.empty()
+    let (s1, a1) = lease_grant_step(s0, 7u32)
+    assert s1.flags == LEASE_FLAG_GRANTED && s1.lessee_id == 7u32 && a1 == LEASE_ACT_SEND_FD
+    let (s2, a2) = lease_grant_step(s1, 8u32)
+    assert s2 == s1 && a2 == LEASE_ACT_NONE
+    let (s3, a3) = lease_revoke_step(s2)
+    assert s3.flags == LEASE_FLAG_FINISHED && a3 == (LEASE_ACT_REVOKE | LEASE_ACT_FINISH)
+    let (s4, a4) = lease_revoke_step(s3)
+    assert s4 == s3 && a4 == LEASE_ACT_NONE
+    let (s5, a5) = lease_deny_step(s4)
+    assert s5 == s4 && a5 == LEASE_ACT_NONE
+    assert lease_destroy_action(s4) == LEASE_ACT_NONE
+    assert lease_destroy_action(s1) == LEASE_ACT_REVOKE
+    let (s6, a6) = lease_deny_step(s1)
+    assert s6.flags == LEASE_FLAG_FINISHED
+    assert (a6 & LEASE_ACT_FINISH) != 0u32 && (a6 & LEASE_ACT_REVOKE) != 0u32
+    let _ = s5
+}

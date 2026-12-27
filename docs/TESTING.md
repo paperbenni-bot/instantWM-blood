@@ -119,6 +119,8 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `OfferModel` | Drag offer leave, drop, source loss and finish | Three phases, one recipient and independent transfer rights |
 | `GammaControlModel` | Request, publish, invalid read and destroy across two client controls | One output, rejections, stale destroys and single identity restore |
 | `SecurityContextModel` | Metadata setters, duplicate errors, commit and late setters | One context with fixed fields; listener fds and accepted clients stay in C |
+| `LeaseRequestModel` | Device checks, duplicate ids, capacity and withdrawn connector submit | Two connector slots, fixed device ids; kernel lease creation stays in C |
+| `LeaseLifecycleModel` | Grant, deny, seat-loss revoke and destroy actions | Granted flag and nonzero lessee id; no kernel call timing |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |
