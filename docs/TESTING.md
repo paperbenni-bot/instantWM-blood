@@ -128,6 +128,7 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `ToplevelIconModel` | Icon immutability, buffer validation, slot replacement, commit sync and clear | One icon object/surface, capacity 2; live buffer pointers and pixels stay C |
 | `ConstraintLifecycleModel` | Activate, deactivate, surface loss and oneshot/persistent lifetimes | One constraint with region clamping tested directly; live pointer/surface stay C |
 | `WorkspaceProtocolModel` | Request queue, commit batches, create/remove, active fallback and sync | Two items/actions, bounded seq; strings and resource lifetimes stay C |
+| `ImageCaptureModel` | Session source/constraints, frame reuse/attach/capture/complete and cursor lifecycle | One capture or cursor session, fixed buffer descriptors; GL/pixel/resource lifetimes stay C |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |
