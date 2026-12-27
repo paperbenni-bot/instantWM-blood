@@ -136,6 +136,9 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `ScreencopyFrameModel` | Copy transition, buffer format/size rejection and already-used refusal | One frame used flag plus valid/invalid buffer result; region clamping tested directly; shm/GL stays in C |
 | `InputTargetModel` | Lock, popup, layer, XWayland and focused keyboard target precedence | Seven availability bits; live pointer resolution stays in C |
 | `WindowPropsModel` | Mapped, configured, fullscreen, maximized, transient, activated and dialog flags | Eight predicates; dimensions and string copies stay in C |
+| `TextInputModel` | Pending/latched text input state, enable/disable/commit serials, focus/surface loss, input-method activate/deactivate/state/commit handshake, stale serials and grab ownership | Two surfaces, commit and done counters bounded at 2, two grab tokens; live pointers, string buffers, keymap fds and pixels stay in C |
+| `TextInputPeerModel` | Competing text inputs, focus switching/destruction, active handoff and unavailable input-method slot | Two text inputs, two surfaces, done bound 2; client/resource pointers and real event ordering stay in C |
+| `TextInputPopupModel` | Popup role conflict, role cleanup on destroy/surface loss, visibility/placement and rectangle decisions | One popup surface and seven context patterns; actual surface geometry writes and pixels stay in C |
 | `CommitSchedule` | FIFO, timed commits and buffer replacement | Two buffer identities |
 | `ClientStartup` | Bind, enter, leave, layout, selection updates and withdrawal | One client. Native configure and clipboard roundtrips check wire events and stale offers |
 | `ApprovalModel` | Edit, reject conflicts, allow, cancel and late replies | One shortcut. Native D-Bus tests check grants and cancellation |
