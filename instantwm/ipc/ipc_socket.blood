@@ -72,17 +72,20 @@ pub fn IpcServer.listener_raw(srv: IpcServer) -> Option<i32> {
     }
 }
 
-/// Bind the control socket. A stale socket file is unlinked first (the Rust
-/// original probes with a connect; a blind unlink is equivalent for a
-/// single-compositor-per-path world and is documented here).
-///
-/// On any failure the returned server has no listener (`is_bound` false); the
-/// path is still recorded so close cleans it up. No descriptor leaks.
-pub fn IpcServer.bind(uid: u32) -> IpcServer needs { std.sys.Unix, std.sys.Fs, std.sys.Env, std.sys.Net } {
+extern service IpcSocketHost {
+    fn prepare(path: [u8]) -> i32 = "wm_ipc_prepare"
+}
+
+/// Leave a running compositor's control socket intact.
+pub fn IpcServer.bind(uid: u32) -> IpcServer needs { std.sys.Unix, std.sys.Fs, std.sys.Env, std.sys.Net, IpcSocketHost } {
     let path = socket_path(uid, std.sys.Env.var("INSTANTWM_SOCKET_BIND"))
-    let exists = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
-    if exists {
-        let _ = try { std.sys.Fs.remove(path.clone())? } catch { std.sys.IoError { .. } => () }
+    IpcServer.bind_path(move path)
+}
+
+fn IpcServer.bind_path(move path: str) -> IpcServer needs { std.sys.Unix, std.sys.Fs, std.sys.Net, IpcSocketHost } {
+    let bytes = std.bytes.of_str(path.clone())
+    if IpcSocketHost.prepare(bytes.view_of()) == 0i32 {
+        return IpcServer.empty()
     }
     let fd = try { std.sys.Unix.listen(path.clone(), 16i32)? } catch { std.sys.IoError { .. } => return IpcServer.empty() }
     let nonblocking = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
@@ -118,6 +121,7 @@ pub fn IpcServer.adopt(mut srv: IpcServer, move fd: std.os.Fd, now_ns: u64) -> b
 
 /// Close the listener, every pending connection and the socket file.
 pub fn IpcServer.close(move srv: IpcServer) needs { std.sys.Net, std.sys.Fs } {
+    let bound = srv.listener.is_some()
     let listener = move srv.listener
     match listener {
         .Some(fd) => { let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () } },
@@ -128,7 +132,7 @@ pub fn IpcServer.close(move srv: IpcServer) needs { std.sys.Net, std.sys.Fs } {
         IpcPending.close(move p)
     }
     let path = srv.path.clone()
-    if !path.is_empty() {
+    if bound && !path.is_empty() {
         let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
     }
 }
