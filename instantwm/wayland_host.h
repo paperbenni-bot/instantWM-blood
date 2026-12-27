@@ -2004,9 +2004,11 @@ int32_t wmwl_drm_lease_connector_info(int32_t index, uint32_t *id,
                                       char *desc, size_t desc_cap);
 int32_t wmwl_drm_lease_create(const uint32_t *connector_ids, uint32_t count, uint32_t *lessee_id);
 void wmwl_drm_lease_revoke(uint32_t lessee_id);
-/* wp_security_context_manager_v1 (wayland_security_context.c) */
-void security_context_register(WmwlHost *h);
-void security_context_teardown(WmwlHost *h);
+/* wp_security_context_manager_v1 (backend/security_context.blood) */
+void security_context_register(uint64_t host, struct wl_display *display,
+                               struct wl_event_loop *loop);
+void security_context_teardown(uint64_t host, struct wl_display *display,
+                               struct wl_event_loop *loop);
 uint32_t wmwl_security_context_accepted(uint64_t handle);
 uint32_t wmwl_security_context_clients(uint64_t handle);
 /* Sandbox metadata (wp_security_context_v1) for the WM/policy layer. Both

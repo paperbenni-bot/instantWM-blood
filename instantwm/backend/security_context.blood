@@ -3,7 +3,7 @@ namespace instantwm
 // wp_security_context_v1 metadata and commit state. The low three bits are
 // the metadata presence mask copied to accepted clients; bit three records
 // commit. Setters are single-shot before commit and commit is single-shot.
-// The C host stores the string bytes and makes the wire error calls.
+// The Blood host below owns the string bytes, records and wire error calls.
 
 pub const SEC_META_MAX: u32 = 256u32
 
@@ -70,4 +70,1065 @@ pub fn security_context_meta_host(state: u32, field: u32, len: u32, cap: u32) ->
 pub fn security_context_commit_host(state: u32) -> u64 {
     let (next, action) = security_context_transition(state, SecurityContextEvent.Commit)
     next.to_u64() | (action.to_u64() << 32u64)
+}
+
+// ---------------------------------------------------------------------------
+// wp_security_context_manager_v1 host (direct libwayland-server FFI)
+// ---------------------------------------------------------------------------
+
+// Linux socket/fcntl/event-loop wire values and protocol error codes. The
+// manager/context wires have no events, so resource errors are the only
+// server-to-client sends.
+pub const SEC_SOCK_CLOEXEC: i32 = 524288i32
+pub const SEC_SOL_SOCKET: i32 = 1i32
+pub const SEC_SO_ACCEPTCONN: i32 = 30i32
+pub const SEC_F_GETFD: i32 = 1i32
+pub const SEC_F_GETFL: i32 = 3i32
+pub const SEC_F_SETFL: i32 = 4i32
+pub const SEC_O_NONBLOCK: i32 = 2048i32
+pub const SEC_S_IFMT: u16 = 0xF000u16
+pub const SEC_S_IFSOCK: u16 = 0xC000u16
+pub const SEC_WL_EVENT_READABLE: u32 = 1u32
+pub const SEC_WL_EVENT_HANGUP: u32 = 4u32
+pub const SEC_EVENT_MASK_LISTEN: u32 = 1u32
+pub const SEC_EVENT_MASK_CLOSE: u32 = 5u32
+pub const SEC_ERROR_INVALID_LISTEN_FD: u32 = 1u32
+pub const SEC_ERROR_ALREADY_USED: u32 = 1u32
+pub const SEC_ERROR_ALREADY_SET: u32 = 2u32
+pub const SEC_ERROR_INVALID_METADATA: u32 = 3u32
+pub const SEC_INTERFACE_NAME_MAX: u64 = 128u64
+
+// Mirrors SecState in the former wayland_security_context.c. The single
+// process-global state pointer lives in BLOOD_SLOT_SECURITY; listeners and
+// clients are allocated records chained through explicit next/prev links.
+// host/display/loop are borrowed host pointers supplied at registration.
+@repr(C) @derive(std.Copy)
+pub struct SecState {
+    pub host: u64,
+    pub display: u64,
+    pub event_loop: u64,
+    pub listeners: u64,
+    pub clients: u64,
+    pub host_state: SecurityHostState,
+    pub manager_table: u64,
+    pub context_table: u64,
+    pub ready: u32,
+    pub pad: u32,
+}
+
+// Exact layout of struct wl_listener { prev, next, notify }. It is embedded at
+// offset 0 of SecClient so the callback's listener pointer is the record.
+@repr(C) @derive(std.Copy)
+pub struct SecDestroyListener {
+    pub prev: u64,
+    pub next: u64,
+    pub notify: std.ffi.CFn<fn(u64, u64)>,
+}
+
+// Mirrors SecListener with Blood-owned list links instead of wl_list.
+@repr(C) @derive(std.Copy)
+pub struct SecListener {
+    pub next: u64,
+    pub prev: u64,
+    pub host: u64,
+    pub listen_fd: i32,
+    pub close_fd: i32,
+    pub listen_src: u64,
+    pub close_src: u64,
+    pub meta_mask: u32,
+    pub pad: u32,
+    pub sandbox_engine: [u8; 256],
+    pub app_id: [u8; 256],
+    pub instance_id: [u8; 256],
+}
+
+// Mirrors SecClient; destroy_listener must remain the first field.
+@repr(C) @derive(std.Copy)
+pub struct SecClient {
+    pub destroy_listener: SecDestroyListener,
+    pub list_next: u64,
+    pub list_prev: u64,
+    pub client: u64,
+    pub meta_mask: u32,
+    pub pad: u32,
+    pub sandbox_engine: [u8; 256],
+    pub app_id: [u8; 256],
+    pub instance_id: [u8; 256],
+}
+
+// Mirrors SecContext; the resource user data points at this record.
+@repr(C) @derive(std.Copy)
+pub struct SecContext {
+    pub resource: u64,
+    pub host: u64,
+    pub meta_mask: u32,
+    pub pad: u32,
+    pub listen_fd: i32,
+    pub close_fd: i32,
+    pub sandbox_engine: [u8; 256],
+    pub app_id: [u8; 256],
+    pub instance_id: [u8; 256],
+}
+
+// Prefix of libwayland's struct wl_interface used by the global filter.
+@repr(C) @derive(std.Copy)
+pub struct WlInterfaceHead {
+    pub name: u64,
+    pub version: i32,
+    pub method_count: i32,
+}
+
+// CFn dispatch tables allocated through WlHeap and freed on teardown.
+@repr(C) @derive(std.Copy)
+pub struct SecurityManagerImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub create_listener: std.ffi.CFn<fn(WireClient, WireResource, u32, i32, i32)>,
+}
+
+@repr(C) @derive(std.Copy)
+pub struct SecurityContextImpl {
+    pub destroy: std.ffi.CFn<fn(WireClient, WireResource)>,
+    pub set_sandbox_engine: std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>,
+    pub set_app_id: std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>,
+    pub set_instance_id: std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>,
+    pub commit: std.ffi.CFn<fn(WireClient, WireResource)>,
+}
+
+extern service SecuritySymbols {
+    @c_symbol("wmwl_resource_release")
+    fn release() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_security_global_filter")
+    fn global_filter() -> std.ffi.CFn<fn(u64, u64, u64) -> bool>
+    @c_symbol("wmwl_security_manager_bind")
+    fn manager_bind() -> std.ffi.CFn<fn(WireClient, u64, u32, u32)>
+    @c_symbol("wmwl_security_create_listener")
+    fn create_listener() -> std.ffi.CFn<fn(WireClient, WireResource, u32, i32, i32)>
+    @c_symbol("wmwl_security_context_destroyed")
+    fn context_destroyed() -> std.ffi.CFn<fn(WireResource)>
+    @c_symbol("wmwl_security_set_sandbox_engine")
+    fn set_sandbox_engine() -> std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>
+    @c_symbol("wmwl_security_set_app_id")
+    fn set_app_id() -> std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>
+    @c_symbol("wmwl_security_set_instance_id")
+    fn set_instance_id() -> std.ffi.CFn<fn(WireClient, WireResource, Option<std.ffi.CStr>)>
+    @c_symbol("wmwl_security_commit")
+    fn commit() -> std.ffi.CFn<fn(WireClient, WireResource)>
+    @c_symbol("wmwl_security_listen_dispatch")
+    fn listen_dispatch() -> std.ffi.CFn<fn(i32, u32, u64) -> i32>
+    @c_symbol("wmwl_security_close_dispatch")
+    fn close_dispatch() -> std.ffi.CFn<fn(i32, u32, u64) -> i32>
+    @c_symbol("wmwl_security_client_destroyed")
+    fn client_destroyed() -> std.ffi.CFn<fn(u64, u64)>
+}
+
+// Cross-module C bridges owned by wayland_core.c. Handles are the WmwlHost
+// pointer value; surfaces/clients are opaque host pointers.
+extern service SecurityBridge {
+    fn surface_by_id(host: u64, id: u32) -> u64 = "surface_by_id"
+    fn surface_client(surface: u64) -> u64 = "surface_client"
+}
+
+fn sec_slot_raw() -> u64 needs { BloodGlobals, std.Unsafe } {
+    blood_slot_read(BLOOD_SLOT_SECURITY)
+}
+
+fn sec_fixed_len(text: [u8; 256]) -> u64 {
+    let i: u64 = 0u64
+    while i < 256u64 {
+        if text[i] == 0u8 { return i }
+        i += 1u64
+    }
+    256u64
+}
+
+fn sec_copy_fixed(src: [u8; 256]) -> [u8; 256] {
+    let dst: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let b = src[i]
+        if b == 0u8 { break }
+        dst[i] = b
+        i += 1u64
+    }
+    dst
+}
+
+fn sec_copy_cstr(value: Option<std.ffi.CStr>) -> [u8; 256] needs { std.Unsafe } {
+    let dst: [u8; 256] = [0u8; 256]
+    match value {
+        .None => {},
+        .Some(v) => {
+            let len = std.ffi.CStr.len(v)
+            let src = std.ffi.Ptr.from_raw<u8>(std.ffi.CStr.as_ptr(v))
+            let limit = if len < 255u64 { len } else { 255u64 }
+            let i: u64 = 0u64
+            while i < limit {
+                dst[i] = src.read_at(i)
+                i += 1u64
+            }
+        },
+    }
+    dst
+}
+
+fn sec_set_context_meta(
+    ctx_raw: u64, res: WireResource, field: u32, value: Option<std.ffi.CStr>,
+) needs { WlServerDirect, std.Unsafe } {
+    if ctx_raw == 0u64 { return }
+    let ctx_ptr = std.ffi.MutPtr.from_raw<SecContext>(ctx_raw)
+    let ctx = ctx_ptr.read()
+    let len = match value {
+        .Some(v) => std.ffi.CStr.len(v).to_u32(),
+        .None => 0u32,
+    }
+    let (next, action) = security_context_transition(
+        ctx.meta_mask, SecurityContextEvent.SetMeta(field, len, SEC_META_MAX),
+    )
+    if action == SEC_ACT_ALREADY_USED {
+        WlServerDirect.resource_post_error(
+            res, SEC_ERROR_ALREADY_USED, c"security context already committed",
+        )
+        return
+    }
+    if action == SEC_ACT_ALREADY_SET {
+        WlServerDirect.resource_post_error(
+            res, SEC_ERROR_ALREADY_SET, c"metadata already set",
+        )
+        return
+    }
+    if action != SEC_ACT_STORE {
+        WlServerDirect.resource_post_error(
+            res, SEC_ERROR_INVALID_METADATA, c"metadata too long",
+        )
+        return
+    }
+    let updated = ctx
+    updated.meta_mask = next
+    if field == SEC_META_ENGINE {
+        updated.sandbox_engine = sec_copy_cstr(value)
+    } else if field == SEC_META_APP {
+        updated.app_id = sec_copy_cstr(value)
+    } else if field == SEC_META_INSTANCE {
+        updated.instance_id = sec_copy_cstr(value)
+    }
+    ctx_ptr.write(updated)
+}
+
+@c_fn("wmwl_security_set_sandbox_engine")
+pub fn security_set_sandbox_engine_host(
+    _client: WireClient, res: WireResource, name: Option<std.ffi.CStr>,
+) {
+    provide { WlServerDirect, std.Unsafe } {
+        let ctx_raw = WlServerDirect.resource_get_user_data(res)
+        sec_set_context_meta(ctx_raw, res, SEC_META_ENGINE, name)
+    }
+}
+
+@c_fn("wmwl_security_set_app_id")
+pub fn security_set_app_id_host(
+    _client: WireClient, res: WireResource, name: Option<std.ffi.CStr>,
+) {
+    provide { WlServerDirect, std.Unsafe } {
+        let ctx_raw = WlServerDirect.resource_get_user_data(res)
+        sec_set_context_meta(ctx_raw, res, SEC_META_APP, name)
+    }
+}
+
+@c_fn("wmwl_security_set_instance_id")
+pub fn security_set_instance_id_host(
+    _client: WireClient, res: WireResource, name: Option<std.ffi.CStr>,
+) {
+    provide { WlServerDirect, std.Unsafe } {
+        let ctx_raw = WlServerDirect.resource_get_user_data(res)
+        sec_set_context_meta(ctx_raw, res, SEC_META_INSTANCE, name)
+    }
+}
+
+fn sec_listener_free(l_raw: u64) needs {
+    WlServerDirect, WlHeap, WlPosix, BloodGlobals, std.Unsafe,
+} {
+    if l_raw == 0u64 { return }
+    let l_ptr = std.ffi.MutPtr.from_raw<SecListener>(l_raw)
+    let l = l_ptr.read()
+    if l.listen_src != 0u64 {
+        let _ = WlServerDirect.event_source_remove(l.listen_src)
+    }
+    if l.close_src != 0u64 {
+        let _ = WlServerDirect.event_source_remove(l.close_src)
+    }
+    if l.listen_fd >= 0i32 { let _ = WlPosix.close(l.listen_fd) }
+    if l.close_fd >= 0i32 { let _ = WlPosix.close(l.close_fd) }
+    let state_raw = sec_slot_raw()
+    if state_raw != 0u64 {
+        let state_ptr = std.ffi.MutPtr.from_raw<SecState>(state_raw)
+        let st = state_ptr.read()
+        if l.prev != 0u64 {
+            let prev_ptr = std.ffi.MutPtr.from_raw<SecListener>(l.prev)
+            let prev = prev_ptr.read()
+            prev.next = l.next
+            prev_ptr.write(prev)
+        } else {
+            st.listeners = l.next
+        }
+        if l.next != 0u64 {
+            let next_ptr = std.ffi.MutPtr.from_raw<SecListener>(l.next)
+            let nxt = next_ptr.read()
+            nxt.prev = l.prev
+            next_ptr.write(nxt)
+        }
+        let (hs, _) = security_host_transition(
+            st.host_state, SEC_HOST_EV_LISTENER_DESTROYED, false,
+        )
+        st.host_state = hs
+        state_ptr.write(st)
+    }
+    wl_free_raw(l_raw)
+}
+
+fn sec_accept_client(listener_raw: u64, fd: i32) needs {
+    WlServerDirect, WlHeap, WlPosix, BloodGlobals, SecuritySymbols, std.Unsafe,
+} {
+    if listener_raw == 0u64 {
+        let _ = WlPosix.close(fd)
+        return
+    }
+    let l = std.ffi.MutPtr.from_raw<SecListener>(listener_raw).read()
+    let state_raw = sec_slot_raw()
+    if state_raw == 0u64 {
+        let _ = WlPosix.close(fd)
+        return
+    }
+    let state_ptr = std.ffi.MutPtr.from_raw<SecState>(state_raw)
+    let st = state_ptr.read()
+    if l.host == 0u64 || st.display == 0u64 {
+        let _ = WlPosix.close(fd)
+        return
+    }
+    let client_raw = WlServerDirect.client_create(st.display, fd)
+    if client_raw == 0u64 { return }
+    let sc_ptr = match wl_alloc_zeroed<SecClient>(std.mem.size_of<SecClient>()) {
+        .None => {
+            WlServerDirect.client_destroy(wire_client_of(client_raw))
+            return
+        },
+        .Some(p) => p,
+    }
+    let old_head = st.clients
+    let sc = SecClient {
+        destroy_listener: SecDestroyListener {
+            prev: 0u64,
+            next: 0u64,
+            notify: SecuritySymbols.client_destroyed(),
+        },
+        list_next: old_head,
+        list_prev: 0u64,
+        client: client_raw,
+        meta_mask: l.meta_mask,
+        pad: 0u32,
+        sandbox_engine: sec_copy_fixed(l.sandbox_engine),
+        app_id: sec_copy_fixed(l.app_id),
+        instance_id: sec_copy_fixed(l.instance_id),
+    }
+    sc_ptr.write(sc)
+    WlServerDirect.client_add_destroy_listener(
+        wire_client_of(client_raw), sc_ptr.raw(),
+    )
+    if old_head != 0u64 {
+        let old_ptr = std.ffi.MutPtr.from_raw<SecClient>(old_head)
+        let old = old_ptr.read()
+        old.list_prev = sc_ptr.raw()
+        old_ptr.write(old)
+    }
+    let updated = st
+    updated.clients = sc_ptr.raw()
+    let (hs, _) = security_host_transition(
+        updated.host_state, SEC_HOST_EV_CLIENT_ACCEPTED, false,
+    )
+    updated.host_state = hs
+    state_ptr.write(updated)
+}
+
+@c_fn("wmwl_security_client_destroyed")
+pub fn security_client_destroyed_host(listener: u64, _data: u64) {
+    provide { WlHeap, BloodGlobals, std.Unsafe } {
+        if listener == 0u64 { return }
+        let sc_ptr = std.ffi.MutPtr.from_raw<SecClient>(listener)
+        let sc = sc_ptr.read()
+        let state_raw = sec_slot_raw()
+        if state_raw != 0u64 {
+            let state_ptr = std.ffi.MutPtr.from_raw<SecState>(state_raw)
+            let st = state_ptr.read()
+            if sc.list_prev != 0u64 {
+                let prev_ptr = std.ffi.MutPtr.from_raw<SecClient>(sc.list_prev)
+                let prev = prev_ptr.read()
+                prev.list_next = sc.list_next
+                prev_ptr.write(prev)
+            } else {
+                st.clients = sc.list_next
+            }
+            if sc.list_next != 0u64 {
+                let next_ptr = std.ffi.MutPtr.from_raw<SecClient>(sc.list_next)
+                let nxt = next_ptr.read()
+                nxt.list_prev = sc.list_prev
+                next_ptr.write(nxt)
+            }
+            let (hs, _) = security_host_transition(
+                st.host_state, SEC_HOST_EV_CLIENT_DESTROYED, false,
+            )
+            st.host_state = hs
+            state_ptr.write(st)
+        }
+        wl_free_raw(listener)
+    }
+}
+
+fn sec_accept_once(fd: i32) -> Option<i32> needs { WlPosix } {
+    try {
+        Option<i32>.Some(WlPosix.accept4(fd, 0u64, 0u64, SEC_SOCK_CLOEXEC)?)
+    } catch {
+        std.os.Errno { code } => {
+            if code == 4i32 {
+                Option<i32>.Some(-1i32)
+            } else {
+                Option<i32>.None
+            }
+        },
+    }
+}
+
+@c_fn("wmwl_security_listen_dispatch")
+pub fn security_listen_dispatch_host(_fd: i32, _mask: u32, data: u64) -> i32 {
+    provide {
+        WlServerDirect, WlHeap, WlPosix, BloodGlobals, SecuritySymbols, std.Unsafe,
+    } {
+        if data == 0u64 { return 0i32 }
+        let l = std.ffi.MutPtr.from_raw<SecListener>(data).read()
+        let accepting = true
+        while accepting {
+            match sec_accept_once(l.listen_fd) {
+                .Some(cfd) => {
+                    if cfd >= 0i32 {
+                        sec_accept_client(data, cfd)
+                    }
+                },
+                .None => accepting = false,
+            }
+        }
+        0i32
+    }
+}
+
+@c_fn("wmwl_security_close_dispatch")
+pub fn security_close_dispatch_host(_fd: i32, _mask: u32, data: u64) -> i32 {
+    provide { WlServerDirect, WlHeap, WlPosix, BloodGlobals, std.Unsafe } {
+        if data != 0u64 { sec_listener_free(data) }
+        0i32
+    }
+}
+
+@c_fn("wmwl_security_context_destroyed")
+pub fn security_context_destroyed_host(resource: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, WlPosix, BloodGlobals, std.Unsafe,
+    } {
+        let ctx_raw = WlServerDirect.resource_get_user_data(resource)
+        if ctx_raw == 0u64 { return }
+        let ctx = std.ffi.MutPtr.from_raw<SecContext>(ctx_raw).read()
+        let committed = (ctx.meta_mask & SEC_STATE_COMMITTED) != 0u32
+        let state_raw = sec_slot_raw()
+        let action: u32 = if state_raw != 0u64 {
+            let state_ptr = std.ffi.MutPtr.from_raw<SecState>(state_raw)
+            let st = state_ptr.read()
+            let (hs, act) = security_host_transition(
+                st.host_state, SEC_HOST_EV_CONTEXT_DESTROYED, committed,
+            )
+            st.host_state = hs
+            state_ptr.write(st)
+            act
+        } else {
+            let (_, act) = security_host_transition(
+                SecurityHostState.empty(), SEC_HOST_EV_CONTEXT_DESTROYED, committed,
+            )
+            act
+        }
+        if (action & SEC_HOST_ACT_CLOSE_FDS) != 0u32 {
+            if ctx.listen_fd >= 0i32 { let _ = WlPosix.close(ctx.listen_fd) }
+            if ctx.close_fd >= 0i32 { let _ = WlPosix.close(ctx.close_fd) }
+        }
+        wl_free_raw(ctx_raw)
+    }
+}
+
+@c_fn("wmwl_security_create_listener")
+pub fn security_create_listener_host(
+    client: WireClient, resource: WireResource, id: u32,
+    listen_fd: i32, close_fd: i32,
+) {
+    provide {
+        WlServerDirect, WlHeap, WlPosix, BloodGlobals, SecuritySymbols,
+        std.Unsafe, std.os.Libc,
+    } {
+        let listen_present = listen_fd >= 0i32
+        let is_socket = false
+        let accepting_ok = false
+        if listen_present {
+            let st = std.sys.zero_stat()
+            let stat_ok = try {
+                std.os.Libc.fstat(listen_fd, mut st)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            if stat_ok && (std.sys.stat_mode(st) & SEC_S_IFMT) == SEC_S_IFSOCK {
+                is_socket = true
+                let value = std.os.SockValue { bytes: [0u8; 128] }
+                let len = std.os.SockLen { len: 4u32 }
+                let opt_ok = try {
+                    std.os.Libc.getsockopt(
+                        listen_fd, SEC_SOL_SOCKET, SEC_SO_ACCEPTCONN,
+                        mut value, mut len,
+                    )?
+                    true
+                } catch {
+                    std.os.Errno { .. } => false,
+                }
+                if opt_ok && value.load_u32_le(0u64) != 0u32 {
+                    accepting_ok = true
+                }
+            }
+        }
+        let close_present = close_fd >= 0i32
+        let close_valid = false
+        if close_present {
+            let ok = try {
+                std.os.Libc.fcntl(close_fd, SEC_F_GETFD, 0i32)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            if ok { close_valid = true }
+        }
+        let ok = security_context_listener_valid(
+            listen_present, is_socket, accepting_ok, close_present, close_valid,
+        )
+        if !ok {
+            if listen_fd >= 0i32 { let _ = WlPosix.close(listen_fd) }
+            if close_fd >= 0i32 { let _ = WlPosix.close(close_fd) }
+            WlServerDirect.resource_post_error(
+                resource, SEC_ERROR_INVALID_LISTEN_FD,
+                c"listen_fd must be a listening socket and close_fd valid",
+            )
+            return
+        }
+        let state_raw = sec_slot_raw()
+        if state_raw == 0u64 {
+            let _ = WlPosix.close(listen_fd)
+            let _ = WlPosix.close(close_fd)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state_ptr = std.ffi.MutPtr.from_raw<SecState>(state_raw)
+        let st = state_ptr.read()
+        let version = WlServerDirect.resource_get_version(resource)
+        let iface = WlServerDirect.wp_security_context_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(client, iface, version, id)
+        if raw == 0u64 {
+            let _ = WlPosix.close(listen_fd)
+            let _ = WlPosix.close(close_fd)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let ctx_ptr = match wl_alloc_zeroed<SecContext>(std.mem.size_of<SecContext>()) {
+            .None => {
+                let _ = WlPosix.close(listen_fd)
+                let _ = WlPosix.close(close_fd)
+                WlServerDirect.resource_destroy(wire_resource_of(raw))
+                WlServerDirect.client_post_no_memory(client)
+                return
+            },
+            .Some(p) => p,
+        }
+        let fl = try {
+            std.os.Libc.fcntl(listen_fd, SEC_F_GETFL, 0i32)?
+        } catch {
+            std.os.Errno { .. } => -1i32,
+        }
+        if fl >= 0i32 {
+            let _ = try {
+                std.os.Libc.fcntl(
+                    listen_fd, SEC_F_SETFL, fl | SEC_O_NONBLOCK,
+                )?
+            } catch {
+                std.os.Errno { .. } => -1i32,
+            }
+        }
+        let ctx = SecContext {
+            resource: raw,
+            host: st.host,
+            meta_mask: 0u32,
+            pad: 0u32,
+            listen_fd: listen_fd,
+            close_fd: close_fd,
+            sandbox_engine: [0u8; 256],
+            app_id: [0u8; 256],
+            instance_id: [0u8; 256],
+        }
+        ctx_ptr.write(ctx)
+        let updated = st
+        let (hs, _) = security_host_transition(
+            updated.host_state, SEC_HOST_EV_CONTEXT_CREATED, false,
+        )
+        updated.host_state = hs
+        state_ptr.write(updated)
+        let r = wire_resource_of(raw)
+        WlServerDirect.resource_set_implementation(
+            r, st.context_table, ctx_ptr.raw(),
+            SecuritySymbols.context_destroyed().raw(),
+        )
+    }
+}
+
+@c_fn("wmwl_security_commit")
+pub fn security_commit_host(client: WireClient, resource: WireResource) {
+    provide {
+        WlServerDirect, WlHeap, WlPosix, BloodGlobals, SecuritySymbols, std.Unsafe,
+    } {
+        let ctx_raw = WlServerDirect.resource_get_user_data(resource)
+        if ctx_raw == 0u64 { return }
+        let ctx_ptr = std.ffi.MutPtr.from_raw<SecContext>(ctx_raw)
+        let ctx = ctx_ptr.read()
+        let (next, action) = security_context_transition(
+            ctx.meta_mask, SecurityContextEvent.Commit,
+        )
+        if action == SEC_ACT_ALREADY_USED {
+            WlServerDirect.resource_post_error(
+                resource, SEC_ERROR_ALREADY_USED,
+                c"security context already committed",
+            )
+            return
+        }
+        if action != SEC_ACT_COMMIT { return }
+        let committed_ctx = ctx
+        committed_ctx.meta_mask = next
+        ctx_ptr.write(committed_ctx)
+        let state_raw = sec_slot_raw()
+        if state_raw == 0u64 {
+            if committed_ctx.listen_fd >= 0i32 {
+                let _ = WlPosix.close(committed_ctx.listen_fd)
+            }
+            if committed_ctx.close_fd >= 0i32 {
+                let _ = WlPosix.close(committed_ctx.close_fd)
+            }
+            committed_ctx.listen_fd = -1i32
+            committed_ctx.close_fd = -1i32
+            ctx_ptr.write(committed_ctx)
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let state_ptr = std.ffi.MutPtr.from_raw<SecState>(state_raw)
+        let l_ptr = match wl_alloc_zeroed<SecListener>(std.mem.size_of<SecListener>()) {
+            .None => {
+                if committed_ctx.listen_fd >= 0i32 {
+                    let _ = WlPosix.close(committed_ctx.listen_fd)
+                }
+                if committed_ctx.close_fd >= 0i32 {
+                    let _ = WlPosix.close(committed_ctx.close_fd)
+                }
+                committed_ctx.listen_fd = -1i32
+                committed_ctx.close_fd = -1i32
+                ctx_ptr.write(committed_ctx)
+                WlServerDirect.client_post_no_memory(client)
+                return
+            },
+            .Some(p) => p,
+        }
+        let st = state_ptr.read()
+        let old_head = st.listeners
+        let listener = SecListener {
+            next: old_head,
+            prev: 0u64,
+            host: committed_ctx.host,
+            listen_fd: committed_ctx.listen_fd,
+            close_fd: committed_ctx.close_fd,
+            listen_src: 0u64,
+            close_src: 0u64,
+            meta_mask: next & SEC_STATE_FIELDS,
+            pad: 0u32,
+            sandbox_engine: sec_copy_fixed(committed_ctx.sandbox_engine),
+            app_id: sec_copy_fixed(committed_ctx.app_id),
+            instance_id: sec_copy_fixed(committed_ctx.instance_id),
+        }
+        committed_ctx.listen_fd = -1i32
+        committed_ctx.close_fd = -1i32
+        ctx_ptr.write(committed_ctx)
+        l_ptr.write(listener)
+        if old_head != 0u64 {
+            let old_ptr = std.ffi.MutPtr.from_raw<SecListener>(old_head)
+            let old = old_ptr.read()
+            old.prev = l_ptr.raw()
+            old_ptr.write(old)
+        }
+        let updated_state = st
+        updated_state.listeners = l_ptr.raw()
+        let (hs, _) = security_host_transition(
+            updated_state.host_state, SEC_HOST_EV_LISTENER_CREATED, false,
+        )
+        updated_state.host_state = hs
+        state_ptr.write(updated_state)
+        let listen_src = WlServerDirect.event_loop_add_fd(
+            updated_state.event_loop, listener.listen_fd, SEC_EVENT_MASK_LISTEN,
+            SecuritySymbols.listen_dispatch().raw(), l_ptr.raw(),
+        )
+        let close_src = WlServerDirect.event_loop_add_fd(
+            updated_state.event_loop, listener.close_fd, SEC_EVENT_MASK_CLOSE,
+            SecuritySymbols.close_dispatch().raw(), l_ptr.raw(),
+        )
+        let stored = l_ptr.read()
+        stored.listen_src = listen_src
+        stored.close_src = close_src
+        l_ptr.write(stored)
+        if listen_src == 0u64 || close_src == 0u64 {
+            sec_listener_free(l_ptr.raw())
+        }
+    }
+}
+
+@c_fn("wmwl_security_manager_bind")
+pub fn security_manager_bind_host(
+    client: WireClient, _data: u64, version: u32, id: u32,
+) {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let bind_version = extension_bind_version(
+            version, extension_protocol_version(EXT_PROTO_SECURITY_CONTEXT),
+        )
+        if bind_version == 0u32 { return }
+        let state_raw = sec_slot_raw()
+        if state_raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let st = std.ffi.MutPtr.from_raw<SecState>(state_raw).read()
+        let iface = WlServerDirect.wp_security_context_manager_v1_interface().raw()
+        let raw = WlServerDirect.resource_create(
+            client, iface, bind_version.to_i32(), id,
+        )
+        if raw == 0u64 {
+            WlServerDirect.client_post_no_memory(client)
+            return
+        }
+        let r = wire_resource_of(raw)
+        WlServerDirect.resource_set_implementation(r, st.manager_table, 0u64, 0u64)
+    }
+}
+
+@c_fn("wmwl_security_global_filter")
+pub fn security_global_filter_host(client: u64, global: u64, _data: u64) -> bool {
+    provide { WlServerDirect, BloodGlobals, std.Unsafe } {
+        let state_raw = sec_slot_raw()
+        if state_raw == 0u64 { return true }
+        let st = std.ffi.MutPtr.from_raw<SecState>(state_raw).read()
+        if st.ready == 0u32 || client == 0u64 || global == 0u64 { return true }
+        let found = false
+        let cur = st.clients
+        while cur != 0u64 {
+            let sc = std.ffi.MutPtr.from_raw<SecClient>(cur).read()
+            if sc.client == client {
+                found = true
+                break
+            }
+            cur = sc.list_next
+        }
+        if !found { return true }
+        let iface_raw = WlServerDirect.global_get_interface(global)
+        if iface_raw == 0u64 { return true }
+        let head = std.ffi.MutPtr.from_raw<WlInterfaceHead>(iface_raw).read()
+        if head.name == 0u64 { return true }
+        let name_buf: [u8; 128] = [0u8; 128]
+        let src = std.ffi.Ptr.from_raw<u8>(head.name)
+        let n: u64 = 0u64
+        let too_long = false
+        while n < SEC_INTERFACE_NAME_MAX {
+            let b = src.read_at(n)
+            if b == 0u8 { break }
+            name_buf[n] = b
+            n += 1u64
+            if n == SEC_INTERFACE_NAME_MAX { too_long = true }
+        }
+        if too_long { return true }
+        extension_global_allowed(true, name_buf[0..n])
+    }
+}
+
+@c_fn("security_context_register")
+pub fn security_context_register(host: u64, display: u64, event_loop: u64) {
+    provide {
+        WlServerDirect, WlHeap, BloodGlobals, SecuritySymbols, std.Unsafe,
+    } {
+        let state_ptr = match wl_alloc_zeroed<SecState>(std.mem.size_of<SecState>()) {
+            .None => return,
+            .Some(p) => p,
+        }
+        let manager_ptr = match wl_alloc_zeroed<SecurityManagerImpl>(
+            std.mem.size_of<SecurityManagerImpl>(),
+        ) {
+            .None => {
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        let context_ptr = match wl_alloc_zeroed<SecurityContextImpl>(
+            std.mem.size_of<SecurityContextImpl>(),
+        ) {
+            .None => {
+                wl_free_raw(manager_ptr.raw())
+                wl_free_raw(state_ptr.raw())
+                return
+            },
+            .Some(p) => p,
+        }
+        manager_ptr.write(SecurityManagerImpl {
+            destroy: SecuritySymbols.release(),
+            create_listener: SecuritySymbols.create_listener(),
+        })
+        context_ptr.write(SecurityContextImpl {
+            destroy: SecuritySymbols.release(),
+            set_sandbox_engine: SecuritySymbols.set_sandbox_engine(),
+            set_app_id: SecuritySymbols.set_app_id(),
+            set_instance_id: SecuritySymbols.set_instance_id(),
+            commit: SecuritySymbols.commit(),
+        })
+        let state = SecState {
+            host: host,
+            display: display,
+            event_loop: event_loop,
+            listeners: 0u64,
+            clients: 0u64,
+            host_state: SecurityHostState.empty(),
+            manager_table: manager_ptr.raw(),
+            context_table: context_ptr.raw(),
+            ready: 1u32,
+            pad: 0u32,
+        }
+        state_ptr.write(state)
+        blood_slot_write(BLOOD_SLOT_SECURITY, state_ptr.raw())
+        WlServerDirect.display_set_global_filter(
+            display, SecuritySymbols.global_filter().raw(), state_ptr.raw(),
+        )
+        let version = extension_protocol_version(EXT_PROTO_SECURITY_CONTEXT)
+        if version == 0u32 { version = 1u32 }
+        let iface = WlServerDirect.wp_security_context_manager_v1_interface().raw()
+        let _ = WlServerDirect.global_create(
+            display, iface, version.to_i32(), host,
+            SecuritySymbols.manager_bind().raw(),
+        )
+    }
+}
+
+@c_fn("security_context_teardown")
+pub fn security_context_teardown(_host: u64, _display: u64, _event_loop: u64) {
+    provide {
+        WlServerDirect, WlHeap, WlPosix, BloodGlobals, std.Unsafe,
+    } {
+        let state_raw = sec_slot_raw()
+        if state_raw == 0u64 { return }
+        let state_ptr = std.ffi.MutPtr.from_raw<SecState>(state_raw)
+        let initial = state_ptr.read()
+        if initial.ready != 0u32 {
+            let cur = initial.listeners
+            let done = false
+            while !done {
+                if cur == 0u64 {
+                    done = true
+                } else {
+                    let rec = std.ffi.MutPtr.from_raw<SecListener>(cur).read()
+                    let next = rec.next
+                    sec_listener_free(cur)
+                    cur = next
+                }
+            }
+            let st = state_ptr.read()
+            let clients = st.clients
+            while clients != 0u64 {
+                let rec = std.ffi.MutPtr.from_raw<SecClient>(clients).read()
+                let next = rec.list_next
+                if rec.list_prev != 0u64 {
+                    let prev_ptr = std.ffi.MutPtr.from_raw<SecClient>(rec.list_prev)
+                    let prev = prev_ptr.read()
+                    prev.list_next = next
+                    prev_ptr.write(prev)
+                } else {
+                    st.clients = next
+                }
+                if next != 0u64 {
+                    let next_ptr = std.ffi.MutPtr.from_raw<SecClient>(next)
+                    let nxt = next_ptr.read()
+                    nxt.list_prev = rec.list_prev
+                    next_ptr.write(nxt)
+                }
+                let (hs, _) = security_host_transition(
+                    st.host_state, SEC_HOST_EV_CLIENT_DESTROYED, false,
+                )
+                st.host_state = hs
+                wl_free_raw(clients)
+                clients = next
+            }
+            let (hs2, _) = security_host_transition(
+                st.host_state, SEC_HOST_EV_TEARDOWN, false,
+            )
+            st.host_state = hs2
+            st.listeners = 0u64
+            st.clients = 0u64
+            st.ready = 0u32
+            st.host = 0u64
+            st.display = 0u64
+            st.event_loop = 0u64
+            state_ptr.write(st)
+        }
+        let final_state = state_ptr.read()
+        if final_state.manager_table != 0u64 {
+            wl_free_raw(final_state.manager_table)
+        }
+        if final_state.context_table != 0u64 {
+            wl_free_raw(final_state.context_table)
+        }
+        blood_slot_write(BLOOD_SLOT_SECURITY, 0u64)
+        wl_free_raw(state_raw)
+    }
+}
+
+@c_fn("wmwl_security_context_accepted")
+pub fn security_context_accepted_host(handle: u64) -> u32 {
+    provide { BloodGlobals, std.Unsafe } {
+        let state_raw = sec_slot_raw()
+        if state_raw == 0u64 { return 0u32 }
+        let st = std.ffi.MutPtr.from_raw<SecState>(state_raw).read()
+        if st.ready == 0u32 || st.host != handle { return 0u32 }
+        st.host_state.accepted
+    }
+}
+
+@c_fn("wmwl_security_context_clients")
+pub fn security_context_clients_host(handle: u64) -> u32 {
+    provide { BloodGlobals, std.Unsafe } {
+        let state_raw = sec_slot_raw()
+        if state_raw == 0u64 { return 0u32 }
+        let st = std.ffi.MutPtr.from_raw<SecState>(state_raw).read()
+        if st.ready == 0u32 || st.host != handle { return 0u32 }
+        st.host_state.clients
+    }
+}
+
+fn sec_copy_field(mut out: [u8], source: [u8; 256], has: bool) {
+    if out.len() == 0u64 { return }
+    let src_len = if has { sec_fixed_len(source) } else { 0u64 }
+    let cap = out.len()
+    let n = if src_len >= cap { cap - 1u64 } else { src_len }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = source[i]
+        i += 1u64
+    }
+    out[n] = 0u8
+}
+
+fn sec_copy_meta_none(
+    mut sandbox_engine: [u8], mut app_id: [u8], mut instance_id: [u8],
+) -> u32 {
+    let empty: [u8; 256] = [0u8; 256]
+    sec_copy_field(mut sandbox_engine, empty, false)
+    sec_copy_field(mut app_id, empty, false)
+    sec_copy_field(mut instance_id, empty, false)
+    0u32
+}
+
+fn sec_copy_meta_client(
+    sc: SecClient, mut sandbox_engine: [u8], mut app_id: [u8], mut instance_id: [u8],
+) -> u32 {
+    let bits = sc.meta_mask & SEC_STATE_FIELDS
+    sec_copy_field(
+        mut sandbox_engine, sc.sandbox_engine, (bits & 1u32) != 0u32,
+    )
+    sec_copy_field(mut app_id, sc.app_id, (bits & 2u32) != 0u32)
+    sec_copy_field(
+        mut instance_id, sc.instance_id, (bits & 4u32) != 0u32,
+    )
+    bits
+}
+
+@c_fn("wmwl_security_context_window_meta")
+pub fn security_context_window_meta_host(
+    handle: u64, win: u32,
+    mut sandbox_engine: [u8], mut app_id: [u8], mut instance_id: [u8],
+) -> u32 {
+    provide { SecurityBridge, BloodGlobals, std.Unsafe } {
+        let state_raw = sec_slot_raw()
+        if state_raw == 0u64 {
+            return sec_copy_meta_none(
+                mut sandbox_engine, mut app_id, mut instance_id,
+            )
+        }
+        let st = std.ffi.MutPtr.from_raw<SecState>(state_raw).read()
+        if st.ready == 0u32 || st.host != handle {
+            return sec_copy_meta_none(
+                mut sandbox_engine, mut app_id, mut instance_id,
+            )
+        }
+        let surface = SecurityBridge.surface_by_id(handle, win)
+        let client = if surface != 0u64 {
+            SecurityBridge.surface_client(surface)
+        } else {
+            0u64
+        }
+        if client == 0u64 {
+            return sec_copy_meta_none(
+                mut sandbox_engine, mut app_id, mut instance_id,
+            )
+        }
+        let cur = st.clients
+        while cur != 0u64 {
+            let sc = std.ffi.MutPtr.from_raw<SecClient>(cur).read()
+            if sc.client == client {
+                return sec_copy_meta_client(
+                    sc, mut sandbox_engine, mut app_id, mut instance_id,
+                )
+            }
+            cur = sc.list_next
+        }
+        sec_copy_meta_none(mut sandbox_engine, mut app_id, mut instance_id)
+    }
+}
+
+@c_fn("wmwl_security_context_client_meta")
+pub fn security_context_client_meta_host(
+    handle: u64, index: u32,
+    mut sandbox_engine: [u8], mut app_id: [u8], mut instance_id: [u8],
+) -> u32 {
+    provide { BloodGlobals, std.Unsafe } {
+        let state_raw = sec_slot_raw()
+        if state_raw == 0u64 {
+            return sec_copy_meta_none(
+                mut sandbox_engine, mut app_id, mut instance_id,
+            )
+        }
+        let st = std.ffi.MutPtr.from_raw<SecState>(state_raw).read()
+        if st.ready == 0u32 || st.host != handle {
+            return sec_copy_meta_none(
+                mut sandbox_engine, mut app_id, mut instance_id,
+            )
+        }
+        let i: u32 = 0u32
+        let cur = st.clients
+        while cur != 0u64 {
+            let sc = std.ffi.MutPtr.from_raw<SecClient>(cur).read()
+            if i == index {
+                return sec_copy_meta_client(
+                    sc, mut sandbox_engine, mut app_id, mut instance_id,
+                )
+            }
+            i += 1u32
+            cur = sc.list_next
+        }
+        sec_copy_meta_none(mut sandbox_engine, mut app_id, mut instance_id)
+    }
 }

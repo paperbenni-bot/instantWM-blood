@@ -851,7 +851,7 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     wmwl_gamma_register((uint64_t)(uintptr_t)h, (uint64_t)(uintptr_t)h->display);
     image_capture_register(h);
     if (!h->nested) drm_lease_register(h);
-    security_context_register(h);
+    security_context_register(host_handle_of(h), h->display, h->loop);
     if (h->compositor_global == NULL || h->shm_global == NULL || h->seat_global == NULL
         || h->output_global == NULL || h->xdg_wm_base_global == NULL) return 0;
 
@@ -872,7 +872,7 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
 static void display_teardown(WmwlHost *h) {
     if (h->display == NULL) return;
     wl_display_destroy_clients(h->display);
-    security_context_teardown(h);
+    security_context_teardown(host_handle_of(h), h->display, h->loop);
     image_capture_teardown(h);
     drm_lease_teardown(h);
     wmwl_gamma_teardown((uint64_t)(uintptr_t)h);
