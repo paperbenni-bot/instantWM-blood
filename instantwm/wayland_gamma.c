@@ -18,16 +18,32 @@
 #define GAMMA_RAMP_SIZE 256u
 #define GAMMA_TABLE_COUNT (3u * GAMMA_RAMP_SIZE)
 #define GAMMA_PHASE_ACTIVE 2u
+#define GAMMA_PROTO 6u /* EXT_PROTO_GAMMA in backend/extension_host_policy.blood */
 
-/* Keep in sync with GammaControlState in backend/gamma.blood. */
+#define GAMMA_RAMP_ACT_FILL_IDENTITY 1u
+#define GAMMA_RAMP_ACT_COPY_TABLE 2u
+#define GAMMA_RAMP_ACT_MARK_DIRTY 4u
+
+/* Keep in sync with GammaControlState and GammaRampState in backend/gamma.blood. */
 typedef struct GammaControlCState {
     uint64_t owner;
     uint32_t phase;
     uint32_t pad;
 } GammaControlCState;
 
-_Static_assert(sizeof(GammaControlCState) == 16, "GammaControlCState layout");
+typedef struct GammaRampState {
+    uint32_t generation;
+    uint32_t pad;
+} GammaRampState;
 
+_Static_assert(sizeof(GammaControlCState) == 16, "GammaControlCState layout");
+_Static_assert(sizeof(GammaRampState) == 8, "GammaRampState layout");
+
+extern uint32_t wmwl_protocol_supported_version(uint32_t protocol);
+extern uint32_t wmwl_protocol_bind_version(uint32_t protocol, uint32_t requested);
+extern uint32_t wmwl_gamma_ramp_init(GammaRampState *state);
+extern uint32_t wmwl_gamma_ramp_publish(GammaRampState *state, size_t len);
+extern uint32_t wmwl_gamma_ramp_restore(GammaRampState *state);
 extern void wmwl_gamma_set(struct wl_client *, struct wl_resource *, int32_t,
                            GammaControlCState *);
 extern void wmwl_gamma_get(struct wl_client *, struct wl_resource *, uint32_t,
@@ -40,7 +56,7 @@ typedef struct GammaState {
     WmwlHost *host;
     int ready;
     GammaControlCState control;
-    uint32_t generation;
+    GammaRampState ramp;
     uint16_t table[3][GAMMA_RAMP_SIZE];
 } GammaState;
 
@@ -58,7 +74,7 @@ const uint16_t *gamma_table_current(WmwlHost *h) {
 
 uint32_t gamma_generation(WmwlHost *h) {
     if (!g_gamma.ready || g_gamma.host != h) return 0u;
-    return g_gamma.generation;
+    return g_gamma.ramp.generation;
 }
 
 static void gamma_control_resource_destroy(struct wl_resource *res) {
@@ -77,17 +93,22 @@ void wmwl_gamma_invalid(struct wl_resource *res) {
 }
 
 void wmwl_gamma_publish(const uint8_t *table, size_t len) {
-    if (!g_gamma.ready || len != sizeof g_gamma.table) return;
-    memcpy(g_gamma.table, table, len);
-    g_gamma.generation++;
-    if (g_gamma.host != NULL) mark_dirty(g_gamma.host);
+    if (!g_gamma.ready || table == NULL) return;
+    uint32_t actions = wmwl_gamma_ramp_publish(&g_gamma.ramp, len);
+    if ((actions & GAMMA_RAMP_ACT_COPY_TABLE) == 0u) return;
+    memcpy(g_gamma.table, table, sizeof g_gamma.table);
+    if ((actions & GAMMA_RAMP_ACT_MARK_DIRTY) != 0u && g_gamma.host != NULL) {
+        mark_dirty(g_gamma.host);
+    }
 }
 
 void wmwl_gamma_restore(void) {
     if (!g_gamma.ready) return;
-    gamma_fill_identity(&g_gamma);
-    g_gamma.generation++;
-    if (g_gamma.host != NULL) mark_dirty(g_gamma.host);
+    uint32_t actions = wmwl_gamma_ramp_restore(&g_gamma.ramp);
+    if ((actions & GAMMA_RAMP_ACT_FILL_IDENTITY) != 0u) gamma_fill_identity(&g_gamma);
+    if ((actions & GAMMA_RAMP_ACT_MARK_DIRTY) != 0u && g_gamma.host != NULL) {
+        mark_dirty(g_gamma.host);
+    }
 }
 
 static void gamma_set_request(struct wl_client *client, struct wl_resource *res, int32_t fd) {
@@ -135,8 +156,10 @@ static const struct zwlr_gamma_control_manager_v1_interface gamma_manager_impl =
 
 static void gamma_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     (void)data;
+    uint32_t bind_version = wmwl_protocol_bind_version(GAMMA_PROTO, version);
+    if (bind_version == 0u) return;
     struct wl_resource *res = wl_resource_create(client, &zwlr_gamma_control_manager_v1_interface,
-                                                version, id);
+                                                bind_version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(res, &gamma_manager_impl, NULL, NULL);
 }
@@ -146,9 +169,11 @@ void gamma_register(WmwlHost *h) {
     g_gamma.host = h;
     g_gamma.ready = 1;
     wmwl_gamma_reset(&g_gamma.control);
-    gamma_fill_identity(&g_gamma);
-    g_gamma.generation++;
-    wl_global_create(h->display, &zwlr_gamma_control_manager_v1_interface, 1, h,
+    uint32_t actions = wmwl_gamma_ramp_init(&g_gamma.ramp);
+    if ((actions & GAMMA_RAMP_ACT_FILL_IDENTITY) != 0u) gamma_fill_identity(&g_gamma);
+    uint32_t version = wmwl_protocol_supported_version(GAMMA_PROTO);
+    if (version == 0u) version = 1u;
+    wl_global_create(h->display, &zwlr_gamma_control_manager_v1_interface, (int)version, h,
                      gamma_manager_bind);
 }
 
@@ -171,7 +196,7 @@ int32_t wmwl_gamma_active(uint64_t handle) {
 int32_t wmwl_gamma_generation(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || !g_gamma.ready || g_gamma.host != h) return -1;
-    return (int32_t)g_gamma.generation;
+    return (int32_t)g_gamma.ramp.generation;
 }
 
 int32_t wmwl_gamma_table(uint64_t handle, uint16_t *out, size_t out_len) {

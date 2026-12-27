@@ -34,6 +34,7 @@
 #define ICON_MAX_BUFS 8
 #define ICON_NAME_MAX 128
 #define ICON_MAX_DIM 512
+#define ICON_PROTO 2u /* EXT_PROTO_TOPLEVEL_ICON in backend/extension_host_policy.blood */
 
 /* Action bits shared with backend/toplevel_icon.blood. */
 #define ICON_ACT_NONE 0u
@@ -90,6 +91,12 @@ _Static_assert(sizeof(ToplevelIconSurfaceState) == 32, "ToplevelIconSurfaceState
 _Static_assert(sizeof(ToplevelIconState) == 176, "ToplevelIconState layout");
 _Static_assert(offsetof(ToplevelIconState, surface) == 144, "ToplevelIconState offsets");
 
+extern uint32_t wmwl_protocol_supported_version(uint32_t protocol);
+extern uint32_t wmwl_protocol_bind_version(uint32_t protocol, uint32_t requested);
+extern uint32_t wmwl_toplevel_icon_manager_sizes(int32_t *out, size_t cap);
+extern uint32_t wmwl_toplevel_icon_name_sanitize_len(const uint8_t *name, size_t name_len,
+                                                     uint32_t cap);
+extern int32_t wmwl_toplevel_icon_pick_buffer(const int32_t *scales, size_t count);
 extern uint32_t wmwl_toplevel_icon_set_name(ToplevelIconState *state, uint32_t has_text);
 extern uint64_t wmwl_toplevel_icon_add_buffer(
     ToplevelIconState *state, uint32_t present, uint32_t kind, uint32_t has_pool_data,
@@ -295,7 +302,10 @@ static void icon_obj_set_name(struct wl_client *client, struct wl_resource *res,
     (void)client;
     IconObj *obj = wl_resource_get_user_data(res);
     if (obj == NULL) return;
-    int has_text = name != NULL && name[0] != 0;
+    size_t name_len = name != NULL ? strlen(name) : 0u;
+    uint32_t copy_len = wmwl_toplevel_icon_name_sanitize_len(
+        (const uint8_t *)(name != NULL ? name : ""), name_len, ICON_NAME_MAX);
+    int has_text = copy_len > 0u;
     ToplevelIconState state;
     icon_state_fill(&state, obj, NULL);
     uint32_t action = wmwl_toplevel_icon_set_name(&state, has_text ? 1u : 0u);
@@ -306,7 +316,13 @@ static void icon_obj_set_name(struct wl_client *client, struct wl_resource *res,
     }
     if ((action & ICON_ACT_SET_NAME) != 0u) {
         icon_object_store(obj, &state);
-        snprintf(obj->name, sizeof obj->name, "%s", obj->has_name ? name : "");
+        if (obj->has_name && name != NULL) {
+            if (copy_len >= ICON_NAME_MAX) copy_len = ICON_NAME_MAX - 1u;
+            memcpy(obj->name, name, copy_len);
+            obj->name[copy_len] = 0;
+        } else {
+            obj->name[0] = 0;
+        }
     }
 }
 
@@ -459,7 +475,6 @@ static void icon_manager_set_icon(struct wl_client *client, struct wl_resource *
     if (s == NULL) return;
     IconObj *obj = icon != NULL ? wl_resource_get_user_data(icon) : NULL;
     if (icon != NULL && obj == NULL) return;
-    if (obj != NULL) obj->assigned = 1;
     SurfaceIcon *e = icon_entry_for(s);
     if (e == NULL) { wl_client_post_no_memory(client); return; }
     ToplevelIconState state;
@@ -491,11 +506,17 @@ static const struct xdg_toplevel_icon_manager_v1_interface icon_manager_impl = {
 
 static void icon_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     (void)data;
-    struct wl_resource *res = wl_resource_create(client, &xdg_toplevel_icon_manager_v1_interface, version, id);
+    uint32_t bind_version = wmwl_protocol_bind_version(ICON_PROTO, version);
+    if (bind_version == 0u) return;
+    struct wl_resource *res = wl_resource_create(client, &xdg_toplevel_icon_manager_v1_interface,
+                                                 bind_version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(res, &icon_manager_impl, NULL, NULL);
-    xdg_toplevel_icon_manager_v1_send_icon_size(res, 16);
-    xdg_toplevel_icon_manager_v1_send_icon_size(res, 32);
+    int32_t sizes[2] = { 0, 0 };
+    uint32_t count = wmwl_toplevel_icon_manager_sizes(sizes, 2u);
+    for (uint32_t i = 0; i < count && i < 2u; i++) {
+        xdg_toplevel_icon_manager_v1_send_icon_size(res, (int32_t)sizes[i]);
+    }
     xdg_toplevel_icon_manager_v1_send_done(res);
 }
 
@@ -506,8 +527,10 @@ void toplevel_icon_register(WmwlHost *h) {
     wl_list_init(&g_icon.entries);
     g_icon.host = h;
     g_icon.ready = 1;
+    uint32_t version = wmwl_protocol_supported_version(ICON_PROTO);
+    if (version == 0u) version = 1u;
     h->toplevel_icon_global = wl_global_create(h->display, &xdg_toplevel_icon_manager_v1_interface,
-                                               1, h, icon_manager_bind);
+                                               (int)version, h, icon_manager_bind);
 }
 
 void toplevel_icon_sync(WmwlHost *h) {
@@ -552,10 +575,13 @@ void toplevel_icon_teardown(WmwlHost *h) {
 
 static const IconSnapBuf *icon_applied_buffer(const IconSnap *snap) {
     if (snap == NULL || snap->buf_count <= 0) return NULL;
-    for (int i = 0; i < snap->buf_count; i++) {
-        if (snap->bufs[i].scale == 1) return &snap->bufs[i];
-    }
-    return &snap->bufs[0];
+    int n = snap->buf_count;
+    if (n > ICON_MAX_BUFS) n = ICON_MAX_BUFS;
+    int32_t scales[ICON_MAX_BUFS];
+    for (int i = 0; i < n; i++) scales[i] = snap->bufs[i].scale;
+    int32_t pick = wmwl_toplevel_icon_pick_buffer(scales, (size_t)n);
+    if (pick < 0 || pick >= n) return NULL;
+    return &snap->bufs[pick];
 }
 
 int32_t wmwl_toplevel_icon_name(uint64_t handle, uint32_t win, uint8_t *out, size_t cap) {

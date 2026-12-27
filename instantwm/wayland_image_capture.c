@@ -102,6 +102,76 @@ typedef struct ImageCaptureBuffer {
 _Static_assert(sizeof(ImageCaptureState) == 88, "ImageCaptureState layout");
 _Static_assert(sizeof(ImageCaptureBuffer) == 64, "ImageCaptureBuffer layout");
 
+/* Mirrors ImageCaptureTargetInput / ImageCaptureTargetResult /
+ * ImageCaptureCursorPlan / ImageCapturePoint in backend/extension_host_policy.blood. */
+typedef struct ImageCaptureTargetInput {
+    uint32_t kind;
+    uint32_t cursor_mode;
+    uint32_t alive;
+    uint32_t output_enabled;
+    int32_t output_w;
+    int32_t output_h;
+    uint32_t surface_found;
+    uint32_t surface_toplevel;
+    uint32_t surface_mapped;
+    int32_t surface_sw;
+    int32_t surface_sh;
+    uint32_t surface_has_buffer;
+    int32_t surface_logical_w;
+    int32_t surface_logical_h;
+    int32_t surface_x;
+    int32_t surface_y;
+    uint32_t snapshot_ok;
+    int32_t snapshot_w;
+    int32_t snapshot_h;
+} ImageCaptureTargetInput;
+
+typedef struct ImageCaptureTargetResult {
+    uint32_t available;
+    int32_t x;
+    int32_t y;
+    int32_t w;
+    int32_t h;
+} ImageCaptureTargetResult;
+
+typedef struct ImageCaptureCursorPlan {
+    uint32_t valid;
+    int32_t width;
+    int32_t height;
+    int32_t hot_x;
+    int32_t hot_y;
+} ImageCaptureCursorPlan;
+
+typedef struct ImageCapturePoint {
+    int32_t x;
+    int32_t y;
+} ImageCapturePoint;
+
+_Static_assert(sizeof(ImageCaptureTargetInput) == 76, "ImageCaptureTargetInput layout");
+_Static_assert(sizeof(ImageCaptureTargetResult) == 20, "ImageCaptureTargetResult layout");
+_Static_assert(sizeof(ImageCaptureCursorPlan) == 20, "ImageCaptureCursorPlan layout");
+_Static_assert(sizeof(ImageCapturePoint) == 8, "ImageCapturePoint layout");
+
+#define CAP_PROTO_MANAGER 3u       /* EXT_PROTO_IMAGE_CAPTURE */
+#define CAP_PROTO_OUTPUT_SOURCE 4u /* EXT_PROTO_OUTPUT_SOURCE */
+#define CAP_PROTO_FOREIGN_SOURCE 5u /* EXT_PROTO_FOREIGN_SOURCE */
+
+extern uint32_t wmwl_protocol_supported_version(uint32_t protocol);
+extern uint32_t wmwl_protocol_bind_version(uint32_t protocol, uint32_t requested);
+extern uint32_t wmwl_image_capture_target_size(const ImageCaptureTargetInput *input,
+                                               ImageCaptureTargetResult *out);
+extern uint32_t wmwl_image_capture_cursor_rect(const ImageCaptureTargetInput *input,
+                                               ImageCaptureTargetResult *out);
+extern uint32_t wmwl_image_capture_cursor_scale_plan(
+    double scale, int32_t width, int32_t height, int32_t hot_x, int32_t hot_y,
+    ImageCaptureCursorPlan *out);
+extern uint32_t wmwl_image_capture_cursor_position(
+    uint32_t kind, double pointer_x, double pointer_y,
+    double output_x, double output_y, double scale, ImageCapturePoint *out);
+extern uint32_t wmwl_image_capture_dmabuf_probe_ready(
+    uint32_t main_device_present, uint32_t import_ok, uint32_t format_count);
+extern uint32_t wmwl_image_capture_dmabuf_format_emit(
+    uint32_t format, int32_t mod_count, uint32_t cursor_mode);
 extern uint32_t wmwl_image_capture_fourcc_allowed(uint32_t format, uint32_t cursor_mode);
 extern uint32_t wmwl_image_capture_shm_format(uint32_t cursor_mode);
 extern uint32_t wmwl_image_capture_session_create(ImageCaptureState *state,
@@ -185,10 +255,6 @@ static const struct ext_image_capture_source_v1_interface source_impl;
 
 /* --- helpers -------------------------------------------------------------- */
 
-static int capture_fourcc_allowed(uint32_t format, int cursor_mode) {
-    return wmwl_image_capture_fourcc_allowed(format, cursor_mode ? 1u : 0u) != 0u;
-}
-
 static void session_unref(CaptureSession *s) {
     if (s == NULL) return;
     s->refs--;
@@ -213,57 +279,93 @@ static int cursor_snapshot(WmwlHost *h, int kind, uint8_t *out, size_t capacity,
     if (kind != CAP_SRC_OUTPUT || scale == 1.0)
         return host_cursor_rgba(h, out, capacity, width, height, hot_x, hot_y);
     int32_t w, ht, hx, hy;
-    if (!host_cursor_rgba(h, NULL, 0, &w, &ht, &hx, &hy) || w <= 0 || ht <= 0) return 0;
-    double sw = ceil(w * scale), sh = ceil(ht * scale);
-    if (sw > WM_MAX_OUTPUT_DIM || sh > WM_MAX_OUTPUT_DIM) return 0;
-    *width = (int32_t)sw;
-    *height = (int32_t)sh;
-    if (hot_x) *hot_x = cursor_clamp_hotspot((int32_t)round(hx * scale), *width);
-    if (hot_y) *hot_y = cursor_clamp_hotspot((int32_t)round(hy * scale), *height);
+    if (!host_cursor_rgba(h, NULL, 0, &w, &ht, &hx, &hy)) return 0;
+    ImageCaptureCursorPlan plan;
+    memset(&plan, 0, sizeof plan);
+    if (!wmwl_image_capture_cursor_scale_plan(scale, w, ht, hx, hy, &plan) || plan.valid == 0u)
+        return 0;
+    *width = plan.width;
+    *height = plan.height;
+    if (hot_x) *hot_x = plan.hot_x;
+    if (hot_y) *hot_y = plan.hot_y;
     if (!out) return 1;
-    if (capacity < (size_t)*width * (size_t)*height * 4) return 0;
-    size_t bytes = (size_t)w * (size_t)ht * 4;
+    if (capacity < (size_t)plan.width * (size_t)plan.height * 4u) return 0;
+    size_t bytes = (size_t)w * (size_t)ht * 4u;
     uint8_t *pixels = malloc(bytes);
     if (!pixels) return 0;
     if (!host_cursor_rgba(h, pixels, bytes, &w, &ht, NULL, NULL)) {
         free(pixels);
         return 0;
     }
-    for (int row = 0; row < *height; ++row) {
-        for (int col = 0; col < *width; ++col) {
+    for (int row = 0; row < plan.height; ++row) {
+        for (int col = 0; col < plan.width; ++col) {
             double x = col + 0.5, y = row + 0.5;
-            size_t source = (size_t)(y * ht / sh) * w + (size_t)(x * w / sw);
-            memcpy(out + ((size_t)row * *width + col) * 4, pixels + source * 4, 4);
+            size_t source = (size_t)(y * ht / plan.height) * w
+                + (size_t)(x * w / plan.width);
+            memcpy(out + ((size_t)row * (size_t)plan.width + (size_t)col) * 4u,
+                   pixels + source * 4u, 4u);
         }
     }
     free(pixels);
     return 1;
 }
 
+// Fill the Blood target-policy observation record from the live host. The
+// cursor snapshot query is only made for constraint target sizing.
+static void capture_target_input(WmwlHost *h, const ImageCaptureState *state,
+                                 int with_snapshot, ImageCaptureTargetInput *in,
+                                 WmwlSurface **toplevel_out) {
+    memset(in, 0, sizeof *in);
+    if (toplevel_out != NULL) *toplevel_out = NULL;
+    in->kind = state->kind;
+    in->cursor_mode = state->cursor_mode;
+    in->alive = state->alive;
+    in->output_enabled = h->output_enabled ? 1u : 0u;
+    in->output_w = capture_width(h);
+    in->output_h = capture_height(h);
+    WmwlSurface *surf = NULL;
+    if (state->kind != CAP_SRC_OUTPUT) {
+        surf = surface_by_id(h, state->surface_id);
+        if (surf != NULL) {
+            in->surface_found = 1u;
+            in->surface_toplevel = surf->role == WM_ROLE_TOPLEVEL ? 1u : 0u;
+            in->surface_mapped = surf->wm_mapped ? 1u : 0u;
+            in->surface_sw = surf->sw;
+            in->surface_sh = surf->sh;
+            in->surface_has_buffer = surf->buffer != NULL ? 1u : 0u;
+            if (surf->buffer != NULL) {
+                in->surface_logical_w = surface_logical_w(surf);
+                in->surface_logical_h = surface_logical_h(surf);
+            }
+            in->surface_x = surf->sx;
+            in->surface_y = surf->sy;
+        }
+    }
+    if (toplevel_out != NULL && surf != NULL && surf->role == WM_ROLE_TOPLEVEL
+        && surf->wm_mapped) {
+        *toplevel_out = surf;
+    }
+    if (with_snapshot && state->cursor_mode) {
+        int32_t cw = 0, ch = 0, hx = 0, hy = 0;
+        if (cursor_snapshot(h, state->kind, NULL, 0, &cw, &ch, &hx, &hy)) {
+            in->snapshot_ok = 1u;
+            in->snapshot_w = cw;
+            in->snapshot_h = ch;
+        }
+    }
+}
+
 static int session_target_size(CaptureSession *s, WmwlHost *h,
                                int32_t *w, int32_t *ht, WmwlSurface **toplevel) {
-    *toplevel = NULL;
-    if (s->state.cursor_mode) {
-        if (!cursor_snapshot(h, s->state.kind, NULL, 0, w, ht, NULL, NULL)) {
-            *w = 16;
-            *ht = 16;
-        }
-        return s->state.alive && *w > 0 && *ht > 0;
-    }
-    if (s->state.kind == CAP_SRC_OUTPUT) {
-        *w = capture_width(h);
-        *ht = capture_height(h);
-        return s->state.alive && h->output_enabled && *w > 0 && *ht > 0;
-    }
-    WmwlSurface *surf = surface_by_id(h, s->state.surface_id);
-    if (surf == NULL || surf->role != WM_ROLE_TOPLEVEL || !surf->wm_mapped) return 0;
-    int32_t sw = surf->sw > 0 ? surf->sw : (surf->buffer != NULL ? surface_logical_w(surf) : 0);
-    int32_t sh = surf->sh > 0 ? surf->sh : (surf->buffer != NULL ? surface_logical_h(surf) : 0);
-    if (sw <= 0 || sh <= 0) return 0;
-    *w = sw;
-    *ht = sh;
-    *toplevel = surf;
-    return s->state.alive;
+    ImageCaptureTargetInput input;
+    ImageCaptureTargetResult out;
+    memset(&out, 0, sizeof out);
+    capture_target_input(h, &s->state, 1, &input, toplevel);
+    wmwl_image_capture_target_size(&input, &out);
+    *w = out.w;
+    *ht = out.h;
+    if (out.available == 0u && toplevel != NULL) *toplevel = NULL;
+    return out.available != 0u;
 }
 
 static void session_send_constraints_wire(CaptureSession *s) {
@@ -277,12 +379,16 @@ static void session_send_constraints_wire(CaptureSession *s) {
 
     dmabuf_probe(h);
     int dmabuf_formats = 0;
-    if (h->dmabuf_main_device && h->dmabuf_import_ok && h->dmabuf_format_count > 0) {
+    uint32_t format_count = h->dmabuf_format_count > 0
+        ? (uint32_t)h->dmabuf_format_count : 0u;
+    if (wmwl_image_capture_dmabuf_probe_ready(
+            h->dmabuf_main_device != 0 ? 1u : 0u,
+            h->dmabuf_import_ok ? 1u : 0u, format_count) != 0u) {
         for (int i = 0; i < h->dmabuf_format_count; i++) {
             uint32_t fmt = h->dmabuf_formats[i];
-            if (!capture_fourcc_allowed(fmt, s->state.cursor_mode != 0u)) continue;
             int mc = h->dmabuf_mod_counts[i];
-            if (mc <= 0) continue;
+            if (!wmwl_image_capture_dmabuf_format_emit(
+                    fmt, mc, s->state.cursor_mode != 0u ? 1u : 0u)) continue;
             struct wl_array mods;
             wl_array_init(&mods);
             uint64_t *dst = wl_array_add(&mods, (size_t)mc * sizeof(uint64_t));
@@ -705,18 +811,16 @@ static const struct ext_foreign_toplevel_image_capture_source_manager_v1_interfa
 
 static int cursor_session_target_rect(CaptureCursorSession *cs, int32_t *rx, int32_t *ry,
                                       int32_t *rw, int32_t *rh) {
-    WmwlHost *h = cs->host;
-    if (cs->state.kind == CAP_SRC_OUTPUT) {
-        if (!h->output_enabled || capture_width(h) <= 0 || capture_height(h) <= 0) return 0;
-        *rx = 0; *ry = 0; *rw = capture_width(h); *rh = capture_height(h);
-        return 1;
-    }
-    WmwlSurface *s = surface_by_id(h, cs->state.surface_id);
-    if (s == NULL || s->role != WM_ROLE_TOPLEVEL || !s->wm_mapped) return 0;
-    int32_t sw = s->sw > 0 ? s->sw : (s->buffer != NULL ? surface_logical_w(s) : 0);
-    int32_t sh = s->sh > 0 ? s->sh : (s->buffer != NULL ? surface_logical_h(s) : 0);
-    if (sw <= 0 || sh <= 0) return 0;
-    *rx = s->sx; *ry = s->sy; *rw = sw; *rh = sh;
+    ImageCaptureTargetInput input;
+    ImageCaptureTargetResult out;
+    memset(&out, 0, sizeof out);
+    capture_target_input(cs->host, &cs->state, 0, &input, NULL);
+    wmwl_image_capture_cursor_rect(&input, &out);
+    if (out.available == 0u) return 0;
+    *rx = out.x;
+    *ry = out.y;
+    *rw = out.w;
+    *rh = out.h;
     return 1;
 }
 
@@ -732,14 +836,14 @@ static void cursor_session_sync(CaptureCursorSession *cs) {
     int have_cursor = have_area && have_snapshot && cw > 0 && ch > 0;
     int32_t px = 0, py = 0;
     if (have_cursor) {
-        double dx = cs->host->pointer_x, dy = cs->host->pointer_y;
-        if (cs->state.kind == CAP_SRC_OUTPUT) {
-            double scale = output_scale_of(cs->host);
-            dx = (dx - cs->host->output_x) * scale;
-            dy = (dy - cs->host->output_y) * scale;
-        }
-        px = (int32_t)dx;
-        py = (int32_t)dy;
+        ImageCapturePoint point;
+        memset(&point, 0, sizeof point);
+        double scale = output_scale_of(cs->host);
+        wmwl_image_capture_cursor_position(
+            cs->state.kind, cs->host->pointer_x, cs->host->pointer_y,
+            (double)cs->host->output_x, (double)cs->host->output_y, scale, &point);
+        px = point.x;
+        py = point.y;
     }
     uint32_t actions = wmwl_image_capture_cursor_sync(
         &cs->state, have_area ? 1u : 0u, tx, ty, tw, th,
@@ -836,29 +940,40 @@ static const struct ext_image_copy_capture_manager_v1_interface manager_impl = {
 
 static void manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     (void)data;
+    uint32_t bind_version = wmwl_protocol_bind_version(CAP_PROTO_MANAGER, version);
+    if (bind_version == 0u) return;
     struct wl_resource *res = wl_resource_create(client, &ext_image_copy_capture_manager_v1_interface,
-                                                version, id);
+                                                bind_version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(res, &manager_impl, NULL, NULL);
 }
 
 static void output_source_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     (void)data;
+    uint32_t bind_version = wmwl_protocol_bind_version(CAP_PROTO_OUTPUT_SOURCE, version);
+    if (bind_version == 0u) return;
     struct wl_resource *res = wl_resource_create(client,
-        &ext_output_image_capture_source_manager_v1_interface, version, id);
+        &ext_output_image_capture_source_manager_v1_interface, bind_version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(res, &output_source_manager_impl, NULL, NULL);
 }
 
 static void foreign_source_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     (void)data;
+    uint32_t bind_version = wmwl_protocol_bind_version(CAP_PROTO_FOREIGN_SOURCE, version);
+    if (bind_version == 0u) return;
     struct wl_resource *res = wl_resource_create(client,
-        &ext_foreign_toplevel_image_capture_source_manager_v1_interface, version, id);
+        &ext_foreign_toplevel_image_capture_source_manager_v1_interface, bind_version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(res, &foreign_source_manager_impl, NULL, NULL);
 }
 
 /* --- host integration ------------------------------------------------------ */
+
+static uint32_t capture_protocol_version(uint32_t protocol) {
+    uint32_t version = wmwl_protocol_supported_version(protocol);
+    return version != 0u ? version : 1u;
+}
 
 void image_capture_register(WmwlHost *h) {
     memset(&g_capture, 0, sizeof g_capture);
@@ -866,10 +981,13 @@ void image_capture_register(WmwlHost *h) {
     wl_list_init(&g_capture.cursor_sessions);
     g_capture.host = h;
     g_capture.ready = 1;
-    wl_global_create(h->display, &ext_image_copy_capture_manager_v1_interface, 1, h, manager_bind);
-    wl_global_create(h->display, &ext_output_image_capture_source_manager_v1_interface, 1, h,
+    wl_global_create(h->display, &ext_image_copy_capture_manager_v1_interface,
+                     (int)capture_protocol_version(CAP_PROTO_MANAGER), h, manager_bind);
+    wl_global_create(h->display, &ext_output_image_capture_source_manager_v1_interface,
+                     (int)capture_protocol_version(CAP_PROTO_OUTPUT_SOURCE), h,
                      output_source_manager_bind);
-    wl_global_create(h->display, &ext_foreign_toplevel_image_capture_source_manager_v1_interface, 1, h,
+    wl_global_create(h->display, &ext_foreign_toplevel_image_capture_source_manager_v1_interface,
+                     (int)capture_protocol_version(CAP_PROTO_FOREIGN_SOURCE), h,
                      foreign_source_manager_bind);
 }
 

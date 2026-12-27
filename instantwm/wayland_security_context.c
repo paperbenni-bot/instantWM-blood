@@ -34,10 +34,40 @@
 #define SEC_ACT_COMMIT 2u
 #define SEC_ACT_ALREADY_USED 3u
 #define SEC_ACT_ALREADY_SET 4u
+#define SEC_PROTO 8u /* EXT_PROTO_SECURITY_CONTEXT in backend/extension_host_policy.blood */
+#define SEC_HOST_ACT_CLOSE_FDS 1u
+
+/* Mirrors SecurityHostState in backend/extension_host_policy.blood. */
+typedef struct SecurityHostState {
+    uint32_t contexts;
+    uint32_t listeners;
+    uint32_t clients;
+    uint32_t accepted;
+} SecurityHostState;
+
+_Static_assert(sizeof(SecurityHostState) == 16, "SecurityHostState layout");
 
 extern uint64_t wmwl_security_context_meta_step(uint32_t state, uint32_t field,
                                                 uint32_t len, uint32_t cap);
 extern uint64_t wmwl_security_context_commit_step(uint32_t state);
+extern uint32_t wmwl_protocol_supported_version(uint32_t protocol);
+extern uint32_t wmwl_protocol_bind_version(uint32_t protocol, uint32_t requested);
+extern uint32_t wmwl_security_context_global_allowed(uint32_t sandboxed,
+                                                     const uint8_t *name, size_t name_len);
+extern uint32_t wmwl_security_context_listener_valid(uint32_t listen_present,
+                                                     uint32_t is_socket,
+                                                     uint32_t accepting,
+                                                     uint32_t close_present,
+                                                     uint32_t close_valid);
+extern void wmwl_security_host_reset(SecurityHostState *state);
+extern void wmwl_security_host_context_created(SecurityHostState *state);
+extern uint32_t wmwl_security_host_context_destroyed(SecurityHostState *state,
+                                                     uint32_t committed);
+extern void wmwl_security_host_listener_created(SecurityHostState *state);
+extern void wmwl_security_host_listener_destroyed(SecurityHostState *state);
+extern void wmwl_security_host_client_accepted(SecurityHostState *state);
+extern void wmwl_security_host_client_destroyed(SecurityHostState *state);
+extern void wmwl_security_host_teardown(SecurityHostState *state);
 
 typedef struct SecListener {
     struct wl_list link;
@@ -78,8 +108,7 @@ typedef struct SecState {
     int ready;
     struct wl_list listeners;
     struct wl_list clients;
-    uint32_t context_count;
-    uint32_t accepted_count;
+    SecurityHostState host_state;
 } SecState;
 
 static SecState g_sec;
@@ -88,41 +117,6 @@ static const struct wp_security_context_v1_interface context_impl;
 static const struct wp_security_context_manager_v1_interface manager_impl;
 
 /* --- global filter --------------------------------------------------------- */
-
-static const char *const sec_restricted_globals[] = {
-    "wp_security_context_manager_v1",
-    "ext_transient_seat_manager_v1",
-    "ext_data_control_manager_v1",
-    "zwlr_data_control_manager_v1",
-    "zwlr_screencopy_manager_v1",
-    "ext_image_copy_capture_manager_v1",
-    "ext_output_image_capture_source_manager_v1",
-    "ext_foreign_toplevel_image_capture_source_manager_v1",
-    "zwlr_output_manager_v1",
-    "zxdg_output_manager_v1",
-    "zwlr_output_power_manager_v1",
-    "zwp_input_method_manager_v2",
-    "zwp_virtual_keyboard_manager_v1",
-    "zwlr_virtual_pointer_manager_v1",
-    "zwp_keyboard_shortcuts_inhibit_manager_v1",
-    "ext_session_lock_manager_v1",
-    "xwayland_shell_v1",
-    "zwlr_gamma_control_manager_v1",
-    "wp_drm_lease_device_v1",
-    "ext_workspace_manager_v1",
-    "zwlr_foreign_toplevel_manager_v1",
-    "ext_foreign_toplevel_list_v1",
-    /* Shell/overlay and cross-client surface access: match sway/labwc's
-     * privileged list so a sandboxed client cannot impersonate panels or
-     * inject/steal surfaces. Normal clipboard/primary/data-device stays. */
-    "zwlr_layer_shell_v1",
-    "ext_idle_notifier_v1",
-    "zxdg_exporter_v1",
-    "zxdg_importer_v1",
-    "zxdg_exporter_v2",
-    "zxdg_importer_v2",
-    NULL,
-};
 
 static SecClient *sec_client_find(const struct wl_client *client) {
     SecClient *sc;
@@ -138,10 +132,9 @@ static bool sec_global_filter(const struct wl_client *client, const struct wl_gl
     if (sec_client_find(client) == NULL) return true;
     const struct wl_interface *iface = wl_global_get_interface(global);
     if (iface == NULL || iface->name == NULL) return true;
-    for (int i = 0; sec_restricted_globals[i] != NULL; i++) {
-        if (strcmp(iface->name, sec_restricted_globals[i]) == 0) return false;
-    }
-    return true;
+    uint32_t allowed = wmwl_security_context_global_allowed(
+        1u, (const uint8_t *)iface->name, strlen(iface->name));
+    return allowed != 0u;
 }
 
 /* --- listener -------------------------------------------------------------- */
@@ -159,6 +152,7 @@ static void sec_listener_free(SecListener *l) {
     if (l->listen_fd >= 0) { close(l->listen_fd); l->listen_fd = -1; }
     if (l->close_fd >= 0) { close(l->close_fd); l->close_fd = -1; }
     wl_list_remove(&l->link);
+    wmwl_security_host_listener_destroyed(&g_sec.host_state);
     free(l);
 }
 
@@ -167,6 +161,7 @@ static void sec_client_destroyed(struct wl_listener *listener, void *data) {
     SecClient *sc = wl_container_of(listener, sc, destroy_listener);
     wl_list_remove(&sc->link);
     sc->client = NULL;
+    wmwl_security_host_client_destroyed(&g_sec.host_state);
     free(sc);
 }
 
@@ -188,7 +183,7 @@ static void sec_accept_client(SecListener *l, int fd) {
     sc->destroy_listener.notify = sec_client_destroyed;
     wl_client_add_destroy_listener(client, &sc->destroy_listener);
     wl_list_insert(&g_sec.clients, &sc->link);
-    g_sec.accepted_count++;
+    wmwl_security_host_client_accepted(&g_sec.host_state);
 }
 
 static int sec_listen_dispatch(int fd, uint32_t mask, void *data) {
@@ -220,11 +215,13 @@ static int sec_close_dispatch(int fd, uint32_t mask, void *data) {
 static void sec_context_resource_destroy(struct wl_resource *res) {
     SecContext *ctx = wl_resource_get_user_data(res);
     if (ctx == NULL) return;
-    if ((ctx->meta_mask & SEC_STATE_COMMITTED) == 0u) {
+    uint32_t committed = (ctx->meta_mask & SEC_STATE_COMMITTED) != 0u ? 1u : 0u;
+    uint32_t action = wmwl_security_host_context_destroyed(
+        &g_sec.host_state, committed);
+    if ((action & SEC_HOST_ACT_CLOSE_FDS) != 0u) {
         if (ctx->listen_fd >= 0) close(ctx->listen_fd);
         if (ctx->close_fd >= 0) close(ctx->close_fd);
     }
-    if (g_sec.context_count > 0u) g_sec.context_count--;
     free(ctx);
 }
 
@@ -311,6 +308,7 @@ static void sec_commit(struct wl_client *client, struct wl_resource *res) {
     snprintf(l->app_id, sizeof l->app_id, "%s", ctx->app_id);
     snprintf(l->instance_id, sizeof l->instance_id, "%s", ctx->instance_id);
     wl_list_insert(&g_sec.listeners, &l->link);
+    wmwl_security_host_listener_created(&g_sec.host_state);
     l->listen_src = wl_event_loop_add_fd(h->loop, l->listen_fd, WL_EVENT_READABLE,
                                          sec_listen_dispatch, l);
     l->close_src = wl_event_loop_add_fd(h->loop, l->close_fd,
@@ -333,20 +331,27 @@ static const struct wp_security_context_v1_interface context_impl = {
 
 static void sec_manager_create_listener(struct wl_client *client, struct wl_resource *res,
                                         uint32_t id, int32_t listen_fd, int32_t close_fd) {
-    int ok = 0;
-    if (listen_fd >= 0) {
+    uint32_t listen_present = listen_fd >= 0 ? 1u : 0u;
+    uint32_t is_socket = 0u;
+    uint32_t accepting_ok = 0u;
+    if (listen_present != 0u) {
         int accepting = 0;
         socklen_t len = sizeof accepting;
         struct stat st;
-        if (fstat(listen_fd, &st) == 0 && S_ISSOCK(st.st_mode)
-            && getsockopt(listen_fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &len) == 0
-            && accepting != 0) {
-            ok = 1;
+        if (fstat(listen_fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
+            is_socket = 1u;
+            if (getsockopt(listen_fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &len) == 0
+                && accepting != 0) {
+                accepting_ok = 1u;
+            }
         }
     }
-    int close_ok = 0;
-    if (close_fd >= 0 && fcntl(close_fd, F_GETFD) >= 0) close_ok = 1;
-    if (!ok || !close_ok) {
+    uint32_t close_present = close_fd >= 0 ? 1u : 0u;
+    uint32_t close_valid = 0u;
+    if (close_present != 0u && fcntl(close_fd, F_GETFD) >= 0) close_valid = 1u;
+    int ok = wmwl_security_context_listener_valid(
+        listen_present, is_socket, accepting_ok, close_present, close_valid) != 0u;
+    if (!ok) {
         if (listen_fd >= 0) close(listen_fd);
         if (close_fd >= 0) close(close_fd);
         wl_resource_post_error(res, WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_INVALID_LISTEN_FD,
@@ -376,7 +381,7 @@ static void sec_manager_create_listener(struct wl_client *client, struct wl_reso
     ctx->meta_mask = 0u;
     ctx->listen_fd = listen_fd;
     ctx->close_fd = close_fd;
-    g_sec.context_count++;
+    wmwl_security_host_context_created(&g_sec.host_state);
     wl_resource_set_implementation(r, &context_impl, ctx, sec_context_resource_destroy);
 }
 
@@ -387,8 +392,10 @@ static const struct wp_security_context_manager_v1_interface manager_impl = {
 
 static void sec_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     (void)data;
+    uint32_t bind_version = wmwl_protocol_bind_version(SEC_PROTO, version);
+    if (bind_version == 0u) return;
     struct wl_resource *res = wl_resource_create(client, &wp_security_context_manager_v1_interface,
-                                                version, id);
+                                                bind_version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(res, &manager_impl, NULL, NULL);
 }
@@ -399,10 +406,14 @@ void security_context_register(WmwlHost *h) {
     memset(&g_sec, 0, sizeof g_sec);
     wl_list_init(&g_sec.listeners);
     wl_list_init(&g_sec.clients);
+    wmwl_security_host_reset(&g_sec.host_state);
     g_sec.host = h;
     g_sec.ready = 1;
     wl_display_set_global_filter(h->display, sec_global_filter, &g_sec);
-    wl_global_create(h->display, &wp_security_context_manager_v1_interface, 1, h, sec_manager_bind);
+    uint32_t version = wmwl_protocol_supported_version(SEC_PROTO);
+    if (version == 0u) version = 1u;
+    wl_global_create(h->display, &wp_security_context_manager_v1_interface,
+                     (int)version, h, sec_manager_bind);
 }
 
 void security_context_teardown(WmwlHost *h) {
@@ -413,9 +424,11 @@ void security_context_teardown(WmwlHost *h) {
     SecClient *sc, *sctmp;
     wl_list_for_each_safe(sc, sctmp, &g_sec.clients, link) {
         wl_list_remove(&sc->link);
+        wmwl_security_host_client_destroyed(&g_sec.host_state);
         free(sc);
     }
     wl_list_init(&g_sec.clients);
+    wmwl_security_host_teardown(&g_sec.host_state);
     g_sec.ready = 0;
     g_sec.host = NULL;
 }
@@ -423,16 +436,13 @@ void security_context_teardown(WmwlHost *h) {
 uint32_t wmwl_security_context_accepted(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || !g_sec.ready || g_sec.host != h) return 0u;
-    return g_sec.accepted_count;
+    return g_sec.host_state.accepted;
 }
 
 uint32_t wmwl_security_context_clients(uint64_t handle) {
     WmwlHost *h = host_of(handle);
     if (h == NULL || !g_sec.ready || g_sec.host != h) return 0u;
-    uint32_t n = 0;
-    SecClient *sc;
-    wl_list_for_each(sc, &g_sec.clients, link) n++;
-    return n;
+    return g_sec.host_state.clients;
 }
 
 static void sec_copy_field(uint8_t *out, size_t cap, const char *value, int has) {

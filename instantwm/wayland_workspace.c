@@ -47,6 +47,7 @@
 #define WORKSPACE_ID_MAX 32
 #define WORKSPACE_ACTION_MAX 32
 #define WORKSPACE_EFFECT_MAX 64
+#define WORKSPACE_PROTO 1u /* EXT_PROTO_WORKSPACE in backend/extension_host_policy.blood */
 
 /* Request kinds, effect kinds and name kinds shared with workspace_protocol.blood. */
 #define WORKSPACE_REQ_ACTIVATE 1u
@@ -115,6 +116,27 @@ _Static_assert(sizeof(WorkspaceProtocolState) == 1304, "WorkspaceProtocolState l
 _Static_assert(sizeof(WorkspaceProtocolEffect) == 36, "WorkspaceProtocolEffect layout");
 _Static_assert(sizeof(WorkspaceProtocolEffects) == 2328, "WorkspaceProtocolEffects layout");
 
+/* Mirrors WorkspaceNameSlots in backend/extension_host_policy.blood. */
+typedef struct WorkspaceNameSlots {
+    uint32_t seqs[WORKSPACE_MAX];
+} WorkspaceNameSlots;
+
+_Static_assert(sizeof(WorkspaceNameSlots) == 128, "WorkspaceNameSlots layout");
+
+extern uint32_t wmwl_protocol_supported_version(uint32_t protocol);
+extern uint32_t wmwl_protocol_bind_version(uint32_t protocol, uint32_t requested);
+extern int32_t wmwl_workspace_name_find(const WorkspaceNameSlots *state, uint32_t capacity,
+                                        uint32_t seq);
+extern int32_t wmwl_workspace_name_set(WorkspaceNameSlots *state, uint32_t capacity,
+                                       uint32_t seq);
+extern int32_t wmwl_workspace_name_clear(WorkspaceNameSlots *state, uint32_t capacity,
+                                         uint32_t seq);
+extern uint32_t wmwl_workspace_name_sanitize_len(const uint8_t *name, size_t name_len,
+                                                 uint32_t cap);
+extern int32_t wmwl_workspace_format_id(uint32_t dynamic, uint32_t seq, uint32_t desktop,
+                                        uint8_t *out, size_t cap);
+extern int32_t wmwl_workspace_format_number(uint32_t name_number, uint8_t *out, size_t cap);
+
 extern void wmwl_workspace_protocol_init(WorkspaceProtocolState *state, uint32_t count);
 extern void wmwl_workspace_protocol_request(WorkspaceProtocolState *state, uint32_t kind,
                                    uint32_t seq, uint32_t has_name,
@@ -150,17 +172,14 @@ struct WorkspaceManager {
     struct wl_list handles;
 };
 
-typedef struct WorkspaceCustomName {
-    uint32_t seq;          /* 0 means the slot is free */
-    char name[WORKSPACE_NAME_MAX];
-} WorkspaceCustomName;
-
 typedef struct WorkspaceState {
     WmwlHost *host;
     int ready;
     WorkspaceProtocolState core;
-    /* Custom names are keyed by stable item seq; C owns the string bytes. */
-    WorkspaceCustomName custom_names[WORKSPACE_MAX];
+    /* Custom name slot ownership is Blood's WorkspaceNameSlots mirror; C owns
+     * the string bytes indexed by the returned slot. */
+    WorkspaceNameSlots name_slots;
+    char custom_names[WORKSPACE_MAX][WORKSPACE_NAME_MAX];
     /* Names of queued create requests, indexed by pending action slot. */
     char action_names[WORKSPACE_ACTION_MAX][WORKSPACE_NAME_MAX];
     struct wl_list managers;
@@ -190,51 +209,49 @@ static uint32_t workspace_state_bits(const WorkspaceProtocolItem *it) {
                                      g_workspace.core.urgent_mask, it->desktop);
 }
 
-static WorkspaceCustomName *workspace_custom_find(uint32_t seq) {
-    if (seq == 0u) return NULL;
-    for (int i = 0; i < WORKSPACE_MAX; i++) {
-        if (g_workspace.custom_names[i].seq == seq) return &g_workspace.custom_names[i];
-    }
-    return NULL;
+static const char *workspace_custom_name(uint32_t seq) {
+    int32_t slot = wmwl_workspace_name_find(&g_workspace.name_slots, WORKSPACE_MAX, seq);
+    if (slot < 0 || slot >= WORKSPACE_MAX) return NULL;
+    return g_workspace.custom_names[slot];
 }
 
 static void workspace_custom_set(uint32_t seq, const char *name) {
-    if (seq == 0u) return;
-    WorkspaceCustomName *slot = workspace_custom_find(seq);
-    if (slot == NULL) {
-        for (int i = 0; i < WORKSPACE_MAX; i++) {
-            if (g_workspace.custom_names[i].seq == 0u) {
-                slot = &g_workspace.custom_names[i];
-                break;
-            }
-        }
-    }
-    if (slot == NULL) slot = &g_workspace.custom_names[0];
-    slot->seq = seq;
-    snprintf(slot->name, sizeof slot->name, "%s", name != NULL ? name : "");
+    int32_t slot = wmwl_workspace_name_set(&g_workspace.name_slots, WORKSPACE_MAX, seq);
+    if (slot < 0 || slot >= WORKSPACE_MAX) return;
+    snprintf(g_workspace.custom_names[slot], WORKSPACE_NAME_MAX, "%s",
+             name != NULL ? name : "");
 }
 
 static void workspace_custom_clear(uint32_t seq) {
-    WorkspaceCustomName *slot = workspace_custom_find(seq);
-    if (slot == NULL) return;
-    slot->seq = 0u;
-    slot->name[0] = '\0';
+    int32_t slot = wmwl_workspace_name_clear(&g_workspace.name_slots, WORKSPACE_MAX, seq);
+    if (slot < 0 || slot >= WORKSPACE_MAX) return;
+    g_workspace.custom_names[slot][0] = '\0';
 }
 
 static const char *workspace_item_id_text(uint32_t seq, uint32_t desktop,
                                           uint32_t dynamic, char *buf, size_t cap) {
-    if (dynamic != 0u) snprintf(buf, cap, "ws-%u", (unsigned)seq);
-    else snprintf(buf, cap, "tag-%u", (unsigned)(desktop + 1u));
+    int32_t n = wmwl_workspace_format_id(
+        dynamic, seq, desktop, (uint8_t *)buf, cap);
+    if (n < 0 || (size_t)n >= cap) {
+        if (cap > 0) buf[0] = '\0';
+        return buf;
+    }
+    buf[n] = '\0';
     return buf;
 }
 
 static const char *workspace_item_name_text(uint32_t seq, uint32_t name_kind,
                                             uint32_t name_number, char *buf, size_t cap) {
     if (name_kind == WORKSPACE_NAME_CUSTOM) {
-        WorkspaceCustomName *slot = workspace_custom_find(seq);
-        return slot != NULL ? slot->name : "";
+        const char *custom = workspace_custom_name(seq);
+        return custom != NULL ? custom : "";
     }
-    snprintf(buf, cap, "%u", (unsigned)name_number);
+    int32_t n = wmwl_workspace_format_number(name_number, (uint8_t *)buf, cap);
+    if (n < 0 || (size_t)n >= cap) {
+        if (cap > 0) buf[0] = '\0';
+        return buf;
+    }
+    buf[n] = '\0';
     return buf;
 }
 
@@ -503,7 +520,9 @@ static void workspace_manager_resource_destroy(struct wl_resource *res) {
 static void workspace_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     WmwlHost *h = data;
     if (h == NULL || !g_workspace.ready) return;
-    struct wl_resource *res = wl_resource_create(client, &ext_workspace_manager_v1_interface, version, id);
+    uint32_t bind_version = wmwl_protocol_bind_version(WORKSPACE_PROTO, version);
+    if (bind_version == 0u) return;
+    struct wl_resource *res = wl_resource_create(client, &ext_workspace_manager_v1_interface, bind_version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     WorkspaceManager *m = calloc(1, sizeof *m);
     if (m == NULL) { wl_resource_destroy(res); wl_client_post_no_memory(client); return; }
@@ -513,7 +532,8 @@ static void workspace_manager_bind(struct wl_client *client, void *data, uint32_
     wl_list_insert(g_workspace.managers.prev, &m->link);
     wl_resource_set_implementation(res, &workspace_manager_impl, m, workspace_manager_resource_destroy);
 
-    struct wl_resource *gres = wl_resource_create(client, &ext_workspace_group_handle_v1_interface, version, 0);
+    struct wl_resource *gres = wl_resource_create(client, &ext_workspace_group_handle_v1_interface,
+                                                  wl_resource_get_version(res), 0);
     if (gres != NULL) {
         WorkspaceGroup *g = calloc(1, sizeof *g);
         if (g != NULL) {
@@ -548,7 +568,10 @@ void workspace_register(WmwlHost *h) {
     g_workspace.host = h;
     g_workspace.ready = 1;
     wmwl_workspace_protocol_init(&g_workspace.core, WM_WORKSPACES_DEFAULT);
-    wl_global_create(h->display, &ext_workspace_manager_v1_interface, 1, h, workspace_manager_bind);
+    uint32_t version = wmwl_protocol_supported_version(WORKSPACE_PROTO);
+    if (version == 0u) version = 1u;
+    wl_global_create(h->display, &ext_workspace_manager_v1_interface, (int)version,
+                     h, workspace_manager_bind);
 }
 
 void workspace_teardown(WmwlHost *h) {
@@ -609,11 +632,10 @@ int32_t wmwl_workspace_set_name(uint64_t handle, uint32_t index,
     WmwlHost *h = host_of(handle);
     if (h == NULL || !g_workspace.ready || name == NULL) return 0;
     char buf[WORKSPACE_NAME_MAX];
-    size_t n = name_len < sizeof buf - 1u ? name_len : sizeof buf - 1u;
+    size_t n = (size_t)wmwl_workspace_name_sanitize_len(
+        name, name_len, WORKSPACE_NAME_MAX);
+    if (n >= sizeof buf) n = sizeof buf - 1u;
     if (n > 0) memcpy(buf, name, n);
-    buf[n] = 0;
-    /* Reject an embedded NUL early (text argument is NUL-terminated). */
-    for (size_t i = 0; i < n; i++) if (buf[i] == 0) { n = i; break; }
     buf[n] = 0;
     WorkspaceProtocolEffects out;
     memset(&out, 0, sizeof out);

@@ -15,6 +15,7 @@
 #define LEASE_MAX_TEST_CONNECTORS 4
 #define LEASE_NAME_MAX 64
 #define LEASE_DESC_MAX 128
+#define LEASE_PROTO 7u /* EXT_PROTO_DRM_LEASE in backend/extension_host_policy.blood */
 
 /* Request error codes and lease action bits shared with backend/drm_lease.blood. */
 #define LEASE_WRONG_DEVICE 1u
@@ -25,6 +26,12 @@
 #define LEASE_ACT_SEND_FD 1u
 #define LEASE_ACT_FINISH 2u
 #define LEASE_ACT_REVOKE 4u
+
+/* Host device/connector policy action bits shared with
+ * backend/extension_host_policy.blood. */
+#define LEASE_CONN_ACT_WITHDRAW 1u
+#define LEASE_DEV_ACT_SEND_FD 1u
+#define LEASE_DEV_ACT_DEFER 2u
 
 typedef struct LeaseRequestState {
     uint32_t connector_ids[LEASE_MAX_CONNECTORS];
@@ -38,9 +45,39 @@ typedef struct LeaseResourceState {
     uint32_t flags;
 } LeaseResourceState;
 
+/* Mirrors LeaseConnectorPolicy / LeaseDevicePolicy / LeaseHostPolicy in
+ * backend/extension_host_policy.blood. */
+typedef struct LeaseConnectorPolicy {
+    uint32_t withdrawn;
+} LeaseConnectorPolicy;
+
+typedef struct LeaseDevicePolicy {
+    uint32_t sent_fd;
+} LeaseDevicePolicy;
+
+typedef struct LeaseHostPolicy {
+    uint64_t next_uid;
+    uint32_t test_count;
+    uint32_t pad;
+} LeaseHostPolicy;
+
 _Static_assert(sizeof(LeaseRequestState) == 140, "LeaseRequestState layout");
 _Static_assert(sizeof(LeaseResourceState) == 8, "LeaseResourceState layout");
+_Static_assert(sizeof(LeaseConnectorPolicy) == 4, "LeaseConnectorPolicy layout");
+_Static_assert(sizeof(LeaseDevicePolicy) == 4, "LeaseDevicePolicy layout");
+_Static_assert(sizeof(LeaseHostPolicy) == 16, "LeaseHostPolicy layout");
 
+extern uint32_t wmwl_protocol_supported_version(uint32_t protocol);
+extern uint32_t wmwl_protocol_bind_version(uint32_t protocol, uint32_t requested);
+extern uint32_t wmwl_lease_connector_refresh(LeaseConnectorPolicy *state);
+extern uint32_t wmwl_lease_device_needs_fd(const LeaseDevicePolicy *state,
+                                           uint32_t has_card);
+extern uint32_t wmwl_lease_device_handshake(LeaseDevicePolicy *state,
+                                            uint32_t has_card,
+                                            uint32_t discovery_ok);
+extern void wmwl_lease_host_reset(LeaseHostPolicy *state);
+extern uint64_t wmwl_lease_host_device_uid(LeaseHostPolicy *state);
+extern int32_t wmwl_lease_host_test_offer(LeaseHostPolicy *state, uint32_t capacity);
 extern uint32_t wmwl_lease_request_connector(LeaseRequestState *state,
                                              uint64_t request_device,
                                              uint64_t connector_device,
@@ -57,12 +94,12 @@ typedef struct LeaseDevice {
     struct wl_resource *resource;
     WmwlHost *host;
     uint64_t uid;
-    int sent_fd;
+    LeaseDevicePolicy policy;
 } LeaseDevice;
 
 typedef struct LeaseConnector {
     struct wl_list link;
-    int withdrawn;
+    LeaseConnectorPolicy policy;
     struct wl_resource *resource;
     uint64_t device_uid;
     uint32_t connector_id;
@@ -91,9 +128,8 @@ typedef struct LeaseConnectorInfo {
 typedef struct LeaseState {
     WmwlHost *host;
     int ready;
-    uint64_t next_uid;
+    LeaseHostPolicy policy;
     struct wl_list devices, connectors, leases;
-    int test_count;
     LeaseConnectorInfo test_conns[LEASE_MAX_TEST_CONNECTORS];
 } LeaseState;
 
@@ -183,7 +219,7 @@ static void request_request_connector(struct wl_client *client, struct wl_resour
     if (r == NULL || c == NULL) return;
     uint32_t result = wmwl_lease_request_connector(
         &r->state, r->device_uid, c->device_uid, c->connector_id,
-        c->withdrawn ? 1u : 0u);
+        c->policy.withdrawn);
     if (result == LEASE_WRONG_DEVICE) {
         wl_resource_post_error(res, WP_DRM_LEASE_REQUEST_V1_ERROR_WRONG_DEVICE,
                                "connector belongs to a different lease device");
@@ -283,12 +319,26 @@ static void device_resource_destroy(struct wl_resource *res) {
 /* Defer the initial handshake during seat loss. Refresh retries on
  * resume. Headless fixtures have no hardware descriptor or connectors. */
 static int device_send_hardware_connectors(LeaseDevice *dev) {
-    if (!dev->sent_fd && wmwl_drm_lease_has_card()) {
-        int fd = wmwl_drm_lease_discovery_fd();
-        if (fd < 0) return 0;
+    uint32_t has_card = wmwl_drm_lease_has_card() != 0 ? 1u : 0u;
+    int fd = -1;
+    uint32_t discovery_ok = 0u;
+    if (wmwl_lease_device_needs_fd(&dev->policy, has_card) != 0u) {
+        fd = wmwl_drm_lease_discovery_fd();
+        if (fd >= 0) discovery_ok = 1u;
+    }
+    uint32_t actions = wmwl_lease_device_handshake(
+        &dev->policy, has_card, discovery_ok);
+    if ((actions & LEASE_DEV_ACT_DEFER) != 0u) {
+        if (fd >= 0) close(fd);
+        return 0;
+    }
+    if ((actions & LEASE_DEV_ACT_SEND_FD) != 0u) {
         wp_drm_lease_device_v1_send_drm_fd(dev->resource, fd);
         close(fd);
-        dev->sent_fd = 1;
+        fd = -1;
+    } else if (fd >= 0) {
+        close(fd);
+        fd = -1;
     }
     int32_t count = wmwl_drm_lease_connector_count();
     for (int32_t i = 0; i < count; i++) {
@@ -314,14 +364,15 @@ void drm_lease_refresh(void) {
     if (!g_lease.ready) return;
     LeaseConnector *connector;
     wl_list_for_each(connector, &g_lease.connectors, link) {
-        if (connector->withdrawn) continue;
-        connector->withdrawn = 1;
-        wp_drm_lease_connector_v1_send_withdrawn(connector->resource);
+        uint32_t action = wmwl_lease_connector_refresh(&connector->policy);
+        if ((action & LEASE_CONN_ACT_WITHDRAW) != 0u)
+            wp_drm_lease_connector_v1_send_withdrawn(connector->resource);
     }
     LeaseDevice *device;
     wl_list_for_each(device, &g_lease.devices, link) {
         if (!device_send_hardware_connectors(device)) continue;
-        for (int i = 0; i < g_lease.test_count; i++)
+        for (uint32_t i = 0; i < g_lease.policy.test_count
+                 && i < LEASE_MAX_TEST_CONNECTORS; i++)
             device_offer_connector(device, &g_lease.test_conns[i]);
         device_send_done(device);
     }
@@ -338,18 +389,21 @@ void drm_lease_finish_all(void) {
 
 static void device_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     WmwlHost *h = data;
+    uint32_t bind_version = wmwl_protocol_bind_version(LEASE_PROTO, version);
+    if (bind_version == 0u) return;
     struct wl_resource *res = wl_resource_create(client, &wp_drm_lease_device_v1_interface,
-                                                version, id);
+                                                bind_version, id);
     if (res == NULL) { wl_client_post_no_memory(client); return; }
     LeaseDevice *dev = calloc(1, sizeof *dev);
     if (dev == NULL) { wl_resource_destroy(res); wl_client_post_no_memory(client); return; }
     dev->resource = res;
     dev->host = h;
-    dev->uid = ++g_lease.next_uid;
+    dev->uid = wmwl_lease_host_device_uid(&g_lease.policy);
     wl_list_insert(&g_lease.devices, &dev->link);
     wl_resource_set_implementation(res, &device_impl, dev, device_resource_destroy);
     if (!device_send_hardware_connectors(dev)) return;
-    for (int i = 0; i < g_lease.test_count; i++)
+    for (uint32_t i = 0; i < g_lease.policy.test_count
+             && i < LEASE_MAX_TEST_CONNECTORS; i++)
         device_offer_connector(dev, &g_lease.test_conns[i]);
     device_send_done(dev);
 }
@@ -361,9 +415,13 @@ void drm_lease_register(WmwlHost *h) {
     wl_list_init(&g_lease.devices);
     wl_list_init(&g_lease.connectors);
     wl_list_init(&g_lease.leases);
+    wmwl_lease_host_reset(&g_lease.policy);
     g_lease.host = h;
     g_lease.ready = 1;
-    wl_global_create(h->display, &wp_drm_lease_device_v1_interface, 1, h, device_bind);
+    uint32_t version = wmwl_protocol_supported_version(LEASE_PROTO);
+    if (version == 0u) version = 1u;
+    wl_global_create(h->display, &wp_drm_lease_device_v1_interface, (int)version, h,
+                     device_bind);
 }
 
 void drm_lease_teardown(WmwlHost *h) {
@@ -377,8 +435,10 @@ void drm_lease_teardown(WmwlHost *h) {
  * on a machine with no leasable DRM connectors. */
 void drm_lease_test_offer(WmwlHost *h, uint32_t connector_id) {
     if (h == NULL || !g_lease.ready || g_lease.host != h) return;
-    if (g_lease.test_count >= LEASE_MAX_TEST_CONNECTORS) return;
-    LeaseConnectorInfo *info = &g_lease.test_conns[g_lease.test_count++];
+    int32_t slot = wmwl_lease_host_test_offer(
+        &g_lease.policy, LEASE_MAX_TEST_CONNECTORS);
+    if (slot < 0 || slot >= LEASE_MAX_TEST_CONNECTORS) return;
+    LeaseConnectorInfo *info = &g_lease.test_conns[slot];
     memset(info, 0, sizeof *info);
     info->id = connector_id;
     snprintf(info->name, sizeof info->name, "TEST-%u", connector_id);
