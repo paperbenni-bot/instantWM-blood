@@ -1,0 +1,1197 @@
+namespace instantwm
+
+// Image-capture transition model and direct regression tests. The finite
+// model projects one session/frame or one cursor session (mode 0/1/2) over
+// small fixed buffer/cursor patterns; source destruction, stop/reacquire,
+// frame completion/stale events and cursor enter/leave/motion are covered.
+// Live wl_resource identity, libwayland lifetimes, GL/EGL/dmabuf copies and
+// wire sends remain outside the model and are checked by native client tests.
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct ImageCaptureModelState {
+    pub prod: ImageCaptureState,
+    pub mode: u32,
+    pub invalid: bool,
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ImageCaptureAction {
+    SessionCreate(u32),
+    CursorCreate(u32),
+    SessionResourceDestroyed,
+    SessionStop,
+    SessionConstraints,
+    SessionCursorChanged,
+    SessionOutputChanged,
+    SessionOutputDisabled,
+    SourceDestroyed,
+    ToplevelGone(u32),
+    FrameCreate,
+    FrameDestroyed,
+    FrameBufferDestroyed,
+    FrameAttach(bool),
+    FrameDamage(bool),
+    FrameCapture(u32),
+    FrameCaptureComplete(bool),
+    CursorResourceDestroyed,
+    CursorGetSession,
+    CursorSyncInsideA,
+    CursorSyncInsideB,
+    CursorSyncHotspot,
+    CursorSyncOutside,
+    CursorSyncNoCursor,
+    CursorSyncNoArea,
+}
+
+@derive(std.Copy)
+pub struct ImageCaptureModel {}
+
+fn image_capture_model_session(
+    kind: u32, surface_id: u32, cursor_mode: u32,
+) -> ImageCaptureState {
+    let s = ImageCaptureState.empty()
+    s.kind = kind
+    s.surface_id = surface_id
+    s.cursor_mode = cursor_mode
+    s.alive = 1u32
+    s.has_resource = 1u32
+    s
+}
+
+fn image_capture_model_cursor(kind: u32, surface_id: u32) -> ImageCaptureState {
+    let s = ImageCaptureState.empty()
+    s.kind = kind
+    s.surface_id = surface_id
+    s.has_resource = 1u32
+    s
+}
+
+fn image_capture_model_capture_input(
+    pattern: u32,
+) -> (bool, i32, i32, ImageCaptureBuffer) {
+    let available = true
+    let tw = 320i32
+    let th = 240i32
+    let b = ImageCaptureBuffer.empty()
+    b.present = 1u32
+    b.kind = IMAGE_CAPTURE_BUF_SHM
+    b.pool_ready = 1u32
+    b.format = IMAGE_CAPTURE_SHM_XRGB8888
+    b.width = 320i32
+    b.height = 240i32
+    b.stride = 1280i32
+    b.offset = 0i32
+    b.pool_size = 307200i64
+    if pattern == 1u32 {
+        b.width = 8i32
+        b.height = 8i32
+        b.stride = 32i32
+        b.pool_size = 256i64
+    } else if pattern == 2u32 {
+        b.format = IMAGE_CAPTURE_SHM_ARGB8888
+    } else if pattern == 3u32 {
+        b.pool_size = 1024i64
+    } else if pattern == 4u32 {
+        b.kind = IMAGE_CAPTURE_BUF_DMABUF
+        b.format = IMAGE_CAPTURE_DRM_FORMAT_XRGB8888
+        b.nplanes = 1i32
+        b.plane_fd_ok = 1u32
+        b.plane_stride = 1280u32
+        b.dmabuf_ready = 1u32
+        b.dmabuf_supported = 1u32
+    } else if pattern == 5u32 {
+        b.kind = IMAGE_CAPTURE_BUF_DMABUF
+        b.format = IMAGE_CAPTURE_DRM_FORMAT_XRGB8888
+        b.nplanes = 2i32
+        b.plane_fd_ok = 1u32
+        b.plane_stride = 1280u32
+        b.dmabuf_ready = 1u32
+        b.dmabuf_supported = 1u32
+    } else if pattern == 6u32 {
+        available = false
+    } else if pattern == 7u32 {
+        b.present = 0u32
+    } else if pattern == 8u32 {
+        b.kind = IMAGE_CAPTURE_BUF_DMABUF
+        b.format = IMAGE_CAPTURE_DRM_FORMAT_ARGB8888
+        b.nplanes = 1i32
+        b.plane_fd_ok = 1u32
+        b.plane_stride = 1280u32
+        b.dmabuf_ready = 1u32
+        b.dmabuf_supported = 1u32
+    } else if pattern == 9u32 {
+        b.stride = 100i32
+    }
+    (available, tw, th, b)
+}
+
+fn image_capture_model_copy_kind(cursor_mode: u32, pattern: u32) -> u32 {
+    if pattern == 0u32 {
+        return if cursor_mode == 0u32 {
+            IMAGE_CAPTURE_COPY_SHM
+        } else {
+            IMAGE_CAPTURE_COPY_INVALID
+        }
+    }
+    if pattern == 2u32 {
+        return if cursor_mode != 0u32 {
+            IMAGE_CAPTURE_COPY_SHM
+        } else {
+            IMAGE_CAPTURE_COPY_INVALID
+        }
+    }
+    if pattern == 4u32 {
+        return if cursor_mode == 0u32 {
+            IMAGE_CAPTURE_COPY_DMABUF
+        } else {
+            IMAGE_CAPTURE_COPY_INVALID
+        }
+    }
+    if pattern == 8u32 { return IMAGE_CAPTURE_COPY_DMABUF }
+    IMAGE_CAPTURE_COPY_INVALID
+}
+
+fn image_capture_model_cursor_step(
+    before: ImageCaptureState,
+    target_available: bool, tx: i32, ty: i32, tw: i32, th: i32,
+    cursor_available: bool, cw: i32, ch: i32, hx: i32, hy: i32,
+    px: i32, py: i32,
+) -> (ImageCaptureState, u32) {
+    if before.has_resource == 0u32 { return (before, IMAGE_CAPTURE_ACT_NONE) }
+    let expected = before
+    let have_cursor = target_available && cursor_available
+        && tw > 0i32 && th > 0i32 && cw > 0i32 && ch > 0i32
+    if !have_cursor {
+        if before.cursor_entered == 0u32 {
+            return (expected, IMAGE_CAPTURE_ACT_NONE)
+        }
+        expected.cursor_entered = 0u32
+        expected.cursor_sent_position = 0u32
+        expected.cursor_sent_hotspot = 0u32
+        return (expected, IMAGE_CAPTURE_ACT_CURSOR_LEAVE)
+    }
+    let ix = px - hx
+    let iy = py - hy
+    let intersects = ix < tx + tw && ix + cw > tx && iy < ty + th && iy + ch > ty
+    if !intersects {
+        if before.cursor_entered == 0u32 {
+            return (expected, IMAGE_CAPTURE_ACT_NONE)
+        }
+        expected.cursor_entered = 0u32
+        expected.cursor_sent_position = 0u32
+        expected.cursor_sent_hotspot = 0u32
+        return (expected, IMAGE_CAPTURE_ACT_CURSOR_LEAVE)
+    }
+    let actions = IMAGE_CAPTURE_ACT_NONE
+    if expected.cursor_entered == 0u32 {
+        expected.cursor_entered = 1u32
+        expected.cursor_sent_position = 0u32
+        expected.cursor_sent_hotspot = 0u32
+        actions = actions | IMAGE_CAPTURE_ACT_CURSOR_ENTER
+    }
+    let pos_x = px - tx
+    let pos_y = py - ty
+    if expected.cursor_sent_position == 0u32
+        || expected.cursor_last_x != pos_x || expected.cursor_last_y != pos_y {
+        expected.cursor_last_x = pos_x
+        expected.cursor_last_y = pos_y
+        expected.cursor_sent_position = 1u32
+        actions = actions | IMAGE_CAPTURE_ACT_CURSOR_POSITION
+    }
+    if expected.cursor_sent_hotspot == 0u32
+        || expected.cursor_last_hot_x != hx || expected.cursor_last_hot_y != hy {
+        expected.cursor_last_hot_x = hx
+        expected.cursor_last_hot_y = hy
+        expected.cursor_sent_hotspot = 1u32
+        actions = actions | IMAGE_CAPTURE_ACT_CURSOR_HOTSPOT
+    }
+    (expected, actions)
+}
+
+impl verify.Model<ImageCaptureModelState, ImageCaptureAction> for ImageCaptureModel {
+    fn init(_model: Self, mut out: Vec<ImageCaptureModelState>) {
+        out.push(ImageCaptureModelState {
+            prod: ImageCaptureState.empty(),
+            mode: 0u32,
+            invalid: false,
+        })
+    }
+
+    fn actions(_model: Self, state: ImageCaptureModelState, mut out: Vec<ImageCaptureAction>) {
+        for pattern in 0u32..6u32 {
+            out.push(ImageCaptureAction.SessionCreate(pattern))
+        }
+        for pattern in 0u32..3u32 {
+            out.push(ImageCaptureAction.CursorCreate(pattern))
+        }
+        if state.mode == 1u32 {
+            out.push(ImageCaptureAction.SessionResourceDestroyed)
+            out.push(ImageCaptureAction.SessionStop)
+            out.push(ImageCaptureAction.SessionConstraints)
+            out.push(ImageCaptureAction.SessionCursorChanged)
+            out.push(ImageCaptureAction.SessionOutputChanged)
+            out.push(ImageCaptureAction.SessionOutputDisabled)
+            out.push(ImageCaptureAction.SourceDestroyed)
+            out.push(ImageCaptureAction.ToplevelGone(0u32))
+            out.push(ImageCaptureAction.ToplevelGone(1u32))
+            out.push(ImageCaptureAction.ToplevelGone(2u32))
+            out.push(ImageCaptureAction.FrameCreate)
+            out.push(ImageCaptureAction.FrameDestroyed)
+            out.push(ImageCaptureAction.FrameBufferDestroyed)
+            out.push(ImageCaptureAction.FrameAttach(true))
+            out.push(ImageCaptureAction.FrameAttach(false))
+            out.push(ImageCaptureAction.FrameDamage(true))
+            out.push(ImageCaptureAction.FrameDamage(false))
+            for pattern in 0u32..10u32 {
+                out.push(ImageCaptureAction.FrameCapture(pattern))
+            }
+            out.push(ImageCaptureAction.FrameCaptureComplete(true))
+            out.push(ImageCaptureAction.FrameCaptureComplete(false))
+        } else if state.mode == 2u32 {
+            out.push(ImageCaptureAction.CursorResourceDestroyed)
+            out.push(ImageCaptureAction.CursorGetSession)
+            out.push(ImageCaptureAction.CursorSyncInsideA)
+            out.push(ImageCaptureAction.CursorSyncInsideB)
+            out.push(ImageCaptureAction.CursorSyncHotspot)
+            out.push(ImageCaptureAction.CursorSyncOutside)
+            out.push(ImageCaptureAction.CursorSyncNoCursor)
+            out.push(ImageCaptureAction.CursorSyncNoArea)
+        }
+    }
+
+    fn step(
+        _model: Self, state: ImageCaptureModelState, action: ImageCaptureAction,
+    ) -> Option<ImageCaptureModelState> {
+        let before = state.prod
+        let expected = before
+        let expected_mode = state.mode
+        let expected_action = IMAGE_CAPTURE_ACT_NONE
+        let event = match action {
+            .SessionCreate(pattern) => {
+                if pattern == 0u32 {
+                    let fresh = image_capture_model_session(
+                        IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 0u32,
+                    )
+                    expected = fresh
+                    expected_mode = 1u32
+                    expected_action = IMAGE_CAPTURE_ACT_SESSION_CREATED
+                    ImageCaptureEvent.SessionCreate(
+                        true, IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 0u32, 0u32,
+                    )
+                } else if pattern == 1u32 {
+                    let fresh = image_capture_model_session(
+                        IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 1u32,
+                    )
+                    expected = fresh
+                    expected_mode = 1u32
+                    expected_action = IMAGE_CAPTURE_ACT_SESSION_CREATED
+                    ImageCaptureEvent.SessionCreate(
+                        true, IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 0u32, 1u32,
+                    )
+                } else if pattern == 2u32 {
+                    let fresh = image_capture_model_session(
+                        IMAGE_CAPTURE_SRC_TOPLEVEL, 1u32, 0u32,
+                    )
+                    expected = fresh
+                    expected_mode = 1u32
+                    expected_action = IMAGE_CAPTURE_ACT_SESSION_CREATED
+                    ImageCaptureEvent.SessionCreate(
+                        true, IMAGE_CAPTURE_SRC_TOPLEVEL, 1u32, 0u32, 0u32,
+                    )
+                } else if pattern == 3u32 {
+                    let fresh = image_capture_model_session(
+                        IMAGE_CAPTURE_SRC_TOPLEVEL, 2u32, 0u32,
+                    )
+                    expected = fresh
+                    expected_mode = 1u32
+                    expected_action = IMAGE_CAPTURE_ACT_SESSION_CREATED
+                    ImageCaptureEvent.SessionCreate(
+                        true, IMAGE_CAPTURE_SRC_TOPLEVEL, 2u32, 0u32, 0u32,
+                    )
+                } else if pattern == 4u32 {
+                    expected_action = IMAGE_CAPTURE_ACT_ERROR_INVALID_OPTION
+                    ImageCaptureEvent.SessionCreate(
+                        true, IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 2u32, 0u32,
+                    )
+                } else {
+                    ImageCaptureEvent.SessionCreate(
+                        false, IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 0u32, 0u32,
+                    )
+                }
+            },
+            .CursorCreate(pattern) => {
+                if pattern == 0u32 {
+                    let fresh = image_capture_model_cursor(IMAGE_CAPTURE_SRC_OUTPUT, 0u32)
+                    expected = fresh
+                    expected_mode = 2u32
+                    expected_action = IMAGE_CAPTURE_ACT_CURSOR_CREATED
+                    ImageCaptureEvent.CursorCreate(
+                        true, IMAGE_CAPTURE_SRC_OUTPUT, 0u32,
+                    )
+                } else if pattern == 1u32 {
+                    let fresh = image_capture_model_cursor(IMAGE_CAPTURE_SRC_TOPLEVEL, 1u32)
+                    expected = fresh
+                    expected_mode = 2u32
+                    expected_action = IMAGE_CAPTURE_ACT_CURSOR_CREATED
+                    ImageCaptureEvent.CursorCreate(
+                        true, IMAGE_CAPTURE_SRC_TOPLEVEL, 1u32,
+                    )
+                } else {
+                    ImageCaptureEvent.CursorCreate(
+                        false, IMAGE_CAPTURE_SRC_OUTPUT, 0u32,
+                    )
+                }
+            },
+            .SessionResourceDestroyed => {
+                expected.has_resource = 0u32
+                ImageCaptureEvent.SessionResourceDestroyed
+            },
+            .SessionStop => {
+                if before.alive != 0u32 {
+                    expected.alive = 0u32
+                    if before.has_resource != 0u32 && before.stopped_sent == 0u32 {
+                        expected.stopped_sent = 1u32
+                        expected_action = IMAGE_CAPTURE_ACT_SEND_STOPPED
+                    }
+                }
+                ImageCaptureEvent.SessionStop
+            },
+            .SessionConstraints => {
+                if before.has_resource != 0u32 {
+                    expected.constraints_sent = 1u32
+                    if before.alive != 0u32 {
+                        expected.constraint_w = 320i32
+                        expected.constraint_h = 240i32
+                    } else {
+                        expected.constraint_w = 1i32
+                        expected.constraint_h = 1i32
+                    }
+                    expected_action = IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS
+                }
+                ImageCaptureEvent.SessionConstraints(true, 320i32, 240i32)
+            },
+            .SessionCursorChanged => {
+                if before.cursor_mode != 0u32 && before.has_resource != 0u32
+                    && before.alive != 0u32
+                    && (before.constraints_sent == 0u32
+                        || before.constraint_w != 8i32 || before.constraint_h != 8i32) {
+                    expected.constraints_sent = 1u32
+                    expected.constraint_w = 8i32
+                    expected.constraint_h = 8i32
+                    expected_action = IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS
+                }
+                ImageCaptureEvent.SessionCursorChanged(true, 8i32, 8i32)
+            },
+            .SessionOutputChanged => {
+                let eligible = before.kind == IMAGE_CAPTURE_SRC_OUTPUT
+                    && before.cursor_mode == 0u32 && before.has_resource != 0u32
+                    && before.alive != 0u32
+                if eligible
+                    && (before.constraints_sent == 0u32
+                        || before.constraint_w != 320i32 || before.constraint_h != 240i32) {
+                    expected.constraints_sent = 1u32
+                    expected.constraint_w = 320i32
+                    expected.constraint_h = 240i32
+                    expected_action = IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS
+                }
+                ImageCaptureEvent.SessionOutputChanged(true, 320i32, 240i32)
+            },
+            .SessionOutputDisabled => {
+                let eligible = before.kind == IMAGE_CAPTURE_SRC_OUTPUT
+                    && before.cursor_mode == 0u32 && before.has_resource != 0u32
+                    && before.alive != 0u32
+                if eligible
+                    && (before.constraints_sent == 0u32
+                        || before.constraint_w != 320i32 || before.constraint_h != 240i32) {
+                    expected.constraints_sent = 1u32
+                    expected.constraint_w = 1i32
+                    expected.constraint_h = 1i32
+                    expected_action = IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS
+                }
+                ImageCaptureEvent.SessionOutputChanged(false, 320i32, 240i32)
+            },
+            .SourceDestroyed => ImageCaptureEvent.SourceDestroyed,
+            .ToplevelGone(surface_id) => {
+                if surface_id != 0u32 && before.kind == IMAGE_CAPTURE_SRC_TOPLEVEL
+                    && before.surface_id == surface_id && before.alive != 0u32 {
+                    expected.alive = 0u32
+                    if before.has_resource != 0u32 && before.stopped_sent == 0u32 {
+                        expected.stopped_sent = 1u32
+                        expected_action = IMAGE_CAPTURE_ACT_SEND_STOPPED
+                    }
+                }
+                ImageCaptureEvent.ToplevelGone(surface_id)
+            },
+            .FrameCreate => {
+                if before.frame_exists != 0u32 {
+                    expected_action = IMAGE_CAPTURE_ACT_ERROR_DUPLICATE_FRAME
+                } else {
+                    expected.frame_exists = 1u32
+                    expected.frame_captured = 0u32
+                    expected.frame_has_buffer = 0u32
+                    expected.frame_result = IMAGE_CAPTURE_RESULT_NONE
+                    expected_action = IMAGE_CAPTURE_ACT_FRAME_CREATED
+                }
+                ImageCaptureEvent.FrameCreate
+            },
+            .FrameDestroyed => {
+                if before.frame_exists != 0u32 {
+                    expected.frame_exists = 0u32
+                    expected.frame_captured = 0u32
+                    expected.frame_has_buffer = 0u32
+                    expected.frame_result = IMAGE_CAPTURE_RESULT_NONE
+                }
+                ImageCaptureEvent.FrameDestroyed
+            },
+            .FrameBufferDestroyed => {
+                if before.frame_exists != 0u32 && before.frame_has_buffer != 0u32 {
+                    expected.frame_has_buffer = 0u32
+                }
+                ImageCaptureEvent.FrameBufferDestroyed
+            },
+            .FrameAttach(has_buffer) => {
+                if before.frame_exists != 0u32 {
+                    if before.frame_captured != 0u32 {
+                        expected_action = IMAGE_CAPTURE_ACT_ERROR_ALREADY_CAPTURED
+                    } else {
+                        expected.frame_has_buffer = if has_buffer { 1u32 } else { 0u32 }
+                        expected_action = IMAGE_CAPTURE_ACT_FRAME_ATTACHED
+                    }
+                }
+                ImageCaptureEvent.FrameAttach(if has_buffer { 1u32 } else { 0u32 })
+            },
+            .FrameDamage(valid) => {
+                if before.frame_exists != 0u32 {
+                    if before.frame_captured != 0u32 {
+                        expected_action = IMAGE_CAPTURE_ACT_ERROR_ALREADY_CAPTURED
+                    } else if !valid {
+                        expected_action = IMAGE_CAPTURE_ACT_ERROR_INVALID_DAMAGE
+                    }
+                }
+                if valid {
+                    ImageCaptureEvent.FrameDamage(0i32, 0i32, 320i32, 240i32)
+                } else {
+                    ImageCaptureEvent.FrameDamage(-1i32, 0i32, 1i32, 1i32)
+                }
+            },
+            .FrameCapture(pattern) => {
+                let (available, tw, th, buffer) =
+                    image_capture_model_capture_input(pattern)
+                if before.frame_exists == 0u32 {
+                    // stale frame request
+                } else if before.frame_captured != 0u32 {
+                    expected_action = IMAGE_CAPTURE_ACT_ERROR_ALREADY_CAPTURED
+                } else if before.frame_has_buffer == 0u32 {
+                    expected_action = IMAGE_CAPTURE_ACT_ERROR_NO_BUFFER
+                } else {
+                    expected.frame_captured = 1u32
+                    if before.alive == 0u32 {
+                        expected.frame_result = IMAGE_CAPTURE_RESULT_FAILED
+                        expected_action = IMAGE_CAPTURE_ACT_FAIL_STOPPED
+                    } else if !available || tw <= 0i32 || th <= 0i32 {
+                        expected.alive = 0u32
+                        expected.frame_result = IMAGE_CAPTURE_RESULT_FAILED
+                        expected_action = IMAGE_CAPTURE_ACT_FAIL_STOPPED
+                        if before.has_resource != 0u32 && before.stopped_sent == 0u32 {
+                            expected.stopped_sent = 1u32
+                            expected_action = expected_action
+                                | IMAGE_CAPTURE_ACT_SEND_STOPPED
+                        }
+                    } else if image_capture_model_copy_kind(
+                        before.cursor_mode, pattern,
+                    ) == IMAGE_CAPTURE_COPY_INVALID {
+                        expected.frame_result = IMAGE_CAPTURE_RESULT_FAILED
+                        expected_action = IMAGE_CAPTURE_ACT_FAIL_BUFFER_CONSTRAINTS
+                    } else {
+                        expected.frame_result = IMAGE_CAPTURE_RESULT_PENDING
+                        if pattern == 0u32 || pattern == 2u32 {
+                            expected_action = IMAGE_CAPTURE_ACT_COPY_SHM
+                        } else {
+                            expected_action = IMAGE_CAPTURE_ACT_COPY_DMABUF
+                        }
+                    }
+                }
+                ImageCaptureEvent.FrameCapture(available, tw, th, buffer)
+            },
+            .FrameCaptureComplete(ok) => {
+                if before.frame_exists != 0u32 && before.frame_captured != 0u32
+                    && before.frame_result == IMAGE_CAPTURE_RESULT_PENDING {
+                    if ok {
+                        expected.frame_result = IMAGE_CAPTURE_RESULT_READY
+                        expected_action = IMAGE_CAPTURE_ACT_SEND_READY
+                    } else {
+                        expected.frame_result = IMAGE_CAPTURE_RESULT_FAILED
+                        expected_action = IMAGE_CAPTURE_ACT_FAIL_UNKNOWN
+                    }
+                }
+                ImageCaptureEvent.FrameCaptureComplete(ok)
+            },
+            .CursorResourceDestroyed => {
+                expected.has_resource = 0u32
+                ImageCaptureEvent.CursorResourceDestroyed
+            },
+            .CursorGetSession => {
+                if before.has_resource != 0u32 {
+                    if before.cursor_session_created != 0u32 {
+                        expected_action = IMAGE_CAPTURE_ACT_ERROR_DUPLICATE_SESSION
+                    } else {
+                        expected.cursor_session_created = 1u32
+                        expected_action = IMAGE_CAPTURE_ACT_CURSOR_CREATE_SESSION
+                    }
+                }
+                ImageCaptureEvent.CursorGetSession
+            },
+            .CursorSyncInsideA => {
+                let (next, actions) = image_capture_model_cursor_step(
+                    before, true, 0i32, 0i32, 80i32, 60i32,
+                    true, 8i32, 8i32, 2i32, 3i32, 20i32, 30i32,
+                )
+                expected = next
+                expected_action = actions
+                ImageCaptureEvent.CursorSync(
+                    true, 0i32, 0i32, 80i32, 60i32,
+                    true, 8i32, 8i32, 2i32, 3i32, 20i32, 30i32,
+                )
+            },
+            .CursorSyncInsideB => {
+                let (next, actions) = image_capture_model_cursor_step(
+                    before, true, 0i32, 0i32, 80i32, 60i32,
+                    true, 8i32, 8i32, 2i32, 3i32, 30i32, 40i32,
+                )
+                expected = next
+                expected_action = actions
+                ImageCaptureEvent.CursorSync(
+                    true, 0i32, 0i32, 80i32, 60i32,
+                    true, 8i32, 8i32, 2i32, 3i32, 30i32, 40i32,
+                )
+            },
+            .CursorSyncHotspot => {
+                let (next, actions) = image_capture_model_cursor_step(
+                    before, true, 0i32, 0i32, 80i32, 60i32,
+                    true, 8i32, 8i32, 1i32, 1i32, 20i32, 30i32,
+                )
+                expected = next
+                expected_action = actions
+                ImageCaptureEvent.CursorSync(
+                    true, 0i32, 0i32, 80i32, 60i32,
+                    true, 8i32, 8i32, 1i32, 1i32, 20i32, 30i32,
+                )
+            },
+            .CursorSyncOutside => {
+                let (next, actions) = image_capture_model_cursor_step(
+                    before, true, 0i32, 0i32, 80i32, 60i32,
+                    true, 8i32, 8i32, 2i32, 3i32, -100i32, -100i32,
+                )
+                expected = next
+                expected_action = actions
+                ImageCaptureEvent.CursorSync(
+                    true, 0i32, 0i32, 80i32, 60i32,
+                    true, 8i32, 8i32, 2i32, 3i32, -100i32, -100i32,
+                )
+            },
+            .CursorSyncNoCursor => {
+                let (next, actions) = image_capture_model_cursor_step(
+                    before, true, 0i32, 0i32, 80i32, 60i32,
+                    false, 0i32, 0i32, 0i32, 0i32, 20i32, 30i32,
+                )
+                expected = next
+                expected_action = actions
+                ImageCaptureEvent.CursorSync(
+                    true, 0i32, 0i32, 80i32, 60i32,
+                    false, 0i32, 0i32, 0i32, 0i32, 20i32, 30i32,
+                )
+            },
+            .CursorSyncNoArea => {
+                let (next, actions) = image_capture_model_cursor_step(
+                    before, false, 0i32, 0i32, 0i32, 0i32,
+                    false, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+                )
+                expected = next
+                expected_action = actions
+                ImageCaptureEvent.CursorSync(
+                    false, 0i32, 0i32, 0i32, 0i32,
+                    false, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+                )
+            },
+        }
+        let (actual_next, actual_action) = image_capture_transition(before, event)
+        let mismatch = actual_next != expected || actual_action != expected_action
+        .Some(ImageCaptureModelState {
+            prod: expected,
+            mode: expected_mode,
+            invalid: state.invalid || mismatch,
+        })
+    }
+
+    fn check(
+        _model: Self, state: ImageCaptureModelState, mut broken: Vec<verify.FailureId>,
+    ) {
+        let p = state.prod
+        let frame_bad = (p.frame_exists == 0u32
+                && (p.frame_captured != 0u32 || p.frame_has_buffer != 0u32
+                    || p.frame_result != IMAGE_CAPTURE_RESULT_NONE))
+            || (p.frame_captured == 0u32 && p.frame_result != IMAGE_CAPTURE_RESULT_NONE)
+            || (p.frame_result == IMAGE_CAPTURE_RESULT_PENDING && p.frame_captured == 0u32)
+        let cursor_bad = (p.cursor_entered == 0u32
+                && (p.cursor_sent_position != 0u32 || p.cursor_sent_hotspot != 0u32))
+            || (p.stopped_sent != 0u32 && p.alive != 0u32)
+        if state.invalid || frame_bad || cursor_bad || state.mode > 2u32 {
+            broken.push(verify.FailureId.invariant(
+                "image_capture", verify.FailureKind.Custom("session-frame-cursor-state"),
+            ))
+        }
+    }
+}
+
+test "image capture session frame and cursor model matches independent expectations" {
+    let spec = verify.spec<ImageCaptureModel, ImageCaptureModelState, ImageCaptureAction>(
+        ImageCaptureModel {},
+    )
+    let space = spec.explore(.{ name: "image_capture_lifecycle" })
+    assert space.is_exhausted() && space.states_len() == 561u64
+}
+
+test "image capture session create constraints stop and source lifecycle" {
+    let s0 = ImageCaptureState.empty()
+    // Invalid options win even without a live source; a null/no source
+    // otherwise leaves the manager inert.
+    let (s1, a1) = image_capture_transition(
+        s0, ImageCaptureEvent.SessionCreate(true, IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 2u32, 0u32),
+    )
+    assert s1 == s0 && a1 == IMAGE_CAPTURE_ACT_ERROR_INVALID_OPTION
+    let (s2, a2) = image_capture_transition(
+        s0, ImageCaptureEvent.SessionCreate(false, IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 0u32, 0u32),
+    )
+    assert s2 == s0 && a2 == IMAGE_CAPTURE_ACT_NONE
+
+    let (s3, a3) = image_capture_transition(
+        s0, ImageCaptureEvent.SessionCreate(
+            true, IMAGE_CAPTURE_SRC_TOPLEVEL, 7u32, IMAGE_CAPTURE_OPTION_PAINT_CURSORS, 0u32,
+        ),
+    )
+    assert a3 == IMAGE_CAPTURE_ACT_SESSION_CREATED
+    assert s3.kind == IMAGE_CAPTURE_SRC_TOPLEVEL && s3.surface_id == 7u32
+    assert s3.options == IMAGE_CAPTURE_OPTION_PAINT_CURSORS
+    assert s3.alive == 1u32 && s3.has_resource == 1u32 && s3.stopped_sent == 0u32
+    assert s3.constraints_sent == 0u32 && s3.frame_exists == 0u32
+
+    let (s4, a4) = image_capture_transition(
+        s3, ImageCaptureEvent.SessionConstraints(true, 320i32, 240i32),
+    )
+    assert a4 == IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS
+    assert s4.constraints_sent == 1u32
+    assert s4.constraint_w == 320i32 && s4.constraint_h == 240i32
+    let (s5, a5) = image_capture_transition(
+        s4, ImageCaptureEvent.SessionConstraints(false, 320i32, 240i32),
+    )
+    assert a5 == IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS
+    assert s5.constraint_w == 1i32 && s5.constraint_h == 1i32
+
+    // Destroying the client source object does not detach the bound session.
+    let (s6, a6) = image_capture_transition(s5, ImageCaptureEvent.SourceDestroyed)
+    assert s6 == s5 && a6 == IMAGE_CAPTURE_ACT_NONE
+    // A different toplevel id does not stop this session.
+    let (s7, a7) = image_capture_transition(s6, ImageCaptureEvent.ToplevelGone(9u32))
+    assert s7 == s6 && a7 == IMAGE_CAPTURE_ACT_NONE
+    // The matching toplevel id stops once and emits stopped once.
+    let (s8, a8) = image_capture_transition(s7, ImageCaptureEvent.ToplevelGone(7u32))
+    assert a8 == IMAGE_CAPTURE_ACT_SEND_STOPPED
+    assert s8.alive == 0u32 && s8.stopped_sent == 1u32
+    let (s9, a9) = image_capture_transition(s8, ImageCaptureEvent.SessionStop)
+    assert s9 == s8 && a9 == IMAGE_CAPTURE_ACT_NONE
+    let (s10, a10) = image_capture_transition(s9, ImageCaptureEvent.ToplevelGone(7u32))
+    assert s10 == s9 && a10 == IMAGE_CAPTURE_ACT_NONE
+    let (s11, a11) = image_capture_transition(s10, ImageCaptureEvent.SessionConstraints(true, 10i32, 20i32))
+    assert a11 == IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS
+    assert s11.constraint_w == 1i32 && s11.constraint_h == 1i32
+
+    // Stopping after the session resource is gone cannot send to it.
+    let (t1, _) = image_capture_transition(
+        s0, ImageCaptureEvent.SessionCreate(true, IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 0u32, 0u32),
+    )
+    let (t2, at2) = image_capture_transition(t1, ImageCaptureEvent.SessionResourceDestroyed)
+    assert at2 == IMAGE_CAPTURE_ACT_NONE && t2.has_resource == 0u32 && t2.alive == 1u32
+    let (t3, at3) = image_capture_transition(t2, ImageCaptureEvent.SessionStop)
+    assert at3 == IMAGE_CAPTURE_ACT_NONE
+    assert t3.alive == 0u32 && t3.stopped_sent == 0u32
+
+    // A fresh session re-acquires the source after a stop.
+    let (r1, ar1) = image_capture_transition(
+        t3, ImageCaptureEvent.SessionCreate(true, IMAGE_CAPTURE_SRC_TOPLEVEL, 8u32, 0u32, 0u32),
+    )
+    assert ar1 == IMAGE_CAPTURE_ACT_SESSION_CREATED
+    assert r1.alive == 1u32 && r1.stopped_sent == 0u32 && r1.surface_id == 8u32
+    let (r2, ar2) = image_capture_transition(r1, ImageCaptureEvent.ToplevelGone(8u32))
+    assert ar2 == IMAGE_CAPTURE_ACT_SEND_STOPPED && r2.alive == 0u32
+}
+
+test "image capture constraint refresh respects source mode and repeats" {
+    let base = ImageCaptureState.empty()
+    let (output, _) = image_capture_transition(
+        base, ImageCaptureEvent.SessionCreate(true, IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 0u32, 0u32),
+    )
+    let (out1, a1) = image_capture_transition(
+        output, ImageCaptureEvent.SessionOutputChanged(true, 320i32, 240i32),
+    )
+    assert a1 == IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS
+    assert out1.constraint_w == 320i32 && out1.constraint_h == 240i32
+    let (out2, a2) = image_capture_transition(
+        out1, ImageCaptureEvent.SessionOutputChanged(true, 320i32, 240i32),
+    )
+    assert out2 == out1 && a2 == IMAGE_CAPTURE_ACT_NONE
+    // Disabled output still compares the raw output extent; when the stored
+    // constraint is not that raw size the refresh falls back to 1x1.
+    let (out3, a3) = image_capture_transition(
+        output, ImageCaptureEvent.SessionOutputChanged(false, 320i32, 240i32),
+    )
+    assert a3 == IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS
+    assert out3.constraint_w == 1i32 && out3.constraint_h == 1i32
+    let (out3b, a3b) = image_capture_transition(
+        out3, ImageCaptureEvent.SessionOutputChanged(false, 320i32, 240i32),
+    )
+    assert a3b == IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS
+    assert out3b.constraint_w == 1i32 && out3b.constraint_h == 1i32
+    let (out3c, a3c) = image_capture_transition(
+        out1, ImageCaptureEvent.SessionOutputChanged(false, 320i32, 240i32),
+    )
+    assert out3c == out1 && a3c == IMAGE_CAPTURE_ACT_NONE
+    let (out4, a4) = image_capture_transition(
+        out1, ImageCaptureEvent.SessionOutputChanged(true, 200i32, 150i32),
+    )
+    assert a4 == IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS
+    assert out4.constraint_w == 200i32 && out4.constraint_h == 150i32
+    // Cursor-mode and non-output sessions ignore output refresh.
+    let (out5, a5) = image_capture_transition(
+        output, ImageCaptureEvent.SessionCursorChanged(true, 8i32, 8i32),
+    )
+    assert out5 == output && a5 == IMAGE_CAPTURE_ACT_NONE
+
+    let (pointer, _) = image_capture_transition(
+        base, ImageCaptureEvent.SessionCreate(true, IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 0u32, 1u32),
+    )
+    let (p1, ap1) = image_capture_transition(
+        pointer, ImageCaptureEvent.SessionCursorChanged(true, 8i32, 8i32),
+    )
+    assert ap1 == IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS
+    assert p1.constraint_w == 8i32 && p1.constraint_h == 8i32
+    let (p2, ap2) = image_capture_transition(
+        p1, ImageCaptureEvent.SessionCursorChanged(true, 8i32, 8i32),
+    )
+    assert p2 == p1 && ap2 == IMAGE_CAPTURE_ACT_NONE
+    let (p3, ap3) = image_capture_transition(
+        p1, ImageCaptureEvent.SessionCursorChanged(true, 12i32, 12i32),
+    )
+    assert ap3 == IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS
+    assert p3.constraint_w == 12i32 && p3.constraint_h == 12i32
+    let (p4, ap4) = image_capture_transition(
+        p1, ImageCaptureEvent.SessionCursorChanged(false, 12i32, 12i32),
+    )
+    assert p4 == p1 && ap4 == IMAGE_CAPTURE_ACT_NONE
+    let (p5, ap5) = image_capture_transition(
+        p1, ImageCaptureEvent.SessionOutputChanged(true, 320i32, 240i32),
+    )
+    assert p5 == p1 && ap5 == IMAGE_CAPTURE_ACT_NONE
+}
+
+test "image capture buffer classification validates shm dmabuf and cursor formats" {
+    let session = image_capture_model_session(IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 0u32)
+    let pointer = image_capture_model_session(IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 1u32)
+    let (_, tw, th, good_shm) = image_capture_model_capture_input(0u32)
+    assert image_capture_buffer_copy_kind(session, tw, th, good_shm)
+        == IMAGE_CAPTURE_COPY_SHM
+    assert image_capture_buffer_copy_kind(pointer, tw, th, good_shm)
+        == IMAGE_CAPTURE_COPY_INVALID
+    let (_, tw, th, good_argb_shm) = image_capture_model_capture_input(2u32)
+    assert image_capture_buffer_copy_kind(session, tw, th, good_argb_shm)
+        == IMAGE_CAPTURE_COPY_INVALID
+    assert image_capture_buffer_copy_kind(pointer, tw, th, good_argb_shm)
+        == IMAGE_CAPTURE_COPY_SHM
+    let (_, tw, th, good_dma) = image_capture_model_capture_input(4u32)
+    assert image_capture_buffer_copy_kind(session, tw, th, good_dma)
+        == IMAGE_CAPTURE_COPY_DMABUF
+    assert image_capture_buffer_copy_kind(pointer, tw, th, good_dma)
+        == IMAGE_CAPTURE_COPY_INVALID
+    let (_, tw, th, good_argb_dma) = image_capture_model_capture_input(8u32)
+    assert image_capture_buffer_copy_kind(session, tw, th, good_argb_dma)
+        == IMAGE_CAPTURE_COPY_DMABUF
+    assert image_capture_buffer_copy_kind(pointer, tw, th, good_argb_dma)
+        == IMAGE_CAPTURE_COPY_DMABUF
+
+    let (_, tw, th, wrong_size) = image_capture_model_capture_input(1u32)
+    assert image_capture_buffer_copy_kind(session, tw, th, wrong_size)
+        == IMAGE_CAPTURE_COPY_INVALID
+    let (_, tw, th, small_pool) = image_capture_model_capture_input(3u32)
+    assert image_capture_buffer_copy_kind(session, tw, th, small_pool)
+        == IMAGE_CAPTURE_COPY_INVALID
+    let (_, tw, th, bad_planes) = image_capture_model_capture_input(5u32)
+    assert image_capture_buffer_copy_kind(session, tw, th, bad_planes)
+        == IMAGE_CAPTURE_COPY_INVALID
+    let (_, tw, th, no_present) = image_capture_model_capture_input(7u32)
+    assert image_capture_buffer_copy_kind(session, tw, th, no_present)
+        == IMAGE_CAPTURE_COPY_INVALID
+    let (_, tw, th, short_stride) = image_capture_model_capture_input(9u32)
+    assert image_capture_buffer_copy_kind(session, tw, th, short_stride)
+        == IMAGE_CAPTURE_COPY_INVALID
+
+    // Individual dmabuf predicates are all required.
+    let bad_fd = good_dma
+    bad_fd.plane_fd_ok = 0u32
+    assert image_capture_buffer_copy_kind(session, tw, th, bad_fd)
+        == IMAGE_CAPTURE_COPY_INVALID
+    let bad_import = good_dma
+    bad_import.dmabuf_ready = 0u32
+    assert image_capture_buffer_copy_kind(session, tw, th, bad_import)
+        == IMAGE_CAPTURE_COPY_INVALID
+    let bad_modifier = good_dma
+    bad_modifier.dmabuf_supported = 0u32
+    assert image_capture_buffer_copy_kind(session, tw, th, bad_modifier)
+        == IMAGE_CAPTURE_COPY_INVALID
+    let neg_offset = good_shm
+    neg_offset.offset = -1i32
+    assert image_capture_buffer_copy_kind(session, tw, th, neg_offset)
+        == IMAGE_CAPTURE_COPY_INVALID
+    let no_pool = good_shm
+    no_pool.pool_ready = 0u32
+    assert image_capture_buffer_copy_kind(session, tw, th, no_pool)
+        == IMAGE_CAPTURE_COPY_INVALID
+    assert image_capture_buffer_copy_kind(session, 0i32, 0i32, good_shm)
+        == IMAGE_CAPTURE_COPY_INVALID
+
+    // Eight nc formats are advertised for frames; cursor captures only the
+    // four alpha-capable formats.
+    let all_formats: [u32; 8] = [
+        IMAGE_CAPTURE_DRM_FORMAT_XRGB8888, IMAGE_CAPTURE_DRM_FORMAT_XBGR8888,
+        IMAGE_CAPTURE_DRM_FORMAT_RGBX8888, IMAGE_CAPTURE_DRM_FORMAT_BGRX8888,
+        IMAGE_CAPTURE_DRM_FORMAT_ARGB8888, IMAGE_CAPTURE_DRM_FORMAT_ABGR8888,
+        IMAGE_CAPTURE_DRM_FORMAT_RGBA8888, IMAGE_CAPTURE_DRM_FORMAT_BGRA8888,
+    ]
+    let i = 0u64
+    while i < 8u64 {
+        assert image_capture_fourcc_allowed(all_formats[i], false)
+        assert image_capture_fourcc_allowed(all_formats[i], true) == (i >= 4u64)
+        i += 1u64
+    }
+    assert !image_capture_fourcc_allowed(0u32, false)
+    assert !image_capture_fourcc_allowed(0x34325258u32 + 1u32, false)
+    assert image_capture_shm_format(false) == IMAGE_CAPTURE_SHM_XRGB8888
+    assert image_capture_shm_format(true) == IMAGE_CAPTURE_SHM_ARGB8888
+}
+
+test "image capture frame attach damage capture ready failed reuse and stale events" {
+    let s0 = ImageCaptureState.empty()
+    let (s1, _) = image_capture_transition(
+        s0, ImageCaptureEvent.SessionCreate(true, IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 0u32, 0u32),
+    )
+    let (s2, a2) = image_capture_transition(s1, ImageCaptureEvent.SessionConstraints(true, 320i32, 240i32))
+    assert a2 == IMAGE_CAPTURE_ACT_SEND_CONSTRAINTS
+    let (f1, af1) = image_capture_transition(s2, ImageCaptureEvent.FrameCreate)
+    assert af1 == IMAGE_CAPTURE_ACT_FRAME_CREATED
+    assert f1.frame_exists == 1u32 && f1.frame_captured == 0u32
+    let (f2, af2) = image_capture_transition(f1, ImageCaptureEvent.FrameCreate)
+    assert f2 == f1 && af2 == IMAGE_CAPTURE_ACT_ERROR_DUPLICATE_FRAME
+    // Stale frame requests before creation and after destruction do nothing.
+    let (stale, astale) = image_capture_transition(s2, ImageCaptureEvent.FrameCapture(
+        true, 320i32, 240i32, ImageCaptureBuffer.empty(),
+    ))
+    assert stale == s2 && astale == IMAGE_CAPTURE_ACT_NONE
+    let (f3, af3) = image_capture_transition(f2, ImageCaptureEvent.FrameAttach(1u32))
+    assert af3 == IMAGE_CAPTURE_ACT_FRAME_ATTACHED && f3.frame_has_buffer == 1u32
+    let (f4, af4) = image_capture_transition(f3, ImageCaptureEvent.FrameAttach(0u32))
+    assert af4 == IMAGE_CAPTURE_ACT_FRAME_ATTACHED && f4.frame_has_buffer == 0u32
+    let (f5, af5) = image_capture_transition(f4, ImageCaptureEvent.FrameAttach(1u32))
+    assert af5 == IMAGE_CAPTURE_ACT_FRAME_ATTACHED && f5.frame_has_buffer == 1u32
+    // Destroying the attached wl_buffer clears the attachment and capture then
+    // raises no_buffer (not a capture failure).
+    let (f6, af6) = image_capture_transition(f5, ImageCaptureEvent.FrameBufferDestroyed)
+    assert af6 == IMAGE_CAPTURE_ACT_NONE && f6.frame_has_buffer == 0u32
+    let (f7, af7) = image_capture_transition(f6, ImageCaptureEvent.FrameDamage(0i32, 0i32, 320i32, 240i32))
+    assert af7 == IMAGE_CAPTURE_ACT_NONE
+    let (f8, af8) = image_capture_transition(f7, ImageCaptureEvent.FrameDamage(-1i32, 0i32, 1i32, 1i32))
+    assert af8 == IMAGE_CAPTURE_ACT_ERROR_INVALID_DAMAGE && f8 == f7
+    let (f9, af9) = image_capture_transition(f8, ImageCaptureEvent.FrameCapture(
+        true, 320i32, 240i32, ImageCaptureBuffer.empty(),
+    ))
+    assert af9 == IMAGE_CAPTURE_ACT_ERROR_NO_BUFFER && f9 == f8
+    // A failed buffer-constraints capture still marks the frame captured and
+    // rejects reuse, damage and completion retries.
+    let (f10, af10) = image_capture_transition(f9, ImageCaptureEvent.FrameAttach(1u32))
+    assert af10 == IMAGE_CAPTURE_ACT_FRAME_ATTACHED
+    let (_, tw, th, bad_buf) = image_capture_model_capture_input(1u32)
+    let (f11, af11) = image_capture_transition(f10, ImageCaptureEvent.FrameCapture(
+        true, tw, th, bad_buf,
+    ))
+    assert af11 == IMAGE_CAPTURE_ACT_FAIL_BUFFER_CONSTRAINTS
+    assert f11.frame_captured == 1u32 && f11.frame_result == IMAGE_CAPTURE_RESULT_FAILED
+    assert f11.alive == 1u32 && f11.frame_has_buffer == 1u32
+    let (f12, af12) = image_capture_transition(f11, ImageCaptureEvent.FrameCapture(
+        true, tw, th, bad_buf,
+    ))
+    assert af12 == IMAGE_CAPTURE_ACT_ERROR_ALREADY_CAPTURED && f12 == f11
+    let (f13, af13) = image_capture_transition(f12, ImageCaptureEvent.FrameAttach(1u32))
+    assert af13 == IMAGE_CAPTURE_ACT_ERROR_ALREADY_CAPTURED && f13 == f12
+    let (f14, af14) = image_capture_transition(f13, ImageCaptureEvent.FrameDamage(0i32, 0i32, 1i32, 1i32))
+    assert af14 == IMAGE_CAPTURE_ACT_ERROR_ALREADY_CAPTURED && f14 == f13
+    let (f15, af15) = image_capture_transition(f14, ImageCaptureEvent.FrameCaptureComplete(true))
+    assert af15 == IMAGE_CAPTURE_ACT_NONE && f15 == f14
+    // Buffer destruction after capture is stale and leaves captured state.
+    let (f16, af16) = image_capture_transition(f15, ImageCaptureEvent.FrameBufferDestroyed)
+    assert af16 == IMAGE_CAPTURE_ACT_NONE && f16.frame_has_buffer == 0u32
+    assert f16.frame_captured == 1u32 && f16.frame_result == IMAGE_CAPTURE_RESULT_FAILED
+    // Destroying the frame clears the slot; a new frame can be created.
+    let (f17, af17) = image_capture_transition(f16, ImageCaptureEvent.FrameDestroyed)
+    assert af17 == IMAGE_CAPTURE_ACT_NONE && f17.frame_exists == 0u32
+    assert f17.frame_captured == 0u32 && f17.frame_has_buffer == 0u32
+    let (f18, af18) = image_capture_transition(f17, ImageCaptureEvent.FrameDestroyed)
+    assert af18 == IMAGE_CAPTURE_ACT_NONE && f18 == f17
+    let (f19, _) = image_capture_transition(f18, ImageCaptureEvent.FrameCreate)
+    let (f20, _) = image_capture_transition(f19, ImageCaptureEvent.FrameAttach(1u32))
+    let (_, tw, th, good_buf) = image_capture_model_capture_input(0u32)
+    let (f21, af21) = image_capture_transition(f20, ImageCaptureEvent.FrameCapture(
+        true, tw, th, good_buf,
+    ))
+    assert af21 == IMAGE_CAPTURE_ACT_COPY_SHM
+    assert f21.frame_result == IMAGE_CAPTURE_RESULT_PENDING
+    // Repeating completion without success reports unknown once, then stale
+    // completions are ignored.
+    let (f22, af22) = image_capture_transition(f21, ImageCaptureEvent.FrameCaptureComplete(false))
+    assert af22 == IMAGE_CAPTURE_ACT_FAIL_UNKNOWN
+    assert f22.frame_result == IMAGE_CAPTURE_RESULT_FAILED
+    let (f23, af23) = image_capture_transition(f22, ImageCaptureEvent.FrameCaptureComplete(false))
+    assert af23 == IMAGE_CAPTURE_ACT_NONE && f23 == f22
+    let (f24, af24) = image_capture_transition(f22, ImageCaptureEvent.FrameCaptureComplete(true))
+    assert af24 == IMAGE_CAPTURE_ACT_NONE && f24 == f22
+    let (f25, af25) = image_capture_transition(f20, ImageCaptureEvent.FrameCapture(
+        true, tw, th, good_buf,
+    ))
+    assert af25 == IMAGE_CAPTURE_ACT_COPY_SHM
+    let (f26, af26) = image_capture_transition(f25, ImageCaptureEvent.FrameCaptureComplete(true))
+    assert af26 == IMAGE_CAPTURE_ACT_SEND_READY
+    assert f26.frame_result == IMAGE_CAPTURE_RESULT_READY
+    let (f27, af27) = image_capture_transition(f26, ImageCaptureEvent.FrameCaptureComplete(true))
+    assert af27 == IMAGE_CAPTURE_ACT_NONE && f27 == f26
+
+    // A valid dmabuf capture takes the dmabuf copy path.
+    let (_, tw, th, good_dma) = image_capture_model_capture_input(4u32)
+    let (d1, ad1) = image_capture_transition(f20, ImageCaptureEvent.FrameCapture(
+        true, tw, th, good_dma,
+    ))
+    assert ad1 == IMAGE_CAPTURE_ACT_COPY_DMABUF
+    assert d1.frame_result == IMAGE_CAPTURE_RESULT_PENDING
+    let (d2, ad2) = image_capture_transition(d1, ImageCaptureEvent.FrameCaptureComplete(true))
+    assert ad2 == IMAGE_CAPTURE_ACT_SEND_READY
+
+    // Missing target during capture stops the session before failed(stopped).
+    let (u1, au1) = image_capture_transition(f20, ImageCaptureEvent.FrameCapture(
+        false, 320i32, 240i32, good_buf,
+    ))
+    assert (au1 & IMAGE_CAPTURE_ACT_FAIL_STOPPED) != 0u32
+    assert (au1 & IMAGE_CAPTURE_ACT_SEND_STOPPED) != 0u32
+    assert (au1 & IMAGE_CAPTURE_ACT_COPY_SHM) == 0u32
+    assert u1.alive == 0u32 && u1.stopped_sent == 1u32
+    assert u1.frame_captured == 1u32 && u1.frame_result == IMAGE_CAPTURE_RESULT_FAILED
+    let (u2, au2) = image_capture_transition(u1, ImageCaptureEvent.FrameCaptureComplete(true))
+    assert au2 == IMAGE_CAPTURE_ACT_NONE && u2 == u1
+
+    // Capture on an already stopped session fails stopped without a second
+    // stopped event and still locks the frame.
+    let (v1, _) = image_capture_transition(f18, ImageCaptureEvent.SessionStop)
+    let (v2, _) = image_capture_transition(v1, ImageCaptureEvent.FrameCreate)
+    let (v3, _) = image_capture_transition(v2, ImageCaptureEvent.FrameAttach(1u32))
+    let (v4, av4) = image_capture_transition(v3, ImageCaptureEvent.FrameCapture(
+        true, 320i32, 240i32, good_buf,
+    ))
+    assert av4 == IMAGE_CAPTURE_ACT_FAIL_STOPPED
+    assert v4.alive == 0u32 && v4.stopped_sent == 1u32
+    assert v4.frame_captured == 1u32 && v4.frame_result == IMAGE_CAPTURE_RESULT_FAILED
+
+    // Target loss after the session resource is gone stops silently.
+    let (w1, _) = image_capture_transition(f1, ImageCaptureEvent.SessionResourceDestroyed)
+    let (w2, _) = image_capture_transition(w1, ImageCaptureEvent.FrameAttach(1u32))
+    let (w3, aw3) = image_capture_transition(w2, ImageCaptureEvent.FrameCapture(
+        false, 320i32, 240i32, good_buf,
+    ))
+    assert (aw3 & IMAGE_CAPTURE_ACT_FAIL_STOPPED) != 0u32
+    assert (aw3 & IMAGE_CAPTURE_ACT_SEND_STOPPED) == 0u32
+    assert w3.alive == 0u32 && w3.stopped_sent == 0u32
+    assert w3.frame_result == IMAGE_CAPTURE_RESULT_FAILED
+}
+
+test "image capture pointer session frames require alpha shm and dmabuf" {
+    let (s0, _) = image_capture_transition(
+        ImageCaptureState.empty(),
+        ImageCaptureEvent.SessionCreate(true, IMAGE_CAPTURE_SRC_OUTPUT, 0u32, 0u32, 1u32),
+    )
+    let (s1, _) = image_capture_transition(s0, ImageCaptureEvent.SessionConstraints(true, 8i32, 8i32))
+    let (s2, _) = image_capture_transition(s1, ImageCaptureEvent.FrameCreate)
+    let (s3, _) = image_capture_transition(s2, ImageCaptureEvent.FrameAttach(1u32))
+    let (_, tw, th, xrgb_shm) = image_capture_model_capture_input(0u32)
+    let (a1, aa1) = image_capture_transition(s3, ImageCaptureEvent.FrameCapture(
+        true, tw, th, xrgb_shm,
+    ))
+    assert aa1 == IMAGE_CAPTURE_ACT_FAIL_BUFFER_CONSTRAINTS
+    assert a1.frame_captured == 1u32 && a1.frame_result == IMAGE_CAPTURE_RESULT_FAILED
+    let (s4, _) = image_capture_transition(s2, ImageCaptureEvent.FrameAttach(1u32))
+    let (_, tw, th, argb_shm) = image_capture_model_capture_input(2u32)
+    let (a2, aa2) = image_capture_transition(s4, ImageCaptureEvent.FrameCapture(
+        true, tw, th, argb_shm,
+    ))
+    assert aa2 == IMAGE_CAPTURE_ACT_COPY_SHM
+    let (s5, _) = image_capture_transition(s2, ImageCaptureEvent.FrameAttach(1u32))
+    let (_, tw, th, xrgb_dma) = image_capture_model_capture_input(4u32)
+    let (a3, aa3) = image_capture_transition(s5, ImageCaptureEvent.FrameCapture(
+        true, tw, th, xrgb_dma,
+    ))
+    assert aa3 == IMAGE_CAPTURE_ACT_FAIL_BUFFER_CONSTRAINTS
+    let (s6, _) = image_capture_transition(s2, ImageCaptureEvent.FrameAttach(1u32))
+    let (_, tw, th, argb_dma) = image_capture_model_capture_input(8u32)
+    let (a4, aa4) = image_capture_transition(s6, ImageCaptureEvent.FrameCapture(
+        true, tw, th, argb_dma,
+    ))
+    assert aa4 == IMAGE_CAPTURE_ACT_COPY_DMABUF
+    let _ = a2
+    let _ = a3
+    let _ = a4
+}
+
+test "image capture cursor session enter leave motion hotspot duplicate and reacquire" {
+    let (c0, _) = image_capture_transition(
+        ImageCaptureState.empty(), ImageCaptureEvent.CursorCreate(false, 0u32, 0u32),
+    )
+    assert c0 == ImageCaptureState.empty()
+    let (c1, ac1) = image_capture_transition(
+        ImageCaptureState.empty(),
+        ImageCaptureEvent.CursorCreate(true, IMAGE_CAPTURE_SRC_OUTPUT, 0u32),
+    )
+    assert ac1 == IMAGE_CAPTURE_ACT_CURSOR_CREATED
+    assert c1.kind == IMAGE_CAPTURE_SRC_OUTPUT && c1.has_resource == 1u32
+    // Outside the target without a prior enter emits nothing.
+    let (c2, ac2) = image_capture_transition(
+        c1, ImageCaptureEvent.CursorSync(
+            true, 0i32, 0i32, 80i32, 60i32,
+            true, 8i32, 8i32, 2i32, 3i32, -100i32, -100i32,
+        ),
+    )
+    assert c2 == c1 && ac2 == IMAGE_CAPTURE_ACT_NONE
+    // Enter emits enter, position and hotspot together.
+    let (c3, ac3) = image_capture_transition(
+        c2, ImageCaptureEvent.CursorSync(
+            true, 0i32, 0i32, 80i32, 60i32,
+            true, 8i32, 8i32, 2i32, 3i32, 20i32, 30i32,
+        ),
+    )
+    assert ac3 == (IMAGE_CAPTURE_ACT_CURSOR_ENTER
+        | IMAGE_CAPTURE_ACT_CURSOR_POSITION | IMAGE_CAPTURE_ACT_CURSOR_HOTSPOT)
+    assert c3.cursor_entered == 1u32 && c3.cursor_last_x == 20i32 && c3.cursor_last_y == 30i32
+    assert c3.cursor_last_hot_x == 2i32 && c3.cursor_last_hot_y == 3i32
+    // Repeating the same sync is quiet.
+    let (c4, ac4) = image_capture_transition(
+        c3, ImageCaptureEvent.CursorSync(
+            true, 0i32, 0i32, 80i32, 60i32,
+            true, 8i32, 8i32, 2i32, 3i32, 20i32, 30i32,
+        ),
+    )
+    assert c4 == c3 && ac4 == IMAGE_CAPTURE_ACT_NONE
+    // Motion updates only the position.
+    let (c5, ac5) = image_capture_transition(
+        c3, ImageCaptureEvent.CursorSync(
+            true, 0i32, 0i32, 80i32, 60i32,
+            true, 8i32, 8i32, 2i32, 3i32, 30i32, 40i32,
+        ),
+    )
+    assert ac5 == IMAGE_CAPTURE_ACT_CURSOR_POSITION
+    assert c5.cursor_last_x == 30i32 && c5.cursor_last_y == 40i32
+    // Hotspot change updates only the hotspot.
+    let (c6, ac6) = image_capture_transition(
+        c5, ImageCaptureEvent.CursorSync(
+            true, 0i32, 0i32, 80i32, 60i32,
+            true, 8i32, 8i32, 1i32, 1i32, 30i32, 40i32,
+        ),
+    )
+    assert ac6 == IMAGE_CAPTURE_ACT_CURSOR_HOTSPOT
+    assert c6.cursor_last_hot_x == 1i32 && c6.cursor_last_hot_y == 1i32
+    // Leaving resets supersent flags; repeating leave is quiet.
+    let (c7, ac7) = image_capture_transition(
+        c6, ImageCaptureEvent.CursorSync(
+            true, 0i32, 0i32, 80i32, 60i32,
+            true, 8i32, 8i32, 1i32, 1i32, -100i32, -100i32,
+        ),
+    )
+    assert ac7 == IMAGE_CAPTURE_ACT_CURSOR_LEAVE
+    assert c7.cursor_entered == 0u32 && c7.cursor_sent_position == 0u32
+    assert c7.cursor_sent_hotspot == 0u32
+    let (c8, ac8) = image_capture_transition(
+        c7, ImageCaptureEvent.CursorSync(
+            true, 0i32, 0i32, 80i32, 60i32,
+            true, 8i32, 8i32, 1i32, 1i32, -100i32, -100i32,
+        ),
+    )
+    assert c8 == c7 && ac8 == IMAGE_CAPTURE_ACT_NONE
+    // Re-enter at the same position sends the full triple again.
+    let (c9, ac9) = image_capture_transition(
+        c8, ImageCaptureEvent.CursorSync(
+            true, 0i32, 0i32, 80i32, 60i32,
+            true, 8i32, 8i32, 1i32, 1i32, 30i32, 40i32,
+        ),
+    )
+    assert ac9 == (IMAGE_CAPTURE_ACT_CURSOR_ENTER
+        | IMAGE_CAPTURE_ACT_CURSOR_POSITION | IMAGE_CAPTURE_ACT_CURSOR_HOTSPOT)
+    // Missing cursor image or target area leaves only when entered.
+    let (c10, ac10) = image_capture_transition(
+        c9, ImageCaptureEvent.CursorSync(
+            true, 0i32, 0i32, 80i32, 60i32,
+            false, 0i32, 0i32, 0i32, 0i32, 30i32, 40i32,
+        ),
+    )
+    assert ac10 == IMAGE_CAPTURE_ACT_CURSOR_LEAVE && c10.cursor_entered == 0u32
+    let (c11, ac11) = image_capture_transition(
+        c10, ImageCaptureEvent.CursorSync(
+            false, 0i32, 0i32, 0i32, 0i32,
+            false, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+        ),
+    )
+    assert c11 == c10 && ac11 == IMAGE_CAPTURE_ACT_NONE
+
+    // Edge intersection: cursor image touches target even when hotspot is
+    // just outside the left edge, but not when fully beyond it.
+    let (e1, ae1) = image_capture_transition(
+        c1, ImageCaptureEvent.CursorSync(
+            true, 10i32, 10i32, 80i32, 60i32,
+            true, 8i32, 8i32, 2i32, 3i32, 10i32, 10i32,
+        ),
+    )
+    assert (ae1 & IMAGE_CAPTURE_ACT_CURSOR_ENTER) != 0u32
+    let (e2, ae2) = image_capture_transition(
+        e1, ImageCaptureEvent.CursorSync(
+            true, 10i32, 10i32, 80i32, 60i32,
+            true, 8i32, 8i32, 2i32, 3i32, 0i32, 10i32,
+        ),
+    )
+    assert ae2 == IMAGE_CAPTURE_ACT_CURSOR_LEAVE
+    let _ = e2
+
+    // get_capture_session is single-shot while the resource is live.
+    let (g1, ag1) = image_capture_transition(c1, ImageCaptureEvent.CursorGetSession)
+    assert ag1 == IMAGE_CAPTURE_ACT_CURSOR_CREATE_SESSION
+    assert g1.cursor_session_created == 1u32
+    let (g2, ag2) = image_capture_transition(g1, ImageCaptureEvent.CursorGetSession)
+    assert g2 == g1 && ag2 == IMAGE_CAPTURE_ACT_ERROR_DUPLICATE_SESSION
+    // A destroyed cursor session ignores stale sync/get requests and can be
+    // re-created from a new source.
+    let (d1, ad1) = image_capture_transition(g1, ImageCaptureEvent.CursorResourceDestroyed)
+    assert ad1 == IMAGE_CAPTURE_ACT_NONE && d1.has_resource == 0u32
+    let (d2, ad2) = image_capture_transition(d1, ImageCaptureEvent.CursorGetSession)
+    assert d2 == d1 && ad2 == IMAGE_CAPTURE_ACT_NONE
+    let (d3, ad3) = image_capture_transition(
+        d1, ImageCaptureEvent.CursorSync(
+            true, 0i32, 0i32, 80i32, 60i32,
+            true, 8i32, 8i32, 2i32, 3i32, 20i32, 30i32,
+        ),
+    )
+    assert d3 == d1 && ad3 == IMAGE_CAPTURE_ACT_NONE
+    let (n1, an1) = image_capture_transition(
+        d3, ImageCaptureEvent.CursorCreate(true, IMAGE_CAPTURE_SRC_TOPLEVEL, 5u32),
+    )
+    assert an1 == IMAGE_CAPTURE_ACT_CURSOR_CREATED
+    assert n1.kind == IMAGE_CAPTURE_SRC_TOPLEVEL && n1.surface_id == 5u32
+    assert n1.cursor_session_created == 0u32 && n1.cursor_entered == 0u32
+}

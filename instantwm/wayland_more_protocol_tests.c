@@ -4987,3 +4987,618 @@ int32_t wmwl_test_xdg_move_pump(uint64_t handle) {
     mt_pump(&g_xdg_move.c, 4);
     return g_xdg_move.c.alive ? 1 : 0;
 }
+
+/* ========================================================================= */
+/* 7. ext-image-copy-capture lifecycle / errors (no GL paths)                */
+/* ========================================================================= */
+
+/* Exercises session constraints, source-object destruction, failed captures,
+ * output resize constraints, session destruction with a live frame and
+ * reacquisition. Returns 1/0; -1 only when the host handle is invalid. */
+int32_t wmwl_test_image_capture_lifecycle(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    MtClient c;
+    memset(&c, 0, sizeof c);
+    struct ext_image_copy_capture_manager_v1 *mgr = NULL;
+    struct ext_output_image_capture_source_manager_v1 *osrc_mgr = NULL;
+    struct ext_image_capture_source_v1 *src_out = NULL;
+    struct ext_image_copy_capture_session_v1 *ses = NULL;
+    struct ext_image_copy_capture_frame_v1 *frame = NULL;
+    MtSession ss;
+    MtFrame fs;
+    MtShm bad_shm, wrong_fmt_shm;
+    memset(&ss, 0, sizeof ss);
+    memset(&fs, 0, sizeof fs);
+    memset(&bad_shm, 0, sizeof bad_shm);
+    bad_shm.fd = -1;
+    memset(&wrong_fmt_shm, 0, sizeof wrong_fmt_shm);
+    wrong_fmt_shm.fd = -1;
+    int32_t orig_w = h->width, orig_h = h->height;
+    int32_t rc = 0;
+    int stage = 0;
+    if (!mt_open(h, handle, &c)) return 0;
+    stage = 1;
+    mgr = mt_bind(&c, "ext_image_copy_capture_manager_v1",
+                  &ext_image_copy_capture_manager_v1_interface, 1);
+    osrc_mgr = mt_bind(&c, "ext_output_image_capture_source_manager_v1",
+                       &ext_output_image_capture_source_manager_v1_interface, 1);
+    if (mgr == NULL || osrc_mgr == NULL || c.output == NULL) goto out;
+    src_out = ext_output_image_capture_source_manager_v1_create_source(osrc_mgr, c.output);
+    if (src_out == NULL) goto out;
+    ses = ext_image_copy_capture_manager_v1_create_session(mgr, src_out, 0u);
+    if (ses == NULL) goto out;
+    ext_image_copy_capture_session_v1_add_listener(ses, &mt_session_listener, &ss);
+    mt_pump(&c, 6);
+    stage = 2;
+    if (!c.alive || !ss.done || ss.buffer_size_events != 1
+        || ss.w != (uint32_t)orig_w || ss.h != (uint32_t)orig_h
+        || ss.shm_format_events != 1 || ss.format != WL_SHM_FORMAT_XRGB8888
+        || ss.stopped != 0) {
+        goto out;
+    }
+    /* Destroying the client source object must not detach the live session. */
+    ext_image_capture_source_v1_destroy(src_out);
+    src_out = NULL;
+    mt_pump(&c, 3);
+    stage = 3;
+    if (!c.alive || ss.stopped != 0) goto out;
+
+    if (!mt_shm_create(&c, &bad_shm, 8, 8, WL_SHM_FORMAT_XRGB8888, 0u)) goto out;
+    frame = ext_image_copy_capture_session_v1_create_frame(ses);
+    if (frame == NULL) goto out;
+    ext_image_copy_capture_frame_v1_add_listener(frame, &mt_frame_listener, &fs);
+    ext_image_copy_capture_frame_v1_attach_buffer(frame, bad_shm.buffer);
+    ext_image_copy_capture_frame_v1_damage_buffer(frame, 0, 0, 8, 8);
+    ext_image_copy_capture_frame_v1_capture(frame);
+    mt_pump(&c, 6);
+    stage = 4;
+    if (!c.alive || fs.failed != 1 || fs.ready != 0
+        || fs.failure_reason != EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS
+        || ss.stopped != 0) {
+        goto out;
+    }
+    ext_image_copy_capture_frame_v1_destroy(frame);
+    frame = NULL;
+    mt_pump(&c, 2);
+
+    if (!mt_shm_create(&c, &wrong_fmt_shm, orig_w, orig_h,
+                       WL_SHM_FORMAT_ARGB8888, 0u)) goto out;
+    memset(&fs, 0, sizeof fs);
+    frame = ext_image_copy_capture_session_v1_create_frame(ses);
+    if (frame == NULL) goto out;
+    ext_image_copy_capture_frame_v1_add_listener(frame, &mt_frame_listener, &fs);
+    ext_image_copy_capture_frame_v1_attach_buffer(frame, wrong_fmt_shm.buffer);
+    ext_image_copy_capture_frame_v1_damage_buffer(frame, 0, 0, orig_w, orig_h);
+    ext_image_copy_capture_frame_v1_capture(frame);
+    mt_pump(&c, 6);
+    stage = 5;
+    if (!c.alive || fs.failed != 1 || fs.ready != 0
+        || fs.failure_reason != EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS) {
+        goto out;
+    }
+    ext_image_copy_capture_frame_v1_destroy(frame);
+    frame = NULL;
+    mt_pump(&c, 2);
+
+    /* Output resize re-sends constraints for the still-live non-cursor output
+     * session, then restoring the original size sends them again. */
+    stage = 6;
+    if (!wmwl_apply_output_config(handle, 1, 200, 150, 60000, 0, 0, 0, 1000)) goto out;
+    mt_pump(&c, 8);
+    if (!c.alive || ss.buffer_size_events < 2 || ss.done < 2
+        || ss.w != 200u || ss.h != 150u) goto out;
+    if (!wmwl_apply_output_config(handle, 1, orig_w, orig_h, 60000, 0, 0, 0, 1000)) goto out;
+    mt_pump(&c, 8);
+    if (!c.alive || ss.w != (uint32_t)orig_w || ss.h != (uint32_t)orig_h) goto out;
+
+    /* Destroying the session resource does not affect an existing frame; it
+     * still captures/fails against the bound source without a stopped event. */
+    stage = 7;
+    memset(&fs, 0, sizeof fs);
+    frame = ext_image_copy_capture_session_v1_create_frame(ses);
+    if (frame == NULL) goto out;
+    ext_image_copy_capture_frame_v1_add_listener(frame, &mt_frame_listener, &fs);
+    ext_image_copy_capture_frame_v1_attach_buffer(frame, bad_shm.buffer);
+    ext_image_copy_capture_frame_v1_damage_buffer(frame, 0, 0, 8, 8);
+    int stopped_before = ss.stopped;
+    ext_image_copy_capture_session_v1_destroy(ses);
+    ses = NULL;
+    mt_pump(&c, 2);
+    ext_image_copy_capture_frame_v1_capture(frame);
+    mt_pump(&c, 6);
+    if (!c.alive || fs.failed != 1 || fs.ready != 0
+        || fs.failure_reason != EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS
+        || ss.stopped != stopped_before) {
+        goto out;
+    }
+    ext_image_copy_capture_frame_v1_destroy(frame);
+    frame = NULL;
+    mt_pump(&c, 2);
+
+    /* Reacquire a fresh source and session after the old session was lost. */
+    stage = 8;
+    src_out = ext_output_image_capture_source_manager_v1_create_source(osrc_mgr, c.output);
+    if (src_out == NULL) goto out;
+    memset(&ss, 0, sizeof ss);
+    ses = ext_image_copy_capture_manager_v1_create_session(mgr, src_out, 0u);
+    if (ses == NULL) goto out;
+    ext_image_copy_capture_session_v1_add_listener(ses, &mt_session_listener, &ss);
+    mt_pump(&c, 6);
+    if (!c.alive || !ss.done || ss.buffer_size_events != 1
+        || ss.w != (uint32_t)orig_w || ss.h != (uint32_t)orig_h
+        || ss.stopped != 0) {
+        goto out;
+    }
+    memset(&fs, 0, sizeof fs);
+    frame = ext_image_copy_capture_session_v1_create_frame(ses);
+    if (frame == NULL) goto out;
+    ext_image_copy_capture_frame_v1_add_listener(frame, &mt_frame_listener, &fs);
+    ext_image_copy_capture_frame_v1_attach_buffer(frame, bad_shm.buffer);
+    ext_image_copy_capture_frame_v1_capture(frame);
+    mt_pump(&c, 6);
+    if (!c.alive || fs.failed != 1
+        || fs.failure_reason != EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS) {
+        goto out;
+    }
+    rc = 1;
+out:
+    if (rc != 1)
+        fprintf(stderr, "instantwm[test]: image capture lifecycle failed at stage %d\n", stage);
+    if (h != NULL && h->open && (h->width != orig_w || h->height != orig_h))
+        (void)wmwl_apply_output_config(handle, 1, orig_w, orig_h, 60000, 0, 0, 0, 1000);
+    if (frame != NULL) ext_image_copy_capture_frame_v1_destroy(frame);
+    if (ses != NULL) ext_image_copy_capture_session_v1_destroy(ses);
+    if (src_out != NULL) ext_image_capture_source_v1_destroy(src_out);
+    if (osrc_mgr != NULL) ext_output_image_capture_source_manager_v1_destroy(osrc_mgr);
+    if (mgr != NULL) ext_image_copy_capture_manager_v1_destroy(mgr);
+    mt_shm_destroy(&bad_shm);
+    mt_shm_destroy(&wrong_fmt_shm);
+    mt_close(&c);
+    return rc;
+}
+
+/* Foreign-toplevel stop and cursor leave on one client, then reacquisition
+ * of a fresh toplevel source/session/cursor session from a new client. No GL
+ * capture is required. */
+static int mt_cap_sources_phase1(WmwlHost *h, uint64_t handle) {
+    MtClient c;
+    memset(&c, 0, sizeof c);
+    MtTop top;
+    memset(&top, 0, sizeof top);
+    struct ext_image_copy_capture_manager_v1 *mgr = NULL;
+    struct ext_foreign_toplevel_image_capture_source_manager_v1 *fsrc_mgr = NULL;
+    struct ext_foreign_toplevel_list_v1 *ftl = NULL;
+    struct ext_image_capture_source_v1 *src = NULL;
+    struct ext_image_copy_capture_session_v1 *ses = NULL;
+    struct ext_image_copy_capture_cursor_session_v1 *cs = NULL;
+    struct wl_pointer *pointer = NULL;
+    MtForeignHandle fh;
+    memset(&fh, 0, sizeof fh);
+    MtSession ss;
+    memset(&ss, 0, sizeof ss);
+    MtCursorSess cur;
+    memset(&cur, 0, sizeof cur);
+    int stage = 0;
+    int rc = 0;
+    if (!mt_open(h, handle, &c)) return 0;
+    stage = 1;
+    mgr = mt_bind(&c, "ext_image_copy_capture_manager_v1",
+                  &ext_image_copy_capture_manager_v1_interface, 1);
+    fsrc_mgr = mt_bind(&c, "ext_foreign_toplevel_image_capture_source_manager_v1",
+                       &ext_foreign_toplevel_image_capture_source_manager_v1_interface, 1);
+    if (mgr == NULL || fsrc_mgr == NULL || c.seat == NULL) goto out;
+    if (!mt_top_create(&c, &top, "capture-source-one", 120, 30, 80, 60, 0xFF0000FFu))
+        goto out;
+    ftl = mt_bind(&c, "ext_foreign_toplevel_list_v1",
+                  &ext_foreign_toplevel_list_v1_interface, 1);
+    if (ftl == NULL) goto out;
+    ext_foreign_toplevel_list_v1_add_listener(ftl, &mt_ftl_listener, &fh);
+    mt_pump(&c, 6);
+    if (fh.handle == NULL || strcmp(fh.title, "capture-source-one") != 0) goto out;
+    src = ext_foreign_toplevel_image_capture_source_manager_v1_create_source(fsrc_mgr, fh.handle);
+    if (src == NULL) goto out;
+    ses = ext_image_copy_capture_manager_v1_create_session(mgr, src, 0u);
+    if (ses == NULL) goto out;
+    ext_image_copy_capture_session_v1_add_listener(ses, &mt_session_listener, &ss);
+    mt_pump(&c, 6);
+    stage = 2;
+    if (!c.alive || !ss.done || ss.w != 80u || ss.h != 60u || ss.stopped != 0)
+        goto out;
+    pointer = wl_seat_get_pointer(c.seat);
+    if (pointer == NULL) goto out;
+    mt_pump(&c, 2);
+    host_pointer_motion(h, 150.0, 60.0);
+    cs = ext_image_copy_capture_manager_v1_create_pointer_cursor_session(mgr, src, pointer);
+    if (cs == NULL) goto out;
+    ext_image_copy_capture_cursor_session_v1_add_listener(cs, &mt_cursor_sess_listener, &cur);
+    mt_pump(&c, 6);
+    stage = 3;
+    if (!c.alive || cur.enter < 1 || cur.position < 1) goto out;
+    /* Source object destruction alone keeps the toplevel session and cursor
+     * session active; destroying the toplevel stops the session and makes the
+     * cursor leave. */
+    ext_image_capture_source_v1_destroy(src);
+    src = NULL;
+    mt_pump(&c, 2);
+    if (ss.stopped != 0 || cur.leave != 0) goto out;
+    mt_top_destroy(&top);
+    mt_pump(&c, 8);
+    stage = 4;
+    if (!c.alive || ss.stopped < 1 || cur.leave < 1) goto out;
+    rc = 1;
+out:
+    if (rc != 1)
+        fprintf(stderr, "instantwm[test]: image capture source phase1 failed at stage %d\n", stage);
+    if (ses != NULL) ext_image_copy_capture_session_v1_destroy(ses);
+    if (cs != NULL) ext_image_copy_capture_cursor_session_v1_destroy(cs);
+    if (pointer != NULL) wl_pointer_destroy(pointer);
+    if (src != NULL) ext_image_capture_source_v1_destroy(src);
+    if (ftl != NULL) ext_foreign_toplevel_list_v1_destroy(ftl);
+    if (fsrc_mgr != NULL) ext_foreign_toplevel_image_capture_source_manager_v1_destroy(fsrc_mgr);
+    if (mgr != NULL) ext_image_copy_capture_manager_v1_destroy(mgr);
+    mt_top_destroy(&top);
+    mt_close(&c);
+    return rc;
+}
+
+static int mt_cap_sources_phase2(WmwlHost *h, uint64_t handle) {
+    MtClient c;
+    memset(&c, 0, sizeof c);
+    MtTop top;
+    memset(&top, 0, sizeof top);
+    struct ext_image_copy_capture_manager_v1 *mgr = NULL;
+    struct ext_foreign_toplevel_image_capture_source_manager_v1 *fsrc_mgr = NULL;
+    struct ext_foreign_toplevel_list_v1 *ftl = NULL;
+    struct ext_image_capture_source_v1 *src = NULL;
+    struct ext_image_copy_capture_session_v1 *ses = NULL;
+    struct ext_image_copy_capture_cursor_session_v1 *cs = NULL;
+    struct ext_image_copy_capture_frame_v1 *frame = NULL;
+    struct wl_pointer *pointer = NULL;
+    MtForeignHandle fh;
+    memset(&fh, 0, sizeof fh);
+    MtSession ss;
+    memset(&ss, 0, sizeof ss);
+    MtCursorSess cur;
+    memset(&cur, 0, sizeof cur);
+    MtFrame fs;
+    memset(&fs, 0, sizeof fs);
+    MtShm bad_shm;
+    memset(&bad_shm, 0, sizeof bad_shm);
+    bad_shm.fd = -1;
+    int stage = 0;
+    int rc = 0;
+    if (!mt_open(h, handle, &c)) return 0;
+    stage = 1;
+    mgr = mt_bind(&c, "ext_image_copy_capture_manager_v1",
+                  &ext_image_copy_capture_manager_v1_interface, 1);
+    fsrc_mgr = mt_bind(&c, "ext_foreign_toplevel_image_capture_source_manager_v1",
+                       &ext_foreign_toplevel_image_capture_source_manager_v1_interface, 1);
+    if (mgr == NULL || fsrc_mgr == NULL || c.seat == NULL) goto out;
+    if (!mt_top_create(&c, &top, "capture-source-two", 60, 70, 64, 48, 0xFF00FF00u))
+        goto out;
+    ftl = mt_bind(&c, "ext_foreign_toplevel_list_v1",
+                  &ext_foreign_toplevel_list_v1_interface, 1);
+    if (ftl == NULL) goto out;
+    ext_foreign_toplevel_list_v1_add_listener(ftl, &mt_ftl_listener, &fh);
+    mt_pump(&c, 6);
+    if (fh.handle == NULL || strcmp(fh.title, "capture-source-two") != 0) goto out;
+    src = ext_foreign_toplevel_image_capture_source_manager_v1_create_source(fsrc_mgr, fh.handle);
+    if (src == NULL) goto out;
+    ses = ext_image_copy_capture_manager_v1_create_session(mgr, src, 0u);
+    if (ses == NULL) goto out;
+    ext_image_copy_capture_session_v1_add_listener(ses, &mt_session_listener, &ss);
+    mt_pump(&c, 6);
+    stage = 2;
+    if (!c.alive || !ss.done || ss.w != 64u || ss.h != 48u || ss.stopped != 0)
+        goto out;
+    pointer = wl_seat_get_pointer(c.seat);
+    if (pointer == NULL) goto out;
+    mt_pump(&c, 2);
+    host_pointer_motion(h, 80.0, 90.0);
+    cs = ext_image_copy_capture_manager_v1_create_pointer_cursor_session(mgr, src, pointer);
+    if (cs == NULL) goto out;
+    ext_image_copy_capture_cursor_session_v1_add_listener(cs, &mt_cursor_sess_listener, &cur);
+    mt_pump(&c, 6);
+    stage = 3;
+    if (!c.alive || cur.enter < 1 || cur.position < 1) goto out;
+    if (!mt_shm_create(&c, &bad_shm, 8, 8, WL_SHM_FORMAT_XRGB8888, 0u)) goto out;
+    frame = ext_image_copy_capture_session_v1_create_frame(ses);
+    if (frame == NULL) goto out;
+    ext_image_copy_capture_frame_v1_add_listener(frame, &mt_frame_listener, &fs);
+    ext_image_copy_capture_frame_v1_attach_buffer(frame, bad_shm.buffer);
+    ext_image_copy_capture_frame_v1_capture(frame);
+    mt_pump(&c, 6);
+    if (!c.alive || fs.failed != 1
+        || fs.failure_reason != EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS
+        || ss.stopped != 0) {
+        goto out;
+    }
+    rc = 1;
+out:
+    if (rc != 1)
+        fprintf(stderr, "instantwm[test]: image capture source phase2 failed at stage %d\n", stage);
+    if (frame != NULL) ext_image_copy_capture_frame_v1_destroy(frame);
+    if (ses != NULL) ext_image_copy_capture_session_v1_destroy(ses);
+    if (cs != NULL) ext_image_copy_capture_cursor_session_v1_destroy(cs);
+    if (pointer != NULL) wl_pointer_destroy(pointer);
+    if (src != NULL) ext_image_capture_source_v1_destroy(src);
+    if (ftl != NULL) ext_foreign_toplevel_list_v1_destroy(ftl);
+    if (fsrc_mgr != NULL) ext_foreign_toplevel_image_capture_source_manager_v1_destroy(fsrc_mgr);
+    if (mgr != NULL) ext_image_copy_capture_manager_v1_destroy(mgr);
+    mt_top_destroy(&top);
+    mt_shm_destroy(&bad_shm);
+    mt_close(&c);
+    return rc;
+}
+
+int32_t wmwl_test_image_capture_sources(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    if (!mt_cap_sources_phase1(h, handle)) return 0;
+    if (!mt_cap_sources_phase2(h, handle)) return 0;
+    return 1;
+}
+
+static int mt_cap_error_open(WmwlHost *h, uint64_t handle, MtClient *c,
+                             struct ext_image_copy_capture_manager_v1 **mgr,
+                             struct ext_output_image_capture_source_manager_v1 **osrc_mgr,
+                             struct ext_image_capture_source_v1 **src) {
+    memset(c, 0, sizeof *c);
+    *mgr = NULL;
+    *osrc_mgr = NULL;
+    *src = NULL;
+    if (!mt_open(h, handle, c)) return 0;
+    *mgr = mt_bind(c, "ext_image_copy_capture_manager_v1",
+                   &ext_image_copy_capture_manager_v1_interface, 1);
+    *osrc_mgr = mt_bind(c, "ext_output_image_capture_source_manager_v1",
+                        &ext_output_image_capture_source_manager_v1_interface, 1);
+    if (*mgr == NULL || *osrc_mgr == NULL || c->output == NULL) return 0;
+    *src = ext_output_image_capture_source_manager_v1_create_source(*osrc_mgr, c->output);
+    return *src != NULL;
+}
+
+/* Each protocol error disconnects the disposable client; verify the exact
+ * interface error code and that failed captures still consume the frame. */
+int32_t wmwl_test_image_capture_errors(uint64_t handle) {
+    WmwlHost *h = host_of(handle);
+    if (h == NULL || h->socket[0] == 0) return -1;
+    int ok = 1;
+
+    /* 1. Invalid manager option bitfield. */
+    {
+        MtClient c;
+        struct ext_image_copy_capture_manager_v1 *mgr = NULL;
+        struct ext_output_image_capture_source_manager_v1 *osrc = NULL;
+        struct ext_image_capture_source_v1 *src = NULL;
+        if (!mt_cap_error_open(h, handle, &c, &mgr, &osrc, &src)) ok = 0;
+        else {
+            (void)ext_image_copy_capture_manager_v1_create_session(mgr, src, 2u);
+            if (!mt_td_error_seen(&c, &ext_image_copy_capture_manager_v1_interface,
+                                  EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_ERROR_INVALID_OPTION))
+                ok = 0;
+        }
+        mt_close(&c);
+        if (!ok) return 0;
+    }
+    /* 2. A second live frame raises duplicate_frame. */
+    {
+        MtClient c;
+        struct ext_image_copy_capture_manager_v1 *mgr = NULL;
+        struct ext_output_image_capture_source_manager_v1 *osrc = NULL;
+        struct ext_image_capture_source_v1 *src = NULL;
+        if (!mt_cap_error_open(h, handle, &c, &mgr, &osrc, &src)) ok = 0;
+        else {
+            struct ext_image_copy_capture_session_v1 *ses =
+                ext_image_copy_capture_manager_v1_create_session(mgr, src, 0u);
+            if (ses == NULL) ok = 0;
+            else {
+                (void)ext_image_copy_capture_session_v1_create_frame(ses);
+                (void)ext_image_copy_capture_session_v1_create_frame(ses);
+                if (!mt_td_error_seen(&c, &ext_image_copy_capture_session_v1_interface,
+                                      EXT_IMAGE_COPY_CAPTURE_SESSION_V1_ERROR_DUPLICATE_FRAME))
+                    ok = 0;
+            }
+        }
+        mt_close(&c);
+        if (!ok) return 0;
+    }
+    /* 3. Capture without attach_buffer raises no_buffer. */
+    {
+        MtClient c;
+        struct ext_image_copy_capture_manager_v1 *mgr = NULL;
+        struct ext_output_image_capture_source_manager_v1 *osrc = NULL;
+        struct ext_image_capture_source_v1 *src = NULL;
+        if (!mt_cap_error_open(h, handle, &c, &mgr, &osrc, &src)) ok = 0;
+        else {
+            struct ext_image_copy_capture_session_v1 *ses =
+                ext_image_copy_capture_manager_v1_create_session(mgr, src, 0u);
+            if (ses == NULL) ok = 0;
+            else {
+                struct ext_image_copy_capture_frame_v1 *f =
+                    ext_image_copy_capture_session_v1_create_frame(ses);
+                if (f == NULL) ok = 0;
+                else {
+                    ext_image_copy_capture_frame_v1_capture(f);
+                    if (!mt_td_error_seen(&c, &ext_image_copy_capture_frame_v1_interface,
+                                          EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_NO_BUFFER))
+                        ok = 0;
+                }
+            }
+        }
+        mt_close(&c);
+        if (!ok) return 0;
+    }
+    /* 4. Negative damage raises invalid_buffer_damage. */
+    {
+        MtClient c;
+        struct ext_image_copy_capture_manager_v1 *mgr = NULL;
+        struct ext_output_image_capture_source_manager_v1 *osrc = NULL;
+        struct ext_image_capture_source_v1 *src = NULL;
+        if (!mt_cap_error_open(h, handle, &c, &mgr, &osrc, &src)) ok = 0;
+        else {
+            struct ext_image_copy_capture_session_v1 *ses =
+                ext_image_copy_capture_manager_v1_create_session(mgr, src, 0u);
+            if (ses == NULL) ok = 0;
+            else {
+                struct ext_image_copy_capture_frame_v1 *f =
+                    ext_image_copy_capture_session_v1_create_frame(ses);
+                if (f == NULL) ok = 0;
+                else {
+                    ext_image_copy_capture_frame_v1_damage_buffer(f, -1, 0, 1, 1);
+                    if (!mt_td_error_seen(&c, &ext_image_copy_capture_frame_v1_interface,
+                                          EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_INVALID_BUFFER_DAMAGE))
+                        ok = 0;
+                }
+            }
+        }
+        mt_close(&c);
+        if (!ok) return 0;
+    }
+    /* 5. Destroying the attached buffer clears the attachment, so capture
+     * raises no_buffer instead of attempting a use-after-free. */
+    {
+        MtClient c;
+        struct ext_image_copy_capture_manager_v1 *mgr = NULL;
+        struct ext_output_image_capture_source_manager_v1 *osrc = NULL;
+        struct ext_image_capture_source_v1 *src = NULL;
+        MtShm shm;
+        memset(&shm, 0, sizeof shm);
+        shm.fd = -1;
+        if (!mt_cap_error_open(h, handle, &c, &mgr, &osrc, &src)) ok = 0;
+        else {
+            struct ext_image_copy_capture_session_v1 *ses =
+                ext_image_copy_capture_manager_v1_create_session(mgr, src, 0u);
+            if (ses == NULL || !mt_shm_create(&c, &shm, 8, 8, WL_SHM_FORMAT_XRGB8888, 0u)) ok = 0;
+            else {
+                struct ext_image_copy_capture_frame_v1 *f =
+                    ext_image_copy_capture_session_v1_create_frame(ses);
+                if (f == NULL) ok = 0;
+                else {
+                    ext_image_copy_capture_frame_v1_attach_buffer(f, shm.buffer);
+                    wl_buffer_destroy(shm.buffer);
+                    shm.buffer = NULL;
+                    mt_pump(&c, 2);
+                    ext_image_copy_capture_frame_v1_capture(f);
+                    if (!mt_td_error_seen(&c, &ext_image_copy_capture_frame_v1_interface,
+                                          EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_NO_BUFFER))
+                        ok = 0;
+                }
+            }
+        }
+        mt_shm_destroy(&shm);
+        mt_close(&c);
+        if (!ok) return 0;
+    }
+    /* 6. A failed capture still marks the frame captured; attach/repeat then
+     * raise already_captured. */
+    {
+        MtClient c;
+        struct ext_image_copy_capture_manager_v1 *mgr = NULL;
+        struct ext_output_image_capture_source_manager_v1 *osrc = NULL;
+        struct ext_image_capture_source_v1 *src = NULL;
+        MtShm shm;
+        memset(&shm, 0, sizeof shm);
+        shm.fd = -1;
+        if (!mt_cap_error_open(h, handle, &c, &mgr, &osrc, &src)) ok = 0;
+        else {
+            struct ext_image_copy_capture_session_v1 *ses =
+                ext_image_copy_capture_manager_v1_create_session(mgr, src, 0u);
+            if (ses == NULL || !mt_shm_create(&c, &shm, 8, 8, WL_SHM_FORMAT_XRGB8888, 0u)) ok = 0;
+            else {
+                struct ext_image_copy_capture_frame_v1 *f =
+                    ext_image_copy_capture_session_v1_create_frame(ses);
+                MtFrame fs;
+                memset(&fs, 0, sizeof fs);
+                if (f == NULL) ok = 0;
+                else {
+                    ext_image_copy_capture_frame_v1_add_listener(f, &mt_frame_listener, &fs);
+                    ext_image_copy_capture_frame_v1_attach_buffer(f, shm.buffer);
+                    ext_image_copy_capture_frame_v1_capture(f);
+                    mt_pump(&c, 6);
+                    if (fs.failed != 1
+                        || fs.failure_reason != EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS)
+                        ok = 0;
+                    else {
+                        ext_image_copy_capture_frame_v1_attach_buffer(f, shm.buffer);
+                        if (!mt_td_error_seen(&c, &ext_image_copy_capture_frame_v1_interface,
+                                              EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_ALREADY_CAPTURED))
+                            ok = 0;
+                    }
+                }
+            }
+        }
+        mt_shm_destroy(&shm);
+        mt_close(&c);
+        if (!ok) return 0;
+    }
+    /* 7. Repeating capture on the same failed frame raises already_captured. */
+    {
+        MtClient c;
+        struct ext_image_copy_capture_manager_v1 *mgr = NULL;
+        struct ext_output_image_capture_source_manager_v1 *osrc = NULL;
+        struct ext_image_capture_source_v1 *src = NULL;
+        MtShm shm;
+        memset(&shm, 0, sizeof shm);
+        shm.fd = -1;
+        if (!mt_cap_error_open(h, handle, &c, &mgr, &osrc, &src)) ok = 0;
+        else {
+            struct ext_image_copy_capture_session_v1 *ses =
+                ext_image_copy_capture_manager_v1_create_session(mgr, src, 0u);
+            if (ses == NULL || !mt_shm_create(&c, &shm, 8, 8, WL_SHM_FORMAT_XRGB8888, 0u)) ok = 0;
+            else {
+                struct ext_image_copy_capture_frame_v1 *f =
+                    ext_image_copy_capture_session_v1_create_frame(ses);
+                MtFrame fs;
+                memset(&fs, 0, sizeof fs);
+                if (f == NULL) ok = 0;
+                else {
+                    ext_image_copy_capture_frame_v1_add_listener(f, &mt_frame_listener, &fs);
+                    ext_image_copy_capture_frame_v1_attach_buffer(f, shm.buffer);
+                    ext_image_copy_capture_frame_v1_capture(f);
+                    mt_pump(&c, 6);
+                    if (fs.failed != 1) ok = 0;
+                    else {
+                        ext_image_copy_capture_frame_v1_capture(f);
+                        if (!mt_td_error_seen(&c, &ext_image_copy_capture_frame_v1_interface,
+                                              EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_ALREADY_CAPTURED))
+                            ok = 0;
+                    }
+                }
+            }
+        }
+        mt_shm_destroy(&shm);
+        mt_close(&c);
+        if (!ok) return 0;
+    }
+    /* 8. Second get_capture_session on a cursor session raises duplicate_session. */
+    {
+        MtClient c;
+        struct ext_image_copy_capture_manager_v1 *mgr = NULL;
+        struct ext_output_image_capture_source_manager_v1 *osrc = NULL;
+        struct ext_image_capture_source_v1 *src = NULL;
+        if (!mt_cap_error_open(h, handle, &c, &mgr, &osrc, &src)) ok = 0;
+        else if (c.seat == NULL) ok = 0;
+        else {
+            struct wl_pointer *pointer = wl_seat_get_pointer(c.seat);
+            mt_pump(&c, 2);
+            if (pointer == NULL) ok = 0;
+            else {
+                struct ext_image_copy_capture_cursor_session_v1 *cs =
+                    ext_image_copy_capture_manager_v1_create_pointer_cursor_session(mgr, src, pointer);
+                if (cs == NULL) ok = 0;
+                else {
+                    (void)ext_image_copy_capture_cursor_session_v1_get_capture_session(cs);
+                    (void)ext_image_copy_capture_cursor_session_v1_get_capture_session(cs);
+                    if (!mt_td_error_seen(&c,
+                            &ext_image_copy_capture_cursor_session_v1_interface,
+                            EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1_ERROR_DUPLICATE_SESSION))
+                        ok = 0;
+                }
+            }
+        }
+        mt_close(&c);
+        if (!ok) return 0;
+    }
+    return ok ? 1 : 0;
+}
