@@ -796,6 +796,10 @@ static void xdg_surface_resource_destroy(struct wl_resource *res) {
     s->xdg_surface = NULL;
     s->has_geometry = 0;
     s->geo_pending_valid = 0;
+    free(s->configure_serials);
+    s->configure_serials = NULL;
+    s->configure_serial_count = 0;
+    s->configure_serial_capacity = 0;
     if (s->role == WM_ROLE_TOPLEVEL || s->role == WM_ROLE_POPUP) {
         if (s->role == WM_ROLE_TOPLEVEL) toplevel_drag_surface_unmapped(s);
         surface_emit_destroy(s);
@@ -1150,7 +1154,10 @@ static void srv_xdg_wm_base_get_xdg_surface(struct wl_client *client, struct wl_
     s->geo_pending_valid = 0;
     s->geo_x = s->geo_y = s->geo_w = s->geo_h = 0;
     s->configure_serial = 0;
+    free(s->configure_serials);
+    s->configure_serials = NULL;
     s->configure_serial_count = 0;
+    s->configure_serial_capacity = 0;
     s->configured = 0;
     wl_resource_set_implementation(r, &xdg_surface_impl, s, xdg_surface_resource_destroy);
 }

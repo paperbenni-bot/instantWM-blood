@@ -2790,14 +2790,14 @@ int32_t wmwl_test_adv_activation(uint64_t handle) {
 /* ------------------------------------------------------------------------- */
 
 typedef struct AdvAck {
-    uint32_t serials[8];
+    uint32_t serials[40];
     int count;
     int auto_ack;
 } AdvAck;
 
 static void adv_ack_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
     AdvAck *a = data;
-    if (a->count < 8) a->serials[a->count++] = serial;
+    if (a->count < 40) a->serials[a->count++] = serial;
     if (a->auto_ack && xs != NULL) xdg_surface_ack_configure(xs, serial);
 }
 static const struct xdg_surface_listener adv_ack_listener = {
@@ -2881,7 +2881,42 @@ int32_t wmwl_test_adv_configure_acks(uint64_t handle) {
             return 0;
         }
     }
-    /* d) Commit with a buffer before the first configure is answered by the
+    /* d) A layout animation can send many configures before a slow client
+     * acks them; every sent serial must stay valid until acked. */
+    {
+        AdvClient *c = adv_open(h, handle);
+        if (c == NULL) return 0;
+        struct wl_surface *surf = wl_compositor_create_surface(c->compositor);
+        struct xdg_surface *xs = xdg_wm_base_get_xdg_surface(c->xdg, surf);
+        AdvAck ack;
+        memset(&ack, 0, sizeof ack);
+        xdg_surface_add_listener(xs, &adv_ack_listener, &ack);
+        struct xdg_toplevel *tl = xdg_surface_get_toplevel(xs);
+        xdg_toplevel_add_listener(tl, &adv_tl_listener, &ack);
+        wl_surface_commit(surf);
+        uint32_t win = 0;
+        int ok = adv_wait_map_request(c, &win) && wmwl_map(handle, win);
+        adv_pump(c, 4);
+        ok = ok && ack.count >= 1;
+        for (int i = 0; i < 24 && ok; i++) {
+            ok = wmwl_configure(handle, win, 0, 0, 200 + i, 150 + i) != 0;
+        }
+        adv_pump(c, 8);
+        ok = ok && ack.count >= 25;
+        if (ok) {
+            xdg_surface_ack_configure(xs, ack.serials[0]);
+            xdg_surface_ack_configure(xs, ack.serials[24]);
+        }
+        adv_pump(c, 4);
+        ok = ok && c->alive && wl_display_get_error(c->display) == 0;
+        adv_kill(c);
+        if (!ok) {
+            fprintf(stderr, "instantwm[adv]: many pending configure acks failed ok=%d count=%d\n",
+                    ok, ack.count);
+            return 0;
+        }
+    }
+    /* e) Commit with a buffer before the first configure is answered by the
      * WM's configure; mapping and expose still work. */
     {
         AdvClient *c = adv_open(h, handle);

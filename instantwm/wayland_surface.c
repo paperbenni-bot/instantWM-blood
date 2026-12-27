@@ -373,6 +373,7 @@ static void surface_free(WmwlSurface *s) {
      * so a later request or destroy cannot reach freed memory. A held fifo
      * barrier therefore never outlives its surface. */
     surface_orphan_ext_resources(s);
+    free(s->configure_serials);
     free(s->title);
     free(s->app_id);
     wl_list_remove(&s->link);
@@ -605,15 +606,19 @@ void layer_surface_configure_send(WmwlSurface *s) {
     s->layer_configured = 1;
 }
 
-/* Remember the configure serials we actually sent (bounded ring). A client
- * may acknowledge pending configures in order or out of order, but never a
- * serial we did not send, and never the same serial twice. */
+/* Remember the configure serials we actually sent until the client acks them.
+ * A client may acknowledge pending configures in order or out of order, but
+ * never a serial we did not send, and never the same serial twice. All sent
+ * serials stay valid: discarding old unacked ones would turn a slow client's
+ * valid ack into a protocol error and disconnect the whole client. */
 void surface_track_configure(WmwlSurface *s, uint32_t serial) {
     if (s == NULL || serial == 0u) return;
-    if (s->configure_serial_count >= (int)(sizeof s->configure_serials / sizeof s->configure_serials[0])) {
-        memmove(&s->configure_serials[0], &s->configure_serials[1],
-                (sizeof s->configure_serials / sizeof s->configure_serials[0] - 1) * sizeof s->configure_serials[0]);
-        s->configure_serial_count--;
+    if (s->configure_serial_count >= s->configure_serial_capacity) {
+        int cap = s->configure_serial_capacity > 0 ? s->configure_serial_capacity * 2 : 16;
+        uint32_t *next = realloc(s->configure_serials, (size_t)cap * sizeof *next);
+        if (next == NULL) return;
+        s->configure_serials = next;
+        s->configure_serial_capacity = cap;
     }
     s->configure_serials[s->configure_serial_count++] = serial;
 }

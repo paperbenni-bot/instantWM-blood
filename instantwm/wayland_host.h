@@ -528,11 +528,13 @@ struct WmwlSurface {
     int layout_assigned; /* WM has supplied a toplevel size this mapping */
     int32_t configure_w, configure_h;
     uint32_t configure_serial;
-    /* Recently sent xdg-surface configure serials (bounded ring). ack_configure
-     * must reference a serial we actually sent, and each serial may only be
-     * acked once. */
-    uint32_t configure_serials[16];
+    /* Sent but not yet acknowledged xdg-surface configure serials. Every
+     * serial we sent must stay valid until the client acks it (layout
+     * animations can send many configures before a busy client acks), and
+     * each serial may only be acked once. */
+    uint32_t *configure_serials;
     int configure_serial_count;
+    int configure_serial_capacity;
     int configured;           /* acked at least one configure */
     int ever_committed;
     int map_requested;
