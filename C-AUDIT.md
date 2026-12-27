@@ -12,43 +12,71 @@ comments and embedded tests. There are 34,649 lines in 38 host C files,
 tests, clients and scripts. See the [earlier audit](docs/C-AUDIT-HISTORY.md)
 for historical context.
 
-## Handoff at 2d4c473
+## Handoff at 18165f9
 
-All five phases are in progress. The last inventory counted 33,592 lines in
-37 host implementations. Start with `git status --short` and
-`python3 scripts/audit_native.py`. Use the [code map](docs/CODEMAP.md)
-to find the Blood and C sides of each feature. Keep migrations in small
-tested commits and include regression tests for any behavior changes.
+All five phases are in progress. The last inventory counted 33,711 lines in
+37 host implementations, 3,028 host header lines, 52,181 generated protocol
+lines and 22,283 lines in tests, clients and scripts. There are 28 verification
+models and zero explicit `std.Unsafe` references. Start with
+`git status --short` and `python3 scripts/audit_native.py`. Use the
+[code map](docs/CODEMAP.md) to find the Blood and C sides of each feature. Keep
+migrations in small tested commits and include regression tests for any
+behavior changes.
+
+### Completed in this handoff
+
+- Gamma control ownership moved into `backend/gamma.blood`: a shared
+  `gamma_transition` decides grant/reject/publish/invalid/restore while the C
+  host keeps only live output/resource checks, the ramp bytes and table memory.
+  `GammaControlModel` explores two client resources, rejected destruction,
+  invalid output requests, invalid reads, stale destroys and reacquisition.
+  The native test now runs strictly (no silent skip), rejects ignored
+  `set_gamma`, destroys rejected controls while the owner ramp is active, checks
+  generation increments once on restore, covers invalid active reads and
+  reacquisition. See `instantwm/backend/gamma_tests.blood`.
+- Security context metadata and commit policy moved into
+  `backend/security_context.blood` as a bitmask state machine shared with
+  `SecurityContextModel`. C keeps the string bytes, listener fds and client
+  list. Native error cases now cover duplicate metadata, set/commit after
+  commit, oversized metadata, invalid listen fd and empty-metadata commit.
+- DRM lease request validation and grant/deny/revoke/destroy actions moved into
+  `backend/drm_lease.blood` with `LeaseRequestModel` and `LeaseLifecycleModel`.
+  C embeds layout-checked request/resource state mirrors; kernel lease creation
+  remains a host call. Native tests cover wrong device, duplicate connector,
+  empty lease, withdrawn-connector denial and device release.
+- Output-management configuration validation and application moved into
+  `backend/output_config.blood` with `OutputConfigModel`. Validation runs over
+  every head before any state changes, fixing the old partial-apply bug where a
+  later invalid head failed after an earlier head had already mutated the
+  output. Test requests validate without mutating. Native tests cover atomic
+  failure and dry-run test behavior.
 
 ### Suggested next change
 
-Finish gamma control ownership. [Blood](instantwm/backend/gamma.blood)
-already handles creation requests and table reads. The [C host](instantwm/wayland_gamma.c)
-still decides exclusivity, tracks the owner and resets the table on destruction.
-It currently has one global control slot. Preserve that scope during extraction.
+Extract the image-capture session/frame lifecycle. [The C host](instantwm/wayland_image_capture.c)
+is still 823 lines with session source binding, frame attach/capture/ready and
+failed-reason transitions, cursor-session ownership and teardown in C. Follow
+the [gamma model](instantwm/backend/gamma_tests.blood) and
+[test inventory](docs/TESTING.md):
 
-1. Trace `wmwl_gamma_available`, `wmwl_gamma_claim`, `wmwl_gamma_publish` and
-   `gamma_control_resource_destroy`. Separate live resource identity checks
-   from the decision to grant, reject, publish or restore the identity ramp.
+1. Separate live resource identity/source checks from frame acceptance,
+   attach-buffer validation, capture start and ready/failed completion.
 2. Share a Blood transition function between dispatch and a finite model.
-   Exercise two clients, rejected requests, invalid reads, owner disconnect
-   and reacquisition. A rejected client's destruction must leave the owner's
-   ramp intact. Releasing an active owner must restore identity exactly once.
-   Follow the [offer model](instantwm/backend/drag_offer_tests.blood) and
-   register new models in [the test inventory](docs/TESTING.md).
-3. Exercise the real protocol with
-   `scripts/test.sh native -k 'wlr-gamma-control'`. Inspect
-   `wmwl_test_gamma` in [the native tests](instantwm/wayland_more_protocol_tests.c)
-   for early returns when the host cannot start. Check that the native path
-   actually ran before claiming coverage.
+   Exercise session create/stop, frame reuse, invalid buffer constraints,
+   cursor session enter/leave/motion, source destruction and reacquisition.
+3. Extend `wmwl_test_image_capture` / cursor tests in
+   [native tests](instantwm/wayland_more_protocol_tests.c) and verify the
+   native path actually executed (check `rc == 1`, not an early skip).
 
 ### Last validation and environment
 
-Blood 0.0.24 with clang-19 passed `blood check` and
-`BLOOD_CC=clang-19 blood build instantwm.main --release -o /tmp/iw-native`.
-The serial workspace run passed 1,648 tests including two cached results.
-Concurrent runs intermittently failed XWayland root-property and xterm
-fullscreen tests. Both passed separately. The cause remains unconfirmed.
+Blood 0.0.24 with clang-19 passed `blood check`,
+`BLOOD_CC=clang-19 blood build instantwm.main --release -o /tmp/iw-native`,
+and the serial workspace `blood test` run:
+`picked=1654 executed=1652 passed=1654 failed=0 skipped=0 refused=0 cached=2`.
+Focused VM/native runs also passed for gamma, security context, DRM lease and
+output-management changes. `scripts/check_test_boundaries.py` passed with
+1,654 tests and 28 verification models.
 
 Prefer the [sandboxed runners](docs/TESTING.md). On this machine Bubblewrap
 0.9.0 failed with `loopback: Failed RTM_NEWADDR: Operation not permitted`.
@@ -118,8 +146,24 @@ leaves every foreign call and callback ABI in the trusted boundary.
   configuring CRTCs and delays shrinking until afterwards. Xvfb exercises
   native apply. Real monitor changes still require hardware acceptance.
 - Gamma input reads into a temporary Blood array. Only complete ramps
-  reach the renderer. The native test exercises competing owners,
-  restoration and an invalid file size.
+  reach the renderer. Blood owns the single control slot and restore decision;
+  the native test exercises competing owners, rejected control destruction,
+  invalid reads on active owners, single identity restore, reacquisition and
+  an invalid file size. The model excludes live pointer identity and libwayland
+  disconnect timing.
+- Security-context metadata/commit state is a Blood bitmask transition. The C
+  host still owns metadata strings, listener fds, event sources and accepted
+  client lists; the native tests cover duplicate/oversized metadata, repeated
+  commit, invalid listen fd and empty-metadata commit. Listener lifetime and
+  fd ownership remain outside the model.
+- DRM lease request validation and lease finish/revoke flags are Blood
+  transitions with native clients checking protocol errors, withdrawn
+  submission and denial. Kernel lease creation/revocation and connector
+  resources remain C calls; the lifecycle model excludes real driver timing.
+- Output configuration validates all heads before applying any; failed and
+  test configurations leave host state unchanged. The native test checks an
+  earlier valid head is not applied when a later head is invalid. Host window
+  resync/broadcast side effects remain C.
 - Tablet translation runs in Blood. Native client tests check negative slider
   values and ring direction. The device itself has not been exercised here.
 
