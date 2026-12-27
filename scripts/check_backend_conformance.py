@@ -121,9 +121,10 @@ HOST_CALLS = {
         "device_send_hardware_connectors": ["wmwl_drm_lease_discovery_fd", "wp_drm_lease_device_v1_send_drm_fd"],
     },
     "wayland_input.c": {"wmwl_key_result": ["wmwl_repeat_arrow", "wl_event_source_timer_update"]},
-    "wayland_render.c": {
-        "frame_presented": ["surface_send_frame_done", "sync_surface_presented",
-                            "surface_ext_presented", "presentation_present", "buffer_send_release"],
+    "backend/render_host.blood": {
+        "rl_frame_presented_export": ["surface_send_frame_done", "sync_surface_presented",
+                                      "surface_ext_presented", "presentation_present",
+                                      "rl_buffer_send_release_impl"],
     },
     "x11_window.c": {"wm_select_input": ["xcb_randr_select_input"]},
 }

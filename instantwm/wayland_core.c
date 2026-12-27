@@ -698,6 +698,10 @@ void output_send_state(WmwlHost *h) {
 /* Output                                                                     */
 /* ------------------------------------------------------------------------- */
 
+const struct wl_buffer_interface buffer_impl = {
+    .destroy = wmwl_resource_release,
+};
+
 static const struct wl_output_interface output_impl = {
     .release = wmwl_resource_release,
 };
@@ -856,6 +860,7 @@ static void display_teardown(WmwlHost *h) {
     drm_lease_teardown(h);
     wmwl_gamma_teardown((uint64_t)(uintptr_t)h);
     wl_display_destroy(h->display);
+    render_host_teardown(h);
     h->display = NULL;
     h->loop = NULL;
     desktop_host_teardown(h);

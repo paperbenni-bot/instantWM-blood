@@ -2492,6 +2492,7 @@ void buffer_drop_surface_ref(WmwlBuffer *b, WmwlSurface *s);
  * exactly once. Shared by the nested/headless present path (render) and the
  * DRM backend's present loop. */
 void frame_presented(WmwlHost *h);
+void render_host_teardown(WmwlHost *h);
 int shm_buffer_fits(size_t pool_size, int32_t offset, int32_t stride, int32_t height);
 void shm_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 int gl_init(WmwlHost *h);
