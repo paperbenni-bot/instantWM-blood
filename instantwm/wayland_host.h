@@ -1991,6 +1991,7 @@ void host_tablet_pad_strip_frame(WmwlHost *h, int pad_idx, uint32_t time);
 void host_tablet_pad_dial_delta(WmwlHost *h, int pad_idx, int32_t value120);
 void host_tablet_pad_dial_frame(WmwlHost *h, int pad_idx, uint32_t time);
 void host_tablet_pad_mode(WmwlHost *h, int pad_idx, uint32_t time, uint32_t mode);
+void tablet_surface_gone(WmwlHost *h, WmwlSurface *s);
 void text_input_register(WmwlHost *h);
 void text_input_teardown(WmwlHost *h);
 WmwlSurface *input_keyboard_target(WmwlHost *h);

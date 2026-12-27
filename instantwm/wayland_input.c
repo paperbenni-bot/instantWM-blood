@@ -385,6 +385,7 @@ void surface_focus_leave(WmwlHost *h, WmwlSurface *s) {
     if (s->resource == NULL) return;
     touch_surface_gone(h, s);
     text_input_surface_gone(h, s);
+    tablet_surface_gone(h, s);
     uint32_t serial = wl_display_next_serial(h->display);
     WmwlKbd *k;
     wl_list_for_each(k, &h->keyboard_resources, link) {
