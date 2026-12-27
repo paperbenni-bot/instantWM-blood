@@ -2411,6 +2411,7 @@ WmwlRegion *region_of(struct wl_resource *res);
 void drm_scroll_axis(WmwlHost *h, uint32_t source, uint32_t axis, uint32_t time,
                      double amount, double steps120);
 void host_axis_add(WmwlHost *h, uint32_t axis, wl_fixed_t value);
+void host_axis_add_time(WmwlHost *h, uint32_t axis, wl_fixed_t value, uint32_t time);
 void host_axis_set_source(WmwlHost *h, uint32_t source);
 void host_axis_set_stop(WmwlHost *h, uint32_t axis, uint32_t time);
 void host_axis_set_discrete(WmwlHost *h, uint32_t axis, int32_t discrete);

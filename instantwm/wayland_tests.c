@@ -262,12 +262,14 @@ typedef struct TClient {
     /* wl_pointer axis event trace for version-gating tests. */
     int axis_count;
     uint32_t axis_last_axis;
+    uint32_t axis_last_time;
     wl_fixed_t axis_last_value;
     int axis_frame_count;
     int axis_source_count;
     uint32_t axis_source_last;
     int axis_stop_count;
     uint32_t axis_stop_last_axis;
+    uint32_t axis_stop_last_time;
     int axis_discrete_count;
     uint32_t axis_discrete_last_axis;
     int32_t axis_discrete_last;
@@ -298,12 +300,14 @@ static void tc_record_axis(TClient *tc, uint32_t code) {
 static void tc_reset_axis(TClient *tc) {
     tc->axis_count = 0;
     tc->axis_last_axis = 0;
+    tc->axis_last_time = 0;
     tc->axis_last_value = 0;
     tc->axis_frame_count = 0;
     tc->axis_source_count = 0;
     tc->axis_source_last = 0;
     tc->axis_stop_count = 0;
     tc->axis_stop_last_axis = 0;
+    tc->axis_stop_last_time = 0;
     tc->axis_discrete_count = 0;
     tc->axis_discrete_last_axis = 0;
     tc->axis_discrete_last = 0;
@@ -620,10 +624,11 @@ static void tc_pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
     tc->ptr_button_count++;
 }
 static void tc_pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t v) {
-    (void)p; (void)time;
+    (void)p;
     TClient *tc = data;
     tc->axis_count++;
     tc->axis_last_axis = axis;
+    tc->axis_last_time = time;
     tc->axis_last_value = v;
     tc_record_axis(tc, TC_AXIS_EVENT_AXIS);
 }
@@ -641,10 +646,11 @@ static void tc_pointer_axis_source(void *data, struct wl_pointer *p, uint32_t sr
     tc_record_axis(tc, TC_AXIS_EVENT_SOURCE);
 }
 static void tc_pointer_axis_stop(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis) {
-    (void)p; (void)time;
+    (void)p;
     TClient *tc = data;
     tc->axis_stop_count++;
     tc->axis_stop_last_axis = axis;
+    tc->axis_stop_last_time = time;
     tc_record_axis(tc, TC_AXIS_EVENT_STOP);
 }
 static void tc_pointer_axis_discrete(void *data, struct wl_pointer *p, uint32_t axis, int32_t d) {
@@ -4812,6 +4818,7 @@ int32_t wmwl_test_axis_forward(uint64_t handle) {
 
         int ok = tc->axis_count == 1
               && tc->axis_last_axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+              && tc->axis_last_time == 1200u
               && ta_close_enough(wl_fixed_to_double(tc->axis_last_value), -15.0);
         if (ver == 1u) {
             const uint32_t want[] = { TC_AXIS_EVENT_AXIS };
@@ -4871,6 +4878,7 @@ int32_t wmwl_test_axis_forward(uint64_t handle) {
                  && tc->axis_source_last == WL_POINTER_AXIS_SOURCE_FINGER
                  && tc->axis_stop_count == 1
                  && tc->axis_stop_last_axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+                 && tc->axis_stop_last_time == 1234u
                  && tc->axis_frame_count == 1 && ta_order_is(tc, want, 3);
         }
         if (!ok) {
@@ -4991,6 +4999,7 @@ int32_t wmwl_test_axis_vptr(uint64_t handle) {
 
         int ok = tc->axis_count == 1
               && tc->axis_last_axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+              && tc->axis_last_time == 100u
               && ta_close_enough(wl_fixed_to_double(tc->axis_last_value), -15.0);
         if (ver == 1u) {
             const uint32_t want[] = { TC_AXIS_EVENT_AXIS };
@@ -5050,6 +5059,7 @@ int32_t wmwl_test_axis_vptr(uint64_t handle) {
                      && tc->axis_source_last == WL_POINTER_AXIS_SOURCE_FINGER
                      && tc->axis_stop_count == 1
                      && tc->axis_stop_last_axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+                     && tc->axis_stop_last_time == 200u
                      && tc->axis_frame_count == 1 && ta_order_is(tc, want, 3);
             }
             if (!ok) {
