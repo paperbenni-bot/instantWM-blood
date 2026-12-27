@@ -320,23 +320,22 @@ pub fn activation_ring_client_commit(
     idx.to_i32()
 }
 
+fn activation_slot_matches(slot: CoreActivationTokenSlot, token: [u8]) -> bool {
+    if token.len() >= 48u64 { return false }
+    let j: u64 = 0u64
+    while j < token.len() {
+        if slot.token[j] != token[j] { return false }
+        j += 1u64
+    }
+    slot.token[token.len()] == 0u8
+}
+
 pub fn activation_ring_lookup(slots: [CoreActivationTokenSlot], token: [u8]) -> i32 {
     if token.len() >= 48u64 { return -1i32 }
     let i: u64 = 0u64
     while i < slots.len() {
-        if slots[i].valid != 0i32 {
-            let matched = true
-            let j: u64 = 0u64
-            while j < token.len() {
-                if slots[i].token[j] != token[j] {
-                    matched = false
-                    break
-                }
-                j += 1u64
-            }
-            if matched && slots[i].token[token.len()] == 0u8 {
-                return i.to_i32()
-            }
+        if slots[i].valid != 0i32 && activation_slot_matches(slots[i], token) {
+            return i.to_i32()
         }
         i += 1u64
     }
@@ -352,6 +351,62 @@ pub fn activation_ring_consume(mut slots: [CoreActivationTokenSlot], index: i32)
     if slots[i].valid == 0i32 { return false }
     slots[i].valid = 0i32
     true
+}
+
+// Pointer-based views over the host's embedded activation token ring. The
+// host WmwlHost.activation_tokens array is not a Blood slice, so these
+// helpers wrap its raw address as MutPtr<CoreActivationTokenSlot> and reuse
+// the same slot formatting/reset/reserve helpers as the finite models.
+pub fn activation_ring_lookup_ptr(
+    slots: std.ffi.MutPtr<CoreActivationTokenSlot>, slots_len: u64, token: [u8],
+) -> i32 needs { std.Unsafe } {
+    if token.len() >= 48u64 { return -1i32 }
+    let i: u64 = 0u64
+    while i < slots_len {
+        let slot = slots.read_at(i)
+        if slot.valid != 0i32 && activation_slot_matches(slot, token) {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+pub fn activation_ring_consume_ptr(
+    slots: std.ffi.MutPtr<CoreActivationTokenSlot>, slots_len: u64, index: i32,
+) -> bool needs { std.Unsafe } {
+    if index < 0i32 { return false }
+    let i = index.to_u64()
+    if i >= slots_len { return false }
+    let slot = slots.read_at(i)
+    if slot.valid == 0i32 { return false }
+    slot.valid = 0i32
+    slots.write_at(i, slot)
+    true
+}
+
+pub fn activation_ring_client_commit_ptr(
+    slots: std.ffi.MutPtr<CoreActivationTokenSlot>, slots_len: u64,
+    head: CoreActivationHead, now_ms: u64, ttl_ms: u64, surface_id: u32,
+) -> (CoreActivationHead, i32) needs { std.Unsafe } {
+    let next_head = head
+    if slots_len == 0u64 { return (next_head, -1i32) }
+    let ring = activation_ring_reserve(
+        head.next, head.counter, slots_len.to_u32(),
+    )
+    let idx = ring.index
+    next_head.next = ring.next
+    next_head.counter = ring.counter
+    next_head.valid_mask = head.valid_mask | (1u64 << idx)
+    let slot_index = idx.to_u64()
+    let slot = slots.read_at(slot_index)
+    activation_slot_reset(mut slot)
+    let _ = activation_write_token(mut slot, next_head.counter)
+    slot.surface_id = surface_id
+    slot.valid = 1i32
+    slot.expires_ms = now_ms + ttl_ms
+    slots.write_at(slot_index, slot)
+    (next_head, idx.to_i32())
 }
 
 pub fn activation_ring_live_mask(slots: [CoreActivationTokenSlot]) -> u64 {

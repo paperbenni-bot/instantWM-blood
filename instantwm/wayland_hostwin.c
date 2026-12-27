@@ -1641,7 +1641,7 @@ void host_refresh_scale(WmwlHost *h) {
     h->scale_milli = next_milli;
     h->scale = factor;
     /* fractional-scale clients see the scale in 120ths. */
-    fractional_scale_update_all(h);
+    wmwl_fractional_scale_update_all(h);
     surface_preferred_update_all(h);
     WmwlOutputRes *or;
     wl_list_for_each(or, &h->output_resources, link) {

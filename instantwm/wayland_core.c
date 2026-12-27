@@ -712,7 +712,7 @@ void output_send_state(WmwlHost *h) {
         }
         if ((flags & CORE_OUTPUT_BIND_DONE) != 0u) wl_output_send_done(o->resource);
     }
-    fractional_scale_update_all(h);
+    wmwl_fractional_scale_update_all(h);
     surface_preferred_update_all(h);
     image_capture_output_changed(h);
 }
@@ -833,10 +833,7 @@ static int display_setup(WmwlHost *h, const char *sock_name) {
     h->session_lock_global = wl_global_create(h->display, &ext_session_lock_manager_v1_interface, 1, h, session_lock_bind);
     h->screencopy_global = wl_global_create(h->display, &zwlr_screencopy_manager_v1_interface, 3, h, screencopy_manager_bind);
     h->xwayland_shell_global = wl_global_create(h->display, &xwayland_shell_v1_interface, 1, h, xwayland_shell_bind);
-    h->decoration_global = wl_global_create(h->display, &zxdg_decoration_manager_v1_interface, 1, h, decoration_manager_bind);
-    h->activation_global = wl_global_create(h->display, &xdg_activation_v1_interface, 1, h, activation_bind);
-    h->cursor_shape_global = wl_global_create(h->display, &wp_cursor_shape_manager_v1_interface, 1, h, cursor_shape_bind);
-    h->fractional_scale_global = wl_global_create(h->display, &wp_fractional_scale_manager_v1_interface, 1, h, fractional_scale_bind);
+    wmwl_extra_register((uint64_t)(uintptr_t)h, (uint64_t)(uintptr_t)h->display);
     workspace_register(h, h->display);
     toplevel_icon_register(h);
     wmwl_transient_seat_register(h->display);

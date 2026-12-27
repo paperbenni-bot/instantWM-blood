@@ -2291,12 +2291,11 @@ int32_t selection_transfer(WmwlHost *h, WmwlDataSource *src, const char *mime, u
 int32_t wmwl_selection_read(uint64_t handle, int32_t primary, const uint8_t *mime, size_t mime_len, uint8_t *out, size_t out_len);
 int32_t wmwl_selection_write(uint64_t handle, int32_t primary, const uint8_t *mime, size_t mime_len, const uint8_t *data, size_t data_len);
 
-/* --- wayland_extra.c: compatibility globals: xdg-decoration, xdg-activation, cursor-shape, fractional-scale, text-input-v3, toplevel-icon --- */
-void decoration_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
-void activation_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
-void cursor_shape_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
-void fractional_scale_update_all(WmwlHost *h);
-void fractional_scale_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
+/* --- backend/extra_host.blood: compatibility globals: xdg-decoration,
+ * xdg-activation, cursor-shape, fractional-scale --- */
+void wmwl_extra_register(uint64_t host, uint64_t display);
+void wmwl_extra_teardown(uint64_t host);
+void wmwl_fractional_scale_update_all(WmwlHost *h);
 int32_t wmwl_test_cursor_shape(uint32_t shape);
 uint32_t wmwl_test_cursor_kind(uint32_t shape);
 uint32_t wmwl_test_cursor_kind_builtin(uint32_t shape);
