@@ -1,0 +1,143 @@
+namespace instantwm
+
+// Tests for live cursor theme/size application:
+// - pure cursor config fingerprint,
+// - runtime tick / startup-once / Config Set dispatch against a recording
+//   Backend,
+// - native nested Wayland host seam smoke.
+
+@derive(std.Copy)
+pub struct CursorApplyProbe {
+    pub calls: u64,
+    pub theme_len: u64,
+    pub size: u32,
+}
+
+fn cursor_apply_probe_empty() -> CursorApplyProbe {
+    CursorApplyProbe { calls: 0u64, theme_len: 0u64, size: 0u32 }
+}
+
+priv layer CursorApplyProbeBackend(
+    probe: view std.cell.Cell<CursorApplyProbe>,
+): Backend needs { Backend } {
+    fn apply_cursor_config(cfg: CursorCfg) {
+        let cur = std.cell.Cell.get(probe)
+        std.cell.Cell.set(probe, CursorApplyProbe {
+            calls: cur.calls + 1u64,
+            theme_len: cfg.theme.len(),
+            size: cfg.size,
+        })
+    }
+    ..
+}
+
+test "cursor config fingerprint tracks theme and size" {
+    let a = CursorCfg { theme: "Adwaita", size: 24u32 }
+    let b = CursorCfg { theme: "Adwaita", size: 24u32 }
+    assert cursor_config_fingerprint(a.clone()) == cursor_config_fingerprint(b)
+    let other_theme = CursorCfg { theme: "Breeze-Dark", size: 24u32 }
+    assert cursor_config_fingerprint(other_theme) != cursor_config_fingerprint(a.clone())
+    let other_size = CursorCfg { theme: "Adwaita", size: 32u32 }
+    assert cursor_config_fingerprint(other_size) != cursor_config_fingerprint(a)
+}
+
+@tag("integration")
+test "cursor config changes reach backend once per change" {
+    let probe = std.cell.Cell.new(cursor_apply_probe_empty())
+    provide {
+        CursorApplyProbeBackend(probe), FakeBackendLive,
+        std.sys.Host, DbusHost,
+    } {
+        let s = fixture_state_bar(3u32, FX_RECT_800, 30i32)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        tick_cursor_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 0u64
+
+        let (r1, _) = route_command(mut rt.state, .Config(.Set {
+            key: "cursor.theme", value: "Breeze-Dark",
+        }))
+        assert r1 == Response.Ok
+        assert std.cell.Cell.get(probe).calls == 0u64
+        tick_cursor_config(mut rt)
+        let p1 = std.cell.Cell.get(probe)
+        assert p1.calls == 1u64 && p1.theme_len == 11u64 && p1.size == 24u32
+
+        // Unchanged config: no redundant apply.
+        tick_cursor_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 1u64
+
+        let (r2, _) = route_command(mut rt.state, .Config(.Set {
+            key: "cursor.size", value: "32",
+        }))
+        assert r2 == Response.Ok
+        tick_cursor_config(mut rt)
+        let p2 = std.cell.Cell.get(probe)
+        assert p2.calls == 2u64 && p2.theme_len == 11u64 && p2.size == 32u32
+
+        // Re-setting the same value is a fingerprint no-op.
+        let (r3, _) = route_command(mut rt.state, .Config(.Set {
+            key: "cursor.size", value: "32",
+        }))
+        assert r3 == Response.Ok
+        tick_cursor_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 2u64
+
+        // Unrelated config keys never touch the cursor backend.
+        let (r4, _) = route_command(mut rt.state, .Config(.Set {
+            key: "bar.show", value: "false",
+        }))
+        assert r4 == Response.Ok
+        tick_cursor_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 2u64
+
+        Runtime.close(move rt)
+    }
+}
+
+@tag("integration")
+test "session startup cursor apply is applied once and first tick is a no-op" {
+    let probe = std.cell.Cell.new(cursor_apply_probe_empty())
+    provide {
+        CursorApplyProbeBackend(probe), FakeBackendLive,
+        std.sys.Host, DbusHost,
+    } {
+        let cfg = fixture_config(3u32)
+        cfg.cursor.theme = "Breeze-Dark"
+        cfg.cursor.size = 32u32
+        session_apply_cursor_config(cfg.clone())
+        let p0 = std.cell.Cell.get(probe)
+        assert p0.calls == 1u64 && p0.theme_len == 11u64 && p0.size == 32u32
+
+        let s = fixture_state_bar(3u32, FX_RECT_800, 30i32)
+        s.config = cfg
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        tick_cursor_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 1u64
+
+        let (r, _) = route_command(mut rt.state, .Config(.Set {
+            key: "cursor.theme", value: "Adwaita",
+        }))
+        assert r == Response.Ok
+        tick_cursor_config(mut rt)
+        let p2 = std.cell.Cell.get(probe)
+        assert p2.calls == 2u64 && p2.theme_len == 7u64
+        Runtime.close(move rt)
+    }
+}
+
+@tag("integration")
+test "nested wayland backend applies cursor config to host" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 320i32, 200i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        provide { WaylandBackend(h), WaylandBackendPolicy(h) } {
+            assert WlHost.set_cursor_config(0u64, "", 0i32) == 0i32
+            let cfg = fixture_config(3u32)
+            cfg.cursor.theme = "Breeze-Dark"
+            cfg.cursor.size = 32u32
+            session_apply_cursor_config(cfg)
+            assert wayland_apply_cursor_config(h, CursorCfg { theme: "Adwaita", size: 24u32 }) == 1i32
+        }
+    }
+}

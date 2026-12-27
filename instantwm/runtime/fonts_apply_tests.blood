@@ -1,0 +1,168 @@
+namespace instantwm
+
+// Tests for live font family/size application:
+// - pure fonts config fingerprint,
+// - runtime tick / startup-once / Config Set dispatch against a recording
+//   Backend,
+// - native nested Wayland host seam smoke.
+
+@derive(std.Copy)
+pub struct FontsApplyProbe {
+    pub calls: u64,
+    pub text_len: u64,
+    pub icon_len: u64,
+    pub text_size_x10: i32,
+    pub icon_size_x10: i32,
+}
+
+fn fonts_apply_probe_empty() -> FontsApplyProbe {
+    FontsApplyProbe {
+        calls: 0u64, text_len: 0u64, icon_len: 0u64,
+        text_size_x10: 0i32, icon_size_x10: 0i32,
+    }
+}
+
+priv layer FontsApplyProbeBackend(
+    probe: view std.cell.Cell<FontsApplyProbe>,
+): Backend needs { Backend } {
+    fn apply_fonts_config(cfg: FontsCfg) {
+        let cur = std.cell.Cell.get(probe)
+        std.cell.Cell.set(probe, FontsApplyProbe {
+            calls: cur.calls + 1u64,
+            text_len: cfg.text_family.len(),
+            icon_len: cfg.icon_family.len(),
+            text_size_x10: (cfg.text_size * 10.0).to_i32(),
+            icon_size_x10: (cfg.icon_size * 10.0).to_i32(),
+        })
+    }
+    ..
+}
+
+test "fonts config fingerprint tracks families and sizes" {
+    let a = FontsCfg {
+        text_family: "Inter", text_size: 12.0,
+        icon_family: "Symbols Nerd Font", icon_size: 16.0,
+    }
+    let b = FontsCfg {
+        text_family: "Inter", text_size: 12.0,
+        icon_family: "Symbols Nerd Font", icon_size: 16.0,
+    }
+    assert fonts_config_fingerprint(a.clone()) == fonts_config_fingerprint(b)
+    let other_family = FontsCfg {
+        text_family: "DejaVu Sans Mono", text_size: 12.0,
+        icon_family: "Symbols Nerd Font", icon_size: 16.0,
+    }
+    assert fonts_config_fingerprint(other_family) != fonts_config_fingerprint(a.clone())
+    let other_size = FontsCfg {
+        text_family: "Inter", text_size: 14.0,
+        icon_family: "Symbols Nerd Font", icon_size: 16.0,
+    }
+    assert fonts_config_fingerprint(other_size) != fonts_config_fingerprint(a.clone())
+    let other_icon = FontsCfg {
+        text_family: "Inter", text_size: 12.0,
+        icon_family: "Symbols Nerd Font", icon_size: 20.0,
+    }
+    assert fonts_config_fingerprint(other_icon) != fonts_config_fingerprint(a)
+}
+
+@tag("integration")
+test "fonts config changes reach backend once per change" {
+    let probe = std.cell.Cell.new(fonts_apply_probe_empty())
+    provide {
+        FontsApplyProbeBackend(probe), FakeBackendLive,
+        std.sys.Host, DbusHost,
+    } {
+        let s = fixture_state_bar(3u32, FX_RECT_800, 30i32)
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        tick_fonts_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 0u64
+
+        let (r1, _) = route_command(mut rt.state, .Config(.Set {
+            key: "fonts.text_family", value: "DejaVu Sans Mono",
+        }))
+        assert r1 == Response.Ok
+        assert std.cell.Cell.get(probe).calls == 0u64
+        tick_fonts_config(mut rt)
+        let p1 = std.cell.Cell.get(probe)
+        assert p1.calls == 1u64 && p1.text_len == 16u64 && p1.text_size_x10 == 120i32
+
+        // Unchanged config: no redundant apply.
+        tick_fonts_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 1u64
+
+        let (r2, _) = route_command(mut rt.state, .Config(.Set {
+            key: "fonts.text_size", value: "14",
+        }))
+        assert r2 == Response.Ok
+        tick_fonts_config(mut rt)
+        let p2 = std.cell.Cell.get(probe)
+        assert p2.calls == 2u64 && p2.text_size_x10 == 140i32
+
+        // Re-setting the same value is a fingerprint no-op.
+        let (r3, _) = route_command(mut rt.state, .Config(.Set {
+            key: "fonts.text_size", value: "14",
+        }))
+        assert r3 == Response.Ok
+        tick_fonts_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 2u64
+
+        // Unrelated config keys never touch the fonts backend.
+        let (r4, _) = route_command(mut rt.state, .Config(.Set {
+            key: "bar.show", value: "false",
+        }))
+        assert r4 == Response.Ok
+        tick_fonts_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 2u64
+
+        Runtime.close(move rt)
+    }
+}
+
+@tag("integration")
+test "session startup fonts apply is applied once and first tick is a no-op" {
+    let probe = std.cell.Cell.new(fonts_apply_probe_empty())
+    provide {
+        FontsApplyProbeBackend(probe), FakeBackendLive,
+        std.sys.Host, DbusHost,
+    } {
+        let cfg = fixture_config(3u32)
+        cfg.fonts.text_family = "DejaVu Sans Mono"
+        cfg.fonts.text_size = 14.0
+        session_apply_fonts_config(cfg.clone())
+        let p0 = std.cell.Cell.get(probe)
+        assert p0.calls == 1u64 && p0.text_len == 16u64 && p0.text_size_x10 == 140i32
+
+        let s = fixture_state_bar(3u32, FX_RECT_800, 30i32)
+        s.config = cfg
+        let rt = Runtime.new(move s, StatusSource.new(), IpcServer.empty())
+        tick_fonts_config(mut rt)
+        assert std.cell.Cell.get(probe).calls == 1u64
+
+        let (r, _) = route_command(mut rt.state, .Config(.Set {
+            key: "fonts.icon_size", value: "20",
+        }))
+        assert r == Response.Ok
+        tick_fonts_config(mut rt)
+        let p2 = std.cell.Cell.get(probe)
+        assert p2.calls == 2u64 && p2.icon_size_x10 == 200i32
+        Runtime.close(move rt)
+    }
+}
+
+@tag("integration")
+test "nested wayland backend reloads host fonts" {
+    provide { WlHost } {
+        let h = WlHost.open_headless(b"", 320i32, 200i32)
+        if h == 0u64 { return }
+        defer { WlHost.close(h) }
+        provide { WaylandBackend(h), WaylandBackendPolicy(h) } {
+            assert wayland_apply_fonts_config(0u64, FontsCfg.default()) == 0i32
+            let cfg = fixture_config(3u32)
+            cfg.fonts.text_family = "DejaVu Sans"
+            cfg.fonts.text_size = 12.0
+            session_apply_fonts_config(cfg)
+            let loaded = wayland_apply_fonts_config(h, FontsCfg.default())
+            assert loaded >= 0i32
+        }
+    }
+}
