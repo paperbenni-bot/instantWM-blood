@@ -158,7 +158,7 @@ docs/                      iteration/perf/QA/backlog notes + this map + READABIL
 | `backend/desktop_layers.blood` | Layer-shell pending/layer validation, session-lock ownership/surfaces/focus, idle inhibit/notify transitions, screencopy clamp/format/copy policy | C peer: `wayland_desktop.c`; live resources/lists/timers/GL stay C |
 | `backend/input_target.blood` | Effective keyboard focus target precedence | C peer: `wayland_input.c`; surface pointer lookup stays C |
 | `backend/window_policy.blood` | Wayland window props flags and map/unmap/presentation visibility transitions; complete flat window API Blood FFI host in `window_host.blood` | Legacy host/surface fields via generated accessors; C resource/layout helpers called through FFI |
-| `backend/text_input.blood` | Text-input pending/latched state, input-method handshake and popup placement | C peer: `wayland_text_input.c`; resources, string bytes, keymap fds and pixels stay C |
+| `backend/text_input.blood` | Text-input pending/latched state, input-method handshake and popup placement; complete Blood FFI protocol host in `text_input_host.blood` | Resources, string bytes, keymap fds and pixels managed in Blood FFI host; native clients in `wayland_text_input_tests.c` |
 | `backend/data_device.blood` | Data-device/primary-selection/drag-and-drop policy: owner/broadcast delivery, clipboard read/write, offer lifecycle, drag focus/drop, data-control binding and source cleanup | C peer: `wayland_data.c`; live resources, lists, fds and wire sends stay C |
 | `backend/fractional_scale.blood` | Pre-120ths fractional scale quantization | C peer: `wayland_extra.c`; output scale storage stays C |
 | `backend/xdg_shell.blood` | xdg-shell role/geometry/configure/positioner/popup policy transitions | C peer: `wayland_xdg.c`; models in `xdg_shell_tests.blood`, native tests in `xdg_shell_protocol_tests.blood` |
@@ -227,7 +227,7 @@ structs + prototypes), while implementations are split by subsystem:
 | `wayland_bar.c` | bar overlay fonts/fallback/text/fill drawing |
 | `wayland_xwayland.c` | XWayland display reservation, XWM, xwayland-shell, clipboard bridge |
 | `wayland_dmabuf.c` | EGL device and import probing, linux-dmabuf feedback, wl_drm and syncobj. Both desktop backends call the Blood `wayland_dmabuf_plan` after choosing a renderer. |
-| `wayland_xdg` helpers / `wayland_extra.c` | xdg-decoration, activation, cursor-shape, fractional-scale, text-input-v3, toplevel-icon |
+| `wayland_xdg` helpers / `extra_host.blood` / `text_input_host.blood` / `toplevel_icon_host.blood` | xdg-decoration, activation, cursor-shape, fractional-scale, text-input-v3, toplevel-icon |
 | `wayland_toplevel_ext.c`, `wayland_toplevel_icon.c`, `wayland_workspace.c`, `wayland_transient_seat.c`, `wayland_output_ext.c`, `wayland_protocols.c` | foreign toplevels, icons, ext-workspace, transient seat, output management/power, embedded generated protocol tables |
 | `wayland_window.c` | flat window ABI shared by Wayland surfaces and X11 windows |
 | `wayland_drm.c` | DRM/KMS/GBM/EGL/libinput/seat session |
