@@ -198,8 +198,8 @@ Spec.explore. Counts alone cannot establish that the projection is complete.
 | `LayerFocusModel` | 24 ownership patterns × 11 request patterns; reconcile/user/exclusive checks (264 states) | Live layer surfaces/lists stay C |
 | `ClientCursorModel` | Mode 0/1/2, two client slots, surface/focus/owner, serializer/role gates, teardown (30 states) | `wl_surface`/`wl_client` pointers, hotspots, tree effects stay C |
 | `AxisPlanModel` | 13 batch patterns × versions 1/5/6/8/9 × factors 0/1/2/-1 (260 states) | Real wire sends/order and `wl_list` walk stay C |
-| `ConstraintRegionModel` | Scalar set/null/commit/gone latch fields (13 states) | Region rect arrays and constraint objects stay C |
-| `ConstraintActivationModel` | Phase/focus/target/region flags; gate and still-active checks (384 states) | Constraint/window/pointer identity stays C |
+| `ConstraintRegionModel` | Scalar set/null/commit/gone latch fields (13 states) | Region rect arrays and constraint objects are Blood FFI host records |
+| `ConstraintActivationModel` | Phase/focus/target/region flags; gate and still-active checks (384 states) | Constraint/window/pointer identity stays in C host/Blood FFI boundary |
 | `PointerWarpModel` | Focus/serial/lock gates × coordinate/size patterns (96 states) | Serial history and host pointer storage stay C |
 | `KeyRoutingModel` | Same-target patterns and shortcut-repeat cases (768 states) | Pending key ring, timers, xkb state stay C |
 | `ShortcutInhibitModel` | Surface liveness, inhibitor count, destroy/surface-gone (4 states) | Inhibitor resources and timing stay C |
