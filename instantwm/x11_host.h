@@ -36,8 +36,9 @@
  *   backend/x11_window_host.blood  window management requests, properties, focus, message sends, cursors, selections
  *   x11_input.c   keyboard/modifier mapping, key/button/pointer grabs, server grabs, XInput2
  *   x11_draw.c    Xft fonts, text measurement, drawing surface, rect/text/image drawing, graphics release
- *   x11_randr.c   RandR outputs/modes and CRTC configuration
  *   x11_tray.c    XEmbed tray window/selection helpers and message slice forms
+ *   (RandR outputs/modes/CRTC configuration is the Blood host backend/x11_randr_host.blood,
+ *    exporting the same wm_* C ABI symbols declared below.)
  */
 
 #ifndef INSTANTWM_X11_HOST_H
@@ -429,7 +430,7 @@ int32_t wm_draw_text(int32_t x, int32_t baseline, const uint8_t *text, size_t te
 int32_t wm_draw_present(uint64_t win);
 int32_t wm_draw_image(const uint8_t *rgba, size_t rgba_len, int32_t x, int32_t y, int32_t w, int32_t h);
 
-/* --- x11_randr.c: RandR outputs/modes and CRTC configuration --- */
+/* --- backend/x11_randr_host.blood: RandR outputs/modes and CRTC configuration --- */
 uint32_t wm_outputs(uint64_t handle, WmOutput *out, size_t out_len);
 uint32_t wm_randr_outputs(uint64_t handle, WmRandrOutput *out, size_t out_len);
 uint32_t wm_output_modes(uint64_t handle, uint32_t output, WmModeInfo *out, size_t out_len);
@@ -441,6 +442,8 @@ int32_t wm_randr_set_vrr(uint64_t handle, uint32_t output, int32_t enabled);
 int32_t wm_lid_state(void);
 /* Test hook: the mode refresh formula on a synthetic timing. */
 uint32_t wm_test_mode_refresh_milli(uint32_t dot_clock, uint16_t htotal, uint16_t vtotal, uint32_t flags);
+/* Release the C-allocated RandR host state (called from wm_close). */
+void wm_x11_randr_teardown(void);
 
 /* --- x11_tray.c: XEmbed tray window/selection helpers and message slice forms --- */
 uint64_t wm_create_tray_window(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t background);
