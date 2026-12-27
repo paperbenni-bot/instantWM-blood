@@ -854,6 +854,7 @@ static void display_teardown(WmwlHost *h) {
     h->display = NULL;
     h->loop = NULL;
     desktop_host_teardown(h);
+    data_host_teardown(h);
     output_ext_teardown(h);
     input_ext_teardown(h);
     desktop_ext_teardown(h);

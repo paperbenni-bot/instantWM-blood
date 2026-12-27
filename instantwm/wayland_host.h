@@ -1298,6 +1298,7 @@ typedef struct Xwl {
 } Xwl;
 
 _Static_assert(offsetof(Xwl, ready) == 116, "Xwl prefix ready offset");
+_Static_assert(offsetof(Xwl, clip) == 20952, "Xwl clipboard offset");
 
 /* One committed xdg-activation token (bounded ring). Externally minted
  * tokens (XDG_ACTIVATION_TOKEN for spawned children) also carry the launch
@@ -2302,6 +2303,7 @@ uint32_t wmwl_test_dnd_drop_step_fallback(uint32_t has_target, uint32_t has_sour
 void data_device_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void primary_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id);
 void data_control_register(WmwlHost *h);
+void data_host_teardown(WmwlHost *h);
 uint32_t wmwl_selection_owner(uint64_t handle, int32_t primary);
 int32_t wmwl_selection_mimes(uint64_t handle, int32_t primary, uint8_t *out, size_t cap);
 int32_t selection_transfer(WmwlHost *h, WmwlDataSource *src, const char *mime, uint8_t *out, size_t cap);
