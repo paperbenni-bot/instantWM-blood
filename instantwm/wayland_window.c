@@ -170,8 +170,8 @@ int32_t wmwl_unmap(uint64_t handle, uint32_t win) {
     uint64_t step = wmwl_window_unmap_step(window_state_bits(s));
     uint32_t next = (uint32_t)step;
     uint32_t actions = (uint32_t)(step >> 32u);
-    window_apply_actions(h, s, actions);
     window_store_state(s, next);
+    window_apply_actions(h, s, actions);
     mark_dirty(h);
     return 1;
 }
